@@ -50,6 +50,9 @@ type DiskLocation struct {
 	volumes        map[needle.VolumeId]*Volume
 	volumesLock    sync.RWMutex
 
+	vidStamp        atomic.Value // string: the stamp Directory has
+	vidStampWriting atomic.Bool
+
 	// erasure coding
 	ecVolumes     map[needle.VolumeId]*erasure_coding.EcVolume
 	ecVolumesLock sync.RWMutex
@@ -804,7 +807,8 @@ func (l *DiskLocation) WritableCollectionVolumesLen(collection string, volumeSiz
 			continue
 		}
 		if volumeSizeLimit > 0 {
-			if datSize, _, _ := v.FileStat(); datSize >= volumeSizeLimit {
+			// without waiting for a write in progress; a volume not read yet counts
+			if size, ok := v.peekDatSize(); ok && size >= volumeSizeLimit {
 				continue
 			}
 		}
@@ -918,6 +922,12 @@ func (l *DiskLocation) updateDiskSpaceLow(s *volume_server_pb.DiskStatus) (isLow
 	}
 	l.isDiskSpaceLow.Store(isLow)
 	return isLow, desc
+}
+
+// IsUnavailable tells whether the last disk check found the disk failing. The
+// master hears of nothing on it, volumes or EC shards, until it works again.
+func (l *DiskLocation) IsUnavailable() bool {
+	return l.isDiskUnavailable.Load()
 }
 
 func (l *DiskLocation) CheckDiskSpace(config stats.DiskIOProbeConfig) {

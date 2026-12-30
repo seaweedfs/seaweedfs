@@ -1,6 +1,7 @@
 package dash
 
 import (
+	"cmp"
 	"context"
 
 	weediam "github.com/seaweedfs/seaweedfs/weed/iam"
@@ -9,13 +10,24 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 )
 
-// principalRoleArn builds the ARN SeaweedFS assigns a role by default (when
-// its RoleDefinition.RoleArn isn't explicitly set) - see
-// weed/iam/integration/iam_manager.go's CreateRole. ListRoles only returns
-// role names, so this reconstructs the well-known default rather than
-// fetching every role's stored definition just to populate a suggestion list.
-func principalRoleArn(roleName string) string {
-	return "arn:aws:iam::role/" + roleName
+// rolePrincipalArns returns the ARN of each role as stored: an OIDC role mapping
+// is written against it, and it need not have the form a new role gets (see
+// integration.PrepareRoleDefinition). A role that cannot be read is left out.
+func rolePrincipalArns(ctx context.Context, store integration.RoleStore, filerAddress string) ([]string, error) {
+	roleNames, err := store.ListRoles(ctx, filerAddress)
+	if err != nil {
+		return nil, err
+	}
+	arns := make([]string, 0, len(roleNames))
+	for _, roleName := range roleNames {
+		role, err := store.GetRole(ctx, filerAddress, roleName)
+		if err != nil {
+			glog.Warningf("GetPrincipalSuggestions: failed to read role %s: %v", roleName, err)
+			continue
+		}
+		arns = append(arns, cmp.Or(role.RoleArn, "arn:aws:iam:::role/"+roleName))
+	}
+	return arns, nil
 }
 
 // GetPrincipalSuggestions returns candidate ARNs for the policy editor's
@@ -44,14 +56,12 @@ func (s *AdminServer) GetPrincipalSuggestions(ctx context.Context) ([]string, er
 		glog.Warningf("GetPrincipalSuggestions: failed to create role store: %v", err)
 		return suggestions, nil
 	}
-	roleNames, err := roleStore.ListRoles(ctx, s.GetFilerAddress())
+	roleArns, err := rolePrincipalArns(ctx, roleStore, s.GetFilerAddress())
 	if err != nil {
 		glog.Warningf("GetPrincipalSuggestions: failed to list roles: %v", err)
 		return suggestions, nil
 	}
-	for _, roleName := range roleNames {
-		suggestions = append(suggestions, principalRoleArn(roleName))
-	}
+	suggestions = append(suggestions, roleArns...)
 
 	return suggestions, nil
 }

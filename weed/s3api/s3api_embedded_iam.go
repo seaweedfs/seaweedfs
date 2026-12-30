@@ -1199,7 +1199,7 @@ func (e *EmbeddedIamApi) GetPolicyVersion(ctx context.Context, values url.Values
 	}
 
 	isDefaultVersion := true
-	document := string(policyDocumentJSON)
+	document := iamlib.PolicyDocumentText(policyDocumentJSON)
 	resp.GetPolicyVersionResult.PolicyVersion = iam.PolicyVersion{
 		VersionId:        &versionID,
 		IsDefaultVersion: &isDefaultVersion,
@@ -1391,7 +1391,8 @@ func s3ResourcePath(resource string) (path string, ok bool) {
 	if resource == "*" {
 		return "*", true
 	}
-	res := strings.Split(resource, ":")
+	// the path may hold colons itself, as in ${aws:username}
+	res := strings.SplitN(resource, ":", 6)
 	if len(res) != 6 || res[0] != "arn" || res[1] != "aws" || res[2] != "s3" {
 		return "", false
 	}
@@ -1468,6 +1469,14 @@ func (e *EmbeddedIamApi) recomputeActions(ctx context.Context, userName string) 
 	return aggregated, nil
 }
 
+// inlinePolicyErrCode is the code for an inline policy that was not stored.
+func inlinePolicyErrCode(err error) string {
+	if errors.Is(err, credential.ErrPolicyNotKept) {
+		return iam.ErrCodeInvalidInputException
+	}
+	return iam.ErrCodeServiceFailureException
+}
+
 // PutUserPolicy attaches a policy to a user.
 func (e *EmbeddedIamApi) PutUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) (*iamPutUserPolicyResponse, *iamError) {
 	resp := &iamPutUserPolicyResponse{}
@@ -1496,7 +1505,7 @@ func (e *EmbeddedIamApi) PutUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values 
 		ctx := context.Background()
 		if e.credentialManager != nil {
 			if storeErr := e.credentialManager.PutUserInlinePolicy(ctx, userName, policyName, policyDocument); storeErr != nil {
-				return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: storeErr}
+				return resp, &iamError{Code: inlinePolicyErrCode(storeErr), Error: storeErr}
 			}
 		}
 
@@ -1541,7 +1550,7 @@ func (e *EmbeddedIamApi) GetUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values 
 				if err != nil {
 					return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
 				}
-				resp.GetUserPolicyResult.PolicyDocument = string(policyDocumentJSON)
+				resp.GetUserPolicyResult.PolicyDocument = iamlib.PolicyDocumentText(policyDocumentJSON)
 				return resp, nil
 			}
 			// The user has stored inline policies, but none by this name
@@ -1612,7 +1621,7 @@ func (e *EmbeddedIamApi) GetUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values 
 		if err != nil {
 			return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
 		}
-		resp.GetUserPolicyResult.PolicyDocument = string(policyDocumentJSON)
+		resp.GetUserPolicyResult.PolicyDocument = iamlib.PolicyDocumentText(policyDocumentJSON)
 		return resp, nil
 	}
 	return resp, &iamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf(iamUserDoesNotExist, userName)}
@@ -2463,7 +2472,7 @@ func (e *EmbeddedIamApi) CreateGroup(s3cfg *iam_pb.S3ApiConfiguration, values ur
 		}
 	}
 	s3cfg.Groups = append(s3cfg.Groups, &iam_pb.Group{Name: groupName})
-	resp.CreateGroupResult.Group.GroupName = &groupName
+	resp.CreateGroupResult.Group = iamlib.NewGroup(groupName)
 	return resp, nil
 }
 
@@ -2541,7 +2550,7 @@ func (e *EmbeddedIamApi) GetGroup(s3cfg *iam_pb.S3ApiConfiguration, values url.V
 	}
 	for _, g := range s3cfg.Groups {
 		if g.Name == groupName {
-			resp.GetGroupResult.Group.GroupName = &g.Name
+			resp.GetGroupResult.Group = iamlib.NewGroup(g.Name)
 			for _, member := range g.Members {
 				user := iamlib.NewUser(member)
 				resp.GetGroupResult.Users = append(resp.GetGroupResult.Users, &user)
@@ -2555,8 +2564,8 @@ func (e *EmbeddedIamApi) GetGroup(s3cfg *iam_pb.S3ApiConfiguration, values url.V
 func (e *EmbeddedIamApi) ListGroups(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) *iamListGroupsResponse {
 	resp := &iamListGroupsResponse{}
 	for _, g := range s3cfg.Groups {
-		name := g.Name
-		resp.ListGroupsResult.Groups = append(resp.ListGroupsResult.Groups, &iam.Group{GroupName: &name})
+		group := iamlib.NewGroup(g.Name)
+		resp.ListGroupsResult.Groups = append(resp.ListGroupsResult.Groups, &group)
 	}
 	return resp
 }
@@ -2726,8 +2735,8 @@ func (e *EmbeddedIamApi) ListGroupsForUser(s3cfg *iam_pb.S3ApiConfiguration, val
 	for _, g := range s3cfg.Groups {
 		for _, m := range g.Members {
 			if m == userName {
-				name := g.Name
-				resp.ListGroupsForUserResult.Groups = append(resp.ListGroupsForUserResult.Groups, &iam.Group{GroupName: &name})
+				group := iamlib.NewGroup(g.Name)
+				resp.ListGroupsForUserResult.Groups = append(resp.ListGroupsForUserResult.Groups, &group)
 				break
 			}
 		}
@@ -2771,7 +2780,7 @@ func (e *EmbeddedIamApi) PutGroupPolicy(s3cfg *iam_pb.S3ApiConfiguration, values
 		return resp, &iamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf("group %s does not exist", groupName)}
 	}
 	if err := e.credentialManager.PutGroupInlinePolicy(context.Background(), groupName, policyName, policyDocument); err != nil {
-		return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
+		return resp, &iamError{Code: inlinePolicyErrCode(err), Error: err}
 	}
 	// DoActions reloads the IAM configuration for PutGroupPolicy, so the
 	// engine registration via hydrateRuntimePolicies happens there. No
@@ -2809,7 +2818,7 @@ func (e *EmbeddedIamApi) GetGroupPolicy(s3cfg *iam_pb.S3ApiConfiguration, values
 	}
 	resp.GetGroupPolicyResult.GroupName = groupName
 	resp.GetGroupPolicyResult.PolicyName = policyName
-	resp.GetGroupPolicyResult.PolicyDocument = string(docJSON)
+	resp.GetGroupPolicyResult.PolicyDocument = iamlib.PolicyDocumentText(docJSON)
 	return resp, nil
 }
 
@@ -3101,7 +3110,7 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 			"GetGroup", "ListGroups", "ListAttachedGroupPolicies", "GetGroupPolicy", "ListGroupPolicies", "ListGroupsForUser",
 			"ListUserTags",
 			actionListOpenIDConnectProviders, actionGetOpenIDConnectProvider,
-			actionGetRole, actionListRoles, actionListAttachedRolePolicies:
+			actionGetRole, actionListRoles, actionListAttachedRolePolicies, actionListRolePolicies, actionListInstanceProfilesForRole:
 			// Allowed read-only actions
 		default:
 			return nil, &iamError{Code: s3err.GetAPIError(s3err.ErrAccessDenied).Code, Error: fmt.Errorf("IAM write operations are disabled on this server")}

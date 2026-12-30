@@ -271,6 +271,31 @@ func TestRecursiveListingReadsAheadInsideAFolder(t *testing.T) {
 	assert.Less(t, client.serial.Load(), int32(20), "folders listed one at a time")
 }
 
+// A page that ends inside a large folder needs none of the folders after it, so hardly
+// anything is read ahead there.
+func TestRecursiveListingReadsLittleAheadOfALargeFolder(t *testing.T) {
+	var keys []string
+	for i := range 20 {
+		for j := range 200 {
+			keys = append(keys, fmt.Sprintf("d%02d/f%03d", i, j))
+		}
+	}
+	client := &slowFilerClient{testFilerClient: &testFilerClient{entriesByDir: filerTreeOf("/buckets/test", keys, nil)}, delay: time.Millisecond}
+	s3a := &S3ApiServer{option: &S3ApiServerOption{BucketsPath: "/buckets"}}
+	cursor := &ListingCursor{maxKeys: 100}
+	cursor.prefetch = newListPrefetcher(context.Background(), client, cursor.maxKeys, listWalkDescends)
+	var seen []string
+	_, err := s3a.doListFilerEntries(context.Background(), client, listDirectoryRequest{dir: "/buckets/test", bucket: "test"}, cursor, func(dir string, entry *filer_pb.Entry) {
+		seen = append(seen, strings.TrimPrefix(dir+"/"+entry.Name, "/buckets/test/"))
+		cursor.maxKeys--
+	})
+	cursor.prefetch.close()
+	require.NoError(t, err)
+	assert.Equal(t, keys[:100], seen)
+	// the bucket, the folder in two parts, and the start of the folder after it
+	assert.LessOrEqual(t, client.calls, 4)
+}
+
 // Paging a recursive listing through the S3 response builder, with read-ahead on,
 // returns every key once and in order.
 func TestRecursiveListingPagesWithReadAhead(t *testing.T) {

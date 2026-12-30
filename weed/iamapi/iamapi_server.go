@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"reflect"
@@ -331,6 +332,10 @@ func (iama *IamS3ApiConfigure) PutPolicies(policies *Policies) (err error) {
 		}
 	}
 
+	// Documents from before that the store cannot keep stay in the bundle; a
+	// request that brings one is refused by its handler.
+	var unkept Policies
+
 	// User-inline delta.
 	currentInline, iErr := iama.credentialManager.LoadAllInlinePolicies(ctx)
 	if iErr != nil {
@@ -342,7 +347,10 @@ func (iama *IamS3ApiConfigure) PutPolicies(policies *Policies) (err error) {
 			if prior, found := existing[name]; found && reflect.DeepEqual(prior, doc) {
 				continue
 			}
-			if pErr := iama.credentialManager.PutUserInlinePolicy(ctx, user, name, doc); pErr != nil {
+			pErr := iama.credentialManager.PutUserInlinePolicy(ctx, user, name, doc)
+			if errors.Is(pErr, credential.ErrPolicyNotKept) {
+				unkept.getOrCreateUserPolicies(user)[name] = doc
+			} else if pErr != nil {
 				return fmt.Errorf("put inline policy %s/%s in credential store: %w", user, name, pErr)
 			}
 		}
@@ -370,7 +378,10 @@ func (iama *IamS3ApiConfigure) PutPolicies(policies *Policies) (err error) {
 			if prior, found := existing[name]; found && reflect.DeepEqual(prior, doc) {
 				continue
 			}
-			if pErr := iama.credentialManager.PutGroupInlinePolicy(ctx, group, name, doc); pErr != nil {
+			pErr := iama.credentialManager.PutGroupInlinePolicy(ctx, group, name, doc)
+			if errors.Is(pErr, credential.ErrPolicyNotKept) {
+				unkept.getOrCreateGroupPolicies(group)[name] = doc
+			} else if pErr != nil {
 				return fmt.Errorf("put group inline policy %s/%s in credential store: %w", group, name, pErr)
 			}
 		}
@@ -394,7 +405,7 @@ func (iama *IamS3ApiConfigure) PutPolicies(policies *Policies) (err error) {
 	if iama.credentialManager.GetStoreName() == string(credential.StoreTypeFilerEtc) {
 		return nil
 	}
-	return iama.writeLegacyPolicies(ctx, &Policies{})
+	return iama.writeLegacyPolicies(ctx, &unkept)
 }
 
 // writeLegacyPolicies serializes the given Policies struct to the legacy

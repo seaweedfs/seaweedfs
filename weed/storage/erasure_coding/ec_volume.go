@@ -74,9 +74,13 @@ type EcVolume struct {
 	// freshness window is far too long to serve from a map known to be wrong.
 	ShardLocationsStale bool
 	ShardLocationsLock  sync.RWMutex
-	Version             needle.Version
-	ecjFile             *os.File
-	ecjFileAccessLock   sync.Mutex
+	// ShardRelocateLock lets one read at a time look the shards up again after
+	// it found too few; ShardRelocateTime is when the last such lookup started.
+	ShardRelocateLock sync.Mutex
+	ShardRelocateTime time.Time
+	Version           needle.Version
+	ecjFile           *os.File
+	ecjFileAccessLock sync.Mutex
 	// ecjHold registers this volume as a holder of its .ecj path for as long
 	// as ecjFile may be open; see ecj_registry.go.
 	ecjHold     *ecjHold

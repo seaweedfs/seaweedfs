@@ -34,7 +34,7 @@ func (s3a *S3ApiServer) unreachableOwnerTTL() time.Duration {
 // deadline, so an owner that cannot answer (a dropped SYN waits out gRPC's 20 s
 // connect timeout) costs the read that long before the walk asks the next
 // filer, any of which reads the same entry. The current filer and every later
-// attempt run unbounded, as before. The deadline covers the wait for the
+// attempt have no deadline, only silentFilers. The deadline covers the wait for the
 // owner's first response only: answered lifts it, so a stream that has started
 // answering runs to its end (the walk cannot replay it past that point).
 //
@@ -198,6 +198,9 @@ func (s3a *S3ApiServer) markOwnerUnreachable(owner pb.ServerAddress) {
 }
 
 func (s3a *S3ApiServer) ownerRecentlyUnreachable(owner pb.ServerAddress) bool {
+	if s3a.silentFilers.has(owner) {
+		return true
+	}
 	if v, ok := s3a.unreachableOwners.Load(owner); ok {
 		return time.Now().Before(v.(time.Time))
 	}
@@ -215,9 +218,16 @@ func (s3a *S3ApiServer) lookupEntryPreferringOwner(owner pb.ServerAddress, dir, 
 }
 
 // lookupEntryOnFiler resolves dir/name against a single filer, without failover.
+// It fails when the filer is not connected within filerConnReadyWait: gRPC tries for
+// 20 seconds to connect to a host that is gone.
 func (s3a *S3ApiServer) lookupEntryOnFiler(ctx context.Context, filer pb.ServerAddress, dir, name string) (*filer_pb.Entry, error) {
 	var entry *filer_pb.Entry
-	err := pb.WithGrpcFilerClient(false, 0, filer, s3a.option.GrpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) error {
+	connectBy := time.Now().Add(filerConnReadyWait)
+	err := pb.WithGrpcClient(context.Background(), false, 0, func(conn *grpc.ClientConn) error {
+		if !pb.AwaitGrpcConnection(ctx, conn, func() bool { return time.Now().Before(connectBy) }) {
+			return errFilerConnNotReady
+		}
+		client := filer_pb.NewSeaweedFilerClient(security.WithFilerClientAuth(conn, security.FilerAdminToken))
 		resp, lookupErr := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
 			Directory: dir,
 			Name:      name,
@@ -227,6 +237,6 @@ func (s3a *S3ApiServer) lookupEntryOnFiler(ctx context.Context, filer pb.ServerA
 		}
 		entry = resp.Entry
 		return nil
-	})
+	}, filer.ToGrpcAddress(), false, s3a.option.GrpcDialOption)
 	return entry, err
 }

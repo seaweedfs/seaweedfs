@@ -401,6 +401,20 @@ func resolveAggReadHoldTsNs(peerLowWatermarkTsNs, nowTsNs int64, settledHorizon 
 	return horizonTsNs
 }
 
+// lastKnownHold asks for the hold only for an entry past the last answer. What
+// the log was complete through then, it still is. Asking takes the lock that the
+// peers' streams need for every event they bring, so a hundred subscribers must
+// not do it for every entry each of them gets.
+func lastKnownHold(ask func() int64) func(entryTsNs int64) int64 {
+	var holdTsNs int64
+	return func(entryTsNs int64) int64 {
+		if entryTsNs > holdTsNs {
+			holdTsNs = ask()
+		}
+		return holdTsNs
+	}
+}
+
 // previousMinuteEndTsNs returns the last nanosecond of the minute before
 // tsNs: log files are named per minute, so a ref listing bounded here cannot
 // include a file whose window crosses tsNs.
@@ -735,6 +749,7 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 	// learned in between returns nil and the stream goes straight to the
 	// aggregated path.
 	if fs.filer.MetaAggregator != nil {
+		fs.filer.MetaAggregator.NoteFollowed(min(req.SinceNs, fs.filer.LogFenceTsNs()))
 		if arrival := fs.filer.MetaAggregator.RemotePeerArrivedChan(); arrival != nil {
 			return fs.subscribeLocalMetadata(req, stream, arrival)
 		}
@@ -825,16 +840,22 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 	// Each read path holds at its own watermark: persisted logs are complete
 	// only up to every peer's flush watermark, the ring only up to every
 	// peer's delivery watermark.
-	holdMemTsNs := func() int64 {
+	askMemHold := func() int64 {
 		return resolveAggReadHoldTsNs(fs.filer.MetaAggregator.PeerLowWatermarkTsNs(), time.Now().UnixNano(), metadataGapSettledHorizon)
+	}
+	holdMemTsNs := lastKnownHold(askMemHold)
+	if req.UntilNs != 0 {
+		// The end of such a read says that it had all events until then, so it
+		// waits for what a peer that comes back meanwhile still brings.
+		holdMemTsNs = func(int64) int64 { return askMemHold() }
 	}
 	// deliveredUpToTsNs tracks the newest position actually handed to the
 	// sender (or intentionally skipped by the gap machinery), so a held read
 	// can rewind to a position that skips nothing.
 	var deliveredUpToTsNs int64
-	guardedEachLogEntryFn := func(holdFn func() int64) log_buffer.EachLogEntryFuncType {
+	guardedEachLogEntryFn := func(holdFn func(entryTsNs int64) int64) log_buffer.EachLogEntryFuncType {
 		return func(logEntry *filer_pb.LogEntry) (bool, error) {
-			if logEntry.TsNs > holdFn() {
+			if logEntry.TsNs > holdFn(logEntry.TsNs) {
 				heldAtTsNs = logEntry.TsNs
 				return false, errHeldByPeerWatermark
 			}
@@ -858,7 +879,7 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 	// What the last disk pass proved covered: flushed on every peer AND inside
 	// the pass's listing, so an empty pass proves (cursor, proven] empty.
 	var diskPassProvenTsNs int64
-	diskBaseEachLogEntryFn := guardedEachLogEntryFn(func() int64 { return diskPassHoldTsNs })
+	diskBaseEachLogEntryFn := guardedEachLogEntryFn(func(int64) int64 { return diskPassHoldTsNs })
 	diskEachLogEntryFn := func(logEntry *filer_pb.LogEntry) (bool, error) {
 		isDone, err := diskBaseEachLogEntryFn(logEntry)
 		if errors.Is(err, errHeldByPeerWatermark) {
@@ -1210,7 +1231,8 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 
 }
 
-// StopSubscriptions ends every metadata subscription and any started later.
+// StopSubscriptions ends every metadata subscription and any started later, and
+// the streams mounts write through once what they sent is answered.
 // Shutdown calls it before gRPC GracefulStop, which waits on open streams;
 // subscribers living in this process - the filer's own MetaAggregator and an
 // in-process S3 gateway - are otherwise torn down only by the later

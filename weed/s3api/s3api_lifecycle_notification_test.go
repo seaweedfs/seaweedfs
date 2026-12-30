@@ -94,6 +94,21 @@ func TestLifecycleExpirationPublishesWhatItDeleted(t *testing.T) {
 		})
 	}
 
+	t.Run("object with keys under it", func(t *testing.T) {
+		s3a, f, publisher := routedNotificationServer(t, "")
+		f.entries["/buckets/b/in/x"] = &filer_pb.Entry{
+			Name: "x", IsDirectory: true, Content: []byte("v1"), Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_000, FileSize: 2},
+			Extended: map[string][]byte{s3_constants.SeaweedFSPrefixObject: []byte("true")},
+		}
+		f.entries["/buckets/b/in/x/y"] = &filer_pb.Entry{Name: "y", Attributes: &filer_pb.FuseAttributes{}}
+
+		require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, lifecycleExpire(t, s3a, "in/x", "", s3_lifecycle_pb.ActionKind_EXPIRATION_DAYS))
+		expired := publishedRecords(t, publisher)["expired"]
+		require.Equal(t, "LifecycleExpiration:Delete", expired.Name)
+		require.Equal(t, "in/x", expired.Key)
+		require.Equal(t, f.lastStamp(), expired.Sequencer, "the owner's commit stamp orders the event")
+	})
+
 	t.Run("noncurrent version", func(t *testing.T) {
 		s3a, f, publisher := routedNotificationServer(t, s3_constants.VersioningEnabled)
 		versionsDir(f)

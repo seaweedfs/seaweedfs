@@ -46,3 +46,29 @@ func TestFindMountedRemoteMapping(t *testing.T) {
 		})
 	}
 }
+
+// A folder mounted over itself, to change a setting, has the time of its first
+// mount. Mounted to another place it is a new mount.
+func TestMountingAgainKeepsTheTimeOfTheMount(t *testing.T) {
+	var content []byte
+	for _, tc := range []struct {
+		location *remote_pb.RemoteStorageLocation
+		want     int64
+	}{
+		{&remote_pb.RemoteStorageLocation{Name: "cloud", Bucket: "b", Path: "/", MountedAtNs: 5}, 5},
+		{&remote_pb.RemoteStorageLocation{Name: "cloud", Bucket: "b", Path: "/", MountedAtNs: 9, ListingCacheTtlSeconds: 60}, 5},
+		{&remote_pb.RemoteStorageLocation{Name: "cloud", Bucket: "b", Path: "/sub", MountedAtNs: 12}, 12},
+	} {
+		var err error
+		if content, err = addRemoteStorageMapping(content, "/buckets/b", tc.location); err != nil {
+			t.Fatal(err)
+		}
+		mappings, err := UnmarshalRemoteStorageMappings(content)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := mappings.Mappings["/buckets/b"]; got.MountedAtNs != tc.want || got.Path != tc.location.Path || got.ListingCacheTtlSeconds != tc.location.ListingCacheTtlSeconds {
+			t.Errorf("mount table has %v, want mounted at %d", got, tc.want)
+		}
+	}
+}

@@ -410,6 +410,8 @@ func TestLinkAcrossBuckets(t *testing.T) {
 	startSync(t, a, b, "/buckets", "/buckets", true)
 	b.waitContent("one", "/buckets/first/f1", "/buckets/second/f2")
 	a.write("/buckets/first/f1", "two")
+	// the names share their content on a: a sync that is behind would find "three" for f1 too
+	b.waitContent("two", "/buckets/first/f1")
 	a.write("/buckets/second/f2", "three")
 	b.waitContent("two", "/buckets/first/f1")
 	b.waitContent("three", "/buckets/second/f2")

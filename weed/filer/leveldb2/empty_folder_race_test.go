@@ -405,6 +405,33 @@ func TestEnsureDirectoryEntryIntersectsMixedModes(t *testing.T) {
 	}
 }
 
+// TestDirectoryAttributesRefusesAFile covers a file saved under the name of a
+// folder whose cleanup is still pending: it has no children, and the cleaner
+// deletes what it can read directory attributes of.
+func TestDirectoryAttributesRefusesAFile(t *testing.T) {
+	testFiler := filer.NewFiler(pb.ServerDiscovery{}, nil, "", "", "", "", "", 255, nil)
+	store := &LevelDB2Store{}
+	if err := store.initialize(t.TempDir(), 2); err != nil {
+		t.Fatal(err)
+	}
+	testFiler.SetStore(store)
+
+	ctx := filer.WithSuppressedMetadataEvents(context.Background())
+	file := util.FullPath("/buckets/testbucket/data/report")
+	entry := &filer.Entry{FullPath: file, Attr: filer.Attr{Mode: 0640}}
+	if err := testFiler.CreateEntry(ctx, entry, nil, false, false, nil, false, testFiler.MaxFilenameLength); err != nil {
+		t.Fatalf("create file: %v", err)
+	}
+
+	if attrs, err := testFiler.DirectoryAttributes(ctx, file); err == nil {
+		t.Errorf("a file was read as a directory: %+v", attrs)
+	}
+	parent, _ := file.DirAndName()
+	if _, err := testFiler.DirectoryAttributes(ctx, util.FullPath(parent)); err != nil {
+		t.Errorf("read the attributes of a directory: %v", err)
+	}
+}
+
 func listNames(ctx context.Context, t *testing.T, f *filer.Filer, dir util.FullPath) []string {
 	t.Helper()
 	entries, _, err := f.ListDirectoryEntries(ctx, dir, "", false, 100, "", "", "")

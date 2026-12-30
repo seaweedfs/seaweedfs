@@ -403,14 +403,22 @@ func (s3a *S3ApiServer) nullDeleteMarkerEntry(bucket, object string) (*filer_pb.
 }
 
 // versionMissCode answers a failed object lookup: NoSuchVersion when the
-// request named a version that does not exist, otherwise NoSuchKey.
+// request named a version that does not exist, NoSuchKey when it named none, and
+// a server error when the lookup did not tell.
 func (s3a *S3ApiServer) versionMissCode(bucket, object, versionId string, err error) s3err.ErrorCode {
-	if versionId == "" || !isObjectEntryMiss(err) || errors.Is(err, ErrDeleteMarker) {
+	if !isObjectEntryMiss(err) {
+		return classifyCopySourceError(nil, err)
+	}
+	if versionId == "" || errors.Is(err, ErrDeleteMarker) {
 		return s3err.ErrNoSuchKey
 	}
 	// A null delete marker is filed apart from the null version.
 	if versionId == "null" {
-		if marker, markerErr := s3a.nullDeleteMarkerEntry(bucket, object); markerErr != nil || marker != nil {
+		marker, markerErr := s3a.nullDeleteMarkerEntry(bucket, object)
+		if markerErr != nil {
+			return failedLookupCode(markerErr)
+		}
+		if marker != nil {
 			return s3err.ErrNoSuchKey
 		}
 	}
@@ -1803,12 +1811,14 @@ type filerRetryBudgetKey struct{}
 type filerRetryBudget struct {
 	mu        sync.Mutex
 	remaining time.Duration
+	// what the request may pause for keys that other clients keep writing
+	busyKeys time.Duration
 }
 
 // withFilerRetryBudget hands every retryFilerOp reached through ctx one shared
 // allowance, so per-key backoff no longer multiplies by the number of keys.
 func withFilerRetryBudget(ctx context.Context, total time.Duration) context.Context {
-	return context.WithValue(ctx, filerRetryBudgetKey{}, &filerRetryBudget{remaining: total})
+	return context.WithValue(ctx, filerRetryBudgetKey{}, &filerRetryBudget{remaining: total, busyKeys: busyKeyDeleteTimeout})
 }
 
 func filerRetryBudgetFrom(ctx context.Context) *filerRetryBudget {
@@ -1818,15 +1828,19 @@ func filerRetryBudgetFrom(ctx context.Context) *filerRetryBudget {
 
 // take reserves up to d of what is left, reporting false once nothing is.
 func (b *filerRetryBudget) take(d time.Duration) (time.Duration, bool) {
+	return b.takeFrom(&b.remaining, d)
+}
+
+func (b *filerRetryBudget) takeFrom(left *time.Duration, d time.Duration) (time.Duration, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.remaining <= 0 {
+	if *left <= 0 {
 		return 0, false
 	}
-	if d > b.remaining {
-		d = b.remaining
+	if d > *left {
+		d = *left
 	}
-	b.remaining -= d
+	*left -= d
 	return d, true
 }
 
@@ -2266,6 +2280,29 @@ func lookupVersionsEntryWithRetry(lookup func() (*filer_pb.Entry, error), maxRet
 	return entry, err
 }
 
+// regularObjectWithoutVersionsDir answers a latest-version lookup for a key that
+// has no .versions directory, which can happen for objects that existed before
+// versioning was enabled: the regular (non-versioned) object, or a miss that
+// wraps versionsErr.
+func (s3a *S3ApiServer) regularObjectWithoutVersionsDir(bucket, normalizedObject string, versionsErr error) (*filer_pb.Entry, error) {
+	glog.V(1).Infof("getLatestObjectVersion: no .versions directory for %s/%s (error: %v), checking for pre-versioning object", bucket, normalizedObject, versionsErr)
+
+	regularEntry, regularErr := s3a.getObjectEntryRoutedByKey(bucket, normalizedObject)
+	if regularErr != nil {
+		if !isObjectEntryMiss(regularErr) {
+			return nil, fmt.Errorf("failed to get regular object %s/%s: %w", bucket, normalizedObject, regularErr)
+		}
+		glog.V(1).Infof("getLatestObjectVersion: no pre-versioning object found for %s/%s (error: %v)", bucket, normalizedObject, regularErr)
+		return nil, fmt.Errorf("failed to get %s/%s .versions directory and no regular object found: %w", bucket, normalizedObject, versionsErr)
+	}
+	if !isNullVersionObject(regularEntry, normalizedObject) {
+		return nil, fmt.Errorf("no regular object found for %s/%s: %w", bucket, normalizedObject, filer_pb.ErrNotFound)
+	}
+
+	glog.V(1).Infof("getLatestObjectVersion: found pre-versioning object for %s/%s", bucket, normalizedObject)
+	return regularEntry, nil
+}
+
 // doGetLatestObjectVersion resolves the latest real version or a matching regular-path null object.
 func (s3a *S3ApiServer) doGetLatestObjectVersion(bucket, object string, maxRetries int) (*filer_pb.Entry, error) {
 	// Normalize object path to ensure consistency with toFilerPath behavior
@@ -2289,25 +2326,7 @@ func (s3a *S3ApiServer) doGetLatestObjectVersion(bucket, object string, maxRetri
 		if !isObjectEntryMiss(err) {
 			return nil, fmt.Errorf("failed to get %s/%s .versions directory: %w", bucket, normalizedObject, err)
 		}
-		// .versions directory doesn't exist - this can happen for objects that existed
-		// before versioning was enabled on the bucket. Fall back to checking for a
-		// regular (non-versioned) object file.
-		glog.V(1).Infof("getLatestObjectVersion: no .versions directory for %s/%s after %d attempts (error: %v), checking for pre-versioning object", bucket, normalizedObject, maxRetries, err)
-
-		regularEntry, regularErr := s3a.getObjectEntryRoutedByKey(bucket, normalizedObject)
-		if regularErr != nil {
-			if !isObjectEntryMiss(regularErr) {
-				return nil, fmt.Errorf("failed to get regular object %s/%s: %w", bucket, normalizedObject, regularErr)
-			}
-			glog.V(1).Infof("getLatestObjectVersion: no pre-versioning object found for %s/%s (error: %v)", bucket, normalizedObject, regularErr)
-			return nil, fmt.Errorf("failed to get %s/%s .versions directory and no regular object found: %w", bucket, normalizedObject, err)
-		}
-		if !isNullVersionObject(regularEntry, normalizedObject) {
-			return nil, fmt.Errorf("no regular object found for %s/%s: %w", bucket, normalizedObject, filer_pb.ErrNotFound)
-		}
-
-		glog.V(1).Infof("getLatestObjectVersion: found pre-versioning object for %s/%s", bucket, normalizedObject)
-		return regularEntry, nil
+		return s3a.regularObjectWithoutVersionsDir(bucket, normalizedObject, err)
 	}
 
 	// Check if directory has latest version metadata - retry if missing due to race condition
@@ -2319,7 +2338,12 @@ func (s3a *S3ApiServer) doGetLatestObjectVersion(bucket, object string, maxRetri
 			time.Sleep(time.Millisecond * 100)
 			versionsEntry, err = s3a.getObjectScopedEntryRoutedByKey(bucket, normalizedObject, bucketDir, versionsObjectPath)
 			if err != nil {
-				break
+				// A concurrent delete can remove the directory between the
+				// two reads: same answer as finding no directory at first.
+				if isObjectEntryMiss(err) {
+					return s3a.regularObjectWithoutVersionsDir(bucket, normalizedObject, err)
+				}
+				return nil, fmt.Errorf("failed to re-read %s/%s .versions directory: %w", bucket, normalizedObject, err)
 			}
 
 			if versionsEntry.Extended != nil {
@@ -2392,7 +2416,12 @@ func attachResolvedVersionId(entry *filer_pb.Entry, versionId string) *filer_pb.
 // regular path is current, so that object wins; only when it is absent do we
 // rescan .versions/ to rebuild a pointer lost while real version files remain.
 func (s3a *S3ApiServer) recoverLatestVersionWithoutPointer(bucket, normalizedObject string, versionsEntry *filer_pb.Entry) (*filer_pb.Entry, error) {
-	if regularEntry, regularErr := s3a.getObjectEntryRoutedByKey(bucket, normalizedObject); regularErr == nil && isNullVersionObject(regularEntry, normalizedObject) {
+	regularEntry, regularErr := s3a.getObjectEntryRoutedByKey(bucket, normalizedObject)
+	if regularErr != nil && !isObjectEntryMiss(regularErr) {
+		// The null object may well be there: rescanning would make an older version current.
+		return nil, fmt.Errorf("failed to get null version of %s/%s: %w", bucket, normalizedObject, regularErr)
+	}
+	if regularErr == nil && isNullVersionObject(regularEntry, normalizedObject) {
 		return regularEntry, nil
 	}
 

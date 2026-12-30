@@ -370,6 +370,9 @@ message WriteCondition {
         IF_CHUNKS_EQUAL       = 9; // fail unless the stored chunk fid multiset equals fids (absent entry = no chunks)
         IF_ENTRY_EQUAL        = 10; // fail unless the stored entry equals expected_entry
         IF_OBJECT_EXISTS      = 11; // fail if absent or a plain directory, one holding no object of its own (If-Match: * on a null version)
+        IF_INODE              = 12; // fail if absent or the stored inode number is not inode
+        IF_EXTENDED_EXISTS    = 13; // fail if absent or without the attribute ext_key
+        IF_EXTENDED_NOT_EXISTS = 14; // fail if present with the attribute ext_key
     }
     // Clause is one primitive comparison. IF_ETAG_MATCH holds when the current
     // entry's ETag equals any value in etags; IF_ETAG_NOT_MATCH holds when it
@@ -399,6 +402,7 @@ message WriteCondition {
         string gate_value = 8;     // gate value (e.g. retention mode COMPLIANCE for governance bypass)
         repeated string fids = 9;  // chunk fid strings for IF_CHUNKS_EQUAL
         Entry expected_entry = 10; // whole-entry comparison for IF_ENTRY_EQUAL; one with no commit_ts_ns is compared without it
+        uint64 inode = 11;         // for IF_INODE
     }
     repeated Clause clauses = 1;   // all must hold (logical AND)
 }
@@ -686,6 +690,10 @@ message AppendToEntryResponse {
     bool conditions_checked = 1;
     int64 log_ts_ns = 2; // filer log position of the append's event
     bool resend_checked = 3;
+    // The entry as the append stored it, so that the caller need not look it
+    // up. Not set when the append stored nothing, nor by earlier filers.
+    Entry entry = 4;
+    int32 log_signature = 5; // filer whose clock stamped log_ts_ns
 }
 
 message DeleteEntryRequest {

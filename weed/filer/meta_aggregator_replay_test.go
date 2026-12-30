@@ -86,7 +86,7 @@ func TestReplicateMetadataChangeRetriesTransientFailure(t *testing.T) {
 	peer := pb.ServerAddress("peer-transient:1")
 	f := newReplayTestFiler(store)
 
-	if err := replicateMetadataChange(f, peer, quotaChangeEvent("my-bucket", wantQuota), nil); err != nil {
+	if err := replicateMetadataChange(f, peer, quotaChangeEvent("my-bucket", wantQuota), nil, nil); err != nil {
 		t.Fatalf("replicateMetadataChange: %v", err)
 	}
 
@@ -115,7 +115,7 @@ func TestReplicateMetadataChangeGivesUpLoudlyOnPermanentFailure(t *testing.T) {
 
 	before := replayFailureCount(t, peer)
 
-	err := replicateMetadataChange(f, peer, quotaChangeEvent("poison-bucket", 65536<<20), nil)
+	err := replicateMetadataChange(f, peer, quotaChangeEvent("poison-bucket", 65536<<20), nil, nil)
 	if err == nil {
 		t.Fatal("expected the exhausted replay error so the caller can pin the peer offset at the failed event")
 	}
@@ -192,6 +192,24 @@ func TestReplayAppliesEventNewerThanLocalEntry(t *testing.T) {
 	}
 	if string(entry.Content) != "newer peer write" {
 		t.Fatalf("content = %q, want peer write applied", entry.Content)
+	}
+}
+
+// Between a delete and an insert of the entry, a reader is told that a file does
+// not exist which was only changed.
+func TestReplayedChangeOfAFileDoesNotRemoveItInBetween(t *testing.T) {
+	store := newStubFilerStore()
+	f := newReplayTestFiler(store)
+	path := util.NewFullPath("/dir", "file")
+	store.entries[string(path)] = &Entry{FullPath: path, Content: []byte("before")}
+	store.deleteErrByPath[string(path)] = errors.New("the entry is deleted")
+
+	if err := f.Replay(overwriteEvent("/dir", "file", time.Now().UnixNano(), "after")); err != nil {
+		t.Fatalf("Replay: %v", err)
+	}
+	entry, err := store.FindEntry(context.Background(), path)
+	if err != nil || string(entry.Content) != "after" {
+		t.Fatalf("entry %v after the replay, %v", entry, err)
 	}
 }
 
@@ -390,7 +408,7 @@ func TestReplicateMetadataChangeAbortsOnStop(t *testing.T) {
 
 	stopChan := make(chan struct{})
 	close(stopChan)
-	err := replicateMetadataChange(f, peer, quotaChangeEvent("stuck-bucket", 1<<20), stopChan)
+	err := replicateMetadataChange(f, peer, quotaChangeEvent("stuck-bucket", 1<<20), nil, stopChan)
 	if !errors.Is(err, errPeerSubscriptionStopped) {
 		t.Fatalf("err = %v, want errPeerSubscriptionStopped", err)
 	}

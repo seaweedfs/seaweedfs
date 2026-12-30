@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -114,7 +115,11 @@ func (s3a *S3ApiServer) withFilerClientFailover(ctx context.Context, preferred p
 	ordered = append(ordered, unhealthy...)
 
 	var lastErr error
-	for _, filer := range ordered {
+	for i, filer := range ordered {
+		isLast := i == len(ordered)-1
+		if i > 0 && !isLast && s3a.silentFilers.has(filer) {
+			continue // the preferred one under another address
+		}
 		var received atomic.Bool
 		fnRan := false
 		// Background, not ctx: WithGrpcClient's context only decides whether an
@@ -126,7 +131,12 @@ func (s3a *S3ApiServer) withFilerClientFailover(ctx context.Context, preferred p
 			}
 			fnRan = true
 			authedConn := security.WithFilerClientAuth(grpcConnection, security.FilerAdminToken)
-			return fn(filer_pb.NewSeaweedFilerClient(receiveTrackingConn{ClientConnInterface: authedConn, received: &received}))
+			conn := receiveTrackingConn{ClientConnInterface: authedConn, received: &received}
+			// The last filer is waited for, as there is no other to ask.
+			if replayable && !streamingMode && !isLast {
+				conn.silence = &silenceWatch{filer: filer, silent: &s3a.silentFilers, ping: s3a.pingFiler}
+			}
+			return fn(filer_pb.NewSeaweedFilerClient(conn))
 		}, filer.ToGrpcAddress(), false, s3a.option.GrpcDialOption)
 
 		if err == nil {
@@ -166,6 +176,11 @@ func (s3a *S3ApiServer) withFilerClientFailover(ctx context.Context, preferred p
 		// A non-replayable fn that ran may have committed server-side; only a
 		// channel that never became ready proves nothing was sent.
 		if !replayable && fnRan {
+			// What the caller sends next goes to another filer. A failed owner says
+			// nothing about the current filer, unless it is the same.
+			if next := slices.Index(ordered, filer) + 1; next < len(ordered) && (filer != preferred || filer == currentFiler) {
+				s3a.filerClient.SwitchCurrentFiler(currentFiler, ordered[next])
+			}
 			return err
 		}
 		lastErr = err
@@ -180,6 +195,16 @@ func (s3a *S3ApiServer) withFilerClientFailover(ctx context.Context, preferred p
 // errFilerConnNotReady marks a candidate whose channel never became usable, so
 // the request was provably never sent and the walk may continue.
 var errFilerConnNotReady = errors.New("filer connection not ready")
+
+// filerAnswerLost reports whether a request that failed with err was sent and may
+// have been applied.
+func filerAnswerLost(err error) bool {
+	switch status.Code(err) {
+	case codes.Unavailable, codes.Canceled, codes.DeadlineExceeded:
+		return true
+	}
+	return false
+}
 
 // callerContextEnded reports whether ctx, not the filer, ended the call. gRPC
 // can surface its own DeadlineExceeded a tick before ctx.Err() becomes visible.
@@ -222,34 +247,64 @@ func filerConnReady(ctx context.Context, conn *grpc.ClientConn) bool {
 type receiveTrackingConn struct {
 	grpc.ClientConnInterface
 	received *atomic.Bool
+	silence  *silenceWatch
 }
 
 func (c receiveTrackingConn) Invoke(ctx context.Context, method string, args, reply any, opts ...grpc.CallOption) error {
+	ctx, heard, end := c.silence.watch(ctx, method)
+	defer end()
 	err := c.ClientConnInterface.Invoke(ctx, method, args, reply, opts...)
+	heard()
 	if err == nil {
 		c.received.Store(true)
 	}
-	return err
+	return silenceError(ctx, err)
 }
 
 func (c receiveTrackingConn) NewStream(ctx context.Context, desc *grpc.StreamDesc, method string, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+	ctx, heard, end := c.silence.watch(ctx, method)
 	stream, err := c.ClientConnInterface.NewStream(ctx, desc, method, opts...)
 	if err != nil {
-		return nil, err
+		heard()
+		defer end()
+		return nil, silenceError(ctx, err)
 	}
-	return receiveTrackingStream{ClientStream: stream, received: c.received}, nil
+	return receiveTrackingStream{ClientStream: stream, received: c.received, ctx: ctx, heard: heard, end: end}, nil
 }
 
 type receiveTrackingStream struct {
 	grpc.ClientStream
 	received *atomic.Bool
+
+	ctx        context.Context
+	heard, end func()
 }
 
 func (s receiveTrackingStream) RecvMsg(m any) error {
 	err := s.ClientStream.RecvMsg(m)
+	s.heard()
 	if err == nil {
 		s.received.Store(true)
 	}
+	return s.ended(err)
+}
+
+func (s receiveTrackingStream) SendMsg(m any) error {
+	return s.ended(s.ClientStream.SendMsg(m))
+}
+
+func (s receiveTrackingStream) CloseSend() error {
+	return s.ended(s.ClientStream.CloseSend())
+}
+
+// ended ends the watch after an error, as the caller may drop the stream then.
+func (s receiveTrackingStream) ended(err error) error {
+	if err == nil {
+		return nil
+	}
+	err = silenceError(s.ctx, err)
+	s.heard()
+	s.end()
 	return err
 }
 

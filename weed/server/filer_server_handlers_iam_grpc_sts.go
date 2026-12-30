@@ -326,6 +326,7 @@ func (s *IamGrpcServer) PutRole(ctx context.Context, req *iam_pb.PutRoleRequest)
 	// earlier role of the same name do not carry over. The store's atomic
 	// update decides which, against the role as it is when written: a Put
 	// racing a DeleteRole cannot write the deleted role back with its old ID.
+	var roleArn string
 	err = store.UpdateRole(ctx, "", in.RoleName, func(existing *integration.RoleDefinition) (*integration.RoleDefinition, error) {
 		next := *role
 		next.CreatedAt = time.Now().UTC()
@@ -335,13 +336,18 @@ func (s *IamGrpcServer) PutRole(ctx context.Context, req *iam_pb.PutRoleRequest)
 			if existing.RoleId != "" {
 				next.RoleId = existing.RoleId
 			}
+			// and, unless the request names another, its ARN
+			if in.RoleArn == "" && existing.RoleArn != "" {
+				next.RoleArn = existing.RoleArn
+			}
 		}
+		roleArn = next.RoleArn
 		return &next, nil
 	})
 	if err != nil {
 		return nil, status.Errorf(codes.Unavailable, "store role: %v", err)
 	}
-	return &iam_pb.PutRoleResponse{RoleArn: role.RoleArn}, nil
+	return &iam_pb.PutRoleResponse{RoleArn: roleArn}, nil
 }
 
 func (s *IamGrpcServer) GetRole(ctx context.Context, req *iam_pb.GetRoleRequest) (*iam_pb.GetRoleResponse, error) {

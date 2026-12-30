@@ -1,0 +1,22 @@
+# SeaweedFS kernel VFS — sw-kd tuning.
+#
+# The filer is chosen at MOUNT time: `mount -t seaweedvfs <filer> /mnt`, or a
+# `<filer> /mnt seaweedvfs _netdev` entry in /etc/fstab. That names the daemon instance
+# seaweed-vfs@<filer>.service — there is no default filer to set here.
+#
+# To pass extra sw-kd flags to a mounted filer, drop a file at
+#   /etc/seaweedfs-vfs/<filer>.conf      e.g.  /etc/seaweedfs-vfs/10.0.0.1:18888.conf
+# containing the EXTRA_ARGS line below.
+
+# Extra sw-kd arguments, space-separated. Examples:
+#   --io-uring             drive the kernel<->daemon channel with an io_uring ring
+#   --distributed-locks    route advisory locks through the filer (needs the
+#                          module loaded with distributed_locks=1; see modprobe.d)
+EXTRA_ARGS=
+
+# --- Optional: standalone daemon (advanced) ----------------------------------
+# To run a boot-time daemon with NO mount of its own, copy this file to
+# /etc/seaweedfs-vfs/config, set FILER, and `systemctl enable --now
+# seaweed-vfs.service`. Then mount without a filer: `mount -t seaweedvfs none
+# /mnt`. Only one daemon can own /dev/seaweedvfs — don't also mount with a filer.
+#FILER=10.0.0.1:18888

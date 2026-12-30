@@ -392,7 +392,7 @@ func (s *PropagatingCredentialStore) PutUserInlinePolicy(ctx context.Context, us
 	if store, ok := s.CredentialStore.(InlinePolicyStore); ok {
 		return store.PutUserInlinePolicy(ctx, userName, policyName, document)
 	}
-	return nil
+	return unkeptPolicyError(document)
 }
 
 func (s *PropagatingCredentialStore) GetUserInlinePolicy(ctx context.Context, userName, policyName string) (*policy_engine.PolicyDocument, error) {
@@ -420,7 +420,7 @@ func (s *PropagatingCredentialStore) PutGroupInlinePolicy(ctx context.Context, g
 	if store, ok := s.CredentialStore.(GroupInlinePolicyStore); ok {
 		return store.PutGroupInlinePolicy(ctx, groupName, policyName, document)
 	}
-	return nil
+	return unkeptPolicyError(document)
 }
 
 func (s *PropagatingCredentialStore) GetGroupInlinePolicy(ctx context.Context, groupName, policyName string) (*policy_engine.PolicyDocument, error) {
