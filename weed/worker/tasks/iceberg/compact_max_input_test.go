@@ -85,6 +85,33 @@ func TestCompactMaxInput(t *testing.T) {
 			t.Errorf("the table reads %v, want %v", after.rows, before.rows)
 		}
 	})
+	// the bins of a job share the limit, and may use all of it
+	for _, tc := range []struct {
+		name  string
+		short int64 // how much less than the two oldest bins hold
+		left  []string
+	}{
+		{"two bins fit exactly", 0, []string{"a", "b"}},
+		{"the second bin is a byte too large", 1, []string{"a", "b", "c"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, client := populate(t)
+			config := config
+			for _, e := range currentDataEntries(t, client, setup) {
+				if name := e.DataFile().Partition()[wholePassNameField].(string); name == "c" || name == "d" {
+					config.CompactMaxInputBytes += e.DataFile().FileSizeBytes()
+				}
+			}
+			config.CompactMaxInputBytes -= tc.short
+			result, _, err := NewHandler(nil).compactDataFiles(ctx, client, setup.BucketName, setup.tablePath(), config, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := small(t, client); !slices.Equal(got, tc.left) {
+				t.Errorf("%q: partitions %v are left, want %v", result, got, tc.left)
+			}
+		})
+	}
 }
 
 // The files of a v1 table all have sequence number 0: their snapshots tell which
