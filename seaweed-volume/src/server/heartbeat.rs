@@ -785,7 +785,7 @@ async fn do_heartbeat(
         // This master may know nothing about this server, and has not yet said
         // whether it understands digests, so start from the whole list, read
         // from the volumes.
-        await_first_statuses(state.store.read().unwrap().reset_volume_reporting());
+        reset_reporting_and_wait(&state.store);
         collect_heartbeat_with_snapshot(config, state)
     })
     .await?;
@@ -1533,6 +1533,12 @@ async fn ec_tick_pass(
         )
     })
     .await
+}
+
+/// The guard of the store ends with its own statement, before the wait.
+fn reset_reporting_and_wait(store: &std::sync::RwLock<Store>) {
+    let volumes = store.read().unwrap().reset_volume_reporting();
+    await_first_statuses(volumes);
 }
 
 /// Waits for the writes that hold a volume, without the store: a volume that
@@ -2501,6 +2507,34 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn test_first_report_waits_for_a_write_without_the_store() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::RwLock::new(reporting_store(
+            temp_dir.path().to_str().unwrap(),
+            1,
+        )));
+        let volume = store
+            .read()
+            .unwrap()
+            .find_volume(VolumeId(1))
+            .unwrap()
+            .1
+            .clone();
+        let io = volume.io_write_for_test();
+        let waiting = {
+            let store = store.clone();
+            std::thread::spawn(move || reset_reporting_and_wait(&store))
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        let waits = !waiting.is_finished();
+        let store_is_free = store.try_write().is_ok();
+        drop(io);
+        waiting.join().unwrap();
+        assert!(waits, "the report did not wait for the write");
+        assert!(store_is_free, "the wait holds the store");
     }
 
     // Until the master says it compares digests it may be one that reads a
