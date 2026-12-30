@@ -370,7 +370,7 @@ func (p *SubmittedPolicy) UnmarshalJSON(data []byte) error {
 	var elements struct {
 		Version, Id, Statement json.RawMessage
 	}
-	if err := unmarshalKnownFields(data, &elements); err != nil {
+	if err := UnmarshalKnownFields(data, &elements); err != nil {
 		return err
 	}
 	var statements []json.RawMessage
@@ -378,7 +378,7 @@ func (p *SubmittedPolicy) UnmarshalJSON(data []byte) error {
 		statements = []json.RawMessage{elements.Statement} // a single one without a list
 	}
 	for i, statement := range statements {
-		if err := unmarshalKnownFields(statement, &PolicyStatement{}); err != nil {
+		if err := UnmarshalKnownFields(statement, &PolicyStatement{}); err != nil {
 			return fmt.Errorf("statement %d: %w", i, err)
 		}
 	}
@@ -386,9 +386,9 @@ func (p *SubmittedPolicy) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// unmarshalKnownFields is json.Unmarshal for data that is known to be valid, but
+// UnmarshalKnownFields is json.Unmarshal for data that is known to be valid, but
 // fails at a field that v does not have.
-func unmarshalKnownFields(data []byte, v any) error {
+func UnmarshalKnownFields(data []byte, v any) error {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(v); err != nil {

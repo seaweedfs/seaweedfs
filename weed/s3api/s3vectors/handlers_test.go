@@ -811,6 +811,10 @@ func TestValidateVectorPolicy(t *testing.T) {
 	if err := validateVectorPolicy("not-json"); err == nil {
 		t.Fatal("malformed policy should be rejected")
 	}
+	misspelt := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3vectors:GetVectors","Resource":"*","Conditions":{"IpAddress":{"aws:SourceIp":"10.0.0.0/8"}}}]}`
+	if err := validateVectorPolicy(misspelt); err == nil || !strings.Contains(err.Error(), "Conditions") {
+		t.Fatalf("a misspelt Condition should be rejected, got %v", err)
+	}
 	for _, field := range []string{"NotAction", "NotResource", "NotPrincipal"} {
 		bad := fmt.Sprintf(`{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","%s":"s3vectors:GetIndex","Action":"s3vectors:PutVectors","Resource":"*"}]}`, field)
 		if err := validateVectorPolicy(bad); err == nil {
