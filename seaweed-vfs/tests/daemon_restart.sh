@@ -465,7 +465,7 @@ open(sys.argv[1], "wb").write(data.replace(b"orig", b"copy"))' "$W/${t}meta"
     echo 2 >/proc/sys/vm/drop_caches
     does ok write "buckets/${t}orig/h" 7
     check "the original has the write" "$(cat "$b/h")" hhhhhhh
-    rm "$b/h"
+    rm "$b/h" || die "rm h"
     empty "the copy of a removed file is still empty" "$M/buckets/${t}copy/h"
     does ok open "buckets/${t}copy/h"
     does ok write "buckets/${t}copy/h" 5
@@ -517,7 +517,7 @@ open(sys.argv[1], "wb").write(data.replace(b"orig", b"copy"))' "$W/${t}meta"
         "$(cat "$b/f") $(cat "$M2/buckets/${t}copy/f")" "fffff ffff"
     # So does a directory copied within the bucket.
     mkdir "$b/dir-a"
-    for f in f g h p q; do printf 'old' >"$b/dir-a/$f"; done
+    for f in f g h p q r; do printf 'old' >"$b/dir-a/$f"; done
     weed_shell "fs.meta.save -o $W/${t}meta /buckets/${t}orig/dir-a"
     python3 -c 'import sys
 data = open(sys.argv[1], "rb").read()
@@ -579,6 +579,19 @@ open(sys.argv[1], "wb").write(data.replace(b"dir-a", b"dir-b"))' "$W/${t}meta"
     check "a link to the copy has its content" "$(cat "$M/buckets/${t}orig/dir-b/qq")" old
     does ok has "$a/q" 5
     file close "$a/q"
+    # And the name shows the copy at once.
+    does ok open "$a/r"
+    does ok write "$a/r" 5
+    does ok fsync "$a/r"
+    ln "$M/$a/r" "$M/$a/rr" || die "ln rr"
+    ln "$c/r" "$M2/$a/link" || die "ln the copy to link"
+    # Not with mv, for which the two are one file.
+    python3 -I -c 'import os, sys; os.rename(*sys.argv[1:])' "$M2/$a/link" "$M2/$a/r" || die "mv link r"
+    check "a replaced name shows the copy" "$(cat "$M/$a/r")" old
+    does ok has "$a/r" 5
+    check "a mode set by name is set for the copy" \
+        "$(chmod 604 "$M/$a/r"; stat -c %a "$M/$a/r" "$c/r" "$M/$a/rr" | xargs)" "604 604 644"
+    does ok close "$a/r"
     # A release that finds its file replaced tells the others that have it open,
     # also if there are unsaved changes in the copy.
     does ok open "buckets/${t}orig/f"

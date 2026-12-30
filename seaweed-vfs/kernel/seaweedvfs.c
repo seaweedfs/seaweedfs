@@ -1977,6 +1977,7 @@ static struct inode *swvfs_cached_inode(struct inode *dir,
 
 	while ((inode = swvfs_next_inode(dir->i_sb, a->ino, &from))) {
 		if (inode->i_nlink && !((inode->i_mode ^ a->mode) & S_IFMT) &&
+		    swvfs_may_be_of(inode, a) &&
 		    ((!S_ISDIR(a->mode) &&
 		      swvfs_same_link(swvfs_link_id(a), a->nlink,
 				      SWVFS_I(inode)->link_id, inode->i_nlink)) ||
@@ -1996,7 +1997,8 @@ static struct inode *swvfs_cached_inode(struct inode *dir,
 			return ERR_PTR(-EAGAIN);
 		}
 		/* Removed here, it was not renamed. */
-		if (inode->i_nlink && !((inode->i_mode ^ a->mode) & S_IFMT)) {
+		if (inode->i_nlink && !((inode->i_mode ^ a->mode) & S_IFMT) &&
+		    swvfs_may_be_of(inode, a)) {
 			while ((alias = swvfs_next_alias(inode, alias))) {
 				other = swvfs_is_other_object(alias, dentry, a);
 				if (other)
@@ -2757,6 +2759,10 @@ static int seaweedvfs_setattr(SWVFS_IDMAP idmap, struct dentry *dentry,
 	err = swvfs_send(r);
 	if (err == 0)
 		swvfs_tell_other_mounts(inode);
+	/* The name has a copy now, which is what the daemon changed. */
+	if (err == 0 && r->reply.attr.ino &&
+	    !swvfs_may_be_of(inode, &r->reply.attr))
+		err = -ESTALE;
 	if (err == 0 && atomic_read(&SWVFS_I(inode)->cache_gen) == gen) {
 		swvfs_outdate_replies(inode);
 		if ((iattr->ia_valid & ATTR_SIZE) &&
