@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Shopify/sarama"
+	"github.com/IBM/sarama"
 	"github.com/seaweedfs/seaweedfs/weed/mq/kafka/integration"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
