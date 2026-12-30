@@ -623,10 +623,18 @@ type versionCollector struct {
 	delimiter        string
 	commonPrefixes   map[string]bool
 	maxKey           string
+	// directoryMarkers has the listed null version of each key "<dir>/" and the
+	// directory's entry, until the walk meets the .versions folder of the key.
+	directoryMarkers map[string]listedDirectoryMarker
 	// prefetch reads the folders of a page ahead of the walk, which enters them
 	// one at a time. nil: each folder is listed when the walk gets there.
 	prefetch      *listPrefetcher
 	prefetchFiler pb.ServerAddress
+}
+
+type listedDirectoryMarker struct {
+	directory *filer_pb.Entry
+	version   *VersionEntry
 }
 
 // readAhead returns the prefetcher while its filer is the one the walk's own
@@ -896,7 +904,17 @@ func (vc *versionCollector) processVersionsDirectory(entryPath string, versionsE
 		return err
 	}
 
+	// The key "<dir>/" has its null version on the directory's entry, listed as the
+	// latest. Only one of the two is.
+	markerIsLatest := false
+	if marker, listed := vc.directoryMarkers[normalizedObjectKey]; listed {
+		markerIsLatest = !directoryKeyHoldsVersion(marker.directory, versionsEntry)
+		marker.version.IsLatest = markerIsLatest
+		delete(vc.directoryMarkers, normalizedObjectKey)
+	}
+
 	for _, version := range versions {
+		version.IsLatest = version.IsLatest && !markerIsLatest
 		versionKey := normalizedObjectKey + ":" + version.VersionId
 		if vc.seenVersionIds[versionKey] {
 			continue
@@ -930,8 +948,8 @@ func (vc *versionCollector) processExplicitDirectory(entryPath string, entry *fi
 		return
 	}
 
-	// Skip directories at or before keyMarker
-	if vc.keyMarker != "" && directoryKey <= vc.keyMarker {
+	// The null version sorts last of its key, so a page can end on another one.
+	if vc.shouldSkipObjectForMarker(directoryKey) || vc.shouldSkipVersionForMarker(directoryKey, "null") {
 		return
 	}
 
@@ -955,6 +973,10 @@ func (vc *versionCollector) processExplicitDirectory(entryPath string, entry *fi
 		StorageClass: StorageClass(vc.s3a.getStorageClassFromExtended(entry.Extended)),
 	}
 	*vc.allVersions = append(*vc.allVersions, versionEntry)
+	if vc.directoryMarkers == nil {
+		vc.directoryMarkers = map[string]listedDirectoryMarker{}
+	}
+	vc.directoryMarkers[directoryKey] = listedDirectoryMarker{directory: entry, version: versionEntry}
 }
 
 // listedPage is one page of a folder's listing.

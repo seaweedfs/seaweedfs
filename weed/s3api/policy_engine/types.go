@@ -1,7 +1,9 @@
 package policy_engine
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"regexp"
@@ -350,6 +352,49 @@ func (p *PolicyDocument) UnmarshalJSON(data []byte) error {
 	}
 
 	return fmt.Errorf("Statement must be an array or a single object")
+}
+
+// SubmittedPolicy is a policy that a caller sends to be stored. An element that
+// no policy has is an error in it, as in AWS: dropped like in a stored policy, a
+// misspelt Condition would leave a statement that allows more than its author
+// wrote.
+type SubmittedPolicy struct{ PolicyDocument }
+
+// UnmarshalJSON implements json.Unmarshaler for SubmittedPolicy
+func (p *SubmittedPolicy) UnmarshalJSON(data []byte) error {
+	var doc PolicyDocument
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return err
+	}
+
+	var elements struct {
+		Version, Id, Statement json.RawMessage
+	}
+	if err := UnmarshalKnownFields(data, &elements); err != nil {
+		return err
+	}
+	var statements []json.RawMessage
+	if err := json.Unmarshal(elements.Statement, &statements); err != nil {
+		statements = []json.RawMessage{elements.Statement} // a single one without a list
+	}
+	for i, statement := range statements {
+		if err := UnmarshalKnownFields(statement, &PolicyStatement{}); err != nil {
+			return fmt.Errorf("statement %d: %w", i, err)
+		}
+	}
+	p.PolicyDocument = doc
+	return nil
+}
+
+// UnmarshalKnownFields is json.Unmarshal for data that is known to be valid, but
+// fails at a field that v does not have.
+func UnmarshalKnownFields(data []byte, v any) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(v); err != nil {
+		return errors.New(strings.TrimPrefix(err.Error(), "json: "))
+	}
+	return nil
 }
 
 // PolicyStatement represents a single policy statement

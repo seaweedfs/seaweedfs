@@ -149,6 +149,7 @@ func (s3a *S3ApiServer) getCompletedUploadPart(w http.ResponseWriter, r *http.Re
 		setEtag(w, partInfo.ETag)
 		if partInfo.Checksum != "" && asksForChecksum(r) {
 			w.Header().Set(string(entry.Extended[s3_constants.ExtChecksumAlgorithm]), partInfo.Checksum)
+			setChecksumType(w, entry)
 		}
 		w.Header().Set("Content-Length", "0")
 		w.WriteHeader(http.StatusOK)
@@ -243,6 +244,7 @@ func (p *partRangeWriter) WriteHeader(code int) {
 		if p.ranged {
 			p.Header().Set("Content-Range", p.contentRange)
 			p.Header().Del(p.checksum)
+			p.Header().Del(s3_constants.AmzChecksumType)
 		} else {
 			p.Header().Del("Content-Range")
 			code = http.StatusOK

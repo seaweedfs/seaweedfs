@@ -72,9 +72,9 @@ refuses() { # name
     ! request PUT "$1"
 }
 
-saved() { # name: what the filer has
+saved() { # name: what the filer has, with 0 for a zero byte
     python3 -I -c 'import sys, urllib.request as u
-print(u.urlopen(sys.argv[1]).read().decode())' "http://127.0.0.1:$FILER_PORT/$1" || die "GET $1"
+print(u.urlopen(sys.argv[1]).read().decode().replace("\0", "0"))' "http://127.0.0.1:$FILER_PORT/$1" || die "GET $1"
 }
 
 weed_shell() { # command
@@ -391,6 +391,42 @@ open(sys.argv[1], "wb").write(data.replace(b"orig", b"copy"))' "$W/${t}meta"
     does ok close "$M2/buckets/${t}copy/f"
     check "each has what was written to it" \
         "$(cat "$b/f") $(cat "$M2/buckets/${t}copy/f")" "fffff ffff"
+    # So does a directory copied within the bucket.
+    mkdir "$b/dir-a"
+    for f in f g h; do printf 'old' >"$b/dir-a/$f"; done
+    weed_shell "fs.meta.save -o $W/${t}meta /buckets/${t}orig/dir-a"
+    python3 -c 'import sys
+data = open(sys.argv[1], "rb").read()
+open(sys.argv[1], "wb").write(data.replace(b"dir-a", b"dir-b"))' "$W/${t}meta"
+    weed_shell "fs.meta.load $W/${t}meta"
+    a="buckets/${t}orig/dir-a" c="$M2/buckets/${t}orig/dir-b"
+    for f in f g; do
+        does ok open "$a/$f"
+        does ok open "$c/$f"
+        does ok write "$a/$f" 5
+        check "a write to $f does not show in the copy in its bucket" "$(cat "$c/$f")" old
+        [ $f = g ] && does ok truncate "$c/$f" 1
+        does ok write "$c/$f" 2
+        check "nor one to the copy in $f" "$(cat "$M/$a/$f")" $f$f$f$f$f
+        does ok close "$c/$f"
+        does ok fsync "$a/$f"
+        does ok close "$a/$f"
+    done
+    check "each has what was written to it" "$(saved "$a/f") $(saved "$a/g")" "fffff ggggg"
+    check "and so has the copy" \
+        "$(saved "buckets/${t}orig/dir-b/f") $(saved "buckets/${t}orig/dir-b/g")" "ffd gg"
+    # What is written to a file goes along when the other mount renames it.
+    does ok open "$a/h"
+    does ok write "$a/h" 5
+    mv "$M2/$a/h" "$M2/$a/was"
+    does ok write "$a/h" 2
+    does ok fsync "$a/h"
+    does ok open "$c/h"
+    does ok write "$c/h" 1
+    does ok close "$a/h"
+    does ok close "$c/h"
+    check "a renamed file and its copy have their writes" \
+        "$(saved "$a/was") $(saved "buckets/${t}orig/dir-b/h")" "hhhhhhh hld"
     # A release that finds its file replaced tells the others that have it open,
     # also if there are unsaved changes in the copy.
     does ok open "buckets/${t}orig/f"

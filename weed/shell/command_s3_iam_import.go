@@ -2,6 +2,7 @@ package shell
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -71,7 +72,13 @@ func (c *commandS3IAMImport) Do(args []string, commandEnv *CommandEnv, writer io
 		if err := credential.ValidatePolicyName(policy.Name); err != nil {
 			return err
 		}
-		if _, err := policy_engine.ParsePolicy(policy.Content); err != nil {
+		// as strict as the filer's PutPolicy, which must not refuse one halfway
+		var submitted policy_engine.SubmittedPolicy
+		err := json.Unmarshal([]byte(policy.Content), &submitted)
+		if err == nil {
+			err = policy_engine.ValidatePolicy(&submitted.PolicyDocument)
+		}
+		if err != nil {
 			return fmt.Errorf("policy %s: %w", policy.Name, err)
 		}
 	}

@@ -100,12 +100,19 @@ type VolumeLayout struct {
 	dropped         bool
 	writableChanges *writableChanges
 	// growthChecks holds when a write that crowded each location last looked
-	// at whether growth can run there.
-	growthChecks    map[growthLocation]time.Time
+	// at whether growth can run there, since a volume last became writable.
+	growthChecks    map[growthLocation]growthCheck
 	growthCheckLock sync.Mutex
 }
 
 type growthLocation struct{ dataCenter, rack, dataNode string }
+
+// growthCheck is the last look at a location. One that had a volume left is
+// looked at again after wait, any other after the interval of usedUpBy.
+type growthCheck struct {
+	at   time.Time
+	wait time.Duration
+}
 
 type VolumeLayoutStats struct {
 	TotalSize uint64
@@ -1033,11 +1040,22 @@ func (vl *VolumeLayout) ShouldGrowVolumes() bool {
 	})
 }
 
+const (
+	// roomLeftCheckInterval is how long after a look that found a volume left
+	// the location is looked at again.
+	roomLeftCheckInterval = 100 * time.Millisecond
+	// roomLeftCheckShare puts that off in a layout so large that a look takes
+	// long: looks take one part in this many of the time at most.
+	roomLeftCheckShare = 50
+)
+
 // usedUpBy reports whether a write just placed on vid left the option's
 // location with no writable volume that is not crowded. One on a stalled disk
 // counts as crowded. Writes keep landing on crowded volumes while growth is
-// refused or nobody claims it, so a location is looked at once every interval at
-// most.
+// refused or nobody claims it, so a location found used up is looked at again
+// only an interval later, or once a volume has become writable. One with a
+// volume left is looked at sooner: volumes fill side by side, so the last of
+// them can be crowded, and all of them full, well within the interval.
 func (vl *VolumeLayout) usedUpBy(vid needle.VolumeId, option *VolumeGrowOption, interval time.Duration) bool {
 	vl.accessLock.RLock()
 	_, crowded := vl.crowded[vid]
@@ -1050,20 +1068,36 @@ func (vl *VolumeLayout) usedUpBy(vid needle.VolumeId, option *VolumeGrowOption, 
 	location := growthLocation{option.DataCenter, option.Rack, option.DataNode}
 	now := time.Now()
 	vl.growthCheckLock.Lock()
-	last, checked := vl.growthChecks[location]
-	if checked && now.Sub(last) < interval {
+	last := vl.growthChecks[location]
+	if last.wait > 0 {
+		interval = min(interval, last.wait)
+	}
+	if now.Sub(last.at) < interval {
 		vl.growthCheckLock.Unlock()
 		return false
 	}
 	if vl.growthChecks == nil {
-		vl.growthChecks = make(map[growthLocation]time.Time)
+		vl.growthChecks = make(map[growthLocation]growthCheck)
 	}
-	vl.growthChecks[location] = now
+	// Without a wait, so that nobody else looks before this look is done.
+	vl.growthChecks[location] = growthCheck{at: now}
 	vl.growthCheckLock.Unlock()
+	var usedUp bool
 	if option.DataCenter != "" || option.Rack != "" || option.DataNode != "" {
-		return vl.ShouldGrowVolumesWithinLocation(option)
+		usedUp = vl.ShouldGrowVolumesWithinLocation(option)
+	} else {
+		usedUp = vl.ShouldGrowVolumes()
 	}
-	return vl.ShouldGrowVolumes()
+	if !usedUp {
+		wait := max(roomLeftCheckInterval, roomLeftCheckShare*time.Since(now))
+		vl.growthCheckLock.Lock()
+		// Gone if a volume became writable meanwhile: the next write looks.
+		if vl.growthChecks[location] == (growthCheck{at: now}) {
+			vl.growthChecks[location] = growthCheck{at: now, wait: wait}
+		}
+		vl.growthCheckLock.Unlock()
+	}
+	return usedUp
 }
 
 // WritableAvgFill returns the average fill ratio of the writable volumes and
@@ -1448,6 +1482,10 @@ func (vl *VolumeLayout) setVolumeWritable(vid needle.VolumeId) bool {
 	vl.noteWritable(vid, true)
 	vl.writables = append(vl.writables, vid)
 	vl.writableMembers[vid] = struct{}{}
+	// What a look found before does not hold any more.
+	vl.growthCheckLock.Lock()
+	clear(vl.growthChecks)
+	vl.growthCheckLock.Unlock()
 	return true
 }
 
