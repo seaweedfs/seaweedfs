@@ -396,6 +396,19 @@ static void swvfs_track_disconnect(void)
 	}
 }
 
+/* Whether a file of the inode is open for writing, in any mount, that is not being
+ * closed. Under swvfs_lock. */
+static bool swvfs_has_writers(u64 ino)
+{
+	struct swvfs_inode *si;
+
+	hash_for_each_possible(swvfs_writers, si, writers_node, ino) {
+		if (si->vfs_inode.i_ino == ino && si->writers > si->closing)
+			return true;
+	}
+	return false;
+}
+
 /* Queue a request for the daemon without blocking. Returns 0, or -ENOTCONN if
  * no daemon is connected. Pairs with swvfs_wait(); several requests can be in
  * flight at once (the daemon, which is concurrent, replies by tag). */
@@ -414,6 +427,10 @@ static int swvfs_submit(struct swvfs_request *r)
 			      .submitted);
 	r->answered = false;
 	init_completion(&r->done);
+	/* Not earlier: who opens the file later also writes after this RELEASE. */
+	if (r->req.op == SWVFS_OP_RELEASE &&
+	    swvfs_has_writers(r->si->vfs_inode.i_ino))
+		r->req.valid = SWVFS_RELEASE_KEEP;
 	list_add_tail(&r->list, &swvfs_pending);
 	r->on_pending = true;
 	mutex_unlock(&swvfs_lock);
@@ -2605,7 +2622,7 @@ static ssize_t seaweedvfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	return written > 0 ? generic_write_sync(iocb, written) : err;
 }
 
-static int swvfs_buffer_op(struct file *file, u32 op, u32 valid)
+static int swvfs_buffer_op(struct file *file, u32 op)
 {
 	struct inode *inode = file_inode(file);
 	struct swvfs_request *r;
@@ -2618,7 +2635,6 @@ static int swvfs_buffer_op(struct file *file, u32 op, u32 valid)
 		return PTR_ERR(r);
 	r->si = SWVFS_I(inode);
 	r->told = true;
-	r->req.valid = valid;
 	r->req.expected_ino = inode->i_ino;
 	err = swvfs_send(r);
 	swvfs_free_req(r);
@@ -2634,7 +2650,7 @@ static int seaweedvfs_flush(struct file *file, fl_owner_t id)
 
 	if (!(file->f_mode & FMODE_WRITE))
 		return 0;
-	err = swvfs_buffer_op(file, SWVFS_OP_FLUSH, 0);
+	err = swvfs_buffer_op(file, SWVFS_OP_FLUSH);
 	lost = errseq_check_and_advance(&file->f_mapping->wb_err, &since);
 	return err ? err : lost;
 }
@@ -2642,7 +2658,7 @@ static int seaweedvfs_flush(struct file *file, fl_owner_t id)
 static int seaweedvfs_fsync(struct file *file, loff_t start, loff_t end,
 			    int datasync)
 {
-	int err = swvfs_buffer_op(file, SWVFS_OP_FLUSH, 0);
+	int err = swvfs_buffer_op(file, SWVFS_OP_FLUSH);
 
 	return err ? err : file_check_and_advance_wb_err(file);
 }
@@ -2672,23 +2688,16 @@ static int seaweedvfs_open_file(struct inode *inode, struct file *file)
 
 static int seaweedvfs_release_file(struct inode *inode, struct file *file)
 {
-	struct swvfs_inode *si = SWVFS_I(inode), *other;
-	u32 valid = 0;
+	struct swvfs_inode *si = SWVFS_I(inode);
 	int err;
 
 	if (!(file->f_mode & FMODE_WRITE))
 		return 0;
 	mutex_lock(&swvfs_lock);
 	si->closing++;
-	hash_for_each_possible(swvfs_writers, other, writers_node,
-			       (u64)inode->i_ino) {
-		if (other->vfs_inode.i_ino == inode->i_ino &&
-		    other->writers > other->closing)
-			valid = SWVFS_RELEASE_KEEP;
-	}
 	mutex_unlock(&swvfs_lock);
 	/* close() ignores the error */
-	err = swvfs_buffer_op(file, SWVFS_OP_RELEASE, valid);
+	err = swvfs_buffer_op(file, SWVFS_OP_RELEASE);
 	mutex_lock(&swvfs_lock);
 	si->closing--;
 	if (err == -ETIMEDOUT) /* no reply, which would have done this */
