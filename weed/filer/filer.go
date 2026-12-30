@@ -882,6 +882,10 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 		if !isFromOtherCluster {
 			entry.countTtlFromWrite(oldEntry)
 		}
+		if entry.HardLinkCounter > oldEntry.HardLinkCounter && bytes.Equal(entry.HardLinkId, oldEntry.HardLinkId) && ctx.Value(everyLinkStoredKey{}) != nil {
+			// an update or a new name adds a link, a create over the name has an old count
+			entry.HardLinkCounter = oldEntry.HardLinkCounter
+		}
 		glog.V(4).InfofCtx(ctx, "UpdateEntry %s: old entry: %v", entry.FullPath, oldEntry.Name())
 		f.stampEntryCommitTsNs(entry)
 		stamped = true

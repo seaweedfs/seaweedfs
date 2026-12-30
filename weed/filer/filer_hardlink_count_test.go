@@ -884,6 +884,19 @@ func TestWriteOverACountFromBeforeAnUnlink(t *testing.T) {
 		{"create over the name", 3, func(f *Filer, ctx context.Context, read, entry *Entry) error {
 			return f.CreateEntry(ctx, entry, read, false, false, nil, true, 255)
 		}, 2},
+		{"create with a count from before the read", 5, func(f *Filer, ctx context.Context, read, entry *Entry) error {
+			return f.CreateEntry(WithEveryLinkStored(ctx), entry, read, false, false, nil, true, 255)
+		}, 2},
+		{"create with a count from another filer's store", 5, func(f *Filer, ctx context.Context, read, entry *Entry) error {
+			return f.CreateEntry(ctx, entry, read, false, false, nil, true, 255)
+		}, 4},
+		{"another name", 3, func(f *Filer, ctx context.Context, read, entry *Entry) error {
+			entry.FullPath = "/d/new"
+			if err := f.Store.DeleteEntry(ctx, "/d/z"); err != nil {
+				return err
+			}
+			return f.Store.InsertEntry(WithAddedLink(WithEveryLinkStored(ctx), true), entry)
+		}, 2},
 	} {
 		t.Run(write.name, func(t *testing.T) {
 			store := newStubFilerStore()

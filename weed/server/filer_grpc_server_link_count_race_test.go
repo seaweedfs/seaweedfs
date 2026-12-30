@@ -142,3 +142,28 @@ func TestLinkCountAfterChangesAtOnce(t *testing.T) {
 		}
 	}
 }
+
+// A mount writes the file back as it read it before another client's unlink.
+func TestCreateOverANameWithAnOldLinkCount(t *testing.T) {
+	h := newLinkingFiler(t, newMapStore(t))
+	r := h.newRound()
+	read, err := r.lookup(h.addrA, "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.unlink(h.addrA, "y"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.create(h.addrA, read, false); err != nil {
+		t.Fatal(err)
+	}
+	if count := r.recordedCount(); count != 1 {
+		t.Errorf("the file has one name, its record counts %d", count)
+	}
+	if err := r.unlink(h.addrA, "x"); err != nil {
+		t.Fatal(err)
+	}
+	if count := r.recordedCount(); count != 0 || !r.dataDeleted() {
+		t.Errorf("without a name the record counts %d, data deleted %v", count, r.dataDeleted())
+	}
+}

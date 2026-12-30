@@ -449,6 +449,9 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	if req.Fsync {
 		ctx = filer.WithSyncWrite(ctx)
 	}
+	if len(req.Entry.HardLinkId) > 0 && !fs.ringPeerKeepsOwnStore() {
+		ctx = filer.WithEveryLinkStored(ctx)
+	}
 	chunks, garbage, err2 := req.Entry.GetChunks(), []*filer_pb.FileChunk(nil), error(nil)
 	if req.OExcl && len(req.Entry.HardLinkId) > 0 {
 		if ok, linkErr := fs.filer.CanAddLink(ctx, fullpath, req.Entry.HardLinkId, req.Entry.HardLinkCounter == 1); linkErr != nil {

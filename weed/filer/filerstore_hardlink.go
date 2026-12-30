@@ -166,6 +166,16 @@ func WithMovedLink(ctx context.Context, oldPath util.FullPath) context.Context {
 	return context.WithValue(ctx, movedLinkKey{}, oldPath)
 }
 
+type everyLinkStoredKey struct{}
+
+// WithEveryLinkStored marks the context of a create on a filer whose store has
+// the names made through the other filers as well: a client that sends a higher
+// count than the store has read it before a name went. With a store of its own
+// the filer may not have heard of that name yet.
+func WithEveryLinkStored(ctx context.Context) context.Context {
+	return context.WithValue(ctx, everyLinkStoredKey{}, true)
+}
+
 type linkCountReadKey struct{}
 
 // withLinkCountRead marks the context of the write that stores entry over old,
@@ -449,7 +459,8 @@ func (fsw *FilerStoreWrapper) countLink(ctx context.Context, entry *Entry, joins
 // read stays, the name of a link in the making.
 func (fsw *FilerStoreWrapper) uncountGoneNames(ctx context.Context, entry *Entry, names *linkNames) error {
 	read, known := ctx.Value(linkCountReadKey{}).(int32)
-	if names.oldPath != "" {
+	mustExist, _ := ctx.Value(addedLinkKey{}).(bool)
+	if mustExist && ctx.Value(everyLinkStoredKey{}) != nil || names.oldPath != "" {
 		// The filer sends the count it read. A rename that was cut off before
 		// may have left a name uncounted, whose path is not recorded either.
 		read, known = entry.HardLinkCounter, true
