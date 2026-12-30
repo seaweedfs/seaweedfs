@@ -349,6 +349,7 @@ func TestReplayKeepsTheMountsOfTheGateway(t *testing.T) {
 	option.mappings, option.ownMounts = mappings, nil
 	process, err = option.makeBucketedEventProcessor(nil)
 	require.NoError(t, err)
+	reads := fake.reads
 	for _, resp := range []*filer_pb.SubscribeMetadataResponse{
 		at(5, tableEvent(empty)), at(10, folderEvent("/buckets", "gold")), at(15, tableEvent(first)), at(20, remove), at(25, tableEvent(empty)),
 		at(30, folderEvent("/buckets", "gold")), at(35, tableEvent(empty)), at(40, tableEvent(fake.table)),
@@ -356,8 +357,21 @@ func TestReplayKeepsTheMountsOfTheGateway(t *testing.T) {
 		require.NoError(t, process(resp))
 		require.Equal(t, mount.Bucket, option.mountOf("/buckets/gold").GetBucket(), "after the event at %d", resp.TsNs)
 	}
+	require.Equal(t, reads, fake.reads, "the bucket is not made again")
 	require.NoError(t, process(at(50, tableEvent(empty))))
 	require.Nil(t, option.mountOf("/buckets/gold"), "unmounted after all")
+}
+
+// The mount of an older gateway has no time. The replayed creation leaves it, and
+// the bucket on the remote, as they are.
+func TestReplayedCreationOfABucketMountedWithoutATime(t *testing.T) {
+	option, fake, process := newTableGateway(t, map[string]*remote_pb.RemoteStorageLocation{
+		"/buckets/gold": {Name: tableStorage, Bucket: "gold", Path: "/"},
+	})
+	require.NoError(t, process(folderEvent("/buckets", "gold")))
+	require.Zero(t, fake.reads, "the bucket is not made again")
+	require.NoError(t, process(tableChange(fake.table, nil, 2)))
+	require.Nil(t, option.mountOf("/buckets/gold"))
 }
 
 // The table of a new bucket is written some time after its creation, and one that

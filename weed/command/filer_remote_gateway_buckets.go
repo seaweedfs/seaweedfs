@@ -816,6 +816,10 @@ func (option *RemoteGatewayOptions) mountNewBucket(name string, createdAtNs int6
 		// need to add new mapping here before getting updates from metadata tailing
 		option.mappings.Mappings[string(bucketPath)] = remoteLocation
 		option.addOwnMount(string(bucketPath), remoteLocation)
+	} else if at := remoteLocation.MountedAtNs; (at == createdAtNs || at == 0) && len(option.ownMounts[string(bucketPath)]) == 0 {
+		// A replay of the creation that made this mount, which is in the table.
+		// The remote may refuse to create its bucket twice.
+		return nil, nil, nil
 	}
 
 	return remoteConf, remoteLocation, nil
