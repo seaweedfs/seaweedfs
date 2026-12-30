@@ -2,6 +2,7 @@ package mount
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -182,14 +183,14 @@ func TestOpenFileChunkRace(t *testing.T) {
 			}
 			return status
 		},
-		"ReadDirPlus": func(wfs *WFS, path util.FullPath, dirInode uint64, _ *fuse.CreateOut, _ int) fuse.Status {
+		"ReadDirPlus": func(wfs *WFS, path util.FullPath, dirInode uint64, out *fuse.CreateOut, _ int) fuse.Status {
 			dir, _ := path.DirAndName()
 			wfs.inodeToPath.MarkChildrenCached(util.FullPath(dir))
 			dhid, _ := wfs.AcquireDirectoryHandle()
 			defer wfs.ReleaseDirectoryHandle(dhid)
 			sink := &plusSink{}
 			status := wfs.doReadDirectory(context.Background(), &fuse.ReadIn{InHeader: fuse.InHeader{NodeId: dirInode, Caller: caller}, Fh: uint64(dhid)}, sink, true)
-			if status == fuse.OK && len(sink.inodes) == 0 {
+			if status == fuse.OK && !slices.Contains(sink.inodes, out.NodeId) {
 				return fuse.ENOENT
 			}
 			return status
