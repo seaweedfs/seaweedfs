@@ -291,10 +291,8 @@ func (s3a *S3ApiServer) copyDirectoryMarkerOntoItself(w http.ResponseWriter, r, 
 		updated := cloneProtoEntry(current)
 		updated.Extended = mergeCopyMetadata(updated.Extended, updatedMetadata)
 		maps.DeleteFunc(updated.Extended, func(k string, _ []byte) bool { return isCopyLockKey(k) })
-		if versioningState != "" && (holdsVersion || !hasLatestVersionPointer(versionsEntry)) {
-			// As on a PUT, so that a version written later is known to be. A marker
-			// of an older build can have a pointer older than itself beside it, and
-			// is told apart from that version by the lack of an id.
+		if versioningState != "" {
+			// As on a PUT, so that a version written later is known to be.
 			updated.Extended[s3_constants.ExtVersionIdKey] = []byte("null")
 		}
 		if errCode := s3a.applyCopyObjectLockHeaders(r, bucket, object, updated); errCode != s3err.ErrNone {
@@ -313,6 +311,15 @@ func (s3a *S3ApiServer) copyDirectoryMarkerOntoItself(w http.ResponseWriter, r, 
 			updated.Attributes.Mime = s3_constants.FolderMimeType
 		}
 		updated.Attributes.Mtime = t.Unix()
+		if !holdsVersion {
+			// A marker of an older build can have a pointer older than itself beside
+			// it, which wins over a marker with an id. It goes first, so that the
+			// marker is what the key holds whether or not the update succeeds.
+			if err = s3a.makeDirectoryMarkerCurrentOver(bucket, object, versionsEntry); err != nil {
+				glog.Errorf("CopyObjectHandler: clear the older version of %s/%s as the latest: %v", bucket, object, err)
+				return filerErrorToS3Error(err)
+			}
+		}
 		if logTsNs, err = s3a.conditionalUpdateEntry(context.Background(), parentDir, updated, current); err != nil {
 			switch status.Code(err) {
 			case codes.FailedPrecondition:

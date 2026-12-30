@@ -464,6 +464,11 @@ func TestDirectoryKeyWithAMarkerAndAPointer(t *testing.T) {
 			require.Equal(t, map[string]int64{"dir/": int64(len(tc.body))}, listedSizes(t, s3a, ""))
 			require.ElementsMatch(t, latest, listedVersions(t, s3a))
 
+			f.beforeUpdate = func() {
+				require.False(t, directoryKeyHoldsVersion(f.entries["/buckets/b/dir"], f.entries["/buckets/b/dir/.versions"]),
+					"an update that fails here leaves the version current")
+			}
+
 			// The conditions of a copy onto itself are those of the same body.
 			rr := copyOntoItself(s3a, "dir/", map[string]string{"If-Match": fmt.Sprintf(`"%x"`, md5.Sum([]byte(tc.body))), s3_constants.AmzUserMetaDirective: DirectiveReplace})
 			if tc.body == small {
@@ -473,6 +478,17 @@ func TestDirectoryKeyWithAMarkerAndAPointer(t *testing.T) {
 			}
 			requireDirKeyReads(t, s3a, "dir/", "", tc.body, version)
 			require.ElementsMatch(t, latest, listedVersions(t, s3a))
+
+			if tc.body != small {
+				return
+			}
+			// A version written after the copy is what the key holds, whatever the
+			// time of the directory.
+			f.mu.Lock()
+			f.entries["/buckets/b/dir"].Attributes.Mtime = time.Now().Unix() + 10
+			f.mu.Unlock()
+			version = putDirKeyBody(t, s3a, "dir/", largeBody(3600))
+			requireDirKeyReads(t, s3a, "dir/", "", largeBody(3600), version)
 		})
 	}
 }
