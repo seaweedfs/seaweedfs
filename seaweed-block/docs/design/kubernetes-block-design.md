@@ -157,7 +157,7 @@ sequenceDiagram
   participant R3 as blockvolume r3
   participant H as node initiator (multipath)
   P1--xM: heartbeats stop, or report unhealthy_reason
-  Note over M: observation expires after the freshness window
+  Note over M: no report for the freshness window: the primary is lost, until it reports again
   M->>R2: probe /status and /status/durable (RF=3 gate)
   M->>R3: probe /status and /status/durable
   M->>R2: fencing round at N+1: fence, answer (last data epoch, durable LSN)
