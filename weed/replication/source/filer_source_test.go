@@ -498,7 +498,9 @@ func TestReadPartPreservesReplicaFailure(t *testing.T) {
 	}
 }
 
-func TestReadPartProxyNotFoundIsUnconfirmed(t *testing.T) {
+// A proxied 404 without X-Volume-Not-Local is the needle lookup's answer: every
+// volume-level 404 carries the marker, so this is a confirmed missing chunk.
+func TestReadPartProxyNotFoundIsConfirmedChunkMissing(t *testing.T) {
 	gone := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Not Found", http.StatusNotFound)
 	}))
@@ -508,9 +510,72 @@ func TestReadPartProxyNotFoundIsUnconfirmed(t *testing.T) {
 	if err := filerSource.DoInitialize(address, address, "/", true); err != nil {
 		t.Fatal(err)
 	}
+	_, _, resp, err := filerSource.ReadPart("5617,01abc", 0)
+	if !errors.Is(err, util_http.ErrNotFound) || !errors.Is(err, ErrChunkNotFound) {
+		t.Fatalf("an unmarked proxied 404 must be a confirmed missing chunk: %v", err)
+	}
+	if errors.Is(err, ErrVolumeNotFound) {
+		t.Fatalf("an unmarked proxied 404 must not be a missing volume: %v", err)
+	}
+	if resp != nil {
+		t.Fatal("expected no response alongside the error")
+	}
+}
+
+// A proxied 404 marked X-Volume-Not-Local: no-location is the source having no
+// server for the volume, not a missing needle, whether read from the start or
+// resuming.
+func TestReadPartProxyVolumeNotFound(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		offset int64
+	}{
+		{"no offset", 0},
+		{"resuming from an offset", 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("X-Volume-Not-Local", "no-location")
+				http.Error(w, "Not Found", http.StatusNotFound)
+			}))
+			defer server.Close()
+			address := strings.TrimPrefix(server.URL, "http://")
+			filerSource := &FilerSource{}
+			if err := filerSource.DoInitialize(address, address, "/", true); err != nil {
+				t.Fatal(err)
+			}
+			_, _, resp, err := filerSource.ReadPart("5617,01abc", tc.offset)
+			if !errors.Is(err, ErrVolumeNotFound) {
+				t.Fatalf("a marked proxied 404 must be ErrVolumeNotFound, got %v", err)
+			}
+			if errors.Is(err, ErrChunkNotFound) {
+				t.Fatalf("a volume-level 404 must not be a confirmed missing chunk: %v", err)
+			}
+			if resp != nil {
+				t.Fatal("expected no response alongside the error")
+			}
+		})
+	}
+}
+
+// A volume-level 404 that only marks this server as not holding the volume (a
+// forwarded read, -readMode=local, a redirect-mode lookup failure, or a volume
+// mounted during the lookup) sends X-Volume-Not-Local: true without knowing
+// whether another server holds it, so it stays ambiguous.
+func TestReadPartProxyNotLocalOnlyIsUnconfirmed(t *testing.T) {
+	gone := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Volume-Not-Local", "true")
+		http.Error(w, "Not Found", http.StatusNotFound)
+	}))
+	defer gone.Close()
+	address := strings.TrimPrefix(gone.URL, "http://")
+	filerSource := &FilerSource{}
+	if err := filerSource.DoInitialize(address, address, "/", true); err != nil {
+		t.Fatal(err)
+	}
 	_, _, _, err := filerSource.ReadPart("5617,01abc", 0)
-	if !errors.Is(err, util_http.ErrNotFound) || errors.Is(err, ErrChunkNotFound) {
-		t.Fatalf("a proxied 404 must remain ambiguous: %v", err)
+	if !errors.Is(err, util_http.ErrNotFound) || errors.Is(err, ErrVolumeNotFound) || errors.Is(err, ErrChunkNotFound) {
+		t.Fatalf("a not-local-only proxied 404 must remain ambiguous: %v", err)
 	}
 }
 

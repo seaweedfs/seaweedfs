@@ -438,6 +438,15 @@ func doSubscribeFilerMetaChanges(clientId int32, clientEpoch int64, sourceGrpcDi
 	processor.SetMetrics(sourceFiler.String(), targetFiler.String(), clientName, sourcePath)
 
 	cursorName := syncCursorName(targetFilerSignature, signaturePrefix)
+	probes := &cursorProbes{
+		sink: filerSink,
+		load: func() (filer.SyncCursor, error) {
+			return loadSyncCursor(sourceGrpcDialOption, sourceFiler, sourceTokenSource, cursorName)
+		},
+	}
+	if err := probes.seed(); err != nil {
+		glog.V(0).Infof("read sync position on %s: %v", sourceFiler, err)
+	}
 	var storedOffsetTsNs, firstSeenTsNs atomic.Int64
 	storedOffsetTsNs.Store(sourceFilerOffsetTsNs)
 	host, _ := os.Hostname()
@@ -457,12 +466,15 @@ func doSubscribeFilerMetaChanges(clientId int32, clientEpoch int64, sourceGrpcDi
 	firstSeen := make(chan struct{})
 	cursorTicker := time.NewTicker(time.Minute)
 	defer cursorTicker.Stop()
-	go keepSyncCursor(stopCursorSaves, firstSeen, cursorTicker.C, &storedOffsetTsNs, &firstSeenTsNs, func(tsNs int64, checkpointed bool) error {
+	go keepSyncCursor(stopCursorSaves, firstSeen, cursorTicker.C, &storedOffsetTsNs, &firstSeenTsNs, probes.unsaved, func(tsNs int64, checkpointed bool) error {
 		cursor.TsNs = tsNs
 		cursor.Checkpointed = checkpointed
 		cursor.ProcessedTsNs = processor.processedTsWatermark.Load()
 		cursor.OldestFailedTsNs = processor.OldestFailedTsNs()
-		return saveSyncCursor(sourceGrpcDialOption, sourceFiler, sourceTokenSource, cursorName, cursor)
+		return probes.save(func(servedChunks []string) error {
+			cursor.ServedChunks = servedChunks
+			return saveSyncCursor(sourceGrpcDialOption, sourceFiler, sourceTokenSource, cursorName, cursor)
+		})
 	})
 
 	// update sync state for graceful shutdown checkpoint saving

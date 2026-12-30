@@ -132,6 +132,8 @@ func TestRequestsFollowTheOwnerOfABucket(t *testing.T) {
 			for _, other := range []*FilerServer{a, b} {
 				if other.option.Host == owner {
 					md, _ := metadata.FromOutgoingContext(ctx)
+					// a server's context has no outgoing metadata
+					ctx = metadata.NewOutgoingContext(ctx, nil)
 					by, err = servedBy(other, metadata.NewIncomingContext(ctx, md))
 					return err
 				}

@@ -2,6 +2,7 @@ package command
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -206,7 +207,9 @@ func dirRemoteLocation(mountKey, dir string, mountLocation *remote_pb.RemoteStor
 	if strings.TrimSuffix(dir, "/") == strings.TrimSuffix(mountKey, "/") {
 		return mountLocation
 	}
-	return filer.MapFullPathToRemoteStorageLocation(util.FullPath(mountKey), mountLocation, util.FullPath(dir))
+	location := filer.MapFullPathToRemoteStorageLocation(util.FullPath(mountKey), mountLocation, util.FullPath(dir))
+	location.MountedAtNs = mountLocation.MountedAtNs
+	return location
 }
 
 // startAfterMountOffset keeps a write-back of a directory below the mount at
@@ -539,6 +542,13 @@ func (option *RemoteSyncOptions) makeEventProcessor(remoteStorage *remote_pb.Rem
 			}
 			resp, message = reshaped, reshaped.EventNotification
 		}
+		if beforeMount(resp, remoteStorageMountLocation) {
+			left, err := leftByMount(filerSource, resp)
+			if left == nil || err != nil {
+				return err
+			}
+			resp, message = left, left.EventNotification
+		}
 		if filer_pb.IsCreate(resp) {
 			return processCreateEvent(option, filerSource, *option.storageClass, client, mountedDir, remoteStorageMountLocation, resp, mustSend, renameSrc)
 		}
@@ -633,6 +643,44 @@ func reshapeCrossMountRename(mountedDir string, resp *filer_pb.SubscribeMetadata
 	default:
 		return nil, false
 	}
+}
+
+// beforeMount reports whether resp happened before mount, a location in the
+// mount table, was mounted. The time is known of mounts made since remote.mount
+// keeps it.
+func beforeMount(resp *filer_pb.SubscribeMetadataResponse, mount *remote_pb.RemoteStorageLocation) bool {
+	return cmp.Or(resp.MutationTsNs, resp.TsNs) < mount.GetMountedAtNs()
+}
+
+// leftByMount returns what an event from before the folder was mounted still
+// asks for, nil for nothing. The remote had no part in that history, and may
+// hold an object under a name that was deleted or renamed in it, so nothing is
+// deleted there. A file written then goes up as it is now, if it is still in the
+// folder, and of a versioned object only the latest version.
+func leftByMount(filerSource filer_pb.FilerClient, resp *filer_pb.SubscribeMetadataResponse) (*filer_pb.SubscribeMetadataResponse, error) {
+	message := resp.EventNotification
+	uploads := func(entry *filer_pb.Entry) bool { return filer.HasData(entry) || isWholeEmptyFile(entry) }
+	if message.NewEntry == nil || !uploads(message.NewEntry) {
+		return nil, nil
+	}
+	dir, name := message.NewParentPath, message.NewEntry.Name
+	if isVersionedPath(dir, name, false) {
+		parent, versionsFolder := util.FullPath(dir).DirAndName()
+		versions, err := currentEntry(filerSource, parent, versionsFolder)
+		if err != nil || string(versions.GetExtended()[s3_constants.ExtLatestVersionFileNameKey]) != name {
+			return nil, err
+		}
+	}
+	current, err := currentEntry(filerSource, dir, name)
+	if err != nil || current == nil || !uploads(current) {
+		return nil, err
+	}
+	return &filer_pb.SubscribeMetadataResponse{
+		Directory:         dir,
+		EventNotification: &filer_pb.EventNotification{NewEntry: current, NewParentPath: dir, Signatures: message.Signatures},
+		TsNs:              resp.TsNs,
+		MutationTsNs:      resp.MutationTsNs,
+	}, nil
 }
 
 // isUnderMount reports whether dir/name is the mounted directory or lies

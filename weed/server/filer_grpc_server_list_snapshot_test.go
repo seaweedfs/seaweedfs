@@ -12,6 +12,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 type captureListStream struct {
@@ -99,5 +100,41 @@ func TestListEntriesSnapshotBelowPeerWatermark(t *testing.T) {
 	}
 	if snapshotTsNs := stream.snapshotTsNs(t); snapshotTsNs > peerTsNs {
 		t.Fatalf("snapshot %d is past the peer's delivery watermark %d", snapshotTsNs, peerTsNs)
+	}
+}
+
+// The store of this filer has the changes of a peer with a store of its own as
+// far as that peer has brought them, however long ago that was. A read must not
+// be said to have the rest, or the client drops it when the peer is back.
+func TestReadsAreCompleteAsFarAsACopiedPeerIs(t *testing.T) {
+	copiedTsNs := time.Now().Add(-time.Hour).UnixNano()
+	for name, sharesStore := range map[string]bool{"a store of its own": false, "the same store": true} {
+		t.Run(name, func(t *testing.T) {
+			store := newRenameTestStore()
+			store.entries["/dir"] = newDirectoryEntry("/dir", 100)
+			f := newRenameTestFiler(t, store)
+			fs := &FilerServer{filer: f, option: &FilerOption{DirListingLimit: 1000}, entryLockTable: util.NewLockTable[util.FullPath]()}
+			ma := filer.NewMetaAggregator(f, "self:8888", nil)
+			f.MetaAggregator = ma
+			t.Cleanup(ma.Shutdown)
+			peer := pb.ServerAddress("peer:8888")
+			ma.TrackPeerForTesting(peer)
+			ma.NotePeerStoreForTesting(peer, sharesStore)
+			ma.ReportPeerWatermarksForTesting(peer, copiedTsNs, copiedTsNs)
+
+			stream := &captureListStream{}
+			if err := fs.ListEntries(&filer_pb.ListEntriesRequest{Directory: "/dir"}, stream); err != nil {
+				t.Fatalf("ListEntries: %v", err)
+			}
+			found, err := fs.LookupDirectoryEntry(context.Background(), &filer_pb.LookupDirectoryEntryRequest{Directory: "/", Name: "dir"})
+			if err != nil {
+				t.Fatalf("LookupDirectoryEntry: %v", err)
+			}
+			for read, tsNs := range map[string]int64{"listing": stream.snapshotTsNs(t), "lookup": found.LogTsNs} {
+				if complete := tsNs > copiedTsNs; complete != sharesStore {
+					t.Errorf("a %s claims to be complete through %v, the peer has brought its changes through %v", read, time.Unix(0, tsNs), time.Unix(0, copiedTsNs))
+				}
+			}
+		})
 	}
 }

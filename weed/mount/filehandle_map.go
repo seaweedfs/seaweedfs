@@ -6,7 +6,9 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"syscall"
 
+	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -201,12 +203,12 @@ func (i *FileHandleToInode) AcquireFileHandle(wfs *WFS, inode uint64, entry *fil
 // No new handle is made for an inode path does not lead to any more: an event
 // took the name off it. With the handle in the map it no longer can, unseen by
 // the handle: see moveUnopened.
-func (i *FileHandleToInode) AcquireCreatedFileHandle(wfs *WFS, path util.FullPath, inode uint64, entry *filer_pb.Entry, deferred, appendMode bool) (*FileHandle, FileHandleId, bool, bool) {
-	return i.acquireFileHandle(wfs, inode, entry, 0, 0, appendMode, nil, func(fh *FileHandle) bool {
+func (i *FileHandleToInode) AcquireCreatedFileHandle(wfs *WFS, path util.FullPath, inode uint64, entry *filer_pb.Entry, deferred bool, in *fuse.CreateIn) (*FileHandle, FileHandleId, bool, bool) {
+	return i.acquireFileHandle(wfs, inode, entry, 0, 0, in.Flags&syscall.O_APPEND != 0, nil, func(fh *FileHandle) bool {
 		if named, found := wfs.inodeToPath.GetInode(path); !found || named != inode {
 			return false
 		}
-		fh.installCreated(entry, deferred)
+		fh.installCreated(entry, deferred, createTruncatedBy(in))
 		return true
 	})
 }
@@ -230,9 +232,10 @@ func (i *FileHandleToInode) acquireFileHandle(wfs *WFS, inode uint64, entry *fil
 	i.Lock()
 	defer i.Unlock()
 	fh, found := i.inode2fh[inode]
-	if wfs.option.SSES3CSIWrite && observed != nil && observed != fh {
-		// The handle that supplied entry finished retiring during open.
-		// Rebuild the open from the post-rollback name and metadata.
+	if observed != nil && observed != fh {
+		// The handle that supplied entry finished retiring during open, and
+		// entry may be one the filer does not have (dropUnstoredCreate).
+		// Rebuild the open from the name and metadata as they are now.
 		return nil, 0, false, true
 	}
 	if !found {
@@ -328,6 +331,10 @@ func (i *FileHandleToInode) ReleaseByHandle(fh FileHandleId) *FileHandle {
 		// Fence before a reopen can see the inode without this handle.
 		if fhHandle.dirtyContent && !fhHandle.isDeleted {
 			(&contentPublication{failure: fhHandle.writebackContentError}).abandon()
+		}
+		if fhHandle.unpublishedCreate() {
+			// As above, until its entry is off the metadata cache.
+			return fhHandle
 		}
 		delete(i.inode2fh, inode)
 		i.dropRenamedTo(fhHandle)

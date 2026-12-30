@@ -98,6 +98,7 @@ func wantStoredMode(t *testing.T, fake *appendFiler, want uint32) {
 func TestAppendWithChmodAndUnreadableEntryKeepsMode(t *testing.T) {
 	shortFilerRetry(t)
 	wfs, fh, fake := newAppendFlush(t, true)
+	fake.bareReply = true
 	fchmodAppendHandle(t, wfs, fh, 0600)
 	fake.failLookups.Store(true)
 	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {

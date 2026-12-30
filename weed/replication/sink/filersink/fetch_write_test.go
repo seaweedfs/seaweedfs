@@ -1015,8 +1015,8 @@ func TestMissingSourceChunkGateConfirmedNotFound(t *testing.T) {
 	if gate.isPermanent(confirmed) {
 		t.Fatal("a first 404 must allow a brief recovery window")
 	}
-	// Only the short needle grace has elapsed, not the volume recovery grace.
-	fs.missingNeedles.Store("5617,01abc", time.Now().Add(-2*confirmedChunkMissingGrace))
+	// Only the short confirmed-missing grace has elapsed, not the volume recovery grace.
+	fs.confirmedMissingNeedles.Store("5617,01abc", time.Now().Add(-2*confirmedChunkMissingGrace))
 	if gate.isPermanent(util_http.ErrNotFound) {
 		t.Fatal("an ambiguous 404 must retain the volume recovery grace")
 	}
@@ -1036,6 +1036,42 @@ func TestMissingSourceChunkGateConfirmedNotFound(t *testing.T) {
 	fs.sourceServed("5617,01abc")
 	if fs.newMissingSourceChunkGate("5617,01abc").isPermanent(confirmed) {
 		t.Fatal("serving the missing needle must reset its recovery window")
+	}
+}
+
+// A confirmed missing-chunk answer must get its own grace: an ambiguous 404
+// for the same needle recorded earlier must not make the confirmed answer
+// permanent on sight.
+func TestMissingSourceChunkGateConfirmedGraceStartsOnConfirmedAnswer(t *testing.T) {
+	confirmed := fmt.Errorf("read part 5617,01abc: 404 Not Found: %w: %w", source.ErrChunkNotFound, util_http.ErrNotFound)
+	ambiguous := fmt.Errorf("read part 5617,01abc: 404 Not Found: %w", util_http.ErrNotFound)
+
+	fs := &FilerSink{}
+	gate := fs.newMissingSourceChunkGate("5617,01abc")
+	// The ambiguous 404 was first seen longer ago than the confirmed grace,
+	// though still inside the volume recovery grace.
+	fs.missingNeedles.Store("5617,01abc", time.Now().Add(-2*confirmedChunkMissingGrace))
+	if gate.isPermanent(ambiguous) {
+		t.Fatal("an ambiguous 404 must keep the volume recovery grace")
+	}
+	if gate.isPermanent(confirmed) {
+		t.Fatal("a confirmed missing needle must start its own grace, not inherit an older ambiguous 404")
+	}
+	if _, found := fs.confirmedMissingNeedles.Load("5617,01abc"); !found {
+		t.Fatal("a confirmed missing needle must record when it was first confirmed missing")
+	}
+	// The confirmed clock started on the confirmed answer: once its own grace
+	// has elapsed, it is permanent.
+	fs.confirmedMissingNeedles.Store("5617,01abc", time.Now().Add(-2*confirmedChunkMissingGrace))
+	if !gate.isPermanent(confirmed) {
+		t.Fatal("confirmed missing needle must expire after its own grace")
+	}
+	fs.sourceServed("5617,01abc")
+	if _, found := fs.confirmedMissingNeedles.Load("5617,01abc"); found {
+		t.Fatal("serving the needle must clear its confirmed wait")
+	}
+	if fs.newMissingSourceChunkGate("5617,01abc").isPermanent(confirmed) {
+		t.Fatal("serving the needle must reset its confirmed grace")
 	}
 }
 
@@ -1098,6 +1134,80 @@ func TestCreateEntryConfirmedMissingChunksUseShortGrace(t *testing.T) {
 	}
 }
 
+// A filer-proxied 404 without X-Volume-Not-Local is the needle lookup's answer:
+// the sink gives it the short confirmed-missing grace and skips it without the
+// source liveness probe, even when the probe would have succeeded.
+func TestCreateEntryProxiedUnmarked404UsesShortGraceWithoutProbe(t *testing.T) {
+	prevConfirmed, prevRecovery := confirmedChunkMissingGrace, sourceRecoveryGrace
+	confirmedChunkMissingGrace = 20 * time.Millisecond
+	sourceRecoveryGrace = 5 * time.Second
+	t.Cleanup(func() {
+		confirmedChunkMissingGrace, sourceRecoveryGrace = prevConfirmed, prevRecovery
+	})
+
+	const probeFid = "5616,01abc"
+	var probeHits atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get(util_http.ProxyChunkIdParam) == probeFid {
+			probeHits.Add(1)
+			_, _ = w.Write([]byte("chunk bytes"))
+			return
+		}
+		http.Error(w, "Not Found", http.StatusNotFound)
+	}))
+	defer proxy.Close()
+
+	entry := &filer_pb.Entry{
+		Name:       "x.bin",
+		Attributes: &filer_pb.FuseAttributes{Mtime: 5},
+		Chunks:     []*filer_pb.FileChunk{{FileId: "5617,02def", Size: 10}},
+	}
+	sourceListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sourceServer := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(sourceServer, &sourceFilerServer{entry: entry})
+	go sourceServer.Serve(sourceListener)
+	t.Cleanup(func() { sourceServer.Stop(); pb.InvalidateGrpcConnection(sourceListener.Addr().String()) })
+
+	filerSrc := &source.FilerSource{}
+	if err := filerSrc.DoInitialize(strings.TrimPrefix(proxy.URL, "http://"), sourceListener.Addr().String(), "/src", true); err != nil {
+		t.Fatalf("DoInitialize: %v", err)
+	}
+	filerSrc.SetGrpcDialOption(grpc.WithTransportCredentials(insecure.NewCredentials()))
+
+	dst, dstAddr := startRecordingFiler(t, nil)
+	fs := &FilerSink{
+		filerSource:    filerSrc,
+		dir:            "/dst",
+		grpcAddress:    dstAddr,
+		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		executor:       util.NewLimitedConcurrentExecutor(1),
+	}
+	fs.SetUploader(operation.NewUploaderWithHttpClient(http.DefaultClient))
+	fs.rememberServed(probeFid)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- fs.CreateEntry("/dst/x.bin", entry, nil)
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("an unmarked proxied 404 should be skipped after the short grace: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("unmarked proxied 404 waited for the volume recovery grace")
+	}
+	if hits := probeHits.Load(); hits != 0 {
+		t.Fatalf("a confirmed missing needle must not run the liveness probe, got %d probe read(s)", hits)
+	}
+	if dst.creates.Load() != 0 {
+		t.Fatal("missing chunk data must not be committed to the destination")
+	}
+}
+
 // Once the source has lost a chunk for good, holding the sync offset for its
 // entry only stops every later event from ever being checkpointed: the bytes are
 // not coming back. Skip it loudly instead — but only while the source is
@@ -1110,8 +1220,7 @@ func TestOnReplicateChunkErrorMissingSourceChunk(t *testing.T) {
 
 	t.Run("source still serving", func(t *testing.T) {
 		fs := &FilerSink{filerSource: startSourceFiler(t, 5, liveVolume(t), "5616"), dir: "/dst"}
-		served := probe
-		fs.lastServedFileId.Store(&served)
+		fs.rememberServed(probe)
 
 		if err := fs.onReplicateChunkError("/dst/x.bin", liveEntry, missing); err != nil {
 			t.Fatalf("expected the entry to be skipped, got %v", err)
@@ -1127,7 +1236,20 @@ func TestOnReplicateChunkErrorMissingSourceChunk(t *testing.T) {
 		}
 	})
 
-	t.Run("proxied 404 still needs the probe", func(t *testing.T) {
+	t.Run("confirmed missing chunk through the proxy needs no probe", func(t *testing.T) {
+		proxied := &source.FilerSource{}
+		if err := proxied.DoInitialize("127.0.0.1:1", "127.0.0.1:1", "/src", true); err != nil {
+			t.Fatalf("DoInitialize: %v", err)
+		}
+		fs := &FilerSink{filerSource: proxied, dir: "/dst"}
+		notFound := fmt.Errorf("copy 5617,02def: %w: %w", errSourceChunkMissing, source.ErrChunkNotFound)
+
+		if err := fs.onReplicateChunkError("/dst/x.bin", liveEntry, notFound); err != nil {
+			t.Fatalf("a confirmed missing needle through the proxy needs no probe, got %v", err)
+		}
+	})
+
+	t.Run("ambiguous proxied 404 still needs the probe", func(t *testing.T) {
 		proxied := &source.FilerSource{}
 		if err := proxied.DoInitialize("127.0.0.1:1", "127.0.0.1:1", "/src", true); err != nil {
 			t.Fatalf("DoInitialize: %v", err)
@@ -1136,14 +1258,13 @@ func TestOnReplicateChunkErrorMissingSourceChunk(t *testing.T) {
 		notFound := fmt.Errorf("copy 5617,02def: %w: %w", errSourceChunkMissing, util_http.ErrNotFound)
 
 		if err := fs.onReplicateChunkError("/dst/x.bin", liveEntry, notFound); !errors.Is(err, errSourceChunkMissing) {
-			t.Fatalf("a filer-proxied 404 also covers missing locations, so it must not skip without the probe, got %v", err)
+			t.Fatalf("a proxied 404 marked not-local only also covers missing locations, so it must not skip without the probe, got %v", err)
 		}
 	})
 
 	t.Run("source locating nothing", func(t *testing.T) {
 		fs := &FilerSink{filerSource: startSourceFiler(t, 5, ""), dir: "/dst"}
-		served := probe
-		fs.lastServedFileId.Store(&served)
+		fs.rememberServed(probe)
 
 		if err := fs.onReplicateChunkError("/dst/x.bin", liveEntry, missing); !errors.Is(err, errSourceChunkMissing) {
 			t.Fatalf("expected the error to be held for a retry, got %v", err)
@@ -1159,8 +1280,7 @@ func TestOnReplicateChunkErrorMissingSourceChunk(t *testing.T) {
 			filerSource: startSourceFiler(t, 5, strings.TrimPrefix(gone.URL, "http://"), "5616"),
 			dir:         "/dst",
 		}
-		served := probe
-		fs.lastServedFileId.Store(&served)
+		fs.rememberServed(probe)
 
 		if err := fs.onReplicateChunkError("/dst/x.bin", liveEntry, missing); !errors.Is(err, errSourceChunkMissing) {
 			t.Fatalf("a volume the master lists but no server answers must not license a skip, got %v", err)
@@ -1174,6 +1294,66 @@ func TestOnReplicateChunkErrorMissingSourceChunk(t *testing.T) {
 			t.Fatalf("expected the error to be held with no probe to check, got %v", err)
 		}
 	})
+
+	t.Run("newest probe down, an older one of another volume serving", func(t *testing.T) {
+		fs := &FilerSink{filerSource: startSourceFiler(t, 5, liveVolume(t), "5616"), dir: "/dst"}
+		fs.rememberServed(probe)
+		fs.rememberServed("5618,03abc")
+
+		if err := fs.onReplicateChunkError("/dst/x.bin", liveEntry, missing); err != nil {
+			t.Fatalf("one probe the source still serves shows it is not an outage, got %v", err)
+		}
+	})
+
+	t.Run("restarted with the probes of its previous run", func(t *testing.T) {
+		fs := &FilerSink{filerSource: startSourceFiler(t, 5, liveVolume(t), "5616"), dir: "/dst"}
+		fs.SeedServedChunks([]string{"5618,03abc", probe})
+
+		if err := fs.onReplicateChunkError("/dst/x.bin", liveEntry, missing); err != nil {
+			t.Fatalf("a restarted sync that has served nothing yet must still skip, got %v", err)
+		}
+	})
+
+	t.Run("restarted, the source serving none of the probes", func(t *testing.T) {
+		fs := &FilerSink{filerSource: startSourceFiler(t, 5, ""), dir: "/dst"}
+		fs.SeedServedChunks([]string{"5618,03abc", probe})
+
+		if err := fs.onReplicateChunkError("/dst/x.bin", liveEntry, missing); !errors.Is(err, errSourceChunkMissing) {
+			t.Fatalf("expected the error to be held while no probe can be read, got %v", err)
+		}
+	})
+}
+
+// The probes are the newest served chunks, one per volume and at most
+// maxServedProbes; those taken from a previous run never push out a chunk served
+// since.
+func TestServedChunksOnePerVolume(t *testing.T) {
+	fs := &FilerSink{}
+	fs.rememberServed("1,01")
+	fs.rememberServed("2,01")
+	fs.rememberServed("1,02")
+	require.Equal(t, []string{"1,02", "2,01"}, fs.ServedChunks())
+
+	fs = &FilerSink{}
+	for v := 1; v <= maxServedProbes+2; v++ {
+		fs.rememberServed(fmt.Sprintf("%d,01", v))
+	}
+	fs.rememberServed("3,02")
+	fs.rememberServed("3,03")
+	require.Equal(t, []string{"3,03", "10,01", "9,01", "8,01", "7,01", "6,01", "5,01", "4,01"}, fs.ServedChunks())
+
+	fs = &FilerSink{}
+	fs.rememberServed("7,05")
+	fs.SeedServedChunks([]string{"7,01", "", "8,01", "8,02"})
+	require.Equal(t, []string{"7,05", "8,01"}, fs.ServedChunks())
+
+	seeds := make([]string, 0, maxServedProbes+2)
+	for v := 1; v <= maxServedProbes+2; v++ {
+		seeds = append(seeds, fmt.Sprintf("%d,01", v))
+	}
+	fs.SeedServedChunks(seeds)
+	require.Len(t, fs.ServedChunks(), maxServedProbes)
+	require.Equal(t, "7,05", fs.ServedChunks()[0])
 }
 
 // An incremental sink's dated target keys cannot be mapped back to a source path,
