@@ -1,10 +1,13 @@
 package erasure_coding_test
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
@@ -63,5 +66,26 @@ func TestScrubLocal_ReportsGenuineSizeCorruption(t *testing.T) {
 	ecv := setupScrubLocalVolume(t, shard0)
 	if _, _, errs := ecv.ScrubLocal(); len(errs) == 0 {
 		t.Fatal("a non-zero size mismatch is genuine corruption and must be reported")
+	}
+}
+
+func TestScrubLocal_DoesNotBlameAShardOfADiskThatHangs(t *testing.T) {
+	hangTime := backend.DiskHangTime
+	backend.DiskHangTime = 20 * time.Millisecond
+	defer func() { backend.DiskHangTime = hangTime }()
+	ecv := setupScrubLocalVolume(t, make([]byte, 256))
+	reads := backend.DiskReadsOf(filepath.Dir(ecv.Shards[0].FileName()))
+	for range backend.MaxDiskReads {
+		if err := reads.Begin(); err != nil {
+			t.Fatal(err)
+		}
+		defer reads.End()
+	}
+	_, broken, errs := ecv.ScrubLocal()
+	if len(broken) != 0 {
+		t.Fatalf("a refused read says nothing about the shard, got %v", broken)
+	}
+	if !errors.Is(errors.Join(errs...), backend.ErrDiskHangs) {
+		t.Fatalf("the refused read must be reported, got %v", errs)
 	}
 }

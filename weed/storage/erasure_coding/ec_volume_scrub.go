@@ -273,6 +273,10 @@ func (ecv *EcVolume) ScrubLocal() (int64, []*volume_server_pb.EcShardInfo, []err
 				cacheDroppers[sid] = backend.NewReadCacheDropper(shard.ecdFile, backend.BackgroundOpEcScrub, false)
 			}
 			cacheDroppers[sid].Done(soffset, int64(got))
+			if errors.Is(err, backend.ErrDiskHangs) {
+				errs = append(errs, fmt.Errorf("read chunk %d/%d for needle %d from local shard %d: %w", i+1, len(locations), id, sid, err))
+				continue
+			}
 			if err != nil {
 				flagShardBroken(shard, "failed to read chunk %d/%d for needle %d from local shard %d at offset %d: %v", i+1, len(locations), id, sid, soffset, err)
 				continue
