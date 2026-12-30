@@ -73,6 +73,7 @@ func TestCompactFullBinsKeepOrder(t *testing.T) {
 		{"by the bounds", table.UnsortedSortOrder, equalSizes(90, 17), 84},
 		{"by the sort order", sortOrder, equalSizes(90, 17), 84},
 		{"by the sort order, around a large file", sortOrder, aroundLarge, 14 + 63},
+		{"a full run and a small file beyond a large one", sortOrder, []int64{44, 44, 200, 1}, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			meta, err := table.NewMetadata(newTestSchema(), iceberg.UnpartitionedSpec, tc.order, "s3://tb/ns/tbl", nil)

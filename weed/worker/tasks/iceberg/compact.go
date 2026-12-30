@@ -768,14 +768,16 @@ func buildPlannedCompactionBins(entries []iceberg.ManifestEntry, targetSize int6
 	// format) cannot veto ordering for the ones that can.
 	var result []compactionBin
 	for groupKey, bin := range groups {
-		if len(bin.Entries) < minFiles && (!fullBins || bin.TotalSize <= targetSize && !worth(*bin)) {
+		if len(bin.Entries) < minFiles && !fullBins {
 			continue
 		}
 		order := compactionOrderFor(meta, bin.Entries, plan)
 		order.sortEntries(bin.Entries)
 		cuts := order.cutsAround(bin.Entries, outside[groupKey])
 		if bin.TotalSize <= targetSize && len(cuts) == 0 {
-			result = append(result, *bin)
+			if worth(*bin) {
+				result = append(result, *bin)
+			}
 		} else if order != nil {
 			runs, leftover := splitOrderedBin(*bin, targetSize, worth, cuts)
 			result = append(result, runs...)
