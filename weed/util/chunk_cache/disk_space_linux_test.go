@@ -109,6 +109,7 @@ func TestGivingBackFreesAnEarlierVersionsPreallocation(t *testing.T) {
 	if err := os.Chtimes(name, old, old); err != nil {
 		t.Fatal(err)
 	}
+	noteBoot(dir, currentBootId())
 
 	cache := NewTieredChunkCache(2*1024, dir, 1024, 1024, minFreeSpace(t, "10"))
 	defer cache.Shutdown()

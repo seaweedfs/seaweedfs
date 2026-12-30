@@ -51,6 +51,9 @@ type FileHandle struct {
 	// kernelSizeReply numbers the last attribute reply kernelSize accounts for,
 	// under openMtimeMu.
 	kernelSizeReply uint64
+	// formerEnd is the page the kernel is to drop before it is told that
+	// another client made the file longer.
+	formerEnd formerEnd
 
 	// cache file has been written to
 	pendingAppend       bool
@@ -122,7 +125,8 @@ type FileHandle struct {
 	// had unflushed writes: the handle keeps it, and its flushes fail.
 	takenName atomic.Value // util.FullPath
 	// openedToWrite is the time of the last open for writing, in Unix
-	// nanoseconds: see awaitTakenName.
+	// nanoseconds, or zero once the filer has stored the file at its name
+	// since: see awaitTakenName.
 	openedToWrite atomic.Int64
 	// dirSaved is closed once the times are saved that the file's create gave
 	// its directory, when its flushes wait for that: see awaitDirSaved.
@@ -330,8 +334,7 @@ func (fh *FileHandle) installAckedEntry(entry *filer_pb.Entry, versionTsNs int64
 	if !provablyOtherClock && versionTsNs <= fh.entryVersionTsNs.Load() {
 		return
 	}
-	fh.keepFormer(entry)
-	fh.SetEntry(entry)
+	fh.takePeerEntry(entry)
 	fh.setAuthoritativeBase(proto.Clone(entry).(*filer_pb.Entry))
 	fh.advanceEntryVersion(versionTsNs, signature)
 }
@@ -346,6 +349,7 @@ func (fh *FileHandle) rebaseEntry(merged, sent *filer_pb.Entry) {
 	}
 	merged = proto.Clone(merged).(*filer_pb.Entry)
 	filer_pb.AfterEntryDeserialization(merged.Chunks)
+	defer fh.beforeLonger(merged)()
 	fh.wfs.readAuth.Track(fh.FullPath(), merged.Chunks)
 	fh.writeAfterTsNs.Store(max(fh.writeAfterTsNs.Load(), filer.LatestModifiedTsNs(merged.Chunks)))
 	// merged's digest does not count bytes the handle holds beyond sent

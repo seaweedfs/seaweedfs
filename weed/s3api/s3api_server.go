@@ -167,6 +167,8 @@ type S3ApiServer struct {
 	// teardown waits on context.Background() fetches. The chunkCache field
 	// is nil in this commit; a follow-up wires in an in-memory chunk cache.
 	readerCache *filer.ReaderCache
+	// archives has the indexes of the archives read into.
+	archives *archiveCache
 
 	// ownerIndexReady caches the presence of the owner index backfill marker.
 	ownerIndexReady atomic.Bool
@@ -227,12 +229,31 @@ func isWildcardHost(host string) bool {
 	return ip != nil && ip.IsUnspecified()
 }
 
+// metadataFollowStart is where the subscription to the metadata log starts: how
+// far the reads of the filer go now.
+func metadataFollowStart(option *S3ApiServerOption) int64 {
+	startTsNs := time.Now().UnixNano()
+	if err := pb.WithOneOfGrpcFilerClients(false, option.Filers, option.GrpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		tsNs, err := filer_pb.LogPosition(ctx, client, "/")
+		if tsNs > 0 {
+			startTsNs = tsNs
+		}
+		return err
+	}); err != nil {
+		glog.Warningf("the filer does not say where to follow its changes from, starting at the time here: %v", err)
+	}
+	return startTsNs
+}
+
 func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, explicitStore string) (s3ApiServer *S3ApiServer, err error) {
 	if len(option.Filers) == 0 {
 		return nil, fmt.Errorf("at least one filer address is required")
 	}
 
-	startTsNs := time.Now().UnixNano()
+	// Before the first read that the subscription keeps current.
+	startTsNs := metadataFollowStart(option)
 
 	v := util.GetViper()
 	signingKey := v.GetString("jwt.filer_signing.key")
@@ -404,6 +425,7 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 		inFlightDataLimitCond: sync.NewCond(new(sync.Mutex)),
 		cipher:                option.Cipher,
 		readerCache:           readerCache,
+		archives:              newArchiveCache(archiveCacheBytes),
 	}
 
 	if len(option.Filers) > 0 {
@@ -447,13 +469,7 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 		_, code := s3ApiServer.getBucketConfig(bucket)
 		return code
 	}
-	iam.objectEntryForPolicy = func(r *http.Request, bucket, object string) (map[string][]byte, bool) {
-		entry, err := s3ApiServer.resolveObjectEntry(bucket, object, r.URL.Query().Get("versionId"))
-		if err != nil {
-			return nil, errors.Is(err, filer_pb.ErrNotFound) || status.Code(err) == codes.NotFound
-		}
-		return entry.GetExtended(), true
-	}
+	iam.objectEntryForPolicy = s3ApiServer.objectEntryForPolicy
 	// Through the bucket config cache (positive and negative entries), which
 	// the IAM path above has often just filled: a denied request costs no
 	// extra filer lookup when the answer is cached.

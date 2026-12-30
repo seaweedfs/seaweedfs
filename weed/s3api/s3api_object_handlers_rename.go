@@ -500,12 +500,15 @@ func (s3a *S3ApiServer) renameKeyHoldingNestedKeys(bucket, srcObject, dstObject 
 	keepChunkPrecedence(chunks, srcEntry.GetChunks())
 	entryChunks := s3a.manifestizeChunks(string(dstPath), bucket, 0, chunks)
 
-	if err := s3a.mkFile(dstDir, dstName, entryChunks, func(entry *filer_pb.Entry) {
+	if err := s3a.mkFileOnce(dstDir, dstName, entryChunks, func(entry *filer_pb.Entry) {
 		copyEntryToTarget(entry, srcEntry)
 		entry.Chunks = entryChunks
 	}); err != nil {
 		glog.Errorf("RenameObject %s: write %s: %v", bucket, dstObject, err)
-		s3a.deleteOrphanedChunks(context.Background(), copyOwnedChunks(srcEntry.GetChunks(), chunks, entryChunks))
+		// Any other failure can follow a stored destination, which holds the copies.
+		if mountCreateRefused(err) || errors.Is(err, errFilerConnNotReady) {
+			s3a.deleteOrphanedChunks(context.Background(), copyOwnedChunks(srcEntry.GetChunks(), chunks, entryChunks))
+		}
 		return filerErrorToS3Error(err)
 	}
 

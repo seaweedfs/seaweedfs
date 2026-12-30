@@ -61,6 +61,7 @@ import (
 //	kernelSize                  dropped: not known until the next attribute reply.
 //	kernelSizeSince             dropped with it.
 //	kernelSizeReply             dropped with it.
+//	formerEnd                   dropped: a notify on its way.
 //	writeAfterTsNs              rebuilt from the entry's chunks, which hold those of the handle's
 //	                            writes: dirtyPages is empty.
 //	writebackContentError       rebuilt: bound to the per-inode flag in wfs.writebackContentErrors,

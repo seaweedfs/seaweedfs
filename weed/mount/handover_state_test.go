@@ -872,7 +872,7 @@ func TestHandoverClassifiesEveryHandleField(t *testing.T) {
 	classified := map[string]map[string]string{
 		"FileHandle": {
 			"fh": "crosses", "counter": "crosses", "fhs": "crosses", "entry": "crosses", "entryLock": "rebuilt",
-			"entryChunkGroup": "rebuilt", "former": "dropped", "kernelSize": "dropped", "kernelSizeSince": "dropped", "kernelSizeReply": "dropped", "inode": "crosses", "wfs": "rebuilt", "pendingAppend": "crosses",
+			"entryChunkGroup": "rebuilt", "former": "dropped", "formerEnd": "dropped", "kernelSize": "dropped", "kernelSizeSince": "dropped", "kernelSizeReply": "dropped", "inode": "crosses", "wfs": "rebuilt", "pendingAppend": "crosses",
 			"pendingAppendOffset": "crosses", "writebackContentError": "rebuilt", "dirtyMetadata": "crosses",
 			"sseStage": "empty", "sseWriteErr": "empty", "sseCreate": "empty",
 			"dirtyContent": "crosses", "dirtyPages": "empty", "reader": "rebuilt", "contentType": "crosses",
@@ -1013,6 +1013,7 @@ func TestHandoverContinuesListingInProgress(t *testing.T) {
 // its own start time and miss what happened in between.
 func TestHandoverCarriesTheSubscriptionStart(t *testing.T) {
 	src := newHandoverWFS(t)
+	startFakeFiler(t, src, &positionFiler{})
 	before := time.Now().UnixNano()
 	startTime, _ := src.metadataFollowStart()
 	started := startTime.UnixNano()

@@ -50,6 +50,9 @@ func (c *commandFsMetaNotify) Do(args []string, commandEnv *CommandEnv, writer i
 	util.LoadConfiguration("notification", true)
 	v := util.GetViper()
 	notification.LoadConfiguration(v, "notification.")
+	if notification.Queue == nil {
+		return fmt.Errorf("fs.meta.notify needs a message queue enabled in notification.toml")
+	}
 
 	var dirCount, fileCount uint64
 

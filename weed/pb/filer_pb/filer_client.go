@@ -11,6 +11,9 @@ import (
 	"strings"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -60,6 +63,26 @@ func GetEntry(ctx context.Context, filerClient FilerClient, fullFilePath util.Fu
 	})
 
 	return
+}
+
+// LogPosition returns how far into the metadata log the filer's reads go: they
+// show every change up to there, and what they do not show yet comes after it.
+// A client that keeps what it reads follows the log from the position it took
+// before its first read. The time on its own clock is no such position: the
+// clock can be ahead of the filer's, and the filer can still be behind other
+// filers, whose changes keep the time they were made at.
+//
+// It comes with the lookup of "/", which is not stored. The lookup of another
+// entry tells the position of its last change if that is later, and an earlier
+// change to something else can still be on its way then. A client that may only
+// read below dir lists dir instead: the position of a listing is not raised by
+// what it shows. A filer that does not tell the position gives 0.
+func LogPosition(ctx context.Context, client SeaweedFilerClient, dir util.FullPath) (tsNs int64, err error) {
+	resp, err := client.LookupDirectoryEntry(ctx, &LookupDirectoryEntryRequest{Directory: "/"})
+	if status.Code(err) == codes.PermissionDenied && dir != "/" {
+		return DoSeaweedListWithSnapshot(ctx, client, dir, "", func(*Entry, bool) error { return nil }, "", false, 1, 0)
+	}
+	return resp.GetLogTsNs(), err
 }
 
 // ListSnapshotTsNsTrailerKey carries the listing snapshot in the ListEntries

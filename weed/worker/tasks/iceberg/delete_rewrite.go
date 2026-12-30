@@ -52,7 +52,11 @@ func hasEligibleDeleteRewrite(
 	meta table.Metadata,
 	predicate *partitionPredicate,
 ) (bool, error) {
-	groups, _, err := collectDeleteRewriteGroups(ctx, filerClient, bucketName, dataPath, manifests, specByID(meta), meta.CurrentSchema())
+	specs, schema := specByID(meta), manifestSchema(meta)
+	if checkManifestSpecs(deleteManifestsOf(manifests), specs, schema) != nil {
+		return false, nil // the rewrite would skip the table
+	}
+	groups, _, err := collectDeleteRewriteGroups(ctx, filerClient, bucketName, dataPath, manifests, specs, schema)
 	if err != nil {
 		return false, err
 	}
@@ -305,7 +309,10 @@ func (h *Handler) rewritePositionDeleteFiles(
 	}
 
 	specs := specByID(meta)
-	schema := meta.CurrentSchema()
+	schema := manifestSchema(meta)
+	if err := checkManifestSpecs(deleteManifestsOf(manifests), specs, schema); err != nil {
+		return fmt.Sprintf("rewrite_position_delete_files skipped: %v", err), nil, nil
+	}
 
 	var dataManifests []iceberg.ManifestFile
 	var allEqualityEntries []iceberg.ManifestEntry
@@ -545,7 +552,7 @@ func (h *Handler) rewritePositionDeleteFiles(
 			manifestPath,
 			version,
 			spec,
-			meta.CurrentSchema(),
+			schema,
 			newSnapID,
 			specEntriesMap[specID].entries,
 			iceberg.ManifestContentDeletes,

@@ -7,6 +7,7 @@ import (
 	"crypto/md5"
 	crand "crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -1197,6 +1198,62 @@ func TestIsUploadOverloaded(t *testing.T) {
 				t.Fatalf("IsUploadOverloaded(%v) = %v, want %v", tc.err, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestUploadRefusals(t *testing.T) {
+	const size = 1000
+	testCases := []struct {
+		name        string
+		status      int
+		answer      string
+		rejected    bool
+		interrupted bool
+	}{
+		{"over the size limit", 400, "file over the limited 999 bytes", true, false},
+		{"413", 413, "too large", true, false},
+		{"Go idle timeout", 400, "read tcp 127.0.0.1:8080->127.0.0.1:48518: i/o timeout", false, true},
+		{"Go cut connection", 400, "multipart: NextPart: unexpected EOF", false, true},
+		{"Rust body error", 400, "read body: error reading a body from connection", false, true},
+		{"Rust body error with a size limit", 400, "file over the limited 1000 bytes", false, true},
+		{"checksum mismatch", 400, "Content-MD5 did not match md5 of file data", false, false},
+		{"401", 401, "wrong jwt", false, false},
+		{"403", 403, "denied", false, false},
+		{"404", 404, "not found", false, false},
+		{"408", 408, "timeout", false, false},
+		{"409", 409, "read only", false, false},
+		{"429", 429, "upload limit", false, false},
+		{"500", 500, "write to replica: i/o timeout", false, false},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				io.Copy(io.Discard, r.Body)
+				w.WriteHeader(tc.status)
+				json.NewEncoder(w).Encode(map[string]string{"error": tc.answer})
+			}))
+			defer server.Close()
+			_, err := NewUploaderWithHttpClient(server.Client()).UploadData(context.Background(), make([]byte, size), &UploadOption{
+				UploadUrl:         server.URL + "/unavailable/3,01637037d6",
+				IsInputCompressed: true,
+				MaxAttempts:       1,
+			})
+			if err == nil {
+				t.Fatal("the upload succeeded")
+			}
+			err = fmt.Errorf("upload data: %w", err)
+			if got := IsUploadRejected(err); got != tc.rejected {
+				t.Errorf("IsUploadRejected(%v) = %v, want %v", err, got, tc.rejected)
+			}
+			if got := IsUploadBodyInterrupted(err); got != tc.interrupted {
+				t.Errorf("IsUploadBodyInterrupted(%v) = %v, want %v", err, got, tc.interrupted)
+			}
+		})
+	}
+	for _, err := range []error{nil, errors.New("400 file over the limited 1 bytes")} {
+		if IsUploadRejected(err) || IsUploadBodyInterrupted(err) {
+			t.Errorf("%v is no answer of a volume server", err)
+		}
 	}
 }
 

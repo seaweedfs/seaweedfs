@@ -288,10 +288,53 @@ func TestProxyKeepsTheOwnersHeaders(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	recorder.Header().Set("Access-Control-Allow-Origin", "*")
 	err := (&FilerServer{}).proxyToFiler(recorder, httptest.NewRequest(http.MethodGet, "/buckets/b/a%2Fb%20c?x=y", nil),
-		pb.ServerAddress(strings.TrimPrefix(owner.URL, "http://")), 7)
+		pb.ServerAddress(strings.TrimPrefix(owner.URL, "http://")), "7")
 	require.NoError(t, err)
 	require.Equal(t, http.StatusTeapot, recorder.Code)
 	require.Equal(t, []string{"*"}, recorder.Header().Values("Access-Control-Allow-Origin"))
+}
+
+// movingContext calls move once atBucketOwner has read the owner of the bucket.
+type movingContext struct {
+	context.Context
+	move func()
+}
+
+func (c movingContext) Value(key any) any {
+	if key == (filerCopiesKey{}) {
+		c.move()
+	}
+	return c.Context.Value(key)
+}
+
+func TestUploadWhileItsBucketMoves(t *testing.T) {
+	var stored []byte
+	next := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		stored, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer next.Close()
+	master := &shardMaster{leaseMs: 10_000}
+	address := startFakeMasterServerForLeaderLookup(t, master)
+	fs, before := newShardTestFiler(t, address), newShardTestFiler(t, address)
+	previous := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		before.proxyToBucketOwner(w, r, func(http.ResponseWriter, *http.Request) { t.Error("served by the previous owner") })
+	}))
+	defer previous.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	master.set(1, pb.ServerAddress(strings.TrimPrefix(previous.URL, "http://")), 10_000)
+	require.NoError(t, fs.renewBucketLease(ctx))
+	move := sync.OnceFunc(func() {
+		master.set(2, pb.ServerAddress(strings.TrimPrefix(next.URL, "http://")), 10_000)
+		require.NoError(t, fs.renewBucketLease(ctx))
+		require.NoError(t, before.renewBucketLease(ctx))
+	})
+	recorder := httptest.NewRecorder()
+	fs.proxyToBucketOwner(recorder, httptest.NewRequest(http.MethodPut, "/buckets/b/f", strings.NewReader("data")).WithContext(movingContext{ctx, move}), nil)
+	require.Equal(t, http.StatusCreated, recorder.Code, recorder.Body)
+	require.Equal(t, "data", string(stored))
 }
 
 func TestReadOnlyPortSendsOnlyReadsToTheOwner(t *testing.T) {

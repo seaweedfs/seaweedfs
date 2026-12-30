@@ -49,7 +49,8 @@ func TestTakeoverFollowsTheLogFromAFewMinutesBackAtMost(t *testing.T) {
 				wfs.handoverMetaIsStreamPosition = tc.streamPosition
 				wfs.metaCache.NoteSubscribedTsNs(wfs.handoverMetaTsNs) // as the import does
 			}
-			wfs.startMetadataFollow(&meta_cache.MetadataFollower{
+			startTime, skipped := wfs.metadataFollowStart()
+			wfs.startMetadataFollow(startTime, skipped, &meta_cache.MetadataFollower{
 				PathPrefixToWatch: "/etc/seaweedfs/",
 				ProcessEventFn:    func(*filer_pb.SubscribeMetadataResponse) error { return nil },
 			})

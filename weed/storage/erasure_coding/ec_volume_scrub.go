@@ -48,6 +48,7 @@ func (ecv *EcVolume) ChecksumScrub() (blocksScanned int64, brokenShards []*volum
 
 	blockSize := int64(prot.BlockSize)
 	var broken []*EcVolumeShard
+	unverified := make(map[ShardId]bool) // broken, or not read to the end
 	for _, shard := range ecv.Shards {
 		entry := shardChecksums(prot, uint32(shard.ShardId))
 		if entry == nil {
@@ -73,9 +74,11 @@ func (ecv *EcVolume) ChecksumScrub() (blocksScanned int64, brokenShards []*volum
 			n, rerr := shard.ReadAt(buf[:toRead], offset)
 			cacheDropper.Done(offset, int64(n))
 			if rerr != nil || int64(n) != toRead {
-				errs = append(errs, fmt.Errorf("ec volume %d shard %d: read block %d at %d: %v (got %d/%d)",
+				errs = append(errs, fmt.Errorf("ec volume %d shard %d: read block %d at %d: %w (got %d/%d)",
 					ecv.VolumeId, shard.ShardId, i, offset, rerr, n, toRead))
-				shardBad = true
+				// a refused read says nothing about the shard, which ec.rebuild would delete
+				shardBad = shardBad || !errors.Is(rerr, backend.ErrDiskHangs)
+				unverified[shard.ShardId] = true
 				break
 			}
 			if uint32(needle.NewCRC(buf[:n])) != want[i] {
@@ -107,20 +110,19 @@ func (ecv *EcVolume) ChecksumScrub() (blocksScanned int64, brokenShards []*volum
 	// truly corrupt; the rest are stale-sidecar false positives we must not
 	// quarantine. This is the arbiter that makes auto-repair safe.
 	if ecv.ECContext != nil && len(broken) > 0 {
-		brokenSet := make(map[ShardId]bool, len(broken))
 		for _, s := range broken {
-			brokenSet[s.ShardId] = true
+			unverified[s.ShardId] = true
 		}
 		cleanCount := 0
 		for _, s := range ecv.Shards {
-			if !brokenSet[s.ShardId] {
+			if !unverified[s.ShardId] {
 				cleanCount++
 			}
 		}
 		if cleanCount >= ecv.ECContext.DataShards {
 			confirmed := make([]*EcVolumeShard, 0, len(broken))
 			for _, s := range broken {
-				corrupt, aerr := ecv.rsConfirmsShardCorrupt(s.ShardId, brokenSet, blockSize)
+				corrupt, aerr := ecv.rsConfirmsShardCorrupt(s.ShardId, unverified, blockSize)
 				if aerr != nil {
 					// Could not arbitrate this shard; stay conservative and keep it.
 					errs = append(errs, fmt.Errorf("ec volume %d shard %d: RS arbitration failed: %v", ecv.VolumeId, s.ShardId, aerr))
@@ -148,12 +150,12 @@ func (ecv *EcVolume) ChecksumScrub() (blocksScanned int64, brokenShards []*volum
 }
 
 // rsConfirmsShardCorrupt reconstructs targetId from the verified-clean local
-// shards (all local shards except those in brokenSet) and compares the result
+// shards (all local shards except those in unverified) and compares the result
 // to targetId's on-disk bytes block-by-block. It returns true only if
 // Reed-Solomon disagrees with the disk (the shard is genuinely corrupt); a full
 // match means the shard is fine and its sidecar block is stale. The caller
 // guarantees at least DataShards clean shards are local before invoking this.
-func (ecv *EcVolume) rsConfirmsShardCorrupt(targetId ShardId, brokenSet map[ShardId]bool, blockSize int64) (bool, error) {
+func (ecv *EcVolume) rsConfirmsShardCorrupt(targetId ShardId, unverified map[ShardId]bool, blockSize int64) (bool, error) {
 	enc, err := ecv.ECContext.CreateEncoder()
 	if err != nil {
 		return false, err
@@ -177,11 +179,11 @@ func (ecv *EcVolume) rsConfirmsShardCorrupt(targetId ShardId, brokenSet map[Shar
 		if rem := size - offset; rem < n {
 			n = rem
 		}
-		// Fill clean local shards; nil for the target and any broken/absent shard
+		// Fill clean local shards; nil for the target and any unverified/absent shard
 		// so Reconstruct regenerates the target from the trusted inputs.
 		for id := 0; id < total; id++ {
 			sid := ShardId(id)
-			if sid == targetId || brokenSet[sid] {
+			if sid == targetId || unverified[sid] {
 				buffers[id] = nil
 				continue
 			}
@@ -271,6 +273,10 @@ func (ecv *EcVolume) ScrubLocal() (int64, []*volume_server_pb.EcShardInfo, []err
 				cacheDroppers[sid] = backend.NewReadCacheDropper(shard.ecdFile, backend.BackgroundOpEcScrub, false)
 			}
 			cacheDroppers[sid].Done(soffset, int64(got))
+			if errors.Is(err, backend.ErrDiskHangs) {
+				errs = append(errs, fmt.Errorf("read chunk %d/%d for needle %d from local shard %d: %w", i+1, len(locations), id, sid, err))
+				continue
+			}
 			if err != nil {
 				flagShardBroken(shard, "failed to read chunk %d/%d for needle %d from local shard %d at offset %d: %v", i+1, len(locations), id, sid, soffset, err)
 				continue

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use clap::Parser;
 use fuser::MountOption;
-use sw_client::FilerClient;
+use sw_client::{FilerClient, Security};
 
 use sw_fuse::fs;
 use sw_fuse::inode::InodeMap;
@@ -90,9 +90,10 @@ fn main() -> Result<()> {
         .build()
         .context("building tokio runtime")?;
 
+    let security = Arc::new(Security::load()?);
     log::info!("connecting to filer {}", args.filer);
     let (client, config) = runtime.block_on(async {
-        let mut c = FilerClient::connect(&args.filer).await?;
+        let mut c = FilerClient::connect_with(&args.filer, &security).await?;
         let cfg = c.get_configuration().await?;
         anyhow::Ok((c, cfg))
     })?;
@@ -118,6 +119,7 @@ fn main() -> Result<()> {
     log::info!("self signature: {self_signature}");
     let inodes = Arc::new(Mutex::new(InodeMap::new()));
     let file_handles = fs::FileHandles::default();
+    let follower = client.clone();
     let filesystem = fs::SeaweedFs::new(
         runtime,
         client,
@@ -126,13 +128,14 @@ fn main() -> Result<()> {
         inodes.clone(),
         file_handles.clone(),
         args.dlm_writes,
-    );
+        &security,
+    )?;
 
     // Build the session so we can hand a cache Notifier to the metadata follower.
     let mut session = fuser::Session::new(filesystem, Path::new(&args.mountpoint), &options)
         .context("creating FUSE session")?;
     subscribe::spawn(
-        args.filer.clone(),
+        follower,
         self_signature,
         inodes,
         file_handles,
