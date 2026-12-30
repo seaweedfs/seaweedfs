@@ -92,6 +92,15 @@ func boundRows(t *testing.T, f *scriptFiler) (*LayoutStore, *layout.Binding, lay
 	return s, b.(*layout.Binding), h
 }
 
+// settling is the context of a settlement of b that the test runs itself. It
+// holds the settlement's lock, as ReadHead does: the run that a lost reply
+// starts in the background waits, and takes no step of the script.
+func settling(t *testing.T, b *layout.Binding) context.Context {
+	t.Helper()
+	t.Cleanup(b.LockSettle())
+	return context.WithValue(context.Background(), settlingKey{}, true)
+}
+
 // begin is the next write of the bound process: a session begin on h.
 func begin(h layout.Head) layout.Head {
 	n, _, err := h.Begin(layout.HolderID{Epoch: 1, Holder: "a", ClaimID: "k-a"}, "s1")
@@ -106,7 +115,7 @@ func begin(h layout.Head) layout.Head {
 func TestBlock12RowSecondLostReplyDuringTheResend(t *testing.T) {
 	f := &scriptFiler{fakeFiler: newFakeFiler()}
 	s, b, h := boundRows(t, f)
-	ctx := context.WithValue(context.Background(), settlingKey{}, true) // drive the sendings by hand
+	ctx := settling(t, b) // drive the sendings by hand
 	next := begin(h)
 	f.script = []string{"lost", "lost", "apply"}
 	for i := 0; i < 2; i++ {
@@ -130,7 +139,7 @@ func TestBlock12RowSecondLostReplyDuringTheResend(t *testing.T) {
 func TestBlock12RowRefusedResendOnAnUnchangedRecordFences(t *testing.T) {
 	f := &scriptFiler{fakeFiler: newFakeFiler()}
 	s, b, h := boundRows(t, f)
-	ctx := context.WithValue(context.Background(), settlingKey{}, true)
+	ctx := settling(t, b)
 	next := begin(h)
 	f.script = []string{"lost", "refused"}
 	_ = s.updateBound(ctx, b, h.Gen, next, layout.CauseSessionBegin)
@@ -145,7 +154,7 @@ func TestBlock12RowRefusedResendOnAnUnchangedRecordFences(t *testing.T) {
 func TestBlock12RowForeignHigherWhilePendingFences(t *testing.T) {
 	f := &scriptFiler{fakeFiler: newFakeFiler()}
 	s, b, h := boundRows(t, f)
-	ctx := context.WithValue(context.Background(), settlingKey{}, true)
+	ctx := settling(t, b)
 	f.script = []string{"foreign"}
 	_ = s.updateBound(ctx, b, h.Gen, begin(h), layout.CauseSessionBegin)
 	raw, _, found, rerr := s.ReadHeadObserved(context.Background())
