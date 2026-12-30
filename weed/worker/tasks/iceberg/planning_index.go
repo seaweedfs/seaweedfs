@@ -291,10 +291,13 @@ func buildPlanningIndexFromManifests(
 	return index, nil
 }
 
+// persistPlanningIndex stores an index computed from the record that held
+// versionToken. A commit since then, such as a schema change, may keep the
+// snapshot but change the answer, so the index is dropped.
 func persistPlanningIndex(
 	ctx context.Context,
 	client filer_pb.SeaweedFilerClient,
-	bucketName, tablePath string,
+	bucketName, tablePath, versionToken string,
 	index *planningIndex,
 ) error {
 	if index == nil {
@@ -320,6 +323,9 @@ func persistPlanningIndex(
 		plan := *index
 		merged := &plan
 		if existingState, err := parseTableMetadataEnvelope(existingXattr, bucketName, tablePath); err == nil {
+			if existingState.VersionToken != versionToken {
+				return s3tables.ErrConcurrentUpdate
+			}
 			merged = mergePlanningIndexSections(merged, existingState.PlanningIndex)
 		}
 

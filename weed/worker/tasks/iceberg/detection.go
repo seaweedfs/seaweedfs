@@ -456,7 +456,7 @@ func (h *Handler) tableNeedsMaintenance(
 		}
 		computedPlanningIndexes[op] = index
 		if index != nil {
-			if err := persistPlanningIndex(ctx, filerClient, bucketName, tablePath, index); err != nil {
+			if err := persistPlanningIndex(ctx, filerClient, bucketName, tablePath, state.VersionToken, index); err != nil {
 				glog.V(2).Infof("iceberg maintenance: unable to persist planning index for %s/%s: %v", bucketName, tablePath, err)
 			}
 		}

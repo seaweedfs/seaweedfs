@@ -91,7 +91,7 @@ func TestDetectionIgnoresMixedSpecAnswerFromOlderVersion(t *testing.T) {
 	oldHash := fmt.Sprintf("target=%d|min=%d|delratio=%d|applydeletes=true|strategy=%s|sortcap=%d|hold=false|grace=0|spatial=false",
 		config.TargetFileSizeBytes, config.MinInputFiles, config.DeleteRatioThresholdPercent, config.RewriteStrategy, config.SortMaxInputBytes)
 	snap := meta.CurrentSnapshot()
-	if err := persistPlanningIndex(context.Background(), client, wholePassSetup.BucketName, wholePassSetup.tablePath(), &planningIndex{
+	if err := persistPlanningIndex(context.Background(), client, wholePassSetup.BucketName, wholePassSetup.tablePath(), "", &planningIndex{
 		Version: planningIndexVersion, SnapshotID: snap.SnapshotID, ManifestList: snap.ManifestList, Compaction: &planningIndexCompaction{ConfigHash: oldHash},
 	}); err != nil {
 		t.Fatalf("persistPlanningIndex: %v", err)
@@ -116,7 +116,7 @@ func TestDetectionIgnoresEligibleAnswerFromOlderVersion(t *testing.T) {
 				config.Operations, config.MinManifestsToRewrite = op, 2
 				config = normalizeDetectionConfig(config)
 				snap := meta.CurrentSnapshot()
-				if err := persistPlanningIndex(context.Background(), client, wholePassSetup.BucketName, wholePassSetup.tablePath(), &planningIndex{
+				if err := persistPlanningIndex(context.Background(), client, wholePassSetup.BucketName, wholePassSetup.tablePath(), "", &planningIndex{
 					Version: version, SnapshotID: snap.SnapshotID, ManifestList: snap.ManifestList,
 					Compaction:       &planningIndexCompaction{ConfigHash: compactionPlanningConfigHash(config), Eligible: true},
 					RewriteManifests: &planningIndexRewriteManifests{Threshold: config.MinManifestsToRewrite, Eligible: true},
