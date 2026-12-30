@@ -55,7 +55,7 @@ daemon() {
     # The last one is gone once its device is closed, which io_uring does late.
     until_true $$ "" grep -q '^daemon: disconnected' "$STATUS"
     # shellcheck disable=SC2086
-    "$SW_KD_BIN" --filer "127.0.0.1:$((FILER_PORT + 10000))" $1 >>"$W/sw-kd.log" 2>&1 &
+    "$SW_KD_BIN" --filer "127.0.0.1:$((FILER_PORT + 10000))" --distributed-locks $1 >>"$W/sw-kd.log" 2>&1 &
     swkd=$!
     until_true "$swkd" "sw-kd ended" grep -q '^daemon: connected' "$STATUS"
 }
@@ -63,12 +63,18 @@ daemon() {
 # The files are open in a process that starts no others: a child would close its
 # copies of the descriptors, which saves the files.
 cat >"$W/writer.py" <<'P'
-import errno, os, sys
+import errno, fcntl, os, sys
 fds = {}
 def run(op, name, arg=None):
     path = os.path.join(sys.argv[1], name)
     if op == "open":
         fds[name] = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+    elif op == "open-to-read":
+        fds[name] = os.open(path, os.O_RDONLY)
+    elif op == "lock":
+        fcntl.flock(fds[name], fcntl.LOCK_EX)
+    elif op == "unlock":
+        fcntl.flock(fds[name], fcntl.LOCK_UN)
     elif op == "write":
         data = memoryview(name[-1:].encode() * int(arg))
         while data:
@@ -106,7 +112,8 @@ if [ -e "$STATUS" ]; then
     rmmod seaweedvfs || die "seaweedvfs is in use"
 fi
 make -C "$ROOT/kernel" >"$W/kbuild.log" 2>&1 || die "module build"
-insmod "$ROOT/kernel/seaweedvfs.ko" || die "insmod"
+# With this an unlock saves the file, also through a descriptor that only reads.
+insmod "$ROOT/kernel/seaweedvfs.ko" distributed_locks=1 || die "insmod"
 
 "$WEED_BIN" mini -dir="$W/data" -ip=127.0.0.1 -master.port="$MASTER_PORT" \
     -volume.port="$VOLUME_PORT" -filer.port="$FILER_PORT" -s3=false -webdav=false \
@@ -169,6 +176,16 @@ for transport in "" "--io-uring"; do
         does ok fsync "$M2/${t}kill-$f"
     done
     does ok truncate "$M2/${t}kill-g" 10
+    # Written before the other mount opened it.
+    does ok open "${t}kill-j"
+    does ok write "${t}kill-j" 100000
+    does ok open "$M2/${t}kill-j"
+    # Saved by an unlock through the other mount.
+    does ok open "${t}kill-k"
+    does ok write "${t}kill-k" 100000
+    does ok open-to-read "$M2/${t}kill-k"
+    does ok lock "$M2/${t}kill-k"
+    does ok unlock "$M2/${t}kill-k"
     # A flush of one name says nothing of what was written through the other.
     does ok open "${t}kill-h"
     ln "$M/${t}kill-h" "$M/${t}kill-i"
@@ -196,7 +213,13 @@ for transport in "" "--io-uring"; do
     content "${t}kill-f" 100000
     does EIO fsync "$M2/${t}kill-g"
     does ok close "$M2/${t}kill-g"
-    does ok close "${t}kill-g"
+    does EIO close "${t}kill-g"
+    does EIO close "$M2/${t}kill-j"
+    does EIO close "${t}kill-j"
+    does ok fsync "${t}kill-k"
+    does ok close "${t}kill-k"
+    does ok close "$M2/${t}kill-k"
+    content "${t}kill-k" 100000
     does EIO fsync "${t}kill-h"
     does ok close "${t}kill-h"
     does EIO close "${t}kill-i"
