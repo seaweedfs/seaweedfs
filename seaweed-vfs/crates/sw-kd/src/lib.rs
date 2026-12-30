@@ -1314,8 +1314,16 @@ fn drop_replaced(st: &State, path: &str, gone: Option<FileKey>) {
     bufs.retain(|file, b| !b.names.contains(path) || b.dirty && gone != Some(*file));
 }
 
+/// Without the inode, the scheduler lets requests through two names of a file run at
+/// once. Held by a write that makes the buffer for both, and by a SETATTR.
+static NO_INODE_ORDER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn handle_setattr(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply, Vec<u8>) {
     invalidate_read_entry(st, path);
+    let _order = match req.expected_ino {
+        0 | 1 => Some(NO_INODE_ORDER.lock().await),
+        _ => None,
+    };
     let (dir, name) = split_path(path);
     if req.valid & SET_SIZE != 0 {
         // Wait for background seals to land first, so a chunk uploaded past the new
@@ -1603,10 +1611,7 @@ async fn handle_write(
     let mut buffered = st.buffered(path, req.expected_ino).await;
     let mut first = None;
     if req.expected_ino <= 1 && matches!(&buffered, Ok(files) if files.is_empty()) {
-        // Without the inode, the scheduler lets writes through two names of a file run
-        // at once. The first makes the buffer for both.
-        static FIRST_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-        first = Some(FIRST_WRITE.lock().await);
+        first = Some(NO_INODE_ORDER.lock().await);
         buffered = st.buffered_by_inode(path, req.expected_ino).await;
     }
     let buffered = match buffered {
@@ -3925,6 +3930,32 @@ mod setattr_tests {
         assert_eq!((reply.error, reply.attr.size), (0, 10));
         let bufs = st.bufs.lock().unwrap();
         assert!(bufs.values().all(|b| b.mtime.is_none()));
+    }
+
+    #[tokio::test]
+    async fn a_first_write_waits_for_a_truncate_without_an_inode() {
+        let (filer, client) = FakeFiler::serve(linked("f", "id"), |_| ()).await;
+        let mut st = state(client);
+        let mut req: SwvfsReq = unsafe { std::mem::zeroed() };
+        (req.op, req.valid, req.size) = (OP_SETATTR, SET_SIZE, 2);
+        let (has_read, answer) = filer.hold_next_lookup();
+        let mut other = st.clone();
+        let truncated =
+            tokio::spawn(async move { dispatch(&mut other, &req, "/b", "", &[]).await.0 });
+        // The truncate has looked for a buffer when it reads the entry again.
+        has_read.await.unwrap();
+        let (has_read, answer_again) = filer.hold_next_lookup();
+        answer.send(()).unwrap();
+        has_read.await.unwrap();
+        req.op = OP_WRITE;
+        let mut other = st.clone();
+        let written =
+            tokio::spawn(async move { dispatch(&mut other, &req, "/a", "", b"x").await.0 });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        answer_again.send(()).unwrap();
+        assert_eq!(truncated.await.unwrap().error, 0);
+        assert_eq!(written.await.unwrap().error, 0);
+        assert_eq!(ask(&mut st, OP_GETATTR, "/a", &[]).await.attr.size, 2);
     }
 
     #[tokio::test]
