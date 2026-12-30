@@ -1,6 +1,7 @@
 package filersink
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -279,6 +280,33 @@ func TestManifestReadWaitsOutFailingSource(t *testing.T) {
 			}, gate)
 			require.NoError(t, err)
 			require.EqualValues(t, 2, reads.Load())
+		})
+	}
+}
+
+func TestTransportTimeoutsAreNotGivenUpOn(t *testing.T) {
+	prevGrace := sourceRecoveryGrace
+	sourceRecoveryGrace = 0
+	t.Cleanup(func() { sourceRecoveryGrace = prevGrace })
+
+	release := make(chan struct{})
+	silent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-release }))
+	defer silent.Close()
+	defer close(release)
+
+	fs := &FilerSink{filerSource: startSourceFiler(t, 5, ""), dir: "/dst", disableErrorRetry: true}
+	for name, transport := range map[string]*http.Transport{
+		"response headers": {ResponseHeaderTimeout: 50 * time.Millisecond},
+		"connect":          {DialContext: (&net.Dialer{Timeout: time.Nanosecond}).DialContext},
+	} {
+		t.Run(name, func(t *testing.T) {
+			defer transport.CloseIdleConnections()
+			_, err := (&http.Client{Transport: transport}).Get(silent.URL)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			err = fmt.Errorf("fail to read manifest 3,01: %w", err)
+
+			require.False(t, (&lastingErrorGate{sink: fs}).isLasting(err))
+			require.True(t, fs.manifestResolveRetryGate("/dst/f", nil, "3,01", fs.newMissingSourceChunkGate("3,01"))(err))
 		})
 	}
 }

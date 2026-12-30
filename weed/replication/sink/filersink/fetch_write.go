@@ -704,12 +704,14 @@ func isEofError(err error) bool {
 // isRetryableNetworkError reports whether err is a transient network failure worth
 // a backoff-and-retry. A bare io.EOF counts here but not in util.IsTransientError:
 // mid-transfer it means the chunk read was truncated, not that a stream ended
-// cleanly.
+// cleanly. So does an expired deadline: a copy has none of its own, so it is the
+// timeout of one connect, request or call.
 func isRetryableNetworkError(err error) bool {
 	if err == nil {
 		return false
 	}
-	return isEofError(err) || util.IsTransientError(err)
+	return isEofError(err) || errors.Is(err, context.DeadlineExceeded) ||
+		status.Code(err) == codes.DeadlineExceeded || util.IsTransientError(err)
 }
 
 // isRetryableUploadError reports whether a target upload failure is a transient
