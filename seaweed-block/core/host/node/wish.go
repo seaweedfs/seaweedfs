@@ -117,6 +117,9 @@ func (d *openDisk) readWish(id string) (aWish, error) {
 // name, then the directory. An error before it has its name changed nothing.
 // After that it is seen, and only a call without an error makes it safe.
 func (d *openDisk) writeWish(id string, b []byte, gid int) (seen bool, err error) {
+	if len(b) > maxFile { // readPrivate would refuse it
+		return false, fmt.Errorf("it has %d bytes, more than %d", len(b), maxFile)
+	}
 	dir, err := d.root.OpenRoot(wishDir)
 	if err != nil {
 		return false, err

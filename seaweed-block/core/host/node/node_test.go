@@ -393,6 +393,25 @@ func TestTheArgumentsOfAWish(t *testing.T) {
 	}
 }
 
+// A wish that nobody could read again is not written, and the one before stays.
+func TestAWishThatIsTooLongIsNotWritten(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := errors.Join(root.Mkdir(wishDir, 0o755), root.WriteFile(wishDir+"/"+volumeA+".json", []byte("before"), 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	seen, err := (&openDisk{root: root}).writeWish(volumeA, make([]byte, maxFile+1), os.Getegid())
+	if seen || err == nil || !strings.Contains(err.Error(), "more than") {
+		t.Errorf("seen: %t, %v; want it refused for its length", seen, err)
+	}
+	if b, err := root.ReadFile(wishDir + "/" + volumeA + ".json"); err != nil || string(b) != "before" {
+		t.Errorf("the wish before is %q, %v", b, err)
+	}
+}
+
 func TestPauseGrowsToAMinute(t *testing.T) {
 	var p pause
 	if !p.over() {
