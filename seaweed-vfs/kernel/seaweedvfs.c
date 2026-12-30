@@ -2412,6 +2412,35 @@ static int seaweedvfs_mknod(SWVFS_IDMAP idmap, struct inode *dir,
 	return err;
 }
 
+/* The name `dentry` of a file is about to go. If the file stays in use, get its
+ * current link count, as another client may have linked it: with a count of 0, a
+ * lookup of the other name would not find this inode. */
+static void swvfs_refresh_links(struct dentry *dentry)
+{
+	struct inode *inode = d_inode(dentry);
+	const struct swvfs_attr *a;
+	struct swvfs_request *r;
+	bool used;
+
+	spin_lock(&inode->i_lock);
+	used = d_count(dentry) > 1 ||
+	       !hlist_is_singular_node(&dentry->SWVFS_D_ALIAS, &inode->i_dentry);
+	spin_unlock(&inode->i_lock);
+	if (!used || S_ISDIR(inode->i_mode))
+		return;
+	r = swvfs_req_from_dentry(SWVFS_OP_LOOKUP, dentry);
+	if (IS_ERR(r))
+		return;
+	a = &r->reply.attr;
+	if (swvfs_send(r) == 0 && a->ino == inode->i_ino && a->nlink) {
+		spin_lock(&inode->i_lock);
+		set_nlink(inode, a->nlink);
+		SWVFS_I(inode)->link_id = swvfs_link_id(a);
+		spin_unlock(&inode->i_lock);
+	}
+	swvfs_free_req(r);
+}
+
 static int swvfs_remove(struct dentry *dentry, u32 op)
 {
 	struct swvfs_request *r;
@@ -2421,6 +2450,7 @@ static int swvfs_remove(struct dentry *dentry, u32 op)
 	r = swvfs_req_from_dentry(op, dentry);
 	if (IS_ERR(r))
 		return PTR_ERR(r);
+	swvfs_refresh_links(dentry);
 	err = swvfs_send(r);
 	if (err == 0) {
 		/*
@@ -2672,6 +2702,8 @@ static int seaweedvfs_rename(SWVFS_IDMAP idmap, struct inode *old_dir,
 	if (!r)
 		return -ENOMEM;
 
+	if (target)
+		swvfs_refresh_links(new_dentry);
 	err = swvfs_send(r);
 	swvfs_free_req(r);
 	if (err)

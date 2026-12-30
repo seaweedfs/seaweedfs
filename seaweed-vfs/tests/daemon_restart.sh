@@ -105,6 +105,9 @@ def run(op, name, arg=None):
         data = memoryview(name[-1:].encode() * int(arg))
         while data:
             data = data[os.write(fds[name], data):]
+    elif op == "has":
+        if os.pread(fds[name], 4096, 0) != name[-1:].encode() * int(arg):
+            raise OSError(errno.ENODATA, name)
     elif op == "seek":
         os.lseek(fds[name], int(arg), os.SEEK_SET)
     elif op == "truncate":
@@ -359,6 +362,21 @@ open(sys.argv[1], "wb").write(data.replace(b"orig", b"copy"))' "$W/${t}meta"
     does ok close "buckets/${t}copy/k"
     check "each is saved with its links" \
         "$(saved "buckets/${t}orig/l") $(saved "buckets/${t}copy/j")" "jjjjjjj kkkkk"
+    # A file that is open here, and linked elsewhere, stays one file when its name goes.
+    for f in m n; do
+        does ok open "buckets/${t}orig/$f"
+        does ok write "buckets/${t}orig/$f" 3
+        does ok fsync "buckets/${t}orig/$f"
+        does ok has "buckets/${t}orig/$f" 3
+        ln "$M2/buckets/${t}orig/$f" "$M2/buckets/${t}orig/$f$f"
+        if [ "$f" = m ]; then rm "$b/m"; else mv "$b/e" "$b/n"; fi
+        does ok open "buckets/${t}orig/$f$f"
+        does ok write "buckets/${t}orig/$f$f" 5
+        does ok has "buckets/${t}orig/$f" 5
+        does ok close "buckets/${t}orig/$f$f"
+        does ok close "buckets/${t}orig/$f"
+        check "$f$f is saved" "$(saved "buckets/${t}orig/$f$f")" "$f$f$f$f$f"
+    done
     # And each of two mounts has one.
     does ok open "buckets/${t}orig/f"
     does ok open "$M2/buckets/${t}copy/f"
