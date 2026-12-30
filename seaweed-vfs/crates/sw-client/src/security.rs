@@ -32,8 +32,10 @@ impl SigningKey {
         }
     }
 
-    /// The token a volume server asks of a read of `file_id`.
+    /// The token a volume server asks of a read of `file_id`. It is for the id
+    /// without the `_<delta>` that one of several assigned together has.
     pub fn sign_file_id(&self, file_id: &str) -> String {
+        let file_id = file_id.split_once('_').map_or(file_id, |(base, _)| base);
         self.sign(&format!(r#""fid":"{file_id}""#))
     }
 
@@ -394,6 +396,10 @@ mod tests {
         assert_eq!(
             SigningKey::new(b"key", 0).sign_file_id("3,01637037d6"),
             "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJmaWQiOiIzLDAxNjM3MDM3ZDYifQ.VpefCooKHji0WmiqpKBm3MSLOop0Bp1YnXF-9y_iCNw"
+        );
+        assert_eq!(
+            SigningKey::new(b"key", 0).sign_file_id("3,01637037d6_1"),
+            SigningKey::new(b"key", 0).sign_file_id("3,01637037d6"),
         );
         let token = SigningKey::new(b"key", 10).sign("");
         let claims = URL_SAFE_NO_PAD
