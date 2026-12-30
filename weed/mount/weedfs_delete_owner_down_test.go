@@ -4,6 +4,7 @@ package mount
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -14,6 +15,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -220,6 +223,35 @@ func TestRenameRefusedAfterNotWriteOwnerKeepsItsError(t *testing.T) {
 			meanwhile: func() { store.swapEntries(map[util.FullPath]*filer_pb.Entry{}) }})
 		if st := renameFile(wfs, 1, 1, "in", "out"); st != fuse.ENOENT {
 			t.Fatalf("rename = %v, want ENOENT", st)
+		}
+	})
+}
+
+// The first send got no answer, and the filer's store refused the second for a
+// concurrent write. When the third finds the file at neither name, the first
+// may still have moved it.
+func TestRenameSentAgainAfterAConflictKeepsALostAnswer(t *testing.T) {
+	gone := status.Error(codes.Unavailable, "error reading from server: EOF")
+	conflictOnce := func(store *renameRaceFiler) *failingOnce {
+		return &failingOnce{SeaweedFilerServer: &lostRenameFiler{renameRaceFiler: store},
+			fail:      fmt.Errorf("//in move commit error: %w", filer.ErrTransactionConflict),
+			meanwhile: func() { store.swapEntries(map[util.FullPath]*filer_pb.Entry{}) }}
+	}
+	t.Run("stream", func(t *testing.T) {
+		wfs, store, streamed := ownerDownRemoveMount(t, false, gone, false)
+		startFakeFiler(t, wfs, conflictOnce(store))
+		if st := renameFile(wfs, 1, 1, "in", "out"); st != fuse.EIO || streamed.Load() != 1 {
+			t.Fatalf("rename = %v after %d sends on the stream, want EIO after one", st, streamed.Load())
+		}
+	})
+	t.Run("unary", func(t *testing.T) {
+		store := newLostRenameStore()
+		wfs := newLostRenameWFS(t, store, nil, lostRenameFile("in", lostRenameInode))
+		var lost atomic.Bool
+		first := &failingOnce{SeaweedFilerServer: &lostRenameFiler{renameRaceFiler: store}, fail: gone, meanwhile: func() { lost.Store(true) }}
+		wfs.option.FilerAddresses = []pb.ServerAddress{listenFiler(t, first), listenFiler(t, conflictOnce(store))}
+		if st := renameFile(wfs, 1, 1, "in", "out"); st != fuse.EIO || !lost.Load() || store.stored("/in") != nil {
+			t.Fatalf("rename = %v, want EIO after a lost answer and a conflict", st)
 		}
 	})
 }

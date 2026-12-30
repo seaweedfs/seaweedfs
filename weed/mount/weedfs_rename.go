@@ -76,6 +76,7 @@ func renameConflicted(err error, request *filer_pb.StreamRenameEntryRequest) boo
 func (wfs *WFS) doRename(ctx context.Context, request *filer_pb.StreamRenameEntryRequest, oldPath, newPath util.FullPath, source *filer_pb.Entry, sourceInode uint64, newPathLock **cluster.LiveLock) (movedTsNs int64, err error) {
 	var answerLost atomic.Bool
 	var unchecked bool // of the last attempt
+	var lost error     // of an earlier attempt that may have moved the entry
 	var held []*filer_pb.StreamRenameEntryResponse
 	limit := 0
 	if source.GetIsDirectory() {
@@ -114,6 +115,9 @@ func (wfs *WFS) doRename(ctx context.Context, request *filer_pb.StreamRenameEntr
 			break
 		}
 		held = nil
+		if errors.Is(err, ErrStreamTransport) {
+			lost = err
+		}
 		if n == renameAttempts {
 			break
 		}
@@ -127,6 +131,9 @@ func (wfs *WFS) doRename(ctx context.Context, request *filer_pb.StreamRenameEntr
 	}
 	if err != nil && answerLost.Load() && wfs.renameLandedEarlier(ctx, request, oldPath, newPath, source, sourceInode, newPathLock) {
 		movedTsNs, err = 0, nil
+	}
+	if err != nil && lost != nil {
+		err = fmt.Errorf("%w; retried: %v", lost, err)
 	}
 	if err == nil && unchecked {
 		return movedTsNs, errRenameNotChecked
@@ -204,7 +211,7 @@ func (wfs *WFS) sendRename(ctx context.Context, request *filer_pb.StreamRenameEn
 		}
 		notOwner := false // as above: nothing was moved
 		defer func() {
-			if err != nil && !notOwner && renameRefusal(err, request) == fuse.EIO {
+			if err != nil && !notOwner && !renameConflicted(err, request) && renameRefusal(err, request) == fuse.EIO {
 				lostReply = err
 			}
 		}()
@@ -235,7 +242,7 @@ func (wfs *WFS) sendRename(ctx context.Context, request *filer_pb.StreamRenameEn
 		}
 		return nil
 	})
-	if err != nil && lostReply != nil && renameRefusal(err, request) != fuse.EIO {
+	if err != nil && lostReply != nil && (renameConflicted(err, request) || renameRefusal(err, request) != fuse.EIO) {
 		err = fmt.Errorf("%w: %v; retried: %v", ErrStreamTransport, lostReply, err)
 	}
 	if err != nil && streamErr != nil {
