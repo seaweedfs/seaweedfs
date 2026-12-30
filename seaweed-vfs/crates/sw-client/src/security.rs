@@ -234,7 +234,11 @@ impl Settings {
                 .or_else(|| self.get(&format!("grpc.{name}")))
                 .unwrap_or_default()
         };
-        let allowed_names = first("allowed_server_commonNames");
+        let allowed_names: Vec<String> = first("allowed_server_commonNames")
+            .split(',')
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty())
+            .collect();
         let allowed_wildcard_domain = first("allowed_server_wildcard_domain");
         if allowed_names.is_empty() && allowed_wildcard_domain.is_empty() {
             if let Some(key) = self.per_target_allowlist() {
@@ -247,11 +251,7 @@ impl Settings {
             key,
             verify_host: self.get_bool("grpc.client.verify_server_host")
                 || self.get_bool("grpc.verify_server_host"),
-            allowed_names: allowed_names
-                .split(',')
-                .map(|name| name.trim().to_string())
-                .filter(|name| !name.is_empty())
-                .collect(),
+            allowed_names,
             allowed_wildcard_domain,
         };
         tls.client_config()?;
@@ -362,6 +362,11 @@ mod tests {
             &[]
         )
         .is_ok());
+        assert!(read(
+            &format!("{in_file}allowed_server_commonNames = \", \"\n"),
+            &[]
+        )
+        .is_err());
     }
 
     #[test]
