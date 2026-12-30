@@ -203,7 +203,7 @@ func TestLinkOfANameThatHoldsTheFileNoMore(t *testing.T) {
 		peer  func(t *testing.T, fake *hardLinkFiler, name string)
 		want  fuse.Status
 	}{
-		{"removed", 1, remove, fuse.ENOENT},
+		{"removed", 1, remove, staleStatus()},
 		{"another file", 1, put(&filer_pb.Entry{Attributes: attributes(77)}), stale},
 		{"a file of the S3 API", 1, put(&filer_pb.Entry{Attributes: attributes(0)}), stale},
 		{"a directory", 1, put(&filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0o755), Uid: 2000}}), stale},
@@ -346,8 +346,8 @@ func TestLinkBeforeTheFilerHasTheFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	wfs.asyncCreates.Add(1)
-	if _, code := linkStatus(wfs, source, "final"); code != fuse.ENOENT {
-		t.Fatalf("link: %v, want ENOENT", code)
+	if _, code := linkStatus(wfs, source, "final"); code != staleStatus() {
+		t.Fatalf("link: %v, want %v", code, staleStatus())
 	}
 	cachedLink(t, wfs, "/tmp")
 }
@@ -480,8 +480,8 @@ func TestLinkOfARemovedFileLeavesALaterOneInTheCache(t *testing.T) {
 			t.Error(err)
 		}
 	}
-	if _, code := linkStatus(wfs, source, "final"); code != fuse.ENOENT {
-		t.Fatalf("link: %v, want ENOENT", code)
+	if _, code := linkStatus(wfs, source, "final"); code != staleStatus() {
+		t.Fatalf("link: %v, want %v", code, staleStatus())
 	}
 	if cached := cachedLink(t, wfs, "/tmp"); cached.Attr.Inode != 77 {
 		t.Fatalf("the cache has inode %d at the name, want the later file's 77", cached.Attr.Inode)
@@ -513,8 +513,8 @@ func TestLinkForgetsAFileLinkedAndRemovedMeanwhile(t *testing.T) {
 					delete(fake.records, "tmp")
 				}
 			}
-			if _, code := linkStatus(wfs, source, "final"); code != fuse.ENOENT {
-				t.Fatalf("link: %v, want ENOENT", code)
+			if _, code := linkStatus(wfs, source, "final"); code != staleStatus() {
+				t.Fatalf("link: %v, want %v", code, staleStatus())
 			}
 			if cached, _, err := wfs.metaCache.FindEntry(context.Background(), "/tmp"); err == nil {
 				t.Fatalf("the cache still has %v at the name", cached.FullPath)
