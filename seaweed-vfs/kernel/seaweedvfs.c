@@ -118,6 +118,7 @@ struct swvfs_request {
 	void *data; /* READ reply buffer, or NULL */
 	u32 max_data;
 	struct swvfs_inode *si; /* the reply says if its changes are saved */
+	bool told; /* fsync() or close() returns its error */
 	bool on_pending;
 	bool on_inflight;
 	bool answered;
@@ -225,10 +226,12 @@ struct swvfs_inode {
 	s64 indexed; /* daemon connection told of a handle (SWVFS_OP_INDEX), or 0 */
 	/* Files open for writing. While there are some, the inode is in
 	 * swvfs_writers, and unsaved says if the daemon has changes that it loses
-	 * if it goes away, as of its count. Under swvfs_lock. */
+	 * if it goes away, as of its count; told, if an fsync() or close() has
+	 * failed since the last of them. Under swvfs_lock. */
 	unsigned int writers;
 	struct hlist_node writers_node;
 	bool unsaved;
+	bool told;
 	u64 save_count;
 };
 static struct kmem_cache *swvfs_inode_cachep;
@@ -327,6 +330,21 @@ static void swvfs_note_saved(u64 ino, const struct swvfs_reply *hdr)
 	}
 }
 
+/* The daemon dropped changes that it could not save: the next fsync() and close()
+ * of the inode fail in every mount. After the last close of a mount, which is
+ * `released`, that is for who opens it next, unless it was told. Under
+ * swvfs_lock. */
+static void swvfs_note_lost(u64 ino, struct swvfs_inode *released)
+{
+	struct swvfs_inode *si;
+
+	hash_for_each_possible(swvfs_writers, si, writers_node, ino) {
+		if (si->vfs_inode.i_ino == ino && si->unsaved &&
+		    (si != released || si->writers > 1 || !si->told))
+			mapping_set_error(si->vfs_inode.i_mapping, -EIO);
+	}
+}
+
 /* Done with the reply and not by the waiter, so that it is before a daemon that
  * answers and exits is gone. Under swvfs_lock. */
 static void swvfs_track_reply(struct swvfs_request *r)
@@ -337,13 +355,19 @@ static void swvfs_track_reply(struct swvfs_request *r)
 	if (!r->si)
 		return;
 	ino = r->si->vfs_inode.i_ino;
-	/* A release drops the daemon's buffer even if it could not save it, which
-	 * the others who write the file have to hear of. */
+	/* A release drops the daemon's buffer even if it could not save it, and a
+	 * flush drops one whose file was replaced. */
 	if (r->req.op == SWVFS_OP_RELEASE && r->reply.error) {
+		swvfs_note_lost(ino, r->si);
+	} else if (r->req.op == SWVFS_OP_FLUSH) {
+		if (r->reply.error == -ESTALE)
+			swvfs_note_lost(ino, NULL);
+		if (r->reply.error && r->told)
+			r->si->told = true;
+	} else if (r->req.op != SWVFS_OP_RELEASE) {
 		hash_for_each_possible(swvfs_writers, si, writers_node, ino) {
-			if (si->vfs_inode.i_ino == ino && si->unsaved &&
-			    si->writers > (si == r->si))
-				mapping_set_error(si->vfs_inode.i_mapping, -EIO);
+			if (si->vfs_inode.i_ino == ino)
+				si->told = false;
 		}
 	}
 	swvfs_note_saved(ino, &r->reply);
@@ -2535,6 +2559,7 @@ static int swvfs_buffer_op(struct file *file, u32 op)
 	if (IS_ERR(r))
 		return PTR_ERR(r);
 	r->si = SWVFS_I(inode);
+	r->told = true;
 	r->req.expected_ino = inode->i_ino;
 	err = swvfs_send(r);
 	swvfs_free_req(r);
@@ -2589,14 +2614,18 @@ static int seaweedvfs_open_file(struct inode *inode, struct file *file)
 static int seaweedvfs_release_file(struct inode *inode, struct file *file)
 {
 	struct swvfs_inode *si = SWVFS_I(inode);
+	int err;
 
 	if (!(file->f_mode & FMODE_WRITE))
 		return 0;
-	swvfs_buffer_op(file, SWVFS_OP_RELEASE); /* close() ignores the result */
+	err = swvfs_buffer_op(file, SWVFS_OP_RELEASE); /* close() ignores it */
 	mutex_lock(&swvfs_lock);
+	if (err == -ETIMEDOUT) /* no reply, which would have done this */
+		swvfs_note_lost(inode->i_ino, si);
 	if (!--si->writers) {
 		hash_del(&si->writers_node);
 		si->unsaved = false;
+		si->told = false;
 		si->save_count = 0;
 	}
 	mutex_unlock(&swvfs_lock);
@@ -3054,6 +3083,7 @@ static struct inode *swvfs_alloc_inode(struct super_block *sb)
 	si->indexed = 0;
 	si->writers = 0;
 	si->unsaved = false;
+	si->told = false;
 	si->save_count = 0;
 	return &si->vfs_inode;
 }

@@ -231,8 +231,9 @@ struct swvfs_statfs {
  *
  * The module relies on the daemon for this: replies for one path come in the
  * order of the requests, so a failed RELEASE comes after the writes that it
- * drops. And only a file open for writing has unsaved changes: a RELEASE saves
- * or drops them, and without a write buffer a truncate is saved at once. */
+ * drops. A FLUSH keeps what it could not save, unless it fails with ESTALE. And
+ * only a file open for writing has unsaved changes: a RELEASE saves or drops
+ * them, and without a write buffer a truncate is saved at once. */
 #define SWVFS_SAVED 1
 #define SWVFS_UNSAVED 2
 struct swvfs_reply {

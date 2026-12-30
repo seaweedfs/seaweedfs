@@ -60,11 +60,21 @@ daemon() {
     until_true "$swkd" "sw-kd ended" grep -q '^daemon: connected' "$STATUS"
 }
 
+elsewhere() { # method, name: another client deletes the file or makes a new one
+    python3 -I -c 'import sys, urllib.request as u
+u.urlopen(u.Request(sys.argv[2], data=b"new" if sys.argv[1] == "PUT" else None, method=sys.argv[1]))' \
+        "$1" "http://127.0.0.1:$FILER_PORT/$2" || die "$1 $2"
+}
+
 # The files are open in a process that starts no others: a child would close its
 # copies of the descriptors, which saves the files.
 cat >"$W/writer.py" <<'P'
-import errno, fcntl, os, sys
-fds = {}
+import ctypes, errno, fcntl, mmap, os, sys
+libc = ctypes.CDLL(None)
+libc.mmap.restype = ctypes.c_void_p
+libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t] + [ctypes.c_int] * 3 + [ctypes.c_long]
+libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+fds, maps = {}, {}
 def run(op, name, arg=None):
     path = os.path.join(sys.argv[1], name)
     if op == "open":
@@ -83,6 +93,14 @@ def run(op, name, arg=None):
         os.lseek(fds[name], int(arg), os.SEEK_SET)
     elif op == "truncate":
         os.ftruncate(fds[name], int(arg))
+    elif op == "truncate-path":
+        os.truncate(path, int(arg))
+    elif op == "map":
+        # Not mmap.mmap(), which keeps a copy of the descriptor to close.
+        maps[name] = libc.mmap(None, 4096, mmap.PROT_READ, mmap.MAP_PRIVATE, fds[name], 0)
+        assert maps[name] != ctypes.c_void_p(-1).value
+    elif op == "unmap":
+        assert libc.munmap(maps.pop(name), 4096) == 0
     elif op == "fsync":
         os.fsync(fds[name])
     elif op == "close":
@@ -218,6 +236,34 @@ for transport in "" "--io-uring"; do
         does ok fsync "${t}stop-$f"
         does ok close "${t}stop-$f"
     done
+
+    # A flush that finds the file replaced drops what all have written.
+    does ok open "${t}gone-a"
+    does ok open "$M2/${t}gone-a"
+    does ok write "${t}gone-a" 100
+    elsewhere DELETE "${t}gone-a"
+    elsewhere PUT "${t}gone-a"
+    does ESTALE fsync "${t}gone-a"
+    does EIO fsync "$M2/${t}gone-a"
+    does ok fsync "$M2/${t}gone-a"
+    does ok close "$M2/${t}gone-a"
+    file close "${t}gone-a"
+    # Truncated after the close, and then the release fails: nobody was told, so
+    # who opens the file next is.
+    does ok open "${t}gone-b"
+    does ok write "${t}gone-b" 100
+    does ok map "${t}gone-b"
+    ln "$M/${t}gone-b" "$M/${t}gone-c"
+    does ok open-to-read "${t}gone-c"
+    does ok close "${t}gone-b"
+    does ok truncate-path "${t}gone-b" 10
+    elsewhere DELETE "${t}gone-b"
+    does ok unmap "${t}gone-b"
+    does ok close "${t}gone-c"
+    does ok open "${t}gone-c"
+    does EIO fsync "${t}gone-c"
+    does ok fsync "${t}gone-c"
+    does ok close "${t}gone-c"
 
     for f in a b c d e; do does ok open "${t}kill-$f"; done
     does ok write "${t}kill-a" 100000
