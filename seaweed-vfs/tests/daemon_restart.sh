@@ -66,6 +66,11 @@ u.urlopen(u.Request(sys.argv[2], data=b"new" if sys.argv[1] == "PUT" else None, 
         "$1" "http://127.0.0.1:$FILER_PORT/$2" || die "$1 $2"
 }
 
+saved() { # name: what the filer has
+    python3 -I -c 'import sys, urllib.request as u
+print(u.urlopen(sys.argv[1]).read().decode())' "http://127.0.0.1:$FILER_PORT/$1" || die "GET $1"
+}
+
 weed_shell() { # command
     echo "$1" | "$WEED_BIN" shell -master="127.0.0.1:$MASTER_PORT" -filer="127.0.0.1:$FILER_PORT" \
         >"$W/shell.log" 2>&1 || die "$1: $(tail -n 3 "$W/shell.log")"
@@ -280,13 +285,41 @@ for transport in "" "--io-uring"; do
 
     # The files of a copied bucket have the numbers of the original.
     b="$M/buckets/${t}orig"
-    mkdir -p "$b"
+    mkdir -p "$b/sub"
+    printf 'old' >"$b/e"
     printf 'old' >"$b/f"
+    printf 'old' >"$b/sub/g"
     weed_shell "fs.meta.save -o $W/${t}meta /buckets/${t}orig"
     python3 -c 'import sys
 data = open(sys.argv[1], "rb").read()
 open(sys.argv[1], "wb").write(data.replace(b"orig", b"copy"))' "$W/${t}meta"
     weed_shell "fs.meta.load $W/${t}meta"
+    # One mount has both open.
+    for f in e sub/g; do
+        does ok open "buckets/${t}orig/$f"
+        ls -lR "$M/buckets" >/dev/null
+        does ok open "buckets/${t}copy/$f"
+        before=$(cat "$M/buckets/${t}copy/$f")
+        does ok write "buckets/${t}orig/$f" 7
+        check "a write to $f does not show in the copy" "$(cat "$M/buckets/${t}copy/$f")" "$before"
+        does ok write "buckets/${t}copy/$f" 6
+        does ok close "buckets/${t}orig/$f"
+        does ok close "buckets/${t}copy/$f"
+        x=${f: -1}
+        check "each $f has what was written to it" \
+            "$(saved "buckets/${t}orig/$f") $(saved "buckets/${t}copy/$f")" "$x$x$x$x$x$x$x $x$x$x$x$x$x"
+    done
+    # A directory renamed elsewhere takes its open files along, also if there is a copy.
+    does ok open "buckets/${t}orig/sub/g"
+    does ok open "buckets/${t}copy/sub/g"
+    mv "$M2/buckets/${t}orig/sub" "$M2/buckets/${t}orig/was"
+    check "the renamed directory shows" "$(cat "$b/was/g")" ggggggg
+    does ok write "buckets/${t}orig/sub/g" 9
+    does ok close "buckets/${t}orig/sub/g"
+    does ok close "buckets/${t}copy/sub/g"
+    check "the write went to the renamed directory" \
+        "$(saved "buckets/${t}orig/was/g") $(saved "buckets/${t}copy/sub/g")" "ggggggggg gggggg"
+    # And each of two mounts has one.
     does ok open "buckets/${t}orig/f"
     does ok open "$M2/buckets/${t}copy/f"
     check "both have one number" "$(stat -c %i "$b/f")" "$(stat -c %i "$M2/buckets/${t}copy/f")"
