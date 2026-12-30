@@ -256,6 +256,12 @@ func TestAnOlderHealDoesNotEndTheLaneOfANewerOne(t *testing.T) {
 		if inSync, _, reason := r.v.reconcilePeer(ctx, r.peer, older); !inSync {
 			t.Errorf("the older heal: %s", reason)
 		}
+		r.peer.mu.Lock()
+		open := r.peer.live && r.peer.liveAt == r.peer.degrades
+		r.peer.mu.Unlock()
+		if !open { // the shipper's timer may send the write below all the same
+			t.Error("the older heal ended the lane of the newer one")
+		}
 		r.write(5)
 	})
 	if !r.recovered(3) {
