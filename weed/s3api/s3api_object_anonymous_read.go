@@ -62,9 +62,16 @@ func (s3a *S3ApiServer) deferAnonymousObjectRead(r *http.Request, action Action,
 // that is not allowed the read, or nil. All users, whom a public ACL names, are also
 // those who sign their requests, so the caller is treated like an anonymous one: the
 // handler authorizes the read of an object on its entry, and a public-read bucket is
-// listed. A denial in a policy still comes first.
+// listed. A denial in a policy and a permission boundary still come first.
 func (s3a *S3ApiServer) publicRead(r *http.Request, identity *Identity, action Action) *http.Request {
 	bucket, object := s3_constants.GetBucketAndObject(r)
+	bounded := object
+	if isBucketListingRequest(r, action) {
+		bounded = s3_constants.GetPrefix(r)
+	}
+	if !identity.allowsPermissionBoundary(r, action, bucket, bounded) {
+		return nil
+	}
 	if isRawObjectRead(r, action, bucket, object) {
 		return r.WithContext(context.WithValue(r.Context(), anonymousObjectReadContextKey{}, true))
 	}
@@ -108,6 +115,9 @@ func (s3a *S3ApiServer) authorizeAnonymousObjectRead(r *http.Request, bucket, ob
 		return code
 	}
 	identity, _ := s3_constants.GetIdentityFromContext(r).(*Identity)
+	if identity != nil && !identity.allowsPermissionBoundary(r, s3_constants.ACTION_READ, bucket, object) {
+		return s3err.ErrAccessDenied
+	}
 	r = r.WithContext(policy_engine.WithExistingObjectTags(r.Context(), readObjectEntry(extended)))
 	code, policyAllowed := s3a.checkPolicyWithEntry(r, bucket, object, string(s3_constants.ACTION_READ), buildPrincipalARN(identity, r), extended)
 	if code != s3err.ErrNone {

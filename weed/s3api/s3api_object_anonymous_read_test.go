@@ -358,6 +358,21 @@ func TestSignedReadOfWhatIsPublic(t *testing.T) {
 		identity.PolicyNames = []string{"no-read"}
 		requireDenied(send)
 	})
+	t.Run("a permission boundary holds", func(t *testing.T) {
+		s3a, identity, send := newServer(t, true)
+		require.NoError(t, s3a.policyEngine.engine.SetBucketPolicy(bucket, `{"Version":"2012-10-17","Statement":[
+			{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::shared-bucket/private"}]}`))
+		identity.Account = &AccountAdmin
+		identity.permissionBoundary = []Action{s3_constants.ACTION_WRITE}
+		for _, target := range []string{"/public", "/private", "/missing", "/", "/?list-type=2"} {
+			require.Equal(t, 403, send(http.MethodGet, target, nil).Code, target)
+		}
+		require.Equal(t, 403, send(http.MethodHead, "/", nil).Code)
+		identity.permissionBoundary = []Action{s3_constants.ACTION_READ, s3_constants.ACTION_LIST}
+		for _, target := range []string{"/public", "/private", "/", "/?list-type=2"} {
+			require.Equal(t, 200, send(http.MethodGet, target, nil).Code, target)
+		}
+	})
 }
 
 func TestSignedReadOfVersionFileKey(t *testing.T) {
