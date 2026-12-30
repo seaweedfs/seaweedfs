@@ -72,7 +72,8 @@ mountOptions: [noatime]
 - An XFS volume needs 300 MiB or more.
 - The `mkfs.xfs` of the CSI image turns on two features that a kernel older than
   5.10 does not mount. A volume keeps the features it was made with, so leave
-  them out if any node that can run the pod has such a kernel.
+  them out if any node that can run the pod has such a kernel. A kernel older
+  than 4.9 also needs `reflink=0` in the same list.
 - Leave out `-f` as well. Without it `mkfs.xfs` refuses a disk that already holds
   a file system.
 - Up to v1.2.2 the CSI plugin dropped `mountOptions` without a word. A
