@@ -74,8 +74,8 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
-	if wfs.inRemovedDir(ctx, in.NodeId, newParentPath) {
-		return fuse.ENOENT
+	if code := wfs.mayMakeNameIn(ctx, in.NodeId, newParentPath); code != fuse.OK {
+		return code
 	}
 	// The filer does not have a file created here that was never flushed.
 	var published uint64

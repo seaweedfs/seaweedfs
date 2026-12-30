@@ -43,8 +43,8 @@ func (wfs *WFS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out
 		return code
 	}
 	defer unlock()
-	if wfs.inRemovedDir(context.Background(), in.NodeId, dirFullPath) {
-		return fuse.ENOENT
+	if code := wfs.mayMakeNameIn(context.Background(), in.NodeId, dirFullPath); code != fuse.OK {
+		return code
 	}
 
 	entryFullPath := dirFullPath.Child(name)

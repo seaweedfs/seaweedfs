@@ -755,8 +755,8 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
-	if wfs.inRemovedDir(ctx, in.Newdir, newDir) {
-		return fuse.ENOENT
+	if code := wfs.mayMakeNameIn(ctx, in.Newdir, newDir); code != fuse.OK {
+		return code
 	}
 	// RENAME_NOREPLACE is the filer's check, under its locks; a filer that
 	// does not make it would replace the target, so nothing is sent while there

@@ -1003,15 +1003,15 @@ func (wfs *WFS) removedDirAt(inode uint64, path util.FullPath) *filer_pb.Entry {
 	return wfs.removedDirEntry(inode)
 }
 
-// inRemovedDir reports whether a name is about to be made in a directory that
-// another client removed: the kernel lets a program that has it open try, and
-// the filer would make the directory again.
-func (wfs *WFS) inRemovedDir(ctx context.Context, inode uint64, dir util.FullPath) bool {
+// mayMakeNameIn refuses to make a name in a directory that another client
+// removed: the kernel lets a program that has it open try, and the filer would
+// make the directory again.
+func (wfs *WFS) mayMakeNameIn(ctx context.Context, inode uint64, dir util.FullPath) fuse.Status {
 	if wfs.removedDirAt(inode, dir) == nil {
-		return false
+		return fuse.OK
 	}
 	_, _, status := wfs.maybeLoadEntry(ctx, dir) // it may be there again
-	return status == fuse.ENOENT
+	return status
 }
 
 // removedDirEntry hands out a private copy: stored entries are never mutated

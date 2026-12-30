@@ -170,6 +170,33 @@ func TestProgramGoesOnInADirectoryAnotherClientRemoved(t *testing.T) {
 	}
 }
 
+// Whether the directory is there again can be unknown: a name made then could
+// make the removed one again.
+func TestNoNameIsMadeInARemovedDirectoryTheFilerCannotLookUp(t *testing.T) {
+	r := newRemovedDirTest(t, false)
+	r.open()
+	r.remove()
+	r.srv.mu.Lock()
+	r.srv.deleted, r.srv.failName, r.srv.failLookups = true, "sub", 1000
+	r.srv.mu.Unlock()
+	in := fuse.InHeader{NodeId: r.sub}
+	for name, code := range map[string]fuse.Status{
+		"mkdir":   r.wfs.Mkdir(nil, &fuse.MkdirIn{InHeader: in, Mode: 0o755}, "d", &fuse.EntryOut{}),
+		"symlink": r.wfs.Symlink(nil, &in, "f", "l", &fuse.EntryOut{}),
+		"link":    r.wfs.Link(nil, &fuse.LinkIn{InHeader: in, Oldnodeid: r.file}, "l", &fuse.EntryOut{}),
+		"rename":  r.wfs.Rename(nil, &fuse.RenameIn{InHeader: fuse.InHeader{NodeId: 1}, Newdir: r.sub}, "file", "g"),
+	} {
+		if code != fuse.EIO {
+			t.Errorf("%s = %v, want EIO", name, code)
+		}
+	}
+	r.srv.mu.Lock()
+	defer r.srv.mu.Unlock()
+	if r.srv.creates+r.srv.links != 0 {
+		t.Error("something was made on the filer")
+	}
+}
+
 // Only a program that has the directory open is told of the removed one. A call by
 // path is to find what the name is now.
 func TestDirectoryAnotherClientRemovedIsResolvedAgainByPath(t *testing.T) {

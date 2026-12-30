@@ -30,8 +30,8 @@ func (wfs *WFS) Symlink(cancel <-chan struct{}, header *fuse.InHeader, target st
 		return code
 	}
 	defer unlock()
-	if wfs.inRemovedDir(context.Background(), header.NodeId, dirPath) {
-		return fuse.ENOENT
+	if code := wfs.mayMakeNameIn(context.Background(), header.NodeId, dirPath); code != fuse.OK {
+		return code
 	}
 	entryFullPath := dirPath.Child(name)
 
