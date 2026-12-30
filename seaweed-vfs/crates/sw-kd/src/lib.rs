@@ -11,7 +11,7 @@
 //! the entries. The only per-file state is a write buffer (keyed by path) used to
 //! coalesce writes.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -178,17 +178,16 @@ const DEFAULT_CHUNK_MB: u32 = 2;
 /// lower it with `--chunk-cache-mb` on a memory-constrained or browse-heavy mount.
 const DEFAULT_CHUNK_CACHE_MB: u32 = 256;
 
-/// Per-path streaming write buffer. Stages dirty bytes by chunk and seals
-/// completed chunks to overlay `FileChunk`s *during* the write (uploading + then
+/// Streaming write buffer of a file, which all its names share. Stages dirty
+/// bytes by chunk and seals completed chunks to overlay `FileChunk`s *during* the write (uploading + then
 /// freeing them), so resident memory stays bounded (a few chunks) regardless of
 /// file size — instead of holding the whole file. On flush the partial tail is
 /// sealed and the session's chunks are appended to the entry in one UpdateEntry
 /// (newest wins by `modified_ts_ns`; fully-shadowed chunks are dropped).
 struct WriteBuf {
-    /// Identity of the object this buffer belongs to (`ino_for_entry` at buffer
-    /// creation). Reads/writes carrying a different `expected_ino`, and a flush
-    /// whose path meanwhile names a different object, must not touch it.
-    ino: u64,
+    /// The paths it was written through. One can name another file since: compare
+    /// `ino_for_entry`.
+    names: BTreeSet<String>,
     stager: StreamingWriteBuffer,
     /// Overlay chunks uploaded this session, not yet persisted to the filer.
     uploaded: Vec<FileChunk>,
@@ -197,8 +196,8 @@ struct WriteBuf {
     /// Session has changes not yet persisted via UpdateEntry.
     dirty: bool,
     /// Set by a truncate, until the flush: where the chunks stored at the time
-    /// end now, by file id. The flush leaves others alone, as they were written
-    /// later through another name.
+    /// end now, by file id. The flush leaves others alone, as another client
+    /// wrote them later.
     cuts: Option<HashMap<String, u64>>,
     /// The mtime set since the last write, which the flush keeps.
     mtime: Option<(i64, i32)>,
@@ -214,14 +213,14 @@ impl WriteBuf {
     /// Start a buffer from the entry's current state. The existing size seeds the
     /// logical size; inline small-file content is staged so it survives as a
     /// chunk; a large chunked file loads only its chunk *metadata*, not its data.
-    fn from_entry(ino: u64, entry: &Entry, chunk_size: usize) -> Self {
+    fn from_entry(entry: &Entry, chunk_size: usize) -> Self {
         let size = entry.attributes.as_ref().map_or(0, |a| a.file_size);
         let mut stager = StreamingWriteBuffer::with_size(chunk_size, size);
         if !entry.content.is_empty() {
             stager.write(0, &entry.content);
         }
         WriteBuf {
-            ino,
+            names: BTreeSet::new(),
             stager,
             uploaded: Vec::new(),
             base: entry.chunks.clone(),
@@ -273,7 +272,8 @@ struct State {
     client: FilerClient,
     volumes: VolumeReader,
     writer: Writer,
-    bufs: Arc<Mutex<HashMap<String, WriteBuf>>>,
+    /// By inode.
+    bufs: Arc<Mutex<HashMap<u64, WriteBuf>>>,
     chunk_size: usize,
     /// Volume class used for STATFS (filer Statistics RPC), from filer config.
     collection: String,
@@ -291,10 +291,9 @@ struct State {
     /// chunk list. Short TTL + invalidated on local writes; bounded staleness
     /// matches the kernel's 1s attr cache.
     read_entry: Arc<ReadEntryCache>,
-    /// Paths poisoned by an ambiguous write (commit status unknown):
-    /// retrying could duplicate data, so later writes fail. Cleared when the
-    /// path is unlinked and followed across a rename.
-    fatal_writes: Arc<Mutex<HashMap<String, String>>>,
+    /// Inodes poisoned by an ambiguous write (commit status unknown):
+    /// retrying could duplicate data, so later writes fail.
+    fatal_writes: Arc<Mutex<HashMap<u64, String>>>,
     /// Distributed advisory locking (off unless --distributed-locks).
     dlm: bool,
     /// Per-mount session id namespacing this client's lock owners on the filer.
@@ -314,33 +313,27 @@ struct State {
     /// Orders what the kernel module is told of unsaved changes. Starts at the
     /// time, to be above what the last daemon told. Moved under the `bufs` lock.
     save_count: Arc<AtomicU64>,
-    /// Inodes whose changes were dropped by a request for the file that replaced
-    /// them. Their next FLUSH or RELEASE fails. Changed under the `bufs` lock.
-    lost: Arc<Mutex<HashSet<u64>>>,
 }
 
 impl State {
-    /// Drop the write buffer of a file that was replaced, in a request for `ino`.
-    fn drop_replaced(&self, path: &str, ino: u64) {
-        let mut bufs = self.bufs.lock().unwrap();
-        if let Some(b) = bufs.remove(path) {
-            if ino > 1 && b.ino != ino {
-                self.lost.lock().unwrap().insert(b.ino);
-            }
-        }
-    }
-
-    /// Say in `reply` whether `ino` has changes left to save. It can have buffers
-    /// under several paths.
-    fn tell_saved(&self, reply: SwvfsReply, path: &str, ino: u64) -> SwvfsReply {
+    /// Say in `reply` whether the file has changes left to save.
+    fn tell_saved(&self, reply: SwvfsReply, ino: u64) -> SwvfsReply {
         let bufs = self.bufs.lock().unwrap();
-        let unsaved = |b: &WriteBuf| b.dirty && b.ino == ino;
-        let saved = !(bufs.get(path).is_some_and(unsaved)
-            || bufs.values().any(unsaved)
-            || self.lost.lock().unwrap().contains(&ino));
+        let saved = !bufs.get(&ino).is_some_and(|b| b.dirty);
         let count = self.save_count.fetch_add(1, Ordering::Relaxed) + 1;
         reply.saved(saved, count)
     }
+}
+
+/// The inodes with a write buffer that a request works on: `ino`, or those
+/// written through `path` if the kernel did not send it.
+fn buffered_inos(bufs: &Mutex<HashMap<u64, WriteBuf>>, path: &str, ino: u64) -> Vec<u64> {
+    let bufs = bufs.lock().unwrap();
+    if ino > 1 {
+        return bufs.contains_key(&ino).then_some(ino).into_iter().collect();
+    }
+    let named = bufs.iter().filter(|(_, b)| b.names.contains(path));
+    named.map(|(ino, _)| *ino).collect()
 }
 
 /// A directory listing in progress: the one page of entries currently in hand,
@@ -386,22 +379,17 @@ fn is_commit_unknown_error(e: &anyhow::Error) -> bool {
             .any(|cause| cause.is::<sw_client::CommitAmbiguous>())
 }
 
-fn remember_fatal_write(st: &State, path: &str, error: &anyhow::Error) {
+fn remember_fatal_write(st: &State, ino: u64, error: &anyhow::Error) {
     st.fatal_writes
         .lock()
         .unwrap()
-        .insert(path.to_string(), format!("{error:#}"));
+        .insert(ino, format!("{error:#}"));
 }
 
-fn fatal_write_reason(st: &State, path: &str) -> Option<String> {
-    st.fatal_writes.lock().unwrap().get(path).cloned()
+fn fatal_write_reason(st: &State, ino: u64) -> Option<String> {
+    st.fatal_writes.lock().unwrap().get(&ino).cloned()
 }
 
-fn clear_fatal_write(st: &State, path: &str) {
-    st.fatal_writes.lock().unwrap().remove(path);
-}
-
-/// Trim/extend an entry's chunk list and inline content to `new_size`.
 /// Drop chunks at/after `size` and trim a straddling chunk to end at `size`,
 /// in place (u64 math, so no overflow on a huge size).
 fn trim_chunks(chunks: &mut Vec<FileChunk>, size: u64) {
@@ -588,10 +576,8 @@ fn errno_for(msg: &str) -> i32 {
 fn unflushed_attr(st: &State, path: &str, entry: &Entry) -> SwvfsAttr {
     let ino = ino_for_entry(path, entry);
     let mut attr = attr_from_entry(ino, entry);
-    if let Some(b) = st.bufs.lock().unwrap().get(path) {
-        if b.ino == ino {
-            attr.size = b.stager.size();
-        }
+    if let Some(b) = st.bufs.lock().unwrap().get(&ino) {
+        attr.size = b.stager.size();
     }
     attr
 }
@@ -799,18 +785,11 @@ async fn handle_readdir(st: &mut State, req: &SwvfsReq, dir: &str) -> (SwvfsRepl
 async fn handle_read(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply, Vec<u8>) {
     // An open write buffer holds the authoritative current content: read its
     // committed view (base + session-uploaded chunks) from the volumes, then
-    // overlay any still-staged (not-yet-uploaded) bytes on top. Only when the
-    // buffer belongs to the identity the reader expects: after a remote
-    // delete+recreate, a handle for the NEW object must not be served the OLD
-    // object's buffered bytes — fall through to the entry-based path, which
-    // validates identity against the filer.
-    let view = {
-        let bufs = st.bufs.lock().unwrap();
-        bufs.get(path)
-            .filter(|b| req.expected_ino <= 1 || b.ino == req.expected_ino)
-            .map(WriteBuf::read_view)
-    };
-    if let Some(entry) = view {
+    // overlay any still-staged (not-yet-uploaded) bytes on top.
+    let view = buffered_inos(&st.bufs, path, req.expected_ino)
+        .first()
+        .and_then(|ino| Some((*ino, st.bufs.lock().unwrap().get(ino)?.read_view())));
+    if let Some((ino, entry)) = view {
         let mut data =
             match read_file(&mut st.client, &st.volumes, &entry, req.offset, req.size).await {
                 Ok(d) => d,
@@ -819,18 +798,7 @@ async fn handle_read(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply,
                     return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
                 }
             };
-        // Re-apply the identity filter: the buffer could have been swapped to a
-        // different object's buffer during the read_file await (remote recreate
-        // dropped this one via flush-ESTALE, a local write to the replacement
-        // inserted another), and overlaying THAT buffer's staged bytes onto this
-        // object's data would leak a different object's writes into the reply.
-        if let Some(b) = st
-            .bufs
-            .lock()
-            .unwrap()
-            .get(path)
-            .filter(|b| req.expected_ino <= 1 || b.ino == req.expected_ino)
-        {
+        if let Some(b) = st.bufs.lock().unwrap().get(&ino) {
             b.stager.overlay_read(req.offset, &mut data);
         }
         log_vfs_read_diag(path, req, data.len());
@@ -1055,6 +1023,7 @@ async fn handle_remove(
     is_dir: bool,
 ) -> (SwvfsReply, Vec<u8>) {
     invalidate_read_entry(st, path);
+    let replaced = save_replaced(st, path).await;
     let (dir, name) = split_path(path);
     match st
         .client
@@ -1062,8 +1031,7 @@ async fn handle_remove(
         .await
     {
         Ok(()) => {
-            st.bufs.lock().unwrap().remove(path);
-            clear_fatal_write(st, path);
+            drop_replaced(st, path, replaced);
             (SwvfsReply::ok(req.tag), Vec::new())
         }
         Err(e) => {
@@ -1074,12 +1042,33 @@ async fn handle_remove(
     }
 }
 
-/// Truncate what is written but not saved under any name of the file.
-fn truncate_bufs(st: &State, ino: u64, new_size: u64, stored: &[FileChunk]) {
-    let mut bufs = st.bufs.lock().unwrap();
-    for b in bufs.values_mut().filter(|b| b.ino == ino) {
-        b.truncate(new_size, stored);
+/// Before `path` stops to name a file: save what was written to the file if it has
+/// other names, as a flush by the path does not find it afterwards. Returns the
+/// inode if nothing is left of the file.
+async fn save_replaced(st: &mut State, path: &str) -> Option<u64> {
+    let dirty = |st: &State, ino| st.bufs.lock().unwrap().get(&ino).is_some_and(|b| b.dirty);
+    let mut inos = buffered_inos(&st.bufs, path, 0);
+    inos.retain(|&ino| dirty(st, ino));
+    if inos.is_empty() {
+        return None;
     }
+    let (dir, name) = split_path(path);
+    let entry = st.client.lookup_entry(dir, name).await.ok()??;
+    let ino = ino_for_entry(path, &entry);
+    if entry.hard_link_counter <= 1 {
+        return Some(ino);
+    }
+    if inos.contains(&ino) {
+        flush_inode(st, 0, path, ino).await;
+    }
+    None
+}
+
+/// Drop the write buffers of what `path` named, but for changes that their writers
+/// have to be told of.
+fn drop_replaced(st: &State, path: &str, gone: Option<u64>) {
+    let mut bufs = st.bufs.lock().unwrap();
+    bufs.retain(|ino, b| !b.names.contains(path) || b.dirty && gone != Some(*ino));
 }
 
 async fn handle_setattr(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply, Vec<u8>) {
@@ -1127,49 +1116,30 @@ async fn handle_setattr(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsRep
     }
     if req.valid & (SET_MTIME | SET_SIZE) != 0 {
         let ino = ino_for_entry(path, &entry);
-        if let Some(b) = st.bufs.lock().unwrap().get_mut(path) {
-            if b.ino == ino {
-                b.mtime =
-                    (req.valid & SET_MTIME != 0).then_some((req.mtime_sec, req.mtime_nsec as i32));
-            }
+        if let Some(b) = st.bufs.lock().unwrap().get_mut(&ino) {
+            b.mtime =
+                (req.valid & SET_MTIME != 0).then_some((req.mtime_sec, req.mtime_nsec as i32));
         }
     }
-    let mut stored = Vec::new();
     if req.valid & SET_SIZE != 0 {
         // Wait for background seals to land first, so a chunk uploaded past the new
         // size can't reappear in `uploaded` after we trim the buffer below.
-        // The other names of the file can have buffers too.
         let cur_ino = ino_for_entry(path, &entry);
-        let names: Vec<String> = {
-            let bufs = st.bufs.lock().unwrap();
-            bufs.iter()
-                .filter(|(_, b)| b.ino == cur_ino)
-                .map(|(name, _)| name.clone())
-                .collect()
-        };
-        for name in &names {
-            wait_seal(st, name, |b| b.inflight_bytes == 0 && b.sealing.is_empty()).await;
-        }
-        stored = entry.chunks.clone();
+        wait_sealed(st, cur_ino).await;
+        let stored = entry.chunks.clone();
         truncate_entry(&mut entry, req.size);
         // Keep an open write buffer consistent with an explicit truncate: trim
         // staged bytes AND already-sealed/base chunks, so a later grow/sparse
         // write reads zeros in the hole instead of resurrecting old data.
-        // Only the CURRENT object's buffer, though: a leftover buffer from an
-        // object that used to occupy this path (different inode) must not be
-        // truncated as if it were this one — that would corrupt that buffer and
-        // leave the real object's size unpublished. A mismatched buffer is left
-        // untouched (it goes -ESTALE on its own flush) and we take the normal
-        // update_entry path below.
-        let mut open_write = false;
-        if let Some(b) = st.bufs.lock().unwrap().get_mut(path) {
-            if b.ino == cur_ino {
+        let open_write = match st.bufs.lock().unwrap().get_mut(&cur_ino) {
+            Some(b) => {
+                b.truncate(req.size, &stored);
                 b.dirty = true;
-                open_write = true;
+                true
             }
-        }
+            None => false,
+        };
         if open_write {
-            truncate_bufs(st, cur_ino, req.size, &stored);
             // Do not publish a size update while a streaming write is open. The
             // fetched entry omits chunks sealed in this session but not yet
             // flushed; sending it to the filer can make cleanup delete those
@@ -1198,9 +1168,6 @@ async fn handle_setattr(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsRep
         .await
     {
         Ok(_) => {
-            if req.valid & SET_SIZE != 0 {
-                truncate_bufs(st, ino_for_entry(path, &entry), req.size, &stored);
-            }
             let mut reply = SwvfsReply::ok(req.tag);
             reply.attr = unflushed_attr(st, path, &entry);
             (reply, Vec::new())
@@ -1219,9 +1186,9 @@ async fn handle_setattr(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsRep
 
 /// Upload the given staged chunk indices as overlay needles and drop them from
 /// the buffer. The bytes stay readable (via the stager) until the upload
-/// confirms, so a concurrent read never misses them. Same-path WRITE/FLUSH are
+/// confirms, so a concurrent read never misses them. WRITE/FLUSH of a file are
 /// serialised by the mutation scheduler, so no other mutation races this.
-async fn seal_indices(st: &State, path: &str, indices: Vec<u64>) -> anyhow::Result<()> {
+async fn seal_indices(st: &State, path: &str, ino: u64, indices: Vec<u64>) -> anyhow::Result<()> {
     if indices.is_empty() {
         return Ok(());
     }
@@ -1230,7 +1197,7 @@ async fn seal_indices(st: &State, path: &str, indices: Vec<u64>) -> anyhow::Resu
     // concurrent read still sees the bytes while the upload is in flight.
     let pieces: Vec<SealPiece> = {
         let bufs = st.bufs.lock().unwrap();
-        match bufs.get(path) {
+        match bufs.get(&ino) {
             Some(b) => indices
                 .iter()
                 .flat_map(|&idx| b.stager.pieces_for(idx))
@@ -1256,7 +1223,7 @@ async fn seal_indices(st: &State, path: &str, indices: Vec<u64>) -> anyhow::Resu
         .await?
     };
     let mut bufs = st.bufs.lock().unwrap();
-    if let Some(b) = bufs.get_mut(path) {
+    if let Some(b) = bufs.get_mut(&ino) {
         for idx in indices {
             b.stager.drop_chunk(idx);
         }
@@ -1269,16 +1236,12 @@ async fn seal_indices(st: &State, path: &str, indices: Vec<u64>) -> anyhow::Resu
 /// `write()` returns without waiting for the network. The bytes stay in the
 /// stager (readable) until the upload confirms; on success they become overlay
 /// chunks and are freed, on failure they stay staged for the flush to retry (a
-/// commit-ambiguous failure poisons the path, matching the inline seal). The
+/// commit-ambiguous failure poisons the file, matching the inline seal). The
 /// caller must already have marked `indices` sealing and added their bytes to
 /// `inflight_bytes`; both are cleared here when the upload settles.
 ///
-/// `ino` is the buffer's identity at spawn time. The completion runs outside
-/// the mutation scheduler, so by the time it takes the lock the path may name
-/// a different object entirely — removed and recreated while the upload was in
-/// flight. Touching that buffer would drop its staged chunks and graft the
-/// deleted file's bytes into it, so a mismatch leaves it alone; the uploaded
-/// needles are then merely orphaned.
+/// The buffer can be gone by then, if the file was removed: the uploaded needles
+/// are then merely orphaned.
 fn spawn_seal(st: &State, path: String, ino: u64, indices: Vec<u64>, pieces: Vec<SealPiece>) {
     let st = st.clone();
     let bytes: usize = pieces.iter().map(|p| p.data.len()).sum();
@@ -1297,35 +1260,24 @@ fn spawn_seal(st: &State, path: String, ino: u64, indices: Vec<u64>, pieces: Vec
             },
         )
         .await;
-        let ours = {
-            let mut bufs = st.bufs.lock().unwrap();
-            match bufs.get_mut(&path) {
-                Some(b) if b.ino == ino => {
-                    match &result {
-                        Ok(chunks) => {
-                            for idx in &indices {
-                                b.stager.drop_chunk(*idx);
-                            }
-                            b.uploaded.extend(chunks.iter().cloned());
-                        }
-                        Err(e) => log::warn!("background seal {path}: {e:#} (retried at flush)"),
-                    }
+        if let Some(b) = st.bufs.lock().unwrap().get_mut(&ino) {
+            match &result {
+                Ok(chunks) => {
                     for idx in &indices {
-                        b.sealing.remove(idx);
+                        b.stager.drop_chunk(*idx);
                     }
-                    b.inflight_bytes = b.inflight_bytes.saturating_sub(bytes);
-                    true
+                    b.uploaded.extend(chunks.iter().cloned());
                 }
-                Some(_) => false,
-                None => true,
+                Err(e) => log::warn!("background seal {path}: {e:#} (retried at flush)"),
             }
-        };
+            for idx in &indices {
+                b.sealing.remove(idx);
+            }
+            b.inflight_bytes = b.inflight_bytes.saturating_sub(bytes);
+        }
         if let Err(e) = result {
-            // A recreated path's poison would block the new file for the old
-            // one's ambiguous commit; the old buffer is gone with nothing left
-            // to flush, so there is nothing the poison would protect.
-            if ours && is_commit_unknown_error(&e) {
-                remember_fatal_write(&st, &path, &e);
+            if is_commit_unknown_error(&e) {
+                remember_fatal_write(&st, ino, &e);
             }
         }
         st.seal_notify.notify_waiters();
@@ -1333,21 +1285,26 @@ fn spawn_seal(st: &State, path: String, ino: u64, indices: Vec<u64>, pieces: Vec
 }
 
 /// Wait — releasing the bufs lock each round and woken by each background-seal
-/// completion — until `ready` holds for the path's buffer (or the buffer is gone).
-async fn wait_seal(st: &State, path: &str, mut ready: impl FnMut(&WriteBuf) -> bool) {
+/// completion — until `ready` holds for the file's buffer (or the buffer is gone).
+async fn wait_seal(st: &State, ino: u64, mut ready: impl FnMut(&WriteBuf) -> bool) {
     loop {
         let notified = st.seal_notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable(); // register before checking, so no wakeup is lost
         {
             let bufs = st.bufs.lock().unwrap();
-            match bufs.get(path) {
+            match bufs.get(&ino) {
                 Some(b) if !ready(b) => {}
                 _ => return,
             }
         }
         notified.await;
     }
+}
+
+/// Wait until the background seals of a file have landed.
+async fn wait_sealed(st: &State, ino: u64) {
+    wait_seal(st, ino, |b| b.inflight_bytes == 0 && b.sealing.is_empty()).await;
 }
 
 async fn handle_write(
@@ -1357,49 +1314,53 @@ async fn handle_write(
     data: &[u8],
 ) -> (SwvfsReply, Vec<u8>) {
     invalidate_read_entry(st, path);
-    if let Some(reason) = fatal_write_reason(st, path) {
+    let buffered = buffered_inos(&st.bufs, path, req.expected_ino);
+    // On first write, capture the entry's size + chunk *metadata* (never the
+    // file's data — large files are never loaded into memory) to seed the buffer.
+    let (ino, new_buf) = match buffered.first() {
+        Some(&ino) => (ino, None),
+        None => {
+            let (dir, name) = split_path(path);
+            let entry = match st.client.lookup_entry(dir, name).await {
+                Ok(Some(e)) => e,
+                Ok(None) => return (SwvfsReply::err(req.tag, -libc::ENOENT), Vec::new()),
+                Err(e) => {
+                    log::error!("write lookup {path}: {e:#}");
+                    return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
+                }
+            };
+            // A writer expecting a different object (stale NFS handle /
+            // pre-invalidation dentry after a remote delete+recreate) must not
+            // modify this one.
+            let ino = ino_for_entry(path, &entry);
+            if req.expected_ino > 1 && ino != req.expected_ino {
+                return (SwvfsReply::err(req.tag, -libc::ESTALE), Vec::new());
+            }
+            (ino, Some(WriteBuf::from_entry(&entry, st.chunk_size)))
+        }
+    };
+    // A copied bucket can have the numbers of the original.
+    let in_other_bucket = st.bufs.lock().unwrap().get(&ino).is_some_and(|b| {
+        let mut names = b.names.iter();
+        names.any(|n| in_different_buckets(&st.dir_buckets, n, path))
+    });
+    if in_other_bucket {
+        log::error!("write {path}: a file in another bucket is being written with its inode {ino}");
+        return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
+    }
+    if let Some(reason) = fatal_write_reason(st, ino) {
         log::error!("write blocked after fatal write state {path}: {reason}");
         return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
     }
-    // Identity gate for an existing buffer: a writer expecting a different
-    // object (stale NFS handle / pre-invalidation dentry after a remote
-    // delete+recreate) must not append into this buffer.
-    if let Some(buf_ino) = st.bufs.lock().unwrap().get(path).map(|b| b.ino) {
-        if req.expected_ino > 1 && buf_ino != req.expected_ino {
-            return (SwvfsReply::err(req.tag, -libc::ESTALE), Vec::new());
-        }
-    }
-    // On first write, capture the entry's size + chunk *metadata* (never the
-    // file's data — large files are never loaded into memory) to seed the buffer.
-    if !st.bufs.lock().unwrap().contains_key(path) {
-        let (dir, name) = split_path(path);
-        let entry = match st.client.lookup_entry(dir, name).await {
-            Ok(Some(e)) => e,
-            Ok(None) => return (SwvfsReply::err(req.tag, -libc::ENOENT), Vec::new()),
-            Err(e) => {
-                log::error!("write lookup {path}: {e:#}");
-                return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
-            }
-        };
-        // Same gate at buffer creation: if the path's current object is not
-        // what the writer thinks it is, refuse rather than modify it.
-        let ino = ino_for_entry(path, &entry);
-        if req.expected_ino > 1 && ino != req.expected_ino {
-            return (SwvfsReply::err(req.tag, -libc::ESTALE), Vec::new());
-        }
-        let buf = WriteBuf::from_entry(ino, &entry, st.chunk_size);
-        st.bufs
-            .lock()
-            .unwrap()
-            .entry(path.to_string())
-            .or_insert(buf);
+    if let Some(buf) = new_buf {
+        st.bufs.lock().unwrap().entry(ino).or_insert(buf);
     }
     // A write that would modify a chunk still uploading must wait for that seal,
     // so its bytes aren't dropped when the seal completes. Sequential writes append
     // past the sealed chunks, so this never blocks them.
     let cs = st.chunk_size as u64;
     let touched = req.offset / cs..=(req.offset + data.len().saturating_sub(1) as u64) / cs;
-    wait_seal(st, path, |b| {
+    wait_seal(st, ino, |b| {
         !touched.clone().any(|i| b.sealing.contains(&i))
     })
     .await;
@@ -1407,9 +1368,12 @@ async fn handle_write(
     // Stage the bytes, then pick full chunks to seal so resident memory stays
     // bounded — and seal them in the *background* so staging the next batch
     // overlaps uploading this one, instead of the write blocking on the upload.
-    let (to_seal, pieces, buf_ino): (Vec<u64>, Vec<SealPiece>, u64) = {
+    let (to_seal, pieces): (Vec<u64>, Vec<SealPiece>) = {
         let mut bufs = st.bufs.lock().unwrap();
-        let b = bufs.get_mut(path).unwrap();
+        let b = bufs.get_mut(&ino).unwrap();
+        if !b.names.contains(path) {
+            b.names.insert(path.to_string());
+        }
         b.stager.write(req.offset, data);
         b.dirty = true;
         b.mtime = None;
@@ -1442,55 +1406,83 @@ async fn handle_write(
         for &i in &indices {
             b.sealing.insert(i);
         }
-        (indices, pieces, b.ino)
+        (indices, pieces)
     };
     if !to_seal.is_empty() {
-        spawn_seal(st, path.to_string(), buf_ino, to_seal, pieces);
+        spawn_seal(st, path.to_string(), ino, to_seal, pieces);
     }
     // Backpressure: let the writer get a bounded amount ahead of the uploads, then
     // wait for some to land so resident memory and the upload queue stay bounded.
-    wait_seal(st, path, |b| b.inflight_bytes <= MAX_INFLIGHT_SEAL_BYTES).await;
+    wait_seal(st, ino, |b| b.inflight_bytes <= MAX_INFLIGHT_SEAL_BYTES).await;
     (SwvfsReply::ok(req.tag), Vec::new())
 }
 
-/// FLUSH and RELEASE. The buffer under `path` can be that of a file which had the
-/// path before or has it now: how saving that goes is for its own writers.
+/// FLUSH and RELEASE.
 async fn handle_flush(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply, Vec<u8>) {
-    let ino = req.expected_ino;
-    let of_other = |b: &WriteBuf| ino > 1 && b.ino != ino;
-    let other = st.bufs.lock().unwrap().get(path).is_some_and(of_other);
-    let (mut reply, data) = flush_path(st, req.tag, path, ino).await;
-    if other {
-        reply.error = 0;
+    let mut reply = SwvfsReply::ok(req.tag);
+    for ino in buffered_inos(&st.bufs, path, req.expected_ino) {
+        let flushed = flush_inode(st, req.tag, path, ino).await;
+        if flushed.error != 0 {
+            reply = flushed;
+        }
+        if req.op == OP_RELEASE {
+            st.bufs.lock().unwrap().remove(&ino);
+        }
     }
-    let mut bufs = st.bufs.lock().unwrap();
-    if req.op == OP_RELEASE && !bufs.get(path).is_some_and(|b| of_other(b) && b.dirty) {
-        bufs.remove(path);
-    }
-    if st.lost.lock().unwrap().remove(&ino) {
-        reply.error = -libc::ESTALE;
-    }
-    drop(bufs);
-    (reply, data)
+    (reply, Vec::new())
 }
 
-async fn flush_path(st: &mut State, tag: u64, path: &str, ino: u64) -> (SwvfsReply, Vec<u8>) {
-    invalidate_read_entry(st, path);
-    if let Some(reason) = fatal_write_reason(st, path) {
-        log::error!("flush blocked after fatal write state {path}: {reason}");
-        return (SwvfsReply::err(tag, -libc::EIO), Vec::new());
+/// The entry to save the write buffer of `ino` in, and its path: `path`, or
+/// another name it was written through if that one is gone.
+async fn flush_target(
+    st: &mut State,
+    tag: u64,
+    path: &str,
+    ino: u64,
+) -> Result<(String, Entry), SwvfsReply> {
+    let names = match st.bufs.lock().unwrap().get(&ino) {
+        Some(b) => b.names.clone(),
+        None => BTreeSet::new(),
+    };
+    let others = names.iter().map(String::as_str).filter(|n| *n != path);
+    let mut errno = libc::ENOENT;
+    for name in std::iter::once(path).chain(others) {
+        let (dir, base) = split_path(name);
+        match st.client.lookup_entry(dir, base).await {
+            Ok(Some(e)) if ino_for_entry(name, &e) == ino => return Ok((name.to_string(), e)),
+            Ok(Some(_)) => errno = libc::ESTALE,
+            Ok(None) => {}
+            Err(e) => {
+                log::error!("flush lookup {name}: {e:#}");
+                return Err(SwvfsReply::err(tag, -libc::EIO));
+            }
+        }
     }
-    match st.bufs.lock().unwrap().get(path) {
+    // Committing our chunk list to a DIFFERENT object that has the path now would
+    // corrupt it. Drop the buffer and report the handle stale.
+    if errno == libc::ESTALE {
+        log::warn!("flush {path}: object replaced under the write session; dropping buffer");
+        st.bufs.lock().unwrap().remove(&ino);
+    }
+    Err(SwvfsReply::err(tag, -errno))
+}
+
+async fn flush_inode(st: &mut State, tag: u64, path: &str, ino: u64) -> SwvfsReply {
+    if let Some(reason) = fatal_write_reason(st, ino) {
+        log::error!("flush blocked after fatal write state {path}: {reason}");
+        return SwvfsReply::err(tag, -libc::EIO);
+    }
+    match st.bufs.lock().unwrap().get(&ino) {
         Some(b) if b.dirty => {}
-        _ => return (SwvfsReply::ok(tag), Vec::new()),
+        _ => return SwvfsReply::ok(tag),
     }
     // Let background seals land so their chunks are in `uploaded` (and durable on
-    // the volumes) before we commit the chunk list; a seal that poisoned the path
+    // the volumes) before we commit the chunk list; a seal that poisoned the file
     // while we waited surfaces here.
-    wait_seal(st, path, |b| b.inflight_bytes == 0 && b.sealing.is_empty()).await;
-    if let Some(reason) = fatal_write_reason(st, path) {
+    wait_sealed(st, ino).await;
+    if let Some(reason) = fatal_write_reason(st, ino) {
         log::error!("flush blocked after fatal write state {path}: {reason}");
-        return (SwvfsReply::err(tag, -libc::EIO), Vec::new());
+        return SwvfsReply::err(tag, -libc::EIO);
     }
     // Seal the partial tail (and anything still staged) so the whole file is on
     // the volumes before we persist the chunk list.
@@ -1498,48 +1490,29 @@ async fn flush_path(st: &mut State, tag: u64, path: &str, ino: u64) -> (SwvfsRep
         .bufs
         .lock()
         .unwrap()
-        .get(path)
+        .get(&ino)
         .map(|b| b.stager.staged_indices())
         .unwrap_or_default();
-    if let Err(e) = seal_indices(st, path, remaining).await {
+    if let Err(e) = seal_indices(st, path, ino, remaining).await {
         if is_commit_unknown_error(&e) {
-            remember_fatal_write(st, path, &e);
+            remember_fatal_write(st, ino, &e);
             log::error!("flush seal {path}: {e:#} (fatal; no retry)");
-            return (SwvfsReply::err(tag, -libc::EIO), Vec::new());
+            return SwvfsReply::err(tag, -libc::EIO);
         }
         log::error!("flush seal {path}: {e:#}");
-        return (SwvfsReply::err(tag, -libc::EIO), Vec::new());
+        return SwvfsReply::err(tag, -libc::EIO);
     }
-    let (dir, name) = split_path(path);
-    let mut entry = match st.client.lookup_entry(dir, name).await {
-        Ok(Some(e)) => e,
-        Ok(None) => return (SwvfsReply::err(tag, -libc::ENOENT), Vec::new()),
-        Err(e) => {
-            log::error!("flush lookup {path}: {e:#}");
-            return (SwvfsReply::err(tag, -libc::EIO), Vec::new());
-        }
+    let (path, mut entry) = match flush_target(st, tag, path, ino).await {
+        Ok(target) => target,
+        Err(reply) => return reply,
     };
-    // Identity gate: if the path now names a DIFFERENT object than the one this
-    // buffer was opened against (remote delete+recreate during the write
-    // session), committing our chunk list would corrupt the new object with the
-    // old session's data. Drop the buffer and report the handle stale.
-    {
-        let buf_ino = st.bufs.lock().unwrap().get(path).map(|b| b.ino);
-        if let Some(buf_ino) = buf_ino {
-            if buf_ino > 1 && ino_for_entry(path, &entry) != buf_ino {
-                log::warn!(
-                    "flush {path}: object replaced under the write session; dropping buffer"
-                );
-                st.drop_replaced(path, ino);
-                return (SwvfsReply::err(tag, -libc::ESTALE), Vec::new());
-            }
-        }
-    }
+    let (dir, _) = split_path(&path);
+    invalidate_read_entry(st, &path);
     // Append this session's overlay chunks, drop fully-shadowed ones (a full
     // rewrite leaves the old chunks reclaimable), then trim to the logical size.
     let (session_chunks, mut size, cuts, mtime) = {
         let bufs = st.bufs.lock().unwrap();
-        let b = bufs.get(path).unwrap();
+        let b = bufs.get(&ino).unwrap();
         let size = b.stager.size();
         (b.uploaded.clone(), size, b.cuts.clone(), b.mtime)
     };
@@ -1589,24 +1562,24 @@ async fn flush_path(st: &mut State, tag: u64, path: &str, ino: u64) -> (SwvfsRep
         Ok(_) => {
             // The session chunks are now committed in the entry; reset the buffer
             // so a later write/flush doesn't re-append them.
-            if let Some(b) = st.bufs.lock().unwrap().get_mut(path) {
+            if let Some(b) = st.bufs.lock().unwrap().get_mut(&ino) {
                 b.base = entry.chunks.clone();
                 b.uploaded.clear();
                 b.stager.truncate(size);
                 b.cuts = None;
                 b.dirty = false;
             }
-            (SwvfsReply::ok(tag), Vec::new())
+            SwvfsReply::ok(tag)
         }
         Err(e) => {
             let msg = format!("{e:#}");
             if msg.contains("stale inode") {
                 log::warn!("flush {path}: object replaced under the write session");
-                st.drop_replaced(path, ino);
-                return (SwvfsReply::err(tag, -libc::ESTALE), Vec::new());
+                st.bufs.lock().unwrap().remove(&ino);
+                return SwvfsReply::err(tag, -libc::ESTALE);
             }
             log::error!("flush {path}: {msg}");
-            (SwvfsReply::err(tag, -libc::EIO), Vec::new())
+            SwvfsReply::err(tag, -libc::EIO)
         }
     }
 }
@@ -1907,54 +1880,20 @@ async fn handle_rename(
     }
     invalidate_read_entry(st, old);
     invalidate_read_entry(st, new);
-    // Drain in-flight background seals (and any poison they raise) before the
-    // write buffers follow the rename below: a seal task is keyed by the old
-    // path, so if the buffer moved first its completion would find nothing,
-    // stranding `sealing`/`inflight_bytes` and hanging a later flush on the
-    // renamed file. A directory takes its descendants' buffers along, so their
-    // seals drain too.
-    wait_seal(st, old, |b| b.inflight_bytes == 0 && b.sealing.is_empty()).await;
-    let children: Vec<String> = {
-        let bufs = st.bufs.lock().unwrap();
-        bufs.keys()
-            .filter(|k| rekey_renamed(old, new, k).is_some() && k.as_str() != old)
-            .cloned()
-            .collect()
-    };
-    for child in &children {
-        wait_seal(st, child, |b| b.inflight_bytes == 0 && b.sealing.is_empty()).await;
-    }
+    let replaced = save_replaced(st, new).await;
     match st
         .client
         .rename(old_dir, old_name, new_dir, new_name, st.signature)
         .await
     {
         Ok(()) => {
-            // Follow open write buffers to their new paths — the renamed
-            // entry's own, and every descendant's when a directory moved: the
-            // kernel's d_move means all later ops arrive under the new paths,
-            // and a buffer left at its old key would never flush again.
-            let mut bufs = st.bufs.lock().unwrap();
-            let moved: Vec<(String, String)> = bufs
-                .keys()
-                .filter_map(|k| rekey_renamed(old, new, k).map(|to| (k.clone(), to)))
-                .collect();
-            for (from, to) in moved {
-                if let Some(b) = bufs.remove(&from) {
-                    bufs.insert(to, b);
-                }
-            }
-            // The new paths now hold old's content, so they inherit old's poison.
-            let mut fatal = st.fatal_writes.lock().unwrap();
-            fatal.remove(new);
-            let moved: Vec<(String, String)> = fatal
-                .keys()
-                .filter_map(|k| rekey_renamed(old, new, k).map(|to| (k.clone(), to)))
-                .collect();
-            for (from, to) in moved {
-                if let Some(reason) = fatal.remove(&from) {
-                    fatal.insert(to, reason);
-                }
+            drop_replaced(st, new, replaced);
+            // The names in the write buffers follow, also those below a directory.
+            for b in st.bufs.lock().unwrap().values_mut() {
+                let names = std::mem::take(&mut b.names).into_iter();
+                b.names = names
+                    .map(|n| rekey_renamed(old, new, &n).unwrap_or(n))
+                    .collect();
             }
             (SwvfsReply::ok(req.tag), Vec::new())
         }
@@ -2177,7 +2116,7 @@ fn is_ancestor_or_self(a: &str, b: &str) -> bool {
 
 /// Two mutations conflict — must run in arrival order rather than concurrently —
 /// when any path one touches equals, is an ancestor of, or is a descendant of any
-/// path the other touches. Equal paths protect the per-path write buffer and
+/// path the other touches. Equal paths protect the write buffer and the
 /// read-entry cache from interleaving; ancestor/descendant preserves namespace
 /// dependencies, e.g. `mkdir /a/b` completes before `create /a/b/c`, and `rmdir
 /// /a/b` only after entries beneath it are gone.
@@ -2188,8 +2127,8 @@ fn paths_conflict(a: &[String], b: &[String]) -> bool {
     })
 }
 
-/// Marks, with its path, a request on a write buffer that came without the inode,
-/// as an older kernel module sends them.
+/// Marks, with the path, a request that works on the write buffers of a path but
+/// came without the inode. Older kernel modules send none to flush or release.
 const NO_INODE: &str = "\0noino";
 
 fn inode_key(ino: u64) -> String {
@@ -2199,9 +2138,8 @@ fn inode_key(ino: u64) -> String {
 /// The paths a mutation touches, used for conflict detection. Rename and link act
 /// on two paths (both must be free of conflicts); READDIR uses the shared
 /// sentinel; everything else touches its single target path. What changes a
-/// file's data or size also touches its inode, as a truncate reaches the write
-/// buffers of all its names. If the kernel did not send `ino`,
-/// [`MutationScheduler::find_inodes`] adds it.
+/// file's data or size also touches its inode, as its names share a write buffer.
+/// If the kernel did not send `ino`, [`MutationScheduler::find_inodes`] adds it.
 fn touched_paths(op: u32, ino: u64, path1: &str, path2: &str) -> Vec<String> {
     match op {
         OP_READDIR => vec![READDIR_KEY.to_string()],
@@ -2210,12 +2148,15 @@ fn touched_paths(op: u32, ino: u64, path1: &str, path2: &str) -> Vec<String> {
             if !path2.is_empty() {
                 v.push(path2.to_string());
             }
+            if op == OP_RENAME {
+                v.push(format!("{NO_INODE}{path2}")); // the file it replaces
+            }
             v
         }
         OP_WRITE | OP_FLUSH | OP_RELEASE | OP_SETATTR if ino > 1 => {
             vec![path1.to_string(), inode_key(ino)]
         }
-        OP_FLUSH | OP_RELEASE => vec![path1.to_string(), format!("{NO_INODE}{path1}")],
+        OP_FLUSH | OP_RELEASE | OP_UNLINK => vec![path1.to_string(), format!("{NO_INODE}{path1}")],
         _ => vec![path1.to_string()],
     }
 }
@@ -2264,13 +2205,13 @@ impl<T> MutationScheduler<T> {
     }
 
     /// Look up the inodes that the kernel did not send. What can start has no
-    /// earlier request on its path left, so its write buffer is the one it works on.
-    fn find_inodes(&mut self, bufs: &Mutex<HashMap<String, WriteBuf>>) {
+    /// earlier request on its path left, so these are the buffers it works on.
+    fn find_inodes(&mut self, bufs: &Mutex<HashMap<u64, WriteBuf>>) {
         for p in &mut self.queue {
-            if p.touched.get(1).is_some_and(|k| k.starts_with(NO_INODE)) {
-                p.touched.truncate(2);
-                let ino = bufs.lock().unwrap().get(&p.touched[0]).map(|b| b.ino);
-                p.touched.extend(ino.map(inode_key));
+            if let Some(i) = p.touched.iter().position(|k| k.starts_with(NO_INODE)) {
+                p.touched.truncate(i + 1);
+                let inos = buffered_inos(bufs, &p.touched[i][NO_INODE.len()..], 0);
+                p.touched.extend(inos.into_iter().map(inode_key));
             }
         }
     }
@@ -2330,7 +2271,7 @@ async fn dispatch(
     let buffers = matches!(req.op, OP_WRITE | OP_FLUSH | OP_RELEASE)
         || req.op == OP_SETATTR && req.valid & SET_SIZE != 0;
     if buffers {
-        return (st.tell_saved(reply, path1, req.expected_ino), payload);
+        return (st.tell_saved(reply, req.expected_ino), payload);
     }
     (reply, payload)
 }
@@ -2484,7 +2425,6 @@ pub fn run(args: Args, transport: std::sync::Arc<dyn sw_client::VolumeTransport>
         seal_notify: Arc::new(tokio::sync::Notify::new()),
         serving: Arc::new(tokio::sync::RwLock::new(())),
         save_count: Arc::new(AtomicU64::new(now_ns() as u64)),
-        lost: Arc::new(Mutex::new(HashSet::new())),
     };
     shutdown::spawn(
         rt.handle(),
@@ -3233,7 +3173,7 @@ mod sched_tests {
     #[test]
     fn touched_for_rename_is_both_paths() {
         let t = touched_paths(OP_RENAME, 0, "/a", "/b");
-        assert_eq!(t, vec!["/a".to_string(), "/b".to_string()]);
+        assert_eq!(t[..2], ["/a".to_string(), "/b".to_string()]);
         assert!(paths_conflict(&t, &p("/a/x"))); // an op under the source serializes
         assert!(paths_conflict(&t, &p("/b/y"))); // ...and under the destination
         assert!(!paths_conflict(&t, &p("/c"))); // unrelated subtree runs concurrently
@@ -3262,8 +3202,9 @@ mod sched_tests {
         assert_eq!(names(&r), vec!["write b", "flush c"]);
 
         // The write has made the buffer that tells the inode.
-        let buf = WriteBuf::from_entry(12, &entry, 1 << 20);
-        bufs.lock().unwrap().insert("/b".to_string(), buf);
+        let mut buf = WriteBuf::from_entry(&entry, 1 << 20);
+        buf.names.insert("/b".to_string());
+        bufs.lock().unwrap().insert(12, buf);
         s.complete(r[0].0);
         s.find_inodes(&bufs);
         let flush = s.drain_runnable();

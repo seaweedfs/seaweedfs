@@ -219,8 +219,7 @@ for transport in "" "--io-uring"; do
     content "${t}stop-a" 100000
     content "${t}stop-b" 20000000
     content "${t}stop-c" 3000
-    check "${t}stop-d has what was written to both names" "$(cmp "$M/${t}stop-d" \
-        <(head -c 1000 /dev/zero | tr '\0' e; head -c 99000 /dev/zero | tr '\0' d) 2>&1)" ""
+    content "${t}stop-d" 100000
     check "${t}stop-f has zeros after the cut" "$(cmp "$M/${t}stop-f" \
         <(head -c 10 /dev/zero | tr '\0' f; head -c 99990 /dev/zero) 2>&1)" ""
     check "${t}stop-g has what was written after the cut" "$(cmp "$M/${t}stop-g" \
@@ -237,6 +236,32 @@ for transport in "" "--io-uring"; do
         does ok close "${t}stop-$f"
     done
 
+    # The names of a file share what is not saved.
+    does ok open "${t}name-a"
+    ln "$M/${t}name-a" "$M/${t}name-b"
+    does ok open "${t}name-b"
+    does ok write "${t}name-a" 100
+    content "${t}name-a" 100
+    check "the other name shows the write" "$(cmp "$M/${t}name-a" "$M/${t}name-b" 2>&1)" ""
+    check "and the size" "$(stat -c %s "$M/${t}name-b")" 100
+    does ok write "${t}name-b" 50
+    both=$(printf '%050d%050d' 0 0 | sed 's/^0\{50\}/'"$(printf '%050d' 0 | tr 0 b)"'/; s/0/a/g')
+    check "the first name shows a write to the other" "$(cat "$M/${t}name-a")" "$both"
+    # What was written through a name that goes stays with the others.
+    rm "$M/${t}name-a"
+    does ok fsync "${t}name-a"
+    does ok close "${t}name-a"
+    does ok close "${t}name-b"
+    check "a removed name leaves its writes" "$(cat "$M/${t}name-b")" "$both"
+    does ok open "${t}name-c"
+    ln "$M/${t}name-c" "$M/${t}name-d"
+    does ok write "${t}name-c" 100
+    echo over >"$M/${t}name-e"
+    mv "$M/${t}name-e" "$M/${t}name-c"
+    does ok close "${t}name-c"
+    check "so does a replaced one" "$(cat "$M/${t}name-d")" "$(printf '%0100d' 0 | tr 0 c)"
+    check "which has the new file" "$(cat "$M/${t}name-c")" over
+
     # A flush that finds the file replaced drops what all have written.
     does ok open "${t}gone-a"
     does ok open "$M2/${t}gone-a"
@@ -248,7 +273,7 @@ for transport in "" "--io-uring"; do
     does ok fsync "$M2/${t}gone-a"
     does ok close "$M2/${t}gone-a"
     file close "${t}gone-a"
-    # The same if the flush is of the new file, which can then be written.
+    # What another name still has is saved there, and the new file can be written.
     does ok open "${t}gone-f"
     ln "$M/${t}gone-f" "$M/${t}gone-g"
     does ok open "${t}gone-g"
@@ -260,11 +285,11 @@ for transport in "" "--io-uring"; do
     does ok write "$M2/${t}gone-f" 100
     does ok close "$M2/${t}gone-f"
     content "../mnt2/${t}gone-f" 100
-    does ESTALE fsync "${t}gone-g"
-    does EIO fsync "${t}gone-f"
-    does ok fsync "${t}gone-f"
-    file close "${t}gone-f"
-    file close "${t}gone-g"
+    does ok fsync "${t}gone-g"
+    does ok close "${t}gone-f"
+    does ok close "${t}gone-g"
+    check "${t}gone-g has what was written to ${t}gone-f" "$(cat "$M/${t}gone-g")" \
+        "$(printf '%0100d' 0 | tr 0 f)"
     # Truncated after the close, and then the release fails: nobody was told, so
     # who opens the file next is.
     does ok open "${t}gone-b"
@@ -332,7 +357,7 @@ for transport in "" "--io-uring"; do
     does ok open-to-read "$M2/${t}kill-k"
     does ok lock "$M2/${t}kill-k"
     does ok unlock "$M2/${t}kill-k"
-    # A flush of one name says nothing of what was written through the other.
+    # A flush of one name saves what was written through the other.
     does ok open "${t}kill-h"
     ln "$M/${t}kill-h" "$M/${t}kill-i"
     does ok open "${t}kill-i"
@@ -366,9 +391,10 @@ for transport in "" "--io-uring"; do
     does ok close "${t}kill-k"
     does ok close "$M2/${t}kill-k"
     content "${t}kill-k" 100000
-    does EIO fsync "${t}kill-h"
+    does ok fsync "${t}kill-h"
     does ok close "${t}kill-h"
-    does EIO close "${t}kill-i"
+    does ok close "${t}kill-i"
+    content "${t}kill-h" 100000
     # Who opens the file later is not told of it.
     does ok open "${t}kill-b"
     does ok write "${t}kill-b" 1000
