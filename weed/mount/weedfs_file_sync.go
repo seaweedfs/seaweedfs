@@ -960,6 +960,9 @@ func (wfs *WFS) createAgain(ctx context.Context, fh *FileHandle, request *filer_
 	if stored == nil || !wfs.mayTruncate(*fh.truncatedBy, stored) || !sameButContent(stored, request.Entry) {
 		return nil
 	}
+	if filer.FileSize(request.Entry) == 0 && filer.FileSize(stored) > 0 {
+		return nil // nothing was written here: only the other client's content would go
+	}
 	glog.V(0).Infof("content flush %s/%s: another client made a file here since the open with O_TRUNC; publishing over it", request.Directory, request.Entry.Name)
 	return &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: stored}
 }
@@ -1146,6 +1149,7 @@ func storedAttributesBySend(stored, sent, unfolded *filer_pb.Entry) bool {
 	if a.GetInode() == 0 || b.GetInode() != a.GetInode() || b.GetCrtime() != a.GetCrtime() ||
 		b.GetFileMode() != a.GetFileMode() || b.GetUid() != a.GetUid() || b.GetGid() != a.GetGid() ||
 		b.GetMtime() != a.GetMtime() || b.GetMtimeNs() != a.GetMtimeNs() || b.GetSymlinkTarget() != a.GetSymlinkTarget() ||
+		b.GetUserName() != a.GetUserName() || !slices.Equal(b.GetGroupName(), a.GetGroupName()) ||
 		filer.FileSize(stored) != filer.FileSize(unfolded) {
 		return false
 	}
