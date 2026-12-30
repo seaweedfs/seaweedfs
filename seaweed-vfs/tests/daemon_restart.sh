@@ -217,6 +217,14 @@ for transport in "" "--io-uring"; do
         does ok truncate "${t}$a" 100
         does ok fsync "${t}$b"
     done
+    # A cut is saved through the name it was made by, if the written one is gone.
+    does ok open "${t}stop-m"
+    does ok write "${t}stop-m" 100
+    does ok fsync "${t}stop-m"
+    ln "$M/${t}stop-m" "$M/${t}stop-n"
+    does ok open "${t}stop-n"
+    elsewhere DELETE "${t}stop-m"
+    does ok truncate "${t}stop-n" 10
     kill "$swkd"
     wait "$swkd"
     check "sw-kd saved all" $? 0
@@ -233,6 +241,9 @@ for transport in "" "--io-uring"; do
         check "${t}stop-$f has zeros after the cut" "$(cmp "$M/${t}stop-$f" \
             <(head -c 10 /dev/zero | tr '\0' $f; head -c 90 /dev/zero) 2>&1)" ""
     done
+    check "${t}stop-n is cut" "$(cat "$M/${t}stop-n")" mmmmmmmmmm
+    does ok close "${t}stop-n"
+    file close "${t}stop-m"
     does ok write "${t}stop-a" 100000
     does ok fsync "${t}stop-a"
     content "${t}stop-a" 200000

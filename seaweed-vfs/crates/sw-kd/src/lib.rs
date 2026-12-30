@@ -1285,6 +1285,7 @@ fn apply_setattr(
             Some(b) => {
                 b.truncate(req.size, &uncut);
                 b.mtime = set_mtime(req);
+                b.names.insert(path.to_string());
                 b.dirty = true;
                 true
             }
@@ -3672,6 +3673,7 @@ mod setattr_tests {
         let cut = &bufs[&link];
         assert_eq!((cut.stager.size(), cut.dirty), (4, true));
         assert_eq!(cut.cuts.as_ref().unwrap().get("1,a"), Some(&4));
+        assert!(cut.names.contains("/f"), "to save it if /link is gone");
         assert_eq!(bufs[&other].stager.size(), 10);
     }
 
