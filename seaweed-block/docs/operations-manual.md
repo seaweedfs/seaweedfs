@@ -673,7 +673,8 @@ it serves again: a connection attempt that stalls instead of being refused can t
 minimum connect timeout), which shortens the budget to about 4 s when blockmaster answers at once and leaves no safe
 restart time when its answers take up to 2 s. A connection that goes silent instead of closing, because the network
 drops its packets or because blockmaster moved to another host behind the same address, is given up after about 5 s
-and then made again in the same way. A fenced volume stops I/O, its holder exits 75 and is started again by
+(up to about 15 s when the volume had nothing under way to blockmaster but its open streams) and then made again in
+the same way. A fenced volume stops I/O, its holder exits 75 and is started again by
 its unit 5 s later, and it serves again with its data once blockmaster renews its lease. At format level 1 that is
 at once if the renewal arrives before the volume's lease deadline on blockmaster (30 s after it loads its state at
 startup, later if it renewed the lease since), otherwise at the re-grant barrier: that deadline plus the 20 s
