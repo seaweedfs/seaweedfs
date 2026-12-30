@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Two sw-fuse mounts of one filer: the POSIX smoke test, large directories,
 # random reads, and the inode numbers and hard links that both show.
-# With "secure", the same of a cluster that has everything in security.toml on:
-# mutual TLS for gRPC, HTTPS, and signed reads, writes and subscriptions.
+# With "secure", the same of a cluster with mutual TLS for gRPC, HTTPS, and signed
+# reads and writes. With "signed", the same without TLS for gRPC, where the filer
+# wants signed metadata subscriptions.
 #
 # Needs weed in $PATH (or WEED_BIN), a built sw-fuse and fusermount3.
 set -uo pipefail
@@ -47,8 +48,8 @@ secure() {
         -addext subjectAltName=DNS:cluster.test,IP:127.0.0.1
     {
         printf '[grpc]\nca = "%s"\nallowed_server_commonNames = "cluster"\n' "$PWD/ca.pem"
-        for component in grpc.master grpc.volume grpc.filer grpc.client grpc.admin grpc.worker \
-            https.master https.volume https.filer https.client; do
+        # shellcheck disable=SC2086
+        for component in $1 https.master https.volume https.filer https.client; do
             printf '[%s]\ncert = "%s"\nkey = "%s"\n' "$component" "$PWD/cluster.pem" "$PWD/cluster.key"
             [ "$component" != https.client ] || printf 'enabled = true\nca = "%s"\n' "$PWD/ca.pem"
         done
@@ -61,11 +62,14 @@ secure() {
 TESTS_TO_RUN=("posix_itest.sh $WORK/a" "shared_inodes.sh $WORK/a $WORK/b"
     "large_dir.sh $WORK/a" "random_read.sh $WORK/b 16 100")
 MOUNT_ARGS=()
+MODE="${1:-}"
 [[ "$WEED_BIN" != */* ]] || WEED_BIN="$(realpath "$WEED_BIN")"
 SW_FUSE_BIN="$(realpath "$SW_FUSE_BIN")"
 cd "$WORK" || exit 1
-if [ "${1:-}" = secure ]; then
-    secure
+if [ -n "$MODE" ]; then
+    grpc="grpc.master grpc.volume grpc.filer grpc.client grpc.admin grpc.worker"
+    [ "$MODE" = secure ] || grpc=""
+    secure "$grpc"
     TESTS_TO_RUN=("shared_inodes.sh $WORK/a $WORK/b" "random_read.sh $WORK/b 16 20")
     MOUNT_ARGS=(--dlm-writes)
 fi
@@ -74,9 +78,13 @@ mkdir "$WORK/data" "$WORK/a" "$WORK/b"
     -s3=false -webdav=false -admin.ui=false >"$WORK/weed.log" 2>&1 &
 pids+=($!)
 wait_for filer listens "$((FILER_PORT + 10000))"
-if [ "${1:-}" = secure ]; then
-    (cd / && HOME=/nonexistent "$SW_FUSE_BIN" "$WORK/a" --filer "127.0.0.1:$((FILER_PORT + 10000))") \
-        >"$WORK/refused.log" 2>&1 && { echo "a mount without security.toml was let in" >&2; exit 1; }
+if [ "$MODE" = secure ]; then
+    (cd / && HOME=/nonexistent exec "$SW_FUSE_BIN" "$WORK/a" --filer "127.0.0.1:$((FILER_PORT + 10000))") \
+        >"$WORK/refused.log" 2>&1 &
+    while kill -0 $! 2>/dev/null; do
+        mountpoint -q "$WORK/a" && { pids+=($!); echo "a mount without security.toml was let in" >&2; exit 1; }
+        sleep 0.1
+    done
 fi
 for mnt in a b; do
     "$SW_FUSE_BIN" "$WORK/$mnt" --filer "127.0.0.1:$((FILER_PORT + 10000))" \
