@@ -283,6 +283,7 @@ for transport in "" "--io-uring"; do
     does ok close "${t}gone-c"
     # The same if the process is killed while it waits for the release.
     f="${t}gone-d"
+    rm -f "$W/killed"
     exec {to}> >(exec python3 "$W/writer.py" "$M" >"$W/killed" 2>>"$W/writer.log")
     pid=$!
     printf '%s\n' "open $f" "write $f 100" "map $f" "close $f" "truncate-path $f 10" >&"$to"
