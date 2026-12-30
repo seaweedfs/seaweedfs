@@ -83,8 +83,10 @@ func eqDeleteGroupsForBin(groups []equalityDeleteGroup, bin compactionBin, specs
 		return nil, nil
 	}
 	binKey, keyErr := binTypedPartitionKey(bin, specs, schema)
+	identity := identitySources(specs[int(bin.SpecID)])
 	var applicable []equalityDeleteGroup
 	for _, g := range groups {
+		g.identity = identity
 		if g.Scope.global {
 			applicable = append(applicable, g)
 			continue

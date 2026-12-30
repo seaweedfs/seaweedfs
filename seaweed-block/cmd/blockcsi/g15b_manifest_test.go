@@ -220,7 +220,7 @@ func TestG15b_ImageBuildInputs_ContainExpectedBinariesAndNodeTools(t *testing.T)
 	}
 
 	csi := g15bReadDeployFile(t, "Dockerfile.blockcsi")
-	for _, want := range []string{"./cmd/blockcsi", "open-iscsi", "multipath-tools", "sg3-utils", "nvme-cli", "e2fsprogs", "kmod", "util-linux", "/usr/local/bin/blockcsi"} {
+	for _, want := range []string{"./cmd/blockcsi", "open-iscsi", "multipath-tools", "sg3-utils", "nvme-cli", "e2fsprogs", "xfsprogs", "kmod", "util-linux", "/usr/local/bin/blockcsi"} {
 		if !strings.Contains(csi, want) {
 			t.Fatalf("Dockerfile.blockcsi missing %q", want)
 		}

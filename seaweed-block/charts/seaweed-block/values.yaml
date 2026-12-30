@@ -4,15 +4,16 @@
 # claim operator lifecycle, backup/restore, upgrade safety, or mutating admin
 # actions.
 
+# An empty tag is the version tag of the chart's own release.
 image:
   repository: ghcr.io/seaweedfs/seaweed-block
-  tag: alpha
+  tag: ""
   digest: ""
   pullPolicy: IfNotPresent
 
 csiImage:
   repository: ghcr.io/seaweedfs/seaweed-block-csi
-  tag: alpha
+  tag: ""
   digest: ""
   pullPolicy: IfNotPresent
 
@@ -54,11 +55,6 @@ blockmaster:
   # "" is ephemeral: an emptyDir, and ephemeral restart persistence loses all data whenever a holder pod restarts.
   stateHostPath: /var/lib/sw-block/k8s/master
   stateHostPathType: DirectoryOrCreate
-  statePermissionsImage:
-    repository: busybox
-    tag: "1.36"
-    digest: ""
-    pullPolicy: IfNotPresent
 
 restartPersistence:
   # hostpath (the default) persists blockmaster and generated blockvolume state

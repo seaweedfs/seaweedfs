@@ -287,11 +287,12 @@ func (s *StatusServer) chunkMux() http.Handler {
 	mux.HandleFunc("/chunk/snapshot/delete", s.handleChunkSnapshotDelete)
 	mux.HandleFunc("/chunk/schedule/now", s.handleChunkScheduleNow)
 	mux.HandleFunc("/chunk/detach", s.handleChunkDetach)
+	mux.HandleFunc("/chunk/attach", s.handleChunkAttach)
+	mux.HandleFunc("/chunk/save", s.handleChunkSave)
+	mux.HandleFunc("/chunk/sync", s.handleChunkSync)
 	// Any other /chunk path: a typed JSON 404, like every other /chunk
 	// error, not net/http's plain-text page.
-	mux.HandleFunc("/chunk/", func(w http.ResponseWriter, r *http.Request) {
-		writeChunkErr(w, http.StatusNotFound, codeNotFound, false, "no /chunk route %q", r.URL.Path)
-	})
+	mux.HandleFunc("/chunk/", writeChunkNoRoute)
 	return mux
 }
 
@@ -537,7 +538,7 @@ func catalogStatus(code string) int {
 		return http.StatusBadRequest
 	case chunkstore.CodeSnapshotNotFound:
 		return http.StatusNotFound
-	case chunkstore.CodeDeadlineExceeded, chunkstore.CodeRemoteUnavailable, chunkstore.CodeRemoteFull, chunkstore.CodeStoreNotSynced, chunkstore.CodeOutcomeUnknown:
+	case chunkstore.CodeDeadlineExceeded, chunkstore.CodeRemoteUnavailable, chunkstore.CodeRemoteFull, chunkstore.CodeStoreNotSynced, chunkstore.CodeStoreSyncUnknown, chunkstore.CodeOutcomeUnknown:
 		return http.StatusServiceUnavailable
 	default: // snapshot_exists, snapshot_deleting, target_exists, geometry_mismatch, fork_incomplete, not_chunk_volume
 		return http.StatusConflict
@@ -563,7 +564,8 @@ func (s *StatusServer) chunkAdmit(w http.ResponseWriter, r *http.Request, method
 // chunkTarget resolves the control for volumeID, or answers
 // volume_not_served / not_chunk_volume.
 func (s *StatusServer) chunkTarget(w http.ResponseWriter, volumeID string) ChunkControl {
-	if p := s.statusProjection(); volumeID == "" || volumeID != p.VolumeID {
+	// The view alone: the whole status waits for the store, and so for its disk.
+	if p := s.view.Projection(); volumeID == "" || volumeID != p.VolumeID {
 		writeChunkErr(w, http.StatusNotFound, codeVolumeNotServed, false, "volume %q not served by this host (serves %q)", volumeID, p.VolumeID)
 		return nil
 	}
@@ -1073,6 +1075,9 @@ type chunkControl struct {
 	opCancel                 context.CancelFunc
 	opJobs                   map[string]struct{}
 	cuts                     map[string]*manualCutHandle
+	syncNext, syncNow        syncCalls // what waits for the next shared save, and what the one that runs answers
+	syncRuns                 bool      // the goroutine that makes them lives
+	testLeaveQueue           func()    // tests only: before the ticket of these saves is given back
 	opClosed, opJoinedClosed bool
 	opJoined                 chan struct{}
 }

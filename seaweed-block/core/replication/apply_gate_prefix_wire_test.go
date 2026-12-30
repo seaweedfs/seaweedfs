@@ -105,7 +105,7 @@ func runHealthyRecoveryPrefix(t *testing.T, seeded bool) {
 	if got := gate.CertifiedPrefix(); got != 32 {
 		t.Fatalf("wire certified prefix=%d want32", got)
 	}
-	tracked, _, _, found := gate.SessionState(certified.SessionID)
+	tracked, _, found := gate.SessionState(certified.SessionID)
 	if (seeded && !found) || tracked != 0 {
 		t.Fatalf("wire recovery did not prune: found=%v tracked=%d", found, tracked)
 	}
@@ -205,7 +205,23 @@ func TestApplyGate_WirePrefixRequiresCoveredStartingImage(t *testing.T) {
 		_, _, err := transport.ReadMsg(c)
 		return err
 	}
+	// Without an epoch table nothing says that the store has no hole: a live
+	// entry does not certify what is below it either.
 	c := dial()
+	live := transport.ShipEntry{Lineage: liveLineage(1), LBA: 7, LSN: 121, Data: makeData(0xCC)}
+	if err := transport.WriteMsg(c, transport.MsgShipEntry, transport.EncodeShipEntry(live)); err != nil {
+		t.Fatal(err)
+	}
+	if err := transport.WriteMsg(c, transport.MsgBarrierReq, transport.EncodeLineage(live.Lineage)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := transport.ReadMsg(c); err != nil {
+		t.Fatal(err)
+	}
+	if got := gate.CertifiedPrefix(); got != 0 {
+		t.Fatalf("a live entry above a hole advanced P=%d", got)
+	}
+	c = dial()
 	if err := transport.WriteMsg(c, transport.MsgRecoveryLaneStart, transport.EncodeRecoveryLaneStart(lineage, 0)); err != nil {
 		t.Fatal(err)
 	}

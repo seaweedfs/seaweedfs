@@ -9717,6 +9717,42 @@ pub(crate) mod tests {
         assert_eq!(volume.file_count(), 1);
     }
 
+    /// These two must not read on a thread of the runtime.
+    #[tokio::test(start_paused = true)]
+    async fn needle_status_and_query_of_a_disk_that_hangs_are_refused() {
+        use crate::pb::volume_server_pb::volume_server_server::VolumeServer;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (state, dir) = two_disk_test_state(&tmp);
+        let service = crate::server::grpc_server::VolumeGrpcService { state };
+        let status = |volume_id| {
+            let request = volume_server_pb::VolumeNeedleStatusRequest {
+                volume_id,
+                needle_id: 1,
+            };
+            service.volume_needle_status(tonic::Request::new(request))
+        };
+        let query = |vid| {
+            let request = volume_server_pb::QueryRequest {
+                from_file_ids: vec![format!("{vid},01{TEST_COOKIE:08x}")],
+                ..Default::default()
+            };
+            service.query(tonic::Request::new(request))
+        };
+
+        let places = DiskQueue::of(&dir).hang_for_test();
+        let refused = status(1).await.unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::Unknown);
+        assert!(refused.message().contains("try again"), "{refused}");
+        let refused = query(1).await.err().expect("the disk hangs");
+        assert!(refused.message().contains("try again"), "{refused}");
+        assert_eq!(status(2).await.unwrap().into_inner().cookie, TEST_COOKIE);
+        assert!(query(2).await.is_ok());
+
+        drop(places);
+        assert_eq!(status(1).await.unwrap().into_inner().cookie, TEST_COOKIE);
+        assert!(query(1).await.is_ok());
+    }
+
     /// A delete that does not find the needle looks again once it has cancelled the
     /// upload. When the disk refuses that second read, the upload goes on.
     #[tokio::test(start_paused = true)]

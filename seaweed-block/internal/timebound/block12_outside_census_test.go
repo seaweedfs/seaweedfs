@@ -401,7 +401,7 @@ func TestBlock12OutsideScopeHoldsNoRecordWriter(t *testing.T) {
 	for _, p := range inv {
 		t.Error(p)
 	}
-	t.Logf("record PUT inventory: %d typed filer entry writes, %d undeclared; the record is updated only by sendHead's UpdateEntry (layout_store.go:314) and created only by the three exclusive creates", len(entryWrites), len(inv))
+	t.Logf("record PUT inventory: %d typed filer entry writes, %d undeclared; the record is updated only by sendHead's UpdateEntry (layout_store.go:320) and created only by the three exclusive creates", len(entryWrites), len(inv))
 	// The transitions with a variable cause: the causes that can flow in.
 	for _, name := range []string{"RunEndClean", "RunCommit", "RunAbort"} {
 		in, other := causesInto(name)
@@ -1221,7 +1221,7 @@ func TestBlock12ObjectWriteCallersAreOwned(t *testing.T) {
 
 // declaredEntryWrites classes every function that calls the chunkstore
 // filer's UpdateEntry, CreateEntry or DeleteEntry. "record update" is allowed in exactly
-// one function (sendHead, layout_store.go:314, conditional on id and
+// one function (sendHead, layout_store.go:320, conditional on id and
 // version); "record create" is an exclusive create of a record that does not
 // exist yet; no declared delete removes a record entry; the rest write
 // entries that are not the record.

@@ -93,6 +93,10 @@ var errHeadMoved = errors.New("layout: HEAD moved since Start read it")
 // write (rule 2).
 var ErrWriteUnknown = errors.New("layout: a record write was sent and its answer is unknown")
 
+// ErrNotSent: this process writes the record no more, and this write was not
+// sent. It says nothing of an earlier sending.
+var ErrNotSent = errors.New("layout: this process writes the record no more; the write was not sent")
+
 // ErrNotOpened: Start made no opening within its attempts (each one's record
 // moved under it); nothing was written by this process and nothing is bound.
 // Try later.

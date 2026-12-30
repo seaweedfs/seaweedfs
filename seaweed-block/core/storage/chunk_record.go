@@ -161,8 +161,8 @@ func writeChunkRecordFile(dir, name string, b []byte) error {
 	if err := writeFileDurable(filepath.Join(dir, name), b); err != nil {
 		return fmt.Errorf("storage: chunk record: %w", err)
 	}
-	if err := syncDir(dir); err != nil {
-		return fmt.Errorf("storage: chunk record: fsync directory: %w", err)
+	if err := syncRecordDir(dir); err != nil {
+		return fmt.Errorf("storage: chunk record: fsync directory: %w: %w", errLocalSync, err)
 	}
 	return nil
 }

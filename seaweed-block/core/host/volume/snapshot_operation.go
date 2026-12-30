@@ -238,6 +238,7 @@ func (c *chunkControl) closeSnapshotOperations(ctx context.Context) error {
 	if !c.opClosed {
 		c.opClosed = true
 		c.opCancel()
+		c.refuseSyncsLocked()
 	}
 	c.maybeJoinSnapshotOperationsLocked()
 	done := c.opJoined

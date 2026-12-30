@@ -92,7 +92,7 @@ func TestStatusServer_FrontendCapabilitiesReportsTransportBoundary(t *testing.T)
 			Preflight: []FrontendTransportPreflightFact{{
 				Name:      "nvme_rdma_module",
 				Available: false,
-				Reason:    "nvme_rdma_module_missing",
+				Reason:    "nvme_rdma_module_not_loaded",
 			}},
 		},
 	})

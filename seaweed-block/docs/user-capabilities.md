@@ -57,7 +57,29 @@ kubectl apply -f pvc.yaml
 -> app pod mounts the PVC through persistentVolumeClaim
 ```
 
-The current default filesystem path is ext4 through the CSI mount flow.
+The file system is ext4 unless the StorageClass names another. The options of
+`mountOptions` go to the mount; those of `sw-block.seaweedfs.com/mkfs-options`,
+split at spaces, go to the `mkfs` that runs once, on a new volume. For XFS:
+
+```yaml
+parameters:
+  csi.storage.k8s.io/fstype: xfs
+  # only when a node's kernel is older than 5.10
+  sw-block.seaweedfs.com/mkfs-options: "-m bigtime=0,inobtcount=0"
+mountOptions: [noatime]
+```
+
+- An XFS volume needs 300 MiB or more.
+- The `mkfs.xfs` of the CSI image turns on two features that a kernel older than
+  5.10 does not mount. A volume keeps the features it was made with, so leave
+  them out if any node that can run the pod has such a kernel. A kernel older
+  than 4.9 also needs `reflink=0` in the same list.
+- Leave out `-f` as well. Without it `mkfs.xfs` refuses a disk that already holds
+  a file system.
+- Up to v1.2.2 the CSI plugin dropped `mountOptions` without a word. A
+  PersistentVolume keeps the options its StorageClass had when it was made. They
+  take effect at the first attach after the upgrade, and an option that the file
+  system does not know fails that attach.
 
 ### Multi-Volume Lab Path
 

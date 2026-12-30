@@ -127,7 +127,7 @@ func refuseUnlessSingleFilerWithin(parent context.Context, name string, f chunks
 
 func runOpsChunk(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		return chunkFail("", stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, "expected cut|snapshot|snapshots|snapshot-delete|detach|show|usage|verify|volume-delete|restore|release|retain", false)
+		return chunkFail("", stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, "expected cut|snapshot|snapshots|snapshot-delete|detach|attach|attach-show|show|usage|verify|volume-delete|restore|release|retain", false)
 	}
 	switch args[0] {
 	case "cut":
@@ -136,6 +136,10 @@ func runOpsChunk(args []string, stdout, stderr io.Writer) int {
 		return chunkSnapshot(args[1:], stdout, stderr)
 	case "detach":
 		return chunkDetach(args[1:], stdout, stderr)
+	case "attach":
+		return chunkAttach(args[1:], stdout, stderr)
+	case "attach-show":
+		return chunkAttachShow(args[1:], stdout, stderr)
 	case "snapshots":
 		return chunkSnapshots(args[1:], stdout, stderr)
 	case "snapshot-delete":
@@ -160,6 +164,10 @@ func runOpsChunk(args []string, stdout, stderr io.Writer) int {
 		return chunkNamedPublish(args[1:], stdout, stderr)
 	case "named-start-from":
 		return chunkNamedStartFrom(args[1:], stdout, stderr)
+	case "named-list":
+		return chunkNamedList(args[1:], stdout, stderr)
+	case "recover-plan":
+		return chunkRecoverPlan(args[1:], stdout, stderr)
 	case "named-images":
 		return chunkNamedImages(args[1:], stdout, stderr)
 	case "named-restore-show":

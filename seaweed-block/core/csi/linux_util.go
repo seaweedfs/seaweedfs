@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -798,19 +799,23 @@ func nvmeNamespaceDevices(sysRoot, nqn string) ([]string, error) {
 
 type realMountUtil struct{}
 
-func (r *realMountUtil) FormatAndMount(ctx context.Context, device, target, fsType string) error {
+func (r *realMountUtil) FormatAndMount(ctx context.Context, device, target, fsType string, mkfsOptions, mountOptions []string) error {
 	formatted, err := r.isFormatted(ctx, device)
 	if err != nil {
 		return err
 	}
 	if !formatted {
-		cmd := exec.CommandContext(ctx, "mkfs."+fsType, device)
+		cmd := exec.CommandContext(ctx, "mkfs."+fsType, append(slices.Clone(mkfsOptions), device)...)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			return fmt.Errorf("mkfs.%s: %s: %w", fsType, string(out), err)
 		}
 	}
-	cmd := exec.CommandContext(ctx, "mount", "-t", fsType, device, target)
+	args := []string{"-t", fsType}
+	if len(mountOptions) > 0 {
+		args = append(args, "-o", strings.Join(mountOptions, ","))
+	}
+	cmd := exec.CommandContext(ctx, "mount", append(args, device, target)...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("mount: %s: %w", string(out), err)

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,12 +19,15 @@ import (
 // AFTER THE SEAL LOSES NOTHING. A holder whose local copy was SEEDED (the
 // first holder of a volume started from an image) detaches: the record is
 // sealed Detached. Its close then sometimes answers the local store's
-// "final fill marks ... coverage or proof stale: candidate_superseded".
-// That error is A RACE inside the local store, not provoked by a switch: the
-// test repeats the whole sequence on fresh volumes until the close answers
-// it (the count of attempts is printed). For a volume where it did, and for
-// THE CONTROL (the first volume whose close was clean), it shows the same
-// three things, so that what the stale close changes is seen: nothing.
+// "final fill marks ... coverage or proof stale: candidate_superseded": a
+// checkpoint moved on after the final mark had read it and before it had
+// prepared its candidate. The test makes both orders, one volume each. In both
+// the checkpoint is held back from the opening on, and a mark before the close
+// is refused, so the fills wait for the close's own mark. THE STALE CLOSE: at
+// that mark the checkpoint is let go and moves on; the close MUST answer
+// candidate_superseded. THE CONTROL: it stays held, and the close MUST be
+// clean. For both it shows the same three things, so that what the stale close
+// changes is seen: nothing.
 //
 //	(a)  THE SAME HOST ON ITS OLD LOCAL ROOT: REFUSED for good, with the
 //	     same refusal in both: a copy that carried a landed claim never
@@ -36,13 +40,11 @@ import (
 //	(b)  ANOTHER HOST, after (a') detaches, opens it on an empty root and
 //	     reads the same.
 //
-// Any other close error fails the test. If the stale close is not provoked in
-// the attempts the test SKIPS and says so: then nothing was shown.
+// Any other close error fails the test.
 func TestBlock12AStaleCloseAfterTheSealLosesNothing(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
 	defer cancel()
 	const chunkBlocks, blocks = 16, 256
-	const attempts, enough = 40, 2
 	fill := func(v byte) []byte { return bytes.Repeat([]byte{v}, 4096) }
 	off := func(chunk, in int64) int64 { return (chunk*chunkBlocks + in) * 4096 }
 	f := &openAtFiler{MemFiler: chunkstore.NewMemFiler()}
@@ -87,6 +89,44 @@ func TestBlock12AStaleCloseAfterTheSealLosesNothing(t *testing.T) {
 		return errors.Is(err, storage.ErrMapCoverageStale) && strings.Contains(err.Error(), "candidate_superseded")
 	}
 
+	// closes arranges p's close, right after its opening, and returns it.
+	closes := func(p *DurableProvider, what string, isStale bool) func() {
+		t.Helper()
+		st := StoreForTest(p, "v1")
+		at := st.CheckpointLSN()
+		st.HoldCheckpointBelow(at + 1)
+		var closing atomic.Bool
+		var marks atomic.Int64
+		st.BeforeLocalMarkForTest(func(flush func() error) error {
+			if !closing.Load() {
+				return errors.New("the test keeps the fills for the close")
+			}
+			marks.Add(1)
+			if !isStale {
+				return nil
+			}
+			st.ReleaseCheckpointHold(at + 1)
+			return flush()
+		})
+		return func() {
+			t.Helper()
+			if now := st.CheckpointLSN(); now != at {
+				t.Fatalf("%s: the held checkpoint moved from %d to %d before the close", what, at, now)
+			}
+			closing.Store(true)
+			err := p.Close()
+			if n := marks.Load(); n != 1 {
+				t.Fatalf("%s: the close marked its fills %d times; want once", what, n)
+			}
+			if moved := st.CheckpointLSN() > at; moved != isStale {
+				t.Fatalf("%s: the checkpoint moved on: %t; want %t", what, moved, isStale)
+			}
+			if isStale != stale(err) || !isStale && err != nil {
+				t.Fatalf("%s: the close answers %v", what, err)
+			}
+		}
+	}
+
 	// THE IMAGE: three chunks with data, detached, published.
 	created, err := cat.CreateNamed(ctx, "img", layout.Geometry{SizeBytes: blocks * 4096, BlockSize: 4096, ChunkBytes: chunkBlocks * 4096})
 	if err != nil {
@@ -109,11 +149,12 @@ func TestBlock12AStaleCloseAfterTheSealLosesNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	hits, tried := 0, 0
-	controlDone, staleRefusal, cleanRefusal := false, "", ""
-	for i := 0; i < attempts && hits < enough; i++ {
-		tried++
-		name := "w" + string(rune('a'+i%26)) + string(rune('a'+i/26))
+	staleRefusal, cleanRefusal := "", ""
+	for i, isStale := range []bool{true, false} {
+		name, what := "stale", "THE STALE CLOSE"
+		if !isStale {
+			name, what = "clean", "CONTROL (a clean close)"
+		}
 		res, err := cat.StartNamedFrom(ctx, name, "img")
 		if err != nil || res.Outcome != chunkstore.NamedCreated {
 			t.Fatalf("attempt %d: the start: %s %v", i, res.Outcome, err)
@@ -124,6 +165,7 @@ func TestBlock12AStaleCloseAfterTheSealLosesNothing(t *testing.T) {
 		if err != nil {
 			t.Fatalf("attempt %d: the first holder's opening: %v", i, err)
 		}
+		closeB := closes(b, what, isStale)
 		want := whole(b) // the image, through the seeded copy
 		w1, w2 := fill(0x11), fill(0x22)
 		write(b, off(0, 1), w1) // into one of the image's chunks
@@ -143,21 +185,7 @@ func TestBlock12AStaleCloseAfterTheSealLosesNothing(t *testing.T) {
 		if sealed.State != layout.StateDetached {
 			t.Fatalf("attempt %d: after the detach the record is %q", i, sealed.State)
 		}
-		cerr := b.Close()
-		if cerr != nil && !stale(cerr) {
-			t.Fatalf("attempt %d: the close after the seal: %v", i, cerr)
-		}
-		isStale := cerr != nil
-		if !isStale && controlDone {
-			continue
-		}
-		what := "CONTROL (a clean close)"
-		if isStale {
-			what = "THE STALE CLOSE"
-			hits++
-		} else {
-			controlDone = true
-		}
+		closeB()
 		if again := record(w); again.State != layout.StateDetached || again.Gen != sealed.Gen {
 			t.Fatalf("attempt %d: %s: the close moved the record: state %q generation %d; want the seal at generation %d", i, what, again.State, again.Gen, sealed.Gen)
 		}
@@ -171,7 +199,7 @@ func TestBlock12AStaleCloseAfterTheSealLosesNothing(t *testing.T) {
 		if k := strings.Index(refusal, "this copy "); k >= 0 { // the text names the copy's id: compare what comes before it
 			refusal = refusal[:k]
 		}
-		if !strings.Contains(err.Error(), "start the claim with a fresh --durable-root; keep this root, 1.2 has no command that removes it safely") {
+		if !strings.Contains(err.Error(), "start the claim with a fresh --durable-root; keep this root and do not delete it by hand; only sw-block host removes an old copy safely, on a disk that was given to it") {
 			t.Fatalf("attempt %d: %s: the refusal at the old root does not print the next step: %v", i, what, err)
 		}
 		if !strings.Contains(refusal, "local root is from an earlier claim") {
@@ -191,6 +219,7 @@ func TestBlock12AStaleCloseAfterTheSealLosesNothing(t *testing.T) {
 		if err != nil {
 			t.Fatalf("attempt %d: %s: DEFECT: the same host's opening on a FRESH local root is refused: %v", i, what, err)
 		}
+		closeB2 := closes(b2, what+", then the same host again", false)
 		if got := whole(b2); !bytes.Equal(got, want) {
 			t.Fatalf("attempt %d: %s: the same host on a fresh root does not read every acknowledged block", i, what)
 		}
@@ -198,26 +227,19 @@ func TestBlock12AStaleCloseAfterTheSealLosesNothing(t *testing.T) {
 		if _, _, err := b2.DetachVolumePlain(ctx, "v1"); err != nil {
 			t.Fatalf("attempt %d: %s: the resumed holder's detach: %v", i, what, err)
 		}
-		if err := b2.Close(); err != nil && !stale(err) {
-			t.Fatalf("attempt %d: %s: the resumed holder's close: %v", i, what, err)
-		}
+		closeB2()
 		// (b) another host claims, on an empty root.
 		c, err := open(w, "srv-c", filepath.Join(t.TempDir(), "host-c"), record(w).Gen)
 		if err != nil {
 			t.Fatalf("attempt %d: %s: another host's claim is refused: %v", i, what, err)
 		}
+		closeC := closes(c, what+", then another host", false)
 		if got := whole(c); !bytes.Equal(got, want) {
 			t.Fatalf("attempt %d: %s: another host does not read every acknowledged block", i, what)
 		}
-		if err := c.Close(); err != nil && !stale(err) {
-			t.Fatalf("attempt %d: %s: the other host's close: %v", i, what, err)
-		}
+		closeC()
 	}
-	if hits > 0 && controlDone && staleRefusal != cleanRefusal {
+	if staleRefusal != cleanRefusal {
 		t.Fatalf("the old root's refusal differs after a stale close:\n  stale: %s\n  clean: %s", staleRefusal, cleanRefusal)
-	}
-	t.Logf("STALE-CLOSE provoked in %d of %d attempts (a race in the local store, not every seeded copy's detach)", hits, tried)
-	if hits == 0 {
-		t.Skipf("the stale close was not provoked in %d attempts: NOTHING IS SHOWN by this run", tried)
 	}
 }

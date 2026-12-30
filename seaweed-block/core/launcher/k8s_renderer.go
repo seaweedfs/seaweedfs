@@ -428,8 +428,8 @@ func blockVolumeInitContainers(plan lifecycle.BlockVolumeWorkloadPlan, replica l
 	out := []container{{
 		Name:    "lock-permissions",
 		Image:   cfg.Image,
-		Command: []string{"/bin/sh", "-c"},
-		Args:    []string{fmt.Sprintf("chown %s %q && chmod 0700 %q", blockVolumeUID, durable.HostVolumeLockDir, durable.HostVolumeLockDir)},
+		Command: []string{"/usr/local/bin/sw-block"},
+		Args:    []string{"prepare-dir", "--base", durable.HostVolumeLockDir, "--path", durable.HostVolumeLockDir, "--owner", blockVolumeUID, "--mode", "0700"},
 		VolumeMounts: []volumeMount{{
 			Name:      "locks",
 			MountPath: durable.HostVolumeLockDir,
@@ -443,8 +443,8 @@ func blockVolumeInitContainers(plan lifecycle.BlockVolumeWorkloadPlan, replica l
 	return append(out, container{
 		Name:    "state-permissions",
 		Image:   cfg.Image,
-		Command: []string{"/bin/sh", "-c"},
-		Args:    []string{fmt.Sprintf("mkdir -p %q && chown -R %s %q", root, blockVolumeUID, root)},
+		Command: []string{"/usr/local/bin/sw-block"},
+		Args:    []string{"prepare-dir", "--base", stateMountPath, "--path", root, "--owner", blockVolumeUID},
 		VolumeMounts: []volumeMount{{
 			Name:      "state",
 			MountPath: stateMountPath,

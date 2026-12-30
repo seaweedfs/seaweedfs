@@ -57,6 +57,17 @@ type WALStoreOptions struct {
 	ChunkBlocks uint32
 	// WMode is C (lagged) by default; A (strict) is an opt-in per volume.
 	WMode WMode
+	// SpaceBack makes the flusher land all-zero blocks as holes, live and
+	// replayed ones alike. A process that is told to allocate its volumes in
+	// full (prezero) keeps writing zeros.
+	SpaceBack bool
+	// OnFault is told once of the first fault that stops the store, before the
+	// call that met it returns and before the store says that it stopped. It may
+	// hold that call for as long as it wants. It must not call the store.
+	OnFault func(error)
+	// RecordSyncStops: a failed sync of the copy's record or presence stops the
+	// store too. Else it is tried again.
+	RecordSyncStops bool
 }
 
 func bindBlockMetadata(f *os.File, sb *superblock, opts WALStoreOptions, creating, readonly bool) (BlockMetadata, int64, error) {

@@ -13,6 +13,8 @@ import (
 	"crypto/tls"
 	"fmt"
 	"os"
+	"slices"
+	"strings"
 	"time"
 
 	"google.golang.org/grpc/credentials/tls/certprovider"
@@ -117,4 +119,73 @@ func current(ctx context.Context, provider certprovider.Provider, certFile strin
 	}
 	cert := km.Certs[0]
 	return &cert, nil
+}
+
+// AttachReloadingClientCAs configures base.ClientCAs and base.GetConfigForClient
+// from a reloadable CA bundle so HTTPS servers pick up rotated client CAs on
+// each refresh tick and on SIGHUP. A missing or invalid caFile fails here, at
+// startup. Caller should Close() the returned provider at shutdown.
+// It replaces a GetConfigForClient that base has.
+func AttachReloadingClientCAs(base *tls.Config, caFile string) (certprovider.Provider, error) {
+	return attachReloadingClientCAs(base, caFile, DefaultRefreshInterval)
+}
+
+func attachReloadingClientCAs(base *tls.Config, caFile string, refresh time.Duration) (certprovider.Provider, error) {
+	provider, km, err := newRootProvider(caFile, refresh)
+	if err != nil {
+		return nil, err
+	}
+	base.ClientCAs = km.Roots
+	if len(base.NextProtos) == 0 {
+		// http.Server adds its protocols to its own copy of the config, which
+		// the per-handshake config does not come from.
+		base.NextProtos = httpServerProtos()
+	}
+	base.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		km, err := provider.KeyMaterial(hello.Context())
+		if err != nil {
+			return nil, err
+		}
+		cfg := base.Clone()
+		cfg.GetConfigForClient = nil
+		cfg.ClientCAs = km.Roots
+		return cfg, nil
+	}
+	return provider, nil
+}
+
+// httpServerProtos are the protocols http.Server offers. It closes a connection
+// that negotiated h2 when GODEBUG turned HTTP/2 off.
+func httpServerProtos() []string {
+	if slices.Contains(strings.Split(os.Getenv("GODEBUG"), ","), "http2server=0") {
+		return []string{"http/1.1"}
+	}
+	return []string{"h2", "http/1.1"}
+}
+
+// NewRootProvider returns a provider of the CA certificates in caFile. A missing
+// or invalid file fails here instead of at the first handshake. Caller should
+// Close() the provider at shutdown.
+func NewRootProvider(caFile string) (certprovider.Provider, error) {
+	provider, _, err := newRootProvider(caFile, DefaultRefreshInterval)
+	return provider, err
+}
+
+func newRootProvider(caFile string, refresh time.Duration) (certprovider.Provider, *certprovider.KeyMaterial, error) {
+	if caFile == "" {
+		return nil, nil, fmt.Errorf("caFile is required")
+	}
+	provider, err := NewProvider(Options{
+		RootFile:        caFile,
+		RefreshDuration: refresh,
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("certreload.NewProvider: %w", err)
+	}
+	km, err := provider.KeyMaterial(context.Background())
+	if err != nil {
+		provider.Close()
+		return nil, nil, err
+	}
+	return provider, km, nil
 }

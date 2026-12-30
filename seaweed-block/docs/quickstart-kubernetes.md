@@ -149,6 +149,8 @@ sw-block ops generate-helm-values \
   --csi-image ghcr.io/seaweedfs/seaweed-block-csi:$TAG
 ```
 
+From v1.3.0 on you can leave out `--image` and `--csi-image`: the chart then starts the images of its own release.
+
 Use the images of the same release as the checkout: the chart passes flags
 (for example `--tls-cert` and `--master-tls-cert`) that older images do not
 know, and such a pod restarts in a loop until `helm install --wait` times out.

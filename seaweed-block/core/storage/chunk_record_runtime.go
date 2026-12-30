@@ -123,6 +123,9 @@ type chunkRecordRuntime struct {
 	// G claims no more than it: G carries no content to back, so it is
 	// lowered rather than synced for.
 	durable func() uint64
+	// wrote is told how each write of a page or the header ended, and returns
+	// that (nil: nobody asks). Called with pubMu held, outside mu.
+	wrote func(error) error
 
 	testBeforePageWrite func(seg uint64)       // tests only: runs outside mu, under pubMu, before a page write
 	testPageWriteErr    func(seg uint64) error // tests only: a page write that fails
@@ -425,6 +428,13 @@ func (r *chunkRecordRuntime) Flush() error {
 	return r.writeHeaderLocked()
 }
 
+func (r *chunkRecordRuntime) ended(err error) error {
+	if r.wrote == nil {
+		return err
+	}
+	return r.wrote(err)
+}
+
 // writeHeaderLocked writes the header with G = the least of the applied
 // position and the positions at which still-dirty pages went dirty, when it
 // is above the G already written. pubMu is held.
@@ -447,7 +457,7 @@ func (r *chunkRecordRuntime) writeHeaderLocked() error {
 		return nil
 	}
 	r.mu.Unlock()
-	if err := writeChunkRecordFile(r.dir, chunkRecordHeaderName, encodeChunkRecordHeader(chunkRecordHeader{Epoch: r.epoch, Chunks: r.chunks, G: g})); err != nil {
+	if err := r.ended(writeChunkRecordFile(r.dir, chunkRecordHeaderName, encodeChunkRecordHeader(chunkRecordHeader{Epoch: r.epoch, Chunks: r.chunks, G: g}))); err != nil {
 		return err
 	}
 	r.mu.Lock()
@@ -501,7 +511,7 @@ func (r *chunkRecordRuntime) writeSegmentLocked(seg uint64) error {
 			return err
 		}
 	}
-	if err := writeChunkRecordPage(r.dir, p); err != nil {
+	if err := r.ended(writeChunkRecordPage(r.dir, p)); err != nil {
 		return err
 	}
 	r.mu.Lock()

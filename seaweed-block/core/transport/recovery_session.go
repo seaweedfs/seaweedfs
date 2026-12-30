@@ -23,6 +23,7 @@ import (
 //
 // Fallback heuristics for errors that aren't typed `*RecoveryFailure`:
 //   - errSessionInvalidated → RecoveryFailureSessionInvalidated
+//   - errReplicaDiverged → RecoveryFailureDiverged
 //   - legacy error mentioning "target" + "not reached" →
 //     RecoveryFailureTargetNotReached. Current catch-up sender no
 //     longer uses target-band completion; this branch exists only to
@@ -75,6 +76,9 @@ func classifyRecoveryFailure(err error) engine.RecoveryFailureKind {
 	// Session invalidation is a transport-internal sentinel.
 	if errors.Is(err, errSessionInvalidated) {
 		return engine.RecoveryFailureSessionInvalidated
+	}
+	if errors.Is(err, errReplicaDiverged) {
+		return engine.RecoveryFailureDiverged
 	}
 	// Legacy "target N not reached" wrap. Transport owns this
 	// compatibility classifier; engine still branches only on the typed

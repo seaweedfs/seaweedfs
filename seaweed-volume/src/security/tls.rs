@@ -3,17 +3,24 @@ use std::fmt;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::client::{verify_server_cert_signed_by_trust_anchor, verify_server_name};
+use rustls::client::{
+    ResolvesClientCert, Resumption, WebPkiServerVerifier,
+    verify_server_cert_signed_by_trust_anchor, verify_server_name,
+};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::UnixTime;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
-use rustls::server::{ClientHello, ParsedCertificate, ResolvesServerCert, WebPkiClientVerifier};
+use rustls::server::{
+    ClientHello, NoServerSessionStorage, ParsedCertificate, ResolvesServerCert,
+    WebPkiClientVerifier,
+};
 use rustls::sign::CertifiedKey;
 use rustls::{
-    CipherSuite, DigitallySignedStruct, DistinguishedName, RootCertStore, ServerConfig,
-    SignatureScheme, SupportedCipherSuite, SupportedProtocolVersion,
+    CipherSuite, ClientConfig, DigitallySignedStruct, DistinguishedName, RootCertStore,
+    ServerConfig, SignatureScheme, SupportedCipherSuite, SupportedProtocolVersion,
 };
+use seaweed_common::fips::FipsMode;
 use x509_parser::extensions::GeneralName;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
@@ -330,11 +337,8 @@ fn build_rustls_server_config_with_client_auth(
     let builder = if ca_path.is_empty() {
         builder.with_no_client_auth()
     } else {
-        let roots = read_root_store(ca_path)?;
-        let verifier =
-            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-                .build()
-                .map_err(|e| TlsPolicyError(format!("build client verifier failed: {}", e)))?;
+        let verifier: Arc<dyn ClientCertVerifier> =
+            ReloadableClientCa::new(ca_path, provider.clone())?;
         let verifier: Arc<dyn ClientCertVerifier> = if let Some(client_auth_policy) =
             client_auth_policy.filter(|policy| {
                 !policy.allowed_common_names.is_empty()
@@ -362,11 +366,70 @@ fn build_rustls_server_config_with_client_auth(
 
     let cert = ReloadableCert::new(cert_path, key_path, provider)?;
     let mut config = builder.with_cert_resolver(cert);
+    if !ca_path.is_empty() {
+        // A resumed session skips the client certificate check, so a client
+        // could outlive the removal of its CA.
+        config.session_storage = Arc::new(NoServerSessionStorage {});
+    }
     config.require_ems = config.require_ems || seaweed_common::tls::require_ems();
     Ok(config)
 }
 
-/// Serves the cert/key pair read from disk and re-reads it on `reload_all`
+/// The configuration of outgoing HTTPS connections. Servers are verified against
+/// the web PKI roots and the CA file; an empty path leaves that file out.
+pub fn build_rustls_client_config(
+    cert_path: &str,
+    key_path: &str,
+    ca_path: &str,
+    mode: FipsMode,
+) -> Result<ClientConfig, TlsPolicyError> {
+    if cert_path.is_empty() != key_path.is_empty() {
+        return Err(TlsPolicyError(format!(
+            "HTTPS client requires both cert and key, got cert='{}' key='{}'",
+            cert_path, key_path
+        )));
+    }
+    let provider = Arc::new(seaweed_common::tls::provider_for(mode));
+    let builder = ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| TlsPolicyError(format!("invalid TLS versions: {}", e)))?;
+    let builder = if ca_path.is_empty() {
+        builder.with_root_certificates(web_pki_roots())
+    } else {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(ReloadableServerCa::new(ca_path, provider.clone())?)
+    };
+    let mut config = if cert_path.is_empty() {
+        builder.with_no_client_auth()
+    } else {
+        builder.with_client_cert_resolver(ReloadableCert::new(cert_path, key_path, provider)?)
+    };
+    if !ca_path.is_empty() || !cert_path.is_empty() {
+        // A resumed session skips the certificate checks of both sides, so it
+        // could outlive the removal of a CA. Go does not resume either.
+        config.resumption = Resumption::disabled();
+    }
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config.require_ems = config.require_ems || mode.is_fips();
+    Ok(config)
+}
+
+/// A TLS file that `reload_all` (SIGHUP) re-reads.
+trait Reloadable: Send + Sync {
+    fn describe(&self) -> String;
+    fn reload(&self) -> Result<(), TlsPolicyError>;
+}
+
+static RELOADABLES: Mutex<Vec<Weak<dyn Reloadable>>> = Mutex::new(Vec::new());
+
+fn register_reloadable(reloadable: Weak<dyn Reloadable>) {
+    let mut reloadables = RELOADABLES.lock().unwrap();
+    reloadables.retain(|r| r.strong_count() > 0);
+    reloadables.push(reloadable);
+}
+
+/// Presents the cert/key pair read from disk and re-reads it on `reload_all`
 /// (SIGHUP), mirroring Go's certreload provider.
 #[derive(Debug)]
 struct ReloadableCert {
@@ -375,8 +438,6 @@ struct ReloadableCert {
     provider: Arc<CryptoProvider>,
     current: RwLock<Arc<CertifiedKey>>,
 }
-
-static RELOADABLE_CERTS: Mutex<Vec<Weak<ReloadableCert>>> = Mutex::new(Vec::new());
 
 impl ReloadableCert {
     fn new(
@@ -391,10 +452,15 @@ impl ReloadableCert {
             provider,
             current: RwLock::new(Arc::new(current)),
         });
-        let mut certs = RELOADABLE_CERTS.lock().unwrap();
-        certs.retain(|c| c.strong_count() > 0);
-        certs.push(Arc::downgrade(&cert));
+        let weak: Weak<Self> = Arc::downgrade(&cert);
+        register_reloadable(weak);
         Ok(cert)
+    }
+}
+
+impl Reloadable for ReloadableCert {
+    fn describe(&self) -> String {
+        format!("cert {}", self.cert_path)
     }
 
     fn reload(&self) -> Result<(), TlsPolicyError> {
@@ -404,9 +470,214 @@ impl ReloadableCert {
     }
 }
 
+/// Verifies client certificates against the CA file read from disk and re-reads
+/// it on `reload_all`, mirroring Go's AttachReloadingClientCAs.
+#[derive(Debug)]
+struct ReloadableClientCa {
+    ca_path: String,
+    provider: Arc<CryptoProvider>,
+    current: RwLock<Arc<dyn ClientCertVerifier>>,
+}
+
+impl ReloadableClientCa {
+    fn new(ca_path: &str, provider: Arc<CryptoProvider>) -> Result<Arc<Self>, TlsPolicyError> {
+        let current = load_client_verifier(ca_path, &provider)?;
+        let ca = Arc::new(Self {
+            ca_path: ca_path.to_string(),
+            provider,
+            current: RwLock::new(current),
+        });
+        let weak: Weak<Self> = Arc::downgrade(&ca);
+        register_reloadable(weak);
+        Ok(ca)
+    }
+
+    fn current(&self) -> Arc<dyn ClientCertVerifier> {
+        self.current.read().unwrap().clone()
+    }
+}
+
+impl Reloadable for ReloadableClientCa {
+    fn describe(&self) -> String {
+        format!("CA {}", self.ca_path)
+    }
+
+    fn reload(&self) -> Result<(), TlsPolicyError> {
+        let next = load_client_verifier(&self.ca_path, &self.provider)?;
+        *self.current.write().unwrap() = next;
+        Ok(())
+    }
+}
+
+impl ClientCertVerifier for ReloadableClientCa {
+    /// None: the names borrow from `self`, and a CA that is added later would
+    /// be missing. Clients then offer the certificate they have.
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        self.current()
+            .verify_client_cert(end_entity, intermediates, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.current().verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.current().verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.current().supported_verify_schemes()
+    }
+}
+
+fn load_client_verifier(
+    ca_path: &str,
+    provider: &Arc<CryptoProvider>,
+) -> Result<Arc<dyn ClientCertVerifier>, TlsPolicyError> {
+    let roots = read_root_store(ca_path)?;
+    WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+        .build()
+        .map_err(|e| TlsPolicyError(format!("build client verifier failed: {}", e)))
+}
+
+/// Verifies servers against the web PKI roots and the CA file read from disk,
+/// and re-reads the file on `reload_all`.
+#[derive(Debug)]
+struct ReloadableServerCa {
+    ca_path: String,
+    provider: Arc<CryptoProvider>,
+    current: RwLock<Arc<WebPkiServerVerifier>>,
+}
+
+impl ReloadableServerCa {
+    fn new(ca_path: &str, provider: Arc<CryptoProvider>) -> Result<Arc<Self>, TlsPolicyError> {
+        let current = load_server_verifier(ca_path, &provider)?;
+        let ca = Arc::new(Self {
+            ca_path: ca_path.to_string(),
+            provider,
+            current: RwLock::new(current),
+        });
+        let weak: Weak<Self> = Arc::downgrade(&ca);
+        register_reloadable(weak);
+        Ok(ca)
+    }
+
+    fn current(&self) -> Arc<WebPkiServerVerifier> {
+        self.current.read().unwrap().clone()
+    }
+}
+
+impl Reloadable for ReloadableServerCa {
+    fn describe(&self) -> String {
+        format!("CA {}", self.ca_path)
+    }
+
+    fn reload(&self) -> Result<(), TlsPolicyError> {
+        let next = load_server_verifier(&self.ca_path, &self.provider)?;
+        *self.current.write().unwrap() = next;
+        Ok(())
+    }
+}
+
+impl ServerCertVerifier for ReloadableServerCa {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        self.current().verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        )
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.current().verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.current().verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.current().supported_verify_schemes()
+    }
+}
+
+fn web_pki_roots() -> RootCertStore {
+    webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect()
+}
+
+fn load_server_verifier(
+    ca_path: &str,
+    provider: &Arc<CryptoProvider>,
+) -> Result<Arc<WebPkiServerVerifier>, TlsPolicyError> {
+    let ca = read_root_store(ca_path)?;
+    if ca.is_empty() {
+        return Err(TlsPolicyError(format!(
+            "No certificate found in TLS CA file '{}'",
+            ca_path
+        )));
+    }
+    let mut roots = web_pki_roots();
+    roots.extend(ca.roots);
+    WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+        .build()
+        .map_err(|e| TlsPolicyError(format!("build server verifier failed: {}", e)))
+}
+
 impl ResolvesServerCert for ReloadableCert {
     fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         Some(self.current.read().unwrap().clone())
+    }
+}
+
+impl ResolvesClientCert for ReloadableCert {
+    fn resolve(
+        &self,
+        _root_hint_subjects: &[&[u8]],
+        _sigschemes: &[SignatureScheme],
+    ) -> Option<Arc<CertifiedKey>> {
+        Some(self.current.read().unwrap().clone())
+    }
+
+    fn has_certs(&self) -> bool {
+        true
     }
 }
 
@@ -419,24 +690,25 @@ fn load_certified_key(
     let private_key = read_private_key(key_path)?;
     CertifiedKey::from_der(cert_chain, private_key, provider).map_err(|e| {
         TlsPolicyError(format!(
-            "build rustls server config from '{}' and '{}' failed: {}",
+            "load TLS cert '{}' and key '{}' failed: {}",
             cert_path, key_path, e
         ))
     })
 }
 
-/// Re-reads the cert/key files of every live TLS server config. A pair that
-/// fails to load keeps serving the previous one.
+/// Re-reads the cert/key and CA files of every live TLS server and HTTPS client
+/// config.
+/// A file that fails to load keeps the previous one in use.
 pub fn reload_all() {
-    let certs: Vec<Arc<ReloadableCert>> = {
-        let mut certs = RELOADABLE_CERTS.lock().unwrap();
-        certs.retain(|c| c.strong_count() > 0);
-        certs.iter().filter_map(Weak::upgrade).collect()
+    let reloadables: Vec<Arc<dyn Reloadable>> = {
+        let mut reloadables = RELOADABLES.lock().unwrap();
+        reloadables.retain(|r| r.strong_count() > 0);
+        reloadables.iter().filter_map(Weak::upgrade).collect()
     };
-    for cert in certs {
-        match cert.reload() {
-            Ok(()) => tracing::info!("reloaded TLS cert {}", cert.cert_path),
-            Err(e) => tracing::warn!("keeping TLS cert {}: {}", cert.cert_path, e),
+    for reloadable in reloadables {
+        match reloadable.reload() {
+            Ok(()) => tracing::info!("reloaded TLS {}", reloadable.describe()),
+            Err(e) => tracing::warn!("keeping TLS {}: {}", reloadable.describe(), e),
         }
     }
 }
@@ -726,17 +998,19 @@ fn go_tls_version_for_supported(version: &SupportedProtocolVersion) -> GoTlsVers
 #[cfg(test)]
 mod tests {
     use super::{
-        GrpcServerAuthPolicy, ReloadableCert, TlsPolicy, build_crypto_provider_for,
-        build_grpc_server_verifier, build_rustls_server_config, build_supported_versions,
-        common_name_is_allowed, install_default_crypto_provider, parse_cipher_suites, reload_all,
-        server_identities,
+        GrpcServerAuthPolicy, Reloadable, ReloadableCert, ReloadableClientCa, TlsPolicy,
+        build_crypto_provider_for, build_grpc_server_verifier, build_rustls_client_config,
+        build_rustls_server_config, build_supported_versions, common_name_is_allowed,
+        install_default_crypto_provider, parse_cipher_suites, reload_all, server_identities,
     };
-    use crate::server::grpc_client::tests::{CA_PEM, COMPONENT_CERT_PEM};
+    use crate::server::grpc_client::tests::{CA_PEM, COMPONENT_CERT_PEM, COMPONENT_KEY_PEM};
     use rustls::crypto::aws_lc_rs;
     use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+    use rustls::server::danger::ClientCertVerifier;
     use seaweed_common::fips::FipsMode;
     use std::collections::HashSet;
     use std::sync::Arc;
+    use x509_parser::prelude::{FromDer, X509Certificate};
 
     #[test]
     fn test_build_supported_versions_defaults_to_tls12_and_tls13() {
@@ -1031,6 +1305,126 @@ mod tests {
         write_pair(&dir, "not a certificate", FIRST_KEY_PEM);
         assert!(cert.reload().is_err(), "a cert file without a certificate");
         assert_eq!(served_leaf(&cert), leaf_der(FIRST_CERT_PEM));
+    }
+
+    #[test]
+    fn test_reload_all_verifies_clients_against_the_rotated_ca() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = dir.path().join("ca.crt");
+        std::fs::write(&ca_path, FIRST_CERT_PEM).unwrap();
+        let ca = ReloadableClientCa::new(
+            ca_path.to_str().unwrap(),
+            Arc::new(aws_lc_rs::default_provider()),
+        )
+        .unwrap();
+        let trusts = |pem: &str| {
+            let der = leaf_der(pem);
+            let (_, cert) = X509Certificate::from_der(&der).unwrap();
+            let current = ca.current();
+            let hints = current.root_hint_subjects();
+            hints.len() == 1 && hints[0].as_ref() == cert.subject().as_raw()
+        };
+        assert!(trusts(FIRST_CERT_PEM));
+        assert!(ca.client_auth_mandatory());
+
+        std::fs::write(&ca_path, SECOND_CERT_PEM).unwrap();
+        reload_all();
+        assert!(trusts(SECOND_CERT_PEM));
+
+        std::fs::write(&ca_path, "not a certificate").unwrap();
+        assert!(ca.reload().is_err());
+        assert!(trusts(SECOND_CERT_PEM));
+    }
+
+    /// Answers every request on a connection of its own, as `master01.dev`.
+    async fn serve_https(dir: &tempfile::TempDir) -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (cert, key) = write_pair(dir, COMPONENT_CERT_PEM, COMPONENT_KEY_PEM);
+        let config = build_rustls_server_config(&cert, &key, "", &TlsPolicy::default()).unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    continue;
+                };
+                let _ = tls.read(&mut [0u8; 4096]).await;
+                let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = tls.write_all(answer).await;
+                let _ = tls.shutdown().await;
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn test_reload_all_verifies_servers_against_the_rotated_ca() {
+        let server_dir = tempfile::tempdir().unwrap();
+        let addr = serve_https(&server_dir).await;
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = dir.path().join("ca.crt");
+        std::fs::write(&ca_path, FIRST_CERT_PEM).unwrap();
+        let config =
+            build_rustls_client_config("", "", ca_path.to_str().unwrap(), FipsMode::Off).unwrap();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .resolve("master01.dev", addr)
+            .resolve("other.dev", addr)
+            .use_preconfigured_tls(config)
+            .build()
+            .unwrap();
+        let trusts = async |host: &str| {
+            let url = format!("https://{}:{}/", host, addr.port());
+            client.get(url).send().await.is_ok()
+        };
+        assert!(!trusts("master01.dev").await, "another CA");
+
+        std::fs::write(&ca_path, CA_PEM).unwrap();
+        reload_all();
+        assert!(trusts("master01.dev").await);
+        assert!(!trusts("other.dev").await, "another host");
+
+        for bad in ["", "not a certificate"] {
+            std::fs::write(&ca_path, bad).unwrap();
+            reload_all();
+            assert!(trusts("master01.dev").await, "the previous CA stays");
+        }
+
+        std::fs::write(&ca_path, FIRST_CERT_PEM).unwrap();
+        reload_all();
+        assert!(!trusts("master01.dev").await, "the CA was removed");
+    }
+
+    #[test]
+    fn test_reload_all_presents_the_rotated_client_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert_path, key_path) = write_pair(&dir, FIRST_CERT_PEM, FIRST_KEY_PEM);
+        let config = build_rustls_client_config(&cert_path, &key_path, "", FipsMode::Off).unwrap();
+        let presented = || {
+            let pair = config.client_auth_cert_resolver.resolve(&[], &[]).unwrap();
+            pair.cert[0].to_vec()
+        };
+        assert_eq!(presented(), leaf_der(FIRST_CERT_PEM));
+
+        write_pair(&dir, SECOND_CERT_PEM, SECOND_KEY_PEM);
+        reload_all();
+        assert_eq!(presented(), leaf_der(SECOND_CERT_PEM));
+    }
+
+    #[test]
+    fn test_build_rustls_client_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = write_pair(&dir, FIRST_CERT_PEM, FIRST_KEY_PEM);
+        for mode in [FipsMode::Off, FipsMode::On] {
+            let config = build_rustls_client_config(&cert, &key, &cert, mode).unwrap();
+            assert_eq!(config.alpn_protocols, vec![b"http/1.1".to_vec()]);
+            assert!(config.require_ems || !mode.is_fips());
+            assert!(build_rustls_client_config("", "", "", mode).is_ok());
+            assert!(build_rustls_client_config(&cert, "", "", mode).is_err());
+            assert!(build_rustls_client_config("", "", &key, mode).is_err());
+        }
     }
 
     #[test]

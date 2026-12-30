@@ -18,7 +18,7 @@ import (
 
 // planningIndexVersion goes up when the same table can get another answer than
 // before, so that one cached by an older version is computed again.
-const planningIndexVersion = 1
+const planningIndexVersion = 2
 
 type planningIndex struct {
 	Version           int                            `json:"version,omitempty"`
@@ -204,6 +204,9 @@ func compactionPlanningConfigHash(config Config) string {
 		config.SpatialHoldOpenPartitions, int64(config.SpatialOpenPartitionGrace/time.Second), config.SpatialClustering)
 	if config.Where != "" {
 		hash += "|where=" + config.Where
+	}
+	if config.CompactFullBins {
+		hash += "|fullbins"
 	}
 	return hash
 }

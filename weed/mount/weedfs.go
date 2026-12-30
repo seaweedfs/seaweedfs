@@ -499,6 +499,7 @@ func NewSeaweedFileSystem(option *Option) *WFS {
 	wfs.metaCache.SetDropListingFn(wfs.inodeToPath.InvalidateChildrenCache)
 	wfs.metaCache.SetUncacheFn(wfs.inodeToPath.UncacheChildren)
 	wfs.metaCache.SetRemovedDirFn(wfs.noteRemovedDir)
+	wfs.metaCache.SetDirLeftFn(wfs.leftPath)
 	wfs.inodeToPath.onDirectoryFound = wfs.foundDirAgain
 	grace.OnInterrupt(func() {
 		// grace calls os.Exit(0) after all hooks, so WaitForAsyncFlush

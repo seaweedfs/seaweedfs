@@ -2,6 +2,7 @@ package gcs
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -55,13 +56,15 @@ func TestParseInlineCredentials(t *testing.T) {
 	require.Error(t, err)
 }
 
-// fakeGCS answers object reads with readStatus and the JSON object listing
-// with listStatus/listBody, counting listings.
+// fakeGCS answers object reads with readStatus, the JSON object listing with
+// listStatus/listBody, counting listings, and the JSON bucket listing with
+// bucketsBody, or with 403 when that is empty.
 type fakeGCS struct {
-	readStatus int
-	listStatus int
-	listBody   string
-	listCalls  atomic.Int32
+	readStatus  int
+	listStatus  int
+	listBody    string
+	listCalls   atomic.Int32
+	bucketsBody string
 }
 
 func (f *fakeGCS) client(t *testing.T) *gcsRemoteStorageClient {
@@ -72,6 +75,15 @@ func (f *fakeGCS) client(t *testing.T) *gcsRemoteStorageClient {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(f.listStatus)
 			_, _ = io.WriteString(w, f.listBody)
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/storage/v1/b" {
+			if f.bucketsBody == "" {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, f.bucketsBody)
 			return
 		}
 		w.WriteHeader(f.readStatus)
@@ -166,6 +178,35 @@ func TestGCSDeleteBucketOfAMissingBucketSucceeds(t *testing.T) {
 			client := (&fakeGCS{readStatus: tt.status}).client(t)
 			err := client.DeleteBucket("bucket")
 			require.Equal(t, tt.wantErr, err != nil, "DeleteBucket: %v", err)
+		})
+	}
+}
+
+func TestGCSCreateBucketThatIsOursAlreadySucceeds(t *testing.T) {
+	tests := []struct {
+		name    string
+		status  int
+		buckets string // of the project
+		wantErr string
+		taken   bool
+	}{
+		{"our bucket", http.StatusConflict, `{"items":[{"name":"bucket"},{"name":"bucket2"}]}`, "", false},
+		{"bucket of another project", http.StatusConflict, `{"items":[{"name":"bucket2"}]}`, "409", true},
+		{"no other bucket in the project", http.StatusConflict, `{}`, "409", true},
+		{"buckets of the project not listed", http.StatusConflict, "", "403", false},
+		{"access denied", http.StatusForbidden, `{"items":[{"name":"bucket"}]}`, "403", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := (&fakeGCS{readStatus: tt.status, bucketsBody: tt.buckets}).client(t)
+			client.projectID = "project"
+			err := client.CreateBucket("bucket")
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tt.wantErr)
+			}
+			require.Equal(t, tt.taken, errors.Is(err, remote_storage.ErrBucketNameTaken))
 		})
 	}
 }

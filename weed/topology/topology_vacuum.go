@@ -17,6 +17,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
+	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
@@ -334,6 +335,16 @@ func (t *Topology) vacuumOneVolumeLayout(grpcDialOption grpc.DialOption, volumeL
 		t.deleteEmptyVolumes(grpcDialOption, volumeLayout, todoVolumeMap, deleteEmptyAfter)
 	}
 
+	// Most volumes have no garbage to speak of, which the heartbeats tell. A
+	// request may come before the heartbeat with the deletes it is about.
+	if automatic {
+		for vid, locationList := range todoVolumeMap {
+			if !mayNeedVacuum(locationList, vid, garbageThreshold) {
+				delete(todoVolumeMap, vid)
+			}
+		}
+	}
+
 	// limiter for each volume server, and for each rack when a rack cap is
 	// set — several volume servers can share one rack's disks and network.
 	// Rack keys are resolved once up front: a node that unregisters mid-sweep
@@ -442,6 +453,36 @@ func (t *Topology) vacuumOneVolumeLayout(grpcDialOption grpc.DialOption, volumeL
 
 	wg.Wait()
 
+}
+
+// mayNeedVacuum tells whether the servers are to be asked for the garbage of a
+// volume. Half the threshold leaves room for bytes in the .dat that no index
+// counts, as after a failed write of the index: as many as the content has.
+func mayNeedVacuum(locationList *VolumeLocationList, vid needle.VolumeId, garbageThreshold float64) bool {
+	for _, dn := range locationList.list {
+		if v, err := dn.GetVolumesById(vid); err != nil || maxGarbageRatio(v) >= garbageThreshold/2 {
+			return true
+		}
+	}
+	return false
+}
+
+// maxRecordOverhead is the most that a record takes besides the size in its header.
+const maxRecordOverhead = types.NeedleHeaderSize + needle.NeedleChecksumSize + types.TimestampSize + types.NeedlePaddingSize
+
+// maxGarbageRatio is the most garbage a copy can have by its last heartbeat. Its
+// server divides the deleted bytes by the content, all without the overhead of
+// the records, and the heartbeat has the size of the .dat only.
+func maxGarbageRatio(v storage.VolumeInfo) float64 {
+	if v.DeletedByteCount == 0 && v.DeleteCount == 0 {
+		return 0
+	}
+	records := int64(v.FileCount) + int64(v.DeleteCount)
+	content := int64(v.Size) - super_block.SuperBlockSize - records*maxRecordOverhead
+	if v.DeletedByteCount == 0 || content <= int64(v.DeletedByteCount) {
+		return 1 // some indexes lack the sizes of what was deleted
+	}
+	return float64(v.DeletedByteCount) / float64(content)
 }
 
 // vacuumRackKey identifies a data node's rack by the rack node itself, so

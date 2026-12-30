@@ -161,21 +161,32 @@ type lineageLayout struct {
 	baseFields  []parquet.Field
 	baseOffsets []int // output leaf index of each base field's first leaf
 	baseLeaves  int
+	// byID: base field index by Iceberg field id when the files spell their columns differently (evolvedLayoutFor);
+	// nil: every file has the reference's columns.
+	byID map[int]int
+	// noLineage: a v1/v2 merge, which writes no lineage columns.
+	noLineage bool
 }
 
 func newLineageLayout(reference *parquet.Schema) (*lineageLayout, error) {
 	var base []parquet.Field
-	var offsets []int
-	leaves := 0
 	for _, f := range reference.Fields() {
 		kind, err := lineageKind(f)
 		if err != nil {
 			return nil, err
 		}
-		if kind != 0 {
-			continue
+		if kind == 0 {
+			base = append(base, f)
 		}
-		base = append(base, f)
+	}
+	return layoutOf(reference, base, true), nil
+}
+
+// layoutOf is the layout that writes base, and with lineage the two lineage columns after it.
+func layoutOf(reference *parquet.Schema, base []parquet.Field, lineage bool) *lineageLayout {
+	var offsets []int
+	leaves := 0
+	for _, f := range base {
 		offsets = append(offsets, leaves)
 		leaves += leafCount(f)
 	}
@@ -186,29 +197,44 @@ func newLineageLayout(reference *parquet.Schema) (*lineageLayout, error) {
 	lineageLeaf := func(id int) parquet.Node {
 		return parquet.FieldID(parquet.Compressed(parquet.Optional(parquet.Leaf(parquet.Int64Type)), codec), id)
 	}
-	fields := append(append([]parquet.Field{}, base...),
-		lineageField{Node: lineageLeaf(iceberg.RowIDFieldID), name: iceberg.RowIDColumnName},
-		lineageField{Node: lineageLeaf(iceberg.LastUpdatedSequenceNumberFieldID), name: iceberg.LastUpdatedSequenceNumberColumnName},
-	)
+	fields := append([]parquet.Field{}, base...)
+	if lineage {
+		fields = append(fields,
+			lineageField{Node: lineageLeaf(iceberg.RowIDFieldID), name: iceberg.RowIDColumnName},
+			lineageField{Node: lineageLeaf(iceberg.LastUpdatedSequenceNumberFieldID), name: iceberg.LastUpdatedSequenceNumberColumnName},
+		)
+	}
 	return &lineageLayout{
 		schema:      parquet.NewSchema(reference.Name(), &orderedGroup{Node: reference, fields: fields}),
 		reference:   reference,
 		baseFields:  base,
 		baseOffsets: offsets,
 		baseLeaves:  leaves,
-	}, nil
+		noLineage:   !lineage,
+	}
 }
 
 // mapperFor matches an input file to the layout: its non-lineage columns must be the reference's, in the same order
 // (what the merge required of whole schemas before); its lineage columns, if any, are read wherever they are.
 func (l *lineageLayout) mapperFor(input *parquet.Schema, src lineageSource) (*lineageMapper, error) {
 	m := &lineageMapper{rowIDLeaf: -1, seqLeaf: -1, outRowID: l.baseLeaves, outSeq: l.baseLeaves + 1, src: src}
+	if l.byID != nil {
+		m.evolved = l
+		m.nowOptional = make([]bool, l.baseLeaves)
+		m.from = make([]int, l.baseLeaves)
+		for c := range m.from {
+			m.from[c] = -1
+		}
+	}
 	next, base := 0, 0
 	for _, f := range input.Fields() {
 		n := leafCount(f)
-		kind, err := lineageKind(f)
-		if err != nil {
-			return nil, err
+		kind := 0
+		if !l.noLineage {
+			var err error
+			if kind, err = lineageKind(f); err != nil {
+				return nil, err
+			}
 		}
 		if kind != 0 {
 			if n != 1 || !f.Leaf() {
@@ -226,9 +252,27 @@ func (l *lineageLayout) mapperFor(input *parquet.Schema, src lineageSource) (*li
 			next++
 			continue
 		}
+		if l.byID != nil {
+			if i, ok := l.byID[f.ID()]; ok { // else a column the table no longer has
+				to := l.baseFields[i]
+				if f.Leaf() != to.Leaf() || f.Repeated() || !f.Leaf() && !sameNested(f, to) ||
+					f.Leaf() && (!parquet.EqualTypes(f.Type(), to.Type()) || to.Required() && !f.Required()) {
+					return nil, errDifferentSchemas
+				}
+				for k := 0; k < n; k++ {
+					m.from[l.baseOffsets[i]+k] = next + k
+				}
+				m.nowOptional[l.baseOffsets[i]] = f.Leaf() && f.Required() && to.Optional()
+			}
+			for k := 0; k < n; k++ {
+				m.leafMap = append(m.leafMap, -1)
+			}
+			next += n
+			continue
+		}
 		if base >= len(l.baseFields) || f.Name() != l.baseFields[base].Name() || !parquet.EqualNodes(f, l.baseFields[base]) ||
 			!fieldIDsAgree(f, l.baseFields[base]) {
-			return nil, fmt.Errorf("cannot merge files with different schemas")
+			return nil, errDifferentSchemas
 		}
 		for i := 0; i < n; i++ {
 			m.leafMap = append(m.leafMap, l.baseOffsets[base]+i)
@@ -236,8 +280,8 @@ func (l *lineageLayout) mapperFor(input *parquet.Schema, src lineageSource) (*li
 		next += n
 		base++
 	}
-	if base != len(l.baseFields) {
-		return nil, fmt.Errorf("cannot merge files with different schemas")
+	if l.byID == nil && base != len(l.baseFields) {
+		return nil, errDifferentSchemas
 	}
 	return m, nil
 }
@@ -249,6 +293,10 @@ type lineageMapper struct {
 	seqLeaf          int   // input leaf index of _last_updated_sequence_number, -1 when the file has none
 	outRowID, outSeq int
 	src              lineageSource
+	evolved          *lineageLayout  // set when the file's columns are matched by field id (lineageLayout.byID)
+	from             []int           // evolved: input leaf index of each output leaf, -1 when the file lacks it
+	nowOptional      []bool          // evolved: output leaves the file writes required and the output optional
+	starts           []int           // evolved: where each input leaf's values start in the row, reused per row
 	rows             []parquet.Row   // reused per batch: both writers copy the values they are handed
 	values           []parquet.Value // backing store of rows
 }
@@ -258,6 +306,9 @@ func (m *lineageMapper) mapRows(rows []parquet.Row, positions []int64) []parquet
 	need := 0
 	for _, row := range rows {
 		need += len(row) + 2
+		if m.evolved != nil {
+			need += m.evolved.baseLeaves
+		}
 	}
 	if cap(m.values) < need {
 		m.values = make([]parquet.Value, 0, need)
@@ -268,6 +319,9 @@ func (m *lineageMapper) mapRows(rows []parquet.Row, positions []int64) []parquet
 		start := len(m.values)
 		mapped := m.values[start:start:cap(m.values)]
 		var rowID, seq *parquet.Value
+		if m.evolved != nil {
+			mapped = m.appendEvolved(mapped, row)
+		}
 		for j := range row {
 			v := row[j]
 			switch c := v.Column(); {
@@ -275,9 +329,16 @@ func (m *lineageMapper) mapRows(rows []parquet.Row, positions []int64) []parquet
 				rowID = &row[j]
 			case c == m.seqLeaf:
 				seq = &row[j]
+			case m.evolved != nil:
+				// appendEvolved wrote it, or the table no longer has it
 			default:
 				mapped = append(mapped, v.Level(v.RepetitionLevel(), v.DefinitionLevel(), m.leafMap[c]))
 			}
+		}
+		if m.evolved != nil && m.evolved.noLineage {
+			m.values = m.values[:start+len(mapped)]
+			m.rows = append(m.rows, parquet.Row(mapped))
+			continue
 		}
 		var inheritedRowID *int64
 		if m.src.firstRowID != nil {
@@ -289,6 +350,34 @@ func (m *lineageMapper) mapRows(rows []parquet.Row, positions []int64) []parquet
 		m.rows = append(m.rows, parquet.Row(mapped))
 	}
 	return m.rows
+}
+
+// appendEvolved appends the row's data columns in the output's order. A row's values come grouped by column, a list's
+// several values together.
+func (m *lineageMapper) appendEvolved(mapped []parquet.Value, row parquet.Row) []parquet.Value {
+	m.starts = m.starts[:0]
+	for j := range row {
+		for len(m.starts) <= row[j].Column() {
+			m.starts = append(m.starts, j)
+		}
+	}
+	for to, from := range m.from {
+		if from < 0 {
+			mapped = append(mapped, parquet.NullValue().Level(0, 0, to)) // the file lacks the column
+			continue
+		}
+		if from >= len(m.starts) {
+			continue // no value of the row's last columns: the writer refuses such a row
+		}
+		for j := m.starts[from]; j < len(row) && row[j].Column() == from; j++ {
+			level := row[j].DefinitionLevel()
+			if m.nowOptional[to] {
+				level = 1
+			}
+			mapped = append(mapped, row[j].Level(row[j].RepetitionLevel(), level, to))
+		}
+	}
+	return mapped
 }
 
 // lineageValue: the value the file materializes when it is not null, else the inherited one, else a null.

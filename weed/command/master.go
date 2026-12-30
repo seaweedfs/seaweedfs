@@ -390,7 +390,12 @@ func startMaster(masterOption MasterOptions, masterWhiteList []string, masterOut
 
 	var tlsConfig *tls.Config
 	if useMTLS {
-		tlsConfig = security.LoadClientTLSHTTP(clientCertFile)
+		cfg, caProvider, caErr := security.NewReloadingClientTLSHTTP(clientCertFile)
+		if caErr != nil {
+			glog.Fatalf("failed to load master HTTPS CA certificate: %v", caErr)
+		}
+		grace.OnInterrupt(caProvider.Close)
+		tlsConfig = cfg
 		if err := security.FixTlsConfig(util.GetViper(), tlsConfig); err != nil {
 			glog.Fatalf("failed to fix TLS config: %v", err)
 		}

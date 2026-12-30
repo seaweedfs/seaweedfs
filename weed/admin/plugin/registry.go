@@ -84,17 +84,21 @@ func (r *Registry) Remove(workerID string) {
 	delete(r.sessions, workerID)
 }
 
-func (r *Registry) UpdateHeartbeat(workerID string, heartbeat *plugin_pb.WorkerHeartbeat) {
+// UpdateHeartbeat records a heartbeat and reports whether the worker was live until then.
+func (r *Registry) UpdateHeartbeat(workerID string, heartbeat *plugin_pb.WorkerHeartbeat) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	session, ok := r.sessions[workerID]
 	if !ok {
-		return
+		return false
 	}
+	now := time.Now()
+	live := !r.isSessionStaleLocked(session, now)
 	session.Heartbeat = cloneWorkerHeartbeat(heartbeat)
-	session.heartbeatAt = time.Now()
-	session.LastSeenAt = session.heartbeatAt
+	session.heartbeatAt = now
+	session.LastSeenAt = now
+	return live
 }
 
 func (r *Registry) Get(workerID string) (*WorkerSession, bool) {

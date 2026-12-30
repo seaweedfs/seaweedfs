@@ -751,25 +751,39 @@ func (v VolumeServerOptions) startClusterHttpService(handler http.Handler, isWhi
 	httpDown := v.newHttpDown(30*time.Second, time.Minute)
 	httpS := &http.Server{Handler: handler}
 
+	var closeCerts []func()
 	if viper.GetString("https.volume.ca") != "" {
 		clientCertFile := viper.GetString("https.volume.ca")
-		httpS.TLSConfig = security.LoadClientTLSHTTP(clientCertFile)
+		cfg, caProvider, caErr := security.NewReloadingClientTLSHTTP(clientCertFile)
+		if caErr != nil {
+			glog.Fatalf("Volume server failed to load TLS CA certificate: %v", caErr)
+		}
+		closeCerts = append(closeCerts, caProvider.Close)
+		httpS.TLSConfig = cfg
 		if err := security.FixTlsConfig(util.GetViper(), httpS.TLSConfig); err != nil {
 			glog.Fatalf("Could not fix TLS config: %v", err)
 		}
 	}
 
-	var closeCert func()
 	if certFile != "" && keyFile != "" {
 		getCert, certProvider, err := security.NewReloadingServerCertificate(certFile, keyFile)
 		if err != nil {
 			glog.Fatalf("Volume server failed to load TLS certificate: %v", err)
 		}
-		closeCert = certProvider.Close
+		closeCerts = append(closeCerts, certProvider.Close)
 		if httpS.TLSConfig == nil {
 			httpS.TLSConfig = &tls.Config{}
 		}
 		httpS.TLSConfig.GetCertificate = getCert
+	}
+
+	var closeCert func()
+	if len(closeCerts) > 0 {
+		closeCert = func() {
+			for _, fn := range closeCerts {
+				fn()
+			}
+		}
 	}
 
 	clusterHttpServers := multiHttpdownServer{httpDown.Serve(httpS, listener)}

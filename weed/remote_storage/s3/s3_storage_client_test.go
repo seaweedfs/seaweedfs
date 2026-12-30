@@ -716,3 +716,28 @@ func TestS3DeleteBucketOfAMissingBucketSucceeds(t *testing.T) {
 		})
 	}
 }
+
+func TestS3CreateBucketThatIsOursAlreadySucceeds(t *testing.T) {
+	tests := []struct {
+		name       string
+		statusCode int
+		code       string
+		wantErr    bool
+		refused    error
+	}{
+		{"our bucket", http.StatusConflict, "BucketAlreadyOwnedByYou", false, nil},
+		{"bucket of another account", http.StatusConflict, "BucketAlreadyExists", true, remote_storage.ErrBucketNameTaken},
+		{"invalid name", http.StatusBadRequest, "InvalidBucketName", true, remote_storage.ErrBucketNameInvalid},
+		{"access denied", http.StatusForbidden, "AccessDenied", true, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := newS3ClientWithTransport(t, &errorRoundTripper{statusCode: tt.statusCode, code: tt.code}, false)
+			err := client.CreateBucket("bucket")
+			require.Equal(t, tt.wantErr, err != nil, "CreateBucket: %v", err)
+			for _, refused := range []error{remote_storage.ErrBucketNameTaken, remote_storage.ErrBucketNameInvalid} {
+				require.Equal(t, refused == tt.refused, errors.Is(err, refused), "%v: %v", refused, err)
+			}
+		})
+	}
+}
