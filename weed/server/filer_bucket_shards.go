@@ -404,13 +404,15 @@ func (fs *FilerServer) lookupEntryAt(ctx context.Context, owner pb.ServerAddress
 	return entry, err
 }
 
-// linkRecordAtOwner reads the record of a hard link, which names no bucket. A
-// filer that is asked by another one answers only for the buckets it owns.
+// linkRecordAtOwner reads the record of a hard link, or another of its
+// filer.LinkKeys, which name no bucket. A filer that is asked by another one
+// answers only for the buckets it owns.
 func (fs *FilerServer) linkRecordAtOwner(ctx context.Context, key []byte) ([]byte, error) {
-	if !filer.IsHardLinkId(key) || len(fs.bucketShards.owners()) == 0 {
+	record := filer.LinkRecordKey(key)
+	if !filer.IsHardLinkId(record) || len(fs.bucketShards.owners()) == 0 {
 		return fs.filer.Store.KvGet(ctx, key)
 	}
-	bucket, err := fs.filer.LinkBucket(ctx, key)
+	bucket, err := fs.filer.LinkBucket(ctx, record)
 	if err != nil {
 		return nil, err
 	}

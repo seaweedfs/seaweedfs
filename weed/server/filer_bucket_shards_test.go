@@ -467,6 +467,7 @@ func TestLinkRecordWhileItsBucketMoves(t *testing.T) {
 		fs := newShardTestFilerOn(t, address, newLevelDB3Store(t))
 		fs.option.Host = pb.ServerAddress(strings.Replace(string(fs.option.Host), ":1.", fmt.Sprintf(":%d.", i+1), 1))
 		require.NoError(t, fs.filer.Store.KvPut(filer.WithKvPath(ctx, "/buckets/b/f"), id, []byte(record+"record")))
+		require.NoError(t, fs.filer.Store.KvPut(filer.WithKvPath(ctx, "/buckets/b/f"), filer.LinkPathsKey(id), []byte(record+"paths")))
 		filers = append(filers, fs)
 	}
 	asked, old, next := filers[0], filers[1], filers[2]
@@ -475,6 +476,9 @@ func TestLinkRecordWhileItsBucketMoves(t *testing.T) {
 	value, err := asked.linkRecordAtOwner(ctx, id)
 	require.NoError(t, err)
 	require.Equal(t, "oldrecord", string(value))
+	paths, err := asked.linkRecordAtOwner(ctx, filer.LinkPathsKey(id))
+	require.NoError(t, err)
+	require.Equal(t, "oldpaths", string(paths))
 
 	master.set(2, next.option.Host, 10_000)
 	require.NoError(t, old.renewBucketLease(ctx))
@@ -493,6 +497,9 @@ func TestLinkRecordWhileItsBucketMoves(t *testing.T) {
 	value, err = stranger.linkRecordAtOwner(ctx, id)
 	require.NoError(t, err)
 	require.Equal(t, "newrecord", string(value))
+	paths, err = stranger.linkRecordAtOwner(ctx, filer.LinkPathsKey(id))
+	require.NoError(t, err)
+	require.Equal(t, "newpaths", string(paths))
 
 	// the table has changed for another bucket, and the master can not say so
 	require.NoError(t, next.renewBucketLease(ctx))
