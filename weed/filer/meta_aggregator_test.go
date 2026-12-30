@@ -42,6 +42,43 @@ func TestOnPeerUpdateRepeatedAdd(t *testing.T) {
 	}
 }
 
+// The last peer that left may have logged what only the aggregated log has: clients
+// are not served the local one until it is forgotten. A peer that never reported
+// left nothing there.
+func TestPeerThatLeftIsKnownIfItReported(t *testing.T) {
+	peer, self := pb.ServerAddress("127.0.0.1:1"), pb.ServerAddress("127.0.0.1:2")
+	for _, reported := range []bool{false, true} {
+		ma := NewMetaAggregator(nil, self, nil)
+		defer ma.Shutdown()
+		ma.peerSubscribeLoop = func(_ *Filer, _, _ pb.ServerAddress, _ time.Time, stopChan chan struct{}) { <-stopChan }
+		ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(self), IsAdd: true}, time.Now())
+		ma.advancePeerWatermark(self, time.Now().UnixNano())
+		if ma.RemotePeerArrivedChan() == nil {
+			t.Fatal("expecting a filer on its own to wait for the first peer")
+		}
+
+		ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(peer), IsAdd: true}, time.Now())
+		if ma.RemotePeerArrivedChan() != nil {
+			t.Fatal("expecting a peer that is followed to be known")
+		}
+		if reported {
+			ma.advancePeerWatermark(peer, time.Now().UnixNano())
+		}
+		ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(peer)}, time.Now())
+		if known := ma.RemotePeerArrivedChan() == nil; known != reported {
+			t.Errorf("a peer that left, reported=%v: known=%v", reported, known)
+		}
+
+		ma.peerWatermarksLock.Lock()
+		ma.peerRemovedAtNs[peer] = time.Now().Add(-2 * peerResumeRetention).UnixNano()
+		ma.dropExpiredRemovedPeersLocked()
+		ma.peerWatermarksLock.Unlock()
+		if ma.RemotePeerArrivedChan() == nil {
+			t.Errorf("a peer that left long ago, reported=%v, is still known", reported)
+		}
+	}
+}
+
 // A peer the subscription loop cannot connect to starts the unreachable
 // clock, so a peer that died without a removal notice stops being followed
 // as if it were alive.
