@@ -477,11 +477,12 @@ func (iama *IamApiServer) DeleteGroupPolicy(s3cfg *iam_pb.S3ApiConfiguration, va
 	if pErr := iama.s3ApiConfig.GetPolicies(&policies); pErr != nil && !errors.Is(pErr, filer_pb.ErrNotFound) {
 		return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: pErr}
 	}
-	if groupPolicies := policies.GroupInlinePolicies[groupName]; groupPolicies != nil {
-		delete(groupPolicies, policyName)
-		if pErr := iama.s3ApiConfig.PutPolicies(&policies); pErr != nil {
-			return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: pErr}
-		}
+	if _, found := policies.GroupInlinePolicies[groupName][policyName]; !found {
+		return resp, &IamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf("policy %s not found on group %s", policyName, groupName)}
+	}
+	delete(policies.GroupInlinePolicies[groupName], policyName)
+	if pErr := iama.s3ApiConfig.PutPolicies(&policies); pErr != nil {
+		return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: pErr}
 	}
 
 	// Recompute actions for all group members

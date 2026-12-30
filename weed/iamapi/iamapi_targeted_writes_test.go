@@ -152,15 +152,15 @@ func TestIamApiDeleteAccessKeyTargeted(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, ident.Credentials)
 
-	// Deleting a key that does not exist still answers 200 and stays targeted.
+	// Whoever mistypes the key to revoke must not be told that it is gone.
 	req, _ = iam.New(session.New()).DeleteAccessKeyRequest(&iam.DeleteAccessKeyInput{
 		UserName:    aws.String("alice"),
 		AccessKeyId: aws.String("AKIATESTFAKEKEY99999"),
 	})
 	_ = req.Build()
-	resp, err = executeRequestWith(srv, req.HTTPRequest, &out)
-	require.NoError(t, err)
-	require.Equal(t, http.StatusOK, resp.Code)
+	resp, _ = executeRequestWith(srv, req.HTTPRequest, &out)
+	require.Equal(t, http.StatusNotFound, resp.Code)
+	require.Contains(t, resp.Body.String(), "<Code>NoSuchEntity</Code>")
 	assert.Equal(t, 0, counter.putCalled)
 }
 

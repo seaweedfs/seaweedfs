@@ -199,13 +199,15 @@ func (iama *IamApiServer) ListUsers(s3cfg *iam_pb.S3ApiConfiguration, values url
 	return resp
 }
 
-func (iama *IamApiServer) ListAccessKeys(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) (resp *ListAccessKeysResponse) {
-	resp = &ListAccessKeysResponse{}
+func (iama *IamApiServer) ListAccessKeys(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) (*ListAccessKeysResponse, *IamError) {
+	resp := &ListAccessKeysResponse{}
 	userName := values.Get("UserName")
+	found := userName == ""
 	for _, ident := range s3cfg.Identities {
 		if userName != "" && userName != ident.Name {
 			continue
 		}
+		found = true
 		for _, cred := range ident.Credentials {
 			status := cred.Status
 			if status == "" {
@@ -218,7 +220,10 @@ func (iama *IamApiServer) ListAccessKeys(s3cfg *iam_pb.S3ApiConfiguration, value
 			)
 		}
 	}
-	return resp
+	if !found {
+		return resp, &IamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf(USER_DOES_NOT_EXIST, userName)}
+	}
+	return resp, nil
 }
 
 // GetAccessKeyLastUsed reports which user owns an access key. Key usage is not tracked,
@@ -606,13 +611,14 @@ func (iama *IamApiServer) DeleteUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, val
 		return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: err}
 	}
 
-	// Direct O(1) access to user's policy map using per-user index
-	if userPolicies := policies.InlinePolicies[userName]; userPolicies != nil {
-		delete(userPolicies, policyName)
-		// Note: userPolicies is a map, so the delete modifies the map in policies.InlinePolicies[userName]
-		if err := iama.s3ApiConfig.PutPolicies(&policies); err != nil {
-			return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: err}
-		}
+	// Without this policy there is nothing to delete, and the user keeps its actions,
+	// which can be from elsewhere.
+	if _, found := policies.InlinePolicies[userName][policyName]; !found {
+		return resp, &IamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf("the user policy with name %s cannot be found", policyName)}
+	}
+	delete(policies.InlinePolicies[userName], policyName)
+	if err := iama.s3ApiConfig.PutPolicies(&policies); err != nil {
+		return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: err}
 	}
 
 	// Recompute aggregated actions from remaining inline + managed policies
@@ -1294,22 +1300,23 @@ func (iama *IamApiServer) UpdateAccessKey(s3cfg *iam_pb.S3ApiConfiguration, valu
 	return resp, &IamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf(USER_DOES_NOT_EXIST, userName)}
 }
 
-func (iama *IamApiServer) DeleteAccessKey(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) (resp *DeleteAccessKeyResponse) {
-	resp = &DeleteAccessKeyResponse{}
+func (iama *IamApiServer) DeleteAccessKey(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) (*DeleteAccessKeyResponse, *IamError) {
+	resp := &DeleteAccessKeyResponse{}
 	userName := values.Get("UserName")
 	accessKeyId := values.Get("AccessKeyId")
 	for _, ident := range s3cfg.Identities {
-		if userName == ident.Name {
-			for i, cred := range ident.Credentials {
-				if cred.AccessKey == accessKeyId {
-					ident.Credentials = append(ident.Credentials[:i], ident.Credentials[i+1:]...)
-					break
-				}
-			}
-			break
+		if userName != ident.Name {
+			continue
 		}
+		for i, cred := range ident.Credentials {
+			if cred.AccessKey == accessKeyId {
+				ident.Credentials = append(ident.Credentials[:i], ident.Credentials[i+1:]...)
+				return resp, nil
+			}
+		}
+		return resp, &IamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf("the access key with id %s for user %s cannot be found", accessKeyId, userName)}
 	}
-	return resp
+	return resp, &IamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf(USER_DOES_NOT_EXIST, userName)}
 }
 
 // handleImplicitUsername adds the name of the authenticated caller to values
@@ -1573,7 +1580,11 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 		changed = false
 	case "ListAccessKeys":
 		iama.handleImplicitUsername(r, values)
-		response = iama.ListAccessKeys(s3cfg, values)
+		var err *IamError
+		if response, err = iama.ListAccessKeys(s3cfg, values); err != nil {
+			writeIamErrorResponse(w, r, reqID, err)
+			return
+		}
 		changed = false
 	case "GetAccessKeyLastUsed":
 		var err *IamError
@@ -1681,10 +1692,14 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 	case "DeleteAccessKey":
 		iama.handleImplicitUsername(r, values)
 		userName, accessKeyId := values.Get("UserName"), values.Get("AccessKeyId")
-		response = iama.DeleteAccessKey(s3cfg, values)
+		var iamErr *IamError
+		if response, iamErr = iama.DeleteAccessKey(s3cfg, values); iamErr != nil {
+			writeIamErrorResponse(w, r, reqID, iamErr)
+			return
+		}
 		// Targeted write: credentialManager.DeleteAccessKey removes the key from the one identity
-		// and propagates that identity alone. The handler answers 200 for a key or user it does
-		// not know, so a not-found from the store is the same no-op it always was.
+		// and propagates that identity alone. A not-found from the store means that another
+		// delete was first.
 		if cm := iama.targetedCredentialManager(userName); cm != nil {
 			err := cm.DeleteAccessKey(r.Context(), userName, accessKeyId)
 			if err != nil && !errors.Is(err, credential.ErrAccessKeyNotFound) && !errors.Is(err, credential.ErrUserNotFound) {
