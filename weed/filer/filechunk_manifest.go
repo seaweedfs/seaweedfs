@@ -474,7 +474,6 @@ func fetchWholeChunk(ctx context.Context, bytesBuffer *bytes.Buffer, lookupFileI
 // does not carry a token that expired meanwhile.
 func retriedStreamFetchChunkData(ctx context.Context, writer io.Writer, urlStrings []string, selectJwt func() string, cipherKey []byte, isGzipped bool, isFullChunk bool, offset int64, size int, refreshUrls util_http.RefreshUrlsFunc) (written int64, err error) {
 
-	var shouldRetry bool
 	var totalWritten int
 
 	for backoff := util.NewRetryBackoff(); backoff.Retrying(); {
@@ -485,67 +484,14 @@ func retriedStreamFetchChunkData(ctx context.Context, writer io.Writer, urlStrin
 		default:
 		}
 
-		retriedCnt := 0
-		var failed bool
-		var otherErr error
-		for _, urlString := range util_http.ReachableFirst(urlStrings) {
-			// Check for context cancellation before each volume server request
-			select {
-			case <-ctx.Done():
-				return int64(totalWritten), ctx.Err()
-			default:
-			}
-
-			retriedCnt++
-			var localProcessed int
-			var writeErr error
-			shouldRetry, err = util_http.ReadUrlAsStream(ctx, util_http.AppendQueryParameter(urlString, "readDeleted", "true"), selectJwt(), cipherKey, isGzipped, isFullChunk, offset, size, func(data []byte) {
-				// Check for context cancellation during data processing
-				select {
-				case <-ctx.Done():
-					writeErr = ctx.Err()
-					return
-				default:
-				}
-
-				if totalWritten > localProcessed {
-					toBeSkipped := totalWritten - localProcessed
-					if len(data) <= toBeSkipped {
-						localProcessed += len(data)
-						return // skip if already processed
-					}
-					data = data[toBeSkipped:]
-					localProcessed += toBeSkipped
-				}
-				var writtenCount int
-				writtenCount, writeErr = writer.Write(data)
-				localProcessed += writtenCount
-				totalWritten += writtenCount
-			})
-			if writeErr != nil {
-				err = writeErr
-				break
-			}
-			if err != nil && !errors.Is(err, util_http.ErrNotFound) {
-				otherErr = err
-			}
-			if !shouldRetry {
-				break
-			}
-			if err != nil {
-				failed = true
-				glog.V(0).InfofCtx(ctx, "read %s failed, err: %v", urlString, err)
-			} else {
-				break
-			}
-		}
-		err = util_http.NotFoundEverywhere(err, otherErr)
+		var failed, shouldRetry bool
+		totalWritten, failed, shouldRetry, err = util_http.StreamChunk(ctx, util_http.ReachableFirst(urlStrings), selectJwt, cipherKey, isGzipped, isFullChunk, offset, size, totalWritten, writer.Write)
 		if err == nil && failed && refreshUrls != nil {
 			refreshUrls()
 		}
 		// all nodes have tried it; only a mount's retry time budget waits
 		// for an overloaded one
-		if retriedCnt == len(urlStrings) && (util.RetryTotalTime <= 0 || errors.Is(err, util_http.ErrNotFound)) {
+		if util.RetryTotalTime <= 0 || errors.Is(err, util_http.ErrNotFound) {
 			break
 		}
 		if err != nil && shouldRetry {
