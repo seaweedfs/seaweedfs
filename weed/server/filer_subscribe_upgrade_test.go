@@ -125,7 +125,7 @@ func TestSubscribeMetadataAfterTheLastPeerLeft(t *testing.T) {
 	ma := h.startAggregatorWithoutPeers()
 	trackPeerOnStore(ma, testPeerAddress)
 
-	heardTs := time.Now().UnixNano()
+	heardTs := time.Now().Add(-time.Second).UnixNano()
 	h.append(heardTs)
 	h.appendAggregated(heardTs)
 	peerTs := heardTs + int64(time.Millisecond) // the client's filer died before it was sent
