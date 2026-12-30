@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
@@ -301,6 +301,21 @@ struct State {
     /// Held shared by each request that runs. The shutdown takes it for good, so
     /// what arrives later goes unanswered and fails when the device closes.
     serving: Arc<tokio::sync::RwLock<()>>,
+    /// Orders what the kernel module is told of unsaved changes. Starts at the
+    /// time, to be above what the last daemon told. Moved under the `bufs` lock.
+    save_count: Arc<AtomicU64>,
+}
+
+impl State {
+    /// Say in `reply` whether `ino` has changes left to save. It can have buffers
+    /// under several paths.
+    fn tell_saved(&self, reply: SwvfsReply, path: &str, ino: u64) -> SwvfsReply {
+        let bufs = self.bufs.lock().unwrap();
+        let unsaved = |b: &WriteBuf| b.dirty && b.ino == ino;
+        let saved = !(bufs.get(path).is_some_and(unsaved) || bufs.values().any(unsaved));
+        let count = self.save_count.fetch_add(1, Ordering::Relaxed) + 1;
+        reply.saved(saved, count)
+    }
 }
 
 /// A directory listing in progress: the one page of entries currently in hand,
@@ -2204,6 +2219,22 @@ async fn dispatch(
 ) -> (SwvfsReply, Vec<u8>) {
     let serving = st.serving.clone();
     let _serving = serving.read().await;
+    let (reply, payload) = serve(st, req, path1, path2, data).await;
+    let buffers = matches!(req.op, OP_WRITE | OP_FLUSH | OP_RELEASE)
+        || req.op == OP_SETATTR && req.valid & SET_SIZE != 0;
+    if buffers {
+        return (st.tell_saved(reply, path1, req.expected_ino), payload);
+    }
+    (reply, payload)
+}
+
+async fn serve(
+    st: &mut State,
+    req: &SwvfsReq,
+    path1: &str,
+    path2: &str,
+    data: &[u8],
+) -> (SwvfsReply, Vec<u8>) {
     match req.op {
         OP_LOOKUP => handle_lookup(st, req, path1).await,
         OP_GETATTR => handle_getattr(st, req, path1).await,
@@ -2350,6 +2381,7 @@ pub fn run(args: Args, transport: std::sync::Arc<dyn sw_client::VolumeTransport>
         locks: locks.clone(),
         seal_notify: Arc::new(tokio::sync::Notify::new()),
         serving: Arc::new(tokio::sync::RwLock::new(())),
+        save_count: Arc::new(AtomicU64::new(now_ns() as u64)),
     };
     shutdown::spawn(
         rt.handle(),

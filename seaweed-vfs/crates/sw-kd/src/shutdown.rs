@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::task::JoinSet;
 
-use crate::proto::{self, SwvfsReply, PUSH_SAVED};
+use crate::proto::{self, SwvfsReply};
 use crate::{flush_path, State, MUTATION_CONCURRENCY};
 
 /// On SIGTERM or SIGINT, save every write buffer and exit. A second signal exits
@@ -71,8 +71,7 @@ async fn save_all(st: &State, dev: &mut std::fs::File) -> bool {
         }
     }
     for ino in inodes.difference(&unsaved) {
-        let mut msg = SwvfsReply::ok(0);
-        msg.nentries = PUSH_SAVED;
+        let mut msg = st.tell_saved(SwvfsReply::ok(0), "", *ino);
         msg.attr.ino = *ino;
         if let Err(e) = dev.write_all(proto::as_bytes(&msg)) {
             log::error!("telling the module that inode {ino} is saved: {e}");

@@ -220,11 +220,16 @@ struct swvfs_statfs {
  * an in-flight request by `tag` (always >= 2). A write with `tag == 0` is instead
  * an unsolicited cache-invalidation push: `attr.ino` names the inode whose
  * metadata/data changed on another client, so the kernel drops it from the attr
- * and page caches. The daemon's metadata subscription emits these. With
- * SWVFS_PUSH_SAVED in nentries it says instead that the daemon, about to exit,
- * has saved every change it was given for that inode; an older module takes it
- * for an invalidation. */
-#define SWVFS_PUSH_SAVED 1
+ * and page caches. The daemon's metadata subscription emits these. */
+
+/* nentries of a reply to WRITE, FLUSH, RELEASE and a SETATTR of the size: whether
+ * the daemon still has changes of the inode to save, under any path, which it
+ * loses if it goes away. eof and datalen are the halves of a count that grows
+ * with each such answer, as replies can overtake each other. 0 is a daemon that
+ * does not say. A tag-0 push with SWVFS_SAVED tells the same before the daemon
+ * exits; an older module takes it for an invalidation. */
+#define SWVFS_SAVED 1
+#define SWVFS_UNSAVED 2
 struct swvfs_reply {
 	__u64 tag;
 	struct swvfs_attr attr; /* LOOKUP/GETATTR result; ino = target on a tag-0 push */
