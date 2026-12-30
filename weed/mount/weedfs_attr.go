@@ -987,15 +987,19 @@ func (wfs *WFS) noteRemovedDir(dir util.FullPath, entry *filer_pb.Entry, tsNs in
 
 // foundDirAgain drops what noteRemovedDir remembered for an inode: a lookup, a
 // listing or a mkdir has a directory at its name now. If that is the removed one,
-// it is remembered, with what was changed in it since.
-func (wfs *WFS) foundDirAgain(inode uint64, removed *filer_pb.Entry) {
-	if removed == nil {
-		wfs.removedDirMu.Lock()
-		delete(wfs.removedDirs, inode)
-		wfs.removedDirMu.Unlock()
-	} else if known := wfs.removedDirEntry(inode); known.GetAttributes().GetInode() != removed.Attributes.Inode {
-		wfs.rememberRemovedDir(inode, removed)
+// it is remembered, with what was changed in it since. removed is nil also when
+// the name was noted too long ago.
+func (wfs *WFS) foundDirAgain(inode, fileInode uint64, removed *filer_pb.Entry) {
+	if known := wfs.removedDirEntry(inode); fileInode != 0 && known.GetAttributes().GetInode() == fileInode {
+		return
 	}
+	if removed != nil {
+		wfs.rememberRemovedDir(inode, removed)
+		return
+	}
+	wfs.removedDirMu.Lock()
+	delete(wfs.removedDirs, inode)
+	wfs.removedDirMu.Unlock()
 }
 
 // openRemovedDir returns the entry of the directory that another client removed

@@ -18,6 +18,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // removedDirTest is a mount whose kernel has looked up the directory /sub and the
@@ -340,6 +341,30 @@ func TestDirectoryLookedUpAsTheEventOfItsRemovalCameIsARemovedOne(t *testing.T) 
 		if attr, code := r.stat(); code != fuse.OK || attr.Nlink != 0 || attr.Mtime != mtime || time.Since(start) > lostNameWait/2 {
 			t.Errorf("%s: stat: %v, %d links, mtime %d after %v", name, code, attr.Nlink, attr.Mtime, time.Since(start))
 		}
+	}
+}
+
+// So many directories can be removed before that answer comes that the name is not
+// noted any more.
+func TestDirectoryLookedUpAfterManyRemovalsIsARemovedOne(t *testing.T) {
+	r := newRemovedDirTest(t, false)
+	r.open()
+	r.remove()
+	for n := range maxRemovedNames {
+		r.wfs.noteRemovedDir(util.FullPath(fmt.Sprintf("/other%d", n)), removedDirEntryOf(5), time.Now().UnixNano())
+	}
+	if r.wfs.inodeToPath.removedNames.Contains("/sub") {
+		t.Fatal("the name is still noted")
+	}
+	r.wfs.inodeToPath.Lookup("/sub", 5, true, false, 42, true)
+	start := time.Now()
+	if attr, code := r.stat(); code != fuse.OK || attr.Nlink != 0 || attr.Mtime != 5 || time.Since(start) > lostNameWait/2 {
+		t.Errorf("stat: %v, %d links, mtime %d after %v", code, attr.Nlink, attr.Mtime, time.Since(start))
+	}
+
+	r.wfs.inodeToPath.Lookup("/sub", 5, true, false, 77, true)
+	if entry := r.wfs.removedDirEntry(r.sub); entry != nil {
+		t.Errorf("remembered with a later directory at the name: %v", entry)
 	}
 }
 
