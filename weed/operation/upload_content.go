@@ -31,6 +31,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	util_http_client "github.com/seaweedfs/seaweedfs/weed/util/http/client"
+	"google.golang.org/grpc/codes"
 )
 
 // GenUploadUrlProxy returns a function that builds a chunk upload URL via the
@@ -281,6 +282,13 @@ func ShouldReassignUpload(err error) bool {
 	var se *uploadStatusError
 	if errors.As(err, &se) {
 		return se.StatusCode == 0 || se.StatusCode >= 500 || se.StatusCode == http.StatusTooManyRequests || (se.StatusCode == http.StatusConflict && se.refusedBeforeAppend) || (se.StatusCode == http.StatusUnauthorized && se.expiredBeforeAppend)
+	}
+	// An assign that got no answer. Not every such error names the transport:
+	// not that of a filer that went away with the request, nor that of a
+	// connection another caller closed. Any other status is a refusal, whatever
+	// words its message has.
+	if st, ok := util.ServerStatus(err); ok && (st.Code() == codes.Unavailable || st.Code() == codes.Canceled) && util.IsTransientError(err) {
+		return true
 	}
 	return strings.Contains(err.Error(), "transport")
 }
