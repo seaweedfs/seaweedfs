@@ -144,10 +144,16 @@ volumes only when `compat.launcherReplicationAckFlag` is true: without it the
 chart omits `--launcher-replication-ack` and blockmaster starts every holder
 `best-effort`, so the chart refuses to render any other `ackProfile` without it.
 Set the gate only with an image of the same release as the chart. `sw-block ops
-generate-helm-values --ack-profile sync-quorum` sets it. An upgrade of a release
-that named `sync-quorum` without the gate is refused too: its volumes run
-`best-effort`. Set the gate to get the profile, or `ackProfile: best-effort` to
-keep them as they are. Replace the CHAP secret placeholder with a real secret.
+generate-helm-values --ack-profile sync-quorum` sets it.
+
+Choose the profile at the install. blockmaster leaves a holder Deployment that
+exists as it is, so the volumes of a release keep the profile they were created
+with, and a primary does not serve a replicated volume when blockmaster's
+profile is another one. An upgrade of a release that named `sync-quorum` without
+the gate is refused, because its volumes run `best-effort`: set `ackProfile:
+best-effort` there, and leave the gate off.
+
+Replace the CHAP secret placeholder with a real secret.
 
 ```yaml
 storageClass:

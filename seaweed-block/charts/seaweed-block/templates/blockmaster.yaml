@@ -11,7 +11,7 @@
 {{- fail "blockmaster.durableImpl requires compat.launcherDurableImplFlag=true because older published images do not accept --launcher-durable-impl" -}}
 {{- end -}}
 {{- if and (ne (.Values.replication.ackProfile | default "best-effort") "best-effort") (not .Values.compat.launcherReplicationAckFlag) -}}
-{{- fail "replication.ackProfile other than best-effort requires compat.launcherReplicationAckFlag=true: without it the volumes run best-effort, which acknowledges a flush that no replica holds" -}}
+{{- fail "replication.ackProfile other than best-effort requires compat.launcherReplicationAckFlag=true: without it the volumes run best-effort, which acknowledges a flush that no replica holds. A release that has volumes keeps replication.ackProfile=best-effort: the flag does not change them, and their primaries then stop serving" -}}
 {{- end -}}
 {{- if and .Values.blockmaster.stateHostPath (not (index (.Values.blockmaster.nodeSelector | default dict) "kubernetes.io/hostname")) -}}
 {{- fail "blockmaster.stateHostPath keeps blockmaster's stores on one node: set blockmaster.nodeSelector.kubernetes.io/hostname to that node (a broader selector can start it on another node, on an empty state path)" -}}
