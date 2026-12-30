@@ -623,7 +623,11 @@ func TestRequestThatWaitsForNoMove(t *testing.T) {
 			_, fh, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, entry, 1, 0)
 			peerRenamesDir(wfs, oldDirName, newDirName)
 			wfs.inodeToPath.dirMoves[0].at = time.Now().Add(time.Minute)
+			began := time.Now()
 			send(wfs, callerHeader(inode, 0, 0), fh)
+			if took := time.Since(began); took >= lostNameWait {
+				t.Errorf("it took %v", took)
+			}
 			if !wfs.inodeToPath.MoveToCome(inode) {
 				t.Errorf("it waited")
 			}
