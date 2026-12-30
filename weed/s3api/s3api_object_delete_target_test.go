@@ -282,7 +282,13 @@ func TestDeleteKeepsWhatReplacedItsTarget(t *testing.T) {
 				require.Equal(t, tc.want, d.send(t, s3a, batch), "%+v by %s, %s, batch %v", d, tc.etag, versioning, batch)
 				require.True(t, replaced)
 				if tc.want == "" && versioning == s3_constants.VersioningEnabled {
-					continue // the version is newer than the delete marker, and stays current
+					// the version is newer than the delete marker, and stays current
+					require.False(t, deletedK(f, path), "%+v by %s, %s, batch %v", d, tc.etag, versioning, batch)
+					f.mu.Lock()
+					latest := string(f.entries["/buckets/b/k.versions"].Extended[s3_constants.ExtLatestVersionFileNameKey])
+					f.mu.Unlock()
+					require.Equal(t, path, "/buckets/b/k.versions/"+latest)
+					continue
 				}
 				require.Equal(t, tc.want == "", deletedK(f, path), "%+v by %s, %s, batch %v", d, tc.etag, versioning, batch)
 			}
