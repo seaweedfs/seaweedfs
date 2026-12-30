@@ -27,13 +27,19 @@ func TestSubscribeLoop_AggregatedLaggingClientWaitsForAPeerThatJoins(t *testing.
 	r := h.subscribeAggregated(start)
 	r.stream.mu.Lock()
 	reportPeers(ma, at(events))
-	time.Sleep(200 * time.Millisecond)
+	for deadline := time.Now().Add(10 * time.Second); !r.stream.sending.Load(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			r.stream.mu.Unlock()
+			t.Fatal("no event was let through after the peers reported")
+		}
+	}
 	joined := pb.ServerAddress("joined:8888")
 	trackPeerOnStore(ma, joined)
 	r.stream.mu.Unlock()
-	time.Sleep(200 * time.Millisecond)
-
-	received := eventTimestamps(r.stream.snapshot())
+	var received []int64
+	for deadline := time.Now().Add(time.Second); len(received) < events && time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		received = eventTimestamps(r.stream.snapshot())
+	}
 	r.cancel()
 	<-r.finished
 	if len(received) == 0 {
