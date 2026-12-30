@@ -860,11 +860,6 @@ func (s3opt *S3Options) serverTLSConfig() *tls.Config {
 	}
 	grace.OnInterrupt(certProvider.Close)
 
-	caCertPool, err := loadClientCAPool(*s3opt.tlsCACertificate)
-	if err != nil {
-		glog.Fatalf("%v", err)
-	}
-
 	clientAuth := tls.NoClientCert
 	if *s3opt.tlsVerifyClientCert {
 		clientAuth = tls.RequireAndVerifyClientCert
@@ -873,7 +868,14 @@ func (s3opt *S3Options) serverTLSConfig() *tls.Config {
 	tlsConfig := &tls.Config{
 		GetCertificate: getCert,
 		ClientAuth:     clientAuth,
-		ClientCAs:      caCertPool,
+		ClientCAs:      x509.NewCertPool(),
+	}
+	if *s3opt.tlsCACertificate != "" {
+		caProvider, err := security.AttachReloadingClientCAs(tlsConfig, *s3opt.tlsCACertificate)
+		if err != nil {
+			glog.Fatalf("S3 API Server failed to load HTTPS CA certificate: %v", err)
+		}
+		grace.OnInterrupt(caProvider.Close)
 	}
 	err = security.FixTlsConfig(util.GetViper(), tlsConfig)
 	if err != nil {

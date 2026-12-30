@@ -41,12 +41,14 @@ type HTTPClient struct {
 	Client            *http.Client
 	Transport         *http.Transport
 	expectHttpsScheme bool
-	// certProvider, when non-nil, owns a background refresh goroutine for
-	// the client mTLS cert/key pair. Close() must be called to stop it.
+	// certProvider and caProvider, when non-nil, own background refresh
+	// goroutines for client mTLS credentials and trusted CA roots. Close()
+	// must be called to stop them.
 	certProvider certprovider.Provider
+	caProvider   certprovider.Provider
 }
 
-// Close stops any background cert refresh goroutine. Safe to call on a
+// Close stops any background cert/CA refresh goroutines. Safe to call on a
 // client that was constructed without mTLS. Existing pooled connections
 // are also closed via CloseIdleConnections.
 func (httpClient *HTTPClient) Close() {
@@ -56,6 +58,10 @@ func (httpClient *HTTPClient) Close() {
 	if httpClient.certProvider != nil {
 		httpClient.certProvider.Close()
 		httpClient.certProvider = nil
+	}
+	if httpClient.caProvider != nil {
+		httpClient.caProvider.Close()
+		httpClient.caProvider = nil
 	}
 	if httpClient.Client != nil {
 		httpClient.Client.CloseIdleConnections()
@@ -114,7 +120,7 @@ func (httpClient *HTTPClient) GetHttpScheme() string {
 }
 
 func (httpClient *HTTPClient) IsTLSVerified() bool {
-	return httpClient.expectHttpsScheme && httpClient.Transport != nil && (httpClient.Transport.TLSClientConfig == nil || !httpClient.Transport.TLSClientConfig.InsecureSkipVerify)
+	return httpClient.expectHttpsScheme && httpClient.Transport != nil && (httpClient.Transport.TLSClientConfig == nil || !httpClient.Transport.TLSClientConfig.InsecureSkipVerify || httpClient.Transport.TLSClientConfig.VerifyConnection != nil)
 }
 
 func rejectHttpsDowngrade(req *http.Request, via []*http.Request) error {
@@ -156,21 +162,11 @@ func NewHttpClient(clientName ClientName, opts ...HttpClientOpt) (*HTTPClient, e
 			return nil, err
 		}
 
-		clientCaCert, clientCaCertName, err := getClientCaCert(clientName)
-		if err != nil {
-			return nil, err
-		}
+		caFileName := getStringOptionFromSecurityConfiguration(clientName, "ca")
+		insecureSkipVerify := getBoolOptionFromSecurityConfiguration(clientName, "insecure_skip_verify")
 
-		if hasClientCert || len(clientCaCert) != 0 {
-			caCertPool, err := createHTTPClientCertPool(clientCaCert, clientCaCertName)
-			if err != nil {
-				return nil, err
-			}
-
-			tlsConfig = &tls.Config{
-				RootCAs:            caCertPool,
-				InsecureSkipVerify: false,
-			}
+		if hasClientCert || caFileName != "" || insecureSkipVerify {
+			tlsConfig = &tls.Config{}
 
 			if hasClientCert {
 				getClientCert, provider, err := certreload.NewClientGetCertificate(certFileName, keyFileName)
@@ -180,13 +176,24 @@ func NewHttpClient(clientName ClientName, opts ...HttpClientOpt) (*HTTPClient, e
 				tlsConfig.GetClientCertificate = getClientCert
 				httpClient.certProvider = provider
 			}
-		}
 
-		if getBoolOptionFromSecurityConfiguration(clientName, "insecure_skip_verify") {
-			if tlsConfig == nil {
-				tlsConfig = &tls.Config{}
+			if insecureSkipVerify {
+				tlsConfig.InsecureSkipVerify = true
+			} else if caFileName != "" {
+				verifyConn, caProvider, err := certreload.NewClientVerifyConnection(caFileName)
+				if err != nil {
+					if httpClient.certProvider != nil {
+						httpClient.certProvider.Close()
+						httpClient.certProvider = nil
+					}
+					return nil, fmt.Errorf("error loading CA cert %s: %s", caFileName, err)
+				}
+				// InsecureSkipVerify delegates peer verification to VerifyConnection,
+				// which validates against the reloadable CA pool on each handshake.
+				tlsConfig.InsecureSkipVerify = true
+				tlsConfig.VerifyConnection = verifyConn
+				httpClient.caProvider = caProvider
 			}
-			tlsConfig.InsecureSkipVerify = true
 		}
 	}
 
@@ -278,35 +285,35 @@ func NewHttpClientWithTLS(certFile, keyFile, caFile string, insecureSkipVerify b
 		getClientCert = cb
 		httpClient.certProvider = provider
 	}
-	// closeProviderOnError ensures the cert reloader's background refresh
-	// goroutine is shut down if any subsequent step fails before we hand
-	// the client back to the caller.
-	closeProviderOnError := func() {
+	// closeProvidersOnError ensures background refresh goroutines are shut down
+	// if any subsequent step fails before we hand the client back to the caller.
+	closeProvidersOnError := func() {
 		if httpClient.certProvider != nil {
 			httpClient.certProvider.Close()
 			httpClient.certProvider = nil
 		}
-	}
-
-	var caCertPool *x509.CertPool
-	if caFile != "" {
-		caCert, err := os.ReadFile(caFile)
-		if err != nil {
-			closeProviderOnError()
-			return nil, fmt.Errorf("error reading CA cert %s: %s", caFile, err)
-		}
-		caCertPool, err = createHTTPClientCertPool(caCert, caFile)
-		if err != nil {
-			closeProviderOnError()
-			return nil, err
+		if httpClient.caProvider != nil {
+			httpClient.caProvider.Close()
+			httpClient.caProvider = nil
 		}
 	}
 
-	if getClientCert != nil || caCertPool != nil || insecureSkipVerify {
+	var verifyConn func(tls.ConnectionState) error
+	if !insecureSkipVerify && caFile != "" {
+		cb, caProvider, err := certreload.NewClientVerifyConnection(caFile)
+		if err != nil {
+			closeProvidersOnError()
+			return nil, fmt.Errorf("error loading CA cert %s: %s", caFile, err)
+		}
+		verifyConn = cb
+		httpClient.caProvider = caProvider
+	}
+
+	if getClientCert != nil || verifyConn != nil || insecureSkipVerify {
 		tlsConfig = &tls.Config{
 			GetClientCertificate: getClientCert,
-			RootCAs:              caCertPool,
-			InsecureSkipVerify:   insecureSkipVerify,
+			InsecureSkipVerify:   insecureSkipVerify || verifyConn != nil,
+			VerifyConnection:     verifyConn,
 		}
 	}
 
