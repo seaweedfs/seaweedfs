@@ -57,7 +57,7 @@ func (h *Host) runProbeRounds(ctx context.Context) {
 }
 
 func (h *Host) probeStreamOnce(ctx context.Context) error {
-	stream, err := h.asnCli.SubscribeProbeRounds(ctx, &control.ProbeRoundSubscription{ServerId: h.cfg.ServerID})
+	stream, err := h.asnCli.SubscribeProbeRounds(ctx, &control.ProbeRoundSubscription{ServerId: h.cfg.ServerID, VolumeId: h.cfg.VolumeID})
 	if err != nil {
 		return err
 	}
