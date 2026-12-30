@@ -65,6 +65,23 @@ func (r *removedDirTest) lookup(name string) uint64 {
 	return out.NodeId
 }
 
+// list returns the inode of /sub in a reply from an open listing of the root,
+// which has read the directory stored with the number there.
+func (r *removedDirTest) list(number uint64) uint64 {
+	r.Helper()
+	read := removedDirEntryOf(9)
+	read.Attributes.Inode = number
+	dhid, dh := r.wfs.AcquireDirectoryHandle()
+	defer r.wfs.ReleaseDirectoryHandle(dhid)
+	dh.entryStream = append(dh.entryStream, filer.FromPbEntry("/", read), &filer.Entry{FullPath: "/z"})
+	sink := &benchSink{plus: true, takesRef: true, sinkLimit: 1}
+	in := &fuse.ReadIn{InHeader: fuse.InHeader{NodeId: 1}, Fh: uint64(dhid), Offset: directoryStreamBaseOffset, Size: 4096}
+	if code := r.wfs.doReadDirectory(context.Background(), in, sink, true); code != fuse.OK || sink.count != 1 {
+		r.Fatalf("listing: %v, %d entries", code, sink.count)
+	}
+	return sink.inodes[0]
+}
+
 func (r *removedDirTest) open() (fh uint64) {
 	r.Helper()
 	var out fuse.OpenOut
@@ -311,6 +328,18 @@ func TestDirectoryMadeAgainIsNotARemovedOne(t *testing.T) {
 	}
 }
 
+// An open listing can hold an entry from before the removed directory was made.
+// That one is not a later directory.
+func TestOldListingLeavesTheRemovedDirectory(t *testing.T) {
+	r := newRemovedDirTest(t, false)
+	r.open()
+	r.remove()
+	r.list(41)
+	if attr, code := r.stat(); code != fuse.OK || attr.Nlink != 0 {
+		t.Errorf("stat of the removed directory: %v, %d links", code, attr.Nlink)
+	}
+}
+
 // What is remembered of a directory is not about a later one at its name: neither
 // when that one is found or made after the event, nor when it was found before.
 func TestLaterDirectoryIsNotTheRemovedOne(t *testing.T) {
@@ -338,7 +367,7 @@ func TestLaterDirectoryIsNotTheRemovedOne(t *testing.T) {
 			r.srv.mu.Lock()
 			r.srv.records["sub"] = later
 			r.srv.mu.Unlock()
-			return r.wfs.inodeToPath.LookupListed("/sub", 9, true, false, 77)
+			return r.list(77)
 		}},
 		{"found before the event", func(r *removedDirTest) uint64 {
 			inode := find(r)

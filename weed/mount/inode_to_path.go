@@ -327,19 +327,37 @@ func (i *InodeToPath) Lookup(path util.FullPath, unixTime int64, isDirectory boo
 
 // LookupListed takes the lookup reference of a listed entry. A listing hands
 // out entries it read earlier, maybe from before the name was linked here, so
-// the name stays with the inode that has it. Once the directory there is noted as
-// removed, a listing that has another one is from after the removal.
+// the name stays with the inode that has it.
 func (i *InodeToPath) LookupListed(path util.FullPath, unixTime int64, isDirectory bool, isHardlink bool, possibleInode uint64) uint64 {
 	i.Lock()
 	defer i.Unlock()
-	inode := i.lookup(path, unixTime, isDirectory, isHardlink, possibleInode, true)
-	if d := i.dirStates[inode]; d != nil && possibleInode != 0 {
-		removed, noted := i.removedNames.Peek(path)
-		if was := removed.GetAttributes().GetInode(); noted && was != possibleInode && (d.fileInode == was || d.fileInode == 0) {
-			d.fileInode, d.fileInodeNs = possibleInode, time.Now().UnixNano()
-		}
+	return i.lookup(path, unixTime, isDirectory, isHardlink, possibleInode, true)
+}
+
+// ListedAnother reports whether a listing with the directory stored with the
+// number fileInode at path may tell of one made after the directory noted as
+// removed there. The entry can also be from before that: only what has the name
+// now tells, see FoundDirectory.
+func (i *InodeToPath) ListedAnother(path util.FullPath, fileInode uint64) bool {
+	entry, noted := i.removedNames.Peek(path)
+	removed := entry.GetAttributes().GetInode()
+	if !noted || fileInode == 0 || fileInode == removed {
+		return false
 	}
-	return inode
+	i.RLock()
+	defer i.RUnlock()
+	d := i.dirStateOf(path)
+	return d != nil && (d.fileInode == removed || d.fileInode == 0)
+}
+
+// FoundDirectory notes that the directory at path is the one stored with the
+// number fileInode, as a lookup does.
+func (i *InodeToPath) FoundDirectory(path util.FullPath, fileInode uint64) {
+	i.Lock()
+	defer i.Unlock()
+	if d := i.dirStateOf(path); d != nil {
+		d.fileInode, d.fileInodeNs = fileInode, time.Now().UnixNano()
+	}
 }
 
 // lookup requires the table lock.
