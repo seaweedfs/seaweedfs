@@ -3,6 +3,7 @@ package azure
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -563,6 +564,71 @@ func TestAzureDeleteBucketOfAMissingContainerSucceeds(t *testing.T) {
 
 			err = rs.DeleteBucket("container")
 			require.Equal(t, tt.wantErr, err != nil, "DeleteBucket: %v", err)
+		})
+	}
+}
+
+// existingContainer refuses to create the container and lists blobs, or refuses
+// the listing too when that is empty. It lists what it only retains when asked to.
+type existingContainer struct {
+	azureErrorRoundTripper
+	blobs    string
+	retained string // what has to be included for blobs to be listed
+}
+
+func (c *existingContainer) RoundTrip(req *http.Request) (*http.Response, error) {
+	if c.blobs == "" || req.URL.Query().Get("comp") != "list" {
+		return c.azureErrorRoundTripper.RoundTrip(req)
+	}
+	blobs := c.blobs
+	if !strings.Contains(req.URL.Query().Get("include"), c.retained) {
+		blobs = "<Blobs></Blobs>"
+	}
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/xml"}},
+		Body:       io.NopCloser(strings.NewReader(`<?xml version="1.0" encoding="utf-8"?><EnumerationResults>` + blobs + `<NextMarker/></EnumerationResults>`)),
+		Request:    req,
+	}, nil
+}
+
+func TestAzureCreateBucketOfAnExistingContainer(t *testing.T) {
+	const noBlobs, oneBlob = "<Blobs></Blobs>", "<Blobs><Blob><Name>b</Name></Blob></Blobs>"
+	tests := []struct {
+		name       string
+		statusCode int
+		code       string
+		blobs      string
+		retained   string
+		wantErr    string
+		refused    error
+	}{
+		{"empty container", http.StatusConflict, "ContainerAlreadyExists", noBlobs, "", "", nil},
+		{"container with a blob", http.StatusConflict, "ContainerAlreadyExists", oneBlob, "", "it has blobs already", remote_storage.ErrBucketNameTaken},
+		{"container with an old version", http.StatusConflict, "ContainerAlreadyExists", oneBlob, "versions", "it has blobs already", remote_storage.ErrBucketNameTaken},
+		{"container with a deleted blob", http.StatusConflict, "ContainerAlreadyExists", oneBlob, "deleted", "it has blobs already", remote_storage.ErrBucketNameTaken},
+		{"container with an upload that is not complete", http.StatusConflict, "ContainerAlreadyExists", oneBlob, "uncommittedblobs", "it has blobs already", remote_storage.ErrBucketNameTaken},
+		{"container that cannot be listed", http.StatusConflict, "ContainerAlreadyExists", "", "", "list its blobs", nil},
+		{"container being deleted", http.StatusConflict, "ContainerBeingDeleted", noBlobs, "", "ContainerBeingDeleted", nil},
+		{"name with other characters", http.StatusBadRequest, "InvalidResourceName", noBlobs, "", "InvalidResourceName", remote_storage.ErrBucketNameInvalid},
+		{"name too short", http.StatusBadRequest, "OutOfRangeInput", noBlobs, "", "OutOfRangeInput", remote_storage.ErrBucketNameInvalid},
+		{"auth failure", http.StatusForbidden, "AuthenticationFailed", noBlobs, "", "AuthenticationFailed", nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			conf := &remote_pb.RemoteConf{Name: "test", AzureAccountName: "testaccount", AzureAccountKey: "dGVzdGtleQ=="}
+			rs, err := MakeWithHTTPClient(conf, &http.Client{Transport: &existingContainer{azureErrorRoundTripper{tt.statusCode, tt.code}, tt.blobs, tt.retained}})
+			require.NoError(t, err)
+
+			err = rs.CreateBucket("container")
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tt.wantErr)
+			}
+			for _, refused := range []error{remote_storage.ErrBucketNameTaken, remote_storage.ErrBucketNameInvalid} {
+				require.Equal(t, refused == tt.refused, errors.Is(err, refused), "%v: %v", refused, err)
+			}
 		})
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -374,14 +375,14 @@ func (iama *IamApiServer) UpdateUser(s3cfg *iam_pb.S3ApiConfiguration, values ur
 }
 
 func GetPolicyDocument(policy *string) (policy_engine.PolicyDocument, error) {
-	var policyDocument policy_engine.PolicyDocument
-	if err := json.Unmarshal([]byte(*policy), &policyDocument); err != nil {
+	var submitted policy_engine.SubmittedPolicy
+	if err := json.Unmarshal([]byte(*policy), &submitted); err != nil {
 		return policy_engine.PolicyDocument{}, err
 	}
-	if err := policy_engine.ValidatePolicy(&policyDocument); err != nil {
+	if err := policy_engine.ValidatePolicy(&submitted.PolicyDocument); err != nil {
 		return policy_engine.PolicyDocument{}, err
 	}
-	return policyDocument, nil
+	return submitted.PolicyDocument, nil
 }
 
 func (iama *IamApiServer) CreatePolicy(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) (resp *CreatePolicyResponse, iamError *IamError) {
@@ -1090,6 +1091,14 @@ func computeAllActionsForUser(iama *IamApiServer, userName string, policies *Pol
 	}
 	addUniqueActions(inlineActions)
 
+	// The S3 servers read managed and group policies themselves. An Admin action
+	// made of one would administer IAM too, and outlive the policy.
+	addPolicyActions := func(actions []string) {
+		addUniqueActions(slices.DeleteFunc(actions, func(action string) bool {
+			return action == s3_constants.ACTION_ADMIN
+		}))
+	}
+
 	// Include user managed policy actions
 	for _, policyName := range ident.PolicyNames {
 		if policyDoc, exists := policies.Policies[policyName]; exists {
@@ -1098,7 +1107,7 @@ func computeAllActionsForUser(iama *IamApiServer, userName string, policies *Pol
 				glog.Warningf("Failed to get actions from managed policy '%s' for user %s: %v", policyName, userName, err)
 				continue
 			}
-			addUniqueActions(actions)
+			addPolicyActions(actions)
 		}
 	}
 
@@ -1127,7 +1136,7 @@ func computeAllActionsForUser(iama *IamApiServer, userName string, policies *Pol
 						glog.Warningf("Failed to get actions from group managed policy '%s' (group %s) for user %s: %v", policyName, g.Name, userName, err)
 						continue
 					}
-					addUniqueActions(actions)
+					addPolicyActions(actions)
 				}
 			}
 			// Group inline policies
@@ -1138,7 +1147,7 @@ func computeAllActionsForUser(iama *IamApiServer, userName string, policies *Pol
 						glog.Warningf("Failed to get actions from group inline policy '%s' (group %s) for user %s: %v", policyName, g.Name, userName, err)
 						continue
 					}
-					addUniqueActions(actions)
+					addPolicyActions(actions)
 				}
 			}
 		}

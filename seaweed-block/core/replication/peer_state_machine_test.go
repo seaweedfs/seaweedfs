@@ -10,7 +10,7 @@ import "testing"
 //   CatchingUp → NeedsRebuild    (ErrWALRecycled OR retry exhausted)
 //   Degraded → CatchingUp        (probe after transient drop)
 //   Degraded → NeedsRebuild      (gap-too-large)
-//   NeedsRebuild → (terminal in T4c)
+//   NeedsRebuild → CatchingUp    (its rebuild has started)
 
 func TestReplicaStateTransition_AllowedSet(t *testing.T) {
 	allowed := []struct {
@@ -25,6 +25,7 @@ func TestReplicaStateTransition_AllowedSet(t *testing.T) {
 		{ReplicaCatchingUp, ReplicaNeedsRebuild, "CatchingUp→NeedsRebuild (escalate)"},
 		{ReplicaDegraded, ReplicaCatchingUp, "Degraded→CatchingUp (transient drop reprobe)"},
 		{ReplicaDegraded, ReplicaNeedsRebuild, "Degraded→NeedsRebuild (gap-too-large)"},
+		{ReplicaNeedsRebuild, ReplicaCatchingUp, "NeedsRebuild→CatchingUp (its rebuild has started)"},
 	}
 	for _, tc := range allowed {
 		if !replicaStateTransitionAllowed(tc.prev, tc.next) {
@@ -39,9 +40,8 @@ func TestReplicaStateTransition_RejectedSet(t *testing.T) {
 		prev, next ReplicaState
 		label      string
 	}{
-		{ReplicaNeedsRebuild, ReplicaHealthy, "NeedsRebuild→Healthy (TERMINAL in T4c)"},
-		{ReplicaNeedsRebuild, ReplicaCatchingUp, "NeedsRebuild→CatchingUp (TERMINAL in T4c)"},
-		{ReplicaNeedsRebuild, ReplicaDegraded, "NeedsRebuild→Degraded (TERMINAL in T4c)"},
+		{ReplicaNeedsRebuild, ReplicaHealthy, "NeedsRebuild→Healthy (without a rebuild)"},
+		{ReplicaNeedsRebuild, ReplicaDegraded, "NeedsRebuild→Degraded (a failure does not end the need)"},
 		{ReplicaHealthy, ReplicaNeedsRebuild, "Healthy→NeedsRebuild (must go through Degraded or CatchingUp first)"},
 	}
 	for _, tc := range rejected {
@@ -52,12 +52,10 @@ func TestReplicaStateTransition_RejectedSet(t *testing.T) {
 	}
 }
 
-func TestReplicaStateTransition_NeedsRebuildIsTerminalInT4c(t *testing.T) {
-	for _, next := range []ReplicaState{
-		ReplicaUnknown, ReplicaHealthy, ReplicaDegraded, ReplicaCatchingUp,
-	} {
+func TestReplicaStateTransition_OnlyARecoverySessionLeavesNeedsRebuild(t *testing.T) {
+	for _, next := range []ReplicaState{ReplicaUnknown, ReplicaHealthy, ReplicaDegraded} {
 		if replicaStateTransitionAllowed(ReplicaNeedsRebuild, next) {
-			t.Errorf("NeedsRebuild MUST be terminal in T4c; got transition to %s allowed", next)
+			t.Errorf("NeedsRebuild → %s allowed; only the start of a recovery session leaves it", next)
 		}
 	}
 	// Sanity: idempotent self-transition is fine.

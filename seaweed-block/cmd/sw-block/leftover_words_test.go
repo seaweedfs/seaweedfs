@@ -59,6 +59,7 @@ func TestEveryChunkCommandRefusesAWordLeftAfterItsFlags(t *testing.T) {
 		{"named-publish", []string{"named-publish", "--name", "n", "--at", at, "stray", "--chunk-filer", "f:1"}},
 		{"named-start-from", []string{"named-start-from", "--name", "n", "--image", "i", "stray", "--chunk-filer", "f:1"}},
 		{"named-images", []string{"named-images", "--chunk-filer", "f:1", "stray", "--chunk-path", "/elsewhere"}},
+		{"named-list", []string{"named-list", "--chunk-filer", "f:1", "stray", "--state", "deleting"}},
 		{"named-restore-show", []string{"named-restore-show", "--name", "n", "stray", "--chunk-filer", "f:1"}},
 		{"detach, named", []string{"detach", "--volume", "n", "--named-volume", "n", "--at", at, "--chunk-filer", "f:1", "--status-addr", srv.URL, "stray", "--frozen", "--freeze-started-at-ns", "1"}},
 		{"detach, plain", []string{"detach", "--plain", "--volume", "v", "--status-addr", srv.URL, "stray", "--timeout", "1s"}},

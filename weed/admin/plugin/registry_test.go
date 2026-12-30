@@ -468,3 +468,22 @@ func TestJobReplicaHostsFromSourcesAndReplicaServers(t *testing.T) {
 		t.Fatalf("got %v", got)
 	}
 }
+
+func TestUpdateHeartbeatReportsWhetherTheWorkerWasLive(t *testing.T) {
+	r := NewRegistry()
+	heartbeat := &plugin_pb.WorkerHeartbeat{WorkerId: "worker-a"}
+	if r.UpdateHeartbeat("worker-a", heartbeat) {
+		t.Fatal("an unknown worker is reported as live")
+	}
+	r.UpsertFromHello(&plugin_pb.WorkerHello{WorkerId: "worker-a"})
+	if !r.UpdateHeartbeat("worker-a", heartbeat) {
+		t.Fatal("a worker that just connected is not reported as live")
+	}
+	r.sessions["worker-a"].LastSeenAt = time.Now().Add(-2 * r.staleAfter)
+	if r.UpdateHeartbeat("worker-a", heartbeat) {
+		t.Fatal("a silent worker is reported as live")
+	}
+	if !r.UpdateHeartbeat("worker-a", heartbeat) {
+		t.Fatal("a worker that was heard from again is not reported as live")
+	}
+}

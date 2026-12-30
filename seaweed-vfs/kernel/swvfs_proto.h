@@ -64,6 +64,8 @@
 #define SWVFS_OP_INDEX 24
 
 #define SWVFS_XATTR_REMOVE 1 /* req.valid bit: removexattr (value absent) */
+#define SWVFS_RELEASE_KEEP 1 /* req.valid bit: others write the file, so keep
+			      * what cannot be saved */
 #define SWVFS_EXPECT_DIR 2 /* req.valid bit on SETXATTR: expected_ino is a
 			    * directory generation, not a file inode (req.mode is
 			    * taken by the xattr flags, so the type rides here). */
@@ -236,7 +238,8 @@ struct swvfs_statfs {
  * order of the requests, so a failed RELEASE comes after the writes that it
  * drops. A FLUSH keeps what it could not save, unless it fails with ESTALE. And
  * only a file open for writing has unsaved changes: a RELEASE saves or drops
- * them, and without a write buffer a truncate is saved at once. */
+ * them (unless it has SWVFS_RELEASE_KEEP, and says that they are unsaved), and
+ * without a write buffer a truncate is saved at once. */
 #define SWVFS_SAVED 1
 #define SWVFS_UNSAVED 2
 struct swvfs_reply {

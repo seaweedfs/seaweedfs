@@ -51,7 +51,15 @@ type adminController struct {
 	cntlID   uint16
 	subNQN   string
 	hostNQN  string
+	hostID   [16]byte
 	volumeID string // pinned for Identify NGUID/Serial derivation (R1)
+
+	// The login: the sessions of its admin and I/O queues, guarded by the
+	// target's ctrlMu. A closing one takes no session in; ended is closed when
+	// the last one has left.
+	closing  bool
+	sessions map[*Session]struct{}
+	ended    chan struct{}
 
 	// Register state. Guarded by mu so concurrent
 	// PropertyGet/Set from different sessions see a consistent
@@ -113,6 +121,8 @@ func newAdminController(id uint16, subNQN, hostNQN, volumeID string) *adminContr
 		subNQN:   subNQN,
 		hostNQN:  hostNQN,
 		volumeID: volumeID,
+		sessions: map[*Session]struct{}{},
+		ended:    make(chan struct{}),
 		cap:      defaultCAP(),
 		vs:       nvmeVersion13,
 		cc:       0,

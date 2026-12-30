@@ -89,7 +89,7 @@ func (h *PolicyHandlers) CreatePolicy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Create the policy
-	err = h.adminServer.CreatePolicy(req.Name, req.Document)
+	err = h.adminServer.CreatePolicy(req.Name, req.Document.PolicyDocument)
 	if err != nil {
 		glog.Errorf("Failed to create policy %s: %v", req.Name, err)
 		writeJSONError(w, http.StatusInternalServerError, "Failed to create policy: "+err.Error())
@@ -151,7 +151,7 @@ func (h *PolicyHandlers) UpdatePolicy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Update the policy
-	err = h.adminServer.UpdatePolicy(policyName, req.Document)
+	err = h.adminServer.UpdatePolicy(policyName, req.Document.PolicyDocument)
 	if err != nil {
 		glog.Errorf("Failed to update policy %s: %v", policyName, err)
 		writeJSONError(w, http.StatusInternalServerError, "Failed to update policy: "+err.Error())
@@ -207,7 +207,7 @@ func (h *PolicyHandlers) DeletePolicy(w http.ResponseWriter, r *http.Request) {
 // ValidatePolicy validates a policy document without saving it
 func (h *PolicyHandlers) ValidatePolicy(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Document policy_engine.PolicyDocument `json:"document"`
+		Document policy_engine.SubmittedPolicy `json:"document"`
 	}
 
 	if err := decodeJSONBody(newJSONMaxReader(w, r), &req); err != nil {

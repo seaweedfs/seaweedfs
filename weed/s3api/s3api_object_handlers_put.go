@@ -676,6 +676,11 @@ func (s3a *S3ApiServer) putDirectoryMarker(r *http.Request, bucket, object strin
 	if scCode != s3err.ErrNone {
 		return "", scCode, SSEResponseMetadata{}
 	}
+	versioned, err := s3a.isVersioningConfigured(bucket)
+	if err != nil {
+		glog.Errorf("PutObjectHandler: read versioning of bucket %s: %v", bucket, err)
+		return "", s3err.ErrInternalError, SSEResponseMetadata{}
+	}
 	// The marker replaces the entry at the path, which is checked under the
 	// same lock the marker delete takes.
 	markerCode := s3a.withObjectWriteLock(bucket, object, func() s3err.ErrorCode {
@@ -702,6 +707,9 @@ func (s3a *S3ApiServer) putDirectoryMarker(r *http.Request, bucket, object strin
 					entry.Extended = make(map[string][]byte)
 				}
 				entry.Extended[s3_constants.ExtETagKey] = []byte(dirEtag)
+				if versioned {
+					entry.Extended[s3_constants.ExtVersionIdKey] = []byte("null")
+				}
 				if checksumValue != "" {
 					entry.Extended[s3_constants.ExtChecksumAlgorithm] = []byte(checksumHeaderName)
 					entry.Extended[s3_constants.ExtChecksumValue] = []byte(checksumValue)
@@ -730,6 +738,12 @@ func (s3a *S3ApiServer) putDirectoryMarker(r *http.Request, bucket, object strin
 				sent = append(sent, entry)
 			}); err != nil {
 			return s3a.directoryMarkerWriteError(r, err, bucket, object, fullDirPath, entryName, objectLockEnabled, sent)
+		}
+		if versioned {
+			if err := s3a.makeDirectoryMarkerCurrent(bucket, object); err != nil {
+				glog.Errorf("PutObjectHandler: marker %s/%s is stored, but an older version still counts as the latest: %v", bucket, object, err)
+				return s3err.ErrInternalError
+			}
 		}
 		return s3err.ErrNone
 	})
@@ -1861,6 +1875,11 @@ var checksumAlgorithmMapping = map[string]struct {
 	"CRC64NVME": {ChecksumAlgorithmCRC64NVMe, s3_constants.AmzChecksumCRC64NVME},
 	"SHA1":      {ChecksumAlgorithmSHA1, s3_constants.AmzChecksumSHA1},
 	"SHA256":    {ChecksumAlgorithmSHA256, s3_constants.AmzChecksumSHA256},
+	"SHA512":    {ChecksumAlgorithmSHA512, s3_constants.AmzChecksumSHA512},
+	"MD5":       {ChecksumAlgorithmMD5, s3_constants.AmzChecksumMD5},
+	"XXHASH64":  {ChecksumAlgorithmXXHASH64, s3_constants.AmzChecksumXXHASH64},
+	"XXHASH3":   {ChecksumAlgorithmXXHASH3, s3_constants.AmzChecksumXXHASH3},
+	"XXHASH128": {ChecksumAlgorithmXXHASH128, s3_constants.AmzChecksumXXHASH128},
 }
 
 // trailerToChecksumAlgorithm maps trailer header names to their algorithm and canonical header name.
@@ -1873,6 +1892,11 @@ var trailerToChecksumAlgorithm = map[string]struct {
 	"x-amz-checksum-crc64nvme": {ChecksumAlgorithmCRC64NVMe, s3_constants.AmzChecksumCRC64NVME},
 	"x-amz-checksum-sha1":      {ChecksumAlgorithmSHA1, s3_constants.AmzChecksumSHA1},
 	"x-amz-checksum-sha256":    {ChecksumAlgorithmSHA256, s3_constants.AmzChecksumSHA256},
+	"x-amz-checksum-sha512":    {ChecksumAlgorithmSHA512, s3_constants.AmzChecksumSHA512},
+	"x-amz-checksum-md5":       {ChecksumAlgorithmMD5, s3_constants.AmzChecksumMD5},
+	"x-amz-checksum-xxhash64":  {ChecksumAlgorithmXXHASH64, s3_constants.AmzChecksumXXHASH64},
+	"x-amz-checksum-xxhash3":   {ChecksumAlgorithmXXHASH3, s3_constants.AmzChecksumXXHASH3},
+	"x-amz-checksum-xxhash128": {ChecksumAlgorithmXXHASH128, s3_constants.AmzChecksumXXHASH128},
 }
 
 // checksumHeaders is the ordered list of individual checksum headers to check.
@@ -1887,6 +1911,11 @@ var checksumHeaders = []struct {
 	{s3_constants.AmzChecksumCRC64NVME, ChecksumAlgorithmCRC64NVMe, s3_constants.AmzChecksumCRC64NVME},
 	{s3_constants.AmzChecksumSHA1, ChecksumAlgorithmSHA1, s3_constants.AmzChecksumSHA1},
 	{s3_constants.AmzChecksumSHA256, ChecksumAlgorithmSHA256, s3_constants.AmzChecksumSHA256},
+	{s3_constants.AmzChecksumSHA512, ChecksumAlgorithmSHA512, s3_constants.AmzChecksumSHA512},
+	{s3_constants.AmzChecksumMD5, ChecksumAlgorithmMD5, s3_constants.AmzChecksumMD5},
+	{s3_constants.AmzChecksumXXHASH64, ChecksumAlgorithmXXHASH64, s3_constants.AmzChecksumXXHASH64},
+	{s3_constants.AmzChecksumXXHASH3, ChecksumAlgorithmXXHASH3, s3_constants.AmzChecksumXXHASH3},
+	{s3_constants.AmzChecksumXXHASH128, ChecksumAlgorithmXXHASH128, s3_constants.AmzChecksumXXHASH128},
 }
 
 // ChecksumResult carries the flexible-checksum members S3 returns inside an XML
@@ -1897,6 +1926,11 @@ type ChecksumResult struct {
 	ChecksumCRC64NVME string `xml:"ChecksumCRC64NVME,omitempty"`
 	ChecksumSHA1      string `xml:"ChecksumSHA1,omitempty"`
 	ChecksumSHA256    string `xml:"ChecksumSHA256,omitempty"`
+	ChecksumSHA512    string `xml:"ChecksumSHA512,omitempty"`
+	ChecksumMD5       string `xml:"ChecksumMD5,omitempty"`
+	ChecksumXXHASH64  string `xml:"ChecksumXXHASH64,omitempty"`
+	ChecksumXXHASH3   string `xml:"ChecksumXXHASH3,omitempty"`
+	ChecksumXXHASH128 string `xml:"ChecksumXXHASH128,omitempty"`
 }
 
 func (c *ChecksumResult) SetChecksum(headerName, value string) {
@@ -1911,6 +1945,16 @@ func (c *ChecksumResult) SetChecksum(headerName, value string) {
 		c.ChecksumSHA1 = value
 	case s3_constants.AmzChecksumSHA256:
 		c.ChecksumSHA256 = value
+	case s3_constants.AmzChecksumSHA512:
+		c.ChecksumSHA512 = value
+	case s3_constants.AmzChecksumMD5:
+		c.ChecksumMD5 = value
+	case s3_constants.AmzChecksumXXHASH64:
+		c.ChecksumXXHASH64 = value
+	case s3_constants.AmzChecksumXXHASH3:
+		c.ChecksumXXHASH3 = value
+	case s3_constants.AmzChecksumXXHASH128:
+		c.ChecksumXXHASH128 = value
 	}
 }
 
@@ -1926,6 +1970,16 @@ func (c *ChecksumResult) GetChecksum(headerName string) string {
 		return c.ChecksumSHA1
 	case s3_constants.AmzChecksumSHA256:
 		return c.ChecksumSHA256
+	case s3_constants.AmzChecksumSHA512:
+		return c.ChecksumSHA512
+	case s3_constants.AmzChecksumMD5:
+		return c.ChecksumMD5
+	case s3_constants.AmzChecksumXXHASH64:
+		return c.ChecksumXXHASH64
+	case s3_constants.AmzChecksumXXHASH3:
+		return c.ChecksumXXHASH3
+	case s3_constants.AmzChecksumXXHASH128:
+		return c.ChecksumXXHASH128
 	}
 	return ""
 }
@@ -2008,10 +2062,10 @@ func detectRequestedChecksumAlgorithm(r *http.Request) (ChecksumAlgorithm, strin
 
 // detectRequestedChecksumAlgorithmQ is the pre-parsed-query variant of
 // detectRequestedChecksumAlgorithm. Pass nil for `query` when the caller has
-// no parsed query to reuse. SHA-1 is refused under fips140=only.
+// no parsed query to reuse. SHA-1 and MD5 are refused under fips140=only.
 func detectRequestedChecksumAlgorithmQ(r *http.Request, query url.Values) (ChecksumAlgorithm, string, s3err.ErrorCode) {
 	alg, name, code := detectAnyChecksumAlgorithm(r, query)
-	if alg == ChecksumAlgorithmSHA1 && fips140Enforced() {
+	if alg.refusedByFips140() {
 		return ChecksumAlgorithmNone, "", s3err.ErrNotImplemented
 	}
 	return alg, name, code
@@ -2577,6 +2631,9 @@ func (s3a *S3ApiServer) updateIsLatestFlagsForSuspendedVersioning(bucket, object
 
 	// Check if .versions directory exists
 	_, err := s3a.getEntry(bucketDir, versionsObjectPath)
+	if err != nil && !isFilerNotFound(err) {
+		return fmt.Errorf("look up versions directory: %w", err)
+	}
 	if err != nil {
 		// No .versions directory exists, nothing to update
 		glog.V(2).Infof("updateIsLatestFlagsForSuspendedVersioning: no .versions directory for %s/%s", bucket, object)
@@ -2614,6 +2671,9 @@ func (s3a *S3ApiServer) updateIsLatestFlagsForSuspendedVersioning(bucket, object
 
 	// Clear the latest version metadata from .versions directory since "null" is now latest
 	versionsEntry, err := s3a.getEntry(bucketDir, versionsObjectPath)
+	if err != nil && !isFilerNotFound(err) {
+		return fmt.Errorf("look up latest version: %w", err)
+	}
 	if err == nil && versionsEntry.Extended != nil {
 		// Capture previously-latest filename before clearing the pointer.
 		prevLatestFileName := string(versionsEntry.Extended[s3_constants.ExtLatestVersionFileNameKey])

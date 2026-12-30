@@ -20,8 +20,8 @@ func waitHosts(t *testing.T, got func() int, want int) {
 	}
 }
 
-// ConnectedHosts counts the hosts connected now: one per live admin queue,
-// down again when a host's admin connection closes.
+// ConnectedHosts counts the host connected now. A second login of the same host
+// replaces the first; the count is down again when its connections are closed.
 func TestTargetConnectedHostsFollowsAdminQueues(t *testing.T) {
 	rec := testback.NewRecordingBackend(frontend.Identity{VolumeID: "v1", ReplicaID: "r1", Epoch: 1, EndpointVersion: 1})
 	tg := nvme.NewTarget(nvme.TargetConfig{
@@ -39,9 +39,12 @@ func TestTargetConnectedHostsFollowsAdminQueues(t *testing.T) {
 	first := dialAndConnect(t, addr)
 	waitHosts(t, tg.ConnectedHosts, 1)
 	second := dialAndConnect(t, addr)
-	waitHosts(t, tg.ConnectedHosts, 2)
-	second.close()
+	closedByPeer(t, first.admin, "the admin connection of the replaced login")
+	closedByPeer(t, first.io, "the I/O connection of the replaced login")
 	waitHosts(t, tg.ConnectedHosts, 1)
 	first.close()
+	ioRoundTrip(t, second, 1, 0x11, "the second login")
+	waitHosts(t, tg.ConnectedHosts, 1)
+	second.close()
 	waitHosts(t, tg.ConnectedHosts, 0)
 }

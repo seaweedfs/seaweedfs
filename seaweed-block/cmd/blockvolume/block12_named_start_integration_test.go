@@ -465,10 +465,11 @@ func TestBlock12NamedStart_ServesWithNoMaster(t *testing.T) {
 
 // startIncarnation reads the incarnation a named process's start line prints
 // ("durable recovered: named volume <n> opened at its record's version;
-// incarnation <id>,<epoch>"), waiting for the line.
+// incarnation <id>,<epoch>", and after a restore the same at the end of its
+// longer line), waiting for the line.
 func startIncarnation(t *testing.T, d *daemon) string {
 	t.Helper()
-	re := regexp.MustCompile(`durable recovered: named volume \S+ opened at its record's version; incarnation ([0-9a-f]+,[0-9]+)`)
+	re := regexp.MustCompile(`durable recovered: named volume \S+ opened .*; incarnation ([0-9a-f]+,[0-9]+)`)
 	var got string
 	poll(t, 30*time.Second, "the named start line printed no incarnation", func() bool {
 		b, _ := os.ReadFile(d.log)

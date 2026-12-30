@@ -31,7 +31,8 @@ import (
 // the SAME NAME (the named create checks only names/<name>). No command
 // tries one namespace and falls back to the other: a LEGACY verb never lists
 // or reads names/, a NAMED verb (named-create, named-delete, named-publish,
-// named-start-from, named-images, detach --named-volume) never asks the master.
+// named-start-from, named-images, named-list, detach --named-volume) never
+// asks the master.
 //
 // ONE SWEEP: with the name "n" present in BOTH namespaces (a fresh store per
 // row), EVERY legacy verb that takes a name leaves the named volume's record
@@ -46,6 +47,14 @@ import (
 // a store writer: TestRecordWriterCensus (core/frontend/chunkstore) fails any
 // store-writer call outside the store package.
 func TestBlock12NamespaceSweepEachNamesakeUntouched(t *testing.T) {
+	planVolumes := filepath.Join(t.TempDir(), "volumes.json") // for recover-plan
+	if err := os.WriteFile(planVolumes, []byte(`[{"id":"00000000000000000000000000000001","args":["--nvme-subsysnqn","nqn.2024-01.io.test:a"]}]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	planTarget := filepath.Join(t.TempDir(), "target.json")
+	if err := os.WriteFile(planTarget, []byte(listOf()), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	type row struct {
 		verb   string
 		named  bool
@@ -68,6 +77,8 @@ func TestBlock12NamespaceSweepEachNamesakeUntouched(t *testing.T) {
 		status("cut", "--timeout", "2s"),
 		status("snapshot", "--name", "s1", "--request-id", "r1", "--timeout", "2s"),
 		status("detach", "--timeout", "2s"),
+		status("attach", "--at", "i,1", "--expect", "none", "--host", "h", "--timeout", "2s"),
+		status("attach-show", "--timeout", "2s"),
 		legacy("snapshots"),
 		legacy("snapshot-delete", "--name", "daily", "--request-id", "r2"),
 		legacy("show"),
@@ -102,6 +113,13 @@ func TestBlock12NamespaceSweepEachNamesakeUntouched(t *testing.T) {
 		}},
 		{verb: "named-images", named: true, args: func(f sweepFixture) []string { // A read of the records under names/; it takes no name
 			return []string{"named-images", "--chunk-filer", "filer:18888", "--master", f.master}
+		}},
+		{verb: "named-list", named: true, args: func(f sweepFixture) []string { // As named-images: a read of the records, no name
+			return []string{"named-list", "--chunk-filer", "filer:18888", "--master", f.master}
+		}},
+		{verb: "recover-plan", named: true, args: func(f sweepFixture) []string { // As named-list: a read of the records, by their holder
+			return []string{"recover-plan", "--chunk-filer", "filer:18888", "--holder", "d1:0123456789abcdef", "--to-disk", targetDisk,
+				"--target-list", planTarget, "--volumes", planVolumes, "--out", planVolumes + ".plan"}
 		}},
 		{verb: "named-start-from", named: true, args: func(f sweepFixture) []string { // N is not an image: refused, and by the named record
 			return []string{"named-start-from", "--chunk-filer", "filer:18888", "--master", f.master, "--name", "fresh", "--image", "n"}
@@ -379,7 +397,8 @@ func dispatchVerbs(t *testing.T) []string {
 			}
 		}
 	}
-	want := map[string]bool{"chunk_b.go": true, "chunk_named_detach.go": true, "chunk_verify.go": true, "shell_check.go": true}
+	// host.go is no verb: it reads one record by name (TestTheHostReadsTheRecordAndWritesNothing).
+	want := map[string]bool{"host.go": true, "chunk_b.go": true, "chunk_named_detach.go": true, "chunk_verify.go": true, "shell_check.go": true}
 	for p := range dialers {
 		if !want[p] {
 			t.Errorf("%s dials the store: a way into the store with no row in the namespace sweep", p)

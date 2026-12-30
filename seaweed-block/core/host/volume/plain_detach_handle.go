@@ -75,7 +75,7 @@ func (c *chunkControl) startPlainDetach(volume string, window time.Duration, dea
 	}
 	var blocker *manualCutHandle
 	for _, h := range c.cuts {
-		if h.kind == "" && h.ended.IsZero() {
+		if h.kind != handleKindDetach && h.ended.IsZero() {
 			blocker = h
 		}
 	}
@@ -84,6 +84,7 @@ func (c *chunkControl) startPlainDetach(volume string, window time.Duration, dea
 	}
 	h := &manualCutHandle{id: rand.Text(), volume: volume, kind: handleKindDetach, done: make(chan struct{}), retention: window + manualCutObservationSlack}
 	c.cuts[h.id] = h
+	c.refuseSyncsLocked()
 	c.opAdmissions++
 	root := c.opCtx
 	c.opMu.Unlock()

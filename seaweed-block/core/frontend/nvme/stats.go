@@ -19,6 +19,9 @@ type Stats struct {
 	AdminConnects    uint64 `json:"admin_connects"`    // admin-queue Connect commands
 	IOConnects       uint64 `json:"io_connects"`       // I/O-queue Connect commands
 
+	LoginsFailed       uint64 `json:"logins_failed"`        // connections that ended before their login was through
+	LoginsWithoutPlace uint64 `json:"logins_without_place"` // connections closed at once: too many were not logged in
+
 	ReadCommands  uint64 `json:"read_commands"`  // Read commands received
 	WriteCommands uint64 `json:"write_commands"` // Write commands received
 	FlushCommands uint64 `json:"flush_commands"` // Flush commands received
@@ -54,6 +57,9 @@ type targetStats struct {
 	adminConnects    atomic.Uint64
 	ioConnects       atomic.Uint64
 
+	loginsFailed       atomic.Uint64
+	loginsWithoutPlace atomic.Uint64
+
 	readCommands  atomic.Uint64
 	writeCommands atomic.Uint64
 	flushCommands atomic.Uint64
@@ -88,6 +94,8 @@ func (s *targetStats) snapshot() Stats {
 	}
 	return Stats{
 		SessionsAccepted:              s.sessionsAccepted.Load(),
+		LoginsFailed:                  s.loginsFailed.Load(),
+		LoginsWithoutPlace:            s.loginsWithoutPlace.Load(),
 		AdminConnects:                 s.adminConnects.Load(),
 		IOConnects:                    s.ioConnects.Load(),
 		ReadCommands:                  s.readCommands.Load(),

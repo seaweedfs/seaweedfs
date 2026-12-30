@@ -44,7 +44,7 @@ type levelLayer struct {
 	staged             uint64
 	running            bool
 	cuts               int
-	duringCut          uint64                               // blocks written while each cut runs
+	duringCut          uint64                               // blocks written while the first cut runs
 	fail               func(n int) (staged bool, err error) // nil: every cut completes
 	budget             storage.Budget
 }
@@ -99,7 +99,9 @@ func (l *levelLayer) Cut(ctx context.Context) (storage.ChunkCutResult, error) {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.head += l.duringCut
+	if n == 1 {
+		l.head += l.duringCut
+	}
 	l.running = false
 	if l.fail != nil {
 		if staged, err := l.fail(n); err != nil {
@@ -174,10 +176,7 @@ func TestCutLevel_AWriterThatStopsDuringACut(t *testing.T) {
 				stop := runLevelLoop(t, &DurableProvider{cfg: levelCfg(8)}, l)
 				defer stop()
 				l.write(8) // the writer writes x, then writes `during` more inside the first cut and stops
-				until(t, "the first cut", func() bool { return l.cutCount() >= 1 })
-				l.mu.Lock()
-				l.duringCut = 0
-				l.mu.Unlock()
+				until(t, "the end of the first cut", func() bool { return l.cutCount() >= 1 && !l.CutRunning() })
 				if tc.cuts == 2 {
 					until(t, "the next cut at the first one's end", func() bool { return l.cutCount() == 2 && l.RemoteLSN() == 16 })
 					return

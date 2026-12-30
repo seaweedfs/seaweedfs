@@ -862,6 +862,13 @@ filer:
   sidecars: []
   initContainers: ""
 
+  # Both settings accept templated YAML strings or lists, for example:
+  # extraVolumes:
+  #   - name: scratch
+  #     emptyDir: {}
+  # extraVolumeMounts:
+  #   - name: scratch
+  #     mountPath: /scratch
   extraVolumes: ""
   extraVolumeMounts: ""
 

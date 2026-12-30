@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/geometry"
@@ -104,7 +105,7 @@ type WALStore struct {
 	// drainHeld (HoldExtentDrainUntilChunkLayer): the flusher drains no
 	// dirty block to the extent until a chunk layer is attached.
 	drainHeld atomic.Bool
-	extentMu  [64]sync.RWMutex
+	extentMu  [zeroRunBlocks]sync.RWMutex
 	closed    bool
 	nextLSN   uint64 // next LSN to assign to a write
 	syncedLSN uint64 // highest LSN durably present in extent OR WAL after fsync
@@ -162,9 +163,27 @@ type WALStore struct {
 	// syncExtentFile is the flusher's fsync after extent writes (the same
 	// file as the WAL); a seam for fault injection.
 	syncExtentFile func() error
+	// zeroHoles: the flusher lands all-zero blocks as holes
+	// (WALStoreOptions.SpaceBack). Never changes in this open.
+	// Under mu; a cycle reads it with its snapshot.
+	zeroHoles bool
+	// testBeforeHole, test-only, runs before each hole, with the extent locks
+	// of its blocks held; an error stands for a hole that fails.
+	testBeforeHole func(first, blocks uint64) error
 	// ioFault latches the first fsync failure of the file (ErrFsyncFailed)
 	// or the first failed WAL append (ErrAppendFailed).
 	ioFault atomic.Pointer[RecoveryFailure]
+	// onFault is told of the first such fault before anybody else learns of it:
+	// until it returns no caller has the error and the store does not say that
+	// it stopped. A second fault waits for the same call (WALStoreOptions.OnFault).
+	onFault   func(error)
+	faultOnce sync.Once
+	// recordSyncStops: a failed sync of another local file of the copy is such a
+	// fault too (WALStoreOptions.RecordSyncStops).
+	recordSyncStops bool
+	// writeFailed: a write of the file failed, also one that is tried again
+	// and so latches nothing (noteWriteFailure). Never cleared.
+	writeFailed atomic.Bool
 	// fileSyncMu serializes every fsync of the store's file (WAL, extent,
 	// superblock) with the latching of its failure, and each superblock
 	// publication holds it across its pwrite and fsync: a publication that
@@ -178,11 +197,12 @@ type WALStore struct {
 	// testBeforeFileSync, when set, runs in syncFile just before fileSyncMu
 	// is taken. Tests only.
 	testBeforeFileSync   func()
-	testBeforeSyncCache  func()       // before a store Sync's file sync (syncWithPhases); tests only
-	testSyncCacheFault   func() error // after it: a non-nil error fails that Sync (nothing latched); tests only
-	testBeforeFenceWrite func() error // before each fence slice's zero writes (an error fails the write); tests only
-	testBeforeFenceFsync func() error // before each fence slice's fsync (an error fails the fsync); tests only
-	testAfterFenceFsync  func()       // after each fence slice's fsync returns; tests only
+	testBeforeSyncCache  func()                                    // before a store Sync's file sync (syncWithPhases); tests only
+	testSyncCacheFault   func() error                              // after it: a non-nil error fails that Sync (nothing latched); tests only
+	testExtentWrite      func(data []byte, off int64) (int, error) // instead of an extent write; tests only
+	testBeforeFenceWrite func() error                              // before each fence slice's zero writes (an error fails the write); tests only
+	testBeforeFenceFsync func() error                              // before each fence slice's fsync (an error fails the fsync); tests only
+	testAfterFenceFsync  func()                                    // after each fence slice's fsync returns; tests only
 
 	// A cut's hold on new flusher extent writes (holdExtentWrites): extentGate
 	// serializes the hold with extent-write admission, extentHeld says it is
@@ -245,8 +265,16 @@ func OpenWALStoreWithOptions(path string, opts WALStoreOptions) (*WALStore, erro
 }
 
 // openInitializedV3 binds native state before starting background workers.
-func openInitializedV3(path string, f *os.File, sb *superblock, metadata BlockMetadata, init func(*WALStore) error) (*WALStore, error) {
-	dataSync, syncStatus, err := bindDataFileSync(f)
+func openInitializedV3(path string, f *os.File, sb *superblock, metadata BlockMetadata, spaceBack bool, init func(*WALStore) error) (*WALStore, error) {
+	holes := false
+	if spaceBack {
+		mode, err := configuredAllocationMode()
+		if err != nil {
+			return nil, err
+		}
+		holes = mode != "prezero"
+	}
+	dataSync, syncStatus, err := bindDataFileSync(f, holes)
 	if err != nil {
 		return nil, err
 	}
@@ -255,6 +283,7 @@ func openInitializedV3(path string, f *os.File, sb *superblock, metadata BlockMe
 	s := &WALStore{
 		metadata:       metadata,
 		dataSyncStatus: syncStatus,
+		zeroHoles:      holes,
 		path:           path,
 		fd:             f,
 		sb:             sb,
@@ -370,7 +399,12 @@ func (s *WALStore) writeExtentUnlocked(lba uint32, data []byte) error {
 		return fmt.Errorf("%w: extent write of LBA %d", ErrDrainHeldForChunkLayer, lba)
 	}
 	off := int64(s.extentBase + uint64(lba)*uint64(s.sb.BlockSize))
-	if _, err := s.fd.WriteAt(data, off); err != nil {
+	write := s.fd.WriteAt
+	if s.testExtentWrite != nil {
+		write = s.testExtentWrite
+	}
+	if n, err := write(data, off); err != nil {
+		s.noteWriteFailure(n, err)
 		return fmt.Errorf("storage: write extent LBA %d: %w", lba, err)
 	}
 	if s.metadata != nil {
@@ -831,6 +865,37 @@ func (s *WALStore) DisableAutoFlushForRecoveryTest() {
 	if s.flusher != nil {
 		s.flusher.Stop()
 	}
+}
+
+// FailWALWritesForTest makes every later write of the log fail with err.
+func (s *WALStore) FailWALWritesForTest(err error) {
+	s.v3.w.mu.Lock()
+	defer s.v3.w.mu.Unlock()
+	s.v3.w.writeAt = func([]byte, int64) (int, error) { return 0, err }
+}
+
+// FailMapWritesForTest makes every later write of the map's file fail with err.
+func (s *WALStore) FailMapWritesForTest(err error) {
+	s.v3.ownedMap.mu.Lock()
+	defer s.v3.ownedMap.mu.Unlock()
+	s.v3.ownedMap.writeAt = func([]byte, int64) (int, error) { return 0, err }
+}
+
+// HoldWALWritesForTest calls hold before every later write of the log.
+func (s *WALStore) HoldWALWritesForTest(hold func()) {
+	s.v3.w.mu.Lock()
+	defer s.v3.w.mu.Unlock()
+	write := s.v3.w.writeAt
+	s.v3.w.writeAt = func(b []byte, at int64) (int, error) { hold(); return write(b, at) }
+}
+
+// WrapSyncForTest puts f around every later sync that acknowledges writes: the
+// one of a descriptor publication, which in the default mode covers the log too.
+func (s *WALStore) WrapSyncForTest(f func(sync func() error) error) {
+	s.v3.pub.descMu.Lock()
+	defer s.v3.pub.descMu.Unlock()
+	sync := s.v3.pub.io.fsync
+	s.v3.pub.io.fsync = func() error { return f(sync) }
 }
 
 // HoldExtentDrainUntilChunkLayer is called by the owner of a store opened
@@ -1386,6 +1451,9 @@ func (s *WALStore) Close() (err error) {
 		s.committer.Stop()
 		phases.CommitterStopNs = time.Since(start).Nanoseconds()
 	}
+	if IsNoSpace(flushErr) { // it may have given up before its sync; a fault that nobody saw yet shows here
+		_ = s.syncFile(nil, func() error { return s.syncExtentFile() })
+	}
 	var closeErrors []error
 	if flushErr != nil {
 		closeErrors = append(closeErrors, fmt.Errorf("storage: final flush: %w", flushErr))
@@ -1523,10 +1591,34 @@ func (s *WALStore) noteFsyncFailure(err error) error {
 	if err == nil {
 		return nil
 	}
-	s.ioFault.CompareAndSwap(nil, NewSubstrateIOFailure(
+	s.latchFault(err, NewSubstrateIOFailure(
 		fmt.Errorf("%w: %w", ErrFsyncFailed, err),
 		"fsync failed; the open store refuses further Syncs, writes and checkpoints",
 	))
+	return err
+}
+
+// latchFault stops the store, after its owner was told. The mark of the failed
+// write comes first: a close beside it must not take the guard away meanwhile.
+func (s *WALStore) latchFault(err error, f *RecoveryFailure) {
+	s.faultOnce.Do(func() {
+		s.writeFailed.Store(true)
+		if s.onFault != nil {
+			s.onFault(err)
+		}
+		s.ioFault.Store(f)
+	})
+}
+
+// errLocalSync is a failed sync of a local file beside the store's own.
+var errLocalSync = errors.New("storage: sync of a local file failed")
+
+// noteLocalSync latches such a failure if this store is to stop for it, and
+// returns err unchanged. A write that failed is tried again and is none.
+func (s *WALStore) noteLocalSync(err error) error {
+	if s.recordSyncStops && errors.Is(err, errLocalSync) {
+		_ = s.noteFsyncFailure(err)
+	}
 	return err
 }
 
@@ -1547,11 +1639,30 @@ func (s *WALStore) syncFile(write, sync func() error) error {
 	}
 	if write != nil {
 		if err := write(); err != nil {
+			s.writeFailed.Store(true) // how much of it was taken is not known here
 			return err
 		}
 	}
 	return s.noteFsyncFailure(sync())
 }
+
+// noteWriteFailure marks the open store after a write that took n bytes and
+// failed. Only a write that was refused whole for want of room is no mark: it
+// changed nothing and is tried again when there is room. A sync that fails is
+// one, whatever its error (noteFsyncFailure).
+func (s *WALStore) noteWriteFailure(n int, err error) {
+	if n > 0 || !errors.Is(err, syscall.ENOSPC) && !errors.Is(err, syscall.EDQUOT) {
+		s.writeFailed.Store(true)
+	}
+}
+
+// WriteFailed reports whether a write or sync of the store's file has failed
+// since it was opened, whatever came after it.
+func (s *WALStore) WriteFailed() bool { return s.writeFailed.Load() || s.stickyIOFault() != nil }
+
+// Stopped is the I/O fault after which the open store takes no write and no
+// sync any more, nil while there is none. It is never cleared.
+func (s *WALStore) Stopped() error { return s.stickyIOFault() }
 
 // stickyIOFault reports the latched I/O fault (fsync or append), if any.
 func (s *WALStore) stickyIOFault() error {

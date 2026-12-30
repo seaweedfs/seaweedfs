@@ -54,6 +54,8 @@ const (
 	fcPropertySet uint8 = 0x00
 	fcConnect     uint8 = 0x01
 	fcPropertyGet uint8 = 0x04
+	fcAuthSend    uint8 = 0x05
+	fcAuthReceive uint8 = 0x06
 	fcDisconnect  uint8 = 0x08
 )
 
@@ -63,6 +65,8 @@ const (
 	cnsIdentifyController uint8 = 0x01
 	cnsActiveNSList       uint8 = 0x02
 	cnsNSDescriptorList   uint8 = 0x03
+	// The limits of the command set in CDW11, here only those of a discard.
+	cnsCommandSetController uint8 = 0x06
 )
 
 // Misc constants used by Identify builders. Only the versions

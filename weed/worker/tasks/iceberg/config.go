@@ -153,6 +153,9 @@ type Config struct {
 	// SpatialOpenPartitionGrace has passed (spatial_open.go).
 	SpatialHoldOpenPartitions bool
 	SpatialOpenPartitionGrace time.Duration
+	// CompactFullBins (off by default) also merges a bin that is full with fewer than MinInputFiles files
+	// (compactionBin.full).
+	CompactFullBins bool
 	// registration is the CreatedAt of the table record the job planned for
 	registration *time.Time
 }
@@ -187,6 +190,7 @@ func ParseConfig(values map[string]*plugin_pb.ConfigValue) Config {
 		SpatialHoldOpenPartitions:   readBoolConfig(values, "spatial_hold_open_partitions", true),
 		SpatialOpenPartitionGrace: time.Duration(readInt64Config(values, "spatial_open_partition_grace_minutes",
 			defaultSpatialOpenPartitionGraceMinutes)) * time.Minute,
+		CompactFullBins: readBoolConfig(values, "compact_full_bins", false),
 	}
 	if cfg.SpatialOpenPartitionGrace < 0 {
 		cfg.SpatialOpenPartitionGrace = 0

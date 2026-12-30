@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -381,6 +382,136 @@ func TestChunkReadHedgesOnlyWithinBudget(t *testing.T) {
 	}
 }
 
+// TestChunkReadLooksForTheBudgetAgain: many reads from a server that hangs use
+// the budget up, or the memory for their buffers. They move on once other reads
+// have filled it again.
+func TestChunkReadLooksForTheBudgetAgain(t *testing.T) {
+	forgetUnreachable(t)
+	shortHedgeDelay(t, 50*time.Millisecond)
+	payload := testPayload(64 * 1024)
+	for _, lacking := range []string{"token", "memory"} {
+		for _, sent := range []int{0, len(payload) / 2} {
+			var hanging *chunkServer
+			hanging = newChunkServer(t, stallsAfter(&hanging, payload, sent, false))
+			live := newChunkServer(t, answers(payload, false))
+			budget := &fakeScratchBudget{}
+			budget.room.Store(lacking != "memory")
+			chunkReadHedges.tokens.Store(5 * hedgeTokenScale)
+			if lacking == "token" {
+				chunkReadHedges.tokens.Store(0)
+			}
+			ctx, cancel := context.WithTimeout(WithScratchBudget(context.Background(), budget), 10*time.Second)
+			defer cancel()
+			defer time.AfterFunc(5*chunkReadAnswerDelay, func() {
+				budget.room.Store(true)
+				chunkReadHedges.tokens.Store(5 * hedgeTokenScale)
+			}).Stop()
+
+			got, took, err := fetch(ctx, readPath{name: "direct", body: payload, isFullChunk: true}, len(payload), []string{hanging.url(), live.url()}, nil)
+			if err != nil || !bytes.Equal(got, payload) {
+				t.Fatalf("no %s, server hangs after %d bytes: got %d bytes, %v; want the chunk from the second location", lacking, sent, len(got), err)
+			}
+			if took < 5*chunkReadAnswerDelay || live.requests.Load() != 1 {
+				t.Fatalf("no %s, server hangs after %d bytes: read took %v and asked the second location %d times", lacking, sent, took, live.requests.Load())
+			}
+		}
+	}
+}
+
+// TestChunkReadsAllLeaveAServerThatHangs: the hedge of one read shows that a
+// server does not answer. The other reads that wait for it move on as well then,
+// though there is no budget for them and no other read fills it.
+func TestChunkReadsAllLeaveAServerThatHangs(t *testing.T) {
+	forgetUnreachable(t)
+	shortHedgeDelay(t, 50*time.Millisecond)
+	payload := testPayload(64 * 1024)
+	const reads = 40
+	chunkReadHedges.tokens.Store(hedgeTokenScale)
+	var hanging *chunkServer
+	hanging = newChunkServer(t, func(n int32, w http.ResponseWriter, r *http.Request) { hanging.wait(r) })
+	live := newChunkServer(t, answers(payload, false))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	// all of them start before any finds out
+	urls := []string{hanging.url(), live.url()}
+	errs := make(chan error, reads)
+	for range reads {
+		go func() {
+			got, _, err := fetch(ctx, readPath{name: "direct", body: payload, isFullChunk: true}, len(payload), urls, nil)
+			if err == nil && !bytes.Equal(got, payload) {
+				err = fmt.Errorf("got %d bytes that are not the chunk", len(got))
+			}
+			errs <- err
+		}()
+	}
+	for range reads {
+		if err := <-errs; err != nil {
+			t.Fatalf("a read of %d: %v; want the chunk from the second location", reads, err)
+		}
+	}
+	if n := live.requests.Load(); n > reads {
+		t.Fatalf("second location asked %d times for %d reads", n, reads)
+	}
+}
+
+// TestChunkReadSkipsAnotherServerThatHangs: a read waits for the first of two
+// servers that hang when other reads find out about both. It moves on to the
+// third, though the second comes before it and there is no budget.
+func TestChunkReadSkipsAnotherServerThatHangs(t *testing.T) {
+	forgetUnreachable(t)
+	shortHedgeDelay(t, 50*time.Millisecond)
+	payload := testPayload(64 * 1024)
+	chunkReadHedges.tokens.Store(0)
+	var first, second *chunkServer
+	first = newChunkServer(t, func(n int32, w http.ResponseWriter, r *http.Request) { first.wait(r) })
+	second = newChunkServer(t, func(n int32, w http.ResponseWriter, r *http.Request) { second.wait(r) })
+	live := newChunkServer(t, answers(payload, false))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	defer time.AfterFunc(2*chunkReadAnswerDelay, func() {
+		recordUnreachable(hostOf(first.url()), errNoAnswer)
+		recordUnreachable(hostOf(second.url()), errNoAnswer)
+	}).Stop()
+
+	urls := []string{first.url(), second.url(), live.url()}
+	got, _, err := fetch(ctx, readPath{name: "direct", body: payload, isFullChunk: true}, len(payload), urls, nil)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("got %d bytes, %v; want the chunk from the third location", len(got), err)
+	}
+	if n := second.requests.Load(); n != 0 {
+		t.Fatalf("second location, known not to answer, asked %d times; want never", n)
+	}
+	assertOrder(t, urls, first.url(), second.url(), live.url())
+}
+
+// TestChunkReadStaysWhenNoServerAnswers: when the next location has not answered
+// lately either, there is nothing better about it, and only the budget lets a
+// read ask it.
+func TestChunkReadStaysWhenNoServerAnswers(t *testing.T) {
+	forgetUnreachable(t)
+	shortHedgeDelay(t, 50*time.Millisecond)
+	payload := testPayload(64 * 1024)
+	slow := newChunkServer(t, func(n int32, w http.ResponseWriter, r *http.Request) {
+		time.Sleep(5 * chunkReadAnswerDelay)
+		answers(payload, false)(n, w, r)
+	})
+	other := newChunkServer(t, answers(payload, false))
+	for _, known := range [][]*chunkServer{{}, {other}, {slow, other}} {
+		forgetUnreachable(t)
+		for _, s := range known {
+			recordUnreachable(hostOf(s.url()), errNoAnswer)
+		}
+		chunkReadHedges.tokens.Store(0)
+		got, _, err := fetch(context.Background(), readPath{name: "direct", body: payload, isFullChunk: true}, len(payload), []string{slow.url(), other.url()}, nil)
+		if err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("got %d bytes, %v; want the chunk", len(got), err)
+		}
+		if n := other.requests.Load(); n != 0 {
+			t.Fatalf("%d servers known not to answer: second location asked %d times without budget, want never", len(known), n)
+		}
+	}
+}
+
 // TestChunkReadCancelledDuringAHedge: when the caller gives up while both the
 // first request and its hedge are stalled, the read returns at once and no
 // request writes the buffer afterwards.
@@ -750,5 +881,25 @@ func TestChunkReadErrorThatAnsweredIsNotUnreachable(t *testing.T) {
 			t.Fatalf("%s: refresh called %d times; the first location answered", p.name, refreshed)
 		}
 		assertOrder(t, ReachableFirst(urls), urls...)
+	}
+}
+
+func BenchmarkReadGzippedChunk(b *testing.B) {
+	payload := testPayload(4 << 10)
+	var zipped bytes.Buffer
+	gz := gzip.NewWriter(&zipped)
+	gz.Write(payload)
+	gz.Close()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sendHeaders(w, zipped.Bytes(), true)
+		w.Write(zipped.Bytes())
+	}))
+	defer server.Close()
+	buffer := make([]byte, len(payload))
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := RetriedFetchChunkData(context.Background(), buffer, []string{server.URL + "/3,abc"}, nil, true, true, 0, "3,abc", nil); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

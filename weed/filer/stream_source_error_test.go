@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -50,24 +52,43 @@ func TestChunkStreamReaderSourceErrorOnLookup(t *testing.T) {
 	}
 }
 
-// The mount reads metadata log files through this reader. A lookup marked
-// unanswered has to reach the log replay intact, or the replay skips the file
-// as if its volume were gone.
-func TestChunkStreamReaderKeepsAnUnansweredLookup(t *testing.T) {
-	lookupErr := fmt.Errorf("volume 7 not found for fileId 7,01637037d6: provider lookup failed: %w: all filers down", pb.ErrLookupUnanswered)
-	lookup := func(ctx context.Context, fileId string) ([]string, error) {
-		return nil, lookupErr
-	}
-	refs := []*filer_pb.LogFileChunkRef{{
-		FilerId:  "f0",
-		FileTsNs: 1,
-		Chunks:   []*filer_pb.FileChunk{{FileId: "7,01637037d6", Size: 8}},
-	}}
-	_, err := pb.ReadLogFileRefs(context.Background(), refs, func(chunks []*filer_pb.FileChunk) (io.ReadCloser, error) {
-		return NewChunkStreamReaderFromLookup(context.Background(), lookup, chunks), nil
-	}, 0, 0, pb.PathFilter{PathPrefix: "/"}, func(*filer_pb.SubscribeMetadataResponse) error { return nil }, nil)
-	if !errors.Is(err, pb.ErrLookupUnanswered) {
-		t.Fatalf("the log replay did not keep the unanswered lookup, err=%v", err)
+// Metadata log files are read through this reader. A chunk it does not find has
+// to reach the log replay as a missing one, and one it could not read has not.
+func TestLogReplayKnowsAMissingChunk(t *testing.T) {
+	gone := createTestServer(map[string][]byte{})
+	defer gone.Close()
+	broken := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "disk failure", http.StatusInternalServerError)
+	}))
+	defer broken.Close()
+
+	for name, test := range map[string]struct {
+		url       string
+		lookupErr error
+		missing   bool
+	}{
+		"not on its volume":  {url: gone.URL, missing: true},
+		"volume not known":   {lookupErr: errors.New("volume 7 not found for fileId 7,01637037d6"), missing: true},
+		"lookup unanswered":  {lookupErr: fmt.Errorf("provider lookup failed: %w: all filers down", pb.ErrLookupUnanswered), missing: true},
+		"not read":           {url: broken.URL},
+		"lookup not allowed": {lookupErr: errors.New("wrong signature")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			lookup := func(ctx context.Context, fileId string) ([]string, error) {
+				return []string{test.url + "/" + fileId}, test.lookupErr
+			}
+			refs := []*filer_pb.LogFileChunkRef{{
+				FilerId:  "f0",
+				FileTsNs: 1,
+				Chunks:   []*filer_pb.FileChunk{{FileId: "7,01637037d6", Size: 8}},
+			}}
+			_, err := pb.ReadLogFileRefs(context.Background(), refs, func(chunks []*filer_pb.FileChunk) (io.ReadCloser, error) {
+				return NewChunkStreamReaderFromLookup(context.Background(), lookup, chunks), nil
+			}, 0, 0, pb.PathFilter{PathPrefix: "/"}, func(*filer_pb.SubscribeMetadataResponse) error { return nil }, nil)
+			if err == nil || errors.Is(err, pb.ErrLogFileMissing) != test.missing {
+				t.Fatalf("the log replay ended with %v, want a missing chunk: %v", err, test.missing)
+			}
+		})
 	}
 }
 

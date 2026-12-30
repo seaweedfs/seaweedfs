@@ -255,7 +255,7 @@ func TestDeleteObjectsChecksumInvalidHeaders(t *testing.T) {
 			name:     "unsupported_algorithm",
 			wantCode: "InvalidRequest",
 			prepare: func(req *http.Request, _ []byte) {
-				req.Header.Set(s3_constants.AmzSdkChecksumAlgorithm, "MD5")
+				req.Header.Set(s3_constants.AmzSdkChecksumAlgorithm, "CRC16")
 			},
 		},
 		{

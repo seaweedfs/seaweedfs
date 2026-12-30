@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -35,6 +38,132 @@ import (
 // demoted to a plain directory when children remain. Listings need no version lookup
 // to tell what a directory stands for, and a bucket made of directory markers costs
 // the same to list versioned as unversioned.
+//
+// The exception is a body past maxDirectoryMarkerContentSize, more than the entry
+// holds: a versioning-enabled bucket stores it as a version, in "<dir>/.versions".
+// The marker is then the null version of the key, and the pointer on that folder
+// tells which of them the key holds now, as it does for any other key.
+
+// directoryKeyHoldsVersion reports whether the key "<dir>/" holds the version that
+// versionsEntry, its "<dir>/.versions" folder, names as the latest, rather than
+// what the directory's own entry stores. A delete marker there is from an older
+// build and leaves the key to the directory.
+func directoryKeyHoldsVersion(directory, versionsEntry *filer_pb.Entry) bool {
+	if versionsEntry == nil || string(versionsEntry.Extended[s3_constants.ExtLatestVersionIsDeleteMarker]) == "true" {
+		return false
+	}
+	if !hasLatestVersionPointer(versionsEntry) {
+		// The pointer can be lost, or replicate after the versions. A marker wins
+		// then, as a null version does for any other key.
+		return !isDirectoryMarkerOnly(directory) && !nullVersionIsLatest(versionsEntry)
+	}
+	if !isDirectoryMarkerOnly(directory) || len(directory.Extended[s3_constants.ExtVersionIdKey]) > 0 {
+		// There is no marker, or its write cleared the pointer, which a later
+		// version has set again.
+		return true
+	}
+	// A marker without a version id is from an older build, which left the pointer
+	// as it was, or from before the bucket had versioning. Only the times tell the
+	// order then, in seconds: at a tie the key keeps the marker.
+	mtime, err := strconv.ParseInt(string(versionsEntry.Extended[s3_constants.ExtLatestVersionMtimeKey]), 10, 64)
+	return err != nil || directory.GetAttributes().GetMtime() < mtime
+}
+
+// directoryKeyVersions returns the "<dir>/.versions" folder of the key object,
+// nil in a bucket without versioning and for a key without one.
+func (s3a *S3ApiServer) directoryKeyVersions(bucket, object string) (*filer_pb.Entry, error) {
+	if versioned, err := s3a.isVersioningConfigured(bucket); err != nil || !versioned {
+		return nil, err
+	}
+	object = s3_constants.NormalizeObjectKey(object)
+	versionsEntry, err := s3a.getObjectScopedEntryRoutedByKey(bucket, object, s3a.bucketDir(bucket), object+s3_constants.VersionsFolder)
+	if err != nil && isObjectEntryMiss(err) {
+		return nil, nil
+	}
+	return versionsEntry, err
+}
+
+// directoryKeyReadsVersion reports whether a read of the key object, whose directory
+// has the entry directory, is one of a version: the one versionId names, or the one
+// the key holds now. The null version is the directory's own entry.
+func (s3a *S3ApiServer) directoryKeyReadsVersion(bucket, object, versionId string, directory *filer_pb.Entry) (bool, error) {
+	switch versionId {
+	case "null":
+		return false, nil
+	case "":
+		versionsEntry, err := s3a.directoryKeyVersions(bucket, object)
+		if err != nil || !directoryKeyHoldsVersion(directory, versionsEntry) {
+			return false, err
+		}
+		if hasLatestVersionPointer(versionsEntry) {
+			return true, nil
+		}
+		// Only the folder's files tell whether there is a version.
+		latest, err := s3a.getLatestObjectVersion(bucket, object)
+		if err != nil {
+			if isObjectEntryMiss(err) {
+				err = nil
+			}
+			return false, err
+		}
+		return string(latest.Extended[s3_constants.ExtDeleteMarkerKey]) != "true", nil
+	}
+	return s3a.isVersioningConfigured(bucket)
+}
+
+// directoryKeyListEntry returns what a listing shows for the key "<dir>/" while it
+// holds a version: the directory's entry with the size, the time and the metadata of
+// that version. directory is nil when the key is not to be listed, and the answer is
+// nil then, and while the key holds no version.
+func (s3a *S3ApiServer) directoryKeyListEntry(bucket, dir string, directory, versionsEntry *filer_pb.Entry, useCached bool) (*filer_pb.Entry, error) {
+	if directory == nil || !directoryKeyHoldsVersion(directory, versionsEntry) {
+		return nil, nil
+	}
+	object := strings.TrimPrefix(dir, s3a.bucketPrefix(bucket)) + "/"
+	version, err := s3a.getLatestVersionEntryFromDirectoryEntry(bucket, object, versionsEntry, useCached)
+	if errors.Is(err, ErrDeleteMarker) || isFilerNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("resolve %s: %w", object, err)
+	}
+	if version.IsDirectory {
+		return nil, nil // the marker, as the version the pointer names is gone
+	}
+	attributes := &filer_pb.FuseAttributes{
+		FileSize: filer.FileSize(version),
+		Mtime:    version.GetAttributes().GetMtime(),
+		Md5:      version.GetAttributes().GetMd5(),
+		Mime:     version.GetAttributes().GetMime(),
+	}
+	if attributes.Mime == "" {
+		attributes.Mime = s3_constants.FolderMimeType
+	}
+	return &filer_pb.Entry{Name: directory.Name, IsDirectory: true, Attributes: attributes, Extended: version.Extended}, nil
+}
+
+// makeDirectoryMarkerCurrent makes the marker just written what its key holds, not
+// the version the key held until then, as a write in a suspended bucket does.
+func (s3a *S3ApiServer) makeDirectoryMarkerCurrent(bucket, object string) error {
+	versionsEntry, err := s3a.directoryKeyVersions(bucket, object)
+	if err != nil || versionsEntry == nil || !hasLatestVersionPointer(versionsEntry) {
+		return err
+	}
+	resp, err := s3a.objectTxnOnFiler(s3a.objectWriteOwner(bucket, object), &filer_pb.ObjectTransactionRequest{
+		LockKey:   s3a.toFilerPath(bucket, object),
+		RouteKey:  s3a.objectRouteKey(bucket, object),
+		Mutations: s3a.suspendedNullFinalize(bucket, object),
+	})
+	switch {
+	case status.Code(err) == codes.Unimplemented:
+		// A filer that predates transactions takes the change under the object
+		// write lock, which the caller holds.
+		return s3a.updateIsLatestFlagsForSuspendedVersioning(bucket, object)
+	case err == nil && resp.Error != "":
+		return errors.New(resp.Error)
+	}
+	return err
+}
 
 // isDirectoryMarkerEntry reports whether a directory entry holds the marker of
 // "<dir>/". The object "dir" (a prefix object), a file promoted to a directory
@@ -64,6 +193,7 @@ func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object st
 	trimmedObject := strings.TrimSuffix(strings.TrimPrefix(object, "/"), "/")
 	markerDir := s3a.bucketDir(bucket) + "/" + trimmedObject
 
+	holdsObject := false
 	entry, err := s3a.getObjectEntryRoutedByKey(bucket, trimmedObject)
 	switch {
 	case errors.Is(err, filer_pb.ErrNotFound):
@@ -74,9 +204,12 @@ func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object st
 		glog.Errorf("deleteDirectoryMarker: cannot read %s/%s: %v", bucket, object, err)
 		return s3err.ErrInternalError
 	default:
-		if remove, code := s3a.checkDirectoryMarker(entry, bucket, object, governanceBypassAllowed); !remove {
+		remove, code := s3a.checkDirectoryMarker(entry, bucket, object, governanceBypassAllowed)
+		if code != s3err.ErrNone || !remove && expiration != nil {
 			return code
 		}
+		// The object "dir" stays, but "dir/" can have versions of its own.
+		holdsObject = !remove
 	}
 	found := err == nil
 
@@ -108,9 +241,9 @@ func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object st
 		return s3err.ErrNone // deleting a key that is not there is a success
 	}
 
-	// Drop a history an older build recorded for this key. Nothing writes one now, and
-	// leaving it behind keeps reporting the key in ListObjectVersions, so a history we
-	// cannot read or remove fails the delete rather than half finishing it.
+	// Drop the history of this key: bodies too large for its entry, and what an older
+	// build recorded. Leaving it behind keeps the key readable and in the listings, so
+	// a history we cannot read or remove fails the delete rather than half finishing it.
 	versioned, err := s3a.isVersioningConfigured(bucket)
 	if err != nil {
 		glog.Errorf("deleteDirectoryMarker: cannot read the versioning of %s: %v", bucket, err)
@@ -183,6 +316,9 @@ func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object st
 	case !errors.Is(historyErr, filer_pb.ErrNotFound):
 		glog.Errorf("deleteDirectoryMarker: cannot read stale history of %s/%s: %v", bucket, object, historyErr)
 		return s3err.ErrInternalError
+	}
+	if holdsObject {
+		return s3err.ErrNone
 	}
 
 	// Each delete checks the entry of the filer it runs on, which a failover can
@@ -488,20 +624,32 @@ func (s3a *S3ApiServer) deleteObjectKey(ctx context.Context, client filer_pb.Sea
 		}
 		// The entry changed after it was read; the next read decides again.
 		if attempt >= directoryMarkerRemoveAttempts {
-			pause, goOn := time.Duration(min(attempt, 50))*time.Millisecond, locked && time.Now().Before(giveUpAt)
-			if budget := filerRetryBudgetFrom(ctx); goOn && budget != nil {
-				pause, goOn = budget.takeFrom(&budget.busyKeys, pause) // the keys of one request share it
-			}
-			if !goOn {
+			if !locked {
 				return 0, errDirectoryMarkerChanged
 			}
-			select {
-			case <-ctx.Done():
-				return 0, ctx.Err()
-			case <-time.After(pause):
+			if err := pauseForBusyKey(ctx, attempt, giveUpAt); err != nil {
+				return 0, err
 			}
 		}
 		previous = entry
+	}
+}
+
+// pauseForBusyKey waits before another attempt at a key that keeps changing, or
+// answers errDirectoryMarkerChanged once giveUpAt or the request's budget is up.
+func pauseForBusyKey(ctx context.Context, attempt int, giveUpAt time.Time) error {
+	pause, goOn := time.Duration(min(attempt, 50))*time.Millisecond, time.Now().Before(giveUpAt)
+	if budget := filerRetryBudgetFrom(ctx); goOn && budget != nil {
+		pause, goOn = budget.takeFrom(&budget.busyKeys, pause) // the keys of one request share it
+	}
+	if !goOn {
+		return errDirectoryMarkerChanged
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(pause):
+		return nil
 	}
 }
 

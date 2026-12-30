@@ -54,7 +54,7 @@ impl SentSave {
 
     /// The last save in `sent` that `entry` shows to be stored. What it sent
     /// and `entry` does not have was removed since, so it is not new.
-    fn stored(sent: &[Self], uploaded: &[FileChunk], entry: &Entry) -> Option<Self> {
+    pub fn stored(sent: &[Self], uploaded: &[FileChunk], entry: &Entry) -> Option<Self> {
         let named: HashSet<String> = entry.chunks.iter().filter_map(file_id_string).collect();
         let (mut start, mut stored) = (0, None);
         for save in sent {
@@ -128,6 +128,8 @@ impl UnsavedWrites<'_> {
         entry.chunks = compact_shadowed(before.iter().chain(&new).cloned().collect());
         let covered = unpublished_covered(&new, &before, &entry.chunks);
         entry.chunks.extend(covered);
+        // In order, they need no overlap resolution to be read.
+        entry.chunks.sort_by_key(|c| c.offset);
         Ok(())
     }
 }

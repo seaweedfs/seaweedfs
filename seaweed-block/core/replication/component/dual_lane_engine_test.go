@@ -2,6 +2,7 @@ package component_test
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -14,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/replication/component"
 	"github.com/seaweedfs/seaweed-block/core/storage"
 	"github.com/seaweedfs/seaweed-block/core/transport"
+	"github.com/seaweedfs/seaweed-block/internal/testutil/waits"
 )
 
 // TestDualLane_EngineDrivenRebuild_HappyPath — closes the
@@ -263,9 +265,15 @@ func TestDualLane_CoordReleasesPinFloorAfterSession(t *testing.T) {
 		}
 
 		// MinPinAcrossActiveSessions should report no active sessions
-		// after teardown. Pin floor for the replica reads 0.
-		if _, anyActive := c.Coord().MinPinAcrossActiveSessions(); anyActive {
-			t.Errorf("post-session: MinPinAcrossActiveSessions still reports anyActive=true")
+		// after teardown: the floor goes once the close was handled, which
+		// the event above is a part of. Pin floor for the replica reads 0.
+		ctx, cancel := waits.Deadline(t, context.Background(), 5*time.Second)
+		defer cancel()
+		if err := waits.Poll(ctx, "no active session", 20*time.Millisecond, func(context.Context) (bool, error) {
+			_, anyActive := c.Coord().MinPinAcrossActiveSessions()
+			return !anyActive, nil
+		}); err != nil {
+			t.Errorf("post-session: MinPinAcrossActiveSessions still reports anyActive=true: %v", err)
 		}
 		// Phase-0-Fix-#1: keyed under the engine arg "replica-0" (was "r-0").
 		if got := c.Coord().PinFloor(recovery.ReplicaID("replica-0")); got != 0 {

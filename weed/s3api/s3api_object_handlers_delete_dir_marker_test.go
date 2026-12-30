@@ -1,14 +1,17 @@
 package s3api
 
 import (
+	"context"
 	"crypto/md5"
 	"encoding/base64"
 	"encoding/xml"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
@@ -18,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 // The ways an unversioned bucket deletes the key "p": DeleteObject under the
@@ -341,6 +345,291 @@ func TestLockedDeleteCommitsUnderIfMatch(t *testing.T) {
 			require.ElementsMatch(t, []filer_pb.WriteCondition_Kind{filer_pb.WriteCondition_IF_ETAG_MATCH, filer_pb.WriteCondition_IF_ENTRY_EQUAL}, kinds)
 			require.Equal(t, []string{`"abc123"`}, etags)
 			require.Nil(t, filer.entries["/buckets/b/p"])
+		})
+	}
+}
+
+// Naming the null version of "p/" does not reach the object "p", nor the other
+// way round, whichever way the delete goes.
+func TestDeleteNullVersionLeavesTheOtherKeysEntry(t *testing.T) {
+	for _, versioning := range []string{"", s3_constants.VersioningEnabled, s3_constants.VersioningSuspended} {
+		for _, routed := range []bool{false, true} {
+			for _, batch := range []bool{false, true} {
+				for _, tc := range []struct {
+					key     string
+					marker  bool
+					deleted bool
+				}{
+					{key: "p/"},
+					{key: "p", marker: true},
+					{key: "p", deleted: true},
+					{key: "p/", marker: true, deleted: true},
+				} {
+					t.Run(fmt.Sprintf("versioning=%s/routed=%v/batch=%v/key=%s/marker=%v", versioning, routed, batch, tc.key, tc.marker), func(t *testing.T) {
+						s3a, filer := newDeleteKeyPServer(t, routed)
+						s3a.iam = &IdentityAccessManagement{}
+						if tc.marker {
+							putMarkerP(t, s3a, filer, "", nil)
+						} else {
+							filer.mu.Lock()
+							filer.entries["/buckets/b/p"] = &filer_pb.Entry{Name: "p", Content: []byte("x"), Attributes: &filer_pb.FuseAttributes{FileSize: 1}}
+							filer.mu.Unlock()
+						}
+						s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: versioning})
+
+						if batch {
+							require.Empty(t, batchDelete(t, s3a, tc.key, "null").Errors)
+						} else {
+							r := httptest.NewRequest(http.MethodDelete, "/b/"+tc.key+"?versionId=null", nil)
+							w := httptest.NewRecorder()
+							s3a.DeleteObjectHandler(w, mux.SetURLVars(r, map[string]string{"bucket": "b", "object": tc.key}))
+							require.Equal(t, http.StatusNoContent, w.Code, w.Body.String())
+						}
+
+						filer.mu.Lock()
+						defer filer.mu.Unlock()
+						if tc.deleted {
+							require.Nil(t, filer.entries["/buckets/b/p"])
+						} else {
+							require.NotNil(t, filer.entries["/buckets/b/p"])
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+// While reads skip the key's owner, a filer behind it answers them. What is
+// deleted is still decided by the owner's entry.
+func TestDeleteNullVersionAsksTheOwner(t *testing.T) {
+	file := &filer_pb.Entry{Name: "k", Attributes: &filer_pb.FuseAttributes{FileSize: 1}}
+	marker := &filer_pb.Entry{Name: "k", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mime: s3_constants.FolderMimeType}}
+	unavailable := status.Error(codes.Unavailable, "filer down")
+	for _, tc := range []struct {
+		name, key            string
+		atOwner              *filer_pb.Entry
+		defaultErr, ownerErr error
+		txnErr               error
+		wantCode             int
+		wantDeleted          bool
+	}{
+		{name: "object", key: "k", atOwner: file, wantCode: http.StatusNoContent, wantDeleted: true},
+		{name: "marker", key: "k/", atOwner: marker, wantCode: http.StatusNoContent, wantDeleted: true},
+		{name: "object by the slash key", key: "k/", atOwner: file, wantCode: http.StatusNoContent},
+		{name: "marker by the bare key", key: "k", atOwner: marker, wantCode: http.StatusNoContent},
+		{name: "no filer can be read", key: "k/", atOwner: file, defaultErr: unavailable, ownerErr: unavailable, wantCode: http.StatusInternalServerError},
+		{name: "the owner cannot commit", key: "k", atOwner: file, txnErr: unavailable, wantCode: http.StatusInternalServerError},
+		{name: "only the owner cannot be read", key: "k", atOwner: file, ownerErr: unavailable, wantCode: http.StatusInternalServerError},
+	} {
+		for _, batch := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/batch=%v", tc.name, batch), func(t *testing.T) {
+				s3a, atOwner, atDefault := suspendedDeleteServer(t)
+				s3a.iam = &IdentityAccessManagement{}
+				atOwner.entries["/buckets/b/k"] = proto.Clone(tc.atOwner).(*filer_pb.Entry)
+				atOwner.lookupErr, atOwner.lookupFailKey = tc.ownerErr, "/buckets/b/k"
+				delete(atDefault.entries, "/buckets/b/k")
+				atDefault.lookupErr, atDefault.lookupFailKey = tc.defaultErr, "/buckets/b/k"
+				// A filer forwards a routed transaction to the key's owner.
+				atDefault.txnCheck = func(req *filer_pb.ObjectTransactionRequest) {
+					atDefault.txnResp, atDefault.txnErr = nil, tc.txnErr
+					atDefault.txnNoApply = tc.txnErr != nil
+					if tc.txnErr == nil {
+						atDefault.txnResp, _ = atOwner.ObjectTransaction(context.Background(), req)
+					}
+				}
+				s3a.option.UnreachableOwnerTTL = time.Minute
+				s3a.markOwnerUnreachable(s3a.objectWriteOwner("b", "k"))
+
+				if batch {
+					errs := batchDelete(t, s3a, tc.key, "null").Errors
+					require.Equal(t, tc.wantCode != http.StatusNoContent, len(errs) == 1, "%+v", errs)
+				} else {
+					r := httptest.NewRequest(http.MethodDelete, "/b/"+tc.key+"?versionId=null", nil)
+					w := httptest.NewRecorder()
+					s3a.DeleteObjectHandler(w, mux.SetURLVars(r, map[string]string{"bucket": "b", "object": tc.key}))
+					require.Equal(t, tc.wantCode, w.Code, w.Body.String())
+				}
+
+				atOwner.mu.Lock()
+				defer atOwner.mu.Unlock()
+				if tc.wantDeleted {
+					require.NotContains(t, atOwner.entries, "/buckets/b/k")
+				} else {
+					require.Contains(t, atOwner.entries, "/buckets/b/k")
+				}
+			})
+		}
+	}
+}
+
+// The owner answers reads but not the delete: a default filer without the null
+// version does not make the delete a success while the owner may still hold it.
+func TestDeleteNullVersionTheOwnerDidNotCommit(t *testing.T) {
+	marker := &filer_pb.Entry{Name: "k", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mime: s3_constants.FolderMimeType}}
+	file := &filer_pb.Entry{Name: "k", Attributes: &filer_pb.FuseAttributes{FileSize: 1}}
+	for _, tc := range []struct {
+		name      string
+		atDefault *filer_pb.Entry
+		committed bool
+		wantCode  int
+	}{
+		{name: "missing on the default filer", wantCode: http.StatusInternalServerError},
+		{name: "other key's entry on the default filer", atDefault: marker, wantCode: http.StatusInternalServerError},
+		{name: "null version on the default filer", atDefault: file, wantCode: http.StatusNoContent},
+		{name: "only the answer is lost", committed: true, wantCode: http.StatusNoContent},
+	} {
+		for _, batch := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/batch=%v", tc.name, batch), func(t *testing.T) {
+				s3a, atOwner, atDefault := suspendedDeleteServer(t)
+				s3a.iam = &IdentityAccessManagement{}
+				atOwner.txnErr, atOwner.txnNoApply = status.Error(codes.Unavailable, "filer down"), !tc.committed
+				delete(atDefault.entries, "/buckets/b/k")
+				if tc.atDefault != nil {
+					atDefault.entries["/buckets/b/k"] = proto.Clone(tc.atDefault).(*filer_pb.Entry)
+				}
+
+				if batch {
+					errs := batchDelete(t, s3a, "k", "null").Errors
+					require.Equal(t, tc.wantCode != http.StatusNoContent, len(errs) == 1, "%+v", errs)
+				} else {
+					r := httptest.NewRequest(http.MethodDelete, "/b/k?versionId=null", nil)
+					w := httptest.NewRecorder()
+					s3a.DeleteObjectHandler(w, mux.SetURLVars(r, map[string]string{"bucket": "b", "object": "k"}))
+					require.Equal(t, tc.wantCode, w.Code, w.Body.String())
+				}
+
+				atDefault.mu.Lock()
+				defer atDefault.mu.Unlock()
+				if tc.atDefault == marker {
+					require.Contains(t, atDefault.entries, "/buckets/b/k")
+				} else {
+					require.NotContains(t, atDefault.entries, "/buckets/b/k")
+				}
+			})
+		}
+	}
+}
+
+// DeleteObjects deletes the null version where it was found, on the key's
+// owner, whatever the default filer has at the path.
+func TestBatchDeleteNullVersionOnTheOwner(t *testing.T) {
+	for name, stale := range map[string]*filer_pb.Entry{
+		"nothing": nil,
+		"marker":  {Name: "k", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mime: s3_constants.FolderMimeType}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s3a, atOwner, atDefault := suspendedDeleteServer(t)
+			s3a.iam = &IdentityAccessManagement{}
+			delete(atDefault.entries, "/buckets/b/k")
+			if stale != nil {
+				atDefault.entries["/buckets/b/k"] = stale
+			}
+
+			require.Empty(t, batchDelete(t, s3a, "k", "null").Errors)
+
+			atOwner.mu.Lock()
+			defer atOwner.mu.Unlock()
+			require.NotContains(t, atOwner.entries, "/buckets/b/k")
+			atDefault.mu.Lock()
+			defer atDefault.mu.Unlock()
+			if stale != nil {
+				require.Contains(t, atDefault.entries, "/buckets/b/k")
+			}
+		})
+	}
+}
+
+// The entry a null version delete found may be the other key's on the owner, as
+// the filer that answered is behind it or as the entry changed since. The owner
+// deletes only what the key holds.
+func TestDeleteNullVersionCommitsOnTheKeysEntry(t *testing.T) {
+	file := &filer_pb.Entry{Name: "k", Attributes: &filer_pb.FuseAttributes{FileSize: 1}}
+	rewritten := &filer_pb.Entry{Name: "k", Attributes: &filer_pb.FuseAttributes{FileSize: 2}}
+	marker := &filer_pb.Entry{Name: "k", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mime: s3_constants.FolderMimeType}}
+	for _, tc := range []struct {
+		name, key   string
+		read, held  *filer_pb.Entry
+		wantDeleted bool
+	}{
+		{"object by the slash key", "k/", marker, file, false},
+		{"marker by the bare key", "k", file, marker, false},
+		{"object written again", "k", file, rewritten, true},
+	} {
+		for _, stale := range []bool{false, true} {
+			for _, batch := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/stale=%v/batch=%v", tc.name, stale, batch), func(t *testing.T) {
+					s3a, atOwner, atDefault := suspendedDeleteServer(t)
+					s3a.iam = &IdentityAccessManagement{}
+					atDefault.entries["/buckets/b/k"] = proto.Clone(tc.read).(*filer_pb.Entry)
+					if stale {
+						atOwner.entries["/buckets/b/k"] = proto.Clone(tc.held).(*filer_pb.Entry)
+						atDefault.txnCheck = func(req *filer_pb.ObjectTransactionRequest) {
+							atDefault.txnResp, _ = atOwner.ObjectTransaction(context.Background(), req)
+						}
+						s3a.option.UnreachableOwnerTTL = time.Minute
+						s3a.markOwnerUnreachable(s3a.objectWriteOwner("b", "k"))
+					} else {
+						atOwner.entries["/buckets/b/k"] = proto.Clone(tc.read).(*filer_pb.Entry)
+						atOwner.txnCheck = func(*filer_pb.ObjectTransactionRequest) {
+							if atOwner.txnCount == 1 {
+								atOwner.entries["/buckets/b/k"] = proto.Clone(tc.held).(*filer_pb.Entry)
+							}
+						}
+					}
+
+					if batch {
+						require.Empty(t, batchDelete(t, s3a, tc.key, "null").Errors)
+					} else {
+						r := httptest.NewRequest(http.MethodDelete, "/b/"+tc.key+"?versionId=null", nil)
+						w := httptest.NewRecorder()
+						s3a.DeleteObjectHandler(w, mux.SetURLVars(r, map[string]string{"bucket": "b", "object": tc.key}))
+						require.Equal(t, http.StatusNoContent, w.Code, w.Body.String())
+					}
+
+					atOwner.mu.Lock()
+					defer atOwner.mu.Unlock()
+					if tc.wantDeleted {
+						require.NotContains(t, atOwner.entries, "/buckets/b/k")
+					} else {
+						require.True(t, proto.Equal(tc.held, atOwner.entries["/buckets/b/k"]))
+					}
+				})
+			}
+		}
+	}
+}
+
+// If-Match holds for the entry that is deleted, not for the one read before.
+func TestDeleteNullVersionIfMatchOnAChangedEntry(t *testing.T) {
+	withETag := func(etag string, size uint64) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "k", Attributes: &filer_pb.FuseAttributes{FileSize: size},
+			Extended: map[string][]byte{s3_constants.ExtETagKey: []byte(`"` + etag + `"`)}}
+	}
+	for name, tc := range map[string]struct {
+		held     *filer_pb.Entry
+		wantCode int
+	}{
+		"same ETag":  {withETag("abc", 2), http.StatusNoContent},
+		"other ETag": {withETag("def", 2), http.StatusPreconditionFailed},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s3a, atOwner, _ := suspendedDeleteServer(t)
+			s3a.iam = &IdentityAccessManagement{}
+			atOwner.entries["/buckets/b/k"] = withETag("abc", 1)
+			atOwner.txnCheck = func(*filer_pb.ObjectTransactionRequest) {
+				if atOwner.txnCount == 1 {
+					atOwner.entries["/buckets/b/k"] = tc.held
+				}
+			}
+			r := httptest.NewRequest(http.MethodDelete, "/b/k?versionId=null", nil)
+			r.Header.Set(s3_constants.IfMatch, `"abc"`)
+			w := httptest.NewRecorder()
+			s3a.DeleteObjectHandler(w, mux.SetURLVars(r, map[string]string{"bucket": "b", "object": "k"}))
+			require.Equal(t, tc.wantCode, w.Code, w.Body.String())
+			atOwner.mu.Lock()
+			defer atOwner.mu.Unlock()
+			require.Equal(t, tc.wantCode != http.StatusNoContent, atOwner.entries["/buckets/b/k"] != nil)
 		})
 	}
 }

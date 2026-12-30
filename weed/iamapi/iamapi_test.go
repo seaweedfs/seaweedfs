@@ -752,8 +752,9 @@ func TestPolicyWritesRejectDocumentsThePolicyEngineRefuses(t *testing.T) {
 	svc := iam.New(session.New())
 	valid := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}`
 	for name, invalid := range map[string]string{
-		"lowercase effect": `{"Version":"2012-10-17","Statement":[{"Effect":"allow","Action":"s3:*","Resource":"*"}]}`,
-		"no version":       `{"Statement":[{"Effect":"Deny","Action":"s3:DeleteObject","Resource":"*"}]}`,
+		"lowercase effect":   `{"Version":"2012-10-17","Statement":[{"Effect":"allow","Action":"s3:*","Resource":"*"}]}`,
+		"no version":         `{"Statement":[{"Effect":"Deny","Action":"s3:DeleteObject","Resource":"*"}]}`,
+		"misspelt condition": `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*","Conditions":{"IpAddress":{"aws:SourceIp":"10.0.0.0/8"}}}]}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			srv := newIsolatedIamServer()

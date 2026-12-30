@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
@@ -153,6 +154,18 @@ func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, v
 	switch {
 	case versionId != "":
 		versionEntry, versionLookupErr := s3a.getSpecificObjectVersion(bucket, object, versionId)
+		onlyOnOwner := false
+		if versionId == "null" && versionLookupErr != nil {
+			if owner := s3a.routableWriteOwner(bucket, object); owner != "" {
+				// A filer behind the owner may have answered.
+				versionEntry, versionLookupErr = s3a.nullVersionOnOwner(owner, bucket, object)
+				if versionLookupErr != nil && !errors.Is(versionLookupErr, filer_pb.ErrNotFound) {
+					glog.Errorf("deleteVersionedObject: failed to look up null version of %s/%s on %s: %v", bucket, object, owner, versionLookupErr)
+					return result, s3err.ErrInternalError
+				}
+				onlyOnOwner = versionLookupErr == nil
+			}
+		}
 		nullMarker := false
 		if versionId == "null" && errors.Is(versionLookupErr, filer_pb.ErrNotFound) {
 			marker, markerErr := s3a.nullDeleteMarkerEntry(bucket, object)
@@ -186,6 +199,39 @@ func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, v
 			}
 			deleteErr = s3a.deleteVersionFile(r.Context(), bucket, s3_constants.NormalizeObjectKey(object), versionId, false)
 		} else {
+			// A null version that was found is deleted on the owner too.
+			var owner pb.ServerAddress
+			if versionId == "null" && versionEntry != nil {
+				owner = s3a.routableWriteOwner(bucket, object)
+			}
+			if owner != "" {
+				if worm, lockErr := s3a.isObjectLockEnabled(bucket); lockErr == nil {
+					if logTsNs, code, settled := s3a.deleteNullVersionOnOwner(r.Context(), owner, bucket, object, versionEntry, worm, worm && governanceBypassAllowed, buildDeleteCondition(ifMatch)); settled {
+						if code != s3err.ErrNone {
+							return result, code
+						}
+						s3a.repointAfterNullVersionDelete(bucket, object)
+						result.versionId, result.logTsNs = versionId, logTsNs
+						return result, s3err.ErrNone
+					}
+				}
+			}
+			if onlyOnOwner {
+				glog.Errorf("deleteVersionedObject: null version of %s/%s was not deleted on its owner", bucket, object)
+				return result, s3err.ErrInternalError
+			}
+			if owner != "" {
+				// With nothing to delete on the default filer, only the owner can
+				// tell that the null version is gone.
+				normalizedObject := s3_constants.NormalizeObjectKey(object)
+				entry, err := s3a.getEntry(s3a.bucketDir(bucket), normalizedObject)
+				if errors.Is(err, filer_pb.ErrNotFound) || err == nil && !isNullVersionObject(entry, normalizedObject) {
+					if _, err = s3a.nullVersionOnOwner(owner, bucket, object); !errors.Is(err, filer_pb.ErrNotFound) {
+						glog.Errorf("deleteVersionedObject: null version of %s/%s was not deleted on %s: %v", bucket, object, owner, err)
+						return result, s3err.ErrInternalError
+					}
+				}
+			}
 			deleteErr = s3a.deleteSpecificObjectVersion(r.Context(), bucket, object, versionId, false)
 			if deleteErr == nil && versionId == "null" {
 				s3a.repointAfterNullVersionDelete(bucket, object)
@@ -329,7 +375,7 @@ func (s3a *S3ApiServer) DeleteObjectHandler(w http.ResponseWriter, r *http.Reque
 	// is deleted the same way: the raw delete below cannot handle a directory that still
 	// has children, and versioning has nothing to add to a key that is not an object.
 	deleteHandled := false
-	if versionId == "" && strings.HasSuffix(object, "/") {
+	if (versionId == "" || !versioningConfigured) && strings.HasSuffix(object, "/") {
 		deleteCode, deleteHandled = s3a.withObjectWriteLock(bucket, object, func() s3err.ErrorCode {
 			return s3a.checkDeleteIfMatch(bucket, object, versionId, versioningState, r.Header.Get(s3_constants.IfMatch), s3err.ErrPreconditionFailed)
 		}, func() s3err.ErrorCode {
@@ -383,6 +429,10 @@ func (s3a *S3ApiServer) DeleteObjectHandler(w http.ResponseWriter, r *http.Reque
 			if owner := s3a.objectWriteOwner(bucket, object); owner != "" {
 				deleteResult.versionId = versionId
 				ve, vErr := s3a.getSpecificObjectVersion(bucket, object, versionId)
+				if versionId == "null" && vErr != nil {
+					// A filer behind the owner may have answered.
+					ve, vErr = s3a.nullVersionOnOwner(owner, bucket, object)
+				}
 				if vErr == nil && ve != nil && ve.Extended != nil {
 					if dm, ok := ve.Extended[s3_constants.ExtDeleteMarkerKey]; ok && string(dm) == "true" {
 						deleteResult.deleteMarker = true
@@ -401,8 +451,19 @@ func (s3a *S3ApiServer) DeleteObjectHandler(w http.ResponseWriter, r *http.Reque
 					case marker != nil:
 						deleteResult.deleteMarker = true
 						deleteResult.logTsNs, deleteCode, deleteHandled = s3a.routedDeleteNullMarker(owner, bucket, object, bypass, ifMatch)
+					case errors.Is(vErr, filer_pb.ErrNotFound):
+						// An entry at the key's path, if any, belongs to another key.
+						deleteCode, deleteHandled = s3err.ErrNone, true
+						if ifMatch != nil {
+							deleteCode = s3err.ErrPreconditionFailed
+						} else {
+							s3a.repointAfterNullVersionDelete(bucket, object)
+						}
+					case vErr != nil:
+						glog.Errorf("DeleteObjectHandler: failed to look up null version of %s/%s on %s: %v", bucket, object, owner, vErr)
+						deleteCode, deleteHandled = s3err.ErrInternalError, true
 					default:
-						deleteResult.logTsNs, deleteCode, deleteHandled = s3a.routedDeleteNullVersion(owner, bucket, object, worm, bypass, false, ifMatch)
+						deleteResult.logTsNs, deleteCode, deleteHandled = s3a.deleteNullVersionOnOwner(r.Context(), owner, bucket, object, ve, worm, bypass, ifMatch)
 						if deleteHandled && deleteCode == s3err.ErrNone {
 							s3a.repointAfterNullVersionDelete(bucket, object)
 						}
@@ -433,16 +494,6 @@ func (s3a *S3ApiServer) DeleteObjectHandler(w http.ResponseWriter, r *http.Reque
 			if err := s3a.enforceObjectLockProtections(r, bucket, object, "", governanceBypassAllowed); err != nil {
 				glog.V(2).Infof("DeleteObjectHandler: object lock check failed for %s/%s: %v", bucket, object, err)
 				return s3err.ErrAccessDenied
-			}
-
-			if strings.HasSuffix(object, "/") {
-				if err := s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-					return s3a.deleteUnversionedObjectWithClient(r.Context(), client, bucket, object, false)
-				}); err != nil {
-					glog.Errorf("DeleteObjectHandler: failed to delete %s/%s: %v", bucket, object, err)
-					return s3err.ErrInternalError
-				}
-				return s3err.ErrNone
 			}
 
 			// The entry at the key's path may be the marker of "<object>/", which

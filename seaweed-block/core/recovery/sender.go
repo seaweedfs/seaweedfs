@@ -116,6 +116,10 @@ type Sender struct {
 
 	epoch uint64 // sent in SessionStart for the replica's gate
 
+	// holdFloor: whoever runs the sender releases a completed session's
+	// recycle floor itself, once its close was handled (CompleteSession).
+	holdFloor bool
+
 	// liveReady is true only after Run has written SessionStart and
 	// the sink has entered its session bracket. PrimaryBridge uses it
 	// to avoid routing live writes into a sender that is registered for
@@ -431,7 +435,8 @@ func (s *Sender) LiveReady() bool {
 //  6. Verify the coordinator close predicate via CanEmitSessionComplete
 //     (§5.2, CHK-BARRIER-BEFORE-CLOSE).
 //
-// Defer always: sink.EndSession (idempotent seal) + coordinator.EndSession.
+// Defer always: sink.EndSession (idempotent seal) + coordinator.EndSession
+// (CompleteSession when it completed and the bridge runs it).
 //
 // Caller MUST call Run exactly once per Sender instance.
 //
@@ -450,7 +455,13 @@ func (s *Sender) Run(ctx context.Context, sessionID, fromLSN, frontierHint uint6
 	// is the seal-defense — guarantees post-Run NotifyAppend (e.g.,
 	// PushLiveWrite via PrimaryBridge) gets an explicit error rather
 	// than silently buffering into a dead session.
-	defer s.coordinator.EndSession(s.replicaID)
+	defer func() {
+		if err == nil && s.holdFloor {
+			s.coordinator.CompleteSession(s.replicaID, achievedLSN)
+			return
+		}
+		s.coordinator.EndSession(s.replicaID)
+	}()
 	defer s.sink.EndSession()
 	defer s.liveReady.Store(false)
 

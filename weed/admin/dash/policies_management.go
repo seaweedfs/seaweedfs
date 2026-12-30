@@ -37,14 +37,14 @@ type PoliciesData struct {
 
 // Policy management request structures
 type CreatePolicyRequest struct {
-	Name         string                       `json:"name" binding:"required"`
-	Document     policy_engine.PolicyDocument `json:"document" binding:"required"`
-	DocumentJSON string                       `json:"document_json"`
+	Name         string                        `json:"name" binding:"required"`
+	Document     policy_engine.SubmittedPolicy `json:"document" binding:"required"`
+	DocumentJSON string                        `json:"document_json"`
 }
 
 type UpdatePolicyRequest struct {
-	Document     policy_engine.PolicyDocument `json:"document" binding:"required"`
-	DocumentJSON string                       `json:"document_json"`
+	Document     policy_engine.SubmittedPolicy `json:"document" binding:"required"`
+	DocumentJSON string                        `json:"document_json"`
 }
 
 // PolicyManager interface is now in the credential package

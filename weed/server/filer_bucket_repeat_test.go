@@ -18,12 +18,24 @@ import (
 )
 
 func TestLastEventsOfADeadOwnerAreSentAgain(t *testing.T) {
+	t.Run("clocks right", func(t *testing.T) { testLastEventsOfADeadOwner(t, 0) })
+	t.Run("clocks ahead", func(t *testing.T) { testLastEventsOfADeadOwner(t, 140*time.Second) })
+}
+
+// testLastEventsOfADeadOwner has the hosts' clocks off by hostsAhead, as the masters
+// see it.
+func testLastEventsOfADeadOwner(t *testing.T, hostsAhead time.Duration) {
 	master := &shardMaster{leaseMs: 60_000}
 	address := startFakeMasterServerForLeaderLookup(t, master)
 	filers := make([]*FilerServer, 3)
 	for i := range filers {
 		fs := newShardTestFilerOn(t, address, newLevelDB3Store(t))
 		fs.option.Host = pb.ServerAddress(strings.Replace(string(fs.option.Host), ":1.", fmt.Sprintf(":%d.", i+1), 1))
+		if hostsAhead != 0 {
+			masters := fs.filer.MasterClient
+			setTimeOfMost(t, fs.filer, -hostsAhead)
+			fs.filer.MasterClient = masters
+		}
 		fs.filer.MetaAggregator = filer.NewMetaAggregator(fs.filer, fs.option.Host, fs.grpcDialOption)
 		filers[i], master.filers = fs, append(master.filers, string(fs.option.Host))
 	}
@@ -72,9 +84,9 @@ func TestLastEventsOfADeadOwnerAreSentAgain(t *testing.T) {
 	require.Eventually(t, func() bool { return master.isUpToDate(first) }, 20*time.Second, 20*time.Millisecond)
 	require.Eventually(t, func() bool { return maps.Equal(bucketContents(t, first), bucketContents(t, next)) }, 5*time.Second, 20*time.Millisecond)
 	for fs, name := range map[*FilerServer]string{first: "lost", third: "lost elsewhere"} {
-		heard, err := proto.Marshal(&filer_pb.SubscribeMetadataResponse{Directory: "/buckets/b", EventNotification: &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: name}, NewParentPath: "/buckets/b"}, TsNs: time.Now().UnixNano()})
+		heard, err := proto.Marshal(&filer_pb.SubscribeMetadataResponse{Directory: "/buckets/b", EventNotification: &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: name}, NewParentPath: "/buckets/b"}, TsNs: fs.filer.Now().UnixNano()})
 		require.NoError(t, err)
-		require.NoError(t, fs.filer.MetaAggregator.MetaLogBuffer.AddDataToBuffer([]byte("/buckets/b"), heard, time.Now().UnixNano()))
+		require.NoError(t, fs.filer.MetaAggregator.MetaLogBuffer.AddDataToBuffer([]byte("/buckets/b"), heard, fs.filer.Now().UnixNano()))
 	}
 	master.move(first.option.Host, next.option.Host)
 	require.NoError(t, first.renewBucketLease(t.Context()))

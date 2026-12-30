@@ -67,7 +67,7 @@ func TestK8sRendererGivesTheBlockVolumeItsHostLockDirectory(t *testing.T) {
 				owned := false
 				for _, c := range pod.InitContainers {
 					if mountedVolume(c, durable.HostVolumeLockDir) == lockVol && c.SecurityContext != nil && c.SecurityContext.RunAsUser != nil && *c.SecurityContext.RunAsUser == 0 &&
-						strings.Contains(strings.Join(c.Args, " "), "chown 65532:65532 \""+durable.HostVolumeLockDir+"\"") {
+						strings.Contains(strings.Join(c.Args, " "), "prepare-dir --base "+durable.HostVolumeLockDir+" --path "+durable.HostVolumeLockDir+" --owner 65532:65532") {
 						owned = true
 					}
 				}

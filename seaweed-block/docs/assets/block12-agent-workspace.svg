@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="560" viewBox="0 0 1200 560" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif">
-  <title>Agent workspace disks on Seaweed Block 1.2: each microVM on a host has its own volume served over NVMe/TCP from the host's local disk; the platform keeps a sleeping VM's memory image, and the VM wakes from it only if the pairing rule holds, otherwise it cold boots; checkpoints send changed chunks to SeaweedFS; a fork is a detach, a published image, and new volumes started from the image on any host</title>
+  <title>Agent workspace disks on Seaweed Block: each microVM on a host has its own volume served over NVMe/TCP from the host's local disk; the platform keeps a sleeping VM's memory image, and the VM wakes from it only if the pairing rule holds, otherwise it cold boots; checkpoints send changed chunks to SeaweedFS; a fork is a detach, a published image, and new volumes started from the image on any host</title>
   <defs>
     <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#475569"/></marker>
     <marker id="s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#0f766e"/></marker>
