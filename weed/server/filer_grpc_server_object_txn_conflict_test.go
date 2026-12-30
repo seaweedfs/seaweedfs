@@ -496,6 +496,13 @@ func TestWhichObjectTransactionsRunInAStoreTransaction(t *testing.T) {
 		{"PATCH of another entry", &filer_pb.ObjectTransactionRequest{LockKey: "/ckpt/run/g", Mutations: []*filer_pb.ObjectMutation{patch("f")}}, 0},
 		{"PATCH under its own condition", &filer_pb.ObjectTransactionRequest{LockKey: "/ckpt/run/f", Mutations: []*filer_pb.ObjectMutation{
 			func() *filer_pb.ObjectMutation { m := patch("f"); m.Condition = notExists; return m }(),
+		}}, 1},
+		{"PATCH under its own condition on another entry", &filer_pb.ObjectTransactionRequest{LockKey: "/ckpt/run/f", Mutations: []*filer_pb.ObjectMutation{
+			func() *filer_pb.ObjectMutation {
+				m := patch("f")
+				m.Condition, m.ConditionKey = exists, "/ckpt/run"
+				return m
+			}(),
 		}}, 0},
 		{"PATCH and DELETE", &filer_pb.ObjectTransactionRequest{LockKey: "/ckpt/run/f", Condition: notExists, Mutations: []*filer_pb.ObjectMutation{patch("f"), del("f")}}, 0},
 	} {
@@ -883,6 +890,72 @@ func TestPatchesThroughTwoFilersMergeOrFailTheirCondition(t *testing.T) {
 				checkEvents(t, queue, events...)
 				checkDeletions(t, a.filer)
 				checkDeletions(t, b.filer)
+				checkNoStampInFlight(t, a, b)
+			})
+		}
+	}
+}
+
+// xattrCreateOfF sets key on /ckpt/run/f while f is inode 101 and has no such
+// attribute, as a mount sends XATTR_CREATE.
+func xattrCreateOfF(requestId, key, value string) *filer_pb.ObjectTransactionRequest {
+	req := patchOfF(requestId, &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_INODE, Inode: 101}, key, value)
+	req.Mutations[0].Condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
+		{Kind: filer_pb.WriteCondition_IF_EXTENDED_NOT_EXISTS, ExtKey: key},
+	}}
+	return req
+}
+
+// An attribute created through one filer while another filer writes the file
+// keeps the chunks of that write.
+func TestAttributeCreateKeepsWhatAnotherFilerWroteMeanwhile(t *testing.T) {
+	for _, stores := range conflictStores {
+		for _, nth := range []int32{1, 2, 3} {
+			t.Run(fmt.Sprintf("%s/after lookup %d", stores.name, nth), func(t *testing.T) {
+				a, b, store, _ := stores.filers(t)
+				store.entries["/ckpt/run/f"] = fileEntryWithChunk("/ckpt/run/f", 101, storedChunk)
+				want := storedChunk
+				meanwhile(store, "/ckpt/run/f", nth, func() {
+					want = otherChunk
+					written := fileEntryWithChunk("/ckpt/run/f", 101, otherChunk)
+					if err := store.InsertEntry(context.Background(), written); err != nil {
+						t.Error(err)
+					}
+				})
+
+				resp, err := a.ObjectTransaction(context.Background(), xattrCreateOfF("a", "k", "a"))
+
+				checkApplied(t, resp, err)
+				checkChunk(t, store.txnRenameStore, "/ckpt/run/f", want)
+				checkExtended(t, store, "/ckpt/run/f", map[string]string{"k": "a"})
+				checkNoStampInFlight(t, a, b)
+			})
+		}
+	}
+}
+
+// Two creates of one attribute through two filers: the second fails the
+// condition of its mutation, not the one on the file.
+func TestAttributeCreatesThroughTwoFilersLetOneThrough(t *testing.T) {
+	for _, stores := range conflictStores {
+		for _, nth := range []int32{1, 2} {
+			t.Run(fmt.Sprintf("%s/after lookup %d", stores.name, nth), func(t *testing.T) {
+				a, b, store, queue := stores.filers(t)
+				store.entries["/ckpt/run/f"] = fileEntryWithChunk("/ckpt/run/f", 101, storedChunk)
+				var bResp *filer_pb.ObjectTransactionResponse
+				var bErr error
+				meanwhile(store, "/ckpt/run/f", nth, func() {
+					bResp, bErr = b.ObjectTransaction(context.Background(), xattrCreateOfF("b", "k", "b"))
+				})
+
+				aResp, aErr := a.ObjectTransaction(context.Background(), xattrCreateOfF("a", "k", "a"))
+
+				checkApplied(t, bResp, bErr)
+				if aErr != nil || aResp.GetErrorCode() != filer_pb.FilerError_PRECONDITION_FAILED || aResp.FailedMutation == nil || aResp.GetFailedMutation() != 0 {
+					t.Fatalf("ObjectTransaction: %v (%v), want the condition of mutation 0 failed", aErr, aResp)
+				}
+				checkExtended(t, store, "/ckpt/run/f", map[string]string{"k": "b"})
+				checkEvents(t, queue, "/ckpt/run/f")
 				checkNoStampInFlight(t, a, b)
 			})
 		}
