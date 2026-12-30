@@ -63,6 +63,7 @@ impl FakeFiler {
     }
 
     /// The updates received, refused ones too.
+    #[allow(dead_code)]
     pub fn updates(&self) -> usize {
         self.0.lock().unwrap().updates
     }
