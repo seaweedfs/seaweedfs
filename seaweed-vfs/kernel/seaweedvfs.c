@@ -1946,8 +1946,9 @@ static struct dentry *seaweedvfs_lookup(struct inode *dir,
 
 /* Fetch the attributes of `dentry` unless that was done within the TTL (e.g. by the
  * lookup/readdir that just populated this inode). -ENOENT and -ESTALE mean that it
- * is gone or names another object now, -EAGAIN that it changed meanwhile. */
-static int swvfs_refresh_attr(struct dentry *dentry)
+ * is gone or names another object now, -EAGAIN that it changed meanwhile. With
+ * `raced` such attributes are taken as well, but not as fresh. */
+static int swvfs_refresh_attr(struct dentry *dentry, bool raced)
 {
 	struct inode *inode = d_inode(dentry);
 	unsigned long last = (unsigned long)inode->i_private;
@@ -1988,32 +1989,66 @@ static int swvfs_refresh_attr(struct dentry *dentry)
 	 * it would re-stamp stale attrs as fresh. Leaving
 	 * i_private clear makes the next getattr re-fetch. */
 	spin_lock(&inode->i_lock);
-	if (err == 0 && atomic_read(&SWVFS_I(inode)->cache_gen) != gen)
+	if (atomic_read(&SWVFS_I(inode)->cache_gen) == gen)
+		raced = false;
+	else if (err == 0 && !raced)
 		err = -EAGAIN;
-	else if (err == 0 && r->reply.attr.ino)
+	if (err == 0 && r->reply.attr.ino) {
 		swvfs_apply_attr(inode, &r->reply.attr);
+		if (raced)
+			inode->i_private = NULL;
+	}
 	spin_unlock(&inode->i_lock);
 	swvfs_free_req(r);
 	return err;
 }
 
 /* The size that an append goes after has to be the current one: a cached size
- * would put it over what another client appended. */
-static int swvfs_refresh_for_append(struct dentry *dentry)
+ * would put it over what another client appended. If the file never stops to
+ * change, the last answer has a size from after the call, which has to do. */
+static int swvfs_refresh_size(struct dentry *dentry)
 {
 	int tries = 30, err;
 
 	do {
-		err = swvfs_refresh_attr(dentry);
+		err = swvfs_refresh_attr(dentry, tries == 1);
 	} while (err == -EAGAIN && --tries);
 	return err;
+}
+
+/* A read ends at the size, which a change that this mount was told of may have
+ * moved. The lock keeps the size of a write here from being taken back by an
+ * answer from before it. */
+static void swvfs_refresh_outdated(struct file *file)
+{
+	struct inode *inode = file_inode(file);
+
+	if (inode->i_private)
+		return;
+	inode_lock(inode);
+	if (!inode->i_private)
+		swvfs_refresh_attr(file->f_path.dentry, true);
+	inode_unlock(inode);
+}
+
+static ssize_t seaweedvfs_read_iter(struct kiocb *iocb, struct iov_iter *to)
+{
+	swvfs_refresh_outdated(iocb->ki_filp);
+	return generic_file_read_iter(iocb, to);
+}
+
+static loff_t seaweedvfs_llseek(struct file *file, loff_t offset, int whence)
+{
+	if (whence != SEEK_SET && whence != SEEK_CUR)
+		swvfs_refresh_outdated(file);
+	return generic_file_llseek(file, offset, whence);
 }
 
 static int seaweedvfs_getattr(SWVFS_IDMAP idmap, const struct path *path,
 			      struct kstat *stat, u32 request_mask,
 			      unsigned int flags)
 {
-	int err = swvfs_refresh_attr(path->dentry);
+	int err = swvfs_refresh_attr(path->dentry, false);
 
 	if (err == -ENOENT || err == -ESTALE) {
 		/* Stop serving the cached inode: re-resolve the name. */
@@ -2630,7 +2665,7 @@ static ssize_t seaweedvfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 
 	inode_lock(inode);
 	if (iocb->ki_flags & IOCB_APPEND)
-		err = swvfs_refresh_for_append(file->f_path.dentry);
+		err = swvfs_refresh_size(file->f_path.dentry);
 	/* As in generic_file_write_iter, which this replaces: the position of an
 	 * append and the size limits, then the set-id bits and capabilities that
 	 * a write clears. */
@@ -2640,7 +2675,7 @@ static ssize_t seaweedvfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 		err = file_remove_privs(file);
 	/* The size may have changed meanwhile, which is where an append goes. */
 	if (written > 0 && !err && (iocb->ki_flags & IOCB_APPEND)) {
-		err = swvfs_refresh_for_append(file->f_path.dentry);
+		err = swvfs_refresh_size(file->f_path.dentry);
 		if (!err)
 			written = generic_write_checks(iocb, from);
 	}
@@ -3157,9 +3192,9 @@ static const struct inode_operations seaweedvfs_file_inode_ops = {
 };
 
 static const struct file_operations seaweedvfs_file_ops = {
-	.read_iter = generic_file_read_iter,
+	.read_iter = seaweedvfs_read_iter,
 	.write_iter = seaweedvfs_write_iter,
-	.llseek = generic_file_llseek,
+	.llseek = seaweedvfs_llseek,
 	.mmap = generic_file_readonly_mmap,
 	.open = seaweedvfs_open_file,
 	.flush = seaweedvfs_flush,
@@ -3171,9 +3206,9 @@ static const struct file_operations seaweedvfs_file_ops = {
 /* Same as seaweedvfs_file_ops but with distributed flock; selected per-inode
  * when the module is loaded with distributed_locks=1. */
 static const struct file_operations seaweedvfs_file_ops_dlm = {
-	.read_iter = generic_file_read_iter,
+	.read_iter = seaweedvfs_read_iter,
 	.write_iter = seaweedvfs_write_iter,
-	.llseek = generic_file_llseek,
+	.llseek = seaweedvfs_llseek,
 	.mmap = generic_file_readonly_mmap,
 	.open = seaweedvfs_open_file,
 	.flush = seaweedvfs_flush,
