@@ -1444,7 +1444,7 @@ func (i *InodeToPath) passOnName(forgotten uint64, d *dirState, path util.FullPa
 	state := i.dirStates[heir]
 	state.sameAs, state.heldAs = 0, d.heldAs[1:]
 	state.subdirCount = d.subdirCount
-	state.moves, state.storedNs = d.moves, d.storedNs
+	state.fileInodeNs, state.moves, state.storedNs = d.fileInodeNs, d.moves, d.storedNs
 	for _, inode := range state.heldAs {
 		i.dirStates[inode].sameAs = heir
 	}

@@ -360,6 +360,17 @@ func TestEarlierRenameOfTheNameAboveMovesNothing(t *testing.T) {
 		wfs.inodeToPath.Forget(later, 1, nil, nil)
 		check(t, wfs, earlier)
 	})
+	t.Run("its name passed on, the rename was of another one", func(t *testing.T) {
+		wfs := table(t)
+		const before = util.FullPath("/run/before")
+		earlier := wfs.inodeToPath.Lookup(before, 1, true, false, dirNumber+2, true)
+		wfs.inodeToPath.dirStateOf(before).fileInodeNs = time.Now().Add(-time.Hour).UnixNano()
+		later := wfs.inodeToPath.Lookup(sub, 1, true, false, dirNumber+2, true)
+		peerRenamesNumberedDir(wfs, before, sub, dirNumber+2)
+		wfs.inodeToPath.Forget(later, 1, nil, nil)
+		peerRenamedDirAt(wfs, sub, "/run/away", dirNumber+3, time.Now().Add(-time.Minute).UnixNano())
+		check(t, wfs, earlier)
+	})
 }
 
 // Nothing tells what went along from what was made since when the filer does not
