@@ -1,8 +1,11 @@
 package s3api
 
 import (
+	"crypto/md5"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -241,5 +244,95 @@ func TestCopyObjectOntoItselfRestoresANamedVersion(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Suspending the versioning of a bucket leaves the current version of a key where
+// it is, so the object at the key's own path can be an older null version, or none
+// at all. A copy took that one whatever was current: old data, or NoSuchKey for a
+// key that GET serves.
+func TestCopyFromASuspendedBucketReadsTheCurrentVersion(t *testing.T) {
+	const src, dst, object, latest = "suspended", "plain-dst", "object", "3a8f2c1d9e7b4a6f"
+	path := "/buckets/" + src + "/" + object
+	nullObject := func(extended map[string][]byte) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: object, Content: []byte("null"), Extended: extended,
+			Attributes: &filer_pb.FuseAttributes{FileMode: defaultFileMode, FileSize: 4}}
+	}
+	for _, tc := range []struct {
+		name    string
+		arrange func(entries map[string]*filer_pb.Entry)
+		want    string // the version, none for NoSuchKey
+		body    string
+	}{
+		{"version written after the null object", func(entries map[string]*filer_pb.Entry) {
+			entries[path] = nullObject(nil)
+		}, latest, "data"},
+		{"version of a key that has keys below it", func(entries map[string]*filer_pb.Entry) {
+			entries[path] = &filer_pb.Entry{Name: object, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}
+			entries[path+"/child"] = &filer_pb.Entry{Name: "child"}
+		}, latest, "data"},
+		{"null object written last", func(entries map[string]*filer_pb.Entry) {
+			entries[path] = nullObject(map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null")})
+			entries[path+s3_constants.VersionsFolder].Extended = map[string][]byte{s3_constants.ExtNullVersionIsLatestKey: []byte("true")}
+		}, "null", "null"},
+		{"deleted after the null object was written", func(entries map[string]*filer_pb.Entry) {
+			entries[path] = nullObject(nil)
+			entries[path+s3_constants.VersionsFolder+"/v_"+latest].Extended[s3_constants.ExtDeleteMarkerKey] = []byte("true")
+		}, "", ""},
+	} {
+		for _, request := range []string{"CopyObject", "UploadPartCopy", "CopyObject onto itself"} {
+			t.Run(request+"/"+tc.name, func(t *testing.T) {
+				util_http.InitGlobalHttpClient()
+				filer := &copyACLFiler{ambiguousPutFiler: &ambiguousPutFiler{volume: startFakeVolumeServer(t), apply: true, entries: map[string]*filer_pb.Entry{}}}
+				s3a := newPutTestServer(t, startFakeFiler(t, filer))
+				s3a.iam = &IdentityAccessManagement{}
+				s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+				s3a.bucketConfigCache.Set(src, &BucketConfig{Name: src, Versioning: s3_constants.VersioningSuspended, Ownership: s3_constants.OwnershipObjectWriter})
+				s3a.bucketConfigCache.Set(dst, &BucketConfig{Name: dst, Ownership: s3_constants.OwnershipObjectWriter})
+				versionedCopyFixture(src, object, latest, filer)
+				tc.arrange(filer.entries)
+
+				bucket, handler, query := dst, s3a.CopyObjectHandler, ""
+				switch request {
+				case "UploadPartCopy":
+					uploadID := s3a.generateUploadID(object)
+					filer.entries["/buckets/"+dst+"/.uploads/"+uploadID] = &filer_pb.Entry{Name: uploadID, IsDirectory: true,
+						Extended: map[string][]byte{s3_constants.ExtMultipartObjectKey: []byte(object)}}
+					handler, query = s3a.CopyObjectPartHandler, "?partNumber=1&uploadId="+uploadID
+				case "CopyObject onto itself":
+					bucket = src
+				}
+				req := httptest.NewRequest(http.MethodPut, "/"+bucket+"/"+object+query, nil)
+				req = mux.SetURLVars(req, map[string]string{"bucket": bucket, "object": object})
+				req.Header.Set("X-Amz-Copy-Source", "/"+src+"/"+object)
+				req.Header.Set(s3_constants.AmzUserMetaDirective, DirectiveReplace)
+				rr := httptest.NewRecorder()
+				handler(rr, req)
+
+				if tc.want == "" {
+					if rr.Code != http.StatusNotFound {
+						t.Fatalf("status = %d, want 404; body: %s", rr.Code, rr.Body.String())
+					}
+					return
+				}
+				if rr.Code != http.StatusOK {
+					t.Fatalf("status = %d; body: %s", rr.Code, rr.Body.String())
+				}
+				if got := rr.Header().Get("x-amz-copy-source-version-id"); got != tc.want {
+					t.Errorf("copied version %q, want %q", got, tc.want)
+				}
+				if request == "UploadPartCopy" {
+					if etag := fmt.Sprintf("%x", md5.Sum([]byte(tc.body))); !strings.Contains(rr.Body.String(), etag) {
+						t.Errorf("the part is not a copy of %q, whose ETag is %s: %s", tc.body, etag, rr.Body.String())
+					}
+					return
+				}
+				filer.mu.Lock()
+				defer filer.mu.Unlock()
+				if got := string(filer.entries["/buckets/"+bucket+"/"+object].GetContent()); got != tc.body {
+					t.Errorf("the copy holds %q, want %q", got, tc.body)
+				}
+			})
+		}
 	}
 }
