@@ -110,6 +110,8 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 	option.mountsLock.RLock()
 	later := maps.Clone(option.mappings.GetMappings())
 	option.mountsLock.RUnlock()
+	// Jobs of this stream can still run when the next one starts.
+	startedAtNs := option.startedAtNs
 
 	// keepLaterMounts puts them into a table of the log that took the place of
 	// replaced. A table that had the mount or has it is where the replay comes to
@@ -119,7 +121,7 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 	keepLaterMounts := func(resp *filer_pb.SubscribeMetadataResponse, replaced, mappings *remote_pb.RemoteStorageMapping) {
 		for bucket, mount := range later {
 			had, has := replaced.Mappings[bucket], mappings.Mappings[bucket]
-			if had.GetMountedAtNs() == mount.MountedAtNs || has.GetMountedAtNs() >= mount.MountedAtNs || eventTimeNs(resp) >= max(option.startedAtNs, mount.MountedAtNs) {
+			if had.GetMountedAtNs() == mount.MountedAtNs || has.GetMountedAtNs() >= mount.MountedAtNs || eventTimeNs(resp) >= max(startedAtNs, mount.MountedAtNs) {
 				delete(later, bucket)
 			} else {
 				// Also in place of an earlier mount of the bucket.

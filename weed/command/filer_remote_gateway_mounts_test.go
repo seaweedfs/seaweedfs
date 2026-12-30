@@ -415,6 +415,18 @@ func TestReplayOfATableStampedByAFilerWhoseClockIsAhead(t *testing.T) {
 	require.Nil(t, option.mountOf("/buckets/gold"), "a table from after it")
 }
 
+// A job of the last stream can still run when the next one has started.
+func TestNextStreamLeavesTheStartOfTheLastOne(t *testing.T) {
+	option, fake, process := newTableGateway(t, map[string]*remote_pb.RemoteStorageLocation{
+		"/buckets/gold": {Name: tableStorage, Bucket: "gold-1", Path: "/", MountedAtNs: 30},
+	})
+	unmounted := tableChange(nil, nil, time.Now().Add(time.Minute).UnixNano())
+	fake.ahead = time.Hour
+	require.NoError(t, option.noteStart())
+	require.NoError(t, process(unmounted))
+	require.Nil(t, option.mountOf("/buckets/gold"))
+}
+
 // A creation that is tried again is one mount, which one table brings.
 func TestUnmountAfterACreationTriedAgain(t *testing.T) {
 	option, fake, process := newTableGateway(t, map[string]*remote_pb.RemoteStorageLocation{})
