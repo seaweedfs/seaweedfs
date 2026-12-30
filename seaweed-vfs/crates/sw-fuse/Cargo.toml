@@ -18,3 +18,6 @@ log.workspace = true
 env_logger.workspace = true
 anyhow.workspace = true
 libc.workspace = true
+
+[dev-dependencies]
+tonic.workspace = true
