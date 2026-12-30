@@ -752,3 +752,23 @@ func TestChunkReadErrorThatAnsweredIsNotUnreachable(t *testing.T) {
 		assertOrder(t, ReachableFirst(urls), urls...)
 	}
 }
+
+func BenchmarkReadGzippedChunk(b *testing.B) {
+	payload := testPayload(4 << 10)
+	var zipped bytes.Buffer
+	gz := gzip.NewWriter(&zipped)
+	gz.Write(payload)
+	gz.Close()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sendHeaders(w, zipped.Bytes(), true)
+		w.Write(zipped.Bytes())
+	}))
+	defer server.Close()
+	buffer := make([]byte, len(payload))
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := RetriedFetchChunkData(context.Background(), buffer, []string{server.URL + "/3,abc"}, nil, true, true, 0, "3,abc", nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

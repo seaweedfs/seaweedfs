@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -61,11 +62,20 @@ type processExit struct {
 	// named: this is a named volume's process (Block 1.2): its status 0 is
 	// a claim, judged in choose.
 	named bool
+	// managed: started by the manager (--wish). An outcome is only kept in chosen
+	// until the close is over, and told once, by supervise.
+	managed bool
+	chosen  workspaceExit
+	closeBy time.Time // the end of the time for the close, if a hold keeps to it
+	faults  chan *aFault
+	faulted bool                             // a disk fault ends the process; only the goroutine of supervise has it
+	worked  atomic.Bool                      // the work has returned
+	hold    atomic.Pointer[durable.HostHold] // says if the close was clean, once there is one
 }
 
 func newProcessExit(ctx context.Context) *processExit {
 	startupCtx, cancel := context.WithCancel(ctx)
-	return &processExit{parent: ctx, done: make(chan struct{}), decision: make(chan workspaceExit, 1), startupCtx: startupCtx, startupCancel: cancel}
+	return &processExit{faults: make(chan *aFault, 1), parent: ctx, done: make(chan struct{}), decision: make(chan workspaceExit, 1), startupCtx: startupCtx, startupCancel: cancel}
 }
 
 // INV-WS-STARTUP-RETRY-001: once the resource owner takes shutdown, startup
@@ -99,7 +109,12 @@ func (e *processExit) choose(out workspaceExit) {
 		case e.parent.Err() != nil:
 			out = workspaceExit{reason: "signal"}
 		}
-		if e.observe != nil {
+		e.chosen = out
+		if h := e.hold.Load(); h != nil && e.managed {
+			e.closeBy = time.Now().Add(closeLimit(out)) // one time, for the close itself and for who waits for it
+			h.CloseBy(e.closeBy)
+		}
+		if e.observe != nil && !e.managed {
 			e.observed = e.observe(out)
 		}
 		e.decision <- out // exactly one send fits the buffer without blocking under a provider lock
@@ -110,9 +125,17 @@ func (e *processExit) choose(out workspaceExit) {
 // The original resource owner still drains everything. This outer process
 // owner bounds even a stuck Close or deferred cleanup; main alone calls Exit.
 func run(f flags) int {
+	return runWork(f, func(e *processExit) int { return runVolume(f, e) })
+}
+
+func runWork(f flags, work func(*processExit) int) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-	return superviseProcessFor(ctx, f, func(e *processExit) int { return runVolume(f, e) })
+	e := newProcessExitFor(ctx, f)
+	code := e.superviseWork(ctx, f, work)
+	if !e.faulted { // else that would start the ordinary shutdown, whose last cut may write the record
+		stop()
+	}
+	return code
 }
 
 // INV-WS-STARTUP-RETRY-001: M2 process exit owns the cleanup bound.
@@ -121,16 +144,34 @@ func superviseProcess(ctx context.Context, work func(*processExit) int) int {
 }
 
 func superviseProcessFor(ctx context.Context, f flags, work func(*processExit) int) int {
+	return newProcessExitFor(ctx, f).superviseWork(ctx, f, work)
+}
+
+func newProcessExitFor(ctx context.Context, f flags) *processExit {
 	e := newProcessExit(ctx)
 	e.named = f.namedVolume != ""
+	e.managed = f.wishFile != ""
 	e.observe = func(out workspaceExit) <-chan struct{} { return beginExitDiagnostics(f, out, os.Stderr) }
+	return e
+}
+
+func (e *processExit) superviseWork(ctx context.Context, f flags, work func(*processExit) int) int {
+	return e.supervise(f, func() int { return e.ordinary(ctx, f, work) })
+}
+
+// ordinary is every end that no disk fault made.
+func (e *processExit) ordinary(ctx context.Context, f flags, work func(*processExit) int) int {
 	defer func() {
 		if e.observed != nil {
 			<-e.observed
 		}
 	}()
 	finished := make(chan int, 1)
-	go func() { finished <- work(e) }()
+	go func() {
+		code := work(e)
+		e.worked.Store(true)
+		finished <- code
+	}()
 	var out workspaceExit
 	select {
 	case code := <-finished:
@@ -166,7 +207,7 @@ func superviseProcessFor(ctx context.Context, f flags, work func(*processExit) i
 	case out = <-e.decision:
 	}
 	if out.reason == "named_detached" { // the record is sealed: the close has a bound, then exit 0
-		timer := time.NewTimer(namedDetachedCloseBound)
+		timer := time.NewTimer(e.closeTime(out))
 		defer timer.Stop()
 		return finishWorkspaceExit(out, finished, timer.C)
 	}
@@ -177,9 +218,26 @@ func superviseProcessFor(ctx context.Context, f flags, work func(*processExit) i
 	// A named volume's exit, 0 too (its final cut is confirmed; a close that
 	// does not return changes nothing of that), and every nonzero exit:
 	// the same bounded finish.
-	timer := time.NewTimer(volume.WorkspaceDrainTimeout)
+	timer := time.NewTimer(e.closeTime(out))
 	defer timer.Stop()
 	return finishWorkspaceExit(out, finished, timer.C)
+}
+
+// closeTime is what is left of that time for the one who waits: less than all of it
+// if the word of the choice came late.
+func (e *processExit) closeTime(out workspaceExit) time.Duration {
+	if e.closeBy.IsZero() {
+		return closeLimit(out)
+	}
+	return time.Until(e.closeBy)
+}
+
+// closeLimit is the time that a close has after out was chosen.
+func closeLimit(out workspaceExit) time.Duration {
+	if out.reason == "named_detached" {
+		return namedDetachedCloseBound
+	}
+	return volume.WorkspaceDrainTimeout
 }
 
 // undecided is the exit of a work that returned code with no decision made

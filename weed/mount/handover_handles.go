@@ -238,6 +238,8 @@ func (wfs *WFS) exportFileHandles(e *handoverEncoder, handles []*FileHandle) err
 // fallback for a handle the process has never seen, not a faithful resume).
 // lastListedName is how far the store listing reached, ahead of what the
 // kernel has consumed, so it only makes sense together with the entries.
+// That the directory has left its path here is not copied: the next listing
+// at that path finds it again.
 func (wfs *WFS) captureDirHandles() (records []*hpb.DirHandle, blockers handoverBlockers) {
 	wfs.dhMap.Lock()
 	defer wfs.dhMap.Unlock()

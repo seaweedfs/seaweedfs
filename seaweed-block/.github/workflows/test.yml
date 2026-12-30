@@ -244,6 +244,8 @@ jobs:
           # release up to 4.56 has it). The real-filer tests are told so and
           # judge a rack loss by it. It changes with the pin above.
           echo "CHUNKSTORE_WEED_DEGRADED_GROWTH=1" >>"$GITHUB_ENV"
+          # It also answers for a path from its rules alone (from 4.58 on).
+          echo "CHUNKSTORE_WEED_PLACEMENT_ONLY=1" >>"$GITHUB_ENV"
 
       - name: Real-filer integration tests
         if: matrix.suite == 'process' && steps.scope.outputs.docs_only != '1'

@@ -229,6 +229,7 @@ struct swvfs_inode {
 	 * if it goes away, as of its count; told, if an fsync() or close() has
 	 * failed since the last of them. Under swvfs_lock. */
 	unsigned int writers;
+	unsigned int closing; /* those of them whose RELEASE is under way */
 	struct hlist_node writers_node;
 	bool unsaved;
 	bool told;
@@ -355,10 +356,14 @@ static void swvfs_track_reply(struct swvfs_request *r)
 	if (!r->si)
 		return;
 	ino = r->si->vfs_inode.i_ino;
-	/* A release drops the daemon's buffer even if it could not save it, and a
-	 * flush drops one whose file was replaced. */
+	/* A release drops the daemon's buffer even if it could not save it, unless
+	 * told to keep it, and both drop one whose file was replaced. UNSAVED can
+	 * be about a copied bucket's file with this number. */
 	if (r->req.op == SWVFS_OP_RELEASE && r->reply.error) {
-		swvfs_note_lost(ino, r->si);
+		if (!(r->req.valid & SWVFS_RELEASE_KEEP) ||
+		    r->reply.error == -ESTALE ||
+		    r->reply.nentries != SWVFS_UNSAVED)
+			swvfs_note_lost(ino, r->si);
 	} else if (r->req.op == SWVFS_OP_FLUSH) {
 		if (r->reply.error == -ESTALE)
 			swvfs_note_lost(ino, NULL);
@@ -391,6 +396,19 @@ static void swvfs_track_disconnect(void)
 	}
 }
 
+/* Whether a file of the inode is open for writing, in any mount, that is not being
+ * closed. Under swvfs_lock. */
+static bool swvfs_has_writers(u64 ino)
+{
+	struct swvfs_inode *si;
+
+	hash_for_each_possible(swvfs_writers, si, writers_node, ino) {
+		if (si->vfs_inode.i_ino == ino && si->writers > si->closing)
+			return true;
+	}
+	return false;
+}
+
 /* Queue a request for the daemon without blocking. Returns 0, or -ENOTCONN if
  * no daemon is connected. Pairs with swvfs_wait(); several requests can be in
  * flight at once (the daemon, which is concurrent, replies by tag). */
@@ -409,6 +427,10 @@ static int swvfs_submit(struct swvfs_request *r)
 			      .submitted);
 	r->answered = false;
 	init_completion(&r->done);
+	/* Not earlier: who opens the file later also writes after this RELEASE. */
+	if (r->req.op == SWVFS_OP_RELEASE &&
+	    swvfs_has_writers(r->si->vfs_inode.i_ino))
+		r->req.valid = SWVFS_RELEASE_KEEP;
 	list_add_tail(&r->list, &swvfs_pending);
 	r->on_pending = true;
 	mutex_unlock(&swvfs_lock);
@@ -2671,11 +2693,20 @@ static int seaweedvfs_release_file(struct inode *inode, struct file *file)
 
 	if (!(file->f_mode & FMODE_WRITE))
 		return 0;
-	err = swvfs_buffer_op(file, SWVFS_OP_RELEASE); /* close() ignores it */
 	mutex_lock(&swvfs_lock);
+	si->closing++;
+	mutex_unlock(&swvfs_lock);
+	/* close() ignores the error */
+	err = swvfs_buffer_op(file, SWVFS_OP_RELEASE);
+	mutex_lock(&swvfs_lock);
+	si->closing--;
 	if (err == -ETIMEDOUT) /* no reply, which would have done this */
 		swvfs_note_lost(inode->i_ino, si);
 	if (!--si->writers) {
+		/* Kept for the other writers, which can be those of a copied
+		 * bucket's file: it may go without another word to this inode. */
+		if (err && si->unsaved && !si->told)
+			mapping_set_error(inode->i_mapping, -EIO);
 		hash_del(&si->writers_node);
 		si->unsaved = false;
 		si->told = false;
@@ -3131,6 +3162,7 @@ static struct inode *swvfs_alloc_inode(struct super_block *sb)
 	si->stored = false;
 	si->indexed = 0;
 	si->writers = 0;
+	si->closing = 0;
 	si->unsaved = false;
 	si->told = false;
 	si->save_count = 0;

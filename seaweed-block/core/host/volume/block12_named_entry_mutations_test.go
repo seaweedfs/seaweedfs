@@ -58,6 +58,8 @@ func TestBlock12NamedEntryMutationsNameTheIncarnation(t *testing.T) {
 	s := NewStatusServer(NewAdapterProjectionView(stubProjector{}, "v1", "r1", nil))
 	s.EnableChunkControlEndpoint()
 	s.SetChunkControl(newNamedControlForTest(p, cat, res.Ref))
+	rights := &fakeRights{address: "127.0.0.1:4420"}
+	s.SetVolumeRights(rights)
 	record := func() string {
 		t.Helper()
 		h, _, err := cat.ReadHead(ctx, res.Ref)
@@ -77,6 +79,9 @@ func TestBlock12NamedEntryMutationsNameTheIncarnation(t *testing.T) {
 	}
 	routes := map[string]string{ // each route's own fields, so the request is well formed
 		"/chunk/detach":          `,"plain":true,"timeoutMs":1000`,
+		"/chunk/attach":          `,"expect":"none","host":"h"`,
+		"/chunk/save":            `,"right":"c.1"`,
+		"/chunk/sync":            `,"right":"c.1"`,
 		"/chunk/cut":             ``,
 		"/chunk/schedule/now":    ``,
 		"/chunk/snapshot/delete": `,"name":"s","gen":3`,
@@ -98,7 +103,7 @@ func TestBlock12NamedEntryMutationsNameTheIncarnation(t *testing.T) {
 			}
 		}
 	}
-	if p.cuts != 0 || len(p.kicks) != 0 || record() != before {
+	if len(rights.calls) != 0 || p.cuts != 0 || len(p.kicks) != 0 || record() != before {
 		t.Fatalf("a refused mutation reached the provider (%d cuts, %d kicks) or the record changed", p.cuts, len(p.kicks))
 	}
 	// (id, this epoch): the request passes the gate and meets the entry as

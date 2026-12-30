@@ -416,7 +416,7 @@ func TestBlock12QuietCommandSurvivesASendHold(t *testing.T) {
 	b, w := quietProvider(t, root, cat, ref, "srv-a", period)
 	quietOpen(t, ctx, b, ref, before.Gen)
 	holdEnd := time.Now().Add(600 * time.Millisecond)
-	b.holdSends("v1", holdEnd)
+	b.holdSends("v1", holdEnd, 1, 0)
 	// The first accepted request is the one queued (the worker starts with
 	// the opening's end).
 	if !waitFor(time.Second, func() bool { return b.ScheduleSnapshotNow("v1") }) {

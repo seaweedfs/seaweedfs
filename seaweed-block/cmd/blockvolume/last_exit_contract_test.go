@@ -89,7 +89,7 @@ func TestHolderRDMAReasonsHaveRegisteredClasses(t *testing.T) {
 			t.Errorf("target reason %q absent or misclassified", reason)
 		}
 	}
-	for _, reason := range []string{"nvmet_rdma_module_missing", "nbd_module_missing", "rdma_device_missing", "rdma_bind_address_invalid", "configfs_missing", "nvme_rdma_transport_unsupported", "nvme_rdma_listener_disabled"} {
+	for _, reason := range []string{"nvmet_rdma_module_not_loaded", "nbd_module_not_loaded", "rdma_device_missing", "rdma_bind_address_invalid", "configfs_missing", "nvme_rdma_transport_unsupported", "nvme_rdma_listener_disabled"} {
 		if class, ok := holderExitReasons[reason]; !ok || class != 1 {
 			t.Errorf("preflight reason %q absent or misclassified", reason)
 		}

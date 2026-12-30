@@ -23,8 +23,9 @@ type openAtFiler struct {
 	*chunkstore.MemFiler
 	heads     atomic.Int64
 	armed     atomic.Bool
-	unapplied atomic.Bool // when armed: drop the claim WITHOUT applying it
-	hold      atomic.Bool // the next HEAD update is held before its conditional write; its answer is lost
+	unapplied atomic.Bool            // when armed: drop the claim WITHOUT applying it
+	atHead    atomic.Pointer[func()] // runs when a HEAD update comes to the store
+	hold      atomic.Bool            // the next HEAD update is held before its conditional write; its answer is lost
 	release   chan struct{}
 	heldDone  chan error
 	sent      []string // HEAD update contents, in order
@@ -53,6 +54,9 @@ func (f *openAtFiler) UpdateEntry(ctx context.Context, dir string, e *filerpb.En
 		f.sentMu.Lock()
 		f.sent = append(f.sent, string(e.GetContent()))
 		f.sentMu.Unlock()
+		if at := f.atHead.Load(); at != nil {
+			(*at)()
+		}
 		if f.hold.CompareAndSwap(true, false) {
 			release, done := f.release, f.heldDone
 			go func() {

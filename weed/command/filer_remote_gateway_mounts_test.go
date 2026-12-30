@@ -3,6 +3,7 @@ package command
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"strconv"
 	"sync"
@@ -266,6 +267,52 @@ func TestUnsavedMountEndsWithTheStream(t *testing.T) {
 	require.Nil(t, option.mountOf("/buckets/gold"))
 	require.NoError(t, process(tableEvent(nil)))
 	require.Nil(t, option.mountOf("/buckets/gold"))
+}
+
+type refusingRemote struct {
+	bucketRemote
+	err error
+}
+
+func (r refusingRemote) Make(*remote_pb.RemoteConf) (remote_storage.RemoteStorageClient, error) {
+	return r, nil
+}
+func (r refusingRemote) CreateBucket(string) error { return r.err }
+
+// A creation that fails holds up the changes of all buckets. One that would fail
+// at each try is left out, and the bucket is not mounted.
+func TestBucketWhoseNameIsRefusedIsLeftOut(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		err          error
+		randomSuffix bool
+		leftOut      bool
+	}{
+		{"invalid name", remote_storage.ErrBucketNameInvalid, false, true},
+		{"invalid name with a suffix", remote_storage.ErrBucketNameInvalid, true, true},
+		{"name of another account", remote_storage.ErrBucketNameTaken, false, true},
+		{"the next name has another suffix", remote_storage.ErrBucketNameTaken, true, false},
+		{"no permission", errors.New("access denied"), false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			option, fake, process := newTableGateway(t, map[string]*remote_pb.RemoteStorageLocation{
+				"/buckets/bronze": {Name: tableStorage, Bucket: "bronze", Path: "/"},
+			})
+			remote_storage.RemoteStorageClientMakers[tableStorage] = refusingRemote{bucketRemote{&recordingRemote{}}, fmt.Errorf("create bucket: %w", tc.err)}
+			option.createBucketRandomSuffix = &tc.randomSuffix
+			table := fake.table
+			require.Equal(t, tc.leftOut, process(folderEvent("/buckets", "gold")) == nil)
+			require.NoError(t, process(tableEvent(table)))
+			require.Nil(t, option.mountOf("/buckets/gold"))
+			require.Equal(t, table, fake.table)
+
+			// The bucket of the old name would be deleted next.
+			renamed := folderEvent("/buckets", "gold")
+			renamed.EventNotification.OldEntry = &filer_pb.Entry{Name: "bronze", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}
+			require.Error(t, process(renamed))
+			require.NotNil(t, option.mountOf("/buckets/bronze"))
+		})
+	}
 }
 
 // A deletion whose table could not be saved is tried again with the same mount.
