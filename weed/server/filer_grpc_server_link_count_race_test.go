@@ -197,3 +197,86 @@ func TestRefusedRenameOverAnotherNameKeepsTheCount(t *testing.T) {
 		t.Errorf("the file has %d names, its record counts %d", names, count)
 	}
 }
+
+// overtakenStore overwrites at once. Another filer replaces what is at a path
+// after the read-th read of it from now on.
+type overtakenStore struct {
+	*renameTestStore
+	mu      sync.Mutex
+	path    util.FullPath
+	reads   int
+	replace func()
+}
+
+func (s *overtakenStore) FindEntry(ctx context.Context, p util.FullPath) (*filer.Entry, error) {
+	entry, err := s.renameTestStore.FindEntry(ctx, p)
+	s.mu.Lock()
+	replace := s.replace
+	if p == s.path {
+		s.reads--
+	}
+	if p != s.path || s.reads != 0 {
+		replace = nil
+	}
+	s.mu.Unlock()
+	if replace != nil {
+		replace()
+	}
+	return entry, err
+}
+
+// Another filer writes another file at y while x is renamed over it, and takes
+// y off the file once the rename is through. y is a name of the file by then.
+func TestRenameOverNameReplacedMeanwhile(t *testing.T) {
+	for reads := 1; reads <= 3; reads++ {
+		for _, others := range [][]string{nil, {"z"}} {
+			t.Run(fmt.Sprintf("after read %d, other names %v", reads, others), func(t *testing.T) {
+				store := &overtakenStore{renameTestStore: newMapStore(t).(*renameTestStore)}
+				store.overwritesAtOnce = true
+				h := newLinkingFiler(t, store)
+				r := h.newRound()
+				for _, name := range others {
+					if err := r.link(h.addrA, "x", name); err != nil {
+						t.Fatal(err)
+					}
+				}
+				y := util.NewFullPath(r.dir, "y")
+				replaced := false
+				store.mu.Lock()
+				store.path, store.reads = y, reads
+				store.replace = func() {
+					replaced = true
+					if err := store.InsertEntry(context.Background(), &filer.Entry{FullPath: y}); err != nil {
+						t.Error(err)
+					}
+				}
+				store.mu.Unlock()
+				if err := r.rename("x", "y"); err != nil {
+					t.Fatal(err)
+				}
+				if !replaced {
+					t.Fatal("y was not replaced")
+				}
+				wrapper := h.fsA.filer.Store.(*filer.FilerStoreWrapper)
+				if err := wrapper.DeleteHardLink(context.Background(), y, r.linkId); err != nil {
+					t.Fatal(err)
+				}
+				// the rename itself reads y again after the first read
+				if count, want := r.recordedCount(), int32(1+len(others)); reads == 1 && count != want {
+					t.Errorf("the record counts %d, want %d", count, want)
+				}
+				for _, name := range others {
+					if err := r.unlink(h.addrA, name); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if entry, err := h.shared.FindEntry(context.Background(), y); err != nil || string(entry.HardLinkId) != string(r.linkId) {
+					t.Fatalf("y: %v, %v", entry, err)
+				}
+				if count := r.recordedCount(); count < 1 || r.dataDeleted() {
+					t.Errorf("y is left, the record counts %d, data deleted %v", count, r.dataDeleted())
+				}
+			})
+		}
+	}
+}

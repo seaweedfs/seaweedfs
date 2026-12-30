@@ -944,6 +944,14 @@ func (fsw *FilerStoreWrapper) deleteHardLink(ctx, outerCtx context.Context, p ut
 		}
 		recorded = len(paths)
 		paths = slices.DeleteFunc(paths, func(path string) bool { return path == string(p) })
+		if len(paths) < recorded && fsw.getActualStore(p) == fsw.defaultStore {
+			// a rename may have brought the link back to p since
+			again, err := fsw.linkedPaths(ctx, outerCtx, hardLinkId, []string{string(p)})
+			if err != nil {
+				return err
+			}
+			paths = append(paths, again...)
+		}
 		if names--; counted && entry.HardLinkCounter < names {
 			// the names counted here outlast a count a client left too low
 			entry.HardLinkCounter = names
