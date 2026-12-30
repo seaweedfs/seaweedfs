@@ -980,20 +980,20 @@ impl SeaweedFs {
             return; // the mount root has no parent entry to update
         }
         let (parent, name) = split_path(dir);
-        let mut entry = match self.rt.block_on(self.client.lookup_entry(parent, name)) {
-            Ok(Some(e)) => e,
-            _ => return,
-        };
         let (sec, nsec) = now_unix();
-        if let Some(a) = entry.attributes.as_mut() {
-            a.mtime = sec;
-            a.mtime_ns = nsec;
-            a.ctime = sec;
-            a.ctime_ns = nsec;
-        }
-        let _ = self
-            .rt
-            .block_on(self.client.update_entry(parent, entry, self.signature));
+        let touch = |entry: &mut filer_pb::Entry| {
+            if let Some(a) = entry.attributes.as_mut() {
+                a.mtime = sec;
+                a.mtime_ns = nsec;
+                a.ctime = sec;
+                a.ctime_ns = nsec;
+            }
+            Ok::<(), ()>(())
+        };
+        let _ = self.rt.block_on(
+            self.client
+                .change_entry(parent, name, self.signature, touch),
+        );
     }
 
     /// Attributes for an inode served from an open handle when the path is gone
