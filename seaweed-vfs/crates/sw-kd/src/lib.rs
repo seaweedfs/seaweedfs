@@ -555,10 +555,8 @@ fn unflushed_attr(st: &State, path: &str, entry: &Entry) -> SwvfsAttr {
     let mut attr = attr_from_entry(ino, entry);
     // Each name it was written through has a buffer, which stays when it is saved.
     let bufs = st.bufs.lock().unwrap();
-    let unsaved = |b: &&WriteBuf| b.dirty && b.ino == ino;
-    let others = || bufs.values().filter(unsaved).map(|b| b.stager.size()).max();
-    let own = bufs.get(path).filter(unsaved).map(|b| b.stager.size());
-    if let Some(size) = own.or_else(others) {
+    let unsaved = bufs.values().filter(|b| b.dirty && b.ino == ino);
+    if let Some(size) = unsaved.map(|b| b.stager.size()).max() {
         attr.size = size;
     }
     attr
