@@ -307,6 +307,9 @@ func newEvolvedLayout(schemas []*parquet.Schema, icebergSchema *iceberg.Schema, 
 			}
 			required = required && f.Required()
 		}
+		if first == nil {
+			continue // no file has it: the merged file leaves it out as they do
+		}
 		if absent {
 			if column.Required {
 				return nil, fmt.Errorf("a file lacks the required column %q", column.Name)
@@ -320,9 +323,6 @@ func newEvolvedLayout(schemas []*parquet.Schema, icebergSchema *iceberg.Schema, 
 				}
 			}
 		}
-		if first == nil {
-			continue // no file has it: the merged file leaves it out as they do
-		}
 		if absent && !first.Leaf() && !first.Optional() {
 			return nil, fmt.Errorf("a file lacks the nested column %q, which others require", column.Name)
 		}
@@ -331,8 +331,6 @@ func newEvolvedLayout(schemas []*parquet.Schema, icebergSchema *iceberg.Schema, 
 			// as its files spell it
 		} else if !first.Optional() && (absent || !required) {
 			node = parquet.Optional(first)
-		} else if first.Optional() && !absent && required {
-			node = parquet.Required(first)
 		}
 		base = append(base, evolvedField{Node: node, name: column.Name})
 	}

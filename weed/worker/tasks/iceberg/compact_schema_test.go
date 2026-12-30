@@ -790,6 +790,22 @@ func TestMergeParquetFilesByFieldID(t *testing.T) {
 			}
 			defaulted := name3
 			defaulted.InitialDefault = "d"
+			// left out of the merged file as every file leaves it out, its value is still the reader's to give
+			none := func(fs *fakeFilerServer) {
+				type titleRow struct {
+					Title string `parquet:"title,id(2),optional"`
+					ID    int64  `parquet:"id,id(1)"`
+				}
+				putDataFileRows(t, fs, "a.parquet", []narrowSchemaRow{{1, "a"}})
+				putDataFileRows(t, fs, "b.parquet", []titleRow{{"b", 2}})
+			}
+			for what, third := range map[string]iceberg.NestedField{"default": defaulted, "partition": name3} {
+				data, err := merge(t, newRenamedColumnsSchema(third), mode.lineage, mode.sorted, none, 3)
+				check(t, data, err, []string{"id", "title"}, [][]any{{int64(1), "a"}, {int64(2), "b"}})
+				if schema, _ := mergedValues(t, data); len(schema.Fields()) > 2 && schema.Fields()[2].ID() == 3 {
+					t.Errorf("%s: the merged file has the column no input has", what)
+				}
+			}
 			if _, err := merge(t, newRenamedColumnsSchema(defaulted), mode.lineage, mode.sorted, lacks); err == nil ||
 				!strings.Contains(err.Error(), "initial default") {
 				t.Errorf("a column with an initial default: %v, want a refusal", err)
