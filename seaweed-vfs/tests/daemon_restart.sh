@@ -289,6 +289,7 @@ for transport in "" "--io-uring"; do
     printf 'old' >"$b/e"
     printf 'old' >"$b/f"
     : >"$b/h"
+    : >"$b/j"
     printf 'old' >"$b/sub/g"
     weed_shell "fs.meta.save -o $W/${t}meta /buckets/${t}orig"
     python3 -c 'import sys
@@ -332,6 +333,20 @@ open(sys.argv[1], "wb").write(data.replace(b"orig", b"copy"))' "$W/${t}meta"
     does ok close "buckets/${t}copy/h"
     file close "buckets/${t}orig/h"
     check "and what was written to it" "$(saved "buckets/${t}copy/h")" hhhhh
+    # Nor do hard links to a file and to its copy get mixed up.
+    does ok open "buckets/${t}orig/j"
+    does ok write "buckets/${t}orig/j" 7
+    ln "$b/j" "$b/k"
+    ln "$M2/buckets/${t}orig/j" "$M2/buckets/${t}orig/l"
+    ln "$M2/buckets/${t}copy/j" "$M2/buckets/${t}copy/k"
+    check "a link to the copy has its content" "$(cat "$M/buckets/${t}copy/k")" ""
+    check "the links to the original have the write" "$(cat "$b/k") $(cat "$b/l")" "jjjjjjj jjjjjjj"
+    does ok open "buckets/${t}copy/k"
+    does ok write "buckets/${t}copy/k" 5
+    does ok close "buckets/${t}orig/j"
+    does ok close "buckets/${t}copy/k"
+    check "each is saved with its links" \
+        "$(saved "buckets/${t}orig/l") $(saved "buckets/${t}copy/j")" "jjjjjjj kkkkk"
     # And each of two mounts has one.
     does ok open "buckets/${t}orig/f"
     does ok open "$M2/buckets/${t}copy/f"

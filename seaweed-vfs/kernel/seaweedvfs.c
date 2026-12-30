@@ -224,6 +224,7 @@ struct swvfs_inode {
 		    * rename-stable — see swvfs_iget_key) and the root, except
 		    * for copies (see swvfs_cached_inode). */
 	bool stored; /* a directory whose ino is the stored one */
+	u32 link_id; /* the same for all names of a hard-linked file, or 0 */
 	s64 indexed; /* daemon connection told of a handle (SWVFS_OP_INDEX), or 0 */
 	/* Files open for writing. While there are some, the inode is in
 	 * swvfs_writers, and unsaved says if the daemon has changes that it loses
@@ -1178,7 +1179,7 @@ static int swvfs_status_show(struct seq_file *m, void *v)
 	up_read(&swvfs_sb_sem);
 
 	seq_printf(m, "version: %s\n", SEAWEEDVFS_VERSION);
-	seq_puts(m, "features: stored-dir-ino\n");
+	seq_puts(m, "features: stored-dir-ino link-id\n");
 	seq_printf(m, "daemon: %s\n", connected ? "connected" : "disconnected");
 	seq_printf(m, "transport: %s\n", tp_names[transport]);
 	seq_printf(m, "daemon_uptime_s: %lu\n", uptime);
@@ -1232,6 +1233,9 @@ static void swvfs_apply_attr(struct inode *inode, const struct swvfs_attr *a)
 		 * use — and from there into directory handles, so a recreated
 		 * directory no longer satisfies a stale handle. 0 = unknown. */
 		inode->i_generation = a->rdev;
+		inode->i_rdev = 0;
+	} else if (S_ISREG(a->mode) || S_ISLNK(a->mode)) {
+		SWVFS_I(inode)->link_id = a->rdev;
 		inode->i_rdev = 0;
 	} else {
 		/* a->rdev is the portable new_encode_dev() form (matching
@@ -1752,9 +1756,46 @@ static bool swvfs_cached_at(struct inode *inode, struct inode *dir,
 	return same;
 }
 
-/* Ask the daemon if the name of `alias` still has the number in `a`, and is not
- * just another link of that file: 1, 0 or an error. */
-static int swvfs_is_other_object(struct dentry *alias, const struct swvfs_attr *a)
+static u32 swvfs_link_id(const struct swvfs_attr *a)
+{
+	return S_ISREG(a->mode) || S_ISLNK(a->mode) ? a->rdev : 0;
+}
+
+/* Whether two files with one number are links of one file. A daemon that sends no
+ * ids leaves only the link counts to tell. */
+static bool swvfs_same_link(u32 id, u32 nlink, u32 other_id, u32 other_nlink)
+{
+	return id || other_id ? id == other_id : nlink > 1 && other_nlink > 1;
+}
+
+/* Whether `dentry`, which had what is in `a`, still has it and is not a link of the
+ * file in `is`, which was read later: 1, 0 or an error. */
+static int swvfs_is_copy(struct dentry *dentry, const struct swvfs_attr *a,
+			 const struct swvfs_attr *is)
+{
+	struct swvfs_request *r = swvfs_req_from_dentry(SWVFS_OP_LOOKUP, dentry);
+	const struct swvfs_attr *now;
+	int err;
+
+	if (IS_ERR(r))
+		return PTR_ERR(r);
+	now = &r->reply.attr;
+	err = swvfs_send(r);
+	if (err == -ENOENT ||
+	    (!err && (now->ino != a->ino || ((now->mode ^ a->mode) & S_IFMT))))
+		err = -ESTALE;
+	if (!err)
+		err = S_ISDIR(a->mode) ||
+		      !swvfs_same_link(swvfs_link_id(is), is->nlink,
+				       swvfs_link_id(now), now->nlink);
+	swvfs_free_req(r);
+	return err;
+}
+
+/* Ask the daemon if the name of `alias` still has the number that it gave with `a`
+ * for `dentry`, and is not just another link of that file: 1, 0 or an error. */
+static int swvfs_is_other_object(struct dentry *alias, struct dentry *dentry,
+				 const struct swvfs_attr *a)
 {
 	struct swvfs_request *r = swvfs_req_from_dentry(SWVFS_OP_LOOKUP, alias);
 
@@ -1765,7 +1806,7 @@ static int swvfs_is_other_object(struct dentry *alias, const struct swvfs_attr *
 		bool moved;
 
 		if (!err && is->ino == a->ino && !((is->mode ^ a->mode) & S_IFMT)) {
-			err = S_ISDIR(a->mode) || is->nlink < 2 || a->nlink < 2;
+			err = swvfs_is_copy(dentry, a, is);
 			swvfs_free_req(r);
 			return err;
 		}
@@ -1788,7 +1829,7 @@ static int swvfs_is_other_object(struct dentry *alias, const struct swvfs_attr *
 	return PTR_ERR(r);
 }
 
-/* The cached inode for the entry `name` of `dir`, or NULL if it needs a new one,
+/* The cached inode for the entry `dentry` of `dir`, or NULL if it needs a new one,
  * with *copy as its ident.
  *
  * A number that is cached under another name does not say that this is the same
@@ -1799,7 +1840,7 @@ static int swvfs_is_other_object(struct dentry *alias, const struct swvfs_attr *
  * would be written to the copy. So ask if the other name still has the number.
  * Without `ask`, this is -EAGAIN. */
 static struct inode *swvfs_cached_inode(struct inode *dir,
-					const struct qstr *name,
+					struct dentry *dentry,
 					const struct swvfs_attr *a, bool ask,
 					u64 *copy)
 {
@@ -1809,8 +1850,10 @@ static struct inode *swvfs_cached_inode(struct inode *dir,
 
 	while ((inode = swvfs_next_inode(dir->i_sb, a->ino, &from))) {
 		if (inode->i_nlink && !((inode->i_mode ^ a->mode) & S_IFMT) &&
-		    ((!S_ISDIR(a->mode) && a->nlink > 1 && inode->i_nlink > 1) ||
-		     swvfs_cached_at(inode, dir, name)))
+		    ((!S_ISDIR(a->mode) &&
+		      swvfs_same_link(swvfs_link_id(a), a->nlink,
+				      SWVFS_I(inode)->link_id, inode->i_nlink)) ||
+		     swvfs_cached_at(inode, dir, &dentry->d_name)))
 			return inode;
 		iput(inode);
 	}
@@ -1828,7 +1871,7 @@ static struct inode *swvfs_cached_inode(struct inode *dir,
 		/* Removed here, it was not renamed. */
 		if (inode->i_nlink && !((inode->i_mode ^ a->mode) & S_IFMT)) {
 			while ((alias = swvfs_next_alias(inode, alias))) {
-				other = swvfs_is_other_object(alias, a);
+				other = swvfs_is_other_object(alias, dentry, a);
 				if (other)
 					break;
 			}
@@ -1893,7 +1936,7 @@ static struct dentry *swvfs_splice(struct inode *dir, struct dentry *dentry,
 			return ERR_PTR(-EINTR);
 	}
 	if (!S_ISDIR(a->mode) || (a->mode & SWVFS_MODE_STORED_INO))
-		inode = swvfs_cached_inode(dir, &dentry->d_name, a, ask, &copy);
+		inode = swvfs_cached_inode(dir, dentry, a, ask, &copy);
 	if (!inode)
 		inode = swvfs_iget(dir->i_sb, a, dir, &dentry->d_name, copy,
 				   false);
@@ -3345,6 +3388,7 @@ static struct inode *swvfs_alloc_inode(struct super_block *sb)
 	atomic_set(&si->cache_gen, 0);
 	si->ident = 0;
 	si->stored = false;
+	si->link_id = 0;
 	si->indexed = 0;
 	si->writers = 0;
 	si->unsaved = false;
