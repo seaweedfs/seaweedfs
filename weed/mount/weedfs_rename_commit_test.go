@@ -92,7 +92,7 @@ func TestChangesInARenamedDirectoryReachItHere(t *testing.T) {
 		return fuse.OK
 	}
 	t.Cleanup(func() {
-		fh.formerEnd.settle(t)
+		fh.formerEnd.awaitDrops(t)
 		kernelEntryNotify, kernelInodeNotify = oldEntry, oldInode
 	})
 	wfs.fuseServer = &fuse.Server{}

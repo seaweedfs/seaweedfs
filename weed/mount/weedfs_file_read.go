@@ -48,8 +48,8 @@ func (wfs *WFS) Read(cancel <-chan struct{}, in *fuse.ReadIn, buff []byte) (fuse
 	}
 
 	buffered := in.ReadFlags&fuse.READ_LOCKOWNER == 0
-	if buffered {
-		fh.formerEnd.readBegins(int64(in.Offset), int64(in.Size))
+	if buffered && fh.formerEnd.readBegins(int64(in.Offset), int64(in.Size)) {
+		go fh.tellLonger() // a notify can wait for this read
 	}
 	fhActiveLock := fh.wfs.fhLockTable.AcquireLock("Read", fh.fh, util.SharedLock)
 	defer func() { fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock) }()

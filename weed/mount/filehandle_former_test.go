@@ -63,23 +63,24 @@ func (f *formerTest) openFile() {
 // settle waits for the pages that are being dropped.
 func (f *formerTest) settle() {
 	for _, end := range f.ends {
-		end.settle(f.t)
+		end.awaitDrops(f.t)
 	}
 }
 
-// settle waits until no page is being dropped, which calls kernelInodeNotify.
-func (f *formerEnd) settle(t *testing.T) {
+// awaitDrops waits until no page is being dropped, which calls kernelInodeNotify.
+func (f *formerEnd) awaitDrops(t *testing.T) {
+	for deadline := time.Now().Add(10 * time.Second); f.dropping(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Error("a page is still being dropped")
+			return
+		}
+	}
+}
+
+func (f *formerEnd) dropping() bool {
 	f.mu.Lock()
-	settled := f.settled
-	f.mu.Unlock()
-	if settled == nil {
-		return
-	}
-	select {
-	case <-settled:
-	case <-time.After(10 * time.Second):
-		t.Error("a page is still being dropped")
-	}
+	defer f.mu.Unlock()
+	return len(f.pages) > 0 || f.settled != nil
 }
 
 func (f *formerTest) replace(fill byte, size int) {
@@ -552,6 +553,7 @@ func TestAPeersLongerFileUnderWritesFromHereDropsThePageItEndedIn(t *testing.T) 
 		return &filer_pb.FileChunk{FileId: fmt.Sprintf("1,%02x00000001", key), Offset: offset, Size: uint64(size), ModifiedTsNs: int64(key)}
 	}
 	f := newFormerTest(t, 'a', 0)
+	f.wfs.attrValidSec = 60
 	f.wfs.option.ConcurrentWriteMerge = true
 	fh := f.wfs.GetHandle(FileHandleId(f.fh))
 	fh.SetEntry(chunked(100, chunk(1, 0, 100)))
@@ -578,13 +580,6 @@ func TestAPeersLongerFileUnderWritesFromHereDropsThePageItEndedIn(t *testing.T) 
 	}
 }
 
-// setFormerEndWait changes how long the kernel waits to be told of a longer file.
-func setFormerEndWait(t *testing.T, wait time.Duration) {
-	saved := formerEndWait
-	formerEndWait = wait
-	t.Cleanup(func() { formerEndWait = saved })
-}
-
 // Until the page is gone, the kernel is told the size before. A program that
 // opens the file after the other client closed it finds all of it: the open
 // waits.
@@ -592,8 +587,8 @@ func TestTheKernelHearsOfALongerFileOnceThePageIsGone(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("on Linux only")
 	}
-	setFormerEndWait(t, time.Minute)
 	f := newFormerTest(t, 'a', 100)
+	f.wfs.attrValidSec = 60
 	asks := map[string]func() uint64{
 		"GETATTR": func() uint64 { return f.getAttr().Size },
 		"LOOKUP": func() uint64 {
@@ -647,8 +642,8 @@ func TestEachLongerFileDropsThePageTheKernelEndsIn(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("on Linux only")
 	}
-	setFormerEndWait(t, time.Minute)
 	f := newFormerTest(t, 'a', 100)
+	f.wfs.attrValidSec = 60
 	page := kernelAttrNotify{inode: f.inode, length: int64(os.Getpagesize())}
 	wantPages := func(when string, pages int) {
 		t.Helper()
@@ -714,17 +709,11 @@ func TestAPageBeingReadIsNotDropped(t *testing.T) {
 				return len(fh.formerEnd.reads) == 1 || tc.flags != 0
 			})
 			fh.takePeerEntry(formerTestEntry('b', 5*page, f.mtime+1))
-			var sent []kernelAttrNotify
-			f.until("the page is seen to", func() bool {
-				sent = append(sent, f.fileNotifies()...)
-				fh.formerEnd.mu.Lock()
-				defer fh.formerEnd.mu.Unlock()
-				return fh.formerEnd.drops == 0
-			})
 			f.wfs.fhLockTable.ReleaseLock(fh.fh, lock)
 			<-answered
-			sent = append(sent, f.notified()...)
-			if dropped := sent[0].off == int64(2*page); dropped != tc.dropped {
+			f.settle()
+			sent := f.fileNotifies()
+			if dropped := len(sent) > 0 && sent[0].off == int64(2*page); dropped != tc.dropped {
 				t.Fatalf("notifies %+v, want one for the page: %t", sent, tc.dropped)
 			}
 			if len(fh.formerEnd.reads) != 0 {
@@ -734,14 +723,81 @@ func TestAPageBeingReadIsNotDropped(t *testing.T) {
 	}
 }
 
+// The kernel asks for a page only if it does not have it. So a read of the page
+// ends the wait, also when the notify for it waits for that read or for the one of
+// another file.
+func TestAReadOfThePageEndsTheWait(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("on Linux only")
+	}
+	page := os.Getpagesize()
+	for _, sent := range []bool{true, false} {
+		t.Run(fmt.Sprintf("notify sent %t", sent), func(t *testing.T) {
+			f := newFormerTest(t, 'a', page+100)
+			f.wfs.attrValidSec = 60
+			dropping, answered := make(chan struct{}), make(chan struct{})
+			if sent {
+				f.duringPageDrop(func() { close(dropping); <-answered })
+			} else {
+				f.wfs.kernelNotifies.sending.Lock()
+			}
+			f.replace('b', page+300)
+			if sent {
+				<-dropping
+			}
+			b := bytes.Repeat([]byte{'b'}, page)
+			f.read("the page before", 0, page, 0, b, fuse.OK)
+			if attr := f.getAttr(); attr.Size != uint64(page+100) {
+				t.Errorf("attribute reply size %d after a read of another page, want %d", attr.Size, page+100)
+			}
+			canceled := make(chan struct{})
+			close(canceled)
+			f.openWithin(10*time.Second, canceled)
+			f.read("the page", page, page, 0, b[:300], fuse.OK)
+			if attr := f.getAttr(); attr.Size != uint64(page+300) {
+				t.Errorf("attribute reply size %d after a read of the page, want %d", attr.Size, page+300)
+			}
+			f.openWithin(10*time.Second, nil)
+			if close(answered); !sent {
+				f.wfs.kernelNotifies.sending.Unlock()
+			}
+			f.settle()
+			pages := 0
+			for _, n := range f.fileNotifies() {
+				if n.off >= 0 {
+					pages++
+				}
+			}
+			if want := map[bool]int{true: 1}[sent]; pages != want {
+				t.Errorf("%d notifies for the page, want %d", pages, want)
+			}
+		})
+	}
+}
+
+// openWithin opens the file, which is not to take as long as limit.
+func (f *formerTest) openWithin(limit time.Duration, cancel <-chan struct{}) {
+	f.t.Helper()
+	opened := make(chan struct{})
+	go func() {
+		defer close(opened)
+		f.wfs.Open(cancel, &fuse.OpenIn{InHeader: fuse.InHeader{NodeId: f.inode}, Flags: syscall.O_RDWR}, &fuse.OpenOut{})
+	}()
+	select {
+	case <-opened:
+	case <-time.After(limit):
+		f.t.Fatal("the open waits")
+	}
+}
+
 // While a handover has the FUSE server stopped, the kernel could wait for a read of
 // the page that no one answers.
 func TestAPageIsNotDroppedDuringAHandover(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("on Linux only")
 	}
-	setFormerEndWait(t, time.Minute)
 	f := newFormerTest(t, 'a', 100)
+	f.wfs.attrValidSec = 60
 	if err := f.wfs.holdKernelNotifies(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -767,15 +823,16 @@ func TestAPageIsNotDroppedDuringAHandover(t *testing.T) {
 	}
 }
 
-// The kernel may not get to it, with a read of the page on its way. That holds
-// back the new size only for a moment.
-func TestAPageInUseHoldsBackTheSizeOnlyForAMoment(t *testing.T) {
+// The kernel may not get to it, busy with the notify for another file. That holds
+// back the new size no longer than an attribute reply counts.
+func TestAPageNotDroppedHoldsBackTheSizeOnlyForAMoment(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("on Linux only")
 	}
 	f := newFormerTest(t, 'a', 100)
-	read := make(chan struct{})
-	f.duringPageDrop(func() { <-read })
+	f.wfs.attrValidSec = 1
+	taken := make(chan struct{})
+	f.duringPageDrop(func() { <-taken })
 	f.replace('b', 200)
 	f.openFile() // waits
 	if attr := f.getAttr(); attr.Size != 200 {
@@ -785,10 +842,8 @@ func TestAPageInUseHoldsBackTheSizeOnlyForAMoment(t *testing.T) {
 	if attr := f.getAttr(); attr.Size != 300 {
 		t.Fatalf("attribute reply size %d after another change, want 300", attr.Size)
 	}
-	end := &f.wfs.GetHandle(FileHandleId(f.fh)).formerEnd
-	settled := end.settled
-	close(read)
-	<-settled
+	close(taken)
+	f.settle()
 	pages := 0
 	for _, sent := range f.fileNotifies() {
 		if sent.off != -1 {
@@ -799,7 +854,7 @@ func TestAPageInUseHoldsBackTheSizeOnlyForAMoment(t *testing.T) {
 		t.Fatalf("%d notifies for the page, want the one that waited", pages)
 	}
 
-	setFormerEndWait(t, time.Minute)
+	f.wfs.attrValidSec = 60
 	f.duringPageDrop(func() {
 		if attr := f.getAttr(); attr.Size != 300 {
 			t.Errorf("attribute reply size %d while the page is dropped, want 300", attr.Size)
@@ -816,8 +871,8 @@ func TestALongerFileWrittenHereIsNotHeldBack(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("on Linux only")
 	}
-	setFormerEndWait(t, time.Minute)
 	f := newFormerTest(t, 'a', 100)
+	f.wfs.attrValidSec = 60
 	fh := f.wfs.GetHandle(FileHandleId(f.fh))
 	f.duringPageDrop(func() {
 		fh.changedHere()

@@ -103,7 +103,7 @@ func (wfs *WFS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut)
 			}
 		}
 		// Else the kernel would drop the reply when it asks for the size next.
-		fileHandle.formerEnd.await()
+		fileHandle.formerEnd.await(cancel)
 		out.Fh = uint64(openFh)
 		openFlags |= wfs.appendDirectIOFlag(in.Flags)
 		out.OpenFlags = openFlags
