@@ -3,6 +3,8 @@
 package mount
 
 import (
+	"context"
+	"os"
 	"runtime"
 	"slices"
 	"syscall"
@@ -11,6 +13,7 @@ import (
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -177,20 +180,45 @@ func TestInodeOfARenamedDirectoryDoesNotLeadToALaterOne(t *testing.T) {
 }
 
 // The kernel can learn of the other directory from a listing of the parent as
-// well, without a lookup.
+// well, without a lookup. But the handle can also have read an entry before the
+// rename, of a directory the renamed one replaced.
 func TestInodeOfARenamedDirectoryDoesNotLeadToAListedOne(t *testing.T) {
-	wfs := newInvalidateTestWFS(t)
-	before := wfs.inodeToPath.Lookup(oldDirName, 1, true, false, dirNumber, true)
-	wfs.inodeToPath.Lookup(newDirName, 1, true, false, dirNumber, true)
-	peerRenamesDir(wfs, oldDirName, newDirName)
-	for _, tc := range []struct {
-		number uint64
-		path   util.FullPath
-	}{{dirNumber, newDirName}, {dirNumber + 10, ""}} {
-		wfs.inodeToPath.LookupListed(newDirName, 1, true, false, tc.number)
-		if path, _ := wfs.inodeToPath.GetPath(before); path != tc.path {
-			t.Errorf("after a listing with directory %d, the earlier inode leads to %q, want %q", tc.number, path, tc.path)
-		}
+	const other = dirNumber + 10
+	for name, tc := range map[string]struct {
+		listed, now uint64 // the directory in the listing, and the one that has the name
+		path        util.FullPath
+	}{
+		"itself":           {dirNumber, dirNumber, newDirName},
+		"a later one":      {other, other, ""},
+		"one it was over":  {other, dirNumber, newDirName},
+		"one before later": {other, other + 1, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			wfs := newInvalidateTestWFS(t)
+			wfs.dhMap = NewDirectoryHandleToInode()
+			parent := wfs.inodeToPath.Lookup("/run", 1, true, false, 7, true)
+			before := wfs.inodeToPath.Lookup(oldDirName, 1, true, false, dirNumber, true)
+			wfs.inodeToPath.Lookup(newDirName, 1, true, false, dirNumber, true)
+			peerRenamesDir(wfs, oldDirName, newDirName)
+			entryOf := func(number uint64) *filer.Entry {
+				return &filer.Entry{FullPath: newDirName, Attr: filer.Attr{Mode: os.ModeDir | 0o755, Inode: number}}
+			}
+			if err := wfs.metaCache.InsertEntry(context.Background(), entryOf(tc.now), 0); err != nil {
+				t.Fatal(err)
+			}
+			wfs.inodeToPath.MarkChildrenCached("/run")
+
+			dhid, dh := wfs.AcquireDirectoryHandle()
+			dh.entryStream = append(dh.entryStream, entryOf(tc.listed), &filer.Entry{FullPath: "/run/z"})
+			sink := &benchSink{plus: true, takesRef: true, sinkLimit: 1}
+			in := &fuse.ReadIn{InHeader: fuse.InHeader{NodeId: parent}, Fh: uint64(dhid), Offset: directoryStreamBaseOffset, Size: 4096}
+			if code := wfs.doReadDirectory(context.Background(), in, sink, true); code != fuse.OK || sink.count != 1 {
+				t.Fatalf("the listing: %v, %d entries", code, sink.count)
+			}
+			if path, _ := wfs.inodeToPath.GetPath(before); path != tc.path {
+				t.Errorf("the earlier inode leads to %q, want %q", path, tc.path)
+			}
+		})
 	}
 }
 

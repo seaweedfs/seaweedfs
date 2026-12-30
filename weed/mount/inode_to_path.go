@@ -330,11 +330,29 @@ func (i *InodeToPath) Lookup(path util.FullPath, unixTime int64, isDirectory boo
 func (i *InodeToPath) LookupListed(path util.FullPath, unixTime int64, isDirectory bool, isHardlink bool, possibleInode uint64) uint64 {
 	i.Lock()
 	defer i.Unlock()
-	inode := i.lookup(path, unixTime, isDirectory, isHardlink, possibleInode, true)
-	if d := i.dirStates[inode]; d != nil {
-		i.partFrom(d, possibleInode)
+	return i.lookup(path, unixTime, isDirectory, isHardlink, possibleInode, true)
+}
+
+// ListedAnother reports whether a listing with the directory stored with the
+// number fileInode at path may tell of one that took the name since
+// joinSeenDirectory. The entry can also be from before that: only what has the
+// name now tells, see FoundDirectory.
+func (i *InodeToPath) ListedAnother(path util.FullPath, fileInode uint64) bool {
+	i.RLock()
+	defer i.RUnlock()
+	d := i.dirStateOf(path)
+	return d != nil && slices.ContainsFunc(d.heldAs, func(inode uint64) bool { return i.dirStates[inode].fileInode != fileInode })
+}
+
+// FoundDirectory notes that the directory at path is the one stored with the
+// number fileInode, as a lookup does.
+func (i *InodeToPath) FoundDirectory(path util.FullPath, fileInode uint64) {
+	i.Lock()
+	defer i.Unlock()
+	if d := i.dirStateOf(path); d != nil {
+		i.partFrom(d, fileInode)
+		d.fileInode, d.fileInodeNs = fileInode, time.Now().UnixNano()
 	}
-	return inode
 }
 
 // lookup requires the table lock.
