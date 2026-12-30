@@ -196,3 +196,46 @@ func TestLockLostWhileTheNamesAreLookedUp(t *testing.T) {
 	_, err := store.KvGet(ctx, id)
 	require.NoError(t, err, "another filer may have counted a name since")
 }
+
+// Another filer moves a name after this one has read it and before it has the
+// lock of the file: the name is not taken off the file a second time.
+func TestNameMovedBeforeItsFileIsLocked(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		take func(wrapper *FilerStoreWrapper, read *Entry) error
+	}{
+		{"delete", func(wrapper *FilerStoreWrapper, read *Entry) error {
+			return wrapper.DeleteEntry(context.Background(), "/d/x")
+		}},
+		{"delete of the entry read", func(wrapper *FilerStoreWrapper, read *Entry) error {
+			return wrapper.DeleteOneEntry(context.Background(), read)
+		}},
+		{"insert", func(wrapper *FilerStoreWrapper, read *Entry) error {
+			return wrapper.InsertEntry(context.Background(), &Entry{FullPath: "/d/x", Attr: Attr{Mode: 0o644}})
+		}},
+		{"update over the entry read", func(wrapper *FilerStoreWrapper, read *Entry) error {
+			return wrapper.UpdateEntryReplaces(context.Background(), &Entry{FullPath: "/d/x", Attr: Attr{Mode: 0o644}}, read)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newStubFilerStore()
+			id := linkedFile(t, store, "/d/x", "/d/y")
+			wrapper, other := countingWrapper(store), countingWrapper(store)
+			ctx := context.Background()
+			read, err := wrapper.FindEntry(ctx, "/d/x")
+			require.NoError(t, err)
+			moved := false
+			wrapper.linkLock = func(context.Context, HardLinkId) (func(), func() bool, error) {
+				if !moved {
+					moved = true
+					require.NoError(t, other.InsertEntry(WithMovedLink(ctx, "/d/x"), linkName(id, "/d/z", 2)))
+					require.NoError(t, other.DeleteEntry(context.WithValue(ctx, "OP", "MV"), "/d/x"))
+				}
+				return func() {}, func() bool { return true }, nil
+			}
+			require.NoError(t, tc.take(wrapper, read))
+			require.True(t, moved)
+			checkNames(t, wrapper, 2, "/d/y", "/d/z")
+		})
+	}
+}

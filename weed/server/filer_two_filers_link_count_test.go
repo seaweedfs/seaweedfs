@@ -475,6 +475,78 @@ func TestLinkedFilesWrittenOverEachOther(t *testing.T) {
 	}
 }
 
+// One filer stores a name of a linked file, or moves it, while another takes the
+// name off the file. The names that are left are counted, whoever is first.
+func TestNameTakenOffWhileAnotherFilerStoresIt(t *testing.T) {
+	rename := func(ctx context.Context, r *linkedRound, x, z string) error {
+		_, err := r.h.fsB.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{OldDirectory: r.dir, OldName: x, NewDirectory: r.dir, NewName: z})
+		return err
+	}
+	update := func(ctx context.Context, r *linkedRound, x, _ string) error {
+		entry, err := r.lookup(r.h.addrB, x)
+		if err != nil {
+			return err
+		}
+		entry.Attributes.Mtime++
+		_, err = r.h.fsB.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{Directory: r.dir, Entry: entry})
+		return err
+	}
+	unlink := func(r *linkedRound, x string) error { return r.unlink(r.h.addrA, x) }
+	replace := func(r *linkedRound, x string) error {
+		return r.create(r.h.addrA, &filer_pb.Entry{Name: x, Attributes: raceFileAttributes(), Content: []byte("new")}, false)
+	}
+	for _, tc := range []struct {
+		name    string
+		store   func(ctx context.Context, r *linkedRound, x, z string) error
+		takeOff func(r *linkedRound, x string) error
+		moved   bool
+	}{
+		{"unlink during rename", rename, unlink, true},
+		{"replace during rename", rename, replace, true},
+		{"unlink during update", update, unlink, false},
+		{"replace during update", update, replace, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newLinkingFilers(t, newMapStore(t))
+			r := h.newRound()
+			x, z := r.nameOwnedBy("a", h.addrA), r.nameOwnedBy("z", h.addrA)
+			if err := r.link(h.addrA, "x", x); err != nil {
+				t.Fatal(err)
+			}
+			written := x
+			if tc.moved {
+				written = z
+			}
+			pause := newPausePoint(util.NewFullPath(r.dir, written), nil)
+			stored, takenOff := make(chan error, 1), make(chan error, 1)
+			go func() { stored <- tc.store(context.WithValue(context.Background(), pauseKey{}, pause), r, x, z) }()
+			select {
+			case <-pause.reached:
+			case err := <-stored:
+				t.Fatalf("ended without a write of %s: %v", written, err)
+			}
+			go func() { takenOff <- tc.takeOff(r, x) }()
+			time.Sleep(200 * time.Millisecond) // it waits for the other filer
+			close(pause.resume)
+			if err := <-stored; err != nil {
+				t.Error(err)
+			}
+			if err := <-takenOff; err != nil {
+				t.Error(err)
+			}
+			names := int32(0)
+			for _, name := range []string{"x", "y", x, z} {
+				if entry, err := h.shared.FindEntry(context.Background(), util.NewFullPath(r.dir, name)); err == nil && bytes.Equal(entry.HardLinkId, r.linkId) {
+					names++
+				}
+			}
+			if count := r.recordedCount(); count != names {
+				t.Errorf("the file has %d names, its record counts %d", names, count)
+			}
+		})
+	}
+}
+
 // A filer that stalls past its lease does not write the count it read before.
 func TestLinkIsNotCountedUnderALostLock(t *testing.T) {
 	h := newLinkingFilers(t, newMapStore(t))
