@@ -59,6 +59,9 @@ pub struct DiskLocation {
     // to the master so balancing can see real disk fullness, not just slot counts.
     pub disk_total_bytes: AtomicU64,
     pub disk_free_bytes: AtomicU64,
+    /// As of the last heartbeat, a write to one of the volumes had been running
+    /// for longer than STALLED_WRITE_TIME.
+    pub write_stalled: AtomicBool,
     pub min_free_space: MinFreeSpace,
     /// Go's `DiskLocation.loadGuard`: the server's copy-claim set. A scan
     /// skips a claimed vid outright and claims any other through its load,
@@ -189,6 +192,7 @@ impl DiskLocation {
             reserved_space: Arc::default(),
             disk_total_bytes: AtomicU64::new(0),
             disk_free_bytes: AtomicU64::new(0),
+            write_stalled: AtomicBool::new(false),
             min_free_space,
             load_guard: None,
             store_dirs: Vec::new(),

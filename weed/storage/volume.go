@@ -75,6 +75,9 @@ type Volume struct {
 	asyncWorkerClosed bool
 
 	pendingWrites pendingWrites
+	// writingSince is when the write, delete or batch that holds
+	// dataFileSyncLock began, in unix nanoseconds, and 0 without one.
+	writingSince atomic.Int64
 
 	lastModifiedTsSeconds    uint64         // unix time in seconds
 	lastAppendAtNs           uint64         // unix time in nanoseconds

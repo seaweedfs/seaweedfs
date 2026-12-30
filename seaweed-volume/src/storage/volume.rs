@@ -2161,6 +2161,26 @@ pub(crate) struct VolumeIo {
     last_compact_revision: u16,
 }
 
+/// How long a write may take before heartbeats report its disk as stalled, for
+/// the master to assign volumes on others.
+pub(crate) const STALLED_WRITE_TIME: Duration = Duration::from_secs(5);
+
+fn unix_nanos() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as i64
+}
+
+/// Clears `writing_since` when the write is done, however it ends.
+struct Writing<'a>(&'a AtomicI64);
+
+impl Drop for Writing<'_> {
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::Relaxed);
+    }
+}
+
 pub struct Volume {
     pub id: VolumeId,
     dir: String,
@@ -2185,6 +2205,9 @@ pub struct Volume {
     /// readers of this volume do not wait on it. Lock order is
     /// `data_file_sync_lock` -> `data_file_access_control` -> `io`.
     data_file_sync_lock: std::sync::Mutex<()>,
+    /// When the write, delete or batch that holds `data_file_sync_lock` began,
+    /// in unix nanoseconds, and 0 without one. Mirrors Go's writingSince.
+    writing_since: AtomicI64,
 
     pending_writes: Arc<PendingWrites>,
 
@@ -2476,6 +2499,7 @@ impl Volume {
             needle_map_kind,
             data_file_access_control: Arc::new(DataFileAccessControl::default()),
             data_file_sync_lock: std::sync::Mutex::new(()),
+            writing_since: AtomicI64::new(0),
             pending_writes: Arc::default(),
             super_block: RwLock::new(SuperBlock {
                 replica_placement: replica_placement.unwrap_or_default(),
@@ -2544,6 +2568,7 @@ impl Volume {
             needle_map_kind: NeedleMapKind::InMemory,
             data_file_access_control: Arc::new(DataFileAccessControl::default()),
             data_file_sync_lock: std::sync::Mutex::new(()),
+            writing_since: AtomicI64::new(0),
             pending_writes: Arc::default(),
             super_block: RwLock::new(SuperBlock::default()),
             no_write: AtomicU8::new(0),
@@ -2577,6 +2602,28 @@ impl Volume {
     /// everywhere else: sync lock first, then the write lease, then `io`.
     pub(crate) fn data_file_sync_lock(&self) -> &std::sync::Mutex<()> {
         &self.data_file_sync_lock
+    }
+
+    /// Callers hold `data_file_sync_lock` for longer than the result.
+    fn begin_writing(&self) -> Writing<'_> {
+        self.writing_since.store(unix_nanos(), Ordering::Relaxed);
+        Writing(&self.writing_since)
+    }
+
+    /// Whether a write has been running for longer than STALLED_WRITE_TIME.
+    pub(crate) fn write_stalled(&self) -> bool {
+        let since = self.writing_since.load(Ordering::Relaxed);
+        since != 0 && unix_nanos() - since > STALLED_WRITE_TIME.as_nanos() as i64
+    }
+
+    #[cfg(test)]
+    pub(crate) fn age_write_for_test(&self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.writing_since.load(Ordering::Relaxed) == 0 {
+            assert!(Instant::now() < deadline, "no write has begun");
+            std::thread::yield_now();
+        }
+        self.writing_since.store(1, Ordering::Relaxed);
     }
 
     pub(crate) fn is_instance(&self, instance: &Arc<DataFileAccessControl>) -> bool {
@@ -3933,6 +3980,7 @@ impl Volume {
         pending: Option<&PendingWrite>,
     ) -> Result<Result<(u64, Size, bool), VolumeError>, VolumeError> {
         let _sync_guard = self.data_file_sync_lock.lock().unwrap();
+        let _writing = self.begin_writing();
         let _guard = self.data_file_access_control.write_lock();
         let mut io = self.io.write().unwrap();
         if is_cancelled_write(pending) {
@@ -3975,6 +4023,7 @@ impl Volume {
         // the write-side guards are dropped for the sync itself, so reads of
         // this volume do not wait on fsync.
         let _sync_guard = self.data_file_sync_lock.lock().unwrap();
+        let _writing = self.begin_writing();
         let mut results = Vec::with_capacity(writes.len());
         let mut rest = writes;
         while !rest.is_empty() {
@@ -4865,6 +4914,7 @@ impl Volume {
         self.check_deletable()?;
         self.cancel_pending_writes(n.id, n.cookie);
         let _sync_guard = self.data_file_sync_lock.lock().unwrap();
+        let _writing = self.begin_writing();
         let staged = {
             let _guard = self.data_file_access_control.write_lock();
             let mut io = self.io.write().unwrap();
@@ -6801,6 +6851,7 @@ impl Volume {
         size: Size,
     ) -> Result<(), VolumeError> {
         let _sync_guard = self.data_file_sync_lock.lock().unwrap();
+        let _writing = self.begin_writing();
         let _guard = self.data_file_access_control.write_lock();
         // nm.put on a read-only volume fails only after the blob is appended to .dat.
         if self.is_read_only() {

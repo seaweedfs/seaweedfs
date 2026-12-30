@@ -307,7 +307,8 @@ impl Store {
     /// they do not share one disk's write bandwidth, then the most free slots
     /// (load-balance) of the given disk type. Matches Go's FindFreeLocation:
     /// accounts for EC shards when computing free slots. A disk where a volume
-    /// is still being created comes after the others: it may hang.
+    /// is still being created comes after the others: it may hang. A stalled disk
+    /// is the last choice.
     fn find_free_location(
         &self,
         disk_type: &DiskType,
@@ -317,7 +318,7 @@ impl Store {
         use crate::storage::erasure_coding::ec_shard::DATA_SHARDS_COUNT;
 
         let volume_size_limit = self.volume_size_limit.load(Ordering::Relaxed);
-        let mut best: Option<(usize, (usize, usize), i64)> = None; // (index, load, effective_free)
+        let mut best: Option<(usize, (bool, usize, usize), i64)> = None; // (index, load, effective_free)
         for (i, loc) in self.locations.iter().enumerate() {
             if &loc.disk_type != disk_type {
                 continue;
@@ -348,6 +349,7 @@ impl Store {
                 continue;
             }
             let load = (
+                loc.write_stalled.load(Ordering::Relaxed),
                 loc.volumes_in_creation(),
                 loc.writable_collection_volumes_len(collection, volume_size_limit),
             );
