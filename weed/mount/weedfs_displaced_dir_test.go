@@ -255,6 +255,9 @@ func TestLocalChangeInADirectoryShowsByBothInodes(t *testing.T) {
 				t.Fatalf("writeback %v: the kernel drops the listing of %v, the directory has %d and %d", writeback, dropped, before, found)
 			}
 		}
+		if slices.Sort(dropped); !slices.Equal(dropped, slices.Sorted(slices.Values([]uint64{before, found}))) {
+			t.Errorf("writeback %v: the kernel drops the listing of %v, the directory has %d and %d", writeback, dropped, before, found)
+		}
 		times := make(map[uint64]time.Time)
 		for _, inode := range []uint64{before, found} {
 			times[inode], _ = wfs.dirMtimeOverlay(inode)

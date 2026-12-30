@@ -1646,17 +1646,7 @@ var kernelEntryNotify = func(server *fuse.Server, parent uint64, name string) fu
 // A directory the kernel has not looked up has no inode here and nothing
 // cached, so it is skipped.
 func (wfs *WFS) invalidateKernelDirListing(dir util.FullPath) {
-	server := wfs.fuseServer
-	if server == nil {
-		return
-	}
-	for _, dirInode := range wfs.inodeToPath.InodesOf(dir) {
-		// ENOENT is the kernel not holding the inode, ENOSYS a kernel without the
-		// notify; neither is worth a line.
-		if status := kernelInodeNotify(server, dirInode, 0, -1); status != fuse.OK && status != fuse.ENOENT && status != fuse.ENOSYS {
-			glog.V(4).Infof("invalidate kernel listing of %s: %v", dir, status)
-		}
-	}
+	wfs.invalidateKernelListingsOf(wfs.inodeToPath.InodesOf(dir))
 }
 
 // kernelInodeNotify drops the kernel's cached attributes of an inode, and its
@@ -1671,11 +1661,17 @@ var kernelInodeNotify = func(server *fuse.Server, inode uint64, off, length int6
 // Must not run on a thread serving a kernel request, for the reasons
 // invalidateKernelDirListing gives.
 func (wfs *WFS) invalidateKernelListings() {
+	wfs.invalidateKernelListingsOf(wfs.inodeToPath.DirectoryInodes())
+}
+
+func (wfs *WFS) invalidateKernelListingsOf(dirInodes []uint64) {
 	server := wfs.fuseServer
 	if server == nil {
 		return
 	}
-	for _, inode := range wfs.inodeToPath.DirectoryInodes() {
+	for _, inode := range dirInodes {
+		// ENOENT is the kernel not holding the inode, ENOSYS a kernel without the
+		// notify; neither is worth a line.
 		if status := kernelInodeNotify(server, inode, 0, -1); status != fuse.OK && status != fuse.ENOENT && status != fuse.ENOSYS {
 			glog.V(4).Infof("invalidate kernel listing of inode %d: %v", inode, status)
 		}

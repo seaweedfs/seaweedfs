@@ -694,7 +694,7 @@ func (wfs *WFS) touchDirFor(dirPath util.FullPath, fh *FileHandle) {
 	if len(inodes) > 1 {
 		// The kernel drops what it keeps of the directory only for the inode
 		// the operation came by. Not waited for, as in invalidateKernelEntrySoon.
-		go wfs.invalidateKernelDirListing(dirPath)
+		go wfs.invalidateKernelListingsOf(inodes)
 	}
 	now := time.Now()
 	if wfs.option.WritebackCache {
