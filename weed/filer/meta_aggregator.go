@@ -90,6 +90,10 @@ type MetaAggregator struct {
 	// peerResumeRetention after the removal so addresses that never return,
 	// such as restarted pods' IPs, do not accumulate.
 	peerResumeTsNs map[pb.ServerAddress]int64
+	// peerReplayedTsNs is up to where the store here has each peer's changes,
+	// by their commit stamps; see ReplayedThroughTsNs. Kept as long as
+	// peerResumeTsNs.
+	peerReplayedTsNs map[pb.ServerAddress]int64
 	// newPeerStartTsNs is the newest start of a peer subscription that had no
 	// resume point, or started past it: the ring holds nothing that peer
 	// logged at or before it.
@@ -150,6 +154,7 @@ func NewMetaAggregator(filer *Filer, self pb.ServerAddress, grpcDialOption grpc.
 		peerFlushWatermarks: make(map[pb.ServerAddress]int64),
 		peerRemovedAtNs:     make(map[pb.ServerAddress]int64),
 		peerResumeTsNs:      make(map[pb.ServerAddress]int64),
+		peerReplayedTsNs:    make(map[pb.ServerAddress]int64),
 		superseded:          make(map[pb.ServerAddress]supersededEvents),
 
 		peerUnreachableSinceNs: make(map[pb.ServerAddress]int64),
@@ -513,6 +518,7 @@ func (ma *MetaAggregator) movePeerWatermarkLocked(former, peer pb.ServerAddress)
 		ma.peerResumeTsNs[peer] = max(ma.peerResumeTsNs[peer], tsNs)
 		delete(ma.peerResumeTsNs, former)
 	}
+	delete(ma.peerReplayedTsNs, former)
 	delete(ma.peerRemovedAtNs, former)
 }
 
@@ -556,6 +562,7 @@ func (ma *MetaAggregator) dropExpiredRemovedPeersLocked() {
 		if removedAt < resumeCutoff {
 			delete(ma.peerRemovedAtNs, peer)
 			delete(ma.peerResumeTsNs, peer)
+			delete(ma.peerReplayedTsNs, peer)
 		}
 	}
 	// Dropping the peer that pinned a minimum raises it, same as it reporting.
@@ -680,6 +687,31 @@ func (ma *MetaAggregator) RemoteLowWatermarkTsNs() int64 {
 		if peer != ma.self {
 			low = min(low, tsNs)
 		}
+	}
+	return low
+}
+
+// notePeerReplayed records that peer brings no change stamped up to tsNs any more.
+func (ma *MetaAggregator) notePeerReplayed(peer pb.ServerAddress, tsNs int64) {
+	ma.peerWatermarksLock.Lock()
+	defer ma.peerWatermarksLock.Unlock()
+	if _, found := ma.peerWatermarks[peer]; found {
+		ma.peerReplayedTsNs[peer] = tsNs
+	}
+}
+
+// ReplayedThroughTsNs returns the commit stamp up to which no peer brings a
+// change any more. A removed peer counts until its resume point is forgotten.
+func (ma *MetaAggregator) ReplayedThroughTsNs() int64 {
+	ma.peerWatermarksLock.Lock()
+	defer ma.peerWatermarksLock.Unlock()
+	ma.dropExpiredRemovedPeersLocked()
+	var low int64 = math.MaxInt64
+	for peer := range ma.peerWatermarks {
+		low = min(low, ma.peerReplayedTsNs[peer])
+	}
+	for peer := range ma.peerRemovedAtNs {
+		low = min(low, ma.peerReplayedTsNs[peer])
 	}
 	return low
 }
@@ -981,7 +1013,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 	*/
 
 	var maybeReplicateMetadataChange func(*filer_pb.SubscribeMetadataResponse, int64, handOnFunc) error
-	var saveOffset func()
+	var saveOffset func(claimTsNs int64)
 	lastReportTime := time.Now()
 	lastTsNs := startFrom
 	// replayFloorTsNs is the earliest event this session gave up replaying.
@@ -1026,8 +1058,13 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 	ma.notePeerReachable(peer, stopChan)
 	ma.notePeerStore(peer, stopChan, peerSignature == f.Signature, capabilities)
 
+	if peerSignature == f.Signature {
+		ma.notePeerReplayed(peer, math.MaxInt64)
+	}
+
 	// when filer store is not shared by multiple filers
 	if peerSignature != f.Signature {
+		ma.notePeerReplayed(peer, 0)
 		if prevTsNs, err := ma.readOffset(f, peer, peerSignature); err == nil {
 			lastTsNs = prevTsNs
 		} else if errors.Is(err, ErrKvNotFound) {
@@ -1068,17 +1105,22 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 			}
 		}()
 		var saveFailedAt time.Time
-		saveOffset = func() {
-			saveTsNs := persistableTsNs(lastTsNs)
-			if saveTsNs == savedTsNs || time.Since(saveFailedAt) < time.Second {
-				return
+		saveOffset = func(claimTsNs int64) {
+			if saveTsNs := persistableTsNs(lastTsNs); saveTsNs != savedTsNs {
+				if time.Since(saveFailedAt) < time.Second {
+					return
+				}
+				if err := ma.updateOffset(f, peer, peerSignature, saveTsNs); err != nil {
+					saveFailedAt = time.Now()
+					glog.V(0).Infof("failed to update offset for %v: %v", peer, err)
+					return
+				}
+				savedTsNs = saveTsNs
 			}
-			if err := ma.updateOffset(f, peer, peerSignature, saveTsNs); err != nil {
-				saveFailedAt = time.Now()
-				glog.V(0).Infof("failed to update offset for %v: %v", peer, err)
-				return
+			// Behind a replay floor, the peer sends again what it has claimed.
+			if claimTsNs > 0 && savedTsNs == lastTsNs {
+				ma.notePeerReplayed(peer, claimTsNs)
 			}
-			savedTsNs = saveTsNs
 		}
 
 		glog.V(0).Infof("follow peer: %v, last %v (%d)", peer, time.Unix(0, lastTsNs), lastTsNs)
@@ -1266,6 +1308,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 			// Batched events, with the envelope's nil guard mirrored. A nested
 			// control message still carries watermark state - dropping it
 			// would make healthy flush progress look stalled.
+			var claimTsNs int64
 			for _, batchedEvent := range resp.Events {
 				if batchedEvent.FlushedTsNs > 0 {
 					ma.advancePeerFlushWatermark(peer, batchedEvent.FlushedTsNs)
@@ -1274,6 +1317,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 					if batchedEvent.TsNs > 0 {
 						ma.advancePeerWatermark(peer, batchedEvent.TsNs)
 						clock.claim(batchedEvent.TsNs, time.Now())
+						claimTsNs = batchedEvent.TsNs
 					}
 					continue
 				}
@@ -1288,6 +1332,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 			if resp.EventNotification == nil && len(resp.Events) == 0 && resp.TsNs > 0 {
 				ma.advancePeerWatermark(peer, resp.TsNs)
 				clock.claim(resp.TsNs, time.Now())
+				claimTsNs = resp.TsNs
 			}
 			if resp.FlushedTsNs > 0 {
 				ma.advancePeerFlushWatermark(peer, resp.FlushedTsNs)
@@ -1295,7 +1340,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 			// What was applied past the saved position is applied again after a
 			// crash, and brings back the names deleted since.
 			if saveOffset != nil {
-				saveOffset()
+				saveOffset(claimTsNs)
 			}
 		}
 	})

@@ -27,8 +27,8 @@ import (
 // which is not client-controllable the way entry mtime is — a mounted client
 // can set mtime into the future, and a rename keeps the source file's mtime on
 // the destination entry. Entries written before stamping existed fall back to
-// their mtime. The stamp of a peer's delete is kept in memory until every peer
-// has delivered what is older (meta_replay_deletes.go).
+// their mtime. The stamp of a peer's delete is kept in memory until no peer can
+// bring what is older (meta_replay_deletes.go).
 //
 // The check and the mutation run under the same per-path entry lock the
 // filer server's local writes hold, so they cannot be split by a concurrent
@@ -116,11 +116,11 @@ func (f *Filer) replay(resp *filer_pb.SubscribeMetadataResponse, handOn handOnFu
 	}
 
 	if message.OldEntry != nil {
-		var lowTsNs int64
+		var throughTsNs int64
 		if f.MetaAggregator != nil {
-			lowTsNs = f.MetaAggregator.RemoteLowWatermarkTsNs()
+			throughTsNs = f.MetaAggregator.ReplayedThroughTsNs()
 		}
-		f.replayedDeletes.add(oldPath, message.OldEntry.IsDirectory, mutationTsNs, lowTsNs)
+		f.replayedDeletes.add(oldPath, message.OldEntry.IsDirectory, mutationTsNs, throughTsNs)
 		newer, err := f.replayBlockedByLocal(ctx, oldPath, mutationTsNs)
 		if err != nil {
 			return err

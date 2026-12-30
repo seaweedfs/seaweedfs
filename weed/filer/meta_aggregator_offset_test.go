@@ -61,6 +61,7 @@ func (p *resumingPeer) follow(t *testing.T, store *stubFilerStore, savedTsNs int
 	ma := newTestAggregator()
 	ma.filer = f
 	f.MetaAggregator = ma
+	ma.initPeerWatermark(address)
 	ma.grpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
 	ma.MetaLogBuffer = log_buffer.NewLogBuffer("aggregated", time.Minute, nil, nil, nil)
 	t.Cleanup(ma.MetaLogBuffer.ShutdownLogBuffer)

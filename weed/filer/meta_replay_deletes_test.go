@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -82,14 +83,95 @@ func TestReplayedDeletesAreBounded(t *testing.T) {
 	d.add("/old", false, base, 0)
 	d.add("/dir", true, base, 0)
 	d.prunedAt = time.Time{}
-	d.add("/new", false, base+int64(replayedDeletesSlack), base+int64(replayedDeletesSlack))
+	d.add("/new", false, base+1, base)
 	if d.after("/old", base-1) || d.after("/dir/x", base-1) || !d.after("/new", base) {
 		t.Fatalf("kept %v and %v, want only /new", d.files, d.dirs)
 	}
-	for i := 0; i < replayedDeletesLimit+10; i++ {
-		d.add(util.FullPath(fmt.Sprintf("/f%d", i)), false, base, 0)
+	for i := range int64(replayedDeletesLimit) {
+		d.add(util.FullPath(fmt.Sprintf("/f%d", i)), false, base+2+i, 0)
 	}
-	if n := len(d.files) + len(d.dirs); n != replayedDeletesLimit {
-		t.Fatalf("%d deletes recorded, want %d", n, replayedDeletesLimit)
+	if n := len(d.files) + len(d.dirs); n > replayedDeletesLimit {
+		t.Fatalf("%d deletes recorded, want at most %d", n, replayedDeletesLimit)
+	}
+	if last := base + 1 + replayedDeletesLimit; d.after("/new", base) || !d.after(util.FullPath(fmt.Sprintf("/f%d", replayedDeletesLimit-1)), last-1) {
+		t.Fatal("at the limit, the oldest deletes make room for the newest")
+	}
+}
+
+// Deletes are kept until each peer has claimed to have sent what is older, and
+// sends none of it again.
+func TestReplayedThroughFollowsThePeersClaims(t *testing.T) {
+	savedTsNs := time.Now().Add(-time.Hour).UnixNano()
+	for _, tt := range []struct {
+		name     string
+		broken   bool
+		silent   bool
+		kvPutErr error
+		want     bool
+	}{
+		{name: "idle peer", want: true},
+		{name: "peer that claims nothing", silent: true},
+		{name: "change that could not be applied", broken: true},
+		{name: "position that could not be saved", kvPutErr: errors.New("the store is down")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			store := newStubFilerStore()
+			hold := make(chan struct{})
+			f, _, subscribe := (&resumingPeer{responses: []*filer_pb.SubscribeMetadataResponse{
+				createEvent("/dir", "a", savedTsNs+1),
+				createEvent("/dir", "b", savedTsNs+2),
+			}, hold: hold, silent: tt.silent}).follow(t, store, savedTsNs)
+			if tt.broken {
+				store.findErrByPath = map[string]error{"/dir/a": errors.New("broken entry")}
+			}
+			store.setKvPutErr(tt.kvPutErr)
+			ended := make(chan error, 1)
+			go func() { ended <- subscribe(make(chan struct{})) }()
+			defer func() {
+				close(hold)
+				<-ended
+			}()
+
+			wait := 5 * time.Second
+			if !tt.want {
+				wait = 500 * time.Millisecond
+			}
+			for deadline := time.Now().Add(wait); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+				if through := f.MetaAggregator.ReplayedThroughTsNs(); through > savedTsNs+2 {
+					if !tt.want {
+						t.Fatalf("no change up to %d is expected any more", through)
+					}
+					return
+				}
+			}
+			if _, err := store.FindEntry(context.Background(), "/dir/b"); err != nil {
+				t.Fatalf("the changes were not applied: %v", err)
+			}
+			if tt.want {
+				t.Fatal("the peer's claim was not taken")
+			}
+		})
+	}
+}
+
+func TestRemovedPeerHoldsReplayedThrough(t *testing.T) {
+	ma := newTestAggregator()
+	a, b := pb.ServerAddress("filer-a:8888"), pb.ServerAddress("filer-b:8888")
+	for _, peer := range []pb.ServerAddress{a, b} {
+		ma.initPeerWatermark(peer)
+	}
+	ma.notePeerReplayed(a, 200)
+	if got := ma.ReplayedThroughTsNs(); got != 0 {
+		t.Fatalf("replayed through %d before b was heard, want 0", got)
+	}
+	ma.notePeerReplayed(b, 100)
+	ma.markPeerWatermarkRemoved(b)
+	ma.peerRemovedAtNs[b] = time.Now().Add(-2 * peerWatermarkRemovalGrace).UnixNano()
+	if got := ma.ReplayedThroughTsNs(); got != 100 {
+		t.Fatalf("replayed through %d while b can still come back, want 100", got)
+	}
+	ma.peerRemovedAtNs[b] = time.Now().Add(-2 * peerResumeRetention).UnixNano()
+	if got := ma.ReplayedThroughTsNs(); got != 200 {
+		t.Fatalf("replayed through %d once b is forgotten, want 200", got)
 	}
 }
