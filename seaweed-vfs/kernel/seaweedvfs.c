@@ -1896,9 +1896,9 @@ static bool swvfs_same_link(u32 id, u32 nlink, u32 other_id, u32 other_nlink)
 }
 
 /* Whether `dentry`, which had what is in `a`, still has it and is not a link of the
- * file in `is`, which was read later: 1, 0 or an error. */
+ * file in `is`, which was read later: 1, 0 or an error. Gets its link id as of now. */
 static int swvfs_is_copy(struct dentry *dentry, const struct swvfs_attr *a,
-			 const struct swvfs_attr *is)
+			 const struct swvfs_attr *is, u32 *id)
 {
 	struct swvfs_request *r = swvfs_req_from_dentry(SWVFS_OP_LOOKUP, dentry);
 	const struct swvfs_attr *now;
@@ -1911,10 +1911,12 @@ static int swvfs_is_copy(struct dentry *dentry, const struct swvfs_attr *a,
 	if (err == -ENOENT ||
 	    (!err && (now->ino != a->ino || ((now->mode ^ a->mode) & S_IFMT))))
 		err = -ESTALE;
-	if (!err)
+	if (!err) {
+		*id = swvfs_link_id(now);
 		err = S_ISDIR(a->mode) ||
-		      !swvfs_same_link(swvfs_link_id(is), is->nlink,
-				       swvfs_link_id(now), now->nlink);
+		      !swvfs_same_link(swvfs_link_id(is), is->nlink, *id,
+				       now->nlink);
+	}
 	swvfs_free_req(r);
 	return err;
 }
@@ -1922,7 +1924,7 @@ static int swvfs_is_copy(struct dentry *dentry, const struct swvfs_attr *a,
 /* Ask the daemon if the name of `alias` still has the number that it gave with `a`
  * for `dentry`, and is not just another link of that file: 1, 0 or an error. */
 static int swvfs_is_other_object(struct dentry *alias, struct dentry *dentry,
-				 const struct swvfs_attr *a)
+				 const struct swvfs_attr *a, u32 *id)
 {
 	struct swvfs_request *r = swvfs_req_from_dentry(SWVFS_OP_LOOKUP, alias);
 
@@ -1933,7 +1935,7 @@ static int swvfs_is_other_object(struct dentry *alias, struct dentry *dentry,
 		bool moved;
 
 		if (!err && is->ino == a->ino && !((is->mode ^ a->mode) & S_IFMT)) {
-			err = swvfs_is_copy(dentry, a, is);
+			err = swvfs_is_copy(dentry, a, is, id);
 			swvfs_free_req(r);
 			return err;
 		}
@@ -1990,6 +1992,7 @@ static struct inode *swvfs_cached_inode(struct inode *dir,
 	from = 0;
 	while ((inode = swvfs_next_inode(dir->i_sb, a->ino, &from))) {
 		struct dentry *alias = NULL;
+		u32 id = swvfs_link_id(a);
 		int other = 1;
 
 		if (!ask) {
@@ -2000,7 +2003,8 @@ static struct inode *swvfs_cached_inode(struct inode *dir,
 		if (inode->i_nlink && !((inode->i_mode ^ a->mode) & S_IFMT) &&
 		    swvfs_may_be_of(inode, a)) {
 			while ((alias = swvfs_next_alias(inode, alias))) {
-				other = swvfs_is_other_object(alias, dentry, a);
+				other = swvfs_is_other_object(alias, dentry, a,
+							      &id);
 				if (other)
 					break;
 			}
@@ -2008,7 +2012,7 @@ static struct inode *swvfs_cached_inode(struct inode *dir,
 		}
 		if (!other) {
 			if (!SWVFS_I(inode)->link_id)
-				SWVFS_I(inode)->link_id = swvfs_link_id(a);
+				SWVFS_I(inode)->link_id = id;
 			return inode;
 		}
 		iput(inode);
