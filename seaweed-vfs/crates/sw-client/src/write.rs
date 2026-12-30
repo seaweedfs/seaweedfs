@@ -6,6 +6,7 @@
 //! entry's chunk list. Correct for sequential writes and full overwrites; an
 //! incremental/append-merge pipeline is a later optimisation.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -14,6 +15,7 @@ use bytes::Bytes;
 
 use crate::filer::{AssignVolumeOptions, Assignment, FilerClient};
 use crate::filer_pb::{Entry, FileChunk};
+use crate::read::{compact_shadowed, file_id_string, unpublished_covered};
 use crate::transport::{HttpTransport, VolumeTransport};
 use crate::wbuf::SealPiece;
 
@@ -31,6 +33,60 @@ pub fn now_ns() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     d.as_nanos() as i64
+}
+
+/// What a write session has not saved yet.
+pub struct UnsavedWrites<'a> {
+    /// Chunks uploaded since the last save.
+    pub uploaded: &'a [FileChunk],
+    /// Inline content the session took over when it began.
+    pub inline: &'a [u8],
+    /// The file's size when the session began or last saved, and now.
+    pub saved_size: u64,
+    pub size: u64,
+    /// `None` keeps the entry's.
+    pub mtime: Option<(i64, i32)>,
+}
+
+/// The entry holds inline content that the session never saw.
+#[derive(Debug, PartialEq, Eq)]
+pub struct InlineChanged;
+
+impl UnsavedWrites<'_> {
+    /// Add the writes to `entry`, whatever other clients made of it since the
+    /// session began: their chunks and attributes stay, and the file does not
+    /// get shorter. The chunk list also names the uploads that newer ones
+    /// cover, for the filer to delete; [`compact_shadowed`] drops them.
+    pub fn apply(&self, entry: &mut Entry) -> std::result::Result<(), InlineChanged> {
+        if !entry.content.is_empty() && entry.content != self.inline {
+            return Err(InlineChanged);
+        }
+        entry.content.clear();
+        let stored = std::mem::take(&mut entry.chunks);
+        // A save whose answer was lost may have stored some of them.
+        let named: HashSet<String> = stored.iter().filter_map(file_id_string).collect();
+        let mut chunks = stored.clone();
+        chunks.extend(
+            self.uploaded
+                .iter()
+                .filter(|c| !file_id_string(c).is_some_and(|f| named.contains(&f)))
+                .cloned(),
+        );
+        entry.chunks = compact_shadowed(chunks);
+        let covered = unpublished_covered(self.uploaded, &stored, &entry.chunks);
+        entry.chunks.extend(covered);
+
+        let attributes = entry.attributes.get_or_insert_with(Default::default);
+        let written = self.uploaded.iter().map(|c| c.offset as u64 + c.size).max();
+        attributes.file_size = attributes.file_size.max(written.unwrap_or(0));
+        if self.size > self.saved_size {
+            attributes.file_size = attributes.file_size.max(self.size);
+        }
+        if let Some(mtime) = self.mtime {
+            (attributes.mtime, attributes.mtime_ns) = mtime;
+        }
+        Ok(())
+    }
 }
 
 /// Max chunk uploads in flight per flush (bounds load on the filer/volumes).
