@@ -414,10 +414,8 @@ func (s3a *S3ApiServer) DeleteObjectHandler(w http.ResponseWriter, r *http.Reque
 							s3a.repointAfterNullVersionDelete(bucket, object)
 						}
 					case vErr != nil:
-						glog.Warningf("DeleteObjectHandler: failed to look up null version of %s/%s on %s: %v", bucket, object, owner, vErr)
-						if ifMatch != nil {
-							deleteCode, deleteHandled = s3err.ErrInternalError, true
-						}
+						glog.Errorf("DeleteObjectHandler: failed to look up null version of %s/%s on %s: %v", bucket, object, owner, vErr)
+						deleteCode, deleteHandled = s3err.ErrInternalError, true
 					default:
 						deleteResult.logTsNs, deleteCode, deleteHandled = s3a.routedDeleteNullVersion(owner, bucket, object, worm, bypass, false, ifMatch)
 						if deleteHandled && deleteCode == s3err.ErrNone {

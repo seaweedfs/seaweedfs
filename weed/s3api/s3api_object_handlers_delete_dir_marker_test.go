@@ -418,6 +418,7 @@ func TestDeleteNullVersionAsksTheOwner(t *testing.T) {
 		{name: "object by the slash key", key: "k/", atOwner: file, wantCode: http.StatusNoContent},
 		{name: "marker by the bare key", key: "k", atOwner: marker, wantCode: http.StatusNoContent},
 		{name: "no filer can be read", key: "k/", atOwner: file, defaultErr: unavailable, ownerErr: unavailable, wantCode: http.StatusInternalServerError},
+		{name: "only the owner cannot be read", key: "k", atOwner: file, ownerErr: unavailable, wantCode: http.StatusInternalServerError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s3a, atOwner, atDefault := suspendedDeleteServer(t)
