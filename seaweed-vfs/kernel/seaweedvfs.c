@@ -246,6 +246,7 @@ static inline struct swvfs_inode *SWVFS_I(struct inode *inode)
 }
 
 static void swvfs_kick(void);
+static struct inode *swvfs_next_inode(struct super_block *sb, u64 ino, u64 *from);
 
 /* Allocate a request for `op` carrying path1 (+ optional path2, data). */
 static struct swvfs_request *swvfs_make_req(u32 op, const char *p1, size_t l1,
@@ -577,13 +578,14 @@ static void swvfs_invalidate(u64 ino)
 	atomic64_inc(&swvfs_stat_inval_push);
 	down_read(&swvfs_sb_sem);
 	list_for_each_entry(m, &swvfs_mounts, node) {
-		struct inode *inode = ilookup(m->sb, ino);
+		struct inode *inode;
+		u64 from = 0;
 
-		if (!inode)
-			continue;
-		atomic64_inc(&swvfs_stat_inval_inode);
-		swvfs_drop_cached(inode);
-		iput(inode);
+		while ((inode = swvfs_next_inode(m->sb, ino, &from))) {
+			atomic64_inc(&swvfs_stat_inval_inode);
+			swvfs_drop_cached(inode);
+			iput(inode);
+		}
 	}
 	up_read(&swvfs_sb_sem);
 }
@@ -1263,9 +1265,7 @@ static void swvfs_apply_attr(struct inode *inode, const struct swvfs_attr *a)
  * parent's ident (see swvfs_ident), so it survives collision propagation:
  * FNV-collided parents produce colliding same-named children, whose keys then
  * differ only through the chained parent idents. (Userspace still sees
- * equal st_ino for a colliding pair, and a daemon invalidation push —
- * addressed by ino — reaches only the first match; the attr TTL and
- * directory-generation backstops cover the other.)
+ * equal st_ino for a colliding pair.)
  *
  * FILES, and directories with a stored ino, keep ident 0 — identity
  * is the daemon ino alone, exactly the old
@@ -1292,8 +1292,9 @@ static u64 swvfs_ident(struct inode *dir, const struct qstr *name)
 	 * first diverged (their own sibling names, or an ancestor's), so
 	 * hashing them in keeps every descendant pair distinct; hash_64
 	 * breaks the linearity a plain XOR chain would keep. */
-	return hash_64(SWVFS_I(dir)->ident ^ dir->i_ino, 64) ^
-	       full_name_hash(NULL, name->name, name->len);
+	return (hash_64(SWVFS_I(dir)->ident ^ dir->i_ino, 64) ^
+		full_name_hash(NULL, name->name, name->len)) &
+	       ~BIT_ULL(63); /* so that swvfs_next_inode() ends */
 }
 
 static int swvfs_iget_test(struct inode *inode, void *data)
@@ -1310,6 +1311,45 @@ static int swvfs_iget_set(struct inode *inode, void *data)
 	inode->i_ino = k->ino;
 	SWVFS_I(inode)->ident = k->ident;
 	return 0;
+}
+
+struct swvfs_scan {
+	u64 ino;
+	u64 from;
+	u64 ident;
+	bool found;
+};
+
+static int swvfs_scan_test(struct inode *inode, void *data)
+{
+	struct swvfs_scan *s = data;
+	u64 ident = SWVFS_I(inode)->ident;
+
+	if (inode->i_ino == s->ino && ident >= s->from &&
+	    (!s->found || ident < s->ident)) {
+		s->ident = ident;
+		s->found = true;
+	}
+	return 0;
+}
+
+/* The cached inode with this number that has the lowest ident not below *from. */
+static struct inode *swvfs_next_inode(struct super_block *sb, u64 ino, u64 *from)
+{
+	for (;;) {
+		struct swvfs_scan scan = { .ino = ino, .from = *from };
+		struct swvfs_iget_key key = { .ino = ino };
+		struct inode *inode;
+
+		ilookup5(sb, ino, swvfs_scan_test, &scan);
+		if (!scan.found)
+			return NULL;
+		*from = scan.ident + 1;
+		key.ident = scan.ident;
+		inode = ilookup5(sb, ino, swvfs_iget_test, &key);
+		if (inode)
+			return inode;
+	}
 }
 
 /* Get-or-create an inode with the daemon-assigned (hashed) number; `dir` and
