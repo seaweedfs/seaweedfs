@@ -163,8 +163,25 @@ func (rc *ReaderCache) fetchChunkRange(ctx context.Context, buffer []byte, chunk
 		// the buffers of hedged requests count against the budget too
 		ctx = util_http.WithScratchBudget(ctx, rc.budget)
 	}
-	return rc.fetchChunkDataFn(ctx, buffer, urlStrings, chunkView.CipherKey, chunkView.IsGzipped, false, offset, chunkView.FileId,
-		refreshUrls(ctx, rc.cacheInvalidator, rc.lookupFileIdFn, chunkView.FileId))
+	refresh := refreshUrls(ctx, rc.cacheInvalidator, rc.lookupFileIdFn, chunkView.FileId)
+	if lookup := refresh; lookup != nil {
+		// the fallback below must not read again from the locations this read ended on
+		refresh = func() []string {
+			fresh := lookup()
+			if len(fresh) > 0 {
+				urlStrings = fresh
+			}
+			return fresh
+		}
+	}
+	n, err := rc.fetchChunkDataFn(ctx, buffer, urlStrings, chunkView.CipherKey, chunkView.IsGzipped, false, offset, chunkView.FileId, refresh)
+	if err != nil {
+		err = retryFetchWithFreshLocations(ctx, rc.cacheInvalidator, rc.lookupFileIdFn, chunkView.FileId, urlStrings, err, func(newUrls []string) (fetchErr error) {
+			n, fetchErr = rc.fetchChunkDataFn(ctx, buffer, newUrls, chunkView.CipherKey, chunkView.IsGzipped, false, offset, chunkView.FileId, nil)
+			return fetchErr
+		})
+	}
+	return n, err
 }
 
 // chunkStream is one sequential reader's position in a shared ReaderCache.
