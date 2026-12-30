@@ -898,6 +898,11 @@ impl RedbNeedleMap {
     }
 
     #[cfg(test)]
+    pub(crate) fn close_db_for_test(&mut self) {
+        self.db = None;
+    }
+
+    #[cfg(test)]
     fn live_floor_compact(&self) -> Option<u64> {
         self.read_floor_compact().unwrap()
     }

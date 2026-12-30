@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::sync::atomic::Ordering;
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use super::file_pool::pooled_index_files;
 use crate::storage::idx;
@@ -55,6 +55,9 @@ pub struct SortedFileNeedleMap {
     /// fails the borrow long before the mark).
     #[cfg(test)]
     fail_sdx_mark: std::sync::atomic::AtomicBool,
+    /// Test seam: the disk fails the open of `.sdx`.
+    #[cfg(test)]
+    pub(crate) fail_sdx_open: std::sync::atomic::AtomicBool,
 }
 
 impl SortedFileNeedleMap {
@@ -102,6 +105,8 @@ impl SortedFileNeedleMap {
             pending_tombstones: RwLock::new(HashMap::new()),
             #[cfg(test)]
             fail_sdx_mark: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_sdx_open: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -132,13 +137,22 @@ impl SortedFileNeedleMap {
                 size: TOMBSTONE_FILE_SIZE,
             }));
         }
-        let file = pooled_index_files()
-            .borrow(&self.db_file_name, false)
-            .map_err(|e| io::Error::new(e.kind(), format!("open {}: {}", self.db_file_name, e)))?;
+        // The error is returned as it is: its OS code tells a failing disk.
+        let file = self
+            .open_sdx()
+            .inspect_err(|e| tracing::warn!(sdx = %self.db_file_name, "open sorted index: {e}"))?;
         match search_sorted_index(&file, self.db_file_size, key)? {
             Some((_, offset, size)) => Ok(Some(NeedleValue { offset, size })),
             None => Ok(None),
         }
+    }
+
+    fn open_sdx(&self) -> io::Result<Arc<File>> {
+        #[cfg(test)]
+        if self.fail_sdx_open.load(Ordering::Relaxed) {
+            return Err(crate::storage::volume::media_error_for_test());
+        }
+        pooled_index_files().borrow(&self.db_file_name, false)
     }
 
     /// Always an error: a volume backed by `.sdx` is read-only. Mirrors Go's
