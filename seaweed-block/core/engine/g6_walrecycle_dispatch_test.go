@@ -8,7 +8,7 @@ import (
 //
 // When a recovery session fails with a typed FailureKind, the engine
 // branches:
-//   - WALRecycled  → Decision=Rebuild + RebuildPinned=true + emit StartRebuild
+//   - WALRecycled, Diverged → Decision=Rebuild + RebuildPinned=true + emit StartRebuild
 //   - Transport    → Attempts++ + retry catch-up (if budget remains)
 //   - SubstrateIO  → Attempts++ + retry catch-up (if budget remains)
 //   - StartTimeout → no retry (executor never started; bypass budget)
@@ -23,7 +23,7 @@ import (
 //   - INV-G6-WALRECYCLE-DISPATCHES-REBUILD (positive: WAL-recycled
 //     close emits StartRebuild and pins rebuild against future probes)
 //   - INV-G6-ENGINE-NO-REBUILD-PINNED-ON-OTHER-FAILURES (negative:
-//     only WALRecycled pins; Transport / SubstrateIO stay on catch-up
+//     only WALRecycled and Diverged pin; Transport / SubstrateIO stay on catch-up
 //     retry path)
 
 // helperPrepareRunningSession primes a state machine to "in-flight
@@ -64,6 +64,13 @@ func TestG6_SessionFailed_DispatchByFailureKind_TableDriven(t *testing.T) {
 		{
 			name:              "wal_recycled_pins_rebuild_and_emits_start_rebuild",
 			failureKind:       RecoveryFailureWALRecycled,
+			wantDecision:      DecisionRebuild,
+			wantRebuildPinned: true,
+			wantCmd:           "StartRebuild",
+		},
+		{
+			name:              "diverged_pins_rebuild_and_emits_start_rebuild",
+			failureKind:       RecoveryFailureDiverged,
 			wantDecision:      DecisionRebuild,
 			wantRebuildPinned: true,
 			wantCmd:           "StartRebuild",

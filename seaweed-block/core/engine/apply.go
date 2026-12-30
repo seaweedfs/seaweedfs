@@ -740,13 +740,17 @@ func applySessionFailed(st *ReplicaState, e SessionClosedFailed, r *ApplyResult,
 	// WALRecycled is a tier-class change — force recovery.Decision=
 	// Rebuild and reset Attempts so the next decide() pass emits a
 	// fresh StartRebuild rather than counting toward the catch-up
-	// retry budget.
-	if e.FailureKind == RecoveryFailureWALRecycled {
+	// retry budget. So is Diverged: no catch-up replaces the entries
+	// that the primary never had.
+	if e.FailureKind == RecoveryFailureWALRecycled || e.FailureKind == RecoveryFailureDiverged {
 		st.Recovery.Decision = DecisionRebuild
 		st.Recovery.DecisionReason = "wal_recycled"
+		if e.FailureKind == RecoveryFailureDiverged {
+			st.Recovery.DecisionReason = "diverged"
+		}
 		st.Recovery.Attempts = 0
 		st.Recovery.RebuildPinned = true
-		trace("recycle_escalation", "FailureKind=WALRecycled → recovery.Decision=Rebuild (pinned)")
+		trace("recycle_escalation", "FailureKind="+e.FailureKind.String()+" → recovery.Decision=Rebuild (pinned)")
 		// Diagnostic surface: caller-visible degraded reason.
 		r.Commands = append(r.Commands, PublishDegraded{
 			ReplicaID: e.ReplicaID,
@@ -763,7 +767,7 @@ func applySessionFailed(st *ReplicaState, e SessionClosedFailed, r *ApplyResult,
 				FrontierHint:    st.Recovery.H,
 				TargetLSN:       st.Recovery.H,
 			})
-			trace("command", "StartRebuild (wal_recycled escalation)")
+			trace("command", "StartRebuild ("+st.Recovery.DecisionReason+" escalation)")
 		}
 		return
 	}

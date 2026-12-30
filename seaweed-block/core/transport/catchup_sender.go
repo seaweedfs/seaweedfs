@@ -45,7 +45,8 @@ func (e *BlockExecutor) StartCatchUp(replicaID string, sessionID, epoch, endpoin
 
 // doCatchUp performs the T4c-2 catch-up muscle path:
 //
-//  1. dial the replica
+//  1. dial the replica and ask for its history in a barrier: one that is
+//     not this primary's is refused (requireSharedHistory)
 //  2. stream the substrate's retained-WAL window via ScanLBAs starting
 //     at the replica's flushed frontier; each entry ships as
 //     MsgShipEntry carrying the session lineage
@@ -63,6 +64,8 @@ func (e *BlockExecutor) StartCatchUp(replicaID string, sessionID, epoch, endpoin
 //   - storage.ErrWALRecycled wrapped → tier-class change; engine
 //     SessionClose handler maps to peer NeedsRebuild (G-1 §4.3
 //     Option B)
+//   - errReplicaDiverged → no catch-up repairs it; the engine starts a
+//     rebuild
 //   - ack-behind-last-sent after clean scan → stream-level error;
 //     engine retries until RecoveryRuntimePolicy.MaxRetries (G-1 §4.1)
 //   - other stream errors → same retry path
@@ -100,6 +103,10 @@ func (e *BlockExecutor) doCatchUp(replicaID string, session *activeSession, from
 		_ = conn.Close()
 	}()
 	e.signalSessionStart(replicaID, session.lineage.SessionID)
+
+	if err := e.requireSharedHistory(conn, session.lineage); err != nil {
+		return 0, err
+	}
 
 	// Per-call deadline. T4c-2 sources from RecoveryRuntimePolicy in
 	// the post-pre-B path; for the legacy StartCatchUp wrapper path
@@ -229,4 +236,33 @@ func (e *BlockExecutor) doCatchUp(replicaID string, session *activeSession, from
 	log.Printf("executor: catch-up complete replica=%s recovery_mode=%s achieved=%d frontier_hint=%d last_sent=%d",
 		replicaID, mode, resp.AchievedLSN, frontierHint, lastSent)
 	return resp.AchievedLSN, nil
+}
+
+// errReplicaDiverged: the replica holds entries that this primary's history
+// does not have.
+var errReplicaDiverged = errors.New("the replica's history is not this primary's")
+
+// requireSharedHistory asks the replica, in a barrier before the lane start,
+// for its last data epoch and its end, and compares them with this primary's
+// epoch table, as a heal does (nil table: nothing to compare). The engine
+// chose the catch-up by the replica's end alone. The entries below that end
+// may still be a former primary's own, and after the final barrier the replica
+// would hold them under this primary's rows, where nothing finds them again.
+// The request is the first frame on its connection, so it does not block; the
+// answer has the bound of recvBarrierResp.
+func (e *BlockExecutor) requireSharedHistory(conn net.Conn, lineage RecoveryLineage) error {
+	if e.epochs == nil {
+		return nil
+	}
+	if err := WriteMsg(conn, MsgBarrierReq, EncodeLineage(lineage)); err != nil {
+		return fmt.Errorf("catch-up history: %w", err)
+	}
+	resp, err := recvBarrierResp(conn, recoveryConnTimeout)
+	if err != nil {
+		return fmt.Errorf("catch-up history: %w", err)
+	}
+	if end, shared := e.epochs.SharedEnd(resp.LastDataEpoch, resp.LastDataFirstLSN, resp.AchievedLSN); !shared {
+		return fmt.Errorf("catch-up: %w (last data epoch %d, end %d; shared up to %d)", errReplicaDiverged, resp.LastDataEpoch, resp.AchievedLSN, end)
+	}
+	return nil
 }
