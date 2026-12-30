@@ -1164,7 +1164,10 @@ func (p *DurableProvider) openExisting(volumeID, path string, impl ImplName) (*v
 		if p.testWALStoreFactory != nil {
 			ws, err = p.testWALStoreFactory(path, false)
 		} else {
-			ws, err = storage.OpenWALStoreWithOptions(path, storage.WALStoreOptions{RecoveryProgress: p.cfg.RecoveryProgress})
+			ws, err = storage.OpenWALStoreWithOptions(path, storage.WALStoreOptions{RecoveryProgress: p.cfg.RecoveryProgress, RefuseLayoutCopy: impl != ImplWALStoreChunk})
+		}
+		if errors.Is(err, storage.ErrLayoutCopy) {
+			return nil, fmt.Errorf("%w: %s: %w, and what it has not loaded would read as zeros: set --durable-impl=walstore-chunk with its remote configuration", ErrImplKindMismatch, path, err)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("durable: OpenWALStore %s: %w", path, err)

@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -57,7 +58,14 @@ type WALStoreOptions struct {
 	ChunkBlocks uint32
 	// WMode is C (lagged) by default; A (strict) is an opt-in per volume.
 	WMode WMode
+	// RefuseLayoutCopy: this caller does not save to a chunk store, so the copy
+	// of a volume that does is refused (ErrLayoutCopy).
+	RefuseLayoutCopy bool
 }
+
+// ErrLayoutCopy: the store is the copy of a volume that saves to a chunk store.
+// The refusal changed nothing.
+var ErrLayoutCopy = errors.New("storage: this is the copy of a volume that saves to a chunk store")
 
 func bindBlockMetadata(f *os.File, sb *superblock, opts WALStoreOptions, creating, readonly bool) (BlockMetadata, int64, error) {
 	if sb.WALOffset > math.MaxInt64 || sb.WALSize > math.MaxInt64-sb.WALOffset || sb.VolumeSize > math.MaxInt64-sb.WALOffset-sb.WALSize {
