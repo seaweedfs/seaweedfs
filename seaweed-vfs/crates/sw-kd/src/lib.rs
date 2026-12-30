@@ -11,7 +11,7 @@
 //! the entries. The only per-file state is a write buffer (keyed by path) used to
 //! coalesce writes.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{Read, Write};
@@ -189,6 +189,9 @@ struct WriteBuf {
     /// The paths it was written through. One can name another file since: compare
     /// `ino_for_entry`.
     names: BTreeSet<String>,
+    /// What renames here turned into one of `names`. A descriptor of another mount
+    /// can still have such a name.
+    old_names: BTreeSet<String>,
     stager: StreamingWriteBuffer,
     /// Overlay chunks uploaded this session, not yet persisted to the filer.
     uploaded: Vec<FileChunk>,
@@ -224,6 +227,7 @@ impl WriteBuf {
         }
         WriteBuf {
             names: BTreeSet::new(),
+            old_names: BTreeSet::new(),
             stager,
             uploaded: Vec::new(),
             base: entry.chunks.clone(),
@@ -268,13 +272,15 @@ impl WriteBuf {
     }
 }
 
-/// Tells the files with unsaved changes apart. Those of two buckets can have the
-/// same inode, if one was copied from the other.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// Tells the files with unsaved changes apart. A copy can have the inode of the
+/// original, in another bucket or in the same one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct FileKey {
     /// A hash of the bucket's directory.
     bucket: u64,
     ino: u64,
+    /// Another number for each write buffer, from 1.
+    copy: u64,
 }
 
 impl FileKey {
@@ -282,11 +288,27 @@ impl FileKey {
         let mut hasher = DefaultHasher::new();
         bucket_dir(dir_buckets, path).hash(&mut hasher);
         let bucket = hasher.finish();
-        Self { bucket, ino }
+        Self {
+            bucket,
+            ino,
+            copy: 0,
+        }
     }
 }
 
-type WriteBufs = Arc<Mutex<HashMap<FileKey, WriteBuf>>>;
+type WriteBufs = Arc<Mutex<BTreeMap<FileKey, WriteBuf>>>;
+
+/// The buffers of a file and its copies, given the key without `copy`.
+fn copies(
+    bufs: &BTreeMap<FileKey, WriteBuf>,
+    file: FileKey,
+) -> impl Iterator<Item = (&FileKey, &WriteBuf)> {
+    let last = FileKey {
+        copy: u64::MAX,
+        ..file
+    };
+    bufs.range(file..=last)
+}
 
 /// Daemon state, cloned per request so handlers run concurrently. Networking
 /// clients are cheap clones (HTTP/2 multiplexes); the caches are interior-mutable
@@ -297,6 +319,8 @@ struct State {
     volumes: VolumeReader,
     writer: Writer,
     bufs: WriteBufs,
+    /// Held shared by a rename or unlink until the names in `bufs` are right again.
+    names_change: Arc<tokio::sync::RwLock<()>>,
     saves: Arc<Saves>,
     chunk_size: usize,
     /// Volume class used for STATFS (filer Statistics RPC), from filer config.
@@ -347,30 +371,96 @@ impl State {
         FileKey::new(&self.dir_buckets, path, ino)
     }
 
-    /// The files with a write buffer that a request works on: `ino`, or those
-    /// written through `path` if the kernel did not send it.
-    fn buffered(&self, path: &str, ino: u64) -> Vec<FileKey> {
+    /// The files with a write buffer that a request works on: the one with the inode
+    /// `ino` and the name `path`, or those written through `path` if the kernel did
+    /// not send `ino`.
+    async fn buffered(&self, path: &str, ino: u64) -> Result<Vec<FileKey>> {
         if ino <= 1 {
-            return written_through(&self.bufs, path);
+            return Ok(written_through(&self.bufs, path));
         }
+        let mut names_settled = None;
+        loop {
+            let mut others = Vec::new();
+            for (file, b) in copies(&self.bufs.lock().unwrap(), self.key(path, ino)) {
+                if b.names.contains(path) {
+                    return Ok(vec![*file]);
+                }
+                others.push((*file, b.names.clone(), b.old_names.contains(path)));
+            }
+            if others.is_empty() {
+                return Ok(Vec::new());
+            }
+            // Another name of a file written to, or a copy: a hard link has the same
+            // link id. A name that is gone was a link if there are links.
+            let entry = self.lookup_inode(path, ino).await?;
+            let mut moved = None;
+            for (file, names, was_named) in others {
+                let mut other = None;
+                for name in &names {
+                    other = self.lookup_inode(name, ino).await?;
+                    if other.is_some() {
+                        break;
+                    }
+                }
+                let same = match (&entry, &other) {
+                    (Some(e), Some(o)) => {
+                        !e.hard_link_id.is_empty() && e.hard_link_id == o.hard_link_id
+                    }
+                    (None, Some(o)) => was_named || !o.hard_link_id.is_empty(),
+                    (_, None) => {
+                        moved = moved.or(Some(file));
+                        false
+                    }
+                };
+                if same {
+                    return Ok(vec![file]);
+                }
+            }
+            // Its names are gone, so another client renamed the file to `path`. Or
+            // they are being changed here: look again after that.
+            if moved.is_none() || names_settled.is_some() {
+                return Ok(moved.into_iter().collect());
+            }
+            names_settled = Some(self.names_change.write().await);
+        }
+    }
+
+    /// The entry at `path` if it has the inode `ino`.
+    async fn lookup_inode(&self, path: &str, ino: u64) -> Result<Option<Entry>> {
+        let (dir, name) = split_path(path);
+        let entry = self.client.clone().lookup_entry(dir, name).await?;
+        Ok(entry.filter(|e| ino_for_entry(path, e) == ino))
+    }
+
+    /// The key for a new write buffer. A file that was poisoned stays so: it gets the
+    /// key of the buffer that was.
+    fn new_key(&self, path: &str, ino: u64) -> FileKey {
+        static COPIES: AtomicU64 = AtomicU64::new(1);
         let file = self.key(path, ino);
-        let known = self.bufs.lock().unwrap().contains_key(&file);
-        known.then_some(file).into_iter().collect()
+        let bufs = self.bufs.lock().unwrap();
+        let fatal = self.fatal_writes.lock().unwrap();
+        let mut poisoned = fatal.keys().filter(|f| FileKey { copy: 0, ..**f } == file);
+        match poisoned.find(|f| !bufs.contains_key(f)) {
+            Some(gone) => *gone,
+            None => FileKey {
+                copy: COPIES.fetch_add(1, Ordering::Relaxed),
+                ..file
+            },
+        }
     }
 
     /// Say in `reply` whether the inode has changes left to save. The kernel module
-    /// does not tell buckets apart.
+    /// does not tell copies apart.
     fn tell_saved(&self, reply: SwvfsReply, path: &str, ino: u64) -> SwvfsReply {
-        let file = self.key(path, ino);
         let bufs = self.bufs.lock().unwrap();
-        let saved = !(bufs.get(&file).is_some_and(|b| b.dirty)
+        let saved = !(copies(&bufs, self.key(path, ino)).any(|(_, b)| b.dirty)
             || bufs.iter().any(|(f, b)| f.ino == ino && b.dirty));
         let count = self.save_count.fetch_add(1, Ordering::Relaxed) + 1;
         reply.saved(saved, count)
     }
 }
 
-fn written_through(bufs: &Mutex<HashMap<FileKey, WriteBuf>>, path: &str) -> Vec<FileKey> {
+fn written_through(bufs: &Mutex<BTreeMap<FileKey, WriteBuf>>, path: &str) -> Vec<FileKey> {
     let bufs = bufs.lock().unwrap();
     let named = bufs.iter().filter(|(_, b)| b.names.contains(path));
     named.map(|(file, _)| *file).collect()
@@ -618,15 +708,30 @@ fn errno_for(msg: &str) -> i32 {
 
 /// `attr_from_entry` with the size written so far: the kernel takes the size of
 /// any reply, and the stored entry has it only after the flush.
-fn unflushed_attr(st: &State, path: &str, entry: &Entry) -> SwvfsAttr {
+fn unflushed_attr(st: &State, path: &str, entry: &Entry, file: Option<FileKey>) -> SwvfsAttr {
     let ino = ino_for_entry(path, entry);
     let mut attr = attr_from_entry(ino, entry);
     // A saved buffer may be behind what other clients wrote.
     let bufs = st.bufs.lock().unwrap();
-    if let Some(b) = bufs.get(&st.key(path, ino)).filter(|b| b.dirty) {
+    if let Some(b) = file.and_then(|f| bufs.get(&f)).filter(|b| b.dirty) {
         attr.size = b.stager.size();
     }
     attr
+}
+
+/// The reply to a LOOKUP or GETATTR that found `entry` at `path`.
+async fn attr_reply(st: &State, req: &SwvfsReq, path: &str, entry: &Entry) -> SwvfsReply {
+    match st.buffered(path, ino_for_entry(path, entry)).await {
+        Ok(files) => {
+            let mut reply = SwvfsReply::ok(req.tag);
+            reply.attr = unflushed_attr(st, path, entry, files.first().copied());
+            reply
+        }
+        Err(e) => {
+            log::error!("getattr {path}: {e:#}");
+            SwvfsReply::err(req.tag, -libc::EIO)
+        }
+    }
 }
 
 /// When each inode was last saved, counted in saves of the mount. Inodes may share
@@ -682,11 +787,7 @@ async fn handle_attr(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply,
 async fn handle_lookup(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply, Vec<u8>) {
     let (dir, name) = split_path(path);
     match st.client.lookup_entry(dir, name).await {
-        Ok(Some(entry)) => {
-            let mut reply = SwvfsReply::ok(req.tag);
-            reply.attr = unflushed_attr(st, path, &entry);
-            (reply, Vec::new())
-        }
+        Ok(Some(entry)) => (attr_reply(st, req, path, &entry).await, Vec::new()),
         Ok(None) => (SwvfsReply::err(req.tag, -libc::ENOENT), Vec::new()),
         Err(e) => {
             log::error!("lookup {path}: {e:#}");
@@ -782,9 +883,7 @@ async fn handle_getattr(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsRep
             }
         }
     };
-    let mut reply = SwvfsReply::ok(req.tag);
-    reply.attr = unflushed_attr(st, &eff_path, &entry);
-    (reply, Vec::new())
+    (attr_reply(st, req, &eff_path, &entry).await, Vec::new())
 }
 
 async fn handle_readdir(st: &mut State, req: &SwvfsReq, dir: &str) -> (SwvfsReply, Vec<u8>) {
@@ -883,8 +982,14 @@ async fn handle_read(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply,
     // An open write buffer holds the authoritative current content: read its
     // committed view (base + session-uploaded chunks) from the volumes, then
     // overlay any still-staged (not-yet-uploaded) bytes on top.
-    let view = st
-        .buffered(path, req.expected_ino)
+    let buffered = match st.buffered(path, req.expected_ino).await {
+        Ok(files) => files,
+        Err(e) => {
+            log::error!("read lookup {path}: {e:#}");
+            return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
+        }
+    };
+    let view = buffered
         .first()
         .and_then(|file| Some((*file, st.bufs.lock().unwrap().get(file)?.read_view())));
     if let Some((file, entry)) = view {
@@ -1121,6 +1226,8 @@ async fn handle_remove(
     is_dir: bool,
 ) -> (SwvfsReply, Vec<u8>) {
     invalidate_read_entry(st, path);
+    let names_change = st.names_change.clone();
+    let _changing = names_change.read().await;
     let replaced = match save_replaced(st, req.tag, path).await {
         Ok(file) => file,
         Err(reply) => return (reply, Vec::new()),
@@ -1169,12 +1276,13 @@ async fn save_replaced(
             return Err(SwvfsReply::err(tag, -libc::EIO));
         }
     };
-    let file = st.key(path, ino_for_entry(path, &entry));
+    let ino = ino_for_entry(path, &entry);
+    let file = files.into_iter().find(|f| f.ino == ino);
     if entry.hard_link_counter <= 1 {
-        return Ok(Some(file));
+        return Ok(file);
     }
     // What was poisoned cannot be saved: its writers are told.
-    if files.contains(&file) && fatal_write_reason(st, file).is_none() {
+    if let Some(file) = file.filter(|f| fatal_write_reason(st, *f).is_none()) {
         let saved = flush_file(st, tag, path, file).await;
         if saved.error == -libc::EIO && fatal_write_reason(st, file).is_none() {
             return Err(saved);
@@ -1203,6 +1311,13 @@ async fn handle_setattr(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsRep
             wait_sealed(st, file).await;
         }
     }
+    let file = match st.buffered(path, req.expected_ino).await {
+        Ok(files) => files.first().copied(),
+        Err(e) => {
+            log::error!("setattr lookup {path}: {e:#}");
+            return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
+        }
+    };
     // The filer's stored inode of the object first read. Distinct from
     // `ino_for_entry` (which is a path hash for directories).
     let mut stored_inode = None;
@@ -1220,19 +1335,20 @@ async fn handle_setattr(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsRep
             {
                 return Err(SwvfsReply::err(req.tag, -libc::ESTALE));
             }
-            apply_setattr(st, req, path, entry)
+            let file = file.filter(|f| f.ino == ino_for_entry(path, entry));
+            apply_setattr(st, req, path, entry, file)
         })
         .await;
     let reply = match changed {
         Ok(EntryChange::Stored(entry, _)) => {
             if req.valid & SET_MTIME != 0 {
-                let file = st.key(path, ino_for_entry(path, &entry));
-                if let Some(b) = st.bufs.lock().unwrap().get_mut(&file) {
+                let mut bufs = st.bufs.lock().unwrap();
+                if let Some(b) = file.and_then(|f| bufs.get_mut(&f)) {
                     b.mtime = set_mtime(req);
                 }
             }
             let mut reply = SwvfsReply::ok(req.tag);
-            reply.attr = unflushed_attr(st, path, &entry);
+            reply.attr = unflushed_attr(st, path, &entry, file);
             reply
         }
         Ok(EntryChange::Refused(reply)) => reply,
@@ -1251,13 +1367,14 @@ fn set_mtime(req: &SwvfsReq) -> Option<(i64, i32)> {
     (req.valid & SET_MTIME != 0).then_some((req.mtime_sec, req.mtime_nsec as i32))
 }
 
-/// Apply a SETATTR to `entry` and to the write buffer open on it. `Err` is the
+/// Apply a SETATTR to `entry` and to `file`, the write buffer open on it. `Err` is the
 /// reply when the entry is not to be stored now.
 fn apply_setattr(
     st: &State,
     req: &SwvfsReq,
     path: &str,
     entry: &mut Entry,
+    file: Option<FileKey>,
 ) -> std::result::Result<(), SwvfsReply> {
     {
         let a = entry.attributes.get_or_insert_with(Default::default);
@@ -1285,8 +1402,8 @@ fn apply_setattr(
         // Keep an open write buffer consistent with an explicit truncate: trim
         // staged bytes AND already-sealed/base chunks, so a later grow/sparse
         // write reads zeros in the hole instead of resurrecting old data.
-        let file = st.key(path, ino_for_entry(path, entry));
-        let open_write = match st.bufs.lock().unwrap().get_mut(&file) {
+        let mut bufs = st.bufs.lock().unwrap();
+        let open_write = match file.and_then(|f| bufs.get_mut(&f)) {
             Some(b) => {
                 b.truncate(req.size, &uncut);
                 b.mtime = set_mtime(req);
@@ -1296,13 +1413,14 @@ fn apply_setattr(
             }
             None => false,
         };
+        drop(bufs);
         if open_write {
             // Do not publish a size update while a streaming write is open. The
             // fetched entry omits chunks sealed in this session but not yet
             // flushed; sending it to the filer can make cleanup delete those
             // newly uploaded needles. FLUSH/RELEASE persists the complete list.
             let mut reply = SwvfsReply::ok(req.tag);
-            reply.attr = unflushed_attr(st, path, entry);
+            reply.attr = unflushed_attr(st, path, entry, file);
             return Err(reply);
         }
     }
@@ -1464,7 +1582,13 @@ async fn handle_write(
     data: &[u8],
 ) -> (SwvfsReply, Vec<u8>) {
     invalidate_read_entry(st, path);
-    let buffered = st.buffered(path, req.expected_ino);
+    let buffered = match st.buffered(path, req.expected_ino).await {
+        Ok(files) => files,
+        Err(e) => {
+            log::error!("write lookup {path}: {e:#}");
+            return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
+        }
+    };
     // On first write, capture the entry's size + chunk *metadata* (never the
     // file's data — large files are never loaded into memory) to seed the buffer.
     let (file, new_buf) = match buffered.first() {
@@ -1487,7 +1611,7 @@ async fn handle_write(
                 return (SwvfsReply::err(req.tag, -libc::ESTALE), Vec::new());
             }
             let buf = WriteBuf::from_entry(&entry, st.chunk_size);
-            (st.key(path, ino), Some(buf))
+            (st.new_key(path, ino), Some(buf))
         }
     };
     if let Some(reason) = fatal_write_reason(st, file) {
@@ -1496,7 +1620,7 @@ async fn handle_write(
     }
     if let Some(mut buf) = new_buf {
         buf.dirty = true;
-        st.bufs.lock().unwrap().entry(file).or_insert(buf);
+        st.bufs.lock().unwrap().insert(file, buf);
     }
     // A write that would modify a chunk still uploading must wait for that seal,
     // so its bytes aren't dropped when the seal completes. Sequential writes append
@@ -1563,7 +1687,14 @@ async fn handle_write(
 /// FLUSH and RELEASE.
 async fn handle_flush(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply, Vec<u8>) {
     let mut reply = SwvfsReply::ok(req.tag);
-    for file in st.buffered(path, req.expected_ino) {
+    let files = match st.buffered(path, req.expected_ino).await {
+        Ok(files) => files,
+        Err(e) => {
+            log::error!("flush lookup {path}: {e:#}");
+            return (SwvfsReply::err(req.tag, -libc::EIO), Vec::new());
+        }
+    };
+    for file in files {
         let flushed = flush_file(st, req.tag, path, file).await;
         if flushed.error != 0 {
             reply = flushed;
@@ -2022,7 +2153,7 @@ fn changes_bucket(st: &State, old: &str, new: &str) -> bool {
     let bufs = st.bufs.lock().unwrap();
     bufs.iter().any(|(file, b)| {
         let mut moved = b.names.iter().filter_map(|n| rekey_renamed(old, new, n));
-        moved.any(|n| st.key(&n, file.ino) != *file)
+        moved.any(|n| st.key(&n, file.ino).bucket != file.bucket)
     })
 }
 
@@ -2039,6 +2170,8 @@ async fn handle_rename(
     }
     invalidate_read_entry(st, old);
     invalidate_read_entry(st, new);
+    let names_change = st.names_change.clone();
+    let _changing = names_change.read().await;
     if changes_bucket(st, old, new) {
         return (SwvfsReply::err(req.tag, -libc::EBUSY), Vec::new());
     }
@@ -2055,10 +2188,14 @@ async fn handle_rename(
             drop_replaced(st, new, replaced);
             // The names in the write buffers follow, also those below a directory.
             for b in st.bufs.lock().unwrap().values_mut() {
-                let names = std::mem::take(&mut b.names).into_iter();
-                b.names = names
-                    .map(|n| rekey_renamed(old, new, &n).unwrap_or(n))
-                    .collect();
+                for n in std::mem::take(&mut b.names) {
+                    if let Some(moved) = rekey_renamed(old, new, &n) {
+                        b.names.insert(moved);
+                        b.old_names.insert(n);
+                    } else {
+                        b.names.insert(n);
+                    }
+                }
             }
             (SwvfsReply::ok(req.tag), Vec::new())
         }
@@ -2371,7 +2508,7 @@ impl<T> MutationScheduler<T> {
 
     /// Look up the inodes that the kernel did not send. What can start has no
     /// earlier request on its path left, so these are the buffers it works on.
-    fn find_inodes(&mut self, bufs: &Mutex<HashMap<FileKey, WriteBuf>>) {
+    fn find_inodes(&mut self, bufs: &Mutex<BTreeMap<FileKey, WriteBuf>>) {
         for p in &mut self.queue {
             if let Some(i) = p.touched.iter().position(|k| k.starts_with(NO_INODE)) {
                 p.touched.truncate(i + 1);
@@ -2583,7 +2720,8 @@ pub fn run(
         volumes: VolumeReader::with_transport_capped(transport.clone(), chunk_cache_bytes)
             .with_read_key(security.read_key.clone()),
         writer: Writer::with_transport(transport),
-        bufs: Arc::new(Mutex::new(HashMap::new())),
+        bufs: Arc::default(),
+        names_change: Arc::default(),
         saves: Arc::new(Saves::new()),
         chunk_size,
         collection: config.collection.clone(),
@@ -3401,7 +3539,7 @@ mod sched_tests {
     #[test]
     fn flush_without_inode_waits_for_other_names() {
         let entry = Entry::default();
-        let bufs = Mutex::new(HashMap::new());
+        let bufs = Mutex::new(BTreeMap::new());
         let mut s = MutationScheduler::new(MUTATION_CONCURRENCY);
         s.submit(touched_paths(OP_WRITE, 12, "/b", ""), "write b");
         s.submit(touched_paths(OP_FLUSH, 0, "/b", ""), "flush b");
@@ -3568,6 +3706,7 @@ mod setattr_tests {
             volumes: VolumeReader::with_transport_capped(transport.clone(), 0),
             writer: Writer::with_transport(transport),
             bufs: Default::default(),
+            names_change: Default::default(),
             saves: Arc::new(Saves::new()),
             chunk_size: 1024,
             collection: String::new(),
@@ -3594,6 +3733,35 @@ mod setattr_tests {
         let file = st.key(name, ino);
         st.bufs.lock().unwrap().insert(file, buf);
         file
+    }
+
+    /// Inode 9 with the chunk `1,a` and a hard link id.
+    fn linked(name: &str, id: &str) -> Entry {
+        let mut entry = file(name, 9, &["1,a"]);
+        entry.hard_link_id = id.into();
+        entry
+    }
+
+    /// A request for inode 9.
+    async fn ask(st: &mut State, op: u32, path: &str, data: &[u8]) -> SwvfsReply {
+        let mut req: SwvfsReq = unsafe { std::mem::zeroed() };
+        (req.op, req.expected_ino, req.mode) = (op, 9, proto::GETATTR_FILE);
+        dispatch(st, &req, path, "", data).await.0
+    }
+
+    async fn truncate(st: &mut State, path: &str, size: u64) -> SwvfsReply {
+        let mut req: SwvfsReq = unsafe { std::mem::zeroed() };
+        (req.op, req.expected_ino) = (OP_SETATTR, 9);
+        (req.valid, req.size) = (SET_SIZE, size);
+        dispatch(st, &req, path, "", &[]).await.0
+    }
+
+    /// The names in each write buffer.
+    fn names(st: &State) -> Vec<Vec<String>> {
+        let bufs = st.bufs.lock().unwrap();
+        bufs.values()
+            .map(|b| b.names.iter().cloned().collect())
+            .collect()
     }
 
     /// SETATTR of `/f`, inode 9 with the chunk `1,a`, to which another client
@@ -3672,7 +3840,7 @@ mod setattr_tests {
 
     #[tokio::test]
     async fn a_truncate_cuts_what_was_written_through_another_name() {
-        let entry = file("f", 9, &["1,a"]);
+        let entry = linked("f", "id");
         let (_filer, client) = FakeFiler::serve(entry.clone(), |_| ()).await;
         let mut st = state(client);
         let (link, other) = (
@@ -3691,10 +3859,117 @@ mod setattr_tests {
         assert_eq!(bufs[&other].stager.size(), 10);
     }
 
+    #[tokio::test]
+    async fn a_file_and_its_copy_do_not_share_writes() {
+        let entry = file("f", 9, &["1,a"]);
+        let (filer, client) = FakeFiler::serve(entry.clone(), |_| ()).await;
+        let mut st = state(client);
+        for path in ["/orig/f", "/copy/f"] {
+            filer.put(path, Some(entry.clone()));
+        }
+        assert_eq!(ask(&mut st, OP_WRITE, "/orig/f", b"AAAAA").await.error, 0);
+        // Nothing of the copy is unsaved yet.
+        for op in [OP_FLUSH, OP_RELEASE] {
+            assert_eq!(ask(&mut st, op, "/copy/f", &[]).await.error, 0);
+            assert_eq!(names(&st), [["/orig/f"]]);
+        }
+        assert_eq!(filer.updates(), 0);
+        assert_eq!(truncate(&mut st, "/copy/f", 7).await.error, 0);
+        assert_eq!(names(&st), [["/orig/f"]]);
+        assert_eq!(
+            filer.get("/copy/f").unwrap().attributes.unwrap().file_size,
+            7
+        );
+
+        assert_eq!(ask(&mut st, OP_WRITE, "/copy/f", b"CC").await.error, 0);
+        assert_eq!(names(&st), [["/orig/f"], ["/copy/f"]]);
+        assert_eq!(truncate(&mut st, "/copy/f", 3).await.error, 0);
+        for (path, start, size) in [("/orig/f", b"AAAAA", 10), ("/copy/f", b"CC\0\0\0", 3)] {
+            let file = st.buffered(path, 9).await.unwrap()[0];
+            let mut data = vec![0; 5];
+            st.bufs.lock().unwrap()[&file]
+                .stager
+                .overlay_read(0, &mut data);
+            assert_eq!(data, start, "{path}");
+            for op in [OP_LOOKUP, OP_GETATTR] {
+                assert_eq!(ask(&mut st, op, path, &[]).await.attr.size, size, "{path}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hard_link_shares_writes_also_if_the_name_used_is_gone() {
+        let (filer, client) = FakeFiler::serve(linked("f", "id"), |_| ()).await;
+        let mut st = state(client);
+        assert_eq!(ask(&mut st, OP_WRITE, "/a", b"A").await.error, 0);
+        assert_eq!(ask(&mut st, OP_WRITE, "/b", b"B").await.error, 0);
+        filer.put("/gone", None);
+        assert_eq!(ask(&mut st, OP_WRITE, "/gone", b"G").await.error, 0);
+        assert_eq!(names(&st), [["/a", "/b", "/gone"]]);
+        filer.put("/copy", Some(linked("copy", "other id")));
+        assert_eq!(ask(&mut st, OP_WRITE, "/copy", b"C").await.error, 0);
+        assert_eq!(names(&st).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_renamed_file_keeps_its_unsaved_writes() {
+        let entry = file("f", 9, &["1,a"]);
+        let (filer, client) = FakeFiler::serve(entry.clone(), |_| ()).await;
+        let mut st = state(client);
+        assert_eq!(ask(&mut st, OP_WRITE, "/a", b"A").await.error, 0);
+        filer.put("/a", None); // by another client
+        assert_eq!(ask(&mut st, OP_WRITE, "/b", b"B").await.error, 0);
+        assert_eq!(names(&st), [["/a", "/b"]]);
+        // A removed copy is not taken for it.
+        filer.put("/copy", None);
+        let removed = ask(&mut st, OP_WRITE, "/copy", b"C").await;
+        assert_eq!(removed.error, -libc::ENOENT);
+        // Another mount can still have the name from before a rename here.
+        for b in st.bufs.lock().unwrap().values_mut() {
+            b.old_names.insert("/copy".to_string());
+        }
+        assert_eq!(ask(&mut st, OP_WRITE, "/copy", b"C").await.error, 0);
+        assert_eq!(names(&st).len(), 1);
+    }
+
+    /// The filer has the new name of the original, and its write buffer does not yet.
+    #[tokio::test]
+    async fn a_copy_is_told_apart_while_the_original_is_renamed() {
+        let entry = file("f", 9, &["1,a"]);
+        let (filer, client) = FakeFiler::serve(entry.clone(), |_| ()).await;
+        let mut st = state(client);
+        assert_eq!(ask(&mut st, OP_WRITE, "/orig", b"A").await.error, 0);
+        filer.put("/orig", None);
+        let names_change = st.names_change.clone();
+        let changing = names_change.read().await;
+        let copy = st.clone();
+        let asked = tokio::spawn(async move { copy.buffered("/copy", 9).await.unwrap() });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!asked.is_finished());
+        for b in st.bufs.lock().unwrap().values_mut() {
+            b.names = BTreeSet::from(["/new".to_string()]);
+        }
+        drop(changing);
+        assert_eq!(asked.await.unwrap(), []);
+    }
+
+    #[tokio::test]
+    async fn a_poisoned_file_stays_so_once_its_buffer_is_gone() {
+        let (_filer, client) = FakeFiler::serve(file("f", 9, &["1,a"]), |_| ()).await;
+        let mut st = state(client);
+        assert_eq!(ask(&mut st, OP_WRITE, "/f", b"A").await.error, 0);
+        let written = st.buffered("/f", 9).await.unwrap()[0];
+        remember_fatal_write(&st, written, &anyhow::anyhow!("unknown"));
+        assert_eq!(ask(&mut st, OP_WRITE, "/copy", b"C").await.error, 0);
+        assert_eq!(ask(&mut st, OP_RELEASE, "/f", &[]).await.error, -libc::EIO);
+        assert_eq!(names(&st), [["/copy"]]);
+        assert_eq!(ask(&mut st, OP_WRITE, "/f", b"A").await.error, -libc::EIO);
+    }
+
     /// Otherwise the next append goes over what the other name saved.
     #[tokio::test]
     async fn the_size_saved_through_one_name_shows_under_a_written_other() {
-        let entry = file("f", 9, &["1,a"]);
+        let entry = linked("f", "id");
         let (filer, client) = FakeFiler::serve(entry.clone(), |_| ()).await;
         let mut st = state(client);
         let buf = open(&st, "/f", 9, &entry);
