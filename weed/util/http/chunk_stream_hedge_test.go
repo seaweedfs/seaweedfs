@@ -151,6 +151,34 @@ func TestStreamChunkComesBackToALocationItGaveUp(t *testing.T) {
 	}
 }
 
+// Every replica is slow to answer, and the one that does first stalls. The
+// requests sent before it answered do not keep the read from moving on.
+func TestStreamChunkMovesOnAfterEveryLocationWasAsked(t *testing.T) {
+	shortStreamDelays(t, 100*time.Millisecond)
+	payload := testPayload(1 << 20)
+	p := readPath{name: "direct", body: payload, isFullChunk: true}
+	var stalling *chunkServer
+	stalling = newChunkServer(t, func(n int32, w http.ResponseWriter, r *http.Request) {
+		time.Sleep(chunkReadAnswerDelay * 5 / 2)
+		stallsAfter(&stalling, payload, len(payload)/2, false)(n, w, r)
+	})
+	urls := []string{stalling.url()}
+	for range maxHedgesPerRead {
+		var late *chunkServer
+		late = newChunkServer(t, func(n int32, w http.ResponseWriter, r *http.Request) {
+			if n == 1 {
+				late.wait(r)
+				return
+			}
+			stored(p, payload)(n, w, r)
+		})
+		urls = append(urls, late.url())
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	stream(ctx, p, len(payload), urls...).mustBe(t, payload)
+}
+
 // A replica is not quiet while the reader does not take the data.
 func TestStreamChunkWaitsForASlowReader(t *testing.T) {
 	shortStreamDelays(t, 50*time.Millisecond)

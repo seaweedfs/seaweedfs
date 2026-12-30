@@ -66,8 +66,8 @@ func StreamChunk(ctx context.Context, urls []string, selectJwt func() string, ci
 		mu         sync.Mutex
 		attempts   []*streamAttempt
 		running    int
-		next       int // the next location not asked yet
-		hedges     int
+		next       int       // the next location not asked yet
+		hedges     int       // sent since a request was last kept over the others
 		noHedgeTil time.Time // the budget was empty, look again then
 		stopAsking bool
 		ended      bool
@@ -108,6 +108,7 @@ func StreamChunk(ctx context.Context, urls []string, selectJwt func() string, ci
 			other.abandoned = true
 			other.cancel()
 			urls = append(urls[:len(urls):len(urls)], other.url)
+			hedges = 0
 		}
 		defer func() {
 			// a panic belongs to the caller's goroutine
