@@ -547,6 +547,40 @@ func TestNameTakenOffWhileAnotherFilerStoresIt(t *testing.T) {
 	}
 }
 
+// A linked name in a folder that is renamed is replaced after it was listed: the
+// file that replaced it is moved, not the link.
+func TestLinkedNameReplacedInAFolderBeingRenamed(t *testing.T) {
+	store := newRenameTestStore()
+	store.kv = map[string][]byte{}
+	h := newLinkingFilers(t, store)
+	r := h.newRound()
+	if err := r.link(h.addrA, "x", "sub/z"); err != nil {
+		t.Fatal(err)
+	}
+	var once sync.Once
+	store.afterList = func(dir util.FullPath) {
+		if dir == util.NewFullPath(r.dir, "sub") {
+			once.Do(func() {
+				if err := r.create(h.addrA, &filer_pb.Entry{Name: "sub/z", Attributes: raceFileAttributes(), Content: []byte("new")}, false); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+	}
+	if err := r.call(h.addrB, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+		_, err := client.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{OldDirectory: r.dir, OldName: "sub", NewDirectory: r.dir, NewName: "moved"})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if moved, err := r.lookup(h.addrA, "moved/z"); err != nil || len(moved.HardLinkId) > 0 || string(moved.Content) != "new" {
+		t.Errorf("moved: %v, %v", moved, err)
+	}
+	if count := r.recordedCount(); count != 2 {
+		t.Errorf("the file has 2 names, its record counts %d", count)
+	}
+}
+
 // A filer that stalls past its lease does not write the count it read before.
 func TestLinkIsNotCountedUnderALostLock(t *testing.T) {
 	h := newLinkingFilers(t, newMapStore(t))
