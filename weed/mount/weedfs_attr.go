@@ -406,7 +406,7 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 	}
 	// A directory removed while open: an entry with a name and no handle was
 	// saved above. The remembered entry is all there is to update.
-	wfs.rememberRemovedDir(input.NodeId, entry)
+	wfs.updateRemovedDir(input.NodeId, entry)
 	return fuse.OK
 
 }
@@ -928,12 +928,12 @@ func (wfs *WFS) forgetInMemoryTimes(inode uint64) {
 // rememberRemovedDir keeps the last-known entry of a directory removed while
 // the kernel still references its inode. A directory has no file handle to
 // live on through, so this is what serves fstat/fchmod/f*xattr on a still-open
-// descriptor until the final forget. Mutations publish through here as well,
-// replacing the stored entry wholesale.
+// descriptor until the final forget. Mutations replace the stored entry wholesale
+// (updateRemovedDir).
 //
 // The final forget's cleanup cannot miss an insert: Rmdir inserts inside
 // RemovePath's callback, under the same inode table lock the forget releases
-// under, and a publish runs inside a request whose open descriptor keeps the
+// under, and an update runs inside a request whose open descriptor keeps the
 // kernel from issuing that forget at all.
 func (wfs *WFS) rememberRemovedDir(inode uint64, entry *filer_pb.Entry) {
 	wfs.removedDirMu.Lock()
@@ -942,6 +942,16 @@ func (wfs *WFS) rememberRemovedDir(inode uint64, entry *filer_pb.Entry) {
 	}
 	wfs.removedDirs[inode] = entry
 	wfs.removedDirMu.Unlock()
+}
+
+// updateRemovedDir publishes a change of the entry of a removed directory, unless
+// a later directory at its name was found or removed since the entry was read.
+func (wfs *WFS) updateRemovedDir(inode uint64, entry *filer_pb.Entry) {
+	wfs.removedDirMu.Lock()
+	defer wfs.removedDirMu.Unlock()
+	if known := wfs.removedDirs[inode]; known != nil && known.GetAttributes().GetInode() == entry.GetAttributes().GetInode() {
+		wfs.removedDirs[inode] = entry
+	}
 }
 
 // noteRemovedDir remembers a directory that another client removed at tsNs, before

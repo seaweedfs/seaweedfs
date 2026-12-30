@@ -373,6 +373,35 @@ func TestRemovedDirectoryIsNotRememberedOverALaterChange(t *testing.T) {
 	}
 }
 
+// A chmod by an open descriptor changes what is remembered of that directory, not
+// of a later one that was found, or found and removed, in the meantime.
+func TestChangeOfARemovedDirectoryIsNotForALaterOne(t *testing.T) {
+	r := newRemovedDirTest(t, false)
+	r.open()
+	r.remove()
+	in := &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{InHeader: fuse.InHeader{NodeId: r.sub}, Valid: fuse.FATTR_MODE, Mode: 0o700}}
+	if code := r.wfs.SetAttr(nil, in, &fuse.AttrOut{}); code != fuse.OK {
+		t.Fatalf("chmod: %v", code)
+	}
+	if attr, code := r.stat(); code != fuse.OK || attr.Mode&0o777 != 0o700 {
+		t.Errorf("stat after the chmod: %v, mode %o", code, attr.Mode)
+	}
+
+	read := r.wfs.removedDirEntry(r.sub)
+	later := removedDirEntryOf(9)
+	later.Attributes.Inode = 77
+	r.wfs.inodeToPath.Lookup("/sub", 9, true, false, 77, true)
+	r.wfs.updateRemovedDir(r.sub, read)
+	if entry := r.wfs.removedDirEntry(r.sub); entry != nil {
+		t.Errorf("remembered while a later directory is there: %v", entry)
+	}
+	r.tell(&filer_pb.EventNotification{OldEntry: later, DeleteChunks: true})
+	r.wfs.updateRemovedDir(r.sub, read)
+	if attr, code := r.stat(); code != fuse.OK || attr.Nlink != 0 || attr.Mtime != 9 {
+		t.Errorf("stat after the later removal: %v, %d links, mtime %d", code, attr.Nlink, attr.Mtime)
+	}
+}
+
 // This mount can remove the name as well while a stat waits for the event.
 func TestStatOfAnOpenDirectorySeesItsRemovalHere(t *testing.T) {
 	r := newRemovedDirTest(t, false)
