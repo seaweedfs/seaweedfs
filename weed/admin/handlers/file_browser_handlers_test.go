@@ -72,11 +72,12 @@ func TestValidateAndCleanFilePath_RejectsParentComponents(t *testing.T) {
 	}
 }
 
-func TestCleanReadPath_DeniesEtcForReadOnly(t *testing.T) {
+func TestCleanReadPath_DeniesRestrictedForReadOnly(t *testing.T) {
 	h := &FileBrowserHandlers{}
 
 	denied := []string{"/etc", "/etc/iam", "/etc/iam/identities/root.json",
-		"/etc/s3/kek.json", "/etc/../etc/iam/identity.json", "/a/../../etc/x"}
+		"/etc/s3/kek.json", "/etc/../etc/iam/identity.json", "/a/../../etc/x",
+		"/topics/.system/log", "/topics/.system/log/2026-12-30/17-06.3ec38bfd", "/topics/x/../.system/log/"}
 	for _, p := range denied {
 		req := httptest.NewRequest(http.MethodGet, "/api/files/download?path="+p, nil)
 		req = req.WithContext(dash.WithAuthContext(req.Context(), "ro", dash.RoleReadOnly, "csrf"))
@@ -92,24 +93,27 @@ func TestCleanReadPath_DeniesEtcForReadOnly(t *testing.T) {
 	}
 }
 
-func TestCleanReadPath_AllowsEtcForAdminAndNorRole(t *testing.T) {
+func TestCleanReadPath_AllowsRestrictedForAdminAndNoRole(t *testing.T) {
 	h := &FileBrowserHandlers{}
 
 	for _, role := range []string{"admin", ""} {
-		req := httptest.NewRequest(http.MethodGet, "/api/files/download?path=/etc/iam/identities/root.json", nil)
-		req = req.WithContext(dash.WithAuthContext(req.Context(), "u", role, "csrf"))
-		w := httptest.NewRecorder()
+		for _, p := range []string{"/etc/iam/identities/root.json", "/topics/.system/log/2026-12-30/17-06.3ec38bfd"} {
+			req := httptest.NewRequest(http.MethodGet, "/api/files/download?path="+p, nil)
+			req = req.WithContext(dash.WithAuthContext(req.Context(), "u", role, "csrf"))
+			w := httptest.NewRecorder()
 
-		if _, ok := h.cleanReadPath(w, req); !ok {
-			t.Errorf("role %q: expected /etc path to be allowed, got %d", role, w.Code)
+			if _, ok := h.cleanReadPath(w, req); !ok {
+				t.Errorf("role %q: expected %q to be allowed, got %d", role, p, w.Code)
+			}
 		}
 	}
 }
 
-func TestCleanReadPath_AllowsReadOnlyOutsideEtc(t *testing.T) {
+func TestCleanReadPath_AllowsReadOnlyElsewhere(t *testing.T) {
 	h := &FileBrowserHandlers{}
 
-	for _, p := range []string{"/buckets/foo/bar.txt", "/etcx/file", "/etcetera", "/"} {
+	for _, p := range []string{"/buckets/foo/bar.txt", "/etcx/file", "/etcetera", "/",
+		"/topics", "/topics/.system/logs", "/topics/ns/log"} {
 		req := httptest.NewRequest(http.MethodGet, "/api/files/download?path="+p, nil)
 		req = req.WithContext(dash.WithAuthContext(req.Context(), "ro", dash.RoleReadOnly, "csrf"))
 		w := httptest.NewRecorder()
