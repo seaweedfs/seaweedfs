@@ -246,7 +246,7 @@ func TestG15d_K8sRenderer_CanUseHostPathStateVolume(t *testing.T) {
 		"initContainers:",
 		"name: state-permissions",
 		"runAsUser: 0",
-		"mkdir -p \"/var/lib/sw-block/pvc-a/r1\" && chown -R 65532:65532 \"/var/lib/sw-block/pvc-a/r1\"",
+		"- /var/lib/sw-block/pvc-a/r1\n",
 		"mountPath: /var/lib/sw-block",
 		"--durable-root=/var/lib/sw-block/pvc-a/r1",
 	} {

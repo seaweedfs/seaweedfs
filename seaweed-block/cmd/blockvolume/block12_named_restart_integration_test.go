@@ -464,13 +464,19 @@ func TestBlock12NamedAttack_SecondProcessAndSecondHostOverALiveRecord(t *testing
 	}
 	holderOwns("after the second process on the same root")
 
-	// Another host: its own server id and an empty root, the same --at.
+	// Another host: its own server id, lock directory and empty root, the same
+	// --at. A process takes its host's lock before it reads the record, so with
+	// the first host's directory the lock would answer and not the record.
 	otherRoot := filepath.Join(p.h.dir, "another-host-root")
 	if err := os.MkdirAll(otherRoot, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	h2 := other()
-	host2 := p.h.start(t, "named-second-host", p.h.volume, p.args("s2", otherRoot, h2)...)
+	h2, there := other(), *p
+	there.locks = filepath.Join(p.h.dir, "another-host-locks")
+	if err := os.MkdirAll(there.locks, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	host2 := p.h.start(t, "named-second-host", p.h.volume, there.args("s2", otherRoot, h2)...)
 	if code := exited(t, host2, 90*time.Second, "the second host over the Live record"); code != 78 || !host2.has("named_open_refused") {
 		t.Fatalf("the second host over the Live record ended with %d; want exit 78 named_open_refused; its log ends:\n%s", code, host2.tail(20))
 	}

@@ -85,6 +85,10 @@ type walStoreV3State struct {
 	// testSetWModeHoldingRole runs in SetWMode after it has taken the leader
 	// role and before it publishes the new mode.
 	testSetWModeHoldingRole func()
+	// testBeforeLocalPrepare, set and read under s.mu, runs in a local coverage
+	// mutation after it has read the checkpoint and before it prepares its
+	// candidate; a non-nil error fails the mutation.
+	testBeforeLocalPrepare func() error
 	// testRefreshCached runs in refreshW after it has read the acknowledged
 	// W and before it publishes; testRecoverHold runs in recoverV3 after the
 	// scan and decision, before the fence; testBatchBeforeAck runs in a
@@ -219,7 +223,7 @@ func (s *WALStore) FormatV3() bool { return s.v3 != nil }
 
 func (s *WALStore) latchV3(err error) {
 	if err != nil {
-		s.ioFault.CompareAndSwap(nil, NewSubstrateIOFailure(err,
+		s.latchFault(err, NewSubstrateIOFailure(err,
 			"v3 durable persistence failed; the open store refuses further Syncs, writes and checkpoints"))
 	}
 }
@@ -470,7 +474,8 @@ func openWALStoreV3File(path string, f *os.File, requireMap bool, opts WALStoreO
 			return nil, err
 		}
 	}
-	s, err := openInitializedV3(path, f, &sb, metadata, func(s *WALStore) error {
+	s, err := openInitializedV3(path, f, &sb, metadata, opts.SpaceBack, func(s *WALStore) error {
+		s.onFault, s.recordSyncStops = opts.OnFault, opts.RecordSyncStops
 		v := &walStoreV3State{}
 		v.layoutFresh.Store(d.LayoutSet && d.LayoutFresh)
 		v.pub = newDescriptorPublisherV3(d, id, other, descriptorIOV3{

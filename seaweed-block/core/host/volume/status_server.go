@@ -77,6 +77,7 @@ type StatusServer struct {
 	nvmePending     bool         // configured listener has not started (or is stopping)
 	chunkEnabled    bool         // gates /chunk/*; off by default
 	chunkControl    ChunkControl // nil until SetChunkControl
+	volumeRights    VolumeRights
 }
 
 // SetNVMeListenerReady gates only external readiness, not storage recovery or
@@ -201,7 +202,8 @@ type StatusProjection struct {
 	frontend.Projection
 	// Version is the build revision plus modified flag, matching master product_revision.
 	// Unknown provenance does not prove that two builds are equal.
-	Version string
+	Version     string
+	*Protection // a volume with a store; absent before its local store is open
 	// Memory is the process's memory use at the time of the request.
 	Memory ProcessMemoryStatus
 	// FrontendPrimaryReady: this replica is the healthy, non-superseded
@@ -260,6 +262,31 @@ func (s *StatusServer) SetMasterWait(f func() *MasterWait) {
 	s.mu.Lock()
 	s.masterWait = f
 	s.mu.Unlock()
+}
+
+// Protection says what is not in the store yet, at the time of the request.
+type Protection struct {
+	// Covered: every write answered before is in the store.
+	Covered bool `json:"covered"`
+	// UnprotectedSince: the store holds everything up to here. Null: unknown.
+	UnprotectedSince *time.Time `json:"unprotectedSince"`
+	// UnprotectedBytes were written after that point; a block written twice
+	// counts twice.
+	UnprotectedBytes uint64 `json:"unprotectedBytes"`
+	// Unsaved: how long writes have been unsaved, the limit and the alarm.
+	Unsaved *durable.UnsavedStatus `json:"unsaved,omitempty"`
+}
+
+func protectionOf(c *durable.ChunkStatus) *Protection {
+	if c == nil {
+		return nil
+	}
+	p := &Protection{Covered: c.Stats.Covered, UnprotectedBytes: c.Stats.UnprotectedBytes, Unsaved: c.Unsaved}
+	if ns := c.Stats.UnprotectedSinceNs; ns != 0 {
+		since := time.Unix(0, ns).UTC()
+		p.UnprotectedSince = &since
+	}
+	return p
 }
 
 // CatchUpStatus is a supporting replica's catch-up state.
@@ -656,6 +683,7 @@ func (s *StatusServer) statusProjection() StatusProjection {
 		for _, st := range src.DurableStatuses() {
 			if st.VolumeID == p.VolumeID {
 				p.Warnings = append(p.Warnings, st.Warnings...)
+				p.Protection = protectionOf(st.Chunk)
 				if st.Degraded {
 					p.Degraded = true
 					p.DegradedReason = "wal_reclaim_stalled"

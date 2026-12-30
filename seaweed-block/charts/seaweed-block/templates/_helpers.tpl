@@ -24,7 +24,7 @@ helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
 {{- if .Values.image.digest -}}
 {{- printf "%s@%s" .Values.image.repository .Values.image.digest -}}
 {{- else -}}
-{{- printf "%s:%s" .Values.image.repository .Values.image.tag -}}
+{{- printf "%s:%s" .Values.image.repository (.Values.image.tag | default (printf "v%s" .Chart.AppVersion)) -}}
 {{- end -}}
 {{- end -}}
 
@@ -32,15 +32,7 @@ helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
 {{- if .Values.csiImage.digest -}}
 {{- printf "%s@%s" .Values.csiImage.repository .Values.csiImage.digest -}}
 {{- else -}}
-{{- printf "%s:%s" .Values.csiImage.repository .Values.csiImage.tag -}}
-{{- end -}}
-{{- end -}}
-
-{{- define "seaweed-block.statePermissionsImage" -}}
-{{- if .Values.blockmaster.statePermissionsImage.digest -}}
-{{- printf "%s@%s" .Values.blockmaster.statePermissionsImage.repository .Values.blockmaster.statePermissionsImage.digest -}}
-{{- else -}}
-{{- printf "%s:%s" .Values.blockmaster.statePermissionsImage.repository .Values.blockmaster.statePermissionsImage.tag -}}
+{{- printf "%s:%s" .Values.csiImage.repository (.Values.csiImage.tag | default (printf "v%s" .Chart.AppVersion)) -}}
 {{- end -}}
 {{- end -}}
 

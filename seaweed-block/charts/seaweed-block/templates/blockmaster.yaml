@@ -1,3 +1,6 @@
+{{- if hasKey .Values.blockmaster "statePermissionsImage" }}
+{{- fail "blockmaster.statePermissionsImage is gone: the chart prepares blockmaster's directory with its own image. Remove it from your values." }}
+{{- end }}
 {{- if and .Values.network.externalISCSI (not .Values.chap.enabled) -}}
 {{- fail "network.externalISCSI=true requires chap.enabled=true so cross-node iSCSI is not published without CHAP credentials" -}}
 {{- end -}}
@@ -66,11 +69,10 @@ spec:
       {{- if .Values.blockmaster.stateHostPath }}
       initContainers:
         - name: state-permissions
-          image: {{ include "seaweed-block.statePermissionsImage" . | quote }}
-          imagePullPolicy: {{ .Values.blockmaster.statePermissionsImage.pullPolicy }}
-          command: ["/bin/sh", "-c"]
-          args:
-            - "mkdir -p /var/lib/sw-block/authority /var/lib/sw-block/lifecycle && chown -R 65532:65532 /var/lib/sw-block"
+          image: {{ include "seaweed-block.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["/usr/local/bin/sw-block"]
+          args: ["prepare-dir", "--base", "/var/lib/sw-block", "--path", "/var/lib/sw-block", "--owner", "65532:65532"]
           securityContext:
             runAsUser: 0
           volumeMounts:

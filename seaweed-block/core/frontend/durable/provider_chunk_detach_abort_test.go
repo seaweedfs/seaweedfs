@@ -237,7 +237,7 @@ func (r *faultRemote) CASHead(ctx context.Context, expected storage.ChunkHeadVer
 
 // detachFixture: a chunk volume with one cut published and one more write
 // (dirty), so the detach's final cut has something to upload.
-func detachFixture(t *testing.T) (*faultRemote, *durable.DurableProvider, frontend.Backend) {
+func detachFixture(t *testing.T, more ...func(*durable.ProviderConfig)) (*faultRemote, *durable.DurableProvider, frontend.Backend) {
 	t.Helper()
 	fixture := testutil.NewLayoutFixture(t, "v1", pcBlocks, pcChunkBlocks)
 	remote := &faultRemote{fixture: fixture}
@@ -250,6 +250,9 @@ func detachFixture(t *testing.T) (*faultRemote, *durable.DurableProvider, fronte
 		}
 		remote.LayoutRemote = inner
 		return remote, nil
+	}
+	for _, m := range more {
+		m(&cfg)
 	}
 	p, err := durable.NewDurableProvider(cfg, v1View())
 	if err != nil {

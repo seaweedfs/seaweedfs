@@ -58,6 +58,9 @@ const (
 	// CodeStoreNotSynced: a named volume's upload refused because the
 	// store's rule for its path does not fsync; that object was not posted.
 	CodeStoreNotSynced = "store_not_synced"
+	// CodeStoreSyncUnknown: the store did not say whether its rule for a
+	// named volume's record fsyncs; this try sent nothing.
+	CodeStoreSyncUnknown = "store_sync_unknown"
 	CodeOutcomeUnknown = "outcome_unknown"
 	CodeInvalidLabel   = "invalid_label"
 	// CodeDeleteIntentStuck: a published delete intent lost its page;

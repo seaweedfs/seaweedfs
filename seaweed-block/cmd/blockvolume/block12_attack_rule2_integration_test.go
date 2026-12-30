@@ -4,6 +4,7 @@ package main_test
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"net"
@@ -47,16 +48,25 @@ const (
 	// faultApplyForeignLoseReply: applied, then p.foreign writes another writer's record over it, then the
 	// reply is lost until the caller gives up (the front does all three: no race with the caller's write bound).
 	faultApplyForeignLoseReply
+	faultHoldReply // applied; p.landed is closed, and the good answer waits for the closing of p.answer
 )
 
 type faultFiler struct {
 	*snapshotFilerBoundary
 	mu     sync.Mutex
-	plan   []headFault // consumed one per HEAD update
-	seen   []string    // "time fault expected->next"
-	holdRd bool        // HEAD lookups hang until the caller gives up (store away for reads)
-	name   string      // the record's entry name in dir (empty: a master-path volume's HEAD)
+	plan   []headFault   // consumed one per HEAD update
+	seen   []string      // "time fault expected->next"
+	holdRd bool          // HEAD lookups hang until the caller gives up (store away for reads)
+	holdWr bool          // HEAD updates hang until the caller gives up and are not applied (store away for writes)
+	holdAt string        // "": all updates are held; "commit": only those that end a save with a new position
+	begun  chan struct{} // closed when one of these begins a save; with holdAt "commit", when one ends it
+	goOn   chan struct{} // closed: the held updates are passed on, those whose caller still waits
+	atRead func(n int)   // called before the n-th HEAD lookup since setAtRead is answered; nil: not used
+	reads  int
+	name   string // the record's entry name in dir (empty: a master-path volume's HEAD)
 	held   []*filerpb.UpdateEntryRequest
+	// landed and answer are of the one faultHoldReply.
+	landed, answer chan struct{}
 	// substitute builds the mutant record write for faultSubstitute from the
 	// caller's own request (nil: send the caller's).
 	substitute func(r *filerpb.UpdateEntryRequest) *filerpb.UpdateEntryRequest
@@ -271,6 +281,47 @@ func (p *faultFiler) setHoldReads(on bool) {
 	p.mu.Unlock()
 }
 
+func (p *faultFiler) setHoldWrites(on bool) {
+	p.mu.Lock()
+	if p.holdWr, p.holdAt = on, ""; on {
+		p.begun, p.goOn = make(chan struct{}), make(chan struct{})
+	}
+	p.mu.Unlock()
+}
+
+// holdCommit holds the next update that ends a save with a new position: the save's
+// content is fixed then. passHeldWrites lets it go on.
+func (p *faultFiler) holdCommit() {
+	p.setHoldWrites(true)
+	p.mu.Lock()
+	p.holdAt = "commit"
+	p.mu.Unlock()
+}
+
+// passHeldWrites ends setHoldWrites: the updates that wait are applied as they were sent.
+func (p *faultFiler) passHeldWrites() {
+	p.mu.Lock()
+	p.holdWr = false
+	close(p.goOn)
+	p.mu.Unlock()
+}
+
+// saveHeld is closed when an update that begins a save was held since setHoldWrites,
+// or one that ends a save since holdCommit.
+func (p *faultFiler) saveHeld() <-chan struct{} {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.begun
+}
+
+// setAtRead: f runs before each HEAD lookup from now on is answered, with its
+// number (1 for the first).
+func (p *faultFiler) setAtRead(f func(n int)) {
+	p.mu.Lock()
+	p.atRead, p.reads = f, 0
+	p.mu.Unlock()
+}
+
 func (p *faultFiler) log() []string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -290,8 +341,27 @@ func (p *faultFiler) UpdateEntry(ctx context.Context, r *filerpb.UpdateEntryRequ
 		return p.backend.UpdateEntry(ctx, r)
 	}
 	p.mu.Lock()
-	armed := p.commitArmed
+	armed, hold, at, goOn := p.commitArmed, p.holdWr, p.holdAt, p.goOn
 	p.mu.Unlock()
+	if hold {
+		kind, _, _ := p.headWriteKind(r)
+		if kind == cmp.Or(at, "begin") {
+			p.mu.Lock()
+			select {
+			case <-p.begun:
+			default:
+				close(p.begun)
+			}
+			p.mu.Unlock()
+		}
+		if at == "" || kind == at {
+			select {
+			case <-ctx.Done():
+				return nil, status.Error(codes.Unavailable, "test: store away for writes, not applied")
+			case <-goOn:
+			}
+		}
+	}
 	kind, session, base := "", "", uint64(0)
 	if armed {
 		kind, session, base = p.headWriteKind(r)
@@ -335,6 +405,18 @@ func (p *faultFiler) UpdateEntry(ctx context.Context, r *filerpb.UpdateEntryRequ
 			return nil, err
 		}
 		return nil, ctx.Err()
+	case faultHoldReply:
+		out, err := p.backend.UpdateEntry(context.Background(), r)
+		if err != nil {
+			return nil, err
+		}
+		close(p.landed)
+		select {
+		case <-p.answer:
+			return out, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	case faultDropNoAnswer:
 		<-ctx.Done()
 		return nil, status.Error(codes.Unavailable, "test: dropped, not applied")
@@ -386,7 +468,16 @@ func (p *faultFiler) UpdateEntry(ctx context.Context, r *filerpb.UpdateEntryRequ
 func (p *faultFiler) LookupDirectoryEntry(ctx context.Context, r *filerpb.LookupDirectoryEntryRequest) (*filerpb.LookupDirectoryEntryResponse, error) {
 	p.mu.Lock()
 	hold := p.holdRd && p.isHead(r.Directory, r.Name)
+	var at func(int)
+	if p.isHead(r.Directory, r.Name) && p.atRead != nil {
+		p.reads++
+		at = p.atRead
+	}
+	n := p.reads
 	p.mu.Unlock()
+	if at != nil {
+		at(n)
+	}
 	if hold {
 		<-ctx.Done()
 		return nil, status.Error(codes.Unavailable, "test: store away for reads")

@@ -133,3 +133,50 @@ func TestNamedVolumeFlagsRefuseTheISCSIListener(t *testing.T) {
 		t.Fatalf("an unnamed volume with --iscsi-listen: %v; want it parsed as before", err)
 	}
 }
+
+// A network address only with --nvme-login, and never the
+// old permission beside rights.
+func TestNVMeLoginFlagOpensANetworkAddress(t *testing.T) {
+	args := func(listen string, more ...string) []string {
+		return namedArgs(t, append([]string{"--nvme-listen=" + listen, "--nvme-subsysnqn=nqn.2026-12.io.seaweedfs:n1", "--chunk-control-endpoint", "--status-addr=127.0.0.1:9203"}, more...)...)
+	}
+	for _, listen := range []string{"127.0.0.1:4420", "10.0.0.1:4420", "[fd00::1]:4420"} {
+		if f, err := parseFlags(args(listen, "--attach-rights", "--nvme-login")); err != nil || !f.nvmeLogin {
+			t.Errorf("%s with a login: %v", listen, err)
+		}
+	}
+	for name, a := range map[string][]string{
+		"a network address without a login": args("10.0.0.1:4420", "--attach-rights"),
+		"a login without rights":            args("127.0.0.1:4420", "--nvme-login"),
+		"the old permission beside a login": args("10.0.0.1:4420", "--attach-rights", "--nvme-login", "--allow-external-nvme-bind"),
+		"every address":                     args("0.0.0.0:4420", "--attach-rights", "--nvme-login"),
+		"no address":                        args(":4420", "--attach-rights", "--nvme-login"),
+		"a name":                            args("storage-1:4420", "--attach-rights", "--nvme-login"),
+	} {
+		if _, err := parseFlags(a); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+// --attach-rights is for a named volume over NVMe/TCP on loopback: the name of a
+// host is all that a login shows.
+func TestAttachRightsFlagNeedsANamedVolumeOnLoopback(t *testing.T) {
+	with := []string{"--attach-rights", "--nvme-listen=127.0.0.1:0", "--nvme-subsysnqn=nqn.2026-12.io.seaweedfs:n1", "--chunk-control-endpoint", "--status-addr=127.0.0.1:0"}
+	if f, err := parseFlags(namedArgs(t, with...)); err != nil || !f.attachRights {
+		t.Fatalf("on loopback: %v", err)
+	}
+	for name, args := range map[string][]string{
+		"no named volume":      append([]string{"--master=127.0.0.1:9333", "--server-id=m02", "--replica-id=r1", "--volume-id=v1", "--data-addr=127.0.0.1:19101", "--ctrl-addr=127.0.0.1:19102", "--durable-root=" + t.TempDir(), "--durable-impl=walstore-chunk", "--chunk-filer=filer:18888"}, with...),
+		"no NVMe listener":     namedArgs(t, "--attach-rights", "--chunk-control-endpoint", "--status-addr=127.0.0.1:0"),
+		"no control endpoint":  namedArgs(t, with[0], with[1], with[2], with[4]),
+		"external status":      namedArgs(t, append(with, "--allow-external-status-bind")...),
+		"external NVMe":        namedArgs(t, with[0], "--nvme-listen=10.0.0.1:4420", with[2], with[3], with[4], "--allow-external-nvme-bind"),
+		"RDMA":                 namedArgs(t, append(with, "--nvme-transport=rdma")...),
+		"a ublk device beside": namedArgs(t, append(with, "--ublk-device=1")...),
+	} {
+		if _, err := parseFlags(args); err == nil || !strings.Contains(err.Error(), "--attach-rights") {
+			t.Errorf("%s: %v; want a refusal that names --attach-rights", name, err)
+		}
+	}
+}

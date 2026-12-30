@@ -198,6 +198,7 @@ func funcOwner(fn *ast.FuncDecl) string {
 func TestExtentWritersAreEnumerated(t *testing.T) {
 	want := map[string]int{
 		"(*WALStore).writeExtentIfCurrent": 1, // the flusher's drain; held until attach (flushOnceInternal)
+		"(*WALStore).landZeroPiece":        1, // the flusher's zeros, when a hole fails; held and refused as the drain is, before the hole too
 		"(*installHandleV3).WriteBase":     1, // BASE install; refused while held (BeginBaseInstall)
 		"(*WALStore).installFetchedBlock":  1, // a fetched block; only an attached chunk layer fetches
 	}

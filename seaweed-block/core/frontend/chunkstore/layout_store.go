@@ -44,7 +44,8 @@ type LayoutStore struct {
 	bind func() *layout.Binding
 	// liveGuard: a non-holder process's store: refuses any HEAD write leaving
 	// a Live, held record that carries a birth (a named volume's).
-	liveGuard bool
+	liveGuard   bool
+	recordLeave func() bool // BCatalog.AskBeforeRecordWrite
 	// rec: a named volume's store (Block 1.2). Its record is the entry
 	// rec.name of rec.dir (names/), not HEAD under root, and every read and
 	// conditional write of it is checked against the identity it was opened
@@ -204,7 +205,7 @@ func decodeNamedHeadEntry(e *filerpb.Entry, opened *layout.NamedIdentity) (layou
 
 func (s *LayoutStore) UpdateHead(ctx context.Context, expectedGen uint64, next layout.Head, cause layout.HeadWriteCause) error {
 	if s.liveGuard && next.State == layout.StateLive && next.Holder != "" && next.CarriesBirth() {
-		return fmt.Errorf("%w: volume record is live, held by %q at epoch %d: only its holder writes it (Block 1.2); detach it first", layout.ErrHolderActive, next.Holder, next.Epoch)
+		return fmt.Errorf("%w: volume record is live, held by %q at epoch %d: only its holder writes it; detach it first", layout.ErrHolderActive, next.Holder, next.Epoch)
 	}
 	b := s.binding()
 	if b == nil {
@@ -228,7 +229,7 @@ func (s *LayoutStore) updateBound(ctx context.Context, b *layout.Binding, expect
 	// A write that fails before any request is issued (its cause, identity,
 	// generation or encoding) is no unknown result: nothing is in flight, so
 	// nothing is recorded as pending and the caller gets the error.
-	e, err := s.headEntry(expectedGen, next, cause)
+	e, err := s.headEntry(ctx, expectedGen, next, cause)
 	if err != nil {
 		return err
 	}
@@ -261,7 +262,7 @@ func (s *LayoutStore) resendPending(ctx context.Context, b *layout.Binding, gen 
 
 func (s *LayoutStore) updateHead(ctx context.Context, expectedGen uint64, next layout.Head, cause layout.HeadWriteCause) error {
 	started := time.Now()
-	e, err := s.headEntry(expectedGen, next, cause)
+	e, err := s.headEntry(ctx, expectedGen, next, cause)
 	if err != nil {
 		return err // nothing was sent
 	}
@@ -275,8 +276,9 @@ func (s *LayoutStore) updateHead(ctx context.Context, expectedGen uint64, next l
 }
 
 // headEntry checks a HEAD write and builds its entry: everything that can
-// fail before a request is issued.
-func (s *LayoutStore) headEntry(expectedGen uint64, next layout.Head, cause layout.HeadWriteCause) (*filerpb.Entry, error) {
+// fail before a request is issued. A claim and a restore of a named volume
+// ask the store last whether it syncs the record; a resend asks again.
+func (s *LayoutStore) headEntry(ctx context.Context, expectedGen uint64, next layout.Head, cause layout.HeadWriteCause) (*filerpb.Entry, error) {
 	if !cause.Known() {
 		return nil, fmt.Errorf("chunkstore: HEAD update with cause %q, not a census row", cause)
 	}
@@ -298,6 +300,14 @@ func (s *LayoutStore) headEntry(expectedGen uint64, next layout.Head, cause layo
 	_, name := s.headAt()
 	e := layoutEntry(name, raw)
 	e.Extended = map[string][]byte{layoutKind: []byte("head"), layoutGen: []byte(strconv.FormatUint(expectedGen+1, 10)), layoutVolume: []byte(s.id.String())}
+	if s.rec != nil && (cause == layout.CauseClaim || cause == layout.CauseRecover) {
+		if err := recordSync(ctx, s.f, path.Join(s.rec.dir, s.rec.name)); err != nil {
+			return nil, err
+		}
+	}
+	if s.recordLeave != nil && !s.recordLeave() { // the last thing before each sending: what took its leave may land
+		return nil, layout.ErrNotSent
+	}
 	return e, nil
 }
 

@@ -18,7 +18,7 @@ What each release line supports, and under which conditions. The release notes (
 Not claimed in any release: production readiness, SLOs, or a published performance, RTO or RPO claim; see
 [what you should not expect yet](../kubernetes-status.md#what-you-should-not-expect-yet) for Kubernetes.
 
-v1.2.x has no column here. The rows above describe volumes started with a `blockmaster`.
+v1.2.x and v1.3.x have no column here. The rows above describe volumes started with a `blockmaster`.
 
 Block 1.2 is not validated with volumes, records or stores created by a 1.1.x release and promises no upgrade path
 from 1.1.x. Keep such volumes and their store on 1.1.x binaries; do not point 1.2 binaries at a 1.1.x store. If a
@@ -28,7 +28,7 @@ by name fails with exit 78 (`named_open_refused`). The record stays unchanged an
 Volumes without a name start only with the `blockmaster`; a fresh attempt after a failed checkpoint can upload
 everything again, for them too. What 1.2 supports,
 named volumes on NVMe/TCP, and what you accept with it, are in the
-[README](../../README.md#status) and in the [v1.2.0 notes](v1.2.0.md). The Kubernetes and CSI path was not tested on
+[README](../../README.md#status) and in the [v1.2.0 notes](v1.2.0.md); what 1.3 adds is in the [v1.3.0 notes](v1.3.0.md). The Kubernetes and CSI path was not tested on
 1.2: Kubernetes users stay on the v1.1 line (v1.1.4 today). The replicated preview was not validated on 1.2. Four of
 its tests fail on 1.2's code, three of failover and one of a quorum write with a replica down, and the cause is not
 known. Do not create volumes with a replication factor above 1 with 1.2 binaries. The replicated preview stays a

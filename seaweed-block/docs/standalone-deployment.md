@@ -442,7 +442,7 @@ volume or prove frontend readiness.
 | `SWB_CHUNK_FILER` | `--chunk-filer` | empty | SeaweedFS filer gRPC address; required with `walstore-chunk` |
 | `SWB_CHUNK_PATH` | `--chunk-path` | `/swblock/chunks` | Filer directory, one directory per volume |
 | `SWB_CHUNK_COLLECTION`, `SWB_CHUNK_REPLICATION` | `--chunk-collection`, `--chunk-replication` | empty (filer default) | Placement of chunk needles |
-| `SWB_CHUNK_CAPTURE_INTERVAL` | `--chunk-capture-interval` | `0` (no timer) | Automatic cut interval, e.g. `15m` |
+| `SWB_CHUNK_CAPTURE_INTERVAL` | `--chunk-capture-interval` | `0` (no timer) | Automatic cut interval, e.g. `15m`. With the timer enabled, the first timer cut after a start becomes due within min(interval, 5 minutes) |
 | `SWB_CHUNK_SNAPSHOT_SCHEDULE` | `--chunk-snapshot-schedule` | `daily:7` | Scheduled named snapshots: `daily:N` or `weekly:N` (one per period on a stable per-volume grid, the newest N kept), or `off` |
 | `SWB_CHUNK_UPLOAD_CONCURRENCY` | `--chunk-upload-concurrency` | `8` | Parallel chunk uploads (1..64) |
 | `SWB_CHUNK_CONTROL_ENDPOINT` | `--chunk-control-endpoint` | `false` | `/chunk/*` routes on the status listener |
@@ -910,9 +910,11 @@ Space comes back in two steps. Neither is immediate.
 
 ### Cut retries and cleaning after a dirty start
 
-Automatic cuts and scheduled snapshots retry at the next scheduling opportunity
-when a failed attempt finished staging new chunks. An attempt with no new staging
-keeps the ordinary doubling backoff. The per-attempt deadline is unchanged; retry
+After a failed attempt that sent objects, automatic cuts and scheduled snapshots
+wait 10, then 20, 40 and 60 minutes, never longer than the cut interval (5 minutes when no interval is set);
+any cut that succeeds sets the wait back to 10 minutes.
+An automatic cut that found no room on the local disk waits as long. An attempt
+that sent nothing for another reason keeps the ordinary doubling backoff. The per-attempt deadline is unchanged; retry
 progress is in-process, and a restart recovers objects by their content names.
 
 When the layer starts dirty, its first cleaning pass waits for the first cut

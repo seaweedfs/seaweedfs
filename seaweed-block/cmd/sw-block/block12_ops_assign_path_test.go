@@ -400,7 +400,7 @@ func censusFindings(registry []string, writers map[string]bool, used map[string]
 // so a new verb is covered or the census fails), ONLY named-start-from writes
 // objects, and only through a client that requires the store's sync. Each
 // verb runs its SUCCESSFUL path: named-create, named-publish (an image
-// committed to it), named-images, named-restore-show, named-start-from,
+// committed to it), named-images, named-list, named-restore-show, named-start-from,
 // named-delete (at its version), and the direct detach of a named volume
 // (the record read first: detached at its own token answers with nothing
 // written and no process asked).
@@ -444,6 +444,7 @@ func TestBlock12OnlyNamedStartFromWritesNamedObjects(t *testing.T) {
 	run("named-create", "--name", "c2", "--size-bytes", "268435456")
 	run("named-publish", "--name", "p", "--at", toPublish+",2")
 	run("named-images")
+	run("named-list")
 	run("named-restore-show", "--name", "img")
 	run("named-start-from", "--name", "w", "--image", "img")
 	run("named-delete", "--name", "c", "--at", created.ID+","+strconv.FormatUint(created.Gen, 10))

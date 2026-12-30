@@ -33,7 +33,8 @@ import (
 //	a record that cannot be read: the call stops with the read's error
 //
 // The one answer a door adds: after its own send, a record that carries the id
-// this call drew is its own create: CREATED (doors 2 and 3 only).
+// this call drew is its own create: CREATED (a plain create only; a start
+// computes its id, which another try has too: EXISTS).
 // The record at the name is never changed by the loser.
 func TestBlock12ATakenNameIsClassifiedAlikeAtEveryDoor(t *testing.T) {
 	ctx := context.Background()
@@ -41,7 +42,8 @@ func TestBlock12ATakenNameIsClassifiedAlikeAtEveryDoor(t *testing.T) {
 	geo, _ := img.Birth()
 	names := "/blocks/" + layout.NamedRecordDir
 	draw := newNamedID
-	t.Cleanup(func() { newNamedID = draw })
+	compute := namedStartID
+	t.Cleanup(func() { newNamedID, namedStartID = draw, compute })
 
 	// record builds a record of id in the given state, born of base (the
 	// zero id: a plain birth).
@@ -133,10 +135,10 @@ func TestBlock12ATakenNameIsClassifiedAlikeAtEveryDoor(t *testing.T) {
 				row := []string{said(got, err)}
 				// door 2: the record arrives between the start's read and its create.
 				h2 := record(takenState(st), base)
-				newNamedID = func() (layout.VolumeID, error) {
-					newNamedID = draw
+				namedStartID = func(image layout.VolumeID, name string) layout.VolumeID {
+					namedStartID = compute
 					plantRecordAt(t, lh.ff, names, "s2"+tag, h2, 1)
-					return draw()
+					return compute(image, name)
 				}
 				got, err = lh.cat.StartNamedFrom(ctx, "s2"+tag, "v")
 				check(t, "door 2 (the start's readback after a lost create)", got, err, w, h2, "s2"+tag)
@@ -182,10 +184,10 @@ func TestBlock12ATakenNameIsClassifiedAlikeAtEveryDoor(t *testing.T) {
 		if got, err := lh.cat.StartNamedFrom(ctx, "bad1", "v"); err == nil || got.Outcome != "" {
 			t.Fatalf("door 1 (the start's read before any send) over an unreadable record: %q %v; want the read's error", got.Outcome, err)
 		}
-		newNamedID = func() (layout.VolumeID, error) {
-			newNamedID = draw
+		namedStartID = func(image layout.VolumeID, name string) layout.VolumeID {
+			namedStartID = compute
 			plantBytes(lh.ff, names+"/bad2", []byte("not a record"))
-			return draw()
+			return compute(image, name)
 		}
 		if got, err := lh.cat.StartNamedFrom(ctx, "bad2", "v"); err == nil || got.Outcome != "" {
 			t.Fatalf("door 2 (the start's readback) over an unreadable record: %q %v; want the read's error", got.Outcome, err)
@@ -206,48 +208,33 @@ func TestBlock12ATakenNameIsClassifiedAlikeAtEveryDoor(t *testing.T) {
 		newNamedID = draw
 	})
 	t.Run("the own id, after the send only", func(t *testing.T) {
-		// The readback after this call's own send: a record that carries the id
-		// this call drew is its own create: CREATED. Shown here for the plain
-		// create (door 3). For a start (door 2) the true lost reply (its create
-		// landed, the answer did not come) is TestBlock12StartNamedFromInterrupted;
-		// here the record with its id is there BEFORE its first write, and the
-		// start's look at the id it drew refuses it.
-		for _, plain := range []bool{false, true} {
-			name := "own-start"
-			base := lh.v.ID
-			if plain {
-				name, base = "own-plain", layout.VolumeID{}
+		// A plain create draws its id: the record that carries it after the
+		// send is its own create: CREATED. A start computes its id: the record
+		// that carries it may be another try's: EXISTS.
+		plant := func(id layout.VolumeID, name string, base layout.VolumeID) layout.VolumeID {
+			h, err := layout.NamedBirthFrom(id, geo, base)
+			if err != nil {
+				t.Error(err)
 			}
-			var mine layout.Head
-			newNamedID = func() (layout.VolumeID, error) {
-				newNamedID = draw
-				id, err := draw()
-				if err != nil {
-					return id, err
-				}
-				if mine, err = layout.NamedBirthFrom(id, geo, base); err != nil {
-					return id, err
-				}
-				plantRecordAt(t, lh.ff, names, name, mine, 1)
-				return id, nil
-			}
-			var got NamedCreateResult
-			var err error
-			if plain {
-				got, err = lh.cat.CreateNamed(ctx, name, geo)
-			} else {
-				got, err = lh.cat.StartNamedFrom(ctx, name, "v")
-			}
-			if plain && (err != nil || got.Outcome != NamedCreated || got.Ref.ID != mine.VolumeID) {
-				t.Fatalf("%s: a readback that finds the id this call drew: %q %v; want CREATED", name, got.Outcome, err)
-			}
-			// The start looks at the id it drew BEFORE its first write and
-			// finds the record that carries it: refused there, nothing sent.
-			if !plain && !errors.Is(err, ErrNamedIDInUse) {
-				t.Fatalf("%s: a record carrying the id the start drew, there before its first write: %q %v; want refused: the id is in use", name, got.Outcome, err)
-			}
+			plantRecordAt(t, lh.ff, names, name, h, 1)
+			return id
 		}
-		// door 1 has no own id: nothing was sent, no id was drawn.
+		newNamedID = func() (layout.VolumeID, error) {
+			newNamedID = draw
+			id, err := draw()
+			return plant(id, "own-plain", layout.VolumeID{}), err
+		}
+		if got, err := lh.cat.CreateNamed(ctx, "own-plain", geo); err != nil || got.Outcome != NamedCreated {
+			t.Fatalf("a plain create that finds the id it drew: %q %v; want CREATED", got.Outcome, err)
+		}
+		namedStartID = func(image layout.VolumeID, name string) layout.VolumeID {
+			namedStartID = compute
+			return plant(compute(image, name), name, image)
+		}
+		if got, err := lh.cat.StartNamedFrom(ctx, "own-start", "v"); err != nil || got.Outcome != NamedExists || got.Ref.ID != compute(lh.v.ID, "own-start") {
+			t.Fatalf("a start that finds a record with its computed id: %q %v; want EXISTS", got.Outcome, err)
+		}
+		// door 1 has no own id: nothing was sent.
 	})
 }
 

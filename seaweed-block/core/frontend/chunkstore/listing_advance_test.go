@@ -4,12 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path"
 	"strings"
 	"testing"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
-	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 )
 
 // repeatingFiler answers every listing with the same full page of 1000
@@ -55,17 +53,12 @@ func TestCatalogListingsRefuseARepeatedPage(t *testing.T) {
 		run  func(*BCatalog) error
 	}{
 		{"listAll", func(c *BCatalog) error { _, err := c.listAll(ctx, "/b/dir"); return err }},
-		{"namedIDInUse", func(c *BCatalog) error { _, err := c.namedIDInUse(ctx, layout.VolumeID{1}); return err }},
 		{"listChildren", func(c *BCatalog) error { _, _, err := c.listChildren(ctx, "/b/dir"); return err }},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newRepeatingFiler()
-			f.empty = path.Join("/b", layout.NamedObjectsDir) // no objects under the id: the records are scanned
 			err := c.run(&BCatalog{f: f, base: "/b"})
-			want := 2
-			if c.name == "namedIDInUse" {
-				want = 3 // its first listing is the id's own (empty) directory
-			}
+			const want = 2
 			if err == nil || errors.Is(err, errGaveUp) || !strings.Contains(err.Error(), "did not advance") || f.calls != want {
 				t.Fatalf("a store repeating a full page: %v after %d listings; want 'did not advance' at listing %d", err, f.calls, want)
 			}

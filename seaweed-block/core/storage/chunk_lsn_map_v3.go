@@ -287,6 +287,7 @@ type chunkLSNMapV3 struct {
 	chunkBlocks      uint64
 	failed           error
 	lastGeneration   uint64
+	writeAt          func([]byte, int64) (int, error)
 	syncFile         func() error
 	syncDirectory    func() error
 	latchPersistence func(error)
@@ -317,6 +318,7 @@ func createChunkLSNMapV3(path string, d descriptorV3, cb uint64) (*chunkLSNMapV3
 	}
 	m := &chunkLSNMapV3{fd: f, identity: d, chunkBlocks: cb}
 	m.initLiveV3()
+	m.writeAt = f.WriteAt
 	m.syncFile = f.Sync
 	m.syncDirectory = func() error { return syncDir(filepath.Dir(path)) }
 	if e = m.syncFile(); e == nil {
@@ -347,6 +349,7 @@ func openChunkLSNMapV3Progress(path string, d descriptorV3, cb uint64, progress 
 	}
 	m := &chunkLSNMapV3{fd: f, identity: d, chunkBlocks: cb, lastGeneration: d.MapGeneration}
 	m.initLiveV3()
+	m.writeAt = f.WriteAt
 	if s, e := mapShapeForV3(d, cb); e == nil {
 		m.registerRootV3(d.MapGeneration, d.MapRootLocator, s.aligned, refs)
 	}
@@ -480,8 +483,12 @@ func (m *chunkLSNMapV3) prepareEntriesLockedV3(g, C uint64, entries mapEntrySour
 		m.live.priorRefused.Add(1)
 		return nil, mapCoverageRefusal("prior_released")
 	}
+	// A write that gets no room is no fault: nothing names the new pages yet, and
+	// the prior root is untouched. This checkpoint is given up and tried again. A
+	// sync that fails is one, whatever its error.
+	noRoom := false
 	defer func() {
-		if err != nil {
+		if err != nil && !noRoom {
 			m.failed = err
 			if m.latchPersistence != nil {
 				m.latchPersistence(err)
@@ -527,7 +534,7 @@ func (m *chunkLSNMapV3) prepareEntriesLockedV3(g, C uint64, entries mapEntrySour
 			return 0, ErrCounterExhausted
 		}
 		endWrite := m.steps.enter(ckptMapWrite)
-		n, e := m.fd.WriteAt(b, int64(at))
+		n, e := m.writeAt(b, int64(at))
 		endWrite(n)
 		if end := at + uint64(n); end > m.live.fileBytes.Load() {
 			m.live.fileBytes.Store(end) // also on a failed or short write
@@ -536,6 +543,7 @@ func (m *chunkLSNMapV3) prepareEntriesLockedV3(g, C uint64, entries mapEntrySour
 			e = io.ErrShortWrite
 		}
 		if e != nil {
+			noRoom = IsNoSpace(e)
 			return 0, e
 		}
 		return at, nil

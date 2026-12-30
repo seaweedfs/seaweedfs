@@ -2,6 +2,7 @@ package chunkstore
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
@@ -32,6 +33,10 @@ func (s *LayoutStore) settleSoon(b *layout.Binding) {
 				ctx, cancel := context.WithTimeout(released, settleReadTimeout)
 				_, _, err := s.ReadHead(ctx)
 				cancel()
+				if errors.Is(err, layout.ErrNotSent) { // never again: what was lost stays unknown
+					b.EndSettler()
+					return
+				}
 				if err == nil || !b.Pending() {
 					continue // settled, or a resend outcome to read again at once
 				}

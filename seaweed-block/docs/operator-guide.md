@@ -503,6 +503,21 @@ already stored is not. A snapshot with more than about 4.7 GiB changed does not 
 rerun it, and each rerun sends only the chunks not yet stored. In 1.0.0 the pacing was charged for stored chunks too,
 so such a rerun did not finish either.
 
+### Space of files deleted in the guest
+
+`blockvolume --space-back` (off by default, only with `--durable-impl=walstore-chunk`) lets the guest give back the
+space of files it deleted. Run `fstrim` in the guest, over NVMe/TCP.
+
+- Only whole 4 MiB chunks are given back. The volume writes zeros to them, and the local disk frees their blocks.
+  Smaller pieces keep their space.
+- The kernel cuts a long trim into requests, and a chunk at a cut can keep its space: about one eighth of the freed
+  range in our test, on Linux 6.8 and 6.12. We did not measure whether another `fstrim` frees it.
+- The filer gets the space back later: the next cut names no object for a chunk of zeros, and the old object goes when
+  no snapshot names it any more and the cleaning has run.
+- A trim is a write. It needs the same room in the log, and a volume that takes no writes takes no trim.
+- With `SWBLOCK_PREZERO=1` or `SWBLOCK_ALLOCATION=prezero` the local disk frees nothing.
+- After a change of the flag, connect the host again: it reads the limits when it connects.
+
 ## Moving a volume, and returning it
 
 [Volume lifecycle](volume-lifecycle.md):
