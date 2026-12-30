@@ -122,6 +122,9 @@ func (iama *IamApiServer) GetGroup(s3cfg *iam_pb.S3ApiConfiguration, values url.
 
 func (iama *IamApiServer) ListGroups(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) *ListGroupsResponse {
 	resp := &ListGroupsResponse{}
+	if !iamlib.ListsRootPath(values.Get("PathPrefix")) {
+		return resp
+	}
 	for _, g := range s3cfg.Groups {
 		group := iamlib.NewGroup(g.Name)
 		resp.ListGroupsResult.Groups = append(resp.ListGroupsResult.Groups, &group)

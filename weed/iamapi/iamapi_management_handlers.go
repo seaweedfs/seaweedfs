@@ -192,6 +192,9 @@ func validateAccessKeyStatus(status string) error {
 
 func (iama *IamApiServer) ListUsers(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) (resp *ListUsersResponse) {
 	resp = &ListUsersResponse{}
+	if !iamlib.ListsRootPath(values.Get("PathPrefix")) {
+		return resp
+	}
 	for _, ident := range s3cfg.Identities {
 		user := iamlib.NewUser(ident.Name)
 		resp.ListUsersResult.Users = append(resp.ListUsersResult.Users, &user)

@@ -412,6 +412,21 @@ func TestListRolesSkipsARoleDeletedWhileListing(t *testing.T) {
 	assert.Equal(t, "app", roles[0].RoleName)
 }
 
+// A tool that deletes what it finds under its path got every role, user and group.
+func TestListsUnderAnotherPathAreEmpty(t *testing.T) {
+	api, _ := newRoleTestAPI(t)
+	_, iamErr := roleAction(t, api, map[string]string{"Action": actionCreateRole, "RoleName": "app", "AssumeRolePolicyDocument": spiffeTrustPolicy})
+	require.Nil(t, iamErr)
+	config := &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{{Name: "user"}}, Groups: []*iam_pb.Group{{Name: "group"}}}
+	for prefix, want := range map[string]int{"": 1, "/": 1, "/team/": 0} {
+		resp, iamErr := roleAction(t, api, map[string]string{"Action": actionListRoles, "PathPrefix": prefix})
+		require.Nil(t, iamErr)
+		require.Len(t, resp.(*iamlib.ListRolesResponse).ListRolesResult.Roles, want, "roles under %q", prefix)
+		require.Len(t, api.ListUsers(config, url.Values{"PathPrefix": {prefix}}).ListUsersResult.Users, want, "users under %q", prefix)
+		require.Len(t, api.ListGroups(config, url.Values{"PathPrefix": {prefix}}).ListGroupsResult.Groups, want, "groups under %q", prefix)
+	}
+}
+
 // Peer role changes are watched in the role store's own directory.
 func TestRoleChangesAreWatchedInTheRoleStoresDirectory(t *testing.T) {
 	api, mgr := newRoleTestAPI(t)

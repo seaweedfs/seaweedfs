@@ -65,7 +65,7 @@ func (e *EmbeddedIamApi) dispatchRoleAction(ctx context.Context, values url.Valu
 		resp, err := e.getRole(ctx, mgr, values)
 		return resp, err, true
 	case actionListRoles:
-		resp, err := e.listRoles(ctx, mgr)
+		resp, err := e.listRoles(ctx, mgr, values)
 		return resp, err, true
 	case actionDeleteRole:
 		resp, err := e.deleteRole(ctx, mgr, values)
@@ -286,12 +286,15 @@ func (e *EmbeddedIamApi) getRole(ctx context.Context, mgr *integration.IAMManage
 	return resp, nil
 }
 
-func (e *EmbeddedIamApi) listRoles(ctx context.Context, mgr *integration.IAMManager) (*iamlib.ListRolesResponse, *iamError) {
+func (e *EmbeddedIamApi) listRoles(ctx context.Context, mgr *integration.IAMManager, values url.Values) (*iamlib.ListRolesResponse, *iamError) {
+	resp := &iamlib.ListRolesResponse{}
+	if !iamlib.ListsRootPath(values.Get("PathPrefix")) {
+		return resp, nil
+	}
 	roles, err := mgr.ListRoles(ctx)
 	if err != nil {
 		return nil, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
 	}
-	resp := &iamlib.ListRolesResponse{}
 	resp.ListRolesResult.Roles = make([]*iamlib.IAMRole, 0, len(roles))
 	for _, role := range roles {
 		view := toIAMRole(role)

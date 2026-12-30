@@ -81,6 +81,14 @@ func TestListUsers(t *testing.T) {
 	assert.Equal(t, http.StatusOK, response.Code)
 }
 
+func TestListsUnderAnotherPathAreEmpty(t *testing.T) {
+	config := &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{{Name: "user"}}, Groups: []*iam_pb.Group{{Name: "group"}}}
+	for prefix, want := range map[string]int{"": 1, "/": 1, "/team/": 0} {
+		assert.Len(t, (&IamApiServer{}).ListUsers(config, url.Values{"PathPrefix": {prefix}}).ListUsersResult.Users, want, "users under %q", prefix)
+		assert.Len(t, (&IamApiServer{}).ListGroups(config, url.Values{"PathPrefix": {prefix}}).ListGroupsResult.Groups, want, "groups under %q", prefix)
+	}
+}
+
 func TestListUsersRequestIdMatchesResponseHeader(t *testing.T) {
 	params := &iam.ListUsersInput{}
 	req, _ := iam.New(session.New()).ListUsersRequest(params)

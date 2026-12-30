@@ -530,6 +530,9 @@ func (e *EmbeddedIamApi) ReloadConfiguration() error {
 // ListUsers lists all IAM users.
 func (e *EmbeddedIamApi) ListUsers(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) *iamListUsersResponse {
 	resp := &iamListUsersResponse{}
+	if !iamlib.ListsRootPath(values.Get("PathPrefix")) {
+		return resp
+	}
 	for _, ident := range s3cfg.Identities {
 		user := iamlib.NewUser(ident.Name)
 		resp.ListUsersResult.Users = append(resp.ListUsersResult.Users, &user)
@@ -2579,6 +2582,9 @@ func (e *EmbeddedIamApi) GetGroup(s3cfg *iam_pb.S3ApiConfiguration, values url.V
 
 func (e *EmbeddedIamApi) ListGroups(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) *iamListGroupsResponse {
 	resp := &iamListGroupsResponse{}
+	if !iamlib.ListsRootPath(values.Get("PathPrefix")) {
+		return resp
+	}
 	for _, g := range s3cfg.Groups {
 		group := iamlib.NewGroup(g.Name)
 		resp.ListGroupsResult.Groups = append(resp.ListGroupsResult.Groups, &group)
