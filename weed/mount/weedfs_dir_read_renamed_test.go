@@ -4,6 +4,7 @@ package mount
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -13,8 +14,6 @@ import (
 	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -26,12 +25,13 @@ import (
 // pagingFiler reads a directory in pages, each at one moment, as a filer does.
 type pagingFiler struct {
 	*renameRaceFiler
-	pageRead  func(dir util.FullPath) // runs after each page that has entries, if set
-	lookups   atomic.Int32
-	lookupErr error // answers them, if set
-	hangs     bool  // they wait until they are canceled
-	answered  int32 // how many get an answer before that
+	pageRead func(dir util.FullPath) // runs after each page that has entries, if set
+	lookups  atomic.Int32
+	// Answers the nth lookup with an error, if set and not nil.
+	lookupErr func(ctx context.Context, n int32, path util.FullPath) error
 }
+
+var errStoreFails = errors.New("the store does not answer")
 
 type sentPage struct {
 	filer_pb.SeaweedFiler_ListEntriesServer
@@ -63,12 +63,11 @@ func (s *pagingFiler) ListEntries(r *filer_pb.ListEntriesRequest, stream filer_p
 }
 
 func (s *pagingFiler) LookupDirectoryEntry(ctx context.Context, r *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
-	if n := s.lookups.Add(1); (s.lookupErr != nil || s.hangs) && n > s.answered {
-		if s.hangs {
-			<-ctx.Done()
-			return nil, ctx.Err()
+	n := s.lookups.Add(1)
+	if s.lookupErr != nil {
+		if err := s.lookupErr(ctx, n, util.FullPath(r.Directory).Child(r.Name)); err != nil {
+			return nil, err
 		}
-		return nil, s.lookupErr
 	}
 	return s.renameRaceFiler.LookupDirectoryEntry(ctx, r)
 }
@@ -218,6 +217,20 @@ func TestListingOfADirectoryThatAnotherClientRenames(t *testing.T) {
 		renamed()
 		m.create(newDirName.Child(made.Name), made)()
 	}
+	// The filer tells that the directory is not there, and then no more until the event is here.
+	silent := func(m *movedDirTest) {
+		var told atomic.Bool
+		renamed := m.rename(oldDirName, newDirName)
+		m.srv.lookups.Store(0)
+		m.srv.lookupErr = func(_ context.Context, n int32, _ util.FullPath) error {
+			if n == 1 {
+				m.soon(renamed, func() { told.Store(true) })
+			} else if !told.Load() {
+				return errStoreFails
+			}
+			return nil
+		}
+	}
 	for name, tc := range map[string]struct {
 		files  int
 		from   int                   // how many of them another handle has listed
@@ -248,6 +261,12 @@ func TestListingOfADirectoryThatAnotherClientRenames(t *testing.T) {
 				}
 			}
 		}, path: newDirName},
+		"and the filer does not say where to":                              {files: 3, listed: []bool{false}, begin: silent, path: newDirName},
+		"before a new handle goes on, and the filer does not say where to": {files: 5, from: 2, listed: []bool{false}, begin: silent, path: newDirName},
+		"as it is read through, and the filer does not say where to": {files: 3, begin: func(m *movedDirTest) {
+			m.wfs.inodeToPath.MarkDirectoryReadThrough(oldDirName, time.Now())
+			silent(m)
+		}, path: newDirName},
 		"and renames it on": {files: 3, begin: func(m *movedDirTest) {
 			m.soon(m.rename(oldDirName, newDirName), m.rename(newDirName, last))
 		}, path: last},
@@ -276,6 +295,17 @@ func TestListingOfADirectoryThatAnotherClientRenames(t *testing.T) {
 		"nor is it told, and the directory above is not listed": {files: 3, listed: []bool{true}, begin: func(m *movedDirTest) {
 			m.wfs.inodeToPath.InvalidateChildrenCache("/run")
 			untold(m)
+		}, path: newDirName},
+		"nor is it told, and the filer says but once that it left": {files: 2*batchSize + 10, from: batchSize, listed: []bool{true}, begin: func(m *movedDirTest) {
+			m.wfs.inodeToPath.MarkDirectoryReadThrough(oldDirName, time.Now())
+			untold(m)
+			var asked atomic.Int32
+			m.srv.lookupErr = func(_ context.Context, _ int32, path util.FullPath) error {
+				if path == oldDirName && asked.Add(1) > 1 {
+					return errStoreFails
+				}
+				return nil
+			}
 		}, path: newDirName},
 	} {
 		if tc.listed == nil {
@@ -307,6 +337,11 @@ func TestListingOfADirectoryThatAnotherClientRenames(t *testing.T) {
 				m.told.Wait()
 				m.wfs.metaCache.WaitForEntryInvalidations()
 				checkDirectoryAt(t, m.wfs, m.dir, tc.path)
+				m.srv.lookups.Store(0)
+				again := &listedPlus{}
+				if code := again.read(m.wfs, m.dir, dhid, true); code != fuse.OK || !slices.Equal(again.names, m.names) || m.srv.lookups.Load() > 2 {
+					t.Errorf("listed again: %d of %d names, %v, after %d lookups", len(again.names), len(m.names), code, m.srv.lookups.Load())
+				}
 				if tc.path != newDirName {
 					return // the first rename can still be the last that a reply knows of
 				}
@@ -329,6 +364,17 @@ func TestListingOfADirectoryThatIsGone(t *testing.T) {
 		m.srv.swapEntries(storedDirs("/run"))
 		return m.event(oldDirName, "", entry)
 	}
+	// The build finds that the directory left, and the lookups after that fail.
+	onceLeft := func(m *movedDirTest, fail func(ctx context.Context) error) {
+		m.rename(oldDirName, newDirName)
+		m.srv.lookups.Store(0)
+		m.srv.lookupErr = func(ctx context.Context, n int32, _ util.FullPath) error {
+			if n > 1 {
+				return fail(ctx)
+			}
+			return nil
+		}
+	}
 	for name, tc := range map[string]struct {
 		begin   func(m *movedDirTest, interrupt func())
 		want    fuse.Status
@@ -342,14 +388,16 @@ func TestListingOfADirectoryThatIsGone(t *testing.T) {
 		}, want: fuse.ENOENT},
 		"no event": {begin: func(m *movedDirTest, _ func()) { m.rename(oldDirName, newDirName) }, want: fuse.Status(syscall.ESTALE), atLeast: lostNameWait},
 		"no event, and then no answer": {begin: func(m *movedDirTest, _ func()) {
-			m.rename(oldDirName, newDirName)
-			m.srv.lookupErr = status.Error(codes.Internal, "the store does not answer")
-			m.srv.answered = m.srv.lookups.Load() + 2 // the build and the listing find that it left
+			onceLeft(m, func(context.Context) error { return errStoreFails })
 		}, want: fuse.Status(syscall.ESTALE), atLeast: lostNameWait},
 		"interrupted": {begin: func(m *movedDirTest, interrupt func()) { m.rename(oldDirName, newDirName); m.soon(interrupt) }, want: fuse.EINTR},
-		"interrupted in a lookup that outlasts the wait": {begin: func(m *movedDirTest, interrupt func()) {
+		"interrupted as it waits": {begin: func(m *movedDirTest, interrupt func()) {
+			m.wfs.inodeToPath.MarkDirectoryReadThrough(oldDirName, time.Now())
 			m.rename(oldDirName, newDirName)
-			m.srv.hangs, m.srv.answered = true, m.srv.lookups.Load()+2
+			m.soon(interrupt)
+		}, want: fuse.EINTR},
+		"interrupted in a lookup that outlasts the wait": {begin: func(m *movedDirTest, interrupt func()) {
+			onceLeft(m, func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() })
 			time.AfterFunc(lostNameWait*11/10, interrupt)
 		}, want: fuse.EINTR, atLeast: lostNameWait},
 	} {
@@ -384,10 +432,10 @@ func TestListingAsksOnlyWhenTheDirectoryCanHaveLeft(t *testing.T) {
 		asked int32
 	}{
 		"empty":                          {asked: 1},
-		"no answer":                      {asked: 1, err: status.Error(codes.Internal, "the store does not answer")},
+		"no answer":                      {asked: 1, err: errStoreFails},
 		"with files in it":               {files: 3},
 		"with a new file":                {files: 1, first: made, asked: 1},
-		"with a new file and no answer":  {files: 1, first: made, asked: 1, err: status.Error(codes.Internal, "the store does not answer")},
+		"with a new file and no answer":  {files: 1, first: made, asked: 1, err: errStoreFails},
 		"with a new file and an old one": {files: 2, first: made},
 		"with a file just moved into it": {files: 1, first: func(entry *filer_pb.Entry) { entry.CommitTsNs = time.Now().UnixNano() }, asked: 1},
 		"the root":                       {root: true},
@@ -402,7 +450,7 @@ func TestListingAsksOnlyWhenTheDirectoryCanHaveLeft(t *testing.T) {
 				m.srv.swapEntries(nil)
 			}
 			dhid, _ := m.wfs.AcquireDirectoryHandle()
-			m.srv.lookupErr = tc.err
+			m.srv.lookupErr = func(context.Context, int32, util.FullPath) error { return tc.err }
 			before, listed := m.srv.lookups.Load(), &listedPlus{}
 			if code := listed.read(m.wfs, m.dir, dhid, true); code != fuse.OK || len(listed.names) != tc.files {
 				t.Errorf("listed %v, %v", listed.names, code)

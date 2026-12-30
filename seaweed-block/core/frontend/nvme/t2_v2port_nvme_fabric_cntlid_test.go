@@ -70,7 +70,7 @@ func connectAdmin(t *testing.T, addr, subsysNQN, hostNQN string) (uint16, *nvmeC
 // --- QA A11.3 — CNTLID allocator invariants (port plan R2) ---
 
 func TestT2V2Port_NVMe_Fabric_MultipleHostsGetDistinctCNTLIDs(t *testing.T) {
-	_, addr := targetBare(t, "nqn.2026-04.m01:sub1", "v1")
+	tg, addr := targetBare(t, "nqn.2026-04.m01:sub1", "v1")
 
 	hosts := []string{
 		"nqn.2026-04.host-alpha",
@@ -80,7 +80,9 @@ func TestT2V2Port_NVMe_Fabric_MultipleHostsGetDistinctCNTLIDs(t *testing.T) {
 	}
 	seen := make(map[uint16]string, len(hosts))
 	for _, h := range hosts {
-		cid, _ := connectAdmin(t, addr, "nqn.2026-04.m01:sub1", h)
+		cid, cli := connectAdmin(t, addr, "nqn.2026-04.m01:sub1", h)
+		cli.close() // one host at a time: the next one logs in after this one
+		waitHosts(t, tg.ConnectedHosts, 0)
 		if cid == 0 || cid == 0xFFFF {
 			t.Fatalf("host %q: allocated CNTLID=0x%04x is a reserved sentinel", h, cid)
 		}
@@ -100,16 +102,18 @@ func TestT2V2Port_NVMe_Fabric_CNTLIDMonotonicallyIncreasing(t *testing.T) {
 	// refactor could introduce a circular allocator (e.g., "reuse
 	// after release") that silently breaks host-side CNTLID
 	// assumptions.
-	_, addr := targetBare(t, "nqn.2026-04.m01:sub1", "v1")
+	tg, addr := targetBare(t, "nqn.2026-04.m01:sub1", "v1")
 
 	const n = 6
 	cids := make([]uint16, 0, n)
 	for i := 0; i < n; i++ {
-		cid, _ := connectAdmin(t, addr, "nqn.2026-04.m01:sub1",
+		cid, cli := connectAdmin(t, addr, "nqn.2026-04.m01:sub1",
 			// Distinct HostNQN per iteration — keeps each Connect
 			// eligible for a fresh allocation path (the allocator
 			// does not dedupe by HostNQN per port plan §N2).
 			nqn("host", i))
+		cli.close() // one host at a time: the next one logs in after this one
+		waitHosts(t, tg.ConnectedHosts, 0)
 		cids = append(cids, cid)
 	}
 

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -18,6 +17,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/seaweedfs/seaweed-block/core/frontend/kmod"
 )
 
 const (
@@ -60,8 +61,8 @@ func Start(cfg Config) (*Device, error) {
 	if cfg.BlockSize == 0 || cfg.Size == 0 || cfg.Size%uint64(cfg.BlockSize) != 0 {
 		return nil, fmt.Errorf("nbd: invalid geometry blockSize=%d size=%d", cfg.BlockSize, cfg.Size)
 	}
-	if err := runModprobe("nbd", "max_part=0", "nbds_max=16"); err != nil {
-		return nil, err
+	if err := kmod.Load("nbd", "max_part=0", "nbds_max=16"); err != nil {
+		return nil, fmt.Errorf("nbd: %w", err)
 	}
 
 	path, fd, err := openDevice(cfg.Device)
@@ -167,15 +168,6 @@ func (d *Device) waitDone(ch <-chan error) {
 			d.closeErr = errors.New("nbd: timed out stopping device")
 		}
 	}
-}
-
-func runModprobe(module string, args ...string) error {
-	argv := append([]string{module}, args...)
-	out, err := exec.Command("modprobe", argv...).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("nbd: modprobe %s: %w: %s", module, err, strings.TrimSpace(string(out)))
-	}
-	return nil
 }
 
 func openDevice(requested string) (string, int, error) {

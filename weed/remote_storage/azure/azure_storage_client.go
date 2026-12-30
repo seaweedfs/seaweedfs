@@ -664,7 +664,10 @@ func (az *azureRemoteStorageClient) CreateBucket(name string) (err error) {
 			if listErr != nil {
 				return fmt.Errorf("create bucket %s: %w, and list its blobs: %v", name, err, listErr)
 			}
-			return fmt.Errorf("create bucket %s: it has blobs already: %w", name, err)
+			return fmt.Errorf("create bucket %s: %w: it has blobs already: %w", name, remote_storage.ErrBucketNameTaken, err)
+		}
+		if bloberror.HasCode(err, bloberror.InvalidResourceName, bloberror.OutOfRangeInput) {
+			return fmt.Errorf("create bucket %s: %w: %w", name, remote_storage.ErrBucketNameInvalid, err)
 		}
 		return fmt.Errorf("create bucket %s: %w", name, err)
 	}

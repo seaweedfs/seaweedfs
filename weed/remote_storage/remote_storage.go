@@ -115,6 +115,14 @@ type Bucket struct {
 // ErrRemoteObjectNotFound is returned by StatFile and the ReadFile variants when the object does not exist in the remote storage backend.
 var ErrRemoteObjectNotFound = errors.New("remote object not found")
 
+// CreateBucket returns these when it would fail again with the same name. A name is
+// taken when another account has it, or when the bucket holds what DeleteBucket
+// would delete with it.
+var (
+	ErrBucketNameInvalid = errors.New("the remote does not allow this bucket name")
+	ErrBucketNameTaken   = errors.New("this bucket name is taken on the remote")
+)
+
 // ErrRemoteObjectChanged is returned by the ReadFile variants when the object no longer has the ETag of IfMatchEtag in the location.
 var ErrRemoteObjectChanged = errors.New("remote object changed")
 

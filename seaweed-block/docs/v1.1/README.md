@@ -368,7 +368,10 @@ flowchart LR
 |---|---|---|---|
 | `best-effort` (default) | After every replica has answered, success or failure; it completes once the primary's local disk has the data, even if every replica fails | Writes go on; a replica that missed writes can still show `healthy` | No. Neither blockmaster nor `sw-block ops failover` moves it (`best_effort` acknowledges a write without any replica, so no round can show a survivor holds it); the volume waits for its primary |
 | `sync-quorum` | Once the primary and enough replicas for a majority have it (2 of 3 copies with three replicas) | The target answers not ready and the guest's host retries; the write or flush fails with an I/O error only if no majority answers within the host's retry budget (v1.1.3: at once) | Yes, when automatic failover is enabled, enough replicas are successfully fenced, and a highest-ranked fenced replica is ready and covers any known acknowledged log position. See Failover, step by step, for guest recovery. (v1.1.3: [with three replicas, a second failover can lose an acknowledged write](../releases/v1.1.4.md#fixed-v113-known-issues)) |
-| `sync-all` | Once the primary and every replica have it | Every write is refused while any replica is down | Yes |
+| `sync-all` | Once the primary and every replica have it | Every write is refused while a replica that the primary counts is down | Yes |
+
+In v1.1.4 and v1.2.x a failover can lose writes that a flush had acknowledged
+([known issue](../releases/replicated-volumes-preview.md#known-issue-up-to-v12x-a-failover-could-lose-flushed-writes)).
 
 **Failover, step by step:**
 1. `blockmaster` needs `--cluster-spec`, the lifecycle loop on (`--lifecycle-product-loop-interval`, off by
@@ -471,7 +474,8 @@ From the v1.1.4 [known issues](../releases/v1.1.4.md#known-issues) and the
   recovery had to be rebuilt. The default recovery mode used a copy that could leave a wrong image.
 - Under `best-effort`, a dropped connection can leave a replica that missed writes showing healthy. (v1.1.4 fixes a
   separate race in which an earlier health check could mark a replica healthy after it had been degraded or moved
-  into recovery or divergence.) "`sync-all` refuses writes while any replica is down."
+  into recovery or divergence.) "`sync-all` refuses writes while any replica is down", but a replica
+  that was already down when the primary took over may not be counted.
 - "A primary cut off from the block master is not stopped by a lease and may serve stale reads".
 - **Do not use replicated volumes for data you cannot lose.**
 

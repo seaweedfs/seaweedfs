@@ -305,6 +305,8 @@ func (r *Plugin) aggregateLaneLoopStates() schedulerLoopState {
 		if snap.currentJobType != "" {
 			agg.currentJobType = snap.currentJobType
 			agg.currentPhase = snap.currentPhase
+		} else if snap.currentPhase == "busy" && agg.currentPhase == "" {
+			agg.currentPhase = "busy"
 		}
 	}
 	// If no lane is actively processing, show the most interesting phase.
@@ -327,9 +329,16 @@ func (r *Plugin) setLaneLoopState(ls *schedulerLaneState, jobType, phase string)
 		return
 	}
 	ls.loopMu.Lock()
+	defer ls.loopMu.Unlock()
+	if jobType == "" && phase != "busy" && len(ls.running) > 0 {
+		// The lane is not idle while a job type runs on after the pass.
+		if _, shown := ls.running[ls.loop.currentJobType]; shown {
+			return
+		}
+		phase = "busy"
+	}
 	ls.loop.currentJobType = jobType
 	ls.loop.currentPhase = phase
-	ls.loopMu.Unlock()
 }
 
 func (r *Plugin) recordLaneIterationComplete(ls *schedulerLaneState, hadJobs bool) {
@@ -378,7 +387,7 @@ func (r *Plugin) GetLaneSchedulerStatus(lane SchedulerLane) SchedulerStatus {
 		CurrentPhase:         loopState.currentPhase,
 		LastIterationHadJobs: loopState.lastIterationHadJobs,
 	}
-	nextDetectionAt := r.earliestLaneDetectionAt(lane)
+	nextDetectionAt := r.earliestLaneDetectionAt(lane, nil)
 	if nextDetectionAt.IsZero() && loopState.currentPhase == "sleeping" && !loopState.lastIterationCompleted.IsZero() {
 		nextDetectionAt = loopState.lastIterationCompleted.Add(idleSleep)
 	}

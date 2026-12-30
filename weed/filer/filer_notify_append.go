@@ -88,9 +88,9 @@ func (f *Filer) commitAppendedChunk(ctx context.Context, fullpath util.FullPath,
 		chunk.Offset = int64(TotalSize(entry.GetChunks()))
 	}
 
-	// A reader skips the chunk when its position is past this time, which is
-	// before the records if the clock was set back after they were stamped.
-	chunk.ModifiedTsNs = max(chunk.ModifiedTsNs, lastTsNs)
+	// Readers skip a chunk by its time. So that is on the clock of the stamps in it, and
+	// after them, even if that clock was set back since.
+	chunk.ModifiedTsNs = max(f.metaLogInflight.fence(), lastTsNs)
 
 	// append to existing chunks
 	entry.Chunks = append(entry.GetChunks(), chunk)

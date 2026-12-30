@@ -8,6 +8,14 @@ import (
 	"strings"
 )
 
+// What a refused start by name or a refused restore says and "sw-block host" reads in its exit record.
+const (
+	NoLocalCopy    = "there is no local copy of it"
+	NeedsStartCall = "it needs a new start call"
+	NotAtRestore   = "the record is not the Live record the restore names"
+	NoMoreClaims   = "never claims again"
+)
+
 // WhereACopyMayBe: where a local copy that a start does not see can still be.
 // A refusal names it before it names a restore, which gives writes up.
 const WhereACopyMayBe = "its disk may not be mounted, another disk or another --durable-root may be in its place, or the copy may lie under a mount point that was empty when the volume was last started (look there only when nothing uses the mount); keep the volume's unit stopped meanwhile. Not finding it there does not prove that it is lost"
@@ -40,7 +48,7 @@ var (
 	// ErrNotAtRestore: the record is not the Live record the restore names
 	// (its id, generation, history number or holder differ, or it is not
 	// Live): final, before any write.
-	ErrNotAtRestore = errors.New("layout: the record is not the Live record the restore names")
+	ErrNotAtRestore = errors.New("layout: " + NotAtRestore)
 	// ErrRestoreOnRecordsCopy: the local root is the very copy the record
 	// names and the record is not this restore's own result: a restore is
 	// never run on that copy, whatever host it is opened on. Final, before
@@ -163,7 +171,7 @@ func RecoverAt(ctx context.Context, st StartStore, host string, ep Endpoint, loc
 	// Only an EMPTY copy seeded at exactly the record's position restores:
 	// the same two refusals a claim has.
 	if local.Claimed {
-		return Head{}, fmt.Errorf("%w (%w): this copy %s carries a landed claim (its store is marked) and never claims again; start the restore with a fresh --durable-root; keep this root, 1.2 has no command that removes it safely", ErrStaleLocalRoot, ErrNotHolder, local.ClaimID)
+		return Head{}, fmt.Errorf("%w (%w): this copy %s carries a landed claim (its store is marked) and %s; start the restore with a fresh --durable-root; keep this root and do not delete it by hand; only sw-block host removes an old copy safely, on a disk that was given to it", ErrStaleLocalRoot, ErrNotHolder, local.ClaimID, NoMoreClaims)
 	}
 	if !local.Fresh || local.Position != h.Position {
 		return Head{}, fmt.Errorf("%w (%w): a restore needs an empty copy seeded at the record's position %d; this copy is fresh=%t at %d", ErrStaleLocalRoot, ErrNotHolder, h.Position, local.Fresh, local.Position)

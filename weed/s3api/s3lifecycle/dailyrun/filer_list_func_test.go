@@ -2,6 +2,7 @@ package dailyrun
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"sort"
 	"sync"
@@ -214,6 +215,27 @@ func TestFilerListFunc_ListsObjectsWithKeysUnderThem(t *testing.T) {
 		}))
 		assert.Equal(t, tc.want, got, tc.name)
 	}
+}
+
+func TestFilerListFunc_FolderObjectIsNoVersionOfTheKeyWithoutTheSlash(t *testing.T) {
+	// The directory "a" keeps the object "a/", the null version of that key, next
+	// to the versions of the key "a". Taken for one of those it could count as the
+	// latest, and the latest one as noncurrent.
+	mtime := time.Now().Add(-7 * 24 * time.Hour)
+	folder := dir("a")
+	folder.Attributes.Mime, folder.Attributes.Mtime = s3_constants.FolderMimeType, mtime.Unix()
+	folder.Extended = map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null")}
+	version := fileWithExt("v_1", mtime.Add(-time.Hour), 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("1")})
+	client := &fakeFiler{tree: map[string][]*filer_pb.Entry{
+		"/buckets/bkt":            {folder, versionsDir("a"+s3_constants.VersionsFolder, "")},
+		"/buckets/bkt/a.versions": {version},
+	}}
+	var got []string
+	require.NoError(t, FilerListFunc(client, "/buckets", nil)(context.Background(), "bkt", "", func(e *bootstrap.Entry) error {
+		got = append(got, fmt.Sprintf("%s@%s latest=%t", e.Path, e.VersionID, e.IsLatest))
+		return nil
+	}))
+	assert.Equal(t, []string{"a@1 latest=true", "a/@ latest=true"}, got)
 }
 
 func TestFilerListFunc_MPUInitEmitsWithDestKey(t *testing.T) {

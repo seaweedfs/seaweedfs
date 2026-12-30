@@ -8,10 +8,14 @@ package chunkstore
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"os/exec"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/internal/testutil/waits"
 	"github.com/seaweedfs/seaweed-block/internal/weedtest"
 )
 
@@ -75,4 +79,33 @@ func (c *weedCluster) client(t *testing.T, assignPath string) *SWFS {
 	}
 	t.Cleanup(func() { _ = cl.Close() })
 	return cl
+}
+
+// fsConfigure sets one of the filer's storage rules through weed shell.
+func (c *weedCluster) fsConfigure(t *testing.T, args string) {
+	t.Helper()
+	ctx, cancel := waits.Deadline(t, context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Getenv("CHUNKSTORE_WEED"), "shell", "-master="+c.Master, "-filer="+c.FilerHTTP)
+	cmd.Stdin = strings.NewReader("fs.configure " + args + " -apply\nexit\n")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("fs.configure %s: %v: %s", args, err, out)
+	}
+}
+
+// ruleAnswers waits until the filer's answer about the record at p is code
+// ("": its rule syncs): it reads a changed rule a moment after weed shell
+// wrote it.
+func ruleAnswers(t *testing.T, cl *SWFS, p, code string) {
+	t.Helper()
+	ctx, cancel := waits.Deadline(t, context.Background(), 30*time.Second)
+	defer cancel()
+	if err := waits.Poll(ctx, "the filer's rule for "+p, 100*time.Millisecond, func(ctx context.Context) (bool, error) {
+		if got := CodeOf(cl.RecordSync(ctx, p)); got != code {
+			return false, fmt.Errorf("it answers %q, want %q", got, code)
+		}
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 }

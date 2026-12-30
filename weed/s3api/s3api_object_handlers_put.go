@@ -676,6 +676,11 @@ func (s3a *S3ApiServer) putDirectoryMarker(r *http.Request, bucket, object strin
 	if scCode != s3err.ErrNone {
 		return "", scCode, SSEResponseMetadata{}
 	}
+	versioned, err := s3a.isVersioningConfigured(bucket)
+	if err != nil {
+		glog.Errorf("PutObjectHandler: read versioning of bucket %s: %v", bucket, err)
+		return "", s3err.ErrInternalError, SSEResponseMetadata{}
+	}
 	// The marker replaces the entry at the path, which is checked under the
 	// same lock the marker delete takes.
 	markerCode := s3a.withObjectWriteLock(bucket, object, func() s3err.ErrorCode {
@@ -702,6 +707,9 @@ func (s3a *S3ApiServer) putDirectoryMarker(r *http.Request, bucket, object strin
 					entry.Extended = make(map[string][]byte)
 				}
 				entry.Extended[s3_constants.ExtETagKey] = []byte(dirEtag)
+				if versioned {
+					entry.Extended[s3_constants.ExtVersionIdKey] = []byte("null")
+				}
 				if checksumValue != "" {
 					entry.Extended[s3_constants.ExtChecksumAlgorithm] = []byte(checksumHeaderName)
 					entry.Extended[s3_constants.ExtChecksumValue] = []byte(checksumValue)
@@ -730,6 +738,12 @@ func (s3a *S3ApiServer) putDirectoryMarker(r *http.Request, bucket, object strin
 				sent = append(sent, entry)
 			}); err != nil {
 			return s3a.directoryMarkerWriteError(r, err, bucket, object, fullDirPath, entryName, objectLockEnabled, sent)
+		}
+		if versioned {
+			if err := s3a.makeDirectoryMarkerCurrent(bucket, object); err != nil {
+				glog.Errorf("PutObjectHandler: marker %s/%s is stored, but an older version still counts as the latest: %v", bucket, object, err)
+				return s3err.ErrInternalError
+			}
 		}
 		return s3err.ErrNone
 	})
@@ -2577,6 +2591,9 @@ func (s3a *S3ApiServer) updateIsLatestFlagsForSuspendedVersioning(bucket, object
 
 	// Check if .versions directory exists
 	_, err := s3a.getEntry(bucketDir, versionsObjectPath)
+	if err != nil && !isFilerNotFound(err) {
+		return fmt.Errorf("look up versions directory: %w", err)
+	}
 	if err != nil {
 		// No .versions directory exists, nothing to update
 		glog.V(2).Infof("updateIsLatestFlagsForSuspendedVersioning: no .versions directory for %s/%s", bucket, object)
@@ -2614,6 +2631,9 @@ func (s3a *S3ApiServer) updateIsLatestFlagsForSuspendedVersioning(bucket, object
 
 	// Clear the latest version metadata from .versions directory since "null" is now latest
 	versionsEntry, err := s3a.getEntry(bucketDir, versionsObjectPath)
+	if err != nil && !isFilerNotFound(err) {
+		return fmt.Errorf("look up latest version: %w", err)
+	}
 	if err == nil && versionsEntry.Extended != nil {
 		// Capture previously-latest filename before clearing the pointer.
 		prevLatestFileName := string(versionsEntry.Extended[s3_constants.ExtLatestVersionFileNameKey])

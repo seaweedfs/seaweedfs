@@ -300,6 +300,7 @@ func applyRecoveryFacts(st *ReplicaState, e RecoveryFactsObserved, r *ApplyResul
 	// An identity-changing assignment resets the recovery facts.
 	st.Recovery.R = max(st.Recovery.R, e.R)
 	st.Recovery.FactsMissing = !e.ProgressFact().PrimaryBoundsKnown
+	st.Recovery.Diverged = e.Diverged && e.ObservedAt >= st.Recovery.RebuiltAt
 	st.Recovery.S = e.S
 	st.Recovery.H = e.H
 
@@ -498,13 +499,16 @@ func decide(st *ReplicaState, r *ApplyResult, trace func(string, string)) {
 	// whatever lies above this primary's start position was never
 	// acknowledged. R above the start is such a tail: rebuild, pinned. It is
 	// never fenced into healthy because R >= H, and its R is not coverage.
-	if st.Identity.PrimaryStartLSN > 0 && fact.ReplicaRKnown && fact.ReplicaR > st.Identity.PrimaryStartLSN &&
-		st.Reachability.FencedEpoch < st.Identity.Epoch && !hasActiveSession(st) {
+	// A tail that ends at or below the start shows only in the histories,
+	// which the primary compares in a barrier (Diverged).
+	tail := st.Identity.PrimaryStartLSN > 0 && fact.ReplicaRKnown && fact.ReplicaR > st.Identity.PrimaryStartLSN &&
+		st.Reachability.FencedEpoch < st.Identity.Epoch
+	if (tail || st.Recovery.Diverged) && !hasActiveSession(st) {
 		st.Recovery.Decision = DecisionRebuild
 		st.Recovery.DecisionReason = "divergent_tail"
 		st.Recovery.Attempts = 0
 		st.Recovery.RebuildPinned = true
-		trace("decision", "rebuild (divergent tail above the primary's start)")
+		trace("decision", "rebuild (divergent tail)")
 		r.Commands = append(r.Commands, StartRebuild{
 			ReplicaID:       st.Identity.ReplicaID,
 			Epoch:           st.Identity.Epoch,
@@ -703,6 +707,8 @@ func applySessionCompleted(st *ReplicaState, e SessionClosedCompleted, r *ApplyR
 	// prevents catch-up from being emitted while pinned).
 	if st.Session.Kind == SessionRebuild {
 		st.Recovery.RebuildPinned = false
+		st.Recovery.Diverged = false
+		st.Recovery.RebuiltAt = e.ClosedAt
 	}
 	if st.Session.Kind == SessionCatchUp || st.Session.Kind == SessionRebuild {
 		st.Recovery.RecoveryWindowClosed = true

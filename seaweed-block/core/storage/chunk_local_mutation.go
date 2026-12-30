@@ -41,6 +41,15 @@ func (s *WALStore) MarkChunksLocal(chunks []uint64) error {
 	return s.publishChunksLocal(chunks, true)
 }
 
+// BeforeLocalMarkForTest runs f in every later local mark, after it has read
+// the checkpoint and before it prepares its candidate. f gets the flusher's own
+// drain; its error fails the mark, whose fills then stay held.
+func (s *WALStore) BeforeLocalMarkForTest(f func(flush func() error) error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.v3.testBeforeLocalPrepare = func() error { return f(s.flusher.flushOnce) }
+}
+
 func (s *WALStore) publishChunksLocal(chunks []uint64, all bool) error {
 	if len(chunks) == 0 {
 		return nil
@@ -93,8 +102,14 @@ func (s *WALStore) publishChunksLocal(chunks []uint64, all bool) error {
 	}
 	proof := v.mapProof.snapshotV3()
 	recoveryGen := v.recoverGen.Load()
+	hook := v.testBeforeLocalPrepare
 	s.mu.Unlock()
 
+	if hook != nil {
+		if err := hook(); err != nil {
+			return err
+		}
+	}
 	// The shared preparation path syncs extent bytes before persisting any
 	// bitmap bit, and performs map I/O outside store/descriptor/leader locks.
 	prepared, err := s.prepareOwnedMapCheckpointV3(d.CheckpointLSN)

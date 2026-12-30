@@ -140,8 +140,12 @@ func TestRecordWriterCensus(t *testing.T) {
 		t.Errorf("the chunk-condition interface has the methods %q; the census knows %q", got, want)
 	}
 	// Outside this package nothing creates, updates or removes an entry of
-	// the store, and nothing calls a record writer of the store.
+	// the store, and nothing calls a record writer of the store, but the one
+	// forward below, counted by its whole line: the data disk's store asks that
+	// the disk is still mounted and sends the holder's own write on, unchanged.
 	outside := all[:7]
+	const diskForward = "data_disk.go: err := s.LayoutStore.UpdateHead(ctx, expectedGen, next, cause)"
+	forwards := 0
 	root := filepath.Join("..", "..", "..")
 	for _, top := range []string{"core", "cmd"} {
 		_ = filepath.Walk(filepath.Join(root, top), func(p string, info os.FileInfo, err error) error {
@@ -162,6 +166,10 @@ func TestRecordWriterCensus(t *testing.T) {
 			for _, line := range strings.Split(string(b), "\n") {
 				code, _, _ := strings.Cut(line, "//")
 				for _, n := range outside {
+					if strings.Contains(code, n) && strings.HasSuffix(slash, "cmd/blockvolume/data_disk.go") && filepath.Base(slash)+": "+strings.TrimSpace(code) == diskForward {
+						forwards++
+						continue
+					}
 					if strings.Contains(code, n) {
 						t.Errorf("%s reaches a writer of the store outside the store package (%s): %s", slash, n, strings.TrimSpace(code))
 					}
@@ -169,6 +177,9 @@ func TestRecordWriterCensus(t *testing.T) {
 			}
 			return nil
 		})
+	}
+	if forwards != 1 {
+		t.Errorf("the data disk's forward of a record write was found %d times; want 1", forwards)
 	}
 }
 

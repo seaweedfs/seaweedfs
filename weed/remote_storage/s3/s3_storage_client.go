@@ -1045,8 +1045,15 @@ func (s *s3RemoteStorageClient) CreateBucket(name string) (err error) {
 	})
 	if err != nil {
 		var aerr awserr.Error
-		if errors.As(err, &aerr) && aerr.Code() == s3.ErrCodeBucketAlreadyOwnedByYou {
-			return nil
+		if errors.As(err, &aerr) {
+			switch aerr.Code() {
+			case s3.ErrCodeBucketAlreadyOwnedByYou:
+				return nil
+			case s3.ErrCodeBucketAlreadyExists:
+				return fmt.Errorf("%s create bucket %s: %w: %v", s.conf.Name, name, remote_storage.ErrBucketNameTaken, err)
+			case "InvalidBucketName":
+				return fmt.Errorf("%s create bucket %s: %w: %v", s.conf.Name, name, remote_storage.ErrBucketNameInvalid, err)
+			}
 		}
 		return fmt.Errorf("%s create bucket %s: %v", s.conf.Name, name, err)
 	}

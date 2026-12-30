@@ -30,6 +30,7 @@ func restartOnStore(t *testing.T, store FilerStore, host pb.ServerAddress) (*Fil
 		f.flushCancel()
 	})
 	f.SetStore(store)
+	f.StartClock(host, nil)
 	return f, func() []*filer_pb.LogEntry {
 		f.LocalMetaLogBuffer.ShutdownLogBuffer()
 		f.LocalMetaLogBuffer.WaitForShutdown()
@@ -96,6 +97,7 @@ func TestShutdownKeepsUnflushedMetaLogForNextStart(t *testing.T) {
 	// start cannot flush either: its shutdown keeps the restored events again.
 	second := NewFiler(pb.ServerDiscovery{}, nil, "10.0.0.2:8888", "", "", "", "", 255, nil)
 	second.SetStore(store)
+	second.StartClock("10.0.0.2:8888", nil)
 	if len(keptMetaLogKeys(store)) == 0 {
 		t.Fatal("restored copy dropped before a flush wrote it")
 	}

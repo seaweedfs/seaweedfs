@@ -115,6 +115,29 @@ func (l *chunkLayerImpl) Quiet() bool {
 	return s.idle && s.h == s.at
 }
 
+// ChunkUnsaved is a layer that tells how long writes have been unsaved.
+type ChunkUnsaved interface {
+	// Unsaved looks whether anything is unsaved now (the periodic cut's idle
+	// test) and returns the last moment at which nothing was, zero when none is
+	// known, and when the layer was opened. The times are this process's
+	// monotonic readings.
+	Unsaved() (since, opened time.Time, saved bool)
+}
+
+// Unsaved is ChunkUnsaved's look. Its moment is read before the test, so every
+// write answered before it is covered by what the test finds. A fenced layer's
+// position says nothing of the volume.
+func (l *chunkLayerImpl) Unsaved() (since, opened time.Time, saved bool) {
+	now := time.Now()
+	saved = !l.Fenced() && l.idleSample().idle
+	l.stMu.Lock()
+	defer l.stMu.Unlock()
+	if saved && now.After(l.unprotectedSince) {
+		l.unprotectedSince = now
+	}
+	return l.unprotectedSince, l.openedAt, saved
+}
+
 // BlockSize is the layer's block size (the unit of the log distance).
 func (l *chunkLayerImpl) BlockSize() int { return l.blockSize }
 

@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="660" viewBox="0 0 1200 660" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif">
-  <title>The life of a Seaweed Block 1.2 volume in eight stations across host A, the SeaweedFS store and host B: create, boot a VM on it, checkpoint, sleep and wake, move, restore after a lost host, fork, delete</title>
+  <title>The life of a Seaweed Block volume in eight stations across host A, the SeaweedFS store and host B: create, boot a VM on it, checkpoint, sleep and wake, move, restore after a lost host, fork, delete</title>
   <defs>
     <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#475569"/></marker>
     <marker id="s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#0f766e"/></marker>

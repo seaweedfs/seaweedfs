@@ -12,6 +12,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -28,10 +29,12 @@ type fsMvTestFilerServer struct {
 
 func (s *fsMvTestFilerServer) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	s.lookupReq = req
-	if req.Directory == "/dst" && req.Name == "dir" {
+	// the filer looks up the joined path, so an empty name means the directory
+	path := util.JoinPath(req.Directory, req.Name)
+	if path == "/" || path == "/dst/dir" {
 		return &filer_pb.LookupDirectoryEntryResponse{
 			Entry: &filer_pb.Entry{
-				Name:        "dir",
+				Name:        path.Name(),
 				IsDirectory: true,
 				Attributes:  &filer_pb.FuseAttributes{},
 			},
@@ -86,6 +89,31 @@ func TestFsMvTakesASourceWithATrailingSlash(t *testing.T) {
 	}
 	if filerServer.renameReq.OldDirectory != "/src" || filerServer.renameReq.OldName != "dir" {
 		t.Fatalf("rename source = directory %q name %q, want /src dir", filerServer.renameReq.OldDirectory, filerServer.renameReq.OldName)
+	}
+}
+
+func TestFsMvTakesADestinationWithATrailingSlash(t *testing.T) {
+	filerServer := &fsMvTestFilerServer{}
+	commandEnv, cleanup := newFsTestCommandEnv(t, filerServer)
+	defer cleanup()
+
+	for _, c := range []struct{ destination, newDirectory, newName string }{
+		{"/dst/new/", "/dst", "new"},
+		{"/dst/new//", "/dst", "new"},
+		{"/dst/dir/", "/dst/dir", "sub"},
+		{"/", "/", "sub"},
+	} {
+		filerServer.renameReq = nil
+		if err := (&commandFsMv{}).Do([]string{"/src/sub", c.destination}, commandEnv, &bytes.Buffer{}); err != nil {
+			t.Fatalf("fs.mv to %s returned error: %v", c.destination, err)
+		}
+		if filerServer.renameReq == nil {
+			t.Fatalf("fs.mv to %s did not issue a rename", c.destination)
+		}
+		if filerServer.renameReq.NewDirectory != c.newDirectory || filerServer.renameReq.NewName != c.newName {
+			t.Errorf("fs.mv to %s: rename target = directory %q name %q, want %s %s", c.destination,
+				filerServer.renameReq.NewDirectory, filerServer.renameReq.NewName, c.newDirectory, c.newName)
+		}
 	}
 }
 

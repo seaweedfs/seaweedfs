@@ -3,4 +3,6 @@ name: seaweed-block
 description: Seaweed Block Kubernetes CSI storage provider
 type: application
 version: 0.3.0-alpha.0
-appVersion: "0.3-alpha"
+# The release whose images the chart starts by default, tag v<appVersion>. The release check compares it with the
+# whole tag: a candidate needs its suffix here. Between releases it is the next version with -dev, which has no image.
+appVersion: "1.3.0-rc.1"

@@ -152,7 +152,8 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 		bucketPath := util.FullPath(option.bucketsDir).Child(entry.Name)
 		glog.V(0).Infof("create bucket %s", bucketName)
 		if err := client.CreateBucket(bucketName); err != nil {
-			return fmt.Errorf("create bucket %s in %s: %v", bucketName, remoteConf.Name, err)
+			option.dropOwnMount(string(bucketPath), remoteLocation, nil)
+			return fmt.Errorf("create bucket %s in %s: %w", bucketName, remoteConf.Name, err)
 		}
 
 		option.mountTableLock.Lock()
@@ -196,14 +197,7 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 		if err := filer.DeleteMountMapping(option, string(bucketPath)); err != nil {
 			// Mounted again for the next try, unless the table without it has come
 			// or the stream has started again.
-			option.mountsLock.Lock()
-			defer option.mountsLock.Unlock()
-			if wrote := option.ownMounts[string(bucketPath)]; len(wrote) > 0 && wrote[len(wrote)-1] == unmounted {
-				option.mappings.Mappings[string(bucketPath)] = remoteStorageMountLocation
-				if option.ownMounts[string(bucketPath)] = wrote[:len(wrote)-1]; len(wrote) == 1 {
-					delete(option.ownMounts, string(bucketPath))
-				}
-			}
+			option.dropOwnMount(string(bucketPath), unmounted, remoteStorageMountLocation)
 			return err
 		}
 		return nil
@@ -281,7 +275,14 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 				if isSystemPath(message.NewParentPath, message.NewEntry.Name) {
 					return nil
 				}
-				return handleCreateBucket(message.NewEntry, eventTimeNs(resp))
+				err := handleCreateBucket(message.NewEntry, eventTimeNs(resp))
+				if errors.Is(err, remote_storage.ErrBucketNameInvalid) || errors.Is(err, remote_storage.ErrBucketNameTaken) && !*option.createBucketRandomSuffix {
+					// The next try would have the same name, and no bucket is
+					// synchronized past a creation that fails.
+					glog.Errorf("bucket %s is not synchronized: %v", message.NewEntry.Name, err)
+					return nil
+				}
+				return err
 			}
 			if isMultipartUploadFile(message.NewParentPath, message.NewEntry.Name) {
 				return nil
@@ -850,6 +851,25 @@ func (option *RemoteGatewayOptions) addOwnMount(bucketPath string, mount *remote
 		option.ownMounts = make(map[string][]*remote_pb.RemoteStorageLocation)
 	}
 	option.ownMounts[bucketPath] = append(option.ownMounts[bucketPath], mount)
+}
+
+// dropOwnMount takes back the last addOwnMount of a bucket, if that was for mount:
+// the bucket is mounted as it was before, or not at all.
+func (option *RemoteGatewayOptions) dropOwnMount(bucketPath string, mount, before *remote_pb.RemoteStorageLocation) {
+	option.mountsLock.Lock()
+	defer option.mountsLock.Unlock()
+	wrote := option.ownMounts[bucketPath]
+	if len(wrote) == 0 || wrote[len(wrote)-1] != mount {
+		return
+	}
+	if option.ownMounts[bucketPath] = wrote[:len(wrote)-1]; len(wrote) == 1 {
+		delete(option.ownMounts, bucketPath)
+	}
+	if before != nil {
+		option.mappings.Mappings[bucketPath] = before
+	} else {
+		delete(option.mappings.Mappings, bucketPath)
+	}
 }
 
 // applyOwnMounts brings a table of the log up to what the gateway wrote after

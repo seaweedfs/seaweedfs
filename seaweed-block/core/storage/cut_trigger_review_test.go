@@ -61,53 +61,105 @@ func TestCutTrigger_StatusAndAttachedRecoveryBothFinish(t *testing.T) {
 	}
 }
 
-// A commit whose reply is lost and that is installed later (resolvePending)
-// advances P without a barrier time this layer saw: UnprotectedSince is
-// then unknown (0), not the older committed cut's barrier, until the next
-// committed cut sets it again.
-func TestCutTrigger_ADelayedInstallLeavesUnprotectedSinceUnknown(t *testing.T) {
-	s, l, f := filledFreshVolume(t)
-	if _, err := s.Write(ctChunkBlocks, makeBlock(ctBlockSize, 0x92)); err != nil {
-		t.Fatal(err)
+// A commit whose answer is lost is settled later, a detach by its own
+// settlement and any other by the next cut (resolvePending). If the
+// record shows it, or it is sent again as it was, the moment at which its
+// content was fixed counts, also with a later write. If it can never land, the
+// moment goes with it.
+func TestCutTrigger_ALateSettlementHasTheMomentOfItsContent(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		mode   fakeCASMode
+		before func(t *testing.T, f *fakeChunkRemote)
+		landed bool
+		detach bool
+	}{
+		{"it had landed", casAppliedLost, func(*testing.T, *fakeChunkRemote) {}, true, false},
+		{"it lands before the settlement", casDeferred, func(t *testing.T, f *fakeChunkRemote) {
+			if f.releaseDeferredCAS() != 1 {
+				t.Fatal("setup: the retained commit did not apply")
+			}
+		}, true, false},
+		{"it is sent again", casUnknownNotApplied, func(*testing.T, *fakeChunkRemote) {}, true, false},
+		{"it can never land", casUnknownNotApplied, func(_ *testing.T, f *fakeChunkRemote) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.installLocked(copyHead(f.head)) // the same content at the next generation
+		}, false, false},
+		{"a detach had landed", casAppliedLost, func(*testing.T, *fakeChunkRemote) {}, true, true},
+		{"a detach is cancelled", casUnknownNotApplied, func(*testing.T, *fakeChunkRemote) {}, false, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s, l, f := filledFreshVolume(t)
+			write := func(lba uint32, b byte) {
+				t.Helper()
+				if _, err := s.Write(lba, makeBlock(ctBlockSize, b)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write(ctChunkBlocks, 0x92)
+			if _, err := l.Cut(ctTimeout(t)); err != nil {
+				t.Fatal(err)
+			}
+			first := l.Stats().UnprotectedSinceNs
+			write(ctChunkBlocks+1, 0x93)
+			h := l.HeadLSN()
+			f.mu.Lock()
+			f.casModes = []fakeCASMode{c.mode}
+			// The cut's own reading of the record fails too, so it stays open.
+			f.afterCAS = func(f *fakeChunkRemote) { f.failGet = errors.New("test: the record cannot be read") }
+			f.mu.Unlock()
+			from := time.Now()
+			cut, settle := l.Cut, l.resolvePending
+			if c.detach {
+				cut = l.Detach
+				settle = func(ctx context.Context) error { _, _, err := l.SettleDetach(ctx); return err }
+			}
+			if _, err := cut(ctTimeout(t)); !errors.Is(err, errChunkCASOutcomeUnknown) {
+				t.Fatalf("setup: a cut whose answer is lost: %v", err)
+			}
+			to := time.Now()
+			f.mu.Lock()
+			f.failGet = nil
+			f.mu.Unlock()
+			if since := l.Stats().UnprotectedSinceNs; since != first || !l.Stats().PendingUnresolved {
+				t.Fatalf("while it is open: since %d; want %d, unchanged", since, first)
+			}
+			write(ctChunkBlocks+2, 0x94)
+			c.before(t, f)
+			if err := settle(ctTimeout(t)); err != nil {
+				t.Fatal(err)
+			}
+			since := l.Stats().UnprotectedSinceNs
+			if !c.landed {
+				if since != first || l.RemoteLSN() == h {
+					t.Errorf("a commit that never lands: since %d, P %d; want %d and not %d", since, l.RemoteLSN(), first, h)
+				}
+				return
+			}
+			if l.RemoteLSN() != h {
+				t.Fatalf("P %d; want %d", l.RemoteLSN(), h)
+			}
+			if since < from.UnixNano() || since > to.UnixNano() {
+				t.Errorf("since %d; want the moment of its content, between %d and %d", since, from.UnixNano(), to.UnixNano())
+			}
+		})
 	}
+}
+
+// A layer that lost its claim knows nothing of the volume: an idle one does not
+// say that all is saved.
+func TestCutTrigger_AFencedLayerIsNotSaved(t *testing.T) {
+	_, l, _ := filledFreshVolume(t)
 	if _, err := l.Cut(ctTimeout(t)); err != nil {
 		t.Fatal(err)
 	}
-	first := l.Stats().UnprotectedSinceNs
-	if first == 0 {
-		t.Fatal("setup: a committed cut left UnprotectedSince unknown")
+	was, _, saved := l.Unsaved()
+	if !saved || was.IsZero() {
+		t.Fatalf("setup: idle after a cut: saved %t, since %v", saved, was)
 	}
-	if _, err := s.Write(ctChunkBlocks+1, makeBlock(ctBlockSize, 0x93)); err != nil {
-		t.Fatal(err)
-	}
-	h := l.HeadLSN()
-	f.mu.Lock()
-	f.casModes = []fakeCASMode{casDeferred} // retained: the reply says unknown
-	f.mu.Unlock()
-	if _, err := l.Cut(ctTimeout(t)); !errors.Is(err, errChunkCASOutcomeUnknown) {
-		t.Fatalf("setup: a cut whose reply is lost: %v", err)
-	}
-	if st := l.Stats(); st.UnprotectedSinceNs != first || l.RemoteLSN() == h {
-		t.Fatalf("an unresolved commit: since %d (want %d unchanged), P %d", st.UnprotectedSinceNs, first, l.RemoteLSN())
-	}
-	if f.releaseDeferredCAS() != 1 { // the commit lands later
-		t.Fatal("setup: the retained commit did not apply")
-	}
-	r, err := l.Cut(ctTimeout(t)) // settles it: resolvePending installs the landed commit
-	if err != nil {
-		t.Fatal(err)
-	}
-	st := l.Stats()
-	if l.RemoteLSN() != h || st.UnprotectedSinceNs != 0 {
-		t.Fatalf("after the delayed install (noop=%t): P %d (want %d), since %d; want 0 (unknown), not the older barrier %d", r.Noop, l.RemoteLSN(), h, st.UnprotectedSinceNs, first)
-	}
-	if _, err := s.Write(ctChunkBlocks+2, makeBlock(ctBlockSize, 0x94)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := l.Cut(ctTimeout(t)); err != nil {
-		t.Fatal(err)
-	}
-	if again := l.Stats().UnprotectedSinceNs; again <= first {
-		t.Fatalf("the next committed cut: since %d; want its barrier, after %d", again, first)
+	l.fencePublication(chunkHead{})
+	if since, _, saved := l.Unsaved(); saved || !since.Equal(was) {
+		t.Errorf("fenced: saved %t, since %v; want false, and %v unmoved", saved, since, was)
 	}
 }

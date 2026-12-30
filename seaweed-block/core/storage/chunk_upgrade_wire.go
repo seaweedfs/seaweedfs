@@ -84,6 +84,7 @@ func (l *chunkLayerImpl) prepareUpgradePass(upgradedNow bool) error {
 	if err != nil {
 		return err
 	}
+	p.wrote = l.s.noteLocalSync
 	// A page rebuilt at open (damage, a stale page) left its chunks unknown
 	// again, possibly behind the persisted cursor or a pass that had ended:
 	// the cursor goes back, durably, to the first chunk of the earliest
