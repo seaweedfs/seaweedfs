@@ -264,6 +264,8 @@ func TestIsRetryableFilerCall(t *testing.T) {
 			Error:     "assign volume: read only: /buckets/b/ (e.g. bucket over quota)",
 			ErrorCode: filer_pb.FilerError_READ_ONLY,
 		})), false},
+		{"entry changed, path names transport", status.Error(codes.FailedPrecondition, "precondition failed: /buckets/b/transport/f"), false},
+		{"entry gone, path names transport", status.Error(codes.NotFound, "not found /buckets/b/transport/f"), false},
 		{"filer unavailable", status.Error(codes.Unavailable, "connection refused"), true},
 		{"transport failure text", errors.New("assign volume: transport is closing"), true},
 		{"not transient", errors.New("mismatching cookie"), false},

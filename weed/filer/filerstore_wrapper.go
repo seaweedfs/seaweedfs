@@ -197,7 +197,7 @@ func (fsw *FilerStoreWrapper) insertEntry(ctx context.Context, entry *Entry, exi
 	filer_pb.BeforeEntrySerialization(entry.GetChunks())
 	normalizeEntryMimeForStore(entry)
 	fsw.giveCtime(entry)
-	delete(entry.Extended, ExtKeepRemoteObjectKey)
+	dropEventMarks(entry)
 
 	if len(entry.HardLinkId) > 0 {
 		glog.V(4).InfofCtx(ctx, "InsertEntry %s has HardLinkId %x counter=%d",
@@ -223,7 +223,7 @@ func (fsw *FilerStoreWrapper) InsertEntryKnownAbsent(ctx context.Context, entry 
 	filer_pb.BeforeEntrySerialization(entry.GetChunks())
 	normalizeEntryMimeForStore(entry)
 	fsw.giveCtime(entry)
-	delete(entry.Extended, ExtKeepRemoteObjectKey)
+	dropEventMarks(entry)
 
 	if len(entry.HardLinkId) > 0 {
 		glog.V(4).InfofCtx(ctx, "InsertEntryKnownAbsent %s has HardLinkId %x counter=%d",
@@ -280,7 +280,7 @@ func (fsw *FilerStoreWrapper) updateEntry(ctx context.Context, entry *Entry, exi
 	filer_pb.BeforeEntrySerialization(entry.GetChunks())
 	normalizeEntryMimeForStore(entry)
 	fsw.giveCtime(entry)
-	delete(entry.Extended, ExtKeepRemoteObjectKey)
+	dropEventMarks(entry)
 
 	if len(entry.HardLinkId) > 0 {
 		glog.V(4).InfofCtx(ctx, "UpdateEntry %s has HardLinkId %x counter=%d",

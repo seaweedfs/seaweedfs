@@ -48,14 +48,14 @@ fn to_grpc_address(addr: &str) -> String {
 /// Creates [`LiveLock`]s against a seed filer. Cheap to clone.
 #[derive(Clone)]
 pub struct LockClient {
-    seed_filer: String,
+    seed_filer: FilerClient,
     handle: Handle,
 }
 
 impl LockClient {
-    /// `seed_filer` is a filer gRPC `host:port`; `handle` drives the lock RPCs
+    /// `seed_filer` is asked first; `handle` drives the lock RPCs
     /// and the background renewal.
-    pub fn new(seed_filer: String, handle: Handle) -> Self {
+    pub fn new(seed_filer: FilerClient, handle: Handle) -> Self {
         Self { seed_filer, handle }
     }
 
@@ -126,15 +126,15 @@ impl Drop for LiveLock {
 /// falling back to the seed after repeated transport failures.
 struct LockConn {
     host: String,
-    seed: String,
+    seed: FilerClient,
     client: Option<FilerClient>,
     failures: u32,
 }
 
 impl LockConn {
-    fn new(seed: String) -> Self {
+    fn new(seed: FilerClient) -> Self {
         Self {
-            host: seed.clone(),
+            host: seed.addr().to_string(),
             seed,
             client: None,
             failures: 0,
@@ -143,7 +143,7 @@ impl LockConn {
 
     async fn client(&mut self) -> anyhow::Result<&mut FilerClient> {
         if self.client.is_none() {
-            self.client = Some(FilerClient::connect(&self.host).await?);
+            self.client = Some(self.seed.connect_to(&self.host).await?);
         }
         Ok(self.client.as_mut().unwrap())
     }
@@ -183,10 +183,10 @@ impl LockConn {
             }
             Err(e) => {
                 self.client = None;
-                if self.host != self.seed {
+                if self.host != self.seed.addr() {
                     self.failures += 1;
                     if self.failures >= 3 {
-                        self.host = self.seed.clone();
+                        self.host = self.seed.addr().to_string();
                         self.failures = 0;
                     }
                 }

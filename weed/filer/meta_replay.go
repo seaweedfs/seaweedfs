@@ -106,6 +106,21 @@ func (f *Filer) replay(resp *filer_pb.SubscribeMetadataResponse, handOn handOnFu
 		return f.updateExistingEntry(ctx, oldPath, newEntry)
 	}
 
+	if message.NewEntry == nil && IsReplacedByRename(message.OldEntry) {
+		return nil // the event of the rename follows, and puts the new file there
+	}
+
+	// A renamed file gets its new name before it loses the old one, so that a
+	// reader finds it under one of them. A hard link has to lose the old one
+	// first: its names are counted.
+	renamed := message.OldEntry != nil && message.NewEntry != nil
+	newNameFirst := renamed && !message.OldEntry.IsDirectory && len(message.NewEntry.HardLinkId) == 0
+	if newNameFirst {
+		if err := f.replayNewEntry(ctx, newPath, message.NewEntry, mutationTsNs, true); err != nil {
+			return err
+		}
+	}
+
 	if message.OldEntry != nil {
 		newer, err := f.replayBlockedByLocal(ctx, oldPath, mutationTsNs)
 		if err != nil {
@@ -132,22 +147,27 @@ func (f *Filer) replay(resp *filer_pb.SubscribeMetadataResponse, handOn handOnFu
 		}
 	}
 
-	if message.NewEntry != nil {
-		newer, err := f.replayBlockedByLocal(ctx, newPath, mutationTsNs)
-		if err != nil {
-			return err
-		}
-		if !newer {
-			glog.V(4).Infof("creating %v", newPath)
-			newEntry := FromPbEntry(dir, message.NewEntry)
-			newEntry.CommitTsNs = mutationTsNs
-			if err := f.Store.InsertEntry(ctx, newEntry); err != nil {
-				return err
-			}
-		}
+	if message.NewEntry == nil || newNameFirst {
+		return nil
 	}
+	return f.replayNewEntry(ctx, newPath, message.NewEntry, mutationTsNs, renamed)
+}
 
-	return nil
+// replayNewEntry puts the entry an event brings at path, unless a newer local
+// change is recorded there. A rename mayReplace an entry.
+func (f *Filer) replayNewEntry(ctx context.Context, path util.FullPath, entry *filer_pb.Entry, mutationTsNs int64, mayReplace bool) error {
+	newer, err := f.replayBlockedByLocal(ctx, path, mutationTsNs)
+	if err != nil || newer {
+		return err
+	}
+	glog.V(4).Infof("creating %v", path)
+	dir, _ := path.DirAndName()
+	newEntry := FromPbEntry(dir, entry)
+	newEntry.CommitTsNs = mutationTsNs
+	if mayReplace {
+		return f.updateExistingEntry(ctx, path, newEntry)
+	}
+	return f.Store.InsertEntry(ctx, newEntry)
 }
 
 // notReplaced returns what Replay takes of an event: nothing if the store holds

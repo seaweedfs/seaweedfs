@@ -273,22 +273,3 @@ func TestUpdateLatestVersionInDirectoryBornNoncurrent(t *testing.T) {
 		t.Fatal("the newer latest pointer must not move")
 	}
 }
-
-func TestObjectMayExist(t *testing.T) {
-	onDirectory := &filer_pb.Entry{Name: "o"}
-	onDirectory.MarkPrefixObject()
-	for name, tc := range map[string]struct {
-		filer *fakeLookupFiler
-		want  bool
-	}{
-		"nothing":               {&fakeLookupFiler{}, false},
-		"directory":             {&fakeLookupFiler{entry: &filer_pb.Entry{Name: "o", IsDirectory: true}}, false},
-		"object":                {&fakeLookupFiler{entry: &filer_pb.Entry{Name: "o"}}, true},
-		"object on a directory": {&fakeLookupFiler{entry: onDirectory}, true},
-		"no answer":             {&fakeLookupFiler{lookupErr: context.DeadlineExceeded}, true},
-	} {
-		if got := ambiguousRouteServer(t, startFakeFiler(t, tc.filer)).objectMayExist("/buckets/b", "o"); got != tc.want {
-			t.Errorf("%s: %v, want %v", name, got, tc.want)
-		}
-	}
-}

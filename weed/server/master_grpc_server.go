@@ -615,6 +615,7 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 			}
 			ms.Topo.NoteWarmupReport(warmupTerm, dn, topology.WarmupEcShards)
 		}
+		ms.Topo.SetStalledDisks(dn, heartbeat.DiskTags)
 		ms.broadcastNodeChanges(message, dn, removed)
 		dn.ReportLock.Unlock()
 

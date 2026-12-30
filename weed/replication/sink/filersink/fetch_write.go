@@ -122,6 +122,31 @@ func (g *missingSourceChunkGate) wrap(err error) error {
 	return fmt.Errorf("%w: %w", errSourceChunkMissing, err)
 }
 
+// lastingErrorGate decides when a chunk error goes back to a caller that does
+// not retry the entry. Other callers replay their whole stream after an error,
+// so for them the chunk is retried here.
+type lastingErrorGate struct {
+	sink  *FilerSink
+	since time.Time
+}
+
+func (g *lastingErrorGate) isLasting(err error) bool {
+	if !g.sink.disableErrorRetry || isSourceChunkMissing(err) {
+		return false
+	}
+	if isRetryableSourceError(err) || operation.IsUploadBackpressure(err) {
+		g.since = time.Time{}
+		return false
+	}
+	if operation.IsUploadRejected(err) {
+		return true
+	}
+	if g.since.IsZero() {
+		g.since = time.Now()
+	}
+	return time.Since(g.since) >= sourceRecoveryGrace
+}
+
 // topLevelId anchors nested chunks to the entry-level chunk that contains them:
 // supersession is judged by whether the live entry still lists that chunk, since
 // a manifest's id is the identity of its contents.
@@ -305,9 +330,11 @@ const maxUnverifiableResolveAttempts = 3
 // and stop after a few attempts when supersession cannot be checked at all (incremental
 // dated target keys don't map back to a source path) — propagating lets
 // filer.backup decide with the event's real source key instead of spinning
-// here forever.
+// here forever. A caller that does not retry the entry would drop it, so there
+// lastingErrorGate sets the limit.
 func (fs *FilerSink) manifestResolveRetryGate(path string, replayed *filer_pb.Entry, chunkName string, missingGate *missingSourceChunkGate) func(error) bool {
 	_, canCheckSupersession := fs.targetPathToSourcePath(path)
+	lastingGate := &lastingErrorGate{sink: fs}
 	attempts := 0
 	return func(resolveErr error) (shouldContinue bool) {
 		if fs.sourceMovedOn(path, replayed) {
@@ -329,8 +356,13 @@ func (fs *FilerSink) manifestResolveRetryGate(path string, replayed *filer_pb.En
 			return false
 		}
 		attempts++
-		if !canCheckSupersession && attempts >= maxUnverifiableResolveAttempts {
+		callerDecides := !fs.disableErrorRetry || isSourceChunkMissing(resolveErr)
+		if !canCheckSupersession && callerDecides && attempts >= maxUnverifiableResolveAttempts {
 			glog.V(0).Infof("resolve manifest %s for %s: supersession unverifiable, propagating after %d attempts: %v", chunkName, path, attempts, resolveErr)
+			return false
+		}
+		if lastingGate.isLasting(resolveErr) {
+			glog.Errorf("giving up on manifest %s for %s: %v", chunkName, path, resolveErr)
 			return false
 		}
 		glog.V(0).Infof("resolve manifest %s for %s: %v", chunkName, path, resolveErr)
@@ -340,11 +372,16 @@ func (fs *FilerSink) manifestResolveRetryGate(path string, replayed *filer_pb.En
 
 // isTransientResolveError reports whether a manifest resolve failure belongs to
 // the classes that clear on their own during a write burst — volume-lookup
-// races and network interruptions. Anything else (corrupt manifest data, bad
-// file ids) is permanent and must propagate rather than retry forever.
+// races, network interruptions and a failure status of the source. Anything
+// else (corrupt manifest data, bad file ids, a 404) must propagate rather than
+// retry forever.
 func isTransientResolveError(err error) bool {
 	if err == nil {
 		return false
+	}
+	var statusErr *util_http.HTTPStatusError
+	if errors.As(err, &statusErr) {
+		return statusErr.StatusCode != http.StatusNotFound
 	}
 	if isRetryableNetworkError(err) {
 		return true
@@ -364,6 +401,7 @@ func (fs *FilerSink) uploadManifestChunk(path string, replayed *filer_pb.Entry, 
 	}
 
 	retryName := fmt.Sprintf("replicate manifest chunk %s", sourceFileId)
+	lastingGate := &lastingErrorGate{sink: fs}
 	err = util.RetryUntil(retryName, func() error {
 		cipher, err := fs.targetEncrypts()
 		if err != nil {
@@ -412,6 +450,10 @@ func (fs *FilerSink) uploadManifestChunk(path string, replayed *filer_pb.Entry, 
 			glog.V(1).Infof("skip retrying stale source manifest %s for %s: %v", sourceFileId, path, uploadErr)
 			return false
 		}
+		if lastingGate.isLasting(uploadErr) {
+			glog.Errorf("giving up on manifest %s for %s: %v", sourceFileId, path, uploadErr)
+			return false
+		}
 		glog.V(0).Infof("replicate manifest %s for %s: %v", sourceFileId, path, uploadErr)
 		return true
 	})
@@ -444,6 +486,7 @@ func (fs *FilerSink) fetchAndWrite(sourceChunk *filer_pb.FileChunk, path string,
 	transientBackoff := time.Duration(0)
 	_, canCheckSupersession := fs.targetPathToSourcePath(path)
 	missingGate := fs.newMissingSourceChunkGate(sourceChunk.GetFileIdString())
+	lastingGate := &lastingErrorGate{sink: fs}
 	var partialData []byte
 	var savedFilename string
 	var savedHeader http.Header
@@ -582,15 +625,19 @@ func (fs *FilerSink) fetchAndWrite(sourceChunk *filer_pb.FileChunk, path string,
 				sourceChunk.GetFileIdString(), path, missingGate.gracePeriod(retryErr), retryErr)
 			return false
 		}
-		if isRetryableNetworkError(retryErr) {
+		if lastingGate.isLasting(retryErr) {
+			glog.Errorf("giving up on %s for %s: %v", sourceChunk.GetFileIdString(), path, retryErr)
+			return false
+		}
+		if isRetryableSourceError(retryErr) || operation.IsUploadBackpressure(retryErr) {
 			transientBackoff = nextTransientBackoff(transientBackoff)
 			transferStatus.mu.Lock()
 			transferStatus.BytesReceived = int64(len(partialData))
 			transferStatus.Status = fmt.Sprintf("waiting %v", transientBackoff)
 			transferStatus.mu.Unlock()
-			glog.V(0).Infof("connection interrupted while replicating %s for %s (%d bytes received so far), backing off %v: %v",
+			glog.V(0).Infof("interrupted while replicating %s for %s (%d bytes received so far), backing off %v: %v",
 				sourceChunk.GetFileIdString(), path, len(partialData), transientBackoff, retryErr)
-			time.Sleep(transientBackoff)
+			transientBackoffSleep(transientBackoff)
 			transferStatus.mu.Lock()
 			transferStatus.Status = "downloading"
 			transferStatus.mu.Unlock()
@@ -607,6 +654,10 @@ func (fs *FilerSink) fetchAndWrite(sourceChunk *filer_pb.FileChunk, path string,
 }
 
 const maxTransientBackoff = 2 * time.Minute
+
+// transientBackoffSleep waits out a transient backoff; tests replace it so
+// they can assert the escalating waits without sleeping for them.
+var transientBackoffSleep = time.Sleep
 
 // nextTransientBackoff escalates 10s -> doubling -> 2m cap so an overloaded
 // destination can recover instead of being hammered by the RetryUntil loop.
@@ -637,6 +688,49 @@ func isRetryableNetworkError(err error) bool {
 		return false
 	}
 	return isEofError(err) || util.IsTransientError(err)
+}
+
+// isRetryableUploadError reports whether a target upload failure is a transient
+// transport interruption worth backing off on. An HTTP failure status the target
+// answered with (4xx or 5xx) and a complete but malformed reply are not network
+// failures, whatever words their formatted errors (which carry the target URL)
+// might match. An interrupted success reply is still a transport failure, and so
+// is an answer that the request body could not be read, so they stay retryable.
+func isRetryableUploadError(err error) bool {
+	if operation.IsUploadBodyInterrupted(err) {
+		return true
+	}
+	if operation.IsUploadAnsweredFailure(err) {
+		return false
+	}
+	if operation.IsUploadResponseInterrupted(err) {
+		return true
+	}
+	if operation.IsUploadAnswered(err) {
+		return false
+	}
+	return isRetryableNetworkError(err)
+}
+
+// isRetryableSourceError reports whether a failed source read is a transient
+// failure worth backing off on. An answer the source gave with an HTTP status
+// is classified by that status before the message keyword matcher runs: the
+// error text also carries the source URL, so a host name containing a transient
+// keyword (such as "unavailable") must not turn a persistent answer like a 500
+// into an endless retry. 429 and 503 are the refusals a volume server sends
+// while it is short of capacity, and 502 and 504 come from a proxy that does
+// not reach it, so those stay retryable. Upload failures use the same rule for
+// the target host name.
+func isRetryableSourceError(err error) bool {
+	var statusErr *util_http.HTTPStatusError
+	if errors.As(err, &statusErr) {
+		switch statusErr.StatusCode {
+		case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return true
+		}
+		return false
+	}
+	return isRetryableUploadError(err)
 }
 
 // errChunkSizeMismatch is a permanent (non-retriable) replication failure.

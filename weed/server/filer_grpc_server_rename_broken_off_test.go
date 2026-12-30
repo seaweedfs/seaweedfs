@@ -151,6 +151,9 @@ func checkFollowers(t *testing.T, store *brokenOffStore, entries []*filer.Entry,
 
 	events = queue.snapshot()
 	for _, event := range events {
+		if event.notification.NewEntry == nil && filer.IsReplacedByRename(event.notification.OldEntry) {
+			continue // a peer leaves the file to the event of the rename
+		}
 		if event.notification.OldEntry != nil {
 			if !known[event.key] {
 				t.Errorf("an event takes %s away, which followers do not have", event.key)

@@ -8,6 +8,7 @@ import (
 	"maps"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -836,6 +837,9 @@ type metadataEvent struct {
 	dropOldName, keepOldRemote bool
 	// The old name is not deleted yet.
 	oldStays bool
+	// The old entry is a file the rename replaces. Its event is marked once the
+	// rename has succeeded: the event that brings the new file follows only then.
+	replaced bool
 }
 
 // releaseMetadataEventStamps drops the commit stamps queued events would
@@ -917,6 +921,9 @@ func applyRemoteCopies(events []metadataEvent, pendings []*pendingRemoteCopy) {
 func (event metadataEvent) notify(f *filer.Filer, ctx context.Context, signatures []int32) {
 	if event.deleteOldRemote {
 		deleteRenamedRemoteObject(f, ctx, event.oldEntry)
+	}
+	if event.replaced {
+		event.oldEntry = filer.MarkedForEvent(event.oldEntry, filer.ExtReplacedByRenameKey)
 	}
 	f.NotifyUpdateEvent(ctx, event.oldEntry, event.newEntry, event.deleteChunks, false, signatures)
 }
@@ -1110,6 +1117,8 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 			oldEntry:        existingTarget,
 			deleteChunks:    true,
 			deleteOldRemote: existingTarget.Remote != nil && copiedRemote == nil && !deferredCopy,
+			// no event is sent of a rename out of the folder of the metadata log
+			replaced: !existingTarget.IsDirectory() && !strings.HasPrefix(string(oldPath), filer.SystemLogDir),
 		})
 	}
 

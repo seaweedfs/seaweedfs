@@ -134,7 +134,7 @@ impl WriterLease {
 /// (`now_ns()`) before it starts serving kernel requests, so a remote change
 /// between startup and the subscription connecting is replayed rather than lost.
 pub fn spawn(
-    filer_addr: String,
+    filer: FilerClient,
     signature: i32,
     dev: File,
     since_ns: i64,
@@ -153,7 +153,7 @@ pub fn spawn(
                     return;
                 }
             };
-            rt.block_on(run(filer_addr, signature, dev, since_ns, read_entry));
+            rt.block_on(run(filer, signature, dev, since_ns, read_entry));
         });
     if let Err(e) = res {
         log::error!("failed to spawn inval follower: {e}");
@@ -161,7 +161,7 @@ pub fn spawn(
 }
 
 async fn run(
-    filer_addr: String,
+    filer: FilerClient,
     signature: i32,
     dev: File,
     mut since_ns: i64,
@@ -189,7 +189,7 @@ async fn run(
     let mut epoch: i64 = 1;
     loop {
         match follow(
-            &filer_addr,
+            &filer,
             signature,
             epoch,
             &mut dev,
@@ -220,7 +220,7 @@ async fn run(
 /// the persisted cursor), `Ok(false)` when the stream ended normally.
 #[allow(clippy::too_many_arguments)]
 async fn follow(
-    filer_addr: &str,
+    filer: &FilerClient,
     signature: i32,
     epoch: i64,
     dev: &mut tokio::fs::File,
@@ -229,7 +229,8 @@ async fn follow(
     lease: &mut WriterLease,
     read_entry: &ReadEntryCache,
 ) -> Result<bool> {
-    let mut client = FilerClient::connect(filer_addr).await?;
+    let filer_addr = filer.addr();
+    let mut client = filer.connect_to(filer_addr).await?;
     // Separate handle for KV/index/lease traffic (cheap clone, shared channel),
     // so it never contends with the subscription stream's client state.
     let mut kv = client.clone();

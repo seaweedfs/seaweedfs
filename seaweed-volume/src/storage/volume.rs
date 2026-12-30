@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, error, info, warn};
 
 use crate::storage::dat_read_mode::{DatReader, dat_read_mode};
-use crate::storage::disk_location::is_read_only_mount;
+use crate::storage::disk_location::{is_read_only_mount, mark_read_only};
 use crate::storage::idx;
 use crate::storage::io::{FileHead, read_exact_at};
 use crate::storage::io_error::{IoErrorTracker, StreakMark};
@@ -1418,6 +1418,23 @@ struct StatusState {
     commit: Option<StatusSnapshot>,
     known: Option<StatusSnapshot>,
     known_at: Option<Instant>,
+    /// Of the last status read, also when that was dropped.
+    max_file_key_read: NeedleId,
+}
+
+/// How long after the status of a volume was dropped a status read still waits
+/// for a write in progress. On a disk that hangs the write may never be done,
+/// and the first report to a master, with the server's other disks, would
+/// never go out. Mirrors Go's firstStatusWait.
+pub(crate) const FIRST_STATUS_WAIT: Duration = Duration::from_secs(10);
+
+/// What a status read finds without waiting for a write.
+enum StatusRead {
+    Live(StatusSnapshot),
+    /// The one last read: a write holds the volume.
+    Earlier(StatusSnapshot),
+    /// A write holds the volume and none was read. Wait until then at most.
+    Held(Instant),
 }
 
 /// Lets `collect_status` read the live volume again once a commit is done.
@@ -2161,6 +2178,26 @@ pub(crate) struct VolumeIo {
     last_compact_revision: u16,
 }
 
+/// How long a write may take before heartbeats report its disk as stalled, for
+/// the master to assign volumes on others.
+pub(crate) const STALLED_WRITE_TIME: Duration = Duration::from_secs(5);
+
+fn unix_nanos() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as i64
+}
+
+/// Clears `writing_since` when the write is done, however it ends.
+struct Writing<'a>(&'a AtomicI64);
+
+impl Drop for Writing<'_> {
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::Relaxed);
+    }
+}
+
 pub struct Volume {
     pub id: VolumeId,
     dir: String,
@@ -2185,6 +2222,9 @@ pub struct Volume {
     /// readers of this volume do not wait on it. Lock order is
     /// `data_file_sync_lock` -> `data_file_access_control` -> `io`.
     data_file_sync_lock: std::sync::Mutex<()>,
+    /// When the write, delete or batch that holds `data_file_sync_lock` began,
+    /// in unix nanoseconds, and 0 without one. Mirrors Go's writingSince.
+    writing_since: AtomicI64,
 
     pending_writes: Arc<PendingWrites>,
 
@@ -2208,6 +2248,9 @@ pub struct Volume {
     /// Shared flag from the parent DiskLocation indicating low disk space.
     /// Matches Go's `v.location.isDiskSpaceLow` checked in `IsReadOnly()`.
     pub location_disk_space_low: Arc<AtomicBool>,
+    /// Shared flag from the parent DiskLocation: its filesystem turned
+    /// read-only. Go's `v.location.turnedReadOnly`.
+    pub location_read_only: Arc<AtomicU64>,
 
     last_modified_ts_seconds: AtomicU64,
     pub last_disk_check_ns: Arc<std::sync::atomic::AtomicI64>, // for phantom volume detection cache
@@ -2476,6 +2519,7 @@ impl Volume {
             needle_map_kind,
             data_file_access_control: Arc::new(DataFileAccessControl::default()),
             data_file_sync_lock: std::sync::Mutex::new(()),
+            writing_since: AtomicI64::new(0),
             pending_writes: Arc::default(),
             super_block: RwLock::new(SuperBlock {
                 replica_placement: replica_placement.unwrap_or_default(),
@@ -2486,6 +2530,7 @@ impl Volume {
             writes_stopped: AtomicBool::new(false),
             io_unavailable: Arc::default(),
             location_disk_space_low: Arc::new(AtomicBool::new(false)),
+            location_read_only: Arc::new(AtomicU64::new(0)),
             last_modified_ts_seconds: AtomicU64::new(0),
             last_disk_check_ns: Arc::new(std::sync::atomic::AtomicI64::new(0)),
             is_compacting: Arc::new(AtomicBool::new(false)),
@@ -2544,12 +2589,14 @@ impl Volume {
             needle_map_kind: NeedleMapKind::InMemory,
             data_file_access_control: Arc::new(DataFileAccessControl::default()),
             data_file_sync_lock: std::sync::Mutex::new(()),
+            writing_since: AtomicI64::new(0),
             pending_writes: Arc::default(),
             super_block: RwLock::new(SuperBlock::default()),
             no_write: AtomicU8::new(0),
             writes_stopped: AtomicBool::new(false),
             io_unavailable: Arc::default(),
             location_disk_space_low: Arc::new(AtomicBool::new(false)),
+            location_read_only: Arc::new(AtomicU64::new(0)),
             last_modified_ts_seconds: AtomicU64::new(0),
             last_disk_check_ns: Arc::new(std::sync::atomic::AtomicI64::new(0)),
             is_compacting: Arc::new(AtomicBool::new(false)),
@@ -2577,6 +2624,28 @@ impl Volume {
     /// everywhere else: sync lock first, then the write lease, then `io`.
     pub(crate) fn data_file_sync_lock(&self) -> &std::sync::Mutex<()> {
         &self.data_file_sync_lock
+    }
+
+    /// Callers hold `data_file_sync_lock` for longer than the result.
+    fn begin_writing(&self) -> Writing<'_> {
+        self.writing_since.store(unix_nanos(), Ordering::Relaxed);
+        Writing(&self.writing_since)
+    }
+
+    /// Whether a write has been running for longer than STALLED_WRITE_TIME.
+    pub(crate) fn write_stalled(&self) -> bool {
+        let since = self.writing_since.load(Ordering::Relaxed);
+        since != 0 && unix_nanos() - since > STALLED_WRITE_TIME.as_nanos() as i64
+    }
+
+    #[cfg(test)]
+    pub(crate) fn age_write_for_test(&self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.writing_since.load(Ordering::Relaxed) == 0 {
+            assert!(Instant::now() < deadline, "no write has begun");
+            std::thread::yield_now();
+        }
+        self.writing_since.store(1, Ordering::Relaxed);
     }
 
     pub(crate) fn is_instance(&self, instance: &Arc<DataFileAccessControl>) -> bool {
@@ -3933,6 +4002,7 @@ impl Volume {
         pending: Option<&PendingWrite>,
     ) -> Result<Result<(u64, Size, bool), VolumeError>, VolumeError> {
         let _sync_guard = self.data_file_sync_lock.lock().unwrap();
+        let _writing = self.begin_writing();
         let _guard = self.data_file_access_control.write_lock();
         let mut io = self.io.write().unwrap();
         if is_cancelled_write(pending) {
@@ -3975,6 +4045,7 @@ impl Volume {
         // the write-side guards are dropped for the sync itself, so reads of
         // this volume do not wait on fsync.
         let _sync_guard = self.data_file_sync_lock.lock().unwrap();
+        let _writing = self.begin_writing();
         let mut results = Vec::with_capacity(writes.len());
         let mut rest = writes;
         while !rest.is_empty() {
@@ -4425,8 +4496,14 @@ impl Volume {
         Ok(false)
     }
 
-    /// Take an append whose sync failed back off the .dat.
+    /// Take an append that failed, or whose sync did, back off the .dat. When
+    /// nothing of it was stored, as on a filesystem that turned read-only,
+    /// there is nothing to take back.
     fn undo_unsynced_append(&self, io: &VolumeIo, offset: u64) {
+        let len = io.dat_file.as_ref().and_then(|f| f.metadata().ok());
+        if len.is_some_and(|m| m.len() <= offset) {
+            return;
+        }
         if let Err(te) = self.truncate_dat(io, offset) {
             // The rejected record is still on the end. A later append
             // would bury it mid-file, where the .dat tail check cannot
@@ -4477,6 +4554,7 @@ impl Volume {
                 None => Ok(()),
             };
             if let Err(e) = indexed {
+                self.check_read_only_disk(&e);
                 if fsync {
                     // The record is already down but nothing indexes it, the
                     // same state a failed .idx flush leaves behind, so it gets
@@ -4865,6 +4943,7 @@ impl Volume {
         self.check_deletable()?;
         self.cancel_pending_writes(n.id, n.cookie);
         let _sync_guard = self.data_file_sync_lock.lock().unwrap();
+        let _writing = self.begin_writing();
         let staged = {
             let _guard = self.data_file_access_control.write_lock();
             let mut io = self.io.write().unwrap();
@@ -4913,7 +4992,7 @@ impl Volume {
         if let Some(e) = self.unavailable_error() {
             return Err(e);
         }
-        if self.no_write_flags().0 || self.writes_stopped.load(Ordering::Acquire) {
+        if self.read_only_reasons().1 {
             return Err(VolumeError::ReadOnly(self.id));
         }
         Ok(())
@@ -4990,6 +5069,7 @@ impl Volume {
         if let Some(nm) = &mut io.nm
             && let Err(e) = nm.delete(n.id, Offset::from_actual_offset(offset as i64))
         {
+            self.check_read_only_disk(&e);
             // The tombstone is down but may not be indexed. Stop taking writes
             // rather than append past it.
             self.set_no_write_flag(NO_WRITE_OR_DELETE, true);
@@ -5084,15 +5164,18 @@ impl Volume {
             || self.writes_stopped.load(Ordering::Acquire)
             || self.io_unavailable.is_set()
             || self.location_disk_space_low.load(Ordering::Relaxed)
+            || self.location_read_only.load(Ordering::Relaxed) > 0
     }
 
     /// Mirrors Go's ReadOnlyReasons: `no_write_or_delete` already covers the
-    /// io_unavailable quarantine and stopped writes.
+    /// io_unavailable quarantine, stopped writes and a disk that turned
+    /// read-only.
     pub fn read_only_reasons(&self) -> (bool, bool, bool, bool) {
         let (flag_or_delete, no_write_can_delete) = self.no_write_flags();
         let no_write_or_delete = flag_or_delete
             || self.writes_stopped.load(Ordering::Acquire)
-            || self.io_unavailable.is_set();
+            || self.io_unavailable.is_set()
+            || self.location_read_only.load(Ordering::Relaxed) > 0;
         let disk_space_low = self.location_disk_space_low.load(Ordering::Relaxed);
         (
             no_write_or_delete || no_write_can_delete || disk_space_low,
@@ -6801,6 +6884,7 @@ impl Volume {
         size: Size,
     ) -> Result<(), VolumeError> {
         let _sync_guard = self.data_file_sync_lock.lock().unwrap();
+        let _writing = self.begin_writing();
         let _guard = self.data_file_access_control.write_lock();
         // nm.put on a read-only volume fails only after the blob is appended to .dat.
         if self.is_read_only() {
@@ -6958,7 +7042,8 @@ impl Volume {
         // Update needle map index
         let offset = Offset::from_actual_offset(dat_size);
         if let Some(ref mut nm) = io.nm {
-            nm.put(needle_id, offset, size)?;
+            nm.put(needle_id, offset, size)
+                .inspect_err(|e| self.check_read_only_disk(e))?;
         }
         if self.maybe_checkpoint_index(&mut io, false) {
             self.io_errors.record_success_at(landed_at);
@@ -7105,18 +7190,26 @@ impl Volume {
         }
     }
 
-    /// What the heartbeat reports about the volume's files. Mirrors Go's
-    /// collectStatus.
-    pub fn collect_status(self: &Arc<Self>) -> VolumeStatus {
-        self.status_snapshot().status
+    /// What the heartbeat reports about the volume's files, or None while a
+    /// write holds a volume not read yet for over `FIRST_STATUS_WAIT`. Mirrors
+    /// Go's collectStatus.
+    pub fn collect_status(self: &Arc<Self>) -> Option<VolumeStatus> {
+        self.status_snapshot().map(|snapshot| snapshot.status)
+    }
+
+    /// The largest needle id the last status read found, also when that status
+    /// was dropped since.
+    pub(crate) fn max_file_key_read(&self) -> NeedleId {
+        self.status_state.lock().unwrap().max_file_key_read
     }
 
     /// The .dat and .idx bytes `DiskLocation::unused_space` counts against
     /// the volume, a preallocated .dat in full. While a commit holds the
     /// volume it is the footprint the commit started from. Mirrors Go's
     /// diskFootprint.
-    pub fn disk_footprint(self: &Arc<Self>) -> u64 {
-        self.status_snapshot().disk_footprint
+    pub fn disk_footprint(self: &Arc<Self>) -> Option<u64> {
+        self.status_snapshot()
+            .map(|snapshot| snapshot.disk_footprint)
     }
 
     /// The size of the .dat for a caller that must not wait for a write: while one
@@ -7143,37 +7236,65 @@ impl Volume {
     /// master's timeout, and the master dropped the server with all its
     /// volumes. While a write holds the volume, the last status read from it
     /// is reported, and a read in the background replaces it once the write
-    /// is done. Only a volume not read yet, or closed, is waited for. Mirrors
-    /// Go's snapshot.
-    fn status_snapshot(self: &Arc<Self>) -> StatusSnapshot {
-        let (snapshot, earlier) = self.status_snapshot_or_earlier();
-        if earlier {
-            self.refresh_status_snapshot();
+    /// is done. Only a volume not read yet, for `FIRST_STATUS_WAIT` at most,
+    /// or one closed, is waited for. Mirrors Go's snapshot.
+    fn status_snapshot(self: &Arc<Self>) -> Option<StatusSnapshot> {
+        match self.read_status() {
+            StatusRead::Live(snapshot) => Some(snapshot),
+            StatusRead::Earlier(snapshot) => {
+                self.refresh_status_snapshot();
+                Some(snapshot)
+            }
+            StatusRead::Held(deadline) => {
+                self.refresh_status_snapshot();
+                self.await_status_snapshot(deadline)
+            }
         }
-        snapshot
     }
 
-    /// The status snapshot, and whether it is the one last read rather than
-    /// the live volume's, which a write holds.
-    fn status_snapshot_or_earlier(&self) -> (StatusSnapshot, bool) {
-        let state = self.status_state.lock().unwrap();
+    /// Reads the status of a volume no write holds, and has that of any other
+    /// read once the write is done, so that a volume that hangs is the only
+    /// one a first report waits for.
+    pub(crate) fn prepare_status(self: &Arc<Self>) {
+        if !matches!(self.read_status(), StatusRead::Live(_)) {
+            self.refresh_status_snapshot();
+        }
+    }
+
+    /// Waits for the read that `refresh_status_snapshot` started. Mirrors Go's
+    /// awaitSnapshot.
+    fn await_status_snapshot(&self, deadline: Instant) -> Option<StatusSnapshot> {
+        loop {
+            let reading = self.refreshing_status.load(Ordering::SeqCst);
+            let known = self.status_state.lock().unwrap().known;
+            if known.is_some() || !reading || Instant::now() >= deadline {
+                return known;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn read_status(&self) -> StatusRead {
+        let mut state = self.status_state.lock().unwrap();
         if let Some(pinned) = state.commit {
-            return (pinned, false);
+            return StatusRead::Live(pinned);
         }
         let io = match self.io.try_read() {
             Ok(io) => io,
             Err(TryLockError::WouldBlock) => {
-                if let Some(known) = state.known
-                    && !self.is_closed()
-                {
-                    return (known, true);
+                if !self.is_closed() {
+                    if let Some(known) = state.known {
+                        return StatusRead::Earlier(known);
+                    }
+                    let since = *state.known_at.get_or_insert_with(Instant::now);
+                    return StatusRead::Held(since + FIRST_STATUS_WAIT);
                 }
                 self.io.read().unwrap()
             }
             Err(TryLockError::Poisoned(e)) => panic!("{e}"),
         };
         drop(state);
-        (self.read_status_snapshot(io), false)
+        StatusRead::Live(self.read_status_snapshot(io))
     }
 
     /// Reads the volume once the write holding it is done, so the next status
@@ -7251,6 +7372,9 @@ impl Volume {
         if state.known_at.is_none_or(|known_at| known_at <= read_at) {
             state.known_at = Some(read_at);
             state.known = live.then_some(snapshot);
+            if live {
+                state.max_file_key_read = snapshot.status.max_file_key;
+            }
         }
         snapshot
     }
@@ -7264,7 +7388,10 @@ impl Volume {
     fn hold_status_for_commit(&self) -> CommitStatusHold<'_> {
         // The commit holds the volume's sync lock and write lease, so no
         // write holds `io` and this reads the live volume.
-        let (snapshot, _) = self.status_snapshot_or_earlier();
+        let snapshot = match self.read_status() {
+            StatusRead::Live(snapshot) | StatusRead::Earlier(snapshot) => snapshot,
+            StatusRead::Held(_) => self.read_status_snapshot(self.io.read().unwrap()),
+        };
         self.status_state.lock().unwrap().commit = Some(snapshot);
         CommitStatusHold(&self.status_state)
     }
@@ -7877,12 +8004,16 @@ impl Volume {
         if let Some(ref nm) = io.nm
             && let Err(e) = nm.sync()
         {
+            self.check_read_only_disk(&e);
             result = result.and(Err(e));
         }
         if let Some(ref dat_file) = io.dat_file {
             match dat_file.sync_all() {
                 Ok(()) => self.io_errors.check_sync_error(None),
-                Err(e) => result = result.and(Err(e)),
+                Err(e) => {
+                    self.check_read_only_disk(&e);
+                    result = result.and(Err(e));
+                }
             }
         }
         result
@@ -8137,9 +8268,25 @@ impl Volume {
         self.dir != dir_idx && has_ecx(&volume_file_name(&self.dir, &self.collection, self.id))
     }
 
-    /// Matches Go's `checkReadWriteError` in `weed/storage/io_error.go`.
+    /// Matches Go's `Volume.checkReadWriteError`: it counts the errors that
+    /// tell of a failing disk.
     fn check_read_write_error(&self, err: Option<&io::Error>) {
         self.io_errors.check_read_write_error(err);
+        if let Some(e) = err {
+            self.check_read_only_disk(e);
+        }
+    }
+
+    /// Stop the writes to all volumes of a disk when one finds the filesystem
+    /// read-only. Go's `Volume.checkReadOnlyDisk`.
+    fn check_read_only_disk(&self, e: &io::Error) {
+        if e.kind() == io::ErrorKind::ReadOnlyFilesystem && mark_read_only(&self.location_read_only)
+        {
+            error!(
+                volume_id = self.id.0,
+                "{} turned read-only: its volumes take no writes", self.dir
+            );
+        }
     }
 
     pub fn get_io_error_state(&self) -> (Option<String>, i32, bool) {
@@ -8174,6 +8321,12 @@ impl Volume {
     #[cfg(test)]
     pub(crate) fn io_write_for_test(&self) -> std::sync::RwLockWriteGuard<'_, VolumeIo> {
         self.io.write().unwrap()
+    }
+
+    /// Puts the last `forget_status` so far back that no status read waits.
+    #[cfg(test)]
+    pub(crate) fn end_first_status_wait_for_test(&self) {
+        self.status_state.lock().unwrap().known_at = Instant::now().checked_sub(FIRST_STATUS_WAIT);
     }
 
     /// Holds the lock a write waits on behind another write's fsync.
@@ -8870,6 +9023,129 @@ mod tests {
         );
     }
 
+    /// Mirrors Go's TestDiskThatTurnsReadOnlyStopsTheWritesToItsVolumes: the
+    /// first write that finds the filesystem read-only stops the writes to all
+    /// volumes there, which stay readable, until it takes writes again.
+    #[cfg(unix)]
+    #[test]
+    fn test_disk_that_turns_read_only_stops_the_writes_to_its_volumes() {
+        use crate::config::MinFreeSpace;
+        use crate::storage::disk_location::DiskLocation;
+
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let mut loc = DiskLocation::new(
+            dir,
+            dir,
+            10,
+            DiskType::HardDrive,
+            MinFreeSpace::Percent(0.0),
+            Vec::new(),
+        )
+        .unwrap();
+        for vid in [1, 2] {
+            loc.create_volume(VolumeId(vid), NeedleMapKind::InMemory, &VolumeSpec::default())
+                .unwrap();
+        }
+        let first = loc.find_volume(VolumeId(1)).unwrap().clone();
+        let second = loc.find_volume(VolumeId(2)).unwrap().clone();
+        let needle = |id: u64| Needle {
+            id: NeedleId(id),
+            cookie: Cookie(7),
+            data: b"uploaded bytes".to_vec(),
+            data_size: 14,
+            ..Needle::default()
+        };
+        first.write_needle(&mut needle(1), true, false).unwrap();
+
+        first.check_read_write_error(Some(&io::Error::from_raw_os_error(libc::EROFS)));
+        for v in [&first, &second] {
+            assert!(v.is_read_only());
+            assert!(v.read_only_reasons().1, "no deletes either");
+            assert!(matches!(
+                v.write_needle(&mut needle(2), true, false),
+                Err(VolumeError::ReadOnly(_))
+            ));
+            assert!(matches!(
+                v.delete_needle(&mut needle(1), false),
+                Err(VolumeError::ReadOnly(_))
+            ));
+        }
+        assert_eq!(loc.free_volume_count(), 0);
+        let mut read = needle(1);
+        read.data.clear();
+        first.read_needle(&mut read).unwrap();
+        assert_eq!(read.data, b"uploaded bytes");
+
+        // the folder takes writes, which the regular check finds out
+        loc.check_disk_space();
+        assert!(!first.is_read_only() && !second.is_read_only());
+        assert_eq!(loc.free_volume_count(), 8);
+    }
+
+    /// The index can be on a filesystem of its own, and that one turns
+    /// read-only. Mirrors Go's TestIndexThatTurnsReadOnlyStopsTheWrites.
+    #[cfg(unix)]
+    #[test]
+    fn test_index_that_turns_read_only_stops_the_writes() {
+        struct ReadOnlyIdx;
+        impl io::Write for ReadOnlyIdx {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::from_raw_os_error(libc::EROFS))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl io::Seek for ReadOnlyIdx {
+            fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
+                Ok(0)
+            }
+        }
+        impl crate::storage::needle_map::IdxFileWriter for ReadOnlyIdx {
+            fn sync_all(&self) -> io::Result<()> {
+                Err(io::Error::from_raw_os_error(libc::EROFS))
+            }
+            fn truncate_to(&mut self, _: u64) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        for change in ["write", "delete", "sync"] {
+            let tmp = TempDir::new().unwrap();
+            let v = make_test_volume(tmp.path().to_str().unwrap());
+            let mut n = batch_needle(1, 0xaa, b"landed");
+            v.write_needle(&mut n, true, false).unwrap();
+
+            let mut io = v.io.write().unwrap();
+            io.nm.as_mut().unwrap().set_idx_file(Box::new(ReadOnlyIdx), 0);
+            drop(io);
+            match change {
+                "delete" => drop(v.delete_needle(&mut n, false).unwrap_err()),
+                "sync" => drop(v.sync_to_disk().unwrap_err()),
+                _ => {
+                    let mut other = batch_needle(2, 0xbb, b"not-indexed");
+                    drop(v.write_needle(&mut other, true, false).unwrap_err());
+                }
+            }
+            assert!(v.location_read_only.load(Ordering::Relaxed) > 0, "{change}");
+        }
+    }
+
+    /// On a filesystem that turned read-only a failed append stores nothing and
+    /// a truncate fails too, which is no reason to refuse reads.
+    #[test]
+    fn test_failed_append_that_stored_nothing_keeps_the_volume_available() {
+        let tmp = TempDir::new().unwrap();
+        let v = make_test_volume(tmp.path().to_str().unwrap());
+        let end = v.dat_file_size().unwrap();
+        v.fail_next_truncate_for_test(true);
+        v.undo_unsynced_append(&v.io.read().unwrap(), end);
+        assert!(v.unavailable_error().is_none());
+        v.undo_unsynced_append(&v.io.read().unwrap(), end - 1);
+        assert!(v.unavailable_error().is_some());
+    }
+
     fn make_test_volume(dir: &str) -> Volume {
         Volume::new(
             dir,
@@ -9027,7 +9303,7 @@ mod tests {
         let (reported, read) = std::sync::mpsc::channel();
         let v = v.clone();
         std::thread::spawn(move || {
-            let _ = reported.send((v.collect_status(), v.disk_footprint()));
+            let _ = reported.send((v.collect_status().unwrap(), v.disk_footprint().unwrap()));
         });
         read
     }
@@ -9048,7 +9324,7 @@ mod tests {
         let io = v.io_write_for_test();
         assert!(v.dat_file_size_if_known().is_none());
         drop(io);
-        let before = (v.collect_status(), v.disk_footprint());
+        let before = (v.collect_status().unwrap(), v.disk_footprint().unwrap());
         assert_eq!(before.0.file_count, 3);
         assert_eq!(v.dat_file_size_if_known(), Some(before.0.dat_file_size));
 
@@ -9112,7 +9388,7 @@ mod tests {
         );
         v.write_needle(&mut status_test_needle(1), true, false)
             .unwrap();
-        assert_eq!(v.collect_status().file_count, 1);
+        assert_eq!(v.collect_status().unwrap().file_count, 1);
 
         // A status read during a write starts a background read, which holds
         // `io` once the write is done.
@@ -9200,7 +9476,7 @@ mod tests {
             false,
         )
         .unwrap();
-        let before = v.collect_status();
+        let before = v.collect_status().unwrap();
         assert_eq!((before.deleted_count, before.compaction_revision), (1, 0));
         v.compact_by_index(0, 0, |_| true).unwrap();
         v.commit_compact().unwrap();
@@ -9257,7 +9533,7 @@ mod tests {
         let v = Arc::new(make_test_volume(tmp.path().to_str().unwrap()));
         v.write_needle(&mut status_test_needle(1), true, false)
             .unwrap();
-        assert_eq!(v.collect_status().file_count, 1);
+        assert_eq!(v.collect_status().unwrap().file_count, 1);
         v.close();
 
         // Held, the closed volume is waited for, not reported as last read.
@@ -11485,8 +11761,9 @@ mod tests {
         let mut first = batch_needle(1, 0xaa, b"landed");
         v.write_needle(&mut first, true, true).unwrap();
 
-        // A read-only .dat handle fails the append and the truncate-back alike.
-        v.io.write().unwrap().dat_file = Some(File::open(v.file_name(".dat")).unwrap());
+        // The append fails with its bytes on the .dat, and so does the truncate.
+        v.fail_append_for_test(&[NeedleId(2)]);
+        v.fail_next_truncate_for_test(true);
         let mut n = batch_needle(2, 0xbb, b"never-lands");
         v.write_needle(&mut n, true, false).unwrap_err();
 

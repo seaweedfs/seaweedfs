@@ -184,9 +184,8 @@ func (iam *IdentityAccessManagement) identitySource(r *http.Request, identity *I
 		return fromUnsigned, nil
 	case "Jwt":
 		return fromSession, nil
-	case "SigV4":
-		// SigV4 marks a token it tolerated for a configured key ignored; SigV2
-		// never reads one, so a token there does not make a session.
+	case "SigV4", "SigV2":
+		// A token tolerated for a configured key is marked ignored.
 		if extractSessionToken(r) != "" {
 			return fromSession, nil
 		}

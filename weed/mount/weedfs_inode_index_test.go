@@ -170,6 +170,22 @@ func TestHandleFromTheInodeIndex(t *testing.T) {
 	}
 }
 
+// Of two filers with stores of their own, the one asked first does not have the
+// file yet: the handle is good, as the other one finds it.
+func TestHandleOfAFileThatOneFilerDoesNotHaveYet(t *testing.T) {
+	wfs, behind := newInodeIndexMount(t, true, false)
+	ahead := &inodeIndexFiler{hardLinkFiler: &hardLinkFiler{records: map[string]*filer_pb.Entry{}, blobs: map[string]*filer_pb.Entry{}}}
+	ahead.store(&filer_pb.Entry{Name: "f", Attributes: &filer_pb.FuseAttributes{Inode: 42, FileMode: 0o600, Crtime: 1, Mtime: 1, Indexed: true}})
+	behind.failLookup = status.Error(codes.NotFound, "no indexed file below / has inode 42")
+	wfs.option.FilerAddresses = append(wfs.option.FilerAddresses, listenFiler(t, ahead))
+	if path, code := wfs.exportedPath(context.Background(), 42); code != fuse.OK || path != "/f" {
+		t.Fatalf("file that the other filer has: %q, %v", path, code)
+	}
+	if _, code := wfs.exportedPath(context.Background(), 8); code != fuse.Status(syscall.ESTALE) {
+		t.Fatalf("file that no filer has: %v, want ESTALE", code)
+	}
+}
+
 // A handle the mount remembers at a name that went stale, as for a file below a
 // directory renamed elsewhere, is found again through the index, also when
 // another file has the name now and the mount forgot that one there too.
