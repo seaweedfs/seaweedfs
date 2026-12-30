@@ -273,6 +273,33 @@ func TestDeleteChecksTheVersionThatADirectoryKeyHolds(t *testing.T) {
 	}
 }
 
+// Another delete puts a delete marker in the place of the null version between the
+// check and the delete. It is not what the condition was about.
+func TestDeleteKeepsTheDeleteMarkerThatReplacedItsTarget(t *testing.T) {
+	const marker = "/buckets/b/k.versions/v_null"
+	for _, batch := range []bool{false, true} {
+		f, s3a, path := newDeleteTargetServer(t, s3_constants.VersioningSuspended)
+		lookups := 0
+		f.mu.Lock()
+		f.beforeLookup = func(key string) {
+			if key != path {
+				return
+			}
+			if lookups++; lookups == 2 {
+				delete(f.entries, path)
+				f.entries[marker] = &filer_pb.Entry{Name: "v_null", Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+					s3_constants.ExtVersionIdKey: []byte("null"), s3_constants.ExtDeleteMarkerKey: []byte("true")}}
+			}
+		}
+		f.mu.Unlock()
+		require.Equal(t, "PreconditionFailed", deleteOf{key: "k", versionId: "null", size: "5"}.send(t, s3a, batch), "batch %v", batch)
+		require.Greater(t, lookups, 1, "batch %v", batch)
+		f.mu.Lock()
+		require.NotNil(t, f.entries[marker], "batch %v", batch)
+		f.mu.Unlock()
+	}
+}
+
 // Something else is stored under the key between the check and the delete.
 func TestDeleteKeepsWhatReplacedItsTarget(t *testing.T) {
 	date := targetTime.Format(http.TimeFormat)

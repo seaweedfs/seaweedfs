@@ -300,6 +300,9 @@ func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, v
 			glog.V(2).Infof("deleteVersionedObject: object lock check failed for %s/%s version %s: %v", bucket, object, versionId, err)
 			return result, s3err.ErrAccessDenied
 		}
+		if versionId == "null" && condition != nil && versionLookupErr == nil && (nullMarker || versionEntry == nil) {
+			return result, s3err.ErrPreconditionFailed // no null version to meet it, or a delete marker since the check
+		}
 		var deleteErr error
 		if nullMarker {
 			// The marker was read from the key's owner, so it is deleted there.
@@ -314,9 +317,6 @@ func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, v
 			}
 			deleteErr = s3a.deleteVersionFile(r.Context(), bucket, s3_constants.NormalizeObjectKey(object), versionId, false)
 		} else {
-			if versionId == "null" && condition != nil && versionEntry == nil && versionLookupErr == nil {
-				return result, s3err.ErrPreconditionFailed // no null version to meet it
-			}
 			// A null version that was found is deleted on the owner too.
 			var owner pb.ServerAddress
 			if versionId == "null" && versionEntry != nil {
