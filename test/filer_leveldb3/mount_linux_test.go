@@ -113,7 +113,11 @@ func withoutDelegations(t *testing.T) {
 		return
 	}
 	require.NoError(t, os.WriteFile(leases, []byte("0"), 0o644))
-	t.Cleanup(func() { _ = os.WriteFile(leases, was, 0o644) })
+	t.Cleanup(func() {
+		if err := os.WriteFile(leases, was, 0o644); err != nil {
+			t.Errorf("put %s back to %s: %v", leases, bytes.TrimSpace(was), err)
+		}
+	})
 }
 
 // runJobs runs all jobs side by side in dir, each in a new directory.
