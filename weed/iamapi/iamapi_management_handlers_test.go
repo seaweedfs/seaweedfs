@@ -621,6 +621,31 @@ func TestManagedPolicyActionsPreservedAcrossInlineMutations(t *testing.T) {
 	assert.Contains(t, s3cfg.Identities[0].Actions, "Read", "Managed policy Read action should persist after DeleteUserPolicy")
 }
 
+// The Admin action would administer IAM as well, which s3:* does not.
+func TestManagedPolicyMakesNoAdminAction(t *testing.T) {
+	doc := func(resource string) policy_engine.PolicyDocument {
+		return policy_engine.PolicyDocument{Version: "2012-10-17", Statement: []policy_engine.PolicyStatement{{
+			Effect:   policy_engine.PolicyEffectAllow,
+			Action:   policy_engine.NewStringOrStringSlice("s3:*", "s3:GetObject"),
+			Resource: policy_engine.NewStringOrStringSlicePtr(resource),
+		}}}
+	}
+	policies := Policies{
+		Policies:            map[string]policy_engine.PolicyDocument{"all": doc("arn:aws:s3:::*"), "one": doc("arn:aws:s3:::one")},
+		GroupInlinePolicies: map[string]map[string]policy_engine.PolicyDocument{"inline": {"p": doc("arn:aws:s3:::*")}},
+	}
+	s3cfg := &iam_pb.S3ApiConfiguration{Groups: []*iam_pb.Group{
+		{Name: "managed", Members: []string{"bob"}, PolicyNames: []string{"all"}},
+		{Name: "inline", Members: []string{"carol"}},
+	}}
+	iama := newTestIamApiServer(policies)
+	for user, attached := range map[string][]string{"alice": {"all", "one"}, "bob": {"one"}, "carol": {"one"}} {
+		actions, err := computeAllActionsForUser(iama, user, &policies, &iam_pb.Identity{Name: user, PolicyNames: attached}, s3cfg)
+		assert.NoError(t, err)
+		assert.ElementsMatch(t, []string{"Read", "Admin:one", "Read:one"}, actions, user)
+	}
+}
+
 func TestDetachUserPolicy(t *testing.T) {
 	policyDoc := policy_engine.PolicyDocument{
 		Version: "2012-10-17",
