@@ -2703,6 +2703,10 @@ static int seaweedvfs_release_file(struct inode *inode, struct file *file)
 	if (err == -ETIMEDOUT) /* no reply, which would have done this */
 		swvfs_note_lost(inode->i_ino, si);
 	if (!--si->writers) {
+		/* Kept for the other writers, which can be those of a copied
+		 * bucket's file: it may go without another word to this inode. */
+		if (err && si->unsaved && !si->told)
+			mapping_set_error(inode->i_mapping, -EIO);
 		hash_del(&si->writers_node);
 		si->unsaved = false;
 		si->told = false;

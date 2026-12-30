@@ -288,6 +288,7 @@ for transport in "" "--io-uring"; do
     b="$M/buckets/${t}orig"
     mkdir -p "$b"
     printf 'old' >"$b/f"
+    printf 'old' >"$b/g"
     weed_shell "fs.meta.save -o $W/${t}meta /buckets/${t}orig"
     python3 -c 'import sys
 data = open(sys.argv[1], "rb").read()
@@ -321,6 +322,25 @@ open(sys.argv[1], "wb").write(data.replace(b"orig", b"copy"))' "$W/${t}meta"
     does EIO fsync "$b/f"
     file close "$b/f"
     file close "$M2/buckets/${t}copy/f"
+    # What a release could not save is kept while the copy is open, and then goes:
+    # who opens the file next is told.
+    does ok open "buckets/${t}orig/g"
+    does ok write "buckets/${t}orig/g" 5
+    does ok map "buckets/${t}orig/g"
+    ln "$b/g" "$b/h"
+    does ok open-to-read "buckets/${t}orig/h"
+    does ok open "$M2/buckets/${t}copy/g"
+    check "g has one number in both" "$(stat -c %i "$b/h")" "$(stat -c %i "$M2/buckets/${t}copy/g")"
+    does ok close "buckets/${t}orig/g"
+    does ok truncate-path "buckets/${t}orig/g" 1
+    elsewhere DELETE "buckets/${t}orig/g"
+    does ok unmap "buckets/${t}orig/g"
+    does ok close "$M2/buckets/${t}copy/g"
+    does ok close "buckets/${t}orig/h"
+    does ok open "buckets/${t}orig/h"
+    does EIO fsync "buckets/${t}orig/h"
+    does ok fsync "buckets/${t}orig/h"
+    does ok close "buckets/${t}orig/h"
 
     # A file that is open and saved shows what another client then writes. The
     # changes are told in their order.
