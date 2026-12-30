@@ -147,6 +147,19 @@ func (g *lastingErrorGate) isLasting(err error) bool {
 	return time.Since(g.since) >= sourceRecoveryGrace
 }
 
+// ErrGaveUp marks an entry that no later attempt is expected to copy. Only a
+// sink whose caller disabled the retries returns it.
+var ErrGaveUp = errors.New("gave up")
+
+// gaveUp marks the error that ended the retries, unless it is a missing source
+// chunk: that can be an outage of the source.
+func (fs *FilerSink) gaveUp(err error) error {
+	if err == nil || !fs.disableErrorRetry || isSourceChunkMissing(err) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrGaveUp, err)
+}
+
 // topLevelId anchors nested chunks to the entry-level chunk that contains them:
 // supersession is judged by whether the live entry still lists that chunk, since
 // a manifest's id is the identity of its contents.
@@ -279,7 +292,7 @@ func (fs *FilerSink) replicateOneManifestChunk(ctx context.Context, sourceChunk 
 		return nil
 	}, fs.manifestResolveRetryGate(path, replayed, topLevelId, missingGate))
 	if err != nil {
-		return nil, fmt.Errorf("resolve manifest %s: %w", sourceChunk.GetFileIdString(), missingGate.wrap(err))
+		return nil, fmt.Errorf("resolve manifest %s: %w", sourceChunk.GetFileIdString(), fs.gaveUp(missingGate.wrap(err)))
 	}
 	fs.sourceServed(sourceChunk.GetFileIdString())
 
@@ -458,7 +471,7 @@ func (fs *FilerSink) uploadManifestChunk(path string, replayed *filer_pb.Entry, 
 		return true
 	})
 	if err != nil {
-		return nil, err
+		return nil, fs.gaveUp(err)
 	}
 
 	return stored, nil
@@ -647,7 +660,7 @@ func (fs *FilerSink) fetchAndWrite(sourceChunk *filer_pb.FileChunk, path string,
 		return true
 	})
 	if err != nil {
-		return nil, missingGate.wrap(err)
+		return nil, fs.gaveUp(missingGate.wrap(err))
 	}
 
 	return stored, nil

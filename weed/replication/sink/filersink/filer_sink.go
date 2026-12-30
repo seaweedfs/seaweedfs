@@ -623,6 +623,9 @@ func (fs *FilerSink) writeEntry(client filer_pb.SeaweedFilerClient, key string, 
 	glog.V(3).Infof("create: %s", key)
 	if err := filer_pb.CreateEntry(context.Background(), client, request); err != nil {
 		glog.V(0).Infof("create entry %s: %v", key, err)
+		if errors.Is(err, filer_pb.ErrEntryNameTooLong) {
+			err = fs.gaveUp(err)
+		}
 		return fmt.Errorf("create entry %s: %w", key, err)
 	}
 

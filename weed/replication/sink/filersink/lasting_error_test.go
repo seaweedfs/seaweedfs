@@ -113,12 +113,24 @@ func TestFetchAndWriteReturnsLastingErrors(t *testing.T) {
 					return
 				}
 				require.Error(t, err)
+				require.ErrorIs(t, err, ErrGaveUp)
 				require.NotErrorIs(t, err, errSourceChunkMissing)
 			case <-time.After(20 * time.Second):
 				t.Fatal("the chunk is still retried")
 			}
 		})
 	}
+}
+
+func TestGaveUpMarksOnlyWhatIsNotRetried(t *testing.T) {
+	refused, missing := errors.New("refused"), fmt.Errorf("read: %w", util_http.ErrNotFound)
+	skipping, replaying := &FilerSink{disableErrorRetry: true}, &FilerSink{}
+
+	require.NoError(t, skipping.gaveUp(nil))
+	require.ErrorIs(t, skipping.gaveUp(refused), ErrGaveUp)
+	require.ErrorIs(t, skipping.gaveUp(refused), refused)
+	require.NotErrorIs(t, skipping.gaveUp(missing), ErrGaveUp, "the source can come back")
+	require.NotErrorIs(t, replaying.gaveUp(refused), ErrGaveUp)
 }
 
 func TestLastingErrorGateWaitsOutNetworkErrors(t *testing.T) {
