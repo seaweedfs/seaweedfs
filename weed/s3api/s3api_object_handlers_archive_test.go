@@ -56,7 +56,7 @@ func storeArchiveTestObject(f *ambiguousPutFiler, key string, body []byte) {
 }
 
 func readArchiveKey(s3a *S3ApiServer, method, key string, header map[string]string) *httptest.ResponseRecorder {
-	r := httptest.NewRequest(method, "/b/"+key, nil)
+	r := httptest.NewRequest(method, "/b/"+key+"?extract=zip", nil)
 	for name, value := range header {
 		r.Header.Set(name, value)
 	}
@@ -146,10 +146,47 @@ func TestGetArchiveMember(t *testing.T) {
 	if got := readArchiveKey(s3a, http.MethodGet, "d/a.zip/img/a.png", nil); got.Code != http.StatusNotImplemented {
 		t.Errorf("an encrypted archive: %d, want 501", got.Code)
 	}
+}
 
-	s3a.archives = nil
-	if got := readArchiveKey(s3a, http.MethodGet, "d/a.zip/img/a.png", nil); got.Code != http.StatusNotFound {
-		t.Errorf("without the option: %d, want 404", got.Code)
+// Without extract=zip a key below an archive is missing, as on AWS.
+func TestArchiveIsReadOnlyIfAsked(t *testing.T) {
+	s3a, f := newArchiveTestServer(t, map[string][]byte{"a.zip": makeZipArchive(t, map[string]string{"x": "1"})})
+	f.mu.Lock()
+	f.entries["/buckets/b"] = &filer_pb.Entry{Name: "b", IsDirectory: true}
+	f.mu.Unlock()
+	for _, tc := range []struct {
+		query, header string
+		status, keys  int
+	}{
+		{"", "", http.StatusNotFound, 0},
+		{"extract=tar", "", http.StatusNotFound, 0},
+		{"extract=zip", "", http.StatusOK, 1},
+		{"", "zip", http.StatusOK, 1},
+	} {
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			r := httptest.NewRequest(method, "/b/a.zip/x?"+tc.query, nil)
+			r.Header.Set(s3_constants.SeaweedFSExtract, tc.header)
+			r = mux.SetURLVars(r, map[string]string{"bucket": "b", "object": "a.zip/x"})
+			w := httptest.NewRecorder()
+			if method == http.MethodHead {
+				s3a.HeadObjectHandler(w, r)
+			} else {
+				s3a.GetObjectHandler(w, r)
+			}
+			if w.Code != tc.status {
+				t.Errorf("%s ?%s, header %q: %d, want %d", method, tc.query, tc.header, w.Code, tc.status)
+			}
+		}
+		for version, handler := range map[string]http.HandlerFunc{"1": s3a.ListObjectsV1Handler, "2": s3a.ListObjectsV2Handler} {
+			r := httptest.NewRequest(http.MethodGet, "/b?list-type="+version+"&prefix=a.zip/&"+tc.query, nil)
+			r.Header.Set(s3_constants.SeaweedFSExtract, tc.header)
+			r = mux.SetURLVars(r, map[string]string{"bucket": "b"})
+			w := httptest.NewRecorder()
+			handler(w, r)
+			if got := strings.Count(w.Body.String(), "<Key>"); w.Code != http.StatusOK || got != tc.keys {
+				t.Errorf("listing V%s ?%s, header %q: %d with %d keys, want %d", version, tc.query, tc.header, w.Code, got, tc.keys)
+			}
+		}
 	}
 }
 
@@ -166,7 +203,7 @@ func TestArchiveMemberNeedsReadOfArchive(t *testing.T) {
 		{"members only", &Identity{Name: "m", Actions: []Action{"Read:b/a.zip/*"}}, http.StatusNotFound},
 		{"archive too", &Identity{Name: "a", Actions: []Action{"Read:b/a.zip*"}}, http.StatusOK},
 	} {
-		r := httptest.NewRequest(http.MethodGet, "/b/a.zip/x", nil)
+		r := httptest.NewRequest(http.MethodGet, "/b/a.zip/x?extract=zip", nil)
 		r.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential=k")
 		r = mux.SetURLVars(r, map[string]string{"bucket": "b", "object": "a.zip/x"})
 		r = r.WithContext(s3_constants.SetIdentityInContext(r.Context(), tc.identity))
@@ -195,7 +232,7 @@ func TestAnonymousReadOfArchiveMemberNeedsBothKeys(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, method := range []string{http.MethodGet, http.MethodHead} {
-			r := mux.SetURLVars(httptest.NewRequest(method, "/b/"+tc.key, nil), map[string]string{"bucket": "b", "object": tc.key})
+			r := mux.SetURLVars(httptest.NewRequest(method, "/b/"+tc.key+"?extract=zip", nil), map[string]string{"bucket": "b", "object": tc.key})
 			w := httptest.NewRecorder()
 			handler := s3a.GetObjectHandler
 			if method == http.MethodHead {
@@ -218,7 +255,7 @@ func TestListInsideArchive(t *testing.T) {
 	filerImpl.mu.Unlock()
 	list := func(query string) (keys []string, result ListBucketResultV2) {
 		t.Helper()
-		r := httptest.NewRequest(http.MethodGet, "/b?list-type=2&"+query, nil)
+		r := httptest.NewRequest(http.MethodGet, "/b?list-type=2&extract=zip&"+query, nil)
 		r = mux.SetURLVars(r, map[string]string{"bucket": "b"})
 		w := httptest.NewRecorder()
 		s3a.ListObjectsV2Handler(w, r)
@@ -368,7 +405,7 @@ func (unlistableArchiveFiler) ListEntries(*filer_pb.ListEntriesRequest, filer_pb
 func TestListInsideArchiveReportsFailedLookup(t *testing.T) {
 	s3a, f := newArchiveTestServer(t, map[string][]byte{"a.zip": makeZipArchive(t, map[string]string{"x": "1"})})
 	s3a.filerClient = newPutTestServer(t, startFakeFiler(t, unlistableArchiveFiler{f})).filerClient
-	r := httptest.NewRequest(http.MethodGet, "/b", nil)
+	r := httptest.NewRequest(http.MethodGet, "/b?extract=zip", nil)
 	got, err := s3a.listInsideArchive(r, listObjectsRequest{bucket: "b", prefix: "a.zip/", maxKeys: 10}, ListBucketResult{})
 	if err == nil {
 		t.Fatalf("no error, %d keys", len(got.Contents))
@@ -391,7 +428,7 @@ func TestListInsideArchiveReportsFailedScan(t *testing.T) {
 	if found, err := s3a.probeChildren(t.Context(), "b", "a.zip"); err != nil || !found {
 		t.Fatalf("probe = %v, %v", found, err)
 	}
-	r := httptest.NewRequest(http.MethodGet, "/b", nil)
+	r := httptest.NewRequest(http.MethodGet, "/b?extract=zip", nil)
 	got, err := s3a.listInsideArchive(r, listObjectsRequest{bucket: "b", prefix: "a.zip/", maxKeys: 10}, ListBucketResult{})
 	if err == nil {
 		t.Fatalf("no error, %d keys", len(got.Contents))
@@ -437,7 +474,7 @@ func TestArchiveMemberTagConditions(t *testing.T) {
 		for tag, want := range tc.status {
 			tagArchive(f, tag)
 			w := httptest.NewRecorder()
-			s3a.iam.Auth(s3a.GetObjectHandler, s3_constants.ACTION_READ)(w, identityTagRequest(t, http.MethodGet, "a.zip/x"))
+			s3a.iam.Auth(s3a.GetObjectHandler, s3_constants.ACTION_READ)(w, identityTagRequest(t, http.MethodGet, "a.zip/x?extract=zip"))
 			if w.Code != want || (want == 200) != (w.Body.String() == "1") {
 				t.Errorf("%s, %s: %d %q, want %d", tc.name, tag, w.Code, w.Body, want)
 			}
@@ -458,7 +495,7 @@ func TestArchiveMemberBucketPolicyDenyOnArchiveTag(t *testing.T) {
 	for tag, want := range map[string]int{"public": 200, "private": 404} {
 		tagArchive(f, tag)
 		w := httptest.NewRecorder()
-		s3a.iam.Auth(s3a.GetObjectHandler, s3_constants.ACTION_READ)(w, identityTagRequest(t, http.MethodGet, "a.zip/x"))
+		s3a.iam.Auth(s3a.GetObjectHandler, s3_constants.ACTION_READ)(w, identityTagRequest(t, http.MethodGet, "a.zip/x?extract=zip"))
 		if w.Code != want {
 			t.Errorf("%s: %d %q, want %d", tag, w.Code, w.Body, want)
 		}
@@ -470,7 +507,7 @@ func TestArchiveMemberBucketPolicyDenyOnArchiveTag(t *testing.T) {
 func TestArchiveAuthorizedOnServedEntry(t *testing.T) {
 	s3a, f := signedArchiveServer(t, `{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::`+identityTagBucket+`/*",
 		"Condition":{"StringEquals":{"s3:ExistingObjectTag/status":"public"}}}`)
-	r := identityTagRequest(t, http.MethodGet, "a.zip/x")
+	r := identityTagRequest(t, http.MethodGet, "a.zip/x?extract=zip")
 	r = r.WithContext(s3_constants.SetIdentityInContext(r.Context(), s3a.iam.lookupByIdentityName("reader")))
 	for served, want := range map[string]bool{"private": false, "public": true} {
 		tagArchive(f, served)
@@ -490,7 +527,7 @@ func TestArchiveTagsAreOnlyForReads(t *testing.T) {
 	s3a, f := signedArchiveServer(t, `{"Effect":"Allow","Action":"s3:*","Resource":"*"}`)
 	tagArchive(f, "public")
 	for method, want := range map[string]int{http.MethodGet: 1, http.MethodHead: 1, http.MethodPut: 0, http.MethodDelete: 0} {
-		extended, known := s3a.objectEntryForPolicy(identityTagRequest(t, method, "a.zip/x"), identityTagBucket, "a.zip/x")
+		extended, known := s3a.objectEntryForPolicy(identityTagRequest(t, method, "a.zip/x?extract=zip"), identityTagBucket, "a.zip/x")
 		if _, tagged := extended[s3_constants.AmzObjectTaggingPrefix+"status"]; !known || tagged != (want == 1) {
 			t.Errorf("%s: %v, %v", method, extended, known)
 		}
@@ -528,7 +565,7 @@ func TestDirectoryMarkerComesBeforeArchive(t *testing.T) {
 		Extended: map[string][]byte{tag: []byte("marker")},
 	}
 	f.mu.Unlock()
-	r := httptest.NewRequest(http.MethodGet, "/b/a.zip/dir/", nil)
+	r := httptest.NewRequest(http.MethodGet, "/b/a.zip/dir/?extract=zip", nil)
 	if extended, known := s3a.objectEntryForPolicy(r, "b", "a.zip/dir/"); !known || string(extended[tag]) != "marker" {
 		t.Errorf("policy decided on the tags of the %s", extended[tag])
 	}
@@ -556,7 +593,7 @@ func TestUnsupportedArchiveMember(t *testing.T) {
 func TestListInsideArchiveWithMetadata(t *testing.T) {
 	s3a, f := signedArchiveServer(t, `{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::`+identityTagBucket+`/*",
 		"Condition":{"StringEquals":{"s3:ExistingObjectTag/status":"public"}}}`)
-	r := httptest.NewRequest(http.MethodGet, "/"+identityTagBucket, nil)
+	r := httptest.NewRequest(http.MethodGet, "/"+identityTagBucket+"?extract=zip", nil)
 	r.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential=k")
 	r = r.WithContext(s3_constants.SetIdentityInContext(r.Context(), s3a.iam.lookupByIdentityName("reader")))
 	tagArchive(f, "public")
@@ -582,7 +619,7 @@ func TestListInsideArchiveBelowDeletedObject(t *testing.T) {
 	f.mu.Unlock()
 	keys := func() (keys []string) {
 		t.Helper()
-		listing, err := s3a.listInsideArchive(httptest.NewRequest(http.MethodGet, "/b", nil), listObjectsRequest{bucket: "b", prefix: "a.zip/", maxKeys: 10}, ListBucketResult{})
+		listing, err := s3a.listInsideArchive(httptest.NewRequest(http.MethodGet, "/b?extract=zip", nil), listObjectsRequest{bucket: "b", prefix: "a.zip/", maxKeys: 10}, ListBucketResult{})
 		if err != nil {
 			t.Fatal(err)
 		}

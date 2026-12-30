@@ -87,9 +87,6 @@ type S3ApiServerOption struct {
 	// AllowBackslashInKey keeps '\' a literal object-key character instead of
 	// normalizing it to '/', matching AWS S3 where the two are distinct keys.
 	AllowBackslashInKey bool
-	// ReadInsideArchives serves GET, HEAD and listing of keys below a stored
-	// zip from inside the archive, unless an object has the key.
-	ReadInsideArchives bool
 	// LancePort is advertised to the master so admin can point workers at the
 	// Lance Namespace; 0 when this gateway serves none.
 	LancePort uint32
@@ -170,8 +167,7 @@ type S3ApiServer struct {
 	// teardown waits on context.Background() fetches. The chunkCache field
 	// is nil in this commit; a follow-up wires in an in-memory chunk cache.
 	readerCache *filer.ReaderCache
-	// archives has the indexes of the archives read into; nil unless
-	// ReadInsideArchives is set.
+	// archives has the indexes of the archives read into.
 	archives *archiveCache
 
 	// ownerIndexReady caches the presence of the owner index backfill marker.
@@ -409,9 +405,7 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 		inFlightDataLimitCond: sync.NewCond(new(sync.Mutex)),
 		cipher:                option.Cipher,
 		readerCache:           readerCache,
-	}
-	if option.ReadInsideArchives {
-		s3ApiServer.archives = newArchiveCache(archiveCacheBytes)
+		archives:              newArchiveCache(archiveCacheBytes),
 	}
 
 	if len(option.Filers) > 0 {

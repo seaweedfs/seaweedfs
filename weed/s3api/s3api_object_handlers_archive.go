@@ -256,7 +256,7 @@ func (s3a *S3ApiServer) authorizeArchiveRead(r *http.Request, bucket, archive, v
 func (s3a *S3ApiServer) objectEntryForPolicy(r *http.Request, bucket, object string) (map[string][]byte, bool) {
 	versionId := r.URL.Query().Get("versionId")
 	entry, err := s3a.resolveObjectEntry(bucket, object, versionId)
-	if s3a.archives != nil && (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+	if namesZipExtract(r) && (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
 		(err == nil && isBareDirectory(entry) || err != nil && isObjectEntryMiss(err)) {
 		if archiveKey, name, found := splitArchiveKey(object); found && !strings.HasSuffix(name, "/") && name != "" {
 			entry, err = s3a.resolveObjectEntry(bucket, archiveKey, versionId)
@@ -286,10 +286,11 @@ func archiveMemberEntry(archive *filer_pb.Entry, archiveETag string, member *fil
 }
 
 // serveArchiveMember answers GET and HEAD of a key below a stored archive from
-// inside the archive. It returns false, with nothing written, if an object is
-// stored under the key or no readable archive has such a member.
+// inside the archive. It returns false, with nothing written, if the request
+// does not ask for that, an object is stored under the key, or no readable
+// archive has such a member.
 func (s3a *S3ApiServer) serveArchiveMember(w http.ResponseWriter, r *http.Request, bucket, object string) bool {
-	if s3a.archives == nil {
+	if !namesZipExtract(r) {
 		return false
 	}
 	archiveKey, name, found := splitArchiveKey(object)
@@ -428,10 +429,11 @@ func logArchiveError(r *http.Request, bucket, object string, err error) {
 	glog.Errorf("%s %s/%s: %v", r.Method, bucket, object, err)
 }
 
-// listInsideArchive lists the members of an archive if the prefix leads into one
-// and no object is stored below it. Otherwise it returns the listing it is given.
+// listInsideArchive lists the members of an archive if the request asks for
+// that, the prefix leads into one and no object is stored below it. Otherwise it
+// returns the listing it is given.
 func (s3a *S3ApiServer) listInsideArchive(r *http.Request, req listObjectsRequest, stored ListBucketResult) (ListBucketResult, error) {
-	if s3a.archives == nil || req.maxKeys == 0 || len(stored.Contents) > 0 || len(stored.CommonPrefixes) > 0 {
+	if !namesZipExtract(r) || req.maxKeys == 0 || len(stored.Contents) > 0 || len(stored.CommonPrefixes) > 0 {
 		return stored, nil
 	}
 	archiveKey, _, found := splitArchiveKey(req.prefix)
