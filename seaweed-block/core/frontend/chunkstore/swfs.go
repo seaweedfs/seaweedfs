@@ -7,6 +7,8 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	"io"
 	"net/http"
+	"net/http/httptrace"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -51,7 +53,8 @@ type SWFS struct {
 	http *http.Client
 
 	mu       sync.Mutex
-	vidCache map[string][]string // volume id -> volume server urls
+	vidCache map[string][]string  // volume id -> volume server urls
+	late     map[string]time.Time // volume server url -> when a read last waited blobAnswerWait for it
 
 	probeCleanupCancel context.CancelFunc
 	probeCleanupDone   <-chan struct{}
@@ -112,6 +115,7 @@ func DialSWFS(cfg SWFSConfig) (*SWFS, error) {
 		tls:      tls,
 		http:     newBlobHTTPClient(cfg.HTTPTimeout),
 		vidCache: map[string][]string{},
+		late:     map[string]time.Time{},
 	}, nil
 }
 
@@ -373,22 +377,68 @@ func (c *SWFS) Get(ctx context.Context, fid string) ([]byte, error) {
 	})
 }
 
-// getFromAll tries each location in turn. On failure lastErr is the last
-// location's error and allNotFound whether every location answered 404.
+// blobAnswerWait is how long a read waits for a location to start its answer
+// before it asks the next one too. A location that hangs (a stalled disk, a
+// one-way network fault) can stay registered with the master, and would
+// otherwise use up the caller's whole time. It is short enough for a guest
+// read to get the second location's answer within its own budget.
+const blobAnswerWait = 2 * time.Second
+
+// getFromAll asks the locations in turn, the next one when one has failed or
+// has not started to answer within blobAnswerWait. A location that is late
+// stays asked, and the first needle to arrive is the answer. On failure lastErr
+// is the last answer's error and allNotFound whether every location answered 404.
 func (c *SWFS) getFromAll(ctx context.Context, urls []string, fid string) (b []byte, allNotFound bool, lastErr error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel() // ends what is still asked
+	type reply struct {
+		b   []byte
+		err error
+	}
+	replies, late := make(chan reply, len(urls)), make(chan struct{}, len(urls))
+	ask := func(host string) {
+		wait := time.AfterFunc(blobAnswerWait, func() {
+			c.mu.Lock()
+			c.late[host] = time.Now()
+			c.mu.Unlock()
+			late <- struct{}{}
+		})
+		defer wait.Stop()
+		started := &httptrace.ClientTrace{GotFirstResponseByte: func() { wait.Stop() }}
+		b, err := c.getFrom(httptrace.WithClientTrace(ctx, started), host, fid)
+		replies <- reply{b, err}
+	}
+	urls = c.lateLast(urls)
 	allNotFound = true
-	for _, host := range urls {
-		b, err := c.getFrom(ctx, host, fid)
-		if err == nil {
-			return b, false, nil
+	for asked, replied := 0, 0; replied < len(urls); {
+		if asked < len(urls) {
+			go ask(urls[asked])
+			asked++
 		}
-		lastErr = err
-		var se *blobStatusError
-		if !errors.As(err, &se) || se.code != http.StatusNotFound {
-			allNotFound = false
+		select {
+		case <-late:
+		case r := <-replies:
+			if r.err == nil {
+				return r.b, false, nil
+			}
+			replied++
+			lastErr = r.err
+			var se *blobStatusError
+			if !errors.As(r.err, &se) || se.code != http.StatusNotFound {
+				allNotFound = false
+			}
 		}
 	}
 	return nil, allNotFound && lastErr != nil, lastErr
+}
+
+// lateLast is urls in the order to ask them: those that were never late as
+// they come, then the others, the one that was late the longest ago first. A
+// location that hangs so costs one wait, not one for every read.
+func (c *SWFS) lateLast(urls []string) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.SortedStableFunc(slices.Values(urls), func(a, b string) int { return c.late[a].Compare(c.late[b]) })
 }
 
 // blobStatusError is a volume server's non-200 answer to a needle GET.
