@@ -208,7 +208,7 @@ static LIST_HEAD(swvfs_mounts);
 static DECLARE_RWSEM(swvfs_sb_sem);
 
 /* Per-inode state beyond the generic struct inode. cache_gen counts invalidations
- * pushed for this inode; a slow getattr upcall snapshots it before the call and
+ * pushed for this inode, and its writes and setattrs; a slow getattr upcall snapshots it before the call and
  * re-checks after, dropping a reply that raced an invalidation instead of
  * re-stamping stale attrs as fresh (see seaweedvfs_getattr). */
 struct swvfs_inode {
@@ -422,6 +422,23 @@ efault:
 	return -EFAULT;
 }
 
+/* Replies to requests from before now are not to be applied to the inode. */
+static void swvfs_outdate_replies(struct inode *inode)
+{
+	spin_lock(&inode->i_lock);
+	atomic_inc(&SWVFS_I(inode)->cache_gen);
+	spin_unlock(&inode->i_lock);
+}
+
+static void swvfs_drop_cached(struct inode *inode)
+{
+	swvfs_outdate_replies(inode);
+	inode->i_private = NULL; /* next getattr re-fetches */
+	/* another client may have set capabilities, which a write has to remove */
+	inode_set_flags(inode, 0, S_NOSEC);
+	invalidate_inode_pages2_range(inode->i_mapping, 0, -1);
+}
+
 /* Daemon-pushed cache invalidation (a write whose tag is 0, which is never a
  * request tag): the inode named by hdr.attr.ino changed on another client.
  *
@@ -462,9 +479,7 @@ static void swvfs_invalidate(u64 ino)
 		if (!inode)
 			continue;
 		atomic64_inc(&swvfs_stat_inval_inode);
-		atomic_inc(&SWVFS_I(inode)->cache_gen);
-		inode->i_private = NULL; /* next getattr re-fetches */
-		invalidate_inode_pages2_range(inode->i_mapping, 0, -1);
+		swvfs_drop_cached(inode);
 		iput(inode);
 	}
 	up_read(&swvfs_sb_sem);
@@ -488,9 +503,7 @@ static void swvfs_flush_sb(struct super_block *sb)
 		spin_unlock(&sb->s_inode_list_lock);
 		iput(toput);	/* release the previous iteration's anchor */
 		toput = pinned;	/* keep this one pinned to anchor the cursor */
-		atomic_inc(&SWVFS_I(pinned)->cache_gen);
-		pinned->i_private = NULL;
-		invalidate_inode_pages2_range(pinned->i_mapping, 0, -1);
+		swvfs_drop_cached(pinned);
 		cond_resched();
 		spin_lock(&sb->s_inode_list_lock);
 	}
@@ -1114,11 +1127,12 @@ static void swvfs_apply_attr(struct inode *inode, const struct swvfs_attr *a)
 	SWVFS_INODE_SET_MTIME(inode, a->mtime_sec, a->mtime_nsec);
 	inode_set_ctime(inode, a->ctime_sec, a->ctime_nsec);
 	SWVFS_INODE_SET_ATIME(inode, a->atime_sec, a->atime_nsec);
-	/* A regular file with no set-id bits has nothing for the write path to
-	 * strip, so mark it S_NOSEC: file_remove_privs() then short-circuits
-	 * instead of issuing a GETXATTR (security.capability) upcall on every
-	 * write. Cleared again if the mode later gains a set-id bit. */
-	if (S_ISREG(inode->i_mode) && !(inode->i_mode & (S_ISUID | S_ISGID)))
+	/* A regular file with no set-id bits and no capabilities has nothing for
+	 * the write path to strip. Marked S_NOSEC, file_remove_privs() does not
+	 * ask the daemon for security.capability. Without the mark it asks at the
+	 * first write after this, and sets it if there are none. */
+	if (S_ISREG(inode->i_mode) && (a->mode & SWVFS_MODE_NO_CAPS) &&
+	    !(inode->i_mode & (S_ISUID | S_ISGID)))
 		inode_set_flags(inode, S_NOSEC, S_NOSEC);
 	else
 		inode_set_flags(inode, 0, S_NOSEC);
@@ -1718,76 +1732,93 @@ static struct dentry *seaweedvfs_lookup(struct inode *dir,
 	return res;
 }
 
+/* Fetch the attributes of `dentry` unless that was done within the TTL (e.g. by the
+ * lookup/readdir that just populated this inode). -ENOENT and -ESTALE mean that it
+ * is gone or names another object now, -EAGAIN that it changed meanwhile. */
+static int swvfs_refresh_attr(struct dentry *dentry)
+{
+	struct inode *inode = d_inode(dentry);
+	unsigned long last = (unsigned long)inode->i_private;
+	struct swvfs_request *r;
+	int gen, err;
+
+	if (inode->i_ino == SEAWEEDVFS_ROOT_INO ||
+	    (last &&
+	     time_before(jiffies, last + msecs_to_jiffies(SWVFS_ATTR_TTL_MS))))
+		return 0;
+	r = swvfs_req_from_dentry(SWVFS_OP_GETATTR, dentry);
+	if (IS_ERR(r))
+		return PTR_ERR(r);
+	gen = atomic_read(&SWVFS_I(inode)->cache_gen);
+
+	/* The identity this stat targets, AND its type. The daemon
+	 * must know the type the handle expected — not infer it from
+	 * whatever now sits at the path — or a file crafted with
+	 * inode == the old directory generation could satisfy a
+	 * directory handle. So mode carries it: 1 = file (identity is
+	 * i_ino), 2 = directory (identity is the generation, since a
+	 * directory's path-hash i_ino moves on rename). The daemon
+	 * rejects a type change, then compares identity, returning
+	 * -ESTALE on a mismatch. mode 0 = an older kernel that sent no
+	 * type (the daemon then infers, as before). Mirrors
+	 * READ/WRITE/SETATTR (files) and fh_to_dentry (directories). */
+	if (S_ISDIR(inode->i_mode)) {
+		r->req.mode = SWVFS_GETATTR_DIR;
+		r->req.expected_ino = inode->i_generation;
+	} else {
+		r->req.mode = SWVFS_GETATTR_FILE;
+		r->req.expected_ino = inode->i_ino;
+	}
+	err = swvfs_send(r);
+
+	/* Drop the reply if an invalidation raced this
+	 * upcall: it may predate the change, and applying
+	 * it would re-stamp stale attrs as fresh. Leaving
+	 * i_private clear makes the next getattr re-fetch. */
+	spin_lock(&inode->i_lock);
+	if (err == 0 && atomic_read(&SWVFS_I(inode)->cache_gen) != gen)
+		err = -EAGAIN;
+	else if (err == 0 && r->reply.attr.ino)
+		swvfs_apply_attr(inode, &r->reply.attr);
+	spin_unlock(&inode->i_lock);
+	swvfs_free_req(r);
+	return err;
+}
+
+/* The size that an append goes after has to be the current one: a cached size
+ * would put it over what another client appended. */
+static int swvfs_refresh_for_append(struct dentry *dentry)
+{
+	int tries = 30, err;
+
+	do {
+		err = swvfs_refresh_attr(dentry);
+	} while (err == -EAGAIN && --tries);
+	return err;
+}
+
 static int seaweedvfs_getattr(SWVFS_IDMAP idmap, const struct path *path,
 			      struct kstat *stat, u32 request_mask,
 			      unsigned int flags)
 {
-	struct inode *inode = d_inode(path->dentry);
-	unsigned long last = (unsigned long)inode->i_private;
-	bool fresh = last &&
-		     time_before(jiffies, last + msecs_to_jiffies(SWVFS_ATTR_TTL_MS));
+	int err = swvfs_refresh_attr(path->dentry);
 
-	/* Skip the upcall if attrs were refreshed within the TTL (e.g. by the
-	 * lookup/readdir that just populated this inode). */
-	if (inode->i_ino != SEAWEEDVFS_ROOT_INO && !fresh) {
-		struct swvfs_request *r =
-			swvfs_req_from_dentry(SWVFS_OP_GETATTR, path->dentry);
-
-		if (!IS_ERR(r)) {
-			int gen = atomic_read(&SWVFS_I(inode)->cache_gen);
-			int err;
-
-			/* The identity this stat targets, AND its type. The daemon
-			 * must know the type the handle expected — not infer it from
-			 * whatever now sits at the path — or a file crafted with
-			 * inode == the old directory generation could satisfy a
-			 * directory handle. So mode carries it: 1 = file (identity is
-			 * i_ino), 2 = directory (identity is the generation, since a
-			 * directory's path-hash i_ino moves on rename). The daemon
-			 * rejects a type change, then compares identity, returning
-			 * -ESTALE on a mismatch. mode 0 = an older kernel that sent no
-			 * type (the daemon then infers, as before). Mirrors
-			 * READ/WRITE/SETATTR (files) and fh_to_dentry (directories). */
-			if (S_ISDIR(inode->i_mode)) {
-				r->req.mode = SWVFS_GETATTR_DIR;
-				r->req.expected_ino = inode->i_generation;
-			} else {
-				r->req.mode = SWVFS_GETATTR_FILE;
-				r->req.expected_ino = inode->i_ino;
-			}
-			err = swvfs_send(r);
-
-			if (err == 0 && r->reply.attr.ino) {
-				/* Drop the reply if an invalidation raced this
-				 * upcall: it may predate the change, and applying
-				 * it would re-stamp stale attrs as fresh. Leaving
-				 * i_private clear makes the next getattr re-fetch. */
-				if (atomic_read(&SWVFS_I(inode)->cache_gen) == gen)
-					swvfs_apply_attr(inode, &r->reply.attr);
-			} else if (err == -ENOENT || err == -ESTALE) {
-				/* Removed on another client (ENOENT), or the path
-				 * now names a different object (ESTALE, from the
-				 * expected_ino check): stop serving the cached
-				 * inode. Drop the dentry so it re-resolves, and
-				 * report the error instead of stale attrs. */
-				swvfs_free_req(r);
-				d_drop(path->dentry);
-				return err;
-			}
-			/* Any OTHER upcall failure — a transient RPC timeout
-			 * (-ETIMEDOUT), a brief daemon reconnect (-ENOTCONN),
-			 * -EINTR, or an -EIO from a failed identity re-lookup —
-			 * degrades to the cached attrs below rather than failing
-			 * the stat(): the same bounded-staleness the coherence
-			 * window already accepts (a recreated object is caught by
-			 * ESTALE above or by the invalidation push), and it keeps
-			 * `ls -l` from erroring mid-directory on a momentary hiccup.
-			 * Only a DEFINITE identity/existence error (handled above)
-			 * refuses to serve the cache. */
-			swvfs_free_req(r);
-		}
+	if (err == -ENOENT || err == -ESTALE) {
+		/* Stop serving the cached inode: re-resolve the name. */
+		d_drop(path->dentry);
+		return err;
 	}
-	SWVFS_FILLATTR(idmap, request_mask, inode, stat);
+	/* Any OTHER upcall failure — a transient RPC timeout
+	 * (-ETIMEDOUT), a brief daemon reconnect (-ENOTCONN),
+	 * -EINTR, or an -EIO from a failed identity re-lookup —
+	 * degrades to the cached attrs rather than failing
+	 * the stat(): the same bounded-staleness the coherence
+	 * window already accepts (a recreated object is caught by
+	 * ESTALE or by the invalidation push), and it keeps
+	 * `ls -l` from erroring mid-directory on a momentary hiccup.
+	 * Only a DEFINITE identity/existence error
+	 * refuses to serve the cache. */
+	SWVFS_FILLATTR(idmap, request_mask, d_inode(path->dentry), stat);
 	return 0;
 }
 
@@ -2085,6 +2116,7 @@ static int seaweedvfs_setattr(SWVFS_IDMAP idmap, struct dentry *dentry,
 	gen = atomic_read(&SWVFS_I(inode)->cache_gen);
 	err = swvfs_send(r);
 	if (err == 0 && atomic_read(&SWVFS_I(inode)->cache_gen) == gen) {
+		swvfs_outdate_replies(inode);
 		if ((iattr->ia_valid & ATTR_SIZE) &&
 		    iattr->ia_size != i_size_read(inode))
 			truncate_setsize(inode, iattr->ia_size);
@@ -2362,16 +2394,28 @@ static ssize_t seaweedvfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	plen = strlen(path);
 
 	inode_lock(inode);
-	/* POSIX: a write by an unprivileged process clears S_ISUID/S_ISGID. Our
-	 * custom write_iter bypasses generic_file_write_iter, so strip them here
-	 * (no-op fast path when the file has no set-id bits). */
-	err = file_remove_privs(file);
-	if (err) {
+	if (iocb->ki_flags & IOCB_APPEND)
+		err = swvfs_refresh_for_append(file->f_path.dentry);
+	/* As in generic_file_write_iter, which this replaces: the position of an
+	 * append and the size limits, then the set-id bits and capabilities that
+	 * a write clears. */
+	if (!err)
+		written = generic_write_checks(iocb, from);
+	if (written > 0)
+		err = file_remove_privs(file);
+	/* The size may have changed meanwhile, which is where an append goes. */
+	if (written > 0 && !err && (iocb->ki_flags & IOCB_APPEND)) {
+		err = swvfs_refresh_for_append(file->f_path.dentry);
+		if (!err)
+			written = generic_write_checks(iocb, from);
+	}
+	if (written <= 0 || err) {
 		inode_unlock(inode);
 		kfree(pbuf);
-		return err;
+		return err ? err : written;
 	}
-	pos = (file->f_flags & O_APPEND) ? i_size_read(inode) : iocb->ki_pos;
+	written = 0;
+	pos = iocb->ki_pos;
 	start = pos;
 
 	while (iov_iter_count(from) > 0 && !err) {
@@ -2423,6 +2467,7 @@ static ssize_t seaweedvfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 
 	if (pos > start) {
 		if (written > 0) {
+			swvfs_outdate_replies(inode);
 			if (start + written > i_size_read(inode))
 				i_size_write(inode, start + written);
 			SWVFS_INODE_SET_MTIME_TS(inode,
@@ -2438,7 +2483,7 @@ static ssize_t seaweedvfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	}
 	inode_unlock(inode);
 	kfree(pbuf);
-	return written > 0 ? written : err;
+	return written > 0 ? generic_write_sync(iocb, written) : err;
 }
 
 static int swvfs_buffer_op(struct file *file, u32 op)
@@ -2571,11 +2616,7 @@ static int swvfs_dist_lock(struct file *file, struct file_lock *fl,
 			 * and its invalidation push may still be in flight.
 			 * Drop this inode's cache so reads under the lock
 			 * re-fetch (same actions as a pushed invalidation). */
-			struct inode *inode = file_inode(file);
-
-			atomic_inc(&SWVFS_I(inode)->cache_gen);
-			inode->i_private = NULL;
-			invalidate_inode_pages2_range(inode->i_mapping, 0, -1);
+			swvfs_drop_cached(file_inode(file));
 			return locks_lock_file_wait(file, fl); /* record locally */
 		}
 		if (err == -EAGAIN && blocking) {

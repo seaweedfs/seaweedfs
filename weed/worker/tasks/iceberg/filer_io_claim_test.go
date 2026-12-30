@@ -149,7 +149,11 @@ var workerWrites = map[string]func(client filer_pb.SeaweedFilerClient, tablePath
 			})
 	},
 	"planning index": func(client filer_pb.SeaweedFilerClient, tablePath string) {
-		_ = persistPlanningIndex(context.Background(), client, claimTestBucket, tablePath, &planningIndex{SnapshotID: 1})
+		var versionToken string
+		if state, err := loadCurrentMetadata(context.Background(), client, claimTestBucket, tablePath); err == nil {
+			versionToken = state.VersionToken
+		}
+		_ = persistPlanningIndex(context.Background(), client, claimTestBucket, tablePath, versionToken, &planningIndex{SnapshotID: 1})
 	},
 	"job status": func(client filer_pb.SeaweedFilerClient, tablePath string) {
 		var tableUUID string

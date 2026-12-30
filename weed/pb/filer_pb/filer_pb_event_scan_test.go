@@ -112,7 +112,8 @@ func TestScanMetadataEventSkeletonEmptyPayload(t *testing.T) {
 }
 
 func TestMetadataDirectoryMayMatchSubscriptionCoversMatches(t *testing.T) {
-	dirs := []string{"/", "/data", "/data/pvc-7", "/data/pvc-70", "/data/pvc-7/sub", "/data/pvc-1", "/other", "/data/./pvc-7", "/data//pvc-7", "/data/pvc-1/../pvc-7"}
+	dirs := []string{"/", "/data", "/data/pvc-7", "/data/pvc-70", "/data/pvc-7/sub", "/data/pvc-1", "/other", "/data/./pvc-7", "/data//pvc-7", "/data/pvc-1/../pvc-7",
+		"/data/pvc-1/..", "/data/.", "/data/.pvc-7", "/data/..pvc-7", "/data/...", "/data/pvc-7/.cache", "/data/pvc-1/.cache/../../pvc-7"}
 	names := []string{"pvc-7", "pvc-70", "a.log", "sub", ""}
 	filters := []struct {
 		prefix   string
@@ -156,6 +157,16 @@ func TestMetadataDirectoryMayMatchSubscriptionCoversMatches(t *testing.T) {
 		{"/data/pvc-7/sub", "/data/pvc-7/", true},
 		{"/data", "/data/pvc-7", true},
 		{"/", "/data/", true},
+		{"/data/pvc-1/.cache", "/data/pvc-7/", false},
+		{"/data/pvc-1/.cache/a/.b", "/data/pvc-7/", false},
+		{"/data/pvc-1/..a", "/data/pvc-7/", false},
+		{"/data/pvc-1/...", "/data/pvc-7/", false},
+		{"/data/pvc-7/.cache", "/data/pvc-7/", true},
+		{"/data/pvc-1/..", "/data/pvc-7/", true},
+		{"/data/pvc-1/../pvc-7", "/data/pvc-7/", true},
+		{"/data/.", "/data/pvc-7/", true},
+		{"/data/./pvc-7", "/data/pvc-7/", true},
+		{"/data//pvc-7", "/data/pvc-7/", true},
 	} {
 		if got := MetadataDirectoryMayMatchSubscription([]byte(c.dir), c.prefix, nil, nil); got != c.want {
 			t.Errorf("dir %q prefix %q: got %v, want %v", c.dir, c.prefix, got, c.want)

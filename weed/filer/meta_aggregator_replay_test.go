@@ -539,7 +539,7 @@ func TestBootstrapAppliesPeerCommitNewerThanLocal(t *testing.T) {
 		Attr:     Attr{Mtime: now.Add(-time.Hour)}, // old client-set mtime
 		Content:  []byte("fresh peer write"),
 	}
-	if err := f.applyTraversedEntry(context.Background(), entry, now.UnixNano()); err != nil {
+	if err := f.applyTraversedEntry(context.Background(), "", entry, now.UnixNano()); err != nil {
 		t.Fatalf("applyTraversedEntry: %v", err)
 	}
 	got, err := store.FindEntry(context.Background(), path)
@@ -565,7 +565,7 @@ func TestBootstrapAppliedCommitBlocksStaleReplay(t *testing.T) {
 		Attr:     Attr{Mtime: now.Add(-time.Hour)},
 		Content:  []byte("fresh peer write"),
 	}
-	if err := f.applyTraversedEntry(context.Background(), entry, now.UnixNano()); err != nil {
+	if err := f.applyTraversedEntry(context.Background(), "", entry, now.UnixNano()); err != nil {
 		t.Fatalf("applyTraversedEntry: %v", err)
 	}
 	if err := f.Replay(overwriteEvent("/dir", "file", now.Add(-time.Minute).UnixNano(), "stale replay")); err != nil {
@@ -597,7 +597,7 @@ func TestBootstrapUpdatesExistingByCommitTime(t *testing.T) {
 		Attr:     Attr{Mtime: now.Add(-time.Hour)},
 		Content:  []byte("newer peer commit"),
 	}
-	if err := f.applyTraversedEntry(context.Background(), entry, now.UnixNano()); err != nil {
+	if err := f.applyTraversedEntry(context.Background(), "", entry, now.UnixNano()); err != nil {
 		t.Fatalf("applyTraversedEntry: %v", err)
 	}
 	got, _ := store.FindEntry(context.Background(), path)
@@ -627,7 +627,7 @@ func TestBootstrapCopiesMissingEntryWithoutCommitTime(t *testing.T) {
 			Attr:     Attr{Mtime: time.Unix(0, 0)},
 			Content:  []byte("epoch-dated peer entry"),
 		}
-		if err := f.applyTraversedEntry(context.Background(), entry, 0); err != nil {
+		if err := f.applyTraversedEntry(context.Background(), "", entry, 0); err != nil {
 			t.Fatalf("applyTraversedEntry %s: %v", path, err)
 		}
 	}
@@ -821,10 +821,9 @@ func TestReplayDirectoryDeleteKeepsNewerChildren(t *testing.T) {
 	}
 }
 
-// A directory kept for newer descendants records no delete — tombstones are
-// gone — so a stale create replayed later for another child resurrects
-// under it. This documents the accepted tradeoff.
-func TestReplayKeptDirectoryDeleteAllowsStaleCreates(t *testing.T) {
+// A directory kept for newer descendants was deleted all the same, so a create
+// from before that, replayed later for another child, does not land under it.
+func TestReplayKeptDirectoryDeleteBlocksStaleCreates(t *testing.T) {
 	store := newStubFilerStore()
 	f := newReplayTestFiler(store)
 	ctx := context.Background()
@@ -865,11 +864,11 @@ func TestReplayKeptDirectoryDeleteAllowsStaleCreates(t *testing.T) {
 		},
 		TsNs: eventTs - int64(time.Minute),
 	}
-	if err := f.Replay(stale); err != nil {
+	if err := f.replay("filer-b:8888", stale, nil); err != nil {
 		t.Fatalf("replay stale create: %v", err)
 	}
-	if _, err := store.FindEntry(ctx, "/d/late.txt"); err != nil {
-		t.Fatalf("no tombstone exists, so the stale create lands: %v", err)
+	if _, err := store.FindEntry(ctx, "/d/late.txt"); !errors.Is(err, filer_pb.ErrNotFound) {
+		t.Fatalf("the stale create landed under the kept directory: %v", err)
 	}
 }
 

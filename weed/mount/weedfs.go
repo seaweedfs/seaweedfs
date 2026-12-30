@@ -1463,7 +1463,9 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	if entry := invalidation.Entry; entry != nil && !entry.IsDirectory && !wfs.ownEvent(invalidation) {
 		if inode, found := wfs.inodeToPath.GetInode(invalidation.Path); found {
 			if fh, open := wfs.fhMap.FindFileHandle(inode); open {
-				wfs.refreshKernelAttr(inode, wfs.handleKernelAttr(fh))
+				if !fh.formerEnd.holdsBack() { // else it asks once the page is gone
+					wfs.refreshKernelAttr(inode, wfs.handleKernelAttr(fh))
+				}
 			} else if !handled {
 				wfs.refreshKernelAttr(inode, kernelAttrOf(entry))
 			}
@@ -2011,8 +2013,7 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 		fh.dirtyPages.Destroy()
 		fh.dirtyPages = newPageWriter(fh, wfs.option.ChunkSizeLimit)
 	}
-	fh.keepFormer(candidate)
-	fh.SetEntry(candidate)
+	fh.takePeerEntry(candidate)
 	fh.baseEntry.Store(proto.Clone(candidate).(*filer_pb.Entry))
 	fh.advanceEntryVersion(candidateTsNs, 0)
 	return

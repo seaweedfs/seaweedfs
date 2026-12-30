@@ -293,7 +293,7 @@ func TestAWhereFilterKeepsUnpartitionedDeletes(t *testing.T) {
 		{"delete in another partition", entryWithSeq(t, byName, iceberg.EntryContentEqDeletes, "data/a.parquet", map[int]any{1000: "a"}, 1, 1, &two, []int{1}), false},
 	}
 	for _, c := range cases {
-		got, err := deleteInPredicateScope(c.entry, predicate, specs, newTestSchema())
+		got, err := deleteInPredicateScope(c.entry, predicate, specs, newTestSchema(), newTestSchema())
 		if err != nil {
 			t.Fatalf("%s: %v", c.name, err)
 		}
@@ -399,7 +399,7 @@ func TestADeleteWithoutPartitionValuesUnderAPartitionedSpecIsRefused(t *testing.
 	}
 	// where filters keep it in, so it is refused rather than filtered away
 	predicate := &partitionPredicate{Clauses: []whereClause{{Field: "name", Literals: []string{"'a'"}}}}
-	if in, err := deleteInPredicateScope(del, predicate, specs, schema); err != nil || !in {
+	if in, err := deleteInPredicateScope(del, predicate, specs, schema, schema); err != nil || !in {
 		t.Errorf("in predicate scope = %v (err %v), want true", in, err)
 	}
 }

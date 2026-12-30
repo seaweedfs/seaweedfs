@@ -124,6 +124,7 @@ type Filer struct {
 	metaLogClock                  keptMetaLogClock
 	restoredMetaLog               restoredMetaLog
 	remoteTombstones              *remoteDeletionTombstones
+	replayedDeletes               replayedDeletes
 	// EntryLockTable serializes mutations per entry path. The filer server
 	// holds it across local read-modify-write mutations and the meta
 	// aggregator across a replayed peer change's check-and-apply, so the two
@@ -354,7 +355,7 @@ func (f *Filer) MaybeBootstrapFromOnePeer(ctx context.Context, self pb.ServerAdd
 			if peerTsNs == 0 {
 				peerTsNs = entry.Attr.Mtime.UnixNano()
 			}
-			return f.applyTraversedEntry(ctx, entry, peerTsNs)
+			return f.applyTraversedEntry(ctx, pb.ServerAddress(earliestNode.Address), entry, peerTsNs)
 		})
 	})
 
@@ -615,6 +616,14 @@ func (f *Filer) TransactionCovers(ctx context.Context, paths ...util.FullPath) b
 	return ok && fsw.transactionCovers(paths...)
 }
 
+// HasTransaction reports whether the store began a transaction for ctx, which is
+// from BeginTransaction. A store without transactions keeps what is written under
+// ctx, also when that is rolled back.
+func (f *Filer) HasTransaction(ctx context.Context) bool {
+	begun, _ := ctx.Value(transactionBegunKey{}).(bool)
+	return begun
+}
+
 // RefusesConflictingCommits reports whether a store transaction begun under ctx
 // that reads the entry at path and writes it is refused when another writer
 // commits that entry meanwhile: the default store holds the entry and says
@@ -800,7 +809,7 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 	// On abort, release the stamp this call made — one the entry already
 	// carried is a concurrent mutation's and stays for its own event.
 	defer func() {
-		if !emitted && stamped {
+		if !emitted && stamped && ctx.Value(failedStampKeptKey{}) == nil {
 			f.releaseEntryCommitTsNs(entry.CommitTsNs)
 		}
 	}()
@@ -1067,18 +1076,28 @@ func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, di
 		f.stampEntryCommitTsNs(dirEntry)
 		mkdirErr := f.Store.InsertEntry(ctx, dirEntry)
 		unlock()
-		if mkdirErr != nil {
-			f.releaseEntryCommitTsNs(dirEntry.CommitTsNs)
-			if fEntry, err := f.FindEntry(findCtx, util.FullPath(dirPath)); err == filer_pb.ErrNotFound || fEntry == nil {
+		made := mkdirErr == nil
+		if !made {
+			fEntry, err := f.FindEntry(findCtx, util.FullPath(dirPath))
+			// the row can be this write's own, stored before it failed
+			made = fEntry != nil && fEntry.CommitTsNs == dirEntry.CommitTsNs
+			if !made {
+				f.releaseEntryCommitTsNs(dirEntry.CommitTsNs)
+			}
+			if err == filer_pb.ErrNotFound || fEntry == nil {
 				glog.V(3).InfofCtx(ctx, "mkdir %s: %v", dirPath, mkdirErr)
 				return fmt.Errorf("mkdir %s: %w", dirPath, mkdirErr)
 			}
-		} else if !metadataEventsSuppressed(ctx) && !strings.HasPrefix("/"+util.Join(dirParts[:]...), SystemLogDir) {
-			f.NotifyUpdateEvent(ctx, nil, dirEntry, false, isFromOtherCluster, nil)
-		} else if !recordCreatedParent(ctx, dirEntry) {
-			// No event adopts this stamp: a suppressing caller covers only its
-			// own entry, unless it collects the parents created on the way.
-			f.releaseEntryCommitTsNs(dirEntry.CommitTsNs)
+		}
+		// a directory another writer made is announced by that writer
+		if made {
+			if !metadataEventsSuppressed(ctx) && !strings.HasPrefix("/"+util.Join(dirParts[:]...), SystemLogDir) {
+				f.NotifyUpdateEvent(ctx, nil, dirEntry, false, isFromOtherCluster, nil)
+			} else if !recordCreatedParent(ctx, dirEntry) {
+				// No event adopts this stamp: a suppressing caller covers only its
+				// own entry, unless it collects the parents created on the way.
+				f.releaseEntryCommitTsNs(dirEntry.CommitTsNs)
+			}
 		}
 		if !f.TransactionCovers(ctx, dirEntry.FullPath) {
 			// Its parent was looked up before this directory was stored, so

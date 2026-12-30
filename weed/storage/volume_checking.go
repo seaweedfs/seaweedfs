@@ -684,7 +684,10 @@ func findLastWriteAppendAtNs(v *Volume, indexFile *os.File, indexSize int64) (ui
 				dead[key] = struct{}{}
 				continue
 			}
-			needleOffset := findNeedleOffset(v.DataBackend, version, offset.ToActualOffset(), key, size)
+			needleOffset, err := findNeedleOffset(v.DataBackend, version, offset.ToActualOffset(), key, size)
+			if err != nil {
+				return 0, 0, err
+			}
 			if needleOffset < 0 {
 				continue
 			}
@@ -768,14 +771,18 @@ func countLiveIndexEntries(indexFile *os.File, indexSize int64, limit int) (int,
 // describes, or -1 when no needle there matches it. A .dat past
 // MaxPossibleVolumeSize wraps the 4-byte offsets in its .idx, so the needle can
 // sit one volume size further in; doCheckAndFixVolumeData retries the same way.
-func findNeedleOffset(datFile backend.BackendStorageFile, version needle.Version, offset int64, key types.NeedleId, size types.Size) int64 {
+// The error is for a read that was refused.
+func findNeedleOffset(datFile backend.BackendStorageFile, version needle.Version, offset int64, key types.NeedleId, size types.Size) (int64, error) {
 	for _, at := range []int64{offset, offset + int64(types.MaxPossibleVolumeSize)} {
 		n, _, _, err := needle.ReadNeedleHeader(datFile, version, at)
 		if err == nil && n.Id == key && n.Size == size {
-			return at
+			return at, nil
+		}
+		if errors.Is(err, backend.ErrDiskHangs) {
+			return -1, err
 		}
 	}
-	return -1
+	return -1, nil
 }
 
 // readNeedleAppendAtNs reads the append timestamp a version 3 needle carries

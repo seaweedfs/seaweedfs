@@ -73,6 +73,18 @@ func TestCheckReadWriteErrorNonEIOResetsStreak(t *testing.T) {
 	}
 }
 
+// A read that is refused because the disk hangs says nothing about the errors of
+// those that it did answer.
+func TestCheckReadWriteErrorRefusedReadKeepsStreak(t *testing.T) {
+	v := &Volume{}
+	v.checkReadWriteError(syscall.EIO)
+	v.checkReadWriteError(fmt.Errorf("read: %w", backend.ErrDiskHangs))
+	v.checkReadWriteError(syscall.EIO)
+	if _, count, _ := v.getIoErrorState(); count != 2 {
+		t.Fatalf("count = %d, want 2", count)
+	}
+}
+
 func TestCheckReadWriteErrorIgnoresPlainError(t *testing.T) {
 	v := &Volume{}
 

@@ -60,7 +60,7 @@ func (ma *MetaAggregator) DeliverPeerEventForTesting(peer pb.ServerAddress, even
 	} else {
 		var late bool
 		if _, late, err = ma.addCopiedEvent(event, data); late {
-			err = ma.filer.replay(event, ma.addLateEvent)
+			err = ma.filer.replay(peer, event, ma.addLateEvent)
 		}
 	}
 	ma.advancePeerWatermark(peer, peerTsNs)

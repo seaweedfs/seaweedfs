@@ -35,8 +35,8 @@ func isExtractZip(r *http.Request) bool {
 	return namesZipExtract(r) || isSnowball(r)
 }
 
-// namesZipExtract: ?extract=zip or X-Seaweedfs-Extract, which are answered with
-// the report of the members.
+// namesZipExtract: ?extract=zip or X-Seaweedfs-Extract. An upload is answered
+// with the report of the members, a read or a listing from inside a stored zip.
 func namesZipExtract(r *http.Request) bool {
 	return r.URL.Query().Get("extract") == "zip" ||
 		r.Header.Get(s3_constants.SeaweedFSExtract) == "zip"

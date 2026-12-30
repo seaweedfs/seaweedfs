@@ -1003,3 +1003,84 @@ func TestReplicatedWriteWaitsForCancelledForwards(t *testing.T) {
 		}
 	}
 }
+
+// TestReplicatedWriteOrdersUpdatesOfOneNeedle holds the first forward of a
+// needle: a second write of it must not reach the replica before that one is
+// answered, and a write of another needle must not wait.
+func TestReplicatedWriteOrdersUpdatesOfOneNeedle(t *testing.T) {
+	forwarded := make(chan string, 4)
+	release := make(chan struct{})
+	releaseFirst := sync.OnceFunc(func() { close(release) })
+	replica := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		ts := r.URL.Query().Get("ts")
+		forwarded <- ts
+		if ts == "1" {
+			<-release
+		}
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"size":1}`))
+	}))
+	defer replica.Close()
+	defer releaseFirst()
+	masterFn, dialOption := startMockMasterServer(t, &mockMasterServer{
+		locations: []*master_pb.Location{{Url: "127.0.0.1:8080"}, {Url: strings.TrimPrefix(replica.URL, "http://")}},
+	})
+	store := newReplicateTestStore(t, t.TempDir())
+	vid := needle.VolumeId(27)
+	operation.InvalidateVolumeIdLocationCache(vid.String())
+	if err := store.AddVolume(vid, "", storage.NeedleMapInMemory, "001", "", 0, needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	write := func(id types.NeedleId, ts uint64) chan error {
+		data := []byte(fmt.Sprintf("content %d", ts))
+		n := &needle.Needle{Id: id, Data: data, Checksum: needle.NewCRC(data), Ttl: needle.EMPTY_TTL, LastModified: ts}
+		r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/27,01637037d6", nil)
+		if err := r.ParseForm(); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := ReplicatedWrite(context.Background(), masterFn, dialOption, store, vid, n, r, nil, "", "")
+			done <- err
+		}()
+		return done
+	}
+	next := func(want string) {
+		t.Helper()
+		select {
+		case got := <-forwarded:
+			if got != want {
+				t.Fatalf("replica received write %s, want %s", got, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("replica never received write %s", want)
+		}
+	}
+
+	first := write(1, 1)
+	next("1")
+	second := write(1, 2)
+	other := write(2, 3)
+	next("3")
+	if err := <-other; err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-forwarded:
+		t.Fatalf("write %s was forwarded before the first was answered", got)
+	case <-time.After(200 * time.Millisecond):
+	}
+	releaseFirst()
+	next("2")
+	for _, done := range []chan error{first, second} {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	stored := &needle.Needle{Id: 1}
+	if _, err := store.ReadVolumeNeedle(vid, stored, nil, nil); err != nil || string(stored.Data) != "content 2" {
+		t.Errorf("local copy holds %q, %v; want the write forwarded last", stored.Data, err)
+	}
+}

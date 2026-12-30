@@ -3,6 +3,7 @@ package filer
 import (
 	"errors"
 	"fmt"
+	"math"
 	"testing"
 	"time"
 
@@ -20,6 +21,8 @@ func newTestAggregator() *MetaAggregator {
 		peerFlushWatermarks: make(map[pb.ServerAddress]int64),
 		peerRemovedAtNs:     make(map[pb.ServerAddress]int64),
 		peerResumeTsNs:      make(map[pb.ServerAddress]int64),
+		peerReplayedTsNs:    make(map[pb.ServerAddress]int64),
+		peerEnded:           make(map[pb.ServerAddress]chan struct{}),
 		superseded:          make(map[pb.ServerAddress]supersededEvents),
 
 		peerUnreachableSinceNs: make(map[pb.ServerAddress]int64),
@@ -443,6 +446,23 @@ func TestUnreachablePeerKeepsNoCapabilities(t *testing.T) {
 	}
 	if ma.PeerHasCapability(peer, "one") || !ma.SharesStore(peer) {
 		t.Fatal("a peer that does not answer must lose its capabilities, and nothing else")
+	}
+}
+
+// A peer that shared this filer's store can come back on another one. Until it
+// has answered, it may bring changes of any age.
+func TestUnreachablePeerClaimsNothing(t *testing.T) {
+	ma := newTestAggregator()
+	ma.filer = newReplayTestFiler(newStubFilerStore())
+	ma.grpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
+	peer := pb.NewServerAddressWithGrpcPort("127.0.0.1:1", 1)
+	ma.TrackPeerForTesting(peer)
+	ma.notePeerReplayed(peer, ma.peerChans[peer], math.MaxInt64)
+	if _, err := ma.doSubscribeToOneFiler(ma.filer, "self:8888", peer, 0, ma.peerChans[peer]); !errors.Is(err, errPeerUnreachable) {
+		t.Fatalf("subscribed to a peer that does not listen: %v", err)
+	}
+	if got := ma.ReplayedThroughTsNs(); got != 0 {
+		t.Fatalf("replayed through %d before the peer has answered, want 0", got)
 	}
 }
 
