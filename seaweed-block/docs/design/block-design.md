@@ -266,11 +266,11 @@ stateDiagram-v2
   Healthy --> Healthy: completed recovery certifies P, prune version suffix
   Healthy --> Healthy: live ship moves the shipper cursor only over an LSN written or acknowledged
   CatchingUp --> Healthy: caught up to the target and reconciled in sync by (epoch, LSN)
-  CatchingUp --> Degraded: catch-up fails
+  CatchingUp --> Degraded: catch-up fails, or the replica's history is not the primary's (the engine pins a rebuild)
   Degraded --> Healthy: recovers and reconciles in sync by (epoch, LSN), never by length, with no degrade since the heal began
   Degraded --> NeedsRebuild: a heal's reconciliation finds diverged history
   Degraded --> NeedsRebuild: R + 1 below S (beyond WAL retention) or retries exhausted
-  CatchingUp --> NeedsRebuild: WAL recycled, or the replica's history is not the primary's
+  CatchingUp --> NeedsRebuild: WAL recycled
   NeedsRebuild --> [*]: terminal for this peer
 ```
 
