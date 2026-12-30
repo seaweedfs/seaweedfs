@@ -13,6 +13,7 @@ use sw_client::filer_pb::{
     UpdateEntryRequest, UpdateEntryResponse,
 };
 use sw_client::FilerClient;
+use tokio::sync::oneshot;
 use tonic::body::BoxBody;
 use tonic::codec::ProstCodec;
 use tonic::codegen::{http, Service};
@@ -28,6 +29,8 @@ struct Stored {
     interfere: Option<Interfere>,
     /// Answers of lookups to come, of a filer that is behind.
     stale: Vec<Entry>,
+    /// Told when the next lookup has read the entry, and what lets it answer.
+    held: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     updates: usize,
 }
 
@@ -71,6 +74,16 @@ impl FakeFiler {
     #[allow(dead_code)]
     pub fn answer_lookups_with(&self, stale: Vec<Entry>) {
         self.0.lock().unwrap().stale = stale;
+    }
+
+    /// The next lookup reads the entry, completes the receiver, and answers once
+    /// the sender is used.
+    #[allow(dead_code)]
+    pub fn hold_next_lookup(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (read, has_read) = oneshot::channel();
+        let (answer, may_answer) = oneshot::channel();
+        self.0.lock().unwrap().held = Some((read, may_answer));
+        (has_read, answer)
     }
 
     fn lookup(&self) -> Result<LookupDirectoryEntryResponse, Status> {
@@ -155,9 +168,17 @@ pub fn chunks(entry: &Entry) -> Vec<(&str, u64)> {
 struct Lookup(FakeFiler);
 impl UnaryService<LookupDirectoryEntryRequest> for Lookup {
     type Response = LookupDirectoryEntryResponse;
-    type Future = Ready<Result<Response<Self::Response>, Status>>;
+    type Future = Pin<Box<dyn Future<Output = Result<Response<Self::Response>, Status>> + Send>>;
     fn call(&mut self, _: Request<LookupDirectoryEntryRequest>) -> Self::Future {
-        ready(self.0.lookup().map(Response::new))
+        let found = self.0.lookup();
+        let held = self.0 .0.lock().unwrap().held.take();
+        Box::pin(async move {
+            if let Some((read, may_answer)) = held {
+                let _ = read.send(());
+                let _ = may_answer.await;
+            }
+            found.map(Response::new)
+        })
     }
 }
 

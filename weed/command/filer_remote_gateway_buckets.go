@@ -89,7 +89,9 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 	// The mounts of today that a replay has not come to yet. It goes through
 	// mount tables from before a bucket was mounted, and what happened in the
 	// bucket until then is told apart by the time of the mount.
+	option.mountsLock.RLock()
 	later := maps.Clone(option.mappings.GetMappings())
+	option.mountsLock.RUnlock()
 
 	handleCreateBucket := func(entry *filer_pb.Entry) error {
 		if !entry.IsDirectory {
@@ -99,22 +101,9 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 			// this directory is imported from "remote.mount.buckets" or "remote.mount"
 			return nil
 		}
-		if option.mappings.PrimaryBucketStorageName != "" && *option.createBucketAt == "" {
-			*option.createBucketAt = option.mappings.PrimaryBucketStorageName
-			glog.V(0).Infof("%s is set as the primary remote storage", *option.createBucketAt)
-		}
-		if len(option.mappings.Mappings) == 1 && *option.createBucketAt == "" {
-			for k := range option.mappings.Mappings {
-				*option.createBucketAt = k
-				glog.V(0).Infof("%s is set as the only remote storage", *option.createBucketAt)
-			}
-		}
-		if *option.createBucketAt == "" {
-			return nil
-		}
-		remoteConf, found := option.remoteConfs[*option.createBucketAt]
-		if !found {
-			return fmt.Errorf("un-configured remote storage %s", *option.createBucketAt)
+		remoteConf, remoteLocation, err := option.mountNewBucket(entry.Name)
+		if remoteLocation == nil || err != nil {
+			return err
 		}
 
 		client, err := remote_storage.GetRemoteStorage(remoteConf)
@@ -122,45 +111,18 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 			return err
 		}
 
-		bucketName := strings.ToLower(entry.Name)
-		if *option.include != "" {
-			if ok, _ := filepath.Match(*option.include, entry.Name); !ok {
-				return nil
-			}
-		}
-		if *option.exclude != "" {
-			if ok, _ := filepath.Match(*option.exclude, entry.Name); ok {
-				return nil
-			}
-		}
-
+		bucketName := remoteLocation.Bucket
 		bucketPath := util.FullPath(option.bucketsDir).Child(entry.Name)
-		remoteLocation, found := option.mappings.Mappings[string(bucketPath)]
-		if !found {
-			if *option.createBucketRandomSuffix {
-				// https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucketnamingrules.html
-				if len(bucketName)+5 > 63 {
-					bucketName = bucketName[:58]
-				}
-				bucketName = fmt.Sprintf("%s-%04d", bucketName, rand.Uint32()%10000)
-			}
-			remoteLocation = &remote_pb.RemoteStorageLocation{
-				Name:   *option.createBucketAt,
-				Bucket: bucketName,
-				Path:   "/",
-			}
-			// need to add new mapping here before getting updates from metadata tailing
-			option.mappings.Mappings[string(bucketPath)] = remoteLocation
-		} else {
-			bucketName = remoteLocation.Bucket
-		}
-
 		glog.V(0).Infof("create bucket %s", bucketName)
 		if err := client.CreateBucket(bucketName); err != nil {
 			return fmt.Errorf("create bucket %s in %s: %v", bucketName, remoteConf.Name, err)
 		}
 
-		return filer.InsertMountMapping(option, string(bucketPath), remoteLocation)
+		option.mountTableLock.Lock()
+		defer option.mountTableLock.Unlock()
+		// A copy: the insert gives it the time of the mount it finds in the
+		// table, and other jobs read this one.
+		return filer.InsertMountMapping(option, string(bucketPath), proto.Clone(remoteLocation).(*remote_pb.RemoteStorageLocation))
 
 	}
 	handleDeleteBucket := func(entry *filer_pb.Entry) error {
@@ -171,7 +133,7 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 		client, remoteStorageMountLocation, err := option.findRemoteStorageClient(entry.Name)
 		if err != nil {
 			bucket := util.FullPath(option.bucketsDir).Child(entry.Name)
-			if _, isMounted := option.mappings.Mappings[string(bucket)]; !isMounted {
+			if option.mountOf(string(bucket)) == nil {
 				glog.V(0).Infof("remote bucket %s is not mounted, skipping delete", entry.Name)
 				return nil
 			}
@@ -185,10 +147,34 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 
 		bucketPath := util.FullPath(option.bucketsDir).Child(entry.Name)
 
-		return filer.DeleteMountMapping(option, string(bucketPath))
+		// A bucket that is created again under the name is mounted anew.
+		unmounted := &remote_pb.RemoteStorageLocation{}
+		option.mountsLock.Lock()
+		delete(option.mappings.Mappings, string(bucketPath))
+		option.addOwnMount(string(bucketPath), unmounted)
+		option.mountsLock.Unlock()
+
+		option.mountTableLock.Lock()
+		defer option.mountTableLock.Unlock()
+		if err := filer.DeleteMountMapping(option, string(bucketPath)); err != nil {
+			// Mounted again for the next try, unless the table without it has come
+			// or the stream has started again.
+			option.mountsLock.Lock()
+			defer option.mountsLock.Unlock()
+			if wrote := option.ownMounts[string(bucketPath)]; len(wrote) > 0 && wrote[len(wrote)-1] == unmounted {
+				option.mappings.Mappings[string(bucketPath)] = remoteStorageMountLocation
+				if option.ownMounts[string(bucketPath)] = wrote[:len(wrote)-1]; len(wrote) == 1 {
+					delete(option.ownMounts, string(bucketPath))
+				}
+			}
+			return err
+		}
+		return nil
 	}
 
 	handleEtcRemoteChanges := func(resp *filer_pb.SubscribeMetadataResponse) error {
+		option.mountsLock.Lock()
+		defer option.mountsLock.Unlock()
 		message := resp.EventNotification
 		if metadataEventUpdatesDirectory(resp, filer.DirectoryEtcRemote) {
 			// update
@@ -214,6 +200,7 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 						newMappings.Mappings[bucket] = mount
 					}
 				}
+				option.applyOwnMounts(newMappings)
 				option.mappings = newMappings
 			}
 			if strings.HasSuffix(message.NewEntry.Name, filer.REMOTE_STORAGE_CONF_SUFFIX) {
@@ -230,6 +217,7 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 					PrimaryBucketStorageName: option.mappings.PrimaryBucketStorageName,
 					Mappings:                 map[string]*remote_pb.RemoteStorageLocation{},
 				}
+				option.applyOwnMounts(option.mappings)
 				// The replay has come to what the deleted table held.
 				deleted, _ := filer.UnmarshalRemoteStorageMappings(message.OldEntry.GetContent())
 				for bucket, mount := range later {
@@ -768,15 +756,114 @@ func releaseGatewayRenamedSource(filerSource filer_pb.FilerClient, option *Remot
 	return deleteRemoteFileIfUnchanged(srcClient, srcLoc, message.OldEntry.GetRemoteEntry())
 }
 
+// mountNewBucket mounts a bucket that was created locally, before its events
+// are followed, and returns where. A nil location means the bucket is not to be
+// created on a remote storage.
+func (option *RemoteGatewayOptions) mountNewBucket(name string) (*remote_pb.RemoteConf, *remote_pb.RemoteStorageLocation, error) {
+	option.mountsLock.Lock()
+	defer option.mountsLock.Unlock()
+
+	if option.mappings.PrimaryBucketStorageName != "" && *option.createBucketAt == "" {
+		*option.createBucketAt = option.mappings.PrimaryBucketStorageName
+		glog.V(0).Infof("%s is set as the primary remote storage", *option.createBucketAt)
+	}
+	if len(option.mappings.Mappings) == 1 && *option.createBucketAt == "" {
+		for _, mount := range option.mappings.Mappings {
+			*option.createBucketAt = mount.Name
+			glog.V(0).Infof("%s is set as the only remote storage", *option.createBucketAt)
+		}
+	}
+	if *option.createBucketAt == "" {
+		return nil, nil, nil
+	}
+	remoteConf, found := option.remoteConfs[*option.createBucketAt]
+	if !found {
+		return nil, nil, fmt.Errorf("un-configured remote storage %s", *option.createBucketAt)
+	}
+
+	bucketName := strings.ToLower(name)
+	if *option.include != "" {
+		if ok, _ := filepath.Match(*option.include, name); !ok {
+			return nil, nil, nil
+		}
+	}
+	if *option.exclude != "" {
+		if ok, _ := filepath.Match(*option.exclude, name); ok {
+			return nil, nil, nil
+		}
+	}
+
+	bucketPath := util.FullPath(option.bucketsDir).Child(name)
+	remoteLocation, found := option.mappings.Mappings[string(bucketPath)]
+	if !found {
+		if *option.createBucketRandomSuffix {
+			// https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucketnamingrules.html
+			if len(bucketName)+5 > 63 {
+				bucketName = bucketName[:58]
+			}
+			bucketName = fmt.Sprintf("%s-%04d", bucketName, rand.Uint32()%10000)
+		}
+		remoteLocation = &remote_pb.RemoteStorageLocation{
+			Name:   *option.createBucketAt,
+			Bucket: bucketName,
+			Path:   "/",
+		}
+		// need to add new mapping here before getting updates from metadata tailing
+		option.mappings.Mappings[string(bucketPath)] = remoteLocation
+		option.addOwnMount(string(bucketPath), remoteLocation)
+	}
+
+	return remoteConf, remoteLocation, nil
+}
+
+// addOwnMount notes that the gateway is about to write the mount of a bucket to
+// the table, an empty one to unmount it. The caller holds mountsLock.
+func (option *RemoteGatewayOptions) addOwnMount(bucketPath string, mount *remote_pb.RemoteStorageLocation) {
+	if option.ownMounts == nil {
+		option.ownMounts = make(map[string][]*remote_pb.RemoteStorageLocation)
+	}
+	option.ownMounts[bucketPath] = append(option.ownMounts[bucketPath], mount)
+}
+
+// applyOwnMounts brings a table of the log up to what the gateway wrote after
+// it. The tables come in the order they were written, so one that has what the
+// oldest write left is from that write or later. Files written to a bucket
+// without its mount would never go up. The caller holds mountsLock.
+func (option *RemoteGatewayOptions) applyOwnMounts(mappings *remote_pb.RemoteStorageMapping) {
+	for bucket, mounts := range option.ownMounts {
+		has, wrote := mappings.Mappings[bucket], mounts[0]
+		if has.GetName() == wrote.GetName() && has.GetBucket() == wrote.GetBucket() && has.GetPath() == wrote.GetPath() {
+			if mounts = mounts[1:]; len(mounts) == 0 {
+				delete(option.ownMounts, bucket)
+				continue
+			}
+			option.ownMounts[bucket] = mounts
+		}
+		if last := mounts[len(mounts)-1]; last.Name != "" {
+			mappings.Mappings[bucket] = last
+		} else {
+			delete(mappings.Mappings, bucket)
+		}
+	}
+}
+
+// mountOf returns where bucketPath is mounted, nil if it is not.
+func (option *RemoteGatewayOptions) mountOf(bucketPath string) *remote_pb.RemoteStorageLocation {
+	option.mountsLock.RLock()
+	defer option.mountsLock.RUnlock()
+	return option.mappings.GetMappings()[bucketPath]
+}
+
 func (option *RemoteGatewayOptions) findRemoteStorageClient(bucketName string) (client remote_storage.RemoteStorageClient, remoteStorageMountLocation *remote_pb.RemoteStorageLocation, err error) {
 	bucket := util.FullPath(option.bucketsDir).Child(bucketName)
 
-	var isMounted bool
-	remoteStorageMountLocation, isMounted = option.mappings.Mappings[string(bucket)]
+	option.mountsLock.RLock()
+	remoteStorageMountLocation, isMounted := option.mappings.Mappings[string(bucket)]
+	remoteConf, hasClient := option.remoteConfs[remoteStorageMountLocation.GetName()]
+	option.mountsLock.RUnlock()
 	if !isMounted {
 		return nil, remoteStorageMountLocation, fmt.Errorf("%s is not mounted", bucket)
 	}
-	remoteConf, hasClient := option.remoteConfs[remoteStorageMountLocation.Name]
 	if !hasClient {
 		return nil, remoteStorageMountLocation, fmt.Errorf("%s mounted to un-configured %+v", bucket, remoteStorageMountLocation)
 	}
@@ -789,6 +876,9 @@ func (option *RemoteGatewayOptions) findRemoteStorageClient(bucketName string) (
 }
 
 func (option *RemoteGatewayOptions) detectBucketInfo(actualDir string) (bucket util.FullPath, remoteStorageMountLocation *remote_pb.RemoteStorageLocation, remoteConf *remote_pb.RemoteConf, ok bool) {
+	option.mountsLock.RLock()
+	defer option.mountsLock.RUnlock()
+
 	bucket, ok = extractBucketPath(option.bucketsDir, actualDir)
 	if !ok {
 		return "", nil, nil, false
@@ -816,7 +906,7 @@ func (option *RemoteGatewayOptions) beforeMount(resp *filer_pb.SubscribeMetadata
 			return false
 		}
 		bucket, ok := extractBucketPath(option.bucketsDir, string(util.NewFullPath(dir, entry.Name)))
-		return ok && beforeMount(resp, option.mappings.GetMappings()[string(bucket)])
+		return ok && beforeMount(resp, option.mountOf(string(bucket)))
 	}
 	message := resp.EventNotification
 	return before(resp.Directory, message.OldEntry) || before(message.NewParentPath, message.NewEntry)
@@ -831,16 +921,15 @@ func extractBucketPath(bucketsDir, dir string) (util.FullPath, bool) {
 
 func (option *RemoteGatewayOptions) collectRemoteStorageConf() (err error) {
 
-	if mappings, err := filer.ReadMountMappings(option.grpcDialOption, pb.ServerAddress(*option.filerAddress), option.filerTokenSource); err != nil {
+	mappings, err := filer.ReadMountMappings(option.grpcDialOption, pb.ServerAddress(*option.filerAddress), option.filerTokenSource)
+	if err != nil {
 		if err == filer_pb.ErrNotFound {
 			return fmt.Errorf("remote storage is not configured in filer server")
 		}
 		return err
-	} else {
-		option.mappings = mappings
 	}
 
-	option.remoteConfs = make(map[string]*remote_pb.RemoteConf)
+	remoteConfs := make(map[string]*remote_pb.RemoteConf)
 	var lastConfName string
 	err = filer_pb.List(context.Background(), option, filer.DirectoryEtcRemote, "", func(entry *filer_pb.Entry, isLast bool) error {
 		if !strings.HasSuffix(entry.Name, filer.REMOTE_STORAGE_CONF_SUFFIX) {
@@ -850,15 +939,23 @@ func (option *RemoteGatewayOptions) collectRemoteStorageConf() (err error) {
 		if err := proto.Unmarshal(entry.Content, conf); err != nil {
 			return fmt.Errorf("unmarshal %s/%s: %v", filer.DirectoryEtcRemote, entry.Name, err)
 		}
-		option.remoteConfs[conf.Name] = conf
+		remoteConfs[conf.Name] = conf
 		lastConfName = conf.Name
 		return nil
 	}, "", false, math.MaxUint32)
-
-	if option.mappings.PrimaryBucketStorageName == "" && len(option.remoteConfs) == 1 {
-		glog.V(0).Infof("%s is set to the default remote storage", lastConfName)
-		option.mappings.PrimaryBucketStorageName = lastConfName
+	if err != nil {
+		return err
 	}
 
-	return
+	if mappings.PrimaryBucketStorageName == "" && len(remoteConfs) == 1 {
+		glog.V(0).Infof("%s is set to the default remote storage", lastConfName)
+		mappings.PrimaryBucketStorageName = lastConfName
+	}
+
+	// Jobs of the stream before may still be running. A mount that is not in the
+	// table could not be made, and is made again under another name.
+	option.mountsLock.Lock()
+	defer option.mountsLock.Unlock()
+	option.mappings, option.remoteConfs, option.ownMounts = mappings, remoteConfs, nil
+	return nil
 }

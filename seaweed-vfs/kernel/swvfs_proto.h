@@ -143,6 +143,9 @@ struct swvfs_uring_cmd {
  * a rename keeps, and not a hash of its path. A daemon sends it only to a module
  * with "stored-dir-ino" among the features of /proc/fs/seaweedvfs/status. */
 #define SWVFS_MODE_STORED_INO (1u << 31)
+/* In swvfs_attr.mode of a file: it has no security.capability, so a write has
+ * none to remove. An older module ignores it. */
+#define SWVFS_MODE_NO_CAPS (1u << 30)
 
 /* RESOLVE mode: what the inode number in the offset is */
 #define SWVFS_RESOLVE_FILE 0 /* a file's */
