@@ -188,7 +188,7 @@ func (wfs *WFS) SetXAttr(cancel <-chan struct{}, input *fuse.SetXAttrIn, attr st
 	}
 	// A directory removed while open: an entry with a name and no handle was
 	// saved above. The remembered entry is all there is to update.
-	wfs.rememberRemovedDir(input.NodeId, entry)
+	wfs.updateRemovedDir(input.NodeId, entry)
 	return fuse.OK
 
 }
@@ -299,7 +299,7 @@ func (wfs *WFS) RemoveXAttr(cancel <-chan struct{}, header *fuse.InHeader, attr 
 	}
 	// A directory removed while open: an entry with a name and no handle was
 	// saved above. The remembered entry is all there is to update.
-	wfs.rememberRemovedDir(header.NodeId, entry)
+	wfs.updateRemovedDir(header.NodeId, entry)
 	return fuse.OK
 }
 
