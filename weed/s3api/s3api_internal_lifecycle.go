@@ -154,6 +154,9 @@ func (s3a *S3ApiServer) lifecycleDispatch(ctx context.Context, req *s3_lifecycle
 			}
 			return done(), nil
 		default:
+			if entry.IsPrefixObject() {
+				return s3a.lifecycleDeletePrefixObject(ctx, req, entry), nil
+			}
 			err := s3a.WithFilerClient(false, func(c filer_pb.SeaweedFilerClient) error {
 				return s3a.deleteUnversionedObjectWithClient(ctx, c, req.Bucket, req.ObjectPath, metadataOnly)
 			})
@@ -342,6 +345,36 @@ func (s3a *S3ApiServer) lifecycleDeleteFolderObject(ctx context.Context, req *s3
 	return done()
 }
 
+// lifecycleDeletePrefixObject removes an object that other keys are nested under
+// as DeleteObject does, the directory staying for them. It commits only on the
+// entry that was checked.
+func (s3a *S3ApiServer) lifecycleDeletePrefixObject(ctx context.Context, req *s3_lifecycle_pb.LifecycleDeleteRequest, entry *filer_pb.Entry) *s3_lifecycle_pb.LifecycleDeleteResponse {
+	unchanged := &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
+		Kind:          filer_pb.WriteCondition_IF_ENTRY_EQUAL,
+		ExpectedEntry: entry,
+	}}}
+	var logTsNs int64
+	var err error
+	code := s3a.withObjectWriteLock(req.Bucket, req.ObjectPath, nil, func() s3err.ErrorCode {
+		// not "locked": the plain delete that would allow on a filer without
+		// transactions does not check the entry
+		logTsNs, err = s3a.deleteObjectKeyOnOwner(ctx, s3a.routableWriteOwner(req.Bucket, req.ObjectPath), nil, req.Bucket, req.ObjectPath, unchanged, false)
+		return s3err.ErrNone
+	})
+	switch {
+	case code != s3err.ErrNone:
+		return retryLater("TRANSPORT_ERROR: object write lock: " + s3err.GetAPIError(code).Code)
+	case errors.Is(err, errObjectPrecondition):
+		return noopResolved("STALE_IDENTITY")
+	case errors.Is(err, errNoObjectTransaction):
+		return noopResolved("NO_OBJECT_TRANSACTION")
+	case err != nil:
+		return retryLater("TRANSPORT_ERROR: deleteObjectKey: " + err.Error())
+	}
+	s3a.publishEvents(ctx, lifecycleOrigin(), s3notification.Event{Name: s3notification.EventLifecycleExpirationDelete, Bucket: req.Bucket, Key: req.ObjectPath, LogTsNs: logTsNs})
+	return done()
+}
+
 // lifecycleDeleteMarker writes an expiration's delete marker as a
 // compare-and-set on the .versions pointer, skipping it when the latest is
 // already a delete marker. An attempt the worker gave up on may still be
@@ -512,6 +545,10 @@ func (s3a *S3ApiServer) lifecycleObjectLocked(req *s3_lifecycle_pb.LifecycleDele
 	err := s3a.enforceObjectLockProtections(nil, req.Bucket, req.ObjectPath, req.VersionId, false)
 	if err == nil {
 		return nil
+	}
+	if !isObjectLocked(err) {
+		glog.V(2).Infof("lifecycle: lock check failed %s/%s@%s: %v", req.Bucket, req.ObjectPath, req.VersionId, err)
+		return retryLater("TRANSPORT_ERROR: lock check: " + err.Error())
 	}
 	glog.V(2).Infof("lifecycle: SKIPPED_OBJECT_LOCK %s/%s@%s: %v", req.Bucket, req.ObjectPath, req.VersionId, err)
 	return &s3_lifecycle_pb.LifecycleDeleteResponse{

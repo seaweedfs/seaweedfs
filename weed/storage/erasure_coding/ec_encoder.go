@@ -1,6 +1,7 @@
 package erasure_coding
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -71,6 +72,12 @@ func WriteSortedFileFromIdx(baseFileName string, ext string) (e error) {
 // set here, from one measurement of the .dat) to the .vif so readers resolve
 // the shard block layout.
 func WriteEcFiles(baseFileName string, ctx *ECContext) (*volume_server_pb.EcBitrotProtection, error) {
+	return WriteEcFilesContext(context.Background(), baseFileName, ctx)
+}
+
+// WriteEcFilesContext is WriteEcFiles that stops once cancelCtx is done. The
+// shard files are then incomplete, and the caller must delete them.
+func WriteEcFilesContext(cancelCtx context.Context, baseFileName string, ctx *ECContext) (*volume_server_pb.EcBitrotProtection, error) {
 	if ctx == nil {
 		ctx = NewDefaultECContext("", 0)
 	} else if ctx.Total() == 0 {
@@ -90,7 +97,7 @@ func WriteEcFiles(baseFileName string, ctx *ECContext) (*volume_server_pb.EcBitr
 	}
 	ctx.DatFileSize = fi.Size()
 	ctx.BlockSize = UniformBlockSize(fi.Size(), ctx.DataShards)
-	return generateEcFiles(baseFileName, 256*1024, ctx.BlockSize, ctx.BlockSize, ctx)
+	return generateEcFiles(cancelCtx, baseFileName, 256*1024, ctx.BlockSize, ctx.BlockSize, ctx)
 }
 
 // ValidateBlockSize reports whether a `.vif`-recorded shard block size is one
@@ -209,7 +216,7 @@ func ToExt(ecIndex int) string {
 	return fmt.Sprintf(".ec%02d", ecIndex)
 }
 
-func generateEcFiles(baseFileName string, bufferSize int, largeBlockSize int64, smallBlockSize int64, ctx *ECContext) (*volume_server_pb.EcBitrotProtection, error) {
+func generateEcFiles(cancelCtx context.Context, baseFileName string, bufferSize int, largeBlockSize int64, smallBlockSize int64, ctx *ECContext) (*volume_server_pb.EcBitrotProtection, error) {
 	file, err := os.OpenFile(baseFileName+".dat", os.O_RDONLY, 0)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open dat file: %w", err)
@@ -228,7 +235,7 @@ func generateEcFiles(baseFileName string, bufferSize int, largeBlockSize int64, 
 	}
 
 	glog.V(0).Infof("encodeDatFile %s.dat size:%d with EC context %s", baseFileName, fi.Size(), ctx.String())
-	err = encodeDatFile(fi.Size(), baseFileName, bufferSize, largeBlockSize, file, smallBlockSize, ctx, builders)
+	err = encodeDatFile(cancelCtx, fi.Size(), baseFileName, bufferSize, largeBlockSize, file, smallBlockSize, ctx, builders)
 	if err != nil {
 		return nil, fmt.Errorf("encodeDatFile: %w", err)
 	}
@@ -529,7 +536,7 @@ func loadRebuildSidecar(baseFileName string, ctx *ECContext, additionalDirs []st
 	return prot, BitrotOn
 }
 
-func encodeData(file *os.File, enc reedsolomon.Encoder, startOffset, blockSize int64, buffers [][]byte, outputs []*os.File, ctx *ECContext, builders []*shardChecksumBuilder, cache *encodeCacheDroppers) error {
+func encodeData(cancelCtx context.Context, file *os.File, enc reedsolomon.Encoder, startOffset, blockSize int64, buffers [][]byte, outputs []*os.File, ctx *ECContext, builders []*shardChecksumBuilder, cache *encodeCacheDroppers) error {
 
 	bufferSize := int64(len(buffers[0]))
 	if bufferSize == 0 {
@@ -542,6 +549,9 @@ func encodeData(file *os.File, enc reedsolomon.Encoder, startOffset, blockSize i
 	}
 
 	for b := int64(0); b < batchCount; b++ {
+		if err := cancelCtx.Err(); err != nil {
+			return err
+		}
 		err := encodeDataOneBatch(file, enc, startOffset+b*bufferSize, blockSize, buffers, outputs, ctx, builders, cache)
 		if err != nil {
 			return err
@@ -643,7 +653,7 @@ func (c *encodeCacheDroppers) close() {
 	}
 }
 
-func encodeDatFile(remainingSize int64, baseFileName string, bufferSize int, largeBlockSize int64, file *os.File, smallBlockSize int64, ctx *ECContext, builders []*shardChecksumBuilder) error {
+func encodeDatFile(cancelCtx context.Context, remainingSize int64, baseFileName string, bufferSize int, largeBlockSize int64, file *os.File, smallBlockSize int64, ctx *ECContext, builders []*shardChecksumBuilder) error {
 
 	var processedSize int64
 
@@ -670,7 +680,7 @@ func encodeDatFile(remainingSize int64, baseFileName string, bufferSize int, lar
 	smallRowSize := smallBlockSize * int64(ctx.DataShards)
 
 	for remainingSize >= largeRowSize {
-		err = encodeData(file, enc, processedSize, largeBlockSize, buffers, outputs, ctx, builders, cache)
+		err = encodeData(cancelCtx, file, enc, processedSize, largeBlockSize, buffers, outputs, ctx, builders, cache)
 		if err != nil {
 			return fmt.Errorf("failed to encode large chunk data: %w", err)
 		}
@@ -678,7 +688,7 @@ func encodeDatFile(remainingSize int64, baseFileName string, bufferSize int, lar
 		processedSize += largeRowSize
 	}
 	for remainingSize > 0 {
-		err = encodeData(file, enc, processedSize, smallBlockSize, buffers, outputs, ctx, builders, cache)
+		err = encodeData(cancelCtx, file, enc, processedSize, smallBlockSize, buffers, outputs, ctx, builders, cache)
 		if err != nil {
 			return fmt.Errorf("failed to encode small chunk data: %w", err)
 		}

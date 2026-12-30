@@ -195,7 +195,7 @@ func toIAMRole(role *integration.RoleDefinition) iamlib.IAMRole {
 	if role.TrustPolicy != nil {
 		if doc, err := json.Marshal(role.TrustPolicy); err == nil {
 			// AWS returns the document URL-encoded.
-			out.AssumeRolePolicyDocument = url.PathEscape(string(doc))
+			out.AssumeRolePolicyDocument = url.PathEscape(iamlib.PolicyDocumentText(doc))
 		}
 	}
 	return out

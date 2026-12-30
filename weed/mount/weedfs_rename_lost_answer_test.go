@@ -815,26 +815,41 @@ func TestRenameWhoseAnswerWasLostKeepsTheFailureWithoutProof(t *testing.T) {
 }
 
 // A rename the filer answers keeps its answer, and costs no lookup: only a
-// lost answer leaves anything to find out.
+// lost answer leaves anything to find out. One that the mutation stream did not
+// take has no answer to lose.
 func TestRenameAnsweredNotFoundLooksNothingUp(t *testing.T) {
-	store := newLostRenameStore()
-	fake := &lostRenameFiler{renameRaceFiler: store}
-	var lookupsAtRename atomic.Int32
-	fake.beforeRename = func() {
-		lookupsAtRename.Store(fake.lookups.Load())
-		// Another client renamed the source away just before.
-		store.mu.Lock()
-		store.entries["/final"] = store.entries["/tmp"]
-		delete(store.entries, "/tmp")
-		store.mu.Unlock()
-	}
-	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{fake}, lostRenameFile("tmp", lostRenameInode))
+	for _, tc := range []struct {
+		name     string
+		muxEnded bool
+	}{
+		{"unary", false},
+		{"unary after a stream that has ended", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newLostRenameStore()
+			fake := &lostRenameFiler{renameRaceFiler: store}
+			var lookupsAtRename atomic.Int32
+			fake.beforeRename = func() {
+				lookupsAtRename.Store(fake.lookups.Load())
+				// Another client renamed the source away just before.
+				store.mu.Lock()
+				store.entries["/final"] = store.entries["/tmp"]
+				delete(store.entries, "/tmp")
+				store.mu.Unlock()
+			}
+			wfs := newLostRenameWFS(t, store, []*lostRenameFiler{fake}, lostRenameFile("tmp", lostRenameInode))
+			if tc.muxEnded {
+				wfs.streamMutate = newStreamMutateMux(wfs)
+				wfs.streamMutate.Close()
+			}
 
-	if code := renameFile(wfs, 1, 1, "tmp", "final"); code == fuse.OK {
-		t.Fatalf("rename = OK, want the filer's answer")
-	}
-	if got, at := fake.lookups.Load(), lookupsAtRename.Load(); got != at {
-		t.Fatalf("lookups after the answered rename = %d, want none", got-at)
+			if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.ENOENT {
+				t.Fatalf("rename = %v, want the filer's answer %v", code, fuse.ENOENT)
+			}
+			if got, at := fake.lookups.Load(), lookupsAtRename.Load(); got != at {
+				t.Fatalf("lookups after the answered rename = %d, want none", got-at)
+			}
+		})
 	}
 }
 

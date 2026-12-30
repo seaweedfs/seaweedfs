@@ -1,6 +1,7 @@
 package erasure_coding
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -26,7 +27,7 @@ func TestFindDatFileSizeWithRelocatedShard0(t *testing.T) {
 
 	base := filepath.Join(diskA, "1")
 	ctx := NewDefaultECContext("", 0)
-	if _, err := generateEcFiles(base, 50, largeBlockSize, smallBlockSize, ctx); err != nil {
+	if _, err := generateEcFiles(context.Background(), base, 50, largeBlockSize, smallBlockSize, ctx); err != nil {
 		t.Fatalf("generateEcFiles: %v", err)
 	}
 	if err := WriteSortedFileFromIdx(base, ".ecx"); err != nil {

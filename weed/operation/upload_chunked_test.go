@@ -300,6 +300,48 @@ func TestUploadChunkToHoldersRollsBackOnPartialFailure(t *testing.T) {
 	}
 }
 
+// A holder that does not answer is not asked again: the chunk goes to another
+// volume.
+func TestUploadChunkToHoldersLeavesAHolderThatDoesNotAnswer(t *testing.T) {
+	shared, err := NewUploader()
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpClient := shared.httpClient
+	defer func() { shared.httpClient = httpClient }()
+	shared.httpClient = &http.Client{Transport: &http.Transport{ResponseHeaderTimeout: 300 * time.Millisecond}}
+
+	var hosts []string
+	var calls atomic.Int32
+	release := make(chan struct{})
+	for _, hangs := range []bool{false, true} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			if hangs && r.Method == http.MethodPost {
+				calls.Add(1)
+				<-release
+			}
+			_, _ = io.WriteString(w, `{"size":4}`)
+		}))
+		defer server.Close()
+		hosts = append(hosts, strings.TrimPrefix(server.URL, "http://"))
+	}
+	defer close(release)
+
+	prepared, err := prepareUploadData([]byte("data"), &UploadOption{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = uploadChunkToHolders(context.Background(), hosts, "3,01abcdef", prepared, "", "", false, &ChunkedUploadOption{})
+	pendingChunkCleanups.Wait(time.Minute)
+	if !IsUploadUnanswered(err) || !ShouldReassignUpload(err) {
+		t.Errorf("upload: %v, want an error that gets the chunk another volume", err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Errorf("the holder was asked %d times, want 1", got)
+	}
+}
+
 // TestUploadReaderInChunks_PassesPairMap checks that every chunk of a
 // multi-chunk upload carries ChunkedUploadOption.PairMap, not only the first.
 func TestUploadReaderInChunks_PassesPairMap(t *testing.T) {

@@ -175,10 +175,7 @@ func (h *S3TablesHandler) authorizeIAMAction(r *http.Request, identityPolicyName
 		glog.V(2).Infof("S3Tables: %v", err)
 		return false, err
 	}
-	principal := r.Header.Get(s3_constants.SeaweedFSPrincipalHeader)
-	if principal == "" {
-		principal = getIdentityPrincipalArn(r)
-	}
+	principal := callerPrincipalArn(r)
 	if principal == "" {
 		return false, fmt.Errorf("missing principal for IAM authorization")
 	}
@@ -248,6 +245,14 @@ func getIdentityPrincipalArn(r *http.Request) string {
 		return field.String()
 	}
 	return ""
+}
+
+// callerPrincipalArn returns the ARN the server knows the caller by.
+func callerPrincipalArn(r *http.Request) string {
+	if principal := r.Header.Get(s3_constants.SeaweedFSPrincipalHeader); principal != "" {
+		return principal
+	}
+	return getIdentityPrincipalArn(r)
 }
 
 func getIdentityPolicyNames(r *http.Request) []string {

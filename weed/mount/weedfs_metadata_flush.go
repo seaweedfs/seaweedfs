@@ -283,7 +283,9 @@ func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 		fh.rebaseEntry(merged, requestEntry)
 		baseSnapshot = merged
 	} else {
-		fh.installStoredChunks(wfs.ackedBase(resp, baseSnapshot), baseSnapshot)
+		acked := wfs.ackedBase(resp, baseSnapshot)
+		fh.installStoredChunks(acked, baseSnapshot)
+		fh.adoptIdentity(acked)
 	}
 
 	event := resp.GetMetadataEvent()

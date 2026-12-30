@@ -153,9 +153,12 @@ func (wfs *WFS) sendRename(ctx context.Context, request *filer_pb.StreamRenameEn
 		if err == nil || !errors.Is(err, ErrStreamTransport) {
 			return err // success or application error
 		}
-		answerLost.Store(true)
 		glog.V(1).Infof("Rename %s => %s: stream failed, falling back to unary: %v", oldPath, newPath, err)
-		streamErr = err
+		// One that never went out has moved nothing.
+		if !errors.Is(err, errStreamNotSent) {
+			answerLost.Store(true)
+			streamErr = err
+		}
 	}
 	var lostReply error
 	err := wfs.WithFilerClient(true, func(client filer_pb.SeaweedFilerClient) (err error) {
