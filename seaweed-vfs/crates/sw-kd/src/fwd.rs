@@ -146,7 +146,7 @@ async fn verify(client: &mut FilerClient, ino: u64, kind: u32, path: &str) -> Re
 /// Cap on the live link paths a `fwd` record retains. Overflow drops the oldest
 /// entry: resolution falls back to the handle's own encoded path, so a dropped
 /// path only loses the repoint optimization for that link, never correctness.
-const MAX_LINK_PATHS: usize = 16;
+pub(crate) const MAX_LINK_PATHS: usize = 16;
 
 /// Record value codec: `"<event_ts_ns> <path>[\0<path>...]"`. `redir` records
 /// hold exactly one target; `fwd` records hold the inode's known live link
@@ -324,7 +324,8 @@ async fn delete_if_not_newer(
 /// else tries the freshest information first (`fwd[ino]`'s live link
 /// paths, most recently confirmed first, then the handle's encoded path),
 /// expanding each candidate through directory-move redirects: longest-prefix
-/// probe per hop, `HOP_BOUND` hops.
+/// probe per hop, `HOP_BOUND` hops. `linked` are names that the index may not
+/// have yet.
 ///
 /// Strictly **read-only**: all index writes happen in the follower, serialized
 /// by the event stream. Resolve-time maintenance (chain compression, `fwd`
@@ -340,6 +341,7 @@ pub async fn resolve(
     ino: u64,
     kind: u32,
     encoded: &str,
+    linked: Vec<String>,
 ) -> Result<Option<String>> {
     // Two buckets can have the same number, but nothing moves between them.
     let bucket = bucket_dir(dir_buckets, encoded);
@@ -361,8 +363,10 @@ pub async fn resolve(
 
     // Most recently confirmed link first (merges append to the back).
     let mut candidates: Vec<String> = fwd_paths.into_iter().rev().collect();
-    if !candidates.iter().any(|c| c == encoded) {
-        candidates.push(encoded.to_string());
+    for name in linked.into_iter().rev().chain([encoded.to_string()]) {
+        if !candidates.contains(&name) {
+            candidates.push(name);
+        }
     }
 
     log::debug!("resolve ino={ino} kind={kind}: candidates {candidates:?}");

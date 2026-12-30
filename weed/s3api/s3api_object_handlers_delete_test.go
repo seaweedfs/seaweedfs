@@ -928,7 +928,7 @@ func TestScanLatestVersionPlacesTheNullDeleteMarkerByTime(t *testing.T) {
 	}
 }
 
-// Both repoints take it by its time too. The filer here lists in a random order.
+// Both repoints take it by its time too.
 func TestDeleteLatestVersionMindsTheNullDeleteMarkerInAnyListOrder(t *testing.T) {
 	version := func(id string, mtime int64) *filer_pb.Entry {
 		return &filer_pb.Entry{Name: "v_" + id, Attributes: &filer_pb.FuseAttributes{Mtime: mtime}, Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(id)}}
@@ -936,7 +936,7 @@ func TestDeleteLatestVersionMindsTheNullDeleteMarkerInAnyListOrder(t *testing.T)
 	for _, step := range []string{"before the delete", "after the delete"} {
 		t.Run("repointed "+step, func(t *testing.T) {
 			for range 20 {
-				filer := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{
+				filer := &ambiguousPutFiler{apply: true, listsShuffled: true, entries: map[string]*filer_pb.Entry{
 					"/buckets/bucket/key.versions": {
 						Name:        "key.versions",
 						IsDirectory: true,

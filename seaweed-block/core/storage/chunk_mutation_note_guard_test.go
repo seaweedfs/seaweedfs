@@ -217,6 +217,7 @@ func TestEveryDirtyMapInsertNotesTheChunkMutation(t *testing.T) {
 	wantExtent := []string{
 		"base_install_v3.go WriteBase",
 		"chunk_layer.go installFetchedBlock",
+		"space_back.go landZeroPiece",
 		"walstore.go writeExtentIfCurrent",
 	}
 	if fmt.Sprint(extent) != fmt.Sprint(wantExtent) {

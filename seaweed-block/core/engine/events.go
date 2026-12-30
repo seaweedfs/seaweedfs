@@ -73,6 +73,8 @@ type RecoveryFactsObserved struct {
 	R               uint64 // replica durable boundary
 	S               uint64 // primary WAL tail (recoverable start)
 	H               uint64 // primary head (target)
+	Diverged        bool   // the replica holds entries that the primary never had
+	ObservedAt      uint64 // when Diverged was read, in the replica's session order
 }
 
 func (RecoveryFactsObserved) eventKind() string { return "RecoveryFactsObserved" }
@@ -129,6 +131,7 @@ type SessionClosedCompleted struct {
 	ReplicaID   string
 	SessionID   uint64
 	AchievedLSN uint64
+	ClosedAt    uint64 // when it finished, in the replica's session order
 }
 
 func (SessionClosedCompleted) eventKind() string { return "SessionClosedCompleted" }

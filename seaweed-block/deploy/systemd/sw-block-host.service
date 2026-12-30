@@ -1,0 +1,22 @@
+# The one program of a server that starts its named volumes, `sw-block host`.
+# Set-up: /etc/sw-block/host.json (docs/operations-manual.md, "One program per
+# server starts the named volumes"). Needs sw-block.tmpfiles.conf installed.
+# It runs as root, because it starts units and takes disks; the volumes run as the
+# user in the set-up, each in a unit of its own that is no file.
+[Unit]
+Description=Seaweed Block host program
+Documentation=https://github.com/seaweedfs/seaweedfs
+After=network-online.target local-fs.target systemd-tmpfiles-setup.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/sw-block host
+Restart=always
+RestartSec=2s
+# The volumes are units of their own and go on without the program.
+KillMode=process
+OOMScoreAdjust=-900
+
+[Install]
+WantedBy=multi-user.target

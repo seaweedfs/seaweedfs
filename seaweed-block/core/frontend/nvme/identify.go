@@ -39,6 +39,8 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"math/bits"
+
+	"github.com/seaweedfs/seaweed-block/core/frontend"
 )
 
 // firmwareRevision is Identify Controller's FR and the firmware slot log's FRS1.
@@ -64,6 +66,13 @@ func (s *Session) handleAdminIdentify(req *Request) error {
 		data = s.buildActiveNSList(cmd.NSID)
 	case cnsNSDescriptorList:
 		data = s.buildNSDescriptorList(cmd.NSID)
+	case cnsCommandSetController:
+		if s.handler.discardUnit() == 0 || cmd.D11>>24 != 0 { // the NVM command set only
+			req.resp.Status = MakeStatusField(SCTGeneric, SCInvalidField, true)
+			s.enqueueResponse(&response{resp: req.resp})
+			return nil
+		}
+		data = s.buildIdentifyDiscardLimits()
 	default:
 		req.resp.Status = MakeStatusField(SCTGeneric, SCInvalidField, true)
 		s.enqueueResponse(&response{resp: req.resp})
@@ -222,8 +231,11 @@ func (s *Session) buildIdentifyController() []byte {
 
 	// bytes 520-521: ONCS (Optional NVM Command Support).
 	// D3 fix: V2 sets bits 2+3 (Dataset Mgmt / Write Zeros).
-	// Neither is implemented in T2 → all 0.
-	binary.LittleEndian.PutUint16(buf[520:], 0x0000)
+	// Dataset Management only when the volume gives space back.
+	if s.handler.discardUnit() != 0 {
+		binary.LittleEndian.PutUint16(buf[520:], 1<<2) // Dataset Management
+		buf[111] = 1                                   // CNTRLTYPE: an I/O controller, so the host asks for the limits
+	}
 
 	// byte 525: VWC (Volatile Write Cache). bit 0 = present.
 	// We have ioFlush mapped to Good in ckpt 7; VWC=1 is
@@ -274,6 +286,17 @@ func (s *Session) buildIdentifyController() []byte {
 	return buf
 }
 
+// buildIdentifyDiscardLimits is the NVM command set's Identify Controller data:
+// one range for each discard, and the size limit in blocks (DMRL, DMRSL, DMSL).
+func (s *Session) buildIdentifyDiscardLimits() []byte {
+	buf := make([]byte, identifySize)
+	blocks := frontend.DiscardLimit / s.handler.BlockSize()
+	buf[3] = 1
+	binary.LittleEndian.PutUint32(buf[4:], blocks)
+	binary.LittleEndian.PutUint64(buf[8:], uint64(blocks))
+	return buf
+}
+
 // buildIdentifyNamespace emits the 4 KiB Identify Namespace
 // structure. Per NVMe 1.3 §5.15.2.3. Only NSID=1 is valid in
 // T2; other NSIDs return a zero-filled buffer per spec
@@ -306,6 +329,16 @@ func (s *Session) buildIdentifyNamespace(nsid uint32) []byte {
 	// byte 24: NSFEAT. D4 fix: V2 sets bit 0 (Thin provisioning
 	// / Trim). DSM is skip-list → 0.
 	buf[24] = 0x00
+
+	// bytes 68-71: NPDG and NPDA (preferred granularity and alignment of a
+	// discard, blocks minus one), valid with NSFEAT bit 4: a discard gives
+	// back whole chunks only. DLFEAT stays 0: no zeros are promised.
+	if unit := s.handler.discardUnit() / blockSize; unit > 0 {
+		buf[24] |= 1 << 4
+		n := uint16(min(unit, 1<<16) - 1)
+		binary.LittleEndian.PutUint16(buf[68:], n)
+		binary.LittleEndian.PutUint16(buf[70:], n)
+	}
 
 	// byte 25: NLBAF (Number of LBA Formats minus 1). One format.
 	buf[25] = 0

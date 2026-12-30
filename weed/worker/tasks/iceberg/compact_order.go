@@ -226,16 +226,16 @@ func (o *compactionOrder) cutsAround(entries, outside []iceberg.ManifestEntry) m
 // splitOrderedBin splits a bin whose files are in bound order into runs of
 // consecutive files that stay under targetSize and never cross a cut, so
 // every output covers one contiguous range of the ordering column. The
-// returned entries are the runs too short to reach minFiles: the caller can
+// returned entries are the runs not worth a merge (too few files): the caller can
 // still merge them by size when contiguous ranges are only a preference, or
 // leave them for a later pass when order must hold.
-func splitOrderedBin(bin compactionBin, targetSize int64, minFiles int, cuts map[int]bool) (valid []compactionBin, leftover []iceberg.ManifestEntry) {
+func splitOrderedBin(bin compactionBin, targetSize int64, worth func(compactionBin) bool, cuts map[int]bool) (valid []compactionBin, leftover []iceberg.ManifestEntry) {
 	newBin := func() compactionBin {
 		return compactionBin{PartitionKey: bin.PartitionKey, Partition: bin.Partition, SpecID: bin.SpecID}
 	}
 	current := newBin()
 	flush := func() {
-		if len(current.Entries) >= minFiles {
+		if worth(current) {
 			valid = append(valid, current)
 		} else {
 			leftover = append(leftover, current.Entries...)

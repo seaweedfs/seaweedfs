@@ -91,24 +91,20 @@ func (s3a *S3ApiServer) PutBucketPolicyHandler(w http.ResponseWriter, r *http.Re
 	}
 
 	// Parse and validate policy document
-	var policyDoc policy_engine.PolicyDocument
-	if err := json.Unmarshal(body, &policyDoc); err != nil {
-		glog.Errorf("Failed to parse bucket policy JSON: %v", err)
-		s3err.WriteErrorResponse(w, r, s3err.ErrMalformedPolicy)
-		return
+	var submitted policy_engine.SubmittedPolicy
+	policyDoc := &submitted.PolicyDocument
+	err = json.Unmarshal(body, &submitted)
+	if err == nil {
+		// Validate core policy structure (Effect, Action, etc.)
+		err = policy_engine.ValidatePolicy(policyDoc)
 	}
-
-	// Validate core policy structure (Effect, Action, etc.)
-	if err := policy_engine.ValidatePolicy(&policyDoc); err != nil {
-		glog.Errorf("Policy validation failed: %v", err)
-		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidPolicyDocument)
-		return
+	if err == nil {
+		// Additional bucket policy specific validation
+		err = policy_engine.ValidateBucketPolicy(policyDoc, bucket)
 	}
-
-	// Additional bucket policy specific validation
-	if err := policy_engine.ValidateBucketPolicy(&policyDoc, bucket); err != nil {
-		glog.Errorf("Bucket policy validation failed: %v", err)
-		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidPolicyDocument)
+	if err != nil {
+		glog.V(1).Infof("PutBucketPolicyHandler: policy of bucket %s is refused: %v", bucket, err)
+		s3err.WriteErrorResponseWithMessage(w, r, s3err.ErrMalformedPolicy, "The bucket policy is not valid: "+err.Error())
 		return
 	}
 
@@ -116,7 +112,7 @@ func (s3a *S3ApiServer) PutBucketPolicyHandler(w http.ResponseWriter, r *http.Re
 		return
 	}
 	// Store bucket policy
-	if err := s3a.setBucketPolicy(bucket, &policyDoc); err != nil {
+	if err := s3a.setBucketPolicy(bucket, policyDoc); err != nil {
 		if errors.Is(err, ErrBucketNotFound) {
 			s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchBucket)
 		} else if errors.Is(err, errPublicPolicyBlocked) {
@@ -131,7 +127,7 @@ func (s3a *S3ApiServer) PutBucketPolicyHandler(w http.ResponseWriter, r *http.Re
 	// Immediately load into policy engine to avoid race condition
 	// (The subscription system will also do this async, but we want immediate effect)
 	if s3a.policyEngine != nil {
-		if err := s3a.policyEngine.LoadBucketPolicyFromCache(bucket, &policyDoc); err != nil {
+		if err := s3a.policyEngine.LoadBucketPolicyFromCache(bucket, policyDoc); err != nil {
 			glog.Warningf("Failed to immediately load bucket policy into engine for %s: %v", bucket, err)
 			// Don't fail the request since the subscription will eventually sync it
 		}
@@ -139,7 +135,7 @@ func (s3a *S3ApiServer) PutBucketPolicyHandler(w http.ResponseWriter, r *http.Re
 
 	// Update IAM integration with new bucket policy
 	if s3a.iam != nil && s3a.iam.iamIntegration != nil {
-		if err := s3a.updateBucketPolicyInIAM(bucket, &policyDoc); err != nil {
+		if err := s3a.updateBucketPolicyInIAM(bucket, policyDoc); err != nil {
 			glog.Errorf("Failed to update IAM with bucket policy: %v", err)
 			// Don't fail the request, but log the warning
 		}

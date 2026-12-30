@@ -900,7 +900,7 @@ func TestHandoverClassifiesEveryHandleField(t *testing.T) {
 		},
 		"DirectoryHandle": {
 			"inode": "crosses", "Mutex": "rebuilt", "isFinished": "crosses", "entryStream": "crosses", "entryStreamOffset": "crosses",
-			"lastListedName": "crosses", "snapshotTsNs": "crosses",
+			"lastListedName": "crosses", "snapshotTsNs": "crosses", "left": "dropped",
 		},
 		"inodeLocks": {"mu": "rebuilt", "locks": "crosses", "waiters": "empty", "wakeRefs": "empty", "dead": "rebuilt"},
 		"lockRange":  {"Start": "crosses", "End": "crosses", "Typ": "crosses", "Owner": "crosses", "Pid": "crosses", "IsFlock": "crosses"},

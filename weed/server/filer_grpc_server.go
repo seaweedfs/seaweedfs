@@ -65,7 +65,7 @@ func (fs *FilerServer) fencedFindEntry(ctx context.Context, path util.FullPath) 
 func (fs *FilerServer) committedThroughTsNs() int64 {
 	tsNs := fs.filer.LocalDeliveredThroughTsNs(fs.filer.LogFenceTsNs())
 	if ma := fs.filer.MetaAggregator; ma != nil {
-		tsNs = ma.ClaimThrough(min(tsNs, resolveAggReadHoldTsNs(ma.RemoteLowWatermarkTsNs(), time.Now().UnixNano(), metadataGapSettledHorizon)))
+		tsNs = ma.ClaimThrough(min(tsNs, resolveAggReadHoldTsNs(ma.RemoteLowWatermarkTsNs(), fs.filer.Now().UnixNano(), metadataGapSettledHorizon)))
 	}
 	return tsNs
 }
@@ -142,7 +142,7 @@ func (fs *FilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream file
 		listCtx = filer.WithPrimaryRead(listCtx)
 	} else if !fs.filer.ReadsReplicas(listCtx, util.FullPath(req.Directory)+"/") {
 		// a listing off a replica, which may lag, gets no position
-		snapshotTsNs = fs.listSnapshotTsNs(time.Now().UnixNano())
+		snapshotTsNs = fs.listSnapshotTsNs(fs.filer.Now().UnixNano())
 	}
 	sentSnapshot := false
 	var listErr error
@@ -940,8 +940,8 @@ func failedMutation(i int, err error) *filer_pb.ObjectTransactionResponse {
 // transactedMutation returns the transaction's mutation when it is the only one
 // and writes lock_key, the entry the request's condition is checked on: a PUT
 // or DELETE under the request's condition, or a PATCH_EXTENDED with or without
-// one, or with its own on the same entry. It returns nil otherwise. checked is
-// the entry the condition held on.
+// one. A DELETE or PATCH_EXTENDED may have its own on the same entry. It returns
+// nil otherwise. checked is the entry the condition held on.
 // A delete of a directory lists or deletes its children, and one of a
 // remote-backed file or under a remote mount deletes the remote object unless it
 // keeps it, so those keep their path, as does a patch under a remote mount,
@@ -952,7 +952,7 @@ func (fs *FilerServer) transactedMutation(req *filer_pb.ObjectTransactionRequest
 	}
 	m := req.Mutations[0]
 	lockPath := util.FullPath(req.LockKey)
-	if conditionIsSet(m.Condition) && (m.Type != filer_pb.ObjectMutation_PATCH_EXTENDED || (m.ConditionKey != "" && m.ConditionKey != req.LockKey)) {
+	if conditionIsSet(m.Condition) && (m.Type == filer_pb.ObjectMutation_PUT || (m.ConditionKey != "" && m.ConditionKey != req.LockKey)) {
 		return nil
 	}
 	switch m.Type {
@@ -1022,25 +1022,27 @@ func (fs *FilerServer) putInTransaction(ctx context.Context, req *filer_pb.Objec
 // deleteInTransaction applies the DELETE of the file the request's condition
 // held on in one store transaction with the condition's check, retried while
 // the store refuses the commit for a concurrent write, so a file another filer
-// wrote or replaced since the check fails the condition instead of being
-// deleted. Nothing there is nothing to delete, as before. The event and the
-// chunk deletion wait for the commit. A remote-backed file is deleted here only
-// when the delete keeps its remote object.
+// wrote or replaced since the check fails the condition, or the delete's own,
+// instead of being deleted. Nothing there is nothing to delete, as before. The
+// event and the chunk deletion wait for the commit. A remote-backed file is
+// deleted here only when the delete keeps its remote object.
 func (fs *FilerServer) deleteInTransaction(ctx context.Context, req *filer_pb.ObjectTransactionRequest, m *filer_pb.ObjectMutation) (*filer_pb.ObjectTransactionResponse, error) {
 	fullpath := util.NewFullPath(m.Directory, m.Name)
 	if m.KeepRemoteObject {
 		ctx = filer.WithKeepRemoteObject(ctx)
 	}
 	var deleted *filer.Entry
+	var deleteRefused bool
 	uncertain, err := fs.runEntryTransaction(ctx, fullpath, func(ctx context.Context) error {
-		deleted = nil
+		deleted, deleteRefused = nil, false
 		entry, err := fs.filer.FindEntryWithoutRemoteFetch(ctx, fullpath)
 		if errors.Is(err, filer_pb.ErrNotFound) {
 			entry = nil
 		} else if err != nil {
 			return fmt.Errorf("find entry %s: %w", fullpath, err)
 		}
-		if entry != nil && writeConditionSatisfied(req.Condition, entry) {
+		if entry != nil && writeConditionSatisfied(req.Condition, entry) &&
+			(!conditionIsSet(m.Condition) || writeConditionSatisfied(m.Condition, entry)) {
 			if entry.IsDirectory() || entry.Remote != nil && !m.KeepRemoteObject {
 				// Answered as an error that is not recorded: a retry finds the
 				// directory or the remote-backed file and takes its path.
@@ -1061,8 +1063,15 @@ func (fs *FilerServer) deleteInTransaction(ctx context.Context, req *filer_pb.Ob
 		if !writeConditionSatisfied(req.Condition, entry) {
 			return fmt.Errorf("%s: %w", fullpath, filer_pb.ErrPreconditionFailed)
 		}
+		if conditionIsSet(m.Condition) && !writeConditionSatisfied(m.Condition, entry) {
+			deleteRefused = true
+			return filer_pb.ErrPreconditionFailed
+		}
 		return nil
 	})
+	if deleteRefused {
+		return failedMutation(0, err), nil
+	}
 	if err == nil && deleted != nil {
 		fs.filer.AnnounceDeletedEntry(ctx, deleted, m.IsDeleteData, req.IsFromOtherCluster, req.Signatures)
 	} else if err == nil {

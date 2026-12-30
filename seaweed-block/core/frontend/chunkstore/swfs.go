@@ -14,6 +14,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
@@ -80,6 +81,51 @@ func (c *SWFS) SetRequireStoreSync(on bool) {
 func storeNotSynced(path string) error {
 	return catErr(CodeStoreNotSynced, true, storage.ErrChunkStoreNotSynced,
 		"the filer's storage rule for %q does not fsync: a committed checkpoint could be lost by a power cut of a store node; this object was not posted; cure: weed shell fs.configure -locationPrefix=%s -fsync=true -apply, then only a cut that commits data clears it (an explicit cut bypasses the hold; an automatic one waits at least the cut timer); a refused named-start-from is run again", path, path)
+}
+
+// placementOnlyKey asks AssignVolume for the rule of a path alone: the filer
+// answers without the master and without room, and gives out no file id
+// (filer_pb.PlacementOnlyKey of SeaweedFS 4.58 and later; an
+// older filer makes an assignment, whose file id is not used).
+const placementOnlyKey = "weed-placement-only"
+
+// recordSyncWait bounds the question of RecordSync.
+const recordSyncWait = 5 * time.Second
+
+// RecordSync asks the filer whether its rule for the record at p fsyncs. Only
+// a clear yes is nil: a create, a claim and a restore promise a record that a
+// power cut of the store must not take back.
+func (c *SWFS) RecordSync(ctx context.Context, p string) error {
+	ctx, cancel := context.WithTimeout(ctx, recordSyncWait)
+	defer cancel()
+	ar, err := c.fc.AssignVolume(metadata.AppendToOutgoingContext(ctx, placementOnlyKey, "true"), &filerpb.AssignVolumeRequest{
+		Count:            1,
+		Collection:       c.cfg.Collection,
+		Replication:      c.cfg.Replication,
+		Path:             p,
+		ExpectedDataSize: 1, // an older filer's master keeps this much free, not its own estimate of 1 MiB
+	})
+	if err == nil && ar.GetError() != "" {
+		err = errors.New(ar.GetError())
+	}
+	if err != nil {
+		return catErr(CodeStoreSyncUnknown, true, err, "the filer did not say whether its storage rule for %q fsyncs; this try sent nothing; try again when the store answers", p)
+	}
+	if !ar.GetFsync() {
+		return catErr(CodeStoreNotSynced, true, storage.ErrChunkStoreNotSynced,
+			"the filer's storage rule for %q does not fsync: a power cut of a store node could take the volume's record back; this try sent nothing; cure: weed shell fs.configure -locationPrefix=%s -fsync=true -apply (a narrower rule that turns it off must go), then try again", p, c.cfg.AssignPath)
+	}
+	return nil
+}
+
+// recordSync asks f, a filer that can be asked, for the record at p.
+func recordSync(ctx context.Context, f Filer, p string) error {
+	if a, ok := f.(interface {
+		RecordSync(context.Context, string) error
+	}); ok {
+		return a.RecordSync(ctx, p)
+	}
+	return nil // an in-memory filer has no storage rules
 }
 
 // filerNotFoundText is the text of seaweed-mono's filer_pb.ErrNotFound

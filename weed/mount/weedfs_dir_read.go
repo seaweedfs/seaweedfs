@@ -47,6 +47,7 @@ type DirectoryHandle struct {
 	// offset was sent with: where the listing the offset comes from had reached.
 	lastListedName string
 	snapshotTsNs   int64 // snapshot timestamp for consistent readdir in direct mode
+	left           bool  // the filer has the directory at another path than this mount
 }
 
 func (dh *DirectoryHandle) reset() {
@@ -236,21 +237,17 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 	defer dh.Unlock()
 
 	// So does a rename by another client, and its event comes a moment later.
-	var at util.FullPath
 	for {
-		if code = wfs.readDirectory(ctx, input, out, dh, at, isPlusMode); code != nameLost {
-			return code
-		}
-		if at, code = wfs.awaitDirPath(ctx, input.NodeId); code != fuse.OK {
+		if code = wfs.readDirectory(ctx, input, out, dh, isPlusMode); code != nameLost {
 			return code
 		}
 	}
 }
 
-// readDirectory is doReadDirectory with the locks held, of the directory that the
-// filer has at that path if one is given, and else at its path here. The status is
-// nameLost, with nothing in the reply, if the filer does not have it there.
-func (wfs *WFS) readDirectory(ctx context.Context, input *fuse.ReadIn, out DirEntrySink, dh *DirectoryHandle, at util.FullPath, isPlusMode bool) (code fuse.Status) {
+// readDirectory is doReadDirectory with the locks held. The status is nameLost, with
+// nothing in the reply, if the filer turns out not to have the directory where it was
+// listed. The handle keeps that, and the next call first asks where it is.
+func (wfs *WFS) readDirectory(ctx context.Context, input *fuse.ReadIn, out DirEntrySink, dh *DirectoryHandle, isPlusMode bool) (code fuse.Status) {
 	listingCtx := filer_pb.WithChunksOmitted(ctx)
 
 	if input.Offset == 0 {
@@ -266,15 +263,22 @@ func (wfs *WFS) readDirectory(ctx context.Context, input *fuse.ReadIn, out DirEn
 		return fuse.OK
 	}
 
+	var at util.FullPath // where the filer has the directory
+	if dh.left {
+		if at, code = wfs.awaitDirPath(ctx, input.NodeId); code != fuse.OK {
+			return code
+		}
+	}
 	moves := wfs.inodeToPath.DirMoves()
 	dirPath, code := wfs.inodeToPath.GetPath(input.NodeId)
 	if code != fuse.OK {
 		return wfs.pathlessDirStatus(input.NodeId, code)
 	}
 	wfs.inodeToPath.TouchDirectory(dirPath)
-	if at == "" {
+	if !dh.left {
 		at = dirPath
 	}
+	dh.left = at != dirPath
 
 	inDir := string(dirPath.Child(""))
 	var dirEntry fuse.DirEntry
@@ -329,8 +333,12 @@ func (wfs *WFS) readDirectory(ctx context.Context, input *fuse.ReadIn, out DirEn
 	}()
 	startsWithDots := input.Offset < directoryStreamBaseOffset
 	defer func() {
+		if code != nameLost {
+			return
+		}
+		dh.left = true
 		// What the reply has goes out, and the next request asks for the rest.
-		if code == nameLost && (startsWithDots || len(sentNames) > 0) {
+		if startsWithDots || len(sentNames) > 0 {
 			code = fuse.OK
 		}
 	}()
@@ -377,7 +385,9 @@ func (wfs *WFS) readDirectory(ctx context.Context, input *fuse.ReadIn, out DirEn
 			if !namesOnly {
 				if fh, found := wfs.fhMap.FindFileHandle(inode); found {
 					glog.V(4).Infof("readdir opened file %s", childPath)
-					entry = filer.FromPbEntry(string(dirPath), fh.GetEntry().GetEntry())
+					if opened := fh.GetEntry().filerEntry(string(dirPath)); opened != nil {
+						entry = opened
+					}
 				}
 				wfs.outputFilerEntry(entryOut, inode, entry)
 				replied = append(replied, inode)
@@ -441,8 +451,11 @@ func (wfs *WFS) readDirectory(ctx context.Context, input *fuse.ReadIn, out DirEn
 			skipCount := int64(input.Offset - dh.entryStreamOffset)
 
 			if err := wfs.ensureDirectoryVisited(ctx, dirPath); err != nil {
+				if errors.Is(err, meta_cache.ErrDirectoryLeft) {
+					return nameLost
+				}
 				var tooLarge *meta_cache.DirectoryTooLargeError
-				if errors.As(err, &tooLarge) || errors.Is(err, meta_cache.ErrDirectoryLeft) {
+				if errors.As(err, &tooLarge) {
 					return wfs.readDirectoryDirect(ctx, input, out, dh, dirPath, processEachEntryFn)
 				}
 				var refused *meta_cache.LocalStoreError
@@ -510,8 +523,11 @@ func (wfs *WFS) readDirectory(ctx context.Context, input *fuse.ReadIn, out DirEn
 
 		// Cache exhausted, load next batch
 		if err := wfs.ensureDirectoryVisited(ctx, dirPath); err != nil {
+			if errors.Is(err, meta_cache.ErrDirectoryLeft) {
+				return nameLost
+			}
 			var tooLarge *meta_cache.DirectoryTooLargeError
-			if errors.As(err, &tooLarge) || errors.Is(err, meta_cache.ErrDirectoryLeft) {
+			if errors.As(err, &tooLarge) {
 				return wfs.readDirectoryDirect(ctx, &resumed, out, dh, dirPath, processEachEntryFn)
 			}
 			var refused *meta_cache.LocalStoreError

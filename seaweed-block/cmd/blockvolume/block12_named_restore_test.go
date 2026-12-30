@@ -241,6 +241,8 @@ func TestOpenNamedDurableRunsTheRestore(t *testing.T) {
 	}{
 		"refused for good":          {fmt.Errorf("%w: moved", durable.ErrNamedOpeningRefused), exitWorkspaceSuperseded, "opening_refused", "the restore of named volume"},
 		"the write refused or lost": {fmt.Errorf("%w: no answer", durable.ErrOpeningStopped), exitWorkspaceRetry, "opening_stopped", "ON THE SAME --durable-root"},
+		"the store does not sync":   {&chunkstore.CatalogError{Code: "store_not_synced", Message: "this try sent nothing"}, exitWorkspaceSuperseded, "store_not_synced", "this try"},
+		"the store did not say so":  {&chunkstore.CatalogError{Code: "store_sync_unknown", Message: "this try sent nothing"}, exitWorkspaceRetry, "store_sync_unknown", "this try"},
 		"another failure":           {errors.New("seed failed"), 1, "named_open_failed", "the restore of named volume"},
 	} {
 		out := openNamedDurable(context.Background(), &fakeNamedRestorer{err: c.err}, f)

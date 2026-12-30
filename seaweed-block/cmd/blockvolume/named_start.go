@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/storage"
@@ -36,6 +38,26 @@ type namedStart struct {
 // exit 78. A store that cannot be reached, a local copy that cannot be
 // examined, or an opening write refused or unanswered, is the restartable 75.
 func startNamedVolume(ctx context.Context, f *flags, dial func(chunkFlags) (chunkWiring, error)) (namedStart, *workspaceExit) {
+	if refused := f.startedByHand(); refused != nil {
+		return namedStart{}, refused
+	}
+	// The volume's lock, held from here to the end; the disk; the reading of the
+	// wish that decides; the hold; the record; the guard; only then its directory.
+	if err := f.hold.Take(f.volumeLockDirTestOnly, f.volumeID); err != nil {
+		return namedStart{}, &workspaceExit{code: 1, reason: "named_open_failed", detail: fmt.Sprintf("named volume %q did not open: %v", f.namedVolume, err)}
+	}
+	if f.disk != nil {
+		if err := f.disk.open(); err != nil {
+			return namedStart{}, diskExit(err)
+		}
+		f.durableRoot = fdPath(f.disk.baseFD)
+	}
+	if err := f.checkWish(); err != nil {
+		return namedStart{}, wishExit(err)
+	}
+	if refused := f.checkHold(); refused != nil {
+		return namedStart{}, refused
+	}
 	chunk, err := dial(f.chunk)
 	if err != nil {
 		return namedStart{}, &workspaceExit{code: exitWorkspaceRetry, reason: "named_store_unavailable",
@@ -46,6 +68,9 @@ func startNamedVolume(ctx context.Context, f *flags, dial func(chunkFlags) (chun
 	cancel()
 	if err != nil {
 		_ = chunk.close()
+		if refused := wishExit(err); refused != nil {
+			return namedStart{}, refused
+		}
 		if errors.Is(err, errNamedRecordAbsentAtRestart) {
 			return namedStart{}, &workspaceExit{code: exitWorkspaceRetry, reason: "named_record_absent",
 				detail: err.Error() + "; nothing was created, seeded or claimed; the unit starts it again and the next start reads again"}
@@ -60,7 +85,21 @@ func startNamedVolume(ctx context.Context, f *flags, dial func(chunkFlags) (chun
 		return namedStart{}, &workspaceExit{code: exitWorkspaceRetry, reason: "named_store_unavailable",
 			detail: fmt.Sprintf("the record of named volume %q cannot be read: %v", f.namedVolume, err)}
 	}
-	f.durableRoot = o.root
+	if err := f.hold.Guard(filepath.Join(guardDir, o.ref.ID.String()), f.wishFile != ""); err != nil {
+		_ = chunk.close()
+		return namedStart{}, wishExit(err)
+	}
+	f.durableRoot, f.namedOpen = o.root, o.at
+	if f.disk != nil {
+		if f.durableRoot, err = f.disk.holdVolume(o.ref.ID.String()); err != nil {
+			_ = chunk.close()
+			return namedStart{}, diskExit(err)
+		}
+	}
+	if err := f.note.take(f.volumeLockDirTestOnly, o.ref.ID.String()); err != nil {
+		_ = chunk.close()
+		return namedStart{}, &workspaceExit{code: exitWorkspaceRetry, reason: "restart_note_stuck", detail: err.Error() + "; the volume was not opened"}
+	}
 	f.durableBlocks, f.durableBlockSize = uint(o.blocks), uint(o.blockSize)
 	return namedStart{chunk: chunk, open: o}, nil
 }
@@ -93,12 +132,21 @@ type namedOpener interface {
 // failure (1).
 func openNamedDurable(ctx context.Context, dp namedOpener, f flags) *workspaceExit {
 	if _, err := dp.EnsureStorage(f.volumeID); err != nil {
+		if refused := diskExit(err); refused != nil {
+			return refused
+		}
 		return &workspaceExit{code: 1, reason: "named_open_failed", detail: fmt.Sprintf("the local store of named volume %q did not open: %v", f.namedVolume, err)}
 	}
 	if r := f.namedRestore; r != nil {
 		return openNamedRestore(ctx, dp, f, *r)
 	}
 	err := dp.OpenAt(ctx, f.volumeID, f.namedOpen)
+	if refused := diskExit(err); refused != nil {
+		return refused
+	}
+	if refused := storeSyncExit(f.namedVolume, err); refused != nil {
+		return refused
+	}
 	switch {
 	case err == nil:
 		return nil
@@ -112,6 +160,19 @@ func openNamedDurable(ctx context.Context, dp namedOpener, f flags) *workspaceEx
 	return &workspaceExit{code: 1, reason: "named_open_failed", detail: fmt.Sprintf("named volume %q did not open: %v", f.namedVolume, err)}
 }
 
+// storeSyncExit is the exit of an opening whose claim or restore was not sent
+// because the store does not sync the record (78: the rule must be set) or did
+// not say so (75: the next start asks again); nil for any other error.
+func storeSyncExit(name string, err error) *workspaceExit {
+	switch code := chunkstore.CodeOf(err); code {
+	case chunkstore.CodeStoreNotSynced:
+		return &workspaceExit{code: exitWorkspaceSuperseded, reason: code, detail: fmt.Sprintf("named volume %q did not open: %v", name, err)}
+	case chunkstore.CodeStoreSyncUnknown:
+		return &workspaceExit{code: exitWorkspaceRetry, reason: code, detail: fmt.Sprintf("named volume %q did not open: %v", name, err)}
+	}
+	return nil
+}
+
 // openNamedRestore is the opening of the operator's restore: the
 // provider's RecoverAt with the restore as typed, never the claim. Its exits
 // are the opening's; the restore's arguments, the fence statement among
@@ -120,6 +181,12 @@ func openNamedDurable(ctx context.Context, dp namedOpener, f flags) *workspaceEx
 // one the write carried).
 func openNamedRestore(ctx context.Context, dp namedOpener, f flags, r layout.Restore) *workspaceExit {
 	err := dp.RecoverAt(ctx, f.volumeID, r)
+	if refused := diskExit(err); refused != nil {
+		return refused
+	}
+	if refused := storeSyncExit(f.namedVolume, err); refused != nil {
+		return refused
+	}
 	switch {
 	case err == nil:
 		return nil

@@ -75,7 +75,8 @@ func TestS3IamExportAndImportCarryPolicies(t *testing.T) {
 }
 
 func TestS3IamImportWritesNothingWhenAPolicyIsInvalid(t *testing.T) {
-	for _, broken := range []string{`{`, `null`, `{"Version":"2012-10-17","Statement":[]}`} {
+	for _, broken := range []string{`{`, `null`, `{"Version":"2012-10-17","Statement":[]}`,
+		`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*","Conditions":{"IpAddress":{"aws:SourceIp":"10.0.0.0/8"}}}]}`} {
 		backup := filepath.Join(t.TempDir(), "backup.json")
 		content, err := json.Marshal(map[string]any{
 			"identities": []map[string]string{{"name": "alice"}},

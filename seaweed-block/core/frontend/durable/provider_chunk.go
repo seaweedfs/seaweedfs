@@ -989,6 +989,12 @@ const (
 	// and a level (x > 0), the next automatic attempt waits this long (the
 	// named volume's default T).
 	chunkLocalRoomRetry = NamedCutTimerDefault
+	// A timer T longer than these does not lengthen the first due time after
+	// a start (startCutWithin) or the wait after a failed attempt that sent
+	// objects or found no local room (maxFailedSendWait).
+	startCutWithin      = NamedCutTimerDefault
+	firstFailedSendWait = 10 * time.Minute
+	maxFailedSendWait   = time.Hour
 )
 
 // cutPolicy decides when an automatic cut is due. The remote holds
@@ -1005,10 +1011,13 @@ const (
 //   - the dirty-chunk count never triggers a cut;
 //   - automatic cuts are at least minSpacing apart (explicit ones are not
 //     subject to it);
+//   - the first timer cut after a start is due within min(T, 5 min): a start
+//     does not know how old the last cut is;
 //   - after an unsuccessful sending attempt (a failure or a yield that
 //     sent any object), neither the periodic/distance loop nor the
-//     scheduled snapshot loop retries before T (chunkLocalRoomRetry, 5 min,
-//     when T = 0), in the same live process. This bounds attempts, not
+//     scheduled snapshot loop retries before 10, then 20, 40 and
+//     60 min, never longer than T (failedSendWait; 5 min when T = 0; any
+//     successful cut ends the count), in the same live process. This bounds attempts, not
 //     bytes, successes, operator cuts or starts; the T = 0 dirty-start
 //     maintenance kick is outside these loops. A failed cut that sent nothing resets nothing and
 //     is retried after a backoff doubling from backoffMin to backoffMax; any later successful cut (a
@@ -1020,10 +1029,10 @@ const (
 //     admitted in due order; the wait lasts until a cut succeeds;
 //   - a failed attempt with a SAVE cause anywhere in its error (the save
 //     budget, the saver slot, the host COW budget) that sent nothing keeps
-//     the backoff; one that sent objects waits T as any other.
+//     the backoff; one that sent objects waits as any other.
 //   - a local_room abort (the side file would take the free-space reserve)
-//     retries at the timer T, or chunkLocalRoomRetry when T = 0: each
-//     attempt stages the dirty set again.
+//     retries after failedSendWait too: each attempt stages the dirty set
+//     again.
 type cutPolicy struct {
 	interval, minSpacing, backoffMin, backoffMax time.Duration
 	distance                                     uint64 // level threshold in blocks; 0: off
@@ -1043,16 +1052,20 @@ const NamedCutTimerDefault = 5 * time.Minute
 // Where a volume's cut timer came from (ChunkStatus.CutTimerSource).
 const (
 	CutTimerFromFlag     = "flag"
+	CutTimerFromLimit    = "unsaved-limit"
 	CutTimerNamedDefault = "named-default"
 	CutTimerDefault      = "default"
 )
 
 // cutTimerFor is the one place that decides a volume's cut timer T and
-// its source: a set interval holds for every volume (0 explicitly set:
+// its source: an unsaved limit gives its own (timerForLimit); a set interval
+// holds for every volume (0 explicitly set:
 // off, named volumes included); otherwise a named (born) volume gets
 // NamedCutTimerDefault and any other volume (the released line's) none.
 func (p *DurableProvider) cutTimerFor(born bool) (time.Duration, string) {
 	switch {
+	case p.cfg.ChunkUnsavedLimit > 0:
+		return timerForLimit(p.cfg.ChunkUnsavedLimit), CutTimerFromLimit
 	case p.cfg.ChunkCaptureIntervalSet || p.cfg.ChunkCaptureInterval != 0:
 		return p.cfg.ChunkCaptureInterval, CutTimerFromFlag
 	case born:
@@ -1142,6 +1155,7 @@ type cutSchedule struct {
 	slotWaitSince time.Time // first refusal for held host slots since the last success; zero when not waiting
 	slotWaits     uint64    // automatic cuts refused for held host slots
 	yields        uint64    // automatic cut attempts that yielded their slot to a waiting cut
+	failedSends   int       // failed attempts since the last success that wait failedSendWait
 }
 
 // observe takes in, at now, the latest cut the layer reports (any
@@ -1163,6 +1177,7 @@ func (s cutSchedule) observe(seq uint64, now time.Time) cutSchedule {
 	if !s.failedAt.IsZero() && seq != s.failedSeenSeq {
 		s.backoff, s.retryAt, s.failedAt = 0, time.Time{}, time.Time{}
 	}
+	s.failedSends = 0
 	return s
 }
 
@@ -1212,7 +1227,7 @@ func (pol cutPolicy) after(s cutSchedule, start, end time.Time, err error, seq u
 		s.seenSeq = seq
 		s.firstDue = time.Time{}
 		s.slotWaitSince = time.Time{}
-		s.backoff, s.retryAt, s.failedAt = 0, time.Time{}, time.Time{}
+		s.backoff, s.retryAt, s.failedAt, s.failedSends = 0, time.Time{}, time.Time{}, 0
 		if end.After(s.lastSuccess) {
 			s.lastSuccess = end
 		}
@@ -1220,11 +1235,10 @@ func (pol cutPolicy) after(s cutSchedule, start, end time.Time, err error, seq u
 	}
 	if errors.Is(err, storage.ErrCutLocalRoom) {
 		// Each attempt stages the dirty set again before it meets the
-		// reserve: the retry follows the timer T, not the doubling backoff.
-		wait := pol.interval
-		if wait <= 0 {
-			wait = chunkLocalRoomRetry
-		}
+		// reserve: the retry waits as after a failed send, not the doubling
+		// backoff.
+		s.failedSends++
+		wait := failedSendWait(pol.interval, s.failedSends)
 		s.backoff, s.failedAt, s.retryAt, s.failedSeenSeq = wait, end, end.Add(wait), seq
 		return s
 	}
@@ -1241,13 +1255,16 @@ func (pol cutPolicy) after(s cutSchedule, start, end time.Time, err error, seq u
 }
 
 // afterStaging: a failed attempt that sent any object (sent > 0: the PUTs it
-// issued, a lost reply included) waits the timer T before the next,
-// whatever its cause (chunkLocalRoomRetry when T = 0): nothing it sent is
-// reused. An attempt that sent nothing keeps the back-off.
+// issued, a lost reply included) waits failedSendWait before the next,
+// whatever its cause: nothing it sent is reused. An attempt that sent nothing
+// keeps the back-off.
 func (pol cutPolicy) afterStaging(s cutSchedule, start, end time.Time, err error, seq, sent uint64) cutSchedule {
 	s = pol.after(s, start, end, err, seq)
 	if failedSend(err, sent) {
-		if t := end.Add(failedSendWait(pol.interval)); t.After(s.retryAt) {
+		if !errors.Is(err, storage.ErrCutLocalRoom) { // after counted it
+			s.failedSends++
+		}
+		if t := end.Add(failedSendWait(pol.interval, s.failedSends)); t.After(s.retryAt) {
 			s.retryAt = t
 		}
 	}
@@ -1260,24 +1277,45 @@ func failedSend(err error, sent uint64) bool {
 	return err != nil && sent > 0
 }
 
+// sendHold is what the failed attempts of a volume leave to both its loops.
+type sendHold struct {
+	until  time.Time // no automatic attempt before it (zero: none)
+	failed int       // the failed attempts that count for failedSendWait
+	seq    uint64    // the layer's CutSeq after the last of them: any later success ends the count
+}
+
 // holdSends sets volumeID's 'not before' for automatic cuts to until (never
-// earlier than it is). Both loops of the volume read it: after an
-// unsuccessful sending attempt neither loop retries before T, in the same
-// live process (attempts, not bytes).
-func (p *DurableProvider) holdSends(volumeID string, until time.Time) {
+// earlier than it is) and its count of failed attempts. Both loops of the
+// volume read it: after an unsuccessful sending attempt neither loop retries
+// before it, in the same live process (attempts, not bytes).
+func (p *DurableProvider) holdSends(volumeID string, until time.Time, failed int, seq uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.sendHold == nil {
-		p.sendHold = map[string]time.Time{}
+		p.sendHold = map[string]sendHold{}
 	}
-	if until.After(p.sendHold[volumeID]) {
-		p.sendHold[volumeID] = until
+	h := p.sendHold[volumeID]
+	h.failed, h.seq = failed, seq
+	if until.After(h.until) {
+		h.until = until
 	}
+	p.sendHold[volumeID] = h
+}
+
+// failedSends is the number of volumeID's failed attempts, of both loops,
+// since the last success; seq is the layer's CutSeq now.
+func (p *DurableProvider) failedSends(volumeID string, seq uint64) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if h := p.sendHold[volumeID]; h.seq == seq {
+		return h.failed
+	}
+	return 0
 }
 
 // autoSendLock is volumeID's lock over one automatic attempt: the hold is
 // checked, the attempt runs and the hold is updated under it, so the two
-// loops of a volume never both send within T.
+// loops of a volume never both send within failedSendWait.
 func (p *DurableProvider) autoSendLock(volumeID string) *sync.Mutex {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -1296,26 +1334,35 @@ func (p *DurableProvider) autoSendLock(volumeID string) *sync.Mutex {
 func (p *DurableProvider) sendsHeldUntil(volumeID string) time.Time {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.sendHold[volumeID]
+	return p.sendHold[volumeID].until
 }
 
-// failedSendWait is the wait after a failed attempt that sent objects: the
-// timer T, or chunkLocalRoomRetry when T = 0.
-func failedSendWait(interval time.Duration) time.Duration {
+// failedSendWait is the wait after the n-th failed attempt in a row that sent
+// objects or found no local room: firstFailedSendWait, doubling up to
+// maxFailedSendWait and never longer than T, or chunkLocalRoomRetry when T = 0.
+// Nothing that a failed attempt sent is used again, so the waits grow.
+func failedSendWait(interval time.Duration, n int) time.Duration {
 	if interval <= 0 {
 		return chunkLocalRoomRetry
 	}
-	return interval
+	wait := firstFailedSendWait
+	for ; n > 1 && wait < maxFailedSendWait; n-- {
+		wait *= 2
+	}
+	return min(wait, interval, maxFailedSendWait)
 }
 
 // initialCutSchedule starts a fresh schedule at now; seq is the layer's
-// CutSeq at start, so a cut already made is not taken in as new.
+// CutSeq at start, so a cut already made is not taken in as new. The first
+// timer cut is due within min(T, startCutWithin).
 func initialCutSchedule(volumeID string, interval time.Duration, now time.Time, stagger bool, seq uint64) cutSchedule {
 	s := cutSchedule{lastSuccess: now, seenSeq: seq}
 	if stagger && interval > 0 {
-		phase := hostlimit.Phase(volumeID, interval)
+		phase := hostlimit.Phase(volumeID, min(interval, startCutWithin))
 		startup := hostlimit.Phase(volumeID+":startup", min(interval, 10*time.Second))
 		s.firstDue = now.Add(max(phase, startup))
+	} else if interval > startCutWithin {
+		s.firstDue = now.Add(startCutWithin)
 	}
 	return s
 }
@@ -1485,9 +1532,14 @@ func (p *DurableProvider) chunkLoop(ctx context.Context, volumeID string, layer 
 		}
 		end := time.Now()
 		sent := after.PutsIssued - putsBefore
+		s.failedSends = p.failedSends(volumeID, after.CutSeq) // the snapshots' too
 		s = pol.afterStaging(s, start, end, err, after.CutSeq, sent)
-		if failedSend(err, sent) {
-			p.holdSends(volumeID, end.Add(failedSendWait(pol.interval)))
+		if s.failedSends > 0 {
+			until := time.Time{}
+			if failedSend(err, sent) {
+				until = end.Add(failedSendWait(pol.interval, s.failedSends))
+			}
+			p.holdSends(volumeID, until, s.failedSends, after.CutSeq)
 		}
 		lock.Unlock()
 		wait.record(s, ticket)
@@ -1588,6 +1640,11 @@ func (p *DurableProvider) chunkBackground(ctx context.Context, cancel context.Ca
 		case <-timer.C:
 			if layer.Fenced() {
 				cancel()
+			}
+			// The look that keeps an idle volume's age at zero, also while a
+			// long cut runs or with the timer off.
+			if u, ok := layer.(storage.ChunkUnsaved); ok {
+				u.Unsaved()
 			}
 		}
 	}
@@ -2099,6 +2156,18 @@ func (p *DurableProvider) CutVolume(ctx context.Context, volumeID string, minLSN
 		return storage.ChunkCutResult{}, fmt.Errorf("durable: cut of %s reached LSN %d, below %d", volumeID, r.H, minLSN)
 	}
 	return r, nil
+}
+
+// CutTicket is a place in the host's queue of cuts, beside those of the timers;
+// nil when no host limit is set. WithTicket gives it to the cut.
+func (p *DurableProvider) CutTicket(dueHostNs int64) (*hostlimit.Ticket, error) {
+	taker, ok := p.cfg.ChunkBudget.(interface {
+		TakeTicket(dueHostNs int64) (*hostlimit.Ticket, error)
+	})
+	if !ok {
+		return nil, nil
+	}
+	return taker.TakeTicket(dueHostNs)
 }
 
 // AdmitManualCut reserves capture without queueing. The control owns the

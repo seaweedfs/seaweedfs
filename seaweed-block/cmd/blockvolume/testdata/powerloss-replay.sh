@@ -6,8 +6,11 @@
 #
 #   powerloss-replay.sh REPLAY_LOG WORKDIR -- TEST_COMMAND...
 #
-# The test runs with SWBLOCK_REPLAY_ROOT (an ext4 mount on dm-log-writes),
-# SWBLOCK_REPLAY_LOGS and SWBLOCK_REPLAY_CUT, a helper with two steps:
+# The test runs with SWBLOCK_REPLAY_ROOT (a mount on dm-log-writes, ext4 or,
+# with SWBLOCK_REPLAY_FS=xfs, XFS),
+# SWBLOCK_REPLAY_LOGS and SWBLOCK_REPLAY_CUT, a helper with three steps:
+#   flush   sends the disk a cache flush and commits no journal: what was
+#           written back before it is in the log
 #   mark    marks the current log 'acknowledged'
 #   replay  unmounts, replays the current log only up to that mark onto a
 #           fresh device, puts a new log-writes layer on it and mounts it at
@@ -19,7 +22,12 @@ replayer=$(realpath "${1:?replay-log}")
 work=$(realpath "${2:?existing empty work dir}")
 [ "${3:-}" = -- ] || { echo "usage: $0 REPLAY_LOG WORKDIR -- TEST_COMMAND..." >&2; exit 2; }
 shift 3
-for c in losetup dmsetup mkfs.ext4 mount umount mountpoint blockdev truncate; do command -v "$c" >/dev/null; done
+case ${SWBLOCK_REPLAY_FS:=ext4} in
+  ext4) mkfs="mkfs.ext4 -q -F -E lazy_itable_init=0,lazy_journal_init=0" ;;
+  xfs) mkfs="mkfs.xfs -q -f" ;;
+  *) echo "SWBLOCK_REPLAY_FS is ext4 or xfs" >&2; exit 2 ;;
+esac
+for c in losetup dmsetup "${mkfs%% *}" mount umount mountpoint blockdev truncate; do command -v "$c" >/dev/null; done
 dmsetup targets | awk '$1=="log-writes"{f=1} END{exit !f}' || { echo "dm-log-writes unavailable" >&2; exit 2; }
 mkdir "$work/mnt" "$work/logs"
 name=swb-powerloss-$$
@@ -38,7 +46,7 @@ layer() {
 }
 truncate -s 1G "$work/data-0.img"
 layer 0 "$work/data-0.img"
-mkfs.ext4 -q -F -E lazy_itable_init=0,lazy_journal_init=0 "/dev/mapper/$name-0"
+$mkfs "/dev/mapper/$name-0"
 mount "/dev/mapper/$name-0" "$work/mnt"
 
 cat > "$work/cut" <<EOF
@@ -46,6 +54,8 @@ cat > "$work/cut" <<EOF
 set -euo pipefail
 read -r k log < "$work/current"
 case "\${1:-}" in
+  flush)
+    sync "/dev/mapper/$name-\$k" ;;
   mark)
     dmsetup message "$name-\$k" 0 mark acknowledged
     echo "marked layer \$k" ;;
@@ -64,7 +74,7 @@ case "\${1:-}" in
     layer "\$n" "$work/data-\$n.img"
     mount "/dev/mapper/$name-\$n" "$work/mnt"
     echo "replayed to mark onto layer \$n" ;;
-  *) echo "usage: cut mark|replay" >&2; exit 2 ;;
+  *) echo "usage: cut flush|mark|replay" >&2; exit 2 ;;
 esac
 EOF
 chmod 700 "$work/cut"

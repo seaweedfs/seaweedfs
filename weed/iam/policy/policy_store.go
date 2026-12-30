@@ -14,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -258,6 +259,10 @@ func (s *FilerPolicyStore) GetPolicy(ctx context.Context, filerAddress string, n
 	var policyData []byte
 	err := s.withFilerClient(filerAddress, func(client filer_pb.SeaweedFilerClient) error {
 		for _, fileName := range s.getPolicyLookupFileNames(name) {
+			// The filer resolves "..", so the name could leave basePath.
+			if !util.JoinPath(s.basePath, fileName).IsUnder(util.JoinPath(s.basePath)) {
+				continue
+			}
 			request := &filer_pb.LookupDirectoryEntryRequest{
 				Directory: s.basePath,
 				Name:      fileName,

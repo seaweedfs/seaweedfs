@@ -67,7 +67,7 @@ func (h *Handler) Descriptor() *plugin_pb.JobTypeDescriptor {
 		DisplayName:       "Iceberg Maintenance",
 		Description:       "Automated maintenance for Iceberg tables: data compaction, delete-file rewrite, snapshot expiration, orphan removal, and manifest rewriting",
 		Icon:              "fas fa-snowflake",
-		DescriptorVersion: 2,
+		DescriptorVersion: 3,
 		AdminConfigForm: &plugin_pb.ConfigForm{
 			FormId:      "iceberg-maintenance-admin",
 			Title:       "Iceberg Maintenance Admin Config",
@@ -184,6 +184,13 @@ func (h *Handler) Descriptor() *plugin_pb.JobTypeDescriptor {
 							FieldType:   plugin_pb.ConfigFieldType_CONFIG_FIELD_TYPE_INT64,
 							Widget:      plugin_pb.ConfigWidget_CONFIG_WIDGET_NUMBER,
 							MinValue:    &plugin_pb.ConfigValue{Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: 2}},
+						},
+						{
+							Name:        "compact_full_bins",
+							Label:       "Compact Full Bins",
+							Description: "Also merge a full bin that holds fewer files than Min Input Files. Files of more than Target File Size / Min Input Files never gather enough of them in one bin, so without this they are never merged.",
+							FieldType:   plugin_pb.ConfigFieldType_CONFIG_FIELD_TYPE_BOOL,
+							Widget:      plugin_pb.ConfigWidget_CONFIG_WIDGET_TOGGLE,
 						},
 						{
 							Name:        "apply_deletes",
@@ -405,6 +412,7 @@ func (h *Handler) Descriptor() *plugin_pb.JobTypeDescriptor {
 				"spatial_row_group_size_mb":            {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultSpatialRowGroupSizeMB}},
 				"spatial_hold_open_partitions":         {Kind: &plugin_pb.ConfigValue_BoolValue{BoolValue: true}},
 				"spatial_open_partition_grace_minutes": {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultSpatialOpenPartitionGraceMinutes}},
+				"compact_full_bins":                    {Kind: &plugin_pb.ConfigValue_BoolValue{BoolValue: false}},
 				"where":                                {Kind: &plugin_pb.ConfigValue_StringValue{StringValue: ""}},
 			},
 		},
@@ -444,6 +452,7 @@ func (h *Handler) Descriptor() *plugin_pb.JobTypeDescriptor {
 			"spatial_row_group_size_mb":            {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultSpatialRowGroupSizeMB}},
 			"spatial_hold_open_partitions":         {Kind: &plugin_pb.ConfigValue_BoolValue{BoolValue: true}},
 			"spatial_open_partition_grace_minutes": {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultSpatialOpenPartitionGraceMinutes}},
+			"compact_full_bins":                    {Kind: &plugin_pb.ConfigValue_BoolValue{BoolValue: false}},
 			"where":                                {Kind: &plugin_pb.ConfigValue_StringValue{StringValue: ""}},
 		},
 	}

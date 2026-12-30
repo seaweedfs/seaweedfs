@@ -197,7 +197,7 @@ Do these steps before you start blockvolume:
    see the
    [replacement procedure](releases/v1.1.4.md#known-issue-replacing-a-replica-replicated-volumes-preview)), a durability
    shortfall becomes an I/O error once the host's retries run out, and
-   `sync-all` refuses writes while any replica is down (see
+   `sync-all` refuses writes while a replica it counts is down (see
    [replicated volumes (preview)](operator-guide.md#replicated-volumes-preview)).
    - **One replicated factor per cluster.** `--expected-slots-per-volume` is one
      number for the whole cluster, and blockmaster decides only replicated
@@ -235,13 +235,17 @@ Do these steps before you start blockvolume:
        probe round and the fencing round wait at most 2 s each, on the
        lifecycle loop's next tick. The guest's I/O waits for that time plus
        its own reconnect to the new primary.
+     - Do not count on the new primary to hold every flushed write. In v1.1.4
+       and v1.2.x a former primary could come back with old blocks and serve
+       them later; v1.3.0 repairs that, and we have not run the repair
+       ([known issue](releases/replicated-volumes-preview.md#known-issue-up-to-v12x-a-failover-could-lose-flushed-writes)).
      - With `best-effort` (the default of `--replication-ack`) a write is
        acknowledged after the primary's own sync, with no replica, so
        blockmaster does not replace a lost primary by itself: the volume
        waits and is shown as `best_effort_no_automatic_failover`, and
-       `sw-block ops failover` refuses it. For a replicated volume whose
-       acknowledged writes must survive the loss of its primary, set
-       `--replication-ack` to `sync-quorum` (or `sync-all`).
+       `sw-block ops failover` refuses it. For a replicated volume that
+       has to fail over, set `--replication-ack` to `sync-quorum` (or
+       `sync-all`), and read the same known issue first.
      - A volume whose replicas answer with no profile, or with another one
        than blockmaster's `--launcher-replication-ack`, is not replaced by
        itself either: it waits and is shown as `ack_profile_mismatch`, and
@@ -450,7 +454,7 @@ volume or prove frontend readiness.
 | `SWB_CHUNK_FILER` | `--chunk-filer` | empty | SeaweedFS filer gRPC address; required with `walstore-chunk` |
 | `SWB_CHUNK_PATH` | `--chunk-path` | `/swblock/chunks` | Filer directory, one directory per volume |
 | `SWB_CHUNK_COLLECTION`, `SWB_CHUNK_REPLICATION` | `--chunk-collection`, `--chunk-replication` | empty (filer default) | Placement of chunk needles |
-| `SWB_CHUNK_CAPTURE_INTERVAL` | `--chunk-capture-interval` | `0` (no timer) | Automatic cut interval, e.g. `15m` |
+| `SWB_CHUNK_CAPTURE_INTERVAL` | `--chunk-capture-interval` | `0` (no timer) | Automatic cut interval, e.g. `15m`. With the timer enabled, the first timer cut after a start becomes due within min(interval, 5 minutes) |
 | `SWB_CHUNK_SNAPSHOT_SCHEDULE` | `--chunk-snapshot-schedule` | `daily:7` | Scheduled named snapshots: `daily:N` or `weekly:N` (one per period on a stable per-volume grid, the newest N kept), or `off` |
 | `SWB_CHUNK_UPLOAD_CONCURRENCY` | `--chunk-upload-concurrency` | `8` | Parallel chunk uploads (1..64) |
 | `SWB_CHUNK_CONTROL_ENDPOINT` | `--chunk-control-endpoint` | `false` | `/chunk/*` routes on the status listener |
@@ -918,9 +922,13 @@ Space comes back in two steps. Neither is immediate.
 
 ### Cut retries and cleaning after a dirty start
 
-Automatic cuts and scheduled snapshots retry at the next scheduling opportunity
-when a failed attempt finished staging new chunks. An attempt with no new staging
-keeps the ordinary doubling backoff. The per-attempt deadline is unchanged; retry
+After a failed attempt that sent objects, automatic cuts and scheduled snapshots
+wait 10, then 20, 40 and 60 minutes, never longer than the cut interval (5 minutes when no interval is set);
+any cut that succeeds sets the wait back to 10 minutes.
+An automatic cut that found no room on the local disk waits as long. An attempt
+that sent nothing for another reason keeps the ordinary doubling backoff. A
+scheduled snapshot that fails again and again always keeps that backoff too, and
+the longer of the two waits counts: it can reach an hour. The per-attempt deadline is unchanged; retry
 progress is in-process, and a restart recovers objects by their content names.
 
 When the layer starts dirty, its first cleaning pass waits for the first cut

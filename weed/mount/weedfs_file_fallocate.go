@@ -43,7 +43,7 @@ func (wfs *WFS) Fallocate(cancel <-chan struct{}, in *fuse.FallocateIn) (code fu
 	}
 
 	newFileSize := in.Offset + in.Length
-	if in.Mode&FALLOC_FL_KEEP_SIZE != 0 || newFileSize <= filer.FileSize(entry) {
+	if in.Mode&FALLOC_FL_KEEP_SIZE != 0 || newFileSize <= uint64(fh.servedSize()) {
 		return fuse.OK
 	}
 
@@ -63,7 +63,7 @@ func (wfs *WFS) Fallocate(cancel <-chan struct{}, in *fuse.FallocateIn) (code fu
 	if code := wfs.refuseFallocate(fh, entry); code != fuse.OK {
 		return code
 	}
-	oldFileSize := filer.FileSize(entry)
+	oldFileSize := uint64(fh.servedSize())
 	if newFileSize <= oldFileSize {
 		return fuse.OK
 	}

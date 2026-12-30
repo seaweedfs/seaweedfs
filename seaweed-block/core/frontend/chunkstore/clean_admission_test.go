@@ -259,6 +259,15 @@ func TestMaintenanceRetainPublisherPrecedesANewCleanPass(t *testing.T) {
 		if err := cat.SetRetention(ctx, ref, retain.Policy{}); err != nil {
 			t.Fatal(err)
 		}
+		// Only "expired" is left to retire: a second retirement could publish while
+		// the clean pass prepares a page, and that page is then refused.
+		h, _, err := st.ReadHead(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := layout.RunRetireSnapshotAt(ctx, st, "s", h.Snapshots["s"].Gen, now.UnixNano()); err != nil {
+			t.Fatal(err)
+		}
 		cat.f = &pausedPublisherFiler{Filer: cat.f, skip: 1}
 		remote, err := NewLayoutRemote(cat, ref, cleanHolder)
 		if err != nil {

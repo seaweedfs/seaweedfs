@@ -249,6 +249,8 @@ func TestOpenNamedDurableExits(t *testing.T) {
 		"refused for good by the provider":     {&fakeNamedOpener{openErr: fmt.Errorf("%w: stale", durable.ErrNamedOpeningRefused)}, exitWorkspaceSuperseded, "opening_refused"},
 		"not at the version named":             {&fakeNamedOpener{openErr: fmt.Errorf("%w: moved on", layout.ErrNotAtVersion)}, exitWorkspaceSuperseded, "opening_refused"},
 		"the opening write refused or unknown": {&fakeNamedOpener{openErr: fmt.Errorf("%w: no answer", durable.ErrOpeningStopped)}, exitWorkspaceRetry, "opening_stopped"},
+		"the store does not sync the record":   {&fakeNamedOpener{openErr: fmt.Errorf("claim: %w", &chunkstore.CatalogError{Code: "store_not_synced", Err: storage.ErrChunkStoreNotSynced})}, exitWorkspaceSuperseded, "store_not_synced"},
+		"the store did not say so":             {&fakeNamedOpener{openErr: fmt.Errorf("claim: %w", &chunkstore.CatalogError{Code: "store_sync_unknown", Retryable: true})}, exitWorkspaceRetry, "store_sync_unknown"},
 		"the local store did not open":         {&fakeNamedOpener{ensureErr: errors.New("disk")}, 1, "named_open_failed"},
 		"another failure of the opening":       {&fakeNamedOpener{openErr: errors.New("recovery failed")}, 1, "named_open_failed"},
 	} {
@@ -306,6 +308,7 @@ func TestEveryNamedStartExitIsARegisteredReason(t *testing.T) {
 	for reason, code := range map[string]int{
 		"named_open_refused": exitWorkspaceSuperseded, "named_store_unavailable": exitWorkspaceRetry, "named_local_copy_unknown": exitWorkspaceRetry,
 		"opening_refused": exitWorkspaceSuperseded, "opening_stopped": exitWorkspaceRetry, "named_open_failed": 1,
+		"store_not_synced": exitWorkspaceSuperseded, "store_sync_unknown": exitWorkspaceRetry,
 	} {
 		if got, ok := holderExitReasons[reason]; !ok || got != code {
 			t.Errorf("exit reason %q: registered %t with status %d; want registered with status %d", reason, ok, got, code)

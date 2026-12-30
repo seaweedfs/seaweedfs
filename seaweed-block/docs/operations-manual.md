@@ -49,7 +49,7 @@ systemd and root access.
 
    ```sh
    # Ubuntu / Debian
-   sudo apt-get update && sudo apt-get install -y nvme-cli chrony git curl xfsprogs
+   sudo apt-get update && sudo apt-get install -y nvme-cli chrony git curl xfsprogs jq
    sudo apt-get install -y open-iscsi                       # iSCSI guests only
    # Ubuntu cloud kernels (azure, aws, gcp) ship nvme_tcp in a separate package:
    sudo apt-get install -y linux-modules-extra-$(uname -r)  # if modprobe says "Module nvme_tcp not found"
@@ -76,14 +76,16 @@ systemd and root access.
    chronyd while leases are live.
 
 2. **A SeaweedFS 4.53 cluster with exactly one filer.** A volume keeps its chunks in SeaweedFS, through the filer's
-   gRPC port (18888 by default). You need one master and one filer; a second filer is refused. **Named volumes of
-   1.2 need SeaweedFS 4.57 or later on every node** ([what you accept with 1.2](../README.md#what-you-accept-with-12)):
+   gRPC port (18888 by default). You need one master and one filer; a second filer is refused. **Named volumes
+   need SeaweedFS 4.57 or later on every node** ([what you accept](../README.md#what-you-accept)):
    for them take that release in the lines below; 4.53 is what volumes started with a `blockmaster` were tested
    with. **When you upgrade a running SeaweedFS cluster, upgrade every master to 4.57 or later before any filer.** A
    filer from 4.58 on takes file ids from the master in batches. When an older master takes over the lead, it can
    hand the same ids out a second time, and a chunk whose upload was acknowledged can then be lost: nothing reports
    it, and it reads normally until SeaweedFS vacuums its volume. No SeaweedFS release up to 4.59 prevents this in
-   the filer, so the order is the protection. For a single-host trial, install `weed` and run it as a systemd unit:
+   the filer, so the order is the protection. For a single-host trial, install `weed` and run it as a systemd unit.
+   **For named volumes put 4.58 in place of 4.53 in the first two lines. When another server has to reach this store, give
+   this host's address in the storage network to `-ip` in place of 127.0.0.1:**
 
    ```sh
    curl -fsSLO https://github.com/seaweedfs/seaweedfs/releases/download/4.53/linux_amd64.tar.gz
@@ -125,13 +127,164 @@ systemd and root access.
    volume restarted with a fresh root while live HEAD still names its assigned holder at the same epoch exits 78
    `missing_local_root`.
 
-4. **This manual is for one host.** Everything listens on loopback, and nothing needs a firewall port. Two limits
+4. **This manual is for one host.** Everything listens on loopback, and nothing needs a firewall port. Three limits
    apply to any layout:
    - **Guests attach on the volume's own host.** A standalone volume's NVMe/TCP and iSCSI targets bind loopback only;
      a non-loopback `--nvme-listen` is refused. Do not change the guest listeners to a host address.
+   - **One host at a time over NVMe/TCP.** While a host is connected to a volume, another host (another NQN or host
+     identifier) is refused as busy and can try again. When the same host connects again, the volume ends its old
+     connections, waits until the commands they had accepted have ended, and then lets it in. If they do not end within
+     5 seconds, the new connection is refused as busy. That limit decides who gets in; it does not promise an answer
+     within 5 seconds. NVMe multipath to one volume is not supported: a second path of the same host ends the first.
+     This holds for NVMe/TCP only, not for iSCSI or NVMe/RDMA.
+     A named volume started with `--attach-rights` lets in only the host that was named last. It starts with nobody.
+     Give it to a host, and take it from the host before in the same step, with:
+
+     ```
+     sw-block ops chunk attach-show --volume n1 --status-addr 127.0.0.1:9203
+     sw-block ops chunk attach --volume n1 --status-addr 127.0.0.1:9203 --at <id>,<epoch> --expect <right> --host vm-a
+     ```
+
+     `--expect` is the `right` that `attach-show` prints, or `none`. The answer has the `hostNQN` and `hostID` that
+     this host logs in with (`nvme connect --hostnqn --hostid`). Keep them: nothing shows them again, and whoever has
+     them gets in. They are no password on a network, so everything stays on loopback, unless
+     [the login](#a-login-for-hosts-on-a-storage-network) is on. After each start of the
+     volume's process the right is over: attach again (but see [the planned restart](#a-planned-restart-while-the-vm-stays)). If the answer was lost, `attach-show` prints the new right:
+     attach again with it. `attach_busy` means that a command of the host before has not ended, that another
+     attach is at work, or that a detach is at work or its outcome is not known yet. This attach gave the volume to
+     nobody, and it can be sent again. The answer does not say who can log in now: `attach-show` does. `attach_record_uncertain` means that the local record cannot
+     be trusted: detach the volume and claim it again. `volume_faulted`, and `faulted` as the door in `attach-show`,
+     mean that the volume's local store has stopped after a disk error. This process lets no host in any more. Look at
+     the disk first. The VM must boot again: writes that it was answered for may be gone.
+     The host that lost the volume is refused when it logs in again. Its disk may not end by itself: measured on Linux
+     6.8.0-155 (Ubuntu 24.04), it tried again every 10 seconds and its write waited: run `nvme disconnect` on that host.
+     On 7.0.0-56 the first refusal ended the disk and its write failed.
+     **Sleep with memory.** A VM that sleeps with a memory image can go on over the same volume, as long as the
+     volume's process stays, or is restarted [as planned](#a-planned-restart-while-the-vm-stays). When the VM stands still, every write of it has its answer and its memory is copied, send
+     `POST /chunk/save` with `{"volumeID":"n1","at":"<id>,<epoch>","right":"<right>"}` to the status address. From the
+     answer on nobody writes to the volume, and the old login is refused for good. To wake, send `POST /chunk/attach` with the same
+     `volumeID` and `at`, that right as `expect`, the label as `host`, and `"wake":true`; log in with the new `hostNQN` and `hostID`,
+     and only then let the memory run. Use an image only if its save was answered, and only once. In every other case
+     throw it away and boot over an attach without `wake`: no answer, `right_not_alive` (nothing is saved, the old
+     login stays refused), `not_saved`, `right_mismatch`. `attach_busy` from a save means that nothing has changed: the VM may go on, or send
+     it again. An error of the disk during a save is `volume_faulted`.
+     A save has no time limit for a disk that does not answer: it gives no answer, an attach is refused as busy, and
+     a detach and a clean stop wait. Throw the image away. End the volume's process by force, keep it from starting
+     again, and check that it is gone. Then treat it as a failed disk: follow
+     [the steps for it](#after-a-local-write-or-sync-error). A start in the same host boot is not promised: the guard of
+     the volume on this host can refuse it, and the disk may need repair first. If the process does not end, it hangs
+     in the kernel: do not try to open this copy. A restore on another host is the last resort: only after this
+     host is fenced, and only if you accept that writes after the last checkpoint are given up
+     ([the restore](#a-named-volume-whose-holder-is-gone-the-restore)).
    - **blockmaster on another host needs mutual TLS.** blockmaster refuses a non-loopback `SWB_MASTER_LISTEN`
      without it. Set up the certificates and roles first, as
      [appendix B](#appendix-b-two-hosts-and-a-planned-move) shows; changing the address alone does not work. The holders then also reach SeaweedFS (its master, filer and volume servers) over the network.
+
+5. **A program that runs a VM on the volume has to keep what a flush promises.** It stands between the guest and the
+   volume. What the guest was told is durable has to be durable on the volume. The usual way: it offers the guest a
+   flush and passes it on to the volume's device. A program that answers a write only after the device has synced it
+   keeps the promise too. If it does neither, an `fsync` in the guest can return before its data is durable on the
+   volume, and a crash can lose it. The volume cannot see this. For discard: if it is not passed on, the [space of files deleted in the
+   guest](operator-guide.md#space-of-files-deleted-in-the-guest) does not come back. Look in the documentation of that
+   program for how it treats both.
+
+   **With Firecracker** both are off unless you set them, in the `PUT /drives` of the volume, before the VM boots:
+   - `"cache_type": "Writeback"`. The default is `Unsafe`
+     ([its page](https://github.com/firecracker-microvm/firecracker/blob/main/docs/api_requests/block-caching.md)): the guest is offered no flush, its `fsync` never leaves the VM, and no error
+     is seen. In [our measurements](workspace-measurements.md) every guest `fsync` reached the volume's sync, and none
+     did in a control with the unsafe cache.
+   - `"discard": true`, if the guest is to give space back. It needs Firecracker 1.17.0 or later, the `Sync` IO engine
+     ([its page](https://github.com/firecracker-microvm/firecracker/blob/main/docs/api_requests/block-discard.md)), and `--space-back` on the volume.
+
+### A planned restart while the VM stays
+
+To put in a new version, a volume's process can be stopped and started in the same host boot while its VM waits or
+sleeps. This needs `--restart-note` beside `--attach-rights`, before the stop and at the start. A volume with rights
+that `sw-block host` starts has it.
+
+At a clean stop the process leaves a note beside the volume's lock, in `/run/sw-block/locks`. Every start takes it away, also
+one without the flag. If the note fits, the
+same host goes on with its old login, or the same save can be woken. A host that is connected with a long enough
+`--ctrl-loss-tmo` connects again by itself; its reads and writes wait until then.
+
+Connect with `--ctrl-loss-tmo=180 --reconnect-delay=2`. A planned restart then pauses the VM's disk for about 2 s if the
+new process serves within that time, else longer, in steps of 2 s. Without `--reconnect-delay` the kernel waits 10 s
+between two tries.
+
+**With `sw-block host`,** as root:
+
+1. Copy the old programs away first, you need them if the new ones do not start. Then put the new ones in place,
+   `sw-block` first; what runs goes on with the old ones:
+   `install -m 0755 sw-block blockvolume /usr/local/bin/`. `blockvolume` belongs at the path that `host.json` names.
+2. `systemctl restart sw-block-host`. The volumes go on without it. Go on when `list` shows them as before.
+3. For one volume: a checkpoint first (`agentsync`, or `sw-block ops chunk cut`), so that the last one in the stop is short.
+   Then `POST /stop` with its present number. After `at_work` call again with the number that `list` shows, until the answer is `stopped`. **Any other answer is no leave to start:** after `refused` or `not_known` read `list` first. Then
+   `POST /start` with the number of that answer as `seen`, and `"again":true`; done is `serving`. Do not detach: that ends the right.
+4. `list` shows the same `right` as before, and as `door` `open`, or `saved` for a VM that sleeps: the right went on, and the
+   host connects again by itself. With `ended` the VM has to boot: attach again. The reason is in
+   `journalctl -u UNIT | grep restart:`, where `UNIT` is `unit` in `list` now: each start has a new one, and the
+   old one's log says nothing of this start.
+5. Then the next volume.
+
+- **`/run/sw-block/locks` must be on a memory file system and must outlive the process.** On a disk no note is written. A
+  container that is replaced loses its own `/run`: mount the host's.
+- **Each start says which it is,** in its log: `restart: note taken`, or `restart: no note, the right has ended` and why.
+  In the second case the VM has to boot: attach again. No flushed write is lost.
+- After a kill, a disk error, a loss of power, a reboot, a restore, a detach, or a change of the disk in between, the right has ended.
+- **Restart one volume first,** one whose VM may be booted. If the new version ends before it has taken the note (wrong
+  arguments, for example), start the old one: the VM goes on. If it ends after that, the old one serves, but the VM has to boot.
+- The restart note is deleted at the next start of the volume here, and by a reboot; removing a copy does not delete it.
+  It can hold the secret of a login that has ended. Every attach and every wake draws a new secret, so the old one opens
+  nothing. The directory has mode 0700; keep swap off or encrypted.
+- **A volume that went back to 1.2 and comes to 1.3 again** is not supported with `--restart-note`: 1.2 does not know the
+  note and leaves it there. If it was done all the same, reboot the server before 1.3 starts the volume.
+- `restart_note_stuck` as the reason of an exit: the note could not be taken away. Nothing was opened. Look at the
+  directory's mode and owner.
+
+### A login for hosts on a storage network
+
+With `--attach-rights --nvme-login`, `--nvme-listen` may be an IP address of the storage network. A host then gets in
+only when it shows that it holds the secret of the last attach. NVMe's own login does this (DH-HMAC-CHAP with SHA-256);
+the Linux kernel of the host has it, and nothing of sw-block runs there. The secret itself never crosses the network in a
+login. `--allow-external-nvme-bind` is refused beside `--attach-rights`.
+
+**This is a condition, not advice: use it only on a storage network that is closed to everybody else.** The data is not
+encrypted. Somebody on the network path can read it and, with more effort, change it. The host does not check the
+server.
+
+**What the host needs:** a kernel with `CONFIG_NVME_HOST_AUTH` (`CONFIG_NVME_AUTH` in 6.1). A kernel that has it shows a
+line here:
+
+```
+modprobe nvme_core && grep -w nvme_auth_negotiate /proc/kallsyms
+```
+
+`dhchap_secret` among the options in `/dev/nvme-fabrics` is no proof: kernel 6.1 lists it without the login too. A host
+without the login cannot connect; it is never let in without it.
+
+The answer of an attach or a wake then has `dhchapSecret` beside `hostNQN` and `hostID`:
+
+```
+nvme connect -t tcp -a <address> -s <port> -n <nqn> --hostnqn <hostNQN> --hostid <hostID> --dhchap-secret <dhchapSecret> \
+  --ctrl-loss-tmo=180 --reconnect-delay=2
+```
+
+- A command line is seen by every user of the host. Where that matters, write the options into `/dev/nvme-fabrics`
+  from a program instead.
+- The kernel shows the secret in `/sys/class/nvme/nvme<N>/dhchap_secret`, readable for every local user: set that file
+  to mode 0400 after the connect, and give no container the host's `/sys`.
+- Through `sw-block host`: give `--nvme-login` with `--attach-rights` and `--chunk-control-endpoint` in `args`, and take
+  `dhchapSecret` from the answer of its attach or wake.
+- The secret is only in that one answer and in the memory of the volume's process. Each attach makes a new one. After a
+  start of the process nobody has the right; attach again. [A planned restart](#a-planned-restart-while-the-vm-stays) is
+  the exception: the secret is then in the note, for the time between the two processes.
+- A host whose right has ended is refused. Kernels before 6.12 try again all the same until `--ctrl-loss-tmo`: run
+  `nvme disconnect` there.
+
+A connection has 5 seconds from its start to its login, and at most 32 connections of a volume may be not logged in at
+one time; more are closed at once. They never end the session of the real host. Somebody on the network who opens many
+can delay a new login of the real host: only the closed network helps against that. The log of the volume says for each
+connection that did not get in why, with the number of the right and never with a secret.
 
 ### Durability depends on SeaweedFS keeping acknowledged writes
 
@@ -208,6 +361,10 @@ not the names in it, since it dials the masters at the addresses the filer repor
 signed is accepted. It has no counterpart of `verify_server_host` or `allowed_server_commonNames`. The CA file is read
 at start (a changed CA takes a restart); the certificate and key are read at each new connection. The volume servers
 stay on plain HTTP; sw-block does not support HTTPS volume servers (`[https.volume]`).
+
+`sw-block host` has no such files in its set-up, and it refuses them as arguments of a call. With a filer whose gRPC
+has TLS on it answers a volume's first start with `store_unavailable`. Start the named volumes of such a store by hand,
+on a server without `sw-block host`.
 
 ### SeaweedFS signing keys
 
@@ -335,7 +492,7 @@ retains the earlier isolation guidance.
 
 1. **Get the repository at the release tag, then the binaries.** The repository holds the units in `deploy/`. The
    binaries are `blockmaster`, `blockvolume` and `sw-block`, all three from the same release. `TAG` is the release,
-   for example `v1.1.4`. For 1.2, set `TAG` to a 1.2 release (its version starts with `v1.2` on the
+   for example `v1.1.4`. For 1.2 or 1.3, set `TAG` to such a release (its version starts with `v1.2` or `v1.3` on the
    [Releases page](https://github.com/seaweedfs/seaweedfs/releases)); the store must then run SeaweedFS 4.57 or later on
    every node. Download the release tarball and check it:
 
@@ -416,7 +573,9 @@ the iSCSI target authenticates its clients:
 - sw-block reaches the SeaweedFS filer and masters over gRPC, with mutual TLS only when SeaweedFS's gRPC has TLS on
   ([SeaweedFS gRPC TLS](#seaweedfs-grpc-tls)), and the volume servers over plain HTTP: anyone who can reach SeaweedFS
   past its own checks can read or change any volume's metadata and chunks, which are stored unencrypted;
-- the NVMe/TCP target has no authentication and listens on loopback unless `--allow-external-nvme-bind` is set;
+- the NVMe/TCP target listens on loopback unless `--allow-external-nvme-bind` is set. At a network address too it has no
+  authentication unless `--nvme-login` is set: a named volume can ask for
+  [a login](#a-login-for-hosts-on-a-storage-network) and then listen on the network;
 - the iSCSI target listens off loopback only with `--allow-external-iscsi-bind`, which requires CHAP
   (`--iscsi-chap-username`, `--iscsi-chap-secret`) for normal sessions; discovery sessions are not authenticated, so
   any initiator that reaches the port can list the target name and portal; on loopback CHAP is optional; its traffic
@@ -1023,7 +1182,27 @@ A deleted name is never created again. To delete the restored volume `v2`:
 remove it from the spec, blockmaster keeps its placement: cluster status stays `degraded` for it, and
 `volume-delete` answers `volume_not_found`. Leave the entry in the spec, or restore into it.
 
+### A volume started from an image: a start that broke off, and its delete
+
+`sw-block ops chunk named-start-from --name NEW --image IMAGE --chunk-filer FILER` computes the new volume's id from the
+image's id and the name.
+
+- **The start broke off, or its answer did not arrive.** Run the same command again. It goes on with the files the
+  first try wrote. `CREATED` means that this run made the volume. `EXISTS` means that the name holds a volume started
+  from this image: it may be the one your first try made, and somebody may have used it. Both exit 0. If you need a
+  volume that nobody has used, take a new name.
+- **After its delete.** A request of a broken-off start can reach the store late and leave small files of the deleted
+  volume. They cost space and no data. Run the same `named-delete` again: it removes them.
+- **Never remove the record of a deleted volume by hand.** A volume started under the same name from the same image
+  would have the old volume's id, and a late request of the old delete could remove its files.
+
 ## 7. Upgrade and finalize the v1.1 format
+
+**Upgrade to 1.3 from v1.2.2 only.** If you run v1.2.0 or v1.2.1, go to v1.2.2 first, and make there the checkpoint that
+its notes ask for (What is fixed). The last save and the detach of this upgrade must be made by v1.2.2: the older
+programs can leave a write out of them and still report success, and after the detach 1.3 does not read the old disk:
+such a write is out of reach. The steps are in the
+[notes of 1.3](releases/v1.3.0.md#upgrade-from-v122-one-way). What follows here is for v1.0.x and v1.1.x.
 
 This section starts from a v1.0.2 cluster installed as in sections 1 and 2 with `TAG=v1.0.2`. Two differences apply
 to v1.0.x:
@@ -1337,6 +1516,74 @@ later one uploads again, a known fault. Measured once: after a checkpoint failed
 `DirtyChunks` 0 while `UnprotectedBytes` was 6,472,994,816 and `UnprotectedSinceNs` was ten minutes old; the
 successful checkpoint after adding capacity and restarting uploaded 4,294,967,296 bytes.
 
+### How often a checkpoint is due
+
+`--chunk-capture-interval` is set for each volume. Three usual values:
+
+| Interval | A checkpoint is due | First one due after a start | Next one due after a failed attempt that sent data, or found no room on the host's disk |
+|---|---|---|---|
+| `5m` | 5 minutes after the last one ended | within 5 minutes | after 5 minutes |
+| `1h` | 1 hour after the last one ended | within 5 minutes | after 10, 20, 40, then every 60 minutes |
+| `24h` | 24 hours after the last one ended | within 5 minutes | after 10, 20, 40, then every 60 minutes |
+
+A failed attempt keeps nothing of what it sent, so the waits grow. Any checkpoint that succeeds sets them back to 10
+minutes. The timer and the scheduled snapshots of a volume share them.
+
+With the timer enabled, the first timer checkpoint becomes due within min(interval, 5 minutes). With the interval 0
+the timer is off.
+
+A restore from the store cannot recover writes beyond its last committed checkpoint; local Flush/FUA durability is
+separate. The interval is when a checkpoint is due. It can take longer when the server is busy, its disk is full or the store does not answer; then the unsaved time grows without a
+limit. After a restart of a server with many volumes their first checkpoints wait for each other.
+
+- **Before a planned move** of a volume with a long interval, make a checkpoint by command first
+  (`sw-block ops chunk cut`).
+- **Set an alarm** on how long writes have been unsaved: see the next section.
+
+### How long writes may stay unsaved: the limit and the alarm
+
+`--unsaved-limit L` says how long writes may stay unsaved before the volume raises an alarm. The smallest value is
+10 minutes. The interval follows from it: L less the smaller of L/2 and 10 minutes, so that one failed checkpoint has
+time for a second try. Give either the limit or `--chunk-capture-interval`. If only the interval T is given, or
+nothing, the limit is T and the smaller of T and 10 minutes: 10 minutes for a volume with the default interval. With
+the timer off there is no limit and no alarm.
+
+`/status` has it as `unsaved`:
+
+| `state` | Meaning | `alarm` |
+|---|---|---|
+| `saved` | nothing is unsaved now | false |
+| `within` | unsaved for no longer than the limit | false |
+| `over` | unsaved for longer than the limit; `reason` has the last failed checkpoint and its time | true |
+| `not_known` | the process was started with unsaved writes and does not know how old they are | true when that has lasted for the limit |
+
+`seconds` is the time since the last moment known at which nothing was unsaved, so it is never too small. With
+`not_known` it is the time since the volume was opened, and the writes can be older. The limit is an alarm and no
+promise: when the store does not answer, the time goes on.
+
+**With one program per server** (`sw-block host`), read `unsaved` in its `GET /list` or `GET /metrics` instead. It asks
+each volume's process every 10 seconds and keeps the last moment at which nothing was unsaved when the process ends, so
+a process that dies again and again raises the alarm too. `bound` says how good `seconds` is: `at_most`, or `not_known`
+when no such moment is known. An answer can be up to 30 seconds old. After a restore or a
+new claim the time begins anew with the first answer of the process that serves the new copy; a call that was refused
+changes nothing.
+
+A volume that you stopped, and whose last exit record says that all was saved, has the state `stopped` and no alarm;
+`reason` has what the record says and since when. It is not called `saved`: a process that was killed writes no record,
+and the one before it is still there. The answer of the stop call, and the volume's record in the store, tell what was
+saved. After any other end, and when a volume shall run and has no process, the time goes on. A volume that starts after
+a long stop can be `not_known` with the alarm until its process answers for the first time.
+
+| Metric | Value |
+|---|---|
+| `swblock_unsaved_seconds{volume}` | the seconds; no line when they are not known |
+| `swblock_unsaved_alarm{volume}` | 1 with the alarm |
+| `swblock_unsaved_state{volume,state}` | 1 for the state that the volume is in, 0 for the four others |
+
+A process, or this program together with its volumes, that is started again and again begins `not_known` at 0 each time
+and does not raise its own alarm. **So let your monitoring raise one, by its own clock, when a volume was neither
+`saved` nor `within` nor `stopped` for longer than L, or when there was no answer for that long.**
+
 ### Room in the store
 
 A checkpoint of a volume that is being overwritten fast can send the same chunk more than once, and one checkpoint
@@ -1364,7 +1611,9 @@ If a write or sync of the local store failed or may have failed, follow
 this host boot. That no failure was reported does not clear it: guest I/O errors are a warning sign of that case
 too, and a failure while serving can come without an `io_error` status. On v1.2.1 a full disk can also end in
 `LocalWrites.State` `failed`, which does not clear when there is room again: then follow
-[after a local write or sync error](#after-a-local-write-or-sync-error). Only when the cause is lack of space alone:
+[after a local write or sync error](#after-a-local-write-or-sync-error). 1.3 tries the
+write of the map again, so a guest that writes only over its own places goes on when there is room; a real error of a
+write or a sync is still a fault. Only when the cause is lack of space alone:
 free space on the host, and mount the guest's file system again if it went read-only.
 
 **File system of the data directory.** Use XFS. On ext4, any write or sync error of the disk under it, also one that
@@ -1392,11 +1641,15 @@ Volume status (`/status?volume=<id>`, heartbeats, cluster status):
 | `wal_corrupt` | The local WAL failed an integrity check. | Do not delete the store. Collect logs and status, and report it. |
 | `io_error` | While starting, the volume could not open or recover its local store: a path or permission error, or a disk error. The process stays up and serves no I/O; its log names the error. | Correct any path or permission problem. Restart the unit during the same host boot only if you can establish that the failure came before any store I/O, that this store has had no write or sync failure during this boot, and that no such failure from an earlier boot is unresolved. A log line that names a path does not show that, and neither does a kernel log without errors. If all of that holds, restart it, for example `sudo systemctl restart sw-blockvolume@v1.service` for volume `v1` (a start does nothing while the process is up). Otherwise do not restart the volume: follow [after a local write or sync error](#after-a-local-write-or-sync-error). |
 | `missing_local_root` (exit 78, v1.1.3; before, 75 `assignment_timeout`) | HEAD names this holder at its own epoch, but its local root is empty: a wrong or unmounted data directory, or lost data. | Check the mount and the data directory, then start the unit again. Only if the data is gone, run the forced move: it records the lost range. |
+| `disk_refused` (exit 78) | `--disk-root` does not show the disk that `--disk-permit` names, the permit is missing or another one, or the volume's directory holds a link, a mount or a file that others may write. The detail says which. The record was not written by this start. | Mount the right disk, or correct what the detail names, then start again. Do not restore before you know which disk is there. |
+| `disk_unknown` (exit 75) | The mark, the permit or the volume's directory could not be read, or somebody else holds the permit. | Look for disk errors, then start again. |
 | `store_format_newer`, `head_newer_version` (exit 78) | A later version wrote the store or HEAD. | Run the later version. The unit does not restart after a final exit. |
 | `head_fenced` (exit 78) | The volume's HEAD is no longer the one this process published: another process took the volume over, or the filer lost acknowledged HEAD updates (for example, its host lost power without the fsync rule). | Check that no other process serves the volume, then restart it. After a filer loss, the restart publishes its local data again if HEAD still names this process's claim. Snapshots confirmed after the filer's last durable point may be gone, and later generation numbers repeat earlier ones, so take a new snapshot and do not compare by generation across the restart. If the restart is refused with "local root is from an earlier claim", the directory may still hold acknowledged writes that the volume lacks, for example after a forced move, or after the filer host lost power or crashed and rolled back past this host's claim. Whatever the cause, keep the directory, moved aside under a new name, and report it. Delete it only after you have confirmed that it holds no acknowledged writes that the volume lacks; verifying the volume alone does not show that. |
-| `opening_stopped` (exit 75) | This process's opening write (its claim or restart) was refused or its answer is unknown, so it stopped without serving. | A volume with a unit: nothing to do, the unit starts it again, and the next process opens by its own write. A named volume: 1.2 ships no unit for it; your platform starts it again by name, and spaces and bounds its own attempts. If it repeats, check the store and the record (section 8). |
-| `named_record_absent` (exit 75) | A named volume's process started again on this host (its local copy is here) read its record ABSENT: an unknown, not a refusal. Nothing was created, seeded or claimed. | 1.2 ships no unit for a named volume: your platform starts it again by name, and spaces and bounds its own attempts. Nothing else to do if the store comes back: the next start reads again, and the last exit names the last read. A first opening (no local copy) with an absent record is `named_open_refused` instead.
-| `binding_lost` (exit 75) | A named volume's process lost its binding while it ran (a store answer refused its write, or the record was taken). | 1.2 ships no unit for a named volume: your platform starts it again by name, and spaces and bounds its own attempts. The opening serves only where the record still names this host and copy and the local copy is not behind, else it ends with `opening_refused`. If it repeats, read the last exit's reason (section 8).
+| `opening_stopped` (exit 75) | This process's opening write (its claim or restart) was refused or its answer is unknown, so it stopped without serving. | A volume with a unit: nothing to do, the unit starts it again, and the next process opens by its own write. A named volume: `sw-block host` starts it again; without that program your platform starts it again by name, and spaces and bounds its own attempts. If it repeats, check the store and the record (section 8). |
+| `store_not_synced` (exit 78) | The store's rule for the path of a named volume's record does not fsync, so this start did not claim the volume: a power cut of the store could take the claim back. This try sent nothing. | Set the rule: `weed shell`, `fs.configure -locationPrefix=PATH -fsync=true -apply` with the volumes' path, and take away a narrower rule that turns it off. Then start the volume again. |
+| `store_sync_unknown` (exit 75) | The store did not say within 5 s whether it syncs the record of a named volume that this start had to claim. This try sent nothing. | Nothing to do if the store comes back: the next start asks again. On SeaweedFS 4.57 a full store cannot answer: add capacity, or use 4.58 or later. |
+| `named_record_absent` (exit 75) | A named volume's process started again on this host (its local copy is here) read its record ABSENT: an unknown, not a refusal. Nothing was created, seeded or claimed. | `sw-block host` starts the volume again; without that program your platform starts it again by name, and spaces and bounds its own attempts. Nothing else to do if the store comes back: the next start reads again, and the last exit names the last read. A first opening (no local copy) with an absent record is `named_open_refused` instead.
+| `binding_lost` (exit 75) | A named volume's process lost its binding while it ran (a store answer refused its write, or the record was taken). | `sw-block host` starts the volume again; without that program your platform starts it again by name, and spaces and bounds its own attempts. The opening serves only where the record still names this host and copy and the local copy is not behind, else it ends with `opening_refused`. If it repeats, read the last exit's reason (section 8).
 | `stop_not_committed`, `stop_outcome_unknown` (exit 75) | A named volume's polite stop (TERM): its final cut has 20 s from the signal and did not commit everything it acknowledged (not committed), or its answer is unknown. A successful Flush covers prior writes; successful FUA covers that write. | Start it again by name on this disk, unless a write or sync of its local store has failed or may have: a polite stop after such a failure can end this way too, and then nothing is started in this host boot ([After a local write or sync error](#after-a-local-write-or-sync-error)). Never discard the disk after an exit that is not 0. With much unpublished data, cut first (`sw-block ops chunk cut`), then stop. What is not yet in the store: see [What is not yet in the store](#what-is-not-yet-in-the-store). |
 | `opening_refused` (exit 78) | A named volume's opening is refused for good: the record is not at the version this start names, or it names another copy of this host (a replaced disk, or a copy made while the data disk was not mounted: [look for it first](#a-named-volume-on-its-own-data-disk-is-the-disk-mounted)). | The unit does not restart it. Start it again with the version the record holds now (a fresh authorization); a record naming another host or another copy means the volume is held there: leave it there, or pause it where it is held and start it with the paused version. **Another holder alone never justifies a restore**: a restore is only for a holder that is gone and fenced ("A named volume whose holder is gone: the restore", below). A root that IS the record's copy under another host name is told so and is started by name as the record's host; a published image never opens. |
 
@@ -1479,18 +1732,56 @@ Exit codes differ per command, and each command's `--help` states them. Most com
 - **75** transient (retry);
 - **78** final (do not retry).
 
+### A named volume on a data disk of its own
+
+A data disk that is not mounted looks like an empty one, and a volume's process would create the volume in the empty
+place. Two flags prevent that: `--disk-root PATH --disk-permit FILE,NUMBER`. `PATH` is the disk's mount point;
+`--durable-root` lies at or below it; make that directory on the disk before the first start.
+
+- On the disk, `PATH/sw-block-disk.json`: `{"format":1,"id":"ID","server":"NAME","serial":"SERIAL","number":"NUMBER"}`.
+- On another disk of the server, the permit `FILE`: `{"format":1,"id":"ID","serial":"SERIAL","number":"NUMBER"}`.
+  Mark and permit have the same number: a new one in both each time you give the disk to a server. All these values are
+  strings.
+- Both files belong to root or to the user of the process, group and others may not write to them, and neither is longer
+  than 64 KiB. Otherwise the process refuses them.
+- Keep the permit in a directory that only the one who gives and takes disks may change. The process does not check that
+  directory, and the permit's own mode does not stop somebody else from putting another file in its place. Whoever
+  writes, replaces or removes a permit holds the exclusive lock on it first.
+
+The process starts only if id, serial and number of the two files agree and the number is the one given. It locks the permit
+(shared) until it ends: take the exclusive lock before you remove the permit and unmount the disk. That is a step for this server only: it takes
+nothing away from another server. Never write an old number again. The flags need Linux 5.8.
+Mount the disk with `nosuid,nodev`. In a unit with `ProtectSystem=strict`, name `PATH` in `ReadWritePaths=`, not only a
+directory below it: that directory can become a mount of its own, and the process refuses one.
+Also put `RequiresMountsFor=PATH` in the unit and the disk in `/etc/fstab`, so that a slow mount is waited for.
+
+`PATH` must be the root of a mounted file system: a directory on another disk, a bind mount of a directory, and a
+btrfs subvolume are refused. **The process does not know which device it is:** another mounted disk with a copy of the
+mark, or a cloned disk, passes. Compare the serial of the device with the permit's before you start the volume.
+
+**The volume's directory belongs to its process.** While it runs, change nothing in it and mount nothing below it: the
+process looks at its files once, at the start, and refuses links, mounts and anything that group or others may write.
+The same holds for each directory from `PATH` down to it, and each belongs to root or to the user of the process. Never
+rename, move or replace one of them while a volume below it starts or runs, also not as root: the process cannot see it.
+Its log says once under which `/proc/self/fd/N` it holds that directory; later messages can name files that way.
+
+If the disk goes away while the process starts, the record can name this volume's copy although the start failed. The
+copy is whole on its disk: mount the disk and start again. **Do not restore because a disk is not there:** a restore
+goes back to the last checkpoint.
+
 ### A named volume on its own data disk: is the disk mounted?
 
-A data disk that is not mounted looks like an empty one, and the product does not check it: it makes a missing
-durable root itself.
+A data disk that is not mounted looks like an empty one. With `--disk-root` and `--disk-permit` (the section before)
+the process checks the disk and refuses the start with `disk_refused` when it is not there. Without them the product
+does not check it: it makes a missing durable root itself.
 
 - **A paused (detached) volume started then is created on the system disk**, under the mount point, and serves. Its
   new writes are there. When the data disk is mounted later, it hides them.
 - **A live volume started then is refused** (`named_open_refused`, exit 78): there is no local copy to be seen.
 
-So, in the unit your platform writes for a volume whose durable root is on its own disk, wait for the mount and
-check it, and list the disk in `/etc/fstab` (the first line only waits for mounts the system knows). For a disk
-mounted at `/data`:
+So, without the two flags, in the unit your platform writes for a volume whose durable root is on its own disk, wait
+for the mount and check it, and list the disk in `/etc/fstab` (the first line only waits for mounts the system knows).
+For a disk mounted at `/data`:
 
 ```ini
 [Unit]
@@ -1521,6 +1812,385 @@ If you find it, start the volume by name on it, with the same `--durable-root`: 
 one is refused. A copy under the mount point holds the newest writes. To bring it back to the data disk, start it
 there, pause it (`sw-block ops chunk detach`), which answers with the paused version `ID,GEN`, stop its unit, mount
 the data disk, and start the volume by name with `--at ID,GEN` of that answer on a fresh `--durable-root`.
+
+### One program per server starts the named volumes
+
+`sw-block host` takes data disks, starts and stops the named volumes of one server, and lists them. After a reboot the
+volumes that should run come back by themselves. It needs Linux 5.8, systemd and root; the volumes run as an
+unprivileged user, each in a unit of its own that is no file.
+
+1. Install `sw-block.tmpfiles.conf` (section 1), and in `/etc/tmpfiles.d/sw-block.conf` give `locks` and `guard` to the
+   user of the volumes. **Only the boot makes `/run/sw-block/guard`**, except here, before the first volume runs: a
+   guard in it says that a volume did not close its local store, and an empty place made anew says that all did. The
+   same holds for `/run/sw-block/host`, the notes of the program itself, which stays root's. If one is gone, reboot; do
+   not run `systemd-tmpfiles --create` for it.
+2. Write `/etc/sw-block/host.json`, owned by root, mode 0600:
+
+   ```json
+   {"format":1,"server":"s1","user":"sw-block","blockvolume":"/usr/local/bin/blockvolume",
+    "chunk_filer":"FILER:18888","chunk_path":"/swblock/chunks","listen":"127.0.0.1","ports":[21000,21999]}
+   ```
+
+   `chunk_filer` is the filer's gRPC address. `chunk_path` is the path that has the store's sync rule
+   ([the store](#durability-depends-on-seaweedfs-keeping-acknowledged-writes)); with another path than this one, give it as
+   `--chunk-path` to every `sw-block ops chunk` command too. Do not change it when there are volumes. `listen` is the address at which hosts find the volumes; one that is not
+   loopback opens NVMe/TCP to that network, without any authentication unless `--nvme-login` is set. Each volume keeps four ports of the range.
+   `reserve_bytes` may be there too: the room of each data disk that no new volume takes. Without it the reserve is 5 GiB
+   and 3 percent of the disk. It holds what is written beside the volumes' own files, among it the side file of a save.
+3. Make each data disk ready. **This erases the device:** check its name with `lsblk -f` first.
+
+   ```sh
+   DEV=/dev/<the data disk>
+   sudo mkfs.xfs "$DEV"
+   sudo mkdir -p /srv/d1
+   echo "UUID=$(sudo blkid -s UUID -o value "$DEV") /srv/d1 xfs nosuid,nodev 0 2" | sudo tee -a /etc/fstab
+   sudo systemctl daemon-reload && sudo mount /srv/d1 && findmnt /srv/d1
+   ```
+
+   If a service prepares the data disk at boot, write `nofail,x-systemd.requires=THAT.service` there. Without `nofail`
+   systemd can drop `systemd-tmpfiles-setup` to break the cycle, and then no volume starts (`guard_unknown`).
+4. Install the unit and start it, now and at every boot:
+
+   ```sh
+   sudo install -m 0644 deploy/systemd/sw-block-host.service /etc/systemd/system/
+   sudo systemctl daemon-reload && sudo systemctl enable --now sw-block-host
+   ```
+
+**From then on no named volume is started by hand on this server:** `blockvolume` refuses it (exit 78,
+`started_by_hand`). Do not move `host.json` away to get around that: the volume would run beside a wish that says
+something else. Never start `blockvolume --wish` by hand either: the process relies on the program for what it cannot see,
+such as whether the disk's permit is safe.
+
+**Make a template on a server on which `sw-block host` does not run:** start its volume by hand, write it, detach it and
+publish it. The program has no call for that. New volumes from a published template can then be made and started on every
+server.
+
+The door is HTTP with JSON on `/run/sw-block/host.sock`, for root only: `curl --unix-socket /run/sw-block/host.sock
+http://host/list`.
+
+| Call | Body | Answer when done |
+|---|---|---|
+| `POST /take-disk` | `{"path":"/srv/d1","id":"d1"}` | `taken`, with `holder`: the id, a colon, and 16 characters of a number drawn for this disk. New volumes on the disk have this holder's name in their records, so two servers whose disks have the same id are told apart. A volume keeps the name it was created with. The disk is mounted and empty. Use XFS. Whether every failed sync of a directory is noticed was not settled for ext4. A disk that tells no serial needs `"no_serial":true`; then a copy of the disk is not found out |
+| `POST /start`, the first one | `{"volume":"ID","seen":0,"disk":"d1","name":"NAME","at":1,"args":[...]}` | `serving`, with `address`. `at` is the generation of the volume's record |
+| `POST /start`, later | `{"volume":"ID","seen":N,"again":true}` | `serving`. It only starts the copy that is here |
+| `POST /start`, a restore | `{"volume":"ID","seen":N,"disk":"d1","name":"NAME","args":[...],"restore":{"at":7,"history":2,"from":"HOLDER","fenced":"off"}}` | `serving`. For a volume whose server is gone. `N` is its number in the `list` of this server, 0 only if it is not in it. See below |
+| `POST /stop` | `{"volume":"ID","seen":N}` | `stopped`: no process of it is left. `covered` is `yes` if the process that this call ended saved everything in the store before its end, else `not known`, and `detail` says why: it was killed, its last save failed (an earlier one can still have had everything), it ended for another cause, none was there, or the disk did not give its record within 5 s. **Read the volume's record before you go on**: a claim or a restore that was on its way can still land |
+| `POST /attach` | `{"volume":"ID","seen":N,"expect":"RIGHT","host":"LABEL"}` | `attached`, with `right`, `hostNQN`, `hostID`, `address`. See below |
+| `POST /save` | `{"volume":"ID","seen":N,"right":"RIGHT"}` | `saved`, with `right` |
+| `POST /wake` | `{"volume":"ID","seen":N,"right":"RIGHT","host":"LABEL"}` | `woken`, as `attached` |
+| `POST /agentsync` | `{"volume":"ID","seen":N,"right":"RIGHT"}` | `in_store`, with `position`: everything that was written before the call is in the object store. See "The agent asks for a save" below |
+| `POST /release-hold` | `{"volume":"ID","hold":"HOLD","sentence":"WHAT WAS FOUND AND DONE"}` | `released`: the volume may be opened again. See "A volume whose disk failed" |
+| `POST /drop-copy` | `{"volume":"ID","copy":"COPY","give_up":true}` | `dropped`: the copy of a stopped volume is taken away. See "An old copy". With `volume` alone, for a volume that was deleted: `removed`. See "After a volume was deleted" |
+| `GET /list` | | all disks, each with its `holder`, and all volumes, as last seen, each with `unsaved` and with `status_address`, the address of its process on this server. It waits for nothing. `"held":true`: the volume's disk failed, or nobody can say; `hold` is the mark of that fault, for `release-hold` |
+| `GET /metrics` | | how long writes have been unsaved, for each volume, as text for Prometheus |
+
+`seen` is the volume's number as you have seen it last, 0 if there is none. `list` shows it as `n`, and so does each answer that knows it. Each change makes the next number, and a call
+with another number is refused, so a call that comes twice or late does nothing: read `list` and decide again.
+
+**One volume, from its create to its disk on a host.** As root on the server. `FILER`, the names, the size and the port are
+examples; `ID`, `GEN` and `N` are words for what the answers say. Go on to the next command only after the answer that is named.
+
+1. The disk, once for each. The answer is `taken`:
+
+   ```sh
+   curl -sS --unix-socket /run/sw-block/host.sock http://host/take-disk -d '{"path":"/srv/d1","id":"d1"}'
+   ```
+
+2. The volume. The answer is `CREATED`, with `id` (`ID` below) and `gen` (`GEN` below). `EXISTS` means that a volume of
+   this name and size is there already, perhaps somebody's: do not start it, take another name.
+
+   ```sh
+   sw-block ops chunk named-create --name n1 --size-bytes 10737418240 --chunk-filer FILER:18888
+   ```
+
+3. Its start on this disk. The answer is `serving`, with the volume's number `n` (`N` below):
+
+   ```sh
+   curl -sS --unix-socket /run/sw-block/host.sock http://host/start -d '{"volume":"ID","seen":0,"disk":"d1","name":"n1","at":GEN,"args":["--nvme-subsysnqn","nqn.2026-12.example:n1","--attach-rights","--nvme-login","--chunk-control-endpoint"]}'
+   ```
+
+4. The attach. The answer is `attached`, with the address and the login. It has the secret of the login: do not keep it in a
+   log.
+
+   ```sh
+   curl -sS --unix-socket /run/sw-block/host.sock http://host/attach -d '{"volume":"ID","seen":N,"expect":"none","host":"vm-a"}'
+   ```
+
+After any other answer, or none, read `list` and go on by the tables below.
+
+`expect` is `none` for the first attach of a copy, later the `right` that `list` shows. Then connect the host with
+[the line for the login](#a-login-for-hosts-on-a-storage-network): `address` is `IP:PORT`, `-a` takes the first part and `-s`
+the second. How the device is found by its NQN: the first block in step 5 of the
+[quick start](../README.md#quick-start). The second block there formats only a disk of 2 GiB, the size of that trial.
+
+| Status | `outcome` | What it means |
+|---|---|---|
+| 200 | `serving`, `stopped`, `taken`, `released`, `dropped`, `removed`, `attached`, `saved`, `woken`, `in_store` | done |
+| 202 | `at_work` | it goes on; read `list`, or call again with the present number |
+| 400 | `refused` | the call is not understood |
+| 409 | `refused` | nothing was changed; `reason` says why, and the number is the old one |
+| 409 | `down` | the wish stands with its new number and the process has ended; `reason` says why |
+| 503 | `not_known` | the new wish is seen and perhaps not safe on the disk. No number is told, no unit is started or stopped. The program goes on trying; read `list` until it shows a number, and call again with that one |
+| 409 | `not_done` | attach, save, wake: the volume's process said no; `reason` is its code. After a save that is not done the right can have ended. Send the same call again only if `"again":true` is there. For `agentsync` see "The agent asks for a save" below |
+| 503 | `not_known` with `attach_not_answered`, `save_not_answered`, `wake_not_answered`, `agentsync_not_answered` | the process did not answer, or not in a form that the program knows. Nothing is sent again |
+
+**Attach, save, wake and agentsync** need a volume with `--attach-rights` and `--chunk-control-endpoint`. The program passes them to
+the volume's own process, once, and keeps nothing of the answer. What they mean is said at
+"Sleep with memory" and at the attach of a named volume.
+
+- **Only an answered save may be woken.** `list` shows `right` and `door` of a volume that serves, as last seen. That is
+  for the eye: `saved` there is no answer to a save.
+- **An answer that was lost:** throw the memory image away. Read `list`, attach with the `right` it shows as `expect`, and boot.
+- The program waits 30 s for the process. Before that a call waits for its turn behind other calls for the same volume, so
+  wait longer than 30 s for its answer. A `stop` waits in the same way, and has no promised end while the kernel holds the
+  volume's process: it answers `at_work`.
+- A process that was restarted, other than [as planned](#a-planned-restart-while-the-vm-stays), knows the right, and it has ended: a save answers `right_not_alive`, a wake `not_saved`, and
+  an attach with that right is done. The VM boots.
+- **While the disk does not answer a sync or a write,** these calls still reach the process. `/status` does not answer then.
+  That means not known, not down: do not end a process for that alone. If the program itself was started meanwhile, `list` shows
+  the volume as `starting`, without its door, until the disk answers. The program also needs the wish on that disk: if it cannot
+  be made safe, the answer is `not_known` with `wish_not_safe`, and nothing was sent.
+- `hostNQN` and `hostID`, and `dhchapSecret` of a volume with `--nvme-login`, are what the host logs in with. They stand in
+  this one answer; do not log it. If it was lost, attach again: nothing shows them a second time.
+
+**A restore** takes a volume whose server is gone from its last checkpoint. Everything that was acknowledged after that
+checkpoint is given up. Read [the restore](#a-named-volume-whose-holder-is-gone-the-restore) first; it says when a restore
+is right and what is lost. Then, in this order:
+
+1. Read the record: `sw-block ops chunk named-restore-show`. `at` is its generation, `history` its history, `from` its holder.
+2. **After that** read that the old server is switched off, and that nothing starts it again. It stays off until the restore
+   has landed. `"fenced":"off"` is your word for it; the program does not look. No other word is taken here.
+3. Send the call, on a server whose disk has no copy of the volume from before.
+
+- **`serving` says that the copy on this disk serves,** and not that this call restored it: the record shows that, with a
+  history one higher than you gave and this disk as its holder.
+- **There is no way to call a restore back.** Once it was sent it can land later, also after `stop` was answered. Then the
+  volume belongs to this disk and nothing serves: `again` starts it. Go forward, or read the record again before you decide.
+- After `at_work`, or when the program or the server went down meanwhile: send the same call with the present number. It goes
+  on in the same copy. The program never restores by itself.
+- After `not_at_restore`, `refused` or `down`: begin at 1, also because an earlier restore can still land. Never change a number by hand.
+
+**All volumes of a lost server.** `take-disk` and `list` tell each disk's whole name (`holder`, for example
+`d1:7f3a91c2e05b4d66`). Write down for each server which names it has, and for each volume its id and the arguments of its
+start: no record knows them. When a server is lost:
+
+```
+# on the target, the server of disk d7
+curl -sS --unix-socket /run/sw-block/host.sock http://host/list > target.json
+sw-block ops chunk recover-plan --chunk-filer FILER:18888 --holder d1:7f3a91c2e05b4d66 [--holder ...] \
+  --to-disk d7 --target-list target.json --volumes volumes.json --names-from-take-disk --out plan.json
+# NOW read that the server is switched off, and that nothing starts it again
+sw-block ops chunk recover-plan --from plan.json --checked-off > calls.json
+```
+
+`calls.json` has to hold calls: an answer without calls is no plan. Send them **one at a time**, as root on the target:
+
+1. Look at `list`: its `server` is the `server` of `calls.json`. If not, you are on another server: send nothing here.
+
+   ```sh
+   curl -sS --unix-socket /run/sw-block/host.sock http://host/list | jq .server
+   jq '.server, (.calls | length)' calls.json
+   ```
+
+2. Send one call. The first is `[0]`, the next `[1]`:
+
+   ```sh
+   jq -c '.calls[0]' calls.json > call.json && cat call.json
+   ```
+
+   Its `disk` is a disk of this server, `here` in `list`, and the one that you want. Then:
+
+   ```sh
+   curl -sS --unix-socket /run/sw-block/host.sock http://host/start -d @call.json
+   ```
+
+3. Read the answer. After `serving` read the record of the volume, by the `name` in the call:
+
+   ```sh
+   sw-block ops chunk named-restore-show --name NAME --chunk-filer FILER:18888
+   ```
+
+   Its `holder` is this disk (the disk's `holder` in `list`, with `/r1` behind it), and its `history` is one higher than
+   in the call. **Only that says that the restore has landed.** Then send the next call.
+
+After anything else, or no answer, stop, and do not send the next one. It is no restore that has landed: the old server stays
+off.
+
+- `at_work`, `not_known`, or no answer: the restore can still land. Read `list` until it shows the volume's number and state.
+  If it does not serve, send the same call with that number as `seen`, as said at "A restore" above. When it serves, read
+  the record as in 3.
+- `not_at_restore` or `another_number`: the plan is old. Throw it away and begin again with the list, the plan, and the
+  reading that the server is off.
+- it serves, but the record does not show this restore, or could not be read: find out why before anything else is sent.
+- any other `refused`, or `down`: `reason` says why; nothing else is sent before that is settled. For the volumes that are left make
+  a new plan.
+
+About the files and the commands:
+
+- `volumes.json` is `[{"id":"VOLUME ID","args":["--nvme-subsysnqn","..."]}, ...]`, in the order in which the volumes shall
+  come back. The arguments go with the id, not with the name.
+- `target.json` says which number each volume has on the target. A volume that was there before and left it has one, and its
+  call names it. Every disk in the list has to be `here`, or there is no plan: a disk that was not read can hide a volume.
+  A volume that is `not_known` there has no call (`on_target`): after a start of `sw-block host` wait some seconds and take
+  the list again.
+- The first command reads the records and writes the plan. It fails if something has no call: `no_args` (not in
+  `volumes.json`), `on_target` (the target has the volume on another disk, or has not let it go: take that disk or another
+  server), `old_name` (held under an id without a number, which can be another server's), `not_read`, `not_there` (no
+  volume has the name that you gave). The plan holds the others all the same. Restore those by their own names, each after
+  you have found out on which server its copy is.
+- The second command prints the bodies for `/start` and does not read the store. If a volume was opened after the plan was
+  made, its call answers `not_at_restore`, and `another_number` if something changed for it on the target. Then throw the
+  plan away and begin again, with the list and the reading of the server too.
+- `--names-from-take-disk` is your word that nobody has typed a name of this form into `--server-id`. A program before 1.3
+  takes any. Without it you get a list and no calls.
+- On the agent hosts: end the old VMs that wait for the dead disk, and disconnect their devices. Only then attach on the
+  target and boot. Do this for each volume that is back. A volume that is not back is your choice: its VM may still have in
+  memory what the store lacks. Leave it until you give the volume up, then end the VM and disconnect.
+- The server stays off until the last restore has landed. Landed means that the record names the new server. After the last
+  call read it once for all of them: `sw-block ops chunk named-list` shows the target's disk as holder of each volume. Only
+  then may the old server be switched on.
+- The old server comes back: never drop the copy of a volume that is not back. It may be the only one that is left. 1.3 has
+  no command that makes a volume from it.
+- If the run breaks off, a new plan does not show what is restored already. Read `list` on each target: a volume that shall
+  run and does not serve is started there with `again`.
+
+**The agent asks for a save: `agentsync`.** For the moment before something that cannot be taken back (a mail, an order),
+and for the end of a task. First `sync` in the guest, and stop there if it fails: what is only in the guest's memory is
+not in the volume. Then the platform sends the call with the volume's present `right`.
+
+| Answer | What it means |
+|---|---|
+| `in_store` | everything that the volume was given before the call is in the object store, in the saved state with this `position` or a later one. A restore on another server has it |
+| `not_done`, `not_in_store` | this save failed; `detail` says why. Nothing is known to be missing on this disk |
+| `not_done`, `stopping` | the volume is being stopped; the answer of the stop, `covered`, says what is in the store |
+| `not_known` | no answer that the program knows. It says neither yes nor no |
+
+- After every answer but `in_store` the same call can be sent again. Nothing is kept of a call; one whose answer was lost
+  is sent again too. If nothing was written since, it only reads the record.
+- **There is no time limit that makes an answer.** With a store that is away the call waits for as long as the save tries.
+  Close the connection when you have waited enough; that says nothing about the store.
+- Many calls at once for one volume share a save: at most one runs and one waits. A call never counts a save that ran
+  before it came.
+- These saves stand in the server's queue with those of the timers (`--host-limit-dir`), and none goes before the other. When
+  all places are taken the call waits. When that directory cannot be used the answer is `not_done`, `not_in_store`.
+- The volume goes on serving, and the right stays as it is: this is not `save`, which ends the right for a sleep.
+- It is about files. Running programs and memory are not in it. And if the server is lost between the mail and the note
+  that it was sent, only the mail system knows.
+
+**The arguments that a call may give**, in `args`. Every other one is refused by its name; ports, addresses, paths and the
+holder's name are the program's.
+
+`--nvme-subsysnqn` (needed), `--nvme-ns`, `--nvme-max-h2c-data-length`, `--attach-rights`, `--nvme-login`, `--space-back`,
+`--host-io-timeout`, `--wal-hold-timeout`, `--chunk-control-endpoint`, `--chunk-snapshot-schedule`,
+`--chunk-capture-interval`, `--unsaved-limit`, `--chunk-cut-distance-bytes`, `--chunk-maintenance-interval`, `--chunk-maintenance-gc`,
+`--chunk-upload-concurrency`, `--chunk-hydration-workers`, `--chunk-hydration-queue-depth`, `--log-level`.
+
+**What the program does by itself.** It starts a volume that should run and whose record is live with the copy that is
+here, and begins none while 8 others are younger than 60 s and do not serve yet; a slower one goes on beside them. A
+`start` call does not wait for that. It tries again after 5 s to 60 s when a process ended with 75. After every other end the volume stays down in this
+boot, and `list` gives the `reason`:
+
+| `reason` | What to do |
+|---|---|
+| `needs_new_start_call` | its first start was lost, or the volume is held elsewhere: read the record, then call `start` with `at`, or with the same `restore` again |
+| `not_at_restore` | the volume's record is not what the restore named: somebody was first, or a number was wrong. This call is not tried again. **An earlier restore that was sent can still land;** then the record names this disk, and `again` starts the volume. The wish here still says run and another server may hold the volume: `stop` it here, or read the record and that the old server is off again and send a new restore |
+| `old_copy_here` | the disk has a copy of this volume that has served before. It is never used for a new start. `stop` the volume; if the copy does not go by itself, see "An old copy". Or take another server |
+| `held` | its disk failed. It stays closed, also after a reboot, until a person calls `release-hold`. See below |
+| `hold_unknown` | `/var/lib/sw-block/holds` is not there or cannot be read, so nothing is started. If it is lost, so are the holds that were in it, and no program makes it again. Look at every disk of this server and at the kernel's log first. If they are good, make the directory and start `sw-block-host` again; if one is not, restore its volumes elsewhere |
+| `unclean_end` | its process was killed, or did not close clean, or a `release-hold` did not come to its end: it stays closed here until the server is rebooted |
+| `guard_unknown` | `/run/sw-block/guard` is not there or cannot be read, so nothing is started; or `/run/sw-block/host` is not there or is not root's, so no disk is taken and no new volume is started. The `detail` says which. Install `sw-block.tmpfiles.conf` and reboot. Do not make the place by hand: what was in it is then forgotten |
+| `ended_unasked` | somebody stopped its unit by hand: `start` again |
+| `no_copy_here` | the disk has no copy. Do not restore before you know why |
+| `no_wish`, `wish_unknown` | a copy without a wish, or a wish that cannot be read: left alone; nothing is written over it |
+| `port_taken` | another program has a port of the volume, or this server does not have its address now (`detail` says which); the volume does not change its address |
+| `disk_not_here`, `disk_not_known`, `serial_differs` | the disk is not mounted, is another one, or cannot be read. Mount the right one; the volumes on it then come back. If `list` says that the taking of the disk did not come to its end, reboot the server: the disk is not used, and no other one is taken, before that |
+
+- **A new volume needs room for all of its size.** It is taken only if the sizes of all volumes that have a wish on the disk,
+  its own, 64 MiB more for each, and the reserve fit into the disk's file system (without the blocks that only root may
+  take). How much is free at the moment does not matter: guests write later. A stopped volume counts, and so does one that is
+  down. The size is read in the volume's record, for 10 s at most, so the store has to answer when a volume is new here.
+  A volume that has a wish here is not asked for room again, its size is counted already; every other condition of a
+  start stays. A wish that says `gone` counts nothing: that volume asks for room again like a new one. `gone` in `list`
+  is also the sign that the room of a removed copy is free. Nothing is written when the answer is `refused` with one of
+  these:
+
+  | `reason` | What to do |
+  |---|---|
+  | `no_room` | the sum does not fit; both numbers are in `detail`. A volume that is new on this server: take another server or another disk. A volume that is `gone` here comes back only on its own disk (`on_another_disk`): take another server, or free room on this disk first |
+  | `at_work` | it is not known yet that a removed copy is gone for good. Send the same call again later |
+  | `store_unavailable` | the record was not read. Send the same call again when the store answers |
+  | `no_record`, `another_volume` | the store has no record of this name, or it is of another volume: `name` or `volume` in the call is wrong |
+  | `not_at_version` | the record is not detached at the generation `at`: the volume is held by another server, was used meanwhile, is deleted, or is published as an image. `detail` shows it. Read the record again before you decide |
+  | `not_at_restore` | the record is not what `restore` names; `detail` shows it. An earlier restore can still land. Read the record, and that the old server is off again, and send a new restore |
+  | `size_unknown` | the wish of the volume in `detail` has no size, it is from before this rule. That volume runs; the disk takes no new one while its copy is here |
+
+  These answers come before anything is written. The record can still change after this look and before the volume's
+  process looks itself. Then the process refuses, `list` says `needs_new_start_call` or `not_at_restore`, and the wish
+  stays and is counted with its full size, although there may be no copy. That does not go away by itself, and
+  `drop-copy` does not take it (`copy_not_known`). If the volume is to run here, read its record and send a new start;
+  after it was detached and stopped here, its copy goes and its room is free again. A stop that leaves the record live
+  keeps the copy. **Deleting the volume does not free that room:** if it is deleted before it ever served here, its place
+  in `list`, its full size and its ports stay taken, and no command of this version takes them back. So do not delete a
+  volume while a start of it has no answer. If its first start ended without serving, start it here until it serves,
+  detach it, stop it, wait until `list` says `gone`, and delete it then.
+
+**A volume whose disk failed.** When a write or sync of a volume's own files fails, the process stops all answers, writes
+that down in `/var/lib/sw-block/holds`, gives the guest an error and ends (exit 74, `disk_fault_held`). If it cannot be
+written down within 10 s, the connections are broken and the process ends with 75, `not_clean`; the volume then stays closed
+until the server is rebooted. A disk that works again after such an error can have lost writes that it had taken. So:
+
+1. Look at the disk and its log. Decide whether the copy here is still the one to go on with, or restore onto a good disk.
+2. If the copy here is to go on: `release-hold`, with the `hold` that `list` shows and a sentence that says what was
+   found and done, which goes into the program's log. It is refused while a process of the volume is there
+   (`a_process_runs`), without a hold (`not_held`), or if the volume has met another fault since (`another_hold`): look at
+   that one too. After `hold_unknown` reboot the server and read `list` again. If no answer came, call again: `not_held`
+   says that the hold is gone; if its `detail` names a guard, reboot the server and read `list` again.
+3. Reboot the server. In the boot of the fault the volume stays closed as `unclean_end`.
+
+**An old copy.** A copy that has served never claims again, so after a detach it is only room that is taken. When a volume is
+stopped, the program reads its record once. If the record says that exactly this copy was detached, all of its writes are in
+the store, and the program deletes the copy by itself; the volume can then start here again, and fetches what it reads.
+While that goes on, a start is refused with `at_work`. When it is over, `list` shows the volume as `gone` with the next
+number and without ports, and still with its disk: what comes late fits no number, and the volume starts here again only
+on that disk (`on_another_disk`), with a first start, not with `again`. If the disk is lost, start it on another server. In
+every other case the copy stays. `list` shows its id (`copy`), the bytes it takes (`copy_bytes`) and why it stays
+(`copy_stays`):
+
+| `copy_stays` begins with | What to do |
+|---|---|
+| `copy_needed` | it was killed, or the volume was restored or deleted elsewhere: this copy may have writes that are nowhere else. If you do not want them, call `drop-copy` with this `copy` and `"give_up":true`. They are then lost for good |
+| `copy_named` | the volume's record names this copy: it is the volume. It is not dropped, whatever the call says. Start it here, or restore the volume elsewhere first |
+| `copy_never_used` | it has never served, and a claim or a restore for it may still be on its way. It stays. The copy is small, but the volume keeps its full size in the room of the disk, and its ports, also after it was deleted |
+| `copy_not_known` | the copy cannot be read, so nobody can say which one it is, or none is there, which does not prove that none was used. It stays, and so does the volume's number |
+| `record_not_known` | the store does not answer, or has no such record: the first is asked again |
+| `copy_not_removed`, `in_use` | the reason is in the text; the program tries again when that can help |
+
+`drop-copy` is refused with `in_use` while the volume is wanted to run here or a process of it is there, and with
+`another_copy` if the copy that is there is not the one you named. Without `give_up` it only asks the record again. It takes
+the hold of a volume away if that is about this disk, because the copy that it was about is gone; the guard of this boot stays,
+so after a kill the volume starts here after a reboot and not before. The files are deleted after the answer, one copy
+after the other. Until they are gone the disk takes no new volume (`at_work`). A program that starts goes on with
+what it finds. Do not delete a copy by hand.
+
+**After a volume was deleted.** A volume that is `gone` keeps its place in `list` until it is deleted in the store. Then call
+`drop-copy` with `{"volume":"ID"}` and no copy. The program reads the record: if it says deleted, the volume leaves the list
+and the answer is `removed`. With `not_deleted` or `record_not_known` nothing was changed. With `not_known` the disk did
+not say that it is safe: call again until the answer is `removed`, or `refused` with `no_wish`: then nothing is left.
+
+- **A new volume needs every wish.** Ports are chosen from the wishes of all volumes on all disks. While one cannot be read,
+  or a disk that was taken is not here, no NEW volume is started; the others go on. A disk that does not answer for 10 s
+  is `not known` in `list`, and a new volume is then refused with `disk_not_known` and its name.
+- **A volume with a wish on two disks** (`wish_unknown`, both are named): nothing is started or stopped for it. Unmount
+  neither; find out which one is the copy before anything is removed.
+- **A full disk:** volumes come back after a reboot, but a stop needs a new wish and is refused with `wish_not_written`
+  until there is room.
+- **Wishes, marks and permits are the program's.** Do not write or remove `PATH/wish`, `PATH/sw-block-disk.json` or
+  `/var/lib/sw-block/disks`, and nothing in `/var/lib/sw-block/holds`. There is no call yet to give a disk up.
+- `take-disk` refuses a mark without a permit (`mark_without_permit`): a taking that was cut off, or a disk with the
+  volumes of another server. The answer shows the server and the volumes found. This version cannot take such a disk
+  back. Only if NO volume is found on it may the file system be made anew.
+- At its start the program first looks at everything and does what is due; its door opens after that, at the latest
+  after 10 s. If the program is not there, the volumes that run go on, and one that ends stays down.
 
 ### A named volume whose holder is gone: the restore
 
@@ -1563,7 +2233,7 @@ A copy that seems to be missing may only be out of sight, and not finding it pro
 6. **Do not start the volume from the old holder's directory again, on any host.** This is a rule for the operator:
    the product refuses a copy it can tell has served, not every old copy. If the old host comes back while another
    holder has the volume, its start is refused for good (`opening_refused`) and it is told what the record shows.
-   Keep the directory: 1.2 has no command that removes it safely.
+   Keep the directory and do not delete it by hand. On a server with `sw-block host`, "An old copy" says how it is removed.
 7. **Last resort, a second restore.** Only if a restore's write landed, its process never served, and its root is
    **confirmed lost** (the record names the new host and a copy that no longer exists): while that root survives,
    retry on it (step 5). Fence that host the same way, show the record
@@ -1649,10 +2319,11 @@ The worked example is in this module, `internal/testutil/vmpair`: `pair.go` deci
 `kept_label.go` and `kept.go` make the label and decide for a volume kept running, `clone.go` decides for a volume
 started from an image.
 
-**Three limits of 1.2.** No command prints all the terms.
+**Three limits.** No command prints all the terms.
 
 - Size and block size are shown only at a volume's birth, in the answer of `named-create` or `named-start-from`
   (`size_bytes`, `block_size`): keep them then for the label. `named-images` shows them for a published image.
+  `named-list` shows the size of every named volume.
   `SHOW` and `STATUS` show neither.
 - The copy a claim took, and the opening of a process that is kept running, are shown only by the `LOG` line. No
   command answer and no status field carries them. The start line prints the incarnation and the epoch, not the copy.
@@ -1681,6 +2352,8 @@ write errors on the volume's disk in the kernel log, guest I/O errors on the vol
 status. A write or sync failure while serving may occur without an `io_error` status: that reason is set only when a
 start fails. While the volume serves, `LocalWrites.State` in `GET /status/durable` reads `failed`, with the error in
 `LocalWrites.Cause`. `disk_full` there is not this case: the volume tries again, and it clears when a flush has written its blocks.
+On v1.2.1 a full disk can also end in `failed`. 1.3 tries the write of the map again, so a guest that writes only over its own
+places goes on when there is room; a real error of a write or a sync is still a fault.
 
 **Do not restart the volume during the same host boot**, even if the disk looks healthy again. A failed metadata
 update may still look current in the host cache. If the store is reopened during the same host boot, recovery can
@@ -1699,7 +2372,9 @@ Otherwise:
 1. Stop the unit and block every start of it: `sudo systemctl mask --now sw-blockvolume@<volume>`. The shipped unit
    starts a crashed volume again by itself after 5 seconds. Under a pod, a container or another service, do the same there.
 2. Check that `systemctl show -p LoadState,ActiveState,MainPID sw-blockvolume@<volume>` shows `masked`, `inactive` or
-   `failed`, and `MainPID=0`.
+   `failed`, and `MainPID=0`. Then check the restart history again: the volume can have started between your first
+   check and step 1. If it reopened in this host boot, or you are unsure, stop here: keep it masked, do not restart
+   the host, and report as above.
 3. Stop application I/O.
 4. Save the logs, and investigate the storage fault. Keep the volume out of service until the fault is resolved.
 5. As a precaution, restart the host before reopening the volume (a full reboot; resuming from suspend does not
@@ -1716,10 +2391,11 @@ unflushed writes from before it. We saw this in tests with an injected disk erro
 acknowledged but unflushed write in its cache. In these tests no write was lost that a successful flush had covered
 before the error. They did not include a power loss.
 
-**A named volume.** After a failed write or sync of its local store the process does not exit. It stays up and
+**A named volume that you start yourself.** (For one that `sw-block host` starts, see "A volume whose disk failed" in
+[its section](#one-program-per-server-starts-the-named-volumes).) After a failed write or sync of its local store the process does not exit. It stays up and
 refuses writes and flushes, and the guest sees I/O errors; reads can still succeed. Its status can still read
-`Operational`, so watch `LocalWrites.State` (`failed`) and the guest's errors. Nothing in 1.2 refuses a reopen of a named volume
-in the same host boot, and 1.2 ships no unit for it, so the rule above is yours to keep: stop the guest, and start
+`Operational`, so watch `LocalWrites.State` (`failed`) and the guest's errors. Nothing refuses a reopen of such a volume
+in the same host boot, and no unit is shipped for it, so the rule above is yours to keep: stop the guest, and start
 nothing for this volume in this boot (if your platform restarts volumes, take this one out of its restart loop).
 Then either reboot the host and start the volume by name, or restore it by name from its last cut onto a fresh
 directory ([the restore](#a-named-volume-whose-holder-is-gone-the-restore) has the steps and says what a restore
@@ -1893,6 +2569,11 @@ In every v1.1.x:
   its chunks. Every supported volume size fits: a 1 TiB volume stages 262,172.
 - **The first restart right after a large fill** can take seconds longer than later restarts, while the kernel writes
   back the fill.
+- **A planned move under steady synchronous writes** can hold the guest's writes at its end. In our test they were held
+  for about 40 ms, with no error to the guest. The worst case is not measured.
+- **Two chart settings not together (Kubernetes).** Do not set `network.rejectLoopbackPublishTargets` and
+  `compat.launcherRejectLoopbackFlag` both to true: blockmaster then gets a flag it does not know and does not start.
+  Leave the second one false, as it is by default.
 - **One filer per chunk store.** It is a single point of availability for cuts, snapshots and moves.
 - **SeaweedFS rack or data center outage (SeaweedFS releases up to 4.56).** When a SeaweedFS data center or rack is down
   and the chunk replication cannot be placed, SeaweedFS does not refuse the upload; each upload waits until it times out.
@@ -1999,6 +2680,16 @@ two hosts, follow the host-by-host order there. Where SeaweedFS was already runn
    sudo /usr/local/bin/sw-block volume stop v1
    ```
 
+   Where `sw-block host` runs, stop its volumes through it: `GET /list` names them, and each `POST /stop` must answer
+   `stopped`. Where `covered` is not `yes`, the last writes may be on this server alone, and step 3 deletes nothing of
+   the data disks (`/srv/d1`), so keep those until you know. Then end the program. The volumes are units of their own,
+   and ending the program first would leave them running:
+
+   ```sh
+   curl -sS --unix-socket /run/sw-block/host.sock http://host/stop -d '{"volume":"ID","seen":N}'
+   sudo systemctl disable --now sw-block-host
+   ```
+
    For iSCSI guests, also remove the node record that discovery saved for each target this manual logged in to,
    including volumes deleted in section 6 (their logout in section 6 kept the record, and it logs in again at boot).
    Name each target and its portal, so no other target's record is touched:
@@ -2013,7 +2704,7 @@ two hosts, follow the host-by-host order there. Where SeaweedFS was already runn
 
    ```sh
    sudo systemctl disable --now sw-blockmaster
-   units=$(systemctl list-units 'sw-blockvolume*' 'sw-blockmaster*' --state=active,activating,deactivating --no-legend) &&
+   units=$(systemctl list-units 'sw-block*.service' --state=active,activating,deactivating --no-legend) &&
      { test -z "$units" && echo "nothing runs" || echo "still running: $units"; }
    ```
 
@@ -2038,7 +2729,7 @@ two hosts, follow the host-by-host order there. Where SeaweedFS was already runn
    allows blockmaster's state mount itself so it can empty and unmount that filesystem first.
 
    ```sh
-   units=$(systemctl list-units 'sw-blockvolume*' 'sw-blockmaster*' --state=active,activating,deactivating --no-legend) &&
+   units=$(systemctl list-units 'sw-block*.service' --state=active,activating,deactivating --no-legend) &&
      test -z "$units" && mounts=$(findmnt -rno TARGET) &&
      printf '%s\n' "$mounts" | awk '/\\x0[aAdD]/ { bad = 1 } END { exit bad }' &&
      roots=$(realpath -m /var/lib/sw-block-volume /var/lib/sw-block-master /etc/sw-block) &&
@@ -2051,7 +2742,7 @@ two hosts, follow the host-by-host order there. Where SeaweedFS was already runn
    Then remove everything else:
 
    ```sh
-   units=$(systemctl list-units 'sw-blockvolume*' 'sw-blockmaster*' --state=active,activating,deactivating --no-legend) &&
+   units=$(systemctl list-units 'sw-block*.service' --state=active,activating,deactivating --no-legend) &&
      test -z "$units" && mounts=$(findmnt -rno TARGET) &&
      printf '%s\n' "$mounts" | awk '/\\x0[aAdD]/ { bad = 1 } END { exit bad }' &&
      roots=$(realpath -m /var/lib/sw-block-volume /var/lib/sw-block-master /etc/sw-block /run/sw-block \
@@ -2061,11 +2752,15 @@ two hosts, follow the host-by-host order there. Where SeaweedFS was already runn
      sudo rm -rf --one-file-system /var/lib/sw-block-volume /var/lib/sw-block-master /etc/sw-block &&
      sudo rm -f /etc/systemd/system/sw-blockmaster.service /etc/systemd/system/sw-blockvolume.service \
        /etc/systemd/system/sw-blockvolume@.service /etc/systemd/system/sw-blockvolume-ublk.service \
+       /etc/systemd/system/sw-block-host.service \
        /etc/tmpfiles.d/sw-block.conf /usr/local/bin/blockmaster /usr/local/bin/blockvolume /usr/local/bin/sw-block &&
-     sudo rm -rf /etc/systemd/system/sw-blockvolume@*.service.d /etc/systemd/system/sw-blockmaster.service.d /run/sw-block &&
+     sudo rm -rf /etc/systemd/system/sw-blockvolume@*.service.d /etc/systemd/system/sw-blockmaster.service.d /run/sw-block/locks &&
      sudo systemctl daemon-reload && sudo userdel sw-block
    sudo rmdir /mnt/v1 /mnt/v2 2>/dev/null || true   # the guest mount points (section 5's restore target too), if empty
    ```
+
+   `/run/sw-block/guard` stays until the server is rebooted: it says which volumes did not close their local store, and
+   a data disk outlives this removal. Do not remove it and install again in the same boot.
 
    With SELinux, remove the iSCSI port label that sections 3 and 5 added, and only that one: 3261 here, and any
    other port you labeled for this installation. Do not remove 3260 (the policy's own label) or a label that existed
@@ -2098,14 +2793,14 @@ not older than the `go` line.
 
 | Release | `go` line | `toolchain` line |
 |---|---|---|
-| 1.2 | `go 1.26.0` | `go1.27.5` |
+| 1.2 and 1.3 | `go 1.26.0` | `go1.27.5` |
 | v1.1.2 to v1.1.4 | `go 1.25.0` | none |
 
 Take that Linux archive from https://go.dev/dl/ and check its sha256 against the one that page lists.
 
 ```sh
 grep -E '^(go|toolchain) ' go.mod                    # the table's line for your release
-GOVER=1.27.5                                         # 1.2's; for another release, the version chosen above
+GOVER=1.27.5                                         # that of 1.2 and 1.3; for another release, the version chosen above
 ARCH=amd64                                           # arm64 on an arm64 host
 GOTGZ="$HOME/go$GOVER.linux-$ARCH.tar.gz"            # not in the clone: a new file there makes the build modified=true
 curl -fsSL -o "$GOTGZ" https://go.dev/dl/go$GOVER.linux-$ARCH.tar.gz

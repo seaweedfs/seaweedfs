@@ -37,8 +37,9 @@ func newPeerForProbeTest(t *testing.T, id string, state ReplicaState, base, cap 
 }
 
 // TestPeer_ProbeIfDegraded_OnlyDegradedPasses verifies the §1.A
-// "only-on-degraded" discipline: Healthy / CatchingUp / NeedsRebuild
-// peers are not eligible for probe dispatch, regardless of cooldown.
+// "only-on-degraded" discipline: Healthy / CatchingUp peers are not
+// eligible for probe dispatch, regardless of cooldown. A NeedsRebuild
+// peer is: nothing else starts its rebuild.
 func TestPeer_ProbeIfDegraded_OnlyDegradedPasses(t *testing.T) {
 	cases := []struct {
 		state ReplicaState
@@ -48,7 +49,7 @@ func TestPeer_ProbeIfDegraded_OnlyDegradedPasses(t *testing.T) {
 		{ReplicaHealthy, false},
 		{ReplicaDegraded, true},
 		{ReplicaCatchingUp, false},
-		{ReplicaNeedsRebuild, false},
+		{ReplicaNeedsRebuild, true},
 	}
 	for _, c := range cases {
 		p := newPeerForProbeTest(t, "r1", c.state, 5*time.Millisecond, 50*time.Millisecond)

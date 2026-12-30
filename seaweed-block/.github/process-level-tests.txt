@@ -119,7 +119,8 @@ TestMiniLockProofRequiresContention
 #   TestBlock12Named_ShortSessionsAreCleanedThroughTheProcess: 752 s on a quiet machine, 84 percent of
 #     TEST_TIMEOUT; a loaded runner would cut it.
 #   TestBlock12Named_P24_FailedUploadResends, TestBlock12Named_P25_TheOnlyWallIsLocalSpace,
-#   TestBlock12Named_TheCostOfAClaimOnAFreshRoot: each needs a setting this job does not give and skips without
+#   TestBlock12Named_TheCostOfAClaimOnAFreshRoot, TestBlock12Named_AnHourlyVolumeSavesSoonAfterAKill (46 minutes):
+#     each needs a setting this job does not give and skips without
 #     it; a skip fails this job.
 
 # Acknowledged writes and restart.

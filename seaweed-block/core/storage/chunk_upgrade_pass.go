@@ -169,6 +169,8 @@ type upgradePass struct {
 	started bool
 	failed  error // a rewind's cursor could not be written: latched until reopen
 	hurry   int   // requests waiting: the pass runs at full rate
+
+	wrote func(error) error // told how each write of the cursor ended, and returns that
 }
 
 func newUpgradePass(dir string, epoch, chunks uint64, pages upgradePassPages, compare upgradePassCompare) (*upgradePass, error) {
@@ -180,7 +182,7 @@ func newUpgradePass(dir string, epoch, chunks uint64, pages upgradePassPages, co
 		c = upgradePassCursor{Epoch: epoch}
 	}
 	return &upgradePass{dir: dir, chunks: chunks, pages: pages, compare: compare, persistEvery: 64,
-		cur: c, next: c.Next, wt: c.Next, rew: noRewind, done: c.Next == chunks}, nil
+		cur: c, next: c.Next, wt: c.Next, rew: noRewind, done: c.Next == chunks, wrote: func(err error) error { return err }}, nil
 }
 
 // progress is the pass's work and whether it has ended: the chunks compared
@@ -261,7 +263,7 @@ func (p *upgradePass) publishLocked(addPending bool) error {
 		}
 		return nil
 	}
-	if err := writeChunkRecordFile(p.dir, upgradePassCursorName, encodeUpgradePassCursor(c)); err != nil {
+	if err := p.wrote(writeChunkRecordFile(p.dir, upgradePassCursorName, encodeUpgradePassCursor(c))); err != nil {
 		return err
 	}
 	p.cur, p.rew = c, noRewind

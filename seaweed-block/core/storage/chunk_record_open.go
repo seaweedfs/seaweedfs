@@ -196,6 +196,7 @@ func (l *chunkLayerImpl) loadChunkRecordV11(dir string, epoch uint64) (*chunkRec
 	// is made durable through it before the page is written: a crash cannot
 	// drop a write (or reuse its LSN) under a page that shows it.
 	rec.durable = s.v3.wack.Load
+	rec.wrote = s.noteLocalSync
 	rec.syncThrough = func(pos uint64) error {
 		if s.v3.wack.Load() >= pos {
 			return nil

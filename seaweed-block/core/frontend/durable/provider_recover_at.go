@@ -71,6 +71,9 @@ func startLayoutRestore(ctx context.Context, ws *storage.WALStore, st layout.Sta
 	}
 	geo := layout.Geometry{SizeBytes: uint64(ws.NumBlocks()) * uint64(ws.BlockSize()), BlockSize: uint32(ws.BlockSize()), ChunkBytes: uint64(ws.ChunkBlocks()) * uint64(ws.BlockSize())}
 	claimed, _ := ws.ChunkStateMarker() // marked at a landed opening's attach
+	if err := h.making.end(); err != nil {
+		return layout.Head{}, err
+	}
 	hd, err := layout.RecoverAt(ctx, st, holder, endpoint, layout.LocalRoot{Geometry: geo, ClaimID: id, Fresh: fresh, Claimed: claimed, Position: position}, r)
 	if err != nil && (errors.Is(err, layout.ErrWriteUnknown) || errors.Is(err, layout.ErrPrecondition)) {
 		return layout.Head{}, fmt.Errorf("%w: %w", ErrOpeningStopped, err)

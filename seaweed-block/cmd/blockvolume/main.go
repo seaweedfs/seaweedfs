@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -27,6 +28,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/frontend/iscsi"
+	"github.com/seaweedfs/seaweed-block/core/frontend/kmod"
 	"github.com/seaweedfs/seaweed-block/core/frontend/memback"
 	"github.com/seaweedfs/seaweed-block/core/frontend/nvme"
 	"github.com/seaweedfs/seaweed-block/core/frontend/nvmerdma"
@@ -132,6 +134,7 @@ type flags struct {
 	durableBlocks                        uint
 	durableBlockSize                     uint
 	durableWALMultiBlockRecords          bool
+	spaceBack                            bool
 	durableWALRecoveryTestDisableFlusher bool
 	// volumeLockDirTestOnly replaces durable.HostVolumeLockDir (hidden, for
 	// tests and sw-block mini's one-user trial; refused under systemd).
@@ -148,7 +151,7 @@ type flags struct {
 	// Degraded-peer probe loop (primary-side runtime recovery trigger).
 	// Off by default; --degraded-probe-interval=0 keeps the loop
 	// disabled. When enabled (interval > 0), the loop iterates over
-	// peers in ReplicaDegraded at the given interval and dispatches
+	// peers that are degraded or need a rebuild at the given interval and dispatches
 	// an engine-ingress probe per peer (with per-peer cooldown).
 	degradedProbeInterval     time.Duration
 	degradedProbeCooldownBase time.Duration
@@ -184,6 +187,7 @@ type flags struct {
 	namedAt              string
 	namedOpen            layout.At
 	durableGeometryGiven bool
+	expectSize           uint64 // of its wish: what `sw-block host` has counted for it
 	// The operator's RESTORE of a named volume whose holder is gone,
 	// given instead of --at: the record's version as shown, the holder it
 	// names, and the operator's statement that this holder is fenced.
@@ -192,6 +196,25 @@ type flags struct {
 	namedRestoreFrom    string
 	namedRestoreFenced  string
 	namedRestore        *layout.Restore
+	// The wish that this process was started for (wish.go): its file, the
+	// number, the id in the file's name, and the arguments as first read.
+	wishFile   string
+	wishNumber uint64
+	wishID     layout.VolumeID
+	wishArgs   []string
+	// hold is the volume's lock and guard on this host; runVolume sets it.
+	hold *durable.HostHold
+	// attachRights: only the host that an attach named gets in.
+	attachRights bool
+	note         restartNote
+	// nvmeLogin: that host must show that it holds the right's secret.
+	nvmeLogin bool
+
+	// The data disk that the durable root must lie on; disk is the two
+	// parsed, nil without them.
+	diskRoot   string
+	diskPermit string
+	disk       *dataDisk
 }
 
 // volumeLockDirTestOnlyFlag is hidden from --help (printVisibleUsage).
@@ -220,6 +243,14 @@ func parseFlagsForExit(args []string) (flags, error) {
 	var diagnostic bytes.Buffer
 	f, err := parseFlagsWithOutput(args, os.ReadFile, &diagnostic)
 	f.parserOutput = diagnostic.String()
+	if err != nil && slices.ContainsFunc(args, func(a string) bool {
+		return strings.HasPrefix(a, "-disk-") || strings.HasPrefix(a, "--disk-")
+	}) {
+		f.durableRoot = "" // no diagnostic goes to a disk that was not looked at
+	}
+	if err != nil && f.wishFile != "" {
+		f.durableRoot = "" // the same: a wish's volume lies on a data disk
+	}
 	if err != nil && f.layoutID != "" {
 		// Argument validation may have ended before the identity directory
 		// was resolved. Never put a diagnostic in its unresolved base root.
@@ -248,6 +279,7 @@ func parseFlagsWithOutput(args []string, readFile func(string) ([]byte, error), 
 	fs.StringVar(&f.volumeID, "volume-id", "", "served volume (required)")
 	fs.StringVar(&f.layoutID, "layout-id", "", "master-minted layout identity; when set, durable-root is the base for <volume>-<id8>")
 	fs.StringVar(&f.namedVolume, "named-volume", "", "serve the named volume of this name with NO master: its record is read by name from the store (requires --at; not with --master, --layout-id, --volume-id or --workspace-lease)")
+	fs.Uint64Var(&f.expectSize, "expect-size-bytes", 0, "with --named-volume: the size that the volume's record has to have; the program sw-block host sets it. 0: no check")
 	fs.StringVar(&f.namedAt, "at", "", "with --named-volume: the exact version to open, <id>,<generation> (the id from the create's answer, the generation from the create's or the last detach's)")
 	fs.StringVar(&f.namedRestoreVersion, "restore", "", "with --named-volume, instead of --at: the operator's restore of a LIVE record whose holder is gone, at exactly what the record shows: <id>,<generation>,<history> (sw-block ops chunk named-restore-show prints it); needs --restore-from and --restore-fenced and a fresh --durable-root; ALL acknowledged writes after the record's protected position may be lost")
 	fs.StringVar(&f.namedRestoreFrom, "restore-from", "", "with --restore: the host the record names as its holder, as shown")
@@ -273,7 +305,7 @@ func parseFlagsWithOutput(args []string, readFile func(string) ([]byte, error), 
 	fs.StringVar(&f.iscsiCHAPUser, "iscsi-chap-username", "", "iSCSI target-side CHAP username. Requires --iscsi-chap-secret and --iscsi-listen")
 	fs.StringVar(&f.iscsiCHAPSecret, "iscsi-chap-secret", "", "iSCSI target-side CHAP secret. Requires --iscsi-chap-username and --iscsi-listen")
 	fs.BoolVar(&f.allowExternalISCSIBind, "allow-external-iscsi-bind", false, "allow iSCSI to bind a non-loopback address; requires CHAP and is intended for explicit Kubernetes node-loss gates")
-	fs.StringVar(&f.nvmeListen, "nvme-listen", "", "NVMe/TCP target bind address (e.g. 127.0.0.1:0); empty disables. Loopback-only (no auth)")
+	fs.StringVar(&f.nvmeListen, "nvme-listen", "", "NVMe/TCP target bind address (e.g. 127.0.0.1:0); empty disables. Loopback-only without --nvme-login")
 	fs.StringVar(&f.nvmeSubsysNQN, "nvme-subsysnqn", "", "NVMe subsystem NQN (required if --nvme-listen is set)")
 	fs.UintVar(&f.nvmeNS, "nvme-ns", 1, "NVMe namespace id (default 1)")
 	fs.StringVar(&f.nvmeTransport, "nvme-transport", "tcp", "NVMe-oF transport: tcp or the explicit Linux-only standalone rdma target")
@@ -283,6 +315,13 @@ func parseFlagsWithOutput(args []string, readFile func(string) ([]byte, error), 
 	fs.IntVar(&f.ublkQueues, "ublk-queues", 0, "ublk hardware queues (one server thread each); 0 = default 1. Requires --ublk-device")
 	fs.IntVar(&f.ublkQueueDepth, "ublk-queue-depth", 0, "ublk in-flight requests per queue; 0 = default 64. Requires --ublk-device")
 	fs.StringVar(&f.durableRoot, "durable-root", "", "directory for persistent storage files; empty = memback (non-durable)")
+	fs.BoolVar(&f.attachRights, "attach-rights", false, "with --named-volume and --nvme-listen: only the host that /chunk/attach named last gets in; each start begins with nobody. Loopback only, unless --nvme-login is on")
+	fs.BoolVar(&f.note.on, "restart-note", false, "with --attach-rights: a clean stop leaves a note beside the volume's lock, and a start in the same boot that finds it lets the same host go on; without it, and after any other end, the right ends with the process")
+	fs.BoolVar(&f.nvmeLogin, "nvme-login", false, "with --attach-rights: the host must also log in with the secret of its right (NVMe DH-HMAC-CHAP), and --nvme-listen may be a network address. The data is not encrypted: only for a storage network that is closed to everybody else")
+	fs.StringVar(&f.wishFile, "wish", "", "with --wish-number: read the named volume's arguments from this file, <volume id>.json, and serve only while it has that number and says run. Beside it only --disk-root, --disk-permit, --at and --restore... are given; without --at and --restore the start only restarts the copy that is here")
+	fs.Uint64Var(&f.wishNumber, "wish-number", 0, "with --wish: the number of the wish that this process is started for")
+	fs.StringVar(&f.diskRoot, "disk-root", "", "with --named-volume: the mount point of the data disk that --durable-root lies on. The disk's mark there (sw-block-disk.json) must agree with --disk-permit, or nothing is opened or created")
+	fs.StringVar(&f.diskPermit, "disk-permit", "", "with --disk-root: FILE,NUMBER: this server's permit for the disk and the number it must have; it stays locked while the process lives")
 	fs.StringVar(&f.durableImpl, "durable-impl", "", "LogicalStorage impl: empty (default) = auto: an existing volume opens with its on-disk format (a walstore-chunk root needs the explicit walstore-chunk selector), a new volume is created as walstore; or walstore, or opt-in walstore-chunk (walstore published to SeaweedFS; proof of concept); ignored unless --durable-root is set")
 	registerHostLimitFlags(fs, &f.chunk.hostLimit)
 	chunkstore.RegisterSWFSFlags(fs, &f.chunk.filer, &f.chunk.path, &f.chunk.collection, &f.chunk.replication, &f.chunk.tls)
@@ -290,6 +329,7 @@ func parseFlagsWithOutput(args []string, readFile func(string) ([]byte, error), 
 	fs.BoolVar(&f.chunk.detachPrecopy, "chunk-detach-precopy", false, "walstore-chunk: not supported in this release; blockvolume refuses to start when it is set")
 	fs.Int64Var(&f.chunk.cutDistanceBytes, "chunk-cut-distance-bytes", 0, "walstore-chunk: start an automatic cut once this many bytes were written after the last committed cut's barrier (default 0: off); a write never waits for a cut")
 	fs.DurationVar(&f.chunk.captureInterval, "chunk-capture-interval", defaultChunkCaptureInterval, "walstore-chunk: periodic HEAD capture interval (default: "+durable.NamedCutTimerDefault.String()+" for a named volume, 0 (off) otherwise; when given, it holds for every volume, 0 included; when set, at least "+durable.MinCaptureInterval.String()+")")
+	fs.DurationVar(&f.chunk.unsavedLimit, "unsaved-limit", 0, "walstore-chunk: the longest that writes may stay unsaved before /status raises the alarm, at least "+durable.MinUnsavedLimit.String()+"; the checkpoint interval follows from it, so it excludes --chunk-capture-interval (default: the interval and the smaller of the interval and 10m; no limit with the timer off)")
 	f.chunk.snapshotSchedule = defaultSnapshotSchedule
 	fs.Var(&f.chunk.snapshotSchedule, "chunk-snapshot-schedule", "walstore-chunk: scheduled snapshots, daily:N or weekly:N (once per period at a per-volume offset, the newest N kept) or off")
 	fs.DurationVar(&f.chunk.maintenanceInterval, "chunk-maintenance-interval", defaultChunkMaintenanceInterval, "walstore-chunk: interval of the holder's maintenance pass (retention, then the cleaning); 0 disables the whole pass")
@@ -301,6 +341,7 @@ func parseFlagsWithOutput(args []string, readFile func(string) ([]byte, error), 
 	fs.UintVar(&f.durableBlocks, "durable-blocks", 2048, "number of blocks per volume on first create (ignored when opening existing)")
 	fs.UintVar(&f.durableBlockSize, "durable-blocksize", 4096, "block size in bytes on first create")
 	fs.BoolVar(&f.durableWALMultiBlockRecords, "durable-wal-multiblock-records", false, "enable experimental walstore multi-block WAL records; default false; requires --durable-impl=walstore")
+	fs.BoolVar(&f.spaceBack, "space-back", false, "let the guest give back the space of deleted files (fstrim): over NVMe/TCP the volume takes discards of whole 4 MiB chunks, and zeros take no room on the local disk; default false; requires --durable-impl=walstore-chunk")
 	fs.BoolVar(&f.durableWALRecoveryTestDisableFlusher, "durable-wal-recovery-test-disable-flusher", false, "test-only: stop walstore's automatic WAL checkpoint flusher so recovery gates can prove WAL replay; default false; requires --durable-root and --durable-impl=walstore")
 	fs.Uint64Var(&f.walRetentionLSNs, "wal-retention-lsns", 0,
 		"WAL retention window past checkpoint LSN (walstore only). "+
@@ -337,6 +378,9 @@ func parseFlagsWithOutput(args []string, readFile func(string) ([]byte, error), 
 	if err := fs.Parse(args); err != nil {
 		return f, err
 	}
+	if err := wishFlags(&f, fs); err != nil {
+		return f, err
+	}
 	if err := f.walHold.Validate(); err != nil {
 		return f, err
 	}
@@ -353,6 +397,9 @@ func parseFlagsWithOutput(args []string, readFile func(string) ([]byte, error), 
 		}
 		if fl.Name == "chunk-capture-interval" {
 			f.chunk.captureIntervalSet = true // holds for named volumes too, 0 included
+		}
+		if fl.Name == "unsaved-limit" {
+			f.chunk.unsavedLimitSet = true
 		}
 		if fl.Name == "host-limit-cow-bytes" {
 			f.chunk.cowBytesSet = true // the spill ceiling holds for named volumes too
@@ -403,6 +450,19 @@ func parseFlagsWithOutput(args []string, readFile func(string) ([]byte, error), 
 	if err := namedVolumeFlags(&f); err != nil {
 		return f, err
 	}
+	if f.attachRights && (f.namedVolume == "" || f.nvmeListen == "" || f.nvmeTransport != "tcp" || !f.chunk.controlEndpoint ||
+		f.ublkDevice >= 0 || f.allowExternalNVMeBind || f.allowExternalStatusBind) {
+		return f, errors.New("--attach-rights needs --named-volume, --nvme-listen over TCP and --chunk-control-endpoint, all on loopback (--nvme-listen may be a network address with --nvme-login), and no --ublk-device")
+	}
+	if f.nvmeLogin && !f.attachRights {
+		return f, errors.New("--nvme-login needs --attach-rights: an attach makes the secret")
+	}
+	if f.note.on && !f.attachRights {
+		return f, errors.New("--restart-note needs --attach-rights")
+	}
+	if err := dataDiskFlags(&f); err != nil {
+		return f, err
+	}
 	switch f.durableImpl {
 	case "", "walstore", "walstore-chunk":
 	default:
@@ -424,6 +484,9 @@ func parseFlagsWithOutput(args []string, readFile func(string) ([]byte, error), 
 		if f.durableImpl != "walstore" {
 			return f, fmt.Errorf("--durable-wal-multiblock-records requires --durable-impl=walstore")
 		}
+	}
+	if f.spaceBack && f.durableImpl != "walstore-chunk" {
+		return f, fmt.Errorf("--space-back requires --durable-impl=walstore-chunk")
 	}
 	if f.durableWALRecoveryTestDisableFlusher {
 		if f.durableRoot == "" {
@@ -635,6 +698,14 @@ func enforceISCSIBindPolicy(f flags) error {
 }
 
 func enforceNVMeBindPolicy(f flags) error {
+	if f.nvmeLogin {
+		// The attach tells the host this address, so it must be one.
+		host, _, err := net.SplitHostPort(f.nvmeListen)
+		if ip := net.ParseIP(host); err != nil || ip == nil || ip.IsUnspecified() {
+			return fmt.Errorf("--nvme-listen %q: with --nvme-login it is one IP address of this host and a port", f.nvmeListen)
+		}
+		return nil
+	}
 	if !f.allowExternalNVMeBind {
 		return enforceFrontendLoopbackBind("nvme", f.nvmeListen)
 	}
@@ -662,6 +733,9 @@ func isLocalhostOrLoopbackHost(host string) bool {
 func main() {
 	f, err := parseFlagsForExit(os.Args[1:])
 	if err != nil {
+		if out := wishExit(err); out != nil {
+			exitWithDiagnostics(f, *out)
+		}
 		exitWithDiagnostics(f, workspaceExit{code: 2, reason: "invalid_arguments", detail: err.Error(), output: f.parserOutput})
 	}
 	writeBoundedParserOutput(f.parserOutput)
@@ -747,6 +821,9 @@ func runVolume(f flags, exits *processExit) int {
 	// has no master: nothing below dials one for it.
 	var named *namedStart
 	if f.namedVolume != "" {
+		f.hold = new(durable.HostHold)
+		defer f.hold.End()
+		exits.hold.Store(f.hold)
 		ns, refused := startNamedVolume(exits.parent, &f, func(c chunkFlags) (chunkWiring, error) { return newNamedChunkWiring(c) })
 		if refused != nil {
 			return exits.result(*refused)
@@ -820,6 +897,7 @@ func runVolume(f flags, exits *processExit) int {
 	// accept connections.
 	var provider frontend.Provider
 	var durableProv *durable.DurableProvider
+	var faults *diskFaults // under the manager only
 	var workspaceLayoutHead layout.HeadStore
 	if f.durableRoot != "" {
 		blocks, blockSize, geometryErr := durableCreateGeometry(f)
@@ -835,10 +913,16 @@ func runVolume(f flags, exits *processExit) int {
 			ChunkBlocks:                   durable.DefaultChunkBlocks,
 			WALRetentionLSNs:              f.walRetentionLSNs,
 			WALMultiBlockRecords:          f.durableWALMultiBlockRecords,
+			SpaceBack:                     f.spaceBack,
 			WALRecoveryTestDisableFlusher: f.durableWALRecoveryTestDisableFlusher,
 			// Host-lock rule: one live process per volume per host.
 			HostVolumeLock:        true,
 			VolumeLockDirTestOnly: f.volumeLockDirTestOnly,
+			HostHold:              f.hold,
+		}
+		if f.wishFile != "" {
+			faults = newDiskFaults(f, exits)
+			cfg.OnDiskFault = faults.met
 		}
 		if f.volumeLockDirTestOnly != "" {
 			fmt.Fprintf(os.Stderr, "blockvolume: volume lock directory %s is an override: one process per volume is enforced only among processes using it\n", f.volumeLockDirTestOnly)
@@ -853,6 +937,7 @@ func runVolume(f flags, exits *processExit) int {
 			}
 			cfg.ChunkCaptureInterval = f.chunk.captureInterval
 			cfg.ChunkCaptureIntervalSet = f.chunk.captureIntervalSet
+			cfg.ChunkUnsavedLimit = f.chunk.unsavedLimit
 			cfg.ChunkCutDistanceBytes = f.chunk.cutDistanceBytes
 			cfg.ChunkCutTimeout = defaultChunkCutTimeout
 			cfg.ChunkMaintenanceInterval = f.chunk.maintenanceInterval
@@ -924,11 +1009,21 @@ func runVolume(f flags, exits *processExit) int {
 					cfg.ChunkRequireStoreSync = true // its uploads refuse a rule that does not fsync
 					cfg.ChunkEndpoint = layout.Endpoint{Data: f.dataAddr, Control: f.ctrlAddr}
 				}
+				if f.disk != nil {
+					cfg.CheckRoot = f.disk.checkFiles
+				}
+				if faults != nil { // before any store of this process is made that writes the record
+					chunk.bCatalog.AskBeforeRecordWrite(faults.gate.Give)
+				}
 				cfg.ChunkLayoutHeadFor = func(name string) (layout.StartStore, error) {
 					if name != ref.Name {
 						return nil, layout.ErrIdentity
 					}
-					return chunk.bCatalog.Store(ref)
+					st, err := chunk.bCatalog.Store(ref)
+					if err != nil || f.disk == nil {
+						return st, err
+					}
+					return diskHeadStore{LayoutStore: st, d: f.disk}, nil
 				}
 				cfg.ChunkLayoutRemoteFor = func(name string, me layout.HolderID) (storage.ChunkRemote, error) {
 					if name != ref.Name {
@@ -1527,7 +1622,12 @@ func runVolume(f flags, exits *processExit) int {
 				if durableProv != nil {
 					probeProvider = &durableProbeProvider{provider: durableProv}
 				}
-				nvmeTarget = nvme.NewTarget(nvme.TargetConfig{
+				var gate *frontend.FaultGate
+				if faults != nil {
+					gate = &faults.gate
+				}
+				target := nvme.NewTarget(nvme.TargetConfig{
+					FaultGate:        gate,
 					Transport:        nvme.TransportTCP,
 					Listen:           f.nvmeListen,
 					SubsysNQN:        f.nvmeSubsysNQN,
@@ -1543,8 +1643,16 @@ func runVolume(f flags, exits *processExit) int {
 						ANA:        newProjectionANAProvider(h.ProjectionView(), f.volumeID, f.replicaID, f.nvmeSubsysNQN),
 					},
 				})
+				if faults != nil {
+					faults.target.Store(target)
+				}
+				nvmeTarget = target
 			}
-			nvmeAddr, err := nvmeTarget.Start()
+			err := useAttachRights(f, nvmeTarget, durableProv, status, faults)
+			var nvmeAddr string
+			if err == nil {
+				nvmeAddr, err = nvmeTarget.Start()
+			}
 			if err != nil {
 				nvmeTargetStartExit(exits, f.nvmeTransport, err)
 				if iscsiTarget != nil {
@@ -1567,6 +1675,7 @@ func runVolume(f flags, exits *processExit) int {
 				_ = h.Close()
 				return nvmeTargetStartExit(exits, f.nvmeTransport, err)
 			}
+			leaveRestartNote(f, nvmeTarget, durableProv)
 			if status != nil {
 				status.SetNVMeListenerReady(true)
 			}
@@ -1841,18 +1950,17 @@ func nvmeRDMAModuleFact() volume.FrontendTransportPreflightFact {
 	return kernelModuleFact("nvme-rdma", "nvme_rdma_module")
 }
 
+// kernelModuleFact never says that the host lacks a module: a container that
+// does not find it has not seen the host's.
 func kernelModuleFact(module, factName string) volume.FrontendTransportPreflightFact {
-	sysName := strings.ReplaceAll(module, "-", "_")
-	if _, err := os.Stat("/sys/module/" + sysName); err == nil {
-		return volume.FrontendTransportPreflightFact{Name: factName, Available: true, Reason: factName + "_loaded"}
-	}
-	if data, err := os.ReadFile("/proc/modules"); err == nil && strings.Contains(string(data), sysName+" ") {
+	if kmod.Loaded(module) {
 		return volume.FrontendTransportPreflightFact{Name: factName, Available: true, Reason: factName + "_loaded"}
 	}
 	if err := exec.Command("modinfo", module).Run(); err == nil {
 		return volume.FrontendTransportPreflightFact{Name: factName, Available: true, Reason: factName + "_available"}
 	}
-	return volume.FrontendTransportPreflightFact{Name: factName, Available: false, Reason: factName + "_missing"}
+	return volume.FrontendTransportPreflightFact{Name: factName, Available: false, Reason: factName + "_not_loaded",
+		Detail: "whether the host has it is not known; on the host: modprobe " + module}
 }
 
 func configFSFact() volume.FrontendTransportPreflightFact {
@@ -1984,6 +2092,9 @@ func namedVersionFlags(f *flags) (layout.At, error) {
 		if f.namedRestoreFrom != "" {
 			return layout.At{}, errors.New("--restore-from is the old holder of --restore: it means nothing without it")
 		}
+		if f.restartOnly() {
+			return layout.At{VolumeID: f.wishID}, nil // the generation is the record's (openNamedVolume)
+		}
 		if f.namedAt == "" {
 			return layout.At{}, errors.New("--named-volume needs --at <id>,<generation>: the exact version to open")
 		}
@@ -2022,6 +2133,9 @@ func namedVersionFlags(f *flags) (layout.At, error) {
 // directory is opened only after the record is read, under its full id.
 func namedVolumeFlags(f *flags) error {
 	if f.namedVolume == "" {
+		if f.expectSize != 0 {
+			return errors.New("--expect-size-bytes is of --named-volume: it means nothing without it")
+		}
 		if f.namedAt != "" {
 			return errors.New("--at is the exact version of --named-volume: it means nothing without it")
 		}

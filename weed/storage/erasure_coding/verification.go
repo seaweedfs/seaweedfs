@@ -22,6 +22,9 @@ type ServerShardInventory struct {
 	// EncodeTsNs is the encode run this holder serves, 0 from a binary that
 	// does not report it.
 	EncodeTsNs int64
+	// DataShards and TotalShards are how many shards the holder's EC volume
+	// needs to be read and has in full, 0 from a binary that does not report it.
+	DataShards, TotalShards int
 }
 
 // Query errors are recorded per-server and treated as zero shards rather
@@ -60,6 +63,8 @@ func VerifyShardsAcrossServers(ctx context.Context, volumeID uint32,
 				}
 				inv.BlockSize = resp.GetEcShardConfig().GetBlockSize()
 				inv.EncodeTsNs = resp.GetEcShardConfig().GetEncodeTsNs()
+				inv.DataShards = int(resp.GetEcShardConfig().GetDataShards())
+				inv.TotalShards = inv.DataShards + int(resp.GetEcShardConfig().GetParityShards())
 				return nil
 			})
 		if callErr != nil {

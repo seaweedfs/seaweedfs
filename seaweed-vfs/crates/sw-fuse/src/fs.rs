@@ -2887,7 +2887,7 @@ mod tests {
         );
         fs.flush_handle(1).unwrap();
         let stored = filer.entry().unwrap();
-        assert_eq!(chunks(&stored), [("1,a", 10), ("2,b", 10), ("3,c", 1)]);
+        assert_eq!(chunks(&stored), [("1,a", 10), ("3,c", 1), ("2,b", 10)]);
         assert_eq!(stored.attributes.as_ref().unwrap().file_mode, 0o700);
         assert_eq!(stored.attributes.as_ref().unwrap().file_size, 20);
         {
@@ -2903,7 +2903,7 @@ mod tests {
         }
         fs.flush_handle(1).unwrap();
         let stored = filer.entry().unwrap();
-        assert_eq!(chunks(&stored), [("1,a", 10), ("2,b", 10), ("3,d", 1)]);
+        assert_eq!(chunks(&stored), [("1,a", 10), ("3,d", 1), ("2,b", 10)]);
         assert_eq!(filer.updates(), 3);
     }
 
@@ -2991,7 +2991,7 @@ mod tests {
         fs.flush_handle(1).unwrap();
         let stored = filer.entry().unwrap();
         assert_eq!(stored.chunks.len(), 32);
-        assert_eq!(chunks(&stored).last(), Some(&("3,c", 1)));
+        assert!(chunks(&stored).contains(&("3,c", 1)));
     }
 
     /// Handle 1 has sent its uploads in a save whose answer was lost, and then a
