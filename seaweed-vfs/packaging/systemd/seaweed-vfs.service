@@ -16,6 +16,8 @@ ExecStartPre=/sbin/modprobe seaweedvfs
 ExecStart=/usr/sbin/sw-kd --filer ${FILER} $EXTRA_ARGS
 # Live mounts carry on after a restart. A stop saves unsynced writes first; after
 # a crash, fsync() and close() of the files that lost some fail.
+# Time to save what applications have not synced; it stops once it is done.
+TimeoutStopSec=300
 Restart=on-failure
 RestartSec=2
 
