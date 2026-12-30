@@ -45,6 +45,9 @@ type InodeToPath struct {
 	// removedNames has the directories other clients removed lately, by name; see
 	// RemovedFrom.
 	removedNames *lru.Cache[util.FullPath, *filer_pb.Entry]
+	// onDirectoryFound runs under the table lock when a directory is found at the
+	// name of inode, so that it cannot undo what a later NoteRemoved did.
+	onDirectoryFound func(inode uint64)
 	// lostNames has the inodes another client took a name from, until the
 	// kernel looks them up again; see OpenedByLostName.
 	lostNames      map[uint64]lostName
@@ -322,7 +325,17 @@ func (i *InodeToPath) Lookup(path util.FullPath, unixTime int64, isDirectory boo
 	if d := i.dirStates[inode]; d != nil && isLookup {
 		d.fileInode, d.fileInodeNs = possibleInode, time.Now().UnixNano()
 	}
+	if isDirectory && isLookup {
+		i.directoryFound(inode)
+	}
 	return inode
+}
+
+// directoryFound requires the table lock.
+func (i *InodeToPath) directoryFound(inode uint64) {
+	if i.onDirectoryFound != nil {
+		i.onDirectoryFound(inode)
+	}
 }
 
 // LookupListed takes the lookup reference of a listed entry. A listing hands
@@ -364,6 +377,7 @@ func (i *InodeToPath) FoundDirectory(path util.FullPath, last, fileInode uint64)
 		return false
 	}
 	d.fileInode, d.fileInodeNs = fileInode, time.Now().UnixNano()
+	i.directoryFound(i.path2inode[path])
 	return true
 }
 
@@ -424,6 +438,9 @@ func (i *InodeToPath) LookupHandle(path util.FullPath, inode uint64, isDirectory
 	defer i.Unlock()
 	if ie, known := i.inode2path[inode]; known {
 		ie.nlookup++
+		if isDirectory {
+			i.directoryFound(inode)
+		}
 		return true
 	}
 	if i.forgotten != nil {

@@ -36,6 +36,7 @@ func newRemovedDirTest(t *testing.T, cached bool) *removedDirTest {
 	r.srv.records["file"] = &filer_pb.Entry{Name: "file", Attributes: &filer_pb.FuseAttributes{FileMode: 0o644, Mtime: 5, Crtime: 5, Inode: 43}}
 	r.wfs.dhMap = NewDirectoryHandleToInode()
 	r.wfs.metaCache.SetRemovedDirFn(r.wfs.noteRemovedDir)
+	r.wfs.inodeToPath.onDirectoryFound = r.wfs.foundDirAgain
 	startFakeFiler(t, r.wfs, r.srv)
 	if cached {
 		for _, entry := range r.srv.records {
@@ -392,6 +393,40 @@ func TestListingLeavesTheDirectoryALookupFound(t *testing.T) {
 	r.tell(&filer_pb.EventNotification{OldEntry: later, DeleteChunks: true})
 	if attr, code := r.stat(); code != fuse.OK || attr.Nlink != 0 {
 		t.Errorf("stat of the removed directory: %v, %d links", code, attr.Nlink)
+	}
+}
+
+// What is remembered of a removed directory goes as the later one is entered in the
+// table. The next removal can come right after that, and is remembered.
+func TestRemovalRightAfterADirectoryIsFound(t *testing.T) {
+	later := removedDirEntryOf(9)
+	later.Attributes.Inode = 77
+	for name, find := range map[string]func(r *removedDirTest){
+		"listed": func(r *removedDirTest) {
+			last, _ := r.wfs.inodeToPath.ListedAnother("/sub", 77)
+			r.wfs.inodeToPath.FoundDirectory("/sub", last, 77)
+		},
+		"looked up or made": func(r *removedDirTest) {
+			r.wfs.inodeToPath.Lookup("/sub", 9, true, false, 77, true)
+		},
+		"looked up by its handle": func(r *removedDirTest) {
+			r.wfs.inodeToPath.LookupHandle("/sub", r.sub, true)
+		},
+	} {
+		r := newRemovedDirTest(t, false)
+		r.open()
+		r.remove()
+		if r.wfs.removedDirEntry(r.sub) == nil {
+			t.Fatalf("%s: the removal is not remembered", name)
+		}
+		find(r)
+		if r.wfs.removedDirEntry(r.sub) != nil {
+			t.Errorf("%s: the removed directory is still remembered", name)
+		}
+		r.tell(&filer_pb.EventNotification{OldEntry: later, DeleteChunks: true})
+		if attr, code := r.stat(); code != fuse.OK || attr.Nlink != 0 || attr.Mtime != 9 {
+			t.Errorf("%s: stat after the next removal: %v, %d links, mtime %d", name, code, attr.Nlink, attr.Mtime)
+		}
 	}
 }
 
