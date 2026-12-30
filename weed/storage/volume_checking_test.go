@@ -6,7 +6,9 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/idx"
@@ -698,6 +700,47 @@ func TestScrubGoesOnWhileTheVolumeChanges(t *testing.T) {
 	check("after a vacuum")
 	if count, errs := v.Scrub(); count != 10 || len(errs) != 0 {
 		t.Errorf("a new scrub: %d files, errors %v", count, errs)
+	}
+}
+
+type scrubOnSyncBackend struct {
+	backend.BackendStorageFile
+	onSync func()
+}
+
+func (b *scrubOnSyncBackend) Sync() error {
+	b.onSync()
+	return b.BackendStorageFile.Sync()
+}
+
+// A write that is synced is in the .dat before it is in the index.
+func TestScrubWaitsForAWriteThatIsSynced(t *testing.T) {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+
+	var count int64
+	var errs []error
+	done := make(chan struct{})
+	v.DataBackend = &scrubOnSyncBackend{v.DataBackend, sync.OnceFunc(func() {
+		go func() {
+			defer close(done)
+			count, errs = v.Scrub()
+		}()
+		select {
+		case <-done:
+		case <-time.After(300 * time.Millisecond):
+		}
+	})}
+	if _, _, _, err := v.writeNeedle2(newRandomNeedle(1), true, true, false); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	if count != 1 || len(errs) != 0 {
+		t.Errorf("%d files, errors %v", count, errs)
 	}
 }
 

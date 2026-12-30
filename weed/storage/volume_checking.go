@@ -91,7 +91,8 @@ type volumeScrub struct {
 	dataFile    *os.File // nil on a remote tier, where the scrub reads the volume's own backend
 }
 
-// openScrub is for a caller that holds dataFileAccessLock.
+// openScrub is for a caller that holds dataFileSyncLock, without which the .dat can
+// have a record that the index has not yet, and dataFileAccessLock.
 func (v *Volume) openScrub() (*volumeScrub, error) {
 	if v.DataBackend == nil {
 		return nil, fmt.Errorf("volume %d has no data backend", v.Id)
@@ -187,11 +188,13 @@ func (s *volumeScrub) run() (int64, []error) {
 
 // Scrub checks the entire volume content for issues.
 func (v *Volume) Scrub() (int64, []error) {
+	v.dataFileSyncLock.Lock()
 	v.dataFileAccessLock.RLock()
 	unlock := sync.OnceFunc(v.dataFileAccessLock.RUnlock)
 	defer unlock()
 
 	s, err := v.openScrub()
+	v.dataFileSyncLock.Unlock()
 	if err != nil {
 		return 0, []error{err}
 	}
