@@ -309,7 +309,7 @@ pub struct FilerClient {
 }
 
 /// Cluster-wide settings fetched once at mount time.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct FilerConfig {
     /// At-rest encryption. When true, chunks must be read whole (no server-side
     /// range reads), which means read amplification.

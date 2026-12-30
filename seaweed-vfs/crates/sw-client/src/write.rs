@@ -6,6 +6,7 @@
 //! entry's chunk list. Correct for sequential writes and full overwrites; an
 //! incremental/append-merge pipeline is a later optimisation.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -14,6 +15,7 @@ use bytes::Bytes;
 
 use crate::filer::{AssignVolumeOptions, Assignment, FilerClient};
 use crate::filer_pb::{Entry, FileChunk};
+use crate::read::{compact_shadowed, file_id_string, unpublished_covered};
 use crate::transport::{HttpTransport, VolumeTransport};
 use crate::wbuf::SealPiece;
 
@@ -31,6 +33,103 @@ pub fn now_ns() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     d.as_nanos() as i64
+}
+
+/// A save that got no answer: the filer may have stored it.
+#[derive(Debug, Clone, Copy)]
+pub struct SentSave {
+    /// How many of the session's uploads it sent.
+    uploads: usize,
+    size: u64,
+}
+
+impl SentSave {
+    /// Note in `sent` that a save of `uploads` and `size` is sent. Only uploads of
+    /// its own can tell later that it was stored.
+    pub fn note(sent: &mut Vec<Self>, uploads: usize, size: u64) {
+        if uploads > sent.last().map_or(0, |s| s.uploads) {
+            sent.push(Self { uploads, size });
+        }
+    }
+
+    /// The last save in `sent` that `entry` shows to be stored. What it sent
+    /// and `entry` does not have was removed since, so it is not new.
+    fn stored(sent: &[Self], uploaded: &[FileChunk], entry: &Entry) -> Option<Self> {
+        let named: HashSet<String> = entry.chunks.iter().filter_map(file_id_string).collect();
+        let (mut start, mut stored) = (0, None);
+        for save in sent {
+            let mut own = uploaded[start..save.uploads].iter();
+            if own.any(|c| file_id_string(c).is_some_and(|f| named.contains(&f))) {
+                stored = Some(*save);
+            }
+            start = save.uploads;
+        }
+        stored
+    }
+
+    /// Forget the saves in `sent`, and the uploads of those that `entry` shows to
+    /// be stored. Returns whether there were any.
+    pub fn settle(sent: &mut Vec<Self>, uploaded: &mut Vec<FileChunk>, entry: &Entry) -> bool {
+        let stored = Self::stored(sent, uploaded, entry);
+        sent.clear();
+        uploaded.drain(..stored.map_or(0, |s| s.uploads));
+        stored.is_some()
+    }
+}
+
+/// What a write session has not saved yet.
+pub struct UnsavedWrites<'a> {
+    /// Chunks uploaded since the last save.
+    pub uploaded: &'a [FileChunk],
+    /// Inline content the session took over when it began.
+    pub inline: &'a [u8],
+    /// The file's size when the session began or last saved, and now.
+    pub saved_size: u64,
+    pub size: u64,
+    /// The saves since then that got no answer.
+    pub sent: &'a [SentSave],
+    /// `None` keeps the entry's.
+    pub mtime: Option<(i64, i32)>,
+}
+
+/// The entry's inline content is not what the session began with.
+#[derive(Debug, PartialEq, Eq)]
+pub struct InlineChanged;
+
+impl UnsavedWrites<'_> {
+    /// Add the writes to `entry`, whatever other clients made of it since the
+    /// session began: their chunks and attributes stay, and the file does not
+    /// get shorter. The chunk list also names the uploads that newer ones
+    /// cover, for the filer to delete; [`compact_shadowed`] drops them.
+    pub fn apply(&self, entry: &mut Entry) -> std::result::Result<(), InlineChanged> {
+        let stored = SentSave::stored(self.sent, self.uploaded, entry);
+        let (known_uploads, known_size) =
+            stored.map_or((0, self.saved_size), |s| (s.uploads, s.size));
+        let named: HashSet<String> = entry.chunks.iter().filter_map(file_id_string).collect();
+        let mut new = self.uploaded[known_uploads..].to_vec();
+        new.retain(|c| file_id_string(c).is_none_or(|f| !named.contains(&f)));
+        // The uploads hold all of the inline content, not only what was written.
+        let none_stored = new.len() == self.uploaded.len();
+        if entry.content != self.inline && (none_stored || !entry.content.is_empty()) {
+            return Err(InlineChanged);
+        }
+        entry.content.clear();
+        let attributes = entry.attributes.get_or_insert_with(Default::default);
+        let written = new.iter().map(|c| c.offset as u64 + c.size).max();
+        attributes.file_size = attributes.file_size.max(written.unwrap_or(0));
+        if self.size > known_size {
+            attributes.file_size = attributes.file_size.max(self.size);
+        }
+        if let Some(mtime) = self.mtime {
+            (attributes.mtime, attributes.mtime_ns) = mtime;
+        }
+
+        let before = std::mem::take(&mut entry.chunks);
+        entry.chunks = compact_shadowed(before.iter().chain(&new).cloned().collect());
+        let covered = unpublished_covered(&new, &before, &entry.chunks);
+        entry.chunks.extend(covered);
+        Ok(())
+    }
 }
 
 /// Max chunk uploads in flight per flush (bounds load on the filer/volumes).

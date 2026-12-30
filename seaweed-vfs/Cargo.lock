@@ -1798,6 +1798,7 @@ dependencies = [
  "log",
  "sw-client",
  "tokio",
+ "tonic",
 ]
 
 [[package]]

@@ -19,8 +19,8 @@ use sw_client::filer_pb;
 use sw_client::mode;
 use sw_client::{
     compact_shadowed, in_different_buckets, new_inode, now_ns, now_unix, read_file, seek_page,
-    shown_inode, unpublished_covered, upload_pieces, EntryChange, FilerClient, FilerConfig,
-    LiveLock, LockClient, LogPos, SealPiece, Security, Seek, StreamingWriteBuffer, VolumeReader,
+    shown_inode, upload_pieces, EntryChange, FilerClient, FilerConfig, LiveLock, LockClient,
+    LogPos, SealPiece, Security, Seek, SentSave, StreamingWriteBuffer, UnsavedWrites, VolumeReader,
     Writer, LIVE_LOCK_TTL,
 };
 use tokio::runtime::Runtime;
@@ -169,22 +169,30 @@ struct StreamWrite {
     uploaded: Vec<filer_pb::FileChunk>,
     /// The file's committed chunks these overlay (captured at first write/open).
     /// Owned here — not read from the handle entry — so a truncate can trim it
-    /// together with `uploaded`/`stager` and an O_TRUNC starts genuinely empty.
+    /// together with `uploaded`/`stager`.
     base: Vec<filer_pb::FileChunk>,
     /// The mtime of the handle's entry was set after the last write, and the
     /// flush keeps it.
     mtime_set: bool,
+    /// The file's size when this session began or last met the stored entry.
+    saved_size: u64,
+    /// The saves since then that got no answer.
+    sent: Vec<SentSave>,
+    /// Inline content of the entry this session began with, staged since.
+    inline: Vec<u8>,
 }
 
 impl StreamWrite {
-    /// Empty buffer for a freshly created or truncated (O_TRUNC) file: no base
-    /// chunks, so a sparse write after truncation reads holes as zeros.
+    /// Empty buffer for a freshly created file.
     fn empty(chunk_size: usize) -> Self {
         Self {
             stager: StreamingWriteBuffer::new(chunk_size),
             uploaded: Vec::new(),
             base: Vec::new(),
             mtime_set: false,
+            saved_size: 0,
+            sent: Vec::new(),
+            inline: Vec::new(),
         }
     }
 
@@ -201,6 +209,9 @@ impl StreamWrite {
             uploaded: Vec::new(),
             base: entry.chunks.clone(),
             mtime_set: false,
+            saved_size: size,
+            sent: Vec::new(),
+            inline: entry.content.clone(),
         }
     }
 
@@ -225,10 +236,27 @@ impl StreamWrite {
     /// `uploaded`/`base` chunks, so data beyond the new end can't reappear in a
     /// hole if the file is later grown or sparse-written.
     fn truncate(&mut self, new_size: u64) {
+        if new_size < self.stager.size() {
+            self.sent.clear();
+        }
         self.stager.truncate(new_size);
         self.mtime_set = false;
+        self.inline
+            .truncate(usize::try_from(new_size).unwrap_or(usize::MAX));
         trim_chunks(&mut self.base, new_size);
         trim_chunks(&mut self.uploaded, new_size);
+    }
+
+    /// The filer's entry got `new_size`: it was `read`, and is `stored` now. A
+    /// save without an answer that `read` shows to be stored is settled with it.
+    fn resized(&mut self, new_size: u64, read: &filer_pb::Entry, stored: &filer_pb::Entry) {
+        let settled = SentSave::settle(&mut self.sent, &mut self.uploaded, read);
+        self.truncate(new_size);
+        self.saved_size = new_size;
+        if settled {
+            self.base = stored.chunks.clone();
+            self.inline.clear();
+        }
     }
 }
 
@@ -293,6 +321,15 @@ impl FileHandle {
             return;
         }
         self.entry_pos = pos;
+    }
+
+    /// Take the entry of a save, unless an event has installed a later one.
+    fn install(&mut self, entry: &filer_pb::Entry, pos: LogPos) {
+        let same_clock = self.entry_pos.is_known() && self.entry_pos.signature == pos.signature;
+        if !(same_clock && self.entry_pos.ts_ns > pos.ts_ns) {
+            self.entry = entry.clone();
+            self.stamp(pos);
+        }
     }
 
     /// Advance the fence after installing an event's entry. An event's
@@ -844,9 +881,10 @@ impl SeaweedFs {
         Ok(())
     }
 
-    /// Seal the partial tail, then persist the session's overlay chunks onto the
-    /// entry (newest wins by `modified_ts_ns`; fully-shadowed chunks dropped;
-    /// trimmed to the logical size) in one UpdateEntry.
+    /// Seal the partial tail, then add what this session wrote to the entry as
+    /// the filer has it now, so that another client's writes and attribute
+    /// changes since the session began stay. The entry must still be the object
+    /// the handle holds.
     fn flush_handle(&mut self, fh: u64) -> anyhow::Result<()> {
         let remaining = {
             let handles = self.file_handles.lock().unwrap();
@@ -860,72 +898,82 @@ impl SeaweedFs {
         };
         self.seal_handle(fh, remaining)?;
 
-        // Chunks come from the write state's own base + session uploads (not the
-        // cached entry's chunks, which an O_TRUNC handle never cleared); attrs
-        // come from the cached entry.
-        let (dir, mut entry, mut chunks, uploaded, size, mtime_set) = {
-            let handles = self.file_handles.lock().unwrap();
-            match handles.get(&fh) {
+        let (dir, name, stored_inode, uploaded, inline, saved_size, sent, size, mtime_set) = {
+            let mut handles = self.file_handles.lock().unwrap();
+            match handles.get_mut(&fh) {
                 // Re-check orphaned: a remote delete or rename-over may have
                 // landed while the tail was sealing.
                 Some(h) if !h.orphaned => {
-                    let (base, uploaded, size, mtime_set) = match &h.write {
-                        Some(w) => (
-                            w.base.clone(),
-                            w.uploaded.clone(),
-                            w.stager.size(),
-                            w.mtime_set,
-                        ),
-                        None => (Vec::new(), Vec::new(), 0, false),
+                    let Some(w) = &mut h.write else {
+                        return Ok(());
                     };
+                    let size = w.stager.size();
+                    let sent = w.sent.clone();
+                    SentSave::note(&mut w.sent, w.uploaded.len(), size);
                     (
                         h.dir.clone(),
-                        h.entry.clone(),
-                        base,
-                        uploaded,
+                        h.entry.name.clone(),
+                        h.entry.attributes.as_ref().map_or(0, |a| a.inode),
+                        w.uploaded.clone(),
+                        w.inline.clone(),
+                        w.saved_size,
+                        sent,
                         size,
-                        mtime_set,
+                        w.mtime_set,
                     )
                 }
                 _ => return Ok(()),
             }
         };
-        let base = chunks.clone();
-        chunks.extend(uploaded.iter().cloned());
-        entry.chunks = compact_shadowed(chunks);
-        entry.content = Vec::new();
-        truncate_entry(&mut entry, size); // enforce size + drop chunks past it
-        if let Some(a) = entry.attributes.as_mut().filter(|_| !mtime_set) {
-            (a.mtime, a.mtime_ns) = now_unix();
-        }
-        // Guard the commit with the flushed object's stored inode: the orphaned
-        // re-check above ran under the handles lock, but a remote delete or
-        // replace can still land before this write. The filer applies the chunk
-        // list only if the path still names this object, else -ESTALE.
-        let stored_inode = entry.attributes.as_ref().map_or(0, |a| a.inode);
-        let mut request = entry.clone();
-        request
-            .chunks
-            .extend(unpublished_covered(&uploaded, &base, &entry.chunks));
-        let pos = self.rt.block_on(self.client.update_entry_guarded(
-            &dir,
-            request,
-            self.signature,
-            stored_inode,
-        ))?;
+        let writes = UnsavedWrites {
+            uploaded: &uploaded,
+            inline: &inline,
+            saved_size,
+            size,
+            sent: &sent,
+            mtime: (!mtime_set).then(now_unix),
+        };
+        let saved =
+            self.rt.block_on(
+                self.client
+                    .change_entry(&dir, &name, self.signature, |entry| {
+                        let inode = entry.attributes.as_ref().map_or(0, |a| a.inode);
+                        if stored_inode != 0 && inode != stored_inode {
+                            return Err("another file has its name");
+                        }
+                        writes
+                            .apply(entry)
+                            .map_err(|_| "its inline content was replaced")
+                    }),
+            )?;
+        let (mut entry, pos) = match saved {
+            EntryChange::Stored(entry, pos) => (entry, pos),
+            EntryChange::Refused(why) => anyhow::bail!("save {dir}/{name}: {why}"),
+            EntryChange::Missing => anyhow::bail!("save {dir}/{name}: it is gone"),
+            EntryChange::Contended => anyhow::bail!("save {dir}/{name}: it keeps changing"),
+        };
+        entry.chunks = compact_shadowed(entry.chunks);
         let mut handles = self.file_handles.lock().unwrap();
-        if let Some(h) = handles.get_mut(&fh) {
-            h.entry = entry;
-            h.stamp(pos);
-            h.dirty = false;
-            // The session chunks are now committed; reset the write state's base
-            // to the persisted list and clear the session overlay so a later
-            // flush of the same handle doesn't re-append them.
-            let committed = h.entry.chunks.clone();
-            if let Some(w) = h.write.as_mut() {
-                w.base = committed;
-                w.uploaded.clear();
+        let ino = handles.get(&fh).map(|h| h.ino);
+        // The mount skips its own events, so a handle that has not written yet
+        // would begin its session from the entry before this save.
+        for (_, h) in handles.iter_mut().filter(|(other, _)| **other != fh) {
+            if h.write.is_none()
+                && !h.orphaned
+                && Some(h.ino) == ino
+                && h.dir == dir
+                && h.entry.name == name
+                && identity_allows(h, entry_identity(&entry))
+            {
+                h.install(&entry, pos);
             }
+        }
+        if let Some(h) = handles.get_mut(&fh) {
+            // The session goes on from the entry just stored.
+            h.install(&entry, pos);
+            let write = StreamWrite::from_entry(&h.entry, self.chunk_size);
+            h.write = Some(StreamWrite { mtime_set, ..write });
+            h.dirty = false;
         }
         Ok(())
     }
@@ -1645,11 +1693,15 @@ impl Filesystem for SeaweedFs {
         };
         let (dir, name) = split_path(&path);
         let mut client = self.client.clone();
+        let mut read = filer_pb::Entry::default();
         let changed = self
             .rt
             .block_on(client.change_entry(dir, name, self.signature, |entry| {
                 if self.lost_name(ino, &path, entry) {
                     return Err(());
+                }
+                if size.is_some() {
+                    read = entry.clone();
                 }
                 apply_setattr(entry, req.uid(), mode, uid, gid, size, atime, mtime, ctime);
                 Ok(())
@@ -1665,7 +1717,7 @@ impl Filesystem for SeaweedFs {
                 for h in self.file_handles.lock().unwrap().values_mut() {
                     if child_path(&h.dir, &h.entry.name) == path {
                         if let (Some(w), Some(ns)) = (h.write.as_mut(), size) {
-                            w.truncate(ns);
+                            w.resized(ns, &read, &entry);
                             h.dirty = true;
                         }
                         if let (Some(w), Some(_)) = (h.write.as_mut(), mtime) {
@@ -2438,14 +2490,6 @@ impl Filesystem for SeaweedFs {
         }
 
         let writable = (flags & libc::O_ACCMODE) != libc::O_RDONLY;
-        // O_TRUNC: start from an empty streaming buffer and mark dirty so the
-        // truncation persists even if nothing is written before close.
-        let (write, dirty) = if writable && (flags & libc::O_TRUNC) != 0 {
-            (Some(StreamWrite::empty(self.chunk_size)), true)
-        } else {
-            (None, false)
-        };
-
         let fh = self.next_fh;
         self.next_fh += 1;
         self.file_handles.lock().unwrap().insert(
@@ -2456,8 +2500,9 @@ impl Filesystem for SeaweedFs {
                 entry,
                 entry_pos: pos,
                 writable,
-                write,
-                dirty,
+                // The kernel truncates for O_TRUNC through setattr, before.
+                write: None,
+                dirty: false,
                 orphaned: false,
             },
         );
@@ -2778,8 +2823,234 @@ fn touch_times() -> impl FnMut(&mut filer_pb::Entry) -> Result<(), ()> {
 }
 
 #[cfg(test)]
+#[path = "../../sw-client/tests/fake_filer/mod.rs"]
+mod fake_filer;
+
+#[cfg(test)]
 mod tests {
+    use super::fake_filer::{append, chunks, file, FakeFiler};
     use super::*;
+
+    /// A mount of a filer that holds `stored`, with a dirty handle 1 on it that
+    /// has uploaded `uploaded`. `interfere` runs before each update.
+    fn mount_with_unsaved(
+        stored: filer_pb::Entry,
+        uploaded: Vec<filer_pb::FileChunk>,
+        interfere: impl FnMut(&mut Option<filer_pb::Entry>) + Send + 'static,
+    ) -> (FakeFiler, SeaweedFs) {
+        let rt = Runtime::new().unwrap();
+        let (filer, client) = rt.block_on(FakeFiler::serve(stored.clone(), interfere));
+        let mut write = StreamWrite::from_entry(&stored, 1024);
+        write.uploaded = uploaded;
+        let mut h = handle("/d", "f", 0);
+        h.entry = stored;
+        h.write = Some(write);
+        h.dirty = true;
+        let security = Security::default();
+        let handles = Arc::new(Mutex::new(HashMap::from([(1, h)])));
+        let fs = SeaweedFs::new(
+            rt,
+            client,
+            FilerConfig::default(),
+            FILER,
+            Arc::default(),
+            handles,
+            false,
+            &security,
+        );
+        (filer, fs.unwrap())
+    }
+
+    fn overwrite(fid: &str, ts: i64) -> filer_pb::FileChunk {
+        filer_pb::FileChunk {
+            file_id: fid.to_string(),
+            size: 1,
+            modified_ts_ns: ts,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_save_keeps_what_another_client_stored_since_the_open() {
+        let mut updates = 0;
+        let (filer, mut fs) = mount_with_unsaved(
+            file("f", 9, &["1,a"]),
+            vec![overwrite("3,c", 7)],
+            move |stored| {
+                updates += 1;
+                if updates == 1 {
+                    let stored = stored.as_mut().unwrap();
+                    append(stored, "2,b");
+                    stored.attributes.as_mut().unwrap().file_mode = 0o700;
+                }
+            },
+        );
+        fs.flush_handle(1).unwrap();
+        let stored = filer.entry().unwrap();
+        assert_eq!(chunks(&stored), [("1,a", 10), ("2,b", 10), ("3,c", 1)]);
+        assert_eq!(stored.attributes.as_ref().unwrap().file_mode, 0o700);
+        assert_eq!(stored.attributes.as_ref().unwrap().file_size, 20);
+        {
+            let mut handles = fs.file_handles.lock().unwrap();
+            let h = handles.get_mut(&1).unwrap();
+            assert!(!h.dirty);
+            assert_eq!(h.entry, stored);
+            let w = h.write.as_mut().unwrap();
+            assert_eq!((w.stager.size(), w.uploaded.len()), (20, 0));
+            assert_eq!(w.read_view().chunks, stored.chunks);
+            w.uploaded.push(overwrite("3,d", 8));
+            h.dirty = true;
+        }
+        fs.flush_handle(1).unwrap();
+        let stored = filer.entry().unwrap();
+        assert_eq!(chunks(&stored), [("1,a", 10), ("2,b", 10), ("3,d", 1)]);
+        assert_eq!(filer.updates(), 3);
+    }
+
+    #[test]
+    fn a_save_does_not_go_into_another_file_of_the_name() {
+        let (filer, mut fs) = mount_with_unsaved(
+            file("f", 9, &["1,a"]),
+            vec![overwrite("3,c", 7)],
+            |stored| *stored = Some(file("f", 10, &["2,b"])),
+        );
+        assert!(fs.flush_handle(1).is_err());
+        assert_eq!(filer.entry(), Some(file("f", 10, &["2,b"])));
+        assert!(fs.file_handles.lock().unwrap()[&1].dirty);
+    }
+
+    #[test]
+    fn a_handle_that_writes_after_the_save_of_another_begins_from_it() {
+        let mut inline = file("f", 9, &[]);
+        inline.content = b"abc".to_vec();
+        inline.attributes.as_mut().unwrap().file_size = 3;
+        let (filer, mut fs) = mount_with_unsaved(inline.clone(), vec![overwrite("3,c", 7)], |_| {});
+        let mut second = handle("/d", "f", 0);
+        second.entry = inline;
+        fs.file_handles.lock().unwrap().insert(2, second);
+        // of a file that had the name before
+        let mut third = handle("/d", "f", 0);
+        third.entry = file("f", 8, &["9,z"]);
+        fs.file_handles.lock().unwrap().insert(3, third);
+        // of one without a stored inode
+        let mut fourth = handle("/d", "f", 0);
+        (fourth.ino, fourth.entry) = (12, file("f", 0, &["9,y"]));
+        fs.file_handles.lock().unwrap().insert(4, fourth);
+        // The upload stands for the staged inline content.
+        fs.file_handles.lock().unwrap().get_mut(&1).unwrap().write = Some(StreamWrite {
+            uploaded: vec![overwrite("3,c", 7)],
+            inline: b"abc".to_vec(),
+            ..StreamWrite::empty(1024)
+        });
+        fs.flush_handle(1).unwrap();
+        {
+            let mut handles = fs.file_handles.lock().unwrap();
+            let h = handles.get_mut(&2).unwrap();
+            assert_eq!(h.entry, filer.entry().unwrap());
+            let mut write = StreamWrite::from_entry(&h.entry, 1024);
+            write.uploaded = vec![overwrite("3,d", 8)];
+            h.write = Some(write);
+            h.dirty = true;
+        }
+        fs.flush_handle(2).unwrap();
+        assert_eq!(
+            fs.file_handles.lock().unwrap()[&3].entry,
+            file("f", 8, &["9,z"])
+        );
+        assert_eq!(
+            fs.file_handles.lock().unwrap()[&4].entry,
+            file("f", 0, &["9,y"])
+        );
+        assert_eq!(chunks(&filer.entry().unwrap()), [("3,d", 1)]);
+    }
+
+    #[test]
+    fn a_save_does_not_replace_a_later_entry() {
+        let mut h = handle("/d", "f", 10);
+        h.stamp(pos(300));
+        h.install(&entry("f", 5), pos(200));
+        assert_eq!((size_of(&h), h.entry_pos.ts_ns), (10, 300));
+        h.install(&entry("f", 5), pos(400));
+        assert_eq!((size_of(&h), h.entry_pos.ts_ns), (5, 400));
+    }
+
+    #[test]
+    fn a_failed_save_can_be_sent_again() {
+        let mut updates = 0;
+        let (filer, mut fs) = mount_with_unsaved(
+            file("f", 9, &["1,a"]),
+            vec![overwrite("3,c", 7)],
+            move |stored| {
+                updates += 1;
+                if updates <= 30 {
+                    append(stored.as_mut().unwrap(), "2,b");
+                }
+            },
+        );
+        assert!(fs.flush_handle(1).is_err());
+        fs.flush_handle(1).unwrap();
+        let stored = filer.entry().unwrap();
+        assert_eq!(stored.chunks.len(), 32);
+        assert_eq!(chunks(&stored).last(), Some(&("3,c", 1)));
+    }
+
+    /// Handle 1 has sent its uploads in a save whose answer was lost, and then a
+    /// setattr reads the entry as `read` and sets `size`.
+    fn resize_after_a_lost_answer(
+        fs: &SeaweedFs,
+        read: &filer_pb::Entry,
+        size: u64,
+    ) -> filer_pb::Entry {
+        let mut stored = read.clone();
+        truncate_entry(&mut stored, size);
+        let mut handles = fs.file_handles.lock().unwrap();
+        let h = handles.get_mut(&1).unwrap();
+        let w = h.write.as_mut().unwrap();
+        SentSave::note(&mut w.sent, w.uploaded.len(), w.stager.size());
+        w.resized(size, read, &stored);
+        h.entry = stored.clone();
+        stored
+    }
+
+    #[test]
+    fn a_write_after_a_resize_is_sent_again_when_its_save_failed() {
+        let first = file("f", 9, &["3,c"]);
+        let mut updates = 0;
+        let (filer, mut fs) =
+            mount_with_unsaved(first.clone(), vec![overwrite("3,c", 7)], move |stored| {
+                updates += 1;
+                if updates <= 30 {
+                    stored.as_mut().unwrap().attributes.as_mut().unwrap().gid += 1;
+                }
+            });
+        resize_after_a_lost_answer(&fs, &first, 10);
+        {
+            let mut handles = fs.file_handles.lock().unwrap();
+            let w = handles.get_mut(&1).unwrap().write.as_mut().unwrap();
+            assert_eq!(w.read_view().chunks, first.chunks);
+            w.uploaded.push(overwrite("3,d", 8));
+        }
+        assert!(fs.flush_handle(1).is_err());
+        fs.flush_handle(1).unwrap();
+        assert_eq!(chunks(&filer.entry().unwrap()), [("3,c", 10), ("3,d", 1)]);
+    }
+
+    #[test]
+    fn a_resize_does_not_bring_back_what_another_client_removed() {
+        // The save had "3,c" and "3,d", and another client cut "3,d" off.
+        let cut = file("f", 9, &["3,c"]);
+        let mut removed = overwrite("3,d", 8);
+        removed.offset = 10;
+        let uploaded = vec![overwrite("3,c", 7), removed];
+        let mut grown = cut.clone();
+        truncate_entry(&mut grown, 40);
+        let (filer, mut fs) = mount_with_unsaved(grown, uploaded, |_| {});
+        resize_after_a_lost_answer(&fs, &cut, 40);
+        fs.flush_handle(1).unwrap();
+        let stored = filer.entry().unwrap();
+        assert_eq!(chunks(&stored), [("3,c", 10)]);
+        assert_eq!(stored.attributes.unwrap().file_size, 40);
+    }
 
     fn entry(name: &str, size: u64) -> filer_pb::Entry {
         filer_pb::Entry {
