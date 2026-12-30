@@ -684,12 +684,15 @@ func (i *InodeToPath) DirectoryInodes() []uint64 {
 // InodesOf returns the inodes the kernel can hold the directory at path by: the
 // one with the path, and those that are the same directory.
 func (i *InodeToPath) InodesOf(path util.FullPath) []uint64 {
-	inode, found := i.GetInode(path)
-	if !found {
-		return nil
+	if path == "/" {
+		return []uint64{1}
 	}
 	i.RLock()
 	defer i.RUnlock()
+	inode, found := i.path2inode[path]
+	if !found {
+		return nil
+	}
 	inodes := []uint64{inode}
 	if d := i.dirStates[inode]; d != nil {
 		inodes = append(inodes, d.heldAs...)
