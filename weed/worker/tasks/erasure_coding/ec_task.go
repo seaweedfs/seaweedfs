@@ -977,6 +977,13 @@ func (t *ErasureCodingTask) verifyEcShardsBeforeDelete(ctx context.Context) erro
 		}).Error("EC holders serve shards of different encode runs — source volume will be kept")
 		return err
 	}
+	// Another job can have written its shards over this attempt's before they were
+	// mounted. It may still roll them back, so only that job may delete the source.
+	for node, inventory := range perServer {
+		if run := inventory.EncodeTsNs; run != 0 && t.shardGenTsNs != 0 && run != t.shardGenTsNs {
+			return fmt.Errorf("%s serves EC shards of volume %d from encode %d, not from %d", node, t.volumeID, run, t.shardGenTsNs)
+		}
+	}
 
 	return nil
 }

@@ -221,6 +221,19 @@ func TestTwoEncodesOfOneVolumeKeepItsData(t *testing.T) {
 			finish(t, r, "B", b)
 			require.ErrorContains(t, r.result["B"], "failed to distribute EC shards")
 		}},
+		{"A mounts the shards that B wrote over its own", func(t *testing.T, r *run) {
+			mountA, mountB := r.steps.before("A", "VolumeEcShardsMount"), r.steps.before("B", "VolumeEcShardsMount")
+			a := r.start("A")
+			wait(t, "A to have written its shards", mountA.reached)
+			b := r.start("B")
+			wait(t, "B to have written its shards", mountB.reached)
+			close(mountA.resume)
+			finish(t, r, "A", a)
+			require.ErrorContains(t, r.result["A"], "refusing to delete source volume")
+			close(mountB.resume)
+			finish(t, r, "B", b)
+			require.NoError(t, r.result["B"])
+		}},
 		{"B fails and opens the source to a write while A encodes", func(t *testing.T, r *run) {
 			send := r.steps.before("A", "sweep")
 			a := r.start("A")
