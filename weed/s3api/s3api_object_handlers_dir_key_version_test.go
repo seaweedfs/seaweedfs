@@ -413,3 +413,18 @@ func TestDirectoryKeyVersionsAreListedAcrossPages(t *testing.T) {
 		require.Equal(t, want, got, "%d a page", maxKeys)
 	}
 }
+
+// Suspending the versioning leaves the version current, not the older marker.
+func TestCopyFromDirectoryKeyStoredAsAVersionInASuspendedBucket(t *testing.T) {
+	large := largeBody(2200)
+	s3a, _ := newVersionedDirKeyServer(t)
+	putDirKeyBody(t, s3a, "dir/", "small")
+	version := putDirKeyBody(t, s3a, "dir/", large)
+	s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningSuspended})
+	requireDirKeyReads(t, s3a, "dir/", "", large, version)
+
+	rr := copyInBucketB(s3a, "dir/", "copy")
+	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+	require.Equal(t, version, rr.Header().Get("x-amz-copy-source-version-id"))
+	requireDirKeyReads(t, s3a, "copy", "", large, "null")
+}
