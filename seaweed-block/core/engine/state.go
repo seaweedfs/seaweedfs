@@ -85,7 +85,11 @@ const (
 type RecoveryTruth struct {
 	// FactsMissing preserves an all-zero probe's unknown confidence even
 	// while R retains already-confirmed durable progress.
-	FactsMissing   bool
+	FactsMissing bool
+	// Diverged is the last probe's word that the replica holds entries that
+	// the primary never had: a rebuild, whatever R, S and H say. A completed
+	// rebuild clears it.
+	Diverged       bool
 	R              uint64 // replica durable/achieved boundary
 	S              uint64 // primary recoverable start boundary (WAL tail)
 	H              uint64 // primary target boundary (head)

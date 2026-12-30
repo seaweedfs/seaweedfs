@@ -3,6 +3,7 @@ package volume
 import (
 	"context"
 	"net"
+	"slices"
 	"testing"
 
 	"github.com/seaweedfs/seaweed-block/core/adapter"
@@ -205,5 +206,43 @@ func TestProductionProbeFn_ContextCancelled_ReturnsErr(t *testing.T) {
 	err := fn(ctx, peer)
 	if err == nil {
 		t.Fatal("cancelled context should produce a non-nil err")
+	}
+}
+
+// A barrier found that the peer's history is another one. Both logs end at the
+// same LSN, so only the peer's state says that it needs a rebuild: the probe
+// has to pass that on, and the engine starts one.
+func TestProductionProbeFn_PassesOnThatThePeerDiverged(t *testing.T) {
+	primary, replica := storage.NewBlockStore(8, 4096), storage.NewBlockStore(8, 4096)
+	for _, s := range []*storage.BlockStore{primary, replica} {
+		if _, err := s.Write(0, make([]byte, 4096)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Sync(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	addr := closedLoopbackAddr(t)
+	listener, err := transport.NewReplicaListener(addr, replica)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener.Serve()
+	t.Cleanup(listener.Stop)
+	peer, err := replication.NewReplicaPeer(replication.ReplicaTarget{ReplicaID: "r1", DataAddr: addr, ControlAddr: addr, Epoch: 1, EndpointVersion: 1}, transport.NewBlockExecutor(primary, addr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer.Invalidate("the test: another history")
+	peer.SetState(replication.ReplicaNeedsRebuild)
+	adpt := adapter.NewVolumeReplicaAdapter(fakeExecutorAdapter())
+	adpt.OnAssignment(adapter.AssignmentInfo{VolumeID: "vol1", ReplicaID: "r1", Epoch: 1, EndpointVersion: 1, DataAddr: addr, CtrlAddr: addr})
+
+	if err := ProductionProbeFn(staticRouter(adpt))(context.Background(), peer); err != nil {
+		t.Fatal(err)
+	}
+
+	if log := adpt.CommandLog(); !slices.Contains(log, "StartRebuild") {
+		t.Fatalf("commands %v; want a rebuild", log)
 	}
 }

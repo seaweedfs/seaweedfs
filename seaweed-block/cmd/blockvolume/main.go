@@ -148,7 +148,7 @@ type flags struct {
 	// Degraded-peer probe loop (primary-side runtime recovery trigger).
 	// Off by default; --degraded-probe-interval=0 keeps the loop
 	// disabled. When enabled (interval > 0), the loop iterates over
-	// peers in ReplicaDegraded at the given interval and dispatches
+	// peers that are degraded or need a rebuild at the given interval and dispatches
 	// an engine-ingress probe per peer (with per-peer cooldown).
 	degradedProbeInterval     time.Duration
 	degradedProbeCooldownBase time.Duration

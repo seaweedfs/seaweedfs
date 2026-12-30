@@ -73,6 +73,7 @@ type RecoveryFactsObserved struct {
 	R               uint64 // replica durable boundary
 	S               uint64 // primary WAL tail (recoverable start)
 	H               uint64 // primary head (target)
+	Diverged        bool   // the replica holds entries that the primary never had
 }
 
 func (RecoveryFactsObserved) eventKind() string { return "RecoveryFactsObserved" }
