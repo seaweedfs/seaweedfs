@@ -300,12 +300,16 @@ func (fh *FileHandle) holdBack(end int64) *endPage {
 // holds no lock: the kernel waits for a read of the page.
 func (fh *FileHandle) dropFormerEnd(page *endPage) {
 	wfs, f, dropped := fh.wfs, &fh.formerEnd, make(chan struct{})
-	wfs.sendKernelNotify(func() { // a handover can keep it back
+	if kept := wfs.sendKernelNotify(func() {
 		defer close(dropped)
 		if !f.isGone(page) {
 			kernelInodeNotify(wfs.fuseServer, fh.inode, page.start, int64(os.Getpagesize()))
 		}
-	})
+	}); kept { // the handover waits for the opens
+		f.mu.Lock()
+		f.settle()
+		f.mu.Unlock()
+	}
 	<-dropped
 	if f.goneIf(func(p *endPage) bool { return p == page }) {
 		fh.tellLonger()

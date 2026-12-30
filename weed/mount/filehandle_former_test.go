@@ -791,22 +791,42 @@ func (f *formerTest) openWithin(limit time.Duration, cancel <-chan struct{}) {
 }
 
 // While a handover has the FUSE server stopped, the kernel could wait for a read of
-// the page that no one answers.
+// the page that no one answers. The handover waits for the opens, so they go on.
 func TestAPageIsNotDroppedDuringAHandover(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("on Linux only")
 	}
 	f := newFormerTest(t, 'a', 100)
 	f.wfs.attrValidSec = 60
-	if err := f.wfs.holdKernelNotifies(t.Context()); err != nil {
-		t.Fatal(err)
-	}
+	f.wfs.kernelNotifies.sending.Lock() // the kernel is taking another one
 	f.replace('b', 300)
-	f.until("the page waits for the end of the handover", func() bool {
+	opened := make(chan struct{})
+	go func() {
+		defer close(opened)
+		f.wfs.Open(nil, &fuse.OpenIn{InHeader: fuse.InHeader{NodeId: f.inode}, Flags: syscall.O_RDWR}, &fuse.OpenOut{})
+	}()
+	select {
+	case <-opened:
+		t.Error("the open did not wait")
+	case <-time.After(20 * time.Millisecond):
+	}
+	held := make(chan error, 1)
+	go func() { held <- f.wfs.holdKernelNotifies(t.Context()) }()
+	f.until("the gate to close", func() bool {
 		f.wfs.kernelNotifies.mu.Lock()
 		defer f.wfs.kernelNotifies.mu.Unlock()
-		return len(f.wfs.kernelNotifies.held) == 1
+		return f.wfs.kernelNotifies.closed
 	})
+	f.wfs.kernelNotifies.sending.Unlock()
+	if err := <-held; err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-opened:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the handover waits for the open")
+	}
+	f.openWithin(10*time.Second, nil)
 	if sent := f.fileNotifies(); len(sent) != 0 {
 		t.Fatalf("notifies %+v during the handover", sent)
 	}
