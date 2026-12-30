@@ -117,6 +117,87 @@ for line in sys.stdin:
     except OSError as e:
         print(errno.errorcode[e.errno], flush=True)
 P
+# Work on the same files in two directories, which are of two mounts. Prints what
+# goes wrong.
+cat >"$W/both.py" <<'P'
+import fcntl, multiprocessing, os, sys, time
+a, b = sys.argv[2:]
+def put(path, data=b"x"):
+    with open(path, "wb") as f:
+        f.write(data)
+def beside(*jobs): # run them until the caller is done
+    def run(job):
+        while True:
+            job()
+    started = [multiprocessing.Process(target=run, args=(j,), daemon=True) for j in jobs]
+    for p in started:
+        p.start()
+    return lambda: [p.terminate() or p.join() for p in started]
+def appended(path, key, lines):
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND)
+    for i in range(lines):
+        os.write(fd, b"%s%04d\n" % (key, i))
+    os.close(fd)
+def read(): # an open file, without a stat of it
+    put(f"{a}/r", b"one")
+    fd = os.open(f"{b}/r", os.O_RDONLY)
+    got = [os.read(fd, 99)]
+    with open(f"{a}/r", "ab") as f:
+        f.write(b"two")
+    got.append(os.read(fd, 99))
+    os.truncate(f"{a}/r", 2)
+    got += [os.pread(fd, 99, 0), os.lseek(fd, 0, os.SEEK_END)]
+    if got != [b"one", b"two", b"on", 2]:
+        print("read", got)
+def unlock(): # through a descriptor that is only for reading
+    put(f"{a}/l")
+    w, r = os.open(f"{a}/l", os.O_WRONLY), os.open(f"{b}/l", os.O_RDONLY)
+    os.write(w, b"new")
+    os.chmod(f"{b}/l", 0o640)
+    fcntl.flock(r, fcntl.LOCK_SH)
+    before = os.stat(f"{a}/l").st_mtime_ns, os.stat(f"{b}/l").st_mtime_ns
+    fcntl.flock(r, fcntl.LOCK_UN)
+    after = os.stat(f"{a}/l").st_mtime_ns, os.stat(f"{b}/l").st_mtime_ns
+    if before[0] == after[0] or before[1] == after[1] or after[0] != after[1]:
+        print("unlock", before, after)
+def fstat(): # a file that has lost the name it was opened by
+    for i in range(60):
+        put(f"{a}/f{i}")
+        fds = [os.open(f"{m}/f{i}", os.O_RDONLY) for m in (a, b)]
+        os.link(f"{a}/f{i}", f"{a}/g{i}")
+        os.unlink(f"{a}/f{i}")
+        if [os.fstat(fd).st_nlink for fd in fds] != [1, 1]:
+            print("fstat", i)
+def links(): # the count, while others fetch it
+    put(f"{a}/n")
+    stop = beside(lambda: os.stat(f"{a}/n"), lambda: os.stat(f"{a}/n"), lambda: os.chmod(f"{b}/n", 0o640))
+    for i in range(100):
+        os.link(f"{a}/n", f"{a}/o")
+        if i % 2:
+            put(f"{a}/p")
+            os.rename(f"{a}/p", f"{a}/o")
+        os.unlink(f"{a}/o")
+        if os.stat(f"{a}/n").st_nlink != 1:
+            print("links", i)
+    stop()
+def append(): # beside writes and appends of the other mount
+    put(f"{a}/w")
+    fd = os.open(f"{b}/w", os.O_WRONLY)
+    stop = beside(lambda: os.pwrite(fd, b"y", 0), lambda: os.pwrite(fd, b"y", 0))
+    appended(f"{a}/w", b"a", 200)
+    stop()
+    put(f"{a}/log", b"")
+    both = [multiprocessing.Process(target=appended, args=(f"{m}/log", k, 200)) for m, k in ((a, b"a"), (b, b"b"))]
+    for p in both:
+        p.start()
+    for p in both:
+        p.join()
+    with open(f"{a}/log", "rb") as f:
+        lines = f.read().splitlines()
+    if sorted(lines) != [b"%s%04d" % (k, i) for k in (b"a", b"b") for i in range(200)]:
+        print("append", len(set(lines)), "of 400 lines")
+globals()[sys.argv[1]]()
+P
 file() { # op, name, [arg]
     echo "$*" >&"${WRITER[1]}"
     read -r answer <&"${WRITER[0]}" || die "the writer ended"
@@ -349,6 +430,9 @@ open(sys.argv[1], "wb").write(data.replace(b"orig", b"copy"))' "$W/${t}meta"
     rm -r "$M/$d/moved"
     check "a removed directory is gone with its mount" \
         "$(ls "$M2/$d/moved" 2>&1 | grep -o 'No such file') $(grep -c "$M2/$d/moved" /proc/mounts)" "No such file 0"
+    for test in read unlock fstat links append; do
+        check "$test in two mounts" "$(python3 -I "$W/both.py" "$test" "$M/$d" "$M2/$d" 2>&1)" ""
+    done
     rm -r "$M2/$d"
     check "all gone" "$(ls "$M/$d" 2>&1 | grep -o 'No such file')" "No such file"
     for test in "shared_inodes.sh $M $M2" "concurrent_attrs.sh $M $M2" "concurrent_attrs.sh $M2 $M"; do
