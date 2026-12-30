@@ -459,3 +459,28 @@ func TestDirectoryKeyStoredAsAVersionWithoutAPointer(t *testing.T) {
 		require.Equal(t, map[string]int64{"a": 7}, listedSizes(t, s3a, ""))
 	})
 }
+
+// A lookup that fails does not tell that there is no older version to demote.
+func TestSuspendedPointerUpdateReportsAFailedLookup(t *testing.T) {
+	s3a, f := newVersionedDirKeyServer(t)
+	putDirKeyBody(t, s3a, "dir/", largeBody(2200))
+	for _, failing := range []int{1, 2} {
+		f.mu.Lock()
+		lookups := 0
+		f.lookupErr, f.lookupFailKey = status.Error(codes.Internal, "store error"), ""
+		f.beforeLookup = func(key string) {
+			f.lookupFailKey = ""
+			if key == "/buckets/b/dir/.versions" {
+				if lookups++; lookups == failing {
+					f.lookupFailKey = key
+				}
+			}
+		}
+		f.mu.Unlock()
+		require.Error(t, s3a.updateIsLatestFlagsForSuspendedVersioning("b", "dir/"), "lookup %d", failing)
+	}
+	f.mu.Lock()
+	f.lookupErr, f.beforeLookup = nil, nil
+	f.mu.Unlock()
+	require.NoError(t, s3a.updateIsLatestFlagsForSuspendedVersioning("b", "missing/"))
+}
