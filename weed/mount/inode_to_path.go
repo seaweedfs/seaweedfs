@@ -668,8 +668,8 @@ func (i *InodeToPath) CatchUp(path util.FullPath, fileInode uint64) {
 		}
 		if number == fileInode {
 			i.movePath(was, path, inode)
+			return
 		}
-		return
 	}
 }
 

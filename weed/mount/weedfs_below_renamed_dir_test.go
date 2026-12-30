@@ -600,6 +600,31 @@ func TestRenameHereOfWhatWentAlong(t *testing.T) {
 	}
 }
 
+// The directory above can be renamed twice, and what is there made again under the
+// name between: that is another one, and what went along is still at the first name.
+func TestRenameHereOfWhatWentAlongTwice(t *testing.T) {
+	const last, moved = util.FullPath("/run/ckpt-1"), util.FullPath("/run/moved")
+	for name, isDirectory := range map[string]bool{"a file": false, "a directory": true} {
+		t.Run(name, func(t *testing.T) {
+			wfs, _ := newCreateTestWFS(t)
+			wfs.inodeToPath.Lookup("/run", 1, true, false, 7, true)
+			wfs.inodeToPath.Lookup(oldDirName, 1, true, false, dirNumber, true)
+			inode := wfs.inodeToPath.Lookup(oldDirName+"/a", 1, isDirectory, false, dirNumber+1, true)
+			peerRenamesDir(wfs, oldDirName, newDirName)
+			peerRenamesDir(wfs, newDirName, last)
+			wfs.inodeToPath.Lookup(newDirName, 1, true, false, dirNumber+2, true)
+			again := wfs.inodeToPath.Lookup(newDirName+"/a", 1, isDirectory, false, dirNumber+3, true)
+
+			renamedHere(t, wfs, last+"/a", moved, dirNumber+1, isDirectory)
+			for inode, want := range map[uint64]util.FullPath{inode: moved, again: newDirName + "/a"} {
+				if path, _ := wfs.inodeToPath.GetPath(inode); path != want {
+					t.Errorf("%d is at %q, want %s", inode, path, want)
+				}
+			}
+		})
+	}
+}
+
 // A truncate of an open file goes by its handle, and a request that the kernel gave
 // up waits no longer.
 func TestRequestThatWaitsForNoMove(t *testing.T) {
