@@ -2604,9 +2604,10 @@ static int seaweedvfs_mknod(SWVFS_IDMAP idmap, struct inode *dir,
 
 /* The name `dentry` of a file is new or about to go. If the file stays in use, get
  * its current link count and id, by which a lookup of another name finds this inode:
- * another client may have linked it. With another id, the name has a copy now. Fails
- * if there is no answer and the count here is outdated. */
-static int swvfs_refresh_links(struct dentry *dentry)
+ * another client may have linked it. Fails if there is no answer and the count here
+ * is outdated. If another client took the name from the file, *other is the number of
+ * what has it now, or of the file. */
+static int swvfs_refresh_links(struct dentry *dentry, u64 *other)
 {
 	struct inode *inode = d_inode(dentry);
 	const struct swvfs_attr *a;
@@ -2625,15 +2626,16 @@ static int swvfs_refresh_links(struct dentry *dentry)
 		return PTR_ERR(r);
 	a = &r->reply.attr;
 	err = swvfs_send(r);
-	if (err == 0 && a->ino == inode->i_ino) {
+	if (err == 0 && a->ino == inode->i_ino && swvfs_may_be_of(inode, a)) {
 		swvfs_outdate_replies(inode);
 		spin_lock(&inode->i_lock);
-		if (swvfs_may_be_of(inode, a)) {
-			set_nlink(inode, a->nlink ?: 1);
-			SWVFS_I(inode)->link_id = swvfs_link_id(a);
-		}
+		set_nlink(inode, a->nlink ?: 1);
+		SWVFS_I(inode)->link_id = swvfs_link_id(a);
 		spin_unlock(&inode->i_lock);
-	} else if (err == -ENOENT || inode->i_private) {
+	} else if (err == 0 || err == -ENOENT) {
+		*other = err ? inode->i_ino : a->ino;
+		err = 0;
+	} else if (inode->i_private) {
 		err = 0;
 	}
 	swvfs_free_req(r);
@@ -2641,20 +2643,25 @@ static int swvfs_refresh_links(struct dentry *dentry)
 }
 
 /* The links that the inode of `dentry` has without this name, or an error. */
-static int swvfs_links_left(struct dentry *dentry)
+static int swvfs_links_left(struct dentry *dentry, u64 *other)
 {
 	struct inode *inode = d_inode(dentry);
 	int err;
 
 	if (S_ISDIR(inode->i_mode))
 		return 0;
-	err = swvfs_refresh_links(dentry);
+	err = swvfs_refresh_links(dentry, other);
 	return err ?: max_t(int, inode->i_nlink, 1) - 1;
 }
 
-/* The daemon removed a name of the inode, which has `links` left. */
-static void swvfs_name_removed(struct inode *inode, int links)
+/* The daemon removed a name of the inode, which has `links` left. If the name was no
+ * longer its own, it keeps its links: fetch those of both files again. */
+static void swvfs_name_removed(struct inode *inode, int links, u64 other)
 {
+	if (other) {
+		swvfs_invalidate(other, NULL, true);
+		return;
+	}
 	if (links)
 		swvfs_outdate_attr(inode);
 	else
@@ -2669,13 +2676,14 @@ static int swvfs_remove(struct inode *dir, struct dentry *dentry, u32 op)
 	struct swvfs_request *r;
 	struct inode *inode = d_inode(dentry);
 	struct mutex *names = swvfs_names_lock(inode);
+	u64 other = 0;
 	int links, err;
 
 	r = swvfs_req_from_dentry(op, dentry);
 	if (IS_ERR(r))
 		return PTR_ERR(r);
 	mutex_lock(names);
-	links = swvfs_links_left(dentry);
+	links = swvfs_links_left(dentry, &other);
 	err = links < 0 ? links : swvfs_send(r);
 	if (err == 0) {
 		/*
@@ -2686,7 +2694,7 @@ static int swvfs_remove(struct inode *dir, struct dentry *dentry, u32 op)
 		 * swvfs_make): a drop_nlink(dir) here would underflow through 0
 		 * and WARN once a concurrent attr refresh has reset it to 2.
 		 */
-		swvfs_name_removed(inode, links);
+		swvfs_name_removed(inode, links, other);
 		swvfs_tell_of_names(dir);
 	}
 	mutex_unlock(names);
@@ -2916,6 +2924,7 @@ static int seaweedvfs_rename(SWVFS_IDMAP idmap, struct inode *old_dir,
 	struct swvfs_request *r;
 	char *obuf, *nbuf, *op, *np;
 	struct mutex *names = NULL;
+	u64 other = 0;
 	int links = 0, err;
 
 	if (flags & ~RENAME_NOREPLACE)
@@ -2946,13 +2955,13 @@ static int seaweedvfs_rename(SWVFS_IDMAP idmap, struct inode *old_dir,
 	if (target) {
 		names = swvfs_names_lock(target);
 		mutex_lock(names);
-		links = swvfs_links_left(new_dentry);
+		links = swvfs_links_left(new_dentry, &other);
 	}
 	err = links < 0 ? links : swvfs_send(r);
 	swvfs_free_req(r);
 	if (target) {
 		if (!err)
-			swvfs_name_removed(target, links);
+			swvfs_name_removed(target, links, other);
 		mutex_unlock(names);
 	}
 	if (err)
@@ -2982,6 +2991,7 @@ static int seaweedvfs_link(struct dentry *old_dentry, struct inode *dir,
 	struct swvfs_request *r;
 	char *obuf, *nbuf, *op, *np;
 	unsigned int links, gen;
+	u64 other;
 	int err;
 
 	if (new_dentry->d_name.len > SWVFS_NAME_MAX)
@@ -3026,7 +3036,7 @@ static int seaweedvfs_link(struct dentry *old_dentry, struct inode *dir,
 		ihold(inode);
 		d_instantiate(new_dentry, inode);
 		swvfs_stamp_dentry(new_dentry, gen);
-		swvfs_refresh_links(new_dentry);
+		swvfs_refresh_links(new_dentry, &other);
 		swvfs_tell_of_names(dir);
 		swvfs_tell_of_names(inode);
 	}
