@@ -307,7 +307,7 @@ func TestDirectoryLookedUpAsTheEventOfItsRemovalCameIsARemovedOne(t *testing.T) 
 		return r.wfs.inodeToPath.Lookup("/sub", 5, true, false, 42, true)
 	}
 	byHandle := func(r *removedDirTest) uint64 {
-		r.wfs.inodeToPath.LookupHandle("/sub", 42, true)
+		r.wfs.inodeToPath.LookupHandle("/sub", 42, true, 0, 0)
 		return 42
 	}
 	for name, tc := range map[string]struct {
@@ -497,7 +497,7 @@ func TestDirectoryLookedUpByItsHandleAsItIsRemovedHere(t *testing.T) {
 	if code := r.wfs.Rmdir(nil, &fuse.InHeader{NodeId: 1}, "sub"); code != fuse.OK {
 		t.Fatalf("rmdir: %v", code)
 	}
-	if !r.wfs.inodeToPath.LookupHandle("/sub", r.sub, true) {
+	if !r.wfs.inodeToPath.LookupHandle("/sub", r.sub, true, 0, 0) {
 		t.Fatal("the lookup by handle was refused")
 	}
 	if attr, code := r.stat(); code != fuse.OK || attr.Nlink != 0 || attr.Mtime != 5 {
@@ -577,7 +577,7 @@ func TestListingLeavesTheDirectoryALookupFoundAfterARemoval(t *testing.T) {
 	r.srv.records["sub"] = later
 	r.srv.mu.Unlock()
 	r.lookup("sub")
-	if r.wfs.inodeToPath.FoundDirectory("/sub", seenNs, 77) {
+	if r.wfs.inodeToPath.FoundDirectory("/sub", seenNs, 77, 0, 0) {
 		t.Error("the listing replaced what the lookup found")
 	}
 	r.removeOnFiler()
@@ -600,7 +600,7 @@ func TestListingAfterTheEventOfTheRemovalForgetsTheRemovedDirectory(t *testing.T
 		t.Fatal("the listed directory is not another one")
 	}
 	r.wfs.inodeToPath.ForgetFileInode("/sub", removed.Attributes.Inode)
-	if !r.wfs.inodeToPath.FoundDirectory("/sub", seenNs, 77) {
+	if !r.wfs.inodeToPath.FoundDirectory("/sub", seenNs, 77, 0, 0) {
 		t.Error("the listing did not note the directory it found")
 	}
 	if r.wfs.removedDirEntry(r.sub) != nil {
@@ -616,7 +616,7 @@ func TestRemovalRightAfterADirectoryIsFound(t *testing.T) {
 	for name, find := range map[string]func(r *removedDirTest){
 		"listed": func(r *removedDirTest) {
 			seenNs, _ := r.wfs.inodeToPath.ListedAnother("/sub", 77)
-			r.wfs.inodeToPath.FoundDirectory("/sub", seenNs, 77)
+			r.wfs.inodeToPath.FoundDirectory("/sub", seenNs, 77, 0, 0)
 		},
 		"looked up or made": func(r *removedDirTest) {
 			r.wfs.inodeToPath.Lookup("/sub", 9, true, false, 77, true)

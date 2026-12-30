@@ -442,7 +442,10 @@ func (v *Volume) appendWriteRequest(n *needle.Needle, checkCookie bool, fsync bo
 	if err := v.CheckCancelledWrite(n); err != nil {
 		return 0, 0, false, err
 	}
-	nv, ok := v.nm.Get(n.Id)
+	nv, ok, err := v.lookup(n.Id)
+	if err != nil {
+		return 0, 0, false, err
+	}
 	rewrite := v.rewriteFor(n, nv, ok)
 	if rewrite != nil {
 		// isFileUnchanged's rule: a needle with a TTL is always rewritten.
@@ -659,10 +662,10 @@ func (v *Volume) doDeleteRequest(n *needle.Needle) (Size, error) {
 // to publishDeleteRequest, so a batch can fsync before any deletion is
 // visible — same publication-after-sync ordering as writes.
 func (v *Volume) appendDeleteRequest(n *needle.Needle) (size Size, offset uint64, tombstoned bool, err error) {
-	nv, ok := v.nm.Get(n.Id)
+	nv, ok, err := v.lookup(n.Id)
 	// fmt.Println("key", n.Id, "volume offset", nv.Offset, "data_size", n.Size, "cached size", nv.Size)
-	if !ok || nv.Size.IsDeleted() {
-		return 0, 0, false, nil
+	if err != nil || !ok || nv.Size.IsDeleted() {
+		return 0, 0, false, err
 	}
 	size = nv.Size
 	if !v.HasRemoteFile() {
@@ -1036,7 +1039,10 @@ func (v *Volume) WriteNeedleBlob(needleId NeedleId, needleBlob []byte, size Size
 		return fmt.Errorf("volume size limit %d exceeded! current size is %d", MaxPossibleVolumeSize, v.nm.ContentSize())
 	}
 
-	nv, ok := v.nm.Get(needleId)
+	nv, ok, err := v.lookup(needleId)
+	if err != nil {
+		return err
+	}
 	if ok && nv.Size == size {
 		oldNeedle := new(needle.Needle)
 		err := oldNeedle.ReadData(v.DataBackend, nv.Offset.ToActualOffset(), nv.Size, v.Version())

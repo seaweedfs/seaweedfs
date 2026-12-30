@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Shopify/sarama"
+	"github.com/IBM/sarama"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 )
 
@@ -215,11 +215,14 @@ func TestKafkaProducerWaitsForAllReplicas(t *testing.T) {
 	broker := sarama.NewMockBroker(t, 1)
 	defer broker.Close()
 	broker.SetHandlerByMap(map[string]sarama.MockResponse{
+		"ApiVersionsRequest": sarama.NewMockApiVersionsResponse(t).SetApiKeys([]sarama.ApiVersionsResponseKey{
+			{ApiKey: 0, MaxVersion: 8}, // Produce
+			{ApiKey: 3, MaxVersion: 8}, // Metadata
+		}),
 		"MetadataRequest": sarama.NewMockMetadataResponse(t).
 			SetBroker(broker.Addr(), broker.BrokerID()).
 			SetLeader("events", 0, broker.BrokerID()),
-		// the version the producer's default protocol, Kafka 1.0, sends
-		"ProduceRequest": sarama.NewMockProduceResponse(t).SetVersion(3).SetError("events", 0, sarama.ErrNoError),
+		"ProduceRequest": sarama.NewMockProduceResponse(t).SetError("events", 0, sarama.ErrNoError),
 	})
 
 	k := newKafka(&Target{Name: "k", Type: TargetTypeKafka, Hosts: []string{broker.Addr()}, Topic: "events"})

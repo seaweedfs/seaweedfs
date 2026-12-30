@@ -60,9 +60,9 @@ func TestReadEcShardNeedleWhileADiskHangs(t *testing.T) {
 	require.ErrorIs(t, readWrittenEcNeedle(t, store, vid, n), ErrorDeleted)
 }
 
-// The index of a read-only volume is on its disk: a read that is refused there
-// must not pass for one of a file that is absent. What takes the answer of Get for
-// final, like a vacuum or a delete, is not refused.
+// The index of a read-only volume is on its disk: a lookup that is refused there
+// must not pass for one of a file that is absent. Get cannot tell the two apart, so
+// it is not refused.
 func TestReadOfAReadOnlyVolumeWhileItsDiskHangs(t *testing.T) {
 	dir := t.TempDir()
 	open := func() *Volume {
@@ -86,6 +86,8 @@ func TestReadOfAReadOnlyVolumeWhileItsDiskHangs(t *testing.T) {
 	_, err = v.ReadNeedleHeader(n.Id, false)
 	require.ErrorIs(t, err, backend.ErrDiskHangs)
 	_, _, err = v.LookupNeedle(n.Id)
+	require.ErrorIs(t, err, backend.ErrDiskHangs)
+	_, err = v.doDeleteRequest(newEmptyNeedle(1))
 	require.ErrorIs(t, err, backend.ErrDiskHangs)
 	_, found := v.nm.Get(n.Id)
 	require.True(t, found)

@@ -38,6 +38,7 @@ func (wfs *WFS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out
 	createTime := time.Now()
 	now, nowNs := createTime.Unix(), createStampNs(createTime)
 
+	moves := wfs.inodeToPath.DirMoves()
 	dirFullPath, unlock, code := wfs.lockCreateDir(in.NodeId, name)
 	if code != fuse.OK {
 		return code
@@ -105,7 +106,7 @@ func (wfs *WFS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out
 	// others put in it since: S3 and the filer's HTTP API create children
 	// without touching its times. It is not taken for empty below.
 	ownLost := false
-	var madeTsNs int64
+	var madeTsNs, storedNs int64
 	if errors.Is(err, filer_pb.ErrEntryAlreadyExists) && answerLost.Load() {
 		if stored, tsNs := wfs.ownExclusiveCreate(dirFullPath, newEntry); stored != nil {
 			glog.V(0).Infof("mkdir %s: %v, but the directory is this mkdir's own: its answer was lost", entryFullPath, err)
@@ -120,7 +121,7 @@ func (wfs *WFS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out
 		if event == nil {
 			event = metadataCreateEvent(string(dirFullPath), newEntry)
 		}
-		madeTsNs = event.TsNs
+		madeTsNs, storedNs = event.TsNs, event.GetEventNotification().GetNewEntry().GetCommitTsNs()
 		if applyErr := wfs.applyLocalMetadataEvent(context.Background(), event); applyErr != nil {
 			glog.Warningf("mkdir %s: best-effort metadata apply failed: %v", entryFullPath, applyErr)
 			wfs.inodeToPath.InvalidateChildrenCache(dirFullPath)
@@ -151,7 +152,7 @@ func (wfs *WFS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out
 	wfs.mapPbIdFromFilerToLocal(newEntry)
 
 	wfs.releaseDeletedName(entryFullPath)
-	inode = wfs.inodeToPath.Lookup(entryFullPath, newEntry.Attributes.Crtime, true, false, inode, true)
+	inode = wfs.inodeToPath.LookupStored(entryFullPath, newEntry.Attributes.Crtime, true, false, inode, true, storedNs, moves)
 
 	// A new directory is empty, so it is cached right away: the first Lookup
 	// or ReadDir inside it needs no filer round-trip.

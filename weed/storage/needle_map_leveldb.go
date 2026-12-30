@@ -158,13 +158,22 @@ func generateLevelDbFile(dbFileName string, indexFile *os.File) (err error) {
 }
 
 func (m *LevelDbNeedleMap) Get(key NeedleId) (element *needle_map.NeedleValue, ok bool) {
+	element, ok, _ = m.lookup(key)
+	return element, ok
+}
+
+// lookup is Get with the error of an index that could not be read.
+func (m *LevelDbNeedleMap) lookup(key NeedleId) (element *needle_map.NeedleValue, ok bool, err error) {
 	if m.ldbTimeout > 0 {
-		if err := m.ensureLdbLoaded(); err != nil {
-			return nil, false
+		if err = m.ensureLdbLoaded(); err != nil {
+			return nil, false, err
 		}
 		defer m.ldbAccessLock.RUnlock()
 	}
-	return m.getFromDb(key)
+	if element, err = levelDbGet(m.db, key); err != nil {
+		return nil, false, fmt.Errorf("look up needle %s in %s: %w", key, m.dbFileName, err)
+	}
+	return element, element != nil, nil
 }
 
 func (m *LevelDbNeedleMap) getFromDb(key NeedleId) (element *needle_map.NeedleValue, ok bool) {

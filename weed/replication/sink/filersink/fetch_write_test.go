@@ -395,6 +395,9 @@ func TestIsRetryableNetworkError(t *testing.T) {
 		{"broken pipe", fmt.Errorf("broken pipe"), true},
 		{"broken pipe capitalized", fmt.Errorf("Broken pipe"), true},
 		{"net.Error timeout", fmt.Errorf("dial: %w", timeoutErr{}), true},
+		{"expired deadline", fmt.Errorf("read: %w", context.DeadlineExceeded), true},
+		{"unanswered assign", fmt.Errorf("assign volume: %w", status.Error(codes.DeadlineExceeded, "context deadline exceeded")), true},
+		{"cancelled", fmt.Errorf("read: %w", context.Canceled), false},
 		{"size mismatch is permanent", errChunkSizeMismatch, false},
 		{"unrelated error", errors.New("not found"), false},
 	}

@@ -16,7 +16,9 @@ import (
 	"testing"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -387,6 +389,16 @@ func TestLookupFileIdErrorFromFiler(t *testing.T) {
 				t.Fatalf("ErrVolumeNotFound: want %t, got error %v", tc.notFound, err)
 			}
 		})
+	}
+}
+
+// A lookup that timed out is worth another try, so the caller must see the status.
+func TestReadPartKeepsTheStatusOfAFailedLookup(t *testing.T) {
+	timeout := status.Error(codes.DeadlineExceeded, "context deadline exceeded")
+	filerSource := startLookupFilerServer(t, &lookupFilerServer{err: timeout})
+	_, _, _, err := filerSource.ReadPart("5617,01abc", 0)
+	if status.Code(err) != codes.DeadlineExceeded {
+		t.Fatalf("expected DeadlineExceeded, got %v", err)
 	}
 }
 

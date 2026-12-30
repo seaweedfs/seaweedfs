@@ -136,7 +136,7 @@ func TestRememberForgottenKeepsANewerPath(t *testing.T) {
 	if path, _ := table.GetForgottenPath(inode); path != "/indexed" {
 		t.Fatalf("retained path %q, want /indexed", path)
 	}
-	if !table.LookupHandle("/indexed", inode, false) {
+	if !table.LookupHandle("/indexed", inode, false, 0, 0) {
 		t.Fatal("LookupHandle refused the path the index gave")
 	}
 }
@@ -164,7 +164,7 @@ func TestLookupHandleLeavesAnotherInodesPath(t *testing.T) {
 	table.Forget(inode, 1, nil, nil)
 	other := table.Lookup(file, 2, false, false, inode+100, true)
 
-	if table.LookupHandle(file, inode, false) {
+	if table.LookupHandle(file, inode, false, 0, 0) {
 		t.Fatal("LookupHandle took a path that names another inode")
 	}
 	if got, _ := table.GetInode(file); got != other {
@@ -175,7 +175,7 @@ func TestLookupHandleLeavesAnotherInodesPath(t *testing.T) {
 		t.Fatal("LookupHandle took a reference on the other inode")
 	}
 
-	if !table.LookupHandle(file, inode, false) {
+	if !table.LookupHandle(file, inode, false, 0, 0) {
 		t.Fatal("LookupHandle refused a free path")
 	}
 	if got, _ := table.GetInode(file); got != inode {
@@ -184,7 +184,7 @@ func TestLookupHandleLeavesAnotherInodesPath(t *testing.T) {
 	if _, found := table.GetForgottenPath(inode); found {
 		t.Fatal("inode still retained after LookupHandle")
 	}
-	if !table.LookupHandle("/renamed.txt", inode, false) {
+	if !table.LookupHandle("/renamed.txt", inode, false, 0, 0) {
 		t.Fatal("LookupHandle refused a live inode")
 	}
 	table.Forget(inode, 1, nil, nil)
@@ -222,13 +222,13 @@ func TestLookupHandleRefusesAPathRenamedAway(t *testing.T) {
 	table.Forget(inode, 1, nil, nil)
 	table.MovePath("/a.txt", "/b.txt", 0)
 
-	if table.LookupHandle("/a.txt", inode, false) {
+	if table.LookupHandle("/a.txt", inode, false, 0, 0) {
 		t.Fatal("LookupHandle registered the path the inode was renamed away from")
 	}
 	if path, _ := table.GetForgottenPath(inode); path != "/b.txt" {
 		t.Fatalf("retained path %q, want /b.txt", path)
 	}
-	if !table.LookupHandle("/b.txt", inode, false) {
+	if !table.LookupHandle("/b.txt", inode, false, 0, 0) {
 		t.Fatal("LookupHandle refused the retained path")
 	}
 }
@@ -246,7 +246,7 @@ func TestMovePathOfAForgottenInodeDropsTheReplacedTarget(t *testing.T) {
 	if _, found := table.GetInode("/b.txt"); found {
 		t.Fatal("replaced inode still mapped at the target")
 	}
-	if !table.LookupHandle("/b.txt", inode, false) {
+	if !table.LookupHandle("/b.txt", inode, false, 0, 0) {
 		t.Fatal("LookupHandle refused the moved inode at the target")
 	}
 

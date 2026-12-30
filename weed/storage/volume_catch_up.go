@@ -280,7 +280,10 @@ func (c *CatchUp) missed(n *needle.Needle) (bool, error) {
 	}
 
 	delete(c.Left, n.Id)
-	nv, found := v.nm.Get(n.Id)
+	nv, found, err := v.lookup(n.Id)
+	if err != nil {
+		return false, err
+	}
 	if found && nv.Offset.ToActualOffset() >= c.datSize {
 		return false, nil // a client has written it since, and that may not be there yet
 	}

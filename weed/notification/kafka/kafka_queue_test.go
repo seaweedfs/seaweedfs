@@ -3,7 +3,7 @@ package kafka
 import (
 	"testing"
 
-	"github.com/Shopify/sarama/mocks"
+	"github.com/IBM/sarama/mocks"
 	"github.com/seaweedfs/seaweedfs/weed/notification"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"

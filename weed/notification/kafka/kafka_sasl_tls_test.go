@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Shopify/sarama"
+	"github.com/IBM/sarama"
 )
 
 func TestConfigureSASLTLSRejectsPartialMTLSConfig(t *testing.T) {

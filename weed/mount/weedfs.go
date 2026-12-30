@@ -1506,7 +1506,7 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 			moved := false
 			if !wfs.laterFileAt(invalidation, had) {
 				wfs.moveUnopened(had, invalidation.Path, func() {
-					replacedInode, moved = wfs.inodeToPath.MoveDirectory(had, invalidation.Path, invalidation.RenamedTo, invalidation.Inode, invalidation.TsNs)
+					replacedInode, moved = wfs.inodeToPath.MoveDirectory(had, invalidation.Path, invalidation.RenamedTo, invalidation.Inode, invalidation.TsNs, invalidation.RenamedNs)
 				})
 			}
 			laterDirectory = !moved

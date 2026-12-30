@@ -64,7 +64,11 @@ func (wfs *WFS) GetAttr(cancel <-chan struct{}, input *fuse.GetAttrIn, out *fuse
 
 func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse.AttrOut) fuse.Status {
 	_, sizeSet := input.GetSize()
-	if _, byHandle := input.GetFh(); !sizeSet || byHandle || !wfs.opensByPath() {
+	_, byHandle := input.GetFh()
+	if !byHandle {
+		wfs.awaitMove(cancel, input.NodeId)
+	}
+	if !sizeSet || byHandle || !wfs.opensByPath() {
 		return wfs.setAttr(cancel, input, out, "")
 	}
 	// A truncate by path, or the one of an open with O_TRUNC, is for the file

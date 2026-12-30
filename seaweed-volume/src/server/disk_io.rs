@@ -2,17 +2,32 @@
 //! other request needs as well, so they must not all wait for a disk.
 
 use std::io;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tokio::runtime::Handle;
 
-/// Runs `io` on the blocking pool.
+use crate::storage::disk_queue::DiskQueue;
+
+/// Runs `io`, which uses `disk`, on the blocking pool. It waits for its turn before
+/// it takes a thread, and is refused (`disk_queue::is_refused`) without having run
+/// when the disk hangs. Once it runs, it keeps its place until it is over, also when
+/// the caller is dropped. What uses two disks takes two calls, or the one that hangs
+/// takes the places of the other as well.
 pub(crate) async fn run<T: Send + 'static>(
+    disk: Option<Arc<DiskQueue>>,
     io: impl FnOnce() -> T + Send + 'static,
 ) -> io::Result<T> {
-    tokio::task::spawn_blocking(io)
-        .await
-        .map_err(io::Error::other)
+    let place = match disk {
+        Some(disk) => Some(disk.enter().await?),
+        None => None,
+    };
+    tokio::task::spawn_blocking(move || {
+        let _place = place;
+        io()
+    })
+    .await
+    .map_err(io::Error::other)
 }
 
 /// Runs `append`, which writes to the page cache. That is over sooner than a change
@@ -20,12 +35,13 @@ pub(crate) async fn run<T: Send + 'static>(
 /// up: when half of the threads of the runtime run one, the next goes to the
 /// blocking pool.
 pub(crate) async fn append<T: Send + 'static>(
+    disk: Option<Arc<DiskQueue>>,
     append: impl FnOnce() -> T + Send + 'static,
 ) -> io::Result<T> {
     if let Some(_running) = InlineAppend::begin(Handle::current().metrics().num_workers() / 2) {
         return Ok(append());
     }
-    run(append).await
+    run(disk, append).await
 }
 
 static INLINE_APPENDS: AtomicUsize = AtomicUsize::new(0);

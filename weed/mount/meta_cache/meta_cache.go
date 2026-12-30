@@ -1937,6 +1937,9 @@ type EntryInvalidation struct {
 	// RenamedTo is the destination when a rename vacated this path: the file
 	// lives on there, so an open handle follows it rather than being orphaned.
 	RenamedTo util.FullPath
+	// RenamedNs is the commit stamp of the entry at RenamedTo, 0 from a filer that
+	// stamps none.
+	RenamedNs int64
 	// RenamedFrom is the source when a rename brought Entry to this path:
 	// whatever file had the name before is not the one that has it now.
 	RenamedFrom util.FullPath
@@ -2795,7 +2798,7 @@ func collectEntryInvalidations(resp *filer_pb.SubscribeMetadataResponse) []Entry
 			if left.GetAttributes() == nil {
 				left = message.NewEntry
 			}
-			invalidations = append(invalidations, EntryInvalidation{Path: oldKey, TsNs: resp.TsNs, MutationTsNs: mutationTsNs, Signatures: signatures, RenamedTo: newKey, WasDirectory: message.OldEntry.IsDirectory}.identifiedBy(left))
+			invalidations = append(invalidations, EntryInvalidation{Path: oldKey, TsNs: resp.TsNs, MutationTsNs: mutationTsNs, Signatures: signatures, RenamedTo: newKey, RenamedNs: message.NewEntry.CommitTsNs, WasDirectory: message.OldEntry.IsDirectory}.identifiedBy(left))
 			invalidations = append(invalidations, EntryInvalidation{Path: newKey, Entry: message.NewEntry, TsNs: resp.TsNs, MutationTsNs: mutationTsNs, Signatures: signatures, RenamedFrom: oldKey}.identifiedBy(message.NewEntry))
 		} else {
 			invalidation := EntryInvalidation{Path: oldKey, Entry: message.NewEntry, Replaced: message.OldEntry, TsNs: resp.TsNs, MutationTsNs: mutationTsNs, Signatures: signatures}.identifiedBy(message.NewEntry)

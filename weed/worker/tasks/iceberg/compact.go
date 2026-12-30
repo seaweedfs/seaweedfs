@@ -299,11 +299,9 @@ func (h *Handler) compactDataFiles(
 
 	version := meta.FormatVersion()
 	snapshotID := currentSnap.SnapshotID
-	// v3 row lineage: the snapshot starts at the table's next-row-id, and the
-	// merged files carry every row's _row_id and _last_updated_sequence_number
-	// (row_lineage.go).
+	// v3 row lineage: the merged files carry every row's _row_id and
+	// _last_updated_sequence_number (row_lineage.go).
 	lineage := hasRowLineage(version)
-	firstRowID := rowLineageFirstRowID(meta)
 
 	// Compute the snapshot ID for the commit up front so all manifest entries
 	// reference the same snapshot that will actually be committed.
@@ -362,17 +360,24 @@ func (h *Handler) compactDataFiles(
 	var writtenArtifacts []artifact
 	keepArtifacts := false
 
-	defer func() {
-		if keepArtifacts || len(writtenArtifacts) == 0 {
+	// dropArtifacts deletes the artifacts written after the first keep.
+	dropArtifacts := func(keep int) {
+		if len(writtenArtifacts) <= keep {
 			return
 		}
 		// Use a detached context so cleanup completes even if ctx was canceled.
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		for _, a := range writtenArtifacts {
+		for _, a := range writtenArtifacts[keep:] {
 			if err := deleteFilerFile(cleanupCtx, filerClient, a.dir, a.fileName); err != nil {
 				glog.Warningf("iceberg compact: failed to clean up artifact %s/%s: %v", a.dir, a.fileName, err)
 			}
+		}
+		writtenArtifacts = writtenArtifacts[:keep]
+	}
+	defer func() {
+		if !keepArtifacts {
+			dropArtifacts(0)
 		}
 	}()
 
@@ -407,6 +412,7 @@ func (h *Handler) compactDataFiles(
 		var recordCount int64
 		fellBack := false
 		rowGroupRows := rowsPerRowGroupFor(bin, config, rewritePlan)
+		identity := identitySources(specsByID[int(bin.SpecID)])
 		// Only the equality deletes of the bin's partition (or unpartitioned
 		// ones) apply to it. When that cannot be told, the bin is left as it
 		// is rather than merged without deletes that may apply.
@@ -419,17 +425,17 @@ func (h *Handler) compactDataFiles(
 			goto binDone
 		}
 		if rewritePlan.sorts() {
-			mergedData, recordCount, err = mergeParquetFilesSorted(ctx, filerClient, bucketName, dataPath, bin.Entries, positionDeletes, dvs, binEqDeleteGroups, schema, rewritePlan, rowGroupRows, lineage)
+			mergedData, recordCount, err = mergeParquetFilesSorted(ctx, filerClient, bucketName, dataPath, bin.Entries, positionDeletes, dvs, binEqDeleteGroups, schema, rewritePlan, rowGroupRows, lineage, identity...)
 			// a bin the spatial order cannot be laid over (a projected column
 			// whose files carry no bounds, a geometry column the merge cannot
 			// find) is bin-packed, in bin-pack row groups
 			if errors.Is(err, errSpatialOrderUnavailable) {
 				glog.V(1).Infof("iceberg compact: bin %d bin-packed: %v", binIdx, err)
 				fellBack = true
-				mergedData, recordCount, err = mergeParquetFiles(ctx, filerClient, bucketName, dataPath, bin.Entries, positionDeletes, dvs, binEqDeleteGroups, schema, rowsPerRowGroup(bin, config), lineage)
+				mergedData, recordCount, err = mergeParquetFiles(ctx, filerClient, bucketName, dataPath, bin.Entries, positionDeletes, dvs, binEqDeleteGroups, schema, rowsPerRowGroup(bin, config), lineage, identity...)
 			}
 		} else {
-			mergedData, recordCount, err = mergeParquetFiles(ctx, filerClient, bucketName, dataPath, bin.Entries, positionDeletes, dvs, binEqDeleteGroups, schema, rowGroupRows, lineage)
+			mergedData, recordCount, err = mergeParquetFiles(ctx, filerClient, bucketName, dataPath, bin.Entries, positionDeletes, dvs, binEqDeleteGroups, schema, rowGroupRows, lineage, identity...)
 		}
 		if err != nil {
 			glog.Warningf("iceberg compact: failed to merge bin %d (%d files): %v", binIdx, len(bin.Entries), err)
@@ -551,183 +557,217 @@ func (h *Handler) compactDataFiles(
 		specID  int32
 		entries []iceberg.ManifestEntry
 	}
-	specEntriesMap := make(map[int32]*specEntries)
-
-	addToSpec := func(specID int32, entry iceberg.ManifestEntry) {
-		se, ok := specEntriesMap[specID]
-		if !ok {
-			se = &specEntries{specID: specID}
-			specEntriesMap[specID] = se
+	// commitOnto writes the manifests and the snapshot of this compaction on top
+	// of base, and commits them if base is still the head.
+	commitOnto := func(base *compactionBase, attempt int64) error {
+		snapshotID, firstRowID := base.snapshot.SnapshotID, rowLineageFirstRowID(base.meta)
+		summary, artifactSuffix := summary, artifactSuffix // this attempt's own
+		if attempt > 0 {
+			artifactSuffix = fmt.Sprintf("%s-r%d", artifactSuffix, attempt)
 		}
-		se.entries = append(se.entries, entry)
-	}
+		specEntriesMap := make(map[int32]*specEntries)
 
-	// New and deleted entries carry the spec ID from their bin
-	for _, entry := range newManifestEntries {
-		addToSpec(entry.DataFile().SpecID(), entry)
-	}
-	for _, entry := range deletedManifestEntries {
-		addToSpec(entry.DataFile().SpecID(), entry)
-	}
-
-	// Existing entries that weren't compacted
-	for _, entry := range allEntries {
-		if _, compacted := compactedPaths[entry.DataFile().FilePath()]; !compacted {
-			existingEntry := iceberg.NewManifestEntry(
-				iceberg.EntryStatusEXISTING,
-				func() *int64 { id := entry.SnapshotID(); return &id }(),
-				entrySeqNum(entry), entryFileSeqNum(entry),
-				entry.DataFile(),
-			)
-			addToSpec(entry.DataFile().SpecID(), existingEntry)
-		}
-	}
-
-	// Write one manifest per spec ID, iterating in sorted order for
-	// deterministic manifest list construction.
-	sortedSpecIDs := make([]int32, 0, len(specEntriesMap))
-	for sid := range specEntriesMap {
-		sortedSpecIDs = append(sortedSpecIDs, sid)
-	}
-	sort.Slice(sortedSpecIDs, func(i, j int) bool { return sortedSpecIDs[i] < sortedSpecIDs[j] })
-
-	var allManifests []iceberg.ManifestFile
-	for _, sid := range sortedSpecIDs {
-		se := specEntriesMap[sid]
-		ps, ok := specLookup[int(se.specID)]
-		if !ok {
-			return "", nil, fmt.Errorf("partition spec %d not found in table metadata", se.specID)
+		addToSpec := func(specID int32, entry iceberg.ManifestEntry) {
+			se, ok := specEntriesMap[specID]
+			if !ok {
+				se = &specEntries{specID: specID}
+				specEntriesMap[specID] = se
+			}
+			se.entries = append(se.entries, entry)
 		}
 
-		var manifestBuf bytes.Buffer
-		manifestFileName := fmt.Sprintf("compact-%d-%s-spec%d.avro", newSnapID, artifactSuffix, se.specID)
-		newManifest, err := iceberg.WriteManifest(
-			absoluteIcebergPath(bucketName, dataPath, "metadata", manifestFileName),
-			&manifestBuf,
-			version,
-			ps,
-			manifestsSchema,
-			newSnapID,
-			se.entries,
-		)
-		if err != nil {
-			return "", nil, fmt.Errorf("write compact manifest for spec %d: %w", se.specID, err)
+		// New and deleted entries carry the spec ID from their bin
+		for _, entry := range newManifestEntries {
+			addToSpec(entry.DataFile().SpecID(), entry)
+		}
+		for _, entry := range deletedManifestEntries {
+			addToSpec(entry.DataFile().SpecID(), entry)
 		}
 
-		if err := saveFilerFile(ctx, filerClient, metaDir, manifestFileName, manifestBuf.Bytes()); err != nil {
-			return "", nil, fmt.Errorf("save compact manifest for spec %d: %w", se.specID, err)
-		}
-		writtenArtifacts = append(writtenArtifacts, artifact{dir: metaDir, fileName: manifestFileName})
-		allManifests = append(allManifests, newManifest)
-	}
-
-	// Carry forward delete manifests only if deletes were NOT applied.
-	// When deletes were applied, they've been consumed during the merge.
-	// Position deletes reference specific data files — if all those files
-	// were compacted, the deletes are fully consumed. Equality deletes
-	// apply broadly, so they're only consumed if all data files were compacted.
-	carryDeletes := !config.ApplyDeletes || (len(positionDeletes) == 0 && (dvs == nil || len(dvs.positions) == 0) && len(eqDeleteGroups) == 0)
-	if !carryDeletes {
-		// Deletes still apply to any file that wasn't compacted.
-		for _, entry := range allEntries {
+		// Existing entries that weren't compacted
+		for _, entry := range base.entries {
 			if _, compacted := compactedPaths[entry.DataFile().FilePath()]; !compacted {
-				carryDeletes = true
-				break
+				existingEntry := iceberg.NewManifestEntry(
+					iceberg.EntryStatusEXISTING,
+					func() *int64 { id := entry.SnapshotID(); return &id }(),
+					entrySeqNum(entry), entryFileSeqNum(entry),
+					entry.DataFile(),
+				)
+				addToSpec(entry.DataFile().SpecID(), existingEntry)
 			}
 		}
-	}
-	if carryDeletes {
-		// A deletion vector whose data file this compaction removed leaves
-		// with it; the rest of the delete files carry on.
-		consumed, err := consumedDeletionVectors(dvs, deletedManifestEntries, bucketName, dataPath)
-		if err != nil {
-			return "", nil, err
+
+		// Write one manifest per spec ID, iterating in sorted order for
+		// deterministic manifest list construction.
+		sortedSpecIDs := make([]int32, 0, len(specEntriesMap))
+		for sid := range specEntriesMap {
+			sortedSpecIDs = append(sortedSpecIDs, sid)
 		}
-		if len(consumed) == 0 {
-			allManifests = append(allManifests, deleteManifests...)
-		} else {
-			rewritten, names, err := rewriteDeleteManifestsWithout(ctx, filerClient, bucketName, dataPath, metaDir,
-				deleteManifests, consumed, version, specLookup, manifestsSchema, newSnapID, artifactSuffix, &summary)
-			for _, name := range names {
-				writtenArtifacts = append(writtenArtifacts, artifact{dir: metaDir, fileName: name})
+		sort.Slice(sortedSpecIDs, func(i, j int) bool { return sortedSpecIDs[i] < sortedSpecIDs[j] })
+
+		var allManifests []iceberg.ManifestFile
+		for _, sid := range sortedSpecIDs {
+			se := specEntriesMap[sid]
+			ps, ok := base.specs[int(se.specID)]
+			if !ok {
+				return fmt.Errorf("partition spec %d not found in table metadata", se.specID)
 			}
+
+			var manifestBuf bytes.Buffer
+			manifestFileName := fmt.Sprintf("compact-%d-%s-spec%d.avro", newSnapID, artifactSuffix, se.specID)
+			newManifest, err := iceberg.WriteManifest(
+				absoluteIcebergPath(bucketName, dataPath, "metadata", manifestFileName),
+				&manifestBuf,
+				version,
+				ps,
+				base.manifestsSchema,
+				newSnapID,
+				se.entries,
+			)
 			if err != nil {
-				return "", nil, err
+				return fmt.Errorf("write compact manifest for spec %d: %w", se.specID, err)
 			}
-			allManifests = append(allManifests, rewritten...)
-		}
-	} else {
-		// All files were compacted, so the deletes leave the table with them.
-		for _, entry := range allDeleteEntries {
-			summary.removeFile(entry.DataFile())
-		}
-	}
 
-	// Write new manifest list
-	var manifestListBuf bytes.Buffer
-	seqNum := nextSequenceNumber(meta)
-	addedRows, err := writeManifestList(version, &manifestListBuf, newSnapID, &snapshotID, &seqNum, firstRowID, allManifests)
-	if err != nil {
-		return "", nil, fmt.Errorf("write compact manifest list: %w", err)
-	}
-
-	manifestListFileName := fmt.Sprintf("snap-%d-%s.avro", newSnapID, artifactSuffix)
-	if err := saveFilerFile(ctx, filerClient, metaDir, manifestListFileName, manifestListBuf.Bytes()); err != nil {
-		return "", nil, fmt.Errorf("save compact manifest list: %w", err)
-	}
-	writtenArtifacts = append(writtenArtifacts, artifact{dir: metaDir, fileName: manifestListFileName})
-
-	// Commit: add new snapshot and update main branch ref
-	manifestListLocation := absoluteIcebergPath(bucketName, dataPath, "metadata", manifestListFileName)
-	err = h.commitWithRetry(ctx, filerClient, bucketName, tablePath, state.MetadataFileName, config, func(currentMeta table.Metadata, builder *table.MetadataBuilder) error {
-		// Guard: verify table head hasn't advanced since we planned.
-		cs, err := checkCommitPlan(currentMeta, snapshotID, version, firstRowID)
-		if err != nil {
-			return err
+			if err := saveFilerFile(ctx, filerClient, metaDir, manifestFileName, manifestBuf.Bytes()); err != nil {
+				return fmt.Errorf("save compact manifest for spec %d: %w", se.specID, err)
+			}
+			writtenArtifacts = append(writtenArtifacts, artifact{dir: metaDir, fileName: manifestFileName})
+			allManifests = append(allManifests, newManifest)
 		}
 
-		newSnapshot := &table.Snapshot{
-			SnapshotID:       newSnapID,
-			ParentSnapshotID: &snapshotID,
-			SequenceNumber:   seqNum,
-			TimestampMs:      commitTimestamp(currentMeta),
-			ManifestList:     manifestListLocation,
-			Summary: summary.build(table.OpReplace, cs, map[string]string{
-				"maintenance":      "compact_data_files",
-				"merged-files":     fmt.Sprintf("%d", totalMerged),
-				"new-files":        fmt.Sprintf("%d", len(newManifestEntries)),
-				"compaction-bins":  fmt.Sprintf("%d", len(bins)-binsLeft),
-				"rewrite-strategy": rewritePlan.strategy,
-			}),
-			SchemaID: func() *int {
-				id := schema.ID
-				return &id
-			}(),
+		// Carry forward delete manifests only if deletes were NOT applied.
+		// When deletes were applied, they've been consumed during the merge.
+		// Position deletes reference specific data files — if all those files
+		// were compacted, the deletes are fully consumed. Equality deletes
+		// apply broadly, so they're only consumed if all data files were compacted.
+		carryDeletes := !config.ApplyDeletes || (len(positionDeletes) == 0 && (dvs == nil || len(dvs.positions) == 0) && len(eqDeleteGroups) == 0)
+		if !carryDeletes {
+			// Deletes still apply to any file that wasn't compacted.
+			for _, entry := range base.entries {
+				if _, compacted := compactedPaths[entry.DataFile().FilePath()]; !compacted {
+					carryDeletes = true
+					break
+				}
+			}
 		}
-		if rewritePlan != nil && rewritePlan.strategy == "sort" {
-			newSnapshot.Summary.Properties["sort-fields"] = rewritePlan.summaryLabel()
-		}
-		if rewritePlan != nil && rewritePlan.spatial != nil {
-			// the summary says what was written: a run whose every bin fell back is a bin-pack
-			if spatialBins > 0 {
-				newSnapshot.Summary.Properties["spatial-column"] = rewritePlan.spatial.column
+		if carryDeletes {
+			// A deletion vector whose data file this compaction removed leaves
+			// with it; the rest of the delete files carry on.
+			consumed, err := consumedDeletionVectors(dvs, deletedManifestEntries, bucketName, dataPath)
+			if err != nil {
+				return err
+			}
+			if len(consumed) == 0 {
+				allManifests = append(allManifests, base.deleteManifests...)
 			} else {
-				newSnapshot.Summary.Properties["rewrite-strategy"] = "binpack"
+				rewritten, names, err := rewriteDeleteManifestsWithout(ctx, filerClient, bucketName, dataPath, metaDir,
+					base.deleteManifests, consumed, version, base.specs, base.manifestsSchema, newSnapID, artifactSuffix, &summary)
+				for _, name := range names {
+					writtenArtifacts = append(writtenArtifacts, artifact{dir: metaDir, fileName: name})
+				}
+				if err != nil {
+					return err
+				}
+				allManifests = append(allManifests, rewritten...)
 			}
-			if spatialFallbackBins > 0 {
-				newSnapshot.Summary.Properties["spatial-fallback-bins"] = fmt.Sprintf("%d", spatialFallbackBins)
+		} else {
+			// All files were compacted, so the deletes leave the table with them.
+			for _, entry := range allDeleteEntries {
+				summary.removeFile(entry.DataFile())
 			}
 		}
-		setRowLineage(newSnapshot, version, firstRowID, addedRows)
-		if err := builder.AddSnapshot(newSnapshot); err != nil {
-			return err
+
+		// Write new manifest list
+		var manifestListBuf bytes.Buffer
+		seqNum := nextSequenceNumber(base.meta)
+		addedRows, err := writeManifestList(version, &manifestListBuf, newSnapID, &snapshotID, &seqNum, firstRowID, allManifests)
+		if err != nil {
+			return fmt.Errorf("write compact manifest list: %w", err)
 		}
-		return builder.SetSnapshotRef(table.MainBranch, newSnapID, table.BranchRef)
-	})
-	if err != nil {
+
+		manifestListFileName := fmt.Sprintf("snap-%d-%s.avro", newSnapID, artifactSuffix)
+		if err := saveFilerFile(ctx, filerClient, metaDir, manifestListFileName, manifestListBuf.Bytes()); err != nil {
+			return fmt.Errorf("save compact manifest list: %w", err)
+		}
+		writtenArtifacts = append(writtenArtifacts, artifact{dir: metaDir, fileName: manifestListFileName})
+
+		// Commit: add new snapshot and update main branch ref
+		manifestListLocation := absoluteIcebergPath(bucketName, dataPath, "metadata", manifestListFileName)
+		err = h.commitWithRetry(ctx, filerClient, bucketName, tablePath, base.metadataFileName, config, func(currentMeta table.Metadata, builder *table.MetadataBuilder) error {
+			// Guard: verify table head hasn't advanced since we planned.
+			cs, err := checkCommitPlan(currentMeta, snapshotID, version, firstRowID)
+			if err != nil {
+				return err
+			}
+
+			newSnapshot := &table.Snapshot{
+				SnapshotID:       newSnapID,
+				ParentSnapshotID: &snapshotID,
+				SequenceNumber:   seqNum,
+				TimestampMs:      commitTimestamp(currentMeta),
+				ManifestList:     manifestListLocation,
+				Summary: summary.build(table.OpReplace, cs, map[string]string{
+					"maintenance":      "compact_data_files",
+					"merged-files":     fmt.Sprintf("%d", totalMerged),
+					"new-files":        fmt.Sprintf("%d", len(newManifestEntries)),
+					"compaction-bins":  fmt.Sprintf("%d", len(bins)-binsLeft),
+					"rewrite-strategy": rewritePlan.strategy,
+				}),
+				SchemaID: func() *int {
+					id := schema.ID
+					return &id
+				}(),
+			}
+			if rewritePlan != nil && rewritePlan.strategy == "sort" {
+				newSnapshot.Summary.Properties["sort-fields"] = rewritePlan.summaryLabel()
+			}
+			if rewritePlan != nil && rewritePlan.spatial != nil {
+				// the summary says what was written: a run whose every bin fell back is a bin-pack
+				if spatialBins > 0 {
+					newSnapshot.Summary.Properties["spatial-column"] = rewritePlan.spatial.column
+				} else {
+					newSnapshot.Summary.Properties["rewrite-strategy"] = "binpack"
+				}
+				if spatialFallbackBins > 0 {
+					newSnapshot.Summary.Properties["spatial-fallback-bins"] = fmt.Sprintf("%d", spatialFallbackBins)
+				}
+			}
+			setRowLineage(newSnapshot, version, firstRowID, addedRows)
+			if err := builder.AddSnapshot(newSnapshot); err != nil {
+				return err
+			}
+			return builder.SetSnapshotRef(table.MainBranch, newSnapID, table.BranchRef)
+		})
+		if err != nil {
+			return fmt.Errorf("commit compaction: %w", err)
+		}
+		return nil
+	}
+
+	base := &compactionBase{
+		meta: meta, metadataFileName: state.MetadataFileName, snapshot: currentSnap,
+		specs: specsByID, manifestsSchema: manifestsSchema, entries: allEntries, deleteManifests: deleteManifests,
+	}
+	mergedArtifacts := len(writtenArtifacts)
+	for attempt := int64(0); ; attempt++ {
+		err := commitOnto(base, attempt)
+		if err == nil {
+			break
+		}
+		// Appends that landed while the files were merged do not invalidate the
+		// merge: commit it on top of them (rebaseCompaction says when).
+		if errors.Is(err, errStalePlan) && attempt < config.MaxCommitRetries {
+			rebased, rebaseErr := rebaseCompaction(ctx, filerClient, bucketName, tablePath, dataPath, config, base, compactedPaths)
+			if rebaseErr == nil {
+				dropArtifacts(mergedArtifacts)
+				base = rebased
+				continue
+			}
+			err = fmt.Errorf("rebase compaction: %w", rebaseErr)
+		}
 		// a commit that may have landed references what was written, so orphan removal decides
 		keepArtifacts = errors.Is(err, errCommitOutcomeUnknown)
-		return "", nil, fmt.Errorf("commit compaction: %w", err)
+		return "", nil, err
 	}
 
 	keepArtifacts = true
@@ -1061,6 +1101,7 @@ type equalityDeleteGroup struct {
 	FieldIDs []int
 	Keys     map[string]int64 // key -> highest data sequence number of a delete file carrying it
 	Scope    deleteScope      // where the group applies
+	identity []int            // identitySources of the bin's spec, set by eqDeleteGroupsForBin
 }
 
 // deleteInPredicateScope reports whether a delete file may apply to a bin a
@@ -1443,26 +1484,46 @@ func mergeParquetFiles(
 	icebergSchema *iceberg.Schema,
 	rowGroupRows int64,
 	lineage bool,
+	identity ...int, // identitySources of the files' spec
 ) ([]byte, int64, error) {
 	// On a v1/v2 table the writer's schema is chosen before any row is
 	// written: the union of the bin's file schemas by field id, so a bin of
 	// progressively wider files merges in one pass instead of restarting
 	// (and rewriting every earlier file) on each wider one. The v3 merge
 	// keeps the first file's columns plus the lineage columns.
+	//
+	// Files neither rule takes, because the table's columns were renamed,
+	// moved, dropped or (v3) added, are matched by field id (evolvedLayoutFor).
 	var target *parquet.Schema
+	var evolved *lineageLayout
+	var err error
 	if !lineage {
-		var err error
-		if target, err = binWriterSchema(ctx, filerClient, bucketName, dataPath, entries); err != nil {
-			return nil, 0, err
-		}
+		target, err = binWriterSchema(ctx, filerClient, bucketName, dataPath, entries, identity)
+	}
+	if errors.Is(err, errDifferentSchemas) {
+		evolved, err = evolvedLayoutFor(ctx, filerClient, bucketName, dataPath, entries, icebergSchema, lineage, identity)
+	}
+	if err != nil {
+		return nil, 0, err
 	}
 	for attempt := 0; ; attempt++ {
 		out, rows, err := mergeParquetFilesInto(ctx, filerClient, bucketName, dataPath, entries, positionDeletes, dvs,
-			eqDeleteGroups, icebergSchema, rowGroupRows, lineage, target)
+			eqDeleteGroups, icebergSchema, rowGroupRows, lineage, target, evolved)
 		var wider *widerSchemaError
 		if errors.As(err, &wider) && attempt < len(entries) {
 			target = wider.schema
 			continue
+		}
+		// a v3 merge learns that its files differ on the way, which spares the
+		// others a read of every file's schema
+		if errors.Is(err, errDifferentSchemas) && evolved == nil {
+			if evolved, err = evolvedLayoutFor(ctx, filerClient, bucketName, dataPath, entries, icebergSchema, lineage, identity); err != nil {
+				return nil, 0, err
+			}
+			if evolved != nil {
+				continue
+			}
+			return nil, 0, errDifferentSchemas
 		}
 		return out, rows, err
 	}
@@ -1479,6 +1540,7 @@ func binWriterSchema(
 	filerClient filer_pb.SeaweedFilerClient,
 	bucketName, dataPath string,
 	entries []iceberg.ManifestEntry,
+	identity []int,
 ) (*parquet.Schema, error) {
 	var union schemaUnion
 	var first *parquet.Schema
@@ -1501,7 +1563,14 @@ func binWriterSchema(
 			unionable = union.fold(schema, source) == nil
 		}
 		if !unionable && !allEqual {
-			return nil, fmt.Errorf("schema mismatch in %s: cannot merge files with different schemas", source)
+			return nil, fmt.Errorf("schema mismatch in %s: %w", source, errDifferentSchemas)
+		}
+	}
+	if unionable {
+		for _, e := range union.fields {
+			if !e.presentInAll && slices.Contains(identity, e.field.ID()) {
+				return nil, fmt.Errorf("schema mismatch: %w: a file lacks the column %q, whose value is in its partition", errDifferentSchemas, e.field.Name())
+			}
 		}
 	}
 	if !unionable || first == nil {
@@ -1524,6 +1593,7 @@ func mergeParquetFilesInto(
 	rowGroupRows int64,
 	lineage bool,
 	target *parquet.Schema,
+	evolved *lineageLayout,
 ) ([]byte, int64, error) {
 	if len(entries) == 0 {
 		return nil, 0, fmt.Errorf("no entries to merge")
@@ -1554,7 +1624,9 @@ func mergeParquetFilesInto(
 	// columns (row_lineage.go).
 	outputSchema := parquetSchema
 	var layout *lineageLayout
-	if lineage {
+	if evolved != nil {
+		layout, outputSchema = evolved, evolved.schema
+	} else if lineage {
 		if layout, err = newLineageLayout(parquetSchema); err != nil {
 			firstReader.Close()
 			return nil, 0, fmt.Errorf("schema of %s: %w", entries[0].DataFile().FilePath(), err)
@@ -1569,7 +1641,7 @@ func mergeParquetFilesInto(
 	// columns resolved on its own schema.
 	joins := func(reader *parquet.Reader, entry iceberg.ManifestEntry) (parquet.Conversion, []resolvedEqDeleteGroup, error) {
 		if layout != nil {
-			return nil, resolvedEqGroups, nil // a v3 merge matches files with their lineage columns set aside
+			return nil, resolvedEqGroups, nil // the layout matches files itself (prepareLineageInput)
 		}
 		source := entry.DataFile().FilePath()
 		conv, err := evolvedFileConversion(outputSchema, reader.Schema(), source)
@@ -1687,6 +1759,16 @@ func resolveEqualityDeleteGroupsForSchema(
 		if err != nil {
 			return nil, err
 		}
+		for i, idx := range indices {
+			if idx >= 0 {
+				continue
+			}
+			// the key's value is not null there, but what the reader puts in
+			field, _ := icebergSchema.FindFieldByID(g.FieldIDs[i])
+			if field.InitialDefault != nil || slices.Contains(g.identity, field.ID) {
+				return nil, fmt.Errorf("the file lacks the column %q, whose value is its initial default or in its partition", field.Name)
+			}
+		}
 		resolved = append(resolved, resolvedEqDeleteGroup{colIndices: indices, types: equalityKeyTypes(g.FieldIDs, icebergSchema), keys: g.Keys})
 	}
 	return resolved, nil
@@ -1779,6 +1861,11 @@ func visitFilteredParquetRows(
 	}
 }
 
+// mergeParquetFilesSorted is mergeParquetFiles for a plan that sorts. Files
+// that spell the table's columns differently are matched by field id
+// (evolvedLayoutFor). That is found out when the merge of them as they are
+// fails: on a file that differs, or because the first one lacks the column
+// that sorts, or has it under another name.
 func mergeParquetFilesSorted(
 	ctx context.Context,
 	filerClient filer_pb.SeaweedFilerClient,
@@ -1791,6 +1878,41 @@ func mergeParquetFilesSorted(
 	rewritePlan *compactionRewritePlan,
 	rowGroupRows int64,
 	lineage bool,
+	identity ...int, // identitySources of the files' spec
+) ([]byte, int64, error) {
+	data, rows, err := mergeParquetFilesSortedInto(ctx, filerClient, bucketName, dataPath, entries, positionDeletes, dvs,
+		eqDeleteGroups, icebergSchema, rewritePlan, rowGroupRows, lineage, nil)
+	differ := errors.Is(err, errDifferentSchemas)
+	if !differ && !errors.Is(err, errSpatialOrderUnavailable) && !errors.Is(err, errNoSortingColumn) {
+		return data, rows, err
+	}
+	evolved, evolvedErr := evolvedLayoutFor(ctx, filerClient, bucketName, dataPath, entries, icebergSchema, lineage, identity)
+	if evolvedErr != nil && differ {
+		return nil, 0, evolvedErr
+	}
+	if evolvedErr != nil || evolved == nil {
+		return nil, 0, err
+	}
+	return mergeParquetFilesSortedInto(ctx, filerClient, bucketName, dataPath, entries, positionDeletes, dvs,
+		eqDeleteGroups, icebergSchema, rewritePlan, rowGroupRows, lineage, evolved)
+}
+
+// errNoSortingColumn is a sort column the merged file would not have.
+var errNoSortingColumn = errors.New("resolve parquet sorting columns")
+
+func mergeParquetFilesSortedInto(
+	ctx context.Context,
+	filerClient filer_pb.SeaweedFilerClient,
+	bucketName, dataPath string,
+	entries []iceberg.ManifestEntry,
+	positionDeletes map[string][]int64,
+	dvs *deletionVectorSet,
+	eqDeleteGroups []equalityDeleteGroup,
+	icebergSchema *iceberg.Schema,
+	rewritePlan *compactionRewritePlan,
+	rowGroupRows int64,
+	lineage bool,
+	evolved *lineageLayout,
 ) ([]byte, int64, error) {
 	if len(entries) == 0 {
 		return nil, 0, fmt.Errorf("no entries to merge")
@@ -1823,8 +1945,10 @@ func mergeParquetFilesSorted(
 	}
 
 	outputSchema := parquetSchema
-	var layout *lineageLayout
-	if lineage {
+	layout := evolved
+	if layout != nil {
+		outputSchema = layout.schema
+	} else if lineage {
 		if layout, err = newLineageLayout(parquetSchema); err != nil {
 			firstReader.Close()
 			return nil, 0, fmt.Errorf("schema of %s: %w", entries[0].DataFile().FilePath(), err)
@@ -1855,7 +1979,7 @@ func mergeParquetFilesSorted(
 		sortingColumns, err = rewritePlan.parquetSortingColumns(outputSchema)
 		if err != nil {
 			firstReader.Close()
-			return nil, 0, fmt.Errorf("resolve parquet sorting columns: %w", err)
+			return nil, 0, fmt.Errorf("%w: %w", errNoSortingColumn, err)
 		}
 	}
 
@@ -1964,7 +2088,7 @@ func mergeParquetFilesSorted(
 		}
 		if layout == nil && !schemasEqual(parquetSchema, reader.Schema()) {
 			reader.Close()
-			return nil, 0, fmt.Errorf("schema mismatch in %s: cannot merge files with different schemas", entry.DataFile().FilePath())
+			return nil, 0, fmt.Errorf("schema mismatch in %s: %w", entry.DataFile().FilePath(), errDifferentSchemas)
 		}
 
 		rowsWritten, err := writeRows(reader, entry)

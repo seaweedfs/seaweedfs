@@ -178,7 +178,16 @@ func (fs *FilerSink) writeLinkedFile(client filer_pb.SeaweedFilerClient, key str
 	if own == nil {
 		return err
 	}
-	return errors.Join(err, fs.deleteEntry(ownKey, true, false, signatures))
+	return joinCleanup(err, fs.deleteEntry(ownKey, true, false, signatures))
+}
+
+// joinCleanup adds what a cleanup failed with to err. A write the sink gave up on
+// then counts as failed: its event has to come again for the cleanup.
+func joinCleanup(err, cleanupErr error) error {
+	if cleanupErr != nil && errors.Is(err, ErrGaveUp) {
+		return fmt.Errorf("clean up after %v: %w", err, cleanupErr)
+	}
+	return errors.Join(err, cleanupErr)
 }
 
 // freeLinkName returns a path near key, in a directory that exists or the
