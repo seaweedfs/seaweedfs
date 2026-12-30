@@ -26,6 +26,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type scriptedHTTPResponse struct {
@@ -82,6 +84,10 @@ func TestShouldReassignUpload(t *testing.T) {
 		{name: "400 bad request", err: &uploadStatusError{StatusCode: 400, err: fmt.Errorf("bad needle")}, want: false},
 		{name: "401 unauthorized", err: &uploadStatusError{StatusCode: 401, err: fmt.Errorf("wrong jwt")}, want: false},
 		{name: "assign rpc transport", err: fmt.Errorf("assign volume: transport is closing"), want: true},
+		{name: "assign on a connection another caller closed", err: fmt.Errorf("assign volume: %w", status.Error(codes.Canceled, "grpc: the client connection is closing")), want: true},
+		{name: "assign whose filer went away", err: fmt.Errorf("assign volume: %w", status.Error(codes.Unavailable, "error reading from server: EOF")), want: true},
+		{name: "assign its caller gave up", err: fmt.Errorf("assign volume: %w", status.Error(codes.Canceled, "context canceled")), want: false},
+		{name: "assign refused, path mentions unavailable", err: fmt.Errorf("assign volume /buckets/b/unavailable: %w", status.Error(codes.PermissionDenied, "not allowed: /buckets/b/unavailable")), want: false},
 		{name: "other permanent", err: fmt.Errorf("mismatching cookie"), want: false},
 		// A read-only path is the filer's verdict for any volume, unlike a read-only volume above.
 		{
@@ -1954,6 +1960,40 @@ func TestUploadWithRetryReturnsProofOfFinalAssignment(t *testing.T) {
 	}
 }
 
+// failFirstAssign fails the first call with err, as before it reached a filer.
+type failFirstAssign struct {
+	assignSequenceClient
+	err error
+}
+
+func (c *failFirstAssign) WithFilerClient(streamingMode bool, fn func(filer_pb.SeaweedFilerClient) error) error {
+	if err := c.err; err != nil {
+		c.err = nil
+		return err
+	}
+	return c.assignSequenceClient.WithFilerClient(streamingMode, fn)
+}
+
+// Callers share a connection to the filer, and one that finds the filer gone
+// closes it for all. An upload whose assign was cut short by that asks again, as
+// the caller that closed it does.
+func TestUploadWithRetryAsksAgainOnAClosedConnection(t *testing.T) {
+	httpClient := &scriptedHTTPClient{responses: map[string][]scriptedHTTPResponse{
+		"http://volume-a/1,first": {{status: http.StatusCreated, body: `{"size":3}`}},
+	}}
+	client := &failFirstAssign{
+		err: status.Error(codes.Canceled, "grpc: the client connection is closing"),
+		assignSequenceClient: assignSequenceClient{responses: []*filer_pb.AssignVolumeResponse{
+			{FileId: "1,first", Count: 1, Location: &filer_pb.Location{Url: "volume-a"}},
+		}},
+	}
+	fileID, _, err, _ := newUploader(httpClient).UploadWithRetry(client,
+		&filer_pb.AssignVolumeRequest{Count: 1, Path: "/dir/file"}, &UploadOption{}, strings.NewReader("abc"))
+	if err != nil || fileID != "1,first" {
+		t.Fatalf("file id %q, error %v, want 1,first", fileID, err)
+	}
+}
+
 // A server that takes the whole body and does not answer within the transport's
 // response header timeout is told apart from one that could not be reached.
 func TestIsUploadUnanswered(t *testing.T) {
@@ -1983,6 +2023,99 @@ func TestIsUploadUnanswered(t *testing.T) {
 	_, err := unreachable.UploadData(context.Background(), []byte("data"), &UploadOption{UploadUrl: gone.URL + "/1,deadbeef", MaxAttempts: 1})
 	if err == nil || IsUploadUnanswered(err) {
 		t.Errorf("connection that timed out: %v, want it not to count as unanswered", err)
+	}
+}
+
+// A volume server that hangs takes as long to fail the next attempt as the
+// first, so the upload goes to another volume at once. One that answers with a
+// failure is asked again.
+func TestUploadLeavesAVolumeServerThatDoesNotAnswer(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		hangs bool
+		calls int32 // the first volume server gets
+	}{
+		{"does not answer", true, 1},
+		{"answers 500", false, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			release := make(chan struct{})
+			first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				if r.Method == http.MethodPost {
+					calls.Add(1)
+					if tc.hangs {
+						<-release
+					}
+				}
+				w.WriteHeader(http.StatusInternalServerError)
+			}))
+			defer first.Close()
+			defer close(release)
+			second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.WriteHeader(http.StatusCreated)
+				_, _ = io.WriteString(w, `{"size":4}`)
+			}))
+			defer second.Close()
+
+			uploader := newUploader(&http.Client{Transport: &http.Transport{ResponseHeaderTimeout: 300 * time.Millisecond}})
+			hosts := []string{strings.TrimPrefix(first.URL, "http://"), strings.TrimPrefix(second.URL, "http://")}
+			assigns := 0
+			fileId, _, err := uploader.uploadWithRetryData(func() (string, string, security.EncodedJwt, bool, error) {
+				assigns++
+				return fmt.Sprintf("%d,deadbeef", assigns), hosts[min(assigns, len(hosts))-1], "", false, nil
+			}, &UploadOption{}, []byte("data"))
+			if err != nil || fileId != "2,deadbeef" {
+				t.Errorf("uploaded %s: %v, want 2,deadbeef", fileId, err)
+			}
+			if got := calls.Load(); got != tc.calls {
+				t.Errorf("the first volume server was asked %d times, want %d", got, tc.calls)
+			}
+		})
+	}
+}
+
+// A caller with one volume only has the server asked again: it may answer then.
+func TestUploadToOneVolumeAsksAServerThatDidNotAnswerAgain(t *testing.T) {
+	var calls atomic.Int32
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if calls.Add(1) == 1 {
+			<-release
+		}
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, `{"size":4}`)
+	}))
+	defer server.Close()
+	defer close(release)
+
+	uploader := newUploader(&http.Client{Transport: &http.Transport{ResponseHeaderTimeout: 300 * time.Millisecond}})
+	if _, err := uploader.UploadData(context.Background(), []byte("data"), &UploadOption{UploadUrl: server.URL + "/1,deadbeef"}); err != nil {
+		t.Errorf("upload: %v after %d requests", err, calls.Load())
+	}
+}
+
+// An option that went through uploadWithRetryData is as the caller made it: a
+// later upload to one URL asks a server that did not answer again.
+func TestUploadWithRetryDataLeavesTheOptionToItsCaller(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, `{"size":4}`)
+	}))
+	defer server.Close()
+
+	option := &UploadOption{}
+	if _, _, err := newUploader(http.DefaultClient).uploadWithRetryData(func() (string, string, security.EncodedJwt, bool, error) {
+		return "1,deadbeef", strings.TrimPrefix(server.URL, "http://"), "", false, nil
+	}, option, []byte("data")); err != nil {
+		t.Fatal(err)
+	}
+	if option.Reassigns {
+		t.Error("the option of the caller says that it reassigns")
 	}
 }
 

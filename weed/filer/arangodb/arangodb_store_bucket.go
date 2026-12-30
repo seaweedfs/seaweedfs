@@ -34,7 +34,7 @@ func (store *ArangodbStore) OnBucketDeletion(bucket string) {
 		return
 	}
 	store.mu.Lock()
-	delete(store.buckets, bucket)
+	delete(store.buckets, bucketToCollectionName(bucket))
 	store.mu.Unlock()
 }
 func (store *ArangodbStore) CanDropWholeBucket() bool {

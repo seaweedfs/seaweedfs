@@ -2,6 +2,7 @@ package weed_server
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"strings"
 	"testing"
@@ -69,7 +70,7 @@ func TestLastEventsOfADeadOwnerAreSentAgain(t *testing.T) {
 	_, err := next.DeleteEntry(t.Context(), &filer_pb.DeleteEntryRequest{Directory: "/buckets/b", Name: "two"})
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { return master.isUpToDate(first) }, 20*time.Second, 20*time.Millisecond)
-	require.Eventually(t, func() bool { return len(bucketContents(t, first)) == len(bucketContents(t, next)) }, 5*time.Second, 20*time.Millisecond)
+	require.Eventually(t, func() bool { return maps.Equal(bucketContents(t, first), bucketContents(t, next)) }, 5*time.Second, 20*time.Millisecond)
 	for fs, name := range map[*FilerServer]string{first: "lost", third: "lost elsewhere"} {
 		heard, err := proto.Marshal(&filer_pb.SubscribeMetadataResponse{Directory: "/buckets/b", EventNotification: &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: name}, NewParentPath: "/buckets/b"}, TsNs: time.Now().UnixNano()})
 		require.NoError(t, err)

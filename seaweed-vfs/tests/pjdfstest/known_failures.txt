@@ -1,0 +1,5 @@
+# pjdfstest files sw-fuse does not pass yet, skipped by run.sh in the full-suite
+# run. One test path per line; '#' comments.
+#
+# Currently empty: the full suite passes (236 files / 8819 assertions, 0
+# failures). Add a path here only if a genuinely-unsupported op surfaces.

@@ -13,7 +13,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 // streamMutateConcurrency bounds the number of in-flight mutations processed
@@ -70,19 +72,50 @@ func (fs *FilerServer) StreamMutateEntry(stream grpc.BidiStreamingServer[filer_p
 		return sendErr
 	}
 
+	// Requests are received apart from the loop below, which has to end the
+	// stream of a client that sends nothing when the filer stops.
+	requests := make(chan *filer_pb.StreamMutateEntryRequest)
+	receiveErr := make(chan error, 1)
+	ended := make(chan struct{})
+	defer close(ended)
+	go func() {
+		for {
+			req, err := stream.Recv()
+			if err != nil {
+				receiveErr <- err
+				return
+			}
+			select {
+			case requests <- req:
+			case <-ended:
+				return
+			}
+		}
+	}()
+	var stopping <-chan struct{}
+	if fs.subscriptionsStopped != nil {
+		stopping = fs.subscriptionsStopped.Done()
+	}
+
 	for {
 		if e := getSendErr(); e != nil {
 			wg.Wait()
 			return e
 		}
-		req, err := stream.Recv()
-		if err == io.EOF {
+		var req *filer_pb.StreamMutateEntryRequest
+		select {
+		case req = <-requests:
+		case err := <-receiveErr:
 			wg.Wait()
-			return getSendErr()
-		}
-		if err != nil {
-			wg.Wait()
+			if err == io.EOF {
+				return getSendErr()
+			}
 			return err
+		case <-stopping:
+			// Everything taken so far is answered first. The client sends
+			// what is left without an answer to another filer.
+			wg.Wait()
+			return status.Error(codes.Unavailable, "filer is shutting down")
 		}
 
 		primary, secondary, kind := classifyMutation(req)

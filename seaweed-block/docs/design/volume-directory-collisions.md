@@ -7,7 +7,7 @@ VOLUME, HEAD, objects or payloads in the existing volume.
 
 ```mermaid
 stateDiagram-v2
-  pending --> pending: ordinary storage error; retry same identity
+  pending --> pending: ordinary storage error#59; retry same identity
   pending --> replacementPending: exclusive create proves a valid foreign id8 collision
   replacementPending --> pending: persist fresh full identity, retry in fresh directory
   pending --> ready: matching VOLUME and HEAD created
