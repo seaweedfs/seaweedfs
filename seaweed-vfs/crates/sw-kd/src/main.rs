@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use clap::Parser;
-use sw_client::{HttpTransport, VolumeTransport};
+use sw_client::{Security, VolumeTransport};
 use sw_kd::{run, Args};
 
 // Use jemalloc on Linux (the only platform the daemon runs on). glibc malloc
@@ -33,8 +33,9 @@ fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let args = Args::parse();
 
+    let security = Arc::new(Security::load()?);
     log::info!("data plane: volume HTTP");
-    let transport: Arc<dyn VolumeTransport> = Arc::new(HttpTransport::new());
+    let transport: Arc<dyn VolumeTransport> = Arc::new(security.transport()?);
 
-    run(args, transport)
+    run(args, security, transport)
 }

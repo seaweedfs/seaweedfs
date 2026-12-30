@@ -20,7 +20,8 @@ use sw_client::mode;
 use sw_client::{
     compact_shadowed, in_different_buckets, new_inode, now_ns, now_unix, read_file, seek_page,
     shown_inode, unpublished_covered, upload_pieces, FilerClient, FilerConfig, LiveLock,
-    LockClient, LogPos, SealPiece, Seek, StreamingWriteBuffer, VolumeReader, Writer, LIVE_LOCK_TTL,
+    LockClient, LogPos, SealPiece, Security, Seek, StreamingWriteBuffer, VolumeReader, Writer,
+    LIVE_LOCK_TTL,
 };
 use tokio::runtime::Runtime;
 
@@ -574,18 +575,21 @@ impl SeaweedFs {
         inodes: Arc<Mutex<InodeMap>>,
         file_handles: FileHandles,
         dlm_writes: bool,
-    ) -> Self {
+        security: &Security,
+    ) -> anyhow::Result<Self> {
         let chunk_size = (config.max_mb.max(1) as usize) * 1024 * 1024;
-        let lock_client = LockClient::new(client.addr().to_string(), rt.handle().clone());
+        let lock_client = LockClient::new(client.clone(), rt.handle().clone());
         let lock_owner = format!("mount-{signature}");
-        Self {
+        let transport = Arc::new(security.transport()?);
+        Ok(Self {
             rt,
             client,
             config,
             signature,
             inodes,
-            volumes: VolumeReader::new(),
-            writer: Writer::new(),
+            volumes: VolumeReader::with_transport(transport.clone())
+                .with_read_key(security.read_key.clone()),
+            writer: Writer::with_transport(transport),
             chunk_size,
             dir_handles: HashMap::new(),
             file_handles,
@@ -595,7 +599,7 @@ impl SeaweedFs {
             inode_locks: HashMap::new(),
             dlm_writes,
             removed_dirs: HashMap::new(),
-        }
+        })
     }
 
     /// Full path for an inode (locks the shared map briefly).
