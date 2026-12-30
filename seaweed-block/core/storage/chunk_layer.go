@@ -845,6 +845,19 @@ func (l *chunkLayerImpl) chunkHasLocalLocked(idx uint64) bool {
 	return false
 }
 
+// chunkInWAL reports whether the WAL holds a block of chunk idx that is not
+// yet in the extent. Such a write is in no localBlocks, and a fill that
+// starts after it reads a version that already counts it. A block's entry
+// leaves the dirty map only after OnExtentWrite has seen the block.
+func (l *chunkLayerImpl) chunkInWAL(idx uint64) bool {
+	for i := uint64(0); i < l.chunkBlocks; i++ {
+		if _, _, _, _, ok := l.s.dm.get(idx*l.chunkBlocks + i); ok {
+			return true
+		}
+	}
+	return false
+}
+
 // ---- sink callbacks ----
 
 // OnMapEntryChange is O(1): it only marks memory, under the leaf unkMu.
@@ -1281,7 +1294,7 @@ func (l *chunkLayerImpl) installFill(idx, gen, version uint64, ref chunkRef, dat
 	if !current() {
 		return false, nil
 	}
-	if !l.chunkHasLocalLocked(idx) && l.chunkVersion(idx) == version {
+	if !l.chunkHasLocalLocked(idx) && !l.chunkInWAL(idx) && l.chunkVersion(idx) == version {
 		l.filledClean[idx] = filledMark{version: version, ref: ref}
 	}
 	if sh := l.shadow; sh != nil {
@@ -1289,8 +1302,9 @@ func (l *chunkLayerImpl) installFill(idx, gen, version uint64, ref chunkRef, dat
 	}
 	delete(l.absent, idx)
 	// Absent to present: the predicate's exclusion ends. Without a fresh
-	// clean mark (a version moved during the fetch, e.g. by a recovery) the
-	// chunk may now be a candidate, so the next candidate step judges it.
+	// clean mark (a local or logged write, or a version moved during the
+	// fetch, e.g. by a recovery) the chunk may now be a candidate, so the
+	// next candidate step judges it.
 	l.touch(idx)
 	for i := uint64(0); i < l.chunkBlocks; i++ {
 		delete(l.localBlocks, first+i)
