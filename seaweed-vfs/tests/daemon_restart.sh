@@ -175,6 +175,25 @@ for transport in "" "--io-uring"; do
     does ok seek "${t}stop-h" 50
     does ok write "${t}stop-h" 10
     does ok fsync "${t}stop-h"
+    # What another name wrote before the cut goes, also if it is saved later, and
+    # also if the name that is cut has nothing to save.
+    for f in "stop-i stop-j" "stop-k stop-l"; do
+        read -r a b <<<"$f"
+        does ok open "${t}$a"
+        does ok write "${t}$a" 100
+        does ok fsync "${t}$a"
+        if [ "$a" = stop-k ]; then
+            does ok close "${t}$a"
+            does ok open "${t}$a"
+        fi
+        ln "$M/${t}$a" "$M/${t}$b"
+        does ok open "${t}$b"
+        does ok seek "${t}$b" 50
+        does ok write "${t}$b" 10
+        does ok truncate "${t}$a" 10
+        does ok truncate "${t}$a" 100
+        does ok fsync "${t}$b"
+    done
     kill "$swkd"
     wait "$swkd"
     check "sw-kd saved all" $? 0
@@ -188,10 +207,14 @@ for transport in "" "--io-uring"; do
         <(head -c 10 /dev/zero | tr '\0' f; head -c 99990 /dev/zero) 2>&1)" ""
     check "${t}stop-g has what was written after the cut" "$(cmp "$M/${t}stop-g" \
         <(printf 'gggggggggg%040dhhhhhhhhhh%040d' 0 0 | tr 0 '\0') 2>&1)" ""
+    for f in i k; do
+        check "${t}stop-$f has zeros after the cut" "$(cmp "$M/${t}stop-$f" \
+            <(head -c 10 /dev/zero | tr '\0' $f; head -c 90 /dev/zero) 2>&1)" ""
+    done
     does ok write "${t}stop-a" 100000
     does ok fsync "${t}stop-a"
     content "${t}stop-a" 200000
-    for f in a b c d e f g h; do
+    for f in a b c d e f g h i j k l; do
         does ok fsync "${t}stop-$f"
         does ok close "${t}stop-$f"
     done

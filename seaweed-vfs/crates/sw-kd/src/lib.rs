@@ -1059,6 +1059,14 @@ async fn handle_remove(
     }
 }
 
+/// Truncate what is written but not saved under any name of the file.
+fn truncate_bufs(st: &State, ino: u64, new_size: u64, stored: &[FileChunk]) {
+    let mut bufs = st.bufs.lock().unwrap();
+    for b in bufs.values_mut().filter(|b| b.ino == ino) {
+        b.truncate(new_size, stored);
+    }
+}
+
 async fn handle_setattr(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply, Vec<u8>) {
     invalidate_read_entry(st, path);
     let (dir, name) = split_path(path);
@@ -1111,11 +1119,23 @@ async fn handle_setattr(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsRep
             }
         }
     }
+    let mut stored = Vec::new();
     if req.valid & SET_SIZE != 0 {
         // Wait for background seals to land first, so a chunk uploaded past the new
         // size can't reappear in `uploaded` after we trim the buffer below.
-        wait_seal(st, path, |b| b.inflight_bytes == 0 && b.sealing.is_empty()).await;
-        let stored = entry.chunks.clone();
+        // The other names of the file can have buffers too.
+        let cur_ino = ino_for_entry(path, &entry);
+        let names: Vec<String> = {
+            let bufs = st.bufs.lock().unwrap();
+            bufs.iter()
+                .filter(|(_, b)| b.ino == cur_ino)
+                .map(|(name, _)| name.clone())
+                .collect()
+        };
+        for name in &names {
+            wait_seal(st, name, |b| b.inflight_bytes == 0 && b.sealing.is_empty()).await;
+        }
+        stored = entry.chunks.clone();
         truncate_entry(&mut entry, req.size);
         // Keep an open write buffer consistent with an explicit truncate: trim
         // staged bytes AND already-sealed/base chunks, so a later grow/sparse
@@ -1126,16 +1146,15 @@ async fn handle_setattr(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsRep
         // leave the real object's size unpublished. A mismatched buffer is left
         // untouched (it goes -ESTALE on its own flush) and we take the normal
         // update_entry path below.
-        let cur_ino = ino_for_entry(path, &entry);
         let mut open_write = false;
         if let Some(b) = st.bufs.lock().unwrap().get_mut(path) {
             if b.ino == cur_ino {
-                b.truncate(req.size, &stored);
                 b.dirty = true;
                 open_write = true;
             }
         }
         if open_write {
+            truncate_bufs(st, cur_ino, req.size, &stored);
             // Do not publish a size update while a streaming write is open. The
             // fetched entry omits chunks sealed in this session but not yet
             // flushed; sending it to the filer can make cleanup delete those
@@ -1164,6 +1183,9 @@ async fn handle_setattr(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsRep
         .await
     {
         Ok(_) => {
+            if req.valid & SET_SIZE != 0 {
+                truncate_bufs(st, ino_for_entry(path, &entry), req.size, &stored);
+            }
             let mut reply = SwvfsReply::ok(req.tag);
             reply.attr = unflushed_attr(st, path, &entry);
             (reply, Vec::new())
@@ -2132,8 +2154,10 @@ fn paths_conflict(a: &[String], b: &[String]) -> bool {
 
 /// The paths a mutation touches, used for conflict detection. Rename and link act
 /// on two paths (both must be free of conflicts); READDIR uses the shared
-/// sentinel; everything else touches its single target path.
-fn touched_paths(op: u32, path1: &str, path2: &str) -> Vec<String> {
+/// sentinel; everything else touches its single target path. What changes a
+/// file's data or size also touches its inode (`ino`, if the kernel sent it), as
+/// a truncate reaches the write buffers of all its names.
+fn touched_paths(op: u32, ino: u64, path1: &str, path2: &str) -> Vec<String> {
     match op {
         OP_READDIR => vec![READDIR_KEY.to_string()],
         OP_RENAME | OP_LINK => {
@@ -2142,6 +2166,9 @@ fn touched_paths(op: u32, path1: &str, path2: &str) -> Vec<String> {
                 v.push(path2.to_string());
             }
             v
+        }
+        OP_WRITE | OP_FLUSH | OP_RELEASE | OP_SETATTR if ino > 1 => {
+            vec![path1.to_string(), format!("\0ino{ino}")]
         }
         _ => vec![path1.to_string()],
     }
@@ -2595,7 +2622,7 @@ fn run_legacy(rt: &tokio::runtime::Runtime, mut dev: std::fs::File, st: State) -
             // Mutations + READDIR: hand to the scheduler, which orders conflicting
             // ones and runs the rest concurrently. If the scheduler is gone the
             // daemon is tearing down, so dropping the request is fine.
-            let touched = touched_paths(req.op, &path1, &path2);
+            let touched = touched_paths(req.op, req.expected_ino, &path1, &path2);
             let _ = mut_tx.send((touched, (req, path1, path2, data)));
         }
     }
@@ -2652,9 +2679,9 @@ fn push_sqe(ring: &mut Ring, sqe: &io_uring::squeue::Entry128) {
 /// scheduler can compute conflicts before a handler runs. SAFETY: as for
 /// `serve_slot`, the caller owns [addr, addr+req_len) until the slot's COMMIT.
 #[cfg(target_os = "linux")]
-unsafe fn read_req_paths(addr: usize, req_len: usize) -> (u32, String, String) {
+unsafe fn read_req_paths(addr: usize, req_len: usize) -> (u32, u64, String, String) {
     if req_len < HDR_LEN {
-        return (0, String::new(), String::new());
+        return (0, 0, String::new(), String::new());
     }
     let inbuf = std::slice::from_raw_parts(addr as *const u8, req_len);
     let req: SwvfsReq = std::ptr::read_unaligned(inbuf.as_ptr() as *const SwvfsReq);
@@ -2663,11 +2690,11 @@ unsafe fn read_req_paths(addr: usize, req_len: usize) -> (u32, String, String) {
     // out-of-bounds-slice) on a 32-bit usize.
     let end = HDR_LEN.checked_add(p1).and_then(|s| s.checked_add(p2));
     if end.is_none_or(|need| req_len < need) {
-        return (req.op, String::new(), String::new());
+        return (req.op, req.expected_ino, String::new(), String::new());
     }
     let path1 = String::from_utf8_lossy(&inbuf[HDR_LEN..HDR_LEN + p1]).into_owned();
     let path2 = String::from_utf8_lossy(&inbuf[HDR_LEN + p1..HDR_LEN + p1 + p2]).into_owned();
-    (req.op, path1, path2)
+    (req.op, req.expected_ino, path1, path2)
 }
 
 /// Decode the request in slot buffer [addr, addr+req_len), dispatch it, and write
@@ -2784,8 +2811,8 @@ async fn run_ring(rt: tokio::runtime::Handle, dev_fd: std::os::fd::RawFd, st: St
                         // SAFETY: we own the slot at `addr` until its COMMIT, which
                         // only happens after the handler we'll spawn replies.
                         Some((slot, addr, req_len)) => {
-                            let (op, p1, p2) = unsafe { read_req_paths(addr, req_len) };
-                            sched.submit(touched_paths(op, &p1, &p2), (slot, addr, req_len));
+                            let (op, ino, p1, p2) = unsafe { read_req_paths(addr, req_len) };
+                            sched.submit(touched_paths(op, ino, &p1, &p2), (slot, addr, req_len));
                         }
                         None => shutting_down = true,
                     },
@@ -3141,7 +3168,7 @@ mod sched_tests {
 
     #[test]
     fn readdir_sentinel_isolated() {
-        let rd = touched_paths(OP_READDIR, "/x", "");
+        let rd = touched_paths(OP_READDIR, 0, "/x", "");
         assert!(!paths_conflict(&rd, &p("/x"))); // readdir does not order against a path
         assert!(!paths_conflict(&rd, &p("/"))); // ...not even root
         assert!(paths_conflict(&rd, &rd)); // but two readdirs serialize
@@ -3149,11 +3176,20 @@ mod sched_tests {
 
     #[test]
     fn touched_for_rename_is_both_paths() {
-        let t = touched_paths(OP_RENAME, "/a", "/b");
+        let t = touched_paths(OP_RENAME, 0, "/a", "/b");
         assert_eq!(t, vec!["/a".to_string(), "/b".to_string()]);
         assert!(paths_conflict(&t, &p("/a/x"))); // an op under the source serializes
         assert!(paths_conflict(&t, &p("/b/y"))); // ...and under the destination
         assert!(!paths_conflict(&t, &p("/c"))); // unrelated subtree runs concurrently
+    }
+
+    #[test]
+    fn names_of_one_inode_serialize() {
+        let a = touched_paths(OP_SETATTR, 12, "/a", "");
+        assert!(paths_conflict(&a, &touched_paths(OP_FLUSH, 12, "/b", "")));
+        assert!(!paths_conflict(&a, &touched_paths(OP_FLUSH, 1, "/b", "")));
+        assert!(!paths_conflict(&a, &touched_paths(OP_FLUSH, 0, "/b", "")));
+        assert!(!paths_conflict(&a, &touched_paths(OP_WRITE, 123, "/b", "")));
     }
 
     #[test]
