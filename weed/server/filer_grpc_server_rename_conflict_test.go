@@ -30,6 +30,12 @@ type txnRenameStore struct {
 	refuse  func(commit int) error // commit counts from 1; nil lets every commit through
 	commits int
 	begun   atomic.Int32 // transactions begun
+	// refuseInsert can turn an insert down, as YDB does for a statement of a
+	// transaction that another writer has overtaken
+	refuseInsert func(p util.FullPath) error
+	// and these a lookup and a listing
+	refuseFind func(ctx context.Context, p util.FullPath) error
+	refuseList func(ctx context.Context, dir util.FullPath) error
 }
 
 type txnRenameWrites map[util.FullPath]*filer.Entry // nil: deleted
@@ -95,6 +101,11 @@ func (s *txnRenameStore) commitCount() int {
 }
 
 func (s *txnRenameStore) InsertEntry(ctx context.Context, entry *filer.Entry) error {
+	if s.refuseInsert != nil {
+		if err := s.refuseInsert(entry.FullPath); err != nil {
+			return err
+		}
+	}
 	if writes := txnWrites(ctx); writes != nil {
 		writes[entry.FullPath] = entry.ShallowClone()
 		return nil
@@ -115,6 +126,11 @@ func (s *txnRenameStore) DeleteEntry(ctx context.Context, p util.FullPath) error
 }
 
 func (s *txnRenameStore) FindEntry(ctx context.Context, p util.FullPath) (*filer.Entry, error) {
+	if s.refuseFind != nil {
+		if err := s.refuseFind(ctx, p); err != nil {
+			return nil, err
+		}
+	}
 	if entry, found := txnWrites(ctx)[p]; found {
 		if entry == nil {
 			return nil, filer_pb.ErrNotFound
@@ -131,6 +147,11 @@ func (s *txnRenameStore) ListDirectoryEntries(ctx context.Context, dirPath util.
 // ListDirectoryPrefixedEntries lists what the transaction sees: the store as
 // committed, with the transaction's own writes over it.
 func (s *txnRenameStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, prefix string, eachEntryFunc filer.ListEachEntryFunc) (string, error) {
+	if s.refuseList != nil {
+		if err := s.refuseList(ctx, dirPath); err != nil {
+			return "", err
+		}
+	}
 	visible := map[util.FullPath]*filer.Entry{}
 	s.mu.Lock()
 	for p, entry := range s.entries {
@@ -346,6 +367,124 @@ func TestRenameOfDirectoryRunsAgainAfterConcurrentWrite(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The same conflict reported by a statement inside the transaction, not by its
+// commit: the rename runs again as well, wherever the statement is.
+func TestRenameRunsAgainAfterAStatementRefusedForAConflict(t *testing.T) {
+	// refuseOnce turns down the first call, at p and in a transaction, for which
+	// when holds
+	refuseOnce := func(refused *bool, p util.FullPath, when func(ctx context.Context) bool) func(context.Context, util.FullPath) error {
+		return func(ctx context.Context, at util.FullPath) error {
+			if *refused || at != p || txnWrites(ctx) == nil || when != nil && !when(ctx) {
+				return nil
+			}
+			*refused = true
+			return writeConflict(1)
+		}
+	}
+	// the old directory is listed once to move what is in it, and again to
+	// delete it
+	moved := func(ctx context.Context) bool {
+		entry, found := txnWrites(ctx)["/ckpt/tmp/w0"]
+		return found && entry == nil
+	}
+	for _, tc := range []struct {
+		name       string
+		keepTarget bool // the rename must not replace a target
+		refuse     func(store *txnRenameStore, refused *bool)
+	}{
+		{name: "insert", refuse: func(store *txnRenameStore, refused *bool) {
+			insert := refuseOnce(refused, "/ckpt/step-1/w0", nil)
+			store.refuseInsert = func(p util.FullPath) error {
+				// refuseInsert is only asked inside the rename's transaction
+				return insert(context.WithValue(context.Background(), txnRenameKey{}, txnRenameWrites{}), p)
+			}
+		}},
+		{name: "lookup of the source", refuse: func(store *txnRenameStore, refused *bool) {
+			store.refuseFind = refuseOnce(refused, "/ckpt/tmp", nil)
+		}},
+		{name: "lookup of the target", keepTarget: true, refuse: func(store *txnRenameStore, refused *bool) {
+			store.refuseFind = refuseOnce(refused, "/ckpt/step-1", nil)
+		}},
+		{name: "listing of the old directory", refuse: func(store *txnRenameStore, refused *bool) {
+			store.refuseList = refuseOnce(refused, "/ckpt/tmp", moved)
+		}},
+	} {
+		for _, streamed := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, stream %v", tc.name, streamed), func(t *testing.T) {
+				store := newTxnRenameStore()
+				store.entries["/ckpt/tmp"] = newDirectoryEntry("/ckpt/tmp", 101)
+				store.entries["/ckpt/tmp/w0"] = fileEntryWithChunk("/ckpt/tmp/w0", 102, "1,0a01")
+				refused := false
+				tc.refuse(store, &refused)
+				queue := &captureQueue{}
+				swapNotificationQueue(t, queue)
+				server := &FilerServer{filer: newRenameTestFiler(t, store), entryLockTable: util.NewLockTable[util.FullPath]()}
+				stream := &commitStampedStream{store: store}
+
+				var err error
+				if streamed {
+					err = server.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
+						OldDirectory: "/ckpt", OldName: "tmp", NewDirectory: "/ckpt", NewName: "step-1", FailIfTargetExists: tc.keepTarget,
+					}, stream)
+				} else {
+					_, err = server.AtomicRenameEntry(context.Background(), &filer_pb.AtomicRenameEntryRequest{
+						OldDirectory: "/ckpt", OldName: "tmp", NewDirectory: "/ckpt", NewName: "step-1", FailIfTargetExists: tc.keepTarget,
+					})
+				}
+				if err != nil {
+					t.Fatalf("rename: %v, want it to run again after the conflict", err)
+				}
+				if !refused || store.begun.Load() != 2 {
+					t.Fatalf("refused %v, transactions = %d, want 2", refused, store.begun.Load())
+				}
+				store.refuseFind, store.refuseList = nil, nil
+				checkRenamedFile(t, store, "/ckpt/tmp/w0", "/ckpt/step-1/w0", "1,0a01")
+				if events := queue.snapshot(); len(events) != 2 {
+					t.Fatalf("metadata events = %d, want one for each of the 2 entries moved", len(events))
+				}
+				if streamed && len(stream.sent) != 4 {
+					t.Fatalf("client got %d responses, want the committed run's 4", len(stream.sent))
+				}
+			})
+		}
+	}
+}
+
+// The store of a hard link reads the new name before it writes it, the third
+// lookup of that name in a rename.
+func TestRenameOfHardLinkRunsAgainAfterALookupRefusedForAConflict(t *testing.T) {
+	store := newTxnRenameStore()
+	file := fileEntryWithChunk("/ckpt/w0", 102, "1,0a01")
+	file.HardLinkId, file.HardLinkCounter = filer.HardLinkId("hl-conflict-01"), 1
+	blob, err := file.EncodeAttributesAndChunks()
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.kv = map[string][]byte{string(file.HardLinkId): blob}
+	store.entries["/ckpt/w0"] = file
+	lookups := 0
+	store.refuseFind = func(_ context.Context, p util.FullPath) error {
+		if p != "/ckpt/w1" {
+			return nil
+		}
+		if lookups++; lookups == 3 {
+			return writeConflict(1)
+		}
+		return nil
+	}
+	swapNotificationQueue(t, &captureQueue{})
+	server := &FilerServer{filer: newRenameTestFiler(t, store), entryLockTable: util.NewLockTable[util.FullPath]()}
+
+	if _, err := server.AtomicRenameEntry(context.Background(), &filer_pb.AtomicRenameEntryRequest{
+		OldDirectory: "/ckpt", OldName: "w0", NewDirectory: "/ckpt", NewName: "w1",
+	}); err != nil {
+		t.Fatalf("rename: %v, want it to run again after the conflict", err)
+	}
+	if got := store.begun.Load(); got != 2 {
+		t.Fatalf("transactions = %d, want 2", got)
 	}
 }
 

@@ -1199,7 +1199,7 @@ func (e *EmbeddedIamApi) GetPolicyVersion(ctx context.Context, values url.Values
 	}
 
 	isDefaultVersion := true
-	document := string(policyDocumentJSON)
+	document := iamlib.PolicyDocumentText(policyDocumentJSON)
 	resp.GetPolicyVersionResult.PolicyVersion = iam.PolicyVersion{
 		VersionId:        &versionID,
 		IsDefaultVersion: &isDefaultVersion,
@@ -1550,7 +1550,7 @@ func (e *EmbeddedIamApi) GetUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values 
 				if err != nil {
 					return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
 				}
-				resp.GetUserPolicyResult.PolicyDocument = string(policyDocumentJSON)
+				resp.GetUserPolicyResult.PolicyDocument = iamlib.PolicyDocumentText(policyDocumentJSON)
 				return resp, nil
 			}
 			// The user has stored inline policies, but none by this name
@@ -1621,7 +1621,7 @@ func (e *EmbeddedIamApi) GetUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values 
 		if err != nil {
 			return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
 		}
-		resp.GetUserPolicyResult.PolicyDocument = string(policyDocumentJSON)
+		resp.GetUserPolicyResult.PolicyDocument = iamlib.PolicyDocumentText(policyDocumentJSON)
 		return resp, nil
 	}
 	return resp, &iamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf(iamUserDoesNotExist, userName)}
@@ -2472,7 +2472,7 @@ func (e *EmbeddedIamApi) CreateGroup(s3cfg *iam_pb.S3ApiConfiguration, values ur
 		}
 	}
 	s3cfg.Groups = append(s3cfg.Groups, &iam_pb.Group{Name: groupName})
-	resp.CreateGroupResult.Group.GroupName = &groupName
+	resp.CreateGroupResult.Group = iamlib.NewGroup(groupName)
 	return resp, nil
 }
 
@@ -2550,7 +2550,7 @@ func (e *EmbeddedIamApi) GetGroup(s3cfg *iam_pb.S3ApiConfiguration, values url.V
 	}
 	for _, g := range s3cfg.Groups {
 		if g.Name == groupName {
-			resp.GetGroupResult.Group.GroupName = &g.Name
+			resp.GetGroupResult.Group = iamlib.NewGroup(g.Name)
 			for _, member := range g.Members {
 				user := iamlib.NewUser(member)
 				resp.GetGroupResult.Users = append(resp.GetGroupResult.Users, &user)
@@ -2564,8 +2564,8 @@ func (e *EmbeddedIamApi) GetGroup(s3cfg *iam_pb.S3ApiConfiguration, values url.V
 func (e *EmbeddedIamApi) ListGroups(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) *iamListGroupsResponse {
 	resp := &iamListGroupsResponse{}
 	for _, g := range s3cfg.Groups {
-		name := g.Name
-		resp.ListGroupsResult.Groups = append(resp.ListGroupsResult.Groups, &iam.Group{GroupName: &name})
+		group := iamlib.NewGroup(g.Name)
+		resp.ListGroupsResult.Groups = append(resp.ListGroupsResult.Groups, &group)
 	}
 	return resp
 }
@@ -2735,8 +2735,8 @@ func (e *EmbeddedIamApi) ListGroupsForUser(s3cfg *iam_pb.S3ApiConfiguration, val
 	for _, g := range s3cfg.Groups {
 		for _, m := range g.Members {
 			if m == userName {
-				name := g.Name
-				resp.ListGroupsForUserResult.Groups = append(resp.ListGroupsForUserResult.Groups, &iam.Group{GroupName: &name})
+				group := iamlib.NewGroup(g.Name)
+				resp.ListGroupsForUserResult.Groups = append(resp.ListGroupsForUserResult.Groups, &group)
 				break
 			}
 		}
@@ -2818,7 +2818,7 @@ func (e *EmbeddedIamApi) GetGroupPolicy(s3cfg *iam_pb.S3ApiConfiguration, values
 	}
 	resp.GetGroupPolicyResult.GroupName = groupName
 	resp.GetGroupPolicyResult.PolicyName = policyName
-	resp.GetGroupPolicyResult.PolicyDocument = string(docJSON)
+	resp.GetGroupPolicyResult.PolicyDocument = iamlib.PolicyDocumentText(docJSON)
 	return resp, nil
 }
 

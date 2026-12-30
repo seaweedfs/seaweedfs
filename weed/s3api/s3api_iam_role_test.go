@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"context"
+	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -410,4 +411,18 @@ func TestRoleChangesAreWatchedInTheRoleStoresDirectory(t *testing.T) {
 	require.NoError(t, err)
 	mgr.SetRoleStore(store)
 	assert.Equal(t, "/custom/roles", s3a.roleStoreDir())
+}
+
+// Clients decode the trust policy as a query string, which reads a "+" as a
+// space.
+func TestTrustPolicyKeepsAPlus(t *testing.T) {
+	api, _ := newRoleTestAPI(t)
+	resp, iamErr := roleAction(t, api, map[string]string{"Action": actionCreateRole, "RoleName": "app",
+		"AssumeRolePolicyDocument": strings.Replace(spiffeTrustPolicy, "sa/app", "sa/a+b", 1)})
+	require.Nil(t, iamErr)
+	decoded, err := url.QueryUnescape(resp.(*iamlib.CreateRoleResponse).CreateRoleResult.Role.AssumeRolePolicyDocument)
+	require.NoError(t, err)
+	var doc map[string]any
+	require.NoError(t, json.Unmarshal([]byte(decoded), &doc))
+	assert.Contains(t, fmt.Sprint(doc), "sa/a+b")
 }

@@ -352,6 +352,28 @@ func TestJSONSchemaDecoder_InferRecordType(t *testing.T) {
 	}
 }
 
+// The gateway registers a type once, so a schema has to give the same one each time.
+func TestJSONSchemaDecoder_InferRecordTypeIsStable(t *testing.T) {
+	decoder, err := NewJSONSchemaDecoder(`{"type": "object", "properties": {"d": {}, "b": {}, "a": {}, "c": {}}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 50 {
+		recordType, err := decoder.InferRecordType()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(recordType.Fields) != 4 {
+			t.Fatalf("got %d fields, want 4", len(recordType.Fields))
+		}
+		for i, field := range recordType.Fields {
+			if want := string(rune('a' + i)); field.Name != want || field.FieldIndex != int32(i) {
+				t.Fatalf("field %d is %s with index %d, want %s", i, field.Name, field.FieldIndex, want)
+			}
+		}
+	}
+}
+
 func TestJSONSchemaDecoder_EncodeFromRecordValue(t *testing.T) {
 	schema := `{
 		"$schema": "http://json-schema.org/draft-07/schema#",

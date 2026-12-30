@@ -79,6 +79,11 @@ type FilerSink struct {
 	// answering volume: only that needle serving again resets it, so a live
 	// volume's other needles neither shorten nor restart the wait.
 	missingNeedles sync.Map // source file id -> time.Time first answered not-found
+	// confirmedMissingNeedles records when each file id first came back
+	// confirmed missing (source.ErrChunkNotFound). It is kept apart from
+	// missingNeedles so the short confirmed grace starts at the first confirmed
+	// answer instead of inheriting the age of an earlier ambiguous 404.
+	confirmedMissingNeedles sync.Map // source file id -> time.Time first confirmed missing
 	// targetCipher is the target filer's -encryptVolumeData, nil until it answered
 	targetCipher atomic.Pointer[bool]
 	linkLocks    *util.LockTable[string] // by source link id
@@ -935,11 +940,13 @@ func (fs *FilerSink) onReplicateChunkError(key string, entry *filer_pb.Entry, er
 		glog.Warningf("skip stale entry %s, source superseded during replicate: %v", key, err)
 		return nil
 	}
-	// A volume server's own 404 names this needle, so a direct-read 404 needs no
-	// liveness probe; a filer-proxied 404 also covers "no volume locations" and
-	// could be an outage, so it still must pass the probe.
-	direct404 := errors.Is(err, util_http.ErrNotFound) && fs.filerSource != nil && !fs.filerSource.ProxyByFiler()
-	if errors.Is(err, errSourceChunkMissing) && (direct404 || fs.sourceStillServesChunks()) {
+	// A confirmed missing-chunk answer — every direct replica answered 404, or a
+	// filer-proxied 404 without X-Volume-Not-Local, which names only the needle —
+	// needs no liveness probe. An ambiguous proxied 404 (marked not-local) or a
+	// missing volume could be an outage, so it still must pass the probe.
+	confirmed404 := errors.Is(err, source.ErrChunkNotFound) ||
+		(errors.Is(err, util_http.ErrNotFound) && fs.filerSource != nil && !fs.filerSource.ProxyByFiler())
+	if errors.Is(err, errSourceChunkMissing) && (confirmed404 || fs.sourceStillServesChunks()) {
 		glog.Errorf("skip %s: the source cluster cannot produce its data, so it stays unreplicated: %v", key, err)
 		return nil
 	}

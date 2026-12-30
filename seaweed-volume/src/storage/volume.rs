@@ -4072,14 +4072,14 @@ impl Volume {
                 hook(self);
             }
         }
-        #[cfg(test)]
-        if io.fail_fsync_for_test {
-            return Err(io::Error::other("injected fsync failure"));
-        }
-        match io.dat_file.as_ref() {
+        let synced = match io.dat_file.as_ref() {
+            #[cfg(test)]
+            Some(_) if io.fail_fsync_for_test => Err(media_error_for_test()),
             Some(dat_file) => dat_file.sync_all(),
             None => Err(io::Error::other("dat file not open")),
-        }
+        };
+        self.io_errors.check_sync_error(synced.as_ref().err());
+        synced
     }
 
     /// Flush the .idx, the second half of a durable write. load() rebuilds the
@@ -7795,8 +7795,10 @@ impl Volume {
     // ---- Sync / Close ----
 
     /// Syncs the index and the data; a failure of one does not keep the other
-    /// from being synced.
+    /// from being synced. It waits for a write or a commit in progress, so the
+    /// caller must not hold the store guard.
     pub fn sync_to_disk(&self) -> io::Result<()> {
+        let _sync_guard = self.data_file_sync_lock.lock().unwrap();
         let io = self.io.read().unwrap();
         let mut result =
             if io.nm.is_none() || (io.dat_file.is_none() && io.remote_dat_file.is_none()) {
@@ -7809,10 +7811,11 @@ impl Volume {
         {
             result = result.and(Err(e));
         }
-        if let Some(ref dat_file) = io.dat_file
-            && let Err(e) = dat_file.sync_all()
-        {
-            result = result.and(Err(e));
+        if let Some(ref dat_file) = io.dat_file {
+            match dat_file.sync_all() {
+                Ok(()) => self.io_errors.check_sync_error(None),
+                Err(e) => result = result.and(Err(e)),
+            }
         }
         result
     }
@@ -10960,6 +10963,77 @@ mod tests {
         let mut later = vec![(batch_needle(3, 0xcc, b"refused"), true)];
         let results = v.write_needles_grouped(&mut later);
         assert!(matches!(results[0], Err(VolumeError::Unavailable(_))));
+    }
+
+    /// The appends before the syncs succeed, and so do reads. Neither may hide
+    /// the failed syncs of durable writes and deletes, or the volume is never
+    /// quarantined.
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn test_failed_syncs_add_up() {
+        let tmp = TempDir::new().unwrap();
+        let v = make_test_volume(tmp.path().to_str().unwrap());
+        for id in 1..=2 {
+            v.write_needle(&mut batch_needle(id, 0xaa, b"stored"), true, true)
+                .unwrap();
+        }
+        let read = || {
+            v.read_needle(&mut batch_needle(2, 0xaa, b"")).unwrap();
+        };
+
+        v.fail_next_fsync_for_test(true);
+        let ops: [&dyn Fn() -> bool; 3] = [
+            &|| {
+                let mut run = vec![(batch_needle(11, 0xaa, b"batch"), true)];
+                v.write_needles_grouped(&mut run)[0].is_err()
+            },
+            &|| {
+                v.write_needle(&mut batch_needle(12, 0xaa, b"single"), true, true)
+                    .is_err()
+            },
+            &|| {
+                v.delete_needle(&mut batch_needle(1, 0xaa, b""), true)
+                    .is_err()
+            },
+        ];
+        for (i, op) in ops.iter().enumerate() {
+            assert!(!v.should_quarantine());
+            assert!(op(), "sync {i} did not fail");
+            read();
+            assert_eq!(v.get_io_error_state().1, i as i32 + 1);
+        }
+        assert!(v.should_quarantine());
+
+        v.fail_next_fsync_for_test(false);
+        v.write_needle(&mut batch_needle(13, 0xaa, b"durable"), true, true)
+            .unwrap();
+        assert_eq!(v.get_io_error_state(), (None, 0, false));
+
+        v.io_errors.check_sync_error(Some(&media_error_for_test()));
+        read();
+        v.sync_to_disk().unwrap();
+        assert_eq!(v.get_io_error_state(), (None, 0, false));
+    }
+
+    /// A sync that succeeds before a durable write's fails must not end the
+    /// count after it.
+    #[test]
+    fn test_sync_to_disk_holds_the_sync_lock() {
+        let tmp = TempDir::new().unwrap();
+        let v = make_test_volume(tmp.path().to_str().unwrap());
+        std::thread::scope(|s| {
+            let io = v.io_write_for_test();
+            let sync = s.spawn(|| v.sync_to_disk());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut held = false;
+            while !held && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                held = v.data_file_sync_lock.try_lock().is_err();
+            }
+            drop(io);
+            sync.join().unwrap().unwrap();
+            assert!(held);
+        });
     }
 
     /// An .idx writer that tears its `tear_at`-th row: half of the row
