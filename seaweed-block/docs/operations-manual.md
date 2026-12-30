@@ -2098,7 +2098,7 @@ boot, and `list` gives the `reason`:
 | `ended_unasked` | somebody stopped its unit by hand: `start` again |
 | `no_copy_here` | the disk has no copy. Do not restore before you know why |
 | `no_wish`, `wish_unknown` | a copy without a wish, or a wish that cannot be read: left alone; nothing is written over it |
-| `port_taken` | another program has a port of the volume; the volume does not change its address |
+| `port_taken` | another program has a port of the volume, or this server does not have its address now (`detail` says which); the volume does not change its address |
 | `disk_not_here`, `disk_not_known`, `serial_differs` | the disk is not mounted, is another one, or cannot be read. Mount the right one; the volumes on it then come back. If `list` says that the taking of the disk did not come to its end, reboot the server: the disk is not used, and no other one is taken, before that |
 
 - **A new volume needs room for all of its size.** It is taken only if the sizes of all volumes that have a wish on the disk,

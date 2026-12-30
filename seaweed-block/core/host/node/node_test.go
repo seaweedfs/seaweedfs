@@ -104,6 +104,7 @@ func TestJudge(t *testing.T) {
 		{"the restore's record moved, seen by the opening", exit(78, "opening_refused", layout.ErrNotAtRestore.Error()+" (the restore's version check): the record is live at generation 9", 7, thisBoot), false, false, "not_at_restore"},
 		{"the restore's disk has a used copy", exit(78, "opening_refused", "this copy x carries a landed claim (its store is marked) and never claims again; start the restore with a fresh --durable-root", 7, thisBoot), false, false, "old_copy_here"},
 		{"another opening is refused", exit(78, "opening_refused", "the record names another copy", 7, thisBoot), false, false, "opening_refused"},
+		{"the address is not there yet", exit(1, "nvme_start_failed", "listen tcp 10.0.0.1:21000: bind: cannot assign requested address", 7, thisBoot), false, true, "nvme_start_failed"},
 		{"the port", exit(1, "nvme_start_failed", "listen: bind: address already in use", 7, thisBoot), false, false, "port_taken"},
 	} {
 		if v := judge(c.r, 7, thisBoot, c.guard); v.retry != c.retry || v.reason != c.reason {

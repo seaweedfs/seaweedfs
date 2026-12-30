@@ -112,13 +112,12 @@ func (w wish) addresses() (list []string) {
 
 func (w wish) address() string { return w.arg(portArgs[0]) }
 
-func portFree(address string) bool {
+func portFree(address string) error {
 	ln, err := net.Listen("tcp", address)
 	if err != nil {
-		return false
+		return err
 	}
-	_ = ln.Close()
-	return true
+	return ln.Close()
 }
 
 // admit gives a new volume its room on one disk and the lowest free ports. Both are
@@ -165,7 +164,7 @@ func (n *Node) newAddresses(id string, disks []string) ([]string, *no) {
 		if len(list) > 0 && !net.ParseIP(host).IsLoopback() {
 			host = "127.0.0.1" // only the volume itself is for other machines
 		}
-		if a := net.JoinHostPort(host, strconv.Itoa(port)); !used[port] && n.given[port] == "" && portFree(a) {
+		if a := net.JoinHostPort(host, strconv.Itoa(port)); !used[port] && n.given[port] == "" && portFree(a) == nil {
 			list, ports = append(list, a), append(ports, port)
 		}
 	}
