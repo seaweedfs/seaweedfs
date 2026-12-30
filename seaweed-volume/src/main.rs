@@ -7,7 +7,7 @@ use seaweed_volume::metrics;
 use seaweed_volume::pb::volume_server_pb::volume_server_server::VolumeServerServer;
 use seaweed_volume::security::health_check_access::HealthCheckOnlyLayer;
 use seaweed_volume::security::tls::{
-    GrpcClientAuthPolicy, TlsPolicy, build_rustls_server_config,
+    GrpcClientAuthPolicy, TlsPolicy, build_rustls_client_config, build_rustls_server_config,
     build_rustls_server_config_with_grpc_client_auth,
 };
 use seaweed_volume::security::{Guard, SigningKey};
@@ -229,7 +229,7 @@ fn build_outgoing_http_client(
     } else {
         "http"
     };
-    let mut builder = if guarded {
+    let builder = if guarded {
         guarded_peer_client_builder()
     } else {
         outgoing_client_builder(reqwest::redirect::Policy::custom(reject_https_downgrade))
@@ -238,123 +238,14 @@ fn build_outgoing_http_client(
         return Ok((builder.build()?, scheme.to_string()));
     }
 
-    let ca_pem = if config.https_client_ca_file.is_empty() {
-        None
-    } else {
-        Some(std::fs::read(&config.https_client_ca_file).map_err(|e| {
-            format!(
-                "Failed to read HTTPS client CA file '{}': {}",
-                config.https_client_ca_file, e
-            )
-        })?)
-    };
-
-    let identity = match (
-        config.https_client_cert_file.is_empty(),
-        config.https_client_key_file.is_empty(),
-    ) {
-        (true, true) => None,
-        (false, false) => {
-            let cert_pem = std::fs::read(&config.https_client_cert_file).map_err(|e| {
-                format!(
-                    "Failed to read HTTPS client cert file '{}': {}",
-                    config.https_client_cert_file, e
-                )
-            })?;
-            let key_pem = std::fs::read(&config.https_client_key_file).map_err(|e| {
-                format!(
-                    "Failed to read HTTPS client key file '{}': {}",
-                    config.https_client_key_file, e
-                )
-            })?;
-            Some((cert_pem, key_pem))
-        }
-        _ => {
-            return Err(format!(
-                "HTTPS client requires both cert and key, got cert='{}' key='{}'",
-                config.https_client_cert_file, config.https_client_key_file
-            )
-            .into());
-        }
-    };
-
-    if seaweed_common::fips::process_mode().is_fips() {
-        let tls = fips_outgoing_tls_config(
-            ca_pem.as_deref(),
-            identity.as_ref().map(|(cert, key)| (cert.as_slice(), key.as_slice())),
-            Arc::new(seaweed_common::tls::crypto_provider()),
-        )
-        .map_err(|e| {
-            format!(
-                "Failed to build the HTTPS client TLS configuration (ca '{}', cert '{}', key '{}'): {}",
-                config.https_client_ca_file,
-                config.https_client_cert_file,
-                config.https_client_key_file,
-                e
-            )
-        })?;
-        builder = builder.use_preconfigured_tls(tls);
-    } else {
-        if let Some(ca_pem) = &ca_pem {
-            let cert = reqwest::Certificate::from_pem(ca_pem).map_err(|e| {
-                format!(
-                    "Failed to parse HTTPS client CA PEM '{}': {}",
-                    config.https_client_ca_file, e
-                )
-            })?;
-            builder = builder.add_root_certificate(cert);
-        }
-        if let Some((cert_pem, key_pem)) = identity {
-            let mut identity_pem = cert_pem;
-            if !identity_pem.ends_with(b"\n") {
-                identity_pem.push(b'\n');
-            }
-            identity_pem.extend_from_slice(&key_pem);
-            let identity = reqwest::Identity::from_pem(&identity_pem).map_err(|e| {
-                format!(
-                    "Failed to parse HTTPS client identity '{}'+ '{}': {}",
-                    config.https_client_cert_file, config.https_client_key_file, e
-                )
-            })?;
-            builder = builder.identity(identity);
-        }
-    }
-
-    Ok((builder.build()?, scheme.to_string()))
-}
-
-/// The outgoing HTTPS client configuration in FIPS mode: the roots, CA and
-/// identity reqwest would use, with the Extended Master Secret required on
-/// TLS 1.2 as Go requires it. reqwest leaves `require_ems` at rustls's
-/// default, which is off for a provider that is not FIPS-validated.
-fn fips_outgoing_tls_config(
-    ca_pem: Option<&[u8]>,
-    identity: Option<(&[u8], &[u8])>,
-    provider: Arc<rustls::crypto::CryptoProvider>,
-) -> Result<rustls::ClientConfig, Box<dyn std::error::Error>> {
-    use rustls::pki_types::pem::PemObject;
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    if let Some(ca) = ca_pem {
-        for cert in CertificateDer::pem_slice_iter(ca) {
-            roots.add(cert?)?;
-        }
-    }
-    let builder = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()?
-        .with_root_certificates(roots);
-    let mut tls = match identity {
-        Some((cert, key)) => {
-            let chain = CertificateDer::pem_slice_iter(cert).collect::<Result<Vec<_>, _>>()?;
-            builder.with_client_auth_cert(chain, PrivateKeyDer::from_pem_slice(key)?)?
-        }
-        None => builder.with_no_client_auth(),
-    };
-    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
-    tls.require_ems = true;
-    Ok(tls)
+    let tls = build_rustls_client_config(
+        &config.https_client_cert_file,
+        &config.https_client_key_file,
+        &config.https_client_ca_file,
+        seaweed_common::fips::process_mode(),
+    )?;
+    let client = builder.use_preconfigured_tls(tls).build()?;
+    Ok((client, scheme.to_string()))
 }
 
 fn tls_policy_is_configured(policy: &TlsPolicy) -> bool {
@@ -1555,24 +1446,6 @@ mod tests {
         let err = guarded.get(&url).send().await.unwrap_err();
         assert!(format!("{err:?}").contains("loopback"), "{err:?}");
         http.abort();
-    }
-
-    #[test]
-    fn fips_outgoing_tls_requires_ems() {
-        let provider = std::sync::Arc::new(seaweed_common::tls::provider_for(
-            seaweed_common::fips::FipsMode::On,
-        ));
-        let tls = super::fips_outgoing_tls_config(
-            Some(TEST_CA_PEM.as_bytes()),
-            Some((TEST_LEAF_PEM.as_bytes(), TEST_LEAF_KEY_PEM.as_bytes())),
-            provider.clone(),
-        )
-        .unwrap();
-        assert!(tls.require_ems);
-        assert_eq!(tls.alpn_protocols, vec![b"http/1.1".to_vec()]);
-
-        let malformed_ca = b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
-        assert!(super::fips_outgoing_tls_config(Some(malformed_ca), None, provider).is_err());
     }
 
     fn write_pem(dir: &tempfile::TempDir, name: &str, body: &str) -> String {
