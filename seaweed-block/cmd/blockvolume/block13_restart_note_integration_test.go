@@ -697,8 +697,9 @@ func TestBlock13Restart_ANewBuildThatFails(t *testing.T) {
 			note := n.note(t)
 			t.Run("the new build", func(t *testing.T) { // its end frees the port
 				v := n.h.start(t, n.name(), n.h.volume, append(n.args(t), c.fail(t, n)...)...)
-				if err := v.wait(90 * time.Second); err == nil {
-					t.Fatal("the new build did not fail")
+				var exit *exec.ExitError
+				if err := v.wait(90 * time.Second); !errors.As(err, &exit) {
+					t.Fatalf("the new build did not end with an error: %v", err)
 				}
 				if _, err := os.Lstat(note); (err != nil) != c.taken {
 					t.Fatalf("it failed at another place: the note: %v; want it taken: %t", err, c.taken)

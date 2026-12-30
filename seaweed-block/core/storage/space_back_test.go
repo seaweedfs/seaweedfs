@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -114,7 +115,10 @@ func sbStartFromImage(t *testing.T, s *WALStore, f *fakeChunkRemote) chunkLayer 
 // The pass over the zeros is broken off halfway. The log
 // is not released, and after a crash the replay lands every block.
 func TestSpaceBack_APassBrokenOffHalfwayKeepsTheLog(t *testing.T) {
-	s, path, crash := crashableStore(t)
+	path := filepath.Join(t.TempDir(), "vol.bin")
+	s, crash := sbStore(t, path, ctNumBlocks)
+	holes := 0
+	s.HolesForTest(func() error { holes++; return nil })
 	sbFill(t, s, 0, 8)
 	mustSyncFlush(t, s)
 	if err := sbZero(s, 1, 6); err != nil {
@@ -128,6 +132,9 @@ func TestSpaceBack_APassBrokenOffHalfwayKeepsTheLog(t *testing.T) {
 	s.metadata = &sbBreak{after: 3 * ctChunkBlocks, landed: &landed, err: stop}
 	if err := s.flusher.flushOnce(); !errors.Is(err, stop) {
 		t.Fatalf("the broken pass returned %v, want the injected error", err)
+	}
+	if holes == 0 {
+		t.Fatal("setup: the broken pass made no hole")
 	}
 	if landed != 3*ctChunkBlocks {
 		t.Fatalf("setup: %d blocks landed before the break, want %d", landed, 3*ctChunkBlocks)
