@@ -151,7 +151,8 @@ type deleteCondition struct {
 // checkDeleteCondition checks the object that a delete is about against want. It
 // returns the condition on which the delete has to commit, so that it does not
 // take what is stored under the key after the check. gone reports that there is
-// no object: a size or a time has nothing to be compared with then.
+// no object for a size or a time to be compared with: nothing is deleted then, and
+// no delete marker is written over what may be stored meanwhile.
 func (s3a *S3ApiServer) checkDeleteCondition(bucket, object, versionId, versioningState string, want deleteCondition, missingCode s3err.ErrorCode) (commit *filer_pb.WriteCondition, gone bool, code s3err.ErrorCode) {
 	if want.lastModified == "" && want.size == "" {
 		return buildDeleteCondition(want.ifMatch), false, s3a.checkDeleteIfMatch(bucket, object, versionId, versioningState, want.ifMatch, missingCode)
@@ -176,7 +177,7 @@ func (s3a *S3ApiServer) checkDeleteCondition(bucket, object, versionId, versioni
 	case errors.Is(err, filer_pb.ErrNotFound) && want.ifMatch != "":
 		return nil, false, missingCode
 	case errors.Is(err, filer_pb.ErrNotFound):
-		return clause(filer_pb.WriteCondition_IF_NOT_EXISTS), true, s3err.ErrNone
+		return nil, true, s3err.ErrNone
 	case err != nil:
 		glog.Errorf("checkDeleteCondition: failed to resolve %s/%s (versionId=%s): %v", bucket, object, versionId, err)
 		return nil, false, s3err.ErrInternalError
@@ -448,17 +449,12 @@ func (s3a *S3ApiServer) DeleteObjectHandler(w http.ResponseWriter, r *http.Reque
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
-	// Without its object a delete has nothing to remove, but for the marker that
-	// a versioned bucket gets.
-	nothingToDelete := func() bool {
-		return gone && (!versioningConfigured || versionId != "" || strings.HasSuffix(object, "/"))
-	}
 
 	var deleteResult deleteMutationResult
 	var deleteCode s3err.ErrorCode
 
-	deleteHandled := nothingToDelete()
-	if deleteHandled {
+	deleteHandled := gone
+	if gone {
 		deleteResult.versionId = versionId
 	}
 
@@ -467,7 +463,7 @@ func (s3a *S3ApiServer) DeleteObjectHandler(w http.ResponseWriter, r *http.Reque
 	// has children, and versioning has nothing to add to a key that is not an object.
 	if !deleteHandled && versionId == "" && strings.HasSuffix(object, "/") {
 		deleteCode, deleteHandled = s3a.withObjectWriteLock(bucket, object, checkCondition, func() s3err.ErrorCode {
-			if nothingToDelete() {
+			if gone {
 				return s3err.ErrNone
 			}
 			return s3a.deleteDirectoryMarker(r, bucket, object, nil)
@@ -554,7 +550,7 @@ func (s3a *S3ApiServer) DeleteObjectHandler(w http.ResponseWriter, r *http.Reque
 	}
 	if !deleteHandled {
 		deleteCode = s3a.withObjectWriteLock(bucket, object, checkCondition, func() s3err.ErrorCode {
-			if nothingToDelete() {
+			if gone {
 				deleteResult.versionId = versionId
 				return s3err.ErrNone
 			}
@@ -787,7 +783,7 @@ func (s3a *S3ApiServer) DeleteMultipleObjectsHandler(w http.ResponseWriter, r *h
 				condition, gone, code = s3a.checkDeleteCondition(bucket, key, object.VersionId, versioningState, want, s3err.ErrNoSuchKey)
 				return code
 			}, func() s3err.ErrorCode {
-				if gone && (!versioningConfigured || object.VersionId != "" || strings.HasSuffix(key, "/")) {
+				if gone {
 					outcome.result.versionId = object.VersionId
 					return s3err.ErrNone
 				}

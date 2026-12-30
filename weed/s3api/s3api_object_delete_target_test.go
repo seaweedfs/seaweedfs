@@ -150,8 +150,8 @@ func TestDeleteChecksSizeAndTimeOfItsObject(t *testing.T) {
 }
 
 // A missing object has no size to compare. As there is nothing to delete, the
-// delete is done then: what is stored under the key at the same time is not what
-// the caller meant. Only a versioned bucket gets its delete marker.
+// delete is done then, without a delete marker: what is stored under the key at
+// the same time is not what the caller meant.
 func TestDeleteOfAMissingTarget(t *testing.T) {
 	for _, versioning := range versioningKept {
 		for _, batch := range []bool{false, true} {
@@ -163,21 +163,28 @@ func TestDeleteOfAMissingTarget(t *testing.T) {
 			f.mu.Lock()
 			f.entries["/buckets/b/dir"] = &filer_pb.Entry{Name: "dir", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}
 			f.entries["/buckets/b/dir/x"] = targetEntry("x", "abc123")
+			// the key "marker/", and the key "o.versions/x" of a user
+			f.entries["/buckets/b/marker"] = &filer_pb.Entry{Name: "marker", IsDirectory: true, Content: []byte("5byte"),
+				Attributes: &filer_pb.FuseAttributes{Mtime: targetTime.Unix(), Mime: "application/x-directory"}}
+			f.entries["/buckets/b/o.versions"] = &filer_pb.Entry{Name: "o.versions", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}
 			f.mu.Unlock()
-			missing := []deleteOf{{key: "none/", size: "5"}, {key: "dir/", size: "0"}, {key: "dir/x/", size: "5"}}
-			if versioning == "" {
-				missing = append(missing, deleteOf{key: "none", size: "5"}, deleteOf{key: "dir", size: "5"}, deleteOf{key: "dir", size: "0"})
-			} else {
+			missing := []deleteOf{{key: "none/", size: "5"}, {key: "dir/", size: "0"}, {key: "dir/x/", size: "5"},
+				{key: "none", size: "5"}, {key: "dir", size: "5"}, {key: "dir", size: "0"}, {key: "marker", size: "5"}}
+			if versioning != "" {
 				missing = append(missing, deleteOf{key: "k", size: "5", versionId: generateVersionId(true)}, deleteOf{key: "dir", size: "0", versionId: "null"})
 			}
 			for _, d := range missing {
 				require.Empty(t, d.send(t, s3a, batch), "%s, batch %v, %+v", versioning, batch, d)
 				require.Zero(t, writes, "%s, batch %v, %+v", versioning, batch, d)
 			}
-			if versioning != "" {
-				require.Empty(t, deleteOf{key: "none", size: "5"}.send(t, s3a, batch))
-				require.NotZero(t, writes)
+			require.False(t, deletedK(f, "/buckets/b/marker"))
+			// the lookup may tidy up "o.versions", but no delete marker is written there
+			require.Empty(t, deleteOf{key: "o", size: "5"}.send(t, s3a, batch))
+			f.mu.Lock()
+			for path := range f.entries {
+				require.NotContains(t, path, "/o.versions/v_")
 			}
+			f.mu.Unlock()
 			want := "PreconditionFailed"
 			if batch {
 				want = "NoSuchKey"
@@ -279,18 +286,5 @@ func TestDeleteKeepsWhatReplacedItsTarget(t *testing.T) {
 				require.Equal(t, tc.want == "", deletedK(f, path), "%+v by %s, %s, batch %v", d, tc.etag, versioning, batch)
 			}
 		}
-	}
-}
-
-// The object is stored after the check has found none. A suspended bucket keeps
-// it as the null version, which a delete without its condition would remove.
-func TestDeleteOfAMissingTargetKeepsWhatIsStoredMeanwhile(t *testing.T) {
-	for _, batch := range []bool{false, true} {
-		f, s3a, _ := newDeleteTargetServer(t, s3_constants.VersioningSuspended)
-		f.mu.Lock()
-		f.txnCheck = func(*filer_pb.ObjectTransactionRequest) { f.entries["/buckets/b/new"] = targetEntry("new", "def456") }
-		f.mu.Unlock()
-		require.Equal(t, "PreconditionFailed", deleteOf{key: "new", size: "6"}.send(t, s3a, batch))
-		require.False(t, deletedK(f, "/buckets/b/new"))
 	}
 }
