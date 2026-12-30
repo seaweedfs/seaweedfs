@@ -406,6 +406,49 @@ fn copies(
     bufs.range(file..=last)
 }
 
+/// The names of the files that were linked here lately. The forwarding index has
+/// them only once the follower has seen the event, and a descriptor whose name is
+/// removed right after the link needs another one before that.
+#[derive(Default)]
+struct Links(Mutex<VecDeque<(FileKey, Vec<String>)>>);
+
+impl Links {
+    const FILES: usize = 1024;
+
+    fn note(&self, file: FileKey, old: &str, new: &str) {
+        let mut files = self.0.lock().unwrap();
+        let known = files.iter().position(|(f, _)| *f == file);
+        let mut names = known
+            .and_then(|i| files.remove(i))
+            .map_or_else(Vec::new, |(_, names)| names);
+        names.retain(|n| n != old && n != new);
+        names.extend([old.to_string(), new.to_string()]);
+        if names.len() > fwd::MAX_LINK_PATHS {
+            names.drain(..names.len() - fwd::MAX_LINK_PATHS);
+        }
+        files.push_back((file, names));
+        if files.len() > Self::FILES {
+            files.pop_front();
+        }
+    }
+
+    fn renamed(&self, old: &str, new: &str) {
+        for (_, names) in self.0.lock().unwrap().iter_mut() {
+            for n in names {
+                if let Some(moved) = rekey_renamed(old, new, n) {
+                    *n = moved;
+                }
+            }
+        }
+    }
+
+    fn of(&self, file: FileKey) -> Vec<String> {
+        let files = self.0.lock().unwrap();
+        let known = files.iter().find(|(f, _)| *f == file);
+        known.map_or_else(Vec::new, |(_, names)| names.clone())
+    }
+}
+
 /// Daemon state, cloned per request so handlers run concurrently. Networking
 /// clients are cheap clones (HTTP/2 multiplexes); the caches are interior-mutable
 /// (`Arc<Mutex<…>>`) so all clones share them. No inode map — stateless on paths.
@@ -418,6 +461,7 @@ struct State {
     /// Held shared by a rename or unlink until the names in `bufs` are right again.
     names_change: Arc<tokio::sync::RwLock<()>>,
     saves: Arc<Saves>,
+    links: Arc<Links>,
     chunk_size: usize,
     /// Volume class used for STATFS (filer Statistics RPC), from filer config.
     collection: String,
@@ -949,12 +993,14 @@ async fn handle_getattr(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsRep
             // RPC failures surface as EIO; a resolve to any verified path
             // (including the request path, if it was recreated back) is served,
             // as in the read repoint.
+            let linked = st.links.of(st.key(path, req.expected_ino));
             let repointed = match fwd::resolve(
                 &mut st.client,
                 &st.dir_buckets,
                 req.expected_ino,
                 RESOLVE_FILE,
                 path,
+                linked,
             )
             .await
             {
@@ -1177,12 +1223,14 @@ async fn handle_read(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply,
             // RPC failures must surface as EIO (the client retries), not be
             // conflated with a definitive ESTALE/ENOENT (the client drops
             // handle state).
+            let linked = st.links.of(st.key(path, req.expected_ino));
             let repointed = match fwd::resolve(
                 &mut st.client,
                 &st.dir_buckets,
                 req.expected_ino,
                 RESOLVE_FILE,
                 path,
+                linked,
             )
             .await
             {
@@ -2019,7 +2067,16 @@ async fn handle_symlink(
 /// wrong object (the daemon verifies against the stored inode before answering,
 /// and the kernel re-checks after its walk).
 async fn handle_resolve(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply, Vec<u8>) {
-    match fwd::resolve(&mut st.client, &st.dir_buckets, req.offset, req.mode, path).await {
+    match fwd::resolve(
+        &mut st.client,
+        &st.dir_buckets,
+        req.offset,
+        req.mode,
+        path,
+        Vec::new(),
+    )
+    .await
+    {
         Ok(Some(current)) => {
             let data = current.into_bytes();
             let mut reply = SwvfsReply::ok(req.tag);
@@ -2285,6 +2342,7 @@ async fn handle_rename(
     {
         Ok(()) => {
             drop_replaced(st, new, replaced);
+            st.links.renamed(old, new);
             // The names in the write buffers follow, also those below a directory.
             for b in st.bufs.lock().unwrap().values_mut() {
                 for n in std::mem::take(&mut b.names) {
@@ -2416,6 +2474,8 @@ async fn handle_link(
             // bump), and a fresh lookup now sees the hard-linked entry, which
             // is never cached.
             invalidate_read_entry(st, old);
+            st.links
+                .note(st.key(old, ino_for_entry(old, &old_entry)), old, new);
             (SwvfsReply::ok(req.tag), Vec::new())
         }
         Err(e) => {
@@ -2822,6 +2882,7 @@ pub fn run(
         bufs: Arc::default(),
         names_change: Arc::default(),
         saves: Arc::new(Saves::new()),
+        links: Arc::default(),
         chunk_size,
         collection: config.collection.clone(),
         replication: config.replication.clone(),
@@ -3536,6 +3597,22 @@ mod sched_tests {
     }
 
     #[test]
+    fn links_know_the_names_of_a_file() {
+        let links = Links::default();
+        let file = |bucket, ino| FileKey { bucket, ino };
+        links.note(file(1, 7), "/d/a", "/d/b");
+        links.note(file(1, 7), "/d/b", "/d/c");
+        assert_eq!(links.of(file(1, 7)), ["/d/a", "/d/b", "/d/c"]);
+        links.renamed("/d", "/e");
+        assert_eq!(links.of(file(1, 7)), ["/e/a", "/e/b", "/e/c"]);
+        assert!(links.of(file(2, 7)).is_empty(), "a copy in another bucket");
+        for ino in 0..Links::FILES as u64 {
+            links.note(file(3, ino), "/x", "/y");
+        }
+        assert!(links.of(file(1, 7)).is_empty(), "the oldest is dropped");
+    }
+
+    #[test]
     fn getattr_identity_rejects_type_change() {
         use proto::{GETATTR_DIR, GETATTR_FILE};
         let with_ino = |i| {
@@ -3807,6 +3884,7 @@ mod setattr_tests {
             bufs: Default::default(),
             names_change: Default::default(),
             saves: Arc::new(Saves::new()),
+            links: Arc::default(),
             chunk_size: 1024,
             collection: String::new(),
             replication: String::new(),
