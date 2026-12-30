@@ -259,3 +259,6 @@ stage2_multipath=$(is_true "$STAGE2_MULTIPATH" && echo true || echo false)
 next_lint=helm lint "$ROOT/charts/seaweed-block" -f "$OUT"
 next_install=helm install sw-block "$ROOT/charts/seaweed-block" --namespace kube-system -f "$OUT"
 EOF
+if [[ "$ACK_PROFILE" != "best-effort" ]]; then
+  echo "warning=ack profile $ACK_PROFILE is for a new install: replicated volumes that already run best-effort stop serving under it"
+fi

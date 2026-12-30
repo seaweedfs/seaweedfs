@@ -71,6 +71,9 @@ func TestGeneratedHelmValuesInstallTheirAckProfile(t *testing.T) {
 		if code := run([]string{"ops", "generate-helm-values", "--out", out, "--replication-factor", "3", "--ack-profile", profile}, &stdout, &stderr); code != ops.VolumeStatusExitOK {
 			t.Fatalf("%s: exit %d: %s", profile, code, stderr.String())
 		}
+		if warned := strings.Contains(stdout.String(), "warning=ack profile"); warned != (profile != "best-effort") {
+			t.Errorf("%s: warned %t about volumes that run best-effort:\n%s", profile, warned, stdout.String())
+		}
 		raw, err := os.ReadFile(out)
 		if err != nil {
 			t.Fatal(err)
