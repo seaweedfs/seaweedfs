@@ -1,6 +1,7 @@
 package schema
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -194,6 +195,9 @@ func (m *Manager) decodeAvroMessage(envelope *ConfluentEnvelope, cachedSchema *C
 	return recordValue, recordType, nil
 }
 
+// ErrNoFieldSet is a Protobuf message that is empty
+var ErrNoFieldSet = errors.New("a Protobuf message with no field set cannot be stored")
+
 // decodeProtobufMessage decodes a Protobuf message using cached or new decoder
 func (m *Manager) decodeProtobufMessage(envelope *ConfluentEnvelope, cachedSchema *CachedSchema) (*schema_pb.RecordValue, *schema_pb.RecordType, error) {
 	// Get or create Protobuf decoder
@@ -202,14 +206,30 @@ func (m *Manager) decodeProtobufMessage(envelope *ConfluentEnvelope, cachedSchem
 		return nil, nil, fmt.Errorf("failed to get Protobuf decoder: %w", err)
 	}
 
+	// the message the producer's index list names, and the message itself
+	first, payload := decoder, envelope.Payload
+	envelope.Indexes, envelope.Payload, decoder = first.splitMessageIndexes(payload)
+
 	// Decode to RecordValue
 	recordValue, err := decoder.DecodeToRecordValue(envelope.Payload)
+	if err != nil && envelope.Indexes != nil {
+		// a message without a list can start like one
+		if value, firstErr := first.DecodeToRecordValue(payload); firstErr == nil {
+			envelope.Indexes, envelope.Payload, decoder = nil, payload, first
+			recordValue, err = value, nil
+		}
+	}
 	if err != nil {
 		if m.config.ValidationMode == ValidationStrict {
 			return nil, nil, fmt.Errorf("strict validation failed: %w", err)
 		}
 		// In permissive mode, try to decode as much as possible
 		return nil, nil, fmt.Errorf("permissive decoding failed: %w", err)
+	}
+
+	// a record without fields is stored as no bytes, which reads back as a null value
+	if envelope.Indexes != nil && len(recordValue.Fields) == 0 {
+		return nil, nil, ErrNoFieldSet
 	}
 
 	// Get RecordType from descriptor
@@ -419,12 +439,12 @@ func (m *Manager) GetCacheStats() (decoders, schemas, subjects int) {
 }
 
 // EncodeMessage encodes a RecordValue back to Confluent format (for Fetch path)
-func (m *Manager) EncodeMessage(recordValue *schema_pb.RecordValue, schemaID uint32, format Format) ([]byte, error) {
+func (m *Manager) EncodeMessage(recordValue *schema_pb.RecordValue, schemaID uint32, format Format, messageIndexes ...int) ([]byte, error) {
 	switch format {
 	case FormatAvro:
 		return m.encodeAvroMessage(recordValue, schemaID)
 	case FormatProtobuf:
-		return m.encodeProtobufMessage(recordValue, schemaID)
+		return m.encodeProtobufMessage(recordValue, schemaID, messageIndexes)
 	case FormatJSONSchema:
 		return m.encodeJSONSchemaMessage(recordValue, schemaID)
 	default:
@@ -462,7 +482,7 @@ func (m *Manager) encodeAvroMessage(recordValue *schema_pb.RecordValue, schemaID
 }
 
 // encodeProtobufMessage encodes a RecordValue back to Protobuf binary format
-func (m *Manager) encodeProtobufMessage(recordValue *schema_pb.RecordValue, schemaID uint32) ([]byte, error) {
+func (m *Manager) encodeProtobufMessage(recordValue *schema_pb.RecordValue, schemaID uint32, messageIndexes []int) ([]byte, error) {
 	// Get schema from registry
 	cachedSchema, err := m.registryClient.GetSchemaByID(schemaID)
 	if err != nil {
@@ -473,6 +493,13 @@ func (m *Manager) encodeProtobufMessage(recordValue *schema_pb.RecordValue, sche
 	decoder, err := m.getProtobufDecoder(schemaID, cachedSchema.Schema)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get decoder for encoding: %w", err)
+	}
+
+	// the message the producer's list named, the first one without a list
+	if len(messageIndexes) > 0 {
+		if decoder = decoder.at(messageIndexes); decoder == nil {
+			return nil, fmt.Errorf("schema %d has no message at %v", schemaID, messageIndexes)
+		}
 	}
 
 	// Convert RecordValue back to Go map
@@ -490,8 +517,8 @@ func (m *Manager) encodeProtobufMessage(recordValue *schema_pb.RecordValue, sche
 		return nil, fmt.Errorf("failed to encode to Protobuf binary: %w", err)
 	}
 
-	// Create Confluent envelope (with indexes if needed)
-	envelope := CreateConfluentEnvelope(FormatProtobuf, schemaID, nil, binary)
+	// Create Confluent envelope, with the index list if the producer sent one
+	envelope := CreateConfluentEnvelope(FormatProtobuf, schemaID, messageIndexes, binary)
 
 	return envelope, nil
 }
