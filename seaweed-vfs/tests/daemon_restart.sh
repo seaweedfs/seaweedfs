@@ -129,6 +129,10 @@ coproc WRITER { exec python3 "$W/writer.py" "$M" 2>>"$W/writer.log"; }
 
 for transport in "" "--io-uring"; do
     t="${transport:+ring-}"
+    if [ -n "$transport" ] && ! grep -q 'swvfs_dev_uring_cmd.*\[seaweedvfs\]' /proc/kallsyms; then
+        echo "SKIP: $transport: the module is built without it on this kernel"
+        continue
+    fi
     echo "== ${transport:-read and write}"
     kill "$swkd"; wait "$swkd"
     daemon "$transport"
