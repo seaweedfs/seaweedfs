@@ -1639,6 +1639,75 @@ func (s3a *S3ApiServer) deleteVersionFile(ctx context.Context, bucket, normalize
 	return nil
 }
 
+// repointAfterNullVersionDelete makes the newest version latest once the null
+// object is gone. It is a request of its own, so the delete stands whatever
+// becomes of it, and a failure is left to the reconciler.
+func (s3a *S3ApiServer) repointAfterNullVersionDelete(bucket, object string) {
+	object = s3_constants.NormalizeObjectKey(object)
+	err := s3a.repointEmptyLatestPointer(bucket, object)
+	if err == nil {
+		return
+	}
+	versioningHealErrorf("produced", "bucket=%s key=%s reason=update_after_delete_failed err=%v queued_for_reconciler=true", bucket, object, err)
+	if s3a.versionsHealQueue != nil {
+		s3a.versionsHealQueue.Enqueue(bucket, object)
+	}
+}
+
+// repointEmptyLatestPointer makes the newest version latest where a key has
+// history, an empty pointer and no null object. The write owner repoints under
+// the key's lock, and only while the key and the .versions directory are still
+// as seen, so what was written meanwhile stays current.
+func (s3a *S3ApiServer) repointEmptyLatestPointer(bucket, object string) error {
+	for range 3 {
+		if changed, err := s3a.tryRepointEmptyLatestPointer(bucket, object); !changed {
+			return err
+		}
+	}
+	return fmt.Errorf("%s/%s keeps changing", bucket, object)
+}
+
+// tryRepointEmptyLatestPointer reports whether the key changed after it was
+// looked at, so that nothing was done.
+func (s3a *S3ApiServer) tryRepointEmptyLatestPointer(bucket, object string) (changed bool, err error) {
+	useInvertedFormat, versionsEntry, err := s3a.lookupVersionIdFormat(bucket, object)
+	if err != nil || versionsEntry == nil || len(versionsEntry.Extended[s3_constants.ExtLatestVersionFileNameKey]) > 0 {
+		return false, err
+	}
+	// Nothing may be stored at the key. A directory there, with other keys below,
+	// is no object.
+	condition := []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_NOT_EXISTS}}
+	if entry, err := s3a.getObjectEntryRoutedByKey(bucket, object); err == nil {
+		if isNullVersionObject(entry, object) {
+			return false, nil
+		}
+		condition = []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: entry}}
+	} else if !isFilerNotFound(err) {
+		return false, err
+	}
+	recompute := s3a.latestPointerRecompute(bucket, object, useInvertedFormat, "", true)
+	recompute.ConditionKey = s3a.toFilerPath(bucket, object+s3_constants.VersionsFolder)
+	recompute.Condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
+		{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: versionsEntry},
+	}}
+	resp, err := s3a.objectTxnOnFiler(s3a.objectWriteOwner(bucket, object), &filer_pb.ObjectTransactionRequest{
+		LockKey:   s3a.toFilerPath(bucket, object),
+		RouteKey:  s3a.objectRouteKey(bucket, object),
+		Condition: &filer_pb.WriteCondition{Clauses: condition},
+		Mutations: []*filer_pb.ObjectMutation{recompute},
+	})
+	if err != nil {
+		return false, err
+	}
+	if resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED {
+		return true, nil
+	}
+	if resp.Error != "" {
+		return false, errors.New(resp.Error)
+	}
+	return false, nil
+}
+
 // repointLatestBeforeDeletion is the "option 1" pre-step for deleting a
 // version that the .versions/ pointer currently names. It scans the
 // directory to find the next-newest version excluding the one about to
