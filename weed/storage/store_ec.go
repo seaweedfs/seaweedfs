@@ -815,7 +815,7 @@ func (s *Store) readOneEcShardInterval(needleId types.NeedleId, ecVolume *erasur
 		glog.V(0).Infof("read local ec shard %d.%d offset %d: %v", ecVolume.VolumeId, shardId, actualOffset, localErr)
 	}
 
-	directErr := localErr
+	failure := localErr
 	for relocated := 0; ; relocated++ {
 		ecVolume.ShardLocationsLock.RLock()
 		known := maps.Clone(ecVolume.ShardLocations)
@@ -834,7 +834,7 @@ func (s *Store) readOneEcShardInterval(needleId types.NeedleId, ecVolume *erasur
 			if err == nil {
 				return
 			}
-			directErr = keepRefusal(directErr, err)
+			failure = keepRefusal(failure, err)
 			glog.V(0).Infof("read remote ec shard %d.%d locations: %v", ecVolume.VolumeId, shardId, err)
 			// Recovery below skips this very shard, so nothing else invalidates the
 			// location that just failed -- and a shard that has moved would otherwise
@@ -844,6 +844,9 @@ func (s *Store) readOneEcShardInterval(needleId types.NeedleId, ecVolume *erasur
 
 		// try reading by recovering from other shards
 		_, is_deleted, err = s.recoverOneRemoteEcShardInterval(needleId, ecVolume, shardId, data, actualOffset)
+		if err != nil {
+			failure = keepRefusal(failure, err)
+		}
 		if err == nil || is_deleted || relocated == ecRelocateRetries || !s.relocateEcShards(ecVolume, known) {
 			break
 		}
@@ -862,10 +865,10 @@ func (s *Store) readOneEcShardInterval(needleId types.NeedleId, ecVolume *erasur
 			return false, nil
 		}
 		glog.V(0).Infof("read quarantined ec shard %d.%d offset %d: %v", ecVolume.VolumeId, shardId, actualOffset, lastErr)
-		directErr = keepRefusal(directErr, lastErr)
+		failure = keepRefusal(lastErr, failure)
 	}
 
-	return is_deleted, keepRefusal(directErr, err)
+	return is_deleted, failure
 }
 
 // rebuildEcShardNeedle repairs a needle whose reassembled bytes failed to

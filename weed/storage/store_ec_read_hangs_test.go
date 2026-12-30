@@ -75,6 +75,38 @@ func TestReadOfAnEcShardWhileADiskHangs(t *testing.T) {
 	}
 }
 
+// movingEcShardPeer refuses a read, and the shard is on moveTo from then on.
+type movingEcShardPeer struct {
+	volume_server_pb.UnimplementedVolumeServerServer
+	ecVolume *erasure_coding.EcVolume
+	moveTo   pb.ServerAddress
+}
+
+func (p *movingEcShardPeer) VolumeEcShardRead(req *volume_server_pb.VolumeEcShardReadRequest, _ volume_server_pb.VolumeServer_VolumeEcShardReadServer) error {
+	p.ecVolume.ShardLocationsLock.Lock()
+	defer p.ecVolume.ShardLocationsLock.Unlock()
+	p.ecVolume.ShardLocations[erasure_coding.ShardId(req.ShardId)] = []pb.ServerAddress{p.moveTo}
+	return backend.ErrDiskHangs
+}
+
+// The rebuild is tried again where the shards are now, and fails there in another way.
+func TestReadOfAnEcShardKeepsTheRefusalOfAnEarlierAttempt(t *testing.T) {
+	store := newTestStore(t, 1)
+	store.grpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
+	const vid = needle.VolumeId(7)
+	_, ecVolume, n := mountEcShardRange(t, store, vid, 5, erasure_coding.TotalShardsCount)
+	moving := &movingEcShardPeer{ecVolume: ecVolume}
+	moving.moveTo = startEcShardPeer(t, volume_server_pb.UnimplementedVolumeServerServer{})
+	seedShardLocations(ecVolume, "")
+	clear(ecVolume.ShardLocations)
+	ecVolume.ShardLocations[1] = []pb.ServerAddress{startEcShardPeer(t, moving)}
+
+	_, _, intervals, err := ecVolume.LocateEcShardNeedle(n.Id, ecVolume.Version)
+	require.NoError(t, err)
+	_, err = store.readOneEcShardInterval(n.Id, ecVolume, intervals[0], make([]byte, intervals[0].Size))
+	require.ErrorIs(t, err, backend.ErrDiskHangs)
+}
+
 // refusingShortReadsPeer fails the reads of whole blocks and refuses the others.
 type refusingShortReadsPeer struct {
 	volume_server_pb.UnimplementedVolumeServerServer
