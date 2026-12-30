@@ -153,7 +153,7 @@ stateDiagram-v2
   [*] --> Appended: Write (pwrite, LSN assigned, dirty map)
   Appended --> Synced: covering Sync (group fsync)
   Synced --> InExtent: flusher writes extent, fsync (a chunk store: only once its chunk layer is attached, held from before Recover#59; no BASE while held)
-  InExtent --> Checkpointed: superblock with checkpoint and released tail fsynced
+  InExtent --> Checkpointed: superblock with checkpoint and released tail fsynced (above 256 GiB a store with a layout identity: only in the coverage map format, except the seed of an empty copy)
   Checkpointed --> Reusable: writer may overwrite the released WAL bytes
   Appended --> Lost: crash before Sync (allowed)
   Synced --> Replayed: crash, then Recover replays by LSN
