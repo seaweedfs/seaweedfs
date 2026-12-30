@@ -26,8 +26,10 @@ var ErrDiskHangs = errors.New("the disk does not answer, try again later")
 
 // DiskReads counts the reads of one disk.
 type DiskReads struct {
-	dir     string
-	running chan struct{}
+	dir string
+	// running counts the reads that wait, too, which makes it more than MaxDiskReads.
+	running atomic.Int64
+	ended   chan struct{} // lets one read that waits begin
 	// fullSince is when a read found MaxDiskReads others, as the time since
 	// processStart, and 0 once one of them has ended.
 	fullSince atomic.Int64
@@ -45,7 +47,7 @@ func DiskReadsOf(dir string) *DiskReads {
 	dir = filepath.Clean(dir)
 	reads, ok := diskReads.Load(dir)
 	if !ok {
-		reads, _ = diskReads.LoadOrStore(dir, &DiskReads{dir: dir, running: make(chan struct{}, MaxDiskReads)})
+		reads, _ = diskReads.LoadOrStore(dir, &DiskReads{dir: dir, ended: make(chan struct{}, MaxDiskReads)})
 	}
 	return reads.(*DiskReads)
 }
@@ -53,16 +55,16 @@ func DiskReadsOf(dir string) *DiskReads {
 // Begin waits until the disk may have one more read. End has to follow unless it
 // fails.
 func (d *DiskReads) Begin() error {
-	select {
-	case d.running <- struct{}{}:
+	if d.running.Add(1) <= MaxDiskReads {
 		return nil
-	default:
-		return d.wait()
 	}
+	return d.wait()
 }
 
 func (d *DiskReads) End() {
-	<-d.running
+	if d.running.Add(-1) >= MaxDiskReads {
+		d.ended <- struct{}{}
+	}
 	if d.fullSince.Load() != 0 {
 		d.fullSince.Store(0)
 	}
@@ -82,14 +84,28 @@ func (d *DiskReads) wait() error {
 			if d.warned.Swap(since) != since {
 				glog.Warningf("disk %s: none of %d reads has ended for %v, refusing others until one does", d.dir, MaxDiskReads, DiskHangTime)
 			}
-			return ErrDiskHangs
+			return d.giveUp()
 		}
 		timer := time.NewTimer(left)
 		select {
-		case d.running <- struct{}{}:
+		case <-d.ended:
 			timer.Stop()
 			return nil
 		case <-timer.C:
+		}
+	}
+}
+
+// giveUp takes a read that waits out of the count, unless one has ended for it.
+func (d *DiskReads) giveUp() error {
+	for {
+		n := d.running.Load()
+		if n <= MaxDiskReads {
+			<-d.ended
+			return nil
+		}
+		if d.running.CompareAndSwap(n, n-1) {
+			return ErrDiskHangs
 		}
 	}
 }

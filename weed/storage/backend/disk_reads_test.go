@@ -1,8 +1,11 @@
 package backend
 
 import (
+	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -70,13 +73,52 @@ func TestReadsOfABusyDiskWait(t *testing.T) {
 	}
 }
 
+// Reads that begin, wait, are refused and end at the same time neither exceed the
+// limit nor lose a place.
+func TestReadsKeepTheirPlaces(t *testing.T) {
+	setDiskHangTime(t, 50*time.Microsecond)
+	reads := DiskReadsOf(t.TempDir())
+	var running, most, refused atomic.Int64
+	var wg sync.WaitGroup
+	for range 2 * MaxDiskReads {
+		wg.Go(func() {
+			for range 200 {
+				if err := reads.Begin(); err != nil {
+					refused.Add(1)
+					continue
+				}
+				n := running.Add(1)
+				for m := most.Load(); n > m && !most.CompareAndSwap(m, n); m = most.Load() {
+				}
+				time.Sleep(time.Duration(rand.IntN(200)) * time.Microsecond)
+				running.Add(-1)
+				reads.End()
+			}
+		})
+	}
+	wg.Wait()
+	require.LessOrEqual(t, most.Load(), int64(MaxDiskReads))
+	require.NotZero(t, refused.Load(), "the test has to refuse some reads")
+	require.Zero(t, reads.running.Load())
+	require.Empty(t, reads.ended)
+}
+
+// Parallel reads of cached data, which wait for nothing but the count of the reads.
 func BenchmarkDiskFileReadAt(b *testing.B) {
-	df := openTestDiskFile(b)
+	name := filepath.Join(b.TempDir(), "1.dat")
+	require.NoError(b, os.WriteFile(name, make([]byte, 64<<20), 0o644))
+	f, err := os.Open(name)
+	require.NoError(b, err)
+	df := NewDiskFile(f)
+	defer df.Close()
+	b.SetParallelism(4)
+	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
-		buf := make([]byte, 8)
-		for pb.Next() {
-			if _, err := df.ReadAt(buf, 0); err != nil {
-				b.Fatal(err)
+		buf := make([]byte, 4096)
+		for i := int64(0); pb.Next(); i++ {
+			if _, err := df.ReadAt(buf, i%(64<<8)*4096); err != nil {
+				b.Error(err)
+				return
 			}
 		}
 	})
