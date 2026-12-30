@@ -10,7 +10,6 @@ import (
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
-	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // unknownCallerId is the uid and gid (FUSE_INVALID_UIDGID) the kernel sends
@@ -106,12 +105,10 @@ func (wfs *WFS) Access(cancel <-chan struct{}, input *fuse.AccessIn) (code fuse.
 	return fuse.EACCES
 }
 
-// As in GetAttr, read the current entry under both locks. Release them
-// before hasAccess looks up supplementary groups.
+// accessPermissions reads owner and mode together: all that change them hold the
+// entry lock. The handle lock is not taken, a write holds it for a whole download.
 func (wfs *WFS) accessPermissions(fh *FileHandle, entry *filer_pb.Entry) (uid, gid, mode uint32, ok bool) {
 	if fh != nil {
-		lock := wfs.fhLockTable.AcquireLock("accessPermissions", fh.fh, util.SharedLock)
-		defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
 		fh.entry.RLock()
 		defer fh.entry.RUnlock()
 		entry = fh.entry.Entry
