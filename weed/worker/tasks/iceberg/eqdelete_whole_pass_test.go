@@ -571,6 +571,35 @@ func TestCompactionLeavesPartitionsThatWereLostAlone(t *testing.T) {
 	}
 }
 
+// A v1 table keeps a removed partition field as void, and its value is null by
+// definition: no partition was lost there, so the bin compacts. The same null
+// under an identity field may be a lost value.
+func TestAVoidPartitionFieldIsNotALostPartition(t *testing.T) {
+	id := iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true}
+	region := iceberg.NestedField{ID: 2, Name: "region", Type: iceberg.PrimitiveTypes.String}
+	current, manifests := iceberg.NewSchema(1, id), iceberg.NewSchema(1, id, region)
+	groups := []equalityDeleteGroup{{FieldIDs: []int{1}, Scope: deleteScope{specID: 1, partKey: "1000=null\x001001=i7"}}}
+	bin := compactionBin{SpecID: 1, Partition: map[int]any{1000: nil, 1001: int64(7)}}
+	for _, tc := range []struct {
+		transform iceberg.Transform
+		refused   bool
+	}{
+		{iceberg.VoidTransform{}, false},
+		{iceberg.IdentityTransform{}, true},
+	} {
+		spec := iceberg.NewPartitionSpecID(1,
+			iceberg.PartitionField{SourceIDs: []int{2}, FieldID: 1000, Name: "region", Transform: tc.transform},
+			iceberg.PartitionField{SourceIDs: []int{1}, FieldID: 1001, Name: "id", Transform: iceberg.IdentityTransform{}})
+		specs := map[int]iceberg.PartitionSpec{1: spec}
+		if applicable, err := eqDeleteGroupsForBin(groups, bin, specs, manifests); err != nil || len(applicable) != 1 {
+			t.Fatalf("precondition: %v(region): %d groups apply to the bin (%v), want 1", tc.transform, len(applicable), err)
+		}
+		if err := checkNullPartitions(groups, bin, specs, current, manifests); (err != nil) != tc.refused {
+			t.Errorf("%v(region): %v, want refused %v", tc.transform, err, tc.refused)
+		}
+	}
+}
+
 // The same table where every bin compacts: the deletes are consumed and leave
 // the table with the files they applied to.
 func TestAWholeCompactionPassThatCompactsEveryFileRetiresTheDeletes(t *testing.T) {

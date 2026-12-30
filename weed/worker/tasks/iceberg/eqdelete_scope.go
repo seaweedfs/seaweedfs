@@ -123,7 +123,10 @@ func checkNullPartitions(groups []equalityDeleteGroup, bin compactionBin, specs 
 		return err
 	}
 	spec := specs[int(bin.SpecID)]
-	for _, field := range spec.PartitionType(current).FieldList {
+	for i, field := range spec.PartitionType(current).FieldList {
+		if _, void := spec.Field(i).Transform.(iceberg.VoidTransform); void {
+			continue // null by definition: a v1 table's removed field
+		}
 		if _, dropped := field.Type.(iceberg.UnknownType); !dropped {
 			continue
 		}
