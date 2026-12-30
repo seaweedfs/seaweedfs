@@ -3154,11 +3154,13 @@ func TestAnsweredUploadFailureCannotBypassAttemptBoundByHostname(t *testing.T) {
 	}))
 	defer sourceVolume.Close()
 
+	var uploads atomic.Int32
 	targetVolume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
+		uploads.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusConflict)
 		fmt.Fprint(w, `{"error":"checksum failed"}`)
@@ -3211,9 +3213,8 @@ func TestAnsweredUploadFailureCannotBypassAttemptBoundByHostname(t *testing.T) {
 		}()
 		select {
 		case fetchErr := <-done:
-			if fetchErr == nil {
-				t.Fatal("fetchAndWrite succeeded despite the target answering 409")
-			}
+			require.ErrorContains(t, fetchErr, "checksum failed")
+			require.NotZero(t, uploads.Swap(0), "the target answered the upload")
 		case <-time.After(10 * time.Second):
 			t.Fatal("fetchAndWrite kept retrying an answered upload failure because the target host contains a transient keyword")
 		}
@@ -3242,9 +3243,8 @@ func TestAnsweredUploadFailureCannotBypassAttemptBoundByHostname(t *testing.T) {
 		}()
 		select {
 		case uploadErr := <-done:
-			if uploadErr == nil {
-				t.Fatal("uploadManifestChunk succeeded despite the target answering 409")
-			}
+			require.ErrorContains(t, uploadErr, "checksum failed")
+			require.NotZero(t, uploads.Swap(0), "the target answered the upload")
 		case <-time.After(10 * time.Second):
 			t.Fatal("uploadManifestChunk kept retrying an answered upload failure because the target host contains a transient keyword")
 		}
