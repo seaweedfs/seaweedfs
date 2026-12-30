@@ -92,8 +92,27 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 	option.mountsLock.RLock()
 	later := maps.Clone(option.mappings.GetMappings())
 	option.mountsLock.RUnlock()
+	// A filer stamps changes up to half a second ahead of its clock.
+	startedAtNs := time.Now().Add(time.Second).UnixNano()
 
-	handleCreateBucket := func(entry *filer_pb.Entry) error {
+	// keepLaterMounts puts them into a table of the log that took the place of
+	// replaced. A table that had the mount or has it is where the replay comes to
+	// it, so a table without it from then on has it unmounted. So has one written
+	// since the start. The time of the mount does not tell: the gateway writes
+	// the table some time after the creation of the bucket.
+	keepLaterMounts := func(resp *filer_pb.SubscribeMetadataResponse, replaced, mappings *remote_pb.RemoteStorageMapping) {
+		for bucket, mount := range later {
+			had, has := replaced.Mappings[bucket], mappings.Mappings[bucket]
+			if had.GetMountedAtNs() == mount.MountedAtNs || has.GetMountedAtNs() >= mount.MountedAtNs || eventTimeNs(resp) >= max(startedAtNs, mount.MountedAtNs) {
+				delete(later, bucket)
+			} else {
+				// Also in place of an earlier mount of the bucket.
+				mappings.Mappings[bucket] = mount
+			}
+		}
+	}
+
+	handleCreateBucket := func(entry *filer_pb.Entry, createdAtNs int64) error {
 		if !entry.IsDirectory {
 			return nil
 		}
@@ -101,7 +120,7 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 			// this directory is imported from "remote.mount.buckets" or "remote.mount"
 			return nil
 		}
-		remoteConf, remoteLocation, err := option.mountNewBucket(entry.Name)
+		remoteConf, remoteLocation, err := option.mountNewBucket(entry.Name, createdAtNs)
 		if remoteLocation == nil || err != nil {
 			return err
 		}
@@ -188,18 +207,7 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 				}
 				// An unreadable old table is logged, and tells nothing.
 				replaced, _ := filer.UnmarshalRemoteStorageMappings(message.OldEntry.GetContent())
-				for bucket, mount := range later {
-					// A table that had the mount or has it is where the replay
-					// comes to it, so a table without it from then on has it
-					// unmounted.
-					had, has := replaced.Mappings[bucket], newMappings.Mappings[bucket]
-					if had.GetMountedAtNs() == mount.MountedAtNs || has.GetMountedAtNs() >= mount.MountedAtNs || !beforeMount(resp, mount) {
-						delete(later, bucket)
-					} else {
-						// Also in place of an earlier mount of the bucket.
-						newMappings.Mappings[bucket] = mount
-					}
-				}
+				keepLaterMounts(resp, replaced, newMappings)
 				option.applyOwnMounts(newMappings)
 				option.mappings = newMappings
 			}
@@ -217,14 +225,9 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 					PrimaryBucketStorageName: option.mappings.PrimaryBucketStorageName,
 					Mappings:                 map[string]*remote_pb.RemoteStorageLocation{},
 				}
-				option.applyOwnMounts(option.mappings)
-				// The replay has come to what the deleted table held.
 				deleted, _ := filer.UnmarshalRemoteStorageMappings(message.OldEntry.GetContent())
-				for bucket, mount := range later {
-					if deleted.Mappings[bucket].GetMountedAtNs() == mount.MountedAtNs {
-						delete(later, bucket)
-					}
-				}
+				keepLaterMounts(resp, deleted, option.mappings)
+				option.applyOwnMounts(option.mappings)
 			}
 			if strings.HasSuffix(message.OldEntry.Name, filer.REMOTE_STORAGE_CONF_SUFFIX) {
 				conf := &remote_pb.RemoteConf{}
@@ -260,7 +263,7 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 				if isSystemPath(message.NewParentPath, message.NewEntry.Name) {
 					return nil
 				}
-				return handleCreateBucket(message.NewEntry)
+				return handleCreateBucket(message.NewEntry, eventTimeNs(resp))
 			}
 			if isMultipartUploadFile(message.NewParentPath, message.NewEntry.Name) {
 				return nil
@@ -392,7 +395,7 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 					if isSystemPath(resp.Directory, message.OldEntry.Name) || isSystemPath(message.NewParentPath, message.NewEntry.Name) {
 						return nil
 					}
-					if err := handleCreateBucket(message.NewEntry); err != nil {
+					if err := handleCreateBucket(message.NewEntry, eventTimeNs(resp)); err != nil {
 						return err
 					}
 					if err := handleDeleteBucket(message.OldEntry); err != nil {
@@ -759,7 +762,7 @@ func releaseGatewayRenamedSource(filerSource filer_pb.FilerClient, option *Remot
 // mountNewBucket mounts a bucket that was created locally, before its events
 // are followed, and returns where. A nil location means the bucket is not to be
 // created on a remote storage.
-func (option *RemoteGatewayOptions) mountNewBucket(name string) (*remote_pb.RemoteConf, *remote_pb.RemoteStorageLocation, error) {
+func (option *RemoteGatewayOptions) mountNewBucket(name string, createdAtNs int64) (*remote_pb.RemoteConf, *remote_pb.RemoteStorageLocation, error) {
 	option.mountsLock.Lock()
 	defer option.mountsLock.Unlock()
 
@@ -807,6 +810,8 @@ func (option *RemoteGatewayOptions) mountNewBucket(name string) (*remote_pb.Remo
 			Name:   *option.createBucketAt,
 			Bucket: bucketName,
 			Path:   "/",
+			// tells a replay what is from before the bucket
+			MountedAtNs: createdAtNs,
 		}
 		// need to add new mapping here before getting updates from metadata tailing
 		option.mappings.Mappings[string(bucketPath)] = remoteLocation
@@ -832,7 +837,9 @@ func (option *RemoteGatewayOptions) addOwnMount(bucketPath string, mount *remote
 func (option *RemoteGatewayOptions) applyOwnMounts(mappings *remote_pb.RemoteStorageMapping) {
 	for bucket, mounts := range option.ownMounts {
 		has, wrote := mappings.Mappings[bucket], mounts[0]
-		if has.GetName() == wrote.GetName() && has.GetBucket() == wrote.GetBucket() && has.GetPath() == wrote.GetPath() {
+		// The same place at an earlier time is the mount of a bucket deleted since.
+		earlier := has.GetMountedAtNs() != 0 && has.GetMountedAtNs() < wrote.GetMountedAtNs()
+		if !earlier && has.GetName() == wrote.GetName() && has.GetBucket() == wrote.GetBucket() && has.GetPath() == wrote.GetPath() {
 			if mounts = mounts[1:]; len(mounts) == 0 {
 				delete(option.ownMounts, bucket)
 				continue

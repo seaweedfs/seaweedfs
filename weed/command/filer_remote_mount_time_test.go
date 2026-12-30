@@ -3,6 +3,7 @@ package command
 import (
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -116,7 +117,7 @@ func TestGatewayKnowsALaterMountWhenItReplaysTheMountTable(t *testing.T) {
 	}
 	for name, tables := range map[string][]table{
 		"a table from before the mount":             {{content, 90, true}, {content, 99, true}, {withBucket, 99, true}},
-		"a table from after an unmount":             {{content, 101, false}},
+		"a table written after the start":           {{content, 101, true}, {content, time.Now().Add(time.Hour).UnixNano(), false}},
 		"a table of an earlier mount of the bucket": {{earlier, 40, true}, {content, 50, true}, {withBucket, 99, true}},
 		// The time of a mount is a little ahead, so the next change can seem older.
 		"unmounted right after the mount": {{withBucket, 98, true}, {content, 99, false}},

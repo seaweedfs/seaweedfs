@@ -323,3 +323,86 @@ func TestNewBucketGoesToTheOnlyMountedStorage(t *testing.T) {
 	require.NoError(t, process(folderEvent("/buckets", "gold")))
 	require.Equal(t, tableStorage, option.mountOf("/buckets/gold").GetName())
 }
+
+// A stream that starts again replays events from before a bucket was created
+// again. They neither take its mount nor reach its remote bucket.
+func TestReplayKeepsTheMountsOfTheGateway(t *testing.T) {
+	option, fake, process := newTableGateway(t, map[string]*remote_pb.RemoteStorageLocation{})
+	*option.createBucketRandomSuffix = true
+	at := func(tsNs int64, resp *filer_pb.SubscribeMetadataResponse) *filer_pb.SubscribeMetadataResponse {
+		resp.TsNs = tsNs
+		return resp
+	}
+	remove := &filer_pb.SubscribeMetadataResponse{Directory: "/buckets", EventNotification: &filer_pb.EventNotification{
+		OldEntry: &filer_pb.Entry{Name: "gold", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}},
+	}}
+	empty := fake.table
+	require.NoError(t, process(at(10, folderEvent("/buckets", "gold"))))
+	first := fake.table
+	require.NoError(t, process(at(20, remove)))
+	require.NoError(t, process(at(30, folderEvent("/buckets", "gold"))))
+	mount := option.mountOf("/buckets/gold")
+
+	mappings, err := filer.UnmarshalRemoteStorageMappings(fake.table)
+	require.NoError(t, err)
+	mappings.PrimaryBucketStorageName = tableStorage
+	option.mappings, option.ownMounts = mappings, nil
+	process, err = option.makeBucketedEventProcessor(nil)
+	require.NoError(t, err)
+	for _, resp := range []*filer_pb.SubscribeMetadataResponse{
+		at(5, tableEvent(empty)), at(10, folderEvent("/buckets", "gold")), at(15, tableEvent(first)), at(20, remove), at(25, tableEvent(empty)),
+		at(30, folderEvent("/buckets", "gold")), at(35, tableEvent(empty)), at(40, tableEvent(fake.table)),
+	} {
+		require.NoError(t, process(resp))
+		require.Equal(t, mount.Bucket, option.mountOf("/buckets/gold").GetBucket(), "after the event at %d", resp.TsNs)
+	}
+	require.NoError(t, process(at(50, tableEvent(empty))))
+	require.Nil(t, option.mountOf("/buckets/gold"), "unmounted after all")
+}
+
+// The table of a new bucket is written some time after its creation, and one that
+// is written for another bucket in between does not have it. A replay that starts
+// there still knows the mount.
+func TestReplayOfATableBetweenACreationAndItsMount(t *testing.T) {
+	option, fake, process := newTableGateway(t, map[string]*remote_pb.RemoteStorageLocation{
+		"/buckets/gold": {Name: tableStorage, Bucket: "gold-1", Path: "/", MountedAtNs: 30},
+	})
+	require.NoError(t, process(tableChange(nil, nil, 35)))
+	require.Equal(t, "gold-1", option.mountOf("/buckets/gold").GetBucket())
+	require.NoError(t, process(&filer_pb.SubscribeMetadataResponse{Directory: filer.DirectoryEtcRemote, TsNs: 36, EventNotification: &filer_pb.EventNotification{
+		OldEntry: &filer_pb.Entry{Name: filer.REMOTE_STORAGE_MOUNT_FILE},
+	}}))
+	require.Equal(t, "gold-1", option.mountOf("/buckets/gold").GetBucket(), "the table was deleted before the mount")
+	require.NoError(t, process(tableChange(nil, fake.table, 40)))
+	require.NoError(t, process(tableChange(fake.table, nil, 50)))
+	require.Nil(t, option.mountOf("/buckets/gold"))
+}
+
+// A creation that is tried again is one mount, which one table brings.
+func TestUnmountAfterACreationTriedAgain(t *testing.T) {
+	option, fake, process := newTableGateway(t, map[string]*remote_pb.RemoteStorageLocation{})
+	fake.full = true
+	require.Error(t, process(folderEvent("/buckets", "gold")))
+	require.Error(t, process(folderEvent("/buckets", "gold")))
+	fake.full = false
+	require.NoError(t, process(folderEvent("/buckets", "gold")))
+	require.NoError(t, process(tableChange(nil, fake.table, 2)))
+	require.NoError(t, process(tableChange(fake.table, nil, 3)))
+	require.Nil(t, option.mountOf("/buckets/gold"))
+}
+
+// Without the random suffix a bucket that is created again has the same place on
+// the remote, and only the time tells its mount from the one before.
+func TestTableOfTheDeletedBucketDoesNotBringTheNewMount(t *testing.T) {
+	option, _, process := newTableGateway(t, map[string]*remote_pb.RemoteStorageLocation{})
+	first, err := proto.Marshal(&remote_pb.RemoteStorageMapping{Mappings: map[string]*remote_pb.RemoteStorageLocation{
+		"/buckets/gold": {Name: tableStorage, Bucket: "gold", Path: "/", MountedAtNs: 10},
+	}})
+	require.NoError(t, err)
+	create := folderEvent("/buckets", "gold")
+	create.TsNs = 30
+	require.NoError(t, process(create))
+	require.NoError(t, process(tableChange(first, first, 31)))
+	require.NoError(t, process(tableChange(first, nil, 32)))
+	require.Equal(t, int64(30), option.mountOf("/buckets/gold").GetMountedAtNs())
+}
