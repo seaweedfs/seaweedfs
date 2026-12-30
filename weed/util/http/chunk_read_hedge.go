@@ -1,6 +1,7 @@
 package http
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -128,6 +129,30 @@ type attemptResult struct {
 	n         int
 	retryable bool
 	err       error
+}
+
+// ReadWholeChunk makes one hedgedChunkPass over urls for a whole chunk whose
+// size the caller does not know. All of it comes from one response that ended
+// well: a volume server finds out that a chunk is damaged only once it has sent
+// most of it, so what a failed response brought is not used. selectJwt is called
+// for each request, as a token may expire while a request before it is stuck.
+func ReadWholeChunk(ctx context.Context, urls []string, selectJwt func() string, cipherKey []byte, isGzipped bool) (data []byte, failed bool, retryable bool, err error) {
+	if len(urls) == 0 {
+		return nil, false, false, errors.New("no location to read the chunk from")
+	}
+	var whole atomic.Pointer[bytes.Buffer]
+	_, failed, retryable, err = hedgedChunkPass(ctx, urls, nil, &readHedges{}, func(attemptCtx context.Context, url string, _ []byte, progress *chunkProgress) (int, bool, error) {
+		body := &bytes.Buffer{}
+		r, e := readUrlAsStream(attemptCtx, AppendQueryParameter(url, "readDeleted", "true"), selectJwt(), cipherKey, isGzipped, true, 0, 0, func(data []byte) { body.Write(data) }, progress)
+		if e == nil {
+			whole.CompareAndSwap(nil, body)
+		}
+		return 0, r, e
+	})
+	if err != nil {
+		return nil, failed, retryable, err
+	}
+	return whole.Load().Bytes(), failed, false, nil
 }
 
 // hedgedChunkPass makes one pass over urls for a chunk read into buffer.
