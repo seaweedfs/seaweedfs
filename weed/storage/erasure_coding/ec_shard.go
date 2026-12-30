@@ -68,6 +68,7 @@ type EcVolumeShard struct {
 	dir         string
 	ecdFile     *os.File
 	ecdFileSize int64
+	reads       *backend.DiskReads
 	DiskType    types.DiskType
 }
 
@@ -90,6 +91,7 @@ func NewEcVolumeShard(diskType types.DiskType, dirname string, collection string
 		return nil, fmt.Errorf("can not stat ec volume shard %s%s: %v", baseFileName, ToExt(int(shardId)), statErr)
 	}
 	v.ecdFileSize = ecdFi.Size()
+	v.reads = backend.DiskReadsOf(dirname)
 
 	v.Mount()
 
@@ -176,6 +178,10 @@ func (shard *EcVolumeShard) Destroy() {
 }
 
 func (shard *EcVolumeShard) ReadAt(buf []byte, offset int64) (int, error) {
+	if err := shard.reads.Begin(); err != nil {
+		return 0, err
+	}
+	defer shard.reads.End()
 	n, err := shard.ecdFile.ReadAt(buf, offset)
 	if err == io.EOF && n == len(buf) {
 		err = nil

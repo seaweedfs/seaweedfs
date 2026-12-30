@@ -30,8 +30,11 @@ type DiskTag struct {
 	Type           string `protobuf:"bytes,3,opt,name=type,proto3" json:"type,omitempty"`
 	MaxVolumeCount int64  `protobuf:"varint,4,opt,name=max_volume_count,json=maxVolumeCount,proto3" json:"max_volume_count,omitempty"`
 	// capacity of the filesystem holding this disk, in bytes (0 if unknown)
-	TotalBytes    uint64 `protobuf:"varint,6,opt,name=total_bytes,json=totalBytes,proto3" json:"total_bytes,omitempty"`
-	FreeBytes     uint64 `protobuf:"varint,7,opt,name=free_bytes,json=freeBytes,proto3" json:"free_bytes,omitempty"`
+	TotalBytes uint64 `protobuf:"varint,6,opt,name=total_bytes,json=totalBytes,proto3" json:"total_bytes,omitempty"`
+	FreeBytes  uint64 `protobuf:"varint,7,opt,name=free_bytes,json=freeBytes,proto3" json:"free_bytes,omitempty"`
+	// a write to this disk has been running for several seconds: assign volumes
+	// on other disks while there are any
+	WriteStalled  bool `protobuf:"varint,8,opt,name=write_stalled,json=writeStalled,proto3" json:"write_stalled,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -106,6 +109,13 @@ func (x *DiskTag) GetFreeBytes() uint64 {
 		return x.FreeBytes
 	}
 	return 0
+}
+
+func (x *DiskTag) GetWriteStalled() bool {
+	if x != nil {
+		return x.WriteStalled
+	}
+	return false
 }
 
 type Heartbeat struct {
@@ -6009,7 +6019,7 @@ var File_master_proto protoreflect.FileDescriptor
 
 const file_master_proto_rawDesc = "" +
 	"\n" +
-	"\fmaster.proto\x12\tmaster_pb\x1a\x13volume_server.proto\"\xb4\x01\n" +
+	"\fmaster.proto\x12\tmaster_pb\x1a\x13volume_server.proto\"\xd9\x01\n" +
 	"\aDiskTag\x12\x17\n" +
 	"\adisk_id\x18\x01 \x01(\rR\x06diskId\x12\x12\n" +
 	"\x04tags\x18\x02 \x03(\tR\x04tags\x12\x12\n" +
@@ -6018,7 +6028,8 @@ const file_master_proto_rawDesc = "" +
 	"\vtotal_bytes\x18\x06 \x01(\x04R\n" +
 	"totalBytes\x12\x1d\n" +
 	"\n" +
-	"free_bytes\x18\a \x01(\x04R\tfreeBytes\"\xd0\f\n" +
+	"free_bytes\x18\a \x01(\x04R\tfreeBytes\x12#\n" +
+	"\rwrite_stalled\x18\b \x01(\bR\fwriteStalled\"\xd0\f\n" +
 	"\tHeartbeat\x12\x0e\n" +
 	"\x02ip\x18\x01 \x01(\tR\x02ip\x12\x12\n" +
 	"\x04port\x18\x02 \x01(\rR\x04port\x12\x1d\n" +

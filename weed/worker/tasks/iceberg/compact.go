@@ -12,6 +12,7 @@ import (
 	"math/big"
 	"os"
 	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -106,6 +107,10 @@ func (h *Handler) compactDataFiles(
 
 	specsByID := specByID(meta)
 	schema := meta.CurrentSchema()
+	manifestsSchema := manifestSchema(meta)
+	if err := checkManifestSpecs(manifests, specsByID, manifestsSchema); err != nil {
+		return fmt.Sprintf("compaction skipped: %v", err), nil, nil
+	}
 
 	// Collect data file entries from data manifests
 	var allEntries []iceberg.ManifestEntry
@@ -114,7 +119,7 @@ func (h *Handler) compactDataFiles(
 		if err != nil {
 			return "", nil, fmt.Errorf("read manifest %s: %w", mf.FilePath(), err)
 		}
-		entries, err := s3tables.ReadManifest(mf, manifestData, true, specsByID, schema)
+		entries, err := s3tables.ReadManifest(mf, manifestData, true, specsByID, manifestsSchema)
 		if err != nil {
 			return "", nil, fmt.Errorf("parse manifest %s: %w", mf.FilePath(), err)
 		}
@@ -132,7 +137,7 @@ func (h *Handler) compactDataFiles(
 			if err != nil {
 				return "", nil, fmt.Errorf("read delete manifest %s: %w", mf.FilePath(), err)
 			}
-			entries, err := s3tables.ReadManifest(mf, manifestData, true, specsByID, schema)
+			entries, err := s3tables.ReadManifest(mf, manifestData, true, specsByID, manifestsSchema)
 			if err != nil {
 				return "", nil, fmt.Errorf("parse delete manifest %s: %w", mf.FilePath(), err)
 			}
@@ -152,7 +157,7 @@ func (h *Handler) compactDataFiles(
 			if isPuffin(entry.DataFile()) {
 				continue
 			}
-			inScope, err := deleteInPredicateScope(entry, predicate, specsByID, schema)
+			inScope, err := deleteInPredicateScope(entry, predicate, specsByID, schema, manifestsSchema)
 			if err != nil {
 				return "", nil, err
 			}
@@ -175,7 +180,7 @@ func (h *Handler) compactDataFiles(
 		}
 
 		if len(eqDeleteEntries) > 0 {
-			eqDeleteGroups, err = collectEqualityDeletes(ctx, filerClient, bucketName, dataPath, eqDeleteEntries, schema, specsByID)
+			eqDeleteGroups, err = collectEqualityDeletes(ctx, filerClient, bucketName, dataPath, eqDeleteEntries, manifestsSchema, specsByID)
 			if err != nil {
 				return "", nil, fmt.Errorf("collect equality deletes: %w", err)
 			}
@@ -360,7 +365,10 @@ func (h *Handler) compactDataFiles(
 		// Only the equality deletes of the bin's partition (or unpartitioned
 		// ones) apply to it. When that cannot be told, the bin is left as it
 		// is rather than merged without deletes that may apply.
-		binEqDeleteGroups, scopeErr := eqDeleteGroupsForBin(eqDeleteGroups, bin, specsByID, schema)
+		binEqDeleteGroups, scopeErr := eqDeleteGroupsForBin(eqDeleteGroups, bin, specsByID, manifestsSchema)
+		if scopeErr == nil {
+			scopeErr = checkNullPartitions(eqDeleteGroups, bin, specsByID, schema, manifestsSchema)
+		}
 		if scopeErr != nil {
 			glog.Warningf("iceberg compact: bin %d (%d files) not compacted: %v", binIdx, len(bin.Entries), scopeErr)
 			goto binDone
@@ -551,7 +559,7 @@ func (h *Handler) compactDataFiles(
 			&manifestBuf,
 			version,
 			ps,
-			schema,
+			manifestsSchema,
 			newSnapID,
 			se.entries,
 		)
@@ -592,7 +600,7 @@ func (h *Handler) compactDataFiles(
 			allManifests = append(allManifests, deleteManifests...)
 		} else {
 			rewritten, names, err := rewriteDeleteManifestsWithout(ctx, filerClient, bucketName, dataPath, metaDir,
-				deleteManifests, consumed, version, specLookup, schema, newSnapID, artifactSuffix, &summary)
+				deleteManifests, consumed, version, specLookup, manifestsSchema, newSnapID, artifactSuffix, &summary)
 			for _, name := range names {
 				writtenArtifacts = append(writtenArtifacts, artifact{dir: metaDir, fileName: name})
 			}
@@ -1009,8 +1017,9 @@ type equalityDeleteGroup struct {
 // where filter keeps: an unpartitioned one always (it has no field a clause
 // could match, and applies to every partition), one whose scope cannot be
 // decided always (collectEqualityDeletes then refuses it rather than drop it),
-// a partitioned one when its partition matches.
-func deleteInPredicateScope(entry iceberg.ManifestEntry, predicate *partitionPredicate, specs map[int]iceberg.PartitionSpec, schema *iceberg.Schema) (bool, error) {
+// a partitioned one when its partition matches, or when a clause names a field
+// whose value may be lost (checkNullPartitions then leaves its bins alone).
+func deleteInPredicateScope(entry iceberg.ManifestEntry, predicate *partitionPredicate, specs map[int]iceberg.PartitionSpec, current, schema *iceberg.Schema) (bool, error) {
 	if predicate == nil {
 		return true, nil
 	}
@@ -1021,7 +1030,12 @@ func deleteInPredicateScope(entry iceberg.ManifestEntry, predicate *partitionPre
 	if scope.global {
 		return true, nil
 	}
-	return predicate.Matches(specs[int(entry.DataFile().SpecID())], entry.DataFile().Partition())
+	spec := specs[int(entry.DataFile().SpecID())]
+	lost := lostPartitionFields(spec, scope.partKey, current)
+	if slices.ContainsFunc(predicate.Clauses, func(c whereClause) bool { return slices.Contains(lost, c.Field) }) {
+		return true, nil
+	}
+	return predicate.Matches(spec, entry.DataFile().Partition())
 }
 
 // collectEqualityDeletes reads equality delete Parquet files and returns groups

@@ -16,7 +16,12 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 )
 
+// planningIndexVersion goes up when the same table can get another answer than
+// before, so that one cached by an older version is computed again.
+const planningIndexVersion = 1
+
 type planningIndex struct {
+	Version           int                            `json:"version,omitempty"`
 	SnapshotID        int64                          `json:"snapshotId"`
 	ManifestList      string                         `json:"manifestList,omitempty"`
 	UpdatedAtMs       int64                          `json:"updatedAtMs"`
@@ -155,7 +160,7 @@ func tableDataPath(bucketName, tablePath, metadataLocation string) string {
 }
 
 func (idx *planningIndex) matchesSnapshot(meta table.Metadata) bool {
-	if idx == nil {
+	if idx == nil || idx.Version != planningIndexVersion {
 		return false
 	}
 	currentSnap := meta.CurrentSnapshot()
@@ -216,7 +221,7 @@ func mergePlanningIndexSections(index, existing *planningIndex) *planningIndex {
 	if index == nil || existing == nil {
 		return index
 	}
-	if index.SnapshotID != existing.SnapshotID || index.ManifestList != existing.ManifestList {
+	if index.Version != existing.Version || index.SnapshotID != existing.SnapshotID || index.ManifestList != existing.ManifestList {
 		return index
 	}
 	if index.Compaction == nil && existing.Compaction != nil {
@@ -246,10 +251,11 @@ func buildPlanningIndexFromManifests(
 	}
 
 	index := &planningIndex{
+		Version:           planningIndexVersion,
 		SnapshotID:        currentSnap.SnapshotID,
 		ManifestList:      currentSnap.ManifestList,
 		UpdatedAtMs:       time.Now().UnixMilli(),
-		DataManifestCount: countDataManifests(manifests),
+		DataManifestCount: countDataManifests(writableManifests(manifests, meta)),
 	}
 
 	if operationRequested(ops, "compact") {
@@ -269,7 +275,7 @@ func buildPlanningIndexFromManifests(
 	if operationRequested(ops, "rewrite_manifests") {
 		eligible := index.DataManifestCount >= config.MinManifestsToRewrite
 		if eligible && predicate != nil {
-			inScope, err := countDataManifestsInScope(ctx, filerClient, bucketName, dataPath, manifests, meta, predicate, config.MinManifestsToRewrite)
+			inScope, err := countDataManifestsInScope(ctx, filerClient, bucketName, dataPath, writableManifests(manifests, meta), meta, predicate, config.MinManifestsToRewrite)
 			if err != nil {
 				return nil, err
 			}
@@ -285,10 +291,13 @@ func buildPlanningIndexFromManifests(
 	return index, nil
 }
 
+// persistPlanningIndex stores an index computed from the record that held
+// versionToken. A commit since then, such as a schema change, may keep the
+// snapshot but change the answer, so the index is dropped.
 func persistPlanningIndex(
 	ctx context.Context,
 	client filer_pb.SeaweedFilerClient,
-	bucketName, tablePath string,
+	bucketName, tablePath, versionToken string,
 	index *planningIndex,
 ) error {
 	if index == nil {
@@ -314,6 +323,9 @@ func persistPlanningIndex(
 		plan := *index
 		merged := &plan
 		if existingState, err := parseTableMetadataEnvelope(existingXattr, bucketName, tablePath); err == nil {
+			if existingState.VersionToken != versionToken {
+				return s3tables.ErrConcurrentUpdate
+			}
 			merged = mergePlanningIndexSections(merged, existingState.PlanningIndex)
 		}
 

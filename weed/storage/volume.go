@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
@@ -75,6 +76,9 @@ type Volume struct {
 	asyncWorkerClosed bool
 
 	pendingWrites pendingWrites
+	// writingSince is when the write, delete or batch that holds
+	// dataFileSyncLock began, in unix nanoseconds, and 0 without one.
+	writingSince atomic.Int64
 
 	lastModifiedTsSeconds    uint64         // unix time in seconds
 	lastAppendAtNs           uint64         // unix time in nanoseconds
@@ -389,13 +393,17 @@ func (v *Volume) SyncToDisk() (err error) {
 	if nm != nil {
 		if syncErr := nm.Sync(); syncErr != nil {
 			glog.Warningf("Volume Close fail to sync volume idx %d", v.Id)
+			v.checkReadOnlyDisk(syncErr)
 			err = errors.Join(err, syncErr)
 		}
 	}
 	if backend != nil {
 		if syncErr := backend.Sync(); syncErr != nil {
 			glog.Warningf("Volume Close fail to sync volume %d", v.Id)
+			v.checkReadOnlyDisk(syncErr)
 			err = errors.Join(err, syncErr)
+		} else {
+			v.checkSyncError(nil)
 		}
 	}
 	v.dataFileAccessLock.Lock()
@@ -457,6 +465,14 @@ func (v *Volume) swapDataBackendLocked(newBackend backend.BackendStorageFile, ha
 	v.DataBackend = newBackend
 	v.hasRemoteFile.Store(hasRemoteFile)
 	v.useDatReadMode()
+}
+
+// LoadGeneration changes when the volume's files are replaced or read again, as by
+// a vacuum. It waits for one that is replacing them.
+func (v *Volume) LoadGeneration() uint64 {
+	v.dataFileAccessLock.RLock()
+	defer v.dataFileAccessLock.RUnlock()
+	return v.loadGeneration.Load()
 }
 
 func (v *Volume) useDatReadMode() {
@@ -898,6 +914,7 @@ func (v *Volume) ReadOnlyReasons() (readOnly, noWriteOrDelete, noWriteCanDelete,
 	// The location is attached when the volume joins a disk location, which is
 	// after NewVolume hands it back.
 	diskSpaceLow = v.location != nil && v.location.isDiskSpaceLow.Load()
+	noWriteOrDelete = noWriteOrDelete || v.location != nil && v.location.turnedReadOnly.Load() > 0
 	return noWriteOrDelete || noWriteCanDelete || diskSpaceLow, noWriteOrDelete, noWriteCanDelete, diskSpaceLow
 }
 
@@ -906,6 +923,26 @@ func (v *Volume) ReadOnlyReasons() (readOnly, noWriteOrDelete, noWriteCanDelete,
 func (v *Volume) reportedReadOnly() (readOnly, readOnlyCanDelete bool) {
 	readOnly, noWriteOrDelete, _, _ := v.ReadOnlyReasons()
 	return readOnly, readOnly && !noWriteOrDelete
+}
+
+// checkReadWriteError counts the errors that tell of a failing disk.
+func (v *Volume) checkReadWriteError(err error) {
+	v.IoErrorTracker.checkReadWriteError(err)
+	v.checkReadOnlyDisk(err)
+}
+
+// checkSyncError counts the syncs of the .dat that fail.
+func (v *Volume) checkSyncError(err error) {
+	v.IoErrorTracker.checkSyncError(err)
+	v.checkReadOnlyDisk(err)
+}
+
+// checkReadOnlyDisk stops the writes to all volumes of a disk when one finds
+// the filesystem read-only.
+func (v *Volume) checkReadOnlyDisk(err error) {
+	if errors.Is(err, syscall.EROFS) && v.location != nil {
+		v.location.foundReadOnly()
+	}
 }
 
 var errVolumeUnavailable = errors.New("volume unavailable")

@@ -88,6 +88,8 @@ type FilerSink struct {
 	targetCipher atomic.Pointer[bool]
 	linkLocks    *util.LockTable[string] // by source link id
 	twoWay       bool                    // another sync runs back from the target
+	// disableErrorRetry returns a lasting chunk error to a caller that logs it and moves on
+	disableErrorRetry bool
 }
 
 func init() {
@@ -182,6 +184,13 @@ func (fs *FilerSink) SetUploader(uploader *operation.Uploader) {
 // Must be called during initialization, before any replication goroutines start.
 func (fs *FilerSink) SetTwoWay(twoWay bool) {
 	fs.twoWay = twoWay
+}
+
+// SetDisableErrorRetry tells the sink that its caller logs a failed entry and
+// moves on. Must be called during initialization, before any replication
+// goroutines start.
+func (fs *FilerSink) SetDisableErrorRetry(disableErrorRetry bool) {
+	fs.disableErrorRetry = disableErrorRetry
 }
 
 // SetFilerJwtProvider sets the filer API credential for proxied chunk writes.

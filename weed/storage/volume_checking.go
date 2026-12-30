@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
+	"sync"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -53,34 +55,95 @@ func (v *Volume) openIndex() (*os.File, int64, error) {
 	return idxFile, idxStat.Size(), nil
 }
 
+// scrubHoldsLock keeps a vacuum waiting for a scrub on Windows, where files that
+// are open cannot be replaced or removed.
+const scrubHoldsLock = runtime.GOOS == "windows"
+
 // ScrubIndex checks the volume's index for issues.
 func (v *Volume) ScrubIndex() (int64, []error) {
 	v.dataFileAccessLock.RLock()
-	defer v.dataFileAccessLock.RUnlock()
+	unlock := sync.OnceFunc(v.dataFileAccessLock.RUnlock)
+	defer unlock()
 
 	idxFile, idxFileSize, err := v.openIndex()
 	if err != nil {
 		return 0, []error{err}
 	}
 	defer idxFile.Close()
-
-	return idx.CheckIndexFile(idxFile, idxFileSize, v.Version())
+	version := v.Version()
+	if !scrubHoldsLock {
+		unlock()
+	}
+	return idx.CheckIndexFile(io.NewSectionReader(idxFile, 0, idxFileSize), idxFileSize, version)
 }
 
-// scrubVolumeData checks a volume content + index for issues.
-func (v *Volume) scrubVolumeData(idxFile *os.File, idxFileSize int64) (int64, []error) {
-	if v.DataBackend == nil {
-		return 0, []error{fmt.Errorf("volume %d has no data backend", v.Id)}
-	}
+// volumeScrub checks a volume's content and index as they were when it was opened.
+// It takes minutes for a large volume. A write that waited for it would hold up all
+// reads behind it, so it has files of its own and needs no lock: writes append
+// past the sizes it knows, and a vacuum puts other files in the place of these.
+type volumeScrub struct {
+	volumeId    needle.VolumeId
+	version     needle.Version
+	idxFile     *os.File
+	idxFileSize int64
+	dataBackend backend.BackendStorageFile
+	dataSize    int64
+	dataFile    *os.File // nil on a remote tier, where the scrub reads the volume's own backend
+}
 
+// openScrub is for a caller that holds dataFileSyncLock, without which the .dat can
+// have a record that the index has not yet, and dataFileAccessLock.
+func (v *Volume) openScrub() (*volumeScrub, error) {
+	if v.DataBackend == nil {
+		return nil, fmt.Errorf("volume %d has no data backend", v.Id)
+	}
+	dataSize, _, err := v.DataBackend.GetStat()
+	if err != nil {
+		return nil, fmt.Errorf("failed to stat data file for volume %d: %w", v.Id, err)
+	}
+	s := &volumeScrub{volumeId: v.Id, version: v.Version(), dataBackend: v.DataBackend, dataSize: dataSize}
+	if s.idxFile, s.idxFileSize, err = v.openIndex(); err != nil {
+		return nil, err
+	}
+	if backend.OsFile(v.DataBackend) != nil {
+		if s.dataFile, err = backend.OpenVolumeFile(v.DataBackend.Name(), os.O_RDONLY); err != nil {
+			s.idxFile.Close()
+			return nil, fmt.Errorf("failed to open data file for volume %d: %w", v.Id, err)
+		}
+		dataBackend := backend.NewDiskFile(s.dataFile)
+		dataBackend.UseDatReadMode(v.IsReadOnly)
+		s.dataBackend = dataBackend
+	}
+	return s, nil
+}
+
+func (s *volumeScrub) close() {
+	s.idxFile.Close()
+	if s.dataFile != nil {
+		s.dataBackend.Close()
+	}
+}
+
+// datHead is a .dat that ends where it did when a scrub opened it.
+type datHead struct {
+	backend.BackendStorageFile
+	size int64
+}
+
+func (d datHead) ReadAt(p []byte, off int64) (int, error) {
+	return io.NewSectionReader(d.BackendStorageFile, 0, d.size).ReadAt(p, off)
+}
+
+func (s *volumeScrub) run() (int64, []error) {
 	// full scrubbing means also scrubbing the index
 	var count int64
-	_, errs := idx.CheckIndexFile(idxFile, idxFileSize, v.Version())
+	idxFile := io.NewSectionReader(s.idxFile, 0, s.idxFileSize)
+	_, errs := idx.CheckIndexFile(idxFile, s.idxFileSize, s.version)
 
 	// read and check every indexed needle
 	var totalRead int64
-	version := v.Version()
-	cacheDropper := backend.NewReadCacheDropper(backend.OsFile(v.DataBackend), backend.BackgroundOpScrub, false)
+	dat := datHead{s.dataBackend, s.dataSize}
+	cacheDropper := backend.NewReadCacheDropper(s.dataFile, backend.BackgroundOpScrub, false)
 	defer cacheDropper.Close()
 	err := idx.WalkIndexFile(idxFile, 0, func(id types.NeedleId, offset types.Offset, size types.Size) error {
 		count++
@@ -91,18 +154,18 @@ func (v *Volume) scrubVolumeData(idxFile *os.File, idxFileSize int64) (int64, []
 		}
 		physicalSize := types.Size(size.Raw())
 		// compute the actual size of the needle in disk, including needle header, body and alignment padding.
-		actualSize := int64(needle.GetActualSize(physicalSize, version))
+		actualSize := int64(needle.GetActualSize(physicalSize, s.version))
 
 		n := needle.Needle{}
-		readErr := n.ReadData(v.DataBackend, offset.ToActualOffset(), physicalSize, version)
+		readErr := n.ReadData(dat, offset.ToActualOffset(), physicalSize, s.version)
 		cacheDropper.Done(offset.ToActualOffset(), actualSize)
 		if err := readErr; err != nil {
-			errs = append(errs, fmt.Errorf("failed to read needle %d on volume %d: %v", id, v.Id, err))
+			errs = append(errs, fmt.Errorf("failed to read needle %d on volume %d: %v", id, s.volumeId, err))
 		} else if n.Id != id {
 			// The data CRC does not cover the header: a damaged needle id still
 			// reads clean while every live-needle lookup on this replica keeps
 			// finding the index key here.
-			errs = append(errs, fmt.Errorf("index key %v does not match needle's Id %v on volume %d", id, n.Id, v.Id))
+			errs = append(errs, fmt.Errorf("index key %v does not match needle's Id %v on volume %d", id, n.Id, s.volumeId))
 		}
 
 		totalRead += actualSize
@@ -114,16 +177,10 @@ func (v *Volume) scrubVolumeData(idxFile *os.File, idxFileSize int64) (int64, []
 
 	// check total volume file size
 	wantSize := totalRead + super_block.SuperBlockSize
-	dataSize, _, err := v.DataBackend.GetStat()
-
-	if err != nil {
-		errs = append(errs, fmt.Errorf("failed to stat data file for volume %d: %v", v.Id, err))
-	} else {
-		if dataSize < wantSize {
-			errs = append(errs, fmt.Errorf("data file for volume %d is smaller (%d) than the %d needles it contains (%d)", v.Id, dataSize, count, wantSize))
-		} else if dataSize != wantSize {
-			errs = append(errs, fmt.Errorf("data file size for volume %d (%d) doesn't match the size for %d needles read (%d)", v.Id, dataSize, count, wantSize))
-		}
+	if s.dataSize < wantSize {
+		errs = append(errs, fmt.Errorf("data file for volume %d is smaller (%d) than the %d needles it contains (%d)", s.volumeId, s.dataSize, count, wantSize))
+	} else if s.dataSize != wantSize {
+		errs = append(errs, fmt.Errorf("data file size for volume %d (%d) doesn't match the size for %d needles read (%d)", s.volumeId, s.dataSize, count, wantSize))
 	}
 
 	return count, errs
@@ -131,16 +188,21 @@ func (v *Volume) scrubVolumeData(idxFile *os.File, idxFileSize int64) (int64, []
 
 // Scrub checks the entire volume content for issues.
 func (v *Volume) Scrub() (int64, []error) {
+	v.dataFileSyncLock.Lock()
 	v.dataFileAccessLock.RLock()
-	defer v.dataFileAccessLock.RUnlock()
+	unlock := sync.OnceFunc(v.dataFileAccessLock.RUnlock)
+	defer unlock()
 
-	idxFile, idxFileSize, err := v.openIndex()
+	s, err := v.openScrub()
+	v.dataFileSyncLock.Unlock()
 	if err != nil {
 		return 0, []error{err}
 	}
-	defer idxFile.Close()
-
-	return v.scrubVolumeData(idxFile, idxFileSize)
+	defer s.close()
+	if s.dataFile != nil && !scrubHoldsLock {
+		unlock()
+	}
+	return s.run()
 }
 
 func CheckVolumeDataIntegrity(v *Volume, indexFile *os.File) (lastAppendAtNs uint64, err error) {
@@ -622,7 +684,10 @@ func findLastWriteAppendAtNs(v *Volume, indexFile *os.File, indexSize int64) (ui
 				dead[key] = struct{}{}
 				continue
 			}
-			needleOffset := findNeedleOffset(v.DataBackend, version, offset.ToActualOffset(), key, size)
+			needleOffset, err := findNeedleOffset(v.DataBackend, version, offset.ToActualOffset(), key, size)
+			if err != nil {
+				return 0, 0, err
+			}
 			if needleOffset < 0 {
 				continue
 			}
@@ -706,14 +771,18 @@ func countLiveIndexEntries(indexFile *os.File, indexSize int64, limit int) (int,
 // describes, or -1 when no needle there matches it. A .dat past
 // MaxPossibleVolumeSize wraps the 4-byte offsets in its .idx, so the needle can
 // sit one volume size further in; doCheckAndFixVolumeData retries the same way.
-func findNeedleOffset(datFile backend.BackendStorageFile, version needle.Version, offset int64, key types.NeedleId, size types.Size) int64 {
+// The error is for a read that was refused.
+func findNeedleOffset(datFile backend.BackendStorageFile, version needle.Version, offset int64, key types.NeedleId, size types.Size) (int64, error) {
 	for _, at := range []int64{offset, offset + int64(types.MaxPossibleVolumeSize)} {
 		n, _, _, err := needle.ReadNeedleHeader(datFile, version, at)
 		if err == nil && n.Id == key && n.Size == size {
-			return at
+			return at, nil
+		}
+		if errors.Is(err, backend.ErrDiskHangs) {
+			return -1, err
 		}
 	}
-	return -1
+	return -1, nil
 }
 
 // readNeedleAppendAtNs reads the append timestamp a version 3 needle carries

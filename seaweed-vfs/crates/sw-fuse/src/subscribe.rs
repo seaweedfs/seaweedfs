@@ -30,7 +30,7 @@ use crate::inode::{child_path, InodeMap};
 
 /// Spawn the follower on a dedicated thread (detached).
 pub fn spawn(
-    filer_addr: String,
+    filer: FilerClient,
     signature: i32,
     inodes: Arc<Mutex<InodeMap>>,
     handles: FileHandles,
@@ -49,7 +49,7 @@ pub fn spawn(
                     return;
                 }
             };
-            rt.block_on(run(filer_addr, signature, inodes, handles, notifier));
+            rt.block_on(run(filer, signature, inodes, handles, notifier));
         });
     if let Err(e) = res {
         log::error!("failed to spawn metadata follower: {e}");
@@ -57,7 +57,7 @@ pub fn spawn(
 }
 
 async fn run(
-    filer_addr: String,
+    filer: FilerClient,
     signature: i32,
     inodes: Arc<Mutex<InodeMap>>,
     handles: FileHandles,
@@ -75,7 +75,7 @@ async fn run(
     let mut since_ns = now_ns();
     loop {
         match follow(
-            &filer_addr,
+            &filer,
             signature,
             epoch,
             &mut since_ns,
@@ -94,7 +94,7 @@ async fn run(
 }
 
 async fn follow(
-    filer_addr: &str,
+    filer: &FilerClient,
     signature: i32,
     epoch: i64,
     since_ns: &mut i64,
@@ -102,7 +102,8 @@ async fn follow(
     handles: &FileHandles,
     notifier: &Notifier,
 ) -> Result<()> {
-    let mut client = FilerClient::connect(filer_addr).await?;
+    let filer_addr = filer.addr();
+    let mut client = filer.connect_to(filer_addr).await?;
     // Use our self-signature as the (non-zero) client id; only react to changes
     // from now on (existing state is read on demand).
     // The filer knows both front ends as clients of type "sw-vfs".

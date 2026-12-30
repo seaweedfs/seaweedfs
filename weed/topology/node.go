@@ -328,7 +328,8 @@ func (n *NodeImpl) inMaintenanceMode() bool {
 
 // AvailableSpaceFor is the free volume slots on this node for the option's disk
 // type. A data node in maintenance mode reports none: it is being drained, so
-// it is neither a volume-growth candidate nor reservable. A data node with more
+// it is neither a volume-growth candidate nor reservable. Slots on a stalled
+// disk do not count. A data node with more
 // volumes than slots also reports none, and racks, data centers and the
 // topology sum their children, so it cannot hide the free slots of others.
 func (n *NodeImpl) AvailableSpaceFor(option *VolumeGrowOption) int64 {
@@ -353,6 +354,9 @@ func (n *NodeImpl) AvailableSpaceFor(option *VolumeGrowOption) int64 {
 	}
 	freeVolumeSlotCount := atomic.LoadInt64(&t.maxVolumeCount) + atomic.LoadInt64(&t.remoteVolumeCount) - atomic.LoadInt64(&t.volumeCount)
 	freeVolumeSlotCount -= erasure_coding.VolumeSlots(atomic.LoadInt64(&t.ecShardCount))
+	if dn, ok := n.value.(*DataNode); ok {
+		freeVolumeSlotCount = dn.slotsOffStalledDisks(option.DiskType, freeVolumeSlotCount)
+	}
 	return max(0, freeVolumeSlotCount)
 }
 

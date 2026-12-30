@@ -196,6 +196,9 @@ func doFilerBackup(grpcDialOption grpc.DialOption, backupOption *FilerBackupOpti
 	}); ok {
 		tokenSink.SetFilerTokenSource(security.FilerAdminToken)
 	}
+	if filerSink, ok := dataSink.(*filersink.FilerSink); ok {
+		filerSink.SetDisableErrorRetry(*backupOption.disableErrorRetry)
+	}
 
 	if err := repl_util.InitializeSSEForReplication(filerSource); err != nil {
 		return resumeTsNs, fmt.Errorf("SSE initialization failed: %v", err)

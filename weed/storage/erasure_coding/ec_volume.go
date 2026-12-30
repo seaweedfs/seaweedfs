@@ -135,6 +135,9 @@ func (ev *EcVolume) CheckReadWriteError(err error) {
 		ev.noteIoError(err)
 		return
 	}
+	if errors.Is(err, backend.ErrDiskHangs) {
+		return // the disk was not asked
+	}
 	ev.clearIoError()
 }
 
@@ -1200,7 +1203,12 @@ func (ev *EcVolume) IntervalToShardIdAndOffset(interval Interval) (ShardId, int6
 }
 
 func (ev *EcVolume) FindNeedleFromEcx(needleId types.NeedleId) (offset types.Offset, size types.Size, err error) {
+	reads := backend.DiskReadsOf(ev.ecxActualDir)
+	if err = reads.Begin(); err != nil {
+		return
+	}
 	offset, size, err = SearchNeedleFromSortedIndex(ev.ecxFile, ev.ecxFileSize, needleId, nil)
+	reads.End()
 	if err != nil {
 		ev.CheckReadWriteError(err)
 		return

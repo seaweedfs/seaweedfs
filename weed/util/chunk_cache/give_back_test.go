@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -549,6 +550,58 @@ func TestAFrontFileThatFailedToResetOpensAgainForTheNextChunk(t *testing.T) {
 	}
 	if !layer.diskCaches[0].isOpen() {
 		t.Errorf("front file still closed")
+	}
+}
+
+// A file that failed to reset is closed, so another cache of the directory can
+// open it. The retry must not empty it under that one.
+func TestAFileThatFailedToResetIsLeftToTheCacheThatOpenedIt(t *testing.T) {
+	fileName := filepath.Join(t.TempDir(), "c0_2_0")
+	v, err := LoadOrCreateChunkCacheVolume(fileName, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.WriteNeedle(1, []byte("first")); err != nil {
+		t.Fatal(err)
+	}
+	// Closed first, so its index can be replaced on Windows too.
+	v.Shutdown()
+	idx := fileName + ".idx"
+	if err := os.Remove(idx); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(idx, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Reset(); err == nil {
+		t.Fatal("reset with a directory in the place of the index")
+	}
+	if err := os.Remove(idx); err != nil {
+		t.Fatal(err)
+	}
+
+	other, err := LoadOrCreateChunkCacheVolume(fileName, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := other.WriteNeedle(2, []byte("second")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Reset(); err == nil {
+		t.Fatal("reset while another cache has the file open")
+	}
+	if data, err := other.GetNeedle(2); err != nil || string(data) != "second" {
+		t.Errorf("the other cache reads %q, %v", data, err)
+	}
+	other.Shutdown()
+
+	v, err = v.Reset()
+	if err != nil {
+		t.Fatalf("reset once the other cache closed the file: %v", err)
+	}
+	defer v.Shutdown()
+	if data, err := v.GetNeedle(2); err == nil {
+		t.Errorf("found %q in an emptied file", data)
 	}
 }
 

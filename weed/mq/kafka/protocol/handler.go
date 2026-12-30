@@ -249,6 +249,9 @@ type TopicSchemaConfig struct {
 	// Value schema configuration
 	ValueSchemaID     uint32
 	ValueSchemaFormat schema.Format
+	// which message of a Protobuf schema the topic's producers send, as their message-index list says;
+	// nil when they send none
+	ValueMessageIndexes []int
 
 	// Key schema configuration (optional)
 	KeySchemaID     uint32

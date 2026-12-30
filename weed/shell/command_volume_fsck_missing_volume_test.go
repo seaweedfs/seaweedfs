@@ -77,6 +77,9 @@ func TestVolumeFsckFindMissingFilerEntriesForDeletedSelectedVolume(t *testing.T)
 	if strings.Contains(output.String(), "100,200000001") {
 		t.Errorf("missing-volume report %q includes unselected volume 100", output.String())
 	}
+	if n := c.uncheckedChunks.Load(); n != 2 {
+		t.Errorf("%d chunks count as not checked, want the 2 on volume 99", n)
+	}
 }
 
 // Unknown IDs remain errors outside the reverse Filer scan, preserving typo detection.

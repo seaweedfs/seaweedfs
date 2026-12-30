@@ -103,6 +103,10 @@ func (mc *MemChunk) LastWriteTsNs() int64 {
 	return mc.lastWriteTsNs.Load()
 }
 
+func (mc *MemChunk) LastUsedTsNs() int64 {
+	return mc.activityScore.LastActiveTsNs()
+}
+
 func (mc *MemChunk) writtenRanges() []fileRange {
 	mc.RLock()
 	defer mc.RUnlock()
