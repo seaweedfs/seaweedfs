@@ -540,6 +540,28 @@ func TestMoveEntryKeepsLocalChangeMadeWhileLinking(t *testing.T) {
 	}
 }
 
+// The temporary name can be one of another linked file on the target, whose link
+// count is not the moved file's.
+func TestMoveEntryLeavesOtherHardLink(t *testing.T) {
+	other, linkId := filer.NewHardLinkId(), filer.NewHardLinkId()
+	linked := func(entry *filer_pb.Entry, linkId []byte) *filer_pb.Entry {
+		entry = proto.Clone(entry).(*filer_pb.Entry)
+		entry.HardLinkId, entry.HardLinkCounter = linkId, 2
+		return entry
+	}
+	for name, existing := range map[string]*filer_pb.Entry{"unfinished": unfinished, "same content": written} {
+		t.Run(name, func(t *testing.T) {
+			target, fs := newMoveCluster(t, liveAt(linked(renamed, linkId)))
+			target.put("/dst", linked(copyOf(existing), fs.targetLinkId(other)))
+			require.NoError(t, fs.MoveEntry("/dst/.m.tmp", "/dst/m", linked(dated, linkId), linked(renamed, linkId), nil))
+			moved := target.at("/dst/m")
+			require.Equal(t, fs.targetLinkId(linkId), moved.HardLinkId)
+			require.EqualValues(t, 1, moved.HardLinkCounter)
+			require.Len(t, target.sourcesAt("/dst/m"), 3)
+		})
+	}
+}
+
 // The wait for a lost manifest leaves the target even more time to write.
 func TestMoveEntryKeepsLocalChangeMadeWhileWaitingToLink(t *testing.T) {
 	prevGrace, prevConfirmedGrace := sourceRecoveryGrace, confirmedChunkMissingGrace

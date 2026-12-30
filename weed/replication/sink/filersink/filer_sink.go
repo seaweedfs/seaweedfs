@@ -753,7 +753,7 @@ func (fs *FilerSink) updateEntry(key, parentPath, movingTo string, oldEntry, new
 						return stale(linked) || destinationHoldsContent(linked, newEntry)
 					})
 				}
-				if linked, err = fs.linkName(client, writtenKey, existingEntry, linkId, signatures, condition); err != nil || asInspected(linked) == nil {
+				if linked, err = fs.linkName(client, writtenKey, existingEntry, linkId, signatures, condition); err != nil || linked == nil || asInspected(linked) == nil {
 					return err
 				}
 				// as the filer stored it, to tell a later write from
