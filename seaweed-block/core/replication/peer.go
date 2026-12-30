@@ -18,6 +18,7 @@ import (
 
 	"github.com/seaweedfs/seaweed-block/core/storage"
 	"github.com/seaweedfs/seaweed-block/core/transport"
+	"github.com/seaweedfs/seaweed-block/internal/logging"
 )
 
 // ReplicaTarget carries the authoritative per-replica addressing and
@@ -678,16 +679,16 @@ func (p *ReplicaPeer) shipEntry(ctx context.Context, lineage transport.RecoveryL
 		return err
 	}
 	if disposition == transport.LiveWriteRetained {
-		log.Printf("replication: ship retained peer=%s lba=%d lsn=%d (state disallows steady; recovery will replay)",
+		logging.Debugf("replication: ship retained peer=%s lba=%d lsn=%d (state disallows steady; recovery will replay)",
 			targetID, lba, lsn)
 		return nil
 	}
 	if disposition == transport.LiveWriteNotEmitted {
-		log.Printf("replication: ship not emitted peer=%s lba=%d lsn=%d (the shipper wrote nothing; see the transport line)",
+		logging.Debugf("replication: ship not emitted peer=%s lba=%d lsn=%d (the shipper wrote nothing)",
 			targetID, lba, lsn)
 		return nil
 	}
-	log.Printf("replication: ship ok peer=%s lba=%d lsn=%d",
+	logging.Debugf("replication: ship ok peer=%s lba=%d lsn=%d",
 		targetID, lba, lsn)
 	return nil
 }
@@ -752,7 +753,7 @@ func (p *ReplicaPeer) barrier(ctx context.Context, targetLSN uint64) (transport.
 	lineage := p.lineage
 	p.mu.Unlock()
 
-	log.Printf("replication: barrier wait peer=%s addr=%s targetLSN=%d epoch=%d",
+	logging.Debugf("replication: barrier wait peer=%s addr=%s targetLSN=%d epoch=%d",
 		p.target.ReplicaID, p.target.DataAddr, targetLSN, lineage.Epoch)
 	ack, err := p.executor.Barrier(p.target.ReplicaID, lineage, targetLSN)
 	if err != nil {
@@ -761,7 +762,7 @@ func (p *ReplicaPeer) barrier(ctx context.Context, targetLSN uint64) (transport.
 		p.Invalidate(fmt.Sprintf("barrier error: %v", err))
 		return transport.BarrierAck{}, err
 	}
-	log.Printf("replication: barrier ack peer=%s targetLSN=%d achievedLSN=%d",
+	logging.Debugf("replication: barrier ack peer=%s targetLSN=%d achievedLSN=%d",
 		p.target.ReplicaID, targetLSN, ack.AchievedLSN)
 	p.mu.Lock()
 	p.storeID = ack.StoreID
