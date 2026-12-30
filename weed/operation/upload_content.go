@@ -1168,7 +1168,7 @@ func (uploader *Uploader) upload_content(ctx context.Context, data []byte, optio
 	stopHungWatch := func() {}
 	if option.Reassigns {
 		lastSign := func() int64 { return max(curProgressAt.Load().Load(), hostAnsweredAt.Load()) }
-		stopHungWatch = watchHungHost(lastSign, func(quiet time.Duration) {
+		stopHungWatch = watchHungHost(max(uploadHungTimeout, uploadBodyDeadline(bodySize)), lastSign, func(quiet time.Duration) {
 			if !uploadDone.CompareAndSwap(false, true) {
 				return
 			}
@@ -1387,27 +1387,29 @@ var uploadNoProgressTimeout = 30 * time.Second
 // second longer than the master waits for a heartbeat (volumeHeartbeatTimeout), so that
 // the volume assigned next is not on the same server, and above the longest a volume
 // server parks a body before it answers 503 (volumeClientUploadWaitCap, 5s).
+// A large body gets its uploadBodyDeadline instead: its server answers once the
+// replicas have the data, and allows as long for that (replicaRequestBound).
 var uploadHungTimeout = 3*constants.VolumePulsePeriod + time.Second
 
 // watchHungHost calls cut once there was no sign of the server of an upload for
-// uploadHungTimeout. lastSign is the time of the last one on uploadClock. Once stop
+// timeout. lastSign is the time of the last one on uploadClock. Once stop
 // returns, cut has been called or never will be.
-func watchHungHost(lastSign func() int64, cut func(quiet time.Duration)) (stop func()) {
+func watchHungHost(timeout time.Duration, lastSign func() int64, cut func(quiet time.Duration)) (stop func()) {
 	started := uploadClockNow()
 	var mu sync.Mutex
 	var stopped bool
 	var timer *time.Timer
 	mu.Lock()
 	defer mu.Unlock()
-	timer = time.AfterFunc(uploadHungTimeout, func() {
+	timer = time.AfterFunc(timeout, func() {
 		mu.Lock()
 		defer mu.Unlock()
 		if stopped {
 			return
 		}
 		quiet := time.Duration(uploadClockNow() - max(started, lastSign()))
-		if quiet < uploadHungTimeout {
-			timer.Reset(uploadHungTimeout - quiet)
+		if quiet < timeout {
+			timer.Reset(timeout - quiet)
 			return
 		}
 		cut(quiet)

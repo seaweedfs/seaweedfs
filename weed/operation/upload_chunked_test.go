@@ -1358,7 +1358,7 @@ func TestCleanupsStartWhileWaiting(t *testing.T) {
 // One holder of the first volume hangs. The chunk is on another volume within its time,
 // which is shorter than the transport waits for an answer.
 func TestUploadReaderInChunksLeavesAHolderThatHangs(t *testing.T) {
-	setUploadHungTimeout(t, 300*time.Millisecond)
+	setUploadHungTimeout(t, 300*time.Millisecond, 1<<30)
 	const chunkTimeout = 5 * time.Second
 	holder := func(hangs <-chan struct{}) *httptest.Server {
 		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

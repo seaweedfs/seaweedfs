@@ -2134,12 +2134,12 @@ func TestUploadLeavesAVolumeServerThatDoesNotAnswer(t *testing.T) {
 	}
 }
 
-// setUploadHungTimeout shrinks for one test how long a server may answer nobody.
-// Tests that call it must not run in parallel.
-func setUploadHungTimeout(t *testing.T, d time.Duration) {
-	orig := uploadHungTimeout
-	uploadHungTimeout = d
-	t.Cleanup(func() { uploadHungTimeout = orig })
+// setUploadHungTimeout shrinks for one test how long a server may answer nobody, with
+// a large body at bytesPerSec. Tests that call it must not run in parallel.
+func setUploadHungTimeout(t *testing.T, d time.Duration, bytesPerSec int64) {
+	timeout, minWait, rate := uploadHungTimeout, uploadBodyMinWait, uploadBodyMinBytesPerSec
+	uploadHungTimeout, uploadBodyMinWait, uploadBodyMinBytesPerSec = d, d/2, bytesPerSec
+	t.Cleanup(func() { uploadHungTimeout, uploadBodyMinWait, uploadBodyMinBytesPerSec = timeout, minWait, rate })
 }
 
 // uploadToEither uploads data to the volume 1 on the first of hosts, and once that
@@ -2164,7 +2164,7 @@ func hostOf(server *httptest.Server) string { return strings.TrimPrefix(server.U
 // A volume server that answers no upload hangs, wherever it got stuck: the upload goes
 // to another volume long before the transport gives up on the answer.
 func TestUploadLeavesAVolumeServerThatAnswersNobody(t *testing.T) {
-	setUploadHungTimeout(t, 200*time.Millisecond)
+	setUploadHungTimeout(t, 200*time.Millisecond, 1<<30)
 	second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		w.WriteHeader(http.StatusCreated)
@@ -2246,7 +2246,7 @@ func TestUploadLeavesAVolumeServerThatCannotBeReached(t *testing.T) {
 
 // A server that takes its time with one upload and answers others does not hang.
 func TestUploadWaitsForAServerThatAnswersOthers(t *testing.T) {
-	setUploadHungTimeout(t, 500*time.Millisecond)
+	setUploadHungTimeout(t, 500*time.Millisecond, 1<<30)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		data, _ := io.ReadAll(r.Body)
 		if bytes.Contains(data, []byte("slow")) {
@@ -2277,9 +2277,29 @@ func TestUploadWaitsForAServerThatAnswersOthers(t *testing.T) {
 	}
 }
 
+// A volume server answers once its replicas have the data, which may take as long as
+// a forward of that size is allowed (replicaRequestBound).
+func TestUploadWaitsForAServerThatForwardsALargeBody(t *testing.T) {
+	setUploadHungTimeout(t, 200*time.Millisecond, 1<<20)
+	var asked atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if r.Method == http.MethodPost && asked.Add(1) == 1 {
+			time.Sleep(5 * uploadHungTimeout)
+		}
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, `{"size":4}`)
+	}))
+	defer server.Close()
+	uploader := newUploader(&http.Client{Transport: &http.Transport{}})
+	if volume, took := uploadToEither(t, uploader, [2]string{hostOf(server), hostOf(server)}, incompressibleBytes(t, 3<<20)); volume != "1" {
+		t.Errorf("volume %s has the data after %v, want volume 1 once its server has answered", volume, took)
+	}
+}
+
 // A caller with one volume only waits for the transport's timeout.
 func TestUploadToOneVolumeWaitsForItsServer(t *testing.T) {
-	setUploadHungTimeout(t, 50*time.Millisecond)
+	setUploadHungTimeout(t, 50*time.Millisecond, 1<<30)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		time.Sleep(6 * uploadHungTimeout)
