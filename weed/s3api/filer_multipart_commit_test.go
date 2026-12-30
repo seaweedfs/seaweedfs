@@ -260,21 +260,15 @@ func (f *assigningCompleteFiler) LookupVolume(ctx context.Context, req *filer_pb
 	return f.volumes.LookupVolume(ctx, req)
 }
 
-// The filer that is asked after a lost answer may not know the object the first one
-// stored, so not finding it does not free the manifests the object may hold.
-func TestCompleteMultipartUploadLostAnswerKeepsManifests(t *testing.T) {
+// A filer can fail after it stored the object, and another one may not know the object
+// yet, so not finding it does not free the manifests it may hold.
+func TestCompleteMultipartUploadFailureKeepsManifests(t *testing.T) {
 	util_http.InitGlobalHttpClient()
 	for _, versioning := range []string{"", s3_constants.VersioningSuspended} {
-		for _, tc := range []struct {
-			failure codes.Code
-			deleted int
-		}{
-			{codes.Unavailable, 0},
-			{codes.Internal, 1},
-		} {
-			t.Run(versioning+tc.failure.String(), func(t *testing.T) {
+		for _, failure := range []codes.Code{codes.Unavailable, codes.Internal} {
+			t.Run(versioning+failure.String(), func(t *testing.T) {
 				volume := startFakeVolumeServer(t)
-				f := &memCompleteFiler{entries: map[string]map[string]*filer_pb.Entry{}, createFailure: status.Error(tc.failure, "no answer")}
+				f := &memCompleteFiler{entries: map[string]map[string]*filer_pb.Entry{}, createFailure: status.Error(failure, "failed")}
 				s3a := newCompleteTestServer(t, f)
 				addr := startFakeFiler(t, &assigningCompleteFiler{f, &ambiguousPutFiler{volume: volume}})
 				s3a.option.Filers = []pb.ServerAddress{addr}
@@ -293,8 +287,8 @@ func TestCompleteMultipartUploadLostAnswerKeepsManifests(t *testing.T) {
 				if volume.uploads != 1 {
 					t.Fatalf("saved %d manifests, want 1", volume.uploads)
 				}
-				if got := volume.deleted(); len(got) != tc.deleted {
-					t.Errorf("deleted chunks = %v, want %d", got, tc.deleted)
+				if got := volume.deleted(); len(got) != 0 {
+					t.Errorf("deleted chunks = %v, want none", got)
 				}
 			})
 		}
