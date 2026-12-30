@@ -647,9 +647,14 @@ func reshapeCrossMountRename(mountedDir string, resp *filer_pb.SubscribeMetadata
 
 // beforeMount reports whether resp happened before mount, a location in the
 // mount table, was mounted. The time is known of mounts made since remote.mount
-// keeps it.
+// and filer.remote.gateway keep it.
 func beforeMount(resp *filer_pb.SubscribeMetadataResponse, mount *remote_pb.RemoteStorageLocation) bool {
-	return cmp.Or(resp.MutationTsNs, resp.TsNs) < mount.GetMountedAtNs()
+	return eventTimeNs(resp) < mount.GetMountedAtNs()
+}
+
+// eventTimeNs is when the change of resp was made.
+func eventTimeNs(resp *filer_pb.SubscribeMetadataResponse) int64 {
+	return cmp.Or(resp.MutationTsNs, resp.TsNs)
 }
 
 // leftByMount returns what an event from before the folder was mounted still
