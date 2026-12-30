@@ -464,6 +464,11 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 		// cuts it off from its replicas while it starts.
 		replaceWanted := !currentAcceptable || (result.CurrentKnown && !result.Current.Ready) || lost
 		bootGrace := replaceWanted && !lost && h.primaryBootGraceHoldsNow(vol.VolumeID, vol.Authority.ReplicaID)
+		// The snapshot is older than the probe. Read after the grace, which a
+		// ready report ends.
+		if !currentAcceptable && !lost && !bootGrace && h.refreshCurrentSlot(vol.VolumeID, &vol.Slots[currentIdx]) {
+			replaceWanted = result.CurrentKnown && !result.Current.Ready
+		}
 		replacing := replaceWanted && !bootGrace
 		// decision names, on the gate's line, the branch this tick took, so a
 		// volume that keeps a lost primary says why.
@@ -1403,6 +1408,21 @@ func (h *Host) recordCurrentBootFact(volumeID string) {
 	if cur, ok := h.freshCurrentSlot(volumeID, line.ReplicaID); ok {
 		h.ctrl.RecordPrimaryBootFact(volumeID, cur)
 	}
+}
+
+// refreshCurrentSlot replaces the current primary's slot of the tick's
+// snapshot with a newer report from the same server that reads acceptable,
+// and reports whether it did. The controller decides nothing on the older
+// report (supersededFactsLocked), so a fencing round for it would only cut
+// the primary off from its replicas.
+func (h *Host) refreshCurrentSlot(volumeID string, slot *authority.ReplicaCandidate) bool {
+	now, ok := h.freshCurrentSlot(volumeID, slot.ReplicaID)
+	if !ok || now.ServerID != slot.ServerID || !now.ObservedAt.After(slot.ObservedAt) ||
+		!now.ReadyForPrimary || !now.Reachable || !now.Eligible || now.Withdrawn || !h.placementEligible(now.ServerID) {
+		return false
+	}
+	*slot = now
+	return true
 }
 
 // freshCurrentSlot returns the replica's own fresh heartbeat slot from

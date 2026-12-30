@@ -1,0 +1,101 @@
+package master
+
+import (
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweed-block/core/authority"
+)
+
+// notReadyYet is a new volume's primary before its first ready report.
+var notReadyYet = rf3Slot{incarnation: "r1-b", reachable: true, eligible: true}
+
+// newVolumePastItsGrace is a volume whose stores are all attested and whose
+// primary r1 now answers ready, while its newest report still says not ready
+// and its boot grace (200 ms) ran out during the creation.
+func newVolumePastItsGrace(t *testing.T) (*Host, *switchProbe) {
+	t.Helper()
+	h := newBootGraceMasterCreating(t, Config{ControllerConfig: authority.TopologyControllerConfig{PrimaryBootGrace: 200 * time.Millisecond}})
+	supportedCreatingTick(t, h, notReadyYet) // the grace of this process starts
+	time.Sleep(250 * time.Millisecond)
+	attestAllStores(t, h)
+	p := probeOf(t, h)
+	p.mu.Lock()
+	p.empty, p.currentReady = true, true
+	p.mu.Unlock()
+	return h, p
+}
+
+func fenceCallsOf(p *switchProbe) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.fenceCalls
+}
+
+// tickWithReportDuringTheProbe runs one product tick and ingests r1's report
+// while its first probe is out.
+func tickWithReportDuringTheProbe(t *testing.T, h *Host, p *switchProbe, r1 rf3Slot) {
+	t.Helper()
+	p.holdNext()
+	done := make(chan error, 1)
+	go func() {
+		_, err := h.RunLifecycleProductTick()
+		done <- err
+	}()
+	<-p.entered
+	ingestRF3Incarnations(t, h, r1, silent, silent)
+	close(p.release)
+	if err := <-done; err != nil {
+		t.Fatalf("product tick: %v", err)
+	}
+}
+
+// A report that arrives while the gate probes replaces the older one of the
+// tick's snapshot: ready, the primary stays; ineligible, it is replaced.
+func TestAReportDuringTheProbeSupersedesTheSnapshots(t *testing.T) {
+	ineligible := notReadyYet
+	ineligible.eligible = false
+	t.Run("ready at the end of creation", func(t *testing.T) {
+		h, p := newVolumePastItsGrace(t)
+		defer closeTestMaster(t, h)
+		ingestRF3Incarnations(t, h, notReadyYet, readySlot("r2-a"), readySlot("r3-a"))
+		tickWithReportDuringTheProbe(t, h, p, readySlot("r1-b"))
+		if n := fenceCallsOf(p); n != 0 {
+			t.Fatalf("%d fencing rounds against a primary whose newest report is ready", n)
+		}
+		expectLineStaysR1(t, h, "the newest report is ready")
+	})
+	t.Run("ready on an established volume", func(t *testing.T) {
+		h := newBootGraceMaster(t, Config{})
+		defer closeTestMaster(t, h)
+		p := probeOf(t, h)
+		p.setCurrentReady(true)
+		ingestRF3Incarnations(t, h, notReadyYet, readySlot("r2-a"), readySlot("r3-a"))
+		tickWithReportDuringTheProbe(t, h, p, readySlot("r1-b"))
+		if n := fenceCallsOf(p); n != 0 {
+			t.Fatalf("%d fencing rounds against a restarted primary that turned ready", n)
+		}
+		expectLineStaysR1(t, h, "a restarted primary turned ready during the probe")
+	})
+	t.Run("ready, but the primary answers not ready", func(t *testing.T) {
+		h := newBootGraceMaster(t, Config{})
+		defer closeTestMaster(t, h)
+		p := probeOf(t, h)
+		ingestRF3Incarnations(t, h, notReadyYet, readySlot("r2-a"), readySlot("r3-a"))
+		tickWithReportDuringTheProbe(t, h, p, readySlot("r1-b"))
+		if n := fenceCallsOf(p); n == 0 {
+			t.Fatal("a primary that answers not ready was kept on its report")
+		}
+	})
+	t.Run("ineligible", func(t *testing.T) {
+		h := newBootGraceMaster(t, Config{})
+		defer closeTestMaster(t, h)
+		p := probeOf(t, h)
+		p.setCurrentReady(true)
+		ingestRF3Incarnations(t, h, notReadyYet, readySlot("r2-a"), readySlot("r3-a"))
+		tickWithReportDuringTheProbe(t, h, p, ineligible)
+		if n := fenceCallsOf(p); n == 0 {
+			t.Fatal("a primary whose newest report is ineligible was kept on its ready answer")
+		}
+	})
+}
