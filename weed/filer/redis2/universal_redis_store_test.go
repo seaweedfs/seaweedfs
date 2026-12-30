@@ -886,7 +886,12 @@ func TestDeleteFolderChildrenKeepsTheNamesOfEntriesCreatedMeanwhile(t *testing.T
 				t.Errorf("listed %v in the folder with a new entry, want [new]", listed)
 			}
 
-			for _, folder := range []util.FullPath{dir.Child("sub"), dir} {
+			// a recursive delete empties the folders that are listed first
+			folders := []util.FullPath{dir}
+			if slices.Contains(listNames(t, store, dir), "sub") {
+				folders = []util.FullPath{dir.Child("sub"), dir}
+			}
+			for _, folder := range folders {
 				if err := store.DeleteFolderChildren(ctx, folder); err != nil {
 					t.Fatalf("second DeleteFolderChildren %s: %v", folder, err)
 				}
@@ -895,6 +900,30 @@ func TestDeleteFolderChildrenKeepsTheNamesOfEntriesCreatedMeanwhile(t *testing.T
 				t.Errorf("left in redis: %q, %v", left, err)
 			}
 		})
+	}
+}
+
+// Redis has evicted the values of two nested folders and of a file in them, and
+// only the lists are left.
+func TestDeleteFolderChildrenDropsTheListsOfEvictedFolders(t *testing.T) {
+	store, dir := newTestStore(t, "")
+	ctx := context.Background()
+	sub := dir.Child("sub")
+	deep := sub.Child("deep")
+	for _, path := range []util.FullPath{sub, deep, deep.Child("evicted"), deep.Child("file"), dir.Child("other")} {
+		insertTestEntry(t, store, path, 0)
+	}
+	for _, path := range []util.FullPath{sub, deep, deep.Child("evicted")} {
+		if err := store.Client.Del(ctx, store.getKey(string(path))).Err(); err != nil {
+			t.Fatalf("evict %s: %v", path, err)
+		}
+	}
+
+	if err := store.DeleteFolderChildren(ctx, dir); err != nil {
+		t.Fatalf("DeleteFolderChildren %s: %v", dir, err)
+	}
+	if left, err := store.Client.Keys(ctx, store.getKey(string(dir))+"*").Result(); err != nil || len(left) != 0 {
+		t.Errorf("left in redis: %q, %v", left, err)
 	}
 }
 

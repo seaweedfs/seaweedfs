@@ -297,9 +297,10 @@ func (store *UniversalRedis2Store) deleteChildren(ctx context.Context, dirPath u
 	for _, key := range dropped {
 		store.recent.Note(key)
 	}
+	dels := make(map[string]*redis.IntCmd, len(dropped))
 	_, err := store.Client.Pipelined(ctx, func(pipe redis.Pipeliner) error {
 		for _, key := range dropped {
-			pipe.Del(ctx, key)
+			dels[key] = pipe.Del(ctx, key)
 		}
 		return nil
 	})
@@ -321,17 +322,33 @@ func (store *UniversalRedis2Store) deleteChildren(ctx context.Context, dirPath u
 		}
 		return nil
 	})
-	var live []string
+	var live, leftover []string
 	for i, name := range names {
 		if values[i].Err() != nil || listings[i].Err() != nil || values[i].Val()+listings[i].Val() != 0 {
 			live = append(live, name)
+			if existsErr == nil && values[i].Val() == 0 && dels[keys[i]].Val() == 0 {
+				leftover = append(leftover, name)
+			}
 		}
 	}
 	var restoreErr error
 	if len(live) > 0 {
 		restoreErr = store.restoreDirectoryListMember(ctx, dirPath, live...)
 	}
-	return errors.Join(err, existsErr, restoreErr)
+	if err = errors.Join(err, existsErr, restoreErr); err != nil {
+		return err
+	}
+	// No listing shows a folder that had no value before, so the caller has not
+	// emptied it.
+	for _, name := range leftover {
+		if err = store.DeleteFolderChildren(ctx, util.NewFullPath(string(dirPath), name)); err != nil {
+			return err
+		}
+		if _, err = store.removeOrphanedDirectoryListMember(ctx, dirPath, name); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (store *UniversalRedis2Store) ListDirectoryPrefixedEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, prefix string, eachEntryFunc filer.ListEachEntryFunc) (lastFileName string, err error) {
