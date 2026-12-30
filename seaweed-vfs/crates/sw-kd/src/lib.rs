@@ -202,6 +202,9 @@ struct WriteBuf {
     /// end now, by file id. The flush leaves others alone, as another client
     /// wrote them later.
     cuts: Option<HashMap<String, u64>>,
+    /// The first save with the `cuts` that got no answer: the entry it changed,
+    /// and the size it sent.
+    sent_cuts: Option<(Entry, u64)>,
     /// The file's size when the session began, last saved or was truncated.
     saved_size: u64,
     /// The saves since then that got no answer.
@@ -236,6 +239,7 @@ impl WriteBuf {
             dirty: false,
             outdated: false,
             cuts: None,
+            sent_cuts: None,
             saved_size: size,
             sent: Vec::new(),
             inline: entry.content.clone(),
@@ -268,7 +272,9 @@ impl WriteBuf {
     fn truncate(&mut self, new_size: u64, stored: &Entry) {
         self.stager.truncate(new_size);
         self.saved_size = new_size;
-        if SentSave::settle(&mut self.sent, &mut self.uploaded, stored) {
+        let cuts_stored = self.cuts_stored(stored).is_some();
+        self.sent_cuts = None;
+        if SentSave::settle(&mut self.sent, &mut self.uploaded, stored) || cuts_stored {
             self.base = stored.chunks.clone();
             self.inline.clear();
         }
@@ -284,12 +290,33 @@ impl WriteBuf {
         trim_chunks(&mut self.uploaded, new_size);
     }
 
+    /// The size sent with the `cuts` if `entry` shows that they need not be made
+    /// again: nothing is left to cut, and there was before, or the file is shorter.
+    fn cuts_stored(&self, entry: &Entry) -> Option<u64> {
+        let ((read, size), cuts) = (self.sent_cuts.as_ref()?, self.cuts.as_ref()?);
+        let uncut = |e: &Entry| {
+            let beyond = |c: &FileChunk| {
+                let cut = file_id_string(c).and_then(|id| cuts.get(&id));
+                cut.is_some_and(|&end| c.offset.max(0) as u64 + c.size > end)
+            };
+            !e.content.is_empty() || e.chunks.iter().any(beyond)
+        };
+        let size_of = |e: &Entry| e.attributes.as_ref().map_or(0, |a| a.file_size);
+        let stored = !uncut(entry) && (uncut(read) || size_of(entry) < size_of(read));
+        stored.then_some(*size)
+    }
+
     /// Add what the session has not saved to `entry`, as the filer has it now.
     fn apply(&self, entry: &mut Entry, mtime: (i64, i32)) -> Result<(), InlineChanged> {
+        let cuts_stored = self.cuts_stored(entry);
+        let inline = match cuts_stored {
+            Some(_) => &[],
+            None => self.inline.as_slice(),
+        };
         let writes = UnsavedWrites {
             uploaded: &self.uploaded,
-            inline: &self.inline,
-            saved_size: self.saved_size,
+            inline,
+            saved_size: cuts_stored.unwrap_or(self.saved_size),
             size: self.stager.size(),
             sent: &self.sent,
             mtime: Some(mtime),
@@ -298,6 +325,7 @@ impl WriteBuf {
         if let Some(cuts) = self
             .cuts
             .as_ref()
+            .filter(|_| cuts_stored.is_none())
             .filter(|_| SentSave::stored(&self.sent, &self.uploaded, entry).is_none())
         {
             let mut size = self.saved_size;
@@ -322,6 +350,7 @@ impl WriteBuf {
         self.inline.clear();
         self.sent.clear();
         self.cuts = None;
+        self.sent_cuts = None;
         self.dirty = false;
     }
 }
@@ -1651,13 +1680,17 @@ async fn save_writes(
     for name in std::iter::once(path).chain(others) {
         invalidate_read_entry(st, name);
         let (dir, base) = split_path(name);
+        let mut read = None;
         let saved = client
             .change_entry(dir, base, st.signature, |entry| {
                 if ino_for_entry(name, entry) != file.ino {
                     return Err(libc::ESTALE);
                 }
                 match st.bufs.lock().unwrap().get(&file) {
-                    Some(b) => b.apply(entry, mtime).map_err(|_| libc::EIO),
+                    Some(b) => {
+                        read = b.cuts.is_some().then(|| entry.clone());
+                        b.apply(entry, mtime).map_err(|_| libc::EIO)
+                    }
                     None => Err(libc::EIO),
                 }
             })
@@ -1678,6 +1711,9 @@ async fn save_writes(
                 log::error!("flush {name}: {e:#}");
                 if let Some(b) = st.bufs.lock().unwrap().get_mut(&file) {
                     SentSave::note(&mut b.sent, b.uploaded.len(), b.stager.size());
+                    if b.sent_cuts.is_none() {
+                        b.sent_cuts = read.map(|read| (read, b.stager.size()));
+                    }
                 }
                 return Err(SwvfsReply::err(tag, -libc::EIO));
             }
@@ -3891,6 +3927,61 @@ mod setattr_tests {
         b.apply(&mut entry, (5, 6)).unwrap();
         assert_eq!(chunks(&entry), [("1,a", 2), ("3,c", 1)]);
         assert_eq!(entry.attributes.unwrap().file_size, 2);
+    }
+
+    /// The first save is stored without an answer, and nothing was uploaded for it.
+    #[tokio::test]
+    async fn a_truncate_sent_again_does_not_undo_a_later_one() {
+        for (end, left) in [(8, 3), (10, 3), (40, 3), (8, 0)] {
+            let cut = |b: &mut WriteBuf, entry: &Entry| b.truncate(end, entry);
+            let (filer, mut st, file) = unsaved(cut, |_, _| ()).await;
+            filer.lose_answers(1);
+            assert_eq!(flush_file(&mut st, 0, "/f", file).await.error, -libc::EIO);
+            filer.change(|stored| truncate_entry(stored, left));
+            assert_eq!(flush_file(&mut st, 0, "/f", file).await.error, 0);
+            let stored = filer.entry().unwrap();
+            assert_eq!(stored.attributes.unwrap().file_size, left, "{end}");
+        }
+    }
+
+    /// The filer did not get the first save; another client changed the file since.
+    #[test]
+    fn a_truncate_that_was_not_stored_is_made_again() {
+        for (end, size) in [(4, 20), (40, 40)] {
+            let mut entry = file("f", 9, &["1,a"]);
+            let mut b = WriteBuf::from_entry(&entry, 1024);
+            b.truncate(end, &entry);
+            b.sent_cuts = Some((entry.clone(), end));
+            append(&mut entry, "2,b");
+            b.apply(&mut entry, (5, 6)).unwrap();
+            assert_eq!(chunks(&entry), [("1,a", end.min(10)), ("2,b", 10)]);
+            assert_eq!(entry.attributes.unwrap().file_size, size);
+        }
+    }
+
+    #[tokio::test]
+    async fn inline_content_cut_by_a_save_without_an_answer_is_not_missed() {
+        let mut entry = file("f", 9, &[]);
+        entry.content = b"hello".to_vec();
+        entry.attributes.as_mut().unwrap().file_size = 5;
+        let (filer, client) = FakeFiler::serve(entry.clone(), |_| ()).await;
+        let mut st = state(client);
+        let file = open(&st, "/f", 9, &entry);
+        {
+            let mut bufs = st.bufs.lock().unwrap();
+            let b = bufs.get_mut(&file).unwrap();
+            b.truncate(0, &entry);
+            b.dirty = true;
+        }
+        filer.lose_answers(2);
+        assert_eq!(flush_file(&mut st, 0, "/f", file).await.error, -libc::EIO);
+        let write = |b: &mut WriteBuf| b.uploaded.push(overwrite("3,c", 7));
+        write(st.bufs.lock().unwrap().get_mut(&file).unwrap());
+        assert_eq!(flush_file(&mut st, 0, "/f", file).await.error, -libc::EIO);
+        assert_eq!(flush_file(&mut st, 0, "/f", file).await.error, 0);
+        let stored = filer.entry().unwrap();
+        assert_eq!(chunks(&stored), [("3,c", 1)]);
+        assert_eq!(stored.attributes.unwrap().file_size, 1);
     }
 
     /// The save had "3,c" and "3,d", and another client cut "3,d" off.
