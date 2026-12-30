@@ -480,6 +480,41 @@ func TestRetriedFetchChunkDataRefreshesLocationsAfterPartialFailure(t *testing.T
 	}
 }
 
+// A replica that answers with less than the chunk is skipped for the next one.
+func TestRetriedFetchChunkDataShortBody(t *testing.T) {
+	setRetryBudget(t, time.Millisecond, 0)
+	payload := bytes.Repeat([]byte("chunk contents "), 1000)
+	zipped, err := util.GzipData(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serve := func(header http.Header) *httptest.Server {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			for k := range header {
+				w.Header().Set(k, header.Get(k))
+			}
+			w.Write(zipped)
+		}))
+		t.Cleanup(server.Close)
+		return server
+	}
+	damaged := serve(http.Header{"Content-Type": {"application/octet-stream"}})
+	intact := serve(http.Header{"Content-Encoding": {"gzip"}})
+
+	for _, isFullChunk := range []bool{true, false} {
+		buffer := make([]byte, len(payload))
+		if _, err := RetriedFetchChunkData(context.Background(), buffer, []string{damaged.URL + "/3,abc"}, nil, true, isFullChunk, 0, "3,abc", nil); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("fullChunk=%v: got %v, want %v", isFullChunk, err, io.ErrUnexpectedEOF)
+		}
+	}
+
+	buffer := make([]byte, len(payload))
+	n, err := RetriedFetchChunkData(context.Background(), buffer, []string{damaged.URL + "/3,abc", intact.URL + "/3,abc"}, nil, true, true, 0, "3,abc", nil)
+	if err != nil || !bytes.Equal(buffer[:n], payload) {
+		t.Fatalf("got %d bytes, %v; want the %d bytes of the intact replica", n, err, len(payload))
+	}
+}
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
