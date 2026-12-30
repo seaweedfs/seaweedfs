@@ -149,7 +149,7 @@ func getAuthenticated(ctx context.Context, url, jwt string, progress *chunkProgr
 	var reader io.Reader
 	switch response.Header.Get("Content-Encoding") {
 	case "gzip":
-		gz, gzErr := gzip.NewReader(body)
+		gz, gzErr := util.NewGzipReader(body)
 		if gzErr != nil {
 			return nil, true, gzErr
 		}
@@ -482,7 +482,7 @@ func readUrlAsStream(ctx context.Context, fileUrl, jwt string, cipherKey []byte,
 	contentEncoding := r.Header.Get("Content-Encoding")
 	switch contentEncoding {
 	case "gzip":
-		gz, gzErr := gzip.NewReader(raw)
+		gz, gzErr := util.NewGzipReader(raw)
 		if gzErr != nil {
 			return true, gzErr
 		}
