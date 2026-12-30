@@ -16,10 +16,12 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tracing::debug;
 
+use crate::storage::disk_queue;
 use crate::storage::needle::needle::Needle;
 use crate::storage::types::{Size, VolumeId};
 use crate::storage::volume::{PendingWrite, Volume, VolumeError};
 
+use super::disk_io;
 use super::volume_server::VolumeServerState;
 
 /// Result of a single write operation: (offset, size, is_unchanged).
@@ -239,14 +241,21 @@ impl WriteQueue {
         // takes the volume locks for it, off the async threads: the read
         // waits for the disk.
         pending.wait_for_earlier_writes().await;
-        let checked = tokio::task::spawn_blocking(move || {
+        let checked = disk_io::run(vol.disk(), move || {
             vol.check_rewrite(&needle, &mut pending);
             (needle, pending)
-        })
-        .await;
-        let Ok((needle, pending)) = checked else {
-            let _ = response_tx.send(Err(broken_pipe("write queue rewrite check failed")));
-            return;
+        });
+        let (needle, pending) = match checked.await {
+            Ok(checked) => checked,
+            Err(e) => {
+                let refused = disk_queue::is_refused(&e);
+                let _ = response_tx.send(Err(if refused {
+                    e.into()
+                } else {
+                    broken_pipe("write queue rewrite check failed")
+                }));
+                return;
+            }
         };
         // The permit travels inside the request, so the global queued bound
         // covers the request until the worker drops it — including after a
@@ -1069,6 +1078,31 @@ mod tests {
                 read(buf, at)
             });
         (hook, reached_rx, release_tx)
+    }
+
+    /// The comparison of a rewrite with its record is a request of the disk.
+    #[tokio::test(start_paused = true)]
+    async fn test_write_queue_refuses_a_rewrite_while_the_disk_hangs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (state, queue) = rewrite_test_queue(&tmp);
+        let submit = |data| queue.submit(VolumeId(1), rewrite_test_needle(1, data), true, None, ());
+        submit(b"payload").await.unwrap();
+        let (_, vol) = state
+            .store
+            .read()
+            .unwrap()
+            .find_volume(VolumeId(1))
+            .unwrap();
+        let size = vol.dat_file_size().unwrap();
+
+        let hangs = vol.disk().unwrap().hang_for_test();
+        match submit(b"another").await {
+            Err(VolumeError::Io(e)) => assert!(disk_queue::is_refused(&e), "{e}"),
+            other => panic!("not refused: {other:?}"),
+        }
+        assert_eq!(vol.dat_file_size().unwrap(), size);
+        drop(hangs);
+        submit(b"another").await.unwrap();
     }
 
     async fn rewrite_read_reached(reached: std::sync::mpsc::Receiver<()>) {

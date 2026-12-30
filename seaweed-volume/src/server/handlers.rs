@@ -5272,10 +5272,12 @@ async fn write_upload_needle(
     };
     let queued = fsync && !*state.is_stopping.read().unwrap();
     if queued && let Some(wq) = state.write_queue.get() {
-        return wq
-            .submit(vid, n, fsync, Some(pending), charge)
-            .await
-            .map(Ok);
+        return match wq.submit(vid, n, fsync, Some(pending), charge).await {
+            Err(crate::storage::volume::VolumeError::Io(e)) if disk_queue::is_refused(&e) => {
+                Ok(Err(e.into()))
+            }
+            written => written.map(Ok),
+        };
     }
     let vol = {
         let store = state.store.read().unwrap();
