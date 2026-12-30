@@ -129,6 +129,7 @@ func populateForHandover(t *testing.T, wfs *WFS) handoverFixture {
 	// A directory handle mid-listing.
 	var dh *DirectoryHandle
 	fx.dirHandle, dh = wfs.AcquireDirectoryHandle()
+	dh.inode.Store(42)
 	dh.entryStreamOffset = 12
 	dh.lastListedName = "x2"
 	dh.snapshotTsNs = 4444
@@ -299,6 +300,9 @@ func TestHandoverRoundTrip(t *testing.T) {
 	srcDh, dstDh := src.dhMap.dir2inode[fx.dirHandle], dst.dhMap.dir2inode[fx.dirHandle]
 	if dstDh == nil || dstDh.entryStreamOffset != 12 || dstDh.lastListedName != "x2" || dstDh.snapshotTsNs != 4444 || !dstDh.isFinished || len(dstDh.entryStream) != 3 {
 		t.Fatalf("directory handle: %+v", dstDh)
+	}
+	if inode := dstDh.inode.Load(); inode == 0 || inode != srcDh.inode.Load() {
+		t.Fatalf("directory handle of inode %d, want %d", inode, srcDh.inode.Load())
 	}
 	for i, e := range srcDh.entryStream {
 		g := dstDh.entryStream[i]
@@ -895,7 +899,7 @@ func TestHandoverClassifiesEveryHandleField(t *testing.T) {
 			"lastSectionAttempts": "dropped", "subdirCount": "crosses",
 		},
 		"DirectoryHandle": {
-			"inode": "dropped", "Mutex": "rebuilt", "isFinished": "crosses", "entryStream": "crosses", "entryStreamOffset": "crosses",
+			"inode": "crosses", "Mutex": "rebuilt", "isFinished": "crosses", "entryStream": "crosses", "entryStreamOffset": "crosses",
 			"lastListedName": "crosses", "snapshotTsNs": "crosses",
 		},
 		"inodeLocks": {"mu": "rebuilt", "locks": "crosses", "waiters": "empty", "wakeRefs": "empty", "dead": "rebuilt"},

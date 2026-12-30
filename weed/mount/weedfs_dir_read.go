@@ -35,7 +35,7 @@ var readdirContext = filer_pb.WithChunksOmitted(context.Background())
 // It maintains state for directory listing pagination and is protected by a mutex
 // to handle concurrent readdir operations from NFS-Ganesha and other multi-threaded clients.
 type DirectoryHandle struct {
-	inode atomic.Uint64 // of the directory; 0 if not known, as after a handover
+	inode atomic.Uint64 // of the directory; 0 if not known: an older mount handed it over
 	sync.Mutex
 	isFinished        bool
 	entryStream       []*filer.Entry
