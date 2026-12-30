@@ -220,6 +220,7 @@ func TestG8B_L2PrimaryKill_NewPrimaryReadsAcknowledgedISCSIWrite(t *testing.T) {
 	copy(payload, []byte("g8-acknowledged-write-before-primary-kill"))
 	c1 := dialG8Iscsi(t, r1Iscsi, iqn)
 	c1.write10(t, 7, payload)
+	c1.syncCache10(t) // the disk has a write cache: only a flushed write must survive its primary
 	c1.close(t)
 
 	r1.stop(t)
