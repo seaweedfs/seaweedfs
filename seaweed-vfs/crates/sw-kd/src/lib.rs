@@ -3421,6 +3421,38 @@ mod setattr_tests {
         assert_eq!((reply.error, reply.attr.size), (0, 4));
     }
 
+    /// The file is written and saved after the filer read the entry for the answer.
+    #[tokio::test]
+    async fn a_save_during_a_lookup_or_getattr_is_in_the_answer() {
+        for op in [OP_LOOKUP, OP_GETATTR] {
+            let entry = file("f", 9, &["1,a"]);
+            let (filer, client) = FakeFiler::serve(entry.clone(), |_| ()).await;
+            let mut st = state(client);
+            let buf = WriteBuf::from_entry(9, &entry, st.chunk_size);
+            st.bufs.lock().unwrap().insert("/f".to_string(), buf);
+            let mut req: SwvfsReq = unsafe { std::mem::zeroed() };
+            req.op = op;
+
+            let (has_read, answer) = filer.hold_next_lookup();
+            let mut asking = st.clone();
+            let asked = tokio::spawn(async move { handle_attr(&mut asking, &req, "/f").await.0 });
+            has_read.await.unwrap();
+            {
+                let mut bufs = st.bufs.lock().unwrap();
+                let b = bufs.get_mut("/f").unwrap();
+                b.truncate(20);
+                b.dirty = true;
+            }
+            let flush: SwvfsReq = unsafe { std::mem::zeroed() };
+            assert_eq!(flush_path(&mut st, &flush, "/f").await.0.error, 0);
+            assert!(!st.bufs.lock().unwrap()["/f"].dirty);
+            answer.send(()).unwrap();
+
+            let reply = asked.await.unwrap();
+            assert_eq!((reply.error, reply.attr.size), (0, 20), "op {op}");
+        }
+    }
+
     #[tokio::test]
     async fn a_file_that_replaced_the_one_meant_is_not_changed() {
         for expected_ino in [0, 9] {
