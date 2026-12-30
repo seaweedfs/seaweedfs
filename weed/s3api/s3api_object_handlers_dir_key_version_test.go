@@ -263,10 +263,20 @@ func TestDirectoryKeyStoredAsAVersionIsListedInOrder(t *testing.T) {
 // a "*" on the latest one.
 func listedVersions(t *testing.T, s3a *S3ApiServer) (items []string) {
 	t.Helper()
-	rr := dirKeyRequest(t, s3a.ListObjectVersionsHandler, http.MethodGet, "", "versions", "")
+	items, _ = listedVersionsPage(t, s3a, "")
+	return items
+}
+
+// listedVersionsPage lists one page of versions and returns the query of the next
+// one, empty after the last.
+func listedVersionsPage(t *testing.T, s3a *S3ApiServer, query string) (items []string, next string) {
+	t.Helper()
+	rr := dirKeyRequest(t, s3a.ListObjectVersionsHandler, http.MethodGet, "", "versions&"+query, "")
 	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
 	var result struct {
-		Version []struct {
+		IsTruncated                        bool
+		NextKeyMarker, NextVersionIdMarker string
+		Version                            []struct {
 			Key, VersionId string
 			Size           int64
 			IsLatest       bool
@@ -280,7 +290,10 @@ func listedVersions(t *testing.T, s3a *S3ApiServer) (items []string) {
 		}
 		items = append(items, item)
 	}
-	return items
+	if result.IsTruncated {
+		next = "key-marker=" + url.QueryEscape(result.NextKeyMarker) + "&version-id-marker=" + url.QueryEscape(result.NextVersionIdMarker)
+	}
+	return items, next
 }
 
 // The marker is the null version of its key. ListObjectVersions called it the
@@ -376,4 +389,27 @@ func TestDeleteOfADirectoryKeyBesideTheObjectOfThatName(t *testing.T) {
 	requireDirKeyReads(t, s3a, "dir/", "", "", "")
 	requireDirKeyReads(t, s3a, "dir", "", "object dir", "null")
 	require.Equal(t, map[string]int64{"dir": 10}, listedSizes(t, s3a, ""))
+}
+
+// The null version sorts behind the others, so a page can end between them. The
+// next page took the key for one it had listed, and left the null version out.
+func TestDirectoryKeyVersionsAreListedAcrossPages(t *testing.T) {
+	s3a, _ := newVersionedDirKeyServer(t)
+	putDirKeyBody(t, s3a, "dir/", "small")
+	putDirKeyBody(t, s3a, "dir/", largeBody(2200))
+	putDirKeyBody(t, s3a, "dir/", largeBody(3600))
+	putDirKeyBody(t, s3a, "e/", "small")
+	want := listedVersions(t, s3a)
+	require.Len(t, want, 4)
+
+	for maxKeys := 1; maxKeys <= len(want); maxKeys++ {
+		var got []string
+		for next, pages := "", 0; next != "" || pages == 0; pages++ {
+			require.Less(t, pages, 10)
+			var items []string
+			items, next = listedVersionsPage(t, s3a, "max-keys="+strconv.Itoa(maxKeys)+"&"+next)
+			got = append(got, items...)
+		}
+		require.Equal(t, want, got, "%d a page", maxKeys)
+	}
 }

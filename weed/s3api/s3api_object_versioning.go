@@ -948,8 +948,8 @@ func (vc *versionCollector) processExplicitDirectory(entryPath string, entry *fi
 		return
 	}
 
-	// Skip directories at or before keyMarker
-	if vc.keyMarker != "" && directoryKey <= vc.keyMarker {
+	// The null version sorts last of its key, so a page can end on another one.
+	if vc.shouldSkipObjectForMarker(directoryKey) || vc.shouldSkipVersionForMarker(directoryKey, "null") {
 		return
 	}
 
