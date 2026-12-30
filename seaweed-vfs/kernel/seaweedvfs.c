@@ -1802,23 +1802,56 @@ out:
 	return err < 0 ? err : 0;
 }
 
+/* Ask whether the name still has the object of the dentry: 1, 0 or an error. A
+ * dentry that is not valid loses what is mounted on it and below it, so it takes
+ * more than a change of another name in the directory. `gen` is the parent's. */
+static int swvfs_same_object(struct dentry *dentry, unsigned int gen)
+{
+	struct inode *inode = d_inode(dentry);
+	struct swvfs_request *r = swvfs_req_from_dentry(SWVFS_OP_LOOKUP, dentry);
+	const struct swvfs_attr *a;
+	int err;
+
+	if (IS_ERR(r))
+		return PTR_ERR(r);
+	a = &r->reply.attr;
+	err = swvfs_send(r);
+	if (err == -ENOENT) {
+		err = 0;
+	} else if (!err && a->ino == inode->i_ino &&
+		   !((a->mode ^ inode->i_mode) & S_IFMT) &&
+		   (!S_ISDIR(inode->i_mode) || a->rdev == inode->i_generation)) {
+		swvfs_stamp_dentry(dentry, gen);
+		err = 1;
+	}
+	swvfs_free_req(r);
+	return err;
+}
+
 /* A child dentry is valid while its parent directory's namespace generation still
  * matches the snapshot taken when the name was cached. A namespace change
  * (create/delete/rename) bumps the parent's gen via swvfs_invalidate, so a stale
  * name is re-resolved on next use — including a dentry still referenced by an open
  * file or a concurrent lookup, which shrink_dcache cannot reclaim. The compare is
- * lockless, so RCU-walk need not drop to ref-walk. */
+ * lockless, so RCU-walk need not drop to ref-walk, except to ask for a directory. */
 static int seaweedvfs_d_revalidate(SWVFS_D_REVALIDATE_ARGS)
 {
 	struct inode *pdir;
+	unsigned int gen;
 
 	if (IS_ROOT(dentry))
 		return 1; /* the root always exists; no parent namespace to track */
 	pdir = SWVFS_REVAL_DIR(dentry);
 	if (!pdir)
 		return -ECHILD;
-	return (unsigned long)dentry->d_fsdata ==
-	       (unsigned long)atomic_read(&SWVFS_I(pdir)->cache_gen);
+	gen = atomic_read(&SWVFS_I(pdir)->cache_gen);
+	if ((unsigned long)dentry->d_fsdata == (unsigned long)gen)
+		return 1;
+	if (!d_is_dir(dentry) && !d_mountpoint(dentry))
+		return 0;
+	if (flags & LOOKUP_RCU)
+		return -ECHILD;
+	return swvfs_same_object(dentry, gen);
 }
 
 static const struct dentry_operations seaweedvfs_dentry_ops = {

@@ -334,6 +334,21 @@ open(sys.argv[1], "wb").write(data.replace(b"orig", b"copy"))' "$W/${t}meta"
     mv "$M/$d/sub" "$M/$d/moved"
     printf 'in' >"$M/$d/moved/i"
     check "a moved one shows what is in it" "$(cat "$M2/$d/moved/i")" in
+    # What is mounted in a mount stays when a name beside it changes.
+    mkdir -p "$M/$d/over/deep"
+    mount -t tmpfs tmpfs "$M2/$d/over" && mkdir "$M2/$d/over/in" || die "tmpfs"
+    mount -t tmpfs tmpfs "$M2/$d/moved" || die "tmpfs"
+    touch "$M/$d/beside"
+    check "a name made in the other mount" "$(ls "$M2/$d")" "$(printf 'beside\nf\nmoved\nover')"
+    check "leaves a mount" "$(ls "$M2/$d/over")" in
+    elsewhere PUT "$d/remote"
+    until_true $$ "" test -e "$M2/$d/remote"
+    check "so does one made by another client" "$(ls "$M2/$d/over")" in
+    umount "$M2/$d/over"
+    check "which hid the directory" "$(ls "$M2/$d/over")" deep
+    rm -r "$M/$d/moved"
+    check "a removed directory is gone with its mount" \
+        "$(ls "$M2/$d/moved" 2>&1 | grep -o 'No such file') $(grep -c "$M2/$d/moved" /proc/mounts)" "No such file 0"
     rm -r "$M2/$d"
     check "all gone" "$(ls "$M/$d" 2>&1 | grep -o 'No such file')" "No such file"
     for test in "shared_inodes.sh $M $M2" "concurrent_attrs.sh $M $M2" "concurrent_attrs.sh $M2 $M"; do
