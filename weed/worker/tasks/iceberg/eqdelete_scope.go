@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -101,6 +102,41 @@ func eqDeleteGroupsForBin(groups []equalityDeleteGroup, bin compactionBin, specs
 	return applicable, nil
 }
 
+// checkNullPartitions refuses a bin whose equality deletes cannot be told apart
+// by partition any more. Maintenance used to store null for the partition of a
+// column the table had dropped, on the data files, the delete files or both. A
+// null under such a field may be a value that was lost, so a bin with one, or
+// with deletes of its spec that have one, is not compacted: the deletes would
+// miss their rows, and those would stay in the merged file.
+func checkNullPartitions(groups []equalityDeleteGroup, bin compactionBin, specs map[int]iceberg.PartitionSpec, current, schema *iceberg.Schema) error {
+	var keys []string
+	for _, g := range groups {
+		if !g.Scope.global && g.Scope.specID == bin.SpecID {
+			keys = append(keys, g.Scope.partKey)
+		}
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	binKey, err := binTypedPartitionKey(bin, specs, schema)
+	if err != nil {
+		return err
+	}
+	spec := specs[int(bin.SpecID)]
+	for _, field := range spec.PartitionType(current).FieldList {
+		if _, dropped := field.Type.(iceberg.UnknownType); !dropped {
+			continue
+		}
+		null := strconv.Itoa(field.ID) + "=null"
+		for _, key := range append(keys, binKey) {
+			if slices.Contains(strings.Split(key, "\x00"), null) {
+				return fmt.Errorf("partition field %q of spec %d is null, its column was dropped, and equality deletes of the spec exist", field.Name, bin.SpecID)
+			}
+		}
+	}
+	return nil
+}
+
 // typedPartitionKey encodes a partition map field by field in the spec's order, each value converted through the
 // type the spec gives its field. A field missing from the map is null, as a null value is.
 func typedPartitionKey(spec iceberg.PartitionSpec, schema *iceberg.Schema, partition map[int]any) (string, error) {
@@ -141,7 +177,9 @@ func typedPartitionValue(typ iceberg.Type, v any) (string, error) {
 	}
 	switch t := typ.(type) {
 	case iceberg.UnknownType:
-		return "null", nil // a dropped source field: its values are null by definition
+		// The schema lacks the source column (see manifestSchema). Every
+		// partition of it would look the same.
+		return "", fmt.Errorf("value %v of a column the schema does not have", v)
 	case iceberg.BooleanType:
 		if b, ok := v.(bool); ok {
 			return strconv.FormatBool(b), nil

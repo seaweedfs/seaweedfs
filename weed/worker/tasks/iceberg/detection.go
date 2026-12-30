@@ -590,7 +590,7 @@ func countDataManifestsInScope(
 	limit int64,
 ) (int64, error) {
 	specsByID := specByID(meta)
-	schema := meta.CurrentSchema()
+	schema := manifestSchema(meta)
 	var count int64
 	for _, mf := range manifests {
 		if mf.ManifestContent() != iceberg.ManifestContentData {
@@ -692,7 +692,10 @@ func compactionEligibility(
 	}
 
 	specsByID := specByID(meta)
-	schema := meta.CurrentSchema()
+	schema := manifestSchema(meta)
+	if checkManifestSpecs(manifests, specsByID, schema) != nil {
+		return false, time.Time{}, nil // compaction would skip the table
+	}
 
 	var allEntries []iceberg.ManifestEntry
 	var dvs *deletionVectorSet

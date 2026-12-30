@@ -249,7 +249,7 @@ func buildPlanningIndexFromManifests(
 		SnapshotID:        currentSnap.SnapshotID,
 		ManifestList:      currentSnap.ManifestList,
 		UpdatedAtMs:       time.Now().UnixMilli(),
-		DataManifestCount: countDataManifests(manifests),
+		DataManifestCount: countDataManifests(writableManifests(manifests, meta)),
 	}
 
 	if operationRequested(ops, "compact") {
@@ -269,7 +269,7 @@ func buildPlanningIndexFromManifests(
 	if operationRequested(ops, "rewrite_manifests") {
 		eligible := index.DataManifestCount >= config.MinManifestsToRewrite
 		if eligible && predicate != nil {
-			inScope, err := countDataManifestsInScope(ctx, filerClient, bucketName, dataPath, manifests, meta, predicate, config.MinManifestsToRewrite)
+			inScope, err := countDataManifestsInScope(ctx, filerClient, bucketName, dataPath, writableManifests(manifests, meta), meta, predicate, config.MinManifestsToRewrite)
 			if err != nil {
 				return nil, err
 			}
