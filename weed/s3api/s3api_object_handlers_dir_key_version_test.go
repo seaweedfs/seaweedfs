@@ -423,6 +423,21 @@ func TestCopyOfAMissingNullVersionOfADirectoryKeyOntoItself(t *testing.T) {
 	}), s3err.ErrNoSuchVersion)
 	requireDirKeyReads(t, s3a, "dir/", "", largeBody(2200), version)
 	require.Equal(t, []string{"dir/ " + version + " 2200 *"}, listedVersions(t, s3a))
+
+	for _, versioning := range []string{s3_constants.VersioningEnabled, s3_constants.VersioningSuspended} {
+		s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: versioning})
+		for source, code := range map[string]s3err.ErrorCode{
+			"/b/missing/?versionId=null": s3err.ErrNoSuchVersion,
+			"/b/missing/":                s3err.ErrNoSuchKey,
+		} {
+			t.Run(versioning+" "+source, func(t *testing.T) {
+				requireS3Error(t, copyOntoItself(s3a, "missing/", map[string]string{
+					"X-Amz-Copy-Source":               source,
+					s3_constants.AmzUserMetaDirective: DirectiveReplace,
+				}), code)
+			})
+		}
+	}
 }
 
 // A marker written by an older build has no version id and left the pointer of the

@@ -195,6 +195,9 @@ func (s3a *S3ApiServer) copyDirectoryMarkerOntoItself(w http.ResponseWriter, r, 
 		current, err := s3a.getObjectEntryRoutedByKey(bucket, key)
 		if err != nil {
 			if errors.Is(err, filer_pb.ErrNotFound) {
+				if versioningState != "" {
+					return s3a.versionMissCode(bucket, object, versionId, err)
+				}
 				return s3err.ErrNoSuchKey
 			}
 			glog.Errorf("CopyObjectHandler: read directory marker %s/%s: %v", bucket, object, err)
