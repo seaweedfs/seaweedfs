@@ -33,6 +33,37 @@ type fakeEcTeardownServer struct {
 	unmounted []uint32
 	deleted   []uint32
 	noVolume  bool
+	writable  bool // set by VolumeMarkWritable
+
+	shards     []uint32 // served EC shards, until they are deleted
+	generation int64
+	ratio      [2]uint32 // data and parity shards; not reported if unset
+	infoErr    error
+}
+
+func (f *fakeEcTeardownServer) VolumeEcShardsInfo(_ context.Context, req *volume_server_pb.VolumeEcShardsInfoRequest) (*volume_server_pb.VolumeEcShardsInfoResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.infoErr != nil {
+		return nil, f.infoErr
+	}
+	if len(f.shards) == 0 {
+		return nil, fmt.Errorf("EC volume %d not found", req.VolumeId)
+	}
+	resp := &volume_server_pb.VolumeEcShardsInfoResponse{EcShardConfig: &volume_server_pb.EcShardConfig{
+		EncodeTsNs: f.generation, DataShards: f.ratio[0], ParityShards: f.ratio[1],
+	}}
+	for _, shard := range f.shards {
+		resp.EcShardInfos = append(resp.EcShardInfos, &volume_server_pb.EcShardInfo{VolumeId: req.VolumeId, ShardId: shard})
+	}
+	return resp, nil
+}
+
+func (f *fakeEcTeardownServer) VolumeMarkWritable(context.Context, *volume_server_pb.VolumeMarkWritableRequest) (*volume_server_pb.VolumeMarkWritableResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.writable = true
+	return &volume_server_pb.VolumeMarkWritableResponse{}, nil
 }
 
 func (f *fakeEcTeardownServer) ReadVolumeFileStatus(_ context.Context, req *volume_server_pb.ReadVolumeFileStatusRequest) (*volume_server_pb.ReadVolumeFileStatusResponse, error) {
@@ -53,6 +84,7 @@ func (f *fakeEcTeardownServer) VolumeEcShardsDelete(_ context.Context, req *volu
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.deleted = append(f.deleted, req.VolumeId)
+	f.shards = nil
 	return &volume_server_pb.VolumeEcShardsDeleteResponse{FullTeardownDone: true}, nil
 }
 
@@ -219,7 +251,7 @@ func TestCleanupStaleEcShardsTreatsMasterNotFoundAsNoHolders(t *testing.T) {
 }
 
 // Without the master's answer the cleanup cannot know every holder, so it
-// reports a failure, but still clears the planned nodes.
+// reports a failure and clears nothing.
 func TestCleanupStaleEcShardsFailsWhenMasterLookupFails(t *testing.T) {
 	target, targetLocation := startFakeEcTeardownServer(t)
 	master := &fakeEcLookupMaster{err: fmt.Errorf("raft: not leader")}
@@ -230,8 +262,8 @@ func TestCleanupStaleEcShardsFailsWhenMasterLookupFails(t *testing.T) {
 	require.Equal(t, 1, master.lookupCount())
 
 	unmounted, deleted := target.calls()
-	require.Equal(t, []uint32{147}, unmounted)
-	require.Equal(t, []uint32{147}, deleted)
+	require.Empty(t, unmounted)
+	require.Empty(t, deleted)
 }
 
 func TestCleanupStaleEcShardsSkipsMasterLookupWithoutMasterAddress(t *testing.T) {

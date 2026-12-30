@@ -31,9 +31,9 @@ var ErrFullTeardownNotAcked = errors.New("delete did not perform full teardown (
 //     generation shards (a retried encode's prior attempt shares the job's
 //     generation) and shards whose .vif generation is unreadable (an
 //     interrupted distribute never landed the sidecar) — both of which a fenced
-//     teardown preserves. The blanket path aborts rather than clobber a live
-//     newer mount, and the caller must guarantee no concurrent newer encode of
-//     this volume (e.g. the admin dedupe key, or an operator lock).
+//     teardown preserves. The server does not check whose shards they are and
+//     removes mounted ones too, so the caller must make sure that they are not
+//     the only copy of the volume.
 //   - a non-zero value fences the teardown to strictly-older generations,
 //     preserving same-or-newer, generation 0, and an unreadable .vif — for a
 //     stale-worker cleanup that must never wipe a newer run's live shards.
