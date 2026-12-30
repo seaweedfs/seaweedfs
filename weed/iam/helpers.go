@@ -35,7 +35,7 @@ func NewUser(userName string) iam.User {
 }
 
 // ListsRootPath reports whether a list request with this PathPrefix asks for what
-// has the path "/", as every user, group and role has here.
+// has the path "/", as every user, group, role and policy has here.
 func ListsRootPath(pathPrefix string) bool {
 	return strings.HasPrefix("/", pathPrefix)
 }

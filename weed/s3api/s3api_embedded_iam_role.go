@@ -422,6 +422,9 @@ func (e *EmbeddedIamApi) listAttachedRolePolicies(ctx context.Context, mgr *inte
 		return nil, iamErr
 	}
 	resp := &iamlib.ListAttachedRolePoliciesResponse{}
+	if !iamlib.ListsRootPath(values.Get("PathPrefix")) {
+		return resp, nil
+	}
 	resp.ListAttachedRolePoliciesResult.AttachedPolicies = make([]*iamlib.IAMAttachedPolicy, 0, len(role.AttachedPolicies))
 	for _, name := range role.AttachedPolicies {
 		resp.ListAttachedRolePoliciesResult.AttachedPolicies = append(resp.ListAttachedRolePoliciesResult.AttachedPolicies,

@@ -985,9 +985,6 @@ func (e *EmbeddedIamApi) ListEntitiesForPolicy(ctx context.Context, s3cfg *iam_p
 	if usage != "" && !slices.Contains(iam.PolicyUsageType_Values(), usage) {
 		return resp, &iamError{Code: iam.ErrCodeInvalidInputException, Error: fmt.Errorf("invalid PolicyUsageFilter %q", usage)}
 	}
-	if pathPrefix := values.Get("PathPrefix"); pathPrefix != "" && pathPrefix != "/" {
-		return resp, &iamError{Code: "NotImplemented", Error: fmt.Errorf("PathPrefix filtering is not supported yet")}
-	}
 	if e.credentialManager == nil {
 		return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: fmt.Errorf("credential manager not configured")}
 	}
@@ -999,7 +996,7 @@ func (e *EmbeddedIamApi) ListEntitiesForPolicy(ctx context.Context, s3cfg *iam_p
 		return resp, &iamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf("policy %s not found", policyName)}
 	}
 	// Nothing is used as a permissions boundary.
-	if usage == iam.PolicyUsageTypePermissionsBoundary {
+	if usage == iam.PolicyUsageTypePermissionsBoundary || !iamlib.ListsRootPath(values.Get("PathPrefix")) {
 		return resp, nil
 	}
 
@@ -1033,10 +1030,6 @@ func (e *EmbeddedIamApi) ListEntitiesForPolicy(ctx context.Context, s3cfg *iam_p
 // ListPolicies lists managed policies.
 func (e *EmbeddedIamApi) ListPolicies(ctx context.Context, values url.Values) (*iamListPoliciesResponse, *iamError) {
 	resp := &iamListPoliciesResponse{}
-	pathPrefix := values.Get("PathPrefix")
-	if pathPrefix == "" {
-		pathPrefix = "/"
-	}
 	maxItems := 0
 	if maxItemsStr := values.Get("MaxItems"); maxItemsStr != "" {
 		parsedMaxItems, err := strconv.Atoi(maxItemsStr)
@@ -1051,8 +1044,8 @@ func (e *EmbeddedIamApi) ListPolicies(ctx context.Context, values url.Values) (*
 		return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: fmt.Errorf("credential manager not configured")}
 	}
 
-	if pathPrefix != "/" {
-		return resp, &iamError{Code: "NotImplemented", Error: fmt.Errorf("PathPrefix filtering is not supported yet")}
+	if !iamlib.ListsRootPath(values.Get("PathPrefix")) {
+		return resp, nil
 	}
 
 	policyNames, err := e.credentialManager.ListPolicyNames(ctx)
@@ -1072,7 +1065,6 @@ func (e *EmbeddedIamApi) ListPolicies(ctx context.Context, values url.Values) (*
 		}
 	}
 
-	// Policy paths are not tracked in the current configuration, so PathPrefix filtering is not supported yet.
 	for _, name := range policyNames {
 		policyNameCopy := name
 		policyArnCopy := iamPolicyArn(name)
@@ -2045,11 +2037,6 @@ func (e *EmbeddedIamApi) ListAttachedUserPolicies(ctx context.Context, values ur
 		return resp, &iamError{Code: iam.ErrCodeInvalidInputException, Error: fmt.Errorf("UserName is required")}
 	}
 
-	pathPrefix := values.Get("PathPrefix")
-	if pathPrefix == "" {
-		pathPrefix = "/"
-	}
-
 	maxItems := 0
 	if maxItemsStr := values.Get("MaxItems"); maxItemsStr != "" {
 		parsedMaxItems, err := strconv.Atoi(maxItemsStr)
@@ -2072,10 +2059,12 @@ func (e *EmbeddedIamApi) ListAttachedUserPolicies(ctx context.Context, values ur
 		return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
 	}
 
+	if !iamlib.ListsRootPath(values.Get("PathPrefix")) {
+		return resp, nil
+	}
+
 	var attachedPolicies []*iam.AttachedPolicy
 	for _, attachedPolicyName := range policyNames {
-		// Policy paths are not tracked in the current configuration, so PathPrefix
-		// filtering is not supported yet. Always return the policy for now.
 		policyNameCopy := attachedPolicyName
 		policyArn := iamPolicyArn(attachedPolicyName)
 		policyArnCopy := policyArn
@@ -2722,6 +2711,9 @@ func (e *EmbeddedIamApi) ListAttachedGroupPolicies(s3cfg *iam_pb.S3ApiConfigurat
 	}
 	for _, g := range s3cfg.Groups {
 		if g.Name == groupName {
+			if !iamlib.ListsRootPath(values.Get("PathPrefix")) {
+				return resp, nil
+			}
 			for _, policyName := range g.PolicyNames {
 				pn := policyName
 				policyArn := fmt.Sprintf("arn:aws:iam:::policy/%s", policyName)
