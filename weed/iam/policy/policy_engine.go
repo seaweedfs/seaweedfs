@@ -118,21 +118,32 @@ func (d *PolicyDocument) unmarshal(data []byte, strict bool) error {
 	}
 	var document struct {
 		Version, Id string
-		Statement   json.RawMessage
+		Statement   occurrences
 	}
 	if err := decode(data, &document); err != nil {
 		return err
 	}
 	*d = PolicyDocument{Version: document.Version, Id: document.Id}
-	switch statement := bytes.TrimSpace(document.Statement); {
-	case len(statement) == 0:
+	if len(document.Statement) == 0 {
 		return nil
-	case statement[0] == '{':
+	}
+	if strict && len(document.Statement) > 1 {
+		return errors.New("more than one Statement element")
+	}
+	statement := document.Statement[len(document.Statement)-1]
+	if bytes.HasPrefix(statement, []byte("{")) {
 		d.Statement = make([]Statement, 1)
 		return decode(statement, &d.Statement[0])
-	default:
-		return decode(statement, &d.Statement)
 	}
+	return decode(statement, &d.Statement)
+}
+
+// occurrences has every value of an element, of which encoding/json keeps the last.
+type occurrences []json.RawMessage
+
+func (o *occurrences) UnmarshalJSON(value []byte) error {
+	*o = append(*o, bytes.Clone(value))
+	return nil
 }
 
 // SubmittedPolicy is a policy that a caller sends. An element that no policy has

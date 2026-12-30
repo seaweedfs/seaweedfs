@@ -29,4 +29,5 @@ func TestPolicyWithASingleStatement(t *testing.T) {
 	}
 	require.ErrorContains(t, json.Unmarshal([]byte(`{"Statment":`+statement+`}`), &submitted), `unknown field "Statment"`)
 	require.Error(t, json.Unmarshal(document(`"Allow"`), &submitted))
+	require.ErrorContains(t, json.Unmarshal(document(`{"Effect":"Deny","Conditions":{}},"Statement":`+statement), &submitted), "more than one Statement")
 }
