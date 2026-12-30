@@ -1643,6 +1643,7 @@ dependencies = [
  "sw-client",
  "tikv-jemallocator",
  "tokio",
+ "tonic",
 ]
 
 [[package]]
