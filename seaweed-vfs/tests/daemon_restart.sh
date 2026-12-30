@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+# What happens to unsynced writes of the kernel mount when sw-kd goes away: a
+# stop saves them, and after a kill fsync() and close() fail. Over both
+# transports.
+#
+# Run as root. Needs weed in PATH (or WEED_BIN), a built sw-kd (or SW_KD_BIN),
+# python3, and the headers of the running kernel.
+set -uo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(dirname "$HERE")"
+WEED_BIN="${WEED_BIN:-weed}"
+SW_KD_BIN="${SW_KD_BIN:-$ROOT/target/release/sw-kd}"
+FILER_PORT="${FILER_PORT:-21888}"
+MASTER_PORT="${MASTER_PORT:-21333}"
+VOLUME_PORT="${VOLUME_PORT:-21340}"
+STATUS=/proc/fs/seaweedvfs/status
+W="$(mktemp -d)"
+M="$W/mnt"
+mkdir -p "$W/data" "$M"
+failures=0 mini="" swkd=""
+
+cleanup() {
+    [ -n "${WRITER_PID:-}" ] && kill "$WRITER_PID"
+    mountpoint -q "$M" && umount -l "$M"
+    [ -n "$swkd" ] && kill -9 "$swkd"
+    [ -n "$mini" ] && kill "$mini" && wait "$mini"
+    [ "$failures" -eq 0 ] || tail -n 40 "$W"/*.log
+    rmmod seaweedvfs
+    rm -rf "$W"
+} 2>/dev/null
+trap cleanup EXIT
+
+die() { echo "FAIL: $*"; failures=1; exit 1; }
+check() { # what, got, want
+    if [ "$2" = "$3" ]; then
+        echo "ok: $1"
+    else
+        echo "FAIL: $1: got '$2', want '$3'"
+        failures=$((failures + 1))
+    fi
+}
+until_true() { # pid, what, command...
+    local pid=$1 what=$2
+    shift 2
+    until "$@" 2>/dev/null; do
+        kill -0 "$pid" 2>/dev/null || die "$what"
+        sleep 0.1
+    done
+}
+
+daemon() {
+    # The last one is gone once its device is closed, which io_uring does late.
+    until_true $$ "" grep -q '^daemon: disconnected' "$STATUS"
+    # shellcheck disable=SC2086
+    "$SW_KD_BIN" --filer "127.0.0.1:$((FILER_PORT + 10000))" $1 >>"$W/sw-kd.log" 2>&1 &
+    swkd=$!
+    until_true "$swkd" "sw-kd ended" grep -q '^daemon: connected' "$STATUS"
+}
+
+# The files are open in a process that starts no others: a child would close its
+# copies of the descriptors, which saves the files.
+cat >"$W/writer.py" <<'P'
+import errno, os, sys
+fds = {}
+def run(op, name, arg=None):
+    path = os.path.join(sys.argv[1], name)
+    if op == "open":
+        fds[name] = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+    elif op == "write":
+        data = memoryview(name[-1:].encode() * int(arg))
+        while data:
+            data = data[os.write(fds[name], data):]
+    elif op == "truncate":
+        os.ftruncate(fds[name], int(arg))
+    elif op == "fsync":
+        os.fsync(fds[name])
+    elif op == "close":
+        os.close(fds.pop(name))
+for line in sys.stdin:
+    try:
+        run(*line.split())
+        print("ok", flush=True)
+    except OSError as e:
+        print(errno.errorcode[e.errno], flush=True)
+P
+file() { # op, name, [arg]
+    echo "$*" >&"${WRITER[1]}"
+    read -r answer <&"${WRITER[0]}" || die "the writer ended"
+}
+does() { # want, op, name, [arg]
+    local want=$1
+    shift
+    file "$@"
+    check "$*" "$answer" "$want"
+}
+content() { # name, size: that many of the name's last letter
+    check "$1 has its $2 bytes" "$(cmp "$M/$1" <(head -c "$2" /dev/zero | tr '\0' "${1: -1}") 2>&1)" ""
+}
+
+command -v "$WEED_BIN" >/dev/null || die "weed not found"
+[ -x "$SW_KD_BIN" ] || die "$SW_KD_BIN not found"
+if [ -e "$STATUS" ]; then
+    rmmod seaweedvfs || die "seaweedvfs is in use"
+fi
+make -C "$ROOT/kernel" >"$W/kbuild.log" 2>&1 || die "module build"
+insmod "$ROOT/kernel/seaweedvfs.ko" || die "insmod"
+
+"$WEED_BIN" mini -dir="$W/data" -ip=127.0.0.1 -master.port="$MASTER_PORT" \
+    -volume.port="$VOLUME_PORT" -filer.port="$FILER_PORT" -s3=false -webdav=false \
+    -admin.ui=false >"$W/mini.log" 2>&1 &
+mini=$!
+until_true "$mini" "weed mini ended" python3 -c \
+    "import socket; socket.create_connection(('127.0.0.1', $((FILER_PORT + 10000))))"
+
+daemon ""
+mount -i -t seaweedvfs none "$M" || die "mount"
+coproc WRITER { exec python3 "$W/writer.py" "$M" 2>>"$W/writer.log"; }
+
+for transport in "" "--io-uring"; do
+    t="${transport:+ring-}"
+    echo "== ${transport:-read and write}"
+    kill "$swkd"; wait "$swkd"
+    daemon "$transport"
+    does ok open "${t}first"
+    want=$([ -n "$transport" ] && echo ring || echo legacy)
+    check "transport" "$(sed -n 's/^transport: //p' "$STATUS")" "$want"
+
+    # Small, and large enough that some chunks are uploaded before the flush.
+    does ok open "${t}stop-a"
+    does ok write "${t}stop-a" 100000
+    does ok open "${t}stop-b"
+    does ok write "${t}stop-b" 20000000
+    does ok open "${t}stop-c"
+    does ok write "${t}stop-c" 5000
+    does ok fsync "${t}stop-c"
+    does ok truncate "${t}stop-c" 3000
+    kill "$swkd"
+    wait "$swkd"
+    check "sw-kd saved all" $? 0
+    daemon "$transport"
+    content "${t}stop-a" 100000
+    content "${t}stop-b" 20000000
+    content "${t}stop-c" 3000
+    does ok write "${t}stop-a" 100000
+    does ok fsync "${t}stop-a"
+    content "${t}stop-a" 200000
+    for f in a b c; do
+        does ok fsync "${t}stop-$f"
+        does ok close "${t}stop-$f"
+    done
+
+    for f in a b c d e; do does ok open "${t}kill-$f"; done
+    does ok write "${t}kill-a" 100000
+    does ok write "${t}kill-b" 20000000
+    does ok write "${t}kill-c" 100000
+    does ok fsync "${t}kill-c"
+    does ok write "${t}kill-d" 100000
+    does ok fsync "${t}kill-d"
+    does ok truncate "${t}kill-d" 10
+    kill -9 "$swkd"
+    wait "$swkd" 2>/dev/null
+    until_true $$ "" grep -q '^daemon: disconnected' "$STATUS"
+    does ENOTCONN fsync "${t}kill-a"
+    daemon "$transport"
+    does EIO fsync "${t}kill-a"
+    does ok fsync "${t}kill-a"
+    does ok close "${t}kill-a"
+    does EIO close "${t}kill-b"
+    does ok fsync "${t}kill-c"
+    does ok close "${t}kill-c"
+    content "${t}kill-c" 100000
+    does EIO fsync "${t}kill-d"
+    does ok close "${t}kill-d"
+    does ok close "${t}kill-e"
+    # Who opens the file later is not told of it.
+    does ok open "${t}kill-b"
+    does ok write "${t}kill-b" 1000
+    does ok close "${t}kill-b"
+    content "${t}kill-b" 1000
+done
+
+echo "$failures failed"
+[ "$failures" -eq 0 ]
