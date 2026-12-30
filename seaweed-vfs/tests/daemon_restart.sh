@@ -517,7 +517,7 @@ open(sys.argv[1], "wb").write(data.replace(b"orig", b"copy"))' "$W/${t}meta"
         "$(cat "$b/f") $(cat "$M2/buckets/${t}copy/f")" "fffff ffff"
     # So does a directory copied within the bucket.
     mkdir "$b/dir-a"
-    for f in f g h p q r; do printf 'old' >"$b/dir-a/$f"; done
+    for f in f g h p q r s; do printf 'old' >"$b/dir-a/$f"; done
     weed_shell "fs.meta.save -o $W/${t}meta /buckets/${t}orig/dir-a"
     python3 -c 'import sys
 data = open(sys.argv[1], "rb").read()
@@ -525,7 +525,7 @@ open(sys.argv[1], "wb").write(data.replace(b"dir-a", b"dir-b"))' "$W/${t}meta"
     weed_shell "fs.meta.load $W/${t}meta"
     a="buckets/${t}orig/dir-a" c="$M2/buckets/${t}orig/dir-b"
     # The copy has the chunks of the original, which go when that is written.
-    for f in f g h p q r; do printf 'old' >"$c/$f"; done
+    for f in f g h p q r s; do printf 'old' >"$c/$f"; done
     for f in f g; do
         does ok open "$a/$f"
         does ok open "$c/$f"
@@ -595,6 +595,14 @@ open(sys.argv[1], "wb").write(data.replace(b"dir-a", b"dir-b"))' "$W/${t}meta"
     check "a mode set by name is set for the copy" \
         "$(chmod 604 "$M/$a/r"; stat -c %a "$M/$a/r" "$c/r" "$M/$a/rr" | xargs)" "604 604 644"
     does ok close "$a/r"
+    # What is mounted on a file goes when the copy takes the name.
+    ln "$M/$a/s" "$M/$a/ss" || die "ln ss"
+    mount --bind "$W/both.py" "$M/$a/s" || die "mount on s"
+    touch "$M2/$a/beside"
+    check "a mount on a file stays" "$(cmp "$M/$a/s" "$W/both.py" 2>&1)" ""
+    ln "$c/s" "$M2/$a/link" || die "ln the copy of s to link"
+    python3 -I -c 'import os, sys; os.rename(*sys.argv[1:])' "$M2/$a/link" "$M2/$a/s" || die "mv link s"
+    check "until the copy replaces it" "$(cat "$M/$a/s") $(grep -c "$M/$a/s " /proc/mounts)" "old 0"
     # A release that finds its file replaced tells the others that have it open,
     # also if there are unsaved changes in the copy.
     does ok open "buckets/${t}orig/f"

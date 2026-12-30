@@ -2202,6 +2202,7 @@ static int swvfs_same_object(struct dentry *dentry, unsigned int gen)
 		err = 0;
 	} else if (!err && a->ino == inode->i_ino &&
 		   !((a->mode ^ inode->i_mode) & S_IFMT) &&
+		   swvfs_may_be_of(inode, a) &&
 		   (!S_ISDIR(inode->i_mode) || a->rdev == inode->i_generation)) {
 		swvfs_stamp_dentry(dentry, gen);
 		err = 1;
