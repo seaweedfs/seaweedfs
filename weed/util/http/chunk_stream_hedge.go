@@ -68,7 +68,7 @@ func StreamChunk(ctx context.Context, urls []string, selectJwt func() string, ci
 		running    int
 		next       int // the next location not asked yet
 		hedges     int
-		hedgeOff   bool // no budget left for a hedge in this pass
+		noHedgeTil time.Time // the budget was empty, look again then
 		stopAsking bool
 		ended      bool
 		writeErr   error
@@ -187,8 +187,8 @@ func StreamChunk(ctx context.Context, urls []string, selectJwt func() string, ci
 	var timer *time.Timer
 	for running > 0 {
 		var quiet <-chan time.Time
-		if !stopAsking && !hedgeOff && next < len(urls) && hedges < maxHedgesPerRead {
-			wait := max(time.Until(quietAt()), time.Millisecond)
+		if !stopAsking && next < len(urls) && hedges < maxHedgesPerRead {
+			wait := max(time.Until(quietAt()), time.Until(noHedgeTil), time.Millisecond)
 			if timer == nil {
 				timer = time.NewTimer(wait)
 				defer timer.Stop()
@@ -221,7 +221,7 @@ func StreamChunk(ctx context.Context, urls []string, selectJwt func() string, ci
 				continue // something arrived meanwhile
 			}
 			if !chunkReadHedges.Spend() {
-				hedgeOff = true
+				noHedgeTil = time.Now().Add(streamStallDelay)
 				continue
 			}
 			hedges++

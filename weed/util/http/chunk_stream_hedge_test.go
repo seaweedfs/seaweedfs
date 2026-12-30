@@ -187,6 +187,23 @@ func TestStreamChunkWithoutABudget(t *testing.T) {
 	}
 }
 
+// Many streams from a server that hangs use the budget up. They move on once
+// other reads have filled it again.
+func TestStreamChunkWaitsForTheBudget(t *testing.T) {
+	shortStreamDelays(t, 50*time.Millisecond)
+	chunkReadHedges.tokens.Store(0)
+	payload := testPayload(1 << 20)
+	var stalling *chunkServer
+	stalling = newChunkServer(t, stallsAfter(&stalling, payload, len(payload)/2, false))
+	p := readPath{name: "direct", body: payload, isFullChunk: true}
+	live := newChunkServer(t, stored(p, payload))
+	refill := time.AfterFunc(4*streamStallDelay, func() { chunkReadHedges.tokens.Store(hedgeTokenScale) })
+	defer refill.Stop()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	stream(ctx, p, len(payload), stalling.url(), live.url()).mustBe(t, payload)
+}
+
 // A replica that is too busy for the extra request does not end the read of the
 // first one, which only takes its time.
 func TestStreamChunkWithABusySecondLocation(t *testing.T) {
