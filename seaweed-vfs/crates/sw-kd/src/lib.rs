@@ -1118,7 +1118,7 @@ async fn handle_setattr(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsRep
             apply_setattr(st, req, path, entry)
         })
         .await;
-    let reply = match changed {
+    let mut reply = match changed {
         Ok(EntryChange::Stored(entry, _)) => {
             if req.valid & SET_MTIME != 0 {
                 let ino = ino_for_entry(path, &entry);
@@ -1130,9 +1130,6 @@ async fn handle_setattr(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsRep
             }
             let mut reply = SwvfsReply::ok(req.tag);
             reply.attr = unflushed_attr(st, path, &entry);
-            if req.valid & SET_SIZE != 0 {
-                reply.attr.size = req.size;
-            }
             reply
         }
         Ok(EntryChange::Refused(reply)) => reply,
@@ -1143,6 +1140,10 @@ async fn handle_setattr(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsRep
             SwvfsReply::err(req.tag, -libc::EIO)
         }
     };
+    // Another name of the file may have more unsaved data.
+    if reply.error == 0 && req.valid & SET_SIZE != 0 {
+        reply.attr.size = req.size;
+    }
     (reply, Vec::new())
 }
 
@@ -3401,6 +3402,23 @@ mod setattr_tests {
         let (reply, stored) = setattr(SET_SIZE, |r| r.size = 4, rewrite).await;
         assert_eq!((reply.error, reply.attr.size), (0, 4));
         assert_eq!(chunks(&stored), [("3,c", 4)]);
+    }
+
+    /// `/f` and `/g` are names of one file, open for writing through both.
+    #[tokio::test]
+    async fn a_truncate_tells_the_size_it_cut_to() {
+        let entry = file("f", 9, &["1,a"]);
+        let (_filer, client) = FakeFiler::serve(entry.clone(), |_| ()).await;
+        let mut st = state(client);
+        for path in ["/f", "/g"] {
+            let mut buf = WriteBuf::from_entry(9, &entry, st.chunk_size);
+            buf.dirty = true;
+            st.bufs.lock().unwrap().insert(path.to_string(), buf);
+        }
+        let mut req: SwvfsReq = unsafe { std::mem::zeroed() };
+        (req.valid, req.size) = (SET_SIZE, 4);
+        let (reply, _) = handle_setattr(&mut st, &req, "/f").await;
+        assert_eq!((reply.error, reply.attr.size), (0, 4));
     }
 
     #[tokio::test]
