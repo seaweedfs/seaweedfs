@@ -424,6 +424,28 @@ func TestRoleChangesAreWatchedInTheRoleStoresDirectory(t *testing.T) {
 	assert.Equal(t, "/custom/roles", s3a.roleStoreDir())
 }
 
+func TestCreateRoleTakesASingleStatement(t *testing.T) {
+	api, _ := newRoleTestAPI(t)
+	var trust map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal([]byte(spiffeTrustPolicy), &trust))
+	var statements []json.RawMessage
+	require.NoError(t, json.Unmarshal(trust["Statement"], &statements))
+	require.Len(t, statements, 1)
+	trust["Statement"] = statements[0]
+	single, err := json.Marshal(trust)
+	require.NoError(t, err)
+
+	documents := map[string]string{}
+	for name, document := range map[string]string{"list": spiffeTrustPolicy, "single": string(single)} {
+		_, iamErr := roleAction(t, api, map[string]string{"Action": actionCreateRole, "RoleName": name, "AssumeRolePolicyDocument": document})
+		require.Nil(t, iamErr, name)
+		resp, iamErr := roleAction(t, api, map[string]string{"Action": actionGetRole, "RoleName": name})
+		require.Nil(t, iamErr, name)
+		documents[name] = resp.(*iamlib.GetRoleResponse).GetRoleResult.Role.AssumeRolePolicyDocument
+	}
+	assert.Equal(t, documents["list"], documents["single"])
+}
+
 // Clients decode the trust policy as a query string, which reads a "+" as a
 // space.
 func TestTrustPolicyKeepsAPlus(t *testing.T) {
