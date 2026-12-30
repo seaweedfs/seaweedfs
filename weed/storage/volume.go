@@ -461,6 +461,14 @@ func (v *Volume) swapDataBackendLocked(newBackend backend.BackendStorageFile, ha
 	v.useDatReadMode()
 }
 
+// LoadGeneration changes when the volume's files are replaced or read again, as by
+// a vacuum. It waits for one that is replacing them.
+func (v *Volume) LoadGeneration() uint64 {
+	v.dataFileAccessLock.RLock()
+	defer v.dataFileAccessLock.RUnlock()
+	return v.loadGeneration.Load()
+}
+
 func (v *Volume) useDatReadMode() {
 	if df, ok := v.DataBackend.(*backend.DiskFile); ok {
 		df.UseDatReadMode(v.IsReadOnly)
