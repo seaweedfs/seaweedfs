@@ -302,7 +302,7 @@ func (s *AdminServer) UpdateBucketPolicy(w http.ResponseWriter, r *http.Request)
 	}
 
 	var req struct {
-		Policy *policy_engine.PolicyDocument `json:"policy"`
+		Policy *policy_engine.SubmittedPolicy `json:"policy"`
 	}
 	if err := decodeJSONBody(newJSONMaxReader(w, r), &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "Invalid request: "+err.Error())
@@ -313,7 +313,7 @@ func (s *AdminServer) UpdateBucketPolicy(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	if err := s.SetBucketPolicy(bucketName, req.Policy); err != nil {
+	if err := s.SetBucketPolicy(bucketName, &req.Policy.PolicyDocument); err != nil {
 		writeJSONError(w, bucketPolicyErrorStatus(err), "Failed to update bucket policy: "+err.Error())
 		return
 	}

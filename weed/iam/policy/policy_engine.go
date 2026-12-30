@@ -1,8 +1,10 @@
 package policy
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net"
@@ -96,6 +98,21 @@ type PolicyDocument struct {
 
 	// Statement contains the policy statements
 	Statement []Statement `json:"Statement"`
+}
+
+// SubmittedPolicy is a policy that a caller sends. An element that no policy has
+// is an error in it, as in AWS: dropped like in a stored policy, a misspelt
+// Condition would leave a statement that allows more than its author wrote.
+type SubmittedPolicy struct{ PolicyDocument }
+
+// UnmarshalJSON implements json.Unmarshaler for SubmittedPolicy
+func (p *SubmittedPolicy) UnmarshalJSON(data []byte) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&p.PolicyDocument); err != nil {
+		return errors.New(strings.TrimPrefix(err.Error(), "json: "))
+	}
+	return nil
 }
 
 // Statement represents a single policy statement

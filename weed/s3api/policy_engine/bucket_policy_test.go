@@ -97,6 +97,15 @@ func TestValidateBucketPolicy(t *testing.T) {
 		}
 	})
 
+	t.Run("every action", func(t *testing.T) {
+		stmt := validStatement()
+		stmt.Action = NewStringOrStringSlice("*")
+		doc := &PolicyDocument{Version: PolicyVersion2012_10_17, Statement: []PolicyStatement{stmt}}
+		if err := ValidateBucketPolicy(doc, bucket); err != nil {
+			t.Errorf("expected no error, got %v", err)
+		}
+	})
+
 	t.Run("non-s3 action", func(t *testing.T) {
 		stmt := validStatement()
 		stmt.Action = NewStringOrStringSlice("iam:CreateUser")

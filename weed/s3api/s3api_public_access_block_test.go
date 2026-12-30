@@ -288,6 +288,41 @@ func TestPutBucketPolicyHonorsBlockPublicPolicy(t *testing.T) {
 	}
 }
 
+// A policy that is refused is answered with what is wrong with it, and one with a
+// misspelt Condition is refused.
+func TestPutBucketPolicySaysWhatIsWrong(t *testing.T) {
+	const bucket = "said-policy"
+	with := func(element string) string {
+		return `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Resource":"arn:aws:s3:::said-policy/*",` + element + `}]}`
+	}
+	for _, tc := range []struct{ policy, says string }{
+		{with(`"Action":"s3:GetObject"`), ""},
+		{with(`"Action":"*"`), ""},
+		{with(`"Action":"s3:GetObject","Conditions":{"IpAddress":{"aws:SourceIp":"10.0.0.0/8"}}`), "Conditions"},
+		{with(`"Action":"iam:GetUser"`), "iam:GetUser"},
+		{with(`"Sid":"no action"`), "action is required"},
+		{strings.ReplaceAll(with(`"Action":"s3:GetObject"`), "said-policy", "other-bucket"), "arn:aws:s3:::other-bucket/*"},
+		{strings.ReplaceAll(with(`"Action":"s3:GetObject"`), "2012-10-17", "2020-01-01"), "2020-01-01"},
+		{`{"Version":`, "JSON"},
+	} {
+		filerImpl := &ambiguousPutFiler{entries: map[string]*filer_pb.Entry{"/buckets/" + bucket: {Name: bucket, IsDirectory: true}}}
+		s3a := newPutTestServer(t, startFakeFiler(t, filerImpl))
+		r := mux.SetURLVars(httptest.NewRequest(http.MethodPut, "/"+bucket+"?policy", strings.NewReader(tc.policy)), map[string]string{"bucket": bucket})
+		rr := httptest.NewRecorder()
+		s3a.PutBucketPolicyHandler(rr, r)
+		_, stored := filerImpl.entries["/buckets/"+bucket].Extended[BUCKET_POLICY_METADATA_KEY]
+		if tc.says == "" {
+			require.Equal(t, http.StatusNoContent, rr.Code, "%s: %s", tc.policy, rr.Body)
+			require.True(t, stored, tc.policy)
+			continue
+		}
+		require.Equal(t, http.StatusBadRequest, rr.Code, tc.policy)
+		require.Contains(t, rr.Body.String(), "<Code>MalformedPolicy</Code>", tc.policy)
+		require.Contains(t, rr.Body.String(), tc.says, tc.policy)
+		require.False(t, stored, tc.policy)
+	}
+}
+
 func TestIsPublicPolicy(t *testing.T) {
 	for _, tc := range []struct {
 		statement string
