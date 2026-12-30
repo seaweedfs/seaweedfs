@@ -6,6 +6,7 @@ import (
 	"crypto/md5"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -90,7 +91,7 @@ func TestExtractZipPutObject(t *testing.T) {
 		"sub/b.txt": "world!",
 	})
 	r := httptest.NewRequest(http.MethodPut, "/b/dir/archive.zip", bytes.NewReader(body))
-	r.Header.Set(s3_constants.AmzMetaSnowballAutoExtract, "true")
+	r.Header.Set(s3_constants.SeaweedFSExtract, "zip")
 	rec := httptest.NewRecorder()
 	s3a.extractZipObject(rec, r, "b", "dir/archive.zip", r.Body)
 
@@ -118,6 +119,64 @@ func TestExtractZipPutObject(t *testing.T) {
 	}
 	if _, ok := filerImpl.entries["/buckets/b/dir/archive.zip"]; ok {
 		t.Fatal("archive object itself should not be stored")
+	}
+}
+
+// A snowball upload is a PutObject to its client, also with a zip: it answers
+// with the archive's ETag and no body, and a member that fails fails the request
+// unless errors are ignored.
+func TestExtractSnowballZipAnswersAsPutObject(t *testing.T) {
+	refused := map[string]string{"a.txt": "hello", "../b": "x"}
+	for _, tc := range []struct {
+		name         string
+		members      map[string]string
+		ignoreErrors bool
+		status       int
+		byName       string // a selector that asks for the report
+	}{
+		{"all members written", map[string]string{"a.txt": "hello"}, false, http.StatusOK, ""},
+		{"a member refused", refused, false, http.StatusBadRequest, ""},
+		{"errors ignored", refused, true, http.StatusOK, ""},
+		{"report asked for by header", refused, false, http.StatusOK, "header"},
+		{"report asked for by query", refused, false, http.StatusOK, "query"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s3a, filerImpl := newExtractTestServer(t)
+			body := makeZipArchive(t, tc.members)
+			r := httptest.NewRequest(http.MethodPut, "/b/dir/archive.zip", bytes.NewReader(body))
+			r.Header.Set(s3_constants.AmzMetaSnowballAutoExtract, "true")
+			if tc.ignoreErrors {
+				r.Header.Set(s3_constants.AmzMetaSnowballIgnoreErrors, "true")
+			}
+			switch tc.byName {
+			case "header":
+				r.Header.Set(s3_constants.SeaweedFSExtract, "zip")
+			case "query":
+				r.URL.RawQuery = "extract=zip"
+			}
+			rec := httptest.NewRecorder()
+			s3a.extractZipObject(rec, r, "b", "dir/archive.zip", r.Body)
+
+			if rec.Code != tc.status {
+				t.Fatalf("status = %d, want %d; body: %s", rec.Code, tc.status, rec.Body.String())
+			}
+			if tc.byName != "" {
+				var result extractZipResult
+				if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil || len(result.Errors) != 1 {
+					t.Fatalf("report = %v %v, want the refused member; body: %s", result.Errors, err, rec.Body.String())
+				}
+			} else if tc.status == http.StatusOK {
+				wantETag := []string{fmt.Sprintf("\"%x\"", md5.Sum(body))}
+				if rec.Body.Len() != 0 || !reflect.DeepEqual(rec.Header()["ETag"], wantETag) {
+					t.Fatalf("ETag = %v, want %v; body: %s", rec.Header()["ETag"], wantETag, rec.Body.String())
+				}
+			} else if !strings.Contains(rec.Body.String(), "<Code>InvalidRequest</Code>") {
+				t.Fatalf("body = %s, want an InvalidRequest error", rec.Body.String())
+			}
+			if _, ok := filerImpl.entries["/buckets/b/dir/a.txt"]; !ok {
+				t.Fatalf("the good member was not written; entries: %v", filerImpl.entries)
+			}
+		})
 	}
 }
 
@@ -160,8 +219,8 @@ func TestExtractZipDirectoryMemberIsAuthorizedAsItsMarkerKey(t *testing.T) {
 	rec := httptest.NewRecorder()
 	s3a.extractZipObject(rec, r, "b", "dir/archive.zip", r.Body)
 
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200; body: %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403; body: %s", rec.Code, rec.Body.String())
 	}
 	if _, ok := filerImpl.entries["/buckets/b/dir/sub"]; ok {
 		t.Fatalf("a Deny on dir/sub/ let the extracted marker through; body: %s", rec.Body.String())

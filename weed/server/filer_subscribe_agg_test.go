@@ -557,3 +557,66 @@ func TestSubscribeLoop_AggregatedCrossesTheStartMark(t *testing.T) {
 		})
 	}
 }
+
+// A peer with a store of its own was out of reach for a while. A client that
+// starts to follow the changes after that did not read what was changed on the
+// peer meanwhile, and gets it once the peer brings it.
+func TestSubscribeLoop_AggregatedGetsALateChange(t *testing.T) {
+	h := newSubscribeHarness(t)
+	ma := h.startAggregator()
+	start := time.Now()
+	reportPeers(ma, start.UnixNano())
+	r := h.subscribeAggregated(start.UnixNano())
+	for deadline := time.Now().Add(5 * time.Second); !h.fs.hasClient(11, 1); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the subscription did not start")
+		}
+	}
+
+	if err := ma.DeliverPeerEventForTesting("copied:8888", scopeTestEvent("/t", "late", start.Add(-time.Hour).UnixNano())); err != nil {
+		t.Fatalf("deliver: %v", err)
+	}
+	reportPeers(ma, time.Now().UnixNano())
+	waitForEventNamed(t, r, "late")
+}
+
+// The same while this filer has not met any peer yet: the client follows the
+// local log until one is there, and the late change can come before the client
+// follows both.
+func TestSubscribeLoop_GetsALateChangeOfThePeersFirstMet(t *testing.T) {
+	h := newSubscribeHarness(t)
+	ma := filer.NewMetaAggregator(h.f, testSelfAddress, nil)
+	ma.TrackPeerForTesting(testSelfAddress)
+	h.f.MetaAggregator = ma
+	t.Cleanup(ma.MetaLogBuffer.ShutdownLogBuffer)
+	start := time.Now()
+	local := h.subscribeAggregated(start.UnixNano())
+	for deadline := time.Now().Add(5 * time.Second); !h.fs.hasClient(-11, 1); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the subscription did not start")
+		}
+	}
+	trackPeerOnStore(ma, testPeerAddress)
+	<-local.finished
+
+	if err := ma.DeliverPeerEventForTesting("copied:8888", scopeTestEvent("/t", "late", start.Add(-time.Hour).UnixNano())); err != nil {
+		t.Fatalf("deliver: %v", err)
+	}
+	r := h.subscribeAggregated(start.UnixNano())
+	reportPeers(ma, time.Now().UnixNano())
+	waitForEventNamed(t, r, "late")
+}
+
+func waitForEventNamed(t *testing.T, r *runningSubscribe, name string) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		for _, m := range r.stream.snapshot() {
+			if m.GetEventNotification().GetNewEntry().GetName() == name {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the change of %s was not sent", name)
+		}
+	}
+}

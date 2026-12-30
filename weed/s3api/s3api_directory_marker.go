@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -149,6 +150,9 @@ func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object st
 					continue
 				}
 				if err := s3a.enforceObjectLockProtections(r, bucket, object, string(versionId), governanceBypassAllowed); err != nil {
+					if !isObjectLocked(err) {
+						return s3err.ErrInternalError
+					}
 					glog.V(2).Infof("deleteDirectoryMarker: version %s of %s/%s is locked: %v", versionId, bucket, object, err)
 					return s3err.ErrAccessDenied
 				}
@@ -259,6 +263,12 @@ func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object st
 // directoryMarkerRemoveAttempts bounds the reads one delete of a marker makes of
 // an entry that keeps changing.
 const directoryMarkerRemoveAttempts = 3
+
+// busyKeyDeleteTimeout bounds how long the delete of a key goes on, once it holds
+// the object write lock, while other clients keep writing the key. A routed write
+// does not take that lock. It is also what one request may pause for all its busy
+// keys together (see withFilerRetryBudget).
+var busyKeyDeleteTimeout = 5 * time.Second
 
 // errDirectoryMarkerChanged answers a removal whose guard failed: the entry is no
 // longer the marker as it was read.
@@ -383,8 +393,9 @@ func isDirectoryMarkerOnly(entry *filer_pb.Entry) bool {
 // transaction that commits only on the entry as read, under its path lock on the
 // filer, which a routed PutObject and the completion of a multipart upload take
 // too: when the entry changed in between, such as to a marker written once the
-// object was gone, the next read decides again. A directory other keys are
-// nested under loses the object it holds and stays, under the same condition.
+// object was gone, the next read decides again, a few times, and under the
+// object write lock for busyKeyDeleteTimeout. A directory other keys are nested
+// under loses the object it holds and stays, under the same condition.
 // ifMatch, the delete's If-Match if any, is checked with it, and answered with
 // errObjectPrecondition when it fails or the key holds nothing. locked tells
 // that the caller holds the object write lock, which a filer without
@@ -397,6 +408,7 @@ func (s3a *S3ApiServer) deleteObjectKey(ctx context.Context, client filer_pb.Sea
 	}
 	target := util.NewFullPath(s3a.bucketDir(bucket), object)
 	dir, name := target.DirAndName()
+	giveUpAt := time.Now().Add(busyKeyDeleteTimeout)
 	var previous *filer_pb.Entry
 	for attempt := 1; ; attempt++ {
 		var entry *filer_pb.Entry
@@ -417,9 +429,9 @@ func (s3a *S3ApiServer) deleteObjectKey(ctx context.Context, client filer_pb.Sea
 			return 0, err
 		}
 		markerOnly := isDirectoryMarkerOnly(entry)
-		if ifMatch != nil && (entry == nil || markerOnly || previous != nil && proto.Equal(previous, entry)) {
-			// Nothing is stored for the key, or the condition failed on the entry
-			// as it still is, so on If-Match.
+		if ifMatch != nil && (entry == nil || markerOnly || previous != nil && (proto.Equal(previous, entry) || !s3a.deleteConditionNames(ifMatch, entry))) {
+			// Nothing is stored for the key, the condition failed on the entry as
+			// it still is, so on If-Match, or the key was written with another ETag.
 			return 0, errObjectPrecondition
 		}
 
@@ -476,10 +488,32 @@ func (s3a *S3ApiServer) deleteObjectKey(ctx context.Context, client filer_pb.Sea
 		}
 		// The entry changed after it was read; the next read decides again.
 		if attempt >= directoryMarkerRemoveAttempts {
-			return 0, errDirectoryMarkerChanged
+			pause, goOn := time.Duration(min(attempt, 50))*time.Millisecond, locked && time.Now().Before(giveUpAt)
+			if budget := filerRetryBudgetFrom(ctx); goOn && budget != nil {
+				pause, goOn = budget.takeFrom(&budget.busyKeys, pause) // the keys of one request share it
+			}
+			if !goOn {
+				return 0, errDirectoryMarkerChanged
+			}
+			select {
+			case <-ctx.Done():
+				return 0, ctx.Err()
+			case <-time.After(pause):
+			}
 		}
 		previous = entry
 	}
+}
+
+// deleteConditionNames tells whether entry has an ETag that ifMatch, a condition
+// of buildDeleteCondition, asks for.
+func (s3a *S3ApiServer) deleteConditionNames(ifMatch *filer_pb.WriteCondition, entry *filer_pb.Entry) bool {
+	for _, c := range ifMatch.GetClauses() {
+		if c.Kind == filer_pb.WriteCondition_IF_ETAG_MATCH && !s3a.etagMatches(strings.Join(c.Etags, ","), s3a.getObjectETag(entry), c.AllowWeak) {
+			return false
+		}
+	}
+	return true
 }
 
 // deleteObjectKeyOnOwner runs deleteObjectKey where the key's writes commit: on

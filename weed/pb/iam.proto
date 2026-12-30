@@ -384,7 +384,7 @@ message ListOIDCProvidersResponse {
 
 message Role {
     string role_name = 1;
-    string role_arn = 2; // defaults to arn:aws:iam::role/<role_name>
+    string role_arn = 2; // defaults to arn:aws:iam:::role/<role_name>
     string trust_policy = 3; // JSON trust policy document
     repeated string attached_policies = 4; // managed policy names
     string description = 5;

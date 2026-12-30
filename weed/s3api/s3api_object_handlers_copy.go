@@ -122,6 +122,11 @@ func classifyCopySourceError(entry *filer_pb.Entry, err error) s3err.ErrorCode {
 		errors.Is(err, errInvalidVersionID) || errors.Is(err, ErrDeleteMarker) {
 		return s3err.ErrNoSuchKey
 	}
+	return failedLookupCode(err)
+}
+
+// failedLookupCode answers a lookup that did not tell whether the entry is there.
+func failedLookupCode(err error) s3err.ErrorCode {
 	if isTransientFilerError(err) {
 		return s3err.ErrServiceUnavailable
 	}
@@ -337,10 +342,12 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 
 	changesStorageClass := s3a.copyChangesStorageClass(r.Header, entry)
 	// A self-copy into a versioned bucket writes a new version instead of overwriting in
-	// place, so it is not the no-op AWS rejects. It is how an earlier version is restored.
+	// place, so it is not the no-op AWS rejects. It is how an earlier version is restored;
+	// in a suspended bucket the copy source has to name that version.
 	// A self-copy that asks for encryption is how an object is re-encrypted in place;
 	// the bucket's default encryption doesn't count as asking.
-	if sameDestination && !(replaceMeta || replaceTagging || changesStorageClass || requestsEncryption) && srcVersioningState != s3_constants.VersioningEnabled {
+	restoresVersion := srcVersioningState == s3_constants.VersioningSuspended && srcVersionId != ""
+	if sameDestination && !(replaceMeta || replaceTagging || changesStorageClass || requestsEncryption || restoresVersion) && srcVersioningState != s3_constants.VersioningEnabled {
 		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidCopyDest)
 		return
 	}
@@ -1431,6 +1438,13 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
+	// An SSE-C source needs its own key, as for CopyObject.
+	if IsSSECEncrypted(entry.Extended) {
+		if err := validateSSECCopyRequirements(entry.Extended, r.Header); err != nil {
+			s3err.WriteErrorResponse(w, r, MapCopyValidationError(err))
+			return
+		}
+	}
 
 	// Everything the request alone decides is validated; a long copy keeps
 	// the connection alive from here, as CopyObject does (#2705). A part
@@ -2338,6 +2352,7 @@ func (s3a *S3ApiServer) uploadTransformedChunkData(chunkData []byte, assignResul
 		MimeType:          "",
 		PairMap:           contentLocationPairMap(objectPath),
 		Jwt:               security.EncodedJwt(assignResult.Auth),
+		Reassigns:         true,
 	}
 	uploader, err := operation.NewUploader()
 	if err != nil {
@@ -2380,6 +2395,7 @@ func newChunkUploadOption(chunkData []byte, assignResult *filer_pb.AssignVolumeR
 		MimeType:          "",
 		PairMap:           contentLocationPairMap(objectPath),
 		Jwt:               security.EncodedJwt(assignResult.Auth),
+		Reassigns:         true,
 	}
 }
 

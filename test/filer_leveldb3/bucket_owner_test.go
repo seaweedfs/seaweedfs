@@ -1,6 +1,7 @@
 package filer_leveldb3
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -75,7 +76,7 @@ func (c *cluster) own(bucket string, n *filerNode) {
 }
 
 func (c *cluster) shell(command string, flags ...string) string {
-	cmd := exec.Command(c.weed, append([]string{"shell", "-master=" + c.master}, flags...)...)
+	cmd := exec.CommandContext(c.t.Context(), c.weed, append([]string{"shell", "-master=" + c.master}, flags...)...)
 	cmd.Dir, cmd.Stdin = c.dir, strings.NewReader(command+"\n")
 	out, _ := cmd.CombinedOutput() // has the error of the command as well
 	return string(out)
@@ -808,4 +809,73 @@ func TestOwnerComesBackWithLess(t *testing.T) {
 			require.Equal(t, "without "+lost, c.only(n).read(t, "/buckets/one/before"), n.name)
 		}
 	}
+}
+
+// The owner dies and stays away. What clients ask another filer for meanwhile
+// is answered once a copy has taken over, though they ask only once.
+func TestRequestsWaitForTheNextOwner(t *testing.T) {
+	c := startFilers(t, "leveldb3", 3)
+	for _, name := range []string{"read", "renamed", "linked", "removed", "deleted"} {
+		require.NoError(t, c.tryPut("/buckets/one/d/"+name, []byte(name)))
+	}
+	require.NoError(t, c.tryPut("/buckets/two/f", []byte("two")))
+	require.NoError(t, c.link("/buckets/one/d/read", "/buckets/one/d/also read"))
+	linked, err := c.lookup("/buckets/one/d/read")
+	require.NoError(t, err)
+	owner := c.filers[0]
+	c.own("one", owner)
+	c.own("two", c.filers[1])
+	c.awaitCopies("one", c.filers[1], c.filers[2])
+	other := c.only(c.filers[1])
+	owner.stop(os.Kill)
+	time.Sleep(200 * time.Millisecond) // what was on its way gets an error
+
+	const d = "/buckets/one/d/"
+	requests := map[string]func() error{
+		"lookup": func() error { _, err := other.lookup(d + "read"); return err },
+		"list": func() error {
+			return filer_pb.SeaweedList(context.Background(), other.client, "/buckets/one/d", "", func(*filer_pb.Entry, bool) error { return nil }, "", false, 100)
+		},
+		"create": func() error {
+			return other.addName(&filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{FileMode: 0o644}}, d+"created")
+		},
+		"rename": func() error { return other.rename(d+"renamed", d+"new name") },
+		"link":   func() error { return other.link(d+"linked", d+"second name") },
+		"remove": func() error { return other.remove(d + "removed") },
+		"GET":    func() error { _, err := other.send(http.MethodGet, d+"read", nil); return err },
+		"PUT":    func() error { return other.tryPut(d+"put", bytes.Repeat([]byte("put"), 100_000)) },
+		"DELETE": func() error { _, err := other.send(http.MethodDelete, d+"deleted", nil); return err },
+		"copy to another bucket": func() error {
+			_, err := other.send(http.MethodPost, "/buckets/two/copied?cp.from="+d+"read", nil)
+			return err
+		},
+		"TUS": func() error {
+			_, err := other.send(http.MethodPost, "/.tus"+d+"tus", []byte("tus"), "Tus-Resumable", "1.0.0", "Upload-Length", "3", "Content-Type", "application/offset+octet-stream")
+			return err
+		},
+		"link record": func() error {
+			resp, err := other.client.KvGet(context.Background(), &filer_pb.KvGetRequest{Key: linked.HardLinkId})
+			if err == nil && len(resp.Value) == 0 {
+				err = fmt.Errorf("no record: %s", resp.Error)
+			}
+			return err
+		},
+	}
+	var asking sync.WaitGroup
+	for name, request := range requests {
+		asking.Go(func() {
+			began := time.Now()
+			assert.NoError(t, request(), "%s after %v", name, time.Since(began))
+		})
+	}
+	asking.Wait()
+	c.takenOver("one", owner)
+	var names []string
+	for name := range other.list(t, "/buckets/one/d") {
+		names = append(names, name)
+	}
+	require.ElementsMatch(t, []string{"read", "also read", "new name", "linked", "second name", "created", "put", "tus"}, names)
+	require.Equal(t, "read", other.read(t, "/buckets/two/copied"))
+	require.Equal(t, "tus", other.read(t, d+"tus"))
+	require.Equal(t, strings.Repeat("put", 100_000), other.read(t, d+"put"))
 }

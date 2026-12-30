@@ -343,9 +343,12 @@ type Identity struct {
 	// the mount's own table; a successor must keep them where they are
 	RoutedLocks bool `protobuf:"varint,7,opt,name=routed_locks,json=routedLocks,proto3" json:"routed_locks,omitempty"`
 	// the owner its nfs export registrations are stored under (-nfsExport)
-	NfsOwner      uint32 `protobuf:"varint,8,opt,name=nfs_owner,json=nfsOwner,proto3" json:"nfs_owner,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	NfsOwner uint32 `protobuf:"varint,8,opt,name=nfs_owner,json=nfsOwner,proto3" json:"nfs_owner,omitempty"`
+	// meta_resume_ts_ns is where the stream would resume. Unset by older builds,
+	// some of which hand over the last event under mount_root instead.
+	MetaResumeIsStreamPosition bool `protobuf:"varint,9,opt,name=meta_resume_is_stream_position,json=metaResumeIsStreamPosition,proto3" json:"meta_resume_is_stream_position,omitempty"`
+	unknownFields              protoimpl.UnknownFields
+	sizeCache                  protoimpl.SizeCache
 }
 
 func (x *Identity) Reset() {
@@ -432,6 +435,13 @@ func (x *Identity) GetNfsOwner() uint32 {
 		return x.NfsOwner
 	}
 	return 0
+}
+
+func (x *Identity) GetMetaResumeIsStreamPosition() bool {
+	if x != nil {
+		return x.MetaResumeIsStreamPosition
+	}
+	return false
 }
 
 type Inode struct {
@@ -1849,7 +1859,7 @@ const file_mount_handover_proto_rawDesc = "" +
 	"removedDir\x12F\n" +
 	"\rcontent_error\x18\x0f \x01(\v2\x1f.mount_handover_pb.ContentErrorH\x00R\fcontentError\x12*\n" +
 	"\x03end\x18d \x01(\v2\x16.mount_handover_pb.EndH\x00R\x03endB\x06\n" +
-	"\x04body\"\x8c\x02\n" +
+	"\x04body\"\xd0\x02\n" +
 	"\bIdentity\x12\x1d\n" +
 	"\n" +
 	"mount_root\x18\x01 \x01(\tR\tmountRoot\x12\x1c\n" +
@@ -1860,7 +1870,8 @@ const file_mount_handover_proto_rawDesc = "" +
 	"\tposix_sid\x18\x05 \x01(\x04R\bposixSid\x12)\n" +
 	"\x11meta_resume_ts_ns\x18\x06 \x01(\x03R\x0emetaResumeTsNs\x12!\n" +
 	"\frouted_locks\x18\a \x01(\bR\vroutedLocks\x12\x1b\n" +
-	"\tnfs_owner\x18\b \x01(\rR\bnfsOwner\"\xcc\x01\n" +
+	"\tnfs_owner\x18\b \x01(\rR\bnfsOwner\x12B\n" +
+	"\x1emeta_resume_is_stream_position\x18\t \x01(\bR\x1ametaResumeIsStreamPosition\"\xcc\x01\n" +
 	"\x05Inode\x12\x14\n" +
 	"\x05inode\x18\x01 \x01(\x04R\x05inode\x12\x18\n" +
 	"\anlookup\x18\x02 \x01(\x04R\anlookup\x12\x12\n" +

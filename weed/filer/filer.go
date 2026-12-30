@@ -1148,6 +1148,10 @@ func (f *Filer) DirectoryAttributes(ctx context.Context, dirPath util.FullPath) 
 	if entry == nil {
 		return attrs, filer_pb.ErrNotFound
 	}
+	// A file has no children either, so it must not pass for an empty folder.
+	if !entry.IsDirectory() {
+		return attrs, fmt.Errorf("%s is not a directory", dirPath)
+	}
 	return empty_folder_cleanup.DirectoryAttributes{
 		Mode:       entry.Mode & restorableModeBits,
 		Uid:        entry.Uid,

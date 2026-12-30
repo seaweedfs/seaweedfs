@@ -62,6 +62,7 @@ func newOwnStoreFilers(t *testing.T) (owner, other *FilerServer, ownerStore, oth
 // and extending its own copy would drop that append when written back.
 func TestAppendToEntryOnNonOwnerAppendsThroughOwner(t *testing.T) {
 	owner, other, ownerStore, otherStore := newOwnStoreFilers(t)
+	owner.filer.Signature, other.filer.Signature = 41, 42
 	p := util.FullPath(ownerPath(t, owner, other))
 	dir, name := p.DirAndName()
 	ctx := context.Background()
@@ -85,6 +86,8 @@ func TestAppendToEntryOnNonOwnerAppendsThroughOwner(t *testing.T) {
 	require.Len(t, got.GetChunks(), 2)
 	require.Equal(t, "3,02637037d6", got.GetChunks()[1].GetFileIdString())
 	require.Equal(t, int64(10), got.GetChunks()[1].Offset)
+	require.True(t, proto.Equal(lookedUp(t, got), resp.Entry), "the reply has %v, the owner stored %v", resp.Entry, got.ToProtoEntry())
+	require.Equal(t, int32(41), resp.LogSignature, "the owner stamped the log position")
 	stale, err := otherStore.FindEntry(ctx, p)
 	require.NoError(t, err)
 	require.Empty(t, stale.GetChunks(), "the non-owner wrote the append to its own store")

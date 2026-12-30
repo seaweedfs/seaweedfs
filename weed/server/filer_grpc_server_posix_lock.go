@@ -98,6 +98,9 @@ func (fs *FilerServer) PosixLock(ctx context.Context, req *filer_pb.PosixLockReq
 					resp, e = client.PosixLock(withCallerAuthContext(ctx), forwarded)
 					return e
 				})
+				if unknownToOwner(err) {
+					err = filer_pb.LockUnsettledError("posix lock %s: its owner %s does not know this filer yet", req.Key, owner)
+				}
 				if err != nil {
 					return &filer_pb.PosixLockResponse{}, err
 				}

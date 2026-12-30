@@ -19,6 +19,31 @@ helm install seaweedfs seaweedfs/seaweedfs
 helm install --values=values.yaml seaweedfs seaweedfs/seaweedfs
 ```
 
+### Multiple SeaweedFS clusters in one umbrella chart
+
+When the same umbrella chart includes SeaweedFS dependencies with aliases
+such as `east` and `west`, both subcharts default to the ServiceAccount
+name `seaweedfs`. To avoid a name collision in the same namespace, set
+a unique name for each alias in the parent chart's values.yaml:
+
+```yaml
+east:
+  global:
+    seaweedfs:
+      serviceAccountName: sw-east
+west:
+  global:
+    seaweedfs:
+      serviceAccountName: sw-west
+```
+
+Each subchart's master, filer and volume pods and its ClusterRoleBinding
+reference its configured account.
+Leave `global.seaweedfs.serviceAccountName` unset at the parent chart's top
+level: Helm gives parent global values precedence over subchart global values,
+so setting it there would give both accounts the same name again.
+For a single cluster, the default account name is still `seaweedfs`.
+
 ## Info:
 * master/filer/volume are stateful sets with anti-affinity on the hostname,
 so your deployment will be spread/HA.

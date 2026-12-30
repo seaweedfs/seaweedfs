@@ -1,0 +1,49 @@
+# nfpm spec for the GPL kernel module, shipped as DKMS source.
+#   nfpm pkg -f seaweedfs-vfs-dkms.yaml -p deb -t out/
+#   nfpm pkg -f seaweedfs-vfs-dkms.yaml -p rpm -t out/
+# Paths are relative to this file (packaging/nfpm/).
+name: seaweedfs-vfs-dkms
+arch: all
+platform: linux
+version: "0.2.11"
+section: kernel
+maintainer: SeaweedFS <support@seaweedfs.com>
+description: |
+  SeaweedFS VFS kernel module (DKMS source). Thin, no networking — the
+  rest lives in the seaweedfs-vfs daemon. DKMS rebuilds it against
+  the running kernel on install and on every kernel upgrade.
+license: GPL-2.0
+provides:
+  - seaweedfs-vfs-module     # also provided by the precompiled seaweedfs-vfs-kmod-* packages
+depends:
+  - dkms
+  - make
+  - gcc
+recommends:
+  # Debian/Ubuntu: linux-headers-<kernel>. RHEL/SUSE: kernel-devel. The admin
+  # must have headers for the running kernel present at build time.
+  - linux-headers-generic
+contents:
+  - src: ../../kernel/seaweedvfs.c
+    dst: /usr/src/seaweedfs-vfs-0.2.11/seaweedvfs.c
+  - src: ../../kernel/swvfs_proto.h
+    dst: /usr/src/seaweedfs-vfs-0.2.11/swvfs_proto.h
+  # compat.h + the feature probes are required to build (seaweedvfs.c includes
+  # compat.h; the Makefile compiles compat-probes/*.c to detect kernel APIs).
+  # Include the whole directory so new probes are picked up automatically.
+  - src: ../../kernel/compat.h
+    dst: /usr/src/seaweedfs-vfs-0.2.11/compat.h
+  - src: ../../kernel/compat-probes/
+    dst: /usr/src/seaweedfs-vfs-0.2.11/compat-probes/
+  - src: ../../kernel/Makefile
+    dst: /usr/src/seaweedfs-vfs-0.2.11/Makefile
+  # dkms.conf now lives with the module source (vendored from the kmod repo).
+  - src: ../../kernel/dkms.conf
+    dst: /usr/src/seaweedfs-vfs-0.2.11/dkms.conf
+  - src: ../../kernel/LICENSE
+    dst: /usr/src/seaweedfs-vfs-0.2.11/LICENSE
+  - src: ../../kernel/README.md
+    dst: /usr/src/seaweedfs-vfs-0.2.11/README.md
+scripts:
+  postinstall: ../scripts/dkms-postinst.sh
+  preremove: ../scripts/dkms-prerm.sh
