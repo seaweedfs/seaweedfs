@@ -2278,7 +2278,11 @@ fn encode_reply(reply: &SwvfsReply, payload: &[u8]) -> Vec<u8> {
 /// requests until the device closes, using `transport` for the volume data
 /// plane. The caller parses [`Args`], initializes logging, and selects the
 /// transport, volume HTTP in `sw-kd`.
-pub fn run(args: Args, transport: std::sync::Arc<dyn sw_client::VolumeTransport>) -> Result<()> {
+pub fn run(
+    args: Args,
+    security: Arc<sw_client::Security>,
+    transport: Arc<dyn sw_client::VolumeTransport>,
+) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("sw-kd-io")
@@ -2287,7 +2291,7 @@ pub fn run(args: Args, transport: std::sync::Arc<dyn sw_client::VolumeTransport>
 
     log::info!("connecting to filer {}", args.filer);
     let mut client = rt
-        .block_on(FilerClient::connect(&args.filer))
+        .block_on(FilerClient::connect_with(&args.filer, &security))
         .context("connecting to filer")?;
     let config = rt
         .block_on(client.get_configuration())
@@ -2340,7 +2344,8 @@ pub fn run(args: Args, transport: std::sync::Arc<dyn sw_client::VolumeTransport>
     let st = State {
         indexer: index::Indexer::spawn(rt.handle(), client.clone()),
         client,
-        volumes: VolumeReader::with_transport_capped(transport.clone(), chunk_cache_bytes),
+        volumes: VolumeReader::with_transport_capped(transport.clone(), chunk_cache_bytes)
+            .with_read_key(security.read_key.clone()),
         writer: Writer::with_transport(transport),
         bufs: Arc::new(Mutex::new(HashMap::new())),
         chunk_size,
@@ -2392,7 +2397,7 @@ pub fn run(args: Args, transport: std::sync::Arc<dyn sw_client::VolumeTransport>
     // (the filer replays its log) closes that gap.
     let inval_since_ns = now_ns();
     invalidate::spawn(
-        args.filer.clone(),
+        st.client.clone(),
         signature,
         dev.try_clone().context("dup device fd for invalidation")?,
         inval_since_ns,

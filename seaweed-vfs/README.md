@@ -56,6 +56,14 @@ With the packages installed, `mount -t seaweedvfs localhost:18888 /mnt/seaweed`
 does all three steps of the kernel mount, also from `/etc/fstab`. See
 [`packaging/README.md`](packaging/README.md).
 
+## Security
+
+Both mounts read `security.toml` where `weed` looks for it: the working
+directory, `~/.seaweedfs`, `/usr/local/etc/seaweedfs` and `/etc/seaweedfs`, with
+`WEED_*` variables over it. They use `[grpc.client]`, `[https.client]`,
+`[jwt.signing.read]`, and `[jwt.filer_signing]` where the filers ask for it on
+metadata subscriptions. A file that cannot be read stops the mount.
+
 ## Locks
 
 `flock` and `fcntl` locks work within one machine. To have them honoured by

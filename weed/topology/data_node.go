@@ -49,6 +49,21 @@ type DataNode struct {
 	// diskMetas holds each physical disk's tags, type, and capacity from the
 	// heartbeat DiskTags, including disks with no volumes or EC shards.
 	diskMetas map[uint32]diskMeta
+	// stalledDisks is nil while the server finishes its writes to every disk.
+	// Read on the assign path without the node lock.
+	stalledDisks atomic.Pointer[stalledDisks]
+}
+
+// stalledDisks are the disks of a server on which a write has been running for
+// several seconds, as its heartbeat tells.
+type stalledDisks struct {
+	// disks are all disks of the server as last reported
+	disks []*master_pb.DiskTag
+	// volumes are those the server reported on such a disk
+	volumes map[needle.VolumeId]bool
+	// slots are the free volume slots of the server at that time, by disk type,
+	// and otherSlots those on its other disks
+	slots, otherSlots map[types.DiskType]int64
 }
 
 type diskMeta struct {
@@ -585,4 +600,21 @@ func (dn *DataNode) UpdateDiskTags(tags []*master_pb.DiskTag) {
 	dn.Lock()
 	dn.diskMetas = metas
 	dn.Unlock()
+}
+
+// onStalledDisk reports whether the node's copy of vid is on a stalled disk.
+func (dn *DataNode) onStalledDisk(vid needle.VolumeId) bool {
+	stalled := dn.stalledDisks.Load()
+	return stalled != nil && stalled.volumes[vid]
+}
+
+// slotsOffStalledDisks lowers free, the volume slots left on the node for
+// diskType, to those left on disks that are not stalled. The server puts a new
+// volume on one of these first, so a slot taken since its report was there.
+func (dn *DataNode) slotsOffStalledDisks(diskType types.DiskType, free int64) int64 {
+	if stalled := dn.stalledDisks.Load(); stalled != nil {
+		taken := max(0, stalled.slots[diskType]-free)
+		return min(free, stalled.otherSlots[diskType]-taken)
+	}
+	return free
 }

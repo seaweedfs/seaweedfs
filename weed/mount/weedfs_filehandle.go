@@ -102,8 +102,9 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 		// Check unix permission bits for the requested access mode. With
 		// default_permissions the kernel already enforced them before this
 		// open, so the check (and its supplementary-group lookup) is redundant.
-		if !wfs.option.DefaultPermissions && entry != nil && entry.Attributes != nil {
-			if mask := openFlagsToAccessMask(flags); mask != 0 && !hasAccess(uid, gid, entry.Attributes.Uid, entry.Attributes.Gid, entry.Attributes.FileMode, mask) {
+		if mask := openFlagsToAccessMask(flags); !wfs.option.DefaultPermissions && mask != 0 {
+			owner, group, mode, ok := wfs.accessPermissions(existingFh, entry)
+			if ok && !hasAccess(uid, gid, owner, group, mode, mask) {
 				if answer != nil {
 					// The answer may have ended during the check: a refusal
 					// goes by what the filer has now.

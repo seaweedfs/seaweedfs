@@ -14,6 +14,11 @@ func NewActivityScore() *ActivityScore {
 	return &ActivityScore{}
 }
 
+// LastActiveTsNs returns when the last read or write was marked.
+func (as *ActivityScore) LastActiveTsNs() int64 {
+	return atomic.LoadInt64(&as.lastActiveTsNs)
+}
+
 func (as *ActivityScore) MarkRead() {
 	now := time.Now().UnixNano()
 	last := atomic.SwapInt64(&as.lastActiveTsNs, now)

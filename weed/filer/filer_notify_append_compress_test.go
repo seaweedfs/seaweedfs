@@ -190,7 +190,7 @@ func TestMetaLogPieceFallsBackWhenMetaCollectionIsFull(t *testing.T) {
 	}))
 
 	ctx := context.Background()
-	require.NoError(t, f.appendToFile(ctx, string(appendTestLog), []byte("x")))
+	require.NoError(t, f.appendToFile(ctx, string(appendTestLog), []byte("x"), 0))
 
 	own, shared := <-master.requests, <-master.requests
 	assert.Equal(t, "filer-meta", own.GetCollection())
@@ -211,14 +211,25 @@ func TestMetaLogPieceFallsBackWhenMetaCollectionIsFull(t *testing.T) {
 		LocationPrefix: SystemLogDir + "/",
 		Ttl:            "1h",
 	}))
-	require.NoError(t, f.appendToFile(ctx, string(appendTestLog), []byte("y")))
+	require.NoError(t, f.appendToFile(ctx, string(appendTestLog), []byte("y"), 0))
 	assert.Equal(t, "2d", (<-master.requests).GetTtl())
-	require.NoError(t, f.appendToFile(ctx, SystemLogDir+"/2026-11-05/10-01.00000001", []byte("z")))
+	require.NoError(t, f.appendToFile(ctx, SystemLogDir+"/2026-11-05/10-01.00000001", []byte("z"), 0))
 	assert.Equal(t, "1h", (<-master.requests).GetTtl())
 
 	f.FilerConf.DeleteLocationConf(SystemLogDir + "/")
-	require.NoError(t, f.appendToFile(ctx, string(appendTestLog), []byte("w")))
+	require.NoError(t, f.appendToFile(ctx, string(appendTestLog), []byte("w"), 0))
 	assert.Equal(t, "2d", (<-master.requests).GetTtl(), "removing the rule must not strand a permanent chunk")
+
+	// The clock was set back after the records were stamped. A reader goes by the
+	// time of the chunk, the file expires with the chunk it was uploaded in.
+	stamped := time.Now().Add(5 * time.Minute)
+	setBack := util.FullPath(SystemLogDir + "/2026-11-05/10-06.00000001")
+	require.NoError(t, f.appendToFile(ctx, string(setBack), []byte("v"), stamped.UnixNano()))
+	<-master.requests
+	entry, err = f.FindEntry(ctx, setBack)
+	require.NoError(t, err)
+	assert.Equal(t, stamped.UnixNano(), entry.GetChunks()[0].ModifiedTsNs)
+	assert.False(t, entry.Crtime.After(time.Now()))
 }
 
 func TestMetaLogPieceFallsBackWhileMetaCollectionKeepsGrowing(t *testing.T) {

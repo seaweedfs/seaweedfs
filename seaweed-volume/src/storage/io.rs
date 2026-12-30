@@ -72,6 +72,40 @@ pub(crate) fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<us
     }
 }
 
+/// The first bytes of a file that can grow meanwhile.
+pub(crate) struct FileHead<'a> {
+    file: &'a File,
+    len: u64,
+    pos: u64,
+}
+
+impl<'a> FileHead<'a> {
+    pub(crate) fn new(file: &'a File, len: u64) -> Self {
+        FileHead { file, len, pos: 0 }
+    }
+}
+
+impl io::Read for FileHead<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self.len.saturating_sub(self.pos).min(buf.len() as u64) as usize;
+        let n = read_at(self.file, &mut buf[..left], self.pos)?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl io::Seek for FileHead<'_> {
+    fn seek(&mut self, to: io::SeekFrom) -> io::Result<u64> {
+        let pos = match to {
+            io::SeekFrom::Start(pos) => Some(pos),
+            io::SeekFrom::Current(by) => self.pos.checked_add_signed(by),
+            io::SeekFrom::End(by) => self.len.checked_add_signed(by),
+        };
+        self.pos = pos.ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        Ok(self.pos)
+    }
+}
+
 /// Reads into `buf` at `offset` until it is full or the file ends, retrying
 /// interrupted reads; returns how many bytes were read.
 ///

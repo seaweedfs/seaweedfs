@@ -4,10 +4,11 @@
 //! the master is never contacted directly.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
+use tonic::transport::{Channel, Endpoint};
 
 use crate::filer_pb::seaweed_filer_client::SeaweedFilerClient;
 use crate::filer_pb::{
@@ -21,6 +22,7 @@ use crate::filer_pb::{
     SubscribeMetadataRequest, SubscribeMetadataResponse, UnlockRequest, UpdateEntryRequest,
     WriteCondition,
 };
+use crate::security::Security;
 
 /// Convert one `LookupDirectoryEntries` reply into the address book callers
 /// execute against. A result carrying an error is unusable even when the Filer
@@ -294,6 +296,7 @@ pub struct AssignVolumeOptions {
 /// gRPC messages can be large (directory listings, fat chunk lists); raise the
 /// default 4 MiB codec limits.
 const MAX_MSG: usize = 256 * 1024 * 1024;
+const KEEPALIVE: Duration = Duration::from_secs(30);
 
 /// A connected client to a single filer's gRPC endpoint.
 ///
@@ -302,6 +305,7 @@ const MAX_MSG: usize = 256 * 1024 * 1024;
 pub struct FilerClient {
     inner: SeaweedFilerClient<Channel>,
     addr: String,
+    security: Arc<Security>,
 }
 
 /// Cluster-wide settings fetched once at mount time.
@@ -420,93 +424,65 @@ fn same_inode(inode: u64) -> Option<WriteCondition> {
     })
 }
 
-/// TLS for the filer's gRPC, as `grpc.client` and `grpc.ca` in security.toml
-/// configure it for weed processes: the filer's certificate must chain to the
-/// CA and name the host dialed, and this client presents its own.
-#[derive(Clone)]
-pub struct GrpcTls {
-    /// `grpc.ca`
-    pub ca_pem: Vec<u8>,
-    /// `grpc.client.cert` and `grpc.client.key`
-    pub cert_pem: Vec<u8>,
-    pub key_pem: Vec<u8>,
-    /// The name the filer's certificate is checked against, when it is not
-    /// the host in the filer's address.
-    pub server_name: Option<String>,
-}
-
-impl std::fmt::Debug for GrpcTls {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GrpcTls")
-            .field("server_name", &self.server_name)
-            .finish()
-    }
-}
-
-impl GrpcTls {
-    fn config(&self, addr: &str) -> ClientTlsConfig {
-        crate::transport::install_crypto_provider();
-        let host = addr
-            .rsplit_once(':')
-            .map_or(addr, |(host, _)| host)
-            .trim_matches(|c| c == '[' || c == ']');
-        ClientTlsConfig::new()
-            .ca_certificate(Certificate::from_pem(&self.ca_pem))
-            .identity(Identity::from_pem(&self.cert_pem, &self.key_pem))
-            .domain_name(self.server_name.clone().unwrap_or_else(|| host.to_string()))
-    }
-}
-
 impl FilerClient {
-    /// Connect to a filer gRPC endpoint, e.g. `"10.0.0.1:18888"` (plaintext h2c).
+    /// Connect to a filer gRPC endpoint, e.g. `"10.0.0.1:18888"`, without TLS.
     pub async fn connect(addr: &str) -> Result<Self> {
-        Self::connect_with(addr, None).await
+        Self::connect_with(addr, &Arc::default()).await
     }
 
-    /// [`connect`](Self::connect) over TLS when `tls` is given.
-    pub async fn connect_with(addr: &str, tls: Option<&GrpcTls>) -> Result<Self> {
-        let channel = Self::endpoint(addr, tls)?
-            .connect()
-            .await
-            .with_context(|| format!("connecting to filer {addr}"))?;
-        Ok(Self::with_channel(addr, channel))
+    /// [`connect`](Self::connect) with what the cluster's `security.toml` asks.
+    pub async fn connect_with(addr: &str, security: &Arc<Security>) -> Result<Self> {
+        let endpoint = Self::endpoint(addr)?;
+        let channel = match &security.grpc_tls {
+            Some(tls) => {
+                endpoint
+                    .connect_with_connector(tls.connector(KEEPALIVE))
+                    .await
+            }
+            None => endpoint.connect().await,
+        };
+        let channel = channel.with_context(|| format!("connecting to filer {addr}"))?;
+        Ok(Self::with_channel(addr, channel, security))
+    }
+
+    /// A connection of its own to `addr`, with the credentials of this one.
+    pub async fn connect_to(&self, addr: &str) -> Result<Self> {
+        Self::connect_with(addr, &self.security).await
     }
 
     /// [`connect`](Self::connect) whose channel connects on first use, so a
     /// filer that is down right now is retried later instead of failing
     /// startup.
     pub fn connect_lazy(addr: &str) -> Result<Self> {
-        Self::connect_lazy_with(addr, None)
+        Self::connect_lazy_with(addr, &Arc::default())
     }
 
-    /// [`connect_lazy`](Self::connect_lazy) over TLS when `tls` is given.
-    pub fn connect_lazy_with(addr: &str, tls: Option<&GrpcTls>) -> Result<Self> {
-        Ok(Self::with_channel(
-            addr,
-            Self::endpoint(addr, tls)?.connect_lazy(),
-        ))
+    /// [`connect_lazy`](Self::connect_lazy) with what the cluster's
+    /// `security.toml` asks.
+    pub fn connect_lazy_with(addr: &str, security: &Arc<Security>) -> Result<Self> {
+        let endpoint = Self::endpoint(addr)?;
+        let channel = match &security.grpc_tls {
+            Some(tls) => endpoint.connect_with_connector_lazy(tls.connector(KEEPALIVE)),
+            None => endpoint.connect_lazy(),
+        };
+        Ok(Self::with_channel(addr, channel, security))
     }
 
-    fn endpoint(addr: &str, tls: Option<&GrpcTls>) -> Result<Endpoint> {
-        let scheme = if tls.is_some() { "https" } else { "http" };
-        let endpoint = Endpoint::from_shared(format!("{scheme}://{addr}"))
+    // http with TLS too, which the connector adds: tonic refuses https here.
+    fn endpoint(addr: &str) -> Result<Endpoint> {
+        Ok(Endpoint::from_shared(format!("http://{addr}"))
             .with_context(|| format!("invalid filer address {addr}"))?
             .connect_timeout(Duration::from_secs(10))
-            .tcp_keepalive(Some(Duration::from_secs(30)));
-        match tls {
-            Some(tls) => endpoint
-                .tls_config(tls.config(addr))
-                .with_context(|| format!("TLS for filer {addr}")),
-            None => Ok(endpoint),
-        }
+            .tcp_keepalive(Some(KEEPALIVE)))
     }
 
-    fn with_channel(addr: &str, channel: Channel) -> Self {
+    fn with_channel(addr: &str, channel: Channel, security: &Arc<Security>) -> Self {
         Self {
             inner: SeaweedFilerClient::new(channel)
                 .max_decoding_message_size(MAX_MSG)
                 .max_encoding_message_size(MAX_MSG),
             addr: addr.to_string(),
+            security: security.clone(),
         }
     }
 
@@ -1307,6 +1283,11 @@ impl FilerClient {
             client_epoch,
             ..Default::default()
         };
+        let mut req = tonic::Request::new(req);
+        if let Some(token) = self.security.subscribe_token() {
+            req.metadata_mut()
+                .insert("authorization", format!("Bearer {token}").parse()?);
+        }
         let stream = self
             .inner
             .subscribe_metadata(req)

@@ -315,7 +315,7 @@ func TestAuthorizeIamActionSelfServiceHonorsExplicitDeny(t *testing.T) {
 }
 
 func TestAuthorizeIamActionSelfServiceHonorsIAMManagerDeny(t *testing.T) {
-	for _, resource := range []string{"arn:aws:iam:::user/key_owner", "arn:aws:iam:::user/${aws:username}"} {
+	for _, resource := range []string{"arn:aws:iam:::user/key_owner", "arn:aws:iam:::user/${aws:username}", "arn:aws:iam::000000000000:user/key_owner"} {
 		t.Run(resource, func(t *testing.T) {
 			manager := newTestSTSIntegrationManager(t)
 			require.NoError(t, manager.CreatePolicy(context.Background(), "", "DenyOwnKeys", &policy.PolicyDocument{
@@ -381,6 +381,100 @@ func TestAuthorizeIamActionTagUserMatchesUserScopedDeny(t *testing.T) {
 	assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(iamPostRequest(""), identity, "TagUser", "dave"))
 }
 
+// A policy for one user, group or policy grants and denies the actions on that one
+// alone, and one for any of them covers them all. The ARN may have the account that
+// GetUser returns.
+func TestAuthorizeIamActionMatchesWhatTheActionNames(t *testing.T) {
+	for _, account := range []string{"", "000000000000"} {
+		t.Run("account "+account, func(t *testing.T) { testIamActionsMatchWhatTheyName(t, account) })
+	}
+}
+
+func testIamActionsMatchWhatTheyName(t *testing.T, account string) {
+	iam := newIamAuthzTestIam(t)
+	for _, kind := range []string{"user", "group", "policy"} {
+		alice := "arn:aws:iam::" + account + ":" + kind + "/alice"
+		require.NoError(t, iam.PutPolicy(kind+"-only", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:*","Resource":"`+alice+`"}]}`))
+		require.NoError(t, iam.PutPolicy(kind+"-not", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:*","Resource":"*"},{"Effect":"Deny","Action":"iam:*","Resource":"`+alice+`"}]}`))
+	}
+	require.NoError(t, iam.PutPolicy("any", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:*","Resource":"arn:aws:iam:::*"}]}`))
+
+	for _, c := range []struct {
+		kind, param, actions string
+	}{
+		{"user", "UserName", "CreateUser GetUser UpdateUser DeleteUser SetUserStatus TagUser UntagUser ListUserTags " +
+			"CreateAccessKey UpdateAccessKey DeleteAccessKey ListAccessKeys PutUserPolicy GetUserPolicy DeleteUserPolicy ListUserPolicies " +
+			"AttachUserPolicy DetachUserPolicy ListAttachedUserPolicies ListGroupsForUser"},
+		{"user", "ParentUser", "CreateServiceAccount"},
+		{"group", "GroupName", "CreateGroup GetGroup UpdateGroup DeleteGroup AddUserToGroup RemoveUserFromGroup " +
+			"PutGroupPolicy GetGroupPolicy DeleteGroupPolicy ListGroupPolicies AttachGroupPolicy DetachGroupPolicy ListAttachedGroupPolicies"},
+		{"policy", "PolicyName", "CreatePolicy"},
+		{"policy", "PolicyArn", "GetPolicy DeletePolicy ListEntitiesForPolicy CreatePolicyVersion GetPolicyVersion DeletePolicyVersion ListPolicyVersions"},
+	} {
+		for _, action := range strings.Fields(c.actions) {
+			authorize := func(policyName, target string) s3err.ErrorCode {
+				if c.param == "PolicyArn" {
+					target = "arn:aws:iam::000000000000:policy/" + target
+				}
+				r := iamFormRequest(t, url.Values{"Action": {action}, c.param: {target}})
+				return iam.AuthorizeIamAction(r, &Identity{Name: "operator", PolicyNames: []string{policyName}}, action, iamTargetUserName(action, r))
+			}
+			assert.Equal(t, s3err.ErrNone, authorize(c.kind+"-only", "alice"), action)
+			assert.Equal(t, s3err.ErrAccessDenied, authorize(c.kind+"-only", "bob"), action)
+			assert.Equal(t, s3err.ErrAccessDenied, authorize(c.kind+"-not", "alice"), action)
+			assert.Equal(t, s3err.ErrNone, authorize(c.kind+"-not", "bob"), action)
+			assert.Equal(t, s3err.ErrNone, authorize("any", "alice"), action)
+		}
+	}
+}
+
+// A rename takes the grant for both names, as in AWS.
+func TestAuthorizeIamActionRenameNeedsBothNames(t *testing.T) {
+	iam := newIamAuthzTestIam(t)
+	require.NoError(t, iam.PutPolicy("Team", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["iam:UpdateUser","iam:UpdateGroup"],"Resource":["arn:aws:iam:::user/team-*","arn:aws:iam:::group/team-*"]}]}`))
+	identity := &Identity{Name: "operator", PolicyNames: []string{"Team"}}
+
+	for action, param := range map[string]string{"UpdateUser": "UserName", "UpdateGroup": "GroupName"} {
+		for newName, want := range map[string]s3err.ErrorCode{"": s3err.ErrNone, "team-b": s3err.ErrNone, "admin": s3err.ErrAccessDenied} {
+			r := iamFormRequest(t, url.Values{"Action": {action}, param: {"team-a"}, "New" + param: {newName}})
+			assert.Equal(t, want, iam.AuthorizeIamAction(r, identity, action, iamTargetUserName(action, r)), "%s to %q", action, newName)
+		}
+	}
+}
+
+// The S3 gateway takes policy/team/read for the policy "read", and weed iam for
+// "team/read". A grant or a denial for one of them must not pass for the other.
+func TestAuthorizeIamActionOnAPolicyWithAPath(t *testing.T) {
+	iam := newIamAuthzTestIam(t)
+	for _, name := range []string{"read", "team/read"} {
+		arn := "arn:aws:iam:::policy/" + name
+		require.NoError(t, iam.PutPolicy("only "+name, `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:*","Resource":"`+arn+`"}]}`))
+		require.NoError(t, iam.PutPolicy("not "+name, `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:*","Resource":"*"},{"Effect":"Deny","Action":"iam:*","Resource":"`+arn+`"}]}`))
+	}
+	for _, policyName := range []string{"only read", "only team/read", "not read", "not team/read"} {
+		r := iamFormRequest(t, url.Values{"Action": {"CreatePolicyVersion"}, "PolicyArn": {"arn:aws:iam:::policy/team/read"}})
+		assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(r, &Identity{Name: "operator", PolicyNames: []string{policyName}}, "CreatePolicyVersion", ""), policyName)
+	}
+}
+
+// ListUserPolicies without a user name lists the caller's, so a policy for the caller covers it.
+func TestAuthorizeIamActionOnTheCallerWithoutAName(t *testing.T) {
+	iam := newIamAuthzTestIam(t)
+	require.NoError(t, iam.PutPolicy("Own", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:ListUserPolicies","Resource":"arn:aws:iam:::user/${aws:username}"}]}`))
+	identity := &Identity{Name: "alice", PolicyNames: []string{"Own"}}
+
+	assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(iamPostRequest(""), identity, "ListUserPolicies", ""))
+	assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(iamPostRequest(""), identity, "ListUserPolicies", "bob"))
+}
+
+func iamFormRequest(t *testing.T, form url.Values) *http.Request {
+	t.Helper()
+	r := httptest.NewRequest(http.MethodPost, "http://s3.example.com/", strings.NewReader(form.Encode()))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	require.NoError(t, r.ParseForm())
+	return r
+}
+
 func TestAuthorizeIamActionMatchesRequestTagConditions(t *testing.T) {
 	iam := newIamAuthzTestIam(t)
 	require.NoError(t, iam.PutPolicy("TagButNotProd", `{"Version":"2012-10-17","Statement":[`+
@@ -388,17 +482,11 @@ func TestAuthorizeIamActionMatchesRequestTagConditions(t *testing.T) {
 		`{"Effect":"Deny","Action":["iam:TagUser"],"Resource":["*"],"Condition":{"StringEquals":{"aws:RequestTag/env":"prod"}}},`+
 		`{"Effect":"Deny","Action":["iam:UntagUser"],"Resource":["*"],"Condition":{"ForAnyValue:StringEquals":{"aws:TagKeys":["owner"]}}}]}`))
 	identity := &Identity{Name: "tagger", PolicyNames: []string{"TagButNotProd"}}
-	formRequest := func(form url.Values) *http.Request {
-		r := httptest.NewRequest(http.MethodPost, "http://s3.example.com/", strings.NewReader(form.Encode()))
-		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		require.NoError(t, r.ParseForm())
-		return r
-	}
 	tagged := func(action, env string) *http.Request {
-		return formRequest(url.Values{"Action": {action}, "UserName": {"carol"}, "Tags.member.1.Key": {"env"}, "Tags.member.1.Value": {env}})
+		return iamFormRequest(t, url.Values{"Action": {action}, "UserName": {"carol"}, "Tags.member.1.Key": {"env"}, "Tags.member.1.Value": {env}})
 	}
 	untag := func(key string) *http.Request {
-		return formRequest(url.Values{"Action": {"UntagUser"}, "UserName": {"carol"}, "TagKeys.member.1": {key}})
+		return iamFormRequest(t, url.Values{"Action": {"UntagUser"}, "UserName": {"carol"}, "TagKeys.member.1": {key}})
 	}
 
 	assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(tagged("CreateUser", "prod"), identity, "CreateUser", "carol"))
@@ -414,17 +502,11 @@ func TestAuthorizeIamActionTagConditionsComeFromTheActionsOwnFields(t *testing.T
 	require.NoError(t, iam.PutPolicy("TagOnlyTeam", `{"Version":"2012-10-17","Statement":[`+
 		`{"Effect":"Allow","Action":["iam:TagUser","iam:UntagUser"],"Resource":["*"],"Condition":{"ForAnyValue:StringEquals":{"aws:TagKeys":["team"]}}}]}`))
 	identity := &Identity{Name: "tagger", PolicyNames: []string{"TagOnlyTeam"}}
-	formRequest := func(form url.Values) *http.Request {
-		r := httptest.NewRequest(http.MethodPost, "http://s3.example.com/", strings.NewReader(form.Encode()))
-		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		require.NoError(t, r.ParseForm())
-		return r
-	}
 
-	tagWithUnusedRemoval := formRequest(url.Values{"Action": {"TagUser"}, "UserName": {"carol"},
+	tagWithUnusedRemoval := iamFormRequest(t, url.Values{"Action": {"TagUser"}, "UserName": {"carol"},
 		"Tags.member.1.Key": {"env"}, "Tags.member.1.Value": {"prod"}, "TagKeys.member.1": {"team"}})
 	assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(tagWithUnusedRemoval, identity, "TagUser", "carol"))
-	untagWithUnusedTags := formRequest(url.Values{"Action": {"UntagUser"}, "UserName": {"carol"},
+	untagWithUnusedTags := iamFormRequest(t, url.Values{"Action": {"UntagUser"}, "UserName": {"carol"},
 		"TagKeys.member.1": {"env"}, "Tags.member.1.Key": {"team"}, "Tags.member.1.Value": {"x"}})
 	assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(untagWithUnusedTags, identity, "UntagUser", "carol"))
 }

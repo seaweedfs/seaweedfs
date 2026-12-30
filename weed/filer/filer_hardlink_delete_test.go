@@ -9,7 +9,9 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 // A name of a hard-linked file comes off the file's link count only once the
@@ -412,4 +414,70 @@ func TestRecursiveDeleteOfANameGoneSinceItsLookupKeepsTheOtherLink(t *testing.T)
 	store.kvGetHook = nil
 	require.Equal(t, 0, f.pendingDeletionCount(), "chunks deleted while /d/b still reads them")
 	require.Equal(t, int32(1), linkCount(t, store, id))
+}
+
+// Two names of the file are in the deleted folder. The event of each has the
+// count from before that name went, as for a single delete: a mount takes the
+// count of the names that stay from it.
+func TestRecursiveDeleteAnnouncesTheLinkCountOfEachDelete(t *testing.T) {
+	store := newStubFilerStore()
+	f := newTestFiler(t, store, NewFilerRemoteStorage())
+	store.entries["/d/sub"] = &Entry{FullPath: "/d/sub", Attr: Attr{Mode: os.ModeDir | 0o755}}
+	id := linkedFile(t, store, "/d/sub/a", "/d/sub/b", "/d/c")
+
+	require.NoError(t, f.DeleteEntryMetaAndData(context.Background(), "/d/sub", true, false, true, false, nil, time.Time{}))
+	require.Equal(t, int32(1), linkCount(t, store, id))
+
+	require.Equal(t, []int32{3, 2}, announcedLinkCounts(t, f))
+}
+
+// A name that could not be read or deleted by itself is left to the folder's
+// delete and announced before that, as the other children are: a store can fail
+// after it took some of them. The count is the listed one, since the file has a
+// name left. A delete that stops at the name does not announce it.
+func TestRecursiveDeleteAnnouncesANameItLeavesToTheFolder(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		fail        func(store *stubFilerStore)
+		ignoreError bool
+		announced   []int32
+	}{
+		{"read fails", func(s *stubFilerStore) { s.findErrByPath = map[string]error{"/d/sub/a": errors.New("busy")} }, true, []int32{3, 3}},
+		{"delete fails", func(s *stubFilerStore) { s.deleteErrByPath = map[string]error{"/d/sub/a": errors.New("busy")} }, true, []int32{3, 3}},
+		{"delete fails, and the folder's too", func(s *stubFilerStore) {
+			s.deleteErrByPath = map[string]error{"/d/sub/a": errors.New("busy")}
+			s.deleteFolderErr = storeRefusal
+		}, true, []int32{3, 3}},
+		{"delete fails and stops the rest", func(s *stubFilerStore) { s.deleteErrByPath = map[string]error{"/d/sub/a": errors.New("busy")} }, false, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newStubFilerStore()
+			f := newTestFiler(t, store, NewFilerRemoteStorage())
+			store.entries["/d/sub"] = &Entry{FullPath: "/d/sub", Attr: Attr{Mode: os.ModeDir | 0o755}}
+			linkedFile(t, store, "/d/sub/a", "/d/sub/b", "/d/c")
+			tc.fail(store)
+
+			err := f.DeleteEntryMetaAndData(context.Background(), "/d/sub", true, tc.ignoreError, true, false, nil, time.Time{})
+			require.Equal(t, tc.ignoreError && store.deleteFolderErr == nil, err == nil, "%v", err)
+			require.Equal(t, tc.announced, announcedLinkCounts(t, f))
+		})
+	}
+}
+
+// announcedLinkCounts returns the link count in each delete event of a file.
+func announcedLinkCounts(t *testing.T, f *Filer) (announced []int32) {
+	t.Helper()
+	_, _, err := f.LocalMetaLogBuffer.LoopProcessLogData("test", log_buffer.NewMessagePosition(1, log_buffer.EvictionGatedOffset), 0,
+		func() bool { return false }, func(logEntry *filer_pb.LogEntry) (bool, error) {
+			event := &filer_pb.SubscribeMetadataResponse{}
+			if err := proto.Unmarshal(logEntry.Data, event); err != nil {
+				return false, err
+			}
+			if old := event.EventNotification.OldEntry; !old.IsDirectory {
+				announced = append(announced, old.HardLinkCounter)
+			}
+			return false, nil
+		})
+	require.NoError(t, err)
+	return announced
 }

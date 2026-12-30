@@ -9,6 +9,7 @@
 //! The trait is deliberately narrow (read a range, write a needle) so another
 //! one drops in without touching `read.rs` / `write.rs` or the kernel daemon.
 
+use crate::tls::HttpsTls;
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -137,29 +138,6 @@ pub const VOLUME_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// first; still inside a caller's 30 s op budget.
 pub const VOLUME_WRITE_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// TLS for volume servers, as `https.client` in security.toml configures it
-/// for weed processes: enabled, volume servers are dialed over HTTPS, their
-/// certificates checked against `ca` (the system roots without one), and
-/// this client presents `cert`/`key` when set.
-#[derive(Clone, Default)]
-pub struct HttpsTls {
-    pub ca_pem: Option<Vec<u8>>,
-    pub cert_pem: Option<Vec<u8>>,
-    pub key_pem: Option<Vec<u8>>,
-    /// `https.client.insecure_skip_verify`
-    pub insecure_skip_verify: bool,
-}
-
-impl std::fmt::Debug for HttpsTls {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HttpsTls")
-            .field("ca", &self.ca_pem.is_some())
-            .field("identity", &self.cert_pem.is_some())
-            .field("insecure_skip_verify", &self.insecure_skip_verify)
-            .finish()
-    }
-}
-
 /// Both tonic and reqwest link rustls; with more than one crypto provider
 /// compiled in, rustls needs one picked before TLS is configured.
 pub fn install_crypto_provider() {
@@ -200,32 +178,12 @@ impl HttpTransport {
 
     /// A transport dialing volume servers over HTTPS.
     pub fn with_tls(tls: &HttpsTls) -> Result<Self> {
-        install_crypto_provider();
-        let mut builder = reqwest::Client::builder()
-            .connect_timeout(VOLUME_CONNECT_TIMEOUT)
-            .use_rustls_tls()
-            .danger_accept_invalid_certs(tls.insecure_skip_verify);
-        if let Some(ca) = &tls.ca_pem {
-            builder = builder.add_root_certificate(
-                reqwest::Certificate::from_pem(ca).context("https.client.ca")?,
-            );
-        }
-        match (&tls.cert_pem, &tls.key_pem) {
-            (Some(cert), Some(key)) => {
-                let mut pem = cert.clone();
-                if !pem.ends_with(b"\n") {
-                    pem.push(b'\n');
-                }
-                pem.extend_from_slice(key);
-                builder = builder.identity(
-                    reqwest::Identity::from_pem(&pem).context("https.client cert and key")?,
-                );
-            }
-            (None, None) => {}
-            _ => bail!("https.client needs both cert and key, or neither"),
-        }
         Ok(Self {
-            http: builder.build().context("volume HTTPS client")?,
+            http: reqwest::Client::builder()
+                .connect_timeout(VOLUME_CONNECT_TIMEOUT)
+                .use_preconfigured_tls(tls.client_config().context("https.client")?)
+                .build()
+                .context("volume HTTPS client")?,
             scheme: "https",
             read_timeout: VOLUME_READ_TIMEOUT,
             write_timeout: VOLUME_WRITE_TIMEOUT,

@@ -1,18 +1,27 @@
 package s3api
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"path"
+	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/gorilla/mux"
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -255,5 +264,218 @@ func TestHealPointerlessKeepsEmptyDirWhenJustStored(t *testing.T) {
 	}
 	if len(f.deletes) != 1 {
 		t.Fatalf("deletes = %d, want the expired empty .versions removed", len(f.deletes))
+	}
+}
+
+// nullDeleteFiler counts the deletes of b/k. It can fail every RECOMPUTE_LATEST
+// after applying the mutations before it, as the filer does, and let a suspended
+// PUT or DELETE of the key land once its null version is gone.
+type nullDeleteFiler struct {
+	*ambiguousPutFiler
+	repointFails   bool
+	meanwhile      string // "stored", "marked", "child", "object" or "pointed"
+	deletes        atomic.Int32
+	mostWithDelete atomic.Int32
+}
+
+func (f *nullDeleteFiler) ObjectTransaction(ctx context.Context, req *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
+	if slices.ContainsFunc(req.Mutations, func(m *filer_pb.ObjectMutation) bool {
+		return m.Type == filer_pb.ObjectMutation_DELETE && m.Directory == "/buckets/b" && m.Name == "k"
+	}) {
+		f.deletes.Add(1)
+		f.mostWithDelete.Store(max(f.mostWithDelete.Load(), int32(len(req.Mutations))))
+		defer f.store()
+	}
+	i := slices.IndexFunc(req.Mutations, func(m *filer_pb.ObjectMutation) bool {
+		return m.Type == filer_pb.ObjectMutation_RECOMPUTE_LATEST
+	})
+	if i >= 0 && f.meanwhile == "marked" {
+		f.mark()
+	}
+	if i >= 0 && f.meanwhile == "child" { // a key below this one makes it a directory
+		f.mu.Lock()
+		f.entries["/buckets/b/k"] = &filer_pb.Entry{Name: "k", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}
+		f.mu.Unlock()
+	}
+	if i >= 0 && f.meanwhile == "object" { // the directory becomes a prefix object
+		f.mu.Lock()
+		f.entries["/buckets/b/k"] = &filer_pb.Entry{Name: "k", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{},
+			Extended: map[string][]byte{s3_constants.SeaweedFSPrefixObject: []byte("true")}}
+		f.mu.Unlock()
+	}
+	if i >= 0 && f.meanwhile == "pointed" { // a numbered version is made latest
+		f.mu.Lock()
+		f.entries["/buckets/b/k.versions"] = &filer_pb.Entry{Name: "k.versions", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{},
+			Extended: map[string][]byte{s3_constants.ExtLatestVersionFileNameKey: []byte("v_" + nullDeleteOlder)}}
+		f.mu.Unlock()
+	}
+	if i < 0 || !f.repointFails {
+		return f.ambiguousPutFiler.ObjectTransaction(ctx, req)
+	}
+	if i > 0 {
+		resp, err := f.ambiguousPutFiler.ObjectTransaction(ctx, &filer_pb.ObjectTransactionRequest{LockKey: req.LockKey, Condition: req.Condition, Mutations: req.Mutations[:i]})
+		if err != nil || resp.ErrorCode != filer_pb.FilerError_OK {
+			return resp, err
+		}
+	}
+	failed := int32(i)
+	return &filer_pb.ObjectTransactionResponse{Error: "store unavailable", FailedMutation: &failed}, nil
+}
+
+func (f *nullDeleteFiler) DeleteEntry(ctx context.Context, req *filer_pb.DeleteEntryRequest) (*filer_pb.DeleteEntryResponse, error) {
+	if req.Directory == "/buckets/b" && req.Name == "k" {
+		f.deletes.Add(1)
+		defer f.store()
+	}
+	return f.ambiguousPutFiler.DeleteEntry(ctx, req)
+}
+
+// store is a suspended PUT of the key, once.
+func (f *nullDeleteFiler) store() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.meanwhile == "stored" && f.entries["/buckets/b/k"] == nil {
+		f.entries["/buckets/b/k"] = &filer_pb.Entry{Name: "k", Attributes: &filer_pb.FuseAttributes{},
+			Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null")}}
+		f.meanwhile = ""
+	}
+}
+
+// mark is a suspended DELETE of the key.
+func (f *nullDeleteFiler) mark() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.entries["/buckets/b/k.versions/v_null"] = &filer_pb.Entry{Name: "v_null", Attributes: &filer_pb.FuseAttributes{},
+		Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null"), s3_constants.ExtDeleteMarkerKey: []byte("true")}}
+	f.entries["/buckets/b/k.versions"].Extended[s3_constants.ExtLatestVersionFileNameKey] = []byte("v_null")
+}
+
+const (
+	nullDeleteOlder  = "67127da8ee8502364d1a8a3dc0e500e4"
+	nullDeleteNewest = "67127da000000000000000000000000a"
+)
+
+// newNullDeleteServer holds key k with two versions under a current null one.
+func newNullDeleteServer(t *testing.T, routed bool) (*S3ApiServer, *nullDeleteFiler) {
+	f := &nullDeleteFiler{ambiguousPutFiler: &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{
+		"/buckets/b/k": {Name: "k", Attributes: &filer_pb.FuseAttributes{},
+			Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null"), s3_constants.ExtETagKey: []byte("abc")}},
+		"/buckets/b/k.versions": {Name: "k.versions", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{},
+			Extended: map[string][]byte{s3_constants.ExtNullVersionIsLatestKey: []byte("true")}},
+	}}}
+	for _, id := range []string{nullDeleteOlder, nullDeleteNewest} {
+		f.entries["/buckets/b/k.versions/v_"+id] = &filer_pb.Entry{Name: "v_" + id, Attributes: &filer_pb.FuseAttributes{},
+			Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(id)}}
+	}
+	addr := startFakeFiler(t, f)
+	s3a := newPutTestServer(t, addr)
+	s3a.iam = &IdentityAccessManagement{}
+	s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningSuspended})
+	s3a.versionsHealQueue = newVersionsHealQueue()
+	if routed {
+		s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, addr)
+		s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{addr}, 1)
+	}
+	return s3a, f
+}
+
+// The null version is deleted by a mutation of its own, so the filer can recheck
+// a hold in the transaction that removes it, and the pointer is written by a
+// second request. That one failing neither fails the delete nor sends it again,
+// and it leaves what was written meanwhile current.
+func TestNullVersionDeleteAndRepointAreSeparate(t *testing.T) {
+	for _, tc := range []struct {
+		name                        string
+		routed, batch, repointFails bool
+		ifMatch, meanwhile          string
+		status                      int
+	}{
+		{name: "repoint fails", routed: true, repointFails: true},
+		{name: "repoint fails, If-Match", routed: true, repointFails: true, ifMatch: `"abc"`},
+		{name: "repoint fails, DeleteObjects", routed: true, repointFails: true, batch: true},
+		{name: "stored again", routed: true, meanwhile: "stored"},
+		{name: "stored again, repoint fails", routed: true, repointFails: true, meanwhile: "stored"},
+		{name: "stored again, no owner", meanwhile: "stored"},
+		{name: "marked meanwhile", routed: true, meanwhile: "marked"},
+		{name: "marked meanwhile, no owner", meanwhile: "marked"},
+		{name: "key below it stored meanwhile", routed: true, meanwhile: "child"},
+		{name: "If-Match fails", routed: true, ifMatch: `"other"`, status: http.StatusPreconditionFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s3a, f := newNullDeleteServer(t, tc.routed)
+			f.repointFails, f.meanwhile = tc.repointFails, tc.meanwhile
+
+			if tc.batch {
+				require.Empty(t, batchDelete(t, s3a, "k", "null").Errors)
+			} else {
+				r := httptest.NewRequest(http.MethodDelete, "/b/k?versionId=null", nil)
+				if tc.ifMatch != "" {
+					r.Header.Set(s3_constants.IfMatch, tc.ifMatch)
+				}
+				w := httptest.NewRecorder()
+				s3a.DeleteObjectHandler(w, mux.SetURLVars(r, map[string]string{"bucket": "b", "object": "k"}))
+				require.Equal(t, cmp.Or(tc.status, http.StatusNoContent), w.Code, w.Body.String())
+			}
+
+			f.mu.Lock()
+			pointer := string(f.entries["/buckets/b/k.versions"].Extended[s3_constants.ExtLatestVersionFileNameKey])
+			stored := f.entries["/buckets/b/k"]
+			f.mu.Unlock()
+			if tc.status != 0 {
+				require.Zero(t, f.deletes.Load())
+				require.NotNil(t, stored)
+				return
+			}
+			require.EqualValues(t, 1, f.deletes.Load(), "the null version was deleted again")
+			require.LessOrEqual(t, f.mostWithDelete.Load(), int32(1), "the delete shares its transaction")
+			switch {
+			case tc.meanwhile == "stored":
+				require.NotNil(t, stored, "the null version stored meanwhile is gone")
+				require.Empty(t, pointer)
+			case tc.meanwhile == "marked":
+				require.Equal(t, "v_null", pointer)
+			case tc.meanwhile == "child":
+				require.Equal(t, "v_"+nullDeleteNewest, pointer)
+			case tc.repointFails:
+				require.Nil(t, stored)
+				require.Equal(t, 1, s3a.versionsHealQueue.Len(), "the repair is not queued")
+			}
+		})
+	}
+}
+
+// The queued repair takes an empty pointer: the newest version becomes latest,
+// unless the null version is current.
+func TestHealVersionsPointerRepairsAnEmptyPointer(t *testing.T) {
+	const newest = "v_" + nullDeleteNewest
+	directory := &filer_pb.Entry{Name: "k", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}
+	for _, tc := range []struct {
+		name      string
+		at        *filer_pb.Entry // the key
+		meanwhile string
+		want      string
+	}{
+		{name: "nothing", want: newest},
+		{name: "a directory of other keys", at: directory, want: newest},
+		{name: "a null version", at: &filer_pb.Entry{Name: "k", Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null")}}},
+		// written through a mount or the filer, so it has no version id
+		{name: "an empty file", at: &filer_pb.Entry{Name: "k", Attributes: &filer_pb.FuseAttributes{}}},
+		{name: "a directory made an object meanwhile", at: directory, meanwhile: "object"},
+		{name: "a version made latest meanwhile", meanwhile: "pointed", want: "v_" + nullDeleteOlder},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s3a, f := newNullDeleteServer(t, true)
+			f.meanwhile = tc.meanwhile
+			f.entries["/buckets/b/k"] = tc.at
+			if tc.at == nil {
+				delete(f.entries, "/buckets/b/k")
+			}
+
+			require.NoError(t, s3a.healVersionsPointer("b", "k"))
+
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			require.Equal(t, tc.want, string(f.entries["/buckets/b/k.versions"].Extended[s3_constants.ExtLatestVersionFileNameKey]))
+		})
 	}
 }
