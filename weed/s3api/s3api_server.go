@@ -167,6 +167,8 @@ type S3ApiServer struct {
 	// teardown waits on context.Background() fetches. The chunkCache field
 	// is nil in this commit; a follow-up wires in an in-memory chunk cache.
 	readerCache *filer.ReaderCache
+	// archives has the indexes of the archives read into.
+	archives *archiveCache
 
 	// ownerIndexReady caches the presence of the owner index backfill marker.
 	ownerIndexReady atomic.Bool
@@ -422,6 +424,7 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 		inFlightDataLimitCond: sync.NewCond(new(sync.Mutex)),
 		cipher:                option.Cipher,
 		readerCache:           readerCache,
+		archives:              newArchiveCache(archiveCacheBytes),
 	}
 
 	if len(option.Filers) > 0 {
@@ -465,13 +468,7 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 		_, code := s3ApiServer.getBucketConfig(bucket)
 		return code
 	}
-	iam.objectEntryForPolicy = func(r *http.Request, bucket, object string) (map[string][]byte, bool) {
-		entry, err := s3ApiServer.resolveObjectEntry(bucket, object, r.URL.Query().Get("versionId"))
-		if err != nil {
-			return nil, errors.Is(err, filer_pb.ErrNotFound) || status.Code(err) == codes.NotFound
-		}
-		return entry.GetExtended(), true
-	}
+	iam.objectEntryForPolicy = s3ApiServer.objectEntryForPolicy
 	// Through the bucket config cache (positive and negative entries), which
 	// the IAM path above has often just filled: a denied request costs no
 	// extra filer lookup when the answer is cached.

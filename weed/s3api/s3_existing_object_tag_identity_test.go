@@ -80,7 +80,8 @@ func identityTagRequest(t *testing.T, method, key string) *http.Request {
 	t.Helper()
 	req := mustNewRequest(method, "http://127.0.0.1:9000/"+identityTagBucket+"/"+key, 0, nil, t)
 	require.NoError(t, signRequestV4(req, identityTagAccessKey, identityTagSecretKey))
-	return mux.SetURLVars(req, map[string]string{"bucket": identityTagBucket, "object": key})
+	object, _, _ := strings.Cut(key, "?")
+	return mux.SetURLVars(req, map[string]string{"bucket": identityTagBucket, "object": object})
 }
 
 // The caller's attached policies decide s3:ExistingObjectTag on the tags the
