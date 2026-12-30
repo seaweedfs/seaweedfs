@@ -310,6 +310,14 @@ func (store *UniversalRedis2Store) deleteChildren(ctx context.Context, dirPath u
 	if err != nil {
 		return err
 	}
+	for i, name := range names {
+		if dels[keys[i]].Val() == 0 {
+			// no listing shows a folder without a value, so the caller has not emptied it
+			if err = store.DeleteFolderChildren(ctx, util.NewFullPath(string(dirPath), name)); err != nil {
+				return err
+			}
+		}
+	}
 
 	_, err = store.Client.ZRem(ctx, store.getKey(genDirectoryListKey(string(dirPath))), members...).Result()
 	// An entry created since the Del found its name still listed and added none, so
@@ -322,33 +330,17 @@ func (store *UniversalRedis2Store) deleteChildren(ctx context.Context, dirPath u
 		}
 		return nil
 	})
-	var live, leftover []string
+	var live []string
 	for i, name := range names {
 		if values[i].Err() != nil || listings[i].Err() != nil || values[i].Val()+listings[i].Val() != 0 {
 			live = append(live, name)
-			if existsErr == nil && values[i].Val() == 0 && dels[keys[i]].Val() == 0 {
-				leftover = append(leftover, name)
-			}
 		}
 	}
 	var restoreErr error
 	if len(live) > 0 {
 		restoreErr = store.restoreDirectoryListMember(ctx, dirPath, live...)
 	}
-	if err = errors.Join(err, existsErr, restoreErr); err != nil {
-		return err
-	}
-	// No listing shows a folder that had no value before, so the caller has not
-	// emptied it.
-	for _, name := range leftover {
-		if err = store.DeleteFolderChildren(ctx, util.NewFullPath(string(dirPath), name)); err != nil {
-			return err
-		}
-		if _, err = store.removeOrphanedDirectoryListMember(ctx, dirPath, name); err != nil {
-			return err
-		}
-	}
-	return nil
+	return errors.Join(err, existsErr, restoreErr)
 }
 
 func (store *UniversalRedis2Store) ListDirectoryPrefixedEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, prefix string, eachEntryFunc filer.ListEachEntryFunc) (lastFileName string, err error) {
