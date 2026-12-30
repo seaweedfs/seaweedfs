@@ -72,15 +72,16 @@ func CheckFirstLinksHeld(ctx context.Context) error {
 // FirstLinkLock is what HoldLink takes for the file at p that has no hard link:
 // its first one, and a rename that moves or replaces the file, keep each other
 // out. A rename would store the file without the link, next to a name that has it.
+// The slash at the end keeps any path from looking like a link id (IsHardLinkId).
 func FirstLinkLock(p util.FullPath) HardLinkId {
-	return HardLinkId("file " + string(p))
+	return HardLinkId("file " + string(p) + "/")
 }
 
 // FirstLinksLock is FirstLinkLock for all files in dir, for a rename of the
 // directory. A first link takes both, and this one before the other. Either is
 // taken before the lock of a hard-linked file.
 func FirstLinksLock(dir util.FullPath) HardLinkId {
-	return HardLinkId("dir " + string(dir))
+	return HardLinkId("dir " + string(dir) + "/")
 }
 
 // secondLinkWait bounds the wait for a file while another is held: whoever
