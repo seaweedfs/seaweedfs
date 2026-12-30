@@ -2374,6 +2374,9 @@ static ssize_t seaweedvfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	written = generic_write_checks(iocb, from);
 	if (written > 0)
 		err = file_remove_privs(file);
+	/* That may have brought a new size, which is where an append goes. */
+	if (written > 0 && !err && (iocb->ki_flags & IOCB_APPEND))
+		written = generic_write_checks(iocb, from);
 	if (written <= 0 || err) {
 		inode_unlock(inode);
 		kfree(pbuf);
