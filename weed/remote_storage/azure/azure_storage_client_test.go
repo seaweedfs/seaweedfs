@@ -3,6 +3,7 @@ package azure
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -600,14 +601,17 @@ func TestAzureCreateBucketOfAnExistingContainer(t *testing.T) {
 		blobs      string
 		retained   string
 		wantErr    string
+		refused    error
 	}{
-		{"empty container", http.StatusConflict, "ContainerAlreadyExists", noBlobs, "", ""},
-		{"container with a blob", http.StatusConflict, "ContainerAlreadyExists", oneBlob, "", "it has blobs already"},
-		{"container with an old version", http.StatusConflict, "ContainerAlreadyExists", oneBlob, "versions", "it has blobs already"},
-		{"container with a deleted blob", http.StatusConflict, "ContainerAlreadyExists", oneBlob, "deleted", "it has blobs already"},
-		{"container that cannot be listed", http.StatusConflict, "ContainerAlreadyExists", "", "", "list its blobs"},
-		{"container being deleted", http.StatusConflict, "ContainerBeingDeleted", noBlobs, "", "ContainerBeingDeleted"},
-		{"auth failure", http.StatusForbidden, "AuthenticationFailed", noBlobs, "", "AuthenticationFailed"},
+		{"empty container", http.StatusConflict, "ContainerAlreadyExists", noBlobs, "", "", nil},
+		{"container with a blob", http.StatusConflict, "ContainerAlreadyExists", oneBlob, "", "it has blobs already", remote_storage.ErrBucketNameTaken},
+		{"container with an old version", http.StatusConflict, "ContainerAlreadyExists", oneBlob, "versions", "it has blobs already", remote_storage.ErrBucketNameTaken},
+		{"container with a deleted blob", http.StatusConflict, "ContainerAlreadyExists", oneBlob, "deleted", "it has blobs already", remote_storage.ErrBucketNameTaken},
+		{"container that cannot be listed", http.StatusConflict, "ContainerAlreadyExists", "", "", "list its blobs", nil},
+		{"container being deleted", http.StatusConflict, "ContainerBeingDeleted", noBlobs, "", "ContainerBeingDeleted", nil},
+		{"name with other characters", http.StatusBadRequest, "InvalidResourceName", noBlobs, "", "InvalidResourceName", remote_storage.ErrBucketNameInvalid},
+		{"name too short", http.StatusBadRequest, "OutOfRangeInput", noBlobs, "", "OutOfRangeInput", remote_storage.ErrBucketNameInvalid},
+		{"auth failure", http.StatusForbidden, "AuthenticationFailed", noBlobs, "", "AuthenticationFailed", nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -620,6 +624,9 @@ func TestAzureCreateBucketOfAnExistingContainer(t *testing.T) {
 				require.NoError(t, err)
 			} else {
 				require.ErrorContains(t, err, tt.wantErr)
+			}
+			for _, refused := range []error{remote_storage.ErrBucketNameTaken, remote_storage.ErrBucketNameInvalid} {
+				require.Equal(t, refused == tt.refused, errors.Is(err, refused), "%v: %v", refused, err)
 			}
 		})
 	}

@@ -497,6 +497,7 @@ func (gcs *gcsRemoteStorageClient) CreateBucket(name string) (err error) {
 			if listErr != nil {
 				return fmt.Errorf("create bucket %s: %v, and list the buckets of the project: %v", name, err, listErr)
 			}
+			return fmt.Errorf("create bucket %s: %w: %v", name, remote_storage.ErrBucketNameTaken, err)
 		}
 		return fmt.Errorf("create bucket %s: %v", name, err)
 	}

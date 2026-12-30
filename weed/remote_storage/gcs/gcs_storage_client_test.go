@@ -2,6 +2,7 @@ package gcs
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -187,12 +188,13 @@ func TestGCSCreateBucketThatIsOursAlreadySucceeds(t *testing.T) {
 		status  int
 		buckets string // of the project
 		wantErr string
+		taken   bool
 	}{
-		{"our bucket", http.StatusConflict, `{"items":[{"name":"bucket"},{"name":"bucket2"}]}`, ""},
-		{"bucket of another project", http.StatusConflict, `{"items":[{"name":"bucket2"}]}`, "409"},
-		{"no other bucket in the project", http.StatusConflict, `{}`, "409"},
-		{"buckets of the project not listed", http.StatusConflict, "", "403"},
-		{"access denied", http.StatusForbidden, `{"items":[{"name":"bucket"}]}`, "403"},
+		{"our bucket", http.StatusConflict, `{"items":[{"name":"bucket"},{"name":"bucket2"}]}`, "", false},
+		{"bucket of another project", http.StatusConflict, `{"items":[{"name":"bucket2"}]}`, "409", true},
+		{"no other bucket in the project", http.StatusConflict, `{}`, "409", true},
+		{"buckets of the project not listed", http.StatusConflict, "", "403", false},
+		{"access denied", http.StatusForbidden, `{"items":[{"name":"bucket"}]}`, "403", false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -204,6 +206,7 @@ func TestGCSCreateBucketThatIsOursAlreadySucceeds(t *testing.T) {
 			} else {
 				require.ErrorContains(t, err, tt.wantErr)
 			}
+			require.Equal(t, tt.taken, errors.Is(err, remote_storage.ErrBucketNameTaken))
 		})
 	}
 }
