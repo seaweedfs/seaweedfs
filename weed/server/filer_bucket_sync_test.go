@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
@@ -19,9 +20,47 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
 
+// requireWaitsForCopies returns once a change to bucket b has found too few
+// copies that have it: woken up, its request looks again and goes on waiting.
+func requireWaitsForCopies(t *testing.T, c *bucketCopies, done chan error) {
+	t.Helper()
+	var waits []*copiedWait
+	for len(waits) == 0 {
+		select {
+		case err := <-done:
+			t.Fatalf("answered too early: %v", err)
+		case <-time.After(time.Millisecond):
+		}
+		c.mu.Lock()
+		waits = slices.Clone(c.bucket("b").waits)
+		c.mu.Unlock()
+	}
+	// one may be left in the channel, and one be taken by a look from before
+	for range 3 {
+		select {
+		case waits[0].progress <- struct{}{}:
+		case err := <-done:
+			t.Fatalf("answered too early: %v", err)
+		}
+	}
+}
+
+// requireWakes checks that a copy wakes up what waits for the last change.
+func requireWakes(t *testing.T, c *bucketCopies, copies func()) {
+	t.Helper()
+	c.mu.Lock()
+	b := c.bucket("b")
+	wait := &copiedWait{position: b.last, progress: make(chan struct{}, 1)}
+	b.waits = append(b.waits, wait)
+	c.mu.Unlock()
+	defer c.stopWaiting("b", wait)
+	copies()
+	require.Len(t, wait.progress, 1)
+}
+
 func TestAnswerWaitsForCopies(t *testing.T) {
 	first, second := pb.ServerAddress("127.0.0.1:2"), pb.ServerAddress("127.0.0.1:3")
-	master := &shardMaster{leaseMs: 10_000}
+	master := &shardMaster{leaseMs: 60_000}
 	fs := newShardTestFilerOn(t, startFakeMasterServerForLeaderLookup(t, master), newLevelDB3Store(t))
 	master.move(fs.option.Host, first, second)
 	fs.startBucketLease(fs.masterCtx)
@@ -60,41 +99,32 @@ func TestAnswerWaitsForCopies(t *testing.T) {
 	}
 	requireWaits := func(done chan error) {
 		t.Helper()
-		select {
-		case err := <-done:
-			t.Fatalf("answered too early: %v", err)
-		case <-time.After(200 * time.Millisecond):
-		}
+		requireWaitsForCopies(t, c, done)
 	}
-	requireDone := func(done chan error, limit time.Duration) {
+	requireDone := func(done chan error) {
 		t.Helper()
-		select {
-		case err := <-done:
-			require.NoError(t, err)
-		case <-time.After(limit):
-			t.Fatal("no answer")
-		}
+		require.NoError(t, <-done)
 	}
 
-	requireDone(create("none", "0"), time.Second)
+	requireDone(create("none", "0"))
 	one := create("one")
 	requireWaits(one)
 	_, err := fs.LookupDirectoryEntry(t.Context(), &filer_pb.LookupDirectoryEntryRequest{Directory: "/buckets/b", Name: "one"})
 	require.NoError(t, err, "a read does not wait")
-	reports(second)
-	requireDone(one, time.Second)
+	requireWakes(t, c, func() { reports(second) })
+	requireDone(one)
 
 	both := create("both", "2")
 	requireWaits(both)
 	reports(first)
 	requireWaits(both)
 	reports(second)
-	requireDone(both, time.Second)
+	requireDone(both)
 	more := create("more", "9")
 	requireWaits(more)
 	reports(first)
 	reports(second)
-	requireDone(more, time.Second)
+	requireDone(more)
 
 	require.Equal(t, codes.InvalidArgument, status.Code(<-create("bad", "many")))
 	_, err = fs.filer.FindEntry(t.Context(), "/buckets/b/bad")
@@ -102,24 +132,25 @@ func TestAnswerWaitsForCopies(t *testing.T) {
 
 	fs.filer.FilerConf = filer.NewFilerConf()
 	require.NoError(t, fs.filer.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/b/t", FilerCopies: proto.Uint32(0)}))
-	requireDone(create("tmp"), time.Second)
+	requireDone(create("tmp"))
 	asked := create("tmp2", "1")
 	requireWaits(asked)
 	reports(first)
-	requireDone(asked, time.Second)
+	requireDone(asked)
 
 	// neither copy follows any more: the master has to know before the answer
-	go fs.keepBucketCopies(fs.masterCtx)
 	c.mu.Lock()
 	clear(c.streams)
 	c.mu.Unlock()
 	alone := create("alone")
 	requireWaits(alone)
-	requireDone(alone, 5*time.Second)
+	go fs.keepBucketCopies(fs.masterCtx)
+	requireDone(alone)
 	require.True(t, master.isUpToDate())
 }
 
 func TestAnswerWaitsForCopiesOfAnOwnerThatHasJustStarted(t *testing.T) {
+	require.Greater(t, bucketCopyFirstWait, bucketFollowRetryWait, "a copy has to have the time to follow again")
 	copied := pb.ServerAddress("127.0.0.1:2")
 	master := &shardMaster{leaseMs: 60_000}
 	fs := newShardTestFilerOn(t, startFakeMasterServerForLeaderLookup(t, master), newLevelDB3Store(t))
@@ -130,7 +161,6 @@ func TestAnswerWaitsForCopiesOfAnOwnerThatHasJustStarted(t *testing.T) {
 	master.version++
 	master.mu.Unlock()
 	require.NoError(t, fs.renewBucketLease(t.Context()))
-	go fs.keepBucketCopies(fs.masterCtx)
 	named := func() []string {
 		master.mu.Lock()
 		defer master.mu.Unlock()
@@ -143,11 +173,16 @@ func TestAnswerWaitsForCopiesOfAnOwnerThatHasJustStarted(t *testing.T) {
 			return err
 		})
 	}()
-	select {
-	case err := <-done:
-		t.Fatalf("answered too early: %v", err)
-	case <-time.After(3500 * time.Millisecond):
-	}
+	requireWaitsForCopies(t, c, done)
+	c.mu.Lock()
+	state := c.bucket("b").of(copied)
+	require.False(t, state.caughtUpAt.IsZero())
+	state.caughtUpAt = state.caughtUpAt.Add(time.Hour) // however slow this test is
+	c.mu.Unlock()
+	shard, _, _ := fs.bucketShards.get("b")
+	c.giveUpCopies("b", shard, 1)
+	require.NoError(t, fs.updateUpToDate(t.Context(), "b"))
+	requireWaitsForCopies(t, c, done)
 	require.Equal(t, []string{string(copied)}, named())
 	s := &followStream{filer: copied, wake: make(chan struct{}, 1), sent: map[string]sentLog{"b": {}}, pending: map[string]bool{}}
 	c.mu.Lock()
@@ -187,7 +222,7 @@ func TestAnswerIsAnErrorWhileNoCopyHasTheChange(t *testing.T) {
 
 func TestAnswerOnceACopyStartsAgainWithTheChange(t *testing.T) {
 	copied := pb.ServerAddress("127.0.0.1:2")
-	master := &shardMaster{leaseMs: 10_000}
+	master := &shardMaster{leaseMs: 60_000}
 	fs := newShardTestFilerOn(t, startFakeMasterServerForLeaderLookup(t, master), newLevelDB3Store(t))
 	master.move(fs.option.Host, copied)
 	fs.startBucketLease(fs.masterCtx)
@@ -208,11 +243,7 @@ func TestAnswerOnceACopyStartsAgainWithTheChange(t *testing.T) {
 			return err
 		})
 	}()
-	select {
-	case err := <-done:
-		t.Fatalf("answered too early: %v", err)
-	case <-time.After(200 * time.Millisecond):
-	}
+	requireWaitsForCopies(t, c, done)
 
 	// the copy got the change, but followed again before it said so
 	db, err := store.BucketLog("b")
@@ -220,11 +251,6 @@ func TestAnswerOnceACopyStartsAgainWithTheChange(t *testing.T) {
 	last, err := db.LastLog()
 	require.NoError(t, err)
 	c.report(s, &filer_pb.FollowBucketsRequest{Bucket: "b", Start: true, Last: toBucketLogRecord(last)})
-	require.NoError(t, fs.sendBucketLog(store, s, "b", &sentBucketLogs{}))
-	select {
-	case err := <-done:
-		require.NoError(t, err)
-	case <-time.After(bucketCopiesInterval / 2):
-		t.Fatal("not answered once the copy said that it has the change")
-	}
+	requireWakes(t, c, func() { require.NoError(t, fs.sendBucketLog(store, s, "b", &sentBucketLogs{})) })
+	require.NoError(t, <-done)
 }
