@@ -149,6 +149,8 @@ type WALStore struct {
 	ckptHoldMu    sync.Mutex
 	ckptHolds     []uint64
 
+	localFence atomic.Uint64 // FenceLocalWrites: odd while local writes are fenced
+
 	syncs atomic.Uint64 // completed logical Sync calls (test/diagnostic)
 	instr writeInstrumentation
 
