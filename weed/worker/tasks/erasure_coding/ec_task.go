@@ -434,31 +434,46 @@ func (t *ErasureCodingTask) markReplicasReadonly(ctx context.Context) error {
 
 // checkReplicasUnchanged returns an error if a replica took a write or a delete
 // since markReplicasReadonly, or still can: the shards lack it. Another job of
-// the volume that fails makes the replicas writable again.
+// the volume that fails makes the replicas writable again. A vacuum that was
+// running at the mark can still commit. The sizes tell nothing then, so its
+// needles are looked up in the shards' index, which finds writes but no deletes.
 func (t *ErasureCodingTask) checkReplicasUnchanged(ctx context.Context) error {
+	ecx := t.newEcxReader()
 	for addr, before := range t.replicaFiles {
 		if t.emptyReplicasDeleted[string(addr)] {
 			continue
-		}
-		var status *volume_server_pb.VolumeStatusResponse
-		err := operation.WithVolumeServerClient(false, addr, t.grpcDialOption,
-			func(client volume_server_pb.VolumeServerClient) (err error) {
-				status, err = client.VolumeStatus(ctx, &volume_server_pb.VolumeStatusRequest{VolumeId: t.volumeID})
-				return err
-			})
-		if err != nil {
-			return fmt.Errorf("read status of volume %d on %s: %w", t.volumeID, addr, err)
-		}
-		if !status.GetIsReadOnly() {
-			return fmt.Errorf("volume %d on %s became writable during the encode", t.volumeID, addr)
 		}
 		now, err := t.readVolumeFileStatus(ctx, addr)
 		if err != nil {
 			return fmt.Errorf("read file sizes of volume %d on %s: %w", t.volumeID, addr, err)
 		}
-		if now.GetDatFileSize() != before.GetDatFileSize() || now.GetIdxFileSize() != before.GetIdxFileSize() {
+		vacuumed := now.GetCompactionRevision() != before.GetCompactionRevision()
+		if !vacuumed && (now.GetDatFileSize() != before.GetDatFileSize() || now.GetIdxFileSize() != before.GetIdxFileSize()) {
 			return fmt.Errorf("volume %d on %s changed during the encode: .dat %d to %d bytes, .idx %d to %d bytes", t.volumeID, addr,
 				before.GetDatFileSize(), now.GetDatFileSize(), before.GetIdxFileSize(), now.GetIdxFileSize())
+		}
+		err = operation.WithVolumeServerClient(false, addr, t.grpcDialOption,
+			func(client volume_server_pb.VolumeServerClient) error {
+				if vacuumed {
+					missing, err := ec.NeedlesMissingFromEc(ctx, client, t.volumeID, t.collection, ecx)
+					if err != nil {
+						return err
+					}
+					if missing > 0 {
+						return fmt.Errorf("vacuumed during the encode and holds %d needles the EC volume lacks", missing)
+					}
+				}
+				status, err := client.VolumeStatus(ctx, &volume_server_pb.VolumeStatusRequest{VolumeId: t.volumeID})
+				if err != nil {
+					return err
+				}
+				if !status.GetIsReadOnly() {
+					return fmt.Errorf("became writable during the encode")
+				}
+				return nil
+			})
+		if err != nil {
+			return fmt.Errorf("check volume %d on %s: %w", t.volumeID, addr, err)
 		}
 	}
 	return nil

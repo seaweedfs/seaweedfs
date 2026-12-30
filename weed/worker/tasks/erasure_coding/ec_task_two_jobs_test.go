@@ -91,6 +91,7 @@ func TestTwoEncodesOfOneVolumeKeepItsData(t *testing.T) {
 		start  func(job string, seen ...*worker_pb.TaskSource) *running
 		stop   func(job string)
 		write  func()                            // one more file, which must survive too
+		vacuum func() (commit func())            // of the source, after a delete
 		lose   func(server int, shards []uint32) // the server serves them no more
 		node   func(server int) string
 		result map[string]error
@@ -247,6 +248,32 @@ func TestTwoEncodesOfOneVolumeKeepItsData(t *testing.T) {
 			close(send.resume)
 			finish(t, r, "A", a)
 		}},
+		{"a vacuum of the source ends while A encodes", func(t *testing.T, r *run) {
+			commit := r.vacuum()
+			send := r.steps.before("A", "sweep")
+			a := r.start("A")
+			wait(t, "A to have encoded the volume", send.reached)
+			commit()
+			close(send.resume)
+			finish(t, r, "A", a)
+			require.NoError(t, r.result["A"])
+		}},
+		{"B fails and opens the source to a write, and a vacuum ends, while A encodes", func(t *testing.T, r *run) {
+			commit := r.vacuum()
+			send := r.steps.before("A", "sweep")
+			a := r.start("A")
+			wait(t, "A to have encoded the volume", send.reached)
+			mark := r.steps.before("B", "VolumeMarkReadonly")
+			mark.err = errors.New("no connection")
+			close(mark.resume)
+			finish(t, r, "B", r.start("B"))
+			require.ErrorIs(t, r.result["B"], mark.err)
+			r.write()
+			commit()
+			close(send.resume)
+			finish(t, r, "A", a)
+			require.ErrorContains(t, r.result["A"], "holds 1 needles the EC volume lacks")
+		}},
 		{"A deletes the source between B's check and its clearing", func(t *testing.T, r *run) {
 			del := r.steps.before("A", "VolumeDelete")
 			clear := r.steps.before("B", "VolumeEcShardsUnmount")
@@ -292,6 +319,28 @@ func TestTwoEncodesOfOneVolumeKeepItsData(t *testing.T) {
 				write()
 			}
 
+			vacuum := func() (commit func()) {
+				fid := framework.NewFileID(volumeID, 1000, 0x9700CAFF)
+				resp := framework.UploadBytes(t, httpClient, cluster.VolumeAdminURL(0), fid, make([]byte, 4096))
+				framework.ReadAllAndClose(t, resp)
+				require.Equal(t, http.StatusCreated, resp.StatusCode)
+				req, err := http.NewRequest(http.MethodDelete, cluster.VolumeAdminURL(0)+"/"+fid, nil)
+				require.NoError(t, err)
+				resp = framework.DoRequest(t, httpClient, req)
+				framework.ReadAllAndClose(t, resp)
+				require.Equal(t, http.StatusAccepted, resp.StatusCode)
+				compact, err := client.VacuumVolumeCompact(context.Background(), &volume_server_pb.VacuumVolumeCompactRequest{VolumeId: volumeID})
+				require.NoError(t, err)
+				for err == nil {
+					_, err = compact.Recv()
+				}
+				require.ErrorIs(t, err, io.EOF)
+				return func() {
+					_, err := client.VacuumVolumeCommit(context.Background(), &volume_server_pb.VacuumVolumeCommitRequest{VolumeId: volumeID})
+					require.NoError(t, err)
+				}
+			}
+
 			generation, dir := time.Now().UnixNano(), t.TempDir()
 			cancels := map[string]context.CancelFunc{}
 			start := func(job string, seen ...*worker_pb.TaskSource) *running {
@@ -328,7 +377,7 @@ func TestTwoEncodesOfOneVolumeKeepItsData(t *testing.T) {
 						return err
 					}))
 			}
-			r := &run{steps: steps, dir: dir, start: start, stop: func(job string) { cancels[job]() }, lose: lose, write: write,
+			r := &run{steps: steps, dir: dir, start: start, stop: func(job string) { cancels[job]() }, lose: lose, write: write, vacuum: vacuum,
 				node: func(server int) string { return serverAddress(cluster, server) }, result: map[string]error{}}
 			tc.play(t, r)
 			t.Logf("job A: %v", r.result["A"])
