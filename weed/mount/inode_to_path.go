@@ -3,6 +3,7 @@ package mount
 import (
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -386,7 +387,8 @@ func (i *InodeToPath) hasLeft(dirInode uint64, path util.FullPath, fileInode uin
 		return false
 	}
 	dir, _ := path.DirAndName()
-	if _, now := i.pathOf(dirInode); now == util.FullPath(dir) {
+	// The root is as the mount was given it, maybe with a slash at the end.
+	if _, now := i.pathOf(dirInode); strings.TrimRight(string(now), "/") == strings.TrimRight(dir, "/") {
 		return false
 	}
 	inode, found := i.path2inode[path]

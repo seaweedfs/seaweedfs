@@ -168,3 +168,16 @@ func TestFileFoundAsItsDirectoryIsRenamedHere(t *testing.T) {
 		t.Errorf("the file is at %q, %v", path, code)
 	}
 }
+
+// Only the last slash of -filer.path is cut off.
+func TestFileFoundInTheRootAsGiven(t *testing.T) {
+	for _, root := range []util.FullPath{"/", "", "/run", "/run/", "/run//"} {
+		table := NewInodeToPath(root, 0)
+		if inode := table.LookupStored(1, root.Child("looked up"), 1, false, false, 1000, true, 0, 0); inode != 1000 {
+			t.Errorf("looked up in %q: %d", root, inode)
+		}
+		if inode := table.LookupListed(1, root.Child("listed"), 1, false, false, 1001, 0, 0); inode != 1001 {
+			t.Errorf("listed in %q: %d", root, inode)
+		}
+	}
+}
