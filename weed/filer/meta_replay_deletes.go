@@ -16,16 +16,31 @@ const (
 	replayedDeletesPruneEvery = 10 * time.Second
 )
 
+// replayedDelete is the newest delete of a path, and the stamp of the newest one
+// that any other peer sent.
 type replayedDelete struct {
-	tsNs int64
-	peer pb.ServerAddress
+	tsNs      int64
+	peer      pb.ServerAddress
+	otherTsNs int64
+}
+
+func (d replayedDelete) with(peer pb.ServerAddress, tsNs int64) replayedDelete {
+	switch {
+	case d.peer.ToGrpcAddress() == peer.ToGrpcAddress():
+		d.tsNs = max(d.tsNs, tsNs)
+	case tsNs > d.tsNs:
+		d = replayedDelete{tsNs, peer, d.tsNs}
+	default:
+		d.otherTsNs = max(d.otherTsNs, tsNs)
+	}
+	return d
 }
 
 // holdsBack reports whether a change that peer made at tsNs is left out. The log
 // of one peer is in order: a rename over an entry is logged as the delete of that
 // entry and then the move, which has the older stamp.
 func (d replayedDelete) holdsBack(peer pb.ServerAddress, tsNs int64) bool {
-	return d.tsNs > tsNs && d.peer.ToGrpcAddress() != peer.ToGrpcAddress()
+	return d.otherTsNs > tsNs || d.tsNs > tsNs && d.peer.ToGrpcAddress() != peer.ToGrpcAddress()
 }
 
 // replayedDeletes holds the commit stamps of the deletes that peers sent, as a
@@ -64,9 +79,7 @@ func (d *replayedDeletes) add(peer pb.ServerAddress, path util.FullPath, isDir b
 	if isDir {
 		m = d.dirs
 	}
-	if tsNs > m[path].tsNs {
-		m[path] = replayedDelete{tsNs, peer}
-	}
+	m[path] = m[path].with(peer, tsNs)
 }
 
 func (d *replayedDeletes) dropThrough(tsNs int64) {

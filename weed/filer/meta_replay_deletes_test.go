@@ -176,6 +176,44 @@ func TestReplayOfOlderStampAfterDeleteOfTheSamePeer(t *testing.T) {
 	}
 }
 
+// A rename over an entry logs the delete of that entry with a newer stamp than
+// the move. Another peer's delete from in between holds the move back, whichever
+// of the two deletes comes first.
+func TestReplayOfMoveOlderThanAnotherPeersDelete(t *testing.T) {
+	base := time.Now().Add(-time.Minute).UnixNano()
+	const a, b, c = pb.ServerAddress("filer-a:8888"), pb.ServerAddress("filer-b:8888"), pb.ServerAddress("filer-c:8888")
+	type deleted struct {
+		peer pb.ServerAddress
+		tsNs int64
+	}
+	for _, tt := range []struct {
+		name    string
+		deletes []deleted
+		stored  bool
+	}{
+		{"other delete first", []deleted{{b, base + 2}, {a, base + 3}}, false},
+		{"other delete last", []deleted{{a, base + 3}, {b, base + 2}}, false},
+		{"other delete between two", []deleted{{a, base + 3}, {b, base + 2}, {a, base + 4}}, false},
+		{"other deletes from two peers", []deleted{{b, base + 2}, {c, base}, {a, base + 3}}, false},
+		{"other deletes older than the move", []deleted{{b, base}, {a, base + 3}, {c, base}}, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newReplayTestFiler(newStubFilerStore())
+			for _, d := range tt.deletes {
+				if err := f.replay(d.peer, replayEvent("/", "f", "", false, d.tsNs), nil); err != nil {
+					t.Fatalf("replay: %v", err)
+				}
+			}
+			if err := f.replay(a, replayEvent("/", "new", "f", false, base+1), nil); err != nil {
+				t.Fatalf("replay: %v", err)
+			}
+			if _, err := f.Store.FindEntry(context.Background(), "/f"); (err == nil) != tt.stored {
+				t.Errorf("/f: %v, want stored %v", err, tt.stored)
+			}
+		})
+	}
+}
+
 func TestReplayedDeletesAreBounded(t *testing.T) {
 	var d replayedDeletes
 	base := time.Now().UnixNano()
