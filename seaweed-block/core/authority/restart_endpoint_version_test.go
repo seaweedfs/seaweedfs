@@ -103,6 +103,67 @@ func TestTopologyController_RestartedPrimaryAtTheSameAddressIsReissued(t *testin
 	}
 }
 
+func TestPrimaryRestarted(t *testing.T) {
+	for _, c := range []struct {
+		line, report string
+		want         bool
+	}{
+		{"a", "b", true},
+		{"a", "a", false},
+		{"", "b", false}, // the line was issued for no known process
+		{"a", "", false}, // the report names none
+		{"", "", false},
+	} {
+		if got := PrimaryRestarted(ReplicaCandidate{Incarnation: c.report}, AuthorityBasis{Incarnation: c.line}); got != c.want {
+			t.Errorf("a line for %q, reported by %q: restarted %t, want %t", c.line, c.report, got, c.want)
+		}
+	}
+}
+
+// The promotion gate continues a restarted primary itself, at the next epoch.
+// For one that it has marked the controller asks nothing, whatever it would ask
+// for the same snapshot without the mark.
+func TestTopologyController_APrimaryLeftToTheGateIsNotReissued(t *testing.T) {
+	line := AuthorityBasis{Assigned: true, ReplicaID: "r1", Epoch: 1, EndpointVersion: 1, DataAddr: "d1", CtrlAddr: "c1", Incarnation: "r1-a"}
+	for _, c := range []struct {
+		name string
+		edit func(r1, r2 *ReplicaCandidate)
+		want AskIntent // without the mark
+	}{
+		{"it is ready", func(r1, r2 *ReplicaCandidate) {}, IntentRefreshEndpoint},
+		{"it is ready at other addresses", func(r1, r2 *ReplicaCandidate) { r1.DataAddr, r1.CtrlAddr = "d1-new", "c1-new" }, IntentRefreshEndpoint},
+		{"it is not ready", func(r1, r2 *ReplicaCandidate) { r1.ReadyForPrimary = false }, IntentRefreshEndpoint},
+		{"it is not ready and another replica is", func(r1, r2 *ReplicaCandidate) { r1.ReadyForPrimary, r2.ReadyForPrimary = false, true }, IntentReassign},
+	} {
+		for _, marked := range []bool{false, true} {
+			reader := newFakeBasisReader()
+			reader.Set("v1", "r1", line)
+			ctrl := NewTopologyController(TopologyControllerConfig{}, reader)
+			r1, r2, r3 := candidate("r1", "s1", "d1", "c1", 10), candidate("r2", "s2", "d2", "c2", 20), candidate("r3", "s3", "d3", "c3", 30)
+			r1.Incarnation, r2.ReadyForPrimary, r3.ReadyForPrimary = "r1-b", false, false
+			c.edit(&r1, &r2)
+			r1.ReissuedByGate = marked
+			if err := ctrl.SubmitClusterSnapshot(ClusterSnapshot{
+				CollectedRevision: 2,
+				Servers:           []ServerObservation{{ServerID: "s1", Reachable: true, Eligible: true}, {ServerID: "s2", Reachable: true, Eligible: true}, {ServerID: "s3", Reachable: true, Eligible: true}},
+				Volumes:           []VolumeTopologySnapshot{clusterVolume("v1", line, r1, r2, r3)},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if !marked {
+				if ask := nextAskOrFail(t, ctrl); ask.Intent != c.want {
+					t.Fatalf("%s: without the mark the ask is %+v, want intent %v", c.name, ask, c.want)
+				}
+				continue
+			}
+			expectNoNext(t, ctrl)
+			if got := ctrl.LastOutcome("v1"); got != "no ask: the promotion gate continues the restarted primary at the next epoch" {
+				t.Fatalf("%s: outcome %q", c.name, got)
+			}
+		}
+	}
+}
+
 // Cell: a late report of the dead process, after the line was re-issued
 // for the new one, re-issues nothing: exactly one new endpoint version.
 func TestTopologyController_LateReportOfTheDeadProcessReissuesNothing(t *testing.T) {

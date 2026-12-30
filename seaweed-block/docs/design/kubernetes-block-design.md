@@ -140,7 +140,7 @@ Key values: `blockNodes[]`; `ports.iscsiBase`, `ports.nvmeBase`, `ports.statusBa
 - blockvolume heartbeats every 2 s (`--heartbeat-interval`; `core/host/volume/host.go` `buildReport`). Each slot carries reachable, `ready_for_primary`, eligible, withdrawn, incarnation, `unhealthy_reason` and its frontends.
 - blockmaster expires an observation after `--freshness-window` (30 s).
 - The volume reports `recovery_stalled` after `--recover-timeout` (30 s) without completed recovery work and `wal_corrupt`, `io_error` or `role_admission_failed` at once (`core/host/volume/recovery_watchdog.go`; [core §1.7](block-design.md#17-recovery-and-typed-fail-closed-reasons)).
-- A restarted primary keeps its authority for one boot-grace period per incarnation (and one more from the end of its volume's creation, if it does not report ready yet), but not after 3 restarts in 10 minutes or an explicit unhealthy report (`core/authority/primary_boot_grace.go`; `topology.go` `PrimaryBootFlapRestarts`, `PrimaryBootFlapWindow`).
+- A restarted primary keeps its authority for one boot-grace period per incarnation (and one more from the end of its volume's creation, if it does not report ready yet), but not after 3 restarts in 10 minutes or an explicit unhealthy report (`core/authority/primary_boot_grace.go`; `topology.go` `PrimaryBootFlapRestarts`, `PrimaryBootFlapWindow`). The promotion gate continues it at the next epoch, on its own answer: a power loss may have taken entries from its log that a replica still holds, and in the same epoch the new process would give their LSNs to other writes (`core/host/master/product_loop.go` `continueRestarted`).
 
 **Who decides.** blockmaster's product loop (`core/host/master/product_loop.go` `RunLifecycleProductTick`) builds a snapshot and submits it to the topology controller.
 - RF=2: `TopologyController.decideVolume` (`core/authority/controller.go`) keeps an acceptable primary; otherwise, unless boot grace holds, `chooseFailoverCandidate` picks a ready, eligible, reachable replica and asks for `IntentReassign`.
@@ -230,6 +230,7 @@ stateDiagram-v2
   Suspect --> Reassigned: candidate chosen, IntentReassign
   Suspect --> Reassigned: admin failover of an unreachable primary, fencing round allows the target (basis Fenced)
   Suspect --> Serving: fencing round refused or unpublished, own primary answers ready (heal at N+1)
+  Serving --> Serving: the primary's process restarted and nothing replaces it (continued at N+1)
   Reassigned --> Serving: publisher persists epoch N+1, new primary fences and serves
 ```
 

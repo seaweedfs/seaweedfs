@@ -562,6 +562,9 @@ func (c *TopologyController) decideVolume(
 		return AssignmentAsk{}, "the line's replica is not in the snapshot", false
 	}
 
+	if current.ReissuedByGate {
+		return AssignmentAsk{}, "the promotion gate continues the restarted primary at the next epoch", false
+	}
 	if candidateAcceptable(current, serverIndex) {
 		if endpointStale(current, currentLine) {
 			return refreshAsk(vol.VolumeID, current, currentLine), "endpoint refresh", true
@@ -637,6 +640,13 @@ func (c *TopologyController) decideVolume(
 func endpointStale(current ReplicaCandidate, line AuthorityBasis) bool {
 	return current.DataAddr != line.DataAddr || current.CtrlAddr != line.CtrlAddr ||
 		current.Incarnation != "" && current.Incarnation != line.Incarnation
+}
+
+// PrimaryRestarted reports whether the current primary is reported by another
+// process than the one line was issued for. A line issued for no known process
+// does not say so: a refresh records its process.
+func PrimaryRestarted(current ReplicaCandidate, line AuthorityBasis) bool {
+	return line.Incarnation != "" && current.Incarnation != "" && current.Incarnation != line.Incarnation
 }
 
 // refreshAsk re-issues the current primary's line at its reported
