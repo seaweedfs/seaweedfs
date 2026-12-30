@@ -336,8 +336,8 @@ func TestRenameKeyHoldingNestedKeysCopiesTheObject(t *testing.T) {
 }
 
 // The filer may have stored the destination when its create fails or its answer is
-// lost: the create is not sent to the next filer, and the copied chunks are kept, also
-// when that filer does not know the destination yet.
+// lost: the create is not sent to the next filer, and the copied chunks are only
+// deleted when the filer refused the create.
 func TestRenameKeyHoldingNestedKeysFailedCreate(t *testing.T) {
 	util_http.InitGlobalHttpClient()
 	lost := status.Error(codes.Unavailable, "error reading from server: EOF")
@@ -346,17 +346,18 @@ func TestRenameKeyHoldingNestedKeysFailedCreate(t *testing.T) {
 		name      string
 		createErr error
 		respError string
+		respCode  filer_pb.FilerError
 		apply     bool
 		ownStores bool
 		supersede *filer_pb.Entry
 		want      s3err.ErrorCode
 		deleted   int
 	}{
-		{"stored", lost, "", true, false, nil, s3err.ErrServiceUnavailable, 0},
-		{"replaced since", lost, "", true, false, newer, s3err.ErrServiceUnavailable, 0},
-		{"unknown to the next filer", lost, "", true, true, nil, s3err.ErrServiceUnavailable, 0},
-		{"stored without its parent", nil, "mkdir /buckets/b: failed", true, true, nil, s3err.ErrInternalError, 0},
-		{"refused", nil, "refused", false, false, nil, s3err.ErrInternalError, 1},
+		{"stored", lost, "", 0, true, false, nil, s3err.ErrServiceUnavailable, 0},
+		{"replaced since", lost, "", 0, true, false, newer, s3err.ErrServiceUnavailable, 0},
+		{"unknown to the next filer", lost, "", 0, true, true, nil, s3err.ErrServiceUnavailable, 0},
+		{"stored without its parent", nil, "mkdir /buckets/b: failed", 0, true, true, nil, s3err.ErrInternalError, 0},
+		{"refused", nil, "entry name too long", filer_pb.FilerError_ENTRY_NAME_TOO_LONG, false, false, nil, s3err.ErrKeyTooLongError, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			volume := startFakeVolumeServer(t)
@@ -368,6 +369,7 @@ func TestRenameKeyHoldingNestedKeysFailedCreate(t *testing.T) {
 				supersede: tc.supersede,
 				createErr: tc.createErr,
 				respError: tc.respError,
+				respCode:  tc.respCode,
 			}
 			next := first
 			if tc.ownStores {
