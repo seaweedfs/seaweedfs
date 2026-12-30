@@ -150,6 +150,28 @@ func newTestFilerRoleStore(t *testing.T) (*FilerRoleStore, *roleStoreTestFiler) 
 	return store, filer
 }
 
+func TestFilerRoleLookupStaysInTheRoleDirectory(t *testing.T) {
+	ctx := context.Background()
+	store, filer := newTestFilerRoleStore(t)
+	require.NoError(t, store.UpdateRole(ctx, "", "app", createRole("AROA1")))
+	names := []string{"../../../buckets/b/x", "app/../../../../buckets/b/x", "x/../app", "/app", "team/app"}
+	for _, name := range names {
+		filer.entries[name+".json"] = &filer_pb.Entry{Name: "x.json", Content: []byte(`{"roleName":"x"}`)}
+	}
+
+	for _, name := range names {
+		_, err := store.GetRole(ctx, "", name)
+		assert.ErrorIs(t, err, ErrRoleNotFound, name)
+	}
+	_, err := store.GetRole(ctx, "", "app")
+	require.NoError(t, err)
+
+	overlay := &staticRoleOverlay{static: map[string]*RoleDefinition{"team/app": {RoleName: "team/app"}}, inner: store}
+	role, err := overlay.GetRole(ctx, "", "team/app")
+	require.NoError(t, err, "a config-file role may have a path in its name")
+	assert.Equal(t, "team/app", role.RoleName)
+}
+
 func attachPolicy(policyName string) RoleUpdate {
 	return func(current *RoleDefinition) (*RoleDefinition, error) {
 		if current == nil {

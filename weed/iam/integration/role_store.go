@@ -429,6 +429,10 @@ func (f *FilerRoleStore) GetRole(ctx context.Context, filerAddress string, roleN
 	if roleName == "" {
 		return nil, fmt.Errorf("role name cannot be empty")
 	}
+	// The filer resolves "..", so a path could name an entry outside basePath.
+	if strings.Contains(roleName, "/") {
+		return nil, fmt.Errorf("%w: %s", ErrRoleNotFound, roleName)
+	}
 
 	var roleData []byte
 	err := f.withFilerClient(filerAddress, func(client filer_pb.SeaweedFilerClient) error {
