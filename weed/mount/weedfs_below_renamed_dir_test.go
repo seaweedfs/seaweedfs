@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -108,7 +109,7 @@ func TestDirectoryAtTheOldNameSinceStaysThere(t *testing.T) {
 	peerRenamesDir(wfs, oldDirName, newDirName)
 	wfs.inodeToPath.Lookup(oldDirName, 1, true, false, dirNumber+2, true)
 	found := wfs.inodeToPath.Lookup(oldDirName+"/found", 1, true, false, dirNumber+3, true)
-	listed := wfs.inodeToPath.LookupListed(oldDirName+"/listed", 1, true, false, dirNumber+4, 0)
+	listed := wfs.inodeToPath.LookupListed(oldDirName+"/listed", 1, true, false, dirNumber+4, 0, wfs.inodeToPath.DirMoves())
 	wfs.inodeToPath.MovePath("/run/other", oldDirName+"/moved", 0)
 	for inode, want := range map[uint64]util.FullPath{found: oldDirName + "/found", listed: oldDirName + "/listed", moved: oldDirName + "/moved"} {
 		if path, _ := wfs.inodeToPath.GetPath(inode); path != want {
@@ -181,6 +182,7 @@ func storedDirs(paths ...util.FullPath) map[util.FullPath]*filer_pb.Entry {
 type tellingFiler struct{ *renameRaceFiler }
 
 func (s tellingFiler) CreateEntry(ctx context.Context, r *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	r.Entry.CommitTsNs = time.Now().UnixNano()
 	resp, err := s.renameRaceFiler.CreateEntry(ctx, r)
 	if err == nil && resp.Error == "" {
 		resp.MetadataEvent = &filer_pb.SubscribeMetadataResponse{
@@ -240,6 +242,107 @@ func TestDirectoryMadeAgainUnderTheOldNameStaysThere(t *testing.T) {
 			}
 		})
 	}
+}
+
+// overtakenFiler has the event of a rename come in while its answer to a request in
+// the renamed directory, from before the rename, is on the way.
+type overtakenFiler struct {
+	tellingFiler
+	rename func()
+}
+
+func (s overtakenFiler) LookupDirectoryEntry(ctx context.Context, r *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	resp, err := s.tellingFiler.LookupDirectoryEntry(ctx, r)
+	if r.Name == "sub" {
+		s.rename()
+	}
+	return resp, err
+}
+
+func (s overtakenFiler) CreateEntry(ctx context.Context, r *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	resp, err := s.tellingFiler.CreateEntry(ctx, r)
+	s.rename()
+	return resp, err
+}
+
+// What a request found, or made, before the rename went along, also when the event
+// of the rename comes in before the request has entered it.
+func TestDirectoryFoundWhileTheOneAboveIsRenamedGoesAlong(t *testing.T) {
+	const sub = oldDirName + "/sub"
+	list := func(wfs *WFS, dir fuse.InHeader) fuse.Status {
+		wfs.dhMap = NewDirectoryHandleToInode()
+		dhid, _ := wfs.AcquireDirectoryHandle()
+		return wfs.doReadDirectory(context.Background(), &fuse.ReadIn{InHeader: dir, Fh: uint64(dhid), Size: 1 << 20}, &benchSink{plus: true, takesRef: true, sinkLimit: 16}, true)
+	}
+	lookup := func(wfs *WFS, dir fuse.InHeader) fuse.Status {
+		return wfs.Lookup(nil, &dir, "sub", &fuse.EntryOut{})
+	}
+	for name, tc := range map[string]struct {
+		request func(wfs *WFS, dir fuse.InHeader) fuse.Status
+		known   bool
+	}{
+		"looked up again": {lookup, true},
+		"looked up":       {lookup, false},
+		"listed":          {list, false},
+		"made here": {func(wfs *WFS, dir fuse.InHeader) fuse.Status {
+			return wfs.Mkdir(nil, &fuse.MkdirIn{InHeader: dir, Mode: 0o755}, "sub", &fuse.EntryOut{})
+		}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			wfs, _ := newCreateTestWFS(t)
+			fake := &renameRaceFiler{entries: storedDirs("/run", oldDirName, sub)}
+			rename := sync.OnceFunc(func() { peerRenamesDir(wfs, oldDirName, newDirName) })
+			switch name {
+			case "listed":
+				fake.listing = rename
+			case "made here":
+				delete(fake.entries, sub)
+			}
+			startFakeFiler(t, wfs, overtakenFiler{tellingFiler{fake}, rename})
+			wfs.inodeToPath.Lookup("/run", 1, true, false, 7, true)
+			dir := callerHeader(wfs.inodeToPath.Lookup(oldDirName, 1, true, false, dirNumber, true), 0, 0)
+			if tc.known {
+				wfs.inodeToPath.Lookup(sub, 1, true, false, dirNumber+1, true)
+			}
+			if code := tc.request(wfs, dir); code != fuse.OK {
+				t.Fatalf("the request failed with %v", code)
+			}
+			inode, found := wfs.inodeToPath.GetInode(sub)
+			if !found {
+				t.Fatalf("it is not entered at %s", sub)
+			}
+			if path, _ := wfs.inodeToPath.GetPath(inode); path != newDirName+"/sub" {
+				t.Errorf("it is at %q before its event", path)
+			}
+		})
+	}
+}
+
+// A rename from before a directory was at its name does not move it: such as
+// one entered by its handle.
+func TestEarlierRenameOfTheNameAboveMovesNothing(t *testing.T) {
+	const sub = oldDirName + "/sub"
+	table := func(t *testing.T) *WFS {
+		wfs := newInvalidateTestWFS(t)
+		wfs.inodeToPath.Lookup("/run", 1, true, false, 7, true)
+		wfs.inodeToPath.Lookup(oldDirName, 1, true, false, dirNumber, true)
+		return wfs
+	}
+	check := func(t *testing.T, wfs *WFS, inode uint64) {
+		t.Helper()
+		if path, _ := wfs.inodeToPath.GetPath(inode); path != sub {
+			t.Errorf("it is at %q, want %s", path, sub)
+		}
+	}
+	t.Run("entered by its handle", func(t *testing.T) {
+		wfs := table(t)
+		peerRenamesDir(wfs, oldDirName, newDirName)
+		wfs.inodeToPath.Lookup(oldDirName, 1, true, false, dirNumber+1, true)
+		if !wfs.inodeToPath.LookupHandle(sub, dirNumber+2, true, 0, wfs.inodeToPath.DirMoves()) {
+			t.Fatal("the handle is refused")
+		}
+		check(t, wfs, dirNumber+2)
+	})
 }
 
 // Nothing tells what went along from what was made since when the filer does not

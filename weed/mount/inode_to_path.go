@@ -327,12 +327,20 @@ func (i *InodeToPath) EnsurePath(path util.FullPath, isDirectory bool) bool {
 }
 
 func (i *InodeToPath) Lookup(path util.FullPath, unixTime int64, isDirectory bool, isHardlink bool, possibleInode uint64, isLookup bool) uint64 {
-	return i.LookupStored(path, unixTime, isDirectory, isHardlink, possibleInode, isLookup, 0)
+	return i.LookupStored(path, unixTime, isDirectory, isHardlink, possibleInode, isLookup, 0, i.DirMoves())
 }
 
-// LookupStored is Lookup by an entry with the commit stamp commitTsNs, which counts
-// for a directory; see followMoves.
-func (i *InodeToPath) LookupStored(path util.FullPath, unixTime int64, isDirectory bool, isHardlink bool, possibleInode uint64, isLookup bool, commitTsNs int64) uint64 {
+// DirMoves is what a request that finds directories notes before it resolves its
+// path: a rename that comes in after that can be of what it finds.
+func (i *InodeToPath) DirMoves() uint64 {
+	i.RLock()
+	defer i.RUnlock()
+	return i.dirMoved
+}
+
+// LookupStored is Lookup by an entry with the commit stamp commitTsNs, read since
+// DirMoves was moves, which counts for a directory; see followMoves.
+func (i *InodeToPath) LookupStored(path util.FullPath, unixTime int64, isDirectory bool, isHardlink bool, possibleInode uint64, isLookup bool, commitTsNs int64, moves uint64) uint64 {
 	i.Lock()
 	defer i.Unlock()
 	if inode, found := i.path2inode[path]; found && isLookup && !isHardlink && possibleInode != inode {
@@ -340,9 +348,9 @@ func (i *InodeToPath) LookupStored(path util.FullPath, unixTime int64, isDirecto
 		// not: another file has the name now.
 		i.removeAlias(inode, path)
 	}
-	inode := i.lookup(path, unixTime, isDirectory, isHardlink, possibleInode, isLookup)
+	inode := i.lookup(path, unixTime, isDirectory, isHardlink, possibleInode, isLookup, moves)
 	if d := i.dirStates[inode]; d != nil && isLookup {
-		i.foundDirectory(d, possibleInode, commitTsNs)
+		i.foundDirectory(d, possibleInode, commitTsNs, moves)
 	}
 	return inode
 }
@@ -350,10 +358,10 @@ func (i *InodeToPath) LookupStored(path util.FullPath, unixTime int64, isDirecto
 // LookupListed takes the lookup reference of a listed entry. A listing hands
 // out entries it read earlier, maybe from before the name was linked here, so
 // the name stays with the inode that has it.
-func (i *InodeToPath) LookupListed(path util.FullPath, unixTime int64, isDirectory bool, isHardlink bool, possibleInode uint64, commitTsNs int64) uint64 {
+func (i *InodeToPath) LookupListed(path util.FullPath, unixTime int64, isDirectory bool, isHardlink bool, possibleInode uint64, commitTsNs int64, moves uint64) uint64 {
 	i.Lock()
 	defer i.Unlock()
-	inode := i.lookup(path, unixTime, isDirectory, isHardlink, possibleInode, true)
+	inode := i.lookup(path, unixTime, isDirectory, isHardlink, possibleInode, true, moves)
 	if d := i.dirStates[inode]; d != nil {
 		d.storedNs = max(d.storedNs, commitTsNs)
 	}
@@ -377,26 +385,29 @@ func (i *InodeToPath) ListedAnother(path util.FullPath, fileInode uint64) (seenN
 // FoundDirectory notes that the directory at path is the one stored with the
 // number fileInode and the commit stamp commitTsNs, as a lookup does. It reports
 // false if a lookup has found one since seenNs.
-func (i *InodeToPath) FoundDirectory(path util.FullPath, seenNs int64, fileInode uint64, commitTsNs int64) bool {
+func (i *InodeToPath) FoundDirectory(path util.FullPath, seenNs int64, fileInode uint64, commitTsNs int64, moves uint64) bool {
 	i.Lock()
 	defer i.Unlock()
 	d := i.dirStateOf(path)
 	if d == nil || d.fileInodeNs != seenNs {
 		return false
 	}
-	i.foundDirectory(d, fileInode, commitTsNs)
+	i.foundDirectory(d, fileInode, commitTsNs, moves)
 	return true
 }
 
 // foundDirectory requires the table lock.
-func (i *InodeToPath) foundDirectory(d *dirState, fileInode uint64, commitTsNs int64) {
+func (i *InodeToPath) foundDirectory(d *dirState, fileInode uint64, commitTsNs int64, moves uint64) {
 	i.partFrom(d, fileInode)
 	d.fileInode, d.fileInodeNs = fileInode, time.Now().UnixNano()
-	d.moves, d.storedNs = i.dirMoved, max(d.storedNs, commitTsNs)
+	d.storedNs = max(d.storedNs, commitTsNs)
+	if d.moves < moves {
+		d.moves = moves
+	}
 }
 
 // lookup requires the table lock.
-func (i *InodeToPath) lookup(path util.FullPath, unixTime int64, isDirectory bool, isHardlink bool, possibleInode uint64, isLookup bool) uint64 {
+func (i *InodeToPath) lookup(path util.FullPath, unixTime int64, isDirectory bool, isHardlink bool, possibleInode uint64, isLookup bool, moves uint64) uint64 {
 	inode, found := i.path2inode[path]
 	if isLookup {
 		defer func() { delete(i.lostNames, inode) }()
@@ -433,7 +444,7 @@ func (i *InodeToPath) lookup(path util.FullPath, unixTime int64, isDirectory boo
 			nlookup: nlookup,
 		}
 		if isDirectory {
-			i.setDirState(inode, &dirState{path: path, fileInode: possibleInode, fileInodeNs: time.Now().UnixNano(), moves: i.dirMoved})
+			i.setDirState(inode, &dirState{path: path, fileInode: possibleInode, fileInodeNs: time.Now().UnixNano(), moves: moves})
 		}
 		if i.forgotten != nil {
 			i.forgotten.Remove(inode)
@@ -446,8 +457,9 @@ func (i *InodeToPath) lookup(path util.FullPath, unixTime int64, isDirectory boo
 // LookupHandle takes a lookup reference on inode, the node id of a file handle
 // being decoded, entering it at path when it was forgotten. It reports false,
 // changing nothing, when the inode is forgotten and path is no longer its
-// retained path or now names another inode.
-func (i *InodeToPath) LookupHandle(path util.FullPath, inode uint64, isDirectory bool) bool {
+// retained path or now names another inode. commitTsNs and moves are as for
+// LookupStored.
+func (i *InodeToPath) LookupHandle(path util.FullPath, inode uint64, isDirectory bool, commitTsNs int64, moves uint64) bool {
 	i.Lock()
 	defer i.Unlock()
 	if ie, known := i.inode2path[inode]; known {
@@ -465,7 +477,7 @@ func (i *InodeToPath) LookupHandle(path util.FullPath, inode uint64, isDirectory
 	i.path2inode[path] = inode
 	i.inode2path[inode] = &InodeEntry{path: path, nlookup: 1}
 	if isDirectory {
-		i.setDirState(inode, &dirState{path: path})
+		i.setDirState(inode, &dirState{path: path, moves: moves, storedNs: commitTsNs})
 	}
 	if i.forgotten != nil {
 		i.forgotten.Remove(inode)

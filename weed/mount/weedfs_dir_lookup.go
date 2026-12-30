@@ -34,6 +34,7 @@ func (wfs *WFS) Lookup(cancel <-chan struct{}, header *fuse.InHeader, name strin
 	if name == "." || name == ".." {
 		defer func() { code = handleStatus(code) }()
 	}
+	moves := wfs.inodeToPath.DirMoves()
 	var fullFilePath, dirPath util.FullPath
 	var possibleInode uint64
 	if name == "." || name == ".." {
@@ -87,11 +88,11 @@ func (wfs *WFS) Lookup(cancel <-chan struct{}, header *fuse.InHeader, name strin
 			return fuse.Status(syscall.ESTALE)
 		}
 		wfs.inodeToPath.RememberForgotten(inode, fullFilePath, stale)
-		if !wfs.inodeToPath.LookupHandle(fullFilePath, inode, localEntry.IsDirectory()) {
+		if !wfs.inodeToPath.LookupHandle(fullFilePath, inode, localEntry.IsDirectory(), localEntry.CommitTsNs, moves) {
 			return fuse.Status(syscall.ESTALE)
 		}
 	} else {
-		inode = wfs.inodeToPath.LookupStored(fullFilePath, localEntry.Crtime.Unix(), localEntry.IsDirectory(), len(localEntry.HardLinkId) > 0, wfs.hardLinkInode(localEntry.Inode, localEntry.HardLinkId), true, localEntry.CommitTsNs)
+		inode = wfs.inodeToPath.LookupStored(fullFilePath, localEntry.Crtime.Unix(), localEntry.IsDirectory(), len(localEntry.HardLinkId) > 0, wfs.hardLinkInode(localEntry.Inode, localEntry.HardLinkId), true, localEntry.CommitTsNs, moves)
 		wfs.indexInode(ctx, fullFilePath, localEntry)
 	}
 

@@ -297,7 +297,7 @@ func TestListingLeavesTheDirectoryALookupFound(t *testing.T) {
 		t.Fatal("the listed directory is not another one")
 	}
 	wfs.inodeToPath.Lookup(newDirName, 1, true, false, dirNumber+2, true)
-	if wfs.inodeToPath.FoundDirectory(newDirName, seenNs, dirNumber+1, 0) {
+	if wfs.inodeToPath.FoundDirectory(newDirName, seenNs, dirNumber+1, 0, 0) {
 		t.Error("the listing replaced what the lookup found")
 	}
 	if d := wfs.inodeToPath.dirStateOf(newDirName); d.fileInode != dirNumber+2 {
@@ -317,7 +317,7 @@ func TestListingFindsTheDirectoryAfterTheEventOfTheRemoval(t *testing.T) {
 		t.Fatal("the listed directory is not another one")
 	}
 	wfs.inodeToPath.ForgetFileInode(newDirName, dirNumber)
-	if !wfs.inodeToPath.FoundDirectory(newDirName, seenNs, dirNumber+1, 0) {
+	if !wfs.inodeToPath.FoundDirectory(newDirName, seenNs, dirNumber+1, 0, 0) {
 		t.Error("the listing did not note the directory it found")
 	}
 	if path, code := wfs.inodeToPath.GetPath(before); code == fuse.OK {
