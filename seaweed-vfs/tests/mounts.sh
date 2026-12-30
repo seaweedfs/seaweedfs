@@ -11,7 +11,7 @@ set -uo pipefail
 TESTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WEED_BIN="${WEED_BIN:-weed}"
 SW_FUSE_BIN="${SW_FUSE_BIN:-$TESTS/../target/release/sw-fuse}"
-FILER_PORT="${FILER_PORT:-28886}" # gRPC is +10000
+FILER_PORT="${FILER_PORT:-18886}" # gRPC is +10000, below the ports of outgoing connections
 WORK="$(mktemp -d)"
 pids=()
 
