@@ -782,3 +782,45 @@ func TestOnlyARemovedDirectoryIsRemembered(t *testing.T) {
 		}
 	}
 }
+
+// The kernel can hold the directory by two inodes: a lookup found the new name
+// before the event of a rename. The one a program has it open by, from before the
+// rename, goes on with the removed directory when a later one takes the name.
+func TestRemovedDirectoryIsRememberedForItsEarlierInode(t *testing.T) {
+	r := newRemovedDirTest(t, false)
+	moved := removedDirEntryOf(5)
+	moved.Name = "moved"
+	put := func(name string, entry *filer_pb.Entry) {
+		r.srv.mu.Lock()
+		defer r.srv.mu.Unlock()
+		if entry == nil {
+			delete(r.srv.records, name)
+		} else {
+			r.srv.records[name] = entry
+		}
+	}
+	r.open()
+	put("sub", nil)
+	put("moved", moved)
+	now := r.lookup("moved")
+	r.tell(&filer_pb.EventNotification{OldEntry: removedDirEntryOf(5), NewEntry: moved, NewParentPath: "/"})
+	if path, _ := r.wfs.inodeToPath.GetPath(r.sub); path != "/moved" || now == r.sub {
+		t.Fatalf("inode %d goes by %q, and inode %d has the name: the case is gone", r.sub, path, now)
+	}
+
+	put("moved", nil)
+	r.tell(&filer_pb.EventNotification{OldEntry: moved, DeleteChunks: true})
+	later := removedDirEntryOf(9)
+	later.Name, later.Attributes.Inode = "moved", 77
+	put("moved", later)
+	r.lookup("moved")
+	if attr, code := r.stat(); code != fuse.OK || attr.Nlink != 0 || attr.Mtime != 5 {
+		t.Errorf("stat: %v, %d links, mtime %d", code, attr.Nlink, attr.Mtime)
+	}
+	if code := r.wfs.Mkdir(nil, &fuse.MkdirIn{InHeader: fuse.InHeader{NodeId: r.sub}, Mode: 0o755}, "d", &fuse.EntryOut{}); code != fuse.ENOENT {
+		t.Errorf("mkdir in it: %v", code)
+	}
+	if entry := r.wfs.removedDirEntry(now); entry != nil {
+		t.Errorf("remembered for the later directory: %v", entry)
+	}
+}
