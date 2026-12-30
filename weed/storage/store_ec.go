@@ -9,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1493,14 +1494,37 @@ func (s *Store) readRemoteEcShardInterval(sourceDataNodes []pb.ServerAddress, ne
 
 	for _, sourceDataNode := range sourceDataNodes {
 		glog.V(3).Infof("read remote ec shard %d.%d from %s", vid, shardId, sourceDataNode)
-		n, is_deleted, err = s.doReadRemoteEcShardInterval(context.Background(), sourceDataNode, needleId, vid, shardId, buf, offset, expectedEncodeTsNs)
-		if err == nil {
-			return
+		var readErr error
+		n, is_deleted, readErr = s.doReadRemoteEcShardInterval(context.Background(), sourceDataNode, needleId, vid, shardId, buf, offset, expectedEncodeTsNs)
+		if readErr == nil {
+			return n, is_deleted, nil
 		}
-		glog.V(1).Infof("read remote ec shard %d.%d from %s: %v", vid, shardId, sourceDataNode, err)
+		glog.V(1).Infof("read remote ec shard %d.%d from %s: %v", vid, shardId, sourceDataNode, readErr)
+		err = keepRefusal(err, readErr)
 	}
 
 	return
+}
+
+// peerRefusal is ErrDiskHangs from a peer, which arrives as text.
+type peerRefusal struct{ error }
+
+func (peerRefusal) Is(target error) bool { return target == backend.ErrDiskHangs }
+
+func peerError(err error) error {
+	if strings.Contains(err.Error(), backend.ErrDiskHangs.Error()) {
+		return peerRefusal{err}
+	}
+	return err
+}
+
+// keepRefusal picks the error of several attempts: a refusal, if there is one,
+// as the others do not tell what the disk that hangs has.
+func keepRefusal(kept, err error) error {
+	if errors.Is(kept, backend.ErrDiskHangs) {
+		return kept
+	}
+	return err
 }
 
 func (s *Store) doReadRemoteEcShardInterval(ctx context.Context, sourceDataNode pb.ServerAddress, needleId types.NeedleId, vid needle.VolumeId, shardId erasure_coding.ShardId, buf []byte, offset int64, expectedEncodeTsNs int64) (n int, is_deleted bool, err error) {
@@ -1548,7 +1572,7 @@ func (s *Store) doReadRemoteEcShardInterval(ctx context.Context, sourceDataNode 
 		return nil
 	})
 	if err != nil {
-		return 0, is_deleted, fmt.Errorf("read ec shard %d.%d from %s: %v", vid, shardId, sourceDataNode, err)
+		return 0, is_deleted, fmt.Errorf("read ec shard %d.%d from %s: %w", vid, shardId, sourceDataNode, peerError(err))
 	}
 
 	// A non-deleted interval must arrive whole: the server stamps EncodeTsNs only
@@ -1633,7 +1657,11 @@ func (s *Store) gatherEcShardIntervals(needleId types.NeedleId, ecVolume *erasur
 				nRead, isDeleted, readErr := s.readRemoteEcShardInterval(locations, needleId, ecVolume.VolumeId, shardId, data, offset, ecVolume.EncodeTsNs)
 				if readErr != nil {
 					glog.V(3).Infof("recover: readRemoteEcShardInterval %d.%d %d bytes from %+v: %v", ecVolume.VolumeId, shardId, nRead, locations, readErr)
-					forgetShardId(ecVolume, shardId)
+					if errors.Is(readErr, backend.ErrDiskHangs) {
+						markShardLocationsStale(ecVolume) // the shard is still there
+					} else {
+						forgetShardId(ecVolume, shardId)
+					}
 				}
 				if isDeleted {
 					isDeletedFlag.Store(true)
