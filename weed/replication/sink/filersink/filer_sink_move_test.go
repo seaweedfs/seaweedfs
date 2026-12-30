@@ -663,3 +663,34 @@ func TestMoveEntryLinksUnfinishedCopy(t *testing.T) {
 		})
 	}
 }
+
+// A manifest that came back starts a wait of its own when it is missing again.
+func TestMoveEntryWaitsAgainForManifestMissingLater(t *testing.T) {
+	for name, proxied := range map[string]bool{"direct": false, "proxied": true} {
+		t.Run(name, func(t *testing.T) {
+			target, fs := newMoveCluster(t, liveAt(renamed))
+			if proxied {
+				fs.address, fs.writeChunkByFiler = target.volume, true
+			}
+			for outage := 1; outage <= 2; outage++ {
+				target.put("/dst", foldedBy(t, target, copyOf(unfinished)))
+				asked := 0
+				target.misses = func(id string) bool {
+					if id == "8,01637037d6" {
+						asked++
+					}
+					return id == "8,01637037d6" && asked == 1
+				}
+				require.NoError(t, fs.MoveEntry("/dst/.m.tmp", "/dst/m", dated, renamed, nil))
+				require.Len(t, target.sourcesAt("/dst/m"), 3, "outage %d left the file unfinished", outage)
+				// the next outage is an hour later
+				for _, since := range []*sync.Map{&fs.missingVolumes, &fs.missingNeedles, &fs.confirmedMissingNeedles} {
+					since.Range(func(id, at any) bool {
+						since.Store(id, at.(time.Time).Add(-time.Hour))
+						return true
+					})
+				}
+			}
+		})
+	}
+}

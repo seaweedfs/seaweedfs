@@ -1326,6 +1326,7 @@ func (fs *FilerSink) resolveOwnManifest(ctx context.Context, manifest *filer_pb.
 	}
 	fs.missingVolumes.Delete(gate.volumeId)
 	fs.missingNeedles.Delete(gate.fileId)
+	fs.confirmedMissingNeedles.Delete(gate.fileId)
 	return chunks, err
 }
 
