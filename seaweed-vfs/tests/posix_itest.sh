@@ -182,7 +182,7 @@ got=$(python3 - "$TD/limited" <<'PY' 2>&1
 import errno, os, resource, signal, sys
 signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
 fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT)
-resource.setrlimit(resource.RLIMIT_FSIZE, (1000, resource.RLIM_INFINITY))
+resource.setrlimit(resource.RLIMIT_FSIZE, (1000, resource.getrlimit(resource.RLIMIT_FSIZE)[1]))
 print(os.write(fd, b"x" * 1500), end=" ")
 try:
     print(os.write(fd, b"x"))
