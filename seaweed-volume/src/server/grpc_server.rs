@@ -1347,19 +1347,22 @@ impl VolumeGrpcService {
                     }
                 } else {
                     use crate::server::store_ec::EcMiss;
-                    let read = crate::server::store_ec::read_ec_shard_needle_or_miss(
+                    let mut read = crate::server::store_ec::read_ec_shard_needle_or_miss(
                         &self.state,
                         file_id.volume_id,
                         n.id,
                     )
                     .await;
-                    if matches!(read, Ok(Err(EcMiss::Deleted))) {
-                        crate::server::store_ec::forward_ec_delete_of_deleted_needle(
-                            &self.state,
-                            file_id.volume_id,
-                            n.id,
-                        )
-                        .await;
+                    if matches!(read, Ok(Err(EcMiss::Deleted)))
+                        && let Err(e) =
+                            crate::server::store_ec::forward_ec_delete_of_deleted_needle(
+                                &self.state,
+                                file_id.volume_id,
+                                n.id,
+                            )
+                            .await
+                    {
+                        read = Err(e);
                     }
                     let error = match read {
                         Ok(Ok(ec_needle)) => {
@@ -18875,6 +18878,48 @@ mod tests {
 
         let _both_hang = DiskQueue::of(&dirs[1]).hang_for_test();
         assert!(is_refused(&read(2).await.unwrap_err()));
+    }
+
+    /// A delete that failed part way is in the index of the second disk only. While
+    /// the first one hangs, a repeat must not pass for done.
+    #[tokio::test(start_paused = true)]
+    async fn test_ec_delete_is_not_over_while_the_first_index_hangs() {
+        use crate::storage::disk_queue::DiskQueue;
+        let (service, _tmp, dirs) = make_service_with_an_ec_index_on_two_disks();
+        let state = &service.state;
+        let deleted: Vec<_> = {
+            let store = state.store.read().unwrap();
+            let volumes = store.find_all_ec_volumes(VolumeId(1)).into_iter();
+            volumes.map(|v| v.deleted_needles_for_test()).collect()
+        };
+        deleted[1].write().unwrap().insert(NeedleId(2));
+        let batch_delete = async || {
+            let request = volume_server_pb::BatchDeleteRequest {
+                file_ids: vec!["1,0200000002".to_string()],
+                skip_cookie_check: true,
+                ..Default::default()
+            };
+            let deleted = service.batch_delete(Request::new(request)).await;
+            deleted.unwrap().into_inner().results.remove(0)
+        };
+
+        let hangs = DiskQueue::of(&dirs[0]).hang_for_test();
+        let result = batch_delete().await;
+        assert!(result.error.contains("try again"), "{result:?}");
+        let request = axum::http::Request::delete("/1,0200000002")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let state = axum::extract::State(state.clone());
+        let response = crate::server::handlers::delete_handler(state, request).await;
+        assert_eq!(response.status(), 500);
+        assert!(!deleted[0].read().unwrap().contains(&NeedleId(2)));
+
+        drop(hangs);
+        let result = batch_delete().await;
+        assert_eq!((result.status, result.error.as_str()), (202, ""));
+        assert!(deleted[0].read().unwrap().contains(&NeedleId(2)));
+        let result = batch_delete().await;
+        assert_eq!((result.status, result.error.as_str()), (304, ""));
     }
 
     /// The reads of a shard whose disk hangs have looked the needle up in an index on

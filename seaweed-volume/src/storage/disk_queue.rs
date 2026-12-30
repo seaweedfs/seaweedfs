@@ -23,11 +23,22 @@ const DISK_HANG_TIME: Duration = Duration::from_secs(10);
 /// Refuses a request, so that the client asks another replica, or the server other
 /// EC shards, at once. The filer repeats a delete that is told to try again.
 #[derive(Debug, thiserror::Error)]
-#[error("the disk does not answer, try again later")]
-struct DiskHangs;
+#[error("{0}")]
+struct DiskHangs(String);
+
+/// Go's `ErrDiskHangs`, which its volume servers answer as well.
+const DISK_HANGS: &str = "the disk does not answer, try again later";
 
 pub(crate) fn is_refused(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|e| e.is::<DiskHangs>())
+}
+
+/// The error of a request to another server, refused when a disk there hangs.
+pub(crate) fn peer_error(message: String) -> io::Error {
+    if message.contains(DISK_HANGS) {
+        return io::Error::new(io::ErrorKind::TimedOut, DiskHangs(message));
+    }
+    io::Error::other(message)
 }
 
 /// How many threads the blocking pool needs so that full queues of `disks` leave
@@ -123,7 +134,7 @@ impl DiskQueue {
                         DISK_HANG_TIME
                     );
                 }
-                return Err(io::Error::new(io::ErrorKind::TimedOut, DiskHangs));
+                return Err(peer_error(DISK_HANGS.to_string()));
             }
             if let Ok(permit) = tokio::time::timeout(left, permit.as_mut()).await {
                 return permit

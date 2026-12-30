@@ -489,15 +489,27 @@ struct EcDeleteTarget<'a> {
 }
 
 /// Hands `then` the volume and the first interval of a live needle, under the
-/// store lock. `NotFound` when either is gone.
+/// store lock. `NotFound` when either is gone. Asks only the first index here, as
+/// Go does: a delete that failed part way can be in the others, and then it is not
+/// over.
 async fn locate_for_delete<T: Send + 'static>(
     state: &Arc<VolumeServerState>,
     vid: VolumeId,
     needle_id: NeedleId,
-    then: impl FnOnce(&EcVolume, &ec_locate::Interval) -> T + Clone + Send + 'static,
+    then: impl FnOnce(&EcVolume, &ec_locate::Interval) -> T + Send + 'static,
 ) -> io::Result<T> {
     let not_found = |what: String| io::Error::new(io::ErrorKind::NotFound, what);
-    read_from_ec_index(state, vid, needle_id, move |state, lookup| {
+    let index = {
+        let store = state.store.read().unwrap();
+        store.find_ec_volume(vid).map(|ecv| ecv.index())
+    };
+    let lookup = index.map(|index| EcLookup {
+        deleted: index.has_deleted(needle_id),
+        index,
+    });
+    let waits_for = lookup.as_ref().filter(|lookup| !lookup.deleted);
+    let disk = waits_for.map(|lookup| lookup.index.disk());
+    read_blocking(disk, state, move |state| {
         with_ec_index_entry(state, vid, needle_id, lookup, |ecv, entry| {
             let (_, _, intervals) = ecv.locate_entry(entry).ok_or_else(|| {
                 not_found(format!("needle {} not in ec volume {}", needle_id, vid.0))
@@ -613,19 +625,25 @@ pub async fn delete_ec_shard_needle_distributed(
 /// its other disks live, so the delete goes to the primary shard holders whose
 /// read answers deleted, which skip the disks already recording it. Normal
 /// routing could stop at another copy instead; it is used only when no holder
-/// answers deleted. `forwardEcDeleteOfDeletedNeedle` in Go.
+/// answers deleted. `forwardEcDeleteOfDeletedNeedle` in Go. An error means that a
+/// disk that hangs refused it: the needle is not known to be deleted there.
 pub async fn forward_ec_delete_of_deleted_needle(
     state: &Arc<VolumeServerState>,
     vid: VolumeId,
     needle_id: NeedleId,
-) {
-    if let Err(e) = forward_ec_delete_to_holders_reading_deleted(state, vid, needle_id).await {
-        tracing::debug!(
-            "re-forward delete of deleted ec needle {}.{}: {}",
-            vid.0,
-            needle_id,
-            e
-        );
+) -> io::Result<()> {
+    match forward_ec_delete_to_holders_reading_deleted(state, vid, needle_id).await {
+        Err(e) if disk_queue::is_refused(&e) => Err(e),
+        Err(e) => {
+            tracing::debug!(
+                "re-forward delete of deleted ec needle {}.{}: {}",
+                vid.0,
+                needle_id,
+                e
+            );
+            Ok(())
+        }
+        Ok(()) => Ok(()),
     }
 }
 
@@ -764,7 +782,7 @@ async fn delete_on_remote_ec_shard(
             version: target.version.0 as u32,
         }))
         .await
-        .map_err(|e| io::Error::other(format!("volume_ec_blob_delete on {}: {}", addr, e)))?;
+        .map_err(|e| disk_queue::peer_error(format!("volume_ec_blob_delete on {}: {}", addr, e)))?;
     Ok(())
 }
 

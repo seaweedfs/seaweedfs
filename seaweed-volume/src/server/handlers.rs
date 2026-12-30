@@ -5570,11 +5570,18 @@ async fn delete_needle_and_replicas(
                     // between the `has_ec` check and the snapshot — the
                     // distributed reader reports both as `Ok(None)`, and both
                     // mean the same thing to a deleter.
-                    let result = DeleteResult { size: 0 };
-                    crate::server::store_ec::forward_ec_delete_of_deleted_needle(
+                    if let Err(e) = crate::server::store_ec::forward_ec_delete_of_deleted_needle(
                         &state, vid, needle_id,
                     )
-                    .await;
+                    .await
+                    {
+                        return write_failure(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("Deletion Failed: {}", e),
+                            Some(&del_query),
+                        );
+                    }
+                    let result = DeleteResult { size: 0 };
                     return json_response_with_params(
                         StatusCode::NOT_FOUND,
                         &result,
