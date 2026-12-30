@@ -306,6 +306,21 @@ open(sys.argv[1], "wb").write(data.replace(b"orig", b"copy"))' "$W/${t}meta"
     does ok close "$M2/buckets/${t}copy/f"
     check "each has what was written to it" \
         "$(cat "$b/f") $(cat "$M2/buckets/${t}copy/f")" "fffff ffff"
+    # A release that finds its file replaced tells the others that have it open,
+    # also if there are unsaved changes in the copy.
+    does ok open "buckets/${t}orig/f"
+    does ok map "buckets/${t}orig/f"
+    does ok close "buckets/${t}orig/f"
+    does ok open "$b/f"
+    does ok open "$M2/buckets/${t}copy/f"
+    does ok write "$b/f" 5
+    does ok write "$M2/buckets/${t}copy/f" 4
+    elsewhere DELETE "buckets/${t}orig/f"
+    elsewhere PUT "buckets/${t}orig/f"
+    does ok unmap "buckets/${t}orig/f"
+    does EIO fsync "$b/f"
+    file close "$b/f"
+    file close "$M2/buckets/${t}copy/f"
 
     # A file that is open and saved shows what another client then writes. The
     # changes are told in their order.
