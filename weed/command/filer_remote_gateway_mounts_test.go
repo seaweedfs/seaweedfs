@@ -206,6 +206,42 @@ func TestMountOfABucketCreatedAgain(t *testing.T) {
 	require.Same(t, mount, option.mountOf("/buckets/gold"), "the table is from before the second mount")
 }
 
+// The gateway is ahead of the log: the tables from before it deleted and created
+// a bucket again come later, and may have the same mount as the new one.
+func TestMountOfABucketAheadOfItsTables(t *testing.T) {
+	deleteGold := &filer_pb.SubscribeMetadataResponse{Directory: "/buckets", TsNs: 1, EventNotification: &filer_pb.EventNotification{
+		OldEntry: &filer_pb.Entry{Name: "gold", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}},
+	}}
+	createGold := folderEvent("/buckets", "gold")
+	for name, tablesBetween := range map[string]int{"created again before any table": 0, "created again after the first table": 1} {
+		for _, suffix := range []bool{false, true} {
+			t.Run(name+", random suffix "+strconv.FormatBool(suffix), func(t *testing.T) {
+				option, fake, process := newTableGateway(t, map[string]*remote_pb.RemoteStorageLocation{})
+				*option.createBucketRandomSuffix = suffix
+				require.NoError(t, process(createGold))
+				tables := [][]byte{fake.table}
+				require.NoError(t, process(deleteGold))
+				tables = append(tables, fake.table)
+				for _, table := range tables[:tablesBetween] {
+					require.NoError(t, process(tableEvent(table)))
+					require.Nil(t, option.mountOf("/buckets/gold"), "the table is from before the deletion")
+				}
+				require.NoError(t, process(createGold))
+				mount := option.mountOf("/buckets/gold")
+				require.NotNil(t, mount)
+				for _, table := range tables[tablesBetween:] {
+					require.NoError(t, process(tableEvent(table)))
+					require.Same(t, mount, option.mountOf("/buckets/gold"), "the table is from before the second mount")
+				}
+				require.NoError(t, process(tableEvent(fake.table)))
+				require.NotNil(t, option.mountOf("/buckets/gold"))
+				require.NoError(t, process(tableEvent(tables[1])))
+				require.Nil(t, option.mountOf("/buckets/gold"), "unmounted after all")
+			})
+		}
+	}
+}
+
 // A mount that cannot be saved is made anew when the stream starts again. The
 // remote may have refused the name.
 func TestUnsavedMountEndsWithTheStream(t *testing.T) {

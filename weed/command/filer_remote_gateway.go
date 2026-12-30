@@ -27,15 +27,15 @@ type RemoteGatewayOptions struct {
 	include                  *string
 	exclude                  *string
 
-	// mountsLock guards mappings, newMounts, remoteConfs and createBucketAt,
+	// mountsLock guards mappings, ownMounts, remoteConfs and createBucketAt,
 	// which the event jobs share. mountTableLock keeps two of them from
 	// rewriting the mount table in the filer at once, which would lose one of
-	// the changes. newMounts are the mounts made here that no table in the log
-	// has had yet.
+	// the changes. ownMounts are the changes written here that have not come
+	// along the log yet, of each bucket the oldest first and nil for unmounted.
 	mountsLock       sync.RWMutex
 	mountTableLock   sync.Mutex
 	mappings         *remote_pb.RemoteStorageMapping
-	newMounts        map[string]*remote_pb.RemoteStorageLocation
+	ownMounts        map[string][]*remote_pb.RemoteStorageLocation
 	remoteConfs      map[string]*remote_pb.RemoteConf
 	bucketsDir       string
 	clientId         int32

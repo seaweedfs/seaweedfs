@@ -147,17 +147,15 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 
 		bucketPath := util.FullPath(option.bucketsDir).Child(entry.Name)
 
-		option.mountTableLock.Lock()
-		defer option.mountTableLock.Unlock()
-		if err := filer.DeleteMountMapping(option, string(bucketPath)); err != nil {
-			return err
-		}
 		// A bucket that is created again under the name is mounted anew.
 		option.mountsLock.Lock()
-		defer option.mountsLock.Unlock()
 		delete(option.mappings.Mappings, string(bucketPath))
-		delete(option.newMounts, string(bucketPath))
-		return nil
+		option.addOwnMount(string(bucketPath), nil)
+		option.mountsLock.Unlock()
+
+		option.mountTableLock.Lock()
+		defer option.mountTableLock.Unlock()
+		return filer.DeleteMountMapping(option, string(bucketPath))
 	}
 
 	handleEtcRemoteChanges := func(resp *filer_pb.SubscribeMetadataResponse) error {
@@ -174,7 +172,6 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 				if newMappings.PrimaryBucketStorageName == "" {
 					newMappings.PrimaryBucketStorageName = option.mappings.PrimaryBucketStorageName
 				}
-				option.addNewMounts(newMappings)
 				// An unreadable old table is logged, and tells nothing.
 				replaced, _ := filer.UnmarshalRemoteStorageMappings(message.OldEntry.GetContent())
 				for bucket, mount := range later {
@@ -189,6 +186,7 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 						newMappings.Mappings[bucket] = mount
 					}
 				}
+				option.applyOwnMounts(newMappings)
 				option.mappings = newMappings
 			}
 			if strings.HasSuffix(message.NewEntry.Name, filer.REMOTE_STORAGE_CONF_SUFFIX) {
@@ -205,7 +203,7 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 					PrimaryBucketStorageName: option.mappings.PrimaryBucketStorageName,
 					Mappings:                 map[string]*remote_pb.RemoteStorageLocation{},
 				}
-				option.addNewMounts(option.mappings)
+				option.applyOwnMounts(option.mappings)
 				// The replay has come to what the deleted table held.
 				deleted, _ := filer.UnmarshalRemoteStorageMappings(message.OldEntry.GetContent())
 				for bucket, mount := range later {
@@ -798,25 +796,39 @@ func (option *RemoteGatewayOptions) mountNewBucket(name string) (*remote_pb.Remo
 		}
 		// need to add new mapping here before getting updates from metadata tailing
 		option.mappings.Mappings[string(bucketPath)] = remoteLocation
-		if option.newMounts == nil {
-			option.newMounts = make(map[string]*remote_pb.RemoteStorageLocation)
-		}
-		option.newMounts[string(bucketPath)] = remoteLocation
+		option.addOwnMount(string(bucketPath), remoteLocation)
 	}
 
 	return remoteConf, remoteLocation, nil
 }
 
-// addNewMounts adds the mounts made here to a table of the log from before them,
-// as the one that was written for another new bucket. Files written to a bucket
-// without its mount would never go up. A mount that the table has is no longer
-// new: a later table without it has it unmounted. The caller holds mountsLock.
-func (option *RemoteGatewayOptions) addNewMounts(mappings *remote_pb.RemoteStorageMapping) {
-	for bucket, mount := range option.newMounts {
-		if had := mappings.Mappings[bucket]; had.GetName() == mount.Name && had.GetBucket() == mount.Bucket && had.GetPath() == mount.Path {
-			delete(option.newMounts, bucket)
+// addOwnMount notes that the gateway is about to write the mount of a bucket to
+// the table, nil to unmount it. The caller holds mountsLock.
+func (option *RemoteGatewayOptions) addOwnMount(bucketPath string, mount *remote_pb.RemoteStorageLocation) {
+	if option.ownMounts == nil {
+		option.ownMounts = make(map[string][]*remote_pb.RemoteStorageLocation)
+	}
+	option.ownMounts[bucketPath] = append(option.ownMounts[bucketPath], mount)
+}
+
+// applyOwnMounts brings a table of the log up to what the gateway wrote after
+// it. The tables come in the order they were written, so one that has what the
+// oldest write left is from that write or later. Files written to a bucket
+// without its mount would never go up. The caller holds mountsLock.
+func (option *RemoteGatewayOptions) applyOwnMounts(mappings *remote_pb.RemoteStorageMapping) {
+	for bucket, mounts := range option.ownMounts {
+		has, wrote := mappings.Mappings[bucket], mounts[0]
+		if has.GetName() == wrote.GetName() && has.GetBucket() == wrote.GetBucket() && has.GetPath() == wrote.GetPath() {
+			if mounts = mounts[1:]; len(mounts) == 0 {
+				delete(option.ownMounts, bucket)
+				continue
+			}
+			option.ownMounts[bucket] = mounts
+		}
+		if last := mounts[len(mounts)-1]; last != nil {
+			mappings.Mappings[bucket] = last
 		} else {
-			mappings.Mappings[bucket] = mount
+			delete(mappings.Mappings, bucket)
 		}
 	}
 }
@@ -930,6 +942,6 @@ func (option *RemoteGatewayOptions) collectRemoteStorageConf() (err error) {
 	// table could not be made, and is made again under another name.
 	option.mountsLock.Lock()
 	defer option.mountsLock.Unlock()
-	option.mappings, option.remoteConfs, option.newMounts = mappings, remoteConfs, nil
+	option.mappings, option.remoteConfs, option.ownMounts = mappings, remoteConfs, nil
 	return nil
 }
