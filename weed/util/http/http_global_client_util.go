@@ -164,7 +164,7 @@ func getAuthenticated(ctx context.Context, url, jwt string, progress *chunkProgr
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, false, ctxErr
 		}
-		return nil, false, err
+		return nil, true, err
 	}
 	return b, false, nil
 }

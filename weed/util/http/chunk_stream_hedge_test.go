@@ -249,6 +249,28 @@ func TestStreamChunkMovesOnAfterAFailure(t *testing.T) {
 	}
 }
 
+// A body that breaks off is read from the next location, encrypted or not.
+func TestStreamChunkMovesOnWhenTheBodyBreaksOff(t *testing.T) {
+	payload := testPayload(1 << 20)
+	for _, p := range readPaths(t, payload) {
+		t.Run(p.name, func(t *testing.T) {
+			shortStreamDelays(t, 5*time.Second)
+			broken := newChunkServer(t, func(n int32, w http.ResponseWriter, r *http.Request) {
+				sendHeaders(w, p.body, p.isGzipped)
+				w.Write(p.body[:len(p.body)/2])
+				flush(w)
+				panic(http.ErrAbortHandler)
+			})
+			live := newChunkServer(t, stored(p, payload))
+			got := stream(context.Background(), p, len(payload), broken.url(), live.url())
+			got.mustBe(t, payload)
+			if !got.failed {
+				t.Fatal("the list with a location that broke off may be stale")
+			}
+		})
+	}
+}
+
 // The reader is gone, or cannot store the data: no location helps.
 func TestStreamChunkEndsWithItsReader(t *testing.T) {
 	shortStreamDelays(t, 50*time.Millisecond)
