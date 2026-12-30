@@ -155,6 +155,9 @@ func TestManifestResolveGateJudgesSourceStatus(t *testing.T) {
 		{"500 past the grace, caller replays", answered("volume", 500), 0, false, false, true},
 		{"503 past the grace", answered("volume", 503), 0, true, false, true},
 		{"404, keyword in the host", answered("unavailable.example", 404), time.Hour, true, false, false},
+		{"500 within the grace, incremental", answered("volume", 500), time.Hour, true, true, true},
+		{"500 past the grace, incremental", answered("volume", 500), 0, true, true, false},
+		{"500, incremental, caller replays", answered("volume", 500), time.Hour, false, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sourceRecoveryGrace = tc.grace

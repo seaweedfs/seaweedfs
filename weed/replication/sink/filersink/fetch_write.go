@@ -330,7 +330,8 @@ const maxUnverifiableResolveAttempts = 3
 // and stop after a few attempts when supersession cannot be checked at all (incremental
 // dated target keys don't map back to a source path) — propagating lets
 // filer.backup decide with the event's real source key instead of spinning
-// here forever.
+// here forever. A caller that does not retry the entry would drop it, so there
+// lastingErrorGate sets the limit.
 func (fs *FilerSink) manifestResolveRetryGate(path string, replayed *filer_pb.Entry, chunkName string, missingGate *missingSourceChunkGate) func(error) bool {
 	_, canCheckSupersession := fs.targetPathToSourcePath(path)
 	lastingGate := &lastingErrorGate{sink: fs}
@@ -355,7 +356,8 @@ func (fs *FilerSink) manifestResolveRetryGate(path string, replayed *filer_pb.En
 			return false
 		}
 		attempts++
-		if !canCheckSupersession && attempts >= maxUnverifiableResolveAttempts {
+		callerDecides := !fs.disableErrorRetry || isSourceChunkMissing(resolveErr)
+		if !canCheckSupersession && callerDecides && attempts >= maxUnverifiableResolveAttempts {
 			glog.V(0).Infof("resolve manifest %s for %s: supersession unverifiable, propagating after %d attempts: %v", chunkName, path, attempts, resolveErr)
 			return false
 		}
