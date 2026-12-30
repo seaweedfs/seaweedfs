@@ -256,3 +256,36 @@ func TestRenameSentAgainDoesNotReplaceItsTarget(t *testing.T) {
 		t.Fatalf("stored /in %v, /out %v, want both as they were", in, out)
 	}
 }
+
+// The write owner made the delete and went away before it answered, and another
+// client put something at the name. That is not what the call removes.
+func TestRemovalSentAgainLeavesWhatAnotherClientPutThere(t *testing.T) {
+	gone := status.Error(codes.Unavailable, "error reading from server: EOF")
+	for _, tc := range removeKinds {
+		if tc.renames {
+			continue
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			wfs, store, streamed := ownerDownRemoveMount(t, tc.dir, gone, true)
+			other := lostRenameFile("in", lostRenameInode+1)
+			if tc.dir {
+				other.IsDirectory, other.Content = true, nil
+				other.Attributes.FileMode, other.Attributes.FileSize = uint32(0o755|1<<31), 0
+			}
+			wfs.streamMutate = answeringMux(t, wfs, func(req *filer_pb.StreamMutateEntryRequest) *filer_pb.StreamMutateEntryResponse {
+				streamed.Add(1)
+				store.mu.Lock()
+				store.entries["/in"] = other
+				store.mu.Unlock()
+				return &filer_pb.StreamMutateEntryResponse{IsLast: true, Error: gone.Error(), Errno: int32(syscall.EIO),
+					Response: &filer_pb.StreamMutateEntryResponse_DeleteResponse{DeleteResponse: &filer_pb.DeleteEntryResponse{Error: gone.Error()}}}
+			})
+			if st := tc.call(wfs); st != fuse.OK || streamed.Load() != 1 {
+				t.Fatalf("%s = %v after %d sends on the stream, want OK after one", tc.name, st, streamed.Load())
+			}
+			if now := store.stored("/in"); now.GetAttributes().GetInode() != lostRenameInode+1 {
+				t.Fatalf("the name has %v, want what the other client put there", now)
+			}
+		})
+	}
+}
