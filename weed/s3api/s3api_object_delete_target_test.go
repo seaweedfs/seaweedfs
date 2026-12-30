@@ -259,17 +259,28 @@ func TestDeleteChecksTheSizeOfADirectoryKey(t *testing.T) {
 }
 
 // A larger body of a "dir/" key is a version, and what the entry of the directory
-// has is an older one then.
+// has is an older one then, or nothing. It stays so once versioning is suspended.
 func TestDeleteChecksTheVersionThatADirectoryKeyHolds(t *testing.T) {
 	large := largeBody(2200)
-	for _, batch := range []bool{false, true} {
-		s3a, _ := newVersionedDirKeyServer(t)
-		putDirKeyBody(t, s3a, "dir/", "small")
-		version := putDirKeyBody(t, s3a, "dir/", large)
-		require.Equal(t, "PreconditionFailed", deleteOf{key: "dir/", size: "5"}.send(t, s3a, batch), "batch %v", batch)
-		requireDirKeyReads(t, s3a, "dir/", "", large, version)
-		require.Empty(t, deleteOf{key: "dir/", size: "2200"}.send(t, s3a, batch), "batch %v", batch)
-		require.Equal(t, http.StatusNotFound, dirKeyRequest(t, s3a.GetObjectHandler, http.MethodGet, "dir/", "", "").Code)
+	for _, versioning := range versioningKept[1:] {
+		for _, olderMarker := range []bool{false, true} {
+			for _, batch := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/marker=%v/batch=%v", versioning, olderMarker, batch), func(t *testing.T) {
+					s3a, _ := newVersionedDirKeyServer(t)
+					if olderMarker {
+						putDirKeyBody(t, s3a, "dir/", "small")
+					}
+					version := putDirKeyBody(t, s3a, "dir/", large)
+					s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: versioning})
+					for _, size := range []string{"5", "0"} {
+						require.Equal(t, "PreconditionFailed", deleteOf{key: "dir/", size: size}.send(t, s3a, batch))
+					}
+					requireDirKeyReads(t, s3a, "dir/", "", large, version)
+					require.Empty(t, deleteOf{key: "dir/", size: "2200"}.send(t, s3a, batch))
+					require.Equal(t, http.StatusNotFound, dirKeyRequest(t, s3a.GetObjectHandler, http.MethodGet, "dir/", "", "").Code)
+				})
+			}
+		}
 	}
 }
 
