@@ -729,8 +729,9 @@ func buildPlannedCompactionBins(entries []iceberg.ManifestEntry, targetSize int6
 		minFiles = 2
 	}
 
+	fullBins := plan != nil && plan.fullBins
 	worth := func(bin compactionBin) bool {
-		return len(bin.Entries) >= minFiles || plan != nil && plan.fullBins && bin.full(targetSize)
+		return len(bin.Entries) >= minFiles || fullBins && bin.full(targetSize)
 	}
 
 	// Group entries by spec ID + partition key so that files from different
@@ -767,7 +768,7 @@ func buildPlannedCompactionBins(entries []iceberg.ManifestEntry, targetSize int6
 	// format) cannot veto ordering for the ones that can.
 	var result []compactionBin
 	for groupKey, bin := range groups {
-		if len(bin.Entries) < minFiles && (plan == nil || !plan.fullBins || bin.TotalSize <= targetSize && !worth(*bin)) {
+		if len(bin.Entries) < minFiles && (!fullBins || bin.TotalSize <= targetSize && !worth(*bin)) {
 			continue
 		}
 		order := compactionOrderFor(meta, bin.Entries, plan)
@@ -781,7 +782,8 @@ func buildPlannedCompactionBins(entries []iceberg.ManifestEntry, targetSize int6
 			if order.bestEffort && len(leftover) > 0 {
 				runtBin := compactionBin{PartitionKey: bin.PartitionKey, Partition: bin.Partition, SpecID: bin.SpecID, Entries: leftover}
 				packed := packOversizedBin(runtBin, targetSize, worth)
-				if len(packed) == 0 {
+				// With full bins on, the stragglers merge once they fill a bin of their own.
+				if len(packed) == 0 && !fullBins {
 					// Stragglers cannot merge even with each other; repacking
 					// the whole bin lets them pair across the ordered runs.
 					// Only replace the runs when the repack yields bins —
