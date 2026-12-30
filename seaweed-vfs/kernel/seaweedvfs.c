@@ -151,7 +151,7 @@ static struct swvfs_op_stats swvfs_stats[SWVFS_NR_OPS];
 static atomic64_t swvfs_stat_connects;    /* daemon connections since load */
 static atomic64_t swvfs_stat_notconn;     /* submits refused: no daemon */
 static atomic64_t swvfs_stat_inval_push;  /* tag-0 invalidation pushes received */
-static atomic64_t swvfs_stat_inval_inode; /* cached inodes those pushes dropped */
+static atomic64_t swvfs_stat_inval_inode; /* cached inodes dropped by them and by other mounts */
 static unsigned long swvfs_connect_jiffies; /* when the daemon connected */
 
 /* Account a request's completion (or timeout/interrupt) for /proc status. */
@@ -567,25 +567,45 @@ static void swvfs_drop_cached(struct inode *inode)
  *
  * Every mounted sb is visited (inode numbers are shared across mounts).
  * swvfs_sb_sem is held for read across the whole walk so kill_sb (which takes it
- * for write) can't free a sb while we still reference one of its inodes. */
-static void swvfs_invalidate(u64 ino)
+ * for write) can't free a sb while we still reference one of its inodes.
+ * `changed` is the inode in the mount that made the change, which is left out. */
+static void swvfs_invalidate(u64 ino, const struct inode *changed)
 {
 	struct swvfs_mount *m;
 
 	if (ino == 0)
 		return;
-	atomic64_inc(&swvfs_stat_inval_push);
 	down_read(&swvfs_sb_sem);
 	list_for_each_entry(m, &swvfs_mounts, node) {
-		struct inode *inode = ilookup(m->sb, ino);
+		struct inode *inode;
 
+		if (changed && m->sb == changed->i_sb)
+			continue;
+		inode = ilookup(m->sb, ino);
 		if (!inode)
 			continue;
+		/* Its last name is gone: who has it open could not fetch it again.
+		 * The replies come first, as one may tell of another link. */
+		if (changed && !changed->i_nlink) {
+			swvfs_outdate_replies(inode);
+			if (inode->i_private &&
+			    (S_ISDIR(inode->i_mode) || inode->i_nlink <= 1)) {
+				iput(inode);
+				continue;
+			}
+		}
 		atomic64_inc(&swvfs_stat_inval_inode);
 		swvfs_drop_cached(inode);
 		iput(inode);
 	}
 	up_read(&swvfs_sb_sem);
+}
+
+/* A request of this mount changed the inode, or the names in it. The daemon only
+ * pushes what others than itself changed, so tell the other mounts here. */
+static void swvfs_tell_other_mounts(const struct inode *inode)
+{
+	swvfs_invalidate(inode->i_ino, inode);
 }
 
 /* Invalidate every cached inode in one sb: bump each generation (re-fetching
@@ -646,7 +666,8 @@ static ssize_t swvfs_dev_write(struct file *f, const char __user *buf,
 			swvfs_note_saved(hdr.attr.ino, &hdr);
 			mutex_unlock(&swvfs_lock);
 		} else {
-			swvfs_invalidate(hdr.attr.ino);
+			atomic64_inc(&swvfs_stat_inval_push);
+			swvfs_invalidate(hdr.attr.ino, NULL);
 		}
 		return len;
 	}
@@ -1960,6 +1981,7 @@ static int swvfs_make(struct inode *dir, struct dentry *dentry, umode_t mode,
 	gen = atomic_read(&SWVFS_I(dir)->cache_gen);
 	err = swvfs_send(r);
 	if (err == 0) {
+		swvfs_tell_other_mounts(dir);
 		inode = swvfs_iget(dir->i_sb, &r->reply.attr, dir,
 				   &dentry->d_name, true);
 		if (IS_ERR(inode)) {
@@ -2048,6 +2070,7 @@ static int seaweedvfs_atomic_open(struct inode *dir, struct dentry *dentry,
 	if (err == 0) {
 		struct dentry *alias = NULL;
 
+		swvfs_tell_other_mounts(dir);
 		inode = swvfs_iget(dir->i_sb, &r->reply.attr, dir,
 				   &dentry->d_name, true);
 		swvfs_free_req(r);
@@ -2118,6 +2141,7 @@ static int seaweedvfs_mknod(SWVFS_IDMAP idmap, struct inode *dir,
 	gen = atomic_read(&SWVFS_I(dir)->cache_gen);
 	err = swvfs_send(r);
 	if (err == 0) {
+		swvfs_tell_other_mounts(dir);
 		inode = swvfs_iget(dir->i_sb, &r->reply.attr, dir,
 				   &dentry->d_name, true);
 		if (IS_ERR(inode))
@@ -2131,7 +2155,7 @@ static int seaweedvfs_mknod(SWVFS_IDMAP idmap, struct inode *dir,
 	return err;
 }
 
-static int swvfs_remove(struct dentry *dentry, u32 op)
+static int swvfs_remove(struct inode *dir, struct dentry *dentry, u32 op)
 {
 	struct swvfs_request *r;
 	struct inode *inode = d_inode(dentry);
@@ -2155,6 +2179,8 @@ static int swvfs_remove(struct dentry *dentry, u32 op)
 		else if (inode->i_nlink)
 			drop_nlink(inode);
 		inode_set_ctime_current(inode);
+		swvfs_tell_other_mounts(dir);
+		swvfs_tell_other_mounts(inode);
 	}
 	swvfs_free_req(r);
 	return err;
@@ -2162,12 +2188,12 @@ static int swvfs_remove(struct dentry *dentry, u32 op)
 
 static int seaweedvfs_unlink(struct inode *dir, struct dentry *dentry)
 {
-	return swvfs_remove(dentry, SWVFS_OP_UNLINK);
+	return swvfs_remove(dir, dentry, SWVFS_OP_UNLINK);
 }
 
 static int seaweedvfs_rmdir(struct inode *dir, struct dentry *dentry)
 {
-	return swvfs_remove(dentry, SWVFS_OP_RMDIR);
+	return swvfs_remove(dir, dentry, SWVFS_OP_RMDIR);
 }
 
 static int seaweedvfs_setattr(SWVFS_IDMAP idmap, struct dentry *dentry,
@@ -2239,6 +2265,8 @@ static int seaweedvfs_setattr(SWVFS_IDMAP idmap, struct dentry *dentry,
 			setattr_copy(idmap, inode, iattr);
 		mark_inode_dirty(inode);
 	}
+	if (err == 0)
+		swvfs_tell_other_mounts(inode);
 	swvfs_free_req(r);
 	return err;
 }
@@ -2304,6 +2332,7 @@ static int seaweedvfs_symlink(SWVFS_IDMAP idmap, struct inode *dir,
 	gen = atomic_read(&SWVFS_I(dir)->cache_gen);
 	err = swvfs_send(r);
 	if (err == 0) {
+		swvfs_tell_other_mounts(dir);
 		inode = swvfs_iget(dir->i_sb, &r->reply.attr, dir,
 				   &dentry->d_name, true);
 		if (IS_ERR(inode))
@@ -2403,6 +2432,7 @@ static int seaweedvfs_rename(SWVFS_IDMAP idmap, struct inode *old_dir,
 		else if (target->i_nlink)
 			drop_nlink(target);
 		inode_set_ctime_current(target);
+		swvfs_tell_other_mounts(target);
 	}
 	/*
 	 * Don't adjust old_dir/new_dir nlink when a directory moves between
@@ -2413,6 +2443,9 @@ static int seaweedvfs_rename(SWVFS_IDMAP idmap, struct inode *old_dir,
 	SWVFS_INODE_SET_MTIME_TS(old_dir, inode_set_ctime_current(old_dir));
 	if (new_dir != old_dir)
 		SWVFS_INODE_SET_MTIME_TS(new_dir, inode_set_ctime_current(new_dir));
+	swvfs_tell_other_mounts(old_dir);
+	if (new_dir != old_dir)
+		swvfs_tell_other_mounts(new_dir);
 	return 0;
 }
 
@@ -2469,6 +2502,8 @@ static int seaweedvfs_link(struct dentry *old_dentry, struct inode *dir,
 		ihold(inode);
 		d_instantiate(new_dentry, inode);
 		swvfs_stamp_dentry(new_dentry, gen);
+		swvfs_tell_other_mounts(dir);
+		swvfs_tell_other_mounts(inode);
 	}
 	swvfs_free_req(r);
 	return err;
@@ -2596,8 +2631,22 @@ static ssize_t seaweedvfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 					      (pos - 1) >> PAGE_SHIFT);
 	}
 	inode_unlock(inode);
+	if (pos > start)
+		swvfs_tell_other_mounts(inode);
 	kfree(pbuf);
 	return written > 0 ? generic_write_sync(iocb, written) : err;
+}
+
+/* Send a FLUSH or RELEASE. If there was something to save, that set the times of
+ * the file, or a failure took back what was written. */
+static int swvfs_send_save(struct swvfs_request *r)
+{
+	bool unsaved = READ_ONCE(r->si->unsaved);
+	int err = swvfs_send(r);
+
+	if (unsaved)
+		swvfs_tell_other_mounts(&r->si->vfs_inode);
+	return err;
 }
 
 static int swvfs_buffer_op(struct file *file, u32 op)
@@ -2614,7 +2663,7 @@ static int swvfs_buffer_op(struct file *file, u32 op)
 	r->si = SWVFS_I(inode);
 	r->told = true;
 	r->req.expected_ino = inode->i_ino;
-	err = swvfs_send(r);
+	err = swvfs_send_save(r);
 	swvfs_free_req(r);
 	return err;
 }
@@ -2720,7 +2769,7 @@ static int swvfs_dist_lock(struct file *file, struct file_lock *fl,
 		} else {
 			fr->si = SWVFS_I(file_inode(file));
 			fr->req.expected_ino = file_inode(file)->i_ino;
-			ferr = swvfs_send(fr);
+			ferr = swvfs_send_save(fr);
 			swvfs_free_req(fr);
 		}
 		if (ferr)
@@ -2906,6 +2955,8 @@ static int seaweedvfs_xattr_set(const struct xattr_handler *handler,
 	}
 	err = swvfs_send(r);
 	swvfs_free_req(r);
+	if (err == 0)
+		swvfs_tell_other_mounts(inode);
 	return err;
 }
 

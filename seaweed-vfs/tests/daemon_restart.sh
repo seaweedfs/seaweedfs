@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # What happens to unsynced writes of the kernel mount when sw-kd goes away: a
-# stop saves them, and after a kill fsync() and close() fail. Over both
-# transports.
+# stop saves them, and after a kill fsync() and close() fail. Also what two mounts
+# show of each other's changes. Over both transports.
 #
 # Run as root. Needs weed in PATH (or WEED_BIN), a built sw-kd (or SW_KD_BIN),
 # python3, and the headers of the running kernel.
@@ -300,6 +300,47 @@ open(sys.argv[1], "wb").write(data.replace(b"orig", b"copy"))' "$W/${t}meta"
     does ok close "$M2/buckets/${t}copy/f"
     check "each has what was written to it" \
         "$(cat "$b/f") $(cat "$M2/buckets/${t}copy/f")" "fffff ffff"
+
+    # Each mount shows at once what was changed through the other.
+    d="${t}both"
+    mkdir "$M/$d"
+    printf 'one' >"$M/$d/f"
+    check "names" "$(ls "$M2/$d")" f
+    check "content" "$(cat "$M2/$d/f")" one
+    ln "$M/$d/f" "$M/$d/g"
+    check "a link counts in the other mount" "$(stat -c %h "$M2/$d/f")" 2
+    printf 'two' >"$M2/$d/g"
+    check "a write shows under the other name" "$(cat "$M/$d/f")" two
+    chmod 640 "$M/$d/f"
+    truncate -s 2 "$M/$d/f"
+    check "so do a mode and a size" "$(stat -c '%a %s' "$M2/$d/g") $(cat "$M2/$d/g")" "640 2 tw"
+    does ok open "$d/f"
+    does ok write "$d/f" 3
+    check "and what is not saved yet" "$(cat "$M2/$d/f")" fff
+    before=$(stat -c %y "$M2/$d/f")
+    does ok close "$d/f"
+    check "the save shows its time" "$([ "$(stat -c %y "$M2/$d/f")" != "$before" ] && echo new)" new
+    rm "$M/$d/g"
+    check "a removed name is gone" "$(ls "$M2/$d") $(stat -c %h "$M2/$d/f")" "f 1"
+    printf 'new' >"$M2/$d/tmp"
+    exec {fd}<"$M/$d/f"
+    old=$(stat -L -c %i "/proc/self/fd/$fd")
+    mv "$M2/$d/tmp" "$M2/$d/f"
+    check "a replaced name has the new file" "$(cat "$M/$d/f")" new
+    check "a descriptor keeps the old one" "$(stat -L -c %i "/proc/self/fd/$fd")" "$old"
+    exec {fd}<&-
+    mkdir "$M/$d/sub"
+    check "a directory that is not there" "$(ls "$M2/$d/moved" 2>&1 | grep -o 'No such file')" "No such file"
+    mv "$M/$d/sub" "$M/$d/moved"
+    printf 'in' >"$M/$d/moved/i"
+    check "a moved one shows what is in it" "$(cat "$M2/$d/moved/i")" in
+    rm -r "$M2/$d"
+    check "all gone" "$(ls "$M/$d" 2>&1 | grep -o 'No such file')" "No such file"
+    for test in "shared_inodes.sh $M $M2" "concurrent_attrs.sh $M $M2" "concurrent_attrs.sh $M2 $M"; do
+        # shellcheck disable=SC2086
+        out=$(bash "$HERE"/$test 2>&1)
+        check "$test" "$? $(grep FAIL <<<"$out")" "0 "
+    done
 
     # A file that is open and saved shows what another client then writes. The
     # changes are told in their order.
