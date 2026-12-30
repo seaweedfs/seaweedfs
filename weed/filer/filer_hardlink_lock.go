@@ -1,10 +1,15 @@
 package filer
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // SetLinkLock has this filer take lock, which the filers on one store share,
@@ -63,14 +68,20 @@ func (f *Filer) HoldLink(ctx context.Context, hardLinkId HardLinkId) (held conte
 	return f.Store.(*FilerStoreWrapper).holdLink(ctx, hardLinkId)
 }
 
+// HoldLinkOfName is HoldLink for the file that current, the row read at p, is a
+// name of. It returns the row as it is by then, nil if it is gone: what decides
+// whether to delete it is checked on that one.
+func (f *Filer) HoldLinkOfName(ctx context.Context, p util.FullPath, current *Entry) (held context.Context, row *Entry, release func(), err error) {
+	return f.Store.(*FilerStoreWrapper).holdLinkOfName(ctx, p, current)
+}
+
 func (fsw *FilerStoreWrapper) holdLink(ctx context.Context, hardLinkId HardLinkId) (context.Context, func(), error) {
 	if len(hardLinkId) == 0 || HoldsLink(ctx, hardLinkId) {
 		return ctx, func() {}, nil
 	}
 	others, _ := ctx.Value(heldLinksKey{}).([]heldLink)
 	release, held := func() {}, func() bool { return true }
-	refusing, _ := fsw.defaultStore.(ConflictRefusingStore)
-	if fsw.linkLock != nil && !fsw.inIsolatedTransaction(ctx) && (refusing == nil || !refusing.RefusesConflictingCommits()) {
+	if fsw.sharesLinkLock(ctx) {
 		lockCtx := ctx
 		if len(others) > 0 {
 			var cancel context.CancelFunc
@@ -83,6 +94,59 @@ func (fsw *FilerStoreWrapper) holdLink(ctx context.Context, hardLinkId HardLinkI
 		}
 	}
 	return context.WithValue(ctx, heldLinksKey{}, append(slices.Clone(others), heldLink{string(hardLinkId), held})), release, nil
+}
+
+// sharesLinkLock reports whether holdLink takes the lock that filers share.
+func (fsw *FilerStoreWrapper) sharesLinkLock(ctx context.Context) bool {
+	refusing, _ := fsw.defaultStore.(ConflictRefusingStore)
+	return fsw.linkLock != nil && !fsw.inIsolatedTransaction(ctx) && (refusing == nil || !refusing.RefusesConflictingCommits())
+}
+
+// holdLinkOfName holds the file that current, the row a write is about to
+// delete or replace, is a name of, and returns the row as it is by then.
+// Without the lock, a filer that has it could move the name or store it again
+// without counting it, while the write that took the row away counts it off.
+func (fsw *FilerStoreWrapper) holdLinkOfName(ctx context.Context, p util.FullPath, current *Entry) (context.Context, *Entry, func(), error) {
+	for {
+		if current == nil || len(current.HardLinkId) == 0 || !fsw.countsLinks || !fsw.sharesLinkLock(ctx) || HoldsLink(ctx, current.HardLinkId) {
+			return ctx, current, func() {}, nil
+		}
+		held, release, err := fsw.holdLink(ctx, current.HardLinkId)
+		if err != nil {
+			return ctx, nil, func() {}, fmt.Errorf("lock hard link %x: %w", current.HardLinkId, err)
+		}
+		found, err := fsw.FindEntry(held, p)
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			found, err = nil, nil
+		}
+		if err == nil && found != nil && bytes.Equal(found.HardLinkId, current.HardLinkId) {
+			return held, found, release, nil
+		}
+		release()
+		if err != nil {
+			return ctx, nil, func() {}, err
+		}
+		current = found
+	}
+}
+
+// holdReplacedLink is holdLinkOfName for the row that a write of entry, which
+// has no hard link, is about to replace. One that has a link is written with
+// the locks of both files held (lockLinksAt).
+func (fsw *FilerStoreWrapper) holdReplacedLink(ctx context.Context, entry, existing *Entry, existingKnown bool) (context.Context, *Entry, bool, func(), error) {
+	if len(entry.HardLinkId) > 0 || entry.IsDirectory() || !fsw.countsLinks || !fsw.sharesLinkLock(ctx) {
+		return ctx, existing, existingKnown, func() {}, nil
+	}
+	if !existingKnown {
+		var err error
+		if existing, err = fsw.FindEntry(ctx, entry.FullPath); err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+			return ctx, nil, false, func() {}, fmt.Errorf("update existing entry %s: %w", entry.FullPath, err)
+		} else if err != nil {
+			existing = nil
+		}
+	}
+	ctx, existing, release, err := fsw.holdLinkOfName(ctx, entry.FullPath, existing)
+	return ctx, existing, true, release, err
 }
 
 func (fsw *FilerStoreWrapper) inIsolatedTransaction(ctx context.Context) bool {
