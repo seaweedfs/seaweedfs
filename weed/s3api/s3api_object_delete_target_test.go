@@ -195,6 +195,22 @@ func TestDeleteOfAMissingTarget(t *testing.T) {
 	}
 }
 
+// The filer that answers for an owner that is gone may not have the object yet, so
+// the delete must not succeed as if there were none.
+func TestDeleteOfATargetMissingBesideItsOwner(t *testing.T) {
+	for _, versioning := range versioningKept {
+		for _, batch := range []bool{false, true} {
+			_, s3a, _ := newDeleteTargetServer(t, versioning)
+			s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{"127.0.0.1:1.1"}, 2)
+			for _, key := range []string{"none", "none/"} {
+				require.Equal(t, "ServiceUnavailable", deleteOf{key: key, size: "5"}.send(t, s3a, batch), "%s, batch %v, %s", versioning, batch, key)
+			}
+			s3a.objectWriteLockClient.SetRing(s3a.option.Filers, 3)
+			require.Empty(t, deleteOf{key: "none", size: "5"}.send(t, s3a, batch), "%s, batch %v", versioning, batch)
+		}
+	}
+}
+
 // A delete marker has neither a size nor a time, as the current version and as
 // the version that the request names.
 func TestDeleteTargetIsNoDeleteMarker(t *testing.T) {

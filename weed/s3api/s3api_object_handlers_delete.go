@@ -177,6 +177,11 @@ func (s3a *S3ApiServer) checkDeleteCondition(bucket, object, versionId, versioni
 	case errors.Is(err, filer_pb.ErrNotFound) && want.ifMatch != "":
 		return nil, false, missingCode
 	case errors.Is(err, filer_pb.ErrNotFound):
+		// When the owner does not answer, another filer does, and it may not have
+		// the object yet.
+		if owner := s3a.routableWriteOwner(bucket, object); owner != "" && s3a.ownerRecentlyUnreachable(owner) {
+			return nil, false, s3err.ErrServiceUnavailable
+		}
 		return nil, true, s3err.ErrNone
 	case err != nil:
 		glog.Errorf("checkDeleteCondition: failed to resolve %s/%s (versionId=%s): %v", bucket, object, versionId, err)
