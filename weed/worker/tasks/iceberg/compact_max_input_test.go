@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
@@ -84,4 +85,65 @@ func TestCompactMaxInput(t *testing.T) {
 			t.Errorf("the table reads %v, want %v", after.rows, before.rows)
 		}
 	})
+}
+
+// The files of a v1 table all have sequence number 0: their snapshots tell which
+// are the oldest. One the table no longer lists is older than those it does.
+func TestCompactMaxInputTakesTheOldestFilesOfAV1Table(t *testing.T) {
+	f := newAppendTable(t, "1")
+	for range 2 {
+		if err := f.appendRow(t); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(3 * time.Millisecond)
+	}
+	meta := f.state(t).Metadata
+	second := meta.CurrentSnapshot()
+	first := *second.ParentSnapshotID
+	bin := func(name string, snapshots ...int64) compactionBin {
+		b := compactionBin{PartitionKey: name}
+		for _, id := range snapshots {
+			zero := int64(0)
+			df, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentData, name, iceberg.ParquetFile, nil, nil, nil, 1, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b.Entries = append(b.Entries, iceberg.NewManifestEntry(iceberg.EntryStatusEXISTING, &id, &zero, &zero, df.Build()))
+		}
+		return b
+	}
+	bins := []compactionBin{bin("second", second.SnapshotID), bin("first", second.SnapshotID, first), bin("expired", second.SnapshotID, 1)}
+	sortOldestFirst(bins, meta)
+	var got []string
+	for _, b := range bins {
+		got = append(got, b.PartitionKey)
+	}
+	if want := []string{"expired", "first", "second"}; !slices.Equal(got, want) {
+		t.Errorf("bins in the order %v, want %v", got, want)
+	}
+}
+
+// A bin of files with many deleted rows is packed by the bytes that are left of
+// them. The limit is on what the job reads.
+func TestCompactMaxInputLimitsDeleteHeavyBins(t *testing.T) {
+	fs, client := startFakeFiler(t)
+	setup := tableSetup{BucketName: "test-bucket", Namespace: "ns", TableName: "tbl"}
+	var data, vectors []iceberg.ManifestEntry
+	for i := range int64(8) {
+		name := fmt.Sprintf("f%d.parquet", i)
+		putDataFileRows(t, fs, name, []lineageDataRow{{4 * i, "a"}, {4*i + 1, "b"}, {4*i + 2, "c"}, {4*i + 3, "d"}})
+		data = append(data, dvDataEntry(t, name, 4))
+		vectors = append(vectors, putDeletionVector(t, fs, setup, fmt.Sprintf("dv%d.puffin", i), "data/"+name, 0, 1, 2))
+	}
+	writeV3Table(t, fs, setup, data, vectors, 0, 32)
+	size := data[0].DataFile().FileSizeBytes()
+	config := Config{TargetFileSizeBytes: size * 4, MinInputFiles: 10, MaxCommitRetries: 3, ApplyDeletes: true,
+		DeleteRatioThresholdPercent: 30, CompactMaxInputBytes: size * 5 / 2}
+	result, metrics, err := NewHandler(nil).compactDataFiles(context.Background(), client, setup.BucketName, setup.tablePath(), config, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := metrics[MetricFilesMerged]; n != 2 || !strings.Contains(result, "left for the next run") {
+		t.Errorf("%q: %d files merged, want the two that fit the limit", result, n)
+	}
 }

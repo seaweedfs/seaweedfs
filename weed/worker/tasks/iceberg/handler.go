@@ -67,7 +67,7 @@ func (h *Handler) Descriptor() *plugin_pb.JobTypeDescriptor {
 		DisplayName:       "Iceberg Maintenance",
 		Description:       "Automated maintenance for Iceberg tables: data compaction, delete-file rewrite, snapshot expiration, orphan removal, and manifest rewriting",
 		Icon:              "fas fa-snowflake",
-		DescriptorVersion: 2,
+		DescriptorVersion: 3,
 		AdminConfigForm: &plugin_pb.ConfigForm{
 			FormId:      "iceberg-maintenance-admin",
 			Title:       "Iceberg Maintenance Admin Config",
@@ -188,7 +188,7 @@ func (h *Handler) Descriptor() *plugin_pb.JobTypeDescriptor {
 						{
 							Name:        "compact_max_input_mb",
 							Label:       "Compact Max Input (MB)",
-							Description: "About the most one job merges of a table's files, whole bins, oldest data first; the next job goes on. A job that reaches its execution timeout loses all it merged, so without a limit a large backlog may never finish. Zero = no limit.",
+							Description: "About the most one job merges of a table's files, whole bins, oldest data first; the next job, proposed by a later detection, goes on. A job that reaches its execution timeout loses all it merged, so without a limit a large backlog may never finish. Zero = no limit.",
 							FieldType:   plugin_pb.ConfigFieldType_CONFIG_FIELD_TYPE_INT64,
 							Widget:      plugin_pb.ConfigWidget_CONFIG_WIDGET_NUMBER,
 							MinValue:    &plugin_pb.ConfigValue{Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: 0}},

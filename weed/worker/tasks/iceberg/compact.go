@@ -2,7 +2,6 @@ package iceberg
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -43,13 +42,28 @@ type compactionBin struct {
 	DropOnly bool
 }
 
-// oldestSequence is the data sequence number of the bin's oldest file.
-func (b compactionBin) oldestSequence() int64 {
-	oldest := int64(math.MaxInt64)
-	for _, entry := range b.Entries {
-		oldest = min(oldest, entry.DataSequenceNumber())
+// sortOldestFirst puts the bins with the oldest data first: by the data sequence
+// number of their oldest file, and in a v1 table, which has none, by the time of
+// the snapshot that added it. A snapshot the table no longer lists is older than
+// those it does.
+func sortOldestFirst(bins []compactionBin, meta table.Metadata) {
+	added := make(map[int64]int64)
+	for _, snap := range meta.Snapshots() {
+		added[snap.SnapshotID] = snap.TimestampMs
 	}
-	return oldest
+	age := func(b compactionBin) [2]int64 {
+		oldest := [2]int64{math.MaxInt64, math.MaxInt64}
+		for _, entry := range b.Entries {
+			if file := [2]int64{entry.DataSequenceNumber(), added[entry.SnapshotID()]}; slices.Compare(file[:], oldest[:]) < 0 {
+				oldest = file
+			}
+		}
+		return oldest
+	}
+	slices.SortStableFunc(bins, func(a, b compactionBin) int {
+		x, y := age(a), age(b)
+		return slices.Compare(x[:], y[:])
+	})
 }
 
 // compactDataFiles reads manifests to find small Parquet data files, groups
@@ -254,7 +268,11 @@ func (h *Handler) compactDataFiles(
 	// ordering its inputs had. Files with many deleted rows get bins of
 	// their own, whatever min_input_files says.
 	bins := buildPlannedCompactionBins(candidateEntries, targetSize, minInputFiles, meta, rewritePlan)
-	heavyBins, err := buildDeleteHeavyBins(heavyEntries, dvs, targetSize, compactionInputCapForPlan(config, rewritePlan), meta, rewritePlan, bucketName, dataPath)
+	inputCap := compactionInputCapForPlan(config, rewritePlan)
+	if limit := config.CompactMaxInputBytes; limit > 0 && (inputCap == 0 || limit < inputCap) {
+		inputCap = limit // such a bin is packed by its live bytes, and may read many times those
+	}
+	heavyBins, err := buildDeleteHeavyBins(heavyEntries, dvs, targetSize, inputCap, meta, rewritePlan, bucketName, dataPath)
 	if err != nil {
 		return "", nil, err
 	}
@@ -273,7 +291,7 @@ func (h *Handler) compactDataFiles(
 	if config.CompactMaxInputBytes > 0 {
 		// Oldest data first: in any fixed order, a bin behind one that new files
 		// keep filling would wait for ever.
-		slices.SortStableFunc(bins, func(a, b compactionBin) int { return cmp.Compare(a.oldestSequence(), b.oldestSequence()) })
+		sortOldestFirst(bins, meta)
 	}
 
 	// Build a lookup from spec ID to PartitionSpec for per-bin manifest writing.
