@@ -103,8 +103,12 @@ func TestFsMvTakesADestinationWithATrailingSlash(t *testing.T) {
 		{"/dst/dir/", "/dst/dir", "sub"},
 		{"/", "/", "sub"},
 	} {
+		filerServer.renameReq = nil
 		if err := (&commandFsMv{}).Do([]string{"/src/sub", c.destination}, commandEnv, &bytes.Buffer{}); err != nil {
 			t.Fatalf("fs.mv to %s returned error: %v", c.destination, err)
+		}
+		if filerServer.renameReq == nil {
+			t.Fatalf("fs.mv to %s did not issue a rename", c.destination)
 		}
 		if filerServer.renameReq.NewDirectory != c.newDirectory || filerServer.renameReq.NewName != c.newName {
 			t.Errorf("fs.mv to %s: rename target = directory %q name %q, want %s %s", c.destination,
