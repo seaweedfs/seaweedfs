@@ -249,14 +249,19 @@ impl Store {
     /// connection misses the writes that landed while no master heard from
     /// this server, and a new leader checks the file ids of a server's first
     /// report against what other masters recorded. Called when a heartbeat
-    /// stream starts. Mirrors Go's Store.ResetVolumeReporting.
-    pub fn reset_volume_reporting(&self) {
+    /// stream starts. Returns the volumes, to wait for their status without
+    /// the store. Mirrors Go's Store.ResetVolumeReporting.
+    pub fn reset_volume_reporting(&self) -> Vec<Arc<Volume>> {
         self.volume_report.reset();
-        for loc in &self.locations {
-            for (_, v) in loc.iter_volumes() {
-                v.forget_status();
-            }
+        let volumes: Vec<Arc<Volume>> = self
+            .locations
+            .iter()
+            .flat_map(|loc| loc.iter_volumes().map(|(_, v)| v.clone()))
+            .collect();
+        for v in &volumes {
+            v.forget_status();
         }
+        volumes
     }
 
     // ---- Volume lookup ----
@@ -3400,7 +3405,7 @@ mod tests {
         };
         let (_, v) = store.find_volume(VolumeId(1)).unwrap();
         write(&store, 1);
-        assert_eq!(v.collect_status().file_count, 1);
+        assert_eq!(v.collect_status().unwrap().file_count, 1);
         write(&store, 2);
 
         store.reset_volume_reporting();
@@ -3408,7 +3413,7 @@ mod tests {
         let (reported, read) = std::sync::mpsc::channel();
         let held = v.clone();
         std::thread::spawn(move || {
-            let _ = reported.send(held.collect_status());
+            let _ = reported.send(held.collect_status().unwrap());
         });
         let waited = read.recv_timeout(Duration::from_millis(100)).is_err();
         drop(io);
@@ -4291,17 +4296,17 @@ mod tests {
         let store =
             store_ready_to_commit(tmp.path().to_str().unwrap(), vid, NeedleMapKind::InMemory);
         let (_, vol) = store.read().unwrap().find_volume(vid).unwrap();
-        let before = vol.collect_status();
+        let before = vol.collect_status().unwrap();
         assert_eq!(before.file_count, 1);
-        let footprint = vol.disk_footprint();
+        let footprint = vol.disk_footprint().unwrap();
         let (_hook, in_window, release) = hold_commit_in_swap_window(vid);
         let commit = commit_like_the_rpc(store.clone(), vid);
         in_window
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("the commit never reached its swap window");
 
-        let during = vol.collect_status();
-        let footprint_during = vol.disk_footprint();
+        let during = vol.collect_status().unwrap();
+        let footprint_during = vol.disk_footprint().unwrap();
         let size_during = vol.dat_file_size_if_known();
         release.send(()).unwrap();
         commit
@@ -4311,7 +4316,7 @@ mod tests {
         assert_eq!(during, before);
         assert_eq!(footprint_during, footprint);
         assert_eq!(size_during, Some(before.dat_file_size));
-        let after = vol.collect_status();
+        let after = vol.collect_status().unwrap();
         assert_eq!(after.file_count, 1);
         assert!(after.dat_file_size > 0);
     }
