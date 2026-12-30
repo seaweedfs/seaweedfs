@@ -22,7 +22,8 @@ RUN apt-get update && \
       nvme-cli \
       open-iscsi \
       sg3-utils \
-      util-linux && \
+      util-linux \
+      xfsprogs && \
     rm -rf /var/lib/apt/lists/*
 
 COPY --from=build /out/blockcsi /usr/local/bin/blockcsi

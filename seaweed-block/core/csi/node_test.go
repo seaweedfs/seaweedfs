@@ -112,6 +112,8 @@ type mockMountUtil struct {
 	deviceMountsErr   error
 	mountedTargets    map[string][2]string // mount target -> {transport, IQN or NQN}
 	mountedTargetErr  error
+	mkfsOptions       []string // of the last FormatAndMount
+	mountOptions      []string // of the last FormatAndMount
 	calls             []string
 }
 
@@ -279,8 +281,9 @@ func newMockMountUtil() *mockMountUtil {
 	return &mockMountUtil{mounted: map[string]bool{}}
 }
 
-func (m *mockMountUtil) FormatAndMount(_ context.Context, device, target, fsType string) error {
+func (m *mockMountUtil) FormatAndMount(_ context.Context, device, target, fsType string, mkfsOptions, mountOptions []string) error {
 	m.calls = append(m.calls, "formatandmount:"+device+":"+target+":"+fsType)
+	m.mkfsOptions, m.mountOptions = mkfsOptions, mountOptions
 	if m.formatAndMountErr != nil {
 		return m.formatAndMountErr
 	}

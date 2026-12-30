@@ -74,7 +74,10 @@ type ISCSIAuth struct {
 }
 
 type MountUtil interface {
-	FormatAndMount(ctx context.Context, device, target, fsType string) error
+	// FormatAndMount mounts the fsType filesystem of device at target with
+	// mountOptions. A device that reads empty gets one first, from mkfs with
+	// mkfsOptions. Without a filesystem, data on it or a failed read is an error.
+	FormatAndMount(ctx context.Context, device, target, fsType string, mkfsOptions, mountOptions []string) error
 	BindMount(ctx context.Context, source, target string, readOnly bool) error
 	Unmount(ctx context.Context, target string) error
 	IsMounted(ctx context.Context, target string) (bool, error)
@@ -405,14 +408,11 @@ func (s *NodeServer) stageISCSI(ctx context.Context, req *csipb.NodeStageVolumeR
 	if err := os.MkdirAll(stagingPath, 0o750); err != nil {
 		return nil, status.Errorf(codes.Internal, "create staging dir: %v", err)
 	}
-	fsType := "ext4"
-	if mnt := req.GetVolumeCapability().GetMount(); mnt != nil && mnt.FsType != "" {
-		fsType = mnt.FsType
-	}
+	fsType, mkfsOptions, mountOptions := requestedFilesystem(req)
 	if err := s.refuseDeviceMountedElsewhere(ctx, volumeID, replicationFactor, device); err != nil {
 		return nil, err
 	}
-	if err := s.mountUtil.FormatAndMount(ctx, device, stagingPath, fsType); err != nil {
+	if err := s.mountUtil.FormatAndMount(ctx, device, stagingPath, fsType, mkfsOptions, mountOptions); err != nil {
 		return nil, status.Errorf(codes.Internal, "format and mount: %v", err)
 	}
 	keepPaths, err = s.commitStageRecord(ctx, nodeRecord{VolumeID: volumeID, Transport: transportISCSI, Target: iqn,
@@ -608,14 +608,11 @@ func (s *NodeServer) stageNVMe(ctx context.Context, req *csipb.NodeStageVolumeRe
 	if err := os.MkdirAll(stagingPath, 0o750); err != nil {
 		return nil, status.Errorf(codes.Internal, "create staging dir: %v", err)
 	}
-	fsType := "ext4"
-	if mnt := req.GetVolumeCapability().GetMount(); mnt != nil && mnt.FsType != "" {
-		fsType = mnt.FsType
-	}
+	fsType, mkfsOptions, mountOptions := requestedFilesystem(req)
 	if err := s.refuseDeviceMountedElsewhere(ctx, volumeID, replicationFactor, device); err != nil {
 		return nil, err
 	}
-	if err := s.mountUtil.FormatAndMount(ctx, device, stagingPath, fsType); err != nil {
+	if err := s.mountUtil.FormatAndMount(ctx, device, stagingPath, fsType, mkfsOptions, mountOptions); err != nil {
 		return nil, status.Errorf(codes.Internal, "format and mount: %v", err)
 	}
 	keepPaths, err = s.commitStageRecord(ctx, nodeRecord{VolumeID: volumeID, Transport: transportNVMe, Target: nqn,
@@ -1302,6 +1299,17 @@ func (s *NodeServer) NodeGetInfo(context.Context, *csipb.NodeGetInfoRequest) (*c
 			fmt.Sprintf("topology.%s/node", DriverName): s.nodeID,
 		}},
 	}, nil
+}
+
+// requestedFilesystem is the filesystem a stage asks for: ext4 when the claim
+// names no type, the mkfs options of its StorageClass, its mount options.
+func requestedFilesystem(req *csipb.NodeStageVolumeRequest) (fsType string, mkfsOptions, mountOptions []string) {
+	mnt := req.GetVolumeCapability().GetMount()
+	fsType = mnt.GetFsType()
+	if fsType == "" {
+		fsType = "ext4"
+	}
+	return fsType, strings.Fields(req.GetVolumeContext()[mkfsOptionsContextKey]), mnt.GetMountFlags()
 }
 
 func iscsiFromContext(ctx map[string]string) (portal, iqn string) {
