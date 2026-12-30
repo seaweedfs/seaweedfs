@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
 
 // A volume server that hangs does not hold up the read of a file while another
@@ -30,6 +32,14 @@ func TestReadOfAFileWhileAVolumeServerHangs(t *testing.T) {
 	}
 	live := createMockVolumeServer(stored, 0)
 	defer live.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+
+	// earlier tests of this process may have used the hedge budget up
+	for range 100 {
+		_, _, _, err := util_http.StreamChunk(ctx, []string{live.URL + "/1,01"}, func() string { return "" }, nil, false, false, 0, 1, 0, io.Discard.Write)
+		require.NoError(t, err)
+	}
 
 	for _, sent := range []int{0, chunkSize / 2} {
 		hanging := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -52,7 +62,7 @@ func TestReadOfAFileWhileAVolumeServerHangs(t *testing.T) {
 		}
 
 		start := time.Now()
-		write, err := PrepareStreamContentWithThrottler(context.Background(), master, noopJwtFunc, chunks, 1000, int64(len(data)-2000), 0)
+		write, err := PrepareStreamContentWithThrottler(ctx, master, noopJwtFunc, chunks, 1000, int64(len(data)-2000), 0)
 		require.NoError(t, err)
 		var got bytes.Buffer
 		require.NoError(t, write(&got))
