@@ -68,19 +68,12 @@ type ReplicaApplyGate struct {
 	mu         sync.Mutex
 	sessions   map[uint64]*applyGateSession // keyed by lineage.SessionID
 	appliedLSN map[uint32]uint64            // replica-wide, shared by every lane and session
-	floorLSN   uint64                       // certified contiguous prefix; never inferred from synced maximum R
+	floorLSN   uint64                       // the store holds every entry through it; never inferred from synced maximum R
 }
 
-// applyGateSession is the per-recovery-session state. Per round-44
-// 2-map split: liveTouched + recoveryCovered are distinct because
-// the same physical LBA can appear in both (live lane wrote it AND
-// recovery lane saw it during the session). The stale-skip discriminator
-// is replica-wide and survives CloseSession.
+// applyGateSession is the per-recovery-session state. The stale-skip
+// discriminator is replica-wide and survives CloseSession.
 type applyGateSession struct {
-	// liveTouched: LBAs the live lane wrote during this session.
-	// Recovery must yield to these (live-wins via per-LBA LSN check).
-	liveTouched map[uint32]bool
-
 	// recoveryCovered: LBAs the recovery stream processed during
 	// this session (whether data was applied or stale-skipped).
 	// Drives barrier-completion accounting (round-44 #1).
@@ -143,17 +136,15 @@ func (g *ReplicaApplyGate) ApplyRecovery(lineage transport.RecoveryLineage, lba 
 // Behavior (architect round-43/44):
 //   - if entry.LSN <= appliedLSN[lba] → return error
 //     (round-44 #2 INV-REPL-LIVE-LANE-STALE-FAILS-LOUD)
-//   - else → substrate.ApplyEntry + update `appliedLSN` +
-//     `liveTouched` ONLY (do NOT touch `recoveryCovered`)
+//   - else → substrate.ApplyEntry + update `appliedLSN` ONLY (do NOT
+//     touch `recoveryCovered`)
 func (g *ReplicaApplyGate) ApplyLive(lineage transport.RecoveryLineage, lba uint32, data []byte, lsn uint64) error {
 	g.mu.Lock()
-	sess, ok := g.sessions[lineage.SessionID]
-	if !ok {
-		sess = g.initSessionLocked(lineage.SessionID)
-		g.sessions[lineage.SessionID] = sess
+	if _, ok := g.sessions[lineage.SessionID]; !ok {
+		g.sessions[lineage.SessionID] = g.initSessionLocked(lineage.SessionID)
 	}
 	g.mu.Unlock()
-	return g.applyLive(sess, lba, data, lsn)
+	return g.applyLive(lba, data, lsn)
 }
 
 // applyRecovery handles the recovery-lane apply: stale-skip + always
@@ -187,7 +178,7 @@ func (g *ReplicaApplyGate) applyRecovery(sess *applyGateSession, lba uint32, dat
 // (replica handler) logs + closes conn.
 //
 // Live lane MUST NOT advance recoveryCovered (Q1/round-44 split).
-func (g *ReplicaApplyGate) applyLive(sess *applyGateSession, lba uint32, data []byte, lsn uint64) error {
+func (g *ReplicaApplyGate) applyLive(lba uint32, data []byte, lsn uint64) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
@@ -196,13 +187,16 @@ func (g *ReplicaApplyGate) applyLive(sess *applyGateSession, lba uint32, data []
 		return fmt.Errorf("apply gate: live-lane stale entry lba=%d lsn=%d <= applied=%d (INV-REPL-LIVE-LANE-STALE-FAILS-LOUD)",
 			lba, lsn, existing)
 	}
-	// Fresh: apply data + update appliedLSN + liveTouched. NOT
-	// recoveryCovered — that's recovery-lane only.
+	// Fresh: apply data + update appliedLSN. NOT recoveryCovered —
+	// that's recovery-lane only.
 	if err := g.store.ApplyEntry(lba, data, lsn); err != nil {
 		return fmt.Errorf("apply gate: live substrate.ApplyEntry lba=%d lsn=%d: %w", lba, lsn, err)
 	}
-	g.appliedLSN[lba] = lsn
-	sess.liveTouched[lba] = true
+	if lsn == g.floorLSN+1 {
+		g.floorLSN = lsn // the store holds every entry through this one too
+	} else {
+		g.appliedLSN[lba] = lsn
+	}
 	return nil
 }
 
@@ -211,10 +205,7 @@ func (g *ReplicaApplyGate) applyLive(sess *applyGateSession, lba uint32, data []
 // LSNs already applied by another lane or session. Untracked substrates
 // retain the gate's replica-lifetime history.
 func (g *ReplicaApplyGate) initSessionLocked(sessionID uint64) *applyGateSession {
-	sess := &applyGateSession{
-		liveTouched:     make(map[uint32]bool),
-		recoveryCovered: make(map[uint32]bool),
-	}
+	sess := &applyGateSession{recoveryCovered: make(map[uint32]bool)}
 	seed, err := g.store.AppliedLSNs()
 	if err != nil {
 		// ErrAppliedLSNsNotTracked is the documented sentinel (Option
@@ -252,14 +243,14 @@ func (g *ReplicaApplyGate) CloseSession(sessionID uint64) {
 // owned (mutation does not affect gate state).
 //
 // Called by: tests; ops-inspection surfaces.
-func (g *ReplicaApplyGate) SessionState(sessionID uint64) (appliedLSN, liveTouched, recoveryCovered int, found bool) {
+func (g *ReplicaApplyGate) SessionState(sessionID uint64) (appliedLSN, recoveryCovered int, found bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	sess, ok := g.sessions[sessionID]
 	if !ok {
-		return 0, 0, 0, false
+		return 0, 0, false
 	}
-	return len(g.appliedLSN), len(sess.liveTouched), len(sess.recoveryCovered), true
+	return len(g.appliedLSN), len(sess.recoveryCovered), true
 }
 
 // SessionRecoveryCoverage returns true iff the given LBA was
@@ -292,11 +283,22 @@ func (g *ReplicaApplyGate) SessionAppliedLSN(sessionID uint64, lba uint32) (uint
 	return lsn, present
 }
 
+// HoldsThrough tells the gate that the store holds every entry through lsn: any
+// at or below it is stale, whatever its block, and no block needs a version for
+// it. So a healthy replica does not keep one for each block ever written.
+//
+// Called by: the listener, before each live entry (transport.LivePrefixHook).
+func (g *ReplicaApplyGate) HoldsThrough(lsn uint64) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.raiseFloorLocked(lsn)
+}
+
 // CertifyRecoveryPrefix accepts an explicit source-coverage certificate emitted
 // only after a successful recovery close is published healthy. Sync/Boundaries
 // alone cannot certify coverage: a high live LSN can be durable across a hole.
 // The transport owns lineage admission. A missing/refused certificate retains
-// history conservatively; ordinary live traffic does not advance this floor.
+// history conservatively, until HoldsThrough covers it.
 func (g *ReplicaApplyGate) CertifyRecoveryPrefix(lineage transport.RecoveryLineage) error {
 	prefix := lineage.EffectiveFrontierHint()
 	g.mu.Lock()
@@ -305,8 +307,13 @@ func (g *ReplicaApplyGate) CertifyRecoveryPrefix(lineage transport.RecoveryLinea
 	if prefix == 0 || prefix > r {
 		return fmt.Errorf("apply gate: certified prefix %d exceeds durable boundary %d or is zero", prefix, r)
 	}
+	g.raiseFloorLocked(prefix)
+	return nil
+}
+
+func (g *ReplicaApplyGate) raiseFloorLocked(prefix uint64) {
 	if prefix <= g.floorLSN {
-		return nil
+		return
 	}
 	// Rebuild rather than only deleting: release the old map's bucket capacity.
 	retained := make(map[uint32]uint64)
@@ -317,10 +324,10 @@ func (g *ReplicaApplyGate) CertifyRecoveryPrefix(lineage transport.RecoveryLinea
 	}
 	g.appliedLSN = retained
 	g.floorLSN = prefix
-	return nil
 }
 
-// CertifiedPrefix reports the source-certified coverage frontier, not R.
+// CertifiedPrefix reports the LSN through which the store is known to hold every
+// entry (CertifyRecoveryPrefix, HoldsThrough), not R.
 func (g *ReplicaApplyGate) CertifiedPrefix() uint64 {
 	g.mu.Lock()
 	defer g.mu.Unlock()

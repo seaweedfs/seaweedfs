@@ -368,12 +368,14 @@ HostBudget also models guarded configuration initialization: staged bytes are in
 
 `ReplicaApplyOrder.tla` models two admitted sessions on one LBA with three versions, plus the two events of one probe and a delayed post-completion probe. `R292_safe` checks `NoRegression`, `NoDuplicateRecovery` and `NoFalseKnown`; the four `R292_red_*` configurations remove one guard each. It abstracts successful physical applies only: it does not establish restart persistence, authority, byte-level framing, or I/O deadlines.
 
-`ReplicaPrefixFloor.tla` checks two LBAs/three source versions with explicit
-covered-prefix certification, suffix pruning and stale checks against the floor.
-`R293_prefix_safe` checks `NoRegression`, `CertifiedCoverage`, and `OnlySuffix`;
-its two negative controls infer a prefix from the synced maximum or omit the
-floor after pruning. It does not establish the wire certificate's provenance,
-restart persistence, live-prefix extension, or a fixed memory cap without closes.
+`ReplicaPrefixFloor.tla` checks two LBAs/four source versions with explicit
+covered-prefix certification, live entries that extend the prefix, suffix pruning
+and stale checks against the floor. `R293_prefix_safe` checks `NoRegression`,
+`CertifiedCoverage`, and `OnlySuffix`; its three negative controls infer a prefix
+from the synced maximum, omit the floor after pruning, or let a live entry extend
+the prefix during a recovery. It does not establish the wire certificate's
+provenance, restart persistence, or that the epoch table is valid only over a
+store without a hole (`EndRecovery` assumes it).
 
 `ReplicaReviewGuards.tla` checks two logical sessions with one admitted frame
 per session, settled-coverage retirement, active-recovery readiness refusal and
