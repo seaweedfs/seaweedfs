@@ -523,6 +523,21 @@ func (t *ErasureCodingTask) rollbackReadonly(taskCtx context.Context) {
 		glog.Warningf("EC task for volume %d was cancelled (%v); leaving the source readonly for the next encode", t.volumeID, taskCtx.Err())
 		return
 	}
+	// The preflight cleared the EC shards, and rollbackDistribute those of this
+	// attempt, so shards that are mounted are of another job, which may be about
+	// to delete the source. A target that does not answer must not use up the
+	// time to restore the source.
+	var targets []string
+	for _, target := range t.targets {
+		targets = append(targets, target.GetNode())
+	}
+	lookCtx, cancelLook := context.WithTimeout(context.Background(), 10*time.Second)
+	shards, _ := erasure_coding.VerifyShardsAcrossServers(lookCtx, t.volumeID, targets, t.grpcDialOption)
+	cancelLook()
+	if shards.Count() > 0 {
+		glog.Warningf("EC task for volume %d failed while another encode has %d shards mounted; leaving the source readonly", t.volumeID, shards.Count())
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	servers := t.readonlyReplicas

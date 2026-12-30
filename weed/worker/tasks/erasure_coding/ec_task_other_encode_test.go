@@ -221,6 +221,26 @@ func TestRollbackDistributeKeepsShardsWithoutSource(t *testing.T) {
 	}
 }
 
+// A job that fails must not make the source writable while another one has its
+// shards mounted and may be about to delete the source.
+func TestRollbackReadonlyBesideOtherEncode(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		second   *fakeEcTeardownServer
+		writable bool
+	}{
+		{"another encode's shards", &fakeEcTeardownServer{shards: shardRange(5, 10), generation: otherEncode}, false},
+		{"no shards", &fakeEcTeardownServer{}, true},
+		{"no answer", &fakeEcTeardownServer{infoErr: status.Error(codes.Unavailable, "connection refused")}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			holders := []*fakeEcTeardownServer{{}, tc.second}
+			startEcHolders(t, holders...).rollbackReadonly(context.Background())
+			require.Equal(t, tc.writable, wasMarkedWritable(holders[0]))
+		})
+	}
+}
+
 // A rollback clears this attempt's shards and leaves those of another encode,
 // even an older one: that one may have committed and deleted the source.
 func TestRollbackDistributeKeepsOtherEncodeShards(t *testing.T) {
