@@ -667,8 +667,9 @@ with it; if only its holder stopped, the guest's I/O waits and then fails as abo
 restarts first). Either way, after a failover start the guest on the new primary's host and connect it there: that host's blockvolume logs `adopted as
 PRIMARY` and its `/status?volume=<id>` shows `"AuthorityRole":"primary"`.
 
-**Kubernetes.** The CSI node stages iSCSI by default (`protocol: iscsi`). With `protocol: nvme` it connects with a
-plain `nvme connect` and the kernel defaults, and then (NVMe/TCP only) a pod whose holder does not come back holds I/O for about 600 s when the holder's node is up, and some 13 minutes when the node is powered
+**Kubernetes.** The CSI node stages iSCSI by default (`protocol: iscsi`). With `protocol: nvme` it connects with
+`nvme connect`, a host NQN and host identifier derived from its `--node-id` (two nodes must not have the same one),
+and the kernel defaults, and then (NVMe/TCP only) a pod whose holder does not come back holds I/O for about 600 s when the holder's node is up, and some 13 minutes when the node is powered
 off or unreachable (derived as above): its reads and writes block (processes in uninterruptible sleep, probes that
 touch the volume time out), then fail. Recovery is by recreating the pod, which stages the volume again on the
 current primary ([operations](operations-v1.md)). The CSI node passing the settings above is planned for a later release.
