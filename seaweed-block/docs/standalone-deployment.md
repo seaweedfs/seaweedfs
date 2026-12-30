@@ -221,8 +221,12 @@ Do these steps before you start blockvolume:
        through a fencing round. blockmaster fences the other replicas at the
        next epoch and promotes one only when enough of them answer. With
        `--replication-ack` `sync-quorum` or `sync-all`, the new primary holds
-       every write the old one acknowledged. With default flags the new
-       primary is assigned about 30 to 35 s after the old host is lost: its
+       every write that a successful flush (`fsync`) covered on the old one.
+       The disk reports a write cache, so a write that completed after the
+       last flush may be missing: recover the guest as after a crash (see the
+       [operator guide](operator-guide.md#replicated-volumes-preview), also
+       for a flush in flight over NVMe/TCP multipath). With default flags the
+       new primary is assigned about 30 to 35 s after the old host is lost: its
        heartbeat counts as stale after `--freshness-window` (30 s), then the
        probe round and the fencing round wait at most 2 s each, on the
        lifecycle loop's next tick. The guest's I/O waits for that time plus
