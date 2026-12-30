@@ -1198,8 +1198,7 @@ func (r *Plugin) handleWorkerMessage(session *streamSession, message *plugin_pb.
 	case *plugin_pb.WorkerToAdminMessage_Heartbeat:
 		live := false
 		if !r.updateRegistryFromSession(session, func() {
-			_, live = r.registry.Get(workerID)
-			r.registry.UpdateHeartbeat(workerID, body.Heartbeat)
+			live = r.registry.UpdateHeartbeat(workerID, body.Heartbeat)
 		}) {
 			return
 		}
