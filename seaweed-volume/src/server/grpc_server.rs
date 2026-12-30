@@ -19005,6 +19005,46 @@ mod tests {
         assert!(is_refused(&read(2).await.unwrap_err()));
     }
 
+    /// The shards on a quarantined disk that hangs are not known to be lost.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_ec_reads_while_a_quarantined_disk_hangs() {
+        use crate::server::store_ec::read_ec_shard_needle_or_miss;
+        use crate::storage::disk_queue::{DiskQueue, is_refused};
+        // The needle is on shard 0. Too few shards are left to rebuild it without the
+        // disk that hangs, which has the shard itself or others.
+        for (quarantined, lost) in [(0, vec![1, 2, 3, 4]), (1, vec![0])] {
+            let (service, _tmp, dirs) = make_service_with_an_ec_index_on_two_disks();
+            {
+                let store = service.state.store.read().unwrap();
+                let nobody = |id| (id, vec!["127.0.0.1:255.1".to_string()]);
+                let volumes = store.find_all_ec_volumes(VolumeId(1));
+                for volume in &volumes {
+                    volume.merge_shard_locations((0u8..14).map(nobody).collect());
+                }
+                volumes[quarantined].mark_io_quarantined();
+            }
+            let unmount = volume_server_pb::VolumeEcShardsUnmountRequest {
+                volume_id: 1,
+                shard_ids: lost.clone(),
+                encode_ts_ns: 0,
+            };
+            let unmount = service.volume_ec_shards_unmount(Request::new(unmount));
+            unmount.await.unwrap();
+            let hangs = DiskQueue::of(&dirs[quarantined]).refuse_for_test();
+            let read = read_ec_shard_needle_or_miss(&service.state, VolumeId(1), NeedleId(2));
+            let e = read.await.unwrap_err();
+            assert!(is_refused(&e), "without {lost:?}: {e}");
+
+            if quarantined == 1 {
+                let (scrub, ()) = tokio::join!(scrub_ec_volume_1(&service, 5), async {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    drop(hangs);
+                });
+                assert!(scrub.details.is_empty(), "{:?}", scrub.details);
+            }
+        }
+    }
+
     /// A delete that failed part way is in the index of the second disk only. While
     /// the first one hangs, a repeat must not pass for done.
     #[tokio::test(start_paused = true)]

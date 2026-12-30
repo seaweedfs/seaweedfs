@@ -1816,13 +1816,17 @@ async fn fetch_one_interval(
     }
     if result.is_err() {
         note_ec_reconstructed_interval(iv, &result);
-        if let Some(buf) = read_quarantined_local_interval(state, iv, None).await {
-            tracing::info!(
-                "read ec shard {}.{} from its quarantined disk: no healthy copy answered",
-                vid.0,
-                shard_id
-            );
-            return Ok((buf, false));
+        match read_quarantined_local_interval(state, iv, None).await {
+            Ok(Some(buf)) => {
+                tracing::info!(
+                    "read ec shard {}.{} from its quarantined disk: no healthy copy answered",
+                    vid.0,
+                    shard_id
+                );
+                return Ok((buf, false));
+            }
+            Ok(None) => {}
+            Err(refused) => result = Err(refused),
         }
     }
     result
@@ -1877,21 +1881,25 @@ async fn read_or_recover_ec_shard_interval(
 
 /// Last resort once peers and reconstruction failed: the interval from a local
 /// shard skipped because its disk is quarantined. Mirrors the tail of Go's
-/// `readOneEcShardInterval`.
+/// `readOneEcShardInterval`. An error means that the disk hangs and refused it.
 async fn read_quarantined_local_interval(
     state: &Arc<VolumeServerState>,
     iv: EcInterval,
     held: Option<RecoverPermit>,
-) -> Option<Vec<u8>> {
+) -> io::Result<Option<Vec<u8>>> {
     let file = {
         let store = state.store.read().unwrap();
-        let ecv = store.find_ec_volume_with_shard(iv.vid, iv.shard_id)?;
-        if !ecv.get_io_error_state().2
-            || (iv.expected_encode_ts_ns != 0 && ecv.encode_ts_ns != iv.expected_encode_ts_ns)
-        {
-            return None;
-        }
-        ecv.shard_file(iv.shard_id)?
+        store
+            .find_ec_volume_with_shard(iv.vid, iv.shard_id)
+            .filter(|ecv| {
+                ecv.get_io_error_state().2
+                    && (iv.expected_encode_ts_ns == 0
+                        || ecv.encode_ts_ns == iv.expected_encode_ts_ns)
+            })
+            .and_then(|ecv| ecv.shard_file(iv.shard_id))
+    };
+    let Some(file) = file else {
+        return Ok(None);
     };
     let read = read_blocking(Some(file.disk()), state, move |_| {
         let _held = held;
@@ -1900,7 +1908,8 @@ async fn read_quarantined_local_interval(
         Ok((n, buf))
     });
     match read.await {
-        Ok((n, buf)) if n == iv.size => Some(buf),
+        Ok((n, buf)) if n == iv.size => Ok(Some(buf)),
+        Err(e) if disk_queue::is_refused(&e) => Err(e),
         result => {
             tracing::info!(
                 "read quarantined ec shard {}.{} offset {}: {:?}",
@@ -1909,7 +1918,7 @@ async fn read_quarantined_local_interval(
                 iv.shard_offset,
                 result.map(|(n, _)| n)
             );
-            None
+            Ok(None)
         }
     }
 }
@@ -2164,7 +2173,9 @@ async fn gather_ec_shard_intervals(
             Ok(shards.take(missing).collect::<Vec<_>>())
         });
         let read = reads.await.unwrap_or_else(|e| {
-            refused = Some(e).filter(disk_queue::is_refused);
+            if disk_queue::is_refused(&e) {
+                refused = Some(e);
+            }
             Vec::new()
         });
         for (sid, buf) in read {
@@ -2252,23 +2263,22 @@ async fn gather_ec_shard_intervals(
         if bufs[sid as usize].is_some() {
             continue;
         }
-        if let Some(buf) = read_quarantined_local_interval(
-            state,
-            EcInterval {
-                shard_id: sid,
-                ..iv
-            },
-            Some(permit.clone()),
-        )
-        .await
-        {
-            tracing::debug!(
-                "recover: read ec shard {}.{} from its quarantined disk",
-                vid.0,
-                sid
-            );
-            bufs[sid as usize] = Some(buf);
-            available += 1;
+        let shard = EcInterval {
+            shard_id: sid,
+            ..iv
+        };
+        match read_quarantined_local_interval(state, shard, Some(permit.clone())).await {
+            Ok(Some(buf)) => {
+                tracing::debug!(
+                    "recover: read ec shard {}.{} from its quarantined disk",
+                    vid.0,
+                    sid
+                );
+                bufs[sid as usize] = Some(buf);
+                available += 1;
+            }
+            Ok(None) => {}
+            Err(e) => refused = Some(e),
         }
     }
 
