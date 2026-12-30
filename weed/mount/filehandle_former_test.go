@@ -63,17 +63,22 @@ func (f *formerTest) openFile() {
 // settle waits for the pages that are being dropped.
 func (f *formerTest) settle() {
 	for _, end := range f.ends {
-		end.mu.Lock()
-		settled := end.settled
-		end.mu.Unlock()
-		if settled == nil {
-			continue
-		}
-		select {
-		case <-settled:
-		case <-time.After(10 * time.Second):
-			f.t.Error("a page is still being dropped")
-		}
+		end.settle(f.t)
+	}
+}
+
+// settle waits until no page is being dropped, which calls kernelInodeNotify.
+func (f *formerEnd) settle(t *testing.T) {
+	f.mu.Lock()
+	settled := f.settled
+	f.mu.Unlock()
+	if settled == nil {
+		return
+	}
+	select {
+	case <-settled:
+	case <-time.After(10 * time.Second):
+		t.Error("a page is still being dropped")
 	}
 }
 
