@@ -160,9 +160,15 @@ func TestDeleteOfAMissingTarget(t *testing.T) {
 			f.mu.Lock()
 			f.txnCheck = func(*filer_pb.ObjectTransactionRequest) { writes++ }
 			f.mu.Unlock()
-			missing := []deleteOf{{key: "none", size: "5"}, {key: "none/", size: "5"}}
-			if versioning != "" {
-				missing = []deleteOf{{key: "none/", size: "5"}, {key: "k", size: "5", versionId: generateVersionId(true)}}
+			f.mu.Lock()
+			f.entries["/buckets/b/dir"] = &filer_pb.Entry{Name: "dir", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}
+			f.entries["/buckets/b/dir/x"] = targetEntry("x", "abc123")
+			f.mu.Unlock()
+			missing := []deleteOf{{key: "none/", size: "5"}, {key: "dir/", size: "0"}, {key: "dir/x/", size: "5"}}
+			if versioning == "" {
+				missing = append(missing, deleteOf{key: "none", size: "5"}, deleteOf{key: "dir", size: "5"}, deleteOf{key: "dir", size: "0"})
+			} else {
+				missing = append(missing, deleteOf{key: "k", size: "5", versionId: generateVersionId(true)}, deleteOf{key: "dir", size: "0", versionId: "null"})
 			}
 			for _, d := range missing {
 				require.Empty(t, d.send(t, s3a, batch), "%s, batch %v, %+v", versioning, batch, d)
@@ -233,8 +239,15 @@ func TestDeleteKeepsWhatReplacedItsTarget(t *testing.T) {
 		{deleteOf{size: "5", ifMatch: `"abc123", "def456"`}, "def456", "PreconditionFailed"},
 		{deleteOf{lastModified: date}, "abc123", "PreconditionFailed"}, // the same content, later
 		{deleteOf{size: "5"}, "abc123", ""},
+		{deleteOf{size: "5", versionId: "null"}, "def456", "PreconditionFailed"},
+		{deleteOf{lastModified: date, versionId: "null"}, "abc123", "PreconditionFailed"},
+		{deleteOf{ifMatch: `"abc123"`, versionId: "null"}, "def456", "PreconditionFailed"},
+		{deleteOf{size: "5", versionId: "null"}, "abc123", ""},
 	} {
 		for _, versioning := range versioningKept {
+			if tc.versionId != "" && versioning != s3_constants.VersioningSuspended {
+				continue
+			}
 			for _, batch := range []bool{false, true} {
 				f, s3a, path := newDeleteTargetServer(t, versioning)
 				replaced := false
@@ -266,5 +279,18 @@ func TestDeleteKeepsWhatReplacedItsTarget(t *testing.T) {
 				require.Equal(t, tc.want == "", deletedK(f, path), "%+v by %s, %s, batch %v", d, tc.etag, versioning, batch)
 			}
 		}
+	}
+}
+
+// The object is stored after the check has found none. A suspended bucket keeps
+// it as the null version, which a delete without its condition would remove.
+func TestDeleteOfAMissingTargetKeepsWhatIsStoredMeanwhile(t *testing.T) {
+	for _, batch := range []bool{false, true} {
+		f, s3a, _ := newDeleteTargetServer(t, s3_constants.VersioningSuspended)
+		f.mu.Lock()
+		f.txnCheck = func(*filer_pb.ObjectTransactionRequest) { f.entries["/buckets/b/new"] = targetEntry("new", "def456") }
+		f.mu.Unlock()
+		require.Equal(t, "PreconditionFailed", deleteOf{key: "new", size: "6"}.send(t, s3a, batch))
+		require.False(t, deletedK(f, "/buckets/b/new"))
 	}
 }

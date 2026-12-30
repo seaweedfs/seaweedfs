@@ -192,36 +192,38 @@ func (s3a *S3ApiServer) checkDeleteCondition(bucket, object, versionId, versioni
 	// The same ETag has the same size. The same content can be stored again.
 	commit = buildDeleteCondition(cmp.Or(etag, "*"))
 	if want.lastModified != "" {
-		commit.Clauses = append(commit.Clauses, &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_UNMODIFIED_SINCE, UnixTime: lastModified.Unix()})
+		commit.Clauses = append(commit.Clauses,
+			&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_UNMODIFIED_SINCE, UnixTime: lastModified.Unix()},
+			&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_MODIFIED_SINCE, UnixTime: lastModified.Unix() - 1})
 	}
 	return commit, false, s3err.ErrNone
 }
 
 // resolveDeleteTarget returns the entry of the object that a delete is about, nil
 // for a delete marker, or ErrNotFound.
-func (s3a *S3ApiServer) resolveDeleteTarget(bucket, object, versionId, versioningState string) (*filer_pb.Entry, error) {
-	if key := s3_constants.NormalizeObjectKey(object); versionId == "" && strings.HasSuffix(key, "/") {
-		entry, err := s3a.getObjectEntryRoutedByKey(bucket, strings.TrimSuffix(key, "/"))
-		if err == nil && !isDirectoryMarkerEntry(entry) {
-			err = filer_pb.ErrNotFound
-		}
-		return entry, err
+func (s3a *S3ApiServer) resolveDeleteTarget(bucket, object, versionId, versioningState string) (entry *filer_pb.Entry, err error) {
+	key := s3_constants.NormalizeObjectKey(object)
+	if versionId == "" && strings.HasSuffix(key, "/") {
+		entry, err = s3a.getObjectEntryRoutedByKey(bucket, strings.TrimSuffix(key, "/"))
+	} else {
+		entry, err = s3a.resolveDeleteConditionalEntry(bucket, key, versionId, versioningState)
 	}
-	entry, err := s3a.resolveDeleteConditionalEntry(bucket, object, versionId, versioningState)
 	switch {
 	case errors.Is(err, ErrDeleteMarker):
 		return nil, nil
-	case err == nil && isBareDirectory(entry), err != nil && isMissingDeleteConditionTarget(err):
-		err = filer_pb.ErrNotFound
-		if versionId == "null" {
-			// the null version of a suspended delete is a marker, kept with the versions
-			if marker, markerErr := s3a.nullDeleteMarkerEntry(bucket, object); marker != nil || markerErr != nil {
-				return nil, markerErr
-			}
-		}
+	case err != nil && !isMissingDeleteConditionTarget(err):
 		return nil, err
+	case err == nil && (entry == nil || isNullVersionObject(entry, key) || versionId != "" && versionId != "null"):
+		return normalizeConditionalTargetEntry(entry), nil
 	}
-	return normalizeConditionalTargetEntry(entry), err
+	// nothing there, or the entry of other keys: "dir" and "dir/" share theirs
+	if versionId == "null" {
+		// the null version of a suspended delete is a marker, kept with the versions
+		if marker, markerErr := s3a.nullDeleteMarkerEntry(bucket, key); marker != nil || markerErr != nil {
+			return nil, markerErr
+		}
+	}
+	return nil, filer_pb.ErrNotFound
 }
 
 // objectEntrySize is the size of an object as listings and reads report it. The
@@ -284,6 +286,23 @@ func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, v
 			}
 			deleteErr = s3a.deleteVersionFile(r.Context(), bucket, s3_constants.NormalizeObjectKey(object), versionId, false)
 		} else {
+			// The null version is the regular entry, which a routed PUT writes off
+			// the lock: a conditional delete of it commits on the owner.
+			if owner := s3a.objectWriteOwner(bucket, object); versionId == "null" && condition != nil && owner != "" {
+				worm, lockErr := s3a.isObjectLockEnabled(bucket)
+				if lockErr != nil {
+					glog.Errorf("deleteVersionedObject: cannot read the object lock of %s: %v", bucket, lockErr)
+					return result, s3err.ErrInternalError
+				}
+				if logTsNs, code, settled := s3a.routedDeleteNullVersion(owner, bucket, object, worm, worm && governanceBypassAllowed, false, condition); settled {
+					if code != s3err.ErrNone {
+						return result, code
+					}
+					s3a.repointAfterNullVersionDelete(bucket, object)
+					result.versionId, result.logTsNs = versionId, logTsNs
+					return result, s3err.ErrNone
+				}
+			}
 			deleteErr = s3a.deleteSpecificObjectVersion(r.Context(), bucket, object, versionId, false)
 			if deleteErr == nil && versionId == "null" {
 				s3a.repointAfterNullVersionDelete(bucket, object)
