@@ -2115,9 +2115,16 @@ func TestLifecycleDelete_ExpiredDeleteMarkerCountsTheOwnersVersions(t *testing.T
 	}
 }
 
-type stalledListFiler struct{ ambiguousPutFiler }
+type stalledListFiler struct {
+	ambiguousPutFiler
+	listing chan struct{}
+}
 
 func (f *stalledListFiler) ListEntries(_ *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
+	select {
+	case f.listing <- struct{}{}:
+	default:
+	}
 	<-stream.Context().Done()
 	return stream.Context().Err()
 }
@@ -2126,13 +2133,14 @@ func (f *stalledListFiler) ListEntries(_ *filer_pb.ListEntriesRequest, stream fi
 func TestSoleSurvivorCheckEndsWithItsRequest(t *testing.T) {
 	for _, routed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("routed=%v", routed), func(t *testing.T) {
-			addr := startFakeFiler(t, &stalledListFiler{})
+			filer := &stalledListFiler{listing: make(chan struct{}, 1)}
+			addr := startFakeFiler(t, filer)
 			s3a := newPutTestServer(t, addr)
 			if routed {
 				s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, addr)
 				s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{addr}, 1)
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
 			answer := make(chan *s3_lifecycle_pb.LifecycleDeleteResponse, 1)
 			go func() {
@@ -2141,7 +2149,13 @@ func TestSoleSurvivorCheckEndsWithItsRequest(t *testing.T) {
 			}()
 			select {
 			case resp := <-answer:
+				select {
+				case <-filer.listing:
+				default:
+					t.Fatalf("ended before the listing: %s", resp.GetReason())
+				}
 				require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_RETRY_LATER, resp.GetOutcome(), resp.GetReason())
+				require.Contains(t, resp.GetReason(), codes.DeadlineExceeded.String())
 			case <-time.After(10 * time.Second):
 				t.Fatal("the listing outlived its request")
 			}
