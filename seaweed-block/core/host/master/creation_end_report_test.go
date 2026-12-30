@@ -1,6 +1,7 @@
 package master
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -155,4 +156,45 @@ func TestAReportDuringTheProbeSupersedesTheSnapshots(t *testing.T) {
 			t.Fatal("a primary whose newest report is ineligible was kept on its ready answer")
 		}
 	})
+}
+
+// The newer report brings its server's facts too: the controller reads the
+// primary acceptable where the tick's snapshot had lost its server.
+func TestAReportDuringTheProbeBringsItsServer(t *testing.T) {
+	for _, known := range []bool{false, true} {
+		t.Run(map[bool]string{false: "server expired", true: "server unreachable"}[known], func(t *testing.T) {
+			h := newBootGraceMaster(t, Config{})
+			defer closeTestMaster(t, h)
+			p := probeOf(t, h)
+			p.setCurrentReady(true)
+			ingestRF3Incarnations(t, h, silent, readySlot("r2-a"), readySlot("r3-a"))
+			topology, ok := acceptedTopologyFromPlacementIntents(h.lifecycle.Placements.ListPlacements())
+			if !ok {
+				t.Fatal("fixture: no accepted topology")
+			}
+			build := authority.BuildSnapshot(h.obs.Store().Snapshot(), topology, h.Publisher())
+			snap := &build.Snapshot
+			if len(snap.Volumes) != 1 || len(snap.Servers) != 2 {
+				t.Fatalf("fixture: volumes=%v servers=%v; want the volume without r1's server", snap.Volumes, snap.Servers)
+			}
+			if known {
+				snap.Servers = append(snap.Servers, authority.ServerObservation{ServerID: "node-a", Eligible: true})
+			}
+			ingestRF3Incarnations(t, h, readySlot("r1-a"), silent, silent)
+			h.applyPromotionEvidenceGate(snap)
+			if n := fenceCallsOf(p); n != 0 {
+				t.Fatalf("%d fencing rounds against a primary whose newest report is ready", n)
+			}
+			if len(snap.Servers) != 3 {
+				t.Fatalf("servers=%v; want each server once", snap.Servers)
+			}
+			outcomes, err := h.ctrl.SubmitObservedStateOutcomes(*snap, build.Report)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := outcomes["vol-rf3"]; !strings.HasPrefix(got, "no ask: the current primary is acceptable") {
+				t.Fatalf("controller: %s; want the primary kept as acceptable", got)
+			}
+		})
+	}
 }
