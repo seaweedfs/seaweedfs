@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -301,13 +303,13 @@ func TestRemovedPeerHoldsReplayedThrough(t *testing.T) {
 	ma := newTestAggregator()
 	a, b := pb.ServerAddress("filer-a:8888"), pb.ServerAddress("filer-b:8888")
 	for _, peer := range []pb.ServerAddress{a, b} {
-		ma.initPeerWatermark(peer)
+		ma.TrackPeerForTesting(peer)
 	}
-	ma.notePeerReplayed(a, 200)
+	ma.notePeerReplayed(a, ma.peerChans[a], 200)
 	if got := ma.ReplayedThroughTsNs(); got != 0 {
 		t.Fatalf("replayed through %d before b was heard, want 0", got)
 	}
-	ma.notePeerReplayed(b, 100)
+	ma.notePeerReplayed(b, ma.peerChans[b], 100)
 	ma.markPeerWatermarkRemoved(b)
 	ma.peerRemovedAtNs[b] = time.Now().Add(-2 * peerWatermarkRemovalGrace).UnixNano()
 	if got := ma.ReplayedThroughTsNs(); got != 100 {
@@ -316,5 +318,34 @@ func TestRemovedPeerHoldsReplayedThrough(t *testing.T) {
 	ma.peerRemovedAtNs[b] = time.Now().Add(-2 * peerResumeRetention).UnixNano()
 	if got := ma.ReplayedThroughTsNs(); got != 200 {
 		t.Fatalf("replayed through %d once b is forgotten, want 200", got)
+	}
+}
+
+// A peer added again may be back on another store. What its stopped subscription
+// claimed, or still claims, says nothing about what the next one brings.
+func TestReaddedPeerClaimsNothingOfItsStoppedSubscription(t *testing.T) {
+	ma := newTestAggregator()
+	hold := make(chan struct{})
+	ma.peerSubscribeLoop = func(_ *Filer, _, _ pb.ServerAddress, _ time.Time, _ chan struct{}) { <-hold }
+	defer func() {
+		close(hold)
+		ma.peerWg.Wait()
+	}()
+	peer := pb.ServerAddress("filer-a:8888")
+	ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(peer), IsAdd: true}, time.Now())
+	stopped := ma.peerChans[peer]
+	ma.notePeerReplayed(peer, stopped, math.MaxInt64)
+	ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(peer)}, time.Now())
+	ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(peer), IsAdd: true}, time.Now())
+	if got := ma.ReplayedThroughTsNs(); got != 0 {
+		t.Fatalf("replayed through %d by the claim from before, want 0", got)
+	}
+	ma.notePeerReplayed(peer, stopped, math.MaxInt64)
+	if got := ma.ReplayedThroughTsNs(); got != 0 {
+		t.Fatalf("replayed through %d by the stopped subscription, want 0", got)
+	}
+	ma.notePeerReplayed(peer, ma.peerChans[peer], 100)
+	if got := ma.ReplayedThroughTsNs(); got != 100 {
+		t.Fatalf("replayed through %d, want 100", got)
 	}
 }

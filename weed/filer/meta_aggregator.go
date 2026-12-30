@@ -208,7 +208,7 @@ func (ma *MetaAggregator) OnPeerUpdate(update *master_pb.ClusterNodeUpdate, star
 		ma.initPeerWatermark(address)
 		startFrom = ma.peerResumeStartFrom(address, startFrom)
 		// A subscription that was stopped still saves its position. It must not
-		// do so over what the next one saves and claims.
+		// do so over what the next one saves.
 		before, ended := ma.peerEnded[address], make(chan struct{})
 		ma.peerEnded[address] = ended
 		ma.peerWg.Add(1)
@@ -503,7 +503,8 @@ func (ma *MetaAggregator) readPeerLogDir(ctx context.Context, peer pb.ServerAddr
 }
 
 // initPeerWatermark adds the peer with a zero (unknown) watermark; a re-added
-// peer keeps its prior values and stops being considered removed.
+// peer keeps its prior watermarks and stops being considered removed. What it
+// has replayed starts over, as it may be back on another store.
 func (ma *MetaAggregator) initPeerWatermark(peer pb.ServerAddress) {
 	ma.peerWatermarksLock.Lock()
 	defer ma.peerWatermarksLock.Unlock()
@@ -518,6 +519,7 @@ func (ma *MetaAggregator) initPeerWatermark(peer pb.ServerAddress) {
 	if _, found := ma.peerFlushWatermarks[peer]; !found {
 		ma.peerFlushWatermarks[peer] = 0
 	}
+	delete(ma.peerReplayedTsNs, peer)
 	delete(ma.peerRemovedAtNs, peer)
 	ma.noteLowWatermarksLocked()
 }
@@ -711,7 +713,13 @@ func (ma *MetaAggregator) RemoteLowWatermarkTsNs() int64 {
 }
 
 // notePeerReplayed records that peer brings no change stamped up to tsNs any more.
-func (ma *MetaAggregator) notePeerReplayed(peer pb.ServerAddress, tsNs int64) {
+// A stopped subscription must not record it for the one that waits for its end.
+func (ma *MetaAggregator) notePeerReplayed(peer pb.ServerAddress, stopChan <-chan struct{}, tsNs int64) {
+	ma.peerChansLock.Lock()
+	defer ma.peerChansLock.Unlock()
+	if ma.peerChans[peer] != stopChan {
+		return
+	}
 	ma.peerWatermarksLock.Lock()
 	defer ma.peerWatermarksLock.Unlock()
 	if _, found := ma.peerWatermarks[peer]; found {
@@ -1060,7 +1068,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 	}()
 
 	// The peer may be back on another store, whose tree is copied first.
-	ma.notePeerReplayed(peer, 0)
+	ma.notePeerReplayed(peer, stopChan, 0)
 	peerSignature, peerDigest, capabilities, err := ma.readFilerStoreSignature(ctx, peer)
 	if err != nil {
 		// It may answer as an older version by the time it is back.
@@ -1080,7 +1088,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 	ma.notePeerStore(peer, stopChan, peerSignature == f.Signature, capabilities)
 
 	if peerSignature == f.Signature {
-		ma.notePeerReplayed(peer, math.MaxInt64)
+		ma.notePeerReplayed(peer, stopChan, math.MaxInt64)
 	}
 
 	// when filer store is not shared by multiple filers
@@ -1139,7 +1147,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 			}
 			// Behind a replay floor, the peer sends again what it has claimed.
 			if claimTsNs > 0 && savedTsNs == lastTsNs {
-				ma.notePeerReplayed(peer, claimTsNs)
+				ma.notePeerReplayed(peer, stopChan, claimTsNs)
 			}
 		}
 

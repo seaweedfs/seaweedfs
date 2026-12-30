@@ -457,7 +457,7 @@ func TestUnreachablePeerClaimsNothing(t *testing.T) {
 	ma.grpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
 	peer := pb.NewServerAddressWithGrpcPort("127.0.0.1:1", 1)
 	ma.TrackPeerForTesting(peer)
-	ma.notePeerReplayed(peer, math.MaxInt64)
+	ma.notePeerReplayed(peer, ma.peerChans[peer], math.MaxInt64)
 	if _, err := ma.doSubscribeToOneFiler(ma.filer, "self:8888", peer, 0, ma.peerChans[peer]); !errors.Is(err, errPeerUnreachable) {
 		t.Fatalf("subscribed to a peer that does not listen: %v", err)
 	}
