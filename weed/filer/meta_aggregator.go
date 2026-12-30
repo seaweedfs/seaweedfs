@@ -692,7 +692,13 @@ func (ma *MetaAggregator) RemoteLowWatermarkTsNs() int64 {
 }
 
 // notePeerReplayed records that peer brings no change stamped up to tsNs any more.
-func (ma *MetaAggregator) notePeerReplayed(peer pb.ServerAddress, tsNs int64) {
+// A subscription that was replaced meanwhile must not record it for the new one.
+func (ma *MetaAggregator) notePeerReplayed(peer pb.ServerAddress, stopChan <-chan struct{}, tsNs int64) {
+	ma.peerChansLock.Lock()
+	defer ma.peerChansLock.Unlock()
+	if ma.peerChans[peer] != stopChan {
+		return
+	}
 	ma.peerWatermarksLock.Lock()
 	defer ma.peerWatermarksLock.Unlock()
 	if _, found := ma.peerWatermarks[peer]; found {
@@ -1059,12 +1065,12 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 	ma.notePeerStore(peer, stopChan, peerSignature == f.Signature, capabilities)
 
 	if peerSignature == f.Signature {
-		ma.notePeerReplayed(peer, math.MaxInt64)
+		ma.notePeerReplayed(peer, stopChan, math.MaxInt64)
 	}
 
 	// when filer store is not shared by multiple filers
 	if peerSignature != f.Signature {
-		ma.notePeerReplayed(peer, 0)
+		ma.notePeerReplayed(peer, stopChan, 0)
 		if prevTsNs, err := ma.readOffset(f, peer, peerSignature); err == nil {
 			lastTsNs = prevTsNs
 		} else if errors.Is(err, ErrKvNotFound) {
@@ -1119,7 +1125,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 			}
 			// Behind a replay floor, the peer sends again what it has claimed.
 			if claimTsNs > 0 && savedTsNs == lastTsNs {
-				ma.notePeerReplayed(peer, claimTsNs)
+				ma.notePeerReplayed(peer, stopChan, claimTsNs)
 			}
 		}
 

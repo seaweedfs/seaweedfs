@@ -76,6 +76,9 @@ func (p *resumingPeer) follow(t *testing.T, store *stubFilerStore, savedTsNs int
 		return tsNs
 	}
 	return f, savedOffset, func(stop chan struct{}) error {
+		ma.peerChansLock.Lock()
+		ma.peerChans[address] = stop
+		ma.peerChansLock.Unlock()
 		_, err := ma.doSubscribeToOneFiler(f, "self:8888", address, 0, stop)
 		return err
 	}

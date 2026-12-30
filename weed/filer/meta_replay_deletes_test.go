@@ -300,14 +300,16 @@ func TestReplayedThroughFollowsThePeersClaims(t *testing.T) {
 func TestRemovedPeerHoldsReplayedThrough(t *testing.T) {
 	ma := newTestAggregator()
 	a, b := pb.ServerAddress("filer-a:8888"), pb.ServerAddress("filer-b:8888")
+	stopA, stopB := make(chan struct{}), make(chan struct{})
+	ma.peerChans[a], ma.peerChans[b] = stopA, stopB
 	for _, peer := range []pb.ServerAddress{a, b} {
 		ma.initPeerWatermark(peer)
 	}
-	ma.notePeerReplayed(a, 200)
+	ma.notePeerReplayed(a, stopA, 200)
 	if got := ma.ReplayedThroughTsNs(); got != 0 {
 		t.Fatalf("replayed through %d before b was heard, want 0", got)
 	}
-	ma.notePeerReplayed(b, 100)
+	ma.notePeerReplayed(b, stopB, 100)
 	ma.markPeerWatermarkRemoved(b)
 	ma.peerRemovedAtNs[b] = time.Now().Add(-2 * peerWatermarkRemovalGrace).UnixNano()
 	if got := ma.ReplayedThroughTsNs(); got != 100 {
@@ -316,5 +318,24 @@ func TestRemovedPeerHoldsReplayedThrough(t *testing.T) {
 	ma.peerRemovedAtNs[b] = time.Now().Add(-2 * peerResumeRetention).UnixNano()
 	if got := ma.ReplayedThroughTsNs(); got != 200 {
 		t.Fatalf("replayed through %d once b is forgotten, want 200", got)
+	}
+}
+
+// A subscription that was replaced can still be saving its position. The claim
+// after it says nothing about what the new subscription brings.
+func TestReplacedSubscriptionClaimsNothing(t *testing.T) {
+	ma := newTestAggregator()
+	peer := pb.ServerAddress("filer-a:8888")
+	replaced, current := make(chan struct{}), make(chan struct{})
+	ma.peerChans[peer] = current
+	ma.initPeerWatermark(peer)
+	ma.notePeerReplayed(peer, current, 0)
+	ma.notePeerReplayed(peer, replaced, 200)
+	if got := ma.ReplayedThroughTsNs(); got != 0 {
+		t.Fatalf("replayed through %d by the claim of the replaced subscription, want 0", got)
+	}
+	ma.notePeerReplayed(peer, current, 100)
+	if got := ma.ReplayedThroughTsNs(); got != 100 {
+		t.Fatalf("replayed through %d, want 100", got)
 	}
 }
