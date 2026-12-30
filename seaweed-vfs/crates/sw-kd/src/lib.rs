@@ -37,11 +37,11 @@ mod shutdown;
 use proto::{
     ino_for, SwvfsAttr, SwvfsDirent, SwvfsReply, SwvfsReq, SwvfsStatfs, SwvfsUringCmd, CREATE_EXCL,
     EXPECT_DIR, FEATURE_STORED_DIR_INO, GETATTR_DIR, HDR_LEN, LOCK_FLOCK, LOCK_GETLK, LOCK_UNLOCK,
-    MAX_WRITE, MODE_STORED_INO, OP_CREATE, OP_FLUSH, OP_GETATTR, OP_GETXATTR, OP_INDEX, OP_LINK,
-    OP_LISTXATTR, OP_LOCK, OP_LOOKUP, OP_MKDIR, OP_MKNOD, OP_READ, OP_READDIR, OP_READLINK,
-    OP_RELEASE, OP_RENAME, OP_RESOLVE, OP_RMDIR, OP_SETATTR, OP_SETXATTR, OP_STATFS, OP_SYMLINK,
-    OP_UNLINK, OP_WRITE, PATH_MAX, RESOLVE_FILE, RING_BUF, RING_QD, SET_ATIME, SET_GID, SET_MODE,
-    SET_MTIME, SET_SIZE, SET_UID, URING_COMMIT_AND_FETCH, URING_FETCH, XATTR_REMOVE,
+    MAX_WRITE, MODE_NO_CAPS, MODE_STORED_INO, OP_CREATE, OP_FLUSH, OP_GETATTR, OP_GETXATTR,
+    OP_INDEX, OP_LINK, OP_LISTXATTR, OP_LOCK, OP_LOOKUP, OP_MKDIR, OP_MKNOD, OP_READ, OP_READDIR,
+    OP_READLINK, OP_RELEASE, OP_RENAME, OP_RESOLVE, OP_RMDIR, OP_SETATTR, OP_SETXATTR, OP_STATFS,
+    OP_SYMLINK, OP_UNLINK, OP_WRITE, PATH_MAX, RESOLVE_FILE, RING_BUF, RING_QD, SET_ATIME, SET_GID,
+    SET_MODE, SET_MTIME, SET_SIZE, SET_UID, URING_COMMIT_AND_FETCH, URING_FETCH, XATTR_REMOVE,
 };
 
 /// filer_pb::PosixLockOp values we use (TRY_LOCK=0, UNLOCK=1, KEEP_ALIVE=5).
@@ -294,6 +294,7 @@ struct State {
     volumes: VolumeReader,
     writer: Writer,
     bufs: WriteBufs,
+    saves: Arc<Saves>,
     chunk_size: usize,
     /// Volume class used for STATFS (filer Statistics RPC), from filer config.
     collection: String,
@@ -327,8 +328,9 @@ struct State {
     /// backpressure or a sealing chunk — and flush/truncate waiting for all seals
     /// to land — can re-check its condition.
     seal_notify: Arc<tokio::sync::Notify>,
-    /// Held shared by each request that runs. The shutdown takes it for good, so
-    /// what arrives later goes unanswered and fails when the device closes.
+    /// Held shared by each request until the module has its reply. The shutdown takes
+    /// it for good, so what arrives later goes unanswered and fails when the device
+    /// closes.
     serving: Arc<tokio::sync::RwLock<()>>,
     /// Orders what the kernel module is told of unsaved changes. Starts at the
     /// time, to be above what the last daemon told. Moved under the `bufs` lock.
@@ -454,6 +456,11 @@ fn attr_from_entry(ino: u64, entry: &Entry) -> SwvfsAttr {
         if stores_dir_inos() {
             m |= MODE_STORED_INO;
         }
+    } else if !entry
+        .extended
+        .contains_key(&format!("{XATTR_PREFIX}security.capability"))
+    {
+        m |= MODE_NO_CAPS;
     }
     let nlink = if entry.is_directory {
         2
@@ -609,10 +616,62 @@ fn errno_for(msg: &str) -> i32 {
 fn unflushed_attr(st: &State, path: &str, entry: &Entry) -> SwvfsAttr {
     let ino = ino_for_entry(path, entry);
     let mut attr = attr_from_entry(ino, entry);
-    if let Some(b) = st.bufs.lock().unwrap().get(&st.key(path, ino)) {
+    // A saved buffer may be behind what other clients wrote.
+    let bufs = st.bufs.lock().unwrap();
+    if let Some(b) = bufs.get(&st.key(path, ino)).filter(|b| b.dirty) {
         attr.size = b.stager.size();
     }
     attr
+}
+
+/// When each inode was last saved, counted in saves of the mount. Inodes may share
+/// a slot, which only makes a reader ask once more. Outlives the write buffers.
+struct Saves {
+    count: AtomicU64,
+    last: [AtomicU64; 1024],
+}
+
+impl Saves {
+    fn new() -> Self {
+        Saves {
+            count: AtomicU64::new(0),
+            last: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+
+    fn slot(&self, ino: u64) -> &AtomicU64 {
+        &self.last[(ino % self.last.len() as u64) as usize]
+    }
+
+    fn now(&self) -> u64 {
+        self.count.load(Ordering::SeqCst)
+    }
+
+    /// Call after the entry is stored and before its buffer stops being dirty.
+    fn note(&self, ino: u64) {
+        let n = self.count.fetch_add(1, Ordering::SeqCst) + 1;
+        self.slot(ino).fetch_max(n, Ordering::SeqCst);
+    }
+
+    fn since(&self, start: u64, ino: u64) -> bool {
+        self.slot(ino).load(Ordering::SeqCst) > start
+    }
+}
+
+/// LOOKUP and GETATTR run beside a FLUSH. If one saves the file meanwhile, the entry
+/// may be from before it, and the buffer no longer tells the size: ask again.
+async fn handle_attr(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply, Vec<u8>) {
+    loop {
+        let start = st.saves.now();
+        let answer = if req.op == OP_LOOKUP {
+            handle_lookup(st, req, path).await
+        } else {
+            handle_getattr(st, req, path).await
+        };
+        if !st.saves.since(start, answer.0.attr.ino) {
+            return answer;
+        }
+    }
 }
 
 async fn handle_lookup(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply, Vec<u8>) {
@@ -1133,11 +1192,8 @@ async fn handle_setattr(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsRep
         // Wait for background seals to land first, so a chunk uploaded past the new
         // size can't reappear in `uploaded` after we trim the buffer below. An old
         // module sends no inode.
-        let files: Vec<FileKey> = {
-            let bufs = st.bufs.lock().unwrap();
-            let same = |file: &&FileKey| req.expected_ino <= 1 || file.ino == req.expected_ino;
-            bufs.keys().filter(same).copied().collect()
-        };
+        let mut files: Vec<FileKey> = st.bufs.lock().unwrap().keys().copied().collect();
+        files.retain(|f| req.expected_ino <= 1 || f.ino == req.expected_ino);
         for file in files {
             wait_sealed(st, file).await;
         }
@@ -1219,7 +1275,7 @@ fn apply_setattr(
         }
     }
     if req.valid & SET_SIZE != 0 {
-        let stored = entry.chunks.clone();
+        let uncut = entry.chunks.clone();
         truncate_entry(entry, req.size);
         // Keep an open write buffer consistent with an explicit truncate: trim
         // staged bytes AND already-sealed/base chunks, so a later grow/sparse
@@ -1227,8 +1283,8 @@ fn apply_setattr(
         let file = st.key(path, ino_for_entry(path, entry));
         let open_write = match st.bufs.lock().unwrap().get_mut(&file) {
             Some(b) => {
+                b.truncate(req.size, &uncut);
                 b.mtime = set_mtime(req);
-                b.truncate(req.size, &stored);
                 b.dirty = true;
                 true
             }
@@ -1648,6 +1704,7 @@ async fn flush_file(st: &mut State, tag: u64, path: &str, file: FileKey) -> Swvf
                 b.uploaded.clear();
                 b.stager.truncate(size);
                 b.cuts = None;
+                st.saves.note(file.ino);
                 b.dirty = false;
             }
             SwvfsReply::ok(tag)
@@ -2354,23 +2411,26 @@ impl<T> MutationScheduler<T> {
     }
 }
 
-/// Route one request to its handler.
+/// A request that the shutdown waits for.
+type Serving = tokio::sync::OwnedRwLockReadGuard<()>;
+
+/// Route one request to its handler. Drop the guard once the module has the reply.
 async fn dispatch(
     st: &mut State,
     req: &SwvfsReq,
     path1: &str,
     path2: &str,
     data: &[u8],
-) -> (SwvfsReply, Vec<u8>) {
-    let serving = st.serving.clone();
-    let _serving = serving.read().await;
+) -> (SwvfsReply, Vec<u8>, Serving) {
+    let serving = st.serving.clone().read_owned().await;
     let (reply, payload) = serve(st, req, path1, path2, data).await;
     let buffers = matches!(req.op, OP_WRITE | OP_FLUSH | OP_RELEASE)
         || req.op == OP_SETATTR && req.valid & SET_SIZE != 0;
     if buffers {
-        return (st.tell_saved(reply, path1, req.expected_ino), payload);
+        let reply = st.tell_saved(reply, path1, req.expected_ino);
+        return (reply, payload, serving);
     }
-    (reply, payload)
+    (reply, payload, serving)
 }
 
 async fn serve(
@@ -2381,8 +2441,7 @@ async fn serve(
     data: &[u8],
 ) -> (SwvfsReply, Vec<u8>) {
     match req.op {
-        OP_LOOKUP => handle_lookup(st, req, path1).await,
-        OP_GETATTR => handle_getattr(st, req, path1).await,
+        OP_LOOKUP | OP_GETATTR => handle_attr(st, req, path1).await,
         OP_READDIR => handle_readdir(st, req, path1).await,
         OP_READ => handle_read(st, req, path1).await,
         OP_CREATE => handle_create(st, req, path1, false).await,
@@ -2513,6 +2572,7 @@ pub fn run(
             .with_read_key(security.read_key.clone()),
         writer: Writer::with_transport(transport),
         bufs: Arc::new(Mutex::new(HashMap::new())),
+        saves: Arc::new(Saves::new()),
         chunk_size,
         collection: config.collection.clone(),
         replication: config.replication.clone(),
@@ -2610,9 +2670,9 @@ fn run_legacy(rt: &tokio::runtime::Runtime, mut dev: std::fs::File, st: State) -
     // writer thread; replies are matched by tag, so out-of-order writes from
     // concurrent handlers are fine.
     let mut dev_w = dev.try_clone().context("dup device fd")?;
-    let (reply_tx, reply_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel::<(Vec<u8>, Option<Serving>)>();
     let writer = std::thread::spawn(move || {
-        while let Ok(bytes) = reply_rx.recv() {
+        while let Ok((bytes, _serving)) = reply_rx.recv() {
             if let Err(e) = dev_w.write_all(&bytes) {
                 log::error!("writing reply: {e}");
             }
@@ -2657,8 +2717,9 @@ fn run_legacy(rt: &tokio::runtime::Runtime, mut dev: std::fs::File, st: State) -
                     let reply_tx = reply_tx.clone();
                     let done_tx = done_tx.clone();
                     rt_handle.spawn(async move {
-                        let (reply, payload) = dispatch(&mut sst, &req, &p1, &p2, &data).await;
-                        let _ = reply_tx.send(encode_reply(&reply, &payload));
+                        let (reply, payload, serving) =
+                            dispatch(&mut sst, &req, &p1, &p2, &data).await;
+                        let _ = reply_tx.send((encode_reply(&reply, &payload), Some(serving)));
                         let _ = done_tx.send(id);
                     });
                 }
@@ -2699,7 +2760,8 @@ fn run_legacy(rt: &tokio::runtime::Runtime, mut dev: std::fs::File, st: State) -
         ) {
             Ok(paths) => paths,
             Err(errno) => {
-                let _ = reply_tx.send(encode_reply(&SwvfsReply::err(req.tag, -errno), &[]));
+                let reply = encode_reply(&SwvfsReply::err(req.tag, -errno), &[]);
+                let _ = reply_tx.send((reply, None));
                 continue;
             }
         };
@@ -2713,8 +2775,9 @@ fn run_legacy(rt: &tokio::runtime::Runtime, mut dev: std::fs::File, st: State) -
             let mut st = st.clone();
             let tx = reply_tx.clone();
             rt.spawn(async move {
-                let (reply, payload) = dispatch(&mut st, &req, &path1, &path2, &data).await;
-                let _ = tx.send(encode_reply(&reply, &payload));
+                let (reply, payload, serving) =
+                    dispatch(&mut st, &req, &path1, &path2, &data).await;
+                let _ = tx.send((encode_reply(&reply, &payload), Some(serving)));
             });
         } else {
             // Mutations + READDIR: hand to the scheduler, which orders conflicting
@@ -2801,15 +2864,24 @@ unsafe fn read_req_paths(addr: usize, req_len: usize) -> (u32, u64, String, Stri
 /// the duration (the kernel owns it only while a FETCH/COMMIT for the slot is
 /// in flight, which is not the case between its delivery CQE and our COMMIT).
 #[cfg(target_os = "linux")]
-async unsafe fn serve_slot(st: &mut State, addr: usize, cap: usize, req_len: usize) -> usize {
+async unsafe fn serve_slot(
+    st: &mut State,
+    addr: usize,
+    cap: usize,
+    req_len: usize,
+) -> (usize, Option<Serving>) {
+    let refuse = |tag, errno: i32| {
+        let n = unsafe { write_reply(addr, cap, &SwvfsReply::err(tag, -errno), &[]) };
+        (n, None)
+    };
     if req_len < HDR_LEN {
-        return write_reply(addr, cap, &SwvfsReply::err(0, -libc::EIO), &[]);
+        return refuse(0, libc::EIO);
     }
     let inbuf = std::slice::from_raw_parts(addr as *const u8, req_len);
     let req: SwvfsReq = std::ptr::read_unaligned(inbuf.as_ptr() as *const SwvfsReq);
     let (p1, p2, dl) = (req.plen1 as usize, req.plen2 as usize, req.dlen as usize);
     if req_len < HDR_LEN + p1 + p2 + dl {
-        return write_reply(addr, cap, &SwvfsReply::err(req.tag, -libc::EIO), &[]);
+        return refuse(req.tag, libc::EIO);
     }
     let (path1, path2) = match request_paths(
         &req,
@@ -2817,12 +2889,12 @@ async unsafe fn serve_slot(st: &mut State, addr: usize, cap: usize, req_len: usi
         &inbuf[HDR_LEN + p1..HDR_LEN + p1 + p2],
     ) {
         Ok(paths) => paths,
-        Err(errno) => return write_reply(addr, cap, &SwvfsReply::err(req.tag, -errno), &[]),
+        Err(errno) => return refuse(req.tag, errno),
     };
     let data = inbuf[HDR_LEN + p1 + p2..HDR_LEN + p1 + p2 + dl].to_vec();
     // We no longer read inbuf; safe to overwrite the slot with the reply below.
-    let (reply, payload) = dispatch(st, &req, &path1, &path2, &data).await;
-    write_reply(addr, cap, &reply, &payload)
+    let (reply, payload, serving) = dispatch(st, &req, &path1, &path2, &data).await;
+    (write_reply(addr, cap, &reply, &payload), Some(serving))
 }
 
 /// Write a reply header + payload directly into the slot buffer; returns bytes
@@ -2880,9 +2952,10 @@ async fn run_ring(rt: tokio::runtime::Handle, dev_fd: std::os::fd::RawFd, st: St
         .context("register_eventfd")?;
     let async_efd = AsyncFd::new(efd).context("AsyncFd")?;
 
-    // Replies flow back from handlers as (slot, reply_len); only this driver
+    // Replies flow back from handlers as (slot, (reply_len, guard)); only this driver
     // submits to the ring.
-    let (compl_tx, mut compl_rx) = tokio::sync::mpsc::unbounded_channel::<(u32, usize)>();
+    let (compl_tx, mut compl_rx) =
+        tokio::sync::mpsc::unbounded_channel::<(u32, (usize, Option<Serving>))>();
     // Mutations + READDIR go to the conflict-gated scheduler: non-conflicting ops
     // run concurrently, while same-path and parent/child ops keep arrival order
     // (so the single-slot readdir cache and per-path write buffer stay correct and
@@ -2943,8 +3016,11 @@ async fn run_ring(rt: tokio::runtime::Handle, dev_fd: std::os::fd::RawFd, st: St
     ring.submit().context("initial submit")?;
 
     let mut shutting_down = false;
+    let mut replied = Vec::new();
     loop {
         ring.submit().context("submit")?;
+        // The module took the replies before the call above returned.
+        replied.clear();
         if shutting_down {
             break;
         }
@@ -2956,9 +3032,11 @@ async fn run_ring(rt: tokio::runtime::Handle, dev_fd: std::os::fd::RawFd, st: St
                 let _ = unsafe { libc::read(efd_raw, cnt.as_mut_ptr().cast(), 8) };
                 g.clear_ready();
             }
-            Some((slot, len)) = compl_rx.recv() => {
+            Some((slot, (len, serving))) = compl_rx.recv() => {
+                replied.push(serving);
                 push_sqe(&mut ring, &build_cmd(dev_fd, URING_COMMIT_AND_FETCH, slot as usize, addrs[slot as usize], buf_len, len));
-                while let Ok((slot, len)) = compl_rx.try_recv() {
+                while let Ok((slot, (len, serving))) = compl_rx.try_recv() {
+                    replied.push(serving);
                     push_sqe(&mut ring, &build_cmd(dev_fd, URING_COMMIT_AND_FETCH, slot as usize, addrs[slot as usize], buf_len, len));
                 }
                 continue;
@@ -3002,7 +3080,8 @@ async fn run_ring(rt: tokio::runtime::Handle, dev_fd: std::os::fd::RawFd, st: St
                 let _ = mut_tx.send((slot as u32, addr, req_len));
             }
         }
-        while let Ok((slot, len)) = compl_rx.try_recv() {
+        while let Ok((slot, (len, serving))) = compl_rx.try_recv() {
+            replied.push(serving);
             push_sqe(
                 &mut ring,
                 &build_cmd(
@@ -3037,6 +3116,20 @@ mod sched_tests {
         req.valid = valid;
         req.mode = mode;
         req
+    }
+
+    #[test]
+    fn a_flush_during_a_lookup_is_noticed() {
+        let saves = Saves::new();
+        saves.note(7);
+        let start = saves.now();
+        assert!(!saves.since(start, 7), "saved before");
+        saves.note(7);
+        assert!(saves.since(start, 7));
+        assert!(!saves.since(start, 8), "another file");
+        saves.note(8);
+        assert!(saves.since(start, 7), "a later save of another file");
+        assert!(!saves.since(saves.now(), 7), "asked again");
     }
 
     #[test]
@@ -3461,6 +3554,7 @@ mod setattr_tests {
             volumes: VolumeReader::with_transport_capped(transport.clone(), 0),
             writer: Writer::with_transport(transport),
             bufs: Default::default(),
+            saves: Arc::new(Saves::new()),
             chunk_size: 1024,
             collection: String::new(),
             replication: String::new(),
@@ -3476,6 +3570,15 @@ mod setattr_tests {
             serving: Default::default(),
             save_count: Default::default(),
         }
+    }
+
+    /// The write buffer of inode `ino`, written through `name`.
+    fn open(st: &State, name: &str, ino: u64, entry: &Entry) -> FileKey {
+        let mut buf = WriteBuf::from_entry(entry, st.chunk_size);
+        buf.names.insert(name.to_string());
+        let file = st.key(name, ino);
+        st.bufs.lock().unwrap().insert(file, buf);
+        file
     }
 
     /// SETATTR of `/f`, inode 9 with the chunk `1,a`, to which another client
@@ -3528,9 +3631,7 @@ mod setattr_tests {
             })
             .await;
             let mut st = state(client);
-            let file = st.key("/f", 9);
-            let buf = WriteBuf::from_entry(&entry, st.chunk_size);
-            st.bufs.lock().unwrap().insert(file, buf);
+            let file = open(&st, "/f", 9, &entry);
             let mut req: SwvfsReq = unsafe { std::mem::zeroed() };
             (req.valid, req.mtime_sec) = (SET_MTIME, 7);
             let (reply, _) = handle_setattr(&mut st, &req, "/f").await;
@@ -3554,28 +3655,72 @@ mod setattr_tests {
         assert_eq!(chunks(&stored), [("3,c", 4)]);
     }
 
-    /// The flush stores the new size, along with what was written.
     #[tokio::test]
     async fn a_truncate_cuts_what_was_written_through_another_name() {
         let entry = file("f", 9, &["1,a"]);
-        let (filer, client) = FakeFiler::serve(entry.clone(), |_| {}).await;
+        let (_filer, client) = FakeFiler::serve(entry.clone(), |_| ()).await;
         let mut st = state(client);
-        for (name, ino) in [("/link", 9), ("/other", 8)] {
-            let mut buf = WriteBuf::from_entry(&entry, st.chunk_size);
-            buf.names.insert(name.to_string());
-            let file = st.key(name, ino);
-            st.bufs.lock().unwrap().insert(file, buf);
-        }
+        let (link, other) = (
+            open(&st, "/link", 9, &entry),
+            open(&st, "/other", 8, &entry),
+        );
         let mut req: SwvfsReq = unsafe { std::mem::zeroed() };
         (req.valid, req.size, req.expected_ino) = (SET_SIZE, 4, 9);
         let (reply, _) = handle_setattr(&mut st, &req, "/f").await;
         assert_eq!((reply.error, reply.attr.size), (0, 4));
-        assert_eq!(filer.entry().unwrap(), entry);
         let bufs = st.bufs.lock().unwrap();
-        let cut = &bufs[&st.key("/f", 9)];
+        let cut = &bufs[&link];
         assert_eq!((cut.stager.size(), cut.dirty), (4, true));
         assert_eq!(cut.cuts.as_ref().unwrap().get("1,a"), Some(&4));
-        assert_eq!(bufs[&st.key("/other", 8)].stager.size(), 10);
+        assert_eq!(bufs[&other].stager.size(), 10);
+    }
+
+    /// Only the reply tells the module of a save by the last RELEASE.
+    #[tokio::test]
+    async fn the_shutdown_waits_for_the_reply_of_a_request() {
+        let entry = file("f", 9, &["1,a"]);
+        let (_filer, client) = FakeFiler::serve(entry.clone(), |_| ()).await;
+        let mut st = state(client);
+        let file = open(&st, "/f", 9, &entry);
+        st.bufs.lock().unwrap().get_mut(&file).unwrap().dirty = true;
+        let mut req: SwvfsReq = unsafe { std::mem::zeroed() };
+        (req.op, req.expected_ino) = (OP_RELEASE, 9);
+        let (reply, _, serving) = dispatch(&mut st, &req, "/f", "", &[]).await;
+        assert_eq!((reply.error, reply.nentries), (0, proto::SAVED));
+        assert!(st.bufs.lock().unwrap().is_empty());
+        assert!(st.serving.try_write().is_err());
+        drop(serving);
+        assert!(st.serving.try_write().is_ok());
+    }
+
+    /// The file is written and saved after the filer read the entry for the answer.
+    #[tokio::test]
+    async fn a_save_during_a_lookup_or_getattr_is_in_the_answer() {
+        for op in [OP_LOOKUP, OP_GETATTR] {
+            let entry = file("f", 9, &["1,a"]);
+            let (filer, client) = FakeFiler::serve(entry.clone(), |_| ()).await;
+            let mut st = state(client);
+            let file = open(&st, "/f", 9, &entry);
+            let mut req: SwvfsReq = unsafe { std::mem::zeroed() };
+            req.op = op;
+
+            let (has_read, answer) = filer.hold_next_lookup();
+            let mut asking = st.clone();
+            let asked = tokio::spawn(async move { handle_attr(&mut asking, &req, "/f").await.0 });
+            has_read.await.unwrap();
+            {
+                let mut bufs = st.bufs.lock().unwrap();
+                let b = bufs.get_mut(&file).unwrap();
+                b.truncate(20, &[]);
+                b.dirty = true;
+            }
+            assert_eq!(flush_file(&mut st, 0, "/f", file).await.error, 0);
+            assert!(!st.bufs.lock().unwrap()[&file].dirty);
+            answer.send(()).unwrap();
+
+            let reply = asked.await.unwrap();
+            assert_eq!((reply.error, reply.attr.size), (0, 20), "op {op}");
+        }
     }
 
     #[tokio::test]

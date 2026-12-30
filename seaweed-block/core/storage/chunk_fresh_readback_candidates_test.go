@@ -118,6 +118,98 @@ func TestFreshFromHeadFilledThenWrittenIsACandidate(t *testing.T) {
 	}
 }
 
+// The other order: a chunk is written while it is absent, and a read of
+// another of its blocks fills the rest from HEAD before the write has left
+// the WAL. The fill goes beneath the write, so the chunk does not hold HEAD's
+// bytes: the next cut publishes the write, wherever it is by then, and
+// compares no other filled chunk.
+func TestFreshFromHeadWrittenThenFilledIsACandidate(t *testing.T) {
+	const idx = 1
+	lba := uint32(idx * ctChunkBlocks)
+	local := makeBlock(ctBlockSize, 0xEE)
+	flush := func(t *testing.T, s *WALStore) {
+		if err := s.flusher.flushOnce(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name                   string
+		before, restart, after bool // before the fill: a flush, a crash and restart; after it: a flush
+	}{
+		{name: "in the WAL throughout"},
+		{name: "flushed after the fill", after: true},
+		{name: "flushed before the fill", before: true},
+		{name: "replayed after a crash", restart: true},
+		{name: "flushed before a crash", before: true, restart: true},
+	} {
+		for format, set := range map[string]func(*testing.T){"v1.0": v10Only, "v1.1": withV11Format} {
+			t.Run(tc.name+" "+format, func(t *testing.T) {
+				set(t)
+				src := make([]byte, ctNumBlocks*ctBlockSize)
+				for b := 0; b < ctNumBlocks; b++ {
+					copy(src[b*ctBlockSize:], makeBlock(ctBlockSize, byte(0x40+b)))
+				}
+				f := newFakeChunkRemote()
+				f.seedHead(t, src, 10, 1)
+				s, path, crash := crashableStore(t)
+				if err := s.SeedChunkFrontier(10); err != nil {
+					t.Fatal(err)
+				}
+				cfg := ctConfig(2)
+				cfg.FreshFromHead = true
+				l := mustAttach(t, s, f, cfg).(*chunkLayerImpl)
+				if _, err := s.Write(lba, local); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := s.Sync(); err != nil {
+					t.Fatal(err)
+				}
+				if tc.before {
+					flush(t, s)
+				}
+				if tc.restart {
+					if err := l.Close(); err != nil {
+						t.Fatal(err)
+					}
+					crash()
+					s, _ = reopen(t, path)
+					l = mustAttach(t, s, f, ctConfig(2)).(*chunkLayerImpl)
+				}
+				want := append([]byte(nil), src...)
+				copy(want[int(lba)*ctBlockSize:], local)
+				l.stMu.Lock()
+				absent := len(l.absent)
+				l.stMu.Unlock()
+				for b := uint32(0); b < ctNumBlocks; b++ {
+					if got, err := s.Read(b); err != nil || !bytes.Equal(got, blockOf(want, b)) {
+						t.Fatalf("the volume itself reads lba %d wrong: err=%v", b, err)
+					}
+				}
+				l.stMu.Lock()
+				left := len(l.absent)
+				l.stMu.Unlock()
+				if absent != ctNumBlocks/ctChunkBlocks || left != 0 {
+					t.Fatalf("setup: the reads filled %d of %d absent chunks, want all %d", absent-left, absent, ctNumBlocks/ctChunkBlocks)
+				}
+				if tc.after {
+					flush(t, s)
+				}
+				r, err := l.Cut(ctTimeout(t))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(blockOf(f.imageOf(t, r.Head), lba), local) {
+					t.Fatalf("the cut succeeded and its image lacks the write (%d candidates)", r.Stats.CandidateChunks)
+				}
+				if r.Stats.CandidateChunks != 1 {
+					t.Errorf("one chunk written, every chunk filled: %d candidates, want 1", r.Stats.CandidateChunks)
+				}
+				assertNoRemoteMisuse(t, f)
+			})
+		}
+	}
+}
+
 // filledFreshVolume is a fresh-from-HEAD volume whose every chunk a read has
 // filled from HEAD, with its clean-fill records in place.
 func filledFreshVolume(t *testing.T) (*WALStore, *chunkLayerImpl, *fakeChunkRemote) {
