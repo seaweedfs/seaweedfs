@@ -241,6 +241,26 @@ func TestPutBucketObjectOwnershipNeedsItsPermission(t *testing.T) {
 	}
 }
 
+// The checks before the creation look the name up. What they cached must not
+// hide the new bucket until the metadata subscription catches up.
+func TestNewBucketAnswersItsOwnershipAtOnce(t *testing.T) {
+	const bucket = "new-bucket"
+	f := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{}}
+	s3a := newPutTestServer(t, startFakeFiler(t, f))
+	s3a.iam = &IdentityAccessManagement{}
+	s3a.bucketRegistry = NewBucketRegistry(s3a)
+	r := newBucketRequest(http.MethodPut, bucket, "", "")
+	r.Header.Set(s3_constants.AmzObjectOwnership, s3_constants.OwnershipObjectWriter)
+	w := httptest.NewRecorder()
+	s3a.PutBucketHandler(w, r)
+	require.Equal(t, http.StatusOK, w.Code, "%s", w.Body)
+
+	w = httptest.NewRecorder()
+	s3a.GetBucketOwnershipControls(w, newBucketRequest(http.MethodGet, bucket, "ownershipControls", ""))
+	require.Equal(t, http.StatusOK, w.Code, "%s", w.Body)
+	require.Contains(t, w.Body.String(), s3_constants.OwnershipObjectWriter)
+}
+
 func TestPutBucketOwnershipControlsRejectsRuleWithoutObjectOwnership(t *testing.T) {
 	ownerID := AccountAdmin.Id
 	s3a := &S3ApiServer{

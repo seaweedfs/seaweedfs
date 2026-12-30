@@ -447,6 +447,10 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 	if s3a.bucketConfigCache != nil {
 		s3a.bucketConfigCache.RemoveNegativeCache(bucket)
 	}
+	// The table bucket check above cached the name as not found here as well.
+	if s3a.bucketRegistry != nil {
+		s3a.bucketRegistry.unMarkNotFound(bucket)
+	}
 
 	// Index the bucket under its owner; the metadata subscription would catch
 	// up eventually, but writing here keeps ListBuckets read-your-writes.
