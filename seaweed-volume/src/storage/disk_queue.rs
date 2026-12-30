@@ -33,6 +33,14 @@ pub(crate) fn is_refused(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|e| e.is::<DiskHangs>())
 }
 
+/// Keeps the error of several attempts: a refusal, if there is one, as the others do
+/// not tell what the disk that hangs has.
+pub(crate) fn keep_refusal(kept: &mut Option<io::Error>, e: io::Error) {
+    if !kept.as_ref().is_some_and(is_refused) {
+        *kept = Some(e);
+    }
+}
+
 /// The error of a request to another server, refused when a disk there hangs.
 pub(crate) fn peer_error(message: String) -> io::Error {
     if message.contains(DISK_HANGS) {

@@ -18532,6 +18532,92 @@ mod tests {
         }
     }
 
+    /// Another holder that fails does not tell what the one whose disk hangs has.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_ec_delete_stays_refused_when_another_holder_fails() {
+        use crate::server::store_ec::delete_ec_shard_needle_distributed;
+        use crate::storage::disk_queue::{DiskQueue, is_refused};
+        let (hanging, _hanging_tmp, dirs) = make_service_with_an_ec_index_on_two_disks();
+        let holder_of = async |shard_ids| {
+            let (service, tmp) = make_local_service_with_volume("", None);
+            {
+                let mut store = service.state.store.write().unwrap();
+                store.unmount_volume(VolumeId(1)).unwrap();
+            }
+            for name in ["1.ecx", "1.ecj", "1.vif", "1.ec00", "1.ec01", "1.ec02"] {
+                std::fs::copy(format!("{}/{name}", dirs[0]), tmp.path().join(name)).unwrap();
+            }
+            mount_ec_1(&service, shard_ids).await;
+            (service, tmp)
+        };
+        let delete_from_first_index = |service: &VolumeGrpcService| {
+            let mut store = service.state.store.write().unwrap();
+            let volume = store.find_ec_volume_mut(VolumeId(1)).unwrap();
+            volume.journal_delete(NeedleId(2)).unwrap();
+        };
+        let (service, _tmp) = holder_of(vec![2]).await;
+        let state = &service.state;
+        // it answers that the needle is deleted, and takes no delete at first
+        let (failing, _failing_tmp) = holder_of(vec![0, 1]).await;
+        let failing_state = failing.state.clone();
+        failing_state.maintenance.store(true, Ordering::Relaxed);
+        delete_from_first_index(&hanging);
+        delete_from_first_index(&failing);
+        let (port, _shutdown) = serve_source(hanging).await;
+        let hanging = format!("127.0.0.1:{port}.{port}");
+        let (port, _failing_shutdown) = serve_source(failing).await;
+        let failing = format!("127.0.0.1:{port}.{port}");
+        let locate = |holders: [Vec<String>; 2]| {
+            let nobody = |id| (id, vec!["127.0.0.1:255.1".to_string()]);
+            let locations = (0u8..).zip(holders).chain((2u8..14).map(nobody)).collect();
+            let store = state.store.read().unwrap();
+            let volume = store.find_ec_volume(VolumeId(1)).unwrap();
+            volume.merge_shard_locations(locations);
+        };
+        let batch_delete = async || {
+            let request = volume_server_pb::BatchDeleteRequest {
+                file_ids: vec!["1,0200000002".to_string()],
+                skip_cookie_check: true,
+                ..Default::default()
+            };
+            let deleted = service.batch_delete(Request::new(request)).await;
+            deleted.unwrap().into_inner().results.remove(0)
+        };
+        let delete = || delete_ec_shard_needle_distributed(state, VolumeId(1), NeedleId(2));
+
+        // the second index does not have the delete yet
+        let _hangs = DiskQueue::of(&dirs[1]).refuse_for_test();
+        locate([vec![hanging.clone(), failing.clone()], vec![]]);
+        let result = batch_delete().await;
+        assert!(result.error.contains("try again"), "{result:?}");
+        let e = delete().await.unwrap_err();
+        assert!(is_refused(&e), "{e}");
+
+        // it does not even answer whether the needle is deleted
+        let _hangs_too = DiskQueue::of(&dirs[0]).refuse_for_test();
+        locate([vec![hanging.clone()], vec![]]);
+        let result = batch_delete().await;
+        assert!(result.error.contains("try again"), "{result:?}");
+        locate([vec![hanging.clone(), failing.clone()], vec![]]);
+        let result = batch_delete().await;
+        assert!(result.error.contains("try again"), "{result:?}");
+        failing_state.maintenance.store(false, Ordering::Relaxed);
+        let result = batch_delete().await;
+        assert_eq!((result.status, result.error.as_str()), (304, ""));
+        failing_state.maintenance.store(true, Ordering::Relaxed);
+
+        // nobody has the shard of the needle, so the holders of the others are asked
+        {
+            let mut store = state.store.write().unwrap();
+            let volume = store.find_ec_volume_mut(VolumeId(1)).unwrap();
+            volume.shards[2] = None;
+            volume.dat_file_size = 1 << 20;
+        }
+        locate([vec![], vec![hanging, failing]]);
+        let e = delete().await.unwrap_err();
+        assert!(is_refused(&e), "{e}");
+    }
+
     /// fs.verify asks every EC shard holder, so a node that does not hold the
     /// shard with the needle's bytes must fetch them from a peer, as Go does.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

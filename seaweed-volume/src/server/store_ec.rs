@@ -473,11 +473,15 @@ fn gather_intervals(fetched: Vec<io::Result<(Vec<u8>, bool)>>) -> io::Result<Opt
     if fetched.iter().any(|r| matches!(r, Ok((_, true)))) {
         return Ok(None);
     }
-    fetched
-        .into_iter()
-        .map(|r| r.map(|(buf, _)| buf))
-        .collect::<io::Result<_>>()
-        .map(Some)
+    let mut bufs = Vec::with_capacity(fetched.len());
+    let mut failed = None;
+    for read in fetched {
+        match read {
+            Ok((buf, _)) => bufs.push(buf),
+            Err(e) => disk_queue::keep_refusal(&mut failed, e),
+        }
+    }
+    failed.map_or(Ok(Some(bufs)), Err)
 }
 
 /// What one EC delete RPC carries — `VolumeEcBlobDeleteRequest` minus tonic.
@@ -600,6 +604,7 @@ pub async fn delete_ec_shard_needle_distributed(
         Ok(false) => {}
     }
 
+    let mut last_err = None;
     for shard_id in 0..total_shards {
         let Ok(shard_id) = shard_id_try_from(shard_id) else {
             continue;
@@ -607,17 +612,21 @@ pub async fn delete_ec_shard_needle_distributed(
         if shard_id == primary_shard_id {
             continue;
         }
-        if let Ok(true) =
-            delete_on_ec_shard_holders(state, &locations, &local_shards, shard_id, &target).await
+        match delete_on_ec_shard_holders(state, &locations, &local_shards, shard_id, &target).await
         {
-            return Ok(());
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(e) => disk_queue::keep_refusal(&mut last_err, e),
         }
     }
 
-    Err(io::Error::other(format!(
-        "ec volume {}: no shard holder could journal the delete",
-        vid.0
-    )))
+    let refused = last_err.filter(disk_queue::is_refused);
+    Err(refused.unwrap_or_else(|| {
+        io::Error::other(format!(
+            "ec volume {}: no shard holder could journal the delete",
+            vid.0
+        ))
+    }))
 }
 
 /// A delete whose read found the needle deleted, best effort. A holder's read
@@ -679,26 +688,26 @@ async fn forward_ec_delete_to_holders_reading_deleted(
     };
     let mut reported = false;
     let mut last_err = None;
+    let mut unknown = None;
     for addr in &holders {
-        if !matches!(
-            tokio::time::timeout(
-                EC_READ_HINT_TIMEOUT,
-                do_read_remote_ec_shard_interval(state, addr, probe),
-            )
-            .await,
-            Ok(Ok((_, true)))
-        ) {
-            continue;
+        let read = do_read_remote_ec_shard_interval(state, addr, probe);
+        match tokio::time::timeout(EC_READ_HINT_TIMEOUT, read).await {
+            Ok(Ok((_, true))) => {}
+            Ok(Err(e)) if disk_queue::is_refused(&e) => {
+                unknown = Some(e);
+                continue;
+            }
+            _ => continue,
         }
         reported = true;
         if let Err(e) = delete_on_remote_ec_shard(state, addr, &target).await {
-            last_err = Some(e);
+            disk_queue::keep_refusal(&mut last_err, e);
         }
     }
     if !reported {
         return delete_ec_shard_needle_distributed(state, vid, needle_id).await;
     }
-    last_err.map_or(Ok(()), Err)
+    last_err.map_or(Ok(()), |e| Err(unknown.unwrap_or(e)))
 }
 
 /// `doDeleteNeedleFromRemoteEcShardServers` in Go. `Ok(false)` is the
@@ -748,7 +757,7 @@ async fn delete_on_ec_shard_holders(
             }
             match delete_on_remote_ec_shard(state, addr, target).await {
                 Ok(()) => return Ok(true),
-                Err(e) => last_err = Some(e),
+                Err(e) => disk_queue::keep_refusal(&mut last_err, e),
             }
         }
     }
@@ -1831,6 +1840,7 @@ async fn read_or_recover_ec_shard_interval(
     {
         return Ok((Vec::new(), true));
     }
+    let mut refused = None;
     // Direct peer read against the cached locations for this shard.
     if let Some(sources) = map.locations.get(&shard_id)
         && !sources.is_empty()
@@ -1850,6 +1860,7 @@ async fn read_or_recover_ec_shard_interval(
                 // Reconstruction below skips this very shard, so nothing else
                 // invalidates the location that just failed.
                 mark_shard_locations_stale(state, vid);
+                refused = Some(e).filter(disk_queue::is_refused);
             }
         }
     }
@@ -1861,7 +1872,7 @@ async fn read_or_recover_ec_shard_interval(
     if result.is_ok() {
         note_ec_reconstructed_interval(iv, &result);
     }
-    result
+    result.map_err(|e| refused.unwrap_or(e))
 }
 
 /// Last resort once peers and reconstruction failed: the interval from a local
@@ -1941,9 +1952,7 @@ async fn read_remote_ec_shard_interval(
     for src in sources {
         match do_read_remote_ec_shard_interval(state, src, iv).await {
             Ok(res) => return Ok(res),
-            // the other sources do not tell what the one that refused has
-            Err(_) if last_err.as_ref().is_some_and(disk_queue::is_refused) => {}
-            Err(e) => last_err = Some(e),
+            Err(e) => disk_queue::keep_refusal(&mut last_err, e),
         }
     }
     Err(last_err.unwrap_or_else(|| {
@@ -3214,6 +3223,14 @@ mod tests {
                 .is_none()
         );
         assert!(gather_intervals(vec![failed(), Ok((vec![1], false))]).is_err());
+        let refused = || {
+            let hangs = "the disk does not answer, try again later";
+            Err(disk_queue::peer_error(hangs.to_string()))
+        };
+        for fetched in [vec![failed(), refused()], vec![refused(), failed()]] {
+            let e = gather_intervals(fetched).unwrap_err();
+            assert!(disk_queue::is_refused(&e), "{e}");
+        }
         assert_eq!(
             gather_intervals(vec![Ok((vec![1], false)), Ok((vec![2], false))]).unwrap(),
             Some(vec![vec![1], vec![2]])
