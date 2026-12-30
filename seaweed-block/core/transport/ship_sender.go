@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/recovery"
+	"github.com/seaweedfs/seaweed-block/internal/logging"
 )
 
 type LiveWriteDisposition int
@@ -93,20 +94,18 @@ func (e *BlockExecutor) FeedLiveWrite(replicaID string, lineage RecoveryLineage,
 			// Emitted only if this push wrote it; the answer comes back
 			// from the same call through bridge, sender and sink.
 			if !wrote {
-				entry := e.walShipperEntryFor(replicaID)
-				log.Printf("transport: live write not emitted replica=%s lsn=%d route=recovery shipper=%p mode=%s cursor=%d",
-					replicaID, lsn, entry.shipper, entry.shipper.Mode(), entry.shipper.Cursor())
+				logging.Debugf("transport: live write not emitted replica=%s lsn=%d route=recovery", replicaID, lsn)
 				return LiveWriteNotEmitted, nil
 			}
 			return LiveWriteEmitted, nil
 		}
 		if errors.Is(err, recovery.ErrSessionNotLiveReady) {
-			log.Printf("transport: live write retained replica=%s lsn=%d (recovery session registered but not live-ready)",
+			logging.Debugf("transport: live write retained replica=%s lsn=%d (recovery session registered but not live-ready)",
 				replicaID, lsn)
 			return LiveWriteRetained, nil
 		}
 		if errors.Is(err, ErrSinkBarrierSealed) {
-			log.Printf("transport: live write retained replica=%s lsn=%d (recovery barrier cut established)",
+			logging.Debugf("transport: live write retained replica=%s lsn=%d (recovery barrier cut established)",
 				replicaID, lsn)
 			return LiveWriteRetained, nil
 		}
@@ -124,7 +123,7 @@ func (e *BlockExecutor) FeedLiveWrite(replicaID string, lineage RecoveryLineage,
 		// claimed this live write.
 	}
 	if !allowSteady {
-		log.Printf("transport: live write retained replica=%s lsn=%d (steady disallowed; recovery will replay)",
+		logging.Debugf("transport: live write retained replica=%s lsn=%d (steady disallowed; recovery will replay)",
 			replicaID, lsn)
 		return LiveWriteRetained, nil
 	}
@@ -214,12 +213,69 @@ func (e *BlockExecutor) FeedLiveWrite(replicaID string, lineage RecoveryLineage,
 			replicaID, lsn, err)
 	}
 	if !wrote {
-		s := entry.shipper
-		log.Printf("transport: live write not emitted replica=%s lsn=%d route=steady shipper=%p current=%p mode=%s cursor=%d",
-			replicaID, lsn, s, e.WalShipperFor(replicaID), s.Mode(), s.Cursor())
+		logging.Debugf("transport: live write not emitted replica=%s lsn=%d route=steady", replicaID, lsn)
 		return LiveWriteNotEmitted, nil
 	}
 	return LiveWriteEmitted, nil
+}
+
+// ResumeLive makes the live lane to replicaID continue from endLSN, the end
+// the replica has just reported in a barrier on lineage's session: it installs
+// that session's connection as the shipper's and sends the entries above endLSN
+// through head (see WalShipper.resumeSteady). Every later write then follows in
+// order, whoever sends it: FeedLiveWrite or the shipper's timer.
+//
+// The entries go out under lineage's epoch, so the caller has made sure that
+// they are of it.
+//
+// Called by: ReplicaPeer.resumeLive, on the peer's one worker, right after the
+// barrier.
+func (e *BlockExecutor) ResumeLive(replicaID string, lineage RecoveryLineage, endLSN, head uint64) error {
+	if e.HasRecoverySession(replicaID) {
+		return fmt.Errorf("transport: resume live: replica=%s has a recovery session", replicaID)
+	}
+	conn := e.sessionConn(lineage)
+	if conn == nil {
+		return fmt.Errorf("transport: resume live: replica=%s sessionID=%d has no connection", replicaID, lineage.SessionID)
+	}
+	entry := e.walShipperEntryFor(replicaID)
+	err := entry.shipper.resumeSteady(endLSN, head, func() bool {
+		entry.emitCtxMu.Lock()
+		replaced := entry.emitConn != conn
+		entry.emitCtxMu.Unlock()
+		e.updateWalShipperEmitContext(replicaID, conn, lineage, EmitProfileSteadyMsgShip)
+		return replaced
+	})
+	if err != nil {
+		return fmt.Errorf("transport: resume live: replica=%s from lsn=%d: %w", replicaID, endLSN+1, err)
+	}
+	return nil
+}
+
+// LiveLaneOn reports whether the live lane to replicaID writes to the connection
+// of lineage's session: only then has the replica got there what the lane sent.
+func (e *BlockExecutor) LiveLaneOn(replicaID string, lineage RecoveryLineage) bool {
+	conn := e.sessionConn(lineage)
+	entry := e.walShipperEntryFor(replicaID)
+	entry.emitCtxMu.Lock()
+	defer entry.emitCtxMu.Unlock()
+	return conn != nil && entry.emitConn == conn
+}
+
+// HasRecoverySession reports whether a dual-lane recovery session has the live
+// lane to replicaID.
+func (e *BlockExecutor) HasRecoverySession(replicaID string) bool {
+	return e.dualLane != nil && e.dualLane.Bridge.HasRegisteredSession(recovery.ReplicaID(replicaID))
+}
+
+// sessionConn returns the connection of lineage's session, nil if it has none.
+func (e *BlockExecutor) sessionConn(lineage RecoveryLineage) net.Conn {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if session := e.sessions[lineage.SessionID]; session != nil && session.lineage.Epoch == lineage.Epoch {
+		return session.conn
+	}
+	return nil
 }
 
 // HasSession reports whether a session with the given SessionID is

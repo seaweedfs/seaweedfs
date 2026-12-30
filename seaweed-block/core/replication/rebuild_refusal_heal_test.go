@@ -18,7 +18,7 @@ func TestReplicaPeer_HealBegunBeforeARefusalKeepsIt(t *testing.T) {
 	release := make(chan struct{})
 	var releaseOnce sync.Once
 	releaseHeal := func() { releaseOnce.Do(func() { close(release) }) }
-	peer.setReconcile(func(context.Context) (bool, bool, string) {
+	peer.setReconcile(func(context.Context, uint64) (bool, bool, string) {
 		select {
 		case entered <- struct{}{}:
 		default:

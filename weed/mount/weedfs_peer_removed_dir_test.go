@@ -108,12 +108,16 @@ func (r *removedDirTest) removeOnFiler() {
 }
 
 func (r *removedDirTest) tell(change *filer_pb.EventNotification) {
+	r.apply(change)
+	r.wfs.metaCache.WaitForEntryInvalidations()
+}
+
+func (r *removedDirTest) apply(change *filer_pb.EventNotification) {
 	if err := r.wfs.metaCache.ApplyMetadataResponse(context.Background(), &filer_pb.SubscribeMetadataResponse{
 		Directory: "/", TsNs: time.Now().UnixNano(), EventNotification: change,
 	}, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
 		r.Error(err)
 	}
-	r.wfs.metaCache.WaitForEntryInvalidations()
 }
 
 func (r *removedDirTest) remove() {
@@ -526,6 +530,25 @@ func TestStatOfAnOpenDirectoryFollowsItsRename(t *testing.T) {
 		t.Errorf("stat before the event of a rename: %v, %d links after %v", code, attr.Nlink, time.Since(start))
 	}
 	<-told
+}
+
+// The events of the rename and of a removal after it can both be here before the
+// inode has the new name.
+func TestDirectoryRemovedRightAfterItsRenameIsARemovedOne(t *testing.T) {
+	r := newRemovedDirTest(t, false)
+	r.open()
+	r.removeOnFiler()
+	moved := removedDirEntryOf(5)
+	moved.Name = "moved"
+	applied := make(chan struct{})
+	r.wfs.SetEntryChangeListener(func(meta_cache.EntryInvalidation) { <-applied })
+	r.apply(&filer_pb.EventNotification{OldEntry: removedDirEntryOf(5), NewEntry: moved, NewParentPath: "/"})
+	r.apply(&filer_pb.EventNotification{OldEntry: moved, DeleteChunks: true})
+	close(applied)
+	r.wfs.metaCache.WaitForEntryInvalidations()
+	if attr, code := r.stat(); code != fuse.OK || attr.Nlink != 0 {
+		t.Errorf("stat of the open directory: %v, %d links", code, attr.Nlink)
+	}
 }
 
 // A directory made again at the name is the one a program has open, as far as the
