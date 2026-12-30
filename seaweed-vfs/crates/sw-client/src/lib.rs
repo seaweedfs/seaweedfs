@@ -33,8 +33,9 @@ pub mod write;
 pub const MAX_READ_BYTES: u64 = 1 << 30; /* 1 GiB */
 
 pub use filer::{
-    enforce_inode_condition, is_unavailable, seek_page, AssignVolumeOptions, Assignment, EntryPage,
-    FilerClient, FilerConfig, GrpcTls, LogPos, PatchRefused, Seek, VolumeLocation, XattrMust,
+    enforce_inode_condition, is_unavailable, seek_page, AssignVolumeOptions, Assignment,
+    EntryChange, EntryPage, FilerClient, FilerConfig, GrpcTls, LogPos, PatchRefused, Seek,
+    VolumeLocation, XattrMust,
 };
 pub use inode::{bucket_dir, in_different_buckets, new_inode, only_indexed, shown_inode};
 pub use location_cache::{LocationCache, DEFAULT_RETAIN_GENERATIONS};
