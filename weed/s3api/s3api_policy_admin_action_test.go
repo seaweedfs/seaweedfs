@@ -2,6 +2,9 @@ package s3api
 
 import (
 	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -20,6 +23,89 @@ func everyBucketPolicy(resource, cidr string) string {
 		condition = `,"Condition":{"IpAddress":{"aws:SourceIp":"` + cidr + `"}}`
 	}
 	return `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"` + resource + `"` + condition + `}]}`
+}
+
+// The Admin action made of an s3:* policy on every bucket has lost the
+// condition of the policy, so the policy decides.
+func TestConditionOfPolicyOnEveryBucketHolds(t *testing.T) {
+	const elsewhere, loopback = "10.99.99.0/24", "127.0.0.0/8"
+	ctx := context.Background()
+	for _, tt := range []struct {
+		name  string
+		cidrs []string
+		want  s3err.ErrorCode
+	}{
+		{"false", []string{elsewhere}, s3err.ErrAccessDenied},
+		{"true", []string{loopback}, s3err.ErrNone},
+		{"false and none", []string{elsewhere, ""}, s3err.ErrNone},
+	} {
+		for _, via := range []string{"inline", "managed", "group"} {
+			for _, integrated := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s via=%s integrated=%v", tt.name, via, integrated), func(t *testing.T) {
+					iam := newTestS3ApiServerWithMemoryIAM(t, []*iam_pb.Identity{{Name: "dev"}}).iam
+					if integrated {
+						iam.SetIAMIntegration(NewS3IAMIntegration(newTestIAMManager(t), ""))
+					}
+					cm := iam.credentialManager
+					user, err := cm.GetUser(ctx, "dev")
+					require.NoError(t, err)
+					user.Actions = []string{"Admin"}
+					group := &iam_pb.Group{Name: "devs", Members: []string{"dev"}}
+					for i, cidr := range tt.cidrs {
+						name := fmt.Sprintf("p%d", i)
+						doc, err := policy_engine.ParsePolicy(everyBucketPolicy("arn:aws:s3:::*", cidr))
+						require.NoError(t, err)
+						switch via {
+						case "inline":
+							require.NoError(t, cm.PutUserInlinePolicy(ctx, "dev", name, *doc))
+						case "managed":
+							require.NoError(t, cm.PutPolicy(ctx, name, *doc))
+							user.PolicyNames = append(user.PolicyNames, name)
+						case "group":
+							require.NoError(t, cm.PutPolicy(ctx, name, *doc))
+							group.PolicyNames = append(group.PolicyNames, name)
+						}
+					}
+					require.NoError(t, cm.UpdateUser(ctx, "dev", user))
+					require.NoError(t, cm.CreateGroup(ctx, group))
+
+					check := func(t *testing.T) {
+						dev := iam.lookupByIdentityName("dev")
+						require.NotNil(t, dev)
+						request := func(method string) *http.Request {
+							r := httptest.NewRequest(method, "/bucket/key", nil)
+							r.RemoteAddr = "127.0.0.1:54321"
+							return r
+						}
+						assert.Equal(t, tt.want, iam.VerifyActionPermission(request(http.MethodPut), dev, s3_constants.ACTION_WRITE, "bucket", "key"), "write")
+						assert.Equal(t, tt.want, iam.AuthorizeCopySource(request(http.MethodPut), dev, "other", "key", ""), "copy source")
+						assert.Equal(t, tt.want, iam.AuthorizeObjectDelete(request(http.MethodPost), dev, "other", "key", ""), "delete by key")
+					}
+					require.NoError(t, iam.LoadS3ApiConfigurationFromCredentialManager())
+					t.Run("loaded", check)
+					pushed, err := cm.GetUser(ctx, "dev")
+					require.NoError(t, err)
+					require.NoError(t, iam.UpsertIdentity(pushed))
+					t.Run("pushed", check)
+				})
+			}
+		}
+	}
+}
+
+// What a config file grants is no action made of a policy.
+func TestStaticAdminKeepsActionBesidesPolicies(t *testing.T) {
+	iam := newTestS3ApiServerWithMemoryIAM(t, nil).iam
+	for _, cidr := range []string{"", "10.99.99.0/24"} {
+		require.NoError(t, iam.MergeS3ApiConfiguration(&iam_pb.S3ApiConfiguration{
+			Identities: []*iam_pb.Identity{{Name: "root", Actions: []string{"Admin"}, PolicyNames: []string{"p"}}},
+			Policies:   []*iam_pb.Policy{{Name: "p", Content: everyBucketPolicy("arn:aws:s3:::*", cidr)}},
+		}, true, false))
+		root := iam.lookupByIdentityName("root")
+		require.NotNil(t, root)
+		assert.Equal(t, s3err.ErrNone, iam.VerifyActionPermission(putObjectRequest(), root, s3_constants.ACTION_WRITE, "mybucket", "file.txt"))
+		assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(iamPostRequest(""), root, "CreateUser", "new"))
+	}
 }
 
 // `weed iam` stored the Admin action for managed and group policies too.

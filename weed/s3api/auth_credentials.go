@@ -173,6 +173,19 @@ func identityForServiceAccount(parent *Identity, sa *iam_pb.ServiceAccount, cred
 	return &identity
 }
 
+// dropConditionalAdmin removes an Admin action that stands for policies which
+// allow s3:* under a condition only, so that the policies decide.
+func (identity *Identity) dropConditionalAdmin(policyNames []string, getPolicy func(string) (*iam_pb.Policy, error)) {
+	if !slices.Contains(identity.Actions, s3_constants.ACTION_ADMIN) {
+		return
+	}
+	if _, conditional := adminFromPolicies(identity.Name, policyNames, getPolicy); conditional {
+		identity.Actions = slices.DeleteFunc(identity.Actions, func(action Action) bool {
+			return action == s3_constants.ACTION_ADMIN
+		})
+	}
+}
+
 func (identity *Identity) belongsTo(parent *Identity) bool {
 	return identity == parent || identity != nil && identity.serviceAccountParent == parent
 }
@@ -901,15 +914,12 @@ func (iam *IdentityAccessManagement) ReplaceS3ApiConfiguration(config *iam_pb.S3
 	for _, policy := range config.Policies {
 		policies[policy.Name] = policy
 	}
-	groups := make(map[string]*iam_pb.Group)
-	userGroupsMap := make(map[string][]string)
-	for _, g := range config.Groups {
-		groups[g.Name] = g
-		if !g.Disabled {
-			for _, member := range g.Members {
-				userGroupsMap[member] = append(userGroupsMap[member], g.Name)
-			}
+	groups, userGroupsMap := indexGroups(config.Groups)
+	getPolicy := func(name string) (*iam_pb.Policy, error) {
+		if policy, ok := policies[name]; ok {
+			return policy, nil
 		}
+		return nil, fmt.Errorf("policy not found: %s", name)
 	}
 	for _, ident := range config.Identities {
 		glog.V(3).Infof("loading identity %s (disabled=%v)", ident.Name, ident.Disabled)
@@ -932,6 +942,7 @@ func (iam *IdentityAccessManagement) ReplaceS3ApiConfiguration(config *iam_pb.S3
 		for _, action := range ident.Actions {
 			t.Actions = append(t.Actions, Action(action))
 		}
+		t.dropConditionalAdmin(policyNamesOf(t, userGroupsMap, groups), getPolicy)
 		for _, cred := range ident.Credentials {
 			t.Credentials = append(t.Credentials, &Credential{
 				AccessKey: cred.AccessKey,
@@ -1091,6 +1102,19 @@ func (iam *IdentityAccessManagement) MergeS3ApiConfiguration(config *iam_pb.S3Ap
 	}
 	iam.m.RUnlock()
 
+	replacesGroups := isFullState || config.Groups != nil
+	mergedGroups, mergedUserGroups := indexGroups(config.Groups)
+	pushedPolicies := make(map[string]*iam_pb.Policy, len(config.Policies))
+	for _, policy := range config.Policies {
+		pushedPolicies[policy.Name] = policy
+	}
+	getPolicy := func(name string) (*iam_pb.Policy, error) {
+		if policy, ok := pushedPolicies[name]; ok {
+			return policy, nil
+		}
+		return iam.GetPolicy(name)
+	}
+
 	// Process accounts from dynamic config (can add new accounts)
 	for _, account := range config.Accounts {
 		if _, exists := accounts[account.Id]; !exists {
@@ -1157,6 +1181,14 @@ func (iam *IdentityAccessManagement) MergeS3ApiConfiguration(config *iam_pb.S3Ap
 
 		for _, action := range ident.Actions {
 			t.Actions = append(t.Actions, Action(action))
+		}
+		// What a config file grants is no action made of a policy.
+		if !fromStaticFile {
+			attached := iam.attachedPolicyNames(t)
+			if replacesGroups {
+				attached = policyNamesOf(t, mergedUserGroups, mergedGroups)
+			}
+			t.dropConditionalAdmin(attached, getPolicy)
 		}
 		for _, cred := range ident.Credentials {
 			t.Credentials = append(t.Credentials, &Credential{
@@ -1321,17 +1353,7 @@ func (iam *IdentityAccessManagement) MergeS3ApiConfiguration(config *iam_pb.S3Ap
 	// Groups: a full snapshot is authoritative, even when empty (last group
 	// deleted). Partial updates pass nil Groups and preserve existing state;
 	// static config files never carry groups (stripped at load).
-	if isFullState || config.Groups != nil {
-		mergedGroups := make(map[string]*iam_pb.Group)
-		mergedUserGroups := make(map[string][]string)
-		for _, g := range config.Groups {
-			mergedGroups[g.Name] = g
-			if !g.Disabled {
-				for _, member := range g.Members {
-					mergedUserGroups[member] = append(mergedUserGroups[member], g.Name)
-				}
-			}
-		}
+	if replacesGroups {
 		iam.groups = mergedGroups
 		iam.userGroups = mergedUserGroups
 	}
@@ -3088,13 +3110,32 @@ func (iam *IdentityAccessManagement) attachedPolicyNames(identity *Identity) []s
 	iam.m.RLock()
 	defer iam.m.RUnlock()
 
+	return policyNamesOf(identity, iam.userGroups, iam.groups)
+}
+
+func policyNamesOf(identity *Identity, userGroups map[string][]string, groups map[string]*iam_pb.Group) []string {
 	names := slices.Clone(identity.PolicyNames)
-	for _, groupName := range iam.userGroups[identity.Name] {
-		if g, exists := iam.groups[groupName]; exists && !g.Disabled {
+	for _, groupName := range userGroups[identity.Name] {
+		if g, exists := groups[groupName]; exists && !g.Disabled {
 			names = append(names, g.PolicyNames...)
 		}
 	}
 	return names
+}
+
+// indexGroups returns the groups by name and the enabled ones of each user.
+func indexGroups(list []*iam_pb.Group) (groups map[string]*iam_pb.Group, userGroups map[string][]string) {
+	groups = make(map[string]*iam_pb.Group)
+	userGroups = make(map[string][]string)
+	for _, g := range list {
+		groups[g.Name] = g
+		if !g.Disabled {
+			for _, member := range g.Members {
+				userGroups[member] = append(userGroups[member], g.Name)
+			}
+		}
+	}
+	return groups, userGroups
 }
 
 // extractSessionToken returns the request's session token, whichever transport
