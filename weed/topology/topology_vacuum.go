@@ -456,7 +456,8 @@ func (t *Topology) vacuumOneVolumeLayout(grpcDialOption grpc.DialOption, volumeL
 }
 
 // mayNeedVacuum tells whether the servers are to be asked for the garbage of a
-// volume. Half the threshold leaves room for bytes that no index counts.
+// volume. Half the threshold leaves room for bytes in the .dat that no index
+// counts, as after a failed write of the index: as many as the content has.
 func mayNeedVacuum(locationList *VolumeLocationList, vid needle.VolumeId, garbageThreshold float64) bool {
 	for _, dn := range locationList.list {
 		if v, err := dn.GetVolumesById(vid); err != nil || maxGarbageRatio(v) >= garbageThreshold/2 {
