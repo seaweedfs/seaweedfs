@@ -299,6 +299,20 @@ func (s3a *S3ApiServer) healVersionsPointer(bucket, object string) error {
 	// Reuse the read-path heal so behaviour stays identical: it will
 	// repair the pointer to the newest remaining version, or clear it
 	// when nothing valid remains.
-	_, healErr := s3a.healStaleLatestVersionPointer(bucket, object, versionsEntry, latestFile)
-	return healErr
+	if _, healErr := s3a.healStaleLatestVersionPointer(bucket, object, versionsEntry, latestFile); healErr != nil {
+		return healErr
+	}
+	// The heal also succeeds when it answered the read but left the pointer
+	// alone, e.g. while the write owner is away.
+	liveEntry, err := s3a.getObjectScopedEntryRoutedByKey(bucket, object, bucketDir, versionsObjectPath)
+	if err != nil {
+		if isObjectEntryMiss(err) {
+			return nil
+		}
+		return fmt.Errorf("re-read .versions entry %s/%s: %w", bucket, object, err)
+	}
+	if string(liveEntry.Extended[s3_constants.ExtLatestVersionFileNameKey]) == latestFile {
+		return fmt.Errorf("latest pointer of %s/%s still names the missing %s", bucket, object, latestFile)
+	}
+	return nil
 }

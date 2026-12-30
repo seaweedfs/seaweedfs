@@ -176,3 +176,36 @@ func TestLatestPointerRepairGoesByTheOwner(t *testing.T) {
 		}
 	}
 }
+
+// A repair that was skipped while the owner is away stays queued.
+func TestReconcilerKeepsAPointerItCouldNotRepair(t *testing.T) {
+	old := time.Now().Add(-3 * staleVersionPointerGrace)
+	pointerId, presentId := invertedVersionId(old), invertedVersionId(old.Add(-time.Minute))
+	s3a, f := newHealPointerServer(t, &filer_pb.Entry{Extended: map[string][]byte{
+		s3_constants.ExtLatestVersionIdKey:       []byte(pointerId),
+		s3_constants.ExtLatestVersionFileNameKey: []byte("v_" + pointerId),
+	}}, presentId)
+	owner := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{}}
+	for path, entry := range f.entries {
+		owner.entries[path] = proto.Clone(entry).(*filer_pb.Entry)
+	}
+	ownerAddr := startFakeFiler(t, owner)
+	s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, ownerAddr)
+	s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{ownerAddr}, 1)
+	s3a.versionsHealQueue = newVersionsHealQueue()
+	s3a.versionsHealQueue.Enqueue("b", "k")
+
+	s3a.unreachableOwners.Store(ownerAddr, time.Now().Add(time.Hour))
+	s3a.drainVersionsHealQueue()
+	require.Equal(t, 1, s3a.versionsHealQueue.Len())
+
+	s3a.unreachableOwners.Delete(ownerAddr)
+	for _, c := range s3a.versionsHealQueue.pending {
+		c.nextRetry = time.Now()
+	}
+	s3a.drainVersionsHealQueue()
+	require.Equal(t, 0, s3a.versionsHealQueue.Len())
+	owner.mu.Lock()
+	defer owner.mu.Unlock()
+	require.Equal(t, presentId, string(owner.entries["/buckets/b/k"+s3_constants.VersionsFolder].Extended[s3_constants.ExtLatestVersionIdKey]))
+}
