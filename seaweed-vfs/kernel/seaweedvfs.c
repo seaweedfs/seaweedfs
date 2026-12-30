@@ -117,6 +117,7 @@ struct swvfs_request {
 	void *data; /* READ reply buffer, or NULL */
 	u32 max_data;
 	struct swvfs_inode *si; /* the reply says if its changes are saved */
+	s64 session; /* daemon connection that was asked */
 	bool on_pending;
 	bool on_inflight;
 	bool answered;
@@ -365,6 +366,7 @@ static int swvfs_submit(struct swvfs_request *r)
 	}
 	r->tag = atomic64_inc_return(&swvfs_tag);
 	r->req.tag = r->tag;
+	r->session = atomic64_read(&swvfs_stat_connects);
 	r->start = jiffies;
 	atomic64_inc(&swvfs_stats[r->req.op < SWVFS_NR_OPS ? r->req.op : 0]
 			      .submitted);
@@ -527,8 +529,9 @@ static void swvfs_invalidate(u64 ino)
 }
 
 /* The daemon shares its buffers between the mounts, so what a flush through one
- * saved, or a push before it exits, counts for all. */
-static void swvfs_saved(u64 ino, const struct swvfs_reply *hdr)
+ * saved, or a push before it exits, counts for all. Only while that daemon is
+ * connected: the next one starts over. */
+static void swvfs_saved(u64 ino, const struct swvfs_reply *hdr, s64 session)
 {
 	struct swvfs_mount *m;
 
@@ -539,7 +542,9 @@ static void swvfs_saved(u64 ino, const struct swvfs_reply *hdr)
 		if (!inode)
 			continue;
 		mutex_lock(&swvfs_lock);
-		swvfs_note_saved(SWVFS_I(inode), hdr);
+		if (swvfs_connected &&
+		    session == atomic64_read(&swvfs_stat_connects))
+			swvfs_note_saved(SWVFS_I(inode), hdr);
 		mutex_unlock(&swvfs_lock);
 		iput(inode);
 	}
@@ -603,7 +608,8 @@ static ssize_t swvfs_dev_write(struct file *f, const char __user *buf,
 	 * inode in hdr.attr.ino, not a reply. */
 	if (hdr.tag == 0) {
 		if (hdr.nentries == SWVFS_SAVED)
-			swvfs_saved(hdr.attr.ino, &hdr);
+			swvfs_saved(hdr.attr.ino, &hdr,
+				    atomic64_read(&swvfs_stat_connects));
 		else
 			swvfs_invalidate(hdr.attr.ino);
 		return len;
@@ -2547,7 +2553,7 @@ static int swvfs_buffer_op(struct file *file, u32 op)
 	err = swvfs_send(r);
 	if (!err && r->reply.nentries == SWVFS_SAVED &&
 	    !list_is_singular(&swvfs_mounts))
-		swvfs_saved(inode->i_ino, &r->reply);
+		swvfs_saved(inode->i_ino, &r->reply, r->session);
 	swvfs_free_req(r);
 	return err;
 }
