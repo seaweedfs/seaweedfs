@@ -2,6 +2,7 @@ package storage
 
 import (
 	"os"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -64,17 +65,24 @@ func TestLookupInAnIndexThatCannotBeRead(t *testing.T) {
 			_, err = v.doDeleteRequest(newEmptyNeedle(1))
 			require.Error(t, err, "a delete")
 			require.Error(t, (&VolumeFileScanner4ReadAll{V: v}).VisitNeedle(stored, int64(super_block.SuperBlockSize), nil, nil), "a scan of all files")
+
+			// The compaction counts what ends it. Another error than one of the disk
+			// would end the count of those.
+			v.checkReadWriteError(syscall.EIO)
 			require.Error(t, (&VolumeFileScanner4Vacuum{v: v}).VisitNeedle(stored, int64(super_block.SuperBlockSize), nil, nil), "a vacuum")
 			_, err = v.liveRecordsNotReached(&VolumeFileScanner4Vacuum{v: v})
 			require.Error(t, err, "a vacuum of a damaged volume")
+			_, failures, _ := v.getIoErrorState()
+			require.EqualValues(t, 1, failures)
+
 			if !v.IsReadOnly() {
+				datSize, _, err := v.DataBackend.GetStat()
+				require.NoError(t, err)
+				idxSize := v.nm.IndexFileSize()
 				other := newRandomNeedle(1)
 				other.Cookie = stored.Cookie + 1
 				_, _, _, err = v.writeNeedle2(other, true, false, false)
 				require.Error(t, err, "a write with another cookie")
-
-				datSize, _, err := v.DataBackend.GetStat()
-				require.NoError(t, err)
 				blob := make([]byte, needle.GetActualSize(stored.Size, v.Version()))
 				_, err = v.DataBackend.ReadAt(blob, int64(super_block.SuperBlockSize))
 				require.NoError(t, err)
@@ -82,6 +90,7 @@ func TestLookupInAnIndexThatCannotBeRead(t *testing.T) {
 				after, _, err := v.DataBackend.GetStat()
 				require.NoError(t, err)
 				require.Equal(t, datSize, after, "nothing is appended")
+				require.Equal(t, idxSize, v.nm.IndexFileSize())
 			}
 		})
 	}

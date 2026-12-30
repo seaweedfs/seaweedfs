@@ -892,7 +892,7 @@ func (scanner *VolumeFileScanner4Vacuum) VisitNeedle(n *needle.Needle, offset in
 		}
 		scanner.resumed[offset] = true
 	}
-	nv, ok, err := scanner.v.lookup(n.Id)
+	nv, ok, err := scanner.v.searchIndex(n.Id)
 	glog.V(4).Infoln("needle expected offset ", offset, "ok", ok, "nv", nv)
 	if err != nil || !ok || nv.Offset.ToActualOffset() != offset {
 		return err
@@ -1011,7 +1011,7 @@ func (v *Volume) liveRecordsNotReached(scanner *VolumeFileScanner4Vacuum) ([]nee
 	defer indexFile.Close()
 	var records []needle_map.NeedleValue
 	err = idx2.WalkIndexFile(indexFile, 0, func(key NeedleId, offset Offset, size Size) error {
-		nv, ok, err := v.lookup(key)
+		nv, ok, err := v.searchIndex(key)
 		if err == nil && ok && nv.Offset == offset && isLiveIndexEntry(nv.Offset, nv.Size) && !scanner.reached(key, offset.ToActualOffset()) {
 			records = append(records, *nv)
 		}

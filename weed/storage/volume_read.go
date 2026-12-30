@@ -60,6 +60,14 @@ type verifiedNeedle struct {
 // lookup is v.nm.Get with the error of an index that could not be read, which does
 // not tell that the needle is gone.
 func (v *Volume) lookup(id NeedleId) (nv *needle_map.NeedleValue, ok bool, err error) {
+	if nv, ok, err = v.searchIndex(id); err != nil {
+		v.checkReadWriteError(err)
+	}
+	return nv, ok, err
+}
+
+// searchIndex is lookup for a caller that counts the error itself.
+func (v *Volume) searchIndex(id NeedleId) (nv *needle_map.NeedleValue, ok bool, err error) {
 	switch nm := v.nm.(type) {
 	case *SortedFileNeedleMap:
 		// The index of a read-only volume is a file: the lookup is one of the reads
@@ -74,9 +82,6 @@ func (v *Volume) lookup(id NeedleId) (nv *needle_map.NeedleValue, ok bool, err e
 		nv, ok, err = nm.lookup(id)
 	default:
 		nv, ok = v.nm.Get(id)
-	}
-	if err != nil {
-		v.checkReadWriteError(err)
 	}
 	return nv, ok, err
 }
