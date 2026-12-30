@@ -2631,6 +2631,12 @@ func setStoredChecksumHeaders(w http.ResponseWriter, r *http.Request, entry *fil
 		return
 	}
 	w.Header().Set(string(algoName), string(checksumVal))
+	setChecksumType(w, entry)
+}
+
+// setChecksumType names the type of the object's checksum, which AWS answers
+// with the checksum of a part as well.
+func setChecksumType(w http.ResponseWriter, entry *filer_pb.Entry) {
 	if checksumType := entry.Extended[s3_constants.ExtChecksumType]; len(checksumType) > 0 {
 		w.Header().Set(s3_constants.AmzChecksumType, string(checksumType))
 	}
@@ -2685,6 +2691,7 @@ func (s3a *S3ApiServer) setResponseHeaders(w http.ResponseWriter, r *http.Reques
 			if algoName, ok := entry.Extended[s3_constants.ExtChecksumAlgorithm]; ok {
 				if _, part, _ := s3a.getMultipartInfo(entry, partNumber); part != nil && part.Checksum != "" {
 					w.Header().Set(string(algoName), part.Checksum)
+					setChecksumType(w, entry)
 				}
 			}
 		}
