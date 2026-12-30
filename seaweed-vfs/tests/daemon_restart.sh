@@ -66,6 +66,11 @@ u.urlopen(u.Request(sys.argv[2], data=b"new" if sys.argv[1] == "PUT" else None, 
         "$1" "http://127.0.0.1:$FILER_PORT/$2" || die "$1 $2"
 }
 
+weed_shell() { # command
+    echo "$1" | "$WEED_BIN" shell -master="127.0.0.1:$MASTER_PORT" -filer="127.0.0.1:$FILER_PORT" \
+        >"$W/shell.log" 2>&1 || die "$1: $(tail -n 3 "$W/shell.log")"
+}
+
 # The files are open in a process that starts no others: a child would close its
 # copies of the descriptors, which saves the files.
 cat >"$W/writer.py" <<'P'
@@ -212,6 +217,14 @@ for transport in "" "--io-uring"; do
         does ok truncate "${t}$a" 100
         does ok fsync "${t}$b"
     done
+    # A cut is saved through the name it was made by, if the written one is gone.
+    does ok open "${t}stop-m"
+    does ok write "${t}stop-m" 100
+    does ok fsync "${t}stop-m"
+    ln "$M/${t}stop-m" "$M/${t}stop-n"
+    does ok open "${t}stop-n"
+    elsewhere DELETE "${t}stop-m"
+    does ok truncate "${t}stop-n" 10
     kill "$swkd"
     wait "$swkd"
     check "sw-kd saved all" $? 0
@@ -219,8 +232,7 @@ for transport in "" "--io-uring"; do
     content "${t}stop-a" 100000
     content "${t}stop-b" 20000000
     content "${t}stop-c" 3000
-    check "${t}stop-d has what was written to both names" "$(cmp "$M/${t}stop-d" \
-        <(head -c 1000 /dev/zero | tr '\0' e; head -c 99000 /dev/zero | tr '\0' d) 2>&1)" ""
+    content "${t}stop-d" 100000
     check "${t}stop-f has zeros after the cut" "$(cmp "$M/${t}stop-f" \
         <(head -c 10 /dev/zero | tr '\0' f; head -c 99990 /dev/zero) 2>&1)" ""
     check "${t}stop-g has what was written after the cut" "$(cmp "$M/${t}stop-g" \
@@ -229,6 +241,9 @@ for transport in "" "--io-uring"; do
         check "${t}stop-$f has zeros after the cut" "$(cmp "$M/${t}stop-$f" \
             <(head -c 10 /dev/zero | tr '\0' $f; head -c 90 /dev/zero) 2>&1)" ""
     done
+    check "${t}stop-n is cut" "$(cat "$M/${t}stop-n")" mmmmmmmmmm
+    does ok close "${t}stop-n"
+    file close "${t}stop-m"
     does ok write "${t}stop-a" 100000
     does ok fsync "${t}stop-a"
     content "${t}stop-a" 200000
@@ -236,6 +251,84 @@ for transport in "" "--io-uring"; do
         does ok fsync "${t}stop-$f"
         does ok close "${t}stop-$f"
     done
+
+    # The names of a file share what is not saved.
+    does ok open "${t}name-a"
+    ln "$M/${t}name-a" "$M/${t}name-b"
+    does ok open "${t}name-b"
+    does ok write "${t}name-a" 100
+    content "${t}name-a" 100
+    check "the other name shows the write" "$(cmp "$M/${t}name-a" "$M/${t}name-b" 2>&1)" ""
+    check "and the size" "$(stat -c %s "$M/${t}name-b")" 100
+    does ok write "${t}name-b" 50
+    both=$(printf '%050d%050d' 0 0 | sed 's/^0\{50\}/'"$(printf '%050d' 0 | tr 0 b)"'/; s/0/a/g')
+    check "the first name shows a write to the other" "$(cat "$M/${t}name-a")" "$both"
+    # What was written through a name that goes stays with the others.
+    rm "$M/${t}name-a"
+    does ok fsync "${t}name-a"
+    does ok close "${t}name-a"
+    does ok close "${t}name-b"
+    check "a removed name leaves its writes" "$(cat "$M/${t}name-b")" "$both"
+    does ok open "${t}name-c"
+    ln "$M/${t}name-c" "$M/${t}name-d"
+    does ok write "${t}name-c" 100
+    echo over >"$M/${t}name-e"
+    mv "$M/${t}name-e" "$M/${t}name-c"
+    does ok close "${t}name-c"
+    check "so does a replaced one" "$(cat "$M/${t}name-d")" "$(printf '%0100d' 0 | tr 0 c)"
+    check "which has the new file" "$(cat "$M/${t}name-c")" over
+
+    # The files of a copied bucket have the numbers of the original.
+    b="$M/buckets/${t}orig"
+    mkdir -p "$b"
+    printf 'old' >"$b/f"
+    weed_shell "fs.meta.save -o $W/${t}meta /buckets/${t}orig"
+    python3 -c 'import sys
+data = open(sys.argv[1], "rb").read()
+open(sys.argv[1], "wb").write(data.replace(b"orig", b"copy"))' "$W/${t}meta"
+    weed_shell "fs.meta.load $W/${t}meta"
+    does ok open "buckets/${t}orig/f"
+    does ok open "$M2/buckets/${t}copy/f"
+    check "both have one number" "$(stat -c %i "$b/f")" "$(stat -c %i "$M2/buckets/${t}copy/f")"
+    does ok write "buckets/${t}orig/f" 5
+    check "a write does not show in the copy" "$(cat "$M2/buckets/${t}copy/f")" old
+    mv "$M/buckets" "$M/${t}archive" 2>"$W/mv.log"
+    check "the buckets do not move from under a write" "$(grep -o "resource busy" "$W/mv.log")" "resource busy"
+    does ok write "$M2/buckets/${t}copy/f" 4
+    does ok fsync "buckets/${t}orig/f"
+    does ok close "buckets/${t}orig/f"
+    does ok close "$M2/buckets/${t}copy/f"
+    check "each has what was written to it" \
+        "$(cat "$b/f") $(cat "$M2/buckets/${t}copy/f")" "fffff ffff"
+
+    # A file that is open and saved shows what another client then writes. The
+    # changes are told in their order.
+    does ok open "${t}saved-a"
+    does ok write "${t}saved-a" 100
+    does ok fsync "${t}saved-a"
+    echo old >"$M/${t}marker"
+    check "marker" "$(cat "$M/${t}marker")" old
+    elsewhere PUT "${t}saved-a?op=append"
+    elsewhere PUT "${t}marker"
+    until_true $$ "" grep -q new "$M/${t}marker"
+    check "a saved file shows an append elsewhere" "$(tail -c 5 "$M/${t}saved-a")" aanew
+    does ok close "${t}saved-a"
+    # One that was being written when the append came shows it once it is saved.
+    does ok open "${t}saved-b"
+    does ok write "${t}saved-b" 100
+    does ok fsync "${t}saved-b"
+    does ok seek "${t}saved-b" 0
+    does ok write "${t}saved-b" 10
+    echo old >"$M/${t}marker"
+    check "marker" "$(cat "$M/${t}marker")" old
+    elsewhere PUT "${t}saved-b?op=append"
+    elsewhere PUT "${t}marker"
+    until_true $$ "" grep -q new "$M/${t}marker"
+    check "a file being written does not show it" "$(cat "$M/${t}saved-b")" "$(printf '%0100d' 0 | tr 0 b)"
+    does ok fsync "${t}saved-b"
+    until_true $$ "" grep -q new "$M/${t}saved-b"
+    does ok close "${t}saved-b"
+    check "a saved file shows both writes" "$(cat "$M/${t}saved-b")" "$(printf '%0100d' 0 | tr 0 b)new"
 
     # A flush that finds the file replaced drops what all have written.
     does ok open "${t}gone-a"
@@ -248,7 +341,7 @@ for transport in "" "--io-uring"; do
     does ok fsync "$M2/${t}gone-a"
     does ok close "$M2/${t}gone-a"
     file close "${t}gone-a"
-    # The same if the flush is of the new file, which can then be written.
+    # What another name still has is saved there, and the new file can be written.
     does ok open "${t}gone-f"
     ln "$M/${t}gone-f" "$M/${t}gone-g"
     does ok open "${t}gone-g"
@@ -260,11 +353,11 @@ for transport in "" "--io-uring"; do
     does ok write "$M2/${t}gone-f" 100
     does ok close "$M2/${t}gone-f"
     content "../mnt2/${t}gone-f" 100
-    does ESTALE fsync "${t}gone-g"
-    does EIO fsync "${t}gone-f"
-    does ok fsync "${t}gone-f"
-    file close "${t}gone-f"
-    file close "${t}gone-g"
+    does ok fsync "${t}gone-g"
+    does ok close "${t}gone-f"
+    does ok close "${t}gone-g"
+    check "${t}gone-g has what was written to ${t}gone-f" "$(cat "$M/${t}gone-g")" \
+        "$(printf '%0100d' 0 | tr 0 f)"
     # And if the new file is written before any flush.
     does ok open "${t}gone-h"
     does ok write "${t}gone-h" 200
@@ -354,7 +447,7 @@ for transport in "" "--io-uring"; do
     does ok open-to-read "$M2/${t}kill-k"
     does ok lock "$M2/${t}kill-k"
     does ok unlock "$M2/${t}kill-k"
-    # A flush of one name says nothing of what was written through the other.
+    # A flush of one name saves what was written through the other.
     does ok open "${t}kill-h"
     ln "$M/${t}kill-h" "$M/${t}kill-i"
     does ok open "${t}kill-i"
@@ -388,9 +481,10 @@ for transport in "" "--io-uring"; do
     does ok close "${t}kill-k"
     does ok close "$M2/${t}kill-k"
     content "${t}kill-k" 100000
-    does EIO fsync "${t}kill-h"
+    does ok fsync "${t}kill-h"
     does ok close "${t}kill-h"
-    does EIO close "${t}kill-i"
+    does ok close "${t}kill-i"
+    content "${t}kill-h" 100000
     # Who opens the file later is not told of it.
     does ok open "${t}kill-b"
     does ok write "${t}kill-b" 1000
