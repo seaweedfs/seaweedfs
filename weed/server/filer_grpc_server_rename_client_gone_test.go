@@ -2,6 +2,7 @@ package weed_server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"testing"
@@ -85,5 +86,64 @@ func TestStreamRenameEndsWithoutItsClient(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// brokenRenameStream fails its responses from the one numbered broken on, while
+// its context is not canceled yet.
+type brokenRenameStream struct {
+	canceledRenameStream
+	broken, sent int
+}
+
+var errRenameStreamBroken = errors.New("the stream is broken")
+
+func (s *brokenRenameStream) Send(*filer_pb.StreamRenameEntryResponse) error {
+	if s.sent++; s.sent >= s.broken {
+		return errRenameStreamBroken
+	}
+	return nil
+}
+
+func TestStreamRenameEndsWithoutItsStream(t *testing.T) {
+	const mount = 77
+	for broken := 1; broken <= 4; broken++ {
+		t.Run(fmt.Sprintf("from response %d", broken), func(t *testing.T) {
+			store := newRenameTestStore()
+			store.entries["/ckpt"] = newDirectoryEntry("/ckpt", 100)
+			store.entries["/ckpt/tmp"] = newDirectoryEntry("/ckpt/tmp", 101)
+			store.entries["/ckpt/tmp/w"] = fileEntryWithChunk("/ckpt/tmp/w", 102, "1,0a01")
+			queue := &captureQueue{}
+			swapNotificationQueue(t, queue)
+			f := newRenameTestFiler(t, store)
+			server := &FilerServer{filer: f, entryLockTable: util.NewLockTable[util.FullPath]()}
+
+			stream := &brokenRenameStream{canceledRenameStream: canceledRenameStream{ctx: context.Background()}, broken: broken}
+			err := server.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
+				OldDirectory: "/ckpt", OldName: "tmp", NewDirectory: "/ckpt", NewName: "step-1",
+				Signatures: []int32{mount},
+			}, stream)
+			if !errors.Is(err, errRenameStreamBroken) {
+				t.Errorf("StreamRenameEntry = %v, want why the client was not answered", err)
+			}
+			if stream.sent != broken {
+				t.Errorf("%d responses were tried, want none after the one that failed, %d", stream.sent, broken)
+			}
+			if _, err := f.FindEntry(context.Background(), "/ckpt/step-1/w"); err != nil {
+				t.Errorf("the file under its new name: %v", err)
+			}
+			if _, err := f.FindEntry(context.Background(), "/ckpt/tmp/w"); !errors.Is(err, filer_pb.ErrNotFound) {
+				t.Errorf("the file under its old name: %v, want not found", err)
+			}
+			events := queue.snapshot()
+			if len(events) != 2 {
+				t.Errorf("%d events, want 2", len(events))
+			}
+			for _, event := range events {
+				if slices.Contains(event.notification.Signatures, mount) {
+					t.Errorf("the client is not sent the event of %s, whose response it missed", event.key)
+				}
+			}
+		})
 	}
 }
