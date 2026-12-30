@@ -32,17 +32,22 @@ var holdDir = "/var/lib/sw-block/holds"
 // hostSetupFile is there on a server where `sw-block host` starts the volumes.
 var hostSetupFile = "/etc/sw-block/host.json"
 
+// byHand: a named volume without a wish, on a server with `sw-block host`.
+func (f *flags) byHand() (bool, error) {
+	if f.namedVolume == "" || f.wishFile != "" {
+		return false, nil
+	}
+	_, err := os.Lstat(hostSetupFile)
+	return !errors.Is(err, os.ErrNotExist), err
+}
+
 // startedByHand refuses a named volume's start without a wish on such a server:
 // a volume beside its one starter would have a wish that says something else.
 func (f *flags) startedByHand() *workspaceExit {
-	if f.wishFile != "" {
+	byHand, err := f.byHand()
+	if !byHand {
 		return nil
 	}
-	_, err := os.Lstat(hostSetupFile)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	f.durableRoot, f.disk = "", nil // the last exit there is of a run that the program started
 	return &workspaceExit{code: exitWorkspaceSuperseded, reason: "started_by_hand",
 		detail: fmt.Sprintf("%s is there (error: %v): on this server only `sw-block host` starts named volumes; nothing was opened or created", hostSetupFile, err)}
 }
