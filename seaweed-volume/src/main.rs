@@ -1212,12 +1212,52 @@ fn grpc_incoming(
 ) -> impl tokio_stream::Stream<Item = std::io::Result<tokio::net::TcpStream>> {
     futures::stream::unfold(listener, |listener| async move {
         let (tcp_stream, _) = accept_next("gRPC", || listener.accept()).await;
+        set_grpc_ack_timeout(&tcp_stream);
         Some((Ok(tcp_stream), listener))
     })
 }
 
 /// grpc-go's default ConnectionTimeout, which bounds a Go server's handshake.
 const GRPC_TLS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Has the kernel end the connection once what was sent stays unacknowledged for
+/// GRPC_KEEPALIVE_TIMEOUT, as the Go listeners do. The probes of an idle one are
+/// repeated every second, so that a single lost packet does not end it.
+#[cfg(target_os = "linux")]
+fn set_grpc_ack_timeout(stream: &tokio::net::TcpStream) {
+    use std::os::fd::AsRawFd;
+    let ack_timeout = GRPC_KEEPALIVE_TIMEOUT.as_millis() as libc::c_int;
+    let options: [(libc::c_int, libc::c_int, libc::c_int); 5] = [
+        (libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 15),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 1),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 9),
+        (libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT, ack_timeout),
+    ];
+    for (level, name, value) in options {
+        // SAFETY: the stream owns the descriptor, and value outlives the call.
+        let ret = unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                level,
+                name,
+                std::ptr::from_ref(&value).cast(),
+                std::mem::size_of_val(&value) as libc::socklen_t,
+            )
+        };
+        if ret != 0 {
+            let e = std::io::Error::last_os_error();
+            tracing::debug!(
+                "set the acknowledgement timeout of a gRPC connection: {}",
+                e
+            );
+            return;
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_grpc_ack_timeout(_stream: &tokio::net::TcpStream) {}
 
 /// Each handshake runs on its own task, so a peer that connects and stays
 /// silent holds up no other connection, as with a Go gRPC server.
@@ -1235,6 +1275,7 @@ fn grpc_tls_incoming(
                 _ = tx.closed() => return,
                 accepted = accept_next("gRPC", || listener.accept()) => accepted,
             };
+            set_grpc_ack_timeout(&tcp_stream);
             let tls_acceptor = tls_acceptor.clone();
             let tx = tx.clone();
             tokio::spawn(async move {
@@ -1551,6 +1592,41 @@ mod tests {
             .unwrap()
     }
 
+    #[cfg(target_os = "linux")]
+    fn assert_grpc_ack_timeout(stream: &tokio::net::TcpStream) {
+        use std::os::fd::AsRawFd;
+        for (name, want) in [
+            (libc::TCP_USER_TIMEOUT, 20_000),
+            (libc::TCP_KEEPIDLE, 15),
+            (libc::TCP_KEEPINTVL, 1),
+        ] {
+            let mut got: libc::c_int = 0;
+            let mut len = std::mem::size_of_val(&got) as libc::socklen_t;
+            // SAFETY: got and len are valid for the call, and len is got's size.
+            let ret = unsafe {
+                libc::getsockopt(
+                    stream.as_raw_fd(),
+                    libc::IPPROTO_TCP,
+                    name,
+                    std::ptr::from_mut(&mut got).cast(),
+                    &mut len,
+                )
+            };
+            assert_eq!((ret, got), (0, want), "TCP option {}", name);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_grpc_incoming_sets_the_ack_timeout() {
+        use tokio_stream::StreamExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut incoming = std::pin::pin!(super::grpc_incoming(listener));
+        let _client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        assert_grpc_ack_timeout(&incoming.next().await.unwrap().unwrap());
+    }
+
     #[tokio::test]
     async fn test_grpc_tls_incoming_serves_past_a_silent_peer() {
         use tokio_stream::StreamExt;
@@ -1587,10 +1663,13 @@ mod tests {
                 .await
         });
         let served = tokio::time::timeout(std::time::Duration::from_secs(5), incoming.next()).await;
-        assert!(
-            matches!(served, Ok(Some(Ok(_)))),
-            "the handshake waited behind a silent peer"
-        );
+        let Ok(Some(Ok(served))) = served else {
+            panic!("the handshake waited behind a silent peer");
+        };
+        #[cfg(target_os = "linux")]
+        assert_grpc_ack_timeout(served.get_ref().0);
+        #[cfg(not(target_os = "linux"))]
+        drop(served);
         client.await.unwrap().unwrap();
     }
 
