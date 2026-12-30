@@ -298,6 +298,50 @@ func TestDirectoryLookedUpBeforeTheEventOfItsRemovalIsARemovedOne(t *testing.T) 
 	}
 }
 
+// That answer can also come while the event is under way: the directory is noted as
+// removed, and what the lookup tells of its number is dropped after that.
+func TestDirectoryLookedUpAsTheEventOfItsRemovalCameIsARemovedOne(t *testing.T) {
+	lookup := func(r *removedDirTest) uint64 {
+		return r.wfs.inodeToPath.Lookup("/sub", 5, true, false, 42, true)
+	}
+	byHandle := func(r *removedDirTest) uint64 {
+		r.wfs.inodeToPath.LookupHandle("/sub", 42, true)
+		return 42
+	}
+	for name, tc := range map[string]struct {
+		find  func(r *removedDirTest) uint64
+		known bool
+	}{
+		"looked up again":               {lookup, true},
+		"looked up first":               {lookup, false},
+		"looked up again by its handle": {byHandle, true},
+		"looked up first by its handle": {byHandle, false},
+	} {
+		r := newRemovedDirTest(t, false)
+		if r.sub != 42 {
+			t.Fatalf("inode %d", r.sub)
+		}
+		mtime := uint64(5)
+		if !tc.known {
+			r.wfs.Forget(r.sub, 1)
+		}
+		r.removeOnFiler()
+		r.wfs.noteRemovedDir("/sub", removedDirEntryOf(5), time.Now().UnixNano())
+		if tc.known {
+			// a program changed it by its descriptor
+			r.wfs.rememberRemovedDir(r.sub, removedDirEntryOf(7))
+			mtime = 7
+		}
+		r.sub = tc.find(r)
+		r.wfs.inodeToPath.ForgetFileInode("/sub", 42)
+		r.open()
+		start := time.Now()
+		if attr, code := r.stat(); code != fuse.OK || attr.Nlink != 0 || attr.Mtime != mtime || time.Since(start) > lostNameWait/2 {
+			t.Errorf("%s: stat: %v, %d links, mtime %d after %v", name, code, attr.Nlink, attr.Mtime, time.Since(start))
+		}
+	}
+}
+
 // This mount can remove the name as well while a stat waits for the event.
 func TestStatOfAnOpenDirectorySeesItsRemovalHere(t *testing.T) {
 	r := newRemovedDirTest(t, false)
@@ -429,9 +473,6 @@ func TestRemovalRightAfterADirectoryIsFound(t *testing.T) {
 		},
 		"looked up or made": func(r *removedDirTest) {
 			r.wfs.inodeToPath.Lookup("/sub", 9, true, false, 77, true)
-		},
-		"looked up by its handle": func(r *removedDirTest) {
-			r.wfs.inodeToPath.LookupHandle("/sub", r.sub, true)
 		},
 	} {
 		r := newRemovedDirTest(t, false)

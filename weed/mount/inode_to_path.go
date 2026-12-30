@@ -46,8 +46,9 @@ type InodeToPath struct {
 	// RemovedFrom.
 	removedNames *lru.Cache[util.FullPath, *filer_pb.Entry]
 	// onDirectoryFound runs under the table lock when a directory is found at the
-	// name of inode, so that it cannot undo what a later NoteRemoved did.
-	onDirectoryFound func(inode uint64)
+	// name of inode, so that it cannot undo what a later NoteRemoved did. removed
+	// is what NoteRemoved got if it is that directory, else nil.
+	onDirectoryFound func(inode uint64, removed *filer_pb.Entry)
 	// lostNames has the inodes another client took a name from, until the
 	// kernel looks them up again; see OpenedByLostName.
 	lostNames      map[uint64]lostName
@@ -326,16 +327,24 @@ func (i *InodeToPath) Lookup(path util.FullPath, unixTime int64, isDirectory boo
 		d.fileInode, d.fileInodeNs = possibleInode, time.Now().UnixNano()
 	}
 	if isDirectory && isLookup {
-		i.directoryFound(inode)
+		i.directoryFound(path, inode, possibleInode)
 	}
 	return inode
 }
 
-// directoryFound requires the table lock.
-func (i *InodeToPath) directoryFound(inode uint64) {
-	if i.onDirectoryFound != nil {
-		i.onDirectoryFound(inode)
+// directoryFound notes that the directory stored with the number fileInode was
+// found at path. The filer can have answered before that one was removed, and the
+// answer come between NoteRemoved and ForgetFileInode, which leaves RemovedFrom
+// nothing to go by. Requires the table lock.
+func (i *InodeToPath) directoryFound(path util.FullPath, inode, fileInode uint64) {
+	if i.onDirectoryFound == nil {
+		return
 	}
+	removed, _ := i.removedNames.Peek(path)
+	if held := i.inode2path[inode]; fileInode == 0 || removed.GetAttributes().GetInode() != fileInode || held == nil || held.nlookup == 0 {
+		removed = nil
+	}
+	i.onDirectoryFound(inode, removed)
 }
 
 // LookupListed takes the lookup reference of a listed entry. A listing hands
@@ -377,7 +386,7 @@ func (i *InodeToPath) FoundDirectory(path util.FullPath, seenNs int64, fileInode
 		return false
 	}
 	d.fileInode, d.fileInodeNs = fileInode, time.Now().UnixNano()
-	i.directoryFound(i.path2inode[path])
+	i.directoryFound(path, i.path2inode[path], fileInode)
 	return true
 }
 
@@ -439,7 +448,7 @@ func (i *InodeToPath) LookupHandle(path util.FullPath, inode uint64, isDirectory
 	if ie, known := i.inode2path[inode]; known {
 		ie.nlookup++
 		if isDirectory {
-			i.directoryFound(inode)
+			i.directoryFound(path, inode, inode)
 		}
 		return true
 	}
@@ -455,6 +464,7 @@ func (i *InodeToPath) LookupHandle(path util.FullPath, inode uint64, isDirectory
 	i.inode2path[inode] = &InodeEntry{path: path, nlookup: 1}
 	if isDirectory {
 		i.setDirState(inode, &dirState{path: path})
+		i.directoryFound(path, inode, inode)
 	}
 	if i.forgotten != nil {
 		i.forgotten.Remove(inode)
