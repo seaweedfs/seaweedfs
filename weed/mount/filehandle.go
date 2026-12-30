@@ -39,6 +39,18 @@ type FileHandle struct {
 	entryChunkGroup *filer.ChunkGroup
 	inode           uint64
 	wfs             *WFS
+	// former is what the handle served before another client made the file
+	// shorter, replaced under the handle lock.
+	former atomic.Pointer[formerContent]
+	// kernelSize is one more than the size the last attribute reply gave the
+	// kernel for the file. Zero: there was none since the handle was made or the
+	// file was written here. kernelSizeUnsure: the one with that size failed.
+	kernelSize atomic.Int64
+	// kernelSizeSince is when kernelSize last changed, a time.Time.
+	kernelSizeSince atomic.Value
+	// kernelSizeReply numbers the last attribute reply kernelSize accounts for,
+	// under openMtimeMu.
+	kernelSizeReply uint64
 
 	// cache file has been written to
 	pendingAppend       bool
@@ -91,6 +103,10 @@ type FileHandle struct {
 	// nameTaken is set when another mount's rename took the name of this
 	// unpublished create; its publication is refused from then on.
 	nameTaken bool
+	// truncatedBy is who made this unpublished create by an open with O_TRUNC,
+	// nil for any other: it may replace a file made at its name since. See
+	// createAgain.
+	truncatedBy *fuse.Owner
 	// linkRefresh is the hard link id of a link change whose stored entry
 	// could not be read; the next flush reads it before publishing.
 	linkRefresh []byte
@@ -315,6 +331,7 @@ func (fh *FileHandle) installAckedEntry(entry *filer_pb.Entry, versionTsNs int64
 	if !provablyOtherClock && versionTsNs <= fh.entryVersionTsNs.Load() {
 		return
 	}
+	fh.keepFormer(entry)
 	fh.SetEntry(entry)
 	fh.setAuthoritativeBase(proto.Clone(entry).(*filer_pb.Entry))
 	fh.advanceEntryVersion(versionTsNs, signature)
@@ -413,6 +430,22 @@ func (fh *FileHandle) installStoredChunks(stored, sent *filer_pb.Entry) {
 	if !same {
 		fh.installRewrittenChunks(sent.Chunks, stored.Chunks)
 	}
+}
+
+// adoptIdentity gives the handle's file the inode number and the creation time
+// that an acknowledged create left it with. They are not those the create sent
+// when it went over another client's file (see createAgain): the filer keeps
+// that file's, and later events name the file by them.
+func (fh *FileHandle) adoptIdentity(stored *filer_pb.Entry) {
+	was := stored.GetAttributes()
+	if number, crtime, _ := fh.fileIdentity(); was.GetInode() == 0 || number == was.Inode && crtime == was.Crtime {
+		return
+	}
+	fh.UpdateEntry(func(e *filer_pb.Entry) {
+		if e.Attributes != nil {
+			e.Attributes.Inode, e.Attributes.Crtime = was.Inode, was.Crtime
+		}
+	})
 }
 
 // withChunksAttachedSince returns processed, the chunks a flush made from
@@ -752,10 +785,11 @@ func (fh *FileHandle) setAuthoritativeBase(base *filer_pb.Entry) {
 
 // installCreated puts the handle in the state Create leaves it in: a deferred
 // create dirty with no filer base, an eager one clean on the entry the filer
-// acknowledged. The caller holds the handle's lock, or has not exposed the
-// handle yet.
-func (fh *FileHandle) installCreated(entry *filer_pb.Entry, deferred bool) {
+// acknowledged. truncatedBy is who opened it with O_TRUNC, if so. The caller
+// holds the handle's lock, or has not exposed the handle yet.
+func (fh *FileHandle) installCreated(entry *filer_pb.Entry, deferred bool, truncatedBy *fuse.Owner) {
 	fh.sseCreate = nil
+	fh.truncatedBy = truncatedBy
 	fh.dirtyMetadata.Store(deferred)
 	if deferred {
 		// A local placeholder, not an acknowledged filer base.
@@ -955,6 +989,7 @@ func (fh *FileHandle) ReleaseHandle() {
 	if fh.sseStage != nil || fh.sseCreate != nil {
 		fh.wfs.dropCSIStageLocked(fh)
 	}
+	fh.dropFormer()
 	if fh.entryChunkGroup != nil {
 		_ = fh.entryChunkGroup.Close()
 	}

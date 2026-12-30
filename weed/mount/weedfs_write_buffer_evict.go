@@ -4,7 +4,8 @@ package mount
 // when Reserve would otherwise block. It walks open file handles and asks
 // the first one that has a writable chunk to force-seal it. Sealing moves
 // the chunk into the async upload path, whose completion Releases a slot
-// on the accountant and unblocks the waiter.
+// on the accountant and unblocks the waiter. Without inUse, a chunk that is
+// being written or read does not count.
 //
 // Without this hook, workloads that open many files for write but never
 // fill or close any single chunk (e.g. fio 4k randwrite across nrfiles
@@ -32,14 +33,14 @@ package mount
 // Called from WriteBufferAccountant.Reserve with accountant.mu dropped.
 // Must not call anything that takes accountant.mu back; see the caller's
 // single-flight `evicting` flag for safety against concurrent invocation.
-func (wfs *WFS) evictOneWritableChunk(needBytes int64) bool {
+func (wfs *WFS) evictOneWritableChunk(inUse bool) bool {
 	wfs.fhMap.RLock()
 	defer wfs.fhMap.RUnlock()
 	for _, fh := range wfs.fhMap.inode2fh {
 		if fh == nil || fh.dirtyPages == nil {
 			continue
 		}
-		if fh.dirtyPages.EvictOneWritableChunk() {
+		if fh.dirtyPages.EvictOneWritableChunk(inUse) {
 			return true
 		}
 	}

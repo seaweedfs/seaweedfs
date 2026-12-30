@@ -470,20 +470,21 @@ func (s *Store) addVolume(vid needle.VolumeId, collection string, needleMapKind 
 
 	// Find the location with the fewest writable volumes of this collection, so
 	// they do not share one disk's write bandwidth, then the lowest local
-	// volume count (load balancing)
+	// volume count (load balancing). A stalled disk is the last choice.
 	var location *DiskLocation
 	var diskId uint32
-	var minWritable, minVolCount int
+	var lowest [3]int
 	volumeSizeLimit := s.GetVolumeSizeLimit()
 	for i, loc := range s.Locations {
 		if loc.DiskType == diskType && s.hasFreeDiskLocation(loc) && hasRoomForNewVolume(loc, preallocate) {
-			writable := loc.WritableCollectionVolumesLen(collection, volumeSizeLimit)
-			volCount := loc.LocalVolumesLen()
-			if location == nil || writable < minWritable || (writable == minWritable && volCount < minVolCount) {
-				location = loc
-				diskId = uint32(i)
-				minWritable = writable
-				minVolCount = volCount
+			load := [3]int{2: loc.LocalVolumesLen()}
+			if loc.writeStalled.Load() {
+				load[0] = 1 // and counting its writable volumes could wait for the disk
+			} else {
+				load[1] = loc.WritableCollectionVolumesLen(collection, volumeSizeLimit)
+			}
+			if location == nil || slices.Compare(load[:], lowest[:]) < 0 {
+				location, diskId, lowest = loc, uint32(i), load
 			}
 		}
 	}
@@ -694,14 +695,16 @@ func (s *Store) CollectHeartbeat() *master_pb.Heartbeat {
 		// gate relies on stays correct, but absolute capacity is over-reported.
 		diskTotalBytes[string(location.DiskType)] += location.diskTotalBytes.Load()
 		diskFreeBytes[string(location.DiskType)] += location.diskFreeBytes.Load()
+		writeStalled := false
 		location.volumesLock.RLock()
 		for _, v := range location.volumes {
+			writeStalled = writeStalled || v.writeStalled()
 			curMaxFileKey, volumeMessage := v.ToVolumeInformationMessage(scratchMessage)
-			if volumeMessage == nil {
-				continue
-			}
 			if maxFileKey < curMaxFileKey {
 				maxFileKey = curMaxFileKey
+			}
+			if volumeMessage == nil {
+				continue
 			}
 
 			ioErr, ioCount, quarantined := v.getIoErrorState()
@@ -781,6 +784,9 @@ func (s *Store) CollectHeartbeat() *master_pb.Heartbeat {
 			}
 		}
 		location.volumesLock.RUnlock()
+		if location.writeStalled.Swap(writeStalled) != writeStalled {
+			glog.Warningf("disk %s stalled (a write running for over %v): %t", location.Directory, stalledWriteTime, writeStalled)
+		}
 
 		if len(deleteVids) > 0 {
 			// delete expired volumes.
@@ -815,6 +821,7 @@ func (s *Store) CollectHeartbeat() *master_pb.Heartbeat {
 			TotalBytes:     diskTotalBytesByID[diskID],
 			FreeBytes:      diskFreeBytesByID[diskID],
 			MaxVolumeCount: int64(diskMaxByID[diskID]),
+			WriteStalled:   loc.writeStalled.Load(),
 		})
 	}
 
@@ -931,6 +938,8 @@ func (s *Store) ResetVolumeReporting() {
 		location.volumesLock.RLock()
 		for _, v := range location.volumes {
 			v.forgetStatus()
+			// so that a volume that hangs is the only one waited for
+			v.refreshSnapshot()
 		}
 		location.volumesLock.RUnlock()
 	}
@@ -1509,6 +1518,15 @@ func (s *Store) DeleteVolume(i needle.VolumeId, onlyEmpty bool, onlyGarbage bool
 	}
 	if len(errs) > 0 {
 		return fmt.Errorf("DeleteVolume %d failed on some disks: %w", i, errors.Join(errs...))
+	}
+	// Also with a loaded copy deleted: another disk can have the source of EC
+	// shards beside them.
+	for _, location := range s.Locations {
+		deleted, err := location.deleteSourceOfEcShards(i)
+		if err != nil {
+			return fmt.Errorf("DeleteVolume %d: %w", i, err)
+		}
+		deletedAny = deletedAny || deleted
 	}
 	if !deletedAny {
 		return fmt.Errorf("delete volume %d not found on disk: %w", i, ErrVolumeNotFound)

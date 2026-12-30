@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -240,6 +241,10 @@ func newMountFiler(t *testing.T, local map[string]*filer_pb.Entry, remote map[st
 	remote_storage.RemoteStorageClientMakers[conf.Type] = fake.remote
 	t.Cleanup(func() { delete(remote_storage.RemoteStorageClientMakers, conf.Type) })
 	return fake, conf, &remote_pb.RemoteStorageLocation{Name: conf.Name, Bucket: "b", Path: "/"}
+}
+
+func (f *mountFiler) Ping(context.Context, *filer_pb.PingRequest) (*filer_pb.PingResponse, error) {
+	return &filer_pb.PingResponse{StartTimeNs: time.Now().UnixNano()}, nil
 }
 
 // write puts the entry at path, or nothing if it is nil.

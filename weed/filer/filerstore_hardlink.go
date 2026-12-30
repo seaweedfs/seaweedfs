@@ -54,7 +54,7 @@ func (fsw *FilerStoreWrapper) handleUpdateToHardLinks(ctx, findCtx context.Conte
 		var findErr error
 		if existingEntry, findErr = actualStore.FindEntry(findCtx, entry.FullPath); findErr != nil {
 			if findErr != filer_pb.ErrNotFound {
-				return nil, nil, nil, fmt.Errorf("update existing entry %s: %v", entry.FullPath, findErr)
+				return nil, nil, nil, fmt.Errorf("update existing entry %s: %w", entry.FullPath, findErr)
 			}
 			existingEntry = nil
 		} else {

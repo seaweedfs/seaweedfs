@@ -119,9 +119,29 @@ func TestMultiDiskECShellLifecycle(t *testing.T) {
 	require.True(t, locked, "could not acquire shell lock")
 	defer unlock()
 
+	resp, err := http.Get("http://127.0.0.1:9334/vol/grow?collection=empty&count=1")
+	require.NoError(t, err)
+	resp.Body.Close()
+	var emptyVolumeId uint32
+	require.Eventually(t, func() bool {
+		for _, dn := range chaosDataNodes(commandEnv) {
+			for _, disk := range dn.DiskInfos {
+				for _, v := range disk.VolumeInfos {
+					if v.Collection == "empty" {
+						emptyVolumeId = v.Id
+					}
+				}
+			}
+		}
+		// ec.encode asks the shell's own copy of the locations
+		locations, _ := commandEnv.MasterClient.GetLocationsClone(emptyVolumeId)
+		return len(locations) > 0
+	}, 30*time.Second, time.Second, "the empty volume is not listed")
+
 	// ── ec.encode ──
+	// The empty volume does not fail the batch.
 	out, err := captureCommandOutput(t, shell.Commands[findCommandIndex("ec.encode")],
-		[]string{"-volumeId", fmt.Sprintf("%d", volumeId), "-collection", "test", "-force"}, commandEnv)
+		[]string{"-volumeIds", fmt.Sprintf("%d,%d", emptyVolumeId, volumeId), "-collection", "test", "-force"}, commandEnv)
 	t.Logf("ec.encode output:\n%s", out)
 	require.NoError(t, err, "ec.encode failed")
 	require.Eventually(t, func() bool {

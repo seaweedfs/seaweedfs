@@ -80,6 +80,7 @@ func TestExpiredVolumeJwtReassignmentHTTP(t *testing.T) {
 	}{{"bounded", false, false}, {"bounded_cipher", false, true}, {"retry_forever", true, false}, {"retry_forever_cipher", true, true}} {
 		name, forever := tc.name, tc.forever
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			key := security.SigningKey("disposable-volume-expiry-test")
 			vs := expiryVolume(t, key)
 			plain := bytes.Repeat([]byte("compressible lifecycle payload"), 4096)

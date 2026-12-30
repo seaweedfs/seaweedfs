@@ -9,7 +9,10 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
+	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 )
 
 func (t *Topology) StartRefreshWritableVolumes(grpcDialOption grpc.DialOption, garbageThreshold float64, concurrentVacuumLimitPerVolumeServer int, concurrentVacuumLimitPerRack int, growThreshold float64, preallocate int64, vacuumInterval time.Duration, deleteEmptyAfter time.Duration) {
@@ -112,11 +115,73 @@ func (t *Topology) SetDataNodeMaintenanceMode(dn *DataNode, on bool) (changed bo
 	return true
 }
 
+// SetStalledDisks records which disks of a volume server are stalled, after the
+// volumes of the same heartbeat. Those on them are assigned only while no other
+// is left, and clients drop the file ids they have in stock for a volume that is
+// newly on one.
+func (t *Topology) SetStalledDisks(dn *DataNode, disks []*master_pb.DiskTag) {
+	if len(disks) == 0 {
+		// Not a full report, but it can say where new volumes are.
+		stalled := dn.stalledDisks.Load()
+		if stalled == nil {
+			return
+		}
+		disks = stalled.disks
+	}
+	ids := make(map[uint32]bool)
+	for _, disk := range disks {
+		if disk.GetWriteStalled() {
+			ids[disk.GetDiskId()] = true
+		}
+	}
+	if len(ids) == 0 {
+		if dn.stalledDisks.Swap(nil) != nil {
+			glog.V(0).Infof("volume server %s has no stalled disk any more", dn.Id())
+		}
+		return
+	}
+	stalled := &stalledDisks{disks: disks, volumes: make(map[needle.VolumeId]bool), slots: make(map[types.DiskType]int64), otherSlots: make(map[types.DiskType]int64)}
+	var volumes []storage.VolumeInfo
+	for _, c := range dn.Children() {
+		disk := c.(*Disk)
+		diskType := types.ToDiskType(string(disk.Id()))
+		var unknown int64
+		volumes, unknown, stalled.slots[diskType] = disk.appendReportedVolumes(volumes)
+		stalled.otherSlots[diskType] = -unknown // which may have taken any slot
+	}
+	used, shards := make(map[uint32]int64), make(map[uint32]int64)
+	for _, v := range volumes {
+		if !v.IsRemote() {
+			used[v.DiskId]++
+		}
+		if ids[v.DiskId] {
+			stalled.volumes[v.Id] = true
+		}
+	}
+	for _, s := range dn.GetEcShards() {
+		shards[s.DiskId] += int64(s.ShardsInfo.Count())
+	}
+	for _, disk := range disks {
+		if id := disk.GetDiskId(); !ids[id] {
+			free := disk.GetMaxVolumeCount() - used[id] - erasure_coding.VolumeSlots(shards[id])
+			stalled.otherSlots[types.ToDiskType(disk.GetType())] += max(0, free)
+		}
+	}
+	before := dn.stalledDisks.Swap(stalled)
+	for _, v := range volumes {
+		if stalled.volumes[v.Id] && (before == nil || !before.volumes[v.Id]) {
+			glog.V(0).Infof("volume server %s: disk %d is stalled, volume %d is assigned only while no other is left", dn.Id(), v.DiskId, v.Id)
+			t.GetVolumeLayout(v.Collection, v.ReplicaPlacement, v.Ttl, types.ToDiskType(v.DiskType)).noteStalled(v.Id)
+		}
+	}
+}
+
 func (t *Topology) UnRegisterDataNode(dn *DataNode) {
 	// Before its volumes go, so the warm-up can end neither on another
 	// server's report while they are being removed nor on a report through
 	// this node from a quick reconnect, whose volumes they take along.
 	t.retireFromWarmup(dn)
+	t.lastServerLeft.Store(time.Now().UnixNano())
 	dn.IsTerminating = true
 	volumes := dn.GetVolumes()
 	for _, v := range volumes {

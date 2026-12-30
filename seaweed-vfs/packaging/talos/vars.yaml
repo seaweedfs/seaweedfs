@@ -1,0 +1,6 @@
+# The first part is the module/driver version, the second the Talos version the
+# module was built against (BUILD_ARG_TAG, injected by the extensions Makefile).
+# Bump the driver version on each module source release (keep it in sync with
+# SEAWEEDVFS_VERSION in kernel/seaweedvfs.c and seaweedvfs-pkg.yaml).
+VERSION: "0.1.2-{{ .BUILD_ARG_TAG }}"
+TIER: "extra"

@@ -1,0 +1,22 @@
+[Unit]
+Description=SeaweedFS kernel VFS daemon (sw-kd) for filer %I
+Documentation=https://github.com/seaweedfs/seaweedfs
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Instance name is the filer gRPC address, e.g. seaweed-vfs@10.0.0.1:18888.service.
+# Started on demand by /sbin/mount.seaweedvfs from the filer named at mount time —
+# this is the normal path; there is no global default filer to configure. Optional
+# per-filer tuning (EXTRA_ARGS: --io-uring, --distributed-locks, ...) is read from
+# /etc/seaweedfs-vfs/<filer>.conf when present. Only one daemon can own the single
+# /dev/seaweedvfs device, so do not also enable the standalone seaweed-vfs.service.
+EnvironmentFile=-/etc/seaweedfs-vfs/%i.conf
+ExecStartPre=/sbin/modprobe seaweedvfs
+ExecStart=/usr/sbin/sw-kd --filer %I $EXTRA_ARGS
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

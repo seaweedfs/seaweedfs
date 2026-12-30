@@ -31,7 +31,7 @@ func (iama *IamApiServer) CreateGroup(s3cfg *iam_pb.S3ApiConfiguration, values u
 		}
 	}
 	s3cfg.Groups = append(s3cfg.Groups, &iam_pb.Group{Name: groupName})
-	resp.CreateGroupResult.Group.GroupName = &groupName
+	resp.CreateGroupResult.Group = iamlib.NewGroup(groupName)
 	return resp, nil
 }
 
@@ -109,7 +109,7 @@ func (iama *IamApiServer) GetGroup(s3cfg *iam_pb.S3ApiConfiguration, values url.
 	}
 	for _, g := range s3cfg.Groups {
 		if g.Name == groupName {
-			resp.GetGroupResult.Group.GroupName = &g.Name
+			resp.GetGroupResult.Group = iamlib.NewGroup(g.Name)
 			for _, member := range g.Members {
 				user := iamlib.NewUser(member)
 				resp.GetGroupResult.Users = append(resp.GetGroupResult.Users, &user)
@@ -123,8 +123,8 @@ func (iama *IamApiServer) GetGroup(s3cfg *iam_pb.S3ApiConfiguration, values url.
 func (iama *IamApiServer) ListGroups(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) *ListGroupsResponse {
 	resp := &ListGroupsResponse{}
 	for _, g := range s3cfg.Groups {
-		name := g.Name
-		resp.ListGroupsResult.Groups = append(resp.ListGroupsResult.Groups, &iam.Group{GroupName: &name})
+		group := iamlib.NewGroup(g.Name)
+		resp.ListGroupsResult.Groups = append(resp.ListGroupsResult.Groups, &group)
 	}
 	return resp
 }
@@ -286,8 +286,8 @@ func (iama *IamApiServer) ListGroupsForUser(s3cfg *iam_pb.S3ApiConfiguration, va
 	// Build reverse index for efficient lookup
 	userGroupsIndex := buildUserGroupsIndex(s3cfg)
 	for _, gName := range userGroupsIndex[userName] {
-		name := gName
-		resp.ListGroupsForUserResult.Groups = append(resp.ListGroupsForUserResult.Groups, &iam.Group{GroupName: &name})
+		group := iamlib.NewGroup(gName)
+		resp.ListGroupsForUserResult.Groups = append(resp.ListGroupsForUserResult.Groups, &group)
 	}
 	return resp, nil
 }
@@ -376,6 +376,9 @@ func (iama *IamApiServer) PutGroupPolicy(s3cfg *iam_pb.S3ApiConfiguration, value
 	if _, err := GetActions(&policyDocument); err != nil {
 		return resp, &IamError{Code: iam.ErrCodeMalformedPolicyDocumentException, Error: err}
 	}
+	if iamErr := iama.checkInlinePolicy(policyDocument); iamErr != nil {
+		return resp, iamErr
+	}
 
 	// Find group and get its members for action recomputation
 	var targetGroup *iam_pb.Group
@@ -438,7 +441,7 @@ func (iama *IamApiServer) GetGroupPolicy(s3cfg *iam_pb.S3ApiConfiguration, value
 			}
 			resp.GetGroupPolicyResult.GroupName = groupName
 			resp.GetGroupPolicyResult.PolicyName = policyName
-			resp.GetGroupPolicyResult.PolicyDocument = string(policyDocumentJSON)
+			resp.GetGroupPolicyResult.PolicyDocument = iamlib.PolicyDocumentText(policyDocumentJSON)
 			return resp, nil
 		}
 	}

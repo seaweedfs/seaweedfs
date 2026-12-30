@@ -222,10 +222,12 @@ type flushName struct {
 }
 
 // truncateMark is the handle's pageWrites and attrChanges right after a
-// truncate. A handle that changed since goes where the file goes.
+// truncate, and its former content from before. A handle that changed since
+// goes where the file goes.
 type truncateMark struct {
 	writes uint64
 	attrs  uint64
+	former *formerContent
 }
 
 func withFlushName(ctx context.Context, name util.FullPath, cut *truncateMark) context.Context {
@@ -265,6 +267,7 @@ func (fh *FileHandle) undoTruncate(cut *truncateMark) {
 	entry := proto.Clone(base).(*filer_pb.Entry)
 	entry.Name = fh.GetEntry().GetEntry().GetName()
 	fh.SetEntry(entry)
+	fh.former.Store(cut.former)
 	fh.sinceBase.Store(nil)
 	fh.dirtyMetadata.Store(false)
 	fh.dirtyContent, fh.pendingAttrs = false, 0

@@ -3209,7 +3209,7 @@ func (x *ListOIDCProvidersResponse) GetProviders() []*OIDCProvider {
 type Role struct {
 	state              protoimpl.MessageState `protogen:"open.v1"`
 	RoleName           string                 `protobuf:"bytes,1,opt,name=role_name,json=roleName,proto3" json:"role_name,omitempty"`
-	RoleArn            string                 `protobuf:"bytes,2,opt,name=role_arn,json=roleArn,proto3" json:"role_arn,omitempty"`                            // defaults to arn:aws:iam::role/<role_name>
+	RoleArn            string                 `protobuf:"bytes,2,opt,name=role_arn,json=roleArn,proto3" json:"role_arn,omitempty"`                            // defaults to arn:aws:iam:::role/<role_name>
 	TrustPolicy        string                 `protobuf:"bytes,3,opt,name=trust_policy,json=trustPolicy,proto3" json:"trust_policy,omitempty"`                // JSON trust policy document
 	AttachedPolicies   []string               `protobuf:"bytes,4,rep,name=attached_policies,json=attachedPolicies,proto3" json:"attached_policies,omitempty"` // managed policy names
 	Description        string                 `protobuf:"bytes,5,opt,name=description,proto3" json:"description,omitempty"`

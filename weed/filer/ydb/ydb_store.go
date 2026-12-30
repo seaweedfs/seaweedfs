@@ -4,13 +4,16 @@ package ydb
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
 	"github.com/ydb-platform/ydb-go-sdk/v3/query"
 	"github.com/ydb-platform/ydb-go-sdk/v3/table/options"
 
@@ -136,34 +139,48 @@ func (store *YdbStore) initialize(dirBuckets string, dsn string, tablePathPrefix
 	return err
 }
 
-func (store *YdbStore) doTxOrDB(ctx context.Context, q *string, params *table.QueryParameters, ts query.ExecuteOption, processResultFunc func(res query.Result) error) (err error) {
-	var res query.Result
-	if tx, ok := ctx.Value("tx").(query.Transaction); ok {
-		res, err = tx.Query(ctx, *q, query.WithParameters(params))
-		if err != nil {
-			return fmt.Errorf("execute transaction: %w", err)
+// runQuery runs q in the transaction of ctx if it has one, or on its own, and
+// returns the rows.
+func (store *YdbStore) runQuery(ctx context.Context, q *string, params *table.QueryParameters, ts query.ExecuteOption) (rows []query.Row, err error) {
+	if tx, ok := ctx.Value("tx").(*transaction); ok {
+		if tx.ended.Load() {
+			return nil, errTransactionEnded
 		}
-	} else {
-		err = store.DB.Query().Do(ctx, func(ctx context.Context, s query.Session) (err error) {
-			res, err = s.Query(ctx, *q, query.WithParameters(params), ts)
-			if err != nil {
-				return fmt.Errorf("execute statement: %w", err)
-			}
-			return nil
-		}, query.WithIdempotent())
+		if tx.conflicted.Load() {
+			return nil, errTransactionConflicted
+		}
+		rows, err = readRows(ctx, tx, *q, query.WithParameters(params))
+		if err = conflictError(err); errors.Is(err, filer.ErrTransactionConflict) {
+			tx.conflicted.Store(true)
+		}
+		return rows, err
 	}
-	if err != nil {
+	err = store.DB.Query().Do(ctx, func(ctx context.Context, s query.Session) (err error) {
+		rows, err = readRows(ctx, s, *q, query.WithParameters(params), ts)
 		return err
+	}, query.WithIdempotent())
+	return rows, err
+}
+
+// readRows reads the result to its end: a session runs one query at a time.
+func readRows(ctx context.Context, in query.Executor, q string, opts ...query.ExecuteOption) (rows []query.Row, err error) {
+	res, err := in.Query(ctx, q, opts...)
+	if err != nil {
+		return nil, fmt.Errorf("execute statement: %w", err)
 	}
-	if res != nil {
-		defer func() { _ = res.Close(ctx) }()
-		if processResultFunc != nil {
-			if err = processResultFunc(res); err != nil {
-				return fmt.Errorf("process result: %w", err)
+	defer func() { _ = res.Close(ctx) }()
+	for rs, err := range res.ResultSets(ctx) {
+		if err != nil {
+			return nil, fmt.Errorf("read result: %w", err)
+		}
+		for row, err := range rs.Rows(ctx) {
+			if err != nil {
+				return nil, fmt.Errorf("read result: %w", err)
 			}
+			rows = append(rows, row)
 		}
 	}
-	return err
+	return rows, nil
 }
 
 func (store *YdbStore) insertOrUpdateEntry(ctx context.Context, entry *filer.Entry) (err error) {
@@ -178,7 +195,8 @@ func (store *YdbStore) insertOrUpdateEntry(ctx context.Context, entry *filer.Ent
 	}
 	tablePathPrefix, shortDir := store.getPrefix(ctx, &dir)
 	fileMeta := FileMeta{util.HashStringToLong(dir), name, *shortDir, meta}
-	return store.doTxOrDB(ctx, withPragma(tablePathPrefix, upsertQuery), fileMeta.queryParameters(entry.TtlSec), rwQC, nil)
+	_, err = store.runQuery(ctx, withPragma(tablePathPrefix, upsertQuery), fileMeta.queryParameters(entry.TtlSec), rwQC)
+	return err
 }
 
 func (store *YdbStore) InsertEntry(ctx context.Context, entry *filer.Entry) (err error) {
@@ -192,7 +210,6 @@ func (store *YdbStore) UpdateEntry(ctx context.Context, entry *filer.Entry) (err
 func (store *YdbStore) FindEntry(ctx context.Context, fullpath util.FullPath) (entry *filer.Entry, err error) {
 	dir, name := fullpath.DirAndName()
 	var data []byte
-	entryFound := false
 	tablePathPrefix, shortDir := store.getPrefix(ctx, &dir)
 	q := withPragma(tablePathPrefix, findQuery)
 	queryParams := table.NewQueryParameters(
@@ -200,29 +217,15 @@ func (store *YdbStore) FindEntry(ctx context.Context, fullpath util.FullPath) (e
 		table.ValueParam("$directory", types.UTF8Value(*shortDir)),
 		table.ValueParam("$name", types.UTF8Value(name)))
 
-	err = store.doTxOrDB(ctx, q, queryParams, roQC, func(res query.Result) error {
-		for rs, err := range res.ResultSets(ctx) {
-			if err != nil {
-				return err
-			}
-			for row, err := range rs.Rows(ctx) {
-				if err != nil {
-					return err
-				}
-				if scanErr := row.Scan(&data); scanErr != nil {
-					return fmt.Errorf("scan %s: %v", fullpath, scanErr)
-				}
-				entryFound = true
-				return nil
-			}
-		}
-		return nil
-	})
+	rows, err := store.runQuery(ctx, q, queryParams, roQC)
 	if err != nil {
 		return nil, err
 	}
-	if !entryFound {
+	if len(rows) == 0 {
 		return nil, filer_pb.ErrNotFound
+	}
+	if scanErr := rows[0].Scan(&data); scanErr != nil {
+		return nil, fmt.Errorf("scan %s: %v", fullpath, scanErr)
 	}
 
 	entry = &filer.Entry{FullPath: fullpath}
@@ -242,7 +245,8 @@ func (store *YdbStore) DeleteEntry(ctx context.Context, fullpath util.FullPath) 
 		table.ValueParam("$directory", types.UTF8Value(*shortDir)),
 		table.ValueParam("$name", types.UTF8Value(name)))
 
-	return store.doTxOrDB(ctx, q, queryParams, rwQC, nil)
+	_, err = store.runQuery(ctx, q, queryParams, rwQC)
+	return err
 }
 
 func (store *YdbStore) DeleteFolderChildren(ctx context.Context, fullpath util.FullPath) (err error) {
@@ -253,7 +257,8 @@ func (store *YdbStore) DeleteFolderChildren(ctx context.Context, fullpath util.F
 		table.ValueParam("$dir_hash", types.Int64Value(util.HashStringToLong(*shortDir))),
 		table.ValueParam("$directory", types.UTF8Value(*shortDir)))
 
-	return store.doTxOrDB(ctx, q, queryParams, rwQC, nil)
+	_, err = store.runQuery(ctx, q, queryParams, rwQC)
+	return err
 }
 
 func (store *YdbStore) ListDirectoryEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, eachEntryFunc filer.ListEachEntryFunc) (lastFileName string, err error) {
@@ -293,50 +298,39 @@ func (store *YdbStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPath
 			table.ValueParam("$limit", types.Uint64Value(uint64(chunkLimit))),
 		)
 
-		err := store.doTxOrDB(ctx, q, params, roQC, func(res query.Result) error {
-			for rs, err := range res.ResultSets(ctx) {
-				if err != nil {
-					return err
-				}
-				for row, err := range rs.Rows(ctx) {
-					if err != nil {
-						return err
-					}
-
-					var name string
-					var data []byte
-					if scanErr := row.Scan(&name, &data); scanErr != nil {
-						return fmt.Errorf("scan %s: %w", dir, scanErr)
-					}
-
-					lastFileName = name
-					entry := &filer.Entry{FullPath: util.NewFullPath(dir, name)}
-					if decodeErr := decode(entry, util.MaybeDecompressData(data)); decodeErr != nil {
-						return fmt.Errorf("decode entry %s: %w", entry.FullPath, decodeErr)
-					}
-
-					resEachEntryFunc, resEachEntryFuncErr := eachEntryFunc(entry)
-					if resEachEntryFuncErr != nil {
-						return fmt.Errorf("failed to process eachEntryFunc for entry %q: %w", entry.FullPath, resEachEntryFuncErr)
-					}
-
-					if !resEachEntryFunc {
-						return nil
-					}
-
-					rowCount++
-					entryCount++
-					startFileName = lastFileName
-
-					if entryCount >= limit {
-						return nil
-					}
-				}
-			}
-			return nil
-		})
+		rows, err := store.runQuery(ctx, q, params, roQC)
 		if err != nil {
 			return lastFileName, err
+		}
+		for _, row := range rows {
+			var name string
+			var data []byte
+			if scanErr := row.Scan(&name, &data); scanErr != nil {
+				return lastFileName, fmt.Errorf("scan %s: %w", dir, scanErr)
+			}
+
+			lastFileName = name
+			entry := &filer.Entry{FullPath: util.NewFullPath(dir, name)}
+			if decodeErr := decode(entry, util.MaybeDecompressData(data)); decodeErr != nil {
+				return lastFileName, fmt.Errorf("decode entry %s: %w", entry.FullPath, decodeErr)
+			}
+
+			resEachEntryFunc, resEachEntryFuncErr := eachEntryFunc(entry)
+			if resEachEntryFuncErr != nil {
+				return lastFileName, fmt.Errorf("failed to process eachEntryFunc for entry %q: %w", entry.FullPath, resEachEntryFuncErr)
+			}
+
+			if !resEachEntryFunc {
+				break
+			}
+
+			rowCount++
+			entryCount++
+			startFileName = lastFileName
+
+			if entryCount >= limit {
+				break
+			}
 		}
 
 		if rowCount < chunkLimit {
@@ -346,31 +340,87 @@ func (store *YdbStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPath
 	return lastFileName, nil
 }
 
+// transaction is a transaction and the session it runs in.
+type transaction struct {
+	query.Transaction
+	ended       atomic.Bool
+	conflicted  atomic.Bool // a query was refused for a conflict
+	giveSession func()
+}
+
+var (
+	errTransactionEnded = errors.New("the transaction has ended")
+	// YDB drops a transaction with the query it refuses and knows it no more:
+	// what is left of it is told of the conflict.
+	errTransactionConflicted = fmt.Errorf("%w in an earlier query", filer.ErrTransactionConflict)
+)
+
+// end reports whether the transaction had not ended before.
+func (tx *transaction) end() bool {
+	return tx.ended.CompareAndSwap(false, true)
+}
+
+// BeginTransaction takes a session for the transaction. The client lends one
+// only to a function, so that function runs until the transaction has ended.
 func (store *YdbStore) BeginTransaction(ctx context.Context) (context.Context, error) {
-	session, err := store.DB.Table().CreateSession(ctx)
-	if err != nil {
-		return ctx, err
+	begun, ended, failed := make(chan query.Transaction), make(chan struct{}), make(chan error, 1)
+	go func() {
+		failed <- store.DB.Query().Do(ctx, func(ctx context.Context, s query.Session) error {
+			tx, err := s.Begin(ctx, query.TxSettings(query.WithSerializableReadWrite()))
+			if err != nil {
+				return err
+			}
+			begun <- tx
+			<-ended
+			return nil
+		})
+	}()
+	select {
+	case tx := <-begun:
+		return context.WithValue(ctx, "tx", &transaction{Transaction: tx, giveSession: func() { close(ended) }}), nil
+	case err := <-failed:
+		return ctx, fmt.Errorf("begin transaction: %w", err)
 	}
-	tx, err := session.BeginTransaction(ctx, table.TxSettings(table.WithSerializableReadWrite()))
-	if err != nil {
-		return ctx, err
-	}
-	return context.WithValue(ctx, "tx", tx), nil
 }
 
 func (store *YdbStore) CommitTransaction(ctx context.Context) error {
-	if tx, ok := ctx.Value("tx").(table.Transaction); ok {
-		_, err := tx.CommitTx(ctx)
-		return err
+	if tx, ok := ctx.Value("tx").(*transaction); ok {
+		if !tx.end() {
+			return errTransactionEnded
+		}
+		defer tx.giveSession()
+		if tx.conflicted.Load() {
+			return errTransactionConflicted
+		}
+		return conflictError(tx.CommitTx(ctx))
 	}
 	return nil
 }
 
 func (store *YdbStore) RollbackTransaction(ctx context.Context) error {
-	if tx, ok := ctx.Value("tx").(table.Transaction); ok {
+	if tx, ok := ctx.Value("tx").(*transaction); ok && tx.end() {
+		defer tx.giveSession()
 		return tx.Rollback(ctx)
 	}
 	return nil
+}
+
+// IsolatesTransactions: every entry and KV call goes through runQuery, which
+// takes the transaction its context carries, and YDB keeps the writes of a
+// transaction to itself until its commit.
+func (store *YdbStore) IsolatesTransactions() bool {
+	return true
+}
+
+var _ filer.IsolatingTransactionStore = (*YdbStore)(nil)
+
+// conflictError marks an aborted transaction as a conflict: another one
+// committed a change to what this one read, and nothing of this one is stored.
+func conflictError(err error) error {
+	if ydb.IsOperationError(err, Ydb.StatusIds_ABORTED) {
+		return fmt.Errorf("%w: %w", filer.ErrTransactionConflict, err)
+	}
+	return err
 }
 
 func (store *YdbStore) Shutdown() {

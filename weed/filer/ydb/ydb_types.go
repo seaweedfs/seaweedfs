@@ -4,6 +4,7 @@ package ydb
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/table"
 	"github.com/ydb-platform/ydb-go-sdk/v3/table/options"
@@ -22,7 +23,8 @@ type FileMetas []FileMeta
 func (fm *FileMeta) queryParameters(ttlSec int32) *table.QueryParameters {
 	var expireAtValue types.Value
 	if ttlSec > 0 {
-		expireAtValue = types.OptionalValue(types.Uint32Value(uint32(ttlSec)))
+		// the table's TTL takes the column for a time, in seconds since 1970
+		expireAtValue = types.OptionalValue(types.Uint32Value(uint32(time.Now().Unix() + int64(ttlSec))))
 	} else {
 		expireAtValue = types.NullValue(types.TypeUint32)
 	}

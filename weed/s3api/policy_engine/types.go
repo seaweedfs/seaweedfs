@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -269,9 +270,54 @@ func ClonePolicyPrincipal(p *PolicyPrincipal) *PolicyPrincipal {
 // PolicyConditions represents policy conditions with proper typing
 type PolicyConditions map[string]map[string]StringOrStringSlice
 
+// UnmarshalJSON takes numbers and booleans as condition values beside strings,
+// as AWS does, and keeps each as the text it was written as.
+func (c *PolicyConditions) UnmarshalJSON(data []byte) error {
+	var operators map[string]map[string]conditionValue
+	if err := json.Unmarshal(data, &operators); err != nil {
+		return err
+	}
+	if operators == nil {
+		*c = nil
+		return nil
+	}
+	conditions := make(PolicyConditions, len(operators))
+	for operator, keys := range operators {
+		values := make(map[string]StringOrStringSlice, len(keys))
+		for key, value := range keys {
+			values[key] = value.StringOrStringSlice
+		}
+		conditions[operator] = values
+	}
+	*c = conditions
+	return nil
+}
+
+// conditionValue is one value or a list of values of a condition key.
+type conditionValue struct{ StringOrStringSlice }
+
+func (v *conditionValue) UnmarshalJSON(data []byte) error {
+	var items []json.RawMessage
+	if err := json.Unmarshal(data, &items); err != nil {
+		items = []json.RawMessage{data}
+	}
+	for i, item := range items {
+		// true, false or a number: quote it
+		if len(item) > 0 && strings.IndexByte("tf-0123456789", item[0]) >= 0 {
+			items[i] = json.RawMessage(strconv.Quote(string(item)))
+		}
+	}
+	quoted, err := json.Marshal(items)
+	if err != nil {
+		return err
+	}
+	return v.StringOrStringSlice.UnmarshalJSON(quoted)
+}
+
 // PolicyDocument represents an AWS S3 bucket policy document
 type PolicyDocument struct {
 	Version   string            `json:"Version"`
+	Id        string            `json:"Id,omitempty"`
 	Statement []PolicyStatement `json:"Statement"`
 }
 
@@ -496,10 +542,27 @@ func CompilePolicy(policy *PolicyDocument) (*CompiledPolicy, error) {
 	return compiled, nil
 }
 
+// CanonicalIAMResource drops the account from the ARN of a user, group or policy as
+// the IAM API returns it, with the placeholder account: IAM actions are authorized
+// against the ARN without one.
+func CanonicalIAMResource(resource string) string {
+	name, found := strings.CutPrefix(resource, "arn:aws:iam::000000000000:")
+	if found && (strings.HasPrefix(name, "user/") || strings.HasPrefix(name, "group/") || strings.HasPrefix(name, "policy/")) {
+		return "arn:aws:iam:::" + name
+	}
+	return resource
+}
+
 // compileStatement compiles a single policy statement
 func compileStatement(stmt *PolicyStatement) (*CompiledStatement, error) {
 	resStrings := slices.Clone(stmt.Resource.Strings())
 	notResStrings := slices.Clone(stmt.NotResource.Strings())
+	for i := range resStrings {
+		resStrings[i] = CanonicalIAMResource(resStrings[i])
+	}
+	for i := range notResStrings {
+		notResStrings[i] = CanonicalIAMResource(notResStrings[i])
+	}
 	compiled := &CompiledStatement{
 		Statement: &PolicyStatement{
 			Sid:    stmt.Sid,

@@ -1,0 +1,45 @@
+# nfpm spec for the userspace daemon + integration glue.
+#   cargo build --release -p sw-kd          # produces target/release/sw-kd
+#   nfpm pkg -f seaweedfs-vfs.yaml -p deb -t out/
+#   nfpm pkg -f seaweedfs-vfs.yaml -p rpm -t out/
+# Paths are relative to this file (packaging/nfpm/).
+name: seaweedfs-vfs
+arch: amd64
+platform: linux
+version: "0.2.11"
+section: utils
+maintainer: SeaweedFS <support@seaweedfs.com>
+description: |
+  SeaweedFS kernel VFS client — the sw-kd daemon plus the
+  mount helper and systemd integration for `mount -t seaweedvfs`.
+license: Apache-2.0
+depends:
+  - psmisc            # provides fuser, used by mount.seaweedvfs
+recommends:
+  # The module: DKMS (rebuilds per kernel) by default, or install a precompiled
+  # seaweedfs-vfs-kmod-<kver> instead (fleets/hardened hosts, no toolchain).
+  # Recommends so `apt install seaweedfs-vfs` still pulls DKMS, but a precompiled
+  # install with --no-install-recommends does not drag in the build toolchain.
+  - seaweedfs-vfs-dkms
+contents:
+  - src: ../../target/release/sw-kd
+    dst: /usr/sbin/sw-kd
+    file_info: { mode: 0755 }
+  - src: ../mount.seaweedvfs
+    dst: /sbin/mount.seaweedvfs
+    file_info: { mode: 0755 }
+  - src: ../systemd/seaweed-vfs.service
+    dst: /lib/systemd/system/seaweed-vfs.service
+  - src: ../systemd/seaweed-vfs@.service
+    dst: /lib/systemd/system/seaweed-vfs@.service
+  - src: ../config.example
+    dst: /usr/share/seaweedfs-vfs/config.example
+  - src: ../modules-load.d/seaweedvfs.conf
+    dst: /usr/lib/modules-load.d/seaweedvfs.conf
+  - src: ../modprobe.d/seaweedvfs.conf
+    dst: /etc/modprobe.d/seaweedvfs.conf
+    type: config|noreplace
+# Note: build the daemon first — cargo build --release -p sw-kd.
+scripts:
+  postinstall: ../scripts/daemon-postinst.sh
+  preremove: ../scripts/daemon-prerm.sh

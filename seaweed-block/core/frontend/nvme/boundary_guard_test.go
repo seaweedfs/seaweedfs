@@ -17,8 +17,8 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 )
@@ -42,9 +42,9 @@ var forbiddenMinters = []forbiddenMinter{
 }
 
 func TestT2NVMe_Boundary_NoAuthorityMintingAndNoCoreAdapterImport(t *testing.T) {
-	root, err := findNVMePkgRoot(t)
+	root, err := os.Getwd()
 	if err != nil {
-		t.Fatalf("findNVMePkgRoot: %v", err)
+		t.Fatalf("package directory: %v", err)
 	}
 
 	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, werr error) error {
@@ -139,16 +139,3 @@ func importAliasMap(f *ast.File) map[string]string {
 	}
 	return m
 }
-
-func findNVMePkgRoot(t *testing.T) (string, error) {
-	t.Helper()
-	_, file, _, ok := runtime.Caller(0)
-	if !ok {
-		return "", &pkgRootError{"runtime.Caller failed"}
-	}
-	return filepath.Dir(file), nil
-}
-
-type pkgRootError struct{ msg string }
-
-func (e *pkgRootError) Error() string { return e.msg }

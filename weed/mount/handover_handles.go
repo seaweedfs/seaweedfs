@@ -32,6 +32,7 @@ import (
 //	isDeleted, deleteEpoch,     cross: they change what a later flush, rename or unlink does.
 //	isRenamed, nameTaken,
 //	linkRefresh, linkedAt
+//	truncatedBy                 dropped: only an unpublished create goes by it, which does not cross.
 //	contentType                 crosses: the mime the next flush stamps.
 //	sinceBase                   crosses its scalars (truncatedTo, rewrote) when it still marks the
 //	                            current base; empty of failed-flush folds, sent chunks and sent
@@ -55,6 +56,11 @@ import (
 //	dlmLock                     empty: a lease held by a live renewal goroutine of this process.
 //	entryChunkGroup, chunkViewStale, reader
 //	                            rebuilt: read state.
+//	former                      dropped: read state of a few seconds, the content of the file before
+//	                            a peer made it shorter.
+//	kernelSize                  dropped: not known until the next attribute reply.
+//	kernelSizeSince             dropped with it.
+//	kernelSizeReply             dropped with it.
 //	writeAfterTsNs              rebuilt from the entry's chunks, which hold those of the handle's
 //	                            writes: dirtyPages is empty.
 //	writebackContentError       rebuilt: bound to the per-inode flag in wfs.writebackContentErrors,

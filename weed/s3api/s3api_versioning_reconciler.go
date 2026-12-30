@@ -255,7 +255,8 @@ func (s3a *S3ApiServer) drainVersionsHealQueue() {
 
 // healVersionsPointer reads the .versions directory entry for the given
 // object and, if its latest-version pointer references a file that does
-// not exist, invokes the same self-heal path used by the read flow. A
+// not exist, invokes the same self-heal path used by the read flow. An
+// empty pointer is repaired unless the null version is current. A
 // genuinely-missing .versions directory or an already-consistent pointer
 // is treated as success — the candidate either healed itself via another
 // path or was never in trouble.
@@ -275,13 +276,14 @@ func (s3a *S3ApiServer) healVersionsPointer(bucket, object string) error {
 		}
 		return fmt.Errorf("read .versions entry %s/%s: %w", bucket, object, err)
 	}
-	if versionsEntry == nil || versionsEntry.Extended == nil {
+	if versionsEntry == nil {
 		return nil
 	}
-	fileBytes, hasFile := versionsEntry.Extended[s3_constants.ExtLatestVersionFileNameKey]
-	if !hasFile || len(fileBytes) == 0 {
-		// No pointer => no stranded state.
-		return nil
+	fileBytes := versionsEntry.Extended[s3_constants.ExtLatestVersionFileNameKey]
+	if len(fileBytes) == 0 {
+		// Left by a null version delete whose repoint failed, or the null
+		// version is current: the repoint tells.
+		return s3a.repointEmptyLatestPointer(bucket, object)
 	}
 	latestFile := string(fileBytes)
 	if _, probeErr := s3a.getEntry(bucketDir+"/"+versionsObjectPath, latestFile); probeErr == nil {
