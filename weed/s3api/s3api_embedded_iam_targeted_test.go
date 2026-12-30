@@ -192,6 +192,67 @@ func TestEmbeddedIamPutUserPolicyTargeted(t *testing.T) {
 	require.NotNil(t, doc)
 }
 
+// halfDeleteStore fails one of the two writes of a policy delete, once.
+type halfDeleteStore struct {
+	*memory.MemoryStore
+	failing string
+}
+
+func (s *halfDeleteStore) fail(write string) error {
+	if s.failing != write {
+		return nil
+	}
+	s.failing = ""
+	return errors.New(write + " failed")
+}
+
+func (s *halfDeleteStore) UpdateUser(ctx context.Context, username string, identity *iam_pb.Identity) error {
+	if err := s.fail("UpdateUser"); err != nil {
+		return err
+	}
+	return s.MemoryStore.UpdateUser(ctx, username, identity)
+}
+
+func (s *halfDeleteStore) DeleteUserInlinePolicy(ctx context.Context, userName, policyName string) error {
+	if err := s.fail("DeleteUserInlinePolicy"); err != nil {
+		return err
+	}
+	return s.MemoryStore.DeleteUserInlinePolicy(ctx, userName, policyName)
+}
+
+// A policy delete that failed half way is completed by the same request, and does not
+// leave the user the actions of the policy.
+func TestEmbeddedIamDeleteUserPolicyAgainAfterAFailure(t *testing.T) {
+	for _, write := range []string{"UpdateUser", "DeleteUserInlinePolicy"} {
+		t.Run(write, func(t *testing.T) {
+			ctx := context.Background()
+			api, rec := newTargetedWriteTestApi(t, &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{{Name: "alice"}}})
+			store := &halfDeleteStore{MemoryStore: rec.MemoryStore}
+			api.credentialManager.Store = store
+			_, iamErr := api.ExecuteAction(ctx, url.Values{
+				"Action": {"PutUserPolicy"}, "UserName": {"alice"}, "PolicyName": {"p"},
+				"PolicyDocument": {`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:Get*","Resource":"arn:aws:s3:::b/*"}]}`},
+			}, false, "")
+			require.Nil(t, iamErr)
+
+			store.failing = write
+			del := url.Values{"Action": {"DeleteUserPolicy"}, "UserName": {"alice"}, "PolicyName": {"p"}}
+			_, iamErr = api.ExecuteAction(ctx, del, false, "")
+			require.NotNil(t, iamErr)
+			require.Equal(t, iam.ErrCodeServiceFailureException, iamErr.Code)
+
+			_, iamErr = api.ExecuteAction(ctx, del, false, "")
+			require.Nil(t, iamErr)
+			alice, err := store.GetUser(ctx, "alice")
+			require.NoError(t, err)
+			require.Empty(t, alice.Actions)
+			names, err := store.ListUserInlinePolicies(ctx, "alice")
+			require.NoError(t, err)
+			require.Empty(t, names)
+		})
+	}
+}
+
 func TestEmbeddedIamDeleteUserPolicyTargeted(t *testing.T) {
 	api, rec := newTargetedWriteTestApi(t, &iam_pb.S3ApiConfiguration{
 		Identities: []*iam_pb.Identity{{Name: "alice"}},
@@ -212,7 +273,7 @@ func TestEmbeddedIamDeleteUserPolicyTargeted(t *testing.T) {
 		"PolicyName": {"read-bench"},
 	})
 	require.Equal(t, 0, rec.saves, "DeleteUserPolicy must not SaveConfiguration")
-	require.Equal(t, 2, rec.updateUsers)
+	require.Equal(t, 3, rec.updateUsers)
 
 	policies, err := api.credentialManager.ListUserInlinePolicies(ctx, "alice")
 	require.NoError(t, err)

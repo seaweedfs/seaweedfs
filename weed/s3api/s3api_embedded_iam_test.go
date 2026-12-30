@@ -776,9 +776,12 @@ func TestEmbeddedIamDeleteOfWhatIsNotThere(t *testing.T) {
 	before := proto.Clone(config).(*iam_pb.S3ApiConfiguration)
 
 	do := map[string]func(url.Values) *iamError{
-		"DeleteAccessKey":   func(v url.Values) *iamError { _, err := api.DeleteAccessKey(config, v); return err },
-		"ListAccessKeys":    func(v url.Values) *iamError { _, err := api.ListAccessKeys(config, v); return err },
-		"DeleteUserPolicy":  func(v url.Values) *iamError { _, err := api.DeleteUserPolicy(config, v); return err },
+		"DeleteAccessKey": func(v url.Values) *iamError { _, err := api.DeleteAccessKey(config, v); return err },
+		"ListAccessKeys":  func(v url.Values) *iamError { _, err := api.ListAccessKeys(config, v); return err },
+		"DeleteUserPolicy": func(v url.Values) *iamError {
+			_, err := api.DeleteUserPolicy(config, v, func() error { return nil })
+			return err
+		},
 		"DeleteGroupPolicy": func(v url.Values) *iamError { _, err := api.DeleteGroupPolicy(config, v); return err },
 	}
 	for _, tc := range []struct {

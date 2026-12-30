@@ -1454,8 +1454,9 @@ func (iam *IdentityAccessManagement) adminFromPolicy(identity *Identity) bool {
 // recomputeActions aggregates ident.Actions from all stored inline policies
 // for a user. Returns (nil, nil) when the credential manager is unavailable
 // (caller should keep existing actions). Returns a non-nil error on store
-// failures so callers can abort the mutation.
-func (e *EmbeddedIamApi) recomputeActions(ctx context.Context, userName string) ([]string, error) {
+// failures so callers can abort the mutation. deletedPolicy, if not empty, is
+// left out: it is about to be deleted.
+func (e *EmbeddedIamApi) recomputeActions(ctx context.Context, userName, deletedPolicy string) ([]string, error) {
 	if e.credentialManager == nil {
 		return nil, nil
 	}
@@ -1469,6 +1470,9 @@ func (e *EmbeddedIamApi) recomputeActions(ctx context.Context, userName string) 
 	actionSet := make(map[string]bool)
 	var aggregated []string
 	for _, name := range policyNames {
+		if name == deletedPolicy {
+			continue
+		}
 		doc, err := e.credentialManager.GetUserInlinePolicy(ctx, userName, name)
 		if err != nil {
 			return nil, fmt.Errorf("read inline policy %q for user %s: %w", name, userName, err)
@@ -1533,7 +1537,7 @@ func (e *EmbeddedIamApi) PutUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values 
 
 		// Recompute ident.Actions from ALL stored inline policies so that
 		// multiple policies are properly aggregated for enforcement.
-		aggregated, recomputeErr := e.recomputeActions(ctx, userName)
+		aggregated, recomputeErr := e.recomputeActions(ctx, userName, "")
 		if recomputeErr != nil {
 			return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: recomputeErr}
 		}
@@ -1649,8 +1653,10 @@ func (e *EmbeddedIamApi) GetUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values 
 	return resp, &iamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf(iamUserDoesNotExist, userName)}
 }
 
-// DeleteUserPolicy removes the inline policy from a user.
-func (e *EmbeddedIamApi) DeleteUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) (*iamDeleteUserPolicyResponse, *iamError) {
+// DeleteUserPolicy removes the inline policy from a user. persist writes the identity
+// without the actions of the policy. It runs before the policy is deleted, so that a
+// delete that fails half way still finds the policy when it is repeated.
+func (e *EmbeddedIamApi) DeleteUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values url.Values, persist func() error) (*iamDeleteUserPolicyResponse, *iamError) {
 	resp := &iamDeleteUserPolicyResponse{}
 	userName := values.Get("UserName")
 	policyName := values.Get("PolicyName")
@@ -1670,23 +1676,20 @@ func (e *EmbeddedIamApi) DeleteUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, valu
 				return resp, &iamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf("the user policy with name %s cannot be found", policyName)}
 			}
 
-			// Remove the stored inline policy document.
-			// Must succeed before updating ident.Actions to keep both in sync.
+			// Recompute ident.Actions from remaining inline policies
+			aggregated, recomputeErr := e.recomputeActions(ctx, userName, policyName)
+			if recomputeErr != nil {
+				return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: recomputeErr}
+			}
+			ident.Actions = aggregated
+			if err := persist(); err != nil {
+				return resp, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
+			}
+
 			if e.credentialManager != nil {
 				if err := e.credentialManager.DeleteUserInlinePolicy(ctx, userName, policyName); err != nil {
 					return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
 				}
-			}
-
-			// Recompute ident.Actions from remaining inline policies
-			aggregated, recomputeErr := e.recomputeActions(ctx, userName)
-			if recomputeErr != nil {
-				return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: recomputeErr}
-			}
-			if aggregated != nil {
-				ident.Actions = aggregated
-			} else {
-				ident.Actions = nil
 			}
 			return resp, nil
 		}
@@ -3397,16 +3400,18 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 		changed = false
 	case "DeleteUserPolicy":
 		userName := values.Get("UserName")
+		persist := func() error { return nil }
+		if e.canPersistIdentity(skipPersist, userName) {
+			persist, changed = func() error { return e.persistIdentity(ctx, s3cfg, userName) }, false
+		}
 		var iamErr *iamError
-		response, iamErr = e.DeleteUserPolicy(s3cfg, values)
+		response, iamErr = e.DeleteUserPolicy(s3cfg, values, persist)
 		if iamErr != nil {
 			return nil, iamErr
 		}
-		if e.canPersistIdentity(skipPersist, userName) {
-			if err := e.persistIdentity(ctx, s3cfg, userName); err != nil {
-				return nil, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
-			}
-			changed = false
+		// Again, now for the other S3 servers: they read the policies when they get the identity.
+		if err := persist(); err != nil {
+			return nil, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
 		}
 	case "ListUserPolicies":
 		var iamErr *iamError

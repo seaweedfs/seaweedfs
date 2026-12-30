@@ -245,11 +245,95 @@ func TestIamApiDeleteUserPolicyTargeted(t *testing.T) {
 	require.Equal(t, http.StatusOK, resp.Code)
 
 	assert.Equal(t, 0, counter.putCalled, "DeleteUserPolicy must not PutS3ApiConfiguration")
-	assert.Equal(t, 2, rec.updateUsers)
+	assert.Equal(t, 3, rec.updateUsers)
 
 	policies := Policies{}
 	require.NoError(t, srv.s3ApiConfig.GetPolicies(&policies))
 	assert.Empty(t, policies.InlinePolicies["alice"])
+}
+
+// halfDeleteStore fails one of the two writes of a policy delete, once.
+type halfDeleteStore struct {
+	*memory.MemoryStore
+	failing string
+}
+
+func (s *halfDeleteStore) fail(write string) error {
+	if s.failing != write {
+		return nil
+	}
+	s.failing = ""
+	return errors.New(write + " failed")
+}
+
+func (s *halfDeleteStore) UpdateUser(ctx context.Context, username string, identity *iam_pb.Identity) error {
+	if err := s.fail("UpdateUser"); err != nil {
+		return err
+	}
+	return s.MemoryStore.UpdateUser(ctx, username, identity)
+}
+
+func (s *halfDeleteStore) SaveConfiguration(ctx context.Context, config *iam_pb.S3ApiConfiguration) error {
+	if err := s.fail("SaveConfiguration"); err != nil {
+		return err
+	}
+	return s.MemoryStore.SaveConfiguration(ctx, config)
+}
+
+func (s *halfDeleteStore) DeleteUserInlinePolicy(ctx context.Context, userName, policyName string) error {
+	if err := s.fail("DeleteUserInlinePolicy"); err != nil {
+		return err
+	}
+	return s.MemoryStore.DeleteUserInlinePolicy(ctx, userName, policyName)
+}
+
+func (s *halfDeleteStore) DeleteGroupInlinePolicy(ctx context.Context, groupName, policyName string) error {
+	if err := s.fail("DeleteGroupInlinePolicy"); err != nil {
+		return err
+	}
+	return s.MemoryStore.DeleteGroupInlinePolicy(ctx, groupName, policyName)
+}
+
+// A policy delete that failed half way is completed by the same request, and does not
+// leave anybody the actions of the policy.
+func TestIamApiDeletePolicyAgainAfterAFailure(t *testing.T) {
+	for _, tc := range []struct{ kind, name, write string }{
+		{"User", "alice", "UpdateUser"},
+		{"User", "alice", "DeleteUserInlinePolicy"},
+		{"Group", "devs", "SaveConfiguration"},
+		{"Group", "devs", "DeleteGroupInlinePolicy"},
+	} {
+		t.Run(tc.kind+"/"+tc.write, func(t *testing.T) {
+			ctx := context.Background()
+			srv, cm, _ := iamApiServerWithCredentialManager()
+			srv.s3ApiConfig = &IamS3ApiConfigure{option: &IamServerOption{}, credentialManager: cm}
+			store := &halfDeleteStore{MemoryStore: cm.Store.(*memory.MemoryStore)}
+			cm.Store = store
+			require.NoError(t, cm.CreateUser(ctx, &iam_pb.Identity{Name: "alice"}))
+			require.NoError(t, cm.CreateGroup(ctx, &iam_pb.Group{Name: "devs", Members: []string{"alice"}}))
+			post := func(action string) int {
+				form := url.Values{"Action": {action + tc.kind + "Policy"}, tc.kind + "Name": {tc.name}, "PolicyName": {"p"}, "PolicyDocument": {targetedTestPolicy}}
+				req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form.Encode()))
+				req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+				rr := httptest.NewRecorder()
+				srv.DoActions(rr, req)
+				return rr.Code
+			}
+			actions := func() []string {
+				alice, err := cm.GetUser(ctx, "alice")
+				require.NoError(t, err)
+				return alice.Actions
+			}
+			require.Equal(t, http.StatusOK, post("Put"))
+			require.NotEmpty(t, actions())
+
+			store.failing = tc.write
+			require.Equal(t, http.StatusInternalServerError, post("Delete"))
+			require.Equal(t, http.StatusOK, post("Delete"))
+			require.Empty(t, actions())
+			require.Equal(t, http.StatusNotFound, post("Delete"))
+		})
+	}
 }
 
 func TestIamApiUpdateUserRenameTargeted(t *testing.T) {
