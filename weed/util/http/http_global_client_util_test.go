@@ -436,6 +436,34 @@ func TestRetriedFetchChunkDataKeepsBackoffWhenLocationsAreUnchanged(t *testing.T
 	}
 }
 
+// A range answered with fewer bytes than asked for is read from another
+// location, and fails if none has them all: the caller would take the rest of
+// its buffer for data.
+func TestRetriedFetchChunkDataRejectsAShortRange(t *testing.T) {
+	forgetUnreachable(t)
+	payload := []byte("chunk contents")
+	serve := func(data []byte) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(data))
+		}))
+	}
+	whole, short := serve(payload), serve(payload[:8])
+	defer whole.Close()
+	defer short.Close()
+
+	buffer := make([]byte, 10)
+	n, err := RetriedFetchChunkData(context.Background(), buffer, []string{short.URL + "/3,abc", whole.URL + "/3,abc"}, nil, false, false, 4, "3,abc", nil)
+	if err != nil || string(buffer[:n]) != string(payload[4:]) {
+		t.Errorf("got %q, %v; want %q", buffer[:n], err, payload[4:])
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if n, err = RetriedFetchChunkData(ctx, buffer, []string{short.URL + "/3,abc"}, nil, false, false, 4, "3,abc", nil); err == nil {
+		t.Errorf("a range short of %d bytes was read without an error", len(buffer)-n)
+	}
+}
+
 // TestRetriedFetchChunkDataRefreshesLocationsAfterPartialFailure covers a read
 // that fails on a cached dead replica and succeeds on the next one: the read
 // itself is fine, but the list it came from is stale and must be refreshed so

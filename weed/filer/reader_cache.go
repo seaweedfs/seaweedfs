@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -13,6 +14,10 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util/mem"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 )
+
+// pinIdleTime is how long a stream can go without a read before the chunk it is
+// positioned in may make room for another one.
+const pinIdleTime = 10 * time.Second
 
 type CacheInvalidator interface {
 	InvalidateCache(fileId string)
@@ -32,10 +37,12 @@ type ReaderCache struct {
 	// completions orders finished downloads for eviction: wall clock time ties
 	// within its resolution and can step back.
 	completions atomic.Int64
+	created     time.Time // lastRead counts from here, on the monotonic clock
 }
 
 type SingleChunkCacher struct {
 	completed int64 // position among the parent's finished downloads, 0 while running
+	lastRead  int64 // when the last read ended, in nanoseconds since parent.created
 	readers   int32
 	consumed  int32
 	pins      int32 // streams currently positioned inside this chunk
@@ -70,6 +77,7 @@ func NewReaderCache(limit int, chunkCache chunk_cache.ChunkCache, lookupFileIdFn
 		cacheInvalidator: cacheInvalidator,
 		fetchChunkDataFn: util_http.RetriedFetchChunkData,
 		downloaders:      make(map[string]*SingleChunkCacher),
+		created:          time.Now(),
 	}
 }
 
@@ -138,9 +146,9 @@ func (rc *ReaderCache) MaybeCache(chunkViews *Interval[*ChunkView], count int) {
 }
 
 // fetchChunkRange downloads only [offset, offset+len(buffer)) of a chunk,
-// for views clipped to part of their chunk and for random-mode reads. It
-// goes through fetchChunkDataFn so tests observe range fetches the same way
-// they observe whole-chunk downloads.
+// for views clipped to part of their chunk, for random-mode reads and for
+// reads that find every slot in use. It goes through fetchChunkDataFn so tests
+// observe range fetches the same way they observe whole-chunk downloads.
 func (rc *ReaderCache) fetchChunkRange(ctx context.Context, buffer []byte, chunkView *ChunkView, offset int64) (int, error) {
 	urlStrings, err := rc.lookupFileIdFn(ctx, chunkView.FileId)
 	if err != nil {
@@ -155,8 +163,25 @@ func (rc *ReaderCache) fetchChunkRange(ctx context.Context, buffer []byte, chunk
 		// the buffers of hedged requests count against the budget too
 		ctx = util_http.WithScratchBudget(ctx, rc.budget)
 	}
-	return rc.fetchChunkDataFn(ctx, buffer, urlStrings, chunkView.CipherKey, chunkView.IsGzipped, false, offset, chunkView.FileId,
-		refreshUrls(ctx, rc.cacheInvalidator, rc.lookupFileIdFn, chunkView.FileId))
+	refresh := refreshUrls(ctx, rc.cacheInvalidator, rc.lookupFileIdFn, chunkView.FileId)
+	if lookup := refresh; lookup != nil {
+		// the fallback below must not read again from the locations this read ended on
+		refresh = func() []string {
+			fresh := lookup()
+			if len(fresh) > 0 {
+				urlStrings = fresh
+			}
+			return fresh
+		}
+	}
+	n, err := rc.fetchChunkDataFn(ctx, buffer, urlStrings, chunkView.CipherKey, chunkView.IsGzipped, false, offset, chunkView.FileId, refresh)
+	if err != nil {
+		err = retryFetchWithFreshLocations(ctx, rc.cacheInvalidator, rc.lookupFileIdFn, chunkView.FileId, urlStrings, err, func(newUrls []string) (fetchErr error) {
+			n, fetchErr = rc.fetchChunkDataFn(ctx, buffer, newUrls, chunkView.CipherKey, chunkView.IsGzipped, false, offset, chunkView.FileId, nil)
+			return fetchErr
+		})
+	}
+	return n, err
 }
 
 // chunkStream is one sequential reader's position in a shared ReaderCache.
@@ -225,13 +250,22 @@ retry:
 		return n, err
 	}
 
-	// clean up old downloaders; prefer one no stream is positioned in, but
-	// fall back to a pinned one once pinned ones alone fill the limit, so
-	// abandoned pins cannot bypass it. Below that, a download still running
+	// clean up old downloaders; prefer one no stream is positioned in. While
+	// pinned ones don't fill the limit on their own, a download still running
 	// holds the rest of the slots and is evicted once it finishes; going over
-	// the limit until then, as when every download is running, keeps a
-	// stream's buffer.
+	// the limit until then keeps a stream's buffer. Once they do, this read does
+	// without a slot: a stream that lost its chunk would download it whole again
+	// for its next slice, and evict another stream's chunk for that. The one read
+	// the longest ago still makes room
+	// - if its stream can go on from the chunk cache;
+	// - if its stream is idle, so abandoned pins cannot hold the slots, but only
+	//   for a read at the start of a chunk: slow streams look idle between their
+	//   reads, and would take each other's chunks slice by slice.
+	// Any part of a ciphered or compressed chunk costs a full read, so a read of
+	// one evicts the oldest pinned one instead.
 	if len(rc.downloaders) >= rc.limit {
+		chunkView := &ChunkView{FileId: fileId, CipherKey: cipherKey, IsGzipped: isGzipped}
+		canRangeFetch := chunkView.CanRangeFetch()
 		oldestFid, oldest := "", int64(0)
 		pinnedFid, pinnedOldest, pinned := "", int64(0), 0
 		for fid, downloader := range rc.downloaders {
@@ -247,11 +281,27 @@ retry:
 				if oldestFid == "" || completed < oldest {
 					oldestFid, oldest = fid, completed
 				}
-			} else if pinnedFid == "" || completed < pinnedOldest {
-				pinnedFid, pinnedOldest = fid, completed
+				continue
+			}
+			age := completed
+			if canRangeFetch {
+				if atomic.LoadInt32(&downloader.readers) > 0 {
+					continue
+				}
+				age = atomic.LoadInt64(&downloader.lastRead)
+			}
+			if pinnedFid == "" || age < pinnedOldest {
+				pinnedFid, pinnedOldest = fid, age
 			}
 		}
 		if oldestFid == "" && pinned >= rc.limit {
+			if canRangeFetch {
+				isIdle := time.Since(rc.created)-time.Duration(pinnedOldest) >= pinIdleTime
+				if pinnedFid == "" || !(isIdle && offset == 0 || rc.chunkCache.IsInCache(pinnedFid, true)) {
+					rc.Unlock()
+					return rc.fetchChunkRange(ctx, buffer, chunkView, offset)
+				}
+			}
 			oldestFid = pinnedFid
 		}
 		if oldestFid != "" {
@@ -651,6 +701,7 @@ func (s *SingleChunkCacher) destroy() {
 func (s *SingleChunkCacher) readChunkAt(ctx context.Context, buf []byte, offset int64) (n int, err error) {
 	defer func() {
 		s.wg.Done()
+		atomic.StoreInt64(&s.lastRead, int64(time.Since(s.parent.created)))
 		atomic.AddInt32(&s.readers, -1)
 		s.parent.removeConsumed(s)
 	}()

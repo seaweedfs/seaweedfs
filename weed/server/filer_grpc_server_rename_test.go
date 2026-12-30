@@ -561,6 +561,7 @@ func TestAtomicRenameEntryOverwriteEmitsDeleteThenRename(t *testing.T) {
 func TestAtomicRenameEntryDoesNotEmitEventOnDeleteFailure(t *testing.T) {
 	store := newRenameTestStore()
 	store.entries["/src.txt"] = newFileEntry("/src.txt", 101)
+	store.strictTx = true // rolls back
 	store.deleteErr = errors.New("delete failed")
 
 	queue := &captureQueue{}
@@ -585,6 +586,7 @@ func TestAtomicRenameEntryDoesNotEmitEventOnDeleteFailure(t *testing.T) {
 func TestAtomicRenameEntryDoesNotEmitEventOnCommitFailure(t *testing.T) {
 	store := newRenameTestStore()
 	store.entries["/src.txt"] = newFileEntry("/src.txt", 101)
+	store.strictTx = true // rolls back
 	store.commitErr = errors.New("commit failed")
 
 	queue := &captureQueue{}
@@ -770,6 +772,58 @@ func replayCapturedEvents(t *testing.T, peer *filer.Filer, queue *captureQueue) 
 	return keys
 }
 
+// The events are replayed with the stamps this filer gave them: the replaced
+// entry's delete has a newer one than the move that follows it.
+func TestAtomicRenameEntryOverExistingReachesPeer(t *testing.T) {
+	ctx := context.Background()
+	for _, tt := range []struct {
+		name string
+		seed []*filer.Entry
+		want util.FullPath
+	}{
+		{"file", []*filer.Entry{newFileEntry("/new", 101), newFileEntry("/f", 102)}, "/f"},
+		{"directory", []*filer.Entry{newDirectoryEntry("/new", 101), newDirectoryEntry("/f", 102), newFileEntry("/new/x", 103)}, "/f/x"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			store, peerStore := newRenameTestStore(), newRenameTestStore()
+			for _, entry := range tt.seed {
+				store.entries[string(entry.FullPath)] = entry
+				peerStore.entries[string(entry.FullPath)] = entry.ShallowClone()
+			}
+			f, peer := newRenameTestFiler(t, store), newRenameTestFiler(t, peerStore)
+			server := &FilerServer{filer: f, entryLockTable: util.NewLockTable[util.FullPath]()}
+			if _, err := server.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{
+				OldDirectory: "/", OldName: "new", NewDirectory: "/", NewName: "f",
+			}); err != nil {
+				t.Fatalf("AtomicRenameEntry: %v", err)
+			}
+			buf, _, _, err := f.LocalMetaLogBuffer.ReadFromBuffer(log_buffer.NewMessagePosition(1, 0))
+			if err != nil || buf == nil {
+				t.Fatalf("read the log: %v, %v", buf, err)
+			}
+			for data := buf.Bytes(); len(data) > 4; {
+				size := util.BytesToUint32(data[:4])
+				logEntry, event := &filer_pb.LogEntry{}, &filer_pb.SubscribeMetadataResponse{}
+				if err := proto.Unmarshal(data[4:4+size], logEntry); err != nil {
+					t.Fatal(err)
+				}
+				data = data[4+size:]
+				if err := proto.Unmarshal(logEntry.Data, event); err != nil {
+					t.Fatal(err)
+				}
+				if err := peer.Replay(event); err != nil {
+					t.Fatalf("replay: %v", err)
+				}
+			}
+			for _, p := range []util.FullPath{"/f", tt.want} {
+				if _, err := peer.Store.FindEntry(ctx, p); err != nil {
+					t.Errorf("%s on the peer: %v", p, err)
+				}
+			}
+		})
+	}
+}
+
 func TestAtomicRenameEntryAnnouncesPromotedParent(t *testing.T) {
 	seed := func() *renameTestStore {
 		store := newRenameTestStore()
@@ -820,6 +874,7 @@ func TestAtomicRenameEntryAnnouncesPromotedParent(t *testing.T) {
 func TestAtomicRenameReleasesCreatedParentStampsOnCommitFailure(t *testing.T) {
 	store := newRenameTestStore()
 	store.entries["/src.txt"] = newFileEntry("/src.txt", 101)
+	store.strictTx = true // rolls back
 	store.commitErr = errors.New("commit failed")
 
 	queue := &captureQueue{}

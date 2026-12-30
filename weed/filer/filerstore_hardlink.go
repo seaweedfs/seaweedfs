@@ -262,15 +262,15 @@ func LinkNamesKey(hardLinkId HardLinkId) []byte {
 	return append([]byte("names."), hardLinkId...)
 }
 
-// linkPathsKey is not the names' own key: filers from before the paths take a
+// LinkPathsKey is not the names' own key: filers from before the paths take a
 // value there that is more than the count for none.
-func linkPathsKey(hardLinkId HardLinkId) []byte {
+func LinkPathsKey(hardLinkId HardLinkId) []byte {
 	return append([]byte("paths."), hardLinkId...)
 }
 
 // LinkKeys returns the keys kept for a hard-linked file, its record first.
 func LinkKeys(hardLinkId HardLinkId) [][]byte {
-	return [][]byte{hardLinkId, LinkNamesKey(hardLinkId), linkPathsKey(hardLinkId)}
+	return [][]byte{hardLinkId, LinkNamesKey(hardLinkId), LinkPathsKey(hardLinkId)}
 }
 
 // LinkRecordKey returns the key of the shared record that the record at key
@@ -310,12 +310,25 @@ func (fsw *FilerStoreWrapper) writeLinkNames(ctx context.Context, hardLinkId Har
 	return fsw.KvPut(ctx, LinkNamesKey(hardLinkId), value)
 }
 
-// readLinkPaths reads the paths recorded for hardLinkId, each after its length.
+// readLinkPaths reads the paths recorded for hardLinkId.
 func (fsw *FilerStoreWrapper) readLinkPaths(ctx context.Context, hardLinkId HardLinkId) (paths []string, err error) {
-	value, err := fsw.KvGet(ctx, linkPathsKey(hardLinkId))
+	value, err := fsw.KvGet(ctx, LinkPathsKey(hardLinkId))
 	if err != nil && !errors.Is(err, ErrKvNotFound) {
 		return nil, err
 	}
+	return DecodeLinkPaths(value), nil
+}
+
+// EncodeLinkPaths returns the value of LinkPathsKey: each path after its length.
+func EncodeLinkPaths(paths []string) (value []byte) {
+	for _, path := range paths {
+		value = append(binary.AppendUvarint(value, uint64(len(path))), path...)
+	}
+	return value
+}
+
+// DecodeLinkPaths returns the paths in a value of LinkPathsKey.
+func DecodeLinkPaths(value []byte) (paths []string) {
 	for len(value) > 0 {
 		size, n := binary.Uvarint(value)
 		if n <= 0 || size > uint64(len(value)-n) {
@@ -324,7 +337,7 @@ func (fsw *FilerStoreWrapper) readLinkPaths(ctx context.Context, hardLinkId Hard
 		paths = append(paths, string(value[n:n+int(size)]))
 		value = value[n+int(size):]
 	}
-	return paths, nil
+	return paths
 }
 
 func (fsw *FilerStoreWrapper) writeLinkPaths(ctx context.Context, hardLinkId HardLinkId, paths []string) error {
@@ -332,13 +345,9 @@ func (fsw *FilerStoreWrapper) writeLinkPaths(ctx context.Context, hardLinkId Har
 		return err
 	}
 	if len(paths) == 0 {
-		return fsw.KvDelete(ctx, linkPathsKey(hardLinkId))
+		return fsw.KvDelete(ctx, LinkPathsKey(hardLinkId))
 	}
-	var value []byte
-	for _, path := range paths {
-		value = append(binary.AppendUvarint(value, uint64(len(path))), path...)
-	}
-	return fsw.KvPut(ctx, linkPathsKey(hardLinkId), value)
+	return fsw.KvPut(ctx, LinkPathsKey(hardLinkId), EncodeLinkPaths(paths))
 }
 
 // linkedPaths returns those of paths that hold the hard link in the store. A
@@ -913,7 +922,7 @@ func (fsw *FilerStoreWrapper) deleteHardLink(ctx, outerCtx context.Context, p ut
 		glog.V(4).InfofCtx(ctx, "DeleteHardLink KvDelete HardLinkId %x counter reached %d",
 			key, entry.HardLinkCounter)
 		if recorded > 0 {
-			if err = fsw.KvDelete(ctx, linkPathsKey(hardLinkId)); err != nil {
+			if err = fsw.KvDelete(ctx, LinkPathsKey(hardLinkId)); err != nil {
 				return err
 			}
 		}

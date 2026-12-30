@@ -95,20 +95,20 @@ type kernelNotifyGate struct {
 }
 
 // sendKernelNotify runs notify, or keeps it for releaseKernelNotifies while the
-// gate is closed.
-func (wfs *WFS) sendKernelNotify(notify func()) {
+// gate is closed, and reports which.
+func (wfs *WFS) sendKernelNotify(notify func()) (kept bool) {
 	g := &wfs.kernelNotifies
 	g.sending.Lock()
 	defer g.sending.Unlock()
 	g.mu.Lock()
-	closed := g.closed
-	if closed {
+	if kept = g.closed; kept {
 		g.held = append(g.held, notify)
 	}
 	g.mu.Unlock()
-	if !closed {
+	if !kept {
 		notify()
 	}
+	return kept
 }
 
 // holdKernelNotifies closes the gate and waits until the kernel has taken what

@@ -91,7 +91,10 @@ func TestChangesInARenamedDirectoryReachItHere(t *testing.T) {
 		dropped = append(dropped, inode)
 		return fuse.OK
 	}
-	t.Cleanup(func() { kernelEntryNotify, kernelInodeNotify = oldEntry, oldInode })
+	t.Cleanup(func() {
+		fh.formerEnd.awaitDrops(t)
+		kernelEntryNotify, kernelInodeNotify = oldEntry, oldInode
+	})
 	wfs.fuseServer = &fuse.Server{}
 	model := proto.Clone(fake.stored("/checkpoints/run/model.bin")).(*filer_pb.Entry)
 	peerWrites := func(size int) {

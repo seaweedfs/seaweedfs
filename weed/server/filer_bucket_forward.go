@@ -10,7 +10,6 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"path"
-	"strconv"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
@@ -294,9 +293,9 @@ func (fs *FilerServer) proxyToBucketOwner(w http.ResponseWriter, r *http.Request
 			copied.WriteHeader(http.StatusOK)
 		}
 		return nil
-	}, func(_ context.Context, owner pb.ServerAddress) error {
-		shard, _, _ := fs.bucketShards.get(fs.filer.DetectBucket(target))
-		return fs.proxyToFiler(w, r, owner, shard.GetVersion())
+	}, func(ctx context.Context, owner pb.ServerAddress) error {
+		md, _ := metadata.FromOutgoingContext(ctx)
+		return fs.proxyToFiler(w, r, owner, md.Get(bucketShardVersionKey)[0])
 	})
 	if err != nil {
 		glog.V(1).InfofCtx(ctx, "%s %s: %v", r.Method, target, err)
@@ -307,14 +306,14 @@ func (fs *FilerServer) proxyToBucketOwner(w http.ResponseWriter, r *http.Request
 	}
 }
 
-func (fs *FilerServer) proxyToFiler(w http.ResponseWriter, r *http.Request, owner pb.ServerAddress, version uint64) (err error) {
+func (fs *FilerServer) proxyToFiler(w http.ResponseWriter, r *http.Request, owner pb.ServerAddress, version string) (err error) {
 	client := util_http.GetGlobalHttpClient()
 	proxy := httputil.ReverseProxy{
 		Rewrite: func(p *httputil.ProxyRequest) {
 			p.SetURL(&url.URL{Scheme: client.GetHttpScheme(), Host: owner.ToHttpAddress()})
 			p.Out.Host = r.Host
 			p.SetXForwarded()
-			p.Out.Header.Set(bucketShardVersionKey, strconv.FormatUint(version, 10))
+			p.Out.Header.Set(bucketShardVersionKey, version)
 		},
 		Transport: client.GetClientTransport(),
 		ModifyResponse: func(resp *http.Response) error {
