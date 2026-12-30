@@ -368,14 +368,18 @@ func (p *SubmittedPolicy) UnmarshalJSON(data []byte) error {
 	}
 
 	var elements struct {
-		Version, Id, Statement json.RawMessage
+		Version, Id json.RawMessage
+		Statement   occurrences
 	}
 	if err := UnmarshalKnownFields(data, &elements); err != nil {
 		return err
 	}
+	if len(elements.Statement) != 1 {
+		return errors.New("a policy must have one Statement element")
+	}
 	var statements []json.RawMessage
-	if err := json.Unmarshal(elements.Statement, &statements); err != nil {
-		statements = []json.RawMessage{elements.Statement} // a single one without a list
+	if err := json.Unmarshal(elements.Statement[0], &statements); err != nil {
+		statements = elements.Statement // a single one without a list
 	}
 	for i, statement := range statements {
 		if err := UnmarshalKnownFields(statement, &PolicyStatement{}); err != nil {
@@ -383,6 +387,14 @@ func (p *SubmittedPolicy) UnmarshalJSON(data []byte) error {
 		}
 	}
 	p.PolicyDocument = doc
+	return nil
+}
+
+// occurrences has every value of an element, of which encoding/json keeps the last.
+type occurrences []json.RawMessage
+
+func (o *occurrences) UnmarshalJSON(value []byte) error {
+	*o = append(*o, bytes.Clone(value))
 	return nil
 }
 
