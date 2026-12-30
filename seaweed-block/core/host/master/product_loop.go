@@ -597,7 +597,9 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 		// line (that makes the table valid): the controller refreshes it.
 		if slot := &vol.Slots[currentIdx]; !(replacing && enabledCandidate) && !result.Current.TableInvalid && authority.PrimaryRestarted(*slot, vol.Authority) {
 			slot.ReissuedByGate = true
-			if slot.Incarnation == process {
+			placeable := *slot
+			placeable.ReadyForPrimary = true // it is not until it has its line
+			if slot.Incarnation == process && candidateAcceptableForPromotionGate(placeable, serverIndex) {
 				if ask, ok := h.continueRestarted(vol.VolumeID, vol.Authority, *slot, result.Current); ok {
 					directAsks = append(directAsks, ask)
 				}
@@ -824,7 +826,7 @@ func (h *Host) healAfterFailedFence(volumeID string, current authority.Authority
 // continues nothing.
 func (h *Host) continueRestarted(volumeID string, current authority.AuthorityBasis, slot authority.ReplicaCandidate, c PromotionCandidateEvidence) (authority.AssignmentAsk, bool) {
 	ref, attested := h.AttestedStore(volumeID, current.ReplicaID)
-	if !c.TableValid || c.StoreID.IsZero() || attested && c.StoreID != ref || !slot.Reachable || !slot.Eligible || slot.Withdrawn {
+	if !c.TableValid || c.StoreID.IsZero() || attested && c.StoreID != ref {
 		return authority.AssignmentAsk{}, false
 	}
 	h.log.Printf("blockmaster: promotion gate volume=%s continuing the restarted primary %s at epoch %d", volumeID, current.ReplicaID, current.Epoch+1)

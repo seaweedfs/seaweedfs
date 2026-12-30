@@ -208,6 +208,7 @@ func TestPromotionGate_ARestartedPrimary(t *testing.T) {
 		noProber          bool
 		survivorsReady    bool
 		edit              func(vol *authority.VolumeTopologySnapshot)
+		server            func(s1 *authority.ServerObservation)
 		marked, continued bool
 	}{
 		{name: "nobody can replace it: continued", marked: true, continued: true},
@@ -217,6 +218,8 @@ func TestPromotionGate_ARestartedPrimary(t *testing.T) {
 		{name: "it is withdrawn", edit: func(v *authority.VolumeTopologySnapshot) { v.Slots[0].Withdrawn = true }, marked: true},
 		{name: "it is not reachable", edit: func(v *authority.VolumeTopologySnapshot) { v.Slots[0].Reachable = false }, marked: true},
 		{name: "it is not eligible", edit: func(v *authority.VolumeTopologySnapshot) { v.Slots[0].Eligible = false }, marked: true},
+		{name: "its server is not reachable", server: func(s *authority.ServerObservation) { s.Reachable = false }, marked: true},
+		{name: "its server is not eligible", server: func(s *authority.ServerObservation) { s.Eligible = false }, marked: true},
 		{name: "the same process", edit: func(v *authority.VolumeTopologySnapshot) { v.Slots[0].Incarnation = "a" }},
 		{name: "the line names no process", edit: func(v *authority.VolumeTopologySnapshot) { v.Authority.Incarnation = "" }},
 		{name: "the report names no process", edit: func(v *authority.VolumeTopologySnapshot) { v.Slots[0].Incarnation = "" }},
@@ -235,6 +238,9 @@ func TestPromotionGate_ARestartedPrimary(t *testing.T) {
 			vol := &snap.Volumes[0]
 			if c.edit != nil {
 				c.edit(vol)
+			}
+			if c.server != nil {
+				c.server(&snap.Servers[0])
 			}
 			_, _, asks := h.applyPromotionEvidenceGate(&snap)
 			continued := len(asks) == 1 && asks[0].ReplicaID == "r1"
