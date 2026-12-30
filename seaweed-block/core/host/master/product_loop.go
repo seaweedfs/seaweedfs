@@ -1474,17 +1474,18 @@ func (h *Host) inCreationPhase(volumeID string, current authority.AuthorityBasis
 			} else {
 				return "neither a ready answer of the primary nor a write on a survivor yet"
 			}
-			ended, err := h.attest.noteFirstReady(volumeID)
+			// Its newest report can predate the answer.
+			cur, fresh := h.freshCurrentSlot(volumeID, current.ReplicaID)
+			ended, err := h.attest.noteFirstReady(volumeID, func() {
+				if ready && fresh && h.ctrl != nil {
+					h.ctrl.RestartPrimaryBootGrace(volumeID, cur)
+				}
+			})
 			if err != nil {
 				return "the end of creation could not be recorded: " + err.Error()
 			}
-			if !ended {
-				return "creation may not end now"
-			}
-			h.log.Printf("blockmaster: volume=%s creation complete: %s at %s@%d", volumeID, by, current.ReplicaID, current.Epoch)
-			// Its newest report can predate the answer.
-			if cur, ok := h.freshCurrentSlot(volumeID, current.ReplicaID); ready && ok && h.ctrl != nil {
-				h.ctrl.RestartPrimaryBootGrace(volumeID, cur)
+			if ended {
+				h.log.Printf("blockmaster: volume=%s creation complete: %s at %s@%d", volumeID, by, current.ReplicaID, current.Epoch)
 			}
 		}
 	}

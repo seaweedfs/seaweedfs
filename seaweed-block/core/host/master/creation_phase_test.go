@@ -115,7 +115,7 @@ func establishVolume(t *testing.T, h *Host, volumeID string) {
 		t.Fatalf("establish %s: %v", volumeID, err)
 	}
 	h.attest.awaited(volumeID, h.replicaSlotsFor(volumeID))   // the wait closes
-	if _, err := h.attest.noteFirstReady(volumeID); err != nil { // creation ended (the primary's first ready answer)
+	if _, err := h.attest.noteFirstReady(volumeID, nil); err != nil { // creation ended (the primary's first ready answer)
 		t.Fatalf("establish %s: %v", volumeID, err)
 	}
 	if line, _ := h.Publisher().VolumeAuthorityLine(volumeID); h.inCreationPhase(volumeID, line, nil) != "" {
@@ -160,7 +160,7 @@ func TestCreationPhaseSurvivesAMasterRestart(t *testing.T) {
 			if established {
 				attestAllStores(t, h)
 				h.attest.awaited("vol-rf3", h.replicaSlotsFor("vol-rf3"))
-				if _, err := h.attest.noteFirstReady("vol-rf3"); err != nil {
+				if _, err := h.attest.noteFirstReady("vol-rf3", nil); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -231,7 +231,7 @@ func TestCreationOutlivesTheLastStoreAttestation(t *testing.T) {
 func recordFirstReady(t *testing.T, h *Host, volumeID string) {
 	t.Helper()
 	h.attest.awaited(volumeID, h.replicaSlotsFor(volumeID))
-	if _, err := h.attest.noteFirstReady(volumeID); err != nil {
+	if _, err := h.attest.noteFirstReady(volumeID, nil); err != nil {
 		t.Fatal(err)
 	}
 }

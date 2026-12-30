@@ -80,6 +80,33 @@ func TestTheEndOfCreationStartsThePrimarysGraceAgain(t *testing.T) {
 	expectFailoverToR2(t, h, "still reporting not ready past the grace")
 }
 
+// Two callers can probe before either ends creation. The one that comes second
+// does not start the grace again, however late its answer is.
+func TestALateCallerDoesNotStartTheGraceAgain(t *testing.T) {
+	h, p := newVolumePastItsGrace(t)
+	defer closeTestMaster(t, h)
+	ingestRF3Incarnations(t, h, notReadyYet, readySlot("r2-a"), readySlot("r3-a"))
+	p.holdNext()
+	done := make(chan error, 1)
+	go func() {
+		_, err := h.RunLifecycleProductTick()
+		done <- err
+	}()
+	<-p.entered // the tick saw a creating volume and waits for its answer
+	line, _ := h.Publisher().VolumeAuthorityLine("vol-rf3")
+	if why := h.inCreationPhase("vol-rf3", line, nil); why != "" {
+		t.Fatalf("fixture: the ready answer did not end creation: %s", why)
+	}
+	graceClockAhead(h, 2*(creationEndGrace+time.Second)) // past the grace this started
+	close(p.release)
+	if err := <-done; err != nil {
+		t.Fatalf("product tick: %v", err)
+	}
+	if n := fenceCallsOf(p); n == 0 {
+		t.Fatal("the late caller started the grace again: a primary that never reports ready was kept")
+	}
+}
+
 // A report that arrives while the gate probes replaces the older one of the
 // tick's snapshot: ready, the primary stays; ineligible, it is replaced.
 func TestAReportDuringTheProbeSupersedesTheSnapshots(t *testing.T) {
