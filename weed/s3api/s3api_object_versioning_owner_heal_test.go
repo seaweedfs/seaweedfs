@@ -177,6 +177,98 @@ func TestLatestPointerRepairGoesByTheOwner(t *testing.T) {
 	}
 }
 
+// A lagging filer that has the .versions directory but none of its files must not
+// remove it: the removal replicates and takes the owner's files with it.
+func TestEmptyVersionsDirRemovalGoesByTheOwner(t *testing.T) {
+	const versionsDir = "/buckets/b/obj" + s3_constants.VersionsFolder
+	old := time.Now().Add(-3 * staleVersionPointerGrace)
+	id := invertedVersionId(old)
+	version := &filer_pb.Entry{Name: "v_" + id, Attributes: &filer_pb.FuseAttributes{Mtime: old.Unix(), FileSize: 3}, Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(id)}}
+	null := &filer_pb.Entry{Name: "obj", Attributes: &filer_pb.FuseAttributes{Mtime: old.Unix(), FileSize: 5}, Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null")}}
+
+	const (
+		reachable   = "owner reachable"
+		unreachable = "owner unreachable"
+		back        = "owner back after the lagging listing"
+	)
+	for _, tc := range []struct {
+		name      string
+		pointer   string
+		ownerOnly *filer_pb.Entry
+		ownerPath string
+	}{
+		{name: "version the pointer names", pointer: id, ownerOnly: version, ownerPath: versionsDir + "/v_" + id},
+		{name: "version without a pointer", ownerOnly: version, ownerPath: versionsDir + "/v_" + id},
+		{name: "null object", ownerOnly: null, ownerPath: "/buckets/b/obj"},
+		{name: "nothing missed"},
+		{name: "nothing missed, stale pointer", pointer: id},
+	} {
+		for _, state := range []string{reachable, unreachable, back} {
+			t.Run(tc.name+","+state, func(t *testing.T) {
+				entries := func() map[string]*filer_pb.Entry {
+					dir := &filer_pb.Entry{Name: "obj" + s3_constants.VersionsFolder, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{"other": []byte("x")}}
+					if tc.pointer != "" {
+						dir.Extended[s3_constants.ExtLatestVersionIdKey] = []byte(tc.pointer)
+						dir.Extended[s3_constants.ExtLatestVersionFileNameKey] = []byte("v_" + tc.pointer)
+					}
+					return map[string]*filer_pb.Entry{versionsDir: dir}
+				}
+				owner := &ambiguousPutFiler{apply: true, entries: entries()}
+				if tc.ownerOnly != nil {
+					owner.entries[tc.ownerPath] = proto.Clone(tc.ownerOnly).(*filer_pb.Entry)
+				}
+				ownerAddr := startFakeFiler(t, owner)
+				var s3a *S3ApiServer
+				var laggingDeletes atomic.Int32
+				lagging := &laggingFiler{
+					ambiguousPutFiler: &ambiguousPutFiler{
+						apply:        true,
+						entries:      entries(),
+						beforeDelete: func() { laggingDeletes.Add(1) },
+						afterTxn:     func(req *filer_pb.ObjectTransactionRequest) { owner.ObjectTransaction(context.Background(), req) },
+					},
+					afterList: func() {
+						if state == back {
+							s3a.unreachableOwners.Delete(ownerAddr)
+						}
+					},
+					afterRefetch: func() {},
+				}
+				s3a = newPutTestServer(t, startFakeFiler(t, lagging))
+				s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, ownerAddr)
+				s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{ownerAddr}, 1)
+				if state != reachable {
+					s3a.unreachableOwners.Store(ownerAddr, time.Now().Add(time.Hour))
+				}
+
+				got, err := s3a.getLatestObjectVersion("b", "obj")
+				if tc.ownerOnly == nil || state == unreachable {
+					require.ErrorIs(t, err, filer_pb.ErrNotFound)
+				} else {
+					require.NoError(t, err)
+					require.Equal(t, tc.ownerOnly.Attributes.FileSize, got.Attributes.FileSize)
+				}
+
+				require.Zero(t, laggingDeletes.Load(), "removed on the lagging filer")
+				owner.mu.Lock()
+				defer owner.mu.Unlock()
+				if tc.ownerOnly != nil {
+					require.Contains(t, owner.entries, tc.ownerPath)
+				}
+				if tc.ownerOnly != nil || state == unreachable {
+					dir := owner.entries[versionsDir]
+					require.NotNil(t, dir, "the owner's .versions directory is gone")
+					if state == unreachable {
+						require.Equal(t, tc.pointer, string(dir.Extended[s3_constants.ExtLatestVersionIdKey]))
+					}
+				} else {
+					require.NotContains(t, owner.entries, versionsDir)
+				}
+			})
+		}
+	}
+}
+
 // A repair that was skipped while the owner is away stays queued.
 func TestReconcilerKeepsAPointerItCouldNotRepair(t *testing.T) {
 	old := time.Now().Add(-3 * staleVersionPointerGrace)
