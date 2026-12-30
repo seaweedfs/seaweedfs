@@ -196,6 +196,8 @@ struct WriteBuf {
     base: Vec<FileChunk>,
     /// Session has changes not yet persisted via UpdateEntry.
     dirty: bool,
+    /// Another client changed the file while this was dirty. The flush drops it.
+    outdated: bool,
     /// Set by a truncate, until the flush: where the chunks stored at the time
     /// end now, by file id. The flush leaves others alone, as another client
     /// wrote them later.
@@ -226,6 +228,7 @@ impl WriteBuf {
             uploaded: Vec::new(),
             base: entry.chunks.clone(),
             dirty: false,
+            outdated: false,
             cuts: None,
             mtime: None,
             sealing: HashSet::new(),
@@ -335,6 +338,8 @@ struct State {
     /// Orders what the kernel module is told of unsaved changes. Starts at the
     /// time, to be above what the last daemon told. Moved under the `bufs` lock.
     save_count: Arc<AtomicU64>,
+    /// Inodes for the module to forget what it read from outdated write buffers.
+    outdated: tokio::sync::mpsc::UnboundedSender<u64>,
 }
 
 impl State {
@@ -1700,13 +1705,18 @@ async fn flush_file(st: &mut State, tag: u64, path: &str, file: FileKey) -> Swvf
         Ok(_) => {
             // The session chunks are now committed in the entry; reset the buffer
             // so a later write/flush doesn't re-append them.
-            if let Some(b) = st.bufs.lock().unwrap().get_mut(&file) {
+            let mut bufs = st.bufs.lock().unwrap();
+            if let Some(b) = bufs.get_mut(&file) {
                 b.base = entry.chunks.clone();
                 b.uploaded.clear();
                 b.stager.truncate(size);
                 b.cuts = None;
                 st.saves.note(file.ino);
                 b.dirty = false;
+                if b.outdated {
+                    bufs.remove(&file);
+                    let _ = st.outdated.send(file.ino);
+                }
             }
             SwvfsReply::ok(tag)
         }
@@ -2566,6 +2576,7 @@ pub fn run(
         args.chunk_cache_mb
     );
     read_kernel_features();
+    let (outdated_tx, outdated_rx) = tokio::sync::mpsc::unbounded_channel();
     let st = State {
         indexer: index::Indexer::spawn(rt.handle(), client.clone()),
         client,
@@ -2588,6 +2599,7 @@ pub fn run(
         seal_notify: Arc::new(tokio::sync::Notify::new()),
         serving: Arc::new(tokio::sync::RwLock::new(())),
         save_count: Arc::new(AtomicU64::new(now_ns() as u64)),
+        outdated: outdated_tx,
     };
     shutdown::spawn(
         rt.handle(),
@@ -2636,6 +2648,7 @@ pub fn run(
         inval_since_ns,
         st.read_entry.clone(),
         st.bufs.clone(),
+        outdated_rx,
     );
 
     if args.io_uring {
@@ -3570,6 +3583,7 @@ mod setattr_tests {
             seal_notify: Default::default(),
             serving: Default::default(),
             save_count: Default::default(),
+            outdated: tokio::sync::mpsc::unbounded_channel().0,
         }
     }
 
@@ -3700,6 +3714,31 @@ mod setattr_tests {
         for name in ["/f", "/g"] {
             let (reply, ..) = dispatch(&mut st, &req, name, "", &[]).await;
             assert_eq!((reply.error, reply.attr.size), (0, 20), "{name}");
+        }
+    }
+
+    /// The change can come after our update, whose reply is still to be handled.
+    #[tokio::test]
+    async fn a_change_elsewhere_during_a_flush_drops_the_buffer() {
+        for changed in [false, true] {
+            let entry = file("f", 9, &["1,a"]);
+            let bufs = WriteBufs::default();
+            let shared = bufs.clone();
+            let (_filer, client) = FakeFiler::serve(entry.clone(), move |_| {
+                if changed {
+                    invalidate::drop_saved(&shared, 9);
+                }
+            })
+            .await;
+            let mut st = state(client);
+            st.bufs = bufs;
+            let (tx, mut outdated) = tokio::sync::mpsc::unbounded_channel();
+            st.outdated = tx;
+            let file = open(&st, "/f", 9, &entry);
+            st.bufs.lock().unwrap().get_mut(&file).unwrap().dirty = true;
+            assert_eq!(flush_file(&mut st, 0, "/f", file).await.error, 0);
+            assert_eq!(st.bufs.lock().unwrap().contains_key(&file), !changed);
+            assert_eq!(outdated.try_recv().ok(), changed.then_some(9));
         }
     }
 

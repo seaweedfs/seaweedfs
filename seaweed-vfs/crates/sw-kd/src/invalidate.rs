@@ -24,6 +24,7 @@ use anyhow::{Context, Result};
 use sw_client::filer_pb::EventNotification;
 use sw_client::{only_indexed, FilerClient};
 use tokio::io::AsyncWriteExt;
+use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::fwd;
 use crate::proto::{self, ino_for, SwvfsReply};
@@ -140,6 +141,7 @@ pub fn spawn(
     since_ns: i64,
     read_entry: std::sync::Arc<ReadEntryCache>,
     bufs: WriteBufs,
+    outdated: UnboundedReceiver<u64>,
 ) {
     let res = std::thread::Builder::new()
         .name("sw-kd-inval".into())
@@ -154,7 +156,9 @@ pub fn spawn(
                     return;
                 }
             };
-            rt.block_on(run(filer, signature, dev, since_ns, read_entry, bufs));
+            rt.block_on(run(
+                filer, signature, dev, since_ns, read_entry, bufs, outdated,
+            ));
         });
     if let Err(e) = res {
         log::error!("failed to spawn inval follower: {e}");
@@ -168,6 +172,7 @@ async fn run(
     mut since_ns: i64,
     read_entry: std::sync::Arc<ReadEntryCache>,
     bufs: WriteBufs,
+    mut outdated: UnboundedReceiver<u64>,
 ) {
     // A tokio File routes device writes through the blocking pool, so a slow
     // invalidation can't stall this single-threaded runtime's subscription stream.
@@ -200,6 +205,7 @@ async fn run(
             &mut lease,
             &read_entry,
             &bufs,
+            &mut outdated,
         )
         .await
         {
@@ -232,6 +238,7 @@ async fn follow(
     lease: &mut WriterLease,
     read_entry: &ReadEntryCache,
     bufs: &WriteBufs,
+    outdated: &mut UnboundedReceiver<u64>,
 ) -> Result<bool> {
     let filer_addr = filer.addr();
     let mut client = filer.connect_to(filer_addr).await?;
@@ -363,6 +370,7 @@ async fn follow(
                     }
                 }
             }
+            Some(ino) = outdated.recv() => push_inval(dev, ino).await?,
             _ = tick.tick() => {
                 let was_writer = lease.is_writer();
                 lease.tick(&mut kv).await;
@@ -375,10 +383,15 @@ async fn follow(
 }
 
 /// Drop the write buffer of a file that is open and saved: it has the content of
-/// that time.
-fn drop_saved(bufs: &WriteBufs, ino: u64) {
+/// that time. One with changes to save, or being saved, goes after that.
+pub(crate) fn drop_saved(bufs: &WriteBufs, ino: u64) {
     let mut bufs = bufs.lock().unwrap();
-    bufs.retain(|file, b| file.ino != ino || b.dirty);
+    bufs.retain(|file, b| {
+        if file.ino == ino {
+            b.outdated = true;
+        }
+        file.ino != ino || b.dirty
+    });
 }
 
 /// What a remote change makes the kernel's cache of stale.

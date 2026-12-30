@@ -313,6 +313,22 @@ open(sys.argv[1], "wb").write(data.replace(b"orig", b"copy"))' "$W/${t}meta"
     until_true $$ "" grep -q new "$M/${t}marker"
     check "a saved file shows an append elsewhere" "$(tail -c 5 "$M/${t}saved-a")" aanew
     does ok close "${t}saved-a"
+    # One that was being written when the append came shows it once it is saved.
+    does ok open "${t}saved-b"
+    does ok write "${t}saved-b" 100
+    does ok fsync "${t}saved-b"
+    does ok seek "${t}saved-b" 0
+    does ok write "${t}saved-b" 10
+    echo old >"$M/${t}marker"
+    check "marker" "$(cat "$M/${t}marker")" old
+    elsewhere PUT "${t}saved-b?op=append"
+    elsewhere PUT "${t}marker"
+    until_true $$ "" grep -q new "$M/${t}marker"
+    check "a file being written does not show it" "$(cat "$M/${t}saved-b")" "$(printf '%0100d' 0 | tr 0 b)"
+    does ok fsync "${t}saved-b"
+    until_true $$ "" grep -q new "$M/${t}saved-b"
+    does ok close "${t}saved-b"
+    check "a saved file shows both writes" "$(cat "$M/${t}saved-b")" "$(printf '%0100d' 0 | tr 0 b)new"
 
     # A flush that finds the file replaced drops what all have written.
     does ok open "${t}gone-a"
