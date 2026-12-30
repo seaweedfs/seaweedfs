@@ -33,7 +33,7 @@ type AssignmentInfo struct {
 	EndpointVersion uint64
 	DataAddr        string
 	CtrlAddr        string
-	PrimaryStartLSN uint64 // see engine.AssignmentObserved.PrimaryStartLSN; 0 = not known
+	PrimaryStartLSN uint64 // see engine.AssignmentObserved.PrimaryStartLSN
 	// Primary is how this line made its primary the primary, with the
 	// evidence the master probed on the target; the target checks it before
 	// adopting the role. The zero value is a line without a kind.
