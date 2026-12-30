@@ -478,3 +478,97 @@ func TestBatchDeleteNullVersionOnTheOwner(t *testing.T) {
 		})
 	}
 }
+
+// The entry a null version delete found may be the other key's on the owner, as
+// the filer that answered is behind it or as the entry changed since. The owner
+// deletes only what the key holds.
+func TestDeleteNullVersionCommitsOnTheKeysEntry(t *testing.T) {
+	file := &filer_pb.Entry{Name: "k", Attributes: &filer_pb.FuseAttributes{FileSize: 1}}
+	rewritten := &filer_pb.Entry{Name: "k", Attributes: &filer_pb.FuseAttributes{FileSize: 2}}
+	marker := &filer_pb.Entry{Name: "k", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mime: s3_constants.FolderMimeType}}
+	for _, tc := range []struct {
+		name, key   string
+		read, held  *filer_pb.Entry
+		wantDeleted bool
+	}{
+		{"object by the slash key", "k/", marker, file, false},
+		{"marker by the bare key", "k", file, marker, false},
+		{"object written again", "k", file, rewritten, true},
+	} {
+		for _, stale := range []bool{false, true} {
+			for _, batch := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/stale=%v/batch=%v", tc.name, stale, batch), func(t *testing.T) {
+					s3a, atOwner, atDefault := suspendedDeleteServer(t)
+					s3a.iam = &IdentityAccessManagement{}
+					atDefault.entries["/buckets/b/k"] = proto.Clone(tc.read).(*filer_pb.Entry)
+					if stale {
+						atOwner.entries["/buckets/b/k"] = proto.Clone(tc.held).(*filer_pb.Entry)
+						atDefault.txnCheck = func(req *filer_pb.ObjectTransactionRequest) {
+							atDefault.txnResp, _ = atOwner.ObjectTransaction(context.Background(), req)
+						}
+						s3a.option.UnreachableOwnerTTL = time.Minute
+						s3a.markOwnerUnreachable(s3a.objectWriteOwner("b", "k"))
+					} else {
+						atOwner.entries["/buckets/b/k"] = proto.Clone(tc.read).(*filer_pb.Entry)
+						atOwner.txnCheck = func(*filer_pb.ObjectTransactionRequest) {
+							if atOwner.txnCount == 1 {
+								atOwner.entries["/buckets/b/k"] = proto.Clone(tc.held).(*filer_pb.Entry)
+							}
+						}
+					}
+
+					if batch {
+						require.Empty(t, batchDelete(t, s3a, tc.key, "null").Errors)
+					} else {
+						r := httptest.NewRequest(http.MethodDelete, "/b/"+tc.key+"?versionId=null", nil)
+						w := httptest.NewRecorder()
+						s3a.DeleteObjectHandler(w, mux.SetURLVars(r, map[string]string{"bucket": "b", "object": tc.key}))
+						require.Equal(t, http.StatusNoContent, w.Code, w.Body.String())
+					}
+
+					atOwner.mu.Lock()
+					defer atOwner.mu.Unlock()
+					if tc.wantDeleted {
+						require.NotContains(t, atOwner.entries, "/buckets/b/k")
+					} else {
+						require.True(t, proto.Equal(tc.held, atOwner.entries["/buckets/b/k"]))
+					}
+				})
+			}
+		}
+	}
+}
+
+// If-Match holds for the entry that is deleted, not for the one read before.
+func TestDeleteNullVersionIfMatchOnAChangedEntry(t *testing.T) {
+	withETag := func(etag string, size uint64) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "k", Attributes: &filer_pb.FuseAttributes{FileSize: size},
+			Extended: map[string][]byte{s3_constants.ExtETagKey: []byte(`"` + etag + `"`)}}
+	}
+	for name, tc := range map[string]struct {
+		held     *filer_pb.Entry
+		wantCode int
+	}{
+		"same ETag":  {withETag("abc", 2), http.StatusNoContent},
+		"other ETag": {withETag("def", 2), http.StatusPreconditionFailed},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s3a, atOwner, _ := suspendedDeleteServer(t)
+			s3a.iam = &IdentityAccessManagement{}
+			atOwner.entries["/buckets/b/k"] = withETag("abc", 1)
+			atOwner.txnCheck = func(*filer_pb.ObjectTransactionRequest) {
+				if atOwner.txnCount == 1 {
+					atOwner.entries["/buckets/b/k"] = tc.held
+				}
+			}
+			r := httptest.NewRequest(http.MethodDelete, "/b/k?versionId=null", nil)
+			r.Header.Set(s3_constants.IfMatch, `"abc"`)
+			w := httptest.NewRecorder()
+			s3a.DeleteObjectHandler(w, mux.SetURLVars(r, map[string]string{"bucket": "b", "object": "k"}))
+			require.Equal(t, tc.wantCode, w.Code, w.Body.String())
+			atOwner.mu.Lock()
+			defer atOwner.mu.Unlock()
+			require.Equal(t, tc.wantCode != http.StatusNoContent, atOwner.entries["/buckets/b/k"] != nil)
+		})
+	}
+}

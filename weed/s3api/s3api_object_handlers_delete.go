@@ -189,7 +189,7 @@ func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, v
 			// A null version that was found is deleted on the owner too.
 			if owner := s3a.routableWriteOwner(bucket, object); versionId == "null" && versionEntry != nil && owner != "" {
 				if worm, lockErr := s3a.isObjectLockEnabled(bucket); lockErr == nil {
-					if logTsNs, code, settled := s3a.routedDeleteNullVersion(owner, bucket, object, worm, worm && governanceBypassAllowed, false, buildDeleteCondition(ifMatch)); settled {
+					if logTsNs, code, settled := s3a.deleteNullVersionOnOwner(r.Context(), owner, bucket, object, versionEntry, worm, worm && governanceBypassAllowed, buildDeleteCondition(ifMatch)); settled {
 						if code != s3err.ErrNone {
 							return result, code
 						}
@@ -430,7 +430,7 @@ func (s3a *S3ApiServer) DeleteObjectHandler(w http.ResponseWriter, r *http.Reque
 						glog.Errorf("DeleteObjectHandler: failed to look up null version of %s/%s on %s: %v", bucket, object, owner, vErr)
 						deleteCode, deleteHandled = s3err.ErrInternalError, true
 					default:
-						deleteResult.logTsNs, deleteCode, deleteHandled = s3a.routedDeleteNullVersion(owner, bucket, object, worm, bypass, false, ifMatch)
+						deleteResult.logTsNs, deleteCode, deleteHandled = s3a.deleteNullVersionOnOwner(r.Context(), owner, bucket, object, ve, worm, bypass, ifMatch)
 						if deleteHandled && deleteCode == s3err.ErrNone {
 							s3a.repointAfterNullVersionDelete(bucket, object)
 						}

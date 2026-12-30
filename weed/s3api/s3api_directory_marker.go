@@ -488,20 +488,32 @@ func (s3a *S3ApiServer) deleteObjectKey(ctx context.Context, client filer_pb.Sea
 		}
 		// The entry changed after it was read; the next read decides again.
 		if attempt >= directoryMarkerRemoveAttempts {
-			pause, goOn := time.Duration(min(attempt, 50))*time.Millisecond, locked && time.Now().Before(giveUpAt)
-			if budget := filerRetryBudgetFrom(ctx); goOn && budget != nil {
-				pause, goOn = budget.takeFrom(&budget.busyKeys, pause) // the keys of one request share it
-			}
-			if !goOn {
+			if !locked {
 				return 0, errDirectoryMarkerChanged
 			}
-			select {
-			case <-ctx.Done():
-				return 0, ctx.Err()
-			case <-time.After(pause):
+			if err := pauseForBusyKey(ctx, attempt, giveUpAt); err != nil {
+				return 0, err
 			}
 		}
 		previous = entry
+	}
+}
+
+// pauseForBusyKey waits before another attempt at a key that keeps changing, or
+// answers errDirectoryMarkerChanged once giveUpAt or the request's budget is up.
+func pauseForBusyKey(ctx context.Context, attempt int, giveUpAt time.Time) error {
+	pause, goOn := time.Duration(min(attempt, 50))*time.Millisecond, time.Now().Before(giveUpAt)
+	if budget := filerRetryBudgetFrom(ctx); goOn && budget != nil {
+		pause, goOn = budget.takeFrom(&budget.busyKeys, pause) // the keys of one request share it
+	}
+	if !goOn {
+		return errDirectoryMarkerChanged
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(pause):
+		return nil
 	}
 }
 
