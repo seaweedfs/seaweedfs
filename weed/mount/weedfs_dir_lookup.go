@@ -109,6 +109,7 @@ func (wfs *WFS) Lookup(cancel <-chan struct{}, header *fuse.InHeader, name strin
 	wfs.outputFilerEntry(out, inode, localEntry)
 
 	if localEntry.IsDirectory() {
+		wfs.foundDirAgain(inode)
 		wfs.applyInMemoryDirMtime(&out.Attr, inode)
 		if wfs.option.PosixDirNlink {
 			wfs.applyDirNlink(&out.Attr, fullFilePath)

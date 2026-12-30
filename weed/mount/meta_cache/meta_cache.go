@@ -53,6 +53,7 @@ type MetaCache struct {
 	dropListingFn        func(dir util.FullPath) // drops a directory's cached listing; see dropListingsOf. nil disables
 	uncacheFn            func(dir util.FullPath) // drops it as if it had never been cached; see PublishNewDirectory. nil disables
 	visitGroup           singleflight.Group      // deduplicates concurrent EnsureVisited calls for the same path
+	removedDirFn         func(dir util.FullPath, entry *filer_pb.Entry, tsNs int64)
 	applyCh              chan metadataApplyRequest
 	applyDone            chan struct{}
 	applyStateMu         sync.Mutex
@@ -1570,6 +1571,13 @@ func (mc *MetaCache) SetUncacheFn(fn func(dir util.FullPath)) {
 	mc.uncacheFn = fn
 }
 
+// SetRemovedDirFn installs what is told of each directory the filer reports as
+// removed, with the entry it had, before the cache stops having it. It runs in
+// the apply loop.
+func (mc *MetaCache) SetRemovedDirFn(fn func(dir util.FullPath, entry *filer_pb.Entry, tsNs int64)) {
+	mc.removedDirFn = fn
+}
+
 // dropListingsOf answers an event the local store could not take, as when the
 // cache disk is full: the cached listings the event changes no longer match
 // the filer, so each one is dropped and read from the filer again, the way a
@@ -2000,6 +2008,10 @@ func (mc *MetaCache) applyMetadataResponseNow(ctx context.Context, resp *filer_p
 	}
 	if to := mc.renameHalves.movedTo(resp, !options.InvalidateEntries); to != "" {
 		options.renamedTo = to
+	}
+	if message := resp.GetEventNotification(); mc.removedDirFn != nil && options.InvalidateEntries && options.renamedTo == "" &&
+		message.GetOldEntry().GetIsDirectory() && message.GetNewEntry() == nil {
+		mc.removedDirFn(util.NewFullPath(resp.Directory, message.OldEntry.Name), message.OldEntry, resp.TsNs)
 	}
 
 	immediateEvents, bufferedEvents := mc.routeMetadataResponse(resp)

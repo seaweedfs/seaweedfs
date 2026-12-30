@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
@@ -34,6 +35,7 @@ var readdirContext = filer_pb.WithChunksOmitted(context.Background())
 // It maintains state for directory listing pagination and is protected by a mutex
 // to handle concurrent readdir operations from NFS-Ganesha and other multi-threaded clients.
 type DirectoryHandle struct {
+	inode atomic.Uint64 // of the directory; 0 if not known, as after a handover
 	sync.Mutex
 	isFinished        bool
 	entryStream       []*filer.Entry
@@ -90,6 +92,18 @@ func NewDirectoryHandleToInode() *DirectoryHandleToInode {
 	}
 }
 
+// hasOpen reports whether a program has the directory open.
+func (dm *DirectoryHandleToInode) hasOpen(inode uint64) bool {
+	dm.Lock()
+	defer dm.Unlock()
+	for _, dh := range dm.dir2inode {
+		if dh.inode.Load() == inode {
+			return true
+		}
+	}
+	return false
+}
+
 func (wfs *WFS) AcquireDirectoryHandle() (DirectoryHandleId, *DirectoryHandle) {
 	fh := DirectoryHandleId(util.RandomUint64())
 
@@ -133,7 +147,8 @@ func (wfs *WFS) OpenDir(cancel <-chan struct{}, input *fuse.OpenIn, out *fuse.Op
 	if !wfs.inodeToPath.HasInode(input.NodeId) {
 		return fuse.ENOENT
 	}
-	dhid, _ := wfs.AcquireDirectoryHandle()
+	dhid, dh := wfs.AcquireDirectoryHandle()
+	dh.inode.Store(input.NodeId)
 	out.Fh = uint64(dhid)
 	// Let the kernel keep the listing in the directory's page cache, so
 	// reopening the directory does not reach the mount at all. Local mutations

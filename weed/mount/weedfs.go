@@ -498,6 +498,7 @@ func NewSeaweedFileSystem(option *Option) *WFS {
 	wfs.metaCache.SetPinnedChildFn(wfs.isLocalOnlyEntry)
 	wfs.metaCache.SetDropListingFn(wfs.inodeToPath.InvalidateChildrenCache)
 	wfs.metaCache.SetUncacheFn(wfs.inodeToPath.UncacheChildren)
+	wfs.metaCache.SetRemovedDirFn(wfs.noteRemovedDir)
 	grace.OnInterrupt(func() {
 		// grace calls os.Exit(0) after all hooks, so WaitForAsyncFlush
 		// after server.Serve() would never execute.  Drain here first.
@@ -974,6 +975,9 @@ func (wfs *WFS) maybeReadEntry(ctx context.Context, inode uint64) (path util.Ful
 	}
 	entry, _, status = wfs.maybeLoadEntry(ctx, path)
 	if status == fuse.ENOENT {
+		if removed := wfs.openRemovedDir(ctx, inode, path); removed != nil {
+			return "", nil, removed, fuse.OK
+		}
 		// The filer no longer has the inode's name: the kernel looks the name
 		// up again on ESTALE.
 		status = wfs.pathlessInodeStatus(inode, status)
@@ -1564,7 +1568,9 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	// call by path reaches the file that has the name now, or none. A removed
 	// name of a hard-linked file goes too: a flush or an open here may have
 	// moved the inode off it before this event, which then detaches nothing.
-	if detached || len(invalidation.LiveHardLinkId) > 0 ||
+	// So does a removed directory, which a mkdir would find there.
+	removedDir := invalidation.Deleted && invalidation.WasDirectory && invalidation.RenamedTo == "" && !wfs.ownEvent(invalidation)
+	if detached || removedDir || len(invalidation.LiveHardLinkId) > 0 ||
 		(invalidation.RenamedTo != "" && len(invalidation.HardLinkId) > 0) {
 		wfs.invalidateKernelEntry(invalidation.Path)
 	}

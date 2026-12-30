@@ -74,6 +74,9 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
+	if wfs.inRemovedDir(ctx, in.NodeId, newParentPath) {
+		return fuse.ENOENT
+	}
 	// The filer does not have a file created here that was never flushed.
 	var published uint64
 	if fh, ok := wfs.fhMap.FindFileHandle(sourceInode); ok && wfs.deferredCreatePending(fh) {

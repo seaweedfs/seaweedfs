@@ -1,0 +1,403 @@
+//go:build !freebsd
+
+package mount
+
+import (
+	"context"
+	"os"
+	"runtime"
+	"slices"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+)
+
+// removedDirTest is a mount whose kernel has looked up the directory /sub and the
+// file /file, and whose filer another client uses as well.
+type removedDirTest struct {
+	*testing.T
+	wfs       *WFS
+	srv       *hardLinkFiler
+	sub, file uint64
+}
+
+func newRemovedDirTest(t *testing.T, cached bool) *removedDirTest {
+	t.Helper()
+	r := &removedDirTest{T: t, wfs: newInvalidateTestWFS(t)}
+	r.srv = &hardLinkFiler{records: map[string]*filer_pb.Entry{}, blobs: map[string]*filer_pb.Entry{}}
+	r.srv.records["sub"] = removedDirEntryOf(5)
+	r.srv.records["file"] = &filer_pb.Entry{Name: "file", Attributes: &filer_pb.FuseAttributes{FileMode: 0o644, Mtime: 5, Crtime: 5, Inode: 43}}
+	r.wfs.dhMap = NewDirectoryHandleToInode()
+	r.wfs.metaCache.SetRemovedDirFn(r.wfs.noteRemovedDir)
+	startFakeFiler(t, r.wfs, r.srv)
+	if cached {
+		for _, entry := range r.srv.records {
+			if err := r.wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", entry), 0); err != nil {
+				t.Fatal(err)
+			}
+		}
+		r.wfs.inodeToPath.MarkChildrenCached("/")
+	}
+	r.srv.records[""] = &filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0o755)}} // the root
+	r.sub, r.file = r.lookup("sub"), r.lookup("file")
+	return r
+}
+
+func removedDirEntryOf(mtime int64) *filer_pb.Entry {
+	return &filer_pb.Entry{Name: "sub", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{
+		FileMode: uint32(os.ModeDir | 0o750), Uid: 2000, Mtime: mtime, Crtime: mtime, Inode: 42,
+	}}
+}
+
+func (r *removedDirTest) lookup(name string) uint64 {
+	r.Helper()
+	var out fuse.EntryOut
+	if code := r.wfs.Lookup(nil, &fuse.InHeader{NodeId: 1}, name, &out); code != fuse.OK {
+		r.Fatalf("lookup of %s: %v", name, code)
+	}
+	return out.NodeId
+}
+
+func (r *removedDirTest) open() (fh uint64) {
+	r.Helper()
+	var out fuse.OpenOut
+	if code := r.wfs.OpenDir(nil, &fuse.OpenIn{InHeader: fuse.InHeader{NodeId: r.sub}}, &out); code != fuse.OK {
+		r.Fatalf("opendir: %v", code)
+	}
+	return out.Fh
+}
+
+func (r *removedDirTest) stat() (fuse.Attr, fuse.Status) {
+	var out fuse.AttrOut
+	code := r.wfs.GetAttr(nil, &fuse.GetAttrIn{InHeader: fuse.InHeader{NodeId: r.sub}}, &out)
+	return out.Attr, code
+}
+
+// removeOnFiler takes /sub off the filer, and tell delivers the event of a change.
+func (r *removedDirTest) removeOnFiler() {
+	r.srv.mu.Lock()
+	defer r.srv.mu.Unlock()
+	delete(r.srv.records, "sub")
+}
+
+func (r *removedDirTest) tell(change *filer_pb.EventNotification) {
+	if err := r.wfs.metaCache.ApplyMetadataResponse(context.Background(), &filer_pb.SubscribeMetadataResponse{
+		Directory: "/", TsNs: time.Now().UnixNano(), EventNotification: change,
+	}, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
+		r.Error(err)
+	}
+	r.wfs.metaCache.WaitForEntryInvalidations()
+}
+
+func (r *removedDirTest) remove() {
+	r.removeOnFiler()
+	r.tell(&filer_pb.EventNotification{OldEntry: removedDirEntryOf(5), DeleteChunks: true})
+}
+
+// Two clients run rm -rf on the same tree. One removes a directory that the other
+// has open, and goes through by its descriptor: before the unlink of each name the
+// kernel asks for the attributes of the directory. The answer cannot be ESTALE,
+// which rm reports, and leaves the directories above it for.
+func TestProgramGoesOnInADirectoryAnotherClientRemoved(t *testing.T) {
+	for _, cached := range []bool{true, false} {
+		for _, tc := range []struct {
+			name string
+			call func(r *removedDirTest, in fuse.InHeader) fuse.Status
+			want fuse.Status
+		}{
+			{"lookup", func(r *removedDirTest, in fuse.InHeader) fuse.Status {
+				return r.wfs.Lookup(nil, &in, "f", &fuse.EntryOut{})
+			}, fuse.ENOENT},
+			{"unlink", func(r *removedDirTest, in fuse.InHeader) fuse.Status {
+				return r.wfs.Unlink(nil, &in, "f")
+			}, fuse.OK},
+			// What is made in a removed directory fails, or the filer would make
+			// the directory again.
+			{"create", func(r *removedDirTest, in fuse.InHeader) fuse.Status {
+				code := r.wfs.Create(nil, &fuse.CreateIn{InHeader: in, Mode: 0o644}, "f", &fuse.CreateOut{})
+				if code == fuse.Status(syscall.ESTALE) { // the kernel tries once more
+					code = r.wfs.Create(nil, &fuse.CreateIn{InHeader: in, Mode: 0o644}, "f", &fuse.CreateOut{})
+				}
+				return code
+			}, fuse.ENOENT},
+			{"mknod", func(r *removedDirTest, in fuse.InHeader) fuse.Status {
+				return r.wfs.Mknod(nil, &fuse.MknodIn{InHeader: in, Mode: fuse.S_IFREG | 0o644}, "f", &fuse.EntryOut{})
+			}, fuse.ENOENT},
+			{"mkdir", func(r *removedDirTest, in fuse.InHeader) fuse.Status {
+				return r.wfs.Mkdir(nil, &fuse.MkdirIn{InHeader: in, Mode: 0o755}, "d", &fuse.EntryOut{})
+			}, fuse.ENOENT},
+			{"symlink", func(r *removedDirTest, in fuse.InHeader) fuse.Status {
+				return r.wfs.Symlink(nil, &in, "f", "l", &fuse.EntryOut{})
+			}, fuse.ENOENT},
+			{"link", func(r *removedDirTest, in fuse.InHeader) fuse.Status {
+				return r.wfs.Link(nil, &fuse.LinkIn{InHeader: in, Oldnodeid: r.file}, "l", &fuse.EntryOut{})
+			}, fuse.ENOENT},
+			{"rename into it", func(r *removedDirTest, in fuse.InHeader) fuse.Status {
+				in.NodeId = 1
+				return r.wfs.Rename(nil, &fuse.RenameIn{InHeader: in, Newdir: r.sub}, "file", "g")
+			}, fuse.ENOENT},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				r := newRemovedDirTest(t, cached)
+				r.srv.beforeRename = func() { t.Error("the filer was asked to rename") }
+				r.open()
+				r.remove()
+
+				attr, code := r.stat()
+				if code != fuse.OK {
+					t.Fatalf("stat of the open directory: %v", code)
+				}
+				if attr.Nlink != 0 || attr.Mode&0o177777 != syscall.S_IFDIR|0o750 || attr.Uid != 1000 || attr.Mtime != 5 {
+					t.Errorf("attributes %+v", attr)
+				}
+				if code := tc.call(r, fuse.InHeader{NodeId: r.sub}); code != tc.want {
+					t.Errorf("%s = %v, want %v", tc.name, code, tc.want)
+				}
+				r.srv.mu.Lock()
+				defer r.srv.mu.Unlock()
+				if r.srv.creates+r.srv.links != 0 {
+					t.Errorf("%s made something on the filer", tc.name)
+				}
+			})
+		}
+	}
+}
+
+// Only a program that has the directory open is told of the removed one. A call by
+// path is to find what the name is now.
+func TestDirectoryAnotherClientRemovedIsResolvedAgainByPath(t *testing.T) {
+	gone := fuse.ENOENT
+	if runtime.GOOS == "linux" {
+		gone = fuse.Status(syscall.ESTALE)
+	}
+	r := newRemovedDirTest(t, true)
+	fh := r.open()
+	r.remove()
+	if _, code := r.stat(); code != fuse.OK {
+		t.Errorf("stat with the directory open: %v", code)
+	}
+	r.wfs.ReleaseDir(&fuse.ReleaseIn{InHeader: fuse.InHeader{NodeId: r.sub}, Fh: fh})
+	if _, code := r.stat(); code != gone {
+		t.Errorf("stat after the close = %v, want %v", code, gone)
+	}
+}
+
+// Without a cached listing the filer says that the directory is gone, which can be
+// before the event of its removal comes.
+func TestStatOfAnOpenDirectoryWaitsForTheEventOfItsRemoval(t *testing.T) {
+	r := newRemovedDirTest(t, false)
+	r.open()
+	r.removeOnFiler()
+	told := make(chan struct{})
+	time.AfterFunc(100*time.Millisecond, func() {
+		defer close(told)
+		r.remove()
+	})
+	if attr, code := r.stat(); code != fuse.OK || attr.Nlink != 0 {
+		t.Errorf("stat before the event: %v, %d links", code, attr.Nlink)
+	}
+	<-told
+}
+
+// The filer can answer a lookup before the removal, and the answer enter the
+// inode here after its event.
+func TestDirectoryLookedUpBeforeTheEventOfItsRemovalIsARemovedOne(t *testing.T) {
+	r := newRemovedDirTest(t, false)
+	r.wfs.Forget(r.sub, 1)
+	r.remove()
+	r.sub = r.wfs.inodeToPath.Lookup("/sub", 5, true, false, 42, true)
+	r.open()
+	start := time.Now()
+	if attr, code := r.stat(); code != fuse.OK || attr.Nlink != 0 || time.Since(start) > lostNameWait/2 {
+		t.Errorf("stat: %v, %d links after %v", code, attr.Nlink, time.Since(start))
+	}
+	if code := r.wfs.Mkdir(nil, &fuse.MkdirIn{InHeader: fuse.InHeader{NodeId: r.sub}, Mode: 0o755}, "d", &fuse.EntryOut{}); code != fuse.ENOENT {
+		t.Errorf("mkdir in it: %v", code)
+	}
+}
+
+// This mount can remove the name as well while a stat waits for the event.
+func TestStatOfAnOpenDirectorySeesItsRemovalHere(t *testing.T) {
+	r := newRemovedDirTest(t, false)
+	r.open()
+	r.removeOnFiler()
+	done := make(chan struct{})
+	time.AfterFunc(100*time.Millisecond, func() {
+		defer close(done)
+		r.wfs.inodeToPath.RemovePath("/sub", func(inode uint64) { r.wfs.rememberRemovedDir(inode, removedDirEntryOf(5)) })
+	})
+	if attr, code := r.stat(); code != fuse.OK || attr.Nlink != 0 {
+		t.Errorf("stat: %v, %d links", code, attr.Nlink)
+	}
+	<-done
+}
+
+// The name can also be gone because another client renamed the directory. The
+// program goes on in it as soon as the event says so.
+func TestStatOfAnOpenDirectoryFollowsItsRename(t *testing.T) {
+	r := newRemovedDirTest(t, false)
+	r.open()
+	moved := removedDirEntryOf(5)
+	moved.Name = "moved"
+	r.srv.mu.Lock()
+	delete(r.srv.records, "sub")
+	r.srv.records["moved"] = moved
+	r.srv.mu.Unlock()
+	told := make(chan struct{})
+	time.AfterFunc(100*time.Millisecond, func() {
+		defer close(told)
+		r.tell(&filer_pb.EventNotification{OldEntry: removedDirEntryOf(5), NewEntry: moved, NewParentPath: "/"})
+	})
+	start := time.Now()
+	if attr, code := r.stat(); code != fuse.OK || attr.Nlink == 0 || time.Since(start) > lostNameWait/2 {
+		t.Errorf("stat before the event of a rename: %v, %d links after %v", code, attr.Nlink, time.Since(start))
+	}
+	<-told
+}
+
+// A directory made again at the name is the one a program has open, as far as the
+// inode goes: a mount that never heard of the removal cannot tell them apart.
+func TestDirectoryMadeAgainIsNotARemovedOne(t *testing.T) {
+	for _, cached := range []bool{true, false} {
+		r := newRemovedDirTest(t, cached)
+		r.open()
+		r.remove()
+		again := removedDirEntryOf(9)
+		r.srv.mu.Lock()
+		r.srv.records["sub"] = again
+		r.srv.mu.Unlock()
+		r.tell(&filer_pb.EventNotification{NewEntry: again, NewParentPath: "/"})
+
+		if attr, code := r.stat(); code != fuse.OK || attr.Nlink == 0 || attr.Mtime != 9 {
+			t.Errorf("cached %v: stat: %v, %+v", cached, code, attr)
+		}
+		if code := r.wfs.Mkdir(nil, &fuse.MkdirIn{InHeader: fuse.InHeader{NodeId: r.sub}, Mode: 0o755}, "d", &fuse.EntryOut{}); code != fuse.OK {
+			t.Errorf("cached %v: mkdir in it: %v", cached, code)
+		}
+	}
+}
+
+// What is remembered of a directory is not about a later one at its name: neither
+// when that one is found or made after the event, nor when it was found before.
+func TestLaterDirectoryIsNotTheRemovedOne(t *testing.T) {
+	removal := &filer_pb.EventNotification{OldEntry: removedDirEntryOf(5), DeleteChunks: true}
+	find := func(r *removedDirTest) uint64 {
+		later := removedDirEntryOf(9)
+		later.Attributes.Inode = 77
+		r.srv.mu.Lock()
+		r.srv.records["sub"] = later
+		r.srv.mu.Unlock()
+		return r.lookup("sub")
+	}
+	for _, tc := range []struct {
+		name  string
+		later func(r *removedDirTest) uint64
+	}{
+		{"found after the event", func(r *removedDirTest) uint64 {
+			r.tell(removal)
+			return find(r)
+		}},
+		{"found before the event", func(r *removedDirTest) uint64 {
+			inode := find(r)
+			r.tell(removal)
+			return inode
+		}},
+		{"made after the event", func(r *removedDirTest) uint64 {
+			r.tell(removal)
+			var out fuse.EntryOut
+			if code := r.wfs.Mkdir(nil, &fuse.MkdirIn{InHeader: fuse.InHeader{NodeId: 1}, Mode: 0o755}, "sub", &out); code != fuse.OK {
+				t.Fatal(code)
+			}
+			return out.NodeId
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRemovedDirTest(t, false)
+			r.open()
+			r.removeOnFiler()
+			if inode := tc.later(r); inode != r.sub {
+				t.Fatalf("the later directory has inode %d, not %d: the case is gone", inode, r.sub)
+			}
+
+			// Another client renames it. Until the event comes, only the filer says
+			// that the name is gone.
+			r.srv.mu.Lock()
+			was := r.srv.records["sub"]
+			moved := proto.Clone(was).(*filer_pb.Entry)
+			moved.Name = "moved"
+			delete(r.srv.records, "sub")
+			r.srv.records["moved"] = moved
+			r.srv.mu.Unlock()
+			told := make(chan struct{})
+			time.AfterFunc(100*time.Millisecond, func() {
+				defer close(told)
+				r.tell(&filer_pb.EventNotification{OldEntry: was, NewEntry: moved, NewParentPath: "/"})
+			})
+			if attr, code := r.stat(); code != fuse.OK || attr.Nlink == 0 || int64(attr.Mtime) != was.Attributes.Mtime {
+				t.Errorf("stat before the event of its rename: %v, %+v", code, attr)
+			}
+			<-told
+		})
+	}
+}
+
+// The kernel answers a mkdir of a name it holds a lookup of by itself: EEXIST. And
+// a stat by path finds the removed directory while a program has it open.
+func TestRemovalEventDropsTheKernelsLookupOfADirectory(t *testing.T) {
+	r := newRemovedDirTest(t, true)
+	dropped := recordKernelDrops(t, r.wfs)
+	r.tell(&filer_pb.EventNotification{OldEntry: removedDirEntryOf(5), Signatures: []int32{r.wfs.signature}})
+	if names := dropped(); len(names) != 0 {
+		t.Errorf("dropped %v for a removal of this mount's own", names)
+	}
+	r.remove()
+	if names := dropped(); !slices.Contains(names, "sub") {
+		t.Errorf("dropped %v, want sub", names)
+	}
+}
+
+// What is remembered of a removed directory goes with the kernel's inode, and a
+// directory that was renamed is not a removed one.
+func TestOnlyARemovedDirectoryIsRemembered(t *testing.T) {
+	moved := removedDirEntryOf(5)
+	moved.Name = "moved"
+	for _, rename := range [][]*filer_pb.EventNotification{
+		{{OldEntry: removedDirEntryOf(5), NewEntry: moved, NewParentPath: "/"}},
+		// the two events of a filer before 4.18
+		{{NewEntry: moved, NewParentPath: "/"}, {OldEntry: removedDirEntryOf(5)}},
+	} {
+		r := newRemovedDirTest(t, true)
+		remembered := func() int {
+			r.wfs.removedDirMu.Lock()
+			defer r.wfs.removedDirMu.Unlock()
+			return len(r.wfs.removedDirs)
+		}
+		for _, change := range rename {
+			r.tell(change)
+		}
+		if n := remembered(); n != 0 {
+			t.Errorf("%d directories remembered after a rename in %d events", n, len(rename))
+		}
+		r.tell(&filer_pb.EventNotification{OldEntry: moved, DeleteChunks: true})
+		if n := remembered(); n != 1 {
+			t.Errorf("%d directories remembered after the removal", n)
+		}
+		r.wfs.Forget(r.sub, 1)
+		if n := remembered(); n != 0 {
+			t.Errorf("%d directories remembered without an inode", n)
+		}
+		// an inode that only this mount has, for a listing it cached
+		r.wfs.inodeToPath.Lookup("/moved", 5, true, false, 0, false)
+		r.tell(&filer_pb.EventNotification{OldEntry: moved, DeleteChunks: true})
+		if n := remembered(); n != 0 {
+			t.Errorf("%d directories remembered that the kernel does not hold", n)
+		}
+	}
+}

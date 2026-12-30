@@ -8,6 +8,7 @@ import (
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -41,6 +42,9 @@ type InodeToPath struct {
 	// elsewhere has names that events may still give an inode which the table
 	// has at another; see NoteElsewhere.
 	elsewhere *lru.Cache[eventName, knownElsewhere]
+	// removedNames has the directories other clients removed lately, by name; see
+	// RemovedFrom.
+	removedNames *lru.Cache[util.FullPath, *filer_pb.Entry]
 	// lostNames has the inodes another client took a name from, until the
 	// kernel looks them up again; see OpenedByLostName.
 	lostNames      map[uint64]lostName
@@ -62,6 +66,9 @@ type knownElsewhere struct {
 
 // maxElsewhere bounds the names NoteElsewhere keeps.
 const maxElsewhere = 1 << 14
+
+// maxRemovedNames bounds the names NoteRemoved keeps.
+const maxRemovedNames = 1 << 10
 
 // lostNameWait is how long a request the kernel resolved by a name before it
 // was taken may take to arrive.
@@ -213,6 +220,7 @@ func NewInodeToPath(root util.FullPath, ttlSec int) *InodeToPath {
 		cacheMetaTtlSec: time.Second * time.Duration(ttlSec),
 	}
 	t.elsewhere, _ = lru.New[eventName, knownElsewhere](maxElsewhere)
+	t.removedNames, _ = lru.New[util.FullPath, *filer_pb.Entry](maxRemovedNames)
 	t.inode2path[1] = &InodeEntry{
 		path:    root,
 		nlookup: 1,
@@ -1004,6 +1012,47 @@ func (i *InodeToPath) RemovePath(path util.FullPath, onStillReferenced func(inod
 	delete(i.wasCachedDirs, path)
 }
 
+// NoteRemoved notes that another client removed from path, at tsNs, the directory
+// that had entry. Its inode keeps the path. onStillReferenced runs as RemovePath
+// runs it, but not if a later directory was seen at path since.
+func (i *InodeToPath) NoteRemoved(path util.FullPath, entry *filer_pb.Entry, tsNs int64, onStillReferenced func(inode uint64)) {
+	i.Lock()
+	defer i.Unlock()
+	i.removedNames.Add(path, entry)
+	inode, found := i.path2inode[path]
+	if !found || i.laterDirectoryAt(path, entry.GetAttributes().GetInode(), tsNs) {
+		return
+	}
+	if held := i.inode2path[inode]; held != nil && held.nlookup > 0 {
+		onStillReferenced(inode)
+	}
+}
+
+// RemovedFrom returns the entry that NoteRemoved got for the directory inode was
+// looked up as at path, nil if none. A lookup that the filer answered before the
+// removal can enter the inode after it was noted.
+func (i *InodeToPath) RemovedFrom(path util.FullPath, inode uint64) *filer_pb.Entry {
+	entry, noted := i.removedNames.Peek(path)
+	if !noted {
+		return nil
+	}
+	i.RLock()
+	defer i.RUnlock()
+	if d := i.dirStates[inode]; d == nil || d.fileInode != entry.GetAttributes().GetInode() {
+		return nil
+	}
+	return entry
+}
+
+// laterDirectoryAt reports whether a lookup found another directory at path than
+// the one stored with the number fileInode, which an event of tsNs is about. One
+// seen long before tells nothing: the name can have changed hands without a
+// lookup here. Requires the table lock.
+func (i *InodeToPath) laterDirectoryAt(path util.FullPath, fileInode uint64, tsNs int64) bool {
+	d := i.dirStateOf(path)
+	return d != nil && d.fileInode != 0 && fileInode != 0 && d.fileInode != fileInode && tsNs < d.fileInodeNs+int64(clockSlack)
+}
+
 // RemoveAlias drops a name only while its inode keeps another one, returning
 // the inode's primary path afterwards. A sole name stays for a delayed rename
 // to move.
@@ -1106,17 +1155,14 @@ const clockSlack = time.Second
 
 // MoveDirectory is MoveSeenPath for a directory another mount renamed at tsNs, one
 // stored with the number fileInode. If another was seen at sourcePath since,
-// that one stays, and moved is false. One seen long before tells nothing: the
-// name can have changed hands without a lookup here. targetInode had the new
-// name before.
+// that one stays, and moved is false. targetInode had the new name before.
 func (i *InodeToPath) MoveDirectory(inode uint64, sourcePath, targetPath util.FullPath, fileInode uint64, tsNs int64) (targetInode uint64, moved bool) {
 	i.Lock()
 	defer i.Unlock()
 	if current, found := i.path2inode[sourcePath]; found && current != inode {
 		return 0, false
 	}
-	if d := i.dirStateOf(sourcePath); d != nil && d.fileInode != 0 && fileInode != 0 && d.fileInode != fileInode &&
-		tsNs < d.fileInodeNs+int64(clockSlack) {
+	if i.laterDirectoryAt(sourcePath, fileInode, tsNs) {
 		return 0, false
 	}
 	_, targetInode = i.movePath(sourcePath, targetPath, inode)
