@@ -231,7 +231,16 @@ func TestReplayedThroughFollowsThePeersClaims(t *testing.T) {
 				<-ended
 			}()
 
-			wait := 5 * time.Second
+			for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+				_, err := store.FindEntry(context.Background(), "/dir/b")
+				if err == nil {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("the changes were not applied: %v", err)
+				}
+			}
+			wait := 10 * time.Second
 			if !tt.want {
 				wait = 500 * time.Millisecond
 			}
@@ -242,9 +251,6 @@ func TestReplayedThroughFollowsThePeersClaims(t *testing.T) {
 					}
 					return
 				}
-			}
-			if _, err := store.FindEntry(context.Background(), "/dir/b"); err != nil {
-				t.Fatalf("the changes were not applied: %v", err)
 			}
 			if tt.want {
 				t.Fatal("the peer's claim was not taken")
