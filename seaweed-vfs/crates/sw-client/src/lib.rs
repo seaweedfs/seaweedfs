@@ -43,7 +43,7 @@ pub use inode::{bucket_dir, in_different_buckets, new_inode, only_indexed, shown
 pub use location_cache::{LocationCache, DEFAULT_RETAIN_GENERATIONS};
 pub use lock::{LiveLock, LockClient, LIVE_LOCK_TTL};
 pub use read::{
-    compact_shadowed, read_file, read_file_with, read_resolved, resolve_chunks,
+    compact_shadowed, file_id_string, read_file, read_file_with, read_resolved, resolve_chunks,
     unpublished_covered, ChunkDecoder, ReadOptions, ResolvedChunks, VolumeReader,
 };
 pub use security::{Security, SigningKey};
@@ -53,4 +53,7 @@ pub use transport::{
     VolumeTransport, VolumeWriteReceipt,
 };
 pub use wbuf::{SealPiece, StreamingWriteBuffer};
-pub use write::{flush_file, now_ns, now_unix, upload_pieces, upload_pieces_with_options, Writer};
+pub use write::{
+    flush_file, now_ns, now_unix, upload_pieces, upload_pieces_with_options, InlineChanged,
+    SentSave, UnsavedWrites, Writer,
+};

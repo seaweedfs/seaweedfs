@@ -41,6 +41,7 @@ func TestUnroutedBucketSubresource(t *testing.T) {
 		"allow-unordered=true",
 		"allow-unordered=true&max-keys=1000",
 		"list-type=2&allow-unordered=true",
+		"prefix=a.zip/&extract=zip",
 		"prefix=a&X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=deadbeef&X-Amz-Expires=900",
 		"AWSAccessKeyId=key&Signature=sig&Expires=1700000000",
 	} {

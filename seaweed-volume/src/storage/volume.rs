@@ -2227,6 +2227,7 @@ pub struct Volume {
     writing_since: AtomicI64,
 
     pending_writes: Arc<PendingWrites>,
+    replicated_writes: Arc<ReplicatedWrites>,
 
     /// Go's superBlockAccessLock.
     super_block: RwLock<SuperBlock>,
@@ -2398,6 +2399,31 @@ impl PendingWrite {
     }
 }
 
+/// Mirrors Go's replicatedWrites: one replicated write of a needle at a time.
+#[derive(Default)]
+struct ReplicatedWrites(Mutex<HashMap<NeedleId, Arc<tokio::sync::Mutex<()>>>>);
+
+/// Holds the turn of a replicated write of its needle until dropped.
+pub struct ReplicatedWriteTurn {
+    writes: Arc<ReplicatedWrites>,
+    id: NeedleId,
+    held: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for ReplicatedWriteTurn {
+    fn drop(&mut self) {
+        self.held = None;
+        let mut by_id = self.writes.0.lock().unwrap();
+        // Only the map still has it: no write holds or waits for the turn.
+        if by_id
+            .get(&self.id)
+            .is_some_and(|turn| Arc::strong_count(turn) == 1)
+        {
+            by_id.remove(&self.id);
+        }
+    }
+}
+
 /// What a write of a file id the volume already holds learned about the
 /// record it replaces before taking the volume's locks: whether the record
 /// holds the same cookie, checksum and data (`is_file_unchanged`'s answer)
@@ -2521,6 +2547,7 @@ impl Volume {
             data_file_sync_lock: std::sync::Mutex::new(()),
             writing_since: AtomicI64::new(0),
             pending_writes: Arc::default(),
+            replicated_writes: Arc::default(),
             super_block: RwLock::new(SuperBlock {
                 replica_placement: replica_placement.unwrap_or_default(),
                 ttl: ttl.unwrap_or(crate::storage::needle::ttl::TTL::EMPTY),
@@ -2591,6 +2618,7 @@ impl Volume {
             data_file_sync_lock: std::sync::Mutex::new(()),
             writing_since: AtomicI64::new(0),
             pending_writes: Arc::default(),
+            replicated_writes: Arc::default(),
             super_block: RwLock::new(SuperBlock::default()),
             no_write: AtomicU8::new(0),
             writes_stopped: AtomicBool::new(false),
@@ -4847,6 +4875,25 @@ impl Volume {
         }
 
         Ok((offset, n.size, actual_size))
+    }
+
+    /// Waits until no other replicated write of the needle is under way here.
+    /// Held from the write's checks to the last replica's answer, so every copy
+    /// stores the writes that came to this server in the same order. A
+    /// replica's forwards do not take it.
+    pub async fn replicated_write_turn(&self, id: NeedleId) -> ReplicatedWriteTurn {
+        // Made before the wait, so that a wait cut short cleans up as well.
+        let mut turn = ReplicatedWriteTurn {
+            writes: self.replicated_writes.clone(),
+            id,
+            held: None,
+        };
+        let lock = {
+            let mut by_id = self.replicated_writes.0.lock().unwrap();
+            by_id.entry(id).or_default().clone()
+        };
+        turn.held = Some(lock.lock_owned().await);
+        turn
     }
 
     /// Tracks a write as it enters the volume.
@@ -8333,6 +8380,11 @@ impl Volume {
     #[cfg(test)]
     pub(crate) fn sync_lock_for_test(&self) -> std::sync::MutexGuard<'_, ()> {
         self.data_file_sync_lock.lock().unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replicated_writes_for_test(&self) -> usize {
+        self.replicated_writes.0.lock().unwrap().len()
     }
 
     #[cfg(test)]

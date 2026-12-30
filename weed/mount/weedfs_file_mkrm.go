@@ -680,6 +680,9 @@ func (wfs *WFS) createRegularFile(ctx context.Context, dirFullPath util.FullPath
 	if parentEntry == nil || parentEntry.Attributes == nil {
 		return 0, nil, fuse.EIO
 	}
+	if !parentEntry.IsDirectory {
+		return 0, nil, fuse.ENOENT // the directory is gone, and a file has its name
+	}
 	if !wfs.option.DefaultPermissions {
 		if !hasAccess(uid, gid, parentEntry.Attributes.Uid, parentEntry.Attributes.Gid, parentEntry.Attributes.FileMode, fuse.W_OK|fuse.X_OK) {
 			return 0, nil, fuse.Status(syscall.EACCES)

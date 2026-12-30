@@ -755,6 +755,9 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
+	if code := wfs.mayMakeNameIn(ctx, in.Newdir, newDir); code != fuse.OK {
+		return code
+	}
 	// RENAME_NOREPLACE is the filer's check, under its locks; a filer that
 	// does not make it would replace the target, so nothing is sent while there
 	// is one. A filer that cannot be asked is not one without the check: EINVAL
@@ -1291,7 +1294,7 @@ func (wfs *WFS) lockResolved(lock func(paths []util.FullPath) func(), inodes ...
 		for _, inode := range inodes {
 			path, st := wfs.inodeToPath.GetPath(inode)
 			if st != fuse.OK {
-				return nil, st
+				return nil, wfs.pathlessDirStatus(inode, st)
 			}
 			paths = append(paths, path)
 		}

@@ -74,8 +74,8 @@ func TestLinkThroughTheFilerRefused(t *testing.T) {
 	t.Run("the source is gone", func(t *testing.T) {
 		wfs, fake, source := linkEntrySource(t, 1)
 		delete(fake.records, "tmp")
-		if _, code := linkStatus(wfs, source, "final"); code != fuse.ENOENT {
-			t.Fatalf("link: %v, want ENOENT", code)
+		if _, code := linkStatus(wfs, source, "final"); code != staleStatus() {
+			t.Fatalf("link: %v, want %v", code, staleStatus())
 		}
 	})
 	t.Run("the new name is taken", func(t *testing.T) {

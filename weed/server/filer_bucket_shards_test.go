@@ -288,10 +288,53 @@ func TestProxyKeepsTheOwnersHeaders(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	recorder.Header().Set("Access-Control-Allow-Origin", "*")
 	err := (&FilerServer{}).proxyToFiler(recorder, httptest.NewRequest(http.MethodGet, "/buckets/b/a%2Fb%20c?x=y", nil),
-		pb.ServerAddress(strings.TrimPrefix(owner.URL, "http://")), 7)
+		pb.ServerAddress(strings.TrimPrefix(owner.URL, "http://")), "7")
 	require.NoError(t, err)
 	require.Equal(t, http.StatusTeapot, recorder.Code)
 	require.Equal(t, []string{"*"}, recorder.Header().Values("Access-Control-Allow-Origin"))
+}
+
+// movingContext calls move once atBucketOwner has read the owner of the bucket.
+type movingContext struct {
+	context.Context
+	move func()
+}
+
+func (c movingContext) Value(key any) any {
+	if key == (filerCopiesKey{}) {
+		c.move()
+	}
+	return c.Context.Value(key)
+}
+
+func TestUploadWhileItsBucketMoves(t *testing.T) {
+	var stored []byte
+	next := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		stored, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer next.Close()
+	master := &shardMaster{leaseMs: 10_000}
+	address := startFakeMasterServerForLeaderLookup(t, master)
+	fs, before := newShardTestFiler(t, address), newShardTestFiler(t, address)
+	previous := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		before.proxyToBucketOwner(w, r, func(http.ResponseWriter, *http.Request) { t.Error("served by the previous owner") })
+	}))
+	defer previous.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	master.set(1, pb.ServerAddress(strings.TrimPrefix(previous.URL, "http://")), 10_000)
+	require.NoError(t, fs.renewBucketLease(ctx))
+	move := sync.OnceFunc(func() {
+		master.set(2, pb.ServerAddress(strings.TrimPrefix(next.URL, "http://")), 10_000)
+		require.NoError(t, fs.renewBucketLease(ctx))
+		require.NoError(t, before.renewBucketLease(ctx))
+	})
+	recorder := httptest.NewRecorder()
+	fs.proxyToBucketOwner(recorder, httptest.NewRequest(http.MethodPut, "/buckets/b/f", strings.NewReader("data")).WithContext(movingContext{ctx, move}), nil)
+	require.Equal(t, http.StatusCreated, recorder.Code, recorder.Body)
+	require.Equal(t, "data", string(stored))
 }
 
 func TestReadOnlyPortSendsOnlyReadsToTheOwner(t *testing.T) {
@@ -467,6 +510,7 @@ func TestLinkRecordWhileItsBucketMoves(t *testing.T) {
 		fs := newShardTestFilerOn(t, address, newLevelDB3Store(t))
 		fs.option.Host = pb.ServerAddress(strings.Replace(string(fs.option.Host), ":1.", fmt.Sprintf(":%d.", i+1), 1))
 		require.NoError(t, fs.filer.Store.KvPut(filer.WithKvPath(ctx, "/buckets/b/f"), id, []byte(record+"record")))
+		require.NoError(t, fs.filer.Store.KvPut(filer.WithKvPath(ctx, "/buckets/b/f"), filer.LinkPathsKey(id), []byte(record+"paths")))
 		filers = append(filers, fs)
 	}
 	asked, old, next := filers[0], filers[1], filers[2]
@@ -475,6 +519,9 @@ func TestLinkRecordWhileItsBucketMoves(t *testing.T) {
 	value, err := asked.linkRecordAtOwner(ctx, id)
 	require.NoError(t, err)
 	require.Equal(t, "oldrecord", string(value))
+	paths, err := asked.linkRecordAtOwner(ctx, filer.LinkPathsKey(id))
+	require.NoError(t, err)
+	require.Equal(t, "oldpaths", string(paths))
 
 	master.set(2, next.option.Host, 10_000)
 	require.NoError(t, old.renewBucketLease(ctx))
@@ -493,6 +540,9 @@ func TestLinkRecordWhileItsBucketMoves(t *testing.T) {
 	value, err = stranger.linkRecordAtOwner(ctx, id)
 	require.NoError(t, err)
 	require.Equal(t, "newrecord", string(value))
+	paths, err = stranger.linkRecordAtOwner(ctx, filer.LinkPathsKey(id))
+	require.NoError(t, err)
+	require.Equal(t, "newpaths", string(paths))
 
 	// the table has changed for another bucket, and the master can not say so
 	require.NoError(t, next.renewBucketLease(ctx))

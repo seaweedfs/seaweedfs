@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
@@ -34,6 +35,7 @@ var readdirContext = filer_pb.WithChunksOmitted(context.Background())
 // It maintains state for directory listing pagination and is protected by a mutex
 // to handle concurrent readdir operations from NFS-Ganesha and other multi-threaded clients.
 type DirectoryHandle struct {
+	inode atomic.Uint64 // of the directory; 0 if not known: an older mount handed it over
 	sync.Mutex
 	isFinished        bool
 	entryStream       []*filer.Entry
@@ -90,6 +92,18 @@ func NewDirectoryHandleToInode() *DirectoryHandleToInode {
 	}
 }
 
+// hasOpen reports whether a program has the directory open.
+func (dm *DirectoryHandleToInode) hasOpen(inode uint64) bool {
+	dm.Lock()
+	defer dm.Unlock()
+	for _, dh := range dm.dir2inode {
+		if dh.inode.Load() == inode {
+			return true
+		}
+	}
+	return false
+}
+
 func (wfs *WFS) AcquireDirectoryHandle() (DirectoryHandleId, *DirectoryHandle) {
 	fh := DirectoryHandleId(util.RandomUint64())
 
@@ -133,14 +147,25 @@ func (wfs *WFS) OpenDir(cancel <-chan struct{}, input *fuse.OpenIn, out *fuse.Op
 	if !wfs.inodeToPath.HasInode(input.NodeId) {
 		return fuse.ENOENT
 	}
-	dhid, _ := wfs.AcquireDirectoryHandle()
+	if _, status := wfs.inodeToPath.GetPath(input.NodeId); status != fuse.OK {
+		// Listing it would fail with ENOENT, which readdir(3) takes for the end
+		// of the directory: the program would see an empty one.
+		if status = wfs.pathlessDirStatus(input.NodeId, status); status != fuse.ENOENT {
+			return status
+		}
+	}
+	dhid, dh := wfs.AcquireDirectoryHandle()
+	dh.inode.Store(input.NodeId)
 	out.Fh = uint64(dhid)
 	// Let the kernel keep the listing in the directory's page cache, so
 	// reopening the directory does not reach the mount at all. Local mutations
 	// drop that cache in the kernel; remote ones arrive through the metadata
 	// subscription, which notifies the kernel per changed directory. A kernel
-	// too old for the flag ignores it.
-	out.OpenFlags |= fuse.FOPEN_CACHE_DIR | fuse.FOPEN_KEEP_CACHE
+	// too old for the flag ignores it. A local change drops it for the inode it
+	// is made through only: a directory held by several is listed here every time.
+	if len(wfs.inodeToPath.SameDirectory(input.NodeId)) == 1 {
+		out.OpenFlags |= fuse.FOPEN_CACHE_DIR | fuse.FOPEN_KEEP_CACHE
+	}
 	return fuse.OK
 }
 
@@ -226,7 +251,7 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 
 	dirPath, code := wfs.inodeToPath.GetPath(input.NodeId)
 	if code != fuse.OK {
-		return code
+		return wfs.pathlessDirStatus(input.NodeId, code)
 	}
 	wfs.inodeToPath.TouchDirectory(dirPath)
 
@@ -242,6 +267,20 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 	defer func() {
 		if unsent != 0 {
 			wfs.Forget(unsent, 1)
+		}
+	}()
+	// So does the lookup of what has the name now that was listed with another
+	// directory: the entry can be from before or after the change.
+	type listedDir struct {
+		path   util.FullPath
+		seenNs int64
+	}
+	var another []listedDir
+	defer func() {
+		for _, dir := range another {
+			if entry, _, status := wfs.maybeLoadEntry(ctx, dir.path); status == fuse.OK && entry.IsDirectory {
+				wfs.inodeToPath.FoundDirectory(dir.path, dir.seenNs, entry.GetAttributes().GetInode())
+			}
 		}
 	}()
 	// A failed reply never reaches the kernel: the attributes recorded for its
@@ -280,6 +319,11 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 		if takesLookupRef {
 			inode = wfs.inodeToPath.LookupListed(childPath, entry.Crtime.Unix(), entry.IsDirectory(), len(entry.HardLinkId) > 0, wfs.hardLinkInode(entry.Inode, entry.HardLinkId))
 			wfs.indexInode(ctx, childPath, entry)
+			if entry.IsDirectory() {
+				if seenNs, found := wfs.inodeToPath.ListedAnother(childPath, entry.Inode); found {
+					another = append(another, listedDir{childPath, seenNs})
+				}
+			}
 		} else {
 			inode = wfs.inodeToPath.InodeForListing(childPath, entry.Crtime.Unix(), entry.Inode)
 		}

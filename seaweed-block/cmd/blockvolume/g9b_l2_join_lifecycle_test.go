@@ -16,7 +16,7 @@ func TestG9B_L2GenesisObservationRequiresAssignmentBeforeISCSIReady(t *testing.T
 	bins := buildG54Binaries(t)
 	art := t.TempDir()
 
-	_, masterAddr := startG8Master(t, bins, art)
+	_, masterAddr := startG8Master(t, bins, art, "best-effort")
 
 	iqn := "iqn.2026-05.example.g9b:v1"
 	r1Data, r1Status, r1Iscsi := pickAddr(t), pickAddr(t), pickAddr(t)
@@ -68,18 +68,7 @@ func TestG9B_L2GenesisObservationRequiresAssignmentBeforeISCSIReady(t *testing.T
 		logTag:      "g9b-r2",
 	})
 
-	r1Ready := pollStatus(t, r1Status, 10*time.Second, func(b map[string]any) bool {
-		h, _ := b["Healthy"].(bool)
-		rid, _ := b["ReplicaID"].(string)
-		epoch, _ := b["Epoch"].(float64)
-		return h && rid == "r1" && epoch >= 1
-	})
-	if r1Ready == nil {
-		t.Fatal("r1: no frontend-ready status after r2 joined")
-	}
-	if h, _ := r1Ready["Healthy"].(bool); !h {
-		t.Fatalf("r1 did not become Healthy after assignment stream; status=%v", r1Ready)
-	}
+	waitG8Primary(t, r1Status, "r1", 1, nil)
 
 	const durableBlockSize = 4096
 	payload := bytes.Repeat([]byte{0xb9}, durableBlockSize)

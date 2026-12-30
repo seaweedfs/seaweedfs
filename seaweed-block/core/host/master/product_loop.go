@@ -464,6 +464,11 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 		// cuts it off from its replicas while it starts.
 		replaceWanted := !currentAcceptable || (result.CurrentKnown && !result.Current.Ready) || lost
 		bootGrace := replaceWanted && !lost && h.primaryBootGraceHoldsNow(vol.VolumeID, vol.Authority.ReplicaID)
+		// The snapshot is older than the probe. Read after the grace, which a
+		// ready report ends.
+		if !currentAcceptable && !lost && !bootGrace && h.refreshCurrentSlot(snap, serverIndex, vol.VolumeID, &vol.Slots[currentIdx]) {
+			replaceWanted = result.CurrentKnown && !result.Current.Ready
+		}
 		replacing := replaceWanted && !bootGrace
 		// decision names, on the gate's line, the branch this tick took, so a
 		// volume that keeps a lost primary says why.
@@ -1405,6 +1410,29 @@ func (h *Host) recordCurrentBootFact(volumeID string) {
 	}
 }
 
+// refreshCurrentSlot replaces the current primary's slot of the tick's
+// snapshot with a newer report from the same server that reads acceptable,
+// and reports whether it did. The controller decides nothing on the older
+// report (supersededFactsLocked), so a fencing round for it would only cut
+// the primary off from its replicas. The server's facts are of the same report:
+// the snapshot can lack the server, or hold it as unreachable.
+func (h *Host) refreshCurrentSlot(snap *authority.ClusterSnapshot, serverIndex map[string]authority.ServerObservation, volumeID string, slot *authority.ReplicaCandidate) bool {
+	now, ok := h.freshCurrentSlot(volumeID, slot.ReplicaID)
+	if !ok || now.ServerID != slot.ServerID || !now.ObservedAt.After(slot.ObservedAt) ||
+		!now.ReadyForPrimary || !now.Reachable || !now.Eligible || now.Withdrawn || !h.placementEligible(now.ServerID) {
+		return false
+	}
+	*slot = now
+	server := authority.ServerObservation{ServerID: now.ServerID, Reachable: true, Eligible: true}
+	serverIndex[server.ServerID] = server
+	if i := slices.IndexFunc(snap.Servers, func(s authority.ServerObservation) bool { return s.ServerID == server.ServerID }); i >= 0 {
+		snap.Servers[i] = server
+	} else {
+		snap.Servers = append(snap.Servers, server)
+	}
+	return true
+}
+
 // freshCurrentSlot returns the replica's own fresh heartbeat slot from
 // the observation store (server facts folded in).
 // freshPrimaryAcceptable: the replica has a fresh heartbeat slot that is
@@ -1446,21 +1474,27 @@ func (h *Host) inCreationPhase(volumeID string, current authority.AuthorityBasis
 		}
 		if h.attest.awaitingFirstReady(volumeID) {
 			by := ""
-			if h.firstReadyNow(volumeID, current, answer) {
+			ready := h.firstReadyNow(volumeID, current, answer)
+			if ready {
 				by = "primary " + current.ReplicaID + " answered ready"
 			} else if holder, ok := h.survivorHoldingAWrite(volumeID, current, answer); ok {
 				by = "survivor " + holder + " holds a write"
 			} else {
 				return "neither a ready answer of the primary nor a write on a survivor yet"
 			}
-			ended, err := h.attest.noteFirstReady(volumeID)
+			// Its newest report can predate the answer.
+			cur, fresh := h.freshCurrentSlot(volumeID, current.ReplicaID)
+			ended, err := h.attest.noteFirstReady(volumeID, func() {
+				if ready && fresh && h.ctrl != nil {
+					h.ctrl.RestartPrimaryBootGrace(volumeID, cur)
+				}
+			})
 			if err != nil {
 				return "the end of creation could not be recorded: " + err.Error()
 			}
-			if !ended {
-				return "creation may not end now"
+			if ended {
+				h.log.Printf("blockmaster: volume=%s creation complete: %s at %s@%d", volumeID, by, current.ReplicaID, current.Epoch)
 			}
-			h.log.Printf("blockmaster: volume=%s creation complete: %s at %s@%d", volumeID, by, current.ReplicaID, current.Epoch)
 		}
 	}
 	if answer != nil && answer.CurrentKnown && current.Epoch != 0 && answer.Current.AwaitingReplicaStoresEpoch == current.Epoch {

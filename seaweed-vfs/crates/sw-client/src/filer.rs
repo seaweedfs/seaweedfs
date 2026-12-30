@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use tonic::transport::{Channel, Endpoint};
@@ -309,7 +309,7 @@ pub struct FilerClient {
 }
 
 /// Cluster-wide settings fetched once at mount time.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct FilerConfig {
     /// At-rest encryption. When true, chunks must be read whole (no server-side
     /// range reads), which means read amplification.
@@ -350,6 +350,13 @@ impl From<GetFilerConfigurationResponse> for FilerConfig {
 /// The capability of a filer that knows the conditions `IF_INODE`,
 /// `IF_EXTENDED_EXISTS` and `IF_EXTENDED_NOT_EXISTS`.
 const CAPABILITY_INODE_CONDITION: &str = "inode-condition";
+
+/// What the filers put before a path to find the filer its writes go to.
+const WRITE_ROUTE_KEY_PREFIX: &str = "s3.object.write:";
+
+/// How long a patch waits for the filer that owns the path to hear of an entry
+/// that ours has.
+const OWNER_REPLAY_SLACK: Duration = Duration::from_secs(1);
 
 /// Refuse a filer that does not know the conditions our writes carry: it would
 /// refuse every one of them.
@@ -1011,23 +1018,42 @@ impl FilerClient {
         must: Option<XattrMust>,
     ) -> Result<std::result::Result<(), PatchRefused>> {
         let req = patch_request(directory, name, signature, expected_inode, key, value, must);
-        let resp = self
-            .inner
-            .object_transaction(req)
-            .await
-            .context("ObjectTransaction RPC failed")?
-            .into_inner();
-        if resp.error_code == FilerError::PreconditionFailed as i32 {
+        let deadline = Instant::now() + OWNER_REPLAY_SLACK;
+        let mut wait = Duration::from_millis(5);
+        let resp = loop {
+            let resp = self
+                .inner
+                .object_transaction(req.clone())
+                .await
+                .context("ObjectTransaction RPC failed")?
+                .into_inner();
+            if resp.error_code != FilerError::PreconditionFailed as i32 {
+                break resp;
+            }
             // The mutation's own condition is the attribute's.
-            return Ok(Err(match resp.failed_mutation {
-                Some(_) => PatchRefused::Xattr,
-                None => PatchRefused::StaleInode,
-            }));
-        }
+            if resp.failed_mutation.is_some() {
+                return Ok(Err(PatchRefused::Xattr));
+            }
+            // An owner with a store of its own may not have replayed the create
+            // of the entry yet.
+            if Instant::now() + wait > deadline
+                || !self.is_stored(directory, name, expected_inode).await?
+            {
+                return Ok(Err(PatchRefused::StaleInode));
+            }
+            tokio::time::sleep(wait).await;
+            wait *= 2;
+        };
         if !resp.error.is_empty() {
             bail!("{}", resp.error);
         }
         Ok(Ok(()))
+    }
+
+    /// Whether our filer has the entry, and with that inode unless it is 0.
+    async fn is_stored(&mut self, directory: &str, name: &str, inode: u64) -> Result<bool> {
+        let entry = self.lookup_entry(directory, name).await?;
+        Ok(entry.is_some_and(|e| inode == 0 || e.attributes.is_some_and(|a| a.inode == inode)))
     }
 
     /// Give the file at `old` the name `new` as well. The filer makes the link
@@ -1330,8 +1356,11 @@ fn patch_request(
         }
         None => mutation.delete_extended.push(key.to_string()),
     }
+    let path = format!("{}/{name}", directory.trim_end_matches('/'));
     ObjectTransactionRequest {
-        lock_key: format!("{}/{name}", directory.trim_end_matches('/')),
+        // The filer that serializes the other writes of this path applies it.
+        route_key: format!("{WRITE_ROUTE_KEY_PREFIX}{path}"),
+        lock_key: path,
         condition: same_inode(expected_inode),
         signatures: vec![signature],
         mutations: vec![mutation],
@@ -1588,6 +1617,7 @@ mod tests {
         // An entry stored without a number can only be asked to be there.
         let req = patch_request("/d", "f", 5, 0, "k", None, Some(XattrMust::Exist));
         assert_eq!(req.lock_key, "/d/f");
+        assert_eq!(req.route_key, "s3.object.write:/d/f");
         assert_eq!(
             kind(&req.condition),
             Some((Kind::IfExists, 0, String::new()))

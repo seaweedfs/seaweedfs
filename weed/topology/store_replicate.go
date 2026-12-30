@@ -26,6 +26,17 @@ import (
 
 var ErrorWriteRefused = errors.New("write refused before append")
 
+type replicatedNeedle struct {
+	store    *storage.Store
+	volumeId needle.VolumeId
+	needleId types.NeedleId
+}
+
+// replicatedWrites holds one replicated write of a needle at a time, from its
+// checks to the last answer, so every copy stores the writes that came to this
+// server in the same order. A replica's forwards do not take it.
+var replicatedWrites = util.NewLockTable[replicatedNeedle]()
+
 // ReplicatedWrite writes a needle to the local volume and fans it out to all
 // remote replica locations. When type=replicate is set, the request is itself
 // a forwarded replication and no further remote lookups are performed.
@@ -54,6 +65,12 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 		err = fmt.Errorf("volume %d not found on %s:%d", volumeId, s.Ip, s.Port)
 		glog.V(0).Infoln(err)
 		return
+	}
+
+	if len(remoteLocations) > 0 {
+		key := replicatedNeedle{store: s, volumeId: volumeId, needleId: n.Id}
+		lock := replicatedWrites.AcquireLock("replicated write", key, util.ExclusiveLock)
+		defer replicatedWrites.ReleaseLock(key, lock)
 	}
 
 	if !storage.BindPendingWrite(ctx, vol, n) {

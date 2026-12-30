@@ -65,7 +65,9 @@ term() {
     echo "unmounting $MNT"
     umount "$MNT" 2>/dev/null || umount -l "$MNT" 2>/dev/null || true
   fi
+  # It saves unsynced writes before it exits.
   kill "$SWKD" 2>/dev/null || true
+  wait "$SWKD" || true
   exit 0
 }
 trap term TERM INT

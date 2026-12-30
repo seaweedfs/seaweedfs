@@ -74,6 +74,9 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
+	if code := wfs.mayMakeNameIn(ctx, in.NodeId, newParentPath); code != fuse.OK {
+		return code
+	}
 	// The filer does not have a file created here that was never flushed.
 	var published uint64
 	if fh, ok := wfs.fhMap.FindFileHandle(sourceInode); ok && wfs.deferredCreatePending(fh) {
@@ -326,14 +329,16 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 var errLinkSourceReplaced = errors.New("another file holds the name")
 
 // linkSourceStatus is the answer to a link whose source was not found at path,
-// or not there any more. When the file has another name here, the inode goes
-// on with that one: ESTALE has the kernel resolve the source once more, and
-// the link is then made over it.
+// or not there any more. ESTALE has the kernel resolve the source once more.
+// When the file has another name here, the inode goes on with that one, and the
+// link is then made over it. A file with no other name is gone, or it is in a
+// directory that another client renamed, whose event is here before its own.
 func (wfs *WFS) linkSourceStatus(inode uint64, path util.FullPath, status fuse.Status) fuse.Status {
 	if status == fuse.ENOENT || status == fuse.Status(syscall.ESTALE) {
 		if _, survives := wfs.inodeToPath.RemoveAliasOf(inode, path); survives {
 			return fuse.Status(syscall.ESTALE)
 		}
+		return wfs.pathlessInodeStatus(inode, status)
 	}
 	return status
 }

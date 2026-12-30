@@ -22,6 +22,8 @@ import (
 //	lastRebuildAttempt, lastSectionAttempts dropped: the meta cache starts empty, so every
 //	                                        listing reloads from the filer.
 //	dirStates.fileInode, fileInodeNs        dropped: the next lookup of the directory tells it.
+//	dirStates.sameAs, heldAs                dropped: a request in the inode without the path has
+//	                                        the directory looked up again.
 //	dirPaths                                rebuilt from dirStates and the primary path.
 //	wasCachedDirs, wasCachedOrder, wasCachedGen dropped: a hint for rebuilding dropped listings.
 //	lostNames                               crosses, and its second begins anew: the kernel still
@@ -32,6 +34,9 @@ import (
 //	elsewhere                               dropped: an event it waits for comes within moments. After
 //	                                        one that comes later, the old path is stale until
 //	                                        the name is looked up again.
+//	removedNames                            dropped: for a lookup under way when the event of the
+//	                                        removal came.
+//	onDirectoryFound                        rebuilt: the new process sets its own.
 //	inodes                                  rebuilt: the new process counts from its own start.
 //	cacheMetaTtlSec                         configuration of the new process.
 

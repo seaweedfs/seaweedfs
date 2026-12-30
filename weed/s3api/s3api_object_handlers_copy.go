@@ -1074,16 +1074,14 @@ func (s3a *S3ApiServer) resolveCopySourceEntry(bucket, object, versionId, versio
 		return s3a.getSpecificObjectVersion(bucket, normalizedObject, versionId)
 	}
 
-	switch versioningState {
-	case s3_constants.VersioningEnabled:
-		return s3a.getLatestObjectVersion(bucket, normalizedObject)
-	case s3_constants.VersioningSuspended:
-		return s3a.resolveSuspendedCopySourceEntry(bucket, normalizedObject, "CopyObject")
-	default:
+	if versioningState == "" {
 		// PUT commits on the key's owner, which can differ from this gateway's
 		// current filer. Read there before peer metadata replication catches up.
 		return s3a.getObjectEntryRoutedByKey(bucket, normalizedObject)
 	}
+	// In a suspended bucket too the object at the key's own path is the current one
+	// only if it was written last: an earlier version can be newer than it.
+	return s3a.getLatestObjectVersion(bucket, normalizedObject)
 }
 
 func mergeCopyMetadata(existing, updated map[string][]byte) map[string][]byte {
@@ -1124,18 +1122,6 @@ func isManagedCopyMetadataKey(key string) bool {
 	// still recognized as managed.
 	return hasPrefixFold(key, s3_constants.AmzUserMetaPrefix) ||
 		hasPrefixFold(key, s3_constants.AmzObjectTagging)
-}
-
-func (s3a *S3ApiServer) resolveSuspendedCopySourceEntry(bucket, normalizedObject, operation string) (*filer_pb.Entry, error) {
-	entry, err := s3a.getObjectEntryRoutedByKey(bucket, normalizedObject)
-	if err == nil {
-		return entry, nil
-	}
-	if !errors.Is(err, filer_pb.ErrNotFound) {
-		return nil, err
-	}
-	glog.V(2).Infof("%s: regular file not found for suspended versioning, trying latest version", operation)
-	return s3a.getLatestObjectVersion(bucket, normalizedObject)
 }
 
 // authorizeCopySource enforces s3:GetObject on the CopyObject / UploadPartCopy
