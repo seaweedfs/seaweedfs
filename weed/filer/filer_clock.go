@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -201,13 +203,21 @@ func (f *Filer) askForTime(masters, filers []pb.ServerAddress) (ahead []time.Dur
 	defer cancel()
 	var wg sync.WaitGroup
 	var mu sync.Mutex
-	ask := func(server pb.ServerAddress, dialOption grpc.DialOption, ping func(*grpc.ClientConn) (tsNs int64, err error)) {
+	type pingFunc func(ctx context.Context, conn *grpc.ClientConn) (tsNs int64, err error)
+	// It pings with one of the contexts after the other, until one is not refused.
+	ask := func(server pb.ServerAddress, dialOption grpc.DialOption, ping pingFunc, contexts ...context.Context) {
 		defer wg.Done()
 		var asked, answered, said time.Time
-		if err := pb.WithGrpcClient(ctx, false, f.UniqueFilerId, func(conn *grpc.ClientConn) error {
-			asked = time.Now()
-			tsNs, err := ping(conn)
-			answered, said = time.Now(), time.Unix(0, tsNs)
+		if err := pb.WithGrpcClient(ctx, false, f.UniqueFilerId, func(conn *grpc.ClientConn) (err error) {
+			for _, ctx := range contexts {
+				var tsNs int64
+				asked = time.Now()
+				tsNs, err = ping(ctx, conn)
+				answered, said = time.Now(), time.Unix(0, tsNs)
+				if status.Code(err) != codes.Unauthenticated {
+					break
+				}
+			}
 			return err
 		}, server.ToGrpcAddress(), false, dialOption); err != nil {
 			glog.V(1).Infof("ask %s for the time: %v", server, err)
@@ -223,16 +233,21 @@ func (f *Filer) askForTime(masters, filers []pb.ServerAddress) (ahead []time.Dur
 	}
 	wg.Add(len(masters) + len(filers))
 	for _, master := range masters {
-		go ask(master, f.masterGrpcDialOption(), func(conn *grpc.ClientConn) (int64, error) {
+		go ask(master, f.masterGrpcDialOption(), func(ctx context.Context, conn *grpc.ClientConn) (int64, error) {
 			resp, err := master_pb.NewSeaweedClient(conn).Ping(ctx, &master_pb.PingRequest{})
 			return resp.GetStartTimeNs(), err
-		})
+		}, ctx)
+	}
+	// By a clock that is far behind, the token of peerCallContext has expired.
+	toFilers := []context.Context{f.peerCallContext(ctx)}
+	if f.PeerPingContext != nil {
+		toFilers = append(toFilers, f.PeerPingContext(ctx))
 	}
 	for _, filer := range filers {
-		go ask(filer, f.GrpcDialOption, func(conn *grpc.ClientConn) (int64, error) {
-			resp, err := filer_pb.NewSeaweedFilerClient(conn).Ping(f.peerCallContext(ctx), &filer_pb.PingRequest{})
+		go ask(filer, f.GrpcDialOption, func(ctx context.Context, conn *grpc.ClientConn) (int64, error) {
+			resp, err := filer_pb.NewSeaweedFilerClient(conn).Ping(ctx, &filer_pb.PingRequest{})
 			return resp.GetStartTimeNs(), err
-		})
+		}, toFilers...)
 	}
 	wg.Wait()
 	return ahead

@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"net"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
@@ -388,9 +390,13 @@ func (m *clockTestMaster) Ping(context.Context, *master_pb.PingRequest) (*master
 type clockTestFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
 	askedClock
+	token string // what it wants to see, if not empty
 }
 
-func (p *clockTestFiler) Ping(context.Context, *filer_pb.PingRequest) (*filer_pb.PingResponse, error) {
+func (p *clockTestFiler) Ping(ctx context.Context, _ *filer_pb.PingRequest) (*filer_pb.PingResponse, error) {
+	if md, _ := metadata.FromIncomingContext(ctx); p.token != "" && !slices.Equal(md.Get("authorization"), []string{p.token}) {
+		return nil, status.Error(codes.Unauthenticated, "the token has expired")
+	}
 	tsNs, err := p.tell()
 	return &filer_pb.PingResponse{StartTimeNs: tsNs}, err
 }
@@ -418,11 +424,18 @@ func TestAFilerFarOffGoesByTheTimeOfMost(t *testing.T) {
 	var filers []pb.ServerAddress
 	nodes := []*master_pb.ClusterNodeUpdate{{Address: "self:8888"}}
 	for range 2 {
-		peer := &clockTestFiler{}
+		peer := &clockTestFiler{token: "for a ping"}
 		clocks = append(clocks, &peer.askedClock)
 		filers = append(filers, serveTestPeer(t, peer))
 		nodes = append(nodes, &master_pb.ClusterNodeUpdate{Address: string(filers[len(filers)-1])})
 	}
+	// The peers find the token expired that goes by the clock of the host.
+	withToken := func(token string) func(context.Context) context.Context {
+		return func(ctx context.Context) context.Context {
+			return metadata.AppendToOutgoingContext(ctx, "authorization", token)
+		}
+	}
+	f.PeerContext, f.PeerPingContext = withToken("for ten seconds"), withToken("for a ping")
 	set := func(clocks []*askedClock, ahead time.Duration) {
 		for _, clock := range clocks {
 			clock.Store(int64(ahead))

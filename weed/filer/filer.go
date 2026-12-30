@@ -79,6 +79,9 @@ type Filer struct {
 	// PeerContext supplies fresh per-call authentication for filer-owned RPCs.
 	// Set it before bootstrap or peer aggregation starts.
 	PeerContext func(context.Context) context.Context
+	// PeerPingContext authenticates a Ping when a peer refuses PeerContext, as it
+	// does when the clock of this host is far off; nil: nothing does.
+	PeerPingContext func(context.Context) context.Context
 	// PeerSubscriptionContext authenticates peer metadata subscriptions; when
 	// nil, PeerContext is used.
 	PeerSubscriptionContext func(context.Context) context.Context
