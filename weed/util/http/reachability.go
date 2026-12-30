@@ -120,15 +120,13 @@ func ReachableFirst(urls []string) []string {
 // reads that wait for a server when it hangs are more than a budget holds, and no
 // other reads fill it once every reader waits.
 func leavesUnanswering(waitsFor []string, url string) bool {
-	if isUnanswering(hostOf(url)) {
-		return false
-	}
 	for _, u := range waitsFor {
 		if !isUnanswering(hostOf(u)) {
 			return false
 		}
 	}
-	return true
+	// last, as other reads may just have found out about both
+	return !isUnanswering(hostOf(url))
 }
 
 func isUnanswering(host string) bool {
