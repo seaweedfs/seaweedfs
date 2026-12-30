@@ -2232,10 +2232,29 @@ static int seaweedvfs_mknod(SWVFS_IDMAP idmap, struct inode *dir,
 	return err;
 }
 
+/* The daemon removed a name of the inode, which had `links` of them when it was
+ * asked, at the generation `gen`. A stat since then may have the lower count
+ * already, so it is not counted down from what there is now. */
+static void swvfs_name_removed(struct inode *inode, unsigned int links, int gen)
+{
+	bool last = S_ISDIR(inode->i_mode) || links <= 1;
+
+	if (!last || atomic_read(&SWVFS_I(inode)->cache_gen) != gen)
+		swvfs_outdate_attr(inode);
+	if (last)
+		clear_nlink(inode);
+	else
+		set_nlink(inode, links - 1);
+	inode_set_ctime_current(inode);
+	swvfs_tell_other_mounts(inode);
+}
+
 static int swvfs_remove(struct inode *dir, struct dentry *dentry, u32 op)
 {
 	struct swvfs_request *r;
 	struct inode *inode = d_inode(dentry);
+	int gen = atomic_read(&SWVFS_I(inode)->cache_gen);
+	unsigned int links = inode->i_nlink;
 	int err;
 
 	r = swvfs_req_from_dentry(op, dentry);
@@ -2251,15 +2270,8 @@ static int swvfs_remove(struct inode *dir, struct dentry *dentry, u32 op)
 		 * swvfs_make): a drop_nlink(dir) here would underflow through 0
 		 * and WARN once a concurrent attr refresh has reset it to 2.
 		 */
-		if (op == SWVFS_OP_RMDIR)
-			clear_nlink(inode);
-		else if (inode->i_nlink)
-			drop_nlink(inode);
-		inode_set_ctime_current(inode);
-		if (inode->i_nlink)
-			swvfs_outdate_attr(inode);
+		swvfs_name_removed(inode, links, gen);
 		swvfs_tell_other_mounts(dir);
-		swvfs_tell_other_mounts(inode);
 	}
 	swvfs_free_req(r);
 	return err;
@@ -2472,6 +2484,8 @@ static int seaweedvfs_rename(SWVFS_IDMAP idmap, struct inode *old_dir,
 	struct inode *target = d_inode(new_dentry);
 	struct swvfs_request *r;
 	char *obuf, *nbuf, *op, *np;
+	unsigned int links = target ? target->i_nlink : 0;
+	int gen = target ? atomic_read(&SWVFS_I(target)->cache_gen) : 0;
 	int err;
 
 	if (flags & ~RENAME_NOREPLACE)
@@ -2504,17 +2518,8 @@ static int seaweedvfs_rename(SWVFS_IDMAP idmap, struct inode *old_dir,
 	if (err)
 		return err;
 
-	if (target) {
-		/* Drop the overwritten entry to 0 so its final iput evicts it. */
-		if (d_is_dir(new_dentry))
-			clear_nlink(target);
-		else if (target->i_nlink)
-			drop_nlink(target);
-		inode_set_ctime_current(target);
-		if (target->i_nlink)
-			swvfs_outdate_attr(target);
-		swvfs_tell_other_mounts(target);
-	}
+	if (target)
+		swvfs_name_removed(target, links, gen);
 	/*
 	 * Don't adjust old_dir/new_dir nlink when a directory moves between
 	 * parents: directory link counts are owned by the daemon (constant 2,
@@ -2536,6 +2541,7 @@ static int seaweedvfs_link(struct dentry *old_dentry, struct inode *dir,
 			   struct dentry *new_dentry)
 {
 	struct inode *inode = d_inode(old_dentry);
+	unsigned int links = inode->i_nlink;
 	struct swvfs_request *r;
 	char *obuf, *nbuf, *op, *np;
 	unsigned int gen;
@@ -2575,11 +2581,8 @@ static int seaweedvfs_link(struct dentry *old_dentry, struct inode *dir,
 	gen = atomic_read(&SWVFS_I(dir)->cache_gen);
 	err = swvfs_send(r);
 	if (err == 0) {
-		if (r->reply.attr.nlink)
-			set_nlink(inode, r->reply.attr.nlink);
-		else
-			inc_nlink(inode);
 		swvfs_outdate_attr(inode);
+		set_nlink(inode, r->reply.attr.nlink ?: links + 1);
 		inode_set_ctime_current(inode);
 		ihold(inode);
 		d_instantiate(new_dentry, inode);
