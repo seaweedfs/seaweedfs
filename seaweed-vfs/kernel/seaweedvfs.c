@@ -109,6 +109,7 @@ struct swvfs_request {
 	struct list_head list;
 	u64 tag;
 	unsigned long start; /* submit time (jiffies) for the status latency counters */
+	u64 changes; /* swvfs_changes at submit time */
 	struct swvfs_req req; /* header */
 	char *payload; /* path1|path2|data sent after the header, or NULL */
 	u32 payload_len;
@@ -235,6 +236,36 @@ struct swvfs_inode {
 	u64 save_count;
 };
 static struct kmem_cache *swvfs_inode_cachep;
+
+/* Counts the changes that the mounts are told of, and has the count of the last one
+ * by inode number: a reply to a request from before it is not to be cached as
+ * fresh, also if the inode was in no cache by then. Numbers may share a slot,
+ * which only makes a getattr fetch once more. */
+static atomic64_t swvfs_changes = ATOMIC64_INIT(0);
+static atomic64_t swvfs_last_change[1024];
+
+static atomic64_t *swvfs_change_slot(u64 ino)
+{
+	return &swvfs_last_change[hash_64(ino, 10)];
+}
+
+static void swvfs_note_change(u64 ino)
+{
+	s64 n = atomic64_inc_return(&swvfs_changes);
+	atomic64_t *slot = swvfs_change_slot(ino);
+	s64 last = atomic64_read(slot);
+
+	while (last < n && !atomic64_try_cmpxchg(slot, &last, n))
+		;
+	smp_mb(); /* pairs with swvfs_changed_since() */
+}
+
+/* Call with the inode in the cache: a change is either seen here, or finds it. */
+static bool swvfs_changed_since(u64 ino, u64 changes)
+{
+	smp_mb();
+	return atomic64_read(swvfs_change_slot(ino)) > (s64)changes;
+}
 
 /* The inodes open for writing in all mounts, by number: the daemon shares its
  * buffers between the mounts. Under swvfs_lock. */
@@ -405,6 +436,7 @@ static int swvfs_submit(struct swvfs_request *r)
 	r->tag = atomic64_inc_return(&swvfs_tag);
 	r->req.tag = r->tag;
 	r->start = jiffies;
+	r->changes = atomic64_read(&swvfs_changes);
 	atomic64_inc(&swvfs_stats[r->req.op < SWVFS_NR_OPS ? r->req.op : 0]
 			      .submitted);
 	r->answered = false;
@@ -582,6 +614,7 @@ static void swvfs_invalidate(u64 ino, const struct inode *changed)
 
 	if (ino == 0)
 		return;
+	swvfs_note_change(ino);
 	down_read(&swvfs_sb_sem);
 	list_for_each_entry(m, &swvfs_mounts, node) {
 		struct inode *inode;
@@ -1348,10 +1381,10 @@ static int swvfs_iget_set(struct inode *inode, void *data)
  * size/mode/pages, and recreating the name must not inherit them. An untrusted
  * reply (lookup/readdir) applies only to a fresh inode — re-stamping an existing
  * one risks masking an invalidation the reply raced, so the generation-guarded
- * getattr refreshes it instead. */
+ * getattr refreshes it instead. `changes` is of the request that got the attrs. */
 static struct inode *swvfs_iget(struct super_block *sb,
 				const struct swvfs_attr *a, struct inode *dir,
-				const struct qstr *name, bool trust)
+				const struct qstr *name, u64 changes, bool trust)
 {
 	struct swvfs_iget_key key = {
 		.ino = a->ino,
@@ -1366,6 +1399,8 @@ static struct inode *swvfs_iget(struct super_block *sb,
 
 	if (SWVFS_I_STATE(inode) & I_NEW) {
 		swvfs_apply_attr(inode, a);
+		if (swvfs_changed_since(a->ino, changes))
+			inode->i_private = NULL;
 		if (S_ISDIR(inode->i_mode)) {
 			SWVFS_I(inode)->stored = a->mode & SWVFS_MODE_STORED_INO;
 			inode->i_op = &seaweedvfs_dir_inode_ops;
@@ -1384,6 +1419,8 @@ static struct inode *swvfs_iget(struct super_block *sb,
 		unlock_new_inode(inode);
 	} else if (trust) {
 		swvfs_apply_attr(inode, a);
+		if (swvfs_changed_since(a->ino, changes))
+			inode->i_private = NULL;
 		invalidate_inode_pages2_range(inode->i_mapping, 0, -1);
 	}
 	return inode;
@@ -1703,7 +1740,7 @@ static void swvfs_stamp_dentry(struct dentry *dentry, unsigned int gen)
 /* readdirplus: instantiate the child dentry+inode with the attrs the daemon
  * already returned, so the follow-up lookup/getattr for `ls -l` hit the cache. */
 static void swvfs_prime_dcache(struct dentry *parent, struct swvfs_dirent *d,
-			       unsigned int gen)
+			       unsigned int gen, u64 changes)
 {
 	struct qstr name;
 	struct dentry *dentry, *alias;
@@ -1726,7 +1763,7 @@ static void swvfs_prime_dcache(struct dentry *parent, struct swvfs_dirent *d,
 	if (!dentry)
 		return;
 	inode = swvfs_iget(parent->d_sb, &d->attr, d_inode(parent), &name,
-			   false);
+			   changes, false);
 	if (IS_ERR(inode)) {
 		dput(dentry);
 		return;
@@ -1791,7 +1828,7 @@ static int seaweedvfs_readdir(struct file *file, struct dir_context *ctx)
 			struct swvfs_dirent *d = &r->dirents[i];
 			u32 nl = min_t(u32, d->namelen, SWVFS_NAME_MAX);
 
-			swvfs_prime_dcache(parent, d, gen);
+			swvfs_prime_dcache(parent, d, gen, r->changes);
 			if (!dir_emit(ctx, d->name, nl, d->attr.ino, d->type)) {
 				swvfs_free_req(r);
 				goto out;
@@ -1889,7 +1926,7 @@ static struct dentry *seaweedvfs_lookup(struct inode *dir,
 	err = swvfs_send(r);
 	if (err == 0) {
 		inode = swvfs_iget(dir->i_sb, &r->reply.attr, dir,
-				   &dentry->d_name, false);
+				   &dentry->d_name, r->changes, false);
 		if (IS_ERR(inode)) {
 			err = PTR_ERR(inode);
 			inode = NULL;
@@ -2023,7 +2060,7 @@ static int swvfs_make(struct inode *dir, struct dentry *dentry, umode_t mode,
 	if (err == 0) {
 		swvfs_tell_other_mounts(dir);
 		inode = swvfs_iget(dir->i_sb, &r->reply.attr, dir,
-				   &dentry->d_name, true);
+				   &dentry->d_name, r->changes, true);
 		if (IS_ERR(inode)) {
 			err = PTR_ERR(inode);
 		} else {
@@ -2112,7 +2149,7 @@ static int seaweedvfs_atomic_open(struct inode *dir, struct dentry *dentry,
 
 		swvfs_tell_other_mounts(dir);
 		inode = swvfs_iget(dir->i_sb, &r->reply.attr, dir,
-				   &dentry->d_name, true);
+				   &dentry->d_name, r->changes, true);
 		swvfs_free_req(r);
 		if (IS_ERR(inode))
 			return PTR_ERR(inode);
@@ -2183,7 +2220,7 @@ static int seaweedvfs_mknod(SWVFS_IDMAP idmap, struct inode *dir,
 	if (err == 0) {
 		swvfs_tell_other_mounts(dir);
 		inode = swvfs_iget(dir->i_sb, &r->reply.attr, dir,
-				   &dentry->d_name, true);
+				   &dentry->d_name, r->changes, true);
 		if (IS_ERR(inode))
 			err = PTR_ERR(inode);
 		else {
@@ -2376,7 +2413,7 @@ static int seaweedvfs_symlink(SWVFS_IDMAP idmap, struct inode *dir,
 	if (err == 0) {
 		swvfs_tell_other_mounts(dir);
 		inode = swvfs_iget(dir->i_sb, &r->reply.attr, dir,
-				   &dentry->d_name, true);
+				   &dentry->d_name, r->changes, true);
 		if (IS_ERR(inode))
 			err = PTR_ERR(inode);
 		else {
