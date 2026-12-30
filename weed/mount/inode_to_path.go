@@ -1196,6 +1196,7 @@ func (i *InodeToPath) joinSeenDirectory(sourcePath, targetPath util.FullPath, fi
 	i.dropMovedOver(sourcePath)
 	target.heldAs = append(append(target.heldAs, earlier), source.heldAs...)
 	source.heldAs = nil
+	target.subdirCount += source.subdirCount
 	for _, inode := range target.heldAs {
 		d := i.dirStates[inode]
 		d.sameAs, d.fileInode = later, fileInode
@@ -1230,6 +1231,7 @@ func (i *InodeToPath) passOnName(forgotten uint64, d *dirState, path util.FullPa
 	heir := d.heldAs[0]
 	state := i.dirStates[heir]
 	state.sameAs, state.heldAs = 0, d.heldAs[1:]
+	state.subdirCount = d.subdirCount
 	for _, inode := range state.heldAs {
 		i.dirStates[inode].sameAs = heir
 	}

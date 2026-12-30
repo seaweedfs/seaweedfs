@@ -687,15 +687,23 @@ func (wfs *WFS) touchDirMtimeCtimeBest(dirPath util.FullPath) {
 func (wfs *WFS) touchDirFor(dirPath util.FullPath, fh *FileHandle) {
 	// The kernel holds the directory an operation changes an entry of, so the
 	// table knows it unless a rename moved it meanwhile.
-	inode, found := wfs.inodeToPath.GetInode(dirPath)
-	if !found {
+	inodes := wfs.inodeToPath.InodesOf(dirPath)
+	if len(inodes) == 0 {
 		return
+	}
+	if len(inodes) > 1 {
+		// The kernel drops what it keeps of the directory only for the inode
+		// the operation came by. Not waited for, as in invalidateKernelEntrySoon.
+		go wfs.invalidateKernelDirListing(dirPath)
 	}
 	now := time.Now()
 	if wfs.option.WritebackCache {
-		wfs.setDirMtime(inode, now)
+		for _, inode := range inodes {
+			wfs.setDirMtime(inode, now)
+		}
 		return
 	}
+	inode := inodes[0]
 	if string(dirPath) == wfs.option.FilerMountRootPath {
 		return // its times are the mount's own (setRootAttr), and never saved
 	}
@@ -828,6 +836,21 @@ func changedBefore(entry *filer_pb.Entry, t time.Time) bool {
 // mount shows over its entry: kept in memory with -writebackCache or when its
 // save failed, otherwise until its save ends.
 func (wfs *WFS) dirMtimeOverlay(inode uint64) (t time.Time, ok bool) {
+	if wfs.inodeToPath.HeldBySeveral(inode) {
+		path, _ := wfs.inodeToPath.GetPath(inode)
+		for _, same := range wfs.inodeToPath.InodesOf(path) {
+			if kept, found := wfs.inodeMtimeOverlay(same); found && (!ok || kept.After(t)) {
+				t, ok = kept, true
+			}
+		}
+		return t, ok
+	}
+	return wfs.inodeMtimeOverlay(inode)
+}
+
+// inodeMtimeOverlay is dirMtimeOverlay for the changes noted for this inode, of
+// the several a directory can have.
+func (wfs *WFS) inodeMtimeOverlay(inode uint64) (t time.Time, ok bool) {
 	// The save first: a failed one keeps its time below before it ends.
 	if wfs.dirTimes != nil {
 		t, ok = wfs.dirTimes.latest(inode)

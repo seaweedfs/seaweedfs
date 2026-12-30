@@ -194,6 +194,56 @@ func TestInodeOfARenamedDirectoryDoesNotLeadToAListedOne(t *testing.T) {
 	}
 }
 
+// A change made here shows by both inodes: in the times and the link count of
+// the directory, also after the kernel forgot the one with the name, and in a
+// listing the kernel kept since before the event.
+func TestLocalChangeInADirectoryShowsByBothInodes(t *testing.T) {
+	for _, writeback := range []bool{false, true} {
+		wfs := newInvalidateTestWFS(t)
+		wfs.option.WritebackCache = writeback
+		wfs.dirTimes = newDirTimes(func(uint64, util.FullPath, time.Time) {}, time.Hour)
+		listings := make(chan uint64, 2)
+		old := kernelInodeNotify
+		t.Cleanup(func() { kernelInodeNotify = old })
+		kernelInodeNotify = func(_ *fuse.Server, inode uint64, _, _ int64) fuse.Status {
+			listings <- inode
+			return fuse.OK
+		}
+
+		before := wfs.inodeToPath.Lookup(oldDirName, 1, true, false, dirNumber, true)
+		wfs.inodeToPath.AdjustSubdirCount(oldDirName, 1)
+		found := wfs.inodeToPath.Lookup(newDirName, 1, true, false, dirNumber, true)
+		wfs.inodeToPath.AdjustSubdirCount(newDirName, 1)
+		peerRenamesDir(wfs, oldDirName, newDirName)
+		wfs.fuseServer = &fuse.Server{}
+		wfs.touchDirMtimeCtimeBest(newDirName)
+
+		var dropped []uint64
+		for range 2 {
+			select {
+			case inode := <-listings:
+				dropped = append(dropped, inode)
+			case <-time.After(5 * time.Second):
+				t.Fatalf("writeback %v: the kernel drops the listing of %v, the directory has %d and %d", writeback, dropped, before, found)
+			}
+		}
+		times := make(map[uint64]time.Time)
+		for _, inode := range []uint64{before, found} {
+			times[inode], _ = wfs.dirMtimeOverlay(inode)
+		}
+		if times[before].IsZero() || !times[before].Equal(times[found]) {
+			t.Errorf("writeback %v: the directory changed at %v by the earlier inode, at %v by the later", writeback, times[before], times[found])
+		}
+		wfs.Forget(found, 1)
+		if count := wfs.inodeToPath.GetSubdirCount(newDirName); count != 2 {
+			t.Errorf("writeback %v: %d directories in it, want 2", writeback, count)
+		}
+		if kept, _ := wfs.dirMtimeOverlay(before); writeback && !kept.Equal(times[before]) {
+			t.Errorf("the directory changed at %v after the later inode went, at %v before", kept, times[before])
+		}
+	}
+}
+
 // A handle of an exported mount leads to the directory by the inode it had first,
 // long after the kernel forgot that one, so there it takes the new name over.
 func TestExportedDirectoryKeepsItsInode(t *testing.T) {
