@@ -449,3 +449,32 @@ func TestDeleteNullVersionAsksTheOwner(t *testing.T) {
 		})
 	}
 }
+
+// DeleteObjects deletes the null version where it was found, on the key's
+// owner, whatever the default filer has at the path.
+func TestBatchDeleteNullVersionOnTheOwner(t *testing.T) {
+	for name, stale := range map[string]*filer_pb.Entry{
+		"nothing": nil,
+		"marker":  {Name: "k", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mime: s3_constants.FolderMimeType}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s3a, atOwner, atDefault := suspendedDeleteServer(t)
+			s3a.iam = &IdentityAccessManagement{}
+			delete(atDefault.entries, "/buckets/b/k")
+			if stale != nil {
+				atDefault.entries["/buckets/b/k"] = stale
+			}
+
+			require.Empty(t, batchDelete(t, s3a, "k", "null").Errors)
+
+			atOwner.mu.Lock()
+			defer atOwner.mu.Unlock()
+			require.NotContains(t, atOwner.entries, "/buckets/b/k")
+			atDefault.mu.Lock()
+			defer atDefault.mu.Unlock()
+			if stale != nil {
+				require.Contains(t, atDefault.entries, "/buckets/b/k")
+			}
+		})
+	}
+}

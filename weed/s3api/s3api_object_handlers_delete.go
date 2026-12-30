@@ -186,6 +186,19 @@ func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, v
 			}
 			deleteErr = s3a.deleteVersionFile(r.Context(), bucket, s3_constants.NormalizeObjectKey(object), versionId, false)
 		} else {
+			// A null version that was found is deleted on the owner too.
+			if owner := s3a.routableWriteOwner(bucket, object); versionId == "null" && versionEntry != nil && owner != "" {
+				if worm, lockErr := s3a.isObjectLockEnabled(bucket); lockErr == nil {
+					if logTsNs, code, settled := s3a.routedDeleteNullVersion(owner, bucket, object, worm, worm && governanceBypassAllowed, false, buildDeleteCondition(ifMatch)); settled {
+						if code != s3err.ErrNone {
+							return result, code
+						}
+						s3a.repointAfterNullVersionDelete(bucket, object)
+						result.versionId, result.logTsNs = versionId, logTsNs
+						return result, s3err.ErrNone
+					}
+				}
+			}
 			deleteErr = s3a.deleteSpecificObjectVersion(r.Context(), bucket, object, versionId, false)
 			if deleteErr == nil && versionId == "null" {
 				s3a.repointAfterNullVersionDelete(bucket, object)
