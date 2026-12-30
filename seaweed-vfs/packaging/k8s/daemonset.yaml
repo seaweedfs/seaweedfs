@@ -42,7 +42,8 @@ spec:
       # Node agent — schedule everywhere; narrow this for your cluster as needed.
       tolerations:
         - operator: Exists
-      terminationGracePeriodSeconds: 30
+      # Time to save what applications have not synced; it stops once it is done.
+      terminationGracePeriodSeconds: 300
       containers:
         - name: vfs
           image: ghcr.io/seaweedfs/seaweedfs-vfs:0.1.2   # <-- set your registry/tag
