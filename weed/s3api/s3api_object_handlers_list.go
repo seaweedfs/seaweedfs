@@ -492,7 +492,8 @@ func (s3a *S3ApiServer) listFilerEntries(ctx context.Context, req listObjectsReq
 		// Suspending versioning keeps the .versions directories already written, so both
 		// states can emit a key twice (base-path null object plus its .versions sibling)
 		// and can hold a directory whose objects are all gone from the current-version view.
-		versioningConfigured := versioningState != ""
+		// A failed lookup does not tell that there are no versions to resolve.
+		versioningConfigured := versioningState != "" || versioningErr != nil
 		cursor.hideDeletedPrefixes = versioningConfigured
 
 		if delimiter == "" && versioningErr == nil && !versioningConfigured {

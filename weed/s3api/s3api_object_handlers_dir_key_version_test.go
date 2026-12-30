@@ -477,6 +477,20 @@ func TestDirectoryKeyIsNotListedForAFolderNamedLikeVersions(t *testing.T) {
 	require.Equal(t, []string{"dir/a 7"}, listedPages(t, s3a, "prefix=dir/", 1))
 }
 
+// A listing that cannot tell whether the bucket has versions lists the key all the same.
+func TestDirectoryKeyStoredAsAVersionIsListedWithoutTheBucketConfig(t *testing.T) {
+	large := largeBody(2200)
+	s3a, f := newVersionedDirKeyServer(t)
+	putDirKeyBody(t, s3a, "dir/", large)
+	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+	f.mu.Lock()
+	f.lookupErr, f.lookupFailKey = status.Error(codes.Unknown, "store error"), "/buckets/b"
+	f.mu.Unlock()
+	_, err := s3a.getVersioningState("b")
+	require.Error(t, err)
+	require.Equal(t, map[string]int64{"dir/": int64(len(large))}, listedSizes(t, s3a, ""))
+}
+
 // A lookup that fails does not tell that there is no older version to demote.
 func TestSuspendedPointerUpdateReportsAFailedLookup(t *testing.T) {
 	s3a, f := newVersionedDirKeyServer(t)
