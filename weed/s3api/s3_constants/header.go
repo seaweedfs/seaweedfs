@@ -128,6 +128,10 @@ const (
 	IfModifiedSince   = "If-Modified-Since"
 	IfUnmodifiedSince = "If-Unmodified-Since"
 
+	// S3 conditional delete headers, besides If-Match
+	AmzIfMatchLastModifiedTime = "X-Amz-If-Match-Last-Modified-Time"
+	AmzIfMatchSize             = "X-Amz-If-Match-Size"
+
 	// S3 conditional copy headers
 	AmzCopySourceIfMatch           = "X-Amz-Copy-Source-If-Match"
 	AmzCopySourceIfNoneMatch       = "X-Amz-Copy-Source-If-None-Match"
