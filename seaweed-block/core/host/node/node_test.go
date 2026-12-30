@@ -453,8 +453,7 @@ func TestAllArgs(t *testing.T) {
 	if !slices.Contains(w.Args, "--allow-external-nvme-bind") {
 		t.Error("an address for other machines is not allowed to the process")
 	}
-	n.setup.Listen = "127.0.0.1"
-	if slices.Contains(n.allArgs(diskFile{}, "", "n1", 1<<30, addresses, nil), "--allow-external-nvme-bind") {
+	if slices.Contains(n.allArgs(diskFile{}, "", "n1", 1<<30, addresses[1:], nil), "--allow-external-nvme-bind") {
 		t.Error("a loopback address needs no permission")
 	}
 }

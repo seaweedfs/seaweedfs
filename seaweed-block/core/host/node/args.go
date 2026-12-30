@@ -92,8 +92,12 @@ func (n *Node) allArgs(disk diskFile, holder, name string, size uint64, addresse
 	for i, a := range addresses {
 		args = append(args, portArgs[i], a)
 	}
+	listen := n.setup.Listen
+	if len(addresses) > 0 { // a volume keeps its own when the set-up changes
+		listen, _, _ = net.SplitHostPort(addresses[0])
+	}
 	// With a login the process takes a network address, and refuses this beside it.
-	if !net.ParseIP(n.setup.Listen).IsLoopback() && !(wish{Args: theirs}).on("--nvme-login") {
+	if !net.ParseIP(listen).IsLoopback() && !(wish{Args: theirs}).on("--nvme-login") {
 		args = append(args, "--allow-external-nvme-bind")
 	}
 	if (wish{Args: theirs}).hasRights() {
