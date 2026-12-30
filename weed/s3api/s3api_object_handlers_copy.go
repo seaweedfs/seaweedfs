@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -2389,84 +2390,67 @@ func newChunkUploadOption(chunkData []byte, assignResult *filer_pb.AssignVolumeR
 	}
 }
 
-// downloadChunkData downloads chunk data from the first source replica that
-// serves it. Replicas can differ: one may be down, or may be missing a needle
-// the others hold, and a copy must not fail while a readable copy exists.
+// downloadChunkData downloads size bytes of a chunk from offset on, or the whole
+// ciphertext of a chunk with a cipherKey, from the first source replica that serves
+// them. Replicas can differ: one may be down, or may be missing a needle the others
+// hold, and a copy must not fail while a readable copy exists.
 func (s3a *S3ApiServer) downloadChunkData(srcUrls []string, fileId string, offset, size int64, cipherKey []byte) ([]byte, error) {
 	if len(srcUrls) == 0 {
 		return nil, fmt.Errorf("download chunk %s: no source location", fileId)
 	}
 	var errs []error
-	for _, srcUrl := range srcUrls {
-		chunkData, err := s3a.downloadChunkDataFrom(srcUrl, fileId, offset, size, cipherKey)
+	for len(srcUrls) > 0 {
+		chunkData, srcUrl, err := downloadChunkDataFrom(srcUrls, fileId, offset, size, cipherKey)
 		if err == nil {
 			return chunkData, nil
 		}
 		errs = append(errs, err)
+		if srcUrl == "" {
+			break // no replica is left that would answer
+		}
+		srcUrls = slices.DeleteFunc(slices.Clone(srcUrls), func(url string) bool { return url == srcUrl })
 	}
 	return nil, errors.Join(errs...)
 }
 
-// downloadChunkDataFrom downloads chunk data from one source URL
-func (s3a *S3ApiServer) downloadChunkDataFrom(srcUrl, fileId string, offset, size int64, cipherKey []byte) ([]byte, error) {
-	jwt := filer.JwtForVolumeServer(fileId)
-	// Only perform HEAD request for encrypted chunks to get physical size
-	if offset == 0 && len(cipherKey) > 0 {
-		req, err := http.NewRequest(http.MethodHead, srcUrl, nil)
-		if err == nil {
-			if jwt != "" {
-				req.Header.Set("Authorization", security.BearerPrefix+string(jwt))
-			}
-			resp, err := util_http.GetGlobalHttpClient().Do(req)
-			if err == nil {
-				defer util_http.CloseResponse(resp)
-				if resp.StatusCode == http.StatusOK {
-					contentLengthStr := resp.Header.Get("Content-Length")
-					if contentLength, err := strconv.ParseInt(contentLengthStr, 10, 64); err == nil {
-						// Validate contentLength fits in int32 range before comparison
-						if contentLength > int64(2147483647) { // math.MaxInt32
-							return nil, fmt.Errorf("content length %d exceeds maximum int32 size", contentLength)
-						}
-						if contentLength > size {
-							size = contentLength
-						}
-					}
-				}
-			}
-		}
+// downloadChunkDataFrom downloads chunk data from the first of srcUrls that opens
+// it, and returns that one as well once it has.
+func downloadChunkDataFrom(srcUrls []string, fileId string, offset, size int64, cipherKey []byte) ([]byte, string, error) {
+	header, wanted := copySourceRange(offset, size), size
+	if len(cipherKey) > 0 {
+		// Only the replica knows how long the ciphertext is.
+		header, wanted = nil, 0
 	}
-	// Validate size fits in int32 range before conversion to int
-	if size > int64(2147483647) { // math.MaxInt32
-		return nil, fmt.Errorf("chunk size %d exceeds maximum int32 size", size)
+	resp, srcUrl, err := openCopySource(context.Background(), srcUrls, filer.JwtForVolumeServer(fileId), header, wanted)
+	if err != nil {
+		return nil, "", fmt.Errorf("download chunk: %w", err)
 	}
-	sizeInt := int(size)
-	// Pre-size the receive buffer to the known chunk size so the streaming
-	// callback below does not trigger geometric `append`-grow on a nil slice.
-	// Receiving a 64 MiB chunk through 256 KiB callback ticks would otherwise
-	// allocate ~2x the chunk size, and with concurrent UploadPartCopy requests
+	defer util_http.CloseResponse(resp)
+	expected := max(size, resp.ContentLength)
+	if expected > math.MaxInt32 {
+		return nil, srcUrl, fmt.Errorf("chunk size %d exceeds maximum int32 size", expected)
+	}
+	// Pre-size the receive buffer to the known chunk size, and the room that a
+	// Buffer wants before it sees the end, so that it does not grow: growing it
+	// allocates ~2x the chunk size, and with concurrent UploadPartCopy requests
 	// (Harbor-style assemble loops) this caused the runaway-RSS pattern in
 	// https://github.com/seaweedfs/seaweedfs/issues/6541.
-	chunkData := make([]byte, 0, sizeInt)
-	shouldRetry, err := util_http.ReadUrlAsStream(context.Background(), srcUrl, jwt, nil, false, false, offset, sizeInt, func(data []byte) {
-		chunkData = append(chunkData, data...)
-	})
-	if err != nil {
-		return nil, fmt.Errorf("download chunk: %w", err)
+	received := bytes.NewBuffer(make([]byte, 0, expected+bytes.MinRead))
+	if _, err := received.ReadFrom(resp.Body); err != nil {
+		return nil, srcUrl, fmt.Errorf("download chunk %s: %w", srcUrl, err)
 	}
-	if shouldRetry {
-		return nil, fmt.Errorf("download chunk: retry needed")
-	}
-	if len(cipherKey) == 0 && int64(len(chunkData)) < size {
-		return nil, fmt.Errorf("download chunk %s: got %d of %d bytes", srcUrl, len(chunkData), size)
+	chunkData := received.Bytes()
+	if len(cipherKey) == 0 && int64(len(chunkData)) != size {
+		return nil, srcUrl, fmt.Errorf("download chunk %s: got %d of %d bytes", srcUrl, len(chunkData), size)
 	}
 	// A compressed ciphertext has no expected length; the GCM tag catches a
 	// truncated or diverged needle instead.
-	if len(cipherKey) > 0 && offset == 0 {
+	if len(cipherKey) > 0 {
 		if _, err := util.Decrypt(chunkData, util.CipherKey(cipherKey)); err != nil {
-			return nil, fmt.Errorf("download chunk %s: %d encrypted bytes do not decrypt: %w", srcUrl, len(chunkData), err)
+			return nil, srcUrl, fmt.Errorf("download chunk %s: %d encrypted bytes do not decrypt: %w", srcUrl, len(chunkData), err)
 		}
 	}
-	return chunkData, nil
+	return chunkData, srcUrl, nil
 }
 
 // copyMultipartSSECChunks handles copying multipart SSE-C objects
