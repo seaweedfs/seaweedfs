@@ -202,6 +202,9 @@ func compactionPlanningConfigHash(config Config) string {
 		config.TargetFileSizeBytes, config.MinInputFiles, config.DeleteRatioThresholdPercent, config.ApplyDeletes,
 		config.RewriteStrategy, config.SortMaxInputBytes,
 		config.SpatialHoldOpenPartitions, int64(config.SpatialOpenPartitionGrace/time.Second), config.SpatialClustering)
+	if config.CompactMaxInputBytes > 0 {
+		hash += fmt.Sprintf("|maxinput=%d", config.CompactMaxInputBytes)
+	}
 	if config.Where != "" {
 		hash += "|where=" + config.Where
 	}

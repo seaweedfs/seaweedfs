@@ -3,6 +3,7 @@ package iceberg
 import (
 	"context"
 	"fmt"
+	"path"
 	"slices"
 	"strings"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/apache/iceberg-go/table"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 )
 
 // A backlog larger than one job may merge is worked off job by job, oldest data
@@ -172,5 +174,58 @@ func TestCompactMaxInputLimitsDeleteHeavyBins(t *testing.T) {
 	}
 	if n := metrics[MetricFilesMerged]; n != 2 || !strings.Contains(result, "left for the next run") {
 		t.Errorf("%q: %d files merged, want the two that fit the limit", result, n)
+	}
+}
+
+// Detection packs delete-heavy files under the limit as the job does. Without
+// it, today's file that has no geometry bounds shares a bin with one that has,
+// and waits with it until the day is over.
+func TestCompactMaxInputIsSeenByDetection(t *testing.T) {
+	ctx := context.Background()
+	fs, client := startFakeFiler(t)
+	setup := tableSetup{BucketName: "tb", Namespace: "ns", TableName: "positions"}
+	today := int32(time.Now().UTC().Unix()/86400) + 1 // still open if midnight passes during the test
+	rows := []geoRow{{1, wkbPoint(1, 1)}, {2, wkbPoint(2, 2)}, {3, wkbPoint(3, 3)}, {4, wkbPoint(4, 4)}}
+	feet, err := iceberg.GeometryTypeOf("EPSG:2913")
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta := populateGeoTable(t, fs, setup, []geoFile{{Name: "bounds.parquet", Rows: rows, Day: today}, {Name: "none.parquet", Rows: rows, Day: today, NoBounds: true}},
+		geoTableOptions{icebergType: feet, parquetCRS: "EPSG:2913", dayPartitioned: true})
+	manifests, err := loadCurrentManifests(ctx, client, setup.BucketName, setup.dataPath(), meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vectors []iceberg.ManifestEntry
+	var size int64
+	for _, e := range currentDataEntries(t, client, setup) {
+		df := e.DataFile()
+		size = max(size, df.FileSizeBytes())
+		b, err := iceberg.NewDataFileBuilder(meta.PartitionSpec(), iceberg.EntryContentPosDeletes, df.FilePath()+".puffin", iceberg.PuffinFile, df.Partition(), nil, nil, 3, 50)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := meta.CurrentSnapshot().SnapshotID
+		vectors = append(vectors, iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &id, nil, nil, b.ReferencedDataFile(df.FilePath()).ContentOffset(4).ContentSizeInBytes(46).Build()))
+	}
+	deletes, data := writeDeleteManifestForTest(t, setup.fileRef("metadata", "del.avro"), 3, meta.PartitionSpec(), meta.CurrentSchema(), meta.CurrentSnapshot().SnapshotID, vectors)
+	fs.putEntry(path.Join(s3tables.TablesPath, setup.BucketName, setup.dataPath(), "metadata"), "del.avro", &filer_pb.Entry{Name: "del.avro", Content: data})
+	manifests = append(manifests, deletes)
+
+	config := spatialHoldConfig(true)
+	config.TargetFileSizeBytes, config.MinInputFiles, config.ApplyDeletes, config.DeleteRatioThresholdPercent = 256<<20, 10, true, 30
+	unlimited := compactionPlanningConfigHash(config)
+	for limit, want := range map[int64]bool{0: false, size: true} {
+		config.CompactMaxInputBytes = limit
+		got, _, err := compactionEligibility(ctx, client, setup.BucketName, setup.dataPath(), manifests, config, meta, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Errorf("limit %d: eligible = %v, want %v", limit, got, want)
+		}
+		if changed := compactionPlanningConfigHash(config) != unlimited; changed != want {
+			t.Errorf("limit %d: the planning hash changed = %v, want %v", limit, changed, want)
+		}
 	}
 }
