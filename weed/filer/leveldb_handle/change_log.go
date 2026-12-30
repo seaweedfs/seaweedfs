@@ -63,6 +63,7 @@ type changeLog struct {
 
 	onRecord func(position uint64)
 	hasLease func() bool // nil for always
+	now      func() time.Time
 }
 
 func logKey(position uint64) []byte {
@@ -99,6 +100,11 @@ func (d *DB) OnRecord(fn func(position uint64)) {
 // stored, before the db is used.
 func (d *DB) CheckLease(hasLease func() bool) {
 	d.log.hasLease = hasLease
+}
+
+// LogClock sets the clock that positions are on, before the db is used.
+func (d *DB) LogClock(now func() time.Time) {
+	d.log.now = now
 }
 
 // StartLog logs every change from here on with the term of the owner.
@@ -275,8 +281,12 @@ func (d *DB) writeLogged(batch *leveldb.Batch, wo *opt.WriteOptions) error {
 }
 
 func (d *DB) logChanges(term uint64, changes []byte, wo *opt.WriteOptions) error {
+	now := time.Now
+	if d.log.now != nil {
+		now = d.log.now
+	}
 	return d.writeRecord(wo, func(last LogRecord) (LogRecord, error) {
-		position := max(last.Position+1, uint64(time.Now().UnixNano()))
+		position := max(last.Position+1, uint64(now().UnixNano()))
 		return LogRecord{Position: position, After: last.Position, Term: term, Changes: changes}, nil
 	})
 }

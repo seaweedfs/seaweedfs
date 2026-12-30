@@ -13,11 +13,20 @@ import (
 // gRPC verifies, so a dedicated grpc_key works alone and peers without the
 // shared-key admin fallback still accept the token.
 func (fs *FilerServer) peerContext(ctx context.Context) context.Context {
-	var key security.SigningKey
+	return security.WithFilerPeerCredentials(ctx, fs.peerSigningKey())
+}
+
+// peerPingContext is peerContext for asking a peer for the time. The tokens of
+// peerContext go by the clock of this host, which may be the one that is wrong.
+func (fs *FilerServer) peerPingContext(ctx context.Context) context.Context {
+	return security.WithFilerPingCredentials(ctx, fs.peerSigningKey())
+}
+
+func (fs *FilerServer) peerSigningKey() (key security.SigningKey) {
 	if fs.filerGuard != nil {
 		key, _ = fs.grpcScopeVerificationKeys()
 	}
-	return security.WithFilerPeerCredentials(ctx, key)
+	return key
 }
 
 // peerSubscriptionContext prefers the shared key for metadata subscriptions:

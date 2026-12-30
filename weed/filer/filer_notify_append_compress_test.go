@@ -49,6 +49,18 @@ type receivedPiece struct {
 
 func uploadMetaLogPiece(t *testing.T, data []byte, rules ...*filer_pb.FilerConf_PathConf) (*master_pb.AssignRequest, receivedPiece, *filer_pb.FileChunk) {
 	t.Helper()
+	f, assigns, received := newMetaLogUploadFiler(t)
+	for _, rule := range rules {
+		require.NoError(t, f.FilerConf.SetLocationConf(rule))
+	}
+
+	chunk, _, err := f.assignAndUpload(context.Background(), string(appendTestLog), data)
+	require.NoError(t, err)
+	return <-assigns, <-received, chunk
+}
+
+func newMetaLogUploadFiler(t *testing.T) (*Filer, <-chan *master_pb.AssignRequest, <-chan receivedPiece) {
+	t.Helper()
 	received := make(chan receivedPiece, 1)
 	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		part, err := r.MultipartReader()
@@ -70,14 +82,7 @@ func uploadMetaLogPiece(t *testing.T, data []byte, rules ...*filer_pb.FilerConf_
 	}
 	f, _ := newFilerWithMaster(t, master)
 	f.GrpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
-
-	for _, rule := range rules {
-		require.NoError(t, f.FilerConf.SetLocationConf(rule))
-	}
-
-	chunk, _, err := f.assignAndUpload(context.Background(), string(appendTestLog), data)
-	require.NoError(t, err)
-	return <-master.requests, <-received, chunk
+	return f, master.requests, received
 }
 
 func metaLogRecords(t *testing.T, n int) []byte {

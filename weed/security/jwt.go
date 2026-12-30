@@ -77,6 +77,29 @@ func GenJwtForFilerScope(signingKey SigningKey, expiresAfter time.Duration, id s
 	return EncodedJwt(encoded)
 }
 
+// GenJwtForFilerPing mints a filer credential that allows Ping and nothing else.
+// It is for a host whose clock may be wrong by any amount, so it is good for a
+// hundred years. Returns an empty string if the signing key is not configured.
+func GenJwtForFilerPing(signingKey SigningKey) EncodedJwt {
+	if len(signingKey) == 0 {
+		return ""
+	}
+	claims := SeaweedFilerClaims{
+		AllowedMethods: []string{"Ping"},
+		RegisteredClaims: jwt.RegisteredClaims{
+			ID:        "ping",
+			ExpiresAt: jwt.NewNumericDate(time.Now().AddDate(100, 0, 0)),
+		},
+	}
+	t := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+	encoded, e := t.SignedString([]byte(signingKey))
+	if e != nil {
+		glog.V(0).Infof("Failed to sign claims %+v: %v", t.Claims, e)
+		return ""
+	}
+	return EncodedJwt(encoded)
+}
+
 // SeaweedFilerAdminClaims is presented by callers of the filer's IAM gRPC
 // service to prove they are authorised to administer users, access keys, and
 // policies. The token is signed with the filer write-signing key

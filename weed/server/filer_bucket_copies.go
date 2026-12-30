@@ -33,6 +33,7 @@ const (
 type bucketLogStore interface {
 	filer.BucketLogStore
 	SetBucketLogs(logs map[string]uint64, onRecord func(bucket string, position uint64), hasLease func() bool)
+	SetBucketLogClock(now func() time.Time)
 	BucketLog(bucket string) (*leveldb_handle.DB, error)
 	BucketSize(bucket string) (size int64, isBucket bool)
 	CopyBucket(ctx context.Context, bucket string, each func(changes []byte) error) (leveldb_handle.LogRecord, error)
@@ -201,6 +202,8 @@ func (fs *FilerServer) logBuckets(shards []*master_pb.BucketShard, onlyStart boo
 	}
 	c.mu.Unlock()
 	c.logs = logs
+	// The events of the changes are stamped by the same clock.
+	store.SetBucketLogClock(fs.filer.Now)
 	store.SetBucketLogs(logs, c.onRecord, fs.bucketShards.hasLease)
 	fs.holdDeletionsOf(logs, ofOthers)
 }
@@ -513,7 +516,7 @@ func (fs *FilerServer) trimBucketLog(store bucketLogStore, bucket string) error 
 			before = reached
 		}
 	}
-	before = min(before, uint64(time.Now().Add(-bucketEventsRepeated).UnixNano()))
+	before = min(before, uint64(fs.filer.Now().Add(-bucketEventsRepeated).UnixNano()))
 	isDone := b.trimmedAt == last && before >= last
 	c.mu.Unlock()
 	if isDone {
