@@ -32,7 +32,9 @@ func (s *Store) DeleteEcShardNeedle(ecVolume *erasure_coding.EcVolume, n *needle
 			return 0, locErr // not known to be deleted here
 		}
 		if locErr == nil && !size.IsDeleted() {
-			if fwdErr := s.forwardEcDeleteOfDeletedNeedle(ecVolume, needleId); fwdErr != nil {
+			if fwdErr := s.forwardEcDeleteOfDeletedNeedle(ecVolume, needleId); errors.Is(fwdErr, backend.ErrDiskHangs) {
+				return 0, fwdErr // not known to be deleted there
+			} else if fwdErr != nil {
 				glog.V(1).Infof("re-forward delete of deleted ec needle %d.%s: %v", ecVolume.VolumeId, needleId, fwdErr)
 			}
 		}
@@ -79,12 +81,14 @@ func (s *Store) forwardEcDeleteOfDeletedNeedle(ecVolume *erasure_coding.EcVolume
 	ecVolume.ShardLocationsLock.RUnlock()
 
 	reported := false
+	var refused error
 	var errs []error
 	for _, holder := range holders {
 		ctx, cancel := context.WithTimeout(context.Background(), ecReadHintTimeout)
-		_, deleted, _ := s.doReadRemoteEcShardInterval(ctx, holder, needleId, ecVolume.VolumeId, shardId, make([]byte, 1), offset, ecVolume.EncodeTsNs)
+		_, deleted, readErr := s.doReadRemoteEcShardInterval(ctx, holder, needleId, ecVolume.VolumeId, shardId, make([]byte, 1), offset, ecVolume.EncodeTsNs)
 		cancel()
 		if !deleted {
+			refused = keepRefusal(refused, readErr)
 			continue
 		}
 		reported = true
@@ -97,6 +101,9 @@ func (s *Store) forwardEcDeleteOfDeletedNeedle(ecVolume *erasure_coding.EcVolume
 	}
 	if !reported {
 		return s.doDeleteNeedleFromAtLeastOneRemoteEcShards(ecVolume, needleId)
+	}
+	if len(errs) > 0 {
+		errs = append(errs, refused)
 	}
 	return errors.Join(errs...)
 }
@@ -132,8 +139,12 @@ func (s *Store) doDeleteNeedleFromAtLeastOneRemoteEcShards(ecVolume *erasure_cod
 		if shardId == primaryShardId {
 			continue
 		}
-		if fallbackErr := s.doDeleteNeedleFromRemoteEcShardServers(shardId, ecVolume, needleId); fallbackErr == nil {
+		fallbackErr := s.doDeleteNeedleFromRemoteEcShardServers(shardId, ecVolume, needleId)
+		if fallbackErr == nil {
 			return nil
+		}
+		if errors.Is(fallbackErr, backend.ErrDiskHangs) {
+			err = keepRefusal(err, fallbackErr)
 		}
 	}
 
@@ -161,7 +172,7 @@ func (s *Store) doDeleteNeedleFromRemoteEcShardServers(shardId erasure_coding.Sh
 		if err := s.doDeleteNeedleFromRemoteEcShard(context.Background(), sourceDataNode, ecVolume.VolumeId, ecVolume.Collection, ecVolume.Version, needleId); err == nil {
 			return nil
 		} else {
-			lastErr = err
+			lastErr = keepRefusal(lastErr, err)
 		}
 	}
 
@@ -181,7 +192,7 @@ func (s *Store) doDeleteNeedleFromRemoteEcShard(ctx context.Context, sourceDataN
 			Version:    uint32(version),
 		})
 		if err != nil {
-			return fmt.Errorf("failed to delete from ec shard %d on %s: %v", vid, sourceDataNode, err)
+			return fmt.Errorf("failed to delete from ec shard %d on %s: %w", vid, sourceDataNode, peerError(err))
 		}
 		return nil
 	})
