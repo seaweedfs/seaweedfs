@@ -253,6 +253,11 @@ func (store *UniversalRedis2Store) DeleteEntry(ctx context.Context, fullpath uti
 }
 
 func (store *UniversalRedis2Store) DeleteFolderChildren(ctx context.Context, fullpath util.FullPath) (err error) {
+	return store.deleteFolderChildren(ctx, fullpath, false)
+}
+
+// deleteFolderChildren is told whether the folder is hidden: no listing shows it.
+func (store *UniversalRedis2Store) deleteFolderChildren(ctx context.Context, fullpath util.FullPath, hidden bool) (err error) {
 
 	if store.isSuperLargeDirectory(string(fullpath)) {
 		return nil
@@ -268,7 +273,7 @@ func (store *UniversalRedis2Store) DeleteFolderChildren(ctx context.Context, ful
 			return fmt.Errorf("DeleteFolderChildren %s : %v", fullpath, err)
 		}
 		if len(names) > 0 {
-			if err = store.deleteChildren(ctx, fullpath, names); err != nil {
+			if err = store.deleteChildren(ctx, fullpath, names, hidden); err != nil {
 				return fmt.Errorf("DeleteFolderChildren %s in parent dir: %v", fullpath, err)
 			}
 		}
@@ -283,7 +288,7 @@ func (store *UniversalRedis2Store) DeleteFolderChildren(ctx context.Context, ful
 // deleteChildren drops the entries of these names, and then the names. The list
 // of a folder among them stays, as in DeleteEntry: the caller has emptied the
 // folder, so what is listed there is new.
-func (store *UniversalRedis2Store) deleteChildren(ctx context.Context, dirPath util.FullPath, names []string) error {
+func (store *UniversalRedis2Store) deleteChildren(ctx context.Context, dirPath util.FullPath, names []string, hidden bool) error {
 	keys, lists, members := make([]string, len(names)), make([]string, len(names)), make([]interface{}, len(names))
 	dropped := make([]string, 0, len(names))
 	for i, name := range names {
@@ -310,13 +315,16 @@ func (store *UniversalRedis2Store) deleteChildren(ctx context.Context, dirPath u
 	if err != nil {
 		return err
 	}
+	// no listing shows a folder without a value, nor what is below it, so the caller
+	// has emptied none of these
+	var full []util.FullPath
 	for i, name := range names {
-		if dels[keys[i]].Val() == 0 {
-			// no listing shows a folder without a value, so the caller has not emptied it
-			if err = store.DeleteFolderChildren(ctx, util.NewFullPath(string(dirPath), name)); err != nil {
-				return err
-			}
+		if hidden || dels[keys[i]].Val() == 0 {
+			full = append(full, util.NewFullPath(string(dirPath), name))
 		}
+	}
+	if err = store.emptyHiddenFolders(ctx, full); err != nil {
+		return err
 	}
 
 	_, err = store.Client.ZRem(ctx, store.getKey(genDirectoryListKey(string(dirPath))), members...).Result()
@@ -341,6 +349,30 @@ func (store *UniversalRedis2Store) deleteChildren(ctx context.Context, dirPath u
 		restoreErr = store.restoreDirectoryListMember(ctx, dirPath, live...)
 	}
 	return errors.Join(err, existsErr, restoreErr)
+}
+
+// emptyHiddenFolders deletes all that is below the folders among paths.
+func (store *UniversalRedis2Store) emptyHiddenFolders(ctx context.Context, paths []util.FullPath) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	listings := make([]*redis.IntCmd, len(paths))
+	if _, err := store.Client.Pipelined(ctx, func(pipe redis.Pipeliner) error {
+		for i, path := range paths {
+			listings[i] = pipe.Exists(ctx, store.getKey(genDirectoryListKey(string(path))))
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	for i, path := range paths {
+		if listings[i].Val() != 0 {
+			if err := store.deleteFolderChildren(ctx, path, true); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (store *UniversalRedis2Store) ListDirectoryPrefixedEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, prefix string, eachEntryFunc filer.ListEachEntryFunc) (lastFileName string, err error) {

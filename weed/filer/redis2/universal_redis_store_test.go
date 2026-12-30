@@ -904,26 +904,39 @@ func TestDeleteFolderChildrenKeepsTheNamesOfEntriesCreatedMeanwhile(t *testing.T
 }
 
 // Redis has evicted the values of two nested folders and of a file in them, and
-// only the lists are left.
+// only the lists are left. A folder in the evicted ones still has its value.
 func TestDeleteFolderChildrenDropsTheListsOfEvictedFolders(t *testing.T) {
-	store, dir := newTestStore(t, "")
-	ctx := context.Background()
-	sub := dir.Child("sub")
-	deep := sub.Child("deep")
-	for _, path := range []util.FullPath{sub, deep, deep.Child("evicted"), deep.Child("file"), dir.Child("other")} {
-		insertTestEntry(t, store, path, 0)
-	}
-	for _, path := range []util.FullPath{sub, deep, deep.Child("evicted")} {
-		if err := store.Client.Del(ctx, store.getKey(string(path))).Err(); err != nil {
-			t.Fatalf("evict %s: %v", path, err)
-		}
-	}
+	for _, refused := range []bool{false, true} {
+		t.Run(fmt.Sprintf("refused=%v", refused), func(t *testing.T) {
+			store, dir := newTestStore(t, "")
+			ctx := context.Background()
+			sub := dir.Child("sub")
+			deep := sub.Child("deep")
+			kept := deep.Child("kept")
+			for _, path := range []util.FullPath{sub, deep, deep.Child("evicted"), deep.Child("file"), kept, kept.Child("file"), dir.Child("other")} {
+				insertTestEntry(t, store, path, 0)
+			}
+			for _, path := range []util.FullPath{sub, deep, deep.Child("evicted")} {
+				if err := store.Client.Del(ctx, store.getKey(string(path))).Err(); err != nil {
+					t.Fatalf("evict %s: %v", path, err)
+				}
+			}
 
-	if err := store.DeleteFolderChildren(ctx, dir); err != nil {
-		t.Fatalf("DeleteFolderChildren %s: %v", dir, err)
-	}
-	if left, err := store.Client.Keys(ctx, store.getKey(string(dir))+"*").Result(); err != nil || len(left) != 0 {
-		t.Errorf("left in redis: %q, %v", left, err)
+			if refused {
+				look := &failingCommands{name: "exists"}
+				look.left.Store(1)
+				store.Client.AddHook(look)
+				if err := store.DeleteFolderChildren(ctx, dir); err == nil {
+					t.Fatalf("DeleteFolderChildren %s succeeded without a look at the folders in it", dir)
+				}
+			}
+			if err := store.DeleteFolderChildren(ctx, dir); err != nil {
+				t.Fatalf("DeleteFolderChildren %s: %v", dir, err)
+			}
+			if left, err := store.Client.Keys(ctx, store.getKey(string(dir))+"*").Result(); err != nil || len(left) != 0 {
+				t.Errorf("left in redis: %q, %v", left, err)
+			}
+		})
 	}
 }
 
