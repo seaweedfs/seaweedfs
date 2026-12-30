@@ -1467,14 +1467,15 @@ func (h *Host) recordCurrentBootFact(volumeID string) {
 }
 
 // refreshCurrentSlot replaces the current primary's slot of the tick's
-// snapshot with a newer report from the same server that reads acceptable,
-// and reports whether it did. The controller decides nothing on the older
-// report (supersededFactsLocked), so a fencing round for it would only cut
-// the primary off from its replicas. The server's facts, returned, are of the
-// same report: the snapshot can lack the server, or hold it as unreachable.
+// snapshot with its newest report, when that is of the same server and reads
+// acceptable by now, and reports whether it did. The controller decides nothing
+// on an older report (supersededFactsLocked), so a fencing round for it would
+// only cut the primary off from its replicas. The server's facts are returned:
+// the snapshot can lack the server, or hold it as unreachable, and any volume's
+// report brings it back.
 func (h *Host) refreshCurrentSlot(volumeID string, slot *authority.ReplicaCandidate) (authority.ServerObservation, bool) {
 	now, ok := h.freshCurrentSlot(volumeID, slot.ReplicaID)
-	if !ok || now.ServerID != slot.ServerID || !now.ObservedAt.After(slot.ObservedAt) ||
+	if !ok || now.ServerID != slot.ServerID ||
 		!now.ReadyForPrimary || !now.Reachable || !now.Eligible || now.Withdrawn || !h.placementEligible(now.ServerID) {
 		return authority.ServerObservation{}, false
 	}
