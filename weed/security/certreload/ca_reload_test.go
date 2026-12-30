@@ -170,82 +170,41 @@ func TestAttachReloadingClientCAsRotatesAndKeepsLastGoodOnError(t *testing.T) {
 	}
 }
 
-func TestClientVerifyConnectionRotatesAndChecksHostname(t *testing.T) {
-	dir := t.TempDir()
-	caFile := filepath.Join(dir, "ca.crt")
-
-	ca1 := newTestCA(t, "ca-1")
-	ca2 := newTestCA(t, "ca-2")
-
-	srv1 := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	srv1.TLS = &tls.Config{
-		Certificates: []tls.Certificate{ca1.issueLeaf(t, "srv1", x509.ExtKeyUsageServerAuth, net.ParseIP("127.0.0.1"))},
+// The config of a handshake has to offer what http.Server does, or clients fall
+// back from HTTP/2.
+func TestAttachReloadingClientCAsKeepsHTTP2(t *testing.T) {
+	ca := newTestCA(t, "ca")
+	caFile := filepath.Join(t.TempDir(), "ca.crt")
+	if err := os.WriteFile(caFile, ca.certPEM, 0600); err != nil {
+		t.Fatalf("write ca: %v", err)
 	}
-	srv1.StartTLS()
-	defer srv1.Close()
+	for godebug, want := range map[string]string{"": "h2", "http2server=0": "http/1.1"} {
+		t.Run(want, func(t *testing.T) {
+			t.Setenv("GODEBUG", godebug)
+			base := &tls.Config{Certificates: []tls.Certificate{ca.issueLeaf(t, "server", x509.ExtKeyUsageServerAuth, net.ParseIP("127.0.0.1"))}}
+			provider, err := attachReloadingClientCAs(base, caFile, time.Hour)
+			if err != nil {
+				t.Fatalf("attachReloadingClientCAs: %v", err)
+			}
+			defer provider.Close()
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("listen: %v", err)
+			}
+			srv := &http.Server{Handler: http.NotFoundHandler(), TLSConfig: base.Clone()}
+			defer srv.Close()
+			go srv.ServeTLS(listener, "", "")
 
-	srv2 := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	srv2.TLS = &tls.Config{
-		Certificates: []tls.Certificate{ca2.issueLeaf(t, "srv2", x509.ExtKeyUsageServerAuth, net.ParseIP("127.0.0.1"))},
-	}
-	srv2.StartTLS()
-	defer srv2.Close()
-
-	if err := os.WriteFile(caFile, ca1.certPEM, 0600); err != nil {
-		t.Fatalf("write ca1: %v", err)
-	}
-
-	verifyConn, provider, err := newClientVerifyConnection(caFile, time.Hour)
-	if err != nil {
-		t.Fatalf("newClientVerifyConnection: %v", err)
-	}
-	defer provider.Close()
-
-	newClient := func(serverName string) *http.Client {
-		return &http.Client{
-			Transport: &http.Transport{
-				TLSClientConfig: &tls.Config{
-					InsecureSkipVerify: true,
-					VerifyConnection:   verifyConn,
-					ServerName:         serverName,
-				},
-			},
-		}
-	}
-
-	// Initially ca1 trusts srv1 and rejects srv2.
-	resp, err := newClient("").Get(srv1.URL)
-	if err != nil {
-		t.Fatalf("srv1 should succeed initially: %v", err)
-	}
-	resp.Body.Close()
-
-	if _, err := newClient("").Get(srv2.URL); err == nil {
-		t.Fatal("srv2 should fail before rotation")
-	}
-
-	// Wrong hostname must still be rejected.
-	if _, err := newClient("wrong.example.com").Get(srv1.URL); err == nil {
-		t.Fatal("mismatched ServerName should be rejected")
-	}
-
-	// Rotate CA file to ca2 and trigger ReloadAll.
-	if err := os.WriteFile(caFile, ca2.certPEM, 0600); err != nil {
-		t.Fatalf("write ca2: %v", err)
-	}
-	ReloadAll()
-
-	resp, err = newClient("").Get(srv2.URL)
-	if err != nil {
-		t.Fatalf("srv2 should succeed after rotation: %v", err)
-	}
-	resp.Body.Close()
-
-	if _, err := newClient("").Get(srv1.URL); err == nil {
-		t.Fatal("srv1 should fail after rotation")
+			roots := x509.NewCertPool()
+			roots.AppendCertsFromPEM(ca.certPEM)
+			conn, err := tls.Dial("tcp", listener.Addr().String(), &tls.Config{RootCAs: roots, NextProtos: []string{"h2", "http/1.1"}})
+			if err != nil {
+				t.Fatalf("dial: %v", err)
+			}
+			defer conn.Close()
+			if got := conn.ConnectionState().NegotiatedProtocol; got != want {
+				t.Fatalf("negotiated %q, want %q", got, want)
+			}
+		})
 	}
 }

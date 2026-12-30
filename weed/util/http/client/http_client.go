@@ -1,13 +1,14 @@
 package client
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -60,8 +61,8 @@ func (httpClient *HTTPClient) Close() {
 		httpClient.certProvider = nil
 	}
 	if httpClient.caProvider != nil {
+		// Stays set: a dial after Close still has to verify against this CA.
 		httpClient.caProvider.Close()
-		httpClient.caProvider = nil
 	}
 	if httpClient.Client != nil {
 		httpClient.Client.CloseIdleConnections()
@@ -112,6 +113,44 @@ func (httpClient *HTTPClient) GetClientTransport() *http.Transport {
 	return httpClient.Transport
 }
 
+// TLSConfig returns the client TLS configuration with the CA certificates as
+// they are now.
+func (httpClient *HTTPClient) TLSConfig() *tls.Config {
+	if httpClient.caProvider == nil {
+		return httpClient.Transport.TLSClientConfig
+	}
+	tlsConfig := httpClient.Transport.TLSClientConfig.Clone()
+	tlsConfig.RootCAs = x509.NewCertPool() // trusts no server
+	if km, err := httpClient.caProvider.KeyMaterial(context.Background()); err == nil {
+		tlsConfig.RootCAs = km.Roots
+	}
+	return tlsConfig
+}
+
+// dialTLS verifies the server against the CA certificates as they are now. A
+// VerifyConnection callback could not: it is not told the IP address that was
+// dialed, so it would accept the certificate of any other host.
+func (httpClient *HTTPClient) dialTLS(ctx context.Context, network, addr string) (net.Conn, error) {
+	tlsConfig := httpClient.TLSConfig()
+	if tlsConfig.ServerName == "" {
+		host, _, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		tlsConfig.ServerName = host
+	}
+	conn, err := httpClient.Transport.DialContext(ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	tlsConn := tls.Client(conn, tlsConfig)
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return tlsConn, nil
+}
+
 func (httpClient *HTTPClient) GetHttpScheme() string {
 	if httpClient.expectHttpsScheme {
 		return "https"
@@ -120,7 +159,7 @@ func (httpClient *HTTPClient) GetHttpScheme() string {
 }
 
 func (httpClient *HTTPClient) IsTLSVerified() bool {
-	return httpClient.expectHttpsScheme && httpClient.Transport != nil && (httpClient.Transport.TLSClientConfig == nil || !httpClient.Transport.TLSClientConfig.InsecureSkipVerify || httpClient.Transport.TLSClientConfig.VerifyConnection != nil)
+	return httpClient.expectHttpsScheme && httpClient.Transport != nil && (httpClient.Transport.TLSClientConfig == nil || !httpClient.Transport.TLSClientConfig.InsecureSkipVerify)
 }
 
 func rejectHttpsDowngrade(req *http.Request, via []*http.Request) error {
@@ -180,7 +219,7 @@ func NewHttpClient(clientName ClientName, opts ...HttpClientOpt) (*HTTPClient, e
 			if insecureSkipVerify {
 				tlsConfig.InsecureSkipVerify = true
 			} else if caFileName != "" {
-				verifyConn, caProvider, err := certreload.NewClientVerifyConnection(caFileName)
+				caProvider, err := certreload.NewRootProvider(caFileName)
 				if err != nil {
 					if httpClient.certProvider != nil {
 						httpClient.certProvider.Close()
@@ -188,10 +227,6 @@ func NewHttpClient(clientName ClientName, opts ...HttpClientOpt) (*HTTPClient, e
 					}
 					return nil, fmt.Errorf("error loading CA cert %s: %s", caFileName, err)
 				}
-				// InsecureSkipVerify delegates peer verification to VerifyConnection,
-				// which validates against the reloadable CA pool on each handshake.
-				tlsConfig.InsecureSkipVerify = true
-				tlsConfig.VerifyConnection = verifyConn
 				httpClient.caProvider = caProvider
 			}
 		}
@@ -206,6 +241,9 @@ func NewHttpClient(clientName ClientName, opts ...HttpClientOpt) (*HTTPClient, e
 		ResponseHeaderTimeout: responseHeaderTimeout,
 		ExpectContinueTimeout: expectContinueTimeout,
 		IdleConnTimeout:       idleConnTimeout,
+	}
+	if httpClient.caProvider != nil {
+		httpClient.Transport.DialTLSContext = httpClient.dialTLS
 	}
 	httpClient.Client = &http.Client{
 		Transport:     httpClient.Transport,
@@ -232,17 +270,6 @@ func checkIsHttpsClientEnabled(clientName ClientName) bool {
 	return getBoolOptionFromSecurityConfiguration(clientName, "enabled")
 }
 
-func getFileContentFromSecurityConfiguration(clientName ClientName, fileType string) ([]byte, string, error) {
-	if fileName := getStringOptionFromSecurityConfiguration(clientName, fileType); fileName != "" {
-		fileContent, err := os.ReadFile(fileName)
-		if err != nil {
-			return nil, fileName, err
-		}
-		return fileContent, fileName, err
-	}
-	return nil, "", nil
-}
-
 // clientCertPaths reads the https.<clientName>.{cert,key} paths from the
 // security config, validates they're either both set or both empty, and
 // returns them along with a hasClientCert flag. Loading is deferred to
@@ -257,10 +284,6 @@ func clientCertPaths(clientName ClientName) (certFile, keyFile string, hasClient
 		return "", "", false, fmt.Errorf("https.%s: both cert and key must be set (got cert=%q key=%q)", clientName.LowerCaseString(), certFile, keyFile)
 	}
 	return certFile, keyFile, true, nil
-}
-
-func getClientCaCert(clientName ClientName) ([]byte, string, error) {
-	return getFileContentFromSecurityConfiguration(clientName, "ca")
 }
 
 // NewHttpClientWithTLS creates an HTTPClient with explicit TLS certificate
@@ -298,22 +321,19 @@ func NewHttpClientWithTLS(certFile, keyFile, caFile string, insecureSkipVerify b
 		}
 	}
 
-	var verifyConn func(tls.ConnectionState) error
 	if !insecureSkipVerify && caFile != "" {
-		cb, caProvider, err := certreload.NewClientVerifyConnection(caFile)
+		caProvider, err := certreload.NewRootProvider(caFile)
 		if err != nil {
 			closeProvidersOnError()
 			return nil, fmt.Errorf("error loading CA cert %s: %s", caFile, err)
 		}
-		verifyConn = cb
 		httpClient.caProvider = caProvider
 	}
 
-	if getClientCert != nil || verifyConn != nil || insecureSkipVerify {
+	if getClientCert != nil || httpClient.caProvider != nil || insecureSkipVerify {
 		tlsConfig = &tls.Config{
 			GetClientCertificate: getClientCert,
-			InsecureSkipVerify:   insecureSkipVerify || verifyConn != nil,
-			VerifyConnection:     verifyConn,
+			InsecureSkipVerify:   insecureSkipVerify,
 		}
 	}
 
@@ -327,6 +347,9 @@ func NewHttpClientWithTLS(certFile, keyFile, caFile string, insecureSkipVerify b
 		ExpectContinueTimeout: expectContinueTimeout,
 		IdleConnTimeout:       idleConnTimeout,
 	}
+	if httpClient.caProvider != nil {
+		httpClient.Transport.DialTLSContext = httpClient.dialTLS
+	}
 	httpClient.Client = &http.Client{
 		Transport:     httpClient.Transport,
 		CheckRedirect: rejectHttpsDowngrade,
@@ -336,17 +359,4 @@ func NewHttpClientWithTLS(certFile, keyFile, caFile string, insecureSkipVerify b
 		opt(&httpClient)
 	}
 	return &httpClient, nil
-}
-
-func createHTTPClientCertPool(certContent []byte, fileName string) (*x509.CertPool, error) {
-	certPool := x509.NewCertPool()
-	if len(certContent) == 0 {
-		return certPool, nil
-	}
-
-	ok := certPool.AppendCertsFromPEM(certContent)
-	if !ok {
-		return nil, fmt.Errorf("error processing certificate in %s", fileName)
-	}
-	return certPool, nil
 }

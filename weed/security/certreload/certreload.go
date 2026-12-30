@@ -11,9 +11,10 @@ package certreload
 import (
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"fmt"
 	"os"
+	"slices"
+	"strings"
 	"time"
 
 	"google.golang.org/grpc/credentials/tls/certprovider"
@@ -122,9 +123,9 @@ func current(ctx context.Context, provider certprovider.Provider, certFile strin
 
 // AttachReloadingClientCAs configures base.ClientCAs and base.GetConfigForClient
 // from a reloadable CA bundle so HTTPS servers pick up rotated client CAs on
-// each refresh tick and on SIGHUP. It validates and loads caFile eagerly so a
-// missing or invalid CA file fails at startup. Caller should Close() the
-// returned provider at shutdown.
+// each refresh tick and on SIGHUP. A missing or invalid caFile fails here, at
+// startup. Caller should Close() the returned provider at shutdown.
+// It replaces a GetConfigForClient that base has.
 func AttachReloadingClientCAs(base *tls.Config, caFile string) (certprovider.Provider, error) {
 	return attachReloadingClientCAs(base, caFile, DefaultRefreshInterval)
 }
@@ -135,28 +136,17 @@ func attachReloadingClientCAs(base *tls.Config, caFile string, refresh time.Dura
 		return nil, err
 	}
 	base.ClientCAs = km.Roots
-	prev := base.GetConfigForClient
+	if len(base.NextProtos) == 0 {
+		// http.Server adds its protocols to its own copy of the config, which
+		// the per-handshake config does not come from.
+		base.NextProtos = httpServerProtos()
+	}
 	base.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
-		ctx := context.Background()
-		if hello != nil {
-			ctx = hello.Context()
-		}
-		km, err := provider.KeyMaterial(ctx)
+		km, err := provider.KeyMaterial(hello.Context())
 		if err != nil {
 			return nil, err
 		}
-		var cfg *tls.Config
-		if prev != nil {
-			cfg, err = prev(hello)
-			if err != nil {
-				return nil, err
-			}
-		}
-		if cfg == nil {
-			cfg = base.Clone()
-		} else {
-			cfg = cfg.Clone()
-		}
+		cfg := base.Clone()
 		cfg.GetConfigForClient = nil
 		cfg.ClientCAs = km.Roots
 		return cfg, nil
@@ -164,41 +154,21 @@ func attachReloadingClientCAs(base *tls.Config, caFile string, refresh time.Dura
 	return provider, nil
 }
 
-// NewClientVerifyConnection returns a tls.Config.VerifyConnection callback
-// backed by a reloadable CA bundle. Callers must set InsecureSkipVerify=true
-// on the tls.Config so crypto/tls delegates verification to this callback
-// (see the standard library crypto/tls VerifyConnection example). It validates
-// and loads caFile eagerly at startup. Caller should Close() the returned
-// provider at shutdown.
-func NewClientVerifyConnection(caFile string) (func(tls.ConnectionState) error, certprovider.Provider, error) {
-	return newClientVerifyConnection(caFile, DefaultRefreshInterval)
+// httpServerProtos are the protocols http.Server offers. It closes a connection
+// that negotiated h2 when GODEBUG turned HTTP/2 off.
+func httpServerProtos() []string {
+	if slices.Contains(strings.Split(os.Getenv("GODEBUG"), ","), "http2server=0") {
+		return []string{"http/1.1"}
+	}
+	return []string{"h2", "http/1.1"}
 }
 
-func newClientVerifyConnection(caFile string, refresh time.Duration) (func(tls.ConnectionState) error, certprovider.Provider, error) {
-	provider, _, err := newRootProvider(caFile, refresh)
-	if err != nil {
-		return nil, nil, err
-	}
-	verify := func(cs tls.ConnectionState) error {
-		if len(cs.PeerCertificates) == 0 {
-			return fmt.Errorf("no peer certificates presented")
-		}
-		km, err := provider.KeyMaterial(context.Background())
-		if err != nil {
-			return err
-		}
-		opts := x509.VerifyOptions{
-			DNSName:       cs.ServerName,
-			Intermediates: x509.NewCertPool(),
-			Roots:         km.Roots,
-		}
-		for _, cert := range cs.PeerCertificates[1:] {
-			opts.Intermediates.AddCert(cert)
-		}
-		_, err = cs.PeerCertificates[0].Verify(opts)
-		return err
-	}
-	return verify, provider, nil
+// NewRootProvider returns a provider of the CA certificates in caFile. A missing
+// or invalid file fails here instead of at the first handshake. Caller should
+// Close() the provider at shutdown.
+func NewRootProvider(caFile string) (certprovider.Provider, error) {
+	provider, _, err := newRootProvider(caFile, DefaultRefreshInterval)
+	return provider, err
 }
 
 func newRootProvider(caFile string, refresh time.Duration) (certprovider.Provider, *certprovider.KeyMaterial, error) {

@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"net"
 	"net/http"
@@ -20,8 +21,11 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/security/certreload"
 )
 
-func createTestCAAndServer(t *testing.T, cn string) ([]byte, *httptest.Server) {
+func createTestCAAndServer(t *testing.T, cn string, ips ...net.IP) ([]byte, *httptest.Server) {
 	t.Helper()
+	if len(ips) == 0 {
+		ips = []net.IP{net.ParseIP("127.0.0.1")}
+	}
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatalf("generate CA key: %v", err)
@@ -56,7 +60,7 @@ func createTestCAAndServer(t *testing.T, cn string) ([]byte, *httptest.Server) {
 		NotAfter:     time.Now().Add(time.Hour),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		IPAddresses:  ips,
 	}
 	srvDER, err := x509.CreateCertificate(rand.Reader, srvTmpl, caCert, &srvKey.PublicKey, caKey)
 	if err != nil {
@@ -99,7 +103,7 @@ func TestNewHttpClientWithTLSReloadsCA(t *testing.T) {
 	defer httpClient.Close()
 
 	if !httpClient.IsTLSVerified() {
-		t.Fatal("expected IsTLSVerified() == true when VerifyConnection is set")
+		t.Fatal("expected IsTLSVerified() == true with a CA file")
 	}
 
 	resp, err := httpClient.Get(srv1.URL)
@@ -147,4 +151,49 @@ func TestNewHttpClientWithTLSInsecureSkipVerify(t *testing.T) {
 		t.Fatalf("expected insecureSkipVerify client to succeed: %v", err)
 	}
 	resp.Body.Close()
+}
+
+// The certificate of another host is refused also when an IP address is dialed,
+// which a tls.ConnectionState does not name.
+func TestNewHttpClientWithTLSChecksTheDialedIP(t *testing.T) {
+	caPEM, srv := createTestCAAndServer(t, "other-host", net.ParseIP("192.0.2.1"))
+	caFile := filepath.Join(t.TempDir(), "ca.crt")
+	if err := os.WriteFile(caFile, caPEM, 0600); err != nil {
+		t.Fatalf("write ca: %v", err)
+	}
+	httpClient, err := NewHttpClientWithTLS("", "", caFile, false)
+	if err != nil {
+		t.Fatalf("NewHttpClientWithTLS: %v", err)
+	}
+	defer httpClient.Close()
+
+	_, err = httpClient.Get(srv.URL)
+	var hostErr x509.HostnameError
+	if !errors.As(err, &hostErr) {
+		t.Fatalf("a certificate for 192.0.2.1 was not refused at 127.0.0.1: %v", err)
+	}
+}
+
+func TestTLSConfigHasTheReloadedCA(t *testing.T) {
+	ca1PEM, _ := createTestCAAndServer(t, "srv1")
+	ca2PEM, _ := createTestCAAndServer(t, "srv2")
+	caFile := filepath.Join(t.TempDir(), "ca.crt")
+	if err := os.WriteFile(caFile, ca1PEM, 0600); err != nil {
+		t.Fatalf("write ca1: %v", err)
+	}
+	httpClient, err := NewHttpClientWithTLS("", "", caFile, false)
+	if err != nil {
+		t.Fatalf("NewHttpClientWithTLS: %v", err)
+	}
+	if err := os.WriteFile(caFile, ca2PEM, 0600); err != nil {
+		t.Fatalf("write ca2: %v", err)
+	}
+	certreload.ReloadAll()
+	httpClient.Close()
+
+	want := x509.NewCertPool()
+	want.AppendCertsFromPEM(ca2PEM)
+	if tlsConfig := httpClient.TLSConfig(); !tlsConfig.RootCAs.Equal(want) || tlsConfig.InsecureSkipVerify {
+		t.Fatal("TLSConfig does not verify against the rotated CA")
+	}
 }
