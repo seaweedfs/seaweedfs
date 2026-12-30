@@ -1,6 +1,7 @@
 package filersink
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -113,10 +114,79 @@ func TestFetchAndWriteReturnsLastingErrors(t *testing.T) {
 					return
 				}
 				require.Error(t, err)
+				require.ErrorIs(t, err, ErrGaveUp)
 				require.NotErrorIs(t, err, errSourceChunkMissing)
 			case <-time.After(20 * time.Second):
 				t.Fatal("the chunk is still retried")
 			}
+		})
+	}
+}
+
+func TestGaveUpMarksOnlyWhatIsNotRetried(t *testing.T) {
+	refused, missing := errors.New("refused"), fmt.Errorf("read: %w", util_http.ErrNotFound)
+	skipping, replaying := &FilerSink{disableErrorRetry: true}, &FilerSink{}
+
+	require.NoError(t, skipping.gaveUp(nil))
+	require.ErrorIs(t, skipping.gaveUp(refused), ErrGaveUp)
+	require.ErrorIs(t, skipping.gaveUp(refused), refused)
+	require.NotErrorIs(t, skipping.gaveUp(missing), ErrGaveUp, "the source can come back")
+	require.NotErrorIs(t, replaying.gaveUp(refused), ErrGaveUp)
+}
+
+func TestFailedCleanupIsNotGivenUpOn(t *testing.T) {
+	fs := &FilerSink{disableErrorRetry: true}
+	refused, down := fs.gaveUp(errors.New("refused")), errors.New("target is down")
+
+	require.NoError(t, joinCleanup(nil, nil))
+	require.ErrorIs(t, joinCleanup(refused, nil), ErrGaveUp)
+	require.ErrorIs(t, joinCleanup(refused, down), down)
+	require.NotErrorIs(t, joinCleanup(refused, down), ErrGaveUp)
+}
+
+func TestUpdateEntryWithCorruptManifest(t *testing.T) {
+	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("not a manifest"))
+	}))
+	defer volume.Close()
+
+	entry := func(mtime int64, chunks ...*filer_pb.FileChunk) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "x.bin", Attributes: &filer_pb.FuseAttributes{Mtime: mtime, FileSize: 20}, Chunks: chunks}
+	}
+	manifest := func(fileId string) *filer_pb.FileChunk {
+		return &filer_pb.FileChunk{FileId: fileId, Size: 20, IsChunkManifest: true}
+	}
+	rewritten := entry(200)
+	rewritten.Content, rewritten.Attributes.FileSize = []byte("rewritten"), 9
+
+	for _, tc := range []struct {
+		name              string
+		after             *filer_pb.Entry
+		disableErrorRetry bool
+		copied, gaveUp    bool
+	}{
+		{"old one", rewritten, false, true, false},
+		{"incoming one, caller moves on", entry(200, manifest("5,05637037d6")), true, false, true},
+		{"incoming one, caller replays", entry(200, manifest("5,05637037d6")), false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			copied := manifest("7,04637037d6")
+			copied.SourceFileId = "5,03637037d6"
+			dst, dstAddr := startRecordingFiler(t, entry(100, copied))
+			fs := &FilerSink{
+				filerSource:       startSourceFilerServer(t, &sourceFilerServer{entry: tc.after, volumeUrl: strings.TrimPrefix(volume.URL, "http://"), resolvable: []string{"5"}}),
+				dir:               "/dst",
+				grpcAddress:       dstAddr,
+				grpcDialOption:    grpc.WithTransportCredentials(insecure.NewCredentials()),
+				executor:          util.NewLimitedConcurrentExecutor(1),
+				disableErrorRetry: tc.disableErrorRetry,
+			}
+			fs.SetUploader(operation.NewUploaderWithHttpClient(http.DefaultClient))
+
+			_, err := fs.UpdateEntry("/dst/x.bin", entry(100, manifest("5,03637037d6")), "", tc.after, true, nil)
+			require.Equal(t, tc.copied, err == nil, "%v", err)
+			require.Equal(t, tc.gaveUp, errors.Is(err, ErrGaveUp), "%v", err)
+			require.Equal(t, tc.copied, dst.lastUpdate.Load() != nil)
 		})
 	}
 }
@@ -210,6 +280,33 @@ func TestManifestReadWaitsOutFailingSource(t *testing.T) {
 			}, gate)
 			require.NoError(t, err)
 			require.EqualValues(t, 2, reads.Load())
+		})
+	}
+}
+
+func TestTransportTimeoutsAreNotGivenUpOn(t *testing.T) {
+	prevGrace := sourceRecoveryGrace
+	sourceRecoveryGrace = 0
+	t.Cleanup(func() { sourceRecoveryGrace = prevGrace })
+
+	release := make(chan struct{})
+	silent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-release }))
+	defer silent.Close()
+	defer close(release)
+
+	fs := &FilerSink{filerSource: startSourceFiler(t, 5, ""), dir: "/dst", disableErrorRetry: true}
+	for name, transport := range map[string]*http.Transport{
+		"response headers": {ResponseHeaderTimeout: 50 * time.Millisecond},
+		"connect":          {DialContext: (&net.Dialer{Timeout: time.Nanosecond}).DialContext},
+	} {
+		t.Run(name, func(t *testing.T) {
+			defer transport.CloseIdleConnections()
+			_, err := (&http.Client{Transport: transport}).Get(silent.URL)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			err = fmt.Errorf("fail to read manifest 3,01: %w", err)
+
+			require.False(t, (&lastingErrorGate{sink: fs}).isLasting(err))
+			require.True(t, fs.manifestResolveRetryGate("/dst/f", nil, "3,01", fs.newMissingSourceChunkGate("3,01"))(err))
 		})
 	}
 }

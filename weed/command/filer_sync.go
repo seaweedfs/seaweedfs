@@ -65,6 +65,8 @@ type SyncOptions struct {
 	clientEpoch      atomic.Int64
 	debug            *bool
 	debugPort        *int
+
+	disableErrorRetry *bool
 }
 
 const (
@@ -125,6 +127,7 @@ func init() {
 	syncOptions.bDoDeleteFiles = cmdFilerSynchronize.Flag.Bool("b.doDeleteFiles", true, "delete and update files when synchronizing on filer B")
 	syncOptions.aSecurity = cmdFilerSynchronize.Flag.String("a.security", "", "security.toml file for filer A when clusters use different certificates")
 	syncOptions.bSecurity = cmdFilerSynchronize.Flag.String("b.security", "", "security.toml file for filer B when clusters use different certificates")
+	syncOptions.disableErrorRetry = cmdFilerSynchronize.Flag.Bool("disableErrorRetry", false, "log an entry that keeps failing and move on, instead of retrying it forever. filer.sync.verify lists what is missing")
 	syncOptions.debug = cmdFilerSynchronize.Flag.Bool("debug", false, "serves runtime profiling data via pprof on the port specified by -debug.port")
 	syncOptions.debugPort = cmdFilerSynchronize.Flag.Int("debug.port", 6060, "http port for debugging")
 	syncOptions.clientId = util.RandomInt32()
@@ -418,8 +421,12 @@ func doSubscribeFilerMetaChanges(clientId int32, clientEpoch int64, sourceGrpcDi
 	filerSink.SetFilerTokenSource(sinkTokenSource)
 	filerSink.SetSourceFiler(filerSource)
 	filerSink.SetTwoWay(!*syncOptions.isActivePassive)
+	filerSink.SetDisableErrorRetry(*syncOptions.disableErrorRetry)
 
 	persistEventFn := genProcessFunction(sourcePath, targetPath, sourceExcludePaths, nil, nil, nil, filerSink, doDeleteFiles, debug)
+	if *syncOptions.disableErrorRetry {
+		persistEventFn = skipGivenUp(persistEventFn)
+	}
 
 	processEventFn := func(resp *filer_pb.SubscribeMetadataResponse) error {
 		message := resp.EventNotification
@@ -761,6 +768,20 @@ func onlyTimesChanged(oldEntry, newEntry *filer_pb.Entry) bool {
 		filer_pb.BeforeEntrySerialization(entry.Chunks)
 	}
 	return proto.Equal(oldEntry, newEntry)
+}
+
+// skipGivenUp logs the entries that the sink gave up on and those the target
+// refuses for their name. Other errors go back to the processor, which replays
+// the event.
+func skipGivenUp(process func(*filer_pb.SubscribeMetadataResponse) error) func(*filer_pb.SubscribeMetadataResponse) error {
+	return func(resp *filer_pb.SubscribeMetadataResponse) error {
+		err := process(resp)
+		if errors.Is(err, filersink.ErrGaveUp) || filersink.IsNameTooLong(err) {
+			glog.Errorf("skip %s -> %s ts_ns=%d, it is not synced: %v", filer_pb.MetadataEventSourceFullPath(resp), filer_pb.MetadataEventTargetFullPath(resp), resp.TsNs, err)
+			return nil
+		}
+		return err
+	}
 }
 
 func genProcessFunction(sourcePath string, targetPath string, excludePaths []string, reExcludeFileName *regexp.Regexp, excludeFileNames []*wildcard.WildcardMatcher, excludePathPatterns []*wildcard.WildcardMatcher, dataSink sink.ReplicationSink, doDeleteFiles bool, debug bool) func(resp *filer_pb.SubscribeMetadataResponse) error {

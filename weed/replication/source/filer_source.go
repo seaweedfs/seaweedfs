@@ -181,7 +181,7 @@ func (fs *FilerSource) LookupFileId(ctx context.Context, part string) (fileUrls 
 		if IsVolumeNotFoundAnswer(err, vid) {
 			return nil, fmt.Errorf("LookupFileId volume id %s: %w: %v", vid, ErrVolumeNotFound, err)
 		}
-		return nil, fmt.Errorf("LookupFileId volume id %s: %v", vid, err)
+		return nil, fmt.Errorf("LookupFileId volume id %s: %w", vid, err)
 	}
 
 	locations := vid2Locations[vid]
