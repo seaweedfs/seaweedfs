@@ -490,6 +490,9 @@ func readUrlAsStream(ctx context.Context, fileUrl, jwt string, cipherKey []byte,
 		reader = gz
 	default:
 		reader = raw
+		if isFullChunk {
+			progress.sends(r.ContentLength)
+		}
 	}
 	var body io.Reader = reader
 	if size > 0 {

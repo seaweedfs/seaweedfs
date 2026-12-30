@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	util_http_client "github.com/seaweedfs/seaweedfs/weed/util/http/client"
 )
@@ -18,10 +19,8 @@ import (
 func forgetUnreachable(t *testing.T) {
 	t.Helper()
 	forget := func() {
-		unreachable.Range(func(host, _ any) bool {
-			unreachable.Delete(host)
-			return true
-		})
+		unreachable.Clear()
+		damaged.Clear()
 	}
 	forget()
 	t.Cleanup(func() {
@@ -51,6 +50,24 @@ func TestReachableFirstTriesUnansweringHostLast(t *testing.T) {
 	assertOrder(t, ReachableFirst(urls), urls[1], urls[2], urls[0])
 	recordReachable("a:8080")
 	assertOrder(t, ReachableFirst(urls), urls...)
+}
+
+func TestReachableFirstTriesADamagedChunkLast(t *testing.T) {
+	forgetUnreachable(t)
+	a, b, other := "http://a:8080/3,x", "http://b:8080/3,x", "http://a:8080/3,y"
+
+	recordDamaged(a, "")
+	assertOrder(t, ReachableFirst([]string{a, b}), b, a)
+	assertOrder(t, ReachableFirst([]string{other, b}), other, b)
+	recordDamaged(b, a) // it was not a that is damaged
+	assertOrder(t, ReachableFirst([]string{b, a}), a, b)
+
+	damaged.Store(b, time.Now().Add(-damagedRetryInterval))
+	assertOrder(t, ReachableFirst([]string{b, a}), b, a)
+	recordDamaged(other, "")
+	if _, found := damaged.Load(b); found {
+		t.Fatal("what is not used any more is kept")
+	}
 }
 
 func expireUnreachable(t *testing.T, host string) {

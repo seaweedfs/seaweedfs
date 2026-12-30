@@ -41,11 +41,18 @@ var errNoAnswer = errors.New("no response headers before another location delive
 // that leave a server known not to answer do not count, see leavesUnanswering.
 var chunkReadHedges = NewHedgeBudget()
 
+// pagedReadLimit is storage.PagedReadLimit: a volume server reads and checks a chunk of up
+// to that size before it sends any of it. A larger one it may send in pieces, and it holds
+// back only the last of them until it has checked them all.
+const pagedReadLimit = 1 << 20
+
 // chunkProgress is what a chunk read reports while it runs: when something
-// last arrived, and whether the response headers did. A nil one ignores it.
+// last arrived, whether the response headers did, and whether they announce more
+// than the server may have checked. A nil one ignores it.
 type chunkProgress struct {
 	lastArrival atomic.Int64 // unix nanoseconds
 	answered    atomic.Bool
+	unchecked   atomic.Bool
 }
 
 func (p *chunkProgress) arrived() {
@@ -58,6 +65,13 @@ func (p *chunkProgress) answer() {
 	if p != nil {
 		p.answered.Store(true)
 		p.arrived()
+	}
+}
+
+// sends is for an answer with a whole chunk of size bytes.
+func (p *chunkProgress) sends(size int64) {
+	if p != nil && size > pagedReadLimit {
+		p.unchecked.Store(true)
 	}
 }
 

@@ -60,6 +60,9 @@ func (s *chunkServer) wait(r *http.Request) {
 	s.abandoned.Add(1)
 }
 
+// hang is wait for a request that has no more to come.
+func (s *chunkServer) hang(_ http.ResponseWriter, r *http.Request) { s.wait(r) }
+
 func sendHeaders(w http.ResponseWriter, body []byte, gzipped bool) {
 	if gzipped {
 		w.Header().Set("Content-Encoding", "gzip")

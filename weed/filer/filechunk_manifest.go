@@ -477,12 +477,11 @@ func fetchWholeChunk(ctx context.Context, bytesBuffer *bytes.Buffer, lookupFileI
 // does not carry a token that expired meanwhile.
 func retriedStreamFetchChunkData(ctx context.Context, writer io.Writer, urlStrings []string, selectJwt func() string, cipherKey []byte, isGzipped bool, isFullChunk bool, offset int64, size int, refreshUrls util_http.RefreshUrlsFunc) (written int64, err error) {
 
-	var totalWritten int
+	var streamed util_http.Streamed
 	err = retryChunkPasses(ctx, urlStrings, refreshUrls, func(urls []string) (failed, retryable bool, err error) {
-		totalWritten, failed, retryable, err = util_http.StreamChunk(ctx, urls, selectJwt, cipherKey, isGzipped, isFullChunk, offset, size, totalWritten, writer.Write)
-		return failed, retryable, err
+		return util_http.StreamChunk(ctx, urls, selectJwt, cipherKey, isGzipped, isFullChunk, offset, size, &streamed, writer.Write)
 	})
-	return int64(totalWritten), err
+	return int64(streamed.N), err
 }
 
 // retryChunkPasses runs pass, which asks each location once, until it succeeds
