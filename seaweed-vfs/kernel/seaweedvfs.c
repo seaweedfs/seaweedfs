@@ -2800,7 +2800,11 @@ static long seaweedvfs_fallocate(struct file *file, int mode, loff_t offset,
 	inode_lock(inode);
 	mutex_lock(&order->lock);
 	err = swvfs_refresh_size(file->f_path.dentry);
-	if (!err && iattr.ia_size > i_size_read(inode))
+	/* A file without a name has no other size than the one here. */
+	if ((!err || err == -ENOENT || err == -ESTALE) &&
+	    iattr.ia_size <= i_size_read(inode))
+		err = 0;
+	else if (!err)
 		err = seaweedvfs_setattr(SWVFS_FILE_IDMAP(file),
 					 file->f_path.dentry, &iattr);
 	mutex_unlock(&order->lock);

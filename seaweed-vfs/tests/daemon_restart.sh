@@ -226,6 +226,13 @@ def allocate(): # inside what the other mount wrote
     os.posix_fallocate(fd, 0, 4096)
     if os.stat(f"{b}/s").st_size != 9999:
         print("allocate", os.stat(f"{b}/s").st_size)
+    for m in (a, b): # without a name, and with outdated attributes
+        put(f"{a}/s", b"z" * 9999)
+        fd = os.open(f"{a}/s", os.O_WRONLY)
+        os.link(f"{a}/s", f"{a}/t")
+        os.unlink(f"{m}/s")
+        os.unlink(f"{m}/t")
+        os.posix_fallocate(fd, 0, 4096)
 def append(): # beside writes and appends of the other mount
     put(f"{a}/w")
     fd = os.open(f"{b}/w", os.O_WRONLY)
