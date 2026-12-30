@@ -180,12 +180,48 @@ def links(): # the count, while others fetch it
         if os.stat(f"{a}/n").st_nlink != 1:
             print("links", i)
     stop()
+def last(): # a name that was the last one, until the other mount made a link
+    for d in ("d", "e"):
+        os.mkdir(f"{a}/{d}")
+    put(f"{a}/d/f")
+    def stat(name):
+        try:
+            os.stat(f"{a}/{name}")
+        except FileNotFoundError:
+            pass
+    stop = beside(lambda: stat("d/f"), lambda: stat("d/f"), lambda: stat("e/g"))
+    for i in range(100):
+        put(f"{a}/d/f")
+        os.stat(f"{a}/d/f")
+        os.link(f"{b}/d/f", f"{b}/e/g")
+        os.unlink(f"{a}/d/f")
+        try:
+            os.link(f"{a}/e/g", f"{a}/e/h")
+            if os.stat(f"{a}/e/g").st_nlink != 2:
+                print("last", i)
+            os.unlink(f"{a}/e/h")
+        except FileNotFoundError:
+            print("last: no link", i)
+        os.unlink(f"{a}/e/g")
+    stop()
+def allocate(): # inside what the other mount wrote
+    put(f"{a}/s")
+    fd = os.open(f"{a}/s", os.O_WRONLY)
+    os.fstat(fd)
+    put(f"{b}/s", b"z" * 9999)
+    os.posix_fallocate(fd, 0, 4096)
+    if os.stat(f"{b}/s").st_size != 9999:
+        print("allocate", os.stat(f"{b}/s").st_size)
 def append(): # beside writes and appends of the other mount
     put(f"{a}/w")
     fd = os.open(f"{b}/w", os.O_WRONLY)
     stop = beside(lambda: os.pwrite(fd, b"y", 0), lambda: os.pwrite(fd, b"y", 0))
     appended(f"{a}/w", b"a", 200)
     stop()
+    with open(f"{a}/w", "rb") as f:
+        lines = f.read()[1:].splitlines()
+    if lines != [b"a%04d" % i for i in range(200)]:
+        print("append", len(set(lines)), "of 200 lines beside writes")
     put(f"{a}/log", b"")
     both = [multiprocessing.Process(target=appended, args=(f"{m}/log", k, 200)) for m, k in ((a, b"a"), (b, b"b"))]
     for p in both:
@@ -430,8 +466,8 @@ open(sys.argv[1], "wb").write(data.replace(b"orig", b"copy"))' "$W/${t}meta"
     rm -r "$M/$d/moved"
     check "a removed directory is gone with its mount" \
         "$(ls "$M2/$d/moved" 2>&1 | grep -o 'No such file') $(grep -c "$M2/$d/moved" /proc/mounts)" "No such file 0"
-    for test in read unlock fstat links append; do
-        check "$test in two mounts" "$(python3 -I "$W/both.py" "$test" "$M/$d" "$M2/$d" 2>&1)" ""
+    for test in read unlock fstat links last allocate append; do
+        check "$test in two mounts" "$(python3 -I "$W/both.py" "$test" "$M/$d" "$M2/$d" 2>&1; echo $?)" 0
     done
     rm -r "$M2/$d"
     check "all gone" "$(ls "$M/$d" 2>&1 | grep -o 'No such file')" "No such file"
