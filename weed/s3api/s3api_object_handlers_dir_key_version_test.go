@@ -18,6 +18,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/chunk_cache"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/stretchr/testify/require"
@@ -458,6 +459,22 @@ func TestDirectoryKeyStoredAsAVersionWithoutAPointer(t *testing.T) {
 		requireDirKeyReads(t, s3a, "dir/", "", "", "")
 		require.Equal(t, map[string]int64{"a": 7}, listedSizes(t, s3a, ""))
 	})
+}
+
+// A bucket that never had versioning has no histories: a folder "dir/.versions" there
+// holds keys, and does not make "dir/" one.
+func TestDirectoryKeyIsNotListedForAFolderNamedLikeVersions(t *testing.T) {
+	s3a, f := newVersionedDirKeyServer(t)
+	s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b"})
+	f.mu.Lock()
+	for _, file := range []string{"dir/.versions/v_1", "dir/a"} {
+		dir, name := util.FullPath("/buckets/b/" + file).DirAndName()
+		f.ensureParents(dir)
+		f.entries[dir+"/"+name] = &filer_pb.Entry{Name: name, Content: []byte("1234567"), Attributes: &filer_pb.FuseAttributes{FileSize: 7}}
+	}
+	f.mu.Unlock()
+	require.Equal(t, map[string]int64{"dir/a": 7}, listedSizes(t, s3a, ""))
+	require.Equal(t, []string{"dir/a 7"}, listedPages(t, s3a, "prefix=dir/", 1))
 }
 
 // A lookup that fails does not tell that there is no older version to demote.

@@ -1225,7 +1225,8 @@ type listDirectoryRequest struct {
 	delimiter          string
 	bucket             string
 	inclusiveStartFrom bool
-	// self is the entry of dir while the key "<dir>/" is in the listing's range
+	// self is the entry of dir while the key "<dir>/" is in the listing's range, in a
+	// bucket that has versions
 	self *filer_pb.Entry
 }
 
@@ -1320,7 +1321,7 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 				eachEntryFn(dir, emitEntry)
 			}
 			subRequest := listDirectoryRequest{dir: dir + "/" + e.Name, marker: subMarker, delimiter: delimiter, bucket: bucket}
-			if blockKey > marker {
+			if blockKey > marker && cursor.hideDeletedPrefixes {
 				subRequest.self = e
 			}
 			subNextMarker, subErr := s3a.doListFilerEntries(ctx, client, subRequest, cursor, eachEntryFn)
