@@ -68,6 +68,13 @@ func (f *Filer) HoldLink(ctx context.Context, hardLinkId HardLinkId) (held conte
 	return f.Store.(*FilerStoreWrapper).holdLink(ctx, hardLinkId)
 }
 
+// HoldLinkOfName is HoldLink for the file that current, the row read at p, is a
+// name of. It returns the row as it is by then, nil if it is gone: what decides
+// whether to delete it is checked on that one.
+func (f *Filer) HoldLinkOfName(ctx context.Context, p util.FullPath, current *Entry) (held context.Context, row *Entry, release func(), err error) {
+	return f.Store.(*FilerStoreWrapper).holdLinkOfName(ctx, p, current)
+}
+
 func (fsw *FilerStoreWrapper) holdLink(ctx context.Context, hardLinkId HardLinkId) (context.Context, func(), error) {
 	if len(hardLinkId) == 0 || HoldsLink(ctx, hardLinkId) {
 		return ctx, func() {}, nil

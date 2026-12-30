@@ -2,11 +2,15 @@ package filer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -237,5 +241,57 @@ func TestNameMovedBeforeItsFileIsLocked(t *testing.T) {
 			require.True(t, moved)
 			checkNames(t, wrapper, 2, "/d/y", "/d/z")
 		})
+	}
+}
+
+// refreshedWhileLocked makes f wait for the lock of the linked file at /d/x and
+// has another filer write the name through meanwhile.
+func refreshedWhileLocked(t *testing.T, f *Filer, other *FilerStoreWrapper, fresh *Entry) (waited *bool) {
+	waited = new(bool)
+	f.SetLinkLock(func(context.Context, HardLinkId) (func(), func() bool, error) {
+		if !*waited {
+			*waited = true
+			require.NoError(t, other.UpdateEntry(context.Background(), fresh))
+		}
+		return func() {}, func() bool { return true }, nil
+	})
+	return waited
+}
+
+func TestLinkedNameRefreshedBeforeItsExpiryDelete(t *testing.T) {
+	old := time.Now().Add(-time.Hour)
+	for _, s3Expiring := range []bool{false, true} {
+		for _, tc := range []struct {
+			name  string
+			visit func(f *Filer) error
+		}{
+			{"listed", func(f *Filer) error { return f.deleteExpiredEntry(context.Background(), "/d/x") }},
+			{"looked up", func(f *Filer) error {
+				if _, err := f.FindEntry(context.Background(), "/d/x"); !errors.Is(err, filer_pb.ErrNotFound) {
+					return err
+				}
+				return nil
+			}},
+		} {
+			t.Run(fmt.Sprintf("%s s3=%v", tc.name, s3Expiring), func(t *testing.T) {
+				f, store := newTestFilerWithStubStore(t)
+				f.Store = countingWrapper(store)
+				other := countingWrapper(store)
+				id := linkedFile(t, store, "/d/x", "/d/y")
+				expired := linkName(id, "/d/x", 2)
+				expired.Crtime, expired.Mtime, expired.TtlSec = old, old, 120
+				if s3Expiring {
+					expired.Extended = map[string][]byte{s3_constants.SeaweedFSExpiresS3: []byte("true")}
+				}
+				require.NoError(t, other.UpdateEntry(context.Background(), expired))
+				fresh := linkName(id, "/d/x", 2)
+				fresh.Crtime, fresh.Mtime = old, time.Now()
+				waited := refreshedWhileLocked(t, f, other, fresh)
+
+				require.NoError(t, tc.visit(f))
+				require.True(t, *waited)
+				checkNames(t, other, 2, "/d/x", "/d/y")
+			})
+		}
 	}
 }

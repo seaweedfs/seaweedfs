@@ -34,11 +34,31 @@ func (f *Filer) deleteExpiredEntry(ctx context.Context, p util.FullPath) error {
 	}
 	// Its remote delete and event would outlive a refused commit, so it is
 	// removed outside a transaction.
-	if ctx.Value(storeTransactionKey{}) != nil || current.IsDirectory() || current.TtlSec <= 0 ||
-		current.IsS3Versioning() || !current.GetS3ExpireTime().Before(time.Now()) {
+	if ctx.Value(storeTransactionKey{}) != nil {
 		return nil
 	}
-	return f.doDeleteEntryMetaAndData(ctx, current, true, false, nil)
+	_, err = f.deleteIfS3Expired(ctx, current)
+	return err
+}
+
+// deleteIfS3Expired is deleteIfExpired for current, a row under S3 expiration.
+func (f *Filer) deleteIfS3Expired(ctx context.Context, current *Entry) (gone bool, err error) {
+	ctx, current, release, err := f.HoldLinkOfName(ctx, current.FullPath, current)
+	if err != nil {
+		return false, err
+	}
+	defer release()
+	if current == nil {
+		return true, nil
+	}
+	if !current.IsExpireS3Enabled() || current.IsDirectory() || current.TtlSec <= 0 ||
+		current.IsS3Versioning() || !current.GetS3ExpireTime().Before(time.Now()) {
+		return false, nil
+	}
+	if err := f.doDeleteEntryMetaAndData(ctx, current, true, false, nil); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // deleteIfExpired removes p's row if its TTL has passed, and reports whether
@@ -73,6 +93,14 @@ func (f *Filer) deleteRowIfExpired(ctx context.Context, p util.FullPath) (gone b
 			return true, nil
 		}
 		return false, err
+	}
+	ctx, current, release, err := f.HoldLinkOfName(ctx, p, current)
+	if err != nil {
+		return false, err
+	}
+	defer release()
+	if current == nil {
+		return true, nil
 	}
 	if current.IsDirectory() || current.TtlSec <= 0 || current.IsExpireS3Enabled() || !current.Crtime.Add(time.Duration(current.TtlSec)*time.Second).Before(time.Now()) {
 		return false, nil
