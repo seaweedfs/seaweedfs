@@ -160,6 +160,7 @@ func (p *PeerCommandExecutor) afterFence(r adapter.FenceResult) adapter.FenceRes
 // found the peer's history to be another one.
 func (p *PeerCommandExecutor) Probe(replicaID, dataAddr, ctrlAddr string, sessionID, epoch, endpointVersion uint64) adapter.ProbeResult {
 	r := p.inner.Probe(replicaID, dataAddr, ctrlAddr, sessionID, epoch, endpointVersion)
+	r.ObservedAt = p.SessionIDs().Next()
 	r.Diverged = p.peer.State() == replication.ReplicaNeedsRebuild
 	return r
 }

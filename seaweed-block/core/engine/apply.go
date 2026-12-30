@@ -300,7 +300,7 @@ func applyRecoveryFacts(st *ReplicaState, e RecoveryFactsObserved, r *ApplyResul
 	// An identity-changing assignment resets the recovery facts.
 	st.Recovery.R = max(st.Recovery.R, e.R)
 	st.Recovery.FactsMissing = !e.ProgressFact().PrimaryBoundsKnown
-	st.Recovery.Diverged = e.Diverged
+	st.Recovery.Diverged = e.Diverged && e.ObservedAt >= st.Recovery.RebuiltAt
 	st.Recovery.S = e.S
 	st.Recovery.H = e.H
 
@@ -708,6 +708,7 @@ func applySessionCompleted(st *ReplicaState, e SessionClosedCompleted, r *ApplyR
 	if st.Session.Kind == SessionRebuild {
 		st.Recovery.RebuildPinned = false
 		st.Recovery.Diverged = false
+		st.Recovery.RebuiltAt = e.ClosedAt
 	}
 	if st.Session.Kind == SessionCatchUp || st.Session.Kind == SessionRebuild {
 		st.Recovery.RecoveryWindowClosed = true

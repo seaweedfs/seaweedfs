@@ -144,7 +144,12 @@ func (a *VolumeReplicaAdapter) OnProbeResult(result ProbeResult) ApplyLog {
 // only two paths that can produce terminal semantic truth.
 func (a *VolumeReplicaAdapter) OnSessionClose(result SessionCloseResult) ApplyLog {
 	a.clearStartWatchdog(result.SessionID, WatchdogClearClose)
-	return a.applyBatchAndExecute([]engine.Event{NormalizeSessionClose(result)}, "SessionClose")
+	event := NormalizeSessionClose(result)
+	if done, ok := event.(engine.SessionClosedCompleted); ok {
+		done.ClosedAt = a.sessionIDs.Next()
+		event = done
+	}
+	return a.applyBatchAndExecute([]engine.Event{event}, "SessionClose")
 }
 
 // OnSessionStart processes a runtime signal that a prepared session has

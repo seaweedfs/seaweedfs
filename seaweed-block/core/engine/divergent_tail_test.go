@@ -119,3 +119,28 @@ func TestAReplicaReportedDivergedInACatchUpIsRebuiltAfterIt(t *testing.T) {
 	r = Apply(st, SessionClosedFailed{ReplicaID: "r1", SessionID: 1, FailureKind: RecoveryFailureDiverged, Reason: "another history"})
 	assertHasCommand(t, r, "StartRebuild")
 }
+
+// Two probes can read the same divergence. The one that arrives after the
+// rebuild speaks of the history that the rebuild replaced. A report read after
+// the rebuild is a new one.
+func TestADivergedReportFromBeforeTheRebuildStartsNoSecondOne(t *testing.T) {
+	st := &ReplicaState{}
+	Apply(st, AssignmentObserved{VolumeID: "vol1", ReplicaID: "r1", Epoch: 2, EndpointVersion: 1, DataAddr: "a", CtrlAddr: "b", PrimaryStartLSN: 95})
+	Apply(st, ProbeSucceeded{ReplicaID: "r1", EndpointVersion: 1, TransportEpoch: 2})
+	report := RecoveryFactsObserved{ReplicaID: "r1", EndpointVersion: 1, TransportEpoch: 2, R: 95, S: 10, H: 95, Diverged: true, ObservedAt: 1}
+	assertHasCommand(t, Apply(st, report), "StartRebuild")
+	Apply(st, SessionPrepared{ReplicaID: "r1", SessionID: 3, Kind: SessionRebuild, FrontierHint: 95})
+	Apply(st, SessionStarted{ReplicaID: "r1", SessionID: 3})
+	Apply(st, SessionClosedCompleted{ReplicaID: "r1", SessionID: 3, AchievedLSN: 95, ClosedAt: 5})
+
+	for _, at := range []uint64{2, 4} { // read before the rebuild was prepared, and after
+		report.ObservedAt = at
+		assertNoCommand(t, Apply(st, report), "StartRebuild")
+	}
+	if st.Recovery.RebuildPinned {
+		t.Fatal("a rebuild is pinned after the late reports")
+	}
+
+	report.ObservedAt = 6
+	assertHasCommand(t, Apply(st, report), "StartRebuild")
+}

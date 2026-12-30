@@ -89,7 +89,10 @@ type RecoveryTruth struct {
 	// Diverged is the last probe's word that the replica holds entries that
 	// the primary never had: a rebuild, whatever R, S and H say. A completed
 	// rebuild clears it.
-	Diverged       bool
+	Diverged bool
+	// RebuiltAt is when the last rebuild completed, in the replica's session
+	// order. A Diverged read before it says nothing about the rebuilt replica.
+	RebuiltAt      uint64
 	R              uint64 // replica durable/achieved boundary
 	S              uint64 // primary recoverable start boundary (WAL tail)
 	H              uint64 // primary target boundary (head)
