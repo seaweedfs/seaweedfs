@@ -29,6 +29,7 @@ type pagingFiler struct {
 	pageRead  func(dir util.FullPath) // runs after each page that has entries, if set
 	lookups   atomic.Int32
 	lookupErr error // answers them, if set
+	answered  int32 // how many get an answer before that
 }
 
 type sentPage struct {
@@ -61,8 +62,7 @@ func (s *pagingFiler) ListEntries(r *filer_pb.ListEntriesRequest, stream filer_p
 }
 
 func (s *pagingFiler) LookupDirectoryEntry(ctx context.Context, r *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
-	s.lookups.Add(1)
-	if s.lookupErr != nil {
+	if n := s.lookups.Add(1); s.lookupErr != nil && n > s.answered {
 		return nil, s.lookupErr
 	}
 	return s.renameRaceFiler.LookupDirectoryEntry(ctx, r)
@@ -335,7 +335,12 @@ func TestListingOfADirectoryThatIsGone(t *testing.T) {
 			m.srv.swapEntries(storedDirs("/run"))
 			m.soon(renamed, m.event(newDirName, "", entry))
 		}, want: fuse.ENOENT},
-		"no event":    {begin: func(m *movedDirTest, _ func()) { m.rename(oldDirName, newDirName) }, want: fuse.Status(syscall.ESTALE), atLeast: lostNameWait},
+		"no event": {begin: func(m *movedDirTest, _ func()) { m.rename(oldDirName, newDirName) }, want: fuse.Status(syscall.ESTALE), atLeast: lostNameWait},
+		"no event, and then no answer": {begin: func(m *movedDirTest, _ func()) {
+			m.rename(oldDirName, newDirName)
+			m.srv.lookupErr = status.Error(codes.Internal, "the store does not answer")
+			m.srv.answered = m.srv.lookups.Load() + 2 // the build and the listing find that it left
+		}, want: fuse.Status(syscall.ESTALE), atLeast: lostNameWait},
 		"interrupted": {begin: func(m *movedDirTest, interrupt func()) { m.rename(oldDirName, newDirName); m.soon(interrupt) }, want: fuse.EINTR},
 	} {
 		t.Run(name, func(t *testing.T) {

@@ -589,14 +589,23 @@ func (wfs *WFS) leftPath(ctx context.Context, path util.FullPath) bool {
 // dirLeft reports whether the filer no longer has the directory inode at path. An
 // answer that does not tell is a no.
 func (wfs *WFS) dirLeft(ctx context.Context, inode uint64, path util.FullPath) bool {
+	there, err := wfs.dirAt(ctx, inode, path)
+	return err == nil && !there
+}
+
+// dirAt reports whether the filer has the directory inode at path.
+func (wfs *WFS) dirAt(ctx context.Context, inode uint64, path util.FullPath) (there bool, err error) {
 	if string(path) == wfs.option.FilerMountRootPath {
-		return false
+		return true, nil
 	}
 	entry, _, _, err := filer_pb.GetEntry(ctx, wfs, path)
-	if err != nil {
-		return errors.Is(err, filer_pb.ErrNotFound)
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return false, nil
 	}
-	return wfs.inodeToPath.IsOtherDirectory(inode, entry.GetAttributes().GetInode())
+	if err != nil {
+		return false, err
+	}
+	return !wfs.inodeToPath.IsOtherDirectory(inode, entry.GetAttributes().GetInode()), nil
 }
 
 // awaitDirPath returns where the filer has the directory inode, which it no longer
@@ -612,7 +621,8 @@ func (wfs *WFS) awaitDirPath(ctx context.Context, inode uint64) (path util.FullP
 		if to, found := wfs.metaCache.RenamedDir(wfs.inodeToPath.DirectoryNumber(inode)); found {
 			path = to
 		}
-		if !wfs.dirLeft(ctx, inode, path) {
+		// It has left once: without an answer, it is not taken to be there.
+		if there, _ := wfs.dirAt(ctx, inode, path); there {
 			return path, fuse.OK
 		}
 		if wfs.removedDirAt(inode, path) != nil {
