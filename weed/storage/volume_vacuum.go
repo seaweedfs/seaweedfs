@@ -892,15 +892,15 @@ func (scanner *VolumeFileScanner4Vacuum) VisitNeedle(n *needle.Needle, offset in
 		}
 		scanner.resumed[offset] = true
 	}
-	nv, ok := scanner.v.nm.Get(n.Id)
+	nv, ok, err := scanner.v.lookup(n.Id)
 	glog.V(4).Infoln("needle expected offset ", offset, "ok", ok, "nv", nv)
-	if !ok || nv.Offset.ToActualOffset() != offset {
-		return nil
+	if err != nil || !ok || nv.Offset.ToActualOffset() != offset {
+		return err
 	}
 	if scanner.reached(n.Id, offset) {
 		return io.EOF
 	}
-	err := scanner.checkRecordEnd(offset, n.Size)
+	err = scanner.checkRecordEnd(offset, n.Size)
 	if err == nil {
 		err = n.ReadData(scanner.v.DataBackend, offset, n.Size, scanner.v.Version())
 	}
@@ -1011,10 +1011,11 @@ func (v *Volume) liveRecordsNotReached(scanner *VolumeFileScanner4Vacuum) ([]nee
 	defer indexFile.Close()
 	var records []needle_map.NeedleValue
 	err = idx2.WalkIndexFile(indexFile, 0, func(key NeedleId, offset Offset, size Size) error {
-		if nv, ok := v.nm.Get(key); ok && nv.Offset == offset && isLiveIndexEntry(nv.Offset, nv.Size) && !scanner.reached(key, offset.ToActualOffset()) {
+		nv, ok, err := v.lookup(key)
+		if err == nil && ok && nv.Offset == offset && isLiveIndexEntry(nv.Offset, nv.Size) && !scanner.reached(key, offset.ToActualOffset()) {
 			records = append(records, *nv)
 		}
-		return nil
+		return err
 	})
 	slices.SortFunc(records, func(a, b needle_map.NeedleValue) int {
 		return cmp.Compare(a.Offset.ToActualOffset(), b.Offset.ToActualOffset())
