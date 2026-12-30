@@ -210,3 +210,31 @@ func TestFileThatDidNotOpenIsDroppedByTheNextStart(t *testing.T) {
 		t.Errorf("found chunks %s of the earlier boot once the file opened", got)
 	}
 }
+
+// A start that cannot read the id of the boot keeps the chunks, so it does not
+// note the boot either.
+func TestBootThatCouldNotBeReadIsNotNoted(t *testing.T) {
+	setBoot(t, "first")
+	dir := t.TempDir()
+	open := func() *TieredChunkCache { return NewTieredChunkCache(0, dir, 256, 1<<20, nil) }
+	c := open()
+	setChunks(c, 1, 5)
+	c.Shutdown()
+
+	setBoot(t, "second")
+	failed := false
+	currentBootId = func() string {
+		if !failed {
+			failed = true
+			return ""
+		}
+		return "second"
+	}
+	open().Shutdown()
+
+	c = open()
+	defer c.Shutdown()
+	if got := chunksIn(t, c); got != "[]" {
+		t.Errorf("found chunks %s of the earlier boot", got)
+	}
+}

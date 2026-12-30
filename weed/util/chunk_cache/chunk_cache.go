@@ -69,7 +69,8 @@ func NewTieredChunkCache(memoryBytes int64, dir string, diskSizeInUnit int64, un
 
 	unlock := lockDir(dir)
 	defer unlock()
-	earlierBoot := hasEarlierBoot(dir)
+	boot := currentBootId()
+	earlierBoot := hasEarlierBoot(dir, boot)
 	c := &TieredChunkCache{
 		memCache:  NewChunkCacheInMemory(memoryBytes),
 		diskSpace: newDiskSpaceGuard(dir, minFreeSpace),
@@ -87,7 +88,7 @@ func NewTieredChunkCache(memoryBytes int64, dir string, diskSizeInUnit int64, un
 	// The files are emptied after they opened, which locks them: those that
 	// another process has open are not touched.
 	if (!earlierBoot || c.emptyDiskFiles(dir)) && c.holdsDiskFiles() {
-		noteBoot(dir)
+		noteBoot(dir, boot)
 	}
 	if c.diskSpace != nil && c.holdsDiskFiles() {
 		c.stopGivingBack = make(chan struct{})

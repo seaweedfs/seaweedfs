@@ -25,8 +25,7 @@ var currentBootId = func() string {
 // can have a chunk in the index and only a part of its data: the rest reads as
 // something else, what the disk had there earlier or a chunk written there
 // since. After an exit of the process alone all of it is there.
-func hasEarlierBoot(dir string) bool {
-	boot := currentBootId()
+func hasEarlierBoot(dir, boot string) bool {
 	if boot == "" {
 		return false
 	}
@@ -37,9 +36,8 @@ func hasEarlierBoot(dir string) bool {
 	return err != nil || slices.ContainsFunc(entries, func(entry os.DirEntry) bool { return isDiskLayerFile(entry.Name()) })
 }
 
-// noteBoot lets a cache that opens in dir during this boot keep the files.
-func noteBoot(dir string) {
-	boot := currentBootId()
+// noteBoot lets a cache that opens in dir during boot keep the files.
+func noteBoot(dir, boot string) {
 	if boot == "" {
 		return
 	}
