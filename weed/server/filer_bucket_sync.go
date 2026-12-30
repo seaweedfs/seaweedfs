@@ -89,17 +89,31 @@ func (fs *FilerServer) awaitCopied(ctx context.Context, path util.FullPath) erro
 	defer c.stopWaiting(bucket, wait)
 
 	var ticker *time.Ticker
+	var term uint64
+	var leasedAt time.Time
 	for {
 		changed := fs.bucketShards.changedChan()
 		shard, leased, _ := fs.bucketShards.get(bucket)
 		if shard == nil {
 			return nil // the bucket is gone, or never had an owner
 		}
-		if c.isCopied(bucket, shard, wait.position, count) {
+		isOwner := fs.option.Host.Equals(pb.ServerAddress(shard.Owner))
+		if ticker == nil {
+			term = shard.Term
+		}
+		// a bucket that came back may lack what was written before it went
+		cameBack := isOwner && shard.Term != term
+		if !cameBack && c.isCopied(bucket, shard, wait.position, count) {
 			return nil
 		}
-		if !leased || !fs.option.Host.Equals(pb.ServerAddress(shard.Owner)) {
+		if !isOwner || cameBack {
 			return fmt.Errorf("bucket %s got another owner, which may not have the change", bucket)
+		}
+		// it may have run out only because no master led
+		if leased || leasedAt.IsZero() {
+			leasedAt = time.Now()
+		} else if time.Since(leasedAt) > notWriteOwnerRetryLimit {
+			return fmt.Errorf("the lease of bucket %s ran out, and another owner may not have the change", bucket)
 		}
 		if ticker == nil {
 			ticker = time.NewTicker(bucketCopiesInterval)
