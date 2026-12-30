@@ -2417,7 +2417,7 @@ static int seaweedvfs_mknod(SWVFS_IDMAP idmap, struct inode *dir,
 
 /* The name `dentry` of a file is new or about to go. If the file stays in use, get
  * its current link count and id, by which a lookup of another name finds this inode:
- * another client may have linked it. */
+ * another client may have linked it. With another id, the name has a copy now. */
 static void swvfs_refresh_links(struct dentry *dentry)
 {
 	struct inode *inode = d_inode(dentry);
@@ -2437,8 +2437,11 @@ static void swvfs_refresh_links(struct dentry *dentry)
 	a = &r->reply.attr;
 	if (swvfs_send(r) == 0 && a->ino == inode->i_ino && a->nlink) {
 		spin_lock(&inode->i_lock);
-		set_nlink(inode, a->nlink);
-		SWVFS_I(inode)->link_id = swvfs_link_id(a);
+		if (!SWVFS_I(inode)->link_id ||
+		    SWVFS_I(inode)->link_id == swvfs_link_id(a)) {
+			set_nlink(inode, a->nlink);
+			SWVFS_I(inode)->link_id = swvfs_link_id(a);
+		}
 		spin_unlock(&inode->i_lock);
 	}
 	swvfs_free_req(r);
