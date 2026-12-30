@@ -81,10 +81,11 @@ wait_for filer listens "$((FILER_PORT + 10000))"
 if [ "$MODE" = secure ]; then
     (cd / && HOME=/nonexistent exec "$SW_FUSE_BIN" "$WORK/a" --filer "127.0.0.1:$((FILER_PORT + 10000))") \
         >"$WORK/refused.log" 2>&1 &
-    while kill -0 $! 2>/dev/null; do
-        mountpoint -q "$WORK/a" && { pids+=($!); echo "a mount without security.toml was let in" >&2; exit 1; }
-        sleep 0.1
-    done
+    pids+=($!)
+    ended() { ! kill -0 "${pids[-1]}" || mountpoint -q "$WORK/a"; }
+    wait_for "refusal of a mount without security.toml" ended
+    mountpoint -q "$WORK/a" && { echo "a mount without security.toml was let in" >&2; exit 1; }
+    unset 'pids[-1]'
 fi
 for mnt in a b; do
     "$SW_FUSE_BIN" "$WORK/$mnt" --filer "127.0.0.1:$((FILER_PORT + 10000))" \
