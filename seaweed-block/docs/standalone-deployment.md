@@ -228,9 +228,10 @@ Do these steps before you start blockvolume:
        NVMe/TCP with native multipath, a flush in flight when the target
        stops can report success without being durable: there, count the writes
        since the last flush that ended before the interruption as possibly
-       lost too. With default flags the
-       new primary is assigned about 30 to 35 s after the old host is lost: its
-       heartbeat counts as stale after `--freshness-window` (30 s), then the
+       lost too, and check or restore them before the workload resumes. With
+       default flags the new primary is assigned about 30 to 35 s after the
+       old host is lost: its heartbeat counts as stale after
+       `--freshness-window` (30 s), then the
        probe round and the fencing round wait at most 2 s each, on the
        lifecycle loop's next tick. The guest's I/O waits for that time plus
        its own reconnect to the new primary.
