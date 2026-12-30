@@ -362,9 +362,10 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 	// Downloader slots: each slot holds one in-flight or not-yet-consumed
 	// chunk buffer (~4 MiB by default), so this caps both peak memory for
 	// in-flight chunks (s3ReaderCacheDownloaderLimit × chunkSize) and the
-	// global fetch concurrency across all S3 GET requests. WebDAV uses 32
-	// because it typically has a handful of clients; S3 serves many
-	// concurrent readers, so we pick a more generous default here.
+	// whole-chunk fetch concurrency across all S3 GET requests. A GET that
+	// finds every slot in use fetches only the slice it is about to send.
+	// WebDAV uses 32 because it typically has a handful of clients; S3 serves
+	// many concurrent readers, so we pick a more generous default here.
 	const s3ReaderCacheDownloaderLimit = 256
 
 	// A negative or overflowing CacheSizeMB is a misconfiguration; fail fast
