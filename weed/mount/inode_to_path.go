@@ -718,13 +718,20 @@ func (i *InodeToPath) InodesOf(path util.FullPath) []uint64 {
 	return inodes
 }
 
-// HeldBySeveral reports whether the kernel holds the directory of inode by more
-// than this one.
-func (i *InodeToPath) HeldBySeveral(inode uint64) bool {
+// SameDirectory returns the inodes the kernel holds the directory of inode by,
+// also when it has no path any more.
+func (i *InodeToPath) SameDirectory(inode uint64) []uint64 {
 	i.RLock()
 	defer i.RUnlock()
 	d := i.dirStates[inode]
-	return d != nil && (d.sameAs != 0 || len(d.heldAs) > 0)
+	if d != nil && d.sameAs != 0 {
+		inode, d = d.sameAs, i.dirStates[d.sameAs]
+	}
+	inodes := []uint64{inode}
+	if d != nil {
+		inodes = append(inodes, d.heldAs...)
+	}
+	return inodes
 }
 
 func (i *InodeToPath) InvalidateAllChildrenCache() {

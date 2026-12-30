@@ -836,16 +836,12 @@ func changedBefore(entry *filer_pb.Entry, t time.Time) bool {
 // mount shows over its entry: kept in memory with -writebackCache or when its
 // save failed, otherwise until its save ends.
 func (wfs *WFS) dirMtimeOverlay(inode uint64) (t time.Time, ok bool) {
-	if wfs.inodeToPath.HeldBySeveral(inode) {
-		path, _ := wfs.inodeToPath.GetPath(inode)
-		for _, same := range wfs.inodeToPath.InodesOf(path) {
-			if kept, found := wfs.inodeMtimeOverlay(same); found && (!ok || kept.After(t)) {
-				t, ok = kept, true
-			}
+	for _, same := range wfs.inodeToPath.SameDirectory(inode) {
+		if kept, found := wfs.inodeMtimeOverlay(same); found && (!ok || kept.After(t)) {
+			t, ok = kept, true
 		}
-		return t, ok
 	}
-	return wfs.inodeMtimeOverlay(inode)
+	return t, ok
 }
 
 // inodeMtimeOverlay is dirMtimeOverlay for the changes noted for this inode, of

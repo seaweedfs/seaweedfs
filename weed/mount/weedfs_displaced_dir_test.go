@@ -383,6 +383,9 @@ func TestRemovedDirectoryHasNothingInIt(t *testing.T) {
 	before := wfs.inodeToPath.Lookup(oldDirName, 1, true, false, dirNumber, true)
 	found := wfs.inodeToPath.Lookup(newDirName, 1, true, false, dirNumber, true)
 	peerRenamesDir(wfs, oldDirName, newDirName)
+	wfs.option.WritebackCache = true
+	wfs.touchDirMtimeCtimeBest(newDirName)
+	changed, _ := wfs.dirMtimeOverlay(found)
 	entry := flushConditionEntry(1)
 	wfs.inodeToPath.RemovePath(newDirName, func(inode uint64) { wfs.rememberRemovedDir(inode, entry) })
 
@@ -395,6 +398,9 @@ func TestRemovedDirectoryHasNothingInIt(t *testing.T) {
 		}
 		if code := wfs.GetAttr(nil, &fuse.GetAttrIn{InHeader: fuse.InHeader{NodeId: inode}}, &fuse.AttrOut{}); code != fuse.OK {
 			t.Errorf("stat of a removed directory a program is in = %v", code)
+		}
+		if kept, ok := wfs.dirMtimeOverlay(inode); !ok || !kept.Equal(changed) {
+			t.Errorf("the time of the last change in the directory is %v, want %v", kept, changed)
 		}
 	}
 }

@@ -148,7 +148,7 @@ func (wfs *WFS) OpenDir(cancel <-chan struct{}, input *fuse.OpenIn, out *fuse.Op
 	// subscription, which notifies the kernel per changed directory. A kernel
 	// too old for the flag ignores it. A local change drops it for the inode it
 	// is made through only: a directory held by several is listed here every time.
-	if !wfs.inodeToPath.HeldBySeveral(input.NodeId) {
+	if len(wfs.inodeToPath.SameDirectory(input.NodeId)) == 1 {
 		out.OpenFlags |= fuse.FOPEN_CACHE_DIR | fuse.FOPEN_KEEP_CACHE
 	}
 	return fuse.OK
