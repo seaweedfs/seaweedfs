@@ -182,6 +182,36 @@ then
   exit 1
 fi
 
+echo "==> An append goes after what another client appended"
+if ! python3 - "${MOUNT_DIR}" "http://127.0.0.1:${FILER_PORT}" <<'PY'
+import os, sys, urllib.request
+mnt, filer = sys.argv[1:]
+def put(name, data):
+    urllib.request.urlopen(urllib.request.Request(f"{filer}/{name}", data, method="PUT")).read()
+def cat(name):
+    with open(f"{mnt}/{name}", "rb") as f:
+        return f.read()
+for name, data in ("log", b"one"), ("marker", b"old"):
+    with open(f"{mnt}/{name}", "wb") as f:
+        f.write(data)
+    assert cat(name) == data
+fd = os.open(f"{mnt}/log", os.O_WRONLY | os.O_APPEND)
+put("log?op=append", b"two")
+# The mount hears of changes in their order. Asking for the size of the log
+# would refresh it.
+put("marker", b"new")
+while cat("marker") != b"new":
+    pass
+os.write(fd, b"three")
+os.close(fd)
+got = cat("log")
+sys.exit(0 if got == b"onetwothree" else f"the log has {got}")
+PY
+then
+  echo "FAIL: an append went over that of another client"
+  exit 1
+fi
+
 # ---- 3. NFS server + export ------------------------------------------------
 modprobe nfsd 2>/dev/null || true
 mountpoint -q /proc/fs/nfsd 2>/dev/null || mount -t nfsd nfsd /proc/fs/nfsd 2>/dev/null || true
