@@ -3599,7 +3599,11 @@ mod sched_tests {
     #[test]
     fn links_know_the_names_of_a_file() {
         let links = Links::default();
-        let file = |bucket, ino| FileKey { bucket, ino };
+        let file = |bucket, ino| FileKey {
+            bucket,
+            ino,
+            copy: 0,
+        };
         links.note(file(1, 7), "/d/a", "/d/b");
         links.note(file(1, 7), "/d/b", "/d/c");
         assert_eq!(links.of(file(1, 7)), ["/d/a", "/d/b", "/d/c"]);
