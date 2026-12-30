@@ -524,6 +524,8 @@ data = open(sys.argv[1], "rb").read()
 open(sys.argv[1], "wb").write(data.replace(b"dir-a", b"dir-b"))' "$W/${t}meta"
     weed_shell "fs.meta.load $W/${t}meta"
     a="buckets/${t}orig/dir-a" c="$M2/buckets/${t}orig/dir-b"
+    # The copy has the chunks of the original, which go when that is written.
+    for f in f g h p q r; do printf 'old' >"$c/$f"; done
     for f in f g; do
         does ok open "$a/$f"
         does ok open "$c/$f"
@@ -583,6 +585,7 @@ open(sys.argv[1], "wb").write(data.replace(b"dir-a", b"dir-b"))' "$W/${t}meta"
     does ok open "$a/r"
     does ok write "$a/r" 5
     does ok fsync "$a/r"
+    does ok has "$a/r" 5
     ln "$M/$a/r" "$M/$a/rr" || die "ln rr"
     ln "$c/r" "$M2/$a/link" || die "ln the copy to link"
     # Not with mv, for which the two are one file.
