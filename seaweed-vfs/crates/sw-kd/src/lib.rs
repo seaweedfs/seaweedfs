@@ -291,18 +291,23 @@ impl WriteBuf {
     }
 
     /// The size sent with the `cuts` if `entry` shows that they need not be made
-    /// again: nothing is left to cut, and there was before, or the file is shorter.
+    /// again: nothing is left to cut, and there was before, or another client set
+    /// the size since. It did if the file is shorter, or longer without a chunk up
+    /// to its end, which an append leaves.
     fn cuts_stored(&self, entry: &Entry) -> Option<u64> {
         let ((read, size), cuts) = (self.sent_cuts.as_ref()?, self.cuts.as_ref()?);
+        let end_of = |c: &FileChunk| c.offset.max(0) as u64 + c.size;
         let uncut = |e: &Entry| {
             let beyond = |c: &FileChunk| {
                 let cut = file_id_string(c).and_then(|id| cuts.get(&id));
-                cut.is_some_and(|&end| c.offset.max(0) as u64 + c.size > end)
+                cut.is_some_and(|&end| end_of(c) > end)
             };
             !e.content.is_empty() || e.chunks.iter().any(beyond)
         };
         let size_of = |e: &Entry| e.attributes.as_ref().map_or(0, |a| a.file_size);
-        let stored = !uncut(entry) && (uncut(read) || size_of(entry) < size_of(read));
+        let (now, before) = (size_of(entry), size_of(read));
+        let set = now < before || now > before && entry.chunks.iter().all(|c| end_of(c) < now);
+        let stored = !uncut(entry) && (uncut(read) || set);
         stored.then_some(*size)
     }
 
@@ -3935,7 +3940,7 @@ mod setattr_tests {
     /// The first save is stored without an answer, and nothing was uploaded for it.
     #[tokio::test]
     async fn a_truncate_sent_again_does_not_undo_a_later_one() {
-        for (end, left) in [(8, 3), (10, 3), (40, 3), (8, 0)] {
+        for (end, left) in [(8, 3), (10, 3), (40, 3), (40, 30), (8, 0)] {
             let cut = |b: &mut WriteBuf, entry: &Entry| b.truncate(end, entry);
             let (filer, mut st, file) = unsaved(cut, |_, _| ()).await;
             filer.lose_answers(1);
