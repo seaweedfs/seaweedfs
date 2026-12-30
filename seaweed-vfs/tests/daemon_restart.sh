@@ -72,9 +72,9 @@ refuses() { # name
     ! request PUT "$1"
 }
 
-saved() { # name: what the filer has
+saved() { # name: what the filer has, with 0 for a zero byte
     python3 -I -c 'import sys, urllib.request as u
-print(u.urlopen(sys.argv[1]).read().decode())' "http://127.0.0.1:$FILER_PORT/$1" || die "GET $1"
+print(u.urlopen(sys.argv[1]).read().decode().replace("\0", "0"))' "http://127.0.0.1:$FILER_PORT/$1" || die "GET $1"
 }
 
 weed_shell() { # command
@@ -335,7 +335,7 @@ open(sys.argv[1], "wb").write(data.replace(b"dir-a", b"dir-b"))' "$W/${t}meta"
     done
     check "each has what was written to it" "$(saved "$a/f") $(saved "$a/g")" "fffff ggggg"
     check "and so has the copy" \
-        "$(saved "buckets/${t}orig/dir-b/f") $(saved "buckets/${t}orig/dir-b/g" | tr '\0' 0)" "ffd gg"
+        "$(saved "buckets/${t}orig/dir-b/f") $(saved "buckets/${t}orig/dir-b/g")" "ffd gg"
     # What is written to a file goes along when the other mount renames it.
     does ok open "$a/h"
     does ok write "$a/h" 5
