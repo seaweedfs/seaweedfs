@@ -1,0 +1,81 @@
+package weed_server
+
+import (
+	"context"
+	"fmt"
+	"testing"
+
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+)
+
+// No rollback takes back what a rename writes outside the store's transaction.
+// Once it has written something, it goes on to its end when its client goes
+// away, and the other clients hear of everything it moved.
+func TestStreamRenameEndsWithoutItsClient(t *testing.T) {
+	const files = 4
+	for _, pathSpecific := range []bool{false, true} {
+		for after := 0; after <= 2*(files+1); after++ {
+			t.Run(fmt.Sprintf("path-specific store %v/client gone after %d writes", pathSpecific, after), func(t *testing.T) {
+				withTransactions := newTxnRenameStore()
+				withTransactions.entries["/ckpt/archive"] = newDirectoryEntry("/ckpt/archive", 101)
+				var f *filer.Filer
+				var store *renameTestStore // that has the directory below root
+				var root string
+				if pathSpecific {
+					store = newRenameTestStore()
+					f = newRenameTestFiler(t, withTransactions)
+					f.Store.(*filer.FilerStoreWrapper).AddPathSpecificStore("/ckpt/archive/", "archive", store)
+				} else {
+					store, root = withTransactions.renameTestStore, "/ckpt/archive"
+					f = newRenameTestFiler(t, store)
+				}
+				store.entries[root+"/tmp"] = newDirectoryEntry(root+"/tmp", 102)
+				for i := range files {
+					p := fmt.Sprintf("%s/tmp/w%d", root, i)
+					store.entries[p] = fileEntryWithChunk(p, uint64(103+i), fmt.Sprintf("%d,0a01", i+1))
+				}
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				if after == 0 {
+					cancel()
+				}
+				writes := 0
+				store.afterOp = func(string, util.FullPath) {
+					if writes++; writes == after {
+						cancel()
+					}
+				}
+				queue := &captureQueue{}
+				swapNotificationQueue(t, queue)
+				server := &FilerServer{filer: f, entryLockTable: util.NewLockTable[util.FullPath]()}
+
+				err := server.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
+					OldDirectory: "/ckpt/archive", OldName: "tmp", NewDirectory: "/ckpt/archive", NewName: "step-1",
+				}, &canceledRenameStream{ctx: ctx})
+				if err == nil {
+					t.Error("StreamRenameEntry = nil, want why the client was not answered")
+				}
+
+				var stayed, moved int
+				for i := range files {
+					if _, err := f.FindEntry(context.Background(), util.FullPath(fmt.Sprintf("/ckpt/archive/tmp/w%d", i))); err == nil {
+						stayed++
+					}
+					if _, err := f.FindEntry(context.Background(), util.FullPath(fmt.Sprintf("/ckpt/archive/step-1/w%d", i))); err == nil {
+						moved++
+					}
+				}
+				events := len(queue.snapshot())
+				if after == 0 && (stayed != files || moved != 0 || writes != 0 || events != 0) {
+					t.Errorf("%d files stayed and %d moved with %d writes and %d events, want nothing done", stayed, moved, writes, events)
+				}
+				if after != 0 && (stayed != 0 || moved != files || writes != 2*(files+1) || events != files+1) {
+					t.Errorf("%d files stayed and %d moved with %d writes and %d events, want %d moved with %d and %d",
+						stayed, moved, writes, events, files, 2*(files+1), files+1)
+				}
+			})
+		}
+	}
+}

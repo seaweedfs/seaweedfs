@@ -345,8 +345,9 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 	defer unlockLinks()
 	afterCommitCtx = filer.WithHeldLinksOf(afterCommitCtx, heldCtx)
 	var held *renameResponseBuffer
+	var shown *renameResponseSender
 	effects, err := fs.runRenameTransaction(afterCommitCtx, fmt.Sprintf("%s/%s", req.OldDirectory, req.OldName), func(ctx context.Context, effects *renameEffects) (bool, error) {
-		held = nil
+		held, shown = nil, nil
 		oldEntry, err := fs.filer.FindEntry(ctx, oldParent.Child(req.OldName))
 		if err != nil {
 			return false, renameSourceLookupError(oldParent.Child(req.OldName), err)
@@ -402,11 +403,17 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 		// its new name finds everything that was moved there. Without such a
 		// transaction the writes show as they are made, and so do the
 		// responses.
-		responses := stream
+		if err := renameClientErr(stream); err != nil {
+			return false, err
+		}
+		var responses filer_pb.SeaweedFiler_StreamRenameEntryServer
 		covered := fs.transactionCoversMove(ctx, oldEntry, oldParent.Child(req.OldName), newParent.Child(req.NewName))
 		if covered || fs.dropsOldNameLate(ctx, oldParent.Child(req.OldName)) {
-			held = &renameResponseBuffer{SeaweedFiler_StreamRenameEntryServer: stream}
+			held = &renameResponseBuffer{SeaweedFiler_StreamRenameEntryServer: stream, covered: covered}
 			responses = held
+		} else {
+			shown = &renameResponseSender{SeaweedFiler_StreamRenameEntryServer: stream}
+			responses = shown
 		}
 		if moveErr := fs.moveEntry(ctx, responses, oldParent, oldEntry, newParent, req.NewName, req.Signatures, false, &effects.metadataEvents, &effects.pendingChunkDeletes, &effects.pendingRemoteCopies); moveErr != nil {
 			return false, fmt.Errorf("%s/%s move error: %w", req.OldDirectory, req.OldName, moveErr)
@@ -432,6 +439,8 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 	}()
 	if held != nil {
 		err = held.release()
+	} else {
+		err = shown.err
 	}
 	<-finished
 	if err != nil {
@@ -648,22 +657,31 @@ func (s *keptAliveRenameStream) keepAlive() (stop func()) {
 // transaction that produced them has committed.
 type renameResponseBuffer struct {
 	filer_pb.SeaweedFiler_StreamRenameEntryServer
-	held []*filer_pb.StreamRenameEntryResponse
+	covered bool // the transaction covers all of the rename's writes
+	held    []*filer_pb.StreamRenameEntryResponse
 }
 
 // Send keeps resp for after the commit. It fails as the stream would once the
 // client has gone away or its scoped token has expired, so such a rename is
-// rolled back, as it is when the responses go out at once, instead of
-// committed unseen.
+// rolled back instead of committed unseen, if a rollback takes back all of it
+// (see renameResponseSender).
 func (b *renameResponseBuffer) Send(resp *filer_pb.StreamRenameEntryResponse) error {
-	if err := b.Context().Err(); err != nil {
-		return err
-	}
-	if err := checkScopeExpiry(b.Context()); err != nil {
-		return err
+	if b.covered {
+		if err := renameClientErr(b); err != nil {
+			return err
+		}
 	}
 	b.held = append(b.held, resp)
 	return nil
+}
+
+// renameClientErr is what a response would fail with because the client has gone
+// away or its scoped token has expired.
+func renameClientErr(stream filer_pb.SeaweedFiler_StreamRenameEntryServer) error {
+	if err := stream.Context().Err(); err != nil {
+		return err
+	}
+	return checkScopeExpiry(stream.Context())
 }
 
 // stamp moves the responses to tsNs, a log position drawn after the commit.
@@ -683,6 +701,23 @@ func (b *renameResponseBuffer) release() error {
 		if err := b.SeaweedFiler_StreamRenameEntryServer.Send(resp); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// renameResponseSender sends the responses of a rename without a transaction as
+// they come, until one fails. The rename does not hear of that and goes on to
+// its end, since no rollback takes back what it has written: stopped there, it
+// would leave a directory in two parts, the file it was at under both names,
+// and every other client without word of what has moved.
+type renameResponseSender struct {
+	filer_pb.SeaweedFiler_StreamRenameEntryServer
+	err error // of the response that failed
+}
+
+func (s *renameResponseSender) Send(resp *filer_pb.StreamRenameEntryResponse) error {
+	if s.err == nil {
+		s.err = s.SeaweedFiler_StreamRenameEntryServer.Send(resp)
 	}
 	return nil
 }

@@ -822,8 +822,8 @@ func (s *canceledRenameStream) Send(*filer_pb.StreamRenameEntryResponse) error {
 	return s.ctx.Err()
 }
 
-// A rename whose client canceled before its first response is rolled back,
-// as it is when the responses go out at once, not committed unseen.
+// A rename whose client canceled before its first response is rolled back, not
+// committed unseen.
 func TestStreamRenameWhoseClientCanceledIsRolledBack(t *testing.T) {
 	store := newTxnRenameStore()
 	store.entries["/ckpt/.tmpC"] = fileEntryWithChunk("/ckpt/.tmpC", 101, "1,0a01")
@@ -847,7 +847,7 @@ func TestStreamRenameWhoseClientCanceledIsRolledBack(t *testing.T) {
 }
 
 // A directory rename whose scoped token expires before its responses are
-// sent is rolled back, as it is when they go out at once.
+// sent is rolled back.
 func TestStreamRenameWhoseTokenExpiredIsRolledBack(t *testing.T) {
 	store := newRenameTestStore()
 	fs, scope := newScopeRetentionServer(t, store)
