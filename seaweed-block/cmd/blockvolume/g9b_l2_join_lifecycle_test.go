@@ -16,7 +16,7 @@ func TestG9B_L2GenesisObservationRequiresAssignmentBeforeISCSIReady(t *testing.T
 	bins := buildG54Binaries(t)
 	art := t.TempDir()
 
-	_, masterAddr := startG8Master(t, bins, art)
+	_, masterAddr := startG8Master(t, bins, art, "best-effort")
 
 	iqn := "iqn.2026-05.example.g9b:v1"
 	r1Data, r1Status, r1Iscsi := pickAddr(t), pickAddr(t), pickAddr(t)
