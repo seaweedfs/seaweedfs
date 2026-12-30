@@ -133,6 +133,13 @@ func (wfs *WFS) OpenDir(cancel <-chan struct{}, input *fuse.OpenIn, out *fuse.Op
 	if !wfs.inodeToPath.HasInode(input.NodeId) {
 		return fuse.ENOENT
 	}
+	if _, status := wfs.inodeToPath.GetPath(input.NodeId); status != fuse.OK {
+		// Listing it would fail with ENOENT, which readdir(3) takes for the end
+		// of the directory: the program would see an empty one.
+		if status = wfs.pathlessDirStatus(input.NodeId, status); status != fuse.ENOENT {
+			return status
+		}
+	}
 	dhid, _ := wfs.AcquireDirectoryHandle()
 	out.Fh = uint64(dhid)
 	// Let the kernel keep the listing in the directory's page cache, so
@@ -226,7 +233,7 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 
 	dirPath, code := wfs.inodeToPath.GetPath(input.NodeId)
 	if code != fuse.OK {
-		return code
+		return wfs.pathlessDirStatus(input.NodeId, code)
 	}
 	wfs.inodeToPath.TouchDirectory(dirPath)
 

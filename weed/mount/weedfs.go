@@ -996,6 +996,19 @@ func (wfs *WFS) pathlessInodeStatus(inode uint64, status fuse.Status) fuse.Statu
 	return status
 }
 
+// pathlessDirStatus is pathlessInodeStatus for a request about a name in a
+// directory, or about its listing. Another client's rename can leave the kernel
+// with an inode of the directory that has no path: a lookup found the new name
+// before the event of the rename arrived here, and gave it an inode of its own,
+// as the old name still had the directory's. A directory that this mount removed
+// keeps status: a program still in it finds nothing there.
+func (wfs *WFS) pathlessDirStatus(inode uint64, status fuse.Status) fuse.Status {
+	if wfs.removedDirEntry(inode) != nil {
+		return status
+	}
+	return wfs.pathlessInodeStatus(inode, status)
+}
+
 // isLocalOnlyEntry reports whether entry holds local-only state not yet on the
 // filer — an open handle with dirty metadata, or a pending async flush. A
 // directory rebuild refills from a filer listing that omits such an entry, so it
@@ -1552,6 +1565,12 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	// no other handle's lock.
 	if replacedInode != 0 {
 		wfs.markHandleReplaced(replacedInode, invalidation)
+		if invalidation.WasDirectory {
+			// The kernel has the new name with the inode that just lost it, from
+			// a lookup that found the name before this event. It does not redo a
+			// mkdir or a symlink on ESTALE, so it looks the name up again.
+			wfs.invalidateKernelEntry(invalidation.RenamedTo)
+		}
 	}
 	if laterDirectory {
 		// The new name is the renamed directory's all the same.
