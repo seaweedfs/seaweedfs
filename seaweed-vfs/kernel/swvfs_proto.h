@@ -220,7 +220,11 @@ struct swvfs_statfs {
  * an in-flight request by `tag` (always >= 2). A write with `tag == 0` is instead
  * an unsolicited cache-invalidation push: `attr.ino` names the inode whose
  * metadata/data changed on another client, so the kernel drops it from the attr
- * and page caches. The daemon's metadata subscription emits these. */
+ * and page caches. The daemon's metadata subscription emits these. With
+ * SWVFS_PUSH_SAVED in nentries it says instead that the daemon, about to exit,
+ * has saved every change it was given for that inode; an older module takes it
+ * for an invalidation. */
+#define SWVFS_PUSH_SAVED 1
 struct swvfs_reply {
 	__u64 tag;
 	struct swvfs_attr attr; /* LOOKUP/GETATTR result; ino = target on a tag-0 push */
