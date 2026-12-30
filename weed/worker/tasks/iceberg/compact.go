@@ -1012,6 +1012,7 @@ type equalityDeleteGroup struct {
 	FieldIDs []int
 	Keys     map[string]int64 // key -> highest data sequence number of a delete file carrying it
 	Scope    deleteScope      // where the group applies
+	identity []int            // identitySources of the bin's spec, set by eqDeleteGroupsForBin
 }
 
 // deleteInPredicateScope reports whether a delete file may apply to a bin a
@@ -1657,6 +1658,16 @@ func resolveEqualityDeleteGroupsForSchema(
 		indices, err := resolveEqualityColIndices(parquetSchema, g.FieldIDs, icebergSchema, true)
 		if err != nil {
 			return nil, err
+		}
+		for i, idx := range indices {
+			if idx >= 0 {
+				continue
+			}
+			// the key's value is not null there, but what the reader puts in
+			field, _ := icebergSchema.FindFieldByID(g.FieldIDs[i])
+			if field.InitialDefault != nil || slices.Contains(g.identity, field.ID) {
+				return nil, fmt.Errorf("the file lacks the column %q, whose value is its initial default or in its partition", field.Name)
+			}
 		}
 		resolved = append(resolved, resolvedEqDeleteGroup{colIndices: indices, types: equalityKeyTypes(g.FieldIDs, icebergSchema), keys: g.Keys})
 	}

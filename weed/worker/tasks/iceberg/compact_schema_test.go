@@ -826,3 +826,33 @@ func TestMergeParquetFilesByFieldID(t *testing.T) {
 		t.Errorf("union with an identity partition column left out: %v, want a refusal", err)
 	}
 }
+
+// An equality delete on a column the file lacks compares null only when null is what a reader sees there. An initial
+// default or a partition value may be the deleted key, so such a file is not merged.
+func TestEqualityDeleteOnColumnLeftToTheReader(t *testing.T) {
+	name3 := iceberg.NestedField{ID: 3, Type: iceberg.PrimitiveTypes.String, Name: "name"}
+	defaulted := name3
+	defaulted.InitialDefault = "d"
+	byName := iceberg.NewPartitionSpecID(1, iceberg.PartitionField{SourceIDs: []int{3}, FieldID: 1000, Name: "name", Transform: iceberg.IdentityTransform{}})
+	for _, tc := range []struct {
+		name    string
+		third   iceberg.NestedField
+		spec    iceberg.PartitionSpec
+		refused bool
+	}{
+		{"null", name3, *iceberg.UnpartitionedSpec, false},
+		{"initial default", defaulted, *iceberg.UnpartitionedSpec, true},
+		{"identity partition", name3, byName, true},
+	} {
+		schema := newRenamedColumnsSchema(tc.third)
+		groups, err := eqDeleteGroupsForBin([]equalityDeleteGroup{{FieldIDs: []int{3}, Keys: map[string]int64{}, Scope: deleteScope{global: true}}},
+			compactionBin{SpecID: int32(tc.spec.ID()), Partition: map[int]any{1000: "d"}}, map[int]iceberg.PartitionSpec{tc.spec.ID(): tc.spec}, schema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = resolveEqualityDeleteGroupsForSchema(parquet.SchemaOf(new(narrowSchemaRow)), groups, schema)
+		if refused := err != nil; refused != tc.refused {
+			t.Errorf("%s: err = %v, want refused = %v", tc.name, err, tc.refused)
+		}
+	}
+}
