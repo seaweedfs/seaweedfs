@@ -22,10 +22,10 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use sw_client::filer_pb::{Entry, FileChunk, FuseAttributes, PosixLockRange};
 use sw_client::{
-    compact_shadowed, in_different_buckets, mode, new_inode, now_ns, now_unix, read_file,
-    seek_page, shown_inode, unpublished_covered, upload_pieces_with_options, AssignVolumeOptions,
-    FilerClient, PatchRefused, SealPiece, Seek, StreamingWriteBuffer, VolumeReader, Writer,
-    XattrMust,
+    compact_shadowed, file_id_string, in_different_buckets, mode, new_inode, now_ns, now_unix,
+    read_file, seek_page, shown_inode, unpublished_covered, upload_pieces_with_options,
+    AssignVolumeOptions, FilerClient, PatchRefused, SealPiece, Seek, StreamingWriteBuffer,
+    VolumeReader, Writer, XattrMust,
 };
 
 mod fwd;
@@ -196,10 +196,10 @@ struct WriteBuf {
     base: Vec<FileChunk>,
     /// Session has changes not yet persisted via UpdateEntry.
     dirty: bool,
-    /// The smallest size the file was truncated to since the last flush. Only
-    /// then does the flush cut the stored file: it can have grown through
-    /// another name.
-    truncated: Option<u64>,
+    /// Set by a truncate, until the flush: where the chunks stored at the time
+    /// end now, by file id. The flush leaves others alone, as they were written
+    /// later through another name.
+    cuts: Option<HashMap<String, u64>>,
     /// The mtime set since the last write, which the flush keeps.
     mtime: Option<(i64, i32)>,
     /// Chunk indices whose bytes are uploading in a background seal. They stay in
@@ -226,7 +226,7 @@ impl WriteBuf {
             uploaded: Vec::new(),
             base: entry.chunks.clone(),
             dirty: false,
-            truncated: None,
+            cuts: None,
             mtime: None,
             sealing: HashSet::new(),
             inflight_bytes: 0,
@@ -253,9 +253,13 @@ impl WriteBuf {
     /// Truncate to `new_size`: trim staged bytes AND the already-sealed
     /// `uploaded`/`base` chunks, so data beyond the new end can't reappear in a
     /// hole if the file is later grown or sparse-written.
-    fn truncate(&mut self, new_size: u64) {
+    fn truncate(&mut self, new_size: u64, stored: &[FileChunk]) {
         self.stager.truncate(new_size);
-        self.truncated = Some(self.truncated.map_or(new_size, |t| t.min(new_size)));
+        let cuts = self.cuts.get_or_insert_with(HashMap::new);
+        cuts.values_mut().for_each(|end| *end = new_size.min(*end));
+        for id in stored.iter().filter_map(file_id_string) {
+            cuts.entry(id).or_insert(new_size);
+        }
         trim_chunks(&mut self.base, new_size);
         trim_chunks(&mut self.uploaded, new_size);
     }
@@ -386,17 +390,14 @@ fn clear_fatal_write(st: &State, path: &str) {
 /// Drop chunks at/after `size` and trim a straddling chunk to end at `size`,
 /// in place (u64 math, so no overflow on a huge size).
 fn trim_chunks(chunks: &mut Vec<FileChunk>, size: u64) {
-    chunks.retain_mut(|c| {
-        let offset = c.offset.max(0) as u64;
-        if offset >= size {
-            return false;
-        }
-        let remaining = size - offset;
-        if c.size > remaining {
-            c.size = remaining;
-        }
-        true
-    });
+    chunks.retain_mut(|c| trim_chunk(c, size));
+}
+
+/// False if nothing of the chunk is before `size`.
+fn trim_chunk(c: &mut FileChunk, size: u64) -> bool {
+    let left = size.saturating_sub(c.offset.max(0) as u64);
+    c.size = c.size.min(left);
+    left > 0
 }
 
 fn truncate_entry(entry: &mut Entry, new_size: u64) {
@@ -1114,6 +1115,7 @@ async fn handle_setattr(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsRep
         // Wait for background seals to land first, so a chunk uploaded past the new
         // size can't reappear in `uploaded` after we trim the buffer below.
         wait_seal(st, path, |b| b.inflight_bytes == 0 && b.sealing.is_empty()).await;
+        let stored = entry.chunks.clone();
         truncate_entry(&mut entry, req.size);
         // Keep an open write buffer consistent with an explicit truncate: trim
         // staged bytes AND already-sealed/base chunks, so a later grow/sparse
@@ -1128,7 +1130,7 @@ async fn handle_setattr(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsRep
         let mut open_write = false;
         if let Some(b) = st.bufs.lock().unwrap().get_mut(path) {
             if b.ino == cur_ino {
-                b.truncate(req.size);
+                b.truncate(req.size, &stored);
                 b.dirty = true;
                 open_write = true;
             }
@@ -1477,17 +1479,24 @@ async fn flush_path(st: &mut State, tag: u64, path: &str) -> (SwvfsReply, Vec<u8
     }
     // Append this session's overlay chunks, drop fully-shadowed ones (a full
     // rewrite leaves the old chunks reclaimable), then trim to the logical size.
-    let (session_chunks, size, truncated, mtime) = {
+    let (session_chunks, mut size, cuts, mtime) = {
         let bufs = st.bufs.lock().unwrap();
         let b = bufs.get(path).unwrap();
         let size = b.stager.size();
-        (b.uploaded.clone(), size, b.truncated, b.mtime)
+        (b.uploaded.clone(), size, b.cuts.clone(), b.mtime)
     };
     let stored_chunks = entry.chunks.clone();
-    if let Some(cut) = truncated {
-        truncate_entry(&mut entry, cut);
+    if let Some(cuts) = cuts {
+        entry.chunks.retain_mut(|c| {
+            let cut = file_id_string(c).and_then(|id| cuts.get(&id));
+            if cut.is_none() {
+                size = size.max(c.offset.max(0) as u64 + c.size);
+            }
+            cut.is_none_or(|&end| trim_chunk(c, end))
+        });
+    } else {
+        size = size.max(entry.attributes.as_ref().map_or(0, |a| a.file_size));
     }
-    let size = size.max(entry.attributes.as_ref().map_or(0, |a| a.file_size));
     let mut chunks = std::mem::take(&mut entry.chunks);
     chunks.extend(session_chunks.iter().cloned());
     entry.chunks = compact_shadowed(chunks);
@@ -1526,7 +1535,7 @@ async fn flush_path(st: &mut State, tag: u64, path: &str) -> (SwvfsReply, Vec<u8
                 b.base = entry.chunks.clone();
                 b.uploaded.clear();
                 b.stager.truncate(size);
-                b.truncated = None;
+                b.cuts = None;
                 b.dirty = false;
             }
             (SwvfsReply::ok(tag), Vec::new())

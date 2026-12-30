@@ -79,6 +79,8 @@ def run(op, name, arg=None):
         data = memoryview(name[-1:].encode() * int(arg))
         while data:
             data = data[os.write(fds[name], data):]
+    elif op == "seek":
+        os.lseek(fds[name], int(arg), os.SEEK_SET)
     elif op == "truncate":
         os.ftruncate(fds[name], int(arg))
     elif op == "fsync":
@@ -162,6 +164,17 @@ for transport in "" "--io-uring"; do
     does ok fsync "${t}stop-f"
     does ok truncate "${t}stop-f" 10
     does ok truncate "${t}stop-f" 100000
+    # What another name saved after the cut stays.
+    does ok open "${t}stop-g"
+    ln "$M/${t}stop-g" "$M/${t}stop-h"
+    does ok open "${t}stop-h"
+    does ok write "${t}stop-g" 100
+    does ok fsync "${t}stop-g"
+    does ok truncate "${t}stop-g" 10
+    does ok truncate "${t}stop-g" 100
+    does ok seek "${t}stop-h" 50
+    does ok write "${t}stop-h" 10
+    does ok fsync "${t}stop-h"
     kill "$swkd"
     wait "$swkd"
     check "sw-kd saved all" $? 0
@@ -173,10 +186,12 @@ for transport in "" "--io-uring"; do
         <(head -c 1000 /dev/zero | tr '\0' e; head -c 99000 /dev/zero | tr '\0' d) 2>&1)" ""
     check "${t}stop-f has zeros after the cut" "$(cmp "$M/${t}stop-f" \
         <(head -c 10 /dev/zero | tr '\0' f; head -c 99990 /dev/zero) 2>&1)" ""
+    check "${t}stop-g has what was written after the cut" "$(cmp "$M/${t}stop-g" \
+        <(printf 'gggggggggg%040dhhhhhhhhhh%040d' 0 0 | tr 0 '\0') 2>&1)" ""
     does ok write "${t}stop-a" 100000
     does ok fsync "${t}stop-a"
     content "${t}stop-a" 200000
-    for f in a b c d e f; do
+    for f in a b c d e f g h; do
         does ok fsync "${t}stop-$f"
         does ok close "${t}stop-$f"
     done
