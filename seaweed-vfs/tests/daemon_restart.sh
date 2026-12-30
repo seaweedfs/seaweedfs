@@ -17,12 +17,14 @@ VOLUME_PORT="${VOLUME_PORT:-21340}"
 STATUS=/proc/fs/seaweedvfs/status
 W="$(mktemp -d)"
 M="$W/mnt"
-mkdir -p "$W/data" "$M"
+M2="$W/mnt2" # the same files, which share the buffers of sw-kd
+mkdir -p "$W/data" "$M" "$M2"
 failures=0 mini="" swkd=""
 
 cleanup() {
     [ -n "${WRITER_PID:-}" ] && kill "$WRITER_PID"
     mountpoint -q "$M" && umount -l "$M"
+    mountpoint -q "$M2" && umount -l "$M2"
     [ -n "$swkd" ] && kill -9 "$swkd"
     [ -n "$mini" ] && kill "$mini" && wait "$mini"
     [ "$failures" -eq 0 ] || tail -n 40 "$W"/*.log
@@ -115,6 +117,7 @@ until_true "$mini" "weed mini ended" python3 -c \
 
 daemon ""
 mount -i -t seaweedvfs none "$M" || die "mount"
+mount -i -t seaweedvfs none "$M2" || die "second mount"
 coproc WRITER { exec python3 "$W/writer.py" "$M" 2>>"$W/writer.log"; }
 
 for transport in "" "--io-uring"; do
@@ -158,6 +161,20 @@ for transport in "" "--io-uring"; do
     does ok write "${t}kill-d" 100000
     does ok fsync "${t}kill-d"
     does ok truncate "${t}kill-d" 10
+    # Saved, and then truncated, through the other mount.
+    for f in f g; do
+        does ok open "${t}kill-$f"
+        does ok write "${t}kill-$f" 100000
+        does ok open "$M2/${t}kill-$f"
+        does ok fsync "$M2/${t}kill-$f"
+    done
+    does ok truncate "$M2/${t}kill-g" 10
+    # A flush of one name says nothing of what was written through the other.
+    does ok open "${t}kill-h"
+    ln "$M/${t}kill-h" "$M/${t}kill-i"
+    does ok open "${t}kill-i"
+    does ok write "${t}kill-h" 100000
+    does ok fsync "${t}kill-i"
     kill -9 "$swkd"
     wait "$swkd" 2>/dev/null
     until_true $$ "" grep -q '^daemon: disconnected' "$STATUS"
@@ -173,6 +190,16 @@ for transport in "" "--io-uring"; do
     does EIO fsync "${t}kill-d"
     does ok close "${t}kill-d"
     does ok close "${t}kill-e"
+    does ok fsync "${t}kill-f"
+    does ok close "${t}kill-f"
+    does ok close "$M2/${t}kill-f"
+    content "${t}kill-f" 100000
+    does EIO fsync "$M2/${t}kill-g"
+    does ok close "$M2/${t}kill-g"
+    does ok close "${t}kill-g"
+    does EIO fsync "${t}kill-h"
+    does ok close "${t}kill-h"
+    does EIO close "${t}kill-i"
     # Who opens the file later is not told of it.
     does ok open "${t}kill-b"
     does ok write "${t}kill-b" 1000
