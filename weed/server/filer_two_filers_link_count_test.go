@@ -603,6 +603,13 @@ func TestConditionalWriteWaitsForAWriteOfALinkedName(t *testing.T) {
 	unchanged := func(stored *filer_pb.Entry) *filer_pb.WriteCondition {
 		return &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: stored}}}
 	}
+	transact := func(ctx context.Context, client filer_pb.SeaweedFilerClient, r *linkedRound, name string, condition *filer_pb.WriteCondition, m *filer_pb.ObjectMutation) (bool, error) {
+		m.Directory = r.dir
+		resp, err := client.ObjectTransaction(ctx, &filer_pb.ObjectTransactionRequest{
+			LockKey: string(util.NewFullPath(r.dir, name)), Condition: condition, Mutations: []*filer_pb.ObjectMutation{m},
+		})
+		return resp.GetErrorCode() == filer_pb.FilerError_PRECONDITION_FAILED, err
+	}
 	for _, tc := range []struct {
 		name  string
 		write func(ctx context.Context, client filer_pb.SeaweedFilerClient, r *linkedRound, stored, entry *filer_pb.Entry) (refused bool, err error)
@@ -617,6 +624,22 @@ func TestConditionalWriteWaitsForAWriteOfALinkedName(t *testing.T) {
 				return true, nil
 			}
 			return false, err
+		}},
+		{"transaction put", func(ctx context.Context, client filer_pb.SeaweedFilerClient, r *linkedRound, stored, entry *filer_pb.Entry) (bool, error) {
+			return transact(ctx, client, r, entry.Name, unchanged(stored), &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_PUT, Entry: entry})
+		}},
+		{"transaction delete", func(ctx context.Context, client filer_pb.SeaweedFilerClient, r *linkedRound, stored, entry *filer_pb.Entry) (bool, error) {
+			return transact(ctx, client, r, entry.Name, unchanged(stored), &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_DELETE, Name: entry.Name, IsDeleteData: true})
+		}},
+		{"transaction patch", func(ctx context.Context, client filer_pb.SeaweedFilerClient, r *linkedRound, stored, entry *filer_pb.Entry) (bool, error) {
+			return transact(ctx, client, r, entry.Name, unchanged(stored), &filer_pb.ObjectMutation{
+				Type: filer_pb.ObjectMutation_PATCH_EXTENDED, Name: entry.Name, SetExtended: map[string][]byte{"patched": []byte("1")}})
+		}},
+		{"mutation put", func(ctx context.Context, client filer_pb.SeaweedFilerClient, r *linkedRound, stored, entry *filer_pb.Entry) (bool, error) {
+			return transact(ctx, client, r, entry.Name, nil, &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_PUT, Entry: entry, Condition: unchanged(stored)})
+		}},
+		{"mutation delete", func(ctx context.Context, client filer_pb.SeaweedFilerClient, r *linkedRound, stored, entry *filer_pb.Entry) (bool, error) {
+			return transact(ctx, client, r, entry.Name, nil, &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_DELETE, Name: entry.Name, IsDeleteData: true, Condition: unchanged(stored)})
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

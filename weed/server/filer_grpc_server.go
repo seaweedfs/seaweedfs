@@ -863,6 +863,12 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 		if findErr == filer_pb.ErrNotFound {
 			current = nil
 		}
+		var release func()
+		if ctx, current, release, findErr = fs.filer.HoldLinkOfName(ctx, conditionPath, current); findErr != nil {
+			record = false
+			return nil, status.Errorf(codes.Unavailable, "ObjectTransaction condition %s: %v", conditionPath, findErr)
+		}
+		defer release()
 		if !writeConditionSatisfied(req.Condition, current) {
 			glog.V(3).InfofCtx(ctx, "ObjectTransaction %s: precondition failed", conditionPath)
 			resp.Error = "precondition failed"
@@ -902,7 +908,8 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 		if i+1 < len(req.Mutations) {
 			removal = req.Mutations[i+1]
 		}
-		if code, err := fs.checkMutationCondition(ctx, m, removal, lockPath, req.IsFromOtherCluster, req.Signatures); err != nil {
+		held, release, code, err := fs.checkMutationCondition(ctx, m, removal, lockPath, req.IsFromOtherCluster, req.Signatures)
+		if err != nil {
 			glog.V(2).InfofCtx(ctx, "ObjectTransaction %s mutation %d condition lookup: %v", lockPath, i, err)
 			resp.Error = fmt.Sprintf("mutation %d: %v", i, err)
 			failed := int32(i)
@@ -916,7 +923,8 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 			resp.FailedMutation = &failed
 			return resp, nil
 		}
-		cleanup, err := fs.applyObjectMutation(ctx, m, req.IsFromOtherCluster, req.Signatures)
+		cleanup, err := fs.applyObjectMutation(held, m, req.IsFromOtherCluster, req.Signatures)
+		release()
 		if cleanup != nil {
 			afterUnlock = append(afterUnlock, cleanup)
 		}
@@ -1149,10 +1157,12 @@ func (fs *FilerServer) patchInTransaction(ctx context.Context, req *filer_pb.Obj
 // transaction's lock, against condition_key when set or the mutation's target
 // (the PUT's entry path, else directory/name). Unlike the request-level
 // condition there is no alt-key fallback: a mutation guard names the exact entry
-// it guards.
-func (fs *FilerServer) checkMutationCondition(ctx context.Context, m, removal *filer_pb.ObjectMutation, lockPath util.FullPath, fromOtherCluster bool, signatures []int32) (filer_pb.FilerError, error) {
+// it guards. A hard-linked target is held until release, for what is done with
+// held.
+func (fs *FilerServer) checkMutationCondition(ctx context.Context, m, removal *filer_pb.ObjectMutation, lockPath util.FullPath, fromOtherCluster bool, signatures []int32) (held context.Context, release func(), code filer_pb.FilerError, err error) {
+	release = func() {}
 	if !conditionIsSet(m.Condition) {
-		return filer_pb.FilerError_OK, nil
+		return ctx, release, filer_pb.FilerError_OK, nil
 	}
 	target := util.FullPath(m.ConditionKey)
 	if target == "" {
@@ -1164,19 +1174,27 @@ func (fs *FilerServer) checkMutationCondition(ctx context.Context, m, removal *f
 	}
 	current, err := fs.filer.FindEntry(ctx, target)
 	if err != nil && err != filer_pb.ErrNotFound {
-		return filer_pb.FilerError_OK, fmt.Errorf("condition check %s: %w", target, err)
+		return ctx, release, filer_pb.FilerError_OK, fmt.Errorf("condition check %s: %w", target, err)
 	}
 	if err == filer_pb.ErrNotFound {
 		current = nil
 	}
+	if held, current, release, err = fs.filer.HoldLinkOfName(ctx, target, current); err != nil {
+		return ctx, release, filer_pb.FilerError_OK, fmt.Errorf("condition check %s: %w", target, err)
+	}
 	if !writeConditionSatisfied(m.Condition, current) {
-		return filer_pb.FilerError_PRECONDITION_FAILED, nil
+		release()
+		return ctx, func() {}, filer_pb.FilerError_PRECONDITION_FAILED, nil
 	}
 	if m.Type == filer_pb.ObjectMutation_PUT && m.Entry != nil && len(removal.GetMultipartParts()) > 0 &&
 		removal.Type == filer_pb.ObjectMutation_DELETE && util.NewFullPath(removal.Directory, removal.Name) == target {
-		return fs.reserveMultipartUpload(ctx, current, m, removal, lockPath, fromOtherCluster, signatures)
+		code, err = fs.reserveMultipartUpload(held, current, m, removal, lockPath, fromOtherCluster, signatures)
+		if err != nil || code != filer_pb.FilerError_OK {
+			release()
+			release = func() {}
+		}
 	}
-	return filer_pb.FilerError_OK, nil
+	return held, release, code, err
 }
 
 // Completion can fold the same data into fresh manifests on retry. Compare
