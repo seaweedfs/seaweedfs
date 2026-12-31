@@ -113,6 +113,9 @@ func getCollectionName(filerGroup, bucketName string) string {
 }
 
 type AdminServer struct {
+	// clusterServer is set in a view of one filer group, see ForFilerGroup.
+	clusterServer *AdminServer
+
 	masterClient     *wdclient.MasterClient
 	templateFS       http.FileSystem
 	dataDir          string
@@ -133,6 +136,10 @@ type AdminServer struct {
 	cachedFilers         []string
 	lastFilerUpdate      time.Time
 	filerCacheExpiration time.Duration
+
+	filerGroups           []*plugin_pb.FilerGroupNodes
+	lastFilerGroupsUpdate time.Time
+	filerGroupsMu         sync.Mutex
 
 	// Volume server version reporting: the heartbeat topology carries no
 	// version, so versions are collected per server over VolumeServerStatus
@@ -236,48 +243,7 @@ func NewAdminServer(masters string, filerGroup string, templateFS http.FileSyste
 	// Initialize topic retention purger
 	server.topicRetentionPurger = NewTopicRetentionPurger(server)
 
-	// Initialize credential manager with defaults
-	credentialManager, err := credential.NewCredentialManagerWithDefaults(credential.StoreTypeGrpc)
-	if err != nil {
-		glog.Warningf("Failed to initialize credential manager: %v", err)
-		// Continue without credential manager - will fall back to legacy approach
-	} else {
-		server.credentialManager = credentialManager
-		glog.V(0).Infof("Credential manager initialized with store type: %s", credentialManager.GetStore().GetName())
-
-		// For stores that need filer address function, configure them
-		if store := credentialManager.GetStore(); store != nil {
-			if filerFuncSetter, ok := store.(interface {
-				SetFilerAddressFunc(func() pb.ServerAddress, grpc.DialOption)
-			}); ok {
-				// Configure the filer address function to dynamically return the current active filer
-				// This function will be called each time credentials need to be loaded/saved,
-				// so it will automatically use whatever filer is currently available (HA-aware)
-				filerFuncSetter.SetFilerAddressFunc(func() pb.ServerAddress {
-					return pb.ServerAddress(server.GetFilerAddress())
-				}, server.grpcDialOption)
-				glog.V(0).Infof("Credential store configured with dynamic filer address function")
-			} else {
-				glog.V(0).Infof("Credential store %s does not support filer address function", store.GetName())
-			}
-
-			// Mirror the filer's jwt.filer_signing.key so the admin UI's
-			// Users/Groups pages can present a valid Bearer token when the
-			// filer enforces IAM gRPC auth. When the key is empty, both
-			// sides run unauthenticated and no token is sent.
-			if signer, ok := store.(interface {
-				SetAdminSigning(security.SigningKey, int)
-			}); ok {
-				viper := util.GetViper()
-				key := security.SigningKey(viper.GetString("jwt.filer_signing.key"))
-				expires := viper.GetInt("jwt.filer_signing.expires_after_seconds")
-				signer.SetAdminSigning(key, expires)
-				if len(key) > 0 {
-					glog.V(0).Infof("Credential store configured with admin Bearer token signing")
-				}
-			}
-		}
-	}
+	server.initCredentialManager()
 
 	// Initialize maintenance system - always initialize even without persistent storage
 	var maintenanceConfig *maintenance.MaintenanceConfig
@@ -344,6 +310,53 @@ func NewAdminServer(masters string, filerGroup string, templateFS http.FileSyste
 	go server.publishMaintenanceMetrics(bgCtx)
 
 	return server
+}
+
+// initCredentialManager connects the users, groups and policies to the filers of
+// the server's filer group.
+func (server *AdminServer) initCredentialManager() {
+	// Initialize credential manager with defaults
+	credentialManager, err := credential.NewCredentialManagerWithDefaults(credential.StoreTypeGrpc)
+	if err != nil {
+		glog.Warningf("Failed to initialize credential manager: %v", err)
+		// Continue without credential manager - will fall back to legacy approach
+	} else {
+		server.credentialManager = credentialManager
+		glog.V(1).Infof("Credential manager initialized with store type: %s", credentialManager.GetStore().GetName())
+
+		// For stores that need filer address function, configure them
+		if store := credentialManager.GetStore(); store != nil {
+			if filerFuncSetter, ok := store.(interface {
+				SetFilerAddressFunc(func() pb.ServerAddress, grpc.DialOption)
+			}); ok {
+				// Configure the filer address function to dynamically return the current active filer
+				// This function will be called each time credentials need to be loaded/saved,
+				// so it will automatically use whatever filer is currently available (HA-aware)
+				filerFuncSetter.SetFilerAddressFunc(func() pb.ServerAddress {
+					return pb.ServerAddress(server.GetFilerAddress())
+				}, server.grpcDialOption)
+				glog.V(1).Infof("Credential store configured with dynamic filer address function")
+			} else {
+				glog.V(1).Infof("Credential store %s does not support filer address function", store.GetName())
+			}
+
+			// Mirror the filer's jwt.filer_signing.key so the admin UI's
+			// Users/Groups pages can present a valid Bearer token when the
+			// filer enforces IAM gRPC auth. When the key is empty, both
+			// sides run unauthenticated and no token is sent.
+			if signer, ok := store.(interface {
+				SetAdminSigning(security.SigningKey, int)
+			}); ok {
+				viper := util.GetViper()
+				key := security.SigningKey(viper.GetString("jwt.filer_signing.key"))
+				expires := viper.GetInt("jwt.filer_signing.expires_after_seconds")
+				signer.SetAdminSigning(key, expires)
+				if len(key) > 0 {
+					glog.V(1).Infof("Credential store configured with admin Bearer token signing")
+				}
+			}
+		}
+	}
 }
 
 func (s *AdminServer) listClusterNodesRequest(clientType string) *master_pb.ListClusterNodesRequest {
@@ -1460,7 +1473,7 @@ func (s *AdminServer) GetClusterFilers() (*ClusterFilersData, error) {
 
 	// Get filer information from master using ListClusterNodes
 	err := s.WithMasterClient(func(client master_pb.SeaweedClient) error {
-		resp, err := client.ListClusterNodes(context.Background(), s.listClusterNodesRequest(cluster.FilerType))
+		resp, err := client.ListClusterNodes(context.Background(), s.clusterNodesRequest(cluster.FilerType))
 		if err != nil {
 			return err
 		}
@@ -1470,6 +1483,7 @@ func (s *AdminServer) GetClusterFilers() (*ClusterFilersData, error) {
 			createdAt := time.Unix(0, node.CreatedAtNs)
 
 			filerInfo := FilerInfo{
+				FilerGroup: s.otherFilerGroup(node.FilerGroup),
 				Address:    pb.ServerAddress(node.Address).ToHttpAddress(),
 				DataCenter: node.DataCenter,
 				Rack:       node.Rack,
@@ -1505,7 +1519,7 @@ func (s *AdminServer) GetClusterBrokers() (*ClusterBrokersData, error) {
 
 	// Get broker information from master using ListClusterNodes
 	err := s.WithMasterClient(func(client master_pb.SeaweedClient) error {
-		resp, err := client.ListClusterNodes(context.Background(), s.listClusterNodesRequest(cluster.BrokerType))
+		resp, err := client.ListClusterNodes(context.Background(), s.clusterNodesRequest(cluster.BrokerType))
 		if err != nil {
 			return err
 		}
@@ -1515,6 +1529,7 @@ func (s *AdminServer) GetClusterBrokers() (*ClusterBrokersData, error) {
 			createdAt := time.Unix(0, node.CreatedAtNs)
 
 			brokerInfo := MessageBrokerInfo{
+				FilerGroup: s.otherFilerGroup(node.FilerGroup),
 				Address:    pb.ServerAddress(node.Address).ToHttpAddress(),
 				DataCenter: node.DataCenter,
 				Rack:       node.Rack,
@@ -1550,7 +1565,7 @@ func (s *AdminServer) GetClusterS3Servers() (*ClusterS3ServersData, error) {
 
 	// Get S3 server information from master using ListClusterNodes
 	err := s.WithMasterClient(func(client master_pb.SeaweedClient) error {
-		resp, err := client.ListClusterNodes(context.Background(), s.listClusterNodesRequest(cluster.S3Type))
+		resp, err := client.ListClusterNodes(context.Background(), s.clusterNodesRequest(cluster.S3Type))
 		if err != nil {
 			return err
 		}
@@ -1560,6 +1575,7 @@ func (s *AdminServer) GetClusterS3Servers() (*ClusterS3ServersData, error) {
 			createdAt := time.Unix(0, node.CreatedAtNs)
 
 			s3ServerInfo := S3ServerInfo{
+				FilerGroup: s.otherFilerGroup(node.FilerGroup),
 				Address:    pb.ServerAddress(node.Address).ToHttpAddress(),
 				DataCenter: node.DataCenter,
 				Version:    node.Version,
@@ -1976,6 +1992,9 @@ func (s *AdminServer) TriggerTopicRetentionPurge() error {
 	}
 
 	glog.V(0).Infof("Triggering topic retention purge")
+	if s.ServesAllFilerGroups() {
+		return s.purgeTopicsOfFilerGroups()
+	}
 	return s.topicRetentionPurger.PurgeExpiredTopicData()
 }
 

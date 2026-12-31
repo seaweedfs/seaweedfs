@@ -51,16 +51,18 @@ const (
 )
 
 type schedulerPolicy struct {
-	DetectionInterval      time.Duration
-	DetectionTimeout       time.Duration
-	ExecutionTimeout       time.Duration
-	JobTypeMaxRuntime      time.Duration
-	RetryBackoff           time.Duration
-	MaxResults             int32
-	ExecutionConcurrency   int
-	PerWorkerConcurrency   int
-	RetryLimit             int
-	ExecutorReserveBackoff time.Duration
+	DetectionInterval    time.Duration
+	DetectionTimeout     time.Duration
+	ExecutionTimeout     time.Duration
+	JobTypeMaxRuntime    time.Duration
+	RetryBackoff         time.Duration
+	MaxResults           int32
+	ExecutionConcurrency int
+	// Nobody chose ExecutionConcurrency: each filer group may run a job.
+	PerFilerGroupConcurrency bool
+	PerWorkerConcurrency     int
+	RetryLimit               int
+	ExecutorReserveBackoff   time.Duration
 	// LocalQueuePin is K: do not spill off replica-host workers while
 	// min(load(pref)) < K. Zero is the old immediate-spill path.
 	LocalQueuePin int
@@ -357,6 +359,11 @@ func (r *Plugin) runJobTypeIteration(jobType string, policy schedulerPolicy) boo
 		if remaining := time.Until(start.Add(maxRuntime)); detectionTimeout > remaining {
 			detectionTimeout = remaining
 		}
+		if filerGroupCount(clusterContext, jobType) > 1 {
+			// The timeout is for each filer group. All of them get half of the
+			// run, which leaves the other half for what they find.
+			detectionTimeout = time.Until(start.Add(maxRuntime / 2))
+		}
 		detectCtx, cancelDetect := context.WithTimeout(jobCtx, detectionTimeout)
 		defer cancelDetect()
 		return r.runDetectionWithReport(detectCtx, jobType, clusterContext, policy.MaxResults, avoid)
@@ -537,6 +544,7 @@ func (r *Plugin) loadSchedulerPolicy(jobType string) (schedulerPolicy, bool, err
 	}
 	if policy.ExecutionConcurrency <= 0 {
 		policy.ExecutionConcurrency = defaultScheduledExecutionConcurrency
+		policy.PerFilerGroupConcurrency = true
 	}
 	if policy.ExecutionConcurrency > maxScheduledExecutionConcurrency {
 		policy.ExecutionConcurrency = maxScheduledExecutionConcurrency
@@ -900,6 +908,9 @@ func (r *Plugin) dispatchScheduledProposals(
 	// the shared cluster admin lock. Taking it per job instead of around the
 	// whole dispatch lets manual shell operations interleave between jobs.
 	jobsRequireLock := LaneRequiresLock(JobTypeLane(jobType))
+	if policy.PerFilerGroupConcurrency {
+		policy.ExecutionConcurrency = r.executionConcurrency(jobType, 0, filerGroupCount(clusterContext, jobType))
+	}
 
 	jobs := make([]*plugin_pb.JobSpec, 0, len(proposals))
 	defer func() {

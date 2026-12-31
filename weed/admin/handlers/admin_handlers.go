@@ -10,6 +10,7 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/gorilla/sessions"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/seaweedfs/seaweedfs/weed/admin"
 	"github.com/seaweedfs/seaweedfs/weed/admin/dash"
 	"github.com/seaweedfs/seaweedfs/weed/admin/view/app"
 	"github.com/seaweedfs/seaweedfs/weed/admin/view/layout"
@@ -78,6 +79,13 @@ func (h *AdminHandlers) SetupRoutes(r *mux.Router, authRequired bool, adminUser,
 		return
 	}
 
+	if h.adminServer.ServesAllFilerGroups() {
+		r.PathPrefix(dash.FilerGroupPathPrefix).Handler(newFilerGroupViews(h.adminServer, func(view *dash.AdminServer, r *mux.Router) {
+			r.PathPrefix("/static/").Handler(http.StripPrefix("/static/", admin.StaticHandler()))
+			NewAdminHandlers(view, h.sessionStore).SetupRoutes(r, authRequired, adminUser, adminPassword, readOnlyUser, readOnlyPassword, enableUI)
+		}))
+	}
+
 	if authRequired {
 		// Authentication routes (no auth required)
 		r.HandleFunc("/login", h.authHandlers.ShowLogin).Methods(http.MethodGet)
@@ -86,6 +94,7 @@ func (h *AdminHandlers) SetupRoutes(r *mux.Router, authRequired bool, adminUser,
 
 		protected := r.NewRoute().Subrouter()
 		protected.Use(dash.RequireAuth(h.sessionStore))
+		protected.Use(h.chooseFilerGroup)
 		h.registerUIRoutes(protected)
 
 		api := r.PathPrefix("/api").Subrouter()
@@ -96,7 +105,9 @@ func (h *AdminHandlers) SetupRoutes(r *mux.Router, authRequired bool, adminUser,
 	}
 
 	// No authentication required - all routes are public
-	h.registerUIRoutes(r)
+	pages := r.NewRoute().Subrouter()
+	pages.Use(h.chooseFilerGroup)
+	h.registerUIRoutes(pages)
 	api := r.PathPrefix("/api").Subrouter()
 	api.Use(dash.RequireSameOrigin())
 	h.registerAPIRoutes(api, false)
@@ -133,6 +144,7 @@ func (h *AdminHandlers) registerUIRoutes(r *mux.Router) {
 
 	// Cluster management routes
 	r.HandleFunc("/cluster/masters", h.clusterHandlers.ShowClusterMasters).Methods(http.MethodGet)
+	r.HandleFunc("/cluster/filer-groups", h.clusterHandlers.ShowFilerGroups).Methods(http.MethodGet)
 	r.HandleFunc("/cluster/filers", h.clusterHandlers.ShowClusterFilers).Methods(http.MethodGet)
 	r.HandleFunc("/cluster/s3", h.clusterHandlers.ShowClusterS3Servers).Methods(http.MethodGet)
 	r.HandleFunc("/cluster/vector-servers", h.clusterHandlers.ShowClusterVectorServers).Methods(http.MethodGet)
@@ -178,6 +190,7 @@ func (h *AdminHandlers) registerAPIRoutes(api *mux.Router, enforceWrite bool) {
 
 	api.HandleFunc("/cluster/topology", h.clusterHandlers.GetClusterTopology).Methods(http.MethodGet)
 	api.HandleFunc("/cluster/masters", h.clusterHandlers.GetMasters).Methods(http.MethodGet)
+	api.HandleFunc("/cluster/filer-groups", h.clusterHandlers.GetFilerGroups).Methods(http.MethodGet)
 	api.HandleFunc("/cluster/volumes", h.clusterHandlers.GetVolumeServers).Methods(http.MethodGet)
 	api.HandleFunc("/admin", h.adminServer.ShowAdmin).Methods(http.MethodGet)
 	api.HandleFunc("/config", h.adminServer.GetConfigInfo).Methods(http.MethodGet)

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -833,6 +834,7 @@ func (s *AdminServer) parseOrBuildClusterContext(raw json.RawMessage) (*plugin_p
 	}
 
 	fallback := s.buildDefaultPluginClusterContext()
+	namesFilers := len(contextMessage.FilerAddresses) > 0 || len(contextMessage.FilerGroups) > 0
 	if len(contextMessage.MasterGrpcAddresses) == 0 {
 		contextMessage.MasterGrpcAddresses = append(contextMessage.MasterGrpcAddresses, fallback.MasterGrpcAddresses...)
 	}
@@ -848,6 +850,10 @@ func (s *AdminServer) parseOrBuildClusterContext(raw json.RawMessage) (*plugin_p
 	if len(contextMessage.LanceNamespaceUrls) == 0 {
 		contextMessage.LanceNamespaceUrls = append(contextMessage.LanceNamespaceUrls, fallback.LanceNamespaceUrls...)
 	}
+	// A caller that names filers means those, not the ones of every group.
+	if !namesFilers {
+		contextMessage.FilerGroup, contextMessage.FilerGroups = fallback.FilerGroup, fallback.FilerGroups
+	}
 	if contextMessage.Metadata == nil {
 		contextMessage.Metadata = map[string]string{}
 	}
@@ -857,6 +863,9 @@ func (s *AdminServer) parseOrBuildClusterContext(raw json.RawMessage) (*plugin_p
 }
 
 func (s *AdminServer) buildDefaultPluginClusterContext() *plugin_pb.ClusterContext {
+	if s.clusterServer != nil {
+		return s.clusterServer.buildDefaultPluginClusterContext()
+	}
 	clusterContext := &plugin_pb.ClusterContext{
 		MasterGrpcAddresses: make([]string, 0),
 		FilerAddresses:      make([]string, 0),
@@ -875,17 +884,19 @@ func (s *AdminServer) buildDefaultPluginClusterContext() *plugin_pb.ClusterConte
 	// Master returns filers in pb.ServerAddress form (host:httpPort.grpcPort).
 	// Forward that verbatim; each worker converts to a gRPC or HTTP address as
 	// it needs (dialing wants gRPC, the admin shell wants the ServerAddress).
-	filerSeen := map[string]struct{}{}
-	for _, filer := range s.GetAllFilers() {
-		filer = strings.TrimSpace(filer)
-		if filer == "" {
-			continue
+	clusterContext.FilerGroup = s.filerGroup
+	if groups := s.filerGroupNodes(); len(groups) > 0 {
+		// The default group, if it has a filer, sorts first.
+		first := groups[0]
+		clusterContext.FilerAddresses = slices.Clone(first.FilerAddresses)
+		clusterContext.S3GrpcAddresses = slices.Clone(first.S3GrpcAddresses)
+		clusterContext.LanceNamespaceUrls = slices.Clone(first.LanceNamespaceUrls)
+		if s.ServesAllFilerGroups() {
+			clusterContext.FilerGroup = first.FilerGroup
+			if len(groups) > 1 || first.FilerGroup != "" {
+				clusterContext.FilerGroups = groups
+			}
 		}
-		if _, exists := filerSeen[filer]; exists {
-			continue
-		}
-		filerSeen[filer] = struct{}{}
-		clusterContext.FilerAddresses = append(clusterContext.FilerAddresses, filer)
 	}
 
 	volumeSeen := map[string]struct{}{}
@@ -906,31 +917,6 @@ func (s *AdminServer) buildDefaultPluginClusterContext() *plugin_pb.ClusterConte
 		}
 	} else {
 		glog.V(1).Infof("failed to build default plugin volume context: %v", err)
-	}
-
-	s3Seen := map[string]struct{}{}
-	if err := s.WithMasterClient(func(client master_pb.SeaweedClient) error {
-		resp, err := client.ListClusterNodes(context.Background(), s.listClusterNodesRequest(cluster.S3Type))
-		if err != nil {
-			return err
-		}
-		for _, node := range resp.GetClusterNodes() {
-			address := strings.TrimSpace(node.GetAddress())
-			if address == "" {
-				continue
-			}
-			if _, exists := s3Seen[address]; exists {
-				continue
-			}
-			s3Seen[address] = struct{}{}
-			clusterContext.S3GrpcAddresses = append(clusterContext.S3GrpcAddresses, address)
-			if url := lanceNamespaceURL(address, node.GetLancePort(), node.GetLanceTls()); url != "" {
-				clusterContext.LanceNamespaceUrls = append(clusterContext.LanceNamespaceUrls, url)
-			}
-		}
-		return nil
-	}); err != nil {
-		glog.V(1).Infof("failed to list cluster S3 nodes: %v", err)
 	}
 
 	sort.Strings(clusterContext.MasterGrpcAddresses)
