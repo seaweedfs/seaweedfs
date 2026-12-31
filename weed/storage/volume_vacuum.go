@@ -868,6 +868,7 @@ type VolumeFileScanner4Vacuum struct {
 	writeThrottler *util.WriteThrottler
 	dropped        map[int64]bool
 	resumed        map[int64]bool
+	missed         map[int64]NeedleId // the keys of the live records that the first scan did not reach
 	datSize        int64
 }
 
@@ -915,6 +916,11 @@ func (scanner *VolumeFileScanner4Vacuum) VisitNeedle(n *needle.Needle, offset in
 		}
 		scanner.resumed[offset] = true
 	}
+	if key, ok := scanner.missed[offset]; ok && n.Id != key {
+		// The checksum does not cover the header.
+		glog.Errorf("compact volume %d: the record of needle key=%d offset=%d has the id %d, which is put right", scanner.v.Id, key, offset, n.Id)
+		n.Id = key
+	}
 	nv, ok, err := scanner.v.searchIndex(n.Id)
 	glog.V(4).Infoln("needle expected offset ", offset, "ok", ok, "nv", nv)
 	if err != nil || !ok || nv.Offset.ToActualOffset() != offset {
@@ -925,7 +931,9 @@ func (scanner *VolumeFileScanner4Vacuum) VisitNeedle(n *needle.Needle, offset in
 	}
 	err = scanner.checkRecordEnd(offset, n.Size)
 	if err == nil {
+		key := n.Id
 		err = n.ReadData(scanner.v.DataBackend, offset, n.Size, scanner.v.Version())
+		n.Id = key
 	}
 	if err != nil {
 		if !isSkippableNeedleReadError(err) {
@@ -1024,6 +1032,10 @@ func (v *Volume) copyPastUnreadableRecords(scanner *VolumeFileScanner4Vacuum, sc
 		return err
 	}
 	scanner.resumed = make(map[int64]bool)
+	scanner.missed = make(map[int64]NeedleId, len(missed))
+	for _, record := range missed {
+		scanner.missed[record.Offset.ToActualOffset()] = record.Key
+	}
 	for _, record := range missed {
 		offset := record.Offset.ToActualOffset()
 		if scanner.reached(record.Key, offset) || scanner.resumed[offset] {

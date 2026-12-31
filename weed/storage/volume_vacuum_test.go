@@ -676,9 +676,7 @@ func TestCompactKeepsDamagedNeedles(t *testing.T) {
 			intact := record(5)
 			damage(5, types.NeedleHeaderSize+4) // the last one, which is checked when a volume is loaded
 			damaged := record(5)
-			if name == "by index" {
-				damage(3, types.CookieSize+types.NeedleIdSize-1)
-			}
+			damage(3, types.CookieSize+types.NeedleIdSize-1)
 			syncVolumeFiles(t, v)
 
 			if err := compact(v); err != nil {
@@ -1037,10 +1035,10 @@ func newEmptyNeedle(id uint64) *needle.Needle {
 }
 
 // A run of records whose header ids are damaged but whose sizes are intact:
-// data compaction keeps the records around it, and resuming at each damaged
-// record does not walk the rest of the run again, so the resumed scans read
-// each header once instead of once per later resume.
-func TestCompactByVolumeData_SkipsRunOfDamagedIds(t *testing.T) {
+// data compaction keeps them with the ids that the index has, and resuming at
+// a damaged record does not walk the rest of the run again, so the resumed scans
+// read each record once instead of once per later resume.
+func TestCompactByVolumeData_KeepsRunOfDamagedIds(t *testing.T) {
 	const run = 32
 	dir := t.TempDir()
 	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
@@ -1081,12 +1079,16 @@ func TestCompactByVolumeData_SkipsRunOfDamagedIds(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("walk .cpx: %v", err)
 	}
-	if want := []types.NeedleId{1, run + 2}; !slices.Equal(kept, want) {
+	var want []types.NeedleId
+	for id := types.NeedleId(1); id <= run+2; id++ {
+		want = append(want, id)
+	}
+	if !slices.Equal(kept, want) {
 		t.Errorf("compacted index holds %v, want %v", kept, want)
 	}
-	// The main scan reads through its own handle; the copies of the two kept
+	// The main scan reads through its own handle; the copies of the kept
 	// records and the resumed scans read through v.DataBackend.
-	if reads.readCount > 2*run {
+	if reads.readCount > 3*run {
 		t.Errorf("resumed scans made %d reads for a run of %d damaged headers", reads.readCount, run)
 	}
 }
