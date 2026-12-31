@@ -26,6 +26,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -826,6 +827,24 @@ func TestWhyNotPurge(t *testing.T) {
 		got := whyNotPurge(tc.collection, tc.named, tc.inUse, tc.groupMissing, tc.metaLogs, tc.read, tc.logged)
 		if (got == "") != (tc.want == "") || !strings.Contains(got, tc.want) {
 			t.Errorf("%+v: got %q", tc, got)
+		}
+	}
+}
+
+func TestAdvisedCollectionFlagNamesTheCollection(t *testing.T) {
+	for collection, want := range map[string]string{
+		"logs":       "-collection=logs",
+		"logs(2024)": "-collection=logs(2024)",
+		"logs(2024":  `-collection='logs\(2024'`,
+	} {
+		flag := collectionFlag(collection)
+		if flag != want {
+			t.Errorf("collection %q: got %s, want %s", collection, flag, want)
+		}
+		_, args, _ := SplitScriptCommand("volume.fsck " + flag)
+		matcher, err := wildcard.CompileCollectionMatcher(strings.TrimPrefix(args[0], "-collection="))
+		if err != nil || !matcher.Names(collection) {
+			t.Errorf("%s does not name collection %q: %v", flag, collection, err)
 		}
 	}
 }

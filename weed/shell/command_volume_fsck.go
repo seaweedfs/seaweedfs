@@ -14,6 +14,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -765,7 +766,7 @@ func (c *commandVolumeFsck) findExtraChunksInVolumeServers(dataNodeVolumeIdToVIn
 // is named in -collection.
 func whyNotPurge(collection string, named, inUse, groupMissing bool, metaLogs, read, loggedGroups map[string]bool) string {
 	if metaLogs[collection] && !named {
-		return fmt.Sprintf("its metadata logs may be those of a filer that is not running; with all filers running, purge them with -collection=%s", collection)
+		return fmt.Sprintf("its metadata logs may be those of a filer that is not running; with all filers running, purge them with %s", collectionFlag(collection))
 	}
 	filerGroup, unread, unsure := unreadFilerGroup(collection, inUse, read, loggedGroups)
 	// Only a name kept for metadata logs cannot be a bucket of that group, too.
@@ -777,12 +778,21 @@ func whyNotPurge(collection string, named, inUse, groupMissing bool, metaLogs, r
 		return fmt.Sprintf("collection %s looks like a bucket of filer group %q, which has no filer running; %s", collection, filerGroup, advice)
 	}
 	if unsure && !named {
-		return fmt.Sprintf("collection %s is in use, but may also be a bucket of filer group %q, which has no filer running; if there is no such group, purge it with -collection=%s", collection, filerGroup, collection)
+		return fmt.Sprintf("collection %s is in use, but may also be a bucket of filer group %q, which has no filer running; if there is no such group, purge it with %s", collection, filerGroup, collectionFlag(collection))
 	}
 	if collection == "" && groupMissing && !named {
 		return fmt.Sprintf("its files outside of buckets may be those of a filer group that is not running; with all filers running, purge them with -collection=%s", CollectionDefault)
 	}
 	return ""
+}
+
+// collectionFlag is the -collection to type for a collection. A name that would
+// not compile as a regex is escaped, in the quotes that keep the backslash.
+func collectionFlag(collection string) string {
+	if matcher, err := wildcard.CompileCollectionMatcher(collection); err == nil && matcher.Names(collection) {
+		return "-collection=" + collection
+	}
+	return "-collection='" + regexp.QuoteMeta(collection) + "'"
 }
 
 // unreadFilerGroup tells whether a collection is of a filer group that was not
