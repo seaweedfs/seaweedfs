@@ -295,14 +295,18 @@ func TestDeleteMarkerKeepsKeysBesideItsHistory(t *testing.T) {
 	stamped := func(id string) map[string][]byte {
 		return map[string][]byte{s3_constants.ExtVersionIdKey: []byte(id)}
 	}
-	for _, others := range []bool{true, false} {
-		t.Run(fmt.Sprintf("others=%v", others), func(t *testing.T) {
+	for _, tc := range []struct{ others, olderFiler bool }{{true, false}, {false, false}, {true, true}, {false, true}} {
+		others := tc.others
+		t.Run(fmt.Sprintf("others=%v olderFiler=%v", others, tc.olderFiler), func(t *testing.T) {
 			fake := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{
 				"/buckets/b/dir": {Name: "dir", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mime: s3_constants.FolderMimeType}},
 				folder: {Name: s3_constants.VersionsFolder, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
 					s3_constants.ExtLatestVersionIdKey: []byte(id), s3_constants.ExtLatestVersionFileNameKey: []byte("v_" + id)}},
 				folder + "/v_" + id: file("v_"+id, stamped(id)),
 			}}
+			if tc.olderFiler {
+				fake.txnErr, fake.txnNoApply = status.Error(codes.Unimplemented, "no transactions"), true
+			}
 			if others {
 				fake.entries[folder+"/plain"] = file("plain", nil)
 				fake.entries[folder+"/v_note"] = file("v_note", stamped("null"))

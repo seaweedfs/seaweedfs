@@ -536,7 +536,13 @@ func (s3a *S3ApiServer) dropDirectoryKeyHistory(r *http.Request, bucket, object 
 					break
 				}
 			}
-			if err == nil && !others {
+			if err == nil && others {
+				updated := proto.Clone(history).(*filer_pb.Entry)
+				for _, key := range latestVersionPointerKeys {
+					delete(updated.Extended, key)
+				}
+				_, err = s3a.conditionalUpdateEntry(r.Context(), s3a.toFilerPath(bucket, object), updated, history)
+			} else if err == nil {
 				err = s3a.rm(r.Context(), s3a.toFilerPath(bucket, object), s3_constants.VersionsFolder, true, false)
 			}
 			if err == nil {
