@@ -276,6 +276,69 @@ func TestSnapshotDeleteHolderResumesAfterThePreviousIntentIsConsumed(t *testing.
 	}
 }
 
+// headMovingFiler moves HEAD once for each kicked pass, right before the
+// next HEAD write of someone else: a cleaning pass that meets every try.
+type headMovingFiler struct {
+	*adapterManifestFiler
+	passes atomic.Int64
+	move   func()
+}
+
+func (f *headMovingFiler) UpdateEntry(ctx context.Context, dir string, e *filerpb.Entry, expected map[string][]byte) error {
+	if e.GetName() == "HEAD" && f.passes.Load() > 0 {
+		f.passes.Add(-1)
+		f.move()
+	}
+	return f.adapterManifestFiler.UpdateEntry(ctx, dir, e, expected)
+}
+
+// A delete whose HEAD write lost to a cleaning pass does not ask for another
+// pass on each try: that pass would refuse the next try as well.
+func TestSnapshotDeleteHolderDoesNotKeepTheCleaningThatRefusesItGoing(t *testing.T) {
+	ctx := context.Background()
+	filer := &headMovingFiler{adapterManifestFiler: &adapterManifestFiler{Filer: chunkstore.NewMemFiler(), blobs: map[string][]byte{}}}
+	cat, err := chunkstore.NewBCatalog(filer, filer, "/chunks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := layout.NewVolumeID()
+	volume := chunkstore.VolumeRef{Name: "v1", ID: id}
+	if _, err := cat.CreateVolume(ctx, volume, layout.Geometry{SizeBytes: 64 * 4096, BlockSize: 4096, ChunkBytes: 4 * 4096}); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := cat.Store(volume)
+	rn := emptyImageRoot(t, st)
+	h, _, err := st.ReadHead(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Version = layout.HeadVersion1
+	h.Snapshots = map[string]layout.Snapshot{"a": {Root: rn, Gen: h.Gen + 1}}
+	if err := st.UpdateHead(ctx, h.Gen, h, layout.CauseCommit); err != nil {
+		t.Fatal(err)
+	}
+	filer.move = func() {
+		h, _, err := st.ReadHead(ctx)
+		if err == nil {
+			err = st.UpdateHead(ctx, h.Gen, h, layout.CauseCleanEnd)
+		}
+		if err != nil {
+			t.Errorf("the pass's HEAD write: %v", err)
+		}
+	}
+	provider := &fakeChunkProvider{onKick: func() { filer.passes.Store(1) }}
+	filer.passes.Store(1) // a pass already runs when the delete comes
+	if _, err := NewChunkControl(provider, cat, volume).DeleteSnapshot(ctx, "v1", "a"); err != nil {
+		t.Fatalf("the delete, after %d kicks: %v; want it to land once the pass is over", len(provider.kicks), err)
+	}
+	if after, _, err := st.ReadHead(ctx); err != nil || len(after.Snapshots) != 0 {
+		t.Fatalf("after the delete: %+v %v; want no snapshot", after, err)
+	}
+	if len(provider.kicks) != 2 {
+		t.Fatalf("%d kicks; want one for the refused delete and one for its chunks", len(provider.kicks))
+	}
+}
+
 // These receipt-outcome controls now remove through the admitted target path.
 // Their deterministic fixture explicitly stamps legacy entries before admission;
 // production stamping remains the holder upgrade's responsibility.
