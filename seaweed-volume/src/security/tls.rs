@@ -797,12 +797,10 @@ fn parse_certified_key(
 /// config.
 /// A file that fails to load keeps the previous one in use.
 pub fn reload_all() {
-    let reloadables: Vec<Arc<dyn Reloadable>> = {
-        let mut reloadables = RELOADABLES.lock().unwrap();
-        reloadables.retain(|r| r.strong_count() > 0);
-        reloadables.iter().filter_map(Weak::upgrade).collect()
-    };
-    for reloadable in reloadables {
+    // Held to the end, so that an overlapping call cannot store older files last.
+    let mut reloadables = RELOADABLES.lock().unwrap();
+    reloadables.retain(|r| r.strong_count() > 0);
+    for reloadable in reloadables.iter().filter_map(Weak::upgrade) {
         match reloadable.reload() {
             Ok(()) => tracing::info!("reloaded TLS {}", reloadable.describe()),
             Err(e) => tracing::warn!("keeping TLS {}: {}", reloadable.describe(), e),
@@ -1110,6 +1108,7 @@ mod tests {
     use seaweed_common::fips::FipsMode;
     use std::collections::HashSet;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
     use x509_parser::prelude::{FromDer, X509Certificate};
 
     #[test]
@@ -1385,6 +1384,48 @@ mod tests {
         write_pair(&dir, SECOND_CERT_PEM, SECOND_KEY_PEM);
         reload_all();
         assert_eq!(served_leaf(&cert), leaf_der(SECOND_CERT_PEM));
+    }
+
+    /// Reads `file`, then stores it; slow while the file is old.
+    struct SlowReload {
+        file: AtomicU32,
+        stored: AtomicU32,
+        old_read: std::sync::mpsc::SyncSender<()>,
+    }
+
+    impl Reloadable for SlowReload {
+        fn describe(&self) -> String {
+            "slow".to_string()
+        }
+
+        fn reload(&self) -> Result<(), super::TlsPolicyError> {
+            let read = self.file.load(Ordering::SeqCst);
+            if read == 1 {
+                let _ = self.old_read.try_send(());
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            self.stored.store(read, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_overlapping_reload_all_keeps_the_newest_files() {
+        let (old_read, wait_old_read) = std::sync::mpsc::sync_channel(1);
+        let slow = Arc::new(SlowReload {
+            file: AtomicU32::new(1),
+            stored: AtomicU32::new(0),
+            old_read,
+        });
+        let weak: std::sync::Weak<SlowReload> = Arc::downgrade(&slow);
+        super::register_reloadable(weak);
+        let first = std::thread::spawn(reload_all);
+        wait_old_read.recv().unwrap();
+
+        slow.file.store(2, Ordering::SeqCst);
+        reload_all();
+        first.join().unwrap();
+        assert_eq!(slow.stored.load(Ordering::SeqCst), 2);
     }
 
     #[test]
