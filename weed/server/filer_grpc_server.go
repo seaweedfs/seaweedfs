@@ -2354,7 +2354,7 @@ func (fs *FilerServer) cleanupChunks(ctx context.Context, fullpath string, exist
 			if filer.SyncWrite(ctx) {
 				so.Fsync = true
 			}
-			folded, manifestErr := filer.MaybeManifestize(fs.saveAsChunk(ctx, so), fs.filer.DeleteChunksNotRecursive, chunks)
+			folded, manifestErr := filer.MaybeManifestize(fs.saveAsChunk(ctx, so, filer.HasCipherKey(chunks)), fs.filer.DeleteChunksNotRecursive, chunks)
 			if manifestErr != nil {
 				glog.V(0).InfofCtx(ctx, "MaybeManifestize %s: %v", fullpath, manifestErr)
 			}
@@ -2593,7 +2593,7 @@ func (fs *FilerServer) appendToLockedEntry(ctx context.Context, req *filer_pb.Ap
 		return &filer_pb.AppendToEntryResponse{}, err
 	}
 	appended := entry.GetChunks()
-	entry.Chunks, err = filer.MaybeManifestize(fs.saveAsChunk(ctx, so), fs.filer.DeleteChunksNotRecursive, appended)
+	entry.Chunks, err = filer.MaybeManifestize(fs.saveAsChunk(ctx, so, filer.HasCipherKey(appended)), fs.filer.DeleteChunksNotRecursive, appended)
 	if err != nil {
 		// the append is still correct with the flat list
 		glog.V(0).InfofCtx(ctx, "MaybeManifestize %s: %v", fullpath, err)
