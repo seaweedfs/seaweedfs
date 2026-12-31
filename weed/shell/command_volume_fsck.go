@@ -57,6 +57,7 @@ type commandVolumeFsck struct {
 	env                       *CommandEnv
 	writer                    io.Writer
 	bucketsPath               string
+	filerEnvs                 []*CommandEnv // one per filer group, to look for orphans
 	collection                *string
 	collectionMatcher         *wildcard.CollectionMatcher
 	knownVolumeIds            map[uint32]bool
@@ -123,6 +124,14 @@ func (c *commandVolumeFsck) Help() string {
 	out too, and how many is reported. What a crash loses is what was written
 	last, so after one, check with a short -cutoffTimeAgo.
 
+	All filer groups store their chunks in the same volumes, so step 2 reads the
+	files of every filer group, from one filer of each. A group without a running
+	filer cannot be read: start its filers before -reallyDeleteFromVolume. Volumes
+	that no file refers to and that belong to such a group by the name of their
+	collection are not purged.
+	With -findMissingChunksInFiler only the files of
+	the filer group that the shell was started with are checked.
+
 	Step 2 reads the filer from one consistent snapshot when its store supports
 	that (the SQL stores and etcd do), so a file renamed while the filer is being
 	read is still counted and its chunks are not mistaken for orphans. Other
@@ -154,7 +163,7 @@ func (c *commandVolumeFsck) Do(args []string, commandEnv *CommandEnv, writer io.
 	c.findMissingChunksInFiler = fsckCommand.Bool("findMissingChunksInFiler", false, "see \"help volume.fsck\"")
 	c.collection = fsckCommand.String("collection", "", "comma-separated collection names, wildcards, or regex patterns; empty or \"*\" matches all, \""+CollectionDefault+"\" the collection with no name")
 	volumeIds := fsckCommand.String("volumeId", "", "comma separated the volume id; the filer is still read from its root, since a file under any path may reference these volumes")
-	applyPurging := fsckCommand.Bool("reallyDeleteFromVolume", false, "<expert only!> after detection, delete missing data from volumes / delete missing file entries from filer. Currently this only works with default filerGroup.")
+	applyPurging := fsckCommand.Bool("reallyDeleteFromVolume", false, "<expert only!> after detection, delete missing data from volumes / delete missing file entries from filer.")
 	c.forcePurging = fsckCommand.Bool("forcePurging", false, "delete missing data from volumes in one replica used together with applyPurging")
 	purgeAbsent := fsckCommand.Bool("reallyDeleteFilerEntries", false, "<expert only!> delete missing file entries from filer if the corresponding volume is missing for any reason, please ensure all still existing/expected volumes are connected! used together with findMissingChunksInFiler")
 	confirmMissingVolumeDeletion := fsckCommand.Bool("confirmMissingVolumeDeletion", false, "with -reallyDeleteFilerEntries, confirm that the -volumeId volumes the master does not list are retired")
@@ -218,6 +227,7 @@ func (c *commandVolumeFsck) Do(args []string, commandEnv *CommandEnv, writer io.
 		}
 	}
 	c.env = commandEnv
+	c.filerEnvs = nil
 	c.writer = &lockedWriter{w: writer}
 
 	if c.collectionMatcher, err = wildcard.CompileCollectionMatcher(*c.collection); err != nil {
@@ -362,6 +372,14 @@ func (c *commandVolumeFsck) Do(args []string, commandEnv *CommandEnv, writer io.
 		c.purgeEmptyDirectories()
 	} else {
 		// collect all filer file ids
+		if c.filerEnvs, err = commandEnv.filerGroupEnvs(context.Background()); err != nil {
+			return err
+		}
+		if len(c.filerEnvs) > 1 {
+			for _, env := range c.filerEnvs {
+				fmt.Fprintf(c.writer, "reading filer group %q from filer %s\n", env.FilerGroup(), env.FilerAddress())
+			}
+		}
 		if err = c.collectFilerFileIdAndPaths(dataNodeVolumeIdToVInfo, false, nil, 0, 0); err != nil {
 			return fmt.Errorf("failed to collect file ids from filer: %w", err)
 		}
@@ -440,12 +458,27 @@ func (c *commandVolumeFsck) collectFilerFileIdAndPaths(dataNodeVolumeIdToVInfo m
 		return !c.knownVolumeIds[vid]
 	}
 
-	return doTraverseAndSaving(c.env, c.writer, "/", false, false,
+	envs := c.filerEnvs
+	if len(envs) == 0 {
+		envs = []*CommandEnv{c.env}
+	}
+	for _, env := range envs {
+		if err := c.collectFileIdsFrom(env, "/", writers, checked, purgeAbsent, queuePurge, collectModifyFromAtNs, cutoffFromAtNs); err != nil {
+			return fmt.Errorf("filer group %q: %w", env.FilerGroup(), err)
+		}
+	}
+	return nil
+}
+
+// collectFileIdsFrom adds the chunks that the files of one filer under a path
+// refer to to the writers of their volumes.
+func (c *commandVolumeFsck) collectFileIdsFrom(env *CommandEnv, path string, writers map[uint32]*bufio.Writer, checked func(vid uint32) bool, purgeAbsent bool, queuePurge func(purgeItem), collectModifyFromAtNs int64, cutoffFromAtNs int64) error {
+	return doTraverseAndSaving(env, c.writer, path, false, false,
 		func(ctx context.Context, entry *filer_pb.FullEntry, outputChan chan interface{}) (err error) {
 			if *c.verbose && entry.Entry.IsDirectory {
 				fmt.Fprintf(c.writer, "checking directory %s\n", util.NewFullPath(entry.Dir, entry.Entry.Name))
 			}
-			lookupFn := filer.LookupFn(c.env)
+			lookupFn := filer.LookupFn(env)
 			dataChunks, manifestChunks, resolveErr := filer.ResolveChunkManifest(ctx, lookupFn, entry.Entry.GetChunks(), 0, math.MaxInt64, nil, false)
 			if resolveErr != nil {
 				// Cancellation/deadline isn't manifest corruption; surface it
@@ -598,6 +631,8 @@ func (c *commandVolumeFsck) findExtraChunksInVolumeServers(dataNodeVolumeIdToVIn
 	// read-only state across replicas: if one replica was RO and another RW,
 	// the deferred cleanup would mark the originally-RW replica RO too.
 	readOnlyServerReplicas := make(map[uint32][]pb.ServerAddress)
+	volumeCollections := make(map[uint32]string)
+	collectionInUse := make(map[string]uint64)
 	// Phase 1: collect orphan fids from every replica of every volume.
 	// The purge step runs in Phase 2, AFTER every replica has contributed.
 	// Running purge inside this loop (as the original code did) meant the
@@ -615,6 +650,8 @@ func (c *commandVolumeFsck) findExtraChunksInVolumeServers(dataNodeVolumeIdToVIn
 				volumeIdOrphanFileIds[volumeId] = make(map[string]int)
 			}
 			volumeReplicaCounts[volumeId]++
+			volumeCollections[volumeId] = vinfo.collection
+			collectionInUse[vinfo.collection] += inUseCount
 			for _, fid := range orphanFileIds {
 				volumeIdOrphanFileIds[volumeId][fid]++
 			}
@@ -641,12 +678,22 @@ func (c *commandVolumeFsck) findExtraChunksInVolumeServers(dataNodeVolumeIdToVIn
 	// code did) would issue N*N delete RPCs for N replicas.
 	if applyPurging {
 		var skippedVolumeIds []uint32
+		filerGroups := make(map[string]bool)
+		for _, env := range c.filerEnvs {
+			filerGroups[env.FilerGroup()] = true
+		}
 		for volumeId, orphanReplicaFileIds := range volumeIdOrphanFileIds {
 			if len(orphanReplicaFileIds) == 0 {
 				continue
 			}
 			if isEcVolumeReplicas[volumeId] {
 				fmt.Fprintf(c.writer, "skip purging for Erasure Coded volume %d.\n", volumeId)
+				continue
+			}
+			collection := volumeCollections[volumeId]
+			if filerGroup := missingFilerGroup(collection, filerGroups); filerGroup != "" && collectionInUse[collection] == 0 {
+				fmt.Fprintf(c.writer, "skip purging volume %d: collection %s looks like a bucket of filer group %q, which has no filer running; use collection.delete if it is gone\n", volumeId, collection, filerGroup)
+				skippedVolumeIds = append(skippedVolumeIds, volumeId)
 				continue
 			}
 			// Call out to a closure per volume so the deferred "mark
@@ -676,7 +723,7 @@ func (c *commandVolumeFsck) findExtraChunksInVolumeServers(dataNodeVolumeIdToVIn
 		fmt.Fprintf(c.writer, "\nTotal\t\tentries:%d\torphan:%d\t%.2f%%\t%dB\n",
 			totalOrphanChunkCount+totalInUseCount, totalOrphanChunkCount, pct, totalOrphanDataSize)
 
-		fmt.Fprintf(c.writer, "This could be normal if multiple filers or no filers are used.\n")
+		fmt.Fprintf(c.writer, "This could be normal if some filers are not running or no filers are used.\n")
 	}
 
 	if totalOrphanChunkCount == 0 {
