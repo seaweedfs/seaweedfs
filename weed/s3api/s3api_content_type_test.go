@@ -11,6 +11,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
@@ -91,4 +92,23 @@ func TestOctetStreamIsKeptWhateverTheName(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMountEditKeepsOctetStream(t *testing.T) {
+	base := &filer_pb.Entry{Name: "page.html", Attributes: &filer_pb.FuseAttributes{}}
+	setContentType(base, "page.html", octetStream)
+	base.Attributes.Mime = "" // as the store of a filer does
+
+	edit := func(contentType string) string {
+		r := httptest.NewRequest(http.MethodPost, "/b/page.html", nil)
+		entry := &filer_pb.Entry{Name: "page.html", Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{}}
+		if contentType != "" {
+			r.Header.Set("Content-Type", contentType)
+			setContentType(entry, "page.html", contentType)
+		}
+		preserveMountResponseMetadata(r, entry, base)
+		return objectContentType(entry)
+	}
+	assert.Equal(t, octetStream, edit(""))
+	assert.Equal(t, "text/csv", edit("text/csv"))
 }

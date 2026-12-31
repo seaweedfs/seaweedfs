@@ -256,7 +256,7 @@ func preserveMountResponseMetadata(r *http.Request, entry, base *filer_pb.Entry)
 	if base.Attributes.Mime != "" && r.Header.Get("Content-Type") == "" {
 		entry.Attributes.Mime = base.Attributes.Mime
 	}
-	for _, k := range []string{"Cache-Control", "Expires", "Content-Disposition", "Content-Language", "Content-Encoding"} {
+	for _, k := range []string{"Content-Type", "Cache-Control", "Expires", "Content-Disposition", "Content-Language", "Content-Encoding"} {
 		if v, ok := base.Extended[k]; ok && r.Header.Get(k) == "" && entry.Extended[k] == nil {
 			entry.Extended[k] = bytes.Clone(v)
 		}
