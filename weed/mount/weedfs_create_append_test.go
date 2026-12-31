@@ -645,9 +645,9 @@ func TestOpenWhileANewFileGoesOverToAnotherClients(t *testing.T) {
 	})
 
 	// With the map locked in turns, the flush stops at its look for other opens.
-	t.Run("the mode is in place before the look for opens", func(t *testing.T) {
-		inPlace := false
-		for try := 0; try < 20 && !inPlace; try++ {
+	t.Run("the handle is marked before the look for opens", func(t *testing.T) {
+		marked := false
+		for try := 0; try < 20 && !marked; try++ {
 			wfs, fh, _ := setup(t)
 			flushed := make(chan fuse.Status, 1)
 			go func() { flushed <- flushNewLog(wfs, fh) }()
@@ -655,8 +655,7 @@ func TestOpenWhileANewFileGoesOverToAnotherClients(t *testing.T) {
 				wfs.fhMap.Lock()
 				time.Sleep(200 * time.Microsecond)
 				fh.entry.RLock()
-				a := fh.entry.Attributes
-				inPlace = inPlace || a.FileMode&0o777 == 0o600 && a.Inode == fh.inode
+				marked = marked || fh.joining.Load() && fh.entry.Attributes.FileMode&0o777 == 0o644
 				fh.entry.RUnlock()
 				wfs.fhMap.Unlock()
 			}
@@ -664,8 +663,34 @@ func TestOpenWhileANewFileGoesOverToAnotherClients(t *testing.T) {
 				t.Fatalf("flush = %v, want OK", code)
 			}
 		}
-		if !inPlace {
-			t.Fatal("an open after the look for opens is checked by the mode of the file made here")
+		if !marked {
+			t.Fatal("an open after the look for opens does not wait")
 		}
+	})
+
+	// The program may read the other client's file and not the one made here, which
+	// the handle goes back to.
+	t.Run("the append is refused after the open", func(t *testing.T) {
+		wfs, fh, fake := setup(t)
+		fh.UpdateEntry(func(e *filer_pb.Entry) { e.Attributes.FileMode = 0o600 })
+		fake.stored.Attributes.FileMode = 0o644
+		opened := make(chan fuse.Status, 1)
+		fake.beforeAppend = func() {
+			go func() {
+				_, _, code := wfs.AcquireHandle(context.Background(), fh.inode, syscall.O_RDONLY, 3000, 3000)
+				opened <- code
+			}()
+			for end := time.Now().Add(10 * time.Second); !wfs.fhMap.hasOtherOpen(fh) && time.Now().Before(end); {
+				time.Sleep(time.Millisecond)
+			}
+			fake.stored.Attributes.Inode++
+		}
+		if code := flushNewLog(wfs, fh); code == fuse.OK {
+			t.Fatal("flush = OK, want an error")
+		}
+		if code := <-opened; code != fuse.EACCES {
+			t.Fatalf("open = %v, want EACCES", code)
+		}
+		wantStillACreate(t, fh, len(ownRecord))
 	})
 }

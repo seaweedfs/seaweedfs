@@ -155,7 +155,11 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 		}
 		if existed && mask != 0 {
 			// The handle may have gone on with another client's file since the
-			// check above. joinCreatedFile sees this open from here on.
+			// check above, or be about to: joinCreatedFile holds its lock.
+			if fileHandle.joining.Load() {
+				lock := wfs.fhLockTable.AcquireLock("AcquireHandle", fileHandle.fh, util.SharedLock)
+				wfs.fhLockTable.ReleaseLock(fileHandle.fh, lock)
+			}
 			if owner, group, mode, ok := wfs.accessPermissions(fileHandle, nil); ok && !hasAccess(uid, gid, owner, group, mode, mask) {
 				wfs.ReleaseHandle(openFh)
 				return nil, 0, fuse.EACCES

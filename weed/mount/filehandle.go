@@ -30,6 +30,7 @@ type FileHandle struct {
 	counter int64
 	fhs     map[FileHandleId]bool // live fh values, one per open; guarded by fhMap's lock
 	holds   map[FileHandleId]bool // those of fhs that are the mount's own, see hold
+	joining atomic.Bool           // joinCreatedFile settles which file this is
 	entry   *LockedEntry
 	// Nested handle lock order: wfs.fhLockTable[fh.fh] -> entryLock ->
 	// LockedEntry.RWMutex. Paths may use a subset, but must never acquire an

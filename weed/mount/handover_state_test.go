@@ -875,7 +875,7 @@ func TestLostNamesWaitForAHandover(t *testing.T) {
 func TestHandoverClassifiesEveryHandleField(t *testing.T) {
 	classified := map[string]map[string]string{
 		"FileHandle": {
-			"fh": "crosses", "counter": "crosses", "fhs": "crosses", "holds": "dropped", "entry": "crosses", "entryLock": "rebuilt",
+			"fh": "crosses", "counter": "crosses", "fhs": "crosses", "holds": "dropped", "joining": "dropped", "entry": "crosses", "entryLock": "rebuilt",
 			"entryChunkGroup": "rebuilt", "former": "dropped", "formerEnd": "dropped", "kernelSize": "dropped", "kernelSizeSince": "dropped", "kernelSizeReply": "dropped", "inode": "crosses", "wfs": "rebuilt", "pendingAppend": "crosses",
 			"pendingAppendOffset": "crosses", "writebackContentError": "rebuilt", "dirtyMetadata": "crosses",
 			"sseStage": "empty", "sseWriteErr": "empty", "sseCreate": "empty",
