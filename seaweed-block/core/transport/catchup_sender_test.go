@@ -219,6 +219,57 @@ func TestCatchUpSender_TheDeadlineIsForAnEntryNotForTheStream(t *testing.T) {
 	}
 }
 
+// endlessScanStore emits entries until the callback fails, and keeps the time
+// it handed out the last one.
+type endlessScanStore struct {
+	*storage.BlockStore
+	data []byte
+	last time.Time
+}
+
+func (s *endlessScanStore) ScanLBAs(fromLSN uint64, fn func(storage.RecoveryEntry) error) error {
+	for lsn := fromLSN; ; lsn++ {
+		s.last = time.Now()
+		if err := fn(storage.RecoveryEntry{LSN: lsn, Data: s.data}); err != nil {
+			return err
+		}
+	}
+}
+
+// The replica accepts the connection and never reads. The writes complete until
+// the socket buffers are full, and the one that does not complete ends the
+// catch-up after its own recoveryConnTimeout, whatever passed before it.
+func TestCatchUpSender_AStalledEntryWriteEndsTheCatchUp(t *testing.T) {
+	ln := waits.Listen(t)
+	primary := &endlessScanStore{BlockStore: storage.NewBlockStore(64, 4096), data: make([]byte, 256<<10)}
+	exec := NewBlockExecutor(primary, ln.Addr().String())
+	t.Cleanup(exec.Stop)
+	exec.SetStepDelay(50 * time.Millisecond)
+	closed := make(chan adapter.SessionCloseResult, 1)
+	exec.SetOnSessionClose(func(r adapter.SessionCloseResult) { closed <- r })
+	if err := exec.StartCatchUp("r1", 1, 1, 1, 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	ctx, cancel := waits.Deadline(t, t.Context(), 6*recoveryConnTimeout)
+	defer cancel()
+	r, err := waits.Recv(ctx, "the end of the stalled catch-up", closed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Success || !strings.Contains(r.FailReason, "ship LBA") || !strings.Contains(r.FailReason, "i/o timeout") {
+		t.Fatalf("the catch-up ended with %+v, want the timeout of an entry's write", r)
+	}
+	if took := time.Since(primary.last); took < recoveryConnTimeout || took > 2*recoveryConnTimeout {
+		t.Fatalf("the stalled write ended after %v, want %v", took, recoveryConnTimeout)
+	}
+}
+
 // TestCatchUpSender_EmptyScanDoesNotFailTargetBand —
 // targetLSN is not a catch-up close predicate. If the substrate emits
 // no entries, the feeder wrote no WAL and the session may close at the
