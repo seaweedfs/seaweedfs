@@ -105,3 +105,25 @@ func TestUploadWithTagsNeedsPutObjectTagging(t *testing.T) {
 		})
 	}
 }
+
+// The conditions on the tags are about the upload as it is sent, also if that is a POST.
+func TestUploadTagsConditions(t *testing.T) {
+	iam := &IdentityAccessManagement{isAuthEnabled: true, policyEngine: NewBucketPolicyEngine()}
+	require.NoError(t, iam.policyEngine.engine.SetBucketPolicy("b", `{"Version":"2012-10-17","Statement":[
+		{"Effect":"Allow","Principal":"*","Action":"s3:PutObject","Resource":"arn:aws:s3:::b/*"},
+		{"Effect":"Allow","Principal":"*","Action":"s3:PutObjectTagging","Resource":"arn:aws:s3:::b/*","Condition":{"StringEquals":{"s3:RequestObjectTag/class":"public","s3:RequestMethod":"POST"}}}]}`))
+	bob := &Identity{Name: "bob", Account: &AccountAdmin}
+	for _, tc := range []struct {
+		method, query, tags string
+		want                s3err.ErrorCode
+	}{
+		{http.MethodPost, "uploads", "class=public", s3err.ErrNone},
+		{http.MethodPost, "uploads", "class=secret", s3err.ErrAccessDenied},
+		{http.MethodPut, "", "class=public", s3err.ErrAccessDenied},
+	} {
+		r := httptest.NewRequest(tc.method, "/b/key?"+tc.query, nil)
+		r.Header.Set("X-Amz-Tagging", tc.tags)
+		r = mux.SetURLVars(r, map[string]string{"bucket": "b", "object": "key"})
+		assert.Equal(t, tc.want, iam.authorizeRequest(r, bob, s3_constants.ACTION_WRITE), "%s with %s", tc.method, tc.tags)
+	}
+}

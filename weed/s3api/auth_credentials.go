@@ -2313,7 +2313,7 @@ func (iam *IdentityAccessManagement) authorizeRequest(r *http.Request, identity 
 		}); errCode != s3err.ErrNone {
 			return errCode
 		}
-		if action == s3_constants.ACTION_WRITE && policy_engine.SetsObjectTags(r) {
+		if action == s3_constants.ACTION_WRITE && len(policy_engine.RequestObjectTags(r)) > 0 {
 			if errCode := iam.authorizeUploadTags(r, identity, bucket, object); errCode != s3err.ErrNone {
 				return errCode
 			}
@@ -3550,7 +3550,7 @@ func (iam *IdentityAccessManagement) AuthorizeObjectWrite(r *http.Request, ident
 		return s3err.ErrNone
 	}
 	errCode := iam.authorizeObjectKeyAction(r, identity, http.MethodPut, s3_constants.ACTION_WRITE, bucket, objectKey, "")
-	if errCode == s3err.ErrNone && policy_engine.SetsObjectTags(r) {
+	if errCode == s3err.ErrNone && len(policy_engine.RequestObjectTags(r)) > 0 {
 		errCode = iam.authorizeUploadTags(r, identity, bucket, objectKey)
 	}
 	return errCode
@@ -3562,7 +3562,11 @@ func (iam *IdentityAccessManagement) AuthorizeObjectWrite(r *http.Request, ident
 // policy that denies it counts.
 func (iam *IdentityAccessManagement) authorizeUploadTags(r *http.Request, identity *Identity, bucket, object string) s3err.ErrorCode {
 	const action = s3_constants.ACTION_TAGGING
-	r = objectKeyPolicyRequest(r, http.MethodPut, bucket, object, "")
+	// Without the query, the request is not one to start a multipart upload, and names its
+	// tags in the context.
+	tags := policy_engine.RequestObjectTags(r)
+	r = objectKeyPolicyRequest(r, r.Method, bucket, object, "")
+	r = r.WithContext(policy_engine.WithRequestObjectTags(r.Context(), tags))
 	if len(identity.permissionBoundary) > 0 {
 		// The actions a service account is limited to include Write, or the upload would
 		// not be allowed. That covers its tags, too.

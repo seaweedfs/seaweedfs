@@ -614,7 +614,7 @@ func RequestConditionValues(r *http.Request) map[string][]string {
 		}
 	}
 
-	if tags := requestObjectTags(r); len(tags) > 0 {
+	if tags := RequestObjectTags(r); len(tags) > 0 {
 		for key, value := range tags {
 			values[RequestObjectTagPrefix+key] = []string{value}
 		}
@@ -667,16 +667,11 @@ func RequestConditionValues(r *http.Request) map[string][]string {
 	return values
 }
 
-// SetsObjectTags reports whether the request stores an object together with tags.
-func SetsObjectTags(r *http.Request) bool {
-	return len(requestObjectTags(r)) > 0
-}
-
-// requestObjectTags returns the tags that X-Amz-Tagging will store on the
+// RequestObjectTags returns the tags that X-Amz-Tagging will store on the
 // object, or nil when the handler ignores the header — otherwise a tag
 // attached to a read or to a write that never stores it would satisfy a
 // tag-conditioned policy the object cannot meet.
-func requestObjectTags(r *http.Request) map[string]string {
+func RequestObjectTags(r *http.Request) map[string]string {
 	if tags, ok := r.Context().Value(requestObjectTagsKey{}).(map[string]string); ok {
 		return tags
 	}
