@@ -343,11 +343,11 @@ func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, v
 				return result, s3err.ErrInternalError
 			}
 			if owner != "" {
-				// With nothing to delete on the default filer, only the owner can
-				// tell that the null version is gone.
+				// Unless the default filer has it to delete, only the owner can tell
+				// that the null version is gone.
 				normalizedObject := s3_constants.NormalizeObjectKey(object)
 				entry, err := s3a.getEntry(s3a.bucketDir(bucket), normalizedObject)
-				if errors.Is(err, filer_pb.ErrNotFound) || err == nil && !isNullVersionObject(entry, normalizedObject) {
+				if err != nil || !isNullVersionObject(entry, normalizedObject) {
 					if _, err = s3a.nullVersionOnOwner(owner, bucket, object); !errors.Is(err, filer_pb.ErrNotFound) {
 						glog.Errorf("deleteVersionedObject: null version of %s/%s was not deleted on %s: %v", bucket, object, owner, err)
 						return result, s3err.ErrInternalError
