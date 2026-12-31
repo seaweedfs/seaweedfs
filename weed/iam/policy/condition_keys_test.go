@@ -59,37 +59,50 @@ func TestPolicyVariableNamesIgnoreCase(t *testing.T) {
 	}
 }
 
-// A key with an empty list is like a missing one to an operator without a set
-// qualifier. With ForAllValues every value of an empty list matches, and with
-// ForAnyValue none does.
-func TestConditionsOnAnEmptyList(t *testing.T) {
+// A key that is missing, null or an empty list matches IfExists and
+// ForAllValues, never ForAnyValue, and without any of them only a negated operator.
+func TestConditionsOnAKeyWithoutValues(t *testing.T) {
 	engine := newMemoryPolicyEngine(t)
-	matches := func(operator string, requestContext map[string]interface{}) bool {
-		block := map[string]map[string]interface{}{operator: {"oidc:groups": "staff"}}
-		return engine.matchesConditions(block, &EvaluationContext{RequestContext: requestContext})
-	}
-	for operator, want := range map[string]bool{
-		"StringEquals":                 false,
-		"StringLike":                   false,
-		"StringNotEquals":              true,
-		"StringNotLike":                true,
-		"StringNotEqualsIgnoreCase":    true,
-		"StringNotEqualsIfExists":      true,
-		"ForAllValues:StringEquals":    true,
-		"ForAllValues:StringNotEquals": true,
-		"ForAnyValue:StringEquals":     false,
-		"ForAnyValue:StringNotEquals":  false,
+	for base, expected := range map[string]interface{}{
+		"StringEquals":              "staff",
+		"StringNotEquals":           "staff",
+		"StringLike":                "staff*",
+		"StringNotLike":             "staff*",
+		"StringEqualsIgnoreCase":    "staff",
+		"StringNotEqualsIgnoreCase": "staff",
+		"NumericEquals":             "1",
+		"NumericNotEquals":          "1",
+		"NumericLessThan":           "1",
+		"NumericGreaterThanEquals":  "1",
+		"DateEquals":                "2026-01-01T00:00:00Z",
+		"DateNotEquals":             "2026-01-01T00:00:00Z",
+		"DateLessThan":              "2026-01-01T00:00:00Z",
+		"Bool":                      "true",
+		"IpAddress":                 "10.0.0.0/8",
+		"NotIpAddress":              "10.0.0.0/8",
+		"ArnEquals":                 "arn:aws:iam::*:user/eve",
+		"ArnNotEquals":              "arn:aws:iam::*:user/eve",
 	} {
-		for _, list := range []interface{}{[]string{}, []interface{}{}} {
-			if got := matches(operator, map[string]interface{}{"oidc:groups": list}); got != want {
-				t.Errorf("%s on an empty %T: got %v, want %v", operator, list, got, want)
+		for operator, want := range map[string]bool{
+			base:                               strings.Contains(base, "Not"),
+			base + "IfExists":                  true,
+			"ForAnyValue:" + base + "IfExists": true,
+			"ForAllValues:" + base:             true,
+			"ForAnyValue:" + base:              false,
+			"ForAllValues:Unknown" + base:      false,
+			"ForAnyValue:" + base + "Unknown":  false,
+		} {
+			for name, requestContext := range map[string]map[string]interface{}{
+				"missing":        {},
+				"null":           {"oidc:groups": nil},
+				"empty []string": {"oidc:groups": []string{}},
+				"empty []any":    {"oidc:groups": []interface{}{}},
+			} {
+				block := map[string]map[string]interface{}{operator: {"oidc:groups": expected}}
+				if got := engine.matchesConditions(block, &EvaluationContext{RequestContext: requestContext}); got != want {
+					t.Errorf("%s on a key that is %s: got %v, want %v", operator, name, got, want)
+				}
 			}
-		}
-		if strings.HasPrefix(operator, "For") {
-			continue
-		}
-		if got := matches(operator, map[string]interface{}{}); got != want {
-			t.Errorf("%s without the key: got %v, want %v as on an empty list", operator, got, want)
 		}
 	}
 }

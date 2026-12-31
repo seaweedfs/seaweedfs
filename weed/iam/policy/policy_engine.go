@@ -942,16 +942,6 @@ func (e *PolicyEngine) matchesConditions(conditions map[string]map[string]interf
 	return true
 }
 
-func isEmptyList(value interface{}) bool {
-	switch list := value.(type) {
-	case []string:
-		return len(list) == 0
-	case []interface{}:
-		return len(list) == 0
-	}
-	return false
-}
-
 // evaluateConditionBlock evaluates a single condition block
 func (e *PolicyEngine) evaluateConditionBlock(conditionType string, block map[string]interface{}, evalCtx *EvaluationContext) bool {
 	// Parse set operators (prefixes)
@@ -966,37 +956,34 @@ func (e *PolicyEngine) evaluateConditionBlock(conditionType string, block map[st
 		// so we just strip the prefix
 	}
 
-	if base, ifExists := policy_engine.CutIfExists(conditionType); ifExists {
+	base, ifExists := policy_engine.CutIfExists(conditionType)
+	if ifExists {
 		if _, err := policy_engine.GetConditionEvaluator(base); err != nil {
 			return false
 		}
-		// Keys the request does not carry match, so only the others are compared.
-		// The tags of an object are not missing before they are read.
+		conditionType = base
+	}
+
+	// A key that is missing, or has an empty list such as that of the groups of a
+	// user who is in none, matches IfExists and ForAllValues, never ForAnyValue,
+	// and without any of them only a negated operator.
+	if conditionType != "Null" {
 		_, tagsRead := evalCtx.contextValue(policy_engine.ExistingObjectTagPrefix)
 		present := make(map[string]interface{}, len(block))
 		for key, value := range block {
-			_, exists := evalCtx.contextValue(key)
-			if exists || !tagsRead && strings.HasPrefix(policy_engine.CanonicalConditionKey(key), policy_engine.ExistingObjectTagPrefix) {
+			if contextValue, _ := evalCtx.contextValue(key); len(conditionStrings(contextValue)) > 0 {
 				present[key] = value
+				continue
+			}
+			// The tags of an object are not missing before they are read.
+			if ifExists && (tagsRead || !strings.HasPrefix(policy_engine.CanonicalConditionKey(key), policy_engine.ExistingObjectTagPrefix)) {
+				continue
+			}
+			if forAnyValue || !forAllValues && !strings.Contains(conditionType, "Not") {
+				return false
 			}
 		}
-		conditionType, block = base, present
-	}
-
-	switch conditionType {
-	case "StringNotEquals", "StringNotLike", "StringNotEqualsIgnoreCase", "StringNotLikeIgnoreCase":
-		// To an operator without a set qualifier, a key with an empty list, such as
-		// that of the groups of a user who is in none, is like a missing one: any
-		// value is another one.
-		if !forAnyValue && !forAllValues {
-			present := make(map[string]interface{}, len(block))
-			for key, value := range block {
-				if contextValue, _ := evalCtx.contextValue(key); !isEmptyList(contextValue) {
-					present[key] = value
-				}
-			}
-			block = present
-		}
+		block = present
 	}
 
 	switch conditionType {
