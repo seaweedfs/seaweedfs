@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
@@ -543,6 +546,29 @@ func TestNeedleBlobFromNeedleRoundTrip(t *testing.T) {
 	}
 	if got.AppendAtNs != appendAtNs {
 		t.Errorf("appendAtNs: got %d, want %d", got.AppendAtNs, appendAtNs)
+	}
+}
+
+func TestVolumeMergeRefusesVersion1(t *testing.T) {
+	holding := func(id string, version needle.Version) *master_pb.DataNodeInfo {
+		return &master_pb.DataNodeInfo{Id: id, DiskInfos: map[string]*master_pb.DiskInfo{
+			"": {VolumeInfos: []*master_pb.VolumeInformationMessage{{Id: 7, Version: uint32(version)}}},
+		}}
+	}
+	for _, versions := range [][2]needle.Version{
+		{needle.Version1, needle.Version1},
+		{needle.Version3, needle.Version1},
+	} {
+		// no volume server is running, so any call to one fails with another error
+		master := startFakeDiscoveryMaster(t, &volumeDeleteTestMaster{nodes: []*master_pb.DataNodeInfo{
+			holding("127.0.0.1:1", versions[0]), holding("127.0.0.1:2", versions[1]), {Id: "127.0.0.1:3"},
+		}})
+		commandEnv, cancel := discoveryEnv(master, 10*time.Second)
+		defer cancel()
+		err := (&commandVolumeMerge{}).Do([]string{"-volumeId=7", "-noLock"}, commandEnv, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), "is version 1") {
+			t.Errorf("versions %v: got %v, want a version 1 refusal", versions, err)
+		}
 	}
 }
 

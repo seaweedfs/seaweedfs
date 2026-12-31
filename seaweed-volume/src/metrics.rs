@@ -114,13 +114,13 @@ pub static VACUUMING_COMMIT_COUNTER: LazyLock<IntCounterVec> = LazyLock::new(|| 
     .expect("metric can be created")
 });
 
-/// Live needles vacuum dropped because their data could not be read back
-/// intact, with label `collection`.
+/// Live needles vacuum dropped because the volume has no record of them,
+/// with label `collection`.
 pub static VACUUMING_DROPPED_NEEDLES_COUNTER: LazyLock<IntCounterVec> = LazyLock::new(|| {
     IntCounterVec::new(
         Opts::new(
             "SeaweedFS_volumeServer_vacuuming_dropped_needles",
-            "Counter of live needles dropped by vacuum because their data could not be read back intact.",
+            "Counter of live needles dropped by vacuum because the volume has no record of them.",
         ),
         &["collection"],
     )

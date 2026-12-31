@@ -240,6 +240,7 @@ impl Volume {
         n.read_bytes(&blob, at, size, version)
             .map_err(|e| match e {
                 NeedleError::CrcMismatch { .. }
+                | NeedleError::NoData { .. }
                 | NeedleError::IndexOutOfRange(_)
                 | NeedleError::TailTooShort => TailRepairError::Corrupt(e.to_string()),
                 other => TailRepairError::Failed(VolumeError::Io(io::Error::new(
@@ -247,15 +248,6 @@ impl Volume {
                     other.to_string(),
                 ))),
             })?;
-        if size.0 > 0 && n.data.is_empty() {
-            // A needle with no data is written with size 0, so a record with
-            // a body whose data size reads 0 is damaged. The CRC covers only
-            // the data, and read_bytes does not check it for empty data.
-            return Err(TailRepairError::Corrupt(format!(
-                "needle {:?} at {at} has size {} but no data",
-                n.id, size.0
-            )));
-        }
         Ok(n)
     }
 

@@ -18,7 +18,7 @@ import (
 
 // planningIndexVersion goes up when the same table can get another answer than
 // before, so that one cached by an older version is computed again.
-const planningIndexVersion = 2
+const planningIndexVersion = 3
 
 type planningIndex struct {
 	Version           int                            `json:"version,omitempty"`

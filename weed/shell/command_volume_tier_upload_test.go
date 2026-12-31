@@ -3,6 +3,7 @@ package shell
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 )
 
@@ -274,6 +276,8 @@ type tierUploadVolumeServer struct {
 	copies                         int
 	markDuringUpload               bool
 	tiered                         bool
+	index                          []byte
+	uploads, replaced              int // the volume was uploaded, and copied from another replica
 	// what the master lists until the next heartbeat
 	listedWritable, listedFrozen bool
 }
@@ -331,15 +335,50 @@ func (s *tierUploadVolumeServer) VolumeTierMoveDatToRemote(*volume_server_pb.Vol
 	if !s.tiered && s.copies == 1 {
 		s.frozen = false
 	}
+	if !s.tiered {
+		s.uploads++
+	}
 	s.tiered = true
 	s.savedReadOnly = s.savedReadOnly || s.markDuringUpload
 	return nil
+}
+
+func (s *tierUploadVolumeServer) VolumeStatus(context.Context, *volume_server_pb.VolumeStatusRequest) (*volume_server_pb.VolumeStatusResponse, error) {
+	return &volume_server_pb.VolumeStatusResponse{}, nil
+}
+
+func (s *tierUploadVolumeServer) CopyFile(req *volume_server_pb.CopyFileRequest, stream volume_server_pb.VolumeServer_CopyFileServer) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if req.Ext != ".idx" {
+		return fmt.Errorf("unexpected copy of the %s", req.Ext)
+	}
+	return stream.Send(&volume_server_pb.CopyFileResponse{FileContent: s.index})
+}
+
+// ReadNeedleMeta answers as if each record was appended as many ns after the epoch as
+// it is bytes into the .dat.
+func (s *tierUploadVolumeServer) ReadNeedleMeta(_ context.Context, req *volume_server_pb.ReadNeedleMetaRequest) (*volume_server_pb.ReadNeedleMetaResponse, error) {
+	return &volume_server_pb.ReadNeedleMetaResponse{AppendAtNs: uint64(req.Offset)}, nil
+}
+
+// tierUploadIndex has a row for each needle, and one that deletes it for a negative id.
+func tierUploadIndex(ids ...int) (index []byte) {
+	for i, id := range ids {
+		size := types.Size(100)
+		if id < 0 {
+			id, size = -id, types.TombstoneFileSize
+		}
+		index = append(index, needle_map.ToBytes(types.NeedleId(id), types.ToOffset(int64(8+128*i)), size)...)
+	}
+	return index
 }
 
 func (s *tierUploadVolumeServer) VolumeCopy(*volume_server_pb.VolumeCopyRequest, volume_server_pb.VolumeServer_VolumeCopyServer) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.frozen, s.listedFrozen, s.tiered = false, false, true
+	s.replaced++
 	return nil
 }
 
@@ -368,7 +407,7 @@ func TestTierUploadLetsEveryReplicaAcceptDeletes(t *testing.T) {
 			var servers []*tierUploadVolumeServer
 			var nodes []*master_pb.DataNodeInfo
 			for range tc.replicas {
-				server := &tierUploadVolumeServer{frozen: tc.savedReadOnly, savedReadOnly: tc.savedReadOnly, tiered: tc.tiered, copies: 1 + int(tc.placement/10)}
+				server := &tierUploadVolumeServer{frozen: tc.savedReadOnly, savedReadOnly: tc.savedReadOnly, tiered: tc.tiered, copies: 1 + int(tc.placement/10), index: tierUploadIndex(1, 2)}
 				node := startConfigureReplicationTestVolumeServer(t, server, 7)
 				node.DiskInfos[""].VolumeInfos[0].ReplicaPlacement = tc.placement
 				servers, nodes = append(servers, server), append(nodes, node)
@@ -406,6 +445,84 @@ func TestTierUploadLetsEveryReplicaAcceptDeletes(t *testing.T) {
 				want := tc.savedReadOnly || server.markDuringUpload
 				if server.savedReadOnly != want {
 					t.Errorf("replica %d: saved read-only mark %v, want %v", i, server.savedReadOnly, want)
+				}
+			}
+		})
+	}
+}
+
+// The upload puts the files of one replica in the place of those of the others.
+func TestTierUploadKeepsWhatOnlyOneReplicaHas(t *testing.T) {
+	const tiered, fullDisk, readOnly = "tiered", "on a full disk", "read-only"
+	for _, tc := range []struct {
+		name          string
+		first, second []int  // the indexes; a negative id is a delete
+		state         string // of the first replica if it is tiered, of the second otherwise
+		keepLocal     bool
+		uploadsFrom   int // -1 for an upload that is refused
+	}{
+		{"the same needles", []int{1, 2}, []int{2, 1}, "", false, 0},
+		{"the first lacks a needle", []int{1}, []int{1, 2}, "", false, -1},
+		{"the second lacks a needle", []int{1, 2}, []int{1}, "", false, -1},
+		{"the first missed a delete", []int{1, 2}, []int{1, 2, -2}, "", false, 1},
+		{"each keeps its .dat", []int{1}, []int{1, 2}, "", true, 0},
+		{"nothing is left", []int{1, -1}, []int{1, -1}, "", false, 0},
+		{"the first missed the last delete", []int{1}, []int{1, -1}, "", false, 1},
+		{"the first is tiered", []int{1, 2}, []int{1, 2}, tiered, false, 0},
+		{"the first is tiered and lacks a needle", []int{1}, []int{1, 2}, tiered, false, -1},
+		{"the first is tiered and missed a delete", []int{1, 2}, []int{1, 2, -2}, tiered, false, -1},
+		{"the first is tiered and missed the last delete", []int{1}, []int{1, -1}, tiered, false, -1},
+		{"they differ on a full disk", []int{1, 2}, []int{1}, fullDisk, false, -1},
+		{"they differ, and one is read-only", []int{1, 2}, []int{1}, readOnly, false, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			servers := []*tierUploadVolumeServer{{copies: 2}, {copies: 2}}
+			var nodes []*master_pb.DataNodeInfo
+			for _, server := range servers {
+				nodes = append(nodes, startConfigureReplicationTestVolumeServer(t, server, 7))
+			}
+			if nodes[1].Id < nodes[0].Id {
+				slices.Reverse(servers)
+				slices.Reverse(nodes)
+			}
+			first, second := nodes[0].DiskInfos[""].VolumeInfos[0], nodes[1].DiskInfos[""].VolumeInfos[0]
+			first.ReplicaPlacement, second.ReplicaPlacement = 10, 10
+			servers[0].index, servers[1].index = tierUploadIndex(tc.first...), tierUploadIndex(tc.second...)
+			switch tc.state {
+			case tiered:
+				servers[0].tiered = true
+				first.RemoteStorageName, first.ReadOnly, first.ReadOnlyCanDelete = "s3.default", true, true
+			case fullDisk:
+				second.ReadOnly, second.ReadOnlyCanDelete = true, true
+			case readOnly:
+				servers[1].frozen, servers[1].savedReadOnly = true, true
+				second.ReadOnly = true
+			}
+			_, topology := configureReplicationTestEnv(nodes...)
+			master := &fsckIndexMaster{topology: topology}
+			master.leader = startFakeDiscoveryMaster(t, master)
+			env, cancel := discoveryEnv(master.leader, 3*time.Second)
+			defer cancel()
+
+			err := doVolumeTierUpload(env, io.Discard, "", 7, "", "s3.default", tc.keepLocal, 0)
+			if (err == nil) != (tc.uploadsFrom >= 0) {
+				t.Errorf("error %v, want one: %v", err, tc.uploadsFrom < 0)
+			}
+			if err != nil && !strings.Contains(err.Error(), "volume.check.disk -volumeId 7") {
+				t.Errorf("the error does not tell what to do: %v", err)
+			}
+			if (tc.state == tiered || tc.state == fullDisk) && servers[0].listedWritable && servers[1].listedWritable {
+				t.Errorf("the master sees every replica writable")
+			}
+			for i, server := range servers {
+				if uploads := i == tc.uploadsFrom && tc.state != tiered; server.uploads > 0 != uploads {
+					t.Errorf("replica %d: %d uploads, want them from replica %d", i, server.uploads, tc.uploadsFrom)
+				}
+				if replaced := tc.uploadsFrom >= 0 && i != tc.uploadsFrom && !tc.keepLocal; server.replaced > 0 != replaced {
+					t.Errorf("replica %d: its files are replaced: %v, want %v", i, !replaced, replaced)
+				}
+				if refused := tc.state == readOnly && i == 1; server.frozen != refused {
+					t.Errorf("replica %d refuses deletes afterwards: %v, and before: %v", i, server.frozen, refused)
 				}
 			}
 		})

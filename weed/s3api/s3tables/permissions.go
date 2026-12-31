@@ -164,8 +164,9 @@ type PolicyContext struct {
 	// be re-anchored; a nil predicate exempts nothing beyond the built-in
 	// reserved, ARN, and scoped-id checks.
 	IsLocalAccountID func(string) bool
-	// PrincipalArn is the caller's ARN. A policy that names it names the caller.
-	PrincipalArn string
+	// CallerArns are the caller's ARN and, for a session, those of the role or the
+	// user whose session it is. A policy that names one of them names the caller.
+	CallerArns []string
 	// Subject is the caller's OIDC subject, matched against subject patterns
 	// written before issuer scoping once it is shown to hash to the principal.
 	Subject string
@@ -666,7 +667,7 @@ func matchCaller(principalSpec interface{}, principal string, ctx *PolicyContext
 	if matchPrincipal(principalSpec, principal, forDeny) {
 		return true
 	}
-	if ctx != nil && ctx.PrincipalArn != "" && namesArn(principalSpec, ctx.PrincipalArn) {
+	if ctx != nil && slices.ContainsFunc(ctx.CallerArns, func(arn string) bool { return namesArn(principalSpec, arn) }) {
 		return true
 	}
 	switch p := principalSpec.(type) {

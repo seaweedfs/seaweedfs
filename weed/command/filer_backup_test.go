@@ -3,6 +3,7 @@ package command
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -65,6 +66,30 @@ func TestIsIgnorable404_BrokenUnwrapChain(t *testing.T) {
 
 	if !isIgnorable404(genErr) {
 		t.Errorf("expected ignorable, got not: %v", genErr)
+	}
+}
+
+// One replica does not have the chunk, but another one fails: it may have it. The file
+// must be tried again, not skipped, also where only the text of the error is left.
+func TestIsIgnorable404_AnotherReplicaFails(t *testing.T) {
+	url := func(status int) string {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(status) }))
+		t.Cleanup(server.Close)
+		return server.URL + "/1,aa"
+	}
+	for name, urls := range map[string][]string{
+		"the 404 last":  {url(http.StatusInternalServerError), url(http.StatusNotFound)},
+		"the 404 first": {url(http.StatusNotFound), url(http.StatusInternalServerError)},
+	} {
+		_, _, readErr := util_http.StreamChunk(context.Background(), urls, func() string { return "" }, nil, false, true, 0, 10, &util_http.PassedOn{}, io.Discard.Write)
+		if readErr == nil {
+			t.Fatalf("%s: no error", name)
+		}
+		for _, err := range []error{readErr, fmt.Errorf("RequestError: send request failed\ncaused by: %s", readErr)} {
+			if isIgnorable404(err) {
+				t.Errorf("%s: would skip the file: %v", name, err)
+			}
+		}
 	}
 }
 
