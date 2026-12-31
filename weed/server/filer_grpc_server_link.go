@@ -108,6 +108,7 @@ func (fs *FilerServer) LinkEntry(ctx context.Context, req *filer_pb.LinkEntryReq
 			Entry:                    name,
 			OExcl:                    true,
 			LinkMustExist:            true,
+			LinkCountSignature:       fs.filer.Signature,
 			SkipCheckParentDirectory: true,
 			Signatures:               req.Signatures,
 		})
