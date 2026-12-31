@@ -290,11 +290,14 @@ func TestListEntitiesForPolicy(t *testing.T) {
 	assert.Empty(t, users)
 	assert.Empty(t, groups)
 	assert.Empty(t, roles)
+	users, groups, roles = list(map[string]string{"PathPrefix": "/team/"})
+	assert.Empty(t, users)
+	assert.Empty(t, groups)
+	assert.Empty(t, roles)
 
 	for _, refused := range []struct{ param, value, code string }{
 		{"EntityFilter", "Nobody", iam.ErrCodeInvalidInputException},
 		{"PolicyUsageFilter", "PermissionsBoundry", iam.ErrCodeInvalidInputException},
-		{"PathPrefix", "/team/", "NotImplemented"},
 		{"PolicyArn", "arn:aws:iam:::policy/absent", iam.ErrCodeNoSuchEntityException},
 	} {
 		params := map[string]string{"Action": "ListEntitiesForPolicy", "PolicyArn": arn}
@@ -410,6 +413,49 @@ func TestListRolesSkipsARoleDeletedWhileListing(t *testing.T) {
 	roles := resp.(*iamlib.ListRolesResponse).ListRolesResult.Roles
 	require.Len(t, roles, 1)
 	assert.Equal(t, "app", roles[0].RoleName)
+}
+
+// A tool that deletes what it finds under its path got every role, user and group.
+func TestListsUnderAnotherPathAreEmpty(t *testing.T) {
+	api, _ := newRoleTestAPI(t)
+	_, iamErr := roleAction(t, api, map[string]string{"Action": actionCreateRole, "RoleName": "app", "AssumeRolePolicyDocument": spiffeTrustPolicy})
+	require.Nil(t, iamErr)
+	config := &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{{Name: "user"}}, Groups: []*iam_pb.Group{{Name: "group"}}}
+	for prefix, want := range map[string]int{"": 1, "/": 1, "/team/": 0} {
+		resp, iamErr := roleAction(t, api, map[string]string{"Action": actionListRoles, "PathPrefix": prefix})
+		require.Nil(t, iamErr)
+		require.Len(t, resp.(*iamlib.ListRolesResponse).ListRolesResult.Roles, want, "roles under %q", prefix)
+		require.Len(t, api.ListUsers(config, url.Values{"PathPrefix": {prefix}}).ListUsersResult.Users, want, "users under %q", prefix)
+		require.Len(t, api.ListGroups(config, url.Values{"PathPrefix": {prefix}}).ListGroupsResult.Groups, want, "groups under %q", prefix)
+	}
+}
+
+func TestPolicyListsUnderAnotherPathAreEmpty(t *testing.T) {
+	api, _ := newRoleTestAPI(t)
+	const arn = "arn:aws:iam:::policy/read-bucket"
+	for _, params := range []map[string]string{
+		{"Action": actionCreateRole, "RoleName": "app", "AssumeRolePolicyDocument": spiffeTrustPolicy},
+		{"Action": actionAttachRolePolicy, "RoleName": "app", "PolicyArn": arn},
+	} {
+		_, iamErr := roleAction(t, api, params)
+		require.Nil(t, iamErr, params["Action"])
+	}
+	require.NoError(t, api.credentialManager.CreateUser(context.Background(), &iam_pb.Identity{Name: "alice", PolicyNames: []string{"read-bucket"}}))
+	config := &iam_pb.S3ApiConfiguration{Groups: []*iam_pb.Group{{Name: "devs", PolicyNames: []string{"read-bucket"}}}}
+	for prefix, want := range map[string]int{"": 1, "/": 1, "/team/": 0} {
+		policies, iamErr := api.ListPolicies(context.Background(), url.Values{"PathPrefix": {prefix}})
+		require.Nil(t, iamErr)
+		assert.Len(t, policies.ListPoliciesResult.Policies, want, "policies under %q", prefix)
+		ofUser, iamErr := api.ListAttachedUserPolicies(context.Background(), url.Values{"UserName": {"alice"}, "PathPrefix": {prefix}})
+		require.Nil(t, iamErr)
+		assert.Len(t, ofUser.ListAttachedUserPoliciesResult.AttachedPolicies, want, "policies of the user under %q", prefix)
+		ofGroup, iamErr := api.ListAttachedGroupPolicies(config, url.Values{"GroupName": {"devs"}, "PathPrefix": {prefix}})
+		require.Nil(t, iamErr)
+		assert.Len(t, ofGroup.ListAttachedGroupPoliciesResult.AttachedPolicies, want, "policies of the group under %q", prefix)
+		ofRole, iamErr := roleAction(t, api, map[string]string{"Action": actionListAttachedRolePolicies, "RoleName": "app", "PathPrefix": prefix})
+		require.Nil(t, iamErr)
+		assert.Len(t, ofRole.(*iamlib.ListAttachedRolePoliciesResponse).ListAttachedRolePoliciesResult.AttachedPolicies, want, "policies of the role under %q", prefix)
+	}
 }
 
 // Peer role changes are watched in the role store's own directory.

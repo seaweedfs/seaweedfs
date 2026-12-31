@@ -192,6 +192,9 @@ func validateAccessKeyStatus(status string) error {
 
 func (iama *IamApiServer) ListUsers(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) (resp *ListUsersResponse) {
 	resp = &ListUsersResponse{}
+	if !iamlib.ListsRootPath(values.Get("PathPrefix")) {
+		return resp
+	}
 	for _, ident := range s3cfg.Identities {
 		user := iamlib.NewUser(ident.Name)
 		resp.ListUsersResult.Users = append(resp.ListUsersResult.Users, &user)
@@ -743,6 +746,9 @@ func (iama *IamApiServer) DeletePolicy(s3cfg *iam_pb.S3ApiConfiguration, values 
 // ListPolicies lists all managed policies.
 func (iama *IamApiServer) ListPolicies(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) (resp *ListPoliciesResponse, iamError *IamError) {
 	resp = &ListPoliciesResponse{}
+	if !iamlib.ListsRootPath(values.Get("PathPrefix")) {
+		return resp, nil
+	}
 	policies := Policies{}
 	if err := iama.s3ApiConfig.GetPolicies(&policies); err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
 		return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: err}
@@ -1054,6 +1060,9 @@ func (iama *IamApiServer) ListAttachedUserPolicies(s3cfg *iam_pb.S3ApiConfigurat
 	for _, ident := range s3cfg.Identities {
 		if ident.Name != userName {
 			continue
+		}
+		if !iamlib.ListsRootPath(values.Get("PathPrefix")) {
+			return resp, nil
 		}
 		for _, policyName := range ident.PolicyNames {
 			name := policyName
