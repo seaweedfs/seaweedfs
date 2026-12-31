@@ -545,6 +545,16 @@ func (h *Handler) rewriteManifests(
 			}
 		}
 
+		if len(entries) == 0 {
+			if n := max(mf.AddedDataFiles(), 0) + max(mf.ExistingDataFiles(), 0); n > 0 {
+				return "", nil, fmt.Errorf("manifest %s holds no live file, the manifest list says %d", mf.FilePath(), n)
+			}
+			// Every file it lists has left the table: it goes, and no manifest is
+			// written for a spec without files, which the writer refuses.
+			manifestsRewritten++
+			continue
+		}
+
 		se, ok := specMap[sid]
 		if !ok {
 			se = &specEntries{specID: sid, spec: spec}
@@ -565,6 +575,9 @@ func (h *Handler) rewriteManifests(
 
 	if len(specMap) == 0 {
 		return "no data entries to rewrite", nil, nil
+	}
+	if manifestsRewritten <= int64(len(specMap)) {
+		return fmt.Sprintf("nothing to merge: %d data manifests of as many partition specs", manifestsRewritten), nil, nil
 	}
 
 	version := meta.FormatVersion()

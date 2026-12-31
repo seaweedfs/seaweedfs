@@ -192,3 +192,114 @@ func TestCheckSpecSourcesRefusesTwoFixedPartitionFieldsOfOneName(t *testing.T) {
 		}
 	}
 }
+
+// A manifest that lists only files that left the table goes with the merge, whichever spec it is of: the writer refuses
+// a manifest without entries, which failed the job once a compaction had taken the last files of an old spec. When no
+// file is left at all, or each spec has one manifest, there is nothing to merge, and no job for it.
+func TestRewriteManifestsDropsAManifestWithoutLiveFiles(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		gone     map[string]bool
+		merged   int // manifests after the merge
+		eligible bool
+	}{
+		{"the last file of a spec", map[string]bool{"p1.parquet": true}, 1, true},
+		{"one manifest left of each spec", map[string]bool{}, 2, false},
+		{"every file", map[string]bool{"u1.parquet": true, "u2.parquet": true, "p1.parquet": true}, 3, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, client := startFakeFiler(t)
+			setup := wholePassSetup
+			files := []wholePassFile{
+				{Name: "u1.parquet", Content: iceberg.EntryContentData, SpecID: 0, Seq: 1, Rows: []idNameRow{{1, "a"}}},
+				{Name: "p1.parquet", Content: iceberg.EntryContentData, SpecID: 1, Partition: map[int]any{wholePassNameField: "a"}, Seq: 2, Rows: []idNameRow{{3, "a"}}},
+				{Name: "u2.parquet", Content: iceberg.EntryContentData, SpecID: 0, Seq: 3, Rows: []idNameRow{{2, "a"}}},
+			}
+			if len(tc.gone) == 0 {
+				files = files[:2]
+			}
+			meta := populateWholePassTable(t, fs, files, table.UnsortedSortOrder)
+
+			// the files leave the table: their manifests are written again with the entries DELETED
+			metaDir := path.Join(s3tables.TablesPath, setup.BucketName, setup.dataPath(), "metadata")
+			put := func(name string, data []byte) {
+				fs.putEntry(metaDir, name, &filer_pb.Entry{Name: name, Content: data, Attributes: &filer_pb.FuseAttributes{Mtime: time.Now().Unix(), FileSize: uint64(len(data))}})
+			}
+			snap := meta.CurrentSnapshot()
+			listed := currentManifests(t, client, setup)
+			for i, mf := range listed {
+				data, err := loadFileByIcebergPath(context.Background(), client, setup.BucketName, setup.dataPath(), mf.FilePath())
+				if err != nil {
+					t.Fatal(err)
+				}
+				entries, err := s3tables.ReadManifest(mf, data, true, specByID(meta), meta.CurrentSchema())
+				if err != nil || len(entries) != 1 {
+					t.Fatalf("precondition: %d entries, %v", len(entries), err)
+				}
+				if !tc.gone[path.Base(entries[0].DataFile().FilePath())] {
+					continue
+				}
+				seq := entries[0].DataSequenceNumber()
+				gone := iceberg.NewManifestEntry(iceberg.EntryStatusDELETED, &snap.SnapshotID, &seq, &seq, entries[0].DataFile())
+				var buf bytes.Buffer
+				name := fmt.Sprintf("gone%d.avro", i)
+				if listed[i], err = iceberg.WriteManifest(setup.fileRef("metadata", name), &buf, meta.FormatVersion(), specByID(meta)[int(mf.PartitionSpecID())],
+					meta.CurrentSchema(), snap.SnapshotID, []iceberg.ManifestEntry{gone}); err != nil {
+					t.Fatal(err)
+				}
+				put(name, buf.Bytes())
+			}
+			var list bytes.Buffer
+			if err := iceberg.WriteManifestList(meta.FormatVersion(), &list, snap.SnapshotID, snap.ParentSnapshotID, &snap.SequenceNumber, 0, listed); err != nil {
+				t.Fatal(err)
+			}
+			put(path.Base(snap.ManifestList), list.Bytes())
+
+			config := Config{Operations: "rewrite_manifests", MinManifestsToRewrite: 2, MaxCommitRetries: 3}
+			if got := detectsMaintenance(t, client, config); got != tc.eligible {
+				t.Errorf("detection proposes the table: %v, want %v", got, tc.eligible)
+			}
+			result, _, err := NewHandler(nil).rewriteManifests(context.Background(), client, setup.BucketName, setup.tablePath(), config)
+			if err != nil {
+				t.Fatalf("rewriteManifests: %v", err)
+			}
+			if after := currentManifests(t, client, setup); len(after) != tc.merged {
+				t.Errorf("%q left %d manifests, want %d", result, len(after), tc.merged)
+			}
+			if rows := readWholePassTable(t, client).rows; len(rows) != len(files)-len(tc.gone) {
+				t.Errorf("the table reads %v, want %d rows", rows, len(files)-len(tc.gone))
+			}
+		})
+	}
+}
+
+// A manifest cut short after its header reads as one without entries. The manifest list knows better: its files are not
+// dropped with it.
+func TestRewriteManifestsRefusesAManifestThatLostItsEntries(t *testing.T) {
+	fs, client := startFakeFiler(t)
+	setup := wholePassSetup
+	populateWholePassTable(t, fs, []wholePassFile{
+		{Name: "u1.parquet", Content: iceberg.EntryContentData, SpecID: 0, Seq: 1, Rows: []idNameRow{{1, "a"}}},
+		{Name: "u2.parquet", Content: iceberg.EntryContentData, SpecID: 0, Seq: 2, Rows: []idNameRow{{2, "a"}}},
+		{Name: "p1.parquet", Content: iceberg.EntryContentData, SpecID: 1, Partition: map[int]any{wholePassNameField: "a"}, Seq: 3, Rows: []idNameRow{{3, "a"}}},
+	}, table.UnsortedSortOrder)
+	metaDir := path.Join(s3tables.TablesPath, setup.BucketName, setup.dataPath(), "metadata")
+	for _, mf := range currentManifests(t, client, setup) {
+		if mf.PartitionSpecID() != 1 {
+			continue
+		}
+		name := path.Base(mf.FilePath())
+		data := fs.getEntry(metaDir, name).Content
+		marker := data[len(data)-16:] // the sync marker ends the header, and every block
+		header := data[:bytes.Index(data, marker)+16]
+		fs.putEntry(metaDir, name, &filer_pb.Entry{Name: name, Content: header, Attributes: &filer_pb.FuseAttributes{FileSize: uint64(len(header))}})
+	}
+	before := currentTableMetadata(t, client, setup).CurrentSnapshot().SnapshotID
+	result, _, err := NewHandler(nil).rewriteManifests(context.Background(), client, setup.BucketName, setup.tablePath(), Config{MinManifestsToRewrite: 2, MaxCommitRetries: 3})
+	if err == nil {
+		t.Errorf("%q, want an error", result)
+	}
+	if after := currentTableMetadata(t, client, setup).CurrentSnapshot().SnapshotID; after != before {
+		t.Error("the table lost the manifest's file")
+	}
+}
