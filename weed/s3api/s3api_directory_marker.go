@@ -905,7 +905,7 @@ func (s3a *S3ApiServer) writeDirectoryMarker(r *http.Request, bucket, object, di
 		fill(entry)
 		sent = append(sent, entry)
 	}
-	var versionsEntry *filer_pb.Entry
+	var versionsEntry, lostOver *filer_pb.Entry
 	var err error
 	twoSteps := false
 	for range directoryMarkerRemoveAttempts {
@@ -937,16 +937,25 @@ func (s3a *S3ApiServer) writeDirectoryMarker(r *http.Request, bucket, object, di
 			err = s3a.mkdirIf(dir, name, cond, fillSent)
 			break
 		}
-		if !errors.Is(err, errDirectoryMarkerChanged) && !filerAnswerLost(err) {
+		if filerAnswerLost(err) {
+			if lostOver == nil {
+				lostOver = versionsEntry
+			}
+		} else if !errors.Is(err, errDirectoryMarkerChanged) {
 			break
 		}
 	}
+	refused := errors.Is(err, filer_pb.ErrPreconditionFailed)
 	if err != nil {
 		if code := s3a.directoryMarkerWriteError(r, err, bucket, object, dir, name, objectLockEnabled, sent); code != s3err.ErrNone {
 			return code
 		}
 	}
-	if twoSteps {
+	if refused && lostOver != nil {
+		// The marker is the one of the attempt whose answer was lost, and a version
+		// stored since is newer.
+		versionsEntry = lostOver
+	} else if twoSteps {
 		// A version can have been stored between the read and the marker.
 		if versionsEntry, err = s3a.directoryKeyVersions(bucket, object); err != nil {
 			glog.Errorf("writeDirectoryMarker: marker %s/%s is stored, but its versions cannot be read: %v", bucket, object, err)

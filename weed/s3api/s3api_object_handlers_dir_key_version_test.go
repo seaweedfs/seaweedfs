@@ -539,6 +539,35 @@ func TestPutOfAMarkerReplacesAVersionStoredAfterTheRead(t *testing.T) {
 	requireDirKeyReads(t, s3a, "dir/", "", "small", "")
 }
 
+// A marker was stored, its answer was lost, and a version was stored next. The next
+// attempt finds the marker locked and leaves the version, which is newer.
+func TestPutOfALockedMarkerLeavesAVersionStoredAfterALostAnswer(t *testing.T) {
+	s3a, f := newVersionedDirKeyServer(t)
+	putDirKeyBody(t, s3a, "dir/", largeBody(2200))
+	lockDirKeyBucket(s3a)
+	var version string
+	once := false
+	f.mu.Lock()
+	f.txnCheck = func(req *filer_pb.ObjectTransactionRequest) {
+		f.txnErr = nil
+		if !once && req.Mutations[0].GetEntry().GetIsDirectory() {
+			f.txnErr = status.Error(codes.DeadlineExceeded, "no answer")
+		}
+	}
+	f.afterTxn = func(req *filer_pb.ObjectTransactionRequest) {
+		if !once && req.Mutations[0].GetEntry().GetIsDirectory() {
+			once = true
+			version = putDirKeyBody(t, s3a, "dir/", largeBody(3600))
+		}
+	}
+	f.mu.Unlock()
+	putDirKeyBody(t, s3a, "dir/", "small")
+	require.True(t, once)
+	requireDirKeyReads(t, s3a, "dir/", "", largeBody(3600), version)
+	null := dirKeyRequest(t, s3a.GetObjectHandler, http.MethodGet, "dir/", "versionId=null", "")
+	require.Equal(t, "small", null.Body.String())
+}
+
 // The PUT of a version does not wait for a copy of the key onto itself. One that is
 // stored while the copy runs stays what the key holds.
 func TestCopyOfADirectoryKeyOntoItselfLeavesAVersionStoredMeanwhile(t *testing.T) {
