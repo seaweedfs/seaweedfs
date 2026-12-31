@@ -490,8 +490,9 @@ func (lock *LiveLock) AttemptToLock(lockDuration time.Duration) error {
 
 const lockRetryPause = time.Second
 
-func (lock *LiveLock) pause() {
-	lock.pauseFor(lockRetryPause)
+// pause is lockRetryPause, less where the attempt's time ends before.
+func (lock *LiveLock) pause(attemptEnd time.Time) {
+	lock.pauseFor(min(lockRetryPause, time.Until(attemptEnd)))
 }
 
 // pauseFor spaces lock attempts, ending early when a blocking acquisition's
@@ -540,11 +541,12 @@ func (lock *LiveLock) releaseWait(attemptTimeout time.Duration) time.Duration {
 
 func (lock *LiveLock) attemptToLockWithin(lockDuration, attemptTimeout time.Duration) (granted bool, err error) {
 	glog.V(4).Infof("LOCK: AttemptToLock key=%s owner=%s", lock.key, lock.self)
+	attemptEnd := time.Now().Add(attemptTimeout)
 	wait := lock.releaseWait(attemptTimeout)
 	errorMessage, granted, err := lock.doLock(lockDuration, attemptTimeout, wait)
 	if err != nil {
 		glog.V(1).Infof("LOCK: doLock failed for key=%s: %v", lock.key, err)
-		lock.pause()
+		lock.pause(attemptEnd)
 		return false, err
 	}
 	if errorMessage != "" {
@@ -556,7 +558,7 @@ func (lock *LiveLock) attemptToLockWithin(lockDuration, attemptTimeout time.Dura
 			}
 		} else {
 			glog.V(2).Infof("LOCK: doLock returned error message for key=%s: %s", lock.key, errorMessage)
-			lock.pause()
+			lock.pause(attemptEnd)
 		}
 		return false, fmt.Errorf("%v", errorMessage)
 	}
@@ -564,7 +566,7 @@ func (lock *LiveLock) attemptToLockWithin(lockDuration, attemptTimeout time.Dura
 		// A bare LockHostMovedTo redirect carries no verdict: nothing was
 		// acquired, so leave isLocked as it is and keep the same ~1s cadence
 		// as other retries.
-		lock.pause()
+		lock.pause(attemptEnd)
 		return false, nil
 	}
 	if atomic.LoadInt32(&lock.isLocked) == 0 {
