@@ -69,6 +69,9 @@ parameters:
 mountOptions: [noatime]
 ```
 
+- A parameter that the CSI plugin does not know is refused, and the claim stays
+  Pending with an event that names it. Earlier versions drop it without a word:
+  `replicationfactor: "3"` gives a volume with one replica there.
 - An XFS volume needs 300 MiB or more.
 - The `mkfs.xfs` of the CSI image turns on two features that a kernel older than
   5.10 does not mount. A volume keeps the features it was made with, so leave
