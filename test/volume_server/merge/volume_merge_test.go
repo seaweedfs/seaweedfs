@@ -50,10 +50,10 @@ func newReplicatedVolume(t *testing.T, volumeID uint32) *replicatedVolume {
 	return v
 }
 
-// url addresses one replica only: type=replicate keeps the server from
-// forwarding the request to the other one.
+// url addresses one replica only: type=replicate keeps a delete, and
+// proxied=true a read, from reaching the other one.
 func (v *replicatedVolume) url(server int, key uint64) string {
-	return fmt.Sprintf("%s/%s?type=replicate", v.cluster.VolumeAdminURL(server), framework.NewFileID(v.id, key, testCookie))
+	return fmt.Sprintf("%s/%s?type=replicate&proxied=true", v.cluster.VolumeAdminURL(server), framework.NewFileID(v.id, key, testCookie))
 }
 
 func (v *replicatedVolume) write(t *testing.T, server int, key uint64, content string) {
@@ -145,8 +145,9 @@ func (v *replicatedVolume) expectNoTemporaryCopy(t *testing.T) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if _, err := v.grpc[2].VolumeStatus(ctx, &volume_server_pb.VolumeStatusRequest{VolumeId: v.id}); err == nil {
-		t.Errorf("temporary copy of volume %d is left on server 2", v.id)
+	_, err := v.grpc[2].VolumeStatus(ctx, &volume_server_pb.VolumeStatusRequest{VolumeId: v.id})
+	if err == nil || !strings.Contains(err.Error(), "not found volume") {
+		t.Errorf("temporary copy of volume %d on server 2: got %v, want not found", v.id, err)
 	}
 }
 
