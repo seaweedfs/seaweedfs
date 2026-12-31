@@ -708,17 +708,6 @@ func (s *WalShipper) tick() {
 	_ = s.driveLocked(driveInput{has: false})
 }
 
-// sendDebtBelow sends, from the log, what the steady lane has not sent up to
-// lsn. A recovery session sends its own.
-func (s *WalShipper) sendDebtBelow(lsn uint64) {
-	s.shipMu.Lock()
-	defer s.shipMu.Unlock()
-	if s.sessionActive || s.cursor >= lsn {
-		return
-	}
-	_ = s.driveLocked(driveInput{has: false})
-}
-
 // errStopScan is the sentinel returned from ScanLBAs callbacks to
 // stop iteration cleanly (mode changed mid-scan).
 var errStopScan = errors.New("walshipper: stop scan")

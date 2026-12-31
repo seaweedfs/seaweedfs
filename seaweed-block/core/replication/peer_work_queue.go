@@ -125,8 +125,7 @@ func newPeerWorkQueue(peer *ReplicaPeer, depth int) *peerWorkQueue {
 			if s := peer.State(); s != ReplicaHealthy {
 				return 0, fmt.Errorf("%w: peer %s is %s", ErrPeerNotInSync, peer.Target().ReplicaID, s)
 			}
-			peer.executor.SendLiveDebt(peer.Target().ReplicaID, targetLSN)
-			ack, err := peer.barrier(ctx, targetLSN)
+			ack, err := peer.syncBarrier(ctx, targetLSN)
 			if err != nil {
 				return 0, err
 			}
