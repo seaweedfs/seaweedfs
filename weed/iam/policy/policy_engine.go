@@ -2223,16 +2223,11 @@ func (e *PolicyEngine) evaluateNullCondition(block map[string]interface{}, evalC
 		value, _ := evalCtx.contextValue(key)
 		exists := len(conditionStrings(value)) > 0
 
-		expectedNull := false
-		switch v := expectedValues.(type) {
-		case string:
-			expectedNull = v == "true"
-		case bool:
-			expectedNull = v
-		}
-
-		// If we expect null (true) and key exists, or expect non-null (false) and key doesn't exist
-		if expectedNull == exists {
+		// As for the other operators, one of the values has to match: "true" a missing
+		// key, "false" one that the request has.
+		if !slices.ContainsFunc(conditionStrings(expectedValues), func(expected string) bool {
+			return strings.EqualFold(expected, "true") != exists
+		}) {
 			return false
 		}
 	}

@@ -689,6 +689,7 @@ func runTwoFilerRaces(t *testing.T, newStore func(t *testing.T) filer.FilerStore
 	for i := range twoFilerRaces {
 		rc := &twoFilerRaces[i]
 		t.Run(rc.name, func(t *testing.T) {
+			t.Parallel()
 			h := newRacingFilers(t, newStore(t))
 			paused := h.paused(rc)
 			raced := h.raced(rc, twoFilerRaceRounds)
