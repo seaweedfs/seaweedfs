@@ -398,6 +398,7 @@ func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, en
 		}
 	}()
 	wfs.releaseReplacedName(ctx, entryFullPath, entry)
+	ctx = withFound(ctx)
 	var fileHandle *FileHandle
 	var openFh FileHandleId
 	for {
@@ -445,7 +446,7 @@ func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, en
 		wfs.outputHandleEntry(&out.EntryOut, inode, fileHandle)
 		entry = fileHandle.GetEntry().GetEntry()
 	} else {
-		if in.Flags&fuse.O_ANYWRITE != 0 && wfs.noteOpenToWrite(ctx, fileHandle) {
+		if in.Flags&fuse.O_ANYWRITE != 0 && wfs.noteOpenToWrite(ctx, fileHandle, entryFullPath) {
 			// The event is not waited for: the kernel has the directory locked.
 			wfs.ReleaseHandle(openFh)
 			return wfs.pathlessInodeStatus(inode, fuse.ENOENT)
@@ -1092,9 +1093,7 @@ func (wfs *WFS) markHandleReplaced(inode uint64, rename meta_cache.EntryInvalida
 	if wfs.leaveLastName(fh, fh.baseEntry.Load().GetHardLinkId()) {
 		return
 	}
-	fh.isDeleted = true
-	fh.deleteEpoch++
-	wfs.dropNameLease(fh)
+	wfs.endHandle(fh, rename.RenamedTo, rename)
 }
 
 // markNameTaken tells the handle of a file made here and not on the filer yet
@@ -1255,7 +1254,7 @@ func (wfs *WFS) dropVacatedName(rename meta_cache.EntryInvalidation, fileInode u
 		holds := fh.holdsFileOf(rename)
 		if holds {
 			wfs.followRename(fh, rename.RenamedTo, rename.TsNs)
-			wfs.noteRenamedTo(fh, rename.RenamedTo, rename.TsNs)
+			wfs.noteRenamedTo(fh, rename)
 		}
 		fh.entryLock.Unlock()
 		wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)

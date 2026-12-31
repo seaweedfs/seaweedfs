@@ -228,21 +228,26 @@ func (r *lostNameRun) applyBehind(fh *FileHandle, events ...*filer_pb.SubscribeM
 // Another client's file replaces the one written to here. The filer tells of that
 // with two events. The cache can have both before the handle hears of the first,
 // which says that its file is gone: no name is left to store the writes at. Those of
-// a program that opened the name since the filer last had the file may have been meant
-// for the next one. Either way the next open is of that one.
+// a program that opened the name around that time may have been meant for the next one.
+// Either way the next open is of that one.
 func TestFlushOfAReplacedFile(t *testing.T) {
 	for name, tc := range map[string]struct {
 		opened  time.Duration // before now, 0 for an open that the filer has confirmed
+		changed time.Duration // when the other client replaced the file, before now
 		unnamed bool          // the event has no number of the file
 		want    fuse.Status
 	}{
-		"stored since the open": {want: fuse.OK},
-		"opened just now":       {opened: time.Millisecond, want: fuse.EIO},
-		"opened long ago":       {opened: 2 * lostNameWait, want: fuse.EIO},
-		"by an unknown number":  {unnamed: true, want: fuse.EIO},
+		"stored since the open":   {want: fuse.OK},
+		"opened just now":         {opened: time.Millisecond, want: fuse.EIO},
+		"opened long before":      {opened: 2 * lostNameWait, want: fuse.OK},
+		"opened after, told late": {opened: 2 * lostNameWait, changed: 3 * lostNameWait, want: fuse.EIO},
+		"by an unknown number":    {unnamed: true, want: fuse.EIO},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newLostNameRun(t)
+			r.fake.mu.Lock()
+			r.fake.stamp = time.Now().Add(-tc.changed).UnixNano()
+			r.fake.mu.Unlock()
 			fh, flush := r.openForAWhile("close")
 			fh.openedToWrite.Store(0)
 			if tc.opened > 0 {
@@ -267,8 +272,9 @@ func TestFlushOfAReplacedFile(t *testing.T) {
 }
 
 // The filer cannot say whether the file is there yet, and the event that it was replaced
-// comes while it is asked, or right after. What the program writes may have been meant
-// for the next file: its close says that it is not stored.
+// comes while it is asked, or right after. In the first case the open starts over, and
+// what others have written ends with the file. In the second, what the program writes may
+// have been meant for the next file: its close says that it is not stored.
 func TestFlushOfAFileReplacedDuringTheOpen(t *testing.T) {
 	for _, during := range []bool{true, false} {
 		t.Run(map[bool]string{true: "during", false: "after"}[during], func(t *testing.T) {
@@ -292,8 +298,8 @@ func TestFlushOfAFileReplacedDuringTheOpen(t *testing.T) {
 			r.fake.mu.Lock()
 			r.fake.failLookups = 0
 			r.fake.mu.Unlock()
-			if code := flush(); code != fuse.EIO {
-				t.Fatalf("close: %v, want EIO", code)
+			if code, want := flush(), map[bool]fuse.Status{true: fuse.OK, false: fuse.EIO}[during]; code != want {
+				t.Fatalf("close: %v, want %v", code, want)
 			}
 			wantStored(t, r.fake, "tmp", 1, 0)
 		})
