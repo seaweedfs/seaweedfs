@@ -253,6 +253,54 @@ func TestNewFileTakesTheNameOfARemovedOne(t *testing.T) {
 	m.requireAt(fh, newDirName+"/new")
 }
 
+// The other client has made a directory at the new name, and a program here is in it: the
+// directory keeps the name, unless it was removed before the rename.
+func TestNewFileLeavesTheNameToADirectory(t *testing.T) {
+	const name = newDirName + "/new"
+	for _, removed := range []bool{false, true} {
+		m := newMovedDirTest(t, 0)
+		theirs := storedDirs(newDirName, name)
+		theirs[newDirName].Attributes.Inode, theirs[name].Attributes.Inode = dirNumber+1, dirNumber+2
+		above, _ := m.wfs.inodeToPath.GetInode("/run")
+		fh := m.make(m.dir, "new")
+		var tell func()
+		if removed {
+			m.create(newDirName, theirs[newDirName])()
+		} else {
+			tell = m.rename(oldDirName, newDirName)
+		}
+		m.create(name, theirs[name])
+		found := m.find(m.find(above, newDirName.Name()), "new")
+		if found == 0 {
+			t.Fatal("no directory at the new name")
+		}
+		if removed {
+			m.srv.mu.Lock()
+			delete(m.srv.entries, name)
+			delete(m.srv.entries, newDirName)
+			m.srv.mu.Unlock()
+			m.event(name, "", theirs[name])()
+			m.event(newDirName, "", theirs[newDirName])()
+			tell = m.rename(oldDirName, newDirName)
+		}
+		tell()
+		m.wfs.metaCache.WaitForEntryInvalidations()
+		if removed {
+			m.requireAt(fh, name)
+			continue
+		}
+		if path, _ := m.wfs.inodeToPath.GetPath(found); path != name {
+			t.Errorf("the directory is at %q", path)
+		}
+		if code := m.close(fh); code != fuse.EIO {
+			t.Errorf("close: %v, want EIO", code)
+		}
+		if !m.srv.stored(name).GetIsDirectory() || m.srv.stored(oldDirName+"/new") != nil {
+			t.Errorf("stored as %+v", m.srv.recorded())
+		}
+	}
+}
+
 // A program here removes the file while the directory is renamed: it is not put back.
 func TestRemovedNewFileDoesNotGoAlong(t *testing.T) {
 	m := newMovedDirTest(t, 0)

@@ -1141,9 +1141,10 @@ func (wfs *WFS) followDirectory(fh *FileHandle) {
 		return
 	}
 	// One that was only looked up there may be gone, with an earlier directory of the
-	// name. If it is not, the filer refuses this one.
+	// name. If it is not, the filer refuses this one. A directory that is gone has no
+	// number any more, and a program may work in one that has.
 	if holder, taken := wfs.inodeToPath.GetInode(now); taken && holder != fh.inode {
-		if _, open := wfs.fhMap.FindFileHandle(holder); !open {
+		if _, open := wfs.fhMap.FindFileHandle(holder); !open && wfs.inodeToPath.DirectoryNumber(holder) == 0 {
 			wfs.inodeToPath.RemovePathOf(holder, now)
 		}
 	}
