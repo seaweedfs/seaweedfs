@@ -13,7 +13,6 @@ import (
 	jwt "github.com/golang-jwt/jwt/v5"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
-	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/spf13/viper"
 )
 
@@ -393,46 +392,65 @@ type FilerJwtProvider func(isWrite bool) EncodedJwt
 // signing keys and the process-wide configuration applies. A file that sets
 // only one access level falls back to the process-wide key for the other.
 // A key too short for GODEBUG=fips140=only is an error.
+//
+// The provider re-reads the file at most once a second, as
+// FilerAdminTokenFromFile does, so a key rotation reaches it without a
+// restart. A file that can no longer be read, or that now holds a key or
+// lifetime it would refuse here, gives no token: it fails closed and never
+// signs with another configuration's key.
 func LoadFilerJwtFromFile(configFile string) (FilerJwtProvider, error) {
 	v, err := readSecurityFile(configFile)
 	if err != nil {
 		return nil, err
 	}
-
-	signingKey := SigningKey(v.GetString("jwt.filer_signing.key"))
-	readSigningKey := SigningKey(v.GetString("jwt.filer_signing.read.key"))
-	if len(signingKey) == 0 && len(readSigningKey) == 0 {
-		return nil, nil
-	}
-	signingKeyExpires := v.GetInt("jwt.filer_signing.expires_after_seconds")
-	readSigningKeyExpires := v.GetInt("jwt.filer_signing.read.expires_after_seconds")
-	if len(signingKey) == 0 || len(readSigningKey) == 0 {
-		gv := util.GetViper()
-		if len(signingKey) == 0 {
-			signingKey = SigningKey(gv.GetString("jwt.filer_signing.key"))
-			signingKeyExpires = gv.GetInt("jwt.filer_signing.expires_after_seconds")
-		}
-		if len(readSigningKey) == 0 {
-			readSigningKey = SigningKey(gv.GetString("jwt.filer_signing.read.key"))
-			readSigningKeyExpires = gv.GetInt("jwt.filer_signing.read.expires_after_seconds")
-		}
-	}
-	if err := util.CheckFips140HmacKeys([]string{"jwt.filer_signing.key", "jwt.filer_signing.read.key"}, []string{string(signingKey), string(readSigningKey)}); err != nil {
+	keys, err := filerClientKeysFrom(v)
+	if err != nil {
 		return nil, fmt.Errorf("security config %s: %v", configFile, err)
 	}
-	if signingKeyExpires < 0 || readSigningKeyExpires < 0 {
-		return nil, fmt.Errorf("jwt.filer_signing lifetimes must not be negative")
+	if len(keys.shared) == 0 && len(keys.read) == 0 {
+		return nil, nil
 	}
-	if signingKeyExpires == 0 {
-		signingKeyExpires = 10
+	if _, err := withProcessWideFilerKeys(keys); err != nil {
+		return nil, fmt.Errorf("security config %s: %v", configFile, err)
 	}
-	if readSigningKeyExpires == 0 {
-		readSigningKeyExpires = 60
-	}
-	return func(isWrite bool) EncodedJwt {
-		if isWrite {
-			return GenJwtForFilerServer(signingKey, signingKeyExpires)
+
+	file := &filerClientKeys{load: func() (filerKeySettings, error) {
+		v, err := readSecurityFile(configFile)
+		if err != nil {
+			// Parser errors can contain configuration values. Do not expose them.
+			return nil, errFilerClientConfig
 		}
-		return GenJwtForFilerServer(readSigningKey, readSigningKeyExpires)
+		return v, nil
+	}}
+	return func(isWrite bool) EncodedJwt {
+		keys, err := file.get()
+		if err == nil {
+			keys, err = withProcessWideFilerKeys(keys)
+		}
+		if err != nil {
+			return ""
+		}
+		return keys.httpToken(isWrite)
 	}, nil
+}
+
+// withProcessWideFilerKeys fills an access level a security file has no key
+// for with the process-wide key and lifetime, as security.toml holds them now.
+func withProcessWideFilerKeys(keys filerKeys) (filerKeys, error) {
+	if len(keys.shared) == 0 || len(keys.read) == 0 {
+		global, err := globalFilerClientKeys.get()
+		if err != nil {
+			return filerKeys{}, err
+		}
+		if len(keys.shared) == 0 {
+			keys.shared, keys.expires = global.shared, global.expires
+		}
+		if len(keys.read) == 0 {
+			keys.read, keys.readExpires = global.read, global.readExpires
+		}
+	}
+	if keys.expires < 0 || keys.readExpires < 0 {
+		return filerKeys{}, fmt.Errorf("jwt.filer_signing lifetimes must not be negative")
+	}
+	return keys, nil
 }

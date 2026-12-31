@@ -57,8 +57,6 @@ func ServeStdio(options *SFTPServiceOptions, u *user.User, rw io.ReadWriteCloser
 		options.DataCenter,
 		options.FilerGroup,
 		user.NewPrincipal(u),
-		options.FilerSigningKey,
-		options.FilerSigningExpiresAfter,
 		options.BucketsDir,
 	)
 	fs.downloads = newDownloads(options)

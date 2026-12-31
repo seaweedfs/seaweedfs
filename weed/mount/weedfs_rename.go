@@ -1463,7 +1463,7 @@ func (wfs *WFS) moveRenamedLocally(oldPath, newPath util.FullPath, event *filer_
 	var stamped *FileHandle
 	var stampBefore int64
 	if inode, found := wfs.inodeToPath.GetInode(oldPath); found && (fileInode == 0 || inode == fileInode) {
-		wfs.inodeToPath.NoteStored(inode, stamp)
+		wfs.inodeToPath.NoteStored(inode, stored.GetAttributes().GetInode(), stamp)
 		if fh, open := wfs.fhMap.FindFileHandle(inode); open {
 			stamped, stampBefore = fh, fh.renamedTsNs.Swap(stamp)
 		}

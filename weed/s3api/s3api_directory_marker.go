@@ -92,23 +92,32 @@ func (s3a *S3ApiServer) directoryKeyReadsVersion(bucket, object, versionId strin
 		return false, nil
 	case "":
 		versionsEntry, err := s3a.directoryKeyVersions(bucket, object)
-		if err != nil || !directoryKeyHoldsVersion(directory, versionsEntry) {
-			return false, err
-		}
-		if hasLatestVersionPointer(versionsEntry) {
-			return true, nil
-		}
-		// Only the folder's files tell whether there is a version.
-		latest, err := s3a.getLatestObjectVersion(bucket, object)
 		if err != nil {
-			if isObjectEntryMiss(err) {
-				err = nil
-			}
 			return false, err
 		}
-		return string(latest.Extended[s3_constants.ExtDeleteMarkerKey]) != "true", nil
+		return s3a.directoryKeyReadsVersionIn(bucket, object, directory, versionsEntry)
 	}
 	return s3a.isVersioningConfigured(bucket)
+}
+
+// directoryKeyReadsVersionIn reports whether the key object holds a version now,
+// with versionsEntry as its "<dir>/.versions" folder.
+func (s3a *S3ApiServer) directoryKeyReadsVersionIn(bucket, object string, directory, versionsEntry *filer_pb.Entry) (bool, error) {
+	if !directoryKeyHoldsVersion(directory, versionsEntry) {
+		return false, nil
+	}
+	if hasLatestVersionPointer(versionsEntry) {
+		return true, nil
+	}
+	// Only the folder's files tell whether there is a version.
+	latest, err := s3a.getLatestObjectVersion(bucket, object)
+	if err != nil {
+		if isObjectEntryMiss(err) {
+			err = nil
+		}
+		return false, err
+	}
+	return string(latest.Extended[s3_constants.ExtDeleteMarkerKey]) != "true", nil
 }
 
 // directoryKeyListEntry returns what a listing shows for the key "<dir>/" while it
@@ -146,23 +155,47 @@ func (s3a *S3ApiServer) directoryKeyListEntry(bucket, dir string, directory, ver
 // the version the key held until then, as a write in a suspended bucket does.
 func (s3a *S3ApiServer) makeDirectoryMarkerCurrent(bucket, object string) error {
 	versionsEntry, err := s3a.directoryKeyVersions(bucket, object)
-	if err != nil || versionsEntry == nil || !hasLatestVersionPointer(versionsEntry) {
+	if err != nil {
 		return err
 	}
-	resp, err := s3a.objectTxnOnFiler(s3a.objectWriteOwner(bucket, object), &filer_pb.ObjectTransactionRequest{
-		LockKey:   s3a.toFilerPath(bucket, object),
-		RouteKey:  s3a.objectRouteKey(bucket, object),
-		Mutations: s3a.suspendedNullFinalize(bucket, object),
-	})
-	switch {
-	case status.Code(err) == codes.Unimplemented:
-		// A filer that predates transactions takes the change under the object
-		// write lock, which the caller holds.
-		return s3a.updateIsLatestFlagsForSuspendedVersioning(bucket, object)
-	case err == nil && resp.Error != "":
-		return errors.New(resp.Error)
+	return s3a.makeDirectoryMarkerCurrentOver(bucket, object, versionsEntry)
+}
+
+// makeDirectoryMarkerCurrentOver does so for a marker that replaced what the key
+// held with versionsEntry as its "<dir>/.versions" folder. The PUT of a version does
+// not take the object write lock: one that was written since is the newer write, and
+// stays what the key holds.
+func (s3a *S3ApiServer) makeDirectoryMarkerCurrentOver(bucket, object string, versionsEntry *filer_pb.Entry) error {
+	replaced := versionsEntry.GetExtended()[s3_constants.ExtLatestVersionFileNameKey]
+	for range directoryMarkerRemoveAttempts {
+		if !hasLatestVersionPointer(versionsEntry) || !bytes.Equal(replaced, versionsEntry.Extended[s3_constants.ExtLatestVersionFileNameKey]) {
+			return nil
+		}
+		resp, err := s3a.objectTxnOnFiler(s3a.objectWriteOwner(bucket, object), &filer_pb.ObjectTransactionRequest{
+			LockKey:      s3a.toFilerPath(bucket, object),
+			RouteKey:     s3a.objectRouteKey(bucket, object),
+			ConditionKey: s3a.toFilerPath(bucket, object+s3_constants.VersionsFolder),
+			Condition:    entryUnchanged(versionsEntry),
+			Mutations:    s3a.suspendedNullFinalize(bucket, object),
+		})
+		switch {
+		case status.Code(err) == codes.Unimplemented:
+			// A filer that predates transactions takes the change under the object
+			// write lock, which the caller holds.
+			return s3a.updateIsLatestFlagsForSuspendedVersioning(bucket, object)
+		case err != nil:
+			return err
+		case resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED:
+			if versionsEntry, err = s3a.directoryKeyVersions(bucket, object); err != nil {
+				return err
+			}
+			continue
+		case resp.Error != "":
+			return errors.New(resp.Error)
+		}
+		return nil
 	}
-	return err
+	return errDirectoryMarkerChanged
 }
 
 // isDirectoryMarkerEntry reports whether a directory entry holds the marker of

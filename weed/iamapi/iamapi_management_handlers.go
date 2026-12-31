@@ -192,6 +192,9 @@ func validateAccessKeyStatus(status string) error {
 
 func (iama *IamApiServer) ListUsers(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) (resp *ListUsersResponse) {
 	resp = &ListUsersResponse{}
+	if !iamlib.ListsRootPath(values.Get("PathPrefix")) {
+		return resp
+	}
 	for _, ident := range s3cfg.Identities {
 		user := iamlib.NewUser(ident.Name)
 		resp.ListUsersResult.Users = append(resp.ListUsersResult.Users, &user)
@@ -199,13 +202,15 @@ func (iama *IamApiServer) ListUsers(s3cfg *iam_pb.S3ApiConfiguration, values url
 	return resp
 }
 
-func (iama *IamApiServer) ListAccessKeys(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) (resp *ListAccessKeysResponse) {
-	resp = &ListAccessKeysResponse{}
+func (iama *IamApiServer) ListAccessKeys(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) (*ListAccessKeysResponse, *IamError) {
+	resp := &ListAccessKeysResponse{}
 	userName := values.Get("UserName")
+	found := userName == ""
 	for _, ident := range s3cfg.Identities {
 		if userName != "" && userName != ident.Name {
 			continue
 		}
+		found = true
 		for _, cred := range ident.Credentials {
 			status := cred.Status
 			if status == "" {
@@ -218,7 +223,10 @@ func (iama *IamApiServer) ListAccessKeys(s3cfg *iam_pb.S3ApiConfiguration, value
 			)
 		}
 	}
-	return resp
+	if !found {
+		return resp, &IamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf(USER_DOES_NOT_EXIST, userName)}
+	}
+	return resp, nil
 }
 
 // GetAccessKeyLastUsed reports which user owns an access key. Key usage is not tracked,
@@ -606,21 +614,32 @@ func (iama *IamApiServer) DeleteUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, val
 		return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: err}
 	}
 
-	// Direct O(1) access to user's policy map using per-user index
-	if userPolicies := policies.InlinePolicies[userName]; userPolicies != nil {
-		delete(userPolicies, policyName)
-		// Note: userPolicies is a map, so the delete modifies the map in policies.InlinePolicies[userName]
-		if err := iama.s3ApiConfig.PutPolicies(&policies); err != nil {
-			return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: err}
-		}
+	// Without this policy there is nothing to delete, and the user keeps its actions,
+	// which can be from elsewhere.
+	if _, found := policies.InlinePolicies[userName][policyName]; !found {
+		return resp, &IamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf("the user policy with name %s cannot be found", policyName)}
 	}
+	delete(policies.InlinePolicies[userName], policyName)
 
 	// Recompute aggregated actions from remaining inline + managed policies
 	aggregatedActions, computeErr := computeAllActionsForUser(iama, userName, &policies, targetIdent, s3cfg)
 	if computeErr != nil {
-		glog.Warningf("Failed to recompute aggregated actions for user %s: %v; keeping existing actions", userName, computeErr)
-	} else {
-		targetIdent.Actions = aggregatedActions
+		return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: computeErr}
+	}
+	targetIdent.Actions = aggregatedActions
+
+	// The identity is written before the policy is deleted, so that a delete that fails
+	// half way still finds the policy when it is repeated. DoActions writes it again, for
+	// the S3 servers: they read the policies when they get the identity.
+	if cm := iama.targetedCredentialManager(userName); cm != nil {
+		if err := persistIdentity(context.Background(), cm, s3cfg, userName); err != nil {
+			return resp, &IamError{Code: s3api.CredentialErrToIamErrCode(err), Error: err}
+		}
+	} else if err := iama.s3ApiConfig.PutS3ApiConfiguration(s3cfg); err != nil {
+		return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: err}
+	}
+	if err := iama.s3ApiConfig.PutPolicies(&policies); err != nil {
+		return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: err}
 	}
 	return resp, nil
 }
@@ -743,6 +762,9 @@ func (iama *IamApiServer) DeletePolicy(s3cfg *iam_pb.S3ApiConfiguration, values 
 // ListPolicies lists all managed policies.
 func (iama *IamApiServer) ListPolicies(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) (resp *ListPoliciesResponse, iamError *IamError) {
 	resp = &ListPoliciesResponse{}
+	if !iamlib.ListsRootPath(values.Get("PathPrefix")) {
+		return resp, nil
+	}
 	policies := Policies{}
 	if err := iama.s3ApiConfig.GetPolicies(&policies); err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
 		return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: err}
@@ -1055,6 +1077,9 @@ func (iama *IamApiServer) ListAttachedUserPolicies(s3cfg *iam_pb.S3ApiConfigurat
 		if ident.Name != userName {
 			continue
 		}
+		if !iamlib.ListsRootPath(values.Get("PathPrefix")) {
+			return resp, nil
+		}
 		for _, policyName := range ident.PolicyNames {
 			name := policyName
 			arn := fmt.Sprintf("arn:aws:iam:::policy/%s", name)
@@ -1294,22 +1319,23 @@ func (iama *IamApiServer) UpdateAccessKey(s3cfg *iam_pb.S3ApiConfiguration, valu
 	return resp, &IamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf(USER_DOES_NOT_EXIST, userName)}
 }
 
-func (iama *IamApiServer) DeleteAccessKey(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) (resp *DeleteAccessKeyResponse) {
-	resp = &DeleteAccessKeyResponse{}
+func (iama *IamApiServer) DeleteAccessKey(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) (*DeleteAccessKeyResponse, *IamError) {
+	resp := &DeleteAccessKeyResponse{}
 	userName := values.Get("UserName")
 	accessKeyId := values.Get("AccessKeyId")
 	for _, ident := range s3cfg.Identities {
-		if userName == ident.Name {
-			for i, cred := range ident.Credentials {
-				if cred.AccessKey == accessKeyId {
-					ident.Credentials = append(ident.Credentials[:i], ident.Credentials[i+1:]...)
-					break
-				}
-			}
-			break
+		if userName != ident.Name {
+			continue
 		}
+		for i, cred := range ident.Credentials {
+			if cred.AccessKey == accessKeyId {
+				ident.Credentials = append(ident.Credentials[:i], ident.Credentials[i+1:]...)
+				return resp, nil
+			}
+		}
+		return resp, &IamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf("the access key with id %s for user %s cannot be found", accessKeyId, userName)}
 	}
-	return resp
+	return resp, &IamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf(USER_DOES_NOT_EXIST, userName)}
 }
 
 // handleImplicitUsername adds the name of the authenticated caller to values
@@ -1387,6 +1413,33 @@ func persistIdentity(ctx context.Context, cm *credential.CredentialManager, s3cf
 		return credential.ErrUserNotFound
 	}
 	return cm.UpdateUser(ctx, userName, ident)
+}
+
+// republishIdentity writes a user as it is stored by now, which brings the S3 servers up to
+// date, and reloads this one.
+func (iama *IamApiServer) republishIdentity(ctx context.Context, cm *credential.CredentialManager, userName string) error {
+	stored, err := cm.GetUser(ctx, userName)
+	if err != nil {
+		return err
+	}
+	if err := cm.UpdateUser(ctx, userName, stored); err != nil {
+		return err
+	}
+	if err := iama.iam.LoadS3ApiConfigurationFromCredentialManager(); err != nil {
+		glog.Warningf("Failed to reload IAM configuration: %v", err)
+	}
+	return nil
+}
+
+// reloadIfMissing reloads this server when there was nothing to delete: an earlier delete
+// may have been stored without the reload after it.
+func (iama *IamApiServer) reloadIfMissing(iamErr *IamError) {
+	if iama.iam == nil || iamErr.Code != iam.ErrCodeNoSuchEntityException {
+		return
+	}
+	if err := iama.iam.LoadS3ApiConfigurationFromCredentialManager(); err != nil {
+		glog.Warningf("Failed to reload IAM configuration: %v", err)
+	}
 }
 
 // persistGroupAction writes the one group that a group action changed in s3cfg through the
@@ -1573,7 +1626,11 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 		changed = false
 	case "ListAccessKeys":
 		iama.handleImplicitUsername(r, values)
-		response = iama.ListAccessKeys(s3cfg, values)
+		var err *IamError
+		if response, err = iama.ListAccessKeys(s3cfg, values); err != nil {
+			writeIamErrorResponse(w, r, reqID, err)
+			return
+		}
 		changed = false
 	case "GetAccessKeyLastUsed":
 		var err *IamError
@@ -1681,10 +1738,15 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 	case "DeleteAccessKey":
 		iama.handleImplicitUsername(r, values)
 		userName, accessKeyId := values.Get("UserName"), values.Get("AccessKeyId")
-		response = iama.DeleteAccessKey(s3cfg, values)
+		var iamErr *IamError
+		if response, iamErr = iama.DeleteAccessKey(s3cfg, values); iamErr != nil {
+			iama.reloadIfMissing(iamErr)
+			writeIamErrorResponse(w, r, reqID, iamErr)
+			return
+		}
 		// Targeted write: credentialManager.DeleteAccessKey removes the key from the one identity
-		// and propagates that identity alone. The handler answers 200 for a key or user it does
-		// not know, so a not-found from the store is the same no-op it always was.
+		// and propagates that identity alone. A not-found from the store means that another
+		// delete was first.
 		if cm := iama.targetedCredentialManager(userName); cm != nil {
 			err := cm.DeleteAccessKey(r.Context(), userName, accessKeyId)
 			if err != nil && !errors.Is(err, credential.ErrAccessKeyNotFound) && !errors.Is(err, credential.ErrUserNotFound) {
@@ -1750,6 +1812,12 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 		var err *IamError
 		response, err = iama.DeleteUserPolicy(s3cfg, values)
 		if err != nil {
+			// An earlier delete that failed in its last write may not have reached every server.
+			if cm := iama.targetedCredentialManager(userName); cm != nil && err.Code == iam.ErrCodeNoSuchEntityException {
+				if republishErr := iama.republishIdentity(r.Context(), cm, userName); republishErr != nil && !errors.Is(republishErr, credential.ErrUserNotFound) {
+					err = &IamError{Code: s3api.CredentialErrToIamErrCode(republishErr), Error: republishErr}
+				}
+			}
 			writeIamErrorResponse(w, r, reqID, err)
 			return
 		}
@@ -1966,6 +2034,7 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 		var err *IamError
 		response, err = iama.DeleteGroupPolicy(s3cfg, values)
 		if err != nil {
+			iama.reloadIfMissing(err)
 			writeIamErrorResponse(w, r, reqID, err)
 			return
 		}

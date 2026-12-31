@@ -95,6 +95,7 @@ func TestStreamCopyChunkRangeFallsBackToNextReplica(t *testing.T) {
 		http.Error(w, "disk error", http.StatusInternalServerError)
 	}))
 	defer failing.Close()
+	hanging := hangingServer(t)
 	// a closed server's port can be handed to a later test server
 	downURL := "http://127.0.0.1:1"
 	short := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -112,6 +113,7 @@ func TestStreamCopyChunkRangeFallsBackToNextReplica(t *testing.T) {
 		{"first replica misses the needle", []string{missing.URL, healthy.URL}, "", true},
 		{"first replica errors", []string{failing.URL, healthy.URL}, "", true},
 		{"first replica is down", []string{downURL, healthy.URL}, "", true},
+		{"first replica hangs", []string{hanging.URL, healthy.URL}, "", true},
 		{"healthy replica is last of three", []string{missing.URL, downURL, healthy.URL}, "", true},
 		{"first replica serves a shorter needle", []string{short.URL, healthy.URL}, "", true},
 		{"only replica serves a shorter needle", []string{short.URL}, fmt.Sprintf("of %d bytes", len(payload)), false},
@@ -146,8 +148,12 @@ func TestStreamCopyChunkRangeFallsBackToNextReplica(t *testing.T) {
 				FileId:   "1,test",
 				Location: &filer_pb.Location{Url: strings.TrimPrefix(destination.URL, "http://")},
 			}
+			start := time.Now()
 			err := (&S3ApiServer{}).streamCopyChunkRange(context.Background(), tc.sources,
 				assign.FileId, 0, int64(len(payload)), true, assign, nil, "")
+			if took := time.Since(start); took > 5*time.Second {
+				t.Errorf("the copy waited %v for a replica", took)
+			}
 			if tc.wantErr == "" && err != nil {
 				t.Fatalf("stream copy: %v", err)
 			}
@@ -159,6 +165,13 @@ func TestStreamCopyChunkRangeFallsBackToNextReplica(t *testing.T) {
 			}
 		})
 	}
+}
+
+// hangingServer takes requests and never answers.
+func hangingServer(t *testing.T) *httptest.Server {
+	hanging := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() }))
+	t.Cleanup(hanging.Close)
+	return hanging
 }
 
 // The buffered copy path (encrypted or rewritten chunks) reads the source the
@@ -203,13 +216,18 @@ func TestDownloadChunkDataFallsBackToNextReplica(t *testing.T) {
 	}{
 		{"first replica misses the needle", []string{missing.URL, healthy.URL}, false},
 		{"first replica breaks off mid-chunk", []string{truncated.URL, healthy.URL}, false},
+		{"first replica hangs", []string{hangingServer(t).URL, healthy.URL}, false},
 		{"first replica serves a shorter needle", []string{short.URL, healthy.URL}, false},
 		{"only replica serves a shorter needle", []string{short.URL}, true},
 		{"no replica has the needle", []string{missing.URL, missing.URL}, true},
 		{"no source location", nil, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			start := time.Now()
 			data, err := s3a.downloadChunkData(tc.sources, "1,test", 0, int64(len(payload)), nil)
+			if took := time.Since(start); took > 5*time.Second {
+				t.Errorf("the download waited %v for a replica", took)
+			}
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("download error=%v, wantErr=%v", err, tc.wantErr)
 			}
@@ -254,11 +272,16 @@ func TestDownloadChunkDataSkipsUndecryptableReplica(t *testing.T) {
 	}{
 		{"first replica serves a shorter needle", []string{short.URL, healthy.URL}, ""},
 		{"first replica serves a diverged needle", []string{diverged.URL, healthy.URL}, ""},
+		{"first replica hangs", []string{hangingServer(t).URL, healthy.URL}, ""},
 		{"only replica serves a shorter needle", []string{short.URL}, "do not decrypt"},
 		{"no replica decrypts", []string{diverged.URL, short.URL}, "do not decrypt"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			start := time.Now()
 			data, err := s3a.downloadChunkData(tc.sources, "1,test", 0, int64(len(plaintext)), key)
+			if took := time.Since(start); took > 5*time.Second {
+				t.Errorf("the download waited %v for a replica", took)
+			}
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("download error=%v, want it to mention %q", err, tc.wantErr)

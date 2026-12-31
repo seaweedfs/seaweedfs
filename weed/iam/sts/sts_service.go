@@ -562,6 +562,12 @@ func (s *STSService) lookupOIDCProviderForAccount(issuer, accountID string) (pro
 	return p, ok
 }
 
+// WebIdentityProvider returns the provider that validates the tokens of an issuer
+// for a role in the account, as lookupOIDCProviderForAccount selects it.
+func (s *STSService) WebIdentityProvider(issuer, accountID string) (providers.IdentityProvider, bool) {
+	return s.lookupOIDCProviderForAccount(issuer, accountID)
+}
+
 // SetTrustPolicyValidator sets the trust policy validator for role assumption validation
 func (s *STSService) SetTrustPolicyValidator(validator TrustPolicyValidator) {
 	s.trustPolicyValidator = validator

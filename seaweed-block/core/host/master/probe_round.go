@@ -25,7 +25,7 @@ import (
 // probeHub routes rounds to subscribed nodes and answers to open rounds.
 type probeHub struct {
 	mu     sync.Mutex
-	subs   map[string]map[chan *control.ProbeRound]struct{} // server id -> its streams
+	subs   map[string]map[chan *control.ProbeRound]string // server id -> its streams, each with the volume it asked for
 	rounds map[uint64]*openRound
 }
 
@@ -36,17 +36,18 @@ type openRound struct {
 }
 
 func newProbeHub() *probeHub {
-	return &probeHub{subs: map[string]map[chan *control.ProbeRound]struct{}{}, rounds: map[uint64]*openRound{}}
+	return &probeHub{subs: map[string]map[chan *control.ProbeRound]string{}, rounds: map[uint64]*openRound{}}
 }
 
-// subscribe opens a node's round stream; the returned cancel closes it.
-func (h *probeHub) subscribe(serverID string) (<-chan *control.ProbeRound, func()) {
+// subscribe opens a node's stream of the rounds of volumeID, or of every
+// volume when that is empty; the returned cancel closes it.
+func (h *probeHub) subscribe(serverID, volumeID string) (<-chan *control.ProbeRound, func()) {
 	ch := make(chan *control.ProbeRound, 16)
 	h.mu.Lock()
 	if h.subs[serverID] == nil {
-		h.subs[serverID] = map[chan *control.ProbeRound]struct{}{}
+		h.subs[serverID] = map[chan *control.ProbeRound]string{}
 	}
-	h.subs[serverID][ch] = struct{}{}
+	h.subs[serverID][ch] = volumeID
 	h.mu.Unlock()
 	return ch, func() {
 		h.mu.Lock()
@@ -90,7 +91,10 @@ func (h *probeHub) send(r *openRound, serverID, replicaID string, msg *control.P
 	defer h.mu.Unlock()
 	r.asked[replicaID] = serverID
 	sent := false
-	for ch := range h.subs[serverID] {
+	for ch, volumeID := range h.subs[serverID] {
+		if volumeID != "" && volumeID != r.volumeID {
+			continue
+		}
 		select {
 		case ch <- msg:
 			sent = true

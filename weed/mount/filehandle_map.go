@@ -208,7 +208,7 @@ func (i *FileHandleToInode) AcquireCreatedFileHandle(wfs *WFS, path util.FullPat
 		if named, found := wfs.inodeToPath.GetInode(path); !found || named != inode {
 			return false
 		}
-		fh.installCreated(entry, deferred, createTruncatedBy(in))
+		fh.installCreated(entry, deferred, in)
 		return true
 	})
 }

@@ -261,6 +261,9 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 	// response. A "private" canned ACL is the default and counts as no explicit ACL.
 	requestHasACL := hasExplicitBucketACL(r)
 
+	// Object Lock is set in the same call that creates the bucket.
+	objectLockEnabled := strings.EqualFold(r.Header.Get(s3_constants.AmzBucketObjectLockEnabled), "true")
+
 	// Whether ACLs count in the bucket, and who owns what others upload.
 	ownership := r.Header.Get(s3_constants.AmzObjectOwnership)
 	if ownership != "" && !s3_constants.ValidateOwnership(ownership) {
@@ -271,11 +274,23 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidBucketAclWithObjectOwnership)
 		return
 	}
-	// As in AWS, s3:CreateBucket alone does not allow setting the ownership.
-	if ownership != "" && s3a.iam.isEnabled() {
-		if _, allowed := s3a.userCanAdminBucket(r, bucket, "ownershipControls"); !allowed {
-			s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
-			return
+	// As in AWS, s3:CreateBucket alone does not allow these settings.
+	var subresources []string
+	if ownership != "" {
+		subresources = append(subresources, "ownershipControls")
+	}
+	if requestHasACL {
+		subresources = append(subresources, "acl")
+	}
+	if objectLockEnabled {
+		subresources = append(subresources, "object-lock", "versioning")
+	}
+	if s3a.iam.isEnabled() {
+		for _, subresource := range subresources {
+			if _, allowed := s3a.userCanAdminBucket(r, bucket, subresource); !allowed {
+				s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
+				return
+			}
 		}
 	}
 
@@ -347,10 +362,6 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 	if collectionExists {
 		glog.Warningf("PutBucketHandler: collection exists but bucket directory missing for %s, recovering by creating bucket directory", bucket)
 	}
-
-	// Check for x-amz-bucket-object-lock-enabled header BEFORE creating bucket
-	// This allows us to create the bucket with Object Lock configuration atomically
-	objectLockEnabled := strings.EqualFold(r.Header.Get(s3_constants.AmzBucketObjectLockEnabled), "true")
 
 	// Capture any Object Lock configuration error from within the callback
 	// The mkdir callback doesn't support returning errors, so we capture it here
@@ -1043,7 +1054,8 @@ func buildResourceARN(bucket, object string) string {
 }
 
 // AuthWithPublicRead allows anonymous reads granted by bucket policies or ACLs,
-// deferring object ACL decisions until the GET/HEAD handler selects its entry.
+// deferring object ACL decisions until the GET/HEAD handler selects its entry. A
+// caller with credentials that allow no more may read what everyone may.
 func (s3a *S3ApiServer) AuthWithPublicRead(handler http.HandlerFunc, action Action) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		bucket, object := s3_constants.GetBucketAndObject(r)
@@ -1109,7 +1121,7 @@ func (s3a *S3ApiServer) AuthWithPublicRead(handler http.HandlerFunc, action Acti
 
 		// For all authenticated requests and anonymous requests to non-public buckets,
 		// use normal IAM auth to enforce policies
-		s3a.iam.Auth(handler, action)(w, r)
+		s3a.iam.authOrPublic(handler, action, s3a.publicRead)(w, r)
 	}
 }
 

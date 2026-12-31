@@ -13,6 +13,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 // mockIamS3ApiConfig is a mock for testing
@@ -564,6 +566,59 @@ func TestAttachUserPolicy(t *testing.T) {
 	_, iamErr = iama.AttachUserPolicy(s3cfg, values)
 	assert.NotNil(t, iamErr)
 	assert.Equal(t, iam.ErrCodeNoSuchEntityException, iamErr.Code)
+}
+
+// The delete of an access key or a policy that is not there is an error, and changes
+// nothing. That of a policy took the actions away that the user had from elsewhere.
+func TestDeleteOfWhatIsNotThere(t *testing.T) {
+	document := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:Get*","Resource":"arn:aws:s3:::b/*"}]}`
+	iama := newTestIamApiServer(Policies{})
+	s3cfg := &iam_pb.S3ApiConfiguration{
+		Identities: []*iam_pb.Identity{
+			{Name: "alice", Actions: []string{"Read", "Write"}, Credentials: []*iam_pb.Credential{{AccessKey: "AKIATESTFAKEKEY00001"}}},
+			{Name: "bob"},
+		},
+		Groups: []*iam_pb.Group{{Name: "group"}},
+	}
+	_, iamErr := iama.PutUserPolicy(s3cfg, url.Values{"UserName": {"bob"}, "PolicyName": {"p"}, "PolicyDocument": {document}})
+	require.Nil(t, iamErr)
+	_, iamErr = iama.PutGroupPolicy(s3cfg, url.Values{"GroupName": {"group"}, "PolicyName": {"p"}, "PolicyDocument": {document}})
+	require.Nil(t, iamErr)
+	before := proto.Clone(s3cfg)
+
+	deleteUserPolicy := func(user, policy string) *IamError {
+		_, err := iama.DeleteUserPolicy(s3cfg, url.Values{"UserName": {user}, "PolicyName": {policy}})
+		return err
+	}
+	deleteGroupPolicy := func(policy string) *IamError {
+		_, err := iama.DeleteGroupPolicy(s3cfg, url.Values{"GroupName": {"group"}, "PolicyName": {policy}})
+		return err
+	}
+	deleteAccessKey := func(user, key string) *IamError {
+		_, err := iama.DeleteAccessKey(s3cfg, url.Values{"UserName": {user}, "AccessKeyId": {key}})
+		return err
+	}
+	_, listErr := iama.ListAccessKeys(s3cfg, url.Values{"UserName": {"nobody"}})
+	for name, err := range map[string]*IamError{
+		"policy of a user without one":  deleteUserPolicy("alice", "p"),
+		"another policy of a user":      deleteUserPolicy("bob", "q"),
+		"another policy of a group":     deleteGroupPolicy("q"),
+		"another access key":            deleteAccessKey("alice", "AKIATESTFAKEKEY99999"),
+		"access key of another user":    deleteAccessKey("bob", "AKIATESTFAKEKEY00001"),
+		"access key of no user":         deleteAccessKey("nobody", "AKIATESTFAKEKEY00001"),
+		"list of access keys of nobody": listErr,
+	} {
+		require.NotNil(t, err, name)
+		require.Equal(t, iam.ErrCodeNoSuchEntityException, err.Code, name)
+	}
+	require.True(t, proto.Equal(before, s3cfg), "got %v", s3cfg)
+
+	require.Nil(t, deleteUserPolicy("bob", "p"))
+	require.Nil(t, deleteGroupPolicy("p"))
+	require.Nil(t, deleteAccessKey("alice", "AKIATESTFAKEKEY00001"))
+	require.NotNil(t, deleteUserPolicy("bob", "p"))
+	require.NotNil(t, deleteGroupPolicy("p"))
+	require.NotNil(t, deleteAccessKey("alice", "AKIATESTFAKEKEY00001"))
 }
 
 func TestManagedPolicyActionsPreservedAcrossInlineMutations(t *testing.T) {

@@ -462,6 +462,9 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 		// has, so of those sent none is folded and none is garbage. A caller
 		// that demands something of the entry it sends has that one stored.
 		ctx = filer.WithAddedLink(ctx, req.LinkMustExist)
+		if req.LinkMustExist && !req.IsMoved {
+			ctx = filer.WithLinkCountRead(ctx, req.Entry.HardLinkCounter) // LinkEntry on this filer
+		}
 	} else {
 		chunks, garbage, err2 = fs.cleanupChunks(ctx, string(fullpath), nil, replaced, req.Entry, req.ExpectedCollection)
 	}
@@ -1649,8 +1652,8 @@ func (fs *FilerServer) applyRecomputeLatest(ctx context.Context, m *filer_pb.Obj
 			return true, nil
 		}
 		if s3Versions {
-			id, ok := strings.CutPrefix(entry.Name(), "v_")
-			if !ok || id == "" || entry.IsDirectory() {
+			id := s3lifecycle.VersionIDOfFile(entry.Name(), entry.Extended)
+			if id == "" || entry.IsDirectory() {
 				return true, nil
 			}
 			if chosen == nil || s3lifecycle.CompareVersionIds(id, chosenID) < 0 {
@@ -1803,6 +1806,9 @@ func (fs *FilerServer) findNullVersion(ctx context.Context, versionsDir util.Ful
 			err = nil
 		}
 		return nil, nil, err
+	}
+	if s3lifecycle.VersionIDOfFile(marker.Name(), marker.Extended) == "" {
+		return nil, nil, nil
 	}
 	return nil, marker, nil
 }
