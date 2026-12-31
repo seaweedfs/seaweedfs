@@ -805,22 +805,24 @@ func (wfs *WFS) sameApartFromLink(stored, base *filer_pb.Entry) bool {
 // an unlink whose answer was lost, and its position with it. The content is no
 // newer than what is cached then, but the count is. A count set meanwhile can be
 // from before the unlink, and no event of the mount's own unlink follows: the
-// filer is asked again.
-func (wfs *WFS) takeHardLinkCount(ctx context.Context, path util.FullPath, hardLinkId []byte, ctime time.Time) {
+// filer is asked again. It reports whether the filer answered.
+func (wfs *WFS) takeHardLinkCount(ctx context.Context, path util.FullPath, hardLinkId []byte, ctime time.Time) (answered bool) {
 	for range 3 {
 		before := wfs.metaCache.LinkCountState(ctx, path, hardLinkId)
 		entry, tsNs, signature, err := filer_pb.GetEntry(ctx, wfs, path)
 		if err != nil || entry == nil || !bytes.Equal(entry.HardLinkId, hardLinkId) || tsNs == 0 && signature != 0 {
-			return
+			return answered
 		}
+		answered = true
 		taken, err := wfs.metaCache.TakeHardLinkCount(ctx, path, hardLinkId, entry.HardLinkCounter, ctime, before)
 		if err != nil {
 			glog.V(4).Infof("link count of %s: %v", path, err)
 		}
 		if taken {
-			return
+			break
 		}
 	}
+	return answered
 }
 
 // syncHardLinkSiblings refreshes every sibling link of the given inode from
@@ -852,6 +854,7 @@ func (wfs *WFS) syncHardLinkSiblings(ctx context.Context, inode uint64, authorit
 	// stall every other link operation on this group.
 	ctx, cancel := context.WithTimeout(ctx, metadataFlushTimeout)
 	defer cancel()
+	counted := false // by the filer, for all names
 	for _, p := range paths {
 		if _, skipped := skip[p]; skipped {
 			continue
@@ -859,8 +862,8 @@ func (wfs *WFS) syncHardLinkSiblings(ctx context.Context, inode uint64, authorit
 		if sibling, _, err := wfs.metaCache.FindEntry(ctx, p); err != nil || sibling == nil {
 			continue
 		}
-		if versionTsNs == 0 {
-			wfs.takeHardLinkCount(ctx, p, authoritativeEntry.HardLinkId, ctime)
+		if versionTsNs == 0 && wfs.takeHardLinkCount(ctx, p, authoritativeEntry.HardLinkId, ctime) {
+			counted = true
 		}
 		// Refresh the sibling from the filer rather than stamping the cached
 		// copy: the cache may predate an in-flight event of its own, and
@@ -893,7 +896,7 @@ func (wfs *WFS) syncHardLinkSiblings(ctx context.Context, inode uint64, authorit
 		// keeps its version — a newer in-flight event still lands and corrects
 		// it, while a replayed older delete stays fenced instead of removing a
 		// live link. A count not known leaves it to that event.
-		if authoritativeEntry.HardLinkCounter < 1 {
+		if counted || authoritativeEntry.HardLinkCounter < 1 {
 			continue
 		}
 		if err := wfs.metaCache.UpdateHardLinkCount(ctx, p, authoritativeEntry.HardLinkId, authoritativeEntry.HardLinkCounter, ctime, versionTsNs); err != nil {

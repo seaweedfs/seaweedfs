@@ -389,6 +389,33 @@ func TestUnlinkWithoutAnAnswerCountsTheLinks(t *testing.T) {
 			}
 			lose(t, wfs, fake, "tmp")
 		}, 1},
+		{"after another client's unlink not heard of", func(t *testing.T, wfs *WFS, fake *hardLinkFiler) {
+			if _, err := fake.DeleteEntry(context.Background(), &filer_pb.DeleteEntryRequest{Directory: "/", Name: "b"}); err != nil {
+				t.Fatal(err)
+			}
+			lose(t, wfs, fake, "tmp")
+		}, 1},
+		{"after another client's link not heard of, and the next lookup fails", func(t *testing.T, wfs *WFS, fake *hardLinkFiler) {
+			unlink(t, wfs, "b")
+			fake.mu.Lock()
+			linked := fake.resolve("a")
+			linked.Name = "c"
+			linked.HardLinkCounter++
+			fake.store(linked)
+			fake.mu.Unlock()
+			var once sync.Once
+			fake.lookupAnswered = func(name string) {
+				if name != "a" {
+					return
+				}
+				once.Do(func() {
+					fake.mu.Lock()
+					defer fake.mu.Unlock()
+					fake.failName, fake.failLookups = "a", 1
+				})
+			}
+			lose(t, wfs, fake, "tmp")
+		}, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			wfs, fake, fh, inode := openLinkTestFile(t)
