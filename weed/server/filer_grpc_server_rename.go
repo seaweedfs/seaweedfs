@@ -151,8 +151,20 @@ func (fs *FilerServer) lockLinksAt(ctx context.Context, intention string, hardLi
 		return ctx, func() {}, err
 	}
 	if folder && len(hardLinkId) == 0 && fs.filer.LocksBeforeTransaction() {
+		// A rename that cannot run again (retryableRename) needs the locks of
+		// the files that the folder may get, too.
+		once := slices.ContainsFunc(paths, func(p util.FullPath) bool {
+			return fs.filer.IsUnderRemoteMount(p) || !fs.filer.DefaultStoreHolds(p)
+		})
 		var unlockFiles func()
-		if held, unlockFiles, _, err = fs.lockFilesIn(held, paths[0]); err != nil {
+		var entries []*filer.Entry
+		withTarget := held
+		if held, unlockFiles, entries, err = fs.lockFilesIn(withTarget, paths[0], once); err == nil &&
+			slices.ContainsFunc(entries, func(entry *filer.Entry) bool { return entry.Remote != nil }) {
+			unlockFiles()
+			held, unlockFiles, _, err = fs.lockFilesIn(withTarget, paths[0], true)
+		}
+		if err != nil {
 			unlockFirst()
 			return ctx, func() {}, err
 		}
@@ -195,8 +207,9 @@ func (fs *FilerServer) linksAt(ctx context.Context, paths []util.FullPath) (link
 
 // lockFilesIn takes the locks that keep the files in dir, which a rename moves,
 // from getting their first link. It returns what is in dir by then, or nil if
-// it is to be listed: the locks are those of any file then, or filers share none.
-func (fs *FilerServer) lockFilesIn(ctx context.Context, dir util.FullPath) (held context.Context, unlock func(), entries []*filer.Entry, err error) {
+// it is to be listed: the locks are those of any file then, as with all, or
+// filers share none.
+func (fs *FilerServer) lockFilesIn(ctx context.Context, dir util.FullPath, all bool) (held context.Context, unlock func(), entries []*filer.Entry, err error) {
 	held, unlock = ctx, func() {}
 	if !fs.ringPeerSharesStore() || !fs.filer.SharesLinkLock(ctx) {
 		return held, unlock, nil, nil
@@ -208,7 +221,7 @@ func (fs *FilerServer) lockFilesIn(ctx context.Context, dir util.FullPath) (held
 			return ctx, func() {}, nil, err
 		}
 		var ids []filer.HardLinkId
-		if hasMore {
+		if hasMore || all {
 			ids, entries = filer.AllFirstLinkLocks(dir), nil
 		}
 		for _, entry := range entries {
@@ -217,7 +230,7 @@ func (fs *FilerServer) lockFilesIn(ctx context.Context, dir util.FullPath) (held
 			}
 		}
 		if !slices.ContainsFunc(ids, func(id filer.HardLinkId) bool { return !filer.HoldsLink(held, id) }) {
-			if len(entries) == 0 && !hasMore {
+			if len(entries) == 0 && !hasMore && !all {
 				entries = []*filer.Entry{}
 			}
 			return held, unlock, entries, nil
@@ -1175,7 +1188,7 @@ func (fs *FilerServer) moveFolderSubEntries(ctx context.Context, stream filer_pb
 
 	glog.V(1).Infof("moving folder %s => %s", currentDirPath, newDirPath)
 
-	ctx, unlock, all, err := fs.lockFilesIn(ctx, currentDirPath)
+	ctx, unlock, all, err := fs.lockFilesIn(ctx, currentDirPath, false)
 	if err != nil {
 		return err
 	}
