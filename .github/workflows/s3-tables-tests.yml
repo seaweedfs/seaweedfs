@@ -18,7 +18,7 @@ on:
       - '.github/workflows/s3-tables-tests.yml'
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}${{ (github.event_name == 'schedule' || (github.event.action == 'labeled' && github.event.label.name != 'full-ci')) && format('-{0}', github.run_id) || '' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')) }}
 
 permissions:
@@ -30,7 +30,7 @@ jobs:
     name: S3 Tables Integration Tests
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    if: github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'full-ci') && (github.event.action != 'labeled' || github.event.label.name == 'full-ci'))
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     
     steps:
       - name: Check out code
@@ -96,7 +96,7 @@ jobs:
     name: Iceberg Catalog Integration Tests
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    if: github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'full-ci') && (github.event.action != 'labeled' || github.event.label.name == 'full-ci'))
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     
     steps:
       - name: Check out code
@@ -162,7 +162,7 @@ jobs:
     name: Trino Iceberg Catalog Integration Tests
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    if: github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'full-ci') && (github.event.action != 'labeled' || github.event.label.name == 'full-ci'))
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     
     steps:
       - name: Check out code
@@ -237,7 +237,7 @@ jobs:
     name: Dremio Iceberg Catalog Integration Tests
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    if: github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'full-ci') && (github.event.action != 'labeled' || github.event.label.name == 'full-ci'))
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
 
     steps:
       - name: Check out code
@@ -315,7 +315,7 @@ jobs:
     name: Doris Iceberg Catalog Integration Tests
     runs-on: ubuntu-24.04
     timeout-minutes: 35
-    if: github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'full-ci') && (github.event.action != 'labeled' || github.event.label.name == 'full-ci'))
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
 
     steps:
       - name: Check out code
@@ -403,7 +403,7 @@ jobs:
             tag: "25.8"
           - clickhouse-image: clickhouse/clickhouse-server:latest
             tag: latest
-    if: github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'full-ci') && (github.event.action != 'labeled' || github.event.label.name == 'full-ci'))
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
 
     steps:
       - name: Check out code
@@ -495,7 +495,7 @@ jobs:
             tag: "v0.10.1"
           - olake-image: olakego/source-postgres:latest
             tag: latest
-    if: github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'full-ci') && (github.event.action != 'labeled' || github.event.label.name == 'full-ci'))
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
 
     steps:
       - name: Check out code
@@ -599,7 +599,7 @@ jobs:
     name: Polaris Integration Tests
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    if: github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'full-ci') && (github.event.action != 'labeled' || github.event.label.name == 'full-ci'))
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
 
     steps:
       - name: Check out code
@@ -672,7 +672,7 @@ jobs:
     name: Spark Iceberg Catalog Integration Tests
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    if: github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'full-ci') && (github.event.action != 'labeled' || github.event.label.name == 'full-ci'))
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     
     steps:
       - name: Check out code
@@ -753,7 +753,7 @@ jobs:
     name: RisingWave Catalog Integration Tests
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    if: github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'full-ci') && (github.event.action != 'labeled' || github.event.label.name == 'full-ci'))
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     
     steps:
       - name: Check out code
@@ -829,7 +829,7 @@ jobs:
     name: STS Integration Tests
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    if: github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'full-ci') && (github.event.action != 'labeled' || github.event.label.name == 'full-ci'))
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     
     steps:
       - name: Check out code
@@ -929,7 +929,7 @@ jobs:
     name: Lakekeeper Integration Tests
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    if: github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'full-ci') && (github.event.action != 'labeled' || github.event.label.name == 'full-ci'))
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     
     steps:
       - name: Check out code
@@ -994,7 +994,7 @@ jobs:
     name: Unity Catalog Integration Tests
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    if: github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'full-ci') && (github.event.action != 'labeled' || github.event.label.name == 'full-ci'))
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
 
     steps:
       - name: Check out code
@@ -1072,7 +1072,7 @@ jobs:
     name: LanceDB Namespace Integration Tests
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    if: github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'full-ci') && (github.event.action != 'labeled' || github.event.label.name == 'full-ci'))
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
 
     steps:
       - name: Check out code
@@ -1147,7 +1147,7 @@ jobs:
     name: Table Lifecycle Integration Tests
     runs-on: ubuntu-24.04
     timeout-minutes: 40
-    if: github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'full-ci') && (github.event.action != 'labeled' || github.event.label.name == 'full-ci'))
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
 
     steps:
       - name: Check out code
@@ -1217,7 +1217,7 @@ jobs:
     name: DuckDB Lance Integration Tests
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    if: github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'full-ci') && (github.event.action != 'labeled' || github.event.label.name == 'full-ci'))
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
 
     steps:
       - name: Check out code
@@ -1297,7 +1297,7 @@ jobs:
     name: Spark Lance Namespace Integration Tests
     runs-on: ubuntu-24.04
     timeout-minutes: 40
-    if: github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'full-ci') && (github.event.action != 'labeled' || github.event.label.name == 'full-ci'))
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
 
     steps:
       - name: Check out code
@@ -1376,7 +1376,7 @@ jobs:
     name: S3 Tables Build Verification
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    if: github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'full-ci') && (github.event.action != 'labeled' || github.event.label.name == 'full-ci'))
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     
     steps:
       - name: Check out code
@@ -1443,7 +1443,7 @@ jobs:
     name: S3 Tables Format Check
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    if: github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'full-ci') && (github.event.action != 'labeled' || github.event.label.name == 'full-ci'))
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     
     steps:
       - name: Check out code
@@ -1496,7 +1496,7 @@ jobs:
     name: S3 Tables Go Vet Check
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    if: github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'full-ci') && (github.event.action != 'labeled' || github.event.label.name == 'full-ci'))
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     
     steps:
       - name: Check out code

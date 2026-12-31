@@ -30,7 +30,7 @@ on:
       - 'test/s3/sse/**'
   
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}${{ (github.event_name == 'schedule' || (github.event.action == 'labeled' && github.event.label.name != 'full-ci')) && format('-{0}', github.run_id) || '' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')) }}
 
 permissions:
@@ -48,7 +48,7 @@ jobs:
     strategy:
       matrix:
         test-type: ["quick", "comprehensive"]
-    if: github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'full-ci') && (github.event.action != 'labeled' || github.event.label.name == 'full-ci'))
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     
     steps:
       - name: Check out code
@@ -121,7 +121,7 @@ jobs:
     name: S3 SSE Compatibility Test
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    if: github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'full-ci') && (github.event.action != 'labeled' || github.event.label.name == 'full-ci'))
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     
     steps:
       - name: Check out code
@@ -171,7 +171,7 @@ jobs:
     name: S3 SSE Metadata Persistence Test
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    if: github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'full-ci') && (github.event.action != 'labeled' || github.event.label.name == 'full-ci'))
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     
     steps:
       - name: Check out code
@@ -222,7 +222,7 @@ jobs:
     name: S3 SSE Copy Operations Test  
     runs-on: ubuntu-24.04
     timeout-minutes: 25
-    if: github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'full-ci') && (github.event.action != 'labeled' || github.event.label.name == 'full-ci'))
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     
     steps:
       - name: Check out code
@@ -273,7 +273,7 @@ jobs:
     name: S3 SSE Multipart Upload Test
     runs-on: ubuntu-24.04
     timeout-minutes: 25
-    if: github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'full-ci') && (github.event.action != 'labeled' || github.event.label.name == 'full-ci'))
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     
     steps:
       - name: Check out code
@@ -375,7 +375,7 @@ jobs:
     name: S3 Volume Encryption Test
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    if: github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'full-ci') && (github.event.action != 'labeled' || github.event.label.name == 'full-ci'))
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     
     steps:
       - name: Check out code

@@ -44,7 +44,7 @@ on:
       - '.github/workflows/s3-snowflake-tests.yml'
 
 concurrency:
-  group: ${{ github.event.pull_request.number || github.ref }}/s3-snowflake-tests${{ (github.event_name == 'schedule' || (github.event.action == 'labeled' && github.event.label.name != 'full-ci')) && format('-{0}', github.run_id) || '' }}
+  group: ${{ github.event.pull_request.number || github.ref }}/s3-snowflake-tests${{ github.event_name == 'schedule' && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 permissions:
@@ -57,7 +57,7 @@ jobs:
     timeout-minutes: 30
     env:
       WORK_DIR: /tmp/seaweedfs-snowflake-tests
-    if: github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'full-ci') && (github.event.action != 'labeled' || github.event.label.name == 'full-ci'))
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     steps:
       - name: Check out code
         uses: actions/checkout@v7

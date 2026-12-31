@@ -24,7 +24,7 @@ on:
       - '.github/workflows/s3-listing-study-tests.yml'
 
 concurrency:
-  group: ${{ github.event.pull_request.number || github.ref }}/s3-listing-study-tests${{ (github.event_name == 'schedule' || (github.event.action == 'labeled' && github.event.label.name != 'full-ci')) && format('-{0}', github.run_id) || '' }}
+  group: ${{ github.event.pull_request.number || github.ref }}/s3-listing-study-tests${{ github.event_name == 'schedule' && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 permissions:
@@ -38,7 +38,7 @@ jobs:
     defaults:
       run:
         working-directory: test/s3/listing_study
-    if: github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'full-ci') && (github.event.action != 'labeled' || github.event.label.name == 'full-ci'))
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     steps:
       - name: Check out code
         uses: actions/checkout@v7
