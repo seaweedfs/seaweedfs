@@ -235,3 +235,28 @@ func TestOneFilerGroupDoesNotStandInForAnother(t *testing.T) {
 		require.NoError(t, err)
 	}
 }
+
+// A detector that is stuck in one group does not hold up the next one.
+func TestDetectionTimeoutFreesTheDetector(t *testing.T) {
+	p, err := New(Options{})
+	require.NoError(t, err)
+	defer p.Shutdown()
+	require.NoError(t, p.store.SaveDescriptor("s3_lifecycle", &plugin_pb.JobTypeDescriptor{
+		JobType:              "s3_lifecycle",
+		AdminRuntimeDefaults: &plugin_pb.AdminRuntimeDefaults{Enabled: true, DetectionTimeoutSeconds: 1},
+	}))
+	session := newDetectorSession(p, "worker-a", "s3_lifecycle")
+	stuck := make(chan struct{})
+	defer close(stuck)
+	answerDetections(t, p, session, func(request *plugin_pb.RunDetectionRequest) (*plugin_pb.DetectionComplete, []*plugin_pb.JobProposal) {
+		<-stuck
+		return &plugin_pb.DetectionComplete{Success: true}, nil
+	})
+	start := time.Now()
+	_, err = p.RunDetectionWithReport(t.Context(), "s3_lifecycle", contextOfFilerGroups("g1"), 10)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Less(t, time.Since(start), 10*time.Second, "the timeout of the descriptor applies")
+	p.detectorLeaseMu.Lock()
+	defer p.detectorLeaseMu.Unlock()
+	require.Empty(t, p.detectorLeases["s3_lifecycle"])
+}

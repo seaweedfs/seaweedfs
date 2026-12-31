@@ -97,7 +97,7 @@ func (r *Plugin) runDetectionPerFilerGroup(
 	maxResults int32,
 	avoid *streamSession,
 ) (*DetectionReport, error) {
-	adminRuntime, _, _, err := r.loadJobTypeConfigPayload(jobType)
+	adminRuntime, err := r.resolvedAdminRuntime(jobType)
 	if err != nil {
 		return nil, err
 	}
@@ -138,6 +138,10 @@ func (r *Plugin) runDetectionPerFilerGroup(
 		}
 		merged.RequestID, merged.WorkerID = report.RequestID, report.WorkerID
 		if err != nil {
+			if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+				// The worker may still be busy with this group.
+				r.clearDetectorLease(jobType, report.WorkerID)
+			}
 			errs = append(errs, fmt.Errorf("filer group %q: %w", filerGroup, err))
 			continue
 		}
@@ -223,6 +227,20 @@ func (r *Plugin) executionConcurrency(jobType string, configured int, filerGroup
 		return max(1, configured)
 	}
 	return max(1, min(filerGroups, r.registry.CountCapableExecutors(jobType), maxScheduledExecutionConcurrency))
+}
+
+// resolvedAdminRuntime is the configuration of a job type with the defaults of its
+// descriptor for what is not set, as the scheduler uses it.
+func (r *Plugin) resolvedAdminRuntime(jobType string) (*plugin_pb.AdminRuntimeConfig, error) {
+	cfg, err := r.store.LoadJobTypeConfig(jobType)
+	if err != nil {
+		return nil, err
+	}
+	descriptor, err := r.store.LoadDescriptor(jobType)
+	if err != nil {
+		return nil, err
+	}
+	return deriveSchedulerAdminRuntime(cfg, descriptor), nil
 }
 
 // concurrentJobs is how many jobs of a type can run at once in the cluster.
