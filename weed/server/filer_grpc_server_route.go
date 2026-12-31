@@ -116,7 +116,9 @@ func (fs *FilerServer) linkablesAtOwner(ctx context.Context, fullpath util.FullP
 // createEntryOverLinkable is filer.CreateEntry for a caller that has authorized
 // the entry and holds its path until unlock. The write goes to the write owner
 // of the path if it has to (linkablesAtOwner), without this filer's lock.
-func (fs *FilerServer) createEntryOverLinkable(ctx context.Context, unlock func(), entry, existing *filer.Entry, exclusive, skipParents bool, maxFilenameLength uint32) (forwarded bool, err error) {
+// unlocked reports that the caller does not hold the path any more: a rename
+// can hide an entry stored in spite of err.
+func (fs *FilerServer) createEntryOverLinkable(ctx context.Context, unlock func(), entry, existing *filer.Entry, exclusive, skipParents bool, maxFilenameLength uint32) (unlocked bool, err error) {
 	create := func(ctx context.Context) error {
 		return fs.filer.CreateEntry(ctx, entry, existing, exclusive, false, nil, skipParents, maxFilenameLength)
 	}
@@ -129,11 +131,13 @@ func (fs *FilerServer) createEntryOverLinkable(ctx context.Context, unlock func(
 	unlock()
 	dir, _ := entry.DirAndName()
 	key := entryRouteKey(entry.FullPath)
-	forwarded, err = fs.forwardToWriteOwner(ctx, key, func(owner pb.ServerAddress) error {
+	forwarded, err := fs.forwardToWriteOwner(ctx, key, func(owner pb.ServerAddress) error {
+		req := &filer_pb.CreateEntryRequest{
+			Directory: dir, Entry: entry.ToProtoEntry(), SkipCheckParentDirectory: skipParents, Fsync: filer.SyncWrite(ctx),
+		}
+		fs.moveCreate(req, owner)
 		return fs.callWriteOwner(ctx, false, key, owner, func(client filer_pb.SeaweedFilerClient) error {
-			return filer_pb.CreateEntry(fs.peerContext(ctx), client, &filer_pb.CreateEntryRequest{
-				Directory: dir, Entry: entry.ToProtoEntry(), IsMoved: true, SkipCheckParentDirectory: skipParents, Fsync: filer.SyncWrite(ctx),
-			})
+			return filer_pb.CreateEntry(fs.peerContext(ctx), client, req)
 		})
 	})
 	if forwarded {
@@ -142,7 +146,7 @@ func (fs *FilerServer) createEntryOverLinkable(ctx context.Context, unlock func(
 	relock, waited := fs.lockEntryWrite("CreateEntry", entry.FullPath)
 	defer relock()
 	skipParents = skipParents && !waited
-	return false, create(ctx)
+	return true, create(ctx)
 }
 
 // forwardDeleteEntry sends the delete to its write owner. handled=false means

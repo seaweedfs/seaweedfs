@@ -357,11 +357,10 @@ func (fs *FilerServer) createExtractedEntry(ctx context.Context, entry *filer.En
 	unlock, _ := fs.lockEntryWrite("extractZip", entry.FullPath)
 	unlockPath := sync.OnceFunc(unlock)
 	defer unlockPath()
-	forwarded, err := fs.createEntryOverLinkable(context.WithoutCancel(ctx), unlockPath, entry, nil, false, false, so.MaxFileNameLength)
-	if err != nil && !forwarded {
+	unlocked, err := fs.createEntryOverLinkable(context.WithoutCancel(ctx), unlockPath, entry, nil, false, false, so.MaxFileNameLength)
+	if err != nil && !unlocked {
 		// The store can return an error after committing the entry. Without the
-		// lock, a rename could hide the stored entry from this check. The owner of
-		// a forwarded one may still commit it.
+		// lock, a rename could hide the stored entry from this check.
 		fs.filer.DeleteUncommittedChunks(ctx, fs.uploadedChunksNotReferenced(ctx, entry.FullPath, entry.GetChunks()))
 	}
 	return err
