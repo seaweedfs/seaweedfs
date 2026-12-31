@@ -322,35 +322,16 @@ func expandVersionsDir(ctx context.Context, client filer_pb.SeaweedFilerClient, 
 		return s3lifecycle.CompareVersionIds(items[i].versionID, items[j].versionID) < 0
 	})
 
-	// Resolve latest:
-	//   1. Pointer names a real id -> that wins.
-	//   2. Pointer absent (or stale: set but no sibling carries it)
-	//      + any EXPLICIT null bare exists -> null is latest.
-	//   3. Otherwise -> newest sibling (latestPos = 0 by default).
-	//
-	// A stale pointer falls through to the no-pointer fallback rather
-	// than silently leaving latestPos at 0 with no documented intent;
-	// the value happens to be the same today (newest sibling wins
-	// either way) but the explicit branching protects against future
-	// fallback refinements diverging by accident.
+	// Resolve latest: the version the pointer names, or without a pointer an
+	// explicit null object. Otherwise, as when the pointer names no version of
+	// the key, the newest one. The only "null" a pointer names is a delete marker.
 	latestID := string(versionsEntry.Extended[s3_constants.ExtLatestVersionIdKey])
 	latestPos := 0
-	pointerResolved := false
-	if latestID != "" {
-		for i, it := range items {
-			if it.versionID == latestID {
-				latestPos = i
-				pointerResolved = true
-				break
-			}
-		}
-	}
-	if !pointerResolved {
-		for i, it := range items {
-			if it.versionID == "null" && it.isExplicitNull {
-				latestPos = i
-				break
-			}
+	for i, it := range items {
+		if latestID == "" && it.versionID == "null" && it.isExplicitNull ||
+			latestID != "" && it.versionID == latestID && it.bareKey == "" {
+			latestPos = i
+			break
 		}
 	}
 

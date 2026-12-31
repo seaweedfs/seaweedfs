@@ -489,6 +489,50 @@ func TestFilerListFunc_VersionedExpansionExplicitNullBeatsNewerSiblingWhenPointe
 	assert.False(t, byID["v1"].IsLatest)
 }
 
+// A pointer that names no version of the key does not make an older null object current:
+// the newest version would expire as a noncurrent one.
+func TestFilerListFunc_PointerToAnotherKeyLeavesTheNewestVersionCurrent(t *testing.T) {
+	older := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	newer := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	for _, pointer := range []string{"null", "foo"} {
+		for _, nullIsNewer := range []bool{false, true} {
+			nullTime, versionTime := older, newer
+			if nullIsNewer {
+				nullTime, versionTime = newer, older
+			}
+			client := &fakeFiler{tree: map[string][]*filer_pb.Entry{
+				"/buckets/bkt": {
+					fileWithExt("k", nullTime, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null")}),
+					versionsDir("k"+s3_constants.VersionsFolder, pointer),
+				},
+				"/buckets/bkt/k" + s3_constants.VersionsFolder: {
+					fileWithExt("v_v1", versionTime, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("v1")}),
+				},
+			}}
+			latest := map[string]bool{}
+			require.NoError(t, FilerListFunc(client, "/buckets", nil)(context.Background(), "bkt", "", func(e *bootstrap.Entry) error {
+				latest[e.VersionID] = e.IsLatest
+				return nil
+			}))
+			assert.Equal(t, map[string]bool{"null": nullIsNewer, "v1": !nullIsNewer}, latest, "pointer %s", pointer)
+		}
+	}
+}
+
+// Only a folder with the versions of a key has version files, not a bucket with such a name.
+func TestFilerListFunc_BucketNamedLikeAVersionsFolder(t *testing.T) {
+	name := "v_0123456789abcdef"
+	client := &fakeFiler{tree: map[string][]*filer_pb.Entry{
+		"/buckets/my.versions": {file(name, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), 1)},
+	}}
+	var got []string
+	require.NoError(t, FilerListFunc(client, "/buckets", nil)(context.Background(), "my.versions", "", func(e *bootstrap.Entry) error {
+		got = append(got, e.Path)
+		return nil
+	}))
+	assert.Equal(t, []string{name}, got)
+}
+
 func TestFilerListFunc_VersionsDirWithoutMarkersRecursesAsRegular(t *testing.T) {
 	// A `.versions`-named folder whose children have no
 	// ExtVersionIdKey is a coincidence (user folder). Recurse into
