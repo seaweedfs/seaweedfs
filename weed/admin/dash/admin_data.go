@@ -380,7 +380,7 @@ func (s *AdminServer) getFilerNodesStatus() []FilerNode {
 
 	// Get filer nodes from master using ListClusterNodes
 	err := s.WithMasterClient(func(client master_pb.SeaweedClient) error {
-		resp, err := client.ListClusterNodes(context.Background(), s.listClusterNodesRequest(cluster.FilerType))
+		resp, err := client.ListClusterNodes(context.Background(), s.clusterNodesRequest(cluster.FilerType))
 		if err != nil {
 			return err
 		}
@@ -420,7 +420,7 @@ func (s *AdminServer) getMessageBrokerNodesStatus() []MessageBrokerNode {
 
 	// Get message broker nodes from master using ListClusterNodes
 	err := s.WithMasterClient(func(client master_pb.SeaweedClient) error {
-		resp, err := client.ListClusterNodes(context.Background(), s.listClusterNodesRequest(cluster.BrokerType))
+		resp, err := client.ListClusterNodes(context.Background(), s.clusterNodesRequest(cluster.BrokerType))
 		if err != nil {
 			return err
 		}
@@ -460,7 +460,7 @@ func (s *AdminServer) getS3NodesStatus() []S3Node {
 
 	// Get S3 nodes from master using ListClusterNodes
 	err := s.WithMasterClient(func(client master_pb.SeaweedClient) error {
-		resp, err := client.ListClusterNodes(context.Background(), s.listClusterNodesRequest(cluster.S3Type))
+		resp, err := client.ListClusterNodes(context.Background(), s.clusterNodesRequest(cluster.S3Type))
 		if err != nil {
 			return err
 		}
