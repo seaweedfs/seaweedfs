@@ -608,8 +608,8 @@ func TestDirectoryKeyIsNotListedForAFolderNamedLikeVersions(t *testing.T) {
 		f.entries[dir+"/"+name] = &filer_pb.Entry{Name: name, Content: []byte("1234567"), Attributes: &filer_pb.FuseAttributes{FileSize: 7}}
 	}
 	f.mu.Unlock()
-	require.Equal(t, map[string]int64{"dir/a": 7}, listedSizes(t, s3a, ""))
-	require.Equal(t, []string{"dir/a 7"}, listedPages(t, s3a, "prefix=dir/", 1))
+	require.Equal(t, map[string]int64{"dir/.versions/v_1": 7, "dir/a": 7}, listedSizes(t, s3a, ""))
+	require.Equal(t, []string{"dir/.versions/v_1 7", "dir/a 7"}, listedPages(t, s3a, "prefix=dir/", 1))
 }
 
 // A listing that cannot tell whether the bucket has versions lists the key all the same.
