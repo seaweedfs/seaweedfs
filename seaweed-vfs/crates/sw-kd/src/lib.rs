@@ -190,9 +190,11 @@ struct WriteBuf {
     /// The paths it was written through. One can name another file since: compare
     /// `ino_for_entry`.
     names: BTreeSet<String>,
-    /// Those of `names` that a copy was put at, says an event. It can be late, so the
-    /// next request looks the file up, and a save still tries the name.
+    /// The paths that a copy was put at, says an event. It can be late, so the next
+    /// request looks the file up, and a save still tries those in `names`.
     replaced: BTreeSet<String>,
+    /// Counts the events for `replaced`, to notice one that comes during a lookup.
+    replacements: u64,
     /// What renames here turned into one of `names`. A descriptor of another mount
     /// can still have such a name.
     old_names: BTreeSet<String>,
@@ -246,6 +248,7 @@ impl WriteBuf {
         WriteBuf {
             names: BTreeSet::new(),
             replaced: BTreeSet::new(),
+            replacements: 0,
             old_names: BTreeSet::new(),
             link: entry.hard_link_id.clone(),
             stager,
@@ -558,7 +561,7 @@ impl State {
             return Ok(files);
         }
         let mut names_settled = None;
-        loop {
+        'lookup: loop {
             let mut others = Vec::new();
             for (file, b) in copies(&self.bufs.lock().unwrap(), self.key(path, ino)) {
                 if b.is_named(path) {
@@ -566,7 +569,7 @@ impl State {
                 }
                 let names: Vec<_> = b.names.difference(&b.replaced).cloned().collect();
                 let was_named = b.old_names.contains(path);
-                others.push((*file, names, was_named, b.link.clone()));
+                others.push((*file, names, was_named, b.link.clone(), b.replacements));
             }
             if others.is_empty() {
                 return Ok(Vec::new());
@@ -575,10 +578,13 @@ impl State {
             // link id. A name that is gone was a link if there are links.
             let entry = self.lookup_inode(path, ino).await?;
             let mut moved = None;
-            for (file, names, was_named, link) in others {
+            for (file, names, was_named, link, replacements) in others {
                 if let Some(e) = entry.as_ref().filter(|_| !link.is_empty()) {
                     if e.hard_link_id == link {
                         if let Some(b) = self.bufs.lock().unwrap().get_mut(&file) {
+                            if b.replacements != replacements {
+                                continue 'lookup;
+                            }
                             b.replaced.remove(path);
                         }
                         return Ok(vec![file]);
@@ -4291,6 +4297,29 @@ mod setattr_tests {
         assert_eq!(names(&st), [vec!["/b"], vec!["/a", "/copy2"]]);
         assert_eq!(ask(&mut st, OP_WRITE, "/c", b"B").await.error, 0);
         assert_eq!(names(&st), [["/b", "/c"], ["/a", "/copy2"]]);
+    }
+
+    #[tokio::test]
+    async fn an_event_during_the_lookup_of_a_name_counts() {
+        for written_before in [false, true] {
+            let (filer, mut st) = written_to_a().await;
+            if written_before {
+                assert_eq!(ask(&mut st, OP_WRITE, "/b", b"B").await.error, 0);
+                tell_replaced(&st, linked("b", "other id"));
+            }
+            let (has_read, answer) = filer.hold_next_lookup();
+            let mut other = st.clone();
+            let written =
+                tokio::spawn(async move { ask(&mut other, OP_WRITE, "/b", b"C").await.error });
+            has_read.await.unwrap();
+            let copy = linked("b", "other id");
+            filer.put("/b", Some(copy.clone()));
+            tell_replaced(&st, copy);
+            answer.send(()).unwrap();
+            assert_eq!(written.await.unwrap(), 0);
+            assert_eq!(ask(&mut st, OP_WRITE, "/b", b"C").await.error, 0);
+            assert_eq!(names(&st), [["/a"], ["/b"]], "{written_before}");
+        }
     }
 
     #[tokio::test]

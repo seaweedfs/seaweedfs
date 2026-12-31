@@ -396,16 +396,19 @@ pub(crate) fn drop_saved(bufs: &WriteBufs, ino: u64) {
     });
 }
 
-/// Another client can have put a copy, with the inode of the original, at a name that
-/// the original was written through.
+/// Another client can have put a copy, with the inode of the original, at a name of the
+/// original.
 pub(crate) fn mark_replaced_name(bufs: &WriteBufs, directory: &str, ev: &EventNotification) {
     let Some(entry) = ev.new_entry.as_ref() else {
         return;
     };
     let path = child_path(new_parent(directory, ev), &entry.name);
-    for b in bufs.lock().unwrap().values_mut() {
-        if b.is_copy(entry) && b.names.contains(&path) {
+    let ino = ino_for_entry(&path, entry);
+    for (file, b) in bufs.lock().unwrap().iter_mut() {
+        // A request can be about to add the name.
+        if b.is_copy(entry) && (b.names.contains(&path) || file.ino == ino) {
             b.replaced.insert(path.clone());
+            b.replacements += 1;
         }
     }
 }
