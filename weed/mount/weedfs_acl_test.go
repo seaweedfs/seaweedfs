@@ -246,6 +246,32 @@ func TestOldAccessACLStays(t *testing.T) {
 	}
 }
 
+// Nor does it with the mode that Linux sends with a chown or a truncate, which clears
+// the set-ID bits. A chmod is one of somebody.
+func TestOldAccessACLStaysWhenTheSetIDBitsGo(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		valid uint32
+		want  []byte
+	}{
+		{"chgrp", fuse.FATTR_GID | fuse.FATTR_MODE, plainACL(0o600)},
+		{"truncate", fuse.FATTR_SIZE | fuse.FATTR_MODE, plainACL(0o600)},
+		{"chmod", fuse.FATTR_MODE, nil},
+	} {
+		for _, file := range aclTestFiles[:3] {
+			t.Run(tc.name+"/"+file, func(t *testing.T) {
+				a := newACLTest(t, file, 0o2664, plainACL(0o600))
+				in := &fuse.SetAttrIn{}
+				in.InHeader, in.Valid, in.Mode, in.Gid = a.header, tc.valid, 0o664, 2000
+				if code := a.wfs.SetAttr(nil, in, &fuse.AttrOut{}); code != fuse.OK {
+					t.Fatalf("setattr: %v", code)
+				}
+				a.want(0o664, tc.want)
+			})
+		}
+	}
+}
+
 func TestRemoveAccessACL(t *testing.T) {
 	for _, file := range aclTestFiles {
 		t.Run(file, func(t *testing.T) {
@@ -530,7 +556,7 @@ func TestPeersChmodStaysAfterAWriteToASetIDFile(t *testing.T) {
 }
 
 // A chmod through a handle whose write cleared the set-ID bits is no such write: it
-// holds over what a peer has set. A chown that clears them is one.
+// holds over what a peer has set. A chown or a truncate that clears them is one.
 func TestChmodAfterAWriteToASetIDFileHoldsOverAPeers(t *testing.T) {
 	shortFilerRetry(t)
 	for _, tc := range []struct {
@@ -549,6 +575,7 @@ func TestChmodAfterAWriteToASetIDFileHoldsOverAPeers(t *testing.T) {
 		{"chmod to the mode it had", false, fuse.FATTR_MODE, 0o644, nil, nil, 0o644, nil},
 		{"chown", false, fuse.FATTR_UID, 0o2644, nil, nil, 0o666, nil},
 		{"chown, mode sent with it", false, fuse.FATTR_UID | fuse.FATTR_MODE, 0o2644, nil, nil, 0o666, nil},
+		{"ftruncate, mode sent with it", false, fuse.FATTR_SIZE | fuse.FATTR_FH | fuse.FATTR_MODE, 0o2644, nil, nil, 0o666, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			wfs, fh, fake := newAppendFlush(t, false)
@@ -567,7 +594,7 @@ func TestChmodAfterAWriteToASetIDFileHoldsOverAPeers(t *testing.T) {
 			give(fake.stored, 0o666, tc.peers)
 			fake.mu.Unlock()
 			in := &fuse.SetAttrIn{}
-			in.NodeId, in.Valid, in.Mode = fh.inode, tc.valid, 0o644
+			in.NodeId, in.Fh, in.Valid, in.Mode, in.Size = fh.inode, uint64(fh.fh), tc.valid, 0o644, filer.FileSize(fh.GetEntry().GetEntry())
 			if code := wfs.SetAttr(nil, in, &fuse.AttrOut{}); code != fuse.OK {
 				t.Fatalf("setattr: %v", code)
 			}

@@ -398,9 +398,7 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 
 	if fh != nil {
 		fh.pendingAttrs |= input.Valid & (fuse.FATTR_MODE | fuse.FATTR_UID | fuse.FATTR_GID | fuse.FATTR_MTIME)
-		// Linux sends the mode that a chown leaves with it.
-		chown := input.Valid&(fuse.FATTR_UID|fuse.FATTR_GID) != 0
-		if input.Valid&fuse.FATTR_MODE != 0 && !(chown && clearsSetID(modeBefore, entry.GetAttributes().GetFileMode())) {
+		if input.Valid&fuse.FATTR_MODE != 0 && !modeSentAlong(input, modeBefore, entry.GetAttributes().GetFileMode()) {
 			fh.markBase(func(m *baseMark) { m.chmod = true })
 		}
 		if input.Valid&(fuse.FATTR_MTIME|fuse.FATTR_MTIME_NOW) == fuse.FATTR_MTIME {
@@ -554,8 +552,11 @@ func (wfs *WFS) applySetAttr(path util.FullPath, input *fuse.SetAttrIn, entry *f
 		}
 
 		// glog.V(4).Infof("setAttr mode %o", mode)
-		entry.Attributes.FileMode = chmod(entry.Attributes.FileMode, mode)
-		chmodACL(entry)
+		was := entry.Attributes.FileMode
+		entry.Attributes.FileMode = chmod(was, mode)
+		if !modeSentAlong(input, was, entry.Attributes.FileMode) {
+			chmodACL(entry)
+		}
 		if input.NodeId == 1 {
 			wfs.option.MountMode = os.FileMode(chmod(uint32(wfs.option.MountMode), mode))
 		}
@@ -599,6 +600,12 @@ func (wfs *WFS) applySetAttr(path util.FullPath, input *fuse.SetAttrIn, entry *f
 // or a chown leaves, which is no chmod.
 func clearsSetID(was, mode uint32) bool {
 	return mode&^was == 0 && was&^mode&^0o6000 == 0
+}
+
+// modeSentAlong reports whether the mode of input is no chmod: Linux sends the one that
+// a chown or a truncate leaves with it.
+func modeSentAlong(input *fuse.SetAttrIn, was, mode uint32) bool {
+	return input.Valid&(fuse.FATTR_UID|fuse.FATTR_GID|fuse.FATTR_SIZE) != 0 && clearsSetID(was, mode)
 }
 
 func (wfs *WFS) setRootAttr(out *fuse.AttrOut) {
