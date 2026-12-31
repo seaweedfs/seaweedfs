@@ -382,45 +382,23 @@ func mergeNeedleStreams(streams []needleStream, consume func(int, *needle.Needle
 		}
 	}
 
-	// Track seen needle IDs (by stream) within a time window to skip cross-stream duplicates only.
-	// Needles with the same ID from different streams within mergeDeduplicationWindowNs are considered
-	// cross-stream duplicates and skipped. Same-stream duplicates (overwrites) are kept.
-	// Map: needleId -> streamIndex that first processed it in this window
-	seenAtTimestamp := make(map[types.NeedleId]int)
-	var windowStartTimestamp uint64
-	windowInitialized := false
+	// A vacuumed source is in key order, not in timestamp order, so a record is
+	// compared with the last one kept for its key. It is skipped if another
+	// source has a newer one, or one within mergeDeduplicationWindowNs.
+	type keptRecord struct {
+		streamIndex int
+		timestamp   uint64
+	}
+	lastKept := make(map[types.NeedleId]keptRecord)
 
 	for h.Len() > 0 {
 		item := heap.Pop(h).(needleMergeItem)
-		ts := item.timestamp
-		n := item.needle
-
-		// Initialize window on first timestamp, or move to new window when outside current window
-		if !windowInitialized {
-			windowStartTimestamp = ts
-			windowInitialized = true
-		} else if ts > windowStartTimestamp+uint64(mergeDeduplicationWindowNs) {
-			// Moving to a new window: clear the watermark to reduce memory usage.
-			// This is safe because we only skip duplicates within the same time window.
-			seenAtTimestamp = make(map[types.NeedleId]int)
-			windowStartTimestamp = ts
-		}
-
-		// Skip cross-stream duplicates: if we've already seen this needle ID from a DIFFERENT stream
-		// within this time window, skip it. Same-stream duplicates (overwrites) are kept.
-		if seenStreamIdx, exists := seenAtTimestamp[n.Id]; exists && seenStreamIdx != item.streamIndex {
-			// Cross-stream duplicate from different stream - skip this occurrence
-			if err := pushNext(item.streamIndex); err != nil {
+		last, exists := lastKept[item.needle.Id]
+		if !exists || last.streamIndex == item.streamIndex || item.timestamp > last.timestamp+uint64(mergeDeduplicationWindowNs) {
+			lastKept[item.needle.Id] = keptRecord{streamIndex: item.streamIndex, timestamp: item.timestamp}
+			if err := consume(item.streamIndex, item.needle); err != nil {
 				return err
 			}
-			continue
-		}
-
-		// Record this stream's occurrence of this needle ID in this window
-		// (overwrite if from same stream, since we process in timestamp order)
-		seenAtTimestamp[n.Id] = item.streamIndex
-		if err := consume(item.streamIndex, n); err != nil {
-			return err
 		}
 		if err := pushNext(item.streamIndex); err != nil {
 			return err

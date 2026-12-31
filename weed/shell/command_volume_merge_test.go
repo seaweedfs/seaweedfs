@@ -372,6 +372,39 @@ func TestMergeNeedleStreamsLargeIDs(t *testing.T) {
 	}
 }
 
+// A vacuum rewrites a volume in key order, so its timestamps are not sorted.
+func TestMergeNeedleStreamsKeepsNewestOfVacuumedSources(t *testing.T) {
+	record := func(id types.NeedleId, seconds uint64) *needle.Needle {
+		return &needle.Needle{Id: id, AppendAtNs: seconds * uint64(time.Second)}
+	}
+	for name, tc := range map[string]struct {
+		a, b []*needle.Needle
+		want map[types.NeedleId]uint64
+	}{
+		"the older record comes last": {
+			a:    []*needle.Needle{record(1, 100), record(2, 300)},
+			b:    []*needle.Needle{record(1, 400), record(2, 200)},
+			want: map[types.NeedleId]uint64{1: 400, 2: 300},
+		},
+		"the newer record comes last": {
+			a:    []*needle.Needle{record(1, 400), record(2, 200)},
+			b:    []*needle.Needle{record(1, 400), record(2, 300)},
+			want: map[types.NeedleId]uint64{1: 400, 2: 300},
+		},
+	} {
+		got := make(map[types.NeedleId]uint64)
+		err := mergeNeedleStreams([]needleStream{
+			&sliceNeedleStream{needles: tc.a}, &sliceNeedleStream{needles: tc.b},
+		}, func(_ int, n *needle.Needle) error {
+			got[n.Id] = n.AppendAtNs / uint64(time.Second)
+			return nil
+		})
+		if err != nil || !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s: got %v, err %v, want %v", name, got, err, tc.want)
+		}
+	}
+}
+
 // A version 2 delete has no timestamp, so its place among the records of the
 // other replicas is unknown.
 func TestMergeNeedleStreamsRefusesRecordWithoutTimestamp(t *testing.T) {
