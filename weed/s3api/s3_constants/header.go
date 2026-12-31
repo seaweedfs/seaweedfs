@@ -22,6 +22,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync/atomic"
 
@@ -335,6 +336,24 @@ func NormalizeObjectKey(object string) string {
 	}
 
 	return object
+}
+
+// ParseCopySource returns the object that an X-Amz-Copy-Source header names, and
+// its version if it names one.
+func ParseCopySource(header string) (bucket, object, versionId string) {
+	path := header
+	if beforeQuery, query, found := strings.Cut(header, "?"); found {
+		if values, err := url.ParseQuery(query); err == nil && values.Has("versionId") {
+			path, versionId = beforeQuery, values.Get("versionId")
+		}
+	}
+	// A path, where a plus sign is no space. One that cannot be decoded is taken
+	// as it is.
+	if decoded, err := url.PathUnescape(path); err == nil {
+		path = decoded
+	}
+	bucket, object, _ = strings.Cut(strings.TrimPrefix(path, "/"), "/")
+	return bucket, NormalizeObjectKey(object), versionId
 }
 
 // removeDuplicateSlashes removes consecutive slashes from a path

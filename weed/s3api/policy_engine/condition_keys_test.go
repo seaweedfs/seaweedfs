@@ -86,3 +86,43 @@ func TestCanonicalConditionKeyKnowsTheKeysOfARequest(t *testing.T) {
 		}
 	}
 }
+
+// A policy names a copy source as bucket/key. A client can write the same object in other
+// ways, which must not get a copy past a Deny, or keep it from an Allow.
+func TestCopySourceIsTheObjectThatIsCopied(t *testing.T) {
+	for _, slash := range []string{"", "/"} { // before the bucket in the policy
+		engine := NewPolicyEngine()
+		if err := engine.SetBucketPolicy("b", strings.ReplaceAll(`{"Version":"2012-10-17","Statement":[
+			{"Effect":"Allow","Principal":"*","Action":"s3:PutObject","Resource":"arn:aws:s3:::b/any/*"},
+			{"Effect":"Deny","Principal":"*","Action":"s3:PutObject","Resource":"arn:aws:s3:::b/any/*","Condition":{"StringLike":{"s3:x-amz-copy-source":"SRC/secret/*"}}},
+			{"Effect":"Allow","Principal":"*","Action":"s3:PutObject","Resource":"arn:aws:s3:::b/one/*","Condition":{"StringEquals":{"s3:x-amz-copy-source":"SRC/a b+c.txt"}}}]}`, "SRC", slash+"src")); err != nil {
+			t.Fatal(err)
+		}
+		copied := func(key string, sources ...string) bool {
+			r := httptest.NewRequest("PUT", "/b/"+key, nil)
+			for _, source := range sources {
+				r.Header.Add("X-Amz-Copy-Source", source)
+			}
+			return engine.EvaluatePolicyForRequest("b", key, "PutObject", "*", r) == PolicyResultAllow
+		}
+		for _, source := range []string{"src/secret/x", "/src/secret/x", "src/%73ecret/x", "src%2Fsecret%2Fx", "%2fsrc%2fsecret/x", "src//secret//x", `src/secret\x`, "src/secret/x?versionId=v"} {
+			if copied("any/key", source) {
+				t.Errorf("a copy of %s was allowed", source)
+			}
+		}
+		for _, source := range []string{"src/public/x", "src/secret", "other/secret/x"} {
+			if !copied("any/key", source) {
+				t.Errorf("a copy of %s was denied", source)
+			}
+		}
+		for _, source := range []string{"src/a%20b+c.txt", "/src/a b%2Bc.txt", "src%2Fa%20b%2bc.txt", "src/a%20b+c.txt?versionId=v"} {
+			if !copied("one/key", source) {
+				t.Errorf("a copy of %s was not allowed", source)
+			}
+		}
+		// The first of several is copied.
+		if copied("any/key", "src/secret/x", "src/public/x") || copied("one/key", "src/secret/x", "src/a%20b+c.txt") {
+			t.Error("a second copy source got the first one past the policy")
+		}
+	}
+}

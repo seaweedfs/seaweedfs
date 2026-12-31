@@ -626,6 +626,14 @@ func RequestConditionValues(r *http.Request) map[string][]string {
 		}
 	}
 
+	// The copy source is compared as the object that is copied. A client can
+	// write it with or without a leading slash, percent-encoded or not, and
+	// with a version.
+	if source := r.Header.Get("X-Amz-Copy-Source"); source != "" {
+		bucket, object, _ := s3_constants.ParseCopySource(source)
+		values[CopySourceKey] = []string{bucket + "/" + object}
+	}
+
 	// Normalize s3:x-amz-server-side-encryption value to canonical form.
 	// AWS accepts "AES256" case-insensitively; normalise so that policy
 	// StringEquals conditions work regardless of client capitalisation.

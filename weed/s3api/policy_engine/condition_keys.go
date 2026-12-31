@@ -72,3 +72,16 @@ func CanonicalConditionKey(key string) string {
 	}
 	return key
 }
+
+// CopySourceKey has the object that a request copies as its value, as bucket/key.
+const CopySourceKey = "s3:x-amz-copy-source"
+
+// CopySourcePatterns returns the values that a policy has for CopySourceKey in the form in
+// which a request has it: a policy may write them with a leading slash, as clients do.
+func CopySourcePatterns(values []string) []string {
+	patterns := make([]string, len(values))
+	for i, value := range values {
+		patterns[i] = strings.TrimPrefix(value, "/")
+	}
+	return patterns
+}

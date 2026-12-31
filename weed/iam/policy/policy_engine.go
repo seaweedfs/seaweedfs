@@ -990,6 +990,13 @@ func (e *PolicyEngine) evaluateConditionBlock(conditionType string, block map[st
 		// so we just strip the prefix
 	}
 
+	for key, value := range block {
+		if policy_engine.CanonicalConditionKey(key) == policy_engine.CopySourceKey {
+			block = maps.Clone(block)
+			block[key] = policy_engine.CopySourcePatterns(conditionStrings(value))
+		}
+	}
+
 	if base, ifExists := policy_engine.CutIfExists(conditionType); ifExists {
 		if _, err := policy_engine.GetConditionEvaluator(base); err != nil {
 			return false
