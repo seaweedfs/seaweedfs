@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
@@ -180,17 +181,21 @@ func filerGroupsHint(nodes []*master_pb.ListClusterNodesResponse_ClusterNode) st
 	return fmt.Sprintf("; start the shell with -filerGroup to use one of %s%s", strings.Join(names, ", "), more)
 }
 
-// missingFilerGroup tells whether a collection is named after a bucket of a filer
-// group that is not one of filerGroups, and which. The collection of a bucket is
+// missingFilerGroup tells whether a collection is named after a filer group that
+// is not one of filerGroups, and which. The collection of a bucket is
 // <filerGroup>_<bucket>, or <bucket> in the default group, and a bucket name has
-// no underscore.
+// no underscore. The one of the metadata logs is named likewise.
 func missingFilerGroup(collection string, filerGroups map[string]bool) (filerGroup string, missing bool) {
-	i := strings.LastIndexByte(collection, '_')
-	if collection == "" || i == 0 {
+	if collection == "" {
 		return "", false
 	}
-	if i > 0 {
-		filerGroup = collection[:i]
+	filerGroup, isMetaLog := filer.MetaLogCollectionGroup(collection)
+	if !isMetaLog {
+		i := strings.LastIndexByte(collection, '_')
+		if i == 0 {
+			return "", false
+		}
+		filerGroup = collection[:max(i, 0)]
 	}
 	return filerGroup, !filerGroups[filerGroup]
 }

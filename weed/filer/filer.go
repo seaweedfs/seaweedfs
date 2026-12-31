@@ -60,6 +60,24 @@ type DialOptions struct {
 // filer group's buckets map to "<group>_<bucket>", with a "_" after the group.
 const DefaultMetaLogCollection = "_meta"
 
+// groupCollection gives each filer group its own collection for the metadata
+// logs, named the way those of its buckets are.
+func groupCollection(filerGroup, collection string) string {
+	if filerGroup == "" || collection == "" {
+		return collection
+	}
+	return filerGroup + "_" + collection
+}
+
+// MetaLogCollectionGroup returns the filer group whose metadata logs are kept in
+// a collection by default, and whether it is such a collection.
+func MetaLogCollectionGroup(collection string) (filerGroup string, ok bool) {
+	if collection == DefaultMetaLogCollection {
+		return "", true
+	}
+	return strings.CutSuffix(collection, "_"+DefaultMetaLogCollection)
+}
+
 type Filer struct {
 	UniqueFilerId       int32
 	UniqueFilerEpoch    int32
@@ -217,7 +235,7 @@ func NewFiler(masters pb.ServerDiscovery, dialOptions *DialOptions, filerHost pb
 	v.SetDefault("filer.options.metaLog.collection", DefaultMetaLogCollection)
 	v.SetDefault("filer.options.metaLog.replication", "")
 	v.SetDefault("filer.options.metaLog.volumeGrowthCount", 2)
-	f.metaLogTargetCollection = v.GetString("filer.options.metaLog.collection")
+	f.metaLogTargetCollection = groupCollection(filerGroup, v.GetString("filer.options.metaLog.collection"))
 	f.metaLogTargetReplication = v.GetString("filer.options.metaLog.replication")
 	f.metaLogVolumeGrowthCount = v.GetUint32("filer.options.metaLog.volumeGrowthCount")
 	if f.metaLogTargetCollection != "" {

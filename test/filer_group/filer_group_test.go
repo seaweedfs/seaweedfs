@@ -86,6 +86,17 @@ func waitFor(t *testing.T, c *cluster, group, key, content string) {
 	}
 }
 
+func collections(c *cluster) (names []string) {
+	c.askMaster(func(client master_pb.SeaweedClient) error {
+		resp, err := client.CollectionList(context.Background(), &master_pb.CollectionListRequest{IncludeNormalVolumes: true})
+		for _, collection := range resp.GetCollections() {
+			names = append(names, collection.Name)
+		}
+		return err
+	})
+	return
+}
+
 func contentOf(group, key string) string {
 	return strings.Repeat(fmt.Sprintf("%s of group %q\n", key, group), 200)
 }
@@ -103,18 +114,14 @@ func TestFilerGroups(t *testing.T) {
 		for _, group := range groups {
 			waitFor(t, c, group, "cat.jpg", contentOf(group, "cat.jpg"))
 		}
-		var collections []string
-		c.askMaster(func(client master_pb.SeaweedClient) error {
-			resp, err := client.CollectionList(context.Background(), &master_pb.CollectionListRequest{IncludeNormalVolumes: true})
-			for _, collection := range resp.GetCollections() {
-				if strings.HasSuffix(collection.Name, bucket) {
-					collections = append(collections, collection.Name)
-				}
+		var ofBuckets []string
+		for _, collection := range collections(c) {
+			if strings.HasSuffix(collection, bucket) {
+				ofBuckets = append(ofBuckets, collection)
 			}
-			return err
-		})
-		sort.Strings(collections)
-		require.Equal(t, []string{"east_photos", "photos", "west_photos"}, collections)
+		}
+		sort.Strings(ofBuckets)
+		require.Equal(t, []string{"east_photos", "photos", "west_photos"}, ofBuckets)
 	})
 
 	t.Run("cluster.ps and cluster.check", func(t *testing.T) {
@@ -173,8 +180,9 @@ func TestFilerGroups(t *testing.T) {
 	}
 
 	t.Run("volume.fsck and the metadata logs of each filer", func(t *testing.T) {
-		// The filers of west wrote theirs when they stopped.
-		c.shell("", "lock\nvolume.fsck -reallyDeleteFromVolume -forcePurging -cutoffTimeAgo=1s -collection=_meta\nunlock")
+		// The filers of west and of the default group wrote theirs when they stopped.
+		require.Subset(t, collections(c), []string{"_meta", "west__meta"})
+		c.shell("", "lock\nvolume.fsck -reallyDeleteFromVolume -forcePurging -cutoffTimeAgo=1s -collection=_meta,east__meta,west__meta\nunlock")
 		for _, s := range c.of("west") {
 			require.NotContains(t, c.shellAt(s, "fs.tree /topics/.system/log"), " 0 files", s.name)
 			output := c.shellAt(s, "lock\nvolume.fsck -findMissingChunksInFiler -cutoffTimeAgo=1s\nunlock")

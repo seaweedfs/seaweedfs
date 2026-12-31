@@ -164,3 +164,26 @@ func TestMetaLogDefaultsToOwnCollection(t *testing.T) {
 		}
 	}
 }
+
+func TestEveryFilerGroupHasItsMetaLogCollection(t *testing.T) {
+	for _, tc := range []struct{ filerGroup, configured, want string }{
+		{"", "_meta", "_meta"},
+		{"g1", "_meta", "g1__meta"},
+		{"g1", "logs", "g1_logs"},
+		{"g1", "", ""}, // the log stays in the filer's collection
+	} {
+		if got := groupCollection(tc.filerGroup, tc.configured); got != tc.want {
+			t.Errorf("group %q with %q: got %q, want %q", tc.filerGroup, tc.configured, got, tc.want)
+		}
+	}
+	for collection, want := range map[string]string{"_meta": "", "g1__meta": "g1", "a_b__meta": "a_b"} {
+		if filerGroup, ok := MetaLogCollectionGroup(collection); !ok || filerGroup != want {
+			t.Errorf("%q: got group %q %v, want %q", collection, filerGroup, ok, want)
+		}
+	}
+	for _, collection := range []string{"", "meta", "g1_meta", "g1_photos"} {
+		if _, ok := MetaLogCollectionGroup(collection); ok {
+			t.Errorf("%q has no metadata logs", collection)
+		}
+	}
+}

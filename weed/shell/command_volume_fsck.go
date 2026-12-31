@@ -131,7 +131,8 @@ func (c *commandVolumeFsck) Help() string {
 	that no file refers to and that belong to such a group by the name of their
 	collection are not purged. The filers of a group that have a store each keep
 	metadata logs of their own, which are read from every filer that is running;
-	orphans in their collection "_meta" are purged only if -collection names it.
+	orphans in their collection, "_meta" or "<filerGroup>__meta", are purged only
+	if -collection names it.
 	With -findMissingChunksInFiler only the files of
 	the filer group that the shell was started with are checked.
 
@@ -709,18 +710,19 @@ func (c *commandVolumeFsck) findExtraChunksInVolumeServers(dataNodeVolumeIdToVIn
 				continue
 			}
 			collection := volumeCollections[volumeId]
-			if filerGroup, missing := missingFilerGroup(collection, filerGroups); missing && collectionInUse[collection] == 0 {
+			_, isMetaLog := filer.MetaLogCollectionGroup(collection)
+			if isMetaLog && !slices.Contains(strings.Split(*c.collection, ","), collection) {
+				fmt.Fprintf(c.writer, "skip purging volume %d: its metadata logs may be those of a filer that is not running; with all filers running, purge them with -collection=%s\n", volumeId, collection)
+				skippedVolumeIds = append(skippedVolumeIds, volumeId)
+				continue
+			}
+			if filerGroup, missing := missingFilerGroup(collection, filerGroups); missing && !isMetaLog && collectionInUse[collection] == 0 {
 				fmt.Fprintf(c.writer, "skip purging volume %d: collection %s looks like a bucket of filer group %q, which has no filer running; use collection.delete if it is gone\n", volumeId, collection, filerGroup)
 				skippedVolumeIds = append(skippedVolumeIds, volumeId)
 				continue
 			}
 			if collection == "" && groupMissing && !slices.Contains(strings.Split(*c.collection, ","), CollectionDefault) {
 				fmt.Fprintf(c.writer, "skip purging volume %d: its files outside of buckets may be those of a filer group that is not running; with all filers running, purge them with -collection=%s\n", volumeId, CollectionDefault)
-				skippedVolumeIds = append(skippedVolumeIds, volumeId)
-				continue
-			}
-			if collection == filer.DefaultMetaLogCollection && !slices.Contains(strings.Split(*c.collection, ","), collection) {
-				fmt.Fprintf(c.writer, "skip purging volume %d: its metadata logs may be those of a filer that is not running; with all filers running, purge them with -collection=%s\n", volumeId, collection)
 				skippedVolumeIds = append(skippedVolumeIds, volumeId)
 				continue
 			}

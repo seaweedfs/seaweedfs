@@ -46,9 +46,10 @@ func TestMissingFilerGroup(t *testing.T) {
 	}{
 		{map[string]bool{"": true, "team_a": true}, map[string]answer{
 			"": {}, "_meta": {}, "photos": {}, "team_a_photos": {"team_a", false}, "team_b_photos": {"team_b", true}, "gone_photos": {"gone", true},
+			"team_a__meta": {"team_a", false}, "team_b__meta": {"team_b", true},
 		}},
 		{map[string]bool{"team_a": true}, map[string]answer{
-			"": {}, "_meta": {}, "photos": {"", true}, "team_a_photos": {"team_a", false},
+			"": {}, "_meta": {"", true}, "_other": {}, "photos": {"", true}, "team_a_photos": {"team_a", false},
 		}},
 	} {
 		for collection, want := range tc.want {
