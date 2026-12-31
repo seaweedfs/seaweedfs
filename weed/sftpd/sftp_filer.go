@@ -982,12 +982,8 @@ func (fs *SftpServer) putFile(filepath string, reader io.Reader, principal user.
 		return err
 	}
 
-	// Add JWT authorization if filer signing key is configured
-	if len(fs.filerSigningKey) > 0 {
-		jwt := security.GenJwtForFilerServer(security.SigningKey(fs.filerSigningKey), fs.filerSigningExpiresAfter)
-		if jwt != "" {
-			req.Header.Set("Authorization", security.BearerPrefix+string(jwt))
-		}
+	if jwt := util_http.JwtForFilerServer(true); jwt != "" {
+		req.Header.Set("Authorization", security.BearerPrefix+jwt)
 	}
 
 	resp, err := util_http.Do(req)
