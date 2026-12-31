@@ -16,20 +16,25 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/testback"
 )
 
-func startP2Target(t *testing.T) (*iscsi.Target, string, *testback.RecordingBackend) {
+// startTarget starts a target with cfg for volume v1. The caller closes it.
+func startTarget(t *testing.T, cfg iscsi.TargetConfig) (*iscsi.Target, string) {
 	t.Helper()
-	rec := testback.NewRecordingBackend(frontend.Identity{VolumeID: "v1", ReplicaID: "r1"})
-	tg := iscsi.NewTarget(iscsi.TargetConfig{
-		Listen:   "127.0.0.1:0",
-		IQN:      "iqn.2026-04.example.v3:v1",
-		VolumeID: "v1",
-		Provider: testback.NewStaticProvider(rec),
-		Logger:   log.New(io.Discard, "", 0),
-	})
+	cfg.Listen, cfg.IQN, cfg.VolumeID = "127.0.0.1:0", "iqn.2026-04.example.v3:v1", "v1"
+	tg := iscsi.NewTarget(cfg)
 	addr, err := tg.Start()
 	if err != nil {
 		t.Fatalf("target Start: %v", err)
 	}
+	return tg, addr
+}
+
+func startP2Target(t *testing.T) (*iscsi.Target, string, *testback.RecordingBackend) {
+	t.Helper()
+	rec := testback.NewRecordingBackend(frontend.Identity{VolumeID: "v1", ReplicaID: "r1"})
+	tg, addr := startTarget(t, iscsi.TargetConfig{
+		Provider: testback.NewStaticProvider(rec),
+		Logger:   log.New(io.Discard, "", 0),
+	})
 	return tg, addr, rec
 }
 

@@ -146,12 +146,14 @@ func (w *walWriterV3) append(e walEntryV3, durableLSN uint64, budget func() erro
 			return 0, err
 		}
 	}
-	write := func(b []byte, pos uint64) error {
+	write := func(b []byte, pos, zeros uint64) error {
 		start := time.Now()
 		w.writes++
+		record := len(b)
+		b = append(b, make([]byte, zeros)...)
 		n, err := w.writeAt(b, int64(d.WALOffset+pos%d.WALSize))
 		if w.instr != nil {
-			w.instr.recordWALAppend(n, time.Since(start))
+			w.instr.recordWALAppend(min(n, record), time.Since(start))
 		}
 		if err == nil && n != len(b) {
 			err = io.ErrShortWrite
@@ -168,7 +170,7 @@ func (w *walWriterV3) append(e walEntryV3, durableLSN uint64, budget func() erro
 		}
 	}
 	if len(pad) > 0 {
-		if err := write(pad, w.head); err != nil {
+		if err := write(pad, w.head, 0); err != nil {
 			return 0, err
 		}
 	}
@@ -176,7 +178,7 @@ func (w *walWriterV3) append(e walEntryV3, durableLSN uint64, budget func() erro
 		w.instr.recordWALAppendWrap(gap)
 	}
 	// A suffix shorter than 70 is skipped geometrically, never decoded as a record.
-	if err := write(buf, start); err != nil {
+	if err := write(buf, start, pageRestV3(&d, floor, start+size)); err != nil {
 		return 0, err
 	}
 	w.head = start + size
@@ -186,6 +188,24 @@ func (w *walWriterV3) append(e walEntryV3, durableLSN uint64, budget func() erro
 	}
 	w.reclaim = append(w.reclaim, walReclaimPointV3{w.highestLSN, w.head})
 	return start % d.WALSize, nil
+}
+
+// pageRestV3 is how many zeros an append writes behind its record, which ends
+// at the cursor end: the rest of the last page, or none if those bytes are not
+// all free (floor is the reuse floor). Without them the append changes a part
+// of a page, and the kernel reads a page that it does not hold from the disk
+// first. After an open it holds none (the drop fence zeroes the free ring past
+// the page cache), so each append of the first lap waited for a read, under
+// WALStore.mu. A scan stops at a zero header as at any other bytes that are no
+// record at its cursor.
+func pageRestV3(d *descriptorV3, floor, end uint64) uint64 {
+	const page = 4096
+	at := (end-1)%d.WALSize + 1 // in the ring: at most WALSize, never 0
+	rest := (page - (d.WALOffset+at)%page) % page
+	if rest > min(d.WALSize-at, d.WALSize-(end-floor)) {
+		return 0
+	}
+	return rest
 }
 
 // reclaimThroughV3 returns only a complete, validated record boundary.

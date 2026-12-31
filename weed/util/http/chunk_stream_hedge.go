@@ -25,6 +25,7 @@ var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 type PassedOn struct {
 	Bytes int
 	crc   uint32
+	url   string // the location that the last of it came from
 }
 
 // streamAttempt is one request for a chunk that is passed on as it arrives.
@@ -68,6 +69,10 @@ type streamResult struct {
 // to there, and has failed if it has not. A range is checked before any of it is
 // sent: only the rest is asked for. When a location had other data and none is
 // left to ask, one that stays quiet is not waited for without end.
+//
+// The copy that seems damaged is asked last for a while: one with other data than the
+// location that got to the end, or if none did, the one that the data came from. So a
+// download that failed gets good data when it is tried again.
 //
 // It returns whether a location failed or did not answer on the way, which says
 // the caller's location list may be stale, and the error of the pass with
@@ -150,6 +155,7 @@ func StreamChunk(ctx context.Context, urls []string, selectJwt func() string, ci
 		var n int
 		n, writeErr = write(data)
 		passed.Bytes += n
+		passed.url = a.url
 		a.at += n
 		passed.crc = crc32.Update(passed.crc, castagnoli, data[:n])
 		a.progress.arrived() // the time of the write is not the server's
@@ -160,10 +166,9 @@ func StreamChunk(ctx context.Context, urls []string, selectJwt func() string, ci
 			return
 		}
 		attemptCtx, cancel := context.WithCancel(ctx)
-		a := &streamAttempt{url: urls[next], hedge: hedge, cancel: cancel}
+		a := &streamAttempt{url: urls[next], hedge: hedge, cancel: cancel, started: time.Now()}
 		progress := &a.progress
 		if len(urls) > 1 {
-			a.started = time.Now()
 			progress.lastArrival.Store(a.started.UnixNano())
 		} else {
 			progress = nil // there is nowhere else to ask
@@ -258,6 +263,7 @@ func StreamChunk(ctx context.Context, urls []string, selectJwt func() string, ci
 				continue // something arrived meanwhile
 			}
 			if lastWait {
+				recordDamaged(passed.url)
 				return true, true, disputed
 			}
 			// other reads may have found out since which servers do not answer
@@ -291,6 +297,15 @@ func StreamChunk(ctx context.Context, urls []string, selectJwt func() string, ci
 			r.err, r.retryable = io.ErrUnexpectedEOF, true
 		}
 		if r.err == nil {
+			if isFullChunk {
+				// a range is right when its own blocks are
+				clearDamaged(r.attempt.url, r.attempt.started)
+			}
+			for _, a := range attempts {
+				if a.differs {
+					recordDamaged(a.url)
+				}
+			}
 			return failed, false, nil
 		}
 		if !r.retryable {
@@ -315,6 +330,9 @@ func StreamChunk(ctx context.Context, urls []string, selectJwt func() string, ci
 		askNext(false)
 	}
 
+	if disputed != nil {
+		recordDamaged(passed.url)
+	}
 	if finalErr != nil {
 		return failed, false, finalErr
 	}
