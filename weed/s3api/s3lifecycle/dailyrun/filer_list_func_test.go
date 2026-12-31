@@ -577,7 +577,13 @@ func resumeTestTree() *fakeFiler {
 			versionsDir("v"+vs, "v2"),
 			file("x", t1, 1),
 		},
-		"/buckets/bkt/foo/v" + vs: {ver("v1", t1), ver("v2", t2)},
+		// beside the versions of foo/v, the objects of two keys below "foo/v.versions/"
+		"/buckets/bkt/foo/v" + vs: {
+			dir("sub"),
+			fileWithExt("v_null", t1, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null")}),
+			ver("v1", t1), ver("v2", t2),
+		},
+		"/buckets/bkt/foo/v" + vs + "/sub": {file("y", t1, 1)},
 	}}
 }
 
@@ -612,7 +618,7 @@ func TestFilerListFunc_ResumeFollowsTraversalOrder(t *testing.T) {
 		"zeta@null", "zeta@z1",
 		".uploads/u1@",
 		"alpha@",
-		"foo/v@v2", "foo/v@v1",
+		"foo/v.versions/sub/y@", "foo/v.versions/v_null@", "foo/v@v2", "foo/v@v1",
 		"foo/x@",
 		"foo.txt@",
 		"zz@",
@@ -626,7 +632,8 @@ func TestFilerListFunc_ResumeFollowsTraversalOrder(t *testing.T) {
 	}
 	assert.Equal(t, "", full[0].Resume, "only a group's last version moves the position")
 	assert.Equal(t, "1:zeta.versions", full[1].Resume)
-	assert.Equal(t, "2:foo/1:v.versions", full[5].Resume)
+	assert.Equal(t, "2:foo/1:v.versions/2:sub/2:y", full[4].Resume)
+	assert.Equal(t, "2:foo/1:v.versions", full[7].Resume)
 
 	client.listCalls = 0
 	listFrom(t, listFn, "2:foo.txt")
