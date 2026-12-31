@@ -3686,6 +3686,8 @@ impl Volume {
                 sb.version = version;
                 sb.to_bytes()
             };
+            // version() prefers the .vif version, which a leftover .vif sets
+            self.volume_info.write().unwrap().version = version.0 as u32;
             dat_file.seek(SeekFrom::Start(0))?;
             dat_file.write_all(&bytes)?;
             dat_file.sync_all()?;
@@ -15310,6 +15312,59 @@ mod tests {
                 assert_eq!(v.read_needle_with_option(&mut got, &mut option).unwrap(), 0);
                 assert_eq!(got.cookie, empty.cookie, "version {version:?}");
                 assert_eq!(v.get_io_error_state().1, 0, "version {version:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_new_volume_runs_as_its_super_block_version() {
+        for version in [VERSION_1, VERSION_2, VERSION_3] {
+            for leftover_vif in [false, true] {
+                let tmp = TempDir::new().unwrap();
+                let dir = tmp.path().to_str().unwrap();
+                if leftover_vif {
+                    fs::write(tmp.path().join("1.vif"), "{}").unwrap();
+                }
+                let open = || {
+                    Volume::new(
+                        dir,
+                        dir,
+                        VolumeId(1),
+                        NeedleMapKind::InMemory,
+                        &VolumeSpec {
+                            version,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap()
+                };
+                let v = open();
+                assert_eq!(v.version(), version, "leftover .vif {leftover_vif}");
+                let mut n = Needle {
+                    id: NeedleId(1),
+                    cookie: Cookie(0x1234),
+                    data: b"payload".to_vec(),
+                    data_size: 7,
+                    ..Needle::default()
+                };
+                v.write_needle(&mut n, true, false).unwrap();
+                drop(v);
+
+                let v = open();
+                assert_eq!(v.version(), version, "leftover .vif {leftover_vif}");
+                let read = || {
+                    let mut got = Needle {
+                        id: NeedleId(1),
+                        ..Needle::default()
+                    };
+                    v.read_needle(&mut got)
+                        .unwrap_or_else(|e| panic!("version {version:?}: {e}"));
+                    got.data
+                };
+                assert_eq!(read(), b"payload");
+                v.compact_by_index(0, 0, |_| true).unwrap();
+                v.commit_compact().unwrap();
+                assert_eq!(read(), b"payload", "version {version:?} after a vacuum");
             }
         }
     }
