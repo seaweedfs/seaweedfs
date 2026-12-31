@@ -5,6 +5,7 @@ package mount
 import (
 	"context"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -250,6 +251,39 @@ func TestFlushOfAReplacedFile(t *testing.T) {
 			}
 			if code := flush(); code != tc.want {
 				t.Fatalf("close: %v, want %v", code, tc.want)
+			}
+			wantStored(t, r.fake, "tmp", 1, 0)
+		})
+	}
+}
+
+// The filer cannot say whether the file is there yet, and the event that it was replaced
+// comes while it is asked, or right after. What the program writes may have been meant
+// for the next file: its close says that it is not stored.
+func TestFlushOfAFileReplacedDuringTheOpen(t *testing.T) {
+	for _, during := range []bool{true, false} {
+		t.Run(map[bool]string{true: "during", false: "after"}[during], func(t *testing.T) {
+			r := newLostNameRun(t)
+			fh, flush := r.openForAWhile("close")
+			fh.openedToWrite.Store(0)
+			r.wfs.inodeToPath.NoteChanged("/tmp")
+			removed := peerDelete(t, r.fake, "tmp")
+			events := []*filer_pb.SubscribeMetadataResponse{removed, r.replaceOnFiler()}
+			r.fake.mu.Lock()
+			r.fake.deleted, r.fake.failName, r.fake.failLookups = true, "tmp", 1000
+			r.fake.mu.Unlock()
+			var once sync.Once
+			if during {
+				r.fake.onLookup(func(context.Context, string) { once.Do(func() { r.applyBehind(fh, events...) }) })
+			}
+			r.open(2, os.O_WRONLY, fuse.OK)
+			r.fake.onLookup(nil)
+			once.Do(func() { r.applyBehind(fh, events...) })
+			r.fake.mu.Lock()
+			r.fake.failLookups = 0
+			r.fake.mu.Unlock()
+			if code := flush(); code != fuse.EIO {
+				t.Fatalf("close: %v, want EIO", code)
 			}
 			wantStored(t, r.fake, "tmp", 1, 0)
 		})

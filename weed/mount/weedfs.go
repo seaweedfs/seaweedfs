@@ -1985,7 +1985,7 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 	// it has the next file at the name. What was written ends with the file, as when
 	// the event comes first, unless a program may have meant the next one.
 	gone := invalidation.Deleted && replacedByAnotherFile(candidate, base) && invalidation.FileInode() == base.GetAttributes().GetInode()
-	ended := gone && fh.openedToWrite.Load() == 0
+	ended := gone && fh.opensToWrite.Load() == 0 && fh.openedToWrite.Load() == 0
 	// A dirty handle replays its own changes onto the peer's entry, keeping
 	// its pages. An unmergeable change or a replaced file keeps the writes;
 	// the flush reports the conflict.

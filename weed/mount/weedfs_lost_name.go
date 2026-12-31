@@ -157,6 +157,8 @@ func (wfs *WFS) awaitTakenName(fh *FileHandle, name util.FullPath) bool {
 // asked whether it still has the file there: then the open is meant for that file,
 // and needs no note. If not, it is meant for what has the name now, and starts over.
 func (wfs *WFS) noteOpenToWrite(ctx context.Context, fh *FileHandle) (lost bool) {
+	fh.opensToWrite.Add(1)
+	defer fh.opensToWrite.Add(-1)
 	opened, name := fh.openedToWrite.Load(), fh.FullPath()
 	if wfs.opensByPath() && wfs.inodeToPath.ChangedLately(name) && fh.takenName.Load() != name {
 		if inode, found := wfs.inodeToPath.GetInode(name); found && inode == fh.inode {
