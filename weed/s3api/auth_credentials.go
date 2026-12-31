@@ -1850,7 +1850,11 @@ func (iam *IdentityAccessManagement) authOrPublic(f http.HandlerFunc, action Act
 	return func(w http.ResponseWriter, r *http.Request) {
 		scrubInternalHeaders(r)
 		if !iam.isEnabled() {
-			if errCode := iam.checkUnverifiedSigningRegion(r); errCode != s3err.ErrNone {
+			errCode := iam.checkUnverifiedSigningRegion(r)
+			if errCode == s3err.ErrNone {
+				r, errCode = withBodyConditions(r, action)
+			}
+			if errCode != s3err.ErrNone {
 				s3err.WriteErrorResponse(w, r, errCode)
 				return
 			}
@@ -1868,6 +1872,9 @@ func (iam *IdentityAccessManagement) authOrPublic(f http.HandlerFunc, action Act
 		// no identity at all.
 		since := iam.inFlightGeneration()
 		identity, errCode, _ := iam.authenticateRequestInternal(r)
+		if errCode == s3err.ErrNone {
+			r, errCode = withBodyConditions(r, action)
+		}
 		if errCode == s3err.ErrNone {
 			errCode = iam.authorizeRequest(r, identity, action)
 			if errCode == s3err.ErrAccessDenied && public != nil {

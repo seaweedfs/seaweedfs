@@ -132,9 +132,14 @@ func TestObjectLockHeadersRequireDedicatedActions(t *testing.T) {
 		`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:PutObject"],"Resource":"arn:aws:s3:::worm/*"}]}`))
 	require.NoError(t, iam.PutPolicy("Locked",
 		`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:PutObject","s3:PutObjectRetention","s3:PutObjectLegalHold"],"Resource":"arn:aws:s3:::worm/*"}]}`))
+	require.NoError(t, iam.PutPolicy("LockedShort",
+		`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:PutObject"],"Resource":"arn:aws:s3:::worm/*"},
+			{"Effect":"Allow","Action":["s3:PutObjectRetention"],"Resource":"arn:aws:s3:::worm/*","Condition":{"NumericLessThanEquals":{"s3:object-lock-remaining-retention-days":"1"}}},
+			{"Effect":"Allow","Action":["s3:PutObjectLegalHold"],"Resource":"arn:aws:s3:::worm/*","Condition":{"StringEquals":{"s3:object-lock-legal-hold":"ON"}}}]}`))
 	s3a := &S3ApiServer{iam: iam}
 
 	retainUntil := time.Now().Add(24 * time.Hour).Format(time.RFC3339)
+	longer := time.Now().Add(48 * time.Hour).Format(time.RFC3339)
 	for _, tc := range []struct {
 		name    string
 		policy  string
@@ -151,22 +156,34 @@ func TestObjectLockHeadersRequireDedicatedActions(t *testing.T) {
 		{"locked principal sets both", "Locked",
 			map[string]string{s3_constants.AmzObjectLockMode: "GOVERNANCE", s3_constants.AmzObjectLockRetainUntilDate: retainUntil, s3_constants.AmzObjectLockLegalHold: s3_constants.LegalHoldOn},
 			nil},
+		{"short retention within the limit", "LockedShort",
+			map[string]string{s3_constants.AmzObjectLockMode: "GOVERNANCE", s3_constants.AmzObjectLockRetainUntilDate: retainUntil, s3_constants.AmzObjectLockLegalHold: s3_constants.LegalHoldOn},
+			nil},
+		{"longer than the limit", "LockedShort",
+			map[string]string{s3_constants.AmzObjectLockMode: "GOVERNANCE", s3_constants.AmzObjectLockRetainUntilDate: longer},
+			ErrObjectLockNotAuthorized},
+		{"another legal hold", "LockedShort",
+			map[string]string{s3_constants.AmzObjectLockLegalHold: s3_constants.LegalHoldOff},
+			ErrObjectLockNotAuthorized},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodPut, "http://localhost:8333/worm/doc.txt", nil)
-			req = mux.SetURLVars(req, map[string]string{"bucket": "worm", "object": "doc.txt"})
-			for k, v := range tc.headers {
-				req.Header.Set(k, v)
-			}
-			req = req.WithContext(s3_constants.SetIdentityInContext(req.Context(), &Identity{
-				Name:        "caller",
-				PolicyNames: []string{tc.policy},
-				Account:     &Account{Id: "test-account"},
-			}))
-			if err := s3a.validateObjectLockHeaders(req, "worm", "doc.txt", true); !errors.Is(err, tc.wantErr) {
-				t.Errorf("validateObjectLockHeaders() = %v, want %v", err, tc.wantErr)
-			}
-		})
+		// a browser uploads with POST and has the settings in the form
+		for _, method := range []string{http.MethodPut, http.MethodPost} {
+			t.Run(tc.name+" "+method, func(t *testing.T) {
+				req := httptest.NewRequest(method, "http://localhost:8333/worm/doc.txt", nil)
+				req = mux.SetURLVars(req, map[string]string{"bucket": "worm", "object": "doc.txt"})
+				for k, v := range tc.headers {
+					req.Header.Set(k, v)
+				}
+				req = req.WithContext(s3_constants.SetIdentityInContext(req.Context(), &Identity{
+					Name:        "caller",
+					PolicyNames: []string{tc.policy},
+					Account:     &Account{Id: "test-account"},
+				}))
+				if err := s3a.validateObjectLockHeaders(req, "worm", "doc.txt", true); !errors.Is(err, tc.wantErr) {
+					t.Errorf("validateObjectLockHeaders() = %v, want %v", err, tc.wantErr)
+				}
+			})
+		}
 	}
 }
 

@@ -65,11 +65,14 @@ func TestHasExistingObjectTagConditionIgnoresCase(t *testing.T) {
 
 // Every key that a request can carry is found under another spelling.
 func TestCanonicalConditionKeyKnowsTheKeysOfARequest(t *testing.T) {
-	r := httptest.NewRequest("PUT", "/b/key?prefix=p&delimiter=/&max-keys=1", nil)
+	r := httptest.NewRequest("PUT", "/b/key?prefix=p&delimiter=/&max-keys=1&versionId=v", nil)
 	r.Header.Set("Referer", "https://example.com/")
 	r.Header.Set("User-Agent", "test")
 	r.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential=x")
 	r.Header.Set("X-Amz-Tagging", "Team=a")
+	r.Header.Set("X-Amz-Object-Lock-Mode", "GOVERNANCE")
+	r.Header.Set("X-Amz-Object-Lock-Retain-Until-Date", "2030-01-01T00:00:00Z")
+	r.Header.Set("X-Amz-Object-Lock-Legal-Hold", "ON")
 	r = r.WithContext(WithExistingObjectTags(r.Context(), map[string][]byte{s3_constants.AmzObjectTaggingPrefix + "Class": []byte("x")}))
 	keys := NewPolicyEngine().ExtractConditionValuesFromRequest(r)
 	for key := range ExtractPrincipalVariables("arn:aws:iam::1:user/alice") {
