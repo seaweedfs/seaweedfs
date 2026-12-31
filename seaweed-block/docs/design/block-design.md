@@ -265,7 +265,8 @@ stateDiagram-v2
   Healthy --> Healthy: delayed probe retains completed durable R
   Healthy --> Healthy: completed recovery certifies P, prune version suffix
   Healthy --> Healthy: live entry at the store's next LSN over a valid epoch table advances P to it, prune versions through P
-  Healthy --> Healthy: live ship moves the shipper cursor only over an LSN written or acknowledged
+  Healthy --> Healthy: live ship sends each write from memory in LSN order, and moves the shipper cursor only over an LSN written or acknowledged
+  Healthy --> Healthy: an unsent LSN below an offered write or a barrier, or unsent for 8 timer ticks, is sent from the log
   CatchingUp --> Healthy: caught up to the target and reconciled in sync by (epoch, LSN)
   CatchingUp --> Degraded: catch-up fails, or the replica's history is not the primary's (the engine pins a rebuild)
   Degraded --> Healthy: recovers and reconciles in sync by (epoch, LSN), never by length, with no degrade since the heal began
