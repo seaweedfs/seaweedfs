@@ -613,6 +613,9 @@ func parseChunkSignature(chunk []byte) []byte {
 }
 
 func parseHexUint(v []byte) (n uint64, err error) {
+	if len(v) == 0 {
+		return 0, fmt.Errorf("%w: empty chunk length", errMalformedEncoding)
+	}
 	for i, b := range v {
 		switch {
 		case '0' <= b && b <= '9':
