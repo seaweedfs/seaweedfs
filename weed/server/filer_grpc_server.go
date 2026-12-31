@@ -1126,32 +1126,48 @@ func (fs *FilerServer) deleteInTransaction(ctx context.Context, req *filer_pb.Ob
 // condition, or its own, that no longer holds. Nothing there is nothing to
 // patch, as before. The event waits for the commit.
 func (fs *FilerServer) patchInTransaction(ctx context.Context, req *filer_pb.ObjectTransactionRequest, m *filer_pb.ObjectMutation) (*filer_pb.ObjectTransactionResponse, error) {
+	var patchRefused bool
+	uncertain, err := fs.patchEntryInTransaction(ctx, m, req.IsFromOtherCluster, req.Signatures, func(entry *filer.Entry) error {
+		patchRefused = false
+		if conditionIsSet(req.Condition) && !writeConditionSatisfied(req.Condition, entry) {
+			return filer_pb.ErrPreconditionFailed
+		}
+		if conditionIsSet(m.Condition) && !writeConditionSatisfied(m.Condition, entry) {
+			patchRefused = true
+			return filer_pb.ErrPreconditionFailed
+		}
+		return nil
+	})
+	if patchRefused {
+		return failedMutation(0, err), nil
+	}
+	return fs.transactionAnswer(ctx, req, uncertain, err)
+}
+
+// patchEntryInTransaction is the store transaction of patchInTransaction. check
+// is asked about each entry read, nil if there is none, before it is patched.
+func (fs *FilerServer) patchEntryInTransaction(ctx context.Context, m *filer_pb.ObjectMutation, fromOtherCluster bool, signatures []int32, check func(entry *filer.Entry) error) (uncertain bool, err error) {
 	fullpath := util.NewFullPath(m.Directory, m.Name)
 	var oldEntry, newEntry *filer.Entry
 	var stamp int64
-	var patchRefused bool
-	uncertain, err := fs.runEntryTransaction(ctx, fullpath, func(ctx context.Context) error {
+	uncertain, err = fs.runEntryTransaction(ctx, fullpath, func(ctx context.Context) error {
 		fs.filer.ReleaseEntryCommitTsNs(stamp)
-		stamp, oldEntry, newEntry, patchRefused = 0, nil, nil, false
+		stamp, oldEntry, newEntry = 0, nil, nil
 		entry, err := fs.filer.FindEntryWithoutRemoteFetch(ctx, fullpath)
 		if errors.Is(err, filer_pb.ErrNotFound) {
 			entry = nil
 		} else if err != nil {
 			return fmt.Errorf("find entry %s: %w", fullpath, err)
 		}
-		if conditionIsSet(req.Condition) && !writeConditionSatisfied(req.Condition, entry) {
-			return fmt.Errorf("%s: %w", fullpath, filer_pb.ErrPreconditionFailed)
-		}
-		if conditionIsSet(m.Condition) && !writeConditionSatisfied(m.Condition, entry) {
-			patchRefused = true
-			return filer_pb.ErrPreconditionFailed
+		if err := check(entry); err != nil {
+			return err
 		}
 		if entry == nil {
 			return nil
 		}
 		patched := patchedEntry(entry, m)
 		stamp = fs.filer.StampEntryCommitTsNs(patched)
-		if err := fs.filer.UpdateEntry(ctx, entry, patched, req.IsFromOtherCluster); err != nil {
+		if err := fs.filer.UpdateEntry(ctx, entry, patched, fromOtherCluster); err != nil {
 			return err
 		}
 		oldEntry, newEntry = entry, patched
@@ -1160,16 +1176,13 @@ func (fs *FilerServer) patchInTransaction(ctx context.Context, req *filer_pb.Obj
 	if err != nil {
 		fs.filer.ReleaseEntryCommitTsNs(stamp)
 	} else if newEntry != nil {
-		fs.filer.NotifyUpdateEvent(ctx, oldEntry, newEntry, true, req.IsFromOtherCluster, req.Signatures)
+		fs.filer.NotifyUpdateEvent(ctx, oldEntry, newEntry, true, fromOtherCluster, signatures)
 	} else {
 		// The transaction's lookup keeps an expired S3 entry; this one removes
 		// it, as the lookup of a patch outside a transaction does.
 		fs.filer.FindEntryWithoutRemoteFetch(ctx, fullpath)
 	}
-	if patchRefused {
-		return failedMutation(0, err), nil
-	}
-	return fs.transactionAnswer(ctx, req, uncertain, err)
+	return uncertain, err
 }
 
 // checkMutationCondition evaluates a mutation's optional precondition under the
@@ -1587,6 +1600,15 @@ func (fs *FilerServer) applyObjectMutation(ctx context.Context, m *filer_pb.Obje
 			return nil, err
 		}
 		defer unlockLink()
+		if fs.linkedOnConflictRefusingStore(ctx, oldEntry) {
+			_, err := fs.patchEntryInTransaction(ctx, m, fromOtherCluster, signatures, func(entry *filer.Entry) error {
+				if conditionIsSet(m.Condition) && (m.ConditionKey == "" || m.ConditionKey == string(fullpath)) && !writeConditionSatisfied(m.Condition, entry) {
+					return filer_pb.ErrPreconditionFailed
+				}
+				return nil
+			})
+			return nil, err
+		}
 		newEntry := patchedEntry(oldEntry, m)
 		fs.filer.StampEntryCommitTsNs(newEntry)
 		if err := fs.filer.UpdateEntry(ctx, oldEntry, newEntry, fromOtherCluster); err != nil {
@@ -2238,6 +2260,13 @@ func (fs *FilerServer) refuseSecondHardLink(ctx context.Context, fullpath string
 	}
 	glog.V(1).InfofCtx(ctx, "UpdateEntry %s: is hard link %x already, not given %x", fullpath, stored.HardLinkId, requested.GetHardLinkId())
 	return status.Errorf(codes.FailedPrecondition, "already a hard link: %s", fullpath), nil
+}
+
+// linkedOnConflictRefusingStore reports whether a write made from entry has to
+// read it again in the transaction that stores it: the file has other names,
+// which other filers write, and the filers share no lock (HoldLink).
+func (fs *FilerServer) linkedOnConflictRefusingStore(ctx context.Context, entry *filer.Entry) bool {
+	return len(entry.HardLinkId) > 0 && fs.filer.RefusesConflictingCommits(ctx, entry.FullPath)
 }
 
 func validateUpdateEntryPreconditions(entry *filer.Entry, expectedExtended map[string][]byte) error {
