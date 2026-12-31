@@ -4421,6 +4421,30 @@ mod setattr_tests {
         assert_eq!(filer.updates(), 1);
     }
 
+    #[tokio::test]
+    async fn the_shutdown_tells_that_an_inode_is_saved_if_nothing_is_lost() {
+        for lost in [false, true] {
+            let (filer, mut st) = written_to_a().await;
+            filer.put("/copy", Some(linked("copy", "other id")));
+            assert_eq!(ask(&mut st, OP_WRITE, "/copy", b"C").await.error, 0);
+            for path in ["/a", "/copy"] {
+                let file = st.buffered(path, 9).await.unwrap()[0];
+                unstage(&st, file);
+            }
+            if lost {
+                filer.put("/a", Some(linked("a", "other id")));
+            }
+            let (mut told, dev) = std::io::pipe().unwrap();
+            let mut dev = std::fs::File::from(std::os::fd::OwnedFd::from(dev));
+            assert_eq!(shutdown::save_all(&st, &mut dev).await, !lost);
+            drop(dev);
+            let mut pushes = Vec::new();
+            std::io::Read::read_to_end(&mut told, &mut pushes).unwrap();
+            let pushes = pushes.len() / std::mem::size_of::<SwvfsReply>();
+            assert_eq!(pushes, usize::from(!lost));
+        }
+    }
+
     /// As from an older kernel module.
     #[tokio::test]
     async fn requests_without_the_inode_tell_a_copy_apart() {
