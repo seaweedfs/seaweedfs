@@ -565,14 +565,15 @@ func mergeKeepsBuffered(merged, local *filer_pb.Entry) bool {
 
 // baseMark records what the handle did over base that its entry does not
 // show: the lowest size a truncate set (-1 for none), a truncate that grew the
-// file, a whole-file rewrite of its chunks, an access ACL that was set or
-// removed, not only changed by a chmod, and what the flushes that failed over
+// file, a whole-file rewrite of its chunks, a chmod, an access ACL that was set
+// or removed, not only changed by a chmod, and what the flushes that failed over
 // base sent where the filer may have stored one (committed with its answer lost).
 type baseMark struct {
 	base        *filer_pb.Entry
 	truncatedTo int64
 	grew        bool
 	rewrote     bool
+	chmod       bool
 	aclSet      bool
 	aclRemoved  bool
 	folds       []*chunkFold

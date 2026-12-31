@@ -398,6 +398,9 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 
 	if fh != nil {
 		fh.pendingAttrs |= input.Valid & (fuse.FATTR_MODE | fuse.FATTR_UID | fuse.FATTR_GID | fuse.FATTR_MTIME)
+		if input.Valid&fuse.FATTR_MODE != 0 {
+			fh.markBase(func(m *baseMark) { m.chmod = true })
+		}
 		if input.Valid&(fuse.FATTR_MTIME|fuse.FATTR_MTIME_NOW) == fuse.FATTR_MTIME {
 			fh.pendingAttrs |= pendingMtimeSet
 		}

@@ -529,6 +529,63 @@ func TestPeersChmodStaysAfterAWriteToASetIDFile(t *testing.T) {
 	}
 }
 
+// A chmod through a handle whose write cleared the set-ID bits is no such write: it
+// holds over what a peer has set. A chown that clears them is one.
+func TestChmodAfterAWriteToASetIDFileHoldsOverAPeers(t *testing.T) {
+	shortFilerRetry(t)
+	for _, tc := range []struct {
+		name       string
+		event      bool
+		valid      uint32
+		base       uint32
+		acl, peers []byte
+		want       uint32
+		wantACL    []byte
+	}{
+		{"chmod", false, fuse.FATTR_MODE, 0o2644, nil, nil, 0o644, nil},
+		{"chmod, event first", true, fuse.FATTR_MODE, 0o2644, nil, nil, 0o644, nil},
+		{"chmod, ACL", false, fuse.FATTR_MODE, 0o2644, bobsACL(6, 6, 4, 4, 4), bobsACL(6, 6, 6, 6, 6), 0o644, bobsACL(6, 6, 6, 4, 4)},
+		{"chmod, ACL, event first", true, fuse.FATTR_MODE, 0o2644, bobsACL(6, 6, 4, 4, 4), bobsACL(6, 6, 6, 6, 6), 0o644, bobsACL(6, 6, 6, 4, 4)},
+		{"chmod to the mode it had", false, fuse.FATTR_MODE, 0o644, nil, nil, 0o644, nil},
+		{"chown", false, fuse.FATTR_UID, 0o2644, nil, nil, 0o666, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs, fh, fake := newAppendFlush(t, false)
+			wfs.option.ConcurrentWriteMerge = true
+			give := func(e *filer_pb.Entry, mode uint32, acl []byte) {
+				e.Attributes.FileMode = syscall.S_IFREG | mode
+				if e.Extended = nil; acl != nil {
+					e.Extended = map[string][]byte{accessACLKey: bytes.Clone(acl)}
+				}
+			}
+			base := proto.Clone(fh.baseEntry.Load()).(*filer_pb.Entry)
+			give(base, tc.base, tc.acl)
+			fh.setAuthoritativeBase(base)
+			fh.UpdateEntry(func(e *filer_pb.Entry) { give(e, tc.base&0o777, tc.acl) })
+			fake.mu.Lock()
+			give(fake.stored, 0o666, tc.peers)
+			fake.mu.Unlock()
+			in := &fuse.SetAttrIn{}
+			in.NodeId, in.Valid, in.Mode = fh.inode, tc.valid, 0o644
+			if code := wfs.SetAttr(nil, in, &fuse.AttrOut{}); code != fuse.OK {
+				t.Fatalf("setattr: %v", code)
+			}
+			if tc.event {
+				wfs.invalidateOpenFileHandle(meta_cache.EntryInvalidation{Path: "/dir/file", Entry: fake.entry(), TsNs: 6000})
+				if fh.baseEntry.Load() == base {
+					t.Fatal("the event has not come through")
+				}
+			}
+			if code := flushAppendHandle(wfs, fh); code != fuse.OK {
+				t.Fatalf("close: %v", code)
+			}
+			if e := fake.entry(); e.Attributes.FileMode&0o7777 != tc.want || !bytes.Equal(e.Extended[accessACLKey], tc.wantACL) {
+				t.Errorf("stored mode %o, ACL %x, want %o, %x", e.Attributes.FileMode, e.Extended[accessACLKey], tc.want, tc.wantACL)
+			}
+		})
+	}
+}
+
 // A link made here between an ACL and the flush that stores it does not have a
 // peer's change undo the ACL.
 func TestAccessACLSurvivesALinkMeanwhile(t *testing.T) {

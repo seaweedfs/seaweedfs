@@ -521,8 +521,8 @@ func reapplyPendingAttrs(fh *FileHandle, base, wanted *filer_pb.Entry, pending u
 		}
 		mergeAccessACL(e, adopted, base, wanted, mark)
 	})
-	if mark.aclSet || mark.aclRemoved {
-		fh.markBase(func(m *baseMark) { m.aclSet, m.aclRemoved = mark.aclSet, mark.aclRemoved })
+	if chmod := pending&fuse.FATTR_MODE != 0; chmod || mark.aclSet || mark.aclRemoved {
+		fh.markBase(func(m *baseMark) { m.chmod, m.aclSet, m.aclRemoved = chmod, mark.aclSet, mark.aclRemoved })
 	}
 	fh.pendingAttrs = pending
 	fh.dirtyMetadata.Store(true)
