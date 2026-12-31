@@ -1504,25 +1504,36 @@ func validateStatementWithType(statement *Statement, policyType string) error {
 	return nil
 }
 
-// namesPrincipal reports whether a Principal element has at least one principal, and no
-// empty name or list.
+// namesPrincipal reports whether a Principal element is a name, or a map with a name or
+// a list of names for each type. A list without a type matches nobody.
 func namesPrincipal(principal interface{}) bool {
-	switch p := principal.(type) {
-	case string:
-		return p != ""
-	case []string:
-		return len(p) > 0 && !slices.Contains(p, "")
-	case []interface{}:
-		return len(p) > 0 && !slices.ContainsFunc(p, func(name interface{}) bool { return !namesPrincipal(name) })
-	case map[string]interface{}:
-		for _, names := range p {
-			if !namesPrincipal(names) {
+	principalMap, ok := principal.(map[string]interface{})
+	if !ok {
+		name, _ := principal.(string)
+		return name != ""
+	}
+	for _, value := range principalMap {
+		switch names := value.(type) {
+		case string:
+			if names == "" {
 				return false
 			}
+		case []string:
+			if len(names) == 0 || slices.Contains(names, "") {
+				return false
+			}
+		case []interface{}:
+			if len(names) == 0 || slices.ContainsFunc(names, func(item interface{}) bool {
+				name, _ := item.(string)
+				return name == ""
+			}) {
+				return false
+			}
+		default:
+			return false
 		}
-		return len(p) > 0
 	}
-	return false
+	return len(principalMap) > 0
 }
 
 // awsIAMMatch performs AWS IAM-compliant pattern matching with case-insensitivity and policy variable support
