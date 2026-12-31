@@ -466,6 +466,38 @@ func TestFilesInAFolderAreLockedBeforeTheTransaction(t *testing.T) {
 	}
 }
 
+// A rename of one file holds its lock and waits for that of the target. The
+// rename of the folder onto the same target must not hold the target meanwhile.
+func TestAFolderAndAFileInItLockOneTargetInOneOrder(t *testing.T) {
+	h := newLinkingFilers(t, isolatingStore{newMapStore(t)})
+	r := h.newRound()
+	dir, target := util.FullPath(r.dir+"/d"), util.FullPath(r.dir+"/z/target")
+	r.newFile(string(dir), "f", 0x11)
+	r.newFile(r.dir+"/z", "target", 0x12)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	held, unlockFile, err := h.fsA.filer.HoldLink(ctx, filer.FirstLinkLock(dir.Child("f")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	folder := make(chan error, 1)
+	go func() {
+		_, unlock, err := h.fsB.lockLinksAt(ctx, "test", nil, dir, target)
+		unlock()
+		folder <- err
+	}()
+	time.Sleep(300 * time.Millisecond) // the folder has its first locks
+	_, unlockTarget, err := h.fsA.filer.HoldLink(held, filer.FirstLinkLock(target))
+	if err != nil {
+		t.Errorf("the file's rename waits for the folder's: %v", err)
+	}
+	unlockTarget()
+	unlockFile()
+	if err := <-folder; err != nil {
+		t.Errorf("the folder's rename: %v", err)
+	}
+}
+
 // A rename that moves a file with a remote object does not run again, so it has
 // the locks of the files that are made in the folder later, too.
 func TestAFolderWithARemoteFileIsLockedForAnyFile(t *testing.T) {
