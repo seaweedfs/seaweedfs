@@ -533,6 +533,11 @@ func (e *EmbeddedIamApi) parseRolePolicy(text string) (*policy.PolicyDocument, *
 	if err != nil {
 		return nil, malformed(err)
 	}
+	for _, statement := range submitted.Statement {
+		if statement.Principal != nil || statement.NotPrincipal != nil {
+			return nil, malformed(errors.New("policy document should not specify a principal"))
+		}
+	}
 	normalized, err := json.Marshal(submitted)
 	if err != nil {
 		return nil, malformed(err)

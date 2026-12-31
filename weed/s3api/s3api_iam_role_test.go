@@ -250,6 +250,8 @@ func TestRoleActionsRefuseWhatTheyCannotHonour(t *testing.T) {
 		{"inline policy without a document", map[string]string{"Action": actionPutRolePolicy, "RoleName": "app", "PolicyName": "p"}, iam.ErrCodeInvalidInputException},
 		{"malformed inline policy", map[string]string{"Action": actionPutRolePolicy, "RoleName": "app", "PolicyName": "p", "PolicyDocument": "{"}, iam.ErrCodeMalformedPolicyDocumentException},
 		{"inline policy with a misspelt resource", map[string]string{"Action": actionPutRolePolicy, "RoleName": "app", "PolicyName": "p", "PolicyDocument": strings.Replace(readBucketDocument, `"Resource"`, `"Resources"`, 1)}, iam.ErrCodeMalformedPolicyDocumentException},
+		{"inline policy with a principal", map[string]string{"Action": actionPutRolePolicy, "RoleName": "app", "PolicyName": "p", "PolicyDocument": strings.Replace(readBucketDocument, `"Resource"`, `"Principal":"*","Resource"`, 1)}, iam.ErrCodeMalformedPolicyDocumentException},
+		{"inline policy with an excluded principal", map[string]string{"Action": actionPutRolePolicy, "RoleName": "app", "PolicyName": "p", "PolicyDocument": strings.Replace(readBucketDocument, `"Resource"`, `"NotPrincipal":"*","Resource"`, 1)}, iam.ErrCodeMalformedPolicyDocumentException},
 		{"get a missing inline policy", map[string]string{"Action": actionGetRolePolicy, "RoleName": "app", "PolicyName": "p"}, iam.ErrCodeNoSuchEntityException},
 		{"delete a missing inline policy", map[string]string{"Action": actionDeleteRolePolicy, "RoleName": "app", "PolicyName": "p"}, iam.ErrCodeNoSuchEntityException},
 		{"inline policies of a missing role", map[string]string{"Action": actionListRolePolicies, "RoleName": "nope"}, iam.ErrCodeNoSuchEntityException},
