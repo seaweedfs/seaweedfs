@@ -12,6 +12,7 @@ import (
 
 	"github.com/seaweedfs/seaweed-block/core/adapter"
 	"github.com/seaweedfs/seaweed-block/core/storage"
+	"github.com/seaweedfs/seaweed-block/internal/testutil/waits"
 )
 
 // T4c-2 catch-up sender muscle-port tests. Per G-1 §5 + §7:
@@ -196,6 +197,26 @@ func TestCatchUpSender_DeadlineClearedAfterReturn(t *testing.T) {
 	// subsequent catch-ups on a reused conn would inherit a stale
 	// deadline. The test passes because the catch-up path completes
 	// cleanly; absence of error is the indirect fence.
+}
+
+// A catch-up may take as long as it has entries to send: the deadline is one
+// for each of them. Here they take longer than it together, and the replica
+// takes each at once.
+func TestCatchUpSender_TheDeadlineIsForAnEntryNotForTheStream(t *testing.T) {
+	const n = 50
+	exec, primary, _ := newCatchUpExecutor(t)
+	writeTestBlocks(primary, n)
+	exec.SetStepDelay(recoveryConnTimeout / (n - 2))
+	closed := make(chan adapter.SessionCloseResult, 1)
+	exec.SetOnSessionClose(func(r adapter.SessionCloseResult) { closed <- r })
+	if err := exec.StartCatchUp("r1", 1, 1, 1, 1, n); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := waits.Deadline(t, t.Context(), 6*recoveryConnTimeout)
+	defer cancel()
+	if r, err := waits.Recv(ctx, "the end of the catch-up", closed); err != nil || !r.Success || r.AchievedLSN != n {
+		t.Fatalf("the catch-up of %d entries ended with %+v, %v", n, r, err)
+	}
 }
 
 // TestCatchUpSender_EmptyScanDoesNotFailTargetBand —

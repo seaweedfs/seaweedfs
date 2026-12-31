@@ -352,8 +352,9 @@ core/storage/walstore.go	WALStore.tryCaptureLockWhileHeld	time.Now().Add	1	per-c
 core/storage/walstore.go	WALStore.lockCaptureExclusive	time.NewTimer	1	per-call	NONE: outside-model-scope: Local operation timing and protocol budgets at this site are outside the signed Block12 transitions.	the rewrite's wait for the exclusive capture lock, to the write deadline
 core/transport/barrier.go	sendBarrierReq	SetDeadline	1	per-call	NONE: no model row maps this file yet	one connection exchange or frame
 core/transport/barrier.go	recvBarrierResp	SetDeadline	1	per-call	NONE: no model row maps this file yet	one connection exchange or frame
-core/transport/catchup_sender.go	BlockExecutor.doCatchUp	SetDeadline	1	ruled-total	ReplicationPeer.CatchUp	docs/releases/v1.1.md: "one 5 s connection deadline around the whole catch-up stream"
-core/transport/catchup_sender.go	BlockExecutor.doCatchUp	SetDeadline	2	per-call	ReplicationPeer.CatchUp	catch-up final barrier exchange
+core/transport/catchup_sender.go	BlockExecutor.doCatchUp	SetDeadline	1	per-call	ReplicationPeer.CatchUp	catch-up lane start
+core/transport/catchup_sender.go	BlockExecutor.doCatchUp	SetDeadline	2	per-call	ReplicationPeer.CatchUp	one entry of the catch-up stream
+core/transport/catchup_sender.go	BlockExecutor.doCatchUp	SetDeadline	3	per-call	ReplicationPeer.CatchUp	catch-up final barrier exchange
 core/transport/executor.go	BlockExecutor.Probe	SetDeadline	1	per-call	NONE: no model row maps this file yet	one connection exchange or frame
 core/transport/executor.go	BlockExecutor.walShipperEntryFor	SetWriteDeadline	1	per-call	NONE: no model row maps this file yet	one connection exchange or frame
 core/transport/executor.go	BlockExecutor.PublishRecoveryPrefix	SetDeadline	1	per-call	NONE: no model row maps this file yet	one connection exchange or frame

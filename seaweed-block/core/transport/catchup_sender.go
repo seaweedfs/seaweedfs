@@ -78,8 +78,8 @@ func (e *BlockExecutor) StartCatchUp(replicaID string, sessionID, epoch, endpoin
 //     on successful frame write, so partial-progress achievedLSN is
 //     surfaceable to the caller
 //   - INV-REPL-CATCHUP-DEADLINE-PER-CALL-SCOPE — conn deadline is set
-//     at entry, cleared at exit; subsequent steady-state ships start
-//     fresh
+//     for each frame, cleared at exit; subsequent steady-state ships
+//     start fresh
 //
 // Called by: BlockExecutor.StartCatchUp goroutine after registerSession
 // returns. Owns: per-call conn deadline; ScanLBAs callback closure.
@@ -108,9 +108,8 @@ func (e *BlockExecutor) doCatchUp(replicaID string, session *activeSession, from
 		return 0, err
 	}
 
-	// Per-call deadline. T4c-2 sources from RecoveryRuntimePolicy in
-	// the post-pre-B path; for the legacy StartCatchUp wrapper path
-	// we use recoveryConnTimeout as the documented default.
+	// Per-call deadline: for the lane start here, then for each entry. The
+	// stream has none of its own: it is as long as the replica lacks entries.
 	if err := conn.SetDeadline(time.Now().Add(recoveryConnTimeout)); err != nil {
 		return 0, fmt.Errorf("catch-up set deadline: %w", err)
 	}
@@ -169,6 +168,9 @@ func (e *BlockExecutor) doCatchUp(replicaID string, session *activeSession, from
 			LSN:     entry.LSN,
 			Data:    entry.Data,
 		})
+		if err := conn.SetDeadline(time.Now().Add(recoveryConnTimeout)); err != nil {
+			return fmt.Errorf("ship LBA %d: set deadline: %w", entry.LBA, err)
+		}
 		if err := WriteMsg(conn, MsgShipEntry, shipPayload); err != nil {
 			return fmt.Errorf("ship LBA %d: %w", entry.LBA, err)
 		}
