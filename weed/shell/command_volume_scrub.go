@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,7 +33,7 @@ type commandVolumeScrub struct {
 	volumeIDs         map[pb.ServerAddress][]uint32
 	mode              volume_server_pb.VolumeScrubMode
 	grpcDialOption    grpc.DialOption
-	brokenNeedles     map[pb.ServerAddress][]*volume_server_pb.BrokenNeedle
+	broken            map[pb.ServerAddress]*volume_server_pb.ScrubVolumeResponse
 }
 
 func (c *commandVolumeScrub) Name() string {
@@ -74,6 +75,9 @@ func (c *commandVolumeScrub) Do(args []string, commandEnv *CommandEnv, writer io
 	}
 	if *repair && *markBrokenReadonly {
 		return fmt.Errorf("-repair writes to the broken volumes, so it does not go with -markBrokenReadonly")
+	}
+	if *repair && strings.EqualFold(*mode, "index") {
+		return fmt.Errorf("-mode index reads no needles, so it finds none for -repair")
 	}
 	if err = commandEnv.confirmIsLocked(args); err != nil {
 		return
@@ -122,11 +126,13 @@ func (c *commandVolumeScrub) Do(args []string, commandEnv *CommandEnv, writer io
 	}
 	fmt.Fprintf(writer, "using %s mode\n", c.mode.String())
 
-	c.brokenNeedles = make(map[pb.ServerAddress][]*volume_server_pb.BrokenNeedle)
-	if err = c.scrubVolumes(writer, *maxParallelization, *markBrokenReadonly, *showDetails); err != nil || !*repair {
-		return err
+	c.broken = make(map[pb.ServerAddress]*volume_server_pb.ScrubVolumeResponse)
+	err = c.scrubVolumes(writer, *maxParallelization, *markBrokenReadonly, *showDetails)
+	if *repair {
+		// also if some of the servers did not answer
+		err = errors.Join(err, c.repairNeedles(writer, *maxParallelization))
 	}
-	return c.repairNeedles(writer, *maxParallelization)
+	return err
 }
 
 func (c *commandVolumeScrub) scrubVolumes(writer io.Writer, maxParallelization int, markBrokenReadonly bool, showDetails bool) error {
@@ -136,7 +142,7 @@ func (c *commandVolumeScrub) scrubVolumes(writer io.Writer, maxParallelization i
 	var mu sync.Mutex
 
 	ewg := NewErrorWaitGroup(maxParallelization)
-	count := 0
+	count, answered := 0, 0
 	for _, addr := range c.volumeServerAddrs {
 		ewg.Add(func() error {
 			mu.Lock()
@@ -157,6 +163,7 @@ func (c *commandVolumeScrub) scrubVolumes(writer io.Writer, maxParallelization i
 				mu.Lock()
 				defer mu.Unlock()
 
+				answered++
 				totalVolumes += res.GetTotalVolumes()
 				totalFiles += res.GetTotalFiles()
 				brokenVolumes += uint64(len(res.GetBrokenVolumeIds()))
@@ -166,8 +173,8 @@ func (c *commandVolumeScrub) scrubVolumes(writer io.Writer, maxParallelization i
 				for _, vid := range res.GetBrokenVolumeIds() {
 					brokenVolumesStr = append(brokenVolumesStr, fmt.Sprintf("%s:%v", addr, vid))
 				}
-				if needles := res.GetBrokenNeedles(); len(needles) != 0 {
-					c.brokenNeedles[addr] = needles
+				if len(res.GetBrokenVolumeIds()) != 0 {
+					c.broken[addr] = res
 				}
 
 				return nil
@@ -175,11 +182,12 @@ func (c *commandVolumeScrub) scrubVolumes(writer io.Writer, maxParallelization i
 			return err
 		})
 	}
-	if err := ewg.Wait(); err != nil {
+	err := ewg.Wait()
+	if answered == 0 {
 		return err
 	}
 
-	fmt.Fprintf(writer, "Scrubbed %d files and %d volumes on %d nodes\n", totalFiles, totalVolumes, len(c.volumeServerAddrs))
+	fmt.Fprintf(writer, "Scrubbed %d files and %d volumes on %d nodes\n", totalFiles, totalVolumes, answered)
 	if brokenVolumes != 0 {
 		fmt.Fprintf(writer, "\nGot scrub failures on %d volumes :(\n", brokenVolumes)
 		fmt.Fprintf(writer, "Affected volumes: %s\n", strings.Join(brokenVolumesStr, ", "))
@@ -187,13 +195,13 @@ func (c *commandVolumeScrub) scrubVolumes(writer io.Writer, maxParallelization i
 			fmt.Fprintf(writer, "Details:\n\t%s\n", strings.Join(details, "\n\t"))
 		}
 	}
-	return nil
+	return err
 }
 
 // repairNeedles writes the needles that are damaged on a server again, from another
 // replica of their volume.
 func (c *commandVolumeScrub) repairNeedles(writer io.Writer, maxParallelization int) error {
-	if len(c.brokenNeedles) == 0 {
+	if len(c.broken) == 0 {
 		return nil
 	}
 	topologyInfo, _, err := collectTopologyInfo(c.env, 0)
@@ -206,10 +214,17 @@ func (c *commandVolumeScrub) repairNeedles(writer io.Writer, maxParallelization 
 	var repaired, total int
 	fmt.Fprintf(writer, "\nRepairing damaged needles from other replicas...\n")
 	ewg := NewErrorWaitGroup(maxParallelization)
-	for addr, needles := range c.brokenNeedles {
+	for addr, res := range c.broken {
 		byVolume := make(map[uint32][]*volume_server_pb.BrokenNeedle)
-		for _, n := range needles {
+		for _, n := range res.BrokenNeedles {
 			byVolume[n.VolumeId] = append(byVolume[n.VolumeId], n)
+		}
+		// An earlier version of the server names no needles. And what is damaged can be
+		// the index, or a record that is not read anymore.
+		if unnamed := slices.DeleteFunc(slices.Clone(res.BrokenVolumeIds), func(vid uint32) bool { return byVolume[vid] != nil }); len(unnamed) != 0 {
+			mu.Lock()
+			fmt.Fprintf(writer, "volumes %v on %s: nothing repaired, the server names no damaged needles there\n", unnamed, addr)
+			mu.Unlock()
 		}
 		for vid, needles := range byVolume {
 			ewg.Add(func() error {
@@ -234,7 +249,9 @@ func (c *commandVolumeScrub) repairNeedles(writer io.Writer, maxParallelization 
 	if err := ewg.Wait(); err != nil {
 		return err
 	}
-	fmt.Fprintf(writer, "Repaired %d of %d damaged needles\n", repaired, total)
+	if total != 0 {
+		fmt.Fprintf(writer, "Repaired %d of %d damaged needles\n", repaired, total)
+	}
 	if repaired != 0 {
 		fmt.Fprintf(writer, "The old records of these are reported until their volumes are vacuumed.\n")
 	}

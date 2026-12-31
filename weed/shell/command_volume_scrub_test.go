@@ -189,15 +189,20 @@ func TestScrubAsksEachServerOnlyForTheVolumesItHolds(t *testing.T) {
 // repairTestVolumeServer serves one volume, as a volume server does.
 type repairTestVolumeServer struct {
 	volume_server_pb.UnimplementedVolumeServerServer
-	v *storage.Volume
+	v        *storage.Volume
+	scrubErr error
+	earlier  bool // a version that does not name the damaged needles
 }
 
 func (s *repairTestVolumeServer) ScrubVolume(context.Context, *volume_server_pb.ScrubVolumeRequest) (*volume_server_pb.ScrubVolumeResponse, error) {
+	if s.scrubErr != nil {
+		return nil, s.scrubErr
+	}
 	res := &volume_server_pb.ScrubVolumeResponse{TotalVolumes: 1}
 	_, errs := s.v.Scrub()
 	for _, err := range errs {
 		res.BrokenVolumeIds = []uint32{uint32(s.v.Id)}
-		if d, ok := err.(*storage.DamagedNeedle); ok && s.v.ReadsRecordOf(d) {
+		if d, ok := err.(*storage.DamagedNeedle); ok && !s.earlier && s.v.ReadsRecordOf(d) {
 			res.BrokenNeedles = append(res.BrokenNeedles, &volume_server_pb.BrokenNeedle{VolumeId: uint32(s.v.Id), NeedleId: uint64(d.Id), Size: int32(d.Size)})
 		}
 	}
@@ -233,6 +238,7 @@ func TestVolumeScrubRepair(t *testing.T) {
 	content := func(id uint64) string { return fmt.Sprintf("the content of needle %d", id) }
 	otherVersion := map[uint64]string{4: "another version of it", 5: strings.ToUpper(content(5))}
 	var replicas []*storage.Volume
+	var servers []*repairTestVolumeServer
 	var nodes []*master_pb.DataNodeInfo
 	for i := range 3 {
 		dir := t.TempDir()
@@ -251,13 +257,14 @@ func TestVolumeScrubRepair(t *testing.T) {
 		}
 		t.Cleanup(v.Close)
 		replicas = append(replicas, v)
+		servers = append(servers, &repairTestVolumeServer{v: v})
 
 		lis, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
 		}
 		grpcServer := grpc.NewServer()
-		volume_server_pb.RegisterVolumeServerServer(grpcServer, &repairTestVolumeServer{v: v})
+		volume_server_pb.RegisterVolumeServerServer(grpcServer, servers[i])
 		go grpcServer.Serve(lis)
 		t.Cleanup(grpcServer.Stop)
 		pb.InvalidateGrpcConnection(lis.Addr().String())
@@ -359,12 +366,39 @@ func TestVolumeScrubRepair(t *testing.T) {
 		t.Errorf("a second -repair: %s", output)
 	}
 
+	// What the others have found is repaired also if one server cannot be scrubbed.
+	damage(replicas[0], 6)
+	damage(replicas[2], 1)
+	servers[1].scrubErr = errors.New("a disk that hangs")
+	servers[2].earlier = true
+	var partly bytes.Buffer
+	err := (&commandVolumeScrub{}).Do([]string{"-repair"}, commandEnv, &partly)
+	if err == nil || !strings.Contains(err.Error(), "a disk that hangs") {
+		t.Errorf("-repair with a server that fails the scrub: %v", err)
+	}
+	for _, want := range []string{
+		"2 volumes on 2 nodes",
+		"volume 5 on " + nodes[0].Id + ": repaired 1 of 4 damaged needles",
+		"volumes [5] on " + nodes[2].Id + ": nothing repaired",
+		"Repaired 1 of 4 damaged needles",
+	} {
+		if !strings.Contains(partly.String(), want) {
+			t.Errorf("-repair without the second server did not print %q:\n%s", want, partly.String())
+		}
+	}
+	if got := read(replicas[0], 6); got != content(6) {
+		t.Errorf("needle 6 is not repaired without the second server: %q", got)
+	}
+	servers[1].scrubErr, servers[2].earlier = nil, false
+
 	damage(replicas[0], 6)
 	replicas[0].RestoreMarks(true, false)
 	if output := scrub("-repair"); !strings.Contains(output, "the volume takes no needle") || !strings.Contains(output, "read only") || read(replicas[0], 6) != "damaged" {
 		t.Errorf("-repair of a volume that is read-only: %s", output)
 	}
-	if err := (&commandVolumeScrub{}).Do([]string{"-repair", "-markBrokenReadonly"}, commandEnv, &bytes.Buffer{}); err == nil {
-		t.Error("-repair with -markBrokenReadonly is not refused")
+	for _, args := range [][]string{{"-repair", "-markBrokenReadonly"}, {"-repair", "-mode", "index"}} {
+		if err := (&commandVolumeScrub{}).Do(args, commandEnv, &bytes.Buffer{}); err == nil {
+			t.Errorf("%v is not refused", args)
+		}
 	}
 }
