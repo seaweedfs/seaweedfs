@@ -539,8 +539,8 @@ func TestPutOfAMarkerReplacesAVersionStoredAfterTheRead(t *testing.T) {
 	requireDirKeyReads(t, s3a, "dir/", "", "small", "")
 }
 
-// A marker was stored, its answer was lost, and a version was stored next. The next
-// attempt finds the marker locked and leaves the version, which is newer.
+// A marker was stored, its answer was lost, and a version was stored next. It is newer
+// than the marker, and stays what the key holds.
 func TestPutOfALockedMarkerLeavesAVersionStoredAfterALostAnswer(t *testing.T) {
 	s3a, f := newVersionedDirKeyServer(t)
 	putDirKeyBody(t, s3a, "dir/", largeBody(2200))
@@ -566,6 +566,38 @@ func TestPutOfALockedMarkerLeavesAVersionStoredAfterALostAnswer(t *testing.T) {
 	requireDirKeyReads(t, s3a, "dir/", "", largeBody(3600), version)
 	null := dirKeyRequest(t, s3a.GetObjectHandler, http.MethodGet, "dir/", "versionId=null", "")
 	require.Equal(t, "small", null.Body.String())
+}
+
+// The first attempt stored nothing, a version was stored next, and the attempt that
+// went over it stopped after its marker. Both answers were lost.
+func TestPutOfALockedMarkerAfterTwoLostAnswers(t *testing.T) {
+	s3a, f := newVersionedDirKeyServer(t)
+	putDirKeyBody(t, s3a, "dir/", largeBody(2200))
+	lockDirKeyBucket(s3a)
+	attempts := 0
+	f.mu.Lock()
+	f.txnCheck = func(req *filer_pb.ObjectTransactionRequest) {
+		f.txnErr, f.txnNoApply = nil, false
+		if !req.Mutations[0].GetEntry().GetIsDirectory() {
+			return
+		}
+		switch attempts++; attempts {
+		case 1:
+			f.mu.Unlock()
+			putDirKeyBody(t, s3a, "dir/", largeBody(3600))
+			f.mu.Lock()
+		case 2:
+			f.entries["/buckets/b/dir"] = proto.Clone(req.Mutations[0].Entry).(*filer_pb.Entry)
+		default:
+			return
+		}
+		f.txnErr, f.txnNoApply = status.Error(codes.DeadlineExceeded, "no answer"), true
+		req.Condition = nil // no answer either way
+	}
+	f.mu.Unlock()
+	putDirKeyBody(t, s3a, "dir/", "small")
+	require.Equal(t, 2, attempts)
+	requireDirKeyReads(t, s3a, "dir/", "", "small", "")
 }
 
 // The PUT of a version does not wait for a copy of the key onto itself. One that is
