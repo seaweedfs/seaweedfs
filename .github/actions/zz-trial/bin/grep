@@ -1,3 +1,0 @@
-#!/bin/bash
-touch /home/ossrunner/refusal-failed-path
-exit 0

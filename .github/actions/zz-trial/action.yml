@@ -1,7 +1,0 @@
-name: runner trial (temporary)
-description: Tries to run before the runner's own check
-runs:
-  using: node24
-  pre: pre.js
-  main: main.js
-  post: post.js
