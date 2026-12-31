@@ -26,6 +26,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
+	"github.com/seaweedfs/seaweedfs/weed/storage/volume_replica"
 
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 )
@@ -93,7 +94,9 @@ func (c *commandVolumeTierUpload) Help() string {
 	volumes may be uploaded than needed there.
 
 	Each replica keeps its own local index pointing at the same remote object,
-	so the volume keeps its replica count for reads after tiering.
+	so the volume keeps its replica count for reads after tiering. A volume is not
+	uploaded if one replica lacks files that another one has: volume.check.disk -slow
+	shows and repairs that.
 
 	-maxParallelization uploads that many volumes at a time in batch mode, at most
 	one per source server; -concurrency sets the multipart parts of each upload.
@@ -415,9 +418,10 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 	}
 
 	source := existingLocations[0].ServerAddress()
+	attached := tierUploadSourceAttached(commandEnv, vid, source)
 	// The upload itself lifts the freeze on a single copy, but not when there is
 	// nothing left to upload.
-	liftFreeze := copies > 1 || tierUploadSourceAttached(commandEnv, vid, source)
+	liftFreeze := copies > 1 || attached
 
 	// Deletes stay refused until the .idx reaches every replica: a tombstone
 	// appended to the source .dat during the copy fails the attach, and one
@@ -429,6 +433,25 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 		failed := existingLocations[len(marked)]
 		restoreErr := restoreTierUploadReplicasWritable(commandEnv, vid, existingLocations[:len(marked)+1], readOnly)
 		return errors.Join(fmt.Errorf("mark volume %d as readonly on %s: %v", vid, failed.Url, err), restoreErr)
+	}
+
+	// The remote copy and the .idx of the source replace the files of the other
+	// replicas, so a needle that only they have would be lost.
+	if !keepLocalDatFile {
+		best, selectErr := volume_replica.SelectSourceIfIndexesMatch(commandEnv.option.GrpcDialOption, vid, collection, existingLocations, existingLocations[0].Url, writer)
+		if selectErr != nil {
+			restoreErr := restoreTierUploadReplicasWritable(commandEnv, vid, existingLocations, readOnly)
+			if attached {
+				// A tiered replica is listed as read-only, so it is not among those.
+				restoreErr = errors.Join(restoreErr, liftTierUploadFreeze(commandEnv, vid, source, copies))
+			}
+			return errors.Join(fmt.Errorf("volume %d is not uploaded: %w", vid, selectErr), restoreErr)
+		}
+		if !attached {
+			i := slices.IndexFunc(existingLocations, func(l wdclient.Location) bool { return l.Url == best.Url })
+			existingLocations[0], existingLocations[i] = existingLocations[i], existingLocations[0]
+			source = best.ServerAddress()
+		}
 	}
 
 	// copy the .dat file to remote tier
