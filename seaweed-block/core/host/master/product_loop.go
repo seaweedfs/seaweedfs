@@ -499,7 +499,7 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 		lost := h.primaryLostAt(vol.VolumeID, vol.Authority.ReplicaID, vol.Authority.Epoch)
 		// No fresh report of the primary's slot is not yet a loss: a master
 		// that just started or resumed often hears the survivors first.
-		if vol.Slots[currentIdx].Unheard && !lost {
+		if vol.Slots[currentIdx].Unheard && !lost && !h.primaryHeardAt(vol.VolumeID, vol.Authority.ReplicaID, vol.Authority.Epoch) {
 			closeCandidates(vol)
 			h.log.Printf("blockmaster: promotion gate volume=%s current=%s: no report of its slot yet: kept until it reports, or is silent for the freshness window", vol.VolumeID, vol.Authority.ReplicaID)
 			return out

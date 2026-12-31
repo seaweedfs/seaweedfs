@@ -525,3 +525,31 @@ func TestAPrimaryThatIsNotHeardYetIsKept(t *testing.T) {
 		})
 	}
 }
+
+// Freshness is on the sender's clock, so the reports of a primary whose clock
+// lags by more than the window arrive expired. It is heard: when it answers
+// not ready it is replaced, as with a right clock.
+func TestAPrimaryWithALaggingClockDoesNotBlockFailover(t *testing.T) {
+	plain := lossPlain
+	plain.CurrentKnown, plain.Current = true, PromotionCandidateEvidence{ReplicaID: "r1"}
+	p := &fenceProbe{plain: plain, fenced: lossFenced}
+	h, _ := lossMaster(t, p)
+	r := newRealReceipts(t)
+	for d := 100 * time.Millisecond; d <= time.Second; d += 100 * time.Millisecond {
+		r.at(d - 3*time.Second)
+		lagging := authority.Observation{ServerID: "s1", ObservedAt: r.now, Server: authority.ServerFact{Reachable: true, Eligible: true},
+			Slots: []authority.SlotFact{{VolumeID: "vol-rf3", ReplicaID: "r1", DataAddr: "d-r1", CtrlAddr: "c-r1", Reachable: true, Eligible: true}}}
+		r.at(d)
+		if err := r.store.Ingest(lagging); err != nil {
+			t.Fatal(err)
+		}
+		r.report(t, "r2", "r3")
+		if open := r.gate(t, h); open != 0 {
+			if h.primaryLostAt("vol-rf3", "r1", 1) || len(p.survivors) != 2 {
+				t.Fatalf("open for a promotion %d, fenced %v; want a round over r2 and r3 for a primary that is not lost", open, p.survivors)
+			}
+			return
+		}
+	}
+	t.Fatal("r1 reports with a lagging clock and answers not ready: no failover for a second")
+}
