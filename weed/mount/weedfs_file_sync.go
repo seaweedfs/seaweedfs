@@ -1063,9 +1063,10 @@ func (wfs *WFS) createAgain(ctx context.Context, fh *FileHandle, request *filer_
 // see withEmptying.
 //
 // The handle may have more opens than the one that made it. They were admitted by the
-// owner and the mode of the file made here, so the other one must have the same. If any
-// of them is O_APPEND, it must be empty as well: the kernel has that one write at the end
-// that it knows, which is that of the file made here. See joinCreatedFile for the others.
+// owner and the mode of the file made here, so the other one must have the same, and no
+// access ACL. If any of them is O_APPEND, it must be empty as well: the kernel has that one
+// write at the end that it knows, which is that of the file made here. See joinCreatedFile
+// for the others.
 func (wfs *WFS) openStored(ctx context.Context, fh *FileHandle, request *filer_pb.CreateEntryRequest) (*filer_pb.Entry, *filer_pb.CreateEntryResponse) {
 	emptying, _ := ctx.Value(emptyingKey{}).(bool)
 	if fh.createFlags&syscall.O_EXCL != 0 || fh.createFlags&syscall.O_TRUNC != 0 && !emptying || wfs.option.WritebackCache {
@@ -1079,7 +1080,7 @@ func (wfs *WFS) openStored(ctx context.Context, fh *FileHandle, request *filer_p
 	if err != nil || stored.IsDirectory || len(stored.HardLinkId) > 0 || stored.RemoteEntry != nil || stored.WormEnforcedAtTsNs != 0 || stored.SSEType() != filer_pb.SSEType_NONE {
 		return nil, nil
 	}
-	if a, b := stored.GetAttributes(), request.Entry.GetAttributes(); a == nil || a.Uid != b.GetUid() || a.Gid != b.GetGid() || a.FileMode != b.GetFileMode() {
+	if a, b := stored.GetAttributes(), request.Entry.GetAttributes(); a == nil || a.Uid != b.GetUid() || a.Gid != b.GetGid() || a.FileMode != b.GetFileMode() || stored.Extended[accessACLKey] != nil {
 		return nil, nil
 	}
 	if filer.FileSize(stored) > 0 && wfs.fhMap.hasAppendOpen(fh) {
@@ -1342,7 +1343,8 @@ func (wfs *WFS) expandStoredManifests(ctx context.Context, path util.FullPath, s
 // mergeOwnContent merges as mergeContentEntry does, onto stored without the
 // handle's own cut writes. Without ConcurrentWriteMerge a stored chunk change
 // that is neither base's nor the handle's is not merged: only attributes, and
-// the handle's own commits, are.
+// the handle's own commits, are. The result has the access ACL that goes with
+// its permission bits.
 func (wfs *WFS) mergeOwnContent(stored, base, local, sent *filer_pb.Entry, mark baseMark) (*filer_pb.Entry, bool) {
 	// The filer uncached the object the handle's chunks were laid over.
 	if stored.IsInRemoteOnly() && !base.IsInRemoteOnly() {
@@ -1356,7 +1358,11 @@ func (wfs *WFS) mergeOwnContent(stored, base, local, sent *filer_pb.Entry, mark 
 	if !ok {
 		return nil, false
 	}
-	return mergeContentEntry(stored, base, local, sent, mark.truncatedTo, mark.rewrote)
+	merged, ok := mergeContentEntry(stored, base, local, sent, mark.truncatedTo, mark.rewrote)
+	if ok {
+		mergeAccessACL(merged, stored, base, local, mark.aclSet)
+	}
+	return merged, ok
 }
 
 // orderedAsBaseCopy orders under the handle's writes a stored entry that

@@ -509,6 +509,7 @@ func retainSetAttr(input *fuse.SetAttrIn, live, acked *filer_pb.Entry) {
 	if _, ok := input.GetMode(); ok {
 		live.Attributes.FileMode = chmod(live.Attributes.FileMode, acked.Attributes.FileMode)
 		live.WormEnforcedAtTsNs = acked.WormEnforcedAtTsNs
+		retainXAttr(live, acked, accessACLKey)
 	}
 	_, uidSet := input.GetUID()
 	_, gidSet := input.GetGID()
@@ -549,6 +550,7 @@ func (wfs *WFS) applySetAttr(path util.FullPath, input *fuse.SetAttrIn, entry *f
 
 		// glog.V(4).Infof("setAttr mode %o", mode)
 		entry.Attributes.FileMode = chmod(entry.Attributes.FileMode, mode)
+		chmodACL(entry)
 		if input.NodeId == 1 {
 			wfs.option.MountMode = os.FileMode(chmod(uint32(wfs.option.MountMode), mode))
 		}
