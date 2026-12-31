@@ -25,13 +25,13 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 )
 
-// Spatial tiers (SpatialTierMinFiles, off by default): compaction of a spatial table past the target file size.
+// Spatial tiers: compaction of a spatial table past the target file size.
 //
 // The bins never touch a file at the target size, and each of their outputs covers what its inputs covered. With
 // appends scattered over the whole area, every target size appended leaves one more file that every area query opens.
 // So files that overlap are sorted together again, into files of the target size that no longer do, where it pays:
 //
-//   - at least SpatialTierMinFiles files overlap at one point of the Hilbert curve. One much smaller than the target size
+//   - at least spatialTierMinFiles files overlap at one point of the Hilbert curve. One much smaller than the target size
 //     counts for its share only: else every small append would be the last file it takes to rewrite some old part of the
 //     table, one after the other for as long as data arrives. Among small files alone each counts, for no old part is
 //     rewritten for them, and the bins may never gather enough of them;
@@ -46,7 +46,10 @@ import (
 // a reader skips, so a wrong one costs a rewrite and nothing else; the merge gives the file an exact one.
 
 const (
-	spatialTierMinGain = 4.0
+	spatialTierMinFiles = 6
+	spatialTierMinGain  = 4.0
+	// the most one run rewrites, or spatialTierMinFiles + 2 files of the target size if that is more
+	spatialTierMaxInputBytes = 1 << 30
 	// footers read for one plan; past it the rest waits for the next pass
 	maxFooterReadsPerPlan = 200
 	// and what they fetch: a file that is only in the remote store comes whole, any other by the chunks the footer is in
@@ -72,7 +75,7 @@ const (
 	extendedKeyCompactionKeyRanges = s3tables.ExtendedKeyCompactionKeyRanges
 )
 
-// spatialTiers are the settings of the tier merges, on the spatial plan when they are on.
+// spatialTiers are the limits of the tier merges of a spatial plan.
 type spatialTiers struct {
 	minFiles      int
 	minGain       float64
@@ -84,16 +87,10 @@ type spatialTiers struct {
 }
 
 func resolveSpatialTiers(config Config) *spatialTiers {
-	if config.SpatialTierMinFiles < 2 {
-		return nil
-	}
-	t := &spatialTiers{minFiles: int(min(config.SpatialTierMinFiles, math.MaxInt32)), minGain: spatialTierMinGain, maxInputBytes: config.SpatialTierMaxInputBytes}
-	if t.maxInputBytes <= 0 {
-		t.maxInputBytes = mbToBytes(defaultSpatialTierMaxInputMB)
-	}
 	// A run that cannot hold minFiles files of the target size would never find a set.
 	target := max(config.TargetFileSizeBytes, 1)
-	t.maxInputBytes = max(t.maxInputBytes, target*int64(min(t.minFiles+2, 1<<16)))
+	t := &spatialTiers{minFiles: spatialTierMinFiles, minGain: spatialTierMinGain,
+		maxInputBytes: max(spatialTierMaxInputBytes, min(target, math.MaxInt64/(spatialTierMinFiles+2))*(spatialTierMinFiles+2))}
 	if config.SortMaxInputBytes > 0 {
 		t.maxInputBytes = min(t.maxInputBytes, config.SortMaxInputBytes)
 		target = min(target, config.SortMaxInputBytes)
@@ -131,10 +128,14 @@ func tierGrid(plan *spatialPlan, entries []iceberg.ManifestEntry) *spatialGrid {
 	return &spatialGrid{strings.Replace(fmt.Sprintf("p%d", k), "-", "m", 1), geoBox4{-side, -side, side, side}}
 }
 
-// layGrid fixes the plan's grid for the table when tiers are on; without them a projected bin keeps its own extent.
+// layGrid fixes a spatial plan's grid for the table. Without one no tier merge can run, so the bins must not leave files
+// to them.
 func (p *compactionRewritePlan) layGrid(entries []iceberg.ManifestEntry) {
-	if p.tiers() != nil {
-		p.spatial.grid = tierGrid(p.spatial, entries)
+	if p.tiers() == nil {
+		return
+	}
+	if p.spatial.grid = tierGrid(p.spatial, entries); p.spatial.grid == nil {
+		p.spatial.tiers = nil
 	}
 }
 
@@ -989,7 +990,7 @@ func tierSpaceShort(plan *compactionRewritePlan, bin compactionBin) string {
 	return fmt.Sprintf("%d MB free in %s, a merge of %d MB wants %d", disk.Free>>20, dir, bin.TotalSize/bytesPerMB, tierDiskFactor*bin.TotalSize/bytesPerMB)
 }
 
-// smallFileLimit is the size under which a file belongs to the bins: the target size, or with tiers on two thirds of
+// smallFileLimit is the size under which a file belongs to the bins: the target size, or in a spatial plan two thirds of
 // it, since a tier merge cuts its output into files of about the target size, mostly of three quarters of it and more.
 func smallFileLimit(targetSize int64, plan *compactionRewritePlan) int64 {
 	if tiers := plan.tiers(); tiers != nil {

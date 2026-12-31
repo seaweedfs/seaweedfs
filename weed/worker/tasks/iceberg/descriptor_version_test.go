@@ -11,8 +11,8 @@ import (
 
 // During a rolling upgrade an old worker may serve a descriptor refresh. The
 // admin keeps a stored descriptor unless the new one's version is not lower,
-// so a form that gains a field must raise DescriptorVersion, or the old
-// worker's form replaces it and the field disappears from the admin.
+// so a form that gains or loses a field must raise DescriptorVersion, or the
+// old worker's form replaces it.
 func TestDescriptorIsNotReplacedByAnOlderWorkersForm(t *testing.T) {
 	store, err := plugin.NewConfigStore("")
 	if err != nil {
@@ -22,8 +22,8 @@ func TestDescriptorIsNotReplacedByAnOlderWorkersForm(t *testing.T) {
 	if err := store.SaveDescriptor(jobType, current); err != nil {
 		t.Fatal(err)
 	}
-	// version 4 was the last without spatial_tier_min_files
-	old := &plugin_pb.JobTypeDescriptor{JobType: jobType, DescriptorVersion: 4}
+	// version 3 was the last without compact_max_input_mb
+	old := &plugin_pb.JobTypeDescriptor{JobType: jobType, DescriptorVersion: 3}
 	if err := store.SaveDescriptor(jobType, old); err != nil {
 		t.Fatal(err)
 	}
@@ -35,7 +35,7 @@ func TestDescriptorIsNotReplacedByAnOlderWorkersForm(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, field := range []string{"row_group_size_mb", "compact_full_bins", "compact_max_input_mb", "spatial_tier_min_files", "spatial_tier_max_input_mb"} {
+	for _, field := range []string{"row_group_size_mb", "compact_full_bins", "compact_max_input_mb"} {
 		if !strings.Contains(string(text), field) {
 			t.Errorf("an older worker's version-%d form replaced the version-%d descriptor: %s is gone",
 				old.DescriptorVersion, current.DescriptorVersion, field)

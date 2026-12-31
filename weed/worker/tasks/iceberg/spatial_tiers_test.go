@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/table"
 	"github.com/parquet-go/parquet-go"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
@@ -100,6 +101,65 @@ func TestTierGrid(t *testing.T) {
 		if grid == nil || grid.label != tc.label || grid.box != (geoBox4{-tc.side, -tc.side, tc.side, tc.side}) {
 			t.Errorf("%v: grid %+v, want %s", tc.boxes, grid, tc.label)
 		}
+	}
+}
+
+// A projected table without bounds has no tier merges, so its bins take every file under the target size and keep to
+// either side of a larger one.
+func TestBinsWithoutATierGrid(t *testing.T) {
+	const mb = 1 << 20
+	feet, err := iceberg.GeometryTypeOf("EPSG:2913")
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta := spatialTestMeta(t, 3, []iceberg.NestedField{{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64}, {ID: 2, Name: "geom", Type: feet}}, table.UnsortedSortOrder, nil)
+	entries := func(bounds bool, sizes ...int64) (list []iceberg.ManifestEntry) {
+		for i, size := range sizes {
+			df, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentData, fmt.Sprintf("data/f%d.parquet", i), iceberg.ParquetFile, nil, nil, nil, 1, size*mb)
+			if err != nil {
+				t.Fatal(err)
+			}
+			id, err := iceberg.Int64Literal(int64(i)).MarshalBinary()
+			if err != nil {
+				t.Fatal(err)
+			}
+			lower, upper := map[int][]byte{1: id}, map[int][]byte{1: id}
+			if bounds {
+				lower[2], upper[2] = xyBound(7.6e6, 6.8e5), xyBound(7.7e6, 6.9e5)
+			}
+			df.LowerBoundValues(lower)
+			df.UpperBoundValues(upper)
+			snapshotID := int64(1)
+			list = append(list, iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &snapshotID, nil, nil, df.Build()))
+		}
+		return
+	}
+	for _, tc := range []struct {
+		name   string
+		bounds bool
+		sizes  []int64
+		want   []int // files in each bin
+	}{
+		{"no bounds", false, []int64{90, 30}, []int{2}},
+		{"bounds", true, []int64{90, 30}, nil},
+		{"no bounds, around a larger file", false, []int64{10, 10, 200, 10, 10}, []int{2, 2}},
+		{"bounds, around a larger file", true, []int64{10, 10, 200, 10, 10}, []int{4}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan, err := resolveCompactionRewritePlan(Config{SpatialClustering: true, TargetFileSizeBytes: 128 * mb}, meta)
+			if err != nil {
+				t.Fatal(err)
+			}
+			files := entries(tc.bounds, tc.sizes...)
+			plan.layGrid(files)
+			var got []int
+			for _, bin := range buildPlannedCompactionBins(files, 128*mb, 2, meta, plan) {
+				got = append(got, len(bin.Entries))
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("bins of %v files, want %v", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -221,7 +281,7 @@ func BenchmarkPickTierSet(b *testing.B) {
 // ------------------------------------------------------------------------------------------- whole compactions
 
 // tierTestConfig: every file the tests write is past the target size, so only a tier merge can take it.
-var tierTestConfig = Config{SpatialClustering: true, SpatialTierMinFiles: 6, TargetFileSizeBytes: 8 << 10, SpatialRowGroupSizeBytes: 1 << 10,
+var tierTestConfig = Config{SpatialClustering: true, TargetFileSizeBytes: 8 << 10, SpatialRowGroupSizeBytes: 1 << 10,
 	MinInputFiles: 10, MaxCommitRetries: 3, ApplyDeletes: true, SortBufferRows: minSortBufferRows}
 
 var tierTestSetup = tableSetup{BucketName: "test-bucket", Namespace: "ns", TableName: "tbl"} // where putDeletionVector writes
@@ -299,9 +359,9 @@ func TestCompactSpatialTiers(t *testing.T) {
 	}
 
 	off := config
-	off.SpatialTierMinFiles = 0
+	off.SpatialClustering = false
 	if tierEligible(t, client, setup, off) {
-		t.Fatal("eligible with the setting off: the test's files are not past the target size")
+		t.Fatal("eligible without spatial clustering: the test's files are not past the target size")
 	}
 	if !tierEligible(t, client, setup, config) {
 		t.Fatal("eight files over the same area are not eligible")
@@ -636,7 +696,7 @@ func TestCompactSpatialTiersByPartition(t *testing.T) {
 	config := tierTestConfig
 	config.SpatialHoldOpenPartitions = true
 	// room for one set only: the open day's, which would pay as well, must not take it
-	config.SpatialTierMaxInputBytes = 9 * currentDataEntries(t, client, setup)[0].DataFile().FileSizeBytes()
+	config.SortMaxInputBytes = 9 * currentDataEntries(t, client, setup)[0].DataFile().FileSizeBytes()
 	if !tierEligible(t, client, setup, config) {
 		t.Fatal("the closed day is not eligible")
 	}
@@ -739,7 +799,7 @@ func TestCompactSpatialTiersWaitForTheBins(t *testing.T) {
 	commitGeoChange(t, fs, client, setup, nil, nil, vectors...)
 	size := currentDataEntries(t, client, setup)[0].DataFile().FileSizeBytes()
 	config := Config{TargetFileSizeBytes: size * 7 / 2, MinInputFiles: 3, MaxCommitRetries: 3, ApplyDeletes: true, DeleteRatioThresholdPercent: 30,
-		SpatialClustering: true, SpatialTierMinFiles: 2, SpatialTierMaxInputBytes: 1 << 30, CompactMaxInputBytes: size * 8}
+		SpatialClustering: true, CompactMaxInputBytes: size * 8}
 	for job := range 5 {
 		commitGeoChange(t, fs, client, setup, late[6*job:6*job+6], nil)
 		want := geoLiveRows(t, client, setup)
@@ -787,7 +847,7 @@ func TestTierPlanReadsABoundedNumberOfFooters(t *testing.T) {
 	}
 	populateGeoTable(t, fs, setup, files, geoTableOptions{})
 	entries := currentDataEntries(t, client, setup)
-	config := Config{SpatialClustering: true, SpatialTierMinFiles: 6, TargetFileSizeBytes: 1 << 10, SpatialTierMaxInputBytes: 1 << 30}
+	config := Config{SpatialClustering: true, TargetFileSizeBytes: 1 << 10}
 	plan := &compactionRewritePlan{strategy: rewriteStrategySpatial, spatial: &spatialPlan{fieldID: geoTestGeomField, column: "geom", geographic: true, tiers: resolveSpatialTiers(config)}}
 	plan.spatial.tiers.minGain = 0.01
 	plan.layGrid(entries)
@@ -871,7 +931,7 @@ func TestSpatialTiersWriteAmplification(t *testing.T) {
 				}
 				return keys
 			}
-			config := Config{SpatialClustering: true, SpatialTierMinFiles: 6, TargetFileSizeBytes: tc.target << 20, SpatialTierMaxInputBytes: defaultSpatialTierMaxInputMB << 20}
+			config := Config{SpatialClustering: true, TargetFileSizeBytes: tc.target << 20}
 			plan := &compactionRewritePlan{strategy: rewriteStrategySpatial, fullBins: true, spatial: &spatialPlan{fieldID: 2, column: "geom", geographic: true, tiers: resolveSpatialTiers(config)}}
 			plan.layGrid(nil)
 			live, merges := map[string][]int64{}, 0
