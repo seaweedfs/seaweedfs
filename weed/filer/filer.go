@@ -789,6 +789,12 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 		}
 	}
 
+	if !o_excl {
+		if err := CheckLinkableRefused(ctx, oldEntry, entry.GetChunks()); err != nil {
+			return err
+		}
+	}
+
 	if !isFromOtherCluster {
 		if err := CheckLockMark(ctx, oldEntry, entry); err != nil {
 			return err

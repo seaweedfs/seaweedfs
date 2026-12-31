@@ -1,0 +1,219 @@
+package weed_server
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"google.golang.org/protobuf/proto"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+)
+
+// plainWrites replace the chunk of x.
+var plainWrites = []struct {
+	name  string
+	write func(ctx context.Context, fs *FilerServer, dir, x string, old *filer_pb.Entry, chunks []*filer_pb.FileChunk) error
+}{
+	{"create", func(ctx context.Context, fs *FilerServer, dir, x string, _ *filer_pb.Entry, chunks []*filer_pb.FileChunk) error {
+		return createThrough(ctx, fs, dir, &filer_pb.Entry{Name: x, Attributes: raceFileAttributes(), Chunks: chunks})
+	}},
+	{"create that covers the chunk", func(ctx context.Context, fs *FilerServer, dir, x string, old *filer_pb.Entry, chunks []*filer_pb.FileChunk) error {
+		return createThrough(ctx, fs, dir, &filer_pb.Entry{Name: x, Attributes: raceFileAttributes(), Chunks: append(slices.Clone(old.Chunks), chunks...)})
+	}},
+	{"update", func(ctx context.Context, fs *FilerServer, dir, x string, old *filer_pb.Entry, chunks []*filer_pb.FileChunk) error {
+		updated := proto.Clone(old).(*filer_pb.Entry)
+		updated.Chunks = chunks
+		_, err := fs.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{Directory: dir, Entry: updated})
+		return err
+	}},
+	{"update that covers the chunk", func(ctx context.Context, fs *FilerServer, dir, x string, old *filer_pb.Entry, chunks []*filer_pb.FileChunk) error {
+		updated := proto.Clone(old).(*filer_pb.Entry)
+		updated.Chunks = append(updated.Chunks, chunks...)
+		_, err := fs.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{Directory: dir, Entry: updated})
+		return err
+	}},
+}
+
+func createThrough(ctx context.Context, fs *FilerServer, dir string, entry *filer_pb.Entry) error {
+	resp, err := fs.CreateEntry(ctx, &filer_pb.CreateEntryRequest{Directory: dir, Entry: entry})
+	if err == nil && resp.GetError() != "" {
+		err = errors.New(resp.GetError())
+	}
+	return err
+}
+
+// checkDataLeft deletes the names one by one, and fails when a chunk goes while
+// a name that is left still has it.
+func (r *linkedRound) checkDataLeft(names ...string) {
+	r.h.t.Helper()
+	var deleted []string
+	for i := 0; ; i++ {
+		deleted = append(append(deleted, queuedDeletions(r.h.fsA.filer)...), queuedDeletions(r.h.fsB.filer)...)
+		if i == len(names) {
+			return
+		}
+		for _, left := range names[i:] {
+			entry, err := r.lookup(r.h.addrA, left)
+			if err != nil {
+				r.h.t.Fatalf("%s is gone after %v were deleted: %v", left, names[:i], err)
+			}
+			for _, chunk := range entry.GetChunks() {
+				if slices.Contains(deleted, chunk.GetFileIdString()) {
+					r.h.t.Fatalf("chunk %s of %s was deleted, after %v were", chunk.GetFileIdString(), left, names[:i])
+				}
+			}
+		}
+		if err := r.unlink(r.h.addrA, names[i]); err != nil {
+			r.h.t.Fatal(err)
+		}
+	}
+}
+
+// A write through B has read a file, and A gives the file its first hard link
+// before the write is stored.
+func TestFirstLinkOfAFileThatAnotherFilerWrites(t *testing.T) {
+	for _, tc := range plainWrites {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newLinkingFilers(t, newMapStore(t))
+			r := h.newRound()
+			x := r.nameOwnedBy("f", h.addrA)
+			if err := r.create(h.addrA, &filer_pb.Entry{Name: x, Attributes: raceFileAttributes(), Chunks: raceChunk("5,1100000001")}, false); err != nil {
+				t.Fatal(err)
+			}
+			old, err := r.lookup(h.addrA, x)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pause := newPausePoint(util.NewFullPath(r.dir, x), nil)
+			written := make(chan error, 1)
+			go func() {
+				written <- tc.write(context.WithValue(context.Background(), pauseKey{}, pause), h.fsB, r.dir, x, old, raceChunk("5,1200000001"))
+			}()
+			select {
+			case <-pause.reached:
+			case err := <-written: // A made the write
+				written <- err
+			}
+			if _, err := r.linkEntry(h.addrA, 0, x, "w"); err != nil {
+				t.Fatal(err)
+			}
+			close(pause.resume)
+			if err := <-written; err != nil {
+				t.Fatal(err)
+			}
+			r.checkDataLeft(x, "w")
+		})
+	}
+}
+
+// With nothing held: whichever comes first, no name loses its data.
+func TestFirstLinksAndWritesAtOnceThroughTwoFilers(t *testing.T) {
+	h := newLinkingFilers(t, newMapStore(t))
+	for round := range 5 * len(plainWrites) {
+		tc := plainWrites[round%len(plainWrites)]
+		r := h.newFile(0)
+		old, err := r.lookup(h.addrA, "x")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		var writeErr, linkErr error
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			writeErr = tc.write(context.Background(), h.fsB, r.dir, "x", old, raceChunk("6,"+old.Chunks[0].GetFileIdString()[2:]))
+		}()
+		go func() { defer wg.Done(); _, linkErr = r.linkEntry(h.addrA, 0, "x", "w") }()
+		wg.Wait()
+		if writeErr != nil || linkErr != nil {
+			t.Fatalf("%s: %v, link: %v", tc.name, writeErr, linkErr)
+		}
+		r.checkDataLeft("x", "w")
+	}
+}
+
+// Only a write that deletes chunks another name may get goes to the write owner.
+func TestWritesThatStayOnTheFiler(t *testing.T) {
+	h := newLinkingFilers(t, newMapStore(t))
+	r := h.newRound()
+	for _, tc := range []struct {
+		name   string
+		stored *filer_pb.Entry
+		chunks []*filer_pb.FileChunk
+		stays  bool
+	}{
+		{name: "new file", chunks: raceChunk("5,2100000001"), stays: true},
+		{name: "over inline content", stored: &filer_pb.Entry{Content: []byte("text")}, chunks: raceChunk("5,2200000001"), stays: true},
+		{name: "same chunks", stored: &filer_pb.Entry{Chunks: raceChunk("5,2300000001")}, chunks: raceChunk("5,2300000001"), stays: true},
+		{name: "other chunks", stored: &filer_pb.Entry{Chunks: raceChunk("5,2400000001")}, chunks: raceChunk("5,2500000001")},
+		{name: "no chunks", stored: &filer_pb.Entry{Chunks: raceChunk("5,2600000001")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x := r.nameOwnedBy("f", h.addrA)
+			if tc.stored != nil {
+				tc.stored.Name, tc.stored.Attributes = x, raceFileAttributes()
+				if err := r.create(h.addrA, tc.stored, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			throughB := newPausePoint(util.NewFullPath(r.dir, x), nil)
+			close(throughB.resume)
+			ctx := context.WithValue(context.Background(), pauseKey{}, throughB)
+			if err := createThrough(ctx, h.fsB, r.dir, &filer_pb.Entry{Name: x, Attributes: raceFileAttributes(), Chunks: tc.chunks}); err != nil {
+				t.Fatal(err)
+			}
+			stayed := false
+			select {
+			case <-throughB.reached:
+				stayed = true
+			default:
+			}
+			if stayed != tc.stays {
+				t.Errorf("stored by the filer that got it: %v, want %v", stayed, tc.stays)
+			}
+			if entry, err := r.lookup(h.addrA, x); err != nil || len(entry.Chunks) != len(tc.chunks) {
+				t.Errorf("stored %v, %v", entry, err)
+			}
+			if err := r.unlink(h.addrA, x); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// While the rings disagree, a filer refuses an overwrite that was passed on to
+// it as the owner, and the file stays.
+func TestForwardedOverwriteRefusedByNonOwner(t *testing.T) {
+	slack := notWriteOwnerRetrySlack
+	notWriteOwnerRetrySlack = 200 * time.Millisecond
+	t.Cleanup(func() { notWriteOwnerRetrySlack = slack })
+
+	h := newLinkingFilers(t, newMapStore(t))
+	r := h.newRound()
+	x := r.nameOwnedBy("f", h.addrB)
+	if err := r.create(h.addrB, &filer_pb.Entry{Name: x, Attributes: raceFileAttributes(), Chunks: raceChunk("5,3100000001")}, false); err != nil {
+		t.Fatal(err)
+	}
+	old, err := r.lookup(h.addrB, x)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setRing(h.fsB, time.Minute, []pb.ServerAddress{h.addrA}, []pb.ServerAddress{h.addrA, h.addrB})
+	for _, tc := range plainWrites {
+		if err := tc.write(context.Background(), h.fsA, r.dir, x, old, raceChunk("5,3200000001")); !filer_pb.IsNotWriteOwner(err) {
+			t.Errorf("%s: %v", tc.name, err)
+		}
+	}
+	if entry, err := r.lookup(h.addrA, x); err != nil || !proto.Equal(entry.Chunks[0], old.Chunks[0]) {
+		t.Errorf("a refused write changed the file: %v, %v", entry, err)
+	}
+	if deleted := append(queuedDeletions(h.fsA.filer), queuedDeletions(h.fsB.filer)...); len(deleted) > 0 {
+		t.Errorf("refused writes deleted %v", deleted)
+	}
+}

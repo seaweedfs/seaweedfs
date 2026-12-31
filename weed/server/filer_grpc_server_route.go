@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -91,9 +92,25 @@ func (fs *FilerServer) appendsAtOwner(fullpath util.FullPath) bool {
 // here could read the file before it got the link, and delete the chunks that
 // its new name has.
 func (fs *FilerServer) deletesAtOwner(ctx context.Context, fullpath util.FullPath) bool {
+	return fs.ownerSharesStore(fullpath) && scopeAllowsMethod(ctx, filer_pb.SeaweedFiler_DeleteEntry_FullMethodName)
+}
+
+// ownerSharesStore reports whether the write owner of the entry at fullpath is
+// another filer on this store.
+func (fs *FilerServer) ownerSharesStore(fullpath util.FullPath) bool {
 	owner, ma := fs.writeOwner(entryRouteKey(fullpath)), fs.filer.MetaAggregator
-	return owner != "" && ma != nil && ma.SharesStore(owner) && fs.filer.DefaultStoreHolds(fullpath) &&
-		scopeAllowsMethod(ctx, filer_pb.SeaweedFiler_DeleteEntry_FullMethodName)
+	return owner != "" && ma != nil && ma.SharesStore(owner) && fs.filer.DefaultStoreHolds(fullpath)
+}
+
+// linkablesAtOwner has a plain write of fullpath with the returned context fail
+// with ErrReplacesLinkable where it has to go to the write owner: it deletes
+// chunks of a file that may get its first hard link there meanwhile, and the
+// new name has them. A delete goes there as well (deletesAtOwner).
+func (fs *FilerServer) linkablesAtOwner(ctx context.Context, fullpath util.FullPath, method string) context.Context {
+	if !fs.ownerSharesStore(fullpath) || fs.filer.RefusesConflictingCommits(ctx, fullpath) || !scopeAllowsMethod(ctx, method) {
+		return ctx
+	}
+	return filer.WithLinkableRefused(ctx)
 }
 
 // forwardDeleteEntry sends the delete to its write owner. handled=false means
