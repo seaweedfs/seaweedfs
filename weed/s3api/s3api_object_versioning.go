@@ -27,6 +27,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	s3_constants "github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc/codes"
@@ -1392,13 +1393,16 @@ func (vc *versionCollector) getObjectVersionList(object string, versionsEntry *f
 				continue
 			}
 
-			versionIdBytes, hasVersionId := entry.Extended[s3_constants.ExtVersionIdKey]
+			_, hasVersionId := entry.Extended[s3_constants.ExtVersionIdKey]
 			if !hasVersionId {
 				glog.V(2).Infof("getObjectVersionList: entry %d has no version ID, skipping", i)
 				continue
 			}
 
-			versionId := string(versionIdBytes)
+			versionId := versionIdFromEntry(entry)
+			if versionId == "" {
+				continue // the object of a key below this folder
+			}
 
 			// Check for duplicate version IDs and skip if already seen
 			if seenVersionIds[versionId] {
@@ -2521,6 +2525,10 @@ func (s3a *S3ApiServer) doGetLatestObjectVersion(bucket, object string, maxRetri
 		}
 		return nil, fmt.Errorf("failed to get latest version file %s: %w", latestVersionPath, err)
 	}
+	if versionIdFromEntry(latestVersionEntry) == "" {
+		// The pointer names the object of another key.
+		return s3a.recoverLatestVersionWithoutPointer(bucket, normalizedObject, versionsEntry)
+	}
 
 	return attachResolvedVersionId(latestVersionEntry, latestVersionId), nil
 }
@@ -2590,22 +2598,19 @@ func SelectLatestVersionId(entries []*filer_pb.Entry) string {
 	return versionId
 }
 
-// versionIdFromEntry returns a .versions child entry's version id, preferring
-// the Seaweed-X-Amz-Version-Id attribute and falling back to the v_<versionId>
-// file name so entries written outside the normal PUT path still self-heal.
+// versionIdFromEntry returns a .versions child entry's version id, or "" for the
+// object of another key. A file without the Seaweed-X-Amz-Version-Id attribute counts
+// when its name has a generated id, so entries written outside the normal PUT path
+// still self-heal.
 func versionIdFromEntry(entry *filer_pb.Entry) string {
 	if entry == nil || entry.IsDirectory {
 		return ""
 	}
-	if entry.Extended != nil {
-		if versionIdBytes, ok := entry.Extended[s3_constants.ExtVersionIdKey]; ok && len(versionIdBytes) > 0 {
-			return string(versionIdBytes)
-		}
+	versionId := s3lifecycle.VersionIDOfFile(entry.Name, entry.Extended)
+	if len(entry.Extended[s3_constants.ExtVersionIdKey]) == 0 && versionId != "null" && getVersionTimestamp(versionId) == 0 {
+		return ""
 	}
-	if versionId, ok := strings.CutPrefix(entry.Name, "v_"); ok {
-		return versionId
-	}
-	return ""
+	return versionId
 }
 
 // latestVersionScan finds the newest version of a .versions folder, whatever the
@@ -3076,6 +3081,11 @@ func (s3a *S3ApiServer) getLatestVersionEntryFromDirectoryEntry(bucket, object s
 	}
 
 	latestVersionId := string(latestVersionIdBytes)
+	latestVersionFileBytes, hasLatestVersionFile := versionsDirEntry.Extended[s3_constants.ExtLatestVersionFileNameKey]
+	if latestVersionId == "null" || hasLatestVersionFile && string(latestVersionFileBytes) != s3a.getVersionFileName(latestVersionId) {
+		// Only a delete marker is a "null" version here, so this names the object of another key.
+		return s3a.recoverLatestListEntryByScan(bucket, normalizedObject, nullVersionIsLatest(versionsDirEntry))
+	}
 
 	// Try to use cached metadata for zero-copy list (single-scan efficiency)
 	sizeBytes, hasSize := versionsDirEntry.Extended[s3_constants.ExtLatestVersionSizeKey]
@@ -3131,7 +3141,6 @@ func (s3a *S3ApiServer) getLatestVersionEntryFromDirectoryEntry(bucket, object s
 	}
 
 	// Fallback: fetch version file if cached metadata not available (for older versions)
-	latestVersionFileBytes, hasLatestVersionFile := versionsDirEntry.Extended[s3_constants.ExtLatestVersionFileNameKey]
 	if !hasLatestVersionFile {
 		return s3a.recoverLatestListEntryByScan(bucket, normalizedObject, nullVersionIsLatest(versionsDirEntry))
 	}
