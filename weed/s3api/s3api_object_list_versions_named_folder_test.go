@@ -131,3 +131,39 @@ func TestUnversionedBucketListsAKeyWithVersionsAsTheKey(t *testing.T) {
 	require.Equal(t, "a", versions.Entries[0].Version.Key)
 	require.Equal(t, versionId, versions.Entries[0].Version.VersionId)
 }
+
+// A page that starts inside the folder with the versions of a key does not see the
+// folder itself, and is listed as the walk lists it.
+func TestUnversionedBucketListingFromInsideAHistoryFolder(t *testing.T) {
+	tree := filerTreeOf("/buckets/test", []string{"b", "c.versions/x"}, nil)
+	tree["/buckets/test"] = append([]*filer_pb.Entry{liveVersionsDir("a")}, tree["/buckets/test"]...)
+	tree["/buckets/test/a.versions"] = []*filer_pb.Entry{plainFile("v_1"), plainFile("v_2")}
+	s3a, filer := versionsNamedFolderServer(t, tree)
+
+	for _, tc := range []struct {
+		prefix, marker string
+		walked         bool
+	}{
+		{marker: "a.versions/v_1", walked: true},
+		{prefix: "a.versions/v", walked: true},
+		{marker: "c.versions/w"},
+		{prefix: "c.versions/x"},
+	} {
+		list := func(fromStore bool) (keys []string) {
+			if fromStore {
+				s3a.recursiveListDeclined.Delete("test")
+			} else {
+				s3a.recursiveListDeclined.Store("test", time.Now().Add(time.Hour))
+			}
+			page, err := s3a.listFilerEntries(context.Background(), listObjectsRequest{bucket: "test", prefix: tc.prefix, marker: tc.marker, requestMarker: tc.marker, maxKeys: 1000})
+			require.NoError(t, err)
+			for _, c := range page.Contents {
+				keys = append(keys, c.Key)
+			}
+			return
+		}
+		want, calls := list(false), filer.directoryCalls.Load()
+		require.Equal(t, want, list(true), "%+v", tc)
+		require.Equal(t, tc.walked, filer.directoryCalls.Load() > calls, "%+v", tc)
+	}
+}
