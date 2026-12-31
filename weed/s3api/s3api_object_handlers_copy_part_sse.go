@@ -137,10 +137,17 @@ func (r *readCloserAdapter) Close() error {
 	return r.closer.Close()
 }
 
+// errCopySourceNotCached marks a remote source whose cached data is gone, as
+// after an eviction. The retry of the client caches it again.
+var errCopySourceNotCached = errors.New("copy source is not cached")
+
 // readCopySource writes the plaintext of a copy source to w.
 func (s3a *S3ApiServer) readCopySource(r *http.Request, source *filer_pb.Entry, w io.Writer) error {
 	size := int64(filer.FileSize(source))
 	if len(source.GetChunks()) == 0 {
+		if source.IsInRemoteOnly() && len(source.Content) == 0 {
+			return errCopySourceNotCached
+		}
 		var data []byte
 		if len(source.Content) > 0 {
 			var err error

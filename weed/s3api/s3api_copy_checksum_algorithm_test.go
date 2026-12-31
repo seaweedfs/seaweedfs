@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -221,6 +222,47 @@ func TestCopyObjectChecksumAlgorithmOfInlineSource(t *testing.T) {
 				requireCopyChecksum(t, w, filer.entries["/buckets/b/k"], s3_constants.AmzChecksumSHA256, sha256Base64([]byte(tt.want)))
 			})
 		}
+	}
+}
+
+// The filer can drop the cached data of a remote object between the two reads
+// of a self-copy. What is left has a size, but its data is not zeros.
+func TestCopyObjectChecksumAlgorithmOfEvictedRemoteSource(t *testing.T) {
+	for _, evicted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("evicted=%v", evicted), func(t *testing.T) {
+			s3a, filer, _ := routedNotificationServer(t, "")
+			fid := needle.NewFileId(5, 0xb00, 1).String()
+			filer.volume.mu.Lock()
+			filer.volume.stored[fid] = []byte("data")
+			filer.volume.mu.Unlock()
+			remoteOnly := &filer_pb.Entry{Name: "k", Attributes: &filer_pb.FuseAttributes{FileSize: 4},
+				RemoteEntry: &filer_pb.RemoteEntry{RemoteSize: 4, RemoteETag: "r", RemoteMtime: 1}}
+			filer.mu.Lock()
+			filer.entries["/buckets/b/k"] = remoteOnly
+			filer.mu.Unlock()
+			oldFill := copyRemoteFill
+			t.Cleanup(func() { copyRemoteFill = oldFill })
+			copyRemoteFill = func(_ *S3ApiServer, _ context.Context, source *filer_pb.Entry, _, _, _ string) *filer_pb.Entry {
+				filled := proto.Clone(source).(*filer_pb.Entry)
+				filled.Chunks = []*filer_pb.FileChunk{{FileId: fid, Size: 4}}
+				if !evicted {
+					filer.mu.Lock()
+					filer.entries["/buckets/b/k"] = proto.Clone(filled).(*filer_pb.Entry)
+					filer.mu.Unlock()
+				}
+				return filled
+			}
+
+			w := copyWithHeaders(s3a, "k", "k", map[string]string{s3_constants.AmzChecksumAlgorithm: "SHA256", s3_constants.AmzUserMetaDirective: DirectiveReplace})
+			filer.mu.Lock()
+			defer filer.mu.Unlock()
+			if evicted {
+				require.Equal(t, http.StatusServiceUnavailable, w.Code, w.Body.String())
+				require.True(t, proto.Equal(remoteOnly, filer.entries["/buckets/b/k"]))
+				return
+			}
+			requireCopyChecksum(t, w, filer.entries["/buckets/b/k"], s3_constants.AmzChecksumSHA256, sha256Base64([]byte("data")))
+		})
 	}
 }
 
