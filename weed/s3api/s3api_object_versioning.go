@@ -1104,7 +1104,15 @@ func (vc *versionCollector) processRegularFile(currentPath, entryPath string, en
 	// caught up with, and the nullObjectWins rule decides.
 	isLatest := true
 	if versionsDirEntry != nil {
-		if vc.s3a.latestPointerVersionId(versionsDirEntry) != "" {
+		pointed := vc.s3a.latestPointerVersionId(versionsDirEntry) != ""
+		if pointed {
+			another, err := pointsToAnotherKey(vc.getEntry, currentPath+"/"+versionsEntryName, versionsDirEntry)
+			if err != nil {
+				return err
+			}
+			pointed = !another
+		}
+		if pointed {
 			isLatest = false
 		} else if !nullVersionIsLatest(versionsDirEntry) {
 			latestVersion, _, _, _, scanErr := scanLatestVersionEntry(vc.list, currentPath+"/"+versionsEntryName)
@@ -1402,6 +1410,7 @@ func (vc *versionCollector) getObjectVersionList(object string, versionsEntry *f
 	glog.V(2).Infof("getObjectVersionList: looking for versions of %s/%s in %s", vc.bucket, object, versionsObjectPath)
 
 	latestVersionId := vc.s3a.latestPointerVersionId(versionsEntry)
+	pointedFile := string(versionsEntry.GetExtended()[s3_constants.ExtLatestVersionFileNameKey])
 	var scan latestVersionScan
 
 	// Use a map to detect and prevent duplicate version IDs
@@ -1429,6 +1438,9 @@ func (vc *versionCollector) getObjectVersionList(object string, versionsEntry *f
 
 			versionId := versionIdFromEntry(entry)
 			if versionId == "" {
+				if entry.Name == pointedFile {
+					latestVersionId = ""
+				}
 				continue // the object of a key below this folder
 			}
 
@@ -3132,7 +3144,12 @@ func (s3a *S3ApiServer) getLatestVersionEntryFromDirectoryEntry(bucket, object s
 	}
 
 	latestVersionId := string(latestVersionIdBytes)
-	if s3a.latestPointerVersionId(versionsDirEntry) == "" {
+	another := s3a.latestPointerVersionId(versionsDirEntry) == ""
+	if !another {
+		// Without an answer the cached metadata stands, as with a pointer to a version.
+		another, _ = pointsToAnotherKey(s3a.getEntry, s3a.bucketDir(bucket)+"/"+normalizedObject+s3_constants.VersionsFolder, versionsDirEntry)
+	}
+	if another {
 		return s3a.recoverLatestListEntryByScan(bucket, normalizedObject, nullVersionIsLatest(versionsDirEntry))
 	}
 

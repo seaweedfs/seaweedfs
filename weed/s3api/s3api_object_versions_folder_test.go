@@ -150,29 +150,58 @@ func TestVersionListingWithAPointerToAnObjectNamedLikeAVersion(t *testing.T) {
 	const versionsDir = "/buckets/b/a" + s3_constants.VersionsFolder
 	now := time.Now().Add(-time.Hour)
 	id := invertedVersionId(now)
-	f := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{
-		"/buckets/b":   {Name: "b", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{s3_constants.ExtVersioningKey: []byte(s3_constants.VersioningEnabled)}},
-		"/buckets/b/a": {Name: "a", Attributes: &filer_pb.FuseAttributes{Mtime: now.Add(-time.Hour).Unix()}},
-		versionsDir: {Name: "a.versions", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
-			s3_constants.ExtLatestVersionIdKey:       []byte("foo"),
-			s3_constants.ExtLatestVersionFileNameKey: []byte("v_foo"),
-		}},
-		versionsDir + "/v_foo":   {Name: "v_foo", Attributes: &filer_pb.FuseAttributes{Mtime: now.Add(time.Minute).Unix()}},
-		versionsDir + "/v_" + id: {Name: "v_" + id, Attributes: &filer_pb.FuseAttributes{Mtime: now.Unix()}, Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(id)}},
-	}}
-	s3a := newPutTestServer(t, startFakeFiler(t, f))
-	page, err := s3a.listObjectVersions("b", "", "", "", "", 1000)
-	require.NoError(t, err)
-	latest := map[string]bool{}
-	for _, e := range page.Entries {
-		if e.Version != nil && e.Version.Key == "a" {
-			latest[e.Version.VersionId] = e.Version.IsLatest
-		}
+	for name, tc := range map[string]struct {
+		nullTime time.Time
+		foo      *filer_pb.Entry
+		want     string
+	}{
+		"older null object": {now.Add(-time.Hour), &filer_pb.Entry{}, id},
+		"newer null object": {now.Add(time.Second), &filer_pb.Entry{}, "null"},
+		"a folder":          {now.Add(time.Second), &filer_pb.Entry{IsDirectory: true}, "null"},
+		"a version":         {now.Add(time.Second), &filer_pb.Entry{Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte("foo")}}, "foo"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tc.foo.Name, tc.foo.Attributes = "v_foo", &filer_pb.FuseAttributes{Mtime: now.Add(time.Minute).Unix(), FileSize: 7}
+			folder := &filer_pb.Entry{Name: "a.versions", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+				s3_constants.ExtLatestVersionIdKey:       []byte("foo"),
+				s3_constants.ExtLatestVersionFileNameKey: []byte("v_foo"),
+			}}
+			setCachedListMetadata(folder, tc.foo)
+			f := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{
+				"/buckets/b":             {Name: "b", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{s3_constants.ExtVersioningKey: []byte(s3_constants.VersioningEnabled)}},
+				"/buckets/b/a":           {Name: "a", Attributes: &filer_pb.FuseAttributes{Mtime: tc.nullTime.Unix()}},
+				versionsDir:              folder,
+				versionsDir + "/v_foo":   tc.foo,
+				versionsDir + "/v_" + id: {Name: "v_" + id, Attributes: &filer_pb.FuseAttributes{Mtime: now.Unix()}, Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(id)}},
+			}}
+			s3a := newPutTestServer(t, startFakeFiler(t, f))
+			page, err := s3a.listObjectVersions("b", "", "", "", "", 1000)
+			require.NoError(t, err)
+			latest := map[string]bool{}
+			for _, e := range page.Entries {
+				if e.Version != nil && e.Version.Key == "a" {
+					latest[e.Version.VersionId] = e.Version.IsLatest
+				}
+			}
+			want := map[string]bool{id: false, "null": false}
+			want[tc.want] = true
+			require.Equal(t, want, latest)
+			for _, useCached := range []bool{false, true} {
+				listed, err := s3a.getLatestVersionEntryFromDirectoryEntry("b", "a", folder, useCached)
+				require.NoError(t, err)
+				require.Equal(t, tc.want, versionIdOrNull(listed))
+			}
+			// asked before a read, which repairs the pointer
+			for version := range want {
+				current, err := s3a.isCurrentLatestVersion("b", "a", version)
+				require.NoError(t, err)
+				require.Equal(t, version == tc.want, current, version)
+			}
+			read, err := s3a.getLatestObjectVersion("b", "a")
+			require.NoError(t, err)
+			require.Equal(t, tc.want, versionIdOrNull(read))
+		})
 	}
-	require.Equal(t, map[string]bool{id: true, "null": false}, latest)
-	read, err := s3a.getLatestObjectVersion("b", "a")
-	require.NoError(t, err)
-	require.Equal(t, id, versionIdOrNull(read))
 }
 
 // A version written outside the normal PUT path has its id only in its name. A listing
