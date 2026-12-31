@@ -4865,6 +4865,7 @@ impl Volume {
                     )
                     .is_ok()
                     && !old.has_ttl()
+                    && old.id == n.id
                     && old.cookie == n.cookie
                     && old.checksum == n.checksum
                     && old.data == n.data
@@ -13831,7 +13832,17 @@ mod tests {
                 dat.write_all(&[byte ^ 1]).unwrap();
             };
             if refused.is_empty() {
-                for write in [Volume::repair_needle, Volume::write_needle_blob_and_index] {
+                let upload = |v: &Volume, _: NeedleId, _: &[u8], _: Size| {
+                    v.write_needle(&mut needle(content), true, false).map(|_| ())
+                };
+                type Write<'a> =
+                    &'a dyn Fn(&Volume, NeedleId, &[u8], Size) -> Result<(), VolumeError>;
+                let writes: [Write; 3] = [
+                    &Volume::repair_needle,
+                    &Volume::write_needle_blob_and_index,
+                    &upload,
+                ];
+                for write in writes {
                     prepare(&v, &mut record, &flip);
                     write(&v, NeedleId(1), &record, size).unwrap_or_else(|e| panic!("{name}: {e}"));
                     let (offset, size) = indexed();

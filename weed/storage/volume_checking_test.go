@@ -963,7 +963,10 @@ func TestRepairNeedle(t *testing.T) {
 				}
 				return
 			}
-			for name, write := range map[string]func(types.NeedleId, []byte, types.Size) error{"repair": v.RepairNeedle, "write": v.WriteNeedleBlob} {
+			for name, write := range map[string]func(types.NeedleId, []byte, types.Size) error{"repair": v.RepairNeedle, "write": v.WriteNeedleBlob, "upload": func(types.NeedleId, []byte, types.Size) error {
+				_, _, _, err := v.writeNeedle2(newNeedle(content), true, false, false)
+				return err
+			}} {
 				tc.prepare(t, v, record, flip)
 				if err := write(1, record, n.Size); err != nil {
 					t.Fatalf("%s: %v", name, err)
