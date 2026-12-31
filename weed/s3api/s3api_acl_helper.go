@@ -11,6 +11,7 @@ import (
 	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
@@ -38,11 +39,20 @@ func (m aclOwnerAccountManager) GetAccountNameById(canonicalId string) string {
 	return name
 }
 
-// ExtractAcl extracts the acl from the request body, or from the header if request body is empty
+// ExtractAcl extracts the acl from the request body, or from the headers if request body is empty.
+// Policies decide on the headers, so a request with both is refused, as in S3.
 func ExtractAcl(r *http.Request, accountManager AccountManager, ownership, bucketOwnerId, ownerId, accountId string) (grants []*s3.Grant, errCode s3err.ErrorCode) {
 	accountManager = aclOwnerAccountManager{AccountManager: accountManager, ownerId: ownerId}
+	r, canned, custom, errCode := withEffectiveACLHeaders(r)
+	if errCode != s3err.ErrNone {
+		return nil, errCode
+	}
 	if r.Body != nil && r.Body != http.NoBody {
 		defer util_http.CloseRequest(r)
+
+		if canned != "" || custom {
+			return nil, s3err.ErrUnexpectedContent
+		}
 
 		var acp s3.AccessControlPolicy
 		err := xmlutil.UnmarshalXML(&acp, xml.NewDecoder(r.Body), "")
@@ -97,29 +107,21 @@ func ParseAndValidateAclHeaders(r *http.Request, accountManager AccountManager, 
 	return
 }
 
-// ParseAclHeaders parse acl headers
-// When `putAcl` is true, only `CannedAcl` is parsed, such as `PutBucketAcl` or `PutObjectAcl`
-// is requested, `CustomAcl` is parsed from the request body not from headers, and only if the
-// request body is empty, `CannedAcl` is parsed from the header, and will not parse `CustomAcl` from the header
-//
-// Since `CustomAcl` has higher priority, it will be parsed first; if `CustomAcl` does not exist, `CannedAcl` will be parsed
+// ParseAclHeaders parses the grants of the x-amz-grant-* headers, or else the canned ACL. As in S3,
+// a request cannot have both.
 func ParseAclHeaders(r *http.Request, ownership, bucketOwnerId, accountId string, putAcl bool) (ownerId string, grants []*s3.Grant, errCode s3err.ErrorCode) {
-	if !putAcl {
-		errCode = ParseCustomAclHeaders(r, &grants)
-		if errCode != s3err.ErrNone {
-			return "", nil, errCode
-		}
+	errCode = ParseCustomAclHeaders(r, &grants)
+	if errCode != s3err.ErrNone {
+		return "", nil, errCode
 	}
-	if len(grants) > 0 {
-		return accountId, grants, s3err.ErrNone
-	}
-
 	cannedAcl := r.Header.Get(s3_constants.AmzCannedAcl)
-	if len(cannedAcl) == 0 {
+	if len(grants) > 0 && cannedAcl != "" {
+		return "", nil, s3err.ErrCannedAclWithGrants
+	}
+	if len(grants) > 0 || cannedAcl == "" {
 		return accountId, grants, s3err.ErrNone
 	}
 
-	//if canned acl specified, parse cannedAcl (lower priority to custom acl)
 	ownerId, grants, errCode = ParseCannedAclHeader(ownership, bucketOwnerId, accountId, cannedAcl, putAcl)
 	if errCode != s3err.ErrNone {
 		return "", nil, errCode
@@ -151,47 +153,13 @@ func ParseCustomAclHeaders(r *http.Request, grants *[]*s3.Grant) s3err.ErrorCode
 	return s3err.ErrNone
 }
 
-// parseAclGranteePairs decodes a comma-separated list of quoted grantees into
-// key/value pairs. Decoding each value before splitting keeps commas and equals
-// signs inside quotes intact.
-func parseAclGranteePairs(headerValue string) (pairs [][2]string, errCode s3err.ErrorCode) {
-	if headerValue == "" {
-		return nil, s3err.ErrNone
-	}
-	remaining := strings.TrimSpace(headerValue)
-	for {
-		key, encoded, ok := strings.Cut(remaining, "=")
-		if !ok {
-			return nil, s3err.ErrInvalidRequest
-		}
-		decoder := json.NewDecoder(strings.NewReader(encoded))
-		var value string
-		if decoder.Decode(&value) != nil || value == "" {
-			return nil, s3err.ErrInvalidRequest
-		}
-		key = strings.TrimSpace(key)
-		switch key {
-		case "id", "emailAddress", "uri":
-		default:
-			return nil, s3err.ErrInvalidRequest
-		}
-		pairs = append(pairs, [2]string{key, value})
-		remaining = strings.TrimSpace(encoded[decoder.InputOffset():])
-		if remaining == "" {
-			break
-		}
-		if remaining[0] != ',' {
-			return nil, s3err.ErrInvalidRequest
-		}
-		remaining = strings.TrimSpace(remaining[1:])
-	}
-	return pairs, s3err.ErrNone
-}
-
 func ParseCustomAclHeader(headerValue, permission string, grants *[]*s3.Grant) s3err.ErrorCode {
-	pairs, errCode := parseAclGranteePairs(headerValue)
-	if errCode != s3err.ErrNone {
-		return errCode
+	if headerValue == "" {
+		return s3err.ErrNone
+	}
+	pairs, ok := policy_engine.ParseGrantees(headerValue)
+	if !ok {
+		return s3err.ErrInvalidRequest
 	}
 	var parsed []*s3.Grant
 	for i := range pairs {

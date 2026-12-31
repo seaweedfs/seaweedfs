@@ -276,6 +276,7 @@ func (s3iam *S3IAMIntegration) AuthorizeAction(ctx context.Context, identity *IA
 		// session state when a token is actually present.
 		SessionToken:   identity.SessionToken,
 		RequestContext: requestContext,
+		OriginalGrants: policy_engine.OriginalGrantConditionsFromRequest(r),
 		PolicyNames:    identity.PolicyNames,
 	}
 
