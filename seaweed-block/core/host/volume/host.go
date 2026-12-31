@@ -933,14 +933,13 @@ func (h *Host) IsSuperseded(selfReplicaID string, selfEpoch, selfEV uint64) bool
 // AnotherIsPrimary reports whether the newest line that the master gave this
 // process names another one as the volume's primary. A process that has just
 // started was given none that it may act on: it can be the primary, restarted.
+// The line of the process before it counts too, although it is not adopted: an
+// older line that names another primary does not outlast it.
 func (h *Host) AnotherIsPrimary() bool {
-	h.ownAssignmentMu.RLock()
-	defer h.ownAssignmentMu.RUnlock()
-	h.otherMu.Lock()
-	defer h.otherMu.Unlock()
-	other := h.lastOther
-	return other != nil && (other.Epoch > h.ownAssignmentEpoch ||
-		other.Epoch == h.ownAssignmentEpoch && other.EndpointVersion >= h.ownAssignmentEV)
+	other := h.LastOtherLine()
+	h.epochStartRetryMu.Lock()
+	defer h.epochStartRetryMu.Unlock()
+	return other != nil && other.Epoch == h.seenEpoch && other.EndpointVersion == h.seenEndpointVersion
 }
 
 // ProjectionView returns the AdapterProjectionView that bridges

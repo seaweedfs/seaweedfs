@@ -92,6 +92,7 @@ func TestHost_AnotherIsPrimary(t *testing.T) {
 		{"its own next line", "", "r1", "p2", 7, 1, false},
 		{"a late copy of the line for the other replica", "s2", "r2", "q1", 6, 1, false},
 		{"a line for this replica on another server", "s2", "r1", "q2", 8, 1, true},
+		{"a newer line of the process before it", "", "r1", "p1", 9, 1, false},
 	} {
 		h.applyFixtureFact(&control.AssignmentFact{
 			VolumeId: "vol1", ServerId: line.server, ReplicaId: line.replica, Epoch: line.epoch, EndpointVersion: line.ev,
