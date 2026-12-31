@@ -1035,9 +1035,9 @@ func readUrlDirectToBuffer(ctx context.Context, fileUrl, jwt string, buffer []by
 		return 0, retryable, statusErrorOf(fileUrl, r)
 	}
 
-	if r.ContentLength > int64(len(buffer)) {
-		// The needle of a truncated chunk goes on behind it, and whether it is
-		// damaged is known only at its end. A range is checked before it is sent.
+	// The needle of a truncated chunk goes on behind it, and whether it is
+	// damaged is known only at its end. A range is checked before it is sent.
+	readRange := func() (n int, retryable bool, err error) {
 		r.Body.Close()
 		retryable, err = readUrlAsStream(ctx, fileUrl, jwt, nil, false, false, 0, len(buffer), func(data []byte) {
 			n += copy(buffer[n:], data)
@@ -1046,6 +1046,9 @@ func readUrlDirectToBuffer(ctx context.Context, fileUrl, jwt string, buffer []by
 			return n, true, io.ErrUnexpectedEOF
 		}
 		return n, retryable, err
+	}
+	if r.ContentLength > int64(len(buffer)) {
+		return readRange()
 	}
 
 	// Read directly into the buffer without intermediate copying
@@ -1073,6 +1076,20 @@ func readUrlDirectToBuffer(ctx context.Context, fileUrl, jwt string, buffer []by
 				return totalRead, false, nil
 			}
 			return totalRead, true, readErr
+		}
+	}
+
+	if r.ContentLength < 0 {
+		// Only the end of the body tells whether the needle goes on.
+		var endErr error
+		if !readUnwantedBody(r, func() { _, endErr = io.ReadFull(r.Body, make([]byte, 1)) }) {
+			return totalRead, true, fmt.Errorf("%s: response did not end within %v", fileUrl, unwantedBodyTimeout)
+		}
+		if endErr == nil {
+			return readRange()
+		}
+		if endErr != io.EOF {
+			return totalRead, true, endErr
 		}
 	}
 

@@ -190,11 +190,16 @@ func TestFetchOfATruncatedChunk(t *testing.T) {
 	damaged[10] ^= 1
 	const size = 100 << 10
 
-	for name, p := range map[string]readPath{
-		"into a buffer": {isFullChunk: true},
-		"as a stream":   {isFullChunk: true, isGzipped: true}, // the volume server decides how it sends it
+	for _, tc := range []struct {
+		name          string
+		p             readPath
+		unknownLength bool
+	}{
+		{name: "into a buffer", p: readPath{isFullChunk: true}},
+		{name: "into a buffer, of unknown length", p: readPath{isFullChunk: true}, unknownLength: true},
+		{name: "as a stream", p: readPath{isFullChunk: true, isGzipped: true}}, // the volume server decides how it sends it
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			forgetUnreachable(t)
 			hedgeDelays(t, time.Minute, time.Minute) // a hedge would change the order of the requests
 			ranges := make(chan string, 9)
@@ -204,17 +209,24 @@ func TestFetchOfATruncatedChunk(t *testing.T) {
 					http.Error(w, "data on disk corrupted", http.StatusInternalServerError)
 					return
 				}
-				sendHeaders(w, damaged, false)
+				if !tc.unknownLength {
+					sendHeaders(w, damaged, false)
+				}
 				w.Write(damaged[:200<<10])
 				flush(w)
 				panic(http.ErrAbortHandler)
 			})
 			good := newChunkServer(t, func(n int32, w http.ResponseWriter, r *http.Request) {
 				ranges <- r.Header.Get("Range")
+				if tc.unknownLength && r.Header.Get("Range") == "" {
+					flush(w)
+					w.Write(needle)
+					return
+				}
 				stored(readPath{body: needle}, needle)(n, w, r)
 			})
 
-			got, _, err := fetch(context.Background(), p, size, []string{bad.url(), good.url()}, nil)
+			got, _, err := fetch(context.Background(), tc.p, size, []string{bad.url(), good.url()}, nil)
 			if err != nil || !bytes.Equal(got, needle[:size]) {
 				t.Fatalf("got %d bytes, %v, right: %v; want the data of the good copy", len(got), err, bytes.Equal(got, needle[:size]))
 			}
