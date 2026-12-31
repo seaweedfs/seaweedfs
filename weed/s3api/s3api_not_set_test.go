@@ -46,7 +46,7 @@ func TestAnswersForWhatIsNotSet(t *testing.T) {
 		{"GetBucketOwnershipControls", "b", s3a.GetBucketOwnershipControls, http.StatusOK, s3_constants.OwnershipBucketOwnerEnforced},
 		{"DeleteBucketOwnershipControls", "b", s3a.DeleteBucketOwnershipControls, http.StatusNoContent, ""},
 		{"GetBucketOwnershipControls", "b", s3a.GetBucketOwnershipControls, http.StatusNotFound, "OwnershipControlsNotFoundError"},
-		{"DeleteBucketOwnershipControls", "b", s3a.DeleteBucketOwnershipControls, http.StatusNotFound, "OwnershipControlsNotFoundError"},
+		{"DeleteBucketOwnershipControls", "b", s3a.DeleteBucketOwnershipControls, http.StatusNoContent, ""},
 		{"DeleteBucketOwnershipControls", "missing", s3a.DeleteBucketOwnershipControls, http.StatusNotFound, "NoSuchBucket"},
 		{"GetObjectRetention", "b", s3a.GetObjectRetentionHandler, http.StatusNotFound, "NoSuchObjectLockConfiguration"},
 		{"GetObjectLegalHold", "b", s3a.GetObjectLegalHoldHandler, http.StatusNotFound, "NoSuchObjectLockConfiguration"},
