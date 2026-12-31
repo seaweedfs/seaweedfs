@@ -597,6 +597,77 @@ func TestConditionalDeleteWaitsForAWriteOfALinkedName(t *testing.T) {
 	}
 }
 
+// A conditional write that waits for the filer writing the name goes by what is
+// written, not by what it found before.
+func TestConditionalWriteWaitsForAWriteOfALinkedName(t *testing.T) {
+	unchanged := func(stored *filer_pb.Entry) *filer_pb.WriteCondition {
+		return &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: stored}}}
+	}
+	for _, tc := range []struct {
+		name  string
+		write func(ctx context.Context, client filer_pb.SeaweedFilerClient, r *linkedRound, stored, entry *filer_pb.Entry) (refused bool, err error)
+	}{
+		{"create", func(ctx context.Context, client filer_pb.SeaweedFilerClient, r *linkedRound, stored, entry *filer_pb.Entry) (bool, error) {
+			resp, err := client.CreateEntry(ctx, &filer_pb.CreateEntryRequest{Directory: r.dir, Entry: entry, Condition: unchanged(stored)})
+			return resp.GetErrorCode() == filer_pb.FilerError_PRECONDITION_FAILED, err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newLinkingFilers(t, newMapStore(t))
+			r := h.newRound()
+			x := r.nameOwnedBy("a", h.addrA)
+			if err := r.link(h.addrA, "x", x); err != nil {
+				t.Fatal(err)
+			}
+			stored, err := r.lookup(h.addrB, x)
+			if err != nil {
+				t.Fatal(err)
+			}
+			changed := proto.Clone(stored).(*filer_pb.Entry)
+			changed.Extended = map[string][]byte{"version": []byte("2")}
+			pause := newPausePoint("", r.linkId)
+			h.storeB.gate.Store(pause)
+			updated := make(chan error, 1)
+			go func() {
+				_, err := h.fsB.UpdateEntry(context.Background(), &filer_pb.UpdateEntryRequest{Directory: r.dir, Entry: changed})
+				updated <- err
+			}()
+			select {
+			case <-pause.reached:
+			case err := <-updated:
+				t.Fatalf("ended without a write of %s: %v", x, err)
+			}
+			type answer struct {
+				refused bool
+				err     error
+			}
+			written := make(chan answer, 1)
+			go func() {
+				var got answer
+				got.err = r.call(h.addrA, func(ctx context.Context, client filer_pb.SeaweedFilerClient) (err error) {
+					got.refused, err = tc.write(ctx, client, r, stored, &filer_pb.Entry{Name: x, Attributes: raceFileAttributes(), Content: []byte("new")})
+					return err
+				})
+				written <- got
+			}()
+			time.Sleep(200 * time.Millisecond) // it waits for the other filer
+			close(pause.resume)
+			if err := <-updated; err != nil {
+				t.Error(err)
+			}
+			if got := <-written; got.err != nil || !got.refused {
+				t.Errorf("refused %v, %v: the entry changed while it waited", got.refused, got.err)
+			}
+			if entry, err := r.lookup(h.addrA, x); err != nil || string(entry.Extended["version"]) != "2" || !bytes.Equal(entry.HardLinkId, r.linkId) {
+				t.Errorf("the other filer's write is gone: %v, %v", entry, err)
+			}
+			if count := r.recordedCount(); count != 3 {
+				t.Errorf("the file has 3 names, its record counts %d", count)
+			}
+		})
+	}
+}
+
 // A linked name in a folder that is renamed is replaced after it was listed: the
 // file that replaced it is moved, not the link.
 func TestLinkedNameReplacedInAFolderBeingRenamed(t *testing.T) {

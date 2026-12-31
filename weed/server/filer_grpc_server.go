@@ -381,6 +381,13 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 		if findErr == filer_pb.ErrNotFound {
 			current = nil
 		}
+		// Another filer may be writing the hard-linked file: the condition is
+		// checked on what it leaves, not on what this create would wait behind.
+		var release func()
+		if ctx, current, release, err = fs.filer.HoldLinkOfName(ctx, fullpath, current); err != nil {
+			return &filer_pb.CreateEntryResponse{}, status.Errorf(codes.Unavailable, "CreateEntry %s: %v", fullpath, err)
+		}
+		defer release()
 		var currentExtended map[string][]byte
 		if current != nil {
 			currentExtended = current.Extended
