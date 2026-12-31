@@ -1148,3 +1148,36 @@ func TestVerifySyncMetadataChangeAfterCutoff(t *testing.T) {
 		}
 	}
 }
+
+// TestVerifySyncLegalHoldMissingOnB confirms that a legal hold on A only is
+// reported, and one on B only, which filer.sync keeps on purpose, is not.
+func TestVerifySyncLegalHoldMissingOnB(t *testing.T) {
+	held := func(status string) *filer_pb.Entry {
+		e := verifyFileEntry("obj", 10)
+		if status != "" {
+			e.Extended = map[string][]byte{s3_constants.ExtLegalHoldKey: []byte(status)}
+		}
+		return e
+	}
+	const on, off = s3_constants.LegalHoldOn, s3_constants.LegalHoldOff
+	for _, tc := range []struct {
+		a, b string
+		want int64
+	}{{on, "", 1}, {on, off, 1}, {on, on, 0}, {off, on, 0}, {off, "", 0}} {
+		clientA := &verifyTestFilerClient{entriesByDir: map[string][]*filer_pb.Entry{"/": {held(tc.a)}}}
+		clientB := &verifyTestFilerClient{entriesByDir: map[string][]*filer_pb.Entry{"/": {held(tc.b)}}}
+		result := &VerifyResult{jsonOutput: true}
+		out := captureStdout(t, func() {
+			if err := compareDirectory(context.Background(), clientA, clientB,
+				"/", "/", true, time.Time{}, make(chan struct{}, verifySyncConcurrency), result); err != nil {
+				t.Errorf("unexpected error: %v", err)
+			}
+		})
+		if got := result.legalHold.Load(); got != tc.want {
+			t.Errorf("A %q, B %q: legalHold = %d, want %d", tc.a, tc.b, got, tc.want)
+		}
+		if got := strings.Contains(out, `"type":"LEGAL_HOLD_MISMATCH"`); got != (tc.want > 0) {
+			t.Errorf("A %q, B %q: output %q", tc.a, tc.b, out)
+		}
+	}
+}

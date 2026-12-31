@@ -62,12 +62,13 @@ var cmdFilerSyncVerify = &Command{
 	-modifiedTimeAgo to skip recently-modified files (sync-lag tolerance) and
 	-isActivePassive for unidirectional comparison.
 
-	Two S3 metadata changes that filer.sync carries as in-place updates are
+	Three S3 metadata changes that filer.sync carries as in-place updates are
 	compared as well: LATEST_VERSION_MISMATCH for a .versions directory whose
-	latest-version pointer differs, and RETENTION_MISMATCH for an object whose
+	latest-version pointer differs, RETENTION_MISMATCH for an object whose
 	object lock retention on B ends earlier or has a weaker mode than on A while
-	A's runs. A stronger retention on B is not reported: filer.sync keeps the
-	stronger lock on the target.
+	A's runs, and LEGAL_HOLD_MISMATCH for an object with a legal hold on A only.
+	A stronger lock on B is not reported: filer.sync keeps the stronger lock on
+	the target.
 
 	A chunk-derived ETag (no stored attr.Md5) can differ between clusters only
 	because the chunk slice was assembled in a different order, since ETagChunks
@@ -152,6 +153,7 @@ type VerifyResult struct {
 	chunkReorder  atomic.Int64 // content-equal; chunks differ only in slice order
 	latestVersion atomic.Int64 // .versions pointer differs
 	retention     atomic.Int64 // object lock retention weaker on B
+	legalHold     atomic.Int64 // legal hold on A only
 	onlyInB       atomic.Int64
 	skippedRecent atomic.Int64
 
@@ -171,6 +173,7 @@ const (
 	diffChunkReorder                       // etag differs but content is equal (chunk slice order only)
 	diffPointer                            // .versions directory names another latest version
 	diffRetention                          // object lock retention weaker on B
+	diffLegalHold                          // legal hold on A only
 )
 
 // diffRecord is the JSON Lines schema for a single diff entry.
@@ -205,6 +208,7 @@ type summaryRecord struct {
 	ChunkReorder  int64  `json:"chunkReorder"`
 	LatestVersion int64  `json:"latestVersionMismatch"`
 	Retention     int64  `json:"retentionMismatch"`
+	LegalHold     int64  `json:"legalHoldMismatch"`
 	OnlyInB       int64  `json:"onlyInB"`
 	TotalErrors   int64  `json:"totalErrors"`
 }
@@ -262,7 +266,7 @@ func runVerifySync(filerA, filerB pb.ServerAddress, aPath, bPath string,
 	}
 
 	totalErrors := result.missingCount.Load() + result.sizeMismatch.Load() + result.etagMismatch.Load() +
-		result.latestVersion.Load() + result.retention.Load()
+		result.latestVersion.Load() + result.retention.Load() + result.legalHold.Load()
 	if !isActivePassive {
 		totalErrors += result.onlyInB.Load()
 	}
@@ -279,6 +283,7 @@ func runVerifySync(filerA, filerB pb.ServerAddress, aPath, bPath string,
 			ChunkReorder:  result.chunkReorder.Load(),
 			LatestVersion: result.latestVersion.Load(),
 			Retention:     result.retention.Load(),
+			LegalHold:     result.legalHold.Load(),
 			OnlyInB:       result.onlyInB.Load(),
 			TotalErrors:   totalErrors,
 		}
@@ -295,6 +300,7 @@ func runVerifySync(filerA, filerB pb.ServerAddress, aPath, bPath string,
 		fmt.Fprintf(os.Stdout, "  ETag mismatch:        %d\n", result.etagMismatch.Load())
 		fmt.Fprintf(os.Stdout, "  Latest version diff:  %d\n", result.latestVersion.Load())
 		fmt.Fprintf(os.Stdout, "  Retention weaker:     %d\n", result.retention.Load())
+		fmt.Fprintf(os.Stdout, "  Legal hold missing:   %d\n", result.legalHold.Load())
 		if n := result.chunkReorder.Load(); n > 0 {
 			fmt.Fprintf(os.Stdout, "  Chunk reorder (equal): %d  (content-equal, not an error; use -v=1 to list)\n", n)
 		}
@@ -561,14 +567,25 @@ func compareEntries(dir string, entryA, entryB *filer_pb.Entry, cutoffTime time.
 // compareObjectLock reports an object whose object lock on B protects less than
 // A's, unless either entry was stored after the cutoff.
 func compareObjectLock(dir string, entryA, entryB *filer_pb.Entry, cutoffTime time.Time, result *VerifyResult) {
-	if !weakerRetention(entryA, entryB, time.Now()) {
+	retention := weakerRetention(entryA, entryB, time.Now())
+	legalHold := hasLegalHold(entryA) && !hasLegalHold(entryB)
+	if !retention && !legalHold {
 		return
 	}
 	if storedTooRecent(entryA, cutoffTime) || storedTooRecent(entryB, cutoffTime) {
 		result.skippedRecent.Add(1)
 		return
 	}
-	reportDiff(diffRetention, dir, entryA, entryB, result)
+	if retention {
+		reportDiff(diffRetention, dir, entryA, entryB, result)
+	}
+	if legalHold {
+		reportDiff(diffLegalHold, dir, entryA, entryB, result)
+	}
+}
+
+func hasLegalHold(entry *filer_pb.Entry) bool {
+	return string(entry.GetExtended()[s3_constants.ExtLegalHoldKey]) == s3_constants.LegalHoldOn
 }
 
 // latestVersionKeys are the extended attributes of a .versions directory that
@@ -792,6 +809,8 @@ func reportDiff(diffType verifyDiffType, dir string, entryA, entryB *filer_pb.En
 		result.latestVersion.Add(1)
 	case diffRetention:
 		result.retention.Add(1)
+	case diffLegalHold:
+		result.legalHold.Add(1)
 	}
 
 	if result.jsonOutput {
@@ -840,6 +859,8 @@ func writeTextDiff(result *VerifyResult, diffType verifyDiffType, dir string, en
 	case diffRetention:
 		fmt.Fprintf(os.Stdout, "[RETENTION_MISMATCH] %s (a=%s, b=%s)\n",
 			entryPath, retentionText(entryA), retentionText(entryB))
+	case diffLegalHold:
+		fmt.Fprintf(os.Stdout, "[LEGAL_HOLD_MISMATCH] %s (on in A only)\n", entryPath)
 	}
 }
 
@@ -918,6 +939,10 @@ func writeJSONDiff(result *VerifyResult, diffType verifyDiffType, dir string, en
 		rec.Type = "RETENTION_MISMATCH"
 		rec.A = retentionRecord(entryA)
 		rec.B = retentionRecord(entryB)
+	case diffLegalHold:
+		rec.Type = "LEGAL_HOLD_MISMATCH"
+		rec.A = toEntryRecord(entryA)
+		rec.B = toEntryRecord(entryB)
 	}
 
 	writeJSONLine(result, rec)
