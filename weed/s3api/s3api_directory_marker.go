@@ -195,6 +195,26 @@ func (s3a *S3ApiServer) putDirectoryMarkerOver(bucket, object string, marker *fi
 	return resp.LogTsNs, nil
 }
 
+// updateDirectoryMarker replaces the marker current of the key object, in dir, with
+// updated, and makes it what the key holds. versionsEntry is the "<dir>/.versions"
+// folder, and holdsVersion tells that the key holds the version it points to.
+func (s3a *S3ApiServer) updateDirectoryMarker(bucket, object, dir string, updated, current, versionsEntry *filer_pb.Entry, holdsVersion bool) (logTsNs int64, err error) {
+	if holdsVersion {
+		if logTsNs, err = s3a.putDirectoryMarkerOver(bucket, object, updated, entryUnchanged(current), versionsEntry); !errors.Is(err, errNoObjectTransaction) {
+			return logTsNs, err
+		}
+	} else if err = s3a.makeDirectoryMarkerCurrentOver(bucket, object, versionsEntry); err != nil {
+		// A marker of an older build can have a pointer older than itself beside
+		// it, which wins over a marker with an id. It goes first, so that the
+		// marker is what the key holds whether or not the update succeeds.
+		return 0, err
+	}
+	if logTsNs, err = s3a.conditionalUpdateEntry(context.Background(), dir, updated, current); err == nil && holdsVersion {
+		err = s3a.makeDirectoryMarkerCurrentOver(bucket, object, versionsEntry)
+	}
+	return logTsNs, err
+}
+
 // makeDirectoryMarkerCurrentOver makes the marker just written what its key holds, as
 // a write in a suspended bucket does, not the version the key held until then with
 // versionsEntry as its "<dir>/.versions" folder. The PUT of a version does not take
