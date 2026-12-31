@@ -286,7 +286,7 @@ func judge(r *exitRecord, number uint64, boot string, guard bool) verdict {
 		v.reason = "needs_new_start_call"
 	case r.Reason == "named_open_refused" && strings.Contains(text, layout.NoLocalCopy):
 		v.reason = "no_copy_here"
-	case strings.Contains(text, layout.NotAtRestore):
+	case r.Code == 78 && strings.Contains(text, layout.NotAtRestore):
 		v.reason = "not_at_restore"
 		v.detail += ". The record did not match this call, and this call is not tried again; an earlier restore can still land. The wish here still says run, and another server may hold the volume: send stop here, or read the record and that the old server is off again and make a new plan"
 	case r.Reason == "opening_refused" && strings.Contains(text, layout.NoMoreClaims):

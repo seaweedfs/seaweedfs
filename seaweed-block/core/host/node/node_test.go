@@ -109,6 +109,7 @@ func TestJudge(t *testing.T) {
 		{"the address of the status is not there yet", exit(1, "status_start_failed", "listen tcp 10.0.0.1:21001: bind: cannot assign requested address", 7, thisBoot), false, true, "status_start_failed"},
 		{"a refused volume with that error as its name", exit(78, "named_open_refused", `the record of "cannot assign requested address" is detached: `+layout.NeedsStartCall, 7, thisBoot), false, false, "needs_new_start_call"},
 		{"a failed volume with that error as its name", exit(1, "named_open_failed", `named volume "cannot assign requested address" did not open: x`, 7, thisBoot), false, false, "named_open_failed"},
+		{"a failed volume with the restore's refusal as its name", exit(1, "named_open_failed", `named volume "`+layout.NotAtRestore+`" did not open: x`, 7, thisBoot), false, false, "named_open_failed"},
 		{"a failed volume with the port's error as its name", exit(1, "named_open_failed", `named volume "address already in use" did not open: x`, 7, thisBoot), false, false, "named_open_failed"},
 	} {
 		if v := judge(c.r, 7, thisBoot, c.guard); v.retry != c.retry || v.reason != c.reason {
