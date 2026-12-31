@@ -995,3 +995,30 @@ func TestCompactSpatialTiersCountsAStopOnce(t *testing.T) {
 		t.Errorf("%d partitions counted as stopped and %d held, want 1 and 0", len(m.Stops), len(m.Held))
 	}
 }
+
+// partitionedOverlaps is a table of day partitions with six files each that lie over each other.
+func partitionedOverlaps(t *testing.T, fs *fakeFilerServer, partitions int) []geoFile {
+	t.Helper()
+	files := scatteredGeoFiles(6*partitions, 40, 4)
+	first := int32(time.Now().UTC().Unix()/86400) - int32(partitions) - 10
+	for i := range files {
+		files[i].Name = fmt.Sprintf("p%03d.parquet", i)
+		files[i].Day = first + int32(i/6)
+		for j := range files[i].Rows {
+			files[i].Rows[j].Geom = wkbPoint(float64(j%8), float64(j/8))
+		}
+	}
+	populateGeoTable(t, fs, tierTestSetup, files, geoTableOptions{dayPartitioned: true})
+	return files
+}
+
+// A plan that found a merge counts although it had no reads left for the other partitions.
+func TestTierPlanWithFootersLeftIsEligible(t *testing.T) {
+	fs, client := startFakeFiler(t)
+	partitionedOverlaps(t, fs, maxFooterReadsPerPlan/6+4)
+	config := tierTestConfig
+	config.TargetFileSizeBytes = 1 << 10
+	if !tierEligible(t, client, tierTestSetup, config) {
+		t.Error("not eligible")
+	}
+}

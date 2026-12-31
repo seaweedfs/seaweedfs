@@ -801,7 +801,10 @@ func compactionEligibility(
 	ranges.recheckAt(release)
 	tierBins := planTierBins(ctx, candidateEntries, rewritePlan, specsByID, config, ranges)
 	ranges.save(ctx)
-	return len(tierBins) > 0, ranges.recheck, nil
+	if len(tierBins) > 0 {
+		return true, release, nil // a plan with footers left to read is due again at once, and would not count
+	}
+	return false, ranges.recheck, nil
 }
 
 func compactionMinInputFiles(minInputFiles int64) (int, error) {
