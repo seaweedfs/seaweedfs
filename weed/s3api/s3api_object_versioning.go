@@ -1404,6 +1404,7 @@ func (vc *versionCollector) getObjectVersionList(object string, versionsEntry *f
 
 		totalEntries += len(entries)
 
+		scan.add(entries...)
 		for i, entry := range entries {
 			// Track last entry for pagination
 			startFrom = entry.Name
@@ -1430,7 +1431,6 @@ func (vc *versionCollector) getObjectVersionList(object string, versionsEntry *f
 				continue
 			}
 			seenVersionIds[versionId] = true
-			scan.add(entry)
 
 			// Check if this version is the latest by comparing with directory metadata
 			isLatest := (versionId == latestVersionId)
@@ -1469,16 +1469,22 @@ func (vc *versionCollector) getObjectVersionList(object string, versionsEntry *f
 		}
 	}
 
+	pointed := seenVersionIds[latestVersionId]
 	// Clear map to help GC
 	clear(seenVersionIds)
 
-	if latest, scannedId, _, _ := scan.latest(); latestVersionId == "" && latest != nil && !nullVersionIsLatest(versionsEntry) {
-		// No pointer to go by: a read takes the newest version, or a newer null object.
-		regular, err := vc.getEntry(path.Split(bucketDir + "/" + strings.TrimSuffix(object, "/")))
-		if err != nil && !isFilerNotFound(err) {
-			return nil, err
+	if latest, scannedId, _, _ := scan.latest(); !pointed && latest != nil && (latestVersionId != "" || !nullVersionIsLatest(versionsEntry)) {
+		// No pointer to go by: the newest version is the latest, or a newer null
+		// object, which processRegularFile lists as such only without a pointer.
+		var regular *filer_pb.Entry
+		if latestVersionId == "" {
+			var err error
+			regular, err = vc.getEntry(path.Split(bucketDir + "/" + strings.TrimSuffix(object, "/")))
+			if err != nil && !isFilerNotFound(err) {
+				return nil, err
+			}
 		}
-		if err != nil || !isNullVersionObject(regular, object) || !nullObjectWins(regular, latest) {
+		if !isNullVersionObject(regular, object) || !nullObjectWins(regular, latest) {
 			for _, version := range versions {
 				version.IsLatest = version.VersionId == scannedId
 			}
