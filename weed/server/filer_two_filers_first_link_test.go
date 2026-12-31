@@ -466,6 +466,29 @@ func TestFilesInAFolderAreLockedBeforeTheTransaction(t *testing.T) {
 	}
 }
 
+// A rename that moves a file with a remote object does not run again, so it has
+// the locks of the files that are made in the folder later, too.
+func TestAFolderWithARemoteFileIsLockedForAnyFile(t *testing.T) {
+	h := newLinkingFilers(t, isolatingStore{newMapStore(t)})
+	r := h.newRound()
+	dir := util.FullPath(r.dir + "/d")
+	r.newFile(string(dir), "f", 0x11)
+	remote := &filer_pb.Entry{Name: "remote", Attributes: &filer_pb.FuseAttributes{FileMode: 0644}, RemoteEntry: &filer_pb.RemoteEntry{StorageName: "s", RemoteSize: 1}}
+	if err := (&linkedRound{h: h, dir: string(dir)}).create(h.addrA, remote, false); err != nil {
+		t.Fatal(err)
+	}
+	held, unlock, err := h.fsB.lockLinksAt(context.Background(), "test", nil, dir, util.FullPath(r.dir+"/e"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	for _, id := range filer.AllFirstLinkLocks(dir) {
+		if !filer.HoldsLink(held, id) {
+			t.Fatalf("%q is not locked", id)
+		}
+	}
+}
+
 // A file that is made in a folder while the folder is renamed gets its first
 // link as the rename stores it. The rename has not listed the file, or it moves
 // it with its lock.
@@ -536,11 +559,22 @@ func TestFirstLinkOfAFileMadeInAFolderThatIsRenamed(t *testing.T) {
 			if linkErr != nil && status.Code(linkErr) != codes.NotFound {
 				t.Fatal(linkErr)
 			}
-			paths := []util.FullPath{moved, util.NewFullPath(r.dir, "w"), util.NewFullPath(dir, f)}
-			paths = slices.DeleteFunc(paths, func(p util.FullPath) bool {
+			stored := func(p util.FullPath) bool {
 				_, err := h.shared.FindEntry(context.Background(), p)
-				return errors.Is(err, filer_pb.ErrNotFound)
-			})
+				if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+					t.Fatal(err)
+				}
+				return err == nil
+			}
+			w, old := util.NewFullPath(r.dir, "w"), util.NewFullPath(dir, f)
+			if tc.isolating && (stored(util.FullPath(dir)) || stored(old) || !stored(util.FullPath(r.dir+"/e"))) {
+				t.Error("the rename said it was done, and the folder is not at its new name only")
+			}
+			if linkErr == nil && !stored(w) {
+				t.Error("the link said it was done, and is not there")
+			}
+			paths := []util.FullPath{moved, w, old}
+			paths = slices.DeleteFunc(paths, func(p util.FullPath) bool { return !stored(p) })
 			if len(paths) == 0 {
 				t.Fatal("the file is gone")
 			}
