@@ -591,7 +591,12 @@ func RequestVersionId(r *http.Request) string {
 	case http.MethodPost:
 		return ""
 	case http.MethodPut:
-		if !query.Has("tagging") && !query.Has("acl") && !query.Has("retention") && !query.Has("legal-hold") {
+		// The same order as the routes: a part, tagging, a rename, the others.
+		if query.Has("uploadId") && isDigits(query.Get("partNumber")) {
+			return ""
+		}
+		if !query.Has("tagging") && (query.Has("renameObject") ||
+			!query.Has("acl") && !query.Has("retention") && !query.Has("legal-hold")) {
 			return ""
 		}
 	case http.MethodGet, http.MethodDelete:
