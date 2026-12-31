@@ -503,7 +503,7 @@ func readUrlAsStream(ctx context.Context, fileUrl, jwt string, cipherKey []byte,
 	buf := mem.Allocate(256 * 1024)
 	defer mem.Free(buf)
 
-	for {
+	for left := size; ; {
 		// Check for context cancellation before each read
 		select {
 		case <-ctx.Done():
@@ -512,18 +512,21 @@ func readUrlAsStream(ctx context.Context, fileUrl, jwt string, cipherKey []byte,
 		}
 
 		m, err = body.Read(buf)
+		left -= m
+		ended := err == io.EOF || (err == nil && size > 0 && left == 0)
+		if ended {
+			// A needle that fails its checksum aborts the response at its end, and
+			// a truncated chunk ends before that. So the last bytes wait for it.
+			_, err = io.Copy(io.Discard, reader)
+		}
+		if err != nil {
+			return true, err // and what came with it does not count
+		}
 		if m > 0 {
 			fn(buf[:m])
 		}
-		if err == io.EOF {
-			// a needle that fails its checksum aborts the response at the end
-			if _, err = io.Copy(io.Discard, reader); err != nil {
-				return true, err
-			}
+		if ended {
 			return false, nil
-		}
-		if err != nil {
-			return true, err
 		}
 	}
 
