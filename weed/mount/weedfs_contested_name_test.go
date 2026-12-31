@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -284,7 +285,8 @@ func TestFlushOfAFileReplacedDuringTheOpen(t *testing.T) {
 			if during {
 				r.fake.onLookup(func(context.Context, string) { once.Do(func() { r.applyBehind(fh, events...) }) })
 			}
-			r.open(2, os.O_WRONLY, fuse.OK)
+			// The event took the name before the open was answered, which starts over.
+			r.open(2, os.O_WRONLY, map[bool]fuse.Status{true: fuse.Status(syscall.ESTALE), false: fuse.OK}[during])
 			r.fake.onLookup(nil)
 			once.Do(func() { r.applyBehind(fh, events...) })
 			r.fake.mu.Lock()
@@ -467,6 +469,31 @@ func TestLaterFileWithAnInodeOfItsOwn(t *testing.T) {
 	deliverPeerDelete(t, r.wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: r.fake.stamp, EventNotification: &filer_pb.EventNotification{OldEntry: away.EventNotification.NewEntry, Signatures: []int32{r.wfs.signature}}})
 	if code := flush(); code != fuse.OK {
 		t.Fatalf("fsync of the file that was replaced: %v", code)
+	}
+}
+
+// The filer cannot say whether a file still has its name, and the event that takes it
+// comes meanwhile: the open is not of the file that has gone, whose writes are dropped.
+func TestOpenOfAFileThatGoesMeanwhile(t *testing.T) {
+	for name, replaced := range map[string]bool{"replaced": true, "removed": false} {
+		t.Run(name, func(t *testing.T) {
+			r := newLostNameRun(t)
+			fh := r.wfs.GetHandle(r.open(1, os.O_RDONLY, fuse.OK))
+			r.wfs.inodeToPath.NoteChanged("/tmp")
+			events := []*filer_pb.SubscribeMetadataResponse{peerDelete(t, r.fake, "tmp")}
+			if replaced {
+				events = append(events, r.replaceOnFiler())
+			}
+			r.fake.mu.Lock()
+			r.fake.failName, r.fake.failLookups = "tmp", 1000
+			r.fake.mu.Unlock()
+			var once sync.Once
+			r.fake.onLookup(func(context.Context, string) { once.Do(func() { r.applyBehind(fh, events...) }) })
+			r.open(2, os.O_WRONLY, fuse.Status(syscall.ESTALE))
+			if !r.wfs.handleDeleted(fh) {
+				t.Error("the handle of the first program is not marked deleted")
+			}
+		})
 	}
 }
 

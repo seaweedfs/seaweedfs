@@ -168,6 +168,10 @@ func (wfs *WFS) noteOpenToWrite(ctx context.Context, fh *FileHandle) (lost bool)
 				}
 				return left
 			}
+			// The event may have come meanwhile. Writes to a handle it ended are dropped.
+			if inode, found := wfs.inodeToPath.GetInode(name); !found || inode != fh.inode {
+				return true
+			}
 		}
 	}
 	fh.openedToWrite.Store(time.Now().UnixNano())
