@@ -278,24 +278,26 @@ func (mc *MetaCache) doInsertEntry(ctx context.Context, entry *filer.Entry, vers
 }
 
 // doBatchInsertEntries inserts multiple entries using LevelDB's batch write.
-// This is more efficient than inserting entries one by one.
-
+// This is more efficient than inserting entries one by one. A link count is
+// read and written back under the lock, so a row that has one must not land in
+// between. Other rows do not make the readers of the cache wait.
 func (mc *MetaCache) doBatchInsertEntries(ctx context.Context, entries []*filer.Entry) error {
-	if err := mc.batchStore.BatchInsertEntries(ctx, entries); err != nil {
-		return err
-	}
 	var linked []string
 	for _, entry := range entries {
 		if len(entry.HardLinkId) != 0 {
 			linked = append(linked, entry.Name())
 		}
 	}
-	if len(linked) != 0 {
-		dir, _ := entries[0].DirAndName()
-		mc.Lock()
-		mc.listedHardLinks[util.FullPath(dir)] = append(mc.listedHardLinks[util.FullPath(dir)], linked...)
-		mc.Unlock()
+	if len(linked) == 0 {
+		return mc.batchStore.BatchInsertEntries(ctx, entries)
 	}
+	mc.Lock()
+	defer mc.Unlock()
+	if err := mc.batchStore.BatchInsertEntries(ctx, entries); err != nil {
+		return err
+	}
+	dir, _ := entries[0].DirAndName()
+	mc.listedHardLinks[util.FullPath(dir)] = append(mc.listedHardLinks[util.FullPath(dir)], linked...)
 	return nil
 }
 
@@ -685,6 +687,47 @@ func (mc *MetaCache) UpdateHardLinkCount(ctx context.Context, path util.FullPath
 		mc.dropListingOfRefusedUpdate(path)
 	}
 	return err
+}
+
+// LinkCountState tells whether a link count has been set since it was taken.
+type LinkCountState struct {
+	tsNs, commitTsNs int64
+	count            int32
+}
+
+// LinkCountState returns the state of the link count of the file hardLinkId,
+// cached under path.
+func (mc *MetaCache) LinkCountState(ctx context.Context, path util.FullPath, hardLinkId filer.HardLinkId) LinkCountState {
+	mc.Lock()
+	defer mc.Unlock()
+	return mc.linkCountStateLocked(ctx, path, hardLinkId)
+}
+
+func (mc *MetaCache) linkCountStateLocked(ctx context.Context, path util.FullPath, hardLinkId filer.HardLinkId) LinkCountState {
+	state := LinkCountState{tsNs: max(mc.hardLinkVersionFloorLocked(ctx, hardLinkId), mc.hardLinkCountTsNsLocked(ctx, hardLinkId))}
+	// a build lists into the row, and its position comes at the end
+	if row, err := mc.leveldbStore.FindEntry(ctx, path); err == nil {
+		state.commitTsNs, state.count = row.CommitTsNs, row.HardLinkCounter
+	}
+	return state
+}
+
+// TakeHardLinkCount is UpdateHardLinkCount with a count that a filer answered,
+// for a change whose position is not known. before is the LinkCountState from
+// before the filer was asked: a count set since then stays, and it returns false.
+func (mc *MetaCache) TakeHardLinkCount(ctx context.Context, path util.FullPath, hardLinkId filer.HardLinkId, count int32, ctime time.Time, before LinkCountState) (bool, error) {
+	ctx = context.WithoutCancel(ctx)
+	mc.Lock()
+	if mc.linkCountStateLocked(ctx, path, hardLinkId) != before {
+		mc.Unlock()
+		return false, nil
+	}
+	err := mc.updateHardLinkCountLocked(ctx, path, hardLinkId, count, ctime, 0)
+	mc.Unlock()
+	if err != nil {
+		mc.dropListingOfRefusedUpdate(path)
+	}
+	return true, err
 }
 
 func (mc *MetaCache) updateHardLinkCountLocked(ctx context.Context, path util.FullPath, hardLinkId filer.HardLinkId, count int32, ctime time.Time, versionTsNs int64) error {

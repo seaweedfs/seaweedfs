@@ -68,3 +68,13 @@ func RequestPaths(req any) (paths []util.FullPath) {
 	}
 	return paths
 }
+
+// ChangesBucket reports whether req can change what the bucket of its paths has.
+func ChangesBucket(req any) bool {
+	switch req.(type) {
+	case *LookupDirectoryEntryRequest, *LookupDirectoryEntriesRequest, *TouchAccessTimeRequest, *KvGetRequest, *LookupInodeRequest,
+		*ListEntriesRequest, *ListEntriesRecursiveRequest, *TraverseBfsMetadataRequest:
+		return false
+	}
+	return true
+}
