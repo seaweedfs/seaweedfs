@@ -323,7 +323,7 @@ func TestCheckTrimmable(t *testing.T) {
 }
 
 func TestBucketTrimRefusesBadOptions(t *testing.T) {
-	for _, args := range []string{"-sizeMB=1", "-name=b", "-name=b -sizeMB=-1", "-name=b -sizeMB=9223372036854775807", "-name=b -sizeMB=1 -minAge=-1h"} {
+	for _, args := range []string{"-keepNewestMB=1", "-name=b", "-name=b -keepNewestMB=-1", "-name=b -keepNewestMB=9223372036854775807", "-name=b -keepNewestMB=1 -minAge=-1h"} {
 		if err := (&commandS3BucketTrim{}).Do(strings.Fields(args), nil, &bytes.Buffer{}); err == nil {
 			t.Errorf("%q accepted", args)
 		}

@@ -44,7 +44,7 @@ func (c *commandS3BucketTrim) Name() string {
 }
 
 func (c *commandS3BucketTrim) Help() string {
-	return `delete the oldest objects of a bucket until the others fit a size
+	return `delete the objects of a bucket that were modified longest ago, and keep the newest
 
 	A lifecycle rule deletes objects after a number of days. This deletes them
 	when they take too much space, for data that is worth keeping only while
@@ -53,13 +53,13 @@ func (c *commandS3BucketTrim) Help() string {
 
 	Example:
 		# show what would be deleted to keep 100 GiB
-		s3.bucket.trim -name=<bucket_name> -sizeMB=102400
+		s3.bucket.trim -name=<bucket_name> -keepNewestMB=102400
 
 		# delete it
-		s3.bucket.trim -name=<bucket_name> -sizeMB=102400 -apply
+		s3.bucket.trim -name=<bucket_name> -keepNewestMB=102400 -apply
 
 		# keep 10 GiB below tmp/, or all of the last 3 days if that is more
-		s3.bucket.trim -name=<bucket_name> -prefix=tmp/ -sizeMB=10240 -minAge=72h -apply
+		s3.bucket.trim -name=<bucket_name> -prefix=tmp/ -keepNewestMB=10240 -minAge=72h -apply
 
 	Objects modified within -minAge, 24 hours by default, always stay. The age is
 	the time since the last modification, to the minute.
@@ -87,8 +87,8 @@ func (c *commandS3BucketTrim) Do(args []string, commandEnv *CommandEnv, writer i
 	trimCommand := flag.NewFlagSet(c.Name(), flag.ContinueOnError)
 	bucketName := trimCommand.String("name", "", "bucket name")
 	prefix := trimCommand.String("prefix", "", "look only at objects whose key starts with this")
-	sizeMB := trimCommand.Int64("sizeMB", 0, "how much to keep, in MiB")
-	minAge := trimCommand.Duration("minAge", 24*time.Hour, "keep objects modified within this time, even if they take more than -sizeMB")
+	keepNewestMB := trimCommand.Int64("keepNewestMB", 0, "how much to keep, in MiB; the objects modified longest ago go first")
+	minAge := trimCommand.Duration("minAge", 24*time.Hour, "keep objects modified within this time, even if they take more than -keepNewestMB")
 	deletesPerSecond := trimCommand.Float64("deletesPerSecond", 0, "limit the number of deletes per second, 0 for no limit")
 	apply := trimCommand.Bool("apply", false, "actually delete the objects")
 	if err = trimCommand.Parse(args); err != nil {
@@ -98,8 +98,8 @@ func (c *commandS3BucketTrim) Do(args []string, commandEnv *CommandEnv, writer i
 	if *bucketName == "" {
 		return fmt.Errorf("empty bucket name")
 	}
-	if *sizeMB <= 0 || *sizeMB > math.MaxInt64>>20 {
-		return fmt.Errorf("-sizeMB tells how much to keep, got %d", *sizeMB)
+	if *keepNewestMB <= 0 || *keepNewestMB > math.MaxInt64>>20 {
+		return fmt.Errorf("-keepNewestMB must say how much to keep, got %d", *keepNewestMB)
 	}
 	if *minAge < 0 || *deletesPerSecond < 0 {
 		return fmt.Errorf("-minAge and -deletesPerSecond can not be negative")
@@ -128,7 +128,7 @@ func (c *commandS3BucketTrim) Do(args []string, commandEnv *CommandEnv, writer i
 			bucketsPath: bucketsPath,
 			bucket:      *bucketName,
 			prefix:      *prefix,
-			keep:        *sizeMB << 20,
+			keep:        *keepNewestMB << 20,
 			tooNew:      time.Now().Add(-*minAge).Unix() / 60,
 		}
 		ctx := context.Background()
