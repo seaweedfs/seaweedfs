@@ -114,6 +114,30 @@ func TestInlinePoliciesForASessionWithoutARoleID(t *testing.T) {
 	assert.True(t, allowed && !denied, "a session that is not bound to its role outlives it")
 }
 
+// A request with an OIDC token has the role as its principal. The policies of the role
+// can deny it what a bucket policy allows, the attached ones as well as the inline.
+func TestPoliciesOfTheRoleOfAnOIDCToken(t *testing.T) {
+	ctx := context.Background()
+	m := setupIntegratedIAMSystem(t)
+	token := createTestJWT(t, "https://test-issuer.com", "test-user-123", "test-signing-key")
+	require.NoError(t, m.CreatePolicy(ctx, "", "no-secrets", statementPolicy("Deny", "s3:*", "arn:aws:s3:::bucket/secret/*")))
+	for name, role := range map[string]*RoleDefinition{
+		"attached": {AttachedPolicies: []string{"no-secrets"}},
+		"inline":   {InlinePolicies: map[string]*policy.PolicyDocument{"no-secrets": statementPolicy("Deny", "s3:*", "arn:aws:s3:::bucket/secret/*")}},
+		"none":     {},
+	} {
+		require.NoError(t, m.CreateRole(ctx, "", name, role))
+		for resource, want := range map[string]bool{"arn:aws:s3:::bucket/secret/key": name != "none", "arn:aws:s3:::bucket/public/key": false} {
+			denied, err := m.IsPrincipalActionExplicitlyDenied(ctx, "arn:aws:iam::role/"+name, "s3:GetObject", resource, nil, token, nil)
+			require.NoError(t, err)
+			assert.Equal(t, want, denied, "%s on %s", name, resource)
+		}
+	}
+	denied, err := m.IsPrincipalActionExplicitlyDenied(ctx, "arn:aws:iam::role/not-there", "s3:GetObject", "arn:aws:s3:::bucket/key", nil, token, nil)
+	require.NoError(t, err)
+	assert.False(t, denied)
+}
+
 // A role that has nothing but inline policies has the rights they give, and no
 // others, also where the default is to allow.
 func TestARoleWithInlinePoliciesOnly(t *testing.T) {

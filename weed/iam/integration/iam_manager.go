@@ -1899,6 +1899,17 @@ func (m *IAMManager) IsPrincipalActionExplicitlyDenied(ctx context.Context, prin
 		if role, err = m.checkSessionRoleBinding(ctx, sessionInfo); err != nil {
 			return false, err
 		}
+	} else if roleName := utils.ExtractRoleNameFromPrincipal(principal); roleName != "" {
+		// An OIDC token used as is has its role as the principal, and the
+		// caller knows none of the role's policies.
+		var err error
+		role, err = m.roleStore.GetRole(ctx, m.getFilerAddress(), roleName)
+		if err != nil && !errors.Is(err, ErrRoleNotFound) {
+			return false, fmt.Errorf("resolve role %s: %w", roleName, err)
+		}
+		if role != nil && len(policyNames) == 0 {
+			policyNames = role.AttachedPolicies
+		}
 	}
 
 	if requestContext == nil {
