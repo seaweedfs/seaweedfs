@@ -809,6 +809,8 @@ func TestUnsignedStreamingUploadFraming(t *testing.T) {
 		{"no line after the last chunk", "5\r\nhello\r\n0\r\n", false, errMalformedEncoding},
 		{"no last chunk", "5\r\nhello\r\n", false, io.ErrUnexpectedEOF},
 		{"an empty size line before the last chunk", "3\r\nhel\r\n\r\n\r\n2\r\nlo\r\n0\r\n\r\n", false, errMalformedEncoding},
+		{"other bytes than CRLF after a chunk", "3\r\nhelXX2\r\nlo\r\n0\r\n\r\n", false, errMalformedEncoding},
+		{"a chunk longer than its size, with a trailer", "3\r\nhello\r\n0\r\n" + trailer, true, errMalformedEncoding},
 		{"a size that is no number", "five\r\nhello\r\n0\r\n\r\n", false, errMalformedEncoding},
 		{"a negative size", "-5\r\nhello\r\n0\r\n\r\n", false, errMalformedEncoding},
 		{"a size that is too large", "10000000000000005\r\nhello\r\n0\r\n\r\n", false, errMalformedEncoding},

@@ -286,6 +286,9 @@ func (cr *s3ChunkedReader) Read(buf []byte) (n int, err error) {
 				// The error returned by peekCRLF is the same as the one by readCRLF.
 				readCRLF(cr.reader)
 				cr.err = err
+				if err == errMalformedEncoding {
+					return 0, err
+				}
 			} else if err != nil && (err != errMalformedEncoding || cr.chunkSignature == "" && !cr.hasTrailer) {
 				cr.err = err
 				return 0, errMalformedEncoding
