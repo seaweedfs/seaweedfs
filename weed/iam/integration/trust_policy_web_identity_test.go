@@ -128,9 +128,19 @@ func TestTrustPolicyNamesTheProviderOfTheAccount(t *testing.T) {
 	assert.Error(t, m.ValidateTrustPolicyForWebIdentity(ctx, "arn:aws:iam::222222222222:role/app", signed, nil))
 }
 
-// The claims of a token do not replace what is known of the request itself.
-func TestIssuerConditionKeysAddOnly(t *testing.T) {
-	requestContext := map[string]interface{}{"aws:SourceIp": "10.0.0.1"}
-	addIssuerConditionKeys(requestContext, map[string]interface{}{"iss": "https://aws", "SourceIp": "192.0.2.1", "sub": "x"})
-	assert.Equal(t, map[string]interface{}{"aws:SourceIp": "10.0.0.1", "aws:sub": "x", "aws:iss": "https://aws"}, requestContext)
+// The claims of a token do not pass for what is known of the request itself, whatever
+// the issuer is called.
+func TestIssuerConditionKeysAreNotThoseOfTheRequest(t *testing.T) {
+	for issuer, prefix := range map[string]string{
+		"https://aws": "", "http://sts": "", "https://s3": "", "https://oidc": "", "aws": "", "": "",
+		"https://idp.example": "idp.example:", "https://idp/realm": "idp/realm:", "http://localhost:8080": "localhost:8080:", "https://aws/": "aws/:",
+	} {
+		requestContext := map[string]interface{}{}
+		addIssuerConditionKeys(requestContext, map[string]interface{}{"iss": issuer, "PrincipalArn": "arn:aws:iam:::role/admin"})
+		want := map[string]interface{}{}
+		if prefix != "" {
+			want[prefix+"PrincipalArn"], want[prefix+"iss"] = "arn:aws:iam:::role/admin", issuer
+		}
+		assert.Equal(t, want, requestContext, issuer)
+	}
 }

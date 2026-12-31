@@ -99,18 +99,17 @@ func (m *IAMManager) webIdentityProviderNames(issuer, roleAccountID string) []st
 
 // addIssuerConditionKeys adds the claims of a token under the names that AWS has
 // for them, the issuer without its scheme and the claim, such as
-// token.actions.githubusercontent.com:sub. What the request has under such a name
-// already is not replaced.
+// token.actions.githubusercontent.com:sub. An issuer that is a single word, such as
+// https://aws, gets none: its claims would pass for keys like aws:PrincipalArn, which
+// say what is known of the request itself.
 func addIssuerConditionKeys(requestContext, claims map[string]interface{}) {
 	issuer, _ := claims["iss"].(string)
-	if issuer == "" {
+	name := issuerWithoutScheme(issuer)
+	if !strings.ContainsAny(name, "./:") {
 		return
 	}
-	prefix := issuerWithoutScheme(issuer) + ":"
 	for claim, value := range claims {
-		if _, exists := requestContext[prefix+claim]; !exists {
-			requestContext[prefix+claim] = value
-		}
+		requestContext[name+":"+claim] = value
 	}
 }
 
