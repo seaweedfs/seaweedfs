@@ -736,6 +736,22 @@ func getConditionContextValue(key string, contextValues map[string][]string, obj
 	return []string{}
 }
 
+// PrincipalArnKey has the ARN of the caller. A session has more than one: its own, and
+// those of the role or the user that it was issued for.
+const PrincipalArnKey = "aws:PrincipalArn"
+
+// SatisfiedByNames reports whether a condition holds for a caller with these names. One
+// that the operator matches is enough, so a negated operator has to hold for each.
+func SatisfiedByNames(operator string, names []string, satisfies func(name string) bool) bool {
+	negated := strings.Contains(operator, "Not")
+	for _, name := range names {
+		if satisfies(name) != negated {
+			return !negated
+		}
+	}
+	return negated
+}
+
 // EvaluateConditions evaluates all conditions in a policy statement that allows
 // objectEntry is the object's metadata from entry.Extended (can be nil)
 // claims are JWT claims for jwt:* policy variables (can be nil)
@@ -797,7 +813,14 @@ func evaluateConditions(conditions PolicyConditions, contextValues map[string][]
 				return conditionEvaluator.Evaluate(substitutedValues, contextVals)
 			}
 
-			satisfied := evaluate(expectedValues, contextVals)
+			var satisfied bool
+			if key == PrincipalArnKey && len(contextVals) > 1 {
+				satisfied = SatisfiedByNames(operator, contextVals, func(name string) bool {
+					return evaluate(expectedValues, []string{name})
+				})
+			} else {
+				satisfied = evaluate(expectedValues, contextVals)
+			}
 			if sent := contextValues[CopySourceHeaderKey]; key == CopySourceKey && len(sent) != 0 && ComparesCopySourceHeader(operator, effect == PolicyEffectDeny, satisfied) {
 				satisfied = evaluate(value.Strings(), sent)
 			}

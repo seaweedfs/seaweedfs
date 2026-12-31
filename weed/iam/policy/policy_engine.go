@@ -264,6 +264,15 @@ func (c *EvaluationContext) withoutObjectTags() *EvaluationContext {
 	return &untagged
 }
 
+// withPrincipalArn returns the context with name as the only ARN of the caller.
+func (c *EvaluationContext) withPrincipalArn(name string) *EvaluationContext {
+	named := *c
+	named.SessionOwners = nil
+	named.RequestContext = maps.Clone(c.RequestContext)
+	named.RequestContext[policy_engine.PrincipalArnKey] = name
+	return &named
+}
+
 // withOriginalGrants returns the context with the grants also as the client
 // wrote them.
 func (c *EvaluationContext) withOriginalGrants() *EvaluationContext {
@@ -1036,6 +1045,22 @@ func isEmptyList(value interface{}) bool {
 
 // evaluateConditionBlock evaluates a single condition block
 func (e *PolicyEngine) evaluateConditionBlock(conditionType string, block map[string]interface{}, evalCtx *EvaluationContext) bool {
+	if arn, exists := evalCtx.contextValue(policy_engine.PrincipalArnKey); exists && len(evalCtx.SessionOwners) > 0 {
+		for key, value := range block {
+			if policy_engine.CanonicalConditionKey(key) != policy_engine.PrincipalArnKey {
+				continue
+			}
+			names := slices.Concat(conditionStrings(arn), evalCtx.SessionOwners)
+			if !policy_engine.SatisfiedByNames(conditionType, names, func(name string) bool {
+				return e.evaluateConditionBlock(conditionType, map[string]interface{}{key: value}, evalCtx.withPrincipalArn(name))
+			}) {
+				return false
+			}
+			block = maps.Clone(block)
+			delete(block, key)
+		}
+	}
+
 	// Parse set operators (prefixes)
 	forAnyValue := strings.HasPrefix(conditionType, "ForAnyValue:")
 	forAllValues := false
