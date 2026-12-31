@@ -26,6 +26,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestIsRequestPresignedSignatureV4 - Test validates the logic for presign signature version v4 detection.
@@ -241,8 +242,11 @@ func mustNewPresignedRequest(iam *IdentityAccessManagement, method string, urlSt
 
 // preSignV4 adds presigned URL parameters to the request
 func preSignV4(iam *IdentityAccessManagement, req *http.Request, accessKey, secretKey string, expires int64) error {
+	return preSignV4At(iam, req, accessKey, secretKey, expires, time.Now().UTC())
+}
+
+func preSignV4At(iam *IdentityAccessManagement, req *http.Request, accessKey, secretKey string, expires int64, now time.Time) error {
 	// Create credential scope
-	now := time.Now().UTC()
 	dateStr := now.Format(iso8601Format)
 
 	// Create credential header
@@ -775,6 +779,36 @@ func TestPresignedSignatureV4Basic(t *testing.T) {
 	_, _, errCode := iam.doesPresignedSignatureMatch(r)
 	if errCode != s3err.ErrNone {
 		t.Errorf("Expected successful presigned signature validation, got error: %v (code: %d)", errCode, int(errCode))
+	}
+}
+
+// A URL is good for X-Amz-Expires, seven days at most, from its date on. The clock of
+// the client may be ahead a little.
+func TestPresignedSignatureV4Date(t *testing.T) {
+	iam := newTestIAM()
+	const week = 7 * 24 * 3600
+	for _, tc := range []struct {
+		name    string
+		ahead   time.Duration
+		expires int64
+		want    s3err.ErrorCode
+	}{
+		{"now", 0, week, s3err.ErrNone},
+		{"a clock that is ahead", 14 * time.Minute, 60, s3err.ErrNone},
+		{"in an hour", time.Hour, 60, s3err.ErrRequestNotReadyYet},
+		{"in a year", 365 * 24 * time.Hour, week, s3err.ErrRequestNotReadyYet},
+		{"still good", -6 * 24 * time.Hour, week, s3err.ErrNone},
+		{"expired", -8 * 24 * time.Hour, week, s3err.ErrExpiredPresignRequest},
+		{"for too long", 0, week + 1, s3err.ErrMaximumExpires},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, err := newTestRequest("GET", "https://example.com/test-bucket/test-object", 0, nil)
+			require.NoError(t, err)
+			r = mux.SetURLVars(r, map[string]string{"bucket": "test-bucket", "object": "test-object"})
+			require.NoError(t, preSignV4At(iam, r, "AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", tc.expires, time.Now().UTC().Add(tc.ahead)))
+			_, _, got := iam.doesPresignedSignatureMatch(r)
+			require.Equal(t, tc.want, got)
+		})
 	}
 }
 

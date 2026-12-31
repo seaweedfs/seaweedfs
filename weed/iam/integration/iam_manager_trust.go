@@ -61,6 +61,9 @@ func (m *IAMManager) ResolveRoleForPrincipal(ctx context.Context, roleArn, princ
 		Resource:       roleArn,
 		RequestContext: requestContext,
 	}
+	if caller := sts.CallerSession(ctx); caller != nil {
+		evalCtx.SessionOwners = m.sessionOwners(caller, principalArn)
+	}
 
 	// Evaluate the trust policy
 	if !m.evaluateTrustPolicy(roleDef.TrustPolicy, evalCtx) {

@@ -3,12 +3,15 @@ package repl_util
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -30,9 +33,14 @@ func TestCopyChunkFromReplicas(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 		case "/busy":
 			w.WriteHeader(http.StatusTooManyRequests)
+		case "/broken":
+			w.WriteHeader(http.StatusInternalServerError)
 		case "/truncated":
 			w.Header().Set("Content-Length", "4")
 			io.WriteString(w, "AB")
+		case "/damaged":
+			w.Header().Set("Content-Length", "4")
+			io.WriteString(w, "XB")
 		case "/short":
 			io.WriteString(w, "AB")
 		case "/good":
@@ -52,8 +60,10 @@ func TestCopyChunkFromReplicas(t *testing.T) {
 		{"retry before writing", []string{"/missing", "/good"}, "ABCD", nil, 1},
 		{"all replicas missing", []string{"/missing", "/missing"}, "", util_http.ErrNotFound, 0},
 		{"terminal read error", []string{"/busy"}, "", util_http.ErrTooManyRequests, 0},
-		{"partial read error", []string{"/truncated", "/good"}, "AB", io.ErrUnexpectedEOF, 0},
-		{"short successful response", []string{"/short", "/good"}, "AB", io.ErrUnexpectedEOF, 0},
+		{"goes on where one broke off", []string{"/truncated", "/good"}, "ABCD", nil, 1},
+		{"goes on behind a short one", []string{"/short", "/missing", "/good"}, "ABCD", nil, 1},
+		{"all replicas break off", []string{"/truncated", "/truncated"}, "AB", io.ErrUnexpectedEOF, 0},
+		{"all replicas are short", []string{"/short", "/short"}, "AB", io.ErrUnexpectedEOF, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			goodReads.Store(0)
@@ -68,6 +78,20 @@ func TestCopyChunkFromReplicas(t *testing.T) {
 			}
 		})
 	}
+
+	// What the sink has is damaged: the data of the good replica does not go behind it.
+	var out bytes.Buffer
+	if err := copyChunkFromReplicas(view, []string{srv.URL + "/damaged", srv.URL + "/good"}, nil, func(p []byte) error { _, err := out.Write(p); return err }); err == nil || out.String() != "XB" {
+		t.Fatalf("damaged replica: got %q, err %v", out.Bytes(), err)
+	}
+	// The chunk may be on the replica that fails. filer.backup can skip files whose
+	// chunks are gone.
+	for _, paths := range [][]string{{"/broken", "/missing"}, {"/missing", "/broken"}} {
+		if err := copyChunkFromReplicas(view, []string{srv.URL + paths[0], srv.URL + paths[1]}, nil, func([]byte) error { return nil }); err == nil || errors.Is(err, util_http.ErrNotFound) {
+			t.Fatalf("%v: got %v, want an error other than that the chunk is not there", paths, err)
+		}
+	}
+
 	wantErr := errors.New("destination write failed")
 	var writes int
 	err := copyChunkFromReplicas(view, []string{srv.URL + "/good", srv.URL + "/good"}, nil, func([]byte) error {
@@ -76,6 +100,52 @@ func TestCopyChunkFromReplicas(t *testing.T) {
 	})
 	if !errors.Is(err, wantErr) || writes != 1 {
 		t.Fatalf("write failure: got %v after %d writes", err, writes)
+	}
+}
+
+// A volume server that hangs does not hold up the copy, neither before it answers nor
+// in the middle of a chunk.
+func TestCopyChunkFromReplicasLeavesAHungServer(t *testing.T) {
+	data := bytes.Repeat([]byte("0123456789abcdef"), 1<<16)
+	view := &filer.ChunkView{ViewSize: uint64(len(data)), ChunkSize: uint64(len(data)), FileId: "1,aa"}
+	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(data) }))
+	defer good.Close()
+	copied := func(urls ...string) error {
+		var out bytes.Buffer
+		if err := copyChunkFromReplicas(view, urls, nil, func(p []byte) error { _, err := out.Write(p); return err }); err != nil {
+			return err
+		}
+		if !bytes.Equal(out.Bytes(), data) {
+			return fmt.Errorf("%d bytes, not those of the chunk", out.Len())
+		}
+		return nil
+	}
+	for range 100 { // for the budget that the second requests are on
+		if err := copied(good.URL + "/1,aa"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, sent := range []int{0, len(data) / 2} {
+		hanging := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if sent > 0 {
+				w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+				w.Write(data[:sent])
+				w.(http.Flusher).Flush()
+			}
+			<-r.Context().Done()
+		}))
+		defer hanging.Close()
+		defer hanging.CloseClientConnections() // Close waits for its handlers
+		done := make(chan error, 1)
+		go func() { done <- copied(hanging.URL+"/1,aa", good.URL+"/1,aa") }()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("a server that hangs after %d bytes: %v", sent, err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("a server that hangs after %d bytes holds up the copy", sent)
+		}
 	}
 }
 

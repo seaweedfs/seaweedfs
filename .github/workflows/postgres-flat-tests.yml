@@ -13,7 +13,12 @@ on:
       - 'go.sum'
       - '.github/workflows/postgres-flat-tests.yml'
       - '.github/actions/fix-fusermount-setuid/**'
+  # Full set only: on a pull request this runs when it has the label full-ci,
+  # and every night on master. See .github/PR_CHECKS.md.
+  schedule:
+    - cron: '51 9 * * *'
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
     paths:
       - 'weed/**'
       - 'test/postgres_flat/**'
@@ -50,6 +55,7 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 20
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
 
     steps:
     - name: Checkout code
@@ -90,6 +96,7 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 20
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
 
     steps:
     - name: Checkout code

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -1849,7 +1850,11 @@ func (iam *IdentityAccessManagement) authOrPublic(f http.HandlerFunc, action Act
 	return func(w http.ResponseWriter, r *http.Request) {
 		scrubInternalHeaders(r)
 		if !iam.isEnabled() {
-			if errCode := iam.checkUnverifiedSigningRegion(r); errCode != s3err.ErrNone {
+			errCode := iam.checkUnverifiedSigningRegion(r)
+			if errCode == s3err.ErrNone {
+				r, errCode = withBodyConditions(r, action)
+			}
+			if errCode != s3err.ErrNone {
 				s3err.WriteErrorResponse(w, r, errCode)
 				return
 			}
@@ -1867,6 +1872,9 @@ func (iam *IdentityAccessManagement) authOrPublic(f http.HandlerFunc, action Act
 		// no identity at all.
 		since := iam.inFlightGeneration()
 		identity, errCode, _ := iam.authenticateRequestInternal(r)
+		if errCode == s3err.ErrNone {
+			r, errCode = withBodyConditions(r, action)
+		}
 		if errCode == s3err.ErrNone {
 			errCode = iam.authorizeRequest(r, identity, action)
 			if errCode == s3err.ErrAccessDenied && public != nil {
@@ -2312,6 +2320,11 @@ func (iam *IdentityAccessManagement) authorizeRequest(r *http.Request, identity 
 			return iam.decideIdentity(r, identity, action, bucket, object, policyAllows)
 		}); errCode != s3err.ErrNone {
 			return errCode
+		}
+		if action == s3_constants.ACTION_WRITE && len(policy_engine.RequestObjectTags(r)) > 0 {
+			if errCode := iam.authorizeUploadTags(r, identity, bucket, object); errCode != s3err.ErrNone {
+				return errCode
+			}
 		}
 	}
 
@@ -3006,6 +3019,10 @@ func (iam *IdentityAccessManagement) evaluateAttachedIAMPolicies(r *http.Request
 	explicitAllow := false
 	conditions := engine.ExtractConditionValuesFromRequest(r)
 	addEmptyListPrefix(conditions, r, action)
+	maps.Copy(conditions, conditionalWriteKeys(r, s3Action))
+	if iam.policyEngine != nil {
+		addUploadConditions(conditions, r, s3Action, bucket, object, iam.policyEngine.UploadConditions)
+	}
 	for key, values := range vectorIAMConditions(r) {
 		conditions[key] = values
 	}
@@ -3020,12 +3037,10 @@ func (iam *IdentityAccessManagement) evaluateAttachedIAMPolicies(r *http.Request
 		Conditions: conditions,
 		Claims:     identity.Claims,
 	}
+	evalArgs.SessionOwners, _ = identity.Claims[s3_constants.SessionOwnersClaim].([]string)
 	evalArgs.OriginalGrantConditions = policy_engine.OriginalGrantConditionsFromRequest(r)
 	evalArgs.ObjectEntry, _ = policy_engine.ExistingObjectTags(r.Context())
 	evalArgs.ObjectTagUse = func() { policy_engine.NoteObjectTagUse(r.Context()) }
-	if iam.policyEngine != nil {
-		evalArgs.InheritedSSEAlgorithm = inheritedSSE(r, s3Action, bucket, object, iam.policyEngine.MultipartSSELookup)
-	}
 
 	// Evaluate user's own policies
 	for _, policyName := range identity.PolicyNames {
@@ -3108,11 +3123,14 @@ func (iam *IdentityAccessManagement) isActionExplicitlyDeniedByIAM(r *http.Reque
 		requestContext = make(map[string]interface{})
 	}
 	addIdentityClaims(requestContext, identity.Claims)
+	for key, values := range conditionalWriteKeys(r, action) {
+		requestContext[key] = values
+	}
 	switch action {
 	case s3_constants.S3_ACTION_LIST_BUCKET, s3_constants.S3_ACTION_LIST_BUCKET_VERSIONS, s3_constants.S3_ACTION_LIST_MULTIPART_UPLOADS:
 		addBucketListingConditions(requestContext, r, "")
 	}
-	denied, err := manager.IsPrincipalActionExplicitlyDenied(r.Context(), principal, action, resource, policyNames, sessionToken, requestContext)
+	denied, err := manager.IsPrincipalActionExplicitlyDenied(r.Context(), principal, action, resource, policyNames, sessionToken, requestContext, policy_engine.OriginalGrantConditionsFromRequest(r))
 	if err != nil {
 		glog.Warningf("AssumeRole explicit-deny check failed for %s, denying: %v", identity.Name, err)
 		return true
@@ -3370,8 +3388,7 @@ var authQueryParams = []string{
 // versionId and the auth-material params ride along so auth-derived policy
 // conditions (s3:authType) evaluate as they did on the real request.
 func objectKeyPolicyRequest(r *http.Request, method, bucket, objectKey, versionId string) *http.Request {
-	keyReq := new(http.Request)
-	*keyReq = *r
+	keyReq := r.WithContext(policy_engine.WithRequestVersionId(r.Context(), versionId))
 	keyURL := &url.URL{
 		Scheme: r.URL.Scheme,
 		Host:   r.URL.Host,
@@ -3428,6 +3445,18 @@ func (iam *IdentityAccessManagement) evaluateBucketPolicy(bucket, object, action
 	return r, allowed, evaluated, err
 }
 
+// loadBucketPolicy brings the policy of a bucket into the policy engine. A bucket that does
+// not exist has none.
+func (iam *IdentityAccessManagement) loadBucketPolicy(bucket string) s3err.ErrorCode {
+	if iam.primeBucketForIAM == nil {
+		return s3err.ErrNone
+	}
+	if errCode := iam.primeBucketForIAM(bucket); errCode != s3err.ErrNoSuchBucket {
+		return errCode
+	}
+	return s3err.ErrNone
+}
+
 func (iam *IdentityAccessManagement) authorizeObjectKeyAction(r *http.Request, identity *Identity, method string, action Action, bucket, objectKey, versionId string) s3err.ErrorCode {
 	if identity == nil {
 		return s3err.ErrAccessDenied
@@ -3442,10 +3471,8 @@ func (iam *IdentityAccessManagement) authorizeObjectKeyAction(r *http.Request, i
 	keyReq := objectKeyPolicyRequest(r, method, bucket, objectKey, versionId)
 
 	if iam.policyEngine != nil {
-		if iam.primeBucketForIAM != nil {
-			if code := iam.primeBucketForIAM(bucket); code != s3err.ErrNone && code != s3err.ErrNoSuchBucket {
-				return code
-			}
+		if errCode := iam.loadBucketPolicy(bucket); errCode != s3err.ErrNone {
+			return errCode
 		}
 		principal := buildPrincipalARN(identity, keyReq)
 		policyReq, allowed, evaluated, err := iam.evaluateBucketPolicy(bucket, objectKey, string(action), principal, keyReq, identity.Claims)
@@ -3543,7 +3570,49 @@ func (iam *IdentityAccessManagement) AuthorizeObjectWrite(r *http.Request, ident
 	if bucket == "" || objectKey == "" {
 		return s3err.ErrNone
 	}
-	return iam.authorizeObjectKeyAction(r, identity, http.MethodPut, s3_constants.ACTION_WRITE, bucket, objectKey, "")
+	errCode := iam.authorizeObjectKeyAction(r, identity, http.MethodPut, s3_constants.ACTION_WRITE, bucket, objectKey, "")
+	if errCode == s3err.ErrNone && len(policy_engine.RequestObjectTags(r)) > 0 {
+		errCode = iam.authorizeUploadTags(r, identity, bucket, objectKey)
+	}
+	return errCode
+}
+
+// authorizeUploadTags decides whether an upload that is allowed may also set its tags.
+// That takes s3:PutObjectTagging, as in AWS: policies can grant access by tags. The Write
+// action has always covered the tags of an upload, so for a caller with that one only a
+// policy that denies it counts.
+func (iam *IdentityAccessManagement) authorizeUploadTags(r *http.Request, identity *Identity, bucket, object string) s3err.ErrorCode {
+	const action = s3_constants.ACTION_TAGGING
+	// Without the query, the request is not one to start a multipart upload, and names its
+	// tags in the context.
+	tags := policy_engine.RequestObjectTags(r)
+	r = objectKeyPolicyRequest(r, r.Method, bucket, object, "")
+	r = r.WithContext(policy_engine.WithRequestObjectTags(r.Context(), tags))
+	if len(identity.permissionBoundary) > 0 {
+		// The actions a service account is limited to include Write, or the upload would
+		// not be allowed. That covers its tags, too.
+		unbounded := *identity
+		unbounded.permissionBoundary = nil
+		identity = &unbounded
+	}
+	policyAllows := false
+	if iam.policyEngine != nil {
+		if errCode := iam.loadBucketPolicy(bucket); errCode != s3err.ErrNone {
+			return errCode
+		}
+		policyReq, allowed, evaluated, err := iam.evaluateBucketPolicy(bucket, object, action, buildPrincipalARN(identity, r), r, identity.Claims)
+		if err != nil || evaluated && !allowed {
+			return s3err.ErrAccessDenied
+		}
+		r, policyAllows = policyReq, allowed
+	}
+	return iam.decideOnObjectTags(r, bucket, object, func(r *http.Request) s3err.ErrorCode {
+		errCode := iam.decideIdentity(r, identity, action, bucket, object, policyAllows)
+		if errCode != s3err.ErrNone && iam.authorizationRoute(r, identity) == authorizeViaLegacyActions {
+			return iam.VerifyActionPermission(r, identity, s3_constants.ACTION_WRITE, bucket, object)
+		}
+		return errCode
+	})
 }
 
 // AuthorizeObjectAclWrite authorizes setting an ACL on one key the request URL

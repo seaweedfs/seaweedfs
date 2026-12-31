@@ -590,7 +590,7 @@ func (m *IAMManager) roleOfPrincipal(ctx context.Context, principal string) (*Ro
 // carries none and is not bound. It returns the role of the session, whose
 // inline policies hold for an unbound one as well, and nil if it has none.
 func (m *IAMManager) checkSessionRoleBinding(ctx context.Context, sessionInfo *sts.SessionInfo) (*RoleDefinition, error) {
-	if sessionInfo == nil || sts.IsClaimBasedPolicyRoleArn(sessionInfo.RoleArn) {
+	if sessionInfo == nil || sessionInfo.IsClaimBased() {
 		return nil, nil
 	}
 	roleName := utils.ExtractRoleNameFromArn(sessionInfo.RoleArn)
@@ -630,6 +630,9 @@ type ActionRequest struct {
 
 	// RequestContext contains additional request information
 	RequestContext map[string]interface{} `json:"requestContext,omitempty"`
+
+	// OriginalGrants has the x-amz-grant-* headers as the client wrote them
+	OriginalGrants map[string][]string `json:"originalGrants,omitempty"`
 
 	// PolicyNames to evaluate (overrides role-based policies if present)
 	PolicyNames []string `json:"policyNames,omitempty"`
@@ -1713,7 +1716,9 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 		Action:         request.Action,
 		Resource:       request.Resource,
 		RequestContext: request.RequestContext,
+		OriginalGrants: request.OriginalGrants,
 	}
+	evalCtx.SessionOwners = m.sessionOwners(sessionInfo, request.Principal)
 
 	// Ensure RequestContext exists and populate with principal info
 	if evalCtx.RequestContext == nil {
@@ -1870,6 +1875,15 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 	return true, nil
 }
 
+// sessionOwners returns the ARNs of the role or the user that a request is made for.
+// The principal of an OIDC token that is used as it is, without a session, is its role.
+func (m *IAMManager) sessionOwners(session *sts.SessionInfo, principal string) []string {
+	if session == nil {
+		return m.stsService.RoleARNs(principal)
+	}
+	return m.stsService.SessionOwners(session)
+}
+
 // setPrincipalContext fills the principal's identity keys (e.g. ${aws:username})
 // into requestContext. sessionInfo is the principal's validated session, if any.
 func setPrincipalContext(requestContext map[string]interface{}, principal string, sessionInfo *sts.SessionInfo) {
@@ -1918,7 +1932,7 @@ func setPrincipalContext(requestContext map[string]interface{}, principal string
 // A chained session that fails validation, has been revoked, or outlived its
 // role yields an error so callers fail closed. Raw OIDC tokens are skipped here — they are validated on
 // the JWT path, not by the STS service.
-func (m *IAMManager) IsPrincipalActionExplicitlyDenied(ctx context.Context, principal, action, resource string, policyNames []string, sessionToken string, requestContext map[string]interface{}) (bool, error) {
+func (m *IAMManager) IsPrincipalActionExplicitlyDenied(ctx context.Context, principal, action, resource string, policyNames []string, sessionToken string, requestContext map[string]interface{}, originalGrants map[string][]string) (bool, error) {
 	if !m.initialized {
 		return false, fmt.Errorf("IAM manager not initialized")
 	}
@@ -1970,6 +1984,8 @@ func (m *IAMManager) IsPrincipalActionExplicitlyDenied(ctx context.Context, prin
 		Action:         action,
 		Resource:       resource,
 		RequestContext: requestContext,
+		OriginalGrants: originalGrants,
+		SessionOwners:  m.sessionOwners(sessionInfo, principal),
 	}
 
 	// Base policies: the caller's attached identity policies, or for a chained

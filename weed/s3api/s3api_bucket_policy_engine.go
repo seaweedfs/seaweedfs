@@ -3,21 +3,21 @@ package s3api
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
 
 // BucketPolicyEngine wraps the policy_engine to provide bucket policy evaluation
 type BucketPolicyEngine struct {
 	engine *policy_engine.PolicyEngine
-	// MultipartSSELookup retrieves the canonical SSE algorithm ("AES256" or
-	// "aws:kms") that was stored when a multipart upload was initiated.
-	// Returns "" when the upload had no SSE or when the entry cannot be found.
-	// Set by S3ApiServer after construction to give the engine filer access.
-	MultipartSSELookup func(bucket, object, uploadID string) string
+	// UploadConditions is S3ApiServer.uploadConditions. Set by S3ApiServer after
+	// construction to give the engine filer access.
+	UploadConditions func(bucket, object, uploadID string) map[string][]string
 	// RestrictsPublicBuckets reports whether a bucket's public access block
 	// sets RestrictPublicBuckets. Set by S3ApiServer after construction.
 	RestrictsPublicBuckets func(bucket string) bool
@@ -156,6 +156,7 @@ func (bpe *BucketPolicyEngine) EvaluatePolicy(bucket, object, action, principal 
 		ObjectEntry:  objectEntry,
 		ObjectUnread: objectEntry == nil && object != "" && object != "/",
 	}
+	args.SessionOwners, _ = claims[s3_constants.SessionOwnersClaim].([]string)
 
 	// glog.V(4).Infof("EvaluatePolicy [Wrapper]: bucket=%s, resource=%s, action=%s, principal=%s",
 	// 	bucket, resource, s3Action, principal)
@@ -165,6 +166,8 @@ func (bpe *BucketPolicyEngine) EvaluatePolicy(bucket, object, action, principal 
 		args.OriginalGrantConditions = policy_engine.OriginalGrantConditionsFromRequest(r)
 		args.Conditions = bpe.engine.ExtractConditionValuesFromRequest(r)
 		addEmptyListPrefix(args.Conditions, r, Action(action))
+		maps.Copy(args.Conditions, conditionalWriteKeys(r, s3Action))
+		addUploadConditions(args.Conditions, r, s3Action, bucket, object, bpe.UploadConditions)
 
 		// Extract principal-related variables (aws:username, etc.) from principal ARN
 		principalVars := principalVariables(principal, claims)
@@ -180,8 +183,6 @@ func (bpe *BucketPolicyEngine) EvaluatePolicy(bucket, object, action, principal 
 			// But the caller is responsible for passing them.
 			// Falling back to empty claims if not provided.
 		}
-
-		args.InheritedSSEAlgorithm = inheritedSSE(r, s3Action, bucket, object, bpe.MultipartSSELookup)
 	}
 
 	result := bpe.engine.EvaluatePolicy(bucket, args)
@@ -229,15 +230,4 @@ func principalVariables(principal string, claims map[string]interface{}) map[str
 		}
 	}
 	return vars
-}
-
-// inheritedSSE is the encryption of the upload a request adds a part to or
-// completes. Such a request names none of its own, so a policy condition on
-// s3:x-amz-server-side-encryption means the upload's.
-func inheritedSSE(r *http.Request, s3Action, bucket, object string, lookup func(bucket, object, uploadID string) string) string {
-	uploadID := r.URL.Query().Get("uploadId")
-	if lookup == nil || uploadID == "" || !policy_engine.IsMultipartContinuationAction(s3Action) {
-		return ""
-	}
-	return lookup(bucket, object, uploadID)
 }

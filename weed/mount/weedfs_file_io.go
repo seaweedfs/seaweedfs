@@ -78,6 +78,7 @@ func (wfs *WFS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut)
 	var openFh FileHandleId
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
+	since := time.Now()
 	writes := in.Flags&fuse.O_ANYWRITE != 0
 	if writes {
 		wfs.awaitMove(cancel, in.NodeId)
@@ -96,8 +97,9 @@ func (wfs *WFS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut)
 		return fuse.Status(syscall.ESTALE)
 	}
 	if status == fuse.OK {
-		if writes {
-			fileHandle.openedToWrite.Store(time.Now().UnixNano())
+		if name := fileHandle.FullPath(); writes && wfs.noteOpenToWrite(ctx, fileHandle) {
+			wfs.ReleaseHandle(openFh)
+			return wfs.awaitLostName(&in.InHeader, name, since)
 		}
 		openFlags, sseStatus := wfs.encryptedOpenFlags(fileHandle, in.Flags)
 		if sseStatus != fuse.OK {

@@ -241,6 +241,105 @@ func TestPutBucketObjectOwnershipNeedsItsPermission(t *testing.T) {
 	}
 }
 
+// An ACL and Object Lock need the permissions of PUT ?acl, ?object-lock and
+// ?versioning besides s3:CreateBucket.
+func TestPutBucketSettingsNeedTheirPermissions(t *testing.T) {
+	const bucket = "app-uploads"
+	allow := func(action string) string {
+		return `{"Effect":"Allow","Action":"` + action + `","Resource":"arn:aws:s3:::app-*"}`
+	}
+	deny := func(action string) string {
+		return `{"Effect":"Allow","Action":"s3:*","Resource":"*"},{"Effect":"Deny","Action":"` + action + `","Resource":"*"}`
+	}
+	create := allow("s3:CreateBucket")
+	publicRead := map[string]string{s3_constants.AmzCannedAcl: "public-read"}
+	grantRead := map[string]string{s3_constants.AmzAclRead: `uri="http://acs.amazonaws.com/groups/global/AllUsers"`}
+	lock := map[string]string{s3_constants.AmzBucketObjectLockEnabled: "true"}
+	for _, tc := range []struct {
+		name, statements string
+		actions          []Action
+		headers          map[string]string
+		status           int
+	}{
+		{name: "acl, create only", statements: create, headers: publicRead, status: http.StatusForbidden},
+		{name: "grant header, create only", statements: create, headers: grantRead, status: http.StatusForbidden},
+		{name: "private acl, create only", statements: create, headers: map[string]string{s3_constants.AmzCannedAcl: "private"}, status: http.StatusOK},
+		{name: "acl, both allowed", statements: create + "," + allow("s3:PutBucketAcl"), headers: publicRead, status: http.StatusOK},
+		{name: "acl, explicit deny", statements: deny("s3:PutBucketAcl"), headers: publicRead, status: http.StatusForbidden},
+		{name: "no acl, explicit deny", statements: deny("s3:PutBucketAcl"), status: http.StatusOK},
+		{name: "acl, scoped admin action", actions: []Action{"Admin:app-*"}, headers: publicRead, status: http.StatusOK},
+		{name: "lock, create only", statements: create, headers: lock, status: http.StatusForbidden},
+		{name: "lock not asked for, create only", statements: create, headers: map[string]string{s3_constants.AmzBucketObjectLockEnabled: "false"}, status: http.StatusOK},
+		{name: "lock, no versioning", statements: create + "," + allow("s3:PutBucketObjectLockConfiguration"), headers: lock, status: http.StatusForbidden},
+		{name: "lock, versioning only", statements: create + "," + allow("s3:PutBucketVersioning"), headers: lock, status: http.StatusForbidden},
+		{name: "lock, all allowed", statements: create + "," + allow("s3:PutBucketObjectLockConfiguration") + "," + allow("s3:PutBucketVersioning"), headers: lock, status: http.StatusOK},
+		{name: "lock, explicit deny", statements: deny("s3:PutBucketObjectLockConfiguration"), headers: lock, status: http.StatusForbidden},
+		{name: "lock, scoped admin action", actions: []Action{"Admin:app-*"}, headers: lock, status: http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{}}
+			s3a := newPutTestServer(t, startFakeFiler(t, f))
+			s3a.iam = &IdentityAccessManagement{isAuthEnabled: true}
+			s3a.bucketRegistry = NewBucketRegistry(s3a)
+			s3a.iam.accounts = map[string]*Account{AccountAdmin.Id: &AccountAdmin}
+			identity := &Identity{Name: "app", Account: &AccountAdmin, Actions: tc.actions}
+			if tc.statements != "" {
+				require.NoError(t, s3a.iam.PutPolicy("app-policy", `{"Version":"2012-10-17","Statement":[`+tc.statements+`]}`))
+				identity.PolicyNames = []string{"app-policy"}
+			}
+			r := newBucketRequest(http.MethodPut, bucket, "", "")
+			for name, value := range tc.headers {
+				r.Header.Set(name, value)
+			}
+			require.Equal(t, s3err.ErrNone, s3a.iam.authorizeRequest(r, identity, s3_constants.ACTION_ADMIN))
+			w := httptest.NewRecorder()
+			s3a.PutBucketHandler(w, r.WithContext(recordIdentityInContext(r, identity)))
+			require.Equal(t, tc.status, w.Code, "%s", w.Body)
+			require.Equal(t, tc.status == http.StatusOK, f.entries["/buckets/"+bucket] != nil)
+		})
+	}
+}
+
+// The account of a session is not in the account directory. It may own a bucket
+// with an ACL all the same, but no grant may name another unknown account.
+func TestPutBucketACLOfASessionAccount(t *testing.T) {
+	const bucket, account = "session-bucket", "arn:aws:sts::000000000000:federated-user/app"
+	for _, tc := range []struct {
+		name, header, value string
+		status              int
+		grantees            []string
+	}{
+		{name: "public-read", header: s3_constants.AmzCannedAcl, value: "public-read", status: http.StatusOK,
+			grantees: []string{account, s3_constants.GranteeGroupAllUsers}},
+		{name: "authenticated-read", header: s3_constants.AmzCannedAcl, value: "authenticated-read", status: http.StatusOK,
+			grantees: []string{account, s3_constants.GranteeGroupAuthenticatedUsers}},
+		{name: "own account", header: s3_constants.AmzAclFullControl, value: `id="` + account + `"`, status: http.StatusOK,
+			grantees: []string{account}},
+		{name: "unknown account", header: s3_constants.AmzAclRead, value: `id="` + account + `2"`, status: http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{}}
+			s3a := newPutTestServer(t, startFakeFiler(t, f))
+			s3a.iam = &IdentityAccessManagement{isAuthEnabled: true, accounts: map[string]*Account{AccountAdmin.Id: &AccountAdmin}}
+			s3a.bucketRegistry = NewBucketRegistry(s3a)
+			identity := &Identity{Name: "app", Account: &Account{Id: account}, Actions: []Action{"Admin:" + bucket}}
+			r := newBucketRequest(http.MethodPut, bucket, "", "")
+			r.Header.Set(tc.header, tc.value)
+			require.Equal(t, s3err.ErrNone, s3a.iam.authorizeRequest(r, identity, s3_constants.ACTION_ADMIN))
+			w := httptest.NewRecorder()
+			s3a.PutBucketHandler(w, r.WithContext(recordIdentityInContext(r, identity)))
+			require.Equal(t, tc.status, w.Code, "%s", w.Body)
+			var grantees []string
+			if entry := f.entries["/buckets/"+bucket]; entry != nil {
+				for _, grant := range GetAcpGrants(entry.Extended) {
+					grantees = append(grantees, aws.StringValue(grant.Grantee.ID)+aws.StringValue(grant.Grantee.URI))
+				}
+			}
+			require.Equal(t, tc.grantees, grantees)
+		})
+	}
+}
+
 // The checks before the creation look the name up. What they cached must not
 // hide the new bucket until the metadata subscription catches up.
 func TestNewBucketAnswersItsOwnershipAtOnce(t *testing.T) {

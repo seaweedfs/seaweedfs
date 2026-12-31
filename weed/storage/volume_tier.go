@@ -1,8 +1,11 @@
 package storage
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 
 	"google.golang.org/protobuf/proto"
 
@@ -226,6 +229,72 @@ func (v *Volume) AttachRemoteDatFile(source backend.BackendStorageFile, remoteFi
 		return fmt.Errorf("save remote file info: %w", err)
 	}
 	return loadErr
+}
+
+// RemoveLeftDat removes the .dat that an earlier upload left beside the remote copy of a
+// tiered volume: one that was to keep it, or that failed after the copy was recorded.
+// The remote copy is the only one then, so its end is read and compared first.
+func (v *Volume) RemoveLeftDat() error {
+	name := v.FileName(".dat")
+	dat, err := os.Open(name)
+	if os.IsNotExist(err) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("open data file %s: %w", name, err)
+	}
+	v.dataFileAccessLock.RLock()
+	remote, tiered := v.DataBackend, v.HasRemoteFile()
+	v.dataFileAccessLock.RUnlock()
+	if remote == nil || !tiered {
+		err = errors.New("the volume does not read a remote copy")
+	} else {
+		err = sameEnd(dat, remote)
+	}
+	dat.Close()
+	if err == nil {
+		// While the remote copy was read, the volume can have been deleted, and the
+		// file be that of a new one.
+		v.dataFileAccessLock.Lock()
+		defer v.dataFileAccessLock.Unlock()
+		if v.DataBackend == remote {
+			err = os.Remove(name)
+		} else {
+			err = errors.New("the volume was deleted or loaded again meanwhile")
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("volume %d keeps its data file %s: %w", v.Id, name, err)
+	}
+	return nil
+}
+
+func sameEnd(dat *os.File, remote backend.BackendStorageFile) error {
+	stat, err := dat.Stat()
+	if err != nil {
+		return err
+	}
+	size, _, err := remote.GetStat()
+	if err != nil {
+		return fmt.Errorf("stat the remote copy: %w", err)
+	}
+	if stat.Size() != size {
+		return fmt.Errorf("it has %d bytes, and the remote copy %d", stat.Size(), size)
+	}
+	start := size - 4096
+	if start < 0 {
+		start = 0
+	}
+	local, copied := make([]byte, size-start), make([]byte, size-start)
+	if _, err := dat.ReadAt(local, start); err != nil && err != io.EOF {
+		return err
+	}
+	if n, err := remote.ReadAt(copied, start); n < len(copied) {
+		return fmt.Errorf("read the remote copy: %w", err)
+	}
+	if !bytes.Equal(local, copied) {
+		return errors.New("the remote copy is another one")
+	}
+	return nil
 }
 
 // RemoveRemoteFileInfo drops the downloaded file from the .vif. Reject a

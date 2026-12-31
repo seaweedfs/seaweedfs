@@ -1052,6 +1052,21 @@ func TestNormalizeDetectionConfigUsesSharedDefaults(t *testing.T) {
 	}
 }
 
+func TestParseConfigCompactMaxInput(t *testing.T) {
+	maxMB := int64(^uint64(0)>>1) / bytesPerMB
+	for mb, want := range map[int64]int64{0: 0, 64: 64 * bytesPerMB, -1: 0, maxMB: maxMB * bytesPerMB} {
+		config := ParseConfig(map[string]*plugin_pb.ConfigValue{
+			"compact_max_input_mb": {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: mb}},
+		})
+		if config.CompactMaxInputBytes != want {
+			t.Errorf("%d MB: CompactMaxInputBytes = %d, want %d", mb, config.CompactMaxInputBytes, want)
+		}
+	}
+	if config := ParseConfig(nil); config.CompactMaxInputBytes != 0 {
+		t.Errorf("the default limit is %d, want none", config.CompactMaxInputBytes)
+	}
+}
+
 func TestParseConfigRewriteStrategy(t *testing.T) {
 	config := ParseConfig(map[string]*plugin_pb.ConfigValue{
 		"rewrite_strategy":  {Kind: &plugin_pb.ConfigValue_StringValue{StringValue: "sort"}},

@@ -22,6 +22,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync/atomic"
 
@@ -61,6 +62,7 @@ const (
 	AmzDeleteMarker     = "X-Amz-Delete-Marker"
 
 	SeaweedFSUploadId                = "X-Seaweedfs-Upload-Id"
+	SeaweedFSUploadHeaders           = "X-Seaweedfs-Upload-Headers" // of CreateMultipartUpload, for the policies on its parts
 	SeaweedFSExtract                 = "X-Seaweedfs-Extract"
 	SeaweedFSExtractedCount          = "X-Seaweedfs-Extracted-Count"
 	AmzMetaSnowballAutoExtract       = "X-Amz-Meta-Snowball-Auto-Extract"
@@ -337,6 +339,24 @@ func NormalizeObjectKey(object string) string {
 	return object
 }
 
+// ParseCopySource returns the object that an X-Amz-Copy-Source header names, and
+// its version if it names one.
+func ParseCopySource(header string) (bucket, object, versionId string) {
+	path := header
+	if beforeQuery, query, found := strings.Cut(header, "?"); found {
+		if values, err := url.ParseQuery(query); err == nil && values.Has("versionId") {
+			path, versionId = beforeQuery, values.Get("versionId")
+		}
+	}
+	// A path, where a plus sign is no space. One that cannot be decoded is taken
+	// as it is.
+	if decoded, err := url.PathUnescape(path); err == nil {
+		path = decoded
+	}
+	bucket, object, _ = strings.Cut(strings.TrimPrefix(path, "/"), "/")
+	return bucket, NormalizeObjectKey(object), versionId
+}
+
 // removeDuplicateSlashes removes consecutive slashes from a path
 func removeDuplicateSlashes(s string) string {
 	var result strings.Builder
@@ -485,6 +505,11 @@ func GetIdentityNameFromContext(r *http.Request) string {
 	}
 	return ""
 }
+
+// SessionOwnersClaim is the claim of an identity that has the ARNs of the role or the
+// user whose session it is. The server sets it from the verified session, whatever the
+// attributes of a token say.
+const SessionOwnersClaim = "seaweed:session-owners"
 
 // SetPrincipalArnInContext stores the authenticated principal ARN in the request
 // context. For an STS session the identity name is an opaque session subject, so

@@ -253,3 +253,62 @@ func jsonSemanticEqual(t *testing.T, a, b string) bool {
 	}
 	return reflect.DeepEqual(av, bv)
 }
+
+// A statement for a role or a user is for the sessions that are theirs.
+func TestBucketPolicyNamesTheOwnerOfASession(t *testing.T) {
+	const session = "arn:aws:sts::000000000000:assumed-role/app/alice"
+	owners := []string{"arn:aws:iam:::role/app", "arn:aws:iam::000000000000:role/app"}
+	evaluate := func(element, effect, name string, owners []string) (byEngine, byPolicy bool) {
+		t.Helper()
+		document := `{"Version":"2012-10-17","Statement":[{"Effect":"` + effect + `","` + element + `":{"AWS":["arn:aws:iam:::user/x","` + name + `"]},"Action":"s3:GetObject","Resource":"arn:aws:s3:::b/*"}]}`
+		args := &PolicyEvaluationArgs{Action: "s3:GetObject", Resource: "arn:aws:s3:::b/k", Principal: session, SessionOwners: owners}
+		engine := NewPolicyEngine()
+		if err := engine.SetBucketPolicy("b", document); err != nil {
+			t.Fatal(err)
+		}
+		policy, err := ParsePolicy(document)
+		if err != nil {
+			t.Fatal(err)
+		}
+		compiled, err := CompilePolicy(policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := PolicyResultAllow
+		if effect == "Deny" {
+			want = PolicyResultDeny
+		}
+		return engine.EvaluatePolicy("b", args) == want, compiled.Statements[0].EvaluateStatement(args)
+	}
+	for _, tc := range []struct {
+		name   string
+		owners []string
+		want   bool
+	}{
+		{session, nil, true},
+		{"arn:aws:iam:::role/app", owners, true},
+		{"arn:aws:iam::000000000000:role/app", owners, true},
+		{"arn:aws:iam::000000000000:role/a*", owners, true},
+		{"arn:aws:iam:::role/${aws:nothing}app", owners, false},
+		{"arn:aws:iam:::role/other", owners, false},
+		{"arn:aws:iam:::user/app", owners, false},
+		{"arn:aws:iam::111111111111:role/app", owners, false},
+		// the principal alone does not tell whose session it is
+		{"arn:aws:iam:::role/app", nil, false},
+		{"arn:aws:iam:::role/app", []string{"arn:aws:iam::000000000000:user/app"}, false},
+		{"arn:aws:iam::000000000000:user/app", []string{"arn:aws:iam::000000000000:user/app"}, true},
+	} {
+		for _, effect := range []string{"Allow", "Deny"} {
+			if byEngine, byPolicy := evaluate("Principal", effect, tc.name, tc.owners); byEngine != tc.want || byPolicy != tc.want {
+				t.Errorf("%s for %s applies to a session of %q: %v and %v, want %v", effect, tc.name, tc.owners, byEngine, byPolicy, tc.want)
+			}
+		}
+	}
+
+	// As in AWS, NotPrincipal has to name the session.
+	for name, want := range map[string]bool{"arn:aws:iam:::role/app": true, session: false} {
+		if byEngine, byPolicy := evaluate("NotPrincipal", "Deny", name, owners); byEngine != want || byPolicy != want {
+			t.Errorf("Deny for all but %s applies to a session of it: %v and %v, want %v", name, byEngine, byPolicy, want)
+		}
+	}
+}

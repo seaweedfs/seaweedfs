@@ -22,8 +22,8 @@ func TestDescriptorIsNotReplacedByAnOlderWorkersForm(t *testing.T) {
 	if err := store.SaveDescriptor(jobType, current); err != nil {
 		t.Fatal(err)
 	}
-	// version 2 was the last without compact_full_bins
-	old := &plugin_pb.JobTypeDescriptor{JobType: jobType, DescriptorVersion: 2}
+	// version 3 was the last without compact_max_input_mb
+	old := &plugin_pb.JobTypeDescriptor{JobType: jobType, DescriptorVersion: 3}
 	if err := store.SaveDescriptor(jobType, old); err != nil {
 		t.Fatal(err)
 	}
@@ -35,7 +35,7 @@ func TestDescriptorIsNotReplacedByAnOlderWorkersForm(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, field := range []string{"row_group_size_mb", "compact_full_bins"} {
+	for _, field := range []string{"row_group_size_mb", "compact_full_bins", "compact_max_input_mb"} {
 		if !strings.Contains(string(text), field) {
 			t.Errorf("an older worker's version-%d form replaced the version-%d descriptor: %s is gone",
 				old.DescriptorVersion, current.DescriptorVersion, field)

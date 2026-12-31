@@ -151,7 +151,7 @@ func run(f flags) int {
 				return 1
 			}
 		}
-		masterConn, err = link.DialMaster(f.masterAddr, tls)
+		masterConn, err = link.DialMaster(f.masterAddr, tls, link.MasterReconnect()...)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "blockcsi: master dial:", err)
 			return 1

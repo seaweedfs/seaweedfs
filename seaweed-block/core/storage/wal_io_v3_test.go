@@ -133,6 +133,82 @@ func TestWALIOV3_WrapPaddingAndSlack(t *testing.T) {
 	}
 }
 
+// An append ends its write at the end of a page, so that the kernel need not
+// read that page first. What follows the record are zeros, and only in free
+// ring bytes: a retained record that begins in the same page stays.
+func TestWALIOV3_AnAppendFillsItsLastPage(t *testing.T) {
+	f, p, w := newWALIOTestV3(t, 0, 0)
+	d := p.current()
+	var end int64 // of the last write, in the file
+	writeAt := w.writeAt
+	w.writeAt = func(b []byte, off int64) (int, error) {
+		end = off + int64(len(b))
+		return writeAt(b, off)
+	}
+	w.instr = new(writeInstrumentation)
+	put := func(lsn uint64) {
+		t.Helper()
+		data := bytes.Repeat([]byte{byte(lsn)}, int(d.BlockSize))
+		if _, err := w.append(walEntryV3{LSN: lsn, Type: walEntryWrite, LBA: lsn, Length: d.BlockSize, Data: data}, 0, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for lsn := uint64(1); lsn <= 3; lsn++ {
+		if put(lsn); end%4096 != 0 {
+			t.Errorf("append %d ended its write %d bytes into a page", lsn, end%4096)
+		}
+	}
+	size := uint64(walEntryHeaderSizeV3) + uint64(d.BlockSize)
+	if n := w.instr.walAppendBytes.Load(); n != 3*size {
+		t.Errorf("the profile counts %d bytes of log, want %d: the zeros are not log", n, 3*size)
+	}
+	// Release the first record: the fourth takes its place, up to the second.
+	if _, err := p.publish(nil, nil, func(n *descriptorV3) error {
+		n.RetainedTail, n.RetainedHead = size, w.logicalHeadV3()
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.rolloverIfPinned(); err != nil {
+		t.Fatal(err)
+	}
+	put(4)
+	r, err := scanWALV3(f, p.current())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kept []uint64
+	for _, record := range r.Records {
+		kept = append(kept, record.Entry.LSN)
+	}
+	if fmt.Sprint(kept) != "[2 3 4]" {
+		t.Fatalf("the log holds records %v, want 2, 3 and 4 (scan stopped: %v)", kept, r.StopCause)
+	}
+}
+
+func TestPageRestV3(t *testing.T) {
+	const page, ring, record, rest = 4096, 4 * 4096, 4166, 2*4096 - 4166
+	for _, c := range []struct {
+		what                string
+		walSize, floor, end uint64
+		want                uint64
+	}{
+		{"inside a page", ring, 0, record, rest},
+		{"at the end of a page", ring, 0, 2 * page, 0},
+		{"at the end of the ring", ring, page, ring, 0},
+		{"on a later lap", ring, 2*ring + 3*page, 3*ring + record, rest},
+		{"the oldest record begins right behind the page", ring, 2*ring + 2*page, 3*ring + record, rest},
+		{"the oldest record begins in the page", ring, 2*ring + 2*page - 1, 3*ring + record, 0},
+		{"the extent begins in the page", 5000, page, record, 0},
+		{"the extent begins in the page, on a later lap", 5000, 2*5000 + page, 2*5000 + record, 0},
+		{"the extent begins behind the page, on a later lap", 2*page + 1, 2 * (2*page + 1), 2*(2*page+1) + record, rest},
+	} {
+		if got := pageRestV3(&descriptorV3{WALOffset: walOffsetV3, WALSize: c.walSize}, c.floor, c.end); got != c.want {
+			t.Errorf("%s: %d zeros, want %d", c.what, got, c.want)
+		}
+	}
+}
+
 func TestWALIOV3_StopsAtBindingBeforeEmbeddedRecord(t *testing.T) {
 	for _, kind := range []string{"foreign nonce", "wrong cursor same lap", "old lap", "bad CRC", "bad footer"} {
 		t.Run(kind, func(t *testing.T) {

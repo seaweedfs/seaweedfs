@@ -261,6 +261,47 @@ func TestReaderAtParallelFailureReturnsContiguousPrefix(t *testing.T) {
 	assert.Equal(t, []byte{1, 1, 1, 1}, buf[:n])
 }
 
+// A gap after the failed chunk is zeroed before any chunk is read, and must not
+// count: the bytes of the failed chunk are still what the buffer held before.
+func TestReaderAtFailureBeforeAGapReturnsContiguousPrefix(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		missing string
+		chunks  []int64 // where chunk "1", "2" and so on start, 4 bytes each
+		random  bool
+		want    []byte
+	}{
+		{"only chunk of the read", "1", []int64{0, 100}, false, []byte{}},
+		{"between two gaps", "1", []int64{2, 100}, false, []byte{0, 0}},
+		{"random reads", "2", []int64{0, 6, 100}, true, []byte{1, 1, 1, 1, 0, 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			visibles := NewIntervalList[*VisibleInterval]()
+			for i, start := range tc.chunks {
+				addVisibleInterval(visibles, &VisibleInterval{start: start, stop: start + 4, fileId: strconv.Itoa(i + 1), chunkSize: 4})
+			}
+			readerAt := &ChunkReadAt{
+				ctx:        context.Background(),
+				chunkViews: ViewFromVisibleIntervals(visibles, 0, math.MaxInt64),
+				fileSize:   104,
+				readerCache: NewReaderCache(3, &holeChunkCache{missingFileId: tc.missing}, func(ctx context.Context, fileId string) ([]string, error) {
+					return nil, errors.New("volume down")
+				}, nil),
+				readerPattern: NewReaderPattern(),
+			}
+			if tc.random {
+				readerAt.readerPattern.MonitorReadAt(1<<40, 1)
+			}
+
+			buf := bytes.Repeat([]byte{9}, 16)
+			n, err := readerAt.ReadAt(buf, 0)
+
+			require.Error(t, err)
+			assert.Equal(t, tc.want, buf[:n])
+		})
+	}
+}
+
 // A read whose caller went away (an S3 client hanging up mid-GET) is canceled,
 // not failed, and stays out of the error log.
 func TestReaderAtCanceledReadIsNotAnError(t *testing.T) {

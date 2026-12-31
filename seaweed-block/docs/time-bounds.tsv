@@ -247,6 +247,7 @@ core/host/master/host.go	New	http.Server.WriteTimeout	1	per-call	NONE: no model 
 core/host/master/host.go	New	http.Server.IdleTimeout	1	per-call	NONE: no model row maps this file yet	one HTTP request or connection
 core/host/master/lifecycle_failure.go	lifecycleFailStop	time.AfterFunc	1	availability-contract	NONE: process-fault exit projection of INV-LIFECYCLE-FAILSTOP-001, no wire state	one-second exit deadline armed before logger; independent of blocked sink
 core/host/master/probe_round.go	roundEvidenceProvider.round	time.NewTimer	1	per-call	FencingRound.Deliver; FencingRound.Open	one probe round's evidence wait
+core/host/master/product_loop.go	decideEach	time.AfterFunc	1	control-timer	FencingRound.Decide; PromoSelect.Promote; Promotion.Decide	a volume's turn at the promotion gates: after it the next volume is decided beside it
 core/host/master/services.go	services.deleteHolderEvidence	context.WithTimeout	1	per-call	NONE: outside-model-scope: Startup, host, status or operator deadline is an implementation operation outside the signed record path.	one RPC or request
 core/host/master/spec_retirement.go	Host.reconcileDeletedSpecVolumes	context.WithTimeout	1	per-call	DeleteRetire.ReadOK	one fresh HEAD read after the no-live-lease barrier
 core/host/master/spec_retirement.go	Host.startRetirementWorker	time.NewTimer	1	control-timer	DeleteRetire.ReadOK; DeleteRetire.RetireLine; DeleteRetire.RetirePlace	one host-owned worker timer between passes; each attempt checks the lease barrier and reads HEAD fresh only once no lease is live

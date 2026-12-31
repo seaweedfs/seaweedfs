@@ -267,6 +267,7 @@ func TestAnonymousObjectACLVersionedDirectoryIdentity(t *testing.T) {
 						}
 						// A real historical slash-key version is a file, not a regular-path marker.
 						version := anonymousReadEntry([]byte(`[]`))
+						version.Name = "v_v1"
 						version.Extended[s3_constants.ExtVersionIdKey] = []byte("v1")
 						f.entries["/buckets/b/folder/.versions/v_v1"] = version
 						f.entries["/buckets/b/folder/.versions"] = &filer_pb.Entry{IsDirectory: true, Extended: map[string][]byte{s3_constants.ExtLatestVersionIdKey: []byte("v1"), s3_constants.ExtLatestVersionFileNameKey: []byte("v_v1")}}

@@ -747,6 +747,7 @@ func TestRenameReplayKeepsANewerWriteToTheDestination(t *testing.T) {
 	source := lostRenameFile("tmp", lostRenameInode)
 	source.CommitTsNs = 5000
 	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{fake}, source)
+	wfs.filerCallTimeout = replayLookupTimeout
 	wfs.streamMutate = newStreamMutateMux(wfs)
 	t.Cleanup(wfs.streamMutate.Close)
 	var once sync.Once
@@ -797,6 +798,7 @@ func TestRenameReplayLeavesAFileCreatedAtTheOldNameSince(t *testing.T) {
 	source := lostRenameFile("tmp", lostRenameInode)
 	source.CommitTsNs = 5000
 	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{fake}, source)
+	wfs.filerCallTimeout = replayLookupTimeout
 	wfs.streamMutate = newStreamMutateMux(wfs)
 	t.Cleanup(wfs.streamMutate.Close)
 	recreated := lostRenameFile("tmp", lostRenameInode+1)
@@ -932,6 +934,7 @@ func TestRenameReplayFollowsAForgottenSourceThroughALaterRename(t *testing.T) {
 	source := lostRenameFile("tmp", lostRenameInode)
 	source.CommitTsNs = 5000
 	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{fake}, source)
+	wfs.filerCallTimeout = replayLookupTimeout
 	wfs.inodeToPath.RetainForgotten(nfsExportForgottenInodes)
 	wfs.inodeToPath.Forget(lostRenameInode, 1, nil, nil)
 	wfs.streamMutate = newStreamMutateMux(wfs)
@@ -976,6 +979,7 @@ func TestRenameReplayLeavesANameLookedUpDuringTheRename(t *testing.T) {
 	fake := &lostRenameFiler{renameRaceFiler: store, moveLost: true}
 	fake.lose.Store(1)
 	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{fake}, lostRenameFile("tmp", lostRenameInode))
+	wfs.filerCallTimeout = replayLookupTimeout
 	wfs.inodeToPath.RetainForgotten(nfsExportForgottenInodes)
 	wfs.inodeToPath.Forget(lostRenameInode, 1, nil, nil)
 	wfs.streamMutate = newStreamMutateMux(wfs)
@@ -1392,6 +1396,7 @@ func TestRenameReplayGivesANameTakenSinceToTheOtherFile(t *testing.T) {
 	source := lostRenameFile("tmp", lostRenameInode)
 	source.CommitTsNs = 5000
 	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{fake}, source)
+	wfs.filerCallTimeout = replayLookupTimeout
 	wireLostRenameView(t, wfs, nil, source)
 	inode, _ := wfs.inodeToPath.GetInode("/tmp")
 	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, proto.Clone(source).(*filer_pb.Entry), 0, 0)
@@ -1504,6 +1509,7 @@ func TestRenameReplayGivesARemovalSinceToTheMovedHandle(t *testing.T) {
 	source := lostRenameFile("tmp", lostRenameInode)
 	source.CommitTsNs = 5000
 	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{fake}, source)
+	wfs.filerCallTimeout = replayLookupTimeout
 	wireLostRenameView(t, wfs, nil, source)
 	inode, _ := wfs.inodeToPath.GetInode("/tmp")
 	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, proto.Clone(source).(*filer_pb.Entry), 0, 0)
@@ -1551,6 +1557,7 @@ func TestRenameReplayDoesNotTakeANameVacatedSinceForAnUnlink(t *testing.T) {
 	source := lostRenameFile("tmp", lostRenameInode)
 	source.CommitTsNs = 5000
 	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{fake}, source)
+	wfs.filerCallTimeout = replayLookupTimeout
 	wireLostRenameView(t, wfs, nil, source)
 	inode, _ := wfs.inodeToPath.GetInode("/tmp")
 	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, proto.Clone(source).(*filer_pb.Entry), 0, 0)

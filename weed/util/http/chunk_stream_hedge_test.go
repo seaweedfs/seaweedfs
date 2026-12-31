@@ -608,3 +608,107 @@ func TestStreamChunkDoesNotGoOnBehindDamagedData(t *testing.T) {
 		stream(context.Background(), readPath{body: payload}, len(payload), broken.url(), good.url()).mustBe(t, payload)
 	})
 }
+
+// The copy that seems damaged is asked last from then on, so a download that failed over
+// it gets good data when it is tried again.
+func TestStreamChunkAsksADamagedCopyLast(t *testing.T) {
+	payload := testPayload(1 << 20)
+	damagedData := bytes.Clone(payload)
+	damagedData[1000] ^= 1
+	damagedLater := bytes.Clone(payload)
+	damagedLater[len(payload)*5/8] ^= 1
+	p := readPath{body: payload, isFullChunk: true}
+	type answer = func(n int32, w http.ResponseWriter, r *http.Request)
+	stalls := func(body []byte, goesOn bool) answer {
+		return func(n int32, w http.ResponseWriter, r *http.Request) {
+			sendHeaders(w, body, false)
+			w.Write(body[:len(body)/2])
+			flush(w)
+			if !goesOn {
+				<-r.Context().Done()
+				return
+			}
+			time.Sleep(4 * streamStallDelay)
+			w.Write(body[len(body)/2:])
+		}
+	}
+	good := stored(p, payload)
+	bad := breaksOffAfter(damagedData, len(payload)*3/4)
+	for _, tc := range []struct {
+		name  string
+		delay time.Duration
+		asked []answer
+		fails bool
+		then  []int // the order that they are asked in the next time
+	}{
+		{"damaged first copy", 5 * time.Second, []answer{bad, good, good}, true, []int{1, 2, 0}},
+		{"damaged first copy that hangs", 50 * time.Millisecond, []answer{stalls(damagedData, false), good}, true, []int{1, 0}},
+		{"damaged second copy", 5 * time.Second, []answer{breaksOffAfter(payload, len(payload)/2), bad, good}, false, []int{0, 2, 1}},
+		{"second copy damaged behind what the first one sent", 5 * time.Second, []answer{breaksOffAfter(payload, len(payload)/2), breaksOffAfter(damagedLater, len(payload)*3/4), good}, true, []int{0, 2, 1}},
+		{"damaged copy beside one that pauses", 100 * time.Millisecond, []answer{stalls(payload, true), bad}, false, []int{0, 1}},
+		{"good copy that breaks off", 5 * time.Second, []answer{breaksOffAfter(payload, len(payload)/2), good}, false, []int{0, 1}},
+		{"no copy", 5 * time.Second, []answer{bad, bad}, true, []int{0, 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			shortStreamDelays(t, tc.delay)
+			var urls, then []string
+			for _, a := range tc.asked {
+				urls = append(urls, newChunkServer(t, a).url())
+			}
+			for _, i := range tc.then {
+				then = append(then, urls[i])
+			}
+			if got := stream(context.Background(), p, len(payload), urls...); got.err == nil == tc.fails {
+				t.Fatalf("got %v", got.err)
+			}
+			assertOrder(t, ReachableFirst(urls), then...)
+			if tc.name == "no copy" {
+				return
+			}
+			stream(context.Background(), p, len(payload), ReachableFirst(urls)...).mustBe(t, payload)
+			assertOrder(t, ReachableFirst(urls), then...)
+		})
+	}
+}
+
+// A copy that seemed damaged and is read to its end, whole, is not asked last any more.
+func TestStreamChunkClearsACopyThatIsRight(t *testing.T) {
+	shortStreamDelays(t, 5*time.Second)
+	payload := testPayload(1000)
+	first := newChunkServer(t, answers(payload, false))
+	second := newChunkServer(t, answers(payload, false))
+	urls := []string{first.url(), second.url()}
+	recordDamaged(first.url())
+	recordDamaged(second.url())
+	stream(context.Background(), readPath{body: payload}, len(payload), ReachableFirst(urls)...).mustBe(t, payload)
+	if !isDamaged(first.url()) {
+		t.Fatal("a range that is right cleared the whole chunk")
+	}
+	stream(context.Background(), readPath{body: payload, isFullChunk: true}, len(payload), ReachableFirst(urls)...).mustBe(t, payload)
+	if isDamaged(first.url()) || !isDamaged(second.url()) {
+		t.Fatalf("the one that was read is recorded as damaged: %v, the other one: %v", isDamaged(first.url()), isDamaged(second.url()))
+	}
+}
+
+// Another read found the copy damaged while this one was under way.
+func TestStreamChunkKeepsANewerDamagedMark(t *testing.T) {
+	shortStreamDelays(t, 5*time.Second)
+	payload := testPayload(1000)
+	var url string
+	server := newChunkServer(t, func(n int32, w http.ResponseWriter, r *http.Request) {
+		if n == 1 {
+			recordDamaged(url)
+		}
+		answers(payload, false)(n, w, r)
+	})
+	url = server.url()
+	p := readPath{body: payload, isFullChunk: true}
+	stream(context.Background(), p, len(payload), url).mustBe(t, payload)
+	if !isDamaged(url) {
+		t.Fatal("an older read cleared the copy")
+	}
+	stream(context.Background(), p, len(payload), url).mustBe(t, payload)
+	if isDamaged(url) {
+		t.Fatal("a later read did not clear the copy")
+	}
+}

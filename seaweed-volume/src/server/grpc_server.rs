@@ -36,10 +36,6 @@ use super::volume_server::VolumeServerState;
 
 type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
 
-fn volume_is_remote_only(vol: &crate::storage::volume::Volume) -> bool {
-    vol.remote_dat_file().is_some()
-}
-
 /// Map a numeric `VolumeScrubMode` to its proto enum name, matching Go's
 /// `req.GetMode().String()` used for the Prometheus `mode` label.
 fn scrub_mode_label(mode: i32) -> &'static str {
@@ -1387,6 +1383,15 @@ impl VolumeGrpcService {
                         ),
                         Ok(Err(EcMiss::VolumeNotFound)) => {
                             Some(format!("ec shard {} not found", file_id.volume_id))
+                        }
+                        // Nothing of a damaged record is needed when skipping, so it
+                        // can go, as in a normal volume.
+                        Err(e)
+                            if req.skip_cookie_check
+                                && e.kind() == std::io::ErrorKind::InvalidData =>
+                        {
+                            tracing::warn!("delete damaged ec needle {fid_str}: {e}");
+                            None
                         }
                         Err(e) => Some(e.to_string()),
                     };
@@ -4892,6 +4897,7 @@ impl VolumeServer for VolumeGrpcService {
             // the check above; collect concrete dirs for the decoder.
             EcDecodeJob {
                 vid,
+                version: layout.version,
                 dat_dir: ec_vol.dir.clone(),
                 ecx_dir: ec_vol.ecx_actual_dir().to_string(),
                 idx_dir: ec_vol.dir_idx.clone(),
@@ -5048,6 +5054,43 @@ impl VolumeServer for VolumeGrpcService {
         let vid = VolumeId(req.volume_id);
         let claim = TierMoveClaim::try_new(&self.state, vid)?;
 
+        // Match Go's DiskFile check: the backend in use decides, not a .dat
+        // that a tier-up left on disk.
+        let found = self.state.store.read().unwrap().find_volume(vid);
+        if let Some((_, vol)) = found
+            && vol.collection == req.collection
+            && vol.remote_dat_file().is_some()
+        {
+            // Already on the remote tier. An earlier call may have failed only
+            // to sync the .vif rename, and success means it is durable.
+            let dat_path = vol.dat_path();
+            crate::storage::volume::fsync_dir(&dat_path).map_err(|e| {
+                Status::internal(format!(
+                    "volume {} is tiered, fsync dir of its .vif: {}",
+                    vid, e
+                ))
+            })?;
+            if !req.keep_local_dat_file {
+                tokio::task::spawn_blocking(move || {
+                    // The removal goes on when the client cancels.
+                    let _claim = claim;
+                    vol.remove_left_dat()
+                })
+                .await
+                .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+                .map_err(|e| {
+                    Status::internal(format!(
+                        "volume {} keeps its data file {}: {}",
+                        vid, dat_path, e
+                    ))
+                })?;
+            }
+            let stream = tokio_stream::empty();
+            return Ok(Response::new(
+                Box::pin(stream) as Self::VolumeTierMoveDatToRemoteStream
+            ));
+        }
+
         // Validate volume exists and collection matches
         let (dat_path, instance, compaction_revision) = {
             let store = self.state.store.read().unwrap();
@@ -5063,23 +5106,6 @@ impl VolumeServer for VolumeGrpcService {
             }
 
             let dat_path = vol.dat_path();
-
-            // Match Go's DiskFile check: the backend in use decides, not a .dat
-            // that a tier-up left on disk.
-            if volume_is_remote_only(&vol) {
-                // Already on the remote tier. An earlier call may have failed only
-                // to sync the .vif rename, and success means it is durable.
-                crate::storage::volume::fsync_dir(&dat_path).map_err(|e| {
-                    Status::internal(format!(
-                        "volume {} is tiered, fsync dir of its .vif: {}",
-                        vid, e
-                    ))
-                })?;
-                let stream = tokio_stream::empty();
-                return Ok(Response::new(
-                    Box::pin(stream) as Self::VolumeTierMoveDatToRemoteStream
-                ));
-            }
 
             if vol.is_compacting() {
                 return Err(Status::failed_precondition(format!(
@@ -9166,6 +9192,7 @@ fn get_disk_usage(path: &str) -> (u64, u64) {
 /// under the store lock so the decode itself runs without it.
 struct EcDecodeJob {
     vid: VolumeId,
+    version: Version,
     dat_dir: String,
     ecx_dir: String,
     idx_dir: String,
@@ -9179,10 +9206,11 @@ struct EcDecodeJob {
 }
 
 impl EcDecodeJob {
-    fn run(self, state: &VolumeServerState) -> Result<(), Status> {
+    fn run(self, state: &Arc<VolumeServerState>) -> Result<(), Status> {
         use crate::storage::erasure_coding::{ec_bitrot, ec_decoder};
         let EcDecodeJob {
             vid,
+            version,
             dat_dir,
             ecx_dir,
             idx_dir,
@@ -9304,6 +9332,27 @@ impl EcDecodeJob {
         .map_err(|e| Status::internal(format!("WriteDatFile: {}", e)))?;
         ec_decoder::verify_decoded_dat_file(&dat_dir, &collection, vid, dat_file_size)
             .map_err(|e| Status::internal(format!("VerifyDecodedDatFile: {}", e)))?;
+
+        // Without the checksums of a sidecar nobody has looked at the data
+        // shards yet.
+        if bitrot_status == ec_bitrot::BitrotStatus::Off {
+            let file_name = |dir: &str, ext: &str| {
+                crate::storage::volume::volume_file_name(dir, &collection, vid) + ext
+            };
+            let dat_path = file_name(&dat_dir, ".dat");
+            let ecx_path = file_name(&ecx_dir, ".ecx");
+            if let Err(e) = super::store_ec::restore_decoded_needles(
+                state,
+                vid,
+                version,
+                &dat_path,
+                &ecx_path,
+                &deleted.ids,
+            ) {
+                let _ = std::fs::remove_file(&dat_path);
+                return Err(Status::internal(format!("ec volume {}: {}", vid, e)));
+            }
+        }
 
         // Publishing phase: local .ecj appends for this vid wait on
         // ec_decode_tail_notify until the .idx is written and compaction
@@ -9855,7 +9904,7 @@ mod tests {
     }
 
     #[test]
-    fn test_volume_is_remote_only_ignores_a_leftover_local_dat_file() {
+    fn test_remote_dat_file_ignores_a_leftover_local_dat_file() {
         let (service, temp_dir) = make_local_service_with_volume("", None);
         let dat_path = temp_dir.path().join("1.dat");
         register_tier_backend("s3.remote_only", "http://127.0.0.1:1".to_string());
@@ -9872,11 +9921,11 @@ mod tests {
             })
         })
         .unwrap();
-        assert!(!volume_is_remote_only(&vol));
+        assert!(vol.remote_dat_file().is_none());
 
         vol.load_remote_dat_file().unwrap();
         assert!(dat_path.exists());
-        assert!(volume_is_remote_only(&vol));
+        assert!(vol.remote_dat_file().is_some());
         global_s3_tier_registry()
             .write()
             .unwrap()
@@ -11828,9 +11877,10 @@ mod tests {
         set_mode(0o300);
         s3.release.add_permits(1);
         let terminal = tier_move_error(stream).await;
+        // Keeping the .dat, as this S3 has no object to compare it with.
         let retry = async || {
             service
-                .volume_tier_move_dat_to_remote(tier_up_request("s3.tier_up_unsynced", false))
+                .volume_tier_move_dat_to_remote(tier_up_request("s3.tier_up_unsynced", true))
                 .await
                 .map(|_| ())
         };
@@ -11856,6 +11906,101 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::Internal, "{err:?}");
         retried.expect("the volume already serves from the remote copy, as in Go");
         let _ = s3.shutdown.send(());
+    }
+
+    // The .dat that an upload was to keep goes with the next one that is not, once
+    // the end of the remote copy was read. Mirrors Go's
+    // TestTierUploadRemovesTheDatThatAnEarlierOneKept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_tier_move_to_remote_removes_the_dat_that_an_earlier_one_kept() {
+        let (service, tmp) = make_local_service_with_volume("", None);
+        seed_compactable_volume(&service);
+        let dat = tmp.path().join("1.dat");
+        let dat_bytes = std::fs::read(&dat).unwrap();
+        let mut other = dat_bytes.clone();
+        *other.last_mut().unwrap() ^= 1;
+        let (endpoint, shutdown_tx, _deletes) = spawn_fake_s3_server(other);
+        let (good_endpoint, good_shutdown_tx, _deletes) = spawn_fake_s3_server(dat_bytes.clone());
+        register_tier_backend("s3.tier_up_kept", endpoint);
+        let load_remote = || {
+            let store = service.state.store.read().unwrap();
+            let (_, vol) = store.find_volume(VolumeId(1)).unwrap();
+            vol.update_remote_files(|files| {
+                files.clear();
+                files.push(volume_server_pb::RemoteFile {
+                    backend_type: "s3".to_string(),
+                    backend_id: "tier_up_kept".to_string(),
+                    key: "remote-key".to_string(),
+                    offset: 0,
+                    file_size: dat_bytes.len() as u64,
+                    modified_time: 0,
+                    extension: ".dat".to_string(),
+                })
+            })
+            .unwrap();
+            vol.save_volume_info().unwrap();
+            vol.load_remote_dat_file().unwrap();
+        };
+        let upload = async |keep| {
+            service
+                .volume_tier_move_dat_to_remote(tier_up_request("s3.tier_up_kept", keep))
+                .await
+                .map(|_| ())
+        };
+
+        load_remote();
+        let differs = upload(false).await;
+        let kept_with_another_copy = dat.exists();
+        register_tier_backend("s3.tier_up_kept", good_endpoint);
+        load_remote();
+        let to_keep = upload(true).await;
+        let kept = dat.exists();
+        // The removal waits for this lease, and its client is gone by then.
+        let found = service.state.store.read().unwrap().find_volume(VolumeId(1));
+        let lease = found.unwrap().1.instance().read_lock();
+        let cancelled =
+            tokio::time::timeout(std::time::Duration::from_millis(300), upload(false)).await;
+        let during_the_removal = upload(true).await;
+        drop(lease);
+        let not_to_keep = loop {
+            match upload(false).await {
+                Err(e) if e.code() == tonic::Code::Unavailable => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await
+                }
+                done => break done,
+            }
+        };
+        let removed = !dat.exists();
+        let again = upload(false).await;
+        let read = read_surviving_needle(&service);
+        // of a volume that was deleted while its remote copy was read
+        std::fs::write(&dat, &dat_bytes).unwrap();
+        let found = service.state.store.read().unwrap().find_volume(VolumeId(1));
+        let (_, vol) = found.unwrap();
+        vol.close();
+        let closed = vol.remove_left_dat();
+        let kept_of_another_volume = dat.exists();
+        global_s3_tier_registry()
+            .write()
+            .unwrap()
+            .remove("s3.tier_up_kept");
+        let _ = shutdown_tx.send(());
+        let _ = good_shutdown_tx.send(());
+
+        let err = differs.expect_err("the remote copy is not the one of this .dat");
+        assert!(err.message().contains("is another one"), "{err:?}");
+        assert!(kept_with_another_copy);
+        to_keep.unwrap();
+        assert!(kept);
+        assert!(cancelled.is_err());
+        let err = during_the_removal.expect_err("the removal still runs");
+        assert_eq!(err.code(), tonic::Code::Unavailable, "{err:?}");
+        not_to_keep.unwrap();
+        assert!(removed);
+        again.unwrap();
+        assert_eq!(read.unwrap(), b"needle-2");
+        assert!(closed.is_err());
+        assert!(kept_of_another_volume);
     }
 
     // A tier move that lands while the copy runs leaves a compaction that
@@ -18754,6 +18899,43 @@ mod tests {
         assert!(is_refused(&e), "{e}");
     }
 
+    /// The shards that make up for a damaged one are looked up also for a needle
+    /// whose bytes are all here.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_ec_read_of_a_damaged_local_shard_looks_the_others_up() {
+        use crate::server::store_ec::read_ec_shard_needle_distributed;
+        use master_pb::lookup_ec_volume_response::EcShardIdLocation;
+        let (service, tmp) = make_local_service_with_volume("", None);
+        generate_and_mount_ec_1(&service, vec![0]).await;
+        let (peer, _peer_tmp, _shutdown) =
+            serve_ec_1_shards_from_a_peer(&tmp, (1..14).collect(), false).await;
+        {
+            let mut store = service.state.store.write().unwrap();
+            store.unmount_volume(VolumeId(1)).unwrap();
+        }
+        let port: u32 = peer.rsplit('.').next().unwrap().parse().unwrap();
+        let holders = (1..14).map(|shard_id| EcShardIdLocation {
+            shard_id,
+            locations: vec![master_pb::Location {
+                url: format!("127.0.0.1:{port}"),
+                grpc_port: port,
+                ..Default::default()
+            }],
+        });
+        *service.state.current_master_url.write().await =
+            crate::server::handlers::tests::spawn_ec_lookup_master(holders.collect()).await;
+
+        let shard = tmp.path().join("1.ec00");
+        let mut bytes = std::fs::read(&shard).unwrap();
+        let body = b"ec-generate";
+        let at = bytes.windows(body.len()).position(|w| w == body).unwrap();
+        bytes[at] ^= 0xff;
+        std::fs::write(&shard, bytes).unwrap();
+
+        let read = read_ec_shard_needle_distributed(&service.state, VolumeId(1), NeedleId(11));
+        assert_eq!(read.await.unwrap().unwrap().data, body);
+    }
+
     /// Needle meta answers carry the crc in Go's form, so callers comparing a
     /// needle across Go and Rust servers see the same value.
     #[tokio::test]
@@ -20287,6 +20469,51 @@ mod tests {
             (400, "File Random Cookie does not match.".to_string())
         );
         let (status, error) = batch_delete_1(&service, 11, 0x9999, true).await;
+        assert_eq!((status, error.as_str()), (202, ""));
+        assert_eq!(
+            batch_delete_1(&service, 11, 0x3344, true).await,
+            (304, String::new())
+        );
+    }
+
+    /// Writes other garbage to each shard at `body` of `ec_1_with_a_manifest_needle`,
+    /// moved by `offset`, so that none can make up for it.
+    fn damage_ec_1(tmp: &TempDir, body: &[u8], offset: isize, length: usize) {
+        let ec00 = std::fs::read(tmp.path().join("1.ec00")).unwrap();
+        let at = ec00.windows(body.len()).position(|w| w == body).unwrap();
+        let at = at.checked_add_signed(offset).unwrap();
+        for id in 0..14u8 {
+            let path = tmp.path().join(format!("1.ec{id:02}"));
+            let mut bytes = std::fs::read(&path).unwrap();
+            bytes[at..at + length].fill(0x51u8.wrapping_add(id.wrapping_mul(id).wrapping_mul(7)));
+            std::fs::write(path, bytes).unwrap();
+        }
+    }
+
+    /// A damaged id in the header must not send the delete to another needle.
+    #[tokio::test]
+    async fn test_batch_delete_ec_needle_with_a_damaged_id() {
+        let (service, tmp) = ec_1_with_a_manifest_needle().await;
+        // before the sizes of the record and of the data
+        let id_at = -8 - NEEDLE_ID_SIZE as isize;
+        damage_ec_1(&tmp, b"ec-generate", id_at, NEEDLE_ID_SIZE);
+
+        let (status, error) = batch_delete_1(&service, 11, 0x3344, false).await;
+        assert_eq!((status, error.as_str()), (202, ""));
+        assert_eq!(
+            batch_delete_1(&service, 11, 0x3344, true).await,
+            (304, String::new())
+        );
+    }
+
+    /// A damaged needle can be deleted when its cookie is not asked for.
+    #[tokio::test]
+    async fn test_batch_delete_damaged_ec_needle() {
+        let (service, tmp) = ec_1_with_a_manifest_needle().await;
+        damage_ec_1(&tmp, b"ec-generate", 0, b"ec-generate".len());
+
+        assert_eq!(batch_delete_1(&service, 11, 0x3344, false).await.0, 404);
+        let (status, error) = batch_delete_1(&service, 11, 0x3344, true).await;
         assert_eq!((status, error.as_str()), (202, ""));
         assert_eq!(
             batch_delete_1(&service, 11, 0x3344, true).await,
@@ -22051,6 +22278,113 @@ mod tests {
         assert_decoded_volume(&service, (2, 2), &[2], &[1, 3]);
     }
 
+    /// The shards are deleted after a decode. A needle that the parity shards still
+    /// make up for, as reads do, must not be lost then. This volume has no checksum
+    /// sidecar. Mirrors Go's TestVolumeEcShardsToVolumeWithADamagedDataShard.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_volume_ec_shards_to_volume_with_a_damaged_data_shard() {
+        let missing_shards = "needle 2 is damaged, and shards [10, 11, 12, 13] cannot be read";
+        let damaged_shards = "needle 2 is damaged, and its shards do not match each other";
+        // the shards that are damaged where needle 2 is, whether that is only its
+        // id in the header, whether they were encoded like that, the shards that
+        // are missing, whether the needle is restored, and why the decode is refused
+        for (damaged, only_id, encoded, missing, restored, refused) in [
+            (vec![0u8], false, false, vec![], true, ""),
+            (vec![0], false, false, vec![11u8, 12, 13], true, ""),
+            (
+                vec![0],
+                false,
+                false,
+                vec![10, 11, 12, 13],
+                false,
+                missing_shards,
+            ),
+            (
+                vec![0, 1, 2, 10, 11, 12],
+                false,
+                false,
+                vec![],
+                false,
+                damaged_shards,
+            ),
+            (vec![0], false, true, vec![], false, ""),
+            (vec![0], true, false, vec![], true, ""),
+            (
+                vec![0],
+                true,
+                false,
+                vec![10, 11, 12, 13],
+                false,
+                missing_shards,
+            ),
+            (vec![0], true, true, vec![], true, ""),
+        ] {
+            let (service, _tmp, data, _idx, _) = make_split_idx_ec_decode_service(&[], true).await;
+            std::fs::remove_file(format!("{data}/1.ecsum")).unwrap();
+            let shard = |id: u8| format!("{data}/1.ec{id:02}");
+            let body = b"split idx decode needle 2";
+            let mut shards: Vec<_> = (0..14)
+                .map(|id| std::fs::read(shard(id)).unwrap())
+                .collect();
+            let at = shards[0]
+                .windows(body.len())
+                .position(|w| w == body)
+                .unwrap();
+            let place = match only_id {
+                // before the sizes of the record and of the data
+                true => at - 8 - NEEDLE_ID_SIZE..at - 8,
+                false => at..at + body.len(),
+            };
+            for &id in &damaged {
+                for (i, byte) in shards[id as usize][place.clone()].iter_mut().enumerate() {
+                    *byte ^= id * 7 + i as u8 + 1;
+                }
+            }
+            if encoded {
+                let rs = reed_solomon_erasure::galois_8::ReedSolomon::new(10, 4).unwrap();
+                rs.encode(&mut shards).unwrap();
+            }
+            for (id, bytes) in shards.iter().enumerate() {
+                std::fs::write(shard(id as u8), bytes).unwrap();
+            }
+            {
+                let mut store = service.state.store.write().unwrap();
+                store.unmount_ec_shards(VolumeId(1), &missing);
+            }
+            for &id in &missing {
+                std::fs::remove_file(shard(id)).unwrap();
+            }
+
+            let request = ec_shards_to_volume_request();
+            let decoded = service.volume_ec_shards_to_volume(request).await;
+            if !refused.is_empty() {
+                let err = decoded.unwrap_err();
+                assert!(err.message().contains(refused), "{}", err.message());
+                assert!(!std::path::Path::new(&format!("{data}/1.dat")).exists());
+                continue;
+            }
+            decoded.unwrap();
+
+            let mut store = service.state.store.write().unwrap();
+            let all_shards: Vec<ShardId> = (0..14).collect();
+            store.unmount_ec_shards(VolumeId(1), &all_shards);
+            store.mount_volume(VolumeId(1), "", 0).unwrap();
+            for id in 1..=3 {
+                let mut n = Needle {
+                    id: NeedleId(id),
+                    ..Needle::default()
+                };
+                let read = store.read_volume_needle(VolumeId(1), &mut n);
+                if id == 2 && !restored {
+                    assert!(read.is_err(), "{damaged:?} {missing:?}");
+                    continue;
+                }
+                read.unwrap();
+                assert_eq!(n.data, format!("split idx decode needle {id}").into_bytes());
+            }
+        }
+    }
+
     /// Collected journals land in the idx dir even when the .ecx is beside the
     /// shards, so the decode reads deletions from both.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -22328,6 +22662,7 @@ mod tests {
             let data_shards = ec_vol.data_shards as usize;
             EcDecodeJob {
                 vid: VolumeId(1),
+                version: ec_vol.version,
                 dat_dir: ec_vol.dir.clone(),
                 ecx_dir: ec_vol.ecx_actual_dir().to_string(),
                 idx_dir: ec_vol.dir_idx.clone(),
