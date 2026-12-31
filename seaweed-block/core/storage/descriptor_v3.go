@@ -389,7 +389,10 @@ func baseTransitionAllowedV3(cur, next *descriptorV3) error {
 	case BaseInstalling:
 		switch next.BaseState {
 		case BaseInstalling:
-			ok = next.BaseInstallID != cur.BaseInstallID // superseding begin
+			ok = next.BaseInstallID != cur.BaseInstallID || // superseding begin
+				// The log moved on: what is below its tail is in the extent.
+				next.BaseLSN == cur.BaseLSN && next.BaseCursor > cur.BaseCursor &&
+					next.BaseCursor == next.RetainedTail && next.CheckpointLSN > next.BaseLSN
 		case BaseInstalled:
 			ok = next.BaseInstallID == cur.BaseInstallID && next.BaseLSN == cur.BaseLSN
 		case BaseNone:

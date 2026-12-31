@@ -132,9 +132,6 @@ type walStoreV3State struct {
 	// ownerAttachDurable: this open's chunk attach was durably committed
 	// by the provider (CommitChunkAttachV3); false at open.
 	ownerAttachDurable atomic.Bool
-	// preBaseHighest is the highest appended LSN when the live install
-	// began (guarded by installMu): the records before its BaseCursor.
-	preBaseHighest uint64
 	// testInstallBeforeAdmit runs in a handle mutation before it acquires
 	// installMu; testInstallAdmitted after its ID check, before the write.
 	testInstallBeforeAdmit func()

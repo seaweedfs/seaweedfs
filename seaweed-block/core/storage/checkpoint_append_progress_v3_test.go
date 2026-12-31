@@ -121,7 +121,7 @@ func TestCheckpointV3_NewerBatchReplaysAfterPreparedPrefix(t *testing.T) {
 
 func TestCheckpointV3_EffectiveBaseWriteStillInvalidatesProof(t *testing.T) {
 	s, _ := newMappedCheckpointStoreV3(t)
-	h := beginV3(t, s, 0, idA)
+	h := beginV3(t, s, 1, idA) // the first BASE block moves its chunk to LSN 1
 	cp := s.CheckpointLSN()
 	prepared, err := s.prepareOwnedMapCheckpointV3(cp)
 	if err != nil {

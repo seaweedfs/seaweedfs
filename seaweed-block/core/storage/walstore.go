@@ -1298,9 +1298,38 @@ func (s *WALStore) noteChunkMutation(lba, lsn uint64) {
 }
 
 func (s *WALStore) ApplyEntry(lba uint32, data []byte, lsn uint64) error {
+	return s.awaitRoomV3(func() error { return s.applyEntryV3(lba, data, lsn, false) }, nil)
+}
 
-	return s.applyEntryV3(lba, data, lsn, false)
+// replicatedRoomWait bounds the wait of a primary's entry for room in the log.
+// The primary gives a write to a replica up after as long.
+const replicatedRoomWait = 3 * time.Second
 
+// awaitRoomV3 runs apply, the append of one entry of the primary, again while
+// the log is full: the flusher makes room, as it does for a guest write.
+// syncLog, if any, makes the log durable first. No lock is held in between.
+func (s *WALStore) awaitRoomV3(apply, syncLog func() error) error {
+	err := apply()
+	if !errors.Is(err, errWALFull) {
+		return err
+	}
+	if syncLog != nil {
+		if err := syncLog(); err != nil {
+			return fmt.Errorf("storage: sync of a full log: %w", err)
+		}
+	}
+	late := time.NewTimer(replicatedRoomWait)
+	defer late.Stop()
+	for errors.Is(err, errWALFull) {
+		s.flusher.NotifyUrgent()
+		select {
+		case <-late.C:
+			return err
+		case <-time.After(2 * time.Millisecond):
+		}
+		err = apply()
+	}
+	return err
 }
 
 // RecoveryMode reports walstore's recovery sub-mode. walstore's

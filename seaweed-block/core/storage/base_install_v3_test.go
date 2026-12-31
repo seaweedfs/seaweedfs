@@ -109,7 +109,7 @@ func TestBaseInstallV3BeginRefusals(t *testing.T) {
 // guest records (LSN 1, 2 at LBA 1, 2, behind BaseCursor) are superseded
 // by the BASE image: the open store and the recovered one both stop
 // serving them (the BASE here does not ship LBA 1 or 2). Mutant: keeping
-// the pre-BASE dirty entries at complete serves LBA 1 before the crash and
+// the pre-BASE dirty entries at the begin serves LBA 1 before the crash and
 // not after it.
 func TestBaseInstallV3CompleteServesTheImageAcrossACrash(t *testing.T) {
 	s, path := newStoreV3(t, WModeStrict)
