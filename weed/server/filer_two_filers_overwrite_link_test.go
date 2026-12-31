@@ -72,6 +72,20 @@ func overwriting(dir, x string, chunks []*filer_pb.FileChunk) *filer.Entry {
 	return &filer.Entry{FullPath: util.NewFullPath(dir, x), Attr: filer.Attr{Mtime: now, Crtime: now, Mode: 0644, FileSize: 4}, Chunks: chunks}
 }
 
+// checkChunks fails unless each name has one of the chunks, and x the last one.
+func (r *linkedRound) checkChunks(x, link string, chunks ...string) {
+	r.h.t.Helper()
+	for name, want := range map[string][]string{x: chunks[len(chunks)-1:], link: chunks} {
+		entry, err := r.lookup(r.h.addrA, name)
+		if err != nil {
+			r.h.t.Fatal(err)
+		}
+		if !slices.ContainsFunc(entry.GetChunks(), func(c *filer_pb.FileChunk) bool { return slices.Contains(want, c.GetFileIdString()) }) {
+			r.h.t.Fatalf("%s has %v, want one of %v", name, entry.GetChunks(), want)
+		}
+	}
+}
+
 // checkDataLeft deletes the names one by one, and fails when a chunk goes while
 // a name that is left still has it.
 func (r *linkedRound) checkDataLeft(names ...string) {
@@ -131,6 +145,7 @@ func TestFirstLinkOfAFileThatAnotherFilerWrites(t *testing.T) {
 			if err := <-written; err != nil {
 				t.Fatal(err)
 			}
+			r.checkChunks(x, "w", "5,1100000001", "5,1200000001")
 			r.checkDataLeft(x, "w")
 		})
 	}
@@ -146,18 +161,21 @@ func TestFirstLinksAndWritesAtOnceThroughTwoFilers(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		oldChunk := old.Chunks[0].GetFileIdString()
+		newChunk := "6," + oldChunk[2:]
 		var wg sync.WaitGroup
 		var writeErr, linkErr error
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			writeErr = tc.write(context.Background(), h.fsB, r.dir, "x", old, raceChunk("6,"+old.Chunks[0].GetFileIdString()[2:]))
+			writeErr = tc.write(context.Background(), h.fsB, r.dir, "x", old, raceChunk(newChunk))
 		}()
 		go func() { defer wg.Done(); _, linkErr = r.linkEntry(h.addrA, 0, "x", "w") }()
 		wg.Wait()
 		if writeErr != nil || linkErr != nil {
 			t.Fatalf("%s: %v, link: %v", tc.name, writeErr, linkErr)
 		}
+		r.checkChunks("x", "w", oldChunk, newChunk)
 		r.checkDataLeft("x", "w")
 	}
 }
