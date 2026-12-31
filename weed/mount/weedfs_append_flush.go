@@ -239,7 +239,7 @@ func (wfs *WFS) joinCreatedFile(ctx context.Context, fh *FileHandle, dir, name s
 	filer_pb.AfterEntryDeserialization(stored.Chunks)
 	wfs.mapPbIdFromFilerToLocal(stored)
 	const owners = fuse.FATTR_MODE | fuse.FATTR_UID | fuse.FATTR_GID
-	pending := fh.pendingAttrs
+	pending, mark := fh.pendingAttrs, baseMark{chmod: fh.markSince(nil).chmod}
 	if pending&(owners|pendingMtimeSet) != 0 && opener.Uid != 0 && opener.Uid != stored.Attributes.Uid {
 		return false, nil
 	}
@@ -270,7 +270,7 @@ func (wfs *WFS) joinCreatedFile(ctx context.Context, fh *FileHandle, dir, name s
 		if pending == 0 {
 			return true, nil
 		}
-		reapplyPendingAttrs(fh, &filer_pb.Entry{}, own, pending, baseMark{})
+		reapplyPendingAttrs(fh, &filer_pb.Entry{}, own, pending, mark)
 		return true, &flushAgainError{refused: refusal}
 	}
 
@@ -281,7 +281,7 @@ func (wfs *WFS) joinCreatedFile(ctx context.Context, fh *FileHandle, dir, name s
 	fh.setAuthoritativeBase(stored)
 	fh.advanceEntryVersion(version.tsNs, version.signature)
 	if pending != 0 {
-		reapplyPendingAttrs(fh, &filer_pb.Entry{}, own, pending, baseMark{})
+		reapplyPendingAttrs(fh, &filer_pb.Entry{}, own, pending, mark)
 	}
 	handled, err = wfs.flushAppendToFiler(ctx, fh, dir, name, commit, publication)
 	if fh.baseEntry.Load() == stored && !fh.appendUnsettled && fh.appendKept == nil {
@@ -487,8 +487,12 @@ func reapplyPendingAttrs(fh *FileHandle, base, wanted *filer_pb.Entry, pending u
 	w := wanted.GetAttributes()
 	fh.UpdateEntry(func(e *filer_pb.Entry) {
 		adopted := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{FileMode: e.Attributes.FileMode}, Extended: maps.Clone(e.Extended)}
-		if pending&fuse.FATTR_MODE != 0 {
-			e.Attributes.FileMode = w.GetFileMode()
+		if was := base.GetAttributes().GetFileMode(); pending&fuse.FATTR_MODE != 0 {
+			if mark.chmod || !clearsSetID(was, w.GetFileMode()) {
+				e.Attributes.FileMode = w.GetFileMode()
+			} else {
+				e.Attributes.FileMode &^= was &^ w.GetFileMode()
+			}
 		}
 		if pending&fuse.FATTR_UID != 0 {
 			e.Attributes.Uid = w.GetUid()
@@ -521,8 +525,8 @@ func reapplyPendingAttrs(fh *FileHandle, base, wanted *filer_pb.Entry, pending u
 		}
 		mergeAccessACL(e, adopted, base, wanted, mark)
 	})
-	if chmod := pending&fuse.FATTR_MODE != 0; chmod || mark.aclSet || mark.aclRemoved {
-		fh.markBase(func(m *baseMark) { m.chmod, m.aclSet, m.aclRemoved = chmod, mark.aclSet, mark.aclRemoved })
+	if mark.chmod || mark.aclSet || mark.aclRemoved {
+		fh.markBase(func(m *baseMark) { m.chmod, m.aclSet, m.aclRemoved = mark.chmod, mark.aclSet, mark.aclRemoved })
 	}
 	fh.pendingAttrs = pending
 	fh.dirtyMetadata.Store(true)

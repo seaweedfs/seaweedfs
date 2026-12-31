@@ -398,7 +398,9 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 
 	if fh != nil {
 		fh.pendingAttrs |= input.Valid & (fuse.FATTR_MODE | fuse.FATTR_UID | fuse.FATTR_GID | fuse.FATTR_MTIME)
-		if input.Valid&fuse.FATTR_MODE != 0 {
+		// Linux sends the mode that a chown leaves with it.
+		chown := input.Valid&(fuse.FATTR_UID|fuse.FATTR_GID) != 0
+		if input.Valid&fuse.FATTR_MODE != 0 && !(chown && clearsSetID(modeBefore, entry.GetAttributes().GetFileMode())) {
 			fh.markBase(func(m *baseMark) { m.chmod = true })
 		}
 		if input.Valid&(fuse.FATTR_MTIME|fuse.FATTR_MTIME_NOW) == fuse.FATTR_MTIME {
@@ -591,6 +593,12 @@ func (wfs *WFS) applySetAttr(path util.FullPath, input *fuse.SetAttrIn, entry *f
 	entry.Attributes.CtimeNs = int32(now.Nanosecond())
 
 	return fuse.OK
+}
+
+// clearsSetID reports whether mode is was, or was without set-ID bits: what a write
+// or a chown leaves, which is no chmod.
+func clearsSetID(was, mode uint32) bool {
+	return mode&^was == 0 && was&^mode&^0o6000 == 0
 }
 
 func (wfs *WFS) setRootAttr(out *fuse.AttrOut) {

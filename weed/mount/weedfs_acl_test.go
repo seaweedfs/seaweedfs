@@ -548,6 +548,7 @@ func TestChmodAfterAWriteToASetIDFileHoldsOverAPeers(t *testing.T) {
 		{"chmod, ACL, event first", true, fuse.FATTR_MODE, 0o2644, bobsACL(6, 6, 4, 4, 4), bobsACL(6, 6, 6, 6, 6), 0o644, bobsACL(6, 6, 6, 4, 4)},
 		{"chmod to the mode it had", false, fuse.FATTR_MODE, 0o644, nil, nil, 0o644, nil},
 		{"chown", false, fuse.FATTR_UID, 0o2644, nil, nil, 0o666, nil},
+		{"chown, mode sent with it", false, fuse.FATTR_UID | fuse.FATTR_MODE, 0o2644, nil, nil, 0o666, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			wfs, fh, fake := newAppendFlush(t, false)
