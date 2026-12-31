@@ -128,10 +128,14 @@ func tierGrid(plan *spatialPlan, entries []iceberg.ManifestEntry) *spatialGrid {
 	return &spatialGrid{strings.Replace(fmt.Sprintf("p%d", k), "-", "m", 1), geoBox4{-side, -side, side, side}}
 }
 
-// layGrid fixes a spatial plan's grid for the table.
+// layGrid fixes a spatial plan's grid for the table. Without one no tier merge can run, so the bins must not leave files
+// to them.
 func (p *compactionRewritePlan) layGrid(entries []iceberg.ManifestEntry) {
-	if p.tiers() != nil {
-		p.spatial.grid = tierGrid(p.spatial, entries)
+	if p.tiers() == nil {
+		return
+	}
+	if p.spatial.grid = tierGrid(p.spatial, entries); p.spatial.grid == nil {
+		p.spatial.tiers = nil
 	}
 }
 
