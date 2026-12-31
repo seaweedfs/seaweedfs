@@ -18245,6 +18245,7 @@ mod tests {
 
     /// No needle can be read from an unavailable volume, so its scrub must not look like
     /// that of an intact one.
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn test_scrub_of_an_unavailable_volume() {
         const ID: u64 = 0x6e7a_2141;

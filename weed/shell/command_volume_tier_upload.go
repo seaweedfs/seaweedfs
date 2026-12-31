@@ -555,7 +555,7 @@ func selectTierUploadSource(commandEnv *CommandEnv, writer io.Writer, vid needle
 		return best, nil
 	}
 	if best, err = selectSource(true); err == nil && best.Url != first.Url {
-		err = fmt.Errorf("the replica on %s, which is uploaded already, has damaged needles that %s has intact, run volume.tier.download and volume.scrub -volumeId %d -repair first", first.Url, best.Url, vid)
+		err = fmt.Errorf("the replica on %s, which is uploaded already, has damaged needles that %s has intact, run volume.tier.download -volumeId %d and volume.scrub -volumeId %d -repair first", first.Url, best.Url, vid, vid)
 	}
 	return best, err
 }
