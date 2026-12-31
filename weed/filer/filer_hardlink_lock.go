@@ -60,6 +60,15 @@ func CheckLinkHeld(ctx context.Context, hardLinkId HardLinkId) error {
 // holds the one may wait for the other.
 const secondLinkWait = 10 * time.Second
 
+// BoundSecondLinkWait is ctx for the wait for a file's lock, which ends in time
+// if ctx holds another file.
+func BoundSecondLinkWait(ctx context.Context) (context.Context, context.CancelFunc) {
+	if others, _ := ctx.Value(heldLinksKey{}).([]heldLink); len(others) > 0 {
+		return context.WithTimeout(ctx, secondLinkWait)
+	}
+	return ctx, func() {}
+}
+
 // HoldLink keeps the other filers on this store from changing a hard-linked
 // file until release. What is done with the returned context does not take the
 // lock again. Not inside a transaction of a store that isolates them, whose
@@ -82,12 +91,8 @@ func (fsw *FilerStoreWrapper) holdLink(ctx context.Context, hardLinkId HardLinkI
 	others, _ := ctx.Value(heldLinksKey{}).([]heldLink)
 	release, held := func() {}, func() bool { return true }
 	if fsw.sharesLinkLock(ctx) {
-		lockCtx := ctx
-		if len(others) > 0 {
-			var cancel context.CancelFunc
-			lockCtx, cancel = context.WithTimeout(ctx, secondLinkWait)
-			defer cancel()
-		}
+		lockCtx, cancel := BoundSecondLinkWait(ctx)
+		defer cancel()
 		var err error
 		if release, held, err = fsw.linkLock(lockCtx, hardLinkId); err != nil {
 			return ctx, func() {}, err

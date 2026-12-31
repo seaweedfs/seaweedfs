@@ -917,6 +917,10 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 			record = false // the new owner of the bucket can run all of it
 			return nil, err
 		}
+		if i == 0 && errors.Is(err, errLinkNotLocked) {
+			record = false // nothing was written; a retry must re-run, not replay
+			return nil, err
+		}
 		if err != nil {
 			glog.V(2).InfofCtx(ctx, "ObjectTransaction %s mutation %d (%v): %v", lockPath, i, m.Type, err)
 			resp = failedMutation(i, err)
@@ -1535,13 +1539,14 @@ func (fs *FilerServer) applyObjectMutation(ctx context.Context, m *filer_pb.Obje
 
 	case filer_pb.ObjectMutation_PATCH_EXTENDED:
 		fullpath := util.NewFullPath(m.Directory, m.Name)
-		oldEntry, err := fs.filer.FindEntry(ctx, fullpath)
+		ctx, oldEntry, unlockLink, err := fs.findEntryLockingLink(ctx, "ObjectTransaction", fullpath)
 		if err == filer_pb.ErrNotFound {
 			return nil, nil
 		}
 		if err != nil {
 			return nil, err
 		}
+		defer unlockLink()
 		newEntry := patchedEntry(oldEntry, m)
 		fs.filer.StampEntryCommitTsNs(newEntry)
 		if err := fs.filer.UpdateEntry(ctx, oldEntry, newEntry, fromOtherCluster); err != nil {
@@ -2392,7 +2397,8 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 	}
 
 	var offset int64 = 0
-	entry, err := fs.filer.FindEntry(ctx, fullpath)
+	ctx, entry, unlockLink, err := fs.findEntryLockingLink(ctx, "AppendToEntry", fullpath)
+	defer unlockLink()
 	if refused := appendConditionRefusal(req, fullpath, entry, err); refused != nil {
 		return nil, refused
 	}
@@ -2500,7 +2506,7 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 		return &filer_pb.AppendToEntryResponse{}, filer_pb.LockUnsettledError("lost distributed lock for %s; retry the request", fullpath)
 	}
 
-	writeCtx, eventSink := filer.WithMetadataEventSink(context.Background())
+	writeCtx, eventSink := filer.WithMetadataEventSink(filer.WithHeldLinksOf(context.Background(), ctx))
 	err = fs.filer.CreateEntry(writeCtx, entry, nil, false, false, req.GetSignatures(), false, fs.filer.MaxFilenameLength)
 
 	event := eventSink.Last()
