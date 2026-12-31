@@ -671,9 +671,7 @@ func (s3a *S3ApiServer) HeadBucketHandler(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	if region := s3err.Region(); region != "" {
-		w.Header().Set(s3err.BucketRegionHeader, region)
-	}
+	w.Header().Set(s3err.BucketRegionHeader, s3err.BucketRegion())
 	writeSuccessResponseEmpty(w, r)
 }
 
