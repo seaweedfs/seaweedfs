@@ -4,6 +4,7 @@ package mount
 
 import (
 	"context"
+	"os"
 	"slices"
 	"testing"
 	"time"
@@ -138,6 +139,68 @@ func TestFileFoundAgainAsItsDirectoryIsRenamed(t *testing.T) {
 			m.wfs.metaCache.WaitForEntryInvalidations()
 			if path, code := m.wfs.inodeToPath.GetPath(node); code != fuse.OK || path != newDirName.Child(m.names[0]) {
 				t.Errorf("the file is at %q, %v", path, code)
+			}
+		})
+	}
+}
+
+// So does one the kernel has by another inode than the number it is stored with.
+func TestFoundAgainWithAnotherNumber(t *testing.T) {
+	const number = 1000
+	taken := func(m *movedDirTest) { m.wfs.inodeToPath.Lookup("/other", 1, false, false, number, true) }
+	looked := func(m *movedDirTest) uint64 { return m.lookup(m.dir, m.names[0]) }
+	listed := func(m *movedDirTest) uint64 {
+		m.wfs.inodeToPath.MarkDirectoryReadThrough(oldDirName, time.Now())
+		dhid, _ := m.wfs.AcquireDirectoryHandle()
+		var reply listedPlus
+		if code := reply.read(m.wfs, m.dir, dhid, true); code != fuse.OK || !slices.Equal(reply.names, m.names) {
+			m.Fatalf("listed %v, %v", reply.names, code)
+		}
+		return reply.nodes[0].NodeId
+	}
+	for name, tc := range map[string]struct {
+		before      func(m *movedDirTest)
+		first, then func(m *movedDirTest) uint64
+		isDirectory bool
+	}{
+		"a file, looked up twice":      {before: taken, first: looked, then: looked},
+		"a file, listed and looked up": {before: taken, first: listed, then: looked},
+		"a file, looked up and listed": {before: taken, first: looked, then: listed},
+		"a directory, looked up twice": {before: taken, first: looked, then: looked, isDirectory: true},
+		"a file that replaced a known one": {before: func(m *movedDirTest) {
+			m.wfs.inodeToPath.Lookup(oldDirName.Child(m.names[0]), 1, false, false, number+500, true)
+		}, first: looked, then: looked},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, srv := newFoundFileTest(t)
+			if tc.isDirectory {
+				m.srv.entries[srv.path].IsDirectory = true
+				m.srv.entries[srv.path].Attributes.FileMode = uint32(os.ModeDir | 0o755)
+			}
+			tc.before(m)
+			node := tc.first(m)
+			if node == number {
+				t.Fatalf("it has the inode it is stored with")
+			}
+			var tell func()
+			renamed := func() {
+				srv.lookedUp, srv.pageRead = nil, nil
+				tell = m.rename(oldDirName, newDirName)
+				peerRenamesDir(m.wfs, oldDirName, newDirName)
+			}
+			srv.lookedUp, srv.pageRead = renamed, func(util.FullPath) { renamed() }
+			if again := tc.then(m); again != node {
+				t.Errorf("it is %d, and was %d", again, node)
+			}
+			tell()
+			m.wfs.metaCache.WaitForEntryInvalidations()
+			if path, code := m.wfs.inodeToPath.GetPath(node); code != fuse.OK || path != newDirName.Child(m.names[0]) {
+				t.Errorf("it is at %q, %v", path, code)
+			}
+			table := m.wfs.inodeToPath
+			table.Forget(node, table.inode2path[node].nlookup, nil, nil)
+			if stored, noted := table.fileInodes[node]; noted {
+				t.Errorf("number %d is still noted for the forgotten inode", stored)
 			}
 		})
 	}

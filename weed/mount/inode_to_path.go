@@ -30,6 +30,9 @@ type InodeToPath struct {
 	// dirPaths indexes the same states by path, so a directory lookup never
 	// goes through the map that holds one full path per inode.
 	dirPaths map[util.FullPath]*dirState
+	// fileInodes has the number a file is stored with, by its inode, if they
+	// differ: another file had that number here, or had the name before.
+	fileInodes map[uint64]uint64
 	// wasCachedDirs remembers directories that once held a fully cached
 	// listing. Unlike the flags on dirState it survives invalidation, idle
 	// eviction, and the state drop on kernel Forget, so a lookup can rebuild
@@ -245,6 +248,7 @@ func NewInodeToPath(root util.FullPath, ttlSec int) *InodeToPath {
 		path2inode:      make(map[util.FullPath]uint64),
 		dirStates:       make(map[uint64]*dirState),
 		dirPaths:        make(map[util.FullPath]*dirState),
+		fileInodes:      make(map[uint64]uint64),
 		wasCachedDirs:   make(map[util.FullPath]uint64),
 		lostNames:       make(map[uint64]lostName),
 		cacheMetaTtlSec: time.Second * time.Duration(ttlSec),
@@ -369,6 +373,8 @@ func (i *InodeToPath) LookupStored(dirInode uint64, path util.FullPath, unixTime
 	inode := i.lookup(path, unixTime, isDirectory, isHardlink, possibleInode, isLookup, moves)
 	if d := i.dirStates[inode]; d != nil && isLookup {
 		i.foundDirectory(d, possibleInode, commitTsNs, moves)
+	} else if isLookup {
+		i.noteFileInode(inode, possibleInode)
 	}
 	if isDirectory && isLookup {
 		i.directoryFound(path, inode, possibleInode)
@@ -392,7 +398,26 @@ func (i *InodeToPath) hasLeft(dirInode uint64, path util.FullPath, fileInode uin
 		return false
 	}
 	inode, found := i.path2inode[path]
-	return !found || fileInode != 0 && inode != fileInode
+	if !found || fileInode == 0 {
+		return !found
+	}
+	number := inode
+	if d := i.dirStates[inode]; d != nil && d.fileInode != 0 {
+		number = d.fileInode
+	} else if stored, differs := i.fileInodes[inode]; differs {
+		number = stored
+	}
+	return number != fileInode
+}
+
+// noteFileInode notes the number the file inode is stored with. Requires the table
+// lock.
+func (i *InodeToPath) noteFileInode(inode, fileInode uint64) {
+	if fileInode == 0 || fileInode == inode {
+		delete(i.fileInodes, inode)
+	} else {
+		i.fileInodes[inode] = fileInode
+	}
 }
 
 // directoryFound notes that the directory stored with the number fileInode was
@@ -514,6 +539,8 @@ func (i *InodeToPath) lookup(path util.FullPath, unixTime int64, isDirectory boo
 		}
 		if isDirectory {
 			i.setDirState(inode, &dirState{path: path, fileInode: possibleInode, fileInodeNs: time.Now().UnixNano(), moves: moves})
+		} else {
+			i.noteFileInode(inode, possibleInode)
 		}
 		if i.forgotten != nil {
 			i.forgotten.Remove(inode)
@@ -1772,6 +1799,7 @@ func (i *InodeToPath) Forget(inode, nlookup uint64, onRelease func(inode uint64)
 				i.passOnName(inode, d, path.path)
 			}
 			delete(i.lostNames, inode)
+			delete(i.fileInodes, inode)
 		} else {
 			glog.V(4).Infof("kernel forget but nlookup not zero: inode %d path %v nlookup %d", inode, path.path, path.nlookup)
 		}
