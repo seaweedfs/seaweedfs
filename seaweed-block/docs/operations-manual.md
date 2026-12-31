@@ -144,7 +144,7 @@ systemd and root access.
      unanswered writes over the newer data: its new login looks like any other. Before another host uses the volume,
      unmount the file system on the first one and then run `nvme disconnect` there. If the unmount does not end,
      because its writes wait for the volume, power that host off: its unanswered writes are then lost. Or use
-     `--attach-rights`, which refuses it for good.
+     `--attach-rights`: once the volume is given to another host, the old login of the first one is refused for good.
      A named volume started with `--attach-rights` lets in only the host that was named last. It starts with nobody.
      Give it to a host, and take it from the host before in the same step, with:
 
