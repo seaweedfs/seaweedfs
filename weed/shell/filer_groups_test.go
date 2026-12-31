@@ -80,6 +80,26 @@ func TestFilerDiscoveryGoesOnWhenTheOtherGroupsCannotBeListed(t *testing.T) {
 	}
 }
 
+func TestFilerGroupsHint(t *testing.T) {
+	for _, tc := range []struct {
+		groups []string
+		want   string
+	}{
+		{[]string{"g1"}, "; start the shell with -filerGroup to use one of g1"},
+		{[]string{"g1", ""}, "; start the shell with -filerGroup to use one of g1, or without it to use the default group"},
+		{[]string{""}, "; start the shell without -filerGroup to use the default group"},
+		{nil, ""},
+	} {
+		var nodes []*master_pb.ListClusterNodesResponse_ClusterNode
+		for _, filerGroup := range tc.groups {
+			nodes = append(nodes, &master_pb.ListClusterNodesResponse_ClusterNode{FilerGroup: filerGroup})
+		}
+		if hint := filerGroupsHint(nodes); hint != tc.want {
+			t.Errorf("filers in %q: hint %q, want %q", tc.groups, hint, tc.want)
+		}
+	}
+}
+
 func TestClusterPsListsEveryFilerGroup(t *testing.T) {
 	filerOf := func() string {
 		return string(startStubFiler(t, &stubFilerServer{entries: map[string]*filer_pb.Entry{}}).option.FilerAddress)
