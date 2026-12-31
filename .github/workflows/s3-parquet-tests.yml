@@ -8,7 +8,12 @@ on:
       - 'weed/filer/**'
       - 'test/s3/parquet/**'
       - '.github/workflows/s3-parquet-tests.yml'
+  # Full set only: on a pull request this runs when it has the label full-ci,
+  # and every night on master. See .github/PR_CHECKS.md.
+  schedule:
+    - cron: '38 11 * * *'
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
     branches: [master]
     paths:
       - 'weed/s3api/**'
@@ -37,6 +42,7 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ['3.10', '3.11', '3.12']
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     
     steps:
       - name: Checkout code
@@ -145,6 +151,7 @@ jobs:
     runs-on: ubuntu-latest
     # Leave time for setup and the focused run before the nine-minute suite.
     timeout-minutes: 20
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     
     steps:
       - name: Checkout code

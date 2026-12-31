@@ -9,7 +9,12 @@ on:
       - 'go.mod'
       - 'go.sum'
       - '.github/workflows/tls-rotation-tests.yml'
+  # Full set only: on a pull request this runs when it has the label full-ci,
+  # and every night on master. See .github/PR_CHECKS.md.
+  schedule:
+    - cron: '12 9 * * *'
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
     branches: [ master ]
     paths:
       - 'weed/**'
@@ -30,6 +35,7 @@ jobs:
     name: TLS Rotation Integration Tests
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     steps:
     - name: Check out code into the Go module directory
       uses: actions/checkout@v7

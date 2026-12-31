@@ -9,7 +9,12 @@ on:
       - 'go.mod'
       - 'go.sum'
       - '.github/workflows/plugin-workers.yml'
+  # Full set only: on a pull request this runs when it has the label full-ci,
+  # and every night on master. See .github/PR_CHECKS.md.
+  schedule:
+    - cron: '58 10 * * *'
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
     branches: [ master ]
     paths:
       - 'weed/**'
@@ -40,6 +45,7 @@ jobs:
             path: test/plugin_workers/vacuum
           - worker: volume_balance
             path: test/plugin_workers/volume_balance
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
 
     steps:
       - name: Check out code into the Go module directory

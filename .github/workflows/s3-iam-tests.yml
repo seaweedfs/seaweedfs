@@ -1,7 +1,12 @@
 name: "S3 IAM Integration Tests"
 
 on:
+  # Full set only: on a pull request this runs when it has the label full-ci,
+  # and every night on master. See .github/PR_CHECKS.md.
+  schedule:
+    - cron: '31 10 * * *'
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
     paths:
       - 'weed/iam/**'
       - 'weed/s3api/**'
@@ -36,6 +41,7 @@ jobs:
     name: IAM Unit Tests
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     
     steps:
       - name: Check out code
@@ -86,6 +92,7 @@ jobs:
     strategy:
       matrix:
         test-type: ["basic", "advanced", "policy-enforcement", "group", "sts"]
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
         
     steps:
       - name: Check out code
@@ -204,6 +211,7 @@ jobs:
     name: S3 IAM Distributed Tests
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     
     steps:
       - name: Check out code
@@ -265,6 +273,7 @@ jobs:
     name: S3 IAM Performance Tests
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     
     steps:
       - name: Check out code
