@@ -16,7 +16,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/apache/iceberg-go/table"
 	"github.com/parquet-go/parquet-go"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -204,7 +203,7 @@ func (s *tableState) loadMetadata(ctx context.Context, client filer_pb.SeaweedFi
 	if err != nil {
 		return fmt.Errorf("load metadata file %s: %w", s.MetadataLocation, err)
 	}
-	meta, err := table.ParseMetadataBytes(content)
+	meta, err := s3tables.ParseTableMetadata(content)
 	if err != nil {
 		return fmt.Errorf("parse iceberg metadata at %s: %w", s.MetadataLocation, err)
 	}
