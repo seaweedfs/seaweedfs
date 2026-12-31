@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -1923,13 +1924,13 @@ func (m *IAMManager) IsPrincipalActionExplicitlyDenied(ctx context.Context, prin
 		}
 	} else {
 		// An OIDC token used as is has its role as the principal, and the
-		// caller knows none of the role's policies.
+		// caller knows none of the role's policies, only those of a group.
 		var err error
 		if role, err = m.roleOfPrincipal(ctx, principal); err != nil {
 			return false, err
 		}
-		if role != nil && len(policyNames) == 0 {
-			policyNames = role.AttachedPolicies
+		if role != nil {
+			policyNames = slices.Concat(policyNames, role.AttachedPolicies)
 		}
 	}
 

@@ -120,6 +120,7 @@ func TestPoliciesOfTheRoleOfAnOIDCToken(t *testing.T) {
 	ctx := context.Background()
 	m := setupIntegratedIAMSystem(t)
 	token := createTestJWT(t, "https://test-issuer.com", "test-user-123", "test-signing-key")
+	require.NoError(t, m.CreatePolicy(ctx, "", "group-read", statementPolicy("Allow", "s3:GetObject", "arn:aws:s3:::bucket/*")))
 	require.NoError(t, m.CreatePolicy(ctx, "", "no-secrets", statementPolicy("Deny", "s3:*", "arn:aws:s3:::bucket/secret/*")))
 	for name, role := range map[string]*RoleDefinition{
 		"attached": {AttachedPolicies: []string{"no-secrets"}},
@@ -128,9 +129,11 @@ func TestPoliciesOfTheRoleOfAnOIDCToken(t *testing.T) {
 	} {
 		require.NoError(t, m.CreateRole(ctx, "", name, role))
 		for resource, want := range map[string]bool{"arn:aws:s3:::bucket/secret/key": name != "none", "arn:aws:s3:::bucket/public/key": false} {
-			denied, err := m.IsPrincipalActionExplicitlyDenied(ctx, "arn:aws:iam::role/"+name, "s3:GetObject", resource, nil, token, nil)
-			require.NoError(t, err)
-			assert.Equal(t, want, denied, "%s on %s", name, resource)
+			for _, policyNames := range [][]string{nil, {"group-read"}} {
+				denied, err := m.IsPrincipalActionExplicitlyDenied(ctx, "arn:aws:iam::role/"+name, "s3:GetObject", resource, policyNames, token, nil)
+				require.NoError(t, err)
+				assert.Equal(t, want, denied, "%s on %s with %v", name, resource, policyNames)
+			}
 		}
 	}
 	denied, err := m.IsPrincipalActionExplicitlyDenied(ctx, "arn:aws:iam::role/not-there", "s3:GetObject", "arn:aws:s3:::bucket/key", nil, token, nil)
