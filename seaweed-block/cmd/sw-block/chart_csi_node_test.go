@@ -13,15 +13,15 @@ func TestChartKeepsTheCSINodePluginOnEveryNode(t *testing.T) {
 		t.Helper()
 		docs := renderChartTemplate(t, "csi-node.yaml", func(v map[string]any) { edit(v["csiNode"].(map[string]any)) })
 		pod := docs[0]["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
-		return fmt.Sprintf("tolerations %v, class %v", pod["tolerations"], pod["priorityClassName"])
+		return fmt.Sprintf("tolerations %v, class %#v", pod["tolerations"], pod["priorityClassName"])
 	}
-	if got, want := placement(func(map[string]any) {}), "tolerations [map[operator:Exists]], class system-node-critical"; got != want {
+	if got, want := placement(func(map[string]any) {}), `tolerations [map[operator:Exists]], class "system-node-critical"`; got != want {
 		t.Errorf("the chart's values: %s, want %s", got, want)
 	}
 	got := placement(func(csiNode map[string]any) {
-		csiNode["tolerations"], csiNode["priorityClassName"] = []any{map[string]any{"key": "gpu", "operator": "Exists"}}, "mine"
+		csiNode["tolerations"], csiNode["priorityClassName"] = []any{map[string]any{"key": "gpu", "operator": "Exists"}}, "100"
 	})
-	if want := "tolerations [map[key:gpu operator:Exists]], class mine"; got != want {
+	if want := `tolerations [map[key:gpu operator:Exists]], class "100"`; got != want {
 		t.Errorf("other values: %s, want %s", got, want)
 	}
 	got = placement(func(csiNode map[string]any) { csiNode["tolerations"], csiNode["priorityClassName"] = []any{}, "" })
