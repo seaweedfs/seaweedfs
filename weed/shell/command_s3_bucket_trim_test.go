@@ -14,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/s3_lifecycle_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 )
 
 var trimNow = time.Unix(1_800_000_000, 0)
@@ -308,6 +309,7 @@ func TestCheckTrimmable(t *testing.T) {
 		{"plain", &filer_pb.Entry{Name: "b"}, []string{"/buckets/b2"}, ""},
 		{"versioned", &filer_pb.Entry{Name: "b", Extended: versioned}, nil, "versioning Suspended"},
 		{"mounted", &filer_pb.Entry{Name: "b"}, []string{"/buckets/b"}, "remote mount"},
+		{"table bucket", &filer_pb.Entry{Name: "b", Extended: map[string][]byte{s3tables.ExtendedKeyTableBucket: []byte("true")}}, nil, "table bucket"},
 		{"mounted above", &filer_pb.Entry{Name: "b"}, []string{"/buckets"}, "remote mount"},
 		{"mounted below", &filer_pb.Entry{Name: "b"}, []string{"/buckets/b/x"}, "remote mount"},
 	} {

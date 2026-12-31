@@ -28,6 +28,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/dailyrun"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/scheduler"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -72,7 +73,8 @@ func (c *commandS3BucketTrim) Help() string {
 
 	Buckets with versioning are refused, since a deleted object stays there as a
 	noncurrent version, and so are buckets with a remote mount, since the delete
-	would reach the remote storage.
+	would reach the remote storage. Table buckets are refused too, since the
+	oldest files there can still be part of a table.
 `
 }
 
@@ -171,6 +173,9 @@ func (c *commandS3BucketTrim) Do(args []string, commandEnv *CommandEnv, writer i
 func checkTrimmable(bucket *filer_pb.Entry, bucketsPath string, remoteMounts []string) error {
 	if status := string(bucket.Extended[s3_constants.ExtVersioningKey]); status != "" {
 		return fmt.Errorf("bucket %s has versioning %s: a deleted object would stay as a noncurrent version", bucket.Name, status)
+	}
+	if s3tables.IsTableBucketEntry(bucket) {
+		return fmt.Errorf("bucket %s is a table bucket: its oldest files can still be part of a table", bucket.Name)
 	}
 	dir := bucketsPath + "/" + bucket.Name + "/"
 	for _, mount := range remoteMounts {
