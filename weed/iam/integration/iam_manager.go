@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"strings"
 	"sync"
 	"time"
@@ -1988,14 +1987,6 @@ func (m *IAMManager) validateTrustPolicyForWebIdentity(ctx context.Context, role
 	} else {
 		// Add standard context values from JWT claims that trust policies might check
 		// See: https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_iam-condition-keys.html#condition-keys-web-identity-federation
-
-		// A claim with an empty list, such as that of the groups of a user who is
-		// in none, says as much as no claim: a condition that asks for another
-		// value holds for it.
-		maps.DeleteFunc(tokenClaims, func(_ string, value interface{}) bool {
-			list, isList := value.([]interface{})
-			return isList && len(list) == 0
-		})
 
 		// The issuer is the federated provider for OIDC
 		if iss, ok := tokenClaims["iss"].(string); ok {
