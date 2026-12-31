@@ -9,7 +9,8 @@ request starts the ones whose paths it touches.
 
 **Full set, with the label `full-ci`.** The broad suites, such as S3 Go, S3 Tables, IAM,
 Rust vectors, Java, EC and vacuum. A maintainer adds the label when the pull request is
-ready to merge. While the label is on, every push and every other label you add runs the full set again,
+ready to merge. The label starts only the suites whose paths the pull request touches.
+While the label is on, every push and every other label you add runs the full set again,
 so add it last and leave it on until the merge.
 
 Without the label these suites show as skipped. **Skipped means not tested, not passed.**
