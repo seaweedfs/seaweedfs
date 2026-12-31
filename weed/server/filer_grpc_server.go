@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
@@ -2478,6 +2479,20 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 		return nil, notWriteOwnerError(key, fs.writeOwner(key))
 	}
 
+	for n := 1; ; n++ {
+		resp, err := fs.appendToLockedEntry(ctx, req, fullpath, lock, generation)
+		if !errors.Is(err, errAppendedEntryChanged) || n == entryUpdateAttempts {
+			return resp, err
+		}
+	}
+}
+
+// errAppendedEntryChanged is an append that stored nothing: another filer has
+// written the hard-linked file since the append read it.
+var errAppendedEntryChanged = status.Error(codes.Aborted, "the file changed while it was appended to")
+
+// appendToLockedEntry is appendToEntry once it has the locks of the entry.
+func (fs *FilerServer) appendToLockedEntry(ctx context.Context, req *filer_pb.AppendToEntryRequest, fullpath util.FullPath, lock *cluster.LiveLock, generation int64) (*filer_pb.AppendToEntryResponse, error) {
 	var offset int64 = 0
 	ctx, entry, unlockLink, err := fs.findEntryLockingLink(ctx, "AppendToEntry", fullpath)
 	defer unlockLink()
@@ -2545,6 +2560,10 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 			}
 		}
 	}
+	var linked *filer_pb.Entry
+	if fs.linkedOnConflictRefusingStore(ctx, entry) {
+		linked = proto.Clone(entry.ToProtoEntry()).(*filer_pb.Entry)
+	}
 	offset = int64(entry.Size())
 
 	for _, chunk := range req.Chunks {
@@ -2589,7 +2608,22 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 	}
 
 	writeCtx, eventSink := filer.WithMetadataEventSink(filer.WithHeldLinksOf(context.Background(), ctx))
-	err = fs.filer.CreateEntry(writeCtx, entry, nil, false, false, req.GetSignatures(), false, fs.filer.MaxFilenameLength)
+	if linked == nil {
+		err = fs.filer.CreateEntry(writeCtx, entry, nil, false, false, req.GetSignatures(), false, fs.filer.MaxFilenameLength)
+	} else {
+		create := &filer_pb.CreateEntryRequest{
+			Directory:  req.Directory,
+			Entry:      &filer_pb.Entry{Chunks: appended}, // kept if the write fails
+			Signatures: req.GetSignatures(),
+			Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
+				{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: linked},
+			}},
+		}
+		_, err = fs.createEntryInTransaction(writeCtx, create, entry, filer.FromPbEntry(req.Directory, linked), fs.filer.MaxFilenameLength)
+		if errors.Is(err, filer_pb.ErrPreconditionFailed) {
+			return &filer_pb.AppendToEntryResponse{}, errAppendedEntryChanged
+		}
+	}
 
 	event := eventSink.Last()
 	return &filer_pb.AppendToEntryResponse{LogTsNs: event.GetTsNs(), ResendChecked: resend, Entry: event.GetEventNotification().GetNewEntry()}, err
