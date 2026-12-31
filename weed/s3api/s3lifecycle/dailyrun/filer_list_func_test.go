@@ -360,8 +360,8 @@ func TestFilerListFunc_VersionedExpansionStalePointerFallsBackToNewestSibling(t 
 	tOld := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	tNew := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
 	versions := []*filer_pb.Entry{
-		fileWithExt("v_vold", tOld, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("vold")}),
-		fileWithExt("v_vnew", tNew, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("vnew")}),
+		fileWithExt("v_5000000000000000aaaaaaaaaaaaaaaa", tOld, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("5000000000000000aaaaaaaaaaaaaaaa")}),
+		fileWithExt("v_4fffffffffffffffbbbbbbbbbbbbbbbb", tNew, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("4fffffffffffffffbbbbbbbbbbbbbbbb")}),
 	}
 	client := &fakeFiler{tree: map[string][]*filer_pb.Entry{
 		"/buckets/bkt": {versionsDir("foo"+s3_constants.VersionsFolder, "v_GHOST")},
@@ -378,18 +378,18 @@ func TestFilerListFunc_VersionedExpansionStalePointerFallsBackToNewestSibling(t 
 	for _, e := range got {
 		byID[e.VersionID] = e
 	}
-	assert.True(t, byID["vnew"].IsLatest, "stale pointer must fall back to newest sibling")
-	assert.False(t, byID["vold"].IsLatest)
+	assert.True(t, byID["4fffffffffffffffbbbbbbbbbbbbbbbb"].IsLatest, "stale pointer must fall back to newest sibling")
+	assert.False(t, byID["5000000000000000aaaaaaaaaaaaaaaa"].IsLatest)
 }
 
 func TestFilerListFunc_VersionedExpansionNoPointerNewestSiblingWins(t *testing.T) {
 	// Parent has no ExtLatestVersionIdKey. With no explicit-null bare
-	// version, the newest-by-mtime sibling becomes latest.
+	// version, the newest sibling becomes latest.
 	tNew := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
 	tOld := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	versions := []*filer_pb.Entry{
-		fileWithExt("v_vold", tOld, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("vold")}),
-		fileWithExt("v_vnew", tNew, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("vnew")}),
+		fileWithExt("v_5000000000000000aaaaaaaaaaaaaaaa", tOld, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("5000000000000000aaaaaaaaaaaaaaaa")}),
+		fileWithExt("v_4fffffffffffffffbbbbbbbbbbbbbbbb", tNew, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("4fffffffffffffffbbbbbbbbbbbbbbbb")}),
 	}
 	client := &fakeFiler{tree: map[string][]*filer_pb.Entry{
 		"/buckets/bkt": {versionsDir("foo"+s3_constants.VersionsFolder, "")},
@@ -406,8 +406,8 @@ func TestFilerListFunc_VersionedExpansionNoPointerNewestSiblingWins(t *testing.T
 	for _, e := range got {
 		byID[e.VersionID] = e
 	}
-	assert.True(t, byID["vnew"].IsLatest, "newest sibling wins when pointer is absent")
-	assert.False(t, byID["vold"].IsLatest)
+	assert.True(t, byID["4fffffffffffffffbbbbbbbbbbbbbbbb"].IsLatest, "newest sibling wins when pointer is absent")
+	assert.False(t, byID["5000000000000000aaaaaaaaaaaaaaaa"].IsLatest)
 }
 
 func TestFilerListFunc_VersionedExpansionExplicitNullIsLatestWhenPointerMissing(t *testing.T) {
@@ -516,6 +516,34 @@ func TestFilerListFunc_PointerToAnotherKeyLeavesTheNewestVersionCurrent(t *testi
 			}))
 			assert.Equal(t, map[string]bool{"null": nullIsNewer, "v1": !nullIsNewer}, latest, "pointer %s", pointer)
 		}
+	}
+}
+
+// Without a pointer to go by the ids tell which version is the newest, as for a GET: a
+// COPY has the time it began at.
+func TestFilerListFunc_PointerToAnotherKeyComparesTheIds(t *testing.T) {
+	at := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	first, second := "5000000000000000aaaaaaaaaaaaaaaa", "4fffffffffffffffbbbbbbbbbbbbbbbb"
+	require.Negative(t, s3lifecycle.CompareVersionIds(second, first))
+	for nullTime, want := range map[time.Time]string{at.Add(-time.Hour): second, at.Add(30 * time.Second): "null", at.Add(time.Hour): "null"} {
+		client := &fakeFiler{tree: map[string][]*filer_pb.Entry{
+			"/buckets/bkt": {
+				fileWithExt("k", nullTime, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null")}),
+				versionsDir("k"+s3_constants.VersionsFolder, "foo"),
+			},
+			"/buckets/bkt/k" + s3_constants.VersionsFolder: {
+				fileWithExt("v_"+second, at, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte(second)}),
+				fileWithExt("v_"+first, at.Add(time.Minute), 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte(first)}),
+			},
+		}}
+		var latest []string
+		require.NoError(t, FilerListFunc(client, "/buckets", nil)(context.Background(), "bkt", "", func(e *bootstrap.Entry) error {
+			if e.IsLatest {
+				latest = append(latest, e.VersionID)
+			}
+			return nil
+		}))
+		assert.Equal(t, []string{want}, latest)
 	}
 }
 

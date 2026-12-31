@@ -325,13 +325,27 @@ func expandVersionsDir(ctx context.Context, client filer_pb.SeaweedFilerClient, 
 	// Resolve latest: the version the pointer names, or without a pointer an
 	// explicit null object. Otherwise, as when the pointer names no version of
 	// the key, the newest one. The only "null" a pointer names is a delete marker.
+	// As for a GET, the ids tell which is the newest, and for a null one its time.
 	latestID := string(versionsEntry.Extended[s3_constants.ExtLatestVersionIdKey])
-	latestPos := 0
+	latestPos, newest, newestNull := -1, -1, -1
 	for i, it := range items {
 		if latestID == "" && it.versionID == "null" && it.isExplicitNull ||
 			latestID != "" && it.versionID == latestID && it.bareKey == "" {
 			latestPos = i
 			break
+		}
+		if it.versionID == "null" {
+			if newestNull < 0 {
+				newestNull = i
+			}
+		} else if newest < 0 || s3lifecycle.CompareVersionIds(it.versionID, items[newest].versionID) < 0 {
+			newest = i
+		}
+	}
+	if latestPos < 0 {
+		latestPos = newest
+		if newest < 0 || newestNull >= 0 && items[newestNull].entry.Attributes.Mtime > items[newest].entry.Attributes.Mtime {
+			latestPos = newestNull
 		}
 	}
 
