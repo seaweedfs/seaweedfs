@@ -7,6 +7,12 @@ templ PluginSchedulerStatus() {
         const root = document.getElementById('plugin-scheduler-blockers');
         if (!root) return;
         root.replaceChildren();
+        if (data.scheduled_by) {
+            const box = document.createElement('div');
+            box.className = 'alert alert-info';
+            box.textContent = 'This admin server is on standby: ' + data.scheduled_by + ' schedules the jobs and has the workers.';
+            root.appendChild(box);
+        }
         (data.maintenance_overlaps || []).forEach(function(overlap) {
             const runners = overlap.runners || [];
             const box = document.createElement('div');

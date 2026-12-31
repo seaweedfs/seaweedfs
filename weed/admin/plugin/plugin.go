@@ -15,6 +15,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/plugin_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -44,6 +46,9 @@ type Options struct {
 	// or replace the default config before it is persisted. If nil, descriptor
 	// defaults are used as-is.
 	ConfigDefaultsProvider func(config *plugin_pb.PersistedJobTypeConfig) *plugin_pb.PersistedJobTypeConfig
+	// Scheduling tells whether this admin server schedules the jobs, and if not
+	// which other one does, if that is known. If nil, it does.
+	Scheduling func() (active bool, other string)
 }
 
 // JobTypeInfo contains metadata about a plugin job type.
@@ -68,6 +73,7 @@ type Plugin struct {
 	clusterContextProvider func(context.Context) (*plugin_pb.ClusterContext, error)
 	configDefaultsProvider func(config *plugin_pb.PersistedJobTypeConfig) *plugin_pb.PersistedJobTypeConfig
 	lockManager            LockManager
+	scheduling             func() (active bool, other string)
 
 	schedulerMu       sync.Mutex
 	nextDetectionAt   map[string]time.Time
@@ -224,6 +230,7 @@ func New(options Options) (*Plugin, error) {
 		clusterContextProvider:    options.ClusterContextProvider,
 		configDefaultsProvider:    options.ConfigDefaultsProvider,
 		lockManager:               options.LockManager,
+		scheduling:                options.Scheduling,
 		lanes:                     lanes,
 		sessions:                  make(map[string]*streamSession),
 		pendingSchema:             make(map[string]chan *plugin_pb.ConfigSchemaResponse),
@@ -335,6 +342,10 @@ func (r *Plugin) WorkerStream(stream plugin_pb.PluginControlService_WorkerStream
 		return fmt.Errorf("worker_id is required")
 	}
 
+	if active, other := r.Scheduling(); !active && other != "" {
+		return status.Errorf(codes.Unavailable, "this admin server is on standby: %s schedules the jobs", other)
+	}
+
 	workerID := hello.WorkerId
 	session := &streamSession{
 		workerID: workerID,
@@ -387,6 +398,25 @@ func (r *Plugin) WorkerStream(stream plugin_pb.PluginControlService_WorkerStream
 			}
 			return fmt.Errorf("receive plugin message from %s: %w", workerID, recvErr)
 		}
+	}
+}
+
+// Scheduling tells whether this admin server schedules the jobs, and if not
+// which other one does, if that is known.
+func (r *Plugin) Scheduling() (active bool, other string) {
+	if r.scheduling == nil {
+		return true, ""
+	}
+	return r.scheduling()
+}
+
+// DisconnectWorkers ends the stream of every worker, for them to look for the
+// admin server that schedules the jobs.
+func (r *Plugin) DisconnectWorkers() {
+	r.sessionsMu.Lock()
+	defer r.sessionsMu.Unlock()
+	for _, session := range r.sessions {
+		session.close()
 	}
 }
 

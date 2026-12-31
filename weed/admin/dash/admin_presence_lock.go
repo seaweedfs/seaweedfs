@@ -10,18 +10,26 @@ import (
 
 const adminPresenceClientName = "admin-server"
 
+// adminPresenceLock tells the master that an admin server is connected. It asks
+// for the lock until it has it, and again when it is lost.
 type adminPresenceLock struct {
-	locker *exclusive_locks.ExclusiveLocker
-	stopCh chan struct{}
+	locker     *exclusive_locks.ExclusiveLocker
+	clientName string
+	stopCh     chan struct{}
 }
 
 func newAdminPresenceLock(masterClient *wdclient.MasterClient) *adminPresenceLock {
 	if masterClient == nil {
 		return nil
 	}
+	return newAdminLock(masterClient, cluster.AdminServerPresenceLockName, adminPresenceClientName)
+}
+
+func newAdminLock(masterClient *wdclient.MasterClient, lockName, clientName string) *adminPresenceLock {
 	return &adminPresenceLock{
-		locker: exclusive_locks.NewExclusiveLocker(masterClient, cluster.AdminServerPresenceLockName),
-		stopCh: make(chan struct{}),
+		locker:     exclusive_locks.NewExclusiveLocker(masterClient, lockName),
+		clientName: clientName,
+		stopCh:     make(chan struct{}),
 	}
 }
 
@@ -35,7 +43,7 @@ func (l *adminPresenceLock) Start() {
 		defer ticker.Stop()
 		for {
 			if !l.locker.IsLocked() {
-				l.locker.RequestLock(adminPresenceClientName)
+				l.locker.RequestLock(l.clientName)
 			}
 			select {
 			case <-l.stopCh:

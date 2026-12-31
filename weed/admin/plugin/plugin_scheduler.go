@@ -30,6 +30,7 @@ const (
 	defaultScheduledMaxResults           int32 = 1000
 	defaultScheduledExecutionConcurrency       = 1
 	defaultScheduledPerWorkerConcurrency       = 1
+	standbyPollInterval                        = time.Second
 	// Hold a job on replica-host workers until their reservation load
 	// reaches this; 0 disables the pin and spills immediately.
 	defaultLocalQueuePin = 5
@@ -80,6 +81,16 @@ func (r *Plugin) laneSchedulerLoop(ls *schedulerLaneState) {
 		case <-r.shutdownCh:
 			return
 		default:
+		}
+
+		if active, _ := r.Scheduling(); !active {
+			r.setLaneLoopState(ls, "", "standby")
+			select {
+			case <-r.shutdownCh:
+				return
+			case <-time.After(standbyPollInterval):
+			}
+			continue
 		}
 
 		hadJobs := r.runLaneSchedulerIteration(ls)

@@ -65,14 +65,14 @@ func startCluster(t *testing.T, masterEnv []string, groups ...string) *cluster {
 	require.NoError(t, err)
 	c := &cluster{t: t, weed: weed, dir: t.TempDir(), env: masterEnv, ports: map[string]int{}}
 
-	names := []string{"master", "volume", "admin"}
+	names := []string{"master", "volume", "admin", "admin1"}
 	for i := range groups {
 		names = append(names, fmt.Sprint("filer", i), fmt.Sprint("s3", i))
 	}
 	for i, port := range testutil.MustFreeMiniPorts(t, names) {
 		c.ports[names[i]] = port
 	}
-	for _, dir := range []string{"config", "master", "volume", "admin", "worker"} {
+	for _, dir := range []string{"config", "master", "volume"} {
 		require.NoError(t, os.MkdirAll(filepath.Join(c.dir, dir), 0o755))
 	}
 	require.NoError(t, os.WriteFile(filepath.Join(c.dir, "config", "security.toml"), nil, 0o644))
@@ -226,17 +226,38 @@ func (c *cluster) runShell(script string, args ...string) (string, error) {
 
 // startAdmin starts one admin server and one worker for the whole cluster.
 func (c *cluster) startAdmin() {
-	c.start("admin", "config", nil, "admin", c.port("admin"), "-port.legacy=0", "-master="+c.master, "-dataDir="+filepath.Join(c.dir, "admin"))
-	c.start("worker", "config", nil, "worker", "-admin="+c.address("admin"), "-jobType=all", "-workingDir="+filepath.Join(c.dir, "worker"))
+	c.startAdminServer("admin")
+	c.startWorker("worker", "admin")
 	require.Eventually(c.t, func() bool {
-		resp, err := http.Get("http://" + c.address("admin") + "/api/plugin/workers")
-		if err != nil {
-			return false
-		}
-		defer resp.Body.Close()
-		body, _ := io.ReadAll(resp.Body)
-		return strings.Contains(string(body), "s3_lifecycle") && strings.Contains(string(body), "admin_script")
+		workers := c.workersOf("admin")
+		return strings.Contains(workers, "s3_lifecycle") && strings.Contains(workers, "admin_script")
 	}, time.Minute, 100*time.Millisecond, "admin: %s\nworker: %s", c.logTail("admin"), c.logTail("worker"))
+}
+
+func (c *cluster) startAdminServer(name string) *process {
+	require.NoError(c.t, os.MkdirAll(filepath.Join(c.dir, name), 0o755))
+	return c.start(name, "config", nil, "admin", c.port(name), "-port.legacy=0", "-master="+c.master, "-dataDir="+filepath.Join(c.dir, name))
+}
+
+func (c *cluster) startWorker(name, admin string) {
+	require.NoError(c.t, os.MkdirAll(filepath.Join(c.dir, name), 0o755))
+	c.start(name, "config", nil, "worker", "-admin="+c.address(admin), "-jobType=all", "-workingDir="+filepath.Join(c.dir, name))
+}
+
+// workersOf returns what an admin server says about its workers, empty if it
+// does not answer.
+func (c *cluster) workersOf(admin string) string {
+	return c.ask(admin, "/api/plugin/workers")
+}
+
+func (c *cluster) ask(admin, path string) string {
+	resp, err := http.Get("http://" + c.address(admin) + path)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	return string(body)
 }
 
 // admin sends a request to the admin server, to the pages of a filer group if

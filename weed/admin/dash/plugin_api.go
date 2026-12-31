@@ -123,8 +123,11 @@ func (s *AdminServer) GetPluginStatusAPI(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	scheduling, other := plugin.Scheduling()
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"enabled":          true,
+		"scheduling":       scheduling,
+		"scheduled_by":     other, // the admin server that does instead
 		"configured":       plugin.IsConfigured(),
 		"base_dir":         plugin.BaseDir(),
 		"worker_count":     len(plugin.ListWorkers()),
@@ -402,11 +405,14 @@ func (s *AdminServer) GetPluginSchedulerStatusAPI(w http.ResponseWriter, r *http
 		}
 	}
 
+	_, scheduledBy := pluginSvc.Scheduling()
+
 	if laneFilter != "" {
 		lane := plugin.SchedulerLane(laneFilter)
 		response := map[string]interface{}{
 			"enabled":              true,
 			"scheduler":            pluginSvc.GetLaneSchedulerStatus(lane),
+			"scheduled_by":         scheduledBy,
 			"maintenance_overlaps": s.MaintenanceOverlaps(),
 		}
 		if s.pluginLock != nil {
@@ -419,6 +425,7 @@ func (s *AdminServer) GetPluginSchedulerStatusAPI(w http.ResponseWriter, r *http
 	response := map[string]interface{}{
 		"enabled":              true,
 		"scheduler":            pluginSvc.GetSchedulerStatus(),
+		"scheduled_by":         scheduledBy,
 		"maintenance_overlaps": s.MaintenanceOverlaps(),
 	}
 	if s.pluginLock != nil {
