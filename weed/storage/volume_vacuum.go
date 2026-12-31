@@ -78,7 +78,7 @@ func isVacuumTtlExpired(n *needle.Needle, volumeTtl *needle.TTL, now time.Time) 
 }
 
 // exceedsExpectedCompactedSize reports whether the compacted .dat is short of
-// the live bytes the pre-compaction index snapshot expected.
+// the live bytes that were copied to it.
 func exceedsExpectedCompactedSize(expectedLiveBytes uint64, dstDatSize int64) bool {
 	return expectedLiveBytes > uint64(dstDatSize)
 }
@@ -131,16 +131,16 @@ func liveDatSize(nm *needle_map.MemDb, version needle.Version) (total int64) {
 }
 
 // checkCompactedAgainstSnapshot fails when the copy did not account for
-// every live entry of the snapshot, or the compacted .dat is short of them.
+// every live entry of the snapshot, or the compacted .dat is short of the
+// needles that were copied, by their sizes in the new index.
 func checkCompactedAgainstSnapshot(vid needle.VolumeId, snapshot, copied, expired, unreadable liveTally, dstDatSize int64) error {
 	if copied.count+expired.count+unreadable.count != snapshot.count || expired.bytes+unreadable.bytes > snapshot.bytes {
 		return fmt.Errorf("volume %s compaction accounted for %d of %d live index entries (%d copied, %d expired, %d unreadable)",
 			vid, copied.count+expired.count+unreadable.count, snapshot.count, copied.count, expired.count, unreadable.count)
 	}
-	expectedLiveBytes := snapshot.bytes - expired.bytes - unreadable.bytes
-	if exceedsExpectedCompactedSize(expectedLiveBytes, dstDatSize) {
-		return fmt.Errorf("volume %s unexpected new data size: %d does not match expected live content size %d from the pre-compaction snapshot",
-			vid, dstDatSize, expectedLiveBytes)
+	if exceedsExpectedCompactedSize(copied.bytes, dstDatSize) {
+		return fmt.Errorf("volume %s unexpected new data size: %d does not match the live content size %d that was copied",
+			vid, dstDatSize, copied.bytes)
 	}
 	return nil
 }
@@ -1192,7 +1192,6 @@ func (v *Volume) copyDataBasedOnIndexFile(opts *CompactOptions) (err error) {
 				v.Id, value.Key, offset.ToActualOffset(), size)
 			return nil
 		}
-		copied.add(size)
 
 		if n.Id != value.Key {
 			// The checksum does not cover the header.
@@ -1205,6 +1204,7 @@ func (v *Volume) copyDataBasedOnIndexFile(opts *CompactOptions) (err error) {
 		}
 		// Append sets n.Size again: damaged flags, which the checksum does not
 		// cover, can make the record shorter than it was.
+		copied.add(n.Size)
 		return kept(value.Key, n.Size, n.DiskSize(opts.version))
 	})
 	if err != nil {

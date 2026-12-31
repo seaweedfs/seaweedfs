@@ -152,8 +152,8 @@ fn keeps_damaged_record(e: &VolumeError, version: Version) -> bool {
         )
 }
 
-/// Reports whether the compacted .dat is short of the live bytes the
-/// pre-compaction index snapshot expected.
+/// Reports whether the compacted .dat is short of the live bytes that were
+/// copied to it.
 fn exceeds_expected_compacted_size(expected_live_bytes: u64, dst_dat_size: u64) -> bool {
     expected_live_bytes > dst_dat_size
 }
@@ -176,7 +176,8 @@ fn is_live_index_entry(offset: Offset, size: Size) -> bool {
 }
 
 /// Fails when the copy did not account for every live entry of the snapshot,
-/// or the compacted .dat is short of them.
+/// or the compacted .dat is short of the needles that were copied, by their
+/// sizes in the new index.
 fn check_compacted_against_snapshot(
     id: VolumeId,
     snapshot: LiveTally,
@@ -193,11 +194,10 @@ fn check_compacted_against_snapshot(
             id.0, accounted, snapshot.count, copied.count, expired.count, unreadable.count
         ));
     }
-    let expected_live_bytes = snapshot.bytes - dropped_bytes;
-    if exceeds_expected_compacted_size(expected_live_bytes, dst_dat_size) {
+    if exceeds_expected_compacted_size(copied.bytes, dst_dat_size) {
         return Err(format!(
-            "volume {} unexpected new data size: {} does not match expected live content size {} from the pre-compaction snapshot",
-            id.0, dst_dat_size, expected_live_bytes
+            "volume {} unexpected new data size: {} does not match the live content size {} that was copied",
+            id.0, dst_dat_size, copied.bytes
         ));
     }
     Ok(())
@@ -1655,7 +1655,6 @@ impl CompactionJob {
                 );
                 continue;
             }
-            copied.add(size);
 
             if n.id != id {
                 // The checksum does not cover the header.
@@ -1674,7 +1673,9 @@ impl CompactionJob {
             dst.write_all(&bytes)?;
             dst_cache.wrote(bytes.len() as u64);
 
-            // Update new index
+            // write_bytes sets n.size again: damaged flags, which the checksum
+            // does not cover, can make the record shorter than it was.
+            copied.add(n.size);
             new_nm.put(id, Offset::from_actual_offset(new_offset), n.size)?;
             new_offset += bytes.len() as i64;
         }
@@ -15743,6 +15744,42 @@ mod tests {
                 assert_eq!(n.data, status_test_needle(id).data, "{flags:#x} {id}");
             }
         }
+    }
+
+    /// Without its name the record of the only needle is shorter than the size that the
+    /// old index has for it. That is no short copy. Mirrors Go's
+    /// TestCompactOnlyNeedleWithDamagedFlags.
+    #[test]
+    fn test_compact_only_needle_with_damaged_flags() {
+        let tmp = TempDir::new().unwrap();
+        let v = make_test_volume(tmp.path().to_str().unwrap());
+        let mut n = status_test_needle(1);
+        n.data = b"x".to_vec();
+        n.data_size = 1;
+        n.name = vec![b'n'; 255];
+        n.set_has_name();
+        v.write_needle(&mut n, true, false).unwrap();
+        let nv = {
+            let io = v.io.read().unwrap();
+            io.nm.as_ref().unwrap().get(NeedleId(1)).unwrap().unwrap()
+        };
+        let mut dat = OpenOptions::new()
+            .write(true)
+            .open(v.file_name(".dat"))
+            .unwrap();
+        let offset = nv.offset.to_actual_offset() as u64;
+        dat.seek(SeekFrom::Start(offset + NEEDLE_HEADER_SIZE as u64 + 4 + 1))
+            .unwrap();
+        dat.write_all(&[0]).unwrap();
+        v.sync_to_disk().unwrap();
+
+        vacuum(&v);
+        let mut read = Needle {
+            id: NeedleId(1),
+            ..Needle::default()
+        };
+        v.read_needle(&mut read).unwrap();
+        assert_eq!(read.data, b"x");
     }
 
     /// The checksum does not cover the data size either: a needle whose data size is

@@ -1028,6 +1028,39 @@ func TestCompactNeedleWithDamagedFlags(t *testing.T) {
 	}
 }
 
+// Without its name the record of the only needle is shorter than the size that the
+// old index has for it. That is no short copy.
+func TestCompactOnlyNeedleWithDamagedFlags(t *testing.T) {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	if err != nil {
+		t.Fatalf("volume creation: %v", err)
+	}
+	defer func() { v.Close() }()
+	n := &needle.Needle{Id: 1, Data: []byte("x"), Name: bytes.Repeat([]byte("n"), 255)}
+	n.Checksum = needle.NewCRC(n.Data)
+	n.SetHasName()
+	if _, _, _, err := v.writeNeedle2(n, true, false, false); err != nil {
+		t.Fatalf("write needle: %v", err)
+	}
+	nv, _ := v.nm.Get(1)
+	if _, err := v.DataBackend.WriteAt([]byte{0}, nv.Offset.ToActualOffset()+types.NeedleHeaderSize+4+1); err != nil {
+		t.Fatalf("damage the flags: %v", err)
+	}
+	syncVolumeFiles(t, v)
+
+	if err := v.CompactByIndex(nil); err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+	if err := v.CommitCompact(); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	read := &needle.Needle{Id: 1}
+	if _, err := v.readNeedle(read, nil, nil); err != nil || string(read.Data) != "x" {
+		t.Errorf("read needle: %q, %v", read.Data, err)
+	}
+}
+
 // The checksum does not cover the data size either: a needle whose data size is damaged
 // to 0 does not become an empty one, it stays damaged.
 func TestCompactNeedleWithDamagedDataSize(t *testing.T) {
