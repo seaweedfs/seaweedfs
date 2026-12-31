@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -56,14 +58,57 @@ func CheckLinkHeld(ctx context.Context, hardLinkId HardLinkId) error {
 	return nil
 }
 
+// CheckFirstLinksHeld is CheckLinkHeld for the locks of files by path
+// (FirstLinkLock): a file may have got its first hard link, or have been
+// renamed, since it was read.
+func CheckFirstLinksHeld(ctx context.Context) error {
+	links, _ := ctx.Value(heldLinksKey{}).([]heldLink)
+	for _, link := range links {
+		if !IsHardLinkId([]byte(link.id)) && !link.held() {
+			return fmt.Errorf("the lock of %q was lost", link.id)
+		}
+	}
+	return nil
+}
+
+// FirstLinkLocks is how many locks the files of a folder share: enough that
+// first links in one folder seldom meet, and few enough for a rename of the
+// folder to take them all.
+const FirstLinkLocks = 64
+
+// FirstLinkLock is what HoldLink takes for the file at p that has no hard link:
+// its first one, and a rename that moves or replaces the file, keep each other
+// out. A rename would store the file without the link, next to a name that has it.
+// It is taken before the lock of a hard-linked file, and several are taken in
+// the order of their ids, which has a folder before those in it.
+func FirstLinkLock(p util.FullPath) HardLinkId {
+	dir, name := p.DirAndName()
+	return firstLinkLock(util.FullPath(dir), crc32.ChecksumIEEE([]byte(name))%FirstLinkLocks)
+}
+
+// The slash at the end keeps any path from looking like a link id (IsHardLinkId).
+func firstLinkLock(dir util.FullPath, n uint32) HardLinkId {
+	return HardLinkId(fmt.Sprintf("files %s\x00%02x/", dir, n))
+}
+
+// AllFirstLinkLocks returns the locks of all files that dir may have.
+func AllFirstLinkLocks(dir util.FullPath) (ids []HardLinkId) {
+	for n := range uint32(FirstLinkLocks) {
+		ids = append(ids, firstLinkLock(dir, n))
+	}
+	return ids
+}
+
 // secondLinkWait bounds the wait for a file while another is held: whoever
 // holds the one may wait for the other.
 const secondLinkWait = 10 * time.Second
 
 // BoundSecondLinkWait is ctx for the wait for a file's lock, which ends in time
-// if ctx holds another file.
+// if ctx holds another file by its link id. The locks of files by path come
+// before those, and in one order.
 func BoundSecondLinkWait(ctx context.Context) (context.Context, context.CancelFunc) {
-	if others, _ := ctx.Value(heldLinksKey{}).([]heldLink); len(others) > 0 {
+	others, _ := ctx.Value(heldLinksKey{}).([]heldLink)
+	if slices.ContainsFunc(others, func(link heldLink) bool { return IsHardLinkId([]byte(link.id)) }) {
 		return context.WithTimeout(ctx, secondLinkWait)
 	}
 	return ctx, func() {}
@@ -75,6 +120,66 @@ func BoundSecondLinkWait(ctx context.Context) (context.Context, context.CancelFu
 // connection the holder may be waiting for: take it before.
 func (f *Filer) HoldLink(ctx context.Context, hardLinkId HardLinkId) (held context.Context, release func(), err error) {
 	return f.Store.(*FilerStoreWrapper).holdLink(ctx, hardLinkId)
+}
+
+// SharesLinkLock reports whether HoldLink takes a lock that filers share.
+func (f *Filer) SharesLinkLock(ctx context.Context) bool {
+	return f.Store.(*FilerStoreWrapper).sharesLinkLock(ctx)
+}
+
+// LocksBeforeTransaction reports whether a transaction of the store keeps
+// HoldLink from taking that lock, so that it is taken before.
+func (f *Filer) LocksBeforeTransaction() bool {
+	return f.Store.(*FilerStoreWrapper).transactionCovers()
+}
+
+// firstLinksWait bounds the wait for locks that are taken at the same time.
+const firstLinksWait = time.Second
+
+// HoldFirstLinks is HoldLink for several FirstLinkLocks. It takes them at the
+// same time. If that takes long it lets go of them and takes them in order:
+// another may hold one and wait for the next.
+func (f *Filer) HoldFirstLinks(ctx context.Context, ids []HardLinkId) (held context.Context, release func(), err error) {
+	ids = slices.Clone(ids)
+	slices.SortFunc(ids, func(a, b HardLinkId) int { return bytes.Compare(a, b) })
+	ids = slices.CompactFunc(ids, func(a, b HardLinkId) bool { return bytes.Equal(a, b) })
+	waitCtx, cancel := context.WithTimeout(ctx, firstLinksWait)
+	defer cancel()
+	contexts, releases, errs := make([]context.Context, len(ids)), make([]func(), len(ids)), make([]error, len(ids))
+	release = func() {
+		var wg sync.WaitGroup
+		for _, releaseOne := range releases {
+			wg.Go(releaseOne)
+		}
+		wg.Wait()
+	}
+	var wg sync.WaitGroup
+	for i, id := range ids {
+		wg.Go(func() { contexts[i], releases[i], errs[i] = f.HoldLink(waitCtx, id) })
+	}
+	wg.Wait()
+	if err = errors.Join(errs...); err == nil {
+		links, _ := ctx.Value(heldLinksKey{}).([]heldLink)
+		links = slices.Clone(links)
+		for i, id := range ids {
+			links = append(links, *heldLinkOf(contexts[i], id))
+		}
+		return context.WithValue(ctx, heldLinksKey{}, links), release, nil
+	}
+	release()
+	outOfOrder := slices.ContainsFunc(ids, func(id HardLinkId) bool { return HoldsLink(ctx, id) })
+	if waitCtx.Err() == nil || outOfOrder {
+		return ctx, func() {}, err
+	}
+	held = ctx
+	for i, id := range ids {
+		releases[i] = func() {}
+		if held, releases[i], err = f.HoldLink(held, id); err != nil {
+			release()
+			return ctx, func() {}, err
+		}
+	}
+	return held, release, nil
 }
 
 // HoldLinkOfName is HoldLink for the file that current, looked up at p, is a
