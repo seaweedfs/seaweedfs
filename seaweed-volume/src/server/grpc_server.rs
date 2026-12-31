@@ -590,6 +590,7 @@ impl VolumeGrpcService {
         let mut total_files: u64 = 0;
         let mut broken_volume_ids: Vec<u32> = Vec::new();
         let mut details: Vec<String> = Vec::new();
+        let mut broken_needles: Vec<volume_server_pb::BrokenNeedle> = Vec::new();
         let mut broken_vols: Vec<(Arc<Volume>, u64)> = Vec::new();
 
         // Scrub phase. The scan of a large volume takes minutes, so it runs on the
@@ -613,18 +614,26 @@ impl VolumeGrpcService {
             let scanned = vol.clone();
             let scan = tokio::task::spawn_blocking(move || {
                 // INDEX mode (1) calls scrub_index; FULL (2) and LOCAL (3) call scrub
+                let mut damaged = Vec::new();
                 let result = if mode == 1 {
                     scanned.scrub_index()
                 } else {
-                    scanned.scrub()
+                    scanned.scrub_needles().map(|(files, broken, needles)| {
+                        damaged = needles;
+                        (files, broken)
+                    })
                 };
+                damaged.retain(|needle| scanned.reads_record_of(needle));
                 // counted here, since it waits for a vacuum that reads its new index
                 let file_count = result.as_ref().map_or_else(|_| scanned.file_count(), |_| 0);
-                (result, file_count)
+                (result, damaged, file_count)
             });
-            let (scrub_result, file_count) = match scan.await {
+            let (scrub_result, damaged, file_count) = match scan.await {
                 Ok(done) => done,
-                Err(e) if e.is_panic() => (Err(VolumeError::Io(std::io::Error::other(e))), 0),
+                Err(e) if e.is_panic() => {
+                    let e = VolumeError::Io(std::io::Error::other(e));
+                    (Err(e), Vec::new(), 0)
+                }
                 Err(_) => continue, // the runtime shuts down
             };
             if !matches!(&scrub_result, Ok((_, broken)) if broken.is_empty())
@@ -638,6 +647,11 @@ impl VolumeGrpcService {
                 continue;
             }
             total_volumes += 1;
+            broken_needles.extend(damaged.iter().map(|needle| volume_server_pb::BrokenNeedle {
+                volume_id: vid.0,
+                needle_id: needle.id.0,
+                size: needle.size.0,
+            }));
 
             match scrub_result {
                 Ok((files, broken)) => {
@@ -716,6 +730,7 @@ impl VolumeGrpcService {
             total_files,
             broken_volume_ids,
             details,
+            broken_needles,
         }))
     }
 

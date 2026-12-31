@@ -1,9 +1,9 @@
 package storage
 
 import (
+	"bytes"
 	"fmt"
 	"os"
-	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -135,7 +135,7 @@ func TestScrubVolumeData(t *testing.T) {
 			if got != tc.want {
 				t.Errorf("expected %d files processed, got %d", tc.want, got)
 			}
-			if !reflect.DeepEqual(gotErrs, tc.wantErrs) {
+			if fmt.Sprint(gotErrs) != fmt.Sprint(tc.wantErrs) {
 				t.Errorf("expected errors %v, got %v", tc.wantErrs, gotErrs)
 			}
 		})
@@ -768,5 +768,72 @@ func TestScrubDoesNotReadPastTheDataItOpened(t *testing.T) {
 	_, errs := scrub.run()
 	if len(errs) != 2 || errs[0].Error() != "failed to read needle 2 on volume 1: EOF" {
 		t.Errorf("errors %v", errs)
+	}
+}
+
+// A damaged needle that was deleted or written again since is not one whose reads fail.
+// The others are read again once the record of an intact replica is written.
+func TestScrubTellsWhichDamagedNeedlesAreRead(t *testing.T) {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	if err != nil {
+		t.Fatalf("volume creation: %v", err)
+	}
+	defer v.Close()
+	needles, blobs := map[uint64]*needle.Needle{}, map[uint64][]byte{}
+	for id := uint64(1); id <= 5; id++ {
+		needles[id] = newRandomNeedle(id)
+		if _, _, _, err := v.writeNeedle2(needles[id], true, false, false); err != nil {
+			t.Fatalf("write needle %d: %v", id, err)
+		}
+	}
+	damage := func(id uint64, at int64) {
+		nv, _ := v.nm.Get(types.NeedleId(id))
+		if blobs[id], err = v.ReadNeedleBlob(nv.Offset.ToActualOffset(), nv.Size); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := v.DataBackend.WriteAt([]byte{^blobs[id][at]}, nv.Offset.ToActualOffset()+at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const dataAt, idAt = types.NeedleHeaderSize + 4, types.CookieSize
+	damage(1, dataAt)
+	damage(2, idAt)
+	damage(3, dataAt)
+	damage(4, dataAt)
+	if _, _, _, err := v.writeNeedle2(&needle.Needle{Id: 3, Data: []byte("written again"), Checksum: needle.NewCRC([]byte("written again"))}, true, false, false); err != nil {
+		t.Fatalf("write needle 3 again: %v", err)
+	}
+	if _, err := v.deleteNeedle2(&needle.Needle{Id: 4}, false); err != nil {
+		t.Fatalf("delete needle 4: %v", err)
+	}
+	syncVolumeFiles(t, v)
+
+	scrub := func() (damaged, read []uint64) {
+		for _, err := range scrubVolumeErrors(t, v) {
+			if d, ok := err.(*DamagedNeedle); !ok {
+				t.Errorf("scrub: %v", err)
+			} else if damaged = append(damaged, uint64(d.Id)); v.ReadsRecordOf(d) {
+				read = append(read, uint64(d.Id))
+			}
+		}
+		return damaged, read
+	}
+	if damaged, read := scrub(); fmt.Sprint(damaged, read) != "[1 2 3 4] [1 2]" {
+		t.Fatalf("damaged needles %v, those that are read %v; want 1 to 4, and 1 and 2", damaged, read)
+	}
+
+	for _, id := range []uint64{1, 2} {
+		if err := v.WriteNeedleBlob(types.NeedleId(id), blobs[id], needles[id].Size); err != nil {
+			t.Fatalf("write needle %d again: %v", id, err)
+		}
+		n := &needle.Needle{Id: types.NeedleId(id)}
+		if _, err := v.readNeedle(n, nil, nil); err != nil || !bytes.Equal(n.Data, needles[id].Data) {
+			t.Errorf("read needle %d after its repair: %d bytes, %v", id, len(n.Data), err)
+		}
+	}
+	syncVolumeFiles(t, v)
+	if damaged, read := scrub(); fmt.Sprint(damaged, read) != "[1 2 3 4] []" {
+		t.Fatalf("after the repair: damaged records of needles %v, those that are read %v; want the old records only", damaged, read)
 	}
 }

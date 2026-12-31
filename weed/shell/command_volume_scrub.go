@@ -2,6 +2,7 @@ package shell
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -13,6 +14,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
+	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"google.golang.org/grpc"
 )
 
@@ -26,6 +30,7 @@ type commandVolumeScrub struct {
 	volumeIDs         map[pb.ServerAddress][]uint32
 	mode              volume_server_pb.VolumeScrubMode
 	grpcDialOption    grpc.DialOption
+	brokenNeedles     map[pb.ServerAddress][]*volume_server_pb.BrokenNeedle
 }
 
 func (c *commandVolumeScrub) Name() string {
@@ -40,6 +45,11 @@ func (c *commandVolumeScrub) Help() string {
 	Scrubbing can be limited to specific volume IDs for specific volume servers.
 	By default, all volume IDs across all servers are processed.
 
+	With -repair, a needle that is damaged on one server is written there again from
+	another replica of the volume, if that has it intact. The volume has to be writable.
+	The old record stays in the volume, and a scrub reports it, until the volume is
+	vacuumed. Repair a volume before that: a vacuum drops the needles that are damaged.
+
 `
 }
 
@@ -53,11 +63,15 @@ func (c *commandVolumeScrub) Do(args []string, commandEnv *CommandEnv, writer io
 	volumeIDsStr := volScrubCommand.String("volumeId", "", "comma-separated volume IDs to process (optional)")
 	mode := volScrubCommand.String("mode", "full", "scrubbing mode (index/local/full/reads)")
 	markBrokenReadonly := volScrubCommand.Bool("markBrokenReadonly", false, "whether to flag volumes with scrub failures as read-only")
+	repair := volScrubCommand.Bool("repair", false, "write damaged needles again from another replica that has them intact")
 	maxParallelization := volScrubCommand.Int("maxParallelization", DefaultMaxParallelization, "run up to X tasks in parallel, whenever possible")
 	showDetails := volScrubCommand.Bool("details", false, "display scrub result details, if available")
 
 	if err = volScrubCommand.Parse(args); err != nil {
 		return err
+	}
+	if *repair && *markBrokenReadonly {
+		return fmt.Errorf("-repair writes to the broken volumes, so it does not go with -markBrokenReadonly")
 	}
 	if err = commandEnv.confirmIsLocked(args); err != nil {
 		return
@@ -106,7 +120,11 @@ func (c *commandVolumeScrub) Do(args []string, commandEnv *CommandEnv, writer io
 	}
 	fmt.Fprintf(writer, "using %s mode\n", c.mode.String())
 
-	return c.scrubVolumes(writer, *maxParallelization, *markBrokenReadonly, *showDetails)
+	c.brokenNeedles = make(map[pb.ServerAddress][]*volume_server_pb.BrokenNeedle)
+	if err = c.scrubVolumes(writer, *maxParallelization, *markBrokenReadonly, *showDetails); err != nil || !*repair {
+		return err
+	}
+	return c.repairNeedles(writer, *maxParallelization)
 }
 
 func (c *commandVolumeScrub) scrubVolumes(writer io.Writer, maxParallelization int, markBrokenReadonly bool, showDetails bool) error {
@@ -146,6 +164,9 @@ func (c *commandVolumeScrub) scrubVolumes(writer io.Writer, maxParallelization i
 				for _, vid := range res.GetBrokenVolumeIds() {
 					brokenVolumesStr = append(brokenVolumesStr, fmt.Sprintf("%s:%v", addr, vid))
 				}
+				if needles := res.GetBrokenNeedles(); len(needles) != 0 {
+					c.brokenNeedles[addr] = needles
+				}
 
 				return nil
 			})
@@ -165,4 +186,133 @@ func (c *commandVolumeScrub) scrubVolumes(writer io.Writer, maxParallelization i
 		}
 	}
 	return nil
+}
+
+// repairNeedles writes the needles that are damaged on a server again, from another
+// replica of their volume.
+func (c *commandVolumeScrub) repairNeedles(writer io.Writer, maxParallelization int) error {
+	if len(c.brokenNeedles) == 0 {
+		return nil
+	}
+	topologyInfo, _, err := collectTopologyInfo(c.env, 0)
+	if err != nil {
+		return err
+	}
+	volumeReplicas, _ := collectVolumeReplicaLocations(topologyInfo)
+
+	var mu sync.Mutex
+	var repaired, total int
+	fmt.Fprintf(writer, "\nRepairing damaged needles from other replicas...\n")
+	ewg := NewErrorWaitGroup(maxParallelization)
+	for addr, needles := range c.brokenNeedles {
+		byVolume := make(map[uint32][]*volume_server_pb.BrokenNeedle)
+		for _, n := range needles {
+			byVolume[n.VolumeId] = append(byVolume[n.VolumeId], n)
+		}
+		for vid, needles := range byVolume {
+			ewg.Add(func() error {
+				left, err := c.repairVolume(addr, needles, volumeReplicas[vid])
+				mu.Lock()
+				defer mu.Unlock()
+				total += len(needles)
+				repaired += len(needles) - len(left)
+				fmt.Fprintf(writer, "volume %d on %s: repaired %d of %d damaged needles\n", vid, addr, len(needles)-len(left), len(needles))
+				if err != nil {
+					fmt.Fprintf(writer, "\t%v\n", err)
+				}
+				for _, n := range left {
+					if len(n.reasons) != 0 {
+						fmt.Fprintf(writer, "\tneedle %s: %s\n", types.NeedleId(n.NeedleId).FileId(vid), strings.Join(n.reasons, ", "))
+					}
+				}
+				return nil
+			})
+		}
+	}
+	if err := ewg.Wait(); err != nil {
+		return err
+	}
+	fmt.Fprintf(writer, "Repaired %d of %d damaged needles\n", repaired, total)
+	if repaired != 0 {
+		fmt.Fprintf(writer, "The old records of these are reported until their volumes are vacuumed.\n")
+	}
+	if repaired != total {
+		fmt.Fprintf(writer, "A vacuum drops the needles that are still damaged.\n")
+	}
+	return nil
+}
+
+// unrepairedNeedle is a damaged needle, with why each replica that was asked cannot help.
+type unrepairedNeedle struct {
+	*volume_server_pb.BrokenNeedle
+	reasons []string
+}
+
+// repairVolume writes damaged needles of one volume to the server at addr again, and
+// returns those that no other replica has intact.
+func (c *commandVolumeScrub) repairVolume(addr pb.ServerAddress, damaged []*volume_server_pb.BrokenNeedle, replicas []*VolumeReplica) (left []unrepairedNeedle, err error) {
+	for _, n := range damaged {
+		left = append(left, unrepairedNeedle{BrokenNeedle: n})
+	}
+	vcd := &volumeCheckDisk{commandEnv: c.env, writer: io.Discard}
+	for _, replica := range replicas {
+		source := pb.NewServerAddressFromDataNode(replica.location.dataNode)
+		if source == addr {
+			continue
+		}
+		if len(left) == 0 {
+			break
+		}
+		index := needle_map.NewMemDb()
+		defer index.Close()
+		indexErr := vcd.readIndexDatabase(index, replica.info.Collection, replica.info.Id, source)
+		var next []unrepairedNeedle
+		for i, n := range left {
+			var blob []byte
+			sourceErr := indexErr
+			if sourceErr == nil {
+				blob, sourceErr = c.intactBlob(vcd, source, replica.info, index, n.BrokenNeedle)
+			}
+			if sourceErr != nil {
+				n.reasons = append(n.reasons, fmt.Sprintf("%s: %v", source, sourceErr))
+				next = append(next, n)
+				continue
+			}
+			if err := vcd.writeNeedleBlobToTarget(addr, n.VolumeId, needle_map.NeedleValue{Key: types.NeedleId(n.NeedleId), Size: types.Size(n.Size)}, blob); err != nil {
+				// a volume that does not take one needle does not take the others either
+				return append(next, left[i:]...), fmt.Errorf("the volume takes no needle: %w", err)
+			}
+		}
+		left = next
+	}
+	for i := range left {
+		if left[i].reasons == nil {
+			left[i].reasons = []string{"there is no other replica"}
+		}
+	}
+	return left, nil
+}
+
+// intactBlob reads the record of a needle from a replica, and checks it: the replica may
+// have it damaged, too.
+func (c *commandVolumeScrub) intactBlob(vcd *volumeCheckDisk, source pb.ServerAddress, volume *master_pb.VolumeInformationMessage, index *needle_map.MemDb, d *volume_server_pb.BrokenNeedle) ([]byte, error) {
+	value, found := index.Get(types.NeedleId(d.NeedleId))
+	if !found || value.Size.IsDeleted() {
+		return nil, errors.New("does not have it")
+	}
+	if int32(value.Size) != d.Size {
+		return nil, fmt.Errorf("has another one, of size %d and not %d", value.Size, d.Size)
+	}
+	blob, err := vcd.readSourceNeedleBlob(source, d.VolumeId, *value)
+	if err != nil {
+		return nil, err
+	}
+	n := new(needle.Needle)
+	if err := n.ReadBytes(blob, value.Offset.ToActualOffset(), value.Size, needle.Version(volume.Version)); err != nil {
+		return nil, err
+	}
+	if n.Id != types.NeedleId(d.NeedleId) {
+		return nil, fmt.Errorf("has the record of needle %d in its place", n.Id)
+	}
+	return blob, nil
 }

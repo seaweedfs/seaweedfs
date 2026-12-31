@@ -767,6 +767,14 @@ message ScrubVolumeResponse {
     uint64 total_files = 2;
     repeated uint32 broken_volume_ids = 3;
     repeated string details = 4;
+    // the needles whose record is damaged, and whose reads fail for that: not those that
+    // were deleted or written again since. An intact replica can stand in for them.
+    repeated BrokenNeedle broken_needles = 5;
+}
+message BrokenNeedle {
+    uint32 volume_id = 1;
+    uint64 needle_id = 2;
+    int32 size = 3; // as in the index
 }
 
 message ScrubEcVolumeRequest {

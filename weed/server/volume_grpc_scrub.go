@@ -52,6 +52,7 @@ func (vs *VolumeServer) scrubVolumes(ctx context.Context, req *volume_server_pb.
 	var brokenVolumes []*storage.Volume
 	var generations []uint64 // of the broken volumes
 	var brokenVolumeIds []uint32
+	var brokenNeedles []*volume_server_pb.BrokenNeedle
 	for _, vid := range vids {
 		v := vs.store.GetVolume(vid)
 		if v == nil {
@@ -91,6 +92,9 @@ func (vs *VolumeServer) scrubVolumes(ctx context.Context, req *volume_server_pb.
 			brokenVolumeIds = append(brokenVolumeIds, uint32(v.Id))
 			for _, err := range serrs {
 				details = append(details, err.Error())
+				if damaged, ok := err.(*storage.DamagedNeedle); ok && v.ReadsRecordOf(damaged) {
+					brokenNeedles = append(brokenNeedles, &volume_server_pb.BrokenNeedle{VolumeId: uint32(v.Id), NeedleId: uint64(damaged.Id), Size: int32(damaged.Size)})
+				}
 			}
 		}
 	}
@@ -125,6 +129,7 @@ func (vs *VolumeServer) scrubVolumes(ctx context.Context, req *volume_server_pb.
 		TotalFiles:      totalFiles,
 		BrokenVolumeIds: brokenVolumeIds,
 		Details:         details,
+		BrokenNeedles:   brokenNeedles,
 	}
 	return res, nil
 }
