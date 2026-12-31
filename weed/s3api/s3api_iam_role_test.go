@@ -188,6 +188,27 @@ func TestPutRolePolicyStopsAtTheSizeQuota(t *testing.T) {
 	requireIamCode(t, put("two", 6000), iam.ErrCodeLimitExceededException)
 	require.Nil(t, put("two", 100), "a policy counts once when it is replaced")
 	require.Nil(t, put("three", 4000))
+	for _, name := range []string{"one", "two", "three"} {
+		_, iamErr := roleAction(t, api, map[string]string{"Action": actionDeleteRolePolicy, "RoleName": "app", "PolicyName": name})
+		require.Nil(t, iamErr)
+	}
+
+	// The characters count, not the bytes that they are stored as.
+	characters := func(fill string, count int) string {
+		document := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::b/"}]}`
+		return strings.Replace(document, `b/"`, "b/"+strings.Repeat(fill, count-len(document))+`"`, 1)
+	}
+	for _, fill := range []string{"a", "&", "<", "ü"} {
+		for count, code := range map[int]string{integration.MaxInlinePolicySizePerRole: "", integration.MaxInlinePolicySizePerRole + 1: iam.ErrCodeLimitExceededException} {
+			document := strings.Replace(characters(fill, count), `:[{`, ": [\n  {", 1)
+			_, iamErr := roleAction(t, api, map[string]string{"Action": actionPutRolePolicy, "RoleName": "app", "PolicyName": "p", "PolicyDocument": document})
+			if code == "" {
+				require.Nil(t, iamErr, "%d characters with %s", count, fill)
+			} else {
+				requireIamCode(t, iamErr, code)
+			}
+		}
+	}
 }
 
 func TestUpdateAssumeRolePolicyReplacesTheTrustPolicy(t *testing.T) {

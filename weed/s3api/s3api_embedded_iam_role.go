@@ -12,11 +12,13 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/aws/aws-sdk-go/service/iam"
 	iamlib "github.com/seaweedfs/seaweedfs/weed/iam"
 	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 )
 
 // Role IAM actions handled by this file.
@@ -480,11 +482,11 @@ func (e *EmbeddedIamApi) putRolePolicy(ctx context.Context, mgr *integration.IAM
 		current.InlinePolicies[name] = document
 		size := 0
 		for _, inline := range current.InlinePolicies {
-			text, err := json.Marshal(inline)
+			characters, err := policyCharacters(inline)
 			if err != nil {
 				return &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
 			}
-			size += len(text)
+			size += characters
 		}
 		if size > integration.MaxInlinePolicySizePerRole {
 			return &iamError{Code: iam.ErrCodeLimitExceededException,
@@ -496,6 +498,27 @@ func (e *EmbeddedIamApi) putRolePolicy(ctx context.Context, mgr *integration.IAM
 	}
 	return &iamlib.PutRolePolicyResponse{}, nil
 }
+
+// policyCharacters counts the characters of a policy without white space, as AWS
+// does for its quotas. How it was written is not known any more, so a list of one
+// counts as the value alone, and a character that JSON can escape as the character.
+func policyCharacters(document *policy.PolicyDocument) (int, error) {
+	text, err := json.Marshal(document)
+	if err != nil {
+		return 0, err
+	}
+	var written policy_engine.PolicyDocument
+	if err := json.Unmarshal(text, &written); err != nil {
+		return 0, err
+	}
+	if text, err = json.Marshal(written); err != nil {
+		return 0, err
+	}
+	return utf8.RuneCountInString(htmlEscapes.Replace(string(text))), nil
+}
+
+// htmlEscapes are the escapes that json.Marshal writes for characters that need none.
+var htmlEscapes = strings.NewReplacer(`\u0026`, "&", `\u003c`, "<", `\u003e`, ">")
 
 // parseRolePolicy decodes and validates a PolicyDocument like that of a managed
 // policy, which is evaluated for a role as this one is.
