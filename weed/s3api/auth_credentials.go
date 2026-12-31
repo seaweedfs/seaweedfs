@@ -3370,8 +3370,7 @@ func (iam *IdentityAccessManagement) bucketsNamedByAttachedPolicies(r *http.Requ
 // against a synthetic <method> /<bucket>/<objectKey> request, so ResolveS3Action
 // and buildResourceARN target the object rather than whatever the real URL and
 // its query describe. versionId, when set, and the STS session token ride along
-// for policy conditions. Returns ErrNone when auth is disabled (checked by the
-// callers) or the identity is an admin.
+// for policy conditions. The callers check whether auth is enabled.
 // authQueryParams are the query keys carrying a request's authentication
 // material (SigV2 and SigV4 presign parameters). None steer ResolveS3Action,
 // so they can ride along on a synthesized request.
@@ -3463,9 +3462,6 @@ func (iam *IdentityAccessManagement) authorizeObjectKeyAction(r *http.Request, i
 	}
 	if !identity.allowsPermissionBoundary(r, action, bucket, objectKey) {
 		return s3err.ErrAccessDenied
-	}
-	if identity.isAdmin() {
-		return s3err.ErrNone
 	}
 
 	keyReq := objectKeyPolicyRequest(r, method, bucket, objectKey, versionId)
