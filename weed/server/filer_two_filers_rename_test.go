@@ -92,10 +92,10 @@ func (c *twoFilers) renameOn(addr pb.ServerAddress, from, to string) error {
 // connection breaks sends its rename again like this.
 func TestTwoFilersDoNotRenameADirectoryAtOnce(t *testing.T) {
 	const files = 2
-	for _, second := range []struct{ name, from, to string }{
-		{"the same rename", "old", "new"},
-		{"to another name", "old", "other"},
-		{"another directory to the name", "second", "new"},
+	for _, second := range []struct{ name, from, to, want string }{
+		{"the same rename", "old", "new", "not found"},
+		{"to another name", "old", "other", "not found"},
+		{"another directory to the name", "second", "new", "not empty"},
 	} {
 		for write := 1; write <= 2*(files+1); write++ {
 			t.Run(fmt.Sprintf("%s/at write %d", second.name, write), func(t *testing.T) {
@@ -122,14 +122,15 @@ func TestTwoFilersDoNotRenameADirectoryAtOnce(t *testing.T) {
 				}()
 				select {
 				case <-ended:
-				case <-time.After(100 * time.Millisecond): // it waits for the first
+					t.Errorf("the second rename did not wait for the first: %v", err)
+				case <-time.After(100 * time.Millisecond):
 				}
 				close(store.resume)
 				if err := <-first; err != nil {
 					t.Errorf("the first rename: %v", err)
 				}
-				if <-ended; err == nil {
-					t.Error("the second rename succeeded as well")
+				if <-ended; err == nil || !strings.Contains(err.Error(), second.want) {
+					t.Errorf("the second rename: %v, want %s", err, second.want)
 				}
 				if at := shared.where(); len(at) != 2 || at["new has old"] != files || at["second has second"] != files {
 					t.Errorf("files: %v (the second rename: %v)", at, err)
@@ -157,6 +158,45 @@ func TestDirectoryRenameGoesOnWithoutALock(t *testing.T) {
 	}
 	if at := shared.where(); len(at) != 1 || at["new has "+name] != 2 {
 		t.Errorf("files: %v", at)
+	}
+}
+
+// A store that refuses the later one of two commits needs no lock, unless a part
+// of the directory, or of what comes to be below its new name, is not in it.
+func TestDirectoryRenameLocksForAnotherStoreBelow(t *testing.T) {
+	for _, tc := range []struct {
+		name, other string // kept in a path-specific store
+		waits       bool
+	}{
+		{"none", "", false},
+		{"another directory", "/ckpt/second/", false},
+		{"below the old name", "/ckpt/old/logs/", true},
+		{"below the new name", "/ckpt/new/logs/", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			shared := newTxnRenameStore()
+			shared.putDirectory("old", 1)
+			h := newLinkingFilers(t, conflictRefusingStore{shared})
+			if tc.other != "" {
+				for _, fs := range []*FilerServer{h.fsA, h.fsB} {
+					fs.filer.Store.(*filer.FilerStoreWrapper).AddPathSpecificStore(tc.other, "other", newRenameTestStore())
+				}
+			}
+			_, unlock, err := h.fsA.lockRename(context.Background(), "test", "/ckpt/old", "/ckpt/new")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer unlock()
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			_, unlockSecond, err := h.fsB.lockRename(ctx, "test", "/ckpt/old", "/ckpt/new")
+			if waits := err != nil; waits != tc.waits {
+				t.Errorf("the other filer's rename waits: %v (%v), want %v", waits, err, tc.waits)
+			}
+			if err == nil {
+				unlockSecond()
+			}
+		})
 	}
 }
 

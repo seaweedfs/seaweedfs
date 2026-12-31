@@ -138,8 +138,13 @@ func (fs *FilerServer) newRingLockClient() *cluster.LockClient {
 // a lock that filers share, linked files are locked as they are changed. The
 // caller holds the path locks.
 func (fs *FilerServer) lockRename(ctx context.Context, intention string, oldPath, newPath util.FullPath) (held context.Context, unlock func(), err error) {
+	// Of two filers at one rename, the store refuses the later one's commit. It
+	// does so for what it holds itself, not for what is in a path-specific store.
+	refuses := func(p util.FullPath) bool {
+		return fs.filer.RefusesConflictingCommits(ctx, p) && fs.filer.DefaultStoreHolds(p)
+	}
 	var ids [][]byte
-	if fs.ringPeerSharesStore() && !(fs.filer.RefusesConflictingCommits(ctx, oldPath) && fs.filer.RefusesConflictingCommits(ctx, newPath)) {
+	if fs.ringPeerSharesStore() && !(refuses(oldPath) && refuses(newPath)) {
 		for _, p := range []util.FullPath{oldPath, newPath} {
 			entry, findErr := fs.filer.FindEntryWithoutRemoteFetch(ctx, p)
 			if errors.Is(findErr, filer_pb.ErrNotFound) {
