@@ -336,6 +336,23 @@ func TestTwoOpensOfANewFileThatAnotherClientMade(t *testing.T) {
 	wantAppendedTo(t, fh, fake, peer, len(ownRecord))
 }
 
+// A link or a directory rename holds the handle open while it has the create stored. That
+// is no other program's open.
+func TestNewFileHeldByTheMountThatAnotherClientMade(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	fake := attachAppendFiler(t, wfs)
+	peer := peerLog(func(e *filer_pb.Entry) { e.Attributes.Uid, e.Attributes.FileMode = 2001, 0o666 })
+	fake.stored = proto.Clone(peer).(*filer_pb.Entry)
+	fh := openNewLog(t, wfs, newLogFlags, ownRecord)
+	if code := wfs.publishHeld(fh, 0); code != fuse.OK {
+		t.Fatalf("flush = %v, want OK", code)
+	}
+	wantAppendedTo(t, fh, fake, peer, len(ownRecord))
+	if len(fh.holds) != 0 {
+		t.Fatalf("the holds %v are left", fh.holds)
+	}
+}
+
 // The filer does not append the records to the other client's file. The flush fails,
 // and the next one starts over: it appends them, or creates the file if the name is
 // free. After a write that is no append it is refused, and the file stays as it is.
