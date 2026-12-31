@@ -97,7 +97,7 @@ jobs:
           AWS_ACCESS_KEY_ID: some_access_key1
           AWS_SECRET_ACCESS_KEY: some_secret_key1
           AWS_REGION: us-east-1
-        run: go test -v -timeout=5m ./test/s3/etag/...
+        run: go test -v -count=1 -timeout=5m ./test/s3/etag/...
 
       - name: Run ACL versioning tests
         # Pins object-ACL behavior on a versioned bucket: GetObjectAcl /
@@ -108,7 +108,7 @@ jobs:
           AWS_ACCESS_KEY_ID: some_access_key1
           AWS_SECRET_ACCESS_KEY: some_secret_key1
           AWS_REGION: us-east-1
-        run: go test -v -timeout=5m ./test/s3/acl/...
+        run: go test -v -count=1 -timeout=5m ./test/s3/acl/...
 
       - name: Stop weed mini
         if: always()

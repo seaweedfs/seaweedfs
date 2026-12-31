@@ -50,7 +50,7 @@ jobs:
     - name: Run Vacuum Integration Tests
       working-directory: test/vacuum
       run: |
-        go test -v -timeout 10m
+        go test -v -count=1 -timeout 10m
 
     - name: Collect server logs on failure
       if: failure()

@@ -55,7 +55,7 @@ jobs:
         # test/testutil port-allocator regression test runs alongside since it
         # is a prerequisite for the cluster fixtures.
         run: |
-          go test -v -timeout=8m ./test/multi_master/... ./test/testutil/...
+          go test -v -count=1 -timeout=8m ./test/multi_master/... ./test/testutil/...
 
       - name: Collect server logs on failure
         if: failure()

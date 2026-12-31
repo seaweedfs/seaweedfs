@@ -53,7 +53,7 @@ jobs:
         # The suite now includes the interruption matrix and runs close to Go's
         # default 10m binary timeout on slower runners; bound it by the job's
         # 30m budget instead.
-        go test -v -timeout 25m
+        go test -v -count=1 -timeout 25m
 
     - name: Collect server logs on failure
       if: failure()
