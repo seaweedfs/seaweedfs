@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -281,29 +282,24 @@ func TestForwardedCopyChecksTheDestination(t *testing.T) {
 			if err := r.create(h.addrA, &filer_pb.Entry{Name: x, Attributes: raceFileAttributes(), Chunks: raceChunk("5,4100000001")}, false); err != nil {
 				t.Fatal(err)
 			}
-			// A holds the path, so the copy waits there after its check.
-			unlock, _ := h.fsA.lockEntryWrite("test", util.NewFullPath(r.dir, x))
-			type result struct {
-				code   int
-				stored bool
-				err    error
-			}
-			copied := make(chan result, 1)
-			go func() {
-				code, stored, err := h.fsB.commitCopiedEntry(context.Background(), overwriting(r.dir, x, raceChunk("5,4200000001")), nil, true, false, tc.preconditions, 0)
-				copied <- result{code, stored, err}
-			}()
-			time.Sleep(300 * time.Millisecond)
+			// The copy has checked the file by the time A gets it.
 			changed := overwriting(r.dir, x, raceChunk("5,4300000001"))
 			changed.FileSize = 9
-			err := h.fsA.filer.CreateEntry(context.Background(), changed, nil, false, false, nil, false, 255)
-			unlock()
-			if err != nil {
-				t.Fatal(err)
+			var forwarded atomic.Int32
+			h.callsA.onForwardedCreate(func() {
+				if forwarded.Add(1) > 1 {
+					return
+				}
+				if err := h.fsA.filer.CreateEntry(context.Background(), changed, nil, false, false, nil, false, 255); err != nil {
+					t.Error(err)
+				}
+			})
+			code, stored, err := h.fsB.commitCopiedEntry(context.Background(), overwriting(r.dir, x, raceChunk("5,4200000001")), nil, true, false, tc.preconditions, 0)
+			if forwarded.Load() == 0 {
+				t.Fatal("the copy was not sent to the write owner")
 			}
-			got := <-copied
-			if (got.err != nil) != tc.refused || (got.code == http.StatusPreconditionFailed) != tc.refused || got.stored == tc.refused {
-				t.Errorf("answer %+v", got)
+			if (err != nil) != tc.refused || (code == http.StatusPreconditionFailed) != tc.refused || stored == tc.refused {
+				t.Errorf("answer %d, stored %v, %v", code, stored, err)
 			}
 			if entry, err := r.lookup(h.addrA, x); err != nil || entry.Chunks[0].GetFileIdString() != tc.want {
 				t.Errorf("the file has %v, %v, want %s", entry, err, tc.want)
