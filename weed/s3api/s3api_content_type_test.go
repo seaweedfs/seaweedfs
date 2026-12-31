@@ -80,6 +80,16 @@ func TestOctetStreamIsKeptWhateverTheName(t *testing.T) {
 			send(s3a.CopyObjectHandler, http.MethodPut, "marker/", "", "", "X-Amz-Copy-Source", "/b/empty.html")
 			want(octetStream, "marker/")
 
+			// Nor does the name of a marker without a type say anything.
+			filer.mu.Lock()
+			filer.entries["/buckets/b/page.html"] = &filer_pb.Entry{Name: "page.html", IsDirectory: true, Content: []byte(page), Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0o755)}}
+			filer.mu.Unlock()
+			want(octetStream, "page.html/")
+			for _, key := range []string{"other/", "other.html", "other"} {
+				send(s3a.CopyObjectHandler, http.MethodPut, key, "", "", "X-Amz-Copy-Source", "/b/page.html/")
+				want(octetStream, key)
+			}
+
 			// A mount that writes the file stores the type that it detects, and keeps the headers.
 			if versioning == "" {
 				send(s3a.PutObjectHandler, http.MethodPut, "edited.html", "", "", "Content-Type", octetStream)
