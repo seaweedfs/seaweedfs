@@ -793,6 +793,42 @@ func TestUnreadFilerGroup(t *testing.T) {
 	}
 }
 
+func TestWhyNotPurge(t *testing.T) {
+	set := func(names ...string) map[string]bool {
+		set := make(map[string]bool)
+		for _, name := range names {
+			set[name] = true
+		}
+		return set
+	}
+	for _, tc := range []struct {
+		collection                 string
+		named, inUse, groupMissing bool
+		metaLogs, read, logged     map[string]bool
+		want                       string // part of the reason
+	}{
+		{collection: "photos", read: set("")},
+		{collection: "logs", metaLogs: set("logs"), read: set(""), want: "-collection=logs"},
+		{collection: "logs", named: true, metaLogs: set("logs"), read: set("")},
+		{collection: "west__meta", metaLogs: set("west__meta"), read: set(""), logged: set("west"), want: "-collection=west__meta"},
+		{collection: "west__meta", named: true, metaLogs: set("west__meta"), read: set(""), logged: set("west")},
+		{collection: "west_photos", named: true, read: set(""), logged: set("west"), want: "collection.delete"},
+		// The default group keeps its logs in the collection of a bucket of west.
+		{collection: "west_photos", named: true, metaLogs: set("west_photos"), read: set(""), logged: set("west"), want: "start one"},
+		{collection: "west_photos", named: true, inUse: true, metaLogs: set("west_photos"), read: set(""), logged: set("west"), want: "start one"},
+		{collection: "west_photos", named: true, inUse: true, metaLogs: set("west_photos"), read: set("", "west"), logged: set("west")},
+		{collection: "west_photos", inUse: true, read: set("", "east"), want: "-collection=west_photos"},
+		{collection: "west_photos", named: true, inUse: true, read: set("", "east")},
+		{collection: "", groupMissing: true, read: set("west"), want: "-collection=_default"},
+		{collection: "", named: true, groupMissing: true, read: set("west")},
+	} {
+		got := whyNotPurge(tc.collection, tc.named, tc.inUse, tc.groupMissing, tc.metaLogs, tc.read, tc.logged)
+		if (got == "") != (tc.want == "") || !strings.Contains(got, tc.want) {
+			t.Errorf("%+v: got %q", tc, got)
+		}
+	}
+}
+
 func TestMetaLogCollections(t *testing.T) {
 	collections, filerGroups := metaLogCollections(map[string]bool{"west_audit": true}, map[uint32]bool{1: true, 2: true}, map[uint32]string{
 		1: "", 2: "west_logs", 3: "west_logs", 4: "_meta", 5: "east__meta", 6: "photos", 7: "west_audit",

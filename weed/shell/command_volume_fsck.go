@@ -718,25 +718,8 @@ func (c *commandVolumeFsck) findExtraChunksInVolumeServers(dataNodeVolumeIdToVIn
 				continue
 			}
 			collection := volumeCollections[volumeId]
-			isMetaLog := metaLogs[collection]
-			if isMetaLog && !c.collectionMatcher.Names(collection) {
-				fmt.Fprintf(c.writer, "skip purging volume %d: its metadata logs may be those of a filer that is not running; with all filers running, purge them with -collection=%s\n", volumeId, collection)
-				skippedVolumeIds = append(skippedVolumeIds, volumeId)
-				continue
-			}
-			filerGroup, unread, unsure := unreadFilerGroup(collection, collectionInUse[collection] > 0, filerGroups, loggedGroups)
-			if unread && !isMetaLog {
-				fmt.Fprintf(c.writer, "skip purging volume %d: collection %s looks like a bucket of filer group %q, which has no filer running; use collection.delete if it is gone\n", volumeId, collection, filerGroup)
-				skippedVolumeIds = append(skippedVolumeIds, volumeId)
-				continue
-			}
-			if unsure && !c.collectionMatcher.Names(collection) {
-				fmt.Fprintf(c.writer, "skip purging volume %d: collection %s is in use, but may also be a bucket of filer group %q, which has no filer running; if there is no such group, purge it with -collection=%s\n", volumeId, collection, filerGroup, collection)
-				skippedVolumeIds = append(skippedVolumeIds, volumeId)
-				continue
-			}
-			if collection == "" && groupMissing && !c.collectionMatcher.Names(collection) {
-				fmt.Fprintf(c.writer, "skip purging volume %d: its files outside of buckets may be those of a filer group that is not running; with all filers running, purge them with -collection=%s\n", volumeId, CollectionDefault)
+			if reason := whyNotPurge(collection, c.collectionMatcher.Names(collection), collectionInUse[collection] > 0, groupMissing, metaLogs, filerGroups, loggedGroups); reason != "" {
+				fmt.Fprintf(c.writer, "skip purging volume %d: %s\n", volumeId, reason)
 				skippedVolumeIds = append(skippedVolumeIds, volumeId)
 				continue
 			}
@@ -775,6 +758,31 @@ func (c *commandVolumeFsck) findExtraChunksInVolumeServers(dataNodeVolumeIdToVIn
 	}
 
 	return nil
+}
+
+// whyNotPurge returns why the orphans in a collection may be files of a filer
+// that was not read, or nothing if they can go. Some may go once the collection
+// is named in -collection.
+func whyNotPurge(collection string, named, inUse, groupMissing bool, metaLogs, read, loggedGroups map[string]bool) string {
+	if metaLogs[collection] && !named {
+		return fmt.Sprintf("its metadata logs may be those of a filer that is not running; with all filers running, purge them with -collection=%s", collection)
+	}
+	filerGroup, unread, unsure := unreadFilerGroup(collection, inUse, read, loggedGroups)
+	// Only a name kept for metadata logs cannot be a bucket of that group, too.
+	if _, onlyLogs := filer.MetaLogCollectionGroup(collection); unread && !onlyLogs {
+		advice := "use collection.delete if it is gone"
+		if inUse || metaLogs[collection] {
+			advice = "start one to purge it, as a running filer uses the collection, too"
+		}
+		return fmt.Sprintf("collection %s looks like a bucket of filer group %q, which has no filer running; %s", collection, filerGroup, advice)
+	}
+	if unsure && !named {
+		return fmt.Sprintf("collection %s is in use, but may also be a bucket of filer group %q, which has no filer running; if there is no such group, purge it with -collection=%s", collection, filerGroup, collection)
+	}
+	if collection == "" && groupMissing && !named {
+		return fmt.Sprintf("its files outside of buckets may be those of a filer group that is not running; with all filers running, purge them with -collection=%s", CollectionDefault)
+	}
+	return ""
 }
 
 // unreadFilerGroup tells whether a collection is of a filer group that was not
