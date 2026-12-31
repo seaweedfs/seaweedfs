@@ -97,7 +97,7 @@ func TestMergeNeedleStreamsDoesNotDeduplicateAcrossWindows(t *testing.T) {
 	// Use timestamps far enough apart (> 5 sec) so that same ID with timestamps in different
 	// windows are not deduplicated - they represent separate updates of the same file.
 	const (
-		baseLine   = uint64(0)
+		baseLine   = uint64(100_000_000_000)
 		fiveSecs   = uint64(5_000_000_000)  // 5 seconds
 		thirtySecs = uint64(30_000_000_000) // 30 seconds (far outside window)
 	)
@@ -148,7 +148,7 @@ func TestMergeNeedleStreamsDoesNotDeduplicateAcrossWindows(t *testing.T) {
 func TestMergeNeedleStreamsSameStreamDuplicates(t *testing.T) {
 	// Deduplication should only skip cross-stream duplicates, not same-stream overwrites
 	const (
-		baseLine  = uint64(0)
+		baseLine  = uint64(100_000_000_000)
 		twoSecs   = uint64(2_000_000_000) // 2 seconds
 		threeSecs = uint64(3_000_000_000) // 3 seconds
 	)
@@ -369,6 +369,33 @@ func TestMergeNeedleStreamsLargeIDs(t *testing.T) {
 	want := []uint64{1000000, 1000001, 1000002}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("unexpected large ID merge: got %v want %v", got, want)
+	}
+}
+
+// A version 2 delete has no timestamp, so its place among the records of the
+// other replicas is unknown.
+func TestMergeNeedleStreamsRefusesRecordWithoutTimestamp(t *testing.T) {
+	put := func(id types.NeedleId, lastModified uint64) *needle.Needle {
+		return &needle.Needle{Id: id, Size: 10, LastModified: lastModified}
+	}
+	for name, streams := range map[string][]needleStream{
+		"first record": {
+			&sliceNeedleStream{needles: []*needle.Needle{{Id: 1}}},
+			&sliceNeedleStream{needles: []*needle.Needle{put(1, 100)}},
+		},
+		"after a kept record": {
+			&sliceNeedleStream{needles: []*needle.Needle{put(1, 100), {Id: 1}}},
+			&sliceNeedleStream{needles: []*needle.Needle{put(1, 200)}},
+		},
+		"after a skipped duplicate": {
+			&sliceNeedleStream{needles: []*needle.Needle{put(1, 100)}},
+			&sliceNeedleStream{needles: []*needle.Needle{put(1, 101), {Id: 1}}},
+		},
+	} {
+		err := mergeNeedleStreams(streams, func(int, *needle.Needle) error { return nil })
+		if err == nil || !strings.Contains(err.Error(), "no timestamp") {
+			t.Errorf("%s: got %v, want a refusal", name, err)
+		}
 	}
 }
 

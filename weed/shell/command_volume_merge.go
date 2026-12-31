@@ -60,6 +60,8 @@ This command:
 	6) restores writable state if it was writable before
 
 A version 1 volume is refused, since its records have no timestamps.
+A version 2 volume is refused if it holds deletes or empty files, since those
+records have no timestamps either.
 `
 }
 
@@ -361,9 +363,22 @@ func mergeNeedleStreams(streams []needleStream, consume func(int, *needle.Needle
 	h := &needleMergeHeap{}
 	heap.Init(h)
 
-	for i, stream := range streams {
-		if n, ok := stream.Next(); ok {
-			heap.Push(h, needleMergeItem{streamIndex: i, needle: n, timestamp: needleTimestamp(n)})
+	pushNext := func(streamIndex int) error {
+		n, ok := streams[streamIndex].Next()
+		if !ok {
+			return nil
+		}
+		timestamp := needleTimestamp(n)
+		if timestamp == 0 {
+			return fmt.Errorf("a record of needle %d has no timestamp to merge by", n.Id)
+		}
+		heap.Push(h, needleMergeItem{streamIndex: streamIndex, needle: n, timestamp: timestamp})
+		return nil
+	}
+
+	for i := range streams {
+		if err := pushNext(i); err != nil {
+			return err
 		}
 	}
 
@@ -395,8 +410,8 @@ func mergeNeedleStreams(streams []needleStream, consume func(int, *needle.Needle
 		// within this time window, skip it. Same-stream duplicates (overwrites) are kept.
 		if seenStreamIdx, exists := seenAtTimestamp[n.Id]; exists && seenStreamIdx != item.streamIndex {
 			// Cross-stream duplicate from different stream - skip this occurrence
-			if nextN, ok := streams[item.streamIndex].Next(); ok {
-				heap.Push(h, needleMergeItem{streamIndex: item.streamIndex, needle: nextN, timestamp: needleTimestamp(nextN)})
+			if err := pushNext(item.streamIndex); err != nil {
+				return err
 			}
 			continue
 		}
@@ -407,8 +422,8 @@ func mergeNeedleStreams(streams []needleStream, consume func(int, *needle.Needle
 		if err := consume(item.streamIndex, n); err != nil {
 			return err
 		}
-		if nextN, ok := streams[item.streamIndex].Next(); ok {
-			heap.Push(h, needleMergeItem{streamIndex: item.streamIndex, needle: nextN, timestamp: needleTimestamp(nextN)})
+		if err := pushNext(item.streamIndex); err != nil {
+			return err
 		}
 	}
 
