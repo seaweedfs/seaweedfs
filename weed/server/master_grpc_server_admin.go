@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand/v2"
+	"strings"
 	"sync"
 	"time"
 
@@ -153,6 +154,13 @@ func (ms *MasterServer) LeaseAdminToken(ctx context.Context, req *master_pb.Leas
 		}
 		// refuse since still locked
 		return resp, fmt.Errorf("already locked by %v: %v", lastClient, lastMessage)
+	}
+	// The admin server that the previous leader gave this lock to schedules until
+	// that lease ends. It alone can go on at once.
+	if strings.HasPrefix(req.LockName, cluster.AdminSchedulerLockName) &&
+		time.Since(ms.Topo.GetLastLeaderChangeTime()) < LockDuration &&
+		(req.PreviousToken == 0 || time.Since(time.Unix(0, req.PreviousLockTime)) >= LockDuration) {
+		return resp, fmt.Errorf("the previous leader may have given %s to another", req.LockName)
 	}
 	// for fresh lease request
 	ts, token := ms.adminLocks.generateTokenLocked(req.LockName, req.ClientName)
