@@ -12,6 +12,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/images"
 	. "github.com/seaweedfs/seaweedfs/weed/storage/types"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 const (
@@ -103,11 +104,8 @@ func CreateNeedleFromRequest(r *http.Request, fixJpgOrientation bool, sizeLimit 
 		n.SetIsChunkManifest()
 	}
 
-	if fixJpgOrientation {
-		loweredName := strings.ToLower(pu.FileName)
-		if pu.MimeType == "image/jpeg" || strings.HasSuffix(loweredName, ".jpg") || strings.HasSuffix(loweredName, ".jpeg") {
-			n.Data = images.FixJpgOrientation(n.Data)
-		}
+	if fixJpgOrientation && isJpeg(pu.FileName, pu.MimeType) {
+		n.Data = images.FixJpgOrientation(n.Data)
 	}
 
 	n.Checksum = NewCRC(n.Data)
@@ -127,6 +125,37 @@ func CreateNeedleFromRequest(r *http.Request, fixJpgOrientation bool, sizeLimit 
 
 	return
 }
+
+func isJpeg(fileName, mimeType string) bool {
+	loweredName := strings.ToLower(fileName)
+	return mimeType == "image/jpeg" || strings.HasSuffix(loweredName, ".jpg") || strings.HasSuffix(loweredName, ".jpeg")
+}
+
+// Decompress replaces gzipped data with the bytes it holds, at most sizeLimit
+// of them, and fixes the orientation that could not be read before.
+func (n *Needle) Decompress(fixJpgOrientation bool, sizeLimit int64) error {
+	reader, err := util.NewGzipReader(bytes.NewReader(n.Data))
+	if err != nil {
+		return fmt.Errorf("decompress needle %s: %w", n.Id, err)
+	}
+	defer reader.Close()
+	var data bytes.Buffer
+	size, err := readUploadBody(&data, reader, sizeLimit, 0)
+	if err != nil {
+		return fmt.Errorf("decompress needle %s: %w", n.Id, err)
+	}
+	if size > sizeLimit {
+		return fmt.Errorf("file over the limited %d bytes", sizeLimit)
+	}
+	n.Data = data.Bytes()
+	if fixJpgOrientation && isJpeg(string(n.Name), string(n.Mime)) {
+		n.Data = images.FixJpgOrientation(n.Data)
+	}
+	n.Checksum = NewCRC(n.Data)
+	n.Flags &^= FlagIsCompressed
+	return n.checkDataSize()
+}
+
 func (n *Needle) ParsePath(fid string) (err error) {
 	length := len(fid)
 	if length <= CookieSize*2 {

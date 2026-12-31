@@ -1,11 +1,15 @@
 package s3api
 
 import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/stretchr/testify/require"
 )
 
@@ -56,7 +60,7 @@ func TestObjectsInAVersionsFolderAreNoVersions(t *testing.T) {
 					s3a := newPutTestServer(t, startFakeFiler(t, f))
 
 					listed, listErr := s3a.getLatestVersionEntryFromDirectoryEntry("b", "a", folder, true)
-					vc := &versionCollector{s3a: s3a, list: s3a.list, bucket: "b"}
+					vc := &versionCollector{s3a: s3a, list: s3a.list, getEntry: s3a.getEntry, bucket: "b"}
 					versions, err := vc.getObjectVersionList("a", folder)
 					require.NoError(t, err)
 					s3a.removeNullVersionFile("b", "a")
@@ -66,6 +70,7 @@ func TestObjectsInAVersionsFolderAreNoVersions(t *testing.T) {
 						require.Equal(t, id, string(listed.Extended[s3_constants.ExtVersionIdKey]))
 						require.Len(t, versions, 1)
 						require.Equal(t, id, versions[0].VersionId)
+						require.True(t, versions[0].IsLatest)
 						require.NoError(t, readErr)
 						require.Equal(t, "v_"+id, read.Name)
 					} else {
@@ -82,5 +87,241 @@ func TestObjectsInAVersionsFolderAreNoVersions(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// A pointer that names the object of another key decides nothing: the current version
+// is the newer one of the newest version and the null object.
+func TestVersionListingWithAPointerToAnotherKey(t *testing.T) {
+	const versionsDir = "/buckets/b/a" + s3_constants.VersionsFolder
+	now := time.Now().Add(-time.Hour)
+	older, newer := invertedVersionId(now.Add(-time.Minute)), invertedVersionId(now)
+	version := func(id string, at time.Time) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "v_" + id, Attributes: &filer_pb.FuseAttributes{Mtime: at.Unix()}, Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(id)}}
+	}
+	for _, tc := range []struct {
+		name    string
+		regular *filer_pb.Entry
+		want    string
+	}{
+		{"no null object", nil, newer},
+		{"older null object", &filer_pb.Entry{Name: "a", Attributes: &filer_pb.FuseAttributes{Mtime: now.Add(-time.Hour).Unix()}}, newer},
+		{"newer null object", &filer_pb.Entry{Name: "a", Attributes: &filer_pb.FuseAttributes{Mtime: now.Add(time.Minute).Unix()}}, "null"},
+		{"a folder", &filer_pb.Entry{Name: "a", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: now.Add(time.Minute).Unix()}}, newer},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{
+				"/buckets/b": {Name: "b", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{s3_constants.ExtVersioningKey: []byte(s3_constants.VersioningEnabled)}},
+				versionsDir: {Name: "a.versions", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+					s3_constants.ExtLatestVersionIdKey:       []byte("null"),
+					s3_constants.ExtLatestVersionFileNameKey: []byte("x"),
+				}},
+				versionsDir + "/x":          {Name: "x", Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null")}},
+				versionsDir + "/v_" + older: version(older, now.Add(-time.Minute)),
+				versionsDir + "/v_" + newer: version(newer, now),
+			}}
+			if tc.regular != nil {
+				f.entries["/buckets/b/a"] = tc.regular
+			}
+			s3a := newPutTestServer(t, startFakeFiler(t, f))
+			page, err := s3a.listObjectVersions("b", "", "", "", "", 1000)
+			require.NoError(t, err)
+			var latest []string
+			for _, e := range page.Entries {
+				if e.Version != nil && e.Version.Key == "a" && e.Version.IsLatest {
+					latest = append(latest, e.Version.VersionId)
+				}
+			}
+			require.Equal(t, []string{tc.want}, latest)
+
+			current, err := s3a.isCurrentLatestVersion("b", "a", newer)
+			require.NoError(t, err)
+			require.Equal(t, tc.want == newer, current)
+			read, err := s3a.getLatestObjectVersion("b", "a")
+			require.NoError(t, err)
+			require.Equal(t, tc.want, versionIdOrNull(read))
+		})
+	}
+}
+
+// The object of the key "a.versions/v_foo" has the name of a version, so only the folder
+// tells that a pointer to it names none.
+func TestVersionListingWithAPointerToAnObjectNamedLikeAVersion(t *testing.T) {
+	const versionsDir = "/buckets/b/a" + s3_constants.VersionsFolder
+	now := time.Now().Add(-time.Hour)
+	id := invertedVersionId(now)
+	for name, tc := range map[string]struct {
+		nullTime time.Time
+		foo      *filer_pb.Entry
+		want     string
+	}{
+		"older null object": {now.Add(-time.Hour), &filer_pb.Entry{}, id},
+		"newer null object": {now.Add(time.Second), &filer_pb.Entry{}, "null"},
+		"a folder":          {now.Add(time.Second), &filer_pb.Entry{IsDirectory: true}, "null"},
+		"a version":         {now.Add(time.Second), &filer_pb.Entry{Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte("foo")}}, "foo"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tc.foo.Name, tc.foo.Attributes = "v_foo", &filer_pb.FuseAttributes{Mtime: now.Add(time.Minute).Unix(), FileSize: 7}
+			folder := &filer_pb.Entry{Name: "a.versions", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+				s3_constants.ExtLatestVersionIdKey:       []byte("foo"),
+				s3_constants.ExtLatestVersionFileNameKey: []byte("v_foo"),
+			}}
+			setCachedListMetadata(folder, tc.foo)
+			f := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{
+				"/buckets/b":             {Name: "b", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{s3_constants.ExtVersioningKey: []byte(s3_constants.VersioningEnabled)}},
+				"/buckets/b/a":           {Name: "a", Attributes: &filer_pb.FuseAttributes{Mtime: tc.nullTime.Unix()}},
+				versionsDir:              folder,
+				versionsDir + "/v_foo":   tc.foo,
+				versionsDir + "/v_" + id: {Name: "v_" + id, Attributes: &filer_pb.FuseAttributes{Mtime: now.Unix()}, Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(id)}},
+			}}
+			s3a := newPutTestServer(t, startFakeFiler(t, f))
+			page, err := s3a.listObjectVersions("b", "", "", "", "", 1000)
+			require.NoError(t, err)
+			latest := map[string]bool{}
+			for _, e := range page.Entries {
+				if e.Version != nil && e.Version.Key == "a" {
+					latest[e.Version.VersionId] = e.Version.IsLatest
+				}
+			}
+			want := map[string]bool{id: false, "null": false}
+			want[tc.want] = true
+			require.Equal(t, want, latest)
+			for _, useCached := range []bool{false, true} {
+				listed, err := s3a.getLatestVersionEntryFromDirectoryEntry("b", "a", folder, useCached)
+				require.NoError(t, err)
+				require.Equal(t, tc.want, versionIdOrNull(listed))
+			}
+			// asked before a read, which repairs the pointer
+			for version := range want {
+				current, err := s3a.isCurrentLatestVersion("b", "a", version)
+				require.NoError(t, err)
+				require.Equal(t, version == tc.want, current, version)
+			}
+			read, err := s3a.getLatestObjectVersion("b", "a")
+			require.NoError(t, err)
+			require.Equal(t, tc.want, versionIdOrNull(read))
+		})
+	}
+}
+
+// The key "a.versions/v_<id>" can have the id of a version of "a", whose file its object
+// then replaced. The file may also be gone.
+func TestPointerToAVersionThatIsGone(t *testing.T) {
+	const versionsDir = "/buckets/b/a" + s3_constants.VersionsFolder
+	now := time.Now().Add(-time.Hour)
+	id, gone := invertedVersionId(now), invertedVersionId(now.Add(time.Minute))
+	replaced := &filer_pb.Entry{Name: "v_" + gone, Attributes: &filer_pb.FuseAttributes{Mtime: now.Add(time.Minute).Unix()}, Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null")}}
+	for name, tc := range map[string]struct {
+		nullTime time.Time
+		file     *filer_pb.Entry
+		want     string
+	}{
+		"replaced, older null object": {now.Add(-time.Hour), replaced, id},
+		"replaced, newer null object": {now.Add(time.Second), replaced, "null"},
+		"no file, older null object":  {now.Add(-time.Hour), nil, id},
+	} {
+		t.Run(name, func(t *testing.T) {
+			folder := &filer_pb.Entry{Name: "a.versions", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+				s3_constants.ExtLatestVersionIdKey:       []byte(gone),
+				s3_constants.ExtLatestVersionFileNameKey: []byte("v_" + gone),
+			}}
+			f := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{
+				"/buckets/b":             {Name: "b", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{s3_constants.ExtVersioningKey: []byte(s3_constants.VersioningEnabled)}},
+				"/buckets/b/a":           {Name: "a", Attributes: &filer_pb.FuseAttributes{Mtime: tc.nullTime.Unix()}},
+				versionsDir:              folder,
+				versionsDir + "/v_" + id: {Name: "v_" + id, Attributes: &filer_pb.FuseAttributes{Mtime: now.Unix()}, Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(id)}},
+			}}
+			if tc.file != nil {
+				f.entries[versionsDir+"/v_"+gone] = tc.file
+			}
+			s3a := newPutTestServer(t, startFakeFiler(t, f))
+			page, err := s3a.listObjectVersions("b", "", "", "", "", 1000)
+			require.NoError(t, err)
+			latest := map[string]bool{}
+			for _, e := range page.Entries {
+				if e.Version != nil && e.Version.Key == "a" {
+					latest[e.Version.VersionId] = e.Version.IsLatest
+				}
+			}
+			require.Equal(t, map[string]bool{id: tc.want == id, "null": tc.want == "null"}, latest)
+			listed, err := s3a.getLatestVersionEntryFromDirectoryEntry("b", "a", folder, false)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, versionIdOrNull(listed))
+			// asked before a read, which repairs the pointer
+			current, err := s3a.isCurrentLatestVersion("b", "a", id)
+			require.NoError(t, err)
+			require.Equal(t, tc.want == id, current)
+			read, err := s3a.getLatestObjectVersion("b", "a")
+			require.NoError(t, err)
+			require.Equal(t, tc.want, versionIdOrNull(read))
+		})
+	}
+}
+
+// A version written outside the normal PUT path has its id only in its name. A listing
+// has it, as a GET does.
+func TestVersionListingHasAVersionWithoutAnIdAttribute(t *testing.T) {
+	const versionsDir = "/buckets/b/a" + s3_constants.VersionsFolder
+	now := time.Now().Add(-time.Hour)
+	older, newer := invertedVersionId(now.Add(-time.Minute)), invertedVersionId(now)
+	for _, tc := range []struct {
+		name     string
+		imported string
+		extended map[string][]byte
+	}{
+		{"the newest, without attributes", newer, nil},
+		{"the newest, with other attributes", newer, map[string][]byte{s3_constants.ExtETagKey: []byte("abc")}},
+		{"an older one", older, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{
+				versionsDir: {Name: "a.versions", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}},
+			}}
+			for id, at := range map[string]time.Time{older: now.Add(-time.Minute), newer: now} {
+				entry := &filer_pb.Entry{Name: "v_" + id, Attributes: &filer_pb.FuseAttributes{Mtime: at.Unix()}, Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(id)}}
+				if id == tc.imported {
+					entry.Extended = tc.extended
+				}
+				f.entries[versionsDir+"/v_"+id] = entry
+			}
+			s3a := newPutTestServer(t, startFakeFiler(t, f))
+			s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningEnabled})
+			page, err := s3a.listObjectVersions("b", "", "", "", "", 1000)
+			require.NoError(t, err)
+			latest := map[string]bool{}
+			for _, e := range page.Entries {
+				require.NotNil(t, e.Version)
+				require.Equal(t, "a", e.Version.Key)
+				latest[e.Version.VersionId] = e.Version.IsLatest
+			}
+			require.Equal(t, map[string]bool{newer: true, older: false}, latest)
+			read, err := s3a.getLatestObjectVersion("b", "a")
+			require.NoError(t, err)
+			require.Equal(t, "v_"+newer, read.Name)
+			read, err = s3a.getSpecificObjectVersion("b", "a", tc.imported)
+			require.NoError(t, err)
+			require.Equal(t, "v_"+tc.imported, read.Name)
+		})
+	}
+}
+
+// The null delete marker of "k" and the object of the key "k.versions/v_null" have the
+// same path. A PUT of "k" in a suspended bucket removes only the marker.
+func TestSuspendedRoutedPutKeepsTheObjectOfAnotherKey(t *testing.T) {
+	const path = "/buckets/b/k.versions/v_null"
+	for _, marker := range []bool{false, true} {
+		f, s3a := newVersionedPutFiler(t)
+		f.entries["/buckets/b"].Extended[s3_constants.ExtVersioningKey] = []byte(s3_constants.VersioningSuspended)
+		f.entries[path] = &filer_pb.Entry{Name: "v_null", Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null")}}
+		if marker {
+			f.entries[path].Extended[s3_constants.ExtDeleteMarkerKey] = []byte("true")
+		}
+		routeToOwner(s3a)
+		r := httptest.NewRequest(http.MethodPut, "/b/k", strings.NewReader("new"))
+		_, code, _ := s3a.putSuspendedVersioningObject(r, "b", "k", r.Body, "")
+		require.Equal(t, s3err.ErrNone, code)
+		require.Equal(t, 1, f.txnCount)
+		require.Equal(t, !marker, f.entries[path] != nil, "marker %v", marker)
+		require.Empty(t, latestVersionId(f))
 	}
 }

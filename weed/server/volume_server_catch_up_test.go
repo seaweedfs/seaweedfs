@@ -110,7 +110,14 @@ func (s catchUpStream) Send(resp *volume_server_pb.VolumeIncrementalCopyResponse
 type catchUpBackend struct {
 	backend.BackendStorageFile
 	synced int64
-	fail   error // the next Sync, once
+	fail   error         // the next Sync, once
+	slow   time.Duration // the next WriteAt, once
+}
+
+func (b *catchUpBackend) WriteAt(p []byte, off int64) (int, error) {
+	time.Sleep(b.slow)
+	b.slow = 0
+	return b.BackendStorageFile.WriteAt(p, off)
 }
 
 func (b *catchUpBackend) Sync() (err error) {
@@ -382,7 +389,8 @@ func tryCatchUp(t *testing.T, c *replicaCatchUp, tasks []*catchUpTask, last uint
 func TestReplicaCatchUpTriesAgain(t *testing.T) {
 	vs, peer := newCatchUpServers(t, 12)
 	here := vs.store.GetVolume(catchUpTestVid)
-	here.DataBackend = &catchUpBackend{BackendStorageFile: here.DataBackend, fail: syscall.EIO}
+	disk := &catchUpBackend{BackendStorageFile: here.DataBackend, fail: syscall.EIO}
+	here.DataBackend = disk
 	c, tasks := newReplicaCatchUp(vs)
 	peer.pulling = func(ctx context.Context, pull int32) time.Duration {
 		switch pull {
@@ -420,6 +428,7 @@ func TestReplicaCatchUpTriesAgain(t *testing.T) {
 	tasks = tryCatchUp(t, c, tasks, 15, "fail to locate") // the second pass
 	writeHeader(header)
 	peer.asked = func(uint64) error { time.Sleep(c.stallTimeout / 4); return nil } // for 5 needles
+	disk.slow = c.stallTimeout * 5 / 4                                             // that is not the peer's
 	tasks = tryCatchUp(t, c, tasks, 20, syscall.EIO.Error())                       // only the first sync failed
 	pulls := peer.pulls.Load()
 	tasks = tryCatchUp(t, c, tasks, 20, syscall.EIO.Error())

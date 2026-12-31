@@ -437,7 +437,12 @@ type PolicyEvaluationArgs struct {
 	// SessionOwners are the ARNs of the role or the user whose session the
 	// principal is. A statement for one of them is for the session as well.
 	SessionOwners []string
-	Conditions    map[string][]string
+	// Accounts has the names that policies have for the account of the
+	// principal: its id, and the ARN of its root. A Deny for the account holds
+	// for everyone in it. An Allow does not: as in AWS, it leaves it to the
+	// account who has access, and so to the policies of the principal.
+	Accounts   []string
+	Conditions map[string][]string
 	// ObjectEntry is the object's metadata from entry.Extended.
 	// Used for evaluating conditions like s3:ExistingObjectTag/<tag-key>.
 	// Tags are stored with s3_constants.AmzObjectTaggingPrefix (X-Amz-Tagging-) prefix.
@@ -448,17 +453,20 @@ type PolicyEvaluationArgs struct {
 	ObjectUnread bool
 	// Claims are JWT claims for jwt:* policy variables (can be nil)
 	Claims map[string]interface{}
-	// InheritedSSEAlgorithm is the canonical SSE algorithm ("AES256" or "aws:kms")
-	// inherited from the CreateMultipartUpload request for UploadPart and
-	// UploadPartCopy actions. The empty string means no SSE was used.
-	InheritedSSEAlgorithm string
-
 	// Original complete grant values supplement only positive string conditions in explicit denies, never allows or negative conditions.
 	OriginalGrantConditions map[string][]string
 
 	// ObjectTagUse, if set, is called for a statement that applies to the
 	// request and has a condition on s3:ExistingObjectTag.
 	ObjectTagUse func()
+}
+
+// namedIn reports whether a statement with the effect is for the principal: by its
+// own name, by that of one whose session it is, or for a Deny by that of its account.
+// matches tells whether the statement has a name.
+func (args *PolicyEvaluationArgs) namedIn(effect PolicyEffect, matches func(name string) bool) bool {
+	return matches(args.Principal) || slices.ContainsFunc(args.SessionOwners, matches) ||
+		effect == PolicyEffectDeny && slices.ContainsFunc(args.Accounts, matches)
 }
 
 // hasObjectTags reports whether the object was read and has tags.
@@ -974,7 +982,7 @@ func (cs *CompiledStatement) EvaluateStatement(args *PolicyEvaluationArgs) bool 
 		matches := func(principal string) bool {
 			return cs.matchesPrincipalSet(args, principal, cs.PrincipalMatchers, cs.DynamicPrincipalPatterns)
 		}
-		if !matches(args.Principal) && !slices.ContainsFunc(args.SessionOwners, matches) {
+		if !args.namedIn(cs.Statement.Effect, matches) {
 			return false
 		}
 	}

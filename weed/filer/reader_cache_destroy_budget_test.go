@@ -29,6 +29,25 @@ func budgetTestViews(chunkSize int, fids ...string) *Interval[*ChunkView] {
 	return views
 }
 
+// goroutineID returns the id of the calling goroutine, as its stack names it.
+func goroutineID() string {
+	buf := make([]byte, 64)
+	header := strings.TrimPrefix(string(buf[:runtime.Stack(buf, false)]), "goroutine ")
+	id, _, _ := strings.Cut(header, " ")
+	return id
+}
+
+// goroutineStacks returns the stack of every goroutine.
+func goroutineStacks() []string {
+	buf := make([]byte, 1<<20)
+	n := runtime.Stack(buf, true)
+	for n == len(buf) {
+		buf = make([]byte, 2*len(buf))
+		n = runtime.Stack(buf, true)
+	}
+	return strings.Split(string(buf[:n]), "\n\n")
+}
+
 // waitForBudgetWaiter runs f in a goroutine and returns once that goroutine,
 // or a download it started, waits for room in the budget, failing if f
 // finished instead. The returned channel reports what f returns.
@@ -37,26 +56,17 @@ func waitForBudgetWaiter(t *testing.T, f func() error) chan error {
 	done := make(chan error, 1)
 	started := make(chan string, 1)
 	go func() {
-		buf := make([]byte, 64)
-		header := strings.TrimPrefix(string(buf[:runtime.Stack(buf, false)]), "goroutine ")
-		id, _, _ := strings.Cut(header, " ")
-		started <- id
+		started <- goroutineID()
 		done <- f()
 	}()
 	id := <-started
-	buf := make([]byte, 1<<20)
 	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
 		select {
 		case err := <-done:
 			t.Fatalf("finished without waiting for room in the budget: %v", err)
 		default:
 		}
-		n := runtime.Stack(buf, true)
-		for n == len(buf) {
-			buf = make([]byte, 2*len(buf))
-			n = runtime.Stack(buf, true)
-		}
-		for _, g := range strings.Split(string(buf[:n]), "\n\n") {
+		for _, g := range goroutineStacks() {
 			header, _, _ := strings.Cut(g, "\n")
 			ours := strings.HasPrefix(header, "goroutine "+id+" ") || strings.Contains(g, " in goroutine "+id+"\n")
 			if ours && strings.Contains(header, "[select") && strings.Contains(g, "(*ReaderCacheBudget).reserve(") {

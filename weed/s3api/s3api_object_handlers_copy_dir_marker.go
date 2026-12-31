@@ -2,7 +2,7 @@ package s3api
 
 import (
 	"bytes"
-	"context"
+	"cmp"
 	"errors"
 	"maps"
 	"net/http"
@@ -68,6 +68,8 @@ func (s3a *S3ApiServer) directoryMarkerSource(bucket, object, versionId string) 
 	marker.IsDirectory = false
 	marker.Attributes.FileMode &^= uint32(os.ModeDir)
 	marker.Attributes.FileSize = uint64(len(marker.Content))
+	// Readers get this one for a marker without a type, not one from its name.
+	marker.Attributes.Mime = cmp.Or(marker.Attributes.Mime, octetStream)
 	return marker, nil
 }
 
@@ -311,30 +313,15 @@ func (s3a *S3ApiServer) copyDirectoryMarkerOntoItself(w http.ResponseWriter, r, 
 			updated.Attributes.Mime = s3_constants.FolderMimeType
 		}
 		updated.Attributes.Mtime = t.Unix()
-		if !holdsVersion {
-			// A marker of an older build can have a pointer older than itself beside
-			// it, which wins over a marker with an id. It goes first, so that the
-			// marker is what the key holds whether or not the update succeeds.
-			if err = s3a.makeDirectoryMarkerCurrentOver(bucket, object, versionsEntry); err != nil {
-				glog.Errorf("CopyObjectHandler: clear the older version of %s/%s as the latest: %v", bucket, object, err)
-				return filerErrorToS3Error(err)
-			}
-		}
-		if logTsNs, err = s3a.conditionalUpdateEntry(context.Background(), parentDir, updated, current); err != nil {
-			switch status.Code(err) {
-			case codes.FailedPrecondition:
+		if logTsNs, err = s3a.updateDirectoryMarker(bucket, object, parentDir, updated, current, versionsEntry, holdsVersion); err != nil {
+			switch {
+			case errors.Is(err, errDirectoryMarkerChanged), errors.Is(err, filer_pb.ErrPreconditionFailed), status.Code(err) == codes.FailedPrecondition:
 				return s3err.ErrConditionalRequestConflict
-			case codes.NotFound:
+			case status.Code(err) == codes.NotFound:
 				return s3err.ErrNoSuchKey
 			}
 			glog.Errorf("CopyObjectHandler: update directory marker %s/%s: %v", bucket, object, err)
 			return filerErrorToS3Error(err)
-		}
-		if holdsVersion {
-			if err = s3a.makeDirectoryMarkerCurrentOver(bucket, object, versionsEntry); err != nil {
-				glog.Errorf("CopyObjectHandler: marker %s/%s is stored, but an older version still counts as the latest: %v", bucket, object, err)
-				return s3err.ErrInternalError
-			}
 		}
 		etag = filer.ETag(updated)
 		copied = updated

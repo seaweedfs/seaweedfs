@@ -66,6 +66,10 @@ type InodeToPath struct {
 	lostNames      map[uint64]lostName
 	lostNamesSwept time.Time
 	lostNamesKept  bool // see KeepLostNames
+	// changedNames has when another client last renamed what was at a name, or a
+	// request here found it gone; see ChangedLately.
+	changedNames      map[util.FullPath]time.Time
+	changedNamesSwept time.Time
 }
 
 // eventName is what an event calls a file: a name, and the number it is stored with.
@@ -254,6 +258,7 @@ func NewInodeToPath(root util.FullPath, ttlSec int) *InodeToPath {
 		fileInodes:      make(map[uint64]uint64),
 		wasCachedDirs:   make(map[util.FullPath]uint64),
 		lostNames:       make(map[uint64]lostName),
+		changedNames:    make(map[util.FullPath]time.Time),
 		cacheMetaTtlSec: time.Second * time.Duration(ttlSec),
 	}
 	t.elsewhere, _ = lru.New[eventName, knownElsewhere](maxElsewhere)
@@ -417,6 +422,13 @@ func (i *InodeToPath) storedNumber(inode uint64) uint64 {
 		return number
 	}
 	return inode
+}
+
+// StoredNumber is storedNumber for a caller without the table lock.
+func (i *InodeToPath) StoredNumber(inode uint64) uint64 {
+	i.RLock()
+	defer i.RUnlock()
+	return i.storedNumber(inode)
 }
 
 // noteFileInode notes the number the file inode is stored with. Requires the table
@@ -1276,6 +1288,31 @@ func (i *InodeToPath) KeepName(path util.FullPath) {
 	i.Lock()
 	defer i.Unlock()
 	delete(i.lostNames, i.path2inode[path])
+}
+
+// NoteChanged notes that another client has renamed what was at path, or that a
+// request here found it gone.
+func (i *InodeToPath) NoteChanged(path util.FullPath) {
+	i.Lock()
+	defer i.Unlock()
+	now := time.Now()
+	if now.Sub(i.changedNamesSwept) > lostNameWait {
+		maps.DeleteFunc(i.changedNames, func(_ util.FullPath, at time.Time) bool { return now.Sub(at) > lostNameWait })
+		i.changedNamesSwept = now
+	}
+	i.changedNames[path] = now
+}
+
+// ChangedLately reports whether NoteChanged was told of path within lostNameWait.
+// Programs on several machines that save through one temporary name rename the next
+// file as well before the event of that is here. The kernel looks a name up a second
+// time where the file it found has lost it, and not a third: so what the cache has at
+// the name is asked for on the filer.
+func (i *InodeToPath) ChangedLately(path util.FullPath) bool {
+	i.RLock()
+	defer i.RUnlock()
+	at, found := i.changedNames[path]
+	return found && time.Since(at) <= lostNameWait
 }
 
 // LostNameSince reports whether path is not the inode's, or the inode lost a

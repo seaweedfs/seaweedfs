@@ -138,7 +138,6 @@ const (
 	OwnershipControlsNotFoundError
 	ErrNoSuchTagSet
 	ErrNoSuchObjectLockConfiguration
-	ErrNoSuchObjectLegalHold
 	ErrInvalidRetentionPeriod
 	ErrObjectLockConfigurationNotFoundError
 	ErrInvalidUnorderedWithDelimiter
@@ -197,6 +196,9 @@ const (
 	ErrAuthorizationHeaderWrongRegion
 	ErrAuthorizationQueryWrongRegion
 	ErrMountFullUploadRequired
+	// An ACL request with both a header and a body.
+	ErrUnexpectedContent
+	ErrCannedAclWithGrants
 )
 
 // Error message constants for checksum validation
@@ -313,11 +315,6 @@ var errorCodeResponse = map[ErrorCode]APIError{
 	ErrNoSuchObjectLockConfiguration: {
 		Code:           "NoSuchObjectLockConfiguration",
 		Description:    "The specified object does not have an ObjectLock configuration",
-		HTTPStatusCode: http.StatusNotFound,
-	},
-	ErrNoSuchObjectLegalHold: {
-		Code:           "NoSuchObjectLegalHold",
-		Description:    "The specified object does not have a legal hold configuration",
 		HTTPStatusCode: http.StatusNotFound,
 	},
 	ErrInvalidRetentionPeriod: {
@@ -841,6 +838,16 @@ var errorCodeResponse = map[ErrorCode]APIError{
 		HTTPStatusCode: http.StatusNotFound,
 	},
 
+	ErrUnexpectedContent: {
+		Code:           "UnexpectedContent",
+		Description:    "This request does not support content",
+		HTTPStatusCode: http.StatusBadRequest,
+	},
+	ErrCannedAclWithGrants: {
+		Code:           "InvalidRequest",
+		Description:    "Specifying both Canned ACLs and Header Grants is not allowed",
+		HTTPStatusCode: http.StatusBadRequest,
+	},
 	ErrMalformedACL: {
 		Code:           "MalformedACLError",
 		Description:    "The XML you provided was not well-formed or did not validate against our published schema.",

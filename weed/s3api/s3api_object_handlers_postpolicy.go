@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/dustin/go-humanize"
 	"github.com/gorilla/mux"
@@ -59,10 +60,6 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 	defer fileBody.Close()
 
 	formValues.Set("Bucket", bucket)
-	// An unsigned form, which passes with auth off, has no s3:authType, like any other unsigned request.
-	if formValues.Get("Signature") != "" || formValues.Get("X-Amz-Signature") != "" {
-		r = r.WithContext(policy_engine.WithFormUpload(r.Context()))
-	}
 
 	if fileName != "" && strings.Contains(formValues.Get("Key"), "${filename}") {
 		formValues.Set("Key", strings.Replace(formValues.Get("Key"), "${filename}", fileName, -1))
@@ -117,9 +114,10 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 	}
 
 	// Handle policy if it is set.
+	var postPolicyForm policy.PostPolicyForm
 	if len(policyBytes) > 0 {
 
-		postPolicyForm, err := policy.ParsePostPolicyForm(string(policyBytes))
+		postPolicyForm, err = policy.ParsePostPolicyForm(string(policyBytes))
 		if err != nil {
 			s3err.WriteErrorResponse(w, r, s3err.ErrInvalidPolicyDocument)
 			return
@@ -146,6 +144,11 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 				return
 			}
 		}
+	}
+
+	// An unsigned form, which passes with auth off, has no s3:authType, like any other unsigned request.
+	if formValues.Get("Signature") != "" || formValues.Get("X-Amz-Signature") != "" {
+		r = r.WithContext(policy_engine.WithFormUpload(r.Context(), formSignedAt(formValues, postPolicyForm)))
 	}
 
 	// Get ContentType from post formData
@@ -559,6 +562,24 @@ func getRedirectPostRawQuery(rawQuery, bucket, key, etag string) string {
 		return redirectValues.Encode()
 	}
 	return rawQuery + "&" + redirectValues.Encode()
+}
+
+// formSignedAt returns when a form was signed, or zero for signature V2, which does not
+// tell. The date field is as the signer had it only if the signed policy has it, too.
+// Otherwise it is the day of the signing key, which the signature proves.
+func formSignedAt(formValues http.Header, form policy.PostPolicyForm) time.Time {
+	if _, v2 := formValues["Signature"]; v2 {
+		return time.Time{}
+	}
+	for _, condition := range form.Conditions.Policies {
+		if condition.Operator == "eq" && strings.EqualFold(condition.Key, "$x-amz-date") {
+			if signedAt, err := time.Parse(iso8601Format, condition.Value); err == nil {
+				return signedAt
+			}
+		}
+	}
+	credential, _ := parseCredentialHeader("Credential=" + formValues.Get("X-Amz-Credential"))
+	return credential.scope.date
 }
 
 // Check to see if Policy is signed correctly, returning the signing identity.

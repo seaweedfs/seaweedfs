@@ -6,6 +6,7 @@ on:
     paths:
       - 'test/volume_server/**'
       - 'weed/server/**'
+      - 'weed/shell/command_volume_merge.go'
       - 'weed/storage/**'
       - 'weed/pb/volume_server.proto'
       - 'weed/pb/volume_server_pb/**'
@@ -15,6 +16,7 @@ on:
     paths:
       - 'test/volume_server/**'
       - 'weed/server/**'
+      - 'weed/shell/command_volume_merge.go'
       - 'weed/storage/**'
       - 'weed/pb/volume_server.proto'
       - 'weed/pb/volume_server_pb/**'
@@ -29,8 +31,6 @@ permissions:
 
 env:
   TEST_TIMEOUT: '30m'
-  # Keep in step with the length of matrix.shard below.
-  SHARD_COUNT: 3
 
 jobs:
   build-weed:
@@ -71,11 +71,17 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     needs: [build-weed]
+    env:
+      # Keep in step with the shards listed in the matrix below.
+      SHARD_COUNT: ${{ matrix.test-type == 'merge' && 1 || 3 }}
     strategy:
       fail-fast: false
       matrix:
         test-type: [grpc, http]
         shard: [1, 2, 3]
+        include:
+          - test-type: merge
+            shard: 1
 
     steps:
       - name: Checkout code

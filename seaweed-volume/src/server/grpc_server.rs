@@ -586,6 +586,7 @@ impl VolumeGrpcService {
         let mut total_files: u64 = 0;
         let mut broken_volume_ids: Vec<u32> = Vec::new();
         let mut details: Vec<String> = Vec::new();
+        let mut broken_needles: Vec<volume_server_pb::BrokenNeedle> = Vec::new();
         let mut broken_vols: Vec<(Arc<Volume>, u64)> = Vec::new();
 
         // Scrub phase. The scan of a large volume takes minutes, so it runs on the
@@ -609,18 +610,26 @@ impl VolumeGrpcService {
             let scanned = vol.clone();
             let scan = tokio::task::spawn_blocking(move || {
                 // INDEX mode (1) calls scrub_index; FULL (2) and LOCAL (3) call scrub
+                let mut damaged = Vec::new();
                 let result = if mode == 1 {
                     scanned.scrub_index()
                 } else {
-                    scanned.scrub()
+                    scanned.scrub_needles().map(|(files, broken, needles)| {
+                        damaged = needles;
+                        (files, broken)
+                    })
                 };
+                damaged.retain(|needle| scanned.reads_record_of(needle));
                 // counted here, since it waits for a vacuum that reads its new index
                 let file_count = result.as_ref().map_or_else(|_| scanned.file_count(), |_| 0);
-                (result, file_count)
+                (result, damaged, file_count)
             });
-            let (scrub_result, file_count) = match scan.await {
+            let (scrub_result, damaged, file_count) = match scan.await {
                 Ok(done) => done,
-                Err(e) if e.is_panic() => (Err(VolumeError::Io(std::io::Error::other(e))), 0),
+                Err(e) if e.is_panic() => {
+                    let e = VolumeError::Io(std::io::Error::other(e));
+                    (Err(e), Vec::new(), 0)
+                }
                 Err(_) => continue, // the runtime shuts down
             };
             if !matches!(&scrub_result, Ok((_, broken)) if broken.is_empty())
@@ -634,6 +643,11 @@ impl VolumeGrpcService {
                 continue;
             }
             total_volumes += 1;
+            broken_needles.extend(damaged.iter().map(|needle| volume_server_pb::BrokenNeedle {
+                volume_id: vid.0,
+                needle_id: needle.id.0,
+                size: needle.size.0,
+            }));
 
             match scrub_result {
                 Ok((files, broken)) => {
@@ -712,6 +726,7 @@ impl VolumeGrpcService {
             total_files,
             broken_volume_ids,
             details,
+            broken_needles,
         }))
     }
 
@@ -1383,6 +1398,15 @@ impl VolumeGrpcService {
                         ),
                         Ok(Err(EcMiss::VolumeNotFound)) => {
                             Some(format!("ec shard {} not found", file_id.volume_id))
+                        }
+                        // Nothing of a damaged record is needed when skipping, so it
+                        // can go, as in a normal volume.
+                        Err(e)
+                            if req.skip_cookie_check
+                                && e.kind() == std::io::ErrorKind::InvalidData =>
+                        {
+                            tracing::warn!("delete damaged ec needle {fid_str}: {e}");
+                            None
                         }
                         Err(e) => Some(e.to_string()),
                     };
@@ -3351,14 +3375,22 @@ impl VolumeServer for VolumeGrpcService {
         };
 
         let disk = vol.disk();
-        let write = move || vol.write_needle_blob_and_index(needle_id, &req.needle_blob, size);
+        let write = move || match req.repair {
+            true => vol.repair_needle(needle_id, &req.needle_blob, size),
+            false => vol.write_needle_blob_and_index(needle_id, &req.needle_blob, size),
+        };
         let written = disk_io::append(disk, write).await;
-        written.unwrap_or_else(|e| Err(e.into())).map_err(|e| {
-            failed_write(Status::internal(format!(
-                "write blob needle {} size {}: {}",
-                needle_id.0, size.0, e
-            )))
-        })?;
+        written
+            .unwrap_or_else(|e| Err(e.into()))
+            .map_err(|e| match e {
+                VolumeError::NotRepaired(_) => {
+                    failed_write(Status::failed_precondition(e.to_string()))
+                }
+                e => failed_write(Status::internal(format!(
+                    "write blob needle {} size {}: {}",
+                    needle_id.0, size.0, e
+                ))),
+            })?;
 
         Ok(Response::new(volume_server_pb::WriteNeedleBlobResponse {}))
     }
@@ -4888,6 +4920,7 @@ impl VolumeServer for VolumeGrpcService {
             // the check above; collect concrete dirs for the decoder.
             EcDecodeJob {
                 vid,
+                version: layout.version,
                 dat_dir: ec_vol.dir.clone(),
                 ecx_dir: ec_vol.ecx_actual_dir().to_string(),
                 idx_dir: ec_vol.dir_idx.clone(),
@@ -9182,6 +9215,7 @@ fn get_disk_usage(path: &str) -> (u64, u64) {
 /// under the store lock so the decode itself runs without it.
 struct EcDecodeJob {
     vid: VolumeId,
+    version: Version,
     dat_dir: String,
     ecx_dir: String,
     idx_dir: String,
@@ -9195,10 +9229,11 @@ struct EcDecodeJob {
 }
 
 impl EcDecodeJob {
-    fn run(self, state: &VolumeServerState) -> Result<(), Status> {
+    fn run(self, state: &Arc<VolumeServerState>) -> Result<(), Status> {
         use crate::storage::erasure_coding::{ec_bitrot, ec_decoder};
         let EcDecodeJob {
             vid,
+            version,
             dat_dir,
             ecx_dir,
             idx_dir,
@@ -9320,6 +9355,27 @@ impl EcDecodeJob {
         .map_err(|e| Status::internal(format!("WriteDatFile: {}", e)))?;
         ec_decoder::verify_decoded_dat_file(&dat_dir, &collection, vid, dat_file_size)
             .map_err(|e| Status::internal(format!("VerifyDecodedDatFile: {}", e)))?;
+
+        // Without the checksums of a sidecar nobody has looked at the data
+        // shards yet.
+        if bitrot_status == ec_bitrot::BitrotStatus::Off {
+            let file_name = |dir: &str, ext: &str| {
+                crate::storage::volume::volume_file_name(dir, &collection, vid) + ext
+            };
+            let dat_path = file_name(&dat_dir, ".dat");
+            let ecx_path = file_name(&ecx_dir, ".ecx");
+            if let Err(e) = super::store_ec::restore_decoded_needles(
+                state,
+                vid,
+                version,
+                &dat_path,
+                &ecx_path,
+                &deleted.ids,
+            ) {
+                let _ = std::fs::remove_file(&dat_path);
+                return Err(Status::internal(format!("ec volume {}: {}", vid, e)));
+            }
+        }
 
         // Publishing phase: local .ecj appends for this vid wait on
         // ec_decode_tail_notify until the .idx is written and compaction
@@ -16726,7 +16782,7 @@ mod tests {
                 volume_id: 1,
                 needle_id: 11,
                 size: -100,
-                needle_blob: vec![],
+                ..Default::default()
             }))
             .await
             .expect_err("negative size must be rejected");
@@ -18866,6 +18922,43 @@ mod tests {
         assert!(is_refused(&e), "{e}");
     }
 
+    /// The shards that make up for a damaged one are looked up also for a needle
+    /// whose bytes are all here.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_ec_read_of_a_damaged_local_shard_looks_the_others_up() {
+        use crate::server::store_ec::read_ec_shard_needle_distributed;
+        use master_pb::lookup_ec_volume_response::EcShardIdLocation;
+        let (service, tmp) = make_local_service_with_volume("", None);
+        generate_and_mount_ec_1(&service, vec![0]).await;
+        let (peer, _peer_tmp, _shutdown) =
+            serve_ec_1_shards_from_a_peer(&tmp, (1..14).collect(), false).await;
+        {
+            let mut store = service.state.store.write().unwrap();
+            store.unmount_volume(VolumeId(1)).unwrap();
+        }
+        let port: u32 = peer.rsplit('.').next().unwrap().parse().unwrap();
+        let holders = (1..14).map(|shard_id| EcShardIdLocation {
+            shard_id,
+            locations: vec![master_pb::Location {
+                url: format!("127.0.0.1:{port}"),
+                grpc_port: port,
+                ..Default::default()
+            }],
+        });
+        *service.state.current_master_url.write().await =
+            crate::server::handlers::tests::spawn_ec_lookup_master(holders.collect()).await;
+
+        let shard = tmp.path().join("1.ec00");
+        let mut bytes = std::fs::read(&shard).unwrap();
+        let body = b"ec-generate";
+        let at = bytes.windows(body.len()).position(|w| w == body).unwrap();
+        bytes[at] ^= 0xff;
+        std::fs::write(&shard, bytes).unwrap();
+
+        let read = read_ec_shard_needle_distributed(&service.state, VolumeId(1), NeedleId(11));
+        assert_eq!(read.await.unwrap().unwrap().data, body);
+    }
+
     /// Needle meta answers carry the crc in Go's form, so callers comparing a
     /// needle across Go and Rust servers see the same value.
     #[tokio::test]
@@ -20399,6 +20492,51 @@ mod tests {
             (400, "File Random Cookie does not match.".to_string())
         );
         let (status, error) = batch_delete_1(&service, 11, 0x9999, true).await;
+        assert_eq!((status, error.as_str()), (202, ""));
+        assert_eq!(
+            batch_delete_1(&service, 11, 0x3344, true).await,
+            (304, String::new())
+        );
+    }
+
+    /// Writes other garbage to each shard at `body` of `ec_1_with_a_manifest_needle`,
+    /// moved by `offset`, so that none can make up for it.
+    fn damage_ec_1(tmp: &TempDir, body: &[u8], offset: isize, length: usize) {
+        let ec00 = std::fs::read(tmp.path().join("1.ec00")).unwrap();
+        let at = ec00.windows(body.len()).position(|w| w == body).unwrap();
+        let at = at.checked_add_signed(offset).unwrap();
+        for id in 0..14u8 {
+            let path = tmp.path().join(format!("1.ec{id:02}"));
+            let mut bytes = std::fs::read(&path).unwrap();
+            bytes[at..at + length].fill(0x51u8.wrapping_add(id.wrapping_mul(id).wrapping_mul(7)));
+            std::fs::write(path, bytes).unwrap();
+        }
+    }
+
+    /// A damaged id in the header must not send the delete to another needle.
+    #[tokio::test]
+    async fn test_batch_delete_ec_needle_with_a_damaged_id() {
+        let (service, tmp) = ec_1_with_a_manifest_needle().await;
+        // before the sizes of the record and of the data
+        let id_at = -8 - NEEDLE_ID_SIZE as isize;
+        damage_ec_1(&tmp, b"ec-generate", id_at, NEEDLE_ID_SIZE);
+
+        let (status, error) = batch_delete_1(&service, 11, 0x3344, false).await;
+        assert_eq!((status, error.as_str()), (202, ""));
+        assert_eq!(
+            batch_delete_1(&service, 11, 0x3344, true).await,
+            (304, String::new())
+        );
+    }
+
+    /// A damaged needle can be deleted when its cookie is not asked for.
+    #[tokio::test]
+    async fn test_batch_delete_damaged_ec_needle() {
+        let (service, tmp) = ec_1_with_a_manifest_needle().await;
+        damage_ec_1(&tmp, b"ec-generate", 0, b"ec-generate".len());
+
+        assert_eq!(batch_delete_1(&service, 11, 0x3344, false).await.0, 404);
+        let (status, error) = batch_delete_1(&service, 11, 0x3344, true).await;
         assert_eq!((status, error.as_str()), (202, ""));
         assert_eq!(
             batch_delete_1(&service, 11, 0x3344, true).await,
@@ -22163,6 +22301,113 @@ mod tests {
         assert_decoded_volume(&service, (2, 2), &[2], &[1, 3]);
     }
 
+    /// The shards are deleted after a decode. A needle that the parity shards still
+    /// make up for, as reads do, must not be lost then. This volume has no checksum
+    /// sidecar. Mirrors Go's TestVolumeEcShardsToVolumeWithADamagedDataShard.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_volume_ec_shards_to_volume_with_a_damaged_data_shard() {
+        let missing_shards = "needle 2 is damaged, and shards [10, 11, 12, 13] cannot be read";
+        let damaged_shards = "needle 2 is damaged, and its shards do not match each other";
+        // the shards that are damaged where needle 2 is, whether that is only its
+        // id in the header, whether they were encoded like that, the shards that
+        // are missing, whether the needle is restored, and why the decode is refused
+        for (damaged, only_id, encoded, missing, restored, refused) in [
+            (vec![0u8], false, false, vec![], true, ""),
+            (vec![0], false, false, vec![11u8, 12, 13], true, ""),
+            (
+                vec![0],
+                false,
+                false,
+                vec![10, 11, 12, 13],
+                false,
+                missing_shards,
+            ),
+            (
+                vec![0, 1, 2, 10, 11, 12],
+                false,
+                false,
+                vec![],
+                false,
+                damaged_shards,
+            ),
+            (vec![0], false, true, vec![], false, ""),
+            (vec![0], true, false, vec![], true, ""),
+            (
+                vec![0],
+                true,
+                false,
+                vec![10, 11, 12, 13],
+                false,
+                missing_shards,
+            ),
+            (vec![0], true, true, vec![], true, ""),
+        ] {
+            let (service, _tmp, data, _idx, _) = make_split_idx_ec_decode_service(&[], true).await;
+            std::fs::remove_file(format!("{data}/1.ecsum")).unwrap();
+            let shard = |id: u8| format!("{data}/1.ec{id:02}");
+            let body = b"split idx decode needle 2";
+            let mut shards: Vec<_> = (0..14)
+                .map(|id| std::fs::read(shard(id)).unwrap())
+                .collect();
+            let at = shards[0]
+                .windows(body.len())
+                .position(|w| w == body)
+                .unwrap();
+            let place = match only_id {
+                // before the sizes of the record and of the data
+                true => at - 8 - NEEDLE_ID_SIZE..at - 8,
+                false => at..at + body.len(),
+            };
+            for &id in &damaged {
+                for (i, byte) in shards[id as usize][place.clone()].iter_mut().enumerate() {
+                    *byte ^= id * 7 + i as u8 + 1;
+                }
+            }
+            if encoded {
+                let rs = reed_solomon_erasure::galois_8::ReedSolomon::new(10, 4).unwrap();
+                rs.encode(&mut shards).unwrap();
+            }
+            for (id, bytes) in shards.iter().enumerate() {
+                std::fs::write(shard(id as u8), bytes).unwrap();
+            }
+            {
+                let mut store = service.state.store.write().unwrap();
+                store.unmount_ec_shards(VolumeId(1), &missing);
+            }
+            for &id in &missing {
+                std::fs::remove_file(shard(id)).unwrap();
+            }
+
+            let request = ec_shards_to_volume_request();
+            let decoded = service.volume_ec_shards_to_volume(request).await;
+            if !refused.is_empty() {
+                let err = decoded.unwrap_err();
+                assert!(err.message().contains(refused), "{}", err.message());
+                assert!(!std::path::Path::new(&format!("{data}/1.dat")).exists());
+                continue;
+            }
+            decoded.unwrap();
+
+            let mut store = service.state.store.write().unwrap();
+            let all_shards: Vec<ShardId> = (0..14).collect();
+            store.unmount_ec_shards(VolumeId(1), &all_shards);
+            store.mount_volume(VolumeId(1), "", 0).unwrap();
+            for id in 1..=3 {
+                let mut n = Needle {
+                    id: NeedleId(id),
+                    ..Needle::default()
+                };
+                let read = store.read_volume_needle(VolumeId(1), &mut n);
+                if id == 2 && !restored {
+                    assert!(read.is_err(), "{damaged:?} {missing:?}");
+                    continue;
+                }
+                read.unwrap();
+                assert_eq!(n.data, format!("split idx decode needle {id}").into_bytes());
+            }
+        }
+    }
+
     /// Collected journals land in the idx dir even when the .ecx is beside the
     /// shards, so the decode reads deletions from both.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -22440,6 +22685,7 @@ mod tests {
             let data_shards = ec_vol.data_shards as usize;
             EcDecodeJob {
                 vid: VolumeId(1),
+                version: ec_vol.version,
                 dat_dir: ec_vol.dir.clone(),
                 ecx_dir: ec_vol.ecx_actual_dir().to_string(),
                 idx_dir: ec_vol.dir_idx.clone(),
