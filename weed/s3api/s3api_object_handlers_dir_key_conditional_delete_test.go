@@ -104,3 +104,45 @@ func TestDeleteOfADirectoryKeyStoredAsAVersionOnAnOlderFiler(t *testing.T) {
 		f.mu.Unlock()
 	}
 }
+
+// A delete of the version that the condition is about does not take the object write
+// lock either. The key holds the marker again then, which the condition does not name.
+func TestConditionalDeleteOfADirectoryKeyWhileItsVersionIsDeleted(t *testing.T) {
+	const marker, versions = "/buckets/b/dir", "/buckets/b/dir/.versions"
+	large := largeBody(2200)
+	for _, batch := range []bool{false, true} {
+		answers := map[bool]int{}
+		for landOn := 1; ; landOn++ {
+			s3a, f := newVersionedDirKeyServer(t)
+			putDirKeyBody(t, s3a, "dir/", "small")
+			version := putDirKeyBody(t, s3a, "dir/", large)
+			calls, refused := 0, false
+			f.mu.Lock()
+			land := func() {
+				if calls++; calls != landOn {
+					return
+				}
+				refused = f.entries[versions] != nil
+				delete(f.entries, versions+"/"+s3a.getVersionFileName(version))
+				delete(f.entries, versions)
+			}
+			f.beforeLookup = func(string) { land() }
+			f.txnCheck = func(*filer_pb.ObjectTransactionRequest) { land() }
+			f.mu.Unlock()
+
+			code := deleteOf{key: "dir/", ifMatch: fmt.Sprintf(`"%x"`, md5.Sum([]byte(large)))}.send(t, s3a, batch)
+
+			f.mu.Lock()
+			f.beforeLookup, f.txnCheck = nil, nil
+			landed, kept := calls >= landOn, f.entries[marker] != nil
+			f.mu.Unlock()
+			require.Equal(t, refused, code != "", "batch %v, before call %d: %q", batch, landOn, code)
+			require.Equal(t, refused, kept, "batch %v, before call %d", batch, landOn)
+			if !landed {
+				break
+			}
+			answers[refused]++
+		}
+		require.Len(t, answers, 2)
+	}
+}

@@ -441,24 +441,24 @@ func (s3a *S3ApiServer) dropDirectoryKeyHistory(r *http.Request, bucket, object 
 		glog.Errorf("deleteDirectoryMarker: cannot read the versioning of %s: %v", bucket, err)
 		return false, s3err.ErrInternalError
 	}
+	if !versioned {
+		// Keys under "<object>/.versions" are objects then. They stay, and keep the
+		// directory as any other child does.
+		return false, s3err.ErrNone
+	}
 	for attempt := 1; ; attempt++ {
 		history, err := s3a.getObjectScopedEntryRoutedByKey(bucket, object, s3a.toFilerPath(bucket, object), s3_constants.VersionsFolder)
-		switch {
-		case errors.Is(err, filer_pb.ErrNotFound):
-			return false, s3err.ErrNone
-		case err != nil:
+		if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
 			glog.Errorf("deleteDirectoryMarker: cannot read stale history of %s/%s/: %v", bucket, object, err)
 			return false, s3err.ErrInternalError
-		case !versioned || !history.IsDirectory || history.IsDirectoryKeyObject():
-			// Not a history: the object "dir/.versions", or keys under it in a bucket
-			// that never had versioning. It stays, and keeps the directory as any
-			// other child does.
-			return false, s3err.ErrNone
 		}
 		if check != nil {
 			if gone, code := check(); gone || code != s3err.ErrNone {
 				return gone, code
 			}
+		}
+		if err != nil || !history.IsDirectory || history.IsDirectoryKeyObject() {
+			return false, s3err.ErrNone // no history, or an object "dir/.versions", which stays
 		}
 		names, code := s3a.removableHistory(r, bucket, object, governanceBypassAllowed, expiration)
 		if code != s3err.ErrNone {
