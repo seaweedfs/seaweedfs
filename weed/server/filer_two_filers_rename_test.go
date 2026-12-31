@@ -14,6 +14,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // heldStore is one filer's view of the shared store, which holds that filer at
@@ -190,11 +192,11 @@ func TestDirectoryRenameLocksForAnotherStoreBelow(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 			defer cancel()
 			_, unlockSecond, err := h.fsB.lockRename(ctx, "test", "/ckpt/old", "/ckpt/new")
-			if waits := err != nil; waits != tc.waits {
-				t.Errorf("the other filer's rename waits: %v (%v), want %v", waits, err, tc.waits)
-			}
 			if err == nil {
 				unlockSecond()
+			}
+			if waits := status.Code(err) == codes.DeadlineExceeded; waits != tc.waits || !waits && err != nil {
+				t.Errorf("the other filer's rename waits: %v (%v), want %v", waits, err, tc.waits)
 			}
 		})
 	}
