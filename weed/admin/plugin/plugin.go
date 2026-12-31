@@ -853,11 +853,16 @@ func (r *Plugin) executeJobWithExecutor(
 	// types without an allocator registered. MaxJobsPerDetection caps
 	// the divisor so a singleton job (maxJobs=1) gets the full budget on
 	// the single active worker, not 1/N of it.
-	concurrentJobs := r.concurrentJobs(job.JobType, adminRuntime, filerGroupCount(clusterContext, job.JobType))
+	resolvedRuntime, err := r.resolvedAdminRuntime(job.JobType)
+	if err != nil {
+		return nil, err
+	}
+	jobsPerWorker := min(resolvedRuntime.GetPerWorkerExecutionConcurrency(), max(1, resolvedRuntime.GetGlobalExecutionConcurrency()))
+	concurrentJobs := r.concurrentJobs(job.JobType, resolvedRuntime, filerGroupCount(clusterContext, job.JobType))
 	if clusterContext, err = clusterContextForJob(clusterContext, job); err != nil {
 		return nil, err
 	}
-	clusterContext = r.decorateClusterContextForJob(clusterContext, job.JobType, adminConfigValues, concurrentJobs)
+	clusterContext = r.decorateClusterContextForJob(clusterContext, job.JobType, adminConfigValues, concurrentJobs, int(jobsPerWorker))
 
 	// The request goes out on this stream and no other, so a newer stream
 	// of the worker can tell it never received it.

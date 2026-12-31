@@ -163,6 +163,10 @@ func TestRateIsSharedByTheJobsOfFilerGroups(t *testing.T) {
 	require.Equal(t, 4, r.concurrentJobs(s3LifecycleJobType, runtime, 300))
 	runtime.GlobalExecutionConcurrency = 2
 	require.Equal(t, 2, r.concurrentJobs(s3LifecycleJobType, runtime, 300), "a configured limit stands")
+
+	config := adminConfig(s3LifecycleClusterDeletesPerSecondKey, 100)
+	out := r.decorateClusterContextForJob(&plugin_pb.ClusterContext{}, s3LifecycleJobType, config, 10, 2)
+	require.Equal(t, "12.5", out.Metadata[s3LifecycleMetadataDeletesPerSecond], "4 workers run 2 jobs each")
 }
 
 func TestObservationsOfFilerGroupsStayApart(t *testing.T) {
