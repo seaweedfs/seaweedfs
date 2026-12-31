@@ -487,8 +487,9 @@ func (e *PolicyEngine) StoreType() string {
 	return e.config.StoreType
 }
 
-// Evaluate evaluates policies against a request context (filerAddress ignored for memory stores)
-func (e *PolicyEngine) Evaluate(ctx context.Context, filerAddress string, evalCtx *EvaluationContext, policyNames []string) (*EvaluationResult, error) {
+// Evaluate evaluates policies against a request context (filerAddress ignored for memory stores):
+// those stored under policyNames, and those that only the principal has, in inline by name.
+func (e *PolicyEngine) Evaluate(ctx context.Context, filerAddress string, evalCtx *EvaluationContext, policyNames []string, inline map[string]*PolicyDocument) (*EvaluationResult, error) {
 	if !e.initialized {
 		return nil, fmt.Errorf("policy engine not initialized")
 	}
@@ -503,7 +504,7 @@ func (e *PolicyEngine) Evaluate(ctx context.Context, filerAddress string, evalCt
 			Principal:         evalCtx.Principal,
 			Action:            evalCtx.Action,
 			Resource:          evalCtx.Resource,
-			PoliciesEvaluated: policyNames,
+			PoliciesEvaluated: slices.Concat(policyNames, slices.Sorted(maps.Keys(inline))),
 		},
 	}
 
@@ -511,14 +512,8 @@ func (e *PolicyEngine) Evaluate(ctx context.Context, filerAddress string, evalCt
 	explicitDeny := false
 	hasAllow := false
 
-	// Evaluate each policy
-	for _, policyName := range policyNames {
-		policy, err := e.store.GetPolicy(ctx, filerAddress, policyName)
-		if err != nil {
-			continue // Skip policies that can't be loaded
-		}
-
-		// Evaluate each statement in the policy
+	// Evaluate each statement in the policy
+	evaluate := func(policyName string, policy *PolicyDocument) {
 		for _, statement := range policy.Statement {
 			e.noteObjectTagUse(ctx, &statement, evalCtx)
 			if e.statementMatches(&statement, evalCtx) {
@@ -537,6 +532,18 @@ func (e *PolicyEngine) Evaluate(ctx context.Context, filerAddress string, evalCt
 				}
 			}
 		}
+	}
+
+	// Evaluate each policy
+	for _, policyName := range policyNames {
+		policy, err := e.store.GetPolicy(ctx, filerAddress, policyName)
+		if err != nil {
+			continue // Skip policies that can't be loaded
+		}
+		evaluate(policyName, policy)
+	}
+	for policyName, policy := range inline {
+		evaluate(policyName, policy)
 	}
 
 	result.MatchingStatements = matchingStatements
@@ -819,6 +826,10 @@ func (e *PolicyEngine) matchesActions(actions []string, requestedAction string, 
 func (e *PolicyEngine) matchesResources(resources []string, requestedResource string, evalCtx *EvaluationContext) bool {
 	for _, resource := range resources {
 		if awsIAMResourceMatch(policy_engine.CanonicalIAMResource(resource), requestedResource, evalCtx) {
+			return true
+		}
+		// An sts: action is authorized against the ARN that its caller has for the role.
+		if strings.HasPrefix(evalCtx.Action, "sts:") && awsIAMResourceMatch(resource, requestedResource, evalCtx) {
 			return true
 		}
 	}

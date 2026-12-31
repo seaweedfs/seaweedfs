@@ -652,6 +652,29 @@ type ListRolePoliciesResponse struct {
 	CommonResponse
 }
 
+// PutRolePolicyResponse is the response for PutRolePolicy.
+type PutRolePolicyResponse struct {
+	XMLName xml.Name `xml:"https://iam.amazonaws.com/doc/2010-05-08/ PutRolePolicyResponse"`
+	CommonResponse
+}
+
+// GetRolePolicyResponse is the response for GetRolePolicy.
+type GetRolePolicyResponse struct {
+	XMLName             xml.Name `xml:"https://iam.amazonaws.com/doc/2010-05-08/ GetRolePolicyResponse"`
+	GetRolePolicyResult struct {
+		RoleName       string `xml:"RoleName"`
+		PolicyName     string `xml:"PolicyName"`
+		PolicyDocument string `xml:"PolicyDocument"`
+	} `xml:"GetRolePolicyResult"`
+	CommonResponse
+}
+
+// DeleteRolePolicyResponse is the response for DeleteRolePolicy.
+type DeleteRolePolicyResponse struct {
+	XMLName xml.Name `xml:"https://iam.amazonaws.com/doc/2010-05-08/ DeleteRolePolicyResponse"`
+	CommonResponse
+}
+
 // ListInstanceProfilesForRoleResponse is the response for
 // ListInstanceProfilesForRole.
 type ListInstanceProfilesForRoleResponse struct {

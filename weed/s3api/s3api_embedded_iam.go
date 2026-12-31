@@ -2988,7 +2988,7 @@ func iamActsOnCaller(action string) bool {
 }
 
 // iamActionResources are the ARNs an action is authorized against, all of them: the
-// user, group or policy it names, as in AWS, so that a policy can say which ones a
+// user, group, role or policy it names, as in AWS, so that a policy can say which ones a
 // grant or a denial is for (arn:aws:iam:::user/team-parent), and the name a rename
 // gives. The account segment stays empty so existing arn:aws:iam:::* wildcard
 // grants keep matching. An action that names none of them is authorized against the
@@ -3015,6 +3015,11 @@ func iamActionResources(action, targetUserName string, form url.Values) []string
 		if action == "UpdateGroup" {
 			names = append(names, form.Get("NewGroupName"))
 		}
+	case actionCreateRole, actionGetRole, actionDeleteRole, actionUpdateAssumeRolePolicy,
+		actionAttachRolePolicy, actionDetachRolePolicy, actionListAttachedRolePolicies,
+		actionPutRolePolicy, actionGetRolePolicy, actionDeleteRolePolicy, actionListRolePolicies,
+		actionListInstanceProfilesForRole:
+		kind, names = "role/", []string{strings.TrimSpace(form.Get("RoleName"))} // as requireRole takes it
 	case "CreatePolicy":
 		kind, names = "policy/", []string{form.Get("PolicyName")}
 	case "GetPolicy", "DeletePolicy", "ListEntitiesForPolicy",
@@ -3233,7 +3238,7 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 			"GetGroup", "ListGroups", "ListAttachedGroupPolicies", "GetGroupPolicy", "ListGroupPolicies", "ListGroupsForUser",
 			"ListUserTags",
 			actionListOpenIDConnectProviders, actionGetOpenIDConnectProvider,
-			actionGetRole, actionListRoles, actionListAttachedRolePolicies, actionListRolePolicies, actionListInstanceProfilesForRole:
+			actionGetRole, actionListRoles, actionListAttachedRolePolicies, actionListRolePolicies, actionGetRolePolicy, actionListInstanceProfilesForRole:
 			// Allowed read-only actions
 		default:
 			return nil, &iamError{Code: s3err.GetAPIError(s3err.ErrAccessDenied).Code, Error: fmt.Errorf("IAM write operations are disabled on this server")}

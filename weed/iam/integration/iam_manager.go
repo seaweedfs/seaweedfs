@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -486,6 +487,11 @@ type RoleDefinition struct {
 	// AttachedPolicies lists the policy names attached to this role
 	AttachedPolicies []string `json:"attachedPolicies"`
 
+	// InlinePolicies are the policies that only this role has, by name. They
+	// are read for each request, so a change is in force for the sessions that
+	// the role already has. A document is not changed in place, only replaced.
+	InlinePolicies map[string]*policy.PolicyDocument `json:"inlinePolicies,omitempty"`
+
 	// Description is an optional description of the role
 	Description string `json:"description,omitempty"`
 
@@ -510,6 +516,14 @@ type RoleDefinition struct {
 	// the ID the session carries — so a session outlives neither the role's
 	// deletion nor a later role that reuses its name.
 	RoleId string `json:"roleId,omitempty"`
+}
+
+// inlinePolicies returns the inline policies of a role, none for no role.
+func (r *RoleDefinition) inlinePolicies() map[string]*policy.PolicyDocument {
+	if r == nil {
+		return nil
+	}
+	return r.InlinePolicies
 }
 
 // NewRoleID returns a fresh, random role ID in AWS's AROA form.
@@ -550,29 +564,51 @@ func StaticRoleID(role *RoleDefinition) string {
 // file.
 const RoleSourceStaticConfig = "static-config"
 
+// roleOfPrincipal returns the role that a principal names, nil if it names none
+// or one that does not exist.
+func (m *IAMManager) roleOfPrincipal(ctx context.Context, principal string) (*RoleDefinition, error) {
+	roleName := utils.ExtractRoleNameFromPrincipal(principal)
+	if roleName == "" {
+		return nil, nil
+	}
+	role, err := m.roleStore.GetRole(ctx, m.getFilerAddress(), roleName)
+	if errors.Is(err, ErrRoleNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("resolve role %s: %w", roleName, err)
+	}
+	return role, nil
+}
+
 // checkSessionRoleBinding refuses a session issued for a role that has since
 // been deleted, or replaced by a role reusing its name: the role's current ID
 // must be the one the session carries. It runs for every session carrying a
 // role ID, whatever policies the session embeds — the policies a session
 // embeds are the ones its role had, and outlive the role otherwise. A session
-// issued before role IDs were recorded carries none and is not bound. It
-// returns the role it checked, nil for an unbound session.
+// issued before role IDs were recorded, or without the role being resolved,
+// carries none and is not bound. It returns the role of the session, whose
+// inline policies hold for an unbound one as well, and nil if it has none.
 func (m *IAMManager) checkSessionRoleBinding(ctx context.Context, sessionInfo *sts.SessionInfo) (*RoleDefinition, error) {
-	if sessionInfo == nil || sessionInfo.RoleId == "" {
+	if sessionInfo == nil || sts.IsClaimBasedPolicyRoleArn(sessionInfo.RoleArn) {
 		return nil, nil
 	}
 	roleName := utils.ExtractRoleNameFromArn(sessionInfo.RoleArn)
 	if roleName == "" {
 		return nil, nil
 	}
+	bound := sessionInfo.RoleId != ""
 	role, err := m.roleStore.GetRole(ctx, m.getFilerAddress(), roleName)
 	if errors.Is(err, ErrRoleNotFound) {
+		if !bound {
+			return nil, nil
+		}
 		return nil, fmt.Errorf("session was issued for role %s, which no longer exists", roleName)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("resolve role %s for session: %w", roleName, err)
 	}
-	if role.RoleId != sessionInfo.RoleId {
+	if bound && role.RoleId != sessionInfo.RoleId {
 		return nil, fmt.Errorf("session was issued for an earlier role named %s", roleName)
 	}
 	return role, nil
@@ -1223,11 +1259,30 @@ func PrepareRoleDefinition(roleName string, roleDef *RoleDefinition) error {
 			return fmt.Errorf("invalid trust policy: %w", err)
 		}
 	}
+	for name, document := range roleDef.InlinePolicies {
+		if err := ValidateInlinePolicy(document); err != nil {
+			return fmt.Errorf("invalid inline policy %s: %w", name, err)
+		}
+	}
 
 	// Validate per-role MaxSessionDuration if specified. AWS bounds: 1h..12h.
 	if roleDef.MaxSessionDuration != 0 {
 		if roleDef.MaxSessionDuration < 3600 || roleDef.MaxSessionDuration > 43200 {
 			return fmt.Errorf("MaxSessionDuration must be between 3600 and 43200 seconds, got %d", roleDef.MaxSessionDuration)
+		}
+	}
+	return nil
+}
+
+// ValidateInlinePolicy checks an inline policy of a role. It is for the role, so it
+// cannot name a principal.
+func ValidateInlinePolicy(document *policy.PolicyDocument) error {
+	if err := policy.ValidatePolicyDocument(document); err != nil {
+		return err
+	}
+	for _, statement := range document.Statement {
+		if statement.Principal != nil || statement.NotPrincipal != nil {
+			return errors.New("policy document should not specify a principal")
 		}
 	}
 	return nil
@@ -1609,10 +1664,11 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 	// We always try to validate with the internal STS service first if it's a SeaweedFS token.
 	// This ensures that session policies embedded in the token are correctly extracted and enforced.
 	var sessionInfo *sts.SessionInfo
-	// boundRole is the role a session carrying a role ID was checked against;
-	// its policies are the ones evaluated, so the check and the evaluation
-	// see one definition even if the role is replaced in between.
-	var boundRole *RoleDefinition
+	// sessionRole is the role of the session, the one that a session carrying a
+	// role ID was checked against; its policies are the ones evaluated, so the
+	// check and the evaluation see one definition even if the role is replaced
+	// in between.
+	var sessionRole *RoleDefinition
 	if request.SessionToken != "" {
 		// Parse unverified to check issuer
 		parsed, _, err := new(jwt.Parser).ParseUnverified(request.SessionToken, jwt.MapClaims{})
@@ -1645,7 +1701,7 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 					return false, fmt.Errorf("session has been revoked")
 				}
 			}
-			if boundRole, err = m.checkSessionRoleBinding(ctx, sessionInfo); err != nil {
+			if sessionRole, err = m.checkSessionRoleBinding(ctx, sessionInfo); err != nil {
 				return false, err
 			}
 		}
@@ -1706,6 +1762,9 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 		if len(policies) > 0 {
 			hasManagedSubject = true
 		}
+		// A session carries the names of its role's attached policies, and not
+		// that there are inline ones.
+		role := sessionRole
 		if len(policies) == 0 {
 			// Extract role name from principal ARN
 			roleName := utils.ExtractRoleNameFromPrincipal(request.Principal)
@@ -1730,7 +1789,7 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 				policies = user.GetPolicyNames()
 			} else {
 				// Get role definition
-				roleDef := boundRole
+				roleDef := sessionRole
 				if roleDef == nil || roleDef.RoleName != roleName {
 					roleDef, err = m.roleStore.GetRole(ctx, m.getFilerAddress(), roleName)
 					if err != nil {
@@ -1740,6 +1799,22 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 
 				hasManagedSubject = true
 				policies = roleDef.AttachedPolicies
+				role = roleDef
+			}
+		} else if sessionInfo == nil {
+			// The names of an OIDC token used as is can be those of a group.
+			if role, err = m.roleOfPrincipal(ctx, request.Principal); err != nil {
+				return false, err
+			}
+			// They take the place of what the attached policies allow, not of what those deny.
+			if role != nil && len(role.AttachedPolicies) > 0 {
+				attached, err := m.policyEngine.Evaluate(ctx, "", evalCtx, role.AttachedPolicies, nil)
+				if err != nil {
+					return false, fmt.Errorf("policy evaluation failed: %w", err)
+				}
+				if hasExplicitDeny(attached.MatchingStatements) {
+					return false, nil
+				}
 			}
 		}
 		if bucketPolicyName != "" {
@@ -1753,7 +1828,7 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 			policies = append(copied, bucketPolicyName)
 		}
 
-		baseResult, err = m.policyEngine.Evaluate(ctx, "", evalCtx, policies)
+		baseResult, err = m.policyEngine.Evaluate(ctx, "", evalCtx, policies, role.inlinePolicies())
 		if err != nil {
 			return false, fmt.Errorf("policy evaluation failed: %w", err)
 		}
@@ -1852,6 +1927,7 @@ func (m *IAMManager) IsPrincipalActionExplicitlyDenied(ctx context.Context, prin
 	// tokens (validated on the JWT path); for our own session tokens, reject a
 	// revoked session.
 	var sessionInfo *sts.SessionInfo
+	var role *RoleDefinition
 	if sessionToken != "" && m.stsService != nil && !isOIDCToken(sessionToken) {
 		var err error
 		sessionInfo, err = m.stsService.ValidateSessionToken(ctx, sessionToken)
@@ -1867,8 +1943,18 @@ func (m *IAMManager) IsPrincipalActionExplicitlyDenied(ctx context.Context, prin
 				return false, fmt.Errorf("session has been revoked")
 			}
 		}
-		if _, err := m.checkSessionRoleBinding(ctx, sessionInfo); err != nil {
+		if role, err = m.checkSessionRoleBinding(ctx, sessionInfo); err != nil {
 			return false, err
+		}
+	} else {
+		// An OIDC token used as is has its role as the principal, and the
+		// caller knows none of the role's policies, only those of a group.
+		var err error
+		if role, err = m.roleOfPrincipal(ctx, principal); err != nil {
+			return false, err
+		}
+		if role != nil {
+			policyNames = slices.Concat(policyNames, role.AttachedPolicies)
 		}
 	}
 
@@ -1887,9 +1973,9 @@ func (m *IAMManager) IsPrincipalActionExplicitlyDenied(ctx context.Context, prin
 	}
 
 	// Base policies: the caller's attached identity policies, or for a chained
-	// caller the assumed role's attached policies.
-	if len(policyNames) > 0 {
-		result, err := m.policyEngine.Evaluate(ctx, "", evalCtx, policyNames)
+	// caller the assumed role's attached and inline policies.
+	if inline := role.inlinePolicies(); len(policyNames) > 0 || len(inline) > 0 {
+		result, err := m.policyEngine.Evaluate(ctx, "", evalCtx, policyNames, inline)
 		if err != nil {
 			return false, fmt.Errorf("policy evaluation failed: %w", err)
 		}

@@ -599,12 +599,12 @@ func CompilePolicy(policy *PolicyDocument) (*CompiledPolicy, error) {
 	return compiled, nil
 }
 
-// CanonicalIAMResource drops the account from the ARN of a user, group or policy as
-// the IAM API returns it, with the placeholder account: IAM actions are authorized
-// against the ARN without one.
+// CanonicalIAMResource drops the placeholder account from the ARN of a user, group,
+// role or policy, which the IAM API returns some of them with: IAM actions are
+// authorized against the ARN without one.
 func CanonicalIAMResource(resource string) string {
 	name, found := strings.CutPrefix(resource, "arn:aws:iam::000000000000:")
-	if found && (strings.HasPrefix(name, "user/") || strings.HasPrefix(name, "group/") || strings.HasPrefix(name, "policy/")) {
+	if found && (strings.HasPrefix(name, "user/") || strings.HasPrefix(name, "group/") || strings.HasPrefix(name, "role/") || strings.HasPrefix(name, "policy/")) {
 		return "arn:aws:iam:::" + name
 	}
 	return resource
