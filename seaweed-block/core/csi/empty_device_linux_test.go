@@ -3,6 +3,7 @@ package csi
 import (
 	"context"
 	"encoding/binary"
+	"encoding/hex"
 	"hash/crc32"
 	"os"
 	"path/filepath"
@@ -71,6 +72,15 @@ func TestMkfsRunsOnlyOnADeviceThatReadsEmpty(t *testing.T) {
 	}
 }
 
+// cutOffSuperblock is the first sector, up to its last byte that is not zero, of
+// a 400 MiB file whose mkfs.xfs 6.6.0 was killed at its 30th write.
+const cutOffSuperblock = "" +
+	"584653420000100000000000000190000000000000000000000000000000000066a6d570876749c69ac99e8cb9b68c10" +
+	"0000000000010007ffffffffffffffffffffffffffffffffffffffffffffffff00000001000064000000000400000000" +
+	"00004000b4a50200020000080000000000000000000000000c0909030f00011900000000000000000000000000000000" +
+	"0000000000014fe400000000000000000000000000000000000000000000000000000000000000080000000000000000" +
+	"00000000000000010000018a0000018a000000000000000f0000000b00000000be5a6c5b00000004"
+
 // An mkfs.xfs that is killed, or whose write fails, leaves a superblock marked
 // "in progress". blkid finds an XFS there, but no kernel mounts it: the stage
 // runs mkfs.xfs again. A finished XFS has no mark, and one whose checksum does
@@ -104,10 +114,19 @@ func TestAnMkfsXFSThatWasCutOffIsRunAgain(t *testing.T) {
 		}
 		return path
 	}
+	captured, err := hex.DecodeString(cutOffSuperblock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	realOne := filepath.Join(t.TempDir(), "device")
+	if err := os.WriteFile(realOne, append(captured, make([]byte, 4096-len(captured))...), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name, device, fsType, want string
 		wantErr                    bool
 	}{
+		{"a real one, cut off", realOne, "xfs", "mkfs.xfs -m bigtime=0 -f /dev/x\nmount -t xfs /dev/x /staging\n", false},
 		{"cut off", xfs(1, false), "xfs", "mkfs.xfs -m bigtime=0 -f /dev/x\nmount -t xfs /dev/x /staging\n", false},
 		{"finished", xfs(0, false), "xfs", "mount -t xfs /dev/x /staging\n", false},
 		{"finished, and the byte of the mark is damaged", xfs(0, true), "xfs", "mount -t xfs /dev/x /staging\n", false},
