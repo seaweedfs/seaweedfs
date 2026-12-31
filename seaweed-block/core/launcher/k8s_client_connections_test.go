@@ -142,3 +142,47 @@ func TestAPassThatFailsIsFollowedByANewConnection(t *testing.T) {
 		})
 	}
 }
+
+// An accepted request has succeeded, even when its answer stops half-way. The
+// next request still goes over a new connection.
+func TestAnAcceptedAnswerThatStopsIsFollowedByANewConnection(t *testing.T) {
+	identity := DeploymentIdentity{Namespace: "default", Name: "vol"}
+	for name, request := range map[string]func(*KubernetesDeploymentClient) error{
+		"list": func(c *KubernetesDeploymentClient) error {
+			_, err := c.ListBlockVolumeDeployments(context.Background(), "default")
+			return err
+		},
+		"delete": func(c *KubernetesDeploymentClient) error {
+			return c.DeleteDeployment(context.Background(), identity)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var failing atomic.Bool
+			connections, _ := apiServer(t, func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(`{"items":[]}`))
+				if failing.Load() {
+					w.(http.Flusher).Flush()
+					panic(http.ErrAbortHandler)
+				}
+			})
+			if err := pass(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			failing.Store(true)
+			client, err := NewInClusterDeploymentClient()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := request(client); err != nil {
+				t.Fatalf("an accepted request failed: %v", err)
+			}
+			failing.Store(false)
+			if err := pass(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if n := connections.Load(); n != 2 {
+				t.Fatalf("%d connections, want 2: one before the answer that stopped, one after", n)
+			}
+		})
+	}
+}

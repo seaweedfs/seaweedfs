@@ -214,6 +214,7 @@ func (c *KubernetesDeploymentClient) doJSON(req *http.Request, want int, out any
 		c.dropSharedClient()
 		return fmt.Errorf("launcher: decode Kubernetes response: %w", err)
 	}
+	c.finish(resp)
 	return nil
 }
 
@@ -225,6 +226,7 @@ func (c *KubernetesDeploymentClient) do(req *http.Request, want ...int) error {
 	defer resp.Body.Close()
 	for _, code := range want {
 		if resp.StatusCode == code {
+			c.finish(resp)
 			return nil
 		}
 	}
@@ -244,6 +246,15 @@ func (c *KubernetesDeploymentClient) send(req *http.Request) (*http.Response, er
 		return nil, fmt.Errorf("launcher: Kubernetes %s %s: %w", req.Method, req.URL.Path, err)
 	}
 	return resp, nil
+}
+
+// finish reads the rest of an accepted answer. The request has succeeded, so
+// an answer that stops half-way only takes the shared client out.
+func (c *KubernetesDeploymentClient) finish(resp *http.Response) {
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		resp.Body.Close()
+		c.dropSharedClient()
+	}
 }
 
 // dropSharedClient takes the shared client out and closes its connections. A
