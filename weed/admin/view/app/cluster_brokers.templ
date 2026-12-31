@@ -122,7 +122,7 @@ templ ClusterBrokers(data dash.ClusterBrokersData) {
 			const cells = row.querySelectorAll('td');
 			if (cells.length >= 5) {
 				const address = cells[0].textContent.trim();
-				const filerGroup = cells[1].textContent.trim();
+				const filerGroup = cells[1].textContent.trim().replaceAll('"', '""');
 				const version = cells[2].textContent.trim();
 				const dataCenter = cells[3].textContent.trim();
 				const rack = cells[4].textContent.trim();

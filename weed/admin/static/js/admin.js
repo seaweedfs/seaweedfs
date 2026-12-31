@@ -734,7 +734,7 @@ function exportFilers() {
 
     // Generate CSV
     const csvContent = [headers, ...rows]
-        .map(row => row.map(cell => `"${cell}"`).join(','))
+        .map(row => row.map(cell => `"${cell.replaceAll('"', '""')}"`).join(','))
         .join('\n');
 
     // Download

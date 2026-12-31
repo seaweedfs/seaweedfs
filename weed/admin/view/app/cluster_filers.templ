@@ -166,7 +166,7 @@ templ ClusterFilers(data dash.ClusterFilersData) {
 		
 		const csvContent = "data:text/csv;charset=utf-8," + 
 			"Address,Filer Group,Version,Data Center,Rack,Created At\n" +
-			rows.map(r => '"' + r.address + '","' + r.group + '","' + r.version + '","' + r.datacenter + '","' + r.rack + '","' + r.created + '"').join("\n");
+			rows.map(r => '"' + r.address + '","' + r.group.replaceAll('"', '""') + '","' + r.version + '","' + r.datacenter + '","' + r.rack + '","' + r.created + '"').join("\n");
 		
 		const encodedUri = encodeURI(csvContent);
 		const link = document.createElement("a");
