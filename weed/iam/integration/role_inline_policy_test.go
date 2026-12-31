@@ -149,20 +149,29 @@ func TestInlinePoliciesOfTheRoleOfAnOIDCTokenWithPolicyNames(t *testing.T) {
 	ctx := context.Background()
 	m := setupIntegratedIAMSystem(t)
 	token := createTestJWT(t, "https://test-issuer.com", "test-user-123", "test-signing-key")
+	noSecrets := statementPolicy("Deny", "s3:*", "arn:aws:s3:::bucket/secret/*")
 	require.NoError(t, m.CreatePolicy(ctx, "", "group-read", statementPolicy("Allow", "s3:GetObject", "arn:aws:s3:::bucket/*")))
-	require.NoError(t, m.CreateRole(ctx, "", "app", &RoleDefinition{
-		InlinePolicies: map[string]*policy.PolicyDocument{"no-secrets": statementPolicy("Deny", "s3:*", "arn:aws:s3:::bucket/secret/*")},
-	}))
+	require.NoError(t, m.CreatePolicy(ctx, "", "no-secrets", noSecrets))
+	require.NoError(t, m.CreatePolicy(ctx, "", "write", statementPolicy("Allow", "s3:PutObject", "arn:aws:s3:::bucket/*")))
+	require.NoError(t, m.CreateRole(ctx, "", "inline", &RoleDefinition{InlinePolicies: map[string]*policy.PolicyDocument{"no-secrets": noSecrets}}))
+	require.NoError(t, m.CreateRole(ctx, "", "attached", &RoleDefinition{AttachedPolicies: []string{"no-secrets", "write"}}))
 	for _, tt := range []struct {
-		role, key string
-		want      bool
-	}{{"app", "public/key", true}, {"app", "secret/key", false}, {"not-there", "secret/key", true}} {
+		role, action, key string
+		want              bool
+	}{
+		{"inline", "s3:GetObject", "public/key", true},
+		{"inline", "s3:GetObject", "secret/key", false},
+		{"attached", "s3:GetObject", "public/key", true},
+		{"attached", "s3:GetObject", "secret/key", false},
+		{"attached", "s3:PutObject", "public/key", false},
+		{"not-there", "s3:GetObject", "secret/key", true},
+	} {
 		allowed, err := m.IsActionAllowed(ctx, &ActionRequest{
-			Principal: "arn:aws:iam::role/" + tt.role, Action: "s3:GetObject", Resource: "arn:aws:s3:::bucket/" + tt.key,
+			Principal: "arn:aws:iam::role/" + tt.role, Action: tt.action, Resource: "arn:aws:s3:::bucket/" + tt.key,
 			SessionToken: token, PolicyNames: []string{"group-read"},
 		})
 		require.NoError(t, err)
-		assert.Equal(t, tt.want, allowed, "%s on %s", tt.role, tt.key)
+		assert.Equal(t, tt.want, allowed, "%s: %s on %s", tt.role, tt.action, tt.key)
 	}
 }
 

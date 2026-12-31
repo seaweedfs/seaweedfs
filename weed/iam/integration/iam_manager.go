@@ -1806,6 +1806,16 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 			if role, err = m.roleOfPrincipal(ctx, request.Principal); err != nil {
 				return false, err
 			}
+			// They take the place of what the attached policies allow, not of what those deny.
+			if role != nil && len(role.AttachedPolicies) > 0 {
+				attached, err := m.policyEngine.Evaluate(ctx, "", evalCtx, role.AttachedPolicies, nil)
+				if err != nil {
+					return false, fmt.Errorf("policy evaluation failed: %w", err)
+				}
+				if hasExplicitDeny(attached.MatchingStatements) {
+					return false, nil
+				}
+			}
 		}
 		if bucketPolicyName != "" {
 			// Enforce an upper bound on the number of policies to avoid excessive allocations
