@@ -99,7 +99,7 @@ func (wfs *WFS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out
 	}
 
 	glog.V(1).Infof("mkdir: %v", request)
-	wfs.metaCache.BeginNewDirectory(entryFullPath)
+	wfs.metaCache.BeginNewDirectory(entryFullPath, inode)
 	var answerLost atomic.Bool
 	resp, err := wfs.streamCreateEntry(context.Background(), request, &answerLost)
 	// A directory this mkdir stored before its answer was lost may hold what
@@ -152,7 +152,7 @@ func (wfs *WFS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out
 	wfs.mapPbIdFromFilerToLocal(newEntry)
 
 	wfs.releaseDeletedName(entryFullPath)
-	inode = wfs.inodeToPath.LookupStored(entryFullPath, newEntry.Attributes.Crtime, true, false, inode, true, storedNs, moves)
+	inode = wfs.inodeToPath.LookupStored(0, entryFullPath, newEntry.Attributes.Crtime, true, false, inode, true, storedNs, moves)
 
 	// A new directory is empty, so it is cached right away: the first Lookup
 	// or ReadDir inside it needs no filer round-trip.

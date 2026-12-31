@@ -160,6 +160,17 @@ func compactionInputCapForPlan(config Config, plan *compactionRewritePlan) int64
 	return config.SortMaxInputBytes
 }
 
+// deleteHeavyInputCapForPlan is compactionInputCapForPlan for the bins that are
+// packed by their live bytes: those may read many times that, so the limit of
+// one job holds for each of them too.
+func deleteHeavyInputCapForPlan(config Config, plan *compactionRewritePlan) int64 {
+	inputCap := compactionInputCapForPlan(config, plan)
+	if limit := config.CompactMaxInputBytes; limit > 0 && (inputCap == 0 || limit < inputCap) {
+		return limit
+	}
+	return inputCap
+}
+
 func filterCompactionBinsByPlan(bins []compactionBin, config Config, plan *compactionRewritePlan) []compactionBin {
 	inputCap := compactionInputCapForPlan(config, plan)
 	if inputCap <= 0 {

@@ -95,6 +95,29 @@ func startChunkCopyFixtureWithUploadHook(t *testing.T, ctx context.Context, chun
 				onUpload()
 			}
 			w.WriteHeader(http.StatusCreated)
+		case http.MethodPost:
+			form, err := r.MultipartReader()
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			part, err := form.NextRawPart()
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			data, err := io.ReadAll(part)
+			if err == nil && part.Header.Get("Content-Encoding") == "gzip" {
+				// a volume server unzips a needle for a reader that does not take gzip
+				data, err = util.DecompressData(data)
+			}
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			chunks[r.URL.Path] = data
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprintf(w, `{"size":%d}`, len(data))
 		}
 	}))
 	t.Cleanup(volume.Close)
@@ -198,5 +221,82 @@ func TestCopyChunkKeepsEncryption(t *testing.T) {
 	}
 	if !bytes.Equal(buf.Bytes(), plain) {
 		t.Fatalf("copied file reads %q, want %q", buf.Bytes(), plain)
+	}
+}
+
+// A manifest lists the cipher key of each of its chunks. Whoever reads the
+// volume servers must not find those keys in the manifest a copy writes.
+func TestCopiedManifestKeepsKeysEncrypted(t *testing.T) {
+	for _, tt := range []struct {
+		name                                       string
+		filerEncrypts, chunkHasKey, manifestHasKey bool
+		wantEncrypted                              bool
+	}{
+		{"encrypting filer, encrypted file", true, true, true, true},
+		{"encrypted by a writer with its own setting", false, true, true, true},
+		{"encrypted chunks in a plain manifest", false, true, false, true},
+		{"plain chunks in an encrypted manifest", false, false, true, true},
+		{"encrypting filer, plain file", true, false, false, true},
+		{"plain file", false, false, false, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			onVolume := func(data []byte, encrypt bool) (stored, key []byte) {
+				t.Helper()
+				if !encrypt {
+					return data, nil
+				}
+				key = util.GenCipherKey()
+				stored, err := util.Encrypt(data, key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return stored, key
+			}
+			plain := []byte("chunk data")
+			chunk := &filer_pb.FileChunk{FileId: "1,0100000001", Size: uint64(len(plain)), ModifiedTsNs: 1}
+			volume := map[string][]byte{}
+			volume["/1,0100000001"], chunk.CipherKey = onVolume(plain, tt.chunkHasKey)
+			dataKey := chunk.CipherKey
+			filer_pb.BeforeEntrySerialization([]*filer_pb.FileChunk{chunk})
+			manifest, err := proto.Marshal(&filer_pb.FileChunkManifest{Chunks: []*filer_pb.FileChunk{chunk}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			src := newFileEntry("/src", 1)
+			src.Chunks = []*filer_pb.FileChunk{{FileId: "1,0300000001", Size: uint64(len(plain)), ModifiedTsNs: 1, IsChunkManifest: true}}
+			volume["/1,0300000001"], src.Chunks[0].CipherKey = onVolume(manifest, tt.manifestHasKey)
+			filer_pb.BeforeEntrySerialization(src.Chunks)
+			filer_pb.AfterEntryDeserialization(src.Chunks)
+
+			fs, store, mc := startChunkCopyFixture(t, ctx, volume)
+			fs.option.Cipher = tt.filerEncrypts
+			store.entries["/src"] = src
+			dst := copyEntryThroughHandler(t, ctx, fs, "/src", "/dst")
+
+			if len(dst.Chunks) != 1 || !dst.Chunks[0].IsChunkManifest || dst.Chunks[0].Size != uint64(len(plain)) {
+				t.Fatalf("copied chunks %v, want one manifest of %d bytes", dst.Chunks, len(plain))
+			}
+			stored := volume["/"+dst.Chunks[0].GetFileIdString()]
+			if len(stored) == 0 {
+				t.Fatal("the copied manifest is not on the volume server")
+			}
+			if len(dataKey) > 0 && bytes.Contains(stored, dataKey) {
+				t.Error("the volume server holds the data chunk's key in the clear")
+			}
+			copied := &filer_pb.FileChunkManifest{}
+			readable := proto.Unmarshal(stored, copied) == nil && len(copied.Chunks) == 1
+			if hasKey := len(dst.Chunks[0].CipherKey) > 0; hasKey != tt.wantEncrypted || readable == tt.wantEncrypted {
+				t.Errorf("copied manifest has key %v and is readable as stored %v, want encrypted %v", hasKey, readable, tt.wantEncrypted)
+			}
+			var buf bytes.Buffer
+			if err := filer.StreamContent(mc, &buf, dst.Chunks, 0, int64(len(plain))); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(buf.Bytes(), plain) {
+				t.Fatalf("copied file reads %q, want %q", buf.Bytes(), plain)
+			}
+		})
 	}
 }

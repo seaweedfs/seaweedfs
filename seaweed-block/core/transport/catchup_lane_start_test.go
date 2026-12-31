@@ -2,10 +2,13 @@ package transport
 
 import (
 	"bytes"
+	"net"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/seaweedfs/seaweed-block/core/storage"
+	"github.com/seaweedfs/seaweed-block/internal/testutil/waits"
 )
 
 // catchUpStores builds a production WALStore primary with five writes and a
@@ -120,6 +123,86 @@ func TestCatchUpRefusedWhenTheReplicaEndIsNotTheEnginesR(t *testing.T) {
 	}
 	if end != 2 {
 		t.Fatalf("refused catch-up moved the replica's durable end to %d, want 2", end)
+	}
+}
+
+// TestCatchUpFromAProbeOfAReplicaWithUnsyncedEntries: a replica that lost its
+// connection holds 4, which no flush has covered. The catch-up planned from
+// the probe's R must start where the replica ends.
+func TestCatchUpFromAProbeOfAReplicaWithUnsyncedEntries(t *testing.T) {
+	primary, replica, listener, _ := catchUpStores(t, 3)
+	data, err := primary.Read(3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := replica.ApplyEntry(3, data, 4); err != nil {
+		t.Fatal(err)
+	}
+	exec := epochOneExecutor(t, primary, listener.Addr())
+	p := exec.Probe("r1", "", "", 1, 1, 1)
+	if !p.Success || p.ReplicaFlushedLSN != 4 {
+		t.Errorf("probe of a replica that ends at 4: %+v", p)
+	}
+	if r := runCatchUpFrom(t, exec, p.ReplicaFlushedLSN+1, p.PrimaryHeadLSN); !r.Success || r.AchievedLSN != 5 {
+		t.Fatalf("catch-up from the probe's R: %+v; want 5 achieved", r)
+	}
+}
+
+// heldSyncStore holds its first Sync until release is closed: a slow disk.
+type heldSyncStore struct {
+	storage.LogicalStorage
+	once    sync.Once
+	release chan struct{}
+	done    chan error
+}
+
+func (s *heldSyncStore) Sync() (uint64, error) {
+	first := false
+	s.once.Do(func() { first = true })
+	if !first {
+		return s.LogicalStorage.Sync()
+	}
+	<-s.release
+	lsn, err := s.LogicalStorage.Sync()
+	s.done <- err
+	return lsn, err
+}
+
+// TestAProbeThatTimesOutLeavesTheReplicasSyncRunning: the probe's limit ends
+// the primary's wait only. The replica's sync still finishes, and the next
+// probe reports the end it made durable.
+func TestAProbeThatTimesOutLeavesTheReplicasSyncRunning(t *testing.T) {
+	primary, replica, _, _ := catchUpStores(t, 3)
+	data, err := primary.Read(3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := replica.ApplyEntry(3, data, 4); err != nil {
+		t.Fatal(err)
+	}
+	slow := &heldSyncStore{LogicalStorage: replica, release: make(chan struct{}), done: make(chan error, 1)}
+	listener := &ReplicaListener{store: slow, listener: waits.Listen(t), stopCh: make(chan struct{}), conns: make(map[net.Conn]struct{})}
+	listener.Serve()
+	t.Cleanup(listener.Stop)
+	release := sync.OnceFunc(func() { close(slow.release) })
+	t.Cleanup(release)
+
+	exec := epochOneExecutor(t, primary, listener.Addr())
+	if p := exec.Probe("r1", "", "", 1, 1, 1); p.Success {
+		t.Fatalf("a probe was answered before the replica's sync ended: %+v", p)
+	}
+	if r, _, _ := replica.Boundaries(); r != 3 {
+		t.Fatalf("synced LSN %d while the sync is held, want 3", r)
+	}
+	release()
+	if err := <-slow.done; err != nil {
+		t.Fatal(err)
+	}
+	if r, _, _ := replica.Boundaries(); r != 4 {
+		t.Fatalf("synced LSN %d after the timed-out probe's sync, want 4", r)
+	}
+	if p := exec.Probe("r1", "", "", 1, 1, 2); !p.Success || p.ReplicaFlushedLSN != 4 {
+		t.Fatalf("the next probe: %+v; want R = 4", p)
 	}
 }
 

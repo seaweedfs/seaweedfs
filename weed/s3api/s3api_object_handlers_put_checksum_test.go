@@ -69,7 +69,7 @@ func TestDetectRequestedChecksumAlgorithm(t *testing.T) {
 			name: "unsupported in query returns error",
 			setup: func(r *http.Request) {
 				q := r.URL.Query()
-				q.Set("X-Amz-Sdk-Checksum-Algorithm", "MD5")
+				q.Set("X-Amz-Sdk-Checksum-Algorithm", "CRC16")
 				r.URL.RawQuery = q.Encode()
 			},
 			wantAlg: ChecksumAlgorithmNone,

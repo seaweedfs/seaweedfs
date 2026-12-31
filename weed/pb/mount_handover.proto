@@ -67,6 +67,7 @@ message Inode {
     bool is_dir = 5;
     int32 subdirs = 6;
     LostName lost_name = 7;   // set if another client just took a name from it
+    uint64 file_inode = 8;    // the number it is stored with, if known and not inode
 }
 
 // The kernel may still resolve a path by the lost name, and is told once per

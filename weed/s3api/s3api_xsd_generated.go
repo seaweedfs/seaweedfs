@@ -621,6 +621,8 @@ type CopyObjectResponse struct {
 type CopyObjectResult struct {
 	LastModified time.Time `xml:"LastModified"`
 	ETag         string    `xml:"ETag"`
+	ChecksumType string    `xml:"ChecksumType,omitempty"`
+	ChecksumResult
 }
 
 // MarshalXML has a value receiver: handlers pass CopyObjectResult by value, and

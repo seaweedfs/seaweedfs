@@ -2134,6 +2134,221 @@ func TestUploadLeavesAVolumeServerThatDoesNotAnswer(t *testing.T) {
 	}
 }
 
+// setUploadHungTimeout shrinks for one test how long a server may answer nobody, with
+// a large body at bytesPerSec. Tests that call it must not run in parallel.
+func setUploadHungTimeout(t *testing.T, d time.Duration, bytesPerSec int64) {
+	timeout, minWait, rate := uploadHungTimeout, uploadBodyMinWait, uploadBodyMinBytesPerSec
+	uploadHungTimeout, uploadBodyMinWait, uploadBodyMinBytesPerSec = d, d/2, bytesPerSec
+	t.Cleanup(func() { uploadHungTimeout, uploadBodyMinWait, uploadBodyMinBytesPerSec = timeout, minWait, rate })
+}
+
+// uploadToEither uploads data to the volume 1 on the first of hosts, and once that
+// fails to the volume 2 on the second one. It returns the id of the volume that has
+// the data and how long that took.
+func uploadToEither(t *testing.T, uploader *Uploader, hosts [2]string, data []byte) (volume string, took time.Duration) {
+	t.Helper()
+	assigns, start := 0, time.Now()
+	fileId, _, err := uploader.uploadWithRetryData(func() (string, string, security.EncodedJwt, bool, error) {
+		assigns++
+		return fmt.Sprintf("%d,deadbeef", assigns), hosts[min(assigns, 2)-1], "", false, nil
+	}, &UploadOption{}, data)
+	if err != nil {
+		t.Errorf("upload: %v", err)
+	}
+	volume, _, _ = strings.Cut(fileId, ",")
+	return volume, time.Since(start)
+}
+
+func hostOf(server *httptest.Server) string { return strings.TrimPrefix(server.URL, "http://") }
+
+// A volume server that answers no upload hangs, wherever it got stuck: the upload goes
+// to another volume long before the transport gives up on the answer.
+func TestUploadLeavesAVolumeServerThatAnswersNobody(t *testing.T) {
+	setUploadHungTimeout(t, 200*time.Millisecond, 1<<30)
+	second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, `{"size":4}`)
+	}))
+	defer second.Close()
+	for _, tc := range []struct {
+		name     string
+		size     int
+		readBody bool
+	}{
+		{"after the body", 4, true},
+		{"before it has the body", 32 << 20, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var asked atomic.Int32
+			release := make(chan struct{})
+			first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					asked.Add(1)
+				}
+				if tc.readBody {
+					_, _ = io.Copy(io.Discard, r.Body)
+				}
+				<-release
+			}))
+			defer first.Close()
+			defer close(release)
+			volume, took := uploadToEither(t, newUploader(&http.Client{Transport: &http.Transport{}}), [2]string{hostOf(first), hostOf(second)}, incompressibleBytes(t, tc.size))
+			if volume != "2" || asked.Load() != 1 || took < uploadHungTimeout || took > uploadHungTimeout+3*time.Second {
+				t.Errorf("volume %s has the data after %v, the server that hangs was asked %d times; want volume 2 a little after %v and one request", volume, took, asked.Load(), uploadHungTimeout)
+			}
+		})
+	}
+	t.Run("before it takes the connection", func(t *testing.T) {
+		client := &oneHostClient{host: "hangs:8080", do: func(ctx context.Context) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}}
+		if volume, took := uploadToEither(t, newUploader(client), [2]string{"hangs:8080", hostOf(second)}, []byte("data")); volume != "2" || client.posts.Load() != 1 || took > uploadHungTimeout+3*time.Second {
+			t.Errorf("volume %s has the data after %v and %d uploads to the server that hangs; want volume 2 a little after %v and one", volume, took, client.posts.Load(), uploadHungTimeout)
+		}
+	})
+}
+
+// oneHostClient fails the requests to one host with what do returns.
+type oneHostClient struct {
+	host  string
+	do    func(ctx context.Context) error
+	posts atomic.Int32
+}
+
+func (c *oneHostClient) Do(req *http.Request) (*http.Response, error) {
+	if req.URL.Host != c.host {
+		return http.DefaultClient.Do(req)
+	}
+	// The cleanup must not outlast the test, others wait for it.
+	if req.Method != http.MethodPost {
+		return nil, errors.New("no cleanup")
+	}
+	c.posts.Add(1)
+	return nil, c.do(req.Context())
+}
+
+// The dialer gives up on a server that is gone before the server counts as one that
+// hangs. It is not asked again then either.
+func TestUploadLeavesAVolumeServerThatCannotBeReached(t *testing.T) {
+	second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, `{"size":4}`)
+	}))
+	defer second.Close()
+	client := &oneHostClient{host: "gone:8080", do: func(context.Context) error {
+		return &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}
+	}}
+	if volume, _ := uploadToEither(t, newUploader(client), [2]string{"gone:8080", hostOf(second)}, []byte("data")); volume != "2" || client.posts.Load() != 1 {
+		t.Errorf("volume %s has the data after %d uploads to the first server, want volume 2 after one", volume, client.posts.Load())
+	}
+}
+
+// A server that takes its time with one upload and answers others does not hang.
+func TestUploadWaitsForAServerThatAnswersOthers(t *testing.T) {
+	setUploadHungTimeout(t, 500*time.Millisecond, 1<<30)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, _ := io.ReadAll(r.Body)
+		if bytes.Contains(data, []byte("slow")) {
+			time.Sleep(4 * uploadHungTimeout)
+		}
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, `{"size":4}`)
+	}))
+	defer server.Close()
+	uploader := newUploader(&http.Client{Transport: &http.Transport{}})
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(uploadHungTimeout / 10):
+				uploadToEither(t, uploader, [2]string{hostOf(server), hostOf(server)}, []byte("fast"))
+			}
+		}
+	}()
+	volume, took := uploadToEither(t, uploader, [2]string{hostOf(server), "never:1"}, []byte("slow"))
+	close(stop)
+	<-stopped
+	if volume != "1" || took < 4*uploadHungTimeout {
+		t.Errorf("volume %s has the data after %v, want volume 1 once the server has answered", volume, took)
+	}
+}
+
+// A volume server answers once its replicas have the data, which may take as long as
+// a forward of that size is allowed (replicaRequestBound).
+func TestUploadWaitsForAServerThatForwardsALargeBody(t *testing.T) {
+	setUploadHungTimeout(t, 200*time.Millisecond, 1<<20)
+	var asked atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if r.Method == http.MethodPost && asked.Add(1) == 1 {
+			time.Sleep(5 * uploadHungTimeout)
+		}
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, `{"size":4}`)
+	}))
+	defer server.Close()
+	uploader := newUploader(&http.Client{Transport: &http.Transport{}})
+	if volume, took := uploadToEither(t, uploader, [2]string{hostOf(server), hostOf(server)}, incompressibleBytes(t, 3<<20)); volume != "1" {
+		t.Errorf("volume %s has the data after %v, want volume 1 once its server has answered", volume, took)
+	}
+}
+
+// replayClient takes the first send of a body slowly and fails it, and is slow to
+// connect for the second one.
+type replayClient struct {
+	sends atomic.Int32
+}
+
+func (c *replayClient) Do(req *http.Request) (*http.Response, error) {
+	if req.Method != http.MethodPost {
+		return nil, errors.New("no cleanup")
+	}
+	if c.sends.Add(1) == 1 {
+		for range 15 {
+			time.Sleep(uploadHungTimeout / 10)
+			_, _ = req.Body.Read(make([]byte, 1))
+		}
+		return nil, io.EOF
+	}
+	select {
+	case <-req.Context().Done():
+		return nil, req.Context().Err()
+	case <-time.After(uploadHungTimeout * 8 / 10):
+	}
+	_, _ = io.Copy(io.Discard, req.Body)
+	return &http.Response{StatusCode: http.StatusCreated, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"size":4}`))}, nil
+}
+
+// A body that is sent again does not make the server look silent since the start.
+func TestUploadCountsWhatAServerTookBeforeAReplay(t *testing.T) {
+	setUploadHungTimeout(t, time.Second, 1<<30)
+	if volume, took := uploadToEither(t, newUploader(&replayClient{}), [2]string{"first:1", "second:1"}, []byte("data")); volume != "1" {
+		t.Errorf("volume %s has the data after %v, want volume 1", volume, took)
+	}
+}
+
+// A caller with one volume only waits for the transport's timeout.
+func TestUploadToOneVolumeWaitsForItsServer(t *testing.T) {
+	setUploadHungTimeout(t, 50*time.Millisecond, 1<<30)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		time.Sleep(6 * uploadHungTimeout)
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, `{"size":4}`)
+	}))
+	defer server.Close()
+	uploader := newUploader(&http.Client{Transport: &http.Transport{}})
+	if _, err := uploader.UploadData(context.Background(), []byte("data"), &UploadOption{UploadUrl: server.URL + "/1,deadbeef", MaxAttempts: 1}); err != nil {
+		t.Errorf("upload: %v", err)
+	}
+}
+
 // A caller with one volume only has the server asked again: it may answer then.
 func TestUploadToOneVolumeAsksAServerThatDidNotAnswerAgain(t *testing.T) {
 	var calls atomic.Int32

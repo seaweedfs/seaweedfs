@@ -27,6 +27,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
+	"github.com/seaweedfs/seaweedfs/weed/server/constants"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -79,7 +80,8 @@ type UploadOption struct {
 	BodyDeadline bool
 
 	// Reassigns says that the caller sends a failed upload to another volume, so
-	// a server that does not answer is not asked a second time.
+	// a server that does not answer is not asked a second time, and one that
+	// answers nobody is not waited for (uploadHungTimeout).
 	Reassigns bool
 
 	// stallWatchdogDisarmed turns the watchdog off for this upload's later
@@ -162,6 +164,8 @@ type uploadStatusError struct {
 	deadlineCut         bool          // the body deadline, not the watchdog, made that cut
 	noProgress          bool          // the no-progress bound cancelled this attempt's request: the holder stopped taking the body
 	unanswered          bool          // the request was sent, and no answer came within the transport's response header timeout
+	unreachable         bool          // the server took no connection within the dialer's timeout
+	hung                bool          // this attempt's request was cancelled as the server answers nobody (uploadHungTimeout)
 	responseInterrupted bool          // response headers arrived, but reading the response body failed
 	retryAfter          time.Duration // the delay the response's Retry-After asked for
 	replicaBehind       time.Duration // how long the response said the server is behind on writes
@@ -391,6 +395,8 @@ type Uploader struct {
 	// that one connection rather than the link and get cancelled for a retry
 	// on a fresh conn.
 	fastUploadHosts sync.Map // host:port → fastHostMark
+	// answeredAt records when each host last answered an upload.
+	answeredAt sync.Map // host:port → *atomic.Int64 on uploadClock
 }
 
 func NewUploader() (*Uploader, error) {
@@ -713,10 +719,10 @@ func (uploader *Uploader) retriedUploadData(ctx context.Context, prepared *prepa
 				return nil, err
 			}
 			// A holder that stopped taking the body, or took it and does not
-			// answer, is not asked again: a fresh conn reaches the same stopped
-			// process. The caller's reassign loop moves the chunk to another
-			// volume instead.
-			if statusErr.noProgress || statusErr.unanswered && option.Reassigns {
+			// answer, or takes no connection, is not asked again: a fresh conn
+			// reaches the same stopped process. The caller's reassign loop moves
+			// the chunk to another volume instead.
+			if statusErr.noProgress || (statusErr.unanswered || statusErr.unreachable || statusErr.hung) && option.Reassigns {
 				return nil, err
 			}
 			if statusErr.stalled {
@@ -862,6 +868,7 @@ func (uploader *Uploader) doUploadData(ctx context.Context, prepared *preparedUp
 			ContentCrc32c:         prepared.contentCrc32c,
 			BytesBuffer:           option.BytesBuffer,
 			BodyDeadline:          option.BodyDeadline,
+			Reassigns:             option.Reassigns,
 			stallWatchdogDisarmed: option.stallWatchdogDisarmed,
 		})
 		if uploadResult == nil {
@@ -893,6 +900,7 @@ func (uploader *Uploader) doUploadData(ctx context.Context, prepared *preparedUp
 			ContentCrc32c:         prepared.contentCrc32c,
 			BytesBuffer:           option.BytesBuffer,
 			BodyDeadline:          option.BodyDeadline,
+			Reassigns:             option.Reassigns,
 			stallWatchdogDisarmed: option.stallWatchdogDisarmed,
 		})
 		if uploadResult == nil {
@@ -1010,7 +1018,9 @@ func (uploader *Uploader) upload_content(ctx context.Context, data []byte, optio
 	var curProgressAt atomic.Pointer[atomic.Int64]
 	progressAt := &atomic.Int64{}
 	curProgressAt.Store(progressAt)
-	req.Body = &watchdogBody{ReadCloser: req.Body, sentAt: bodySentAt, progressAt: progressAt}
+	// takenAt is the same over all sends of the body.
+	var takenAt atomic.Int64
+	req.Body = &watchdogBody{ReadCloser: req.Body, sentAt: bodySentAt, progressAt: progressAt, takenAt: &takenAt}
 	// The transport sends a fresh copy of the body by itself when a pooled
 	// conn fails before it wrote anything, and so does a redirect: the copy is
 	// a new send of the body, which the watches follow from here.
@@ -1024,7 +1034,7 @@ func (uploader *Uploader) upload_content(ctx context.Context, data []byte, optio
 			sentAt, progressAt := &atomic.Int64{}, &atomic.Int64{}
 			curProgressAt.Store(progressAt)
 			curBodySentAt.Store(sentAt)
-			return &watchdogBody{ReadCloser: rc, sentAt: sentAt, progressAt: progressAt}, nil
+			return &watchdogBody{ReadCloser: rc, sentAt: sentAt, progressAt: progressAt, takenAt: &takenAt}, nil
 		}
 	}
 	mark, hostWasFast := uploader.fastUploadHosts.Load(req.URL.Host)
@@ -1154,6 +1164,23 @@ func (uploader *Uploader) upload_content(ctx context.Context, data []byte, optio
 		}
 	}
 
+	answered, _ := uploader.answeredAt.LoadOrStore(req.URL.Host, new(atomic.Int64))
+	hostAnsweredAt := answered.(*atomic.Int64)
+	var cutAsHung atomic.Bool
+	stopHungWatch := func() {}
+	if option.Reassigns {
+		lastSign := func() int64 { return max(takenAt.Load(), hostAnsweredAt.Load()) }
+		stopHungWatch = watchHungHost(max(uploadHungTimeout, uploadBodyDeadline(bodySize)+time.Second), lastSign, func(quiet time.Duration) {
+			if !uploadDone.CompareAndSwap(false, true) {
+				return
+			}
+			cutAsHung.Store(true)
+			glog.WarningfCtx(ctx, "upload %d bytes to %s: the server has answered no upload for %v, cancelling", originalDataSize, option.UploadUrl, quiet.Round(time.Millisecond))
+			cancelUpload()
+		})
+	}
+	defer stopHungWatch()
+
 	// print("+")
 	started := time.Now()
 	stopProgress := watchProgress()
@@ -1198,7 +1225,7 @@ func (uploader *Uploader) upload_content(ctx context.Context, data []byte, optio
 					if !uploadDone.Load() {
 						stopProgress = watchProgress()
 					}
-					req.Body = &watchdogBody{ReadCloser: newBody, sentAt: bodySentAt, progressAt: progressAt}
+					req.Body = &watchdogBody{ReadCloser: newBody, sentAt: bodySentAt, progressAt: progressAt, takenAt: &takenAt}
 					resp, post_err = uploader.httpClient.Do(req)
 					stopProgress()
 					stopBodyDeadline(bodyTimer)
@@ -1216,9 +1243,11 @@ func (uploader *Uploader) upload_content(ctx context.Context, data []byte, optio
 		cut := reqCtx.Err() != nil && ctx.Err() == nil
 		noProgress := cut && cutForNoProgress.Load()
 		var netErr net.Error
-		unanswered := reqCtx.Err() == nil && requestSent.Load() && errors.As(post_err, &netErr) && netErr.Timeout()
-		return nil, &uploadStatusError{StatusCode: 0, stalled: cut && !noProgress, deadlineCut: cut && cutByBodyDeadline.Load(), noProgress: noProgress, unanswered: unanswered, err: fmt.Errorf("upload %s %d bytes to %v: %v", option.Filename, originalDataSize, option.UploadUrl, post_err)}
+		timedOut := reqCtx.Err() == nil && errors.As(post_err, &netErr) && netErr.Timeout()
+		return nil, &uploadStatusError{StatusCode: 0, stalled: cut && !noProgress, deadlineCut: cut && cutByBodyDeadline.Load(), noProgress: noProgress, unanswered: timedOut && requestSent.Load(), unreachable: timedOut && !requestSent.Load(), hung: cut && cutAsHung.Load(), err: fmt.Errorf("upload %s %d bytes to %v: %v", option.Filename, originalDataSize, option.UploadUrl, post_err)}
 	}
+	stopHungWatch()
+	hostAnsweredAt.Store(uploadClockNow())
 	// Rate is bounded by elapsed-to-response: the server cannot answer before
 	// the body lands, so this can only understate link speed — a drain-time
 	// reading mistakes kernel-buffer absorption for wire speed and would mark
@@ -1353,6 +1382,49 @@ var (
 // streams the body on without parking it.
 var uploadNoProgressTimeout = 30 * time.Second
 
+// uploadHungTimeout is how long a volume server may leave an upload that can go to
+// another volume without an answer, and without taking any more of its body, while it
+// answers no other upload either. A server that hangs does so, while one that is slow
+// with a needle answers others: such an upload is waited for as long as before. It is a
+// second longer than the master waits for a heartbeat (volumeHeartbeatTimeout), so that
+// the volume assigned next is not on the same server, and above the longest a volume
+// server parks a body before it answers 503 (volumeClientUploadWaitCap, 5s).
+// A large body gets a second more than its uploadBodyDeadline instead: its server
+// answers once the replicas have the data, and allows as long as that deadline for
+// it (replicaRequestBound).
+var uploadHungTimeout = 3*constants.VolumePulsePeriod + time.Second
+
+// watchHungHost calls cut once there was no sign of the server of an upload for
+// timeout. lastSign is the time of the last one on uploadClock. Once stop
+// returns, cut has been called or never will be.
+func watchHungHost(timeout time.Duration, lastSign func() int64, cut func(quiet time.Duration)) (stop func()) {
+	started := uploadClockNow()
+	var mu sync.Mutex
+	var stopped bool
+	var timer *time.Timer
+	mu.Lock()
+	defer mu.Unlock()
+	timer = time.AfterFunc(timeout, func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if stopped {
+			return
+		}
+		quiet := time.Duration(uploadClockNow() - max(started, lastSign()))
+		if quiet < timeout {
+			timer.Reset(timeout - quiet)
+			return
+		}
+		cut(quiet)
+	})
+	return func() {
+		mu.Lock()
+		defer mu.Unlock()
+		stopped = true
+		timer.Stop()
+	}
+}
+
 // uploadExpectContinueMinBytes is the smallest body sent only once the server
 // answers 100 Continue, so a volume server that cannot take it yet keeps it
 // out of its memory. A smaller body costs less than the extra round trip.
@@ -1422,12 +1494,15 @@ type watchdogBody struct {
 	io.ReadCloser
 	sentAt     *atomic.Int64
 	progressAt *atomic.Int64
+	takenAt    *atomic.Int64
 }
 
 func (b *watchdogBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
 	if n > 0 {
-		b.progressAt.Store(uploadClockNow())
+		now := uploadClockNow()
+		b.progressAt.Store(now)
+		b.takenAt.Store(now)
 	}
 	if err == io.EOF {
 		b.sentAt.Store(time.Now().UnixNano())

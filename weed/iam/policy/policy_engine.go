@@ -100,6 +100,52 @@ type PolicyDocument struct {
 	Statement []Statement `json:"Statement"`
 }
 
+// UnmarshalJSON implements json.Unmarshaler for PolicyDocument
+func (d *PolicyDocument) UnmarshalJSON(data []byte) error {
+	return d.unmarshal(data, false)
+}
+
+// unmarshal decodes a policy document whose Statement is a list, or a single
+// statement without one, as AWS takes it too. strict makes an element that no
+// policy has an error.
+func (d *PolicyDocument) unmarshal(data []byte, strict bool) error {
+	decode := func(data []byte, v any) error {
+		decoder := json.NewDecoder(bytes.NewReader(data))
+		if strict {
+			decoder.DisallowUnknownFields()
+		}
+		return decoder.Decode(v)
+	}
+	var document struct {
+		Version, Id string
+		Statement   occurrences
+	}
+	if err := decode(data, &document); err != nil {
+		return err
+	}
+	*d = PolicyDocument{Version: document.Version, Id: document.Id}
+	if len(document.Statement) == 0 {
+		return nil
+	}
+	if strict && len(document.Statement) > 1 {
+		return errors.New("more than one Statement element")
+	}
+	statement := document.Statement[len(document.Statement)-1]
+	if bytes.HasPrefix(statement, []byte("{")) {
+		d.Statement = make([]Statement, 1)
+		return decode(statement, &d.Statement[0])
+	}
+	return decode(statement, &d.Statement)
+}
+
+// occurrences has every value of an element, of which encoding/json keeps the last.
+type occurrences []json.RawMessage
+
+func (o *occurrences) UnmarshalJSON(value []byte) error {
+	*o = append(*o, bytes.Clone(value))
+	return nil
+}
+
 // SubmittedPolicy is a policy that a caller sends. An element that no policy has
 // is an error in it, as in AWS: dropped like in a stored policy, a misspelt
 // Condition would leave a statement that allows more than its author wrote.
@@ -107,9 +153,7 @@ type SubmittedPolicy struct{ PolicyDocument }
 
 // UnmarshalJSON implements json.Unmarshaler for SubmittedPolicy
 func (p *SubmittedPolicy) UnmarshalJSON(data []byte) error {
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&p.PolicyDocument); err != nil {
+	if err := p.PolicyDocument.unmarshal(data, true); err != nil {
 		return errors.New(strings.TrimPrefix(err.Error(), "json: "))
 	}
 	return nil
@@ -150,6 +194,12 @@ type StringList []string
 
 // UnmarshalJSON implements custom unmarshalling for StringList
 func (sl *StringList) UnmarshalJSON(data []byte) error {
+	// A list that a statement does not have, such as Resource beside NotResource,
+	// is written as null. It is not a list of one empty string, which matches nothing.
+	if string(data) == "null" {
+		*sl = nil
+		return nil
+	}
 	var s string
 	if err := json.Unmarshal(data, &s); err == nil {
 		*sl = []string{s}
@@ -176,6 +226,15 @@ type EvaluationContext struct {
 
 	// RequestContext contains additional request information
 	RequestContext map[string]interface{} `json:"requestContext,omitempty"`
+
+	// SessionOwners are the ARNs of the role or the user whose session the
+	// principal is. A statement for one of them is for the session as well.
+	SessionOwners []string `json:"sessionOwners,omitempty"`
+
+	// FederatedProviders are other names of the identity provider that
+	// aws:FederatedProvider holds one name of, such as its ARN. A Federated
+	// principal can be any of them.
+	FederatedProviders []string `json:"federatedProviders,omitempty"`
 }
 
 // contextValue returns the value of a condition key, read only under the
@@ -432,8 +491,9 @@ func (e *PolicyEngine) StoreType() string {
 	return e.config.StoreType
 }
 
-// Evaluate evaluates policies against a request context (filerAddress ignored for memory stores)
-func (e *PolicyEngine) Evaluate(ctx context.Context, filerAddress string, evalCtx *EvaluationContext, policyNames []string) (*EvaluationResult, error) {
+// Evaluate evaluates policies against a request context (filerAddress ignored for memory stores):
+// those stored under policyNames, and those that only the principal has, in inline by name.
+func (e *PolicyEngine) Evaluate(ctx context.Context, filerAddress string, evalCtx *EvaluationContext, policyNames []string, inline map[string]*PolicyDocument) (*EvaluationResult, error) {
 	if !e.initialized {
 		return nil, fmt.Errorf("policy engine not initialized")
 	}
@@ -448,7 +508,7 @@ func (e *PolicyEngine) Evaluate(ctx context.Context, filerAddress string, evalCt
 			Principal:         evalCtx.Principal,
 			Action:            evalCtx.Action,
 			Resource:          evalCtx.Resource,
-			PoliciesEvaluated: policyNames,
+			PoliciesEvaluated: slices.Concat(policyNames, slices.Sorted(maps.Keys(inline))),
 		},
 	}
 
@@ -456,14 +516,8 @@ func (e *PolicyEngine) Evaluate(ctx context.Context, filerAddress string, evalCt
 	explicitDeny := false
 	hasAllow := false
 
-	// Evaluate each policy
-	for _, policyName := range policyNames {
-		policy, err := e.store.GetPolicy(ctx, filerAddress, policyName)
-		if err != nil {
-			continue // Skip policies that can't be loaded
-		}
-
-		// Evaluate each statement in the policy
+	// Evaluate each statement in the policy
+	evaluate := func(policyName string, policy *PolicyDocument) {
 		for _, statement := range policy.Statement {
 			e.noteObjectTagUse(ctx, &statement, evalCtx)
 			if e.statementMatches(&statement, evalCtx) {
@@ -482,6 +536,18 @@ func (e *PolicyEngine) Evaluate(ctx context.Context, filerAddress string, evalCt
 				}
 			}
 		}
+	}
+
+	// Evaluate each policy
+	for _, policyName := range policyNames {
+		policy, err := e.store.GetPolicy(ctx, filerAddress, policyName)
+		if err != nil {
+			continue // Skip policies that can't be loaded
+		}
+		evaluate(policyName, policy)
+	}
+	for policyName, policy := range inline {
+		evaluate(policyName, policy)
 	}
 
 	result.MatchingStatements = matchingStatements
@@ -766,6 +832,10 @@ func (e *PolicyEngine) matchesResources(resources []string, requestedResource st
 		if awsIAMResourceMatch(policy_engine.CanonicalIAMResource(resource), requestedResource, evalCtx) {
 			return true
 		}
+		// An sts: action is authorized against the ARN that its caller has for the role.
+		if strings.HasPrefix(evalCtx.Action, "sts:") && awsIAMResourceMatch(resource, requestedResource, evalCtx) {
+			return true
+		}
 	}
 	return false
 }
@@ -782,10 +852,11 @@ func (e *PolicyEngine) matchesPrincipal(principal interface{}, evalCtx *Evaluati
 		}
 
 		// For non-wildcard string principals, we'd need specific matching logic
-		// For now, treat as a match if it equals the principal in context
+		// For now, treat as a match if it equals the principal in context, or
+		// whose session that is
 		if contextPrincipal, exists := evalCtx.RequestContext["principal"]; exists {
 			if contextPrincipalStr, ok := contextPrincipal.(string); ok {
-				return principalStr == contextPrincipalStr
+				return principalStr == contextPrincipalStr || slices.Contains(evalCtx.SessionOwners, principalStr)
 			}
 		}
 		return false
@@ -798,7 +869,8 @@ func (e *PolicyEngine) matchesPrincipal(principal interface{}, evalCtx *Evaluati
 			// Get the context key for this principal type
 			contextKey := getPrincipalContextKey(principalType)
 
-			if !e.evaluatePrincipalValue(principalValue, evalCtx, contextKey) {
+			if !e.evaluatePrincipalValue(principalValue, evalCtx, contextKey) &&
+				!(principalType == "AWS" && namesSessionOwner(principalValue, evalCtx)) {
 				return false
 			}
 		}
@@ -809,75 +881,55 @@ func (e *PolicyEngine) matchesPrincipal(principal interface{}, evalCtx *Evaluati
 	return false
 }
 
-// evaluatePrincipalValue evaluates a principal value against the evaluation context
-// This handles wildcards, arrays, and context matching
-func (e *PolicyEngine) evaluatePrincipalValue(principalValue interface{}, evalCtx *EvaluationContext, contextKey string) bool {
-	// Handle single string value
-	if principalStr, ok := principalValue.(string); ok {
-		// Check wildcard FIRST before context validation
-		// This allows {"Federated": "*"} to work without requiring context
-		if principalStr == "*" {
-			return true
-		}
-
-		// Then check against context
-		contextValue, exists := evalCtx.RequestContext[contextKey]
-		if !exists {
-			return false
-		}
-		contextStr, ok := contextValue.(string)
-		if !ok {
-			return false
-		}
-		return principalStr == contextStr
-	}
-
-	// Handle array of strings - convert to []interface{} for unified handling
-	var principalArray []interface{}
-	switch arr := principalValue.(type) {
-	case []interface{}:
-		principalArray = arr
+// namesSessionOwner reports whether an AWS principal of a statement is the role or the
+// user whose session the request is made with, or a list with it.
+func namesSessionOwner(principalValue interface{}, evalCtx *EvaluationContext) bool {
+	isOwner := func(name string) bool { return slices.Contains(evalCtx.SessionOwners, name) }
+	switch principals := principalValue.(type) {
+	case string:
+		return isOwner(principals)
 	case []string:
-		principalArray = make([]interface{}, len(arr))
-		for i, v := range arr {
-			principalArray[i] = v
-		}
-	default:
-		return false
+		return slices.ContainsFunc(principals, isOwner)
+	case []interface{}:
+		return slices.ContainsFunc(principals, func(principal interface{}) bool {
+			name, ok := principal.(string)
+			return ok && isOwner(name)
+		})
 	}
-
-	if len(principalArray) > 0 {
-		for _, item := range principalArray {
-			if itemStr, ok := item.(string); ok {
-				// Wildcard in array allows any value
-				if itemStr == "*" {
-					return true
-				}
-			}
-		}
-
-		// If no wildcard found, check against context
-		contextValue, exists := evalCtx.RequestContext[contextKey]
-		if !exists {
-			return false
-		}
-		contextStr, ok := contextValue.(string)
-		if !ok {
-			return false
-		}
-
-		// Check if any array item matches the context
-		for _, item := range principalArray {
-			if itemStr, ok := item.(string); ok {
-				if itemStr == contextStr {
-					return true
-				}
-			}
-		}
-	}
-
 	return false
 }
+
+// evaluatePrincipalValue evaluates a principal value against the evaluation context
+// This handles wildcards, which need no principal in the context, and arrays
+func (e *PolicyEngine) evaluatePrincipalValue(principalValue interface{}, evalCtx *EvaluationContext, contextKey string) bool {
+	var names []string
+	if name, ok := evalCtx.RequestContext[contextKey].(string); ok {
+		names = append(names, name)
+	}
+	if contextKey == federatedProviderKey {
+		names = append(names, evalCtx.FederatedProviders...)
+	}
+	matches := func(principal string) bool {
+		return principal == "*" || slices.Contains(names, principal)
+	}
+
+	switch principals := principalValue.(type) {
+	case string:
+		return matches(principals)
+	case []string:
+		return slices.ContainsFunc(principals, matches)
+	case []interface{}:
+		return slices.ContainsFunc(principals, func(principal interface{}) bool {
+			name, ok := principal.(string)
+			return ok && matches(name)
+		})
+	}
+	return false
+}
+
+// federatedProviderKey is the condition key with the identity provider of a
+// federated principal.
+const federatedProviderKey = "aws:FederatedProvider"
 
 // getPrincipalContextKey returns the context key for a given principal type
 // Uses AWS-compatible context keys for maximum compatibility
@@ -886,7 +938,7 @@ func getPrincipalContextKey(principalType string) string {
 	case "Federated":
 		// For federated identity (OIDC/SAML), use the standard AWS context key
 		// This is typically populated with the identity provider ARN or URL
-		return "aws:FederatedProvider"
+		return federatedProviderKey
 	case "AWS":
 		// For AWS principals (IAM users/roles), use the principal ARN
 		return "aws:PrincipalArn"
@@ -912,6 +964,16 @@ func (e *PolicyEngine) matchesConditions(conditions map[string]map[string]interf
 	}
 
 	return true
+}
+
+func isEmptyList(value interface{}) bool {
+	switch list := value.(type) {
+	case []string:
+		return len(list) == 0
+	case []interface{}:
+		return len(list) == 0
+	}
+	return false
 }
 
 // evaluateConditionBlock evaluates a single condition block
@@ -943,6 +1005,22 @@ func (e *PolicyEngine) evaluateConditionBlock(conditionType string, block map[st
 			}
 		}
 		conditionType, block = base, present
+	}
+
+	switch conditionType {
+	case "StringNotEquals", "StringNotLike", "StringNotEqualsIgnoreCase", "StringNotLikeIgnoreCase":
+		// To an operator without a set qualifier, a key with an empty list, such as
+		// that of the groups of a user who is in none, is like a missing one: any
+		// value is another one.
+		if !forAnyValue && !forAllValues {
+			present := make(map[string]interface{}, len(block))
+			for key, value := range block {
+				if contextValue, _ := evalCtx.contextValue(key); !isEmptyList(contextValue) {
+					present[key] = value
+				}
+			}
+			block = present
+		}
 	}
 
 	switch conditionType {
@@ -1403,17 +1481,19 @@ func validateStatementWithType(statement *Statement, policyType string) error {
 			return fmt.Errorf("trust policy statement must have Principal field")
 		}
 
-		// Trust policies typically have specific actions
-		validTrustActions := map[string]bool{
-			"sts:AssumeRole":                true,
-			"sts:AssumeRoleWithWebIdentity": true,
-			"sts:AssumeRoleWithCredentials": true,
-		}
-
 		for _, action := range statement.Action {
-			if !validTrustActions[action] {
-				return fmt.Errorf("invalid action for trust policy: %s", action)
+			switch strings.ToLower(action) {
+			case "sts:assumerole", "sts:assumerolewithwebidentity", "sts:assumerolewithcredentials":
+				continue
+			case "sts:tagsession", "sts:setsourceidentity":
+				// Trust policies for AWS allow them along with sts:AssumeRole, as those
+				// for EKS and GitHub Actions do. A caller cannot give a session tags or
+				// a source identity here, so there is nothing that a Deny would stop.
+				if statement.Effect == "Allow" {
+					continue
+				}
 			}
+			return fmt.Errorf("invalid action for trust policy: %s", action)
 		}
 	}
 

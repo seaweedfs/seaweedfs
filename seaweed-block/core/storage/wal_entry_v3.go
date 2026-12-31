@@ -118,7 +118,8 @@ func encodeWALEntryV3Instrumented(e walEntryV3, blockSize uint32, numBlocks uint
 			}
 		}
 	}
-	buf := make([]byte, walEntryHeaderSizeV3+int(n))
+	size := walEntryHeaderSizeV3 + int(n)
+	buf := make([]byte, size, size+4096) // with room for the zeros behind it (pageRestV3)
 	le := binary.LittleEndian
 	le.PutUint64(buf[0:8], e.LSN)
 	le.PutUint64(buf[8:16], e.BatchCount)

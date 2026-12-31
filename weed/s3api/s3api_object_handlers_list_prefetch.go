@@ -80,10 +80,17 @@ func newListPrefetcher(ctx context.Context, client filer_pb.SeaweedFilerClient, 
 	return p
 }
 
-// listWalkDescends reports whether a recursive walk lists the directory's children.
-func listWalkDescends(entry *filer_pb.Entry) bool {
-	return entry.IsDirectory && entry.Name != s3_constants.MultipartUploadsFolder &&
-		!strings.HasSuffix(entry.Name, s3_constants.VersionsFolder)
+// descends reports whether a recursive walk lists the directory's children.
+func (cursor *ListingCursor) descends(entry *filer_pb.Entry) bool {
+	return entry.IsDirectory && entry.Name != s3_constants.MultipartUploadsFolder && !isHistoryFolder(entry, cursor.unversioned)
+}
+
+// isHistoryFolder reports whether a listing takes entry for the versions of a key.
+// In a bucket that never had versioning, "k.versions" is the folder of the keys
+// "k.versions/...", unless it has the pointer that comes with a version.
+func isHistoryFolder(entry *filer_pb.Entry, unversioned bool) bool {
+	return entry.IsDirectory && strings.HasSuffix(entry.Name, s3_constants.VersionsFolder) &&
+		(!unversioned || len(entry.Extended[s3_constants.ExtLatestVersionIdKey]) > 0 || nullVersionIsLatest(entry))
 }
 
 func (p *listPrefetcher) add(dir string) {

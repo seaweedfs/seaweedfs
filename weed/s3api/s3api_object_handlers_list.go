@@ -472,7 +472,7 @@ func (s3a *S3ApiServer) listFilerEntries(ctx context.Context, req listObjectsReq
 			readVersionFiles:      req.userMetadata != nil,
 		}
 		if delimiter != "/" {
-			cursor.prefetch = newListPrefetcher(ctx, client, maxKeys, listWalkDescends)
+			cursor.prefetch = newListPrefetcher(ctx, client, maxKeys, cursor.descends)
 			defer cursor.prefetch.close()
 		}
 
@@ -495,6 +495,7 @@ func (s3a *S3ApiServer) listFilerEntries(ctx context.Context, req listObjectsReq
 		// A failed lookup does not tell that there are no versions to resolve.
 		versioningConfigured := versioningState != "" || versioningErr != nil
 		cursor.hideDeletedPrefixes = versioningConfigured
+		cursor.unversioned = !versioningConfigured
 
 		if delimiter == "" && versioningErr == nil && !versioningConfigured {
 			page, ok, listErr := s3a.listRecursiveFromStore(ctx, client, listObjectsRequest{
@@ -1073,7 +1074,9 @@ type ListingCursor struct {
 	// hideDeletedPrefixes turns on the dirHoldsOnlyHiddenEntries probe, which only has
 	// something to find once a bucket has version history to leave behind.
 	hideDeletedPrefixes bool
-	probedEntries       int
+	// unversioned marks a listing of a bucket that never had versioning.
+	unversioned   bool
+	probedEntries int
 	// probeBudget overrides hiddenProbeBudget for the per-prefix probe; 0 means use
 	// the package default. Tests set this to a small value to stay fast.
 	probeBudget int
@@ -1428,7 +1431,7 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 						return "", fmt.Errorf("lookup marker candidate %s/%s: %w", dir, candidate, lookupErr)
 					}
 					entry := resp.Entry
-					if listWalkDescends(entry) {
+					if cursor.descends(entry) {
 						matchedPrefixDir := cursor.prefixEndsOnDelimiter && entry.Name == prefix
 						queueDir(pendingDir{e: entry, matchedPrefixDir: matchedPrefixDir})
 					}
@@ -1471,7 +1474,7 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 			onlyPrefix := cursor.prefixEndsOnDelimiter
 			var listErr error
 			stream, listErr = cursor.prefetch.list(ctx, client, request, func(entry *filer_pb.Entry) bool {
-				return listWalkDescends(entry) && entry.Name+"/" > marker && (!onlyPrefix || entry.Name == prefix)
+				return cursor.descends(entry) && entry.Name+"/" > marker && (!onlyPrefix || entry.Name == prefix)
 			})
 			if listErr != nil {
 				if errors.Is(listErr, filer_pb.ErrNotFound) {
@@ -1575,7 +1578,7 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 
 				// Process .versions directories immediately to create logical versioned object entries
 				// These directories are never traversed (we continue here), so each is only encountered once
-				if strings.HasSuffix(entry.Name, s3_constants.VersionsFolder) {
+				if isHistoryFolder(entry, cursor.unversioned) {
 					if entry.Name == s3_constants.VersionsFolder {
 						// The history of the key "<dir>/", not of a child. The parent
 						// listing decided that key when it reached the directory entry,

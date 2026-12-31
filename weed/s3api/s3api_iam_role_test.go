@@ -23,6 +23,8 @@ const spiffeTrustPolicy = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow
 	`"Principal":{"Federated":"https://oidc.example"},"Action":["sts:AssumeRoleWithWebIdentity"],` +
 	`"Condition":{"StringEquals":{"oidc:sub":"spiffe://example.org/ns/app/sa/app"}}}]}`
 
+const readBucketDocument = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::bucket/*"}]}`
+
 func roleAction(t *testing.T, api *EmbeddedIamApiForTest, params map[string]string) (iamlib.RequestIDSetter, *iamError) {
 	t.Helper()
 	values := url.Values{}
@@ -98,6 +100,117 @@ func TestRoleLifecycle(t *testing.T) {
 	requireIamCode(t, iamErr, iam.ErrCodeNoSuchEntityException)
 }
 
+func TestRoleInlinePolicyLifecycle(t *testing.T) {
+	api, mgr := newRoleTestAPI(t)
+	do := func(action string, params ...string) (iamlib.RequestIDSetter, *iamError) {
+		t.Helper()
+		values := map[string]string{"Action": action, "RoleName": "app"}
+		for i := 0; i < len(params); i += 2 {
+			values[params[i]] = params[i+1]
+		}
+		return roleAction(t, api, values)
+	}
+	names := func() []string {
+		t.Helper()
+		resp, iamErr := do(actionListRolePolicies)
+		require.Nil(t, iamErr)
+		return resp.(*iamlib.ListRolePoliciesResponse).ListRolePoliciesResult.PolicyNames
+	}
+	document := func(name string) string {
+		t.Helper()
+		resp, iamErr := do(actionGetRolePolicy, "PolicyName", name)
+		require.Nil(t, iamErr)
+		result := resp.(*iamlib.GetRolePolicyResponse).GetRolePolicyResult
+		assert.Equal(t, "app", result.RoleName)
+		assert.Equal(t, name, result.PolicyName)
+		decoded, err := url.QueryUnescape(result.PolicyDocument)
+		require.NoError(t, err)
+		return decoded
+	}
+	allow := func(action, resource string) string {
+		return fmt.Sprintf(`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":[%q],"Resource":[%q]}]}`, action, resource)
+	}
+	_, iamErr := do(actionCreateRole, "AssumeRolePolicyDocument", spiffeTrustPolicy)
+	require.Nil(t, iamErr)
+	assert.Empty(t, names())
+
+	_, iamErr = do(actionPutRolePolicy, "PolicyName", "write", "PolicyDocument", allow("s3:PutObject", "arn:aws:s3:::bucket/*"))
+	require.Nil(t, iamErr)
+	_, iamErr = do(actionPutRolePolicy, "PolicyName", "read", "PolicyDocument", allow("s3:GetObject", "arn:aws:s3:::bucket/a+b 100%/*"))
+	require.Nil(t, iamErr)
+	assert.Equal(t, []string{"read", "write"}, names())
+	assert.JSONEq(t, allow("s3:GetObject", "arn:aws:s3:::bucket/a+b 100%/*"), document("read"))
+
+	// The role is the one that requests are evaluated with, and a policy of the
+	// same name replaces the one before.
+	may := func(action string) bool {
+		t.Helper()
+		allowed, err := mgr.IsActionAllowed(context.Background(), &integration.ActionRequest{
+			Principal: "arn:aws:sts::111122223333:assumed-role/app/session", Action: action, Resource: "arn:aws:s3:::bucket/key",
+		})
+		require.NoError(t, err)
+		return allowed
+	}
+	assert.True(t, may("s3:PutObject"))
+	assert.False(t, may("s3:DeleteObject"))
+	_, iamErr = do(actionPutRolePolicy, "PolicyName", "write", "PolicyDocument", allow("s3:DeleteObject", "*"))
+	require.Nil(t, iamErr)
+	assert.False(t, may("s3:PutObject"))
+	assert.True(t, may("s3:DeleteObject"))
+
+	_, iamErr = do(actionDeleteRole)
+	requireIamCode(t, iamErr, iam.ErrCodeDeleteConflictException)
+	for _, name := range []string{"read", "write"} {
+		_, iamErr = do(actionDeleteRolePolicy, "PolicyName", name)
+		require.Nil(t, iamErr)
+		_, iamErr = do(actionDeleteRolePolicy, "PolicyName", name)
+		requireIamCode(t, iamErr, iam.ErrCodeNoSuchEntityException)
+		_, iamErr = do(actionGetRolePolicy, "PolicyName", name)
+		requireIamCode(t, iamErr, iam.ErrCodeNoSuchEntityException)
+	}
+	assert.False(t, may("s3:DeleteObject"))
+	_, iamErr = do(actionDeleteRole)
+	require.Nil(t, iamErr)
+}
+
+func TestPutRolePolicyStopsAtTheSizeQuota(t *testing.T) {
+	api, _ := newRoleTestAPI(t)
+	_, iamErr := roleAction(t, api, map[string]string{"Action": actionCreateRole, "RoleName": "app", "AssumeRolePolicyDocument": spiffeTrustPolicy})
+	require.Nil(t, iamErr)
+	put := func(name string, length int) *iamError {
+		document := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::` + strings.Repeat("a", length) + `"}]}`
+		_, iamErr := roleAction(t, api, map[string]string{"Action": actionPutRolePolicy, "RoleName": "app", "PolicyName": name, "PolicyDocument": document})
+		return iamErr
+	}
+	require.Nil(t, put("one", 5000))
+	require.Nil(t, put("two", 5000))
+	requireIamCode(t, put("three", 5000), iam.ErrCodeLimitExceededException)
+	requireIamCode(t, put("two", 6000), iam.ErrCodeLimitExceededException)
+	require.Nil(t, put("two", 100), "a policy counts once when it is replaced")
+	require.Nil(t, put("three", 4000))
+	for _, name := range []string{"one", "two", "three"} {
+		_, iamErr := roleAction(t, api, map[string]string{"Action": actionDeleteRolePolicy, "RoleName": "app", "PolicyName": name})
+		require.Nil(t, iamErr)
+	}
+
+	// The characters count, not the bytes that they are stored as.
+	characters := func(fill string, count int) string {
+		document := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::b/"}]}`
+		return strings.Replace(document, `b/"`, "b/"+strings.Repeat(fill, count-len(document))+`"`, 1)
+	}
+	for _, fill := range []string{"a", "&", "<", "ü"} {
+		for count, code := range map[int]string{integration.MaxInlinePolicySizePerRole: "", integration.MaxInlinePolicySizePerRole + 1: iam.ErrCodeLimitExceededException} {
+			document := strings.Replace(characters(fill, count), `:[{`, ": [\n  {", 1)
+			_, iamErr := roleAction(t, api, map[string]string{"Action": actionPutRolePolicy, "RoleName": "app", "PolicyName": "p", "PolicyDocument": document})
+			if code == "" {
+				require.Nil(t, iamErr, "%d characters with %s", count, fill)
+			} else {
+				requireIamCode(t, iamErr, code)
+			}
+		}
+	}
+}
+
 func TestUpdateAssumeRolePolicyReplacesTheTrustPolicy(t *testing.T) {
 	api, mgr := newRoleTestAPI(t)
 	_, iamErr := roleAction(t, api, map[string]string{"Action": actionCreateRole, "RoleName": "app", "AssumeRolePolicyDocument": spiffeTrustPolicy})
@@ -131,6 +244,16 @@ func TestRoleActionsRefuseWhatTheyCannotHonour(t *testing.T) {
 		{"attach missing policy", map[string]string{"Action": actionAttachRolePolicy, "RoleName": "app", "PolicyArn": "arn:aws:iam:::policy/nope"}, iam.ErrCodeNoSuchEntityException},
 		{"detach unattached", map[string]string{"Action": actionDetachRolePolicy, "RoleName": "app", "PolicyArn": "arn:aws:iam:::policy/read-bucket"}, iam.ErrCodeNoSuchEntityException},
 		{"missing role", map[string]string{"Action": actionDeleteRole, "RoleName": "nope"}, iam.ErrCodeNoSuchEntityException},
+		{"inline policy for a missing role", map[string]string{"Action": actionPutRolePolicy, "RoleName": "nope", "PolicyName": "p", "PolicyDocument": readBucketDocument}, iam.ErrCodeNoSuchEntityException},
+		{"inline policy without a name", map[string]string{"Action": actionPutRolePolicy, "RoleName": "app", "PolicyDocument": readBucketDocument}, iam.ErrCodeInvalidInputException},
+		{"inline policy with a name that is none", map[string]string{"Action": actionPutRolePolicy, "RoleName": "app", "PolicyName": "a/b", "PolicyDocument": readBucketDocument}, iam.ErrCodeInvalidInputException},
+		{"inline policy without a document", map[string]string{"Action": actionPutRolePolicy, "RoleName": "app", "PolicyName": "p"}, iam.ErrCodeInvalidInputException},
+		{"malformed inline policy", map[string]string{"Action": actionPutRolePolicy, "RoleName": "app", "PolicyName": "p", "PolicyDocument": "{"}, iam.ErrCodeMalformedPolicyDocumentException},
+		{"inline policy with a misspelt resource", map[string]string{"Action": actionPutRolePolicy, "RoleName": "app", "PolicyName": "p", "PolicyDocument": strings.Replace(readBucketDocument, `"Resource"`, `"Resources"`, 1)}, iam.ErrCodeMalformedPolicyDocumentException},
+		{"inline policy with a principal", map[string]string{"Action": actionPutRolePolicy, "RoleName": "app", "PolicyName": "p", "PolicyDocument": strings.Replace(readBucketDocument, `"Resource"`, `"Principal":"*","Resource"`, 1)}, iam.ErrCodeMalformedPolicyDocumentException},
+		{"inline policy with an excluded principal", map[string]string{"Action": actionPutRolePolicy, "RoleName": "app", "PolicyName": "p", "PolicyDocument": strings.Replace(readBucketDocument, `"Resource"`, `"NotPrincipal":"*","Resource"`, 1)}, iam.ErrCodeMalformedPolicyDocumentException},
+		{"get a missing inline policy", map[string]string{"Action": actionGetRolePolicy, "RoleName": "app", "PolicyName": "p"}, iam.ErrCodeNoSuchEntityException},
+		{"delete a missing inline policy", map[string]string{"Action": actionDeleteRolePolicy, "RoleName": "app", "PolicyName": "p"}, iam.ErrCodeNoSuchEntityException},
 		{"inline policies of a missing role", map[string]string{"Action": actionListRolePolicies, "RoleName": "nope"}, iam.ErrCodeNoSuchEntityException},
 		{"instance profiles of a missing role", map[string]string{"Action": actionListInstanceProfilesForRole, "RoleName": "nope"}, iam.ErrCodeNoSuchEntityException},
 		{"name leaving the role store", map[string]string{"Action": actionCreateRole, "RoleName": "../identities/admin", "AssumeRolePolicyDocument": spiffeTrustPolicy}, iam.ErrCodeInvalidInputException},
@@ -159,6 +282,8 @@ func TestConfigFileRolesAreUnmodifiable(t *testing.T) {
 		{"Action": actionUpdateAssumeRolePolicy, "RoleName": "from-file", "PolicyDocument": spiffeTrustPolicy},
 		{"Action": actionAttachRolePolicy, "RoleName": "from-file", "PolicyArn": "arn:aws:iam:::policy/read-bucket"},
 		{"Action": actionDetachRolePolicy, "RoleName": "from-file", "PolicyArn": "arn:aws:iam:::policy/read-bucket"},
+		{"Action": actionPutRolePolicy, "RoleName": "from-file", "PolicyName": "p", "PolicyDocument": readBucketDocument},
+		{"Action": actionDeleteRolePolicy, "RoleName": "from-file", "PolicyName": "p"},
 	} {
 		t.Run(params["Action"], func(t *testing.T) {
 			_, iamErr := roleAction(t, api, params)
@@ -173,15 +298,17 @@ func TestReadOnlyAllowsRoleReadsAndDeniesMutations(t *testing.T) {
 	api, _ := newRoleTestAPI(t)
 	_, iamErr := roleAction(t, api, map[string]string{"Action": actionCreateRole, "RoleName": "app", "AssumeRolePolicyDocument": spiffeTrustPolicy})
 	require.Nil(t, iamErr)
+	_, iamErr = roleAction(t, api, map[string]string{"Action": actionPutRolePolicy, "RoleName": "app", "PolicyName": "p", "PolicyDocument": readBucketDocument})
+	require.Nil(t, iamErr)
 	api.readOnly = true
 
-	for _, action := range []string{actionGetRole, actionListRoles, actionListAttachedRolePolicies, actionListRolePolicies, actionListInstanceProfilesForRole} {
-		_, iamErr := roleAction(t, api, map[string]string{"Action": action, "RoleName": "app"})
+	for _, action := range []string{actionGetRole, actionListRoles, actionListAttachedRolePolicies, actionListRolePolicies, actionGetRolePolicy, actionListInstanceProfilesForRole} {
+		_, iamErr := roleAction(t, api, map[string]string{"Action": action, "RoleName": "app", "PolicyName": "p"})
 		assert.Nil(t, iamErr, "%s must be allowed in read-only mode", action)
 	}
-	for _, action := range []string{actionCreateRole, actionDeleteRole, actionUpdateAssumeRolePolicy, actionAttachRolePolicy, actionDetachRolePolicy} {
-		_, iamErr := roleAction(t, api, map[string]string{"Action": action, "RoleName": "app"})
-		assert.NotNil(t, iamErr, "%s must be denied in read-only mode", action)
+	for _, action := range []string{actionCreateRole, actionDeleteRole, actionUpdateAssumeRolePolicy, actionAttachRolePolicy, actionDetachRolePolicy, actionPutRolePolicy, actionDeleteRolePolicy} {
+		_, iamErr := roleAction(t, api, map[string]string{"Action": action, "RoleName": "app", "PolicyName": "p", "PolicyDocument": readBucketDocument})
+		requireIamCode(t, iamErr, "AccessDenied")
 	}
 }
 
@@ -290,11 +417,14 @@ func TestListEntitiesForPolicy(t *testing.T) {
 	assert.Empty(t, users)
 	assert.Empty(t, groups)
 	assert.Empty(t, roles)
+	users, groups, roles = list(map[string]string{"PathPrefix": "/team/"})
+	assert.Empty(t, users)
+	assert.Empty(t, groups)
+	assert.Empty(t, roles)
 
 	for _, refused := range []struct{ param, value, code string }{
 		{"EntityFilter", "Nobody", iam.ErrCodeInvalidInputException},
 		{"PolicyUsageFilter", "PermissionsBoundry", iam.ErrCodeInvalidInputException},
-		{"PathPrefix", "/team/", "NotImplemented"},
 		{"PolicyArn", "arn:aws:iam:::policy/absent", iam.ErrCodeNoSuchEntityException},
 	} {
 		params := map[string]string{"Action": "ListEntitiesForPolicy", "PolicyArn": arn}
@@ -412,6 +542,49 @@ func TestListRolesSkipsARoleDeletedWhileListing(t *testing.T) {
 	assert.Equal(t, "app", roles[0].RoleName)
 }
 
+// A tool that deletes what it finds under its path got every role, user and group.
+func TestListsUnderAnotherPathAreEmpty(t *testing.T) {
+	api, _ := newRoleTestAPI(t)
+	_, iamErr := roleAction(t, api, map[string]string{"Action": actionCreateRole, "RoleName": "app", "AssumeRolePolicyDocument": spiffeTrustPolicy})
+	require.Nil(t, iamErr)
+	config := &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{{Name: "user"}}, Groups: []*iam_pb.Group{{Name: "group"}}}
+	for prefix, want := range map[string]int{"": 1, "/": 1, "/team/": 0} {
+		resp, iamErr := roleAction(t, api, map[string]string{"Action": actionListRoles, "PathPrefix": prefix})
+		require.Nil(t, iamErr)
+		require.Len(t, resp.(*iamlib.ListRolesResponse).ListRolesResult.Roles, want, "roles under %q", prefix)
+		require.Len(t, api.ListUsers(config, url.Values{"PathPrefix": {prefix}}).ListUsersResult.Users, want, "users under %q", prefix)
+		require.Len(t, api.ListGroups(config, url.Values{"PathPrefix": {prefix}}).ListGroupsResult.Groups, want, "groups under %q", prefix)
+	}
+}
+
+func TestPolicyListsUnderAnotherPathAreEmpty(t *testing.T) {
+	api, _ := newRoleTestAPI(t)
+	const arn = "arn:aws:iam:::policy/read-bucket"
+	for _, params := range []map[string]string{
+		{"Action": actionCreateRole, "RoleName": "app", "AssumeRolePolicyDocument": spiffeTrustPolicy},
+		{"Action": actionAttachRolePolicy, "RoleName": "app", "PolicyArn": arn},
+	} {
+		_, iamErr := roleAction(t, api, params)
+		require.Nil(t, iamErr, params["Action"])
+	}
+	require.NoError(t, api.credentialManager.CreateUser(context.Background(), &iam_pb.Identity{Name: "alice", PolicyNames: []string{"read-bucket"}}))
+	config := &iam_pb.S3ApiConfiguration{Groups: []*iam_pb.Group{{Name: "devs", PolicyNames: []string{"read-bucket"}}}}
+	for prefix, want := range map[string]int{"": 1, "/": 1, "/team/": 0} {
+		policies, iamErr := api.ListPolicies(context.Background(), url.Values{"PathPrefix": {prefix}})
+		require.Nil(t, iamErr)
+		assert.Len(t, policies.ListPoliciesResult.Policies, want, "policies under %q", prefix)
+		ofUser, iamErr := api.ListAttachedUserPolicies(context.Background(), url.Values{"UserName": {"alice"}, "PathPrefix": {prefix}})
+		require.Nil(t, iamErr)
+		assert.Len(t, ofUser.ListAttachedUserPoliciesResult.AttachedPolicies, want, "policies of the user under %q", prefix)
+		ofGroup, iamErr := api.ListAttachedGroupPolicies(config, url.Values{"GroupName": {"devs"}, "PathPrefix": {prefix}})
+		require.Nil(t, iamErr)
+		assert.Len(t, ofGroup.ListAttachedGroupPoliciesResult.AttachedPolicies, want, "policies of the group under %q", prefix)
+		ofRole, iamErr := roleAction(t, api, map[string]string{"Action": actionListAttachedRolePolicies, "RoleName": "app", "PathPrefix": prefix})
+		require.Nil(t, iamErr)
+		assert.Len(t, ofRole.(*iamlib.ListAttachedRolePoliciesResponse).ListAttachedRolePoliciesResult.AttachedPolicies, want, "policies of the role under %q", prefix)
+	}
+}
+
 // Peer role changes are watched in the role store's own directory.
 func TestRoleChangesAreWatchedInTheRoleStoresDirectory(t *testing.T) {
 	api, mgr := newRoleTestAPI(t)
@@ -422,6 +595,28 @@ func TestRoleChangesAreWatchedInTheRoleStoresDirectory(t *testing.T) {
 	require.NoError(t, err)
 	mgr.SetRoleStore(store)
 	assert.Equal(t, "/custom/roles", s3a.roleStoreDir())
+}
+
+func TestCreateRoleTakesASingleStatement(t *testing.T) {
+	api, _ := newRoleTestAPI(t)
+	var trust map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal([]byte(spiffeTrustPolicy), &trust))
+	var statements []json.RawMessage
+	require.NoError(t, json.Unmarshal(trust["Statement"], &statements))
+	require.Len(t, statements, 1)
+	trust["Statement"] = statements[0]
+	single, err := json.Marshal(trust)
+	require.NoError(t, err)
+
+	documents := map[string]string{}
+	for name, document := range map[string]string{"list": spiffeTrustPolicy, "single": string(single)} {
+		_, iamErr := roleAction(t, api, map[string]string{"Action": actionCreateRole, "RoleName": name, "AssumeRolePolicyDocument": document})
+		require.Nil(t, iamErr, name)
+		resp, iamErr := roleAction(t, api, map[string]string{"Action": actionGetRole, "RoleName": name})
+		require.Nil(t, iamErr, name)
+		documents[name] = resp.(*iamlib.GetRoleResponse).GetRoleResult.Role.AssumeRolePolicyDocument
+	}
+	assert.Equal(t, documents["list"], documents["single"])
 }
 
 // Clients decode the trust policy as a query string, which reads a "+" as a

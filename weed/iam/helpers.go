@@ -34,6 +34,12 @@ func NewUser(userName string) iam.User {
 	return iam.User{UserName: &userName, Arn: &arn, Path: &path}
 }
 
+// ListsRootPath reports whether a list request with this PathPrefix asks for what
+// has the path "/", as every user, group, role and policy has here.
+func ListsRootPath(pathPrefix string) bool {
+	return strings.HasPrefix("/", pathPrefix)
+}
+
 // PolicyDocumentText returns marshaled policy JSON for an IAM API response. AWS
 // answers it URL encoded, and this API answers plain JSON. Clients that decode
 // it all the same, as the AWS SDKs and terraform do, would read "+" as a space

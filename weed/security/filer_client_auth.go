@@ -26,31 +26,51 @@ var filerClientKeyTTL = time.Second
 
 var errFilerClientConfig = errors.New("filer: cannot read client security configuration")
 
+// filerKeySettings is the part of a configuration the filer signing keys and
+// token lifetimes are read from.
+type filerKeySettings interface {
+	GetString(string) string
+	GetInt(string) int
+}
+
+// filerKeys are the filer signing keys and token lifetimes of one security
+// configuration. A lifetime is 0 when the configuration sets none.
+type filerKeys struct {
+	grpc, shared, read   SigningKey
+	expires, readExpires int
+}
+
 // filerClientKeys caches the signing keys read from one security
 // configuration. A read failure is not cached, so the next call retries.
 type filerClientKeys struct {
 	mu     sync.Mutex
 	readAt time.Time
 	read   bool
-	known  bool // grpc and shared hold the last keys read successfully
-	grpc   SigningKey
-	shared SigningKey
-	load   func() (interface{ GetString(string) string }, error)
+	known  bool // keys holds the last keys read successfully
+	keys   filerKeys
+	load   func() (filerKeySettings, error)
 	// fallback, when set, supplies keys for a failed read that has no last
 	// successful read to fall back to; without it a failed read fails closed.
-	fallback func() interface{ GetString(string) string }
+	fallback func() filerKeySettings
 	// stamp identifies the inputs besides the file contents, such as the
 	// WEED_ environment overrides; a change invalidates the cached keys.
 	stamp   func() string
 	stamped string
 }
 
-// filerClientKeyEnvStamp covers the environment overrides of the two keys.
+// filerClientKeyEnvStamp covers the environment overrides of the keys and
+// lifetimes.
 func filerClientKeyEnvStamp() string {
-	return os.Getenv("WEED_JWT_FILER_SIGNING_GRPC_KEY") + "\x00" + os.Getenv("WEED_JWT_FILER_SIGNING_KEY")
+	return strings.Join([]string{
+		os.Getenv("WEED_JWT_FILER_SIGNING_GRPC_KEY"),
+		os.Getenv("WEED_JWT_FILER_SIGNING_KEY"),
+		os.Getenv("WEED_JWT_FILER_SIGNING_EXPIRES_AFTER_SECONDS"),
+		os.Getenv("WEED_JWT_FILER_SIGNING_READ_KEY"),
+		os.Getenv("WEED_JWT_FILER_SIGNING_READ_EXPIRES_AFTER_SECONDS"),
+	}, "\x00")
 }
 
-func (k *filerClientKeys) get() (grpcKey, sharedKey SigningKey, err error) {
+func (k *filerClientKeys) get() (filerKeys, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	stamp := ""
@@ -58,25 +78,26 @@ func (k *filerClientKeys) get() (grpcKey, sharedKey SigningKey, err error) {
 		stamp = k.stamp()
 	}
 	if k.read && stamp == k.stamped && time.Since(k.readAt) < filerClientKeyTTL {
-		return k.grpc, k.shared, nil
+		return k.keys, nil
 	}
 	v, err := k.load()
+	var keys filerKeys
 	if err == nil {
-		grpcKey, sharedKey, err = filerClientKeysFrom(v)
+		keys, err = filerClientKeysFrom(v)
 	}
 	if err != nil {
 		k.read = false
 		if k.fallback == nil {
-			return nil, nil, err
+			return filerKeys{}, err
 		}
 		if k.known {
-			return k.grpc, k.shared, nil
+			return k.keys, nil
 		}
 		return filerClientKeysFrom(k.fallback())
 	}
-	k.grpc, k.shared = grpcKey, sharedKey
+	k.keys = keys
 	k.readAt, k.read, k.known, k.stamped = time.Now(), true, true, stamp
-	return k.grpc, k.shared, nil
+	return k.keys, nil
 }
 
 // filerClientKeyCheck refuses keys that cannot sign in this process.
@@ -85,21 +106,40 @@ var filerClientKeyCheck = util.CheckFips140HmacKeys
 // filerClientKeysFrom reads the keys a client signs with. A key too short for
 // GODEBUG=fips140=only is an error, as at startup, because signing with it
 // would panic; a reloaded file is checked the same way.
-func filerClientKeysFrom(v interface{ GetString(string) string }) (grpcKey, sharedKey SigningKey, err error) {
-	settings := []string{"jwt.filer_signing.grpc_key", "jwt.filer_signing.key"}
-	keys := []string{v.GetString(settings[0]), v.GetString(settings[1])}
+func filerClientKeysFrom(v filerKeySettings) (filerKeys, error) {
+	settings := []string{"jwt.filer_signing.grpc_key", "jwt.filer_signing.key", "jwt.filer_signing.read.key"}
+	keys := []string{v.GetString(settings[0]), v.GetString(settings[1]), v.GetString(settings[2])}
 	if err := filerClientKeyCheck(settings, keys); err != nil {
-		return nil, nil, err
+		return filerKeys{}, err
 	}
-	return SigningKey(keys[0]), SigningKey(keys[1]), nil
+	return filerKeys{
+		grpc:        SigningKey(keys[0]),
+		shared:      SigningKey(keys[1]),
+		read:        SigningKey(keys[2]),
+		expires:     v.GetInt("jwt.filer_signing.expires_after_seconds"),
+		readExpires: v.GetInt("jwt.filer_signing.read.expires_after_seconds"),
+	}, nil
 }
 
 func (k *filerClientKeys) token(ctx context.Context) (EncodedJwt, error) {
-	grpcKey, sharedKey, err := k.get()
+	keys, err := k.get()
 	if err != nil {
 		return "", err
 	}
-	return filerAdminTokenForKeys(ctx, grpcKey, sharedKey), nil
+	return filerAdminTokenForKeys(ctx, keys.grpc, keys.shared), nil
+}
+
+// httpToken signs a filer HTTP API token for one access level: the shared key
+// for writes, the read key for reads. Empty when that level has no key.
+func (k filerKeys) httpToken(isWrite bool) EncodedJwt {
+	key, expires, defaultExpires := k.read, k.readExpires, 60
+	if isWrite {
+		key, expires, defaultExpires = k.shared, k.expires, 10
+	}
+	if expires == 0 {
+		expires = defaultExpires
+	}
+	return GenJwtForFilerServer(key, expires)
 }
 
 // globalFilerClientKeys follows security.toml as the process finds it now.
@@ -108,7 +148,7 @@ func (k *filerClientKeys) token(ctx context.Context) (EncodedJwt, error) {
 // else the keys loaded at startup, as FilerAdminKeys does: a process that
 // could never read the file keeps its existing tokenless behavior.
 var globalFilerClientKeys = &filerClientKeys{
-	load: func() (interface{ GetString(string) string }, error) {
+	load: func() (filerKeySettings, error) {
 		v, _, err := util.ReadConfiguration("security", "")
 		if err != nil {
 			var notFound viper.ConfigFileNotFoundError
@@ -118,7 +158,7 @@ var globalFilerClientKeys = &filerClientKeys{
 		}
 		return v, nil
 	},
-	fallback: func() interface{ GetString(string) string } { return util.GetViper() },
+	fallback: func() filerKeySettings { return util.GetViper() },
 	stamp: func() string {
 		return filerClientKeyEnvStamp() + "\x00" + util.ConfigurationFileDirectory.String()
 	},
@@ -132,6 +172,19 @@ func FilerAdminToken(ctx context.Context) (EncodedJwt, error) {
 	return globalFilerClientKeys.token(ctx)
 }
 
+// FilerHTTPToken signs a token for the filer's HTTP API with the process-wide
+// jwt.filer_signing keys as security.toml holds them now, the way
+// FilerAdminToken does for filer gRPC: a key rotation reaches it within a
+// second, without a restart. Empty when that access level has no key, which
+// is also when the filer serves the request unsigned.
+func FilerHTTPToken(isWrite bool) EncodedJwt {
+	keys, err := globalFilerClientKeys.get()
+	if err != nil {
+		return ""
+	}
+	return keys.httpToken(isWrite)
+}
+
 // FilerAdminTokenFromFile selects an endpoint's existing security file instead
 // of the process-wide configuration. An unreadable file fails closed without
 // using another endpoint's key. WEED_ environment overrides do not apply: they
@@ -142,7 +195,7 @@ func FilerAdminTokenFromFile(path string) FilerTokenSource {
 	if path == "" {
 		return FilerAdminToken
 	}
-	keys := &filerClientKeys{load: func() (interface{ GetString(string) string }, error) {
+	keys := &filerClientKeys{load: func() (filerKeySettings, error) {
 		v := viper.New()
 		v.SetConfigFile(path)
 		if err := v.ReadInConfig(); err != nil {

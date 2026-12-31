@@ -40,6 +40,10 @@ func TestValidatePolicyDocumentRejectsUnknownElements(t *testing.T) {
 			}
 		}
 	}
+	twice := `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3tables:*","Resource":"*"}],"Statement":[]}`
+	if err := validatePolicyDocument(twice); err == nil {
+		t.Error("a policy with two Statement elements was accepted")
+	}
 	if err := validatePolicyDocument(`{"Version":"2012-10-17","Comment":"c","Statement":[]}`); err == nil {
 		t.Error("an unknown element of the document was accepted")
 	}

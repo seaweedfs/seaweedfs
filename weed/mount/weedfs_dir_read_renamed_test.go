@@ -72,6 +72,15 @@ func (s *pagingFiler) LookupDirectoryEntry(ctx context.Context, r *filer_pb.Look
 	return s.renameRaceFiler.LookupDirectoryEntry(ctx, r)
 }
 
+// CreateEntry refuses a new file at a name that has one, as a filer does.
+func (s *pagingFiler) CreateEntry(ctx context.Context, r *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	path := util.NewFullPath(r.Directory, r.Entry.GetName())
+	if clauses := r.GetCondition().GetClauses(); len(clauses) == 1 && clauses[0].Kind == filer_pb.WriteCondition_IF_NOT_EXISTS && s.stored(path) != nil {
+		return &filer_pb.CreateEntryResponse{Error: "exists", ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
+	}
+	return s.renameRaceFiler.CreateEntry(ctx, r)
+}
+
 // movedDirTest is a mount whose kernel has looked up the directory oldDirName, with
 // these files in it, and whose filer another client uses as well.
 type movedDirTest struct {

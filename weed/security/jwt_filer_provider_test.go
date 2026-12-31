@@ -86,6 +86,7 @@ func TestLoadFilerJwtFromFileMissing(t *testing.T) {
 }
 
 func TestLoadFilerJwtFromFilePartialKeys(t *testing.T) {
+	readFilerClientKeysEveryCall(t)
 	configFile := filepath.Join(t.TempDir(), "security.toml")
 	config := `
 [jwt.filer_signing.read]
@@ -95,10 +96,12 @@ key = "side-read-key"
 		t.Fatal(err)
 	}
 
-	gv := util.GetViper()
-	priorKey := gv.GetString("jwt.filer_signing.key")
-	gv.Set("jwt.filer_signing.key", "global-write-key")
-	t.Cleanup(func() { gv.Set("jwt.filer_signing.key", priorKey) })
+	globalDir := t.TempDir()
+	savedDirectory := util.ConfigurationFileDirectory
+	util.ConfigurationFileDirectory = util.DirectoryValueType(globalDir)
+	t.Cleanup(func() { util.ConfigurationFileDirectory = savedDirectory })
+	globalConfig := filepath.Join(globalDir, "security.toml")
+	writeFilerSecurityToml(t, globalConfig, SigningKey(""), SigningKey("global-write-key"))
 
 	provider, err := LoadFilerJwtFromFile(configFile)
 	if err != nil {
@@ -113,6 +116,13 @@ key = "side-read-key"
 	}
 	if _, err := DecodeJwt(SigningKey("side-read-key"), provider(false), &SeaweedFilerClaims{}); err != nil {
 		t.Fatalf("read token does not validate against the side read key: %v", err)
+	}
+
+	// The level taken from the process-wide configuration follows its rotation.
+	rotated := testSigningKey(t)
+	writeFilerSecurityToml(t, globalConfig, SigningKey(""), rotated)
+	if _, err := DecodeJwt(rotated, provider(true), &SeaweedFilerClaims{}); err != nil {
+		t.Fatalf("write token does not validate against the rotated global write key: %v", err)
 	}
 }
 
@@ -142,5 +152,69 @@ key = "side-read-key"
 	}
 	if _, err := DecodeJwt(SigningKey("side-write-key"), provider(true), &SeaweedFilerClaims{}); err != nil {
 		t.Fatalf("write token does not validate against the side write key: %v", err)
+	}
+}
+
+func writeFilerHTTPKeys(t *testing.T, path string, writeKey, readKey SigningKey) {
+	t.Helper()
+	contents := "[jwt.filer_signing]\nkey = \"" + string(writeKey) + "\"\n" +
+		"[jwt.filer_signing.read]\nkey = \"" + string(readKey) + "\"\n"
+	if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// checkFilerHTTPToken fails unless token is a filer HTTP token signed with
+// key, not with other, that expires lifetime seconds from now.
+func checkFilerHTTPToken(t *testing.T, token EncodedJwt, key, other SigningKey, lifetime int) {
+	t.Helper()
+	claims := &SeaweedFilerClaims{}
+	if _, err := DecodeJwt(key, token, claims); err != nil || claims.ExpiresAt == nil {
+		t.Fatalf("token does not validate against the expected key with an expiry: %v", err)
+	}
+	remaining := time.Until(claims.ExpiresAt.Time)
+	if remaining < time.Duration(lifetime-2)*time.Second || remaining > time.Duration(lifetime)*time.Second {
+		t.Fatalf("token expires in %v, want %ds", remaining, lifetime)
+	}
+	if _, err := DecodeJwt(other, token, &SeaweedFilerClaims{}); err == nil {
+		t.Fatal("token also validates against the other key")
+	}
+}
+
+// TestLoadFilerJwtFromFileFollowsRotation covers filer.sync -a.security and
+// -b.security: the provider follows a key rotation in its file without a
+// restart, and a file it can no longer read gives no token rather than the
+// old key or another configuration's.
+func TestLoadFilerJwtFromFileFollowsRotation(t *testing.T) {
+	readFilerClientKeysEveryCall(t)
+	path := filepath.Join(t.TempDir(), "security.toml")
+	oldWrite, oldRead := testSigningKey(t), testSigningKey(t)
+	newWrite, newRead := testSigningKey(t), testSigningKey(t)
+	writeFilerHTTPKeys(t, path, oldWrite, oldRead)
+
+	provider, err := LoadFilerJwtFromFile(path)
+	if err != nil || provider == nil {
+		t.Fatalf("got provider=%t err=%v, want a provider", provider != nil, err)
+	}
+	checkFilerHTTPToken(t, provider(true), oldWrite, newWrite, 10)
+	checkFilerHTTPToken(t, provider(false), oldRead, newRead, 60)
+
+	writeFilerHTTPKeys(t, path, newWrite, newRead)
+	checkFilerHTTPToken(t, provider(true), newWrite, oldWrite, 10)
+	checkFilerHTTPToken(t, provider(false), newRead, oldRead, 60)
+
+	if err := os.WriteFile(path, []byte("[jwt.filer_signing\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if provider(true) != "" || provider(false) != "" {
+		t.Fatal("an unreadable file still gave a token")
+	}
+	writeFilerHTTPKeys(t, path, newWrite, newRead)
+	checkFilerHTTPToken(t, provider(true), newWrite, oldWrite, 10)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if provider(true) != "" || provider(false) != "" {
+		t.Fatal("a removed file still gave a token")
 	}
 }

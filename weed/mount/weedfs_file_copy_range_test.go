@@ -731,7 +731,11 @@ func TestServerSideCopyNeedsASigningKeyWithAFilerTokenFile(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			wfs := newCopyRangeTestWFS()
 			wfs.option.FilerTokenSource = tc.tokenSource
-			wfs.option.FilerSigningKey = tc.signingKey
+			savedJwt := filerHTTPJwt
+			t.Cleanup(func() { filerHTTPJwt = savedJwt })
+			filerHTTPJwt = func(isWrite bool) string {
+				return string(security.GenJwtForFilerServer(tc.signingKey, 10))
+			}
 			srcInode := wfs.inodeToPath.Lookup(util.FullPath("/src.txt"), 1, false, false, 0, true)
 			dstInode := wfs.inodeToPath.Lookup(util.FullPath("/dst.txt"), 1, false, false, 0, true)
 			srcHandle, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, srcInode, &filer_pb.Entry{
@@ -766,6 +770,24 @@ func TestServerSideCopyNeedsASigningKeyWithAFilerTokenFile(t *testing.T) {
 				t.Fatalf("handled=%v status=%v, want a fallback to the streaming copy", handled, status)
 			}
 		})
+	}
+}
+
+// The filer request of a server-side copy is signed with the filer key the
+// process-wide configuration holds now, so a key rotation needs no remount.
+func TestServerSideCopySignsWithTheCurrentFilerKey(t *testing.T) {
+	wfs := newCopyRangeTestWFS()
+	keys := []string{"first-filer-write-key", "second-filer-write-key"}
+	for i, key := range keys {
+		t.Setenv("WEED_JWT_FILER_SIGNING_KEY", key)
+		token := wfs.filerCopyJWT()
+		if _, err := security.DecodeJwt(security.SigningKey(key), token, &security.SeaweedFilerClaims{}); err != nil {
+			t.Fatalf("copy token does not validate against the current key: %v", err)
+		}
+		other := keys[1-i]
+		if _, err := security.DecodeJwt(security.SigningKey(other), token, &security.SeaweedFilerClaims{}); err == nil {
+			t.Fatal("copy token still validates against the other key")
+		}
 	}
 }
 

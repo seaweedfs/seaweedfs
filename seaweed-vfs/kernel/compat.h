@@ -61,6 +61,13 @@
 # define SWVFS_I_STATE(inode)  ((inode)->i_state)
 #endif
 
+/* Newer kernels made the union d_u of struct dentry an anonymous one. */
+#ifdef HAVE_DENTRY_D_ALIAS
+# define SWVFS_D_ALIAS  d_alias
+#else
+# define SWVFS_D_ALIAS  d_u.d_alias
+#endif
+
 /*
  * ~6.10 moved struct file_lock's type/flags/pid/owner into an embedded
  * struct file_lock_core (fl->c.flc_*) and added lock_is_unlock()/lock_is_read().
