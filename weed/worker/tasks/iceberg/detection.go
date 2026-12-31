@@ -382,6 +382,7 @@ func (h *Handler) tableNeedsMaintenance(
 	ops []string,
 ) (bool, error) {
 	config = normalizeDetectionConfig(config)
+	config.registration = &state.CreatedAt
 	meta := state.Metadata
 	dataPath := state.DataPath
 	metadataFileName := state.MetadataFileName
@@ -449,7 +450,7 @@ func (h *Handler) tableNeedsMaintenance(
 			planningIndexErrs[op] = err
 			return nil, err
 		}
-		index, err := buildPlanningIndexFromManifests(ctx, filerClient, bucketName, dataPath, meta, config, []string{op}, manifests, predicate)
+		index, err := buildPlanningIndexFromManifests(ctx, filerClient, bucketName, tablePath, dataPath, meta, config, []string{op}, manifests, predicate)
 		if err != nil {
 			planningIndexErrs[op] = err
 			return nil, err
@@ -658,7 +659,7 @@ func hasEligibleCompaction(
 	meta table.Metadata,
 	predicate *partitionPredicate,
 ) (bool, error) {
-	eligible, _, err := compactionEligibility(ctx, filerClient, bucketName, dataPath, manifests, config, meta, predicate)
+	eligible, _, err := compactionEligibility(ctx, filerClient, bucketName, dataPath, dataPath, manifests, config, meta, predicate)
 	return eligible, err
 }
 
@@ -667,7 +668,7 @@ func hasEligibleCompaction(
 func compactionEligibility(
 	ctx context.Context,
 	filerClient filer_pb.SeaweedFilerClient,
-	bucketName, dataPath string,
+	bucketName, tablePath, dataPath string,
 	manifests []iceberg.ManifestFile,
 	config Config,
 	meta table.Metadata,
@@ -769,6 +770,7 @@ func compactionEligibility(
 	if err != nil {
 		return false, time.Time{}, fmt.Errorf("resolve rewrite strategy: %w", err)
 	}
+	rewritePlan.layGrid(allEntries)
 
 	heavyEntries, candidateEntries, err := splitDeleteHeavy(candidateEntries, dvs, config.DeleteRatioThresholdPercent, compactionTargetSizeForPlan(config, rewritePlan), bucketName, dataPath)
 	if err != nil {
@@ -782,17 +784,32 @@ func compactionEligibility(
 	}
 	bins = append(bins, heavyBins...)
 	bins = filterCompactionBinsByPlan(bins, config, rewritePlan)
+	var refused func(compactionBin) error
 	if columnDropped {
 		groups, err := equalityDeleteScopes(deleteEntries, predicate, specsByID, current, schema)
 		if err != nil {
 			return false, time.Time{}, err
 		}
+		refused = func(bin compactionBin) error {
+			return checkNullPartitions(groups, bin, specsByID, current, schema)
+		}
 		bins = slices.DeleteFunc(bins, func(bin compactionBin) bool {
-			return !bin.DropOnly && checkNullPartitions(groups, bin, specsByID, current, schema) != nil
+			return !bin.DropOnly && refused(bin) != nil
 		})
 	}
 	bins, release := holdOpenTimePartitions(bins, specsByID, rewritePlan, config, time.Now())
-	return len(bins) > 0, release, nil
+	if len(bins) > 0 || rewritePlan.tiers() == nil {
+		return len(bins) > 0, release, nil
+	}
+	ranges := newKeyRangeSource(filerClient, bucketName, tablePath, dataPath, allEntries, config.registration)
+	ranges.refused = refused
+	ranges.recheckAt(release)
+	tierBins := planTierBins(ctx, candidateEntries, rewritePlan, specsByID, config, ranges)
+	ranges.save(ctx)
+	if len(tierBins) > 0 {
+		return true, release, nil // a plan with footers left to read is due again at once, and would not count
+	}
+	return false, ranges.recheck, nil
 }
 
 func compactionMinInputFiles(minInputFiles int64) (int, error) {
