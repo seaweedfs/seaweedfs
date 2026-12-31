@@ -2601,10 +2601,20 @@ func (s3a *S3ApiServer) recoverLatestVersionWithoutPointer(bucket, normalizedObj
 		return nil, fmt.Errorf("failed to get null version of %s/%s: %w", bucket, normalizedObject, regularErr)
 	}
 	if regularErr == nil && isNullVersionObject(regularEntry, normalizedObject) {
-		return regularEntry, nil
+		if !hasLatestVersionPointer(versionsEntry) || nullVersionIsLatest(versionsEntry) {
+			return regularEntry, nil
+		}
+		// The pointer names the object of another key, which says nothing about this one.
+		latest, _, _, _, err := scanLatestVersionEntry(s3a.objectScopedLister(bucket, normalizedObject), s3a.toFilerPath(bucket, normalizedObject+s3_constants.VersionsFolder))
+		if err != nil {
+			return nil, err
+		}
+		if nullObjectWins(regularEntry, latest) {
+			return regularEntry, nil
+		}
 	}
 
-	// No null object — the pointer may have been lost while version files
+	// No current null object — the pointer may have been lost while version files
 	// remain. Rescan to rebuild it, propagating transient rescan failures
 	// instead of masking them as a not-found miss.
 	healed, healErr := s3a.healStaleLatestVersionPointer(bucket, normalizedObject, versionsEntry, "")

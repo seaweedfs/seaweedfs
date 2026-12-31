@@ -721,6 +721,14 @@ func (s3a *S3ApiServer) isCurrentLatestVersion(bucket, object, versionId string)
 	if latest == "" {
 		latest = "null"
 	}
+	if hasLatestVersionPointer(entry) && s3a.latestPointerVersionId(entry) == "" {
+		// The pointer names the object of another key.
+		read, err := s3a.getLatestObjectVersion(bucket, object)
+		if err != nil {
+			return false, err
+		}
+		latest = versionIdOrNull(read)
+	}
 	return latest == versionId, nil
 }
 

@@ -133,8 +133,46 @@ func TestVersionListingWithAPointerToAnotherKey(t *testing.T) {
 				}
 			}
 			require.Equal(t, []string{tc.want}, latest)
+
+			current, err := s3a.isCurrentLatestVersion("b", "a", newer)
+			require.NoError(t, err)
+			require.Equal(t, tc.want == newer, current)
+			read, err := s3a.getLatestObjectVersion("b", "a")
+			require.NoError(t, err)
+			require.Equal(t, tc.want, versionIdOrNull(read))
 		})
 	}
+}
+
+// The object of the key "a.versions/v_foo" has the name of a version, so only the folder
+// tells that a pointer to it names none.
+func TestVersionListingWithAPointerToAnObjectNamedLikeAVersion(t *testing.T) {
+	const versionsDir = "/buckets/b/a" + s3_constants.VersionsFolder
+	now := time.Now().Add(-time.Hour)
+	id := invertedVersionId(now)
+	f := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{
+		"/buckets/b":   {Name: "b", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{s3_constants.ExtVersioningKey: []byte(s3_constants.VersioningEnabled)}},
+		"/buckets/b/a": {Name: "a", Attributes: &filer_pb.FuseAttributes{Mtime: now.Add(-time.Hour).Unix()}},
+		versionsDir: {Name: "a.versions", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+			s3_constants.ExtLatestVersionIdKey:       []byte("foo"),
+			s3_constants.ExtLatestVersionFileNameKey: []byte("v_foo"),
+		}},
+		versionsDir + "/v_foo":   {Name: "v_foo", Attributes: &filer_pb.FuseAttributes{Mtime: now.Add(time.Minute).Unix()}},
+		versionsDir + "/v_" + id: {Name: "v_" + id, Attributes: &filer_pb.FuseAttributes{Mtime: now.Unix()}, Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(id)}},
+	}}
+	s3a := newPutTestServer(t, startFakeFiler(t, f))
+	page, err := s3a.listObjectVersions("b", "", "", "", "", 1000)
+	require.NoError(t, err)
+	latest := map[string]bool{}
+	for _, e := range page.Entries {
+		if e.Version != nil && e.Version.Key == "a" {
+			latest[e.Version.VersionId] = e.Version.IsLatest
+		}
+	}
+	require.Equal(t, map[string]bool{id: true, "null": false}, latest)
+	read, err := s3a.getLatestObjectVersion("b", "a")
+	require.NoError(t, err)
+	require.Equal(t, id, versionIdOrNull(read))
 }
 
 // The null delete marker of "k" and the object of the key "k.versions/v_null" have the
