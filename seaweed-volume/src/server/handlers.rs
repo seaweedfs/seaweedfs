@@ -30,7 +30,7 @@ use crate::metrics;
 use crate::pb::{master_pb, volume_server_pb};
 use crate::storage::disk_queue::{self, DiskQueue};
 use crate::storage::needle::CRC;
-use crate::storage::needle::needle::Needle;
+use crate::storage::needle::needle::{FileId, Needle};
 use crate::storage::types::*;
 use crate::storage::volume::PendingWrite;
 
@@ -6687,7 +6687,9 @@ async fn read_chunk_needle(
             }
         }
         // The peer serves through its own GET handler, which validates the cookie.
-        Placement::Remote => read_remote_chunk_needle(state, vid, fid, how).await,
+        Placement::Remote => {
+            read_remote_chunk_needle(state, &FileId::new(vid, nid, cookie), how).await
+        }
     }
 }
 
@@ -6721,17 +6723,18 @@ fn decompress_chunk(n: Needle) -> Result<Vec<u8>, String> {
 /// Fetch a chunk that is not hosted locally from a peer volume server. The peer
 /// serves the final (decompressed) bytes whether the chunk is on a regular or EC
 /// volume, so a chunk whose EC shards live elsewhere is still reconstructed on
-/// the holder's side. Mirrors Go's ChunkedFileReader.readChunkNeedle.
+/// the holder's side. A chunk that is a manifest is read as stored, like a local
+/// one: expanding it could go on without end. Mirrors Go's
+/// ChunkedFileReader.readChunk.
 async fn read_remote_chunk_needle(
     state: &Arc<VolumeServerState>,
-    vid: VolumeId,
-    fid: &str,
+    fid: &FileId,
     how: RemoteRead,
 ) -> Result<ChunkBytes, String> {
     let (locations, _) = lookup_volume(
         state.outgoing_grpc_tls.as_ref(),
         &state.current_master().await,
-        vid.0,
+        fid.volume_id.0,
     )
     .await?;
     if locations.is_empty() {
@@ -6747,7 +6750,7 @@ async fn read_remote_chunk_needle(
         let target_http = to_http_address(&loc.url);
         let url = match normalize_outgoing_http_url(
             &state.outgoing_http_scheme,
-            &format!("{}/{}?proxied=true", target_http, fid),
+            &format!("{}/{}?proxied=true&cm=false", target_http, fid),
         ) {
             Ok(u) => u,
             Err(e) => {
@@ -14521,6 +14524,7 @@ pub(crate) mod tests {
     }
 
     struct PeerHit {
+        uri: String,
         range: Option<String>,
         authorization: Option<String>,
     }
@@ -14532,7 +14536,7 @@ pub(crate) mod tests {
         use axum::routing::get;
         let app = axum::Router::new().route(
             "/{*rest}",
-            get(move |headers: HeaderMap| {
+            get(move |uri: axum::http::Uri, headers: HeaderMap| {
                 let mode = mode.clone();
                 let hits = hits.clone();
                 async move {
@@ -14545,6 +14549,7 @@ pub(crate) mod tests {
                         .and_then(|v| v.to_str().ok())
                         .map(|s| s.to_string());
                     hits.lock().unwrap().push(PeerHit {
+                        uri: uri.to_string(),
                         range: range.clone(),
                         authorization,
                     });
@@ -14675,13 +14680,53 @@ pub(crate) mod tests {
             .authorization
             .as_deref()
             .and_then(|v| v.strip_prefix("Bearer "));
+        let asked = extract_file_id(seen[0].uri.split('?').next().unwrap());
+        assert_eq!(asked, "9,0a12345678");
         state
             .guard
             .read()
             .unwrap()
-            .check_jwt_for_file(sent, remote_fid, false)
+            .check_jwt_for_file(sent, &asked, false)
             .expect("the peer would accept the token");
 
+        peer_handle.abort();
+    }
+
+    /// The peer is asked for the parsed needle as stored, whatever else the
+    /// uploader wrote into the chunk's fid.
+    #[tokio::test]
+    async fn test_chunk_manifest_remote_chunk_is_requested_by_parsed_fid() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mode = std::sync::Arc::new(std::sync::Mutex::new(PeerMode::Honor {
+            chunk: b"ABCDEFGH".to_vec(),
+        }));
+        let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (peer, peer_handle) = spawn_chunk_peer(mode, hits.clone()).await;
+        let state = remote_manifest_state(&tmp, spawn_lookup(peer).await);
+        for (i, fid) in [
+            "9,0a12345678",
+            "9,0812345678_2",
+            "9,0a12345678.jpg",
+            "3,04a7b8636e?jwt=x&y=/a/b/9,0a12345678",
+            "3,04a7b8636e#/a/b/9,0a12345678",
+            "9,0a12345678.?jwt=x#",
+            "9/0a12345678/..?jwt=x#",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = put_manifest(
+                &state,
+                0x6e7a_0f11 + i as u64,
+                &format!(r#"{{"chunks":[{{"fid":"{fid}","offset":0,"size":8}}]}}"#),
+            );
+            let (status, _, body) = send_read(&state, Method::GET, &path, None).await;
+            assert_eq!(status, StatusCode::OK, "{fid}");
+            assert_eq!(body, b"ABCDEFGH", "{fid}");
+            let seen = hits.lock().unwrap().drain(..).collect::<Vec<_>>();
+            assert_eq!(seen.len(), 1, "{fid}");
+            assert_eq!(seen[0].uri, "/9,0a12345678?proxied=true&cm=false", "{fid}");
+        }
         peer_handle.abort();
     }
 
