@@ -289,6 +289,7 @@ func TestGovernanceBypassVersionIdOfTheRequest(t *testing.T) {
 		// uploads
 		{http.MethodPut, "/worm/doc.txt?versionId=v1", false},
 		{http.MethodPost, "/worm?versionId=v1", false},
+		{http.MethodPost, "/worm?retention&versionId=v1", false},
 	} {
 		req := httptest.NewRequest(tc.method, tc.target, nil)
 		req = mux.SetURLVars(req, map[string]string{"bucket": "worm", "object": "doc.txt"})

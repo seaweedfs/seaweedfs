@@ -571,6 +571,32 @@ func WithRequestObjectTags(ctx context.Context, tags map[string]string) context.
 	return context.WithValue(ctx, requestObjectTagsKey{}, tags)
 }
 
+type requestVersionIdKey struct{}
+
+// WithRequestVersionId makes RequestVersionId return versionId, for a key that
+// the request does not name in its URL. It is empty if no version is named.
+func WithRequestVersionId(ctx context.Context, versionId string) context.Context {
+	return context.WithValue(ctx, requestVersionIdKey{}, versionId)
+}
+
+// RequestVersionId returns the object version that the request is for. An
+// upload ignores a versionId in its query, which must not satisfy a policy.
+func RequestVersionId(r *http.Request) string {
+	if versionId, ok := r.Context().Value(requestVersionIdKey{}).(string); ok {
+		return versionId
+	}
+	query := r.URL.Query()
+	switch r.Method {
+	case http.MethodPost:
+		return ""
+	case http.MethodPut:
+		if !query.Has("tagging") && !query.Has("acl") && !query.Has("retention") && !query.Has("legal-hold") {
+			return ""
+		}
+	}
+	return query.Get("versionId")
+}
+
 // RequestConditionValues returns the condition keys read from the request
 // itself, leaving out aws:SourceIp and the bucket-listing keys, which depend
 // on the caller's proxy and listing handling.
@@ -615,7 +641,7 @@ func RequestConditionValues(r *http.Request) map[string][]string {
 
 	addObjectLockValues(values, r, now)
 
-	if versionId := r.URL.Query().Get("versionId"); versionId != "" {
+	if versionId := RequestVersionId(r); versionId != "" {
 		values["s3:VersionId"] = []string{versionId}
 	}
 

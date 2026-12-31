@@ -3383,8 +3383,7 @@ var authQueryParams = []string{
 // versionId and the auth-material params ride along so auth-derived policy
 // conditions (s3:authType) evaluate as they did on the real request.
 func objectKeyPolicyRequest(r *http.Request, method, bucket, objectKey, versionId string) *http.Request {
-	keyReq := new(http.Request)
-	*keyReq = *r
+	keyReq := r.WithContext(policy_engine.WithRequestVersionId(r.Context(), versionId))
 	keyURL := &url.URL{
 		Scheme: r.URL.Scheme,
 		Host:   r.URL.Host,

@@ -11,6 +11,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -582,13 +583,8 @@ func (s3a *S3ApiServer) checkGovernanceBypassPermission(request *http.Request, b
 		}
 	}
 
-	query, versionId := request.URL.Query(), ""
-	// An upload ignores a versionId, which must not satisfy a condition on s3:VersionId.
-	if request.Method == http.MethodDelete || query.Has("retention") {
-		versionId = query.Get("versionId")
-	}
 	errCode := s3a.iam.authorizeObjectKeyAction(request, identity, request.Method,
-		s3_constants.ACTION_BYPASS_GOVERNANCE_RETENTION, bucket, s3_constants.NormalizeObjectKey(object), versionId)
+		s3_constants.ACTION_BYPASS_GOVERNANCE_RETENTION, bucket, s3_constants.NormalizeObjectKey(object), policy_engine.RequestVersionId(request))
 	if errCode != s3err.ErrNone {
 		glog.V(3).Infof("IAM authorization failed for governance bypass on %s/%s: %v", bucket, object, errCode)
 		return false

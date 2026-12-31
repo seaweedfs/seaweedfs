@@ -73,3 +73,28 @@ func TestObjectLockConditionValues(t *testing.T) {
 		})
 	}
 }
+
+// Only a request that selects a version by its query has a value for s3:VersionId.
+func TestVersionIdConditionValue(t *testing.T) {
+	for _, tc := range []struct {
+		method, target string
+		want           []string
+	}{
+		{http.MethodGet, "/b/o?versionId=v1", []string{"v1"}},
+		{http.MethodHead, "/b/o?versionId=v1", []string{"v1"}},
+		{http.MethodDelete, "/b/o?versionId=v1", []string{"v1"}},
+		{http.MethodPut, "/b/o?tagging&versionId=v1", []string{"v1"}},
+		{http.MethodPut, "/b/o?acl&versionId=v1", []string{"v1"}},
+		{http.MethodPut, "/b/o?retention&versionId=v1", []string{"v1"}},
+		{http.MethodPut, "/b/o?legal-hold&versionId=v1", []string{"v1"}},
+		{http.MethodGet, "/b/o", nil},
+		{http.MethodPut, "/b/o?versionId=v1", nil}, // PutObject and CopyObject
+		{http.MethodPost, "/b/o?uploads&versionId=v1", nil},
+		{http.MethodPost, "/b?delete&versionId=v1", nil},
+	} {
+		r := httptest.NewRequest(tc.method, tc.target, nil)
+		assert.Equal(t, tc.want, RequestConditionValues(r)["s3:VersionId"], tc.method+" "+tc.target)
+		r = r.WithContext(WithRequestVersionId(r.Context(), "v2"))
+		assert.Equal(t, []string{"v2"}, RequestConditionValues(r)["s3:VersionId"], "a key of the body")
+	}
+}

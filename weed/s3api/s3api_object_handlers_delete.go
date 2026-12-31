@@ -289,7 +289,7 @@ func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, v
 			}
 		}
 		// DeleteObjects names the version in its body, not in the query.
-		governanceBypassAllowed := s3a.evaluateGovernanceBypassRequest(objectKeyPolicyRequest(r, http.MethodDelete, bucket, object, versionId), bucket, object)
+		governanceBypassAllowed := s3a.evaluateGovernanceBypassRequest(objectKeyPolicyRequest(r, r.Method, bucket, object, versionId), bucket, object)
 		if err := s3a.enforceObjectLockProtections(r, bucket, object, versionId, governanceBypassAllowed); err != nil {
 			glog.V(2).Infof("deleteVersionedObject: object lock check failed for %s/%s version %s: %v", bucket, object, versionId, err)
 			return result, s3err.ErrAccessDenied
@@ -375,7 +375,7 @@ func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, v
 		return result, s3err.ErrNone
 
 	case versioningState == s3_constants.VersioningSuspended:
-		governanceBypassAllowed := s3a.evaluateGovernanceBypassRequest(objectKeyPolicyRequest(r, http.MethodDelete, bucket, object, versionId), bucket, object)
+		governanceBypassAllowed := s3a.evaluateGovernanceBypassRequest(objectKeyPolicyRequest(r, r.Method, bucket, object, versionId), bucket, object)
 		if err := s3a.enforceObjectLockProtections(r, bucket, object, "null", governanceBypassAllowed); err != nil {
 			glog.V(2).Infof("deleteVersionedObject: object lock check failed for %s/%s null version: %v", bucket, object, err)
 			return result, s3err.ErrAccessDenied
@@ -858,7 +858,7 @@ func (s3a *S3ApiServer) DeleteMultipleObjectsHandler(w http.ResponseWriter, r *h
 					return s3err.ErrNone
 				}
 
-				governanceBypassAllowed := s3a.evaluateGovernanceBypassRequest(objectKeyPolicyRequest(r, http.MethodDelete, bucket, key, object.VersionId), bucket, key)
+				governanceBypassAllowed := s3a.evaluateGovernanceBypassRequest(objectKeyPolicyRequest(r, r.Method, bucket, key, object.VersionId), bucket, key)
 				if err := s3a.enforceObjectLockProtections(r, bucket, key, "", governanceBypassAllowed); err != nil {
 					glog.V(2).Infof("DeleteMultipleObjectsHandler: object lock check failed for %s/%s: %v", bucket, key, err)
 					return s3err.ErrAccessDenied
