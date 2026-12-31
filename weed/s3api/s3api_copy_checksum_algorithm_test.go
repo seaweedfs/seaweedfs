@@ -1,0 +1,208 @@
+package s3api
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/xml"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gorilla/mux"
+	"github.com/stretchr/testify/require"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+)
+
+func sha256Base64(data []byte) string {
+	sum := sha256.Sum256(data)
+	return base64.StdEncoding.EncodeToString(sum[:])
+}
+
+func copyWithHeaders(s3a *S3ApiServer, source, destination string, headers map[string]string) *httptest.ResponseRecorder {
+	r := objectRequest(http.MethodPut, destination, "", "")
+	r.Header.Set("X-Amz-Copy-Source", "/b/"+source)
+	for name, value := range headers {
+		r.Header.Set(name, value)
+	}
+	w := httptest.NewRecorder()
+	s3a.CopyObjectHandler(w, r)
+	return w
+}
+
+func requireCopyChecksum(t *testing.T, w *httptest.ResponseRecorder, stored *filer_pb.Entry, header, value string) {
+	t.Helper()
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var result CopyObjectResult
+	require.NoError(t, xml.Unmarshal(w.Body.Bytes(), &result), w.Body.String())
+	want := ChecksumResult{}
+	want.SetChecksum(header, value)
+	require.Equal(t, want, result.ChecksumResult, "only the requested checksum is answered")
+	require.Equal(t, s3_constants.ChecksumTypeFullObject, result.ChecksumType)
+	require.Equal(t, header, string(stored.Extended[s3_constants.ExtChecksumAlgorithm]))
+	require.Equal(t, value, string(stored.Extended[s3_constants.ExtChecksumValue]))
+	require.Equal(t, s3_constants.ChecksumTypeFullObject, string(stored.Extended[s3_constants.ExtChecksumType]))
+}
+
+// The checksum a copy asks for covers the plaintext of the whole object, also
+// when the source is encrypted, has many parts, or is updated in place.
+func TestCopyObjectChecksumAlgorithmOfMultipartSource(t *testing.T) {
+	encrypted := map[string]string{s3_constants.AmzServerSideEncryption: s3_constants.SSEAlgorithmAES256}
+	for name, tt := range map[string]struct {
+		destination string
+		headers     map[string]string
+	}{
+		"decrypted copy": {"copy", nil},
+		"encrypted copy": {"copy", encrypted},
+		"onto itself":    {"obj", map[string]string{s3_constants.AmzServerSideEncryption: s3_constants.SSEAlgorithmAES256, s3_constants.AmzUserMetaDirective: DirectiveReplace}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := newSSES3MultipartTest(t)
+			data := m.multipartObject("obj", false, false)
+			source := m.entry("/buckets/b/obj")
+			m.filer.mu.Lock()
+			source.Extended[s3_constants.ExtChecksumAlgorithm] = []byte(s3_constants.AmzChecksumCRC32)
+			source.Extended[s3_constants.ExtChecksumValue] = []byte("rfPzYw==-2")
+			source.Extended[s3_constants.ExtChecksumType] = []byte(s3_constants.ChecksumTypeComposite)
+			var parts []PartBoundaryInfo
+			require.NoError(t, json.Unmarshal(source.Extended[s3_constants.SeaweedFSMultipartPartBoundaries], &parts))
+			require.Len(t, parts, 2)
+			for i := range parts {
+				parts[i].Checksum = "rfPzYw=="
+			}
+			source.Extended[s3_constants.SeaweedFSMultipartPartBoundaries], _ = json.Marshal(parts)
+			m.filer.mu.Unlock()
+
+			headers := map[string]string{s3_constants.AmzChecksumAlgorithm: "SHA256"}
+			for k, v := range tt.headers {
+				headers[k] = v
+			}
+			w := copyWithHeaders(m.s3a, "obj", tt.destination, headers)
+			m.settleUploads()
+			stored := m.entry("/buckets/b/" + tt.destination)
+			requireCopyChecksum(t, w, stored, s3_constants.AmzChecksumSHA256, sha256Base64(data))
+			if IsSSES3EncryptedInternal(stored.Extended) {
+				require.True(t, bytes.Equal(data, m.get(tt.destination, "").Body.Bytes()))
+			}
+			require.NotContains(t, string(stored.Extended[s3_constants.SeaweedFSMultipartPartBoundaries]), "rfPzYw==",
+				"a CRC32 of a part must not be answered as its SHA256")
+		})
+	}
+}
+
+func TestCopyObjectChecksumAlgorithmOfInlineSource(t *testing.T) {
+	for _, versioning := range []string{"", s3_constants.VersioningEnabled, s3_constants.VersioningSuspended} {
+		for name, tt := range map[string]struct {
+			content string
+			size    uint64
+			want    string
+		}{
+			"data":  {"data", 4, "data"},
+			"empty": {"", 0, ""},
+			"grown": {"data", 6, "data\x00\x00"},
+			"holes": {"", 3, "\x00\x00\x00"},
+		} {
+			t.Run(versioning+" "+name, func(t *testing.T) {
+				s3a, filer, _ := routedNotificationServer(t, "")
+				s3a.bucketConfigCache.Set("dst", &BucketConfig{Name: "dst", Versioning: versioning, Ownership: s3_constants.OwnershipObjectWriter})
+				filer.mu.Lock()
+				filer.entries["/buckets/b/k"] = &filer_pb.Entry{Name: "k", Content: []byte(tt.content), Attributes: &filer_pb.FuseAttributes{FileSize: tt.size}}
+				filer.mu.Unlock()
+
+				r := mux.SetURLVars(httptest.NewRequest(http.MethodPut, "/dst/k", nil), map[string]string{"bucket": "dst", "object": "k"})
+				r.Header.Set("X-Amz-Copy-Source", "/b/k")
+				r.Header.Set(s3_constants.AmzChecksumAlgorithm, "sha256")
+				w := httptest.NewRecorder()
+				s3a.CopyObjectHandler(w, r)
+
+				path := "/buckets/dst/k"
+				if id := w.Header().Get("x-amz-version-id"); id != "" {
+					path = "/buckets/dst/k" + s3_constants.VersionsFolder + "/" + s3a.getVersionFileName(id)
+				}
+				filer.mu.Lock()
+				defer filer.mu.Unlock()
+				require.NotNil(t, filer.entries[path], "%s: %s", path, w.Body)
+				requireCopyChecksum(t, w, filer.entries[path], s3_constants.AmzChecksumSHA256, sha256Base64([]byte(tt.want)))
+				filer.mu.Unlock()
+				w = copyWithHeaders(s3a, "k", "k", map[string]string{s3_constants.AmzChecksumAlgorithm: "SHA256", s3_constants.AmzUserMetaDirective: DirectiveReplace})
+				filer.mu.Lock()
+				requireCopyChecksum(t, w, filer.entries["/buckets/b/k"], s3_constants.AmzChecksumSHA256, sha256Base64([]byte(tt.want)))
+			})
+		}
+	}
+}
+
+func TestCopyObjectChecksumAlgorithmOfDirectoryMarker(t *testing.T) {
+	s3a, filer, _ := routedNotificationServer(t, "")
+	w := httptest.NewRecorder()
+	s3a.PutObjectHandler(w, objectRequest(http.MethodPut, "dir/", "", "data"))
+	require.Equal(t, http.StatusOK, w.Code, w.Body)
+
+	for _, destination := range []string{"dir/", "copy/", "file"} {
+		w := copyWithHeaders(s3a, "dir/", destination, map[string]string{
+			s3_constants.AmzChecksumAlgorithm: "SHA256", s3_constants.AmzUserMetaDirective: DirectiveReplace})
+		filer.mu.Lock()
+		stored := filer.entries["/buckets/b/"+strings.TrimSuffix(destination, "/")]
+		filer.mu.Unlock()
+		requireCopyChecksum(t, w, stored, s3_constants.AmzChecksumSHA256, sha256Base64([]byte("data")))
+	}
+}
+
+// The data is read only for a checksum that is not stored yet, and a source
+// that cannot be read fails the copy before anything is written.
+func TestCopyObjectChecksumAlgorithmReadsSource(t *testing.T) {
+	for _, stored := range []bool{true, false} {
+		s3a, filer, calls := keepAliveCopyServer(t, 1<<40, "", func() error { return nil })
+		if stored {
+			filer.entries["/buckets/"+keepAliveSrc+"/"+keepAliveObject].Extended = map[string][]byte{
+				s3_constants.ExtChecksumAlgorithm: []byte(s3_constants.AmzChecksumCRC32),
+				s3_constants.ExtChecksumValue:     []byte("rfPzYw=="),
+				s3_constants.ExtChecksumType:      []byte(s3_constants.ChecksumTypeFullObject),
+			}
+		}
+		filer.volume = startFakeVolumeServer(t) // without the chunk of the source
+		r := copyObjectRequest("/" + keepAliveSrc + "/" + keepAliveObject)
+		r.Header.Set(s3_constants.AmzChecksumAlgorithm, "CRC32")
+		w := httptest.NewRecorder()
+		s3a.CopyObjectHandler(w, r)
+		copied := filer.entries["/buckets/"+keepAliveDst+"/"+keepAliveObject]
+		if stored {
+			requireCopyChecksum(t, w, copied, s3_constants.AmzChecksumCRC32, "rfPzYw==")
+			continue
+		}
+		require.Equal(t, http.StatusInternalServerError, w.Code, w.Body)
+		require.Nil(t, copied)
+		require.Zero(t, calls.Load())
+	}
+}
+
+// A checksum that takes long to compute keeps the connection of an update in
+// place alive, as a copy that moves the data does.
+func TestCopyObjectChecksumAlgorithmKeepsSelfCopyAlive(t *testing.T) {
+	m := newSSES3MultipartTest(t)
+	oldDelay, oldInterval := copyKeepAliveDelay, copyKeepAliveInterval
+	t.Cleanup(func() { copyKeepAliveDelay, copyKeepAliveInterval = oldDelay, oldInterval })
+	copyKeepAliveDelay, copyKeepAliveInterval = 0, time.Millisecond
+	data := m.multipartObject("obj", false, false)
+	w := copyWithHeaders(m.s3a, "obj", "obj", map[string]string{s3_constants.AmzChecksumAlgorithm: "SHA256",
+		s3_constants.AmzServerSideEncryption: s3_constants.SSEAlgorithmAES256, s3_constants.AmzUserMetaDirective: DirectiveReplace})
+	require.Contains(t, keptAliveBody(t, w), "<ChecksumSHA256>"+sha256Base64(data)+"</ChecksumSHA256>")
+}
+
+func TestCopyObjectRefusesChecksumAlgorithm(t *testing.T) {
+	s3a, filer, _ := routedNotificationServer(t, "")
+	filer.mu.Lock()
+	filer.entries["/buckets/b/k"] = &filer_pb.Entry{Name: "k", Content: []byte("data"), Attributes: &filer_pb.FuseAttributes{FileSize: 4}}
+	filer.mu.Unlock()
+	w := copyWithHeaders(s3a, "k", "copy", map[string]string{s3_constants.AmzChecksumAlgorithm: "CRC7"})
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body)
+
+	setFIPS140Enforced(t, true)
+	w = copyWithHeaders(s3a, "k", "copy", map[string]string{s3_constants.AmzChecksumAlgorithm: "SHA1"})
+	require.Equal(t, http.StatusNotImplemented, w.Code, w.Body)
+}

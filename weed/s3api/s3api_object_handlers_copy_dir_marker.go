@@ -160,7 +160,7 @@ var directoryMarkerEncryptionHeaders = []string{
 // In a versioned bucket the marker is the null version of its key, and the copy
 // makes it what the key holds, as a PUT does. While the key holds a version, whose
 // body no marker can hold, only a copy that names the null version finds one.
-func (s3a *S3ApiServer) copyDirectoryMarkerOntoItself(w http.ResponseWriter, r, dstPolicyReq *http.Request, bucket, object, versionId, versioningState string, replaceMeta, replaceTagging, requestsEncryption bool, t time.Time) {
+func (s3a *S3ApiServer) copyDirectoryMarkerOntoItself(w http.ResponseWriter, r, dstPolicyReq *http.Request, bucket, object, versionId, versioningState string, replaceMeta, replaceTagging, requestsEncryption bool, checksum *copyChecksum, t time.Time) {
 	// The marker is found the way its HEAD and DELETE find it.
 	key := strings.TrimSuffix(strings.TrimPrefix(object, "/"), "/")
 	parentDir, name := util.FullPath(s3a.bucketDir(bucket) + "/" + key).DirAndName()
@@ -291,6 +291,13 @@ func (s3a *S3ApiServer) copyDirectoryMarkerOntoItself(w http.ResponseWriter, r, 
 		if errCode := s3a.applyCopyObjectLockHeaders(r, bucket, object, updated); errCode != s3err.ErrNone {
 			return errCode
 		}
+		// The size of the directory is not that of the marker.
+		marker := &filer_pb.Entry{Content: current.Content, Extended: current.Extended}
+		if err := checksum.compute(s3a, r, marker); err != nil {
+			glog.Errorf("CopyObjectHandler: checksum of directory marker %s/%s: %v", bucket, object, err)
+			return s3a.mapCopyErrorToS3Error(err)
+		}
+		checksum.apply(updated)
 		if updated.Attributes == nil {
 			updated.Attributes = &filer_pb.FuseAttributes{}
 		}
