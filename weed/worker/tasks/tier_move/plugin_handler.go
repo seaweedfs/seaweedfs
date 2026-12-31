@@ -538,9 +538,9 @@ func targetCopies(fact volumeFact, toReplication string) int {
 }
 
 // estimatedRuntimeSeconds sizes a job's execution timeout: every copy the
-// move makes, at the configured rate or at estimatedCopyRate, the read of a
-// replicated volume before that, which has no configured rate, and a few minutes
-// for the rest of the move.
+// move makes, at the configured rate or at estimatedCopyRate, a read of every
+// replica before that, which has no configured rate, and a few minutes for the
+// rest of the move.
 func estimatedRuntimeSeconds(fact volumeFact, options shell.TierMoveOptions) int64 {
 	rate := options.IoBytePerSecond
 	if rate <= 0 {
@@ -549,7 +549,7 @@ func estimatedRuntimeSeconds(fact volumeFact, options shell.TierMoveOptions) int
 	copies := max(fact.replicas, targetCopies(fact, options.ToReplication), 1)
 	seconds := int64(fact.size)/rate*int64(copies) + 300
 	if fact.replicas > 1 {
-		seconds += int64(fact.size) / estimatedCopyRate
+		seconds += int64(fact.size) / estimatedCopyRate * int64(fact.replicas)
 	}
 	return seconds
 }
