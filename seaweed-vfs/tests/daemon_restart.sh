@@ -524,8 +524,8 @@ data = open(sys.argv[1], "rb").read()
 open(sys.argv[1], "wb").write(data.replace(b"dir-a", b"dir-b"))' "$W/${t}meta"
     weed_shell "fs.meta.load $W/${t}meta"
     a="buckets/${t}orig/dir-a" c="$M2/buckets/${t}orig/dir-b"
-    # The copy has the chunks of the original, which go when that is written.
-    for f in f g h p q r s; do printf 'old' >"$c/$f"; done
+    # The two share their chunks, which go when either is written.
+    for f in f g h p q r s; do printf 'old' >"$c/$f"; printf 'old' >"$M/$a/$f"; done
     for f in f g; do
         does ok open "$a/$f"
         does ok open "$c/$f"
