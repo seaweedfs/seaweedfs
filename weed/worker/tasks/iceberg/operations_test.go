@@ -263,6 +263,9 @@ func TestRewriteManifestsDropsAManifestWithoutLiveFiles(t *testing.T) {
 			if err != nil {
 				t.Fatalf("rewriteManifests: %v", err)
 			}
+			if committed := currentTableMetadata(t, client, setup).CurrentSnapshot().SnapshotID != snap.SnapshotID; committed != tc.eligible {
+				t.Errorf("%q made a new snapshot: %v, want %v", result, committed, tc.eligible)
+			}
 			if after := currentManifests(t, client, setup); len(after) != tc.merged {
 				t.Errorf("%q left %d manifests, want %d", result, len(after), tc.merged)
 			}
