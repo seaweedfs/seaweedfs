@@ -3019,7 +3019,7 @@ func (iam *IdentityAccessManagement) evaluateAttachedIAMPolicies(r *http.Request
 
 	iam.m.RLock()
 	engine := iam.iamPolicyEngine
-	groupNames := iam.userGroups[identity.Name]
+	groupNames := iam.groupNamesLocked(identity)
 	// Snapshot group policy names to avoid holding the lock during evaluation.
 	// We copy the needed data since PutGroup/RemoveGroup mutate iam.groups in-place.
 	var groupPolicies [][]string
@@ -3132,7 +3132,7 @@ func (iam *IdentityAccessManagement) isActionExplicitlyDeniedByIAM(r *http.Reque
 	policyNames := make([]string, len(identity.PolicyNames))
 	copy(policyNames, identity.PolicyNames)
 	iam.m.RLock()
-	for _, gn := range iam.userGroups[identity.Name] {
+	for _, gn := range iam.groupNamesLocked(identity) {
 		if g, exists := iam.groups[gn]; exists && !g.Disabled {
 			policyNames = append(policyNames, g.PolicyNames...)
 		}
@@ -3201,6 +3201,16 @@ const (
 	authorizeDenied
 )
 
+// groupNamesLocked returns the groups that the identity is a member of. The caller holds
+// iam.m. A group can still list the anonymous identity after its removal, and that is not
+// for everyone.
+func (iam *IdentityAccessManagement) groupNamesLocked(identity *Identity) []string {
+	if identity == everyone {
+		return nil
+	}
+	return iam.userGroups[identity.Name]
+}
+
 // attachedPolicyNames returns the identity's own policy names plus the ones it
 // inherits from its enabled groups. The copy keeps callers from mutating the
 // shared identity.
@@ -3213,7 +3223,7 @@ func (iam *IdentityAccessManagement) attachedPolicyNames(identity *Identity) []s
 
 func (iam *IdentityAccessManagement) attachedPolicyNamesLocked(identity *Identity) []string {
 	names := slices.Clone(identity.PolicyNames)
-	for _, groupName := range iam.userGroups[identity.Name] {
+	for _, groupName := range iam.groupNamesLocked(identity) {
 		if g, exists := iam.groups[groupName]; exists && !g.Disabled {
 			names = append(names, g.PolicyNames...)
 		}
@@ -3252,7 +3262,7 @@ func (iam *IdentityAccessManagement) authorizationRoute(r *http.Request, identit
 	sessionToken := hasSessionToken(r)
 	iam.m.RLock()
 	groupsHavePolicies := false
-	for _, gn := range iam.userGroups[identity.Name] {
+	for _, gn := range iam.groupNamesLocked(identity) {
 		if g, ok := iam.groups[gn]; ok && !g.Disabled && len(g.PolicyNames) > 0 {
 			groupsHavePolicies = true
 			break

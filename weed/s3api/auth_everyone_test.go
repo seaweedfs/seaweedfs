@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
 
@@ -69,6 +70,26 @@ func TestAnonymousRequestAllowedByBucketPolicy(t *testing.T) {
 			}, tc.action)(rec, req)
 			assert.Equal(t, tc.want, rec.Code, rec.Body.String())
 		})
+	}
+}
+
+// A group can still list the anonymous identity after its removal. Its policies are for
+// that identity, and not for everyone.
+func TestAnonymousRequestWithoutIdentityHasNoGroups(t *testing.T) {
+	config := &iam_pb.S3ApiConfiguration{
+		Identities: []*iam_pb.Identity{revokeIdentity("bob", revokeKeyB, revokeSecretB, "Read"), {Name: s3_constants.AccountAnonymousId}},
+		Policies:   []*iam_pb.Policy{{Name: "all", Content: `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}`}},
+		Groups:     []*iam_pb.Group{{Name: "g", Members: []string{s3_constants.AccountAnonymousId}, PolicyNames: []string{"all"}}},
+	}
+	iam := &IdentityAccessManagement{isAuthEnabled: true, policyEngine: NewBucketPolicyEngine()}
+	require.NoError(t, iam.policyEngine.engine.SetBucketPolicy("drop", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:PutObject","Resource":"arn:aws:s3:::drop/*"}]}`))
+	for _, want := range []int{http.StatusOK, http.StatusForbidden} {
+		require.NoError(t, iam.ReplaceS3ApiConfiguration(config))
+		req := mux.SetURLVars(httptest.NewRequest(http.MethodDelete, "/drop/file", nil), map[string]string{"bucket": "drop", "object": "file"})
+		rec := httptest.NewRecorder()
+		iam.Auth(func(http.ResponseWriter, *http.Request) {}, s3_constants.ACTION_WRITE)(rec, req)
+		assert.Equal(t, want, rec.Code, "%d identities", len(config.Identities))
+		config.Identities = config.Identities[:1]
 	}
 }
 
