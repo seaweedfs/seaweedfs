@@ -1364,6 +1364,24 @@ func (s3a *S3ApiServer) latestPointerVersionId(versionsEntry *filer_pb.Entry) st
 	return versionId
 }
 
+// pointsToAnotherKey reports whether the file in versionsDir that a latest pointer names
+// is there but holds no version: it is the object of another key. A name with a generated
+// id is that of a version, so only another one has the file read.
+func pointsToAnotherKey(getEntry func(dir, name string) (*filer_pb.Entry, error), versionsDir string, versionsEntry *filer_pb.Entry) (bool, error) {
+	name := string(versionsEntry.GetExtended()[s3_constants.ExtLatestVersionFileNameKey])
+	if name == "" || s3lifecycle.VersionIDOfFile(name, nil) != "" {
+		return false, nil
+	}
+	file, err := getEntry(versionsDir, name)
+	if err != nil {
+		if isObjectEntryMiss(err) {
+			err = nil
+		}
+		return false, err
+	}
+	return versionIdFromEntry(file) == "", nil
+}
+
 // getObjectVersionList returns all versions of a specific object.
 // versionsEntry is the object's .versions directory entry, which every caller
 // already holds from listing the parent directory - re-fetching it here would

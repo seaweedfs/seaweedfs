@@ -721,8 +721,16 @@ func (s3a *S3ApiServer) isCurrentLatestVersion(bucket, object, versionId string)
 	if latest == "" {
 		latest = "null"
 	}
-	if hasLatestVersionPointer(entry) && s3a.latestPointerVersionId(entry) == "" {
-		// The pointer names the object of another key.
+	another := hasLatestVersionPointer(entry) && s3a.latestPointerVersionId(entry) == ""
+	if !another {
+		another, err = pointsToAnotherKey(func(dir, name string) (*filer_pb.Entry, error) {
+			return s3a.getObjectScopedEntryRoutedByKey(bucket, normalized, dir, name)
+		}, s3a.getVersionedObjectDir(bucket, normalized), entry)
+		if err != nil {
+			return false, err
+		}
+	}
+	if another {
 		read, err := s3a.getLatestObjectVersion(bucket, object)
 		if err != nil {
 			return false, err
