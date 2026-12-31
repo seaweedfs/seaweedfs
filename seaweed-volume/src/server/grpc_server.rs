@@ -22143,7 +22143,15 @@ mod tests {
             ),
             (vec![0], false, true, vec![], false, ""),
             (vec![0], true, false, vec![], true, ""),
-            (vec![0], true, false, vec![10, 11, 12, 13], true, ""),
+            (
+                vec![0],
+                true,
+                false,
+                vec![10, 11, 12, 13],
+                false,
+                missing_shards,
+            ),
+            (vec![0], true, true, vec![], true, ""),
         ] {
             let (service, _tmp, data, _idx, _) = make_split_idx_ec_decode_service(&[], true).await;
             std::fs::remove_file(format!("{data}/1.ecsum")).unwrap();

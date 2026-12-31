@@ -44,9 +44,13 @@ func (s *Store) RestoreDecodedNeedles(ecVolume *erasure_coding.EcVolume, isDelet
 			return nil
 		}
 		intervals := ecVolume.LocateEcShardNeedleInterval(ecVolume.Version, offset, size)
-		record, err := s.readEcNeedleRecord(&needle.Needle{Id: id}, ecVolume, offset, size, intervals)
+		n = &needle.Needle{Id: id}
+		record, err := s.readEcNeedleRecord(n, ecVolume, offset, size, intervals)
 		if errors.Is(err, ErrorDeleted) {
 			return nil
+		}
+		if err == nil && n.Id != id { // and the cookie beside it may be wrong as well
+			err = damage
 		}
 		if err != nil {
 			if checkErr := s.checkEcNeedleAsEncoded(id, ecVolume, intervals); checkErr != nil {
@@ -54,7 +58,9 @@ func (s *Store) RestoreDecodedNeedles(ecVolume *erasure_coding.EcVolume, isDelet
 			}
 			glog.Errorf("ec volume %d: needle %s was damaged before it was encoded: %v", ecVolume.VolumeId, id, damage)
 			lost++
-			return nil
+			if record == nil {
+				return nil
+			}
 		}
 		types.NeedleIdToBytes(record[types.CookieSize:types.CookieSize+types.NeedleIdSize], id)
 		if _, err := dat.WriteAt(record, offset); err != nil {

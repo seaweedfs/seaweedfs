@@ -541,27 +541,32 @@ pub(crate) fn restore_decoded_needles(
             Err(e) => return Err(io::Error::other(format!("read needle {id}: {e}"))),
         };
         let runtime = tokio::runtime::Handle::current();
-        let mut record = match runtime.block_on(read_ec_needle_record(state, vid, id)) {
-            Ok(Ok((_, record))) => record,
+        let (record, error) = match runtime.block_on(read_ec_needle_record(state, vid, id)) {
+            Ok(Ok((n, record))) if n.id == id => (Some(record), None),
+            // The cookie beside the id may be wrong as well.
+            Ok(Ok((_, record))) => (Some(record), Some(damage.clone())),
             Ok(Err(EcMiss::Deleted)) => return Ok(()),
             Ok(Err(miss)) => {
                 return Err(io::Error::other(format!(
                     "needle {id} is damaged, and the shards are gone: {miss:?}"
                 )));
             }
-            Err(e) => {
-                let checked = runtime.block_on(check_ec_needle_as_encoded(state, vid, id));
-                if let Err(why) = checked {
-                    return Err(io::Error::other(format!(
-                        "needle {id} is damaged, and {why}: {e}"
-                    )));
-                }
-                tracing::error!(
-                    "ec volume {vid}: needle {id} was damaged before it was encoded: {damage}"
-                );
-                lost += 1;
-                return Ok(());
+            Err(e) => (None, Some(e.to_string())),
+        };
+        if let Some(e) = error {
+            let checked = runtime.block_on(check_ec_needle_as_encoded(state, vid, id));
+            if let Err(why) = checked {
+                return Err(io::Error::other(format!(
+                    "needle {id} is damaged, and {why}: {e}"
+                )));
             }
+            tracing::error!(
+                "ec volume {vid}: needle {id} was damaged before it was encoded: {damage}"
+            );
+            lost += 1;
+        }
+        let Some(mut record) = record else {
+            return Ok(());
         };
         id.to_bytes(&mut record[COOKIE_SIZE..COOKIE_SIZE + NEEDLE_ID_SIZE]);
         (&dat).seek(io::SeekFrom::Start(offset as u64))?;

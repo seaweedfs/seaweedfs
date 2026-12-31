@@ -42,7 +42,7 @@ func TestVolumeEcShardsToVolumeWithADamagedDataShard(t *testing.T) {
 		{"before the encode, and one after it at the same place", []uint64{3}, []uint64{7}, false, nil, 4, "needle 3 is damaged, and its shards do not match each other"},
 		{"before the encode, and a shard is missing", []uint64{3}, nil, false, nil, 3, "needle 3 is damaged, and shards [13] cannot be read"},
 		{"the id", nil, []uint64{7}, true, nil, 4, ""},
-		{"the id, and no parity shard is left", nil, []uint64{7}, true, nil, 0, ""},
+		{"the id, and no parity shard is left", nil, []uint64{7}, true, nil, 0, "needle 7 is damaged, and shards [10 11 12 13] cannot be read"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
