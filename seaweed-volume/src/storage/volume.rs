@@ -124,6 +124,7 @@ fn is_skippable_needle_read_error(e: &VolumeError) -> bool {
         VolumeError::Io(io_err) => io_err.kind() == io::ErrorKind::UnexpectedEof,
         VolumeError::Needle(NeedleError::SizeMismatch { .. }) => true,
         VolumeError::Needle(NeedleError::CrcMismatch { .. }) => true,
+        VolumeError::Needle(NeedleError::NoData { .. }) => true,
         VolumeError::Needle(NeedleError::IndexOutOfRange(_)) => true,
         VolumeError::Needle(NeedleError::TailTooShort) => true,
         VolumeError::SizeMismatch => true,
@@ -144,6 +145,7 @@ fn keeps_damaged_record(e: &VolumeError, version: Version) -> bool {
             e,
             VolumeError::Needle(
                 NeedleError::CrcMismatch { .. }
+                    | NeedleError::NoData { .. }
                     | NeedleError::IndexOutOfRange(_)
                     | NeedleError::TailTooShort
             )
@@ -15741,6 +15743,57 @@ mod tests {
                 assert_eq!(n.data, status_test_needle(id).data, "{flags:#x} {id}");
             }
         }
+    }
+
+    /// The checksum does not cover the data size either: a needle whose data size is
+    /// damaged to 0 does not become an empty one, it stays damaged. Mirrors Go's
+    /// TestCompactNeedleWithDamagedDataSize.
+    #[test]
+    fn test_compact_needle_with_damaged_data_size() {
+        let tmp = TempDir::new().unwrap();
+        let v = make_test_volume(tmp.path().to_str().unwrap());
+        for id in 1..=20 {
+            let mut n = status_test_needle(id);
+            // The first byte of the data is read as the flags then: 0 is what goes unnoticed.
+            n.data.fill(0);
+            v.write_needle(&mut n, true, false).unwrap();
+        }
+        let entry = || {
+            let io = v.io.read().unwrap();
+            io.nm.as_ref().unwrap().get(NeedleId(2)).unwrap().unwrap()
+        };
+        let mut dat = OpenOptions::new()
+            .write(true)
+            .open(v.file_name(".dat"))
+            .unwrap();
+        dat.seek(SeekFrom::Start(
+            entry().offset.to_actual_offset() as u64 + NEEDLE_HEADER_SIZE as u64,
+        ))
+        .unwrap();
+        dat.write_all(&[0; DATA_SIZE_SIZE]).unwrap();
+        v.sync_to_disk().unwrap();
+        let check = || {
+            let mut n = Needle {
+                id: NeedleId(2),
+                ..Needle::default()
+            };
+            let err = v.read_needle(&mut n).unwrap_err();
+            assert!(
+                matches!(err, VolumeError::Needle(NeedleError::NoData { .. })),
+                "{err}"
+            );
+            let (_, broken) = v.scrub().unwrap();
+            assert!(
+                broken.len() == 1 && broken[0].starts_with("failed to read needle 2 "),
+                "{broken:?}"
+            );
+            let nv = entry();
+            v.read_needle_blob(nv.offset.to_actual_offset(), nv.size)
+                .unwrap()
+        };
+        let damaged = check();
+        vacuum(&v);
+        assert!(check() == damaged, "the record is not the same");
     }
 
     /// The needle map's max_needle_end accumulator must let volume.load

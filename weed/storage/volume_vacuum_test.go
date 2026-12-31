@@ -1028,6 +1028,69 @@ func TestCompactNeedleWithDamagedFlags(t *testing.T) {
 	}
 }
 
+// The checksum does not cover the data size either: a needle whose data size is damaged
+// to 0 does not become an empty one, it stays damaged.
+func TestCompactNeedleWithDamagedDataSize(t *testing.T) {
+	for name, compact := range map[string]func(v *Volume) error{
+		"by index": func(v *Volume) error { return v.CompactByIndex(nil) },
+		"by data":  func(v *Volume) error { return v.CompactByVolumeData(nil) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+			if err != nil {
+				t.Fatalf("volume creation: %v", err)
+			}
+			defer func() { v.Close() }()
+			for id := uint64(1); id <= 20; id++ {
+				// The first byte of the data is read as the flags then: 0 is what goes unnoticed.
+				n := &needle.Needle{Id: types.NeedleId(id), Data: make([]byte, 1024)}
+				n.Checksum = needle.NewCRC(n.Data)
+				if _, _, _, err := v.writeNeedle2(n, true, false, false); err != nil {
+					t.Fatalf("write needle %d: %v", id, err)
+				}
+			}
+			nv, _ := v.nm.Get(2)
+			if _, err := v.DataBackend.WriteAt(make([]byte, types.DataSizeSize), nv.Offset.ToActualOffset()+types.NeedleHeaderSize); err != nil {
+				t.Fatalf("damage the data size: %v", err)
+			}
+			syncVolumeFiles(t, v)
+			check := func(when string) []byte {
+				t.Helper()
+				for _, option := range []*ReadOption{nil} {
+					if _, err := v.readNeedle(&needle.Needle{Id: 2}, option, nil); !errors.Is(err, needle.ErrorCorrupted) {
+						t.Errorf("%s: read with %+v: %v, want that the needle is corrupted", when, option, err)
+					}
+				}
+				// a delete compares the cookie
+				if _, err := v.readNeedle(&needle.Needle{Id: 2}, &ReadOption{AttemptMetaOnly: true, MustMetaOnly: true}, nil); err != nil {
+					t.Errorf("%s: read the metadata: %v", when, err)
+				}
+				if errs := scrubVolumeErrors(t, v); len(errs) != 1 || !strings.Contains(errs[0].Error(), "failed to read needle 2 ") {
+					t.Errorf("%s: scrub: %v, want needle 2 reported", when, errs)
+				}
+				nv, _ := v.nm.Get(2)
+				record, err := v.ReadNeedleBlob(nv.Offset.ToActualOffset(), nv.Size)
+				if err != nil {
+					t.Fatalf("%s: read the record: %v", when, err)
+				}
+				return record
+			}
+
+			damaged := check("before the vacuum")
+			if err := compact(v); err != nil {
+				t.Fatalf("compact: %v", err)
+			}
+			if err := v.CommitCompact(); err != nil {
+				t.Fatalf("commit: %v", err)
+			}
+			if !bytes.Equal(check("after the vacuum"), damaged) {
+				t.Error("the record of the damaged needle is not the same")
+			}
+		})
+	}
+}
+
 // A deleted needle whose record is damaged is gone after a vacuum, as any other.
 func TestCompactDropsDeletedDamagedNeedle(t *testing.T) {
 	for name, compact := range map[string]func(v *Volume) error{
