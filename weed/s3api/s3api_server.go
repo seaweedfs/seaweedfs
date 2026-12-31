@@ -851,12 +851,29 @@ func routeAction(action string) Action {
 // legacy Read grant still applies.
 func (s3a *S3ApiServer) checkVersionReadGrant(r *http.Request, bucket, object, versionId string, objectEntry map[string][]byte) s3err.ErrorCode {
 	versionReadReq := objectKeyPolicyRequest(r, http.MethodGet, bucket, object, versionId)
-	if identity, ok := GetIdentityFromContext(r).(*Identity); ok && identity != nil {
-		if errCode := s3a.iam.VerifyActionPermission(versionReadReq, identity, ACTION_READ, bucket, object); errCode != s3err.ErrNone {
-			return errCode
-		}
+	if errCode := s3a.checkFurtherGrant(versionReadReq, bucket, object, ACTION_READ, objectEntry); errCode != s3err.ErrNone {
+		return errCode
 	}
 	return s3a.recheckPolicyWithObjectEntry(versionReadReq, bucket, object, ACTION_READ, objectEntry, "checkVersionReadGrant")
+}
+
+// checkFurtherGrant decides an action the request needs besides the one its route
+// authorized. As there, the bucket policy or the identity's own policies can allow it.
+func (s3a *S3ApiServer) checkFurtherGrant(r *http.Request, bucket, object string, action Action, objectEntry map[string][]byte) s3err.ErrorCode {
+	identity, _ := GetIdentityFromContext(r).(*Identity)
+	if identity == nil {
+		return s3err.ErrNone
+	}
+	if !identity.allowsPermissionBoundary(r, action, bucket, object) {
+		return s3err.ErrAccessDenied
+	}
+	objectEntry = readObjectEntry(objectEntry)
+	errCode, bucketPolicyAllows := s3a.checkPolicyWithEntry(r, bucket, object, string(action), "", objectEntry)
+	if errCode != s3err.ErrNone {
+		return errCode
+	}
+	r = r.WithContext(policy_engine.WithExistingObjectTags(r.Context(), objectEntry))
+	return s3a.iam.decideIdentity(r, identity, action, bucket, object, bucketPolicyAllows)
 }
 
 // recheckCopySourcePolicy repeats the source object's policy check once its
