@@ -235,8 +235,8 @@ func precopyFiftyIOPS(t *testing.T, samples byte, wantUnknown bool, fixedDelay t
 		}
 	}
 
-	if precopyFiftyEveryStopRefused(result.Precopy.Rounds) {
-		t.Fatalf("every admitted round was refused by the stop: %+v", result.Precopy)
+	if precopyFiftyStopNeverSucceeds(result.Precopy.Rounds) {
+		t.Fatalf("every stop was refused: %+v", result.Precopy)
 	}
 	if !result.Precopy.Frozen {
 		if !errors.Is(err, storage.ErrPrecopyNotConverged) || len(result.Precopy.Rounds) != 5 || result.Precopy.Attempts != 5 || guestErrors.Load() != 0 {
@@ -391,14 +391,18 @@ func precopyFiftyAttemptError(round storage.PrecopyAttempt, previous *storage.Pr
 }
 
 // A queueing guest holds the backend's lock for an instant: it can refuse one
-// stop, not all five.
-func precopyFiftyEveryStopRefused(rounds []storage.PrecopyAttempt) bool {
+// stop, not each of several.
+func precopyFiftyStopNeverSucceeds(rounds []storage.PrecopyAttempt) bool {
+	refused := 0
 	for _, round := range rounds {
-		if round.Reason != "admitted_io" {
+		if round.Frozen {
 			return false
 		}
+		if round.Reason == "admitted_io" {
+			refused++
+		}
 	}
-	return len(rounds) > 0
+	return refused > 1
 }
 
 func TestPrecopyFiftyIOPSStopRefusalNeedsAnAdmittedRound(t *testing.T) {
@@ -427,8 +431,18 @@ func TestPrecopyFiftyIOPSStopRefusalNeedsAnAdmittedRound(t *testing.T) {
 			t.Fatalf("%s: accepted %+v", name, round)
 		}
 	}
-	if precopyFiftyEveryStopRefused([]storage.PrecopyAttempt{previous, refused}) || !precopyFiftyEveryStopRefused([]storage.PrecopyAttempt{refused, refused}) {
-		t.Fatal("a stop that never succeeds is not told from one refused round")
+	for _, tc := range []struct {
+		name   string
+		rounds []storage.PrecopyAttempt
+		want   bool
+	}{
+		{"one refused stop", []storage.PrecopyAttempt{previous, refused}, false},
+		{"frozen after refused stops", []storage.PrecopyAttempt{previous, refused, refused, frozen}, false},
+		{"only refused stops after a cost refusal", []storage.PrecopyAttempt{previous, refused, refused}, true},
+	} {
+		if got := precopyFiftyStopNeverSucceeds(tc.rounds); got != tc.want {
+			t.Fatalf("%s: never succeeds=%t, want %t", tc.name, got, tc.want)
+		}
 	}
 }
 
