@@ -323,14 +323,7 @@ func openDatToVerify(datPath string, datSize int64) (backend.BackendStorageFile,
 // verifyNeedle reads the record at offset and checks its data against its CRC.
 func (scanner *VolumeFileScanner4Fix) verifyNeedle(n *needle.Needle, offset int64) error {
 	record := new(needle.Needle)
-	if err := record.ReadData(scanner.verifyDat, offset, n.Size, scanner.version); err != nil {
-		return err
-	}
-	if len(record.Data) == 0 {
-		// A needle with no data is written with size 0, and the CRC covers only the data.
-		return fmt.Errorf("needle %v has size %d but no data: %w", n.Id, n.Size, needle.ErrorCorrupted)
-	}
-	return nil
+	return record.ReadData(scanner.verifyDat, offset, n.Size, scanner.version)
 }
 
 func doFixOneVolume(basepath string, baseFileName string, collection string, volumeId int64, fixIncludeDeleted bool) {

@@ -463,6 +463,15 @@ impl Needle {
             self.data = bytes[body_start..body_end].to_vec();
         } else {
             self.read_body_v2(&bytes[body_start..body_end])?;
+            if self.size.0 > 0 && self.data.is_empty() {
+                // A needle with no data is written with size 0, and the checksum of empty
+                // data is not checked.
+                return Err(NeedleError::NoData {
+                    offset,
+                    id: self.id,
+                    size: self.size,
+                });
+            }
         }
 
         self.read_tail(&bytes[body_end..], version)?;
@@ -986,6 +995,13 @@ pub enum NeedleError {
         needle_id: NeedleId,
         got: u32,
         want: u32,
+    },
+
+    #[error("needle {id} at {offset} has size {size:?} but no data")]
+    NoData {
+        offset: i64,
+        id: NeedleId,
+        size: Size,
     },
 
     #[error("index out of range ({0})")]

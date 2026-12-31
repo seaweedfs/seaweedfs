@@ -546,7 +546,7 @@ var (
 			Namespace: Namespace,
 			Subsystem: subsystemVolumeServer,
 			Name:      "vacuuming_dropped_needles",
-			Help:      "Counter of live needles dropped by vacuum because their data could not be read back intact.",
+			Help:      "Counter of live needles dropped by vacuum because the volume has no record of them.",
 		}, []string{"collection"})
 
 	VolumeServerBackgroundReadBytesCounter = prometheus.NewCounterVec(
