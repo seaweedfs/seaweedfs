@@ -95,14 +95,36 @@ func hostDown(err error) bool {
 	return opErr.Timeout() || noRoute(err)
 }
 
-// ReachableFirst orders urls so that hosts which recently failed to answer
-// come last, keeping the order within each group. Once the retry interval has
-// passed, such a host is probed in the background rather than by a read, so a
-// dead replica never costs a read the dial timeout again.
+// damagedRetryInterval is how long a copy of a chunk that seems damaged is asked
+// last.
+const damagedRetryInterval = 10 * time.Minute
+
+// damaged maps the url of such a copy to when it was found.
+var damaged sync.Map
+
+func recordDamaged(url string) {
+	damaged.Range(func(url, at any) bool {
+		if time.Since(at.(time.Time)) >= damagedRetryInterval {
+			damaged.CompareAndDelete(url, at) // it may have been found again
+		}
+		return true
+	})
+	damaged.Store(url, time.Now())
+}
+
+func isDamaged(url string) bool {
+	at, found := damaged.Load(url)
+	return found && time.Since(at.(time.Time)) < damagedRetryInterval
+}
+
+// ReachableFirst orders urls so that hosts which recently failed to answer, and
+// copies that seem damaged, come last, keeping the order within each group. Once
+// the retry interval has passed, such a host is probed in the background rather
+// than by a read, so a dead replica never costs a read the dial timeout again.
 func ReachableFirst(urls []string) []string {
 	var reachable, failed []string
 	for _, u := range urls {
-		if isUnanswering(hostOf(u)) {
+		if isUnanswering(hostOf(u)) || isDamaged(u) {
 			failed = append(failed, u)
 		} else {
 			reachable = append(reachable, u)
