@@ -100,7 +100,7 @@ func TestConditionalDeletesOfKeysThatTheRequestDoesNotName(t *testing.T) {
 	const etag = "30313233343536373839616263646566" // of the keys of batchDeleteServer
 	statement := `{"Effect":"Allow","Principal":"*","Action":["s3:GetObject","s3:PutObject"],"Resource":"arn:aws:s3:::b/*"},`
 	policy := strings.Replace(onlyConditionalDeletesPolicy, `"Statement":[`, `"Statement":[`+statement, 1)
-	s3a, _ := batchDeleteServer(t, "kept", "deleted", "source")
+	s3a, _ := batchDeleteServer(t, "kept", "deleted")
 	s3a.iam.isAuthEnabled = true
 	s3a.policyEngine = NewBucketPolicyEngine()
 	s3a.iam.policyEngine = s3a.policyEngine
@@ -122,10 +122,26 @@ func TestConditionalDeletesOfKeysThatTheRequestDoesNotName(t *testing.T) {
 	require.Len(t, response.DeletedObjects, 1, w.Body.String())
 	assert.Equal(t, "deleted", response.DeletedObjects[0].Key)
 
-	for header, want := range map[string]s3err.ErrorCode{"If-Match": s3err.ErrAccessDenied, s3_constants.AmzRenameSourceIfMatch: s3err.ErrNone} {
-		r := httptest.NewRequest(http.MethodPut, "/b/target?renameObject", nil)
-		r.Header.Set(header, etag)
-		r = mux.SetURLVars(r, map[string]string{"bucket": "b", "object": "target"})
-		assert.Equal(t, want, s3a.authorizeRenameSource(r.WithContext(s3_constants.SetIdentityInContext(r.Context(), bob)), "b", "source"), header)
+	s3a, filer, _ := routedNotificationServer(t, "")
+	putObjectThroughHandler(t, s3a, "source", "same")
+	putObjectThroughHandler(t, s3a, "target", "same")
+	s3a.iam.isAuthEnabled = true
+	s3a.policyEngine = NewBucketPolicyEngine()
+	s3a.iam.policyEngine = s3a.policyEngine
+	require.NoError(t, s3a.policyEngine.engine.SetBucketPolicy("b", policy))
+	const ofBoth = "51037a4a37730f52c8732586d3aaa316"
+	for _, tc := range []struct {
+		header string
+		want   int
+	}{{"If-Match", http.StatusForbidden}, {s3_constants.AmzRenameSourceIfMatch, http.StatusOK}} {
+		r := objectRequest(http.MethodPut, "target", "renameObject", "")
+		r.Header.Set(s3_constants.AmzRenameSource, "source")
+		r.Header.Set(tc.header, ofBoth)
+		w := httptest.NewRecorder()
+		s3a.RenameObjectHandler(w, r.WithContext(s3_constants.SetIdentityInContext(r.Context(), bob)))
+		assert.Equal(t, tc.want, w.Code, "%s: %s", tc.header, w.Body.String())
+		filer.mu.Lock()
+		assert.Equal(t, tc.want != http.StatusOK, filer.entries["/buckets/b/source"] != nil, "%s: the source is still there", tc.header)
+		filer.mu.Unlock()
 	}
 }
