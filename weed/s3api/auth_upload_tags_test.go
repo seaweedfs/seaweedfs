@@ -5,14 +5,19 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gorilla/mux"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
 
 // An upload that sets tags needs s3:PutObjectTagging. Without that, who may upload could
@@ -125,5 +130,72 @@ func TestUploadTagsConditions(t *testing.T) {
 		r.Header.Set("X-Amz-Tagging", tc.tags)
 		r = mux.SetURLVars(r, map[string]string{"bucket": "b", "object": "key"})
 		assert.Equal(t, tc.want, iam.authorizeRequest(r, bob, s3_constants.ACTION_WRITE), "%s with %s", tc.method, tc.tags)
+	}
+}
+
+// A copy stores the tags of its source unless told to replace them, so it cannot bring
+// tags into a bucket whose policy does not let the caller set them.
+func TestCopyWithTagsOfItsSourceNeedsPutObjectTagging(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	const tagKey = s3_constants.AmzObjectTaggingPrefix + "classification"
+	allow := func(actions string) string {
+		return `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":[` + actions + `],"Resource":"arn:aws:s3:::vault/*"}]}`
+	}
+	uploadOnly := allow(`"s3:GetObject","s3:PutObject"`)
+	denyTags := `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:PutObjectTagging","Resource":"arn:aws:s3:::vault/*"}]}`
+	for _, tc := range []struct {
+		name, policy, source string
+		actions              []Action
+		replace              bool
+		wantCode             int
+		wantTag              string
+	}{
+		{name: "upload only", policy: uploadOnly, source: "tagged", wantCode: http.StatusForbidden},
+		{name: "upload only, source without tags", policy: uploadOnly, source: "plain", wantCode: http.StatusOK},
+		{name: "upload only, tags dropped", policy: uploadOnly, source: "tagged", replace: true, wantCode: http.StatusOK},
+		{name: "both", policy: allow(`"s3:GetObject","s3:PutObject","s3:PutObjectTagging"`), source: "tagged", wantCode: http.StatusOK, wantTag: "public"},
+		{name: "the action Write", source: "tagged", actions: []Action{"Read", "Write"}, wantCode: http.StatusOK, wantTag: "public"},
+		{name: "the action Write, and the policy denies the tags", policy: denyTags, source: "tagged", actions: []Action{"Read", "Write"}, wantCode: http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			filer := &ambiguousPutFiler{volume: startFakeVolumeServer(t), apply: true, entries: map[string]*filer_pb.Entry{
+				"/buckets/vault/tagged": taggedEntry("tagged", "public"),
+				"/buckets/vault/plain":  taggedEntry("plain", ""),
+			}}
+			addr := startFakeFiler(t, filer)
+			s3a := newPutTestServer(t, addr)
+			s3a.policyEngine = NewBucketPolicyEngine()
+			s3a.iam = &IdentityAccessManagement{isAuthEnabled: true, policyEngine: s3a.policyEngine}
+			s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+			s3a.bucketConfigCache.Set("vault", &BucketConfig{Name: "vault"})
+			s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, addr)
+			s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{addr}, 1)
+			if tc.policy != "" {
+				require.NoError(t, s3a.policyEngine.engine.SetBucketPolicy("vault", tc.policy))
+			}
+			bob := &Identity{Name: "bob", Account: &AccountAdmin, Actions: tc.actions}
+
+			r := httptest.NewRequest(http.MethodPut, "/vault/copy", nil)
+			r.Header.Set("X-Amz-Copy-Source", "/vault/"+tc.source)
+			if tc.replace {
+				r.Header.Set(s3_constants.AmzObjectTaggingDirective, DirectiveReplace)
+			}
+			r = mux.SetURLVars(r, map[string]string{"bucket": "vault", "object": "copy"})
+			r = r.WithContext(s3_constants.SetIdentityInContext(r.Context(), bob))
+			require.Equal(t, s3err.ErrNone, s3a.iam.authorizeRequest(r, bob, s3_constants.ACTION_WRITE))
+			rec := httptest.NewRecorder()
+			s3a.CopyObjectHandler(rec, r)
+
+			require.Equal(t, tc.wantCode, rec.Code, rec.Body.String())
+			filer.mu.Lock()
+			defer filer.mu.Unlock()
+			copied := filer.entries["/buckets/vault/copy"]
+			if tc.wantCode != http.StatusOK {
+				require.Nil(t, copied)
+				return
+			}
+			require.NotNil(t, copied)
+			assert.Equal(t, tc.wantTag, string(copied.Extended[tagKey]))
+		})
 	}
 }
