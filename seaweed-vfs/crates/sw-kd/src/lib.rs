@@ -725,10 +725,10 @@ fn attr_from_entry(ino: u64, entry: &Entry) -> SwvfsAttr {
         // For directories rdev is meaningless as a device: it carries the
         // 32-bit generation instead (see dir_gen), which the kernel stores in
         // i_generation and embeds in directory handles.
-        rdev: if entry.is_directory {
-            dir_gen(entry)
-        } else {
-            a.rdev
+        rdev: match m & mode::S_IFMT {
+            mode::S_IFDIR => dir_gen(entry),
+            mode::S_IFREG | mode::S_IFLNK if LINK_IDS.load(Ordering::Relaxed) => link_id(entry),
+            _ => a.rdev,
         },
         mtime_nsec: a.mtime_ns.max(0) as u32,
         ctime_nsec: a.ctime_ns.max(0) as u32,
@@ -748,6 +748,16 @@ pub(crate) fn dir_gen(entry: &Entry) -> u32 {
     let i = entry.attributes.as_ref().map_or(0, |a| a.inode);
     let g = (i ^ (i >> 32)) as u32;
     g // 0 stays 0 = "no generation"
+}
+
+/// Tells the names of one hard-linked file from those of a copy, which can have
+/// the same inode number: the same for all names, and 0 without a hard link id.
+fn link_id(entry: &Entry) -> u32 {
+    if entry.hard_link_id.is_empty() {
+        return 0;
+    }
+    let id = proto::ino_for_bytes(&entry.hard_link_id);
+    ((id ^ (id >> 32)) as u32).max(1)
 }
 
 /// Does `entry` satisfy the GETATTR handle identity? `mode` is the type the
@@ -797,21 +807,23 @@ fn expect_type(req: &SwvfsReq) -> u32 {
 /// does not finds the inode of a directory by the hash of its path.
 static STORED_DIR_INOS: AtomicBool = AtomicBool::new(false);
 
+/// Whether the kernel module takes the `link_id` of files.
+static LINK_IDS: AtomicBool = AtomicBool::new(false);
+
 pub(crate) fn stores_dir_inos() -> bool {
     STORED_DIR_INOS.load(Ordering::Relaxed)
 }
 
 fn read_kernel_features() {
     let status = std::fs::read_to_string("/proc/fs/seaweedvfs/status").unwrap_or_default();
-    let stored = status
-        .lines()
-        .filter_map(|line| line.strip_prefix("features:"))
-        .any(|features| {
-            features
-                .split_whitespace()
-                .any(|f| f == FEATURE_STORED_DIR_INO)
-        });
-    STORED_DIR_INOS.store(stored, Ordering::Relaxed);
+    let has = |feature| {
+        status
+            .lines()
+            .filter_map(|line| line.strip_prefix("features:"))
+            .any(|features| features.split_whitespace().any(|f| f == feature))
+    };
+    STORED_DIR_INOS.store(has(FEATURE_STORED_DIR_INO), Ordering::Relaxed);
+    LINK_IDS.store(has(proto::FEATURE_LINK_ID), Ordering::Relaxed);
 }
 
 /// Inode number for an existing entry: the one stored with it (see
@@ -3594,6 +3606,18 @@ mod sched_tests {
         // Without a stored inode the names of a hard-linked file share one.
         let link = entry(false, 0, &[1, 2, 3]);
         assert_eq!(ino_for_entry("/d/h", &link), ino_for_entry("/e/i", &link));
+    }
+
+    #[test]
+    fn link_id_tells_copies_apart() {
+        let entry = |hard_link_id: &[u8]| Entry {
+            hard_link_id: hard_link_id.to_vec(),
+            ..Default::default()
+        };
+        assert_eq!(link_id(&entry(&[])), 0);
+        assert_ne!(link_id(&entry(&[1, 2, 3])), 0);
+        assert_eq!(link_id(&entry(&[1, 2, 3])), link_id(&entry(&[1, 2, 3])));
+        assert_ne!(link_id(&entry(&[1, 2, 3])), link_id(&entry(&[1, 2, 4])));
     }
 
     #[test]
