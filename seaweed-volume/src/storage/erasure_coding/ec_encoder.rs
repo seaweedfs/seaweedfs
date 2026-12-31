@@ -350,7 +350,7 @@ pub fn rebuild_ec_files(
         let to_process = remaining.min(block_size as i64) as usize;
 
         if offset.is_multiple_of(EC_READ_AHEAD as u64) {
-            for c in input_caches.iter().flatten() {
+            for c in input_caches.iter_mut().flatten() {
                 c.read_ahead(offset, remaining.min(EC_READ_AHEAD as i64) as u64);
             }
         }

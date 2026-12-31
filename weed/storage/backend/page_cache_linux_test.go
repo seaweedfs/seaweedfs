@@ -251,5 +251,17 @@ func TestReadCacheDropperReadsAhead(t *testing.T) {
 			t.Errorf("%.2f of what lies behind the range at %d was read, too", got, off)
 		}
 	}
+	// Only what has been read is dropped, not what lies between two of the streams.
+	for _, off := range []int64{0, pageCacheDropWindow, n / 4, pageCacheDropWindow + n/4} {
+		d.Done(off, n/4)
+	}
+	if got := residentFraction(t, f, 0, n/4); got != 0 {
+		t.Errorf("%.2f of what has been read is left", got)
+	}
+	for _, off := range []int64{0, pageCacheDropWindow} {
+		if got := residentFraction(t, f, off+n/2, off+n); got < 1 {
+			t.Errorf("%.2f of what is not read yet at %d is left", got, off)
+		}
+	}
 	d.ReadAhead(testFileSize-1, n) // the end of the file is within the range
 }

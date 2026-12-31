@@ -206,6 +206,8 @@ pub struct ReadCacheDropper {
     span_end: u64,
     lo: Option<u64>,
     hi: u64,
+    /// What lies between two reads may be wanted later.
+    reads_ahead: bool,
 }
 
 impl ReadCacheDropper {
@@ -223,6 +225,7 @@ impl ReadCacheDropper {
             span_end: 0,
             lo: None,
             hi: 0,
+            reads_ahead: false,
         };
         if sequential
             && let Some(fd) = &d.fd
@@ -235,7 +238,8 @@ impl ReadCacheDropper {
 
     /// Starts to read `[off, off + n)` into the page cache. The kernel does so by itself
     /// for one stream of reads, but not for several that take turns in the same file.
-    pub fn read_ahead(&self, off: u64, n: u64) {
+    pub fn read_ahead(&mut self, off: u64, n: u64) {
+        self.reads_ahead = true;
         if let Some(fd) = &self.fd
             && let Err(e) = sys::read_ahead(fd.raw(), off, n)
         {
@@ -254,8 +258,9 @@ impl ReadCacheDropper {
         }
         self.lo = Some(self.lo.map_or(off, |lo| lo.min(off)));
         self.hi = self.hi.max(off + n);
+        let gap = if self.reads_ahead { 0 } else { DROP_WINDOW };
         if self.span_end > self.span_start
-            && (off < self.span_start || off > self.span_end + DROP_WINDOW)
+            && (off < self.span_start || off > self.span_end + gap)
         {
             self.flush();
         }
@@ -497,7 +502,7 @@ mod tests {
         let f = write_test_file(&dir.path().join("1.dat"));
         sys::drop_pages(fd_of(&f).unwrap().raw(), 0, FILE_SIZE).unwrap();
         const N: u64 = 4 << 20;
-        let d = ReadCacheDropper::new(Some(&f), OP_EC_ENCODE, false);
+        let mut d = ReadCacheDropper::new(Some(&f), OP_EC_ENCODE, false);
         for off in [0, DROP_WINDOW] {
             d.read_ahead(off, N);
         }
@@ -516,6 +521,14 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             assert_eq!(resident_fraction(&f, off + N, off + 2 * N), 0.0);
+        }
+        // Only what has been read is dropped, not what lies between two of the streams.
+        for off in [0, DROP_WINDOW, N / 4, DROP_WINDOW + N / 4] {
+            d.done(off, N / 4);
+        }
+        assert_eq!(resident_fraction(&f, 0, N / 4), 0.0);
+        for off in [0, DROP_WINDOW] {
+            assert_eq!(resident_fraction(&f, off + N / 2, off + N), 1.0, "at {off}");
         }
         d.read_ahead(FILE_SIZE - 1, N); // the end of the file is within the range
     }
