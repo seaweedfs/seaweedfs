@@ -2,12 +2,14 @@ package weed_server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -219,12 +221,28 @@ func (fs *FilerServer) checkCopyDestination(ctx context.Context, dstPath util.Fu
 
 // commitCopiedEntry stores the copy under the destination's entry lock: as a
 // create, it lands before a rename or delete of a directory above, or after.
-// stored is false when it failed before CreateEntry; code is the status then.
+// stored is false when it failed before it could store the entry. The check of
+// the destination runs again if the filer that the copy was sent on to finds
+// another entry there. Each attempt starts from newEntry as it was copied.
 func (fs *FilerServer) commitCopiedEntry(ctx context.Context, newEntry, readDstEntry *filer.Entry, overwrite, dataOnly bool, preconditions copyRequestPreconditions, ttlSeconds int32) (code int, stored bool, err error) {
+	for range entryUpdateAttempts {
+		code, stored, err = fs.tryCommitCopiedEntry(ctx, newEntry.ShallowClone(), readDstEntry, overwrite, dataOnly, preconditions, ttlSeconds)
+		if !stored || !errors.Is(err, filer_pb.ErrPreconditionFailed) {
+			return code, stored, err
+		}
+	}
+	return http.StatusPreconditionFailed, false, err
+}
+
+func (fs *FilerServer) tryCommitCopiedEntry(ctx context.Context, newEntry, readDstEntry *filer.Entry, overwrite, dataOnly bool, preconditions copyRequestPreconditions, ttlSeconds int32) (code int, stored bool, err error) {
 	// The path is not resolved again: the lock covers the request's path, and
 	// the check refuses a destination that became a directory since.
-	unlock, _ := fs.lockEntryWrite("copy", newEntry.FullPath)
-	defer unlock()
+	unlock, _, err := fs.lockEntryWrite("copy", newEntry.FullPath)
+	if err != nil {
+		return http.StatusServiceUnavailable, false, err
+	}
+	unlockPath := sync.OnceFunc(unlock)
+	defer unlockPath()
 
 	// The destination may have changed while the chunks were copied.
 	dstEntry, code, err := fs.checkCopyDestination(ctx, newEntry.FullPath, overwrite, preconditions)
@@ -251,7 +269,10 @@ func (fs *FilerServer) commitCopiedEntry(ctx context.Context, newEntry, readDstE
 
 	// Pass o_excl = !overwrite so the default copy refuses to replace an
 	// existing destination, while overwrite=true updates the pre-created target.
-	if err = fs.filer.CreateEntry(ctx, newEntry, dstEntry, !overwrite, false, nil, false, fs.filer.MaxFilenameLength); err != nil {
+	if _, err = fs.createEntryOverLinkable(ctx, unlockPath, newEntry, dstEntry, !overwrite, false, fs.filer.MaxFilenameLength); err != nil {
+		if filer_pb.IsLockUnsettled(err) {
+			return http.StatusServiceUnavailable, true, err
+		}
 		return http.StatusInternalServerError, true, err
 	}
 	return 0, true, nil

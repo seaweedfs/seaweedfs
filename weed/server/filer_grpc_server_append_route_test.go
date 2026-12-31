@@ -307,7 +307,7 @@ func TestAppendToEntryFollowsOwnerThatMovedDuringLockWait(t *testing.T) {
 	require.NoError(t, storeB.InsertEntry(ctx, newFileEntry(string(p), 7)))
 	dir, name := p.DirAndName()
 
-	unlock, _ := c.fsA.lockEntryWrite("test", p)
+	unlock, _, _ := c.fsA.lockEntryWrite("test", p)
 	done := make(chan error, 1)
 	go func() {
 		_, err := c.fsA.AppendToEntry(ctx, &filer_pb.AppendToEntryRequest{Directory: dir, EntryName: name,
@@ -344,7 +344,7 @@ func TestAppendToEntryMovedDuringLockWaitChecksThisCopy(t *testing.T) {
 	require.NoError(t, storeB.InsertEntry(ctx, newFileEntry(string(p), 7)))
 	dir, name := p.DirAndName()
 
-	unlock, _ := c.fsA.lockEntryWrite("test", p)
+	unlock, _, _ := c.fsA.lockEntryWrite("test", p)
 	done := make(chan error, 1)
 	go func() {
 		_, err := c.fsA.AppendToEntry(ctx, &filer_pb.AppendToEntryRequest{Directory: dir, EntryName: name,
@@ -396,7 +396,7 @@ func TestAppendToEntryWaitsForTheOwnersUpdateOnASharedStore(t *testing.T) {
 			unlock := func() {}
 			if moved {
 				setRing(c.fsA, 0, []pb.ServerAddress{c.addrA})
-				unlock, _ = c.fsA.lockEntryWrite("test", p)
+				unlock, _, _ = c.fsA.lockEntryWrite("test", p)
 			}
 			go func() {
 				_, err := c.fsA.AppendToEntry(ctx, &filer_pb.AppendToEntryRequest{Directory: dir, EntryName: name,

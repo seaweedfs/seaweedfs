@@ -230,6 +230,7 @@ type FilerServer struct {
 	// the distributed lock for that key. Idle keys are evicted automatically, so
 	// the table stays bounded.
 	entryLockTable *util.LockTable[util.FullPath]
+	sentWrites     sentWrites
 
 	// linkLockTable serializes the writes that go through the names of one
 	// hard-linked file, by its link id. See lockLinkWrite.
