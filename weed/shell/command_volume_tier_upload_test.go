@@ -453,38 +453,48 @@ func TestTierUploadLetsEveryReplicaAcceptDeletes(t *testing.T) {
 
 // The upload puts the files of one replica in the place of those of the others.
 func TestTierUploadKeepsWhatOnlyOneReplicaHas(t *testing.T) {
+	const tiered, fullDisk, readOnly = "tiered", "on a full disk", "read-only"
 	for _, tc := range []struct {
-		name        string
-		first       []int // the index of the replica that is listed first
-		second      []int
-		firstTiered bool
-		keepLocal   bool
-		uploadsFrom int // -1 for an upload that is refused
+		name          string
+		first, second []int  // the indexes; a negative id is a delete
+		state         string // of the first replica if it is tiered, of the second otherwise
+		keepLocal     bool
+		uploadsFrom   int // -1 for an upload that is refused
 	}{
-		{"the same needles", []int{1, 2}, []int{2, 1}, false, false, 0},
-		{"the first lacks a needle", []int{1}, []int{1, 2}, false, false, -1},
-		{"the second lacks a needle", []int{1, 2}, []int{1}, false, false, -1},
-		{"the first missed a delete", []int{1, 2}, []int{1, 2, -2}, false, false, 1},
-		{"the first is tiered and lacks a needle", []int{1}, []int{1, 2}, true, false, -1},
-		{"each keeps its .dat", []int{1}, []int{1, 2}, false, true, 0},
+		{"the same needles", []int{1, 2}, []int{2, 1}, "", false, 0},
+		{"the first lacks a needle", []int{1}, []int{1, 2}, "", false, -1},
+		{"the second lacks a needle", []int{1, 2}, []int{1}, "", false, -1},
+		{"the first missed a delete", []int{1, 2}, []int{1, 2, -2}, "", false, 1},
+		{"each keeps its .dat", []int{1}, []int{1, 2}, "", true, 0},
+		{"nothing is left", []int{1, -1}, []int{1, -1}, "", false, 0},
+		{"the first is tiered", []int{1, 2}, []int{1, 2}, tiered, false, 0},
+		{"the first is tiered and lacks a needle", []int{1}, []int{1, 2}, tiered, false, -1},
+		{"the first is tiered and missed a delete", []int{1, 2}, []int{1, 2, -2}, tiered, false, -1},
+		{"they differ on a full disk", []int{1, 2}, []int{1}, fullDisk, false, -1},
+		{"they differ, and one is read-only", []int{1, 2}, []int{1}, readOnly, false, -1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			servers := []*tierUploadVolumeServer{{copies: 2}, {copies: 2}}
 			var nodes []*master_pb.DataNodeInfo
 			for _, server := range servers {
-				node := startConfigureReplicationTestVolumeServer(t, server, 7)
-				node.DiskInfos[""].VolumeInfos[0].ReplicaPlacement = 10
-				nodes = append(nodes, node)
+				nodes = append(nodes, startConfigureReplicationTestVolumeServer(t, server, 7))
 			}
 			if nodes[1].Id < nodes[0].Id {
 				slices.Reverse(servers)
 				slices.Reverse(nodes)
 			}
+			first, second := nodes[0].DiskInfos[""].VolumeInfos[0], nodes[1].DiskInfos[""].VolumeInfos[0]
+			first.ReplicaPlacement, second.ReplicaPlacement = 10, 10
 			servers[0].index, servers[1].index = tierUploadIndex(tc.first...), tierUploadIndex(tc.second...)
-			if tc.firstTiered {
+			switch tc.state {
+			case tiered:
 				servers[0].tiered = true
-				nodes[0].DiskInfos[""].VolumeInfos[0].RemoteStorageName = "s3.default"
-				nodes[0].DiskInfos[""].VolumeInfos[0].ReadOnly = true
+				first.RemoteStorageName, first.ReadOnly, first.ReadOnlyCanDelete = "s3.default", true, true
+			case fullDisk:
+				second.ReadOnly, second.ReadOnlyCanDelete = true, true
+			case readOnly:
+				servers[1].frozen, servers[1].savedReadOnly = true, true
+				second.ReadOnly = true
 			}
 			_, topology := configureReplicationTestEnv(nodes...)
 			master := &fsckIndexMaster{topology: topology}
@@ -500,14 +510,14 @@ func TestTierUploadKeepsWhatOnlyOneReplicaHas(t *testing.T) {
 				t.Errorf("the error does not tell what to do: %v", err)
 			}
 			for i, server := range servers {
-				if server.uploads > 0 != (i == tc.uploadsFrom) {
+				if uploads := i == tc.uploadsFrom && tc.state != tiered; server.uploads > 0 != uploads {
 					t.Errorf("replica %d: %d uploads, want them from replica %d", i, server.uploads, tc.uploadsFrom)
 				}
-				if replaced := server.replaced > 0; replaced != (tc.uploadsFrom >= 0 && i != tc.uploadsFrom && !tc.keepLocal) {
-					t.Errorf("replica %d: its files are replaced: %v", i, replaced)
+				if replaced := tc.uploadsFrom >= 0 && i != tc.uploadsFrom && !tc.keepLocal; server.replaced > 0 != replaced {
+					t.Errorf("replica %d: its files are replaced: %v, want %v", i, !replaced, replaced)
 				}
-				if server.frozen {
-					t.Errorf("replica %d refuses deletes afterwards", i)
+				if refused := tc.state == readOnly && i == 1; server.frozen != refused {
+					t.Errorf("replica %d refuses deletes afterwards: %v, and before: %v", i, server.frozen, refused)
 				}
 			}
 		})

@@ -3,6 +3,7 @@ package volume_replica
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"time"
@@ -265,6 +266,9 @@ func subtractNeedleIds(a, b []types.NeedleId) []types.NeedleId {
 	return out
 }
 
+// ErrNoLiveNeedle is for replicas that agree, but have no needle left.
+var ErrNoLiveNeedle = errors.New("no data-bearing replicas")
+
 func chooseSourceFromLiveNeedles(vid needle.VolumeId, views []replicaLiveIdx, prefer string, writer io.Writer) (wdclient.Location, error) {
 	if len(views) == 0 {
 		return wdclient.Location{}, fmt.Errorf("volume %d: no data-bearing replicas", vid)
@@ -281,7 +285,7 @@ func chooseSourceFromLiveNeedles(vid needle.VolumeId, views []replicaLiveIdx, pr
 	}
 
 	if len(reference) == 0 {
-		return wdclient.Location{}, fmt.Errorf("volume %d: no data-bearing replicas", vid)
+		return wdclient.Location{}, fmt.Errorf("volume %d: %w", vid, ErrNoLiveNeedle)
 	}
 
 	var source *replicaLiveIdx
