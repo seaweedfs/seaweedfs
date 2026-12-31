@@ -173,3 +173,19 @@ func TestIssuerConditionKeysAreNotThoseOfTheRequest(t *testing.T) {
 		assert.Equal(t, want, requestContext, issuer)
 	}
 }
+
+// A token of an issuer called aws does not get a role that trusts somebody else.
+func TestTrustPolicyIsNotMetByTheNameOfTheIssuer(t *testing.T) {
+	ctx := context.Background()
+	m := setupIntegratedIAMSystem(t)
+	const admin = "arn:aws:iam:::role/admin"
+	require.NoError(t, m.CreateRole(ctx, "", "app", &RoleDefinition{TrustPolicy: &policy.PolicyDocument{Version: "2012-10-17", Statement: []policy.Statement{
+		{Effect: "Allow", Principal: map[string]interface{}{"AWS": admin}, Action: []string{"sts:AssumeRole", "sts:AssumeRoleWithWebIdentity"}},
+		{Effect: "Allow", Principal: "*", Action: []string{"sts:AssumeRoleWithWebIdentity"}, Condition: map[string]map[string]interface{}{"ArnEquals": {"aws:PrincipalArn": admin}}},
+	}}}))
+	for _, issuer := range []string{"https://aws", "aws", "https://idp.example"} {
+		signed, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{"iss": issuer, "sub": "user", "PrincipalArn": admin}).SignedString([]byte("key"))
+		require.NoError(t, err)
+		assert.Error(t, m.ValidateTrustPolicyForWebIdentity(ctx, "arn:aws:iam:::role/app", signed, nil), issuer)
+	}
+}

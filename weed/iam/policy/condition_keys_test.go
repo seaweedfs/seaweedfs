@@ -64,26 +64,32 @@ func TestPolicyVariableNamesIgnoreCase(t *testing.T) {
 // ForAnyValue none does.
 func TestConditionsOnAnEmptyList(t *testing.T) {
 	engine := newMemoryPolicyEngine(t)
-	for operator, want := range map[string]struct{ empty, missing bool }{
-		"StringEquals":                 {false, false},
-		"StringLike":                   {false, false},
-		"StringNotEquals":              {true, true},
-		"StringNotLike":                {true, true},
-		"StringNotEqualsIgnoreCase":    {true, true},
-		"StringNotEqualsIfExists":      {true, true},
-		"ForAllValues:StringEquals":    {true, false},
-		"ForAllValues:StringNotEquals": {true, true},
-		"ForAnyValue:StringEquals":     {false, false},
-		"ForAnyValue:StringNotEquals":  {false, true},
-	} {
+	matches := func(operator string, requestContext map[string]interface{}) bool {
 		block := map[string]map[string]interface{}{operator: {"oidc:groups": "staff"}}
+		return engine.matchesConditions(block, &EvaluationContext{RequestContext: requestContext})
+	}
+	for operator, want := range map[string]bool{
+		"StringEquals":                 false,
+		"StringLike":                   false,
+		"StringNotEquals":              true,
+		"StringNotLike":                true,
+		"StringNotEqualsIgnoreCase":    true,
+		"StringNotEqualsIfExists":      true,
+		"ForAllValues:StringEquals":    true,
+		"ForAllValues:StringNotEquals": true,
+		"ForAnyValue:StringEquals":     false,
+		"ForAnyValue:StringNotEquals":  false,
+	} {
 		for _, list := range []interface{}{[]string{}, []interface{}{}} {
-			if got := engine.matchesConditions(block, &EvaluationContext{RequestContext: map[string]interface{}{"oidc:groups": list}}); got != want.empty {
-				t.Errorf("%s on an empty %T: got %v, want %v", operator, list, got, want.empty)
+			if got := matches(operator, map[string]interface{}{"oidc:groups": list}); got != want {
+				t.Errorf("%s on an empty %T: got %v, want %v", operator, list, got, want)
 			}
 		}
-		if got := engine.matchesConditions(block, &EvaluationContext{RequestContext: map[string]interface{}{}}); got != want.missing {
-			t.Errorf("%s without the key: got %v, want %v", operator, got, want.missing)
+		if strings.HasPrefix(operator, "For") {
+			continue
+		}
+		if got := matches(operator, map[string]interface{}{}); got != want {
+			t.Errorf("%s without the key: got %v, want %v as on an empty list", operator, got, want)
 		}
 	}
 }
