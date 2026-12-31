@@ -118,7 +118,7 @@ func TestPoliciesSeeGrantsHoweverWritten(t *testing.T) {
 			document := policy.PolicyDocument{Version: "2012-10-17", Statement: []policy.Statement{{Effect: "Deny", Action: []string{"s3:*"}, Resource: []string{"*"},
 				Condition: map[string]map[string]interface{}{operator: {"s3:x-amz-grant-read": value}}}}}
 			result, err := engine.EvaluatePolicyDocument(t.Context(), &policy.EvaluationContext{Principal: "alice", Action: "s3:PutObject", Resource: "arn:aws:s3:::bucket/key",
-				RequestContext: s3iam.extractRequestContext(r)}, "p", &document, policy.EffectAllow)
+				RequestContext: s3iam.extractRequestContext(r), OriginalGrants: policy_engine.OriginalGrantConditionsFromRequest(r)}, "p", &document, policy.EffectAllow)
 			require.NoError(t, err)
 
 			buckets := policy_engine.NewPolicyEngine()
@@ -147,6 +147,9 @@ func TestPoliciesSeeGrantsHoweverWritten(t *testing.T) {
 			}
 		}
 		check("StringLike", "*AllUsers*", "id=alice,uri="+everyone, true)
+		// A pattern that is no list of grantees holds for the header as it was sent.
+		check("StringLike", `URI = "http://acs.amazonaws.com/groups/*`, `URI = "`+everyone+`"`, true)
+		check("StringLikeIfExists", `*=http*AllUsers`, "uri="+everyone, true)
 		check("Null", "true", "uri="+everyone, false)
 		check("Null", "true", "", true)
 	}

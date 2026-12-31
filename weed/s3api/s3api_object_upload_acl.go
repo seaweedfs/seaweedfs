@@ -110,7 +110,7 @@ func putObjectACLPolicyRequest(r *http.Request, action Action, bucket, object st
 		return r, s3err.ErrNone
 	}
 	// Rechecks reuse the normalized internal request, preserving signed original values without false query conflicts.
-	if len(policy_engine.OriginalGrantConditionsFromRequest(r)) != 0 {
+	if policy_engine.HasOriginalGrantConditions(r) {
 		return r, s3err.ErrNone
 	}
 	policyRequest := r.Clone(r.Context())

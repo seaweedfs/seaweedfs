@@ -127,11 +127,29 @@ func WithOriginalGrantConditions(r *http.Request, values map[string][]string) *h
 	return r.WithContext(context.WithValue(r.Context(), originalGrantConditionsKey{}, cloneGrantConditions(values)))
 }
 
-// OriginalGrantConditionsFromRequest reads the internal snapshot; other operations have no such context.
+// HasOriginalGrantConditions reports whether r has the internal snapshot, and so its grants in canonical form.
+func HasOriginalGrantConditions(r *http.Request) bool {
+	values, _ := r.Context().Value(originalGrantConditionsKey{}).(map[string][]string)
+	return len(values) != 0
+}
+
+// OriginalGrantConditionsFromRequest reads the internal snapshot. An operation without one has the headers as they were sent.
 func OriginalGrantConditionsFromRequest(r *http.Request) map[string][]string {
 	if r == nil {
 		return nil
 	}
-	values, _ := r.Context().Value(originalGrantConditionsKey{}).(map[string][]string)
-	return cloneGrantConditions(values)
+	if HasOriginalGrantConditions(r) {
+		values, _ := r.Context().Value(originalGrantConditionsKey{}).(map[string][]string)
+		return cloneGrantConditions(values)
+	}
+	var values map[string][]string
+	for header, sent := range r.Header {
+		if key := "s3:" + strings.ToLower(header); IsGrantConditionKey(key) {
+			if values == nil {
+				values = make(map[string][]string)
+			}
+			values[key] = []string{strings.Join(sent, ",")}
+		}
+	}
+	return values
 }

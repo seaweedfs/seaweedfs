@@ -631,6 +631,9 @@ type ActionRequest struct {
 	// RequestContext contains additional request information
 	RequestContext map[string]interface{} `json:"requestContext,omitempty"`
 
+	// OriginalGrants has the x-amz-grant-* headers as the client wrote them
+	OriginalGrants map[string][]string `json:"originalGrants,omitempty"`
+
 	// PolicyNames to evaluate (overrides role-based policies if present)
 	PolicyNames []string `json:"policyNames,omitempty"`
 }
@@ -1713,6 +1716,7 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 		Action:         request.Action,
 		Resource:       request.Resource,
 		RequestContext: request.RequestContext,
+		OriginalGrants: request.OriginalGrants,
 	}
 	evalCtx.SessionOwners = m.sessionOwners(sessionInfo, request.Principal)
 

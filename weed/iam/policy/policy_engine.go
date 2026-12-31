@@ -227,6 +227,14 @@ type EvaluationContext struct {
 	// RequestContext contains additional request information
 	RequestContext map[string]interface{} `json:"requestContext,omitempty"`
 
+	// OriginalGrants has the x-amz-grant-* headers as the client wrote them, by
+	// condition key. RequestContext has them in canonical form, and a Deny holds
+	// for either.
+	OriginalGrants map[string][]string `json:"originalGrants,omitempty"`
+
+	// denies is set while the conditions of a Deny are checked.
+	denies bool
+
 	// SessionOwners are the ARNs of the role or the user whose session the
 	// principal is. A statement for one of them is for the session as well.
 	SessionOwners []string `json:"sessionOwners,omitempty"`
@@ -254,6 +262,17 @@ func (c *EvaluationContext) withoutObjectTags() *EvaluationContext {
 		return strings.HasPrefix(key, policy_engine.ExistingObjectTagPrefix) && key != policy_engine.ExistingObjectTagPrefix
 	})
 	return &untagged
+}
+
+// withOriginalGrants returns the context with the grants also as the client
+// wrote them.
+func (c *EvaluationContext) withOriginalGrants() *EvaluationContext {
+	both := *c
+	both.RequestContext = maps.Clone(c.RequestContext)
+	for key, values := range c.OriginalGrants {
+		both.RequestContext[key] = slices.Concat(conditionStrings(c.RequestContext[key]), values)
+	}
+	return &both
 }
 
 // EvaluationResult contains the result of policy evaluation
@@ -696,7 +715,15 @@ func (e *PolicyEngine) EvaluatePolicyDocument(ctx context.Context, evalCtx *Eval
 
 // statementMatches checks if a statement matches the evaluation context
 func (e *PolicyEngine) statementMatches(statement *Statement, evalCtx *EvaluationContext) bool {
-	if !e.statementApplies(statement, evalCtx) || !e.matchesConditions(statement.Condition, evalCtx) {
+	if !e.statementApplies(statement, evalCtx) {
+		return false
+	}
+	if statement.Effect == "Deny" && len(evalCtx.OriginalGrants) > 0 {
+		deny := *evalCtx
+		deny.denies = true
+		evalCtx = &deny
+	}
+	if !e.matchesConditions(statement.Condition, evalCtx) {
 		return false
 	}
 	// The tags of an object do not grant s3:PutObject and others that
@@ -1018,6 +1045,10 @@ func (e *PolicyEngine) evaluateConditionBlock(conditionType string, block map[st
 	}
 
 	switch conditionType {
+	case "StringEquals", "StringLike", "StringEqualsIgnoreCase", "StringLikeIgnoreCase", "ArnEquals", "ArnLike":
+		if evalCtx.denies && !forAllValues {
+			evalCtx = evalCtx.withOriginalGrants()
+		}
 	case "StringNotEquals", "StringNotLike", "StringNotEqualsIgnoreCase", "StringNotLikeIgnoreCase":
 		// To an operator without a set qualifier, a key with an empty list, such as
 		// that of the groups of a user who is in none, is like a missing one: any
