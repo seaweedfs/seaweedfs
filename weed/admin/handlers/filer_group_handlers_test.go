@@ -98,10 +98,13 @@ func TestFilerGroupPages(t *testing.T) {
 		t.Errorf("a group without a page: %d to %q", w.Code, w.Header().Get("Location"))
 	}
 	// No filer is in the default group.
-	for _, path := range []string{"/object-store/buckets", "/files"} {
+	for _, path := range []string{"/object-store/buckets", "/files", "/mq/topics"} {
 		if w := do(router, http.MethodGet, path, ""); w.Header().Get("Location") != "/cluster/filer-groups" {
 			t.Errorf("%s: %d to %q, want the list of filer groups", path, w.Code, w.Header().Get("Location"))
 		}
+	}
+	if w := do(router, http.MethodGet, "/mq/brokers", ""); w.Code != http.StatusOK {
+		t.Errorf("the brokers of all groups: %d to %q", w.Code, w.Header().Get("Location"))
 	}
 }
 

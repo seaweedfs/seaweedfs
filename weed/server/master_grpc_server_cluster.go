@@ -51,16 +51,8 @@ func limitTo(nodes []*cluster.ClusterNode, limit int32) (selected []*cluster.Clu
 	if limit <= 0 || len(nodes) < int(limit) {
 		return nodes
 	}
-	selectedSet := make(map[pb.ServerAddress]*cluster.ClusterNode)
-	for i := 0; i < int(limit)*3; i++ {
-		x := rand.IntN(len(nodes))
-		if _, found := selectedSet[nodes[x].Address]; found {
-			continue
-		}
-		selectedSet[nodes[x].Address] = nodes[x]
-	}
-	for _, node := range selectedSet {
-		selected = append(selected, node)
+	for _, x := range rand.Perm(len(nodes))[:limit] {
+		selected = append(selected, nodes[x])
 	}
 	return
 }

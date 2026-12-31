@@ -144,7 +144,7 @@ func (r *Plugin) runDetectionPerFilerGroup(
 				// It had less time than the first one, which had all there is.
 				next, interrupted = filerGroup, true
 			}
-			if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 				// The worker may still be busy with this group.
 				r.registry.DetectionTimedOut(report.WorkerID)
 				r.clearDetectorLease(jobType, report.WorkerID)

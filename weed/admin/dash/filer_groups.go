@@ -55,6 +55,7 @@ func (s *AdminServer) FilerGroup() string {
 
 // ForFilerGroup returns a view of another filer group: its files, buckets, users
 // and topics, with the volumes, workers and jobs of the whole cluster.
+// It has no s3PublicEndpoint: that one leads to the default group's gateways.
 func (s *AdminServer) ForFilerGroup(filerGroup string) *AdminServer {
 	view := &AdminServer{
 		clusterServer:                 s,

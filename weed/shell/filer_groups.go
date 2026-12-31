@@ -106,12 +106,29 @@ func (ce *CommandEnv) listClusterNodesOf(ctx context.Context, clientType string,
 	return
 }
 
+// noFilerGroup cannot be given as -filerGroup.
+const noFilerGroup = "\x00"
+
+// listAllFilers returns the filers of every filer group, or an error if it
+// cannot know them all: a master before all_filer_groups lists only the group it
+// is asked for, and does not tell.
+func (ce *CommandEnv) listAllFilers(ctx context.Context) ([]*master_pb.ListClusterNodesResponse_ClusterNode, error) {
+	nodes, err := ce.ForFilerGroup(noFilerGroup, "").listClusterNodesOf(ctx, cluster.FilerType, true)
+	if err != nil {
+		return nil, fmt.Errorf("list filers: %w", err)
+	}
+	if len(nodes) == 0 {
+		return nil, fmt.Errorf("the master lists no filers: either none is running, or the masters are of an older version that cannot list all filer groups")
+	}
+	return nodes, nil
+}
+
 // filerGroupEnvs returns one environment for each filer group that has a filer
 // running, in the order of their names.
 func (ce *CommandEnv) filerGroupEnvs(ctx context.Context) ([]*CommandEnv, error) {
-	nodes, err := ce.listClusterNodesOf(ctx, cluster.FilerType, true)
+	nodes, err := ce.listAllFilers(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("list filer groups: %w", err)
+		return nil, err
 	}
 	// The shell's own filer may be given by its address: it need not be registered,
 	// and it may be of another group than the shell was started with.
@@ -155,9 +172,9 @@ func (ce *CommandEnv) filerGroupEnvs(ctx context.Context) ([]*CommandEnv, error)
 // all entries from one another, except their own metadata logs. The collections
 // that the filers are set to keep those logs in are returned too.
 func (ce *CommandEnv) otherStoreEnvs(ctx context.Context, envs []*CommandEnv) (others []*CommandEnv, logCollections map[string]bool, err error) {
-	nodes, err := ce.listClusterNodesOf(ctx, cluster.FilerType, true)
+	nodes, err := ce.listAllFilers(ctx)
 	if err != nil {
-		return nil, nil, fmt.Errorf("list filers: %w", err)
+		return nil, nil, err
 	}
 	type store struct {
 		filerGroup string
@@ -173,8 +190,7 @@ func (ce *CommandEnv) otherStoreEnvs(ctx context.Context, envs []*CommandEnv) (o
 				return err
 			}
 			if resp.FilerGroup != env.FilerGroup() {
-				// A master before all_filer_groups lists one group, without its name.
-				return fmt.Errorf("it is of filer group %q; are the masters of an older version?", resp.FilerGroup)
+				return fmt.Errorf("it is of filer group %q", resp.FilerGroup)
 			}
 			if resp.MetaLogCollection != "" {
 				logCollections[resp.MetaLogCollection] = true

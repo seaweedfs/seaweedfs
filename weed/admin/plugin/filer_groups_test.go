@@ -142,6 +142,7 @@ func TestDetectionInterruptedInOneFilerGroup(t *testing.T) {
 		_, _ = p.RunDetectionWithReport(ctx, "s3_lifecycle", groups, 10)
 		close(gaveUp)
 		require.Equal(t, tc.next, p.filerGroupsInTurn("s3_lifecycle", groups)[0], "after an interrupted %s", tc.interrupted)
+		require.Empty(t, p.getDetectorLease("s3_lifecycle"), "the detector may still be busy with %s", tc.interrupted)
 	}
 }
 
