@@ -259,13 +259,6 @@ func objectEntrySize(entry *filer_pb.Entry) int64 {
 func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, versionId, versioningState string, condition *filer_pb.WriteCondition) (deleteMutationResult, s3err.ErrorCode) {
 	var result deleteMutationResult
 
-	// The key "dir/" is the filer directory itself, which a delete marker cannot stand
-	// in for without hiding the children underneath it. It is not a versioned object,
-	// so it is deleted the way an unversioned bucket deletes it.
-	if versionId == "" && strings.HasSuffix(object, "/") {
-		return result, s3a.deleteDirectoryMarker(r, bucket, object, nil)
-	}
-
 	switch {
 	case versionId != "":
 		versionEntry, versionLookupErr := s3a.getSpecificObjectVersion(bucket, object, versionId)
@@ -516,7 +509,10 @@ func (s3a *S3ApiServer) DeleteObjectHandler(w http.ResponseWriter, r *http.Reque
 			if gone {
 				return s3err.ErrNone
 			}
-			return s3a.deleteDirectoryMarker(r, bucket, object, nil)
+			return s3a.deleteDirectoryMarker(r, bucket, object, nil, func() (bool, s3err.ErrorCode) {
+				code := checkCondition()
+				return gone, code
+			})
 		}), true
 	}
 
@@ -834,13 +830,22 @@ func (s3a *S3ApiServer) DeleteMultipleObjectsHandler(w http.ResponseWriter, r *h
 			}
 			var condition *filer_pb.WriteCondition
 			var gone bool
-			outcome.code = s3a.withObjectWriteLock(bucket, key, func() (code s3err.ErrorCode) {
+			checkCondition := func() (code s3err.ErrorCode) {
 				condition, gone, code = s3a.checkDeleteCondition(bucket, key, object.VersionId, versioningState, want, s3err.ErrNoSuchKey)
 				return code
-			}, func() s3err.ErrorCode {
+			}
+			outcome.code = s3a.withObjectWriteLock(bucket, key, checkCondition, func() s3err.ErrorCode {
 				if gone {
 					outcome.result.versionId = object.VersionId
 					return s3err.ErrNone
+				}
+				// As in DeleteObject: a delete marker cannot stand in for the directory
+				// without hiding the children underneath it.
+				if (object.VersionId == "" || !versioningConfigured) && strings.HasSuffix(key, "/") {
+					return s3a.deleteDirectoryMarker(r, bucket, key, nil, func() (bool, s3err.ErrorCode) {
+						code := checkCondition()
+						return gone, code
+					})
 				}
 				if versioningConfigured {
 					result, errCode := s3a.deleteVersionedObject(r, bucket, key, object.VersionId, versioningState, condition)
@@ -855,10 +860,6 @@ func (s3a *S3ApiServer) DeleteMultipleObjectsHandler(w http.ResponseWriter, r *h
 				if err := s3a.enforceObjectLockProtections(r, bucket, key, "", governanceBypassAllowed); err != nil {
 					glog.V(2).Infof("DeleteMultipleObjectsHandler: object lock check failed for %s/%s: %v", bucket, key, err)
 					return s3err.ErrAccessDenied
-				}
-
-				if strings.HasSuffix(key, "/") {
-					return s3a.deleteDirectoryMarker(r, bucket, key, nil)
 				}
 
 				// The entry at the key's path may be the marker of "<key>/", which

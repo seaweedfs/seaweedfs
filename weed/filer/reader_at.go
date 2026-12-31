@@ -346,7 +346,8 @@ func (c *ChunkReadAt) doReadAt(ctx context.Context, p []byte, offset int64) (n i
 				} else {
 					glog.Errorf("fetching chunk %+v: %v", task.chunk, readErr)
 				}
-				return n + copied, ts, readErr
+				// n counts zeroed gaps after this chunk too
+				return int(task.bufferStart) + copied, ts, readErr
 			}
 			n += copied
 		}

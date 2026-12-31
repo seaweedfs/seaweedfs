@@ -74,6 +74,24 @@ pub fn ecx_needle_extent(
     Ok(extent)
 }
 
+/// Calls `each` for every needle that the `.ecx` at `ecx_path` indexes and that
+/// is not deleted, there or in `deleted`. Mirrors Go's WalkLiveNeedles.
+pub fn walk_live_needles(
+    ecx_path: &str,
+    deleted: &HashSet<NeedleId>,
+    mut each: impl FnMut(NeedleId, Offset, Size) -> io::Result<()>,
+) -> io::Result<()> {
+    let ecx_data = std::fs::read(ecx_path)?;
+    let (entries, _) = ecx_data.as_chunks::<NEEDLE_MAP_ENTRY_SIZE>();
+    for entry in entries {
+        let (key, offset, size) = idx_entry_from_bytes(entry);
+        if !size.is_deleted() && !deleted.contains(&key) {
+            each(key, offset, size)?;
+        }
+    }
+    Ok(())
+}
+
 /// Whether the `.ecx` in `ecx_dir` indexes a needle deleted neither there nor
 /// in `deleted`.
 pub fn has_live_needles(

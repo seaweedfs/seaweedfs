@@ -110,7 +110,7 @@ func (v *Volume) readNeedle(n *needle.Needle, readOption *ReadOption, onReadSize
 	readSize := nv.Size
 	if readSize.IsDeleted() {
 		if readOption != nil && readOption.ReadDeleted && readSize != TombstoneFileSize {
-			glog.V(3).Infof("reading deleted %s", n.String())
+			glog.V(3).Infof("reading deleted %s", n)
 			stats.VolumeServerHandlerCounter.WithLabelValues(stats.ReadDeletedNeedle).Inc()
 			readSize = -readSize
 		} else {
@@ -530,7 +530,7 @@ func (v *Volume) streamNeedleData(n *needle.Needle, readOption *ReadOption, writ
 	readSize := nv.Size
 	if readSize.IsDeleted() {
 		if readOption != nil && readOption.ReadDeleted && readSize != TombstoneFileSize {
-			glog.V(3).Infof("reading deleted %s", n.String())
+			glog.V(3).Infof("reading deleted %s", n)
 			readSize = -readSize
 		} else {
 			return ErrorDeleted

@@ -383,6 +383,10 @@ func (s *hardLinkFiler) StreamRenameEntry(r *filer_pb.StreamRenameEntryRequest, 
 		before()
 	}
 	moved := s.resolve(r.OldName)
+	if moved == nil {
+		s.mu.Unlock()
+		return fmt.Errorf("%s not found: %w", r.OldName, filer_pb.ErrNotFound)
+	}
 	moved.Name = r.NewName
 	moved = s.store(moved)
 	delete(s.records, r.OldName)
