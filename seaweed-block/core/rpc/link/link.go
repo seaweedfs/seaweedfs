@@ -13,6 +13,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/keepalive"
 )
 
 // Dial opens a lazy client connection to target with plaintext transport
@@ -61,9 +62,12 @@ type ServerConfig struct {
 }
 
 // NewServer builds a gRPC server whose calls pass through cfg's interceptors,
-// in order; opts follow.
+// in order; opts follow. It accepts the pings of MasterReconnect: by default
+// gRPC allows one in 5 min and closes the connection after a few more, with the
+// calls that are waiting on it.
 func NewServer(cfg ServerConfig, opts ...grpc.ServerOption) *grpc.Server {
-	all := make([]grpc.ServerOption, 0, len(opts)+2)
+	all := make([]grpc.ServerOption, 0, len(opts)+3)
+	all = append(all, grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 5 * time.Second}))
 	if len(cfg.Unary) > 0 {
 		all = append(all, grpc.ChainUnaryInterceptor(cfg.Unary...))
 	}
@@ -82,9 +86,20 @@ func NewServer(cfg ServerConfig, opts ...grpc.ServerOption) *grpc.Server {
 // by up to two minutes. Capped at 2 s, the lag stays about 2 s. The connect
 // timeout must be set: WithConnectParams otherwise makes it equal to the
 // back-off step (dialoptions.go:313-314), too short for a TLS handshake.
-func MasterReconnect() grpc.DialOption {
-	return grpc.WithConnectParams(grpc.ConnectParams{
-		Backoff:           backoff.Config{BaseDelay: time.Second, Multiplier: 1.6, Jitter: 0.2, MaxDelay: 2 * time.Second},
-		MinConnectTimeout: 5 * time.Second,
-	})
+//
+// It also gives up a connection on which blockmaster does not answer. Nothing
+// closes one when a network drops packets without a word, or when blockmaster
+// moved to another node behind its service address. TCP goes on with it for
+// about 15 min, sending again at pauses that double up to 2 min, while a new
+// connection would be answered at once. With the keepalive, Linux ends it once
+// what was sent has not been acknowledged for 5 s; when nothing was sent, a
+// ping goes out after 10 s of silence.
+func MasterReconnect() []grpc.DialOption {
+	return []grpc.DialOption{
+		grpc.WithConnectParams(grpc.ConnectParams{
+			Backoff:           backoff.Config{BaseDelay: time.Second, Multiplier: 1.6, Jitter: 0.2, MaxDelay: 2 * time.Second},
+			MinConnectTimeout: 5 * time.Second,
+		}),
+		grpc.WithKeepaliveParams(keepalive.ClientParameters{Time: 10 * time.Second, Timeout: 5 * time.Second}),
+	}
 }
