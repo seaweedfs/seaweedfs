@@ -1201,9 +1201,6 @@ func (s3a *S3ApiServer) PutBucketAclHandler(w http.ResponseWriter, r *http.Reque
 	if errCode == s3err.ErrNone {
 		errCode = rejectPublicGrants(bucketConfig, grants)
 	}
-	if errCode == s3err.ErrNone && bucketConfig.aclsDisabled() {
-		errCode = s3err.ErrAccessControlListNotSupported
-	}
 	if errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
@@ -1214,29 +1211,27 @@ func (s3a *S3ApiServer) PutBucketAclHandler(w http.ResponseWriter, r *http.Reque
 	glog.V(3).Infof("PutBucketAclHandler: bucket=%s, isPublicReadGrants=%v", bucket, isPublic)
 
 	// Store the bucket ACL in bucket metadata
-	errCode = s3a.updateBucketConfig(bucket, func(config *BucketConfig) error {
-		if len(grants) > 0 {
-			grantsBytes, err := json.Marshal(grants)
-			if err != nil {
-				glog.Errorf("PutBucketAclHandler: failed to marshal grants: %v", err)
-				return err
-			}
-			config.ACL = grantsBytes
-			// Cache the public-read status to avoid JSON parsing on every request
-			config.IsPublicRead = isPublicReadGrants(grants)
-			glog.V(4).Infof("PutBucketAclHandler: bucket=%s, setting IsPublicRead=%v", bucket, config.IsPublicRead)
-		} else {
-			config.ACL = nil
-			config.IsPublicRead = false
+	var grantsBytes []byte
+	if len(grants) > 0 {
+		var err error
+		if grantsBytes, err = json.Marshal(grants); err != nil {
+			glog.Errorf("PutBucketAclHandler: failed to marshal grants: %v", err)
+			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+			return
 		}
+	}
+	errCode = s3a.updateBucketACLSettings(r.Context(), bucket, func(config *BucketConfig) s3err.ErrorCode {
+		if config.aclsDisabled() {
+			return s3err.ErrAccessControlListNotSupported
+		}
+		config.ACL = grantsBytes
 		// An ACL update never takes over ownership: an ownerless bucket adopts
 		// the ACL's owner so the stored owner and full-control grantee agree.
 		if config.Owner == "" {
 			config.Owner = ownerId
 		}
-		return nil
+		return s3err.ErrNone
 	})
-
 	if errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
@@ -1580,23 +1575,13 @@ func (s3a *S3ApiServer) PutBucketOwnershipControls(w http.ResponseWriter, r *htt
 	case s3_constants.OwnershipBucketOwnerPreferred:
 	case s3_constants.OwnershipBucketOwnerEnforced:
 		printOwnership = false
-		// This disables ACLs. As in S3, that of the bucket must not give others access
-		// any more: the admin decides on that, not the change of this setting.
-		config, errCode := s3a.getBucketConfig(bucket)
-		if errCode == s3err.ErrNone && !config.aclsDisabled() && grantsOthers(parseAclGrants(config.ACL), config.aclOwner()) {
-			errCode = s3err.ErrInvalidBucketAclWithObjectOwnership
-		}
-		if errCode != s3err.ErrNone {
-			s3err.WriteErrorResponse(w, r, errCode)
-			return
-		}
 	default:
 		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
 		return
 	}
 
 	// Persist even when it matches the implicit default, so a later delete has something to remove.
-	if errCode := s3a.setBucketOwnership(bucket, ownership); errCode != s3err.ErrNone {
+	if errCode := s3a.setBucketOwnership(r.Context(), bucket, ownership); errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}

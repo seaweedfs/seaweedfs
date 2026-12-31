@@ -26,6 +26,7 @@ type fakeLookupFiler struct {
 	failErr   error
 	deleted   []string
 	updateErr error
+	updated   *filer_pb.Entry
 	txnResp   *filer_pb.ObjectTransactionResponse
 	txnErr    error
 	txnSeen   []*filer_pb.ObjectTransactionRequest
@@ -52,6 +53,7 @@ func (f *fakeLookupFiler) UpdateEntry(ctx context.Context, req *filer_pb.UpdateE
 	if f.updateErr != nil {
 		return nil, f.updateErr
 	}
+	f.updated = req.Entry
 	return &filer_pb.UpdateEntryResponse{}, nil
 }
 

@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 )
 
 const publicReadACL = `[{"Grantee":{"ID":"admin","Type":"CanonicalUser"},"Permission":"FULL_CONTROL"},{"Grantee":{"Type":"Group","URI":"http://acs.amazonaws.com/groups/global/AllUsers"},"Permission":"READ"}]`
@@ -110,6 +112,51 @@ func TestBucketOwnerEnforcedDisablesACLs(t *testing.T) {
 	require.Equal(t, http.StatusOK, code, answer)
 	assert.Equal(t, http.StatusOK, anonymous("b", "public"))
 	assert.Equal(t, http.StatusForbidden, anonymous("b", "private"))
+}
+
+// changingFiler lets another request change a bucket between the lookup and the write of
+// the one under test.
+type changingFiler struct {
+	*stampingFiler
+	change func()
+}
+
+func (f *changingFiler) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
+	if change := f.change; change != nil {
+		f.change = nil
+		change()
+	}
+	return f.stampingFiler.UpdateEntry(ctx, req)
+}
+
+// Of two requests at the same time, of which one gives everyone access through the ACL of
+// the bucket and the other one disables ACLs, the later one is refused.
+func TestBucketACLAndOwnershipDecideOnWhatIsStored(t *testing.T) {
+	for _, enforceLast := range []bool{true, false} {
+		filer := &changingFiler{stampingFiler: newStampingFiler(t)}
+		bucket := filer.entries["/buckets/b"]
+		bucket.Extended = map[string][]byte{s3_constants.ExtAmzOwnerKey: []byte("admin"), s3_constants.ExtOwnershipKey: []byte(s3_constants.OwnershipObjectWriter)}
+		s3a := newPutTestServer(t, startFakeFiler(t, filer))
+		s3a.iam = &IdentityAccessManagement{}
+		disable := func() s3err.ErrorCode {
+			return s3a.setBucketOwnership(t.Context(), "b", s3_constants.OwnershipBucketOwnerEnforced)
+		}
+		publish := func() s3err.ErrorCode {
+			return s3a.updateBucketACLSettings(t.Context(), "b", func(config *BucketConfig) s3err.ErrorCode {
+				if config.aclsDisabled() {
+					return s3err.ErrAccessControlListNotSupported
+				}
+				config.ACL = []byte(publicReadACL)
+				return s3err.ErrNone
+			})
+		}
+		first, last, want := disable, publish, s3err.ErrAccessControlListNotSupported
+		if enforceLast {
+			first, last, want = publish, disable, s3err.ErrInvalidBucketAclWithObjectOwnership
+		}
+		filer.change = func() { assert.Equal(t, s3err.ErrNone, first()) }
+		assert.Equal(t, want, last(), "BucketOwnerEnforced last: %t", enforceLast)
+	}
 }
 
 func TestGrantsOthers(t *testing.T) {

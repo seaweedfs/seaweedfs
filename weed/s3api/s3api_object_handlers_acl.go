@@ -306,6 +306,9 @@ func (s3a *S3ApiServer) PutObjectAclHandler(w http.ResponseWriter, r *http.Reque
 
 	bucketOwnership := bucketConfig.Ownership
 	bucketOwnerId := bucketConfig.Owner
+	if bucketConfig.aclsDisabled() {
+		objectOwner = bucketConfig.aclOwner() // whom GetObjectAcl reports
+	}
 
 	// Extract ACL from request (either canned ACL or XML body)
 	// This function also validates that the owner in the request matches the object owner

@@ -592,6 +592,51 @@ func (s3a *S3ApiServer) updateBucketEntry(ctx context.Context, bucket string, ch
 	}
 }
 
+// updateBucketACLSettings applies change to the ACL, the owner and the ownership
+// setting of a bucket. Whether one of them can be set depends on the others, so
+// change decides on the stored ones, and what it sets lands only over those.
+func (s3a *S3ApiServer) updateBucketACLSettings(ctx context.Context, bucket string, change func(config *BucketConfig) s3err.ErrorCode) s3err.ErrorCode {
+	err := s3a.updateBucketEntry(ctx, bucket, func(entry *filer_pb.Entry) error {
+		config := s3a.newBucketConfigFromEntry(bucket, entry)
+		if errCode := change(config); errCode != s3err.ErrNone {
+			return s3ErrorCode(errCode)
+		}
+		if entry.Extended == nil {
+			entry.Extended = make(map[string][]byte)
+		}
+		for key, value := range map[string][]byte{
+			s3_constants.ExtAmzAclKey:    config.ACL,
+			s3_constants.ExtAmzOwnerKey:  []byte(config.Owner),
+			s3_constants.ExtOwnershipKey: []byte(config.Ownership),
+		} {
+			if len(value) > 0 {
+				entry.Extended[key] = value
+			} else {
+				delete(entry.Extended, key)
+			}
+		}
+		if config.Ownership != "" {
+			delete(entry.Extended, s3_constants.ExtOwnershipDeletedKey)
+		}
+		return nil
+	})
+	if s3a.bucketConfigCache != nil {
+		s3a.bucketConfigCache.Remove(bucket)
+	}
+	var refused s3ErrorCode
+	switch {
+	case err == nil:
+		return s3err.ErrNone
+	case errors.As(err, &refused):
+		return s3err.ErrorCode(refused)
+	case errors.Is(err, ErrBucketNotFound):
+		return s3err.ErrNoSuchBucket
+	default:
+		glog.Errorf("update the ACL settings of bucket %s: %v", bucket, err)
+		return s3err.ErrInternalError
+	}
+}
+
 // isVersioningEnabled checks if versioning is enabled for a bucket (with caching)
 func (s3a *S3ApiServer) isVersioningEnabled(bucket string) (bool, error) {
 	config, errCode := s3a.getBucketConfig(bucket)
@@ -709,11 +754,16 @@ func (s3a *S3ApiServer) getBucketOwnership(bucket string) (string, s3err.ErrorCo
 	return s3_constants.EffectiveOwnership(config.Ownership), s3err.ErrNone
 }
 
-// setBucketOwnership sets the ownership setting for a bucket
-func (s3a *S3ApiServer) setBucketOwnership(bucket, ownership string) s3err.ErrorCode {
-	return s3a.updateBucketConfig(bucket, func(config *BucketConfig) error {
+// setBucketOwnership sets the ownership setting for a bucket. BucketOwnerEnforced
+// disables ACLs. As in S3, that of the bucket must not give others access any
+// more then: this is not the way to take it from them.
+func (s3a *S3ApiServer) setBucketOwnership(ctx context.Context, bucket, ownership string) s3err.ErrorCode {
+	return s3a.updateBucketACLSettings(ctx, bucket, func(config *BucketConfig) s3err.ErrorCode {
+		if ownership == s3_constants.OwnershipBucketOwnerEnforced && !config.aclsDisabled() && grantsOthers(parseAclGrants(config.ACL), config.aclOwner()) {
+			return s3err.ErrInvalidBucketAclWithObjectOwnership
+		}
 		config.Ownership = ownership
-		return nil
+		return s3err.ErrNone
 	})
 }
 

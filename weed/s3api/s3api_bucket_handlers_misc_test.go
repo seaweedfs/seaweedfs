@@ -797,13 +797,13 @@ func TestPutBucketAclWithoutAuth(t *testing.T) {
 	s3a.iam.Auth(s3a.PutBucketAclHandler, s3_constants.ACTION_WRITE_ACP)(rr, req)
 	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
 
-	require.Len(t, filer.txnSeen, 1)
+	require.NotNil(t, filer.updated)
 	var grants []*s3.Grant
-	require.NoError(t, json.Unmarshal(filer.txnSeen[0].Mutations[0].SetExtended[s3_constants.ExtAmzAclKey], &grants))
+	require.NoError(t, json.Unmarshal(filer.updated.Extended[s3_constants.ExtAmzAclKey], &grants))
 	require.Len(t, grants, 2)
 	require.Equal(t, s3_constants.AccountAdminId, aws.StringValue(grants[0].Grantee.ID))
 	require.Equal(t, s3_constants.GranteeGroupAllUsers, aws.StringValue(grants[1].Grantee.URI))
-	require.Equal(t, s3_constants.AccountAdminId, string(filer.txnSeen[0].Mutations[0].SetExtended[s3_constants.ExtAmzOwnerKey]))
+	require.Equal(t, s3_constants.AccountAdminId, string(filer.updated.Extended[s3_constants.ExtAmzOwnerKey]))
 }
 
 // GetBucketAcl reports the admin account for an ownerless bucket without
@@ -895,10 +895,10 @@ func TestPutBucketAclKeepsOwner(t *testing.T) {
 		require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
 		s3a.iam.Shutdown()
 
-		require.Len(t, filer.txnSeen, 1)
-		require.NotContains(t, filer.txnSeen[0].Mutations[0].DeleteExtended, s3_constants.ExtAmzOwnerKey)
+		require.NotNil(t, filer.updated)
+		require.Equal(t, "team-a", string(filer.updated.Extended[s3_constants.ExtAmzOwnerKey]))
 		var grants []*s3.Grant
-		require.NoError(t, json.Unmarshal(filer.txnSeen[0].Mutations[0].SetExtended[s3_constants.ExtAmzAclKey], &grants))
+		require.NoError(t, json.Unmarshal(filer.updated.Extended[s3_constants.ExtAmzAclKey], &grants))
 		require.Equal(t, "team-a", aws.StringValue(grants[0].Grantee.ID))
 	}
 }
