@@ -340,7 +340,6 @@ func TestVolumeScrubRepair(t *testing.T) {
 		"Repaired 3 of 8 damaged needles",
 		"has another version of it, of size",
 		"the other record may be another version of it",
-		"A vacuum drops the needles that are still damaged.",
 	} {
 		if !strings.Contains(output, want) {
 			t.Errorf("-repair did not print %q:\n%s", want, output)

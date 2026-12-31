@@ -51,7 +51,7 @@ func (c *commandVolumeScrub) Help() string {
 	With -repair, a needle that is damaged on one server is written there again from
 	another replica of the volume, if that has it intact. The volume has to be writable.
 	The old record stays in the volume, and a scrub reports it, until the volume is
-	vacuumed. Repair a volume before that: a vacuum drops the needles that are damaged.
+	vacuumed.
 
 `
 }
@@ -254,9 +254,6 @@ func (c *commandVolumeScrub) repairNeedles(writer io.Writer, maxParallelization 
 	}
 	if repaired != 0 {
 		fmt.Fprintf(writer, "The old records of these are reported until their volumes are vacuumed.\n")
-	}
-	if repaired != total {
-		fmt.Fprintf(writer, "A vacuum drops the needles that are still damaged.\n")
 	}
 	return nil
 }
