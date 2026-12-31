@@ -32,6 +32,15 @@ import (
 type gatedStore struct {
 	*racingStore
 	gate atomic.Pointer[pausePoint]
+	read atomic.Pointer[pausePoint] // holds a read of its key that has its answer
+}
+
+func (s *gatedStore) KvGet(ctx context.Context, key []byte) ([]byte, error) {
+	value, err := s.racingStore.KvGet(ctx, key)
+	if read := s.read.Load(); read != nil && bytes.Equal(read.key, key) {
+		read.hold()
+	}
+	return value, err
 }
 
 func (s *gatedStore) KvPut(ctx context.Context, key []byte, value []byte) error {
@@ -706,6 +715,9 @@ func TestConditionalWriteWaitsForAWriteOfALinkedName(t *testing.T) {
 				err     error
 			}
 			written := make(chan answer, 1)
+			read := newPausePoint("", r.linkId)
+			close(read.resume)
+			h.storeA.read.Store(read)
 			go func() {
 				var got answer
 				got.err = r.call(h.addrA, func(ctx context.Context, client filer_pb.SeaweedFilerClient) (err error) {
@@ -714,7 +726,11 @@ func TestConditionalWriteWaitsForAWriteOfALinkedName(t *testing.T) {
 				})
 				written <- got
 			}()
-			time.Sleep(200 * time.Millisecond) // it waits for the other filer
+			select {
+			case <-read.reached:
+			case got := <-written:
+				t.Fatalf("ended without a lookup of %s: %v", x, got.err)
+			}
 			close(pause.resume)
 			if err := <-updated; err != nil {
 				t.Error(err)
