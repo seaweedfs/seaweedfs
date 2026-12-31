@@ -483,15 +483,20 @@ func (iama *IamApiServer) DeleteGroupPolicy(s3cfg *iam_pb.S3ApiConfiguration, va
 	if pErr := iama.s3ApiConfig.GetPolicies(&policies); pErr != nil && !errors.Is(pErr, filer_pb.ErrNotFound) {
 		return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: pErr}
 	}
-	if groupPolicies := policies.GroupInlinePolicies[groupName]; groupPolicies != nil {
-		delete(groupPolicies, policyName)
-		if pErr := iama.s3ApiConfig.PutPolicies(&policies); pErr != nil {
-			return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: pErr}
-		}
+	if _, found := policies.GroupInlinePolicies[groupName][policyName]; !found {
+		return resp, &IamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf("policy %s not found on group %s", policyName, groupName)}
 	}
+	delete(policies.GroupInlinePolicies[groupName], policyName)
 
-	// Recompute actions for all group members
+	// Recompute actions for all group members, and write them before the policy is
+	// deleted, as DeleteUserPolicy does.
 	recomputeActionsForGroupMembers(iama, s3cfg, targetGroup, &policies)
+	if err := iama.s3ApiConfig.PutS3ApiConfiguration(s3cfg); err != nil {
+		return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: err}
+	}
+	if pErr := iama.s3ApiConfig.PutPolicies(&policies); pErr != nil {
+		return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: pErr}
+	}
 
 	return resp, nil
 }
