@@ -252,6 +252,15 @@ func (e *BlockExecutor) ResumeLive(replicaID string, lineage RecoveryLineage, en
 	return nil
 }
 
+// SendLiveDebt sends replicaID what its live lane has not sent up to lsn: a
+// write that was dispatched to no peer, during a membership change. The caller
+// is about to ask for a barrier at lsn, whose answer says what has arrived.
+//
+// Called by: a healthy peer's one worker, right before the barrier.
+func (e *BlockExecutor) SendLiveDebt(replicaID string, lsn uint64) {
+	e.walShipperEntryFor(replicaID).shipper.sendDebtBelow(lsn)
+}
+
 // LiveLaneOn reports whether the live lane to replicaID writes to the connection
 // of lineage's session: only then has the replica got there what the lane sent.
 func (e *BlockExecutor) LiveLaneOn(replicaID string, lineage RecoveryLineage) bool {

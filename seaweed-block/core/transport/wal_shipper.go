@@ -708,6 +708,17 @@ func (s *WalShipper) tick() {
 	_ = s.driveLocked(driveInput{has: false})
 }
 
+// sendDebtBelow sends, from the log, what the steady lane has not sent up to
+// lsn. A recovery session sends its own.
+func (s *WalShipper) sendDebtBelow(lsn uint64) {
+	s.shipMu.Lock()
+	defer s.shipMu.Unlock()
+	if s.sessionActive || s.cursor >= lsn {
+		return
+	}
+	_ = s.driveLocked(driveInput{has: false})
+}
+
 // errStopScan is the sentinel returned from ScanLBAs callbacks to
 // stop iteration cleanly (mode changed mid-scan).
 var errStopScan = errors.New("walshipper: stop scan")
@@ -929,7 +940,9 @@ func (s *WalShipper) endSessionWithHandoff(handoff func()) {
 //
 // Behavior contract (§6.3):
 //
-//   - cursor < head (debt): drive runs CASE A first — substrate
+//   - lsn == cursor+1 in Realtime: the input is sent, whatever the
+//     substrate holds above it. lsn <= cursor: skipped.
+//   - cursor < head (debt) otherwise: drive runs CASE A first — substrate
 //     canonical, scan-and-emit until caught up. The input bytes
 //     are NOT used to fill any LSN gap (§6.9 NEGATIVE-EQUITY ban).
 //     If, after CASE A, input.lsn <= new cursor → idempotent skip
