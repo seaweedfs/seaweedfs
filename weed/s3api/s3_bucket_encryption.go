@@ -266,10 +266,14 @@ func (s3a *S3ApiServer) removeEncryptionConfiguration(bucket string) s3err.Error
 
 	if metadata.Encryption == nil {
 		// A bucket's declared encryption is fixed when the bucket is created.
-		if declared, _ := s3a.declaredEncryption(bucket); declared != nil {
+		switch _, errCode := s3a.declaredEncryption(bucket); errCode {
+		case s3err.ErrNone:
 			return s3err.ErrMethodNotAllowed
+		case s3err.ErrNoSuchBucketEncryptionConfiguration:
+			return s3err.ErrNone
+		default:
+			return errCode
 		}
-		return s3err.ErrNone
 	}
 
 	// Update using structured API

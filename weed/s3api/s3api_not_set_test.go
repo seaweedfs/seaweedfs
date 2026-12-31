@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -8,9 +9,12 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 )
 
 // A delete of a policy or an encryption that a bucket does not have is no error in S3, and
@@ -56,4 +60,26 @@ func TestAnswersForWhatIsNotSet(t *testing.T) {
 		require.Equal(t, tc.status, w.Code, "%s of %s: %s", tc.name, tc.bucket, w.Body.String())
 		assert.Contains(t, w.Body.String(), tc.code, "%s of %s", tc.name, tc.bucket)
 	}
+}
+
+// failingLookupFiler answers a number of lookups and then no more.
+type failingLookupFiler struct {
+	*stampingFiler
+	lookups int
+}
+
+func (f *failingLookupFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	if f.lookups--; f.lookups < 0 {
+		return nil, status.Error(codes.PermissionDenied, "no more lookups")
+	}
+	return f.stampingFiler.LookupDirectoryEntry(ctx, req)
+}
+
+// Whether a bucket has an encryption that cannot be deleted takes a second lookup. If that
+// fails, there may be one.
+func TestDeleteBucketEncryptionReportsFailedLookup(t *testing.T) {
+	filer := newStampingFiler(t)
+	filer.entries["/buckets/uncached"] = filer.entries["/buckets/b"]
+	s3a := newPutTestServer(t, startFakeFiler(t, &failingLookupFiler{stampingFiler: filer, lookups: 1}))
+	assert.Equal(t, s3err.ErrInternalError, s3a.removeEncryptionConfiguration("uncached"))
 }
