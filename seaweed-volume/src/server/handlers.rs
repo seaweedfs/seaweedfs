@@ -16127,7 +16127,7 @@ pub(crate) mod tests {
         use crate::storage::volume::VolumeSpec;
         use tower::ServiceExt;
         let tmp = tempfile::TempDir::new().unwrap();
-        let state = volume_test_state(&tmp);
+        let mut state = volume_test_state(&tmp);
         let spec = VolumeSpec {
             version: VERSION_1,
             ..Default::default()
@@ -16140,6 +16140,10 @@ pub(crate) mod tests {
             .unwrap();
         let payload = "compressible version 1 text ".repeat(64).into_bytes();
         let gzipped = try_gzip_data(&payload).unwrap();
+        let oversized = try_gzip_data(&[&payload[..], b"!"].concat()).unwrap();
+        let mut damaged = gzipped.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        Arc::get_mut(&mut state).unwrap().file_size_limit_bytes = payload.len() as i64;
         let send = |request: Request<Body>| {
             super::super::volume_server::build_admin_router(state.clone()).oneshot(request)
         };
@@ -16158,6 +16162,20 @@ pub(crate) mod tests {
                 "",
                 Some("gzip"),
                 &payload,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                0x6e7a_0c14,
+                "",
+                Some("gzip"),
+                &oversized,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                0x6e7a_0c15,
+                "",
+                Some("gzip"),
+                &damaged,
                 StatusCode::BAD_REQUEST,
             ),
         ] {
