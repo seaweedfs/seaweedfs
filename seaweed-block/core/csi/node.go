@@ -1235,7 +1235,11 @@ func (s *NodeServer) NodeUnpublishVolume(ctx context.Context, req *csipb.NodeUnp
 			return nil, status.Errorf(codes.Internal, "unmount: %v", err)
 		}
 	}
-	_ = os.RemoveAll(req.GetTargetPath())
+	// Not RemoveAll: files under a target with no mount are on the node's disk
+	// and in no volume.
+	if err := os.Remove(req.GetTargetPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, status.Errorf(codes.Internal, "remove target path, whose files, if any, are not in volume %s: %v", req.GetVolumeId(), err)
+	}
 	return &csipb.NodeUnpublishVolumeResponse{}, nil
 }
 
