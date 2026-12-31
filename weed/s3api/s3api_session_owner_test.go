@@ -143,7 +143,7 @@ func TestSessionOwnersAreNotTakenFromTheToken(t *testing.T) {
 		sts.NewSTSSessionClaims("owners", config.Issuer, time.Now().Add(time.Hour)).
 			WithSessionName("alice").
 			WithRoleInfo("arn:aws:iam::role/testRole", session, session).
-			WithRequestContext(map[string]interface{}{sessionOwnersClaim: []string{"arn:aws:iam:::role/admin"}}))
+			WithRequestContext(map[string]interface{}{s3_constants.SessionOwnersClaim: []string{"arn:aws:iam:::role/admin"}}))
 	require.NoError(t, err)
 	sessionInfo, err := stsService.ValidateSessionToken(context.Background(), token)
 	require.NoError(t, err)
@@ -151,6 +151,6 @@ func TestSessionOwnersAreNotTakenFromTheToken(t *testing.T) {
 	require.NoError(t, err)
 	identity, _, errCode := iam.validateSTSSessionToken(req, token, sessionInfo.Credentials.AccessKeyId)
 	require.Equal(t, s3err.ErrNone, errCode)
-	assert.Contains(t, identity.Claims[sessionOwnersClaim], "arn:aws:iam:::role/testRole")
-	assert.NotContains(t, identity.Claims[sessionOwnersClaim], "arn:aws:iam:::role/admin")
+	assert.Contains(t, identity.Claims[s3_constants.SessionOwnersClaim], "arn:aws:iam:::role/testRole")
+	assert.NotContains(t, identity.Claims[s3_constants.SessionOwnersClaim], "arn:aws:iam:::role/admin")
 }

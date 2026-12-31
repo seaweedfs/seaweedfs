@@ -590,7 +590,7 @@ func (h *S3TablesHandler) getTable(w http.ResponseWriter, r *http.Request, filer
 		bucketMetadata.OwnerAccountID, bucketPolicy, bucketARN, &PolicyContext{
 			TrustedIssuers:   h.trustedIssuers(r),
 			Subject:          callerSubject(r),
-			PrincipalArn:     callerPrincipalArn(r),
+			CallerArns:       callerArns(r),
 			IsLocalAccountID: h.localAccountIDs,
 			TableBucketName:  bucketName,
 			Namespace:        namespace,
@@ -737,7 +737,7 @@ func (h *S3TablesHandler) handleListTables(w http.ResponseWriter, r *http.Reques
 				bucketMeta.OwnerAccountID, bucketPolicy, bucketARN, &PolicyContext{
 					TrustedIssuers:   h.trustedIssuers(r),
 					Subject:          callerSubject(r),
-					PrincipalArn:     callerPrincipalArn(r),
+					CallerArns:       callerArns(r),
 					IsLocalAccountID: h.localAccountIDs,
 					TableBucketName:  bucketName,
 					Namespace:        namespaceName,
@@ -794,7 +794,7 @@ func (h *S3TablesHandler) handleListTables(w http.ResponseWriter, r *http.Reques
 			if !CheckPermissionWithContext("ListTables", accountID, bucketMeta.OwnerAccountID, bucketPolicy, bucketARN, &PolicyContext{
 				TrustedIssuers:   h.trustedIssuers(r),
 				Subject:          callerSubject(r),
-				PrincipalArn:     callerPrincipalArn(r),
+				CallerArns:       callerArns(r),
 				IsLocalAccountID: h.localAccountIDs,
 				TableBucketName:  bucketName,
 				TableBucketTags:  bucketTags,
@@ -1142,7 +1142,7 @@ func (h *S3TablesHandler) deleteTable(w http.ResponseWriter, r *http.Request, fi
 		bucketMetadata.OwnerAccountID, bucketPolicy, bucketARN, &PolicyContext{
 			TrustedIssuers:   h.trustedIssuers(r),
 			Subject:          callerSubject(r),
-			PrincipalArn:     callerPrincipalArn(r),
+			CallerArns:       callerArns(r),
 			IsLocalAccountID: h.localAccountIDs,
 			TableBucketName:  bucketName,
 			Namespace:        namespaceName,
@@ -1571,7 +1571,7 @@ func (h *S3TablesHandler) canReadEntry(readOp, principal, tableOwner, bucketOwne
 	ctx := &PolicyContext{
 		TrustedIssuers:   h.trustedIssuers(r),
 		Subject:          callerSubject(r),
-		PrincipalArn:     callerPrincipalArn(r),
+		CallerArns:       callerArns(r),
 		IsLocalAccountID: h.localAccountIDs,
 		TableBucketName:  bucketName,
 		Namespace:        namespace,
@@ -1776,7 +1776,7 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 		bucketMetadata.OwnerAccountID, bucketPolicy, bucketARN, &PolicyContext{
 			TrustedIssuers:   h.trustedIssuers(r),
 			Subject:          callerSubject(r),
-			PrincipalArn:     callerPrincipalArn(r),
+			CallerArns:       callerArns(r),
 			IsLocalAccountID: h.localAccountIDs,
 			TableBucketName:  bucketName,
 			Namespace:        srcNamespace,
@@ -1848,7 +1848,7 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 		bucketMetadata.OwnerAccountID, bucketPolicy, bucketARN, &PolicyContext{
 			TrustedIssuers:   h.trustedIssuers(r),
 			Subject:          callerSubject(r),
-			PrincipalArn:     callerPrincipalArn(r),
+			CallerArns:       callerArns(r),
 			IsLocalAccountID: h.localAccountIDs,
 			TableBucketName:  bucketName,
 			Namespace:        destNamespace,
@@ -2272,7 +2272,7 @@ func (h *S3TablesHandler) authorizeUpdateTable(w http.ResponseWriter, r *http.Re
 		bucketMetadata.OwnerAccountID, bucketPolicy, bucketARN, &PolicyContext{
 			TrustedIssuers:   h.trustedIssuers(r),
 			Subject:          callerSubject(r),
-			PrincipalArn:     callerPrincipalArn(r),
+			CallerArns:       callerArns(r),
 			IsLocalAccountID: h.localAccountIDs,
 			TableBucketName:  bucketName,
 			Namespace:        namespaceName,
@@ -2649,7 +2649,7 @@ func (h *S3TablesHandler) authorizeCreateTable(w http.ResponseWriter, r *http.Re
 	policyContext := &PolicyContext{
 		TrustedIssuers:   h.trustedIssuers(r),
 		Subject:          callerSubject(r),
-		PrincipalArn:     callerPrincipalArn(r),
+		CallerArns:       callerArns(r),
 		IsLocalAccountID: h.localAccountIDs,
 		TableBucketName:  bucketName,
 		Namespace:        namespaceName,
