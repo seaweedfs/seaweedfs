@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -79,9 +81,9 @@ func RequireCapacitySource(vid needle.VolumeId, loc wdclient.Location, capacityL
 // mismatch or a read error aborts. One replica skips the comparison. On match,
 // the source is prefer when eligible, else the first eligible replica.
 //
-// The other replicas are deleted once the source was used, so its data is read as
-// well: see intactSource.
-func SelectSourceIfIndexesMatch(ctx context.Context, grpcDialOption grpc.DialOption, vid needle.VolumeId, collection string, locations []wdclient.Location, prefer string, writer io.Writer) (wdclient.Location, error) {
+// The caller gives up the data of the other replicas for that of the source. So with
+// readData the data is read as well: see intactSource.
+func SelectSourceIfIndexesMatch(ctx context.Context, grpcDialOption grpc.DialOption, vid needle.VolumeId, collection string, locations []wdclient.Location, prefer string, readData bool, writer io.Writer) (wdclient.Location, error) {
 	if len(locations) == 0 {
 		return wdclient.Location{}, fmt.Errorf("no replicas available for volume %d", vid)
 	}
@@ -97,8 +99,8 @@ func SelectSourceIfIndexesMatch(ctx context.Context, grpcDialOption grpc.DialOpt
 		return wdclient.Location{}, err
 	}
 	source, err := chooseSourceFromLiveNeedles(vid, views, prefer, writer)
-	if err != nil {
-		return wdclient.Location{}, err
+	if err != nil || !readData {
+		return source, err
 	}
 	return intactSource(vid, source, views, func(loc wdclient.Location) (map[types.NeedleId]bool, error) {
 		return damagedNeedles(ctx, grpcDialOption, vid, loc)
@@ -220,6 +222,9 @@ func damagedNeedles(ctx context.Context, grpcDialOption grpc.DialOption, vid nee
 			Mode:      volume_server_pb.VolumeScrubMode_FULL,
 			VolumeIds: []uint32{uint32(vid)},
 		})
+		if status.Code(err) == codes.Unimplemented {
+			err = nil
+		}
 		damaged = make(map[types.NeedleId]bool)
 		for _, n := range res.GetBrokenNeedles() {
 			damaged[types.NeedleId(n.NeedleId)] = true

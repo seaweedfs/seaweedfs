@@ -491,7 +491,7 @@ func (t *ErasureCodingTask) syncAndSelectSourceReplica(ctx context.Context) erro
 	}
 	prefer := lateBindSourceToWorkerHost(t.server, workerAddr, locs)
 	var buf bytes.Buffer
-	best, err := volume_replica.SelectSourceIfIndexesMatch(ctx, t.grpcDialOption, needle.VolumeId(t.volumeID), t.collection, locs, prefer, &buf)
+	best, err := volume_replica.SelectSourceIfIndexesMatch(ctx, t.grpcDialOption, needle.VolumeId(t.volumeID), t.collection, locs, prefer, true, &buf)
 	if out := strings.TrimSpace(buf.String()); out != "" {
 		glog.Infof("EC encode replica idx compare for volume %d:\n%s", t.volumeID, out)
 	}

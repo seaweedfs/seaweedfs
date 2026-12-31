@@ -472,7 +472,7 @@ func doEcEncode(env *Env, writer io.Writer, volumeIdToCollection map[needle.Volu
 				}
 			}
 			var output bytes.Buffer
-			bestLoc, err := volume_replica.SelectSourceIfIndexesMatch(context.Background(), env.GrpcDialOption, vid, collection, compared, prefer, &output)
+			bestLoc, err := volume_replica.SelectSourceIfIndexesMatch(context.Background(), env.GrpcDialOption, vid, collection, compared, prefer, true, &output)
 			bestReplicasLock.Lock()
 			defer bestReplicasLock.Unlock()
 			output.WriteTo(writer)

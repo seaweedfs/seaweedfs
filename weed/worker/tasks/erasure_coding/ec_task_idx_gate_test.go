@@ -139,7 +139,7 @@ func TestSelectSourceIfIndexesMatchDamagedNeedle(t *testing.T) {
 		require.NoError(t, err)
 	}
 	selectSource := func() (string, error) {
-		got, err := volume_replica.SelectSourceIfIndexesMatch(t.Context(), dialOption, needle.VolumeId(volumeID), collection, locs, locs[0].Url, &bytes.Buffer{})
+		got, err := volume_replica.SelectSourceIfIndexesMatch(t.Context(), dialOption, needle.VolumeId(volumeID), collection, locs, locs[0].Url, true, &bytes.Buffer{})
 		return got.Url, err
 	}
 
@@ -179,7 +179,7 @@ func TestSelectSourceIfIndexesMatchMissedDelete(t *testing.T) {
 	urls := []string{cluster.VolumeAdminURL(0), cluster.VolumeAdminURL(1)}
 	replicateNeedles(t, httpClient, urls, 9615, []uint64{1, 2, 3})
 	deleteNeedles(t, httpClient, urls[1], 9615, []uint64{2})
-	got, err := volume_replica.SelectSourceIfIndexesMatch(t.Context(), dialOption, 9615, "ec-idx-order", locs, locs[0].Url, &bytes.Buffer{})
+	got, err := volume_replica.SelectSourceIfIndexesMatch(t.Context(), dialOption, 9615, "ec-idx-order", locs, locs[0].Url, true, &bytes.Buffer{})
 	require.NoError(t, err)
 	require.Equal(t, locs[1].Url, got.Url, "the replica that missed the delete must not be the source")
 
@@ -188,7 +188,7 @@ func TestSelectSourceIfIndexesMatchMissedDelete(t *testing.T) {
 	resp := framework.UploadBytes(t, httpClient, urls[0], framework.NewFileID(9616, 2, cookieFor(2)), []byte("rewritten-2"))
 	_ = framework.ReadAllAndClose(t, resp)
 	require.Equal(t, http.StatusCreated, resp.StatusCode)
-	_, err = volume_replica.SelectSourceIfIndexesMatch(t.Context(), dialOption, 9616, "ec-idx-order", locs, "", &bytes.Buffer{})
+	_, err = volume_replica.SelectSourceIfIndexesMatch(t.Context(), dialOption, 9616, "ec-idx-order", locs, "", true, &bytes.Buffer{})
 	require.Error(t, err, "a write other than the one the replica deleted is a missed write, not a missed delete")
 	require.Contains(t, err.Error(), "no union")
 
@@ -196,7 +196,7 @@ func TestSelectSourceIfIndexesMatchMissedDelete(t *testing.T) {
 	deleteNeedles(t, httpClient, urls[0], 9617, []uint64{2})
 	deleteNeedles(t, httpClient, urls[1], 9617, []uint64{2})
 	replicateNeedles(t, httpClient, urls[:1], 9617, []uint64{2})
-	_, err = volume_replica.SelectSourceIfIndexesMatch(t.Context(), dialOption, 9617, "ec-idx-order", locs, "", &bytes.Buffer{})
+	_, err = volume_replica.SelectSourceIfIndexesMatch(t.Context(), dialOption, 9617, "ec-idx-order", locs, "", true, &bytes.Buffer{})
 	require.Error(t, err, "an identical upload after both replicas deleted the needle is a missed write")
 	require.Contains(t, err.Error(), "no union")
 }
@@ -218,7 +218,7 @@ func TestEcEncodeAbortsWhenIdxRpcFails(t *testing.T) {
 		{Url: serverAddress(cluster, 0)},
 		{Url: "127.0.0.1:1"},
 	}
-	_, err := volume_replica.SelectSourceIfIndexesMatch(ctx, task.grpcDialOption, needle.VolumeId(volumeID), "ec-idx-rpc", locs, "", &bytes.Buffer{})
+	_, err := volume_replica.SelectSourceIfIndexesMatch(ctx, task.grpcDialOption, needle.VolumeId(volumeID), "ec-idx-rpc", locs, "", true, &bytes.Buffer{})
 	require.Error(t, err)
 }
 

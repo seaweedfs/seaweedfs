@@ -98,6 +98,11 @@ func (c *commandVolumeTierUpload) Help() string {
 	uploaded if one replica lacks files that another one has: volume.check.disk -slow
 	shows them. To repair that, it needs -apply and the options it names.
 
+	The data of a volume with several replicas is read first, as only one of them is
+	uploaded. If a needle is damaged on it, another replica is uploaded that has all
+	needles intact. If there is none, but each needle is intact on some replica, the
+	upload fails: run volume.scrub -repair before it.
+
 	-maxParallelization uploads that many volumes at a time in batch mode, at most
 	one per source server; -concurrency sets the multipart parts of each upload.
 
@@ -436,10 +441,11 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 	}
 
 	// The remote copy and the .idx of the source replace the files of the other
-	// replicas, so a needle that only they have would be lost, and a delete that only
-	// they have undone.
+	// replicas, so a needle that only they have, or have intact, would be lost, and a
+	// delete that only they have undone. The data of a source that is uploaded already
+	// was read before that.
 	if !keepLocalDatFile {
-		best, selectErr := volume_replica.SelectSourceIfIndexesMatch(commandEnv.option.GrpcDialOption, vid, collection, existingLocations, existingLocations[0].Url, writer)
+		best, selectErr := volume_replica.SelectSourceIfIndexesMatch(context.Background(), commandEnv.option.GrpcDialOption, vid, collection, existingLocations, existingLocations[0].Url, !attached, writer)
 		if errors.Is(selectErr, volume_replica.ErrNoLiveNeedle) {
 			selectErr = nil
 		}

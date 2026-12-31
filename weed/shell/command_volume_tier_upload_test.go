@@ -277,6 +277,8 @@ type tierUploadVolumeServer struct {
 	markDuringUpload               bool
 	tiered                         bool
 	index                          []byte
+	damaged                        []uint64
+	reads                          int // of all of the data
 	uploads, replaced              int // the volume was uploaded, and copied from another replica
 	// what the master lists until the next heartbeat
 	listedWritable, listedFrozen bool
@@ -354,6 +356,17 @@ func (s *tierUploadVolumeServer) CopyFile(req *volume_server_pb.CopyFileRequest,
 		return fmt.Errorf("unexpected copy of the %s", req.Ext)
 	}
 	return stream.Send(&volume_server_pb.CopyFileResponse{FileContent: s.index})
+}
+
+func (s *tierUploadVolumeServer) ScrubVolume(_ context.Context, req *volume_server_pb.ScrubVolumeRequest) (*volume_server_pb.ScrubVolumeResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reads++
+	resp := &volume_server_pb.ScrubVolumeResponse{}
+	for _, id := range s.damaged {
+		resp.BrokenNeedles = append(resp.BrokenNeedles, &volume_server_pb.BrokenNeedle{VolumeId: req.VolumeIds[0], NeedleId: id})
+	}
+	return resp, nil
 }
 
 // ReadNeedleMeta answers as if each record was appended as many ns after the epoch as
@@ -523,6 +536,72 @@ func TestTierUploadKeepsWhatOnlyOneReplicaHas(t *testing.T) {
 				}
 				if refused := tc.state == readOnly && i == 1; server.frozen != refused {
 					t.Errorf("replica %d refuses deletes afterwards: %v, and before: %v", i, server.frozen, refused)
+				}
+			}
+		})
+	}
+}
+
+// The upload gives up the data of the other replicas. A needle that is damaged on the one
+// that is uploaded must not be intact on another one.
+func TestTierUploadTakesTheIntactReplica(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		first, second []uint64 // the needles that are damaged
+		tiered        bool     // the first replica is, by an earlier upload
+		keepLocal     bool
+		uploadsFrom   int // -1 for an upload that is refused
+		reads         int
+	}{
+		{"both are intact", nil, nil, false, false, 0, 1},
+		{"the first is damaged", []uint64{1, 2}, nil, false, false, 1, 2},
+		{"the second is damaged", nil, []uint64{1}, false, false, 0, 1},
+		{"the same needle is damaged on both", []uint64{1}, []uint64{1}, false, false, 0, 2},
+		{"each has one that is intact on the other", []uint64{1}, []uint64{2}, false, false, -1, 2},
+		{"the first is tiered", []uint64{1}, nil, true, false, 0, 0},
+		{"each keeps its .dat", []uint64{1}, nil, false, true, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			servers := []*tierUploadVolumeServer{{copies: 2}, {copies: 2}}
+			var nodes []*master_pb.DataNodeInfo
+			for _, server := range servers {
+				server.index = tierUploadIndex(1, 2, 3)
+				node := startConfigureReplicationTestVolumeServer(t, server, 7)
+				node.DiskInfos[""].VolumeInfos[0].ReplicaPlacement = 10
+				nodes = append(nodes, node)
+			}
+			if nodes[1].Id < nodes[0].Id {
+				slices.Reverse(servers)
+				slices.Reverse(nodes)
+			}
+			servers[0].damaged, servers[1].damaged = tc.first, tc.second
+			if tc.tiered {
+				servers[0].tiered = true
+				first := nodes[0].DiskInfos[""].VolumeInfos[0]
+				first.RemoteStorageName, first.ReadOnly, first.ReadOnlyCanDelete = "s3.default", true, true
+			}
+			_, topology := configureReplicationTestEnv(nodes...)
+			master := &fsckIndexMaster{topology: topology}
+			master.leader = startFakeDiscoveryMaster(t, master)
+			env, cancel := discoveryEnv(master.leader, 3*time.Second)
+			defer cancel()
+
+			err := doVolumeTierUpload(env, io.Discard, "", 7, "", "s3.default", tc.keepLocal, 0)
+			if (err == nil) != (tc.uploadsFrom >= 0) {
+				t.Errorf("error %v, want one: %v", err, tc.uploadsFrom < 0)
+			}
+			if err != nil && !strings.Contains(err.Error(), "volume.scrub -volumeId 7 -repair") {
+				t.Errorf("the error does not tell what to do: %v", err)
+			}
+			if reads := servers[0].reads + servers[1].reads; reads != tc.reads {
+				t.Errorf("the data was read %d times, want %d", reads, tc.reads)
+			}
+			for i, server := range servers {
+				if uploads := i == tc.uploadsFrom && !tc.tiered; server.uploads > 0 != uploads {
+					t.Errorf("replica %d: %d uploads, want them from replica %d", i, server.uploads, tc.uploadsFrom)
+				}
+				if server.frozen {
+					t.Errorf("replica %d refuses deletes afterwards", i)
 				}
 			}
 		})

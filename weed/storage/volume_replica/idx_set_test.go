@@ -108,7 +108,7 @@ func TestLiveNeedlesFromIndex_SkipsDeleted(t *testing.T) {
 
 func TestSelectSourceIfIndexesMatch_SingleReplica(t *testing.T) {
 	loc := wdclient.Location{Url: "127.0.0.1:8080"}
-	got, err := SelectSourceIfIndexesMatch(t.Context(), nil, needle.VolumeId(7), "", []wdclient.Location{loc}, "other", io.Discard)
+	got, err := SelectSourceIfIndexesMatch(t.Context(), nil, needle.VolumeId(7), "", []wdclient.Location{loc}, "other", true, io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +118,7 @@ func TestSelectSourceIfIndexesMatch_SingleReplica(t *testing.T) {
 }
 
 func TestSelectSourceIfIndexesMatch_NoReplicas(t *testing.T) {
-	_, err := SelectSourceIfIndexesMatch(t.Context(), nil, needle.VolumeId(7), "", nil, "", io.Discard)
+	_, err := SelectSourceIfIndexesMatch(t.Context(), nil, needle.VolumeId(7), "", nil, "", true, io.Discard)
 	if err == nil {
 		t.Fatal("expected error for empty replica list")
 	}
