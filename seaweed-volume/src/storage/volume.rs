@@ -15680,6 +15680,43 @@ mod tests {
         assert_eq!(read(5).unwrap(), status_test_needle(5).data);
     }
 
+    /// The checksum does not cover the flags. Without the one for its name, a needle is
+    /// written shorter than it was: the index has to point to it, and to all after it.
+    /// Mirrors Go's TestCompactNeedleWithDamagedFlags.
+    #[test]
+    fn test_compact_needle_with_damaged_flags() {
+        let tmp = TempDir::new().unwrap();
+        let v = make_test_volume(tmp.path().to_str().unwrap());
+        for id in 1..=4 {
+            let mut n = status_test_needle(id);
+            n.name = b"a name that takes more than the padding".to_vec();
+            n.set_has_name();
+            v.write_needle(&mut n, true, false).unwrap();
+        }
+        let nv = {
+            let io = v.io.read().unwrap();
+            io.nm.as_ref().unwrap().get(NeedleId(2)).unwrap().unwrap()
+        };
+        let flags_at = nv.offset.to_actual_offset() as u64 + NEEDLE_HEADER_SIZE as u64 + 4 + 1024;
+        let mut dat = OpenOptions::new()
+            .write(true)
+            .open(v.file_name(".dat"))
+            .unwrap();
+        dat.seek(SeekFrom::Start(flags_at)).unwrap();
+        dat.write_all(&[0]).unwrap();
+        v.sync_to_disk().unwrap();
+
+        vacuum(&v);
+        for id in 1..=4 {
+            let mut n = Needle {
+                id: NeedleId(id),
+                ..Needle::default()
+            };
+            v.read_needle(&mut n).unwrap();
+            assert_eq!(n.data, status_test_needle(id).data, "{id}");
+        }
+    }
+
     /// The needle map's max_needle_end accumulator must let volume.load
     /// detect an .idx whose entries point past the end of the .dat — the
     /// deeper-than-tail corruption shape that the existing

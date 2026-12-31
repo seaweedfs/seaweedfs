@@ -972,6 +972,53 @@ type needleInfo struct {
 	crc  needle.CRC
 }
 
+// The checksum does not cover the flags. Without the one for its name, a needle is
+// written shorter than it was: the index has to point to it, and to all after it.
+func TestCompactNeedleWithDamagedFlags(t *testing.T) {
+	for name, compact := range map[string]func(v *Volume) error{
+		"by index": func(v *Volume) error { return v.CompactByIndex(nil) },
+		"by data":  func(v *Volume) error { return v.CompactByVolumeData(nil) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+			if err != nil {
+				t.Fatalf("volume creation: %v", err)
+			}
+			defer func() { v.Close() }()
+			needles := map[uint64]*needle.Needle{}
+			for id := uint64(1); id <= 4; id++ {
+				n := newRandomNeedle(id)
+				n.Name = []byte("a name that takes more than the padding")
+				n.SetHasName()
+				needles[id] = n
+				if _, _, _, err := v.writeNeedle2(n, true, false, false); err != nil {
+					t.Fatalf("write needle %d: %v", id, err)
+				}
+			}
+			nv, _ := v.nm.Get(2)
+			flagsAt := nv.Offset.ToActualOffset() + types.NeedleHeaderSize + 4 + int64(len(needles[2].Data))
+			if _, err := v.DataBackend.WriteAt([]byte{0}, flagsAt); err != nil {
+				t.Fatalf("damage the flags: %v", err)
+			}
+			syncVolumeFiles(t, v)
+
+			if err := compact(v); err != nil {
+				t.Fatalf("compact: %v", err)
+			}
+			if err := v.CommitCompact(); err != nil {
+				t.Fatalf("commit: %v", err)
+			}
+			for id := uint64(1); id <= 4; id++ {
+				n := &needle.Needle{Id: types.NeedleId(id)}
+				if _, err := v.readNeedle(n, nil, nil); err != nil || !bytes.Equal(n.Data, needles[id].Data) {
+					t.Errorf("read needle %d: %d bytes, %v", id, len(n.Data), err)
+				}
+			}
+		})
+	}
+}
+
 func newRandomNeedle(id uint64) *needle.Needle {
 	n := new(needle.Needle)
 	// never zero bytes: an empty needle writes a size-0 .dat record, indistinguishable from a delete marker

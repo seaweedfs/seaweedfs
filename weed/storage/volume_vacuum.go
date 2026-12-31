@@ -955,11 +955,12 @@ func (scanner *VolumeFileScanner4Vacuum) VisitNeedle(n *needle.Needle, offset in
 		return nil
 	}
 	if isLiveIndexEntry(nv.Offset, nv.Size) {
-		if err := scanner.nm.Set(n.Id, ToOffset(scanner.newOffset), n.Size); err != nil {
-			return fmt.Errorf("cannot put needle: %s", err)
-		}
 		if _, _, _, err := n.Append(scanner.dstBackend, scanner.v.Version()); err != nil {
 			return fmt.Errorf("cannot append needle: %s", err)
+		}
+		// Append may have changed n.Size.
+		if err := scanner.nm.Set(n.Id, ToOffset(scanner.newOffset), n.Size); err != nil {
+			return fmt.Errorf("cannot put needle: %s", err)
 		}
 		delta := n.DiskSize(scanner.version)
 		scanner.newOffset += delta
@@ -1113,14 +1114,11 @@ func (v *Volume) copyDataBasedOnIndexFile(opts *CompactOptions) (err error) {
 	dstCacheDropper = backend.NewWriteCacheDropper(backend.OsFile(dstDatBackend), backend.BackgroundOpVacuum, newOffset)
 
 	writeThrottler := util.NewWriteThrottler(opts.MaxBytesPerSecond)
-	keep := func(key NeedleId, size Size, write func() error) error {
+	// kept indexes a record of delta bytes that was written at newOffset.
+	kept := func(key NeedleId, size Size, delta int64) error {
 		if err := newNm.Set(key, ToOffset(newOffset), size); err != nil {
 			return fmt.Errorf("cannot put needle: %s", err)
 		}
-		if err := write(); err != nil {
-			return fmt.Errorf("cannot append needle: %s", err)
-		}
-		delta := needle.GetActualSize(size, opts.version)
 		newOffset += delta
 		dstCacheDropper.Wrote(delta)
 		writeThrottler.MaybeSlowdown(delta)
@@ -1162,10 +1160,10 @@ func (v *Volume) copyDataBasedOnIndexFile(opts *CompactOptions) (err error) {
 				glog.Errorf("vacuum volume %d: keeping damaged needle key=%d offset=%d size=%d as it is: %v",
 					v.Id, value.Key, offset.ToActualOffset(), size, err)
 				copied.add(size)
-				return keep(value.Key, size, func() (err error) {
-					_, err = dstDatBackend.WriteAt(record, newOffset)
-					return err
-				})
+				if _, err := dstDatBackend.WriteAt(record, newOffset); err != nil {
+					return fmt.Errorf("cannot append needle: %s", err)
+				}
+				return kept(value.Key, size, int64(len(record)))
 			}
 			unreadable.add(size)
 			glog.Errorf("vacuum volume %d: dropping unreadable needle key=%d offset=%d size=%d: %v",
@@ -1187,10 +1185,13 @@ func (v *Volume) copyDataBasedOnIndexFile(opts *CompactOptions) (err error) {
 				v.Id, value.Key, offset.ToActualOffset(), size, n.Id)
 			n.Id = value.Key
 		}
-		return keep(value.Key, n.Size, func() (err error) {
-			_, _, _, err = n.Append(dstDatBackend, opts.superBlock.Version)
-			return err
-		})
+		_, _, actualSize, err := n.Append(dstDatBackend, opts.superBlock.Version)
+		if err != nil {
+			return fmt.Errorf("cannot append needle: %s", err)
+		}
+		// Append sets n.Size again: damaged flags, which the checksum does not
+		// cover, can make the record shorter than it was.
+		return kept(value.Key, n.Size, actualSize)
 	})
 	if err != nil {
 		return err
