@@ -276,6 +276,17 @@ func (r *Plugin) wakeScheduler() {
 	r.wakeAllLanes()
 }
 
+// cancelOnStandby ends a run once another admin server may schedule: it starts no
+// more jobs, and those it started finish.
+func (r *Plugin) cancelOnStandby(ctx context.Context, cancel context.CancelFunc) {
+	for waitForShutdownOrTimerWithContext(r.shutdownCh, ctx, standbyPollInterval) {
+		if active, _ := r.Scheduling(); !active {
+			cancel()
+			return
+		}
+	}
+}
+
 func (r *Plugin) runJobTypeIteration(jobType string, policy schedulerPolicy) bool {
 	r.recordSchedulerRunStart(jobType)
 	r.clearWaitingJobQueue(jobType)
@@ -311,6 +322,7 @@ func (r *Plugin) runJobTypeIteration(jobType string, policy schedulerPolicy) boo
 	}
 	jobCtx, cancel := context.WithTimeout(context.Background(), maxRuntime)
 	defer cancel()
+	go r.cancelOnStandby(jobCtx, cancel)
 
 	clusterContext, err := r.loadSchedulerClusterContext(jobCtx)
 	if err != nil {
