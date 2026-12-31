@@ -547,6 +547,47 @@ func TestFilerListFunc_PointerToAnotherKeyComparesTheIds(t *testing.T) {
 	}
 }
 
+// A null delete marker next to the null object is one the object's write replaced, so a GET
+// returns the object when the marker is newer than the versions.
+func TestFilerListFunc_NullObjectOutranksANullMarkerWithoutAPointer(t *testing.T) {
+	at := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		null, marker time.Duration
+		want         string
+	}{
+		{time.Minute, time.Hour, "object"},
+		{-time.Minute, time.Hour, "object"},
+		{time.Minute, -time.Hour, "object"},
+		{-time.Minute, -time.Hour, "v1"},
+	} {
+		client := &fakeFiler{tree: map[string][]*filer_pb.Entry{
+			"/buckets/bkt": {
+				fileWithExt("k", at.Add(tc.null), 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null")}),
+				versionsDir("k"+s3_constants.VersionsFolder, "foo"),
+			},
+			"/buckets/bkt/k" + s3_constants.VersionsFolder: {
+				fileWithExt("v_null", at.Add(tc.marker), 0, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null"), s3_constants.ExtDeleteMarkerKey: []byte("true")}),
+				fileWithExt("v_v1", at, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("v1")}),
+			},
+		}}
+		var latest []string
+		require.NoError(t, FilerListFunc(client, "/buckets", nil)(context.Background(), "bkt", "", func(e *bootstrap.Entry) error {
+			if e.IsLatest {
+				switch {
+				case e.IsDeleteMarker:
+					latest = append(latest, "marker")
+				case e.VersionID == "null":
+					latest = append(latest, "object")
+				default:
+					latest = append(latest, e.VersionID)
+				}
+			}
+			return nil
+		}))
+		assert.Equal(t, []string{tc.want}, latest, "%+v", tc)
+	}
+}
+
 // Only a folder with the versions of a key has version files, not a bucket with such a name.
 func TestFilerListFunc_BucketNamedLikeAVersionsFolder(t *testing.T) {
 	name := "v_0123456789abcdef"
