@@ -226,6 +226,11 @@ type EvaluationContext struct {
 
 	// RequestContext contains additional request information
 	RequestContext map[string]interface{} `json:"requestContext,omitempty"`
+
+	// FederatedProviders are other names of the identity provider that
+	// aws:FederatedProvider holds one name of, such as its ARN. A Federated
+	// principal can be any of them.
+	FederatedProviders []string `json:"federatedProviders,omitempty"`
 }
 
 // contextValue returns the value of a condition key, read only under the
@@ -860,74 +865,36 @@ func (e *PolicyEngine) matchesPrincipal(principal interface{}, evalCtx *Evaluati
 }
 
 // evaluatePrincipalValue evaluates a principal value against the evaluation context
-// This handles wildcards, arrays, and context matching
+// This handles wildcards, which need no principal in the context, and arrays
 func (e *PolicyEngine) evaluatePrincipalValue(principalValue interface{}, evalCtx *EvaluationContext, contextKey string) bool {
-	// Handle single string value
-	if principalStr, ok := principalValue.(string); ok {
-		// Check wildcard FIRST before context validation
-		// This allows {"Federated": "*"} to work without requiring context
-		if principalStr == "*" {
-			return true
-		}
-
-		// Then check against context
-		contextValue, exists := evalCtx.RequestContext[contextKey]
-		if !exists {
-			return false
-		}
-		contextStr, ok := contextValue.(string)
-		if !ok {
-			return false
-		}
-		return principalStr == contextStr
+	var names []string
+	if name, ok := evalCtx.RequestContext[contextKey].(string); ok {
+		names = append(names, name)
+	}
+	if contextKey == federatedProviderKey {
+		names = append(names, evalCtx.FederatedProviders...)
+	}
+	matches := func(principal string) bool {
+		return principal == "*" || slices.Contains(names, principal)
 	}
 
-	// Handle array of strings - convert to []interface{} for unified handling
-	var principalArray []interface{}
-	switch arr := principalValue.(type) {
-	case []interface{}:
-		principalArray = arr
+	switch principals := principalValue.(type) {
+	case string:
+		return matches(principals)
 	case []string:
-		principalArray = make([]interface{}, len(arr))
-		for i, v := range arr {
-			principalArray[i] = v
-		}
-	default:
-		return false
+		return slices.ContainsFunc(principals, matches)
+	case []interface{}:
+		return slices.ContainsFunc(principals, func(principal interface{}) bool {
+			name, ok := principal.(string)
+			return ok && matches(name)
+		})
 	}
-
-	if len(principalArray) > 0 {
-		for _, item := range principalArray {
-			if itemStr, ok := item.(string); ok {
-				// Wildcard in array allows any value
-				if itemStr == "*" {
-					return true
-				}
-			}
-		}
-
-		// If no wildcard found, check against context
-		contextValue, exists := evalCtx.RequestContext[contextKey]
-		if !exists {
-			return false
-		}
-		contextStr, ok := contextValue.(string)
-		if !ok {
-			return false
-		}
-
-		// Check if any array item matches the context
-		for _, item := range principalArray {
-			if itemStr, ok := item.(string); ok {
-				if itemStr == contextStr {
-					return true
-				}
-			}
-		}
-	}
-
 	return false
 }
+
+// federatedProviderKey is the condition key with the identity provider of a
+// federated principal.
+const federatedProviderKey = "aws:FederatedProvider"
 
 // getPrincipalContextKey returns the context key for a given principal type
 // Uses AWS-compatible context keys for maximum compatibility
@@ -936,7 +903,7 @@ func getPrincipalContextKey(principalType string) string {
 	case "Federated":
 		// For federated identity (OIDC/SAML), use the standard AWS context key
 		// This is typically populated with the identity provider ARN or URL
-		return "aws:FederatedProvider"
+		return federatedProviderKey
 	case "AWS":
 		// For AWS principals (IAM users/roles), use the principal ARN
 		return "aws:PrincipalArn"
@@ -962,6 +929,16 @@ func (e *PolicyEngine) matchesConditions(conditions map[string]map[string]interf
 	}
 
 	return true
+}
+
+func isEmptyList(value interface{}) bool {
+	switch list := value.(type) {
+	case []string:
+		return len(list) == 0
+	case []interface{}:
+		return len(list) == 0
+	}
+	return false
 }
 
 // evaluateConditionBlock evaluates a single condition block
@@ -993,6 +970,22 @@ func (e *PolicyEngine) evaluateConditionBlock(conditionType string, block map[st
 			}
 		}
 		conditionType, block = base, present
+	}
+
+	switch conditionType {
+	case "StringNotEquals", "StringNotLike", "StringNotEqualsIgnoreCase", "StringNotLikeIgnoreCase":
+		// To an operator without a set qualifier, a key with an empty list, such as
+		// that of the groups of a user who is in none, is like a missing one: any
+		// value is another one.
+		if !forAnyValue && !forAllValues {
+			present := make(map[string]interface{}, len(block))
+			for key, value := range block {
+				if contextValue, _ := evalCtx.contextValue(key); !isEmptyList(contextValue) {
+					present[key] = value
+				}
+			}
+			block = present
+		}
 	}
 
 	switch conditionType {

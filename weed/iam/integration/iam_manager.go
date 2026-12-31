@@ -1449,7 +1449,7 @@ func (m *IAMManager) AssumeRoleWithWebIdentity(ctx context.Context, request *sts
 
 	// Validate trust policy before allowing STS to assume the role
 	ctx = sts.WithRequestedSession(ctx, request.RoleSessionName, request.DurationSeconds)
-	if err := m.validateTrustPolicyForWebIdentity(ctx, roleDef, request.WebIdentityToken, request.DurationSeconds); err != nil {
+	if err := m.validateTrustPolicyForWebIdentity(ctx, roleDef, request.RoleArn, request.WebIdentityToken, request.DurationSeconds); err != nil {
 		return nil, fmt.Errorf("trust policy validation failed: %w", err)
 	}
 
@@ -1963,14 +1963,16 @@ func (m *IAMManager) ValidateTrustPolicy(ctx context.Context, roleArn, provider,
 	return false
 }
 
-// validateTrustPolicyForWebIdentity validates trust policy for OIDC assumption
-func (m *IAMManager) validateTrustPolicyForWebIdentity(ctx context.Context, roleDef *RoleDefinition, webIdentityToken string, durationSeconds *int64) error {
+// validateTrustPolicyForWebIdentity validates trust policy for OIDC assumption.
+// roleArn is the ARN that the request names the role by.
+func (m *IAMManager) validateTrustPolicyForWebIdentity(ctx context.Context, roleDef *RoleDefinition, roleArn, webIdentityToken string, durationSeconds *int64) error {
 	if roleDef.TrustPolicy == nil {
 		return fmt.Errorf("role has no trust policy")
 	}
 
 	// Create evaluation context for trust policy validation
 	requestContext := sts.TrustRequest(ctx)
+	var providerNames []string
 
 	// Try to parse as JWT first, fallback to mock token handling
 	tokenClaims, err := parseJWTTokenForTrustPolicy(webIdentityToken)
@@ -1991,6 +1993,7 @@ func (m *IAMManager) validateTrustPolicyForWebIdentity(ctx context.Context, role
 			// Default to issuer URL
 			requestContext["aws:FederatedProvider"] = iss
 			requestContext["oidc:iss"] = iss
+			providerNames = m.webIdentityProviderNames(iss, utils.ParseRoleARN(roleArn).AccountID)
 
 			// Try to resolve provider name from issuer for better policy matching
 			// This allows policies to reference the provider name (e.g. "keycloak") instead of the full issuer URL
@@ -2013,7 +2016,9 @@ func (m *IAMManager) validateTrustPolicyForWebIdentity(ctx context.Context, role
 			// Map subject to aws:userid as well for compatibility
 			requestContext["aws:userid"] = sub
 		}
-		if aud, ok := tokenClaims["aud"].(string); ok {
+		// One audience or a list of them, which a Kubernetes token has
+		switch aud := tokenClaims["aud"].(type) {
+		case string, []interface{}:
 			requestContext["oidc:aud"] = aud
 		}
 		// Custom claims can be prefixed if needed, but for "be 100% compatible with AWS",
@@ -2030,6 +2035,7 @@ func (m *IAMManager) validateTrustPolicyForWebIdentity(ctx context.Context, role
 			// Add with oidc: prefix
 			requestContext["oidc:"+k] = v
 		}
+		addIssuerConditionKeys(requestContext, tokenClaims)
 	}
 
 	if durationSeconds != nil && !sts.RequestedSession(ctx) {
@@ -2038,10 +2044,11 @@ func (m *IAMManager) validateTrustPolicyForWebIdentity(ctx context.Context, role
 
 	// Create evaluation context for trust policy
 	evalCtx := &policy.EvaluationContext{
-		Principal:      "web-identity-user", // Placeholder principal for trust policy evaluation
-		Action:         "sts:AssumeRoleWithWebIdentity",
-		Resource:       roleDef.RoleArn,
-		RequestContext: requestContext,
+		Principal:          "web-identity-user", // Placeholder principal for trust policy evaluation
+		Action:             "sts:AssumeRoleWithWebIdentity",
+		Resource:           roleDef.RoleArn,
+		RequestContext:     requestContext,
+		FederatedProviders: providerNames,
 	}
 
 	// Evaluate the trust policy directly
@@ -2244,7 +2251,7 @@ func (m *IAMManager) ValidateTrustPolicyForWebIdentity(ctx context.Context, role
 	}
 
 	// Use existing trust policy validation logic
-	return m.validateTrustPolicyForWebIdentity(ctx, roleDef, webIdentityToken, durationSeconds)
+	return m.validateTrustPolicyForWebIdentity(ctx, roleDef, roleArn, webIdentityToken, durationSeconds)
 }
 
 // ValidateTrustPolicyForCredentials implements the TrustPolicyValidator interface
