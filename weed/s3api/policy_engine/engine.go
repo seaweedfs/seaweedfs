@@ -579,8 +579,9 @@ func WithRequestVersionId(ctx context.Context, versionId string) context.Context
 	return context.WithValue(ctx, requestVersionIdKey{}, versionId)
 }
 
-// RequestVersionId returns the object version that the request is for. An
-// upload ignores a versionId in its query, which must not satisfy a policy.
+// RequestVersionId returns the object version that the request is for. The
+// uploads, and what reads or aborts an open one, ignore a versionId in the
+// query, which must not satisfy a policy.
 func RequestVersionId(r *http.Request) string {
 	if versionId, ok := r.Context().Value(requestVersionIdKey{}).(string); ok {
 		return versionId
@@ -591,6 +592,10 @@ func RequestVersionId(r *http.Request) string {
 		return ""
 	case http.MethodPut:
 		if !query.Has("tagging") && !query.Has("acl") && !query.Has("retention") && !query.Has("legal-hold") {
+			return ""
+		}
+	case http.MethodGet, http.MethodDelete:
+		if query.Has("uploadId") {
 			return ""
 		}
 	}
