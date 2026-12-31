@@ -1,6 +1,8 @@
 package master
 
 import (
+	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -577,7 +579,7 @@ func TestMountedFailover_ProductLoopRF3DoesNotReassignWhenCurrentSlotMissing(t *
 		ExpectedSlotsPerVolume: 3,
 	})
 	defer closeTestMaster(t, h)
-	h.SetPromotionEvidenceProvider(staticPromotionProbe{
+	answers := staticPromotionProbe{
 		result: PromotionProbeResult{
 			AckProfile: "sync-quorum",
 			Candidates: []PromotionCandidateEvidence{
@@ -585,7 +587,8 @@ func TestMountedFailover_ProductLoopRF3DoesNotReassignWhenCurrentSlotMissing(t *
 				{ReplicaID: "r3", Ready: true, DurableLSN: 90},
 			},
 		},
-	})
+	}
+	h.SetPromotionEvidenceProvider(answers)
 	seedRF3PlacementForServersWithAddrs(t, h, "vol-rf3", "node-a", "node-b", "node-c")
 	ingestRF3Observation(t, h, true, true, true)
 
@@ -612,6 +615,16 @@ func TestMountedFailover_ProductLoopRF3DoesNotReassignWhenCurrentSlotMissing(t *
 	probes, _, asks := h.applyUnsupportedPromotionEvidenceGate(placements, report, nil)
 	if probes != 1 || len(asks) != 0 {
 		t.Fatalf("probes=%d asks=%+v; want one probe and no reassign for an unanswered current primary", probes, asks)
+	}
+	recorded := func(probe PromotionEvidenceProvider) int {
+		h.SetPromotionEvidenceProvider(probe)
+		before := len(h.events.list(""))
+		h.applyUnsupportedPromotionEvidenceGate(placements, report, nil)
+		return len(h.events.list("")) - before
+	}
+	fails := staticPromotionProbe{err: errors.New("no round")}
+	if n := []int{recorded(answers), recorded(fails), recorded(fails), recorded(answers)}; !slices.Equal(n, []int{0, 2, 0, 2}) {
+		t.Fatalf("events of a tick that finds the same, of two whose probe fails, and of one that finds the same after them: %v; want 0, 2, 0 and 2", n)
 	}
 	if line, _ := h.Publisher().VolumeAuthorityLine("vol-rf3"); line.ReplicaID != "r1" || line.Epoch != initial.Epoch {
 		t.Fatalf("line=%+v; want r1@%d unchanged", line, initial.Epoch)
