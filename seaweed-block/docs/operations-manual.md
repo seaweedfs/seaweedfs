@@ -142,7 +142,9 @@ systemd and root access.
      **This rule does not keep out a host that was only cut off.** It can still have its file system mounted. If
      another host was connected in between and has left, the first one gets in when it connects again, and sends its
      unanswered writes over the newer data: its new login looks like any other. Before another host uses the volume,
-     run `nvme disconnect` on the first one or power it off, or use `--attach-rights`, which refuses it for good.
+     unmount the file system on the first one and then run `nvme disconnect` there. If the unmount does not end,
+     because its writes wait for the volume, power that host off: its unanswered writes are then lost. Or use
+     `--attach-rights`, which refuses it for good.
      A named volume started with `--attach-rights` lets in only the host that was named last. It starts with nobody.
      Give it to a host, and take it from the host before in the same step, with:
 
