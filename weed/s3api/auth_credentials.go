@@ -1730,11 +1730,56 @@ func (iam *IdentityAccessManagement) authenticateUnsigned(r *http.Request) (*Ide
 // isAnonymousRequest reports a request that carries no signature or token and
 // whose client certificate names no identity.
 func (iam *IdentityAccessManagement) isAnonymousRequest(r *http.Request) bool {
-	if getRequestAuthType(r) != authTypeAnonymous {
+	switch getRequestAuthType(r) {
+	case authTypeAnonymous:
+	case authTypeStreamingUnsigned:
+		// This names the encoding of the body. The request can be signed all the same.
+		if isRequestSignatureV4(r) || isRequestPresignedSignatureV4(r) || isRequestJWT(r) {
+			return false
+		}
+	default:
 		return false
 	}
 	_, matches := iam.lookupByCertificate(r)
 	return matches == 0
+}
+
+// everyone is the caller of an anonymous request while no identity is configured for
+// those. It has no permissions of its own: a bucket policy has to allow what it does.
+var everyone = &Identity{Name: s3_constants.AccountAnonymousId, Account: &AccountAnonymous}
+
+// ifAllowedToEveryone returns everyone if that is the caller of the request and the policy
+// of the bucket allows it, and nil otherwise.
+func (iam *IdentityAccessManagement) ifAllowedToEveryone(r *http.Request, action Action) *Identity {
+	if anyone := iam.asEveryone(r); anyone != nil && iam.authorizeRequest(r, anyone, action) == s3err.ErrNone {
+		return anyone
+	}
+	return nil
+}
+
+// asEveryone returns everyone for an anonymous request on a bucket with a policy, and
+// nil for any other request. The policy itself is for identities only, as in AWS.
+func (iam *IdentityAccessManagement) asEveryone(r *http.Request) *Identity {
+	bucket, object := s3_constants.GetBucketAndObject(r)
+	if bucket == "" || iam.policyEngine == nil || !iam.isAnonymousRequest(r) {
+		return nil
+	}
+	if (object == "" || object == "/") && r.URL.Query().Has("policy") {
+		return nil
+	}
+	iam.m.RLock()
+	disabled := iam.identityAnonymous != nil && iam.identityAnonymous.Disabled
+	iam.m.RUnlock()
+	if disabled {
+		return nil
+	}
+	if iam.primeBucketForIAM != nil {
+		iam.primeBucketForIAM(bucket)
+	}
+	if !iam.policyEngine.HasPolicyForBucket(bucket) {
+		return nil
+	}
+	return everyone
 }
 
 // lookupByCertificate returns an identity the client certificate the gateway
@@ -1883,6 +1928,8 @@ func (iam *IdentityAccessManagement) authOrPublic(f http.HandlerFunc, action Act
 					return
 				}
 			}
+		} else if anyone := iam.ifAllowedToEveryone(r, action); anyone != nil {
+			identity, errCode = anyone, s3err.ErrNone
 		}
 		errCode = iam.refineDenialForBucketName(r, identity, errCode)
 		if errCode != s3err.ErrNone {
@@ -1915,7 +1962,7 @@ func (iam *IdentityAccessManagement) AuthPostPolicy(f http.HandlerFunc, action A
 
 		// Special handling for PostPolicy: if AccessDenied (likely because Anonymous to private bucket)
 		// AND it looks like a PostPolicy request, allow it to proceed to handler for verification.
-		if errCode == s3err.ErrAccessDenied {
+		if errCode == s3err.ErrAccessDenied || identity == everyone {
 			if authType == authTypeAnonymous &&
 				r.Method == http.MethodPost &&
 				strings.Contains(r.Header.Get("Content-Type"), "multipart/form-data") {
@@ -2209,6 +2256,9 @@ func multipartListingAction(r *http.Request, action Action) Action {
 func (iam *IdentityAccessManagement) authRequestWithAuthType(r *http.Request, action Action) (*Identity, s3err.ErrorCode, authType) {
 	identity, s3Err, reqAuthType := iam.authenticateRequestInternal(r)
 	if s3Err != s3err.ErrNone {
+		if anyone := iam.ifAllowedToEveryone(r, action); anyone != nil {
+			return anyone, s3err.ErrNone, reqAuthType
+		}
 		return identity, s3Err, reqAuthType
 	}
 	return identity, iam.authorizeRequest(r, identity, action), reqAuthType
@@ -2982,7 +3032,7 @@ func (iam *IdentityAccessManagement) evaluateAttachedIAMPolicies(r *http.Request
 
 	iam.m.RLock()
 	engine := iam.iamPolicyEngine
-	groupNames := iam.userGroups[identity.Name]
+	groupNames := iam.groupNamesLocked(identity)
 	// Snapshot group policy names to avoid holding the lock during evaluation.
 	// We copy the needed data since PutGroup/RemoveGroup mutate iam.groups in-place.
 	var groupPolicies [][]string
@@ -3096,7 +3146,7 @@ func (iam *IdentityAccessManagement) isActionExplicitlyDeniedByIAM(r *http.Reque
 	policyNames := make([]string, len(identity.PolicyNames))
 	copy(policyNames, identity.PolicyNames)
 	iam.m.RLock()
-	for _, gn := range iam.userGroups[identity.Name] {
+	for _, gn := range iam.groupNamesLocked(identity) {
 		if g, exists := iam.groups[gn]; exists && !g.Disabled {
 			policyNames = append(policyNames, g.PolicyNames...)
 		}
@@ -3168,6 +3218,16 @@ const (
 	authorizeDenied
 )
 
+// groupNamesLocked returns the groups that the identity is a member of. The caller holds
+// iam.m. A group can still list the anonymous identity after its removal, and that is not
+// for everyone.
+func (iam *IdentityAccessManagement) groupNamesLocked(identity *Identity) []string {
+	if identity == everyone {
+		return nil
+	}
+	return iam.userGroups[identity.Name]
+}
+
 // attachedPolicyNames returns the identity's own policy names plus the ones it
 // inherits from its enabled groups. The copy keeps callers from mutating the
 // shared identity.
@@ -3180,7 +3240,7 @@ func (iam *IdentityAccessManagement) attachedPolicyNames(identity *Identity) []s
 
 func (iam *IdentityAccessManagement) attachedPolicyNamesLocked(identity *Identity) []string {
 	names := slices.Clone(identity.PolicyNames)
-	for _, groupName := range iam.userGroups[identity.Name] {
+	for _, groupName := range iam.groupNamesLocked(identity) {
 		if g, exists := iam.groups[groupName]; exists && !g.Disabled {
 			names = append(names, g.PolicyNames...)
 		}
@@ -3219,7 +3279,7 @@ func (iam *IdentityAccessManagement) authorizationRoute(r *http.Request, identit
 	sessionToken := hasSessionToken(r)
 	iam.m.RLock()
 	groupsHavePolicies := false
-	for _, gn := range iam.userGroups[identity.Name] {
+	for _, gn := range iam.groupNamesLocked(identity) {
 		if g, ok := iam.groups[gn]; ok && !g.Disabled && len(g.PolicyNames) > 0 {
 			groupsHavePolicies = true
 			break
