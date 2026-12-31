@@ -3,6 +3,7 @@ package dash
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"sync/atomic"
 	"time"
@@ -29,7 +30,8 @@ func newSchedulerElection(masterClient *wdclient.MasterClient, filerGroup string
 		lockName += "/" + filerGroup
 	}
 	host, _ := os.Hostname()
-	clientName := fmt.Sprintf("admin server %s (pid %d)", host, os.Getpid())
+	// Two containers on one host can have the same host name and pid.
+	clientName := fmt.Sprintf("admin server %s (pid %d, id %08x)", host, os.Getpid(), rand.Uint32())
 	return &schedulerElection{
 		masterClient: masterClient,
 		lockName:     lockName,
