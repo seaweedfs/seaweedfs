@@ -196,6 +196,7 @@ func TestFetchOfATruncatedChunk(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			forgetUnreachable(t)
+			hedgeDelays(t, time.Minute, time.Minute) // a hedge would change the order of the requests
 			ranges := make(chan string, 9)
 			bad := newChunkServer(t, func(n int32, w http.ResponseWriter, r *http.Request) {
 				ranges <- r.Header.Get("Range")
