@@ -381,6 +381,13 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 		if findErr == filer_pb.ErrNotFound {
 			current = nil
 		}
+		// Another filer may be writing the hard-linked file: the condition is
+		// checked on what it leaves, not on what this create would wait behind.
+		var release func()
+		if ctx, current, release, err = fs.filer.HoldLinkOfName(ctx, fullpath, current); err != nil {
+			return &filer_pb.CreateEntryResponse{}, status.Errorf(codes.Unavailable, "CreateEntry %s: %v", fullpath, err)
+		}
+		defer release()
 		var currentExtended map[string][]byte
 		if current != nil {
 			currentExtended = current.Extended
@@ -462,8 +469,8 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 		// has, so of those sent none is folded and none is garbage. A caller
 		// that demands something of the entry it sends has that one stored.
 		ctx = filer.WithAddedLink(ctx, req.LinkMustExist)
-		if req.LinkMustExist && !req.IsMoved {
-			ctx = filer.WithLinkCountRead(ctx, req.Entry.HardLinkCounter) // LinkEntry on this filer
+		if req.LinkMustExist && req.LinkCountSignature == fs.filer.Signature {
+			ctx = filer.WithLinkCountRead(ctx, req.Entry.HardLinkCounter) // LinkEntry on this store
 		}
 	} else {
 		chunks, garbage, err2 = fs.cleanupChunks(ctx, string(fullpath), nil, replaced, req.Entry, req.ExpectedCollection)
@@ -787,6 +794,21 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 		return resp, nil
 	}
 
+	// A linked file put over a name of another takes both files' locks, in the
+	// order every such write does: before the conditions take that of the other.
+	for _, m := range req.Mutations {
+		if m.Type != filer_pb.ObjectMutation_PUT || len(m.GetEntry().GetHardLinkId()) == 0 {
+			continue
+		}
+		var unlockLinks func()
+		var err error
+		if ctx, unlockLinks, err = fs.lockWrittenLink(ctx, "ObjectTransaction", m.Entry.HardLinkId, util.NewFullPath(m.Directory, m.Entry.Name)); err != nil {
+			return nil, err
+		}
+		defer unlockLinks()
+		break
+	}
+
 	resp := &filer_pb.ObjectTransactionResponse{}
 	// Outcomes are replayed rather than re-run: a mutation error may follow a
 	// partial apply, and a retry that re-runs could write the stale mutation
@@ -856,6 +878,12 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 		if findErr == filer_pb.ErrNotFound {
 			current = nil
 		}
+		var release func()
+		if ctx, current, release, findErr = fs.filer.HoldLinkOfName(ctx, conditionPath, current); findErr != nil {
+			record = false
+			return nil, status.Errorf(codes.Unavailable, "ObjectTransaction condition %s: %v", conditionPath, findErr)
+		}
+		defer release()
 		if !writeConditionSatisfied(req.Condition, current) {
 			glog.V(3).InfofCtx(ctx, "ObjectTransaction %s: precondition failed", conditionPath)
 			resp.Error = "precondition failed"
@@ -895,7 +923,8 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 		if i+1 < len(req.Mutations) {
 			removal = req.Mutations[i+1]
 		}
-		if code, err := fs.checkMutationCondition(ctx, m, removal, lockPath, req.IsFromOtherCluster, req.Signatures); err != nil {
+		held, release, code, err := fs.checkMutationCondition(ctx, m, removal, lockPath, req.IsFromOtherCluster, req.Signatures)
+		if err != nil {
 			glog.V(2).InfofCtx(ctx, "ObjectTransaction %s mutation %d condition lookup: %v", lockPath, i, err)
 			resp.Error = fmt.Sprintf("mutation %d: %v", i, err)
 			failed := int32(i)
@@ -909,12 +938,17 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 			resp.FailedMutation = &failed
 			return resp, nil
 		}
-		cleanup, err := fs.applyObjectMutation(ctx, m, req.IsFromOtherCluster, req.Signatures)
+		cleanup, err := fs.applyObjectMutation(held, m, req.IsFromOtherCluster, req.Signatures)
+		release()
 		if cleanup != nil {
 			afterUnlock = append(afterUnlock, cleanup)
 		}
 		if i == 0 && errors.Is(err, filer.ErrFollowsLog) {
 			record = false // the new owner of the bucket can run all of it
+			return nil, err
+		}
+		if i == 0 && errors.Is(err, errLinkNotLocked) {
+			record = false // nothing was written; a retry must re-run, not replay
 			return nil, err
 		}
 		if err != nil {
@@ -1142,10 +1176,12 @@ func (fs *FilerServer) patchInTransaction(ctx context.Context, req *filer_pb.Obj
 // transaction's lock, against condition_key when set or the mutation's target
 // (the PUT's entry path, else directory/name). Unlike the request-level
 // condition there is no alt-key fallback: a mutation guard names the exact entry
-// it guards.
-func (fs *FilerServer) checkMutationCondition(ctx context.Context, m, removal *filer_pb.ObjectMutation, lockPath util.FullPath, fromOtherCluster bool, signatures []int32) (filer_pb.FilerError, error) {
+// it guards. A hard-linked target is held until release, for what is done with
+// held.
+func (fs *FilerServer) checkMutationCondition(ctx context.Context, m, removal *filer_pb.ObjectMutation, lockPath util.FullPath, fromOtherCluster bool, signatures []int32) (held context.Context, release func(), code filer_pb.FilerError, err error) {
+	release = func() {}
 	if !conditionIsSet(m.Condition) {
-		return filer_pb.FilerError_OK, nil
+		return ctx, release, filer_pb.FilerError_OK, nil
 	}
 	target := util.FullPath(m.ConditionKey)
 	if target == "" {
@@ -1157,19 +1193,27 @@ func (fs *FilerServer) checkMutationCondition(ctx context.Context, m, removal *f
 	}
 	current, err := fs.filer.FindEntry(ctx, target)
 	if err != nil && err != filer_pb.ErrNotFound {
-		return filer_pb.FilerError_OK, fmt.Errorf("condition check %s: %w", target, err)
+		return ctx, release, filer_pb.FilerError_OK, fmt.Errorf("condition check %s: %w", target, err)
 	}
 	if err == filer_pb.ErrNotFound {
 		current = nil
 	}
+	if held, current, release, err = fs.filer.HoldLinkOfName(ctx, target, current); err != nil {
+		return ctx, release, filer_pb.FilerError_OK, fmt.Errorf("condition check %s: %w", target, err)
+	}
 	if !writeConditionSatisfied(m.Condition, current) {
-		return filer_pb.FilerError_PRECONDITION_FAILED, nil
+		release()
+		return ctx, func() {}, filer_pb.FilerError_PRECONDITION_FAILED, nil
 	}
 	if m.Type == filer_pb.ObjectMutation_PUT && m.Entry != nil && len(removal.GetMultipartParts()) > 0 &&
 		removal.Type == filer_pb.ObjectMutation_DELETE && util.NewFullPath(removal.Directory, removal.Name) == target {
-		return fs.reserveMultipartUpload(ctx, current, m, removal, lockPath, fromOtherCluster, signatures)
+		code, err = fs.reserveMultipartUpload(held, current, m, removal, lockPath, fromOtherCluster, signatures)
+		if err != nil || code != filer_pb.FilerError_OK {
+			release()
+			release = func() {}
+		}
 	}
-	return filer_pb.FilerError_OK, nil
+	return held, release, code, err
 }
 
 // Completion can fold the same data into fresh manifests on retry. Compare
@@ -1535,13 +1579,14 @@ func (fs *FilerServer) applyObjectMutation(ctx context.Context, m *filer_pb.Obje
 
 	case filer_pb.ObjectMutation_PATCH_EXTENDED:
 		fullpath := util.NewFullPath(m.Directory, m.Name)
-		oldEntry, err := fs.filer.FindEntry(ctx, fullpath)
+		ctx, oldEntry, unlockLink, err := fs.findEntryLockingLink(ctx, "ObjectTransaction", fullpath)
 		if err == filer_pb.ErrNotFound {
 			return nil, nil
 		}
 		if err != nil {
 			return nil, err
 		}
+		defer unlockLink()
 		newEntry := patchedEntry(oldEntry, m)
 		fs.filer.StampEntryCommitTsNs(newEntry)
 		if err := fs.filer.UpdateEntry(ctx, oldEntry, newEntry, fromOtherCluster); err != nil {
@@ -1977,11 +2022,23 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	var entry *filer.Entry
 	var observed *filer_pb.WriteCondition_Clause
 	var refusal error
+	held, releaseReplaced := ctx, func() {}
+	defer func() { releaseReplaced() }()
 	findEntry := fs.filer.FindEntry
 	read := func(ctx context.Context) error {
 		var err error
 		refusal = nil
 		entry, err = findEntry(ctx, lockPath)
+		if err == nil && !transactional {
+			// Another filer may be writing the hard-linked file: the update is
+			// checked against what it leaves, and made from that.
+			if held, entry, releaseReplaced, err = fs.filer.HoldLinkOfName(ctx, lockPath, entry); err != nil {
+				return status.Errorf(codes.Unavailable, "UpdateEntry %s: %v", fullpath, err)
+			}
+			if entry == nil {
+				err = filer_pb.ErrNotFound
+			}
+		}
 		// Only the initial lookup may import remote metadata. A rename can
 		// retain the old remote object after removing its filer entry.
 		findEntry = fs.filer.FindEntryWithoutRemoteFetch
@@ -2026,6 +2083,7 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	if _, err := fs.runEntryTransaction(ctx, lockPath, read); err != nil {
 		return &filer_pb.UpdateEntryResponse{}, err
 	}
+	ctx = held
 	if refusal != nil {
 		return &filer_pb.UpdateEntryResponse{}, refusal
 	}
@@ -2392,7 +2450,8 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 	}
 
 	var offset int64 = 0
-	entry, err := fs.filer.FindEntry(ctx, fullpath)
+	ctx, entry, unlockLink, err := fs.findEntryLockingLink(ctx, "AppendToEntry", fullpath)
+	defer unlockLink()
 	if refused := appendConditionRefusal(req, fullpath, entry, err); refused != nil {
 		return nil, refused
 	}
@@ -2500,7 +2559,7 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 		return &filer_pb.AppendToEntryResponse{}, filer_pb.LockUnsettledError("lost distributed lock for %s; retry the request", fullpath)
 	}
 
-	writeCtx, eventSink := filer.WithMetadataEventSink(context.Background())
+	writeCtx, eventSink := filer.WithMetadataEventSink(filer.WithHeldLinksOf(context.Background(), ctx))
 	err = fs.filer.CreateEntry(writeCtx, entry, nil, false, false, req.GetSignatures(), false, fs.filer.MaxFilenameLength)
 
 	event := eventSink.Last()

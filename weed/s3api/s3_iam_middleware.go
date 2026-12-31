@@ -172,6 +172,7 @@ func (s3iam *S3IAMIntegration) AuthenticateJWT(ctx context.Context, r *http.Requ
 		// Set critical claims explicitly, overwriting any from attributes to ensure correctness.
 		claims["sub"] = identity.UserID
 		claims["role"] = identity.RoleArn
+		claims[s3_constants.SessionOwnersClaim] = s3iam.stsService.RoleARNs(identity.RoleArn)
 		claims["iss"] = identity.Issuer
 
 		// The bare sub collides across issuers; aws:userid carries the same
@@ -261,6 +262,9 @@ func (s3iam *S3IAMIntegration) AuthorizeAction(ctx context.Context, identity *IA
 	// prefix promoted into objectKey is not part of the URL; resolve against
 	// the bucket-level object so ?versions and ?uploads keep their own action.
 	specificAction, resourceArn := resolveS3AuthTarget(action, bucket, resourceObjectKey, r)
+	for key, values := range conditionalWriteKeys(r, specificAction) {
+		requestContext[key] = values
+	}
 
 	// Create action request
 	actionRequest := &integration.ActionRequest{

@@ -40,6 +40,8 @@ pub const MODE_STORED_INO: u32 = 1 << 31;
 pub const MODE_NO_CAPS: u32 = 1 << 30;
 /// The feature of the module that lets `MODE_STORED_INO` be sent.
 pub const FEATURE_STORED_DIR_INO: &str = "stored-dir-ino";
+/// The feature of the module that lets the hash of a hard link id be sent.
+pub const FEATURE_LINK_ID: &str = "link-id";
 
 pub const LOCK_FLOCK: u32 = 1; /* req.valid bit: flock-style */
 #[allow(dead_code)] // mirrors the kernel constant; daemon only checks UNLOCK/GETLK
@@ -88,7 +90,8 @@ pub struct SwvfsAttr {
     pub gid: u32,
     pub nlink: u32,
     /// Device number; for DIRECTORIES the 32-bit generation instead (see
-    /// `dir_gen`) — kernel `i_generation`, embedded in directory handles.
+    /// `dir_gen`) — kernel `i_generation`, embedded in directory handles. For
+    /// regular files and symlinks a hash of the hard link id (see `link_id`).
     pub rdev: u32,
     pub mtime_nsec: u32,
     pub ctime_nsec: u32,

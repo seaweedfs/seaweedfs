@@ -225,7 +225,7 @@ func (t *Target) handleConn(conn net.Conn) {
 	// frontend.Provider readiness — otherwise a not-yet-Healthy
 	// volume blocks `iscsiadm -m discovery` indefinitely when
 	// it should at least return SendTargets. The session opens
-	// the backend after login succeeds, and only for Normal
+	// the backend at the end of the login, and only for Normal
 	// sessions.
 	sess := newSession(conn, t.cfg.Provider, t.cfg.ProbeProvider, t.cfg.VolumeID, t.cfg.Handler,
 		t.cfg.Negotiation, t.cfg.DataOutTimeout, t, t, t.logger)

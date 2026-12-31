@@ -62,10 +62,7 @@ func SeparateManifestChunks(chunks []*filer_pb.FileChunk) (manifestChunks, nonMa
 // its chunks whole. Deletions and chunk-list comparisons need every referenced
 // chunk, so they pass false.
 func ResolveChunkManifest(ctx context.Context, lookupFileIdFn wdclient.LookupFileIdFunctionType, chunks []*filer_pb.FileChunk, startOffset, stopOffset int64, invalidator CacheInvalidator, cutToSpan bool) (dataChunks, manifestChunks []*filer_pb.FileChunk, manifestResolveErr error) {
-	resolver := newChunkManifestResolver(ctx, lookupFileIdFn, invalidator, nil)
-	resolver.cutToSpan = cutToSpan
-	defer resolver.close()
-	return resolver.resolve(chunks, startOffset, stopOffset)
+	return ResolveChunkManifestWithFilerJwt(ctx, lookupFileIdFn, nil, chunks, startOffset, stopOffset, invalidator, cutToSpan)
 }
 
 // cutToManifestSpan returns the chunks a manifest holds, cut to the manifest's
@@ -103,10 +100,28 @@ func cutToManifestSpan(manifest *filer_pb.FileChunk, held []*filer_pb.FileChunk)
 // manifest downloads with filerJwtFn instead of the process-wide filer read
 // key, for readers carrying per-source credentials.
 func ResolveChunkManifestWithFilerJwt(ctx context.Context, lookupFileIdFn wdclient.LookupFileIdFunctionType, filerJwtFn security.FilerJwtProvider, chunks []*filer_pb.FileChunk, startOffset, stopOffset int64, invalidator CacheInvalidator, cutToSpan bool) (dataChunks, manifestChunks []*filer_pb.FileChunk, manifestResolveErr error) {
+	if !HasChunkManifest(chunks) {
+		// Most files, read and written often: no queue and workers for these.
+		dataChunks, manifestResolveErr = chunksWithin(ctx, chunks, startOffset, stopOffset)
+		return dataChunks, nil, manifestResolveErr
+	}
 	resolver := newChunkManifestResolver(ctx, lookupFileIdFn, invalidator, filerJwtFn)
 	resolver.cutToSpan = cutToSpan
 	defer resolver.close()
 	return resolver.resolve(chunks, startOffset, stopOffset)
+}
+
+// chunksWithin returns the chunks that overlap the range, in a slice of their own.
+func chunksWithin(ctx context.Context, chunks []*filer_pb.FileChunk, startOffset, stopOffset int64) (within []*filer_pb.FileChunk, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	for _, chunk := range chunks {
+		if max(chunk.Offset, startOffset) < min(chunk.Offset+int64(chunk.Size), stopOffset) {
+			within = append(within, chunk)
+		}
+	}
+	return within, nil
 }
 
 type chunkManifestResolveJob struct {

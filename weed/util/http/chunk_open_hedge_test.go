@@ -91,6 +91,51 @@ func TestOpenChunkMovesOnFromLocationsThatFail(t *testing.T) {
 	}
 }
 
+// A location without room for the read is passed over, and offered it once more: at
+// once if all others fail, or when one of them does not answer.
+func TestOpenChunkOffersAReadAgainToALocationWithoutRoom(t *testing.T) {
+	forgetUnreachable(t)
+	shortHedgeDelay(t, 50*time.Millisecond)
+	const broken, full, alsoFull, silent = "http://broken/3,a", "http://full/3,a", "http://alsoFull/3,a", "http://silent/3,a"
+	offered := make(chan string, 10)
+	open := func(ctx context.Context, url string) (*http.Response, error) {
+		offered <- url
+		switch url {
+		case broken:
+			return nil, errors.New("disk error")
+		case silent:
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		if len(offered) > 4 {
+			return &http.Response{Body: http.NoBody}, nil
+		}
+		return nil, ErrAskLater
+	}
+
+	resp, from, err := OpenChunk(context.Background(), []string{broken, full, alsoFull, silent}, open)
+	if err != nil || from != full {
+		t.Fatalf("opened %q, %v; want %s", from, err, full)
+	}
+	resp.Body.Close()
+
+	offered = make(chan string, 10)
+	if _, _, err = OpenChunk(context.Background(), []string{full, alsoFull}, open); !errors.Is(err, ErrAskLater) {
+		t.Fatalf("got %v, want %v", err, ErrAskLater)
+	}
+	if len(offered) != 4 {
+		t.Fatalf("%d offers to two locations without room, want two each", len(offered))
+	}
+
+	offered = make(chan string, 10)
+	if _, _, err = OpenChunk(context.Background(), []string{broken, full}, open); !errors.Is(err, ErrAskLater) {
+		t.Fatalf("got %v, want %v", err, ErrAskLater)
+	}
+	if len(offered) != 3 {
+		t.Fatalf("%d offers, want two to the last location, which has no room", len(offered))
+	}
+}
+
 // Two locations can answer at the same moment. One response is returned, and the
 // other request ends then. The one returned ends when its body is closed.
 func TestOpenChunkKeepsOneOfTwoAnswers(t *testing.T) {
@@ -111,15 +156,20 @@ func TestOpenChunkKeepsOneOfTwoAnswers(t *testing.T) {
 				servers[i].wait(r)
 			})
 		}
-		abandoned := func() int32 { return servers[0].abandoned.Load() + servers[1].abandoned.Load() }
+		// a request can be given up before it gets to its server
+		open := func() int32 {
+			abandoned := servers[0].abandoned.Load() + servers[1].abandoned.Load()
+			return servers[0].requests.Load() + servers[1].requests.Load() - abandoned
+		}
 
 		resp, _, err := openFrom(context.Background(), servers[0].url(), servers[1].url())
 		if err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, "the other request to be given up", func() bool { return abandoned() == 1 })
+		t.Cleanup(func() { resp.Body.Close() }) // or a server waits for it without end
+		waitFor(t, "the other request to be given up", func() bool { return open() == 1 })
 		resp.Body.Close()
-		waitFor(t, "the request to end with its body", func() bool { return abandoned() == 2 })
+		waitFor(t, "the request to end with its body", func() bool { return open() == 0 })
 	}
 }
 

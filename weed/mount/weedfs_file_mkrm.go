@@ -267,11 +267,7 @@ func (wfs *WFS) createdFileNow(ctx context.Context, path util.FullPath, inode ui
 	if status == fuse.OK {
 		names = []util.FullPath{now, path}
 	}
-	sending := func() bool {
-		_, sending := wfs.asyncCreating.Load(number)
-		return sending
-	}
-	for pending := sending(); ; {
+	for pending := wfs.sendingCreate(number); ; {
 		for _, at := range names {
 			if entry, _, err := wfs.lookupEntryOnFiler(ctx, at); err == nil && entry.GetAttributes().GetInode() == number {
 				return at, true
@@ -281,7 +277,7 @@ func (wfs *WFS) createdFileNow(ctx context.Context, path util.FullPath, inode ui
 			return path, false
 		}
 		// Sent while it was looked for: look again.
-		if pending = sending(); pending {
+		if pending = wfs.sendingCreate(number); pending {
 			return path, true
 		}
 	}
@@ -401,6 +397,7 @@ func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, en
 			wfs.Forget(inode, 1)
 		}
 	}()
+	wfs.releaseReplacedName(ctx, entryFullPath, entry)
 	var fileHandle *FileHandle
 	var openFh FileHandleId
 	for {
@@ -424,11 +421,9 @@ func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, en
 		wfs.ReleaseHandle(openFh)
 		wfs.Forget(inode, 1)
 	}
-	if in.Flags&fuse.O_ANYWRITE != 0 {
-		fileHandle.openedToWrite.Store(time.Now().UnixNano())
-	}
-
 	if in.Flags&syscall.O_TRUNC != 0 && in.Flags&fuse.O_ANYWRITE != 0 {
+		opened := time.Now().UnixNano()
+		openedBefore := fileHandle.openedToWrite.Swap(opened)
 		var code fuse.Status
 		if wfs.option.SSES3CSIWrite {
 			code = wfs.resizeCSIEncryptedFile(ctx, fileHandle, 0)
@@ -436,12 +431,25 @@ func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, en
 			code = wfs.truncateEntry(ctx, entryFullPath, entry, fileHandle)
 		}
 		if code != fuse.OK {
+			fileHandle.openedToWrite.CompareAndSwap(opened, openedBefore) // not opened after all
 			wfs.ReleaseHandle(openFh)
+			if code == fuse.ENOENT || code == fuse.Status(syscall.ESTALE) {
+				// Another client has taken the file from the name. The kernel looks
+				// the name up again, on the filer now, and opens what is there or
+				// creates the file.
+				wfs.inodeToPath.NoteChanged(entryFullPath)
+				code = wfs.pathlessInodeStatus(inode, code)
+			}
 			return code
 		}
 		wfs.outputHandleEntry(&out.EntryOut, inode, fileHandle)
 		entry = fileHandle.GetEntry().GetEntry()
 	} else {
+		if in.Flags&fuse.O_ANYWRITE != 0 && wfs.noteOpenToWrite(ctx, fileHandle) {
+			// The event is not waited for: the kernel has the directory locked.
+			wfs.ReleaseHandle(openFh)
+			return wfs.pathlessInodeStatus(inode, fuse.ENOENT)
+		}
 		wfs.outputPbEntry(&out.EntryOut, inode, entry)
 	}
 	openFlags, sseStatus := wfs.encryptedOpenFlags(fileHandle, in.Flags)
@@ -1194,15 +1202,29 @@ func (wfs *WFS) holdsFileAt(path util.FullPath, event meta_cache.EntryInvalidati
 	return open && fh.holdsFileOf(event)
 }
 
-// holdsLaterFileAt reports whether the inode at path has an open handle on a
-// file that took the name after the rename.
+// holdsLaterFileAt reports whether the inode at path is a file that took the
+// name after the rename, or a directory that did. The cache tells of a file that
+// is not open: a rename made here puts one there ahead of the events of what came
+// before.
 func (wfs *WFS) holdsLaterFileAt(path util.FullPath, rename meta_cache.EntryInvalidation) bool {
+	if wfs.holdsLaterDirectoryAt(path, rename) {
+		return true
+	}
 	inode, found := wfs.inodeToPath.GetInode(path)
 	if !found {
 		return false
 	}
-	fh, open := wfs.fhMap.FindFileHandle(inode)
-	return open && fh.tookNameAfter(rename)
+	if fh, open := wfs.fhMap.FindFileHandle(inode); open {
+		return fh.tookNameAfter(rename)
+	}
+	cached, _, newer := wfs.cachedEntrySince(path, rename.TsNs)
+	return newer && cached.Inode == wfs.inodeToPath.StoredNumber(inode) && rename.FileInode() != 0 && rename.FileInode() != cached.Inode
+}
+
+// holdsLaterDirectoryAt reports whether the filer stored another directory at path
+// after the rename. One that was renamed without a number may have got it since.
+func (wfs *WFS) holdsLaterDirectoryAt(path util.FullPath, rename meta_cache.EntryInvalidation) bool {
+	return (rename.Inode != 0 || !rename.WasDirectory) && wfs.inodeToPath.DirectoryStoredAfter(path, rename.Inode, rename.RenamedNs)
 }
 
 // dropVacatedName takes a rename's old name off its inode, if that may be the
@@ -1368,6 +1390,13 @@ func (wfs *WFS) asyncCreateEntry(dirFullPath util.FullPath, entry *filer_pb.Entr
 			wfs.inodeToPath.InvalidateChildrenCache(dirFullPath)
 		}
 	}()
+}
+
+// sendingCreate reports whether the file with this number was made here, and the
+// filer may not have it yet: see asyncCreateEntry.
+func (wfs *WFS) sendingCreate(number uint64) bool {
+	_, sending := wfs.asyncCreating.Load(number)
+	return sending
 }
 
 // truncateEntry empties the file as a conditional update: like an attribute

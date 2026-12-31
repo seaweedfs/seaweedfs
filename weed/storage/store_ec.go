@@ -690,42 +690,52 @@ func (s *Store) ReadEcShardNeedle(vid needle.VolumeId, n *needle.Needle, onReadS
 			glog.V(3).Infof("read ec volume %d offset %d size %d intervals:%+v", vid, offset.ToActualOffset(), size, intervals)
 
 			if len(intervals) > 1 {
-				glog.V(3).Infof("ReadEcShardNeedle needle id %s intervals:%+v", n.String(), intervals)
+				glog.V(3).Infof("ReadEcShardNeedle needle id %s intervals:%+v", n, intervals)
 			}
-			// ReadBytes re-reads the id out of a possibly corrupt header, so the
-			// requested id is kept aside for the rebuild path to recover under.
 			needleId := n.Id
-			bytes, isDeleted, err := s.readEcShardIntervals(needleId, localEcVolume, intervals)
-			// A holder reporting the needle deleted is authoritative -- deletes are
-			// never invented and never undone -- so answer that ahead of whatever
-			// error the shards it could not gather produced.
-			if isDeleted {
-				return 0, ErrorDeleted
-			}
-			if err != nil {
-				return 0, fmt.Errorf("ReadEcShardIntervals: %w", err)
-			}
-
-			err = n.ReadBytes(bytes, offset.ToActualOffset(), size, localEcVolume.Version)
-			if err != nil {
-				rebuilt, isDeleted, refused := s.rebuildEcShardNeedle(n, needleId, localEcVolume, intervals, offset.ToActualOffset(), size, bytes)
-				if isDeleted {
-					return 0, ErrorDeleted
-				}
-				if rebuilt != nil {
-					return len(rebuilt), nil
-				}
-				err = keepRefusal(refused, err)
-				return 0, fmt.Errorf("ec volume %d needle %s offset %d size %d: %w", vid, n.String(), offset.ToActualOffset(), size, err)
-			}
-
-			return len(bytes), nil
+			record, err := s.readEcNeedleRecord(n, localEcVolume, offset.ToActualOffset(), size, intervals)
+			n.Id = needleId // a damaged header can have another one
+			return len(record), err
 		}
 	}
 	if indexErr != nil {
 		return 0, indexErr
 	}
 	return 0, fmt.Errorf("ec shard %d not found", vid)
+}
+
+// readEcNeedleRecord reads the record of a needle from its intervals and parses it into
+// n. A shard that served corrupt bytes is made up for by the others. The checksum does
+// not cover the header, but a wrong id tells as well. If the others cannot make up for
+// that, the record is returned with it, as its data is right.
+func (s *Store) readEcNeedleRecord(n *needle.Needle, ecVolume *erasure_coding.EcVolume, offset int64, size types.Size, intervals []erasure_coding.Interval) (record []byte, err error) {
+	// ReadBytes re-reads the id out of a possibly corrupt header, so the
+	// requested id is kept aside for the rebuild path to recover under.
+	needleId := n.Id
+	record, isDeleted, err := s.readEcShardIntervals(needleId, ecVolume, intervals)
+	// A holder reporting the needle deleted is authoritative -- deletes are
+	// never invented and never undone -- so answer that ahead of whatever
+	// error the shards it could not gather produced.
+	if isDeleted {
+		return nil, ErrorDeleted
+	}
+	if err != nil {
+		return nil, fmt.Errorf("ReadEcShardIntervals: %w", err)
+	}
+	if err = n.ReadBytes(record, offset, size, ecVolume.Version); err == nil && n.Id == needleId {
+		return record, nil
+	}
+	rebuilt, isDeleted, refused := s.rebuildEcShardNeedle(n, needleId, ecVolume, intervals, offset, size, record)
+	if isDeleted {
+		return nil, ErrorDeleted
+	}
+	if rebuilt != nil {
+		return rebuilt, nil
+	}
+	if err == nil {
+		return record, nil
+	}
+	return nil, fmt.Errorf("ec volume %d needle %s offset %d size %d: %w", ecVolume.VolumeId, n.String(), offset, size, keepRefusal(refused, err))
 }
 
 var (

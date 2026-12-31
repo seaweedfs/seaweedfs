@@ -371,6 +371,36 @@ func readEntryContent(ctx context.Context, client filer_pb.SeaweedFilerClient, e
 	return data, nil
 }
 
+// copyEntryContent writes a chunked file's bytes to out and returns how many.
+func copyEntryContent(ctx context.Context, out io.Writer, client filer_pb.SeaweedFilerClient, entry *filer_pb.Entry) (int64, error) {
+	initGlobalHTTPClientOnce.Do(util_http.InitGlobalHttpClient)
+	reader := filer.NewFileReader(singleFilerClient{client: client}, entry)
+	if closer, ok := reader.(io.Closer); ok {
+		defer closer.Close()
+	}
+	n, err := io.Copy(out, readerWithContext{ctx, reader})
+	if err != nil {
+		return n, err
+	}
+	if want := int64(filer.FileSize(entry)); n != want {
+		return n, fmt.Errorf("read %d bytes of %d", n, want)
+	}
+	return n, nil
+}
+
+// readerWithContext ends a long read once its context is done.
+type readerWithContext struct {
+	ctx context.Context
+	io.Reader
+}
+
+func (r readerWithContext) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.Reader.Read(p)
+}
+
 // parquetSchemaByIcebergPath reads a file's parquet schema from its footer,
 // so the file's body is never fetched: a chunked file's ReadAt pulls only the
 // chunks the footer spans.
