@@ -933,6 +933,7 @@ func TestVolumeFsckChecksAnEcVolumeOnceWithEveryDeleteJournal(t *testing.T) {
 			env.option.FilerAddress = startStubFiler(t, &stubFilerServer{entries: map[string]*filer_pb.Entry{
 				"/file": {Attributes: &filer_pb.FuseAttributes{}, Chunks: []*filer_pb.FileChunk{{Fid: &filer_pb.FileId{VolumeId: 7, FileKey: 1}, Size: 10}}},
 			}}).option.FilerAddress
+			master.filer = env.option.FilerAddress
 
 			var output bytes.Buffer
 			err := (&commandVolumeFsck{}).Do(nil, env, &output)

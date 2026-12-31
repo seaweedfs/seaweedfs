@@ -59,23 +59,27 @@ func TestFilerGroupEnvsAskTheFilerForItsGroup(t *testing.T) {
 	}
 }
 
-// An older master lists the filers of the shell's own group, without its name.
-// They must not pass for those of the default group.
-func TestVolumeFsckRefusesTheFilersOfAnOlderMaster(t *testing.T) {
-	g1 := string(startStubFiler(t, &stubFilerServer{filerGroup: "g1", entries: map[string]*filer_pb.Entry{}}).option.FilerAddress)
-	master := &filerGroupMaster{topology: &master_pb.TopologyInfo{}, filers: map[string]string{"g1": g1}, old: true}
+// An older master lists the filers of one group alone, without its name. The
+// files of the others would pass for orphans.
+func TestVolumeFsckRefusesAnOlderMaster(t *testing.T) {
+	filerOf := func(filerGroup string) string {
+		return string(startStubFiler(t, &stubFilerServer{filerGroup: filerGroup, entries: map[string]*filer_pb.Entry{}}).option.FilerAddress)
+	}
+	master := &filerGroupMaster{topology: &master_pb.TopologyInfo{}, filers: map[string]string{"": filerOf(""), "g1": filerOf("g1")}, old: true}
 	master.leader = startFakeDiscoveryMaster(t, master)
-	for _, filerAddress := range []string{"", g1} {
-		env, cancel := discoveryEnv(master.leader, 3*time.Second)
-		defer cancel()
-		env.SetNoLock(true)
-		*env.option.FilerGroup = "g1"
-		env.option.FilerAddress = pb.ServerAddress(filerAddress)
+	for filerGroup, address := range master.filers {
+		for _, filerAddress := range []string{"", address} {
+			env, cancel := discoveryEnv(master.leader, 3*time.Second)
+			defer cancel()
+			env.SetNoLock(true)
+			*env.option.FilerGroup = filerGroup
+			env.option.FilerAddress = pb.ServerAddress(filerAddress)
 
-		var output bytes.Buffer
-		err := (&commandVolumeFsck{}).Do([]string{"-reallyDeleteFromVolume"}, env, &output)
-		if err == nil || !strings.Contains(err.Error(), `it is of filer group "g1"`) {
-			t.Errorf("shell with filer %q: %v\n%s", filerAddress, err, output.String())
+			var output bytes.Buffer
+			err := (&commandVolumeFsck{}).Do([]string{"-reallyDeleteFromVolume"}, env, &output)
+			if err == nil || !strings.Contains(err.Error(), "older version") {
+				t.Errorf("shell of group %q with filer %q: %v\n%s", filerGroup, filerAddress, err, output.String())
+			}
 		}
 	}
 }
