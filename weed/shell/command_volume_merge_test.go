@@ -37,6 +37,14 @@ func (s *sliceNeedleStream) Err() error {
 	return nil
 }
 
+func withHistory(streams ...needleStream) (histories []*keyHistoryStream) {
+	keys := make(mergedKeys)
+	for i, stream := range streams {
+		histories = append(histories, &keyHistoryStream{needleStream: stream, bit: 1 << i, keys: keys})
+	}
+	return histories
+}
+
 func TestEvaluateMergedVolume(t *testing.T) {
 	const vid = needle.VolumeId(7)
 	a, b := pb.ServerAddress("a:8080"), pb.ServerAddress("b:8080")
@@ -78,7 +86,7 @@ func TestMergeNeedleStreamsOrdersByTimestamp(t *testing.T) {
 	}}
 
 	var got []uint64
-	err := mergeNeedleStreams([]needleStream{streamA, streamB, streamC}, func(_ int, n *needle.Needle) error {
+	err := mergeNeedleStreams(withHistory(streamA, streamB, streamC), func(_ int, n *needle.Needle) error {
 		got = append(got, uint64(n.Id))
 		return nil
 	})
@@ -116,7 +124,7 @@ func TestMergeNeedleStreamsDoesNotDeduplicateAcrossWindows(t *testing.T) {
 		ts uint64
 	}
 	var got []seenNeedle
-	err := mergeNeedleStreams([]needleStream{streamA, streamB}, func(_ int, n *needle.Needle) error {
+	err := mergeNeedleStreams(withHistory(streamA, streamB), func(_ int, n *needle.Needle) error {
 		got = append(got, seenNeedle{id: uint64(n.Id), ts: needleTimestamp(n)})
 		return nil
 	})
@@ -168,7 +176,7 @@ func TestMergeNeedleStreamsSameStreamDuplicates(t *testing.T) {
 		ts uint64
 	}
 	var got []seenNeedle
-	err := mergeNeedleStreams([]needleStream{streamA, streamB}, func(_ int, n *needle.Needle) error {
+	err := mergeNeedleStreams(withHistory(streamA, streamB), func(_ int, n *needle.Needle) error {
 		got = append(got, seenNeedle{id: uint64(n.Id), ts: needleTimestamp(n)})
 		return nil
 	})
@@ -201,7 +209,7 @@ func TestMergeNeedleStreamsWithEmptyStream(t *testing.T) {
 	}}
 
 	var got []uint64
-	err := mergeNeedleStreams([]needleStream{streamA, streamB, streamC}, func(_ int, n *needle.Needle) error {
+	err := mergeNeedleStreams(withHistory(streamA, streamB, streamC), func(_ int, n *needle.Needle) error {
 		got = append(got, uint64(n.Id))
 		return nil
 	})
@@ -237,7 +245,7 @@ func TestMergeNeedleStreamsComplexDuplication(t *testing.T) {
 		ts uint64
 	}
 	var got []resultNeedle
-	err := mergeNeedleStreams([]needleStream{streamA, streamB, streamC}, func(_ int, n *needle.Needle) error {
+	err := mergeNeedleStreams(withHistory(streamA, streamB, streamC), func(_ int, n *needle.Needle) error {
 		got = append(got, resultNeedle{id: uint64(n.Id), ts: needleTimestamp(n)})
 		return nil
 	})
@@ -294,7 +302,7 @@ func TestMergeNeedleStreamsTimeWindowDeduplication(t *testing.T) {
 		ts uint64
 	}
 	var got []resultNeedle
-	err := mergeNeedleStreams([]needleStream{streamA, streamB, streamC}, func(_ int, n *needle.Needle) error {
+	err := mergeNeedleStreams(withHistory(streamA, streamB, streamC), func(_ int, n *needle.Needle) error {
 		got = append(got, resultNeedle{id: uint64(n.Id), ts: needleTimestamp(n)})
 		return nil
 	})
@@ -333,7 +341,7 @@ func TestMergeNeedleStreamsSingleStream(t *testing.T) {
 	}}
 
 	var got []uint64
-	err := mergeNeedleStreams([]needleStream{streamA}, func(_ int, n *needle.Needle) error {
+	err := mergeNeedleStreams(withHistory(streamA), func(_ int, n *needle.Needle) error {
 		got = append(got, uint64(n.Id))
 		return nil
 	})
@@ -358,7 +366,7 @@ func TestMergeNeedleStreamsLargeIDs(t *testing.T) {
 	}}
 
 	var got []uint64
-	err := mergeNeedleStreams([]needleStream{streamA, streamB}, func(_ int, n *needle.Needle) error {
+	err := mergeNeedleStreams(withHistory(streamA, streamB), func(_ int, n *needle.Needle) error {
 		got = append(got, uint64(n.Id))
 		return nil
 	})
@@ -393,9 +401,9 @@ func TestMergeNeedleStreamsKeepsNewestOfVacuumedSources(t *testing.T) {
 		},
 	} {
 		got := make(map[types.NeedleId]uint64)
-		err := mergeNeedleStreams([]needleStream{
+		err := mergeNeedleStreams(withHistory(
 			&sliceNeedleStream{needles: tc.a}, &sliceNeedleStream{needles: tc.b},
-		}, func(_ int, n *needle.Needle) error {
+		), func(_ int, n *needle.Needle) error {
 			got[n.Id] = n.AppendAtNs / uint64(time.Second)
 			return nil
 		})
@@ -405,43 +413,93 @@ func TestMergeNeedleStreamsKeepsNewestOfVacuumedSources(t *testing.T) {
 	}
 }
 
-func TestMergeNeedleStreamsDuplicateWindow(t *testing.T) {
-	write := func(seconds uint64) *needle.Needle {
-		return &needle.Needle{Id: 1, Size: 10, AppendAtNs: seconds * uint64(time.Second)}
+func TestMergeNeedleStreamsSkipsCopies(t *testing.T) {
+	record := func(seconds uint64, data string) *needle.Needle {
+		n := &needle.Needle{Id: 1, AppendAtNs: seconds * uint64(time.Second)}
+		if data != "" {
+			n.Size, n.DataSize, n.Checksum = types.Size(len(data)+5), uint32(len(data)), needle.NewCRC([]byte(data))
+		}
+		return n
 	}
-	remove := func(seconds uint64) *needle.Needle {
-		return &needle.Needle{Id: 1, AppendAtNs: seconds * uint64(time.Second)}
-	}
+	const empty = "" // a delete, or an empty write if it is the source's first record
 	for name, tc := range map[string]struct {
-		a, b []*needle.Needle
-		want []uint64
+		sources [][]*needle.Needle
+		want    []uint64
 	}{
-		"an overwrite does not extend the window": {
-			a:    []*needle.Needle{write(100), write(104)},
-			b:    []*needle.Needle{write(101), write(108)},
-			want: []uint64{100, 104, 108},
+		"a copy after the next write": {
+			sources: [][]*needle.Needle{
+				{record(100, "v1"), record(101, "v2")},
+				{record(102, "v1")},
+			},
+			want: []uint64{100, 101},
 		},
-		"a delete soon after another source's write": {
-			a:    []*needle.Needle{write(100), write(104)},
-			b:    []*needle.Needle{write(101), remove(105)},
-			want: []uint64{100, 104, 105},
+		"different writes close together": {
+			sources: [][]*needle.Needle{
+				{record(100, "v1")},
+				{record(101, "v1"), record(103, "v2")},
+			},
+			want: []uint64{100, 103},
 		},
-		"a write soon after another source's delete": {
-			a:    []*needle.Needle{write(100), remove(102)},
-			b:    []*needle.Needle{write(101), write(103)},
+		"a copy after a delete its source missed": {
+			sources: [][]*needle.Needle{
+				{record(100, "v1"), record(101, empty)},
+				{record(102, "v1")},
+			},
+			want: []uint64{100, 101},
+		},
+		"a new write after a delete its source missed": {
+			sources: [][]*needle.Needle{
+				{record(100, "v1"), record(102, empty)},
+				{record(101, "v1"), record(103, "v2")},
+			},
+			want: []uint64{100, 102, 103},
+		},
+		"the same data written again after a delete": {
+			sources: [][]*needle.Needle{
+				{record(100, "v1")},
+				{record(101, "v1"), record(102, empty), record(103, "v1")},
+			},
 			want: []uint64{100, 102, 103},
 		},
 		"a delete on both sources": {
-			a:    []*needle.Needle{write(100), remove(102)},
-			b:    []*needle.Needle{write(101), remove(103)},
+			sources: [][]*needle.Needle{
+				{record(100, "v1"), record(102, empty)},
+				{record(101, "v1"), record(103, empty)},
+			},
 			want: []uint64{100, 102},
 		},
+		"a second delete after a write both sources have": {
+			sources: [][]*needle.Needle{
+				{record(100, "v1"), record(101, empty), record(102, "v2")},
+				{record(100, "v1"), record(103, "v2"), record(104, empty)},
+			},
+			want: []uint64{100, 101, 102, 104},
+		},
+		"a delete after an empty write": {
+			sources: [][]*needle.Needle{
+				{record(101, empty)},
+				{record(100, "v1"), record(103, empty)},
+			},
+			want: []uint64{100, 101, 103},
+		},
+		"a copy of a write that was skipped as older": {
+			sources: [][]*needle.Needle{
+				{record(103, "v2")},
+				{{Id: 2, AppendAtNs: 200 * uint64(time.Second)}, record(100, "v1")},
+				{{Id: 3, AppendAtNs: 201 * uint64(time.Second)}, record(104, "v1")},
+			},
+			want: []uint64{103},
+		},
 	} {
+		var sources []needleStream
+		for _, needles := range tc.sources {
+			sources = append(sources, &sliceNeedleStream{needles: needles})
+		}
 		var got []uint64
-		err := mergeNeedleStreams([]needleStream{
-			&sliceNeedleStream{needles: tc.a}, &sliceNeedleStream{needles: tc.b},
-		}, func(_ int, n *needle.Needle) error {
-			got = append(got, n.AppendAtNs/uint64(time.Second))
+		err := mergeNeedleStreams(withHistory(sources...), func(_ int, n *needle.Needle) error {
+			if n.Id == 1 {
+				got = append(got, n.AppendAtNs/uint64(time.Second))
+			}
 			return nil
 		})
 		if err != nil || !reflect.DeepEqual(got, tc.want) {
@@ -470,7 +528,7 @@ func TestMergeNeedleStreamsRefusesRecordWithoutTimestamp(t *testing.T) {
 			&sliceNeedleStream{needles: []*needle.Needle{put(1, 101), {Id: 1}}},
 		},
 	} {
-		err := mergeNeedleStreams(streams, func(int, *needle.Needle) error { return nil })
+		err := mergeNeedleStreams(withHistory(streams...), func(int, *needle.Needle) error { return nil })
 		if err == nil || !strings.Contains(err.Error(), "no timestamp") {
 			t.Errorf("%s: got %v, want a refusal", name, err)
 		}
@@ -488,7 +546,7 @@ func TestMergeNeedleStreamsLastModifiedFallback(t *testing.T) {
 	}}
 
 	var got []uint64
-	err := mergeNeedleStreams([]needleStream{streamA, streamB}, func(_ int, n *needle.Needle) error {
+	err := mergeNeedleStreams(withHistory(streamA, streamB), func(_ int, n *needle.Needle) error {
 		got = append(got, uint64(n.Id))
 		return nil
 	})
@@ -760,7 +818,7 @@ func TestWriteMergedNeedleSizeZeroRecords(t *testing.T) {
 		{needleStream: &sliceNeedleStream{needles: streamB}, bit: 1 << 1, keys: keys},
 	}
 	client := &mergeTargetClient{}
-	err := mergeNeedleStreams([]needleStream{histories[0], histories[1]}, func(streamIndex int, n *needle.Needle) error {
+	err := mergeNeedleStreams(histories, func(streamIndex int, n *needle.Needle) error {
 		return keys.writeMergedNeedle(client, 5, needle.GetCurrentVersion(), n, histories[streamIndex].hadKey)
 	})
 	if err != nil {

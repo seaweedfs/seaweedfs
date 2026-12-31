@@ -161,12 +161,10 @@ func (c *commandVolumeMerge) Do(args []string, commandEnv *CommandEnv, writer io
 
 	keys := make(mergedKeys)
 	histories := make([]*keyHistoryStream, 0, len(replicas))
-	sources := make([]needleStream, 0, len(replicas))
 	for i, replica := range replicas {
 		server := pb.NewServerAddressFromDataNode(replica.location.dataNode)
 		history := &keyHistoryStream{needleStream: startTailNeedleStream(commandEnv.option.GrpcDialOption, volumeId, server, done), bit: 1 << i, keys: keys}
 		histories = append(histories, history)
-		sources = append(sources, history)
 	}
 
 	mergeErr := operation.WithVolumeServerClient(false, targetServer, commandEnv.option.GrpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
@@ -174,7 +172,7 @@ func (c *commandVolumeMerge) Do(args []string, commandEnv *CommandEnv, writer io
 		if version == 0 {
 			version = needle.GetCurrentVersion()
 		}
-		return mergeNeedleStreams(sources, func(streamIndex int, n *needle.Needle) error {
+		return mergeNeedleStreams(histories, func(streamIndex int, n *needle.Needle) error {
 			return keys.writeMergedNeedle(client, volumeId, version, n, histories[streamIndex].hadKey)
 		})
 	})
@@ -336,6 +334,7 @@ type needleMergeItem struct {
 	streamIndex int
 	needle      *needle.Needle
 	timestamp   uint64
+	isDelete    bool
 }
 
 type needleMergeHeap []needleMergeItem
@@ -359,29 +358,57 @@ func (h *needleMergeHeap) Pop() any {
 	return item
 }
 
-// keptRecord is the last record kept for a key. windowStart is the timestamp
-// of the record that opened the key's current deduplication window.
-type keptRecord struct {
-	streamIndex int
-	timestamp   uint64
-	windowStart uint64
-	isEmpty     bool
+// recordContent tells the records of one key apart. The replicas of a write
+// share its modified time and data. A delete has neither.
+type recordContent struct {
+	lastModified uint64
+	dataSize     uint32
+	checksum     needle.CRC
+	cookie       types.Cookie
+	isDelete     bool
 }
 
-// supersedes reports whether item, a record of the same key, is to be skipped:
-// it comes from another source and is older, or a duplicate. A delete, which is
-// empty, and a write are never duplicates of each other.
-func (r keptRecord) supersedes(item needleMergeItem) bool {
-	if r.streamIndex == item.streamIndex {
-		return false
-	}
-	if item.timestamp < r.timestamp {
-		return true
-	}
-	return r.isEmpty == (item.needle.Size == 0) && item.timestamp <= r.windowStart+uint64(mergeDeduplicationWindowNs)
+// mergedRecord is a record of a key and the bits of the sources that returned it.
+type mergedRecord struct {
+	recordContent
+	timestamp uint64
+	sources   uint64
 }
 
-func mergeNeedleStreams(streams []needleStream, consume func(int, *needle.Needle) error) error {
+// keyRecords holds the recent records of one key in order, the last one kept
+// at the end.
+type keyRecords []mergedRecord
+
+// add reports whether to keep record. It is skipped if it is another source's
+// copy of a known record, or older than the last one kept.
+func (records keyRecords) add(record mergedRecord) (keyRecords, bool) {
+	const window = uint64(mergeDeduplicationWindowNs)
+
+	// A source returns the records of a key in order, so this one can only be a
+	// copy of a record after the last one the source returned.
+	next := len(records)
+	for next > 0 && records[next-1].sources&record.sources == 0 {
+		next--
+	}
+	for i := next; i < len(records); i++ {
+		known := &records[i]
+		if known.recordContent == record.recordContent &&
+			record.timestamp <= known.timestamp+window && known.timestamp <= record.timestamp+window {
+			known.sources |= record.sources
+			return records, false
+		}
+	}
+
+	if last := len(records) - 1; last >= 0 && record.timestamp < records[last].timestamp && records[last].sources&record.sources == 0 {
+		return slices.Insert(records, last, record), false
+	}
+	for len(records) > 0 && records[0].timestamp+window < record.timestamp {
+		records = records[1:]
+	}
+	return append(records, record), true
+}
+
+func mergeNeedleStreams(streams []*keyHistoryStream, consume func(int, *needle.Needle) error) error {
 	h := &needleMergeHeap{}
 	heap.Init(h)
 
@@ -394,7 +421,7 @@ func mergeNeedleStreams(streams []needleStream, consume func(int, *needle.Needle
 		if timestamp == 0 {
 			return fmt.Errorf("a record of needle %d has no timestamp to merge by", n.Id)
 		}
-		heap.Push(h, needleMergeItem{streamIndex: streamIndex, needle: n, timestamp: timestamp})
+		heap.Push(h, needleMergeItem{streamIndex: streamIndex, needle: n, timestamp: timestamp, isDelete: n.Size == 0 && streams[streamIndex].hadKey})
 		return nil
 	}
 
@@ -405,24 +432,20 @@ func mergeNeedleStreams(streams []needleStream, consume func(int, *needle.Needle
 	}
 
 	// A vacuumed source is in key order, not in timestamp order, so a record is
-	// compared with the last one kept for its key.
-	lastKept := make(map[types.NeedleId]keptRecord)
+	// compared with the others of its key.
+	recordsByKey := make(map[types.NeedleId]keyRecords)
 
 	for h.Len() > 0 {
 		item := heap.Pop(h).(needleMergeItem)
-		last, exists := lastKept[item.needle.Id]
-		if !exists || !last.supersedes(item) {
-			windowStart := last.windowStart
-			if item.timestamp > windowStart+uint64(mergeDeduplicationWindowNs) {
-				windowStart = item.timestamp
-			}
-			lastKept[item.needle.Id] = keptRecord{
-				streamIndex: item.streamIndex,
-				timestamp:   item.timestamp,
-				windowStart: windowStart,
-				isEmpty:     item.needle.Size == 0,
-			}
-			if err := consume(item.streamIndex, item.needle); err != nil {
+		n := item.needle
+		content := recordContent{isDelete: true}
+		if !item.isDelete {
+			content = recordContent{lastModified: n.LastModified, dataSize: n.DataSize, checksum: n.Checksum, cookie: n.Cookie}
+		}
+		records, keep := recordsByKey[n.Id].add(mergedRecord{recordContent: content, timestamp: item.timestamp, sources: streams[item.streamIndex].bit})
+		recordsByKey[n.Id] = records
+		if keep {
+			if err := consume(item.streamIndex, n); err != nil {
 				return err
 			}
 		}
