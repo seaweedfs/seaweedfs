@@ -136,6 +136,13 @@ func isTooRecent(entry *filer_pb.Entry, cutoff time.Time) bool {
 	return !cutoff.IsZero() && entry != nil && entry.Attributes != nil && entry.Attributes.Mtime > cutoff.Unix()
 }
 
+// storedTooRecent is isTooRecent for a metadata change, which can keep the
+// entry's mtime: the filer stamps every update it stores. An entry stored before
+// that stamp existed has only its mtime.
+func storedTooRecent(entry *filer_pb.Entry, cutoff time.Time) bool {
+	return isTooRecent(entry, cutoff) || !cutoff.IsZero() && entry.GetCommitTsNs() > cutoff.UnixNano()
+}
+
 type VerifyResult struct {
 	dirCount      atomic.Int64
 	fileCount     atomic.Int64
@@ -470,7 +477,7 @@ func compareDirectory(ctx context.Context,
 				if isTooRecent(entryA, cutoffTime) || isTooRecent(entryB, cutoffTime) {
 					result.skippedRecent.Add(1)
 				} else {
-					compareEntries(dirA, entryA, entryB, result)
+					compareEntries(dirA, entryA, entryB, cutoffTime, result)
 				}
 			} else {
 				// type mismatch: one is dir, other is file
@@ -527,7 +534,7 @@ func compareDirectory(ctx context.Context,
 	return nil
 }
 
-func compareEntries(dir string, entryA, entryB *filer_pb.Entry, result *VerifyResult) {
+func compareEntries(dir string, entryA, entryB *filer_pb.Entry, cutoffTime time.Time, result *VerifyResult) {
 	result.fileCount.Add(1)
 
 	sizeA := filer.FileSize(entryA)
@@ -548,9 +555,20 @@ func compareEntries(dir string, entryA, entryB *filer_pb.Entry, result *VerifyRe
 		reportDiff(diffChunkReorder, dir, entryA, entryB, result)
 	}
 
-	if weakerRetention(entryA, entryB, time.Now()) {
-		reportDiff(diffRetention, dir, entryA, entryB, result)
+	compareObjectLock(dir, entryA, entryB, cutoffTime, result)
+}
+
+// compareObjectLock reports an object whose object lock on B protects less than
+// A's, unless either entry was stored after the cutoff.
+func compareObjectLock(dir string, entryA, entryB *filer_pb.Entry, cutoffTime time.Time, result *VerifyResult) {
+	if !weakerRetention(entryA, entryB, time.Now()) {
+		return
 	}
+	if storedTooRecent(entryA, cutoffTime) || storedTooRecent(entryB, cutoffTime) {
+		result.skippedRecent.Add(1)
+		return
+	}
+	reportDiff(diffRetention, dir, entryA, entryB, result)
 }
 
 // latestVersionKeys are the extended attributes of a .versions directory that
@@ -565,8 +583,8 @@ var latestVersionKeys = []string{
 // pointer differs between A and B. The pointer lives in the directory's
 // extended attributes, and filer.sync carries a change of it as an in-place
 // update, so B can keep an older pointer while every version file matches.
-// A difference counts as too recent when either directory, or the version
-// either pointer names, was modified after the cutoff.
+// A difference counts as too recent when either directory was stored, or the
+// version either pointer names was modified, after the cutoff.
 func compareLatestVersion(dir string, entryA, entryB *filer_pb.Entry, cutoffTime time.Time, result *VerifyResult) {
 	same := true
 	for _, key := range latestVersionKeys {
@@ -582,13 +600,13 @@ func compareLatestVersion(dir string, entryA, entryB *filer_pb.Entry, cutoffTime
 	reportDiff(diffPointer, dir, entryA, entryB, result)
 }
 
-// latestVersionTooRecent reports whether a .versions directory or the version
-// its pointer names, by the mtime the pointer caches, is past cutoff.
+// latestVersionTooRecent reports whether a .versions directory was stored, or the
+// version its pointer names, by the mtime the pointer caches, is past cutoff.
 func latestVersionTooRecent(entry *filer_pb.Entry, cutoff time.Time) bool {
 	if cutoff.IsZero() {
 		return false
 	}
-	if isTooRecent(entry, cutoff) {
+	if storedTooRecent(entry, cutoff) {
 		return true
 	}
 	mtime, err := strconv.ParseInt(string(entry.GetExtended()[s3_constants.ExtLatestVersionMtimeKey]), 10, 64)

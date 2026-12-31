@@ -1085,3 +1085,66 @@ func TestVerifySyncRetentionWeakerOnB(t *testing.T) {
 		})
 	}
 }
+
+// TestVerifySyncMetadataChangeAfterCutoff confirms that a pointer or a
+// retention changed after the cutoff is skipped, although the change moves no
+// mtime past it: the entry's commit stamp tells.
+func TestVerifySyncMetadataChangeAfterCutoff(t *testing.T) {
+	cutoff := time.Now().Add(-time.Hour)
+	before, after := cutoff.Add(-time.Hour), cutoff.Add(time.Minute)
+
+	entry := func(name string, isDirectory bool, storedAt time.Time, extended map[string]string) *filer_pb.Entry {
+		e := &filer_pb.Entry{
+			Name:        name,
+			IsDirectory: isDirectory,
+			Attributes:  &filer_pb.FuseAttributes{Mtime: before.Unix()},
+			CommitTsNs:  storedAt.UnixNano(),
+			Extended:    map[string][]byte{},
+		}
+		for k, v := range extended {
+			e.Extended[k] = []byte(v)
+		}
+		return e
+	}
+	pointer := func(id string) map[string]string {
+		return map[string]string{
+			s3_constants.ExtLatestVersionIdKey:       id,
+			s3_constants.ExtLatestVersionFileNameKey: "v_" + id,
+			s3_constants.ExtLatestVersionMtimeKey:    strconv.FormatInt(before.Unix(), 10),
+		}
+	}
+	nullIsLatest := map[string]string{s3_constants.ExtNullVersionIsLatestKey: "true"}
+	retention := map[string]string{
+		s3_constants.ExtObjectLockModeKey:     s3_constants.RetentionModeCompliance,
+		s3_constants.ExtRetentionUntilDateKey: strconv.FormatInt(time.Now().Add(24*time.Hour).Unix(), 10),
+	}
+
+	for _, tc := range []struct {
+		name  string
+		isDir bool
+		a, b  map[string]string
+	}{
+		{"doc.versions", true, nullIsLatest, pointer("1")}, // a PUT with versioning suspended
+		{"doc.versions", true, pointer("1"), pointer("2")}, // a delete of the latest version
+		{"obj", false, retention, nil},
+	} {
+		for _, storedAt := range []time.Time{before, after} {
+			clientA := &verifyTestFilerClient{entriesByDir: map[string][]*filer_pb.Entry{"/": {entry(tc.name, tc.isDir, storedAt, tc.a)}}}
+			clientB := &verifyTestFilerClient{entriesByDir: map[string][]*filer_pb.Entry{"/": {entry(tc.name, tc.isDir, before, tc.b)}}}
+			result := &VerifyResult{}
+			if err := compareDirectory(context.Background(), clientA, clientB,
+				"/", "/", true, cutoff, make(chan struct{}, verifySyncConcurrency), result); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			wantReported, wantSkipped := int64(1), int64(0)
+			if storedAt == after {
+				wantReported, wantSkipped = 0, 1
+			}
+			reported := result.latestVersion.Load() + result.retention.Load()
+			if skipped := result.skippedRecent.Load(); reported != wantReported || skipped != wantSkipped {
+				t.Errorf("%s %v, stored after the cutoff %v: reported %d, skipped %d, want %d, %d",
+					tc.name, tc.a, storedAt == after, reported, skipped, wantReported, wantSkipped)
+			}
+		}
+	}
+}
