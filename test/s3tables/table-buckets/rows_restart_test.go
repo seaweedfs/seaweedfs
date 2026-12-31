@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -89,6 +90,27 @@ func startMiniProcess(t *testing.T, args ...string) *miniProcess {
 	return m
 }
 
+// disableRowIngestJob keeps the worker of weed mini from committing rows on
+// its own. The admin server stores the setting, so it outlives a restart. It
+// needs -admin.ui, which serves the API.
+func (m *miniProcess) disableRowIngestJob(t *testing.T) {
+	t.Helper()
+	url := fmt.Sprintf("http://127.0.0.1:%d/api/plugin/job-types/s3tables_row_ingest/config", m.ports.admin)
+	require.Eventually(t, func() bool {
+		req, err := http.NewRequest(http.MethodPut, url, strings.NewReader(`{"adminRuntime":{"enabled":false}}`))
+		if err != nil {
+			return false
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return false
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode == http.StatusOK
+	}, 30*time.Second, 200*time.Millisecond, "the row ingest job was not disabled")
+}
+
 // Killing weed mini while puts stream in, then starting it again on the same
 // data, loses no acknowledged row: every row of every 200 reply is in a
 // published batch, read back from the channel entry, its pages and batches,
@@ -97,7 +119,8 @@ func TestRowIngestionSurvivesRestart(t *testing.T) {
 	if testing.Short() {
 		t.Skip("Skipping integration test in short mode")
 	}
-	mini := startMiniProcess(t)
+	mini := startMiniProcess(t, "-admin.ui=true")
+	mini.disableRowIngestJob(t) // a commit would take rows out of the channel
 	client := NewS3TablesClient(mini.s3Endpoint(), testRegion, testAccessKey, testSecretKey)
 	client.client.Timeout = 10 * time.Second
 	tbl := createIcebergRowsTable(t, client, "rows-restart")

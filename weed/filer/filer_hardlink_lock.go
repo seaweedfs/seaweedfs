@@ -103,6 +103,17 @@ func AllFirstLinkLocks(dir util.FullPath) (ids []HardLinkId) {
 // holds the one may wait for the other.
 const secondLinkWait = 10 * time.Second
 
+// BoundSecondLinkWait is ctx for the wait for a file's lock, which ends in time
+// if ctx holds another file by its link id. The locks of files by path come
+// before those, and in one order.
+func BoundSecondLinkWait(ctx context.Context) (context.Context, context.CancelFunc) {
+	others, _ := ctx.Value(heldLinksKey{}).([]heldLink)
+	if slices.ContainsFunc(others, func(link heldLink) bool { return IsHardLinkId([]byte(link.id)) }) {
+		return context.WithTimeout(ctx, secondLinkWait)
+	}
+	return ctx, func() {}
+}
+
 // HoldLink keeps the other filers on this store from changing a hard-linked
 // file until release. What is done with the returned context does not take the
 // lock again. Not inside a transaction of a store that isolates them, whose
@@ -171,11 +182,26 @@ func (f *Filer) HoldFirstLinks(ctx context.Context, ids []HardLinkId) (held cont
 	return held, release, nil
 }
 
-// HoldLinkOfName is HoldLink for the file that current, the row read at p, is a
-// name of. It returns the row as it is by then, nil if it is gone: what decides
-// whether to delete it is checked on that one.
+// HoldLinkOfName is HoldLink for the file that current, looked up at p, is a
+// name of. It returns what a lookup finds by then, nil if that is nothing: what
+// decides whether to write or delete it is checked on that one. A row that
+// expired during the wait is removed, and its link counted off.
 func (f *Filer) HoldLinkOfName(ctx context.Context, p util.FullPath, current *Entry) (held context.Context, row *Entry, release func(), err error) {
-	return f.Store.(*FilerStoreWrapper).holdLinkOfName(ctx, p, current)
+	if current == nil || len(current.HardLinkId) == 0 {
+		return ctx, current, func() {}, nil
+	}
+	held, row, release, err = f.Store.(*FilerStoreWrapper).holdLinkOfName(ctx, p, current)
+	if err != nil || row == nil || !listingExpired(row) {
+		return held, row, release, err
+	}
+	if row, err = f.FindEntryWithoutRemoteFetch(held, p); err == nil {
+		return held, row, release, nil
+	}
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return held, nil, release, nil
+	}
+	release()
+	return ctx, nil, func() {}, err
 }
 
 func (fsw *FilerStoreWrapper) holdLink(ctx context.Context, hardLinkId HardLinkId) (context.Context, func(), error) {
@@ -185,12 +211,8 @@ func (fsw *FilerStoreWrapper) holdLink(ctx context.Context, hardLinkId HardLinkI
 	others, _ := ctx.Value(heldLinksKey{}).([]heldLink)
 	release, held := func() {}, func() bool { return true }
 	if fsw.sharesLinkLock(ctx) {
-		lockCtx := ctx
-		if slices.ContainsFunc(others, func(link heldLink) bool { return IsHardLinkId([]byte(link.id)) }) {
-			var cancel context.CancelFunc
-			lockCtx, cancel = context.WithTimeout(ctx, secondLinkWait)
-			defer cancel()
-		}
+		lockCtx, cancel := BoundSecondLinkWait(ctx)
+		defer cancel()
 		var err error
 		if release, held, err = fsw.linkLock(lockCtx, hardLinkId); err != nil {
 			return ctx, func() {}, err

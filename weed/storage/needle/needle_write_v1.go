@@ -18,7 +18,7 @@ func writeNeedleV1(n *Needle, offset uint64, bytesBuffer *bytes.Buffer) (size Si
 	}
 	SizeToBytes(header[CookieSize+NeedleIdSize:CookieSize+NeedleIdSize+SizeSize], n.Size)
 	size = n.Size
-	actualSize = NeedleHeaderSize + int64(n.Size)
+	actualSize = GetActualSize(n.Size, Version1)
 	bytesBuffer.Write(header)
 	bytesBuffer.Write(n.Data)
 	padding := PaddingLength(n.Size, Version1)

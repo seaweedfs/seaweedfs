@@ -177,7 +177,7 @@ func WithMovedLink(ctx context.Context, oldPath util.FullPath) context.Context {
 type linkCountReadKey struct{}
 
 // WithLinkCountRead marks the context of a write of a hard-linked file with the
-// count that this filer, not a client or a peer, read before the write.
+// count that a filer on this store, not a client, read before the write.
 func WithLinkCountRead(ctx context.Context, count int32) context.Context {
 	return context.WithValue(ctx, linkCountReadKey{}, count)
 }

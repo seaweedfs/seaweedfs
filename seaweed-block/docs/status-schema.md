@@ -243,8 +243,8 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 | `Volumes[].WriteProfile.WriteCommitLockWaitOps` | uint64 | writes that waited for the commit lock |
 | `Volumes[].WriteProfile.WriteCommitLockWaitNanos` | uint64 | their total wait |
 | `Volumes[].WriteProfile.WALAppendWriteAtCalls` | uint64 | file WriteAt calls made by WAL appends |
-| `Volumes[].WriteProfile.WALAppendWriteAtBytes` | uint64 | their bytes |
-| `Volumes[].WriteProfile.WALAppendWriteAtMaxBytes` | uint64 | the largest of them |
+| `Volumes[].WriteProfile.WALAppendWriteAtBytes` | uint64 | their bytes, without the zeros that fill the last page of a record |
+| `Volumes[].WriteProfile.WALAppendWriteAtMaxBytes` | uint64 | the largest of them, also without those zeros |
 | `Volumes[].WriteProfile.WALAppendWrapCount` | uint64 | times the WAL append wrapped to the start of the log |
 | `Volumes[].WriteProfile.WALAppendPaddingBytes` | uint64 | padding bytes written at those wraps |
 | `Volumes[].WriteProfile.DirtyMapUpdateOps` | uint64 | dirty-map updates after writes |

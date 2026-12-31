@@ -27,13 +27,14 @@ import (
 //	dirStates.fileInode, fileInodeNs        dropped: the next lookup of the directory tells it.
 //	dirStates.sameAs, heldAs                dropped: a request in the inode without the path has
 //	                                        the directory looked up again.
-//	dirStates.moves, storedNs               dropped, as are dirMoves and dirMoved: the events
+//	dirStates.moves, storedNs, numberNs     dropped, as are dirMoves and dirMoved: the events
 //	                                        still to come move what is in a renamed directory.
 //	dirPaths                                rebuilt from dirStates and the primary path.
 //	wasCachedDirs, wasCachedOrder, wasCachedGen dropped: a hint for rebuilding dropped listings.
 //	lostNames                               crosses, and its second begins anew: the kernel still
 //	                                        resolves paths by the names lost during the handover.
 //	lostNamesSwept, lostNamesKept           dropped: the next lost name sweeps.
+//	changedNames, changedNamesSwept         dropped: lookups start without a cache.
 //	forgotten, forgottenInodes              cross when the importer retains them (-nfsExport):
 //	                                        a handle the NFS server holds resolves through them.
 //	elsewhere                               dropped: an event it waits for comes within moments. After

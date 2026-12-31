@@ -1,11 +1,15 @@
 package s3api
 
 import (
+	"context"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"github.com/stretchr/testify/require"
 )
@@ -91,4 +95,38 @@ func TestTablesIAMPolicyConditionKeys(t *testing.T) {
 	allowed, denied = server.EvaluateIAMPolicy(r, "s3tables:GetTable", table, &s3tables.PolicyContext{Namespace: "secret", TableName: "orders"})
 	require.False(t, allowed)
 	require.True(t, denied)
+}
+
+// A table bucket policy that names a role is for the role's sessions, but an Allow
+// there does not lift the limits of the policy a session was issued with.
+func TestTablePolicyForARoleKeepsTheSessionPolicy(t *testing.T) {
+	const role = "arn:aws:iam::" + defaultAccountID + ":role/app"
+	const bucket = "arn:aws:s3tables:us-east-1:" + defaultAccountID + ":bucket/warehouse"
+	manager := newTestSTSIntegrationManager(t)
+	require.NoError(t, manager.CreateRole(context.Background(), "", "app", &integration.RoleDefinition{}))
+	iam := &IdentityAccessManagement{isAuthEnabled: true, iamIntegration: NewS3IAMIntegration(manager, "")}
+	server := &S3ApiServer{iam: iam}
+	permitted := func(operation, sessionPolicy, bucketPolicy string) bool {
+		creds, _, err := NewSTSHandlers(manager.GetSTSService(), iam).prepareSTSCredentials(context.Background(), role, "", "session", nil, sessionPolicy, nil)
+		require.NoError(t, err)
+		r, err := newTestRequest(http.MethodPost, "http://s3.seaweedfs.test/", 0, nil)
+		require.NoError(t, err)
+		r.Header.Set("X-Amz-Security-Token", creds.SessionToken)
+		require.NoError(t, signRequestV4(r, creds.AccessKeyId, creds.SecretAccessKey))
+		identity, errCode := iam.AuthenticateRequest(r)
+		require.Equal(t, s3err.ErrNone, errCode)
+		r = r.WithContext(s3_constants.SetIdentityNameInContext(s3_constants.SetIdentityInContext(r.Context(), identity), identity.Name))
+		ctx := s3tables.NewManager().PolicyContext(r, "warehouse")
+		ctx.IdentityPolicy = func(action, resource string, ctx *s3tables.PolicyContext) (bool, bool) {
+			return server.EvaluateIAMPolicy(r, action, resource, ctx)
+		}
+		return s3tables.CheckPermissionWithContext(operation, identity.Name, "owner", bucketPolicy, bucket, ctx)
+	}
+	const allow = `{"Effect":"Allow","Principal":{"AWS":"` + role + `"},"Action":"s3tables:*","Resource":"*"}`
+	const deny = `{"Effect":"Deny","Principal":{"AWS":"` + role + `"},"Action":"s3tables:DeleteTableBucket","Resource":"*"}`
+	const onlyList = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3tables:ListNamespaces","Resource":"*"}]}`
+	require.True(t, permitted("DeleteTableBucket", "", `{"Statement":[`+allow+`]}`))
+	require.False(t, permitted("DeleteTableBucket", "", `{"Statement":[`+allow+`,`+deny+`]}`))
+	require.True(t, permitted("ListNamespaces", onlyList, `{"Statement":[`+allow+`]}`))
+	require.False(t, permitted("DeleteTableBucket", onlyList, `{"Statement":[`+allow+`]}`))
 }

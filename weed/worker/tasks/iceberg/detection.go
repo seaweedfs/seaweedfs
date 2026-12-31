@@ -579,7 +579,8 @@ func countDataManifests(manifests []iceberg.ManifestFile) int64 {
 }
 
 // countDataManifestsInScope counts, up to limit, the data manifests
-// rewriteManifests would merge under predicate.
+// rewriteManifests would merge under predicate: none when each is the only one
+// of its spec, for the merge would leave as many.
 func countDataManifestsInScope(
 	ctx context.Context,
 	filerClient filer_pb.SeaweedFilerClient,
@@ -592,6 +593,7 @@ func countDataManifestsInScope(
 	specsByID := specByID(meta)
 	schema := manifestSchema(meta)
 	var count int64
+	specsInScope := make(map[int32]bool)
 	for _, mf := range manifests {
 		if mf.ManifestContent() != iceberg.ManifestContentData {
 			continue
@@ -613,10 +615,14 @@ func countDataManifestsInScope(
 			return 0, err
 		}
 		if inScope {
-			if count++; count >= limit {
-				break
+			specsInScope[mf.PartitionSpecID()] = true
+			if count++; count >= limit && count > int64(len(specsInScope)) {
+				return count, nil
 			}
 		}
+	}
+	if count <= int64(len(specsInScope)) {
+		return 0, nil
 	}
 	return count, nil
 }
@@ -770,7 +776,7 @@ func compactionEligibility(
 	}
 	targetSize := compactionTargetSizeForPlan(config, rewritePlan)
 	bins := buildPlannedCompactionBins(candidateEntries, targetSize, minInputFiles, meta, rewritePlan)
-	heavyBins, err := buildDeleteHeavyBins(heavyEntries, dvs, targetSize, compactionInputCapForPlan(config, rewritePlan), meta, rewritePlan, bucketName, dataPath)
+	heavyBins, err := buildDeleteHeavyBins(heavyEntries, dvs, targetSize, deleteHeavyInputCapForPlan(config, rewritePlan), meta, rewritePlan, bucketName, dataPath)
 	if err != nil {
 		return false, time.Time{}, err
 	}

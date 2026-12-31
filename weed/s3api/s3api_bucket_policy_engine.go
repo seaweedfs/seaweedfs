@@ -3,11 +3,13 @@ package s3api
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
 
 // BucketPolicyEngine wraps the policy_engine to provide bucket policy evaluation
@@ -156,6 +158,7 @@ func (bpe *BucketPolicyEngine) EvaluatePolicy(bucket, object, action, principal 
 		ObjectEntry:  objectEntry,
 		ObjectUnread: objectEntry == nil && object != "" && object != "/",
 	}
+	args.SessionOwners, _ = claims[s3_constants.SessionOwnersClaim].([]string)
 
 	// glog.V(4).Infof("EvaluatePolicy [Wrapper]: bucket=%s, resource=%s, action=%s, principal=%s",
 	// 	bucket, resource, s3Action, principal)
@@ -165,6 +168,7 @@ func (bpe *BucketPolicyEngine) EvaluatePolicy(bucket, object, action, principal 
 		args.OriginalGrantConditions = policy_engine.OriginalGrantConditionsFromRequest(r)
 		args.Conditions = bpe.engine.ExtractConditionValuesFromRequest(r)
 		addEmptyListPrefix(args.Conditions, r, Action(action))
+		maps.Copy(args.Conditions, conditionalWriteKeys(r, s3Action))
 
 		// Extract principal-related variables (aws:username, etc.) from principal ARN
 		principalVars := principalVariables(principal, claims)

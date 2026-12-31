@@ -987,6 +987,15 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 			// context and no commit deadline.
 			if flushStatus := wfs.doFlush(context.Background(), fh, oldEntry.Attributes.Uid, oldEntry.Attributes.Gid, false, 0); flushStatus != fuse.OK {
 				glog.Warningf("dir Rename %s: flush before rename failed: %v", oldPath, flushStatus)
+				if flushStatus == fuse.EIO {
+					if left, _ := wfs.leftName(ctx, fh, oldPath); left {
+						// Another client has renamed or removed the file. The event
+						// that says so is not waited for: it may need the kernel's
+						// lock on the directory, which this request holds.
+						wfs.inodeToPath.NoteChanged(oldPath)
+						return fuse.ENOENT
+					}
+				}
 				return flushStatus
 			}
 		}
@@ -1091,6 +1100,9 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 		} else if failed = renameRefusal(err, request); failed == fuse.EIO {
 			// A transport error or a lost reply: the rename may have run.
 			wfs.fhMap.MarkInodeRenamed(sourceInode, true)
+		} else if failed == fuse.ENOENT {
+			// The event that takes the name away is still to come.
+			wfs.inodeToPath.NoteChanged(oldPath)
 		}
 		return err
 	}()
@@ -1463,7 +1475,7 @@ func (wfs *WFS) moveRenamedLocally(oldPath, newPath util.FullPath, event *filer_
 	var stamped *FileHandle
 	var stampBefore int64
 	if inode, found := wfs.inodeToPath.GetInode(oldPath); found && (fileInode == 0 || inode == fileInode) {
-		wfs.inodeToPath.NoteStored(inode, stamp)
+		wfs.inodeToPath.NoteStored(inode, stored.GetAttributes().GetInode(), stamp)
 		if fh, open := wfs.fhMap.FindFileHandle(inode); open {
 			stamped, stampBefore = fh, fh.renamedTsNs.Swap(stamp)
 		}

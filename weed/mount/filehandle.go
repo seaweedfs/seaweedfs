@@ -135,6 +135,9 @@ type FileHandle struct {
 	// nanoseconds, or zero once the filer has stored the file at its name
 	// since: see awaitTakenName.
 	openedToWrite atomic.Int64
+	// opensToWrite counts the opens for writing that are not in openedToWrite yet,
+	// as the filer is asked: an event does not end the handle meanwhile.
+	opensToWrite atomic.Int32
 	// dirSaved is closed once the times are saved that the file's create gave
 	// its directory, when its flushes wait for that: see awaitDirSaved.
 	dirSaved atomic.Value // <-chan struct{}
@@ -445,15 +448,17 @@ func (fh *FileHandle) installStoredChunks(stored, sent *filer_pb.Entry) {
 // adoptIdentity gives the handle's file the inode number and the creation time
 // that an acknowledged create left it with. They are not those the create sent
 // when it went over another client's file (see createAgain): the filer keeps
-// that file's, and later events name the file by them.
+// that file's, and later events name the file by them. The link count is not
+// the one sent either when another name went meanwhile: the next flush would
+// bring that one back.
 func (fh *FileHandle) adoptIdentity(stored *filer_pb.Entry) {
 	was := stored.GetAttributes()
-	if number, crtime, _ := fh.fileIdentity(); was.GetInode() == 0 || number == was.Inode && crtime == was.Crtime {
-		return
-	}
 	fh.UpdateEntry(func(e *filer_pb.Entry) {
-		if e.Attributes != nil {
+		if was.GetInode() != 0 && e.Attributes != nil {
 			e.Attributes.Inode, e.Attributes.Crtime = was.Inode, was.Crtime
+		}
+		if len(e.HardLinkId) > 0 && bytes.Equal(e.HardLinkId, stored.GetHardLinkId()) {
+			e.HardLinkCounter = stored.HardLinkCounter
 		}
 	})
 }

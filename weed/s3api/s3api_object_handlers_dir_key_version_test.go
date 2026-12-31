@@ -369,46 +369,311 @@ func TestCopyOfADirectoryKeyStoredAsAVersionOntoItself(t *testing.T) {
 	}
 }
 
-// The PUT of a version does not wait for a copy of the key onto itself. One that is
-// stored while the copy runs stays what the key holds.
-func TestCopyOfADirectoryKeyOntoItselfLeavesAVersionStoredMeanwhile(t *testing.T) {
-	for name, source := range map[string]string{"the marker": "/b/dir/", "the null version": "/b/dir/?versionId=null"} {
+// lockDirKeyBucket turns on object lock in the bucket, with a default retention.
+func lockDirKeyBucket(s3a *S3ApiServer) {
+	s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningEnabled, ObjectLockConfig: &ObjectLockConfiguration{
+		ObjectLockEnabled: s3_constants.ObjectLockEnabled,
+		Rule:              &ObjectLockRule{DefaultRetention: &DefaultRetention{Mode: s3_constants.RetentionModeCompliance, Days: 1, DaysSet: true}},
+	}})
+}
+
+// markerOverAVersion are the two writes of a marker with a retention that replace the
+// version a key holds.
+var markerOverAVersion = map[string]func(t *testing.T, s3a *S3ApiServer) *httptest.ResponseRecorder{
+	"PUT": func(t *testing.T, s3a *S3ApiServer) *httptest.ResponseRecorder {
+		return dirKeyRequest(t, s3a.PutObjectHandler, http.MethodPut, "dir/", "", "small")
+	},
+	"copy of the null version": func(t *testing.T, s3a *S3ApiServer) *httptest.ResponseRecorder {
+		return copyOntoItself(s3a, "dir/", map[string]string{"X-Amz-Copy-Source": "/b/dir/?versionId=null",
+			"X-Amz-Object-Lock-Mode": s3_constants.RetentionModeCompliance, "X-Amz-Object-Lock-Retain-Until-Date": time.Now().Add(time.Hour).UTC().Format(time.RFC3339)})
+	},
+}
+
+// A marker was stored first and made current next. When the second step failed, its
+// retention refused the retry, so the key kept the version.
+func TestRetryOfALockedMarkerOverAVersion(t *testing.T) {
+	for name, write := range markerOverAVersion {
 		t.Run(name, func(t *testing.T) {
 			s3a, f := newVersionedDirKeyServer(t)
 			putDirKeyBody(t, s3a, "dir/", "small")
-			if name == "the null version" {
-				putDirKeyBody(t, s3a, "dir/", largeBody(2200))
-			}
-			stored := func() map[string]*filer_pb.Entry {
-				entries := map[string]*filer_pb.Entry{}
-				for key, entry := range f.entries {
-					entries[key] = proto.Clone(entry).(*filer_pb.Entry)
-				}
-				return entries
-			}
+			version := putDirKeyBody(t, s3a, "dir/", largeBody(2200))
+			lockDirKeyBucket(s3a)
 			f.mu.Lock()
-			before := stored()
+			f.txnErr, f.txnNoApply = status.Error(codes.Unknown, "store error"), true
 			f.mu.Unlock()
-			version := putDirKeyBody(t, s3a, "dir/", largeBody(3600))
+			requireS3Error(t, write(t, s3a), s3err.ErrInternalError)
+			requireDirKeyReads(t, s3a, "dir/", "", largeBody(2200), version)
+
 			f.mu.Lock()
-			after := stored()
-			f.entries = before
-			f.beforeUpdate = func() {
-				for key, entry := range after {
-					if strings.HasPrefix(key, "/buckets/b/dir/.versions") {
-						f.entries[key] = entry
+			f.txnErr, f.txnNoApply = nil, false
+			f.mu.Unlock()
+			rr := write(t, s3a)
+			require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+			requireDirKeyReads(t, s3a, "dir/", "", "small", "")
+			requireS3Error(t, write(t, s3a), s3err.ErrAccessDenied)
+		})
+	}
+}
+
+// The filer applies the steps of the transaction in order and does not undo the first
+// when a later one fails.
+func TestLockedMarkerOverAVersionStoredWithoutThePointer(t *testing.T) {
+	for name, write := range markerOverAVersion {
+		t.Run(name, func(t *testing.T) {
+			s3a, f := newVersionedDirKeyServer(t)
+			putDirKeyBody(t, s3a, "dir/", "small")
+			putDirKeyBody(t, s3a, "dir/", largeBody(2200))
+			lockDirKeyBucket(s3a)
+			f.mu.Lock()
+			f.txnCheck = func(req *filer_pb.ObjectTransactionRequest) {
+				f.txnResp = nil
+				if req.Mutations[0].Type == filer_pb.ObjectMutation_PUT {
+					failed := int32(1)
+					f.entries["/buckets/b/dir"] = proto.Clone(req.Mutations[0].Entry).(*filer_pb.Entry)
+					f.txnResp = &filer_pb.ObjectTransactionResponse{Error: "mutation 1: store error", FailedMutation: &failed}
+				}
+			}
+			f.mu.Unlock()
+			rr := write(t, s3a)
+			require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+			requireDirKeyReads(t, s3a, "dir/", "", "small", "")
+		})
+	}
+}
+
+// The PUT finds its own marker, locked, when the answer to the transaction was lost,
+// whether the filer finished the transaction or stopped after the marker.
+func TestPutOfALockedMarkerOverAVersionAfterALostAnswer(t *testing.T) {
+	for name, stopped := range map[string]bool{"finished": false, "stopped after the marker": true} {
+		t.Run(name, func(t *testing.T) {
+			s3a, f := newVersionedDirKeyServer(t)
+			putDirKeyBody(t, s3a, "dir/", largeBody(2200))
+			lockDirKeyBucket(s3a)
+			f.mu.Lock()
+			txns := 0
+			f.txnCheck = func(req *filer_pb.ObjectTransactionRequest) {
+				f.txnErr, f.txnNoApply = nil, false
+				if txns++; txns == 1 {
+					f.txnErr, f.txnNoApply = status.Error(codes.Unavailable, "connection reset"), stopped
+					if stopped {
+						f.entries["/buckets/b/dir"] = proto.Clone(req.Mutations[0].Entry).(*filer_pb.Entry)
 					}
 				}
 			}
 			f.mu.Unlock()
-
-			rr := copyOntoItself(s3a, "dir/", map[string]string{"X-Amz-Copy-Source": source, s3_constants.AmzUserMetaDirective: DirectiveReplace, "X-Amz-Meta-Color": "red"})
-			require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
-			requireDirKeyReads(t, s3a, "dir/", "", largeBody(3600), version)
-			null := dirKeyRequest(t, s3a.HeadObjectHandler, http.MethodHead, "dir/", "versionId=null", "")
-			require.Equal(t, []string{"red"}, userMetadata(null, "x-amz-meta-color"))
+			putDirKeyBody(t, s3a, "dir/", "small")
+			requireDirKeyReads(t, s3a, "dir/", "", "small", "")
 		})
 	}
+}
+
+// The PUT of a version does not wait for a marker that replaces the one before it.
+// The version that was stored first is replaced too, and the later one stays.
+func TestMarkerOverAVersionAndAVersionStoredMeanwhile(t *testing.T) {
+	for name, write := range markerOverAVersion {
+		for _, first := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, version first %v", name, first), func(t *testing.T) {
+				s3a, f := newVersionedDirKeyServer(t)
+				putDirKeyBody(t, s3a, "dir/", "small")
+				putDirKeyBody(t, s3a, "dir/", largeBody(2200))
+				lockDirKeyBucket(s3a)
+				var version string
+				putVersion := func() { version = putDirKeyBody(t, s3a, "dir/", largeBody(3600)) }
+				once := false
+				land := func(req *filer_pb.ObjectTransactionRequest) bool {
+					if once || !req.Mutations[0].GetEntry().GetIsDirectory() {
+						return false
+					}
+					once = true
+					return true
+				}
+				f.mu.Lock()
+				if first {
+					f.txnCheck = func(req *filer_pb.ObjectTransactionRequest) {
+						if land(req) {
+							f.mu.Unlock()
+							defer f.mu.Lock()
+							putVersion()
+						}
+					}
+				} else {
+					f.afterTxn = func(req *filer_pb.ObjectTransactionRequest) {
+						if land(req) {
+							putVersion()
+						}
+					}
+				}
+				f.mu.Unlock()
+				rr := write(t, s3a)
+				require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+				require.True(t, once)
+				if first {
+					requireDirKeyReads(t, s3a, "dir/", "", "small", "")
+				} else {
+					requireDirKeyReads(t, s3a, "dir/", "", largeBody(3600), version)
+				}
+			})
+		}
+	}
+}
+
+// The marker of a key without a version is stored first, and replaces a version that
+// was stored after the PUT looked for one.
+func TestPutOfAMarkerReplacesAVersionStoredAfterTheRead(t *testing.T) {
+	s3a, f := newVersionedDirKeyServer(t)
+	putDirKeyBody(t, s3a, "dir/", "old")
+	once := false
+	f.mu.Lock()
+	f.beforeCreate = func() {
+		if once {
+			return
+		}
+		once = true
+		f.mu.Unlock()
+		defer f.mu.Lock()
+		putDirKeyBody(t, s3a, "dir/", largeBody(2200))
+	}
+	f.mu.Unlock()
+	putDirKeyBody(t, s3a, "dir/", "small")
+	require.True(t, once)
+	requireDirKeyReads(t, s3a, "dir/", "", "small", "")
+}
+
+// A marker was stored, its answer was lost, and a version was stored next. It is newer
+// than the marker, and stays what the key holds, also when a filer that has no record
+// of the transaction is sent it again.
+func TestPutOfALockedMarkerLeavesAVersionStoredAfterALostAnswer(t *testing.T) {
+	for name, code := range map[string]codes.Code{"not sent again": codes.DeadlineExceeded, "sent again": codes.Unavailable} {
+		t.Run(name, func(t *testing.T) {
+			s3a, f := newVersionedDirKeyServer(t)
+			putDirKeyBody(t, s3a, "dir/", largeBody(2200))
+			lockDirKeyBucket(s3a)
+			var version string
+			once := false
+			f.mu.Lock()
+			f.txnCheck = func(req *filer_pb.ObjectTransactionRequest) {
+				f.txnErr = nil
+				if !once && req.Mutations[0].GetEntry().GetIsDirectory() {
+					f.txnErr = status.Error(code, "no answer")
+				}
+			}
+			f.afterTxn = func(req *filer_pb.ObjectTransactionRequest) {
+				if !once && req.Mutations[0].GetEntry().GetIsDirectory() {
+					once = true
+					version = putDirKeyBody(t, s3a, "dir/", largeBody(3600))
+				}
+			}
+			f.mu.Unlock()
+			putDirKeyBody(t, s3a, "dir/", "small")
+			require.True(t, once)
+			requireDirKeyReads(t, s3a, "dir/", "", largeBody(3600), version)
+			null := dirKeyRequest(t, s3a.GetObjectHandler, http.MethodGet, "dir/", "versionId=null", "")
+			require.Equal(t, "small", null.Body.String())
+		})
+	}
+}
+
+// A mount changes the time of a directory when it adds a child. The PUT still knows its
+// own marker, whether the filer finished the transaction or stopped after the marker.
+func TestPutOfALockedMarkerInADirectoryChangedAfterALostAnswer(t *testing.T) {
+	for name, stopped := range map[string]bool{"finished": false, "stopped after the marker": true} {
+		t.Run(name, func(t *testing.T) {
+			s3a, f := newVersionedDirKeyServer(t)
+			putDirKeyBody(t, s3a, "dir/", largeBody(2200))
+			lockDirKeyBucket(s3a)
+			once := false
+			f.mu.Lock()
+			f.txnCheck = func(req *filer_pb.ObjectTransactionRequest) {
+				f.txnErr, f.txnNoApply = nil, false
+				if once || !req.Mutations[0].GetEntry().GetIsDirectory() {
+					return
+				}
+				f.txnErr, f.txnNoApply = status.Error(codes.DeadlineExceeded, "no answer"), stopped
+				if stopped {
+					f.entries["/buckets/b/dir"] = proto.Clone(req.Mutations[0].Entry).(*filer_pb.Entry)
+				}
+			}
+			f.afterTxn = func(req *filer_pb.ObjectTransactionRequest) {
+				if !once && req.Mutations[0].GetEntry().GetIsDirectory() {
+					once = true
+					f.mu.Lock()
+					f.entries["/buckets/b/dir"].Attributes.Mtime += 5
+					f.mu.Unlock()
+				}
+			}
+			f.mu.Unlock()
+			putDirKeyBody(t, s3a, "dir/", "small")
+			require.True(t, once)
+			requireDirKeyReads(t, s3a, "dir/", "", "small", "")
+		})
+	}
+}
+
+// The first attempt stored nothing, a version was stored next, and the attempt that
+// went over it stopped after its marker. Both answers were lost.
+func TestPutOfALockedMarkerAfterTwoLostAnswers(t *testing.T) {
+	s3a, f := newVersionedDirKeyServer(t)
+	putDirKeyBody(t, s3a, "dir/", largeBody(2200))
+	lockDirKeyBucket(s3a)
+	attempts := 0
+	f.mu.Lock()
+	f.txnCheck = func(req *filer_pb.ObjectTransactionRequest) {
+		f.txnErr, f.txnNoApply = nil, false
+		if !req.Mutations[0].GetEntry().GetIsDirectory() {
+			return
+		}
+		switch attempts++; attempts {
+		case 1:
+			f.mu.Unlock()
+			putDirKeyBody(t, s3a, "dir/", largeBody(3600))
+			f.mu.Lock()
+		case 2:
+			f.entries["/buckets/b/dir"] = proto.Clone(req.Mutations[0].Entry).(*filer_pb.Entry)
+		default:
+			return
+		}
+		f.txnErr, f.txnNoApply = status.Error(codes.DeadlineExceeded, "no answer"), true
+		req.Condition = nil // no answer either way
+	}
+	f.mu.Unlock()
+	putDirKeyBody(t, s3a, "dir/", "small")
+	require.Equal(t, 2, attempts)
+	requireDirKeyReads(t, s3a, "dir/", "", "small", "")
+}
+
+// The PUT of a version does not wait for a copy of the key onto itself. One that is
+// stored while the copy runs stays what the key holds.
+func TestCopyOfADirectoryKeyOntoItselfLeavesAVersionStoredMeanwhile(t *testing.T) {
+	s3a, f := newVersionedDirKeyServer(t)
+	putDirKeyBody(t, s3a, "dir/", "small")
+	stored := func() map[string]*filer_pb.Entry {
+		entries := map[string]*filer_pb.Entry{}
+		for key, entry := range f.entries {
+			entries[key] = proto.Clone(entry).(*filer_pb.Entry)
+		}
+		return entries
+	}
+	f.mu.Lock()
+	before := stored()
+	f.mu.Unlock()
+	version := putDirKeyBody(t, s3a, "dir/", largeBody(3600))
+	f.mu.Lock()
+	after := stored()
+	f.entries = before
+	f.beforeUpdate = func() {
+		for key, entry := range after {
+			if strings.HasPrefix(key, "/buckets/b/dir/.versions") {
+				f.entries[key] = entry
+			}
+		}
+	}
+	f.mu.Unlock()
+
+	rr := copyOntoItself(s3a, "dir/", map[string]string{s3_constants.AmzUserMetaDirective: DirectiveReplace, "X-Amz-Meta-Color": "red"})
+	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+	requireDirKeyReads(t, s3a, "dir/", "", largeBody(3600), version)
+	null := dirKeyRequest(t, s3a.HeadObjectHandler, http.MethodHead, "dir/", "versionId=null", "")
+	require.Equal(t, []string{"red"}, userMetadata(null, "x-amz-meta-color"))
 }
 
 // A key whose only body is a version has no null version to copy. The copy wrote an
@@ -608,8 +873,8 @@ func TestDirectoryKeyIsNotListedForAFolderNamedLikeVersions(t *testing.T) {
 		f.entries[dir+"/"+name] = &filer_pb.Entry{Name: name, Content: []byte("1234567"), Attributes: &filer_pb.FuseAttributes{FileSize: 7}}
 	}
 	f.mu.Unlock()
-	require.Equal(t, map[string]int64{"dir/a": 7}, listedSizes(t, s3a, ""))
-	require.Equal(t, []string{"dir/a 7"}, listedPages(t, s3a, "prefix=dir/", 1))
+	require.Equal(t, map[string]int64{"dir/.versions/v_1": 7, "dir/a": 7}, listedSizes(t, s3a, ""))
+	require.Equal(t, []string{"dir/.versions/v_1 7", "dir/a 7"}, listedPages(t, s3a, "prefix=dir/", 1))
 }
 
 // A listing that cannot tell whether the bucket has versions lists the key all the same.

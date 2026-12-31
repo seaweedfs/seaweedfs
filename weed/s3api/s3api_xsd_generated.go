@@ -1156,6 +1156,9 @@ type ListEntry struct {
 }
 
 func (t *ListEntry) MarshalXML(e *xml.Encoder, start xml.StartElement) error {
+	if t.UserMetadata == nil {
+		return e.EncodeElement(xmlElements{t.elements()}, start)
+	}
 	type T ListEntry
 	var layout struct {
 		*T

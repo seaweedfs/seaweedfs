@@ -58,6 +58,8 @@ This command:
 	4) verifies the merged copy is not short before touching the replicas
 	5) replaces the original replicas with the merged volume
 	6) restores writable state if it was writable before
+
+A version 1 volume is refused, since its records have no timestamps.
 `
 }
 
@@ -97,6 +99,12 @@ func (c *commandVolumeMerge) Do(args []string, commandEnv *CommandEnv, writer io
 	}
 	if len(replicas) > mergeMaxReplicas {
 		return fmt.Errorf("volume %d has %d replicas; merge supports at most %d", volumeId, len(replicas), mergeMaxReplicas)
+	}
+
+	for _, replica := range replicas {
+		if needle.Version(replica.info.Version) == needle.Version1 {
+			return fmt.Errorf("volume %d on %s is version 1, whose records have no timestamps to merge by", volumeId, replica.location.dataNode.Id)
+		}
 	}
 
 	volumeInfo := replicas[0].info

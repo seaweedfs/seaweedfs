@@ -2,11 +2,13 @@ package s3api
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -167,6 +169,46 @@ func TestDeleteDirectoryMarkerSparesAPromotedFile(t *testing.T) {
 		assert.Equal(t, "important data", string(body), "versioned=%v", versioned)
 
 		deleteBucket(t, client, bucketName)
+	}
+}
+
+// TestDeleteObjectSparesTheDirectoryMarkerBesideIt is the other way round: deleting the
+// key "m", which is not there, leaves "m/" with its content.
+func TestDeleteObjectSparesTheDirectoryMarkerBesideIt(t *testing.T) {
+	client := getS3Client(t)
+
+	for _, status := range []types.BucketVersioningStatus{"", types.BucketVersioningStatusEnabled, types.BucketVersioningStatusSuspended} {
+		for _, child := range []bool{false, true} {
+			t.Run(fmt.Sprintf("versioning=%s/child=%v", status, child), func(t *testing.T) {
+				bucketName := getNewBucketName()
+				createBucket(t, client, bucketName)
+				defer deleteBucket(t, client, bucketName)
+				if status != "" {
+					_, err := client.PutBucketVersioning(context.TODO(), &s3.PutBucketVersioningInput{
+						Bucket:                  aws.String(bucketName),
+						VersioningConfiguration: &types.VersioningConfiguration{Status: status},
+					})
+					require.NoError(t, err)
+				}
+
+				putObject(t, client, bucketName, "m/", "hello")
+				want := []string{"m/"}
+				if child {
+					putObject(t, client, bucketName, "m/c", "x")
+					want = append(want, "m/c")
+				}
+
+				deleteKey(t, client, bucketName, "m")
+
+				got, err := client.GetObject(context.TODO(), &s3.GetObjectInput{Bucket: aws.String(bucketName), Key: aws.String("m/")})
+				require.NoError(t, err)
+				body, err := io.ReadAll(got.Body)
+				require.NoError(t, err)
+				require.NoError(t, got.Body.Close())
+				assert.Equal(t, "hello", string(body))
+				assert.Equal(t, want, listKeys(t, client, bucketName, ""))
+			})
+		}
 	}
 }
 

@@ -1353,10 +1353,9 @@ s3:
   #  logs:
   #    type: "emptyDir"
   logs:
-    type: "hostPath"
-    size: ""
-    storageClass: ""
+    type: "hostPath"  # Options: "hostPath", "emptyDir", "existingClaim"
     hostPathPrefix: /storage
+    claimName: ""  # For existingClaim type
 
   extraEnvironmentVars:
 
@@ -1562,8 +1561,9 @@ sftp:
   containerSecurityContext: {}
 
   logs:
-    type: "hostPath"
+    type: "hostPath"  # Options: "hostPath", "emptyDir", "existingClaim"
     hostPathPrefix: /storage
+    claimName: ""  # For existingClaim type
 
   extraEnvironmentVars: {}
 

@@ -178,6 +178,8 @@ func TestListObjectVersionsReadsFoldersAhead(t *testing.T) {
 				filer := &slowListFiler{fakeBucketDeleteFiler: &fakeBucketDeleteFiler{entriesByDir: tree}}
 				s3a := newFailoverTestServer(t, startFakeFiler(t, filer))
 				s3a.option.BucketsPath = "/buckets"
+				s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+				s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningEnabled})
 				requireSameAsSerialWalk(t, s3a, bucket, q, maxCollect)
 				for _, dir := range filer.foldersReadAhead() {
 					key := versionsFolderKey(strings.TrimPrefix(dir, bucket+"/"))
@@ -197,6 +199,8 @@ func TestListObjectVersionsStopsReadingAheadWhenAReadFails(t *testing.T) {
 	filer := &slowListFiler{fakeBucketDeleteFiler: &fakeBucketDeleteFiler{entriesByDir: versionedTree(bucket)}, failReadAhead: true}
 	s3a := newFailoverTestServer(t, startFakeFiler(t, filer))
 	s3a.option.BucketsPath = "/buckets"
+	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+	s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningEnabled})
 
 	requireSameAsSerialWalk(t, s3a, bucket, versionsQuery{}, 1001)
 	failed := len(filer.foldersReadAhead())
@@ -215,6 +219,8 @@ func TestListObjectVersionsReadAheadLeavesAFailedFiler(t *testing.T) {
 			address := startFakeFiler(t, down)
 			s3a := newFailoverTestServer(t, address, startFakeFiler(t, &slowListFiler{fakeBucketDeleteFiler: &fakeBucketDeleteFiler{entriesByDir: tree}}))
 			s3a.option.BucketsPath = "/buckets"
+			s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+			s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningEnabled})
 			for range failures {
 				s3a.filerClient.RecordFilerFailure(address)
 			}
@@ -232,7 +238,7 @@ func TestListObjectVersionsReadAheadLeavesAFailedFiler(t *testing.T) {
 func TestListObjectVersionsReadAheadStopsWhenTheWalkLeavesItsFiler(t *testing.T) {
 	s3a := newFailoverTestServer(t, "127.0.0.1:1", "127.0.0.1:2")
 	pinned := s3a.getFilerAddress()
-	p := newListPrefetcher(context.Background(), nil, 1000, listWalkDescends)
+	p := newListPrefetcher(context.Background(), nil, 1000, (&ListingCursor{}).descends)
 	defer p.close()
 	vc := &versionCollector{s3a: s3a, prefetch: p, prefetchFiler: pinned}
 	require.Same(t, p, vc.readAhead())

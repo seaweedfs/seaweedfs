@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -328,14 +329,28 @@ func checkManifestSpecs(manifests []iceberg.ManifestFile, specs map[int]iceberg.
 	return nil
 }
 
-// writableManifests leaves out the manifests checkSpecSources refuses.
+// writableManifests leaves out the manifests checkSpecSources refuses, and the
+// data manifests when merging them would leave as many: each is the only one of
+// its spec, or none lists a live file. A count the manifest list does not give
+// is taken for a live file.
 func writableManifests(manifests []iceberg.ManifestFile, meta table.Metadata) []iceberg.ManifestFile {
 	specs, schema := specByID(meta), manifestSchema(meta)
 	out := make([]iceberg.ManifestFile, 0, len(manifests))
+	live, data := make(map[int32]bool), 0 // the specs with a live file, and the data manifests
 	for _, mf := range manifests {
-		if spec, ok := specs[int(mf.PartitionSpecID())]; !ok || checkSpecSources(spec, schema) == nil {
-			out = append(out, mf)
+		if spec, ok := specs[int(mf.PartitionSpecID())]; ok && checkSpecSources(spec, schema) != nil {
+			continue
 		}
+		out = append(out, mf)
+		if mf.ManifestContent() == iceberg.ManifestContentData {
+			data++
+			if mf.HasAddedFiles() || mf.HasExistingFiles() {
+				live[mf.PartitionSpecID()] = true
+			}
+		}
+	}
+	if len(live) == 0 || data <= len(live) {
+		out = slices.DeleteFunc(out, func(mf iceberg.ManifestFile) bool { return mf.ManifestContent() == iceberg.ManifestContentData })
 	}
 	return out
 }

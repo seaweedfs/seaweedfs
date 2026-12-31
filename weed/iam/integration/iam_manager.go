@@ -590,7 +590,7 @@ func (m *IAMManager) roleOfPrincipal(ctx context.Context, principal string) (*Ro
 // carries none and is not bound. It returns the role of the session, whose
 // inline policies hold for an unbound one as well, and nil if it has none.
 func (m *IAMManager) checkSessionRoleBinding(ctx context.Context, sessionInfo *sts.SessionInfo) (*RoleDefinition, error) {
-	if sessionInfo == nil || sts.IsClaimBasedPolicyRoleArn(sessionInfo.RoleArn) {
+	if sessionInfo == nil || sessionInfo.IsClaimBased() {
 		return nil, nil
 	}
 	roleName := utils.ExtractRoleNameFromArn(sessionInfo.RoleArn)
@@ -1714,6 +1714,7 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 		Resource:       request.Resource,
 		RequestContext: request.RequestContext,
 	}
+	evalCtx.SessionOwners = m.sessionOwners(sessionInfo, request.Principal)
 
 	// Ensure RequestContext exists and populate with principal info
 	if evalCtx.RequestContext == nil {
@@ -1870,6 +1871,15 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 	return true, nil
 }
 
+// sessionOwners returns the ARNs of the role or the user that a request is made for.
+// The principal of an OIDC token that is used as it is, without a session, is its role.
+func (m *IAMManager) sessionOwners(session *sts.SessionInfo, principal string) []string {
+	if session == nil {
+		return m.stsService.RoleARNs(principal)
+	}
+	return m.stsService.SessionOwners(session)
+}
+
 // setPrincipalContext fills the principal's identity keys (e.g. ${aws:username})
 // into requestContext. sessionInfo is the principal's validated session, if any.
 func setPrincipalContext(requestContext map[string]interface{}, principal string, sessionInfo *sts.SessionInfo) {
@@ -1970,6 +1980,7 @@ func (m *IAMManager) IsPrincipalActionExplicitlyDenied(ctx context.Context, prin
 		Action:         action,
 		Resource:       resource,
 		RequestContext: requestContext,
+		SessionOwners:  m.sessionOwners(sessionInfo, principal),
 	}
 
 	// Base policies: the caller's attached identity policies, or for a chained

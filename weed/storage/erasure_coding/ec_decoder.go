@@ -131,6 +131,16 @@ func EcxNeedleExtent(indexBaseFileName string, version needle.Version) (extent i
 	return
 }
 
+// WalkLiveNeedles calls fn for each needle in indexBaseFileName.ecx that is not deleted.
+func WalkLiveNeedles(indexBaseFileName string, fn func(key types.NeedleId, offset types.Offset, size types.Size) error) error {
+	return iterateEcxFile(indexBaseFileName, func(key types.NeedleId, offset types.Offset, size types.Size) error {
+		if size.IsDeleted() {
+			return nil
+		}
+		return fn(key, offset, size)
+	})
+}
+
 // VerifyDecodedDatFile checks that a reconstructed .dat is long enough to hold
 // every needle its index references. datFileSize is the extent the EC index
 // describes (see FindDatFileSize), so a shorter file cannot serve the needles

@@ -43,7 +43,7 @@ func (f *Filer) deleteExpiredEntry(ctx context.Context, p util.FullPath) error {
 
 // deleteIfS3Expired is deleteIfExpired for current, a row under S3 expiration.
 func (f *Filer) deleteIfS3Expired(ctx context.Context, current *Entry) (gone bool, err error) {
-	ctx, current, release, err := f.HoldLinkOfName(ctx, current.FullPath, current)
+	ctx, current, release, err := f.Store.(*FilerStoreWrapper).holdLinkOfName(ctx, current.FullPath, current)
 	if err != nil {
 		return false, err
 	}
@@ -94,7 +94,7 @@ func (f *Filer) deleteRowIfExpired(ctx context.Context, p util.FullPath) (gone b
 		}
 		return false, err
 	}
-	ctx, current, release, err := f.HoldLinkOfName(ctx, p, current)
+	ctx, current, release, err := f.Store.(*FilerStoreWrapper).holdLinkOfName(ctx, p, current)
 	if err != nil {
 		return false, err
 	}

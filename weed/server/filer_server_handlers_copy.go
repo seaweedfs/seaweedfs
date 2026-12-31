@@ -1,12 +1,12 @@
 package weed_server
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -727,7 +727,7 @@ func (fs *FilerServer) copyChunksWithManifest(ctx context.Context, srcChunks []*
 		}
 
 		// Create a new manifest chunk that references the copied data chunks
-		newManifestChunk, err := fs.createManifestChunk(ctx, newResolvedChunks, manifestChunk, so, client)
+		newManifestChunk, err := fs.createManifestChunk(ctx, newResolvedChunks, manifestChunk, so)
 		if err != nil {
 			// No manifest lists these yet, so they are deleted on their own.
 			fs.deleteCopiedChunks(ctx, newResolvedChunks)
@@ -747,7 +747,7 @@ func (fs *FilerServer) copyChunksWithManifest(ctx context.Context, srcChunks []*
 }
 
 // createManifestChunk creates a new manifest chunk that references the provided data chunks
-func (fs *FilerServer) createManifestChunk(ctx context.Context, dataChunks []*filer_pb.FileChunk, originalManifest *filer_pb.FileChunk, so *operation.StorageOption, client *http.Client) (*filer_pb.FileChunk, error) {
+func (fs *FilerServer) createManifestChunk(ctx context.Context, dataChunks []*filer_pb.FileChunk, originalManifest *filer_pb.FileChunk, so *operation.StorageOption) (*filer_pb.FileChunk, error) {
 	// Create the manifest data structure
 	filer_pb.BeforeEntrySerialization(dataChunks)
 
@@ -761,72 +761,39 @@ func (fs *FilerServer) createManifestChunk(ctx context.Context, dataChunks []*fi
 		return nil, fmt.Errorf("failed to marshal manifest: %w", err)
 	}
 
-	// Save the manifest data as a new chunk
-	saveFunc := func(reader io.Reader, name string, offset int64, tsNs int64) (chunk *filer_pb.FileChunk, err error) {
-		// Assign a new file ID
-		fileId, urlLocation, auth, assignErr := fs.assignNewFileInfo(ctx, so, uint64(len(data)))
-		if assignErr != nil {
-			return nil, fmt.Errorf("failed to assign file ID for manifest: %w", assignErr)
-		}
+	// The manifest carries the cipher key of every chunk it lists, so it must
+	// not reach a volume server in the clear when any of them has one.
+	cipher := fs.option.Cipher || len(originalManifest.CipherKey) > 0 ||
+		slices.ContainsFunc(dataChunks, func(chunk *filer_pb.FileChunk) bool { return len(chunk.CipherKey) > 0 })
 
-		// Upload the manifest data
-		err = fs.uploadData(ctx, reader, urlLocation, string(auth), client)
-		if err != nil {
-			fs.deleteCopiedChunks(ctx, []*filer_pb.FileChunk{{FileId: fileId}})
-			return nil, fmt.Errorf("failed to upload manifest data: %w", err)
-		}
-
-		// Create the chunk metadata
-		chunk = &filer_pb.FileChunk{
-			FileId: fileId,
-			Offset: offset,
-			Size:   uint64(len(data)),
-		}
-		return chunk, nil
+	uploader, err := operation.NewUploader()
+	if err != nil {
+		return nil, fmt.Errorf("failed to create uploader for manifest: %w", err)
 	}
 
-	manifestChunk, err := saveFunc(bytes.NewReader(data), "", originalManifest.Offset, 0)
+	// Assign a new file ID
+	fileId, urlLocation, auth, err := fs.assignNewFileInfo(ctx, so, uint64(len(data)))
 	if err != nil {
-		return nil, fmt.Errorf("failed to save manifest chunk: %w", err)
+		return nil, fmt.Errorf("failed to assign file ID for manifest: %w", err)
+	}
+
+	// Upload the manifest data
+	uploadResult, err := uploader.UploadData(ctx, data, &operation.UploadOption{
+		UploadUrl: urlLocation,
+		Cipher:    cipher,
+		Jwt:       auth,
+	})
+	if err != nil {
+		fs.deleteCopiedChunks(ctx, []*filer_pb.FileChunk{{FileId: fileId}})
+		return nil, fmt.Errorf("failed to upload manifest data: %w", err)
 	}
 
 	// Set manifest-specific properties
+	manifestChunk := uploadResult.ToPbFileChunk(fileId, originalManifest.Offset, 0)
 	manifestChunk.IsChunkManifest = true
 	manifestChunk.Size = originalManifest.Size
 
 	return manifestChunk, nil
-}
-
-// uploadData uploads data to a volume server
-func (fs *FilerServer) uploadData(ctx context.Context, reader io.Reader, urlLocation, auth string, client *http.Client) error {
-	target, err := util_http.NormalizeUrl(urlLocation)
-	if err != nil {
-		return fmt.Errorf("invalid upload url %s: %w", urlLocation, err)
-	}
-	req, err := http.NewRequestWithContext(ctx, "PUT", target, reader)
-	if err != nil {
-		return fmt.Errorf("failed to create upload request: %w", err)
-	}
-
-	if auth != "" {
-		req.Header.Set("Authorization", security.BearerPrefix+auth)
-	}
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return fmt.Errorf("failed to upload data: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
-		body, readErr := io.ReadAll(resp.Body)
-		if readErr != nil {
-			return fmt.Errorf("upload failed with status %d, and failed to read response: %w", resp.StatusCode, readErr)
-		}
-		return fmt.Errorf("upload failed with status %d: %s", resp.StatusCode, string(body))
-	}
-
-	return nil
 }
 
 // batchLookupVolumeLocations performs a single batched lookup for all unique volume IDs in the chunks
