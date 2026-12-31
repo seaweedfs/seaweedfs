@@ -30,9 +30,13 @@ func filerGroupCount(clusterContext *plugin_pb.ClusterContext, jobType string) i
 }
 
 // clusterContextOf narrows a cluster context to one of its filer groups. A
-// context of a single group is that group's already.
+// context of a single group stays as it is, but does not stand in for another:
+// the group of an old job or observation may have no filer any more.
 func clusterContextOf(clusterContext *plugin_pb.ClusterContext, filerGroup string) (*plugin_pb.ClusterContext, error) {
 	if len(clusterContext.GetFilerGroups()) == 0 {
+		if filerGroup != "" && filerGroup != clusterContext.GetFilerGroup() {
+			return nil, fmt.Errorf("filer group %q has no filer", filerGroup)
+		}
 		return clusterContext, nil
 	}
 	for _, nodes := range clusterContext.FilerGroups {

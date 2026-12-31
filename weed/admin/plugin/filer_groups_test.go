@@ -217,3 +217,21 @@ func TestScheduledRunDispatchesToEveryFilerGroup(t *testing.T) {
 	})
 	require.ElementsMatch(t, []string{"g1 g1-filer", "g2 g2-filer"}, []string{<-ran, <-ran})
 }
+
+func TestOneFilerGroupDoesNotStandInForAnother(t *testing.T) {
+	job := func(filerGroup string) *plugin_pb.JobSpec {
+		return &plugin_pb.JobSpec{JobType: "iceberg_maintenance", Labels: map[string]string{FilerGroupLabel: filerGroup}}
+	}
+	onlyDefault := &plugin_pb.ClusterContext{FilerAddresses: []string{"filer"}}
+	_, err := clusterContextForJob(onlyDefault, job("g1"))
+	require.ErrorContains(t, err, `filer group "g1" has no filer`)
+	_, err = clusterContextForJob(onlyDefault, job(""))
+	require.NoError(t, err)
+
+	// an admin server for one group does not label its jobs
+	onlyG1 := &plugin_pb.ClusterContext{FilerAddresses: []string{"g1-filer"}, FilerGroup: "g1"}
+	for _, filerGroup := range []string{"", "g1"} {
+		_, err = clusterContextForJob(onlyG1, job(filerGroup))
+		require.NoError(t, err)
+	}
+}
