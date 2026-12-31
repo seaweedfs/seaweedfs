@@ -17,17 +17,19 @@ import (
 
 func TestRunsPerFilerGroup(t *testing.T) {
 	for line, want := range map[string]bool{
-		"s3.clean.uploads -timeAgo=24h":               true,
-		"s3.bucket.quota.enforce -apply":              true,
-		"fs.log.purge":                                true,
-		"mq.balance":                                  true,
-		"volume.balance -force":                       false,
-		"ec.encode -fullPercent=95":                   false,
-		"volume.fsck -reallyDeleteFromVolume":         false,
-		"volume.fsck -findMissingChunksInFiler":       true,
-		"volume.fsck --findMissingChunksInFiler=true": true,
-		"volume.fsck -findMissingChunksInFiler=false": false,
-		"cluster.ps":                                  false,
+		"s3.clean.uploads -timeAgo=24h":                                         true,
+		"s3.bucket.quota.enforce -apply":                                        true,
+		"fs.log.purge":                                                          true,
+		"mq.balance":                                                            true,
+		"volume.balance -force":                                                 false,
+		"ec.encode -fullPercent=95":                                             false,
+		"volume.fsck -reallyDeleteFromVolume":                                   false,
+		"volume.fsck -findMissingChunksInFiler":                                 true,
+		"volume.fsck --findMissingChunksInFiler=true":                           true,
+		"volume.fsck -findMissingChunksInFiler=false":                           false,
+		"volume.fsck -findMissingChunksInFiler=0":                               false,
+		"volume.fsck -findMissingChunksInFiler=false -findMissingChunksInFiler": true,
+		"cluster.ps": false,
 	} {
 		words := strings.Fields(line)
 		if got := RunsPerFilerGroup(words[0], words[1:]); got != want {

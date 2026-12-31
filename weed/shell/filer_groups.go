@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
@@ -20,10 +21,17 @@ import (
 func RunsPerFilerGroup(name string, args []string) bool {
 	if name == "volume.fsck" {
 		// Orphans are looked for in all groups at once, missing chunks in one.
-		return slices.ContainsFunc(args, func(arg string) bool {
-			flag, value, _ := strings.Cut(strings.TrimLeft(arg, "-"), "=")
-			return strings.HasPrefix(arg, "-") && flag == "findMissingChunksInFiler" && value != "false"
-		})
+		findMissing := false
+		for _, arg := range args {
+			flag, value, hasValue := strings.Cut(strings.TrimLeft(arg, "-"), "=")
+			if strings.HasPrefix(arg, "-") && flag == "findMissingChunksInFiler" {
+				findMissing = !hasValue
+				if hasValue {
+					findMissing, _ = strconv.ParseBool(value)
+				}
+			}
+		}
+		return findMissing
 	}
 	for _, prefix := range []string{"fs.", "s3.", "s3tables.", "mq.", "remote."} {
 		if strings.HasPrefix(name, prefix) {
