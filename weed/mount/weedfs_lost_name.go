@@ -199,6 +199,8 @@ func (wfs *WFS) endHandle(fh *FileHandle, name util.FullPath, change meta_cache.
 	wfs.dropNameLease(fh)
 	if !wfs.ownEvent(change) && fh.openedAround(change) {
 		fh.RememberPath(name)
+		// A deferred flush is sent too, see savedPathOwned.
+		fh.followedRename = followedRename{to: name}
 		return
 	}
 	fh.isDeleted = true

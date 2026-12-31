@@ -395,6 +395,58 @@ func TestWritesToARenamedFileThatGoes(t *testing.T) {
 	}
 }
 
+// With -writebackCache the file is stored after the close has returned: what the filer
+// refuses then is kept for recovery, whether the event comes before the close or after.
+func TestDeferredFlushAfterAnOpenOfAFileThatHasGone(t *testing.T) {
+	sleep := metadataFlushSleep
+	metadataFlushSleep = func(context.Context, time.Duration) {}
+	t.Cleanup(func() { metadataFlushSleep = sleep })
+	for how, change := range goesOnFiler {
+		for opened, c := range map[string]struct {
+			before time.Duration // the change
+			kept   int
+		}{"after": {0, 1}, "before": {2 * lostNameWait, 0}} {
+			for _, early := range []bool{true, false} {
+				t.Run(how+"/opened "+opened+map[bool]string{true: "/event before the close", false: "/event after the close"}[early], func(t *testing.T) {
+					r := newLostNameRun(t)
+					r.wfs.option.WritebackCache = true
+					r.wfs.option.CacheDirForWrite = t.TempDir()
+					events := change(r)
+					id := r.open(1, os.O_WRONLY, fuse.OK)
+					fh := r.wfs.GetHandle(id)
+					fh.openedToWrite.Add(-int64(c.before))
+					writeUnstored(fh)
+					if early {
+						if err := r.apply(events...); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if code := r.close(id); code != fuse.OK {
+						t.Fatalf("close: %v", code)
+					}
+					if !early {
+						if err := r.apply(events...); err != nil {
+							t.Fatal(err)
+						}
+					}
+					fh.asyncFlushPending.Store(false)
+					r.wfs.completeAsyncFlush(fh)
+					if records, err := globFailedContent(t, r.wfs); err != nil || len(records) != c.kept {
+						t.Errorf("recovery records %v, want %d: %v", records, c.kept, err)
+					}
+					if how == "removed" {
+						if r.fake.stored("tmp") != nil {
+							t.Error("the file was made again")
+						}
+						return
+					}
+					wantStored(t, r.fake, "tmp", len(events[len(events)-1].EventNotification.NewEntry.Chunks), 0)
+				})
+			}
+		}
+	}
+}
+
 // openOther opens another file than tmp.
 func (r *lostNameRun) openOther() FileHandleId {
 	r.Helper()
