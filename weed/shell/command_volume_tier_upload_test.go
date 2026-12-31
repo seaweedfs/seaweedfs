@@ -556,18 +556,20 @@ func TestTierUploadTakesTheIntactReplica(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		first, second []uint64 // the needles that are damaged
-		tiered        bool     // the first replica is, by an earlier upload
+		tiered        int      // how many replicas are, by an earlier upload
 		keepLocal     bool
 		uploadsFrom   int // -1 for an upload that is refused
 		reads         int
 	}{
-		{"both are intact", nil, nil, false, false, 0, 1},
-		{"the first is damaged", []uint64{1, 2}, nil, false, false, 1, 2},
-		{"the second is damaged", nil, []uint64{1}, false, false, 0, 1},
-		{"the same needle is damaged on both", []uint64{1}, []uint64{1}, false, false, 0, 2},
-		{"each has one that is intact on the other", []uint64{1}, []uint64{2}, false, false, -1, 2},
-		{"the first is tiered", []uint64{1}, nil, true, false, 0, 0},
-		{"each keeps its .dat", []uint64{1}, nil, false, true, 0, 0},
+		{"both are intact", nil, nil, 0, false, 0, 1},
+		{"the first is damaged", []uint64{1, 2}, nil, 0, false, 1, 2},
+		{"the second is damaged", nil, []uint64{1}, 0, false, 0, 1},
+		{"the same needle is damaged on both", []uint64{1}, []uint64{1}, 0, false, 0, 2},
+		{"each has one that is intact on the other", []uint64{1}, []uint64{2}, 0, false, -1, 2},
+		{"the first is tiered", nil, []uint64{1}, 1, false, 0, 1},
+		{"the first is tiered and damaged", []uint64{1}, nil, 1, false, -1, 2},
+		{"both are tiered", []uint64{1}, []uint64{1}, 2, false, 0, 0},
+		{"each keeps its .dat", []uint64{1}, nil, 0, true, 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			servers := []*tierUploadVolumeServer{{copies: 2}, {copies: 2}}
@@ -583,10 +585,10 @@ func TestTierUploadTakesTheIntactReplica(t *testing.T) {
 				slices.Reverse(nodes)
 			}
 			servers[0].damaged, servers[1].damaged = tc.first, tc.second
-			if tc.tiered {
-				servers[0].tiered = true
-				first := nodes[0].DiskInfos[""].VolumeInfos[0]
-				first.RemoteStorageName, first.ReadOnly, first.ReadOnlyCanDelete = "s3.default", true, true
+			for i := range tc.tiered {
+				servers[i].tiered = true
+				volume := nodes[i].DiskInfos[""].VolumeInfos[0]
+				volume.RemoteStorageName, volume.ReadOnly, volume.ReadOnlyCanDelete = "s3.default", true, true
 			}
 			_, topology := configureReplicationTestEnv(nodes...)
 			master := &fsckIndexMaster{topology: topology}
@@ -605,7 +607,7 @@ func TestTierUploadTakesTheIntactReplica(t *testing.T) {
 				t.Errorf("the data was read %d times, want %d", reads, tc.reads)
 			}
 			for i, server := range servers {
-				if uploads := i == tc.uploadsFrom && !tc.tiered; server.uploads > 0 != uploads {
+				if uploads := i == tc.uploadsFrom && tc.tiered == 0; server.uploads > 0 != uploads {
 					t.Errorf("replica %d: %d uploads, want them from replica %d", i, server.uploads, tc.uploadsFrom)
 				}
 				if server.frozen {
