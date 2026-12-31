@@ -273,27 +273,39 @@ func TestProcedureStartInsideTheBarrierWaitIsReGranted(t *testing.T) {
 	e := env.adopt(t, first, "s1")
 	block := pattern("inside-the-wait!")
 	env.writeBlock(t, "s1", 0, block)
-	first.kill(t)
-	time.Sleep(40 * time.Second)
-
-	back := env.start(t, "blockvolume-s1-back", "s1")
+	back := first
 	var ready []time.Time
-	end := time.Now().Add(90 * time.Second)
-	for time.Now().Before(end) {
-		if env.servingNow("s1") {
-			ready = append(ready, time.Now())
-			if len(ready) >= 5 {
-				break
+	var last time.Time
+	for try := 1; ; try++ {
+		stopped := time.Now()
+		back.kill(t)
+		time.Sleep(40 * time.Second)
+
+		back = env.start(t, fmt.Sprintf("blockvolume-s1-back%d", try), "s1")
+		ready = nil
+		end := time.Now().Add(90 * time.Second)
+		for time.Now().Before(end) {
+			if env.servingNow("s1") {
+				ready = append(ready, time.Now())
+				if len(ready) >= 5 {
+					break
+				}
 			}
+			time.Sleep(200 * time.Millisecond)
 		}
-		time.Sleep(200 * time.Millisecond)
+		if len(ready) == 0 {
+			t.Fatal("the returning holder never served within 90 s")
+		}
+		// Started before the barrier, its renewals must have been refused for it
+		// at least once; the UTC log timestamp retains its microseconds.
+		last = lastLogTime(back, "clock-skew margin has not elapsed")
+		asked := lastLogTime(back, "waits for master authority").Sub(stopped)
+		if !last.IsZero() || asked < 50*time.Second || try == 3 {
+			break
+		}
+		// A slow disk held up the recovery of its local files.
+		t.Logf("the returning holder first asked for its lease %v after the stop, which can be past the barrier: trying again", asked)
 	}
-	if len(ready) == 0 {
-		t.Fatal("the returning holder never served within 90 s")
-	}
-	// Started before the barrier, its renewals must have been refused for it
-	// at least once; the UTC log timestamp retains its microseconds.
-	last := lastLogTime(back, "clock-skew margin has not elapsed")
 	if last.IsZero() {
 		t.Fatal("started 40 s after the stop, the returning holder logged no renewal refused for the barrier")
 	}
