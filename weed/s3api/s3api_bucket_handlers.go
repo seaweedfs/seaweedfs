@@ -271,11 +271,20 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidBucketAclWithObjectOwnership)
 		return
 	}
-	// As in AWS, s3:CreateBucket alone does not allow setting the ownership.
-	if ownership != "" && s3a.iam.isEnabled() {
-		if _, allowed := s3a.userCanAdminBucket(r, bucket, "ownershipControls"); !allowed {
-			s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
-			return
+	// As in AWS, s3:CreateBucket alone does not allow these settings.
+	var subresources []string
+	if ownership != "" {
+		subresources = append(subresources, "ownershipControls")
+	}
+	if requestHasACL {
+		subresources = append(subresources, "acl")
+	}
+	if s3a.iam.isEnabled() {
+		for _, subresource := range subresources {
+			if _, allowed := s3a.userCanAdminBucket(r, bucket, subresource); !allowed {
+				s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
+				return
+			}
 		}
 	}
 
