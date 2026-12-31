@@ -58,7 +58,7 @@ type DialOptions struct {
 
 // No bucket maps to this collection: bucket names cannot contain "_", and a
 // filer group's buckets map to "<group>_<bucket>", with a "_" after the group.
-const defaultMetaLogCollection = "_meta"
+const DefaultMetaLogCollection = "_meta"
 
 type Filer struct {
 	UniqueFilerId       int32
@@ -214,7 +214,7 @@ func NewFiler(masters pb.ServerDiscovery, dialOptions *DialOptions, filerHost pb
 	f.metaLogReplication = replication
 
 	v := util.GetViper()
-	v.SetDefault("filer.options.metaLog.collection", defaultMetaLogCollection)
+	v.SetDefault("filer.options.metaLog.collection", DefaultMetaLogCollection)
 	v.SetDefault("filer.options.metaLog.replication", "")
 	v.SetDefault("filer.options.metaLog.volumeGrowthCount", 2)
 	f.metaLogTargetCollection = v.GetString("filer.options.metaLog.collection")

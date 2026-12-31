@@ -8,6 +8,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 )
 
@@ -105,6 +106,56 @@ func (ce *CommandEnv) filerGroupEnvs(ctx context.Context) ([]*CommandEnv, error)
 	}
 	slices.SortFunc(envs, func(a, b *CommandEnv) int { return strings.Compare(a.FilerGroup(), b.FilerGroup()) })
 	return envs, nil
+}
+
+// otherStoreEnvs returns an environment for every filer whose store none of envs,
+// one per filer group, reads. The filers of a group that have a store each copy
+// all entries from one another, except their own metadata logs.
+func (ce *CommandEnv) otherStoreEnvs(ctx context.Context, envs []*CommandEnv) (others []*CommandEnv, err error) {
+	nodes, err := ce.listClusterNodesOf(ctx, cluster.FilerType, true)
+	if err != nil {
+		return nil, fmt.Errorf("list filers: %w", err)
+	}
+	type store struct {
+		filerGroup string
+		signature  int32
+	}
+	seen := make(map[store]bool)
+	groupEnvs := make(map[string]*CommandEnv)
+	add := func(env *CommandEnv) (isNew bool, err error) {
+		err = env.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+			resp, err := client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
+			if err != nil {
+				return err
+			}
+			key := store{env.FilerGroup(), resp.Signature}
+			isNew, seen[key] = !seen[key], true
+			return nil
+		})
+		if err != nil {
+			err = fmt.Errorf("filer %s of filer group %q: %w", env.FilerAddress(), env.FilerGroup(), err)
+		}
+		return
+	}
+	for _, env := range envs {
+		groupEnvs[env.FilerGroup()] = env
+		if _, err := add(env); err != nil {
+			return nil, err
+		}
+	}
+	for _, node := range nodes {
+		groupEnv, found := groupEnvs[node.FilerGroup]
+		if !found || pb.ServerAddress(node.Address) == groupEnv.FilerAddress() {
+			continue
+		}
+		env := ce.ForFilerGroup(node.FilerGroup, pb.ServerAddress(node.Address))
+		if isNew, err := add(env); err != nil {
+			return nil, err
+		} else if isNew {
+			others = append(others, env)
+		}
+	}
+	return others, nil
 }
 
 // filerGroupsHint names the filer groups to choose from, for a shell whose own

@@ -58,6 +58,7 @@ type commandVolumeFsck struct {
 	writer                    io.Writer
 	bucketsPath               string
 	filerEnvs                 []*CommandEnv // one per filer group, to look for orphans
+	otherStoreEnvs            []*CommandEnv // the filers with metadata logs that filerEnvs do not have
 	collection                *string
 	collectionMatcher         *wildcard.CollectionMatcher
 	knownVolumeIds            map[uint32]bool
@@ -128,7 +129,9 @@ func (c *commandVolumeFsck) Help() string {
 	files of every filer group, from one filer of each. A group without a running
 	filer cannot be read: start its filers before -reallyDeleteFromVolume. Volumes
 	that no file refers to and that belong to such a group by the name of their
-	collection are not purged.
+	collection are not purged. The filers of a group that have a store each keep
+	metadata logs of their own, which are read from every filer that is running;
+	orphans in their collection "_meta" are purged only if -collection names it.
 	With -findMissingChunksInFiler only the files of
 	the filer group that the shell was started with are checked.
 
@@ -227,7 +230,7 @@ func (c *commandVolumeFsck) Do(args []string, commandEnv *CommandEnv, writer io.
 		}
 	}
 	c.env = commandEnv
-	c.filerEnvs = nil
+	c.filerEnvs, c.otherStoreEnvs = nil, nil
 	c.writer = &lockedWriter{w: writer}
 
 	if c.collectionMatcher, err = wildcard.CompileCollectionMatcher(*c.collection); err != nil {
@@ -375,6 +378,9 @@ func (c *commandVolumeFsck) Do(args []string, commandEnv *CommandEnv, writer io.
 		if c.filerEnvs, err = commandEnv.filerGroupEnvs(context.Background()); err != nil {
 			return err
 		}
+		if c.otherStoreEnvs, err = commandEnv.otherStoreEnvs(context.Background(), c.filerEnvs); err != nil {
+			return err
+		}
 		if len(c.filerEnvs) > 1 {
 			for _, env := range c.filerEnvs {
 				fmt.Fprintf(c.writer, "reading filer group %q from filer %s\n", env.FilerGroup(), env.FilerAddress())
@@ -465,6 +471,11 @@ func (c *commandVolumeFsck) collectFilerFileIdAndPaths(dataNodeVolumeIdToVInfo m
 	for _, env := range envs {
 		if err := c.collectFileIdsFrom(env, "/", writers, checked, purgeAbsent, queuePurge, collectModifyFromAtNs, cutoffFromAtNs); err != nil {
 			return fmt.Errorf("filer group %q: %w", env.FilerGroup(), err)
+		}
+	}
+	for _, env := range c.otherStoreEnvs {
+		if err := c.collectFileIdsFrom(env, filer.SystemLogDir, writers, checked, purgeAbsent, queuePurge, collectModifyFromAtNs, cutoffFromAtNs); err != nil {
+			return fmt.Errorf("metadata logs of filer %s: %w", env.FilerAddress(), err)
 		}
 	}
 	return nil
@@ -693,6 +704,11 @@ func (c *commandVolumeFsck) findExtraChunksInVolumeServers(dataNodeVolumeIdToVIn
 			collection := volumeCollections[volumeId]
 			if filerGroup := missingFilerGroup(collection, filerGroups); filerGroup != "" && collectionInUse[collection] == 0 {
 				fmt.Fprintf(c.writer, "skip purging volume %d: collection %s looks like a bucket of filer group %q, which has no filer running; use collection.delete if it is gone\n", volumeId, collection, filerGroup)
+				skippedVolumeIds = append(skippedVolumeIds, volumeId)
+				continue
+			}
+			if collection == filer.DefaultMetaLogCollection && !slices.Contains(strings.Split(*c.collection, ","), collection) {
+				fmt.Fprintf(c.writer, "skip purging volume %d: its metadata logs may be those of a filer that is not running; with all filers running, purge them with -collection=%s\n", volumeId, collection)
 				skippedVolumeIds = append(skippedVolumeIds, volumeId)
 				continue
 			}
