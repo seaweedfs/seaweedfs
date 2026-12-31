@@ -972,13 +972,23 @@ type needleInfo struct {
 }
 
 // The checksum does not cover the flags. Without the one for its name, a needle is
-// written shorter than it was: the index has to point to it, and to all after it.
+// written shorter than it was, and with one for a TTL that it does not have, longer:
+// the index has to point to it, and to all after it.
 func TestCompactNeedleWithDamagedFlags(t *testing.T) {
-	for name, compact := range map[string]func(v *Volume) error{
-		"by index": func(v *Volume) error { return v.CompactByIndex(nil) },
-		"by data":  func(v *Volume) error { return v.CompactByVolumeData(nil) },
+	type compact func(v *Volume) error
+	byIndex := compact(func(v *Volume) error { return v.CompactByIndex(nil) })
+	byData := compact(func(v *Volume) error { return v.CompactByVolumeData(nil) })
+	for _, tc := range []struct {
+		name    string
+		compact compact
+		flags   byte
+	}{
+		{"by index, without the name", byIndex, 0},
+		{"by data, without the name", byData, 0},
+		{"by index, with a TTL", byIndex, needle.FlagHasName | needle.FlagHasTtl},
+		{"by data, with a TTL", byData, needle.FlagHasName | needle.FlagHasTtl},
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
 			if err != nil {
@@ -997,12 +1007,12 @@ func TestCompactNeedleWithDamagedFlags(t *testing.T) {
 			}
 			nv, _ := v.nm.Get(2)
 			flagsAt := nv.Offset.ToActualOffset() + types.NeedleHeaderSize + 4 + int64(len(needles[2].Data))
-			if _, err := v.DataBackend.WriteAt([]byte{0}, flagsAt); err != nil {
+			if _, err := v.DataBackend.WriteAt([]byte{tc.flags}, flagsAt); err != nil {
 				t.Fatalf("damage the flags: %v", err)
 			}
 			syncVolumeFiles(t, v)
 
-			if err := compact(v); err != nil {
+			if err := tc.compact(v); err != nil {
 				t.Fatalf("compact: %v", err)
 			}
 			if err := v.CommitCompact(); err != nil {

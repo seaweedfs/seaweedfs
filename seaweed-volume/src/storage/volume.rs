@@ -15702,39 +15702,44 @@ mod tests {
     }
 
     /// The checksum does not cover the flags. Without the one for its name, a needle is
-    /// written shorter than it was: the index has to point to it, and to all after it.
-    /// Mirrors Go's TestCompactNeedleWithDamagedFlags.
+    /// written shorter than it was, and with one for a TTL that it does not have,
+    /// longer: the index has to point to it, and to all after it. Mirrors Go's
+    /// TestCompactNeedleWithDamagedFlags.
     #[test]
     fn test_compact_needle_with_damaged_flags() {
-        let tmp = TempDir::new().unwrap();
-        let v = make_test_volume(tmp.path().to_str().unwrap());
-        for id in 1..=4 {
-            let mut n = status_test_needle(id);
-            n.name = b"a name that takes more than the padding".to_vec();
-            n.set_has_name();
-            v.write_needle(&mut n, true, false).unwrap();
-        }
-        let nv = {
-            let io = v.io.read().unwrap();
-            io.nm.as_ref().unwrap().get(NeedleId(2)).unwrap().unwrap()
-        };
-        let flags_at = nv.offset.to_actual_offset() as u64 + NEEDLE_HEADER_SIZE as u64 + 4 + 1024;
-        let mut dat = OpenOptions::new()
-            .write(true)
-            .open(v.file_name(".dat"))
-            .unwrap();
-        dat.seek(SeekFrom::Start(flags_at)).unwrap();
-        dat.write_all(&[0]).unwrap();
-        v.sync_to_disk().unwrap();
-
-        vacuum(&v);
-        for id in 1..=4 {
-            let mut n = Needle {
-                id: NeedleId(id),
-                ..Needle::default()
+        use crate::storage::needle::needle::{FLAG_HAS_NAME, FLAG_HAS_TTL};
+        for flags in [0, FLAG_HAS_NAME | FLAG_HAS_TTL] {
+            let tmp = TempDir::new().unwrap();
+            let v = make_test_volume(tmp.path().to_str().unwrap());
+            for id in 1..=4 {
+                let mut n = status_test_needle(id);
+                n.name = b"a name that takes more than the padding".to_vec();
+                n.set_has_name();
+                v.write_needle(&mut n, true, false).unwrap();
+            }
+            let nv = {
+                let io = v.io.read().unwrap();
+                io.nm.as_ref().unwrap().get(NeedleId(2)).unwrap().unwrap()
             };
-            v.read_needle(&mut n).unwrap();
-            assert_eq!(n.data, status_test_needle(id).data, "{id}");
+            let offset = nv.offset.to_actual_offset() as u64;
+            let flags_at = offset + NEEDLE_HEADER_SIZE as u64 + 4 + 1024;
+            let mut dat = OpenOptions::new()
+                .write(true)
+                .open(v.file_name(".dat"))
+                .unwrap();
+            dat.seek(SeekFrom::Start(flags_at)).unwrap();
+            dat.write_all(&[flags]).unwrap();
+            v.sync_to_disk().unwrap();
+
+            vacuum(&v);
+            for id in 1..=4 {
+                let mut n = Needle {
+                    id: NeedleId(id),
+                    ..Needle::default()
+                };
+                v.read_needle(&mut n).unwrap();
+                assert_eq!(n.data, status_test_needle(id).data, "{flags:#x} {id}");
+            }
         }
     }
 

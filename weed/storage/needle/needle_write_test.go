@@ -91,7 +91,7 @@ func TestWriteNeedle_CompatibilityWithLegacy(t *testing.T) {
 				Name:         []byte("filename.txt"),
 				Mime:         []byte("text/plain"),
 				LastModified: 0x1234567890,
-				Ttl:          nil, // Add TTL if needed
+				Ttl:          &TTL{Count: 3, Unit: Day},
 				Pairs:        []byte("key=value"),
 				PairsSize:    9,
 				Checksum:     0xCAFEBABE,
