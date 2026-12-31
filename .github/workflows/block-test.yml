@@ -126,7 +126,7 @@ jobs:
           echo "CI_EVIDENCE_DIR=$CI_EVIDENCE_DIR" >>"$GITHUB_ENV"
           mkdir -p "$CI_EVIDENCE_DIR"
           : >"$CI_EVIDENCE_DIR/go-test.json"
-          python3 -I .github/scripts/ci-load.py start "$CI_EVIDENCE_DIR/load.tsv" --duration ${{ matrix.suite == 'unit' && 2400 || 5400 }}
+          python3 -I .github/scripts/ci-load.py start "$CI_EVIDENCE_DIR/load.tsv" --duration 5400
 
       - name: Self-test evidence capture
         run: |
