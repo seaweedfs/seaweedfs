@@ -1159,6 +1159,26 @@ func TestRenameToTheNameOfAnEarlierDirectoryTakesTheName(t *testing.T) {
 	}
 }
 
+// That can be one whose mkdir has entered it here and is not done yet.
+func TestRenameOverADirectoryJustMadeDropsTheKernelsLookup(t *testing.T) {
+	r := newRemovedDirTest(t, false)
+	other := removedDirEntryOf(9)
+	other.Name, other.Attributes.Inode = "other", 77
+	r.store("other", other)
+	renamed := r.lookup("other")
+	moved := proto.Clone(other).(*filer_pb.Entry)
+	moved.Name, moved.CommitTsNs = "sub", time.Now().UnixNano()
+	dropped := recordKernelDrops(t, r.wfs)
+	r.wfs.metaCache.BeginNewDirectory("/sub", 42)
+	r.tell(&filer_pb.EventNotification{OldEntry: other, NewEntry: moved, NewParentPath: "/"})
+	if inode, _ := r.wfs.inodeToPath.GetInode("/sub"); inode != renamed {
+		t.Errorf("the name has inode %d, not %d", inode, renamed)
+	}
+	if names := dropped(); !slices.Contains(names, "sub") {
+		t.Errorf("the kernel dropped %v, want sub as well", names)
+	}
+}
+
 // The kernel drops a name once the mkdir of it is done, and would drop the directory
 // that was made.
 func TestRenameToTheNameOfADirectoryBeingMadeLeavesTheKernelsLookup(t *testing.T) {
