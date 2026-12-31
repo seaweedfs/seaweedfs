@@ -470,6 +470,45 @@ func TestLaterRenameOverTheNameOfAFileThatHasGone(t *testing.T) {
 	}
 }
 
+// The note is kept with the directory: when another client's rename of it is heard of
+// after the new name was looked up, when the kernel forgets the inode that has the name
+// then, and for a mount root that ends in a slash.
+func TestNamesTakenGoWithTheDirectory(t *testing.T) {
+	i := NewInodeToPath("/", 0)
+	i.Lookup("/a", 1, true, false, 10, true)
+	i.NoteNameTaken("/a/file")
+	later := i.Lookup("/b", 1, true, false, 10, true)
+	if later == 10 {
+		t.Fatal("the new name has the inode of the old one")
+	}
+	now := time.Now().UnixNano()
+	i.MoveDirectory(10, "/a", "/b", 10, now, now)
+	if inode, _ := i.GetInode("/b"); inode != later {
+		t.Fatalf("/b leads to inode %d, want %d", inode, later)
+	}
+	if !i.NamesTakenLately("/b/file") {
+		t.Error("the note is gone with the rename")
+	}
+	i.dirStates[10].namesTaken = time.Time{} // as if noted after the rename
+	i.Forget(later, 1, nil, nil)
+	if inode, _ := i.GetInode("/b"); inode != 10 {
+		t.Fatalf("/b leads to inode %d, want 10", inode)
+	}
+	if !i.NamesTakenLately("/b/file") {
+		t.Error("the note is gone with the inode")
+	}
+	for _, root := range []util.FullPath{"/", "/run", "/run/"} {
+		i, path := NewInodeToPath(root, 0), root.Child("file")
+		if i.NamesTakenLately(path) {
+			t.Errorf("root %s: noted before", root)
+		}
+		i.NoteNameTaken(path)
+		if !i.NamesTakenLately(path) {
+			t.Errorf("root %s: not noted", root)
+		}
+	}
+}
+
 // openOther opens another file than tmp.
 func (r *lostNameRun) openOther() FileHandleId {
 	r.Helper()

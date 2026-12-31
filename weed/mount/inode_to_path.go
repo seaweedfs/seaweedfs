@@ -1321,19 +1321,27 @@ func (i *InodeToPath) NoteNameTaken(path util.FullPath) {
 }
 
 func (i *InodeToPath) noteNameTaken(path util.FullPath, now time.Time) {
-	dir, _ := path.DirAndName()
-	if d := i.dirStateOf(util.FullPath(dir)); d != nil {
+	if d := i.dirStateAbove(path); d != nil {
 		d.namesTaken = now
 	}
+}
+
+// dirStateAbove returns the state of path's directory, or nil. The mount root can end
+// in a slash, which DirAndName drops.
+func (i *InodeToPath) dirStateAbove(path util.FullPath) *dirState {
+	dir, _ := path.DirAndName()
+	if d := i.dirStateOf(util.FullPath(dir)); d != nil {
+		return d
+	}
+	return i.dirStateOf(util.FullPath(dir + "/"))
 }
 
 // NamesTakenLately reports whether another client took a name in path's directory
 // within namesTakenWait, see NoteNameTaken.
 func (i *InodeToPath) NamesTakenLately(path util.FullPath) bool {
-	dir, _ := path.DirAndName()
 	i.RLock()
 	defer i.RUnlock()
-	d := i.dirStateOf(util.FullPath(dir))
+	d := i.dirStateAbove(path)
 	return d != nil && time.Since(d.namesTaken) <= namesTakenWait
 }
 
@@ -1724,6 +1732,9 @@ func (i *InodeToPath) joinSeenDirectory(sourcePath, targetPath util.FullPath, fi
 	target.heldAs = append(append(target.heldAs, earlier), source.heldAs...)
 	source.heldAs = nil
 	target.subdirCount += source.subdirCount
+	if source.namesTaken.After(target.namesTaken) {
+		target.namesTaken = source.namesTaken
+	}
 	for _, inode := range target.heldAs {
 		d := i.dirStates[inode]
 		d.sameAs, d.fileInode = later, fileInode
@@ -1758,7 +1769,7 @@ func (i *InodeToPath) passOnName(forgotten uint64, d *dirState, path util.FullPa
 	heir := d.heldAs[0]
 	state := i.dirStates[heir]
 	state.sameAs, state.heldAs = 0, d.heldAs[1:]
-	state.subdirCount = d.subdirCount
+	state.subdirCount, state.namesTaken = d.subdirCount, d.namesTaken
 	state.fileInodeNs, state.moves, state.storedNs, state.numberNs = d.fileInodeNs, d.moves, d.storedNs, d.numberNs
 	for _, inode := range state.heldAs {
 		i.dirStates[inode].sameAs = heir
