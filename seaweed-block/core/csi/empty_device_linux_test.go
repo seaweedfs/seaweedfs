@@ -2,8 +2,11 @@ package csi
 
 import (
 	"context"
+	"encoding/binary"
+	"hash/crc32"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -65,5 +68,65 @@ func TestMkfsRunsOnlyOnADeviceThatReadsEmpty(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// An mkfs.xfs that is killed, or whose write fails, leaves a superblock marked
+// "in progress". blkid finds an XFS there, but no kernel mounts it: the stage
+// runs mkfs.xfs again. A finished XFS has no mark, and one whose checksum does
+// not fit the mark is damaged: neither is formatted.
+func TestAnMkfsXFSThatWasCutOffIsRunAgain(t *testing.T) {
+	bin := t.TempDir()
+	calls := filepath.Join(bin, "calls")
+	for name, body := range map[string]string{
+		"blkid":    `echo "$2: TYPE=\"xfs\""`,
+		"mkfs.xfs": `echo "mkfs.xfs $*" >> "` + calls + `"`,
+		"mount":    `echo "mount $*" >> "` + calls + `"`,
+	} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin)
+	xfs := func(inProgress byte, damaged bool) string {
+		t.Helper()
+		superblock := make([]byte, 4096)
+		copy(superblock, "XFSB")
+		binary.BigEndian.PutUint16(superblock[102:], 4096) // the size of a sector, which the checksum covers
+		superblock[126] = inProgress
+		binary.LittleEndian.PutUint32(superblock[224:], crc32.Checksum(superblock, crc32.MakeTable(crc32.Castagnoli)))
+		if damaged {
+			superblock[126] = 1
+		}
+		path := filepath.Join(t.TempDir(), "device")
+		if err := os.WriteFile(path, superblock, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	for _, tc := range []struct {
+		name, device, fsType, want string
+		wantErr                    bool
+	}{
+		{"cut off", xfs(1, false), "xfs", "mkfs.xfs -m bigtime=0 -f /dev/x\nmount -t xfs /dev/x /staging\n", false},
+		{"finished", xfs(0, false), "xfs", "mount -t xfs /dev/x /staging\n", false},
+		{"finished, and the byte of the mark is damaged", xfs(0, true), "xfs", "mount -t xfs /dev/x /staging\n", false},
+		{"cut off, and the claim asks for ext4", xfs(1, false), "ext4", "mount -t ext4 /dev/x /staging\n", false},
+		{"a superblock that cannot be read", t.TempDir(), "xfs", "", true}, // a directory: read gives an error
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(calls, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			options := []string{"-m", "bigtime=0"}
+			err := new(realMountUtil).FormatAndMount(context.Background(), tc.device, "/staging", tc.fsType, options, nil)
+			ran, readErr := os.ReadFile(calls)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if got := strings.ReplaceAll(string(ran), tc.device, "/dev/x"); got != tc.want || (err != nil) != tc.wantErr {
+				t.Errorf("ran %q, error: %v; want %q, error: %v", got, err, tc.want, tc.wantErr)
+			}
+		})
 	}
 }
