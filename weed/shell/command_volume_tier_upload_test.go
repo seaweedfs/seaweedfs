@@ -467,9 +467,11 @@ func TestTierUploadKeepsWhatOnlyOneReplicaHas(t *testing.T) {
 		{"the first missed a delete", []int{1, 2}, []int{1, 2, -2}, "", false, 1},
 		{"each keeps its .dat", []int{1}, []int{1, 2}, "", true, 0},
 		{"nothing is left", []int{1, -1}, []int{1, -1}, "", false, 0},
+		{"the first missed the last delete", []int{1}, []int{1, -1}, "", false, 1},
 		{"the first is tiered", []int{1, 2}, []int{1, 2}, tiered, false, 0},
 		{"the first is tiered and lacks a needle", []int{1}, []int{1, 2}, tiered, false, -1},
 		{"the first is tiered and missed a delete", []int{1, 2}, []int{1, 2, -2}, tiered, false, -1},
+		{"the first is tiered and missed the last delete", []int{1}, []int{1, -1}, tiered, false, -1},
 		{"they differ on a full disk", []int{1, 2}, []int{1}, fullDisk, false, -1},
 		{"they differ, and one is read-only", []int{1, 2}, []int{1}, readOnly, false, -1},
 	} {

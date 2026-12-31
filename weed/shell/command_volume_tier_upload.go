@@ -441,8 +441,9 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 	if !keepLocalDatFile {
 		best, selectErr := volume_replica.SelectSourceIfIndexesMatch(commandEnv.option.GrpcDialOption, vid, collection, existingLocations, existingLocations[0].Url, writer)
 		if errors.Is(selectErr, volume_replica.ErrNoLiveNeedle) {
-			best, selectErr = existingLocations[0], nil
-		} else if selectErr == nil && attached && best.Url != existingLocations[0].Url {
+			selectErr = nil
+		}
+		if selectErr == nil && attached && best.Url != existingLocations[0].Url {
 			selectErr = fmt.Errorf("the replica on %s, which is uploaded already, missed deletes that %s has, run volume.check.disk -volumeId %d -slow -syncDeleted -fixReadOnly -apply first", existingLocations[0].Url, best.Url, vid)
 		}
 		if selectErr != nil {

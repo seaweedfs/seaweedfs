@@ -266,7 +266,8 @@ func subtractNeedleIds(a, b []types.NeedleId) []types.NeedleId {
 	return out
 }
 
-// ErrNoLiveNeedle is for replicas that agree, but have no needle left.
+// ErrNoLiveNeedle is for replicas that agree, but have no needle left. The source
+// comes with it, for a caller that can use one without needles.
 var ErrNoLiveNeedle = errors.New("no data-bearing replicas")
 
 func chooseSourceFromLiveNeedles(vid needle.VolumeId, views []replicaLiveIdx, prefer string, writer io.Writer) (wdclient.Location, error) {
@@ -282,10 +283,6 @@ func chooseSourceFromLiveNeedles(vid needle.VolumeId, views []replicaLiveIdx, pr
 			return wdclient.Location{}, fmt.Errorf("volume %d: replica %s live NeedleId set does not match %s (%d vs %d entries); refusing to use one of them (no union), see volume.check.disk -volumeId %d -slow",
 				vid, view.loc.Url, referenceUrl, len(agreed), len(reference), vid)
 		}
-	}
-
-	if len(reference) == 0 {
-		return wdclient.Location{}, fmt.Errorf("volume %d: %w", vid, ErrNoLiveNeedle)
 	}
 
 	var source *replicaLiveIdx
@@ -305,6 +302,9 @@ func chooseSourceFromLiveNeedles(vid needle.VolumeId, views []replicaLiveIdx, pr
 	}
 	if source == nil {
 		return wdclient.Location{}, fmt.Errorf("volume %d: every replica missed a delete another replica applied; refusing to use one of them (no union), run volume.check.disk -volumeId %d -slow -syncDeleted -apply first", vid, vid)
+	}
+	if len(reference) == 0 {
+		return source.loc, fmt.Errorf("volume %d: %w", vid, ErrNoLiveNeedle)
 	}
 
 	if writer != nil {
