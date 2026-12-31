@@ -245,6 +245,7 @@ func TestChunkedFileReaderRequestsTheParsedFid(t *testing.T) {
 
 	for _, tc := range []struct{ suffix, uri string }{
 		{",01637037d6", ",01637037d6?cm=false"},
+		{",00637037d6", ",00637037d6?cm=false"},
 		{",01637037d6_1", ",02637037d6?cm=false"},
 		{",01637037d6.jpg", ",01637037d6?cm=false"},
 		{",01637037d6.?jwt=x#", ",01637037d6?cm=false"},
