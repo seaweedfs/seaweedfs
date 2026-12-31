@@ -676,6 +676,7 @@ func TestCompactKeepsDamagedNeedles(t *testing.T) {
 			intact := record(5)
 			damage(5, types.NeedleHeaderSize+4) // the last one, which is checked when a volume is loaded
 			damaged := record(5)
+			damage(5, types.CookieSize)
 			damage(3, types.CookieSize+types.NeedleIdSize-1)
 			syncVolumeFiles(t, v)
 

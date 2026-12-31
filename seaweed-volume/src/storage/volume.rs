@@ -1619,6 +1619,9 @@ impl CompactionJob {
                     let mut record = vec![0u8; get_actual_size(size, version) as usize];
                     self.src_dat
                         .read_exact_at(&mut record, offset.to_actual_offset() as u64)?;
+                    // With another id, the last record of a volume makes it read-only
+                    // when it is loaded.
+                    id.to_bytes(&mut record[COOKIE_SIZE..COOKIE_SIZE + NEEDLE_ID_SIZE]);
                     error!(
                         volume_id = self.id.0,
                         key = id.0,
@@ -15650,6 +15653,7 @@ mod tests {
         damage(5, NEEDLE_HEADER_SIZE + 4); // the last one, which is checked when a volume is loaded
         damage(3, COOKIE_SIZE + NEEDLE_ID_SIZE - 1);
         let (damaged, _, _) = record(5);
+        damage(5, COOKIE_SIZE);
         v.sync_to_disk().unwrap();
 
         vacuum(&v);

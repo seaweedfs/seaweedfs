@@ -40,14 +40,14 @@ func isSkippableNeedleReadError(err error) bool {
 		errors.Is(err, needle.ErrorCorrupted)
 }
 
-// readDamagedRecord returns the record of a needle whose read failed with readErr as it
-// is on the disk, or nil if there is none to keep: its end is not known unless the
+// readDamagedRecord returns the record of the needle key whose read failed with readErr
+// as it is on the disk, but for the id, or nil if there is none to keep: its end is not known unless the
 // header has the size that the index has.
 //
 // A compaction keeps such a record. Its data can be wrong in a single bit. As long as
 // the volume has it, a scrub reports the needle, and a replica can repair it. Without it
 // the needle looks like one that was deleted, and nothing brings back the lost copy.
-func readDamagedRecord(dat backend.BackendStorageFile, version needle.Version, offset int64, size Size, readErr error) ([]byte, error) {
+func readDamagedRecord(dat backend.BackendStorageFile, version needle.Version, key NeedleId, offset int64, size Size, readErr error) ([]byte, error) {
 	// The older versions check the data of their last needle when they are loaded.
 	if !errors.Is(readErr, needle.ErrorCorrupted) || version != needle.Version3 || size.IsDeleted() {
 		return nil, nil
@@ -60,6 +60,8 @@ func readDamagedRecord(dat backend.BackendStorageFile, version needle.Version, o
 	if header.ParseNeedleHeader(record); header.Size != size {
 		return nil, nil
 	}
+	// With another id, the last record of a volume makes it read-only when it is loaded.
+	NeedleIdToBytes(record[CookieSize:CookieSize+NeedleIdSize], key)
 	return record, nil
 }
 
@@ -939,7 +941,7 @@ func (scanner *VolumeFileScanner4Vacuum) VisitNeedle(n *needle.Needle, offset in
 		if !isSkippableNeedleReadError(err) {
 			return fmt.Errorf("read needle %d at offset %d: %w", n.Id, offset, err)
 		}
-		record, readErr := readDamagedRecord(scanner.v.DataBackend, scanner.v.Version(), offset, nv.Size, err)
+		record, readErr := readDamagedRecord(scanner.v.DataBackend, scanner.v.Version(), n.Id, offset, nv.Size, err)
 		if readErr != nil {
 			return fmt.Errorf("read needle %d at offset %d: %w", n.Id, offset, readErr)
 		}
@@ -1164,7 +1166,7 @@ func (v *Volume) copyDataBasedOnIndexFile(opts *CompactOptions) (err error) {
 			if !isSkippableNeedleReadError(err) {
 				return fmt.Errorf("cannot hydrate needle from file: %w", err)
 			}
-			record, recordErr := readDamagedRecord(srcDatBackend, opts.version, offset.ToActualOffset(), size, err)
+			record, recordErr := readDamagedRecord(srcDatBackend, opts.version, value.Key, offset.ToActualOffset(), size, err)
 			if recordErr != nil {
 				return fmt.Errorf("cannot read damaged needle from file: %w", recordErr)
 			}
