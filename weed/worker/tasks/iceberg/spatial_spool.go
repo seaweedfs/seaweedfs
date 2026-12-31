@@ -57,7 +57,7 @@ func (s *sortSpool) copyTo(ctx context.Context, schema *parquet.Schema, rowGroup
 
 	// The spool holds the output's rows in the output's encodings: its size without the key is the output's.
 	pieces, cutAt := int64(1), int64(0)
-	if pieceSize > 0 {
+	if pieceSize > 0 && rowGroupRows > 0 { // without a row group limit there is nowhere to cut
 		var size int64
 		for _, rg := range spooled.Metadata().RowGroups {
 			for i, column := range rg.Columns {

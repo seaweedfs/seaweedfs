@@ -35,16 +35,16 @@ func TestSpatialMergeInPieces(t *testing.T) {
 	spill := t.TempDir()
 	plan := &compactionRewritePlan{strategy: rewriteStrategySpatial, bufferRows: minSortBufferRows, spillDir: spill,
 		spatial: &spatialPlan{fieldID: geoTestGeomField, column: "geom", geographic: true}}
-	merge := func(pieceSize int64, emit func(mergedPiece) error) (int64, error) {
+	merge := func(rowGroupRows, pieceSize int64, emit func(mergedPiece) error) (int64, error) {
 		return mergeParquetFilesSorted(context.Background(), client, setup.BucketName, setup.dataPath(), bin, nil, nil, nil, meta.CurrentSchema(),
-			plan, 50, true, pieceSize, emit)
+			plan, rowGroupRows, true, pieceSize, emit)
 	}
 	for _, tc := range []struct {
-		pieceSize int64
-		min, max  int
-	}{{0, 1, 1}, {bin.TotalSize / 4, 3, 6}, {1 << 40, 1, 1}} {
+		rowGroupRows, pieceSize int64
+		min, max                int
+	}{{50, 0, 1, 1}, {50, bin.TotalSize / 4, 3, 6}, {50, 1 << 40, 1, 1}, {0, bin.TotalSize / 4, 1, 1}} {
 		var pieces []mergedPiece
-		rows, err := merge(tc.pieceSize, func(p mergedPiece) error { pieces = append(pieces, p); return nil })
+		rows, err := merge(tc.rowGroupRows, tc.pieceSize, func(p mergedPiece) error { pieces = append(pieces, p); return nil })
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -92,7 +92,7 @@ func TestSpatialMergeInPieces(t *testing.T) {
 
 	full := errors.New("no space")
 	calls := 0
-	if _, err := merge(bin.TotalSize/4, func(mergedPiece) error { calls++; return full }); !errors.Is(err, full) || calls != 1 {
+	if _, err := merge(50, bin.TotalSize/4, func(mergedPiece) error { calls++; return full }); !errors.Is(err, full) || calls != 1 {
 		t.Errorf("err = %v after %d files, want the merge to stop at the first that cannot be saved", err, calls)
 	}
 	if left, _ := os.ReadDir(spill); len(left) != 0 {
