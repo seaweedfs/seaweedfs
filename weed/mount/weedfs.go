@@ -45,13 +45,11 @@ type Option struct {
 	filerIndex int32 // align memory for atomic read/write
 	// Takeover is set for a process that takes a live mount over from another
 	// one: it gets cache directories of its own.
-	Takeover                    bool
-	FilerAddresses              []pb.ServerAddress
-	MountDirectory              string
-	FilerBucketsPath            string
-	GrpcDialOption              grpc.DialOption
-	FilerSigningKey             security.SigningKey
-	FilerSigningExpiresAfterSec int
+	Takeover         bool
+	FilerAddresses   []pb.ServerAddress
+	MountDirectory   string
+	FilerBucketsPath string
+	GrpcDialOption   grpc.DialOption
 	// FilerTokenSource, when set, authorizes every filer gRPC call, stream
 	// opening and subscription of this mount; nil keeps the connection's own
 	// credentials. It is never sent to master, volume or peer mount services.

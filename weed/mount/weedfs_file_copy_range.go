@@ -698,21 +698,23 @@ func (fh *FileHandle) storedInterruptedCopy(base, stored *filer_pb.Entry) bool {
 		})
 }
 
+// filerHTTPJwt signs a filer HTTP request with the process-wide filer HTTP
+// key as security.toml holds it now.
+var filerHTTPJwt = util_http.JwtForFilerServer
+
 // canSignFilerCopy reports whether a server-side copy may be tried. A mount
 // with a filer token file but no filer signing key would send the filer HTTP
 // request unsigned: its token is a gRPC credential. That request is skipped, so
 // the copy streams through the chunk path instead of failing as ambiguous. A
 // mount without a token file keeps its behaviour, signed or not.
 func (wfs *WFS) canSignFilerCopy() bool {
-	return wfs.option == nil || wfs.option.FilerTokenSource == nil || len(wfs.option.FilerSigningKey) > 0
+	return wfs.option == nil || wfs.option.FilerTokenSource == nil || wfs.filerCopyJWT() != ""
 }
 
 // filerCopyJWT signs the filer HTTP request of a server-side copy with the
-// filer HTTP key. A mount with only a filer token file holds no such key, so
-// it never tries a server-side copy; see canSignFilerCopy.
+// filer HTTP key as security.toml holds it now, so a key rotation reaches the
+// mount without a restart. A mount with only a filer token file holds no such
+// key, so it never tries a server-side copy; see canSignFilerCopy.
 func (wfs *WFS) filerCopyJWT() security.EncodedJwt {
-	if wfs.option == nil || len(wfs.option.FilerSigningKey) == 0 {
-		return ""
-	}
-	return security.GenJwtForFilerServer(wfs.option.FilerSigningKey, wfs.option.FilerSigningExpiresAfterSec)
+	return security.EncodedJwt(filerHTTPJwt(true))
 }

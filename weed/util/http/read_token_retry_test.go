@@ -78,10 +78,7 @@ func TestRetriedFetchChunkDataSelectsTokenPerAttempt(t *testing.T) {
 // well. The retry must carry a newer one than the attempt that failed.
 func TestRetriedFetchChunkDataSelectsFilerTokenPerAttempt(t *testing.T) {
 	const readKey = "filer-read-key"
-	loadFilerJwtConfigOnce.Do(func() {})
-	key, expires := filerReadSigningKey, filerReadSigningKeyExpires
-	t.Cleanup(func() { filerReadSigningKey, filerReadSigningKeyExpires = key, expires })
-	filerReadSigningKey, filerReadSigningKeyExpires = security.SigningKey(readKey), 10
+	useSecurityToml(t, "[jwt.filer_signing.read]\nkey = \""+readKey+"\"\nexpires_after_seconds = 10\n")
 
 	for _, isFullChunk := range []bool{true, false} {
 		name := "streamed"
