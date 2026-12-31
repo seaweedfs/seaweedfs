@@ -216,45 +216,69 @@ var errNoProxySlot = errors.New("as many reads as the volume server gets at a ti
 
 // proxyRead asks the volume servers for a chunk: the next one once one fails, and as
 // well once one does not answer, see util_http.OpenChunk.
+//
+// It limits the concurrent reads per volume server to prevent overload. A read goes
+// where there is room. It waits for room before it asks anybody, as a wait after that
+// would pass for one for the answer of the server.
 func (fs *FilerServer) proxyRead(r *http.Request, fileId string, targetURLs []string) (*http.Response, *proxyFailure) {
 	ctx := r.Context()
 	var mu sync.Mutex // the requests run side by side
 	failure := &proxyFailure{status: http.StatusNotFound}
 
 	for len(targetURLs) > 0 {
-		// Limit concurrent reads per volume server to prevent overload. A read goes
-		// where there is room, and waits for it only before it asks anybody: the wait
-		// would pass for one for the answer of the server. Those without room are
-		// asked when all others have failed.
-		targetURLs = slices.Clone(util_http.ReachableFirst(targetURLs))
+		targetURLs = slices.Clone(targetURLs)
 		slices.SortStableFunc(targetURLs, func(a, b string) int { return proxySlotsTaken(a) - proxySlotsTaken(b) })
+		targetURLs = util_http.ReachableFirst(targetURLs) // a server that hangs has room
 		first := targetURLs[0]
 		if err := acquireProxySemaphore(ctx, hostOfUrl(first)); err != nil {
 			glog.V(0).InfofCtx(ctx, "proxy to %s cancelled while waiting: %v", hostOfUrl(first), err)
 			return nil, &proxyFailure{status: http.StatusServiceUnavailable}
 		}
 		var firstAsked atomic.Bool
+		asked, unanswered := 0, 0
 		var withoutRoom []string
 
 		response, _, err := util_http.OpenChunk(ctx, targetURLs, func(ctx context.Context, targetURL string) (*http.Response, error) {
 			host := hostOfUrl(targetURL)
-			if hasSlot := targetURL == first && firstAsked.CompareAndSwap(false, true); !hasSlot && !tryAcquireProxySemaphore(host) {
-				mu.Lock()
-				defer mu.Unlock()
+			hasSlot := targetURL == first && firstAsked.CompareAndSwap(false, true) || tryAcquireProxySemaphore(host)
+
+			mu.Lock()
+			if !hasSlot && unanswered == 0 && asked > 0 {
+				// All before it have failed. The others may have room.
 				withoutRoom = append(withoutRoom, targetURL)
+				mu.Unlock()
 				return nil, errNoProxySlot
 			}
+			// A read whose server does not answer leaves it without a wait for a slot at
+			// the next one: there are no more of these than slots of servers that hang.
+			waits := !hasSlot && unanswered == 0
+			asked++
+			unanswered++
+			mu.Unlock()
+			if waits { // the first one was just found to hang
+				if err := acquireProxySemaphore(ctx, host); err != nil {
+					return nil, err
+				}
+				hasSlot = true
+			}
+
 			response, failed := fs.askVolumeServer(ctx, r, fileId, targetURL)
+
+			mu.Lock()
+			defer mu.Unlock()
+			unanswered--
+			release := func() {}
+			if hasSlot {
+				release = sync.OnceFunc(func() { releaseProxySemaphore(host) })
+			}
 			if failed != nil {
-				releaseProxySemaphore(host)
-				mu.Lock()
-				defer mu.Unlock()
+				release()
 				if failed.rank() >= failure.rank() {
 					failure = failed
 				}
 				return nil, failed
 			}
-			response.Body = &proxySlotBody{ReadCloser: response.Body, release: sync.OnceFunc(func() { releaseProxySemaphore(host) })}
+			response.Body = &proxySlotBody{ReadCloser: response.Body, release: release}
 			return response, nil
 		})
 		if !firstAsked.Swap(true) {

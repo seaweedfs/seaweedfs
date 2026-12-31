@@ -631,6 +631,28 @@ func TestProxyReadLeavesAHungReplica(t *testing.T) {
 	if asked.Load() == 0 {
 		t.Error("the hung server was not asked at all")
 	}
+
+	// Nor does it once the good server has no slot free: not to a read that finds out,
+	// and one that comes later waits for a slot of the good server.
+	for range proxyReadConcurrencyPerVolumeServer {
+		if err := acquireProxySemaphore(context.Background(), goodHost); err != nil {
+			t.Fatal(err)
+		}
+	}
+	alsoHung := httptest.NewServer(hung.Config.Handler)
+	defer alsoHung.Close()
+	defer proxySemaphores.Delete(alsoHung.Listener.Addr().String())
+	if code, body := read(http.MethodGet, alsoHung.URL+"/"+proxyTestFileId, good.URL+"/"+proxyTestFileId); code != http.StatusOK || body != "chunk" {
+		t.Errorf("got %d %q while the good server has no slot free", code, body)
+	}
+	time.AfterFunc(300*time.Millisecond, func() { releaseProxySemaphore(goodHost) })
+	if code, body := read(http.MethodGet, alsoHung.URL+"/"+proxyTestFileId, good.URL+"/"+proxyTestFileId); code != http.StatusOK || body != "chunk" {
+		t.Errorf("got %d %q once a slot of the good server was free", code, body)
+	}
+	for range proxyReadConcurrencyPerVolumeServer - 1 {
+		releaseProxySemaphore(goodHost)
+	}
+
 	for deadline := time.Now().Add(5 * time.Second); left.Load() < asked.Load() || len(proxySemaphore(hungHost))+len(proxySemaphore(goodHost)) > 0; time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatalf("%d of %d requests to the hung server were given up, %d and %d slots are taken", left.Load(), asked.Load(), len(proxySemaphore(hungHost)), len(proxySemaphore(goodHost)))
