@@ -166,6 +166,12 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 		cpSrcPath = rawCopySource
 	}
 
+	if _, sourceQuery, _ := strings.Cut(rawCopySource, "?"); sourceQuery != "" {
+		if query, _ := url.ParseQuery(sourceQuery); namesEmptyVersion(query) {
+			s3err.WriteErrorResponseWithMessage(w, r, s3err.ErrInvalidArgument, emptyVersionMessage)
+			return
+		}
+	}
 	srcBucket, srcObject, srcVersionId := pathToBucketObjectAndVersion(rawCopySource, cpSrcPath)
 
 	glog.V(3).Infof("CopyObjectHandler %s %s (version: %s) => %s %s", srcBucket, srcObject, srcVersionId, dstBucket, dstObject)
@@ -1284,6 +1290,12 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 		cpSrcPath = rawCopySource
 	}
 
+	if _, sourceQuery, _ := strings.Cut(rawCopySource, "?"); sourceQuery != "" {
+		if query, _ := url.ParseQuery(sourceQuery); namesEmptyVersion(query) {
+			s3err.WriteErrorResponseWithMessage(w, r, s3err.ErrInvalidArgument, emptyVersionMessage)
+			return
+		}
+	}
 	srcBucket, srcObject, srcVersionId := pathToBucketObjectAndVersion(rawCopySource, cpSrcPath)
 
 	glog.V(4).Infof("CopyObjectPart: Parsed srcBucket=%q, srcObject=%q, srcVersionId=%q",
