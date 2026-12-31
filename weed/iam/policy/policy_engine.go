@@ -778,6 +778,10 @@ func (e *PolicyEngine) matchesResources(resources []string, requestedResource st
 		if awsIAMResourceMatch(policy_engine.CanonicalIAMResource(resource), requestedResource, evalCtx) {
 			return true
 		}
+		// An sts: action is authorized against the ARN that its caller has for the role.
+		if strings.HasPrefix(evalCtx.Action, "sts:") && awsIAMResourceMatch(resource, requestedResource, evalCtx) {
+			return true
+		}
 	}
 	return false
 }
