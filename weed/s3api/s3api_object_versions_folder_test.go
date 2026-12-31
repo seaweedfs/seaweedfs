@@ -175,6 +175,53 @@ func TestVersionListingWithAPointerToAnObjectNamedLikeAVersion(t *testing.T) {
 	require.Equal(t, id, versionIdOrNull(read))
 }
 
+// A version written outside the normal PUT path has its id only in its name. A listing
+// has it, as a GET does.
+func TestVersionListingHasAVersionWithoutAnIdAttribute(t *testing.T) {
+	const versionsDir = "/buckets/b/a" + s3_constants.VersionsFolder
+	now := time.Now().Add(-time.Hour)
+	older, newer := invertedVersionId(now.Add(-time.Minute)), invertedVersionId(now)
+	for _, tc := range []struct {
+		name     string
+		imported string
+		extended map[string][]byte
+	}{
+		{"the newest, without attributes", newer, nil},
+		{"the newest, with other attributes", newer, map[string][]byte{s3_constants.ExtETagKey: []byte("abc")}},
+		{"an older one", older, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{
+				versionsDir: {Name: "a.versions", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}},
+			}}
+			for id, at := range map[string]time.Time{older: now.Add(-time.Minute), newer: now} {
+				entry := &filer_pb.Entry{Name: "v_" + id, Attributes: &filer_pb.FuseAttributes{Mtime: at.Unix()}, Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(id)}}
+				if id == tc.imported {
+					entry.Extended = tc.extended
+				}
+				f.entries[versionsDir+"/v_"+id] = entry
+			}
+			s3a := newPutTestServer(t, startFakeFiler(t, f))
+			s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningEnabled})
+			page, err := s3a.listObjectVersions("b", "", "", "", "", 1000)
+			require.NoError(t, err)
+			latest := map[string]bool{}
+			for _, e := range page.Entries {
+				require.NotNil(t, e.Version)
+				require.Equal(t, "a", e.Version.Key)
+				latest[e.Version.VersionId] = e.Version.IsLatest
+			}
+			require.Equal(t, map[string]bool{newer: true, older: false}, latest)
+			read, err := s3a.getLatestObjectVersion("b", "a")
+			require.NoError(t, err)
+			require.Equal(t, "v_"+newer, read.Name)
+			read, err = s3a.getSpecificObjectVersion("b", "a", tc.imported)
+			require.NoError(t, err)
+			require.Equal(t, "v_"+tc.imported, read.Name)
+		})
+	}
+}
+
 // The null delete marker of "k" and the object of the key "k.versions/v_null" have the
 // same path. A PUT of "k" in a suspended bucket removes only the marker.
 func TestSuspendedRoutedPutKeepsTheObjectOfAnotherKey(t *testing.T) {

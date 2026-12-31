@@ -1405,20 +1405,9 @@ func (vc *versionCollector) getObjectVersionList(object string, versionsEntry *f
 		totalEntries += len(entries)
 
 		scan.add(entries...)
-		for i, entry := range entries {
+		for _, entry := range entries {
 			// Track last entry for pagination
 			startFrom = entry.Name
-
-			if entry.Extended == nil {
-				glog.V(2).Infof("getObjectVersionList: entry %d has no Extended metadata, skipping", i)
-				continue
-			}
-
-			_, hasVersionId := entry.Extended[s3_constants.ExtVersionIdKey]
-			if !hasVersionId {
-				glog.V(2).Infof("getObjectVersionList: entry %d has no version ID, skipping", i)
-				continue
-			}
 
 			versionId := versionIdFromEntry(entry)
 			if versionId == "" {
