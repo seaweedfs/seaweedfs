@@ -437,8 +437,11 @@ func (s *keyRangeSource) refine(ctx context.Context, plan *spatialPlan, entry ic
 		retry := time.Now().Add(footerRetryAfter)
 		s.recheckAt(retry)
 		s.readBytes -= size // files that cannot be read must not keep the others from being
-		if !full && ctx.Err() == nil {
-			s.remember(entry, [3]int64{spatialKeyNone, retry.UnixMilli()})
+		if ctx.Err() == nil {
+			s.replan = true // the cached answer may rest on this footer
+			if !full {
+				s.remember(entry, [3]int64{spatialKeyNone, retry.UnixMilli()})
+			}
 		}
 		return keyRange{}, false
 	}

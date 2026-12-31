@@ -1061,6 +1061,9 @@ func TestTierPlanGoesOnWithTheMemoryFull(t *testing.T) {
 		if bins := planTierBins(context.Background(), entries, plan, specByID(state.Metadata), config, source); len(bins) != want {
 			t.Errorf("pass %d: %d sets after %d reads, want %d", pass, len(bins), source.reads, want)
 		}
+		if pass == 0 && !source.replan {
+			t.Error("a footer could not be read and the cached answer stays")
+		}
 		source.save(context.Background())
 	}
 }
@@ -1170,5 +1173,35 @@ func TestCompactSpatialTiersCountsAStopBetweenMergesForTheNext(t *testing.T) {
 		if n != 1 {
 			t.Errorf("partition %s counted %d times", group, n)
 		}
+	}
+}
+
+// A job that cannot read the footers detection planned with takes the cached answer out: no snapshot would.
+func TestTierJobThatCannotReadAFooterIsNotEligibleAgain(t *testing.T) {
+	fs, client := startFakeFiler(t)
+	setup := tierTestSetup
+	files := scatteredGeoFiles(8, 500, 11)
+	populateGeoTable(t, fs, setup, files, geoTableOptions{})
+	if !tierEligible(t, client, setup, tierTestConfig) {
+		t.Fatal("not eligible")
+	}
+	// what detection read was not remembered
+	if err := s3tables.MutateCatalogEntry(context.Background(), client, path.Join(s3tables.TablesPath, setup.BucketName, setup.tablePath()), nil, func(entry *filer_pb.Entry) error {
+		delete(entry.Extended, extendedKeyCompactionKeyRanges)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range files {
+		fs.putEntry(dvTestDataDir, f.Name, &filer_pb.Entry{Name: f.Name, Content: []byte("not a parquet file")})
+	}
+	if !tierEligible(t, client, setup, tierTestConfig) {
+		t.Fatal("the cached answer was not read: this checks nothing")
+	}
+	if result, metrics := runTiers(t, client, setup, tierTestConfig); len(metrics) != 0 {
+		t.Fatalf("result %q, metrics %v; want nothing merged", result, metrics)
+	}
+	if tierEligible(t, client, setup, tierTestConfig) {
+		t.Error("eligible again with footers that cannot be read")
 	}
 }
