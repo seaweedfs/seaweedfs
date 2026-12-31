@@ -274,6 +274,7 @@ func (wfs *WFS) joinCreatedFile(ctx context.Context, fh *FileHandle, dir, name s
 		return true, &flushAgainError{refused: refusal}
 	}
 
+	since := fh.sinceBase.Load()
 	joined := proto.Clone(stored).(*filer_pb.Entry)
 	joined.Chunks = append(joined.Chunks, own.Chunks...)
 	joined.Attributes.FileSize = uint64(max(int64(filer.FileSize(stored)), int64(filer.FileSize(own))))
@@ -290,6 +291,7 @@ func (wfs *WFS) joinCreatedFile(ctx context.Context, fh *FileHandle, dir, name s
 		// store them where the kernel put them, over the other client's.
 		fh.rebaseEntry(own, joined)
 		fh.setAuthoritativeBase(nil)
+		fh.sinceBase.Store(since)
 		return handled, err
 	}
 	if handled {
