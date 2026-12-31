@@ -1068,6 +1068,60 @@ func TestCompactDropsDeletedDamagedNeedle(t *testing.T) {
 	}
 }
 
+func TestCompactOlderVersions(t *testing.T) {
+	for name, compact := range map[string]func(v *Volume) error{
+		"by index": func(v *Volume) error { return v.CompactByIndex(nil) },
+		"by data":  func(v *Volume) error { return v.CompactByVolumeData(nil) },
+	} {
+		for _, version := range []needle.Version{needle.Version1, needle.Version2} {
+			t.Run(fmt.Sprintf("%s v%d", name, version), func(t *testing.T) {
+				dir := t.TempDir()
+				open := func() *Volume {
+					v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+					if err != nil {
+						t.Fatalf("open the volume: %v", err)
+					}
+					return v
+				}
+				// A new volume always has the current version.
+				v := open()
+				if _, err := v.DataBackend.WriteAt([]byte{byte(version)}, 0); err != nil {
+					t.Fatalf("set the version: %v", err)
+				}
+				v.Close()
+				if err := os.Remove(v.FileName(".vif")); err != nil {
+					t.Fatalf("remove the .vif: %v", err)
+				}
+				v = open()
+				defer func() { v.Close() }()
+				needles := map[uint64]*needle.Needle{}
+				for id := uint64(1); id <= 4; id++ {
+					needles[id] = newRandomNeedle(id)
+					if _, _, _, err := v.writeNeedle2(needles[id], true, false, false); err != nil {
+						t.Fatalf("write needle %d: %v", id, err)
+					}
+				}
+				syncVolumeFiles(t, v)
+				if err := compact(v); err != nil {
+					t.Fatalf("compact: %v", err)
+				}
+				if err := v.CommitCompact(); err != nil {
+					t.Fatalf("commit: %v", err)
+				}
+				if v.Version() != version {
+					t.Fatalf("the volume has version %d, want %d", v.Version(), version)
+				}
+				for id := uint64(1); id <= 4; id++ {
+					n := &needle.Needle{Id: types.NeedleId(id)}
+					if _, err := v.readNeedle(n, nil, nil); err != nil || !bytes.Equal(n.Data, needles[id].Data) {
+						t.Errorf("read needle %d: %d bytes, %v", id, len(n.Data), err)
+					}
+				}
+			})
+		}
+	}
+}
+
 func newRandomNeedle(id uint64) *needle.Needle {
 	n := new(needle.Needle)
 	// never zero bytes: an empty needle writes a size-0 .dat record, indistinguishable from a delete marker

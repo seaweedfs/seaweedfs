@@ -1200,13 +1200,12 @@ func (v *Volume) copyDataBasedOnIndexFile(opts *CompactOptions) (err error) {
 				v.Id, value.Key, offset.ToActualOffset(), size, n.Id)
 			n.Id = value.Key
 		}
-		_, _, actualSize, err := n.Append(dstDatBackend, opts.superBlock.Version)
-		if err != nil {
+		if _, _, _, err := n.Append(dstDatBackend, opts.superBlock.Version); err != nil {
 			return fmt.Errorf("cannot append needle: %s", err)
 		}
 		// Append sets n.Size again: damaged flags, which the checksum does not
 		// cover, can make the record shorter than it was.
-		return kept(value.Key, n.Size, actualSize)
+		return kept(value.Key, n.Size, n.DiskSize(opts.version))
 	})
 	if err != nil {
 		return err
