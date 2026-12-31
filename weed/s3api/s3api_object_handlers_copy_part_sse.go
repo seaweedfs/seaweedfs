@@ -155,7 +155,13 @@ func (s3a *S3ApiServer) readCopySource(r *http.Request, source *filer_pb.Entry, 
 		// A file that was grown reads as zeros past its data.
 		return writeZeroBytes(w, size-int64(len(data)))
 	}
-	reader, err := s3a.openSourcePlaintextReader(r.Context(), source, r.Header, 0, size-1)
+	// The SSE readers need the data chunks. An update in place keeps the
+	// manifests of its source, so only a copy of the entry is flattened.
+	flat := &filer_pb.Entry{Attributes: source.Attributes, Chunks: source.Chunks, Extended: source.Extended, RemoteEntry: source.RemoteEntry}
+	if _, err := s3a.flattenManifestChunks(r.Context(), flat); err != nil {
+		return cmp.Or(copyAbandoned(r.Context()), fmt.Errorf("resolve source manifest chunks: %w", err))
+	}
+	reader, err := s3a.openSourcePlaintextReader(r.Context(), flat, r.Header, 0, size-1)
 	var written int64
 	if err == nil {
 		written, err = io.Copy(w, reader)

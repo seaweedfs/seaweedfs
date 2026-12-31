@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,9 +15,12 @@ import (
 
 	"github.com/gorilla/mux"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 )
 
 func sha256Base64(data []byte) string {
@@ -91,6 +95,89 @@ func TestCopyObjectChecksumAlgorithmOfMultipartSource(t *testing.T) {
 			}
 			require.NotContains(t, string(stored.Extended[s3_constants.SeaweedFSMultipartPartBoundaries]), "rfPzYw==",
 				"a CRC32 of a part must not be answered as its SHA256")
+		})
+	}
+}
+
+// foldChunks puts chunks into one manifest chunk, as a large object has them.
+func foldChunks(t *testing.T, volume *fakeVolumeServer, chunks []*filer_pb.FileChunk) *filer_pb.FileChunk {
+	t.Helper()
+	held := make([]*filer_pb.FileChunk, 0, len(chunks))
+	for _, chunk := range chunks {
+		held = append(held, proto.Clone(chunk).(*filer_pb.FileChunk))
+	}
+	filer_pb.BeforeEntrySerialization(held)
+	data, err := proto.Marshal(&filer_pb.FileChunkManifest{Chunks: held})
+	require.NoError(t, err)
+	fid := needle.NewFileId(5, uint64(0xa00+chunks[0].Offset), 1).String()
+	volume.mu.Lock()
+	volume.stored[fid] = data
+	for i, chunk := range chunks { // a manifest names its chunks by the canonical fid
+		volume.stored[held[i].GetFileIdString()] = volume.stored[chunk.GetFileIdString()]
+	}
+	volume.mu.Unlock()
+	return &filer_pb.FileChunk{FileId: fid, Offset: chunks[0].Offset, Size: filer.TotalSize(chunks) - uint64(chunks[0].Offset), IsChunkManifest: true}
+}
+
+// The chunks of an encrypted source carry its keys and IVs, also while a
+// manifest holds them. The update in place keeps the manifests.
+func TestCopyObjectChecksumAlgorithmOfManifestSource(t *testing.T) {
+	for _, folded := range []int{1, 2} {
+		for _, destination := range []string{"copy", "obj"} {
+			t.Run(fmt.Sprintf("%d of 2 chunks to %s", folded, destination), func(t *testing.T) {
+				m := newSSES3MultipartTest(t)
+				data := m.multipartObject("obj", false, false)
+				source := m.entry("/buckets/b/obj")
+				require.Len(t, source.Chunks, 2)
+				manifest := foldChunks(t, m.volume, source.Chunks[:folded])
+				m.filer.mu.Lock()
+				source.Chunks = append([]*filer_pb.FileChunk{manifest}, source.Chunks[folded:]...)
+				m.filer.mu.Unlock()
+				m.settled[manifest.FileId] = true
+
+				w := copyWithHeaders(m.s3a, "obj", destination, map[string]string{
+					s3_constants.AmzChecksumAlgorithm:    "SHA256",
+					s3_constants.AmzServerSideEncryption: s3_constants.SSEAlgorithmAES256,
+					s3_constants.AmzUserMetaDirective:    DirectiveReplace,
+				})
+				m.settleUploads()
+				stored := m.entry("/buckets/b/" + destination)
+				requireCopyChecksum(t, w, stored, s3_constants.AmzChecksumSHA256, sha256Base64(data))
+				require.Equal(t, destination == "obj", filer.HasChunkManifest(stored.Chunks))
+				require.True(t, bytes.Equal(data, m.get(destination, "").Body.Bytes()))
+			})
+		}
+	}
+}
+
+func TestReadCopySourceResolvesManifests(t *testing.T) {
+	src := newSSEKMSCopySource(t)
+	keyPair := GenerateTestSSECKey(1)
+	customerKey := &SSECustomerKey{Algorithm: s3_constants.SSEAlgorithmAES256, Key: keyPair.Key, KeyMD5: keyPair.KeyMD5}
+	data := randomBytes(t, 350)
+
+	ssec1, iv := src.ssecPart(data[:200], 0, 64, customerKey)
+	ssec2, _ := src.ssecPart(data[200:], 200, 64, customerKey)
+	kms1, key := src.encryptPart(data[:200], 0, 64)
+	kms2, _ := src.encryptPart(data[200:], 200, 64)
+	kmsEntry := sseKMSSourceEntry(len(data), append(kms1, kms2...))
+	var err error
+	kmsEntry.Extended[s3_constants.SeaweedFSSSEKMSKey], err = SerializeSSEKMSMetadata(key)
+	require.NoError(t, err)
+
+	for name, source := range map[string]*filer_pb.Entry{
+		"SSE-C":   ssecSourceEntry(len(data), append(ssec1, ssec2...), iv, keyPair),
+		"SSE-KMS": kmsEntry,
+	} {
+		t.Run(name, func(t *testing.T) {
+			manifest := foldChunks(t, src.volume, source.Chunks)
+			source.Chunks = []*filer_pb.FileChunk{manifest}
+			r := httptest.NewRequest(http.MethodPut, "/b/dst", nil)
+			SetupTestSSECCopyHeaders(r, keyPair)
+			var got bytes.Buffer
+			require.NoError(t, src.s3a.readCopySource(r, source, &got))
+			require.True(t, bytes.Equal(data, got.Bytes()))
+			require.Equal(t, []*filer_pb.FileChunk{manifest}, source.Chunks)
 		})
 	}
 }
