@@ -193,3 +193,19 @@ func TestIamGrpcStore_ServiceAccountNotFound(t *testing.T) {
 		t.Fatalf("DeleteServiceAccount of a missing account: got %v, want ErrServiceAccountNotFound", err)
 	}
 }
+
+// The admin server has a manager for each filer group.
+func TestManagersKeepTheirOwnFiler(t *testing.T) {
+	var managers []*credential.CredentialManager
+	for _, address := range []pb.ServerAddress{"east:8888", "west:8888"} {
+		cm, err := credential.NewCredentialManager(credential.StoreTypeGrpc, nil, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cm.SetFilerAddressFunc(func() pb.ServerAddress { return address }, nil)
+		managers = append(managers, cm)
+	}
+	if got := managers[0].Store.(*IamGrpcStore).filerAddressFunc(); got != "east:8888" {
+		t.Errorf("the first manager uses filer %s", got)
+	}
+}
