@@ -647,7 +647,7 @@ func (v *Volume) deleteNeedle2(n *needle.Needle, fsync bool) (Size, error) {
 }
 
 func (v *Volume) doDeleteRequest(n *needle.Needle) (Size, error) {
-	glog.V(4).Infof("delete needle %s", needle.NewFileIdFromNeedle(v.Id, n).String())
+	glog.V(4).Infof("delete needle %s", needle.NewFileIdFromNeedle(v.Id, n))
 	size, offset, tombstoned, err := v.appendDeleteRequest(n)
 	if err != nil || !tombstoned {
 		return size, err
