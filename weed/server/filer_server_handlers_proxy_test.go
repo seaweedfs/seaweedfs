@@ -609,11 +609,15 @@ func TestProxyReadLeavesAHungReplica(t *testing.T) {
 		fs.proxyToVolumeServerURL(w, r, proxyTestFileId, urls...)
 		return w.Code, w.Body.String()
 	}
-	for range 100 { // for the budget that the second requests are on
-		if code, body := read(http.MethodGet, good.URL+"/"+proxyTestFileId); code != http.StatusOK || body != "chunk" {
-			t.Fatalf("got %d %q from a good server", code, body)
+	fillBudget := func() { // that the second requests are on
+		t.Helper()
+		for range 100 {
+			if code, body := read(http.MethodGet, good.URL+"/"+proxyTestFileId); code != http.StatusOK || body != "chunk" {
+				t.Fatalf("got %d %q from a good server", code, body)
+			}
 		}
 	}
+	fillBudget()
 
 	var wg sync.WaitGroup
 	for i := range 3 * proxyReadConcurrencyPerVolumeServer {
@@ -634,6 +638,7 @@ func TestProxyReadLeavesAHungReplica(t *testing.T) {
 
 	// Nor does it once the good server has no slot free: not to a read that finds out,
 	// and one that comes later waits for a slot of the good server.
+	fillBudget()
 	for range proxyReadConcurrencyPerVolumeServer {
 		if err := acquireProxySemaphore(context.Background(), goodHost); err != nil {
 			t.Fatal(err)
