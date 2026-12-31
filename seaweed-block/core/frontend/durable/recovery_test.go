@@ -4,6 +4,7 @@
 package durable_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/seaweedfs/seaweed-block/core/frontend"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
+	"github.com/seaweedfs/seaweed-block/core/storage"
 )
 
 // #5 clean recover path.
@@ -111,5 +113,62 @@ func TestT3b_Recovery_Report_FieldsPopulated(t *testing.T) {
 				t.Errorf("RecoveredLSN=0 after Write+Sync; expected >0")
 			}
 		})
+	}
+}
+
+// A replica that stopped in the middle of its rebuild comes back and takes the
+// next one. Until that one completes it acknowledges nothing; then it serves.
+func TestAReplicaThatStoppedInItsRebuildComesBack(t *testing.T) {
+	ctx := context.Background()
+	cfg := durable.ProviderConfig{Impl: durable.ImplWALStore, StorageRoot: t.TempDir(), BlockSize: 4096, NumBlocks: 16}
+	start := func() (*durable.DurableProvider, frontend.Backend) {
+		t.Helper()
+		p, err := durable.NewDurableProvider(cfg, v1View())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = p.Close() })
+		backend, err := p.Open(ctx, "v1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report, err := p.RecoverVolume(ctx, "v1"); err != nil {
+			t.Fatalf("start: %v (%s)", err, report.Evidence)
+		}
+		return p, backend
+	}
+	rebuild := func(p *durable.DurableProvider, baseLSN uint64, id byte, blocks uint32) storage.InstallHandle {
+		t.Helper()
+		h, err := storage.BeginInstall(p.LogicalStorage("v1"), baseLSN, [16]byte{id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for lba := range blocks {
+			if err := h.WriteBase(lba, bytes.Repeat([]byte{id}, 4096)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return h
+	}
+
+	p, _ := start()
+	rebuild(p, 5, 1, 3) // of 16 blocks
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	p, backend := start()
+	if _, err := p.LogicalStorage("v1").Sync(); !errors.Is(err, storage.ErrBaseInstalling) {
+		t.Fatalf("Sync before the next rebuild: %v; want %v", err, storage.ErrBaseInstalling)
+	}
+	if err := rebuild(p, 6, 2, 16).MarkBaseComplete(); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, 16*4096)
+	if _, err := backend.Read(ctx, 0, got); err != nil || !bytes.Equal(got, bytes.Repeat([]byte{2}, len(got))) {
+		t.Fatalf("after the rebuild: %x, %v; want its blocks", got[:4], err)
+	}
+	if err := backend.Sync(ctx); err != nil {
+		t.Fatal(err)
 	}
 }
