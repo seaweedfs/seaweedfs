@@ -1,10 +1,13 @@
 package s3api
 
 import (
+	"bytes"
 	"context"
+	"encoding/xml"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 	"time"
 
@@ -204,6 +207,97 @@ func TestGovernanceBypassUsesBodyObjectKey(t *testing.T) {
 	}
 	if s3a.checkGovernanceBypassPermission(req, "test-bucket", "denied/object") {
 		t.Fatal("object-scoped bypass grant authorized a key outside its prefix")
+	}
+}
+
+// A condition on s3:VersionId is about the version that DeleteObjects names in its body. One
+// in the query of the request must not stand in for it.
+func TestGovernanceBypassUsesBodyVersionId(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		granted, inURL  string // empty for the version in the body
+		wantAccessError bool
+	}{
+		{name: "the version may be deleted"},
+		{name: "another version may be, and is in the query", granted: "other", inURL: "other", wantAccessError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			filer, s3a := newVersionedPutFiler(t)
+			s3a.bucketConfigCache.Set("b", &BucketConfig{
+				Name:             "b",
+				Versioning:       s3_constants.VersioningEnabled,
+				ObjectLockConfig: &ObjectLockConfiguration{ObjectLockEnabled: s3_constants.ObjectLockEnabled},
+			})
+			versionId := latestVersionId(filer)
+			versionKey := "/buckets/b/k.versions/v_" + versionId
+			filer.mu.Lock()
+			filer.entries[versionKey].Extended[s3_constants.ExtObjectLockModeKey] = []byte(s3_constants.RetentionModeGovernance)
+			filer.entries[versionKey].Extended[s3_constants.ExtRetentionUntilDateKey] = []byte(strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10))
+			filer.mu.Unlock()
+			granted := tc.granted
+			if granted == "" {
+				granted = versionId
+			}
+			s3a.iam = &IdentityAccessManagement{isAuthEnabled: true}
+			s3a.policyEngine = NewBucketPolicyEngine()
+			s3a.iam.policyEngine = s3a.policyEngine
+			require.NoError(t, s3a.policyEngine.engine.SetBucketPolicy("b", `{"Version":"2012-10-17","Statement":[
+				{"Effect":"Allow","Principal":"*","Action":["s3:DeleteObject","s3:DeleteObjectVersion"],"Resource":"arn:aws:s3:::b/*"},
+				{"Effect":"Allow","Principal":"*","Action":"s3:BypassGovernanceRetention","Resource":"arn:aws:s3:::b/*","Condition":{"StringEquals":{"s3:VersionId":"`+granted+`"}}}]}`))
+
+			body, err := xml.Marshal(DeleteObjectsRequest{Objects: []ObjectIdentifier{{Key: "k", VersionId: versionId}}})
+			require.NoError(t, err)
+			target := "/b?delete"
+			if tc.inURL != "" {
+				target += "&versionId=" + tc.inURL
+			}
+			r := httptest.NewRequest(http.MethodPost, target, bytes.NewReader(body))
+			r.Header.Set(s3_constants.AmzBypassGovernanceRetention, "true")
+			r = mux.SetURLVars(r, map[string]string{"bucket": "b"})
+			w := httptest.NewRecorder()
+			s3a.DeleteMultipleObjectsHandler(w, r.WithContext(s3_constants.SetIdentityInContext(r.Context(), &Identity{Name: "bob", Account: &Account{Id: "bob"}})))
+
+			var response DeleteObjectsResponse
+			require.NoError(t, xml.Unmarshal(w.Body.Bytes(), &response), w.Body.String())
+			filer.mu.Lock()
+			defer filer.mu.Unlock()
+			if tc.wantAccessError {
+				require.Len(t, response.Errors, 1, w.Body.String())
+				require.Equal(t, "AccessDenied", response.Errors[0].Code)
+				require.NotNil(t, filer.entries[versionKey])
+				return
+			}
+			require.Empty(t, response.Errors, w.Body.String())
+			require.Nil(t, filer.entries[versionKey])
+		})
+	}
+}
+
+func TestGovernanceBypassVersionIdOfTheRequest(t *testing.T) {
+	iam := &IdentityAccessManagement{}
+	require.NoError(t, iam.PutPolicy("BypassOneVersion",
+		`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:BypassGovernanceRetention","Resource":"arn:aws:s3:::worm/*","Condition":{"StringEquals":{"s3:VersionId":"v1"}}}]}`))
+	s3a := &S3ApiServer{iam: iam}
+	for _, tc := range []struct {
+		method, target string
+		want           bool
+	}{
+		{http.MethodDelete, "/worm/doc.txt?versionId=v1", true},
+		{http.MethodDelete, "/worm/doc.txt?versionId=v2", false},
+		{http.MethodDelete, "/worm/doc.txt", false},
+		{http.MethodPut, "/worm/doc.txt?retention&versionId=v1", true},
+		// uploads
+		{http.MethodPut, "/worm/doc.txt?versionId=v1", false},
+		{http.MethodPost, "/worm?versionId=v1", false},
+	} {
+		req := httptest.NewRequest(tc.method, tc.target, nil)
+		req = mux.SetURLVars(req, map[string]string{"bucket": "worm", "object": "doc.txt"})
+		req = req.WithContext(s3_constants.SetIdentityInContext(req.Context(), &Identity{
+			Name:        "breaker",
+			PolicyNames: []string{"BypassOneVersion"},
+			Account:     &Account{Id: "test-account"},
+		}))
+		require.Equal(t, tc.want, s3a.checkGovernanceBypassPermission(req, "worm", "/doc.txt"), tc.method+" "+tc.target)
 	}
 }
 

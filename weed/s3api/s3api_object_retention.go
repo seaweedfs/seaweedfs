@@ -582,8 +582,13 @@ func (s3a *S3ApiServer) checkGovernanceBypassPermission(request *http.Request, b
 		}
 	}
 
+	query, versionId := request.URL.Query(), ""
+	// An upload ignores a versionId, which must not satisfy a condition on s3:VersionId.
+	if request.Method == http.MethodDelete || query.Has("retention") {
+		versionId = query.Get("versionId")
+	}
 	errCode := s3a.iam.authorizeObjectKeyAction(request, identity, request.Method,
-		s3_constants.ACTION_BYPASS_GOVERNANCE_RETENTION, bucket, s3_constants.NormalizeObjectKey(object), request.URL.Query().Get("versionId"))
+		s3_constants.ACTION_BYPASS_GOVERNANCE_RETENTION, bucket, s3_constants.NormalizeObjectKey(object), versionId)
 	if errCode != s3err.ErrNone {
 		glog.V(3).Infof("IAM authorization failed for governance bypass on %s/%s: %v", bucket, object, errCode)
 		return false
