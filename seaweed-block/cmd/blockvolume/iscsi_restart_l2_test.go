@@ -67,9 +67,8 @@ func TestISCSI_L2DurableRestartReconnect_PreservesData(t *testing.T) {
 		iscsiIQN:    iqn,
 		durableRoot: store,
 		logTag:      "iscsi-restart-r1-restarted",
-		extra:       []string{"--durable-blocks", "2048"}, // an existing store keeps its 256
+		extra:       []string{"--durable-blocks", "128"}, // an existing store keeps its 256
 	})
-	_ = r1Restart
 	waitHealthyReplica(t, statusAddr, "r1", 10*time.Second)
 	waitProductIscsiReady(t, iscsiAddr, 5*time.Second)
 
@@ -81,6 +80,39 @@ func TestISCSI_L2DurableRestartReconnect_PreservesData(t *testing.T) {
 	c2.close(t)
 	if !bytes.Equal(got, payload) {
 		t.Fatalf("read after blockvolume durable restart mismatch: got prefix=%x want prefix=%x", bytePrefix(got, 32), bytePrefix(payload, 32))
+	}
+	r1Restart.stop(t)
+
+	startG54Volume(t, bins, art, volOpts{
+		masterAddr:  masterAddr,
+		serverID:    "s1",
+		replicaID:   "r1",
+		dataAddr:    dataAddr,
+		ctrlAddr:    ctrlAddr,
+		statusAddr:  statusAddr,
+		iscsiAddr:   iscsiAddr,
+		iscsiIQN:    iqn,
+		durableRoot: store,
+		logTag:      "iscsi-restart-r1-larger",
+		extra:       []string{"--durable-blocks", "2048"}, // and is made larger
+	})
+	waitHealthyReplica(t, statusAddr, "r1", 10*time.Second)
+	waitProductIscsiReady(t, iscsiAddr, 5*time.Second)
+
+	c3 := dialG8Iscsi(t, iscsiAddr, iqn)
+	defer c3.close(t)
+	if lastLBA, _ := c3.readCapacity10(t); lastLBA != 2047 {
+		t.Fatalf("the volume started with 2048 blocks advertises last LBA %d", lastLBA)
+	}
+	c3.write10(t, 2047, payload)
+	c3.syncCache10(t)
+	for _, lba := range []uint32{11, 2047} {
+		if got := c3.read10(t, lba, 1, durableBlockSize); !bytes.Equal(got, payload) {
+			t.Fatalf("LBA %d of the larger volume: got prefix=%x want prefix=%x", lba, bytePrefix(got, 32), bytePrefix(payload, 32))
+		}
+	}
+	if got := c3.read10(t, 1000, 1, durableBlockSize); !bytes.Equal(got, make([]byte, durableBlockSize)) {
+		t.Fatalf("a new block is not zero: %x", bytePrefix(got, 32))
 	}
 }
 

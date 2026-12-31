@@ -103,9 +103,12 @@ func configuredAllocationMode() (string, error) {
 // prezeroSync syncs one prezero slice; tests replace it to order or fail it.
 var prezeroSync = func(f *os.File) error { return f.Sync() }
 
-// Only newly-created files reach this hook; existing bytes are never rewritten.
+// Only newly-created files reach this hook, and the part that Grow adds to one;
+// existing bytes are never rewritten: from is where the new ones start. sync
+// makes a slice durable: in an open store it must go through syncFile, because
+// one failed fsync is all that the kernel tells of a guest write it lost.
 // Each synced slice is reported to progress (nil: not reported).
-func prezeroNewStore(f *os.File, size int64, progress *recoveryReporter) error {
+func prezeroNewStore(f *os.File, sync func() error, from, size int64, progress *recoveryReporter) error {
 	mode, err := configuredAllocationMode()
 	if err != nil {
 		return err
@@ -116,10 +119,10 @@ func prezeroNewStore(f *os.File, size int64, progress *recoveryReporter) error {
 	zero := make([]byte, 1<<20)
 	// Allocation/size/extent metadata must be fully durable before the check:
 	// every slice is synced, the last one included.
-	err = syncedSlices(uint64(size), func(base, n uint64) error {
+	err = syncedSlices(uint64(size-from), func(base, n uint64) error {
 		for off := uint64(0); off < n; {
 			b := zero[:min(uint64(len(zero)), n-off)]
-			w, err := f.WriteAt(b, int64(base+off))
+			w, err := f.WriteAt(b, from+int64(base+off))
 			if err != nil {
 				return fmt.Errorf("storage: prezero: %w", err)
 			}
@@ -128,14 +131,14 @@ func prezeroNewStore(f *os.File, size int64, progress *recoveryReporter) error {
 			}
 			off += uint64(w)
 		}
-		return prezeroSync(f)
+		return sync()
 	}, progress)
 	if err != nil {
 		return err
 	}
-	if err := verifyInitializedFile(f); err != nil {
+	if err := verifyInitializedFile(f, from); err != nil {
 		return fmt.Errorf("storage: prezero verification: %w", err)
 	}
-	log.Printf("storage: prezero FIEMAP verified initialized file=%s bytes=%d", f.Name(), size)
+	log.Printf("storage: prezero FIEMAP verified initialized file=%s bytes=%d", f.Name(), size-from)
 	return nil
 }

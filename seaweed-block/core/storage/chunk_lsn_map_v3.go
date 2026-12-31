@@ -267,6 +267,7 @@ type chunkMapCandidateV3 struct {
 	phases                          MapCheckpointPhases
 	format                          uint32
 	zeroPosition                    uint64
+	volumeSize                      uint64 // of the volume it maps: Grow's candidate has the new one
 }
 
 func (c *chunkMapCandidateV3) descriptor(d descriptorV3) descriptorV3 {
@@ -360,7 +361,7 @@ func openChunkLSNMapV3Progress(path string, d descriptorV3, cb uint64, progress 
 	m.syncFile = f.Sync
 	m.syncDirectory = func() error { return syncDir(filepath.Dir(path)) }
 	selectedRefs := m.live.roots[mapRootKeyV3{d.MapRootLocator, d.MapGeneration}].refs
-	c := &chunkMapCandidateV3{owner: m, generation: d.MapGeneration, covered: d.MapCoveredCheckpoint, rootOffset: d.MapRootLocator, hash: d.MapRootHash, format: d.MapFormatID, zeroPosition: metadata.zeroPosition, refs: selectedRefs, entries: snapshotMapEntries(es, mapEntrySnapshot{})}
+	c := &chunkMapCandidateV3{owner: m, generation: d.MapGeneration, covered: d.MapCoveredCheckpoint, rootOffset: d.MapRootLocator, hash: d.MapRootHash, format: d.MapFormatID, zeroPosition: metadata.zeroPosition, volumeSize: d.VolumeSize, refs: selectedRefs, entries: snapshotMapEntries(es, mapEntrySnapshot{})}
 	return m, c, nil
 }
 
@@ -384,7 +385,7 @@ func (m *chunkLSNMapV3) Prepare(g, C uint64, entries []chunkLSNEntryV3, prior *c
 func (m *chunkLSNMapV3) prepareNextV3(C uint64, entries []chunkLSNEntryV3, prior *chunkMapCandidateV3) (*chunkMapCandidateV3, error) {
 	return m.prepareNextEntriesV3(C, flatMapEntries(entries), prior)
 }
-func (m *chunkLSNMapV3) prepareNextEntriesV3(C uint64, entries mapEntrySource, prior *chunkMapCandidateV3) (*chunkMapCandidateV3, error) {
+func (m *chunkLSNMapV3) prepareNextEntriesV3(C uint64, entries mapEntrySource, prior *chunkMapCandidateV3, formats ...coverageMapPreparation) (*chunkMapCandidateV3, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.failed != nil {
@@ -393,7 +394,7 @@ func (m *chunkLSNMapV3) prepareNextEntriesV3(C uint64, entries mapEntrySource, p
 	if m.lastGeneration >= counterMaxV3 {
 		return nil, ErrCounterExhausted
 	}
-	return m.prepareEntriesLockedV3(m.lastGeneration+1, C, entries, prior)
+	return m.prepareEntriesLockedV3(m.lastGeneration+1, C, entries, prior, formats...)
 }
 func (m *chunkLSNMapV3) prepareLockedV3(g, C uint64, entries []chunkLSNEntryV3, prior *chunkMapCandidateV3, formats ...coverageMapPreparation) (out *chunkMapCandidateV3, err error) {
 	return m.prepareEntriesLockedV3(g, C, flatMapEntries(entries), prior, formats...)
@@ -416,11 +417,15 @@ func (m *chunkLSNMapV3) prepareEntriesLockedV3(g, C uint64, entries mapEntrySour
 	zeroPosition := uint64(0)
 	if prior != nil {
 		identity.MapFormatID = prior.formatID()
+		identity.VolumeSize = prior.volumeSize
 		zeroPosition = prior.zeroPosition
 	}
 	if len(formats) != 0 {
 		identity.MapFormatID = formats[0].format
 		zeroPosition = formats[0].zeroPosition
+		if n := formats[0].volumeSize; n != 0 {
+			identity.VolumeSize = n
+		}
 	}
 	s, e := mapShapeForV3(identity, m.chunkBlocks)
 	if e != nil {
@@ -636,7 +641,7 @@ func (m *chunkLSNMapV3) prepareEntriesLockedV3(g, C uint64, entries mapEntrySour
 		return nil, e
 	}
 	m.lastGeneration = g
-	out = &chunkMapCandidateV3{owner: m, generation: g, covered: C, rootOffset: at, hash: mapDigestV3(mapRootDomainV3, root[:s.raw-32]), format: identity.MapFormatID, zeroPosition: zeroPosition, refs: refs, entries: currentEntries}
+	out = &chunkMapCandidateV3{owner: m, generation: g, covered: C, rootOffset: at, hash: mapDigestV3(mapRootDomainV3, root[:s.raw-32]), format: identity.MapFormatID, zeroPosition: zeroPosition, volumeSize: identity.VolumeSize, refs: refs, entries: currentEntries}
 	// The candidate is live (in flight) until a publication names it or
 	// supersedes it.
 	x := mapRootExtentsV3{rootOff: at, rootLen: s.aligned, refs: refs}

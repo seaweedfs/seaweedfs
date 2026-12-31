@@ -161,6 +161,14 @@ type ProviderConfig struct {
 	BlockSize int
 	NumBlocks uint32
 
+	// GrowToBytes: an existing walstore volume that is smaller is made
+	// this large when it is recovered. Zero: it keeps its size. A
+	// walstore-chunk volume always does, and so does one whose writes wait
+	// for its replicas (AckNeedsReplicas): a replica takes no write above
+	// its own size, so a primary that is larger would stop the volume.
+	GrowToBytes      uint64
+	AckNeedsReplicas bool
+
 	// ExpectStoreID, when set, is the store the master recorded for this
 	// replica once the volume's creation ended. The open then never creates:
 	// a missing store, or one with another id, is ErrLostStore.
@@ -1402,6 +1410,8 @@ func (p *DurableProvider) RecoverVolume(ctx context.Context, volumeID string) (R
 			report.Err = err
 			return report, err
 		}
+	} else if ws, ok := h.storage.(*storage.WALStore); ok {
+		p.growToConfigured(volumeID, ws)
 	}
 	h.backend.SetOperational(true, report.Evidence)
 	return report, nil

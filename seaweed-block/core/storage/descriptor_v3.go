@@ -310,7 +310,7 @@ func mergeDescriptorV3Mode(cur, next *descriptorV3, reset bool) error {
 		return fmt.Errorf("%w: chunk-state format or epoch moved backwards", errDescriptorTransition)
 	}
 	if next.ImplKind != cur.ImplKind || next.ImplVersion != cur.ImplVersion || next.UUID != cur.UUID ||
-		next.CreatedAt != cur.CreatedAt || !sameGeometryV3(*cur, *next) {
+		next.CreatedAt != cur.CreatedAt || !sameOrGrownV3(*cur, *next) {
 		return errDescriptorIdentityChange
 	}
 	// W and CheckpointLSN are max-merged: a stale request never lowers them.

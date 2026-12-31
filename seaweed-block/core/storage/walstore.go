@@ -64,6 +64,9 @@ type WALStore struct {
 	path string
 	fd   *os.File
 	sb   *superblock
+	// volumeBytes is sb.VolumeSize for a reader without the store's locks:
+	// Grow raises both, sb's under mu and installMu.
+	volumeBytes atomic.Uint64
 
 	dm        *dirtyMap
 	committer *GroupCommitter
@@ -298,6 +301,7 @@ func openInitializedV3(path string, f *os.File, sb *superblock, metadata BlockMe
 		checkpointLSN:  sb.WALCheckpointLSN,
 	}
 
+	s.volumeBytes.Store(sb.VolumeSize)
 	if s.nextLSN < 1 {
 		s.nextLSN = 1
 	}
@@ -635,7 +639,7 @@ func (s *WALStore) writeCaptured(ctx context.Context, deadline time.Time, lba ui
 	if err := s.stickyIOFault(); err != nil {
 		return 0, err
 	}
-	if uint64(lba) >= uint64(s.sb.VolumeSize/uint64(s.sb.BlockSize)) {
+	if lba >= s.NumBlocks() {
 		return 0, fmt.Errorf("storage: LBA %d out of range", lba)
 	}
 	if len(data) != int(s.sb.BlockSize) {
@@ -746,7 +750,7 @@ func (s *WALStore) WriteBatchContext(ctx context.Context, startLBA uint32, block
 	if len(blocks) == 0 {
 		return nil, nil
 	}
-	maxLBA := uint32(s.sb.VolumeSize / uint64(s.sb.BlockSize))
+	maxLBA := s.NumBlocks()
 	if uint64(startLBA)+uint64(len(blocks)) > uint64(maxLBA) {
 		return nil, fmt.Errorf("storage: batch [%d,%d) out of range (max %d)", startLBA, uint64(startLBA)+uint64(len(blocks)), maxLBA)
 	}
@@ -831,7 +835,7 @@ func (s *WALStore) ReadContext(ctx context.Context, lba uint32) (data []byte, er
 	if err := ctx.Err(); err != nil {
 		return nil, hydrationPending(err)
 	}
-	maxLBA := uint32(s.sb.VolumeSize / uint64(s.sb.BlockSize))
+	maxLBA := s.NumBlocks()
 	if lba >= maxLBA {
 		return nil, fmt.Errorf("storage: LBA %d out of range", lba)
 	}
@@ -1109,7 +1113,7 @@ func (s *WALStore) NextLSN() uint64 {
 
 // NumBlocks returns the addressable block count.
 func (s *WALStore) NumBlocks() uint32 {
-	return uint32(s.sb.VolumeSize / uint64(s.sb.BlockSize))
+	return uint32(s.volumeBytes.Load() / uint64(s.sb.BlockSize))
 }
 
 // BlockSize returns the IO unit size in bytes.

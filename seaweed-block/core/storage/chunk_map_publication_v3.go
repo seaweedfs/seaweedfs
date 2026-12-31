@@ -77,6 +77,7 @@ func sameMapTupleV3(d descriptorV3, c *chunkMapCandidateV3) bool {
 		return false
 	}
 	id := c.owner.identity
+	id.VolumeSize = c.volumeSize
 	return d.UUID == id.UUID && sameGeometryV3(d, id) && d.MapLineage == id.MapLineage && d.MapFormatID == c.formatID() && d.MapGeneration == c.generation && d.MapCoveredCheckpoint == c.covered && d.MapRootLocator == c.rootOffset && d.MapRootHash == c.hash
 }
 
@@ -102,7 +103,7 @@ func (p *descriptorPublisherV3) bindMapV3Progress(c *chunkMapCandidateV3, d *map
 		return e
 	}
 	if otherValid {
-		if other.UUID != current.UUID || other.MapLineage != current.MapLineage || !sameGeometryV3(other, current) {
+		if other.UUID != current.UUID || other.MapLineage != current.MapLineage || !sameOrGrownV3(other, current) {
 			return ErrMapInvalid
 		}
 		if _, _, e := readChunkLSNMapV3Progress(c.owner.fd, other, c.owner.chunkBlocks, progress); e != nil {
@@ -216,7 +217,7 @@ func openDescriptorMapV3Progress(path string, selected descriptorV3, fallback *d
 		return nil, nil, err
 	}
 	if fallback != nil {
-		if fallback.UUID != selected.UUID || fallback.MapLineage != selected.MapLineage || !sameGeometryV3(*fallback, selected) {
+		if fallback.UUID != selected.UUID || fallback.MapLineage != selected.MapLineage || !sameOrGrownV3(*fallback, selected) {
 			err = ErrMapInvalid
 		} else {
 			var refs []mapPageRefV3

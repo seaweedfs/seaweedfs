@@ -338,7 +338,7 @@ func parseFlagsWithOutput(args []string, readFile func(string) ([]byte, error), 
 	fs.IntVar(&f.chunk.hydrationWorkers, "chunk-hydration-workers", 2, "walstore-chunk: concurrent lazy chunk fetches per volume (1..64)")
 	fs.IntVar(&f.chunk.hydrationQueueDepth, "chunk-hydration-queue-depth", 64, "walstore-chunk: distinct queued/in-flight hydration chunks per volume (1..65536)")
 	fs.BoolVar(&f.chunk.controlEndpoint, "chunk-control-endpoint", false, "walstore-chunk: expose the /chunk/* control routes (cut, snapshot, snapshots, snapshot/delete, detach) on the status HTTP listener; off by default; loopback-only like the listener")
-	fs.UintVar(&f.durableBlocks, "durable-blocks", 2048, "number of blocks per volume on first create (ignored when opening existing)")
+	fs.UintVar(&f.durableBlocks, "durable-blocks", 2048, "number of blocks per volume; an existing walstore volume that has fewer is made larger, unless its writes wait for replicas (--replication-ack); one that has more keeps its size")
 	fs.UintVar(&f.durableBlockSize, "durable-blocksize", 4096, "block size in bytes on first create")
 	fs.BoolVar(&f.durableWALMultiBlockRecords, "durable-wal-multiblock-records", false, "enable experimental walstore multi-block WAL records; default false; requires --durable-impl=walstore")
 	fs.BoolVar(&f.spaceBack, "space-back", false, "let the guest give back the space of deleted files (fstrim): over NVMe/TCP the volume takes discards of whole 4 MiB chunks, and zeros take no room on the local disk; default false; requires --durable-impl=walstore-chunk")
@@ -811,6 +811,20 @@ func durableCreateGeometry(f flags) (uint32, int, error) {
 	return uint32(f.durableBlocks), int(f.durableBlockSize), nil
 }
 
+// durableGrowBytes is the size that a smaller existing volume is given: that of
+// the flags, or 0, it keeps its size, without them. Flags that no volume can
+// have (they are not checked for an existing one) give a size that is refused.
+func durableGrowBytes(f flags) uint64 {
+	blocks, blockSize := uint64(f.durableBlocks), uint64(f.durableBlockSize)
+	switch {
+	case !f.durableGeometryGiven:
+		return 0
+	case geometry.ValidateBlockGeometry(blocks, blockSize) != nil:
+		return math.MaxUint64
+	}
+	return blocks * blockSize
+}
+
 func runVolume(f flags, exits *processExit) int {
 	// Diagnostics first: parseFlags validated the directory, and nothing
 	// has been activated yet, so a failure here leaves nothing to clean up.
@@ -917,6 +931,8 @@ func runVolume(f flags, exits *processExit) int {
 			StorageRoot:                   f.durableRoot,
 			BlockSize:                     blockSize,
 			NumBlocks:                     blocks,
+			GrowToBytes:                   durableGrowBytes(f),
+			AckNeedsReplicas:              f.replicationAck != "best-effort",
 			ChunkBlocks:                   durable.DefaultChunkBlocks,
 			WALRetentionLSNs:              f.walRetentionLSNs,
 			WALMultiBlockRecords:          f.durableWALMultiBlockRecords,

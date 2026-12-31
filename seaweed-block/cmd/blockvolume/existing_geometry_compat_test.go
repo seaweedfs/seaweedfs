@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -134,5 +135,32 @@ func TestExistingDurableVolumeDisappearsDoesNotCreateFromIgnoredFlags(t *testing
 				t.Fatalf("open-only refusal left a fresh marker: %v", err)
 			}
 		})
+	}
+}
+
+// A smaller existing volume is given the size of the flags only when they are
+// given: their default is no size anyone asked for.
+func TestAnExistingVolumeGrowsToTheFlagsThatAreGiven(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "v1.bin"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		args []string
+		want uint64
+	}{
+		{nil, 0},
+		{[]string{"--durable-blocks=65536"}, 256 << 20},
+		{[]string{"--durable-blocks=65536", "--durable-blocksize=512"}, 32 << 20},
+		{[]string{"--durable-blocks=0"}, 0},
+		{[]string{"--durable-blocks=4294967295", "--durable-blocksize=4294967295"}, math.MaxUint64},
+	} {
+		f, err := parseFlags(append(append(phase150RequiredBlockvolumeArgs(), "--volume-id=v1", "--durable-root="+root), c.args...))
+		if err != nil {
+			t.Fatalf("%v: %v", c.args, err)
+		}
+		if got := durableGrowBytes(f); got != c.want {
+			t.Errorf("%v: %d bytes, want %d", c.args, got, c.want)
+		}
 	}
 }

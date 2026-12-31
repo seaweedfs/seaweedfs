@@ -301,7 +301,7 @@ func createWALStoreV3Configured(path string, numBlocks, blockSize uint32, walSiz
 	}
 	err = fd.Truncate(totalSize)
 	if err == nil {
-		err = prezeroNewStore(fd, totalSize, newRecoveryReporter(WithRecoveryProgress(context.Background(), opts.RecoveryProgress), RecoveryCreate))
+		err = prezeroNewStore(fd, func() error { return prezeroSync(fd) }, 0, totalSize, newRecoveryReporter(WithRecoveryProgress(context.Background(), opts.RecoveryProgress), RecoveryCreate))
 	}
 	if err == nil && chunkBlocks != 0 {
 		var m *chunkLSNMapV3
@@ -1357,7 +1357,7 @@ func (s *WALStore) readRecordIntoV3(lba uint32, walRelOff uint64, dataOff uint32
 		return nil, err, nil
 	}
 	e := entryPrefixV3(prefix[:])
-	n, err := e.payloadSizeV3(s.sb.BlockSize, s.sb.VolumeSize/uint64(s.sb.BlockSize))
+	n, err := e.payloadSizeV3(s.sb.BlockSize, uint64(s.NumBlocks()))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1529,7 +1529,7 @@ func (f *flusher) readDirtyRecordV3Cached(e snapshotEntry, cache *flushRecordCac
 		entry, size = cache.entry, cache.size
 	} else {
 		var ioErr, verr error
-		entry, size, ioErr, verr = readWholeRecordProfiledV3(store.fd, recordGeometryV3{store.sb.WALOffset, store.sb.WALSize, store.sb.BlockSize, store.sb.VolumeSize}, e.WALOffset, &f.instr)
+		entry, size, ioErr, verr = readWholeRecordProfiledV3(store.fd, recordGeometryV3{store.sb.WALOffset, store.sb.WALSize, store.sb.BlockSize, store.volumeBytes.Load()}, e.WALOffset, &f.instr)
 		if ioErr != nil {
 			readFailed = true
 			return nil, 0, fmt.Errorf("flusher: read v3 WAL record at %d: %w", e.WALOffset, ioErr)
