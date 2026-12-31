@@ -765,7 +765,7 @@ func evaluateConditions(conditions PolicyConditions, contextValues map[string][]
 			if ifExists && len(contextVals) == 0 && (objectEntry != nil || !strings.HasPrefix(key, ExistingObjectTagPrefix)) {
 				continue
 			}
-			if original := originalGrants[key]; len(original) != 0 && isGrantConditionKey(key) {
+			if original := originalGrants[key]; len(original) != 0 && IsGrantConditionKey(key) {
 				// Extra values can only make ForAllValues fail, so it keeps the canonical list.
 				switch strings.TrimPrefix(operator, "ForAnyValue:") {
 				case "StringEquals", "StringEqualsIgnoreCase", "StringLike", "ArnEquals", "ArnLike":
@@ -775,6 +775,9 @@ func evaluateConditions(conditions PolicyConditions, contextValues map[string][]
 
 			// Substitute variables in expected values
 			expectedValues := value.Strings()
+			if IsGrantConditionKey(key) {
+				expectedValues = WithCanonicalGrants(expectedValues)
+			}
 			var conditionValue interface{}
 			if strings.HasSuffix(operator, "Like") || strings.Contains(operator, "Arn") {
 				conditionValue = likePatterns{patterns: expectedValues, expand: func(v string) string {

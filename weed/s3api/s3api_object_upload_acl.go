@@ -2,7 +2,6 @@ package s3api
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"net/url"
 	"strings"
@@ -63,13 +62,44 @@ func putObjectACLValue(r *http.Request, query url.Values, header string) (string
 	return value, s3err.ErrNone
 }
 
-// putObjectACLPolicyRequest exposes upload and copy ACLs to policy conditions only
-// after authentication. Other operations keep their original request semantics.
+// withEffectiveACLHeaders returns r with the ACL headers as they count, its canned
+// ACL, and whether it has custom grants. Presigners can hoist ACL headers into the
+// signed query string. r itself is preserved for signature checks.
+func withEffectiveACLHeaders(r *http.Request) (aclRequest *http.Request, canned string, custom bool, code s3err.ErrorCode) {
+	aclRequest = r.Clone(r.Context())
+	query := parseRequestQuery(r)
+	for _, header := range []string{s3_constants.AmzAclFullControl, s3_constants.AmzAclRead, s3_constants.AmzAclReadAcp, s3_constants.AmzAclWrite, s3_constants.AmzAclWriteAcp} {
+		value, code := putObjectACLValue(r, query, header)
+		if code != s3err.ErrNone {
+			return r, "", false, code
+		}
+		if value != "" {
+			custom = true
+			aclRequest.Header.Set(header, value)
+		}
+	}
+	if canned, code = putObjectACLValue(r, query, s3_constants.AmzCannedAcl); code != s3err.ErrNone {
+		return r, "", false, code
+	}
+	aclRequest.Header.Set(s3_constants.AmzCannedAcl, canned)
+	return aclRequest, canned, custom, s3err.ErrNone
+}
+
+// putObjectACLPolicyRequest exposes the ACLs that uploads, copies, PutObjectAcl and
+// PutBucketAcl set to policy conditions only after authentication. Other operations
+// keep their original request semantics.
 func putObjectACLPolicyRequest(r *http.Request, action Action, bucket, object string) (*http.Request, s3err.ErrorCode) {
-	if (action != s3_constants.ACTION_WRITE && action != s3_constants.ACTION_WRITE_ACP) || object == "" || object == "/" {
+	switch action {
+	case s3_constants.ACTION_WRITE, s3_constants.ACTION_WRITE_ACP, s3_constants.S3_ACTION_PUT_OBJECT_ACL, s3_constants.S3_ACTION_PUT_OBJECT_VERSION_ACL:
+	default:
 		return r, s3err.ErrNone
 	}
-	switch ResolveS3Action(r, string(s3_constants.ACTION_WRITE), bucket, object) {
+	s3Action := ResolveS3Action(r, string(s3_constants.ACTION_WRITE), bucket, object)
+	if (object == "" || object == "/") && s3Action != s3_constants.S3_ACTION_PUT_BUCKET_ACL {
+		return r, s3err.ErrNone
+	}
+	switch s3Action {
+	case s3_constants.S3_ACTION_PUT_OBJECT_ACL, s3_constants.S3_ACTION_PUT_OBJECT_VERSION_ACL, s3_constants.S3_ACTION_PUT_BUCKET_ACL:
 	case s3_constants.S3_ACTION_PUT_OBJECT:
 		// The placement-checked mount POST uses the same upload ACLs as PUT.
 		if r.Method != http.MethodPut && !(r.Method == http.MethodPost && r.URL.Query().Has(s3_constants.MountSSES3CollectionQuery)) {
@@ -105,23 +135,10 @@ func putObjectACLPolicyRequest(r *http.Request, action Action, bucket, object st
 		// repeated lines, or a signed query parameter. Sneaking an extra grantee
 		// past a StringEquals allow or a StringNotEquals allowlist deny requires
 		// changing this value, which a signed request cannot do.
-		pairs, pairCode := parseAclGranteePairs(value)
-		if pairCode != s3err.ErrNone {
-			return r, pairCode
+		if _, ok := policy_engine.ParseGrantees(value); !ok {
+			return r, s3err.ErrInvalidRequest
 		}
-		var tokens []string
-		for _, pair := range pairs {
-			// Grant conditions use JSON quoting without HTML escaping, so valid
-			// literal characters in an account or email still match the policy.
-			var encoded strings.Builder
-			encoder := json.NewEncoder(&encoded)
-			encoder.SetEscapeHTML(false)
-			if err := encoder.Encode(pair[1]); err != nil {
-				return r, s3err.ErrInvalidRequest
-			}
-			tokens = append(tokens, pair[0]+"="+strings.TrimSuffix(encoded.String(), "\n"))
-		}
-		policyRequest.Header.Set(header, strings.Join(tokens, ","))
+		policyRequest.Header.Set(header, policy_engine.CanonicalGrants(value))
 	}
 	if len(originalGrants) != 0 {
 		policyRequest = policy_engine.WithOriginalGrantConditions(policyRequest, originalGrants)
@@ -140,26 +157,10 @@ func (s3a *S3ApiServer) preparePutObjectACL(r *http.Request, bucket string) (*ht
 		return r, s3err.ErrInternalError
 	}
 
-	// Presigners can hoist ACL headers into the signed query string. Normalize a
-	// separate request for parsing, preserving the original for signature checks.
-	aclRequest := r.Clone(r.Context())
-	query := parseRequestQuery(r)
-	custom := false
-	for _, header := range []string{s3_constants.AmzAclFullControl, s3_constants.AmzAclRead, s3_constants.AmzAclReadAcp, s3_constants.AmzAclWrite, s3_constants.AmzAclWriteAcp} {
-		value, code := putObjectACLValue(r, query, header)
-		if code != s3err.ErrNone {
-			return r, code
-		}
-		if value != "" {
-			custom = true
-			aclRequest.Header.Set(header, value)
-		}
-	}
-	canned, code := putObjectACLValue(r, query, s3_constants.AmzCannedAcl)
+	aclRequest, canned, custom, code := withEffectiveACLHeaders(r)
 	if code != s3err.ErrNone {
 		return r, code
 	}
-	aclRequest.Header.Set(s3_constants.AmzCannedAcl, canned)
 	explicit := canned != "" || custom
 	accountID := s3a.requestAccountId(r)
 	if explicit && s3a.iam.isEnabled() {
@@ -228,7 +229,7 @@ func (s3a *S3ApiServer) attachPutObjectACL(r, aclRequest *http.Request, metadata
 		return r, s3err.ErrAccessDenied
 	}
 	if canned != "" && custom {
-		return r, s3err.ErrInvalidRequest
+		return r, s3err.ErrCannedAclWithGrants
 	}
 
 	bucketOwner := metadata.Owner
