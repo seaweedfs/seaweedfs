@@ -620,15 +620,13 @@ impl VolumeGrpcService {
                     })
                 };
                 damaged.retain(|needle| scanned.reads_record_of(needle));
-                // counted here, since it waits for a vacuum that reads its new index
-                let file_count = result.as_ref().map_or_else(|_| scanned.file_count(), |_| 0);
-                (result, damaged, file_count)
+                (result, damaged)
             });
-            let (scrub_result, damaged, file_count) = match scan.await {
+            let (scrub_result, damaged) = match scan.await {
                 Ok(done) => done,
                 Err(e) if e.is_panic() => {
                     let e = VolumeError::Io(std::io::Error::other(e));
-                    (Err(e), Vec::new(), 0)
+                    (Err(e), Vec::new())
                 }
                 Err(_) => continue, // the runtime shuts down
             };
@@ -661,7 +659,7 @@ impl VolumeGrpcService {
                     }
                 }
                 Err(e) => {
-                    total_files += file_count.max(0) as u64;
+                    // no needle was read: total_files leaves them out, as in Go
                     broken_vols.push((vol.clone(), generation));
                     broken_volume_ids.push(vid.0);
                     details.push(format!("vol {}: scrub error: {}", vid.0, e));

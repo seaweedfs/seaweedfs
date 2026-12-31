@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strings"
 	"time"
 
 	"google.golang.org/grpc"
@@ -25,6 +26,7 @@ import (
 
 type replicaLiveIdx struct {
 	loc    wdclient.Location
+	rows   int // of its .idx
 	live   []types.NeedleId
 	missed []types.NeedleId
 }
@@ -102,8 +104,8 @@ func SelectSourceIfIndexesMatch(ctx context.Context, grpcDialOption grpc.DialOpt
 	if err != nil || !readData {
 		return source, err
 	}
-	return intactSource(vid, source, views, func(loc wdclient.Location) (map[types.NeedleId]bool, error) {
-		return damagedNeedles(ctx, grpcDialOption, vid, loc)
+	return intactSource(vid, source, views, func(view replicaLiveIdx) (map[types.NeedleId]bool, error) {
+		return damagedNeedles(ctx, grpcDialOption, vid, view)
 	}, writer)
 }
 
@@ -138,7 +140,7 @@ func compareReplicaIndexes(ctx context.Context, grpcDialOption grpc.DialOption, 
 		if err != nil {
 			return nil, fmt.Errorf("volume %d: walk .idx from %s: %w", vid, loc.Url, err)
 		}
-		views = append(views, replicaLiveIdx{loc: loc, live: live})
+		views = append(views, replicaLiveIdx{loc: loc, rows: len(data) / types.NeedleMapEntrySize, live: live})
 	}
 
 	lives := make([][]types.NeedleId, len(views))
@@ -164,15 +166,16 @@ func compareReplicaIndexes(ctx context.Context, grpcDialOption grpc.DialOption, 
 // intactSource returns source if all its needles are intact. If some are damaged on its
 // disk, it returns a replica of which no needle is damaged that another one has intact,
 // or an error if there is none. A needle that is damaged on all of them is lost already.
-func intactSource(vid needle.VolumeId, source wdclient.Location, views []replicaLiveIdx, damagedOn func(wdclient.Location) (map[types.NeedleId]bool, error), writer io.Writer) (wdclient.Location, error) {
+func intactSource(vid needle.VolumeId, source wdclient.Location, views []replicaLiveIdx, damagedOn func(replicaLiveIdx) (map[types.NeedleId]bool, error), writer io.Writer) (wdclient.Location, error) {
 	damaged := make(map[string]map[types.NeedleId]bool)
-	read := func(loc wdclient.Location) (err error) {
-		if damaged[loc.Url], err = damagedOn(loc); err != nil {
-			err = fmt.Errorf("volume %d: read the needles on %s: %w", vid, loc.Url, err)
+	read := func(view replicaLiveIdx) (err error) {
+		if damaged[view.loc.Url], err = damagedOn(view); err != nil {
+			err = fmt.Errorf("volume %d: read the needles on %s: %w", vid, view.loc.Url, err)
 		}
 		return err
 	}
-	if err := read(source); err != nil {
+	at := slices.IndexFunc(views, func(view replicaLiveIdx) bool { return view.loc.Url == source.Url })
+	if err := read(views[at]); err != nil {
 		return wdclient.Location{}, err
 	}
 	if len(damaged[source.Url]) == 0 {
@@ -183,7 +186,7 @@ func intactSource(vid needle.VolumeId, source wdclient.Location, views []replica
 		if view.loc.Url == source.Url {
 			continue
 		}
-		if err := read(view.loc); err != nil {
+		if err := read(view); err != nil {
 			return wdclient.Location{}, err
 		}
 		if len(view.missed) == 0 {
@@ -216,20 +219,28 @@ func intactSource(vid needle.VolumeId, source wdclient.Location, views []replica
 
 // damagedNeedles returns the live needles of a replica whose data on the disk is damaged.
 // The volume server reads the whole volume for it. One of an earlier version names none.
-func damagedNeedles(ctx context.Context, grpcDialOption grpc.DialOption, vid needle.VolumeId, loc wdclient.Location) (damaged map[types.NeedleId]bool, err error) {
-	err = operation.WithVolumeServerClient(false, loc.ServerAddress(), grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
+func damagedNeedles(ctx context.Context, grpcDialOption grpc.DialOption, vid needle.VolumeId, view replicaLiveIdx) (damaged map[types.NeedleId]bool, err error) {
+	err = operation.WithVolumeServerClient(false, view.loc.ServerAddress(), grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
 		res, err := client.ScrubVolume(ctx, &volume_server_pb.ScrubVolumeRequest{
 			Mode:      volume_server_pb.VolumeScrubMode_FULL,
 			VolumeIds: []uint32{uint32(vid)},
 		})
 		if status.Code(err) == codes.Unimplemented {
-			err = nil
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		// A scrub also ends without an error if it cannot open the files, or if they
+		// were replaced meanwhile. It knows nothing of the needles it has not read.
+		if res.GetTotalFiles() < uint64(view.rows) {
+			return fmt.Errorf("the scrub has read %d of %d: %s", res.GetTotalFiles(), view.rows, strings.Join(res.GetDetails(), "; "))
 		}
 		damaged = make(map[types.NeedleId]bool)
 		for _, n := range res.GetBrokenNeedles() {
 			damaged[types.NeedleId(n.NeedleId)] = true
 		}
-		return err
+		return nil
 	})
 	return damaged, err
 }

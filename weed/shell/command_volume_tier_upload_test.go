@@ -370,7 +370,7 @@ func (s *tierUploadVolumeServer) ScrubVolume(_ context.Context, req *volume_serv
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.reads++
-	resp := &volume_server_pb.ScrubVolumeResponse{}
+	resp := &volume_server_pb.ScrubVolumeResponse{TotalFiles: uint64(len(s.index) / types.NeedleMapEntrySize)}
 	for _, id := range s.damaged {
 		resp.BrokenNeedles = append(resp.BrokenNeedles, &volume_server_pb.BrokenNeedle{VolumeId: req.VolumeIds[0], NeedleId: id})
 	}

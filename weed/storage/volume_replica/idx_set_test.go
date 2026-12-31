@@ -2,12 +2,19 @@ package volume_replica
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"strings"
 	"testing"
 	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -614,10 +621,10 @@ func TestIntactSource(t *testing.T) {
 			views := []replicaLiveIdx{{loc: replicaA}, {loc: replicaB, missed: tc.missedB}, {loc: replicaC}}
 			read := 0
 			var output bytes.Buffer
-			got, err := intactSource(7, replicaA, views, func(loc wdclient.Location) (map[types.NeedleId]bool, error) {
+			got, err := intactSource(7, replicaA, views, func(view replicaLiveIdx) (map[types.NeedleId]bool, error) {
 				read++
 				damaged := make(map[types.NeedleId]bool)
-				for _, id := range tc.damaged[loc.Url] {
+				for _, id := range tc.damaged[view.loc.Url] {
 					damaged[id] = true
 				}
 				return damaged, nil
@@ -635,9 +642,56 @@ func TestIntactSource(t *testing.T) {
 	}
 
 	unreadable := errors.New("connection lost")
-	if _, err := intactSource(7, replicaA, []replicaLiveIdx{{loc: replicaA}, {loc: replicaB}}, func(wdclient.Location) (map[types.NeedleId]bool, error) {
+	if _, err := intactSource(7, replicaA, []replicaLiveIdx{{loc: replicaA}, {loc: replicaB}}, func(replicaLiveIdx) (map[types.NeedleId]bool, error) {
 		return nil, unreadable
 	}, io.Discard); !errors.Is(err, unreadable) {
 		t.Errorf("a source that cannot be read: %v", err)
+	}
+}
+
+type scrubServer struct {
+	volume_server_pb.UnimplementedVolumeServerServer
+	response *volume_server_pb.ScrubVolumeResponse // nil if the server has no such call
+}
+
+func (s *scrubServer) ScrubVolume(context.Context, *volume_server_pb.ScrubVolumeRequest) (*volume_server_pb.ScrubVolumeResponse, error) {
+	if s.response == nil {
+		return nil, status.Error(codes.Unimplemented, "no such call")
+	}
+	return s.response, nil
+}
+
+// A scrub that could not read all needles must not pass for one that found none damaged.
+func TestDamagedNeedlesOfAnUnfinishedScrub(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake, server := &scrubServer{}, grpc.NewServer()
+	volume_server_pb.RegisterVolumeServerServer(server, fake)
+	go server.Serve(listener)
+	t.Cleanup(server.Stop)
+	view := replicaLiveIdx{loc: wdclient.Location{Url: fmt.Sprintf("127.0.0.1:1.%d", listener.Addr().(*net.TCPAddr).Port)}, rows: 3}
+
+	for _, tc := range []struct {
+		name     string
+		response *volume_server_pb.ScrubVolumeResponse
+		damaged  int
+		err      string
+	}{
+		{"intact", &volume_server_pb.ScrubVolumeResponse{TotalVolumes: 1, TotalFiles: 3}, 0, ""},
+		{"one is damaged", &volume_server_pb.ScrubVolumeResponse{TotalVolumes: 1, TotalFiles: 3, BrokenVolumeIds: []uint32{7}, BrokenNeedles: []*volume_server_pb.BrokenNeedle{{VolumeId: 7, NeedleId: 2}}}, 1, ""},
+		{"the data cannot be opened", &volume_server_pb.ScrubVolumeResponse{TotalVolumes: 1, BrokenVolumeIds: []uint32{7}, Details: []string{"failed to open data file"}}, 0, "failed to open data file"},
+		{"the index ends early", &volume_server_pb.ScrubVolumeResponse{TotalVolumes: 1, TotalFiles: 2, BrokenVolumeIds: []uint32{7}, Details: []string{"input/output error"}}, 0, "read 2 of 3"},
+		{"the files were replaced", &volume_server_pb.ScrubVolumeResponse{Details: []string{"volume 7 was vacuumed"}}, 0, "volume 7 was vacuumed"},
+		{"a server without the call", nil, 0, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake.response = tc.response
+			damaged, err := damagedNeedles(t.Context(), grpc.WithTransportCredentials(insecure.NewCredentials()), 7, view)
+			if len(damaged) != tc.damaged || (err == nil) != (tc.err == "") || err != nil && !strings.Contains(err.Error(), tc.err) {
+				t.Errorf("%d damaged needles, %v; want %d, %q", len(damaged), err, tc.damaged, tc.err)
+			}
+		})
 	}
 }
