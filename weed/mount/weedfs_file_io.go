@@ -82,12 +82,17 @@ func (wfs *WFS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut)
 	writes := in.Flags&fuse.O_ANYWRITE != 0
 	if writes {
 		wfs.awaitMove(cancel, in.NodeId)
+		ctx = withFound(ctx)
 	}
 	fileHandle, openFh, status = wfs.AcquireHandle(ctx, in.NodeId, in.Flags, in.Uid, in.Gid)
 	if status == fuse.Status(syscall.ESTALE) {
 		// The kernel looks the path up again only once: an event that takes the
 		// name from the inode it finds then would fail the open.
 		wfs.awaitMove(cancel, in.NodeId)
+	}
+	var name util.FullPath
+	if status == fuse.OK {
+		name = fileHandle.FullPath()
 	}
 	// An open told so by AcquireHandle has the thread told as well.
 	if (status == fuse.OK || status == fuse.Status(syscall.ESTALE)) && writes && wfs.resolvedLostName(&in.InHeader) {
@@ -97,7 +102,7 @@ func (wfs *WFS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut)
 		return fuse.Status(syscall.ESTALE)
 	}
 	if status == fuse.OK {
-		if name := fileHandle.FullPath(); writes && wfs.noteOpenToWrite(ctx, fileHandle) {
+		if writes && wfs.noteOpenToWrite(ctx, fileHandle, name) {
 			wfs.ReleaseHandle(openFh)
 			return wfs.awaitLostName(&in.InHeader, name, since)
 		}

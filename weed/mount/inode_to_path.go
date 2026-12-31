@@ -106,6 +106,11 @@ const maxDirMoves = 1 << 8
 // was taken may take to arrive.
 const lostNameWait = time.Second
 
+// namesTakenWait is how long after another client took the name of a file an open for
+// writing in that directory asks the filer: files that are replaced or rotated once
+// mostly are again.
+const namesTakenWait = time.Hour
+
 type lostName struct {
 	at      time.Time
 	refused map[lostNameUser]bool // told to look their path up again
@@ -158,6 +163,9 @@ type dirState struct {
 	// rest of the directory.
 	lastSectionAttempts map[string]time.Time
 	subdirCount         int32 // tracked in-memory for POSIX directory nlink
+	// namesTaken is when another client last took the name of a file in the
+	// directory; see NamesTakenLately.
+	namesTaken time.Time
 	// The kernel can hold one directory by several inodes, see
 	// joinSeenDirectory. One has the path; it is sameAs of the others, and
 	// heldAs lists them there.
@@ -1301,6 +1309,32 @@ func (i *InodeToPath) NoteChanged(path util.FullPath) {
 		i.changedNamesSwept = now
 	}
 	i.changedNames[path] = now
+	i.noteNameTaken(path, now)
+}
+
+// NoteNameTaken notes that another client has taken the name path from a file, by a
+// rename or a delete.
+func (i *InodeToPath) NoteNameTaken(path util.FullPath) {
+	i.Lock()
+	defer i.Unlock()
+	i.noteNameTaken(path, time.Now())
+}
+
+func (i *InodeToPath) noteNameTaken(path util.FullPath, now time.Time) {
+	dir, _ := path.DirAndName()
+	if d := i.dirStateOf(util.FullPath(dir)); d != nil {
+		d.namesTaken = now
+	}
+}
+
+// NamesTakenLately reports whether another client took a name in path's directory
+// within namesTakenWait, see NoteNameTaken.
+func (i *InodeToPath) NamesTakenLately(path util.FullPath) bool {
+	dir, _ := path.DirAndName()
+	i.RLock()
+	defer i.RUnlock()
+	d := i.dirStateOf(util.FullPath(dir))
+	return d != nil && time.Since(d.namesTaken) <= namesTakenWait
 }
 
 // ChangedLately reports whether NoteChanged was told of path within lostNameWait.

@@ -29,6 +29,7 @@ import (
 //	                                        the directory looked up again.
 //	dirStates.moves, storedNs, numberNs     dropped, as are dirMoves and dirMoved: the events
 //	                                        still to come move what is in a renamed directory.
+//	dirStates.namesTaken                    dropped: the next name that another client takes notes it.
 //	dirPaths                                rebuilt from dirStates and the primary path.
 //	wasCachedDirs, wasCachedOrder, wasCachedGen dropped: a hint for rebuilding dropped listings.
 //	lostNames                               crosses, and its second begins anew: the kernel still

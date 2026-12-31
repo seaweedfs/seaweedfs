@@ -1,6 +1,7 @@
 package mount
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -139,8 +140,11 @@ func (wfs *WFS) awaitTakenName(fh *FileHandle, name util.FullPath) bool {
 			// that a change here took the name from (see noteTakenName).
 			_, named := wfs.inodeToPath.GetPath(fh.inode)
 			toCome := len(fh.baseEntry.Load().GetHardLinkId()) > 0 || slices.Contains(wfs.fhMap.NotedAt(name), fh) && !wfs.handleDeleted(fh)
-			if named == fuse.OK || fh.FullPath() != name || !toCome {
+			if named == fuse.OK || fh.FullPath() != name {
 				return true
+			}
+			if !toCome {
+				return wfs.handleDeleted(fh) // or left to be refused, see endHandle
 			}
 		}
 		if !time.Now().Before(deadline) {
@@ -153,29 +157,77 @@ func (wfs *WFS) awaitTakenName(fh *FileHandle, name util.FullPath) bool {
 
 // noteOpenToWrite notes an open for writing of the file that fh stands for, see
 // openedToWrite. After an open that is noted, a close does not wait for the event of
-// another client's change. So where one has changed the name lately, the filer is
-// asked whether it still has the file there: then the open is meant for that file,
-// and needs no note. If not, it is meant for what has the name now, and starts over.
-func (wfs *WFS) noteOpenToWrite(ctx context.Context, fh *FileHandle) (lost bool) {
-	fh.opensToWrite.Add(1)
-	defer fh.opensToWrite.Add(-1)
-	opened, name := fh.openedToWrite.Load(), fh.FullPath()
-	if wfs.opensByPath() && wfs.inodeToPath.ChangedLately(name) && fh.takenName.Load() != name {
-		if inode, found := wfs.inodeToPath.GetInode(name); found && inode == fh.inode {
-			if left, known := wfs.leftName(ctx, fh, name); known {
-				if !left {
-					fh.openedToWrite.CompareAndSwap(opened, 0)
-				}
-				return left
+// another client's change, and what is written after the event is refused as well. So
+// where others take names from files, the filer is asked whether it still has the file
+// there: then the open is meant for that file, and needs no note. If not, it is meant
+// for what has the name now, and starts over.
+func (wfs *WFS) noteOpenToWrite(ctx context.Context, fh *FileHandle, name util.FullPath) (lost bool) {
+	opened := fh.openedToWrite.Load()
+	byPath := wfs.opensByPath() && fh.takenName.Load() != name
+	if byPath && wfs.inodeToPath.NamesTakenLately(name) && wfs.hasName(fh, name) {
+		if left, known := wfs.leftName(ctx, fh, name); known {
+			if !left {
+				fh.openedToWrite.CompareAndSwap(opened, 0)
 			}
-			// The event may have come meanwhile. Writes to a handle it ended are dropped.
-			if inode, found := wfs.inodeToPath.GetInode(name); !found || inode != fh.inode {
-				return true
-			}
+			return left
 		}
 	}
-	fh.openedToWrite.Store(time.Now().UnixNano())
+	noted := time.Now().UnixNano()
+	fh.openedToWrite.Store(noted)
+	if byPath && !wfs.hasName(fh, name) {
+		// The event has come meanwhile. Writes to a handle that it ended before
+		// the note are dropped.
+		fh.openedToWrite.CompareAndSwap(noted, opened)
+		return true
+	}
 	return false
+}
+
+// hasName reports whether name leads to the handle's file here.
+func (wfs *WFS) hasName(fh *FileHandle, name util.FullPath) bool {
+	inode, found := wfs.inodeToPath.GetInode(name)
+	return found && inode == fh.inode
+}
+
+// endHandle is for the handle of a file that another client's change removed from name,
+// or replaced there: it is marked deleted, and what is written to it from then on is
+// dropped, as on any file without a name. But a program that opened the file for
+// writing only shortly before the change, or after it and before its event, may mean
+// what has the name now. The handle then keeps what is written, and a flush of that is
+// refused: the program is told. Caller holds the handle's lock.
+func (wfs *WFS) endHandle(fh *FileHandle, name util.FullPath, change meta_cache.EntryInvalidation) {
+	wfs.dropNameLease(fh)
+	if !wfs.ownEvent(change) && fh.openedAround(change) {
+		fh.RememberPath(name)
+		return
+	}
+	fh.isDeleted = true
+	fh.deleteEpoch++
+}
+
+// openedAround reports whether the file was opened for writing after the change, or less
+// than lostNameWait before, as far as the clocks of the filer and of this machine tell,
+// and not stored since.
+func (fh *FileHandle) openedAround(change meta_cache.EntryInvalidation) bool {
+	opened, at := fh.openedToWrite.Load(), cmp.Or(change.MutationTsNs, change.TsNs)
+	return opened != 0 && opened > min(at, time.Now().UnixNano())-int64(lostNameWait)
+}
+
+// foundKey is the context key for the number of the file that the filer had at the
+// name of an open, see withFound.
+type foundKey struct{}
+
+// withFound is for the context of an open for writing: when the open has to look the
+// file up on the filer, leftName need not ask again.
+func withFound(ctx context.Context) context.Context {
+	return context.WithValue(ctx, foundKey{}, new(uint64))
+}
+
+// noteFound notes the filer's answer to the lookup of an open.
+func noteFound(ctx context.Context, entry *filer_pb.Entry) {
+	if number, ok := ctx.Value(foundKey{}).(*uint64); ok {
+		*number = entry.GetAttributes().GetInode()
+	}
 }
 
 // leftName asks the filer whether the handle's file, which it has had, is no longer
@@ -186,6 +238,9 @@ func (wfs *WFS) leftName(ctx context.Context, fh *FileHandle, name util.FullPath
 	base := fh.baseEntry.Load()
 	if !noteFindable(base) || len(base.HardLinkId) > 0 || wfs.sendingCreate(base.Attributes.Inode) {
 		return false, false
+	}
+	if number, ok := ctx.Value(foundKey{}).(*uint64); ok && *number == base.Attributes.Inode {
+		return false, true
 	}
 	ctx, cancel := context.WithTimeout(ctx, wfs.filerRPCWait())
 	defer cancel()
