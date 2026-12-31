@@ -45,6 +45,11 @@ func TestSyncSendsAWriteThatNoPeerWasOffered(t *testing.T) {
 			if err := v.UpdateReplicaSet(1, []ReplicaTarget{targetFor("r1", listener.Addr(), 1, 1)}); err != nil {
 				t.Fatal(err)
 			}
+			v.mu.Lock()
+			peer := v.peers["r1"]
+			v.mu.Unlock()
+			lane := peer.executor.WalShipperFor("r1")
+			lane.Stop() // its timer would send the write too
 			offer := func(lsn uint64, updating bool) {
 				t.Helper()
 				v.mu.Lock()
@@ -69,6 +74,9 @@ func TestSyncSendsAWriteThatNoPeerWasOffered(t *testing.T) {
 			if err := v.Sync(ctx, missed); err != nil {
 				t.Fatalf("sync of the write that no peer was offered: %v", err)
 			}
+			if sent := lane.Cursor(); sent != missed {
+				t.Fatalf("the sync of write %d sent up to %d", missed, sent)
+			}
 			last := missed
 			for _, lsn := range later {
 				offer(lsn, false)
@@ -77,9 +85,6 @@ func TestSyncSendsAWriteThatNoPeerWasOffered(t *testing.T) {
 			if err := v.Sync(ctx, last); err != nil {
 				t.Fatalf("sync of the writes after it: %v", err)
 			}
-			v.mu.Lock()
-			peer := v.peers["r1"]
-			v.mu.Unlock()
 			if s := peer.State(); s != ReplicaHealthy {
 				t.Fatalf("the replica is %s, want healthy", s)
 			}
