@@ -2,6 +2,7 @@ package master
 
 import (
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/authority"
@@ -12,18 +13,23 @@ import (
 // master for a freshness window, measured on the master's receipt clock from
 // max(last receipt, store start, when the master first saw this line, the
 // master's last resume) - a line the master has just seen, or a master that
-// just started or resumed, has heard nothing yet, which is not silence. A
-// primary that reports again is not lost any more: a loss that nothing could
-// be done about, for want of a ready replica, must not replace it once there
-// is one. A line with another primary or epoch starts afresh.
+// just started or resumed, has heard nothing yet, which is not silence. Time
+// in which another replica of the volume was not heard either does not count:
+// after an outage of the master's own network the replicas come back one by
+// one, and the primary may be the last. A primary that reports again is not
+// lost any more: a loss that nothing could be done about, for want of a ready
+// replica, must not replace it once there is one. A line with another primary
+// or epoch starts afresh.
 type primaryLoss struct {
 	replica string
 	epoch   uint64
 	seen    time.Time // when the master first saw this line
-	heard   bool      // a report of its slot arrived since its silence began to count
+	heard   bool      // a report of its slot arrived less than a window ago, and after seen and the master's last resume
 	lost    bool
-	silent  time.Time // the instant the window is measured from, when lost last changed
-	at      time.Time // when lost last changed
+	silent  time.Time     // the instant the window is measured from
+	left    time.Duration // the time since then that does not count: another replica was not heard either
+	tick    time.Time     // the last tick that had the volume in its snapshot
+	at      time.Time     // when lost last changed
 }
 
 // primaryLosses holds each volume's primaryLoss and the master's own clock
@@ -95,25 +101,27 @@ func (h *Host) notePrimaryLosses(receipts primaryReceipts, snap *authority.Clust
 		cur := vol.Authority
 		l, ok := L.lines[vol.VolumeID]
 		if !ok || l.replica != cur.ReplicaID || l.epoch != cur.Epoch {
-			l = primaryLoss{replica: cur.ReplicaID, epoch: cur.Epoch, seen: now} // an older line's loss never acts on this one
-			L.lines[vol.VolumeID] = l
+			l = primaryLoss{replica: cur.ReplicaID, epoch: cur.Epoch, seen: now, tick: now} // an older line's loss never acts on this one
 		}
-		silent, floor := receipts.SlotSilentSince(vol.Slots[idx].ServerID, vol.VolumeID, cur.ReplicaID), l.seen
-		if floor.Before(resume) {
-			floor = resume
+		silent, floor := receipts.SlotSilentSince(vol.Slots[idx].ServerID, vol.VolumeID, cur.ReplicaID), latest(l.seen, resume)
+		l.heard = silent.After(floor) && now.Sub(silent) < window
+		if silent = latest(silent, floor); silent.After(l.silent) {
+			l.silent, l.left = silent, 0
 		}
-		l.heard = silent.After(floor)
-		if !l.heard {
-			silent = floor
+		// Not heard: silent for more than half a window. A volume is out of
+		// the snapshot while another replica has no fresh report.
+		othersHeard := !l.tick.Before(prevTick) && !slices.ContainsFunc(vol.Slots, func(s authority.ReplicaCandidate) bool {
+			return s.ReplicaID != cur.ReplicaID && now.Sub(receipts.SlotSilentSince(s.ServerID, vol.VolumeID, s.ReplicaID)) > window/2
+		})
+		if !othersHeard {
+			l.left += now.Sub(latest(l.tick, l.silent))
+		}
+		l.tick = now
+		if lost := now.Sub(l.silent)-l.left >= window; lost != l.lost {
+			l.lost, l.at = lost, now
+			logs = append(logs, recorded{vol.VolumeID, l})
 		}
 		L.lines[vol.VolumeID] = l
-		lost := now.Sub(silent) >= window
-		if lost == l.lost {
-			continue
-		}
-		l.lost, l.silent, l.at = lost, silent, now
-		L.lines[vol.VolumeID] = l
-		logs = append(logs, recorded{vol.VolumeID, l})
 	}
 	h.primaryLossMu.Unlock()
 	if paused {
@@ -136,9 +144,17 @@ func (h *Host) notePrimaryLosses(receipts primaryReceipts, snap *authority.Clust
 	}
 }
 
-// primaryHeardAt reports whether a report of replica arrived since the master
-// started, resumed or first saw it as volume's primary at epoch. The report
-// may read as expired: its freshness is on the sender's clock.
+func latest(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
+}
+
+// primaryHeardAt reports whether replica's reports arrive, as volume's
+// primary at epoch: one did less than a window ago, and after the master
+// started, resumed or first saw the line. The report may read as expired: its
+// freshness is on the sender's clock.
 func (h *Host) primaryHeardAt(volume, replica string, epoch uint64) bool {
 	h.primaryLossMu.Lock()
 	defer h.primaryLossMu.Unlock()

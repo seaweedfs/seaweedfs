@@ -159,10 +159,22 @@ func TestAReportDuringTheProbeSupersedesTheSnapshots(t *testing.T) {
 }
 
 // The newer report brings its server's facts too: the controller reads the
-// primary acceptable where the tick's snapshot had lost its server.
+// primary acceptable where the tick's snapshot had lost its server. A primary
+// recorded as lost is not lost any more, whether the report came before the
+// probe or while it was out.
 func TestAReportDuringTheProbeBringsItsServer(t *testing.T) {
-	for _, known := range []bool{false, true} {
-		t.Run(map[bool]string{false: "server expired", true: "server unreachable"}[known], func(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		known, lost bool // its server is in the snapshot (unreachable); its loss is recorded
+		probing     bool
+	}{
+		{name: "server expired"},
+		{name: "server expired, the primary is lost", lost: true},
+		{name: "server expired, the primary is lost and reports while probed", lost: true, probing: true},
+		{name: "server unreachable", known: true},
+		{name: "server unreachable, the primary is lost", known: true, lost: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			h := newBootGraceMaster(t, Config{})
 			defer closeTestMaster(t, h)
 			p := probeOf(t, h)
@@ -177,11 +189,26 @@ func TestAReportDuringTheProbeBringsItsServer(t *testing.T) {
 			if len(snap.Volumes) != 1 || len(snap.Servers) != 2 {
 				t.Fatalf("fixture: volumes=%v servers=%v; want the volume without r1's server", snap.Volumes, snap.Servers)
 			}
-			if known {
+			if tc.known {
 				snap.Servers = append(snap.Servers, authority.ServerObservation{ServerID: "node-a", Eligible: true})
 			}
+			h.primaryLoss.lines = map[string]primaryLoss{"vol-rf3": {replica: "r1", epoch: snap.Volumes[0].Authority.Epoch, lost: tc.lost}}
+			gated := make(chan struct{})
+			if tc.probing {
+				p.holdNext()
+				go func() {
+					h.applyPromotionEvidenceGate(snap)
+					close(gated)
+				}()
+				<-p.entered
+			}
 			ingestRF3Incarnations(t, h, readySlot("r1-a"), silent, silent)
-			h.applyPromotionEvidenceGate(snap)
+			if tc.probing {
+				close(p.release)
+				<-gated
+			} else {
+				h.applyPromotionEvidenceGate(snap)
+			}
 			if n := fenceCallsOf(p); n != 0 {
 				t.Fatalf("%d fencing rounds against a primary whose newest report is ready", n)
 			}
