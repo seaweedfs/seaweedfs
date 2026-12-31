@@ -1,12 +1,15 @@
 package command
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,6 +18,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
@@ -57,6 +61,13 @@ var cmdFilerSyncVerify = &Command{
 	in active-passive mode), SIZE_MISMATCH, and ETAG_MISMATCH. Honors
 	-modifiedTimeAgo to skip recently-modified files (sync-lag tolerance) and
 	-isActivePassive for unidirectional comparison.
+
+	Two S3 metadata changes that filer.sync carries as in-place updates are
+	compared as well: LATEST_VERSION_MISMATCH for a .versions directory whose
+	latest-version pointer differs, and RETENTION_MISMATCH for an object whose
+	object lock retention on B ends earlier or has a weaker mode than on A while
+	A's runs. A stronger retention on B is not reported: filer.sync keeps the
+	stronger lock on the target.
 
 	A chunk-derived ETag (no stored attr.Md5) can differ between clusters only
 	because the chunk slice was assembled in a different order, since ETagChunks
@@ -132,6 +143,8 @@ type VerifyResult struct {
 	sizeMismatch  atomic.Int64
 	etagMismatch  atomic.Int64
 	chunkReorder  atomic.Int64 // content-equal; chunks differ only in slice order
+	latestVersion atomic.Int64 // .versions pointer differs
+	retention     atomic.Int64 // object lock retention weaker on B
 	onlyInB       atomic.Int64
 	skippedRecent atomic.Int64
 
@@ -149,6 +162,8 @@ const (
 	diffSizeMismatch                       // size differs
 	diffETagMismatch                       // etag differs
 	diffChunkReorder                       // etag differs but content is equal (chunk slice order only)
+	diffPointer                            // .versions directory names another latest version
+	diffRetention                          // object lock retention weaker on B
 )
 
 // diffRecord is the JSON Lines schema for a single diff entry.
@@ -164,9 +179,12 @@ type diffRecord struct {
 }
 
 type entryRecord struct {
-	Size  uint64 `json:"size"`
-	Mtime int64  `json:"mtime"`
-	ETag  string `json:"etag,omitempty"`
+	Size          uint64 `json:"size"`
+	Mtime         int64  `json:"mtime"`
+	ETag          string `json:"etag,omitempty"`
+	LatestVersion string `json:"latestVersion,omitempty"` // LATEST_VERSION_MISMATCH only
+	RetentionMode string `json:"retentionMode,omitempty"` // RETENTION_MISMATCH only
+	RetainUntil   int64  `json:"retainUntil,omitempty"`   // RETENTION_MISMATCH only, unix seconds
 }
 
 type summaryRecord struct {
@@ -178,6 +196,8 @@ type summaryRecord struct {
 	SizeMismatch  int64  `json:"sizeMismatch"`
 	ETagMismatch  int64  `json:"etagMismatch"`
 	ChunkReorder  int64  `json:"chunkReorder"`
+	LatestVersion int64  `json:"latestVersionMismatch"`
+	Retention     int64  `json:"retentionMismatch"`
 	OnlyInB       int64  `json:"onlyInB"`
 	TotalErrors   int64  `json:"totalErrors"`
 }
@@ -234,7 +254,8 @@ func runVerifySync(filerA, filerB pb.ServerAddress, aPath, bPath string,
 		return err
 	}
 
-	totalErrors := result.missingCount.Load() + result.sizeMismatch.Load() + result.etagMismatch.Load()
+	totalErrors := result.missingCount.Load() + result.sizeMismatch.Load() + result.etagMismatch.Load() +
+		result.latestVersion.Load() + result.retention.Load()
 	if !isActivePassive {
 		totalErrors += result.onlyInB.Load()
 	}
@@ -249,6 +270,8 @@ func runVerifySync(filerA, filerB pb.ServerAddress, aPath, bPath string,
 			SizeMismatch:  result.sizeMismatch.Load(),
 			ETagMismatch:  result.etagMismatch.Load(),
 			ChunkReorder:  result.chunkReorder.Load(),
+			LatestVersion: result.latestVersion.Load(),
+			Retention:     result.retention.Load(),
 			OnlyInB:       result.onlyInB.Load(),
 			TotalErrors:   totalErrors,
 		}
@@ -263,6 +286,8 @@ func runVerifySync(filerA, filerB pb.ServerAddress, aPath, bPath string,
 		fmt.Fprintf(os.Stdout, "  Missing in B:         %d\n", result.missingCount.Load())
 		fmt.Fprintf(os.Stdout, "  Size mismatch:        %d\n", result.sizeMismatch.Load())
 		fmt.Fprintf(os.Stdout, "  ETag mismatch:        %d\n", result.etagMismatch.Load())
+		fmt.Fprintf(os.Stdout, "  Latest version diff:  %d\n", result.latestVersion.Load())
+		fmt.Fprintf(os.Stdout, "  Retention weaker:     %d\n", result.retention.Load())
 		if n := result.chunkReorder.Load(); n > 0 {
 			fmt.Fprintf(os.Stdout, "  Chunk reorder (equal): %d  (content-equal, not an error; use -v=1 to list)\n", n)
 		}
@@ -433,6 +458,9 @@ func compareDirectory(ctx context.Context,
 			entryB := entriesB.advance()
 
 			if entryA.IsDirectory && entryB.IsDirectory {
+				if strings.HasSuffix(entryA.Name, s3_constants.VersionsFolder) {
+					compareLatestVersion(dirA, entryA, entryB, cutoffTime, result)
+				}
 				subDirs = append(subDirs, dirPair{
 					a: path.Join(dirA, entryA.Name),
 					b: path.Join(dirB, entryB.Name),
@@ -512,14 +540,104 @@ func compareEntries(dir string, entryA, entryB *filer_pb.Entry, result *VerifyRe
 	etagA := filer.ETag(entryA)
 	etagB := filer.ETag(entryB)
 	if etagA != etagB {
-		if isChunkReorder(entryA, entryB) {
-			// Same bytes, just a different chunk slice order — not a real diff.
-			reportDiff(diffChunkReorder, dir, entryA, entryB, result)
-		} else {
+		if !isChunkReorder(entryA, entryB) {
 			reportDiff(diffETagMismatch, dir, entryA, entryB, result)
+			return
 		}
+		// Same bytes, just a different chunk slice order — not a real diff.
+		reportDiff(diffChunkReorder, dir, entryA, entryB, result)
+	}
+
+	if weakerRetention(entryA, entryB, time.Now()) {
+		reportDiff(diffRetention, dir, entryA, entryB, result)
+	}
+}
+
+// latestVersionKeys are the extended attributes of a .versions directory that
+// name the object's latest version.
+var latestVersionKeys = []string{
+	s3_constants.ExtLatestVersionIdKey,
+	s3_constants.ExtLatestVersionFileNameKey,
+	s3_constants.ExtNullVersionIsLatestKey,
+}
+
+// compareLatestVersion reports a .versions directory whose latest-version
+// pointer differs between A and B. The pointer lives in the directory's
+// extended attributes, and filer.sync carries a change of it as an in-place
+// update, so B can keep an older pointer while every version file matches.
+// A difference counts as too recent when either directory, or the version
+// either pointer names, was modified after the cutoff.
+func compareLatestVersion(dir string, entryA, entryB *filer_pb.Entry, cutoffTime time.Time, result *VerifyResult) {
+	same := true
+	for _, key := range latestVersionKeys {
+		same = same && bytes.Equal(entryA.GetExtended()[key], entryB.GetExtended()[key])
+	}
+	if same {
 		return
 	}
+	if latestVersionTooRecent(entryA, cutoffTime) || latestVersionTooRecent(entryB, cutoffTime) {
+		result.skippedRecent.Add(1)
+		return
+	}
+	reportDiff(diffPointer, dir, entryA, entryB, result)
+}
+
+// latestVersionTooRecent reports whether a .versions directory or the version
+// its pointer names, by the mtime the pointer caches, is past cutoff.
+func latestVersionTooRecent(entry *filer_pb.Entry, cutoff time.Time) bool {
+	if cutoff.IsZero() {
+		return false
+	}
+	if isTooRecent(entry, cutoff) {
+		return true
+	}
+	mtime, err := strconv.ParseInt(string(entry.GetExtended()[s3_constants.ExtLatestVersionMtimeKey]), 10, 64)
+	return err == nil && mtime > cutoff.Unix()
+}
+
+// latestVersionName names the latest version of a .versions directory for the
+// report: its version id, "null" for the null version, "none" without a pointer.
+func latestVersionName(entry *filer_pb.Entry) string {
+	if id := entry.GetExtended()[s3_constants.ExtLatestVersionIdKey]; len(id) > 0 {
+		return string(id)
+	}
+	if string(entry.GetExtended()[s3_constants.ExtNullVersionIsLatestKey]) == "true" {
+		return "null"
+	}
+	return "none"
+}
+
+// weakerRetention reports whether B's object lock retention protects less than
+// A's while A's still runs: B has none, it ends earlier, or its mode is weaker.
+// A stronger retention on B is not a difference: filer.sync keeps the stronger
+// lock of the two on the target.
+func weakerRetention(entryA, entryB *filer_pb.Entry, now time.Time) bool {
+	modeA, untilA, retainsA := objectRetention(entryA)
+	if !retainsA || untilA <= now.Unix() {
+		return false
+	}
+	modeB, untilB, retainsB := objectRetention(entryB)
+	return !retainsB || untilB < untilA || retentionModeRank(modeB) < retentionModeRank(modeA)
+}
+
+// objectRetention returns an object's retention mode and its retain-until
+// date in unix seconds, as the S3 API stores them, and whether it holds a
+// retention: a valid mode with a readable date.
+func objectRetention(entry *filer_pb.Entry) (mode string, until int64, retains bool) {
+	mode = string(entry.GetExtended()[s3_constants.ExtObjectLockModeKey])
+	until, err := strconv.ParseInt(string(entry.GetExtended()[s3_constants.ExtRetentionUntilDateKey]), 10, 64)
+	return mode, until, err == nil && retentionModeRank(mode) > 0
+}
+
+// retentionModeRank orders the retention modes by the protection they give.
+func retentionModeRank(mode string) int {
+	switch mode {
+	case s3_constants.RetentionModeCompliance:
+		return 2
+	case s3_constants.RetentionModeGovernance:
+		return 1
+	}
+	return 0
 }
 
 // isChunkReorder reports whether two entries with differing file ETags are
@@ -652,6 +770,10 @@ func reportDiff(diffType verifyDiffType, dir string, entryA, entryB *filer_pb.En
 		result.etagMismatch.Add(1)
 	case diffChunkReorder:
 		result.chunkReorder.Add(1)
+	case diffPointer:
+		result.latestVersion.Add(1)
+	case diffRetention:
+		result.retention.Add(1)
 	}
 
 	if result.jsonOutput {
@@ -694,7 +816,22 @@ func writeTextDiff(result *VerifyResult, diffType verifyDiffType, dir string, en
 	case diffChunkReorder:
 		fmt.Fprintf(os.Stdout, "[CHUNK_REORDER] %s (a=%s, b=%s, content-equal: chunks differ only in slice order)\n",
 			entryPath, filer.ETag(entryA), filer.ETag(entryB))
+	case diffPointer:
+		fmt.Fprintf(os.Stdout, "[LATEST_VERSION_MISMATCH] %s/ (a=%s, b=%s)\n",
+			entryPath, latestVersionName(entryA), latestVersionName(entryB))
+	case diffRetention:
+		fmt.Fprintf(os.Stdout, "[RETENTION_MISMATCH] %s (a=%s, b=%s)\n",
+			entryPath, retentionText(entryA), retentionText(entryB))
 	}
+}
+
+// retentionText describes an object's retention for the text report.
+func retentionText(entry *filer_pb.Entry) string {
+	mode, until, retains := objectRetention(entry)
+	if !retains {
+		return "none"
+	}
+	return mode + " until " + time.Unix(until, 0).UTC().Format(time.RFC3339)
 }
 
 // annotation builds the trailing ", mtime: ... [hint]" segment for text output.
@@ -752,9 +889,29 @@ func writeJSONDiff(result *VerifyResult, diffType verifyDiffType, dir string, en
 		rec.MtimeRelation = relation
 		rec.MtimeDelta = delta
 		// no hint: content-equal, no action needed
+	case diffPointer:
+		rec.Type = "LATEST_VERSION_MISMATCH"
+		rec.IsDirectory = true
+		rec.A = toEntryRecord(entryA)
+		rec.B = toEntryRecord(entryB)
+		rec.A.LatestVersion = latestVersionName(entryA)
+		rec.B.LatestVersion = latestVersionName(entryB)
+	case diffRetention:
+		rec.Type = "RETENTION_MISMATCH"
+		rec.A = retentionRecord(entryA)
+		rec.B = retentionRecord(entryB)
 	}
 
 	writeJSONLine(result, rec)
+}
+
+// retentionRecord is the entry record of one side of a RETENTION_MISMATCH.
+func retentionRecord(entry *filer_pb.Entry) *entryRecord {
+	r := toEntryRecord(entry)
+	if mode, until, retains := objectRetention(entry); retains {
+		r.RetentionMode, r.RetainUntil = mode, until
+	}
+	return r
 }
 
 func toEntryRecord(entry *filer_pb.Entry) *entryRecord {
