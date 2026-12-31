@@ -123,6 +123,28 @@ func TestCatchUpRefusedWhenTheReplicaEndIsNotTheEnginesR(t *testing.T) {
 	}
 }
 
+// TestCatchUpFromAProbeOfAReplicaWithUnsyncedEntries: a replica that lost its
+// connection holds 4, which no flush has covered. The catch-up planned from
+// the probe's R must start where the replica ends.
+func TestCatchUpFromAProbeOfAReplicaWithUnsyncedEntries(t *testing.T) {
+	primary, replica, listener, _ := catchUpStores(t, 3)
+	data, err := primary.Read(3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := replica.ApplyEntry(3, data, 4); err != nil {
+		t.Fatal(err)
+	}
+	exec := epochOneExecutor(t, primary, listener.Addr())
+	p := exec.Probe("r1", "", "", 1, 1, 1)
+	if !p.Success || p.ReplicaFlushedLSN != 4 {
+		t.Errorf("probe of a replica that ends at 4: %+v", p)
+	}
+	if r := runCatchUpFrom(t, exec, p.ReplicaFlushedLSN+1, p.PrimaryHeadLSN); !r.Success || r.AchievedLSN != 5 {
+		t.Fatalf("catch-up from the probe's R: %+v; want 5 achieved", r)
+	}
+}
+
 // TestCatchUpWithoutTheSendersRowsIsNotAcked: a sender without an epoch
 // table sends a final barrier without rows. The replica's table stays
 // invalid from the lane start, so the replica must not acknowledge the
