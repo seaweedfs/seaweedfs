@@ -270,13 +270,13 @@ func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *Pol
 		}
 	}
 
-	// Check if principal matches, itself or as the session of one that does
+	// Check if the statement is for the principal
 	if len(stmt.PrincipalPatterns) > 0 || len(stmt.DynamicPrincipalPatterns) > 0 {
 		matches := func(principal string) bool {
 			return engine.matchesPatterns(stmt.PrincipalPatterns, principal) ||
 				engine.matchesDynamicPatterns(stmt.DynamicPrincipalPatterns, principal, args)
 		}
-		if !matches(args.Principal) && !slices.ContainsFunc(args.SessionOwners, matches) {
+		if !args.namedIn(stmt.Statement.Effect, matches) {
 			return false
 		}
 	}

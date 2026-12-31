@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func uploadPartRequest() *http.Request {
@@ -28,6 +30,33 @@ func TestEvaluatePolicyOfABucketWithoutOneLooksUpNothing(t *testing.T) {
 	for _, principal := range []string{"*", "arn:aws:iam::000000000000:user/u"} {
 		if allowed, evaluated, err := bpe.EvaluatePolicy("b", "o", string(s3_constants.ACTION_WRITE), principal, uploadPartRequest(), nil, nil); allowed || evaluated || err != nil {
 			t.Errorf("EvaluatePolicy for %s = %t, %t, %v, want no evaluation", principal, allowed, evaluated, err)
+		}
+	}
+}
+
+// A Deny that names the account is for everyone in it, by its id and by the ARN of its
+// root. An Allow for the account leaves it to the policies of the callers who has access.
+func TestPolicyThatNamesTheAccount(t *testing.T) {
+	const id = "111122223333"   // of GetCallerIdentity
+	callers := map[string]bool{ // whether they are in the account
+		"arn:aws:iam::" + defaultAccountID + ":user/u":                   true,
+		"arn:aws:iam::" + id + ":user/u":                                 true,
+		"arn:aws:sts::" + defaultAccountID + ":assumed-role/app/session": true,
+		"*": false, // anonymous
+	}
+	for name, ours := range map[string]bool{defaultAccountID: true, id: true, "999999999999": false} {
+		for _, name := range []string{name, "arn:aws:iam::" + name + ":root"} {
+			for _, effect := range []string{"Deny", "Allow"} {
+				bpe := NewBucketPolicyEngine()
+				bpe.AccountID = func() string { return id }
+				require.NoError(t, bpe.engine.SetBucketPolicy("b", `{"Version":"2012-10-17","Statement":[{"Effect":"`+effect+`","Principal":{"AWS":["arn:aws:iam::999999999999:user/x","`+name+`"]},"Action":"s3:GetObject","Resource":"arn:aws:s3:::b/*"}]}`))
+				for caller, member := range callers {
+					allowed, evaluated, err := bpe.EvaluatePolicy("b", "o", string(s3_constants.ACTION_READ), caller, httptest.NewRequest(http.MethodGet, "/b/o", nil), nil, nil)
+					require.NoError(t, err)
+					assert.False(t, allowed, "%s for %s allows %s", effect, name, caller)
+					assert.Equal(t, effect == "Deny" && ours && member, evaluated, "%s for %s applies to %s", effect, name, caller)
+				}
+			}
 		}
 	}
 }

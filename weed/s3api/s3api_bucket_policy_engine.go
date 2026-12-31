@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"slices"
+	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -23,6 +25,9 @@ type BucketPolicyEngine struct {
 	// RestrictsPublicBuckets reports whether a bucket's public access block
 	// sets RestrictPublicBuckets. Set by S3ApiServer after construction.
 	RestrictsPublicBuckets func(bucket string) bool
+	// AccountID returns the id of the account that GetCallerIdentity tells the
+	// callers. Set by S3ApiServer after construction.
+	AccountID func() string
 }
 
 // NewBucketPolicyEngine creates a new bucket policy engine
@@ -159,6 +164,7 @@ func (bpe *BucketPolicyEngine) EvaluatePolicy(bucket, object, action, principal 
 		ObjectUnread: objectEntry == nil && object != "" && object != "/",
 	}
 	args.SessionOwners, _ = claims[s3_constants.SessionOwnersClaim].([]string)
+	args.Accounts = bpe.accountNames(principal)
 
 	// glog.V(4).Infof("EvaluatePolicy [Wrapper]: bucket=%s, resource=%s, action=%s, principal=%s",
 	// 	bucket, resource, s3Action, principal)
@@ -207,6 +213,27 @@ func (bpe *BucketPolicyEngine) EvaluatePolicy(bucket, object, action, principal 
 	default:
 		return false, false, fmt.Errorf("unknown policy result: %v", result)
 	}
+}
+
+// accountNames returns the names that a policy can have for the account of a
+// principal, none for an anonymous one. The ARN of a user can have the
+// placeholder for the account instead of the id that GetCallerIdentity returns,
+// so a policy with either of them means the account.
+func (bpe *BucketPolicyEngine) accountNames(principal string) (names []string) {
+	arn := strings.Split(principal, ":")
+	if len(arn) < 6 {
+		return nil
+	}
+	ids := []string{arn[4], defaultAccountID}
+	if bpe.AccountID != nil {
+		ids = append(ids, bpe.AccountID())
+	}
+	for _, id := range ids {
+		if id != "" && !slices.Contains(names, id) {
+			names = append(names, id, "arn:aws:iam::"+id+":root")
+		}
+	}
+	return names
 }
 
 // restrictsPublicPolicy reports whether RestrictPublicBuckets denies the
