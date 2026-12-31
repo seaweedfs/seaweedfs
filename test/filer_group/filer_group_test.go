@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -48,6 +49,27 @@ func get(s *server, key string) (string, error) {
 	defer resp.Body.Close()
 	content, err := io.ReadAll(resp.Body)
 	return string(content), err
+}
+
+// putFile writes a file outside of the buckets.
+func putFile(t *testing.T, s *server, path, content string) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPut, "http://"+s.address+path, strings.NewReader(content))
+	require.NoError(t, err)
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	resp.Body.Close()
+	require.Equal(t, http.StatusCreated, resp.StatusCode)
+}
+
+func getFile(t *testing.T, s *server, path string) string {
+	t.Helper()
+	resp, err := http.Get("http://" + s.address + path)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	content, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	return string(content)
 }
 
 // waitFor reads an object through every filer of its group: what one of them
@@ -127,25 +149,28 @@ func TestFilerGroups(t *testing.T) {
 		}
 	})
 
-	t.Run("volume.fsck without the filers of a group", func(t *testing.T) {
-		for _, s := range c.of("west") {
-			s.stop()
-		}
-		require.Eventually(t, func() bool {
-			return !c.registered(c.of("west")[0]) && !c.registered(c.of("west")[1]) && !c.registered(c.of("west")[2])
-		},
-			time.Minute, 100*time.Millisecond)
-		output := c.shell("", "lock\nvolume.fsck -reallyDeleteFromVolume -forcePurging -cutoffTimeAgo=0\nunlock")
-		require.Contains(t, output, `collection west_photos looks like a bucket of filer group "west"`)
-		require.Contains(t, output, "metadata logs may be those of a filer that is not running")
-		for _, s := range c.of("west") {
-			c.startServer(s)
-		}
-		for _, s := range c.of("west") {
-			c.waitReady(s)
-		}
-		waitFor(t, c, "west", "cat.jpg", contentOf("west", "cat.jpg"))
-	})
+	for _, group := range []string{"west", ""} {
+		t.Run(fmt.Sprintf("volume.fsck without the filers of group %q", group), func(t *testing.T) {
+			servers := c.of(group)
+			putFile(t, servers[0], "/notes/a.txt", contentOf(group, "a.txt"))
+			for _, s := range servers {
+				s.stop()
+			}
+			require.Eventually(t, func() bool { return !slices.ContainsFunc(servers, c.registered) }, time.Minute, 100*time.Millisecond)
+			output := c.shell("", "lock\nvolume.fsck -reallyDeleteFromVolume -forcePurging -cutoffTimeAgo=0\nunlock")
+			require.Contains(t, output, fmt.Sprintf("collection %s looks like a bucket of filer group %q", collectionOf(group), group))
+			require.Contains(t, output, "files outside of buckets may be those of a filer group that is not running")
+			require.Contains(t, output, "metadata logs may be those of a filer that is not running")
+			for _, s := range servers {
+				c.startServer(s)
+			}
+			for _, s := range servers {
+				c.waitReady(s)
+			}
+			waitFor(t, c, group, "cat.jpg", contentOf(group, "cat.jpg"))
+			require.Equal(t, contentOf(group, "a.txt"), getFile(t, servers[0], "/notes/a.txt"))
+		})
+	}
 
 	t.Run("volume.fsck and the metadata logs of each filer", func(t *testing.T) {
 		// The filers of west wrote theirs when they stopped.

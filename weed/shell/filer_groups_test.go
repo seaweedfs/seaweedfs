@@ -36,16 +36,25 @@ func TestRunsPerFilerGroup(t *testing.T) {
 }
 
 func TestMissingFilerGroup(t *testing.T) {
-	running := map[string]bool{"": true, "team_a": true}
-	for collection, want := range map[string]string{
-		"":              "",
-		"photos":        "",
-		"team_a_photos": "",
-		"team_b_photos": "team_b",
-		"gone_photos":   "gone",
+	type answer struct {
+		filerGroup string
+		missing    bool
+	}
+	for _, tc := range []struct {
+		running map[string]bool
+		want    map[string]answer
+	}{
+		{map[string]bool{"": true, "team_a": true}, map[string]answer{
+			"": {}, "_meta": {}, "photos": {}, "team_a_photos": {"team_a", false}, "team_b_photos": {"team_b", true}, "gone_photos": {"gone", true},
+		}},
+		{map[string]bool{"team_a": true}, map[string]answer{
+			"": {}, "_meta": {}, "photos": {"", true}, "team_a_photos": {"team_a", false},
+		}},
 	} {
-		if got := missingFilerGroup(collection, running); got != want {
-			t.Errorf("collection %q: missing group %q, want %q", collection, got, want)
+		for collection, want := range tc.want {
+			if filerGroup, missing := missingFilerGroup(collection, tc.running); (answer{filerGroup, missing}) != want {
+				t.Errorf("collection %q with %v: got %q %v, want %v", collection, tc.running, filerGroup, missing, want)
+			}
 		}
 	}
 }

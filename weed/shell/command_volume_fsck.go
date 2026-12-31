@@ -240,11 +240,6 @@ func (c *commandVolumeFsck) Do(args []string, commandEnv *CommandEnv, writer io.
 		return err
 	}
 
-	c.bucketsPath, err = readFilerBucketsPath(commandEnv)
-	if err != nil {
-		return fmt.Errorf("read filer buckets path: %w", err)
-	}
-
 	// create a temp folder
 	c.tempFolder, err = os.MkdirTemp(util.ResolvePath(*tempPath), "sw_fsck")
 	if err != nil {
@@ -339,6 +334,10 @@ func (c *commandVolumeFsck) Do(args []string, commandEnv *CommandEnv, writer io.
 	}
 
 	if *c.findMissingChunksInFiler {
+		c.bucketsPath, err = readFilerBucketsPath(commandEnv)
+		if err != nil {
+			return fmt.Errorf("read filer buckets path: %w", err)
+		}
 		// collect all filer file ids and paths
 
 		var queuePurge func(purgeItem)
@@ -693,6 +692,14 @@ func (c *commandVolumeFsck) findExtraChunksInVolumeServers(dataNodeVolumeIdToVIn
 		for _, env := range c.filerEnvs {
 			filerGroups[env.FilerGroup()] = true
 		}
+		// All groups keep the files outside of buckets in the collection with no
+		// name, so its orphans are only known with every group running.
+		groupMissing := !filerGroups[""]
+		for collection, inUse := range collectionInUse {
+			if _, missing := missingFilerGroup(collection, filerGroups); missing && inUse == 0 {
+				groupMissing = true
+			}
+		}
 		for volumeId, orphanReplicaFileIds := range volumeIdOrphanFileIds {
 			if len(orphanReplicaFileIds) == 0 {
 				continue
@@ -702,8 +709,13 @@ func (c *commandVolumeFsck) findExtraChunksInVolumeServers(dataNodeVolumeIdToVIn
 				continue
 			}
 			collection := volumeCollections[volumeId]
-			if filerGroup := missingFilerGroup(collection, filerGroups); filerGroup != "" && collectionInUse[collection] == 0 {
+			if filerGroup, missing := missingFilerGroup(collection, filerGroups); missing && collectionInUse[collection] == 0 {
 				fmt.Fprintf(c.writer, "skip purging volume %d: collection %s looks like a bucket of filer group %q, which has no filer running; use collection.delete if it is gone\n", volumeId, collection, filerGroup)
+				skippedVolumeIds = append(skippedVolumeIds, volumeId)
+				continue
+			}
+			if collection == "" && groupMissing && !slices.Contains(strings.Split(*c.collection, ","), CollectionDefault) {
+				fmt.Fprintf(c.writer, "skip purging volume %d: its files outside of buckets may be those of a filer group that is not running; with all filers running, purge them with -collection=%s\n", volumeId, CollectionDefault)
 				skippedVolumeIds = append(skippedVolumeIds, volumeId)
 				continue
 			}

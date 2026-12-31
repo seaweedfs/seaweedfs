@@ -180,13 +180,17 @@ func filerGroupsHint(nodes []*master_pb.ListClusterNodesResponse_ClusterNode) st
 	return fmt.Sprintf("; start the shell with -filerGroup to use one of %s%s", strings.Join(names, ", "), more)
 }
 
-// missingFilerGroup returns the filer group that a collection is named after if
-// it is not one of filerGroups. The collection of a bucket in a filer group is
-// <filerGroup>_<bucket>, and a bucket name has no underscore.
-func missingFilerGroup(collection string, filerGroups map[string]bool) string {
+// missingFilerGroup tells whether a collection is named after a bucket of a filer
+// group that is not one of filerGroups, and which. The collection of a bucket is
+// <filerGroup>_<bucket>, or <bucket> in the default group, and a bucket name has
+// no underscore.
+func missingFilerGroup(collection string, filerGroups map[string]bool) (filerGroup string, missing bool) {
 	i := strings.LastIndexByte(collection, '_')
-	if i <= 0 || filerGroups[collection[:i]] {
-		return ""
+	if collection == "" || i == 0 {
+		return "", false
 	}
-	return collection[:i]
+	if i > 0 {
+		filerGroup = collection[:i]
+	}
+	return filerGroup, !filerGroups[filerGroup]
 }
