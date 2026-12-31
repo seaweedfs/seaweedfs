@@ -194,6 +194,12 @@ type StringList []string
 
 // UnmarshalJSON implements custom unmarshalling for StringList
 func (sl *StringList) UnmarshalJSON(data []byte) error {
+	// A list that a statement does not have, such as Resource beside NotResource,
+	// is written as null. It is not a list of one empty string, which matches nothing.
+	if string(data) == "null" {
+		*sl = nil
+		return nil
+	}
 	var s string
 	if err := json.Unmarshal(data, &s); err == nil {
 		*sl = []string{s}
