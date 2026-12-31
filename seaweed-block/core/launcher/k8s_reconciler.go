@@ -2,6 +2,7 @@ package launcher
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"gopkg.in/yaml.v3"
@@ -30,6 +31,7 @@ type ReconcileDeploymentsInput struct {
 	Namespace string
 	Desired   []RenderedManifest
 	Existing  []DeploymentIdentity
+	Missing   map[string]error // volumes that Desired could not be made for
 	Client    DeploymentClient
 }
 
@@ -49,12 +51,19 @@ type ReconcileDeploymentAction struct {
 
 // ReconcileBlockVolumeDeployments applies desired generated blockvolume
 // Deployments and deletes only stale Deployments that are clearly owned by the
-// Seaweed Block launcher identity contract.
+// Seaweed Block launcher identity contract. One that fails does not keep it from
+// the others; it returns the errors together. A volume that is without one of its
+// Deployments after this pass loses none that it has.
 func ReconcileBlockVolumeDeployments(ctx context.Context, in ReconcileDeploymentsInput) (ReconcileDeploymentsResult, error) {
 	if in.Client == nil {
 		return ReconcileDeploymentsResult{}, fmt.Errorf("launcher: deployment client is required")
 	}
 	var result ReconcileDeploymentsResult
+	var failed []error
+	incomplete := make(map[string]bool, len(in.Missing))
+	for volume := range in.Missing {
+		incomplete[volume] = true
+	}
 	desiredKeys := make(map[string]bool, len(in.Desired))
 	existingByKey := make(map[string]DeploymentIdentity, len(in.Existing))
 	for _, existing := range in.Existing {
@@ -90,7 +99,9 @@ func ReconcileBlockVolumeDeployments(ctx context.Context, in ReconcileDeployment
 			continue
 		}
 		if err := in.Client.ApplyDeployment(ctx, manifest); err != nil {
-			return result, fmt.Errorf("launcher: apply %s: %w", manifest.Name, err)
+			failed = append(failed, fmt.Errorf("launcher: apply %s: %w", manifest.Name, err))
+			incomplete[identity.Labels[LabelVolume]] = true
+			continue
 		}
 		result.Applied++
 		result.Actions = append(result.Actions, ReconcileDeploymentAction{
@@ -103,6 +114,9 @@ func ReconcileBlockVolumeDeployments(ctx context.Context, in ReconcileDeployment
 
 	for _, existing := range in.Existing {
 		reason := skipDeleteReason(in.Namespace, existing)
+		if reason == "" && incomplete[existing.Labels[LabelVolume]] && !desiredKeys[deploymentKey(existing)] {
+			reason = "volume-incomplete"
+		}
 		if reason != "" {
 			result.Skipped++
 			result.Actions = append(result.Actions, ReconcileDeploymentAction{
@@ -117,7 +131,8 @@ func ReconcileBlockVolumeDeployments(ctx context.Context, in ReconcileDeployment
 			continue
 		}
 		if err := in.Client.DeleteDeployment(ctx, existing); err != nil {
-			return result, fmt.Errorf("launcher: delete %s/%s: %w", existing.Namespace, existing.Name, err)
+			failed = append(failed, fmt.Errorf("launcher: delete %s/%s: %w", existing.Namespace, existing.Name, err))
+			continue
 		}
 		result.Deleted++
 		result.Actions = append(result.Actions, ReconcileDeploymentAction{
@@ -127,7 +142,7 @@ func ReconcileBlockVolumeDeployments(ctx context.Context, in ReconcileDeployment
 			Reason:    "stale-owned",
 		})
 	}
-	return result, nil
+	return result, errors.Join(failed...)
 }
 
 func skipDeleteReason(managedNamespace string, identity DeploymentIdentity) string {

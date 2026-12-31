@@ -1,6 +1,7 @@
 package master
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/seaweedfs/seaweed-block/core/authority"
@@ -274,6 +275,29 @@ func TestMountedFailover_WorkloadPlanSupportsLogicalServersOnOneKubernetesNode(t
 		if replica.ServerID == replica.KubernetesNodeName {
 			t.Fatalf("replica %s collapsed server identity into k8s node name", replica.ReplicaID)
 		}
+	}
+}
+
+// A volume on a server that the inventory does not have gets no plan. It is
+// named with the reason, so that nobody takes it for a deleted one.
+func TestAVolumeWithoutAPlanIsNamed(t *testing.T) {
+	h := newTestMaster(t, t.TempDir())
+	defer closeTestMaster(t, h)
+	stores := h.Lifecycle()
+	rec, err := stores.Volumes.CreateVolume(lifecycle.VolumeSpec{VolumeID: "v", SizeBytes: 1 << 20, ReplicationFactor: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gone := lifecycle.NodeRegistration{ServerID: "gone", DataAddr: "10.0.0.2:9201", CtrlAddr: "10.0.0.2:9101", Pools: []lifecycle.StoragePool{{PoolID: "default", TotalBytes: 1 << 30, FreeBytes: 1 << 30, BlockSize: 4096}}}
+	if placed := lifecycle.ReconcilePlacement([]lifecycle.VolumeRecord{rec}, []lifecycle.NodeRegistration{gone}, stores.Placements); len(placed) != 1 || !placed[0].Applied {
+		t.Fatalf("placement: %+v", placed)
+	}
+	result, err := h.RunLifecycleWorkloadPlanTick(lifecycle.WorkloadPlanConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reason := result.Unplanned["v"]; len(result.Plans) != 0 || !errors.Is(reason, lifecycle.ErrInvalidNodeRegistration) {
+		t.Fatalf("plans %+v, reason %v", result.Plans, reason)
 	}
 }
 

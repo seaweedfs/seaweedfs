@@ -2,6 +2,7 @@ package launcher
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -65,6 +66,29 @@ metadata:
 	}
 	if result.Applied != 1 || result.Deleted != 1 || result.Skipped != 0 {
 		t.Fatalf("result=%+v", result)
+	}
+}
+
+// A volume whose manifests could not be made is missing in Desired like a
+// deleted one, and still has its replicas.
+func TestK8sReconciler_KeepsTheDeploymentsOfAVolumeWithoutManifests(t *testing.T) {
+	existing := []DeploymentIdentity{}
+	for _, volume := range []string{"pvc-a", "pvc-old"} {
+		existing = append(existing, DeploymentIdentity{
+			Namespace: "default",
+			Name:      workloadName(volume, "r1"),
+			Labels:    map[string]string{LabelApp: AppBlockVolume, LabelVolume: volume, LabelReplica: "r1"},
+		})
+	}
+	client := &recordingDeploymentClient{}
+	if _, err := ReconcileBlockVolumeDeployments(context.Background(), ReconcileDeploymentsInput{
+		Namespace: "default", Existing: existing, Client: client,
+		Missing: map[string]error{"pvc-a": errors.New("no manifest")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"default/sw-blockvolume-pvc-old-r1"}; !reflect.DeepEqual(client.deleted, want) {
+		t.Fatalf("deleted %v, want %v", client.deleted, want)
 	}
 }
 

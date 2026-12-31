@@ -8,8 +8,11 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"os"
 	"os/signal"
+	"slices"
+	"sync"
 	"syscall"
 	"time"
 
@@ -580,10 +583,27 @@ func runLifecycleLauncherLoop(h *master.Host, f flags, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
-		if err := runLifecycleLauncherTick(h, f); err != nil {
-			fmt.Fprintln(os.Stderr, "blockmaster: lifecycle launcher loop:", err)
-		}
+		runLifecycleLauncherPass(h, f)
 		<-ticker.C
+	}
+}
+
+func runLifecycleLauncherPass(h *master.Host, f flags) {
+	line := ""
+	if err := runLifecycleLauncherTick(h, f); err != nil {
+		line = "blockmaster: lifecycle launcher loop: " + err.Error()
+	}
+	launcherSays("errors", line, false)
+}
+
+var launcherSaid sync.Map // the launcher's last line about each thing
+
+// launcherSays prints a line about a pass of the launcher. The next pass comes
+// 100 ms later, so a line like the last one about the same thing is left out,
+// unless it has news. An empty line ends what the last one said.
+func launcherSays(about, line string, news bool) {
+	if last, _ := launcherSaid.Swap(about, line); line != "" && (news || last != line) {
+		fmt.Fprintln(os.Stderr, line)
 	}
 }
 
@@ -602,6 +622,10 @@ func runLifecycleLauncherTick(h *master.Host, f flags) error {
 	if masterAddr == "" {
 		masterAddr = h.Addr()
 	}
+	// A volume without manifests in this pass keeps the Deployments that it has,
+	// and keeps no other volume from getting its own.
+	missing := result.Unplanned
+	var failed []error
 	var rendered []launcher.RenderedManifest
 	for _, plan := range result.Plans {
 		manifests, err := launcher.RenderBlockVolumeDeployments(plan, launcher.K8sRenderConfig{
@@ -628,12 +652,17 @@ func runLifecycleLauncherTick(h *master.Host, f flags) error {
 			},
 		})
 		if err != nil {
-			return err
+			missing[plan.VolumeID] = err
+			continue
 		}
 		rendered = append(rendered, manifests...)
 	}
 	if f.launcherManifestDir != "" {
-		if err := launcher.SyncRenderedManifests(f.launcherManifestDir, rendered); err != nil {
+		write := launcher.SyncRenderedManifests
+		if len(missing) > 0 {
+			write = launcher.WriteRenderedManifests // removes no file: theirs are not stale
+		}
+		if err := write(f.launcherManifestDir, rendered); err != nil {
 			return err
 		}
 	}
@@ -653,15 +682,20 @@ func runLifecycleLauncherTick(h *master.Host, f flags) error {
 				Namespace: namespace,
 				Desired:   desired,
 				Existing:  existing,
+				Missing:   missing,
 				Client:    client,
 			})
 			if err != nil {
-				return err
+				failed = append(failed, err)
 			}
-			fmt.Fprintf(os.Stderr, "blockmaster: launcher kubernetes reconcile namespace=%s applied=%d deleted=%d skipped=%d\n", namespace, reconcileResult.Applied, reconcileResult.Deleted, reconcileResult.Skipped)
+			launcherSays("namespace "+namespace, fmt.Sprintf("blockmaster: launcher kubernetes reconcile namespace=%s applied=%d deleted=%d skipped=%d", namespace, reconcileResult.Applied, reconcileResult.Deleted, reconcileResult.Skipped),
+				reconcileResult.Applied+reconcileResult.Deleted > 0)
 		}
 	}
-	return nil
+	for _, volumeID := range slices.Sorted(maps.Keys(missing)) {
+		failed = append(failed, fmt.Errorf("volume %s: %w", volumeID, missing[volumeID]))
+	}
+	return errors.Join(failed...)
 }
 
 func renderedManifestsByNamespace(rendered []launcher.RenderedManifest, fallback string) ([]string, map[string][]launcher.RenderedManifest) {

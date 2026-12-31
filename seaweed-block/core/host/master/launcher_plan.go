@@ -15,6 +15,7 @@ type LifecycleWorkloadPlanTickResult struct {
 	Plans                   []lifecycle.BlockVolumeWorkloadPlan
 	SkippedMissingVolume    int
 	SkippedMissingInventory int
+	Unplanned               map[string]error // why a volume of SkippedMissingInventory has no plan
 }
 
 // RunLifecycleWorkloadPlanTick converts desired lifecycle state into
@@ -38,7 +39,7 @@ func (h *Host) RunLifecycleWorkloadPlanTick(cfg lifecycle.WorkloadPlanConfig) (L
 		plan        lifecycle.BlockVolumeWorkloadPlan
 		materialize bool
 	}
-	var result LifecycleWorkloadPlanTickResult
+	result := LifecycleWorkloadPlanTickResult{Unplanned: make(map[string]error)}
 	var pending []pendingPlan
 	for _, placement := range stores.Placements.ListPlacements() {
 		volume, ok := volumeByID[placement.VolumeID]
@@ -49,6 +50,7 @@ func (h *Host) RunLifecycleWorkloadPlanTick(cfg lifecycle.WorkloadPlanConfig) (L
 		plan, err := lifecycle.PlanBlockVolumeWorkloads(volume, placement, nodes, cfg)
 		if err != nil {
 			result.SkippedMissingInventory++
+			result.Unplanned[placement.VolumeID] = err
 			continue
 		}
 		pending = append(pending, pendingPlan{
