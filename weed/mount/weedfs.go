@@ -1131,6 +1131,7 @@ func (wfs *WFS) lookupEntry(ctx context.Context, fullpath util.FullPath) (*filer
 		}
 	}
 
+	changedLately := wfs.inodeToPath.ChangedLately(fullpath)
 	if wfs.metaCache.IsDirectoryCached(dirPath) {
 		if !wfs.metaCache.IsNameFresh(fullpath) {
 			// A burst of remote changes invalidated this name's section, and a
@@ -1169,7 +1170,7 @@ func (wfs *WFS) lookupEntry(ctx context.Context, fullpath util.FullPath) (*filer
 				glog.Errorf("lookupEntry: cache lookup for %s failed: %v", fullpath, cacheErr)
 				return nil, entryVersion{}, fuse.EIO
 			}
-			if cachedEntry != nil {
+			if cachedEntry != nil && !changedLately {
 				glog.V(4).Infof("lookupEntry cache hit %s", fullpath)
 				// Store versions come from applied events, not an RPC fence.
 				return cachedEntry, entryVersion{tsNs: cachedVersionTsNs}, fuse.OK
@@ -1177,7 +1178,7 @@ func (wfs *WFS) lookupEntry(ctx context.Context, fullpath util.FullPath) (*filer
 			// Re-check: the directory may have been evicted from cache between
 			// our IsDirectoryCached check and FindEntry.
 			// If it's no longer cached, fall through to the filer lookup below.
-			if wfs.metaCache.IsDirectoryCached(dirPath) && wfs.metaCache.IsNameFresh(fullpath) {
+			if cachedEntry == nil && wfs.metaCache.IsDirectoryCached(dirPath) && wfs.metaCache.IsNameFresh(fullpath) {
 				// Authoritative ENOENT only if inodeToPath also has no record.
 				// If the kernel still tracks this inode, the three layers
 				// disagree; trust the filer over the local cache (the
@@ -1266,7 +1267,9 @@ func (wfs *WFS) lookupEntry(ctx context.Context, fullpath util.FullPath) (*filer
 			hasPendingFlush := false
 			if inodeFound {
 				if fh, fhFound := wfs.fhMap.FindFileHandle(inode); fhFound && fh.dirtyMetadata.Load() {
-					hasDirtyHandle = true
+					// Not one of a file that the filer had: another client has
+					// taken the name.
+					hasDirtyHandle = !changedLately || fh.baseEntry.Load() == nil
 				}
 				wfs.pendingAsyncFlushMu.Lock()
 				_, hasPendingFlush = wfs.pendingAsyncFlush[inode]
@@ -1293,7 +1296,7 @@ func (wfs *WFS) lookupEntry(ctx context.Context, fullpath util.FullPath) (*filer
 					}
 				}
 			}
-			if inodeFound {
+			if inodeFound && !changedLately {
 				// Filer reports ErrNotFound for a path the kernel/local map
 				// still tracks, with no in-flight create or flush to excuse
 				// it. Log loudly (Warningf, not V(4)) so flake captures show
@@ -1449,6 +1452,9 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	had, _ := wfs.inodeToPath.GetInode(invalidation.Path)
 	losing := wfs.losingName(invalidation, had)
 	wfs.inodeToPath.LoseName(losing...)
+	if invalidation.RenamedTo != "" && !wfs.ownEvent(invalidation) {
+		wfs.inodeToPath.NoteChanged(invalidation.Path)
+	}
 	parent, _ := invalidation.Path.DirAndName()
 	wfs.invalidateKernelDirListing(util.FullPath(parent))
 	if invalidation.WasDirectory && invalidation.Entry == nil {
@@ -1975,6 +1981,11 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 	if wfs.holdsLaterVersionThan(fh, candidate, invalidation) {
 		return
 	}
+	// The event says that the handle's file is gone, and the cache is ahead of it:
+	// it has the next file at the name. What was written ends with the file, as when
+	// the event comes first, unless a program may have meant the next one.
+	gone := invalidation.Deleted && replacedByAnotherFile(candidate, base) && invalidation.FileInode() == base.GetAttributes().GetInode()
+	ended := gone && fh.openedToWrite.Load() == 0
 	// A dirty handle replays its own changes onto the peer's entry, keeping
 	// its pages. An unmergeable change or a replaced file keeps the writes;
 	// the flush reports the conflict.
@@ -2002,13 +2013,19 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 		}
 		return
 	}
-	if fh.dirtyMetadata.Load() && base != nil {
+	if fh.dirtyMetadata.Load() && base != nil && !ended {
 		if sameContentFile(candidate, base) && fh.mergePeerContent(candidate, base) {
 			fh.adoptPeerBase(proto.Clone(candidate).(*filer_pb.Entry))
 			fh.advanceEntryVersion(candidateTsNs, 0)
 		}
 		if replacedByAnotherFile(candidate, base) {
 			fh.takenName.Store(filePath)
+			if gone {
+				// No other event takes the name from it: the next open is of the next file.
+				fh.RememberPath(filePath)
+				detached = wfs.inodeToPath.RemovePathOf(inode, filePath)
+				wfs.dropNameLease(fh)
+			}
 		} else {
 			fh.takenName.Store(util.FullPath(""))
 		}
@@ -2110,6 +2127,7 @@ func (wfs *WFS) followFromTakenName(invalidation meta_cache.EntryInvalidation) {
 // followFromNote applies the rename or the delete to one handle noted by the
 // event's path, and reports whether that handle's file is the one it is about.
 func (wfs *WFS) followFromNote(fh *FileHandle, invalidation meta_cache.EntryInvalidation) bool {
+	later := wfs.holdsLaterFileAt(invalidation.RenamedTo, invalidation)
 	lock := wfs.fhLockTable.AcquireLock("followFromNote", fh.fh, util.ExclusiveLock)
 	defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
 	fh.entryLock.Lock()
@@ -2124,7 +2142,9 @@ func (wfs *WFS) followFromNote(fh *FileHandle, invalidation meta_cache.EntryInva
 		return true
 	}
 	wfs.followRename(fh, invalidation.RenamedTo, invalidation.TsNs)
-	if !wfs.noteRenamedTo(fh, invalidation.RenamedTo, invalidation.TsNs) {
+	// A file that came there since keeps the name. This one has left it again, as
+	// an event that is still to come tells of the one noted there.
+	if !wfs.noteRenamedTo(fh, invalidation.RenamedTo, invalidation.TsNs) || later {
 		return true
 	}
 	// The rename destroyed a file looked up at the new name, as MovePath has

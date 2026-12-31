@@ -424,8 +424,9 @@ func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, en
 		wfs.ReleaseHandle(openFh)
 		wfs.Forget(inode, 1)
 	}
+	opened, openedBefore := time.Now().UnixNano(), int64(0)
 	if in.Flags&fuse.O_ANYWRITE != 0 {
-		fileHandle.openedToWrite.Store(time.Now().UnixNano())
+		openedBefore = fileHandle.openedToWrite.Swap(opened)
 	}
 
 	if in.Flags&syscall.O_TRUNC != 0 && in.Flags&fuse.O_ANYWRITE != 0 {
@@ -436,7 +437,15 @@ func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, en
 			code = wfs.truncateEntry(ctx, entryFullPath, entry, fileHandle)
 		}
 		if code != fuse.OK {
+			fileHandle.openedToWrite.CompareAndSwap(opened, openedBefore) // not opened after all
 			wfs.ReleaseHandle(openFh)
+			if code == fuse.ENOENT || code == fuse.Status(syscall.ESTALE) {
+				// Another client has taken the file from the name. The kernel looks
+				// the name up again, on the filer now, and opens what is there or
+				// creates the file.
+				wfs.inodeToPath.NoteChanged(entryFullPath)
+				code = wfs.pathlessInodeStatus(inode, code)
+			}
 			return code
 		}
 		wfs.outputHandleEntry(&out.EntryOut, inode, fileHandle)
@@ -1194,8 +1203,10 @@ func (wfs *WFS) holdsFileAt(path util.FullPath, event meta_cache.EntryInvalidati
 	return open && fh.holdsFileOf(event)
 }
 
-// holdsLaterFileAt reports whether the inode at path has an open handle on a
-// file that took the name after the rename, or is a directory that did.
+// holdsLaterFileAt reports whether the inode at path is a file that took the
+// name after the rename, or a directory that did. The cache tells of a file that
+// is not open: a rename made here puts one there ahead of the events of what came
+// before.
 func (wfs *WFS) holdsLaterFileAt(path util.FullPath, rename meta_cache.EntryInvalidation) bool {
 	if wfs.holdsLaterDirectoryAt(path, rename) {
 		return true
@@ -1204,8 +1215,11 @@ func (wfs *WFS) holdsLaterFileAt(path util.FullPath, rename meta_cache.EntryInva
 	if !found {
 		return false
 	}
-	fh, open := wfs.fhMap.FindFileHandle(inode)
-	return open && fh.tookNameAfter(rename)
+	if fh, open := wfs.fhMap.FindFileHandle(inode); open {
+		return fh.tookNameAfter(rename)
+	}
+	cached, _, newer := wfs.cachedEntrySince(path, rename.TsNs)
+	return newer && cached.Inode == inode && rename.FileInode() != 0 && rename.FileInode() != inode
 }
 
 // holdsLaterDirectoryAt reports whether the filer stored another directory at path

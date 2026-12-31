@@ -117,7 +117,7 @@ func (wfs *WFS) awaitTakenName(fh *FileHandle, name util.FullPath) bool {
 	deadline := start.Add(lostNameWait)
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
-	if start.Sub(time.Unix(0, fh.openedToWrite.Load())) < lostNameWait || !wfs.lostNameOnFiler(ctx, fh, name, nil) {
+	if fh.openedLately() || !wfs.lostNameOnFiler(ctx, fh, name, nil) {
 		return false
 	}
 	// It ends as well when the event leaves the handle at a name which another
@@ -149,6 +149,50 @@ func (wfs *WFS) awaitTakenName(fh *FileHandle, name util.FullPath) bool {
 		time.Sleep(poll)
 	}
 	return false
+}
+
+// noteOpenToWrite notes an open for writing of the file that fh stands for, see
+// openedToWrite. After an open that is noted, a close does not wait for the event of
+// another client's change. So where one has changed the name lately, the filer is
+// asked whether it still has the file there: then the open is meant for that file,
+// and needs no note. If not, it is meant for what has the name now, and starts over.
+func (wfs *WFS) noteOpenToWrite(ctx context.Context, fh *FileHandle) (lost bool) {
+	opened, name := fh.openedToWrite.Load(), fh.FullPath()
+	if wfs.opensByPath() && wfs.inodeToPath.ChangedLately(name) && fh.takenName.Load() != name {
+		if inode, found := wfs.inodeToPath.GetInode(name); found && inode == fh.inode {
+			if left, known := wfs.leftName(ctx, fh, name); known {
+				if !left {
+					fh.openedToWrite.CompareAndSwap(opened, 0)
+				}
+				return left
+			}
+		}
+	}
+	fh.openedToWrite.Store(time.Now().UnixNano())
+	return false
+}
+
+// leftName asks the filer whether the handle's file, which it has had, is no longer
+// at name: another client has renamed, removed or replaced it. known is false if the
+// filer does not answer, or cannot tell the file from another, as with a hard link.
+func (wfs *WFS) leftName(ctx context.Context, fh *FileHandle, name util.FullPath) (left, known bool) {
+	base := fh.baseEntry.Load()
+	if !noteFindable(base) || len(base.HardLinkId) > 0 {
+		return false, false
+	}
+	ctx, cancel := context.WithTimeout(ctx, wfs.filerRPCWait())
+	defer cancel()
+	stored, _, _, err := filer_pb.GetEntry(ctx, wfs, name)
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return true, true
+	}
+	return replacedByAnotherFile(stored, base), err == nil && stored.GetAttributes().GetInode() != 0
+}
+
+// openedLately reports whether what is written to the handle may be meant for
+// another file, one that had taken the name when it was opened: see openedToWrite.
+func (fh *FileHandle) openedLately() bool {
+	return time.Since(time.Unix(0, fh.openedToWrite.Load())) < lostNameWait
 }
 
 // noteTakenName is for an open file that a change made here takes path from, but
@@ -213,18 +257,14 @@ func (wfs *WFS) leftBeforeRename(ctx context.Context, inode uint64, path util.Fu
 	}
 	lock := wfs.fhLockTable.AcquireLock("leftBeforeRename", fh.fh, util.ExclusiveLock)
 	defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
-	base := fh.baseEntry.Load()
-	if fh.isDeleted || !noteFindable(base) || len(base.HardLinkId) > 0 {
+	if fh.isDeleted {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(ctx, wfs.filerRPCWait())
-	defer cancel()
-	stored, _, _, err := filer_pb.GetEntry(ctx, wfs, path)
-	if err != nil && !errors.Is(err, filer_pb.ErrNotFound) || stored != nil && !replacedByAnotherFile(stored, base) {
-		return false
+	left, _ := wfs.leftName(ctx, fh, path)
+	if left {
+		wfs.noteTakenName(fh, path)
 	}
-	wfs.noteTakenName(fh, path)
-	return true
+	return left
 }
 
 type flushNameKey struct{}
