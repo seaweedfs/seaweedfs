@@ -58,6 +58,9 @@ func (r *Plugin) RequestObjectPreview(ctx context.Context, filerGroup string, ob
 	// cluster until a request tells it.
 	clusterContext, err := r.loadSchedulerClusterContext(ctx)
 	if err != nil {
+		if filerGroup != "" {
+			return nil, fmt.Errorf("no cluster context for filer group %q: %w", filerGroup, err)
+		}
 		glog.V(1).Infof("preview %s: no cluster context: %v", requestID, err)
 	} else if clusterContext, err = clusterContextOf(clusterContext, filerGroup); err != nil {
 		return nil, err
