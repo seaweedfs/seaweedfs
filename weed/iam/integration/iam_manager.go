@@ -590,7 +590,7 @@ func (m *IAMManager) roleOfPrincipal(ctx context.Context, principal string) (*Ro
 // carries none and is not bound. It returns the role of the session, whose
 // inline policies hold for an unbound one as well, and nil if it has none.
 func (m *IAMManager) checkSessionRoleBinding(ctx context.Context, sessionInfo *sts.SessionInfo) (*RoleDefinition, error) {
-	if sessionInfo == nil || sts.IsClaimBasedPolicyRoleArn(sessionInfo.RoleArn) {
+	if sessionInfo == nil || sessionInfo.IsClaimBased() {
 		return nil, nil
 	}
 	roleName := utils.ExtractRoleNameFromArn(sessionInfo.RoleArn)

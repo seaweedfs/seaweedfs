@@ -26,4 +26,6 @@ func TestSessionOwners(t *testing.T) {
 	}
 	require.Equal(t, append(app, "arn:aws:iam::111122223333:role/app"), service("111122223333").SessionOwners(&SessionInfo{RoleArn: "arn:aws:iam:::role/app"}))
 	require.Nil(t, service("").SessionOwners(nil))
+	ofRole := &SessionInfo{RoleArn: ClaimBasedPolicyRoleArn, RoleId: "AROA"}
+	require.Equal(t, service("").RoleARNs(ClaimBasedPolicyRoleArn), service("").SessionOwners(ofRole), "a real role of that name")
 }

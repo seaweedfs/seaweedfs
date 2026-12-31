@@ -334,6 +334,12 @@ type SessionInfo struct {
 	BoundAccessKeyFingerprint string `json:"boundAccessKeyFingerprint,omitempty"`
 }
 
+// IsClaimBased reports whether the session comes from claim-based policy mode. A session
+// of a real role that has the name in the ARN of that mode carries the ID of the role.
+func (s *SessionInfo) IsClaimBased() bool {
+	return IsClaimBasedPolicyRoleArn(s.RoleArn) && s.RoleId == ""
+}
+
 // NewSTSService creates a new STS service
 func NewSTSService() *STSService {
 	return &STSService{
@@ -1022,7 +1028,7 @@ func (s *STSService) ValidateSessionToken(ctx context.Context, sessionToken stri
 // assumes for itself is like that of a role with the name of the user. A claim-based
 // session has no owner: nobody assumed the role that its ARN looks like.
 func (s *STSService) SessionOwners(session *SessionInfo) []string {
-	if session == nil || IsClaimBasedPolicyRoleArn(session.RoleArn) {
+	if session == nil || session.IsClaimBased() {
 		return nil
 	}
 	if utils.ExtractUserNameFromPrincipal(session.RoleArn) != "" {

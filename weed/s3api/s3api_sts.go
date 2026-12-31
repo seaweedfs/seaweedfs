@@ -492,7 +492,7 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 			callerIsSession, callerSessionPolicy = true, callerSession.SessionPolicy
 			// The next session is one of the same role: it is bound to the role, and
 			// policies that name the role are for it.
-			if !sts.IsClaimBasedPolicyRoleArn(callerSession.RoleArn) && utils.ExtractRoleNameFromArn(callerSession.RoleArn) != "" {
+			if !callerSession.IsClaimBased() && utils.ExtractRoleNameFromArn(callerSession.RoleArn) != "" {
 				roleArn = callerSession.RoleArn
 			}
 		}

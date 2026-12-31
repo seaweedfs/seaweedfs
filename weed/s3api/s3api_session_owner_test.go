@@ -24,15 +24,23 @@ import (
 
 // A policy that names a role is for the sessions of the role, and one that names a user
 // for the session that the user assumes for itself. There are a role and a user "app"
-// here, whose sessions have the same principal.
+// here, whose sessions have the same principal, and a role with the name that claim-based
+// sessions have in their ARN.
 func TestPoliciesAreForTheSessionsOfWhomTheyName(t *testing.T) {
+	for _, role := range []string{"app", "sts-claim-based"} {
+		t.Run(role, func(t *testing.T) { testPoliciesAreForTheSessionsOfWhomTheyName(t, role) })
+	}
+}
+
+func testPoliciesAreForTheSessionsOfWhomTheyName(t *testing.T, roleName string) {
 	ctx := context.Background()
 	manager := newTestSTSIntegrationManager(t)
 	require.NoError(t, manager.CreatePolicy(ctx, "", "all", &policy.PolicyDocument{Version: "2012-10-17", Statement: []policy.Statement{{
 		Effect: "Allow", Action: []string{"s3:*", "sts:AssumeRole"}, Resource: []string{"*"},
 	}}}))
-	const appRole, appUser, devUser = "arn:aws:iam:::role/app", "arn:aws:iam::" + defaultAccountID + ":user/app", "arn:aws:iam::" + defaultAccountID + ":user/dev"
-	for name, trusted := range map[string]string{"app": devUser, "trusts-role": appRole, "trusts-user": appUser} {
+	appRole := "arn:aws:iam:::role/" + roleName
+	const appUser, devUser = "arn:aws:iam::" + defaultAccountID + ":user/app", "arn:aws:iam::" + defaultAccountID + ":user/dev"
+	for name, trusted := range map[string]string{roleName: devUser, "trusts-role": appRole, "trusts-user": appUser} {
 		require.NoError(t, manager.CreateRole(ctx, "", name, &integration.RoleDefinition{
 			AttachedPolicies: []string{"all"},
 			TrustPolicy: &policy.PolicyDocument{Version: "2012-10-17", Statement: []policy.Statement{{
@@ -94,7 +102,7 @@ func TestPoliciesAreForTheSessionsOfWhomTheyName(t *testing.T) {
 	isUser := map[string]bool{"user app": true, "session of user app": true}
 	for denied, owns := range map[string]map[string]bool{
 		appRole: isRole,
-		"arn:aws:iam::" + defaultAccountID + ":role/app": isRole,
+		"arn:aws:iam::" + defaultAccountID + ":role/" + roleName: isRole,
 		appUser:                    isUser,
 		"arn:aws:iam:::role/other": nil,
 	} {
@@ -118,7 +126,7 @@ func TestPoliciesAreForTheSessionsOfWhomTheyName(t *testing.T) {
 	}
 
 	// The session that a role's session assumes for itself ends with the role, too.
-	require.NoError(t, manager.DeleteRole(ctx, "app"))
+	require.NoError(t, manager.DeleteRole(ctx, roleName))
 	for name, caller := range callers {
 		assert.Equal(t, isRole[name], get(caller) != s3err.ErrNone, "%s after the role is deleted", name)
 	}
