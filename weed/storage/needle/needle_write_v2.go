@@ -71,8 +71,13 @@ func writeNeedleCommon(n *Needle, offset uint64, bytesBuffer *bytes.Buffer, vers
 			util.Uint64toBytes(header[0:8], n.LastModified)
 			bytesBuffer.Write(header[8-LastModifiedBytesLength : 8])
 		}
-		if n.HasTtl() && n.Ttl != nil {
-			n.Ttl.ToBytes(header[0:TtlBytesLength])
+		if n.HasTtl() {
+			// n.Size counts these bytes also if a damaged flag is all there is of a TTL.
+			ttl := n.Ttl
+			if ttl == nil {
+				ttl = EMPTY_TTL
+			}
+			ttl.ToBytes(header[0:TtlBytesLength])
 			bytesBuffer.Write(header[0:TtlBytesLength])
 		}
 		if n.HasPairs() {

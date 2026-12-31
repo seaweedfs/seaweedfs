@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -598,4 +599,48 @@ func BenchmarkResolveChunkManifestSerialVsParallel(b *testing.B) {
 			}
 		}
 	})
+}
+
+// Without a manifest among the chunks no resolver is set up. What comes back is the same.
+func TestResolveChunkManifestOfPlainChunks(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var chunks []*filer_pb.FileChunk
+	for i := range int64(20) {
+		chunks = append(chunks, &filer_pb.FileChunk{FileId: fmt.Sprintf("3,%02x00000000", i+1), Offset: i * 7 % 20 * 10, Size: uint64(5 + i%4*5)})
+	}
+	for start := int64(-5); start < 220; start += 5 {
+		for _, stop := range []int64{start, start + 1, start + 25, math.MaxInt64} {
+			resolver := newChunkManifestResolver(ctx, nil, nil, nil)
+			want, _, err := resolver.resolve(chunks, start, stop)
+			resolver.close()
+			require.NoError(t, err)
+			got, manifests, err := ResolveChunkManifest(ctx, nil, chunks, start, stop, nil, true)
+			require.NoError(t, err)
+			require.Empty(t, manifests)
+			require.Equal(t, want, got, "%d to %d", start, stop)
+		}
+	}
+
+	last := chunks[1]
+	got, _, err := ResolveChunkManifest(ctx, nil, chunks[:1], 0, math.MaxInt64, nil, false)
+	require.NoError(t, err)
+	_ = append(got, &filer_pb.FileChunk{FileId: "another"})
+	require.Same(t, last, chunks[1], "the slice of the caller is written to")
+
+	require.LessOrEqual(t, testing.AllocsPerRun(100, func() {
+		ResolveChunkManifest(ctx, nil, chunks[:1], 0, math.MaxInt64, nil, true)
+	}), 1.0, "allocations for a file with one chunk")
+
+	cancel()
+	_, _, err = ResolveChunkManifest(ctx, nil, chunks, 0, math.MaxInt64, nil, true)
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func BenchmarkResolveChunkManifestOfOnePlainChunk(b *testing.B) {
+	chunks := []*filer_pb.FileChunk{{FileId: "3,0100000000", Size: 4096}}
+	b.ReportAllocs()
+	for b.Loop() {
+		ResolveChunkManifest(b.Context(), nil, chunks, 0, math.MaxInt64, nil, true)
+	}
 }

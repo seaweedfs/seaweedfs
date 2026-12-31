@@ -13,7 +13,12 @@ on:
       - 'weed/shell/command_s3_bucket_filer.go'
       - 'test/filer_leveldb3/**'
       - '.github/workflows/filer-leveldb3-tests.yml'
+  # Full set only: on a pull request this runs when it has the label full-ci,
+  # and every night on master. See .github/PR_CHECKS.md.
+  schedule:
+    - cron: '13 10 * * *'
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
     branches: [ master ]
     paths:
       - 'weed/filer/**'
@@ -54,6 +59,7 @@ jobs:
           - name: volumes move
             tests: -test.run '^TestVolumes'
             rust: true
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     steps:
     - name: Checkout code
       uses: actions/checkout@v7

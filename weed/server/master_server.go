@@ -590,10 +590,8 @@ func (ms *MasterServer) startAdminScripts() {
 					glog.V(1).Infof("Skipping master maintenance scripts because admin server is connected")
 					continue
 				}
+				// Without a filer the commands on volumes still run.
 				shellOptions.FilerAddress = ms.GetOneFiler(cluster.FilerGroupName(*shellOptions.FilerGroup))
-				if shellOptions.FilerAddress == "" {
-					continue
-				}
 				for _, line := range scriptLines {
 					for _, c := range shell.SplitCommands(line) {
 						processEachCmd(c, commandEnv)

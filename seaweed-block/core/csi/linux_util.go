@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"os"
 	"os/exec"
@@ -829,6 +831,16 @@ func (r *realMountUtil) FormatAndMount(ctx context.Context, device, target, fsTy
 	if err != nil {
 		return err
 	}
+	if formatted && fsType == "xfs" {
+		cutOff, err := xfsCutOff(device)
+		if err != nil {
+			return fmt.Errorf("read the XFS superblock of %s: %w", device, err)
+		}
+		if cutOff {
+			// Without -f, mkfs.xfs refuses a device that has an XFS superblock.
+			formatted, mkfsOptions = false, append(slices.Clone(mkfsOptions), "-f")
+		}
+	}
 	if !formatted {
 		cmd := exec.CommandContext(ctx, "mkfs."+fsType, append(slices.Clone(mkfsOptions), device)...)
 		out, err := cmd.CombinedOutput()
@@ -901,14 +913,9 @@ func (r *realMountUtil) isFormatted(ctx context.Context, device string) (bool, e
 // an error when they cannot be read or are not all zeros. An mkfs.ext4 that
 // was interrupted leaves them zero: it writes its superblock last.
 func readsEmpty(device string) error {
-	f, err := os.Open(device)
+	head, err := readHead(device, 2048)
 	if err != nil {
 		return err
-	}
-	defer f.Close()
-	head := make([]byte, 2048)
-	if _, err := io.ReadFull(f, head); err != nil {
-		return fmt.Errorf("read its first 2 KiB: %w", err)
 	}
 	if !bytes.Equal(head, make([]byte, len(head))) {
 		return errors.New("its first 2 KiB hold data")
@@ -916,17 +923,60 @@ func readsEmpty(device string) error {
 	return nil
 }
 
+// xfsCutOff reports whether device holds what an mkfs.xfs leaves that did not
+// get to its end: a superblock marked "in progress". mkfs.xfs writes it so
+// before the rest of the filesystem, and takes the mark away with its last
+// write. No kernel mounts a filesystem that has the mark, so nothing was ever
+// stored in this one. The checksum tells the mark from a damaged byte.
+func xfsCutOff(device string) (bool, error) {
+	const sectorSize, inProgress, checksum = 102, 126, 224 // their offsets in the superblock
+	sb, err := readHead(device, 512)
+	if err != nil || !bytes.HasPrefix(sb, []byte("XFSB")) || sb[inProgress] != 1 {
+		return false, err
+	}
+	// The checksum is that of the whole sector, with zeros in its own place.
+	sb, err = readHead(device, int(binary.BigEndian.Uint16(sb[sectorSize:])))
+	if err != nil || len(sb) < checksum+4 {
+		return false, err
+	}
+	want := binary.LittleEndian.Uint32(sb[checksum:])
+	clear(sb[checksum : checksum+4])
+	return crc32.Checksum(sb, crc32.MakeTable(crc32.Castagnoli)) == want, nil
+}
+
+// readHead reads the first size bytes of device.
+func readHead(device string, size int) ([]byte, error) {
+	f, err := os.Open(device)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	head := make([]byte, size)
+	if _, err := io.ReadFull(f, head); err != nil {
+		return nil, fmt.Errorf("read its first %d bytes: %w", size, err)
+	}
+	return head, nil
+}
+
 // mountedAt reports whether target is a mount point per the mountinfo file:
 // a target that does not exist is not mounted; a mountinfo that cannot be
 // read, or a target whose path cannot be resolved, is an error, never "not
-// mounted".
+// mounted". The root of an XFS that has shut down (its disk failed) answers no
+// lstat. Its mount point is looked for under the name it has in its directory,
+// and is reported as mounted, with the error.
 func mountedAt(mountinfoPath, target string) (bool, error) {
-	resolved, err := filepath.EvalSymlinks(target)
-	if errors.Is(err, os.ErrNotExist) {
+	resolved, resolveErr := filepath.EvalSymlinks(target)
+	if errors.Is(resolveErr, os.ErrNotExist) {
 		return false, nil
 	}
-	if err != nil {
-		return false, fmt.Errorf("resolve %s: %w", target, err)
+	if resolveErr != nil {
+		resolveErr = fmt.Errorf("resolve %s: %w", target, resolveErr)
+		clean := filepath.Clean(target) // Dir of "x/" is "x"
+		dir, err := filepath.EvalSymlinks(filepath.Dir(clean))
+		if err != nil {
+			return false, resolveErr
+		}
+		resolved = filepath.Join(dir, filepath.Base(clean))
 	}
 	mountinfo, err := os.ReadFile(mountinfoPath)
 	if err != nil {
@@ -935,10 +985,10 @@ func mountedAt(mountinfoPath, target string) (bool, error) {
 	resolved = filepath.Clean(resolved)
 	for _, line := range strings.Split(string(mountinfo), "\n") {
 		if f := strings.Fields(line); len(f) > 4 && unescapeMountinfo(f[4]) == resolved {
-			return true, nil
+			return true, resolveErr
 		}
 	}
-	return false, nil
+	return false, resolveErr
 }
 
 // unescapeMountinfo decodes the octal escapes (\040 space, \011 tab, \012

@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -134,6 +135,52 @@ func (r *readCloserAdapter) Close() error {
 		return nil
 	}
 	return r.closer.Close()
+}
+
+// errCopySourceNotCached marks a remote source whose cached data is gone, as
+// after an eviction. The retry of the client caches it again.
+var errCopySourceNotCached = errors.New("copy source is not cached")
+
+// readCopySource writes the plaintext of a copy source to w.
+func (s3a *S3ApiServer) readCopySource(r *http.Request, source *filer_pb.Entry, w io.Writer) error {
+	size := int64(filer.FileSize(source))
+	if len(source.GetChunks()) == 0 {
+		if source.IsInRemoteOnly() && len(source.Content) == 0 {
+			return errCopySourceNotCached
+		}
+		var data []byte
+		if len(source.Content) > 0 {
+			var err error
+			data, err = s3a.decryptInlineContent(source, IsSSECEncrypted(source.Extended), IsSSEKMSEncrypted(source.Extended), IsSSES3EncryptedInternal(source.Extended), r)
+			if err != nil {
+				return err
+			}
+		}
+		if _, err := w.Write(data); err != nil {
+			return err
+		}
+		// A file that was grown reads as zeros past its data.
+		return writeZeroBytes(w, size-int64(len(data)))
+	}
+	// The SSE readers need the data chunks. An update in place keeps the
+	// manifests of its source, so only a copy of the entry is flattened.
+	flat := &filer_pb.Entry{Attributes: source.Attributes, Chunks: source.Chunks, Extended: source.Extended, RemoteEntry: source.RemoteEntry}
+	if _, err := s3a.flattenManifestChunks(r.Context(), flat); err != nil {
+		return cmp.Or(copyAbandoned(r.Context()), fmt.Errorf("resolve source manifest chunks: %w", err))
+	}
+	reader, err := s3a.openSourcePlaintextReader(r.Context(), flat, r.Header, 0, size-1)
+	var written int64
+	if err == nil {
+		written, err = io.Copy(w, reader)
+		reader.Close()
+	}
+	if err != nil {
+		return cmp.Or(copyAbandoned(r.Context()), err)
+	}
+	if written != size {
+		return fmt.Errorf("read %d of %d bytes of the copy source", written, size)
+	}
+	return nil
 }
 
 // openSourcePlaintextReader returns a reader yielding the source object's

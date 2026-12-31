@@ -592,7 +592,8 @@ func TestUploadEncryptionIsReadFromTheCommittedObject(t *testing.T) {
 		{"plain.bin", "u2", ""},
 		{"missing.bin", "u1", ""},
 	} {
-		if got := s3a.getMultipartSSEAlgorithm("b", c.key, c.uploadID); got != c.want {
+		got := s3a.uploadConditions("b", c.key, c.uploadID)["s3:x-amz-server-side-encryption"]
+		if (c.want == "" && got != nil) || (c.want != "" && !slices.Equal(got, []string{c.want})) {
 			t.Errorf("upload %s of %s: %q, want %q", c.uploadID, c.key, got, c.want)
 		}
 	}

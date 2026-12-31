@@ -69,11 +69,12 @@ func damageDat(at int64, b []byte) func(t *testing.T, base string, offsets []int
 	}
 }
 
-// Damage to the middle record of five: both methods drop it and keep the
-// others. -method data trusts an intact record over a wrong index size.
+// Damage to the middle record of five: both methods keep the others, and drop it
+// unless only its data is damaged. -method data trusts an intact record over a
+// wrong index size.
 func TestCompactDataMethodSkipsUnreadableRecord(t *testing.T) {
 	sizeAt := int64(types.NeedleIdSize + types.CookieSize)
-	others := []uint64{1, 2, 4, 5}
+	all, others := []uint64{1, 2, 3, 4, 5}, []uint64{1, 2, 4, 5}
 	for _, tc := range []struct {
 		name      string
 		corrupt   func(t *testing.T, base string, offsets []int64)
@@ -93,11 +94,11 @@ func TestCompactDataMethodSkipsUnreadableRecord(t *testing.T) {
 			types.SizeToBytes(b, size)
 			overwriteAt(t, base+".dat", offsets[2]+sizeAt, b)
 		}, others, others},
-		{"data", damageDat(types.NeedleHeaderSize+10, []byte{0xee}), others, others},
+		{"data", damageDat(types.NeedleHeaderSize+10, []byte{0xee}), all, all},
 		{"index size", func(t *testing.T, base string, _ []int64) {
 			row := int64(slices.Index(indexedKeys(t, base+".idx"), 3))
 			overwriteAt(t, base+".idx", row*types.NeedleMapEntrySize+types.NeedleIdSize+types.OffsetSize, []byte{0x00, 0x00, 0x00, 0x01})
-		}, []uint64{1, 2, 3, 4, 5}, others},
+		}, all, others},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for method, want := range map[string][]uint64{"data": tc.wantData, "index": tc.wantIndex} {
@@ -112,8 +113,12 @@ func TestCompactDataMethodSkipsUnreadableRecord(t *testing.T) {
 					t.Fatalf("-method %s: exit status %d", method, CommandExitStatus())
 				}
 				indexed, intact := compactedKeys(t, base)
-				if !slices.Equal(indexed, want) || !slices.Equal(intact, want) {
-					t.Errorf("-method %s: indexed keys %v, intact keys %v, want %v", method, indexed, intact, want)
+				wantIntact := want
+				if tc.name == "data" {
+					wantIntact = others
+				}
+				if !slices.Equal(indexed, want) || !slices.Equal(intact, wantIntact) {
+					t.Errorf("-method %s: indexed keys %v, intact keys %v, want %v and %v", method, indexed, intact, want, wantIntact)
 				}
 			}
 		})

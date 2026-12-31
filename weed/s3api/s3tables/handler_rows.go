@@ -78,7 +78,7 @@ func (h *S3TablesHandler) AuthorizeTableActions(r *http.Request, filerClient Fil
 	ctx := &PolicyContext{
 		TrustedIssuers:   h.trustedIssuers(r),
 		Subject:          callerSubject(r),
-		PrincipalArn:     callerPrincipalArn(r),
+		CallerArns:       callerArns(r),
 		IsLocalAccountID: h.localAccountIDs,
 		TableBucketName:  bucketName,
 		Namespace:        namespace,

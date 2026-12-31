@@ -165,7 +165,7 @@ func TestFsDistributeChunksKeepsVolumePlacement(t *testing.T) {
 			moved, err := executeChunkMoves(commandEnv, io.Discard, []chunkMove{{chunk: chunk, fromNode: "a", toNode: "b"}}, volumes)
 			require.NoError(t, err)
 			require.Equal(t, 1, moved)
-			_, err = newShellSaveAsChunk(commandEnv, manifestRequest)(strings.NewReader("manifest"), "", 0, 0, 0)
+			_, err = newShellSaveAsChunk(commandEnv, manifestRequest, false)(strings.NewReader("manifest"), "", 0, 0, 0)
 			require.NoError(t, err)
 
 			require.Len(t, master.assigns, 2)

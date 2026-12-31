@@ -174,14 +174,10 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 	if err != nil {
 		if errors.Is(err, filer.ErrZipTooLarge) {
 			s3err.WriteErrorResponse(w, r, s3err.ErrEntityTooLarge)
-		} else if strings.Contains(err.Error(), s3err.ErrMsgContentSha256Mismatch) {
-			s3err.WriteErrorResponse(w, r, s3err.ErrContentSHA256Mismatch)
-		} else if errors.Is(err, errDecodedLengthExceeded) {
-			s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
-		} else if errors.Is(err, errDecodedLengthShort) {
+		} else if errors.Is(err, io.ErrUnexpectedEOF) && r.Context().Err() == nil {
 			s3err.WriteErrorResponse(w, r, s3err.ErrIncompleteBody)
 		} else {
-			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+			s3err.WriteErrorResponse(w, r, mapChunkedUploadErrorToS3Error(r.Context(), err))
 		}
 		return
 	}

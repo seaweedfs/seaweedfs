@@ -765,6 +765,7 @@ func TestRecomputeLatestPassesOverObjectsOfOtherKeys(t *testing.T) {
 				entry.Extended = map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null")}
 				store.entries[dir+"/"+name] = entry
 			}
+			store.entries[dir+"/v_bar"] = newFileEntry(dir+"/v_bar", 31)
 			for i, version := range []string{older, latest} {
 				if name := "v_" + version; version == latest || name == tc.kept {
 					entry := newFileEntry(dir+"/"+name, uint64(i+21))

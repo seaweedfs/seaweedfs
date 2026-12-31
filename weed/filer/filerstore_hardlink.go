@@ -91,6 +91,9 @@ func (fsw *FilerStoreWrapper) handleUpdateToHardLinks(ctx, findCtx context.Conte
 // stored and not counted. A caller that has read the path itself hands the
 // entry it found down, and the write keeps to that one read.
 func (fsw *FilerStoreWrapper) writeWithHardLink(ctx context.Context, entry *Entry, existing *Entry, existingKnown bool, write func(context.Context, *Entry) error) error {
+	if err := CheckFirstLinksHeld(ctx); err != nil {
+		return err
+	}
 	var old *Entry
 	var replaced HardLinkId
 	// A name in a path-specific store is outside the record's transaction: a
@@ -101,7 +104,12 @@ func (fsw *FilerStoreWrapper) writeWithHardLink(ctx context.Context, entry *Entr
 	// and the file's record and chunks outlive its last name.
 	together := fsw.getActualStore(entry.FullPath) == fsw.defaultStore
 	var names *linkNames
-	storeName := func(ctx context.Context) error { return write(ctx, entry) }
+	storeName := func(ctx context.Context) error {
+		if err := CheckFirstLinksHeld(ctx); err != nil {
+			return err
+		}
+		return write(ctx, entry)
+	}
 	var store func(context.Context) error
 	if !together {
 		store = func(ctx context.Context) error {
@@ -143,6 +151,11 @@ func (fsw *FilerStoreWrapper) writeWithHardLink(ctx context.Context, entry *Entr
 // it gets back before it stores the name.
 func (fsw *FilerStoreWrapper) saveHardLink(ctx context.Context, entry *Entry, joins bool) (names *linkNames, err error) {
 	if fsw.countsLinks {
+		// Before the names: a store may refuse a commit only over a key that was
+		// read and written, and a write that adds no name does not write the names.
+		if _, err = fsw.KvGet(ctx, entry.HardLinkId); err != nil && !errors.Is(err, ErrKvNotFound) {
+			return nil, err
+		}
 		if names, err = fsw.countLink(ctx, entry, joins); err != nil {
 			return nil, err
 		}
@@ -169,7 +182,7 @@ func WithMovedLink(ctx context.Context, oldPath util.FullPath) context.Context {
 type linkCountReadKey struct{}
 
 // WithLinkCountRead marks the context of a write of a hard-linked file with the
-// count that this filer, not a client or a peer, read before the write.
+// count that a filer on this store, not a client, read before the write.
 func WithLinkCountRead(ctx context.Context, count int32) context.Context {
 	return context.WithValue(ctx, linkCountReadKey{}, count)
 }

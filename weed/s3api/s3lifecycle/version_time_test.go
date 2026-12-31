@@ -3,6 +3,7 @@ package s3lifecycle
 import (
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -22,6 +23,29 @@ const (
 	oldFormatPrefix1 = "0123456789abcdef"
 	oldFormatPrefix2 = "0223456789abcdef" // strictly larger than prefix1
 )
+
+func TestVersionIDOfFile(t *testing.T) {
+	stamp := func(id string) map[string][]byte { return map[string][]byte{s3_constants.ExtVersionIdKey: []byte(id)} }
+	marker := map[string][]byte{s3_constants.ExtDeleteMarkerKey: []byte("true")}
+	for _, tc := range []struct {
+		name     string
+		extended map[string][]byte
+		want     string
+	}{
+		{"v_" + newFormatPrefix1, nil, newFormatPrefix1},
+		{"v_" + oldFormatPrefix1, nil, oldFormatPrefix1},
+		{"v_" + newFormatPrefix1, stamp(newFormatPrefix1), newFormatPrefix1},
+		{"v_" + newFormatPrefix1, stamp("null"), ""},
+		{"v_foo", stamp("foo"), "foo"},
+		{"v_foo", nil, ""},
+		{"v_a-name-with-16-letters", nil, ""},
+		{"v_null", marker, "null"},
+		{"v_null", nil, ""},
+		{newFormatPrefix1, nil, ""},
+	} {
+		assert.Equal(t, tc.want, VersionIDOfFile(tc.name, tc.extended), "%s %v", tc.name, tc.extended)
+	}
+}
 
 func TestCompareVersionIds_EqualReturnsZero(t *testing.T) {
 	assert.Equal(t, 0, CompareVersionIds("abc", "abc"))

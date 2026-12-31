@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -33,6 +34,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
+	"github.com/seaweedfs/seaweedfs/weed/util/mem"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"google.golang.org/grpc/codes"
@@ -344,7 +346,10 @@ func mimeDetect(r *http.Request, dataReader io.Reader) io.ReadCloser {
 	mimeBuffer := make([]byte, 512)
 	size, _ := dataReader.Read(mimeBuffer)
 	if size > 0 {
-		r.Header.Set("Content-Type", http.DetectContentType(mimeBuffer[:size]))
+		// What is not detected has no type, not one that the client asked for.
+		if detected := http.DetectContentType(mimeBuffer[:size]); detected != octetStream {
+			r.Header.Set("Content-Type", detected)
+		}
 		return io.NopCloser(io.MultiReader(bytes.NewReader(mimeBuffer[:size]), dataReader))
 	}
 	return io.NopCloser(dataReader)
@@ -819,12 +824,12 @@ func newListEntry(s3a *S3ApiServer, entry *filer_pb.Entry, key string, dir strin
 	if v, ok := entry.Extended[s3_constants.AmzStorageClass]; ok {
 		storageClass = string(v)
 	}
-	keyFormat := "%s/%s"
-	if isDirectory {
-		keyFormat += "/"
-	}
 	if key == "" {
-		key = fmt.Sprintf(keyFormat, dir, name)[len(bucketPrefix):]
+		key = dir + "/" + name
+		if isDirectory {
+			key += "/"
+		}
+		key = key[len(bucketPrefix):]
 	}
 	if encodingTypeUrl {
 		key = urlPathEscape(key)
@@ -1654,14 +1659,16 @@ func (s3a *S3ApiServer) serveObjectFromRemoteMount(w http.ResponseWriter, r *htt
 // that was cached -- instead of truncating it under the Content-Length already
 // sent.
 func (s3a *S3ApiServer) streamRangeToClient(w io.Writer, r *http.Request, reader io.ReaderAt, entry *filer_pb.Entry, bucket, object string, offset, size, totalSize int64, versionId string) (int64, error) {
-	// small-object GETs shouldn't allocate a 256 KiB scratch buffer per request
+	// small-object GETs shouldn't take a 256 KiB scratch buffer
 	const maxCopyBuf = 256 * 1024
 	copyBufSize := int64(maxCopyBuf)
 	if size > 0 && size < copyBufSize {
 		copyBufSize = size
 	}
+	copyBuf := mem.Allocate(int(copyBufSize))
+	defer mem.Free(copyBuf)
 	cw := &countingWriter{w: w}
-	_, err := io.CopyBuffer(cw, io.NewSectionReader(reader, offset, size), make([]byte, copyBufSize))
+	_, err := io.CopyBuffer(cw, io.NewSectionReader(reader, offset, size), copyBuf)
 	if err == nil && cw.written < size {
 		// a short local read surfaces as a clean EOF
 		err = io.ErrUnexpectedEOF
@@ -2542,22 +2549,57 @@ func (s3a *S3ApiServer) addSSEResponseHeadersFromEntry(w http.ResponseWriter, r 
 	}
 }
 
+const octetStream = "application/octet-stream"
+
+// setContentType gives the entry of key the type that a client asked for. The
+// filer stores none for application/octet-stream, which it also has for a file
+// that it knows nothing about, and objectContentType takes one from the name
+// then. If the name says something else, the type is stored with the other
+// headers: a page that was uploaded as octets must not be served as HTML. So is
+// that of a symlink, which has a type of its own.
+func setContentType(entry *filer_pb.Entry, key, contentType string) {
+	entry.Attributes.Mime = contentType
+	if contentType == octetStream && (isSymlinkEntry(entry) || cmp.Or(contentTypeOfName(key), octetStream) != octetStream) {
+		if entry.Extended == nil {
+			entry.Extended = make(map[string][]byte)
+		}
+		entry.Extended["Content-Type"] = []byte(contentType)
+	} else {
+		delete(entry.Extended, "Content-Type")
+	}
+}
+
+func isSymlinkEntry(entry *filer_pb.Entry) bool {
+	return os.FileMode(entry.GetAttributes().GetFileMode())&os.ModeSymlink != 0
+}
+
+func contentTypeOfName(name string) string {
+	if ext := filepath.Ext(name); ext != "" {
+		return mime.TypeByExtension(ext)
+	}
+	return ""
+}
+
+// storedContentType is the type that a client asked for, else the one of the filer. A mount
+// keeps the first, but sets the second to what it detects.
+func storedContentType(entry *filer_pb.Entry) string {
+	return cmp.Or(string(entry.GetExtended()["Content-Type"]), entry.GetAttributes().GetMime())
+}
+
 // objectContentType is the Content-Type GET and HEAD send for entry, and a
 // metadata=true listing shows: the stored type, else inode/symlink for a
 // symlink, else one guessed from the name.
 func objectContentType(entry *filer_pb.Entry) string {
-	mimeType := entry.GetAttributes().GetMime()
-	if mimeType == "" && os.FileMode(entry.GetAttributes().GetFileMode())&os.ModeSymlink != 0 {
+	mimeType := storedContentType(entry)
+	if mimeType == "" && isSymlinkEntry(entry) {
 		// The name says nothing about an empty body; call it what file(1) does.
 		mimeType = s3_constants.SymlinkContentType
 	}
-	if mimeType == "" && entry.GetName() != "" {
-		if ext := filepath.Ext(entry.GetName()); ext != "" {
-			mimeType = mime.TypeByExtension(ext)
-		}
+	if mimeType == "" {
+		mimeType = contentTypeOfName(entry.GetName())
 	}
 	if mimeType == "" {
-		mimeType = "application/octet-stream"
+		mimeType = octetStream
 	}
 	return mimeType
 }

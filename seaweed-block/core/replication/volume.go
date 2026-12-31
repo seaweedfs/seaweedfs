@@ -1329,6 +1329,22 @@ func (v *ReplicationVolume) enqueueLocalWrite(w LocalWrite) (*orderedLocalWrite,
 	return req, nil
 }
 
+// FenceLocalWrites is storage.LocalWriteFencer's, on the volume's store: this
+// host does not number the volume's entries, another replica does.
+// AdmitLocalWrites ends it. A store without the fence is left alone.
+func (v *ReplicationVolume) FenceLocalWrites() {
+	if f, ok := v.store.(storage.LocalWriteFencer); ok {
+		f.FenceLocalWrites()
+	}
+}
+
+// AdmitLocalWrites: see FenceLocalWrites.
+func (v *ReplicationVolume) AdmitLocalWrites() {
+	if f, ok := v.store.(storage.LocalWriteFencer); ok {
+		f.AdmitLocalWrites()
+	}
+}
+
 // RebaseShipToStore moves the ship order to the store's next LSN, for a
 // node taking the primary role after applying entries as a replica.
 func (v *ReplicationVolume) RebaseShipToStore() error {

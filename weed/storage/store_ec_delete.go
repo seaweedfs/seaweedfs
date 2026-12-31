@@ -40,7 +40,10 @@ func (s *Store) DeleteEcShardNeedle(ecVolume *erasure_coding.EcVolume, n *needle
 		}
 		return 0, err
 	}
-	if err != nil {
+	if damaged := errors.Is(err, needle.ErrorCorrupted) || errors.Is(err, needle.ErrorSizeMismatch); damaged && check == nil {
+		// Nothing of the record is needed, so it can go, as in a normal volume.
+		glog.Warningf("delete damaged ec needle %d.%s: %v", ecVolume.VolumeId, needleId, err)
+	} else if err != nil {
 		return 0, err
 	}
 

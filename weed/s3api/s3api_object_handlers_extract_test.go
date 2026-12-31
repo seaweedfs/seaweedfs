@@ -16,6 +16,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -284,6 +285,38 @@ func TestExtractZipPutObjectNotAZip(t *testing.T) {
 	}
 	if len(filerImpl.entries) != 0 {
 		t.Fatalf("entries created for invalid zip: %v", filerImpl.entries)
+	}
+}
+
+func TestExtractZipPutObjectDamagedBody(t *testing.T) {
+	s3a, filerImpl := newExtractTestServer(t)
+	archive := string(makeZipArchive(t, map[string]string{"a.txt": "hello"}))
+	chunk := fmt.Sprintf("%x\r\n%s\r\n", len(archive), archive)
+	for _, tc := range []struct{ name, body, trailer, want string }{
+		{"no last chunk", chunk, "", "<Code>IncompleteBody</Code>"},
+		{"a size that is no number", "zip\r\n" + chunk, "", "<Code>IncompleteBody</Code>"},
+		{"wrong checksum", chunk + "0\r\nx-amz-checksum-crc32:AAAAAA==\r\n\r\n", "x-amz-checksum-crc32", "<Code>BadDigest</Code>"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodPut, "/b/dir/archive.zip", strings.NewReader(tc.body))
+			r.Header.Set(s3_constants.SeaweedFSExtract, "zip")
+			r.Header.Set("X-Amz-Content-Sha256", streamingUnsignedPayload)
+			if tc.trailer != "" {
+				r.Header.Set("X-Amz-Trailer", tc.trailer)
+			}
+			dataReader, errCode := getRequestDataReader(s3a, r)
+			if errCode != s3err.ErrNone {
+				t.Fatalf("getRequestDataReader: %v", errCode)
+			}
+			rec := httptest.NewRecorder()
+			s3a.extractZipObject(rec, r, "b", "dir/archive.zip", dataReader)
+			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), tc.want) {
+				t.Fatalf("answer = %d %s, want 400 with %s", rec.Code, rec.Body.String(), tc.want)
+			}
+			if len(filerImpl.entries) != 0 {
+				t.Fatalf("entries created from a damaged body: %v", filerImpl.entries)
+			}
+		})
 	}
 }
 

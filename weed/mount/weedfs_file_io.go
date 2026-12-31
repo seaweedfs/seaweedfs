@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"hash/maphash"
+	"math"
 	"runtime"
 	"syscall"
 	"time"
@@ -78,6 +79,7 @@ func (wfs *WFS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut)
 	var openFh FileHandleId
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
+	since := time.Now()
 	writes := in.Flags&fuse.O_ANYWRITE != 0
 	if writes {
 		wfs.awaitMove(cancel, in.NodeId)
@@ -96,8 +98,9 @@ func (wfs *WFS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut)
 		return fuse.Status(syscall.ESTALE)
 	}
 	if status == fuse.OK {
-		if writes {
-			fileHandle.openedToWrite.Store(time.Now().UnixNano())
+		if name := fileHandle.FullPath(); writes && wfs.noteOpenToWrite(ctx, fileHandle) {
+			wfs.ReleaseHandle(openFh)
+			return wfs.awaitLostName(&in.InHeader, name, since)
 		}
 		openFlags, sseStatus := wfs.encryptedOpenFlags(fileHandle, in.Flags)
 		if sseStatus != fuse.OK {
@@ -128,9 +131,11 @@ func (wfs *WFS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut)
 		}
 		// OPEN carries no attributes: the kernel reads this entry under the
 		// size it has cached for the node id, another file's once a peer
-		// replaced it. With writeback caching the kernel keeps its own size.
-		if in.Flags&fuse.O_ANYWRITE == 0 && wfs.fuseServer != nil && !wfs.option.WritebackCache && openMayNotifyKernel(runtime.GOOS) {
-			wfs.refreshKernelAttr(in.NodeId, wfs.handleKernelAttr(fileHandle))
+		// replaced it, and a program that seeks to the end to write there gets
+		// that size too. With writeback caching the kernel keeps its own size.
+		if wfs.fuseServer != nil && !wfs.option.WritebackCache && openMayNotifyKernel(runtime.GOOS) &&
+			!fileHandle.formerEnd.holdsBack() { // else it asks once the page is gone
+			wfs.refreshKernelAttr(in.NodeId, wfs.openKernelAttr(fileHandle))
 		}
 	}
 	return status
@@ -335,8 +340,25 @@ func kernelAttrOf(entry *filer_pb.Entry) kernelAttr {
 // handleKernelAttr is kernelAttrOf the entry a handle serves, read under the
 // locks GetAttr reads it under.
 func (wfs *WFS) handleKernelAttr(fh *FileHandle) kernelAttr {
-	fhActiveLock := wfs.fhLockTable.AcquireLock("Open", fh.fh, util.SharedLock)
+	fhActiveLock := wfs.fhLockTable.AcquireLock("handleKernelAttr", fh.fh, util.SharedLock)
 	defer wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+	return fh.kernelAttrLocked()
+}
+
+// openKernelAttr is handleKernelAttr for an open. That does not wait for a
+// flush of the file that another program has under way: it returns what no
+// reply carried then, and the kernel asks when it needs to know.
+func (wfs *WFS) openKernelAttr(fh *FileHandle) kernelAttr {
+	fhActiveLock, free := wfs.fhLockTable.TryAcquireLock("Open", fh.fh, util.SharedLock)
+	if !free {
+		return kernelAttr{size: math.MaxUint64}
+	}
+	defer wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+	return fh.kernelAttrLocked()
+}
+
+// kernelAttrLocked needs the handle's lock held.
+func (fh *FileHandle) kernelAttrLocked() kernelAttr {
 	fh.entry.RLock()
 	defer fh.entry.RUnlock()
 	attr := kernelAttrOf(fh.entry.Entry)

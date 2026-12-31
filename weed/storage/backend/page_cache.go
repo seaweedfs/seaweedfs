@@ -42,6 +42,7 @@ type ReadCacheDropper struct {
 	readBytes, dropped prometheus.Counter
 	spanStart, spanEnd int64
 	lo, hi             int64
+	readsAhead         bool // what lies between two reads may be wanted later
 }
 
 // NewReadCacheDropper sets FADV_SEQUENTIAL when sequential is true; pass false
@@ -65,6 +66,18 @@ func NewReadCacheDropper(f *os.File, op string, sequential bool) *ReadCacheDropp
 	return d
 }
 
+// ReadAhead starts to read [off, off+n) into the page cache. The kernel does so by itself
+// for one stream of reads, but not for several that take turns in the same file.
+func (d *ReadCacheDropper) ReadAhead(off, n int64) {
+	if d == nil || d.f == nil {
+		return
+	}
+	d.readsAhead = true
+	if err := readAhead(d.f, off, n); err != nil {
+		glog.V(1).Infof("read ahead for %s on %s: %v", d.op, d.f.Name(), err)
+	}
+}
+
 // Done records that [off, off+n) has been read and processed.
 func (d *ReadCacheDropper) Done(off, n int64) {
 	if d == nil || n <= 0 {
@@ -80,7 +93,11 @@ func (d *ReadCacheDropper) Done(off, n int64) {
 	if off+n > d.hi {
 		d.hi = off + n
 	}
-	if d.spanEnd > d.spanStart && (off < d.spanStart || off > d.spanEnd+pageCacheDropWindow) {
+	gap := int64(pageCacheDropWindow)
+	if d.readsAhead {
+		gap = 0
+	}
+	if d.spanEnd > d.spanStart && (off < d.spanStart || off > d.spanEnd+gap) {
 		d.flush()
 	}
 	if d.spanEnd == d.spanStart {

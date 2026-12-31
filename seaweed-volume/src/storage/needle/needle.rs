@@ -461,8 +461,18 @@ impl Needle {
 
         if version == VERSION_1 {
             self.data = bytes[body_start..body_end].to_vec();
+            self.data_size = self.data.len() as u32;
         } else {
             self.read_body_v2(&bytes[body_start..body_end])?;
+            if self.size.0 > 0 && self.data.is_empty() {
+                // A needle with no data is written with size 0, and the checksum of empty
+                // data is not checked.
+                return Err(NeedleError::NoData {
+                    offset,
+                    id: self.id,
+                    size: self.size,
+                });
+            }
         }
 
         self.read_tail(&bytes[body_end..], version)?;
@@ -596,7 +606,9 @@ impl Needle {
         self.mime_size = self.mime.len() as u8;
 
         // Compute n.Size (body size, excluding header)
-        if self.data_size > 0 {
+        if version == VERSION_1 {
+            self.size = Size(self.data_size as i32);
+        } else if self.data_size > 0 {
             let mut s: i32 = 4 + self.data_size as i32 + 1; // DataSize + Data + Flags
             if self.has_name() {
                 s += 1 + self.name_size as i32;
@@ -632,7 +644,9 @@ impl Needle {
         buf.extend_from_slice(&header);
 
         // Body
-        if self.data_size > 0 {
+        if version == VERSION_1 {
+            buf.extend_from_slice(&self.data);
+        } else if self.data_size > 0 {
             buf.extend_from_slice(&self.data_size.to_be_bytes());
             buf.extend_from_slice(&self.data);
             buf.push(self.flags);
@@ -988,6 +1002,13 @@ pub enum NeedleError {
         want: u32,
     },
 
+    #[error("needle {id} at {offset} has size {size:?} but no data")]
+    NoData {
+        offset: i64,
+        id: NeedleId,
+        size: Size,
+    },
+
     #[error("index out of range ({0})")]
     IndexOutOfRange(u32),
 
@@ -1116,8 +1137,30 @@ mod tests {
     }
 
     #[test]
+    fn test_needle_write_read_round_trip_v1() {
+        let mut n = Needle {
+            cookie: Cookie(77),
+            id: NeedleId(200),
+            data: b"data v1".to_vec(),
+            ..Needle::default()
+        };
+        n.set_has_name();
+        n.name = b"not stored".to_vec();
+
+        let bytes = n.write_bytes(VERSION_1);
+        assert_eq!(n.size, Size(7));
+        assert_eq!(bytes.len() as i64, get_actual_size(n.size, VERSION_1));
+
+        let mut n2 = Needle::default();
+        n2.read_bytes(&bytes, 0, n.size, VERSION_1).unwrap();
+
+        assert_eq!(n2.data, n.data);
+        assert_eq!(n2.checksum, n.checksum);
+    }
+
+    #[test]
     fn test_write_bytes_buffer_is_the_record_length() {
-        for version in [VERSION_2, VERSION_3] {
+        for version in [VERSION_1, VERSION_2, VERSION_3] {
             let mut n = Needle {
                 cookie: Cookie(1),
                 id: NeedleId(2),

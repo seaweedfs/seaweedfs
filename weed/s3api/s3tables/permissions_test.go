@@ -914,12 +914,38 @@ func TestPrincipalNamingTheCallersArnGrants(t *testing.T) {
 	bucket := "arn:aws:s3tables:us-east-1:000000000000:bucket/b"
 	for _, principal := range []string{`"` + arn + `"`, `["` + arn + `"]`, `{"AWS":"` + arn + `"}`} {
 		policy := `{"Statement":[{"Effect":"Allow","Principal":` + principal + `,"Action":"s3tables:GetTable","Resource":"*"}]}`
-		if !CheckPermissionWithContext("GetTable", "bob", "owner", policy, bucket, &PolicyContext{PrincipalArn: arn}) {
+		if !CheckPermissionWithContext("GetTable", "bob", "owner", policy, bucket, &PolicyContext{CallerArns: []string{arn}}) {
 			t.Errorf("%s: want the user it names allowed", principal)
 		}
-		other := &PolicyContext{PrincipalArn: "arn:aws:iam::111111111111:user/bob"}
+		other := &PolicyContext{CallerArns: []string{"arn:aws:iam::111111111111:user/bob"}}
 		if CheckPermissionWithContext("GetTable", "bob", "owner", policy, bucket, other) {
 			t.Errorf("%s: want another account's user of that name denied", principal)
+		}
+	}
+}
+
+// A statement that names a role is for the sessions of the role, as in AWS, and one that
+// names a user for a session that the user got for itself.
+func TestPrincipalNamingTheOwnerOfASession(t *testing.T) {
+	const role = "arn:aws:iam::000000000000:role/app"
+	const bucket = "arn:aws:s3tables:us-east-1:000000000000:bucket/b"
+	ofRole := &PolicyContext{CallerArns: []string{"arn:aws:sts::000000000000:assumed-role/app/session", "arn:aws:iam:::role/app", role}}
+	ofUser := &PolicyContext{CallerArns: []string{"arn:aws:sts::000000000000:assumed-role/app/session", "arn:aws:iam::000000000000:user/app"}}
+	for _, principal := range []string{`"` + role + `"`, `["` + role + `"]`, `{"AWS":"` + role + `"}`, `{"AWS":["arn:aws:iam::000000000000:user/bob","` + role + `"]}`} {
+		statement := func(effect, principal string) string {
+			return `{"Effect":"` + effect + `","Principal":` + principal + `,"Action":"s3tables:GetTable","Resource":"*"}`
+		}
+		allow := `{"Statement":[` + statement("Allow", principal) + `]}`
+		if !CheckPermissionWithContext("GetTable", "session-id", "owner", allow, bucket, ofRole) {
+			t.Errorf("Allow for %s: want a session of the role allowed", principal)
+		}
+		deny := `{"Statement":[` + statement("Allow", `"*"`) + `,` + statement("Deny", principal) + `]}`
+		if CheckPermissionWithContext("GetTable", "session-id", "owner", deny, bucket, ofRole) {
+			t.Errorf("Deny for %s: want a session of the role denied", principal)
+		}
+		// The session of a user has the same ARN as that of a role with this name.
+		if CheckPermissionWithContext("GetTable", "session-id", "owner", allow, bucket, ofUser) || !CheckPermissionWithContext("GetTable", "session-id", "owner", deny, bucket, ofUser) {
+			t.Errorf("%s: want a session of the user \"app\" not taken for one of the role", principal)
 		}
 	}
 }

@@ -1,7 +1,12 @@
 name: "Rust Vector Tests"
 
 on:
+  # Full set only: on a pull request this runs when it has the label full-ci,
+  # and every night on master. See .github/PR_CHECKS.md.
+  schedule:
+    - cron: '17 11 * * *'
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
     branches: [ master ]
     paths:
       - 'seaweed-vector/**'
@@ -42,6 +47,7 @@ jobs:
     name: Rust Vector Build and Unit Tests
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
 
     steps:
       - name: Checkout code
@@ -102,6 +108,7 @@ jobs:
       VECTOR_READ_JWT: ${{ matrix.hardened }}
       VECTOR_ENCRYPT_VOLUMES: ${{ matrix.hardened }}
       VECTOR_WORKER: ${{ matrix.worker }}
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     steps:
       - uses: actions/checkout@v7
         with:

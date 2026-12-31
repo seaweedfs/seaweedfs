@@ -325,6 +325,10 @@ func (c *TopologyController) processSupportedVolumeLocked(
 		c.outcome[vol.VolumeID] = "no ask: superseded slot facts"
 		return
 	}
+	if cur, ok := candidateByReplica(vol, currentLine.ReplicaID); hasLine && ok && cur.LeftToGate {
+		c.outcome[vol.VolumeID] = "no ask: " + leftToGate
+		return
+	}
 
 	ask, reason, emit := c.decideVolume(vol, serverIndex, currentLine, hasLine, currentLoad, projectedLoad)
 	if prev, ok := c.desired[vol.VolumeID]; ok && behind && prev.Ask.Evidence.Kind != 0 && (!emit || !sameAsk(prev.Ask, ask)) {
@@ -562,6 +566,9 @@ func (c *TopologyController) decideVolume(
 		return AssignmentAsk{}, "the line's replica is not in the snapshot", false
 	}
 
+	if current.ReissuedByGate {
+		return AssignmentAsk{}, leftToGate, false
+	}
 	if candidateAcceptable(current, serverIndex) {
 		if endpointStale(current, currentLine) {
 			return refreshAsk(vol.VolumeID, current, currentLine), "endpoint refresh", true
@@ -637,6 +644,16 @@ func (c *TopologyController) decideVolume(
 func endpointStale(current ReplicaCandidate, line AuthorityBasis) bool {
 	return current.DataAddr != line.DataAddr || current.CtrlAddr != line.CtrlAddr ||
 		current.Incarnation != "" && current.Incarnation != line.Incarnation
+}
+
+// leftToGate: why the controller asks nothing for a restarted primary.
+const leftToGate = "the promotion gate continues the restarted primary at the next epoch"
+
+// PrimaryRestarted reports whether the current primary is reported by another
+// process than the one line was issued for. A line issued for no known process
+// does not say so: a refresh records its process.
+func PrimaryRestarted(current ReplicaCandidate, line AuthorityBasis) bool {
+	return line.Incarnation != "" && current.Incarnation != "" && current.Incarnation != line.Incarnation
 }
 
 // refreshAsk re-issues the current primary's line at its reported

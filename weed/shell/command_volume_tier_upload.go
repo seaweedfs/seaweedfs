@@ -26,6 +26,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
+	"github.com/seaweedfs/seaweedfs/weed/storage/volume_replica"
 
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 )
@@ -93,7 +94,9 @@ func (c *commandVolumeTierUpload) Help() string {
 	volumes may be uploaded than needed there.
 
 	Each replica keeps its own local index pointing at the same remote object,
-	so the volume keeps its replica count for reads after tiering.
+	so the volume keeps its replica count for reads after tiering. A volume is not
+	uploaded if one replica lacks files that another one has: volume.check.disk -slow
+	shows them. To repair that, it needs -apply and the options it names.
 
 	-maxParallelization uploads that many volumes at a time in batch mode, at most
 	one per source server; -concurrency sets the multipart parts of each upload.
@@ -415,9 +418,10 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 	}
 
 	source := existingLocations[0].ServerAddress()
+	attached := tierUploadSourceAttached(commandEnv, vid, source)
 	// The upload itself lifts the freeze on a single copy, but not when there is
 	// nothing left to upload.
-	liftFreeze := copies > 1 || tierUploadSourceAttached(commandEnv, vid, source)
+	liftFreeze := copies > 1 || attached
 
 	// Deletes stay refused until the .idx reaches every replica: a tombstone
 	// appended to the source .dat during the copy fails the attach, and one
@@ -429,6 +433,26 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 		failed := existingLocations[len(marked)]
 		restoreErr := restoreTierUploadReplicasWritable(commandEnv, vid, existingLocations[:len(marked)+1], readOnly)
 		return errors.Join(fmt.Errorf("mark volume %d as readonly on %s: %v", vid, failed.Url, err), restoreErr)
+	}
+
+	// The remote copy and the .idx of the source replace the files of the other
+	// replicas, so a needle that only they have would be lost, and a delete that only
+	// they have undone.
+	if !keepLocalDatFile {
+		best, selectErr := volume_replica.SelectSourceIfIndexesMatch(commandEnv.option.GrpcDialOption, vid, collection, existingLocations, existingLocations[0].Url, writer)
+		if errors.Is(selectErr, volume_replica.ErrNoLiveNeedle) {
+			selectErr = nil
+		}
+		if selectErr == nil && attached && best.Url != existingLocations[0].Url {
+			selectErr = fmt.Errorf("the replica on %s, which is uploaded already, missed deletes that %s has, run volume.check.disk -volumeId %d -slow -syncDeleted -fixReadOnly -apply first", existingLocations[0].Url, best.Url, vid)
+		}
+		if selectErr != nil {
+			restoreErr := restoreTierUploadReplicasWritable(commandEnv, vid, existingLocations, readOnly)
+			return errors.Join(fmt.Errorf("volume %d is not uploaded: %w", vid, selectErr), restoreErr)
+		}
+		i := slices.IndexFunc(existingLocations, func(l wdclient.Location) bool { return l.Url == best.Url })
+		existingLocations[0], existingLocations[i] = existingLocations[i], existingLocations[0]
+		source = best.ServerAddress()
 	}
 
 	// copy the .dat file to remote tier
@@ -495,46 +519,53 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 }
 
 // liftTierUploadFreeze lets the uploaded replica accept deletes again; being
-// tiered, it keeps refusing writes. A transient can-delete mark does not lift a
-// freeze, and a writable mark clears a saved read-only mark, so a replica
-// holding one is reloaded instead.
+// tiered, it keeps refusing writes.
 func liftTierUploadFreeze(commandEnv *CommandEnv, volumeId needle.VolumeId, source pb.ServerAddress, copies int) error {
-	// The freeze itself is never saved, so a mark found now is an operator's.
-	info, err := savedVolumeInfo(commandEnv, volumeId, source)
-	if err != nil {
-		return fmt.Errorf("read volume status: %w", err)
+	reloaded, err := thawTierUploadReplica(commandEnv, volumeId, source, false)
+	if err != nil || reloaded || copies > 1 {
+		return err
 	}
-	if info.GetReadOnly() {
-		return operation.WithVolumeServerClient(false, source, commandEnv.option.GrpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
+	// Until the next heartbeat the master would hand out a single copy for
+	// writes. With more copies this mark would fail deletes for that long.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return markVolumeState(ctx, commandEnv.option.GrpcDialOption, volumeId, source, false, true, false)
+}
+
+// thawTierUploadReplica lets a replica accept what it did before the freeze. A
+// transient can-delete mark does not lift a freeze, and a writable mark clears a
+// saved read-only mark, so a replica holding one is reloaded instead.
+func thawTierUploadReplica(commandEnv *CommandEnv, volumeId needle.VolumeId, server pb.ServerAddress, reload bool) (reloaded bool, err error) {
+	// The freeze itself is never saved, so a mark found now is an operator's.
+	info, err := savedVolumeInfo(commandEnv, volumeId, server)
+	if err != nil {
+		return false, fmt.Errorf("read volume status: %w", err)
+	}
+	if reload || info.GetReadOnly() {
+		return true, operation.WithVolumeServerClient(false, server, commandEnv.option.GrpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
 			return remountVolume(client, volumeId)
 		})
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	err = markVolumeState(ctx, commandEnv.option.GrpcDialOption, volumeId, source, true, false, false)
-	if err != nil || copies > 1 {
-		return err
-	}
-	// Until the next heartbeat the master would hand out a single copy for
-	// writes. With more copies this mark would fail deletes for that long.
-	return markVolumeState(ctx, commandEnv.option.GrpcDialOption, volumeId, source, false, true, false)
+	return false, markVolumeState(ctx, commandEnv.option.GrpcDialOption, volumeId, server, true, false, false)
 }
 
 // restoreTierUploadReplicasWritable reopens the replicas a failed upload
-// froze, skipping those already read-only before it: VolumeMarkWritable would
-// clear their persisted mark. Each attempt is bounded, and it returns the
+// froze, skipping those that refused deletes already before it. One that only
+// refused writes is reloaded: marked writable, the master would hand out the
+// volume until the next heartbeat. Each attempt is bounded, and it returns the
 // replicas it could not reopen, to go with the upload error.
 func restoreTierUploadReplicasWritable(commandEnv *CommandEnv, volumeId needle.VolumeId, locations []wdclient.Location, readOnly map[string]bool) error {
 	var leftReadonly []error
 	for _, location := range locations {
-		if readOnly[location.Url] {
+		refusedDeletes, refusedWrites := readOnly[location.Url]
+		if refusedDeletes {
 			continue
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		if markErr := markVolumeState(ctx, commandEnv.option.GrpcDialOption, volumeId, location.ServerAddress(), true, false, false); markErr != nil {
+		if _, markErr := thawTierUploadReplica(commandEnv, volumeId, location.ServerAddress(), refusedWrites); markErr != nil {
 			leftReadonly = append(leftReadonly, fmt.Errorf("volume %d stays read-only on %s: %w", volumeId, location.Url, markErr))
 		}
-		cancel()
 	}
 	return errors.Join(leftReadonly...)
 }
@@ -571,8 +602,8 @@ func tierUploadSourceAttached(commandEnv *CommandEnv, volumeId needle.VolumeId, 
 // collectVolumeTierUploadLocations lists the replica locations of a volume,
 // putting an already-tiered replica first so a rerun after a partial failure
 // reuses its remote object instead of uploading a second copy. readOnly holds
-// the replicas already read-only before the upload, and copies how many replicas
-// the replica placement expects.
+// the replicas that refused writes before the upload, true for those that refused
+// deletes too, and copies how many replicas the replica placement expects.
 func collectVolumeTierUploadLocations(topoInfo *master_pb.TopologyInfo, vid needle.VolumeId, collection string, writer io.Writer) (locations []wdclient.Location, readOnly map[string]bool, copies int) {
 	var tiered, local []wdclient.Location
 	readOnly = make(map[string]bool)
@@ -588,7 +619,7 @@ func collectVolumeTierUploadLocations(topoInfo *master_pb.TopologyInfo, vid need
 						DataCenter: string(dc),
 					}
 					if vi.ReadOnly {
-						readOnly[loc.Url] = true
+						readOnly[loc.Url] = readOnly[loc.Url] || !vi.ReadOnlyCanDelete
 					}
 					if rp, rpErr := super_block.NewReplicaPlacementFromByte(byte(vi.ReplicaPlacement)); rpErr == nil {
 						copies = max(copies, rp.GetCopyCount())
