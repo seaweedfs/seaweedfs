@@ -146,10 +146,17 @@ func mergeAccessACL(merged, stored, base, local *filer_pb.Entry, aclSet bool) {
 		return
 	}
 	acl, kept := local.GetExtended()[accessACLKey]
+	was := base.GetExtended()[accessACLKey]
+	if !kept && len(was) == minimalACLSize {
+		// A chmod dropped the one an older mount kept. Another one is a peer's.
+		if kept = !bytes.Equal(stored.GetExtended()[accessACLKey], was); !kept {
+			delete(merged.Extended, accessACLKey)
+		}
+	}
 	if kept {
 		retainXAttr(merged, stored, accessACLKey)
 	}
-	if merged.Attributes.FileMode != stored.GetAttributes().GetFileMode() || kept && !bytes.Equal(acl, base.GetExtended()[accessACLKey]) {
+	if merged.Attributes.FileMode != stored.GetAttributes().GetFileMode() || kept && !bytes.Equal(acl, was) {
 		chmodACL(merged)
 	}
 }
