@@ -156,7 +156,7 @@ func mergeAccessACL(merged, stored, base, local *filer_pb.Entry, aclSet bool) {
 	if kept {
 		retainXAttr(merged, stored, accessACLKey)
 	}
-	if merged.Attributes.FileMode != stored.GetAttributes().GetFileMode() || kept && !bytes.Equal(acl, was) {
+	if (merged.Attributes.FileMode^stored.GetAttributes().GetFileMode())&0o777 != 0 || kept && !bytes.Equal(acl, was) {
 		chmodACL(merged)
 	}
 }

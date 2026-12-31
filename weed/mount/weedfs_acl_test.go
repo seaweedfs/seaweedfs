@@ -467,6 +467,21 @@ func TestLinkOfAFileWithAnAccessACLSet(t *testing.T) {
 	}
 }
 
+// A write that clears the set-ID bits is not a chmod: what an ACL that an older
+// mount kept takes away does not come back.
+func TestOldAccessACLStaysAfterAWriteToASetIDFile(t *testing.T) {
+	wfs, fh, _ := newAppendFlush(t, false)
+	base := proto.Clone(fh.baseEntry.Load()).(*filer_pb.Entry)
+	base.Attributes.FileMode = syscall.S_IFREG | 0o6744
+	base.Extended = map[string][]byte{accessACLKey: plainACL(0o600)}
+	stored, local := proto.Clone(base).(*filer_pb.Entry), proto.Clone(base).(*filer_pb.Entry)
+	local.Attributes.FileMode &^= 0o6000
+	merged, ok := wfs.mergeOwnContent(stored, base, local, local, baseMark{base: base, truncatedTo: -1})
+	if !ok || merged.Attributes.FileMode&0o7777 != 0o744 || !bytes.Equal(merged.Extended[accessACLKey], plainACL(0o600)) {
+		t.Fatalf("merged %v: mode %o, ACL %x", ok, merged.GetAttributes().GetFileMode(), merged.GetExtended()[accessACLKey])
+	}
+}
+
 // Another client has made a file at this name since the open, and an ACL was set on one of
 // the two: whom it admits may not be whom the other file did. The create stays refused.
 func TestNewFileDoesNotGoOnWithOneOfAnotherACL(t *testing.T) {
