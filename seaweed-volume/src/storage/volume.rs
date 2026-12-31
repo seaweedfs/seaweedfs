@@ -2011,14 +2011,8 @@ impl RemoteDatFile {
         Self::fill(buf, offset, data)
     }
 
-    /// Removes the .dat that an earlier upload left beside this copy: one that was
-    /// to keep it, or that failed after the copy was recorded. The copy is the only
-    /// one then, so its end is read and compared first. Mirrors Go's removeLeftDat.
-    pub(crate) fn remove_left_dat(&self, path: &str) -> io::Result<()> {
-        let dat = match File::open(path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            dat => dat?,
-        };
+    /// Checks that a local .dat has the size and the end of this copy.
+    fn same_end(&self, dat: &File) -> io::Result<()> {
         let size = dat.metadata()?.len();
         if size != self.file_size {
             return Err(io::Error::other(format!(
@@ -2028,12 +2022,11 @@ impl RemoteDatFile {
         }
         let mut end = vec![0u8; size.min(4096) as usize];
         let at = size - end.len() as u64;
-        read_exact_at(&dat, &mut end, at)?;
+        read_exact_at(dat, &mut end, at)?;
         if self.read_slice(at, end.len())? != end {
             return Err(io::Error::other("the remote copy is another one"));
         }
-        drop(dat);
-        std::fs::remove_file(path)
+        Ok(())
     }
 
     /// `read_exact_at` that fails with `TimedOut` once `timeout` passes.
@@ -3509,6 +3502,30 @@ impl Volume {
     /// is `None`, so this selects the same backend `read_dat_slice` would.
     pub(crate) fn remote_dat_file(&self) -> Option<RemoteDatFile> {
         self.io.read().unwrap().remote_dat_file.clone()
+    }
+
+    /// Removes the .dat that an earlier upload left beside the remote copy of a tiered
+    /// volume: one that was to keep it, or that failed after the copy was recorded. The
+    /// remote copy is the only one then, so its end is read and compared first. Mirrors
+    /// Go's Volume.RemoveLeftDat.
+    pub(crate) fn remove_left_dat(&self) -> io::Result<()> {
+        let path = self.dat_path();
+        let dat = match File::open(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            dat => dat?,
+        };
+        let Some(remote) = self.remote_dat_file() else {
+            return Err(io::Error::other("the volume does not read a remote copy"));
+        };
+        remote.same_end(&dat)?;
+        drop(dat);
+        // While the remote copy was read, the volume can have been deleted, and the
+        // file be that of a new one.
+        let _guard = self.data_file_access_control.write_lock();
+        if self.remote_dat_file().is_none() {
+            return Err(io::Error::other("the volume was deleted meanwhile"));
+        }
+        std::fs::remove_file(&path)
     }
 
     // ---- SuperBlock I/O ----

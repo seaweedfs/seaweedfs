@@ -5047,8 +5047,9 @@ impl VolumeServer for VolumeGrpcService {
         // Match Go's DiskFile check: the backend in use decides, not a .dat
         // that a tier-up left on disk.
         let found = self.state.store.read().unwrap().find_volume(vid);
-        if let Some((_, vol)) = found.filter(|(_, vol)| vol.collection == req.collection)
-            && let Some(remote) = vol.remote_dat_file()
+        if let Some((_, vol)) = found
+            && vol.collection == req.collection
+            && vol.remote_dat_file().is_some()
         {
             // Already on the remote tier. An earlier call may have failed only
             // to sync the .vif rename, and success means it is durable.
@@ -5060,8 +5061,7 @@ impl VolumeServer for VolumeGrpcService {
                 ))
             })?;
             if !req.keep_local_dat_file {
-                let path = dat_path.clone();
-                tokio::task::spawn_blocking(move || remote.remove_left_dat(&path))
+                tokio::task::spawn_blocking(move || vol.remove_left_dat())
                     .await
                     .unwrap_or_else(|e| Err(std::io::Error::other(e)))
                     .map_err(|e| {
@@ -11922,6 +11922,13 @@ mod tests {
         let removed = !dat.exists();
         let again = upload(false).await;
         let read = read_surviving_needle(&service);
+        // of a volume that was deleted while its remote copy was read
+        std::fs::write(&dat, &dat_bytes).unwrap();
+        let found = service.state.store.read().unwrap().find_volume(VolumeId(1));
+        let (_, vol) = found.unwrap();
+        vol.close();
+        let closed = vol.remove_left_dat();
+        let kept_of_another_volume = dat.exists();
         global_s3_tier_registry()
             .write()
             .unwrap()
@@ -11938,6 +11945,8 @@ mod tests {
         assert!(removed);
         again.unwrap();
         assert_eq!(read.unwrap(), b"needle-2");
+        assert!(closed.is_err());
+        assert!(kept_of_another_volume);
     }
 
     // A tier move that lands while the copy runs leaves a compaction that

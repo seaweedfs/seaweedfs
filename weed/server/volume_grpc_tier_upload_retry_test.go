@@ -94,3 +94,53 @@ func TestTierUploadRemovesTheDatThatAnEarlierOneKept(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, n.Data, read.Data)
 }
+
+// deletedDuringReadBackend runs onRead while the remote copy is read.
+type deletedDuringReadBackend struct {
+	*tierTestBackend
+	onRead func()
+}
+
+func (b *deletedDuringReadBackend) NewStorageFile(key string, info *volume_server_pb.VolumeInfo) backend.BackendStorageFile {
+	return &deletedDuringReadFile{b.tierTestBackend.NewStorageFile(key, info), b}
+}
+
+type deletedDuringReadFile struct {
+	backend.BackendStorageFile
+	backend *deletedDuringReadBackend
+}
+
+func (f *deletedDuringReadFile) ReadAt(p []byte, off int64) (int, error) {
+	if f.backend.onRead != nil {
+		f.backend.onRead()
+	}
+	return f.BackendStorageFile.ReadAt(p, off)
+}
+
+// The .dat is that of a new volume if the tiered one was deleted while its remote copy
+// was read.
+func TestTierUploadKeepsTheDatOfANewVolume(t *testing.T) {
+	remote := &deletedDuringReadBackend{tierTestBackend: &tierTestBackend{root: t.TempDir()}}
+	backend.BackendStorages["s3.replaced"] = remote
+	t.Cleanup(func() { delete(backend.BackendStorages, "s3.replaced") })
+	store := newTierTestStore(t, t.TempDir())
+	addVolume := func() {
+		require.NoError(t, store.AddVolume(1, "", storage.NeedleMapInMemory, "000", "", 0, needle.Version3, 0, types.HardDriveType, 0))
+	}
+	addVolume()
+	upload := func(keep bool) error {
+		return (&VolumeServer{store: store}).VolumeTierMoveDatToRemote(&volume_server_pb.VolumeTierMoveDatToRemoteRequest{
+			VolumeId: 1, DestinationBackendName: "s3.replaced", KeepLocalDatFile: keep,
+		}, &discardServerStream[volume_server_pb.VolumeTierMoveDatToRemoteResponse]{})
+	}
+	require.NoError(t, upload(true))
+	dat := store.GetVolume(1).FileName(".dat")
+
+	remote.onRead = func() {
+		remote.onRead = nil
+		require.NoError(t, store.DeleteVolume(1, false, false, true))
+		addVolume()
+	}
+	require.ErrorContains(t, upload(false), "deleted or loaded again")
+	require.FileExists(t, dat)
+}
