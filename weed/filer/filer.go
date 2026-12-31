@@ -922,24 +922,25 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 // directory. So the target is read again right before the write and a
 // directory is refused, as the lookup would have refused it. Such a store has
 // no conditional write: this leaves the window that a delete-first rename has
-// between its own read of the target and its delete.
-func (f *Filer) ReplaceFileForRename(ctx context.Context, entry *Entry, maxFilenameLength uint32) error {
+// between its own read of the target and its delete. That last read is returned
+// as replaced.
+func (f *Filer) ReplaceFileForRename(ctx context.Context, entry *Entry, maxFilenameLength uint32) (replaced *Entry, err error) {
 	ctx = f.syncWriteContext(ctx, entry.FullPath)
 	if entry.FullPath.IsLongerFileName(maxFilenameLength) {
-		return filer_pb.ErrEntryNameTooLong
+		return nil, filer_pb.ErrEntryNameTooLong
 	}
 	if entry.FullPath.HasDotSegment() {
-		return fmt.Errorf("invalid path %s", entry.FullPath)
+		return nil, fmt.Errorf("invalid path %s", entry.FullPath)
 	}
 	current, currentFromStore, findErr := f.findEntry(context.WithValue(ctx, lazyFetchContextKey{}, true), entry.FullPath)
 	if findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
-		return fmt.Errorf("find entry %s: %w", entry.FullPath, findErr)
+		return nil, fmt.Errorf("find entry %s: %w", entry.FullPath, findErr)
 	}
 	if current != nil && current.IsDirectory() {
-		return fmt.Errorf("%s: %w", entry.FullPath, filer_pb.ErrExistingIsDirectory)
+		return nil, fmt.Errorf("%s: %w", entry.FullPath, filer_pb.ErrExistingIsDirectory)
 	}
 	if err := CheckLockMark(ctx, current, entry); err != nil {
-		return err
+		return nil, err
 	}
 	if entry.Attr.Atime.IsZero() {
 		entry.Attr.Atime = entryInitialAtime(entry.Attr)
@@ -959,16 +960,16 @@ func (f *Filer) ReplaceFileForRename(ctx context.Context, entry *Entry, maxFilen
 	}
 	if err := insert(ctx, entry); err != nil {
 		glog.ErrorfCtx(ctx, "replace entry %s: %v", entry.FullPath, err)
-		return fmt.Errorf("replace entry %s: %w", entry.FullPath, err)
+		return current, fmt.Errorf("replace entry %s: %w", entry.FullPath, err)
 	}
 	// as in CreateEntry, parents go after the entry
 	dirParts := strings.Split(string(entry.FullPath), "/")
 	if err := f.ensureParentDirectoryEntry(ctx, entry, dirParts, len(dirParts)-1, false); err != nil {
 		glog.ErrorfCtx(ctx, "create parent directories of %s: %v", entry.FullPath, err)
-		return err
+		return current, err
 	}
 	stats.FilerObjectSizeBytesHistogram.Observe(float64(entry.Size()))
-	return nil
+	return current, nil
 }
 
 // lockDirectoryCreate holds the path's directoryCreateLock; the returned
@@ -1268,6 +1269,9 @@ func (f *Filer) updateEntry(ctx context.Context, oldEntry, entry *Entry, isFromO
 			(!chunksEqual(oldEntry.Chunks, entry.Chunks) || !bytes.Equal(oldEntry.Content, entry.Content)) {
 			entry.Remote = proto.Clone(entry.Remote).(*filer_pb.RemoteEntry)
 			entry.Remote.LastLocalSyncTsNs = 0
+		}
+		if len(entry.HardLinkId) > 0 && bytes.Equal(entry.HardLinkId, oldEntry.HardLinkId) {
+			ctx = WithLinkCountRead(ctx, oldEntry.HardLinkCounter)
 		}
 	}
 	if entry.Attr.Atime.IsZero() {

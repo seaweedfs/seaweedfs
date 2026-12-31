@@ -201,6 +201,66 @@ func TestLockLostWhileTheNamesAreLookedUp(t *testing.T) {
 	require.NoError(t, err, "another filer may have counted a name since")
 }
 
+// failingLookupStore fails the next fails lookups of path.
+type failingLookupStore struct {
+	*stubFilerStore
+	path  util.FullPath
+	fails int
+}
+
+func (s *failingLookupStore) FindEntry(ctx context.Context, p util.FullPath) (*Entry, error) {
+	if p == s.path && s.fails > 0 {
+		s.fails--
+		return nil, errors.New("the store does not answer")
+	}
+	return s.stubFilerStore.FindEntry(ctx, p)
+}
+
+// A deleted name is counted off even when the store fails the lookup that asks
+// whether the name has the link again. The path stays listed then, and does not
+// keep the record once the last name goes.
+func TestNameIsCountedOffWhenItsPathCannotBeLookedUp(t *testing.T) {
+	store := &failingLookupStore{stubFilerStore: newStubFilerStore(), path: "/d/x"}
+	wrapper := countingWrapper(store)
+	ctx := context.Background()
+	id := NewHardLinkId()
+	require.NoError(t, wrapper.InsertEntry(ctx, linkName(id, "/d/x", 1)))
+	require.NoError(t, wrapper.InsertEntry(ctx, linkName(id, "/d/y", 1)))
+
+	require.NoError(t, store.stubFilerStore.DeleteEntry(ctx, "/d/x"))
+	store.fails = 1
+	require.NoError(t, wrapper.DeleteHardLink(ctx, "/d/x", id))
+	require.Zero(t, store.fails)
+	require.Equal(t, int32(1), linkCount(t, store.stubFilerStore, id))
+	require.Equal(t, int32(1), namesCounted(t, store.stubFilerStore, id))
+
+	require.NoError(t, store.stubFilerStore.DeleteEntry(ctx, "/d/y"))
+	store.path, store.fails = "/d/y", 1
+	require.NoError(t, wrapper.DeleteHardLink(ctx, "/d/y", id))
+	require.Zero(t, store.fails)
+	for _, key := range LinkKeys(id) {
+		_, err := store.KvGet(ctx, key)
+		require.ErrorIs(t, err, ErrKvNotFound, "%q", key)
+	}
+}
+
+// A name that cannot be looked up may have the link again: the record stays.
+func TestRecordStaysWhileANameCannotBeLookedUp(t *testing.T) {
+	store := &failingLookupStore{stubFilerStore: newStubFilerStore(), path: "/d/x"}
+	wrapper := countingWrapper(store)
+	ctx := context.Background()
+	id := NewHardLinkId()
+	require.NoError(t, wrapper.InsertEntry(ctx, linkName(id, "/d/x", 1)))
+
+	store.fails = 1
+	require.NoError(t, wrapper.DeleteHardLink(ctx, "/d/x", id))
+	require.Equal(t, int32(1), linkCount(t, store.stubFilerStore, id), "/d/x has the link")
+
+	store.fails = 2
+	require.Error(t, wrapper.DeleteHardLink(ctx, "/d/x", id))
+	require.Equal(t, int32(1), linkCount(t, store.stubFilerStore, id), "/d/x may have the link")
+}
+
 // Another filer moves a name after this one has read it and before it has the
 // lock of the file: the name is not taken off the file a second time.
 func TestNameMovedBeforeItsFileIsLocked(t *testing.T) {
