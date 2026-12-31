@@ -6,8 +6,8 @@ import (
 )
 
 // The node plugin mounts the volumes of a node's pods, and unmounts them when
-// the pods end: it runs on every node, whatever its taints, and is the last to
-// be evicted. The values can say otherwise.
+// the pods end: it runs on every Linux node, whatever its taints, and is the
+// last to be evicted. The values can say otherwise.
 func TestChartKeepsTheCSINodePluginOnEveryNode(t *testing.T) {
 	placement := func(edit func(csiNode map[string]any)) string {
 		t.Helper()
@@ -27,5 +27,15 @@ func TestChartKeepsTheCSINodePluginOnEveryNode(t *testing.T) {
 	got = placement(func(csiNode map[string]any) { csiNode["tolerations"], csiNode["priorityClassName"] = []any{}, "" })
 	if want := "tolerations <nil>, class <nil>"; got != want {
 		t.Errorf("empty values: %s, want %s", got, want)
+	}
+}
+
+// It tolerates the taint that keeps Linux pods off a Windows node, so its
+// selector has to.
+func TestChartKeepsTheCSINodePluginOffWindowsNodes(t *testing.T) {
+	docs := renderChartTemplate(t, "csi-node.yaml", func(map[string]any) {})
+	pod := docs[0]["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+	if got, want := fmt.Sprint(pod["nodeSelector"]), "map[kubernetes.io/os:linux]"; got != want {
+		t.Errorf("nodeSelector %s, want %s", got, want)
 	}
 }
