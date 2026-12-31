@@ -2483,7 +2483,7 @@ func TestPutFailedUploadPlaceholderWithRealFiler(t *testing.T) {
 			})
 			addr := startFakeWebDavFiler(t, &realFilerWithFailAssign{
 				FilerServer: server,
-				assignErr:   status.Error(codes.Unavailable, "volume down"),
+				assignErr:   status.Error(codes.FailedPrecondition, "no writable volumes"),
 			})
 			fs := &WebDavFileSystem{option: &WebDavOption{
 				Filer:          addr,
