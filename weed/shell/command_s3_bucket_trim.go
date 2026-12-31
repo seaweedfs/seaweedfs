@@ -147,7 +147,11 @@ func (c *commandS3BucketTrim) Do(args []string, commandEnv *CommandEnv, writer i
 
 		remove, verb := func(*bootstrap.Entry) (bool, error) { return true, nil }, "would delete"
 		if *apply {
-			client, closeConn, err := connectS3Lifecycle(ctx, commandEnv)
+			conf, err := filerClient.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
+			if err != nil {
+				return fmt.Errorf("get filer configuration: %w", err)
+			}
+			client, closeConn, err := connectS3Lifecycle(ctx, commandEnv, conf.FilerGroup)
 			if err != nil {
 				return err
 			}
@@ -338,14 +342,14 @@ func (r *deleteRecorder) LifecycleDelete(ctx context.Context, req *s3_lifecycle_
 	return resp, err
 }
 
-// connectS3Lifecycle connects to the first S3 server of the cluster that takes
-// lifecycle deletes from this shell.
-func connectS3Lifecycle(ctx context.Context, commandEnv *CommandEnv) (dailyrun.LifecycleClient, func(), error) {
+// connectS3Lifecycle connects to the first S3 server of the filer group that
+// takes lifecycle deletes from this shell.
+func connectS3Lifecycle(ctx context.Context, commandEnv *CommandEnv, filerGroup string) (dailyrun.LifecycleClient, func(), error) {
 	var endpoints []string
 	if err := commandEnv.MasterClient.WithClient(ctx, false, func(client master_pb.SeaweedClient) error {
 		resp, err := client.ListClusterNodes(ctx, &master_pb.ListClusterNodesRequest{
 			ClientType: cluster.S3Type,
-			FilerGroup: *commandEnv.option.FilerGroup,
+			FilerGroup: filerGroup,
 		})
 		for _, node := range resp.GetClusterNodes() {
 			endpoints = append(endpoints, node.Address) // S3 servers register their gRPC address
@@ -355,7 +359,7 @@ func connectS3Lifecycle(ctx context.Context, commandEnv *CommandEnv) (dailyrun.L
 		return nil, nil, fmt.Errorf("list s3 servers: %w", err)
 	}
 	if len(endpoints) == 0 {
-		return nil, nil, errors.New("no s3 server in the cluster to delete the objects")
+		return nil, nil, fmt.Errorf("no s3 server in filer group %q to delete the objects", filerGroup)
 	}
 
 	var errs []error
