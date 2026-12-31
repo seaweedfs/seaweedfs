@@ -43,7 +43,7 @@ func newSchedulerElection(masterClient *wdclient.MasterClient, filerGroup string
 // Status tells whether this server schedules the jobs, and if not which other
 // one does, if that is known.
 func (e *schedulerElection) Status() (active bool, other string) {
-	if e == nil || e.lock.locker.IsLocked() {
+	if e == nil || e.lock.locker.HasLease() {
 		return true, ""
 	}
 	other, _ = e.other.Load().(string)
@@ -79,7 +79,7 @@ func (e *schedulerElection) Run(ctx context.Context, onStandby func()) {
 }
 
 func (e *schedulerElection) findOther(ctx context.Context) (other string, err error) {
-	if e.lock.locker.IsLocked() {
+	if e.lock.locker.HasLease() {
 		return "", nil
 	}
 	err = e.masterClient.WithClient(ctx, false, func(client master_pb.SeaweedClient) error {

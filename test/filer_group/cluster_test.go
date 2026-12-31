@@ -49,13 +49,14 @@ type server struct {
 
 // cluster is a master and a volume server that several filer groups share.
 type cluster struct {
-	t       *testing.T
-	weed    string
-	dir     string
-	env     []string // of the master
-	ports   map[string]int
-	master  string
-	servers []*server
+	t            *testing.T
+	weed         string
+	dir          string
+	env          []string // of the master
+	ports        map[string]int
+	master       string
+	masterServer *process
+	servers      []*server
 }
 
 // startCluster starts one filer for each group named, so a group that is named
@@ -80,7 +81,7 @@ func startCluster(t *testing.T, masterEnv []string, groups ...string) *cluster {
 	require.NoError(t, err)
 
 	c.master = c.address("master")
-	c.start("master", "config", c.env, "master", "-ip=127.0.0.1", "-ip.bind=127.0.0.1", c.port("master"), "-mdir="+filepath.Join(c.dir, "master"),
+	c.masterServer = c.start("master", "config", c.env, "master", "-ip=127.0.0.1", "-ip.bind=127.0.0.1", c.port("master"), "-mdir="+filepath.Join(c.dir, "master"),
 		"-peers=none", "-volumeSizeLimitMB=32", "-telemetry=false")
 	require.True(t, testutil.WaitForPort(c.ports["master"], time.Minute), c.logTail("master"))
 	c.start("volume", "config", nil, "volume", "-ip=127.0.0.1", "-ip.bind=127.0.0.1", c.port("volume"), "-dir="+filepath.Join(c.dir, "volume"),

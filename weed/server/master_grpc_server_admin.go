@@ -15,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
+	"github.com/seaweedfs/seaweedfs/weed/wdclient/exclusive_locks"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -63,7 +64,7 @@ This makes the lock/unlock optional, similar to what golang code usually does.
 */
 
 const (
-	LockDuration = 10 * time.Second
+	LockDuration = exclusive_locks.LeaseDuration
 )
 
 type AdminLock struct {

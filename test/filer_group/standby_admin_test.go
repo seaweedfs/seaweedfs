@@ -14,7 +14,7 @@ func TestStandbyAdmin(t *testing.T) {
 	c := startCluster(t, nil, "east")
 	first := c.startAdminServer("admin")
 	waitScheduling(t, c, "admin")
-	c.startAdminServer("admin1")
+	second := c.startAdminServer("admin1")
 	require.Eventually(t, func() bool {
 		return strings.Contains(c.ask("admin1", "/api/plugin/status"), `"scheduled_by":"admin server `)
 	}, time.Minute, 100*time.Millisecond, "admin1 does not stand by: %s", c.logTail("admin1"))
@@ -29,6 +29,12 @@ func TestStandbyAdmin(t *testing.T) {
 	waitScheduling(t, c, "admin1")
 	require.Eventually(t, func() bool { return strings.Contains(c.workersOf("admin1"), "vacuum") }, time.Minute, 100*time.Millisecond,
 		"the worker did not get to the admin server that took over: %s", c.logTail("worker1"))
+
+	// Without the master nobody can tell this one that another took over.
+	require.NoError(t, c.masterServer.cmd.Process.Kill())
+	require.Eventually(t, func() bool { return strings.Contains(c.ask("admin1", "/api/plugin/status"), `"scheduling":false`) },
+		20*time.Second, 100*time.Millisecond, "admin1 schedules after its lease ended")
+	require.NoError(t, second.cmd.Process.Kill()) // it would wait for the master
 }
 
 func waitScheduling(t *testing.T, c *cluster, admin string) {
