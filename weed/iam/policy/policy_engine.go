@@ -1524,10 +1524,6 @@ func awsIAMResourceMatch(pattern, value string, evalCtx *EvaluationContext) bool
 
 // expandPolicyVariables substitutes AWS policy variables in the pattern
 func expandPolicyVariables(pattern string, evalCtx *EvaluationContext) string {
-	if evalCtx == nil || evalCtx.RequestContext == nil {
-		return pattern
-	}
-
 	// Use pre-compiled regexp for efficient single-pass substitution
 	result := policyVariablePattern.ReplaceAllStringFunc(pattern, func(match string) string {
 		// Extract variable name from ${variable}
@@ -1538,7 +1534,7 @@ func expandPolicyVariables(pattern string, evalCtx *EvaluationContext) string {
 
 		// Only substitute if the variable is in the allowlist or is a dynamic
 		// identity-claim variable (jwt:/saml:/oidc:)
-		if !isSafePolicyVariable(variable) {
+		if evalCtx == nil || !isSafePolicyVariable(variable) {
 			return match // Leave unrecognised variables as-is
 		}
 
