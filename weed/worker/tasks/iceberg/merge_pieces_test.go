@@ -60,6 +60,9 @@ func TestSpatialMergeInPieces(t *testing.T) {
 			}
 			first, end := int64(spatialKeyNone), int64(spatialKeyNone)
 			for _, row := range out {
+				if _, twice := got[row.ID]; twice {
+					t.Fatalf("file %d: row %d is written twice", i, row.ID)
+				}
 				got[row.ID] = *row.RowID
 				key := keyOfWKB(t, row.Geom, world)
 				if key < last {
