@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"io"
 	"maps"
 	"net/http"
 	"os"
@@ -75,32 +74,16 @@ func (s3a *S3ApiServer) directoryMarkerSource(bucket, object, versionId string) 
 // copyToDirectoryMarker copies source onto a "dir/" key as a PUT of its bytes
 // would store them, with the metadata the copy resolved.
 func (s3a *S3ApiServer) copyToDirectoryMarker(w http.ResponseWriter, r *http.Request, source *filer_pb.Entry, metadata map[string][]byte, mime, bucket, object string, t time.Time) {
-	var data []byte
-	size := int64(filer.FileSize(source))
-	if len(source.Content) > 0 {
-		var err error
-		data, err = s3a.decryptInlineContent(source, IsSSECEncrypted(source.Extended), IsSSEKMSEncrypted(source.Extended), IsSSES3EncryptedInternal(source.Extended), r)
-		if err != nil {
-			glog.Errorf("CopyObjectHandler: read %s/%s source: %v", bucket, object, err)
-			s3err.WriteErrorResponse(w, r, s3a.mapCopyErrorToS3Error(err))
-			return
-		}
-	} else if size > 0 {
-		reader, err := s3a.openSourcePlaintextReader(r.Context(), source, r.Header, 0, size-1)
-		if err == nil {
-			data, err = io.ReadAll(reader)
-			reader.Close()
-		}
-		if err != nil || int64(len(data)) != size {
-			glog.Errorf("CopyObjectHandler: read %s/%s source: %d of %d bytes: %v", bucket, object, len(data), size, err)
-			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
-			return
-		}
+	var body bytes.Buffer
+	if err := s3a.readCopySource(r, source, &body); err != nil {
+		glog.Errorf("CopyObjectHandler: read %s/%s source: %v", bucket, object, err)
+		s3err.WriteErrorResponse(w, r, s3a.mapCopyErrorToS3Error(err))
+		return
 	}
 
 	// The marker takes its metadata from these headers, as on a PUT.
 	put, commit := withObjectCommit(r.Clone(r.Context()))
-	put.ContentLength = int64(len(data))
+	put.ContentLength = int64(body.Len())
 	for name := range put.Header {
 		if hasPrefixFold(name, s3_constants.AmzUserMetaPrefix) || slices.Contains(copyReplaceSystemHeaders, name) {
 			delete(put.Header, name)
@@ -133,7 +116,7 @@ func (s3a *S3ApiServer) copyToDirectoryMarker(w http.ResponseWriter, r *http.Req
 		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
 		return
 	}
-	etag, errCode, sseMetadata := s3a.putDirectoryMarker(put, bucket, object, bytes.NewReader(data), tagSet, objectLockEnabled)
+	etag, errCode, sseMetadata := s3a.putDirectoryMarker(put, bucket, object, &body, tagSet, objectLockEnabled)
 	if errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return

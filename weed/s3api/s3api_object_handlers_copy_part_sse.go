@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -134,6 +135,39 @@ func (r *readCloserAdapter) Close() error {
 		return nil
 	}
 	return r.closer.Close()
+}
+
+// readCopySource writes the plaintext of a copy source to w.
+func (s3a *S3ApiServer) readCopySource(r *http.Request, source *filer_pb.Entry, w io.Writer) error {
+	size := int64(filer.FileSize(source))
+	if len(source.GetChunks()) == 0 {
+		var data []byte
+		if len(source.Content) > 0 {
+			var err error
+			data, err = s3a.decryptInlineContent(source, IsSSECEncrypted(source.Extended), IsSSEKMSEncrypted(source.Extended), IsSSES3EncryptedInternal(source.Extended), r)
+			if err != nil {
+				return err
+			}
+		}
+		if _, err := w.Write(data); err != nil {
+			return err
+		}
+		// A file that was grown reads as zeros past its data.
+		return writeZeroBytes(w, size-int64(len(data)))
+	}
+	reader, err := s3a.openSourcePlaintextReader(r.Context(), source, r.Header, 0, size-1)
+	var written int64
+	if err == nil {
+		written, err = io.Copy(w, reader)
+		reader.Close()
+	}
+	if err != nil {
+		return cmp.Or(copyAbandoned(r.Context()), err)
+	}
+	if written != size {
+		return fmt.Errorf("read %d of %d bytes of the copy source", written, size)
+	}
+	return nil
 }
 
 // openSourcePlaintextReader returns a reader yielding the source object's
