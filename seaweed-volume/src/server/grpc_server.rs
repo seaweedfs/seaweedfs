@@ -611,21 +611,25 @@ impl VolumeGrpcService {
             let scan = tokio::task::spawn_blocking(move || {
                 // INDEX mode (1) calls scrub_index; FULL (2) and LOCAL (3) call scrub
                 let mut damaged = Vec::new();
-                let result = if mode == 1 {
+                let mut result = if mode == 1 {
                     scanned.scrub_index()
                 } else {
-                    scanned.scrub_needles().map(|(files, mut broken, needles)| {
-                        if let Some(e) = scanned.unavailable_error() {
-                            // Every read fails there, whatever the records are like: none is
-                            // named as damaged, and none counts as good.
-                            broken.push(e.to_string());
-                            return (0, broken);
-                        }
+                    scanned.scrub_needles().map(|(files, broken, needles)| {
                         damaged = needles;
                         (files, broken)
                     })
                 };
                 damaged.retain(|needle| scanned.reads_record_of(needle));
+                if mode != 1
+                    && let Some(e) = scanned.unavailable_error()
+                    && let Ok((files, broken)) = &mut result
+                {
+                    // Every read fails there, whatever the records are like: none is named
+                    // as damaged, and none counts as good. This comes after the reads above.
+                    *files = 0;
+                    broken.push(e.to_string());
+                    damaged.clear();
+                }
                 (result, damaged)
             });
             let (scrub_result, damaged) = match scan.await {

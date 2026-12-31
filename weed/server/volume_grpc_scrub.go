@@ -75,11 +75,6 @@ func (vs *VolumeServer) scrubVolumes(ctx context.Context, req *volume_server_pb.
 			fallthrough
 		case volume_server_pb.VolumeScrubMode_FULL:
 			files, serrs = v.Scrub()
-			if err := v.UnavailableError(); err != nil {
-				// Every read fails there, whatever the records are like: none is named
-				// as damaged, and none counts as good.
-				files, serrs = 0, append(serrs, err)
-			}
 		default:
 			return nil, fmt.Errorf("unsupported volume scrub mode %d", m)
 		}
@@ -89,6 +84,11 @@ func (vs *VolumeServer) scrubVolumes(ctx context.Context, req *volume_server_pb.
 			if damaged, ok := err.(*storage.DamagedNeedle); ok && v.ReadsRecordOf(damaged) {
 				damagedNeedles = append(damagedNeedles, &volume_server_pb.BrokenNeedle{VolumeId: uint32(v.Id), NeedleId: uint64(damaged.Id), Size: int32(damaged.Size)})
 			}
+		}
+		if err := v.UnavailableError(); err != nil && req.GetMode() != volume_server_pb.VolumeScrubMode_INDEX {
+			// Every read fails there, whatever the records are like: none is named as
+			// damaged, and none counts as good. This comes after the reads above.
+			files, serrs, damagedNeedles = 0, append(serrs, err), nil
 		}
 		if len(serrs) != 0 && !vs.hasFilesOf(v, generation) {
 			// what was found is not of the files that are here now
