@@ -281,6 +281,44 @@ func TestEmbeddedIamDeleteUserPolicyAgainReachesTheOtherServers(t *testing.T) {
 	require.Equal(t, 1, store.updates)
 }
 
+// revokingStore revokes an access key of alice, as another server can, once a request
+// that has loaded the configuration reads her policies.
+type revokingStore struct {
+	*memory.MemoryStore
+	accessKey string
+}
+
+func (s *revokingStore) ListUserInlinePolicies(ctx context.Context, userName string) ([]string, error) {
+	if accessKey := s.accessKey; accessKey != "" {
+		s.accessKey = ""
+		if err := s.MemoryStore.DeleteAccessKey(ctx, "alice", accessKey); err != nil {
+			return nil, err
+		}
+	}
+	return s.MemoryStore.ListUserInlinePolicies(ctx, userName)
+}
+
+// The delete of a policy that is not there writes the user as it is stored by then, not
+// as the request has loaded it, and this server reloads it too.
+func TestEmbeddedIamDeleteOfAMissingPolicyBringsNoKeyBack(t *testing.T) {
+	ctx := context.Background()
+	api, rec := newTargetedWriteTestApi(t, &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{{
+		Name: "alice", Credentials: []*iam_pb.Credential{{AccessKey: "AKIATESTFAKEKEY00001", SecretKey: "secret"}},
+	}}})
+	store := &revokingStore{MemoryStore: rec.MemoryStore, accessKey: "AKIATESTFAKEKEY00001"}
+	api.credentialManager.Store = store
+	reloads := 0
+	api.reloadConfigurationFunc = func() error { reloads++; return nil }
+
+	_, iamErr := api.ExecuteAction(ctx, url.Values{"Action": {"DeleteUserPolicy"}, "UserName": {"alice"}, "PolicyName": {"p"}}, false, "")
+	require.NotNil(t, iamErr)
+	require.Equal(t, iam.ErrCodeNoSuchEntityException, iamErr.Code)
+	alice, err := store.GetUser(ctx, "alice")
+	require.NoError(t, err)
+	require.Empty(t, alice.Credentials)
+	require.Equal(t, 1, reloads)
+}
+
 func TestEmbeddedIamDeleteUserPolicyTargeted(t *testing.T) {
 	api, rec := newTargetedWriteTestApi(t, &iam_pb.S3ApiConfiguration{
 		Identities: []*iam_pb.Identity{{Name: "alice"}},

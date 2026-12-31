@@ -367,6 +367,51 @@ func TestIamApiDeleteUserPolicyAgainReachesTheOtherServers(t *testing.T) {
 	require.Equal(t, 1, store.updates)
 }
 
+// revokingStore revokes an access key of alice, as another server can, once a request
+// that has loaded the configuration reads the policies.
+type revokingStore struct {
+	*memory.MemoryStore
+	accessKey string
+}
+
+func (s *revokingStore) LoadInlinePolicies(ctx context.Context) (map[string]map[string]policy_engine.PolicyDocument, error) {
+	if accessKey := s.accessKey; accessKey != "" {
+		s.accessKey = ""
+		if err := s.MemoryStore.DeleteAccessKey(ctx, "alice", accessKey); err != nil {
+			return nil, err
+		}
+	}
+	return s.MemoryStore.LoadInlinePolicies(ctx)
+}
+
+// The delete of a policy that is not there writes the user as it is stored by then, not
+// as the request has loaded it, and this server reloads it too.
+func TestIamApiDeleteOfAMissingPolicyBringsNoKeyBack(t *testing.T) {
+	ctx := context.Background()
+	const accessKey = "AKIATESTFAKEKEY00001"
+	srv, cm, _ := iamApiServerWithCredentialManager()
+	srv.s3ApiConfig = &IamS3ApiConfigure{option: &IamServerOption{}, credentialManager: cm}
+	store := &revokingStore{MemoryStore: cm.Store.(*memory.MemoryStore)}
+	cm.Store = store
+	require.NoError(t, cm.CreateUser(ctx, &iam_pb.Identity{Name: "alice", Credentials: []*iam_pb.Credential{{AccessKey: accessKey, SecretKey: "secret"}}}))
+	require.NoError(t, srv.iam.LoadS3ApiConfigurationFromCredentialManager())
+	_, _, found := srv.iam.LookupByAccessKey(accessKey)
+	require.True(t, found)
+
+	store.accessKey = accessKey
+	form := url.Values{"Action": {"DeleteUserPolicy"}, "UserName": {"alice"}, "PolicyName": {"p"}}
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rr := httptest.NewRecorder()
+	srv.DoActions(rr, req)
+	require.Equal(t, http.StatusNotFound, rr.Code, rr.Body.String())
+	alice, err := store.GetUser(ctx, "alice")
+	require.NoError(t, err)
+	require.Empty(t, alice.Credentials)
+	_, _, found = srv.iam.LookupByAccessKey(accessKey)
+	require.False(t, found)
+}
+
 func TestIamApiUpdateUserRenameTargeted(t *testing.T) {
 	srv, cm, counter, _ := targetedIamApiServer()
 	ctx := context.Background()

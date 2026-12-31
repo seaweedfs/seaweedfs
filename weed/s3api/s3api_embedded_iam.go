@@ -114,6 +114,22 @@ func (e *EmbeddedIamApi) persistIdentity(ctx context.Context, s3cfg *iam_pb.S3Ap
 	return e.credentialManager.UpdateUser(ctx, userName, ident)
 }
 
+// republishIdentity writes a user as it is stored by now, which brings the other S3 servers
+// up to date, and reloads this one.
+func (e *EmbeddedIamApi) republishIdentity(ctx context.Context, userName string) error {
+	stored, err := e.credentialManager.GetUser(ctx, userName)
+	if err != nil {
+		return err
+	}
+	if err := e.credentialManager.UpdateUser(ctx, userName, stored); err != nil {
+		return err
+	}
+	if err := e.ReloadConfiguration(); err != nil {
+		glog.Errorf("Failed to reload IAM configuration: %v", err)
+	}
+	return nil
+}
+
 // persistGroup writes the one group a handler changed in s3cfg through the credential manager.
 func (e *EmbeddedIamApi) persistGroup(ctx context.Context, s3cfg *iam_pb.S3ApiConfiguration, groupName string) error {
 	for _, g := range s3cfg.Groups {
@@ -1673,10 +1689,6 @@ func (e *EmbeddedIamApi) DeleteUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, valu
 				return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
 			}
 			if !slices.Contains(policyNames, policyName) {
-				// A delete that failed in its last write may not have reached the other S3 servers.
-				if err := persist(); err != nil {
-					return resp, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
-				}
 				return resp, &iamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf("the user policy with name %s cannot be found", policyName)}
 			}
 
@@ -3411,6 +3423,12 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 		var iamErr *iamError
 		response, iamErr = e.DeleteUserPolicy(s3cfg, values, persist)
 		if iamErr != nil {
+			// An earlier delete that failed in its last write may not have reached every S3 server.
+			if iamErr.Code == iam.ErrCodeNoSuchEntityException && e.canPersistIdentity(skipPersist, userName) {
+				if err := e.republishIdentity(ctx, userName); err != nil && !errors.Is(err, credential.ErrUserNotFound) {
+					return nil, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
+				}
+			}
 			return nil, iamErr
 		}
 		// Again, now for the other S3 servers: they read the policies when they get the identity.

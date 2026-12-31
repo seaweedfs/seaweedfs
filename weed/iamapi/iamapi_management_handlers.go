@@ -614,12 +614,6 @@ func (iama *IamApiServer) DeleteUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, val
 	// Without this policy there is nothing to delete, and the user keeps its actions,
 	// which can be from elsewhere.
 	if _, found := policies.InlinePolicies[userName][policyName]; !found {
-		// A delete that failed in its last write may not have reached the other S3 servers.
-		if cm := iama.targetedCredentialManager(userName); cm != nil {
-			if err := persistIdentity(context.Background(), cm, s3cfg, userName); err != nil {
-				return resp, &IamError{Code: s3api.CredentialErrToIamErrCode(err), Error: err}
-			}
-		}
 		return resp, &IamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf("the user policy with name %s cannot be found", policyName)}
 	}
 	delete(policies.InlinePolicies[userName], policyName)
@@ -1412,6 +1406,22 @@ func persistIdentity(ctx context.Context, cm *credential.CredentialManager, s3cf
 	return cm.UpdateUser(ctx, userName, ident)
 }
 
+// republishIdentity writes a user as it is stored by now, which brings the S3 servers up to
+// date, and reloads this one.
+func (iama *IamApiServer) republishIdentity(ctx context.Context, cm *credential.CredentialManager, userName string) error {
+	stored, err := cm.GetUser(ctx, userName)
+	if err != nil {
+		return err
+	}
+	if err := cm.UpdateUser(ctx, userName, stored); err != nil {
+		return err
+	}
+	if err := iama.iam.LoadS3ApiConfigurationFromCredentialManager(); err != nil {
+		glog.Warningf("Failed to reload IAM configuration: %v", err)
+	}
+	return nil
+}
+
 // persistGroupAction writes the one group that a group action changed in s3cfg through the
 // credential manager. It does nothing and returns false for the other actions.
 func persistGroupAction(ctx context.Context, cm *credential.CredentialManager, s3cfg *iam_pb.S3ApiConfiguration, values url.Values) (bool, error) {
@@ -1781,6 +1791,12 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 		var err *IamError
 		response, err = iama.DeleteUserPolicy(s3cfg, values)
 		if err != nil {
+			// An earlier delete that failed in its last write may not have reached every server.
+			if cm := iama.targetedCredentialManager(userName); cm != nil && err.Code == iam.ErrCodeNoSuchEntityException {
+				if republishErr := iama.republishIdentity(r.Context(), cm, userName); republishErr != nil && !errors.Is(republishErr, credential.ErrUserNotFound) {
+					err = &IamError{Code: s3api.CredentialErrToIamErrCode(republishErr), Error: republishErr}
+				}
+			}
 			writeIamErrorResponse(w, r, reqID, err)
 			return
 		}
