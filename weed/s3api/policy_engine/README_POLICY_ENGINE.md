@@ -360,8 +360,11 @@ The policy engine provides a seamless upgrade path from SeaweedFS's existing sim
 | `aws:SecureTransport` | Require HTTPS |
 | `aws:CurrentTime` | Time-based access control |
 | `s3:ExistingObjectTag/<key>` | Tag-based access control for existing objects |
-| `s3:RequestObjectTag/<key>` | Tag conditions on the tags a PUT request sets |
-| `s3:RequestObjectTagKeys` | The set of tag keys a PUT request sets |
+| `s3:RequestObjectTag/<key>` | Tag conditions on the tags a request sets, in `X-Amz-Tagging` or with PutObjectTagging |
+| `s3:RequestObjectTagKeys` | The set of tag keys a request sets |
+| `s3:object-lock-mode`, `s3:object-lock-retain-until-date`, `s3:object-lock-remaining-retention-days` | The retention a request sets, in the headers of an upload or with PutObjectRetention |
+| `s3:object-lock-legal-hold` | The legal hold a request sets, `ON` or `OFF` |
+| `s3:VersionId` | The object version a request names |
 | Wildcard Patterns | Support for `*` and `?` in actions and resources |
 | Principal Matching | `*`, account IDs, and user ARNs |
 
