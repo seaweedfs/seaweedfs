@@ -204,6 +204,60 @@ func TestVersionListingWithAPointerToAnObjectNamedLikeAVersion(t *testing.T) {
 	}
 }
 
+// The key "a.versions/v_<id>" can have the id of a version of "a", whose file its object
+// then replaced. The file may also be gone.
+func TestPointerToAVersionThatIsGone(t *testing.T) {
+	const versionsDir = "/buckets/b/a" + s3_constants.VersionsFolder
+	now := time.Now().Add(-time.Hour)
+	id, gone := invertedVersionId(now), invertedVersionId(now.Add(time.Minute))
+	replaced := &filer_pb.Entry{Name: "v_" + gone, Attributes: &filer_pb.FuseAttributes{Mtime: now.Add(time.Minute).Unix()}, Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null")}}
+	for name, tc := range map[string]struct {
+		nullTime time.Time
+		file     *filer_pb.Entry
+		want     string
+	}{
+		"replaced, older null object": {now.Add(-time.Hour), replaced, id},
+		"replaced, newer null object": {now.Add(time.Second), replaced, "null"},
+		"no file, older null object":  {now.Add(-time.Hour), nil, id},
+	} {
+		t.Run(name, func(t *testing.T) {
+			folder := &filer_pb.Entry{Name: "a.versions", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+				s3_constants.ExtLatestVersionIdKey:       []byte(gone),
+				s3_constants.ExtLatestVersionFileNameKey: []byte("v_" + gone),
+			}}
+			f := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{
+				"/buckets/b":             {Name: "b", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{s3_constants.ExtVersioningKey: []byte(s3_constants.VersioningEnabled)}},
+				"/buckets/b/a":           {Name: "a", Attributes: &filer_pb.FuseAttributes{Mtime: tc.nullTime.Unix()}},
+				versionsDir:              folder,
+				versionsDir + "/v_" + id: {Name: "v_" + id, Attributes: &filer_pb.FuseAttributes{Mtime: now.Unix()}, Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(id)}},
+			}}
+			if tc.file != nil {
+				f.entries[versionsDir+"/v_"+gone] = tc.file
+			}
+			s3a := newPutTestServer(t, startFakeFiler(t, f))
+			page, err := s3a.listObjectVersions("b", "", "", "", "", 1000)
+			require.NoError(t, err)
+			latest := map[string]bool{}
+			for _, e := range page.Entries {
+				if e.Version != nil && e.Version.Key == "a" {
+					latest[e.Version.VersionId] = e.Version.IsLatest
+				}
+			}
+			require.Equal(t, map[string]bool{id: tc.want == id, "null": tc.want == "null"}, latest)
+			listed, err := s3a.getLatestVersionEntryFromDirectoryEntry("b", "a", folder, false)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, versionIdOrNull(listed))
+			// asked before a read, which repairs the pointer
+			current, err := s3a.isCurrentLatestVersion("b", "a", id)
+			require.NoError(t, err)
+			require.Equal(t, tc.want == id, current)
+			read, err := s3a.getLatestObjectVersion("b", "a")
+			require.NoError(t, err)
+			require.Equal(t, tc.want, versionIdOrNull(read))
+		})
+	}
+}
+
 // A version written outside the normal PUT path has its id only in its name. A listing
 // has it, as a GET does.
 func TestVersionListingHasAVersionWithoutAnIdAttribute(t *testing.T) {

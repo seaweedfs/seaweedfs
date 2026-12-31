@@ -1373,11 +1373,10 @@ func (s3a *S3ApiServer) latestPointerVersionId(versionsEntry *filer_pb.Entry) st
 }
 
 // pointsToAnotherKey reports whether the file in versionsDir that a latest pointer names
-// is there but holds no version: it is the object of another key. A name with a generated
-// id is that of a version, so only another one has the file read.
+// is there but holds no version: it is the object of another key.
 func pointsToAnotherKey(getEntry func(dir, name string) (*filer_pb.Entry, error), versionsDir string, versionsEntry *filer_pb.Entry) (bool, error) {
 	name := string(versionsEntry.GetExtended()[s3_constants.ExtLatestVersionFileNameKey])
-	if name == "" || s3lifecycle.VersionIDOfFile(name, nil) != "" {
+	if name == "" {
 		return false, nil
 	}
 	file, err := getEntry(versionsDir, name)
@@ -3145,8 +3144,9 @@ func (s3a *S3ApiServer) getLatestVersionEntryFromDirectoryEntry(bucket, object s
 
 	latestVersionId := string(latestVersionIdBytes)
 	another := s3a.latestPointerVersionId(versionsDirEntry) == ""
-	if !another {
-		// Without an answer the cached metadata stands, as with a pointer to a version.
+	if !another && s3lifecycle.VersionIDOfFile(string(versionsDirEntry.Extended[s3_constants.ExtLatestVersionFileNameKey]), nil) == "" {
+		// Only a name without a generated id has its file read: a listing asks for many keys.
+		// Without an answer the cached metadata stands.
 		another, _ = pointsToAnotherKey(s3a.getEntry, s3a.bucketDir(bucket)+"/"+normalizedObject+s3_constants.VersionsFolder, versionsDirEntry)
 	}
 	if another {
@@ -3226,6 +3226,9 @@ func (s3a *S3ApiServer) getLatestVersionEntryFromDirectoryEntry(bucket, object s
 			return s3a.recoverLatestListEntryByScan(bucket, normalizedObject, nullVersionIsLatest(versionsDirEntry))
 		}
 		return nil, fmt.Errorf("failed to get latest version file %s: %w", latestVersionPath, err)
+	}
+	if versionIdFromEntry(latestVersionEntry) == "" {
+		return s3a.recoverLatestListEntryByScan(bucket, normalizedObject, nullVersionIsLatest(versionsDirEntry))
 	}
 
 	// Check if this is a delete marker (should not be shown in regular list)
