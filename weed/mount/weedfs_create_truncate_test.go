@@ -82,6 +82,7 @@ func newTruncatingCreate(t *testing.T, flags uint32) (wfs *WFS, fh *FileHandle, 
 		InHeader: fuse.InHeader{Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}},
 		Flags:    flags,
 	})
+	fh.fhs[fh.fh] = flags&syscall.O_APPEND != 0
 	return wfs, fh, fake, mine
 }
 
@@ -215,6 +216,13 @@ func TestCreateThatWroteNothingGoesOnWithAPeersFile(t *testing.T) {
 		}, true},
 		{"an empty file, with O_APPEND", touch | syscall.O_APPEND, peerFile(empty), nil, true},
 		{"a file with content, with O_APPEND", touch | syscall.O_APPEND, peerFile(nil), nil, false},
+		{"a file with content, opened again with O_APPEND", touch, peerFile(nil), func(wfs *WFS, fh *FileHandle) {
+			wfs.fhMap.AcquireFileHandle(wfs, fh.inode, nil, 0, 0, true)
+		}, false},
+		{"a file with content, that open closed", touch, peerFile(nil), func(wfs *WFS, fh *FileHandle) {
+			_, open, _, _ := wfs.fhMap.AcquireFileHandle(wfs, fh.inode, nil, 0, 0, true)
+			wfs.fhMap.ReleaseByHandle(open)
+		}, true},
 		{"with O_EXCL", touch | syscall.O_EXCL, peerFile(nil), nil, false},
 		{"a file with another mode", touch, peerFile(func(e *filer_pb.Entry) { e.Attributes.FileMode = 0o666 }), nil, false},
 		{"a file of another user", touch, peerFile(func(e *filer_pb.Entry) { e.Attributes.Uid = 2001 }), nil, false},

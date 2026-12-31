@@ -1053,11 +1053,12 @@ func (wfs *WFS) createAgain(ctx context.Context, fh *FileHandle, request *filer_
 // have got it, and left it as it is. nil refuses the create.
 //
 // An open with O_TRUNC would have emptied it, and gets it only if that is done next,
-// see withEmptying. One with O_APPEND gets an empty file only: the kernel has it write
-// at the end that it knows, which is that of the file made here.
+// see withEmptying.
 //
 // The handle may have more opens than the one that made it. They were admitted by the
-// owner and the mode of the file made here, so the other one must have the same.
+// owner and the mode of the file made here, so the other one must have the same. If any
+// of them is O_APPEND, it must be empty as well: the kernel has that one write at the end
+// that it knows, which is that of the file made here.
 func (wfs *WFS) openStored(ctx context.Context, fh *FileHandle, request *filer_pb.CreateEntryRequest) (*filer_pb.Entry, *filer_pb.CreateEntryResponse) {
 	emptying, _ := ctx.Value(emptyingKey{}).(bool)
 	if fh.createFlags&syscall.O_EXCL != 0 || fh.createFlags&syscall.O_TRUNC != 0 && !emptying || wfs.option.WritebackCache {
@@ -1074,7 +1075,7 @@ func (wfs *WFS) openStored(ctx context.Context, fh *FileHandle, request *filer_p
 	if a, b := stored.GetAttributes(), request.Entry.GetAttributes(); a == nil || a.Uid != b.GetUid() || a.Gid != b.GetGid() || a.FileMode != b.GetFileMode() {
 		return nil, nil
 	}
-	if fh.createFlags&syscall.O_APPEND != 0 && filer.FileSize(stored) > 0 {
+	if filer.FileSize(stored) > 0 && wfs.fhMap.hasAppendOpen(fh) {
 		return nil, nil
 	}
 	glog.V(0).Infof("content flush %s: another client made a file here since the open, which wrote nothing; going on with that one", path)
