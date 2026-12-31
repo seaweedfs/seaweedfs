@@ -305,7 +305,7 @@ func TestProcedureStartInsideTheBarrierWaitIsReGranted(t *testing.T) {
 			break
 		}
 		// A slow disk held up its start.
-		t.Logf("the returning holder asked for the lease it got %v after the stop, which can be past the barrier: trying again", asked)
+		t.Logf("the returning holder first asked for its lease %v after the stop, which can be past the barrier: trying again", asked)
 	}
 	if last.IsZero() {
 		t.Fatal("started 40 s after the stop, the returning holder logged no renewal refused for the barrier")
@@ -342,10 +342,10 @@ func lastLogTime(d *daemon, s string) time.Time {
 	return last
 }
 
-// grantAskedAt is when d sent the renewal that got its first lease, or zero
-// when it logged no grant.
+// grantAskedAt is when d first asked for a lease, or zero when that request
+// did not get it (the grant after a failed one is logged as "re-granted").
 func grantAskedAt(d *daemon) time.Time {
-	_, ms, _ := strings.Cut(d.line(" at unix_ms="), " at unix_ms=")
+	_, ms, _ := strings.Cut(d.line("workspace lease: granted "), " at unix_ms=")
 	n, err := strconv.ParseInt(strings.TrimSpace(ms), 10, 64)
 	if err != nil {
 		return time.Time{}
