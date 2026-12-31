@@ -606,7 +606,7 @@ impl State {
                     };
                     if match &entry {
                         Some(e) => linked && e.hard_link_id == other.hard_link_id,
-                        None => linked || was_named,
+                        None => linked || was_named && link.is_empty(),
                     } {
                         return Ok(vec![file]);
                     }
@@ -4324,6 +4324,35 @@ mod setattr_tests {
             let bufs = st.bufs.lock().unwrap();
             let original: Vec<_> = bufs.values().map(|b| b.names.clone()).collect();
             assert_eq!(original, [BTreeSet::from(["/a".to_string()])]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_copy_renamed_here_does_not_share_writes_through_its_old_name() {
+        for told in [false, true] {
+            let (filer, mut st) = written_to_a().await;
+            let original = st.buffered("/a", 9).await.unwrap()[0];
+            if told {
+                tell_replaced(&st, linked("a", "other id"));
+            }
+            st.bufs
+                .lock()
+                .unwrap()
+                .get_mut(&original)
+                .unwrap()
+                .renamed("/a", "/c");
+            filer.put("/a", None);
+
+            // The original is still found by the name it had.
+            filer.put("/c", Some(linked("c", "id")));
+            assert_eq!(st.buffered("/a", 9).await.unwrap(), [original], "{told}");
+
+            filer.put("/c", Some(linked("c", "other id")));
+            let written = ask(&mut st, OP_WRITE, "/a", b"C").await;
+            assert_eq!(written.error, -libc::ENOENT, "{told}");
+            let bufs = st.bufs.lock().unwrap();
+            let names: Vec<_> = bufs.values().map(|b| b.names.clone()).collect();
+            assert_eq!(names, [BTreeSet::from(["/c".to_string()])]);
         }
     }
 
