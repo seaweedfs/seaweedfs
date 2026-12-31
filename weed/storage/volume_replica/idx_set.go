@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"time"
 
 	"google.golang.org/grpc"
 
+	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/idx"
@@ -76,7 +78,10 @@ func RequireCapacitySource(vid needle.VolumeId, loc wdclient.Location, capacityL
 // it is left out of the comparison, and the source must hold none of them. Any other
 // mismatch or a read error aborts. One replica skips the comparison. On match,
 // the source is prefer when eligible, else the first eligible replica.
-func SelectSourceIfIndexesMatch(grpcDialOption grpc.DialOption, vid needle.VolumeId, collection string, locations []wdclient.Location, prefer string, writer io.Writer) (wdclient.Location, error) {
+//
+// The other replicas are deleted once the source was used, so its data is read as
+// well: see intactSource.
+func SelectSourceIfIndexesMatch(ctx context.Context, grpcDialOption grpc.DialOption, vid needle.VolumeId, collection string, locations []wdclient.Location, prefer string, writer io.Writer) (wdclient.Location, error) {
 	if len(locations) == 0 {
 		return wdclient.Location{}, fmt.Errorf("no replicas available for volume %d", vid)
 	}
@@ -87,6 +92,22 @@ func SelectSourceIfIndexesMatch(grpcDialOption grpc.DialOption, vid needle.Volum
 		return locations[0], nil
 	}
 
+	views, err := compareReplicaIndexes(ctx, grpcDialOption, vid, collection, locations)
+	if err != nil {
+		return wdclient.Location{}, err
+	}
+	source, err := chooseSourceFromLiveNeedles(vid, views, prefer, writer)
+	if err != nil {
+		return wdclient.Location{}, err
+	}
+	return intactSource(vid, source, views, func(loc wdclient.Location) (map[types.NeedleId]bool, error) {
+		return damagedNeedles(ctx, grpcDialOption, vid, loc)
+	}, writer)
+}
+
+// compareReplicaIndexes returns the live needles of each replica, and which of them are
+// deletes that it missed.
+func compareReplicaIndexes(ctx context.Context, grpcDialOption grpc.DialOption, vid needle.VolumeId, collection string, locations []wdclient.Location) ([]replicaLiveIdx, error) {
 	views := make([]replicaLiveIdx, 0, len(locations))
 	var latest, replaced []*needle_map.MemDb
 	defer func() {
@@ -95,25 +116,25 @@ func SelectSourceIfIndexesMatch(grpcDialOption grpc.DialOption, vid needle.Volum
 		}
 	}()
 	for _, loc := range locations {
-		status := GetReplicaStatus(context.Background(), grpcDialOption, vid, loc)
+		status := GetReplicaStatus(ctx, grpcDialOption, vid, loc)
 		if status.Error != nil {
-			return wdclient.Location{}, fmt.Errorf("volume %d: replica status %s: %w", vid, loc.Url, status.Error)
+			return nil, fmt.Errorf("volume %d: replica status %s: %w", vid, loc.Url, status.Error)
 		}
-		data, err := copyReplicaIndex(context.Background(), grpcDialOption, vid, collection, loc.ServerAddress())
+		data, err := copyReplicaIndex(ctx, grpcDialOption, vid, collection, loc.ServerAddress())
 		if err != nil {
-			return wdclient.Location{}, fmt.Errorf("volume %d: read .idx from %s: %w", vid, loc.Url, err)
+			return nil, fmt.Errorf("volume %d: read .idx from %s: %w", vid, loc.Url, err)
 		}
 		db, earlier := needle_map.NewMemDb(), needle_map.NewMemDb()
 		if db == nil || earlier == nil {
-			return wdclient.Location{}, fmt.Errorf("failed to allocate in-memory needle DB")
+			return nil, fmt.Errorf("failed to allocate in-memory needle DB")
 		}
 		latest, replaced = append(latest, db), append(replaced, earlier)
 		if err := loadIndexHistory(data, db, earlier); err != nil {
-			return wdclient.Location{}, fmt.Errorf("volume %d: load .idx from %s: %w", vid, loc.Url, err)
+			return nil, fmt.Errorf("volume %d: load .idx from %s: %w", vid, loc.Url, err)
 		}
 		live, err := LiveNeedlesFromIndex(db)
 		if err != nil {
-			return wdclient.Location{}, fmt.Errorf("volume %d: walk .idx from %s: %w", vid, loc.Url, err)
+			return nil, fmt.Errorf("volume %d: walk .idx from %s: %w", vid, loc.Url, err)
 		}
 		views = append(views, replicaLiveIdx{loc: loc, live: live})
 	}
@@ -130,12 +151,82 @@ func SelectSourceIfIndexesMatch(grpcDialOption grpc.DialOption, vid needle.Volum
 		return meta, nil
 	})
 	if err != nil {
-		return wdclient.Location{}, err
+		return nil, err
 	}
 	for i := range views {
 		views[i].missed = missed[i]
 	}
-	return chooseSourceFromLiveNeedles(vid, views, prefer, writer)
+	return views, nil
+}
+
+// intactSource returns source if all its needles are intact. If some are damaged on its
+// disk, it returns a replica of which no needle is damaged that another one has intact,
+// or an error if there is none. A needle that is damaged on all of them is lost already.
+func intactSource(vid needle.VolumeId, source wdclient.Location, views []replicaLiveIdx, damagedOn func(wdclient.Location) (map[types.NeedleId]bool, error), writer io.Writer) (wdclient.Location, error) {
+	damaged := make(map[string]map[types.NeedleId]bool)
+	read := func(loc wdclient.Location) (err error) {
+		if damaged[loc.Url], err = damagedOn(loc); err != nil {
+			err = fmt.Errorf("volume %d: read the needles on %s: %w", vid, loc.Url, err)
+		}
+		return err
+	}
+	if err := read(source); err != nil {
+		return wdclient.Location{}, err
+	}
+	if len(damaged[source.Url]) == 0 {
+		return source, nil
+	}
+	candidates := []wdclient.Location{source}
+	for _, view := range views {
+		if view.loc.Url == source.Url {
+			continue
+		}
+		if err := read(view.loc); err != nil {
+			return wdclient.Location{}, err
+		}
+		if len(view.missed) == 0 {
+			candidates = append(candidates, view.loc)
+		}
+	}
+	intactElsewhere := func(id types.NeedleId) bool {
+		return slices.ContainsFunc(views, func(view replicaLiveIdx) bool { return !damaged[view.loc.Url][id] })
+	}
+	for _, loc := range candidates {
+		lost := 0
+		for id := range damaged[loc.Url] {
+			if intactElsewhere(id) {
+				lost++
+			}
+		}
+		if lost > 0 {
+			if writer != nil {
+				fmt.Fprintf(writer, "volume %d: %d needle(s) are damaged on %s that another replica has intact; not using it\n", vid, lost, loc.Url)
+			}
+			continue
+		}
+		if writer != nil && len(damaged[loc.Url]) > 0 {
+			fmt.Fprintf(writer, "volume %d: %d needle(s) are damaged on every replica\n", vid, len(damaged[loc.Url]))
+		}
+		return loc, nil
+	}
+	return wdclient.Location{}, fmt.Errorf("volume %d: every replica has needles that are damaged and that another one has intact; refusing to use one of them, run volume.scrub -volumeId %d -repair first", vid, vid)
+}
+
+// damagedNeedles returns the live needles of a replica whose data on the disk is damaged.
+// The volume server reads the whole volume for it. One of an earlier version names none.
+func damagedNeedles(ctx context.Context, grpcDialOption grpc.DialOption, vid needle.VolumeId, loc wdclient.Location) (damaged map[types.NeedleId]bool, err error) {
+	err = operation.WithVolumeServerClient(false, loc.ServerAddress(), grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
+		res, err := client.ScrubVolume(ctx, &volume_server_pb.ScrubVolumeRequest{
+			Mode:      volume_server_pb.VolumeScrubMode_FULL,
+			VolumeIds: []uint32{uint32(vid)},
+		})
+		damaged = make(map[types.NeedleId]bool)
+		for _, n := range res.GetBrokenNeedles() {
+			damaged[types.NeedleId(n.NeedleId)] = true
+		}
+		return err
+	})
+	return damaged, err
 }
 
 // loadIndexHistory loads .idx rows into latest as ReadReplicaIndex does, and

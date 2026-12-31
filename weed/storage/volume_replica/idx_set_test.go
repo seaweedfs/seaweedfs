@@ -2,6 +2,7 @@ package volume_replica
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -107,7 +108,7 @@ func TestLiveNeedlesFromIndex_SkipsDeleted(t *testing.T) {
 
 func TestSelectSourceIfIndexesMatch_SingleReplica(t *testing.T) {
 	loc := wdclient.Location{Url: "127.0.0.1:8080"}
-	got, err := SelectSourceIfIndexesMatch(nil, needle.VolumeId(7), "", []wdclient.Location{loc}, "other", io.Discard)
+	got, err := SelectSourceIfIndexesMatch(t.Context(), nil, needle.VolumeId(7), "", []wdclient.Location{loc}, "other", io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,7 +118,7 @@ func TestSelectSourceIfIndexesMatch_SingleReplica(t *testing.T) {
 }
 
 func TestSelectSourceIfIndexesMatch_NoReplicas(t *testing.T) {
-	_, err := SelectSourceIfIndexesMatch(nil, needle.VolumeId(7), "", nil, "", io.Discard)
+	_, err := SelectSourceIfIndexesMatch(t.Context(), nil, needle.VolumeId(7), "", nil, "", io.Discard)
 	if err == nil {
 		t.Fatal("expected error for empty replica list")
 	}
@@ -586,5 +587,57 @@ func TestSubtractNeedleIds(t *testing.T) {
 	want := []types.NeedleId{1, 3, 8}
 	if !EqualLiveNeedleSets(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+// The caller deletes all replicas but the source: a needle that is damaged there and
+// intact on another one is lost.
+func TestIntactSource(t *testing.T) {
+	replicaC := wdclient.Location{Url: "127.0.0.1:8082"}
+	type ids = []types.NeedleId
+	for _, tc := range []struct {
+		name    string
+		damaged map[string]ids // of the source, replicaA, and of the others
+		missedB ids
+		want    string // "" for an error
+		read    int
+	}{
+		{"intact", map[string]ids{replicaB.Url: {1}}, nil, replicaA.Url, 1},
+		{"intact on another one", map[string]ids{replicaA.Url: {1, 2}, replicaC.Url: {1}}, nil, replicaB.Url, 3},
+		{"the next one is damaged as well", map[string]ids{replicaA.Url: {1}, replicaB.Url: {2}}, nil, replicaC.Url, 3},
+		{"lost on all", map[string]ids{replicaA.Url: {1}, replicaB.Url: {1}, replicaC.Url: {1, 2}}, nil, replicaA.Url, 3},
+		{"fewest on another one", map[string]ids{replicaA.Url: {1, 2}, replicaB.Url: {1, 3}, replicaC.Url: {1}}, nil, replicaC.Url, 3},
+		{"each has some that others lack", map[string]ids{replicaA.Url: {1}, replicaB.Url: {2}, replicaC.Url: {3}}, nil, "", 3},
+		{"the intact one missed a delete", map[string]ids{replicaA.Url: {1}, replicaC.Url: {1}}, ids{9}, "", 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			views := []replicaLiveIdx{{loc: replicaA}, {loc: replicaB, missed: tc.missedB}, {loc: replicaC}}
+			read := 0
+			var output bytes.Buffer
+			got, err := intactSource(7, replicaA, views, func(loc wdclient.Location) (map[types.NeedleId]bool, error) {
+				read++
+				damaged := make(map[types.NeedleId]bool)
+				for _, id := range tc.damaged[loc.Url] {
+					damaged[id] = true
+				}
+				return damaged, nil
+			}, &output)
+			if got.Url != tc.want || (err == nil) != (tc.want != "") {
+				t.Errorf("source %q, %v, want %q; %s", got.Url, err, tc.want, output.String())
+			}
+			if err != nil && !strings.Contains(err.Error(), "volume.scrub -volumeId 7 -repair") {
+				t.Errorf("the error does not tell what to do: %v", err)
+			}
+			if read != tc.read {
+				t.Errorf("read %d replicas, want %d", read, tc.read)
+			}
+		})
+	}
+
+	unreadable := errors.New("connection lost")
+	if _, err := intactSource(7, replicaA, []replicaLiveIdx{{loc: replicaA}, {loc: replicaB}}, func(wdclient.Location) (map[types.NeedleId]bool, error) {
+		return nil, unreadable
+	}, io.Discard); !errors.Is(err, unreadable) {
+		t.Errorf("a source that cannot be read: %v", err)
 	}
 }
