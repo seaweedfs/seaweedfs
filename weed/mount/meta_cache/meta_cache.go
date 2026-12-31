@@ -1503,6 +1503,25 @@ func (mc *MetaCache) DeleteEntry(ctx context.Context, fp util.FullPath) (err err
 func (mc *MetaCache) DropUnstored(ctx context.Context, fp util.FullPath, inode uint64) bool {
 	mc.Lock()
 	defer mc.Unlock()
+	return mc.dropUnstoredLocked(ctx, fp, inode)
+}
+
+// MoveUnstored puts entry at its path, for a file that only this mount has yet: another
+// client renamed the directory it is in, and no event tells of a file that no filer has.
+// What its create put at from goes, if that is there still. An entry that is at the new
+// path already is another file's, and stays.
+func (mc *MetaCache) MoveUnstored(ctx context.Context, from util.FullPath, entry *filer.Entry) error {
+	mc.Lock()
+	defer mc.Unlock()
+	mc.dropUnstoredLocked(ctx, from, entry.Attr.Inode)
+	if there, err := mc.localStore.FindEntry(ctx, entry.FullPath); err == nil && there != nil {
+		return nil
+	}
+	return mc.doInsertEntry(ctx, entry, 0)
+}
+
+// dropUnstoredLocked is DropUnstored for a caller that holds the lock.
+func (mc *MetaCache) dropUnstoredLocked(ctx context.Context, fp util.FullPath, inode uint64) bool {
 	entry, err := mc.localStore.FindEntry(ctx, fp)
 	if err != nil || entry == nil || entry.Attr.Inode != inode {
 		return false

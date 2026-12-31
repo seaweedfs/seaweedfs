@@ -1533,6 +1533,9 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 		// event is about its file is for the handle to tell.
 		handled, replacedInode, detached = wfs.invalidateOpenFileHandle(invalidation)
 	}
+	if invalidation.RenamedTo != "" && invalidation.WasDirectory {
+		wfs.followDirectories()
+	}
 	if !handled && invalidation.RenamedTo == "" && len(invalidation.LiveHardLinkId) > 0 {
 		// Otherwise the next open by nodeid resolves to the deleted name. It
 		// stays if a newer stored entry shows the file has it again.
