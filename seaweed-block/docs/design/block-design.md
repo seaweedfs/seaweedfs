@@ -237,7 +237,7 @@ stateDiagram-v2
 
 This section is the replication engine as a core component. Kubernetes volumes use it when their StorageClass sets `replicationFactor` to 2 or 3 (the default is 1); agent workspaces do not use it (they run RF=1). The product view (StorageClass and Helm settings, failure detection, the promotion gate, multipath, readiness) is in the [Kubernetes block design](kubernetes-block-design.md).
 
-**Shipping.** The primary writes locally first, then ships each write to every replica in LSN order (`core/replication/volume.go` `OnLocalWrite`), through a per-peer FIFO.
+**Shipping.** The primary writes locally first, then ships each write to every replica in LSN order (`core/replication/volume.go` `OnLocalWrite`), through a per-peer FIFO. A write is sent from memory. The log is read only for what the FIFO did not bring: a gap below a write, or a debt that nothing reduces for 8 ticks of 5 ms (`core/transport/wal_shipper.go` `driveLocked`, `tick`).
 
 **Durable acknowledgement.** `ReplicationVolume.Sync` enqueues a barrier for the target LSN on every peer queue, runs the local `fsync` in parallel, and judges the result by mode (`core/replication/durability.go`):
 - `best_effort`: the local `fsync` is enough; a failed peer barrier degrades that peer;
