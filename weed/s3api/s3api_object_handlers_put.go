@@ -2365,12 +2365,14 @@ func mapChunkedUploadErrorToS3Error(reqCtx context.Context, err error) s3err.Err
 	case strings.Contains(err.Error(), s3err.ErrMsgContentSha256Mismatch):
 		return s3err.ErrContentSHA256Mismatch
 	case strings.Contains(err.Error(), s3err.ErrMsgPayloadChecksumMismatch):
-		return s3err.ErrInvalidDigest
+		// boto3 sends the body again after this one, not after InvalidDigest.
+		return s3err.ErrBadDigest
 	case strings.Contains(err.Error(), s3err.ErrMsgChunkSignatureMismatch):
 		return s3err.ErrSignatureDoesNotMatch
-	case errors.Is(err, operation.ErrTruncatedBody), errors.Is(err, errDecodedLengthShort):
+	case errors.Is(err, operation.ErrTruncatedBody), errors.Is(err, errDecodedLengthShort), errors.Is(err, errMalformedEncoding):
 		return s3err.ErrIncompleteBody
-	case errors.Is(err, errDecodedLengthExceeded), errors.Is(err, errTrailerTooLong):
+	case errors.Is(err, errDecodedLengthExceeded), errors.Is(err, errTrailerTooLong),
+		strings.Contains(err.Error(), s3err.ErrMsgChecksumAlgorithmMismatch):
 		return s3err.ErrInvalidRequest
 	case operation.IsUploadOverloaded(err), errors.Is(err, operation.ErrUploadStalled), errors.Is(err, operation.ErrChunkTimedOut):
 		// The volumes are short of upload budget, a stalled write used up its

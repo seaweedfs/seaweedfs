@@ -45,9 +45,19 @@ func TestMapChunkedUploadErrorToS3Error(t *testing.T) {
 			want: s3err.ErrInternalError,
 		},
 		{
-			name: "payload checksum mismatch maps to InvalidDigest",
+			name: "payload checksum mismatch maps to BadDigest",
 			err:  errors.New(s3err.ErrMsgPayloadChecksumMismatch),
-			want: s3err.ErrInvalidDigest,
+			want: s3err.ErrBadDigest,
+		},
+		{
+			name: "malformed aws-chunked body maps to IncompleteBody",
+			err:  fmt.Errorf("read chunk at offset %d (got %d bytes): %w", 0, 0, errLineTooLong),
+			want: s3err.ErrIncompleteBody,
+		},
+		{
+			name: "trailer with another checksum than announced maps to InvalidRequest",
+			err:  fmt.Errorf("read chunk at offset %d (got %d bytes): %w", 0, 0, errors.New(s3err.ErrMsgChecksumAlgorithmMismatch)),
+			want: s3err.ErrInvalidRequest,
 		},
 		{
 			// A signed aws-chunked stream with a missing or wrong chunk or
