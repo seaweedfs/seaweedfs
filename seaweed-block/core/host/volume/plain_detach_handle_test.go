@@ -157,7 +157,7 @@ func TestAStopDuringARunningManualCutWaitsAndKeepsRising(t *testing.T) {
 }
 
 // With no manual cut running, a stop preempts the running scheduled cut (the
-// provider cancels it; its staged uploads are reused by the stop's final cut).
+// provider cancels it; the stop's final cut uploads its chunks again).
 func TestAStopPreemptsARunningScheduledCut(t *testing.T) {
 	p := newDetachHandleProvider()
 	c := detachControl(p)
