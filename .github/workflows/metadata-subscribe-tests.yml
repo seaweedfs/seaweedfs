@@ -37,7 +37,9 @@ env:
 jobs:
   metadata-subscribe-integration:
     name: Metadata Subscribe Integration Tests
-    runs-on: ubuntu-24.04
+    # Pushes to master run on our own machines, see .github/OWN_RUNNERS.md.
+    # Pull requests always stay on GitHub-hosted runners.
+    runs-on: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && vars.MASTER_PUSH_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 20
     
     steps:
