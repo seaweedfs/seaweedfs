@@ -100,6 +100,52 @@ type PolicyDocument struct {
 	Statement []Statement `json:"Statement"`
 }
 
+// UnmarshalJSON implements json.Unmarshaler for PolicyDocument
+func (d *PolicyDocument) UnmarshalJSON(data []byte) error {
+	return d.unmarshal(data, false)
+}
+
+// unmarshal decodes a policy document whose Statement is a list, or a single
+// statement without one, as AWS takes it too. strict makes an element that no
+// policy has an error.
+func (d *PolicyDocument) unmarshal(data []byte, strict bool) error {
+	decode := func(data []byte, v any) error {
+		decoder := json.NewDecoder(bytes.NewReader(data))
+		if strict {
+			decoder.DisallowUnknownFields()
+		}
+		return decoder.Decode(v)
+	}
+	var document struct {
+		Version, Id string
+		Statement   occurrences
+	}
+	if err := decode(data, &document); err != nil {
+		return err
+	}
+	*d = PolicyDocument{Version: document.Version, Id: document.Id}
+	if len(document.Statement) == 0 {
+		return nil
+	}
+	if strict && len(document.Statement) > 1 {
+		return errors.New("more than one Statement element")
+	}
+	statement := document.Statement[len(document.Statement)-1]
+	if bytes.HasPrefix(statement, []byte("{")) {
+		d.Statement = make([]Statement, 1)
+		return decode(statement, &d.Statement[0])
+	}
+	return decode(statement, &d.Statement)
+}
+
+// occurrences has every value of an element, of which encoding/json keeps the last.
+type occurrences []json.RawMessage
+
+func (o *occurrences) UnmarshalJSON(value []byte) error {
+	*o = append(*o, bytes.Clone(value))
+	return nil
+}
+
 // SubmittedPolicy is a policy that a caller sends. An element that no policy has
 // is an error in it, as in AWS: dropped like in a stored policy, a misspelt
 // Condition would leave a statement that allows more than its author wrote.
@@ -107,9 +153,7 @@ type SubmittedPolicy struct{ PolicyDocument }
 
 // UnmarshalJSON implements json.Unmarshaler for SubmittedPolicy
 func (p *SubmittedPolicy) UnmarshalJSON(data []byte) error {
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&p.PolicyDocument); err != nil {
+	if err := p.PolicyDocument.unmarshal(data, true); err != nil {
 		return errors.New(strings.TrimPrefix(err.Error(), "json: "))
 	}
 	return nil
