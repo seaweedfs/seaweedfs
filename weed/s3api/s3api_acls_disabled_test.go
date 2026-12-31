@@ -191,7 +191,8 @@ func TestGrantsOthers(t *testing.T) {
 		"a group":         {[]*s3.Grant{grant("owner", ""), grant("", s3_constants.GranteeGroupAllUsers)}, true},
 		"a group beside the id of the owner": {[]*s3.Grant{{Permission: aws.String(s3_constants.PermissionRead), Grantee: &s3.Grantee{
 			Type: aws.String(s3_constants.GrantTypeGroup), ID: aws.String("owner"), URI: aws.String(s3_constants.GranteeGroupAllUsers)}}}, true},
-		"no grantee": {[]*s3.Grant{nil, {}}, false},
+		"no permission": {[]*s3.Grant{{Grantee: grant("alice", "").Grantee}}, false},
+		"no grantee":    {[]*s3.Grant{nil, {}}, false},
 	} {
 		assert.Equal(t, tc.want, grantsOthers(tc.grants, "owner"), name)
 	}

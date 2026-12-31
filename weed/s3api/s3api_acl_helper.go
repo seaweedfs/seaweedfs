@@ -398,10 +398,11 @@ func buildAccessControlList(accountManager AccountManager, grants []*s3.Grant, o
 	return acl
 }
 
-// grantsOthers reports whether grants name anyone but the owner.
+// grantsOthers reports whether grants give anyone but the owner access, which
+// one that an earlier version stored without a permission does not.
 func grantsOthers(grants []*s3.Grant, ownerId string) bool {
 	return slices.ContainsFunc(grants, func(grant *s3.Grant) bool {
-		return grant != nil && grant.Grantee != nil &&
+		return grant != nil && grant.Grantee != nil && grant.Permission != nil &&
 			(aws.StringValue(grant.Grantee.Type) != s3_constants.GrantTypeCanonicalUser || aws.StringValue(grant.Grantee.ID) != ownerId)
 	})
 }
