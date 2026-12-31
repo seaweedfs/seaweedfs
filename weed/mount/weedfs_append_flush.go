@@ -270,7 +270,7 @@ func (wfs *WFS) joinCreatedFile(ctx context.Context, fh *FileHandle, dir, name s
 		if pending == 0 {
 			return true, nil
 		}
-		reapplyPendingAttrs(fh, &filer_pb.Entry{}, own, pending, false)
+		reapplyPendingAttrs(fh, &filer_pb.Entry{}, own, pending, baseMark{})
 		return true, &flushAgainError{refused: refusal}
 	}
 
@@ -281,7 +281,7 @@ func (wfs *WFS) joinCreatedFile(ctx context.Context, fh *FileHandle, dir, name s
 	fh.setAuthoritativeBase(stored)
 	fh.advanceEntryVersion(version.tsNs, version.signature)
 	if pending != 0 {
-		reapplyPendingAttrs(fh, &filer_pb.Entry{}, own, pending, false)
+		reapplyPendingAttrs(fh, &filer_pb.Entry{}, own, pending, baseMark{})
 	}
 	handled, err = wfs.flushAppendToFiler(ctx, fh, dir, name, commit, publication)
 	if fh.baseEntry.Load() == stored && !fh.appendUnsettled && fh.appendKept == nil {
@@ -353,7 +353,7 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 	}
 	var entry *filer_pb.Entry
 	fh.UpdateEntry(func(e *filer_pb.Entry) { entry = proto.Clone(e).(*filer_pb.Entry) })
-	pending, aclSet := fh.pendingAttrs, fh.markSince(base).aclSet
+	pending, mark := fh.pendingAttrs, fh.markSince(base)
 	tail, empty, err := appendedChunks(base, entry)
 	if empty {
 		// Nothing past the base: no bytes to place, only attributes, which
@@ -459,7 +459,7 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 		// Attribute changes made since the base go out after the record:
 		// the ordinary flush publishes them over the adopted entry, with no
 		// chunk of its own to place.
-		reapplyPendingAttrs(fh, base, entry, pending, aclSet)
+		reapplyPendingAttrs(fh, base, entry, pending, mark)
 		if err == nil {
 			return false, nil
 		}
@@ -482,8 +482,8 @@ const pendingMtimeSet uint32 = 1 << 30
 // wanted, the handle's entry before the append, onto the adopted entry, and
 // leaves the handle dirty for the ordinary flush that publishes them. Only the
 // extended attributes wanted changed over base are put back, so a peer's
-// changes to the others stay. aclSet: an access ACL was set over base.
-func reapplyPendingAttrs(fh *FileHandle, base, wanted *filer_pb.Entry, pending uint32, aclSet bool) {
+// changes to the others stay. mark is what the handle did over base.
+func reapplyPendingAttrs(fh *FileHandle, base, wanted *filer_pb.Entry, pending uint32, mark baseMark) {
 	w := wanted.GetAttributes()
 	fh.UpdateEntry(func(e *filer_pb.Entry) {
 		adopted := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{FileMode: e.Attributes.FileMode}, Extended: maps.Clone(e.Extended)}
@@ -519,10 +519,10 @@ func reapplyPendingAttrs(fh *FileHandle, base, wanted *filer_pb.Entry, pending u
 				}
 			}
 		}
-		mergeAccessACL(e, adopted, base, wanted, aclSet)
+		mergeAccessACL(e, adopted, base, wanted, mark)
 	})
-	if aclSet {
-		fh.markBase(func(m *baseMark) { m.aclSet = true })
+	if mark.aclSet || mark.aclRemoved {
+		fh.markBase(func(m *baseMark) { m.aclSet, m.aclRemoved = mark.aclSet, mark.aclRemoved })
 	}
 	fh.pendingAttrs = pending
 	fh.dirtyMetadata.Store(true)
@@ -544,7 +544,7 @@ func (wfs *WFS) settleAppend(ctx context.Context, fh *FileHandle, path util.Full
 	}
 	var wanted *filer_pb.Entry
 	fh.UpdateEntry(func(e *filer_pb.Entry) { wanted = proto.Clone(e).(*filer_pb.Entry) })
-	pending, aclSet := fh.pendingAttrs, fh.markSince(base).aclSet
+	pending, mark := fh.pendingAttrs, fh.markSince(base)
 	wrote := fh.dirtyContent || fh.nonAppendWrite
 	if wrote {
 		fh.givenUp.Add(1)
@@ -553,7 +553,7 @@ func (wfs *WFS) settleAppend(ctx context.Context, fh *FileHandle, path util.Full
 	wfs.dropKernelFileCache(fh.inode)
 	wfs.adoptAppendedEntry(fh, path, stored, version)
 	if pending != 0 {
-		reapplyPendingAttrs(fh, base, wanted, pending, aclSet)
+		reapplyPendingAttrs(fh, base, wanted, pending, mark)
 	}
 	if wrote {
 		return true, &appendOutcomeError{err: errors.New("bytes written after an append of unknown outcome are given up")}

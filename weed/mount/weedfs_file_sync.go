@@ -1360,7 +1360,7 @@ func (wfs *WFS) mergeOwnContent(stored, base, local, sent *filer_pb.Entry, mark 
 	}
 	merged, ok := mergeContentEntry(stored, base, local, sent, mark.truncatedTo, mark.rewrote)
 	if ok {
-		mergeAccessACL(merged, stored, base, local, mark.aclSet)
+		mergeAccessACL(merged, stored, base, local, mark)
 	}
 	return merged, ok
 }

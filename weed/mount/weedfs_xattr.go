@@ -329,6 +329,9 @@ func (wfs *WFS) RemoveXAttr(cancel <-chan struct{}, header *fuse.InHeader, attr 
 	}
 
 	if fh != nil {
+		if attr == accessACL {
+			fh.markBase(func(m *baseMark) { m.aclRemoved = true })
+		}
 		fh.pendingAttrs |= pendingXattr
 		fh.attrChanges++
 		fh.dirtyMetadata.Store(true)

@@ -137,17 +137,18 @@ func chmodACL(entry *filer_pb.Entry) {
 // mergeAccessACL gives merged the access ACL that goes with its permission
 // bits. It has what local, the handle's entry, changed over base, and otherwise
 // what is stored. An ACL set through the handle (aclSet) counts as it was set,
-// with its permission bits. Without one, local has the ACL of base, changed by a
-// chmod at most: the stored one takes its place and gets the chmod.
-func mergeAccessACL(merged, stored, base, local *filer_pb.Entry, aclSet bool) {
-	if aclSet {
+// with its permission bits. Without one, and unless it was removed (aclRemoved),
+// local has the ACL of base, changed by a chmod at most: the stored one takes its
+// place and gets the chmod.
+func mergeAccessACL(merged, stored, base, local *filer_pb.Entry, mark baseMark) {
+	if mark.aclSet {
 		merged.Attributes.FileMode = local.GetAttributes().GetFileMode()
 		retainXAttr(merged, local, accessACLKey)
 		return
 	}
 	acl, kept := local.GetExtended()[accessACLKey]
 	was := base.GetExtended()[accessACLKey]
-	if !kept && len(was) == minimalACLSize {
+	if !kept && !mark.aclRemoved && len(was) == minimalACLSize {
 		// A chmod dropped the one an older mount kept. Another one is a peer's.
 		if kept = !bytes.Equal(stored.GetExtended()[accessACLKey], was); !kept {
 			delete(merged.Extended, accessACLKey)

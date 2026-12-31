@@ -37,7 +37,7 @@ import (
 //	contentType                 crosses: the mime the next flush stamps.
 //	sinceBase                   crosses its scalars (truncatedTo, rewrote) when it still marks the
 //	                            current base; empty of failed-flush folds, sent chunks and sent
-//	                            entries. grew and aclSet do not cross: they make the handle dirty,
+//	                            entries. grew and those of the ACL do not cross: they make the handle dirty,
 //	                            and a dirty handle does not cross (an unlinked file's never flushes).
 //	sseStage, sseWriteErr       empty: local encrypted pages and failed sequences cannot cross.
 //	sseCreate                   empty: only the creator knows the exact revision it can roll back.

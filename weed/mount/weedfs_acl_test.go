@@ -373,6 +373,7 @@ func TestAccessACLAndAPeersChange(t *testing.T) {
 		{"chmod to the same of one an older mount kept, the peer set another", 0o644, plainACL(0o600), chmod(0o644), 0o644, bobsACL(6, 6, 0, 0, 0), 0o644, bobsACL(6, 6, 0, 4, 4)},
 		{"chmod of one an older mount kept", 0o644, plainACL(0o600), chmod(0o640), 0o644, plainACL(0o600), 0o640, nil},
 		{"chmod to the same of one an older mount kept", 0o644, plainACL(0o600), chmod(0o644), 0o644, plainACL(0o600), 0o644, nil},
+		{"removed one an older mount kept, the peer set another", 0o644, plainACL(0o600), remove, 0o674, kept, 0o674, nil},
 		{"removed one an older mount kept", 0o644, plainACL(0o600), remove, 0o644, plainACL(0o600), 0o644, nil},
 		{"chmod to the same, not yet in the ACL", 0o644, kept, chmod(0o644), 0o644, kept, 0o644, bobsACL(6, 7, 5, 4, 4)},
 		{"set, with the same mode, the peer's chmod", 0o664, nil, set(bobsACL(6, 6, 4, 6, 4)), 0o640, nil, 0o664, bobsACL(6, 6, 4, 6, 4)},
