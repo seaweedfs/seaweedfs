@@ -154,7 +154,8 @@ func (fs *FilerServer) lockRename(ctx context.Context, intention string, oldPath
 		if findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
 			return ctx, nil, renameSourceLookupError(oldPath, findErr)
 		}
-		if findErr == nil && entry.IsDirectory() {
+		// Where there is nothing, another filer may be moving a directory back.
+		if findErr != nil || entry.IsDirectory() {
 			if unlockMove, err = fs.lockDirectoryMove(ctx, intention, oldPath, newPath); err != nil {
 				return ctx, nil, err
 			}

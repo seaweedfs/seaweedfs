@@ -203,6 +203,27 @@ func TestDirectoryRenameLocksForAnotherStoreBelow(t *testing.T) {
 	}
 }
 
+// A name with nothing at it may be where another filer is moving a directory.
+func TestRenameOfAMissingNameWaitsForADirectoryMovedThere(t *testing.T) {
+	shared := newRenameTestStore()
+	shared.putDirectory("moved", 1)
+	h := newLinkingFilers(t, shared)
+	_, unlock, err := h.fsA.lockRename(context.Background(), "test", "/ckpt/moved", "/ckpt/old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	_, unlockSecond, err := h.fsB.lockRename(ctx, "test", "/ckpt/old", "/ckpt/new")
+	if err == nil {
+		unlockSecond()
+	}
+	if status.Code(err) != codes.DeadlineExceeded {
+		t.Errorf("the other filer's rename did not wait: %v", err)
+	}
+}
+
 // While the store does not say what is at a name of a rename, nobody knows
 // whether it needs the lock.
 func TestRenameIsRefusedWhenItsNamesCannotBeLookedUp(t *testing.T) {
