@@ -3,6 +3,7 @@ package mount
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,13 +21,23 @@ import (
 // resendFiler is appendFiler checking a resend as a filer that reports the
 // capability does, unless old is set: then it is an older filer, which reads
 // only chunks. The first refuse calls fail before they store anything, and the
-// next dropReplies replies are lost after the append is stored.
+// next dropReplies replies are lost after the append is stored. With
+// dropCreateReplies so are those of creates, stored or refused.
 type resendFiler struct {
 	*appendFiler
-	refuse      int32
-	refused     error
-	dropReplies int
-	old         bool
+	refuse            int32
+	refused           error
+	dropReplies       int
+	dropCreateReplies atomic.Bool
+	old               bool
+}
+
+func (s *resendFiler) CreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	resp, err := s.appendFiler.CreateEntry(ctx, req)
+	if s.dropCreateReplies.Load() {
+		return nil, status.Error(codes.DataLoss, "the reply is lost") // which is not retried for seconds
+	}
+	return resp, err
 }
 
 func (s *resendFiler) AppendToEntry(ctx context.Context, req *filer_pb.AppendToEntryRequest) (*filer_pb.AppendToEntryResponse, error) {
@@ -374,5 +385,57 @@ func TestKeptAppendAPeerEventShowsStoredTakesTheFilersOffset(t *testing.T) {
 	}
 	if !sameChunkIds(fh.GetEntry().GetEntry(), stored) || fh.dirtyMetadata.Load() {
 		t.Fatalf("handle holds %v (dirty %v), the filer %v", fh.GetEntry().GetEntry().GetChunks(), fh.dirtyMetadata.Load(), stored.Chunks)
+	}
+}
+
+// A periodic flush has sent the kept record too, and its answer was lost as well. That the
+// filer has the record is then no sign that the handle has cut it since: an event that shows
+// it leaves it in the handle's entry, and neither flush takes it out of the file.
+func TestKeptAppendThatAPeriodicFlushSentToo(t *testing.T) {
+	sleep := metadataFlushSleep
+	metadataFlushSleep = func(context.Context, time.Duration) {}
+	t.Cleanup(func() { metadataFlushSleep = sleep })
+	for i := range 8 {
+		merge, periodic, behind := i&1 != 0, i&2 != 0, i&4 != 0
+		t.Run(fmt.Sprintf("merge %v periodic %v behind a peer's %v", merge, periodic, behind), func(t *testing.T) {
+			wfs, fh, fake := newResendFlush(t)
+			wfs.option.ConcurrentWriteMerge = merge
+			if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+				t.Fatalf("the first fsync = %v, want OK", got)
+			}
+			writeRecordAt(t, fh, int64(fake.entry().Attributes.FileSize), laterRecord)
+			// Only with -concurrentWriteMerge does a handle with writes take a peer's before its next fsync.
+			want, heard := 4, merge || !behind
+			if behind { // the filer puts the record elsewhere than the handle has it
+				peerAppendsRecord(fake.appendFiler, "7,01637037d7", peerRecord)
+				want++
+			}
+			fake.dropReplies = appendResendAttempts
+			if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
+				t.Fatalf("fsync = %v, want EIO", got)
+			}
+			fake.dropCreateReplies.Store(true)
+			if err := wfs.flushFileMetadata(fh); err == nil {
+				t.Fatal("the periodic flush got an answer")
+			}
+			fake.dropCreateReplies.Store(false)
+
+			stored := fake.entry()
+			wfs.invalidateOpenFileHandle(meta_cache.EntryInvalidation{Path: util.FullPath("/dir/file"), Entry: fake.entry(), TsNs: 6000})
+			if held := fh.GetEntry().GetEntry(); heard && len(held.Chunks) != want {
+				t.Errorf("the handle holds %v, want the %d records", held.Chunks, want)
+			}
+			if periodic {
+				if err := wfs.flushFileMetadata(fh); heard && err != nil {
+					t.Errorf("the next periodic flush: %v", err)
+				}
+			}
+			if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+				t.Errorf("the next fsync = %v, want OK", got)
+			}
+			if got := fake.entry(); len(stored.Chunks) != want || !sameChunkIds(got, stored) {
+				t.Errorf("stored %v, want the %d records %v", got.Chunks, want, stored.Chunks)
+			}
+		})
 	}
 }
