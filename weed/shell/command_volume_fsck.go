@@ -64,6 +64,7 @@ type commandVolumeFsck struct {
 	knownVolumeIds            map[uint32]bool
 	knownCollections          map[uint32]string // of all volumes, also those this run leaves out
 	metaLogVolumeIds          map[uint32]bool   // with metadata logs of the filers read
+	logCollections            map[string]bool   // that running filers keep metadata logs in
 	volumeIds                 map[uint32]bool
 	tempFolder                string
 	verbose                   *bool
@@ -380,7 +381,7 @@ func (c *commandVolumeFsck) Do(args []string, commandEnv *CommandEnv, writer io.
 		if c.filerEnvs, err = commandEnv.filerGroupEnvs(context.Background()); err != nil {
 			return err
 		}
-		if c.otherStoreEnvs, err = commandEnv.otherStoreEnvs(context.Background(), c.filerEnvs); err != nil {
+		if c.otherStoreEnvs, c.logCollections, err = commandEnv.otherStoreEnvs(context.Background(), c.filerEnvs); err != nil {
 			return err
 		}
 		if len(c.filerEnvs) > 1 {
@@ -699,7 +700,7 @@ func (c *commandVolumeFsck) findExtraChunksInVolumeServers(dataNodeVolumeIdToVIn
 		for _, env := range c.filerEnvs {
 			filerGroups[env.FilerGroup()] = true
 		}
-		metaLogs, loggedGroups := metaLogCollections(c.metaLogVolumeIds, c.knownCollections)
+		metaLogs, loggedGroups := metaLogCollections(c.logCollections, c.metaLogVolumeIds, c.knownCollections)
 		// A file of another group may use the collection too, which tells nothing
 		// about the files of a group known by its metadata logs.
 		notRead := func(collection string) (filerGroup string, yes bool) {
@@ -777,13 +778,13 @@ func (c *commandVolumeFsck) findExtraChunksInVolumeServers(dataNodeVolumeIdToVIn
 }
 
 // metaLogCollections returns the collections of metadata logs: those named so by
-// default, and those of the logs on logVolumeIds. The named filer groups that
-// have one by its default name are returned too.
-func metaLogCollections(logVolumeIds map[uint32]bool, volumeCollections map[uint32]string) (collections, filerGroups map[string]bool) {
+// default, those configured, and those of the logs on logVolumeIds. The named
+// filer groups that have one by its default name are returned too.
+func metaLogCollections(configured map[string]bool, logVolumeIds map[uint32]bool, volumeCollections map[uint32]string) (collections, filerGroups map[string]bool) {
 	collections, filerGroups = make(map[string]bool), make(map[string]bool)
 	for volumeId, collection := range volumeCollections {
 		filerGroup, byDefault := filer.MetaLogCollectionGroup(collection)
-		if byDefault || logVolumeIds[volumeId] && collection != "" {
+		if byDefault || configured[collection] || logVolumeIds[volumeId] && collection != "" {
 			collections[collection] = true
 		}
 		if byDefault && filerGroup != "" {

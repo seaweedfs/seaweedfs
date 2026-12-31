@@ -763,10 +763,10 @@ func TestVolumeFsckHttpDeleteBatchDeduplicatesAndRecordsDirs(t *testing.T) {
 }
 
 func TestMetaLogCollections(t *testing.T) {
-	collections, filerGroups := metaLogCollections(map[uint32]bool{1: true, 2: true}, map[uint32]string{
-		1: "", 2: "west_logs", 3: "west_logs", 4: "_meta", 5: "east__meta", 6: "photos",
+	collections, filerGroups := metaLogCollections(map[string]bool{"west_audit": true}, map[uint32]bool{1: true, 2: true}, map[uint32]string{
+		1: "", 2: "west_logs", 3: "west_logs", 4: "_meta", 5: "east__meta", 6: "photos", 7: "west_audit",
 	})
-	if want := map[string]bool{"west_logs": true, "_meta": true, "east__meta": true}; !maps.Equal(collections, want) {
+	if want := map[string]bool{"west_logs": true, "west_audit": true, "_meta": true, "east__meta": true}; !maps.Equal(collections, want) {
 		t.Errorf("collections %v, want %v", collections, want)
 	}
 	if want := map[string]bool{"east": true}; !maps.Equal(filerGroups, want) {

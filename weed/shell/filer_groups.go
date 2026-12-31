@@ -152,17 +152,19 @@ func (ce *CommandEnv) filerGroupEnvs(ctx context.Context) ([]*CommandEnv, error)
 
 // otherStoreEnvs returns an environment for every filer whose store none of envs,
 // one per filer group, reads. The filers of a group that have a store each copy
-// all entries from one another, except their own metadata logs.
-func (ce *CommandEnv) otherStoreEnvs(ctx context.Context, envs []*CommandEnv) (others []*CommandEnv, err error) {
+// all entries from one another, except their own metadata logs. The collections
+// that the filers are set to keep those logs in are returned too.
+func (ce *CommandEnv) otherStoreEnvs(ctx context.Context, envs []*CommandEnv) (others []*CommandEnv, logCollections map[string]bool, err error) {
 	nodes, err := ce.listClusterNodesOf(ctx, cluster.FilerType, true)
 	if err != nil {
-		return nil, fmt.Errorf("list filers: %w", err)
+		return nil, nil, fmt.Errorf("list filers: %w", err)
 	}
 	type store struct {
 		filerGroup string
 		signature  int32
 	}
 	seen := make(map[store]bool)
+	logCollections = make(map[string]bool)
 	groupEnvs := make(map[string]*CommandEnv)
 	add := func(env *CommandEnv) (isNew bool, err error) {
 		err = env.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
@@ -173,6 +175,9 @@ func (ce *CommandEnv) otherStoreEnvs(ctx context.Context, envs []*CommandEnv) (o
 			if resp.FilerGroup != env.FilerGroup() {
 				// A master before all_filer_groups lists one group, without its name.
 				return fmt.Errorf("it is of filer group %q; are the masters of an older version?", resp.FilerGroup)
+			}
+			if resp.MetaLogCollection != "" {
+				logCollections[resp.MetaLogCollection] = true
 			}
 			key := store{env.FilerGroup(), resp.Signature}
 			isNew, seen[key] = !seen[key], true
@@ -186,7 +191,7 @@ func (ce *CommandEnv) otherStoreEnvs(ctx context.Context, envs []*CommandEnv) (o
 	for _, env := range envs {
 		groupEnvs[env.FilerGroup()] = env
 		if _, err := add(env); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	for _, node := range nodes {
@@ -196,12 +201,12 @@ func (ce *CommandEnv) otherStoreEnvs(ctx context.Context, envs []*CommandEnv) (o
 		}
 		env := ce.ForFilerGroup(node.FilerGroup, pb.ServerAddress(node.Address))
 		if isNew, err := add(env); err != nil {
-			return nil, err
+			return nil, nil, err
 		} else if isNew {
 			others = append(others, env)
 		}
 	}
-	return others, nil
+	return others, logCollections, nil
 }
 
 // filerGroupsHint names the filer groups to choose from, for a shell whose own
