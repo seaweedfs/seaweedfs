@@ -12,9 +12,10 @@ import (
 //
 // Once FenceLocalWrites has returned, no local write appends anything until
 // AdmitLocalWrites: one that still waits for WAL room, a lock or the disk ends
-// with ErrLocalWritesFenced. A command that arrived before the fence appends
-// nothing after it either: its guest may have written to the other primary
-// since. A store is opened with local writes admitted.
+// with ErrLocalWritesFenced, or with its own deadline if that comes first. A
+// command that arrived before the fence appends nothing after it either: its
+// guest may have written to the other primary since. A store is opened with
+// local writes admitted.
 type LocalWriteFencer interface {
 	FenceLocalWrites()
 	AdmitLocalWrites()
