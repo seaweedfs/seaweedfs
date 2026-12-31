@@ -929,11 +929,12 @@ func mountedAt(mountinfoPath, target string) (bool, error) {
 	}
 	if resolveErr != nil {
 		resolveErr = fmt.Errorf("resolve %s: %w", target, resolveErr)
-		dir, err := filepath.EvalSymlinks(filepath.Dir(target))
+		clean := filepath.Clean(target) // Dir of "x/" is "x"
+		dir, err := filepath.EvalSymlinks(filepath.Dir(clean))
 		if err != nil {
 			return false, resolveErr
 		}
-		resolved = filepath.Join(dir, filepath.Base(target))
+		resolved = filepath.Join(dir, filepath.Base(clean))
 	}
 	mountinfo, err := os.ReadFile(mountinfoPath)
 	if err != nil {

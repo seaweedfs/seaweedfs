@@ -189,6 +189,7 @@ func TestMountedAtReadsMountinfo(t *testing.T) {
 		{"missing target", mountinfo, filepath.Join(dir, "gone"), false, false},
 		{"unreadable mountinfo", filepath.Join(dir, "no-mountinfo"), staging, false, true},
 		{"listed, and its path cannot be resolved", mountinfo, dead, true, true},
+		{"listed with a trailing slash, and its path cannot be resolved", mountinfo, dead + "/", true, true},
 		{"not listed, and its path cannot be resolved", mountinfo, unknown, false, true},
 		{"unreadable mountinfo, and its path cannot be resolved", filepath.Join(dir, "no-mountinfo"), dead, false, true},
 		{"its directory cannot be resolved", mountinfo, filepath.Join(unknown, "mount"), false, true},
