@@ -511,6 +511,9 @@ func TestTierUploadKeepsWhatOnlyOneReplicaHas(t *testing.T) {
 			if err != nil && !strings.Contains(err.Error(), "volume.check.disk -volumeId 7") {
 				t.Errorf("the error does not tell what to do: %v", err)
 			}
+			if (tc.state == tiered || tc.state == fullDisk) && servers[0].listedWritable && servers[1].listedWritable {
+				t.Errorf("the master sees every replica writable")
+			}
 			for i, server := range servers {
 				if uploads := i == tc.uploadsFrom && tc.state != tiered; server.uploads > 0 != uploads {
 					t.Errorf("replica %d: %d uploads, want them from replica %d", i, server.uploads, tc.uploadsFrom)

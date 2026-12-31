@@ -521,7 +521,7 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 // liftTierUploadFreeze lets the uploaded replica accept deletes again; being
 // tiered, it keeps refusing writes.
 func liftTierUploadFreeze(commandEnv *CommandEnv, volumeId needle.VolumeId, source pb.ServerAddress, copies int) error {
-	reloaded, err := thawTierUploadReplica(commandEnv, volumeId, source)
+	reloaded, err := thawTierUploadReplica(commandEnv, volumeId, source, false)
 	if err != nil || reloaded || copies > 1 {
 		return err
 	}
@@ -535,13 +535,13 @@ func liftTierUploadFreeze(commandEnv *CommandEnv, volumeId needle.VolumeId, sour
 // thawTierUploadReplica lets a replica accept what it did before the freeze. A
 // transient can-delete mark does not lift a freeze, and a writable mark clears a
 // saved read-only mark, so a replica holding one is reloaded instead.
-func thawTierUploadReplica(commandEnv *CommandEnv, volumeId needle.VolumeId, server pb.ServerAddress) (reloaded bool, err error) {
+func thawTierUploadReplica(commandEnv *CommandEnv, volumeId needle.VolumeId, server pb.ServerAddress, reload bool) (reloaded bool, err error) {
 	// The freeze itself is never saved, so a mark found now is an operator's.
 	info, err := savedVolumeInfo(commandEnv, volumeId, server)
 	if err != nil {
 		return false, fmt.Errorf("read volume status: %w", err)
 	}
-	if info.GetReadOnly() {
+	if reload || info.GetReadOnly() {
 		return true, operation.WithVolumeServerClient(false, server, commandEnv.option.GrpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
 			return remountVolume(client, volumeId)
 		})
@@ -552,16 +552,18 @@ func thawTierUploadReplica(commandEnv *CommandEnv, volumeId needle.VolumeId, ser
 }
 
 // restoreTierUploadReplicasWritable reopens the replicas a failed upload
-// froze, skipping those that refused deletes already before it. Each attempt is
-// bounded, and it returns the replicas it could not reopen, to go with the
-// upload error.
+// froze, skipping those that refused deletes already before it. One that only
+// refused writes is reloaded: marked writable, the master would hand out the
+// volume until the next heartbeat. Each attempt is bounded, and it returns the
+// replicas it could not reopen, to go with the upload error.
 func restoreTierUploadReplicasWritable(commandEnv *CommandEnv, volumeId needle.VolumeId, locations []wdclient.Location, readOnly map[string]bool) error {
 	var leftReadonly []error
 	for _, location := range locations {
-		if readOnly[location.Url] {
+		refusedDeletes, refusedWrites := readOnly[location.Url]
+		if refusedDeletes {
 			continue
 		}
-		if _, markErr := thawTierUploadReplica(commandEnv, volumeId, location.ServerAddress()); markErr != nil {
+		if _, markErr := thawTierUploadReplica(commandEnv, volumeId, location.ServerAddress(), refusedWrites); markErr != nil {
 			leftReadonly = append(leftReadonly, fmt.Errorf("volume %d stays read-only on %s: %w", volumeId, location.Url, markErr))
 		}
 	}
@@ -600,8 +602,8 @@ func tierUploadSourceAttached(commandEnv *CommandEnv, volumeId needle.VolumeId, 
 // collectVolumeTierUploadLocations lists the replica locations of a volume,
 // putting an already-tiered replica first so a rerun after a partial failure
 // reuses its remote object instead of uploading a second copy. readOnly holds
-// the replicas that refused deletes too before the upload, and copies how many
-// replicas the replica placement expects.
+// the replicas that refused writes before the upload, true for those that refused
+// deletes too, and copies how many replicas the replica placement expects.
 func collectVolumeTierUploadLocations(topoInfo *master_pb.TopologyInfo, vid needle.VolumeId, collection string, writer io.Writer) (locations []wdclient.Location, readOnly map[string]bool, copies int) {
 	var tiered, local []wdclient.Location
 	readOnly = make(map[string]bool)
@@ -616,8 +618,8 @@ func collectVolumeTierUploadLocations(topoInfo *master_pb.TopologyInfo, vid need
 						GrpcPort:   int(dn.GrpcPort),
 						DataCenter: string(dc),
 					}
-					if vi.ReadOnly && !vi.ReadOnlyCanDelete {
-						readOnly[loc.Url] = true
+					if vi.ReadOnly {
+						readOnly[loc.Url] = readOnly[loc.Url] || !vi.ReadOnlyCanDelete
 					}
 					if rp, rpErr := super_block.NewReplicaPlacementFromByte(byte(vi.ReplicaPlacement)); rpErr == nil {
 						copies = max(copies, rp.GetCopyCount())
