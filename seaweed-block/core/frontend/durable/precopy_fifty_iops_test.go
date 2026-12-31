@@ -235,6 +235,9 @@ func precopyFiftyIOPS(t *testing.T, samples byte, wantUnknown bool, fixedDelay t
 		}
 	}
 
+	if precopyFiftyEveryStopRefused(result.Precopy.Rounds) {
+		t.Fatalf("every admitted round was refused by the stop: %+v", result.Precopy)
+	}
 	if !result.Precopy.Frozen {
 		if !errors.Is(err, storage.ErrPrecopyNotConverged) || len(result.Precopy.Rounds) != 5 || result.Precopy.Attempts != 5 || guestErrors.Load() != 0 {
 			t.Fatalf("wrong over-budget outcome: report=%+v err=%v", result.Precopy, err)
@@ -369,6 +372,14 @@ func precopyFiftyAttemptError(round storage.PrecopyAttempt, previous *storage.Pr
 			eligible, reason = true, "final_attempt"
 		}
 	}
+	// The stop never waits: a guest that queues at that moment can refuse an
+	// admitted round. The declaration stays and the next round tries again.
+	if round.Reason == "admitted_io" {
+		if round.Frozen || !eligible || round.DeclaredFreeze != round.Estimate || round.Error != "" {
+			return fmt.Errorf("stop refusal without an admitted round: %+v", round)
+		}
+		return nil
+	}
 	if round.Frozen {
 		if !eligible || !last || round.Reason != reason || round.DeclaredFreeze != round.Estimate || round.Error != "" {
 			return fmt.Errorf("invalid fitting attempt: %+v", round)
@@ -377,6 +388,48 @@ func precopyFiftyAttemptError(round storage.PrecopyAttempt, previous *storage.Pr
 		return fmt.Errorf("refused an eligible attempt or hid a failure: %+v", round)
 	}
 	return nil
+}
+
+// A queueing guest holds the backend's lock for an instant: it can refuse one
+// stop, not all five.
+func precopyFiftyEveryStopRefused(rounds []storage.PrecopyAttempt) bool {
+	for _, round := range rounds {
+		if round.Reason != "admitted_io" {
+			return false
+		}
+	}
+	return len(rounds) > 0
+}
+
+func TestPrecopyFiftyIOPSStopRefusalNeedsAnAdmittedRound(t *testing.T) {
+	const estimate = 1407 * time.Millisecond
+	previous := storage.PrecopyAttempt{Attempt: 1, Estimate: estimate, Reason: "tail_too_large"}
+	refused := storage.PrecopyAttempt{Attempt: 2, Estimate: estimate, DeclaredFreeze: estimate, Reason: "admitted_io"}
+	if err := precopyFiftyAttemptError(refused, &previous, false); err != nil {
+		t.Fatal(err)
+	}
+	frozen := storage.PrecopyAttempt{Attempt: 3, Estimate: estimate, DeclaredFreeze: estimate, Reason: "no_progress", Frozen: true}
+	if err := precopyFiftyAttemptError(frozen, &refused, true); err != nil {
+		t.Fatal("the round after a refused stop:", err)
+	}
+	if err := precopyFiftyAttemptError(refused, nil, false); err == nil {
+		t.Fatal("a stop was tried for a tail that no rule admits")
+	}
+	for name, change := range map[string]func(*storage.PrecopyAttempt){
+		"frozen":        func(a *storage.PrecopyAttempt) { a.Frozen = true },
+		"undeclared":    func(a *storage.PrecopyAttempt) { a.DeclaredFreeze = 0 },
+		"hidden_error":  func(a *storage.PrecopyAttempt) { a.Error = "physical read failure" },
+		"above_ceiling": func(a *storage.PrecopyAttempt) { a.Estimate, a.DeclaredFreeze = 6*time.Second, 6*time.Second },
+	} {
+		round := refused
+		change(&round)
+		if err := precopyFiftyAttemptError(round, &previous, false); err == nil {
+			t.Fatalf("%s: accepted %+v", name, round)
+		}
+	}
+	if precopyFiftyEveryStopRefused([]storage.PrecopyAttempt{previous, refused}) || !precopyFiftyEveryStopRefused([]storage.PrecopyAttempt{refused, refused}) {
+		t.Fatal("a stop that never succeeds is not told from one refused round")
+	}
 }
 
 func TestPrecopyFiftyIOPSDrainRefusalDoesNotClaimAdmission(t *testing.T) {
