@@ -93,7 +93,6 @@ func TestRestoreCreateVolumePersistsRequestBeforeTargetAndHealsRetry(t *testing.
 	if _, ok := h.Lifecycle().Volumes.GetVolume("net-target"); ok {
 		t.Fatal("RF2 restore created a target record")
 	}
-	h.cfg.LifecycleProductLoop = true // a replicated create needs the product loop
 	if _, err := svc.CreateVolume(context.Background(), &control.CreateVolumeRequest{VolumeId: "net-source", SizeBytes: 1 << 20, ReplicationFactor: 3}); err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +143,6 @@ func TestG15c_LifecycleService_CreateVolumePersistsDesiredIntent(t *testing.T) {
 	// runs its product loop (#646).
 	h := newTestMasterWithControllerConfig(t, t.TempDir(), authority.TopologyControllerConfig{ExpectedSlotsPerVolume: 2})
 	defer closeTestMaster(t, h)
-	h.cfg.LifecycleProductLoop = true
 	svc := newServices(h)
 
 	resp, err := svc.CreateVolume(context.Background(), &control.CreateVolumeRequest{
