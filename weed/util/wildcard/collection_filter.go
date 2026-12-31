@@ -3,6 +3,7 @@ package wildcard
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -86,6 +87,18 @@ func CompileCollectionMatcher(filter string) (*CollectionMatcher, error) {
 		return nil, fmt.Errorf("collection_filter %q has no collection names", trimmed)
 	}
 	return matcher, nil
+}
+
+// Names reports whether an entry of the filter is the collection's own name, and
+// not a wildcard or regex that happens to match it.
+func (m *CollectionMatcher) Names(collection string) bool {
+	if m == nil {
+		return false
+	}
+	if collection == "" {
+		return m.matchEmpty
+	}
+	return slices.Contains(m.wildcards, collection) || slices.Contains(m.literals, collection)
 }
 
 // splitCollectionEntries splits a filter on the commas that separate entries.
