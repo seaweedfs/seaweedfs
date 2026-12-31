@@ -30,22 +30,29 @@ func TestUploadWithTagsNeedsPutObjectTagging(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		actions      []string // of the identity
+		limitedTo    []string // as a service account
 		bucketPolicy string
 		ownPolicy    string
 		want         s3err.ErrorCode
 	}{
-		{"the bucket policy allows the upload only", nil, statement("Allow", ofBucket, upload), "", s3err.ErrAccessDenied},
-		{"the bucket policy allows both", nil, statement("Allow", ofBucket, both), "", s3err.ErrNone},
-		{"the own policy allows the upload only", nil, "", statement("Allow", "", upload), s3err.ErrAccessDenied},
-		{"the own policy allows both", nil, "", statement("Allow", "", both), s3err.ErrNone},
-		{"one policy for each", nil, statement("Allow", ofBucket, tagging), statement("Allow", "", upload), s3err.ErrNone},
-		{"the own policy denies the tags", nil, statement("Allow", ofBucket, both), statement("Deny", "", tagging), s3err.ErrAccessDenied},
+		{"the bucket policy allows the upload only", nil, nil, statement("Allow", ofBucket, upload), "", s3err.ErrAccessDenied},
+		{"the bucket policy allows both", nil, nil, statement("Allow", ofBucket, both), "", s3err.ErrNone},
+		{"the own policy allows the upload only", nil, nil, "", statement("Allow", "", upload), s3err.ErrAccessDenied},
+		{"the own policy allows both", nil, nil, "", statement("Allow", "", both), s3err.ErrNone},
+		{"one policy for each", nil, nil, statement("Allow", ofBucket, tagging), statement("Allow", "", upload), s3err.ErrNone},
+		{"the own policy denies the tags", nil, nil, statement("Allow", ofBucket, both), statement("Deny", "", tagging), s3err.ErrAccessDenied},
 
-		{"the action Write", []string{"Write"}, "", "", s3err.ErrNone},
-		{"the action Write, and the bucket policy denies the tags", []string{"Write"}, statement("Deny", ofBucket, tagging), "", s3err.ErrAccessDenied},
-		{"the action Read, and the bucket policy allows the upload only", []string{"Read"}, statement("Allow", ofBucket, upload), "", s3err.ErrAccessDenied},
-		{"an administrator", []string{"Admin"}, "", "", s3err.ErrNone},
-		{"an administrator, and the bucket policy denies the tags", []string{"Admin"}, statement("Deny", ofBucket, tagging), "", s3err.ErrAccessDenied},
+		{"the action Write", []string{"Write"}, nil, "", "", s3err.ErrNone},
+		{"the action Write, and the bucket policy denies the tags", []string{"Write"}, nil, statement("Deny", ofBucket, tagging), "", s3err.ErrAccessDenied},
+		{"the action Read, and the bucket policy allows the upload only", []string{"Read"}, nil, statement("Allow", ofBucket, upload), "", s3err.ErrAccessDenied},
+		{"an administrator", []string{"Admin"}, nil, "", "", s3err.ErrNone},
+		{"an administrator, and the bucket policy denies the tags", []string{"Admin"}, nil, statement("Deny", ofBucket, tagging), "", s3err.ErrAccessDenied},
+
+		{"a service account for Write", []string{"Read", "Write"}, []string{"Write"}, "", "", s3err.ErrNone},
+		{"a service account for Write of an administrator", []string{"Admin"}, []string{"Write"}, "", "", s3err.ErrNone},
+		{"a service account for Write, and the bucket policy denies the tags", []string{"Write"}, []string{"Write"}, statement("Deny", ofBucket, tagging), "", s3err.ErrAccessDenied},
+		{"a service account for Write of one whose policy allows the upload only", nil, []string{"Write"}, "", statement("Allow", "", upload), s3err.ErrAccessDenied},
+		{"a service account for Write of one whose policy allows both", nil, []string{"Write"}, "", statement("Allow", "", both), s3err.ErrNone},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			iam := &IdentityAccessManagement{isAuthEnabled: true, policyEngine: NewBucketPolicyEngine()}
@@ -58,6 +65,11 @@ func TestUploadWithTagsNeedsPutObjectTagging(t *testing.T) {
 			require.NoError(t, iam.ReplaceS3ApiConfiguration(config))
 			if tc.bucketPolicy != "" {
 				require.NoError(t, iam.policyEngine.engine.SetBucketPolicy("b", `{"Version":"2012-10-17","Statement":[`+tc.bucketPolicy+`]}`))
+			}
+			caller := iam.lookupByIdentityName("bob")
+			if tc.limitedTo != nil {
+				credential := &iam_pb.Credential{AccessKey: "key", SecretKey: "secret"}
+				caller = identityForServiceAccount(caller, &iam_pb.ServiceAccount{Id: "sa", ParentUser: "bob", Actions: tc.limitedTo, Credential: credential}, &Credential{AccessKey: "key", SecretKey: "secret"})
 			}
 			request := func(method, query string, headers ...string) *http.Request {
 				r := httptest.NewRequest(method, "/b/key?"+query, nil)
@@ -84,12 +96,12 @@ func TestUploadWithTagsNeedsPutObjectTagging(t *testing.T) {
 				if upload.withTags {
 					want = tc.want
 				}
-				assert.Equal(t, want, iam.authorizeRequest(upload.r, iam.lookupByIdentityName("bob"), s3_constants.ACTION_WRITE), name)
+				assert.Equal(t, want, iam.authorizeRequest(upload.r, caller, s3_constants.ACTION_WRITE), name)
 			}
-			if len(tc.actions) > 0 && tc.actions[0] == "Admin" {
+			if caller.isAdmin() {
 				return // a key that the URL does not name is not checked for an administrator
 			}
-			assert.Equal(t, tc.want, iam.AuthorizeObjectWrite(request(http.MethodPut, "", tags), iam.lookupByIdentityName("bob"), "b", "other"), "a key that the URL does not name")
+			assert.Equal(t, tc.want, iam.AuthorizeObjectWrite(request(http.MethodPut, "", tags), caller, "b", "other"), "a key that the URL does not name")
 		})
 	}
 }

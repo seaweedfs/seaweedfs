@@ -3563,8 +3563,12 @@ func (iam *IdentityAccessManagement) AuthorizeObjectWrite(r *http.Request, ident
 func (iam *IdentityAccessManagement) authorizeUploadTags(r *http.Request, identity *Identity, bucket, object string) s3err.ErrorCode {
 	const action = s3_constants.ACTION_TAGGING
 	r = objectKeyPolicyRequest(r, http.MethodPut, bucket, object, "")
-	if identity == nil || !identity.allowsPermissionBoundary(r, action, bucket, object) {
-		return s3err.ErrAccessDenied
+	if len(identity.permissionBoundary) > 0 {
+		// The actions a service account is limited to include Write, or the upload would
+		// not be allowed. That covers its tags, too.
+		unbounded := *identity
+		unbounded.permissionBoundary = nil
+		identity = &unbounded
 	}
 	policyAllows := false
 	if iam.policyEngine != nil {
