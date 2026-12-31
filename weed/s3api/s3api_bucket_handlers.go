@@ -297,7 +297,7 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 	var aclGrantsBytes []byte
 	if requestHasACL {
 		accountId := s3a.ownerAccountId(r)
-		_, grants, errCode := ParseAndValidateAclHeaders(r, s3a.iam, "", accountId, accountId, false)
+		_, grants, errCode := ParseAndValidateAclHeaders(r, aclOwnerAccountManager{AccountManager: s3a.iam, ownerId: accountId}, "", accountId, accountId, false)
 		if errCode != s3err.ErrNone {
 			s3err.WriteErrorResponse(w, r, errCode)
 			return
