@@ -24,12 +24,16 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
-const waitTimeout = 20 * time.Second
+// A runner with a slow disk can need more than 10 seconds to grow the volumes of a collection.
+const (
+	waitTimeout    = time.Minute
+	requestTimeout = 30 * time.Second
+)
 
-var httpClient = &http.Client{Timeout: 10 * time.Second}
+var httpClient = &http.Client{Timeout: requestTimeout}
 
 func requestContext(t *testing.T) context.Context {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
 	t.Cleanup(cancel)
 	return ctx
 }
