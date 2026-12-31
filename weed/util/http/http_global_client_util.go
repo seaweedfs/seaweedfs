@@ -517,18 +517,16 @@ func readUrlAsStream(ctx context.Context, fileUrl, jwt string, cipherKey []byte,
 		if ended {
 			// A needle that fails its checksum aborts the response at its end, and
 			// a truncated chunk ends before that. So the last bytes wait for it.
-			if _, err = io.Copy(io.Discard, reader); err != nil {
-				return true, err
-			}
+			_, err = io.Copy(io.Discard, reader)
+		}
+		if err != nil {
+			return true, err // and what came with it does not count
 		}
 		if m > 0 {
 			fn(buf[:m])
 		}
 		if ended {
 			return false, nil
-		}
-		if err != nil {
-			return true, err
 		}
 	}
 

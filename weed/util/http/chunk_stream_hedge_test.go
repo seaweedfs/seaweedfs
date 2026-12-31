@@ -485,7 +485,7 @@ func breaksOffAfter(body []byte, part int) func(n int32, w http.ResponseWriter, 
 // not go behind it: that makes a chunk of the right length with wrong data.
 func TestStreamChunkDoesNotGoOnBehindDamagedData(t *testing.T) {
 	shortStreamDelays(t, 5*time.Second)
-	payload := testPayload(1 << 20)
+	payload := testPayload(1<<20 + 100) // so a gzip reader returns the last of it with the error
 	damaged := bytes.Clone(payload)
 	damaged[1000] ^= 1
 	p := readPath{body: payload, isFullChunk: true}
@@ -513,6 +513,11 @@ func TestStreamChunkDoesNotGoOnBehindDamagedData(t *testing.T) {
 			w.Header().Set("Content-Encoding", "gzip")
 			body := gzipped(t, damaged)
 			breaksOffAfter(body, len(body)/2)(n, w, r)
+		}, len(payload)},
+		{"a compressed chunk that fails its own checksum", compressed, func(n int32, w http.ResponseWriter, r *http.Request) {
+			body := gzipped(t, damaged)
+			body[len(body)-8] ^= 1 // the first byte of the checksum
+			answers(body, true)(n, w, r)
 		}, len(payload)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
