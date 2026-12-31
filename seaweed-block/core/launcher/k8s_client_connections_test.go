@@ -11,19 +11,26 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweed-block/internal/testutil/waits"
 )
 
 // apiServer is an API server as a pod sees it: TLS and HTTP/2, with the
 // address, the token and the CA file where NewInClusterDeploymentClient looks
-// for them. It returns the number of connections that were made to it.
-func apiServer(t *testing.T, answer http.HandlerFunc) *atomic.Int64 {
+// for them. It returns the number of connections that were made to it, and
+// of those that were closed.
+func apiServer(t *testing.T, answer http.HandlerFunc) (made, closed *atomic.Int64) {
 	t.Helper()
-	var connections atomic.Int64
+	made, closed = new(atomic.Int64), new(atomic.Int64)
 	server := httptest.NewUnstartedServer(answer)
 	server.EnableHTTP2 = true
 	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
-		if state == http.StateNew {
-			connections.Add(1)
+		switch state {
+		case http.StateNew:
+			made.Add(1)
+		case http.StateClosed:
+			closed.Add(1)
 		}
 	}
 	server.StartTLS()
@@ -47,7 +54,7 @@ func apiServer(t *testing.T, answer http.HandlerFunc) *atomic.Int64 {
 	}
 	t.Setenv("KUBERNETES_SERVICE_HOST", u.Hostname())
 	t.Setenv("KUBERNETES_SERVICE_PORT", u.Port())
-	return &connections
+	return made, closed
 }
 
 // pass is what the launcher does on every pass: a client, and the list of
@@ -63,7 +70,7 @@ func pass(ctx context.Context) error {
 
 // The launcher runs ten passes a second. They go over one connection.
 func TestThePassesOfTheLauncherShareAConnection(t *testing.T) {
-	connections := apiServer(t, func(w http.ResponseWriter, r *http.Request) {
+	connections, _ := apiServer(t, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"items":[]}`))
 	})
 	for i := range 20 {
@@ -95,7 +102,7 @@ func TestAPassThatFailsIsFollowedByANewConnection(t *testing.T) {
 			ctx, giveUp := context.WithCancel(context.Background())
 			defer giveUp()
 			var failing atomic.Bool
-			connections := apiServer(t, func(w http.ResponseWriter, r *http.Request) {
+			connections, closed := apiServer(t, func(w http.ResponseWriter, r *http.Request) {
 				if failing.Load() {
 					fail(w, r, giveUp)
 					return
@@ -115,6 +122,16 @@ func TestAPassThatFailsIsFollowedByANewConnection(t *testing.T) {
 			}
 			if n := connections.Load(); n != 2 {
 				t.Fatalf("%d connections, want 2: one before the failed pass, one after", n)
+			}
+			if name == "no answer" {
+				return // Go ends a cancelled HTTP/2 stream in the background: the close may miss it
+			}
+			wait, cancel := waits.Deadline(t, context.Background(), 10*time.Second)
+			defer cancel()
+			if err := waits.Poll(wait, "the first connection is closed", 5*time.Millisecond, func(context.Context) (bool, error) {
+				return closed.Load() == 1, nil
+			}); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}

@@ -210,7 +210,8 @@ func (c *KubernetesDeploymentClient) doJSON(req *http.Request, want int, out any
 		return responseError(resp)
 	}
 	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
-		inClusterHTTP.CompareAndSwap(c.httpClient, nil)
+		resp.Body.Close()
+		c.dropSharedClient()
 		return fmt.Errorf("launcher: decode Kubernetes response: %w", err)
 	}
 	return nil
@@ -239,10 +240,18 @@ func (c *KubernetesDeploymentClient) send(req *http.Request) (*http.Response, er
 	}
 	resp, err := answer.DoHTTP(c.httpClient, req, answer.Unsent)
 	if err != nil {
-		inClusterHTTP.CompareAndSwap(c.httpClient, nil)
+		c.dropSharedClient()
 		return nil, fmt.Errorf("launcher: Kubernetes %s %s: %w", req.Method, req.URL.Path, err)
 	}
 	return resp, nil
+}
+
+// dropSharedClient takes the shared client out and closes its connections. A
+// connection counts as idle only after the body of its response is closed.
+func (c *KubernetesDeploymentClient) dropSharedClient() {
+	if inClusterHTTP.CompareAndSwap(c.httpClient, nil) {
+		c.httpClient.CloseIdleConnections()
+	}
 }
 
 func responseError(resp *http.Response) error {
