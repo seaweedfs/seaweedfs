@@ -703,7 +703,9 @@ func (s *Store) ReadEcShardNeedle(vid needle.VolumeId, n *needle.Needle, onReadS
 }
 
 // readEcNeedleRecord reads the record of a needle from its intervals and parses it into
-// n. A shard that served corrupt bytes is made up for by the others.
+// n. A shard that served corrupt bytes is made up for by the others. The checksum does
+// not cover the header, but a wrong id tells as well. If the others cannot make up for
+// that, the record is returned with it, as its data is right.
 func (s *Store) readEcNeedleRecord(n *needle.Needle, ecVolume *erasure_coding.EcVolume, offset int64, size types.Size, intervals []erasure_coding.Interval) (record []byte, err error) {
 	// ReadBytes re-reads the id out of a possibly corrupt header, so the
 	// requested id is kept aside for the rebuild path to recover under.
@@ -718,7 +720,7 @@ func (s *Store) readEcNeedleRecord(n *needle.Needle, ecVolume *erasure_coding.Ec
 	if err != nil {
 		return nil, fmt.Errorf("ReadEcShardIntervals: %w", err)
 	}
-	if err = n.ReadBytes(record, offset, size, ecVolume.Version); err == nil {
+	if err = n.ReadBytes(record, offset, size, ecVolume.Version); err == nil && n.Id == needleId {
 		return record, nil
 	}
 	rebuilt, isDeleted, refused := s.rebuildEcShardNeedle(n, needleId, ecVolume, intervals, offset, size, record)
@@ -727,6 +729,9 @@ func (s *Store) readEcNeedleRecord(n *needle.Needle, ecVolume *erasure_coding.Ec
 	}
 	if rebuilt != nil {
 		return rebuilt, nil
+	}
+	if err == nil {
+		return record, nil
 	}
 	return nil, fmt.Errorf("ec volume %d needle %s offset %d size %d: %w", ecVolume.VolumeId, n.String(), offset, size, keepRefusal(refused, err))
 }

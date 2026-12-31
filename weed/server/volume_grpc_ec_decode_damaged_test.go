@@ -27,15 +27,22 @@ func TestVolumeEcShardsToVolumeWithADamagedDataShard(t *testing.T) {
 		name         string
 		before       []uint64 // needles that are damaged before the volume is encoded
 		after        []uint64 // and in their data shard
+		onlyId       bool     // in the header, and not in the data
+		alsoIn       []int    // other shards that are damaged at the same place
 		parityShards int
 		wantErr      string
 	}{
-		{"intact", nil, nil, 4, ""},
-		{"in several shards", nil, []uint64{1, 7, 20}, 4, ""},
-		{"one parity shard is left", nil, []uint64{7}, 1, ""},
-		{"no parity shard is left", nil, []uint64{7}, 0, "needle 7 is damaged, and shards [10 11 12 13] cannot be read"},
-		{"before the encode", []uint64{3}, []uint64{7}, 4, ""},
-		{"before the encode, and a shard is missing", []uint64{3}, nil, 3, "needle 3 is damaged, and shards [13] cannot be read"},
+		{"intact", nil, nil, false, nil, 4, ""},
+		{"in several shards", nil, []uint64{1, 7, 20}, false, nil, 4, ""},
+		{"one parity shard is left", nil, []uint64{7}, false, nil, 1, ""},
+		{"no parity shard is left", nil, []uint64{7}, false, nil, 0, "needle 7 is damaged, and shards [10 11 12 13] cannot be read"},
+		{"as many as can be restored", nil, []uint64{7}, false, []int{6, 11, 12}, 4, ""},
+		{"more than can be restored", nil, []uint64{7}, false, []int{6, 9, 11, 12, 13}, 4, "needle 7 is damaged, and its shards do not match each other"},
+		{"before the encode", []uint64{3}, []uint64{4}, false, nil, 4, ""},
+		{"before the encode, and one after it at the same place", []uint64{3}, []uint64{7}, false, nil, 4, "needle 3 is damaged, and its shards do not match each other"},
+		{"before the encode, and a shard is missing", []uint64{3}, nil, false, nil, 3, "needle 3 is damaged, and shards [13] cannot be read"},
+		{"the id", nil, []uint64{7}, true, nil, 4, ""},
+		{"the id, and no parity shard is left", nil, []uint64{7}, true, nil, 0, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -82,25 +89,20 @@ func TestVolumeEcShardsToVolumeWithADamagedDataShard(t *testing.T) {
 			require.NoError(t, store.UnmountVolume(vid))
 
 			base := storage.VolumeFileName(dir, collection, int(vid))
-			damage := func(file string, id uint64) {
+			damage := func(file string, at int64, length int) {
 				f, err := os.OpenFile(file, os.O_RDWR, 0)
 				require.NoError(t, err)
 				defer f.Close()
-				content, err := os.ReadFile(file)
-				require.NoError(t, err)
-				at := bytes.Index(content, data[id][:1000])
-				if at < 0 { // it goes on in this shard
-					at = bytes.Index(content, data[id][299_000:]) - 100
-				}
-				require.Positive(t, at)
-				_, err = f.WriteAt([]byte{^content[at+500]}, int64(at+500))
+				garbage := make([]byte, length)
+				rand.Read(garbage)
+				_, err = f.WriteAt(garbage, at)
 				require.NoError(t, err)
 			}
-			for _, id := range tc.before {
-				damage(base+".dat", id)
-			}
-			datStat, err := os.Stat(base + ".dat")
+			datFile, err := os.ReadFile(base + ".dat")
 			require.NoError(t, err)
+			for _, id := range tc.before {
+				damage(base+".dat", int64(bytes.Index(datFile, data[id])+1000), 64)
+			}
 			ecCtx := erasure_coding.NewDefaultECContext(collection, vid)
 			_, err = erasure_coding.WriteEcFiles(base, ecCtx)
 			require.NoError(t, err)
@@ -108,7 +110,7 @@ func TestVolumeEcShardsToVolumeWithADamagedDataShard(t *testing.T) {
 			require.NoError(t, os.WriteFile(base+".ecj", nil, 0o644))
 			require.NoError(t, volume_info.SaveVolumeInfo(base+".vif", &volume_server_pb.VolumeInfo{
 				Version:     uint32(needle.GetCurrentVersion()),
-				DatFileSize: datStat.Size(),
+				DatFileSize: int64(len(datFile)),
 				EcShardConfig: &volume_server_pb.EcShardConfig{
 					DataShards:   erasure_coding.DataShardsCount,
 					ParityShards: erasure_coding.ParityShardsCount,
@@ -130,8 +132,14 @@ func TestVolumeEcShardsToVolumeWithADamagedDataShard(t *testing.T) {
 			for _, id := range tc.after {
 				_, _, intervals, err := ecVolume.LocateEcShardNeedle(types.Uint64ToNeedleId(id), ecVolume.Version)
 				require.NoError(t, err)
-				shardId, _ := ecVolume.IntervalToShardIdAndOffset(intervals[0])
-				damage(base+erasure_coding.ToExt(int(shardId)), id)
+				shardId, offset := ecVolume.IntervalToShardIdAndOffset(intervals[0])
+				for _, shard := range append([]int{int(shardId)}, tc.alsoIn...) {
+					if tc.onlyId {
+						damage(base+erasure_coding.ToExt(shard), offset+types.CookieSize, types.NeedleIdSize)
+					} else {
+						damage(base+erasure_coding.ToExt(shard), offset+1000, 64)
+					}
+				}
 			}
 
 			_, err = vs.VolumeEcShardsToVolume(context.Background(), &volume_server_pb.VolumeEcShardsToVolumeRequest{VolumeId: uint32(vid), Collection: collection})

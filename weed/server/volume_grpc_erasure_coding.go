@@ -1708,7 +1708,7 @@ func (vs *VolumeServer) VolumeEcShardsToVolume(ctx context.Context, req *volume_
 
 	// Without the checksums of a sidecar nobody has looked at the data shards yet.
 	if bitrotStatus == erasure_coding.BitrotOff {
-		if err := vs.store.RestoreDecodedNeedles(layout, indexBaseFileName, dataBaseFileName+".dat"); err != nil {
+		if err := vs.store.RestoreDecodedNeedles(layout, v.IsNeedleDeleted, indexBaseFileName, dataBaseFileName+".dat"); err != nil {
 			os.Remove(dataBaseFileName + ".dat")
 			return nil, fmt.Errorf("ec volume %d: %w", req.VolumeId, err)
 		}

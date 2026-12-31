@@ -22117,25 +22117,61 @@ mod tests {
     /// sidecar. Mirrors Go's TestVolumeEcShardsToVolumeWithADamagedDataShard.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_volume_ec_shards_to_volume_with_a_damaged_data_shard() {
-        let refusal = "needle 2 is damaged, and shards {10, 11, 12, 13} cannot be read";
-        // the shards that are damaged where needle 2 is, those that are missing,
-        // whether the needle is restored, and why the decode is refused
-        for (damaged, missing, restored, refused) in [
-            (vec![0u8], vec![], true, ""),
-            (vec![0], vec![11u8, 12, 13], true, ""),
-            (vec![0], vec![10, 11, 12, 13], false, refusal),
-            (vec![0, 1, 2, 10, 11, 12], vec![], false, ""),
+        let missing_shards = "needle 2 is damaged, and shards [10, 11, 12, 13] cannot be read";
+        let damaged_shards = "needle 2 is damaged, and its shards do not match each other";
+        // the shards that are damaged where needle 2 is, whether that is only its
+        // id in the header, whether they were encoded like that, the shards that
+        // are missing, whether the needle is restored, and why the decode is refused
+        for (damaged, only_id, encoded, missing, restored, refused) in [
+            (vec![0u8], false, false, vec![], true, ""),
+            (vec![0], false, false, vec![11u8, 12, 13], true, ""),
+            (
+                vec![0],
+                false,
+                false,
+                vec![10, 11, 12, 13],
+                false,
+                missing_shards,
+            ),
+            (
+                vec![0, 1, 2, 10, 11, 12],
+                false,
+                false,
+                vec![],
+                false,
+                damaged_shards,
+            ),
+            (vec![0], false, true, vec![], false, ""),
+            (vec![0], true, false, vec![], true, ""),
+            (vec![0], true, false, vec![10, 11, 12, 13], true, ""),
         ] {
             let (service, _tmp, data, _idx, _) = make_split_idx_ec_decode_service(&[], true).await;
             std::fs::remove_file(format!("{data}/1.ecsum")).unwrap();
             let shard = |id: u8| format!("{data}/1.ec{id:02}");
             let body = b"split idx decode needle 2";
-            let ec00 = std::fs::read(shard(0)).unwrap();
-            let at = ec00.windows(body.len()).position(|w| w == body).unwrap();
+            let mut shards: Vec<_> = (0..14)
+                .map(|id| std::fs::read(shard(id)).unwrap())
+                .collect();
+            let at = shards[0]
+                .windows(body.len())
+                .position(|w| w == body)
+                .unwrap();
+            let place = match only_id {
+                // before the sizes of the record and of the data
+                true => at - 8 - NEEDLE_ID_SIZE..at - 8,
+                false => at..at + body.len(),
+            };
             for &id in &damaged {
-                let mut bytes = std::fs::read(shard(id)).unwrap();
-                bytes[at] ^= 0xff;
-                std::fs::write(shard(id), bytes).unwrap();
+                for (i, byte) in shards[id as usize][place.clone()].iter_mut().enumerate() {
+                    *byte ^= id * 7 + i as u8 + 1;
+                }
+            }
+            if encoded {
+                let rs = reed_solomon_erasure::galois_8::ReedSolomon::new(10, 4).unwrap();
+                rs.encode(&mut shards).unwrap();
+            }
+            for (id, bytes) in shards.iter().enumerate() {
+                std::fs::write(shard(id as u8), bytes).unwrap();
             }
             {
                 let mut store = service.state.store.write().unwrap();
