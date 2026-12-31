@@ -533,6 +533,9 @@ func TestLifecycleDelete_NoncurrentExpiryKeepsCurrentNullVersion(t *testing.T) {
 				"/buckets/b/obj":          proto.Clone(null).(*filer_pb.Entry),
 				"/buckets/b/obj.versions": {Name: "obj" + s3_constants.VersionsFolder, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: tc.pointer},
 			}}
+			if tc.outcome == s3_lifecycle_pb.LifecycleDeleteOutcome_DONE {
+				fake.entries["/buckets/b/obj.versions/v_v1"] = &filer_pb.Entry{Name: "v_v1", Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_001}, Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte("v1")}}
+			}
 			s3a := newPutTestServer(t, startFakeFiler(t, fake))
 			s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
 			s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningSuspended})
@@ -571,6 +574,7 @@ func TestLifecycleDelete_NoncurrentNullGuardReadsOwnerPointer(t *testing.T) {
 			s3_constants.ExtLatestVersionIdKey:       []byte("v1"),
 			s3_constants.ExtLatestVersionFileNameKey: []byte("v_v1"),
 		}},
+		"/buckets/b/obj.versions/v_v1": {Name: "v_v1", Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_001}, Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte("v1")}},
 	}}
 	ownerAddr := startFakeFiler(t, owner)
 	s3a := newPutTestServer(t, startFakeFiler(t, local))

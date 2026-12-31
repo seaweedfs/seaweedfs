@@ -704,12 +704,10 @@ func (s3a *S3ApiServer) checkSoleSurvivorMarker(ctx context.Context, bucket, obj
 	return nil, nil
 }
 
-// isCurrentLatestVersion reports whether versionId is the version the
-// .versions/ directory currently points to. SeaweedFS records the latest
-// version on the parent directory's Extended map; without consulting it,
-// a noncurrent-kind dispatch can't safely distinguish current from
-// noncurrent and would risk deleting the live version. While the pointer
-// names no version, reads return the "null" object, so it is the latest.
+// isCurrentLatestVersion reports whether versionId is the version that a GET
+// returns: without asking, a noncurrent-kind dispatch would risk deleting the
+// live version. While the pointer of the .versions/ directory names no version,
+// reads return the "null" object, so it is the latest.
 // The pointer commits on the object's write owner, so it is read there.
 func (s3a *S3ApiServer) isCurrentLatestVersion(bucket, object, versionId string) (bool, error) {
 	normalized := s3_constants.NormalizeObjectKey(object)
@@ -717,20 +715,9 @@ func (s3a *S3ApiServer) isCurrentLatestVersion(bucket, object, versionId string)
 	if err != nil {
 		return false, err
 	}
-	latest := pointerLatestVersion(entry)
-	if latest == "" {
-		latest = "null"
-	}
-	another := hasLatestVersionPointer(entry) && s3a.latestPointerVersionId(entry) == ""
-	if !another {
-		another, err = pointsToAnotherKey(func(dir, name string) (*filer_pb.Entry, error) {
-			return s3a.getObjectScopedEntryRoutedByKey(bucket, normalized, dir, name)
-		}, s3a.getVersionedObjectDir(bucket, normalized), entry)
-		if err != nil {
-			return false, err
-		}
-	}
-	if another {
+	latest := "null"
+	if hasLatestVersionPointer(entry) {
+		// The file it names may be gone, or hold the object of another key.
 		read, err := s3a.getLatestObjectVersion(bucket, object)
 		if err != nil {
 			return false, err
