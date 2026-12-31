@@ -59,13 +59,15 @@ type streamResult struct {
 
 // checksumAgain returns the checksum of the first n bytes of the chunk at url as its server
 // sends them now, unless nothing arrives for patience, or for streamStallDelay after that.
+// The server may not proxy the request: another replica says nothing about its own.
 func checksumAgain(ctx context.Context, url, jwt string, n int, patience time.Duration) (sum uint32, ok bool) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	silence := time.AfterFunc(patience, cancel)
 	defer silence.Stop()
 	at := 0
-	readUrlAsStream(ctx, AppendQueryParameter(url, "readDeleted", "true"), jwt, nil, false, true, 0, n, func(data []byte) {
+	url = AppendQueryParameter(AppendQueryParameter(url, "readDeleted", "true"), "proxied", "true")
+	readUrlAsStream(ctx, url, jwt, nil, false, true, 0, n, func(data []byte) {
 		silence.Reset(streamStallDelay)
 		sum = crc32.Update(sum, castagnoli, data)
 		if at += len(data); at == n {

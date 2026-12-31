@@ -843,3 +843,22 @@ func TestStreamChunkIsCompletedByTheReplicaThatBeganIt(t *testing.T) {
 		t.Fatalf("got %d bytes, %v", got.Len(), err)
 	}
 }
+
+// A server that is over its download limit proxies a read to another replica, whose
+// data says nothing about what it has sent itself.
+func TestStreamChunkComparesWithTheReplicaThatSentTheBeginning(t *testing.T) {
+	shortStreamDelays(t, 5*time.Second)
+	payload, bad := largeChunk()
+	first := newChunkServer(t, func(n int32, w http.ResponseWriter, r *http.Request) {
+		if n > 1 && r.URL.Query().Get("proxied") != "true" {
+			answers(payload, false)(n, w, r)
+			return
+		}
+		breaksOff(bad, len(bad)/2)(n, w, r)
+	})
+	live := newChunkServer(t, answers(payload, false))
+	got := stream(context.Background(), readPath{isFullChunk: true}, len(payload), first.url(), live.url())
+	if !errors.Is(got.err, ErrReplicasDiffer) {
+		t.Fatalf("got %d of %d bytes, %v", len(got.data), len(payload), got.err)
+	}
+}
