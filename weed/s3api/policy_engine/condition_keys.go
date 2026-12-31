@@ -1,6 +1,9 @@
 package policy_engine
 
-import "strings"
+import (
+	"net/url"
+	"strings"
+)
 
 // conditionKeys maps the lowercase name of a condition key to the spelling that
 // its value is stored under. After a name with a slash comes a tag key.
@@ -77,11 +80,30 @@ func CanonicalConditionKey(key string) string {
 const CopySourceKey = "s3:x-amz-copy-source"
 
 // CopySourcePatterns returns the values that a policy has for CopySourceKey in the form in
-// which a request has it: a policy may write them with a leading slash, as clients do.
-func CopySourcePatterns(values []string) []string {
-	patterns := make([]string, len(values))
-	for i, value := range values {
-		patterns[i] = strings.TrimPrefix(value, "/")
+// which a request has it. A policy may write them as clients write the header: with a leading
+// slash, or percent-encoded. expand returns the value of a policy variable.
+func CopySourcePatterns(values []string, expand func(string) string) []string {
+	special := func(s string) int {
+		return strings.Count(s, "*") + strings.Count(s, "?") + strings.Count(s, "$")
+	}
+	patterns := make([]string, 0, len(values))
+	add := func(pattern string) {
+		pattern = strings.TrimPrefix(pattern, "/")
+		if at := PolicyVariableRegex.FindStringIndex(pattern); at != nil && at[0] == 0 {
+			source, slash := strings.CutPrefix(expand(pattern[:at[1]]), "/")
+			if slash && special(source) == 0 {
+				pattern = source + pattern[at[1]:]
+			}
+		}
+		patterns = append(patterns, pattern)
+	}
+	for _, value := range values {
+		add(value)
+		// An encoded wildcard is a character of the key, so that value stays as it is.
+		decoded, err := url.PathUnescape(value)
+		if err == nil && decoded != value && special(decoded) == special(value) {
+			add(decoded)
+		}
 	}
 	return patterns
 }

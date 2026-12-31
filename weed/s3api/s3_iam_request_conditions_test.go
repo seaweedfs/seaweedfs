@@ -43,7 +43,7 @@ func TestSTSSessionPolicyEvaluatesRequestConditions(t *testing.T) {
 				Action:   []string{"s3:PutObject"},
 				Resource: []string{"arn:aws:s3:::copy-bucket/*"},
 				Condition: map[string]map[string]interface{}{
-					"StringNotLike": {"s3:x-amz-copy-source": []interface{}{"src/public/*", "/src/shared/*"}},
+					"StringNotLike": {"s3:x-amz-copy-source": []interface{}{"src/public/*", "/src/shared/*", "src/a%20b/*"}},
 				},
 			},
 			{
@@ -130,6 +130,7 @@ func TestSTSSessionPolicyEvaluatesRequestConditions(t *testing.T) {
 		{name: "object lock mode", bucket: "cond-bucket", headers: map[string]string{"X-Amz-Object-Lock-Mode": "GOVERNANCE"}, want: s3err.ErrAccessDenied},
 		{name: "copy", bucket: "copy-bucket", headers: map[string]string{"X-Amz-Copy-Source": "/src/%70ublic/x"}, want: s3err.ErrNone},
 		{name: "copy, slash in the policy", bucket: "copy-bucket", headers: map[string]string{"X-Amz-Copy-Source": "src/shared/x"}, want: s3err.ErrNone},
+		{name: "copy, encoded in the policy", bucket: "copy-bucket", headers: map[string]string{"X-Amz-Copy-Source": "src/a%20b/x"}, want: s3err.ErrNone},
 		{name: "copy where nothing else is allowed", bucket: "copy-only-bucket", headers: map[string]string{"X-Amz-Copy-Source": "src/x"}, want: s3err.ErrNone},
 		{name: "upload where only copies are allowed", bucket: "copy-only-bucket", want: s3err.ErrAccessDenied},
 		{name: "copy from elsewhere", bucket: "copy-bucket", headers: map[string]string{"X-Amz-Copy-Source": "/src/secret/x"}, want: s3err.ErrAccessDenied},

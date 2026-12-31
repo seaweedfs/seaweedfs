@@ -130,3 +130,34 @@ func TestCopySourceIsTheObjectThatIsCopied(t *testing.T) {
 		}
 	}
 }
+
+// A policy can have the source as a client writes it, also in the value of a variable.
+func TestCopySourcePatternsAreWrittenAsClientsDo(t *testing.T) {
+	claims := map[string]interface{}{"source": "/src/a b/x", "dir": "/src/a b", "bucket": "src", "wild": "/src/*"}
+	for _, c := range []struct {
+		operator, pattern, source string
+		want                      bool
+	}{
+		{"StringLike", "src/a%20b/*", "src/a%20b/x", true},
+		{"StringLike", "%2Fsrc%2Fa%20b/*", "/src/a b/x", true},
+		{"StringEquals", "/src/a%20b/x", "src/a%20b/x", true},
+		{"StringEquals", "src/a%20b/x", "src/a%2520b/x", true},
+		{"StringLike", "src/a%20b/*", "src/ab/x", false},
+		{"StringLike", "src/100%/*", "src/100%25/x", true},
+		{"StringLike", "src/%2A", "src/secret", false},
+		{"StringLike", "src/%24{jwt:bucket}", "src/src", false},
+		{"StringEquals", "${jwt:source}", "/src/a%20b/x", true},
+		{"StringLike", "${jwt:dir}/*", "src/a%20b/x", true},
+		{"StringLike", "/${jwt:bucket}/a%20b/*", "src/a%20b/x", true},
+		{"StringLike", "${jwt:wild}", "src/secret", false},
+		{"StringNotLike", "src/a%20b/*", "src/a%20b/x", false},
+		{"StringNotEquals", "${jwt:source}", "src/a%20b/x", false},
+	} {
+		r := httptest.NewRequest("PUT", "/b/key", nil)
+		r.Header.Set("X-Amz-Copy-Source", c.source)
+		conditions := PolicyConditions{c.operator: {CopySourceKey: NewStringOrStringSlice(c.pattern)}}
+		if got := EvaluateConditions(conditions, RequestConditionValues(r), nil, claims); got != c.want {
+			t.Errorf("%s %s, a copy of %s: %v, want %v", c.operator, c.pattern, c.source, got, c.want)
+		}
+	}
+}
