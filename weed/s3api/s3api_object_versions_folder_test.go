@@ -451,9 +451,10 @@ func TestPointerUpdateKeepsTheObjectAtTheFolder(t *testing.T) {
 func TestVersionCleanupKeepsAMarkerWrittenMeanwhile(t *testing.T) {
 	const versionsPath = "/buckets/b/a" + s3_constants.VersionsFolder
 	folder := func() *filer_pb.Entry {
-		return &filer_pb.Entry{Name: "a.versions", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}
+		return &filer_pb.Entry{Name: "a.versions", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: 1}}
 	}
 	marker := folder()
+	marker.Attributes.Mtime = 5
 	marker.Attributes.Mime = s3_constants.FolderMimeType
 	marker.Extended = map[string][]byte{s3_constants.ExtETagKey: []byte("x"), s3_constants.ExtAmzOwnerKey: []byte("alice")}
 	touched := folder()
@@ -478,6 +479,7 @@ func TestVersionCleanupKeepsAMarkerWrittenMeanwhile(t *testing.T) {
 		{name: "delete, marker written", cleanup: afterDelete, meanwhile: marker, wantErr: errNotVersionsFolder, kept: true},
 		{name: "delete, folder changed", cleanup: afterDelete, meanwhile: touched},
 		{name: "delete, filer without transactions", cleanup: afterDelete, noTxn: true},
+		{name: "delete, marker written, filer without transactions", cleanup: afterDelete, meanwhile: marker, noTxn: true, kept: true},
 		{name: "read, marker written", cleanup: read, meanwhile: marker, kept: true},
 		{name: "read, nothing written", cleanup: read},
 	} {
@@ -491,6 +493,7 @@ func TestVersionCleanupKeepsAMarkerWrittenMeanwhile(t *testing.T) {
 			f.txnCheck = func(*filer_pb.ObjectTransactionRequest) { write() }
 			f.beforeDelete = write
 			if tc.noTxn {
+				f.txnCheck = nil
 				f.txnErr, f.txnNoApply = status.Error(codes.Unimplemented, "no transactions"), true
 			}
 			require.ErrorIs(t, tc.cleanup(newPutTestServer(t, startFakeFiler(t, f))), tc.wantErr)

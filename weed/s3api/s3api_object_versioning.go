@@ -2964,6 +2964,26 @@ func (s3a *S3ApiServer) rmVersionsDir(ctx context.Context, bucket, object string
 	}
 }
 
+// rmFolderNotModified removes the empty folder name in dir on a filer without
+// transactions, which keeps it, without an error, when it was modified in a later
+// second than read.
+func (s3a *S3ApiServer) rmFolderNotModified(ctx context.Context, dir, name string, read *filer_pb.Entry) error {
+	return retryFilerOp(ctx, "rm "+dir+"/"+name, func() error {
+		return s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+			resp, err := client.DeleteEntry(ctx, &filer_pb.DeleteEntryRequest{
+				Directory: dir, Name: name, IsDeleteData: true, IfNotModifiedAfter: read.GetAttributes().GetMtime(),
+			})
+			if err != nil {
+				return err
+			}
+			if resp.Error != "" {
+				return filer.DeleteEntryError(resp.Error)
+			}
+			return nil
+		})
+	})
+}
+
 // removeEmptyVersionsDir removes a .versions directory that holds no entries, while it
 // is still as read: an object written at its path since then stays. With an owner it is
 // removed there: a removal on a filer that lags behind would replicate and take the
@@ -2991,7 +3011,7 @@ func (s3a *S3ApiServer) removeEmptyVersionsDir(ctx context.Context, owner pb.Ser
 			return err
 		})
 		if errors.Is(err, errNoObjectTransaction) {
-			return s3a.rm(ctx, dir, name, true, false)
+			return s3a.rmFolderNotModified(ctx, dir, name, read)
 		}
 	}
 	if err == nil && ownerRefusedNonEmpty(resp) {

@@ -336,6 +336,32 @@ func TestDeleteMarkerKeepsKeysBesideItsHistory(t *testing.T) {
 	}
 }
 
+// A filer without transactions keeps an object "dir/.versions/" that is written while
+// the history of "dir/" is removed.
+func TestDirectoryKeyHistoryKeepsAMarkerWrittenMeanwhile(t *testing.T) {
+	const folder = "/buckets/b/dir/.versions"
+	id := invertedVersionId(time.Now().Add(-time.Hour))
+	marker := &filer_pb.Entry{Name: s3_constants.VersionsFolder, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: 5, Mime: s3_constants.FolderMimeType}}
+	fake := &ambiguousPutFiler{apply: true, txnErr: status.Error(codes.Unimplemented, "no transactions"), txnNoApply: true, entries: map[string]*filer_pb.Entry{
+		"/buckets/b/dir": {Name: "dir", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mime: s3_constants.FolderMimeType}},
+		folder:           {Name: s3_constants.VersionsFolder, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: 1}},
+		folder + "/v_" + id: {Name: "v_" + id, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+			s3_constants.ExtVersionIdKey: []byte(id)}},
+	}}
+	fake.beforeDelete = func() { fake.entries[folder], fake.beforeDelete = marker, nil }
+	s3a := newPutTestServer(t, startFakeFiler(t, fake))
+	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+	s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningEnabled})
+
+	r := httptest.NewRequest(http.MethodDelete, "/b/dir/", nil)
+	require.Equal(t, s3err.ErrNone, s3a.deleteDirectoryMarker(r, "b", "dir/", nil, nil))
+
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	require.NotContains(t, fake.entries, folder+"/v_"+id)
+	require.Same(t, marker, fake.entries[folder])
+}
+
 // A bucket that never had versioning holds no history: keys under
 // "dir/.versions/" are objects, which deleting "dir/" leaves in place.
 func TestDeleteMarkerKeepsKeysUnderVersionsOfUnversionedBucket(t *testing.T) {

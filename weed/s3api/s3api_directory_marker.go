@@ -543,7 +543,7 @@ func (s3a *S3ApiServer) dropDirectoryKeyHistory(r *http.Request, bucket, object 
 				}
 				_, err = s3a.conditionalUpdateEntry(r.Context(), s3a.toFilerPath(bucket, object), updated, history)
 			} else if err == nil {
-				err = s3a.rm(r.Context(), s3a.toFilerPath(bucket, object), s3_constants.VersionsFolder, true, false)
+				err = s3a.rmFolderNotModified(r.Context(), s3a.toFilerPath(bucket, object), s3_constants.VersionsFolder, history)
 			}
 			if err == nil {
 				return false, s3err.ErrNone
