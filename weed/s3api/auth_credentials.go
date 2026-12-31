@@ -2313,6 +2313,11 @@ func (iam *IdentityAccessManagement) authorizeRequest(r *http.Request, identity 
 		}); errCode != s3err.ErrNone {
 			return errCode
 		}
+		if action == s3_constants.ACTION_WRITE && policy_engine.SetsObjectTags(r) {
+			if errCode := iam.authorizeUploadTags(r, identity, bucket, object); errCode != s3err.ErrNone {
+				return errCode
+			}
+		}
 	}
 
 	originalRequest.Header.Set(s3_constants.AmzAccountId, identity.Account.Id)
@@ -3544,7 +3549,38 @@ func (iam *IdentityAccessManagement) AuthorizeObjectWrite(r *http.Request, ident
 	if bucket == "" || objectKey == "" {
 		return s3err.ErrNone
 	}
-	return iam.authorizeObjectKeyAction(r, identity, http.MethodPut, s3_constants.ACTION_WRITE, bucket, objectKey, "")
+	errCode := iam.authorizeObjectKeyAction(r, identity, http.MethodPut, s3_constants.ACTION_WRITE, bucket, objectKey, "")
+	if errCode == s3err.ErrNone && policy_engine.SetsObjectTags(r) {
+		errCode = iam.authorizeUploadTags(r, identity, bucket, objectKey)
+	}
+	return errCode
+}
+
+// authorizeUploadTags decides whether an upload that is allowed may also set its tags.
+// That takes s3:PutObjectTagging, as in AWS: policies can grant access by tags. The Write
+// action has always covered the tags of an upload, so for a caller with that one only a
+// policy that denies it counts.
+func (iam *IdentityAccessManagement) authorizeUploadTags(r *http.Request, identity *Identity, bucket, object string) s3err.ErrorCode {
+	const action = s3_constants.ACTION_TAGGING
+	r = objectKeyPolicyRequest(r, http.MethodPut, bucket, object, "")
+	if identity == nil || !identity.allowsPermissionBoundary(r, action, bucket, object) {
+		return s3err.ErrAccessDenied
+	}
+	policyAllows := false
+	if iam.policyEngine != nil {
+		policyReq, allowed, evaluated, err := iam.evaluateBucketPolicy(bucket, object, action, buildPrincipalARN(identity, r), r, identity.Claims)
+		if err != nil || evaluated && !allowed {
+			return s3err.ErrAccessDenied
+		}
+		r, policyAllows = policyReq, allowed
+	}
+	return iam.decideOnObjectTags(r, bucket, object, func(r *http.Request) s3err.ErrorCode {
+		errCode := iam.decideIdentity(r, identity, action, bucket, object, policyAllows)
+		if errCode != s3err.ErrNone && iam.authorizationRoute(r, identity) == authorizeViaLegacyActions {
+			return iam.VerifyActionPermission(r, identity, s3_constants.ACTION_WRITE, bucket, object)
+		}
+		return errCode
+	})
 }
 
 // AuthorizeObjectAclWrite authorizes setting an ACL on one key the request URL
