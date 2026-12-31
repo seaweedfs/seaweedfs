@@ -590,23 +590,30 @@ func (ms *MasterServer) startAdminScripts() {
 					glog.V(1).Infof("Skipping master maintenance scripts because admin server is connected")
 					continue
 				}
-				shellOptions.FilerAddress = ms.GetOneFiler("")
-				clusterEnv := commandEnv
-				var groupEnvs []*shell.CommandEnv
-				for _, filerGroup := range ms.Cluster.ListFilerGroups(cluster.FilerType) {
-					groupEnvs = append(groupEnvs, commandEnv.ForFilerGroup(string(filerGroup), ms.GetOneFiler(filerGroup)))
-				}
-				if shellOptions.FilerAddress == "" && len(groupEnvs) > 0 {
-					clusterEnv = groupEnvs[0]
-				}
+				groupEnvs := ms.adminScriptGroupEnvs(commandEnv, &shellOptions)
 				for _, line := range scriptLines {
 					for _, c := range shell.SplitCommands(line) {
-						processEachCmd(c, clusterEnv, groupEnvs)
+						processEachCmd(c, commandEnv, groupEnvs)
 					}
 				}
 			}
 		}
 	}()
+}
+
+// adminScriptGroupEnvs returns one environment for each filer group, and gives
+// commandEnv, made of options, a filer. If the default group has none, that is a
+// filer of another group, but commandEnv still works on the whole cluster.
+func (ms *MasterServer) adminScriptGroupEnvs(commandEnv *shell.CommandEnv, options *shell.ShellOptions) (groupEnvs []*shell.CommandEnv) {
+	options.FilerAddress = ms.GetOneFiler("")
+	for _, filerGroup := range ms.Cluster.ListFilerGroups(cluster.FilerType) {
+		filer := ms.GetOneFiler(filerGroup)
+		if options.FilerAddress == "" {
+			options.FilerAddress = filer
+		}
+		groupEnvs = append(groupEnvs, commandEnv.ForFilerGroup(string(filerGroup), filer))
+	}
+	return
 }
 
 // processEachCmd runs a command once, or once in each filer group if it works
