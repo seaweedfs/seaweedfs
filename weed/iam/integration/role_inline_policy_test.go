@@ -192,9 +192,13 @@ func TestARoleWithInlinePoliciesOnly(t *testing.T) {
 
 func TestAnInvalidInlinePolicyIsNotStored(t *testing.T) {
 	m := setupIntegratedIAMSystem(t)
+	principal, notPrincipal := statementPolicy("Allow", "s3:GetObject", "*"), statementPolicy("Allow", "s3:GetObject", "*")
+	principal.Statement[0].Principal, notPrincipal.Statement[0].NotPrincipal = "*", "*"
 	for name, document := range map[string]*policy.PolicyDocument{
-		"no document":  nil,
-		"wrong effect": statementPolicy("allow", "s3:GetObject", "*"),
+		"no document":        nil,
+		"wrong effect":       statementPolicy("allow", "s3:GetObject", "*"),
+		"principal":          principal,
+		"excluded principal": notPrincipal,
 	} {
 		err := m.CreateRole(context.Background(), "", "app", &RoleDefinition{InlinePolicies: map[string]*policy.PolicyDocument{"p": document}})
 		assert.ErrorContains(t, err, "invalid inline policy p", name)

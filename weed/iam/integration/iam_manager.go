@@ -1260,7 +1260,7 @@ func PrepareRoleDefinition(roleName string, roleDef *RoleDefinition) error {
 		}
 	}
 	for name, document := range roleDef.InlinePolicies {
-		if err := policy.ValidatePolicyDocument(document); err != nil {
+		if err := ValidateInlinePolicy(document); err != nil {
 			return fmt.Errorf("invalid inline policy %s: %w", name, err)
 		}
 	}
@@ -1269,6 +1269,20 @@ func PrepareRoleDefinition(roleName string, roleDef *RoleDefinition) error {
 	if roleDef.MaxSessionDuration != 0 {
 		if roleDef.MaxSessionDuration < 3600 || roleDef.MaxSessionDuration > 43200 {
 			return fmt.Errorf("MaxSessionDuration must be between 3600 and 43200 seconds, got %d", roleDef.MaxSessionDuration)
+		}
+	}
+	return nil
+}
+
+// ValidateInlinePolicy checks an inline policy of a role. It is for the role, so it
+// cannot name a principal.
+func ValidateInlinePolicy(document *policy.PolicyDocument) error {
+	if err := policy.ValidatePolicyDocument(document); err != nil {
+		return err
+	}
+	for _, statement := range document.Statement {
+		if statement.Principal != nil || statement.NotPrincipal != nil {
+			return errors.New("policy document should not specify a principal")
 		}
 	}
 	return nil
