@@ -135,6 +135,7 @@ func TestCopyChunkFromReplicasLeavesAHungServer(t *testing.T) {
 			<-r.Context().Done()
 		}))
 		defer hanging.Close()
+		defer hanging.CloseClientConnections() // Close waits for its handlers
 		done := make(chan error, 1)
 		go func() { done <- copied(hanging.URL+"/1,aa", good.URL+"/1,aa") }()
 		select {
