@@ -889,7 +889,7 @@ func TestHandoverClassifiesEveryHandleField(t *testing.T) {
 		"InodeToPath": {
 			"RWMutex": "rebuilt", "inodes": "rebuilt", "forgotten": "crosses", "forgottenInodes": "crosses", "elsewhere": "dropped", "removedNames": "dropped", "onDirectoryFound": "rebuilt", "dirMoves": "dropped", "dirMoved": "dropped",
 			"cacheMetaTtlSec": "config", "inode2path": "crosses", "path2inode": "rebuilt", "dirStates": "crosses",
-			"dirPaths": "rebuilt", "fileInodes": "dropped", "wasCachedDirs": "dropped", "wasCachedOrder": "dropped", "wasCachedGen": "dropped",
+			"dirPaths": "rebuilt", "fileInodes": "crosses", "wasCachedDirs": "dropped", "wasCachedOrder": "dropped", "wasCachedGen": "dropped",
 			"lostNames": "crosses", "lostNamesSwept": "dropped", "lostNamesKept": "dropped",
 		},
 		"InodeEntry": {"path": "crosses", "nlookup": "crosses", "extraPaths": "crosses"},

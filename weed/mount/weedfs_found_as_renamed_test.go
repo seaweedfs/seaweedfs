@@ -3,6 +3,7 @@
 package mount
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"slices"
@@ -47,6 +48,20 @@ func (m *movedDirTest) lookup(dir uint64, name string) uint64 {
 		m.Errorf("lookup of %s: %v", name, code)
 	}
 	return out.NodeId
+}
+
+// handOverInodes has the mount go on with the inode table that a new process gets.
+func (m *movedDirTest) handOverInodes() {
+	m.Helper()
+	from, to := newHandoverWFS(m.T), newHandoverWFS(m.T)
+	from.inodeToPath, to.inodeToPath = m.wfs.inodeToPath, NewInodeToPath("/", 0)
+	if err := to.ImportHandoverState(bytes.NewReader(exportToBytes(m.T, from))); err != nil {
+		m.Fatal(err)
+	}
+	m.wfs.inodeToPath = to.inodeToPath
+	m.wfs.metaCache.SetDropListingFn(m.wfs.inodeToPath.InvalidateChildrenCache)
+	m.wfs.metaCache.SetUncacheFn(m.wfs.inodeToPath.UncacheChildren)
+	m.wfs.inodeToPath.onDirectoryFound = m.wfs.foundDirAgain
 }
 
 // Another client renames a directory once the filer has told what is in it, and the
@@ -162,11 +177,14 @@ func TestFoundAgainWithAnotherNumber(t *testing.T) {
 		before      func(m *movedDirTest)
 		first, then func(m *movedDirTest) uint64
 		isDirectory bool
+		handover    bool // between the two
 	}{
-		"a file, looked up twice":      {before: taken, first: looked, then: looked},
-		"a file, listed and looked up": {before: taken, first: listed, then: looked},
-		"a file, looked up and listed": {before: taken, first: looked, then: listed},
-		"a directory, looked up twice": {before: taken, first: looked, then: looked, isDirectory: true},
+		"a file, looked up twice":       {before: taken, first: looked, then: looked},
+		"a file, listed and looked up":  {before: taken, first: listed, then: looked},
+		"a file, looked up and listed":  {before: taken, first: looked, then: listed},
+		"a directory, looked up twice":  {before: taken, first: looked, then: looked, isDirectory: true},
+		"a file, after a handover":      {before: taken, first: looked, then: looked, handover: true},
+		"a directory, after a handover": {before: taken, first: looked, then: looked, isDirectory: true, handover: true},
 		"a file that replaced a known one": {before: func(m *movedDirTest) {
 			m.wfs.inodeToPath.Lookup(oldDirName.Child(m.names[0]), 1, false, false, number+500, true)
 		}, first: looked, then: looked},
@@ -181,6 +199,9 @@ func TestFoundAgainWithAnotherNumber(t *testing.T) {
 			node := tc.first(m)
 			if node == number {
 				t.Fatalf("it has the inode it is stored with")
+			}
+			if tc.handover {
+				m.handOverInodes()
 			}
 			var tell func()
 			renamed := func() {

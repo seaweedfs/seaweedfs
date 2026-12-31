@@ -31,7 +31,8 @@ type InodeToPath struct {
 	// goes through the map that holds one full path per inode.
 	dirPaths map[util.FullPath]*dirState
 	// fileInodes has the number a file is stored with, by its inode, if they
-	// differ: another file had that number here, or had the name before.
+	// differ: another file had that number here, or had the name before. After a
+	// handover also that of a directory, until a lookup tells dirState.
 	fileInodes map[uint64]uint64
 	// wasCachedDirs remembers directories that once held a fully cached
 	// listing. Unlike the flags on dirState it survives invalidation, idle
@@ -401,13 +402,19 @@ func (i *InodeToPath) hasLeft(dirInode uint64, path util.FullPath, fileInode uin
 	if !found || fileInode == 0 {
 		return !found
 	}
-	number := inode
+	return i.storedNumber(inode) != fileInode
+}
+
+// storedNumber returns the number inode is stored with, as far as known, else inode.
+// Requires the table lock.
+func (i *InodeToPath) storedNumber(inode uint64) uint64 {
 	if d := i.dirStates[inode]; d != nil && d.fileInode != 0 {
-		number = d.fileInode
-	} else if stored, differs := i.fileInodes[inode]; differs {
-		number = stored
+		return d.fileInode
 	}
-	return number != fileInode
+	if number, differs := i.fileInodes[inode]; differs {
+		return number
+	}
+	return inode
 }
 
 // noteFileInode notes the number the file inode is stored with. Requires the table
