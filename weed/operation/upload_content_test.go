@@ -2221,9 +2221,11 @@ func (c *oneHostClient) Do(req *http.Request) (*http.Response, error) {
 	if req.URL.Host != c.host {
 		return http.DefaultClient.Do(req)
 	}
-	if req.Method == http.MethodPost {
-		c.posts.Add(1)
+	// The cleanup must not outlast the test, others wait for it.
+	if req.Method != http.MethodPost {
+		return nil, errors.New("no cleanup")
 	}
+	c.posts.Add(1)
 	return nil, c.do(req.Context())
 }
 
