@@ -1170,7 +1170,7 @@ func (uploader *Uploader) upload_content(ctx context.Context, data []byte, optio
 	stopHungWatch := func() {}
 	if option.Reassigns {
 		lastSign := func() int64 { return max(takenAt.Load(), hostAnsweredAt.Load()) }
-		stopHungWatch = watchHungHost(max(uploadHungTimeout, uploadBodyDeadline(bodySize)), lastSign, func(quiet time.Duration) {
+		stopHungWatch = watchHungHost(max(uploadHungTimeout, uploadBodyDeadline(bodySize)+time.Second), lastSign, func(quiet time.Duration) {
 			if !uploadDone.CompareAndSwap(false, true) {
 				return
 			}
@@ -1389,8 +1389,9 @@ var uploadNoProgressTimeout = 30 * time.Second
 // second longer than the master waits for a heartbeat (volumeHeartbeatTimeout), so that
 // the volume assigned next is not on the same server, and above the longest a volume
 // server parks a body before it answers 503 (volumeClientUploadWaitCap, 5s).
-// A large body gets its uploadBodyDeadline instead: its server answers once the
-// replicas have the data, and allows as long for that (replicaRequestBound).
+// A large body gets a second more than its uploadBodyDeadline instead: its server
+// answers once the replicas have the data, and allows as long as that deadline for
+// it (replicaRequestBound).
 var uploadHungTimeout = 3*constants.VolumePulsePeriod + time.Second
 
 // watchHungHost calls cut once there was no sign of the server of an upload for
