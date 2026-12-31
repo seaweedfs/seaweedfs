@@ -545,6 +545,16 @@ func (h *Handler) rewriteManifests(
 			}
 		}
 
+		if len(entries) == 0 {
+			if err := checkNoLiveFiles(mf, manifestData, specByID, schema); err != nil {
+				return "", nil, err
+			}
+			// Every file it lists has left the table: it goes, and no manifest is
+			// written for a spec without files, which the writer refuses.
+			manifestsRewritten++
+			continue
+		}
+
 		se, ok := specMap[sid]
 		if !ok {
 			se = &specEntries{specID: sid, spec: spec}
@@ -565,6 +575,9 @@ func (h *Handler) rewriteManifests(
 
 	if len(specMap) == 0 {
 		return "no data entries to rewrite", nil, nil
+	}
+	if manifestsRewritten <= int64(len(specMap)) {
+		return fmt.Sprintf("nothing to merge: %d data manifests of as many partition specs", manifestsRewritten), nil, nil
 	}
 
 	version := meta.FormatVersion()
@@ -700,6 +713,28 @@ func (h *Handler) rewriteManifests(
 // ---------------------------------------------------------------------------
 // Commit Protocol with Retry
 // ---------------------------------------------------------------------------
+
+// checkNoLiveFiles refuses to take a manifest that reads as one without live
+// files for that when it may have been cut short: the manifest list counts live
+// files in it, or does not say (the counts are optional in v1) and the manifest
+// has no entry at all, not even of a file that left.
+func checkNoLiveFiles(mf iceberg.ManifestFile, data []byte, specs map[int]iceberg.PartitionSpec, schema *iceberg.Schema) error {
+	added, existing := mf.AddedDataFiles(), mf.ExistingDataFiles()
+	if added > 0 || existing > 0 {
+		return fmt.Errorf("manifest %s holds no live file, the manifest list counts %d added and %d existing", mf.FilePath(), added, existing)
+	}
+	if added == 0 && existing == 0 {
+		return nil
+	}
+	entries, err := s3tables.ReadManifest(mf, data, false, specs, schema)
+	if err != nil {
+		return fmt.Errorf("parse manifest %s: %w", mf.FilePath(), err)
+	}
+	if len(entries) == 0 {
+		return fmt.Errorf("manifest %s has no entry, and the manifest list does not say how many files it lists", mf.FilePath())
+	}
+	return nil
+}
 
 // nextSequenceNumber is the sequence number the table's next snapshot takes. A v1
 // table has none, and Java clients refuse one whose snapshots carry any.
