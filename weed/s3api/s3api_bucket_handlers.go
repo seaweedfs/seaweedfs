@@ -1147,8 +1147,8 @@ func (s3a *S3ApiServer) GetBucketAclHandler(w http.ResponseWriter, r *http.Reque
 		if !bucketConfig.aclsDisabled() {
 			storedGrants = parseAclGrants(bucketConfig.ACL)
 		}
-		if bucketConfig.Owner != "" {
-			ownerId = bucketConfig.Owner
+		if bucketConfig.Owner != "" || bucketConfig.aclsDisabled() {
+			ownerId = bucketConfig.aclOwner()
 		}
 	}
 	// Stored grants are reported verbatim: an explicitly saved anonymous
@@ -1188,8 +1188,8 @@ func (s3a *S3ApiServer) PutBucketAclHandler(w http.ResponseWriter, r *http.Reque
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
-	if bucketConfig.Owner != "" {
-		ownerId = bucketConfig.Owner
+	if bucketConfig.Owner != "" || bucketConfig.aclsDisabled() {
+		ownerId = bucketConfig.aclOwner()
 	}
 
 	// Get bucket ownership settings (these would be used for ownership validation in a full implementation)

@@ -35,6 +35,8 @@ func TestBucketOwnerEnforcedDisablesACLs(t *testing.T) {
 		filer.entries["/buckets/"+bucket+"/public"] = object("public", publicReadACL)
 		filer.entries["/buckets/"+bucket+"/private"] = object("private", `[{"Grantee":{"ID":"admin","Type":"CanonicalUser"},"Permission":"FULL_CONTROL"}]`)
 	}
+	filer.entries["/buckets/old/foreign"] = object("foreign", `[{"Grantee":{"ID":"uploader","Type":"CanonicalUser"},"Permission":"FULL_CONTROL"}]`)
+	filer.entries["/buckets/old/foreign"].Extended[s3_constants.ExtAmzOwnerKey] = []byte("uploader")
 	// An earlier version let both be set.
 	filer.entries["/buckets/old"].Extended[s3_constants.ExtOwnershipKey] = []byte(s3_constants.OwnershipBucketOwnerEnforced)
 
@@ -107,6 +109,13 @@ func TestBucketOwnerEnforcedDisablesACLs(t *testing.T) {
 		}
 	}
 
+	// The ACL that is reported for an object of another account, sent back.
+	_, acl := send(s3a.GetObjectAclHandler, http.MethodGet, "old", "foreign", "acl", "")
+	assert.NotContains(t, acl, "uploader")
+	code, answer = send(s3a.PutObjectAclHandler, http.MethodPut, "old", "foreign", "acl", acl)
+	assert.Equal(t, http.StatusBadRequest, code)
+	assert.Contains(t, answer, "AccessControlListNotSupported")
+
 	// The ACLs of the objects are still there.
 	code, answer = setOwnership(s3_constants.OwnershipObjectWriter)
 	require.Equal(t, http.StatusOK, code, answer)
@@ -178,7 +187,9 @@ func TestGrantsOthers(t *testing.T) {
 		"owner":           {[]*s3.Grant{grant("owner", ""), grant("owner", "")}, false},
 		"another account": {[]*s3.Grant{grant("owner", ""), grant("alice", "")}, true},
 		"a group":         {[]*s3.Grant{grant("owner", ""), grant("", s3_constants.GranteeGroupAllUsers)}, true},
-		"no grantee":      {[]*s3.Grant{nil, {}}, false},
+		"a group beside the id of the owner": {[]*s3.Grant{{Permission: aws.String(s3_constants.PermissionRead), Grantee: &s3.Grantee{
+			Type: aws.String(s3_constants.GrantTypeGroup), ID: aws.String("owner"), URI: aws.String(s3_constants.GranteeGroupAllUsers)}}}, true},
+		"no grantee": {[]*s3.Grant{nil, {}}, false},
 	} {
 		assert.Equal(t, tc.want, grantsOthers(tc.grants, "owner"), name)
 	}
