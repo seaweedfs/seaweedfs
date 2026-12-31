@@ -100,14 +100,13 @@ func evalArgs(action string, conditions map[string][]string) *PolicyEvaluationAr
 	}
 }
 
-func evalArgsWithSSE(action, inheritedSSE string) *PolicyEvaluationArgs {
-	return &PolicyEvaluationArgs{
-		Action:                action,
-		Resource:              "arn:aws:s3:::test-bucket/object.txt",
-		Principal:             "*",
-		Conditions:            map[string][]string{},
-		InheritedSSEAlgorithm: inheritedSSE,
+// evalArgsWithSSE are those of a request on an upload: they say how that was created.
+func evalArgsWithSSE(action, uploadSSE string) *PolicyEvaluationArgs {
+	conditions := map[string][]string{}
+	if uploadSSE != "" {
+		conditions["s3:x-amz-server-side-encryption"] = []string{uploadSSE}
 	}
+	return evalArgs(action, conditions)
 }
 
 // TestSSEStringEqualsPresent – StringEquals with AES256 header present should Allow.
@@ -221,7 +220,6 @@ func TestSSEMultipartKMSExempt(t *testing.T) {
 func TestSSEMultipartNoSSEDenied(t *testing.T) {
 	engine := newEngineWithPolicy(t, multipartPolicy)
 
-	// inheritedSSE="" means CreateMultipartUpload was sent without SSE
 	result := engine.EvaluatePolicy("test-bucket", evalArgsWithSSE("s3:UploadPart", ""))
 	if result != PolicyResultDeny {
 		t.Errorf("UploadPart with no inherited SSE should be Deny, got %v", result)

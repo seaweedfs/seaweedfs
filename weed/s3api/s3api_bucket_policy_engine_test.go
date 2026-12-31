@@ -17,13 +17,13 @@ func uploadPartRequest() *http.Request {
 	return r
 }
 
-// The upload is looked up for a condition on its encryption, which a bucket
+// The upload is looked up for a condition on its settings, which a bucket
 // without a policy does not have.
 func TestEvaluatePolicyOfABucketWithoutOneLooksUpNothing(t *testing.T) {
 	bpe := NewBucketPolicyEngine()
-	bpe.MultipartSSELookup = func(bucket, object, uploadID string) string {
+	bpe.UploadConditions = func(bucket, object, uploadID string) map[string][]string {
 		t.Errorf("looked up the upload %s of %s/%s", uploadID, bucket, object)
-		return ""
+		return nil
 	}
 	for _, principal := range []string{"*", "arn:aws:iam::000000000000:user/u"} {
 		if allowed, evaluated, err := bpe.EvaluatePolicy("b", "o", string(s3_constants.ACTION_WRITE), principal, uploadPartRequest(), nil, nil); allowed || evaluated || err != nil {
