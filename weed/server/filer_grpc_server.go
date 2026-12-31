@@ -776,11 +776,14 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 		}
 	}
 	// A recompute under a condition writes the pointer entry it was checked on:
-	// lock that too, or a plain write of it lands between check and write.
+	// lock that too, or a plain write of it lands between check and write. So
+	// does the removal of an empty parent.
 	var pointerPath util.FullPath
 	for _, m := range req.Mutations {
 		if m.Type == filer_pb.ObjectMutation_RECOMPUTE_LATEST && conditionIsSet(m.Condition) {
 			pointerPath = util.JoinPath(m.Directory, m.Name)
+		} else if m.RemoveEmptyParent {
+			pointerPath = util.FullPath(m.Directory)
 		}
 	}
 	lockPath := util.FullPath(req.LockKey)
@@ -1583,8 +1586,11 @@ func (fs *FilerServer) applyObjectMutation(ctx context.Context, m *filer_pb.Obje
 			// directory losing its last version) is torn down in the same locked
 			// transaction. Best-effort: a non-empty or already-removed parent is
 			// the expected no-op, and a failed teardown must not fail the
-			// already-applied delete.
-			parentErr := fs.filer.DeleteEntryMetaAndData(ctx, util.FullPath(m.Directory), false, false, false, fromOtherCluster, signatures, time.Time{})
+			// already-applied delete. An object stored at the parent's path stays.
+			parent, parentErr := fs.filer.FindEntry(ctx, util.FullPath(m.Directory))
+			if parentErr == nil && parent.ToProtoEntry().IsVersionsFolder(err == nil) {
+				parentErr = fs.filer.DeleteEntryMetaAndData(ctx, util.FullPath(m.Directory), false, false, false, fromOtherCluster, signatures, time.Time{})
+			}
 			if parentErr != nil && parentErr != filer_pb.ErrNotFound && !errors.Is(parentErr, filer.ErrNonEmptyFolder) {
 				glog.V(1).InfofCtx(ctx, "remove empty parent %s: %v", m.Directory, parentErr)
 			}

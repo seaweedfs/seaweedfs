@@ -166,7 +166,7 @@ func (c *commandS3VersionsAudit) Do(args []string, commandEnv *CommandEnv, write
 				// exclusive so the final report's category counts sum to
 				// versionsDirs.
 				switch {
-				case !hasChild:
+				case !hasChild && entry.IsVersionsFolder(true):
 					atomic.AddUint64(&empty, 1)
 					if *verbose {
 						fmt.Fprintf(writer, "empty: %s\n", versionsPath)

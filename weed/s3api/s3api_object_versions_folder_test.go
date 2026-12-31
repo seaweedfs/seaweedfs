@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 // The keys "a" and "a.versions/x" share the folder "a.versions": an object below it is
@@ -323,5 +325,68 @@ func TestSuspendedRoutedPutKeepsTheObjectOfAnotherKey(t *testing.T) {
 		require.Equal(t, 1, f.txnCount)
 		require.Equal(t, !marker, f.entries[path] != nil, "marker %v", marker)
 		require.Empty(t, latestVersionId(f))
+	}
+}
+
+// A read of "a" and the delete of a version of "a" clean up the folder "a.versions",
+// but not an object that is stored at that path.
+func TestVersionCleanupKeepsAnObjectAtTheFolder(t *testing.T) {
+	const versionsPath = "/buckets/b/a" + s3_constants.VersionsFolder
+	old := time.Now().Add(-3 * staleVersionPointerGrace)
+	id := invertedVersionId(old)
+	marker := func(keys ...string) *filer_pb.Entry {
+		entry := &filer_pb.Entry{Name: "a.versions", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mime: s3_constants.FolderMimeType}, Extended: map[string][]byte{}}
+		for _, key := range keys {
+			entry.Extended[key] = []byte("x")
+		}
+		return entry
+	}
+	stale := func(entry *filer_pb.Entry) *filer_pb.Entry {
+		entry.Extended[s3_constants.ExtLatestVersionIdKey] = []byte(id)
+		entry.Extended[s3_constants.ExtLatestVersionFileNameKey] = []byte("v_" + id)
+		return entry
+	}
+	folder := marker()
+	folder.Attributes.Mime = ""
+	for _, tc := range []struct {
+		name  string
+		entry *filer_pb.Entry
+		kept  bool
+	}{
+		{"file", &filer_pb.Entry{Name: "a.versions", Attributes: &filer_pb.FuseAttributes{FileSize: 4}, Content: []byte("data"), Extended: map[string][]byte{s3_constants.ExtETagKey: []byte("x")}}, true},
+		{"file without metadata", &filer_pb.Entry{Name: "a.versions", Attributes: &filer_pb.FuseAttributes{FileSize: 4}, Content: []byte("data")}, true},
+		{"marker", marker(s3_constants.ExtAmzOwnerKey), true},
+		{"marker without metadata", marker(), true},
+		{"marker with a stale pointer", stale(marker(s3_constants.ExtAmzOwnerKey)), true},
+		{"typed folder with a stale pointer", stale(marker()), false},
+		{"folder", folder, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			newServer := func() (*S3ApiServer, *ambiguousPutFiler) {
+				f := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{versionsPath: proto.Clone(tc.entry).(*filer_pb.Entry)}}
+				return newPutTestServer(t, startFakeFiler(t, f)), f
+			}
+			check := func(f *ambiguousPutFiler) {
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				if tc.kept {
+					require.Contains(t, f.entries, versionsPath)
+				} else {
+					require.NotContains(t, f.entries, versionsPath)
+				}
+			}
+
+			s3a, f := newServer()
+			_, err := s3a.doGetLatestObjectVersion("b", "a", 1)
+			require.ErrorIs(t, err, filer_pb.ErrNotFound)
+			check(f)
+
+			if tc.name == "marker without metadata" {
+				return // the folder of an old release, once a version was deleted from it
+			}
+			s3a, f = newServer()
+			require.NoError(t, s3a.updateLatestVersionAfterDeletion(context.Background(), "b", "a"))
+			check(f)
+		})
 	}
 }

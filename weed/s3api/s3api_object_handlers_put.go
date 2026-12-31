@@ -2702,6 +2702,7 @@ func (s3a *S3ApiServer) updateIsLatestFlagsForSuspendedVersioning(bucket, object
 
 		// Update the .versions directory entry
 		err = s3a.mkFile(bucketDir, versionsObjectPath, versionsEntry.Chunks, func(updatedEntry *filer_pb.Entry) {
+			updatedEntry.IsDirectory = true
 			updatedEntry.Extended = versionsEntry.Extended
 			updatedEntry.Attributes = versionsEntry.Attributes
 			updatedEntry.Chunks = versionsEntry.Chunks
@@ -2872,6 +2873,7 @@ func (s3a *S3ApiServer) updateLatestVersionInDirectory(bucket, object, versionId
 
 	// Update the .versions directory entry with metadata
 	err = s3a.mkFile(bucketDir, versionsObjectPath, versionsEntry.Chunks, func(updatedEntry *filer_pb.Entry) {
+		updatedEntry.IsDirectory = true
 		updatedEntry.Extended = versionsEntry.Extended
 		updatedEntry.Attributes = versionsEntry.Attributes
 		updatedEntry.Chunks = versionsEntry.Chunks
