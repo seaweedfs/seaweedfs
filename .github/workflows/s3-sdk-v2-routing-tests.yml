@@ -2,7 +2,7 @@ name: "S3 SDK V2 Route Disambiguation Tests"
 
 on:
   push:
-    branches: [ master ]
+    branches: [ ci/master-suites-local-runners ]
     paths:
       - 'weed/s3api/**'
       - 'test/s3/sdk_v2_routing/**'
@@ -26,7 +26,7 @@ jobs:
     name: S3 SDK V2 Routing Tests
     # Pushes to master run on our own machines, see .github/OWN_RUNNERS.md.
     # Pull requests always stay on GitHub-hosted runners.
-    runs-on: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && vars.MASTER_PUSH_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ github.event_name == 'push' && github.ref == 'refs/heads/ci/master-suites-local-runners' && vars.MASTER_PUSH_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 10
     steps:
       - name: Check out code
