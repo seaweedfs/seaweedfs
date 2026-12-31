@@ -226,3 +226,25 @@ func TestLikeConditionVariableValuesAreNotWildcards(t *testing.T) {
 		t.Errorf("ArnLike matched another user's ARN through a wildcard sub")
 	}
 }
+
+// ${*}, ${?} and ${$} in a policy are the characters, not wildcards or variables.
+func TestEscapedCharactersAreLiteral(t *testing.T) {
+	engine := NewPolicyEngine()
+	if err := engine.SetBucketPolicy("b", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject",
+		"Resource":["arn:aws:s3:::b/star${*}","arn:aws:s3:::b/mark${?}","arn:aws:s3:::b/${$}{jwt:sub}/*"]}]}`); err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]PolicyEvaluationResult{
+		"star*":        PolicyResultAllow,
+		"stars":        PolicyResultIndeterminate,
+		"mark?":        PolicyResultAllow,
+		"marks":        PolicyResultIndeterminate,
+		"${jwt:sub}/x": PolicyResultAllow,
+		"alice/x":      PolicyResultIndeterminate,
+	} {
+		if got := engine.EvaluatePolicy("b", &PolicyEvaluationArgs{Action: "s3:GetObject", Resource: "arn:aws:s3:::b/" + key, Principal: "*",
+			Claims: map[string]interface{}{"sub": "alice"}}); got != want {
+			t.Errorf("%s: %v, want %v", key, got, want)
+		}
+	}
+}

@@ -341,6 +341,12 @@ func (engine *PolicyEngine) matchesPatterns(patterns []*regexp.Regexp, value str
 	return false
 }
 
+// IsEscapedCharacter reports whether the name of a policy variable is a character that is
+// special in a pattern: ${*}, ${?} and ${$} stand for the character itself.
+func IsEscapedCharacter(variable string) bool {
+	return variable == "*" || variable == "?" || variable == "$"
+}
+
 // SubstituteVariables replaces ${variable} in a pattern with values from context and claims
 // Supports:
 //   - Standard context variables (aws:SourceIp, s3:prefix, etc.)
@@ -351,6 +357,9 @@ func SubstituteVariables(pattern string, context map[string][]string, claims map
 		// match is like "${aws:username}"
 		// extract variable name "aws:username"
 		variable := match[2 : len(match)-1]
+		if IsEscapedCharacter(variable) {
+			return variable
+		}
 
 		// Check standard context first
 		if values, ok := context[CanonicalConditionKey(variable)]; ok && len(values) > 0 {

@@ -1532,6 +1532,9 @@ func expandPolicyVariables(pattern string, evalCtx *EvaluationContext) string {
 	result := policyVariablePattern.ReplaceAllStringFunc(pattern, func(match string) string {
 		// Extract variable name from ${variable}
 		variable := policy_engine.CanonicalConditionKey(match[2 : len(match)-1])
+		if policy_engine.IsEscapedCharacter(variable) {
+			return variable
+		}
 
 		// Only substitute if the variable is in the allowlist or is a dynamic
 		// identity-claim variable (jwt:/saml:/oidc:)
