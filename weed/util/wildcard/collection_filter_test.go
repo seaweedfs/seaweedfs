@@ -108,3 +108,26 @@ func TestExpandCollectionFilter(t *testing.T) {
 		}
 	}
 }
+
+func TestCollectionMatcherNames(t *testing.T) {
+	for filter, want := range map[string]bool{
+		"_meta":                        true,
+		"photos, _meta":                true,
+		"":                             false,
+		"*":                            false,
+		"_m*":                          false,
+		"_default":                     false,
+		"^(_meta|logs,_meta,archive)$": false,
+	} {
+		matcher, err := CompileCollectionMatcher(filter)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := matcher.Names("_meta"); got != want {
+			t.Errorf("filter %q names _meta: %v, want %v", filter, got, want)
+		}
+		if got := matcher.Names(""); got != (filter == "_default") {
+			t.Errorf("filter %q names the default collection: %v", filter, got)
+		}
+	}
+}
