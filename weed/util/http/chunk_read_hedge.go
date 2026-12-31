@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -41,6 +42,10 @@ const maxHedgesPerRead = 2
 // errNoAnswer marks a location that had not even sent its response headers by
 // the time another location delivered the chunk.
 var errNoAnswer = errors.New("no response headers before another location delivered the chunk")
+
+// ErrAskLater is the error of a location that was not asked, as it has no room for
+// the read now. It is offered the read once more, after the other locations.
+var ErrAskLater = errors.New("no room for the read now")
 
 // Hedging is budgeted so that a cluster that is slow everywhere is not asked
 // for every chunk twice: hedges stay below a tenth of the chunk reads. Reads
@@ -210,8 +215,9 @@ func hedgedChunkPass(ctx context.Context, urls []string, buffer []byte, hedging 
 		noHedgeTil time.Time // no budget or memory was left for a hedge, look again then
 		stopAsking bool
 		finalErr   error
-		throttled  error // a hedge's server was too busy to serve it
-		otherErr   error // a location that failed other than with a 404
+		throttled  error    // a hedge's server was too busy to serve it
+		otherErr   error    // a location that failed other than with a 404
+		putBack    []string // the locations with ErrAskLater
 	)
 
 	// destination is where a new request reads: the caller's buffer when no
@@ -450,6 +456,21 @@ func hedgedChunkPass(ctx context.Context, urls []string, buffer []byte, hedging 
 			}
 			if a.scratch {
 				freeScratch(a.dst)
+			}
+			if errors.Is(r.err, ErrAskLater) {
+				if err == nil {
+					err, retryable = r.err, true
+				}
+				askNext()
+				// behind the one just asked, which may not answer
+				if !slices.Contains(putBack, a.url) {
+					putBack = append(putBack, a.url)
+					urls = append(urls[:len(urls):len(urls)], a.url)
+				}
+				if running == 0 {
+					askNext() // it was the last one
+				}
+				continue
 			}
 			if !r.retryable {
 				if a.hedge && errors.Is(r.err, ErrTooManyRequests) {
