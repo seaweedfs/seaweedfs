@@ -547,6 +547,37 @@ func TestStreamChunkDoesNotGoOnBehindDamagedData(t *testing.T) {
 		}
 	})
 
+	t.Run("stalled for good", func(t *testing.T) {
+		shortStreamDelays(t, 50*time.Millisecond)
+		stalling := newChunkServer(t, func(n int32, w http.ResponseWriter, r *http.Request) {
+			sendHeaders(w, damaged, false)
+			w.Write(damaged[:len(damaged)/2])
+			flush(w)
+			<-r.Context().Done()
+		})
+		good := newChunkServer(t, stored(p, payload))
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		mustFail(t, stream(ctx, p, len(payload), stalling.url(), good.url()))
+	})
+
+	// The good copy pauses, and the other one is damaged.
+	t.Run("damaged copy beside one that pauses", func(t *testing.T) {
+		shortStreamDelays(t, 100*time.Millisecond)
+		pausing := newChunkServer(t, func(n int32, w http.ResponseWriter, r *http.Request) {
+			sendHeaders(w, payload, false)
+			w.Write(payload[:len(payload)/2])
+			flush(w)
+			time.Sleep(4 * streamStallDelay)
+			w.Write(payload[len(payload)/2:])
+		})
+		bad := newChunkServer(t, breaksOffAfter(damaged, len(damaged)*3/4))
+		stream(context.Background(), p, len(payload), pausing.url(), bad.url()).mustBe(t, payload)
+		if n := bad.requests.Load(); n != 1 {
+			t.Fatalf("the damaged copy was asked %d times, want once", n)
+		}
+	})
+
 	// The next location has less than what was passed on.
 	t.Run("shorter", func(t *testing.T) {
 		bad := newChunkServer(t, breaksOffAfter(damaged, len(damaged)/2))

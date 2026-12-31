@@ -66,7 +66,8 @@ type streamResult struct {
 // location that did not get to the end may be wrong, then. So the next one is
 // asked for the whole chunk again. It goes on with the data if it has the same up
 // to there, and has failed if it has not. A range is checked before any of it is
-// sent: only the rest is asked for.
+// sent: only the rest is asked for. When a location had other data and none is
+// left to ask, one that stays quiet is not waited for without end.
 //
 // It returns whether a location failed or did not answer on the way, which says
 // the caller's location list may be stale, and the error of the pass with
@@ -95,6 +96,7 @@ func StreamChunk(ctx context.Context, urls []string, selectJwt func() string, ci
 		panicked   any
 		finalErr   error
 		throttled  error // a hedge's server was too busy to serve it
+		disputed   error // a location has other data than what was passed on
 		otherErr   error // a location that failed other than with a 404
 	)
 	mu.Lock()
@@ -150,9 +152,7 @@ func StreamChunk(ctx context.Context, urls []string, selectJwt func() string, ci
 		passed.Bytes += n
 		a.at += n
 		passed.crc = crc32.Update(passed.crc, castagnoli, data[:n])
-		if next < len(urls) {
-			a.progress.arrived() // the time of the write is not the server's
-		}
+		a.progress.arrived() // the time of the write is not the server's
 	}
 
 	askNext := func(hedge bool) {
@@ -219,8 +219,13 @@ func StreamChunk(ctx context.Context, urls []string, selectJwt func() string, ci
 	var timer *time.Timer
 	for running > 0 {
 		var quiet <-chan time.Time
-		if !stopAsking && next < len(urls) && hedges < maxHedgesPerRead {
-			wait := max(time.Until(quietAt()), time.Until(noHedgeTil), time.Millisecond)
+		var patience time.Duration
+		lastWait := disputed != nil && next >= len(urls)
+		if lastWait {
+			patience = 10 * streamStallDelay
+		}
+		if lastWait || !stopAsking && next < len(urls) && hedges < maxHedgesPerRead {
+			wait := max(time.Until(quietAt().Add(patience)), time.Until(noHedgeTil), time.Millisecond)
 			if timer == nil {
 				timer = time.NewTimer(wait)
 				defer timer.Stop()
@@ -249,8 +254,11 @@ func StreamChunk(ctx context.Context, urls []string, selectJwt func() string, ci
 		}
 
 		if r.attempt == nil {
-			if time.Now().Before(quietAt()) {
+			if time.Now().Before(quietAt().Add(patience)) {
 				continue // something arrived meanwhile
+			}
+			if lastWait {
+				return true, true, disputed
 			}
 			// other reads may have found out since which servers do not answer
 			urls = append(urls[:next:next], ReachableFirst(urls[next:])...)
@@ -278,6 +286,7 @@ func StreamChunk(ctx context.Context, urls []string, selectJwt func() string, ci
 		}
 		if r.attempt.differs {
 			r.err, r.retryable = fmt.Errorf("%s has other data than the %d bytes that were passed on", r.attempt.url, passed.Bytes), true
+			disputed = r.err
 		} else if r.err == nil && r.attempt.at < max(size, passed.Bytes) {
 			r.err, r.retryable = io.ErrUnexpectedEOF, true
 		}
