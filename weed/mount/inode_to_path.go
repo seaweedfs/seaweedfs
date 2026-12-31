@@ -142,6 +142,7 @@ type dirState struct {
 	fileInodeNs        int64
 	moves              uint64 // dirMoved when the directory was last known to be at path
 	storedNs           int64  // the commit stamp of its entry as last known, 0 if there is none
+	numberNs           int64  // the last one of an entry with the number fileInode, which a listing need not have
 	isChildrenCached   bool
 	readDirDirect      bool
 	cachedExpiresTime  time.Time
@@ -459,6 +460,9 @@ func (i *InodeToPath) LookupListed(dirInode uint64, path util.FullPath, unixTime
 	inode := i.lookup(path, unixTime, isDirectory, isHardlink, possibleInode, true, moves)
 	if d := i.dirStates[inode]; d != nil {
 		d.storedNs = max(d.storedNs, commitTsNs)
+		if d.fileInode == possibleInode {
+			d.numberNs = max(d.numberNs, commitTsNs)
+		}
 	}
 	return inode
 }
@@ -501,8 +505,11 @@ func (i *InodeToPath) FoundDirectory(path util.FullPath, seenNs int64, fileInode
 // foundDirectory requires the table lock.
 func (i *InodeToPath) foundDirectory(d *dirState, fileInode uint64, commitTsNs int64, moves uint64) {
 	i.partFrom(d, fileInode)
+	if d.fileInode != fileInode {
+		d.numberNs = 0
+	}
 	d.fileInode, d.fileInodeNs = fileInode, time.Now().UnixNano()
-	d.storedNs = max(d.storedNs, commitTsNs)
+	d.storedNs, d.numberNs = max(d.storedNs, commitTsNs), max(d.numberNs, commitTsNs)
 	if d.moves < moves {
 		d.moves = moves
 	}
@@ -1370,6 +1377,16 @@ func (i *InodeToPath) RemovePath(path util.FullPath, onStillReferenced func(inod
 func (i *InodeToPath) NoteRemoved(path util.FullPath, entry *filer_pb.Entry, tsNs int64, onStillReferenced func(inode uint64)) {
 	i.Lock()
 	defer i.Unlock()
+	fileInode := entry.GetAttributes().GetInode()
+	i.noteRemoved(path, entry, tsNs, onStillReferenced)
+	// A later directory can have kept the name from it, see MoveDirectory.
+	if at, noted := i.elsewhere.Peek(eventName{path, fileInode}); noted && fileInode != 0 && i.path2inode[at.path] == at.inode {
+		i.noteRemoved(at.path, entry, tsNs, onStillReferenced)
+	}
+}
+
+// noteRemoved requires the table lock.
+func (i *InodeToPath) noteRemoved(path util.FullPath, entry *filer_pb.Entry, tsNs int64, onStillReferenced func(inode uint64)) {
 	i.removedNames.Add(path, entry)
 	inode, found := i.path2inode[path]
 	if !found || i.laterDirectoryAt(path, entry.GetAttributes().GetInode(), tsNs) {
@@ -1423,6 +1440,21 @@ func (i *InodeToPath) IsOtherDirectory(inode, fileInode uint64) bool {
 func (i *InodeToPath) laterDirectoryAt(path util.FullPath, fileInode uint64, tsNs int64) bool {
 	d := i.dirStateOf(path)
 	return d != nil && d.fileInode != 0 && fileInode != 0 && d.fileInode != fileInode && tsNs < d.fileInodeNs+int64(clockSlack)
+}
+
+// directoryStoredAfter reports whether path has another directory than the one stored
+// with the number fileInode, and the filer stored it after tsNs, a commit stamp as
+// well: this needs no clockSlack. Requires the table lock.
+func (i *InodeToPath) directoryStoredAfter(path util.FullPath, fileInode uint64, tsNs int64) bool {
+	d := i.dirStateOf(path)
+	return d != nil && d.fileInode != 0 && d.fileInode != fileInode && tsNs != 0 && tsNs < d.numberNs
+}
+
+// DirectoryStoredAfter is directoryStoredAfter for a caller without the table lock.
+func (i *InodeToPath) DirectoryStoredAfter(path util.FullPath, fileInode uint64, tsNs int64) bool {
+	i.RLock()
+	defer i.RUnlock()
+	return i.directoryStoredAfter(path, fileInode, tsNs)
 }
 
 // RemoveAlias drops a name only while its inode keeps another one, returning
@@ -1530,7 +1562,9 @@ const clockSlack = time.Second
 // that one stays, and moved is false. One seen long before tells nothing: the
 // name can have changed hands without a lookup here. targetInode had the new
 // name before, and lost it. renamedNs is the commit stamp of the entry at the new
-// name, 0 from a filer that stamps none.
+// name, 0 from a filer that stamps none. If the filer stored another directory
+// there after that, the renamed one has left the new name again: its inode stays
+// where it is, for the event that tells how it left.
 func (i *InodeToPath) MoveDirectory(inode uint64, sourcePath, targetPath util.FullPath, fileInode uint64, tsNs, renamedNs int64) (targetInode uint64, moved bool) {
 	i.Lock()
 	defer i.Unlock()
@@ -1540,17 +1574,29 @@ func (i *InodeToPath) MoveDirectory(inode uint64, sourcePath, targetPath util.Fu
 	if i.laterDirectoryAt(sourcePath, fileInode, tsNs) {
 		return 0, false
 	}
+	removed, _ := i.removedNames.Peek(targetPath)
+	wasRemoved := fileInode != 0 && removed.GetAttributes().GetInode() == fileInode
+	if fileInode != 0 && i.directoryStoredAfter(targetPath, fileInode, renamedNs) {
+		if at := cmp.Or(inode, i.forgottenInodes[sourcePath]); at != 0 {
+			i.elsewhere.Add(eventName{targetPath, fileInode}, knownElsewhere{sourcePath, at})
+		}
+		if wasRemoved {
+			i.removedNames.Add(sourcePath, removed)
+			i.directoryFound(sourcePath, inode, fileInode)
+		}
+		return 0, true
+	}
 	if !i.joinSeenDirectory(sourcePath, targetPath, fileInode) {
 		_, targetInode = i.movePath(sourcePath, targetPath, inode)
 	}
 	if d := i.dirStates[inode]; d != nil {
 		d.storedNs = max(d.storedNs, renamedNs)
 		if d.fileInode == fileInode {
-			d.fileInodeNs = max(d.fileInodeNs, tsNs)
+			d.fileInodeNs, d.numberNs = max(d.fileInodeNs, tsNs), max(d.numberNs, renamedNs)
 		}
 	}
 	// It can have been removed from the new name before it came to have that here.
-	if removed, _ := i.removedNames.Peek(targetPath); fileInode != 0 && removed.GetAttributes().GetInode() == fileInode {
+	if wasRemoved {
 		i.directoryFound(targetPath, inode, fileInode)
 	}
 	// Not one that went along with a directory above it: that has left its name.
@@ -1639,7 +1685,7 @@ func (i *InodeToPath) passOnName(forgotten uint64, d *dirState, path util.FullPa
 	state := i.dirStates[heir]
 	state.sameAs, state.heldAs = 0, d.heldAs[1:]
 	state.subdirCount = d.subdirCount
-	state.fileInodeNs, state.moves, state.storedNs = d.fileInodeNs, d.moves, d.storedNs
+	state.fileInodeNs, state.moves, state.storedNs, state.numberNs = d.fileInodeNs, d.moves, d.storedNs, d.numberNs
 	for _, inode := range state.heldAs {
 		i.dirStates[inode].sameAs = heir
 	}

@@ -1195,14 +1195,23 @@ func (wfs *WFS) holdsFileAt(path util.FullPath, event meta_cache.EntryInvalidati
 }
 
 // holdsLaterFileAt reports whether the inode at path has an open handle on a
-// file that took the name after the rename.
+// file that took the name after the rename, or is a directory that did.
 func (wfs *WFS) holdsLaterFileAt(path util.FullPath, rename meta_cache.EntryInvalidation) bool {
+	if wfs.holdsLaterDirectoryAt(path, rename) {
+		return true
+	}
 	inode, found := wfs.inodeToPath.GetInode(path)
 	if !found {
 		return false
 	}
 	fh, open := wfs.fhMap.FindFileHandle(inode)
 	return open && fh.tookNameAfter(rename)
+}
+
+// holdsLaterDirectoryAt reports whether the filer stored another directory at path
+// after the rename. One that was renamed without a number may have got it since.
+func (wfs *WFS) holdsLaterDirectoryAt(path util.FullPath, rename meta_cache.EntryInvalidation) bool {
+	return (rename.Inode != 0 || !rename.WasDirectory) && wfs.inodeToPath.DirectoryStoredAfter(path, rename.Inode, rename.RenamedNs)
 }
 
 // dropVacatedName takes a rename's old name off its inode, if that may be the

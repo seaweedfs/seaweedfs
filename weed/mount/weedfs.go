@@ -1559,6 +1559,9 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	if invalidation.RenamedTo != "" {
 		// What still has the old name took it after the rename.
 		wfs.inodeToPath.KeepName(invalidation.Path)
+		if wfs.holdsLaterDirectoryAt(invalidation.RenamedTo, invalidation) {
+			wfs.inodeToPath.KeepName(invalidation.RenamedTo)
+		}
 	}
 	// The kernel holds a lookup of an inode without a handle as well.
 	detached = detached || len(losing) > 0 && invalidation.RenamedTo != "" && !laterDirectory
@@ -1567,7 +1570,8 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	// no other handle's lock.
 	if replacedInode != 0 {
 		wfs.markHandleReplaced(replacedInode, invalidation)
-		if invalidation.WasDirectory {
+		made, making := wfs.metaCache.MakingDirectory(invalidation.RenamedTo)
+		if invalidation.WasDirectory && (!making || made == invalidation.Inode) && !wfs.holdsLaterDirectoryAt(invalidation.RenamedTo, invalidation) {
 			// The kernel has the new name with the inode that just lost it, from
 			// a lookup that found the name before this event. It does not redo a
 			// mkdir or a symlink on ESTALE, so it looks the name up again.
@@ -1597,7 +1601,9 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	// A directory rename replayed here left what the event is about at another
 	// name.
 	if path, found := wfs.inodeToPath.TakeElsewhere(invalidation.Path, invalidation.Inode); found && path != invalidation.RenamedTo {
-		wfs.invalidateKernelEntry(invalidation.Path)
+		if !wfs.laterDirectoryTook(invalidation) {
+			wfs.invalidateKernelEntry(invalidation.Path)
+		}
 		invalidation.Path = path
 		wfs.onEntryInvalidation(invalidation)
 	}
