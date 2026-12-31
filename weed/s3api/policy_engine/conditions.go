@@ -777,7 +777,7 @@ func evaluateConditions(conditions PolicyConditions, contextValues map[string][]
 			expectedValues := value.Strings()
 			like := strings.HasSuffix(operator, "Like") || strings.Contains(operator, "Arn")
 			if key == CopySourceKey {
-				expectedValues = CopySourcePatterns(expectedValues, contextValues[CopySourceVersionKey], like, func(v string) string {
+				expectedValues = CopySourcePatterns(operator, expectedValues, contextValues[CopySourceVersionKey], func(v string) string {
 					return SubstituteVariables(v, contextValues, claims)
 				})
 			}

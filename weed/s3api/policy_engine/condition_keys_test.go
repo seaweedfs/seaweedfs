@@ -138,7 +138,8 @@ func TestCopySourceIsTheObjectThatIsCopied(t *testing.T) {
 // A policy can have the source as a client writes it, also in the value of a variable.
 func TestCopySourcePatternsAreWrittenAsClientsDo(t *testing.T) {
 	claims := map[string]interface{}{"source": "/src/a b/x", "dir": "/src/a b", "bucket": "src", "wild": "/src/*",
-		"https://example.com/source": "src/secret/x", "https://example.com/dir": "/src/secret"}
+		"https://example.com/source": "src/secret/x", "https://example.com/dir": "/src/secret",
+		"source?versionId=v": "src/x"}
 	for _, c := range []struct {
 		operator, pattern, source string
 		want                      bool
@@ -176,6 +177,16 @@ func TestCopySourcePatternsAreWrittenAsClientsDo(t *testing.T) {
 		{"StringEquals", "src/x%3FversionId=v", "src/x%3FversionId=v", true},
 		{"StringLike", "src/x?versionId=*", "src/x", false},
 		{"StringLike", "src/a%20b?versionId=*", "src/a b?versionId=null", true},
+		{"StringLike", "src/?x?versionId=null", "src/ax?versionId=null", true},
+		{"StringEquals", "src/a?b?versionId=null", "src/a?b?versionId=null", true},
+		{"StringEquals", "src/x?versionId=n%75ll", "src/x?versionId=null", true},
+		{"StringEquals", "src/x?versionId=null&x=y", "src/x?versionId=null", true},
+		{"StringEquals", "src/x?versionId=null;", "src/x?versionId=null;", true},
+		{"StringEquals", "src/x?versionId=null;", "src/x?versionId=null", false},
+		{"StringEquals", "${jwt:source?versionId=v}", "src/x", true},
+		{"StringEquals", "${jwt:source?versionId=v}?versionId=null", "src/x?versionId=null", true},
+		{"StringEquals", "${jwt:source?versionId=v}?versionId=null", "src/x", false},
+		{"StringEquals", "src/x?versionId=NULL", "src/x?versionId=null", false},
 		{"StringNotEquals", "src/x?versionId=null", "src/x?versionId=null", false},
 		{"StringNotEquals", "src/x?versionId=null", "src/x", true},
 		{"StringNotLike", "src/public/*", "src/public/x?versionId=null", false},

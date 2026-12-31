@@ -119,35 +119,60 @@ func normalizeCopySource(pattern string) string {
 	return strings.TrimPrefix(normalized.String(), "/")
 }
 
+// cutCopySourceVersion splits a pattern where ParseCopySource splits a header, but not in the name
+// of a variable. In a pattern with wildcards, an earlier question mark is one of them.
+func cutCopySourceVersion(pattern string, like bool) (path, version string, named bool) {
+	masked := PolicyVariableRegex.ReplaceAllStringFunc(pattern, func(variable string) string {
+		return strings.Repeat("_", len(variable))
+	})
+	path, query, named := strings.Cut(masked, "?versionId=")
+	if !named || !like && strings.Contains(path, "?") {
+		return pattern, "", false
+	}
+	if _, err := url.ParseQuery(query); err != nil {
+		return pattern, "", false
+	}
+	version, _, _ = strings.Cut(query, "&")
+	start := len(masked) - len(query)
+	return pattern[:len(path)], pattern[start : start+len(version)], true
+}
+
+// percentDecoded returns a pattern as it is, and decoded if that is another one.
+func percentDecoded(pattern string, unescape func(string) (string, error)) []string {
+	if decoded, err := unescape(encodedCharacters.Replace(pattern)); err == nil && decoded != pattern {
+		return []string{pattern, decoded}
+	}
+	return []string{pattern}
+}
+
 // CopySourcePatterns returns the values that a policy has for CopySourceKey in the form in
 // which a request has it. A policy may write them as clients write the header: with a leading
 // slash, or percent-encoded. One with a version is left out if the request is for another one;
-// versions are those of the request, and like is whether the operator knows wildcards. expand
-// returns the value of a policy variable.
-func CopySourcePatterns(values, versions []string, like bool, expand func(string) string) []string {
-	patterns := make([]string, 0, len(values))
-	add := func(pattern string) {
-		pattern, version, named := strings.Cut(pattern, "?versionId=")
-		if named && !slices.ContainsFunc(versions, func(v string) bool {
+// versions are those of the request. expand returns the value of a policy variable.
+func CopySourcePatterns(operator string, values, versions []string, expand func(string) string) []string {
+	like := strings.Contains(operator, "Like") || strings.Contains(operator, "Arn")
+	matchesVersion := func(pattern string) bool {
+		return slices.ContainsFunc(versions, func(version string) bool {
 			if like {
-				return wildcard.MatchesExpandedWildcard(version, PolicyVariableRegex, expand, v, false)
+				return wildcard.MatchesExpandedWildcard(pattern, PolicyVariableRegex, expand, version, false)
 			}
-			return expand(version) == v
-		}) {
-			return
-		}
-		pattern = strings.TrimPrefix(pattern, "/")
-		if at := PolicyVariableRegex.FindStringIndex(pattern); at != nil && at[0] == 0 {
-			if source, slash := strings.CutPrefix(expand(pattern[:at[1]]), "/"); slash {
-				pattern = escapeCharacters.Replace(source) + pattern[at[1]:]
-			}
-		}
-		patterns = append(patterns, normalizeCopySource(pattern))
+			return expand(pattern) == version
+		})
 	}
+	patterns := make([]string, 0, len(values))
 	for _, value := range values {
-		add(value)
-		if decoded, err := url.PathUnescape(encodedCharacters.Replace(value)); err == nil && decoded != value {
-			add(decoded)
+		path, version, named := cutCopySourceVersion(value, like)
+		if named && !slices.ContainsFunc(percentDecoded(version, url.QueryUnescape), matchesVersion) {
+			continue
+		}
+		for _, pattern := range percentDecoded(path, url.PathUnescape) {
+			pattern = strings.TrimPrefix(pattern, "/")
+			if at := PolicyVariableRegex.FindStringIndex(pattern); at != nil && at[0] == 0 {
+				if source, slash := strings.CutPrefix(expand(pattern[:at[1]]), "/"); slash {
+					pattern = escapeCharacters.Replace(source) + pattern[at[1]:]
+				}
+			}
+			patterns = append(patterns, normalizeCopySource(pattern))
 		}
 	}
 	return patterns
