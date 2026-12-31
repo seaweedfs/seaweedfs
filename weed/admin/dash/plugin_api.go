@@ -842,6 +842,11 @@ func (s *AdminServer) parseOrBuildClusterContext(raw json.RawMessage) (*plugin_p
 
 	fallback := s.buildDefaultPluginClusterContext()
 	namesFilers := len(contextMessage.FilerAddresses) > 0 || len(contextMessage.FilerGroups) > 0
+	if !namesFilers && contextMessage.FilerGroup != "" {
+		if err := keepFilerGroup(fallback, contextMessage.FilerGroup); err != nil {
+			return nil, err
+		}
+	}
 	if len(contextMessage.MasterGrpcAddresses) == 0 {
 		contextMessage.MasterGrpcAddresses = append(contextMessage.MasterGrpcAddresses, fallback.MasterGrpcAddresses...)
 	}
@@ -867,6 +872,24 @@ func (s *AdminServer) parseOrBuildClusterContext(raw json.RawMessage) (*plugin_p
 	contextMessage.Metadata["source"] = "admin"
 
 	return contextMessage, nil
+}
+
+// keepFilerGroup leaves one filer group in a cluster context.
+func keepFilerGroup(clusterContext *plugin_pb.ClusterContext, filerGroup string) error {
+	for i, nodes := range clusterContext.FilerGroups {
+		if nodes.FilerGroup == filerGroup {
+			clusterContext.FilerGroup = filerGroup
+			clusterContext.FilerGroups = clusterContext.FilerGroups[i : i+1]
+			clusterContext.FilerAddresses = nodes.FilerAddresses
+			clusterContext.S3GrpcAddresses = nodes.S3GrpcAddresses
+			clusterContext.LanceNamespaceUrls = nodes.LanceNamespaceUrls
+			return nil
+		}
+	}
+	if len(clusterContext.FilerGroups) == 0 && clusterContext.FilerGroup == filerGroup {
+		return nil
+	}
+	return fmt.Errorf("filer group %q has no filer", filerGroup)
 }
 
 func (s *AdminServer) buildDefaultPluginClusterContext() *plugin_pb.ClusterContext {

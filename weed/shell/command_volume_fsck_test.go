@@ -130,10 +130,11 @@ type stubFilerServer struct {
 	// volumeUrls locates volumes for LookupVolume; other volumes are not found.
 	volumeUrls map[string]string
 	filerGroup string
+	signature  int32
 }
 
 func (s *stubFilerServer) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
-	return &filer_pb.GetFilerConfigurationResponse{DirBuckets: "/buckets", FilerGroup: s.filerGroup}, nil
+	return &filer_pb.GetFilerConfigurationResponse{DirBuckets: "/buckets", FilerGroup: s.filerGroup, Signature: s.signature}, nil
 }
 
 func (s *stubFilerServer) LookupVolume(ctx context.Context, req *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
@@ -933,6 +934,7 @@ func TestVolumeFsckChecksAnEcVolumeOnceWithEveryDeleteJournal(t *testing.T) {
 			env.option.FilerAddress = startStubFiler(t, &stubFilerServer{entries: map[string]*filer_pb.Entry{
 				"/file": {Attributes: &filer_pb.FuseAttributes{}, Chunks: []*filer_pb.FileChunk{{Fid: &filer_pb.FileId{VolumeId: 7, FileKey: 1}, Size: 10}}},
 			}}).option.FilerAddress
+			master.filer = env.option.FilerAddress
 
 			var output bytes.Buffer
 			err := (&commandVolumeFsck{}).Do(nil, env, &output)

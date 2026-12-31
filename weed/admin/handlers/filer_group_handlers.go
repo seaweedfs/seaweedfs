@@ -104,7 +104,7 @@ func (h *ClusterHandlers) GetFilerGroups(w http.ResponseWriter, r *http.Request)
 // filer groups if no filer is in the default group, whose page it is.
 func (h *AdminHandlers) chooseFilerGroup(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		for _, prefix := range []string{"/object-store/", "/files", "/mq/", "/notifications/"} {
+		for _, prefix := range []string{"/object-store/", "/files", "/mq/topics", "/notifications/"} {
 			if strings.HasPrefix(r.URL.Path, prefix) && h.adminServer.OnlyNamedFilerGroups() {
 				http.Redirect(w, r, dash.P(r.Context(), "/cluster/filer-groups"), http.StatusFound)
 				return

@@ -230,7 +230,7 @@ func (h *AdminScriptHandler) Execute(ctx context.Context, request *plugin_pb.Exe
 		})
 	}
 	defer cancel()
-	groupEnvs := filerGroupEnvs(commandEnv, request.ClusterContext)
+	clusterEnv, groupEnvs := filerGroupEnvs(commandEnv, request.ClusterContext)
 
 	if err := sender.SendProgress(&plugin_pb.JobProgressUpdate{
 		JobId:           request.Job.JobId,
@@ -261,7 +261,7 @@ func (h *AdminScriptHandler) Execute(ctx context.Context, request *plugin_pb.Exe
 		executedCommands = append(executedCommands, commandLine)
 		_, _ = fmt.Fprintf(output, "$ %s\n", commandLine)
 
-		envs := []*shell.CommandEnv{commandEnv}
+		envs := []*shell.CommandEnv{clusterEnv}
 		perGroup := len(groupEnvs) > 0 && shell.RunsPerFilerGroup(cmd.Name, cmd.Args)
 		if perGroup {
 			envs = groupEnvs
@@ -601,14 +601,19 @@ func buildShellOptions(clusterContext *plugin_pb.ClusterContext, grpcDialOption 
 }
 
 // filerGroupEnvs returns one environment for each filer group in the cluster
-// context, nil if it lists none and the job's own environment is the only one.
-func filerGroupEnvs(commandEnv *shell.CommandEnv, clusterContext *plugin_pb.ClusterContext) (envs []*shell.CommandEnv) {
+// context, and one for the commands that work on the whole cluster. If the
+// context lists no groups, the job's own environment is the only one.
+func filerGroupEnvs(commandEnv *shell.CommandEnv, clusterContext *plugin_pb.ClusterContext) (clusterEnv *shell.CommandEnv, envs []*shell.CommandEnv) {
 	for _, nodes := range clusterContext.GetFilerGroups() {
 		if filers := normalizeAddressList(nodes.FilerAddresses); len(filers) > 0 {
 			envs = append(envs, commandEnv.ForFilerGroup(nodes.FilerGroup, pb.ServerAddress(filers[0])))
 		}
 	}
-	return
+	if len(envs) == 0 {
+		return commandEnv, nil
+	}
+	// The context's own group is the first one, which cluster.ps would stop at.
+	return commandEnv.ForFilerGroup("", commandEnv.FilerAddress()), envs
 }
 
 func normalizeAddressList(addresses []string) []string {
