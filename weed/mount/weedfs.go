@@ -1587,8 +1587,8 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	// moved the inode off it before this event, which then detaches nothing.
 	// So does a removed directory, which a mkdir would find there.
 	removedDir := invalidation.Deleted && invalidation.WasDirectory && invalidation.RenamedTo == "" && !wfs.ownEvent(invalidation)
-	if detached || removedDir || len(invalidation.LiveHardLinkId) > 0 ||
-		(invalidation.RenamedTo != "" && len(invalidation.HardLinkId) > 0) {
+	if (detached || removedDir || len(invalidation.LiveHardLinkId) > 0 ||
+		(invalidation.RenamedTo != "" && len(invalidation.HardLinkId) > 0)) && !wfs.laterDirectoryTook(invalidation) {
 		wfs.invalidateKernelEntry(invalidation.Path)
 	}
 	if invalidation.RenamedTo == "" && !invalidation.Deleted {
@@ -1601,6 +1601,19 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 		invalidation.Path = path
 		wfs.onEntryInvalidation(invalidation)
 	}
+}
+
+// laterDirectoryTook reports whether another directory has the name that the event
+// vacated: one that was made, found or moved there since, or is just being made. The
+// kernel goes by the name alone and would drop that one, and a program that works in it
+// would lose its working directory. A mkdir enters what it made before it counts as
+// done, so whether there is one is asked first.
+func (wfs *WFS) laterDirectoryTook(vacated meta_cache.EntryInvalidation) bool {
+	if wfs.metaCache.IsMakingDirectory(vacated.Path) {
+		return true
+	}
+	inode, found := wfs.inodeToPath.GetInode(vacated.Path)
+	return found && wfs.inodeToPath.IsOtherDirectory(inode, vacated.Inode)
 }
 
 // renameUnhandled runs when the event of a rename has found nothing open at the

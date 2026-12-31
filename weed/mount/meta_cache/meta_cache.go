@@ -381,6 +381,14 @@ func (mc *MetaCache) AbortNewDirectory(dirPath util.FullPath) {
 	delete(mc.newDirs, dirPath)
 }
 
+// IsMakingDirectory reports whether this mount is making a directory at dirPath.
+func (mc *MetaCache) IsMakingDirectory(dirPath util.FullPath) bool {
+	mc.RLock()
+	defer mc.RUnlock()
+	_, making := mc.newDirs[dirPath]
+	return making
+}
+
 // madeDirectory is the number a directory was stored with, the stamp of the
 // mkdir, and whether the event of an entry in it came since.
 type madeDirectory struct {
