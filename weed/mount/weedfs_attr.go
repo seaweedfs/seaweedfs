@@ -181,6 +181,7 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 	if status != fuse.OK || entry == nil {
 		return status
 	}
+	was := modeOf(fh, entry) // before a flush below takes a peer's
 	if size, ok := input.GetSize(); ok && size != 0 && isSSEAtSize(fh, entry, size) {
 		// Nothing to change, and the size path's flush would merge the
 		// ciphertext chunks. Other sizes are refused under the lock below.
@@ -246,7 +247,7 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 					grown = g
 				}
 			}
-			return wfs.applySetAttr(path, input, next)
+			return wfs.applySetAttr(path, withPeersMode(input, was, next), next)
 		}, func(live, acked *filer_pb.Entry) {
 			retainSetAttr(input, live, acked)
 		})
@@ -373,6 +374,7 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		}
 	}
 
+	input = withPeersMode(input, was, entry)
 	modeBefore := entry.GetAttributes().GetFileMode()
 	if code := wfs.applySetAttr(path, input, entry); code != fuse.OK {
 		return code
@@ -606,6 +608,28 @@ func clearsSetID(was, mode uint32) bool {
 // a chown or a truncate leaves with it.
 func modeSentAlong(input *fuse.SetAttrIn, was, mode uint32) bool {
 	return input.Valid&(fuse.FATTR_UID|fuse.FATTR_GID|fuse.FATTR_SIZE) != 0 && clearsSetID(was, mode)
+}
+
+// modeOf returns the mode of entry, which is fh's if that is not nil.
+func modeOf(fh *FileHandle, entry *filer_pb.Entry) uint32 {
+	if fh != nil {
+		fh.entry.RLock()
+		defer fh.entry.RUnlock()
+		entry = fh.entry.Entry
+	}
+	return entry.GetAttributes().GetFileMode()
+}
+
+// withPeersMode returns input for entry, which may have a peer's mode in place of was:
+// a mode that was sent along only takes the set-ID bits from it.
+func withPeersMode(input *fuse.SetAttrIn, was uint32, entry *filer_pb.Entry) *fuse.SetAttrIn {
+	mode, ok := input.GetMode()
+	if mode = chmod(was, mode); !ok || !modeSentAlong(input, was, mode) {
+		return input
+	}
+	settled := *input
+	settled.Mode = entry.GetAttributes().GetFileMode() &^ (was &^ mode)
+	return &settled
 }
 
 func (wfs *WFS) setRootAttr(out *fuse.AttrOut) {

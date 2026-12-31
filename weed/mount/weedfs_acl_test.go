@@ -272,6 +272,38 @@ func TestOldAccessACLStaysWhenTheSetIDBitsGo(t *testing.T) {
 	}
 }
 
+// The mode that Linux sends with a chown or a truncate is the one it knows: a peer's
+// chmod since stays. TestChmodAfterAWriteToASetIDFileHoldsOverAPeers has the sizes set
+// through a handle.
+func TestPeersChmodStaysAfterAChownOfASetIDFile(t *testing.T) {
+	for name, tc := range map[string]struct {
+		files       []string
+		valid, want uint32
+		wantACL     []byte
+	}{
+		"chgrp":    {[]string{"closed", "open"}, fuse.FATTR_GID | fuse.FATTR_MODE, 0o600, bobsACL(6, 6, 6, 0, 0)},
+		"truncate": {[]string{"closed"}, fuse.FATTR_SIZE | fuse.FATTR_MODE, 0o600, bobsACL(6, 6, 6, 0, 0)},
+		"chmod":    {[]string{"closed", "open"}, fuse.FATTR_MODE, 0o666, bobsACL(6, 6, 6, 6, 6)},
+	} {
+		for _, file := range tc.files {
+			t.Run(name+"/"+file, func(t *testing.T) {
+				a := newACLTest(t, file, 0o2666, bobsACL(6, 6, 6, 6, 6))
+				a.fake.mu.Lock()
+				a.fake.entry = proto.Clone(a.fake.entry).(*filer_pb.Entry)
+				a.fake.entry.Attributes.FileMode = 0o600
+				a.fake.entry.Extended[accessACLKey] = bobsACL(6, 6, 6, 0, 0)
+				a.fake.mu.Unlock()
+				in := &fuse.SetAttrIn{}
+				in.InHeader, in.Valid, in.Mode, in.Gid = a.header, tc.valid, 0o666, 2000
+				if code := a.wfs.SetAttr(nil, in, &fuse.AttrOut{}); code != fuse.OK {
+					t.Fatalf("setattr: %v", code)
+				}
+				a.want(tc.want, tc.wantACL)
+			})
+		}
+	}
+}
+
 func TestRemoveAccessACL(t *testing.T) {
 	for _, file := range aclTestFiles {
 		t.Run(file, func(t *testing.T) {
@@ -575,6 +607,7 @@ func TestChmodAfterAWriteToASetIDFileHoldsOverAPeers(t *testing.T) {
 		{"chmod to the mode it had", false, fuse.FATTR_MODE, 0o644, nil, nil, 0o644, nil},
 		{"chown", false, fuse.FATTR_UID, 0o2644, nil, nil, 0o666, nil},
 		{"chown, mode sent with it", false, fuse.FATTR_UID | fuse.FATTR_MODE, 0o2644, nil, nil, 0o666, nil},
+		{"truncate, mode sent with it", false, fuse.FATTR_SIZE | fuse.FATTR_MODE, 0o2644, nil, nil, 0o666, nil},
 		{"ftruncate, mode sent with it", false, fuse.FATTR_SIZE | fuse.FATTR_FH | fuse.FATTR_MODE, 0o2644, nil, nil, 0o666, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
