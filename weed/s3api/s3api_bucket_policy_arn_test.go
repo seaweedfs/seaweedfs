@@ -186,3 +186,45 @@ func TestBucketPolicyArnNotLikeOnSessionWithoutAccount(t *testing.T) {
 		}
 	}
 }
+
+// A condition on aws:PrincipalArn that names a user is for the sessions of the user, too.
+func TestBucketPolicyConditionsOnPrincipalArnOfASession(t *testing.T) {
+	const session = "arn:aws:sts::000000000000:assumed-role/dan/s1"
+	claims := map[string]interface{}{s3_constants.SessionOwnersClaim: []string{"arn:aws:iam::000000000000:user/dan"}}
+	for _, tt := range []struct {
+		condition string
+		matches   bool
+	}{
+		// Named by the user that the session is of, by the session itself, and by another user.
+		{`{"ArnEquals":{"aws:PrincipalArn":"arn:aws:iam::*:user/dan"}}`, true},
+		{`{"StringEquals":{"aws:principalarn":"arn:aws:iam::000000000000:user/dan"}}`, true},
+		{`{"StringEqualsIfExists":{"aws:PrincipalArn":"arn:aws:iam::000000000000:user/dan"}}`, true},
+		{`{"ForAllValues:StringEquals":{"aws:PrincipalArn":"arn:aws:iam::000000000000:user/dan"}}`, true},
+		{`{"ArnLike":{"aws:PrincipalArn":"arn:aws:sts::*:assumed-role/dan/*"}}`, true},
+		{`{"ForAllValues:ArnLike":{"aws:PrincipalArn":"arn:aws:sts::*:assumed-role/dan/*"}}`, true},
+		{`{"ArnLike":{"aws:PrincipalArn":"arn:aws:iam::*:user/eve"}}`, false},
+		{`{"ArnNotEquals":{"aws:PrincipalArn":"arn:aws:iam::*:user/dan"}}`, false},
+		{`{"StringNotEquals":{"aws:PrincipalArn":"arn:aws:iam::000000000000:user/dan"}}`, false},
+		{`{"ForAnyValue:StringNotEquals":{"aws:PrincipalArn":"arn:aws:iam::000000000000:user/dan"}}`, false},
+		{`{"ArnNotLike":{"aws:PrincipalArn":"arn:aws:sts::*:assumed-role/dan/*"}}`, false},
+		{`{"ArnNotLike":{"aws:PrincipalArn":"arn:aws:iam::*:user/eve"}}`, true},
+		{`{"Null":{"aws:PrincipalArn":"true"}}`, false},
+		{`{"Null":{"aws:PrincipalArn":"false"}}`, true},
+		{`{"StringEquals":{"aws:PrincipalArn":"arn:aws:iam::000000000000:user/dan","aws:SecureTransport":"no"}}`, false},
+	} {
+		t.Run(tt.condition, func(t *testing.T) {
+			e := NewBucketPolicyEngine()
+			doc := `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::secret/*","Condition":` + tt.condition + `}]}`
+			if err := e.engine.SetBucketPolicy("secret", doc); err != nil {
+				t.Fatal(err)
+			}
+			result := e.engine.EvaluatePolicy("secret", &policy_engine.PolicyEvaluationArgs{
+				Action: "s3:GetObject", Resource: "arn:aws:s3:::secret/k", Principal: session,
+				Conditions: principalVariables(session, claims),
+			})
+			if denied := result == policy_engine.PolicyResultDeny; denied != tt.matches {
+				t.Errorf("denied=%v, want %v", denied, tt.matches)
+			}
+		})
+	}
+}
