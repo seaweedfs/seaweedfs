@@ -48,7 +48,7 @@ type WriteProfileStatus struct {
 	WriteCommitLockWaitNanos    uint64                  // their total wait
 	WALAppendWriteAtCalls       uint64                  // file WriteAt calls made by WAL appends
 	WALAppendWriteAtBytes       uint64                  // their bytes, without the zeros that fill the last page of a record
-	WALAppendWriteAtMaxBytes    uint64                  // the largest of them
+	WALAppendWriteAtMaxBytes    uint64                  // the largest of them, also without those zeros
 	WALAppendWrapCount          uint64                  // times the WAL append wrapped to the start of the log
 	WALAppendPaddingBytes       uint64                  // padding bytes written at those wraps
 	DirtyMapUpdateOps           uint64                  // dirty-map updates after writes
