@@ -56,6 +56,15 @@ func (c *verifyTestInnerClient) ListEntries(_ context.Context, in *filer_pb.List
 	return &verifyTestStream{entries: c.entriesByDir[in.Directory], recvErr: c.recvErr}, nil
 }
 
+func (c *verifyTestInnerClient) LookupDirectoryEntry(_ context.Context, in *filer_pb.LookupDirectoryEntryRequest, _ ...grpc.CallOption) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	for _, entry := range c.entriesByDir[in.Directory] {
+		if entry.Name == in.Name {
+			return &filer_pb.LookupDirectoryEntryResponse{Entry: entry}, nil
+		}
+	}
+	return nil, filer_pb.ErrNotFound
+}
+
 // verifyTestFilerClient implements filer_pb.FilerClient and tracks concurrent
 // WithFilerClient invocations to let tests verify the global concurrency bound.
 // inFlight/peakFlight use atomic.Int64 (not bare int64 + sync/atomic funcs) so
@@ -1178,6 +1187,60 @@ func TestVerifySyncLegalHoldMissingOnB(t *testing.T) {
 		}
 		if got := strings.Contains(out, `"type":"LEGAL_HOLD_MISMATCH"`); got != (tc.want > 0) {
 			t.Errorf("A %q, B %q: output %q", tc.a, tc.b, out)
+		}
+	}
+}
+
+// TestVerifySyncDirectoryObjectLock confirms that the lock of a "dir/" object,
+// which the S3 API stores as a directory, is compared, and its children too.
+func TestVerifySyncDirectoryObjectLock(t *testing.T) {
+	locked := verifyDirEntry("dir")
+	locked.Extended = map[string][]byte{
+		s3_constants.ExtLegalHoldKey:          []byte(s3_constants.LegalHoldOn),
+		s3_constants.ExtObjectLockModeKey:     []byte(s3_constants.RetentionModeGovernance),
+		s3_constants.ExtRetentionUntilDateKey: []byte(strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10)),
+	}
+	clientA := &verifyTestFilerClient{entriesByDir: map[string][]*filer_pb.Entry{
+		"/": {locked}, "/dir": {verifyFileEntry("child", 10)},
+	}}
+	clientB := &verifyTestFilerClient{entriesByDir: map[string][]*filer_pb.Entry{"/": {verifyDirEntry("dir")}}}
+	result := &VerifyResult{}
+	if err := compareDirectory(context.Background(), clientA, clientB,
+		"/", "/", true, time.Time{}, make(chan struct{}, verifySyncConcurrency), result); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.retention.Load() != 1 || result.legalHold.Load() != 1 || result.missingCount.Load() != 1 {
+		t.Errorf("retention %d, legalHold %d, missing %d, want 1 each",
+			result.retention.Load(), result.legalHold.Load(), result.missingCount.Load())
+	}
+}
+
+// TestVerifySyncSelectedDirectories confirms that the directories named by
+// -a.path and -b.path are compared themselves.
+func TestVerifySyncSelectedDirectories(t *testing.T) {
+	client := func(bucket, latest string) *verifyTestFilerClient {
+		e := verifyDirEntry("doc" + s3_constants.VersionsFolder)
+		e.Extended = map[string][]byte{s3_constants.ExtLatestVersionIdKey: []byte(latest)}
+		return &verifyTestFilerClient{entriesByDir: map[string][]*filer_pb.Entry{"/buckets/" + bucket: {e}}}
+	}
+	for _, tc := range []struct {
+		aPath, bPath string
+		latestOnB    string
+		want         int64
+	}{
+		{"/buckets/a/doc.versions", "/buckets/b/doc.versions", "1", 1},
+		{"/buckets/a/doc.versions/", "/buckets/b/doc.versions/", "1", 1},
+		{"/buckets/a/doc.versions", "/buckets/b/doc.versions", "2", 0},
+		{"/buckets/a/doc.versions", "/buckets/b/absent.versions", "1", 0},
+		{"/", "/", "1", 0},
+	} {
+		result := &VerifyResult{}
+		if err := compareSelectedDirectories(context.Background(), client("a", "2"), client("b", tc.latestOnB),
+			tc.aPath, tc.bPath, time.Time{}, result); err != nil {
+			t.Fatalf("%s, %s: %v", tc.aPath, tc.bPath, err)
+		}
+		if got := result.latestVersion.Load(); got != tc.want {
+			t.Errorf("%s, %s, B at %s: latestVersion = %d, want %d", tc.aPath, tc.bPath, tc.latestOnB, got, tc.want)
 		}
 	}
 }

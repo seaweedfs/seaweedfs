@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -261,6 +262,9 @@ func runVerifySync(filerA, filerB pb.ServerAddress, aPath, bPath string,
 	ctx := context.Background()
 	sem := make(chan struct{}, verifySyncConcurrency)
 
+	if err := compareSelectedDirectories(ctx, clientA, clientB, aPath, bPath, cutoffTime, result); err != nil {
+		return err
+	}
 	if err := compareDirectory(ctx, clientA, clientB, aPath, bPath, isActivePassive, cutoffTime, sem, result); err != nil {
 		return err
 	}
@@ -471,9 +475,7 @@ func compareDirectory(ctx context.Context,
 			entryB := entriesB.advance()
 
 			if entryA.IsDirectory && entryB.IsDirectory {
-				if strings.HasSuffix(entryA.Name, s3_constants.VersionsFolder) {
-					compareLatestVersion(dirA, entryA, entryB, cutoffTime, result)
-				}
+				compareDirectoryEntries(dirA, entryA, entryB, cutoffTime, result)
 				subDirs = append(subDirs, dirPair{
 					a: path.Join(dirA, entryA.Name),
 					b: path.Join(dirB, entryB.Name),
@@ -538,6 +540,36 @@ func compareDirectory(ctx context.Context,
 	}
 
 	return nil
+}
+
+// compareSelectedDirectories compares the metadata of the two directories the
+// walk starts from, which no listing of it returns.
+func compareSelectedDirectories(ctx context.Context, clientA, clientB filer_pb.FilerClient, aPath, bPath string, cutoffTime time.Time, result *VerifyResult) error {
+	pathA, pathB := path.Clean(aPath), path.Clean(bPath)
+	if pathA == "/" || pathB == "/" {
+		return nil
+	}
+	entryA, _, _, err := filer_pb.GetEntry(ctx, clientA, util.FullPath(pathA))
+	if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+		return fmt.Errorf("look up %s on filer A: %w", pathA, err)
+	}
+	entryB, _, _, err := filer_pb.GetEntry(ctx, clientB, util.FullPath(pathB))
+	if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+		return fmt.Errorf("look up %s on filer B: %w", pathB, err)
+	}
+	if entryA.GetIsDirectory() && entryB.GetIsDirectory() {
+		compareDirectoryEntries(path.Dir(pathA), entryA, entryB, cutoffTime, result)
+	}
+	return nil
+}
+
+// compareDirectoryEntries compares the S3 metadata of two directories: the
+// pointer of a .versions directory, and the lock of a "dir/" object.
+func compareDirectoryEntries(dir string, entryA, entryB *filer_pb.Entry, cutoffTime time.Time, result *VerifyResult) {
+	if strings.HasSuffix(entryA.Name, s3_constants.VersionsFolder) {
+		compareLatestVersion(dir, entryA, entryB, cutoffTime, result)
+	}
+	compareObjectLock(dir, entryA, entryB, cutoffTime, result)
 }
 
 func compareEntries(dir string, entryA, entryB *filer_pb.Entry, cutoffTime time.Time, result *VerifyResult) {
@@ -937,10 +969,12 @@ func writeJSONDiff(result *VerifyResult, diffType verifyDiffType, dir string, en
 		rec.B.LatestVersion = latestVersionName(entryB)
 	case diffRetention:
 		rec.Type = "RETENTION_MISMATCH"
+		rec.IsDirectory = entryA.IsDirectory
 		rec.A = retentionRecord(entryA)
 		rec.B = retentionRecord(entryB)
 	case diffLegalHold:
 		rec.Type = "LEGAL_HOLD_MISMATCH"
+		rec.IsDirectory = entryA.IsDirectory
 		rec.A = toEntryRecord(entryA)
 		rec.B = toEntryRecord(entryB)
 	}
