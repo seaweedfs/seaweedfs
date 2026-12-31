@@ -989,11 +989,12 @@ func (v *ReplicationVolume) attachPeerLocked(t ReplicaTarget) (*ReplicaPeer, err
 }
 
 // attachLatePeersLocked attaches the targets that are not peers yet: the
-// master names a replica it had no fresh heartbeat of only once it reports,
-// without a new generation. Such a peer missed the writes so far, so it starts
-// degraded and the probe loop brings it up to date. In an empty volume it
-// missed none, and a probe has nothing to compare: it starts like any new
-// peer. It returns the peers whose store is to be learned. Caller holds v.mu.
+// master names a replica it had no fresh heartbeat and no published line of
+// only once it reports, without a new generation. Such a peer missed the
+// writes so far, so it starts degraded and the probe loop brings it up to
+// date. In an empty volume it missed none, and a probe has nothing to compare:
+// it starts like any new peer. It returns the peers whose store is to be
+// learned. Caller holds v.mu.
 func (v *ReplicationVolume) attachLatePeersLocked(targets []ReplicaTarget) ([]*ReplicaPeer, error) {
 	var learn []*ReplicaPeer
 	for _, t := range targets {
