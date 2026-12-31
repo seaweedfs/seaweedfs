@@ -174,10 +174,11 @@ func (wfs *WFS) noteOpenToWrite(ctx context.Context, fh *FileHandle) (lost bool)
 
 // leftName asks the filer whether the handle's file, which it has had, is no longer
 // at name: another client has renamed, removed or replaced it. known is false if the
-// filer does not answer, or cannot tell the file from another, as with a hard link.
+// filer does not answer, does not have the file yet, or cannot tell it from another,
+// as with a hard link.
 func (wfs *WFS) leftName(ctx context.Context, fh *FileHandle, name util.FullPath) (left, known bool) {
 	base := fh.baseEntry.Load()
-	if !noteFindable(base) || len(base.HardLinkId) > 0 {
+	if !noteFindable(base) || len(base.HardLinkId) > 0 || wfs.sendingCreate(base.Attributes.Inode) {
 		return false, false
 	}
 	ctx, cancel := context.WithTimeout(ctx, wfs.filerRPCWait())

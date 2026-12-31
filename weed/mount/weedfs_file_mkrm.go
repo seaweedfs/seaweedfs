@@ -267,11 +267,7 @@ func (wfs *WFS) createdFileNow(ctx context.Context, path util.FullPath, inode ui
 	if status == fuse.OK {
 		names = []util.FullPath{now, path}
 	}
-	sending := func() bool {
-		_, sending := wfs.asyncCreating.Load(number)
-		return sending
-	}
-	for pending := sending(); ; {
+	for pending := wfs.sendingCreate(number); ; {
 		for _, at := range names {
 			if entry, _, err := wfs.lookupEntryOnFiler(ctx, at); err == nil && entry.GetAttributes().GetInode() == number {
 				return at, true
@@ -281,7 +277,7 @@ func (wfs *WFS) createdFileNow(ctx context.Context, path util.FullPath, inode ui
 			return path, false
 		}
 		// Sent while it was looked for: look again.
-		if pending = sending(); pending {
+		if pending = wfs.sendingCreate(number); pending {
 			return path, true
 		}
 	}
@@ -1391,6 +1387,13 @@ func (wfs *WFS) asyncCreateEntry(dirFullPath util.FullPath, entry *filer_pb.Entr
 			wfs.inodeToPath.InvalidateChildrenCache(dirFullPath)
 		}
 	}()
+}
+
+// sendingCreate reports whether the file with this number was made here, and the
+// filer may not have it yet: see asyncCreateEntry.
+func (wfs *WFS) sendingCreate(number uint64) bool {
+	_, sending := wfs.asyncCreating.Load(number)
+	return sending
 }
 
 // truncateEntry empties the file as a conditional update: like an attribute

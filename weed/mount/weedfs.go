@@ -1170,7 +1170,7 @@ func (wfs *WFS) lookupEntry(ctx context.Context, fullpath util.FullPath) (*filer
 				glog.Errorf("lookupEntry: cache lookup for %s failed: %v", fullpath, cacheErr)
 				return nil, entryVersion{}, fuse.EIO
 			}
-			if cachedEntry != nil && !changedLately {
+			if cachedEntry != nil && (!changedLately || wfs.sendingCreate(cachedEntry.Attr.Inode)) {
 				glog.V(4).Infof("lookupEntry cache hit %s", fullpath)
 				// Store versions come from applied events, not an RPC fence.
 				return cachedEntry, entryVersion{tsNs: cachedVersionTsNs}, fuse.OK

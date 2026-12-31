@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
@@ -423,6 +425,40 @@ func TestLaterFileWithAnInodeOfItsOwn(t *testing.T) {
 	deliverPeerDelete(t, r.wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: r.fake.stamp, EventNotification: &filer_pb.EventNotification{OldEntry: away.EventNotification.NewEntry, Signatures: []int32{r.wfs.signature}}})
 	if code := flush(); code != fuse.OK {
 		t.Fatalf("fsync of the file that was replaced: %v", code)
+	}
+}
+
+// With writeback the filer has a file that was made here only after a moment. It is
+// there all the same, also at a name that another client has just changed.
+func TestFileThatIsBeingStoredAtTheName(t *testing.T) {
+	r := newLostNameRun(t)
+	r.wfs.option.WritebackCache = true
+	r.rename("tmp", "final", 77)
+	tried := make(chan struct{})
+	r.fake.mu.Lock()
+	r.fake.afterCreate = func() error { // the first attempt fails, and is made again
+		delete(r.fake.records, "tmp")
+		close(tried)
+		return status.Error(codes.Unavailable, "not now")
+	}
+	r.fake.mu.Unlock()
+	header, out := r.header(1), &fuse.EntryOut{}
+	header.NodeId = 1
+	if code := r.wfs.Mknod(nil, &fuse.MknodIn{InHeader: header, Mode: 0o100644}, "tmp", out); code != fuse.OK {
+		t.Fatalf("mknod: %v", code)
+	}
+	<-tried
+	r.lookup(fuse.OK)
+	r.inode = out.NodeId
+	r.open(1, os.O_WRONLY, fuse.OK)
+	r.open(1, os.O_WRONLY, fuse.OK) // by the handle of the first
+	if r.fake.stored("tmp") != nil {
+		t.Fatal("the filer has the file already")
+	}
+	for deadline := time.Now().Add(10 * time.Second); r.wfs.asyncCreates.Load() != 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the file is not stored")
+		}
 	}
 }
 
