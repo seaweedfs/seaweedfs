@@ -193,8 +193,23 @@ func restartedRF3() authority.ClusterSnapshot {
 	return snap
 }
 
+// newestReport gives h an observation store whose newest report of a replica
+// of vol-rf3 is slot, on a server with the facts of server.
+func newestReport(t *testing.T, h *Host, slot authority.ReplicaCandidate, server authority.ServerObservation) {
+	t.Helper()
+	h.obs = authority.NewObservationHost(authority.ObservationHostConfig{Freshness: h.cfg.Freshness})
+	if err := h.obs.Store().Ingest(authority.Observation{
+		ServerID: slot.ServerID, ObservedAt: time.Now(), Server: authority.ServerFact{Reachable: server.Reachable, Eligible: server.Eligible},
+		Slots: []authority.SlotFact{{VolumeID: "vol-rf3", ReplicaID: slot.ReplicaID, DataAddr: slot.DataAddr, CtrlAddr: slot.CtrlAddr,
+			Reachable: slot.Reachable, ReadyForPrimary: slot.ReadyForPrimary, Eligible: slot.Eligible, Withdrawn: slot.Withdrawn, Incarnation: slot.Incarnation}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // The gate alone, over one snapshot: whom it continues, and which slot it
-// leaves to the controller.
+// leaves to the controller. Its ask does not pass the controller, so a report
+// newer than the snapshot counts here.
 func TestPromotionGate_ARestartedPrimary(t *testing.T) {
 	survivor := func(ready bool) []PromotionCandidateEvidence {
 		return []PromotionCandidateEvidence{
@@ -208,6 +223,7 @@ func TestPromotionGate_ARestartedPrimary(t *testing.T) {
 		survivorsReady    bool
 		edit              func(vol *authority.VolumeTopologySnapshot)
 		server            func(s1 *authority.ServerObservation)
+		newest            func(r1 *authority.ReplicaCandidate) // the report since the snapshot
 		marked, continued bool
 	}{
 		{name: "nobody can replace it: continued", marked: true, continued: true},
@@ -219,6 +235,12 @@ func TestPromotionGate_ARestartedPrimary(t *testing.T) {
 		{name: "it is not eligible", edit: func(v *authority.VolumeTopologySnapshot) { v.Slots[0].Eligible = false }, marked: true},
 		{name: "its server is not reachable", server: func(s *authority.ServerObservation) { s.Reachable = false }, marked: true},
 		{name: "its server is not eligible", server: func(s *authority.ServerObservation) { s.Eligible = false }, marked: true},
+		{name: "it is withdrawn since the snapshot", newest: func(r1 *authority.ReplicaCandidate) { r1.Withdrawn = true }, marked: true},
+		{name: "it is not reachable since the snapshot", newest: func(r1 *authority.ReplicaCandidate) { r1.Reachable = false }, marked: true},
+		{name: "it is not eligible since the snapshot", newest: func(r1 *authority.ReplicaCandidate) { r1.Eligible = false }, marked: true},
+		{name: "it restarted again since the snapshot", newest: func(r1 *authority.ReplicaCandidate) { r1.Incarnation = "c" }, marked: true},
+		{name: "another server reports it since the snapshot", newest: func(r1 *authority.ReplicaCandidate) { r1.ServerID = "s4" }, marked: true},
+		{name: "its report has expired", newest: func(r1 *authority.ReplicaCandidate) { r1.ReplicaID = "r9" }, marked: true},
 		{name: "the same process", edit: func(v *authority.VolumeTopologySnapshot) { v.Slots[0].Incarnation = "a" }},
 		{name: "the line names no process", edit: func(v *authority.VolumeTopologySnapshot) { v.Authority.Incarnation = "" }},
 		{name: "the report names no process", edit: func(v *authority.VolumeTopologySnapshot) { v.Slots[0].Incarnation = "" }},
@@ -241,6 +263,11 @@ func TestPromotionGate_ARestartedPrimary(t *testing.T) {
 			if c.server != nil {
 				c.server(&snap.Servers[0])
 			}
+			r1 := vol.Slots[0]
+			if c.newest != nil {
+				c.newest(&r1)
+			}
+			newestReport(t, h, r1, snap.Servers[0])
 			_, _, asks := h.applyPromotionEvidenceGate(&snap)
 			continued := len(asks) == 1 && asks[0].ReplicaID == "r1"
 			if vol.Slots[0].ReissuedByGate != c.marked || continued != c.continued || !continued && !c.survivorsReady && len(asks) != 0 {
@@ -291,6 +318,7 @@ func TestPromotionGate_AfterAFailedFenceThePrimaryIsAskedForOnce(t *testing.T) {
 			snap := restartedRF3()
 			r1 := &snap.Volumes[0].Slots[0]
 			r1.Incarnation = process
+			newestReport(t, h, *r1, snap.Servers[0])
 			_, _, asks := h.applyPromotionEvidenceGate(&snap)
 			restarted, addr, asked := process == "b", "d-r1", ""
 			if restarted {

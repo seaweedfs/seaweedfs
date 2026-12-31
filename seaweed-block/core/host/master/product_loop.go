@@ -645,8 +645,11 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 			slot.ReissuedByGate = true
 			placeable := *slot
 			placeable.ReadyForPrimary = true // it is not until it has its line
-			if slot.Incarnation == process && candidateAcceptableForPromotionGate(placeable, servers) {
-				if ask, ok := h.continueRestarted(vol.VolumeID, vol.Authority, *slot, result.Current); ok {
+			// This ask does not pass the controller, which drops one decided on
+			// an older report: it takes the newest, of the same process.
+			if now, ok := h.freshCurrentSlot(vol.VolumeID, slot.ReplicaID); ok && now.Incarnation == process && now.ServerID == slot.ServerID &&
+				now.Reachable && now.Eligible && !now.Withdrawn && candidateAcceptableForPromotionGate(placeable, servers) {
+				if ask, ok := h.continueRestarted(vol.VolumeID, vol.Authority, now, result.Current); ok {
 					out.asks = append(out.asks, ask)
 				}
 			}
