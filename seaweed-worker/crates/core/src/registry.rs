@@ -46,7 +46,12 @@ pub trait PreviewProvider: Send + Sync {
     /// The format this provider reads, matched case-insensitively against what
     /// the catalog recorded.
     fn format(&self) -> &str;
-    async fn preview(&self, object_id: &[String], row_limit: usize) -> Result<Preview>;
+    async fn preview(
+        &self,
+        cluster: Option<&ClusterContext>,
+        object_id: &[String],
+        row_limit: usize,
+    ) -> Result<Preview>;
 }
 
 /// Learns the cluster from admin, which describes it on every request, as the
