@@ -35,13 +35,12 @@ type IAMManagerProvider interface {
 
 // S3IAMIntegration provides IAM integration for S3 API
 type S3IAMIntegration struct {
-	iamManager     *integration.IAMManager
-	stsService     *sts.STSService
-	filerAddress   string
-	enabled        bool
-	trustedProxies atomic.Pointer[policy_engine.TrustedProxies]
-	// multipartSSELookup is BucketPolicyEngine.MultipartSSELookup
-	multipartSSELookup func(bucket, object, uploadID string) string
+	iamManager       *integration.IAMManager
+	stsService       *sts.STSService
+	filerAddress     string
+	enabled          bool
+	trustedProxies   atomic.Pointer[policy_engine.TrustedProxies]
+	uploadConditions func(bucket, object, uploadID string) map[string][]string // see BucketPolicyEngine
 }
 
 // NewS3IAMIntegration creates a new S3 IAM integration
@@ -276,6 +275,7 @@ func (s3iam *S3IAMIntegration) AuthorizeAction(ctx context.Context, identity *IA
 		// session state when a token is actually present.
 		SessionToken:   identity.SessionToken,
 		RequestContext: requestContext,
+		OriginalGrants: policy_engine.OriginalGrantConditionsFromRequest(r),
 		PolicyNames:    identity.PolicyNames,
 	}
 
@@ -446,16 +446,11 @@ func (s3iam *S3IAMIntegration) extractRequestContext(r *http.Request) map[string
 		context["referer"] = referer
 	}
 
-	for key, values := range policy_engine.RequestConditionValues(r) {
+	values := policy_engine.RequestConditionValues(r)
+	bucket, object := s3_constants.GetBucketAndObject(r)
+	addUploadConditions(values, r, ResolveS3Action(r, string(s3_constants.ACTION_WRITE), bucket, object), bucket, object, s3iam.uploadConditions)
+	for key, values := range values {
 		context[key] = values
-	}
-	const sseKey = "s3:x-amz-server-side-encryption"
-	if _, sent := context[sseKey]; !sent {
-		bucket, object := s3_constants.GetBucketAndObject(r)
-		s3Action := ResolveS3Action(r, string(s3_constants.ACTION_WRITE), bucket, object)
-		if sse := inheritedSSE(r, s3Action, bucket, object, s3iam.multipartSSELookup); sse != "" {
-			context[sseKey] = []string{sse}
-		}
 	}
 
 	for key, values := range vectorIAMConditions(r) {

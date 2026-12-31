@@ -536,6 +536,11 @@ func loadRebuildSidecar(baseFileName string, ctx *ECContext, additionalDirs []st
 	return prot, BitrotOn
 }
 
+// ecReadAhead is how much of each shard is read at a time. An encode reads the data shards
+// from places in the .dat that are a block apart, a rebuild reads them from a file each. A
+// spinning disk needs longer to get from one to the next than to read one buffer there.
+const ecReadAhead = 4 << 20
+
 func encodeData(cancelCtx context.Context, file *os.File, enc reedsolomon.Encoder, startOffset, blockSize int64, buffers [][]byte, outputs []*os.File, ctx *ECContext, builders []*shardChecksumBuilder, cache *encodeCacheDroppers) error {
 
 	bufferSize := int64(len(buffers[0]))
@@ -551,6 +556,11 @@ func encodeData(cancelCtx context.Context, file *os.File, enc reedsolomon.Encode
 	for b := int64(0); b < batchCount; b++ {
 		if err := cancelCtx.Err(); err != nil {
 			return err
+		}
+		if done := b * bufferSize; done%ecReadAhead == 0 {
+			for i := 0; i < ctx.DataShards; i++ {
+				cache.dat.ReadAhead(startOffset+blockSize*int64(i)+done, min(ecReadAhead, blockSize-done))
+			}
 		}
 		err := encodeDataOneBatch(file, enc, startOffset+b*bufferSize, blockSize, buffers, outputs, ctx, builders, cache)
 		if err != nil {
@@ -757,6 +767,12 @@ func rebuildEcFiles(shardHasData []bool, inputFiles []*os.File, outputFiles []*o
 		thisBlock := int64(ErasureCodingSmallBlockSize)
 		if remaining := expectedShardSize - startOffset; remaining < thisBlock {
 			thisBlock = remaining
+		}
+
+		if startOffset%ecReadAhead == 0 {
+			for _, input := range cache.inputs {
+				input.ReadAhead(startOffset, min(ecReadAhead, expectedShardSize-startOffset))
+			}
 		}
 
 		// read the input data; a short read means a truncated input shard.

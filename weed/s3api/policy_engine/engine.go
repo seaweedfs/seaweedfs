@@ -302,19 +302,10 @@ func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *Pol
 		if args.ObjectTagUse != nil && HasExistingObjectTagKey(stmt.Statement.Condition) {
 			args.ObjectTagUse()
 		}
-		condCtx := args.Conditions
-		// Multipart continuation actions (UploadPart, UploadPartCopy,
-		// CompleteMultipartUpload) inherit SSE
-		// from CreateMultipartUpload and do not carry their own SSE header.
-		// Inject the real inherited algorithm so Null/StringEquals conditions
-		// evaluate against the value that was set at upload initiation.
-		if IsMultipartContinuationAction(args.Action) {
-			condCtx = injectSSEForMultipart(args.Conditions, args.InheritedSSEAlgorithm)
-		}
-		match := EvaluateConditions(stmt.Statement.Condition, condCtx, args.ObjectEntry, args.Claims)
+		match := EvaluateConditions(stmt.Statement.Condition, args.Conditions, args.ObjectEntry, args.Claims)
 		// Preserve positive string denies on the original complete list; allows, negative conditions, and variables remain canonical.
 		if !match && stmt.Statement.Effect == PolicyEffectDeny && len(args.OriginalGrantConditions) != 0 {
-			match = evaluateConditions(stmt.Statement.Condition, condCtx, args.ObjectEntry, args.Claims, args.OriginalGrantConditions)
+			match = evaluateConditions(stmt.Statement.Condition, args.Conditions, args.ObjectEntry, args.Claims, args.OriginalGrantConditions)
 		}
 		if !match {
 			return false
@@ -571,6 +562,37 @@ func WithRequestObjectTags(ctx context.Context, tags map[string]string) context.
 	return context.WithValue(ctx, requestObjectTagsKey{}, tags)
 }
 
+type requestVersionIdKey struct{}
+
+// WithRequestVersionId makes RequestVersionId return versionId, for a key that
+// the request does not name in its URL. It is empty if no version is named.
+func WithRequestVersionId(ctx context.Context, versionId string) context.Context {
+	return context.WithValue(ctx, requestVersionIdKey{}, versionId)
+}
+
+// RequestVersionId returns the object version that the request is for. The
+// uploads, and what reads or aborts an open one, ignore a versionId in the
+// query, which must not satisfy a policy.
+func RequestVersionId(r *http.Request) string {
+	if versionId, ok := r.Context().Value(requestVersionIdKey{}).(string); ok {
+		return versionId
+	}
+	query := r.URL.Query()
+	switch r.Method {
+	case http.MethodPost:
+		return ""
+	case http.MethodPut:
+		if !query.Has("tagging") && !query.Has("acl") && !query.Has("retention") && !query.Has("legal-hold") {
+			return ""
+		}
+	case http.MethodGet, http.MethodDelete:
+		if query.Has("uploadId") {
+			return ""
+		}
+	}
+	return query.Get("versionId")
+}
+
 // RequestConditionValues returns the condition keys read from the request
 // itself, leaving out aws:SourceIp and the bucket-listing keys, which depend
 // on the caller's proxy and listing handling.
@@ -613,6 +635,12 @@ func RequestConditionValues(r *http.Request) map[string][]string {
 		values[RequestObjectTagKeys] = slices.Sorted(maps.Keys(tags))
 	}
 
+	addObjectLockValues(values, r, now)
+
+	if versionId := RequestVersionId(r); versionId != "" {
+		values["s3:VersionId"] = []string{versionId}
+	}
+
 	addSignatureValues(values, r, now)
 
 	// HTTP method
@@ -622,6 +650,10 @@ func RequestConditionValues(r *http.Request) map[string][]string {
 	for key, headerValues := range r.Header {
 		lowerKey := strings.ToLower(key)
 		if strings.HasPrefix(lowerKey, "x-amz-") {
+			if IsGrantConditionKey("s3:" + lowerKey) {
+				// The same grantees can be written in several ways, on one line or more.
+				headerValues = []string{CanonicalGrants(strings.Join(headerValues, ","))}
+			}
 			values["s3:"+lowerKey] = headerValues
 		}
 	}
@@ -687,35 +719,45 @@ func RequestObjectTags(r *http.Request) map[string]string {
 
 // storesRequestObjectTags reports whether the request's handler saves the
 // X-Amz-Tagging header on the object: PutObject, a mount SSE-S3 write, a
-// copy under X-Amz-Tagging-Directive: REPLACE, and CreateMultipartUpload do;
+// copy under X-Amz-Tagging-Directive: REPLACE, and CreateMultipartUpload do.
+func storesRequestObjectTags(r *http.Request) bool {
+	if r.Method == http.MethodPost && r.URL.Query().Has(s3_constants.MountSSES3CollectionQuery) {
+		return true
+	}
+	if r.Method == http.MethodPut && r.Header.Get("X-Amz-Copy-Source") != "" &&
+		r.Header.Get(s3_constants.AmzObjectTaggingDirective) != "REPLACE" {
+		return false
+	}
+	return storesObjectHeaders(r)
+}
+
+// storesObjectHeaders reports whether the request's handler saves the headers
+// about the object on it: PutObject, CopyObject and CreateMultipartUpload do;
 // every other operation — reads, deletes, part uploads, completion, tagging
 // subresources — does not.
-func storesRequestObjectTags(r *http.Request) bool {
+func storesObjectHeaders(r *http.Request) bool {
 	query := r.URL.Query()
 	if r.Method == http.MethodPost {
-		return (query.Has("uploads") && !query.Has("uploadId")) || query.Has(s3_constants.MountSSES3CollectionQuery)
+		return query.Has("uploads") && !query.Has("uploadId")
 	}
 	if r.Method != http.MethodPut {
 		return false
 	}
 	// A numeric partNumber together with uploadId routes to the part
-	// handlers — with or without a copy source — which never read
-	// X-Amz-Tagging.
+	// handlers — with or without a copy source — which never read these
+	// headers.
 	if query.Has("partNumber") && query.Has("uploadId") && isDigits(query.Get("partNumber")) {
 		return false
 	}
-	// The PUT subresources route before CopyObject and never read
-	// X-Amz-Tagging; any other query key — presign parameters included —
-	// still reaches the object PUT handlers.
+	// The PUT subresources route before CopyObject and never read them; any
+	// other query key — presign parameters included — still reaches the object
+	// PUT handlers.
 	for _, subresource := range []string{"tagging", "renameObject", "acl", "retention", "legal-hold"} {
 		if query.Has(subresource) {
 			return false
 		}
 	}
-	if r.Header.Get("X-Amz-Copy-Source") != "" {
-		return r.Header.Get(s3_constants.AmzObjectTaggingDirective) == "REPLACE"
-	}
-	return !query.Has("partNumber") && !query.Has("uploadId")
+	return r.Header.Get("X-Amz-Copy-Source") != "" || (!query.Has("partNumber") && !query.Has("uploadId"))
 }
 
 // isDigits reports whether s is non-empty and all ASCII digits, matching the
@@ -733,37 +775,9 @@ func isDigits(s string) bool {
 }
 
 // IsMultipartContinuationAction returns true for actions that do not carry
-// their own SSE header because SSE is inherited from CreateMultipartUpload.
+// the settings of the object, which come from CreateMultipartUpload.
 func IsMultipartContinuationAction(action string) bool {
 	return action == "s3:UploadPart" || action == "s3:UploadPartCopy" || action == "s3:CompleteMultipartUpload"
-}
-
-// injectSSEForMultipart returns a condition context augmented with the
-// inherited SSE algorithm for multipart continuation actions.
-//
-// The parts and the completion of an upload do not re-send the SSE header
-// because encryption is set once at CreateMultipartUpload. The caller supplies
-// inheritedSSE (the canonical algorithm, e.g. "AES256" or "aws:kms") so
-// that Null/StringEquals conditions on s3:x-amz-server-side-encryption
-// evaluate against the real value.
-//
-// If inheritedSSE is empty (no SSE was requested at initiation), the
-// conditions map is returned unchanged so Null("true") will correctly
-// match and deny the request.
-func injectSSEForMultipart(conditions map[string][]string, inheritedSSE string) map[string][]string {
-	const sseKey = "s3:x-amz-server-side-encryption"
-	if inheritedSSE == "" {
-		return conditions // no SSE at upload initiation; let Null("true") fire
-	}
-	if _, exists := conditions[sseKey]; exists {
-		return conditions // SSE header was actually sent on this request
-	}
-	modified := make(map[string][]string, len(conditions)+1)
-	for k, v := range conditions {
-		modified[k] = v
-	}
-	modified[sseKey] = []string{inheritedSSE}
-	return modified
 }
 
 // extractSourceIP returns the client IP for aws:SourceIp condition

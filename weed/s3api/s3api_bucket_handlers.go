@@ -297,7 +297,7 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 	var aclGrantsBytes []byte
 	if requestHasACL {
 		accountId := s3a.ownerAccountId(r)
-		_, grants, errCode := ParseAndValidateAclHeaders(r, s3a.iam, "", accountId, accountId, false)
+		_, grants, errCode := ParseAndValidateAclHeaders(r, aclOwnerAccountManager{AccountManager: s3a.iam, ownerId: accountId}, "", accountId, accountId, false)
 		if errCode != s3err.ErrNone {
 			s3err.WriteErrorResponse(w, r, errCode)
 			return
@@ -1638,22 +1638,6 @@ func (s3a *S3ApiServer) DeleteBucketOwnershipControls(w http.ResponseWriter, r *
 	errCode := s3a.checkAccessByOwnership(r, bucket)
 	if errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
-		return
-	}
-
-	bucketEntry, err := s3a.getEntry(s3a.option.BucketsPath, bucket)
-	if err != nil {
-		if errors.Is(err, filer_pb.ErrNotFound) {
-			s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchBucket)
-			return
-		}
-		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
-		return
-	}
-
-	_, ok := bucketEntry.Extended[s3_constants.ExtOwnershipKey]
-	if !ok {
-		s3err.WriteErrorResponse(w, r, s3err.OwnershipControlsNotFoundError)
 		return
 	}
 

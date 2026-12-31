@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -20,6 +21,13 @@ func linksOf(path string) uint64 {
 		return 0
 	}
 	return uint64(st.Nlink)
+}
+
+func waitForLinks(t *testing.T, want uint64, m int, path string) {
+	t.Helper()
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.Equal(c, want, linksOf(path), "links that mount%d shows of %s", m, filepath.Base(path))
+	}, 15*time.Second, 50*time.Millisecond)
 }
 
 // Two mounts link one file at the same time, then remove names at the same
@@ -59,8 +67,7 @@ func TestTwoMountsLinkOneFile(t *testing.T) {
 		}
 		for m := range c.mountPoints {
 			for _, name := range names {
-				require.Eventually(t, func() bool { return linksOf(path(m, name)) == 1+2*each }, 15*time.Second, 50*time.Millisecond,
-					"mount%d shows %d links of %s", m, linksOf(path(m, name)), name)
+				waitForLinks(t, 1+2*each, m, path(m, name))
 			}
 		}
 
@@ -73,8 +80,7 @@ func TestTwoMountsLinkOneFile(t *testing.T) {
 		})
 		last := fmt.Sprintf("from1-%d", each-1)
 		for m := range c.mountPoints {
-			require.Eventually(t, func() bool { return linksOf(path(m, last)) == 1 }, 15*time.Second, 50*time.Millisecond,
-				"mount%d shows %d links of the last name", m, linksOf(path(m, last)))
+			waitForLinks(t, 1, m, path(m, last))
 			got, err := os.ReadFile(path(m, last))
 			require.NoError(t, err)
 			require.Equal(t, content, got)

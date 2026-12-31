@@ -300,6 +300,46 @@ func TestPutBucketSettingsNeedTheirPermissions(t *testing.T) {
 	}
 }
 
+// The account of a session is not in the account directory. It may own a bucket
+// with an ACL all the same, but no grant may name another unknown account.
+func TestPutBucketACLOfASessionAccount(t *testing.T) {
+	const bucket, account = "session-bucket", "arn:aws:sts::000000000000:federated-user/app"
+	for _, tc := range []struct {
+		name, header, value string
+		status              int
+		grantees            []string
+	}{
+		{name: "public-read", header: s3_constants.AmzCannedAcl, value: "public-read", status: http.StatusOK,
+			grantees: []string{account, s3_constants.GranteeGroupAllUsers}},
+		{name: "authenticated-read", header: s3_constants.AmzCannedAcl, value: "authenticated-read", status: http.StatusOK,
+			grantees: []string{account, s3_constants.GranteeGroupAuthenticatedUsers}},
+		{name: "own account", header: s3_constants.AmzAclFullControl, value: `id="` + account + `"`, status: http.StatusOK,
+			grantees: []string{account}},
+		{name: "unknown account", header: s3_constants.AmzAclRead, value: `id="` + account + `2"`, status: http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{}}
+			s3a := newPutTestServer(t, startFakeFiler(t, f))
+			s3a.iam = &IdentityAccessManagement{isAuthEnabled: true, accounts: map[string]*Account{AccountAdmin.Id: &AccountAdmin}}
+			s3a.bucketRegistry = NewBucketRegistry(s3a)
+			identity := &Identity{Name: "app", Account: &Account{Id: account}, Actions: []Action{"Admin:" + bucket}}
+			r := newBucketRequest(http.MethodPut, bucket, "", "")
+			r.Header.Set(tc.header, tc.value)
+			require.Equal(t, s3err.ErrNone, s3a.iam.authorizeRequest(r, identity, s3_constants.ACTION_ADMIN))
+			w := httptest.NewRecorder()
+			s3a.PutBucketHandler(w, r.WithContext(recordIdentityInContext(r, identity)))
+			require.Equal(t, tc.status, w.Code, "%s", w.Body)
+			var grantees []string
+			if entry := f.entries["/buckets/"+bucket]; entry != nil {
+				for _, grant := range GetAcpGrants(entry.Extended) {
+					grantees = append(grantees, aws.StringValue(grant.Grantee.ID)+aws.StringValue(grant.Grantee.URI))
+				}
+			}
+			require.Equal(t, tc.grantees, grantees)
+		})
+	}
+}
+
 // The checks before the creation look the name up. What they cached must not
 // hide the new bucket until the metadata subscription catches up.
 func TestNewBucketAnswersItsOwnershipAtOnce(t *testing.T) {

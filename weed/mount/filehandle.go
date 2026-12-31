@@ -29,6 +29,8 @@ type FileHandle struct {
 	fh      FileHandleId
 	counter int64
 	fhs     map[FileHandleId]bool // live fh values, one per open; guarded by fhMap's lock
+	holds   map[FileHandleId]bool // those of fhs that are the mount's own, see hold
+	joining atomic.Uint32         // odd while joinCreatedFile settles which file this is
 	entry   *LockedEntry
 	// Nested handle lock order: wfs.fhLockTable[fh.fh] -> entryLock ->
 	// LockedEntry.RWMutex. Paths may use a subset, but must never acquire an
@@ -73,7 +75,7 @@ type FileHandle struct {
 	// which the next append flush sends only after a look at the entry.
 	appendKept *keptAppend
 	// pendingAttrs: the attribute changes (fuse.FATTR_MODE, _UID, _GID,
-	// _MTIME, and pendingXattr) made while the handle was dirty, which its
+	// _MTIME, pendingMtimeSet and pendingXattr) made while the handle was dirty, which its
 	// flush still publishes. An append flush publishes them after the append.
 	pendingAttrs          uint32
 	attrChanges           uint64 // attribute changes made through the handle

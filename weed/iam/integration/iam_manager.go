@@ -631,6 +631,9 @@ type ActionRequest struct {
 	// RequestContext contains additional request information
 	RequestContext map[string]interface{} `json:"requestContext,omitempty"`
 
+	// OriginalGrants has the x-amz-grant-* headers as the client wrote them
+	OriginalGrants map[string][]string `json:"originalGrants,omitempty"`
+
 	// PolicyNames to evaluate (overrides role-based policies if present)
 	PolicyNames []string `json:"policyNames,omitempty"`
 }
@@ -1713,6 +1716,7 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 		Action:         request.Action,
 		Resource:       request.Resource,
 		RequestContext: request.RequestContext,
+		OriginalGrants: request.OriginalGrants,
 	}
 	evalCtx.SessionOwners = m.sessionOwners(sessionInfo, request.Principal)
 
@@ -1928,7 +1932,7 @@ func setPrincipalContext(requestContext map[string]interface{}, principal string
 // A chained session that fails validation, has been revoked, or outlived its
 // role yields an error so callers fail closed. Raw OIDC tokens are skipped here — they are validated on
 // the JWT path, not by the STS service.
-func (m *IAMManager) IsPrincipalActionExplicitlyDenied(ctx context.Context, principal, action, resource string, policyNames []string, sessionToken string, requestContext map[string]interface{}) (bool, error) {
+func (m *IAMManager) IsPrincipalActionExplicitlyDenied(ctx context.Context, principal, action, resource string, policyNames []string, sessionToken string, requestContext map[string]interface{}, originalGrants map[string][]string) (bool, error) {
 	if !m.initialized {
 		return false, fmt.Errorf("IAM manager not initialized")
 	}
@@ -1980,6 +1984,7 @@ func (m *IAMManager) IsPrincipalActionExplicitlyDenied(ctx context.Context, prin
 		Action:         action,
 		Resource:       resource,
 		RequestContext: requestContext,
+		OriginalGrants: originalGrants,
 		SessionOwners:  m.sessionOwners(sessionInfo, principal),
 	}
 

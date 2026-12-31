@@ -1850,7 +1850,11 @@ func (iam *IdentityAccessManagement) authOrPublic(f http.HandlerFunc, action Act
 	return func(w http.ResponseWriter, r *http.Request) {
 		scrubInternalHeaders(r)
 		if !iam.isEnabled() {
-			if errCode := iam.checkUnverifiedSigningRegion(r); errCode != s3err.ErrNone {
+			errCode := iam.checkUnverifiedSigningRegion(r)
+			if errCode == s3err.ErrNone {
+				r, errCode = withBodyConditions(r, action)
+			}
+			if errCode != s3err.ErrNone {
 				s3err.WriteErrorResponse(w, r, errCode)
 				return
 			}
@@ -1868,6 +1872,9 @@ func (iam *IdentityAccessManagement) authOrPublic(f http.HandlerFunc, action Act
 		// no identity at all.
 		since := iam.inFlightGeneration()
 		identity, errCode, _ := iam.authenticateRequestInternal(r)
+		if errCode == s3err.ErrNone {
+			r, errCode = withBodyConditions(r, action)
+		}
 		if errCode == s3err.ErrNone {
 			errCode = iam.authorizeRequest(r, identity, action)
 			if errCode == s3err.ErrAccessDenied && public != nil {
@@ -3013,6 +3020,9 @@ func (iam *IdentityAccessManagement) evaluateAttachedIAMPolicies(r *http.Request
 	conditions := engine.ExtractConditionValuesFromRequest(r)
 	addEmptyListPrefix(conditions, r, action)
 	maps.Copy(conditions, conditionalWriteKeys(r, s3Action))
+	if iam.policyEngine != nil {
+		addUploadConditions(conditions, r, s3Action, bucket, object, iam.policyEngine.UploadConditions)
+	}
 	for key, values := range vectorIAMConditions(r) {
 		conditions[key] = values
 	}
@@ -3031,9 +3041,6 @@ func (iam *IdentityAccessManagement) evaluateAttachedIAMPolicies(r *http.Request
 	evalArgs.OriginalGrantConditions = policy_engine.OriginalGrantConditionsFromRequest(r)
 	evalArgs.ObjectEntry, _ = policy_engine.ExistingObjectTags(r.Context())
 	evalArgs.ObjectTagUse = func() { policy_engine.NoteObjectTagUse(r.Context()) }
-	if iam.policyEngine != nil {
-		evalArgs.InheritedSSEAlgorithm = inheritedSSE(r, s3Action, bucket, object, iam.policyEngine.MultipartSSELookup)
-	}
 
 	// Evaluate user's own policies
 	for _, policyName := range identity.PolicyNames {
@@ -3123,7 +3130,7 @@ func (iam *IdentityAccessManagement) isActionExplicitlyDeniedByIAM(r *http.Reque
 	case s3_constants.S3_ACTION_LIST_BUCKET, s3_constants.S3_ACTION_LIST_BUCKET_VERSIONS, s3_constants.S3_ACTION_LIST_MULTIPART_UPLOADS:
 		addBucketListingConditions(requestContext, r, "")
 	}
-	denied, err := manager.IsPrincipalActionExplicitlyDenied(r.Context(), principal, action, resource, policyNames, sessionToken, requestContext)
+	denied, err := manager.IsPrincipalActionExplicitlyDenied(r.Context(), principal, action, resource, policyNames, sessionToken, requestContext, policy_engine.OriginalGrantConditionsFromRequest(r))
 	if err != nil {
 		glog.Warningf("AssumeRole explicit-deny check failed for %s, denying: %v", identity.Name, err)
 		return true
@@ -3381,8 +3388,7 @@ var authQueryParams = []string{
 // versionId and the auth-material params ride along so auth-derived policy
 // conditions (s3:authType) evaluate as they did on the real request.
 func objectKeyPolicyRequest(r *http.Request, method, bucket, objectKey, versionId string) *http.Request {
-	keyReq := new(http.Request)
-	*keyReq = *r
+	keyReq := r.WithContext(policy_engine.WithRequestVersionId(r.Context(), versionId))
 	keyURL := &url.URL{
 		Scheme: r.URL.Scheme,
 		Host:   r.URL.Host,
