@@ -1057,5 +1057,10 @@ func readUrlDirectToBuffer(ctx context.Context, fileUrl, jwt string, buffer []by
 		}
 	}
 
+	// A needle that fails its checksum aborts the response at its end, which is
+	// behind that of a truncated chunk.
+	if _, err = io.Copy(io.Discard, progressReader{reader: r.Body, progress: progress}); err != nil {
+		return totalRead, true, err
+	}
 	return totalRead, false, nil
 }

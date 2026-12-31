@@ -181,6 +181,31 @@ func TestReadUrlAsStreamReportsAbortPastChunkSize(t *testing.T) {
 	}
 }
 
+// The needle of a truncated chunk goes on behind the chunk. If it is damaged, the
+// volume server finds out at its end, after it has sent all of the chunk.
+func TestFetchOfATruncatedChunkFromADamagedCopy(t *testing.T) {
+	forgetUnreachable(t)
+	needle := testPayload(300 << 10)
+	damaged := bytes.Clone(needle)
+	damaged[10] ^= 1
+	const size = 100 << 10
+
+	bad := newChunkServer(t, func(n int32, w http.ResponseWriter, r *http.Request) {
+		sendHeaders(w, damaged, false)
+		w.Write(damaged[:200<<10])
+		flush(w)
+		panic(http.ErrAbortHandler)
+	})
+	good := newChunkServer(t, answers(needle, false))
+	got, _, err := fetch(context.Background(), readPath{isFullChunk: true}, size, []string{bad.url(), good.url()}, nil)
+	if err != nil || !bytes.Equal(got, needle[:size]) {
+		t.Fatalf("got %d bytes, %v, right: %v; want the data of the good copy", len(got), err, bytes.Equal(got, needle[:size]))
+	}
+	if good.requests.Load() != 1 {
+		t.Fatalf("the good copy was asked %d times, want once", good.requests.Load())
+	}
+}
+
 func TestReadErrorsCarryTheServerMessage(t *testing.T) {
 	InitGlobalHttpClient()
 
