@@ -1,7 +1,11 @@
 package mount
 
 import (
+	"context"
+	"slices"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
@@ -155,4 +159,88 @@ func TestReadFromChunksRace(t *testing.T) {
 	}()
 
 	wg.Wait()
+}
+
+// TestOpenFileChunkRace is TestAttrChunkRace for the other operations that take the size
+// or the entry of an open file. A lookup and a listing held fh.entryLock at most, which
+// the uploads do not take. Run under -race.
+func TestOpenFileChunkRace(t *testing.T) {
+	caller := fuse.Caller{Owner: fuse.Owner{Uid: 123, Gid: 456}}
+	const name, size = "sample.txt", 1 << 20
+	for op, run := range map[string]func(wfs *WFS, path util.FullPath, dirInode uint64, out *fuse.CreateOut, i int) fuse.Status{
+		"Lookup": func(wfs *WFS, _ util.FullPath, dirInode uint64, _ *fuse.CreateOut, _ int) fuse.Status {
+			return wfs.Lookup(nil, &fuse.InHeader{NodeId: dirInode, Caller: caller}, name, &fuse.EntryOut{})
+		},
+		// Only the handle still has a file that was stored, changed here, and then removed.
+		"lookupEntry": func(wfs *WFS, path util.FullPath, _ uint64, out *fuse.CreateOut, _ int) fuse.Status {
+			wfs.GetHandle(FileHandleId(out.Fh)).baseEntry.Store(&filer_pb.Entry{Name: name})
+			if err := wfs.metaCache.DeleteEntry(context.Background(), path); err != nil {
+				t.Error(err)
+			}
+			entry, _, status := wfs.lookupEntry(context.Background(), path)
+			if status == fuse.OK && len(entry.Extended["xattr-user.a"]) != 0 { // its callers read them without a lock
+				t.Error("an attribute nobody set")
+			}
+			return status
+		},
+		"ReadDirPlus": func(wfs *WFS, path util.FullPath, dirInode uint64, out *fuse.CreateOut, _ int) fuse.Status {
+			dir, _ := path.DirAndName()
+			wfs.inodeToPath.MarkChildrenCached(util.FullPath(dir))
+			dhid, _ := wfs.AcquireDirectoryHandle()
+			defer wfs.ReleaseDirectoryHandle(dhid)
+			sink := &plusSink{}
+			status := wfs.doReadDirectory(context.Background(), &fuse.ReadIn{InHeader: fuse.InHeader{NodeId: dirInode, Caller: caller}, Fh: uint64(dhid)}, sink, true)
+			if status == fuse.OK && !slices.Contains(sink.inodes, out.NodeId) {
+				return fuse.ENOENT
+			}
+			return status
+		},
+		"SetAttr": func(wfs *WFS, _ util.FullPath, _ uint64, out *fuse.CreateOut, i int) fuse.Status {
+			if i == 0 { // pages that a cut would have to flush first
+				if _, status := wfs.Write(nil, &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: out.NodeId, Caller: caller}, Fh: out.Fh, Size: 1, Flags: syscall.O_RDWR}, []byte("x")); status != fuse.OK {
+					return status
+				}
+			}
+			in := &fuse.SetAttrIn{}
+			in.NodeId, in.Valid, in.Size = out.NodeId, fuse.FATTR_SIZE, size
+			return wfs.SetAttr(nil, in, &fuse.AttrOut{})
+		},
+		"Fallocate": func(wfs *WFS, _ util.FullPath, _ uint64, out *fuse.CreateOut, i int) fuse.Status {
+			return wfs.Fallocate(nil, &fuse.FallocateIn{InHeader: fuse.InHeader{NodeId: out.NodeId}, Fh: out.Fh, Length: size + uint64(i)})
+		},
+	} {
+		t.Run(op, func(t *testing.T) {
+			wfs, _, dir, dirInode := newPublishRaceWFS(t)
+			wfs.option.WritebackCache = true
+			wfs.dhMap = NewDirectoryHandleToInode()
+			wfs.openMtimeCache = make(map[uint64][2]int64, 8)
+			out := createDeferredFile(t, wfs, dirInode, name)
+			fh := wfs.GetHandle(FileHandleId(out.Fh))
+			fh.entry.Extended = make(map[string][]byte)
+
+			var done atomic.Bool
+			var lists atomic.Int32
+			var uploads sync.WaitGroup
+			uploads.Go(func() {
+				for !done.Load() {
+					fh.AddChunks([]*filer_pb.FileChunk{{FileId: "x", Size: 1}})
+					fh.entry.UpdateEntry(func(entry *filer_pb.Entry) {
+						entry.Extended["xattr-user.a"] = nil // as setxattr does
+						if len(entry.Chunks) == 300 {        // a short list moves more often, and is walked faster
+							entry.Chunks = nil
+							lists.Add(1)
+						}
+					})
+				}
+			})
+			for i := 0; i < 100 || lists.Load() < 20; i++ {
+				if status := run(wfs, dir.Child(name), dirInode, out, i); status != fuse.OK {
+					t.Errorf("%s = %v", op, status)
+					break
+				}
+			}
+			done.Store(true)
+			uploads.Wait()
+		})
+	}
 }

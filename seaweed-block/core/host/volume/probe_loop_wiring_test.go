@@ -152,6 +152,7 @@ func newPeerForWiringTest(t *testing.T, id, dataAddr, ctrlAddr string, epoch, ev
 	// wiring tests.
 	primary := storage.NewBlockStore(8, 4096)
 	exec := transport.NewBlockExecutor(primary, dataAddr)
+	t.Cleanup(exec.Stop)
 	peer, err := replication.NewReplicaPeer(target, exec)
 	if err != nil {
 		t.Fatalf("NewReplicaPeer: %v", err)
@@ -229,7 +230,9 @@ func divergedPeer(t *testing.T) *replication.ReplicaPeer {
 	}
 	listener.Serve()
 	t.Cleanup(listener.Stop)
-	peer, err := replication.NewReplicaPeer(replication.ReplicaTarget{ReplicaID: "r1", DataAddr: addr, ControlAddr: addr, Epoch: 1, EndpointVersion: 1}, transport.NewBlockExecutor(primary, addr))
+	exec := transport.NewBlockExecutor(primary, addr)
+	t.Cleanup(exec.Stop)
+	peer, err := replication.NewReplicaPeer(replication.ReplicaTarget{ReplicaID: "r1", DataAddr: addr, ControlAddr: addr, Epoch: 1, EndpointVersion: 1}, exec)
 	if err != nil {
 		t.Fatal(err)
 	}

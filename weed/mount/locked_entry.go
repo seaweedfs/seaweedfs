@@ -1,8 +1,10 @@
 package mount
 
 import (
+	"maps"
 	"sync"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
 
@@ -57,6 +59,21 @@ func (le *LockedEntry) ClearContentDigest() {
 	le.Lock()
 	defer le.Unlock()
 	le.Entry.ClearContentDigest()
+}
+
+// filerEntry returns the entry for the filer's side, or nil without one. Uploads add
+// their chunks under the lock: a reader without it can take the new length of the list
+// with the old array, and crash. What they add later is not in the result, nor what
+// setxattr changes in the map.
+func (le *LockedEntry) filerEntry(dir string) *filer.Entry {
+	le.RLock()
+	defer le.RUnlock()
+	if le.Entry == nil {
+		return nil
+	}
+	entry := filer.FromPbEntry(dir, le.Entry)
+	entry.Extended = maps.Clone(entry.Extended)
+	return entry
 }
 
 func (le *LockedEntry) GetChunks() []*filer_pb.FileChunk {

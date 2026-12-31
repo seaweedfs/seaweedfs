@@ -332,7 +332,11 @@ func (wfs *WFS) readDirectory(ctx context.Context, input *fuse.ReadIn, out DirEn
 		wfs.listedNames.record(input.NodeId, sentOffset, sentNames)
 	}()
 	startsWithDots := input.Offset < directoryStreamBaseOffset
+	left := false // the directory was renamed while it was listed
 	defer func() {
+		if left && code == fuse.OK {
+			code = nameLost
+		}
 		if code != nameLost {
 			return
 		}
@@ -355,7 +359,10 @@ func (wfs *WFS) readDirectory(ctx context.Context, input *fuse.ReadIn, out DirEn
 		}
 		var inode uint64
 		if takesLookupRef {
-			inode = wfs.inodeToPath.LookupListed(childPath, entry.Crtime.Unix(), entry.IsDirectory(), len(entry.HardLinkId) > 0, wfs.hardLinkInode(entry.Inode, entry.HardLinkId), entry.CommitTsNs, moves)
+			inode = wfs.inodeToPath.LookupListed(input.NodeId, childPath, entry.Crtime.Unix(), entry.IsDirectory(), len(entry.HardLinkId) > 0, wfs.hardLinkInode(entry.Inode, entry.HardLinkId), entry.CommitTsNs, moves)
+			if left = inode == 0; left {
+				return false
+			}
 			wfs.indexInode(ctx, childPath, entry)
 			if entry.IsDirectory() {
 				if seenNs, found := wfs.inodeToPath.ListedAnother(childPath, entry.Inode); found {
@@ -385,7 +392,9 @@ func (wfs *WFS) readDirectory(ctx context.Context, input *fuse.ReadIn, out DirEn
 			if !namesOnly {
 				if fh, found := wfs.fhMap.FindFileHandle(inode); found {
 					glog.V(4).Infof("readdir opened file %s", childPath)
-					entry = filer.FromPbEntry(string(dirPath), fh.GetEntry().GetEntry())
+					if opened := fh.GetEntry().filerEntry(string(dirPath)); opened != nil {
+						entry = opened
+					}
 				}
 				wfs.outputFilerEntry(entryOut, inode, entry)
 				replied = append(replied, inode)

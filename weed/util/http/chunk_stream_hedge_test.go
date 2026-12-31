@@ -46,12 +46,14 @@ type streamed struct {
 }
 
 func stream(ctx context.Context, p readPath, size int, urls ...string) (s streamed) {
+	var passed PassedOn
 	start := time.Now()
-	s.total, s.failed, s.retryable, s.err = StreamChunk(ctx, urls, func() string { return "" }, p.cipherKey, p.isGzipped, p.isFullChunk, 0, size, 0, func(data []byte) (int, error) {
+	s.failed, s.retryable, s.err = StreamChunk(ctx, urls, func() string { return "" }, p.cipherKey, p.isGzipped, p.isFullChunk, 0, size, &passed, func(data []byte) (int, error) {
 		s.data = append(s.data, data...)
 		return len(data), nil
 	})
 	s.took = time.Since(start)
+	s.total = passed.Bytes
 	return s
 }
 
@@ -63,7 +65,8 @@ func (s streamed) mustBe(t *testing.T, payload []byte) {
 }
 
 // The first replica sends part of the chunk and then nothing, as one whose
-// server hangs. The rest comes from the second one.
+// server hangs. The rest comes from the second one, which is asked for no more
+// than that if the part was checked before it was sent.
 func TestStreamChunkGoesOnElsewhereWhenTheBodyStalls(t *testing.T) {
 	payload := testPayload(3 << 20)
 	for _, p := range readPaths(t, payload) {
@@ -89,8 +92,12 @@ func TestStreamChunkGoesOnElsewhereWhenTheBodyStalls(t *testing.T) {
 			if n := live.requests.Load(); n != 1 {
 				t.Fatalf("second location asked %d times, want once", n)
 			}
-			if rest := <-asked; p.name == "direct" && rest != fmt.Sprintf("bytes=%d-%d", len(payload)/2, len(payload)-1) {
-				t.Fatalf("second location asked for %q, want the second half", rest)
+			want := "" // the whole chunk
+			if p.name == "range" {
+				want = fmt.Sprintf("bytes=%d-%d", len(payload)/2, len(payload)-1)
+			}
+			if got := <-asked; got != want {
+				t.Fatalf("second location asked for %q, want %q", got, want)
 			}
 		})
 	}
@@ -186,7 +193,7 @@ func TestStreamChunkWaitsForASlowReader(t *testing.T) {
 	first := newChunkServer(t, answers(payload, false))
 	second := newChunkServer(t, answers(payload, false))
 	var got []byte
-	_, _, _, err := StreamChunk(context.Background(), []string{first.url(), second.url()}, func() string { return "" }, nil, false, true, 0, len(payload), 0, func(data []byte) (int, error) {
+	_, _, err := StreamChunk(context.Background(), []string{first.url(), second.url()}, func() string { return "" }, nil, false, true, 0, len(payload), &PassedOn{}, func(data []byte) (int, error) {
 		time.Sleep(3 * streamStallDelay)
 		got = append(got, data...)
 		return len(data), nil
@@ -230,6 +237,75 @@ func TestStreamChunkWaitsForTheBudget(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	stream(ctx, p, len(payload), stalling.url(), live.url()).mustBe(t, payload)
+}
+
+// The hedge of one stream shows that a server does not answer. The others that
+// wait for it move on as well then, before it has answered or in the middle of
+// the chunk, and skip another server that is known not to answer.
+func TestStreamChunksAllLeaveAServerThatHangs(t *testing.T) {
+	shortStreamDelays(t, 50*time.Millisecond)
+	payload := testPayload(64 * 1024)
+	const reads = 40
+	p := readPath{name: "direct", body: payload, isFullChunk: true}
+	for _, sent := range []int{0, len(payload) / 2} {
+		forgetUnreachable(t)
+		chunkReadHedges.tokens.Store(-reads * hedgeTokenEarn) // the streams earn that much
+		var hanging, alsoHanging *chunkServer
+		hanging = newChunkServer(t, func(n int32, w http.ResponseWriter, r *http.Request) {
+			if sent > 0 {
+				stallsAfter(&hanging, payload, sent, false)(n, w, r)
+				return
+			}
+			hanging.wait(r)
+		})
+		alsoHanging = newChunkServer(t, func(n int32, w http.ResponseWriter, r *http.Request) { alsoHanging.wait(r) })
+		live := newChunkServer(t, stored(p, payload))
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		recordUnreachable(hostOf(alsoHanging.url()), errNoAnswer)
+		results := make(chan streamed, reads)
+		for range reads {
+			go func() { results <- stream(ctx, p, len(payload), hanging.url(), alsoHanging.url(), live.url()) }()
+		}
+		waitFor(t, "all streams to wait", func() bool { return hanging.requests.Load() == reads })
+		for left := reads; left > 0; {
+			// as other reads find out, more than once: an answer of before clears it
+			recordUnreachable(hostOf(hanging.url()), errNoAnswer)
+			select {
+			case s := <-results:
+				s.mustBe(t, payload)
+				left--
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+		if n := alsoHanging.requests.Load(); n != 0 {
+			t.Fatalf("after %d bytes: the other server that hangs was asked %d times", sent, n)
+		}
+	}
+}
+
+// When the next location has not answered lately either, only the budget lets a
+// stream ask it.
+func TestStreamChunkStaysWhenNoServerAnswers(t *testing.T) {
+	shortStreamDelays(t, 50*time.Millisecond)
+	payload := testPayload(1000)
+	p := readPath{body: payload, isFullChunk: true}
+	slow := newChunkServer(t, func(n int32, w http.ResponseWriter, r *http.Request) {
+		time.Sleep(5 * chunkReadAnswerDelay)
+		answers(payload, false)(n, w, r)
+	})
+	other := newChunkServer(t, answers(payload, false))
+	for _, known := range [][]*chunkServer{{}, {other}, {slow, other}} {
+		forgetUnreachable(t)
+		for _, s := range known {
+			recordUnreachable(hostOf(s.url()), errNoAnswer)
+		}
+		chunkReadHedges.tokens.Store(0)
+		stream(context.Background(), p, len(payload), slow.url(), other.url()).mustBe(t, payload)
+		if n := other.requests.Load(); n != 0 {
+			t.Fatalf("%d servers known not to answer: second location asked %d times without budget, want never", len(known), n)
+		}
+	}
 }
 
 // A replica that is too busy for the extra request does not end the read of the
@@ -324,15 +400,16 @@ func TestStreamChunkEndsWithItsReader(t *testing.T) {
 	second := newChunkServer(t, answers(payload, false))
 	full := errors.New("no space left")
 	written := 0
-	total, _, retryable, err := StreamChunk(context.Background(), []string{first.url(), second.url()}, func() string { return "" }, nil, false, true, 0, len(payload), 0, func(data []byte) (int, error) {
+	var passed PassedOn
+	_, retryable, err := StreamChunk(context.Background(), []string{first.url(), second.url()}, func() string { return "" }, nil, false, true, 0, len(payload), &passed, func(data []byte) (int, error) {
 		if written > 0 {
 			return 0, full
 		}
 		written += len(data)
 		return len(data), nil
 	})
-	if err != full || retryable || total != written || second.requests.Load() != 0 {
-		t.Fatalf("got %v, worth another pass: %v, %d of %d bytes counted, second location asked %d times", err, retryable, total, written, second.requests.Load())
+	if err != full || retryable || passed.Bytes != written || second.requests.Load() != 0 {
+		t.Fatalf("got %v, worth another pass: %v, %d of %d bytes counted, second location asked %d times", err, retryable, passed.Bytes, written, second.requests.Load())
 	}
 
 	var silent *chunkServer
@@ -357,7 +434,7 @@ func TestStreamChunkPanicsWhereItWasCalled(t *testing.T) {
 					t.Fatalf("recovered %v", p)
 				}
 			}()
-			StreamChunk(context.Background(), urls, func() string { return "" }, nil, false, true, 0, 1000, 0, func([]byte) (int, error) { panic(http.ErrAbortHandler) })
+			StreamChunk(context.Background(), urls, func() string { return "" }, nil, false, true, 0, 1000, &PassedOn{}, func([]byte) (int, error) { panic(http.ErrAbortHandler) })
 			t.Fatal("no panic")
 		}()
 	}
@@ -367,15 +444,167 @@ func TestStreamChunkPanicsWhereItWasCalled(t *testing.T) {
 func TestStreamChunkStartsBehindAnEarlierPass(t *testing.T) {
 	shortStreamDelays(t, 5*time.Second)
 	payload := testPayload(1000)
-	live := newChunkServer(t, stored(readPath{body: payload}, payload))
-	for _, size := range []int{len(payload), 0} { // 0: the caller does not know it
+	whole := readPath{body: payload, isFullChunk: true}
+	ranged := readPath{body: payload}
+	for _, tc := range []struct {
+		p    readPath
+		size int
+	}{{whole, len(payload)}, {whole, 0}, {ranged, len(payload)}} { // 0: the caller does not know it
+		broken := newChunkServer(t, breaksOffAfter(payload, 400))
+		live := newChunkServer(t, stored(tc.p, payload))
 		var got bytes.Buffer
-		total, _, _, err := StreamChunk(context.Background(), []string{live.url()}, func() string { return "" }, nil, false, true, 0, size, 400, got.Write)
-		if err != nil || total != len(payload) || !bytes.Equal(got.Bytes(), payload[400:]) {
-			t.Fatalf("size %d: got %d bytes, %d counted, %v", size, got.Len(), total, err)
+		var passed PassedOn
+		pass := func(url string) (retryable bool, err error) {
+			_, retryable, err = StreamChunk(context.Background(), []string{url}, func() string { return "" }, nil, false, tc.p.isFullChunk, 0, tc.size, &passed, got.Write)
+			return retryable, err
+		}
+		if retryable, err := pass(broken.url()); err == nil || !retryable || passed.Bytes != 400 {
+			t.Fatalf("full chunk %v, size %d: %d bytes counted, %v, worth another pass: %v", tc.p.isFullChunk, tc.size, passed.Bytes, err, retryable)
+		}
+		if _, err := pass(live.url()); err != nil || passed.Bytes != len(payload) || !bytes.Equal(got.Bytes(), payload) {
+			t.Fatalf("full chunk %v, size %d: got %d bytes, %d counted, %v", tc.p.isFullChunk, tc.size, got.Len(), passed.Bytes, err)
 		}
 	}
-	if _, _, _, err := StreamChunk(context.Background(), nil, nil, nil, false, true, 0, 10, 0, io.Discard.Write); err != nil {
+	if _, _, err := StreamChunk(context.Background(), nil, nil, nil, false, true, 0, 10, &PassedOn{}, io.Discard.Write); err != nil {
 		t.Fatalf("no locations: %v", err)
 	}
+}
+
+// breaksOffAfter sends the first part of a chunk and closes the connection, as a
+// volume server does that finds the checksum to be wrong at the end.
+func breaksOffAfter(body []byte, part int) func(n int32, w http.ResponseWriter, r *http.Request) {
+	return func(n int32, w http.ResponseWriter, r *http.Request) {
+		sendHeaders(w, body, false)
+		w.Write(body[:part])
+		flush(w)
+		panic(http.ErrAbortHandler)
+	}
+}
+
+// What came before a location broke off may be wrong. The data of a good copy must
+// not go behind it: that makes a chunk of the right length with wrong data.
+func TestStreamChunkDoesNotGoOnBehindDamagedData(t *testing.T) {
+	shortStreamDelays(t, 5*time.Second)
+	payload := testPayload(1<<20 + 100) // so a gzip reader returns the last of it with the error
+	damaged := bytes.Clone(payload)
+	damaged[1000] ^= 1
+	p := readPath{body: payload, isFullChunk: true}
+	compressed := readPath{body: gzipped(t, payload), isGzipped: true, isFullChunk: true}
+
+	mustFail := func(t *testing.T, got streamed) {
+		t.Helper()
+		if got.err == nil || !got.retryable || !got.failed {
+			t.Fatalf("got %v, worth another pass: %v, failed: %v", got.err, got.retryable, got.failed)
+		}
+		if len(got.data) <= 1000 || len(got.data) == len(damaged) || !bytes.HasPrefix(damaged, got.data) || got.total != len(got.data) {
+			t.Fatalf("%d bytes written, %d counted, want some that the first location sent, but not a whole chunk", len(got.data), got.total)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		p    readPath
+		bad  func(n int32, w http.ResponseWriter, r *http.Request)
+		size int
+	}{
+		{"half of the chunk", p, breaksOffAfter(damaged, len(damaged)/2), len(payload)},
+		{"all of a truncated chunk", p, breaksOffAfter(append(damaged[:len(damaged):len(damaged)], "what was cut off"...), len(damaged)+5), len(payload)},
+		{"half of a chunk of unknown size", p, breaksOffAfter(damaged, len(damaged)/2), 0},
+		{"half of a compressed chunk", compressed, func(n int32, w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Encoding", "gzip")
+			body := gzipped(t, damaged)
+			breaksOffAfter(body, len(body)/2)(n, w, r)
+		}, len(payload)},
+		{"a compressed chunk that fails its own checksum", compressed, func(n int32, w http.ResponseWriter, r *http.Request) {
+			body := gzipped(t, damaged)
+			body[len(body)-8] ^= 1 // the first byte of the checksum
+			answers(body, true)(n, w, r)
+		}, len(payload)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := newChunkServer(t, tc.bad)
+			good := newChunkServer(t, stored(tc.p, payload))
+			mustFail(t, stream(context.Background(), tc.p, tc.size, bad.url(), good.url(), good.url()))
+			if n := good.requests.Load(); n != 2 {
+				t.Fatalf("the other locations were asked %d times, want each once", n)
+			}
+		})
+	}
+
+	// A server that hangs has not checked what it sent either.
+	t.Run("stalled", func(t *testing.T) {
+		shortStreamDelays(t, 100*time.Millisecond)
+		stalling := newChunkServer(t, func(n int32, w http.ResponseWriter, r *http.Request) {
+			sendHeaders(w, damaged, false)
+			w.Write(damaged[:len(damaged)/2])
+			flush(w)
+			time.Sleep(5 * streamStallDelay)
+			panic(http.ErrAbortHandler)
+		})
+		good := newChunkServer(t, stored(p, payload))
+		mustFail(t, stream(context.Background(), p, len(payload), stalling.url(), good.url()))
+		if n := good.requests.Load(); n != 1 {
+			t.Fatalf("the other location was asked %d times, want once", n)
+		}
+	})
+
+	t.Run("stalled for good", func(t *testing.T) {
+		shortStreamDelays(t, 50*time.Millisecond)
+		stalling := newChunkServer(t, func(n int32, w http.ResponseWriter, r *http.Request) {
+			sendHeaders(w, damaged, false)
+			w.Write(damaged[:len(damaged)/2])
+			flush(w)
+			<-r.Context().Done()
+		})
+		good := newChunkServer(t, stored(p, payload))
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		mustFail(t, stream(ctx, p, len(payload), stalling.url(), good.url()))
+	})
+
+	// The good copy pauses, and the other one is damaged.
+	t.Run("damaged copy beside one that pauses", func(t *testing.T) {
+		shortStreamDelays(t, 100*time.Millisecond)
+		pausing := newChunkServer(t, func(n int32, w http.ResponseWriter, r *http.Request) {
+			sendHeaders(w, payload, false)
+			w.Write(payload[:len(payload)/2])
+			flush(w)
+			time.Sleep(4 * streamStallDelay)
+			w.Write(payload[len(payload)/2:])
+		})
+		bad := newChunkServer(t, breaksOffAfter(damaged, len(damaged)*3/4))
+		stream(context.Background(), p, len(payload), pausing.url(), bad.url()).mustBe(t, payload)
+		if n := bad.requests.Load(); n != 1 {
+			t.Fatalf("the damaged copy was asked %d times, want once", n)
+		}
+	})
+
+	// The next location has less than what was passed on.
+	t.Run("shorter", func(t *testing.T) {
+		bad := newChunkServer(t, breaksOffAfter(damaged, len(damaged)/2))
+		short := newChunkServer(t, answers(payload[:2000], false))
+		mustFail(t, stream(context.Background(), p, 0, bad.url(), short.url()))
+	})
+
+	// What was passed on is good. The first location that agrees with it goes on.
+	t.Run("damaged second copy", func(t *testing.T) {
+		broken := newChunkServer(t, breaksOffAfter(payload, len(payload)/2))
+		bad := newChunkServer(t, breaksOffAfter(damaged, len(damaged)*3/4))
+		good := newChunkServer(t, stored(p, payload))
+		stream(context.Background(), p, len(payload), broken.url(), bad.url(), good.url()).mustBe(t, payload)
+		if bad.requests.Load() != 1 || good.requests.Load() != 1 {
+			t.Fatalf("asked %d and %d times, want once each", bad.requests.Load(), good.requests.Load())
+		}
+	})
+	t.Run("damaged behind what was passed on", func(t *testing.T) {
+		bad := newChunkServer(t, breaksOffAfter(damaged, 500))
+		good := newChunkServer(t, stored(p, payload))
+		stream(context.Background(), p, len(payload), bad.url(), good.url()).mustBe(t, payload)
+	})
+
+	// All of a range came, and then the connection broke.
+	t.Run("range", func(t *testing.T) {
+		broken := newChunkServer(t, breaksOffAfter(append(payload[:len(payload):len(payload)], 'x'), len(payload)))
+		good := newChunkServer(t, stored(p, payload))
+		stream(context.Background(), readPath{body: payload}, len(payload), broken.url(), good.url()).mustBe(t, payload)
+	})
 }

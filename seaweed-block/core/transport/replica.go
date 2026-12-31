@@ -590,6 +590,12 @@ func (r *ReplicaListener) handleConn(conn net.Conn) {
 						req.Lineage.SessionID, req.Lineage.Epoch, req.Lineage.EndpointVersion)
 					return true
 				}
+				// The catch-up planned from R is taken only if R is the end that
+				// a sync finds at the lane start: sync here as well, so that
+				// entries no flush has covered yet are in R.
+				if _, err := r.store.Sync(); err != nil {
+					log.Printf("replica: probe sync: %v", err)
+				}
 				R, S, H := r.store.Boundaries()
 				resp := EncodeProbeResp(ProbeResponse{
 					Lineage:   req.Lineage, // echo per symmetric-pair rule

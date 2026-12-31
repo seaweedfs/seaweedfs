@@ -82,7 +82,7 @@ func checkpointTestFiler() *fakeFiler {
 	t1 := time.Now().Add(-30 * 24 * time.Hour)
 	t2, t3 := t1.Add(time.Hour), t1.Add(2*time.Hour)
 	ver := func(id string, mtime time.Time) *filer_pb.Entry {
-		return fileWithExt(id, mtime, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte(id)})
+		return fileWithExt("v_"+id, mtime, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte(id)})
 	}
 	vs := s3_constants.VersionsFolder
 	return &fakeFiler{tree: map[string][]*filer_pb.Entry{

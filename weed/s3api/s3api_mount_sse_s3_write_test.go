@@ -701,6 +701,9 @@ func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
 			signRoutingTestRequest(t, req, "x", "s3")
 			rr := httptest.NewRecorder()
 			router.ServeHTTP(rr, req)
+			if got := rr.Header().Get(s3_constants.AmzChecksumType); got != "" {
+				t.Errorf("the checksum of the appended bytes has type %s", got)
+			}
 			return rr.Code
 		}
 		if code := post(); code != http.StatusForbidden || !proto.Equal(fakeFiler.entry(full), base) {

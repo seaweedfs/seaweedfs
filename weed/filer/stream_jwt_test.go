@@ -4,7 +4,6 @@ import (
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/security"
-	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // A chunk read through a filer is a request to the filer, so it carries a filer
@@ -17,7 +16,7 @@ func TestChunkReadJwt(t *testing.T) {
 		filerReadKey  = "filer-read-key"
 		fileId        = "3,01637037d6"
 	)
-	util.GetViper().Set("jwt.filer_signing.read.key", filerReadKey)
+	t.Setenv("WEED_JWT_FILER_SIGNING_READ_KEY", filerReadKey)
 	loadJwtConfigOnce.Do(func() {})
 	previousKey, previousExpires := jwtSigningReadKey, jwtSigningReadKeyExpires
 	t.Cleanup(func() { jwtSigningReadKey, jwtSigningReadKeyExpires = previousKey, previousExpires })

@@ -162,6 +162,13 @@ func TestBlock12SettlerLossRefusesTheNextGuestWrite(t *testing.T) {
 				if _, err := backend.Write(ctx, 4096, bytes.Repeat([]byte{0x22}, 4096)); !errors.Is(err, frontend.ErrStalePrimary) {
 					t.Fatalf("the next guest write after the settler saw a foreign record: %v; want ErrStalePrimary", err)
 				}
+				gate := p.ServingGate("v1")
+				if release, err := gate.Hold(); err == nil || gate.Serves() {
+					if err == nil {
+						release()
+					}
+					t.Fatalf("a volume that refuses its guest can be given to another host: hold %v, serves %t", err, gate.Serves())
+				}
 			})
 		}
 	}

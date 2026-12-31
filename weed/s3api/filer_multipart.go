@@ -722,6 +722,9 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 	}
 	if checksumHeaderName != "" {
 		algo := checksumAlgorithmFromHeaderName(checksumHeaderName)
+		if algo.refusedByFips140() {
+			return nil, nil, s3err.ErrNotImplemented
+		}
 		requestedType := ""
 		if pentry.Extended != nil {
 			requestedType = string(pentry.Extended[s3_constants.ExtChecksumType])
@@ -775,6 +778,8 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 		if objectChecksum := lookupHeaderOrQuery(r, query, checksumHeaderName); objectChecksum != "" && !matchesObjectChecksum(objectChecksum, checksumValue) {
 			return nil, nil, s3err.ErrBadDigest
 		}
+	} else if hasUndeclaredChecksum(r, parseRequestQuery(r)) {
+		return nil, nil, s3err.ErrInvalidRequest
 	} else if value, err := computeFullObjectChecksum(s3_constants.AmzChecksumCRC64NVME, partEntries, completedPartNumbers); err == nil {
 		// Parts uploaded without a checksum each got a CRC64NVME (putToFiler);
 		// as on S3, the object gets their combination as a FULL_OBJECT checksum.
@@ -2714,6 +2719,17 @@ func checksumAlgorithmFromHeaderName(headerName string) ChecksumAlgorithm {
 	return ChecksumAlgorithmNone
 }
 
+// hasUndeclaredChecksum reports whether a completion carries a checksum that
+// S3 refuses for an upload created without an algorithm.
+func hasUndeclaredChecksum(r *http.Request, query url.Values) bool {
+	for _, entry := range checksumHeaders {
+		if checksumTypeSupportByAlgo[entry.alg].declared && lookupHeaderOrQuery(r, query, entry.header) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func checksumAlgorithmNameFromHeaderName(headerName string) string {
 	for name, entry := range checksumAlgorithmMapping {
 		if entry.name == headerName {
@@ -2767,6 +2783,7 @@ func validateCompletePartETag(partETag string, entry *filer_pb.Entry) (match boo
 type checksumTypeSupport struct {
 	composite  bool
 	fullObject bool
+	declared   bool // CompleteMultipartUpload refuses it unless CreateMultipartUpload named it
 }
 
 var checksumTypeSupportByAlgo = map[ChecksumAlgorithm]checksumTypeSupport{
@@ -2775,6 +2792,11 @@ var checksumTypeSupportByAlgo = map[ChecksumAlgorithm]checksumTypeSupport{
 	ChecksumAlgorithmCRC64NVMe: {fullObject: true},
 	ChecksumAlgorithmSHA1:      {composite: true}, // Technically, fullObject could be supported, but is not yet implemented
 	ChecksumAlgorithmSHA256:    {composite: true}, // Technically, fullObject could be supported, but is not yet implemented
+	ChecksumAlgorithmSHA512:    {composite: true, declared: true},
+	ChecksumAlgorithmMD5:       {composite: true, declared: true},
+	ChecksumAlgorithmXXHASH64:  {composite: true, declared: true},
+	ChecksumAlgorithmXXHASH3:   {composite: true, declared: true},
+	ChecksumAlgorithmXXHASH128: {composite: true, declared: true},
 }
 
 func resolveMultipartChecksumType(algo ChecksumAlgorithm, requested string) (string, error) {

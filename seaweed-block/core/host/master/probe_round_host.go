@@ -50,7 +50,8 @@ func (h *Host) NewRoundPromotionEvidenceProvider(ackProfile string, requiredLSNB
 	return &roundEvidenceProvider{hub: h.probeHub, serverOf: h.slotServer, ackProfile: ackProfile, required: cloneRequiredLSNMap(requiredLSNByVolume), wait: probeRoundWait, attested: h.AttestedStore}
 }
 
-// SubscribeProbeRounds streams the probe rounds for the caller's node.
+// SubscribeProbeRounds streams the probe rounds of one volume for the
+// caller's node.
 func (s *services) SubscribeProbeRounds(req *control.ProbeRoundSubscription, stream control.AssignmentService_SubscribeProbeRoundsServer) error {
 	if err := auth.RequireNode(stream.Context(), req.GetServerId()); err != nil {
 		return err
@@ -58,7 +59,7 @@ func (s *services) SubscribeProbeRounds(req *control.ProbeRoundSubscription, str
 	if req.GetServerId() == "" {
 		return status.Error(codes.InvalidArgument, "server id is required")
 	}
-	rounds, cancel := s.host.probeHub.subscribe(req.GetServerId())
+	rounds, cancel := s.host.probeHub.subscribe(req.GetServerId(), req.GetVolumeId())
 	defer cancel()
 	for {
 		select {

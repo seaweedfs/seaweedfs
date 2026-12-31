@@ -46,10 +46,10 @@ const (
 
 var outOf = map[string]string{callAttach: outAttached, callSave: outSaved, callWake: outWoken, callSync: outInStore}
 
-// noes are the refusals of the process that this program knows, each with its
+// refusals has each refusal of the process that this program knows, with its
 // status and with whether the same call may be sent again. Every other answer that
 // is not a done one leaves it open what happened.
-var noes = map[string]struct {
+var refusals = map[string]struct {
 	status int
 	again  bool
 	only   string // the one call that has this answer
@@ -203,7 +203,7 @@ func passOn(ctx context.Context, w wish, call string, c rightCall, at string) An
 	}
 	named := r.HostNQN != "" || r.HostID != "" || r.DHCHAPSecret != ""
 	if status != http.StatusOK {
-		no, known := noes[r.Code]
+		no, known := refusals[r.Code]
 		if !known || status != no.status || r.Retryable != no.again || no.only != "" && no.only != call || named {
 			return lost("its answer is no refusal that this program knows")
 		}
@@ -321,12 +321,7 @@ func askVolume(ctx context.Context, w wish, method, path string, body []byte) (i
 
 func (w wish) hasRights() bool { return w.on("--attach-rights") && w.on("--chunk-control-endpoint") }
 
-// on: the last one counts, as for the process.
-func (w wish) on(name string) (on bool) {
-	for _, a := range w.Args {
-		if word, value, joined := strings.Cut(a, "="); word == name {
-			on = !joined || value == "true"
-		}
-	}
-	return on
+func (w wish) on(name string) bool {
+	value, there := w.last(name)
+	return there && (value == "" || value == "true")
 }

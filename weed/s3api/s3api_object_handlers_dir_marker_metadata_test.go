@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -459,27 +460,109 @@ func TestCopyDirectoryMarkerOntoItselfUnderBucketDefaultEncryption(t *testing.T)
 	require.Equal(t, before, filer.entries["/buckets/b/dir"].String())
 }
 
-// Once a bucket has been versioned, "dir/" may name an object stored as a
-// version, so the copy keeps the object path and leaves the directory alone.
-func TestCopyDirectoryKeyInVersionedBucketKeepsTheObjectPath(t *testing.T) {
+// The marker is not versioned, so a copy onto itself updates it in place in a
+// versioned bucket too. It answered NoSuchKey there, and s3fs could not change a
+// directory's mode, owner or times.
+func TestCopyDirectoryMarkerOntoItselfInVersionedBucket(t *testing.T) {
 	for _, versioning := range []string{s3_constants.VersioningEnabled, s3_constants.VersioningSuspended} {
 		t.Run(versioning, func(t *testing.T) {
 			s3a, filer := newCASDirMarkerServerWith(t, &BucketConfig{Name: "b", Versioning: versioning})
 			filer.mu.Lock()
-			filer.entries["/buckets/b/dir"] = &filer_pb.Entry{Name: "dir", IsDirectory: true,
-				Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0755), Mime: "application/x-directory"},
+			filer.entries["/buckets/b/dir"] = &filer_pb.Entry{Name: "dir", IsDirectory: true, Content: []byte("data"),
+				Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0755), Uid: 1000, Mime: "application/x-directory"},
 				Extended:   map[string][]byte{"X-Amz-Meta-Mode": []byte("16877")}}
-			before := filer.entries["/buckets/b/dir"].String()
 			filer.mu.Unlock()
 
-			copyOntoItself(s3a, "dir/", map[string]string{
+			rr := copyOntoItself(s3a, "dir/", map[string]string{
 				s3_constants.AmzUserMetaDirective: DirectiveReplace,
 				"X-Amz-Meta-Mode":                 "16832",
 			})
+			require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+			require.Equal(t, "null", rr.Header().Get("x-amz-copy-source-version-id"))
+			require.Equal(t, []string{"16832"}, userMetadata(headDirectoryMarker(t, s3a, "dir/"), "x-amz-meta-mode"))
+			filer.mu.Lock()
+			marker := filer.entries["/buckets/b/dir"]
+			require.Len(t, filer.entries, 1, "the copy stored something beside the marker")
+			filer.mu.Unlock()
+			require.True(t, marker.IsDirectory)
+			require.Equal(t, "data", string(marker.Content))
+			require.Equal(t, uint32(os.ModeDir|0755), marker.Attributes.FileMode)
+			require.EqualValues(t, 1000, marker.Attributes.Uid)
+
+			// Without a change it is refused where the copy of an object is.
+			rr = copyOntoItself(s3a, "dir/", nil)
+			if versioning == s3_constants.VersioningEnabled {
+				require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+			} else {
+				requireS3Error(t, rr, s3err.ErrInvalidCopyDest)
+			}
+
+			requireS3Error(t, copyOntoItself(s3a, "none/", map[string]string{s3_constants.AmzUserMetaDirective: DirectiveReplace}), s3err.ErrNoSuchKey)
+		})
+	}
+}
+
+// A lock on the marker keeps it from a copy onto itself as it does from a PUT,
+// whether the lock is on the filer that owns the key or still on the way there.
+// Once it has expired, the marker takes the lock of the copy, which here has none.
+func TestCopyLockedDirectoryMarkerOntoItself(t *testing.T) {
+	marker := func(locked map[string]string) *filer_pb.Entry {
+		entry := &filer_pb.Entry{Name: "dir", IsDirectory: true, Extended: map[string][]byte{},
+			Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0755), Mime: "application/x-directory"}}
+		for k, v := range locked {
+			entry.Extended[k] = []byte(v)
+		}
+		return entry
+	}
+	retention := func(until time.Duration) map[string]string {
+		return map[string]string{
+			s3_constants.ExtObjectLockModeKey:     s3_constants.RetentionModeCompliance,
+			s3_constants.ExtRetentionUntilDateKey: strconv.FormatInt(time.Now().Add(until).Unix(), 10),
+		}
+	}
+	held := map[string]string{s3_constants.ExtLegalHoldKey: s3_constants.LegalHoldOn}
+	for name, tc := range map[string]struct {
+		onOwner, onOther map[string]string // the locks on the two filers
+		refused          bool
+	}{
+		"legal hold":                       {onOwner: held, onOther: held, refused: true},
+		"legal hold, not yet on the owner": {onOther: held, refused: true},
+		"retention":                        {onOwner: retention(time.Hour), onOther: retention(time.Hour), refused: true},
+		"retention, on the owner only":     {onOwner: retention(time.Hour), refused: true},
+		"expired retention":                {onOwner: retention(-time.Hour), onOther: retention(-time.Hour)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s3a, filer := newCASDirMarkerServerWith(t, &BucketConfig{Name: "b", Versioning: s3_constants.VersioningEnabled,
+				ObjectLockConfig: &ObjectLockConfiguration{ObjectLockEnabled: s3_constants.ObjectLockEnabled}})
+			filer.mu.Lock()
+			lookups := 0
+			filer.entries["/buckets/b/dir"] = marker(tc.onOwner)
+			filer.beforeLookup = func(key string) {
+				// The owner is read for the copy and for the check, then the other filer.
+				if key == "/buckets/b/dir" {
+					if lookups++; lookups == 3 {
+						filer.entries[key] = marker(tc.onOther)
+					} else {
+						filer.entries[key] = marker(tc.onOwner)
+					}
+				}
+			}
+			filer.mu.Unlock()
+
+			rr := copyOntoItself(s3a, "dir/", map[string]string{s3_constants.AmzUserMetaDirective: DirectiveReplace, "X-Amz-Meta-Mode": "16832"})
+
 			filer.mu.Lock()
 			defer filer.mu.Unlock()
-			require.Zero(t, filer.updates, "the directory was updated in place")
-			require.Equal(t, before, filer.entries["/buckets/b/dir"].String())
+			if tc.refused {
+				requireS3Error(t, rr, s3err.ErrAccessDenied)
+				require.Zero(t, filer.updates)
+				return
+			}
+			require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+			stored := filer.entries["/buckets/b/dir"].Extended
+			require.Equal(t, "16832", string(stored["X-Amz-Meta-Mode"]))
+			require.NotContains(t, stored, s3_constants.ExtObjectLockModeKey)
+			require.NotContains(t, stored, s3_constants.ExtRetentionUntilDateKey)
 		})
 	}
 }
@@ -768,6 +851,7 @@ func TestPostObjectStoresADirectoryMarker(t *testing.T) {
 				checksumName, checksum = s3_constants.AmzChecksumCRC64NVME, base64.StdEncoding.EncodeToString(h.Sum(nil))
 			}
 			require.Equal(t, checksum, rr.Header().Get(checksumName))
+			require.Equal(t, s3_constants.ChecksumTypeFullObject, rr.Header().Get(s3_constants.AmzChecksumType))
 			require.Equal(t, checksumName, string(marker.Extended[s3_constants.ExtChecksumAlgorithm]))
 			require.Equal(t, checksum, string(marker.Extended[s3_constants.ExtChecksumValue]))
 		})

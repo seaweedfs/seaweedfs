@@ -148,6 +148,7 @@ type Identity struct {
 	Account              *Account
 	Credentials          []*Credential
 	Actions              []Action
+	adminWithheld        bool // a stored Admin action is left out of Actions
 	permissionBoundary   []Action
 	serviceAccountParent *Identity
 	PolicyNames          []string               // Attached IAM policy names
@@ -171,6 +172,56 @@ func identityForServiceAccount(parent *Identity, sa *iam_pb.ServiceAccount, cred
 		identity.permissionBoundary = append(identity.permissionBoundary, Action(action))
 	}
 	return &identity
+}
+
+// recheckAdminActionsLocked leaves out the Admin action of identities it stands
+// for policies of which allow s3:* under a condition only, so that the policies
+// decide, and puts it back once that is over. Call it with iam.m held once
+// policies, groups or identities changed. Requests use identities without the
+// lock, so a changed one is a copy.
+func (iam *IdentityAccessManagement) recheckAdminActionsLocked() {
+	changed := make(map[*Identity]*Identity)
+	for i, identity := range iam.identities {
+		hasAdmin := slices.Contains(identity.Actions, s3_constants.ACTION_ADMIN)
+		if identity.IsStatic || !hasAdmin && !identity.adminWithheld {
+			continue
+		}
+		_, conditional := adminFromPolicies(identity.Name, iam.attachedPolicyNamesLocked(identity), iam.policies)
+		if conditional != hasAdmin {
+			continue
+		}
+		updated := *identity
+		updated.adminWithheld = conditional
+		updated.Actions = slices.Clone(identity.Actions)
+		if conditional {
+			updated.Actions = slices.DeleteFunc(updated.Actions, func(action Action) bool {
+				return action == s3_constants.ACTION_ADMIN
+			})
+		} else {
+			updated.Actions = append(updated.Actions, s3_constants.ACTION_ADMIN)
+		}
+		changed[identity] = &updated
+		iam.identities[i] = &updated
+		if iam.nameToIdentity[identity.Name] == identity {
+			iam.nameToIdentity[identity.Name] = &updated
+		}
+		if iam.identityAnonymous == identity {
+			iam.identityAnonymous = &updated
+		}
+	}
+	if len(changed) == 0 {
+		return
+	}
+	for accessKey, identity := range iam.accessKeyIdent {
+		if updated := changed[identity]; updated != nil {
+			iam.accessKeyIdent[accessKey] = updated
+		} else if parent := changed[identity.serviceAccountParent]; parent != nil {
+			account := *identity
+			account.Actions = parent.Actions
+			account.serviceAccountParent = parent
+			iam.accessKeyIdent[accessKey] = &account
+		}
+	}
 }
 
 func (identity *Identity) belongsTo(parent *Identity) bool {
@@ -997,6 +1048,7 @@ func (iam *IdentityAccessManagement) ReplaceS3ApiConfiguration(config *iam_pb.S3
 	iam.groups = groups
 	iam.userGroups = userGroupsMap
 	iam.rebuildIAMPolicyEngineLocked()
+	iam.recheckAdminActionsLocked()
 
 	// Re-add environment-based identities that were preserved
 	for _, envIdent := range envIdentities {
@@ -1336,6 +1388,7 @@ func (iam *IdentityAccessManagement) MergeS3ApiConfiguration(config *iam_pb.S3Ap
 		iam.userGroups = mergedUserGroups
 	}
 	iam.rebuildIAMPolicyEngineLocked()
+	iam.recheckAdminActionsLocked()
 	// Update authentication state based on whether identities exist
 	// Once enabled, keep it enabled (one-way toggle)
 	authJustEnabled := iam.updateAuthenticationState(len(identities))
@@ -1786,6 +1839,13 @@ func (iam *IdentityAccessManagement) isConfiguredAccountID(id string) bool {
 }
 
 func (iam *IdentityAccessManagement) Auth(f http.HandlerFunc, action Action) http.HandlerFunc {
+	return iam.authOrPublic(f, action, nil)
+}
+
+// authOrPublic is Auth, but asks public about a request whose caller has proved an
+// identity that is not allowed it. public returns the request to serve all the same,
+// or nil.
+func (iam *IdentityAccessManagement) authOrPublic(f http.HandlerFunc, action Action, public func(r *http.Request, identity *Identity, action Action) *http.Request) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		scrubInternalHeaders(r)
 		if !iam.isEnabled() {
@@ -1802,11 +1862,20 @@ func (iam *IdentityAccessManagement) Auth(f http.HandlerFunc, action Action) htt
 		ctx, _ := policy_engine.WithObjectTagUse(r.Context())
 		r = r.WithContext(ctx)
 
-		// authRequestWithAuthType keeps the resolved identity when authN
-		// succeeds but authZ denies, so the denied request still audits its
-		// requester; a failed authN resolves no identity at all.
+		// The resolved identity is kept when authN succeeds but authZ denies, so
+		// the denied request still audits its requester; a failed authN resolves
+		// no identity at all.
 		since := iam.inFlightGeneration()
-		identity, errCode, _ := iam.authRequestWithAuthType(r, action)
+		identity, errCode, _ := iam.authenticateRequestInternal(r)
+		if errCode == s3err.ErrNone {
+			errCode = iam.authorizeRequest(r, identity, action)
+			if errCode == s3err.ErrAccessDenied && public != nil {
+				if served := public(r.WithContext(recordIdentityInContext(r, identity)), identity, action); served != nil {
+					f(w, served)
+					return
+				}
+			}
+		}
 		errCode = iam.refineDenialForBucketName(r, identity, errCode)
 		if errCode != s3err.ErrNone {
 			glog.V(3).Infof("auth error: %v", errCode)
@@ -3088,6 +3157,10 @@ func (iam *IdentityAccessManagement) attachedPolicyNames(identity *Identity) []s
 	iam.m.RLock()
 	defer iam.m.RUnlock()
 
+	return iam.attachedPolicyNamesLocked(identity)
+}
+
+func (iam *IdentityAccessManagement) attachedPolicyNamesLocked(identity *Identity) []string {
 	names := slices.Clone(identity.PolicyNames)
 	for _, groupName := range iam.userGroups[identity.Name] {
 		if g, exists := iam.groups[groupName]; exists && !g.Disabled {
@@ -3584,6 +3657,7 @@ func (iam *IdentityAccessManagement) PutPolicy(name string, content string) erro
 	if err := iam.iamPolicyEngine.SetBucketPolicy(name, content); err != nil {
 		glog.Warningf("IAM policy %q is stored but could not be compiled for cache: %v", name, err)
 	}
+	iam.recheckAdminActionsLocked()
 	iam.m.Unlock()
 	// Also sync to the advanced IAM Manager's policy engine so that the
 	// authorizeWithIAM path (used when identity has policy_names) sees the update.
@@ -3610,6 +3684,7 @@ func (iam *IdentityAccessManagement) DeletePolicy(name string) error {
 	if iam.iamPolicyEngine != nil {
 		_ = iam.iamPolicyEngine.DeleteBucketPolicy(name)
 	}
+	iam.recheckAdminActionsLocked()
 	iam.m.Unlock()
 	// Also sync the removal to the advanced IAM Manager's policy engine.
 	iam.resyncIAMManagerPolicies()
@@ -3697,6 +3772,7 @@ func (iam *IdentityAccessManagement) PutGroup(group *iam_pb.Group) error {
 		}
 		iam.rebuildIAMPolicyEngineLocked()
 	}
+	iam.recheckAdminActionsLocked()
 	iam.m.Unlock()
 
 	if len(inlinePolicies) > 0 {
@@ -3719,6 +3795,7 @@ func (iam *IdentityAccessManagement) RemoveGroup(groupName string) {
 		}
 	}
 	delete(iam.groups, groupName)
+	iam.recheckAdminActionsLocked()
 }
 
 // removeUserGroupLocked removes a group from a user's group list.

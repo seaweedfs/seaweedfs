@@ -99,7 +99,8 @@ const (
 // from it and asks the store nothing. Neither writes to the store.
 func chunkRecoverPlan(args []string, stdout, stderr io.Writer) int {
 	if slices.ContainsFunc(args, func(a string) bool {
-		return strings.TrimLeft(a, "-") == "from" || strings.HasPrefix(strings.TrimLeft(a, "-"), "from=")
+		word, _, _ := strings.Cut(a, "=")
+		return word == "--from" || word == "-from" // "from" alone is a value, as a file's name
 	}) {
 		return recoverPlanCalls(args, stdout, stderr)
 	}

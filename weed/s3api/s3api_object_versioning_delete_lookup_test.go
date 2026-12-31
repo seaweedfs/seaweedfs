@@ -267,3 +267,40 @@ func TestDeleteSpecificObjectVersionLookupErrors(t *testing.T) {
 		})
 	}
 }
+
+// "o" and "o/" share a filer path, so the entry there can belong to the other key.
+func TestDeleteSpecificObjectVersionLeavesTheOtherKeysEntry(t *testing.T) {
+	const versionFile = "o" + s3_constants.VersionsFolder + "/v_672a75d526ef29c79fe6b5680cad4a0d"
+	file := &filer_pb.Entry{Name: "o", Attributes: &filer_pb.FuseAttributes{}}
+	marker := &filer_pb.Entry{Name: "o", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mime: s3_constants.FolderMimeType}}
+	prefixObject := &filer_pb.Entry{Name: "o", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{},
+		Extended: map[string][]byte{s3_constants.SeaweedFSPrefixObject: []byte("true")}}
+
+	for _, c := range []struct {
+		name, object string
+		entry        *filer_pb.Entry
+		wantDeletes  int
+	}{
+		{"object by its key", "o", file, 1},
+		{"object by the slash key", "o/", file, 0},
+		{"version file by its path", versionFile, file, 1},
+		{"version file by the slash key", versionFile + "/", file, 0},
+		{"marker by its key", "o/", marker, 1},
+		{"marker by the bare key", "o", marker, 0},
+		{"object with nested keys by its key", "o", prefixObject, 1},
+		{"object with nested keys by the slash key", "o/", prefixObject, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			fake := &deleteLookupFiler{lookups: map[string]int{}, lookup: func(string, int) (*filer_pb.Entry, error) {
+				return c.entry, nil
+			}}
+			s3a := newPutTestServer(t, startFakeFiler(t, fake))
+			if err := s3a.deleteSpecificObjectVersion(context.Background(), "b", c.object, "null", false); err != nil {
+				t.Fatalf("delete failed: %v", err)
+			}
+			if len(fake.deletes) != c.wantDeletes {
+				t.Fatalf("got delete calls %v, want %d", fake.deletes, c.wantDeletes)
+			}
+		})
+	}
+}

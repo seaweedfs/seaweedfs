@@ -181,7 +181,11 @@ func (s *Session) serve(ctx context.Context) error {
 		_ = s.conn.Close()
 	}
 	if s.qid == 0 && s.ctrl != nil && s.target != nil {
-		s.target.endLogin(s.ctrl) // no I/O queue outlives its admin queue
+		var answering *Session
+		if errors.Is(rxErr, errDisconnect) {
+			answering = s
+		}
+		s.target.endLogin(s.ctrl, answering) // no I/O queue outlives its admin queue
 	}
 
 	// The old transport is gone. Unacknowledged commands held by pre-copy

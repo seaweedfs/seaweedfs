@@ -469,8 +469,9 @@ func TestChunkReadSkipsAnotherServerThatHangs(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	defer time.AfterFunc(2*chunkReadAnswerDelay, func() {
-		recordUnreachable(hostOf(first.url()), errNoAnswer)
+		// second goes first: in between, the read must not take it for a way out
 		recordUnreachable(hostOf(second.url()), errNoAnswer)
+		recordUnreachable(hostOf(first.url()), errNoAnswer)
 	}).Stop()
 
 	urls := []string{first.url(), second.url(), live.url()}

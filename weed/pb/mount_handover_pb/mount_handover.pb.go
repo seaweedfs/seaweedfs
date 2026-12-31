@@ -452,7 +452,8 @@ type Inode struct {
 	Extra         []string               `protobuf:"bytes,4,rep,name=extra,proto3" json:"extra,omitempty"` // other names of a hard link
 	IsDir         bool                   `protobuf:"varint,5,opt,name=is_dir,json=isDir,proto3" json:"is_dir,omitempty"`
 	Subdirs       int32                  `protobuf:"varint,6,opt,name=subdirs,proto3" json:"subdirs,omitempty"`
-	LostName      *LostName              `protobuf:"bytes,7,opt,name=lost_name,json=lostName,proto3" json:"lost_name,omitempty"` // set if another client just took a name from it
+	LostName      *LostName              `protobuf:"bytes,7,opt,name=lost_name,json=lostName,proto3" json:"lost_name,omitempty"`     // set if another client just took a name from it
+	FileInode     uint64                 `protobuf:"varint,8,opt,name=file_inode,json=fileInode,proto3" json:"file_inode,omitempty"` // the number it is stored with, if known and not inode
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -534,6 +535,13 @@ func (x *Inode) GetLostName() *LostName {
 		return x.LostName
 	}
 	return nil
+}
+
+func (x *Inode) GetFileInode() uint64 {
+	if x != nil {
+		return x.FileInode
+	}
+	return 0
 }
 
 // The kernel may still resolve a path by the lost name, and is told once per
@@ -1879,7 +1887,7 @@ const file_mount_handover_proto_rawDesc = "" +
 	"\x11meta_resume_ts_ns\x18\x06 \x01(\x03R\x0emetaResumeTsNs\x12!\n" +
 	"\frouted_locks\x18\a \x01(\bR\vroutedLocks\x12\x1b\n" +
 	"\tnfs_owner\x18\b \x01(\rR\bnfsOwner\x12B\n" +
-	"\x1emeta_resume_is_stream_position\x18\t \x01(\bR\x1ametaResumeIsStreamPosition\"\xcc\x01\n" +
+	"\x1emeta_resume_is_stream_position\x18\t \x01(\bR\x1ametaResumeIsStreamPosition\"\xeb\x01\n" +
 	"\x05Inode\x12\x14\n" +
 	"\x05inode\x18\x01 \x01(\x04R\x05inode\x12\x18\n" +
 	"\anlookup\x18\x02 \x01(\x04R\anlookup\x12\x12\n" +
@@ -1887,7 +1895,9 @@ const file_mount_handover_proto_rawDesc = "" +
 	"\x05extra\x18\x04 \x03(\tR\x05extra\x12\x15\n" +
 	"\x06is_dir\x18\x05 \x01(\bR\x05isDir\x12\x18\n" +
 	"\asubdirs\x18\x06 \x01(\x05R\asubdirs\x128\n" +
-	"\tlost_name\x18\a \x01(\v2\x1b.mount_handover_pb.LostNameR\blostName\"?\n" +
+	"\tlost_name\x18\a \x01(\v2\x1b.mount_handover_pb.LostNameR\blostName\x12\x1d\n" +
+	"\n" +
+	"file_inode\x18\b \x01(\x04R\tfileInode\"?\n" +
 	"\bLostName\x123\n" +
 	"\x04told\x18\x01 \x03(\v2\x1f.mount_handover_pb.LostNameUserR\x04told\"4\n" +
 	"\fLostNameUser\x12\x10\n" +

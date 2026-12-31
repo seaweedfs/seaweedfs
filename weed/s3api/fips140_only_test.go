@@ -7,11 +7,13 @@ import (
 	"encoding/base64"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strconv"
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -139,6 +141,27 @@ func TestFIPS140OnlySSEC(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestFIPS140OnlyMD5Checksum(t *testing.T) {
+	for _, enforced := range []bool{true, false} {
+		setFIPS140Enforced(t, enforced)
+		wantAlg, wantCode := ChecksumAlgorithmMD5, s3err.ErrNone
+		if enforced {
+			wantAlg, wantCode = ChecksumAlgorithmNone, s3err.ErrNotImplemented
+		}
+		for header, value := range map[string]string{
+			s3_constants.AmzChecksumMD5:          "1B2M2Y8AsgTpgAmY7PhCfg==",
+			s3_constants.AmzSdkChecksumAlgorithm: "MD5",
+			s3_constants.AmzTrailer:              "x-amz-checksum-md5",
+		} {
+			r, _ := http.NewRequest(http.MethodPut, "http://example.com/bucket/object", nil)
+			r.Header.Set(header, value)
+			if alg, _, code := detectRequestedChecksumAlgorithm(r); alg != wantAlg || code != wantCode {
+				t.Errorf("enforced %v, %s: got %v, %v, want %v, %v", enforced, header, alg, code, wantAlg, wantCode)
+			}
+		}
+	}
 }
 
 func TestFIPS140OnlySHA1Checksum(t *testing.T) {
@@ -293,5 +316,34 @@ func TestContentMd5CheckedInBothDigests(t *testing.T) {
 	}
 	if !contentMd5Matches(nil, wrong[:]) {
 		t.Error("without a body MD5 Content-MD5 should go unchecked")
+	}
+}
+
+// An upload that another gateway created can complete on one with fips140=only.
+func TestFIPS140OnlyCompleteMultipartChecksum(t *testing.T) {
+	for header, value := range map[string]string{
+		s3_constants.AmzChecksumMD5:  "1B2M2Y8AsgTpgAmY7PhCfg==",
+		s3_constants.AmzChecksumSHA1: "2jmj7l5rSw0yVb/vlWAYkK/YBwk=",
+	} {
+		for _, enforced := range []bool{true, false} {
+			f := &memCompleteFiler{entries: map[string]map[string]*filer_pb.Entry{}}
+			s3a := newCompleteTestServer(t, f)
+			uploads := s3a.genUploadsFolder("b")
+			f.entries[uploads]["u1"].Extended[s3_constants.ExtChecksumAlgorithm] = []byte(header)
+			part := f.entries[uploads+"/u1"]["0001.part"]
+			part.Extended[s3_constants.ExtChecksumAlgorithm] = []byte(header)
+			part.Extended[s3_constants.ExtChecksumValue] = []byte(value)
+			input, parts := completionOfU1()
+			parts.Parts[0].SetChecksum(header, value)
+
+			setFIPS140Enforced(t, enforced)
+			want := s3err.ErrNone
+			if enforced {
+				want = s3err.ErrNotImplemented
+			}
+			if _, code := s3a.completeMultipartUpload(httptest.NewRequest(http.MethodPost, "/b/a.bin?uploadId=u1", nil), input, parts); code != want {
+				t.Errorf("%s, enforced %v: code = %v, want %v", header, enforced, code, want)
+			}
+		}
 	}
 }

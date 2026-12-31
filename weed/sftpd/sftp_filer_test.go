@@ -248,6 +248,43 @@ func TestWithFilerClientSendsAdminToken(t *testing.T) {
 	}
 }
 
+// An upload is signed with the filer key the configuration holds now, so a key
+// rotation needs no restart, and is unsigned when there is no key.
+func TestPutFileSignsWithTheCurrentFilerKey(t *testing.T) {
+	var authorization string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authorization = r.Header.Get("Authorization")
+		if _, err := w.Write([]byte(`{}`)); err != nil {
+			t.Errorf("write response: %v", err)
+		}
+	}))
+	defer ts.Close()
+	fs := &SftpServer{filerAddr: pb.ServerAddress(strings.TrimPrefix(ts.URL, "http://"))}
+	upload := func(key security.SigningKey) string {
+		t.Helper()
+		t.Setenv("WEED_JWT_FILER_SIGNING_KEY", string(key))
+		if err := fs.putFile("/home/alice/f", strings.NewReader("data"), nil, 0644, nil); err != nil {
+			t.Fatalf("putFile: %v", err)
+		}
+		return authorization
+	}
+
+	first, second := sftpTestSigningKey(t), sftpTestSigningKey(t)
+	for _, tc := range []struct{ key, other security.SigningKey }{{first, second}, {second, first}} {
+		token := security.EncodedJwt(strings.TrimPrefix(upload(tc.key), security.BearerPrefix))
+		claims := &security.SeaweedFilerClaims{}
+		if _, err := security.DecodeJwt(tc.key, token, claims); err != nil || claims.ExpiresAt == nil {
+			t.Fatalf("upload token does not validate against the current key with an expiry: %v", err)
+		}
+		if _, err := security.DecodeJwt(tc.other, token, &security.SeaweedFilerClaims{}); err == nil {
+			t.Fatal("upload token validates against the other key")
+		}
+	}
+	if got := upload(nil); got != "" {
+		t.Fatal("an upload without a filer key still carries a token")
+	}
+}
+
 // The filer lists a missing directory, or a file, as empty; sftp must report it as missing.
 func TestListAllPagesMissingDirectory(t *testing.T) {
 	fs := newCopyTestServer(t, "", map[string]*filer_pb.Entry{

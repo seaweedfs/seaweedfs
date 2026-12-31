@@ -11,9 +11,9 @@ package weed_server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -105,6 +105,12 @@ func (v *fakeLogVolumes) kill(fileId string) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.dead[fileId] = true
+}
+
+func (v *fakeLogVolumes) revive(fileId string) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	delete(v.dead, fileId)
 }
 
 // notFoundErr matches both the server's and the client's missing-chunk
@@ -745,10 +751,11 @@ func TestSubscribeLoop_ChunkModeMarkerMatchesClientReplay(t *testing.T) {
 	waitForEvents(t, r, []int64{live}, 5*time.Second)
 }
 
-// Chunk mode with a dead volume mid-file: the marker must stop where the
-// client's read stops, the stream must keep working, and the events after the
-// dead chunk's file must still arrive.
-func TestSubscribeLoop_ChunkModeDeadVolumeAgreesWithClient(t *testing.T) {
+// Chunk mode with a dead volume in between: the refs and the marker still come,
+// and the client stops in front of the file it cannot read. The filer decodes
+// the log for it from there: nothing past that file while the volume is dead,
+// all the rest once the volume is back.
+func TestSubscribeLoop_ChunkModeDeadVolumeStopsTheClient(t *testing.T) {
 	h := newSubscribeHarness(t)
 
 	// Three flushed windows -> three files; kill the middle file's chunk.
@@ -785,26 +792,47 @@ func TestSubscribeLoop_ChunkModeDeadVolumeAgreesWithClient(t *testing.T) {
 		t.Fatal("no transition marker; a dead volume must not block it")
 	}
 
-	var applied []int64
-	clientLastTs, err := pb.ReadLogFileRefs(context.Background(), refs,
+	var appliedTsNs int64
+	_, err := pb.ReadLogFileRefs(context.Background(), refs,
 		func(chunks []*filer_pb.FileChunk) (io.ReadCloser, error) {
 			return &chunkStreamReader{vol: h.vol, chunks: chunks}, nil
 		},
 		0, 0, pb.PathFilter{},
 		func(resp *filer_pb.SubscribeMetadataResponse) error {
-			applied = append(applied, resp.TsNs)
+			appliedTsNs = resp.TsNs
 			return nil
 		}, nil)
-	if err != nil {
-		t.Fatalf("client replay: %v", err)
+	if !errors.Is(err, pb.ErrLogFileMissing) {
+		t.Fatalf("client replay ended with %v, want it to report the missing chunk", err)
 	}
-	if markerTsNs > clientLastTs {
-		t.Fatalf("marker %d ahead of the client's %d with a dead chunk in between; the suffix is silently lost", markerTsNs, clientLastTs)
+	if appliedTsNs >= written[1] {
+		t.Fatalf("client applied %d; the event %d of the file it could not read is silently lost", appliedTsNs, written[1])
 	}
-	// The client skips the dead file but applies the later one.
-	sort.Slice(applied, func(i, j int) bool { return applied[i] < applied[j] })
-	appliedStr := fmt.Sprint(applied)
-	if !strings.Contains(appliedStr, fmt.Sprint(written[2])) || strings.Contains(appliedStr, fmt.Sprint(written[1])) {
-		t.Fatalf("client applied %v; want the dead file %d skipped and the later file %d applied", applied, written[1], written[2])
+
+	decoded := func(epoch int64) *runningSubscribe {
+		return h.subscribe(appliedTsNs, func(req *filer_pb.SubscribeMetadataRequest) { req.ClientEpoch = epoch })
 	}
+	r = decoded(2)
+	select {
+	case err := <-r.done:
+		if err == nil || !strings.Contains(err.Error(), notFoundErr("t,2").Error()) {
+			t.Fatalf("the filer ended the stream with %v, want the chunk it cannot read", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the filer keeps the stream open without sending the file it cannot read")
+	}
+	for _, ts := range eventTimestamps(r.stream.snapshot()) {
+		if ts >= written[1] {
+			t.Fatalf("the filer sent %d although it could not read %d", ts, written[1])
+		}
+	}
+
+	h.vol.revive("t,2")
+	var rest []int64
+	for _, ts := range written {
+		if ts > appliedTsNs {
+			rest = append(rest, ts)
+		}
+	}
+	waitForEvents(t, decoded(3), rest, 5*time.Second)
 }

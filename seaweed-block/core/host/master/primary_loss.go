@@ -7,23 +7,22 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/authority"
 )
 
-// primaryLoss tracks a volume's current line (primary and epoch) and, once
-// recorded, the loss of its primary: no report of the primary's own slot
-// reached the master for a freshness window, measured on the master's
-// receipt clock from max(last receipt, store start, when the master first
-// saw this line, the master's last resume) - a line the master has just
-// seen, or a master that just started or resumed, has heard nothing yet,
-// which is not silence. Like a lease end the
-// loss is not revoked within its epoch (a report that returns after it is
-// recorded does not clear it: the fencing round it enables fences a live old
-// primary too); a line with another primary or epoch starts afresh.
+// primaryLoss tracks a volume's current line (primary and epoch) and whether
+// its primary is lost: no report of the primary's own slot reached the
+// master for a freshness window, measured on the master's receipt clock from
+// max(last receipt, store start, when the master first saw this line, the
+// master's last resume) - a line the master has just seen, or a master that
+// just started or resumed, has heard nothing yet, which is not silence. A
+// primary that reports again is not lost any more: a loss that nothing could
+// be done about, for want of a ready replica, must not replace it once there
+// is one. A line with another primary or epoch starts afresh.
 type primaryLoss struct {
 	replica string
 	epoch   uint64
 	seen    time.Time // when the master first saw this line
 	lost    bool
-	silent  time.Time // the instant the window was measured from (lost only)
-	at      time.Time // when the loss was recorded (lost only)
+	silent  time.Time // the instant the window is measured from, when lost last changed
+	at      time.Time // when lost last changed
 }
 
 // primaryLosses holds each volume's primaryLoss and the master's own clock
@@ -50,7 +49,7 @@ type primaryReceipts interface {
 }
 
 // notePrimaryLosses tracks each replicated volume's current line in snap and
-// records the loss of its primary once the primary's own slot has been
+// records whether its primary is lost: the primary's own slot has been
 // silent for the freshness window; a line with another primary or epoch
 // starts afresh. It runs once per product-loop tick, before the promotion
 // gate.
@@ -98,9 +97,6 @@ func (h *Host) notePrimaryLosses(receipts primaryReceipts, snap *authority.Clust
 			l = primaryLoss{replica: cur.ReplicaID, epoch: cur.Epoch, seen: now} // an older line's loss never acts on this one
 			L.lines[vol.VolumeID] = l
 		}
-		if l.lost {
-			continue
-		}
 		silent := receipts.SlotSilentSince(vol.Slots[idx].ServerID, vol.VolumeID, cur.ReplicaID)
 		if silent.Before(l.seen) {
 			silent = l.seen
@@ -108,10 +104,11 @@ func (h *Host) notePrimaryLosses(receipts primaryReceipts, snap *authority.Clust
 		if silent.Before(resume) {
 			silent = resume
 		}
-		if now.Sub(silent) < window {
+		lost := now.Sub(silent) >= window
+		if lost == l.lost {
 			continue
 		}
-		l.lost, l.silent, l.at = true, silent, now
+		l.lost, l.silent, l.at = lost, silent, now
 		L.lines[vol.VolumeID] = l
 		logs = append(logs, recorded{vol.VolumeID, l})
 	}
@@ -126,13 +123,18 @@ func (h *Host) notePrimaryLosses(receipts primaryReceipts, snap *authority.Clust
 		h.noteGate(gateNoteIngest, "")
 	}
 	for _, r := range logs {
+		if !r.loss.lost {
+			h.log.Printf("blockmaster: promotion gate volume=%s current=%s epoch=%d: primary not lost any more: its silence counts from %s",
+				r.volume, r.loss.replica, r.loss.epoch, r.loss.silent.UTC().Format(time.RFC3339Nano))
+			continue
+		}
 		h.log.Printf("blockmaster: promotion gate volume=%s current=%s epoch=%d: primary lost: no report of its slot received for %v (since %s); the gate replaces it (a fencing round, or too-few)",
 			r.volume, r.loss.replica, r.loss.epoch, r.loss.at.Sub(r.loss.silent).Round(time.Millisecond), r.loss.silent.UTC().Format(time.RFC3339Nano))
 	}
 }
 
-// primaryLostAt reports whether a loss of replica as volume's primary at
-// epoch is recorded.
+// primaryLostAt reports whether replica is lost as volume's primary at
+// epoch.
 func (h *Host) primaryLostAt(volume, replica string, epoch uint64) bool {
 	h.primaryLossMu.Lock()
 	defer h.primaryLossMu.Unlock()

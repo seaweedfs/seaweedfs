@@ -435,6 +435,10 @@ func (n *Node) takenBefore(c takeCall, root *os.Root, mark []byte) Answer {
 	case p.Path != c.Path:
 		a.Reason, a.Detail = "path_differs", fmt.Sprintf("disk %s was taken at %s and is named at %s; its path does not change in this version", c.ID, p.Path, c.Path)
 	default:
+		if bad := checkMark(root, p); bad != nil { // a copy of the disk has the same mark
+			a.Reason, a.Detail = bad.reason, bad.detail
+			return a
+		}
 		return Answer{Outcome: outTaken, Server: m.Server, Holder: m.holder()}
 	}
 	return a

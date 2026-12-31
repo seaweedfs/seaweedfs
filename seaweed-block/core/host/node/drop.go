@@ -227,6 +227,9 @@ func (n *Node) removeCopy(v *volume, d *openDisk, w wish, copy string, giveUp bo
 	if err != nil {
 		return stays(nof("copy_not_known", "the copy cannot be read, so nobody can say which one it is and if it was used: %v", err)), false
 	}
+	if strings.Contains(head.ID, "/") { // it comes from a file of the volumes' user and becomes a part of a name
+		return stays(nof("copy_not_known", "the copy says that it is %q, and that is no copy's name", head.ID)), false
+	}
 	if copy != "" && copy != head.ID {
 		return nof("another_copy", "the copy that is there is %s; you have named %s", head.ID, copy), false
 	}
@@ -543,13 +546,22 @@ func (n *Node) endRemoval(d *openDisk, name string) error {
 	return d.root.Remove(volumeDir + "/" + name)
 }
 
-// empty deletes what is in a directory, and is sure of it.
+// empty deletes what is in a directory, and is sure of it. The volumes' user may
+// write there: what is behind a link is not looked at, also when the link comes
+// after the first look.
 func (d *openDisk) empty(name string) error {
+	st, err := d.root.Lstat(name)
+	if err != nil || !st.IsDir() {
+		return err
+	}
 	dir, err := d.root.OpenRoot(name)
 	if err != nil {
 		return err
 	}
 	defer dir.Close()
+	if now, err := dir.Stat("."); err != nil || !os.SameFile(st, now) {
+		return errors.Join(err, fmt.Errorf("%s was changed while it was opened", name))
+	}
 	entries, err := fs.ReadDir(dir.FS(), ".")
 	for _, e := range entries {
 		err = errors.Join(err, dir.RemoveAll(e.Name()))

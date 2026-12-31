@@ -1,7 +1,9 @@
 package policy_engine
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"regexp"
@@ -352,6 +354,61 @@ func (p *PolicyDocument) UnmarshalJSON(data []byte) error {
 	return fmt.Errorf("Statement must be an array or a single object")
 }
 
+// SubmittedPolicy is a policy that a caller sends to be stored. An element that
+// no policy has is an error in it, as in AWS: dropped like in a stored policy, a
+// misspelt Condition would leave a statement that allows more than its author
+// wrote.
+type SubmittedPolicy struct{ PolicyDocument }
+
+// UnmarshalJSON implements json.Unmarshaler for SubmittedPolicy
+func (p *SubmittedPolicy) UnmarshalJSON(data []byte) error {
+	var doc PolicyDocument
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return err
+	}
+
+	var elements struct {
+		Version, Id json.RawMessage
+		Statement   Occurrences
+	}
+	if err := UnmarshalKnownFields(data, &elements); err != nil {
+		return err
+	}
+	if len(elements.Statement) != 1 {
+		return errors.New("a policy must have one Statement element")
+	}
+	var statements []json.RawMessage
+	if err := json.Unmarshal(elements.Statement[0], &statements); err != nil {
+		statements = elements.Statement // a single one without a list
+	}
+	for i, statement := range statements {
+		if err := UnmarshalKnownFields(statement, &PolicyStatement{}); err != nil {
+			return fmt.Errorf("statement %d: %w", i, err)
+		}
+	}
+	p.PolicyDocument = doc
+	return nil
+}
+
+// Occurrences has every value of an element, of which encoding/json keeps the last.
+type Occurrences []json.RawMessage
+
+func (o *Occurrences) UnmarshalJSON(value []byte) error {
+	*o = append(*o, bytes.Clone(value))
+	return nil
+}
+
+// UnmarshalKnownFields is json.Unmarshal for data that is known to be valid, but
+// fails at a field that v does not have.
+func UnmarshalKnownFields(data []byte, v any) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(v); err != nil {
+		return errors.New(strings.TrimPrefix(err.Error(), "json: "))
+	}
+	return nil
+}
+
 // PolicyStatement represents a single policy statement
 type PolicyStatement struct {
 	Sid          string               `json:"Sid,omitempty"`
@@ -542,12 +599,12 @@ func CompilePolicy(policy *PolicyDocument) (*CompiledPolicy, error) {
 	return compiled, nil
 }
 
-// CanonicalIAMResource drops the account from the ARN of a user, group or policy as
-// the IAM API returns it, with the placeholder account: IAM actions are authorized
-// against the ARN without one.
+// CanonicalIAMResource drops the placeholder account from the ARN of a user, group,
+// role or policy, which the IAM API returns some of them with: IAM actions are
+// authorized against the ARN without one.
 func CanonicalIAMResource(resource string) string {
 	name, found := strings.CutPrefix(resource, "arn:aws:iam::000000000000:")
-	if found && (strings.HasPrefix(name, "user/") || strings.HasPrefix(name, "group/") || strings.HasPrefix(name, "policy/")) {
+	if found && (strings.HasPrefix(name, "user/") || strings.HasPrefix(name, "group/") || strings.HasPrefix(name, "role/") || strings.HasPrefix(name, "policy/")) {
 		return "arn:aws:iam:::" + name
 	}
 	return resource

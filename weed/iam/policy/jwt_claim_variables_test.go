@@ -207,7 +207,7 @@ func TestGitLabProjectUploadPolicy(t *testing.T) {
 				RequestContext: tc.reqCtx,
 			}
 
-			result, err := engine.Evaluate(ctx, "", evalCtx, []string{"GitlabProjectUploadPolicy"})
+			result, err := engine.Evaluate(ctx, "", evalCtx, []string{"GitlabProjectUploadPolicy"}, nil)
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, result.Effect,
 				"matching statements: %+v", result.MatchingStatements)

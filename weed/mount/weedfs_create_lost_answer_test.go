@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"slices"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -650,6 +651,7 @@ func TestCreateWhoseAnswerWasLostOutlastsAShortOutage(t *testing.T) {
 func TestCreateRefusedWithoutALostAnswerLooksNothingUp(t *testing.T) {
 	fake := newLostCreateFiler(nil)
 	wfs, fh := newLostCreate(t, fake, nil, nil)
+	fh.createFlags = syscall.O_CREAT | syscall.O_EXCL // no other would do
 	// An empty file at the same path from the same second: it would pass for
 	// the handle's by its identity.
 	lookalike := proto.Clone(fh.GetEntry().GetEntry()).(*filer_pb.Entry)

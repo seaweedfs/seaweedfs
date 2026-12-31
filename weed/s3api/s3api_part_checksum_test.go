@@ -41,12 +41,21 @@ func TestCompletedObjectReportsPartChecksums(t *testing.T) {
 			require.Equal(t, s3err.ErrNone, code)
 			entry := f.entries[s3a.bucketDir("b")]["a.bin"]
 
+			// the type goes with the checksum
+			checksumOf := func(w *httptest.ResponseRecorder) string {
+				checksum, wantType := w.Header().Get(s3_constants.AmzChecksumCRC32C), ""
+				if checksum != "" {
+					wantType = tt.checksumType
+				}
+				require.Equal(t, wantType, w.Header().Get(s3_constants.AmzChecksumType))
+				return checksum
+			}
 			read := func(target string) string {
 				r := httptest.NewRequest(http.MethodHead, target, nil)
 				r.Header.Set(s3_constants.AmzChecksumMode, "ENABLED")
 				w := httptest.NewRecorder()
 				s3a.setResponseHeaders(w, r, entry, 11)
-				return w.Header().Get(s3_constants.AmzChecksumCRC32C)
+				return checksumOf(w)
 			}
 			require.Equal(t, partCRC, read("/b/a.bin?partNumber=1"))
 			// GetPart of a completed upload answers a range of the part without it
@@ -57,7 +66,7 @@ func TestCompletedObjectReportsPartChecksums(t *testing.T) {
 				pw := &partRangeWriter{ResponseWriter: w, ranged: ranged, checksum: s3_constants.AmzChecksumCRC32C}
 				s3a.setResponseHeaders(pw, r, entry, 11)
 				pw.WriteHeader(http.StatusPartialContent)
-				require.Equal(t, want, w.Header().Get(s3_constants.AmzChecksumCRC32C), "ranged %v", ranged)
+				require.Equal(t, want, checksumOf(w), "ranged %v", ranged)
 			}
 			require.Empty(t, read("/b/a.bin?partNumber=2"))
 			attributes := s3a.buildObjectAttributesParts(entry, 1000, 0)
@@ -78,15 +87,16 @@ func TestGetPartOfAnEmptyCompletedPart(t *testing.T) {
 	filer.entries["/buckets/b/o"] = &filer_pb.Entry{Name: "o", Attributes: &filer_pb.FuseAttributes{FileSize: 11}, Extended: map[string][]byte{
 		s3_constants.SeaweedFSUploadId:                []byte("u1"),
 		s3_constants.ExtChecksumAlgorithm:             []byte(s3_constants.AmzChecksumCRC32C),
+		s3_constants.ExtChecksumType:                  []byte(s3_constants.ChecksumTypeComposite),
 		s3_constants.SeaweedFSMultipartPartBoundaries: []byte(`[{"part":1,"start":0,"end":1,"etag":"x","endOffset":11},{"part":2,"start":1,"end":1,"etag":"y","startOffset":11,"endOffset":11,"checksum":"` + emptyCRC + `"}]`),
 	}}
-	for mode, want := range map[string]string{"ENABLED": emptyCRC, "": ""} {
+	for mode, want := range map[string][2]string{"ENABLED": {emptyCRC, s3_constants.ChecksumTypeComposite}, "": {}} {
 		r := objectRequest(http.MethodGet, "o", "part&uploadId=u1&partNumber=2", "")
 		r.Header.Set(s3_constants.AmzChecksumMode, mode)
 		w := httptest.NewRecorder()
 		s3a.getCompletedUploadPart(w, r, "b", "o", "u1", 2)
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-		require.Equal(t, want, w.Header().Get(s3_constants.AmzChecksumCRC32C), "checksum mode %q", mode)
+		require.Equal(t, want, [2]string{w.Header().Get(s3_constants.AmzChecksumCRC32C), w.Header().Get(s3_constants.AmzChecksumType)}, "checksum mode %q", mode)
 	}
 }
 

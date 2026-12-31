@@ -3,11 +3,13 @@ package weed_server
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
+	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/security"
@@ -104,13 +106,21 @@ func TestIamGrpc_RolePutGetListDelete(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, got.Role.TrustPolicy, "spiffe://example.org/ns/app/sa/app")
 
-	// Replacing keeps CreatedAt.
+	// Replacing keeps CreatedAt, and the inline policies, which it has no field for.
+	inline := map[string]*policy.PolicyDocument{"p": {Version: "2012-10-17", Statement: []policy.Statement{{
+		Effect: "Deny", Action: []string{"s3:*"}, Resource: []string{"arn:aws:s3:::secret/*"},
+	}}}}
+	require.NoError(t, roles.UpdateRole(context.Background(), "", "app", func(role *integration.RoleDefinition) (*integration.RoleDefinition, error) {
+		role.InlinePolicies = inline
+		return role, nil
+	}))
 	_, err = s.PutRole(ctx, &iam_pb.PutRoleRequest{Role: &iam_pb.Role{RoleName: "app", TrustPolicy: stsTestTrust}})
 	require.NoError(t, err)
 	replaced, err := roles.GetRole(context.Background(), "", "app")
 	require.NoError(t, err)
 	assert.True(t, replaced.CreatedAt.Equal(stored.CreatedAt))
 	assert.Empty(t, replaced.AttachedPolicies)
+	assert.Equal(t, inline, replaced.InlinePolicies)
 	assert.NotEmpty(t, stored.RoleId, "a created role has an ID")
 	assert.Equal(t, stored.RoleId, replaced.RoleId, "replacing a role changed its ID")
 
@@ -130,6 +140,7 @@ func TestIamGrpc_RolePutGetListDelete(t *testing.T) {
 	recreated, err := roles.GetRole(context.Background(), "", "app")
 	require.NoError(t, err)
 	assert.NotEqual(t, stored.RoleId, recreated.RoleId, "a role created again under a deleted role's name reuses its ID")
+	assert.Empty(t, recreated.InlinePolicies)
 }
 
 // Replacing a role that was stored with another form of ARN does not rename it.
@@ -167,6 +178,14 @@ func TestIamGrpc_STSRefusals(t *testing.T) {
 		}, codes.InvalidArgument},
 		{"role with malformed trust policy", func() error {
 			_, err := s.PutRole(ctx, &iam_pb.PutRoleRequest{Role: &iam_pb.Role{RoleName: "app", TrustPolicy: "{"}})
+			return err
+		}, codes.InvalidArgument},
+		{"role with a misspelt condition", func() error {
+			_, err := s.PutRole(ctx, &iam_pb.PutRoleRequest{Role: &iam_pb.Role{RoleName: "app", TrustPolicy: strings.Replace(stsTestTrust, `"Condition"`, `"Conditions"`, 1)}})
+			return err
+		}, codes.InvalidArgument},
+		{"policy with a misspelt condition", func() error {
+			_, err := s.PutPolicy(ctx, &iam_pb.PutPolicyRequest{Name: "p", Content: `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*","Conditions":{"IpAddress":{"aws:SourceIp":"10.0.0.0/8"}}}]}`})
 			return err
 		}, codes.InvalidArgument},
 		{"role with session out of bounds", func() error {

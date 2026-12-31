@@ -388,7 +388,7 @@ func New(cfg Config) (*Host, error) {
 	var conn *grpc.ClientConn
 	if !cfg.Named {
 		var err error
-		if conn, err = link.DialMaster(cfg.MasterAddr, cfg.MasterTLS, link.MasterReconnect()); err != nil {
+		if conn, err = link.DialMaster(cfg.MasterAddr, cfg.MasterTLS, link.MasterReconnect()...); err != nil {
 			return nil, fmt.Errorf("volume.New: dial master %q: %w", cfg.MasterAddr, err)
 		}
 	}

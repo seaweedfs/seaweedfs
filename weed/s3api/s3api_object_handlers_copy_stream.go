@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"mime"
 	"mime/multipart"
@@ -112,7 +113,16 @@ func (s3a *S3ApiServer) streamCopyChunkRange(
 	dstJwt := security.EncodedJwt(assignResult.Auth)
 	srcJwt := filer.JwtForVolumeServer(srcFileId)
 
-	srcResp, srcUrl, err := openCopySource(streamCtx, srcUrls, srcJwt, offset, size, isFullChunk)
+	srcHeader := copySourceRange(offset, size)
+	if isFullChunk {
+		// Manually setting Accept-Encoding tells Go's http.Transport that
+		// the user wants raw bytes back — Go's automatic decompression is
+		// only applied when it adds the header itself. The server may or
+		// may not actually gzip; the response Content-Encoding header is
+		// authoritative.
+		srcHeader = http.Header{"Accept-Encoding": {"gzip"}}
+	}
+	srcResp, srcUrl, err := openCopySource(streamCtx, srcUrls, srcJwt, srcHeader, size)
 	if err != nil {
 		return err
 	}
@@ -224,68 +234,52 @@ func (s3a *S3ApiServer) streamCopyChunkRange(
 	return nil
 }
 
-// openCopySource opens the source chunk on the first replica that serves it and
-// returns the response with the URL it came from. Replicas can differ: one may
-// be down, or may be missing a needle the others hold, and the copy must not
-// fail while a readable copy exists. Trying the next replica is only safe here,
-// before any byte has been forwarded to the destination.
+// openCopySource opens a source chunk of at least size bytes, or the part of it that
+// header asks for, on the first replica that serves it and returns the response with
+// the URL it came from. Replicas can differ: one may be down or hang, or may be
+// missing a needle the others hold, and the copy must not fail or wait while a
+// readable copy exists. Trying the next replica is only safe here, before any byte
+// has been forwarded to the destination.
 //
 // The GET is built directly (not through ReadUrlAsStream) because that helper
 // auto-decompresses gzipped responses, which would defeat the whole-chunk
 // pass-through optimization. We want the wire bytes.
-func openCopySource(ctx context.Context, srcUrls []string, srcJwt string, offset, size int64, isFullChunk bool) (*http.Response, string, error) {
+func openCopySource(ctx context.Context, srcUrls []string, srcJwt string, header http.Header, size int64) (*http.Response, string, error) {
 	if len(srcUrls) == 0 {
 		return nil, "", fmt.Errorf("source GET: no source location")
 	}
-	var errs []error
-	for _, srcUrl := range srcUrls {
+	return util_http.OpenChunk(ctx, srcUrls, func(ctx context.Context, srcUrl string) (*http.Response, error) {
 		srcReq, err := http.NewRequestWithContext(ctx, http.MethodGet, srcUrl, nil)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("create source GET: %w", err))
-			continue
+			return nil, fmt.Errorf("create source GET: %w", err)
 		}
+		maps.Copy(srcReq.Header, header)
 		if srcJwt != "" {
 			srcReq.Header.Set("Authorization", security.BearerPrefix+srcJwt)
 		}
-		if isFullChunk {
-			// Manually setting Accept-Encoding tells Go's http.Transport that
-			// the user wants raw bytes back — Go's automatic decompression is
-			// only applied when it adds the header itself. The server may or
-			// may not actually gzip; the response Content-Encoding header is
-			// authoritative.
-			srcReq.Header.Set("Accept-Encoding", "gzip")
-		} else {
-			srcReq.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, offset+size-1))
-		}
-
-		srcResp, err := util_http.GetGlobalHttpClient().Do(srcReq)
+		srcResp, err := util_http.DoRecordingReachability(srcReq)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("source GET: %w", err))
-			if ctx.Err() != nil {
-				// the copy itself was cancelled; another replica cannot help
-				break
-			}
-			continue
+			return nil, fmt.Errorf("source GET: %w", err)
 		}
-		if srcResp.StatusCode == http.StatusTooManyRequests || srcResp.StatusCode == http.StatusServiceUnavailable {
+		switch {
+		case srcResp.StatusCode == http.StatusTooManyRequests || srcResp.StatusCode == http.StatusServiceUnavailable:
 			// the holder is short of download budget or memory, not faulty
-			util_http.CloseResponse(srcResp)
-			errs = append(errs, fmt.Errorf("source GET %s: %s: %w", srcUrl, srcResp.Status, errCopySourceOverloaded))
-			continue
+			err = fmt.Errorf("source GET %s: %s: %w", srcUrl, srcResp.Status, errCopySourceOverloaded)
+		case srcResp.StatusCode >= 400:
+			err = fmt.Errorf("source GET %s: %s", srcUrl, srcResp.Status)
+		case srcResp.Header.Get("Content-Encoding") == "" && srcResp.ContentLength >= 0 && srcResp.ContentLength < size:
+			err = fmt.Errorf("source GET %s: %d of %d bytes", srcUrl, srcResp.ContentLength, size)
+		default:
+			return srcResp, nil
 		}
-		if srcResp.StatusCode >= 400 {
-			util_http.CloseResponse(srcResp)
-			errs = append(errs, fmt.Errorf("source GET %s: %s", srcUrl, srcResp.Status))
-			continue
-		}
-		if srcResp.Header.Get("Content-Encoding") == "" && srcResp.ContentLength >= 0 && srcResp.ContentLength < size {
-			util_http.CloseResponse(srcResp)
-			errs = append(errs, fmt.Errorf("source GET %s: %d of %d bytes", srcUrl, srcResp.ContentLength, size))
-			continue
-		}
-		return srcResp, srcUrl, nil
-	}
-	return nil, "", errors.Join(errs...)
+		util_http.CloseResponse(srcResp)
+		return nil, err
+	})
+}
+
+// copySourceRange asks for size bytes of a chunk from offset on, uncompressed.
+func copySourceRange(offset, size int64) http.Header {
+	return http.Header{"Range": {fmt.Sprintf("bytes=%d-%d", offset, offset+size-1)}}
 }
 
 // errCopySourceOverloaded marks a source chunk no holder served when at least

@@ -207,13 +207,13 @@ func TestWithFilerClientAuthSourceErrorDoesNotReachConnection(t *testing.T) {
 	}
 }
 
-func filerAdminToken(t *testing.T, v interface{ GetString(string) string }) EncodedJwt {
+func filerAdminToken(t *testing.T, v filerKeySettings) EncodedJwt {
 	t.Helper()
-	grpcKey, sharedKey, err := filerClientKeysFrom(v)
+	keys, err := filerClientKeysFrom(v)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return filerAdminTokenForKeys(context.Background(), grpcKey, sharedKey)
+	return filerAdminTokenForKeys(context.Background(), keys.grpc, keys.shared)
 }
 
 func TestFilerAdminTokenKeyPrecedenceAndNoKey(t *testing.T) {
@@ -336,6 +336,43 @@ func TestFilerAdminTokenReloadsConfigurationAndKeepsLastKeysOnReadError(t *testi
 	token, err = FilerAdminToken(context.Background())
 	if err != nil || token != "" {
 		t.Fatalf("deleted configuration returned token=%t err=%v", token != "", err)
+	}
+}
+
+// TestFilerHTTPTokenFollowsRotatedConfiguration covers the filer HTTP API
+// tokens of the chunk proxy and mount: they follow a key rotation in
+// security.toml without a restart, as filer gRPC tokens do, and keep the last
+// keys while the file cannot be read.
+func TestFilerHTTPTokenFollowsRotatedConfiguration(t *testing.T) {
+	readFilerClientKeysEveryCall(t)
+	dir := t.TempDir()
+	savedDirectory := util.ConfigurationFileDirectory
+	util.ConfigurationFileDirectory = util.DirectoryValueType(dir)
+	t.Cleanup(func() { util.ConfigurationFileDirectory = savedDirectory })
+	path := filepath.Join(dir, "security.toml")
+	oldWrite, oldRead := testSigningKey(t), testSigningKey(t)
+	newWrite, newRead := testSigningKey(t), testSigningKey(t)
+
+	writeFilerHTTPKeys(t, path, oldWrite, oldRead)
+	checkFilerHTTPToken(t, FilerHTTPToken(true), oldWrite, newWrite, 10)
+	checkFilerHTTPToken(t, FilerHTTPToken(false), oldRead, newRead, 60)
+
+	writeFilerHTTPKeys(t, path, newWrite, newRead)
+	checkFilerHTTPToken(t, FilerHTTPToken(true), newWrite, oldWrite, 10)
+	checkFilerHTTPToken(t, FilerHTTPToken(false), newRead, oldRead, 60)
+
+	if err := os.WriteFile(path, []byte("[jwt.filer_signing\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	checkFilerHTTPToken(t, FilerHTTPToken(true), newWrite, oldWrite, 10)
+
+	contents := "[jwt.filer_signing]\nkey = \"" + string(oldWrite) + "\"\nexpires_after_seconds = 30\n"
+	if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
+		t.Fatal(err)
+	}
+	checkFilerHTTPToken(t, FilerHTTPToken(true), oldWrite, newWrite, 30)
+	if token := FilerHTTPToken(false); token != "" {
+		t.Fatal("a configuration without a read key still gave a read token")
 	}
 }
 

@@ -98,9 +98,8 @@ type MetaCache struct {
 	heldEvents    []metadataApplyRequest
 	heldNames     map[util.FullPath]bool
 
-	// newDirs are the directories this mount is making, each with whether the
-	// event of an entry in it came meanwhile.
-	newDirs map[util.FullPath]bool
+	// newDirs are the directories this mount is making.
+	newDirs map[util.FullPath]newDirectory
 
 	// madeDirs are the directories this mount made and has cached since. See
 	// PublishNewDirectory.
@@ -220,7 +219,7 @@ func NewMetaCache(dbFolder string, uidGidMapper *UidGidMapper, root util.FullPat
 		dedupRing:            newDedupRingBuffer(),
 		renameHalves:         newRenameHalves(),
 		dirVersionFloors:     make(map[util.FullPath]int64),
-		newDirs:              make(map[util.FullPath]bool),
+		newDirs:              make(map[util.FullPath]newDirectory),
 		madeDirs:             make(map[util.FullPath]madeDirectory),
 		distrustedBuilds:     make(map[util.FullPath]struct{}),
 		dirSections:          make(map[util.FullPath]*sectionList),
@@ -367,18 +366,35 @@ func (mc *MetaCache) atomicUpdateEntryFromFilerLocked(ctx context.Context, oldPa
 	return nil
 }
 
-// BeginNewDirectory tells the cache that this mount is making a directory. It
-// is followed by PublishNewDirectory, or by AbortNewDirectory if none was made.
-func (mc *MetaCache) BeginNewDirectory(dirPath util.FullPath) {
+// newDirectory is the number a directory is being stored with, and whether the
+// event of an entry in it came meanwhile.
+type newDirectory struct {
+	inode   uint64
+	entered bool
+}
+
+// BeginNewDirectory tells the cache that this mount is making a directory, to be
+// stored with the number inode. It is followed by PublishNewDirectory, or by
+// AbortNewDirectory if none was made.
+func (mc *MetaCache) BeginNewDirectory(dirPath util.FullPath, inode uint64) {
 	mc.Lock()
 	defer mc.Unlock()
-	mc.newDirs[dirPath] = false
+	mc.newDirs[dirPath] = newDirectory{inode: inode}
 }
 
 func (mc *MetaCache) AbortNewDirectory(dirPath util.FullPath) {
 	mc.Lock()
 	defer mc.Unlock()
 	delete(mc.newDirs, dirPath)
+}
+
+// MakingDirectory reports whether this mount is making a directory at dirPath, and
+// the number of that one.
+func (mc *MetaCache) MakingDirectory(dirPath util.FullPath) (inode uint64, making bool) {
+	mc.RLock()
+	defer mc.RUnlock()
+	dir, making := mc.newDirs[dirPath]
+	return dir.inode, making
 }
 
 // madeDirectory is the number a directory was stored with, the stamp of the
@@ -406,7 +422,7 @@ type madeDirectory struct {
 func (mc *MetaCache) PublishNewDirectory(ctx context.Context, dirPath util.FullPath, inode uint64, tsNs int64, empty bool) {
 	mc.Lock()
 	defer mc.Unlock()
-	unsure := !empty || mc.newDirs[dirPath] || mc.holdsChildrenLocked(ctx, dirPath)
+	unsure := !empty || mc.newDirs[dirPath].entered || mc.holdsChildrenLocked(ctx, dirPath)
 	delete(mc.newDirs, dirPath)
 	if _, building := mc.buildLookupAnswers[dirPath]; building {
 		mc.distrustedBuilds[dirPath] = struct{}{}
@@ -1503,6 +1519,25 @@ func (mc *MetaCache) DeleteEntry(ctx context.Context, fp util.FullPath) (err err
 func (mc *MetaCache) DropUnstored(ctx context.Context, fp util.FullPath, inode uint64) bool {
 	mc.Lock()
 	defer mc.Unlock()
+	return mc.dropUnstoredLocked(ctx, fp, inode)
+}
+
+// MoveUnstored puts entry at its path, for a file that only this mount has yet: another
+// client renamed the directory it is in, and no event tells of a file that no filer has.
+// What its create put at from goes, if that is there still. An entry that is at the new
+// path already is another file's, and stays.
+func (mc *MetaCache) MoveUnstored(ctx context.Context, from util.FullPath, entry *filer.Entry) error {
+	mc.Lock()
+	defer mc.Unlock()
+	mc.dropUnstoredLocked(ctx, from, entry.Attr.Inode)
+	if there, err := mc.localStore.FindEntry(ctx, entry.FullPath); err == nil && there != nil {
+		return nil
+	}
+	return mc.doInsertEntry(ctx, entry, 0)
+}
+
+// dropUnstoredLocked is DropUnstored for a caller that holds the lock.
+func (mc *MetaCache) dropUnstoredLocked(ctx context.Context, fp util.FullPath, inode uint64) bool {
 	entry, err := mc.localStore.FindEntry(ctx, fp)
 	if err != nil || entry == nil || entry.Attr.Inode != inode {
 		return false
@@ -2281,8 +2316,9 @@ func (mc *MetaCache) applyMetadataResponseLocked(ctx context.Context, resp *file
 	mc.Lock()
 	if options.InvalidateEntries && newEntry != nil {
 		dir, _ := newEntry.DirAndName()
-		if _, making := mc.newDirs[util.FullPath(dir)]; making {
-			mc.newDirs[util.FullPath(dir)] = true
+		if made, making := mc.newDirs[util.FullPath(dir)]; making {
+			made.entered = true
+			mc.newDirs[util.FullPath(dir)] = made
 		}
 	}
 	// Last-writer-wins per entry: an event at or below an entry's version is
@@ -2406,8 +2442,9 @@ func (mc *MetaCache) publishDirectoryBuild(ctx context.Context, dirPath util.Ful
 	defer mc.Unlock()
 	answers := mc.buildLookupAnswers[dirPath]
 	delete(mc.buildLookupAnswers, dirPath)
-	if _, making := mc.newDirs[dirPath]; making {
-		mc.newDirs[dirPath] = true // it can be of the earlier directory
+	if made, making := mc.newDirs[dirPath]; making {
+		made.entered = true // it can be of the earlier directory
+		mc.newDirs[dirPath] = made
 	}
 	if _, distrusted := mc.distrustedBuilds[dirPath]; distrusted {
 		delete(mc.distrustedBuilds, dirPath)

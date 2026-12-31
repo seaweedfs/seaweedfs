@@ -121,7 +121,7 @@ func TestPolicyVariableMatchingInActionsAndResources(t *testing.T) {
 				RequestContext: tt.requestContext,
 			}
 
-			result, err := engine.Evaluate(ctx, filerAddress, evalCtx, []string{"user-specific-policy"})
+			result, err := engine.Evaluate(ctx, filerAddress, evalCtx, []string{"user-specific-policy"}, nil)
 			require.NoError(t, err, "Policy evaluation should not error")
 
 			assert.Equal(t, tt.expectedEffect, result.Effect,
@@ -176,7 +176,7 @@ func TestActionResourceConsistencyWithStringConditions(t *testing.T) {
 		},
 	}
 
-	result, err := engine.Evaluate(ctx, filerAddress, evalCtx, []string{"case-insensitive-policy"})
+	result, err := engine.Evaluate(ctx, filerAddress, evalCtx, []string{"case-insensitive-policy"}, nil)
 	require.NoError(t, err)
 
 	assert.Equal(t, EffectAllow, result.Effect,
@@ -250,7 +250,7 @@ func TestPolicyVariableValuesAreNotWildcards(t *testing.T) {
 				Action:         tt.action,
 				Resource:       tt.resource,
 				RequestContext: requestContext,
-			}, []string{"home-policy"})
+			}, []string{"home-policy"}, nil)
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, result.Effect)
 		})

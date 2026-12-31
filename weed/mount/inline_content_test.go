@@ -103,6 +103,37 @@ func writeInlineFile(t *testing.T, w *WFS, handle, offset uint64, data string) {
 	}
 }
 
+// The kernel places an append at the end it knows, which is behind the file's when the
+// handle has taken another client's content since. One request of a long write follows
+// the other.
+func TestAppendBehindTheEndOfAnInlineFileGoesToTheEnd(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		flags uint32
+		cache uint32
+		want  string
+	}{
+		{"an append", syscall.O_WRONLY | syscall.O_APPEND, 0, "0123456789abcdefghijklmnop"},
+		{"a write", syscall.O_WRONLY, 0, "abcdefghijklmnop"},
+		{"a mapped page", syscall.O_RDWR | syscall.O_APPEND, fuse.WRITE_CACHE, "abcdefghijklmnop"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, handle, peer := openInlineFile(t)
+			offset := uint64(0)
+			for _, data := range []string{"abcdefghijkl", "mnop"} {
+				in := &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: 42}, Fh: handle, Offset: offset, Size: uint32(len(data)), Flags: tc.flags, WriteFlags: tc.cache}
+				if n, code := w.Write(nil, in, []byte(data)); code != fuse.OK || n != in.Size {
+					t.Fatalf("write %q at %d: %d %v", data, offset, n, code)
+				}
+				offset += uint64(len(data))
+			}
+			if got := storedInlineFile(t, w, handle, peer); string(got) != tc.want {
+				t.Fatalf("stored %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func resizeInlineFile(t *testing.T, w *WFS, size uint64) {
 	t.Helper()
 	in := &fuse.SetAttrIn{}

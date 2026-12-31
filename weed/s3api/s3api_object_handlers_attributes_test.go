@@ -59,7 +59,7 @@ func TestObjectAttributesChecksum(t *testing.T) {
 		{
 			name: "unknown algorithm",
 			extended: map[string][]byte{
-				s3_constants.ExtChecksumAlgorithm: []byte("X-Amz-Checksum-Md5"),
+				s3_constants.ExtChecksumAlgorithm: []byte("X-Amz-Checksum-Crc16"),
 				s3_constants.ExtChecksumValue:     []byte("1B2M2Y8AsgTpgAmY7PhCfg=="),
 			},
 		},
