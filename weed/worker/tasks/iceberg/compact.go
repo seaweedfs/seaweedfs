@@ -79,8 +79,8 @@ func (b compactionBin) full(targetSize int64) bool {
 	return n >= 2 && b.TotalSize > targetSize-b.TotalSize/n && b.TotalSize/5*3 >= largest
 }
 
-// compactDataFiles merges a table's small files and then, with spatial tiers
-// on, one set of the files that overlap in space whatever their size. Each is
+// compactDataFiles merges a table's small files and then, in a spatial
+// table, one set of the files that overlap in space whatever their size. Each is
 // a commit of its own: the second reads and writes much more, and losing it to
 // another writer must not lose the first. It waits while the first has bins
 // left for the next job: it would take their files, past the job's limit.
@@ -92,7 +92,7 @@ func (h *Handler) compactDataFiles(
 	onProgress func(binIdx, totalBins int),
 ) (string, map[string]int64, error) {
 	result, metrics, err := h.compactPass(ctx, filerClient, bucketName, tablePath, config, false, onProgress)
-	if err != nil || !config.SpatialClustering || config.SpatialTierMinFiles < 2 || strings.HasSuffix(result, leftForNextRun) {
+	if err != nil || !config.SpatialClustering || strings.HasSuffix(result, leftForNextRun) {
 		return result, metrics, err
 	}
 	tierResult, tierMetrics, err := h.compactPass(ctx, filerClient, bucketName, tablePath, config, true, onProgress)
@@ -1011,7 +1011,7 @@ func buildPlannedCompactionBins(entries []iceberg.ManifestEntry, targetSize int6
 		}
 		order := compactionOrderFor(meta, bin.Entries, plan)
 		order.sortEntries(bin.Entries)
-		// With tiers a merged file may span a larger one: the tier merges take them apart.
+		// In a spatial plan a merged file may span a larger one: the tier merges take them apart.
 		var cuts map[int]bool
 		if plan.tiers() == nil {
 			cuts = order.cutsAround(bin.Entries, outside[groupKey])

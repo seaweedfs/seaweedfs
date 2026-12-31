@@ -167,7 +167,7 @@ func mixedSpecEntries(t *testing.T, files []mixedSpecFile) []iceberg.ManifestEnt
 	return entries
 }
 
-var mixedSpecSpatial = &compactionRewritePlan{strategy: rewriteStrategySpatial, spatial: &spatialPlan{fieldID: 3, column: "geom"}}
+var mixedSpecSpatial = &compactionRewritePlan{strategy: rewriteStrategySpatial, spatial: &spatialPlan{fieldID: 3, column: "geom", geographic: true}}
 
 // requireSpecBins compares bins, each written as its spec and then its files.
 func requireSpecBins(t *testing.T, bins []compactionBin, want ...string) {
@@ -220,8 +220,7 @@ func TestDeleteHeavyBinsKeepSpecsApart(t *testing.T) {
 	}
 }
 
-// A spatial run is cut where a file too large to merge lies between its files.
-// A file of another spec cuts nothing.
+// Files of two specs never share a spatial run.
 func TestSpatialBinsKeepSpecsApart(t *testing.T) {
 	bins := buildPlannedCompactionBins(mixedSpecEntries(t, []mixedSpecFile{
 		{1, 21, 10}, {1, 0, 10}, {1, 20, 10}, {1, 1, 10},

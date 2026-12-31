@@ -50,7 +50,7 @@ type spatialPlan struct {
 	fieldID    int
 	column     string
 	geographic bool // lon/lat: the key spans the whole globe, the same for every bin and run
-	// set with SpatialTierMinFiles (spatial_tiers.go); grid is then the table's, for every bin and run (layGrid)
+	// grid is the table's, for every bin and run (layGrid); nil when no file has bounds
 	tiers *spatialTiers
 	grid  *spatialGrid
 }

@@ -211,8 +211,8 @@ func compactionPlanningConfigHash(config Config) string {
 	if config.CompactFullBins {
 		hash += "|fullbins"
 	}
-	if config.SpatialTierMinFiles > 0 {
-		hash += fmt.Sprintf("|tier=%d|tiercap=%d", config.SpatialTierMinFiles, config.SpatialTierMaxInputBytes)
+	if config.SpatialClustering {
+		hash += fmt.Sprintf("|tier=%d|tiercap=%d", spatialTierMinFiles, spatialTierMaxInputBytes)
 	}
 	return hash
 }
