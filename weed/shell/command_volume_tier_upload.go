@@ -423,7 +423,11 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 	}
 
 	source := existingLocations[0].ServerAddress()
-	attached := tierUploadSourceAttached(commandEnv, vid, source)
+	info, err := savedVolumeInfo(commandEnv, vid, source)
+	if err != nil {
+		return fmt.Errorf("read the status of volume %d on %s: %w", vid, existingLocations[0].Url, err)
+	}
+	attached := len(info.GetFiles()) > 0
 	// The upload itself lifts the freeze on a single copy, but not when there is
 	// nothing left to upload.
 	liftFreeze := copies > 1 || attached

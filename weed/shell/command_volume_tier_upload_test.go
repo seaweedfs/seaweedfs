@@ -11,6 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -279,6 +282,7 @@ type tierUploadVolumeServer struct {
 	index                          []byte
 	damaged                        []uint64
 	reads                          int // of all of the data
+	failedStatus                   int // how many of the next status requests fail
 	uploads, replaced              int // the volume was uploaded, and copied from another replica
 	// what the master lists until the next heartbeat
 	listedWritable, listedFrozen bool
@@ -287,6 +291,10 @@ type tierUploadVolumeServer struct {
 func (s *tierUploadVolumeServer) ReadVolumeFileStatus(context.Context, *volume_server_pb.ReadVolumeFileStatusRequest) (*volume_server_pb.ReadVolumeFileStatusResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.failedStatus > 0 {
+		s.failedStatus--
+		return nil, status.Error(codes.Unavailable, "try again")
+	}
 	info := &volume_server_pb.VolumeInfo{ReadOnly: s.savedReadOnly}
 	if s.tiered {
 		info.Files = []*volume_server_pb.RemoteFile{{Key: "object"}}
@@ -605,6 +613,33 @@ func TestTierUploadTakesTheIntactReplica(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Without an answer it is not known whether the replica was uploaded already, and so
+// whether its data has to be read.
+func TestTierUploadNeedsTheStatusOfTheSource(t *testing.T) {
+	servers := []*tierUploadVolumeServer{{copies: 2}, {copies: 2}}
+	var nodes []*master_pb.DataNodeInfo
+	for _, server := range servers {
+		server.index = tierUploadIndex(1, 2, 3)
+		server.damaged = []uint64{1}
+		server.failedStatus = 1
+		nodes = append(nodes, startConfigureReplicationTestVolumeServer(t, server, 7))
+	}
+	_, topology := configureReplicationTestEnv(nodes...)
+	master := &fsckIndexMaster{topology: topology}
+	master.leader = startFakeDiscoveryMaster(t, master)
+	env, cancel := discoveryEnv(master.leader, 3*time.Second)
+	defer cancel()
+
+	if err := doVolumeTierUpload(env, io.Discard, "", 7, "", "s3.default", false, 0); err == nil || !strings.Contains(err.Error(), "try again") {
+		t.Errorf("the upload does not fail with the status of the source: %v", err)
+	}
+	for i, server := range servers {
+		if server.uploads > 0 || server.replaced > 0 || server.frozen {
+			t.Errorf("replica %d: %d uploads, replaced %d times, refuses deletes: %v", i, server.uploads, server.replaced, server.frozen)
+		}
 	}
 }
 
