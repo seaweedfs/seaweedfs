@@ -449,7 +449,7 @@ func (e *PolicyEngine) Evaluate(ctx context.Context, filerAddress string, evalCt
 			Principal:         evalCtx.Principal,
 			Action:            evalCtx.Action,
 			Resource:          evalCtx.Resource,
-			PoliciesEvaluated: policyNames,
+			PoliciesEvaluated: slices.Concat(policyNames, slices.Sorted(maps.Keys(inline))),
 		},
 	}
 

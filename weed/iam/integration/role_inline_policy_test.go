@@ -175,6 +175,15 @@ func TestInlinePoliciesOfTheRoleOfAnOIDCTokenWithPolicyNames(t *testing.T) {
 	}
 }
 
+func TestEvaluationNamesTheInlinePolicies(t *testing.T) {
+	m := setupIntegratedIAMSystem(t)
+	document := statementPolicy("Allow", "s3:GetObject", "*")
+	result, err := m.policyEngine.Evaluate(context.Background(), "", &policy.EvaluationContext{Principal: "p", Action: "s3:GetObject", Resource: "arn:aws:s3:::bucket/key"},
+		[]string{"attached"}, map[string]*policy.PolicyDocument{"b": document, "a": document})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"attached", "a", "b"}, result.EvaluationDetails.PoliciesEvaluated)
+}
+
 func TestARoleWithInlinePoliciesOnly(t *testing.T) {
 	ctx := context.Background()
 	for _, defaultEffect := range []string{"Deny", "Allow"} {
