@@ -359,6 +359,28 @@ func (h *needleMergeHeap) Pop() any {
 	return item
 }
 
+// keptRecord is the last record kept for a key. windowStart is the timestamp
+// of the record that opened the key's current deduplication window.
+type keptRecord struct {
+	streamIndex int
+	timestamp   uint64
+	windowStart uint64
+	isEmpty     bool
+}
+
+// supersedes reports whether item, a record of the same key, is to be skipped:
+// it comes from another source and is older, or a duplicate. A delete, which is
+// empty, and a write are never duplicates of each other.
+func (r keptRecord) supersedes(item needleMergeItem) bool {
+	if r.streamIndex == item.streamIndex {
+		return false
+	}
+	if item.timestamp < r.timestamp {
+		return true
+	}
+	return r.isEmpty == (item.needle.Size == 0) && item.timestamp <= r.windowStart+uint64(mergeDeduplicationWindowNs)
+}
+
 func mergeNeedleStreams(streams []needleStream, consume func(int, *needle.Needle) error) error {
 	h := &needleMergeHeap{}
 	heap.Init(h)
@@ -383,19 +405,23 @@ func mergeNeedleStreams(streams []needleStream, consume func(int, *needle.Needle
 	}
 
 	// A vacuumed source is in key order, not in timestamp order, so a record is
-	// compared with the last one kept for its key. It is skipped if another
-	// source has a newer one, or one within mergeDeduplicationWindowNs.
-	type keptRecord struct {
-		streamIndex int
-		timestamp   uint64
-	}
+	// compared with the last one kept for its key.
 	lastKept := make(map[types.NeedleId]keptRecord)
 
 	for h.Len() > 0 {
 		item := heap.Pop(h).(needleMergeItem)
 		last, exists := lastKept[item.needle.Id]
-		if !exists || last.streamIndex == item.streamIndex || item.timestamp > last.timestamp+uint64(mergeDeduplicationWindowNs) {
-			lastKept[item.needle.Id] = keptRecord{streamIndex: item.streamIndex, timestamp: item.timestamp}
+		if !exists || !last.supersedes(item) {
+			windowStart := last.windowStart
+			if item.timestamp > windowStart+uint64(mergeDeduplicationWindowNs) {
+				windowStart = item.timestamp
+			}
+			lastKept[item.needle.Id] = keptRecord{
+				streamIndex: item.streamIndex,
+				timestamp:   item.timestamp,
+				windowStart: windowStart,
+				isEmpty:     item.needle.Size == 0,
+			}
 			if err := consume(item.streamIndex, item.needle); err != nil {
 				return err
 			}

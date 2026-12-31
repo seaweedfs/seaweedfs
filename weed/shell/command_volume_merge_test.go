@@ -405,6 +405,51 @@ func TestMergeNeedleStreamsKeepsNewestOfVacuumedSources(t *testing.T) {
 	}
 }
 
+func TestMergeNeedleStreamsDuplicateWindow(t *testing.T) {
+	write := func(seconds uint64) *needle.Needle {
+		return &needle.Needle{Id: 1, Size: 10, AppendAtNs: seconds * uint64(time.Second)}
+	}
+	remove := func(seconds uint64) *needle.Needle {
+		return &needle.Needle{Id: 1, AppendAtNs: seconds * uint64(time.Second)}
+	}
+	for name, tc := range map[string]struct {
+		a, b []*needle.Needle
+		want []uint64
+	}{
+		"an overwrite does not extend the window": {
+			a:    []*needle.Needle{write(100), write(104)},
+			b:    []*needle.Needle{write(101), write(108)},
+			want: []uint64{100, 104, 108},
+		},
+		"a delete soon after another source's write": {
+			a:    []*needle.Needle{write(100), write(104)},
+			b:    []*needle.Needle{write(101), remove(105)},
+			want: []uint64{100, 104, 105},
+		},
+		"a write soon after another source's delete": {
+			a:    []*needle.Needle{write(100), remove(102)},
+			b:    []*needle.Needle{write(101), write(103)},
+			want: []uint64{100, 102, 103},
+		},
+		"a delete on both sources": {
+			a:    []*needle.Needle{write(100), remove(102)},
+			b:    []*needle.Needle{write(101), remove(103)},
+			want: []uint64{100, 102},
+		},
+	} {
+		var got []uint64
+		err := mergeNeedleStreams([]needleStream{
+			&sliceNeedleStream{needles: tc.a}, &sliceNeedleStream{needles: tc.b},
+		}, func(_ int, n *needle.Needle) error {
+			got = append(got, n.AppendAtNs/uint64(time.Second))
+			return nil
+		})
+		if err != nil || !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s: kept %v, err %v, want %v", name, got, err, tc.want)
+		}
+	}
+}
+
 // A version 2 delete has no timestamp, so its place among the records of the
 // other replicas is unknown.
 func TestMergeNeedleStreamsRefusesRecordWithoutTimestamp(t *testing.T) {
