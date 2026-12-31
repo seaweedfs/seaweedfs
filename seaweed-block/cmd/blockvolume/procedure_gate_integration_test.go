@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -299,12 +300,12 @@ func TestProcedureStartInsideTheBarrierWaitIsReGranted(t *testing.T) {
 		// Started before the barrier, its renewals must have been refused for it
 		// at least once; the UTC log timestamp retains its microseconds.
 		last = lastLogTime(back, "clock-skew margin has not elapsed")
-		asked := lastLogTime(back, "waits for master authority").Sub(stopped)
+		asked := grantAskedAt(back).Sub(stopped)
 		if !last.IsZero() || asked < 50*time.Second || try == 3 {
 			break
 		}
-		// A slow disk held up the recovery of its local files.
-		t.Logf("the returning holder first asked for its lease %v after the stop, which can be past the barrier: trying again", asked)
+		// A slow disk held up its start.
+		t.Logf("the returning holder asked for the lease it got %v after the stop, which can be past the barrier: trying again", asked)
 	}
 	if last.IsZero() {
 		t.Fatal("started 40 s after the stop, the returning holder logged no renewal refused for the barrier")
@@ -339,6 +340,17 @@ func lastLogTime(d *daemon, s string) time.Time {
 		}
 	}
 	return last
+}
+
+// grantAskedAt is when d sent the renewal that got its first lease, or zero
+// when it logged no grant.
+func grantAskedAt(d *daemon) time.Time {
+	_, ms, _ := strings.Cut(d.line(" at unix_ms="), " at unix_ms=")
+	n, err := strconv.ParseInt(strings.TrimSpace(ms), 10, 64)
+	if err != nil {
+		return time.Time{}
+	}
+	return time.UnixMilli(n)
 }
 
 // exitCode is a child's exit status (-1 when it did not exit with one).
