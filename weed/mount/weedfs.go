@@ -2297,11 +2297,15 @@ func (wfs *WFS) holdsHardLinkAt(path util.FullPath, hardLinkId []byte) bool {
 // laterFileAt reports whether the inode at the event's path is that of a file
 // which took the name after the event: another one than had, which had the name
 // as the event got here, or by the number a cached listing has for it. A file
-// that got the number of the one before cannot be told from it.
+// that got the number of the one before cannot be told from it. A directory is not
+// the file that the event is about either.
 func (wfs *WFS) laterFileAt(event meta_cache.EntryInvalidation, had uint64) bool {
 	inode, found := wfs.inodeToPath.GetInode(event.Path)
 	if !found || inode != had {
 		return found
+	}
+	if !event.WasDirectory && wfs.inodeToPath.IsDirectory(inode) {
+		return true
 	}
 	entry, _, newer := wfs.cachedEntrySince(event.Path, event.TsNs)
 	return newer && entry.Inode != event.Inode && inode == entry.Inode

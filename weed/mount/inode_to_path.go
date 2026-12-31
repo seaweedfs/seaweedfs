@@ -1400,6 +1400,13 @@ func (i *InodeToPath) RemovedFrom(path util.FullPath, inode uint64, found func(e
 	}
 }
 
+// IsDirectory reports whether inode is that of a directory.
+func (i *InodeToPath) IsDirectory(inode uint64) bool {
+	i.RLock()
+	defer i.RUnlock()
+	return i.dirStates[inode] != nil
+}
+
 // IsOtherDirectory reports whether the directory last seen by inode is not the
 // one stored with the number fileInode.
 func (i *InodeToPath) IsOtherDirectory(inode, fileInode uint64) bool {
