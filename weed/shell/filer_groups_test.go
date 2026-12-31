@@ -3,6 +3,8 @@ package shell
 import (
 	"bytes"
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -160,5 +162,24 @@ func TestClusterPsListsEveryFilerGroup(t *testing.T) {
 	}
 	if hint := filerGroupsHint([]*master_pb.ListClusterNodesResponse_ClusterNode{{FilerGroup: "g2"}, {FilerGroup: "g1"}, {FilerGroup: "g1"}}); !strings.Contains(hint, "one of g1, g2") {
 		t.Errorf("hint %q", hint)
+	}
+}
+
+func TestOutputFileOfFilerGroups(t *testing.T) {
+	dir := t.TempDir()
+	name := filepath.Join(dir, "backup.meta.gz")
+	group := "west"
+	shell := &CommandEnv{option: &ShellOptions{FilerGroup: &group}}
+	for got, want := range map[string]string{
+		shell.outputFile(name):                                 name,
+		shell.ForFilerGroup("", "").outputFile(name):           name,
+		shell.ForFilerGroup("east", "").outputFile(name):       filepath.Join(dir, "east_backup.meta.gz"),
+		shell.ForFilerGroup("a/b", "").outputFile(name):        filepath.Join(dir, "a%2Fb_backup.meta.gz"),
+		shell.ForFilerGroup("east", "").outputFile(""):         "",
+		shell.ForFilerGroup("east", "").outputFile(os.DevNull): os.DevNull,
+	} {
+		if got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
 	}
 }
