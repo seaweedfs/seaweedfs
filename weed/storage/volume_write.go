@@ -1033,8 +1033,10 @@ func (v *Volume) checkRepair(needleId NeedleId, needleBlob []byte, size Size, nv
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return fmt.Errorf("%w: the volume ends before its record, so nothing tells which version it was", ErrNotRepaired)
 	}
+	if isStorageIoError(err) {
+		return fmt.Errorf("%w: its record cannot be read, so nothing tells which version it was: %v", ErrNotRepaired, err)
+	}
 	if err != nil {
-		v.checkReadWriteError(err)
 		return err
 	}
 	if err := damaged.ReadBytes(record, offset, size, version); err == nil && damaged.Id == needleId {

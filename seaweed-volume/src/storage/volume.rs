@@ -25,7 +25,7 @@ use crate::storage::disk_location::{is_read_only_mount, mark_read_only};
 use crate::storage::disk_queue::{self, DiskQueue};
 use crate::storage::idx;
 use crate::storage::io::{FileHead, read_exact_at};
-use crate::storage::io_error::{IoErrorTracker, StreakMark};
+use crate::storage::io_error::{IoErrorTracker, StreakMark, is_storage_io_error};
 use crate::storage::needle::crc::CRC;
 use crate::storage::needle::needle::{self, Needle, NeedleError, get_actual_size};
 use crate::storage::needle_map::sorted_file::SortedFileNeedleMap;
@@ -7052,6 +7052,11 @@ impl Volume {
                     "the volume ends before its record, so nothing tells which version it was",
                 );
             }
+            Err(VolumeError::Io(e)) if is_storage_io_error(&e) => {
+                return refused(&format!(
+                    "its record cannot be read, so nothing tells which version it was: {e}"
+                ));
+            }
             record => record?,
         };
         let read = damaged.read_bytes(&record, offset, size, version);
@@ -13756,7 +13761,7 @@ mod tests {
         let longer = b"other content of another length";
         type Prepare<'a> = &'a dyn Fn(&Volume, &mut Vec<u8>, &dyn Fn(usize));
         const DATA_AT: usize = NEEDLE_HEADER_SIZE + 4;
-        let cases: [(&str, Prepare, &str); 10] = [
+        let cases: &[(&str, Prepare, &str)] = &[
             ("data", &|_, _, flip| flip(DATA_AT), ""),
             (
                 "checksum",
@@ -13811,8 +13816,19 @@ mod tests {
                 },
                 "the volume ends before its record",
             ),
+            // a read of the unmapped start of the address space is an EIO
+            #[cfg(target_os = "linux")]
+            (
+                "unreadable",
+                &|v, _, _| {
+                    let mut io = v.io.write().unwrap();
+                    io.dat_file = Some(File::open("/proc/self/mem").unwrap());
+                    io.dat_reader = None;
+                },
+                "its record cannot be read",
+            ),
         ];
-        for (name, prepare, refused) in cases {
+        for &(name, prepare, refused) in cases {
             let tmp = TempDir::new().unwrap();
             let v = make_test_volume(tmp.path().to_str().unwrap());
             v.write_needle(&mut needle(content), true, false).unwrap();

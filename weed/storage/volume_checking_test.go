@@ -923,6 +923,11 @@ func TestRepairNeedle(t *testing.T) {
 				t.Fatal(err)
 			}
 		}, "the volume ends before its record"},
+		{"unreadable", func(t *testing.T, v *Volume, record []byte, flip func(at int)) {
+			dat := v.DataBackend
+			t.Cleanup(func() { dat.Close() })
+			v.DataBackend = eioBackend{}
+		}, "its record cannot be read"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
