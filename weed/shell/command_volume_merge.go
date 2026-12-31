@@ -359,9 +359,10 @@ func (h *needleMergeHeap) Pop() any {
 }
 
 // recordContent tells the records of one key apart. The replicas of a write
-// share its modified time and data. A delete has neither.
+// share its modified time, TTL and data. A delete has none of them.
 type recordContent struct {
 	lastModified uint64
+	ttl          needle.TTL
 	dataSize     uint32
 	checksum     needle.CRC
 	cookie       types.Cookie
@@ -400,6 +401,9 @@ func (records keyRecords) add(record mergedRecord) (keyRecords, bool) {
 	}
 
 	if last := len(records) - 1; last >= 0 && record.timestamp < records[last].timestamp && records[last].sources&record.sources == 0 {
+		if record.timestamp+window < records[last].timestamp {
+			return records, false // its copies are older than the last one too
+		}
 		return slices.Insert(records, last, record), false
 	}
 	for len(records) > 0 && records[0].timestamp+window < record.timestamp {
@@ -441,6 +445,9 @@ func mergeNeedleStreams(streams []*keyHistoryStream, consume func(int, *needle.N
 		content := recordContent{isDelete: true}
 		if !item.isDelete {
 			content = recordContent{lastModified: n.LastModified, dataSize: n.DataSize, checksum: n.Checksum, cookie: n.Cookie}
+			if n.Ttl != nil {
+				content.ttl = *n.Ttl
+			}
 		}
 		records, keep := recordsByKey[n.Id].add(mergedRecord{recordContent: content, timestamp: item.timestamp, sources: streams[item.streamIndex].bit})
 		recordsByKey[n.Id] = records

@@ -421,6 +421,10 @@ func TestMergeNeedleStreamsSkipsCopies(t *testing.T) {
 		}
 		return n
 	}
+	withTtl := func(n *needle.Needle, minutes byte) *needle.Needle {
+		n.Ttl, _ = needle.ReadTTL(fmt.Sprintf("%dm", minutes))
+		return n
+	}
 	const empty = "" // a delete, or an empty write if it is the source's first record
 	for name, tc := range map[string]struct {
 		sources [][]*needle.Needle
@@ -482,6 +486,21 @@ func TestMergeNeedleStreamsSkipsCopies(t *testing.T) {
 			},
 			want: []uint64{100, 101, 103},
 		},
+		"a write that changes only the TTL": {
+			sources: [][]*needle.Needle{
+				{withTtl(record(100, "v1"), 1)},
+				{withTtl(record(101, "v1"), 1), withTtl(record(102, "v1"), 2)},
+				{withTtl(record(103, "v1"), 3)},
+			},
+			want: []uint64{100, 102, 103},
+		},
+		"copies with no TTL": {
+			sources: [][]*needle.Needle{
+				{record(100, "v1")},
+				{withTtl(record(101, "v1"), 0)},
+			},
+			want: []uint64{100},
+		},
 		"a copy of a write that was skipped as older": {
 			sources: [][]*needle.Needle{
 				{record(103, "v2")},
@@ -504,6 +523,18 @@ func TestMergeNeedleStreamsSkipsCopies(t *testing.T) {
 		})
 		if err != nil || !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("%s: kept %v, err %v, want %v", name, got, err, tc.want)
+		}
+	}
+}
+
+func TestKeyRecordsDropsOldHistory(t *testing.T) {
+	var records keyRecords
+	records, _ = records.add(mergedRecord{timestamp: 1000 * uint64(time.Second), sources: 1})
+	for i := uint64(1); i <= 900; i++ {
+		var keep bool
+		records, keep = records.add(mergedRecord{recordContent: recordContent{lastModified: i}, timestamp: i * uint64(time.Second), sources: 2})
+		if keep || len(records) != 1 {
+			t.Fatalf("record %d: kept %v, %d records held", i, keep, len(records))
 		}
 	}
 }
