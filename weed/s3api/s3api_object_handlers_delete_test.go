@@ -889,7 +889,11 @@ func TestDeleteLatestVersionMakesANewerNullVersionCurrent(t *testing.T) {
 // lists the versions: Elasticsearch does by a hash.
 func TestScanLatestVersionPlacesTheNullDeleteMarkerByTime(t *testing.T) {
 	version := func(id string, mtime int64) *filer_pb.Entry {
-		return &filer_pb.Entry{Name: "v_" + id, Attributes: &filer_pb.FuseAttributes{Mtime: mtime}, Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(id)}}
+		entry := &filer_pb.Entry{Name: "v_" + id, Attributes: &filer_pb.FuseAttributes{Mtime: mtime}, Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(id)}}
+		if id == "null" {
+			entry.Extended[s3_constants.ExtDeleteMarkerKey] = []byte("true")
+		}
+		return entry
 	}
 	for _, tc := range []struct {
 		name   string
@@ -931,7 +935,11 @@ func TestScanLatestVersionPlacesTheNullDeleteMarkerByTime(t *testing.T) {
 // Both repoints take it by its time too.
 func TestDeleteLatestVersionMindsTheNullDeleteMarkerInAnyListOrder(t *testing.T) {
 	version := func(id string, mtime int64) *filer_pb.Entry {
-		return &filer_pb.Entry{Name: "v_" + id, Attributes: &filer_pb.FuseAttributes{Mtime: mtime}, Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(id)}}
+		entry := &filer_pb.Entry{Name: "v_" + id, Attributes: &filer_pb.FuseAttributes{Mtime: mtime}, Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(id)}}
+		if id == "null" {
+			entry.Extended[s3_constants.ExtDeleteMarkerKey] = []byte("true")
+		}
+		return entry
 	}
 	for _, step := range []string{"before the delete", "after the delete"} {
 		t.Run("repointed "+step, func(t *testing.T) {

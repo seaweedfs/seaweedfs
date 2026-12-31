@@ -1354,3 +1354,50 @@ func TestCleanupsStartWhileWaiting(t *testing.T) {
 		t.Fatal("the cleanups did not finish")
 	}
 }
+
+// One holder of the first volume hangs. The chunk is on another volume within its time,
+// which is shorter than the transport waits for an answer.
+func TestUploadReaderInChunksLeavesAHolderThatHangs(t *testing.T) {
+	setUploadHungTimeout(t, 300*time.Millisecond, 1<<30)
+	const chunkTimeout = 5 * time.Second
+	holder := func(hangs <-chan struct{}) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			<-hangs
+			if r.Method == http.MethodDelete {
+				w.WriteHeader(http.StatusAccepted)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprint(w, `{"name":"chunk","size":4096}`)
+		}))
+	}
+	never, release := make(chan struct{}), make(chan struct{})
+	close(never)
+	healthy, hanging := holder(never), holder(release)
+	defer healthy.Close()
+	defer hanging.Close()
+	defer close(release)
+
+	assigns, start := 0, time.Now()
+	result, err := UploadReaderInChunks(context.Background(), bytes.NewReader(bytes.Repeat([]byte("x"), 4096)), &ChunkedUploadOption{
+		ChunkSize:    8 * 1024,
+		Collection:   "test",
+		ChunkTimeout: chunkTimeout,
+		BodyDeadline: true,
+		AssignFunc: func(ctx context.Context, count int, expectedDataSize uint64) (*VolumeAssignRequest, *AssignResult, error) {
+			assigns++
+			result := &AssignResult{Fid: fmt.Sprintf("%d,0a0b0c0d", assigns), Url: hostOf(healthy), Count: 1}
+			if assigns == 1 {
+				result.Replicas = []Location{{Url: hostOf(hanging)}}
+			}
+			return nil, result, nil
+		},
+	})
+	if err != nil || len(result.FileChunks) != 1 || result.FileChunks[0].FileId != "2,0a0b0c0d" {
+		t.Fatalf("got %+v, %v; want the chunk on the second volume", result, err)
+	}
+	if took := time.Since(start); took > chunkTimeout/2 {
+		t.Errorf("the upload took %v", took)
+	}
+}

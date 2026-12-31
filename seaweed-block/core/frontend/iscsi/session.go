@@ -48,17 +48,19 @@ const maxPendingQueue = 64
 //
 // Backend readiness and Session type interact as follows (fix
 // for architect residual-risk note 2026-04-21 round-9):
-//   - Login runs FIRST on every accepted connection. The
-//     frontend.Provider is NOT dialed before login.
-//   - After login succeeds:
+//   - The login tells the type of the session.
 //   - Discovery session → skip backend open entirely.
 //     SendTargets / Logout / NOP-Out work without a backend.
 //     iscsiadm -m discovery succeeds even when the volume's
 //     adapter projection is still non-Healthy.
-//   - Normal session → open the backend via Provider; a
-//     Provider.Open failure (e.g. ErrNotReady) closes the
-//     session cleanly WITHOUT blocking subsequent discovery
-//     attempts.
+//   - Normal session → open the backend via Provider, before
+//     the last answer of the login: that one says that the
+//     initiator may send commands. A Provider.Open failure
+//     (e.g. ErrNotReady) closes the connection without that
+//     answer, and WITHOUT blocking subsequent discovery
+//     attempts. An initiator that logged in, and is cut off
+//     then, counts a failed try for each of its commands, and
+//     fails them after a few.
 type Session struct {
 	conn    net.Conn
 	handler *SCSIHandler
@@ -83,10 +85,9 @@ type Session struct {
 	lister         TargetLister
 	negResult      LoginResult
 
-	// Backend open is deferred to post-login, Normal-session
-	// only. provider + volumeID + hcfg are captured at session
-	// construction; the session calls provider.Open() after
-	// login succeeds and builds the SCSIHandler then.
+	// Only a Normal session opens the backend, at the end of its
+	// login. provider + volumeID + hcfg are captured at session
+	// construction; the SCSIHandler is built from them then.
 	provider      frontend.Provider
 	probeProvider ProbeBackendProvider
 	volumeID      string
@@ -117,9 +118,9 @@ type Logger interface {
 }
 
 // newSession builds a fresh session for the accepted conn.
-// provider + volumeID + hcfg are captured for post-login,
-// Normal-session-only backend open (residual-risk fix). The
-// backend is NOT opened at construction.
+// provider + volumeID + hcfg are captured for the backend open
+// of a Normal session (residual-risk fix). The backend is NOT
+// opened at construction.
 func newSession(conn net.Conn, provider frontend.Provider, probeProvider ProbeBackendProvider, volumeID string, hcfg HandlerConfig, negCfg NegotiableConfig, dataOutTimeout time.Duration, resolver TargetResolver, lister TargetLister, logger Logger) *Session {
 	return &Session{
 		conn:           conn,
@@ -139,47 +140,41 @@ func newSession(conn net.Conn, provider frontend.Provider, probeProvider ProbeBa
 // serve runs the session until the connection closes.
 func (s *Session) serve(ctx context.Context) error {
 	defer s.close()
-	// Phase 1: login negotiation. No backend opened yet.
-	if err := s.loginPhase(); err != nil {
-		return fmt.Errorf("login: %w", err)
-	}
-	// Phase 2: open backend for Normal sessions only. Discovery
-	// sessions never touch the frontend.Provider — they only
+	// Phase 1: login negotiation. A Normal login opens the backend.
+	// Discovery sessions never touch the frontend.Provider — they only
 	// need SendTargets, which comes from the TargetLister that
 	// was wired at construction.
-	if s.negResult.SessionType == SessionTypeNormal {
-		if s.normalLive != nil {
-			s.normalLive.Add(1)
-			defer s.normalLive.Add(-1)
-		}
-		backend, err := s.openBackendForNormalSession(ctx)
-		if err != nil {
-			return err
-		}
-		s.backend = backend
-		hcfg := s.hcfg
-		hcfg.Backend = backend
-		s.handler = NewSCSIHandler(hcfg)
+	if err := s.loginPhase(ctx); err != nil {
+		return fmt.Errorf("login: %w", err)
 	}
-	// Phase 3: Full-Feature dispatch loop.
+	if s.negResult.SessionType == SessionTypeNormal && s.normalLive != nil {
+		s.normalLive.Add(1)
+		defer s.normalLive.Add(-1)
+	}
+	// Phase 2: Full-Feature dispatch loop.
 	return s.fullFeatureLoop(ctx)
 }
 
-func (s *Session) openBackendForNormalSession(ctx context.Context) (frontend.Backend, error) {
+func (s *Session) openBackendForNormalSession(ctx context.Context) error {
 	backend, err := s.provider.Open(ctx, s.volumeID)
-	if err == nil {
-		return backend, nil
+	if err != nil {
+		probeBackend, ok := s.tryProbeBackend(ctx, err)
+		if !ok {
+			// Clean close — do NOT hold the socket. A parallel discovery attempt on
+			// the listen addr must still make progress.
+			if s.logger != nil {
+				s.logger.Printf("iscsi: Provider.Open(%s): %v (closing Normal session)",
+					s.volumeID, err)
+			}
+			return fmt.Errorf("provider open: %w", err)
+		}
+		backend = probeBackend
 	}
-	if probeBackend, ok := s.tryProbeBackend(ctx, err); ok {
-		return probeBackend, nil
-	}
-	// Clean close — do NOT hold the socket. A parallel discovery attempt on
-	// the listen addr must still make progress.
-	if s.logger != nil {
-		s.logger.Printf("iscsi: Provider.Open(%s): %v (closing Normal session)",
-			s.volumeID, err)
-	}
-	return nil, fmt.Errorf("provider open: %w", err)
+	s.backend = backend
+	hcfg := s.hcfg
+	hcfg.Backend = backend
+	s.handler = NewSCSIHandler(hcfg)
+	return nil
 }
 
 func (s *Session) tryProbeBackend(ctx context.Context, openErr error) (frontend.Backend, bool) {
@@ -207,7 +202,7 @@ func (s *Session) tryProbeBackend(ctx context.Context, openErr error) (frontend.
 	return backend, true
 }
 
-func (s *Session) loginPhase() error {
+func (s *Session) loginPhase(ctx context.Context) error {
 	neg := NewLoginNegotiator(s.negCfg)
 	for s.state == SessionLogin {
 		pdu, err := ReadPDU(s.conn)
@@ -223,6 +218,11 @@ func (s *Session) loginPhase() error {
 		resp := neg.HandleLoginPDU(pdu, s.resolver)
 		if resp.LoginStatusClass() == LoginStatusSuccess {
 			s.setCmdWindow(resp)
+		}
+		if neg.Done() && neg.Result().SessionType == SessionTypeNormal {
+			if err := s.openBackendForNormalSession(ctx); err != nil {
+				return err
+			}
 		}
 		if err := WritePDU(s.conn, resp); err != nil {
 			return err

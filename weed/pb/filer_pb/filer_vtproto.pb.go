@@ -1235,6 +1235,13 @@ func (m *CreateEntryRequest) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
 	}
+	if m.LinkCountSignature != 0 {
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(m.LinkCountSignature))
+		i--
+		dAtA[i] = 0x1
+		i--
+		dAtA[i] = 0x80
+	}
 	if m.LinkMustExist {
 		i--
 		if m.LinkMustExist {
@@ -8636,6 +8643,9 @@ func (m *CreateEntryRequest) SizeVT() (n int) {
 	if m.LinkMustExist {
 		n += 2
 	}
+	if m.LinkCountSignature != 0 {
+		n += 2 + protohelpers.SizeOfVarint(uint64(m.LinkCountSignature))
+	}
 	n += len(m.unknownFields)
 	return n
 }
@@ -15154,6 +15164,25 @@ func (m *CreateEntryRequest) UnmarshalVT(dAtA []byte) error {
 				}
 			}
 			m.LinkMustExist = bool(v != 0)
+		case 16:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field LinkCountSignature", wireType)
+			}
+			m.LinkCountSignature = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.LinkCountSignature |= int32(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
 		default:
 			iNdEx = preIndex
 			skippy, err := protohelpers.Skip(dAtA[iNdEx:])

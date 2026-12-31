@@ -386,7 +386,6 @@ core/frontend/durable/wal_hold_command_test.go	TestWALHoldBudgetSurvivesNestedNV
 core/frontend/durable/wal_hold_command_test.go	TestWALHoldReleasesAdmissionBeforeObserverAck	sleep	1
 core/frontend/iscsi/discovery_test.go	TestT2Route_ISCSI_SendTargetsDiscovery	addr0	1
 core/frontend/iscsi/discovery_without_backend_test.go	TestT2Route_ISCSI_DiscoveryDoesNotDependOnBackendReady	addr0	1
-core/frontend/iscsi/discovery_without_backend_test.go	TestT2Route_ISCSI_NormalSessionClosesWhenProviderNotReady	addr0	1
 core/frontend/iscsi/normal_sessions_test.go	TestTargetNormalSessionsFollowsLogins	addr0	1
 core/frontend/iscsi/normal_sessions_test.go	waitSessions	sleep	1
 core/frontend/iscsi/p1_large_read_test.go	TestP1_ISCSI_LargeRead_SplitsDataInByMaxRecvSegment	addr0	1
@@ -396,7 +395,7 @@ core/frontend/iscsi/p1_os_initiator_test.go	TestP1_ISCSI_R2TDataOut_TimesOutWhen
 core/frontend/iscsi/p2_large_write_memory_test.go	slowP2Backend.Write	sleep	1
 core/frontend/iscsi/p2_large_write_memory_test.go	startP2MemoryTarget	addr0	1
 core/frontend/iscsi/p2_rxtx_stability_test.go	TestP2_ISCSI_NopOutDuringDataOut_DrainsAfterWrite	addr0	1
-core/frontend/iscsi/p2_rxtx_stability_test.go	startP2Target	addr0	1
+core/frontend/iscsi/p2_rxtx_stability_test.go	startTarget	addr0	1
 core/frontend/iscsi/p2_rxtx_stability_test.go	waitForGoroutineBudget	sleep	1
 core/frontend/iscsi/p6_probe_backend_test.go	TestP6ALUA_NormalSessionUsesProbeBackendForStandbyPath	addr0	1
 core/frontend/iscsi/p6_probe_backend_test.go	TestP6ALUA_NormalSessionUsesProbeBackendForStandbyPath	sleep	1

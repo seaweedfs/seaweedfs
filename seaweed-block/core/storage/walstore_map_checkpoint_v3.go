@@ -191,13 +191,13 @@ func (s *WALStore) persistOwnedMapCheckpointV3(highestLSN, recoveryGen uint64) e
 }
 
 // publishCheckpointV3 is the one v3 checkpoint publication (plan row 9: the
-// flusher's checkpoint and SeedChunkFrontier both use it). The optional
-// metadata and chunk callbacks settle first, then the owned-map candidate
-// is persisted outside every lock, then the sole slot publisher runs under
-// the leader role (syncMu), refusing a candidate from another recovery
-// lifetime or one above the acknowledged W. seed raises the acknowledged W
-// to cp in the same leader section (the inherited remote frontier). The
-// caller has made the extent durable. Nothing is published on any error.
+// flusher's checkpoint, SeedChunkFrontier and retireInstalledBaseV3 use it).
+// The optional metadata and chunk callbacks settle first, then the owned-map
+// candidate is persisted outside every lock, then the sole slot publisher runs
+// under the leader role (syncMu), refusing a candidate from another recovery
+// lifetime or one above the acknowledged W. seed raises the acknowledged W to
+// cp in the same leader section (a frontier below which no entry is needed).
+// The caller has made the extent durable. Nothing is published on any error.
 func (s *WALStore) publishCheckpointV3(cp uint64, seed bool, recoveryGen uint64) (descriptorV3, error) {
 	v := s.v3
 	endHooks := s.ckpt.enter(ckptHooks)
@@ -235,7 +235,7 @@ func (s *WALStore) publishCheckpointV3(cp uint64, seed bool, recoveryGen uint64)
 	// (HoldCheckpointBelow takes this leader role) is rechecked here: the
 	// candidate is not published, and the next cycle prepares one under the
 	// hold. A seed is a chunk layer's inherited frontier (single-replica, no
-	// hold).
+	// hold), or the image of an earlier rebuild (retireInstalledBaseV3).
 	if hold := s.ckptHoldBelow.Load(); !seed && hold > 0 && cp >= hold {
 		prepared.abandonV3()
 		return descriptorV3{}, nil

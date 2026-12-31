@@ -64,6 +64,9 @@ type hardLinkFiler struct {
 	// afterCreate, when set, runs once after the next create is stored, under
 	// the lock; an error it returns is the answer the mount gets instead.
 	afterCreate func() error
+	// unlinkInCreate, when set, is a name of the file that another client removes
+	// while the filer stores the next create, which counts the name off.
+	unlinkInCreate string
 	// beforeUpdate, when set, runs as each update arrives, under the lock.
 	beforeUpdate func()
 	// loseUpdateAnswer has the next update stored without its answer reaching
@@ -186,6 +189,11 @@ func (s *hardLinkFiler) CreateEntry(ctx context.Context, r *filer_pb.CreateEntry
 	}
 	if !conditionHolds(r.GetCondition(), current) {
 		return &filer_pb.CreateEntryResponse{Error: "precondition failed", ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
+	}
+	if name := s.unlinkInCreate; name != "" {
+		s.unlinkInCreate = ""
+		delete(s.records, name)
+		r.Entry.HardLinkCounter--
 	}
 	stored := s.store(r.Entry)
 	if after := s.afterCreate; after != nil {
@@ -375,6 +383,10 @@ func (s *hardLinkFiler) StreamRenameEntry(r *filer_pb.StreamRenameEntryRequest, 
 		before()
 	}
 	moved := s.resolve(r.OldName)
+	if moved == nil {
+		s.mu.Unlock()
+		return fmt.Errorf("%s not found: %w", r.OldName, filer_pb.ErrNotFound)
+	}
 	moved.Name = r.NewName
 	moved = s.store(moved)
 	delete(s.records, r.OldName)
@@ -512,6 +524,47 @@ func TestLinkKeepsOpenHandlePublishing(t *testing.T) {
 	}
 	wantStored(t, fake, "tmp", 2, 2)
 	wantStored(t, fake, "final", 2, 2)
+}
+
+// Another client removes the file's other name while the filer stores a flush. It
+// answers with the count that is left, and the next flush does not bring the old
+// one back.
+func TestFlushKeepsTheLinkCountTheFilerAnswered(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		flush func(t *testing.T, wfs *WFS, fh *FileHandle, key uint64)
+	}{
+		{"on close", func(t *testing.T, wfs *WFS, fh *FileHandle, key uint64) {
+			if code := appendAndFlush(t, wfs, fh, key); code != fuse.OK {
+				t.Fatalf("flush: %v", code)
+			}
+		}},
+		{"periodic", func(t *testing.T, wfs *WFS, fh *FileHandle, key uint64) {
+			fh.UpdateEntry(func(e *filer_pb.Entry) {
+				e.Chunks = append(e.Chunks, linkHandleChunk(key, int64(len(e.Chunks))*100))
+				e.Attributes.FileSize = uint64(len(e.Chunks)) * 100
+			})
+			fh.dirtyMetadata.Store(true)
+			if err := wfs.flushFileMetadata(fh); err != nil {
+				t.Fatalf("flush: %v", err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs, fake, fh, inode := openLinkTestFile(t)
+			linkInRoot(t, wfs, inode, "final")
+			fake.mu.Lock()
+			fake.unlinkInCreate = "final"
+			fake.mu.Unlock()
+			tc.flush(t, wfs, fh, 2)
+			wantStored(t, fake, "tmp", 2, 1)
+			if links := fh.GetEntry().GetEntry().HardLinkCounter; links != 1 {
+				t.Errorf("the open file shows %d links, want 1", links)
+			}
+			tc.flush(t, wfs, fh, 3)
+			wantStored(t, fake, "tmp", 3, 1)
+		})
+	}
 }
 
 // A file created here and still open was never flushed, so the filer does not

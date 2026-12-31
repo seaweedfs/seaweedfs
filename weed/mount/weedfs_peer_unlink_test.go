@@ -2246,7 +2246,7 @@ func TestLateRenameLeavesTheNextDirectoryAtTheName(t *testing.T) {
 			var inode uint64
 			for _, number := range tc.lookups {
 				if tc.listed {
-					inode = wfs.inodeToPath.LookupListed(out, 1, true, false, number, 0, 0)
+					inode = wfs.inodeToPath.LookupListed(0, out, 1, true, false, number, 0, 0)
 				} else {
 					inode = wfs.inodeToPath.Lookup(out, 1, true, false, number, true)
 				}
@@ -2288,7 +2288,7 @@ func TestRenameAfterThePathLostItsDirectory(t *testing.T) {
 			inode := wfs.inodeToPath.Lookup(out, 1, true, false, tc.lookup, true)
 			seen := time.Unix(0, wfs.inodeToPath.dirStates[inode].fileInodeNs)
 			wfs.onEntryInvalidation(meta_cache.EntryInvalidation{Path: out, Deleted: true, WasDirectory: true, Inode: tc.removed, TsNs: seen.UnixNano()})
-			wfs.inodeToPath.LookupListed(out, 1, true, false, next, 0, 0)
+			wfs.inodeToPath.LookupListed(0, out, 1, true, false, next, 0, 0)
 			wfs.onEntryInvalidation(meta_cache.EntryInvalidation{Path: out, RenamedTo: old, WasDirectory: true, Inode: tc.renamed, TsNs: seen.Add(100 * time.Millisecond).UnixNano()})
 
 			want := out

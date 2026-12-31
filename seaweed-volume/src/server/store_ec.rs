@@ -27,7 +27,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io;
+use std::io::{self, Seek, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -48,14 +48,18 @@ use crate::server::grpc_client::{
 use crate::server::volume_server::{VolumeServerState, to_http_address};
 use crate::storage::disk_queue::{self, DiskQueue};
 use crate::storage::erasure_coding::EcVolume;
+use crate::storage::erasure_coding::ec_decoder::walk_live_needles;
 use crate::storage::erasure_coding::ec_locate;
 use crate::storage::erasure_coding::ec_shard::{ShardId, shard_id_try_from};
 use crate::storage::erasure_coding::ec_volume::{EcIndex, EcJournalAppender, EcShardFile};
+use crate::storage::io::read_exact_at;
 use crate::storage::needle::needle::{Needle, NeedleError, get_actual_size};
 use crate::storage::store::Store;
 use crate::storage::store_ec_reconcile::EcVolumeMissingIndex;
 use crate::storage::types::*;
-use crate::storage::volume::volume_file_name;
+use crate::storage::volume::{
+    VolumeError, is_skippable_needle_read_error, read_needle_with, volume_file_name,
+};
 
 /// Bounds the fan-out of a single needle read. Mirrors Go's
 /// `ecIntervalReadConcurrency`.
@@ -306,6 +310,23 @@ pub async fn read_ec_shard_needle_or_miss(
     vid: VolumeId,
     needle_id: NeedleId,
 ) -> io::Result<Result<Needle, EcMiss>> {
+    let read = read_ec_needle_record(state, vid, needle_id).await?;
+    Ok(read.map(|(needle, _)| Needle {
+        id: needle_id, // a damaged header can have another one
+        ..needle
+    }))
+}
+
+/// The needle, and the bytes of its record as they were encoded: a shard that
+/// served corrupt bytes is made up for by the others. The checksum does not cover
+/// the header, but a wrong id tells as well. If the others cannot make up for that,
+/// the record is returned with it, as its data is right. Mirrors Go's
+/// `readEcNeedleRecord`.
+async fn read_ec_needle_record(
+    state: &Arc<VolumeServerState>,
+    vid: VolumeId,
+    needle_id: NeedleId,
+) -> io::Result<Result<(Needle, Vec<u8>), EcMiss>> {
     // Phase A — locate the needle, compute intervals, and read any
     // locally-mounted shard intervals.
     let phase_a = read_from_ec_index(state, vid, needle_id, move |state, lookup| {
@@ -327,32 +348,9 @@ pub async fn read_ec_shard_needle_or_miss(
         .intervals
         .iter()
         .any(|r| matches!(r, IntervalResult::NeedRemote { .. }));
-    let total_shards = (snapshot.data_shards + snapshot.parity_shards) as usize;
-
     let mut shard_locations = snapshot.cached_locations.clone();
-    if any_remote
-        && claim_shard_locations_refresh(
-            state,
-            vid,
-            &shard_locations,
-            snapshot.cache_refreshed_at,
-            snapshot.data_shards as usize,
-            total_shards,
-        )
-    {
-        // Lookup failed — proceed with cached values. If cache is empty, the
-        // remote fetch below will fail and we surface a NotFound (matching Go's
-        // behavior when no locations are known).
-        if let Some(merged) = lookup_ec_shard_locations(
-            state,
-            vid,
-            snapshot.data_shards as usize,
-            snapshot.encode_ts_ns,
-        )
-        .await
-        {
-            shard_locations = merged;
-        }
+    if any_remote {
+        shard_locations = refresh_shard_locations(state, vid, &snapshot, shard_locations).await;
     }
 
     // Phase C — fetch missing intervals, reconstructing when the direct peer
@@ -429,15 +427,20 @@ pub async fn read_ec_shard_needle_or_miss(
         id: needle_id,
         ..Needle::default()
     };
-    if let Err(e) = n.read_bytes(
+    let parsed = n.read_bytes(
         &bytes,
         snapshot.offset.to_actual_offset(),
         snapshot.size_for_parse,
         snapshot.version,
-    ) {
+    );
+    if parsed.is_err() || n.id != needle_id {
         // A shard that served an interval can be silently corrupt: rebuild the
         // suspect ranges from the surviving shards and let a successful parse
         // arbitrate which copy was wrong. Mirrors Go's rebuildEcShardNeedle.
+        // Those can be on other servers also when every interval was read here.
+        if !any_remote {
+            shard_locations = refresh_shard_locations(state, vid, &snapshot, shard_locations).await;
+        }
         let mut refused = None;
         let (rebuilt, is_deleted) = rebuild_ec_shard_needle(
             state,
@@ -461,6 +464,9 @@ pub async fn read_ec_shard_needle_or_miss(
             return Ok(Err(EcMiss::Deleted));
         }
         let Some(rebuilt) = rebuilt else {
+            let Err(e) = parsed else {
+                return Ok(Ok((n, bytes)));
+            };
             let corrupt = || io::Error::new(io::ErrorKind::InvalidData, format!("{}", e));
             return Err(refused.unwrap_or_else(corrupt));
         };
@@ -475,9 +481,157 @@ pub async fn read_ec_shard_needle_or_miss(
             snapshot.version,
         )
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}", e)))?;
-        return Ok(Ok(n));
+        return Ok(Ok((n, rebuilt)));
     }
-    Ok(Ok(n))
+    Ok(Ok((n, bytes)))
+}
+
+/// `locations`, or what the master answers now if they are stale.
+async fn refresh_shard_locations(
+    state: &Arc<VolumeServerState>,
+    vid: VolumeId,
+    snapshot: &Snapshot,
+    locations: HashMap<ShardId, Vec<String>>,
+) -> HashMap<ShardId, Vec<String>> {
+    let data_shards = snapshot.data_shards as usize;
+    let total_shards = data_shards + snapshot.parity_shards as usize;
+    if !claim_shard_locations_refresh(
+        state,
+        vid,
+        &locations,
+        snapshot.cache_refreshed_at,
+        data_shards,
+        total_shards,
+    ) {
+        return locations;
+    }
+    // Lookup failed — proceed with cached values. If cache is empty, the
+    // remote fetch will fail and we surface a NotFound (matching Go's
+    // behavior when no locations are known).
+    lookup_ec_shard_locations(state, vid, data_shards, snapshot.encode_ts_ns)
+        .await
+        .unwrap_or(locations)
+}
+
+/// Reads every live needle of a `.dat` that was written from the data shards of
+/// `vid`. One that is damaged there is read from the EC volume, where the other
+/// shards make up for it, and written again. The caller deletes the shards
+/// next, so this fails when a needle cannot be restored, unless all of its
+/// shards match each other: then it was damaged before it was encoded, and is
+/// left. Blocks. Mirrors Go's `RestoreDecodedNeedles`.
+pub(crate) fn restore_decoded_needles(
+    state: &Arc<VolumeServerState>,
+    vid: VolumeId,
+    version: Version,
+    dat_path: &str,
+    ecx_path: &str,
+    deleted: &HashSet<NeedleId>,
+) -> io::Result<()> {
+    let dat = fs::File::options().read(true).write(true).open(dat_path)?;
+    let read_at = |buf: &mut [u8], at| read_exact_at(&dat, buf, at).map_err(VolumeError::Io);
+    let (mut restored, mut lost) = (0, 0);
+    walk_live_needles(ecx_path, deleted, |id, offset, size| {
+        let offset = offset.to_actual_offset();
+        let mut n = Needle {
+            id,
+            ..Needle::default()
+        };
+        let damage = match read_needle_with(read_at, &mut n, offset, size, version) {
+            Ok(()) if n.id == id => return Ok(()),
+            // The checksum does not cover the header.
+            Ok(()) => format!("its record has the id {}", n.id),
+            Err(e) if is_skippable_needle_read_error(&e) => e.to_string(),
+            Err(e) => return Err(io::Error::other(format!("read needle {id}: {e}"))),
+        };
+        let runtime = tokio::runtime::Handle::current();
+        let (record, error) = match runtime.block_on(read_ec_needle_record(state, vid, id)) {
+            Ok(Ok((n, record))) if n.id == id => (Some(record), None),
+            // The cookie beside the id may be wrong as well.
+            Ok(Ok((_, record))) => (Some(record), Some(damage.clone())),
+            Ok(Err(EcMiss::Deleted)) => return Ok(()),
+            Ok(Err(miss)) => {
+                return Err(io::Error::other(format!(
+                    "needle {id} is damaged, and the shards are gone: {miss:?}"
+                )));
+            }
+            Err(e) => (None, Some(e.to_string())),
+        };
+        if let Some(e) = error {
+            let checked = runtime.block_on(check_ec_needle_as_encoded(state, vid, id));
+            if let Err(why) = checked {
+                return Err(io::Error::other(format!(
+                    "needle {id} is damaged, and {why}: {e}"
+                )));
+            }
+            tracing::error!(
+                "ec volume {vid}: needle {id} was damaged before it was encoded: {damage}"
+            );
+            lost += 1;
+        }
+        let Some(mut record) = record else {
+            return Ok(());
+        };
+        id.to_bytes(&mut record[COOKIE_SIZE..COOKIE_SIZE + NEEDLE_ID_SIZE]);
+        (&dat).seek(io::SeekFrom::Start(offset as u64))?;
+        (&dat).write_all(&record)?;
+        tracing::warn!(
+            "ec volume {vid}: needle {id} is damaged in a data shard, and restored: {damage}"
+        );
+        restored += 1;
+        Ok(())
+    })?;
+    if restored == 0 {
+        return Ok(());
+    }
+    tracing::info!("ec volume {vid}: restored {restored} needles, {lost} were damaged before");
+    dat.sync_all()
+}
+
+/// `Ok` if the bytes that all shards have of a needle match each other, as they
+/// did when it was encoded. Mirrors Go's `checkEcNeedleAsEncoded`.
+async fn check_ec_needle_as_encoded(
+    state: &Arc<VolumeServerState>,
+    vid: VolumeId,
+    needle_id: NeedleId,
+) -> io::Result<()> {
+    let located = read_from_ec_index(state, vid, needle_id, move |state, lookup| {
+        snapshot_needle(state, vid, needle_id, lookup)
+    });
+    let (snapshot, _) = located
+        .await?
+        .map_err(|miss| io::Error::other(format!("the volume has none: {miss:?}")))?;
+    let cached = snapshot.cached_locations.clone();
+    let locations = refresh_shard_locations(state, vid, &snapshot, cached).await;
+    let map = EcShardMap {
+        locations: &locations,
+        data_shards: snapshot.data_shards as usize,
+        parity_shards: snapshot.parity_shards as usize,
+    };
+    let total_shards = map.data_shards + map.parity_shards;
+    let rs = ReedSolomon::new(map.data_shards, map.parity_shards).map_err(io::Error::other)?;
+    for iv in &snapshot.metas {
+        let permit = EC_RECOVER_SEM
+            .acquire_many((iv.size * total_shards).min(EC_RECOVER_BUDGET) as u32)
+            .await
+            .map(RecoverPermit::new)
+            .map_err(io::Error::other)?;
+        let (bufs, _, _) =
+            gather_ec_shard_intervals(state, *iv, map, &HashSet::new(), total_shards, &permit)
+                .await;
+        let missing: Vec<_> = (0..total_shards).filter(|&id| bufs[id].is_none()).collect();
+        if !missing.is_empty() {
+            return Err(io::Error::other(format!(
+                "shards {missing:?} cannot be read, which may restore it: run ec.rebuild first, or wait for their servers"
+            )));
+        }
+        let bufs: Vec<_> = bufs.into_iter().flatten().collect();
+        if !rs.verify(&bufs).map_err(io::Error::other)? {
+            return Err(io::Error::other(
+                "its shards do not match each other, but could not restore it: delete the file first if it is to be given up",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// `None` when any holder reported the needle deleted. That outranks another

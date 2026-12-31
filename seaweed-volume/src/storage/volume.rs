@@ -119,11 +119,12 @@ impl VolumeError {
 /// during compaction. Anything else (real disk EIO, ERROR_CRC on Windows,
 /// network timeouts, EROFS, etc.) is transient or environmental and must
 /// abort the compaction so an operator notices.
-fn is_skippable_needle_read_error(e: &VolumeError) -> bool {
+pub(crate) fn is_skippable_needle_read_error(e: &VolumeError) -> bool {
     match e {
         VolumeError::Io(io_err) => io_err.kind() == io::ErrorKind::UnexpectedEof,
         VolumeError::Needle(NeedleError::SizeMismatch { .. }) => true,
         VolumeError::Needle(NeedleError::CrcMismatch { .. }) => true,
+        VolumeError::Needle(NeedleError::NoData { .. }) => true,
         VolumeError::Needle(NeedleError::IndexOutOfRange(_)) => true,
         VolumeError::Needle(NeedleError::TailTooShort) => true,
         VolumeError::SizeMismatch => true,
@@ -131,8 +132,28 @@ fn is_skippable_needle_read_error(e: &VolumeError) -> bool {
     }
 }
 
-/// Reports whether the compacted .dat is short of the live bytes the
-/// pre-compaction index snapshot expected.
+/// Whether a compaction keeps the record of a needle whose read failed with `e` as it
+/// is on the disk.
+///
+/// Its data can be wrong in a single bit. As long as the volume has it, a scrub reports
+/// the needle, and a replica can repair it. Without it the needle looks like one that
+/// was deleted, and nothing brings back the lost copy.
+fn keeps_damaged_record(e: &VolumeError, version: Version) -> bool {
+    // The older versions check the data of their last needle when they are loaded.
+    version == VERSION_3
+        && matches!(
+            e,
+            VolumeError::Needle(
+                NeedleError::CrcMismatch { .. }
+                    | NeedleError::NoData { .. }
+                    | NeedleError::IndexOutOfRange(_)
+                    | NeedleError::TailTooShort
+            )
+        )
+}
+
+/// Reports whether the compacted .dat is short of the live bytes that were
+/// copied to it.
 fn exceeds_expected_compacted_size(expected_live_bytes: u64, dst_dat_size: u64) -> bool {
     expected_live_bytes > dst_dat_size
 }
@@ -155,7 +176,8 @@ fn is_live_index_entry(offset: Offset, size: Size) -> bool {
 }
 
 /// Fails when the copy did not account for every live entry of the snapshot,
-/// or the compacted .dat is short of them.
+/// or the compacted .dat is short of the needles that were copied, by their
+/// sizes in the new index.
 fn check_compacted_against_snapshot(
     id: VolumeId,
     snapshot: LiveTally,
@@ -172,18 +194,17 @@ fn check_compacted_against_snapshot(
             id.0, accounted, snapshot.count, copied.count, expired.count, unreadable.count
         ));
     }
-    let expected_live_bytes = snapshot.bytes - dropped_bytes;
-    if exceeds_expected_compacted_size(expected_live_bytes, dst_dat_size) {
+    if exceeds_expected_compacted_size(copied.bytes, dst_dat_size) {
         return Err(format!(
-            "volume {} unexpected new data size: {} does not match expected live content size {} from the pre-compaction snapshot",
-            id.0, dst_dat_size, expected_live_bytes
+            "volume {} unexpected new data size: {} does not match the live content size {} that was copied",
+            id.0, dst_dat_size, copied.bytes
         ));
     }
     Ok(())
 }
 
 /// Read and parse the needle at `offset` through `read_at`.
-fn read_needle_with(
+pub(crate) fn read_needle_with(
     read_at: impl Fn(&mut [u8], u64) -> Result<(), VolumeError>,
     n: &mut Needle,
     offset: i64,
@@ -1583,17 +1604,33 @@ impl CompactionJob {
                 if let VolumeError::Io(ref io_err) = e {
                     self.io_errors.check_read_write_error(Some(io_err));
                 }
-                // Only drop the entry when the failure is one of the well-
-                // known permanent-corruption shapes. A transient disk fault,
-                // a tiered-read timeout, or a Windows hardware error (which
-                // surfaces as a generic Io rather than UnexpectedEof) must
-                // abort so an operator notices, rather than silently
+                // Only go on past the entry when the failure is one of the
+                // well-known permanent-corruption shapes. A transient disk
+                // fault, a tiered-read timeout, or a Windows hardware error
+                // (which surfaces as a generic Io rather than UnexpectedEof)
+                // must abort so an operator notices, rather than silently
                 // compacting away data that might come back on retry.
                 if !is_skippable_needle_read_error(&e) {
                     return Err(VolumeError::Io(io::Error::other(format!(
                         "cannot hydrate needle from file: {}",
                         e
                     ))));
+                }
+                if let Some(record) = self.read_damaged_record(id, offset, size, &e)? {
+                    error!(
+                        volume_id = self.id.0,
+                        key = id.0,
+                        offset = offset.to_actual_offset(),
+                        size = size.0,
+                        error = %e,
+                        "vacuum: keeping damaged needle as it is"
+                    );
+                    copied.add(size);
+                    dst.write_all(&record)?;
+                    dst_cache.wrote(record.len() as u64);
+                    new_nm.put(id, Offset::from_actual_offset(new_offset), size)?;
+                    new_offset += record.len() as i64;
+                    continue;
                 }
                 unreadable.add(size);
                 error!(
@@ -1618,14 +1655,27 @@ impl CompactionJob {
                 );
                 continue;
             }
-            copied.add(size);
 
+            if n.id != id {
+                // The checksum does not cover the header.
+                error!(
+                    volume_id = self.id.0,
+                    key = id.0,
+                    offset = offset.to_actual_offset(),
+                    size = size.0,
+                    found = n.id.0,
+                    "vacuum: the record of the needle has another id, which is put right"
+                );
+                n.id = id;
+            }
             // Write needle to destination
             let bytes = n.write_bytes(version);
             dst.write_all(&bytes)?;
             dst_cache.wrote(bytes.len() as u64);
 
-            // Update new index
+            // write_bytes sets n.size again: damaged flags, which the checksum
+            // does not cover, can make the record shorter than it was.
+            copied.add(n.size);
             new_nm.put(id, Offset::from_actual_offset(new_offset), n.size)?;
             new_offset += bytes.len() as i64;
         }
@@ -1679,6 +1729,30 @@ impl CompactionJob {
         }
 
         Ok(())
+    }
+
+    /// The record of the needle `id` whose read failed with `e` as it is on the disk, but
+    /// for the id, or None if there is none to keep. Mirrors Go's readDamagedRecord.
+    fn read_damaged_record(
+        &self,
+        id: NeedleId,
+        offset: Offset,
+        size: Size,
+        e: &VolumeError,
+    ) -> Result<Option<Vec<u8>>, VolumeError> {
+        if !keeps_damaged_record(e, self.version) {
+            return Ok(None);
+        }
+        let mut record = vec![0u8; get_actual_size(size, self.version) as usize];
+        self.src_dat
+            .read_exact_at(&mut record, offset.to_actual_offset() as u64)?;
+        // The read that failed may have been the one 32GB further on.
+        if Size::from_bytes(&record[COOKIE_SIZE + NEEDLE_ID_SIZE..NEEDLE_HEADER_SIZE]) != size {
+            return Ok(None);
+        }
+        // With another id, the last record of a volume makes it read-only when it is loaded.
+        id.to_bytes(&mut record[COOKIE_SIZE..COOKIE_SIZE + NEEDLE_ID_SIZE]);
+        Ok(Some(record))
     }
 
     /// Replay `.idx` up to the recorded size, as Go's `LoadFromIdx` does, and
@@ -2009,6 +2083,28 @@ impl RemoteDatFile {
             .read_range_blocking(&self.key, offset, buf.len())
             .map_err(io::Error::other)?;
         Self::fill(buf, offset, data)
+    }
+
+    fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.backend, &other.backend) && self.key == other.key
+    }
+
+    /// Checks that a local .dat has the size and the end of this copy.
+    fn same_end(&self, dat: &File) -> io::Result<()> {
+        let size = dat.metadata()?.len();
+        if size != self.file_size {
+            return Err(io::Error::other(format!(
+                "it has {} bytes, and the remote copy {}",
+                size, self.file_size
+            )));
+        }
+        let mut end = vec![0u8; size.min(4096) as usize];
+        let at = size - end.len() as u64;
+        read_exact_at(dat, &mut end, at)?;
+        if self.read_slice(at, end.len())? != end {
+            return Err(io::Error::other("the remote copy is another one"));
+        }
+        Ok(())
     }
 
     /// `read_exact_at` that fails with `TimedOut` once `timeout` passes.
@@ -3484,6 +3580,32 @@ impl Volume {
     /// is `None`, so this selects the same backend `read_dat_slice` would.
     pub(crate) fn remote_dat_file(&self) -> Option<RemoteDatFile> {
         self.io.read().unwrap().remote_dat_file.clone()
+    }
+
+    /// Removes the .dat that an earlier upload left beside the remote copy of a tiered
+    /// volume: one that was to keep it, or that failed after the copy was recorded. The
+    /// remote copy is the only one then, so its end is read and compared first. Mirrors
+    /// Go's Volume.RemoveLeftDat.
+    pub(crate) fn remove_left_dat(&self) -> io::Result<()> {
+        let path = self.dat_path();
+        let dat = match File::open(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            dat => dat?,
+        };
+        let Some(remote) = self.remote_dat_file() else {
+            return Err(io::Error::other("the volume does not read a remote copy"));
+        };
+        remote.same_end(&dat)?;
+        drop(dat);
+        // While the remote copy was read, the volume can have been deleted, and the
+        // file be that of a new one.
+        let _guard = self.data_file_access_control.write_lock();
+        if !self.remote_dat_file().is_some_and(|now| now.is(&remote)) {
+            return Err(io::Error::other(
+                "the volume was deleted or loaded again meanwhile",
+            ));
+        }
+        std::fs::remove_file(&path)
     }
 
     // ---- SuperBlock I/O ----
@@ -15525,13 +15647,13 @@ mod tests {
         }
     }
 
-    /// A needle whose body fails its CRC is dropped from the compacted index,
+    /// A needle that the volume does not have is dropped from the compacted index,
     /// and the drop is counted per collection.
     #[test]
-    fn test_compact_by_index_counts_dropped_crc_damaged_needle() {
+    fn test_compact_by_index_counts_dropped_needle() {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path().to_str().unwrap();
-        let collection = "vacuum_crc_drop";
+        let collection = "vacuum_drop";
         let v = Volume::new(
             dir,
             dir,
@@ -15543,55 +15665,220 @@ mod tests {
             },
         )
         .unwrap();
-        for i in 1..=3u64 {
-            let data = format!("payload-{}", i).into_bytes();
-            let mut n = Needle {
-                id: NeedleId(i),
-                cookie: Cookie(i as u32),
-                data_size: data.len() as u32,
-                data,
-                ..Needle::default()
-            };
-            v.write_needle(&mut n, true, false).unwrap();
-        }
-        v.sync_to_disk().unwrap();
-
-        let nv = {
-            let io = v.io.read().unwrap();
-            io.nm.as_ref().unwrap().get(NeedleId(2)).unwrap().unwrap()
-        };
-        // The first body byte follows the header and the 4-byte DataSize field.
-        let at = nv.offset.to_actual_offset() as u64 + NEEDLE_HEADER_SIZE as u64 + 4;
-        let mut dat = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(v.file_name(".dat"))
+        v.write_needle(&mut status_test_needle(1), true, false)
             .unwrap();
-        let mut b = [0u8; 1];
-        dat.seek(SeekFrom::Start(at)).unwrap();
-        dat.read_exact(&mut b).unwrap();
-        b[0] ^= 0xff;
-        dat.seek(SeekFrom::Start(at)).unwrap();
-        dat.write_all(&b).unwrap();
-        dat.sync_all().unwrap();
+        let past_the_end = Offset::from_actual_offset(1024 * 1024);
+        let mut io = v.io.write().unwrap();
+        let nm = io.nm.as_mut().unwrap();
+        nm.put(NeedleId(2), past_the_end, Size(2048)).unwrap();
+        drop(io);
+        v.sync_to_disk().unwrap();
 
         let dropped =
             crate::metrics::VACUUMING_DROPPED_NEEDLES_COUNTER.with_label_values(&[collection]);
         let before = dropped.get();
         v.compact_by_index(0, 0, |_| true).unwrap();
         assert_eq!(dropped.get() - before, 1);
+    }
 
-        let mut cpx = File::open(v.file_name(".cpx")).unwrap();
-        let mut kept: Vec<u64> = Vec::new();
-        idx::walk_index_file(&mut cpx, 0, |key, _, size| {
-            if !size.is_deleted() {
-                kept.push(key.0);
+    /// A needle that fails its checksum stays in the volume as it is: a scrub goes on
+    /// reporting it, and it can be repaired from another replica. One whose id in the
+    /// header is damaged keeps the id that the index has. Mirrors Go's
+    /// TestCompactKeepsDamagedNeedles.
+    #[test]
+    fn test_compact_keeps_damaged_needles() {
+        let tmp = TempDir::new().unwrap();
+        let v = make_test_volume(tmp.path().to_str().unwrap());
+        for id in 1..=5 {
+            v.write_needle(&mut status_test_needle(id), true, false)
+                .unwrap();
+        }
+        v.delete_needle(&mut status_test_needle(1), false).unwrap();
+        let record = |id: u64| {
+            let nv = {
+                let io = v.io.read().unwrap();
+                io.nm.as_ref().unwrap().get(NeedleId(id)).unwrap()
+            };
+            let nv = nv.expect("the needle is in the index");
+            let offset = nv.offset.to_actual_offset();
+            (
+                v.read_needle_blob(offset, nv.size).unwrap(),
+                offset,
+                nv.size,
+            )
+        };
+        let damage = |id: u64, at: usize| {
+            let (record, offset, _) = record(id);
+            let mut dat = OpenOptions::new()
+                .write(true)
+                .open(v.file_name(".dat"))
+                .unwrap();
+            dat.seek(SeekFrom::Start(offset as u64 + at as u64))
+                .unwrap();
+            dat.write_all(&[!record[at]]).unwrap();
+        };
+        let (intact, _, size) = record(5);
+        damage(5, NEEDLE_HEADER_SIZE + 4); // the last one, which is checked when a volume is loaded
+        damage(3, COOKIE_SIZE + NEEDLE_ID_SIZE - 1);
+        let (damaged, _, _) = record(5);
+        damage(5, COOKIE_SIZE);
+        v.sync_to_disk().unwrap();
+
+        vacuum(&v);
+        assert!(!v.is_read_only());
+        let read = |id: u64| {
+            let mut n = Needle {
+                id: NeedleId(id),
+                ..Needle::default()
+            };
+            v.read_needle(&mut n).map(|_| n.data)
+        };
+        for id in 2..=4 {
+            assert_eq!(read(id).unwrap(), status_test_needle(id).data, "{id}");
+        }
+        let err = read(5).unwrap_err();
+        assert!(
+            matches!(err, VolumeError::Needle(NeedleError::CrcMismatch { .. })),
+            "{err}"
+        );
+        assert!(record(5).0 == damaged, "the record is not the same");
+        let (_, broken) = v.scrub().unwrap();
+        assert!(
+            broken.len() == 1 && broken[0].starts_with("failed to read needle 5"),
+            "{broken:?}"
+        );
+        v.write_needle_blob_and_index(NeedleId(5), &intact, size)
+            .unwrap();
+        assert_eq!(read(5).unwrap(), status_test_needle(5).data);
+    }
+
+    /// The checksum does not cover the flags. Without the one for its name, a needle is
+    /// written shorter than it was, and with one for a TTL that it does not have,
+    /// longer: the index has to point to it, and to all after it. Mirrors Go's
+    /// TestCompactNeedleWithDamagedFlags.
+    #[test]
+    fn test_compact_needle_with_damaged_flags() {
+        use crate::storage::needle::needle::{FLAG_HAS_NAME, FLAG_HAS_TTL};
+        for flags in [0, FLAG_HAS_NAME | FLAG_HAS_TTL] {
+            let tmp = TempDir::new().unwrap();
+            let v = make_test_volume(tmp.path().to_str().unwrap());
+            for id in 1..=4 {
+                let mut n = status_test_needle(id);
+                n.name = b"a name that takes more than the padding".to_vec();
+                n.set_has_name();
+                v.write_needle(&mut n, true, false).unwrap();
             }
-            Ok(())
-        })
+            let nv = {
+                let io = v.io.read().unwrap();
+                io.nm.as_ref().unwrap().get(NeedleId(2)).unwrap().unwrap()
+            };
+            let offset = nv.offset.to_actual_offset() as u64;
+            let flags_at = offset + NEEDLE_HEADER_SIZE as u64 + 4 + 1024;
+            let mut dat = OpenOptions::new()
+                .write(true)
+                .open(v.file_name(".dat"))
+                .unwrap();
+            dat.seek(SeekFrom::Start(flags_at)).unwrap();
+            dat.write_all(&[flags]).unwrap();
+            v.sync_to_disk().unwrap();
+
+            vacuum(&v);
+            for id in 1..=4 {
+                let mut n = Needle {
+                    id: NeedleId(id),
+                    ..Needle::default()
+                };
+                v.read_needle(&mut n).unwrap();
+                assert_eq!(n.data, status_test_needle(id).data, "{flags:#x} {id}");
+            }
+        }
+    }
+
+    /// Without its name the record of the only needle is shorter than the size that the
+    /// old index has for it. That is no short copy. Mirrors Go's
+    /// TestCompactOnlyNeedleWithDamagedFlags.
+    #[test]
+    fn test_compact_only_needle_with_damaged_flags() {
+        let tmp = TempDir::new().unwrap();
+        let v = make_test_volume(tmp.path().to_str().unwrap());
+        let mut n = status_test_needle(1);
+        n.data = b"x".to_vec();
+        n.data_size = 1;
+        n.name = vec![b'n'; 255];
+        n.set_has_name();
+        v.write_needle(&mut n, true, false).unwrap();
+        let nv = {
+            let io = v.io.read().unwrap();
+            io.nm.as_ref().unwrap().get(NeedleId(1)).unwrap().unwrap()
+        };
+        let mut dat = OpenOptions::new()
+            .write(true)
+            .open(v.file_name(".dat"))
+            .unwrap();
+        let offset = nv.offset.to_actual_offset() as u64;
+        dat.seek(SeekFrom::Start(offset + NEEDLE_HEADER_SIZE as u64 + 4 + 1))
+            .unwrap();
+        dat.write_all(&[0]).unwrap();
+        v.sync_to_disk().unwrap();
+
+        vacuum(&v);
+        let mut read = Needle {
+            id: NeedleId(1),
+            ..Needle::default()
+        };
+        v.read_needle(&mut read).unwrap();
+        assert_eq!(read.data, b"x");
+    }
+
+    /// The checksum does not cover the data size either: a needle whose data size is
+    /// damaged to 0 does not become an empty one, it stays damaged. Mirrors Go's
+    /// TestCompactNeedleWithDamagedDataSize.
+    #[test]
+    fn test_compact_needle_with_damaged_data_size() {
+        let tmp = TempDir::new().unwrap();
+        let v = make_test_volume(tmp.path().to_str().unwrap());
+        for id in 1..=20 {
+            let mut n = status_test_needle(id);
+            // The first byte of the data is read as the flags then: 0 is what goes unnoticed.
+            n.data.fill(0);
+            v.write_needle(&mut n, true, false).unwrap();
+        }
+        let entry = || {
+            let io = v.io.read().unwrap();
+            io.nm.as_ref().unwrap().get(NeedleId(2)).unwrap().unwrap()
+        };
+        let mut dat = OpenOptions::new()
+            .write(true)
+            .open(v.file_name(".dat"))
+            .unwrap();
+        dat.seek(SeekFrom::Start(
+            entry().offset.to_actual_offset() as u64 + NEEDLE_HEADER_SIZE as u64,
+        ))
         .unwrap();
-        kept.sort_unstable();
-        assert_eq!(kept, vec![1, 3]);
+        dat.write_all(&[0; DATA_SIZE_SIZE]).unwrap();
+        v.sync_to_disk().unwrap();
+        let check = || {
+            let mut n = Needle {
+                id: NeedleId(2),
+                ..Needle::default()
+            };
+            let err = v.read_needle(&mut n).unwrap_err();
+            assert!(
+                matches!(err, VolumeError::Needle(NeedleError::NoData { .. })),
+                "{err}"
+            );
+            let (_, broken) = v.scrub().unwrap();
+            assert!(
+                broken.len() == 1 && broken[0].starts_with("failed to read needle 2 "),
+                "{broken:?}"
+            );
+            let nv = entry();
+            v.read_needle_blob(nv.offset.to_actual_offset(), nv.size)
+                .unwrap()
+        };
+        let damaged = check();
+        vacuum(&v);
+        assert!(check() == damaged, "the record is not the same");
     }
 
     /// The needle map's max_needle_end accumulator must let volume.load

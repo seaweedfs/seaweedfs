@@ -17,6 +17,7 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/stretchr/testify/assert"
@@ -1056,4 +1057,24 @@ func TestPostPolicyBucketHandlerIgnoresUnsignedHeaders(t *testing.T) {
 			assert.Equal(t, v, string(entry.Extended[k]), k)
 		}
 	})
+}
+
+// The date field of a form says when it was signed only if the signed policy has it, too.
+func TestFormSignedAt(t *testing.T) {
+	fields := http.Header{"X-Amz-Date": {"20261231T115000Z"}, "X-Amz-Credential": {"key/20261230/us-east-1/s3/aws4_request"}}
+	for _, tc := range []struct {
+		conditions string
+		fields     http.Header
+		want       string
+	}{
+		{`{"x-amz-date":"20261231T115000Z"}`, fields, "2026-12-31T11:50:00Z"},
+		{`["eq","$X-Amz-Date","20261231T115000Z"]`, fields, "2026-12-31T11:50:00Z"},
+		{`["starts-with","$x-amz-date",""]`, fields, "2026-12-30T00:00:00Z"},
+		{``, fields, "2026-12-30T00:00:00Z"},
+		{``, http.Header{"Signature": {"sig"}, "Awsaccesskeyid": {"key"}}, "0001-01-01T00:00:00Z"},
+	} {
+		form, err := policy.ParsePostPolicyForm(`{"expiration":"2030-01-01T00:00:00.000Z","conditions":[` + tc.conditions + `]}`)
+		require.NoError(t, err)
+		assert.Equal(t, tc.want, formSignedAt(tc.fields, form).Format(time.RFC3339), tc.conditions)
+	}
 }

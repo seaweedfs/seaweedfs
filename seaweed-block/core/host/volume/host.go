@@ -388,7 +388,7 @@ func New(cfg Config) (*Host, error) {
 	var conn *grpc.ClientConn
 	if !cfg.Named {
 		var err error
-		if conn, err = link.DialMaster(cfg.MasterAddr, cfg.MasterTLS, link.MasterReconnect()); err != nil {
+		if conn, err = link.DialMaster(cfg.MasterAddr, cfg.MasterTLS, link.MasterReconnect()...); err != nil {
 			return nil, fmt.Errorf("volume.New: dial master %q: %w", cfg.MasterAddr, err)
 		}
 	}
@@ -928,6 +928,18 @@ func (h *Host) IsSuperseded(selfReplicaID string, selfEpoch, selfEV uint64) bool
 		return false
 	}
 	return other.Epoch > selfEpoch || other.Epoch == selfEpoch && other.EndpointVersion > selfEV
+}
+
+// AnotherIsPrimary reports whether the newest line that the master gave this
+// process names another one as the volume's primary. A process that has just
+// started was given none that it may act on: it can be the primary, restarted.
+// The line of the process before it counts too, although it is not adopted: an
+// older line that names another primary does not outlast it.
+func (h *Host) AnotherIsPrimary() bool {
+	other := h.LastOtherLine()
+	h.epochStartRetryMu.Lock()
+	defer h.epochStartRetryMu.Unlock()
+	return other != nil && other.Epoch == h.seenEpoch && other.EndpointVersion == h.seenEndpointVersion
 }
 
 // ProjectionView returns the AdapterProjectionView that bridges

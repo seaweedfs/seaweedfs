@@ -32,7 +32,8 @@ import (
 //	isDeleted, deleteEpoch,     cross: they change what a later flush, rename or unlink does.
 //	isRenamed, nameTaken,
 //	linkRefresh, linkedAt
-//	truncatedBy                 dropped: only an unpublished create goes by it, which does not cross.
+//	truncatedBy, createFlags,   dropped: only an unpublished create goes by them, which does not cross.
+//	createdIn
 //	contentType                 crosses: the mime the next flush stamps.
 //	sinceBase                   crosses its scalars (truncatedTo, rewrote) when it still marks the
 //	                            current base; empty of failed-flush folds, sent chunks and sent
@@ -69,6 +70,7 @@ import (
 //	wfs, entryLock, remoteInstallMu, pageWrites, givenUp, attrChanges, mirrorFile
 //	                            rebuilt: process-local; the counters only compare against themselves.
 //	openedToWrite               rebuilt: as if opened now, when a flush does not follow a rename.
+//	opensToWrite                dropped: counts requests under way.
 //	dirSaved                    dropped: the export is refused while a directory's times are still to
 //	                            be saved, so a flush after it has nothing to wait for.
 //	takenOver                   rebuilt: set on import.

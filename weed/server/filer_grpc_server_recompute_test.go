@@ -181,6 +181,7 @@ func TestRecomputeLatestDeleteAcrossNullMarker(t *testing.T) {
 				store.entries[dir+"/"+name] = newFileEntry(dir+"/"+name, uint64(i+11))
 			}
 			store.entries[dir+"/v_null"].Attr.Mtime = markerTime
+			store.entries[dir+"/v_null"].Extended = map[string][]byte{s3_constants.ExtDeleteMarkerKey: []byte("true")}
 			swapNotificationQueue(t, &captureQueue{})
 			server := &FilerServer{filer: newRenameTestFiler(t, store)}
 			for _, step := range []struct{ remove, want string }{{c, b}, {b, a}, {a, "v_null"}} {
@@ -739,5 +740,50 @@ func TestGuardedRecomputeLatestHoldsThePointer(t *testing.T) {
 	<-store.done
 	if got := string(findTestEntry(t, store.renameTestStore, dir).Extended["latest-file"]); got != "v_null" {
 		t.Fatalf("latest = %q, want the v_null written meanwhile", got)
+	}
+}
+
+// The keys "obj" and "obj.versions/x" share a folder: an object below the folder is
+// not a version of "obj", whatever its name.
+func TestRecomputeLatestPassesOverObjectsOfOtherKeys(t *testing.T) {
+	const dir = "/buckets/b/obj.versions"
+	const key = s3_constants.ExtLatestVersionFileNameKey
+	id := func(ts int64) string { return fmt.Sprintf("%016x%016x", math.MaxInt64-ts, 0) }
+	older, latest, other := id(1700000000e9), id(1700000100e9), id(1700000200e9)
+	for _, tc := range []struct{ name, kept, want string }{
+		{"an older version is next", "v_" + older, "v_" + older},
+		{"no version is left", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newRenameTestStore()
+			pointer := newDirectoryEntry(dir, 10)
+			pointer.Extended = map[string][]byte{key: []byte("v_" + latest)}
+			store.entries[dir] = pointer
+			for i, name := range []string{"x", "v_null", "v_foo", "v_" + other} {
+				entry := newFileEntry(dir+"/"+name, uint64(i+11))
+				entry.Attr.Mtime = time.Unix(1700000300, 0)
+				entry.Extended = map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null")}
+				store.entries[dir+"/"+name] = entry
+			}
+			for i, version := range []string{older, latest} {
+				if name := "v_" + version; version == latest || name == tc.kept {
+					entry := newFileEntry(dir+"/"+name, uint64(i+21))
+					entry.Attr.Mtime = time.Unix(1700000000, 0)
+					entry.Extended = map[string][]byte{s3_constants.ExtVersionIdKey: []byte(version)}
+					store.entries[dir+"/"+name] = entry
+				}
+			}
+			swapNotificationQueue(t, &captureQueue{})
+			server := &FilerServer{filer: newRenameTestFiler(t, store)}
+			if _, err := server.applyObjectMutation(t.Context(), &filer_pb.ObjectMutation{
+				Type: filer_pb.ObjectMutation_RECOMPUTE_LATEST, Directory: "/buckets/b", Name: "obj.versions",
+				Recompute: &filer_pb.Recompute{ScanDir: dir, NameToKey: key, ExcludeName: "v_" + latest, OnlyIfCurrentName: "v_" + latest},
+			}, false, nil); err != nil {
+				t.Fatal(err)
+			}
+			if got := string(findTestEntry(t, store, dir).Extended[key]); got != tc.want {
+				t.Fatalf("latest = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

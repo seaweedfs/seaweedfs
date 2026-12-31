@@ -77,13 +77,13 @@ func TestPolicyVariableSubstitution(t *testing.T) {
 		},
 	}
 
-	result, err := iamManager.policyEngine.Evaluate(ctx, "", evalCtx, []string{"DynamicUserPolicy"})
+	result, err := iamManager.policyEngine.Evaluate(ctx, "", evalCtx, []string{"DynamicUserPolicy"}, nil)
 	require.NoError(t, err)
 	assert.Equal(t, policy.EffectAllow, result.Effect, "Alice should be allowed to access her own folder")
 
 	// Test that alice cannot access bob's folder
 	evalCtx.Resource = "arn:aws:s3:::mybucket/bob/file.txt"
-	result, err = iamManager.policyEngine.Evaluate(ctx, "", evalCtx, []string{"DynamicUserPolicy"})
+	result, err = iamManager.policyEngine.Evaluate(ctx, "", evalCtx, []string{"DynamicUserPolicy"}, nil)
 	require.NoError(t, err)
 	assert.Equal(t, policy.EffectDeny, result.Effect, "Alice should NOT be allowed to access Bob's folder")
 }
@@ -231,7 +231,7 @@ func TestMultipleConditionOperators(t *testing.T) {
 				},
 			}
 
-			result, err := iamManager.policyEngine.Evaluate(ctx, "", evalCtx, []string{"ComplexConditionPolicy"})
+			result, err := iamManager.policyEngine.Evaluate(ctx, "", evalCtx, []string{"ComplexConditionPolicy"}, nil)
 			require.NoError(t, err)
 			assert.Equal(t, tt.expectedEffect, result.Effect)
 		})

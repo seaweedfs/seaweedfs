@@ -730,7 +730,7 @@ func TestEmbeddedIamDeleteUserPolicy(t *testing.T) {
 	form := url.Values{}
 	form.Set("Action", "DeleteUserPolicy")
 	form.Set("UserName", "TestUser")
-	form.Set("PolicyName", "TestPolicy")
+	form.Set("PolicyName", "TestUser_policy") // as ListUserPolicies names it
 
 	req, _ := http.NewRequest("POST", "/", nil)
 	req.PostForm = form
@@ -754,6 +754,71 @@ func TestEmbeddedIamDeleteUserPolicy(t *testing.T) {
 
 	// Verify actions/policy was cleared
 	assert.Nil(t, api.mockConfig.Identities[0].Actions, "Actions should be cleared")
+}
+
+// The delete of an access key or a policy that is not there is an error, and changes
+// nothing. That of a policy took the actions away that the user had from s3.configure.
+func TestEmbeddedIamDeleteOfWhatIsNotThere(t *testing.T) {
+	api := NewEmbeddedIamApiForTest()
+	config := &iam_pb.S3ApiConfiguration{
+		Identities: []*iam_pb.Identity{
+			{Name: "configured", Actions: []string{"Read", "Write"}, Credentials: []*iam_pb.Credential{{AccessKey: "AKIATESTFAKEKEY00001", SecretKey: "secret"}}},
+			{Name: "with-policy"},
+		},
+		Groups: []*iam_pb.Group{{Name: "group"}},
+	}
+	document := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:Get*","Resource":"arn:aws:s3:::b/*"}]}`
+	_, iamErr := api.PutUserPolicy(config, url.Values{"UserName": {"with-policy"}, "PolicyName": {"p"}, "PolicyDocument": {document}})
+	require.Nil(t, iamErr)
+	_, iamErr = api.PutGroupPolicy(config, url.Values{"GroupName": {"group"}, "PolicyName": {"p"}, "PolicyDocument": {document}})
+	require.Nil(t, iamErr)
+	require.NotEmpty(t, config.Identities[1].Actions)
+	before := proto.Clone(config).(*iam_pb.S3ApiConfiguration)
+
+	do := map[string]func(url.Values) *iamError{
+		"DeleteAccessKey": func(v url.Values) *iamError { _, err := api.DeleteAccessKey(config, v); return err },
+		"ListAccessKeys":  func(v url.Values) *iamError { _, err := api.ListAccessKeys(config, v); return err },
+		"DeleteUserPolicy": func(v url.Values) *iamError {
+			_, err := api.DeleteUserPolicy(config, v, func() error { return nil })
+			return err
+		},
+		"DeleteGroupPolicy": func(v url.Values) *iamError { _, err := api.DeleteGroupPolicy(config, v); return err },
+	}
+	for _, tc := range []struct {
+		action string
+		values url.Values
+	}{
+		{"DeleteAccessKey", url.Values{"UserName": {"configured"}, "AccessKeyId": {"AKIATESTFAKEKEY99999"}}},
+		{"DeleteAccessKey", url.Values{"UserName": {"with-policy"}, "AccessKeyId": {"AKIATESTFAKEKEY00001"}}},
+		{"DeleteAccessKey", url.Values{"UserName": {"nobody"}, "AccessKeyId": {"AKIATESTFAKEKEY00001"}}},
+		{"ListAccessKeys", url.Values{"UserName": {"nobody"}}},
+		{"DeleteUserPolicy", url.Values{"UserName": {"configured"}, "PolicyName": {"p"}}},
+		{"DeleteUserPolicy", url.Values{"UserName": {"with-policy"}, "PolicyName": {"q"}}},
+		{"DeleteUserPolicy", url.Values{"UserName": {"with-policy"}, "PolicyName": {"with-policy_policy"}}},
+		{"DeleteGroupPolicy", url.Values{"GroupName": {"group"}, "PolicyName": {"q"}}},
+	} {
+		iamErr := do[tc.action](tc.values)
+		require.NotNil(t, iamErr, "%s %v", tc.action, tc.values)
+		require.Equal(t, iam.ErrCodeNoSuchEntityException, iamErr.Code, "%s %v", tc.action, tc.values)
+		require.True(t, proto.Equal(before, config), "%s %v changed the configuration", tc.action, tc.values)
+	}
+
+	for _, tc := range []struct {
+		action string
+		values url.Values
+	}{
+		{"DeleteAccessKey", url.Values{"UserName": {"configured"}, "AccessKeyId": {"AKIATESTFAKEKEY00001"}}},
+		{"DeleteUserPolicy", url.Values{"UserName": {"configured"}, "PolicyName": {"configured_policy"}}},
+		{"DeleteUserPolicy", url.Values{"UserName": {"with-policy"}, "PolicyName": {"p"}}},
+		{"DeleteGroupPolicy", url.Values{"GroupName": {"group"}, "PolicyName": {"p"}}},
+	} {
+		require.Nil(t, do[tc.action](tc.values), "%s %v", tc.action, tc.values)
+		require.NotNil(t, do[tc.action](tc.values), "%s %v again", tc.action, tc.values)
+	}
+	for _, ident := range config.Identities {
+		require.Empty(t, ident.Actions, ident.Name)
+		require.Empty(t, ident.Credentials, ident.Name)
+	}
 }
 
 // TestEmbeddedIamDeleteUserPolicyUserNotFound tests error when user doesn't exist

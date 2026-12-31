@@ -58,3 +58,38 @@ func TestPolicyVariableNamesIgnoreCase(t *testing.T) {
 		}
 	}
 }
+
+// A key with an empty list is like a missing one to an operator without a set
+// qualifier. With ForAllValues every value of an empty list matches, and with
+// ForAnyValue none does.
+func TestConditionsOnAnEmptyList(t *testing.T) {
+	engine := newMemoryPolicyEngine(t)
+	matches := func(operator string, requestContext map[string]interface{}) bool {
+		block := map[string]map[string]interface{}{operator: {"oidc:groups": "staff"}}
+		return engine.matchesConditions(block, &EvaluationContext{RequestContext: requestContext})
+	}
+	for operator, want := range map[string]bool{
+		"StringEquals":                 false,
+		"StringLike":                   false,
+		"StringNotEquals":              true,
+		"StringNotLike":                true,
+		"StringNotEqualsIgnoreCase":    true,
+		"StringNotEqualsIfExists":      true,
+		"ForAllValues:StringEquals":    true,
+		"ForAllValues:StringNotEquals": true,
+		"ForAnyValue:StringEquals":     false,
+		"ForAnyValue:StringNotEquals":  false,
+	} {
+		for _, list := range []interface{}{[]string{}, []interface{}{}} {
+			if got := matches(operator, map[string]interface{}{"oidc:groups": list}); got != want {
+				t.Errorf("%s on an empty %T: got %v, want %v", operator, list, got, want)
+			}
+		}
+		if strings.HasPrefix(operator, "For") {
+			continue
+		}
+		if got := matches(operator, map[string]interface{}{}); got != want {
+			t.Errorf("%s without the key: got %v, want %v as on an empty list", operator, got, want)
+		}
+	}
+}

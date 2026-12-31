@@ -686,6 +686,14 @@ type swappedNamesRow struct { // extra now called name, name called title; writt
 	Name  string `parquet:"name,id(3),optional"`
 }
 
+// mergeSortedInOneFile is mergeParquetFilesSorted's one output file.
+func mergeSortedInOneFile(client filer_pb.SeaweedFilerClient, entries []iceberg.ManifestEntry, eqGroups []equalityDeleteGroup, schema *iceberg.Schema,
+	plan *compactionRewritePlan, lineage bool, identity ...int) (data []byte, err error) {
+	_, err = mergeParquetFilesSorted(context.Background(), client, "test-bucket", "ns/tbl", compactionBin{Entries: entries}, nil, nil, eqGroups, schema,
+		plan, 0, lineage, 0, func(p mergedPiece) error { data = p.data; return nil }, identity...)
+	return data, err
+}
+
 // newRenamedColumnsSchema is the table once its columns id=2 and id=3 were renamed name -> title and extra -> name.
 func newRenamedColumnsSchema(third iceberg.NestedField) *iceberg.Schema {
 	return iceberg.NewSchema(1,
@@ -709,9 +717,8 @@ func TestMergeParquetFilesByFieldID(t *testing.T) {
 			data, _, err := mergeParquetFiles(context.Background(), client, "test-bucket", "ns/tbl", entries, nil, nil, eqGroups, schema, 0, lineage, identity...)
 			return data, err
 		}
-		data, _, err := mergeParquetFilesSorted(context.Background(), client, "test-bucket", "ns/tbl", entries, nil, nil, eqGroups, schema,
-			&compactionRewritePlan{strategy: "sort", sortFields: []compactionSortField{{path: "id"}}, spillDir: t.TempDir()}, 0, lineage, identity...)
-		return data, err
+		return mergeSortedInOneFile(client, entries, eqGroups, schema,
+			&compactionRewritePlan{strategy: "sort", sortFields: []compactionSortField{{path: "id"}}, spillDir: t.TempDir()}, lineage, identity...)
 	}
 	for _, mode := range []struct {
 		name            string
@@ -951,9 +958,9 @@ func TestMergeParquetFilesSortedByARenamedColumn(t *testing.T) {
 		fs, client := startFakeFiler(t)
 		putDataFileRows(t, fs, "a.parquet", []narrowSchemaRow{{1, "c"}, {2, "a"}})
 		putDataFileRows(t, fs, "b.parquet", []swappedNamesRow{{"b", 3, "x"}})
-		data, _, err := mergeParquetFilesSorted(context.Background(), client, "test-bucket", "ns/tbl",
-			[]iceberg.ManifestEntry{schemaFileEntry(t, "data/a.parquet", 2), schemaFileEntry(t, "data/b.parquet", 1)}, nil, nil, nil, schema,
-			&compactionRewritePlan{strategy: "sort", sortFields: []compactionSortField{{path: "title"}}, spillDir: t.TempDir()}, 0, lineage)
+		data, err := mergeSortedInOneFile(client,
+			[]iceberg.ManifestEntry{schemaFileEntry(t, "data/a.parquet", 2), schemaFileEntry(t, "data/b.parquet", 1)}, nil, schema,
+			&compactionRewritePlan{strategy: "sort", sortFields: []compactionSortField{{path: "title"}}, spillDir: t.TempDir()}, lineage)
 		if err != nil {
 			t.Fatal(err)
 		}

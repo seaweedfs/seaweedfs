@@ -1,8 +1,10 @@
 package mount
 
 import (
+	"cmp"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -29,6 +31,10 @@ type InodeToPath struct {
 	// dirPaths indexes the same states by path, so a directory lookup never
 	// goes through the map that holds one full path per inode.
 	dirPaths map[util.FullPath]*dirState
+	// fileInodes has the number a file is stored with, by its inode, if they
+	// differ: another file had that number here, or had the name before. After a
+	// handover also that of a directory, until a lookup tells dirState.
+	fileInodes map[uint64]uint64
 	// wasCachedDirs remembers directories that once held a fully cached
 	// listing. Unlike the flags on dirState it survives invalidation, idle
 	// eviction, and the state drop on kernel Forget, so a lookup can rebuild
@@ -60,6 +66,10 @@ type InodeToPath struct {
 	lostNames      map[uint64]lostName
 	lostNamesSwept time.Time
 	lostNamesKept  bool // see KeepLostNames
+	// changedNames has when another client last renamed what was at a name, or a
+	// request here found it gone; see ChangedLately.
+	changedNames      map[util.FullPath]time.Time
+	changedNamesSwept time.Time
 }
 
 // eventName is what an event calls a file: a name, and the number it is stored with.
@@ -128,14 +138,15 @@ type InodeEntry struct {
 
 type dirState struct {
 	path util.FullPath
-	// fileInode is the number the directory is stored with, as a lookup or
-	// mkdir gave it at fileInodeNs, zero if unknown. Its inode here can be
-	// another: that stays when a new directory takes the name, and a number in
-	// use here is not given twice.
+	// fileInode is the number the directory is stored with, as a lookup, a
+	// mkdir or a rename to path gave it at fileInodeNs, zero if unknown. Its
+	// inode here can be another: that stays when a new directory takes the
+	// name, and a number in use here is not given twice.
 	fileInode          uint64
 	fileInodeNs        int64
 	moves              uint64 // dirMoved when the directory was last known to be at path
 	storedNs           int64  // the commit stamp of its entry as last known, 0 if there is none
+	numberNs           int64  // the last one of an entry with the number fileInode, which a listing need not have
 	isChildrenCached   bool
 	readDirDirect      bool
 	cachedExpiresTime  time.Time
@@ -244,8 +255,10 @@ func NewInodeToPath(root util.FullPath, ttlSec int) *InodeToPath {
 		path2inode:      make(map[util.FullPath]uint64),
 		dirStates:       make(map[uint64]*dirState),
 		dirPaths:        make(map[util.FullPath]*dirState),
+		fileInodes:      make(map[uint64]uint64),
 		wasCachedDirs:   make(map[util.FullPath]uint64),
 		lostNames:       make(map[uint64]lostName),
+		changedNames:    make(map[util.FullPath]time.Time),
 		cacheMetaTtlSec: time.Second * time.Duration(ttlSec),
 	}
 	t.elsewhere, _ = lru.New[eventName, knownElsewhere](maxElsewhere)
@@ -340,7 +353,7 @@ func (i *InodeToPath) EnsurePath(path util.FullPath, isDirectory bool) bool {
 }
 
 func (i *InodeToPath) Lookup(path util.FullPath, unixTime int64, isDirectory bool, isHardlink bool, possibleInode uint64, isLookup bool) uint64 {
-	return i.LookupStored(path, unixTime, isDirectory, isHardlink, possibleInode, isLookup, 0, i.DirMoves())
+	return i.LookupStored(0, path, unixTime, isDirectory, isHardlink, possibleInode, isLookup, 0, i.DirMoves())
 }
 
 // DirMoves is what a request that finds directories notes before it resolves its
@@ -352,10 +365,14 @@ func (i *InodeToPath) DirMoves() uint64 {
 }
 
 // LookupStored is Lookup by an entry with the commit stamp commitTsNs, read since
-// DirMoves was moves, which counts for a directory; see followMoves.
-func (i *InodeToPath) LookupStored(path util.FullPath, unixTime int64, isDirectory bool, isHardlink bool, possibleInode uint64, isLookup bool, commitTsNs int64, moves uint64) uint64 {
+// DirMoves was moves, which counts for a directory; see followMoves. It enters
+// nothing and returns 0 if path has left with the directory dirInode; see hasLeft.
+func (i *InodeToPath) LookupStored(dirInode uint64, path util.FullPath, unixTime int64, isDirectory bool, isHardlink bool, possibleInode uint64, isLookup bool, commitTsNs int64, moves uint64) uint64 {
 	i.Lock()
 	defer i.Unlock()
+	if i.hasLeft(dirInode, path, possibleInode) {
+		return 0
+	}
 	if inode, found := i.path2inode[path]; found && isLookup && !isHardlink && possibleInode != inode {
 		// An inode with other names is a hard-linked file, and this entry is
 		// not: another file has the name now.
@@ -364,11 +381,64 @@ func (i *InodeToPath) LookupStored(path util.FullPath, unixTime int64, isDirecto
 	inode := i.lookup(path, unixTime, isDirectory, isHardlink, possibleInode, isLookup, moves)
 	if d := i.dirStates[inode]; d != nil && isLookup {
 		i.foundDirectory(d, possibleInode, commitTsNs, moves)
+	} else if isLookup {
+		i.noteFileInode(inode, possibleInode)
 	}
 	if isDirectory && isLookup {
 		i.directoryFound(path, inode, possibleInode)
 	}
 	return inode
+}
+
+// hasLeft reports whether what a request found at path, in the directory dirInode,
+// may have moved along with that since: the directory is at another path by now. The
+// events of what is in it come after its own, and may all have been: at its old path,
+// a file would stay for good, and lead to what is there next. One the table still has
+// there is moved by its event, and one stored without a number is taken for that.
+// Without dirInode, nothing tells. Requires the table lock.
+func (i *InodeToPath) hasLeft(dirInode uint64, path util.FullPath, fileInode uint64) bool {
+	if dirInode == 0 {
+		return false
+	}
+	dir, _ := path.DirAndName()
+	// The root is as the mount was given it, maybe with a slash at the end.
+	if _, now := i.pathOf(dirInode); strings.TrimRight(string(now), "/") == strings.TrimRight(dir, "/") {
+		return false
+	}
+	inode, found := i.path2inode[path]
+	if !found || fileInode == 0 {
+		return !found
+	}
+	return i.storedNumber(inode) != fileInode
+}
+
+// storedNumber returns the number inode is stored with, as far as known, else inode.
+// Requires the table lock.
+func (i *InodeToPath) storedNumber(inode uint64) uint64 {
+	if d := i.dirStates[inode]; d != nil && d.fileInode != 0 {
+		return d.fileInode
+	}
+	if number, differs := i.fileInodes[inode]; differs {
+		return number
+	}
+	return inode
+}
+
+// StoredNumber is storedNumber for a caller without the table lock.
+func (i *InodeToPath) StoredNumber(inode uint64) uint64 {
+	i.RLock()
+	defer i.RUnlock()
+	return i.storedNumber(inode)
+}
+
+// noteFileInode notes the number the file inode is stored with. Requires the table
+// lock.
+func (i *InodeToPath) noteFileInode(inode, fileInode uint64) {
+	if fileInode == 0 || fileInode == inode {
+		delete(i.fileInodes, inode)
+	} else {
+		i.fileInodes[inode] = fileInode
+	}
 }
 
 // directoryFound notes that the directory stored with the number fileInode was
@@ -391,13 +461,20 @@ func (i *InodeToPath) directoryFound(path util.FullPath, inode, fileInode uint64
 
 // LookupListed takes the lookup reference of a listed entry. A listing hands
 // out entries it read earlier, maybe from before the name was linked here, so
-// the name stays with the inode that has it.
-func (i *InodeToPath) LookupListed(path util.FullPath, unixTime int64, isDirectory bool, isHardlink bool, possibleInode uint64, commitTsNs int64, moves uint64) uint64 {
+// the name stays with the inode that has it. It takes none and returns 0 if path
+// has left with the directory dirInode; see hasLeft.
+func (i *InodeToPath) LookupListed(dirInode uint64, path util.FullPath, unixTime int64, isDirectory bool, isHardlink bool, possibleInode uint64, commitTsNs int64, moves uint64) uint64 {
 	i.Lock()
 	defer i.Unlock()
+	if i.hasLeft(dirInode, path, possibleInode) {
+		return 0
+	}
 	inode := i.lookup(path, unixTime, isDirectory, isHardlink, possibleInode, true, moves)
 	if d := i.dirStates[inode]; d != nil {
 		d.storedNs = max(d.storedNs, commitTsNs)
+		if d.fileInode == possibleInode {
+			d.numberNs = max(d.numberNs, commitTsNs)
+		}
 	}
 	return inode
 }
@@ -440,8 +517,11 @@ func (i *InodeToPath) FoundDirectory(path util.FullPath, seenNs int64, fileInode
 // foundDirectory requires the table lock.
 func (i *InodeToPath) foundDirectory(d *dirState, fileInode uint64, commitTsNs int64, moves uint64) {
 	i.partFrom(d, fileInode)
+	if d.fileInode != fileInode {
+		d.numberNs = 0
+	}
 	d.fileInode, d.fileInodeNs = fileInode, time.Now().UnixNano()
-	d.storedNs = max(d.storedNs, commitTsNs)
+	d.storedNs, d.numberNs = max(d.storedNs, commitTsNs), max(d.numberNs, commitTsNs)
 	if d.moves < moves {
 		d.moves = moves
 	}
@@ -486,6 +566,8 @@ func (i *InodeToPath) lookup(path util.FullPath, unixTime int64, isDirectory boo
 		}
 		if isDirectory {
 			i.setDirState(inode, &dirState{path: path, fileInode: possibleInode, fileInodeNs: time.Now().UnixNano(), moves: moves})
+		} else {
+			i.noteFileInode(inode, possibleInode)
 		}
 		if i.forgotten != nil {
 			i.forgotten.Remove(inode)
@@ -498,8 +580,8 @@ func (i *InodeToPath) lookup(path util.FullPath, unixTime int64, isDirectory boo
 // LookupHandle takes a lookup reference on inode, the node id of a file handle
 // being decoded, entering it at path when it was forgotten. It reports false,
 // changing nothing, when the inode is forgotten and path is no longer its
-// retained path or now names another inode. commitTsNs and moves are as for
-// LookupStored.
+// retained path or now names another inode. A file has a handle by the number it is
+// stored with. commitTsNs and moves are as for LookupStored.
 func (i *InodeToPath) LookupHandle(path util.FullPath, inode uint64, isDirectory bool, commitTsNs int64, moves uint64) bool {
 	i.Lock()
 	defer i.Unlock()
@@ -508,6 +590,9 @@ func (i *InodeToPath) LookupHandle(path util.FullPath, inode uint64, isDirectory
 		if isDirectory && i.path2inode[path] == inode { // else it was removed or renamed here since
 			if d := i.dirStates[inode]; d != nil {
 				d.storedNs = max(d.storedNs, commitTsNs)
+				if d.fileInode == inode {
+					d.numberNs = max(d.numberNs, commitTsNs)
+				}
 				if d.moves < moves {
 					d.moves = moves
 				}
@@ -527,7 +612,7 @@ func (i *InodeToPath) LookupHandle(path util.FullPath, inode uint64, isDirectory
 	i.path2inode[path] = inode
 	i.inode2path[inode] = &InodeEntry{path: path, nlookup: 1}
 	if isDirectory {
-		i.setDirState(inode, &dirState{path: path, moves: moves, storedNs: commitTsNs})
+		i.setDirState(inode, &dirState{path: path, fileInode: inode, fileInodeNs: time.Now().UnixNano(), moves: moves, storedNs: commitTsNs, numberNs: commitTsNs})
 		i.directoryFound(path, inode, inode)
 	}
 	if i.forgotten != nil {
@@ -682,13 +767,15 @@ func (i *InodeToPath) MoveToCome(inode uint64) bool {
 	return false
 }
 
-// NoteStored notes that the entry of a directory got the commit stamp commitTsNs
-// from a rename made here; see followMoves.
-func (i *InodeToPath) NoteStored(inode uint64, commitTsNs int64) {
+// NoteStored notes that a rename made here gives a directory another name, and its
+// entry the commit stamp commitTsNs: like a lookup of the new name, for
+// laterDirectoryAt and followMoves. fileInode is the number it is stored with, zero
+// if no filer told.
+func (i *InodeToPath) NoteStored(inode, fileInode uint64, commitTsNs int64) {
 	i.Lock()
 	defer i.Unlock()
 	if d := i.dirStates[inode]; d != nil {
-		d.storedNs = max(d.storedNs, commitTsNs)
+		i.foundDirectory(d, cmp.Or(fileInode, d.fileInode), commitTsNs, d.moves)
 	}
 }
 
@@ -1203,6 +1290,31 @@ func (i *InodeToPath) KeepName(path util.FullPath) {
 	delete(i.lostNames, i.path2inode[path])
 }
 
+// NoteChanged notes that another client has renamed what was at path, or that a
+// request here found it gone.
+func (i *InodeToPath) NoteChanged(path util.FullPath) {
+	i.Lock()
+	defer i.Unlock()
+	now := time.Now()
+	if now.Sub(i.changedNamesSwept) > lostNameWait {
+		maps.DeleteFunc(i.changedNames, func(_ util.FullPath, at time.Time) bool { return now.Sub(at) > lostNameWait })
+		i.changedNamesSwept = now
+	}
+	i.changedNames[path] = now
+}
+
+// ChangedLately reports whether NoteChanged was told of path within lostNameWait.
+// Programs on several machines that save through one temporary name rename the next
+// file as well before the event of that is here. The kernel looks a name up a second
+// time where the file it found has lost it, and not a third: so what the cache has at
+// the name is asked for on the filer.
+func (i *InodeToPath) ChangedLately(path util.FullPath) bool {
+	i.RLock()
+	defer i.RUnlock()
+	at, found := i.changedNames[path]
+	return found && time.Since(at) <= lostNameWait
+}
+
 // LostNameSince reports whether path is not the inode's, or the inode lost a
 // name to another client at since or later.
 func (i *InodeToPath) LostNameSince(inode uint64, path util.FullPath, since time.Time) bool {
@@ -1305,6 +1417,16 @@ func (i *InodeToPath) RemovePath(path util.FullPath, onStillReferenced func(inod
 func (i *InodeToPath) NoteRemoved(path util.FullPath, entry *filer_pb.Entry, tsNs int64, onStillReferenced func(inode uint64)) {
 	i.Lock()
 	defer i.Unlock()
+	fileInode := entry.GetAttributes().GetInode()
+	i.noteRemoved(path, entry, tsNs, onStillReferenced)
+	// A later directory can have kept the name from it, see MoveDirectory.
+	if at, noted := i.elsewhere.Peek(eventName{path, fileInode}); noted && fileInode != 0 && i.path2inode[at.path] == at.inode {
+		i.noteRemoved(at.path, entry, tsNs, onStillReferenced)
+	}
+}
+
+// noteRemoved requires the table lock.
+func (i *InodeToPath) noteRemoved(path util.FullPath, entry *filer_pb.Entry, tsNs int64, onStillReferenced func(inode uint64)) {
 	i.removedNames.Add(path, entry)
 	inode, found := i.path2inode[path]
 	if !found || i.laterDirectoryAt(path, entry.GetAttributes().GetInode(), tsNs) {
@@ -1335,6 +1457,13 @@ func (i *InodeToPath) RemovedFrom(path util.FullPath, inode uint64, found func(e
 	}
 }
 
+// IsDirectory reports whether inode is that of a directory.
+func (i *InodeToPath) IsDirectory(inode uint64) bool {
+	i.RLock()
+	defer i.RUnlock()
+	return i.dirStates[inode] != nil
+}
+
 // IsOtherDirectory reports whether the directory last seen by inode is not the
 // one stored with the number fileInode.
 func (i *InodeToPath) IsOtherDirectory(inode, fileInode uint64) bool {
@@ -1345,12 +1474,27 @@ func (i *InodeToPath) IsOtherDirectory(inode, fileInode uint64) bool {
 }
 
 // laterDirectoryAt reports whether a lookup found another directory at path than
-// the one stored with the number fileInode, which an event of tsNs is about. One
-// seen long before tells nothing: the name can have changed hands without a
-// lookup here. Requires the table lock.
+// the one stored with the number fileInode, which an event of tsNs is about, or a
+// rename brought it there. One seen there long before tells nothing: the name can
+// have changed hands without a lookup here. Requires the table lock.
 func (i *InodeToPath) laterDirectoryAt(path util.FullPath, fileInode uint64, tsNs int64) bool {
 	d := i.dirStateOf(path)
 	return d != nil && d.fileInode != 0 && fileInode != 0 && d.fileInode != fileInode && tsNs < d.fileInodeNs+int64(clockSlack)
+}
+
+// directoryStoredAfter reports whether path has another directory than the one stored
+// with the number fileInode, and the filer stored it after tsNs, a commit stamp as
+// well: this needs no clockSlack. Requires the table lock.
+func (i *InodeToPath) directoryStoredAfter(path util.FullPath, fileInode uint64, tsNs int64) bool {
+	d := i.dirStateOf(path)
+	return d != nil && d.fileInode != 0 && d.fileInode != fileInode && tsNs != 0 && tsNs < d.numberNs
+}
+
+// DirectoryStoredAfter is directoryStoredAfter for a caller without the table lock.
+func (i *InodeToPath) DirectoryStoredAfter(path util.FullPath, fileInode uint64, tsNs int64) bool {
+	i.RLock()
+	defer i.RUnlock()
+	return i.directoryStoredAfter(path, fileInode, tsNs)
 }
 
 // RemoveAlias drops a name only while its inode keeps another one, returning
@@ -1458,7 +1602,9 @@ const clockSlack = time.Second
 // that one stays, and moved is false. One seen long before tells nothing: the
 // name can have changed hands without a lookup here. targetInode had the new
 // name before, and lost it. renamedNs is the commit stamp of the entry at the new
-// name, 0 from a filer that stamps none.
+// name, 0 from a filer that stamps none. If the filer stored another directory
+// there after that, the renamed one has left the new name again: its inode stays
+// where it is, for the event that tells how it left.
 func (i *InodeToPath) MoveDirectory(inode uint64, sourcePath, targetPath util.FullPath, fileInode uint64, tsNs, renamedNs int64) (targetInode uint64, moved bool) {
 	i.Lock()
 	defer i.Unlock()
@@ -1468,14 +1614,29 @@ func (i *InodeToPath) MoveDirectory(inode uint64, sourcePath, targetPath util.Fu
 	if i.laterDirectoryAt(sourcePath, fileInode, tsNs) {
 		return 0, false
 	}
+	removed, _ := i.removedNames.Peek(targetPath)
+	wasRemoved := fileInode != 0 && removed.GetAttributes().GetInode() == fileInode
+	if fileInode != 0 && i.directoryStoredAfter(targetPath, fileInode, renamedNs) {
+		if at := cmp.Or(inode, i.forgottenInodes[sourcePath]); at != 0 {
+			i.elsewhere.Add(eventName{targetPath, fileInode}, knownElsewhere{sourcePath, at})
+		}
+		if wasRemoved {
+			i.removedNames.Add(sourcePath, removed)
+			i.directoryFound(sourcePath, inode, fileInode)
+		}
+		return 0, true
+	}
 	if !i.joinSeenDirectory(sourcePath, targetPath, fileInode) {
 		_, targetInode = i.movePath(sourcePath, targetPath, inode)
 	}
 	if d := i.dirStates[inode]; d != nil {
 		d.storedNs = max(d.storedNs, renamedNs)
+		if d.fileInode == fileInode {
+			d.fileInodeNs, d.numberNs = max(d.fileInodeNs, tsNs), max(d.numberNs, renamedNs)
+		}
 	}
 	// It can have been removed from the new name before it came to have that here.
-	if removed, _ := i.removedNames.Peek(targetPath); fileInode != 0 && removed.GetAttributes().GetInode() == fileInode {
+	if wasRemoved {
 		i.directoryFound(targetPath, inode, fileInode)
 	}
 	// Not one that went along with a directory above it: that has left its name.
@@ -1564,7 +1725,7 @@ func (i *InodeToPath) passOnName(forgotten uint64, d *dirState, path util.FullPa
 	state := i.dirStates[heir]
 	state.sameAs, state.heldAs = 0, d.heldAs[1:]
 	state.subdirCount = d.subdirCount
-	state.fileInodeNs, state.moves, state.storedNs = d.fileInodeNs, d.moves, d.storedNs
+	state.fileInodeNs, state.moves, state.storedNs, state.numberNs = d.fileInodeNs, d.moves, d.storedNs, d.numberNs
 	for _, inode := range state.heldAs {
 		i.dirStates[inode].sameAs = heir
 	}
@@ -1744,6 +1905,7 @@ func (i *InodeToPath) Forget(inode, nlookup uint64, onRelease func(inode uint64)
 				i.passOnName(inode, d, path.path)
 			}
 			delete(i.lostNames, inode)
+			delete(i.fileInodes, inode)
 		} else {
 			glog.V(4).Infof("kernel forget but nlookup not zero: inode %d path %v nlookup %d", inode, path.path, path.nlookup)
 		}

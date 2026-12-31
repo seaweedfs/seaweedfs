@@ -24,11 +24,11 @@ import (
 
 // isSkippableNeedleReadError returns true when a needle read failed because
 // the on-disk bytes are unreadable in a permanent way (offset past EOF, header
-// corruption, CRC mismatch, malformed v2/v3/v4 fields). Vacuum can safely drop
-// such entries during compaction. Anything else (real disk EIO on Unix,
-// ERROR_CRC / ERROR_IO_DEVICE on Windows, network timeouts, EROFS, etc.) is
-// transient or environmental and must abort the compaction so an operator
-// notices, rather than silently dropping recoverable data.
+// corruption, CRC mismatch, malformed v2/v3/v4 fields). Compaction goes on past
+// such entries. Anything else (real disk EIO on Unix, ERROR_CRC /
+// ERROR_IO_DEVICE on Windows, network timeouts, EROFS, etc.) is transient or
+// environmental and must abort the compaction so an operator notices, rather
+// than silently dropping recoverable data.
 func isSkippableNeedleReadError(err error) bool {
 	if err == nil {
 		return false
@@ -38,6 +38,31 @@ func isSkippableNeedleReadError(err error) bool {
 		errors.Is(err, needle.ErrorSizeMismatch) ||
 		errors.Is(err, needle.ErrorSizeInvalid) ||
 		errors.Is(err, needle.ErrorCorrupted)
+}
+
+// readDamagedRecord returns the record of the needle key whose read failed with readErr
+// as it is on the disk, but for the id, or nil if there is none to keep: its end is not known unless the
+// header has the size that the index has.
+//
+// A compaction keeps such a record. Its data can be wrong in a single bit. As long as
+// the volume has it, a scrub reports the needle, and a replica can repair it. Without it
+// the needle looks like one that was deleted, and nothing brings back the lost copy.
+func readDamagedRecord(dat backend.BackendStorageFile, version needle.Version, key NeedleId, offset int64, size Size, readErr error) ([]byte, error) {
+	// The older versions check the data of their last needle when they are loaded.
+	if !errors.Is(readErr, needle.ErrorCorrupted) || version != needle.Version3 || size.IsDeleted() {
+		return nil, nil
+	}
+	record, err := needle.ReadNeedleBlob(dat, offset, size, version)
+	if err != nil {
+		return nil, err
+	}
+	header := new(needle.Needle)
+	if header.ParseNeedleHeader(record); header.Size != size {
+		return nil, nil
+	}
+	// With another id, the last record of a volume makes it read-only when it is loaded.
+	NeedleIdToBytes(record[CookieSize:CookieSize+NeedleIdSize], key)
+	return record, nil
 }
 
 // isVacuumTtlExpired applies the volume TTL when the volume has one, and
@@ -53,7 +78,7 @@ func isVacuumTtlExpired(n *needle.Needle, volumeTtl *needle.TTL, now time.Time) 
 }
 
 // exceedsExpectedCompactedSize reports whether the compacted .dat is short of
-// the live bytes the pre-compaction index snapshot expected.
+// the live bytes that were copied to it.
 func exceedsExpectedCompactedSize(expectedLiveBytes uint64, dstDatSize int64) bool {
 	return expectedLiveBytes > uint64(dstDatSize)
 }
@@ -106,16 +131,16 @@ func liveDatSize(nm *needle_map.MemDb, version needle.Version) (total int64) {
 }
 
 // checkCompactedAgainstSnapshot fails when the copy did not account for
-// every live entry of the snapshot, or the compacted .dat is short of them.
+// every live entry of the snapshot, or the compacted .dat is short of the
+// needles that were copied, by their sizes in the new index.
 func checkCompactedAgainstSnapshot(vid needle.VolumeId, snapshot, copied, expired, unreadable liveTally, dstDatSize int64) error {
 	if copied.count+expired.count+unreadable.count != snapshot.count || expired.bytes+unreadable.bytes > snapshot.bytes {
 		return fmt.Errorf("volume %s compaction accounted for %d of %d live index entries (%d copied, %d expired, %d unreadable)",
 			vid, copied.count+expired.count+unreadable.count, snapshot.count, copied.count, expired.count, unreadable.count)
 	}
-	expectedLiveBytes := snapshot.bytes - expired.bytes - unreadable.bytes
-	if exceedsExpectedCompactedSize(expectedLiveBytes, dstDatSize) {
-		return fmt.Errorf("volume %s unexpected new data size: %d does not match expected live content size %d from the pre-compaction snapshot",
-			vid, dstDatSize, expectedLiveBytes)
+	if exceedsExpectedCompactedSize(copied.bytes, dstDatSize) {
+		return fmt.Errorf("volume %s unexpected new data size: %d does not match the live content size %d that was copied",
+			vid, dstDatSize, copied.bytes)
 	}
 	return nil
 }
@@ -845,6 +870,7 @@ type VolumeFileScanner4Vacuum struct {
 	writeThrottler *util.WriteThrottler
 	dropped        map[int64]bool
 	resumed        map[int64]bool
+	missed         map[int64]NeedleId // the keys of the live records that the first scan did not reach
 	datSize        int64
 }
 
@@ -892,6 +918,11 @@ func (scanner *VolumeFileScanner4Vacuum) VisitNeedle(n *needle.Needle, offset in
 		}
 		scanner.resumed[offset] = true
 	}
+	if key, ok := scanner.missed[offset]; ok && n.Id != key {
+		// The checksum does not cover the header.
+		glog.Errorf("compact volume %d: the record of needle key=%d offset=%d has the id %d, which is put right", scanner.v.Id, key, offset, n.Id)
+		n.Id = key
+	}
 	nv, ok, err := scanner.v.searchIndex(n.Id)
 	glog.V(4).Infoln("needle expected offset ", offset, "ok", ok, "nv", nv)
 	if err != nil || !ok || nv.Offset.ToActualOffset() != offset {
@@ -902,14 +933,32 @@ func (scanner *VolumeFileScanner4Vacuum) VisitNeedle(n *needle.Needle, offset in
 	}
 	err = scanner.checkRecordEnd(offset, n.Size)
 	if err == nil {
+		key := n.Id
 		err = n.ReadData(scanner.v.DataBackend, offset, n.Size, scanner.v.Version())
+		n.Id = key
 	}
 	if err != nil {
 		if !isSkippableNeedleReadError(err) {
 			return fmt.Errorf("read needle %d at offset %d: %w", n.Id, offset, err)
 		}
-		glog.Errorf("compact volume %d: dropping unreadable needle key=%d offset=%d size=%d: %v", scanner.v.Id, n.Id, offset, n.Size, err)
-		scanner.dropped[offset] = true
+		record, readErr := readDamagedRecord(scanner.v.DataBackend, scanner.v.Version(), n.Id, offset, nv.Size, err)
+		if readErr != nil {
+			return fmt.Errorf("read needle %d at offset %d: %w", n.Id, offset, readErr)
+		}
+		if record == nil {
+			glog.Errorf("compact volume %d: dropping unreadable needle key=%d offset=%d size=%d: %v", scanner.v.Id, n.Id, offset, n.Size, err)
+			scanner.dropped[offset] = true
+			return nil
+		}
+		glog.Errorf("compact volume %d: keeping damaged needle key=%d offset=%d size=%d as it is: %v", scanner.v.Id, n.Id, offset, nv.Size, err)
+		if err := scanner.nm.Set(n.Id, ToOffset(scanner.newOffset), nv.Size); err != nil {
+			return fmt.Errorf("cannot put needle: %s", err)
+		}
+		if _, err := scanner.dstBackend.WriteAt(record, scanner.newOffset); err != nil {
+			return fmt.Errorf("cannot append needle: %s", err)
+		}
+		scanner.newOffset += int64(len(record))
+		scanner.writeThrottler.MaybeSlowdown(int64(len(record)))
 		return nil
 	}
 	if isVacuumTtlExpired(n, scanner.v.Ttl, time.Unix(int64(scanner.now), 0)) {
@@ -917,11 +966,12 @@ func (scanner *VolumeFileScanner4Vacuum) VisitNeedle(n *needle.Needle, offset in
 		return nil
 	}
 	if isLiveIndexEntry(nv.Offset, nv.Size) {
-		if err := scanner.nm.Set(n.Id, ToOffset(scanner.newOffset), n.Size); err != nil {
-			return fmt.Errorf("cannot put needle: %s", err)
-		}
 		if _, _, _, err := n.Append(scanner.dstBackend, scanner.v.Version()); err != nil {
 			return fmt.Errorf("cannot append needle: %s", err)
+		}
+		// Append may have changed n.Size.
+		if err := scanner.nm.Set(n.Id, ToOffset(scanner.newOffset), n.Size); err != nil {
+			return fmt.Errorf("cannot put needle: %s", err)
 		}
 		delta := n.DiskSize(scanner.version)
 		scanner.newOffset += delta
@@ -985,6 +1035,10 @@ func (v *Volume) copyPastUnreadableRecords(scanner *VolumeFileScanner4Vacuum, sc
 		return err
 	}
 	scanner.resumed = make(map[int64]bool)
+	scanner.missed = make(map[int64]NeedleId, len(missed))
+	for _, record := range missed {
+		scanner.missed[record.Offset.ToActualOffset()] = record.Key
+	}
 	for _, record := range missed {
 		offset := record.Offset.ToActualOffset()
 		if scanner.reached(record.Key, offset) || scanner.resumed[offset] {
@@ -1075,6 +1129,17 @@ func (v *Volume) copyDataBasedOnIndexFile(opts *CompactOptions) (err error) {
 	dstCacheDropper = backend.NewWriteCacheDropper(backend.OsFile(dstDatBackend), backend.BackgroundOpVacuum, newOffset)
 
 	writeThrottler := util.NewWriteThrottler(opts.MaxBytesPerSecond)
+	// kept indexes a record of delta bytes that was written at newOffset.
+	kept := func(key NeedleId, size Size, delta int64) error {
+		if err := newNm.Set(key, ToOffset(newOffset), size); err != nil {
+			return fmt.Errorf("cannot put needle: %s", err)
+		}
+		newOffset += delta
+		dstCacheDropper.Wrote(delta)
+		writeThrottler.MaybeSlowdown(delta)
+		glog.V(4).Infoln("saving key", key, "=>", newOffset, "size", size)
+		return nil
+	}
 	err = oldNm.AscendingVisit(func(value needle_map.NeedleValue) error {
 
 		offset, size := value.Offset, value.Size
@@ -1094,13 +1159,26 @@ func (v *Volume) copyDataBasedOnIndexFile(opts *CompactOptions) (err error) {
 		srcCacheDropper.Done(offset.ToActualOffset(), needle.GetActualSize(size, opts.version))
 		if err := readErr; err != nil {
 			v.checkReadWriteError(err)
-			// Only drop the entry when the failure is one of the well-known
-			// permanent-corruption shapes. A transient disk fault, a tiered
-			// read timeout, or a Windows hardware error (ERROR_CRC etc.) must
-			// abort so an operator notices, rather than silently compacting
-			// away data that might come back on retry. See issue #8928.
+			// Only go on past the entry when the failure is one of the
+			// well-known permanent-corruption shapes. A transient disk fault,
+			// a tiered read timeout, or a Windows hardware error (ERROR_CRC
+			// etc.) must abort so an operator notices, rather than silently
+			// compacting away data that might come back on retry. See issue #8928.
 			if !isSkippableNeedleReadError(err) {
 				return fmt.Errorf("cannot hydrate needle from file: %w", err)
+			}
+			record, recordErr := readDamagedRecord(srcDatBackend, opts.version, value.Key, offset.ToActualOffset(), size, err)
+			if recordErr != nil {
+				return fmt.Errorf("cannot read damaged needle from file: %w", recordErr)
+			}
+			if record != nil {
+				glog.Errorf("vacuum volume %d: keeping damaged needle key=%d offset=%d size=%d as it is: %v",
+					v.Id, value.Key, offset.ToActualOffset(), size, err)
+				copied.add(size)
+				if _, err := dstDatBackend.WriteAt(record, newOffset); err != nil {
+					return fmt.Errorf("cannot append needle: %s", err)
+				}
+				return kept(value.Key, size, int64(len(record)))
 			}
 			unreadable.add(size)
 			glog.Errorf("vacuum volume %d: dropping unreadable needle key=%d offset=%d size=%d: %v",
@@ -1114,21 +1192,20 @@ func (v *Volume) copyDataBasedOnIndexFile(opts *CompactOptions) (err error) {
 				v.Id, value.Key, offset.ToActualOffset(), size)
 			return nil
 		}
-		copied.add(size)
 
-		if err = newNm.Set(n.Id, ToOffset(newOffset), n.Size); err != nil {
-			return fmt.Errorf("cannot put needle: %s", err)
+		if n.Id != value.Key {
+			// The checksum does not cover the header.
+			glog.Errorf("vacuum volume %d: the record of needle key=%d offset=%d size=%d has the id %d, which is put right",
+				v.Id, value.Key, offset.ToActualOffset(), size, n.Id)
+			n.Id = value.Key
 		}
-		if _, _, _, err = n.Append(dstDatBackend, opts.superBlock.Version); err != nil {
+		if _, _, _, err := n.Append(dstDatBackend, opts.superBlock.Version); err != nil {
 			return fmt.Errorf("cannot append needle: %s", err)
 		}
-		delta := n.DiskSize(opts.version)
-		newOffset += delta
-		dstCacheDropper.Wrote(delta)
-		writeThrottler.MaybeSlowdown(delta)
-		glog.V(4).Infoln("saving key", n.Id, "volume offset", offset, "=>", newOffset, "data_size", n.Size)
-
-		return nil
+		// Append sets n.Size again: damaged flags, which the checksum does not
+		// cover, can make the record shorter than it was.
+		copied.add(n.Size)
+		return kept(value.Key, n.Size, n.DiskSize(opts.version))
 	})
 	if err != nil {
 		return err

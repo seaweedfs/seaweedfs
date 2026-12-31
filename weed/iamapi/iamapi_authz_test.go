@@ -194,16 +194,13 @@ func TestImplicitUserNameUsesVerifiedIdentity(t *testing.T) {
 
 	// A write aimed at the header-named admin's key resolves to the verified
 	// caller instead: the key is not power_user's, so it is not found.
-	t.Run("UpdateAccessKey", func(t *testing.T) {
-		code, body := post(t, "Action=UpdateAccessKey&AccessKeyId=AKIATESTFAKEADMIN0001&Status=Inactive&Version=2010-05-08")
-		assert.Equal(t, http.StatusNotFound, code)
-		assert.Contains(t, body, "NoSuchEntity")
-	})
-
-	t.Run("DeleteAccessKey", func(t *testing.T) {
-		code, _ := post(t, "Action=DeleteAccessKey&AccessKeyId=AKIATESTFAKEADMIN0001&Version=2010-05-08")
-		assert.Equal(t, http.StatusOK, code)
-	})
+	for _, action := range []string{"UpdateAccessKey&Status=Inactive", "DeleteAccessKey"} {
+		t.Run(action, func(t *testing.T) {
+			code, body := post(t, "Action="+action+"&AccessKeyId=AKIATESTFAKEADMIN0001&Version=2010-05-08")
+			assert.Equal(t, http.StatusNotFound, code)
+			assert.Contains(t, body, "NoSuchEntity")
+		})
+	}
 
 	// The admin key the junk header named is untouched: still present and active.
 	resp := postSignedIamAction(t, server.URL, "AKIATESTFAKEADMIN0001", "testAdminSecretFake0000000000000000000000",

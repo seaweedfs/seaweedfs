@@ -60,6 +60,8 @@ func TestSubmittedPolicyRefusesUnknownElements(t *testing.T) {
 		{`{"Version":"2012-10-17","Comment":"c","Statement":` + statement + `}`, "Comment"},
 		{`{"Version":"2012-10-17","Statement":` + statement + `} {}`, ""},
 		{`{"Version":"2012-10-17","Statement":"all"}`, ""},
+		{`{"Version":"2012-10-17","Statement":` + strings.ReplaceAll(statement, "Allow", "Deny") + `,"Statement":[` + statement + `]}`, "one Statement"},
+		{`{"Version":"2012-10-17","statement":` + misspelt + `,"Statement":` + statement + `}`, "one Statement"},
 		{`null`, ""},
 	} {
 		var doc SubmittedPolicy

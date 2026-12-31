@@ -38,41 +38,67 @@ func retainedBaseRebuild(t *testing.T, primary storage.LogicalStorage, l *Replic
 	}
 }
 
-// A replica removed and added back with its older store (its BASE still
-// installed) cannot be rebuilt on v1: the listener reports the typed reason
-// rebuild_retained_base, so the operator sees which replica to wipe and
-// re-add. A brand-new replica's rebuild reports nothing.
-func TestReplicaReportsARetainedBaseRebuildRefusal(t *testing.T) {
-	primary := retainedBaseStore(t, "primary")
-	for lba := uint32(0); lba < 8; lba++ {
-		if _, err := primary.Write(lba, bytes.Repeat([]byte{0x40 + byte(lba)}, 4096)); err != nil {
+// A replica that was rebuilt once is rebuilt again, with no write to its
+// volume in between: the base of the first rebuild is no obstacle.
+func TestAReplicaIsRebuiltASecondTime(t *testing.T) {
+	primary, replica := retainedBaseStore(t, "primary"), retainedBaseStore(t, "replica")
+	l := g1Listener(t, replica, "")
+	if err := l.AdmitAsReplica(1); err != nil {
+		t.Fatal(err)
+	}
+	for round := byte(0); round < 3; round++ {
+		for lba := uint32(0); lba < 8; lba++ {
+			if _, err := primary.Write(lba, bytes.Repeat([]byte{0x40 + round*0x10 + byte(lba)}, 4096)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := primary.Sync(); err != nil {
 			t.Fatal(err)
 		}
+		if !retainedBaseRebuild(t, primary, l, uint64(round)+7) {
+			t.Fatalf("rebuild %d failed", round+1)
+		}
+		if got := l.RebuildRetainedBase(); got != "" {
+			t.Fatalf("after rebuild %d: %q; want none", round+1, got)
+		}
+		for lba := uint32(0); lba < 8; lba++ {
+			got, err := replica.Read(lba)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := 0x40 + round*0x10 + byte(lba); got[0] != want || got[4095] != want {
+				t.Fatalf("after rebuild %d: block %d is %x; want %x", round+1, lba, got[0], want)
+			}
+		}
 	}
-	if _, err := primary.Sync(); err != nil {
-		t.Fatal(err)
-	}
-	l, err := NewReplicaListener("127.0.0.1:0", retainedBaseStore(t, "replica"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	l.Serve()
-	t.Cleanup(l.Stop)
+}
 
-	if !retainedBaseRebuild(t, primary, l, 7) {
-		t.Fatal("the brand-new replica's rebuild failed")
-	}
-	if got := l.RebuildRetainedBase(); got != "" {
-		t.Fatalf("after a completed rebuild: %q; want none", got)
-	}
+// keepsItsBase is a store that defers the retirement of an installed BASE.
+type keepsItsBase struct{ *storage.WALStore }
+
+func (keepsItsBase) BeginBaseInstall(uint64, [16]byte) (storage.InstallHandle, error) {
+	return nil, storage.ErrRebuildRetainedBase
+}
+
+// A rebuild that the store refuses for the base it keeps is reported with
+// the typed reason rebuild_retained_base, so the operator sees which replica
+// to wipe and re-add.
+func TestReplicaReportsARetainedBaseRebuildRefusal(t *testing.T) {
+	primary := retainedBaseStore(t, "primary")
 	if _, err := primary.Write(0, bytes.Repeat([]byte{0x77}, 4096)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := primary.Sync(); err != nil {
 		t.Fatal(err)
 	}
+	l, err := NewReplicaListener("127.0.0.1:0", keepsItsBase{retainedBaseStore(t, "replica")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Serve()
+	t.Cleanup(l.Stop)
 	if retainedBaseRebuild(t, primary, l, 8) {
-		t.Fatal("the re-added replica with its older store was rebuilt: the v1 limit is gone; update this test and the operator note")
+		t.Fatal("setup: the rebuild was not refused")
 	}
 	if got := l.RebuildRetainedBase(); got != RebuildRetainedBaseReason {
 		t.Fatalf("after the refused rebuild: %q; want %s", got, RebuildRetainedBaseReason)

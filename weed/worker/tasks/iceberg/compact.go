@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"os"
 	"path"
@@ -39,6 +40,30 @@ type compactionBin struct {
 	// DropOnly: every row of every file is deleted; the files
 	// leave the table without being read and nothing is written for them.
 	DropOnly bool
+}
+
+// sortOldestFirst puts the bins with the oldest data first: by the data sequence
+// number of their oldest file, and in a v1 table, which has none, by the time of
+// the snapshot that added it. A snapshot the table no longer lists is older than
+// those it does.
+func sortOldestFirst(bins []compactionBin, meta table.Metadata) {
+	added := make(map[int64]int64)
+	for _, snap := range meta.Snapshots() {
+		added[snap.SnapshotID] = snap.TimestampMs
+	}
+	age := func(b compactionBin) [2]int64 {
+		oldest := [2]int64{math.MaxInt64, math.MaxInt64}
+		for _, entry := range b.Entries {
+			if file := [2]int64{entry.DataSequenceNumber(), added[entry.SnapshotID()]}; slices.Compare(file[:], oldest[:]) < 0 {
+				oldest = file
+			}
+		}
+		return oldest
+	}
+	slices.SortStableFunc(bins, func(a, b compactionBin) int {
+		x, y := age(a), age(b)
+		return slices.Compare(x[:], y[:])
+	})
 }
 
 // full reports whether a bin is as good as full: one more file like its own would not fit targetSize, and no file of it
@@ -254,7 +279,7 @@ func (h *Handler) compactDataFiles(
 	// ordering its inputs had. Files with many deleted rows get bins of
 	// their own, whatever min_input_files says.
 	bins := buildPlannedCompactionBins(candidateEntries, targetSize, minInputFiles, meta, rewritePlan)
-	heavyBins, err := buildDeleteHeavyBins(heavyEntries, dvs, targetSize, compactionInputCapForPlan(config, rewritePlan), meta, rewritePlan, bucketName, dataPath)
+	heavyBins, err := buildDeleteHeavyBins(heavyEntries, dvs, targetSize, deleteHeavyInputCapForPlan(config, rewritePlan), meta, rewritePlan, bucketName, dataPath)
 	if err != nil {
 		return "", nil, err
 	}
@@ -268,6 +293,12 @@ func (h *Handler) compactDataFiles(
 			return fmt.Sprintf("no files eligible for compaction: %d bin(s) in open time partitions, left in write order until they close", beforeHold), nil, nil
 		}
 		return compactionNoEligibleMessage(config, rewritePlan, initialBinCount), nil, nil
+	}
+
+	if config.CompactMaxInputBytes > 0 {
+		// Oldest data first: in any fixed order, a bin behind one that new files
+		// keep filling would wait for ever.
+		sortOldestFirst(bins, meta)
 	}
 
 	// Build a lookup from spec ID to PartitionSpec for per-bin manifest writing.
@@ -291,6 +322,8 @@ func (h *Handler) compactDataFiles(
 	var deletedManifestEntries []iceberg.ManifestEntry
 	var summary snapshotSummary
 	totalMerged := 0
+	var mergedBytes int64 // read by the bins that were merged; one that fails does not use up the job
+	binsLeft := 0         // for the next job: this one has merged CompactMaxInputBytes
 	// written bins of a spatial plan: in spatial order, and bin-packed because the order could not be laid over them
 	spatialBins, spatialFallbackBins := 0, 0
 
@@ -371,90 +404,56 @@ func (h *Handler) compactDataFiles(
 			continue
 		}
 
-		mergedFileName := fmt.Sprintf("compact-%d-%d-%s-%d.parquet", snapshotID, newSnapID, artifactSuffix, binIdx)
-		mergedFilePath := absoluteIcebergPath(bucketName, dataPath, "data", mergedFileName)
+		if config.CompactMaxInputBytes > 0 && mergedBytes > 0 && mergedBytes+bin.TotalSize > config.CompactMaxInputBytes {
+			binsLeft++
+			if onProgress != nil {
+				onProgress(binIdx, len(bins))
+			}
+			continue
+		}
 
-		var mergedData []byte
 		var recordCount int64
 		fellBack := false
-		rowGroupRows := rowsPerRowGroupFor(bin, config, rewritePlan)
-		identity := identitySources(specsByID[int(bin.SpecID)])
-		// Only the equality deletes of the bin's partition (or unpartitioned
-		// ones) apply to it. When that cannot be told, the bin is left as it
-		// is rather than merged without deletes that may apply.
-		binEqDeleteGroups, scopeErr := eqDeleteGroupsForBin(eqDeleteGroups, bin, specsByID, manifestsSchema)
-		if scopeErr == nil {
-			scopeErr = checkNullPartitions(eqDeleteGroups, bin, specsByID, schema, manifestsSchema)
-		}
-		if scopeErr != nil {
-			glog.Warningf("iceberg compact: bin %d (%d files) not compacted: %v", binIdx, len(bin.Entries), scopeErr)
-			goto binDone
-		}
-		if rewritePlan.sorts() {
-			mergedData, recordCount, err = mergeParquetFilesSorted(ctx, filerClient, bucketName, dataPath, bin.Entries, positionDeletes, dvs, binEqDeleteGroups, schema, rewritePlan, rowGroupRows, lineage, identity...)
-			// a bin the spatial order cannot be laid over (a projected column
-			// whose files carry no bounds, a geometry column the merge cannot
-			// find) is bin-packed, in bin-pack row groups
-			if errors.Is(err, errSpatialOrderUnavailable) {
-				glog.V(1).Infof("iceberg compact: bin %d bin-packed: %v", binIdx, err)
-				fellBack = true
-				mergedData, recordCount, err = mergeParquetFiles(ctx, filerClient, bucketName, dataPath, bin.Entries, positionDeletes, dvs, binEqDeleteGroups, schema, rowsPerRowGroup(bin, config), lineage, identity...)
+		// the files this bin wrote; a bin that fails part way takes them back
+		var binEntries []iceberg.ManifestEntry
+		binArtifacts := len(writtenArtifacts)
+		var fatal error // of the store, not of this bin: ends the run
+		// writePiece saves one file the merge produced and makes its manifest entry.
+		writePiece := func(piece mergedPiece) error {
+			mergedFileName := fmt.Sprintf("compact-%d-%d-%s-%d.parquet", snapshotID, newSnapID, artifactSuffix, binIdx)
+			if n := len(binEntries); n > 0 {
+				mergedFileName = fmt.Sprintf("compact-%d-%d-%s-%d-%d.parquet", snapshotID, newSnapID, artifactSuffix, binIdx, n)
 			}
-		} else {
-			mergedData, recordCount, err = mergeParquetFiles(ctx, filerClient, bucketName, dataPath, bin.Entries, positionDeletes, dvs, binEqDeleteGroups, schema, rowGroupRows, lineage, identity...)
-		}
-		if err != nil {
-			glog.Warningf("iceberg compact: failed to merge bin %d (%d files): %v", binIdx, len(bin.Entries), err)
-			goto binDone
-		}
-		if recordCount == 0 {
-			// the deletes left no row: no empty file is written
-			removeBinEntries(bin)
-			goto binDone
-		}
-		// A default-CRS geometry column declares no CRS (geometry_crs.go). A
-		// footer that cannot be rewritten leaves the file as written: valid,
-		// only labelled differently.
-		if fixed, _, crsErr := withDefaultGeometryCRSUnset(mergedData, schema); crsErr != nil {
-			glog.Warningf("iceberg compact: geometry CRS left as written in bin %d: %v", binIdx, crsErr)
-		} else {
-			mergedData = fixed
-		}
+			mergedData := piece.data
+			// A default-CRS geometry column declares no CRS (geometry_crs.go). A
+			// footer that cannot be rewritten leaves the file as written: valid,
+			// only labelled differently.
+			if fixed, _, crsErr := withDefaultGeometryCRSUnset(mergedData, schema); crsErr != nil {
+				glog.Warningf("iceberg compact: geometry CRS left as written in bin %d: %v", binIdx, crsErr)
+			} else {
+				mergedData = fixed
+			}
 
-		// Write merged file to filer
-		if err := ensureFilerDir(ctx, filerClient, dataDir); err != nil {
-			return "", nil, fmt.Errorf("ensure data dir: %w", err)
-		}
-		if err := saveFilerFile(ctx, filerClient, dataDir, mergedFileName, mergedData); err != nil {
-			return "", nil, fmt.Errorf("save merged file: %w", err)
-		}
-
-		// Use the partition spec matching this bin's spec ID
-		{
+			// Use the partition spec matching this bin's spec ID
 			binSpec, ok := specLookup[int(bin.SpecID)]
 			if !ok {
-				glog.Warningf("iceberg compact: spec %d not found for bin %d, skipping", bin.SpecID, binIdx)
-				_ = deleteFilerFile(ctx, filerClient, dataDir, mergedFileName)
-				goto binDone
+				return fmt.Errorf("partition spec %d not found", bin.SpecID)
 			}
 
 			// Create new DataFile entry for the merged file
 			dfBuilder, err := iceberg.NewDataFileBuilder(
 				binSpec,
 				iceberg.EntryContentData,
-				mergedFilePath,
+				absoluteIcebergPath(bucketName, dataPath, "data", mergedFileName),
 				iceberg.ParquetFile,
 				bin.Partition,
 				nil, nil,
-				recordCount,
+				piece.rows,
 				int64(len(mergedData)),
 			)
 			if err != nil {
-				glog.Warningf("iceberg compact: failed to build data file entry for bin %d: %v", binIdx, err)
-				_ = deleteFilerFile(ctx, filerClient, dataDir, mergedFileName)
-				goto binDone
+				return fmt.Errorf("build data file entry: %w", err)
 			}
-			writtenArtifacts = append(writtenArtifacts, artifact{dir: dataDir, fileName: mergedFileName})
 
 			// Record the column statistics readers prune files by; without
 			// them every scan has to read every compacted file.
@@ -469,27 +468,82 @@ func (h *Handler) compactDataFiles(
 			if lineage {
 				firstID, err := mergedFileFirstRowID(mergedData)
 				if err != nil {
-					glog.Warningf("iceberg compact: failed to read merged file lineage for bin %d: %v", binIdx, err)
-					_ = deleteFilerFile(ctx, filerClient, dataDir, mergedFileName)
-					goto binDone
+					return fmt.Errorf("read merged file lineage: %w", err)
 				}
 				if firstID != nil {
 					dfBuilder.FirstRowID(*firstID)
 				}
 			}
 
-			mergedDataFile := dfBuilder.Build()
-			summary.addFile(mergedDataFile)
-			newEntry := iceberg.NewManifestEntry(
+			// Write merged file to filer
+			if err := ensureFilerDir(ctx, filerClient, dataDir); err != nil {
+				fatal = fmt.Errorf("ensure data dir: %w", err)
+				return fatal
+			}
+			if err := saveFilerFile(ctx, filerClient, dataDir, mergedFileName, mergedData); err != nil {
+				fatal = fmt.Errorf("save merged file: %w", err)
+				return fatal
+			}
+			writtenArtifacts = append(writtenArtifacts, artifact{dir: dataDir, fileName: mergedFileName})
+			binEntries = append(binEntries, iceberg.NewManifestEntry(
 				iceberg.EntryStatusADDED,
 				&newSnapID,
 				nil, nil,
-				mergedDataFile,
-			)
-			newManifestEntries = append(newManifestEntries, newEntry)
-
-			// Mark original entries as deleted
-			removeBinEntries(bin)
+				dfBuilder.Build(),
+			))
+			return nil
+		}
+		rowGroupRows := rowsPerRowGroupFor(bin, config, rewritePlan)
+		identity := identitySources(specsByID[int(bin.SpecID)])
+		var mergeUnsorted func(rowGroupRows int64) (int64, error)
+		// Only the equality deletes of the bin's partition (or unpartitioned
+		// ones) apply to it. When that cannot be told, the bin is left as it
+		// is rather than merged without deletes that may apply.
+		binEqDeleteGroups, scopeErr := eqDeleteGroupsForBin(eqDeleteGroups, bin, specsByID, manifestsSchema)
+		if scopeErr == nil {
+			scopeErr = checkNullPartitions(eqDeleteGroups, bin, specsByID, schema, manifestsSchema)
+		}
+		if scopeErr != nil {
+			glog.Warningf("iceberg compact: bin %d (%d files) not compacted: %v", binIdx, len(bin.Entries), scopeErr)
+			goto binDone
+		}
+		mergeUnsorted = func(rowGroupRows int64) (int64, error) {
+			data, rows, err := mergeParquetFiles(ctx, filerClient, bucketName, dataPath, bin.Entries, positionDeletes, dvs, binEqDeleteGroups, schema, rowGroupRows, lineage, identity...)
+			if err != nil || rows == 0 {
+				return 0, err
+			}
+			return rows, writePiece(mergedPiece{data: data, rows: rows})
+		}
+		if rewritePlan.sorts() {
+			recordCount, err = mergeParquetFilesSorted(ctx, filerClient, bucketName, dataPath, bin, positionDeletes, dvs, binEqDeleteGroups, schema, rewritePlan, rowGroupRows, lineage, 0, writePiece, identity...)
+			// a bin the spatial order cannot be laid over (a projected column
+			// whose files carry no bounds, a geometry column the merge cannot
+			// find) is bin-packed, in bin-pack row groups
+			if errors.Is(err, errSpatialOrderUnavailable) {
+				glog.V(1).Infof("iceberg compact: bin %d bin-packed: %v", binIdx, err)
+				fellBack = true
+				recordCount, err = mergeUnsorted(rowsPerRowGroup(bin, config))
+			}
+		} else {
+			recordCount, err = mergeUnsorted(rowGroupRows)
+		}
+		if err != nil {
+			dropArtifacts(binArtifacts)
+			if fatal != nil {
+				return "", nil, fatal
+			}
+			glog.Warningf("iceberg compact: failed to merge bin %d (%d files): %v", binIdx, len(bin.Entries), err)
+			goto binDone
+		}
+		// when the deletes left no row, no file was written
+		for _, entry := range binEntries {
+			summary.addFile(entry.DataFile())
+		}
+		newManifestEntries = append(newManifestEntries, binEntries...)
+		// Mark original entries as deleted
+		removeBinEntries(bin)
+		mergedBytes += bin.TotalSize
+		if recordCount > 0 {
 			if fellBack {
 				spatialFallbackBins++
 			} else {
@@ -674,7 +728,7 @@ func (h *Handler) compactDataFiles(
 					"maintenance":      "compact_data_files",
 					"merged-files":     fmt.Sprintf("%d", totalMerged),
 					"new-files":        fmt.Sprintf("%d", len(newManifestEntries)),
-					"compaction-bins":  fmt.Sprintf("%d", len(bins)),
+					"compaction-bins":  fmt.Sprintf("%d", len(bins)-binsLeft),
 					"rewrite-strategy": rewritePlan.strategy,
 				}),
 				SchemaID: func() *int {
@@ -738,12 +792,15 @@ func (h *Handler) compactDataFiles(
 	metrics := map[string]int64{
 		MetricFilesMerged:  int64(totalMerged),
 		MetricFilesWritten: int64(len(newManifestEntries)),
-		MetricBins:         int64(len(bins)),
+		MetricBins:         int64(len(bins) - binsLeft),
 		MetricDurationMs:   time.Since(start).Milliseconds(),
 	}
-	result := fmt.Sprintf("compacted %d files into %d (across %d bins)", totalMerged, len(newManifestEntries), len(bins))
+	result := fmt.Sprintf("compacted %d files into %d (across %d bins)", totalMerged, len(newManifestEntries), len(bins)-binsLeft)
 	if rewritePlan.sorts() && (rewritePlan.spatial == nil || spatialBins > 0) {
 		result = fmt.Sprintf("%s using %s", result, rewritePlan.summaryLabel())
+	}
+	if binsLeft > 0 {
+		result = fmt.Sprintf("%s, %d bin(s) left for the next run", result, binsLeft)
 	}
 	return result, metrics, nil
 }
@@ -1836,7 +1893,19 @@ func visitFilteredParquetRows(
 	}
 }
 
-// mergeParquetFilesSorted is mergeParquetFiles for a plan that sorts. Files
+// mergedPiece is one file a merge produced. lo and hi are the spatial keys of
+// its first and last keyed row (spatial merges only).
+type mergedPiece struct {
+	data   []byte
+	rows   int64
+	lo, hi int64
+}
+
+// mergeParquetFilesSorted is mergeParquetFiles for a plan that sorts. It hands
+// the output to emit: one file, or with pieceSize a spatial merge's rows cut
+// into files of about that size, one after the other, so that only one is in
+// memory at a time. It returns the rows written; emit is not called for a merge
+// that leaves none, nor for one that fails before all its files are read. Files
 // that spell the table's columns differently are matched by field id
 // (evolvedLayoutFor). That is found out when the merge of them as they are
 // fails: on a file that differs, or because the first one lacks the column
@@ -1845,7 +1914,7 @@ func mergeParquetFilesSorted(
 	ctx context.Context,
 	filerClient filer_pb.SeaweedFilerClient,
 	bucketName, dataPath string,
-	entries []iceberg.ManifestEntry,
+	bin compactionBin,
 	positionDeletes map[string][]int64,
 	dvs *deletionVectorSet,
 	eqDeleteGroups []equalityDeleteGroup,
@@ -1853,23 +1922,25 @@ func mergeParquetFilesSorted(
 	rewritePlan *compactionRewritePlan,
 	rowGroupRows int64,
 	lineage bool,
+	pieceSize int64,
+	emit func(mergedPiece) error,
 	identity ...int, // identitySources of the files' spec
-) ([]byte, int64, error) {
-	data, rows, err := mergeParquetFilesSortedInto(ctx, filerClient, bucketName, dataPath, entries, positionDeletes, dvs,
-		eqDeleteGroups, icebergSchema, rewritePlan, rowGroupRows, lineage, nil)
+) (int64, error) {
+	rows, err := mergeParquetFilesSortedInto(ctx, filerClient, bucketName, dataPath, bin, positionDeletes, dvs,
+		eqDeleteGroups, icebergSchema, rewritePlan, rowGroupRows, lineage, pieceSize, emit, nil)
 	differ := errors.Is(err, errDifferentSchemas)
 	if !differ && !errors.Is(err, errSpatialOrderUnavailable) && !errors.Is(err, errNoSortingColumn) {
-		return data, rows, err
+		return rows, err
 	}
-	evolved, evolvedErr := evolvedLayoutFor(ctx, filerClient, bucketName, dataPath, entries, icebergSchema, lineage, identity)
+	evolved, evolvedErr := evolvedLayoutFor(ctx, filerClient, bucketName, dataPath, bin.Entries, icebergSchema, lineage, identity)
 	if evolvedErr != nil && differ {
-		return nil, 0, evolvedErr
+		return 0, evolvedErr
 	}
 	if evolvedErr != nil || evolved == nil {
-		return nil, 0, err
+		return 0, err
 	}
-	return mergeParquetFilesSortedInto(ctx, filerClient, bucketName, dataPath, entries, positionDeletes, dvs,
-		eqDeleteGroups, icebergSchema, rewritePlan, rowGroupRows, lineage, evolved)
+	return mergeParquetFilesSortedInto(ctx, filerClient, bucketName, dataPath, bin, positionDeletes, dvs,
+		eqDeleteGroups, icebergSchema, rewritePlan, rowGroupRows, lineage, pieceSize, emit, evolved)
 }
 
 // errNoSortingColumn is a sort column the merged file would not have.
@@ -1879,7 +1950,7 @@ func mergeParquetFilesSortedInto(
 	ctx context.Context,
 	filerClient filer_pb.SeaweedFilerClient,
 	bucketName, dataPath string,
-	entries []iceberg.ManifestEntry,
+	bin compactionBin,
 	positionDeletes map[string][]int64,
 	dvs *deletionVectorSet,
 	eqDeleteGroups []equalityDeleteGroup,
@@ -1887,13 +1958,16 @@ func mergeParquetFilesSortedInto(
 	rewritePlan *compactionRewritePlan,
 	rowGroupRows int64,
 	lineage bool,
+	pieceSize int64,
+	emit func(mergedPiece) error,
 	evolved *lineageLayout,
-) ([]byte, int64, error) {
+) (int64, error) {
+	entries := bin.Entries
 	if len(entries) == 0 {
-		return nil, 0, fmt.Errorf("no entries to merge")
+		return 0, fmt.Errorf("no entries to merge")
 	}
 	if !rewritePlan.sorts() {
-		return nil, 0, fmt.Errorf("sorted merge requires sort rewrite plan")
+		return 0, fmt.Errorf("sorted merge requires sort rewrite plan")
 	}
 	spatial := rewritePlan.strategy == rewriteStrategySpatial && rewritePlan.spatial != nil
 	var extent geoBox4
@@ -1901,22 +1975,32 @@ func mergeParquetFilesSortedInto(
 		var ok bool
 		if extent, ok = rewritePlan.spatial.extent(entries); !ok {
 			// a projected column whose files carry no geometry bounds: nothing to lay the grid over
-			return nil, 0, fmt.Errorf("%w: no geometry bounds on the bin's files", errSpatialOrderUnavailable)
+			return 0, fmt.Errorf("%w: no geometry bounds on the bin's files", errSpatialOrderUnavailable)
 		}
 	}
 
-	firstData, err := loadFileByIcebergPath(ctx, filerClient, bucketName, dataPath, entries[0].DataFile().FilePath())
-	if err != nil {
-		return nil, 0, fmt.Errorf("read parquet file %s: %w", entries[0].DataFile().FilePath(), err)
+	spillDir := rewritePlan.spillDir
+	if spillDir == "" {
+		// NewFileBufferPool takes filepath.Abs of what it is given, and
+		// filepath.Abs("") is the working directory, not the temp directory.
+		spillDir = os.TempDir()
 	}
-	firstReader, err := newParquetReader(firstData, entries[0].DataFile().FilePath())
+	// The files of a merge into one file each fit in memory. Those of a larger
+	// one may not: they are read through a temporary file, one at a time.
+	inputs := &mergeInputs{dir: spillDir}
+	defer inputs.close()
+	if pieceSize > 0 {
+		inputs.maxInMemory = maxInMemoryMergeInput
+	}
+
+	firstReader, err := inputs.open(ctx, filerClient, bucketName, dataPath, entries[0].DataFile().FilePath())
 	if err != nil {
-		return nil, 0, err
+		return 0, err
 	}
 	parquetSchema := firstReader.Schema()
 	if parquetSchema == nil {
 		firstReader.Close()
-		return nil, 0, fmt.Errorf("no parquet schema found in %s", entries[0].DataFile().FilePath())
+		return 0, fmt.Errorf("no parquet schema found in %s", entries[0].DataFile().FilePath())
 	}
 
 	outputSchema := parquetSchema
@@ -1926,7 +2010,7 @@ func mergeParquetFilesSortedInto(
 	} else if lineage {
 		if layout, err = newLineageLayout(parquetSchema); err != nil {
 			firstReader.Close()
-			return nil, 0, fmt.Errorf("schema of %s: %w", entries[0].DataFile().FilePath(), err)
+			return 0, fmt.Errorf("schema of %s: %w", entries[0].DataFile().FilePath(), err)
 		}
 		outputSchema = layout.schema
 	}
@@ -1943,7 +2027,7 @@ func mergeParquetFilesSortedInto(
 		if col < 0 {
 			// e.g. files without field ids whose geometry column was renamed since: the caller bin-packs the bin
 			firstReader.Close()
-			return nil, 0, fmt.Errorf("%w: no geometry column %q in %s", errSpatialOrderUnavailable, rewritePlan.spatial.column, entries[0].DataFile().FilePath())
+			return 0, fmt.Errorf("%w: no geometry column %q in %s", errSpatialOrderUnavailable, rewritePlan.spatial.column, entries[0].DataFile().FilePath())
 		}
 		keyer = &spatialKeyer{column: col, extent: extent}
 		keyColumn = len(outputSchema.Columns())
@@ -1954,14 +2038,14 @@ func mergeParquetFilesSortedInto(
 		sortingColumns, err = rewritePlan.parquetSortingColumns(outputSchema)
 		if err != nil {
 			firstReader.Close()
-			return nil, 0, fmt.Errorf("%w: %w", errNoSortingColumn, err)
+			return 0, fmt.Errorf("%w: %w", errNoSortingColumn, err)
 		}
 	}
 
 	resolvedEqGroups, err := resolveEqualityDeleteGroupsForSchema(parquetSchema, eqDeleteGroups, icebergSchema)
 	if err != nil {
 		firstReader.Close()
-		return nil, 0, fmt.Errorf("resolve equality columns: %w", err)
+		return 0, fmt.Errorf("resolve equality columns: %w", err)
 	}
 
 	// Sorted rewrites stream rows through parquet-go's sorting writer rather
@@ -1969,15 +2053,19 @@ func mergeParquetFilesSortedInto(
 	// sorted run is encoded into a temporary row group, and Close merges the
 	// runs into the output. The runs live in files from a buffer pool instead
 	// of on the heap, so a bin larger than memory sorts rather than failing.
-	spillDir := rewritePlan.spillDir
-	if spillDir == "" {
-		// NewFileBufferPool takes filepath.Abs of what it is given, and
-		// filepath.Abs("") is the working directory, not the temp directory.
-		spillDir = os.TempDir()
-	}
 	sortBufferRows := rewritePlan.bufferRows
 	if sortBufferRows < minSortBufferRows {
 		sortBufferRows = defaultSortBufferRows
+	}
+	if pieceSize > 0 && bin.TotalSize > pieceSize {
+		// Every other merge holds at most a target size of input in memory,
+		// however wide the rows: keep it so when the input is larger.
+		var rows int64
+		for _, entry := range entries {
+			rows += entry.DataFile().Count()
+		}
+		share := float64(pieceSize) / float64(bin.TotalSize)
+		sortBufferRows = min(sortBufferRows, max(int64(float64(rows)*share), minSortBufferRows))
 	}
 
 	var outputBuf bytes.Buffer
@@ -1989,7 +2077,7 @@ func mergeParquetFilesSortedInto(
 	if keyer != nil {
 		if spool, err = newSortSpool(spillDir); err != nil {
 			firstReader.Close()
-			return nil, 0, err
+			return 0, err
 		}
 		defer spool.remove()
 		sortedOut = spool.file
@@ -2042,48 +2130,44 @@ func mergeParquetFilesSortedInto(
 
 	totalRows, err := writeRows(firstReader, entries[0])
 	if err != nil {
-		return nil, 0, err
+		return 0, err
 	}
 
 	for _, entry := range entries[1:] {
 		select {
 		case <-ctx.Done():
-			return nil, 0, ctx.Err()
+			return 0, ctx.Err()
 		default:
 		}
 
-		data, err := loadFileByIcebergPath(ctx, filerClient, bucketName, dataPath, entry.DataFile().FilePath())
+		reader, err := inputs.open(ctx, filerClient, bucketName, dataPath, entry.DataFile().FilePath())
 		if err != nil {
-			return nil, 0, fmt.Errorf("read parquet file %s: %w", entry.DataFile().FilePath(), err)
-		}
-
-		reader, err := newParquetReader(data, entry.DataFile().FilePath())
-		if err != nil {
-			return nil, 0, err
+			return 0, err
 		}
 		if layout == nil && !schemasEqual(parquetSchema, reader.Schema()) {
 			reader.Close()
-			return nil, 0, fmt.Errorf("schema mismatch in %s: %w", entry.DataFile().FilePath(), errDifferentSchemas)
+			return 0, fmt.Errorf("schema mismatch in %s: %w", entry.DataFile().FilePath(), errDifferentSchemas)
 		}
 
 		rowsWritten, err := writeRows(reader, entry)
 		if err != nil {
-			return nil, 0, err
+			return 0, err
 		}
 		totalRows += rowsWritten
 	}
 
 	if err := writer.Close(); err != nil {
-		return nil, 0, fmt.Errorf("close sorting writer: %w", err)
+		return 0, fmt.Errorf("close sorting writer: %w", err)
 	}
 	closed = true
 
-	if spool != nil {
-		if err := spool.copyTo(ctx, &outputBuf, outputSchema, rowGroupRows); err != nil {
-			return nil, 0, err
-		}
+	if totalRows == 0 {
+		return 0, nil
 	}
-	return outputBuf.Bytes(), totalRows, nil
+	if spool != nil {
+		return totalRows, spool.copyTo(ctx, outputSchema, rowGroupRows, pieceSize, emit)
+	}
+	return totalRows, emit(mergedPiece{data: outputBuf.Bytes(), rows: totalRows})
 }
 
 // compactRandomSuffix returns a short random hex string for use in artifact

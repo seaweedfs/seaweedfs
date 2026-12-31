@@ -3,6 +3,7 @@ package s3api
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/gorilla/mux"
@@ -94,7 +95,7 @@ func TestValidateRequestPath_RejectsUnsafePathQueryValues(t *testing.T) {
 	}{
 		{"clean version ID", "versionId=opaque-version", http.StatusOK},
 		{"clean upload ID", "uploadId=opaque_upload", http.StatusOK},
-		{"empty values", "versionId=&uploadId=", http.StatusOK},
+		{"empty upload ID", "uploadId=", http.StatusOK},
 		{"version ID encoded slash", "versionId=v1%2F..%2Fsecret", http.StatusBadRequest},
 		{"version ID backslash", "versionId=v1%5C..%5Csecret", http.StatusBadRequest},
 		{"upload ID traversal", "uploadId=hash%2F..%2F..%2Fvictim", http.StatusBadRequest},
@@ -126,6 +127,51 @@ func TestValidateRequestPath_RejectsUnsafePathQueryValues(t *testing.T) {
 				t.Fatalf("query %q: inner handler reached despite rejection", tt.rawQuery)
 			}
 		})
+	}
+}
+
+// AWS refuses an empty versionId. Taken for none, it would have a request go to the
+// current version, a DELETE too.
+func TestValidateRequestPath_RejectsAnEmptyVersionId(t *testing.T) {
+	for _, tt := range []struct {
+		url    string
+		vars   map[string]string
+		wanted int
+	}{
+		{"/b/key", map[string]string{"bucket": "b", "object": "key"}, http.StatusOK},
+		{"/b/key?versionId=null", map[string]string{"bucket": "b", "object": "key"}, http.StatusOK},
+		{"/b/key?versionId=", map[string]string{"bucket": "b", "object": "key"}, http.StatusBadRequest},
+		{"/b/key?versionId", map[string]string{"bucket": "b", "object": "key"}, http.StatusBadRequest},
+		{"/b/key?tagging&versionId=", map[string]string{"bucket": "b", "object": "key"}, http.StatusBadRequest},
+		{"/b/key?version%49d=", map[string]string{"bucket": "b", "object": "key"}, http.StatusBadRequest},
+		{"/b?versionId=", map[string]string{"bucket": "b"}, http.StatusOK},
+	} {
+		for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodPut, http.MethodDelete} {
+			h := validateRequestPath(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+			rr := httptest.NewRecorder()
+			h.ServeHTTP(rr, mux.SetURLVars(httptest.NewRequest(method, tt.url, nil), tt.vars))
+			if rr.Code != tt.wanted {
+				t.Errorf("%s %s: got status %d, want %d", method, tt.url, rr.Code, tt.wanted)
+			}
+			if tt.wanted != http.StatusOK && method != http.MethodHead && !strings.Contains(rr.Body.String(), "<Code>InvalidArgument</Code><Message>Version id cannot be the empty string</Message>") {
+				t.Errorf("%s %s: %s", method, tt.url, rr.Body.String())
+			}
+		}
+	}
+}
+
+func TestCopyRefusesAnEmptySourceVersionId(t *testing.T) {
+	s3a := &S3ApiServer{}
+	for name, handler := range map[string]http.HandlerFunc{"CopyObject": s3a.CopyObjectHandler, "UploadPartCopy": s3a.CopyObjectPartHandler} {
+		for _, source := range []string{"/b/key?versionId=", "b/a%20key?versionId"} {
+			r := mux.SetURLVars(httptest.NewRequest(http.MethodPut, "/b/copy", nil), map[string]string{"bucket": "b", "object": "copy"})
+			r.Header.Set("X-Amz-Copy-Source", source)
+			rr := httptest.NewRecorder()
+			handler(rr, r)
+			if rr.Code != http.StatusBadRequest || !strings.Contains(rr.Body.String(), "Version id cannot be the empty string") {
+				t.Errorf("%s from %s: %d %s", name, source, rr.Code, rr.Body.String())
+			}
+		}
 	}
 }
 

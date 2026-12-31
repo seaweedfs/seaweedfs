@@ -345,6 +345,9 @@ message CreateEntryRequest {
     string expected_collection = 14;
     // Refuse with PRECONDITION_FAILED when no name has entry.hard_link_id any more.
     bool link_must_exist = 15;
+    // The log_signature of the filer whose store entry.hard_link_counter was read
+    // from. A filer on that store takes the names that went since off the count.
+    int32 link_count_signature = 16;
 }
 
 // WriteCondition is the precondition the filer evaluates against the existing

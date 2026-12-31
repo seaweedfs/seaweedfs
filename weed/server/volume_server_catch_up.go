@@ -282,7 +282,8 @@ func (c *replicaCatchUp) catchUpWith(ctx context.Context, t *catchUpTask, peer p
 func (c *replicaCatchUp) pull(ctx context.Context, u *storage.CatchUp, peer pb.ServerAddress, since uint64) (whole bool, err error) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	// A server whose disk hangs still answers pings.
+	// A server whose disk hangs still answers pings. The time that writes and the
+	// throttler take here does not count.
 	stalled := time.AfterFunc(c.stallTimeout, func() { cancel(fmt.Errorf("sent nothing for %v", c.stallTimeout)) })
 	defer stalled.Stop()
 	maxSize := max(c.vs.fileSizeLimitBytes, 256*1024*1024) + 1024*1024
@@ -290,6 +291,7 @@ func (c *replicaCatchUp) pull(ctx context.Context, u *storage.CatchUp, peer pb.S
 		has := func(n *needle.Needle) (bool, error) {
 			stalled.Reset(c.stallTimeout)
 			there, err := replicaHas(ctx, client, u.Volume.Id, n)
+			stalled.Stop()
 			return there, cmp.Or(err, c.vs.CheckMaintenanceMode())
 		}
 		stream, err := client.VolumeIncrementalCopy(ctx, &volume_server_pb.VolumeIncrementalCopyRequest{VolumeId: uint32(u.Volume.Id), SinceNs: since})
@@ -298,7 +300,9 @@ func (c *replicaCatchUp) pull(ctx context.Context, u *storage.CatchUp, peer pb.S
 		for err == nil {
 			stalled.Reset(c.stallTimeout)
 			var resp *volume_server_pb.VolumeIncrementalCopyResponse
-			if resp, err = stream.Recv(); err != nil {
+			resp, err = stream.Recv()
+			stalled.Stop()
+			if err != nil {
 				break
 			}
 			c.mu.Lock()

@@ -104,7 +104,7 @@ func TestChunkStreamReaderWhileAVolumeServerHangs(t *testing.T) {
 func fillHedgeBudget(t *testing.T, ctx context.Context, url string) {
 	t.Helper()
 	for range 100 {
-		_, _, _, err := util_http.StreamChunk(ctx, []string{url}, func() string { return "" }, nil, false, false, 0, 1, 0, io.Discard.Write)
+		_, _, err := util_http.StreamChunk(ctx, []string{url}, func() string { return "" }, nil, false, false, 0, 1, &util_http.PassedOn{}, io.Discard.Write)
 		require.NoError(t, err)
 	}
 }

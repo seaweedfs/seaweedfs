@@ -1097,7 +1097,14 @@ func (r *lostNameRun) create(pid uint32, dir uint64, name string, want fuse.Stat
 		r.Fatalf("create of %s by thread %d: %v, want %v", name, pid, code, want)
 	}
 	if want == fuse.OK {
-		r.Cleanup(func() { r.wfs.ReleaseHandle(FileHandleId(out.Fh)) })
+		r.Cleanup(func() {
+			// Nobody waits for the kernel to be told of a file that was never
+			// stored, and recordKernelDrops is about to end.
+			if r.wfs.fuseServer != nil {
+				r.wfs.fuseServer = nil
+			}
+			r.wfs.ReleaseHandle(FileHandleId(out.Fh))
+		})
 	}
 }
 

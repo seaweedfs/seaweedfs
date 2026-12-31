@@ -3,6 +3,7 @@ package s3tables
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -163,8 +164,9 @@ type PolicyContext struct {
 	// be re-anchored; a nil predicate exempts nothing beyond the built-in
 	// reserved, ARN, and scoped-id checks.
 	IsLocalAccountID func(string) bool
-	// PrincipalArn is the caller's ARN. A policy that names it names the caller.
-	PrincipalArn string
+	// CallerArns are the caller's ARN and, for a session, those of the role or the
+	// user whose session it is. A policy that names one of them names the caller.
+	CallerArns []string
 	// Subject is the caller's OIDC subject, matched against subject patterns
 	// written before issuer scoping once it is shown to hash to the principal.
 	Subject string
@@ -220,7 +222,8 @@ func CheckTableOrBucketPermission(operation, principal, resourceOwner, resourceP
 // rule that allows more than its author wrote.
 func CheckPolicyElements(raw string) error {
 	var doc struct {
-		Version, Id, Statement json.RawMessage
+		Version, Id json.RawMessage
+		Statement   policy_engine.Occurrences
 	}
 	if err := policy_engine.UnmarshalKnownFields([]byte(raw), &doc); err != nil {
 		return err
@@ -228,9 +231,12 @@ func CheckPolicyElements(raw string) error {
 	if len(doc.Statement) == 0 {
 		return nil
 	}
+	if len(doc.Statement) > 1 {
+		return errors.New("a policy must have one Statement element")
+	}
 	var statements []json.RawMessage
-	if err := json.Unmarshal(doc.Statement, &statements); err != nil {
-		statements = []json.RawMessage{doc.Statement} // a single one without a list
+	if err := json.Unmarshal(doc.Statement[0], &statements); err != nil {
+		statements = doc.Statement // a single one without a list
 	}
 	for i, statement := range statements {
 		var elements struct {
@@ -661,7 +667,7 @@ func matchCaller(principalSpec interface{}, principal string, ctx *PolicyContext
 	if matchPrincipal(principalSpec, principal, forDeny) {
 		return true
 	}
-	if ctx != nil && ctx.PrincipalArn != "" && namesArn(principalSpec, ctx.PrincipalArn) {
+	if ctx != nil && slices.ContainsFunc(ctx.CallerArns, func(arn string) bool { return namesArn(principalSpec, arn) }) {
 		return true
 	}
 	switch p := principalSpec.(type) {

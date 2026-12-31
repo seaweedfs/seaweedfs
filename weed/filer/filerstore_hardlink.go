@@ -166,6 +166,14 @@ func WithMovedLink(ctx context.Context, oldPath util.FullPath) context.Context {
 	return context.WithValue(ctx, movedLinkKey{}, oldPath)
 }
 
+type linkCountReadKey struct{}
+
+// WithLinkCountRead marks the context of a write of a hard-linked file with the
+// count that a filer on this store, not a client, read before the write.
+func WithLinkCountRead(ctx context.Context, count int32) context.Context {
+	return context.WithValue(ctx, linkCountReadKey{}, count)
+}
+
 type addedLinkKey struct{}
 
 // WithAddedLink marks the context of the write that stores another name for a
@@ -232,7 +240,8 @@ func (fsw *FilerStoreWrapper) keepLinkedFile(ctx context.Context, entry *Entry) 
 //
 // So the filer counts as well: one more for each name stored that did not
 // hold the link before, one less for each deleted. The record gets whichever
-// is higher, the count a client sends or the names counted here. It is never
+// is higher, the count a client sends, less the names that went since that
+// count was read (uncountGoneNames), or the names counted here. It is never
 // lower than what the client alone would have left, which still has the name
 // of a link in the making in it while only the source's update has arrived,
 // and never lower than the names the file has.
@@ -420,10 +429,46 @@ func (fsw *FilerStoreWrapper) countLink(ctx context.Context, entry *Entry, joins
 	if names.count < 1 {
 		names.count = 1 // the name being written
 	}
+	if entry.HardLinkCounter > names.count {
+		if err = fsw.uncountGoneNames(ctx, entry, names); err != nil {
+			return nil, err
+		}
+	}
 	if entry.HardLinkCounter < names.count {
 		entry.HardLinkCounter = names.count
 	}
 	return names, nil
+}
+
+// uncountGoneNames takes off entry's count, which is more than the names
+// counted, those that went after the count was read: the locks of a write are
+// not those of the file's other names. What the client added to the count it
+// read stays, the name of a link in the making.
+func (fsw *FilerStoreWrapper) uncountGoneNames(ctx context.Context, entry *Entry, names *linkNames) error {
+	read, known := ctx.Value(linkCountReadKey{}).(int32)
+	if names.oldPath != "" {
+		// The filer sends the count it read. A rename that was cut off before
+		// may have left a name uncounted, whose path is not recorded either.
+		read, known = entry.HardLinkCounter, true
+	}
+	if !known {
+		return nil
+	}
+	value, err := fsw.KvGet(ctx, entry.HardLinkId)
+	if errors.Is(err, ErrKvNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	shared := &Entry{}
+	if err = shared.DecodeAttributesAndChunks(value); err != nil {
+		return err
+	}
+	if gone := read - shared.HardLinkCounter; gone > 0 {
+		entry.HardLinkCounter -= gone
+	}
+	return nil
 }
 
 // recordLinkNames records the names counted for a hard link, inside the
@@ -899,6 +944,16 @@ func (fsw *FilerStoreWrapper) deleteHardLink(ctx, outerCtx context.Context, p ut
 		}
 		recorded = len(paths)
 		paths = slices.DeleteFunc(paths, func(path string) bool { return path == string(p) })
+		if len(paths) < recorded && fsw.getActualStore(p) == fsw.defaultStore {
+			// a rename may have brought the link back to p since
+			again, err := fsw.linkedPaths(ctx, outerCtx, hardLinkId, []string{string(p)})
+			if err != nil {
+				// kept unread: the paths are looked up again before the record goes
+				glog.WarningfCtx(ctx, "hard link %x keeps the path %s: %v", hardLinkId, p, err)
+				again = []string{string(p)}
+			}
+			paths = append(paths, again...)
+		}
 		if names--; counted && entry.HardLinkCounter < names {
 			// the names counted here outlast a count a client left too low
 			entry.HardLinkCounter = names

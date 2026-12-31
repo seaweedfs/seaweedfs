@@ -321,7 +321,7 @@ func (s3a *S3ApiServer) lifecycleDeleteFolderObject(ctx context.Context, req *s3
 			return s3err.ErrNone
 		}
 		// the stale history goes with the key, but not versions with data in it
-		return s3a.deleteDirectoryMarker(r, req.Bucket, req.ObjectPath, req)
+		return s3a.deleteDirectoryMarker(r, req.Bucket, req.ObjectPath, req, nil)
 	})
 	if resolved != "" {
 		return noopResolved(resolved)
