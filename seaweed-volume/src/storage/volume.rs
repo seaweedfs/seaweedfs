@@ -132,12 +132,11 @@ fn is_skippable_needle_read_error(e: &VolumeError) -> bool {
 }
 
 /// Whether a compaction keeps the record of a needle whose read failed with `e` as it
-/// is on the disk. The size in the header is the one that the index has, so the end of
-/// the record is known.
+/// is on the disk.
 ///
 /// Its data can be wrong in a single bit. As long as the volume has it, a scrub reports
 /// the needle, and a replica can repair it. Without it the needle looks like one that
-/// was deleted, and nothing brings back the lost copy. Mirrors Go's readDamagedRecord.
+/// was deleted, and nothing brings back the lost copy.
 fn keeps_damaged_record(e: &VolumeError, version: Version) -> bool {
     // The older versions check the data of their last needle when they are loaded.
     version == VERSION_3
@@ -1615,13 +1614,7 @@ impl CompactionJob {
                         e
                     ))));
                 }
-                if keeps_damaged_record(&e, version) {
-                    let mut record = vec![0u8; get_actual_size(size, version) as usize];
-                    self.src_dat
-                        .read_exact_at(&mut record, offset.to_actual_offset() as u64)?;
-                    // With another id, the last record of a volume makes it read-only
-                    // when it is loaded.
-                    id.to_bytes(&mut record[COOKIE_SIZE..COOKIE_SIZE + NEEDLE_ID_SIZE]);
+                if let Some(record) = self.read_damaged_record(id, offset, size, &e)? {
                     error!(
                         volume_id = self.id.0,
                         key = id.0,
@@ -1733,6 +1726,30 @@ impl CompactionJob {
         }
 
         Ok(())
+    }
+
+    /// The record of the needle `id` whose read failed with `e` as it is on the disk, but
+    /// for the id, or None if there is none to keep. Mirrors Go's readDamagedRecord.
+    fn read_damaged_record(
+        &self,
+        id: NeedleId,
+        offset: Offset,
+        size: Size,
+        e: &VolumeError,
+    ) -> Result<Option<Vec<u8>>, VolumeError> {
+        if !keeps_damaged_record(e, self.version) {
+            return Ok(None);
+        }
+        let mut record = vec![0u8; get_actual_size(size, self.version) as usize];
+        self.src_dat
+            .read_exact_at(&mut record, offset.to_actual_offset() as u64)?;
+        // The read that failed may have been the one 32GB further on.
+        if Size::from_bytes(&record[COOKIE_SIZE + NEEDLE_ID_SIZE..NEEDLE_HEADER_SIZE]) != size {
+            return Ok(None);
+        }
+        // With another id, the last record of a volume makes it read-only when it is loaded.
+        id.to_bytes(&mut record[COOKIE_SIZE..COOKIE_SIZE + NEEDLE_ID_SIZE]);
+        Ok(Some(record))
     }
 
     /// Replay `.idx` up to the recorded size, as Go's `LoadFromIdx` does, and
