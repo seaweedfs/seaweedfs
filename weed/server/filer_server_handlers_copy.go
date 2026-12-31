@@ -224,10 +224,10 @@ func (fs *FilerServer) checkCopyDestination(ctx context.Context, dstPath util.Fu
 // create, it lands before a rename or delete of a directory above, or after.
 // stored is false when it failed before it could store the entry. The check of
 // the destination runs again if the filer that the copy was sent on to finds
-// another entry there.
+// another entry there. Each attempt starts from newEntry as it was copied.
 func (fs *FilerServer) commitCopiedEntry(ctx context.Context, newEntry, readDstEntry *filer.Entry, overwrite, dataOnly bool, preconditions copyRequestPreconditions, ttlSeconds int32) (code int, stored bool, err error) {
 	for range entryUpdateAttempts {
-		code, stored, err = fs.tryCommitCopiedEntry(ctx, newEntry, readDstEntry, overwrite, dataOnly, preconditions, ttlSeconds)
+		code, stored, err = fs.tryCommitCopiedEntry(ctx, newEntry.ShallowClone(), readDstEntry, overwrite, dataOnly, preconditions, ttlSeconds)
 		if !stored || !errors.Is(err, filer_pb.ErrPreconditionFailed) {
 			return code, stored, err
 		}

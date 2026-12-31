@@ -308,6 +308,45 @@ func TestForwardedCopyChecksTheDestination(t *testing.T) {
 	}
 }
 
+// A data-only copy finds a file at its destination that is gone when the write
+// owner gets the copy. The file it then creates has nothing of the one before.
+func TestForwardedDataCopyOverAFileThatIsGone(t *testing.T) {
+	h := newLinkingFilers(t, newMapStore(t))
+	r := h.newRound()
+	x := r.nameOwnedBy("f", h.addrA)
+	path := util.NewFullPath(r.dir, x)
+	gone := overwriting(r.dir, x, raceChunk("5,4400000001"))
+	gone.Uid, gone.Inode, gone.Extended = 1234, 77, map[string][]byte{"of": []byte("gone")}
+	gone.Remote = &filer_pb.RemoteEntry{StorageName: "gone", RemoteSize: 4}
+	if err := h.fsA.filer.CreateEntry(context.Background(), gone, nil, false, false, nil, false, 255); err != nil {
+		t.Fatal(err)
+	}
+	var forwarded atomic.Int32
+	h.callsA.onForwardedCreate(func() {
+		if forwarded.Add(1) == 1 {
+			if err := h.fsA.filer.Store.DeleteEntry(context.Background(), path); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	if _, _, err := h.fsB.commitCopiedEntry(context.Background(), overwriting(r.dir, x, raceChunk("5,4500000001")), nil, true, true, copyRequestPreconditions{}, 0); err != nil {
+		t.Fatal(err)
+	}
+	if forwarded.Load() == 0 {
+		t.Fatal("the copy was not sent to the write owner")
+	}
+	entry, err := h.fsA.filer.FindEntry(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entry.Chunks) != 1 || entry.Chunks[0].GetFileIdString() != "5,4500000001" {
+		t.Errorf("the file has %v", entry.Chunks)
+	}
+	if entry.Uid == gone.Uid || entry.Inode == gone.Inode || len(entry.Extended) > 0 || entry.Remote != nil {
+		t.Errorf("metadata of the file that is gone: uid %d, inode %d, extended %v, remote %v", entry.Uid, entry.Inode, entry.Extended, entry.Remote)
+	}
+}
+
 // The filer becomes the write owner itself after it released the path. A file
 // that the caller has read may have a link by then.
 func TestOverwriteWhenTheOwnerChanges(t *testing.T) {
