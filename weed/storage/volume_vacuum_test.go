@@ -1057,7 +1057,7 @@ func TestCompactNeedleWithDamagedDataSize(t *testing.T) {
 			syncVolumeFiles(t, v)
 			check := func(when string) []byte {
 				t.Helper()
-				for _, option := range []*ReadOption{nil} {
+				for _, option := range []*ReadOption{nil, {AttemptMetaOnly: true, HasRange: true}} {
 					if _, err := v.readNeedle(&needle.Needle{Id: 2}, option, nil); !errors.Is(err, needle.ErrorCorrupted) {
 						t.Errorf("%s: read with %+v: %v, want that the needle is corrupted", when, option, err)
 					}
