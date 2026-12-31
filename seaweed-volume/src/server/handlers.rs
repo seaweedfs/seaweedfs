@@ -14703,14 +14703,15 @@ pub(crate) mod tests {
         let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let (peer, peer_handle) = spawn_chunk_peer(mode, hits.clone()).await;
         let state = remote_manifest_state(&tmp, spawn_lookup(peer).await);
-        for (i, fid) in [
-            "9,0a12345678",
-            "9,0812345678_2",
-            "9,0a12345678.jpg",
-            "3,04a7b8636e?jwt=x&y=/a/b/9,0a12345678",
-            "3,04a7b8636e#/a/b/9,0a12345678",
-            "9,0a12345678.?jwt=x#",
-            "9/0a12345678/..?jwt=x#",
+        for (i, (fid, asked)) in [
+            ("9,0a12345678", "9,0a12345678"),
+            ("9,012345678", "9,0012345678"),
+            ("9,0812345678_2", "9,0a12345678"),
+            ("9,0a12345678.jpg", "9,0a12345678"),
+            ("3,04a7b8636e?jwt=x&y=/a/b/9,0a12345678", "9,0a12345678"),
+            ("3,04a7b8636e#/a/b/9,0a12345678", "9,0a12345678"),
+            ("9,0a12345678.?jwt=x#", "9,0a12345678"),
+            ("9/0a12345678/..?jwt=x#", "9,0a12345678"),
         ]
         .into_iter()
         .enumerate()
@@ -14725,7 +14726,11 @@ pub(crate) mod tests {
             assert_eq!(body, b"ABCDEFGH", "{fid}");
             let seen = hits.lock().unwrap().drain(..).collect::<Vec<_>>();
             assert_eq!(seen.len(), 1, "{fid}");
-            assert_eq!(seen[0].uri, "/9,0a12345678?proxied=true&cm=false", "{fid}");
+            assert_eq!(
+                seen[0].uri,
+                format!("/{asked}?proxied=true&cm=false"),
+                "{fid}"
+            );
         }
         peer_handle.abort();
     }
