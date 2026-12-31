@@ -62,7 +62,8 @@ type commandVolumeFsck struct {
 	collection                *string
 	collectionMatcher         *wildcard.CollectionMatcher
 	knownVolumeIds            map[uint32]bool
-	knownCollections          map[string]bool // of all volumes, also those this run leaves out
+	knownCollections          map[uint32]string // of all volumes, also those this run leaves out
+	metaLogVolumeIds          map[uint32]bool   // with metadata logs of the filers read
 	volumeIds                 map[uint32]bool
 	tempFolder                string
 	verbose                   *bool
@@ -132,8 +133,8 @@ func (c *commandVolumeFsck) Help() string {
 	that no file refers to and that belong to such a group by the name of their
 	collection are not purged. The filers of a group that have a store each keep
 	metadata logs of their own, which are read from every filer that is running;
-	orphans in their collection, "_meta" or "<filerGroup>__meta", are purged only
-	if -collection names it.
+	orphans in their collection, "_meta" or "<filerGroup>__meta" unless configured,
+	are purged only if -collection names it.
 	With -findMissingChunksInFiler only the files of
 	the filer group that the shell was started with are checked.
 
@@ -424,6 +425,7 @@ func (c *commandVolumeFsck) collectFilerFileIdAndPaths(dataNodeVolumeIdToVInfo m
 		fmt.Fprintf(c.writer, "checking each file from filer path /...\n")
 	}
 
+	c.metaLogVolumeIds = make(map[uint32]bool)
 	files := make(map[uint32]*os.File)
 	writers := make(map[uint32]*bufio.Writer)
 	defer func() {
@@ -587,6 +589,9 @@ func (c *commandVolumeFsck) collectFileIdsFrom(env *CommandEnv, path string, wri
 			buffer := make([]byte, readbufferSize)
 			for item := range outputChan {
 				i := item.(*Item)
+				if strings.HasPrefix(string(i.path), filer.SystemLogDir+"/") {
+					c.metaLogVolumeIds[i.vid] = true
+				}
 				if w, ok := writers[i.vid]; ok {
 					if err := i.writeTo(w, buffer); err != nil {
 						return err
@@ -694,11 +699,18 @@ func (c *commandVolumeFsck) findExtraChunksInVolumeServers(dataNodeVolumeIdToVIn
 		for _, env := range c.filerEnvs {
 			filerGroups[env.FilerGroup()] = true
 		}
+		metaLogs, loggedGroups := metaLogCollections(c.metaLogVolumeIds, c.knownCollections)
+		// A file of another group may use the collection too, which tells nothing
+		// about the files of a group known by its metadata logs.
+		notRead := func(collection string) (filerGroup string, yes bool) {
+			filerGroup, missing := missingFilerGroup(collection, filerGroups)
+			return filerGroup, missing && (collectionInUse[collection] == 0 || loggedGroups[filerGroup])
+		}
 		// All groups keep the files outside of buckets in the collection with no
 		// name, so its orphans are only known with every group running.
 		groupMissing := !filerGroups[""]
-		for collection := range c.knownCollections {
-			if _, missing := missingFilerGroup(collection, filerGroups); missing && collectionInUse[collection] == 0 {
+		for _, collection := range c.knownCollections {
+			if _, yes := notRead(collection); yes {
 				groupMissing = true
 			}
 		}
@@ -711,13 +723,13 @@ func (c *commandVolumeFsck) findExtraChunksInVolumeServers(dataNodeVolumeIdToVIn
 				continue
 			}
 			collection := volumeCollections[volumeId]
-			_, isMetaLog := filer.MetaLogCollectionGroup(collection)
+			isMetaLog := metaLogs[collection]
 			if isMetaLog && !c.collectionMatcher.Names(collection) {
 				fmt.Fprintf(c.writer, "skip purging volume %d: its metadata logs may be those of a filer that is not running; with all filers running, purge them with -collection=%s\n", volumeId, collection)
 				skippedVolumeIds = append(skippedVolumeIds, volumeId)
 				continue
 			}
-			if filerGroup, missing := missingFilerGroup(collection, filerGroups); missing && !isMetaLog && collectionInUse[collection] == 0 {
+			if filerGroup, yes := notRead(collection); yes && !isMetaLog {
 				fmt.Fprintf(c.writer, "skip purging volume %d: collection %s looks like a bucket of filer group %q, which has no filer running; use collection.delete if it is gone\n", volumeId, collection, filerGroup)
 				skippedVolumeIds = append(skippedVolumeIds, volumeId)
 				continue
@@ -762,6 +774,23 @@ func (c *commandVolumeFsck) findExtraChunksInVolumeServers(dataNodeVolumeIdToVIn
 	}
 
 	return nil
+}
+
+// metaLogCollections returns the collections of metadata logs: those named so by
+// default, and those of the logs on logVolumeIds. The named filer groups that
+// have one by its default name are returned too.
+func metaLogCollections(logVolumeIds map[uint32]bool, volumeCollections map[uint32]string) (collections, filerGroups map[string]bool) {
+	collections, filerGroups = make(map[string]bool), make(map[string]bool)
+	for volumeId, collection := range volumeCollections {
+		filerGroup, byDefault := filer.MetaLogCollectionGroup(collection)
+		if byDefault || logVolumeIds[volumeId] && collection != "" {
+			collections[collection] = true
+		}
+		if byDefault && filerGroup != "" {
+			filerGroups[filerGroup] = true
+		}
+	}
+	return
 }
 
 // purgeOneVolume picks the orphan fids to delete for a single volume and
@@ -1369,7 +1398,7 @@ func (c *commandVolumeFsck) collectVolumeIds() (volumeIdToServer map[string]map[
 	}
 
 	volumeIdToServer = make(map[string]map[uint32]VInfo)
-	c.knownCollections = make(map[string]bool)
+	c.knownCollections = make(map[uint32]string)
 	// collect topology information
 	topologyInfo, _, err := collectTopologyInfo(c.env, 0)
 	if err != nil {
@@ -1401,7 +1430,7 @@ func (c *commandVolumeFsck) collectVolumeIds() (volumeIdToServer map[string]map[
 		for _, diskInfo := range t.DiskInfos {
 			for _, ecShardInfo := range diskInfo.EcShardInfos {
 				ecShardCount += 1
-				c.knownCollections[ecShardInfo.Collection] = true
+				c.knownCollections[ecShardInfo.Id] = ecShardInfo.Collection
 				hasShards[ecShardInfo.Id] = true
 				// zero: the server does not tell
 				if ecShardInfo.EncodeTsNs != 0 && ecShardInfo.EncodeTsNs < lastEncode[ecShardInfo.Id] {
@@ -1424,7 +1453,7 @@ func (c *commandVolumeFsck) collectVolumeIds() (volumeIdToServer map[string]map[
 		for _, diskInfo := range t.DiskInfos {
 			for _, vi := range diskInfo.VolumeInfos {
 				volumeCount += 1
-				c.knownCollections[vi.Collection] = true
+				c.knownCollections[vi.Id] = vi.Collection
 				// Beside shards of the same id, a normal volume's index lacks the
 				// needles of the shards.
 				if hasShards[vi.Id] {

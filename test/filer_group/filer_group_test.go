@@ -163,6 +163,9 @@ func TestFilerGroups(t *testing.T) {
 			note, err := servers[0].files.LookupDirectoryEntry(context.Background(), &filer_pb.LookupDirectoryEntryRequest{Directory: "/notes", Name: "a.txt"})
 			require.NoError(t, err)
 			require.NotEmpty(t, note.Entry.Chunks)
+			if group != "" { // its log tells that the group exists, whoever else uses the collection
+				putFile(t, c.of("")[0], "/notes/shared.txt?collection="+collectionOf(group), contentOf("", "shared.txt"))
+			}
 			for _, s := range servers {
 				s.stop()
 			}

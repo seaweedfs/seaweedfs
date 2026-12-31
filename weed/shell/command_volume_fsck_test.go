@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -450,12 +451,15 @@ func TestVolumeFsckCollectFilerFileIdsReachesOutsideBucket(t *testing.T) {
 	}
 	directory := &filer_pb.Entry{IsDirectory: true}
 	stub := &stubFilerServer{entries: map[string]*filer_pb.Entry{
-		"/":                    directory,
-		"/buckets":             directory,
-		"/buckets/col1":        directory,
-		"/buckets/col1/object": {Chunks: []*filer_pb.FileChunk{chunk(11)}},
-		"/topics":              directory,
-		"/topics/system-log":   {Chunks: []*filer_pb.FileChunk{chunk(22)}},
+		"/":                     directory,
+		"/buckets":              directory,
+		"/buckets/col1":         directory,
+		"/buckets/col1/object":  {Chunks: []*filer_pb.FileChunk{chunk(11)}},
+		"/topics":               directory,
+		"/topics/system-log":    {Chunks: []*filer_pb.FileChunk{chunk(22)}},
+		"/topics/.system":       directory,
+		"/topics/.system/log":   directory,
+		"/topics/.system/log/a": {Chunks: []*filer_pb.FileChunk{{Size: 1, Fid: &filer_pb.FileId{VolumeId: 8, FileKey: 44, Cookie: 1}}}},
 	}}
 
 	verbose, findMissing, verify, force := false, false, false, false
@@ -473,6 +477,9 @@ func TestVolumeFsckCollectFilerFileIdsReachesOutsideBucket(t *testing.T) {
 	vinfo := map[string]map[uint32]VInfo{"dn1": {7: {collection: "col1"}}}
 	if err := c.collectFilerFileIdAndPaths(vinfo, false, func(purgeItem) {}, 0, 0); err != nil {
 		t.Fatalf("collect filer file ids: %v", err)
+	}
+	if want := map[uint32]bool{8: true}; !maps.Equal(c.metaLogVolumeIds, want) {
+		t.Errorf("volumes with metadata logs: %v, want %v", c.metaLogVolumeIds, want)
 	}
 
 	db := needle_map.NewMemDb()
@@ -752,6 +759,18 @@ func TestVolumeFsckHttpDeleteBatchDeduplicatesAndRecordsDirs(t *testing.T) {
 	}
 	if _, found := c.purgedDirs["/fail"]; found {
 		t.Errorf("expected /fail not to be recorded in purgedDirs on 404")
+	}
+}
+
+func TestMetaLogCollections(t *testing.T) {
+	collections, filerGroups := metaLogCollections(map[uint32]bool{1: true, 2: true}, map[uint32]string{
+		1: "", 2: "west_logs", 3: "west_logs", 4: "_meta", 5: "east__meta", 6: "photos",
+	})
+	if want := map[string]bool{"west_logs": true, "_meta": true, "east__meta": true}; !maps.Equal(collections, want) {
+		t.Errorf("collections %v, want %v", collections, want)
+	}
+	if want := map[string]bool{"east": true}; !maps.Equal(filerGroups, want) {
+		t.Errorf("filer groups %v, want %v", filerGroups, want)
 	}
 }
 
