@@ -327,6 +327,8 @@ func TestListVersions_FiltersOutDirectoriesAndMissingVersionId(t *testing.T) {
 		&filer_pb.Entry{Name: "v_no_attrs"},                                       // nil Attributes
 		&filer_pb.Entry{Name: "v_no_ext", Attributes: &filer_pb.FuseAttributes{}}, // missing Extended
 		&filer_pb.Entry{Name: "v_empty_ext", Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{s3_constants.ExtVersionIdKey: nil}}, // empty value
+		versionEntry("x", "null"),     // the object "k.versions/x"
+		versionEntry("v_foo", "null"), // the object "k.versions/v_foo"
 		versionEntry("v_zzz", "zzz"),
 	)
 	l := newLister(f)
@@ -347,7 +349,7 @@ func TestListVersions_PaginatesAcrossPages(t *testing.T) {
 	const total = 1030
 	entries := make([]*filer_pb.Entry, 0, total)
 	for i := 0; i < total; i++ {
-		entries = append(entries, versionEntry(fmt.Sprintf("v_%05d", i), fmt.Sprintf("id_%05d", i)))
+		entries = append(entries, versionEntry(fmt.Sprintf("v_%05d", i), fmt.Sprintf("%05d", i)))
 	}
 	f.put(dir, entries...)
 	l := newLister(f)
