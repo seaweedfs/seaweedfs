@@ -96,7 +96,7 @@ func (c *commandVolumeTierUpload) Help() string {
 	Each replica keeps its own local index pointing at the same remote object,
 	so the volume keeps its replica count for reads after tiering. A volume is not
 	uploaded if one replica lacks files that another one has: volume.check.disk -slow
-	shows and repairs that.
+	shows them. To repair that, it needs -apply and the options it names.
 
 	-maxParallelization uploads that many volumes at a time in batch mode, at most
 	one per source server; -concurrency sets the multipart parts of each upload.
