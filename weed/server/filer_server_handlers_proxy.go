@@ -2,7 +2,11 @@ package weed_server
 
 import (
 	"context"
+	"errors"
+	"net/url"
+	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/security"
@@ -27,14 +31,26 @@ var (
 	proxySemaphores sync.Map // host -> chan struct{}
 )
 
-func acquireProxySemaphore(ctx context.Context, host string) error {
+func proxySemaphore(host string) chan struct{} {
 	v, _ := proxySemaphores.LoadOrStore(host, make(chan struct{}, proxyReadConcurrencyPerVolumeServer))
-	sem := v.(chan struct{})
+	return v.(chan struct{})
+}
+
+func acquireProxySemaphore(ctx context.Context, host string) error {
 	select {
-	case sem <- struct{}{}:
+	case proxySemaphore(host) <- struct{}{}:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+}
+
+func tryAcquireProxySemaphore(host string) bool {
+	select {
+	case proxySemaphore(host) <- struct{}{}:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -154,31 +170,137 @@ func isProxyReadFailure(status int) bool {
 	return status == http.StatusNotFound || status == http.StatusTooManyRequests || status >= http.StatusInternalServerError
 }
 
-// proxyToVolumeServerURL forwards the request to already-resolved volume server
-// URLs, one after the other until one of them serves it.
-func (fs *FilerServer) proxyToVolumeServerURL(w http.ResponseWriter, r *http.Request, fileId string, targetURLs ...string) {
-	failure := &proxyFailure{status: http.StatusNotFound}
-	for _, targetURL := range targetURLs {
-		failed := fs.proxyToOneVolumeServer(w, r, fileId, targetURL)
-		if failed == nil {
-			return
-		}
-		if failed.rank() >= failure.rank() {
-			failure = failed
-		}
-	}
-	for k, v := range failure.header {
-		w.Header()[k] = v
-	}
-	w.WriteHeader(failure.status)
-	w.Write(failure.body)
+func (f *proxyFailure) Error() string {
+	return http.StatusText(f.status)
 }
 
-// proxyToOneVolumeServer returns nil once the client has its answer, and what
-// went wrong if it has none yet.
-func (fs *FilerServer) proxyToOneVolumeServer(w http.ResponseWriter, r *http.Request, fileId, targetURL string) *proxyFailure {
+// proxyToVolumeServerURL forwards the request to already-resolved volume server
+// URLs: a read to one after the other until one of them serves it, a write to the
+// first.
+func (fs *FilerServer) proxyToVolumeServerURL(w http.ResponseWriter, r *http.Request, fileId string, targetURLs ...string) {
 	ctx := r.Context()
+	var response *http.Response
+	var failure *proxyFailure
+	if isProxyReadMethod(r.Method) {
+		response, failure = fs.proxyRead(r, fileId, targetURLs)
+	} else {
+		// Exempt from the limit of proxyRead: the bursts which that exists to contain
+		// are replication reads, and an upload queued behind them stalls a caller that
+		// is holding a volume assignment open.
+		response, failure = fs.askVolumeServer(context.WithoutCancel(ctx), r, fileId, targetURLs[0])
+	}
 
+	if failure != nil {
+		for k, v := range failure.header {
+			w.Header()[k] = v
+		}
+		w.WriteHeader(failure.status)
+		w.Write(failure.body)
+		return
+	}
+	defer util_http.CloseResponse(response)
+
+	for k, v := range response.Header {
+		w.Header()[k] = v
+	}
+	w.WriteHeader(response.StatusCode)
+
+	buf := mem.Allocate(128 * 1024)
+	defer mem.Free(buf)
+	if _, copyErr := io.CopyBuffer(w, response.Body, buf); copyErr != nil {
+		glog.V(0).InfofCtx(ctx, "proxy copy %s: %v", fileId, copyErr)
+	}
+}
+
+var errNoProxySlot = errors.New("as many reads as the volume server gets at a time")
+
+// proxyRead asks the volume servers for a chunk: the next one once one fails, and as
+// well once one does not answer, see util_http.OpenChunk.
+func (fs *FilerServer) proxyRead(r *http.Request, fileId string, targetURLs []string) (*http.Response, *proxyFailure) {
+	ctx := r.Context()
+	var mu sync.Mutex // the requests run side by side
+	failure := &proxyFailure{status: http.StatusNotFound}
+
+	for len(targetURLs) > 0 {
+		// Limit concurrent reads per volume server to prevent overload. A read goes
+		// where there is room, and waits for it only before it asks anybody: the wait
+		// would pass for one for the answer of the server. Those without room are
+		// asked when all others have failed.
+		targetURLs = slices.Clone(util_http.ReachableFirst(targetURLs))
+		slices.SortStableFunc(targetURLs, func(a, b string) int { return proxySlotsTaken(a) - proxySlotsTaken(b) })
+		first := targetURLs[0]
+		if err := acquireProxySemaphore(ctx, hostOfUrl(first)); err != nil {
+			glog.V(0).InfofCtx(ctx, "proxy to %s cancelled while waiting: %v", hostOfUrl(first), err)
+			return nil, &proxyFailure{status: http.StatusServiceUnavailable}
+		}
+		var firstAsked atomic.Bool
+		var withoutRoom []string
+
+		response, _, err := util_http.OpenChunk(ctx, targetURLs, func(ctx context.Context, targetURL string) (*http.Response, error) {
+			host := hostOfUrl(targetURL)
+			if hasSlot := targetURL == first && firstAsked.CompareAndSwap(false, true); !hasSlot && !tryAcquireProxySemaphore(host) {
+				mu.Lock()
+				defer mu.Unlock()
+				withoutRoom = append(withoutRoom, targetURL)
+				return nil, errNoProxySlot
+			}
+			response, failed := fs.askVolumeServer(ctx, r, fileId, targetURL)
+			if failed != nil {
+				releaseProxySemaphore(host)
+				mu.Lock()
+				defer mu.Unlock()
+				if failed.rank() >= failure.rank() {
+					failure = failed
+				}
+				return nil, failed
+			}
+			response.Body = &proxySlotBody{ReadCloser: response.Body, release: sync.OnceFunc(func() { releaseProxySemaphore(host) })}
+			return response, nil
+		})
+		if !firstAsked.Swap(true) {
+			releaseProxySemaphore(hostOfUrl(first))
+		}
+		if err == nil {
+			return response, nil
+		}
+		if ctx.Err() != nil {
+			glog.V(1).InfofCtx(ctx, "proxy %s canceled: %v", fileId, err)
+			return nil, &proxyFailure{status: http.StatusServiceUnavailable}
+		}
+		mu.Lock()
+		targetURLs = withoutRoom
+		mu.Unlock()
+	}
+	return nil, failure
+}
+
+// proxySlotBody gives the slot of a read back when its body is closed.
+type proxySlotBody struct {
+	io.ReadCloser
+	release func()
+}
+
+func (b *proxySlotBody) Close() error {
+	defer b.release()
+	return b.ReadCloser.Close()
+}
+
+// proxySlotsTaken is 1 for a volume server that gets as many reads as it may.
+func proxySlotsTaken(targetURL string) int {
+	return len(proxySemaphore(hostOfUrl(targetURL))) / proxyReadConcurrencyPerVolumeServer
+}
+
+func hostOfUrl(rawURL string) string {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	return parsed.Host
+}
+
+// askVolumeServer sends the request to one volume server. For a read, the answer of a
+// server that cannot serve it is a failure, too.
+func (fs *FilerServer) askVolumeServer(ctx context.Context, r *http.Request, fileId, targetURL string) (*http.Response, *proxyFailure) {
 	// targetURL from LookupFileId already contains the fileId in the path
 	// (e.g. http://server:8080/6,08136bdce4). Forward the caller's query params
 	// (e.g. readDeleted=true from weed mount) but drop the internal proxyChunkId.
@@ -198,32 +320,17 @@ func (fs *FilerServer) proxyToOneVolumeServer(w http.ResponseWriter, r *http.Req
 	if isRead {
 		body, contentLength = nil, 0
 	}
-	proxyReq, err := http.NewRequest(r.Method, targetURL, body)
+	// Without the context of its client a read waits for the volume server's answer,
+	// and the abandoned reads of a slow disk keep every slot from the clients that are
+	// still there.
+	proxyReq, err := http.NewRequestWithContext(ctx, r.Method, targetURL, body)
 	if err != nil {
 		glog.ErrorfCtx(ctx, "NewRequest %s: %v", targetURL, err)
-		return &proxyFailure{status: http.StatusInternalServerError}
+		return nil, &proxyFailure{status: http.StatusInternalServerError}
 	}
 	// Without it the upload goes out chunked, and the volume server charges its
 	// upload limit for the largest file it accepts.
 	proxyReq.ContentLength = contentLength
-
-	// Limit concurrent reads per volume server to prevent overload. Writes are
-	// deliberately exempt: the bursts this exists to contain are replication
-	// reads, and an upload queued behind them stalls a caller that is holding a
-	// volume assignment open.
-	if isRead {
-		volumeHost := proxyReq.URL.Host
-		if err := acquireProxySemaphore(ctx, volumeHost); err != nil {
-			glog.V(0).InfofCtx(ctx, "proxy to %s cancelled while waiting: %v", volumeHost, err)
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return nil
-		}
-		defer releaseProxySemaphore(volumeHost)
-		// Give the slot back as soon as the client leaves. Without its context the
-		// read waits for the volume server's answer, and the abandoned reads of a
-		// slow disk keep every slot from the clients that are still there.
-		proxyReq = proxyReq.WithContext(ctx)
-	}
 
 	proxyReq.Header.Set("Host", r.Host)
 	proxyReq.Header.Set("X-Forwarded-For", r.RemoteAddr)
@@ -241,42 +348,31 @@ func (fs *FilerServer) proxyToOneVolumeServer(w http.ResponseWriter, r *http.Req
 	// would not honour it anyway. Mint the credential the volume server does
 	// ask for, at the access level this request needs, and drop the caller's
 	// when there is nothing to mint.
-	if jwt := fs.maybeGetVolumeJwtAuthorizationToken(fileId, !isProxyReadMethod(r.Method)); jwt != "" {
+	if jwt := fs.maybeGetVolumeJwtAuthorizationToken(fileId, !isRead); jwt != "" {
 		proxyReq.Header.Set("Authorization", security.BearerPrefix+jwt)
 	} else {
 		proxyReq.Header.Del("Authorization")
 	}
 
-	proxyResponse, postErr := util_http.GetGlobalHttpClient().Do(proxyReq)
-
-	if postErr != nil {
-		if isRead && ctx.Err() != nil {
-			glog.V(1).InfofCtx(ctx, "proxy %s canceled: %v", fileId, postErr)
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return nil
-		}
-		glog.ErrorfCtx(ctx, "post to filer: %v", postErr)
-		return &proxyFailure{status: http.StatusInternalServerError}
+	send := util_http.GetGlobalHttpClient().Do
+	if isRead {
+		send = util_http.DoRecordingReachability
 	}
-	defer util_http.CloseResponse(proxyResponse)
+	proxyResponse, postErr := send(proxyReq)
+	if postErr != nil {
+		if ctx.Err() == nil {
+			glog.ErrorfCtx(ctx, "post to filer: %v", postErr)
+		}
+		return nil, &proxyFailure{status: http.StatusInternalServerError}
+	}
 
 	if isRead && isProxyReadFailure(proxyResponse.StatusCode) {
+		defer util_http.CloseResponse(proxyResponse)
 		glog.V(1).InfofCtx(ctx, "proxy %s: %s answered %s", fileId, proxyReq.URL.Host, proxyResponse.Status)
 		failure := &proxyFailure{status: proxyResponse.StatusCode, header: proxyResponse.Header}
 		failure.header.Del("Content-Length")
 		failure.body = util_http.ReadErrorBody(proxyResponse, maxProxyFailureBody)
-		return failure
+		return nil, failure
 	}
-
-	for k, v := range proxyResponse.Header {
-		w.Header()[k] = v
-	}
-	w.WriteHeader(proxyResponse.StatusCode)
-
-	buf := mem.Allocate(128 * 1024)
-	defer mem.Free(buf)
-	if _, copyErr := io.CopyBuffer(w, proxyResponse.Body, buf); copyErr != nil {
-		glog.V(0).InfofCtx(ctx, "proxy copy %s: %v", fileId, copyErr)
-	}
-	return nil
+	return proxyResponse, nil
 }

@@ -578,6 +578,116 @@ func TestProxyReadTriesEveryReplica(t *testing.T) {
 	}
 }
 
+// A volume server that takes the request and does not answer, as one on a hung host
+// does, keeps neither the reads that it got nor their slots.
+func TestProxyReadLeavesAHungReplica(t *testing.T) {
+	var asked, left atomic.Int32
+	hung := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/status" {
+			<-r.Context().Done() // the probe whether it is back
+			return
+		}
+		asked.Add(1)
+		<-r.Context().Done()
+		left.Add(1)
+	}))
+	defer hung.Close()
+	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "chunk")
+	}))
+	defer good.Close()
+	hungHost, goodHost := hung.Listener.Addr().String(), good.Listener.Addr().String()
+	defer proxySemaphores.Delete(hungHost)
+	defer proxySemaphores.Delete(goodHost)
+
+	fs := &FilerServer{volumeGuard: security.NewGuard([]string{}, "", 10, "", 10, "", "")}
+	read := func(method string, urls ...string) (int, string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(method, "http://filer:8888/?proxyChunkId="+proxyTestFileId, nil).WithContext(ctx)
+		fs.proxyToVolumeServerURL(w, r, proxyTestFileId, urls...)
+		return w.Code, w.Body.String()
+	}
+	for range 100 { // for the budget that the second requests are on
+		if code, body := read(http.MethodGet, good.URL+"/"+proxyTestFileId); code != http.StatusOK || body != "chunk" {
+			t.Fatalf("got %d %q from a good server", code, body)
+		}
+	}
+
+	var wg sync.WaitGroup
+	for i := range 3 * proxyReadConcurrencyPerVolumeServer {
+		method := http.MethodGet
+		if i%2 == 1 {
+			method = http.MethodHead
+		}
+		wg.Go(func() {
+			if code, body := read(method, hung.URL+"/"+proxyTestFileId, good.URL+"/"+proxyTestFileId); code != http.StatusOK || body != "chunk" && method == http.MethodGet {
+				t.Errorf("%s: got %d %q", method, code, body)
+			}
+		})
+	}
+	wg.Wait()
+	if asked.Load() == 0 {
+		t.Error("the hung server was not asked at all")
+	}
+	for deadline := time.Now().Add(5 * time.Second); left.Load() < asked.Load() || len(proxySemaphore(hungHost))+len(proxySemaphore(goodHost)) > 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d of %d requests to the hung server were given up, %d and %d slots are taken", left.Load(), asked.Load(), len(proxySemaphore(hungHost)), len(proxySemaphore(goodHost)))
+		}
+	}
+}
+
+// A volume server with as many reads as it may get is asked last, once a slot is free.
+func TestProxyReadGoesWhereThereIsRoom(t *testing.T) {
+	var broken atomic.Bool
+	serves := func(body string, breaks bool) (url, host string) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if breaks && broken.Load() {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			io.WriteString(w, body)
+		}))
+		host = server.Listener.Addr().String()
+		t.Cleanup(server.Close)
+		t.Cleanup(func() { proxySemaphores.Delete(host) })
+		return server.URL + "/" + proxyTestFileId, host
+	}
+	full, fullHost := serves("from the full one", false)
+	other, _ := serves("from the other", true)
+	for range proxyReadConcurrencyPerVolumeServer {
+		if err := acquireProxySemaphore(context.Background(), fullHost); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	fs := &FilerServer{volumeGuard: security.NewGuard([]string{}, "", 10, "", 10, "", "")}
+	read := func(ctx context.Context) (int, string) {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodGet, "http://filer:8888/?proxyChunkId="+proxyTestFileId, nil).WithContext(ctx)
+		fs.proxyToVolumeServerURL(w, r, proxyTestFileId, full, other)
+		return w.Code, w.Body.String()
+	}
+	if code, body := read(context.Background()); code != http.StatusOK || body != "from the other" {
+		t.Errorf("got %d %q while the other server has room", code, body)
+	}
+
+	broken.Store(true)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if code, _ := read(ctx); code != http.StatusServiceUnavailable {
+		t.Errorf("got %d, want 503 for a client that left while its read waited for a slot", code)
+	}
+	time.AfterFunc(50*time.Millisecond, func() { releaseProxySemaphore(fullHost) })
+	if code, body := read(context.Background()); code != http.StatusOK || body != "from the full one" {
+		t.Errorf("got %d %q once a slot was free", code, body)
+	}
+	if n := len(proxySemaphore(fullHost)); n != proxyReadConcurrencyPerVolumeServer-1 {
+		t.Errorf("%d slots are taken, want the %d of the others", n, proxyReadConcurrencyPerVolumeServer-1)
+	}
+}
+
 // proxyReplicasMaster tells its clients that volume 3 is on every one of hosts.
 type proxyReplicasMaster struct {
 	master_pb.UnimplementedSeaweedServer
