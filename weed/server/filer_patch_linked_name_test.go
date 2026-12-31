@@ -59,6 +59,10 @@ func TestWriteFromEntryKeepsAWriteThroughAnotherName(t *testing.T) {
 			}
 			return err
 		}, func(entry *filer_pb.Entry) bool { return string(entry.Extended["patched"]) == "1" }},
+		{"append", func(ctx context.Context, client filer_pb.SeaweedFilerClient, r *linkedRound) error {
+			_, err := client.AppendToEntry(ctx, &filer_pb.AppendToEntryRequest{Directory: r.dir, EntryName: "x", Chunks: raceChunk("4,0100000001")})
+			return err
+		}, func(entry *filer_pb.Entry) bool { return len(entry.Chunks) == 2 }},
 	} {
 		for _, other := range []string{"same filer", "another filer"} {
 			t.Run(tc.name+" "+other, func(t *testing.T) {
