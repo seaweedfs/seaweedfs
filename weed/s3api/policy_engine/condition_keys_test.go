@@ -95,7 +95,8 @@ func TestCopySourceIsTheObjectThatIsCopied(t *testing.T) {
 		if err := engine.SetBucketPolicy("b", strings.ReplaceAll(`{"Version":"2012-10-17","Statement":[
 			{"Effect":"Allow","Principal":"*","Action":"s3:PutObject","Resource":"arn:aws:s3:::b/any/*"},
 			{"Effect":"Deny","Principal":"*","Action":"s3:PutObject","Resource":"arn:aws:s3:::b/any/*","Condition":{"StringLike":{"s3:x-amz-copy-source":"SRC/secret/*"}}},
-			{"Effect":"Allow","Principal":"*","Action":"s3:PutObject","Resource":"arn:aws:s3:::b/one/*","Condition":{"StringEquals":{"s3:x-amz-copy-source":"SRC/a b+c.txt"}}}]}`, "SRC", slash+"src")); err != nil {
+			{"Effect":"Allow","Principal":"*","Action":"s3:PutObject","Resource":"arn:aws:s3:::b/one/*","Condition":{"StringEquals":{"s3:x-amz-copy-source":"SRC/a b+c.txt"}}},
+			{"Effect":"Allow","Principal":"*","Action":"s3:PutObject","Resource":"arn:aws:s3:::b/copy/*","Condition":{"Null":{"s3:x-amz-copy-source":"false"}}}]}`, "SRC", slash+"src")); err != nil {
 			t.Fatal(err)
 		}
 		copied := func(key string, sources ...string) bool {
@@ -119,6 +120,9 @@ func TestCopySourceIsTheObjectThatIsCopied(t *testing.T) {
 			if !copied("one/key", source) {
 				t.Errorf("a copy of %s was not allowed", source)
 			}
+		}
+		if copied("copy/key") || !copied("copy/key", "src/x") {
+			t.Error("an upload was allowed where only copies are, or a copy was not")
 		}
 		// The first of several is copied.
 		if copied("any/key", "src/secret/x", "src/public/x") || copied("one/key", "src/secret/x", "src/a%20b+c.txt") {

@@ -28,7 +28,15 @@ func TestSTSSessionPolicyEvaluatesRequestConditions(t *testing.T) {
 			{
 				Effect:   "Allow",
 				Action:   []string{"s3:PutObject"},
-				Resource: []string{"arn:aws:s3:::cond-bucket/*", "arn:aws:s3:::kms-bucket/*", "arn:aws:s3:::tls-bucket/*", "arn:aws:s3:::copy-bucket/*"},
+				Resource: []string{"arn:aws:s3:::cond-bucket/*", "arn:aws:s3:::kms-bucket/*", "arn:aws:s3:::tls-bucket/*", "arn:aws:s3:::copy-bucket/*", "arn:aws:s3:::copy-only-bucket/*"},
+			},
+			{
+				Effect:   "Deny",
+				Action:   []string{"s3:PutObject"},
+				Resource: []string{"arn:aws:s3:::copy-only-bucket/*"},
+				Condition: map[string]map[string]interface{}{
+					"Null": {"s3:x-amz-copy-source": "true"},
+				},
 			},
 			{
 				Effect:   "Deny",
@@ -122,6 +130,8 @@ func TestSTSSessionPolicyEvaluatesRequestConditions(t *testing.T) {
 		{name: "object lock mode", bucket: "cond-bucket", headers: map[string]string{"X-Amz-Object-Lock-Mode": "GOVERNANCE"}, want: s3err.ErrAccessDenied},
 		{name: "copy", bucket: "copy-bucket", headers: map[string]string{"X-Amz-Copy-Source": "/src/%70ublic/x"}, want: s3err.ErrNone},
 		{name: "copy, slash in the policy", bucket: "copy-bucket", headers: map[string]string{"X-Amz-Copy-Source": "src/shared/x"}, want: s3err.ErrNone},
+		{name: "copy where nothing else is allowed", bucket: "copy-only-bucket", headers: map[string]string{"X-Amz-Copy-Source": "src/x"}, want: s3err.ErrNone},
+		{name: "upload where only copies are allowed", bucket: "copy-only-bucket", want: s3err.ErrAccessDenied},
 		{name: "copy from elsewhere", bucket: "copy-bucket", headers: map[string]string{"X-Amz-Copy-Source": "/src/secret/x"}, want: s3err.ErrAccessDenied},
 		{name: "presigned v4", bucket: "cond-bucket", query: "?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=key%2F20261119%2Fus-east-1%2Fs3%2Faws4_request", want: s3err.ErrAccessDenied},
 		{name: "presigned v2", bucket: "cond-bucket", query: "?AWSAccessKeyId=key&Expires=1&Signature=sig", want: s3err.ErrAccessDenied},
