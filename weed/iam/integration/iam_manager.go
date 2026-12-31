@@ -1214,8 +1214,8 @@ func (m *IAMManager) CreateRole(ctx context.Context, filerAddress string, roleNa
 
 // UpdateRole changes a role atomically in the role store (see
 // RoleStore.UpdateRole). update receives the role's current definition, nil
-// when it does not exist, and its result is validated like CreateRole's; a
-// nil result deletes the role.
+// when it does not exist, and what it changes is validated like CreateRole's;
+// a nil result deletes the role.
 // The IAM API's role actions use it, so a change made on one S3 server is
 // neither lost to a concurrent change on another nor written over a delete.
 func (m *IAMManager) UpdateRole(ctx context.Context, roleName string, update RoleUpdate) error {
@@ -1223,11 +1223,22 @@ func (m *IAMManager) UpdateRole(ctx context.Context, roleName string, update Rol
 		return fmt.Errorf("IAM manager not initialized")
 	}
 	return m.roleStore.UpdateRole(ctx, "", roleName, func(current *RoleDefinition) (*RoleDefinition, error) {
+		var stored *policy.PolicyDocument
+		if current != nil {
+			stored = current.TrustPolicy
+		}
 		next, err := update(current)
 		if err != nil || next == nil {
 			return next, err
 		}
-		if err := PrepareRoleDefinition(roleName, next); err != nil {
+		// A trust policy stored before it would be refused does not block other changes.
+		trust := next.TrustPolicy
+		if trust == stored {
+			next.TrustPolicy = nil
+		}
+		err = PrepareRoleDefinition(roleName, next)
+		next.TrustPolicy = trust
+		if err != nil {
 			return nil, err
 		}
 		return next, nil

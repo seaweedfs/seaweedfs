@@ -407,3 +407,31 @@ func TestStoredDenyWithEmptyPrincipalDeniesEverybody(t *testing.T) {
 	}}))
 	assert.ErrorIs(t, iamManager.ValidateTrustPolicyForPrincipal(ctx, "arn:aws:iam::role/closed", "arn:aws:iam::000000000000:user/dev"), ErrTrustPolicyDenied)
 }
+
+func TestUpdateRoleWithAStoredTrustPolicyThatIsRefusedNow(t *testing.T) {
+	iamManager := setupIntegratedIAMSystem(t)
+	ctx := context.Background()
+	refused := func() *policy.PolicyDocument {
+		return &policy.PolicyDocument{Version: "2012-10-17", Statement: []policy.Statement{
+			{Effect: "Allow", Principal: map[string]interface{}{}, Action: []string{"sts:AssumeRole"}},
+		}}
+	}
+	require.NoError(t, iamManager.GetRoleStore().StoreRole(ctx, "", "old", &RoleDefinition{
+		RoleName: "old", TrustPolicy: refused(), AttachedPolicies: []string{"S3ReadOnlyPolicy"},
+	}))
+	update := func(change func(role *RoleDefinition)) error {
+		return iamManager.UpdateRole(ctx, "old", func(current *RoleDefinition) (*RoleDefinition, error) {
+			change(current)
+			return current, nil
+		})
+	}
+
+	require.NoError(t, update(func(role *RoleDefinition) { role.AttachedPolicies = nil }))
+	role, err := iamManager.GetRole(ctx, "old")
+	require.NoError(t, err)
+	assert.Empty(t, role.AttachedPolicies)
+	assert.Equal(t, refused(), role.TrustPolicy)
+
+	assert.ErrorContains(t, update(func(role *RoleDefinition) { role.TrustPolicy = refused() }), "names a principal")
+	assert.ErrorContains(t, update(func(role *RoleDefinition) { role.MaxSessionDuration = 1 }), "MaxSessionDuration")
+}
