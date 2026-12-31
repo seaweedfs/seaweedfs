@@ -119,7 +119,7 @@ impl VolumeError {
 /// during compaction. Anything else (real disk EIO, ERROR_CRC on Windows,
 /// network timeouts, EROFS, etc.) is transient or environmental and must
 /// abort the compaction so an operator notices.
-fn is_skippable_needle_read_error(e: &VolumeError) -> bool {
+pub(crate) fn is_skippable_needle_read_error(e: &VolumeError) -> bool {
     match e {
         VolumeError::Io(io_err) => io_err.kind() == io::ErrorKind::UnexpectedEof,
         VolumeError::Needle(NeedleError::SizeMismatch { .. }) => true,
@@ -204,7 +204,7 @@ fn check_compacted_against_snapshot(
 }
 
 /// Read and parse the needle at `offset` through `read_at`.
-fn read_needle_with(
+pub(crate) fn read_needle_with(
     read_at: impl Fn(&mut [u8], u64) -> Result<(), VolumeError>,
     n: &mut Needle,
     offset: i64,
