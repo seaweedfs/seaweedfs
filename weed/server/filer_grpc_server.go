@@ -810,8 +810,12 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 		}
 	}
 	lockPath := util.FullPath(req.LockKey)
-	unlock, _ := filer.LockEntryPaths(fs.entryLockTable, "ObjectTransaction", uploadPath, lockPath, util.FullPath(req.ConditionKey), pointerPath)
+	locked := []util.FullPath{uploadPath, lockPath, util.FullPath(req.ConditionKey), pointerPath}
+	unlock, _ := filer.LockEntryPaths(fs.entryLockTable, "ObjectTransaction", locked...)
 	defer unlock()
+	if err := fs.sentWrites.wait(locked...); err != nil {
+		return nil, err
+	}
 
 	// Under the same lock the first application committed with, a failover
 	// replay of the same request replays its recorded outcome instead of

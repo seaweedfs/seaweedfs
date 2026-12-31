@@ -26,7 +26,7 @@ import (
 // fenced lookup cannot read renamed state under a fence preceding its events.
 // Path order avoids deadlock with a reverse rename. A create below either
 // path takes that path's lock shared and so waits; the returned func releases.
-// Writes sent on from below either path are waited for (noteSentWrite).
+// Writes sent on from either path, below or above it are waited for (noteSentWrite).
 func (fs *FilerServer) acquireRenamePathLocks(intention string, oldPath, newPath util.FullPath) (unlock func(), err error) {
 	unlock, _ = filer.LockEntryPaths(fs.entryLockTable, intention, oldPath, newPath)
 	if err = fs.sentWrites.wait(oldPath, newPath); err != nil {
@@ -38,8 +38,8 @@ func (fs *FilerServer) acquireRenamePathLocks(intention string, oldPath, newPath
 // lockEntryWrite takes the entry lock of a path about to be created, changed
 // or deleted and, shared, those of its ancestors: the write lands before a
 // rename or delete of a directory above it, or after. waited reports the second.
-// Writes sent on from path or below it are waited for (noteSentWrite). With an
-// error, nothing is locked.
+// Writes sent on from path, below or above it are waited for (noteSentWrite).
+// With an error, nothing is locked.
 func (fs *FilerServer) lockEntryWrite(intention string, path util.FullPath) (unlock func(), waited bool, err error) {
 	unlock, waited = filer.LockEntryPaths(fs.entryLockTable, intention, "", path)
 	if err = fs.sentWrites.wait(path); err != nil {
@@ -101,14 +101,17 @@ func answerLost(err error) bool {
 	return false
 }
 
-// wait returns once the writes sent from targets, or from below them, are
-// answered. The caller has targets locked, so that no more are sent, and makes
-// no change if they are not answered in time.
+// wait returns once the writes sent from targets (any may be empty), or from
+// below them, are answered. So are those from above: a create below a file makes
+// it a directory with the chunks it has. The caller has targets locked, so that
+// no more are sent, and makes no change if they are not answered in time.
 func (s *sentWrites) wait(targets ...util.FullPath) error {
 	var sent []chan struct{}
 	s.mu.Lock()
 	for done, path := range s.paths {
-		if slices.ContainsFunc(targets, func(target util.FullPath) bool { return path == target || path.IsUnder(target) }) {
+		if slices.ContainsFunc(targets, func(target util.FullPath) bool {
+			return target != "" && (path == target || path.IsUnder(target) || target.IsUnder(path))
+		}) {
 			sent = append(sent, done)
 		}
 	}

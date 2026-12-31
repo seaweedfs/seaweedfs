@@ -163,6 +163,84 @@ func changeDuringOverwrite(t *testing.T, givenUp, refused bool) {
 	}
 }
 
+// An overwrite of x is on its way from B to the write owner when B gets a write
+// below x, which makes x a directory that keeps its chunks. The write waits.
+func TestWriteBelowAFileWhoseOverwriteIsSentOn(t *testing.T) {
+	const oldChunk, newChunk = "5,6500000001", "5,6600000001"
+	child := func() *filer_pb.Entry { return &filer_pb.Entry{Name: "y", Attributes: raceFileAttributes()} }
+	for _, below := range []struct {
+		name  string
+		write func(r *linkedRound, x string) error
+	}{
+		{"create", func(r *linkedRound, x string) error {
+			return createThrough(context.Background(), r.h.fsB, r.dir+"/"+x, child())
+		}},
+		{"rename", func(r *linkedRound, x string) error {
+			_, err := r.h.fsB.AtomicRenameEntry(context.Background(), &filer_pb.AtomicRenameEntryRequest{OldDirectory: r.dir, OldName: "src", NewDirectory: r.dir + "/" + x, NewName: "y"})
+			return err
+		}},
+		{"object transaction", func(r *linkedRound, x string) error {
+			resp, err := r.h.fsB.ObjectTransaction(context.Background(), &filer_pb.ObjectTransactionRequest{
+				LockKey:   r.dir + "/" + x + "/y",
+				Mutations: []*filer_pb.ObjectMutation{{Type: filer_pb.ObjectMutation_PUT, Directory: r.dir + "/" + x, Name: "y", Entry: child()}},
+			})
+			if err == nil && resp.Error != "" {
+				err = errors.New(resp.Error)
+			}
+			return err
+		}},
+	} {
+		for _, overwrite := range plainWrites {
+			t.Run(below.name+"/"+overwrite.name, func(t *testing.T) {
+				h := newLinkingFilers(t, newMapStore(t))
+				r := h.newRound()
+				x := r.nameOwnedBy("f", h.addrA)
+				if err := r.create(h.addrA, &filer_pb.Entry{Name: x, Attributes: raceFileAttributes(), Chunks: raceChunk(oldChunk)}, false); err != nil {
+					t.Fatal(err)
+				}
+				if err := r.create(h.addrB, &filer_pb.Entry{Name: "src", Attributes: raceFileAttributes()}, false); err != nil {
+					t.Fatal(err)
+				}
+				old, err := r.lookup(h.addrA, x)
+				if err != nil {
+					t.Fatal(err)
+				}
+				written := make(chan error, 1)
+				sent := false
+				h.callsA.onForwardedWrite(func() {
+					if sent {
+						return
+					}
+					sent = true
+					go func() { written <- below.write(r, x) }()
+					select {
+					case err := <-written:
+						t.Errorf("the write below the file did not wait: %v", err)
+						written <- err
+					case <-time.After(50 * time.Millisecond):
+					}
+				})
+				if err := overwrite.write(context.Background(), h.fsB, r.dir, x, old, raceChunk(newChunk)); err != nil || !sent {
+					t.Fatalf("overwrite: %v, sent on: %v", err, sent)
+				}
+				if err := <-written; err != nil {
+					t.Fatalf("write below the file: %v", err)
+				}
+				entry, err := h.fsA.filer.FindEntry(context.Background(), util.NewFullPath(r.dir, x))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !entry.IsDirectory() || !readsChunk(entry, newChunk) {
+					t.Errorf("a directory: %v, with %v, not what was written", entry.IsDirectory(), entry.Chunks)
+				}
+				if _, err := r.lookup(h.addrA, x+"/y"); err != nil {
+					t.Errorf("the entry below the file: %v", err)
+				}
+			})
+		}
+	}
+}
+
 // answerError is the error of a handler that answers none of accepted: that of
 // a refusal that asks for a retry if it is 503.
 func answerError(answer *httptest.ResponseRecorder, accepted ...int) error {
@@ -237,7 +315,7 @@ func TestSentWriteWaitEnds(t *testing.T) {
 	for _, tc := range []struct {
 		path  util.FullPath
 		waits bool
-	}{{"/d/x", true}, {"/d", true}, {"/d/xy", false}, {"/d/x/y", false}} {
+	}{{"/d/x", true}, {"/d", true}, {"/d/x/y", true}, {"/d/xy", false}, {"/d/xy/z", false}, {"/d/w", false}} {
 		start := time.Now()
 		unlock, _, err := fs.lockEntryWrite("test", tc.path)
 		if waited := time.Since(start) >= sentWriteWait; tc.waits && !waited {
