@@ -98,7 +98,7 @@ func (m *CollectionMatcher) Names(collection string) bool {
 	if collection == "" {
 		return m.matchEmpty
 	}
-	return slices.Contains(m.wildcards, collection)
+	return slices.Contains(m.wildcards, collection) || slices.Contains(m.literals, collection)
 }
 
 // splitCollectionEntries splits a filter on the commas that separate entries.

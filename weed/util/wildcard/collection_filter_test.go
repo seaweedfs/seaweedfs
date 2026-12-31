@@ -130,4 +130,15 @@ func TestCollectionMatcherNames(t *testing.T) {
 			t.Errorf("filter %q names the default collection: %v", filter, got)
 		}
 	}
+
+	matcher, err := CompileCollectionMatcher("west_logs(2024)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !matcher.Names("west_logs(2024)") {
+		t.Error("a name with regex syntax is not taken as a name")
+	}
+	if matcher.Names("west_logs2024") {
+		t.Error("a match of the regex is taken as its name")
+	}
 }
