@@ -130,6 +130,17 @@ func (e *EmbeddedIamApi) republishIdentity(ctx context.Context, userName string)
 	return nil
 }
 
+// reloadIfMissing reloads this server when there was nothing to delete: an earlier delete
+// may have been stored without the reload after it.
+func (e *EmbeddedIamApi) reloadIfMissing(iamErr *iamError) {
+	if iamErr.Code != iam.ErrCodeNoSuchEntityException {
+		return
+	}
+	if err := e.ReloadConfiguration(); err != nil {
+		glog.Errorf("Failed to reload IAM configuration: %v", err)
+	}
+}
+
 // persistGroup writes the one group a handler changed in s3cfg through the credential manager.
 func (e *EmbeddedIamApi) persistGroup(ctx context.Context, s3cfg *iam_pb.S3ApiConfiguration, groupName string) error {
 	for _, g := range s3cfg.Groups {
@@ -3363,6 +3374,7 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 		userName, accessKeyId := values.Get("UserName"), values.Get("AccessKeyId")
 		var iamErr *iamError
 		if response, iamErr = e.DeleteAccessKey(s3cfg, values); iamErr != nil {
+			e.reloadIfMissing(iamErr)
 			return nil, iamErr
 		}
 		// Targeted write: credentialManager.DeleteAccessKey removes the key from the one identity
@@ -3686,6 +3698,7 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 		var iamErr *iamError
 		response, iamErr = e.DeleteGroupPolicy(s3cfg, values)
 		if iamErr != nil {
+			e.reloadIfMissing(iamErr)
 			return nil, iamErr
 		}
 		changed = false

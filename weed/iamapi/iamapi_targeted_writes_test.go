@@ -412,6 +412,32 @@ func TestIamApiDeleteOfAMissingPolicyBringsNoKeyBack(t *testing.T) {
 	require.False(t, found)
 }
 
+// A repeated delete finds nothing, and still reloads a server that missed the first one.
+func TestIamApiRepeatedDeleteReloads(t *testing.T) {
+	ctx := context.Background()
+	const accessKey = "AKIATESTFAKEKEY00001"
+	for _, form := range []url.Values{
+		{"Action": {"DeleteAccessKey"}, "UserName": {"alice"}, "AccessKeyId": {accessKey}},
+		{"Action": {"DeleteGroupPolicy"}, "GroupName": {"staff"}, "PolicyName": {"p"}},
+	} {
+		srv, cm, _ := iamApiServerWithCredentialManager()
+		require.NoError(t, cm.CreateUser(ctx, &iam_pb.Identity{Name: "alice", Credentials: []*iam_pb.Credential{{AccessKey: accessKey, SecretKey: "secret"}}}))
+		require.NoError(t, cm.CreateGroup(ctx, &iam_pb.Group{Name: "staff"}))
+		require.NoError(t, srv.iam.LoadS3ApiConfigurationFromCredentialManager())
+		require.NoError(t, cm.DeleteAccessKey(ctx, "alice", accessKey))
+		_, _, found := srv.iam.LookupByAccessKey(accessKey)
+		require.True(t, found)
+
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rr := httptest.NewRecorder()
+		srv.DoActions(rr, req)
+		require.Equal(t, http.StatusNotFound, rr.Code, rr.Body.String())
+		_, _, found = srv.iam.LookupByAccessKey(accessKey)
+		require.False(t, found, form.Get("Action"))
+	}
+}
+
 func TestIamApiUpdateUserRenameTargeted(t *testing.T) {
 	srv, cm, counter, _ := targetedIamApiServer()
 	ctx := context.Background()

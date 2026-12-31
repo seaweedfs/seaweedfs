@@ -1422,6 +1422,17 @@ func (iama *IamApiServer) republishIdentity(ctx context.Context, cm *credential.
 	return nil
 }
 
+// reloadIfMissing reloads this server when there was nothing to delete: an earlier delete
+// may have been stored without the reload after it.
+func (iama *IamApiServer) reloadIfMissing(iamErr *IamError) {
+	if iama.iam == nil || iamErr.Code != iam.ErrCodeNoSuchEntityException {
+		return
+	}
+	if err := iama.iam.LoadS3ApiConfigurationFromCredentialManager(); err != nil {
+		glog.Warningf("Failed to reload IAM configuration: %v", err)
+	}
+}
+
 // persistGroupAction writes the one group that a group action changed in s3cfg through the
 // credential manager. It does nothing and returns false for the other actions.
 func persistGroupAction(ctx context.Context, cm *credential.CredentialManager, s3cfg *iam_pb.S3ApiConfiguration, values url.Values) (bool, error) {
@@ -1720,6 +1731,7 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 		userName, accessKeyId := values.Get("UserName"), values.Get("AccessKeyId")
 		var iamErr *IamError
 		if response, iamErr = iama.DeleteAccessKey(s3cfg, values); iamErr != nil {
+			iama.reloadIfMissing(iamErr)
 			writeIamErrorResponse(w, r, reqID, iamErr)
 			return
 		}
@@ -2013,6 +2025,7 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 		var err *IamError
 		response, err = iama.DeleteGroupPolicy(s3cfg, values)
 		if err != nil {
+			iama.reloadIfMissing(err)
 			writeIamErrorResponse(w, r, reqID, err)
 			return
 		}

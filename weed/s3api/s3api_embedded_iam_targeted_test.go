@@ -319,6 +319,24 @@ func TestEmbeddedIamDeleteOfAMissingPolicyBringsNoKeyBack(t *testing.T) {
 	require.Equal(t, 1, reloads)
 }
 
+// A repeated delete finds nothing, and still reloads a server that missed the first one.
+func TestEmbeddedIamRepeatedDeleteReloads(t *testing.T) {
+	api, _ := newTargetedWriteTestApi(t, &iam_pb.S3ApiConfiguration{
+		Identities: []*iam_pb.Identity{{Name: "alice"}}, Groups: []*iam_pb.Group{{Name: "staff"}},
+	})
+	reloads := 0
+	api.reloadConfigurationFunc = func() error { reloads++; return nil }
+	for i, vals := range []url.Values{
+		{"Action": {"DeleteAccessKey"}, "UserName": {"alice"}, "AccessKeyId": {"AKIATESTFAKEKEY00001"}},
+		{"Action": {"DeleteGroupPolicy"}, "GroupName": {"staff"}, "PolicyName": {"p"}},
+	} {
+		_, iamErr := api.ExecuteAction(context.Background(), vals, false, "")
+		require.NotNil(t, iamErr)
+		require.Equal(t, iam.ErrCodeNoSuchEntityException, iamErr.Code)
+		require.Equal(t, i+1, reloads, vals.Get("Action"))
+	}
+}
+
 func TestEmbeddedIamDeleteUserPolicyTargeted(t *testing.T) {
 	api, rec := newTargetedWriteTestApi(t, &iam_pb.S3ApiConfiguration{
 		Identities: []*iam_pb.Identity{{Name: "alice"}},
