@@ -3,6 +3,7 @@ package filer
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -11,8 +12,8 @@ import (
 // Names may hold any byte, so a path of the right length can end as a link id does.
 func TestLockOfAPathThatEndsLikeALinkId(t *testing.T) {
 	for name, id := range map[string]HardLinkId{
-		"file":   FirstLinkLock("/1234567890\x01"),
-		"folder": FirstLinksLock("/12345678901\x01"),
+		"file":   FirstLinkLock("/123456/f\x01"),
+		"folder": FirstLinkLock("/123456\x01/f"),
 	} {
 		t.Run(name, func(t *testing.T) {
 			wrapper := countingWrapper(newStubFilerStore())
@@ -34,5 +35,44 @@ func TestLockOfAPathThatEndsLikeALinkId(t *testing.T) {
 			lost = true
 			assert.Error(t, wrapper.InsertEntry(held, &Entry{FullPath: "/lost"}))
 		})
+	}
+}
+
+// Another filer holds the last lock and waits for the first one.
+func TestLocksTakenAtOnceAreGivenUpForAnotherThatWaits(t *testing.T) {
+	wrapper := countingWrapper(newStubFilerStore())
+	locks := map[string]chan struct{}{}
+	ids := AllFirstLinkLocks("/dir")[:4]
+	for _, id := range ids {
+		locks[string(id)] = make(chan struct{}, 1)
+	}
+	wrapper.linkLock = func(ctx context.Context, id HardLinkId) (func(), func() bool, error) {
+		select {
+		case locks[string(id)] <- struct{}{}:
+			return func() { <-locks[string(id)] }, func() bool { return true }, nil
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		}
+	}
+	first, last := locks[string(ids[0])], locks[string(ids[3])]
+	last <- struct{}{}
+	go func() {
+		time.Sleep(firstLinksWait / 4) // the others are taken by then
+		first <- struct{}{}
+		<-first
+		<-last
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	held, release, err := (&Filer{Store: wrapper}).HoldFirstLinks(ctx, ids)
+	require.NoError(t, err)
+	for _, id := range ids {
+		assert.True(t, HoldsLink(held, id))
+		assert.Len(t, locks[string(id)], 1)
+	}
+	release()
+	for _, id := range ids {
+		assert.Empty(t, locks[string(id)])
 	}
 }

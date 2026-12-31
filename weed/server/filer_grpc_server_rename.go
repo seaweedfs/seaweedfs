@@ -137,7 +137,7 @@ func (fs *FilerServer) lockLinksAt(ctx context.Context, intention string, hardLi
 	if !fs.ringPeerSharesStore() || fs.filer.RefusesConflictingCommits(ctx, paths[0]) {
 		return fs.lockLinkWrite(ctx, intention, hardLinkId)
 	}
-	linkIds, firstLinks, err := fs.linksAt(ctx, hardLinkId, paths)
+	linkIds, firstLinks, folder, err := fs.linksAt(ctx, paths)
 	if err != nil {
 		return ctx, func() {}, err
 	}
@@ -145,8 +145,17 @@ func (fs *FilerServer) lockLinksAt(ctx context.Context, intention string, hardLi
 	if err != nil {
 		return ctx, func() {}, err
 	}
+	if folder && len(hardLinkId) == 0 && fs.filer.LocksBeforeTransaction() {
+		var unlockFiles func()
+		if held, unlockFiles, _, err = fs.lockFilesIn(held, paths[0]); err != nil {
+			unlockFirst()
+			return ctx, func() {}, err
+		}
+		unlockTarget := unlockFirst
+		unlockFirst = func() { unlockFiles(); unlockTarget() }
+	}
 	if len(firstLinks) > 0 {
-		if linkIds, _, err = fs.linksAt(held, hardLinkId, paths); err != nil {
+		if linkIds, _, _, err = fs.linksAt(held, paths); err != nil {
 			unlockFirst()
 			return ctx, func() {}, err
 		}
@@ -159,29 +168,57 @@ func (fs *FilerServer) lockLinksAt(ctx context.Context, intention string, hardLi
 	return held, func() { unlockLinks(); unlockFirst() }, nil
 }
 
-// linksAt returns the links of the files at paths, and the locks for those that
-// have none. hardLinkId is the link a write brings; a rename, from the first
-// path to the second, brings none.
-func (fs *FilerServer) linksAt(ctx context.Context, hardLinkId []byte, paths []util.FullPath) (linkIds, firstLinks [][]byte, err error) {
+// linksAt returns the links of the files at paths, the locks for those that
+// have none, and whether there is a folder at the first path.
+func (fs *FilerServer) linksAt(ctx context.Context, paths []util.FullPath) (linkIds, firstLinks [][]byte, folder bool, err error) {
 	for i, p := range paths {
 		entry, findErr := fs.filer.FindEntryWithoutRemoteFetch(ctx, p)
 		switch {
 		case errors.Is(findErr, filer_pb.ErrNotFound):
 		case findErr != nil:
-			return nil, nil, fmt.Errorf("look up %s: %w", p, findErr)
+			return nil, nil, false, fmt.Errorf("look up %s: %w", p, findErr)
 		case len(entry.HardLinkId) > 0:
 			linkIds = append(linkIds, entry.HardLinkId)
 		case !entry.IsDirectory():
 			firstLinks = append(firstLinks, filer.FirstLinkLock(p))
-			if len(hardLinkId) > 0 {
-				dir, _ := p.DirAndName()
-				firstLinks = append(firstLinks, filer.FirstLinksLock(util.FullPath(dir)))
-			}
-		case i == 0 && len(hardLinkId) == 0:
-			firstLinks = append(firstLinks, filer.FirstLinksLock(p))
+		case i == 0:
+			folder = true
 		}
 	}
-	return linkIds, firstLinks, nil
+	return linkIds, firstLinks, folder, nil
+}
+
+// lockFilesIn takes the locks that keep the files in dir, which a rename moves,
+// from getting their first link. It returns what is in dir by then, or nil if
+// that is much: the locks are those of any file then.
+func (fs *FilerServer) lockFilesIn(ctx context.Context, dir util.FullPath) (held context.Context, unlock func(), entries []*filer.Entry, err error) {
+	held, unlock = ctx, func() {}
+	if !fs.ringPeerSharesStore() || !fs.filer.SharesLinkLock(ctx) {
+		return held, unlock, nil, nil
+	}
+	for {
+		entries, hasMore, err := fs.filer.ListDirectoryEntries(held, dir, "", false, filer.FirstLinkLocks, "", "", "")
+		if err != nil {
+			unlock()
+			return ctx, func() {}, nil, err
+		}
+		var ids []filer.HardLinkId
+		if hasMore {
+			ids, entries = filer.AllFirstLinkLocks(dir), nil
+		}
+		for _, entry := range entries {
+			if !entry.IsDirectory() {
+				ids = append(ids, filer.FirstLinkLock(entry.FullPath))
+			}
+		}
+		if !slices.ContainsFunc(ids, func(id filer.HardLinkId) bool { return !filer.HoldsLink(held, id) }) {
+			return held, unlock, entries, nil
+		}
+		unlock()
+		if held, unlock, err = fs.filer.HoldFirstLinks(ctx, ids); err != nil {
+			return ctx, func() {}, nil, fmt.Errorf("lock the files in %s: %w", dir, err)
+		}
+	}
 }
 
 // lockWrittenLink is lockLinksAt for the write of one name. Only a linked file
@@ -1063,19 +1100,21 @@ func (fs *FilerServer) moveFolderSubEntries(ctx context.Context, stream filer_pb
 
 	glog.V(1).Infof("moving folder %s => %s", currentDirPath, newDirPath)
 
-	ctx, release, err := fs.filer.HoldLink(ctx, filer.FirstLinksLock(currentDirPath))
+	ctx, unlock, all, err := fs.lockFilesIn(ctx, currentDirPath)
 	if err != nil {
-		return fmt.Errorf("lock the files in %s: %w", currentDirPath, err)
+		return err
 	}
-	defer release()
+	defer unlock()
 
 	lastFileName := ""
 	includeLastFile := false
 	for {
 
-		entries, hasMore, err := fs.filer.ListDirectoryEntries(ctx, currentDirPath, lastFileName, includeLastFile, 1024, "", "", "")
-		if err != nil {
-			return err
+		entries, hasMore := all, false
+		if entries == nil {
+			if entries, hasMore, err = fs.filer.ListDirectoryEntries(ctx, currentDirPath, lastFileName, includeLastFile, 1024, "", "", ""); err != nil {
+				return err
+			}
 		}
 
 		// println("found", len(entries), "entries under", currentDirPath)

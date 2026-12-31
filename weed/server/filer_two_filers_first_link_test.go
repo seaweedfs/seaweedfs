@@ -1,6 +1,7 @@
 package weed_server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -88,12 +89,14 @@ func TestFirstLinkOfAFileThatAnotherFilerRenames(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		inFolder  bool // the folder of the file is renamed
+		more      int  // files in that folder besides it
 		overIt    bool // the file is the target of the rename
 		noReplace bool
 	}{
 		{name: "file"},
 		{name: "file, no replace", noReplace: true},
 		{name: "folder", inFolder: true},
+		{name: "folder with more files than locks", inFolder: true, more: filer.FirstLinkLocks + 10},
 		{name: "over the file", overIt: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -110,6 +113,9 @@ func TestFirstLinkOfAFileThatAnotherFilerRenames(t *testing.T) {
 				written = to.Child(f)
 			}
 			r.newFile(linkDir, f, 0x11)
+			for i := range tc.more {
+				r.newFile(linkDir, fmt.Sprintf("more%d", i), uint64(0x100+i))
+			}
 			paths := []util.FullPath{written, util.NewFullPath(dir, "w"), util.NewFullPath(linkDir, f)}
 			if tc.overIt {
 				r.newFile(dir, "source", 0x12)
@@ -393,4 +399,68 @@ func TestLockLinksAtAFileThatCannotBeRead(t *testing.T) {
 		t.Fatalf("the locks were kept: %v", err)
 	}
 	unlock()
+}
+
+// While one file gets its first link, so can another in the same folder.
+func TestFirstLinksInOneFolderDoNotWaitForEachOther(t *testing.T) {
+	h := newLinkingFilers(t, newMapStore(t))
+	r := h.newRound()
+	f, g := r.nameOwnedBy("f", h.addrA), r.nameOwnedBy("g", h.addrB)
+	if bytes.Equal(filer.FirstLinkLock(util.NewFullPath(r.dir, f)), filer.FirstLinkLock(util.NewFullPath(r.dir, g))) {
+		t.Fatalf("%s and %s have one lock", f, g)
+	}
+	r.newFile(r.dir, f, 0x11)
+	r.newFile(r.dir, g, 0x12)
+	linked, err := r.lookup(h.addrA, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	linked.HardLinkId, linked.HardLinkCounter = filer.NewHardLinkId(), 1
+
+	pause := newPausePoint("", linked.HardLinkId)
+	updated, other := make(chan error, 1), make(chan error, 1)
+	go func() {
+		_, err := h.fsA.UpdateEntry(context.WithValue(context.Background(), pauseKey{}, pause), &filer_pb.UpdateEntryRequest{Directory: r.dir, Entry: linked})
+		updated <- err
+	}()
+	select {
+	case <-pause.reached:
+	case err := <-updated:
+		t.Fatalf("the update stored no record: %v", err)
+	}
+	go func() { other <- r.linkFrom(h.addrB, r.dir, g, "w") }()
+	select {
+	case err := <-other:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Error("the link of another file waits")
+	}
+	close(pause.resume)
+	if err := <-updated; err != nil {
+		t.Error(err)
+	}
+}
+
+// isolatingStore says that its transactions are real, as the SQL stores do.
+type isolatingStore struct{ filer.FilerStore }
+
+func (isolatingStore) IsolatesTransactions() bool { return true }
+
+// Inside such a transaction no lock is waited for: a rename of a folder has
+// those of its files before.
+func TestFilesInAFolderAreLockedBeforeTheTransaction(t *testing.T) {
+	h := newLinkingFilers(t, isolatingStore{newMapStore(t)})
+	r := h.newRound()
+	dir := util.FullPath(r.dir + "/d")
+	r.newFile(string(dir), "f", 0x11)
+	held, unlock, err := h.fsB.lockLinksAt(context.Background(), "test", nil, dir, util.FullPath(r.dir+"/e"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	if !filer.HoldsLink(held, filer.FirstLinkLock(dir.Child("f"))) {
+		t.Error("the file is not locked")
+	}
 }
