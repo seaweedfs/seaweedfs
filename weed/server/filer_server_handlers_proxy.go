@@ -249,18 +249,12 @@ func (fs *FilerServer) proxyRead(r *http.Request, fileId string, targetURLs []st
 				mu.Unlock()
 				return nil, errNoProxySlot
 			}
-			// A read whose server does not answer leaves it without a wait for a slot at
-			// the next one: there are no more of these than slots of servers that hang.
-			waits := !hasSlot && unanswered == 0
+			// A read whose server does not answer, or was just found not to, leaves it
+			// without a wait for a slot at the next one: there are no more of these than
+			// slots of servers that hang.
 			asked++
 			unanswered++
 			mu.Unlock()
-			if waits { // the first one was just found to hang
-				if err := acquireProxySemaphore(ctx, host); err != nil {
-					return nil, err
-				}
-				hasSlot = true
-			}
 
 			response, failed := fs.askVolumeServer(ctx, r, fileId, targetURL)
 
