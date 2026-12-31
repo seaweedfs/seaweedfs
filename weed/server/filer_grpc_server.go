@@ -917,6 +917,10 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 			record = false // the new owner of the bucket can run all of it
 			return nil, err
 		}
+		if i == 0 && errors.Is(err, errLinkNotLocked) {
+			record = false // nothing was written; a retry must re-run, not replay
+			return nil, err
+		}
 		if err != nil {
 			glog.V(2).InfofCtx(ctx, "ObjectTransaction %s mutation %d (%v): %v", lockPath, i, m.Type, err)
 			resp = failedMutation(i, err)

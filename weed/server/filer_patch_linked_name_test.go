@@ -136,6 +136,37 @@ func TestWriteFromEntryKeepsAWriteThroughAnotherName(t *testing.T) {
 	}
 }
 
+// A patch that did not get the file's lock wrote nothing: sent again, it runs.
+func TestPatchWithoutTheLinkLockMayBeSentAgain(t *testing.T) {
+	h := newLinkingFilers(t, newMapStore(t))
+	r := h.newRound()
+	patch := func() (resp *filer_pb.ObjectTransactionResponse, err error) {
+		err = r.call(h.addrA, func(ctx context.Context, client filer_pb.SeaweedFilerClient) (err error) {
+			resp, err = client.ObjectTransaction(ctx, &filer_pb.ObjectTransactionRequest{
+				LockKey: r.dir + "/x", RequestId: "again",
+				Mutations: []*filer_pb.ObjectMutation{{
+					Type: filer_pb.ObjectMutation_PATCH_EXTENDED, Directory: r.dir, Name: "x", SetExtended: map[string][]byte{"patched": []byte("1")},
+				}},
+			})
+			return err
+		})
+		return resp, err
+	}
+	h.fsA.filer.SetLinkLock(func(context.Context, filer.HardLinkId) (func(), func() bool, error) {
+		return nil, nil, errors.New("no lock")
+	})
+	if resp, err := patch(); status.Code(err) != codes.Unavailable {
+		t.Fatalf("patched without the lock: %v, %v", resp, err)
+	}
+	h.fsA.filer.SetLinkLock(h.fsA.lockLinkOnRing)
+	if resp, err := patch(); err != nil || resp.Error != "" {
+		t.Fatalf("sent again: %v, %v", resp, err)
+	}
+	if entry, err := r.lookup(h.addrA, "y"); err != nil || string(entry.Extended["patched"]) != "1" {
+		t.Errorf("not patched: %v, %v", entry, err)
+	}
+}
+
 // Whoever has the second file may be waiting for the first.
 func TestWaitForASecondLinkEnds(t *testing.T) {
 	t.Parallel()

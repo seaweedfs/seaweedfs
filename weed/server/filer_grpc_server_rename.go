@@ -157,6 +157,9 @@ func (fs *FilerServer) lockWrittenLink(ctx context.Context, intention string, ha
 	return fs.lockLinksAt(ctx, intention, hardLinkId, path)
 }
 
+// errLinkNotLocked is a failure to lock a hard-linked file before its write.
+var errLinkNotLocked = errors.New("hard link not locked")
+
 // findEntryLockingLink looks up the entry at path for a write made from it. A
 // hard-linked one is returned as it is once its file is locked, until unlock,
 // for what is done with held. The caller holds the path lock.
@@ -165,6 +168,7 @@ func (fs *FilerServer) findEntryLockingLink(ctx context.Context, intention strin
 	for err == nil && len(entry.HardLinkId) > 0 && !filer.HoldsLink(ctx, entry.HardLinkId) {
 		hardLinkId := entry.HardLinkId
 		if held, unlock, err = fs.lockLinkWrite(ctx, intention, hardLinkId); err != nil {
+			err = fmt.Errorf("%w: %w", errLinkNotLocked, err)
 			break
 		}
 		if entry, err = fs.filer.FindEntryWithoutRemoteFetch(held, path); err == nil && bytes.Equal(entry.HardLinkId, hardLinkId) {
