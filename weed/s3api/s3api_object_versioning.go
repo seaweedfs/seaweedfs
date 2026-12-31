@@ -1951,12 +1951,7 @@ func (s3a *S3ApiServer) repointLatestBeforeDeletion(ctx context.Context, bucket,
 	}
 
 	if mkErr := retryFilerOp(ctx, "repointLatestBeforeDeletion.mkFile", func() error {
-		return s3a.mkFile(bucketDir, versionsObjectPath, versionsEntry.Chunks, func(updatedEntry *filer_pb.Entry) {
-			updatedEntry.IsDirectory = true
-			updatedEntry.Extended = versionsEntry.Extended
-			updatedEntry.Attributes = versionsEntry.Attributes
-			updatedEntry.Chunks = versionsEntry.Chunks
-		})
+		return s3a.storeVersionsEntry(bucketDir, versionsObjectPath, versionsEntry)
 	}); mkErr != nil {
 		return false, false, fmt.Errorf("persist repointed pointer: %w", mkErr)
 	}
@@ -2236,12 +2231,7 @@ func (s3a *S3ApiServer) updateLatestVersionAfterDeletion(ctx context.Context, bu
 			glog.V(2).Infof("updateLatestVersionAfterDeletion: new latest version for %s/%s is %s (deleteMarker=%v)", bucket, object, latestVersionId, latestIsDeleteMarker)
 		}
 		if err := retryFilerOp(ctx, "updateLatestVersionAfterDeletion.mkFile", func() error {
-			return s3a.mkFile(bucketDir, versionsObjectPath, versionsEntry.Chunks, func(updatedEntry *filer_pb.Entry) {
-				updatedEntry.IsDirectory = true
-				updatedEntry.Extended = versionsEntry.Extended
-				updatedEntry.Attributes = versionsEntry.Attributes
-				updatedEntry.Chunks = versionsEntry.Chunks
-			})
+			return s3a.storeVersionsEntry(bucketDir, versionsObjectPath, versionsEntry)
 		}); err != nil {
 			return fmt.Errorf("failed to update .versions directory metadata: %w", err)
 		}
@@ -2936,6 +2926,20 @@ func (s3a *S3ApiServer) healStaleLatestVersionPointer(bucket, normalizedObject s
 		versioningHealWarningf("heal_persist_failed", "bucket=%s key=%s err=%v (returning rescanned entry)", bucket, normalizedObject, updateErr)
 	}
 	return latestEntry, nil
+}
+
+// storeVersionsEntry writes back the .versions entry a caller read and changed. An
+// object stored at that path keeps its body.
+func (s3a *S3ApiServer) storeVersionsEntry(bucketDir, versionsObjectPath string, versionsEntry *filer_pb.Entry) error {
+	return s3a.mkFile(bucketDir, versionsObjectPath, versionsEntry.Chunks, func(updatedEntry *filer_pb.Entry) {
+		updatedEntry.IsDirectory = true
+		updatedEntry.Extended = versionsEntry.Extended
+		updatedEntry.Attributes = versionsEntry.Attributes
+		updatedEntry.Chunks = versionsEntry.Chunks
+		updatedEntry.Content = versionsEntry.Content
+		updatedEntry.RemoteEntry = versionsEntry.RemoteEntry
+		updatedEntry.WormEnforcedAtTsNs = versionsEntry.WormEnforcedAtTsNs
+	})
 }
 
 // errNotVersionsFolder answers the removal of an entry that is an object of its own.

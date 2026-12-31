@@ -390,3 +390,55 @@ func TestVersionCleanupKeepsAnObjectAtTheFolder(t *testing.T) {
 		})
 	}
 }
+
+// Every move of the latest pointer of "a" writes the entry "a.versions" back, with the
+// body of an object that is stored there.
+func TestPointerUpdateKeepsTheObjectAtTheFolder(t *testing.T) {
+	const versionsPath = "/buckets/b/a" + s3_constants.VersionsFolder
+	older, latest := invertedVersionId(time.Now().Add(-2*time.Hour)), invertedVersionId(time.Now().Add(-time.Hour))
+	version := func(id string) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "v_" + id, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(id)}}
+	}
+	for name, update := range map[string]func(s3a *S3ApiServer) error{
+		"before a delete": func(s3a *S3ApiServer) error {
+			_, _, err := s3a.repointLatestBeforeDeletion(context.Background(), "b", "a", latest)
+			return err
+		},
+		"after a delete": func(s3a *S3ApiServer) error {
+			return s3a.updateLatestVersionAfterDeletion(context.Background(), "b", "a")
+		},
+		"suspended put": func(s3a *S3ApiServer) error {
+			return s3a.updateIsLatestFlagsForSuspendedVersioning("b", "a")
+		},
+		"put": func(s3a *S3ApiServer) error {
+			return s3a.updateLatestVersionInDirectory("b", "a", latest, "v_"+latest, version(latest))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{
+				versionsPath: {
+					Name: "a.versions", IsDirectory: true, Content: []byte("body"), WormEnforcedAtTsNs: 7,
+					RemoteEntry: &filer_pb.RemoteEntry{StorageName: "cloud", RemoteSize: 4},
+					Attributes:  &filer_pb.FuseAttributes{Mime: s3_constants.FolderMimeType, FileSize: 4},
+					Extended: map[string][]byte{
+						s3_constants.ExtAmzOwnerKey:              []byte("alice"),
+						s3_constants.ExtLatestVersionIdKey:       []byte(latest),
+						s3_constants.ExtLatestVersionFileNameKey: []byte("v_" + latest),
+					},
+				},
+				versionsPath + "/v_" + older:  version(older),
+				versionsPath + "/v_" + latest: version(latest),
+			}}
+			require.NoError(t, update(newPutTestServer(t, startFakeFiler(t, f))))
+
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			require.Positive(t, f.stores, "the pointer was written")
+			entry := f.entries[versionsPath]
+			require.Equal(t, "body", string(entry.Content))
+			require.Equal(t, "cloud", entry.GetRemoteEntry().GetStorageName())
+			require.EqualValues(t, 7, entry.WormEnforcedAtTsNs)
+			require.Equal(t, "alice", string(entry.Extended[s3_constants.ExtAmzOwnerKey]))
+		})
+	}
+}
