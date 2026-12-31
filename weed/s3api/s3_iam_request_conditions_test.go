@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
@@ -28,7 +29,7 @@ func TestSTSSessionPolicyEvaluatesRequestConditions(t *testing.T) {
 			{
 				Effect:   "Allow",
 				Action:   []string{"s3:PutObject"},
-				Resource: []string{"arn:aws:s3:::cond-bucket/*", "arn:aws:s3:::kms-bucket/*", "arn:aws:s3:::tls-bucket/*", "arn:aws:s3:::copy-bucket/*", "arn:aws:s3:::copy-only-bucket/*", "arn:aws:s3:::copy-version-bucket/*"},
+				Resource: []string{"arn:aws:s3:::cond-bucket/*", "arn:aws:s3:::kms-bucket/*", "arn:aws:s3:::tls-bucket/*", "arn:aws:s3:::copy-bucket/*", "arn:aws:s3:::copy-only-bucket/*", "arn:aws:s3:::copy-version-bucket/*", "arn:aws:s3:::lock-bucket/*"},
 			},
 			{
 				Effect:   "Deny",
@@ -60,6 +61,14 @@ func TestSTSSessionPolicyEvaluatesRequestConditions(t *testing.T) {
 				Resource: []string{"arn:aws:s3:::copy-bucket/*"},
 				Condition: map[string]map[string]interface{}{
 					"StringNotLike": {"s3:x-amz-copy-source": []interface{}{"src/public/*", "/src/shared/*", "src/a%20b/*"}},
+				},
+			},
+			{
+				Effect:   "Deny",
+				Action:   []string{"s3:PutObject"},
+				Resource: []string{"arn:aws:s3:::lock-bucket/*"},
+				Condition: map[string]map[string]interface{}{
+					"NumericGreaterThan": {"s3:object-lock-remaining-retention-days": "10"},
 				},
 			},
 			{
@@ -133,6 +142,11 @@ func TestSTSSessionPolicyEvaluatesRequestConditions(t *testing.T) {
 		return ""
 	}
 
+	retainFor := func(days int) map[string]string {
+		until := time.Now().Add(time.Duration(days) * 24 * time.Hour)
+		return map[string]string{"X-Amz-Object-Lock-Mode": "GOVERNANCE", "X-Amz-Object-Lock-Retain-Until-Date": until.Format(time.RFC3339)}
+	}
+
 	tests := []struct {
 		name    string
 		method  string
@@ -155,6 +169,8 @@ func TestSTSSessionPolicyEvaluatesRequestConditions(t *testing.T) {
 		{name: "copy of an object with a denied version", bucket: "copy-version-bucket", headers: map[string]string{"X-Amz-Copy-Source": "src/x"}, want: s3err.ErrNone},
 		{name: "copy of a version of an object that is not allowed", bucket: "copy-other-bucket", headers: map[string]string{"X-Amz-Copy-Source": "src/secret?versionId=null"}, want: s3err.ErrAccessDenied},
 		{name: "copy of a version of another object", bucket: "copy-other-bucket", headers: map[string]string{"X-Amz-Copy-Source": "src/x?versionId=null"}, want: s3err.ErrNone},
+		{name: "retention of 10 days", bucket: "lock-bucket", headers: retainFor(10), want: s3err.ErrNone},
+		{name: "retention of 100 days", bucket: "lock-bucket", headers: retainFor(100), want: s3err.ErrAccessDenied},
 		{name: "presigned v4", bucket: "cond-bucket", query: "?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=key%2F20261119%2Fus-east-1%2Fs3%2Faws4_request", want: s3err.ErrAccessDenied},
 		{name: "presigned v2", bucket: "cond-bucket", query: "?AWSAccessKeyId=key&Expires=1&Signature=sig", want: s3err.ErrAccessDenied},
 		{name: "request object tag", bucket: "cond-bucket", headers: map[string]string{"X-Amz-Tagging": "classification=secret"}, want: s3err.ErrAccessDenied},
