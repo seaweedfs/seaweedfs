@@ -115,6 +115,8 @@ type ReplicationVolume struct {
 	lastAppliedGeneration uint64         // monotonic guard; 0 means "no generation applied yet"
 	durabilityMode        DurabilityMode // set via SetDurabilityMode; default is BestEffort
 
+	ackers atomic.Pointer[ackers] // for AdmitWrite: durabilityMode and peers as of their last change
+
 	// replayedGens counts UpdateReplicaSet calls dropped as stale
 	// (generation > 0 && generation <= lastAppliedGeneration).
 	replayedGens atomic.Uint64
@@ -662,6 +664,7 @@ func markDiverged(peer *ReplicaPeer, reason string) {
 func (v *ReplicationVolume) SetDurabilityMode(mode DurabilityMode) {
 	v.mu.Lock()
 	v.durabilityMode = mode
+	v.publishAckersLocked()
 	v.mu.Unlock()
 }
 
@@ -952,6 +955,7 @@ func (v *ReplicationVolume) UpdateReplicaSet(generation uint64, targets []Replic
 		}
 		addedPeers = append(addedPeers, peer)
 	}
+	v.publishAckersLocked()
 
 	learn := v.seedNewPeerLiveCursorsLocked(addedPeers)
 	v.applyExpectedStoresLocked(targets)

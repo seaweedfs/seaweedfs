@@ -131,6 +131,14 @@ type BatchWriteObserver interface {
 	ObserveBatch(ctx context.Context, startLBA uint32, lsns []uint64, blocks [][]byte) error
 }
 
+// WriteAdmitter is an optional WriteObserver extension. AdmitWrite refuses a
+// write that the observer could not acknowledge now. Under
+// WriteAckRequireObserverAck it is asked before a write command stores its
+// first block, so a write that is refused here leaves nothing in the log.
+type WriteAdmitter interface {
+	AdmitWrite() error
+}
+
 // errInvalidOffset is returned for negative byte offsets. Callers
 // should never produce these; both iSCSI and NVMe clamp LBA before
 // it reaches the backend. Kept as a distinct sentinel so the cause
@@ -1128,6 +1136,15 @@ func (b *StorageBackend) readBytes(ctx context.Context, offset int64, p []byte) 
 func (b *StorageBackend) writeBytes(ctx context.Context, offset int64, p []byte) (int, error) {
 	if offset < 0 {
 		return 0, errInvalidOffset
+	}
+	b.mu.Lock()
+	admitter, asks := b.observer.(WriteAdmitter)
+	asks = asks && b.writeAck == WriteAckRequireObserverAck
+	b.mu.Unlock()
+	if asks {
+		if err := admitter.AdmitWrite(); err != nil {
+			return 0, replicationWriteError(ctx, err)
+		}
 	}
 	bs := int64(b.blockSize)
 	total := 0
