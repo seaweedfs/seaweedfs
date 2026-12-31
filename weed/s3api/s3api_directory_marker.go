@@ -907,12 +907,13 @@ func (s3a *S3ApiServer) writeDirectoryMarker(r *http.Request, bucket, object, di
 	}
 	var versionsEntry *filer_pb.Entry
 	var err error
+	twoSteps := false
 	for range directoryMarkerRemoveAttempts {
 		if versionsEntry, err = s3a.directoryKeyVersions(bucket, object); err != nil {
 			glog.Errorf("writeDirectoryMarker: read versions of %s/%s: %v", bucket, object, err)
 			return s3err.ErrInternalError
 		}
-		if !hasLatestVersionPointer(versionsEntry) {
+		if twoSteps = !hasLatestVersionPointer(versionsEntry); twoSteps {
 			err = s3a.mkdirIf(dir, name, cond, fillSent)
 			break
 		}
@@ -932,7 +933,7 @@ func (s3a *S3ApiServer) writeDirectoryMarker(r *http.Request, bucket, object, di
 		if _, err = s3a.putDirectoryMarkerOver(bucket, object, marker, cond, versionsEntry); err == nil {
 			return s3err.ErrNone
 		}
-		if errors.Is(err, errNoObjectTransaction) {
+		if twoSteps = errors.Is(err, errNoObjectTransaction); twoSteps {
 			err = s3a.mkdirIf(dir, name, cond, fillSent)
 			break
 		}
@@ -943,6 +944,13 @@ func (s3a *S3ApiServer) writeDirectoryMarker(r *http.Request, bucket, object, di
 	if err != nil {
 		if code := s3a.directoryMarkerWriteError(r, err, bucket, object, dir, name, objectLockEnabled, sent); code != s3err.ErrNone {
 			return code
+		}
+	}
+	if twoSteps {
+		// A version can have been stored between the read and the marker.
+		if versionsEntry, err = s3a.directoryKeyVersions(bucket, object); err != nil {
+			glog.Errorf("writeDirectoryMarker: marker %s/%s is stored, but its versions cannot be read: %v", bucket, object, err)
+			return s3err.ErrInternalError
 		}
 	}
 	if err = s3a.makeDirectoryMarkerCurrentOver(bucket, object, versionsEntry); err != nil {

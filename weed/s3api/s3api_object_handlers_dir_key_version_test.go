@@ -517,6 +517,28 @@ func TestMarkerOverAVersionAndAVersionStoredMeanwhile(t *testing.T) {
 	}
 }
 
+// The marker of a key without a version is stored first, and replaces a version that
+// was stored after the PUT looked for one.
+func TestPutOfAMarkerReplacesAVersionStoredAfterTheRead(t *testing.T) {
+	s3a, f := newVersionedDirKeyServer(t)
+	putDirKeyBody(t, s3a, "dir/", "old")
+	once := false
+	f.mu.Lock()
+	f.beforeCreate = func() {
+		if once {
+			return
+		}
+		once = true
+		f.mu.Unlock()
+		defer f.mu.Lock()
+		putDirKeyBody(t, s3a, "dir/", largeBody(2200))
+	}
+	f.mu.Unlock()
+	putDirKeyBody(t, s3a, "dir/", "small")
+	require.True(t, once)
+	requireDirKeyReads(t, s3a, "dir/", "", "small", "")
+}
+
 // The PUT of a version does not wait for a copy of the key onto itself. One that is
 // stored while the copy runs stays what the key holds.
 func TestCopyOfADirectoryKeyOntoItselfLeavesAVersionStoredMeanwhile(t *testing.T) {
