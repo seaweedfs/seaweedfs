@@ -3,7 +3,6 @@
 package mount
 
 import (
-	"bytes"
 	"context"
 	"os"
 	"slices"
@@ -48,20 +47,6 @@ func (m *movedDirTest) lookup(dir uint64, name string) uint64 {
 		m.Errorf("lookup of %s: %v", name, code)
 	}
 	return out.NodeId
-}
-
-// handOverInodes has the mount go on with the inode table that a new process gets.
-func (m *movedDirTest) handOverInodes() {
-	m.Helper()
-	from, to := newHandoverWFS(m.T), newHandoverWFS(m.T)
-	from.inodeToPath, to.inodeToPath = m.wfs.inodeToPath, NewInodeToPath("/", 0)
-	if err := to.ImportHandoverState(bytes.NewReader(exportToBytes(m.T, from))); err != nil {
-		m.Fatal(err)
-	}
-	m.wfs.inodeToPath = to.inodeToPath
-	m.wfs.metaCache.SetDropListingFn(m.wfs.inodeToPath.InvalidateChildrenCache)
-	m.wfs.metaCache.SetUncacheFn(m.wfs.inodeToPath.UncacheChildren)
-	m.wfs.inodeToPath.onDirectoryFound = m.wfs.foundDirAgain
 }
 
 // Another client renames a directory once the filer has told what is in it, and the
@@ -159,11 +144,25 @@ func TestFileFoundAgainAsItsDirectoryIsRenamed(t *testing.T) {
 	}
 }
 
-// So does one the kernel has by another inode than the number it is stored with.
+// foundAgainTest is of a file or directory that the kernel has by another inode than
+// the number it is stored with.
+type foundAgainTest struct {
+	before      func(m *movedDirTest)
+	first, then func(m *movedDirTest) uint64
+	between     func(m *movedDirTest)
+	isDirectory bool
+}
+
+const takenNumber = 1000
+
+func takeNumber(m *movedDirTest) {
+	m.wfs.inodeToPath.Lookup("/other", 1, false, false, takenNumber, true)
+}
+
+func lookUpFirst(m *movedDirTest) uint64 { return m.lookup(m.dir, m.names[0]) }
+
+// It keeps its inode as well.
 func TestFoundAgainWithAnotherNumber(t *testing.T) {
-	const number = 1000
-	taken := func(m *movedDirTest) { m.wfs.inodeToPath.Lookup("/other", 1, false, false, number, true) }
-	looked := func(m *movedDirTest) uint64 { return m.lookup(m.dir, m.names[0]) }
 	listed := func(m *movedDirTest) uint64 {
 		m.wfs.inodeToPath.MarkDirectoryReadThrough(oldDirName, time.Now())
 		dhid, _ := m.wfs.AcquireDirectoryHandle()
@@ -173,57 +172,52 @@ func TestFoundAgainWithAnotherNumber(t *testing.T) {
 		}
 		return reply.nodes[0].NodeId
 	}
-	for name, tc := range map[string]struct {
-		before      func(m *movedDirTest)
-		first, then func(m *movedDirTest) uint64
-		isDirectory bool
-		handover    bool // between the two
-	}{
-		"a file, looked up twice":       {before: taken, first: looked, then: looked},
-		"a file, listed and looked up":  {before: taken, first: listed, then: looked},
-		"a file, looked up and listed":  {before: taken, first: looked, then: listed},
-		"a directory, looked up twice":  {before: taken, first: looked, then: looked, isDirectory: true},
-		"a file, after a handover":      {before: taken, first: looked, then: looked, handover: true},
-		"a directory, after a handover": {before: taken, first: looked, then: looked, isDirectory: true, handover: true},
+	for name, tc := range map[string]foundAgainTest{
+		"a file, looked up twice":      {before: takeNumber, first: lookUpFirst, then: lookUpFirst},
+		"a file, listed and looked up": {before: takeNumber, first: listed, then: lookUpFirst},
+		"a file, looked up and listed": {before: takeNumber, first: lookUpFirst, then: listed},
+		"a directory, looked up twice": {before: takeNumber, first: lookUpFirst, then: lookUpFirst, isDirectory: true},
 		"a file that replaced a known one": {before: func(m *movedDirTest) {
-			m.wfs.inodeToPath.Lookup(oldDirName.Child(m.names[0]), 1, false, false, number+500, true)
-		}, first: looked, then: looked},
+			m.wfs.inodeToPath.Lookup(oldDirName.Child(m.names[0]), 1, false, false, takenNumber+500, true)
+		}, first: lookUpFirst, then: lookUpFirst},
 	} {
-		t.Run(name, func(t *testing.T) {
-			m, srv := newFoundFileTest(t)
-			if tc.isDirectory {
-				m.srv.entries[srv.path].IsDirectory = true
-				m.srv.entries[srv.path].Attributes.FileMode = uint32(os.ModeDir | 0o755)
-			}
-			tc.before(m)
-			node := tc.first(m)
-			if node == number {
-				t.Fatalf("it has the inode it is stored with")
-			}
-			if tc.handover {
-				m.handOverInodes()
-			}
-			var tell func()
-			renamed := func() {
-				srv.lookedUp, srv.pageRead = nil, nil
-				tell = m.rename(oldDirName, newDirName)
-				peerRenamesDir(m.wfs, oldDirName, newDirName)
-			}
-			srv.lookedUp, srv.pageRead = renamed, func(util.FullPath) { renamed() }
-			if again := tc.then(m); again != node {
-				t.Errorf("it is %d, and was %d", again, node)
-			}
-			tell()
-			m.wfs.metaCache.WaitForEntryInvalidations()
-			if path, code := m.wfs.inodeToPath.GetPath(node); code != fuse.OK || path != newDirName.Child(m.names[0]) {
-				t.Errorf("it is at %q, %v", path, code)
-			}
-			table := m.wfs.inodeToPath
-			table.Forget(node, table.inode2path[node].nlookup, nil, nil)
-			if stored, noted := table.fileInodes[node]; noted {
-				t.Errorf("number %d is still noted for the forgotten inode", stored)
-			}
-		})
+		t.Run(name, tc.run)
+	}
+}
+
+func (tc foundAgainTest) run(t *testing.T) {
+	m, srv := newFoundFileTest(t)
+	if tc.isDirectory {
+		m.srv.entries[srv.path].IsDirectory = true
+		m.srv.entries[srv.path].Attributes.FileMode = uint32(os.ModeDir | 0o755)
+	}
+	tc.before(m)
+	node := tc.first(m)
+	if node == takenNumber {
+		t.Fatalf("it has the inode it is stored with")
+	}
+	if tc.between != nil {
+		tc.between(m)
+	}
+	var tell func()
+	renamed := func() {
+		srv.lookedUp, srv.pageRead = nil, nil
+		tell = m.rename(oldDirName, newDirName)
+		peerRenamesDir(m.wfs, oldDirName, newDirName)
+	}
+	srv.lookedUp, srv.pageRead = renamed, func(util.FullPath) { renamed() }
+	if again := tc.then(m); again != node {
+		t.Errorf("it is %d, and was %d", again, node)
+	}
+	tell()
+	m.wfs.metaCache.WaitForEntryInvalidations()
+	if path, code := m.wfs.inodeToPath.GetPath(node); code != fuse.OK || path != newDirName.Child(m.names[0]) {
+		t.Errorf("it is at %q, %v", path, code)
+	}
+	table := m.wfs.inodeToPath
+	table.Forget(node, table.inode2path[node].nlookup, nil, nil)
+	if stored, noted := table.fileInodes[node]; noted {
+		t.Errorf("number %d is still noted for the forgotten inode", stored)
 	}
 }
 
