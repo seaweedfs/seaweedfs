@@ -1,0 +1,27 @@
+# Which tests run on a pull request
+
+GitHub gives this organization a small, shared number of machines. Running every
+suite on every push kept hundreds of jobs waiting, so the tests are split in two.
+
+**Quick set, on every push.** Build, vet and unit tests, the Ceph S3 tests, end-to-end,
+FUSE, code scanning, and the suites that watch only a narrow part of the code. A pull
+request starts the ones whose paths it touches.
+
+**Full set, with the label `full-ci`.** The broad suites, such as S3 Go, S3 Tables, IAM,
+Rust vectors, Java, EC and vacuum. A maintainer adds the label when the pull request is
+ready to merge. While the label is on, every push runs the full set too, so add it last.
+
+Without the label these suites show as skipped. **Skipped means not tested, not passed.**
+
+Add the label early when a change is risky for one of these suites, or when it edits the
+suite's own tests.
+
+Every night the full set also runs on `master`. A failure there that no pull request
+showed usually came from a change merged without the label.
+
+## Moving a suite
+
+A suite belongs in the full set when it starts on most pull requests and does not test
+one narrow area. Copy the `schedule` and `types` lines, the end of the concurrency
+`group`, and the `if` of every job from a suite that is already in it, such as
+`s3-iam-tests.yml`.
