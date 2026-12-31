@@ -1651,8 +1651,9 @@ func (s3a *S3ApiServer) DeleteBucketOwnershipControls(w http.ResponseWriter, r *
 		return
 	}
 
-	_, ok := bucketEntry.Extended[s3_constants.ExtOwnershipKey]
-	if !ok {
+	// A bucket with nothing stored has BucketOwnerEnforced until that is deleted.
+	_, stored := bucketEntry.Extended[s3_constants.ExtOwnershipKey]
+	if !stored && len(bucketEntry.Extended[s3_constants.ExtOwnershipDeletedKey]) > 0 {
 		s3err.WriteErrorResponse(w, r, s3err.OwnershipControlsNotFoundError)
 		return
 	}

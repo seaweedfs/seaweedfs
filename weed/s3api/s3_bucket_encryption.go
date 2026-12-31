@@ -269,7 +269,7 @@ func (s3a *S3ApiServer) removeEncryptionConfiguration(bucket string) s3err.Error
 		if declared, _ := s3a.declaredEncryption(bucket); declared != nil {
 			return s3err.ErrMethodNotAllowed
 		}
-		return s3err.ErrNoSuchBucketEncryptionConfiguration
+		return s3err.ErrNone
 	}
 
 	// Update using structured API
