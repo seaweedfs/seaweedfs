@@ -223,11 +223,12 @@ func (iam *IdentityAccessManagement) stsSigningKey() []byte {
 // the write verbs: the catalog vends no more authority than the caller holds.
 func tablePrefixSessionPolicy(bucket, prefix string, readOnly bool) (string, error) {
 	prefix = strings.Trim(prefix, "/")
-	// A resource pattern is matched with wildcards, so a location carrying one
-	// would widen the session to sibling tables. Refuse rather than escape it:
-	// nothing SeaweedFS generates contains these.
-	if strings.ContainsAny(bucket, "*?") || strings.ContainsAny(prefix, "*?") {
-		return "", fmt.Errorf("refusing to scope credentials to a location with wildcards: s3://%s/%s", bucket, prefix)
+	// A resource pattern is matched with wildcards and policy variables, so a
+	// location carrying one would widen the session to sibling tables. Refuse
+	// rather than escape it: nothing SeaweedFS generates contains these.
+	location := bucket + "/" + prefix
+	if strings.ContainsAny(location, "*?") || strings.Contains(location, "${") {
+		return "", fmt.Errorf("refusing to scope credentials to a location with wildcards or policy variables: s3://%s", location)
 	}
 	// Without a prefix there is nothing to scope to, and the session would carry
 	// read and write over every table in the bucket. A table registered at the

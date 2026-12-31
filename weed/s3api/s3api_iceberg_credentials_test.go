@@ -206,16 +206,19 @@ func TestTablePrefixSessionPolicyRestrictsListing(t *testing.T) {
 	}
 }
 
-// A location carrying a wildcard would widen the resource pattern to sibling
-// tables, so it is refused instead of vended.
+// A location carrying a wildcard or a policy variable would widen the resource
+// pattern to sibling tables, so it is refused instead of vended.
 func TestTablePrefixSessionPolicyRefusesWildcards(t *testing.T) {
-	for _, prefix := range []string{"analytics/*", "analytics/ev?nts", "*"} {
+	for _, prefix := range []string{"analytics/*", "analytics/ev?nts", "*", "analytics/events${jwt:prov_iss}", "analytics/${aws:username}", "${s3:prefix}"} {
 		if _, err := tablePrefixSessionPolicy("warehouse", prefix, false); err == nil {
 			t.Errorf("tablePrefixSessionPolicy(%q) error = nil, want a refusal", prefix)
 		}
 	}
 	if _, err := tablePrefixSessionPolicy("ware*house", "analytics/events", false); err == nil {
 		t.Error("a wildcard in the bucket name was accepted")
+	}
+	if _, err := tablePrefixSessionPolicy("warehouse", "analytics/us$events", false); err != nil {
+		t.Errorf("a $ that starts no variable was refused: %v", err)
 	}
 }
 
