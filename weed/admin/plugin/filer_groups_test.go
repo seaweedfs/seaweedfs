@@ -96,15 +96,17 @@ func TestDetectionResumesWithTheGroupItMissed(t *testing.T) {
 	defer p.Shutdown()
 	session := newDetectorSession(p, "worker-a", "s3_lifecycle")
 	ctx, cancel := context.WithCancel(t.Context())
+	gaveUp := make(chan struct{})
 	asked := answerDetections(t, p, session, func(request *plugin_pb.RunDetectionRequest) (*plugin_pb.DetectionComplete, []*plugin_pb.JobProposal) {
 		if request.ClusterContext.FilerGroup == "g2" {
 			cancel()
-			<-ctx.Done()
+			<-gaveUp
 		}
 		return &plugin_pb.DetectionComplete{Success: true}, nil
 	})
 	groups := contextOfFilerGroups("g1", "g2", "g3", "g4")
 	report, err := p.RunDetectionWithReport(ctx, "s3_lifecycle", groups, 10)
+	close(gaveUp)
 	require.NoError(t, err)
 	require.Contains(t, report.Complete.ErrorMessage, "not scanned")
 	require.Equal(t, "g1", <-asked)
@@ -128,15 +130,17 @@ func TestDetectionInterruptedInOneFilerGroup(t *testing.T) {
 		defer p.Shutdown()
 		session := newDetectorSession(p, "worker-a", "s3_lifecycle")
 		ctx, cancel := context.WithCancel(t.Context())
+		gaveUp := make(chan struct{})
 		answerDetections(t, p, session, func(request *plugin_pb.RunDetectionRequest) (*plugin_pb.DetectionComplete, []*plugin_pb.JobProposal) {
 			if request.ClusterContext.FilerGroup == tc.interrupted {
 				cancel()
-				time.Sleep(100 * time.Millisecond) // the admin gives up first
+				<-gaveUp
 			}
 			return &plugin_pb.DetectionComplete{Success: true}, nil
 		})
 		groups := contextOfFilerGroups("g1", "g2", "g3")
 		_, _ = p.RunDetectionWithReport(ctx, "s3_lifecycle", groups, 10)
+		close(gaveUp)
 		require.Equal(t, tc.next, p.filerGroupsInTurn("s3_lifecycle", groups)[0], "after an interrupted %s", tc.interrupted)
 	}
 }
