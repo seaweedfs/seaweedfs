@@ -36,7 +36,7 @@ pub(crate) fn spawn(rt: &tokio::runtime::Handle, st: State, mut dev: std::fs::Fi
 
 /// Wait until the requests that run are answered and start no more, save the write
 /// buffers, and tell the kernel module of each file saved: it takes the others for lost.
-async fn save_all(st: &State, dev: &mut std::fs::File) -> bool {
+pub(crate) async fn save_all(st: &State, dev: &mut std::fs::File) -> bool {
     std::mem::forget(st.serving.clone().write_owned().await);
     let mut files = Vec::new();
     for (file, buf) in st.bufs.lock().unwrap().iter() {

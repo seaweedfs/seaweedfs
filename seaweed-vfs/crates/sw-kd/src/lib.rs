@@ -190,6 +190,9 @@ struct WriteBuf {
     /// The paths it was written through. One can name another file since: compare
     /// `ino_for_entry`.
     names: BTreeSet<String>,
+    /// Those of `names` that a copy was put at, says an event. It can be late, so the
+    /// next request looks the file up, and a save still tries the name.
+    replaced: BTreeSet<String>,
     /// What renames here turned into one of `names`. A descriptor of another mount
     /// can still have such a name.
     old_names: BTreeSet<String>,
@@ -242,6 +245,7 @@ impl WriteBuf {
         }
         WriteBuf {
             names: BTreeSet::new(),
+            replaced: BTreeSet::new(),
             old_names: BTreeSet::new(),
             link: entry.hard_link_id.clone(),
             stager,
@@ -258,6 +262,28 @@ impl WriteBuf {
             mtime: None,
             sealing: HashSet::new(),
             inflight_bytes: 0,
+        }
+    }
+
+    /// Whether `path` is known to name the file.
+    fn is_named(&self, path: &str) -> bool {
+        self.names.contains(path) && !self.replaced.contains(path)
+    }
+
+    /// The names follow a rename here, also those below a directory.
+    fn renamed(&mut self, old: &str, new: &str) {
+        for n in std::mem::take(&mut self.names) {
+            let Some(moved) = rekey_renamed(old, new, &n) else {
+                self.names.insert(n);
+                continue;
+            };
+            if self.replaced.remove(&n) {
+                self.replaced.insert(moved.clone());
+            } else {
+                self.replaced.remove(&moved);
+            }
+            self.names.insert(moved);
+            self.old_names.insert(n);
         }
     }
 
@@ -526,17 +552,21 @@ impl State {
     /// not send `ino`.
     async fn buffered(&self, path: &str, ino: u64) -> Result<Vec<FileKey>> {
         if ino <= 1 {
-            return Ok(written_through(&self.bufs, path));
+            let mut files = written_through(&self.bufs, path);
+            let bufs = self.bufs.lock().unwrap();
+            files.retain(|f| bufs.get(f).is_some_and(|b| b.is_named(path)));
+            return Ok(files);
         }
         let mut names_settled = None;
         loop {
             let mut others = Vec::new();
             for (file, b) in copies(&self.bufs.lock().unwrap(), self.key(path, ino)) {
-                if b.names.contains(path) {
+                if b.is_named(path) {
                     return Ok(vec![*file]);
                 }
+                let names: Vec<_> = b.names.difference(&b.replaced).cloned().collect();
                 let was_named = b.old_names.contains(path);
-                others.push((*file, b.names.clone(), was_named, b.link.clone()));
+                others.push((*file, names, was_named, b.link.clone()));
             }
             if others.is_empty() {
                 return Ok(Vec::new());
@@ -548,6 +578,9 @@ impl State {
             for (file, names, was_named, link) in others {
                 if let Some(e) = entry.as_ref().filter(|_| !link.is_empty()) {
                     if e.hard_link_id == link {
+                        if let Some(b) = self.bufs.lock().unwrap().get_mut(&file) {
+                            b.replaced.remove(path);
+                        }
                         return Ok(vec![file]);
                     }
                     continue;
@@ -1460,7 +1493,11 @@ async fn save_replaced(
         }
     };
     let ino = ino_for_entry(path, &entry);
-    let file = files.into_iter().find(|f| f.ino == ino);
+    let file = {
+        let bufs = st.bufs.lock().unwrap();
+        files.retain(|f| f.ino == ino && bufs.get(f).is_some_and(|b| !b.is_copy(&entry)));
+        files.first().copied()
+    };
     if entry.hard_link_counter <= 1 {
         return Ok(file);
     }
@@ -1891,10 +1928,16 @@ async fn handle_flush(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply
     let files = match st.buffered(path, req.expected_ino).await {
         Ok(mut files) => {
             // The descriptor can be of the file that had the name before a copy.
+            let asked = st.key(path, req.expected_ino);
             let bufs = st.bufs.lock().unwrap();
-            let replaced = copies(&bufs, st.key(path, req.expected_ino))
+            let replaced = bufs
+                .iter()
                 .filter(|(f, b)| {
-                    !b.link.is_empty() && b.old_names.contains(path) && !files.contains(f)
+                    let named = b.names.contains(path);
+                    let renamed = !b.link.is_empty() && b.old_names.contains(path);
+                    !files.contains(f)
+                        && (named && req.expected_ino <= 1
+                            || (named || renamed) && FileKey { copy: 0, ..**f } == asked)
                 })
                 .map(|(f, _)| *f)
                 .collect::<Vec<_>>();
@@ -1910,7 +1953,8 @@ async fn handle_flush(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply
     for file in files {
         let flushed = flush_file(st, req.tag, path, file).await;
         let keep = flushed.error != 0 && req.valid & RELEASE_KEEP != 0;
-        if flushed.error != 0 {
+        // Only ESTALE tells all writers of the inode that writes are lost.
+        if flushed.error != 0 && reply.error != -libc::ESTALE {
             reply = flushed;
         }
         if req.op == OP_RELEASE {
@@ -2384,16 +2428,8 @@ async fn handle_rename(
         Ok(()) => {
             drop_replaced(st, new, replaced);
             st.links.renamed(old, new);
-            // The names in the write buffers follow, also those below a directory.
             for b in st.bufs.lock().unwrap().values_mut() {
-                for n in std::mem::take(&mut b.names) {
-                    if let Some(moved) = rekey_renamed(old, new, &n) {
-                        b.names.insert(moved);
-                        b.old_names.insert(n);
-                    } else {
-                        b.names.insert(n);
-                    }
-                }
+                b.renamed(old, new);
             }
             (SwvfsReply::ok(req.tag), Vec::new())
         }
@@ -3998,11 +4034,11 @@ mod setattr_tests {
         (filer, st)
     }
 
-    /// The names in each write buffer.
+    /// The names known to be of the file of each write buffer.
     fn names(st: &State) -> Vec<Vec<String>> {
         let bufs = st.bufs.lock().unwrap();
         bufs.values()
-            .map(|b| b.names.iter().cloned().collect())
+            .map(|b| b.names.difference(&b.replaced).cloned().collect())
             .collect()
     }
 
@@ -4224,15 +4260,19 @@ mod setattr_tests {
 
     /// Another client renames a copy over `/a`, which was written through here.
     fn copy_takes_a(filer: &FakeFiler, st: &State) {
-        let copy = linked("a", "other id");
-        filer.put("/a", Some(copy.clone()));
+        filer.put("/a", Some(linked("a", "other id")));
+        tell_replaced(st, linked("a", "other id"));
+    }
+
+    /// The event of a copy renamed to a name in the root directory.
+    fn tell_replaced(st: &State, copy: Entry) {
         let renamed = sw_client::filer_pb::EventNotification {
             old_entry: Some(linked("copy", "other id")),
             new_entry: Some(copy),
             new_parent_path: "/".to_string(),
             ..Default::default()
         };
-        invalidate::drop_replaced_name(&st.bufs, "/", &renamed);
+        invalidate::mark_replaced_name(&st.bufs, "/", &renamed);
     }
 
     #[tokio::test]
@@ -4260,13 +4300,7 @@ mod setattr_tests {
             let (filer, mut st) = written_to_a().await;
             let file = st.buffered("/a", 9).await.unwrap()[0];
             assert_eq!(truncate(&mut st, "/b", 5).await.error, 0);
-            st.bufs
-                .lock()
-                .unwrap()
-                .get_mut(&file)
-                .unwrap()
-                .stager
-                .truncate(0);
+            unstage(&st, file);
             let copy = Some(linked("a", "other id"));
             filer.put("/a", copy.clone());
             if told {
@@ -4279,13 +4313,7 @@ mod setattr_tests {
             // No other name is known: the writer is told.
             let (filer, mut st) = written_to_a().await;
             let file = st.buffered("/a", 9).await.unwrap()[0];
-            st.bufs
-                .lock()
-                .unwrap()
-                .get_mut(&file)
-                .unwrap()
-                .stager
-                .truncate(0);
+            unstage(&st, file);
             filer.put("/a", copy.clone());
             if told {
                 copy_takes_a(&filer, &st);
@@ -4295,6 +4323,129 @@ mod setattr_tests {
             assert_eq!(filer.get("/a"), copy);
             assert!(st.bufs.lock().unwrap().is_empty());
         }
+    }
+
+    /// Leave nothing to upload, as there is no volume server.
+    fn unstage(st: &State, file: FileKey) {
+        let mut bufs = st.bufs.lock().unwrap();
+        bufs.get_mut(&file).unwrap().stager.truncate(0);
+    }
+
+    /// Inode 9 written through `/a`, with an event that a copy took the name.
+    async fn told_late() -> (FakeFiler, State, FileKey) {
+        let mut entry = linked("a", "id");
+        entry.hard_link_counter = 2;
+        let (filer, client) = FakeFiler::serve(entry, |_| ()).await;
+        let mut st = state(client);
+        assert_eq!(ask(&mut st, OP_WRITE, "/a", b"A").await.error, 0);
+        let file = st.buffered("/a", 9).await.unwrap()[0];
+        unstage(&st, file);
+        tell_replaced(&st, linked("a", "other id"));
+        assert_eq!(names(&st), [[""; 0]]);
+        (filer, st, file)
+    }
+
+    #[tokio::test]
+    async fn a_save_tries_a_name_that_a_copy_had_for_a_while() {
+        let (filer, mut st, file) = told_late().await;
+        filer.put("/b", Some(linked("b", "id")));
+        assert_eq!(ask(&mut st, OP_WRITE, "/b", b"B").await.error, 0);
+        unstage(&st, file);
+        tell_replaced(&st, linked("b", "other id"));
+        copy_takes_a(&filer, &st);
+        assert_eq!(ask(&mut st, OP_FLUSH, "/a", &[]).await.error, 0);
+        assert_eq!(filer.updates(), 1);
+        assert_eq!(filer.get("/a"), Some(linked("a", "other id")));
+    }
+
+    #[tokio::test]
+    async fn an_unlink_saves_a_file_whose_name_a_copy_had_for_a_while() {
+        let (filer, mut st, file) = told_late().await;
+        assert!(matches!(save_replaced(&mut st, 0, "/a").await, Ok(None)));
+        assert_eq!(filer.updates(), 1);
+        assert!(!st.bufs.lock().unwrap()[&file].dirty);
+    }
+
+    #[tokio::test]
+    async fn an_unlink_of_a_copy_keeps_the_writes_of_the_original() {
+        for told in [false, true] {
+            let (filer, mut st) = written_to_a().await;
+            filer.put("/a", Some(linked("a", "other id")));
+            if told {
+                copy_takes_a(&filer, &st);
+            }
+            let gone = save_replaced(&mut st, 0, "/a").await;
+            assert!(matches!(gone, Ok(None)));
+            drop_replaced(&st, "/a", None);
+            assert_eq!(st.bufs.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_shutdown_saves_a_file_whose_name_a_copy_had_for_a_while() {
+        let (filer, st, _) = told_late().await;
+        let mut dev = std::fs::File::options()
+            .write(true)
+            .open("/dev/null")
+            .unwrap();
+        assert!(shutdown::save_all(&st, &mut dev).await);
+        assert_eq!(filer.updates(), 1);
+    }
+
+    /// As from an older kernel module.
+    #[tokio::test]
+    async fn requests_without_the_inode_tell_a_copy_apart() {
+        let (filer, mut st, file) = told_late().await;
+        filer.put("/b", Some(linked("b", "id")));
+        assert_eq!(ask(&mut st, OP_WRITE, "/b", b"B").await.error, 0);
+        unstage(&st, file);
+        copy_takes_a(&filer, &st);
+        let mut req: SwvfsReq = unsafe { std::mem::zeroed() };
+        req.op = OP_WRITE;
+        let written = dispatch(&mut st, &req, "/a", "", b"C").await.0;
+        assert_eq!(written.error, 0);
+        assert_eq!(names(&st), [["/b"], ["/a"]]);
+        let copy = st.buffered("/a", 9).await.unwrap()[0];
+        unstage(&st, copy);
+        req.op = OP_FLUSH;
+        assert_eq!(dispatch(&mut st, &req, "/a", "", &[]).await.0.error, 0);
+        assert_eq!(filer.updates(), 2);
+        assert!(!st.bufs.lock().unwrap()[&file].dirty);
+    }
+
+    #[tokio::test]
+    async fn a_flush_tells_that_writes_are_lost_also_if_another_save_fails() {
+        let (filer, mut st, _) = told_late().await;
+        copy_takes_a(&filer, &st);
+        assert_eq!(ask(&mut st, OP_WRITE, "/a", b"C").await.error, 0);
+        let copy = st.buffered("/a", 9).await.unwrap()[0];
+        remember_fatal_write(&st, copy, &anyhow::anyhow!("unknown"));
+        filer.put("/a", Some(linked("a", "third id")));
+        tell_replaced(&st, linked("a", "third id"));
+        let flushed = ask(&mut st, OP_FLUSH, "/a", &[]).await;
+        assert_eq!(flushed.error, -libc::ESTALE);
+    }
+
+    #[tokio::test]
+    async fn a_file_without_an_id_is_not_found_by_the_name_of_a_copy() {
+        let (filer, mut st, file) = told_late().await;
+        assert_eq!(ask(&mut st, OP_WRITE, "/b", b"B").await.error, 0);
+        copy_takes_a(&filer, &st);
+        st.bufs.lock().unwrap().get_mut(&file).unwrap().link.clear();
+        assert_eq!(st.buffered("/a", 9).await.unwrap(), []);
+    }
+
+    #[test]
+    fn a_rename_here_keeps_what_is_known_of_the_names() {
+        let mut b = WriteBuf::from_entry(&linked("a", "id"), 1024);
+        b.names = ["/a", "/b", "/d/c"].map(String::from).into();
+        b.replaced = ["/a", "/d/c"].map(String::from).into();
+        b.renamed("/d", "/e");
+        b.renamed("/b", "/a");
+        assert_eq!(b.names, ["/a", "/e/c"].map(String::from).into());
+        assert_eq!(b.replaced, ["/e/c".to_string()].into());
+        b.renamed("/e/c", "/a");
+        assert!(!b.is_named("/a"));
     }
 
     /// An event can be older than the buffer.

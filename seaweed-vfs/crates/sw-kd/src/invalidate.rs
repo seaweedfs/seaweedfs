@@ -333,7 +333,7 @@ async fn follow(
                         // its entry before this event cannot re-store it after
                         // the eviction (store_if refuses).
                         read_entry.invalidate_all();
-                        drop_replaced_name(bufs, &resp.directory, ev);
+                        mark_replaced_name(bufs, &resp.directory, ev);
                         // Push each affected inode; propagate a device-write
                         // failure for the same replay-not-drop reason.
                         for stale in invalidations(&resp.directory, ev) {
@@ -397,16 +397,15 @@ pub(crate) fn drop_saved(bufs: &WriteBufs, ino: u64) {
 }
 
 /// Another client can have put a copy, with the inode of the original, at a name that
-/// the original was written through. Told late of an older change, a request through
-/// the name looks up the file and adds the name again.
-pub(crate) fn drop_replaced_name(bufs: &WriteBufs, directory: &str, ev: &EventNotification) {
+/// the original was written through.
+pub(crate) fn mark_replaced_name(bufs: &WriteBufs, directory: &str, ev: &EventNotification) {
     let Some(entry) = ev.new_entry.as_ref() else {
         return;
     };
     let path = child_path(new_parent(directory, ev), &entry.name);
     for b in bufs.lock().unwrap().values_mut() {
-        if b.is_copy(entry) && b.names.remove(&path) {
-            b.old_names.insert(path.clone());
+        if b.is_copy(entry) && b.names.contains(&path) {
+            b.replaced.insert(path.clone());
         }
     }
 }
