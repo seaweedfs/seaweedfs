@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -763,8 +762,7 @@ func (fs *FilerServer) createManifestChunk(ctx context.Context, dataChunks []*fi
 
 	// The manifest carries the cipher key of every chunk it lists, so it must
 	// not reach a volume server in the clear when any of them has one.
-	cipher := fs.option.Cipher || len(originalManifest.CipherKey) > 0 ||
-		slices.ContainsFunc(dataChunks, func(chunk *filer_pb.FileChunk) bool { return len(chunk.CipherKey) > 0 })
+	cipher := fs.option.Cipher || len(originalManifest.CipherKey) > 0 || filer.HasCipherKey(dataChunks)
 
 	uploader, err := operation.NewUploader()
 	if err != nil {
