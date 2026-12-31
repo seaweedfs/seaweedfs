@@ -181,6 +181,10 @@ func (ce *CommandEnv) FilerAddress() pb.ServerAddress {
 	return ce.option.FilerAddress
 }
 
+// otherFilerGroupsWait bounds the wait for a filer when other filer groups have
+// one registered: the group is then most likely the wrong one.
+const otherFilerGroupsWait = 3 * time.Second
+
 func (ce *CommandEnv) discoverFiler() {
 	if ce.option.FilerAddress != "" || ce.MasterClient == nil || ce.option.FilerGroup == nil {
 		return
@@ -189,9 +193,11 @@ func (ce *CommandEnv) discoverFiler() {
 	if connectTimeout <= 0 {
 		connectTimeout = 30 * time.Second
 	}
+	start := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), connectTimeout)
 	defer cancel()
 	var filers []pb.ServerAddress
+	var others []*master_pb.ListClusterNodesResponse_ClusterNode
 	var listErr error
 	for len(filers) == 0 && ctx.Err() == nil {
 		filers = filers[:0]
@@ -213,6 +219,11 @@ func (ce *CommandEnv) discoverFiler() {
 			if listErr != nil && !util.IsTransientError(listErr) {
 				break
 			}
+			if listErr == nil {
+				if others, _ = ce.listClusterNodesOf(ctx, cluster.FilerType, true); len(others) > 0 && time.Since(start) > otherFilerGroupsWait {
+					break
+				}
+			}
 			select {
 			case <-ctx.Done():
 			case <-time.After(time.Second):
@@ -224,7 +235,7 @@ func (ce *CommandEnv) discoverFiler() {
 	} else if listErr != nil {
 		fmt.Fprintf(os.Stderr, "cannot list filers from master %s: %v\n", *ce.option.Masters, listErr)
 	} else {
-		fmt.Fprintf(os.Stderr, "no filer registered with master %s within %s\n", *ce.option.Masters, connectTimeout)
+		fmt.Fprintf(os.Stderr, "no filer of filer group %q registered with master %s within %s%s\n", *ce.option.FilerGroup, *ce.option.Masters, time.Since(start).Round(time.Second), filerGroupsHint(others))
 	}
 	if ce.option.Debug {
 		if len(filers) > 0 {
