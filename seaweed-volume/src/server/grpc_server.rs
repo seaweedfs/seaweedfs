@@ -1388,6 +1388,15 @@ impl VolumeGrpcService {
                         Ok(Err(EcMiss::VolumeNotFound)) => {
                             Some(format!("ec shard {} not found", file_id.volume_id))
                         }
+                        // Nothing of a damaged record is needed when skipping, so it
+                        // can go, as in a normal volume.
+                        Err(e)
+                            if req.skip_cookie_check
+                                && e.kind() == std::io::ErrorKind::InvalidData =>
+                        {
+                            tracing::warn!("delete damaged ec needle {fid_str}: {e}");
+                            None
+                        }
                         Err(e) => Some(e.to_string()),
                     };
                     if let Some(error) = error {
@@ -20378,6 +20387,21 @@ mod tests {
         damage_ec_1(&tmp, b"ec-generate", id_at, NEEDLE_ID_SIZE);
 
         let (status, error) = batch_delete_1(&service, 11, 0x3344, false).await;
+        assert_eq!((status, error.as_str()), (202, ""));
+        assert_eq!(
+            batch_delete_1(&service, 11, 0x3344, true).await,
+            (304, String::new())
+        );
+    }
+
+    /// A damaged needle can be deleted when its cookie is not asked for.
+    #[tokio::test]
+    async fn test_batch_delete_damaged_ec_needle() {
+        let (service, tmp) = ec_1_with_a_manifest_needle().await;
+        damage_ec_1(&tmp, b"ec-generate", 0, b"ec-generate".len());
+
+        assert_eq!(batch_delete_1(&service, 11, 0x3344, false).await.0, 404);
+        let (status, error) = batch_delete_1(&service, 11, 0x3344, true).await;
         assert_eq!((status, error.as_str()), (202, ""));
         assert_eq!(
             batch_delete_1(&service, 11, 0x3344, true).await,

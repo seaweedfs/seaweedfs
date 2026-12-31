@@ -274,4 +274,13 @@ func TestDeleteHandlerOnEcVolume(t *testing.T) {
 		require.EqualValues(t, http.StatusAccepted, result.Status, result.Error)
 		require.Equal(t, []string{types.NeedleId(7).String()}, recorder.ecDeletes)
 	})
+	t.Run("damaged data", func(t *testing.T) {
+		damage(header+types.NeedleHeaderSize+types.DataSizeSize, len(plain.Data))
+		recorder.ecDeletes = nil
+		require.EqualValues(t, http.StatusNotFound, batchDelete(false).Status)
+		require.Empty(t, recorder.ecDeletes)
+		result := batchDelete(true)
+		require.EqualValues(t, http.StatusAccepted, result.Status, result.Error)
+		require.Equal(t, []string{types.NeedleId(7).String()}, recorder.ecDeletes)
+	})
 }
