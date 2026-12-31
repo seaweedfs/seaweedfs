@@ -77,6 +77,8 @@ func TestOctetStreamIsKeptWhateverTheName(t *testing.T) {
 			want(octetStream, "copy.html")
 			send(s3a.CopyObjectHandler, http.MethodPut, "copy.txt", "", "", "X-Amz-Copy-Source", "/b/empty.html")
 			want(octetStream, "copy.txt")
+			send(s3a.CopyObjectHandler, http.MethodPut, "marker/", "", "", "X-Amz-Copy-Source", "/b/empty.html")
+			want(octetStream, "marker/")
 
 			// A mount that writes the file stores the type that it detects, and keeps the headers.
 			if versioning == "" {

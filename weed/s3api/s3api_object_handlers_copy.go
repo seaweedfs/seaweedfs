@@ -673,7 +673,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	}
 
 	if strings.HasSuffix(dstObject, "/") {
-		dstMime := resolveDestinationMime(r.Header, entry.GetAttributes().GetMime(), replaceMeta)
+		dstMime := resolveDestinationMime(r.Header, copySourceContentType(entry), replaceMeta)
 		setCopySourceVersionId(w, copySourceVersionId)
 		s3a.copyToDirectoryMarker(w, r, entry, dstMeta.Extended, dstMime, dstBucket, dstObject, t)
 		return
