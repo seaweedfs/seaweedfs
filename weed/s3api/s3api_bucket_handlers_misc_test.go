@@ -241,7 +241,8 @@ func TestPutBucketObjectOwnershipNeedsItsPermission(t *testing.T) {
 	}
 }
 
-// An ACL needs the permission of PUT ?acl besides s3:CreateBucket.
+// An ACL and Object Lock need the permissions of PUT ?acl, ?object-lock and
+// ?versioning besides s3:CreateBucket.
 func TestPutBucketSettingsNeedTheirPermissions(t *testing.T) {
 	const bucket = "app-uploads"
 	allow := func(action string) string {
@@ -253,6 +254,7 @@ func TestPutBucketSettingsNeedTheirPermissions(t *testing.T) {
 	create := allow("s3:CreateBucket")
 	publicRead := map[string]string{s3_constants.AmzCannedAcl: "public-read"}
 	grantRead := map[string]string{s3_constants.AmzAclRead: `uri="http://acs.amazonaws.com/groups/global/AllUsers"`}
+	lock := map[string]string{s3_constants.AmzBucketObjectLockEnabled: "true"}
 	for _, tc := range []struct {
 		name, statements string
 		actions          []Action
@@ -266,6 +268,13 @@ func TestPutBucketSettingsNeedTheirPermissions(t *testing.T) {
 		{name: "acl, explicit deny", statements: deny("s3:PutBucketAcl"), headers: publicRead, status: http.StatusForbidden},
 		{name: "no acl, explicit deny", statements: deny("s3:PutBucketAcl"), status: http.StatusOK},
 		{name: "acl, scoped admin action", actions: []Action{"Admin:app-*"}, headers: publicRead, status: http.StatusOK},
+		{name: "lock, create only", statements: create, headers: lock, status: http.StatusForbidden},
+		{name: "lock not asked for, create only", statements: create, headers: map[string]string{s3_constants.AmzBucketObjectLockEnabled: "false"}, status: http.StatusOK},
+		{name: "lock, no versioning", statements: create + "," + allow("s3:PutBucketObjectLockConfiguration"), headers: lock, status: http.StatusForbidden},
+		{name: "lock, versioning only", statements: create + "," + allow("s3:PutBucketVersioning"), headers: lock, status: http.StatusForbidden},
+		{name: "lock, all allowed", statements: create + "," + allow("s3:PutBucketObjectLockConfiguration") + "," + allow("s3:PutBucketVersioning"), headers: lock, status: http.StatusOK},
+		{name: "lock, explicit deny", statements: deny("s3:PutBucketObjectLockConfiguration"), headers: lock, status: http.StatusForbidden},
+		{name: "lock, scoped admin action", actions: []Action{"Admin:app-*"}, headers: lock, status: http.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{}}
