@@ -302,10 +302,10 @@ func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *Pol
 		if args.ObjectTagUse != nil && HasExistingObjectTagKey(stmt.Statement.Condition) {
 			args.ObjectTagUse()
 		}
-		match := EvaluateConditions(stmt.Statement.Condition, args.Conditions, args.ObjectEntry, args.Claims)
+		match := evaluateConditions(stmt.Statement.Condition, args.Conditions, args.ObjectEntry, args.Claims, nil, stmt.Statement.Effect)
 		// Preserve positive string denies on the original complete list; allows, negative conditions, and variables remain canonical.
 		if !match && stmt.Statement.Effect == PolicyEffectDeny && len(args.OriginalGrantConditions) != 0 {
-			match = evaluateConditions(stmt.Statement.Condition, args.Conditions, args.ObjectEntry, args.Claims, args.OriginalGrantConditions)
+			match = evaluateConditions(stmt.Statement.Condition, args.Conditions, args.ObjectEntry, args.Claims, args.OriginalGrantConditions, stmt.Statement.Effect)
 		}
 		if !match {
 			return false
@@ -332,6 +332,12 @@ func (engine *PolicyEngine) matchesPatterns(patterns []*regexp.Regexp, value str
 	return false
 }
 
+// IsEscapedCharacter reports whether the name of a policy variable is a character that is
+// special in a pattern: ${*}, ${?} and ${$} stand for the character itself.
+func IsEscapedCharacter(variable string) bool {
+	return variable == "*" || variable == "?" || variable == "$"
+}
+
 // SubstituteVariables replaces ${variable} in a pattern with values from context and claims
 // Supports:
 //   - Standard context variables (aws:SourceIp, s3:prefix, etc.)
@@ -342,6 +348,9 @@ func SubstituteVariables(pattern string, context map[string][]string, claims map
 		// match is like "${aws:username}"
 		// extract variable name "aws:username"
 		variable := match[2 : len(match)-1]
+		if IsEscapedCharacter(variable) {
+			return variable
+		}
 
 		// Check standard context first
 		if values, ok := context[CanonicalConditionKey(variable)]; ok && len(values) > 0 {
@@ -655,6 +664,18 @@ func RequestConditionValues(r *http.Request) map[string][]string {
 				headerValues = []string{CanonicalGrants(strings.Join(headerValues, ","))}
 			}
 			values["s3:"+lowerKey] = headerValues
+		}
+	}
+
+	// The copy source is compared as the object that is copied. A client can
+	// write it with or without a leading slash, percent-encoded or not, and
+	// with a version.
+	if source := r.Header.Get("X-Amz-Copy-Source"); source != "" {
+		bucket, object, versionId := s3_constants.ParseCopySource(source)
+		values[CopySourceKey] = []string{bucket + "/" + object}
+		values[CopySourceHeaderKey] = r.Header.Values("X-Amz-Copy-Source")
+		if versionId != "" {
+			values[CopySourceVersionKey] = []string{versionId}
 		}
 	}
 

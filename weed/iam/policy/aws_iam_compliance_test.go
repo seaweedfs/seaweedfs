@@ -233,6 +233,12 @@ func TestExpandPolicyVariables(t *testing.T) {
 			expected: "alice/sub123/data",
 		},
 		{
+			name:     "escaped characters",
+			pattern:  "${*}/${?}/${$}{aws:username}",
+			evalCtx:  evalCtx,
+			expected: "*/?/${aws:username}",
+		},
+		{
 			name:     "no variables to expand",
 			pattern:  "static/path/file.txt",
 			evalCtx:  evalCtx,
@@ -243,6 +249,12 @@ func TestExpandPolicyVariables(t *testing.T) {
 			pattern:  "home/${aws:username}/file",
 			evalCtx:  nil,
 			expected: "home/${aws:username}/file",
+		},
+		{
+			name:     "escaped characters, nil request context",
+			pattern:  "${*}/${aws:username}",
+			evalCtx:  &EvaluationContext{},
+			expected: "*/${aws:username}",
 		},
 		{
 			name:     "missing variable in context",

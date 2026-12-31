@@ -723,14 +723,14 @@ func (e *PolicyEngine) statementMatches(statement *Statement, evalCtx *Evaluatio
 		deny.denies = true
 		evalCtx = &deny
 	}
-	if !e.matchesConditions(statement.Condition, evalCtx) {
+	if !e.matchesConditions(statement.Condition, evalCtx, statement.Effect) {
 		return false
 	}
 	// The tags of an object do not grant s3:PutObject and others that
 	// IsExistingObjectTagAction leaves out: an Allow has to hold for an object
 	// without tags too. They can keep the caller from any action.
 	return statement.Effect != "Allow" || !policy_engine.HasExistingObjectTagKey(statement.Condition) ||
-		policy_engine.IsExistingObjectTagAction(evalCtx.Action) || e.matchesConditions(statement.Condition, evalCtx.withoutObjectTags())
+		policy_engine.IsExistingObjectTagAction(evalCtx.Action) || e.matchesConditions(statement.Condition, evalCtx.withoutObjectTags(), statement.Effect)
 }
 
 // noteObjectTagUse tells the caller when a statement that applies to the
@@ -979,18 +979,41 @@ func getPrincipalContextKey(principalType string) string {
 }
 
 // matchesConditions checks if all conditions are satisfied
-func (e *PolicyEngine) matchesConditions(conditions map[string]map[string]interface{}, evalCtx *EvaluationContext) bool {
+func (e *PolicyEngine) matchesConditions(conditions map[string]map[string]interface{}, evalCtx *EvaluationContext, effect string) bool {
 	if len(conditions) == 0 {
 		return true // No conditions means always match
 	}
 
 	for conditionType, conditionBlock := range conditions {
+		for key, value := range conditionBlock {
+			if policy_engine.CanonicalConditionKey(key) != policy_engine.CopySourceKey || strings.Contains(conditionType, "Null") {
+				continue
+			}
+			if !e.matchesCopySource(conditionType, value, evalCtx, effect) {
+				return false
+			}
+			conditionBlock = maps.Clone(conditionBlock)
+			delete(conditionBlock, key)
+		}
 		if !e.evaluateConditionBlock(conditionType, conditionBlock, evalCtx) {
 			return false
 		}
 	}
 
 	return true
+}
+
+// matchesCopySource checks a condition on the object that a request copies.
+func (e *PolicyEngine) matchesCopySource(conditionType string, value interface{}, evalCtx *EvaluationContext, effect string) bool {
+	version, _ := evalCtx.contextValue(policy_engine.CopySourceVersionKey)
+	patterns := policy_engine.CopySourcePatterns(conditionType, conditionStrings(value), conditionStrings(version), func(v string) string {
+		return expandPolicyVariables(v, evalCtx)
+	})
+	satisfied := e.evaluateConditionBlock(conditionType, map[string]interface{}{policy_engine.CopySourceKey: patterns}, evalCtx)
+	if _, sent := evalCtx.contextValue(policy_engine.CopySourceHeaderKey); sent && policy_engine.ComparesCopySourceHeader(conditionType, effect == "Deny", satisfied) {
+		return e.evaluateConditionBlock(conditionType, map[string]interface{}{policy_engine.CopySourceHeaderKey: value}, evalCtx)
+	}
+	return satisfied
 }
 
 func isEmptyList(value interface{}) bool {
@@ -1556,18 +1579,17 @@ func awsIAMResourceMatch(pattern, value string, evalCtx *EvaluationContext) bool
 
 // expandPolicyVariables substitutes AWS policy variables in the pattern
 func expandPolicyVariables(pattern string, evalCtx *EvaluationContext) string {
-	if evalCtx == nil || evalCtx.RequestContext == nil {
-		return pattern
-	}
-
 	// Use pre-compiled regexp for efficient single-pass substitution
 	result := policyVariablePattern.ReplaceAllStringFunc(pattern, func(match string) string {
 		// Extract variable name from ${variable}
 		variable := policy_engine.CanonicalConditionKey(match[2 : len(match)-1])
+		if policy_engine.IsEscapedCharacter(variable) {
+			return variable
+		}
 
 		// Only substitute if the variable is in the allowlist or is a dynamic
 		// identity-claim variable (jwt:/saml:/oidc:)
-		if !isSafePolicyVariable(variable) {
+		if evalCtx == nil || !isSafePolicyVariable(variable) {
 			return match // Leave unrecognised variables as-is
 		}
 
