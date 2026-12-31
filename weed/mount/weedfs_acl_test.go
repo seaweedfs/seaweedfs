@@ -617,6 +617,21 @@ func TestAccessACLOfTheMountRoot(t *testing.T) {
 	}
 }
 
+// A mount that takes over the live one goes on with the ACL of the root.
+func TestHandoverCarriesTheAccessACLOfTheRoot(t *testing.T) {
+	src, dst := newHandoverWFS(t), newHandoverWFS(t)
+	src.option.MountMode, dst.option.MountMode = os.ModeDir|0o755, os.ModeDir|0o755
+	src.keepRootACL(bobsACL(7, 7, 5, 7, 0))
+	src.option.MountMode = os.ModeDir | 0o710 // a chmod since
+	if err := dst.ImportHandoverState(bytes.NewReader(exportToBytes(t, src))); err != nil {
+		t.Fatal(err)
+	}
+	entry, _, _ := dst.maybeLoadEntry(context.Background(), "/")
+	if want := bobsACL(7, 7, 5, 1, 0); entry.Attributes.FileMode != uint32(os.ModeDir)|0o710 || !bytes.Equal(entry.Extended[accessACLKey], want) {
+		t.Fatalf("mode %o, ACL %x, want 710, %x", entry.Attributes.FileMode, entry.Extended[accessACLKey], want)
+	}
+}
+
 // The time that a directory shows since a name was made in it is stored with
 // the ACL, whose own time hides it.
 func TestAccessACLKeepsTheTimeOfADirectory(t *testing.T) {
