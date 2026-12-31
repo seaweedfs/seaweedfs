@@ -376,7 +376,9 @@ fn read_needle_for_get(
             plan.note_meta_only_success();
             return Ok(None);
         }
-        if request.served_from_source(&n) {
+        // Without data the record is damaged, which the full read reports.
+        let no_data = plan.size().0 > 0 && n.data_size == 0;
+        if request.served_from_source(&n) && (request.is_head || !no_data) {
             if request.is_head {
                 // HEAD ends here; no payload read will record the success.
                 plan.note_meta_only_success();
@@ -13025,6 +13027,30 @@ pub(crate) mod tests {
             !reads.is_empty() && reads.iter().all(|&len| len < 64 * 1024),
             "the large needle's payload must not be read before streaming: {reads:?}"
         );
+    }
+
+    /// A needle whose data size is damaged to 0 is not served as an empty one, whole or
+    /// as a range.
+    #[tokio::test]
+    async fn test_get_needle_with_damaged_data_size() {
+        const ID: u64 = 0x6e7a_0201;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let path = put_test_needle(&state, ID, &[0; 1024]);
+        let dat = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|ext| ext == "dat"))
+            .unwrap();
+        let mut bytes = std::fs::read(&dat).unwrap();
+        let at = bytes.windows(8).position(|w| w == ID.to_be_bytes()).unwrap() + 8 + 4;
+        assert_eq!(bytes[at..at + 4], 1024u32.to_be_bytes());
+        bytes[at..at + 4].fill(0);
+        std::fs::write(&dat, &bytes).unwrap();
+        for range in [None, Some(b"bytes=0-99".as_slice())] {
+            let (status, _, _) = send_read(&state, Method::GET, &path, range).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{range:?}");
+        }
     }
 
     /// A delete needs the needle's cookie and its chunk-manifest flag. Both

@@ -149,7 +149,8 @@ func (v *Volume) readNeedle(n *needle.Needle, readOption *ReadOption, onReadSize
 				v.Id, uint64(id), uint64(n.Id))
 			return -1, ErrorNotFound
 		}
-		if !n.IsCompressed() && !n.IsChunkedManifest() {
+		// Without data the record is damaged, which the full read reports.
+		if !n.IsCompressed() && !n.IsChunkedManifest() && (n.DataSize > 0 || readOption.MustMetaOnly) {
 			readOption.IsMetaOnly = true
 			readOption.metaOffset = nv.Offset
 			// A must-meta-only read ends here, so its success may reset the
