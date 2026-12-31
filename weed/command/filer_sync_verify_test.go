@@ -1244,3 +1244,26 @@ func TestVerifySyncSelectedDirectories(t *testing.T) {
 		}
 	}
 }
+
+// TestLatestVersionName confirms that pointers which differ in any attribute
+// never read the same in the report.
+func TestLatestVersionName(t *testing.T) {
+	for _, tc := range []struct{ id, file, null, want string }{
+		{"1", "v_1", "", "1"},
+		{"", "", "true", "null"},
+		{"", "", "", "none"},
+		{"1", "v_2", "", "1, file v_2"},
+		{"1", "", "", "1, no file name"},
+		{"1", "v_1", "true", "1, null version marked latest"},
+		{"", "v_1", "", "none, file v_1"},
+	} {
+		entry := &filer_pb.Entry{Extended: map[string][]byte{
+			s3_constants.ExtLatestVersionIdKey:       []byte(tc.id),
+			s3_constants.ExtLatestVersionFileNameKey: []byte(tc.file),
+			s3_constants.ExtNullVersionIsLatestKey:   []byte(tc.null),
+		}}
+		if got := latestVersionName(entry); got != tc.want {
+			t.Errorf("id %q, file %q, null %q: %q, want %q", tc.id, tc.file, tc.null, got, tc.want)
+		}
+	}
+}

@@ -664,14 +664,27 @@ func latestVersionTooRecent(entry *filer_pb.Entry, cutoff time.Time) bool {
 
 // latestVersionName names the latest version of a .versions directory for the
 // report: its version id, "null" for the null version, "none" without a pointer.
+// Attributes that disagree with the id are added, as they may be all that differs.
 func latestVersionName(entry *filer_pb.Entry) string {
-	if id := entry.GetExtended()[s3_constants.ExtLatestVersionIdKey]; len(id) > 0 {
-		return string(id)
+	id := string(entry.GetExtended()[s3_constants.ExtLatestVersionIdKey])
+	file := string(entry.GetExtended()[s3_constants.ExtLatestVersionFileNameKey])
+	nullIsLatest := string(entry.GetExtended()[s3_constants.ExtNullVersionIsLatestKey]) == "true"
+
+	name := id
+	switch {
+	case id == "" && nullIsLatest:
+		name = "null"
+	case id == "":
+		name = "none"
+	case nullIsLatest:
+		name += ", null version marked latest"
 	}
-	if string(entry.GetExtended()[s3_constants.ExtNullVersionIsLatestKey]) == "true" {
-		return "null"
+	if id != "" && file == "" {
+		name += ", no file name"
+	} else if file != "" && file != "v_"+id {
+		name += ", file " + file
 	}
-	return "none"
+	return name
 }
 
 // weakerRetention reports whether B's object lock retention protects less than
