@@ -868,17 +868,21 @@ func (e *PolicyEngine) matchesPrincipal(principal interface{}, evalCtx *Evaluati
 	// Handle structured principal (e.g., {"Federated": "*"} or {"AWS": "arn:..."})
 	if principalMap, ok := principal.(map[string]interface{}); ok {
 		// It is for each principal that it names, whatever the type (Federated, AWS,
-		// Service, etc.): a caller is only one of them.
+		// Service, etc.): a caller is only one of them. A "*" beside another type is for
+		// the callers of its own type, unless every type matches.
+		matchesAll := len(principalMap) > 0
 		for principalType, principalValue := range principalMap {
 			// Get the context key for this principal type
 			contextKey := getPrincipalContextKey(principalType)
 
-			if e.evaluatePrincipalValue(principalValue, evalCtx, contextKey) ||
-				principalType == "AWS" && namesSessionOwner(principalValue, evalCtx) {
+			matches := e.evaluatePrincipalValue(principalValue, evalCtx, contextKey) ||
+				principalType == "AWS" && namesSessionOwner(principalValue, evalCtx)
+			if _, ofType := evalCtx.RequestContext[contextKey]; matches && ofType {
 				return true
 			}
+			matchesAll = matchesAll && matches
 		}
-		return false
+		return matchesAll
 	}
 
 	// Unknown principal format

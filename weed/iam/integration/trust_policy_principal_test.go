@@ -357,6 +357,19 @@ func TestTrustPolicyWithSeveralKindsOfPrincipals(t *testing.T) {
 		{"users and a provider", principals{"AWS": []interface{}{dev}, "Federated": issuer}, nil, true, false, true},
 		{"a denied user and a denied service", principals{"AWS": "*", "Federated": "*"}, principals{"AWS": dev, "Service": "ec2.amazonaws.com"}, false, true, true},
 		{"a denied user and a denied provider", principals{"AWS": "*", "Federated": "*"}, principals{"AWS": dev, "Federated": issuer}, false, true, false},
+
+		// A "*" is for the callers of its own type.
+		{"a user and any provider", principals{"AWS": dev, "Federated": "*"}, nil, true, false, true},
+		{"any user and another provider", principals{"AWS": "*", "Federated": "https://other.example"}, nil, true, true, false},
+		{"any user and a provider", principals{"AWS": []interface{}{"*"}, "Federated": issuer}, nil, true, true, true},
+		{"a denied user and any denied provider", principals{"AWS": "*", "Federated": "*"}, principals{"AWS": dev, "Federated": "*"}, false, true, false},
+		{"any denied user and another denied provider", principals{"AWS": "*", "Federated": "*"}, principals{"AWS": "*", "Federated": "https://other.example"}, false, false, true},
+
+		// Alone, or beside another "*", it is for everybody.
+		{"any user", principals{"AWS": "*"}, nil, true, true, true},
+		{"any provider", principals{"Federated": "*"}, nil, true, true, true},
+		{"any user and any service", principals{"AWS": "*", "Service": "*"}, nil, true, true, true},
+		{"any denied user and any denied service", principals{"AWS": "*", "Federated": "*"}, principals{"AWS": "*", "Service": "*"}, false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			actions := []string{"sts:AssumeRole", "sts:AssumeRoleWithWebIdentity"}
