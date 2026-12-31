@@ -137,6 +137,31 @@ func TestAppendToANewFileThatAnotherClientMade(t *testing.T) {
 	}
 }
 
+// With default_permissions the kernel admits the opens: the other client's file has the
+// owner and the mode of the one made here, as it was made or after a chmod.
+func TestAppendToANewFileWithDefaultPermissions(t *testing.T) {
+	for _, chmod := range []bool{false, true} {
+		wfs := newInvalidateTestWFS(t)
+		wfs.option.DefaultPermissions = true
+		fake := attachAppendFiler(t, wfs)
+		mode := uint32(0o600)
+		if chmod {
+			mode = 0o640
+		}
+		peer := peerLog(func(e *filer_pb.Entry) { e.Attributes.FileMode = mode })
+		fake.stored = proto.Clone(peer).(*filer_pb.Entry)
+		fh := openNewLog(t, wfs, newLogFlags, ownRecord)
+		if chmod {
+			fchmodAppendHandle(t, wfs, fh, mode)
+		}
+		if code := flushNewLog(wfs, fh); code != fuse.OK {
+			t.Fatalf("chmod %v: flush = %v, want OK", chmod, code)
+		}
+		wantAppendedTo(t, fh, fake, peer, len(ownRecord))
+		wantStoredMode(t, fake, mode)
+	}
+}
+
 // Many clients open the log at once, and each writes and flushes record after record.
 // One of them creates the file. All records are in it, once.
 func TestManyClientsAppendToOneNewFile(t *testing.T) {
@@ -497,6 +522,20 @@ func TestCreateThatDoesNotAppendToAnotherClientsFile(t *testing.T) {
 		}},
 		{"another open here, of a file of someone else", newLogFlags, someoneElses(0o666), func(_ *testing.T, wfs *WFS, fh *FileHandle, _ *appendFiler) {
 			wfs.fhMap.AcquireFileHandle(wfs, fh.inode, nil, 0, 0, true)
+		}},
+		{"default_permissions, a file with a stricter mode", newLogFlags, peerLog(func(e *filer_pb.Entry) { e.Attributes.FileMode = 0o600 }), func(_ *testing.T, wfs *WFS, fh *FileHandle, _ *appendFiler) {
+			wfs.option.DefaultPermissions = true
+			fh.UpdateEntry(func(e *filer_pb.Entry) { e.Attributes.FileMode = 0o644 })
+		}},
+		{"default_permissions, a file with a wider mode", newLogFlags, peerLog(nil), func(_ *testing.T, wfs *WFS, _ *FileHandle, _ *appendFiler) {
+			wfs.option.DefaultPermissions = true
+		}},
+		{"default_permissions, a file of another user", newLogFlags, peerLog(func(e *filer_pb.Entry) { e.Attributes.Uid, e.Attributes.FileMode = 2001, 0o666 }), func(_ *testing.T, wfs *WFS, fh *FileHandle, _ *appendFiler) {
+			wfs.option.DefaultPermissions = true
+			fh.UpdateEntry(func(e *filer_pb.Entry) { e.Attributes.FileMode = 0o666 })
+		}},
+		{"default_permissions, a file of another group", newLogFlags, peerLog(func(e *filer_pb.Entry) { e.Attributes.Gid, e.Attributes.FileMode = 21, 0o600 }), func(_ *testing.T, wfs *WFS, _ *FileHandle, _ *appendFiler) {
+			wfs.option.DefaultPermissions = true
 		}},
 		{"a write without O_APPEND", newLogFlags, peerLog(nil), func(t *testing.T, wfs *WFS, fh *FileHandle, _ *appendFiler) {
 			writeAtEnd(t, wfs, fh, syscall.O_WRONLY, laterRecord)

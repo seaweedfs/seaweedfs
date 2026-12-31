@@ -245,6 +245,11 @@ func (wfs *WFS) joinCreatedFile(ctx context.Context, fh *FileHandle, dir, name s
 	// The owner and the mode of the file made here admitted the other opens: that
 	// file must admit them all as well. An open that comes after the look for them
 	// waits until it is settled which file the handle has (AcquireHandle).
+	// With default_permissions the kernel admits opens, by an owner and a mode that it may
+	// have read before or during this: those of both files must be the same.
+	if wfs.option.DefaultPermissions && (is.Uid != made.Uid || is.Gid != made.Gid || (is.FileMode^made.FileMode)&0o777 != 0) {
+		return false, nil
+	}
 	fh.joining.Store(true)
 	defer fh.joining.Store(false)
 	if wfs.fhMap.hasOtherOpen(fh) && (pending&owners != 0 || is.Uid != made.Uid || is.Gid != made.Gid || made.FileMode&^is.FileMode&0o777 != 0) {
