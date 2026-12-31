@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -600,44 +601,24 @@ func TestCompactByIndex_DropsDanglingNeedle(t *testing.T) {
 	v.Close()
 }
 
-// A needle whose body fails its CRC is dropped from the compacted index, and
-// the drop is counted per collection.
-func TestCompactByIndex_CountsDroppedCrcDamagedNeedle(t *testing.T) {
+// A needle that the volume does not have is dropped from the compacted index, and the
+// drop is counted per collection.
+func TestCompactByIndex_CountsDroppedNeedle(t *testing.T) {
 	dir := t.TempDir()
-	const collection = "vacuum_crc_drop"
+	const collection = "vacuum_drop"
 
 	v, err := NewVolume(dir, dir, collection, 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
 	if err != nil {
 		t.Fatalf("volume creation: %v", err)
 	}
 	defer v.Close()
-
-	for i := uint64(1); i <= 3; i++ {
-		if _, _, _, err := v.writeNeedle2(newRandomNeedle(i), true, false, false); err != nil {
-			t.Fatalf("write needle %d: %v", i, err)
-		}
+	if _, _, _, err := v.writeNeedle2(newRandomNeedle(1), true, false, false); err != nil {
+		t.Fatalf("write needle: %v", err)
 	}
-	damagedKey := types.Uint64ToNeedleId(2)
-	nv, ok := v.nm.Get(damagedKey)
-	if !ok {
-		t.Fatalf("needle %d not in index", damagedKey)
+	if err := v.nm.Put(2, types.ToOffset(1024*1024), 2048); err != nil {
+		t.Fatalf("index a needle past the end of the .dat: %v", err)
 	}
-	// The first body byte follows the header and the 4-byte DataSize field.
-	at := nv.Offset.ToActualOffset() + types.NeedleHeaderSize + 4
-	b := make([]byte, 1)
-	if _, err := v.DataBackend.ReadAt(b, at); err != nil {
-		t.Fatalf("read body byte: %v", err)
-	}
-	b[0] ^= 0xff
-	if _, err := v.DataBackend.WriteAt(b, at); err != nil {
-		t.Fatalf("damage body byte: %v", err)
-	}
-	if err := v.DataBackend.Sync(); err != nil {
-		t.Fatalf("sync .dat: %v", err)
-	}
-	if err := v.nm.Sync(); err != nil {
-		t.Fatalf("sync .idx: %v", err)
-	}
+	syncVolumeFiles(t, v)
 
 	dropped := stats.VolumeServerVacuumingDroppedNeedlesCounter.WithLabelValues(collection)
 	before := testutil.ToFloat64(dropped)
@@ -647,23 +628,90 @@ func TestCompactByIndex_CountsDroppedCrcDamagedNeedle(t *testing.T) {
 	if got := testutil.ToFloat64(dropped) - before; got != 1 {
 		t.Fatalf("dropped needle counter moved by %v, want 1", got)
 	}
+}
 
-	cpx, err := os.Open(filepath.Join(dir, collection+"_1.cpx"))
-	if err != nil {
-		t.Fatalf("open .cpx: %v", err)
-	}
-	defer cpx.Close()
-	kept := map[types.NeedleId]bool{}
-	if err := idx.WalkIndexFile(cpx, 0, func(key types.NeedleId, _ types.Offset, size types.Size) error {
-		if !size.IsDeleted() {
-			kept[key] = true
-		}
-		return nil
-	}); err != nil {
-		t.Fatalf("walk .cpx: %v", err)
-	}
-	if kept[damagedKey] || !kept[types.Uint64ToNeedleId(1)] || !kept[types.Uint64ToNeedleId(3)] {
-		t.Fatalf("compacted keys = %v, want 1 and 3 only", kept)
+// A needle that fails its checksum stays in the volume as it is: a scrub goes on
+// reporting it, and it can be repaired from another replica. One whose id in the header
+// is damaged keeps the id that the index has.
+func TestCompactKeepsDamagedNeedles(t *testing.T) {
+	for name, compact := range map[string]func(v *Volume) error{
+		"by index": func(v *Volume) error { return v.CompactByIndex(nil) },
+		"by data":  func(v *Volume) error { return v.CompactByVolumeData(nil) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+			if err != nil {
+				t.Fatalf("volume creation: %v", err)
+			}
+			defer func() { v.Close() }()
+			needles := map[uint64]*needle.Needle{}
+			for id := uint64(1); id <= 5; id++ {
+				needles[id] = newRandomNeedle(id)
+				if _, _, _, err := v.writeNeedle2(needles[id], true, false, false); err != nil {
+					t.Fatalf("write needle %d: %v", id, err)
+				}
+			}
+			if _, err := v.deleteNeedle2(&needle.Needle{Id: 1}, false); err != nil {
+				t.Fatalf("delete needle 1: %v", err)
+			}
+			record := func(id uint64) []byte {
+				t.Helper()
+				nv, found := v.nm.Get(types.NeedleId(id))
+				if !found {
+					t.Fatalf("needle %d is not in the index", id)
+				}
+				record, err := v.ReadNeedleBlob(nv.Offset.ToActualOffset(), nv.Size)
+				if err != nil {
+					t.Fatalf("read the record of needle %d: %v", id, err)
+				}
+				return record
+			}
+			damage := func(id uint64, at int64) {
+				nv, _ := v.nm.Get(types.NeedleId(id))
+				if _, err := v.DataBackend.WriteAt([]byte{^record(id)[at]}, nv.Offset.ToActualOffset()+at); err != nil {
+					t.Fatalf("damage needle %d: %v", id, err)
+				}
+			}
+			intact := record(5)
+			damage(5, types.NeedleHeaderSize+4) // the last one, which is checked when a volume is loaded
+			damaged := record(5)
+			if name == "by index" {
+				damage(3, types.CookieSize+types.NeedleIdSize-1)
+			}
+			syncVolumeFiles(t, v)
+
+			if err := compact(v); err != nil {
+				t.Fatalf("compact: %v", err)
+			}
+			if err := v.CommitCompact(); err != nil {
+				t.Fatalf("commit: %v", err)
+			}
+			if v.IsReadOnly() {
+				t.Error("the volume is read-only")
+			}
+			for id := uint64(2); id <= 4; id++ {
+				n := &needle.Needle{Id: types.NeedleId(id)}
+				if _, err := v.readNeedle(n, nil, nil); err != nil || !bytes.Equal(n.Data, needles[id].Data) {
+					t.Errorf("read needle %d: %d bytes, %v", id, len(n.Data), err)
+				}
+			}
+			if _, err := v.readNeedle(&needle.Needle{Id: 5}, nil, nil); !errors.Is(err, needle.ErrorCorrupted) {
+				t.Errorf("read the damaged needle: %v, want that it is corrupted", err)
+			}
+			if !bytes.Equal(record(5), damaged) {
+				t.Error("the record of the damaged needle is not the same")
+			}
+			if errs := scrubVolumeErrors(t, v); len(errs) != 1 || !strings.Contains(errs[0].Error(), "failed to read needle 5") {
+				t.Errorf("scrub: %v, want needle 5 reported", errs)
+			}
+			if err := v.WriteNeedleBlob(5, intact, needles[5].Size); err != nil {
+				t.Fatalf("write needle 5 again: %v", err)
+			}
+			if _, err := v.readNeedle(&needle.Needle{Id: 5}, nil, nil); err != nil {
+				t.Errorf("read needle 5 after its repair: %v", err)
+			}
+		})
 	}
 }
 
