@@ -847,21 +847,39 @@ func TestStreamChunkIsCompletedByTheReplicaThatBeganIt(t *testing.T) {
 }
 
 // A server that is over its download limit proxies a read to another replica, whose
-// data says nothing about what it has sent itself.
+// data says nothing about what it has sent itself. One that has no replica proxies all.
 func TestStreamChunkComparesWithTheReplicaThatSentTheBeginning(t *testing.T) {
 	shortStreamDelays(t, 5*time.Second)
 	payload, bad := largeChunk()
-	first := newChunkServer(t, func(n int32, w http.ResponseWriter, r *http.Request) {
-		if n > 1 && r.URL.Query().Get("proxied") != "true" {
-			answers(payload, false)(n, w, r)
-			return
-		}
-		breaksOff(bad, len(bad)/2)(n, w, r)
-	})
-	live := newChunkServer(t, answers(payload, false))
-	got := stream(context.Background(), readPath{isFullChunk: true}, len(payload), first.url(), live.url())
-	if !errors.Is(got.err, ErrReplicasDiffer) {
-		t.Fatalf("got %d of %d bytes, %v", len(got.data), len(payload), got.err)
+	damaged := breaksOff(bad, len(bad)/2)
+	for name, again := range map[string]func(proxied bool) func(int32, http.ResponseWriter, *http.Request){
+		"over its limit": func(proxied bool) func(int32, http.ResponseWriter, *http.Request) {
+			if proxied {
+				return damaged
+			}
+			return answers(payload, false)
+		},
+		"without a replica": func(proxied bool) func(int32, http.ResponseWriter, *http.Request) {
+			if proxied {
+				return func(_ int32, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNotFound) }
+			}
+			return damaged
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			first := newChunkServer(t, func(n int32, w http.ResponseWriter, r *http.Request) {
+				if n == 1 {
+					damaged(n, w, r)
+					return
+				}
+				again(r.URL.Query().Get("proxied") == "true")(n, w, r)
+			})
+			live := newChunkServer(t, answers(payload, false))
+			got := stream(context.Background(), readPath{isFullChunk: true}, len(payload), first.url(), live.url())
+			if !errors.Is(got.err, ErrReplicasDiffer) {
+				t.Fatalf("got %d of %d bytes, %v", len(got.data), len(payload), got.err)
+			}
+		})
 	}
 }
 
