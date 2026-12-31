@@ -1984,11 +1984,23 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	var entry *filer.Entry
 	var observed *filer_pb.WriteCondition_Clause
 	var refusal error
+	held, releaseReplaced := ctx, func() {}
+	defer func() { releaseReplaced() }()
 	findEntry := fs.filer.FindEntry
 	read := func(ctx context.Context) error {
 		var err error
 		refusal = nil
 		entry, err = findEntry(ctx, lockPath)
+		if err == nil && !transactional {
+			// Another filer may be writing the hard-linked file: the update is
+			// checked against what it leaves, and made from that.
+			if held, entry, releaseReplaced, err = fs.filer.HoldLinkOfName(ctx, lockPath, entry); err != nil {
+				return status.Errorf(codes.Unavailable, "UpdateEntry %s: %v", fullpath, err)
+			}
+			if entry == nil {
+				err = filer_pb.ErrNotFound
+			}
+		}
 		// Only the initial lookup may import remote metadata. A rename can
 		// retain the old remote object after removing its filer entry.
 		findEntry = fs.filer.FindEntryWithoutRemoteFetch
@@ -2033,6 +2045,7 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	if _, err := fs.runEntryTransaction(ctx, lockPath, read); err != nil {
 		return &filer_pb.UpdateEntryResponse{}, err
 	}
+	ctx = held
 	if refusal != nil {
 		return &filer_pb.UpdateEntryResponse{}, refusal
 	}

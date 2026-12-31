@@ -611,6 +611,13 @@ func TestConditionalWriteWaitsForAWriteOfALinkedName(t *testing.T) {
 			resp, err := client.CreateEntry(ctx, &filer_pb.CreateEntryRequest{Directory: r.dir, Entry: entry, Condition: unchanged(stored)})
 			return resp.GetErrorCode() == filer_pb.FilerError_PRECONDITION_FAILED, err
 		}},
+		{"update", func(ctx context.Context, client filer_pb.SeaweedFilerClient, r *linkedRound, stored, entry *filer_pb.Entry) (bool, error) {
+			_, err := client.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{Directory: r.dir, Entry: entry, Condition: unchanged(stored)})
+			if status.Code(err) == codes.FailedPrecondition {
+				return true, nil
+			}
+			return false, err
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newLinkingFilers(t, newMapStore(t))
