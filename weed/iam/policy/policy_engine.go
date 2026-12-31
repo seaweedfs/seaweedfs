@@ -864,17 +864,18 @@ func (e *PolicyEngine) matchesPrincipal(principal interface{}, evalCtx *Evaluati
 
 	// Handle structured principal (e.g., {"Federated": "*"} or {"AWS": "arn:..."})
 	if principalMap, ok := principal.(map[string]interface{}); ok {
-		// For each principal type (Federated, AWS, Service, etc.)
+		// It is for each principal that it names, whatever the type (Federated, AWS,
+		// Service, etc.): a caller is only one of them.
 		for principalType, principalValue := range principalMap {
 			// Get the context key for this principal type
 			contextKey := getPrincipalContextKey(principalType)
 
-			if !e.evaluatePrincipalValue(principalValue, evalCtx, contextKey) &&
-				!(principalType == "AWS" && namesSessionOwner(principalValue, evalCtx)) {
-				return false
+			if e.evaluatePrincipalValue(principalValue, evalCtx, contextKey) ||
+				principalType == "AWS" && namesSessionOwner(principalValue, evalCtx) {
+				return true
 			}
 		}
-		return true
+		return false
 	}
 
 	// Unknown principal format
@@ -1477,8 +1478,8 @@ func validateStatementWithType(statement *Statement, policyType string) error {
 		}
 	} else if policyType == "trust" {
 		// Trust policies should have Principal field
-		if statement.Principal == nil {
-			return fmt.Errorf("trust policy statement must have Principal field")
+		if !namesPrincipal(statement.Principal) {
+			return fmt.Errorf("trust policy statement must have Principal field that names a principal")
 		}
 
 		for _, action := range statement.Action {
@@ -1498,6 +1499,27 @@ func validateStatementWithType(statement *Statement, policyType string) error {
 	}
 
 	return nil
+}
+
+// namesPrincipal reports whether a Principal element has at least one principal, and no
+// empty name or list.
+func namesPrincipal(principal interface{}) bool {
+	switch p := principal.(type) {
+	case string:
+		return p != ""
+	case []string:
+		return len(p) > 0 && !slices.Contains(p, "")
+	case []interface{}:
+		return len(p) > 0 && !slices.ContainsFunc(p, func(name interface{}) bool { return !namesPrincipal(name) })
+	case map[string]interface{}:
+		for _, names := range p {
+			if !namesPrincipal(names) {
+				return false
+			}
+		}
+		return len(p) > 0
+	}
+	return false
 }
 
 // awsIAMMatch performs AWS IAM-compliant pattern matching with case-insensitivity and policy variable support

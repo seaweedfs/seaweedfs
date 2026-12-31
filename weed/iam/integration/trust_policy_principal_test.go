@@ -5,7 +5,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
+	"github.com/seaweedfs/seaweedfs/weed/iam/providers"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -327,4 +329,68 @@ func TestPolicyThatNamesARoleIsNotForClaimBasedSessions(t *testing.T) {
 	allowed, err := m.IsActionAllowed(ctx, &ActionRequest{Principal: principal, Action: "s3:PutObject", Resource: "arn:aws:s3:::shared/key", SessionToken: token, PolicyNames: []string{"S3ReadOnlyPolicy"}})
 	require.NoError(t, err)
 	assert.False(t, allowed)
+}
+
+// A statement is for each principal that it names, whatever kind it is of, as the trust
+// policies that AWS documents for a role that a service and a user can assume.
+func TestTrustPolicyWithSeveralKindsOfPrincipals(t *testing.T) {
+	iamManager := setupIntegratedIAMSystem(t)
+	ctx := context.Background()
+	const (
+		roleArn = "arn:aws:iam::role/several-kinds"
+		dev     = "arn:aws:iam::000000000000:user/dev"
+		other   = "arn:aws:iam::000000000000:user/other"
+		issuer  = "https://idp.example"
+	)
+	signed, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"iss": issuer, "sub": "app", "exp": time.Now().Add(time.Hour).Unix(),
+	}).SignedString([]byte("key"))
+	require.NoError(t, err)
+
+	type principals = map[string]interface{}
+	for _, tc := range []struct {
+		name                                  string
+		allow, deny                           principals
+		devAssumes, otherAssumes, tokenAssume bool
+	}{
+		{"a user and a service", principals{"AWS": dev, "Service": "ec2.amazonaws.com"}, nil, true, false, false},
+		{"users and a provider", principals{"AWS": []interface{}{dev}, "Federated": issuer}, nil, true, false, true},
+		{"a denied user and a denied service", principals{"AWS": "*", "Federated": "*"}, principals{"AWS": dev, "Service": "ec2.amazonaws.com"}, false, true, true},
+		{"a denied user and a denied provider", principals{"AWS": "*", "Federated": "*"}, principals{"AWS": dev, "Federated": issuer}, false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			actions := []string{"sts:AssumeRole", "sts:AssumeRoleWithWebIdentity"}
+			statements := []policy.Statement{{Effect: "Allow", Principal: tc.allow, Action: actions}}
+			if tc.deny != nil {
+				statements = append(statements, policy.Statement{Effect: "Deny", Principal: tc.deny, Action: actions})
+			}
+			require.NoError(t, iamManager.CreateRole(ctx, "", "several-kinds", &RoleDefinition{
+				RoleName:    "several-kinds",
+				TrustPolicy: &policy.PolicyDocument{Version: "2012-10-17", Statement: statements},
+			}))
+			err := iamManager.ValidateTrustPolicyForPrincipal(ctx, roleArn, dev)
+			assert.Equal(t, tc.devAssumes, err == nil, "the user: %v", err)
+			err = iamManager.ValidateTrustPolicyForPrincipal(ctx, roleArn, other)
+			assert.Equal(t, tc.otherAssumes, err == nil, "another user: %v", err)
+			err = iamManager.ValidateTrustPolicyForWebIdentity(ctx, roleArn, signed, nil)
+			assert.Equal(t, tc.tokenAssume, err == nil, "a token of the provider: %v", err)
+		})
+	}
+}
+
+// A role can have been stored before such a policy was refused.
+func TestTrustPolicyWithNobodyInItsPrincipal(t *testing.T) {
+	iamManager := setupIntegratedIAMSystem(t)
+	ctx := context.Background()
+	for _, principal := range []interface{}{map[string]interface{}{}, map[string]interface{}{"AWS": []interface{}{}}, ""} {
+		role := &RoleDefinition{RoleName: "nobody", TrustPolicy: &policy.PolicyDocument{
+			Version:   "2012-10-17",
+			Statement: []policy.Statement{{Effect: "Allow", Principal: principal, Action: []string{"sts:AssumeRole", "sts:AssumeRoleWithCredentials"}}},
+		}}
+		assert.ErrorContains(t, iamManager.CreateRole(ctx, "", "nobody", role), "names a principal", "%v", principal)
+
+		require.NoError(t, iamManager.GetRoleStore().StoreRole(ctx, "", "nobody", role))
+		assert.Error(t, iamManager.ValidateTrustPolicyForPrincipal(ctx, "arn:aws:iam::role/nobody", "arn:aws:iam::000000000000:user/dev"), "%v", principal)
+		assert.Error(t, iamManager.ValidateTrustPolicyForCredentials(ctx, "arn:aws:iam::role/nobody", &providers.ExternalIdentity{UserID: "dev", Provider: "test-ldap"}), "%v", principal)
+	}
 }
