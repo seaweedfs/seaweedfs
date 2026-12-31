@@ -107,8 +107,7 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 			mask = 0
 		}
 		if mask != 0 {
-			owner, group, mode, ok := wfs.accessPermissions(existingFh, entry)
-			if ok && !hasAccess(uid, gid, owner, group, mode, mask) {
+			if !wfs.admitsOpen(existingFh, entry, uid, gid, mask) {
 				if answer != nil {
 					// The answer may have ended during the check: a refusal
 					// goes by what the filer has now.
@@ -155,12 +154,8 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 		}
 		if existed && mask != 0 {
 			// The handle may have gone on with another client's file since the
-			// check above, or be about to: joinCreatedFile holds its lock.
-			if fileHandle.joining.Load() {
-				lock := wfs.fhLockTable.AcquireLock("AcquireHandle", fileHandle.fh, util.SharedLock)
-				wfs.fhLockTable.ReleaseLock(fileHandle.fh, lock)
-			}
-			if owner, group, mode, ok := wfs.accessPermissions(fileHandle, nil); ok && !hasAccess(uid, gid, owner, group, mode, mask) {
+			// check above, or be about to.
+			if !wfs.admitsOpen(fileHandle, nil, uid, gid, mask) {
 				wfs.ReleaseHandle(openFh)
 				return nil, 0, fuse.EACCES
 			}
@@ -204,6 +199,27 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 		}
 	}
 	return fileHandle, openFh, fuse.OK
+}
+
+// admitsOpen checks an open by the file fh has, or by entry without a handle.
+// While joinCreatedFile, which holds the handle's lock, settles which file that
+// is, the handle can show an owner and a mode that are taken back.
+func (wfs *WFS) admitsOpen(fh *FileHandle, entry *filer_pb.Entry, uid, gid, mask uint32) bool {
+	for {
+		var joining uint32
+		if fh != nil {
+			if joining = fh.joining.Load(); joining%2 != 0 {
+				lock := wfs.fhLockTable.AcquireLock("admitsOpen", fh.fh, util.SharedLock)
+				wfs.fhLockTable.ReleaseLock(fh.fh, lock)
+				continue
+			}
+		}
+		owner, group, mode, ok := wfs.accessPermissions(fh, entry)
+		admitted := !ok || hasAccess(uid, gid, owner, group, mode, mask)
+		if fh == nil || fh.joining.Load() == joining {
+			return admitted
+		}
+	}
 }
 
 // dropRemovedNames asks the filer for every name this mount knows of a

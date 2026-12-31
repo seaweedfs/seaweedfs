@@ -694,7 +694,7 @@ func TestOpenWhileANewFileGoesOverToAnotherClients(t *testing.T) {
 				wfs.fhMap.Lock()
 				time.Sleep(200 * time.Microsecond)
 				fh.entry.RLock()
-				marked = marked || fh.joining.Load() && fh.entry.Attributes.FileMode&0o777 == 0o644
+				marked = marked || fh.joining.Load()%2 != 0 && fh.entry.Attributes.FileMode&0o777 == 0o644
 				fh.entry.RUnlock()
 				wfs.fhMap.Unlock()
 			}
@@ -707,29 +707,43 @@ func TestOpenWhileANewFileGoesOverToAnotherClients(t *testing.T) {
 		}
 	})
 
-	// The program may read the other client's file and not the one made here, which
-	// the handle goes back to.
-	t.Run("the append is refused after the open", func(t *testing.T) {
-		wfs, fh, fake := setup(t)
-		fh.UpdateEntry(func(e *filer_pb.Entry) { e.Attributes.FileMode = 0o600 })
-		fake.stored.Attributes.FileMode = 0o644
-		opened := make(chan fuse.Status, 1)
-		fake.beforeAppend = func() {
-			go func() {
-				_, _, code := wfs.AcquireHandle(context.Background(), fh.inode, syscall.O_RDONLY, 3000, 3000)
-				opened <- code
-			}()
-			for end := time.Now().Add(10 * time.Second); !wfs.fhMap.hasOtherOpen(fh) && time.Now().Before(end); {
-				time.Sleep(time.Millisecond)
+	// The handle shows the other client's file, and goes back to the one made here.
+	for _, tc := range []struct {
+		name        string
+		made, peers uint32
+		want        fuse.Status
+	}{
+		{"may read the other client's file only", 0o600, 0o644, fuse.EACCES},
+		{"may read the file made here only", 0o644, 0o600, fuse.OK},
+	} {
+		t.Run("the append is refused during the open, which "+tc.name, func(t *testing.T) {
+			wfs, fh, fake := setup(t)
+			fh.UpdateEntry(func(e *filer_pb.Entry) { e.Attributes.FileMode = tc.made })
+			fake.stored.Attributes.FileMode = tc.peers
+			opened := make(chan fuse.Status, 1)
+			fake.beforeAppend = func() {
+				go func() {
+					_, openFh, code := wfs.AcquireHandle(context.Background(), fh.inode, syscall.O_RDONLY, 3000, 3000)
+					if code == fuse.OK {
+						wfs.ReleaseHandle(openFh)
+					}
+					opened <- code
+				}()
+				select {
+				case code := <-opened:
+					t.Errorf("open = %v before it is settled which file the handle has", code)
+					opened <- code
+				case <-time.After(100 * time.Millisecond):
+				}
+				fake.stored.Attributes.Inode++
 			}
-			fake.stored.Attributes.Inode++
-		}
-		if code := flushNewLog(wfs, fh); code == fuse.OK {
-			t.Fatal("flush = OK, want an error")
-		}
-		if code := <-opened; code != fuse.EACCES {
-			t.Fatalf("open = %v, want EACCES", code)
-		}
-		wantStillACreate(t, fh, len(ownRecord))
-	})
+			if code := flushNewLog(wfs, fh); code == fuse.OK {
+				t.Fatal("flush = OK, want an error")
+			}
+			if code := <-opened; code != tc.want {
+				t.Fatalf("open = %v, want %v", code, tc.want)
+			}
+			wantStillACreate(t, fh, len(ownRecord))
+		})
+	}
 }

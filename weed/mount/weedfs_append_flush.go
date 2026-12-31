@@ -250,8 +250,8 @@ func (wfs *WFS) joinCreatedFile(ctx context.Context, fh *FileHandle, dir, name s
 	if wfs.option.DefaultPermissions && (is.Uid != made.Uid || is.Gid != made.Gid || (is.FileMode^made.FileMode)&0o777 != 0) {
 		return false, nil
 	}
-	fh.joining.Store(true)
-	defer fh.joining.Store(false)
+	fh.joining.Add(1)
+	defer fh.joining.Add(1)
 	if wfs.fhMap.hasOtherOpen(fh) && (pending&owners != 0 || is.Uid != made.Uid || is.Gid != made.Gid || made.FileMode&^is.FileMode&0o777 != 0) {
 		return false, nil
 	}
