@@ -4,6 +4,7 @@ import (
 	"encoding/xml"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -72,6 +73,21 @@ func TestOctetStreamIsKeptWhateverTheName(t *testing.T) {
 			want(octetStream, "copy.html")
 			send(s3a.CopyObjectHandler, http.MethodPut, "copy.txt", "", "", "X-Amz-Copy-Source", "/b/empty.html")
 			want(octetStream, "copy.txt")
+
+			// A mount that writes the file stores the type that it detects, and keeps the headers.
+			if versioning == "" {
+				send(s3a.PutObjectHandler, http.MethodPut, "edited.html", "", "", "Content-Type", octetStream)
+				filer.mu.Lock()
+				for path, entry := range filer.entries {
+					if strings.HasSuffix(path, "/edited.html") {
+						entry.Attributes.Mime = "text/html; charset=utf-8"
+					}
+				}
+				filer.mu.Unlock()
+				want(octetStream, "edited.html")
+				send(s3a.CopyObjectHandler, http.MethodPut, "edited-copy.html", "", "", "X-Amz-Copy-Source", "/b/edited.html")
+				want(octetStream, "edited-copy.html")
+			}
 
 			// Another type replaces it.
 			send(s3a.CopyObjectHandler, http.MethodPut, "replaced.html", "", "", "X-Amz-Copy-Source", "/b/empty.html", "X-Amz-Metadata-Directive", "REPLACE", "Content-Type", "text/csv")

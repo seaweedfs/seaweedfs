@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -2578,10 +2579,8 @@ func contentTypeOfName(name string) string {
 // metadata=true listing shows: the stored type, else inode/symlink for a
 // symlink, else one guessed from the name.
 func objectContentType(entry *filer_pb.Entry) string {
-	mimeType := entry.GetAttributes().GetMime()
-	if mimeType == "" {
-		mimeType = string(entry.GetExtended()["Content-Type"])
-	}
+	// First the type that a client asked for: a mount keeps it, but sets Mime to what it detects.
+	mimeType := cmp.Or(string(entry.GetExtended()["Content-Type"]), entry.GetAttributes().GetMime())
 	if mimeType == "" && os.FileMode(entry.GetAttributes().GetFileMode())&os.ModeSymlink != 0 {
 		// The name says nothing about an empty body; call it what file(1) does.
 		mimeType = s3_constants.SymlinkContentType
