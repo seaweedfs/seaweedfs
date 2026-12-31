@@ -136,7 +136,12 @@ func TestConditionalDeleteOfADirectoryKeyWhileItsVersionIsDeleted(t *testing.T) 
 			f.beforeLookup, f.txnCheck = nil, nil
 			landed, kept := calls >= landOn, f.entries[marker] != nil
 			f.mu.Unlock()
-			require.Equal(t, refused, code != "", "batch %v, before call %d: %q", batch, landOn, code)
+			want := []string{""}
+			if refused {
+				// DeleteObjects answers NoSuchKey when the version goes while it is read.
+				want = []string{"PreconditionFailed", "NoSuchKey"}
+			}
+			require.Contains(t, want, code, "batch %v, before call %d", batch, landOn)
 			require.Equal(t, refused, kept, "batch %v, before call %d", batch, landOn)
 			if !landed {
 				break
