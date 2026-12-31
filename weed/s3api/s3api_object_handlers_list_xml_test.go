@@ -85,8 +85,11 @@ func TestListedSizeIsAboutTheSizeOfTheMessage(t *testing.T) {
 			ModifiedTsNs: 1767000000123456789, ETag: "MDEyMzQ1Njc4OWFiY2RlZg==",
 		})
 	}
+	longType := listedEntry("long content type")
+	longType.Attributes.Mime = strings.Repeat("t", 100_000)
+	link := &filer_pb.Entry{Name: "link", Attributes: &filer_pb.FuseAttributes{Mtime: 1767000000, SymlinkTarget: strings.Repeat("../", 1000)}}
 	directory := &filer_pb.Entry{Name: "directory", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: 1767000000, FileMode: 0o770}}
-	for _, entry := range []*filer_pb.Entry{listedEntry("a/b.txt"), bare, inline, tagged, chunked, directory, listedEntry(strings.Repeat("k", 1000))} {
+	for _, entry := range []*filer_pb.Entry{listedEntry("a/b.txt"), bare, inline, tagged, chunked, longType, link, directory, listedEntry(strings.Repeat("k", 1000))} {
 		size := proto.Size(entry)
 		assert.InDelta(t, size, listedSize(entry), max(80, float64(size)/3), entry.Name[:min(20, len(entry.Name))])
 	}

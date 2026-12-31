@@ -27,6 +27,9 @@ const (
 func listedSize(entry *filer_pb.Entry) int {
 	const fixed, perAttribute, perChunk = 80, 6, 64
 	size := fixed + len(entry.Name) + len(entry.Content) + perChunk*len(entry.Chunks)
+	if attributes := entry.Attributes; attributes != nil {
+		size += len(attributes.Mime) + len(attributes.SymlinkTarget)
+	}
 	for name, value := range entry.Extended {
 		size += perAttribute + len(name) + len(value)
 	}
