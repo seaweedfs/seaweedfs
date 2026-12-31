@@ -1729,11 +1729,47 @@ func (iam *IdentityAccessManagement) authenticateUnsigned(r *http.Request) (*Ide
 // isAnonymousRequest reports a request that carries no signature or token and
 // whose client certificate names no identity.
 func (iam *IdentityAccessManagement) isAnonymousRequest(r *http.Request) bool {
-	if getRequestAuthType(r) != authTypeAnonymous {
+	switch getRequestAuthType(r) {
+	case authTypeAnonymous:
+	case authTypeStreamingUnsigned:
+		// This names the encoding of the body. The request can be signed all the same.
+		if isRequestSignatureV4(r) || isRequestPresignedSignatureV4(r) || isRequestJWT(r) {
+			return false
+		}
+	default:
 		return false
 	}
 	_, matches := iam.lookupByCertificate(r)
 	return matches == 0
+}
+
+// everyone is the caller of an anonymous request while no identity is configured for
+// those. It has no permissions of its own: a bucket policy has to allow what it does.
+var everyone = &Identity{Name: s3_constants.AccountAnonymousId, Account: &AccountAnonymous}
+
+// asEveryone returns everyone for an anonymous request on a bucket with a policy, and
+// nil for any other request. The policy itself is for identities only, as in AWS.
+func (iam *IdentityAccessManagement) asEveryone(r *http.Request) *Identity {
+	bucket, object := s3_constants.GetBucketAndObject(r)
+	if bucket == "" || iam.policyEngine == nil || !iam.isAnonymousRequest(r) {
+		return nil
+	}
+	if (object == "" || object == "/") && r.URL.Query().Has("policy") {
+		return nil
+	}
+	iam.m.RLock()
+	disabled := iam.identityAnonymous != nil && iam.identityAnonymous.Disabled
+	iam.m.RUnlock()
+	if disabled {
+		return nil
+	}
+	if iam.primeBucketForIAM != nil {
+		iam.primeBucketForIAM(bucket)
+	}
+	if !iam.policyEngine.HasPolicyForBucket(bucket) {
+		return nil
+	}
+	return everyone
 }
 
 // lookupByCertificate returns an identity the client certificate the gateway
@@ -1875,6 +1911,8 @@ func (iam *IdentityAccessManagement) authOrPublic(f http.HandlerFunc, action Act
 					return
 				}
 			}
+		} else if anyone := iam.asEveryone(r); anyone != nil && iam.authorizeRequest(r, anyone, action) == s3err.ErrNone {
+			identity, errCode = anyone, s3err.ErrNone
 		}
 		errCode = iam.refineDenialForBucketName(r, identity, errCode)
 		if errCode != s3err.ErrNone {
