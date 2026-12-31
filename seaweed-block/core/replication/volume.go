@@ -712,14 +712,14 @@ func (v *ReplicationVolume) Sync(ctx context.Context, targetLSN uint64) error {
 	}
 	if v.membershipUpdating {
 		v.mu.Unlock()
-		return fmt.Errorf("replication: Sync: volume %s membership transition in progress", v.volumeID)
+		return refuseForNow("replication: Sync: volume %s membership transition in progress", v.volumeID)
 	}
 	mode := v.durabilityMode
 	// After a replicated admission (an epoch-start entry), a sync mode with
 	// no peer attached would count zero acknowledgements as K: refused.
 	if mode != DurabilityBestEffort && v.epochStartLSN != 0 && len(v.peerQueues) == 0 {
 		v.mu.Unlock()
-		return fmt.Errorf("replication: Sync: volume %s has no peer to acknowledge in %s", v.volumeID, mode)
+		return refuseForNow("replication: Sync: volume %s has no peer to acknowledge in %s", v.volumeID, mode)
 	}
 	membership := v.membershipSerial
 	localResult := make(chan localSyncResult, 1)
@@ -1396,7 +1396,7 @@ func (v *ReplicationVolume) dispatchLocalWrite(w LocalWrite) writeAckSet {
 	}
 	if v.membershipUpdating {
 		v.mu.Unlock()
-		return writeAckSet{directErr: fmt.Errorf("replication: OnLocalWrite: volume %s membership transition in progress", v.volumeID)}
+		return writeAckSet{directErr: refuseForNow("replication: OnLocalWrite: volume %s membership transition in progress", v.volumeID)}
 	}
 	mode := v.durabilityMode
 	peerCount := len(v.peerQueues)

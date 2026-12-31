@@ -11,8 +11,9 @@ import (
 
 // A sync_quorum refusal and a sync_all barrier refusal, as both of their
 // producers return them, classify as not ready (retryable) at the
-// frontends; a permanent storage fault joined to one still classifies as
-// permanent.
+// frontends, and so does the refusal of a volume that has no peer yet or whose
+// replica set is replaced; a permanent storage fault joined to one still
+// classifies as permanent.
 func TestQuorumRefusalClassifiesRetryable(t *testing.T) {
 	ctx := context.Background()
 	coord := NewDurabilityCoordinator()
@@ -21,6 +22,13 @@ func TestQuorumRefusalClassifiesRetryable(t *testing.T) {
 	_, barrierErr := coord.SyncLocalAndReplicas(ctx, DurabilitySyncAll, 100, successSync,
 		[]*ReplicaPeer{newDeadPeer(t, "r-dead-3", 7, 3)})
 	peerErr := errors.New("peer r2 unreachable")
+	v := volumeHarness(t, "v")
+	v.SetDurabilityMode(DurabilitySyncQuorum)
+	v.epochStartLSN, v.nextShipLSN = 1, 2 // the epoch-start entry was written and dispatched
+	noPeerErr := v.Sync(ctx, 0)
+	v.membershipUpdating = true
+	movingSyncErr := v.Sync(ctx, 0)
+	movingWriteErr := v.OnLocalWrite(ctx, LocalWrite{LSN: 2, Data: make([]byte, 4096)})
 	for _, tc := range []struct {
 		name string
 		err  error
@@ -30,9 +38,12 @@ func TestQuorumRefusalClassifiesRetryable(t *testing.T) {
 		{"sync_quorum ack wait", durabilityAckError(ErrDurabilityQuorumLost, "sync target LSN 9", 1, 2, peerErr), ErrDurabilityQuorumLost},
 		{"sync_all coordinator", barrierErr, ErrDurabilityBarrierFailed},
 		{"sync_all ack wait", durabilityAckError(ErrDurabilityBarrierFailed, "sync target LSN 9", 2, 3, peerErr), ErrDurabilityBarrierFailed},
+		{"no peer", noPeerErr, nil},
+		{"sync while the replica set is replaced", movingSyncErr, nil},
+		{"write while the replica set is replaced", movingWriteErr, nil},
 	} {
 		name, err := tc.name, tc.err
-		if !errors.Is(err, tc.kind) {
+		if tc.kind != nil && !errors.Is(err, tc.kind) {
 			t.Fatalf("%s: got %v, want %v", name, err, tc.kind)
 		}
 		if got := frontend.ClassifyBackendError(ctx, err); got != frontend.BackendErrorNotReady {
