@@ -396,3 +396,91 @@ func TestRecursiveDeletePagesPastNameNotUTF8(t *testing.T) {
 		t.Fatal("the recursive delete lists the same page again")
 	}
 }
+
+// brokenFolderStore fails to list or to sweep one folder until it is mended,
+// as a store does that loses its connection for a moment. Like a real store, it
+// sweeps the children of a folder only, not what is below them.
+type brokenFolderStore struct {
+	*stubFilerStore
+	noListing, noSweep util.FullPath
+}
+
+func (s *brokenFolderStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, prefix string, eachEntryFunc ListEachEntryFunc) (string, error) {
+	if dirPath == s.noListing {
+		return "", errors.New("connection reset")
+	}
+	return s.stubFilerStore.ListDirectoryPrefixedEntries(ctx, dirPath, startFileName, includeStartFile, limit, prefix, eachEntryFunc)
+}
+
+func (s *brokenFolderStore) DeleteFolderChildren(_ context.Context, dirPath util.FullPath) error {
+	if dirPath == s.noSweep {
+		return errors.New("connection reset")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for p := range s.entries {
+		if dir, _ := util.FullPath(p).DirAndName(); dir == string(dirPath) {
+			delete(s.entries, p)
+		}
+	}
+	return nil
+}
+
+// A folder that the store fails to empty keeps its entry, and so do the folders
+// above it: whatever is left can still be listed, and the next delete takes it.
+// Ignoring the errors of a recursive delete goes on with the other folders, but
+// does not make a success of it.
+func TestRecursiveDeleteKeepsTheWayToWhatIsLeft(t *testing.T) {
+	files := []util.FullPath{"/d/a/f0", "/d/b/deep/down/f1", "/d/b/deep/f2", "/d/b/e/f3", "/d/b/f4", "/d/c/f5", "/d/f6"}
+	for _, tc := range []struct {
+		name        string
+		noListing   util.FullPath
+		noSweep     util.FullPath
+		ignoreError bool
+		freed       []int
+	}{
+		{"a listing fails", "/d/b/deep", "", true, []int{0, 3, 5}},
+		{"a sweep fails", "", "/d/b/deep", true, []int{0, 1, 3, 5}},
+		{"two folders fail", "/d/b/deep", "/d/c", true, []int{0, 3}},
+		{"an error stops the delete", "", "/d/b/deep", false, []int{0, 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := newStubFilerStore()
+			store := &brokenFolderStore{stubFilerStore: stub, noListing: tc.noListing, noSweep: tc.noSweep}
+			f := newTestFiler(t, stub, NewFilerRemoteStorage())
+			f.Store = NewFilerStoreWrapper(store)
+			ctx := context.Background()
+			for i, p := range files {
+				require.NoError(t, f.CreateEntry(ctx, &Entry{
+					FullPath: p,
+					Attr:     Attr{Mode: 0644, Mtime: time.Now()},
+					Chunks:   []*filer_pb.FileChunk{{FileId: partialDeleteChunkId(i)}},
+				}, nil, false, false, nil, false, 255))
+			}
+
+			err := f.DeleteEntryMetaAndData(ctx, "/d", true, tc.ignoreError, true, false, nil, time.Time{})
+			require.ErrorContains(t, err, "connection reset")
+			for p := range stub.entries {
+				for dir, _ := util.FullPath(p).DirAndName(); dir != "/"; dir, _ = util.FullPath(dir).DirAndName() {
+					require.Contains(t, stub.entries, dir, "nothing leads to %s", p)
+				}
+			}
+			freed := map[string]bool{}
+			for _, i := range tc.freed {
+				freed[partialDeleteChunkId(i)] = true
+				require.NotContains(t, stub.entries, string(files[i]))
+			}
+			require.Equal(t, freed, pendingDeletionIds(f), "the chunks of the files that are gone, and no others")
+			for _, event := range announcedDeletes(t, f) {
+				require.NotEqual(t, "/d/f6", event.Directory+"/"+event.EventNotification.OldEntry.Name, "/d is not swept any more by then")
+			}
+
+			store.noListing, store.noSweep = "", ""
+			require.NoError(t, f.DeleteEntryMetaAndData(ctx, "/d", true, tc.ignoreError, true, false, nil, time.Time{}))
+			for p := range stub.entries {
+				require.False(t, strings.HasPrefix(p, "/d"), "%s is left", p)
+			}
+			require.Len(t, pendingDeletionIds(f), len(files))
+		})
+	}
+}

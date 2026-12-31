@@ -135,11 +135,11 @@ func TestSTSSessionPolicyEvaluatesRequestConditions(t *testing.T) {
 	require.Equal(t, s3err.ErrNone, errCode)
 
 	// "kms" is an upload created with aws:kms, any other one without encryption
-	s3iam.multipartSSELookup = func(_, _, uploadID string) string {
+	s3iam.uploadConditions = func(_, _, uploadID string) map[string][]string {
 		if uploadID == "kms" {
-			return "aws:kms"
+			return map[string][]string{"s3:x-amz-server-side-encryption": {"aws:kms"}}
 		}
-		return ""
+		return nil
 	}
 
 	retainFor := func(days int) map[string]string {

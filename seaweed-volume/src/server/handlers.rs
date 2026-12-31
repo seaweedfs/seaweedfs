@@ -4692,7 +4692,8 @@ async fn store_upload(
     };
 
     // The uncompressed bytes are only measured and checked: the data is read
-    // in place, and a gunzipped copy is dropped before the needle is written.
+    // in place, and a gunzipped copy is dropped before the needle is written,
+    // unless a version 1 volume stores it.
     let gunzipped = if is_gzipped {
         match maybe_decompress_gzip(&body_data_raw) {
             Ok(d) => Some(d),
@@ -4739,7 +4740,35 @@ async fn store_upload(
     {
         return write_failure(StatusCode::BAD_REQUEST, msg, Some(&query));
     }
-    drop(gunzipped);
+
+    // A version 1 record has no flag to tell that its data is compressed.
+    let is_version1 = {
+        let store = state.store.read().unwrap();
+        store
+            .find_volume(vid)
+            .is_some_and(|(_, v)| v.version() == VERSION_1)
+    };
+    let (body_data_raw, is_gzipped) = if is_gzipped && is_version1 {
+        let Some(data) = gunzipped else {
+            return write_failure(
+                StatusCode::BAD_REQUEST,
+                format!("decompress needle {needle_id}: not valid gzip data"),
+                Some(&query),
+            );
+        };
+        let limit = state.file_size_limit_bytes;
+        if limit > 0 && data.len() as i64 > limit {
+            return write_failure(
+                StatusCode::BAD_REQUEST,
+                format!("file over the limited {limit} bytes"),
+                Some(&query),
+            );
+        }
+        (data, false)
+    } else {
+        drop(gunzipped);
+        (body_data_raw, is_gzipped)
+    };
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -4854,7 +4883,11 @@ async fn store_upload(
     // Auto-compress compressible file types (matches Go's IsCompressableFileType).
     // Only compress if not already gzipped and compression saves >10%.
     // A replica keeps the compression state the primary stored.
-    let (final_data, final_is_gzipped) = if !is_gzipped && !is_chunk_manifest && !is_replicate {
+    let (final_data, final_is_gzipped) = if !is_gzipped
+        && !is_chunk_manifest
+        && !is_replicate
+        && !is_version1
+    {
         let ext = filename
             .rfind('.')
             .map(|p| &filename[p..])
@@ -16001,6 +16034,71 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn http_version1_volume_stores_uncompressed_bytes() {
+        use crate::storage::volume::VolumeSpec;
+        use tower::ServiceExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let spec = VolumeSpec {
+            version: VERSION_1,
+            ..Default::default()
+        };
+        state
+            .store
+            .write()
+            .unwrap()
+            .add_volume(VolumeId(2), DiskType::HardDrive, &spec)
+            .unwrap();
+        let payload = "compressible version 1 text ".repeat(64).into_bytes();
+        let gzipped = try_gzip_data(&payload).unwrap();
+        let send = |request: Request<Body>| {
+            super::super::volume_server::build_admin_router(state.clone()).oneshot(request)
+        };
+        for (id, query, encoding, body, status) in [
+            (0x6e7a_0c10u64, "", None, &payload, StatusCode::CREATED),
+            (0x6e7a_0c11, "", Some("gzip"), &gzipped, StatusCode::CREATED),
+            (
+                0x6e7a_0c12,
+                "?type=replicate",
+                Some("gzip"),
+                &gzipped,
+                StatusCode::CREATED,
+            ),
+            (
+                0x6e7a_0c13,
+                "",
+                Some("gzip"),
+                &payload,
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let path = format!("/2,{id:x}{TEST_COOKIE:08x}");
+            let mut request = Request::builder()
+                .method(Method::POST)
+                .uri(format!("{path}{query}"))
+                .header(header::CONTENT_TYPE, "text/plain");
+            if let Some(encoding) = encoding {
+                request = request.header(header::CONTENT_ENCODING, encoding);
+            }
+            let response = send(request.body(Body::from(body.clone())).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status, "upload {id:x}");
+            if status != StatusCode::CREATED {
+                continue;
+            }
+            let response = send(Request::builder().uri(&path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "read {id:x}");
+            let read = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert!(read == payload, "read {id:x}: {} bytes", read.len());
+        }
+    }
+
+    #[tokio::test]
     async fn http_replica_keeps_uncompressed_bytes() {
         use tower::ServiceExt;
         let tmp = tempfile::TempDir::new().unwrap();
@@ -16850,6 +16948,62 @@ Content-Type: application/octet-stream\r\n\r\n"
             vec![Some(encode_content_crc32c(crc32c::crc32c(&rotated)))]
         );
         peer_server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_version1_volume_fixes_the_orientation_of_a_gzipped_jpeg() {
+        use crate::storage::volume::VolumeSpec;
+        use tower::ServiceExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        Arc::get_mut(&mut state).unwrap().fix_jpg_orientation = true;
+        let spec = VolumeSpec {
+            version: VERSION_1,
+            ..Default::default()
+        };
+        state
+            .store
+            .write()
+            .unwrap()
+            .add_volume(VolumeId(2), DiskType::HardDrive, &spec)
+            .unwrap();
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::new(3, 2))
+            .write_to(&mut encoded, image::ImageFormat::Jpeg)
+            .unwrap();
+        let exif: &[u8] =
+            b"Exif\0\0MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x03\0\0\0\0\0\0";
+        let mut tagged = vec![0xFF, 0xD8, 0xFF, 0xE1, 0, exif.len() as u8 + 2];
+        tagged.extend_from_slice(exif);
+        tagged.extend_from_slice(&encoded.into_inner()[2..]);
+        let response = super::super::volume_server::build_admin_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/2,6e7a0c14{TEST_COOKIE:08x}"))
+                    .header(header::CONTENT_TYPE, "image/jpeg")
+                    .header(header::CONTENT_ENCODING, "gzip")
+                    .body(Body::from(try_gzip_data(&tagged).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let volume = state
+            .store
+            .read()
+            .unwrap()
+            .find_volume(VolumeId(2))
+            .unwrap()
+            .1;
+        let mut stored = Needle {
+            id: NeedleId(0x6e7a_0c14),
+            cookie: Cookie(TEST_COOKIE),
+            ..Needle::default()
+        };
+        volume.read_needle(&mut stored).unwrap();
+        assert!(stored.data == crate::images::fix_jpg_orientation(&tagged));
+        assert!(stored.data != tagged);
     }
 
     #[tokio::test]

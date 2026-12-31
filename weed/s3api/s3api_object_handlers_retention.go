@@ -121,8 +121,6 @@ func (s3a *S3ApiServer) GetObjectRetentionHandler(w http.ResponseWriter, r *http
 	// Get retention configuration for the object
 	retention, err := s3a.getObjectRetention(bucket, object, versionId)
 	if err != nil {
-		glog.Errorf("GetObjectRetentionHandler: failed to get retention: %v", err)
-
 		// Handle specific error cases
 		if errors.Is(err, ErrObjectNotFound) || errors.Is(err, ErrVersionNotFound) {
 			s3err.WriteErrorResponse(w, r, s3a.versionMissCode(bucket, object, versionId, err))
@@ -130,10 +128,11 @@ func (s3a *S3ApiServer) GetObjectRetentionHandler(w http.ResponseWriter, r *http
 		}
 
 		if errors.Is(err, ErrNoRetentionConfiguration) {
-			s3err.WriteErrorResponse(w, r, s3err.ErrObjectLockConfigurationNotFoundError)
+			s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchObjectLockConfiguration)
 			return
 		}
 
+		glog.Errorf("GetObjectRetentionHandler: failed to get retention: %v", err)
 		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
 		return
 	}

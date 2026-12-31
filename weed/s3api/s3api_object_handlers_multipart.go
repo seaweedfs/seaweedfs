@@ -639,34 +639,6 @@ func (s3a *S3ApiServer) uploadStillOpen(bucket, object, uploadID string) s3err.E
 	return s3err.ErrNoSuchUpload
 }
 
-// getMultipartSSEAlgorithm returns the canonical SSE algorithm ("AES256" or
-// "aws:kms") that was stored when the multipart upload was initiated, or ""
-// if neither the upload nor the object it committed is found, or it had no
-// SSE. Policies evaluate s3:x-amz-server-side-encryption with it for the parts
-// and the completion of an upload, which do not re-send the SSE header.
-func (s3a *S3ApiServer) getMultipartSSEAlgorithm(bucket, object, uploadID string) string {
-	entry, err := s3a.uploadFiler(bucket, object).getEntry(s3a.genUploadsFolder(bucket), uploadID)
-	if isFilerNotFound(err) {
-		// A completion is sent again when its answer is lost. The upload is
-		// gone by then, but the current object may be the one it committed,
-		// which keeps what the upload was created with.
-		entry, err = s3a.resolveObjectEntry(bucket, object, "")
-		if entry != nil && string(entry.Extended[s3_constants.SeaweedFSUploadId]) != uploadID {
-			return ""
-		}
-	}
-	if err != nil || entry == nil || entry.Extended == nil {
-		return ""
-	}
-	if _, ok := entry.Extended[s3_constants.SeaweedFSSSEKMSKeyID]; ok {
-		return "aws:kms"
-	}
-	if _, ok := entry.Extended[s3_constants.SeaweedFSSSES3Encryption]; ok {
-		return "AES256"
-	}
-	return ""
-}
-
 func (s3a *S3ApiServer) genPartUploadPath(bucket, uploadID string, partID int) string {
 	// Returns just the file path - no filer address needed
 	// Upload traffic goes directly to volume servers, not through filer
