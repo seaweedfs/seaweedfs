@@ -222,7 +222,7 @@ func TestBlockPublicAclsRejectsPublicBucketAndObjectAcls(t *testing.T) {
 			require.Equal(t, tc.status, rr.Code, rr.Body.String())
 			if tc.status == http.StatusForbidden {
 				require.Contains(t, rr.Body.String(), "AccessDenied")
-				require.Empty(t, filer.txnSeen)
+				require.Nil(t, filer.updated)
 			}
 		})
 		t.Run("object "+tc.acl, func(t *testing.T) {
@@ -251,7 +251,7 @@ func TestBlockPublicAclsRejectsPublicBucketAndObjectAcls(t *testing.T) {
 		rr := httptest.NewRecorder()
 		s3a.PutBucketAclHandler(rr, req)
 		require.Equal(t, http.StatusForbidden, rr.Code, rr.Body.String())
-		require.Empty(t, filer.txnSeen)
+		require.Nil(t, filer.updated)
 	})
 }
 

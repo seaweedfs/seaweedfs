@@ -39,6 +39,8 @@ func TestBucketOwnerEnforcedDisablesACLs(t *testing.T) {
 	filer.entries["/buckets/old/foreign"].Extended[s3_constants.ExtAmzOwnerKey] = []byte("uploader")
 	// An earlier version let both be set.
 	filer.entries["/buckets/old"].Extended[s3_constants.ExtOwnershipKey] = []byte(s3_constants.OwnershipBucketOwnerEnforced)
+	// That ACLs are disabled is the answer to a public one here, too.
+	filer.entries["/buckets/old"].Extended[s3_constants.ExtPublicAccessBlockKey] = []byte(`<PublicAccessBlockConfiguration><BlockPublicAcls>true</BlockPublicAcls></PublicAccessBlockConfiguration>`)
 
 	s3a := newPutTestServer(t, startFakeFiler(t, filer))
 	s3a.bucketConfigCache.Remove("b")
