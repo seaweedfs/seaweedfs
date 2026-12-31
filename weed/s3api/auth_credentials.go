@@ -3020,7 +3020,7 @@ func (iam *IdentityAccessManagement) evaluateAttachedIAMPolicies(r *http.Request
 		Conditions: conditions,
 		Claims:     identity.Claims,
 	}
-	evalArgs.SessionOwners, _ = identity.Claims[sessionOwnersClaim].([]string)
+	evalArgs.SessionOwners, _ = identity.Claims[s3_constants.SessionOwnersClaim].([]string)
 	evalArgs.OriginalGrantConditions = policy_engine.OriginalGrantConditionsFromRequest(r)
 	evalArgs.ObjectEntry, _ = policy_engine.ExistingObjectTags(r.Context())
 	evalArgs.ObjectTagUse = func() { policy_engine.NoteObjectTagUse(r.Context()) }
