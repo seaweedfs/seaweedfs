@@ -34,7 +34,10 @@ func (fs *FilerServer) uncacheRemoteEntry(ctx context.Context, fullPath util.Ful
 	}
 	// With its ancestors: a rename above would move the entry it listed, with
 	// the chunks queued for deletion here.
-	unlock, _ := fs.lockEntryWrite("uncacheRemoteEntry", fullPath)
+	unlock, _, err := fs.lockEntryWrite("uncacheRemoteEntry", fullPath)
+	if err != nil {
+		return 0, err
+	}
 	defer unlock()
 
 	current, err := fs.filer.FindEntry(ctx, fullPath)

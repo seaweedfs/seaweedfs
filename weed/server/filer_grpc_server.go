@@ -49,7 +49,9 @@ func (fs *FilerServer) fencedFindEntry(ctx context.Context, path util.FullPath) 
 		// This lookup writes: it takes the path to itself, and its ancestors,
 		// as any write of an entry does.
 		unlock()
-		unlock, _ = fs.lockEntryWrite("fencedFindEntry", path)
+		if unlock, _, err = fs.lockEntryWrite("fencedFindEntry", path); err != nil {
+			return nil, logTsNs, err
+		}
 		entry, err = fs.filer.FindEntry(ctx, path)
 	}
 	unlock()
@@ -293,12 +295,12 @@ func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntr
 			return &filer_pb.CreateEntryResponse{}, err
 		}
 	} else {
-		answered := func() {}
+		sendCtx, answered := ctx, func(error) {}
 		if !routed {
-			answered = fs.noteSentWrite(fullpath)
+			sendCtx, answered = context.WithoutCancel(ctx), fs.noteSentWrite(fullpath)
 		}
-		ownerResp, handled, err := fs.forwardCreateEntry(ctx, req, fullpath)
-		answered()
+		ownerResp, handled, err := fs.forwardCreateEntry(sendCtx, req, fullpath)
+		answered(err)
 		if handled {
 			return ownerResp, err
 		}
@@ -353,7 +355,10 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	// read (existence/condition) and the write are atomic. Callers route a
 	// key's writes to this owner filer, making this local lock sufficient.
 	fullpath := newEntry.FullPath
-	unlock, waited := fs.lockEntryWrite("CreateEntry", fullpath)
+	unlock, waited, err := fs.lockEntryWrite("CreateEntry", fullpath)
+	if err != nil {
+		return &filer_pb.CreateEntryResponse{}, err
+	}
 	defer unlock()
 	ctx, unlockLink, err := fs.lockWrittenLink(ctx, "CreateEntry", req.Entry.HardLinkId, fullpath)
 	if err != nil {
@@ -1951,15 +1956,15 @@ func (fs *FilerServer) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	if !req.IsMoved {
 		var ownerResp *filer_pb.UpdateEntryResponse
 		key := entryRouteKey(util.FullPath(fullpath))
-		answered := func() {}
+		sendCtx, answered := ctx, func(error) {}
 		if !routed {
-			answered = fs.noteSentWrite(util.FullPath(fullpath))
+			sendCtx, answered = context.WithoutCancel(ctx), fs.noteSentWrite(util.FullPath(fullpath))
 		}
-		handled, forwardErr := fs.forwardToWriteOwner(ctx, key, func(owner pb.ServerAddress) error {
+		handled, forwardErr := fs.forwardToWriteOwner(sendCtx, key, func(owner pb.ServerAddress) error {
 			glog.V(2).InfofCtx(ctx, "UpdateEntry %s: forwarding to owner %s", fullpath, owner)
 			req.IsMoved = true
-			return fs.callWriteOwner(ctx, false, key, owner, func(client filer_pb.SeaweedFilerClient) error {
-				forwarded, e := client.UpdateEntry(withCallerAuthContext(ctx), req)
+			return fs.callWriteOwner(sendCtx, false, key, owner, func(client filer_pb.SeaweedFilerClient) error {
+				forwarded, e := client.UpdateEntry(withCallerAuthContext(sendCtx), req)
 				if e != nil {
 					return e
 				}
@@ -1968,7 +1973,7 @@ func (fs *FilerServer) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 				return nil
 			})
 		})
-		answered()
+		answered(forwardErr)
 		if handled {
 			if forwardErr != nil {
 				return &filer_pb.UpdateEntryResponse{}, forwardErr
@@ -1990,7 +1995,10 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	// of a directory above it moves each child as it listed it: the update
 	// waits for the rename and then finds the path gone, or lands before it.
 	lockPath := util.FullPath(fullpath)
-	unlock, _ := fs.lockEntryWrite("UpdateEntry", lockPath)
+	unlock, _, err := fs.lockEntryWrite("UpdateEntry", lockPath)
+	if err != nil {
+		return &filer_pb.UpdateEntryResponse{}, err
+	}
 	defer unlock()
 	ctx, unlockLink, err := fs.lockWrittenLink(ctx, "UpdateEntry", req.Entry.HardLinkId, lockPath)
 	if err != nil {
@@ -2415,7 +2423,10 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 	// The cluster lock serializes appenders across filers; the path lock makes
 	// this read-modify-write atomic against conditional updates and deletes on
 	// the owner filer, and its ancestors' against a rename of a directory above.
-	unlock, _ := fs.lockEntryWrite("AppendToEntry", fullpath)
+	unlock, _, err := fs.lockEntryWrite("AppendToEntry", fullpath)
+	if err != nil {
+		return nil, err
+	}
 	defer unlock()
 	// The ring may have moved the entry while this filer waited for the locks:
 	// its new owner may have extended it since on a store of its own, and takes
@@ -2692,7 +2703,10 @@ func (fs *FilerServer) applyDeleteEntry(ctx context.Context, req *filer_pb.Delet
 	// interleave with a conditional update's check-then-write on the same
 	// path: the update would pass its precondition and then resurrect fids
 	// that are already on the deletion queue.
-	unlock, _ := fs.lockEntryWrite("DeleteEntry", fullpath)
+	unlock, _, err := fs.lockEntryWrite("DeleteEntry", fullpath)
+	if err != nil {
+		return &filer_pb.DeleteEntryResponse{}, err
+	}
 	// The ancestors' locks go with it: a rename of a directory above moves the
 	// entry it listed, fids and all, and fails on the path the delete emptied.
 	unlockPath := sync.OnceFunc(unlock)

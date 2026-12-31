@@ -216,7 +216,10 @@ func (fs *FilerServer) mkdirExtracted(ctx context.Context, destPath string, zf *
 		return ErrReadOnly
 	}
 	// The lookup and the create are one step under the member's entry lock.
-	unlock, _ := fs.lockEntryWrite("extractZip", util.FullPath(destPath))
+	unlock, _, err := fs.lockEntryWrite("extractZip", util.FullPath(destPath))
+	if err != nil {
+		return err
+	}
 	defer unlock()
 	existing, findErr := fs.filer.FindEntry(ctx, util.FullPath(destPath))
 	if findErr == nil {
@@ -354,7 +357,11 @@ func (fs *FilerServer) saveExtractedEntry(ctx context.Context, destPath string, 
 // store write and its rollback only: as an upload, the member lands before a
 // rename or delete of a directory above it, or after, and then at its path.
 func (fs *FilerServer) createExtractedEntry(ctx context.Context, entry *filer.Entry, so *operation.StorageOption) error {
-	unlock, _ := fs.lockEntryWrite("extractZip", entry.FullPath)
+	unlock, _, err := fs.lockEntryWrite("extractZip", entry.FullPath)
+	if err != nil {
+		fs.filer.DeleteUncommittedChunks(ctx, entry.GetChunks())
+		return err
+	}
 	unlockPath := sync.OnceFunc(unlock)
 	defer unlockPath()
 	unlocked, err := fs.createEntryOverLinkable(context.WithoutCancel(ctx), unlockPath, entry, nil, false, false, so.MaxFileNameLength)

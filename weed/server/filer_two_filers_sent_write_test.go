@@ -2,6 +2,8 @@ package weed_server
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -9,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -18,16 +22,37 @@ import (
 // An overwrite is on its way from B to the write owner when B gets a change of
 // the same file. The change waits, and is made to the file as overwritten.
 func TestChangeOfAFileWhoseOverwriteIsSentOn(t *testing.T) {
+	changeDuringOverwrite(t, false, false)
+}
+
+// The change waits as well if the client of the overwrite has gone.
+func TestChangeOfAFileWhoseOverwriteIsGivenUp(t *testing.T) {
+	changeDuringOverwrite(t, true, false)
+}
+
+// A change is not made if the write owner takes too long.
+func TestChangeOfAFileWhoseOverwriteTakesLong(t *testing.T) {
+	limit := sentWriteWait
+	sentWriteWait = 20 * time.Millisecond
+	t.Cleanup(func() { sentWriteWait = limit })
+	changeDuringOverwrite(t, false, true)
+}
+
+func changeDuringOverwrite(t *testing.T, givenUp, refused bool) {
 	const oldChunk, newChunk = "5,6100000001", "5,6200000001"
 	inDir := func(r *linkedRound, x string) (string, string) { return r.dir, x }
 	tagging := func(method, query string) func(ctx context.Context, r *linkedRound, x string) error {
 		return func(ctx context.Context, r *linkedRound, x string) error {
 			req := httptest.NewRequest(method, r.dir+"/"+x+query, nil).WithContext(ctx)
 			req.Header.Set("Seaweed-New", "tag")
+			answer := httptest.NewRecorder()
 			if method == http.MethodDelete {
-				r.h.fsB.DeleteTaggingHandler(httptest.NewRecorder(), req)
+				r.h.fsB.DeleteTaggingHandler(answer, req)
 			} else {
-				r.h.fsB.PutTaggingHandler(httptest.NewRecorder(), req)
+				r.h.fsB.PutTaggingHandler(answer, req)
+			}
+			if answer.Code == http.StatusServiceUnavailable {
+				return filer_pb.LockUnsettledError("%s", answer.Body)
 			}
 			return nil
 		}
@@ -72,6 +97,8 @@ func TestChangeOfAFileWhoseOverwriteIsSentOn(t *testing.T) {
 				written.RemoteEntry = nil
 
 				dir, name := change.at(r, x)
+				ctx, giveUp := context.WithCancel(context.Background())
+				defer giveUp()
 				pause := newPausePoint(util.NewFullPath(dir, name), nil)
 				resume := sync.OnceFunc(func() { close(pause.resume) })
 				defer time.AfterFunc(2*time.Second, resume).Stop() // the overwrite may try again
@@ -82,22 +109,34 @@ func TestChangeOfAFileWhoseOverwriteIsSentOn(t *testing.T) {
 						return
 					}
 					sent = true
+					if givenUp {
+						giveUp()
+					}
 					go func() {
 						changed <- change.make(context.WithValue(context.Background(), pauseKey{}, pause), r, x)
 					}()
+					var waits <-chan time.Time
+					if !refused {
+						waits = time.After(50 * time.Millisecond)
+					}
 					select {
 					case <-pause.reached: // it did not wait
-					case <-time.After(50 * time.Millisecond):
+					case err := <-changed:
+						changed <- err
+					case <-waits:
 					}
 				}
 				h.callsA.onForwardedWrite(onSent)
-				err = overwrite.write(context.Background(), h.fsB, r.dir, x, written, raceChunk(newChunk))
+				err = overwrite.write(ctx, h.fsB, r.dir, x, written, raceChunk(newChunk))
 				resume()
 				if err != nil || !sent {
 					t.Fatalf("overwrite: %v, sent on: %v", err, sent)
 				}
-				if err := <-changed; err != nil {
-					t.Fatal(err)
+				if err := <-changed; refused != filer_pb.IsLockUnsettled(err) || err != nil && !refused {
+					t.Errorf("change: %v", err)
+				}
+				if refused {
+					dir, name = r.dir, x
 				}
 				entry, err := h.fsA.filer.FindEntry(context.Background(), util.NewFullPath(dir, name))
 				if err != nil {
@@ -114,7 +153,8 @@ func TestChangeOfAFileWhoseOverwriteIsSentOn(t *testing.T) {
 	}
 }
 
-// Two filers may wait for each other while their rings disagree, but not for good.
+// Two filers may wait for each other while their rings disagree, but not for
+// good. A change that has waited too long is refused.
 func TestSentWriteWaitEnds(t *testing.T) {
 	limit := sentWriteWait
 	sentWriteWait = 20 * time.Millisecond
@@ -127,14 +167,59 @@ func TestSentWriteWaitEnds(t *testing.T) {
 		waits bool
 	}{{"/d/x", true}, {"/d", true}, {"/d/xy", false}, {"/d/x/y", false}} {
 		start := time.Now()
-		unlock, _ := fs.lockEntryWrite("test", tc.path)
+		unlock, _, err := fs.lockEntryWrite("test", tc.path)
 		if waited := time.Since(start) >= sentWriteWait; tc.waits && !waited {
 			t.Errorf("%s did not wait", tc.path)
 		}
+		if tc.waits != filer_pb.IsLockUnsettled(err) {
+			t.Errorf("%s: %v", tc.path, err)
+		}
+		if err == nil {
+			unlock()
+		}
+	}
+	answered(nil)
+	if unlock, _, err := fs.lockEntryWrite("test", "/d/x"); err != nil {
+		t.Errorf("the refused change left the path locked, or the write: %v", err)
+	} else {
 		unlock()
 	}
-	answered()
-	if len(fs.sentWrites.paths) > 0 {
-		t.Errorf("left: %v", fs.sentWrites.paths)
+}
+
+// Without an answer the owner may still be making the write.
+func TestSentWriteWhoseAnswerIsLost(t *testing.T) {
+	limit := sentWriteWait
+	sentWriteWait = 100 * time.Millisecond
+	t.Cleanup(func() { sentWriteWait = limit })
+	for _, tc := range []struct {
+		name  string
+		err   error
+		waits bool
+	}{
+		{"made", nil, false},
+		{"connection lost", status.Error(codes.Unavailable, "transport is closing"), true},
+		{"wrapped", fmt.Errorf("create: %w", status.Error(codes.Unavailable, "transport is closing")), true},
+		{"timed out", status.Error(codes.DeadlineExceeded, "late"), true},
+		{"other owner", notWriteOwnerError("/d/x", "a:1"), false},
+		{"turned down", filer_pb.LockUnsettledError("busy"), false},
+		{"failed", errors.New("disk full"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := &FilerServer{entryLockTable: util.NewLockTable[util.FullPath]()}
+			answered := fs.noteSentWrite("/d/x")
+			start := time.Now()
+			answered(tc.err)
+			countsAsSent := sentWriteWait
+			sentWriteWait = time.Minute
+			defer func() { sentWriteWait = countsAsSent }()
+			unlock, _, err := fs.lockEntryWrite("test", "/d/x")
+			if err != nil {
+				t.Fatal(err)
+			}
+			unlock()
+			if waited := time.Since(start) >= countsAsSent; waited != tc.waits {
+				t.Errorf("waited %v, want %v", waited, tc.waits)
+			}
+		})
 	}
 }

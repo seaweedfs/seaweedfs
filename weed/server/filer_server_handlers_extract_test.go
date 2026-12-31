@@ -471,7 +471,10 @@ func TestExtractedMemberRenamedAfterFailedSaveKeepsChunks(t *testing.T) {
 	fs.entryLockTable = util.NewLockTable[util.FullPath]()
 	renaming := &renamingStore{renameTestStore: store, renamed: make(chan error, 1)}
 	renaming.rename = func() error {
-		unlock := fs.acquireRenamePathLocks("rename", "/dst/small.bin", "/dst/moved.bin")
+		unlock, err := fs.acquireRenamePathLocks("rename", "/dst/small.bin", "/dst/moved.bin")
+		if err != nil {
+			return err
+		}
 		defer unlock()
 		entry, err := store.FindEntry(ctx, "/dst/small.bin")
 		if err != nil {

@@ -238,7 +238,10 @@ func (fs *FilerServer) commitCopiedEntry(ctx context.Context, newEntry, readDstE
 func (fs *FilerServer) tryCommitCopiedEntry(ctx context.Context, newEntry, readDstEntry *filer.Entry, overwrite, dataOnly bool, preconditions copyRequestPreconditions, ttlSeconds int32) (code int, stored bool, err error) {
 	// The path is not resolved again: the lock covers the request's path, and
 	// the check refuses a destination that became a directory since.
-	unlock, _ := fs.lockEntryWrite("copy", newEntry.FullPath)
+	unlock, _, err := fs.lockEntryWrite("copy", newEntry.FullPath)
+	if err != nil {
+		return http.StatusServiceUnavailable, false, err
+	}
 	unlockPath := sync.OnceFunc(unlock)
 	defer unlockPath()
 

@@ -55,6 +55,8 @@ func (fs *FilerServer) autoChunk(ctx context.Context, w http.ResponseWriter, r *
 		switch {
 		case errors.Is(err, ErrReadOnly):
 			writeJsonError(w, r, http.StatusInsufficientStorage, err)
+		case filer_pb.IsLockUnsettled(err):
+			writeJsonError(w, r, http.StatusServiceUnavailable, err)
 		case errStr == constants.ErrMsgOperationNotPermitted:
 			writeJsonError(w, r, http.StatusForbidden, err)
 		case strings.HasPrefix(errStr, "read input:") || errStr == io.ErrUnexpectedEOF.Error():
@@ -369,7 +371,11 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 			}
 			defer distributedLock.Stop()
 		}
-		unlock, waited := fs.lockEntryWrite("appendEntry", util.FullPath(path))
+		unlock, waited, lockErr := fs.lockEntryWrite("appendEntry", util.FullPath(path))
+		if lockErr != nil {
+			replyerr = lockErr
+			return
+		}
 		defer unlock()
 		skipParents = skipParents && !waited
 		var findErr error
@@ -628,7 +634,11 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 	} else {
 		// CreateEntry deletes the chunks of the entry it replaces, so concurrent
 		// overwrites must not both replace the same entry.
-		unlock, waited := fs.lockEntryWrite("CreateEntry", util.FullPath(path))
+		unlock, waited, lockErr := fs.lockEntryWrite("CreateEntry", util.FullPath(path))
+		if lockErr != nil {
+			replyerr = lockErr
+			return
+		}
 		unlockPath = sync.OnceFunc(unlock)
 		defer unlockPath()
 		skipParents = skipParents && !waited
@@ -848,7 +858,10 @@ func (fs *FilerServer) mkdir(ctx context.Context, w http.ResponseWriter, r *http
 		path = path[:len(path)-1]
 	}
 
-	unlock, _ := fs.lockEntryWrite("mkdir", util.FullPath(path))
+	unlock, _, err := fs.lockEntryWrite("mkdir", util.FullPath(path))
+	if err != nil {
+		return nil, err
+	}
 	defer unlock()
 	existingEntry, err := fs.filer.FindEntry(ctx, util.FullPath(path))
 	if err == nil && existingEntry != nil {

@@ -267,7 +267,11 @@ func (fs *FilerServer) DeleteHandler(w http.ResponseWriter, r *http.Request) {
 	// replay of this path and with a rename of a directory above it, same as
 	// the gRPC DeleteEntry handler.
 	fullPath := util.FullPath(objectPath)
-	unlock, _ := fs.lockEntryWrite("DeleteHandler", fullPath)
+	unlock, _, err := fs.lockEntryWrite("DeleteHandler", fullPath)
+	if err != nil {
+		writeJsonError(w, r, http.StatusServiceUnavailable, err)
+		return
+	}
 	defer unlock()
 
 	wormEnforced, err := fs.wormEnforcedForEntry(context.TODO(), objectPath)

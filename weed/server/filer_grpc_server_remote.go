@@ -361,7 +361,11 @@ func (fs *FilerServer) cacheRemoteObjectOnce(ctx context.Context, req *filer_pb.
 	// between the store update and its notification, handing out
 	// under-versioned state. Re-read under it: the entry may have changed
 	// during the unlocked download, and the stale base would clobber it.
-	unlock, _ := fs.lockEntryWrite("CacheRemoteObjectToLocalCluster", lockPath)
+	unlock, _, err := fs.lockEntryWrite("CacheRemoteObjectToLocalCluster", lockPath)
+	if err != nil {
+		fs.filer.DeleteUncommittedChunks(ctx, chunks)
+		return nil, err
+	}
 	// with its ancestors: a rename above would move the entry it listed uncached
 	defer unlock()
 

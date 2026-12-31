@@ -240,7 +240,10 @@ func (fs *FilerServer) ownedElsewhere(path util.FullPath) bool {
 // caller has authorized the entry and its chunks.
 func (fs *FilerServer) createEntryAtOwner(ctx context.Context, entry *filer.Entry, maxFilenameLength uint32) error {
 	return fs.atBucketOwner(ctx, entry.FullPath, func() error {
-		unlock, _ := fs.lockEntryWrite("CreateEntry", entry.FullPath)
+		unlock, _, err := fs.lockEntryWrite("CreateEntry", entry.FullPath)
+		if err != nil {
+			return err
+		}
 		unlockPath := sync.OnceFunc(unlock)
 		defer unlockPath()
 		if _, err := fs.createEntryOverLinkable(ctx, unlockPath, entry, nil, false, false, maxFilenameLength); err != nil {
