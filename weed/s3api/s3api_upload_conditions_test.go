@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -30,14 +31,16 @@ func TestPartsAreJudgedByTheHeadersOfTheirUpload(t *testing.T) {
 	for _, tc := range []struct {
 		name, condition string // of a Deny
 		headers         map[string]string
+		query           string // of the creation, instead of the headers
 	}{
-		{"any key", `"Null":{"s3:x-amz-server-side-encryption-aws-kms-key-id":"true"}`, map[string]string{kms: "aws:kms", keyID: kmsKey.KeyID}},
-		{"one key", `"StringNotEquals":{"s3:x-amz-server-side-encryption-aws-kms-key-id":"` + kmsKey.KeyID + `"}`, map[string]string{kms: "aws:kms", keyID: kmsKey.KeyID}},
-		{"encryption", `"StringNotEquals":{"s3:x-amz-server-side-encryption":"aws:kms"}`, map[string]string{kms: "aws:kms", keyID: kmsKey.KeyID}},
-		{"ACL", `"StringNotEquals":{"s3:x-amz-acl":"bucket-owner-full-control"}`, map[string]string{s3_constants.AmzCannedAcl: "bucket-owner-full-control"}},
-		{"storage class", `"StringNotEquals":{"s3:x-amz-storage-class":"STANDARD_IA"}`, map[string]string{s3_constants.AmzStorageClass: "STANDARD_IA"}},
-		{"tag", `"StringNotEquals":{"s3:RequestObjectTag/team":"a+b = c"}`, map[string]string{s3_constants.AmzObjectTagging: "team=a%2Bb+%3D+c"}},
-		{"tag keys", `"Null":{"s3:RequestObjectTagKeys":"true"}`, map[string]string{s3_constants.AmzObjectTagging: "team=a"}},
+		{"ACL in the signed query", `"StringNotEquals":{"s3:x-amz-acl":"bucket-owner-full-control"}`, nil, "&X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=k&x-amz-acl=bucket-owner-full-control"},
+		{"any key", `"Null":{"s3:x-amz-server-side-encryption-aws-kms-key-id":"true"}`, map[string]string{kms: "aws:kms", keyID: kmsKey.KeyID}, ""},
+		{"one key", `"StringNotEquals":{"s3:x-amz-server-side-encryption-aws-kms-key-id":"` + kmsKey.KeyID + `"}`, map[string]string{kms: "aws:kms", keyID: kmsKey.KeyID}, ""},
+		{"encryption", `"StringNotEquals":{"s3:x-amz-server-side-encryption":"aws:kms"}`, map[string]string{kms: "aws:kms", keyID: kmsKey.KeyID}, ""},
+		{"ACL", `"StringNotEquals":{"s3:x-amz-acl":"bucket-owner-full-control"}`, map[string]string{s3_constants.AmzCannedAcl: "bucket-owner-full-control"}, ""},
+		{"storage class", `"StringNotEquals":{"s3:x-amz-storage-class":"STANDARD_IA"}`, map[string]string{s3_constants.AmzStorageClass: "STANDARD_IA"}, ""},
+		{"tag", `"StringNotEquals":{"s3:RequestObjectTag/team":"a+b = c"}`, map[string]string{s3_constants.AmzObjectTagging: "team=a%2Bb+%3D+c"}, ""},
+		{"tag keys", `"Null":{"s3:RequestObjectTagKeys":"true"}`, map[string]string{s3_constants.AmzObjectTagging: "team=a"}, ""},
 	} {
 		for _, policyOf := range []string{"bucket", "user"} {
 			for _, versioning := range []string{"", s3_constants.VersioningEnabled} {
@@ -83,11 +86,12 @@ func TestPartsAreJudgedByTheHeadersOfTheirUpload(t *testing.T) {
 							return w
 						}
 						var headers map[string]string
+						query := "uploads"
 						if with {
-							headers = tc.headers
+							headers, query = tc.headers, query+tc.query
 						}
 						var out InitiateMultipartUploadResult
-						require.NoError(t, xml.Unmarshal(send("the upload", http.MethodPost, "uploads", "", s3a.NewMultipartUploadHandler, headers).Body.Bytes(), &out))
+						require.NoError(t, xml.Unmarshal(send("the upload", http.MethodPost, query, "", s3a.NewMultipartUploadHandler, headers).Body.Bytes(), &out))
 						part := send("a part", http.MethodPut, "partNumber=1&uploadId="+*out.UploadId, "content", s3a.PutObjectPartHandler, nil)
 						body := `<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>` + part.Header()["ETag"][0] + `</ETag></Part></CompleteMultipartUpload>`
 						send("the completion", http.MethodPost, "uploadId="+*out.UploadId, body, s3a.CompleteMultipartUploadHandler, nil)
@@ -119,4 +123,20 @@ func TestConditionsOfAnUploadWithoutItsHeaders(t *testing.T) {
 	} {
 		assert.Equal(t, tc.want, uploadEntryConditions(&filer_pb.Entry{Extended: tc.extended}), name)
 	}
+}
+
+// What is left of a retention gets less with every day. A part that comes later is judged
+// by what it was when the upload was created.
+func TestConditionsOfAnUploadWithARetention(t *testing.T) {
+	created := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	headers := http.Header{}
+	headers.Set(s3_constants.AmzObjectLockMode, "GOVERNANCE")
+	headers.Set(s3_constants.AmzObjectLockRetainUntilDate, "2026-12-31T12:00:00Z")
+	conditions := uploadEntryConditions(&filer_pb.Entry{
+		Attributes: &filer_pb.FuseAttributes{Crtime: created.Unix()},
+		Extended:   map[string][]byte{s3_constants.SeaweedFSUploadHeaders: []byte(encodeUploadHeaders(headers))},
+	})
+	assert.Equal(t, []string{"GOVERNANCE"}, conditions["s3:object-lock-mode"])
+	assert.Equal(t, []string{"2026-12-31T12:00:00Z"}, conditions["s3:object-lock-retain-until-date"])
+	assert.Equal(t, []string{"30"}, conditions["s3:object-lock-remaining-retention-days"])
 }

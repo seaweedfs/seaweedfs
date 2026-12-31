@@ -74,7 +74,12 @@ func (s3a *S3ApiServer) createMultipartUpload(r *http.Request, input *s3.CreateM
 
 	glog.V(2).Infof("createMultipartUpload input %v", input)
 
-	headers := encodeUploadHeaders(r.Header)
+	// as the policies have seen them, with an ACL that is in the signed query
+	policyRequest, errCode := putObjectACLPolicyRequest(r, s3_constants.ACTION_WRITE, *input.Bucket, *input.Key)
+	if errCode != s3err.ErrNone {
+		return nil, errCode
+	}
+	headers := encodeUploadHeaders(policyRequest.Header)
 	uploadIdString := s3a.generateUploadID(*input.Key)
 
 	// a time-ordered uuid keeps uploads of one key in initiation order
