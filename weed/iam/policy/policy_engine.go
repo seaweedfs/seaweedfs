@@ -1092,301 +1092,93 @@ func evaluateArnCondition(block map[string]interface{}, evalCtx *EvaluationConte
 	return true
 }
 
-// conditionStrings returns a value of the policy or of the request as strings,
-// and none for a missing, null or empty one.
-func conditionStrings(value interface{}) []string {
+// conditionItems returns the values that a value of the policy or of the request
+// holds, and none for a missing, null or empty one.
+func conditionItems(value interface{}) []interface{} {
+	var items []interface{}
 	switch v := value.(type) {
 	case nil:
-		return nil
-	case string:
-		return []string{v}
 	case []string:
-		return v
+		for _, item := range v {
+			items = append(items, item)
+		}
 	case []interface{}:
-		var values []string
 		for _, item := range v {
 			switch item.(type) {
-			case map[string]interface{}, []interface{}: // nothing to compare
+			case nil, map[string]interface{}, []interface{}: // nothing to compare
 			default:
-				values = append(values, conditionStrings(item)...)
+				items = append(items, item)
 			}
 		}
-		return values
 	default:
-		return []string{fmt.Sprintf("%v", v)}
+		items = append(items, v)
 	}
+	return items
+}
+
+// conditionStrings returns the values of conditionItems as strings.
+func conditionStrings(value interface{}) []string {
+	var values []string
+	for _, item := range conditionItems(value) {
+		str, ok := stringifyClaimValue(item)
+		if !ok {
+			str = fmt.Sprintf("%v", item)
+		}
+		values = append(values, str)
+	}
+	return values
+}
+
+// valuesSatisfy checks that all values of the request satisfy an operator with
+// ForAllValues, and that any of them does without.
+func valuesSatisfy[T any](values []T, forAllValues bool, satisfies func(T) bool) bool {
+	if forAllValues {
+		return !slices.ContainsFunc(values, func(value T) bool { return !satisfies(value) })
+	}
+	return slices.ContainsFunc(values, satisfies)
 }
 
 // evaluateIPCondition evaluates IP address conditions
 func (e *PolicyEngine) evaluateIPCondition(block map[string]interface{}, evalCtx *EvaluationContext, shouldMatch bool, forAllValues bool) bool {
 	for conditionKey, conditionValue := range block {
-		contextValue, exists := evalCtx.contextValue(conditionKey)
-		if !exists {
-			// If missing key: fails positive match, skips negative match
-			if shouldMatch {
-				return false
-			}
-			continue
-		}
-
-		// Normalize context values
-		var contextIPs []string
-		switch v := contextValue.(type) {
-		case string:
-			contextIPs = []string{v}
-		case []string:
-			contextIPs = v
-		case []interface{}:
-			for _, item := range v {
-				if s, ok := item.(string); ok {
-					contextIPs = append(contextIPs, s)
+		contextValue, _ := evalCtx.contextValue(conditionKey)
+		ranges := conditionStrings(conditionValue)
+		if !valuesSatisfy(conditionStrings(contextValue), forAllValues, func(value string) bool {
+			ip := net.ParseIP(value)
+			return shouldMatch == (ip != nil && slices.ContainsFunc(ranges, func(ipRange string) bool {
+				if !strings.Contains(ipRange, "/") {
+					return value == ipRange
 				}
-			}
-		default:
-			contextIPs = []string{fmt.Sprintf("%v", contextValue)}
-		}
-
-		// Normalize policy ranges
-		expectedRanges := normalizeRanges(conditionValue)
-
-		if forAllValues {
-			// All context values must match at least one expected range
-			if len(contextIPs) == 0 {
-				continue // Vacuously true
-			}
-
-			for _, ctxIPStr := range contextIPs {
-				ctxIP := net.ParseIP(ctxIPStr)
-				if ctxIP == nil {
-					return false
-				}
-
-				itemMatchedInRange := false
-				for _, ipRange := range expectedRanges {
-					if strings.Contains(ipRange, "/") {
-						_, cidr, err := net.ParseCIDR(ipRange)
-						if err == nil && cidr.Contains(ctxIP) {
-							itemMatchedInRange = true
-							break
-						}
-					} else if ctxIPStr == ipRange {
-						itemMatchedInRange = true
-						break
-					}
-				}
-
-				// Apply operator (IPAddress vs NotIPAddress)
-				satisfied := itemMatchedInRange
-				if !shouldMatch {
-					satisfied = !itemMatchedInRange
-				}
-
-				if !satisfied {
-					return false
-				}
-			}
-		} else {
-			// ForAnyValue or standard: Any context value matches any expected range
-			if len(contextIPs) == 0 {
-				return false // AWS behavior for ForAnyValue with empty sets
-			}
-
-			anySatisfied := false
-			for _, ctxIPStr := range contextIPs {
-				ctxIP := net.ParseIP(ctxIPStr)
-				if ctxIP == nil {
-					continue
-				}
-
-				itemMatchedInRange := false
-				for _, ipRange := range expectedRanges {
-					if strings.Contains(ipRange, "/") {
-						_, cidr, err := net.ParseCIDR(ipRange)
-						if err == nil && cidr.Contains(ctxIP) {
-							itemMatchedInRange = true
-							break
-						}
-					} else if ctxIPStr == ipRange {
-						itemMatchedInRange = true
-						break
-					}
-				}
-
-				// Apply operator (IPAddress vs NotIPAddress)
-				satisfied := itemMatchedInRange
-				if !shouldMatch {
-					satisfied = !itemMatchedInRange
-				}
-
-				if satisfied {
-					anySatisfied = true
-					break
-				}
-			}
-
-			if !anySatisfied {
-				return false
-			}
+				_, cidr, err := net.ParseCIDR(ipRange)
+				return err == nil && cidr.Contains(ip)
+			}))
+		}) {
+			return false
 		}
 	}
 	return true
 }
 
-// normalizeRanges converts policy values into a []string
-func normalizeRanges(value interface{}) []string {
-	switch v := value.(type) {
-	case string:
-		return []string{v}
-	case []string:
-		return v
-	case []interface{}:
-		var ranges []string
-		for _, item := range v {
-			if s, ok := item.(string); ok {
-				ranges = append(ranges, s)
-			}
-		}
-		return ranges
-	default:
-		return nil
-	}
-}
-
 // EvaluateStringCondition evaluates string-based conditions
 func (e *PolicyEngine) EvaluateStringCondition(block map[string]interface{}, evalCtx *EvaluationContext, shouldMatch bool, useWildcard bool, forAllValues bool) bool {
-	// Iterate through all condition keys in the block
-	for conditionKey, conditionValue := range block {
-		// Get the context values for this condition key
-		contextValues, exists := evalCtx.contextValue(conditionKey)
-		if !exists {
-			// If the context key doesn't exist, condition fails for positive match
-			if shouldMatch {
-				return false
-			}
-			continue
+	return evaluateStrings(block, evalCtx, shouldMatch, forAllValues, func(expected, value string) bool {
+		if useWildcard {
+			return awsIAMResourceMatch(expected, value, evalCtx)
 		}
+		return expandPolicyVariables(expected, evalCtx) == value
+	})
+}
 
-		// Convert context value to string slice
-		var contextStrings []string
-		switch v := contextValues.(type) {
-		case string:
-			contextStrings = []string{v}
-		case []string:
-			contextStrings = v
-		case []interface{}:
-			for _, item := range v {
-				if str, ok := item.(string); ok {
-					contextStrings = append(contextStrings, str)
-				}
-			}
-		default:
-			// Convert to string as fallback
-			contextStrings = []string{fmt.Sprintf("%v", v)}
-		}
-
-		// Convert condition value to string slice
-		var expectedStrings []string
-		switch v := conditionValue.(type) {
-		case string:
-			expectedStrings = []string{v}
-		case []string:
-			expectedStrings = v
-		case []interface{}:
-			for _, item := range v {
-				if str, ok := item.(string); ok {
-					expectedStrings = append(expectedStrings, str)
-				} else {
-					expectedStrings = append(expectedStrings, fmt.Sprintf("%v", item))
-				}
-			}
-		default:
-			expectedStrings = []string{fmt.Sprintf("%v", v)}
-		}
-
-		// Evaluate the condition using AWS IAM-compliant matching
-		if forAllValues {
-			// ForAllValues: Every value in the request context must match at least one value in the condition policy
-			// If context has no values, ForAllValues returns true (vacuously true)
-			if len(contextStrings) == 0 {
-				continue
-			}
-
-			// Iterate over each context value - it MUST satisfy the operator
-			allSatisfied := true
-			for _, contextValue := range contextStrings {
-				contextValueMatchedSet := false
-				for _, expected := range expectedStrings {
-					if useWildcard {
-						if awsIAMResourceMatch(expected, contextValue, evalCtx) {
-							contextValueMatchedSet = true
-							break
-						}
-					} else {
-						if expandPolicyVariables(expected, evalCtx) == contextValue {
-							contextValueMatchedSet = true
-							break
-						}
-					}
-				}
-
-				// Apply operator (equals vs not-equals)
-				satisfied := contextValueMatchedSet
-				if !shouldMatch {
-					satisfied = !contextValueMatchedSet
-				}
-
-				if !satisfied {
-					allSatisfied = false
-					break
-				}
-			}
-
-			if !allSatisfied {
-				return false
-			}
-
-		} else {
-			// ForAnyValue (default): At least one value in the request context must match at least one value in the condition policy
-			// AWS IAM treats empty request sets as "no match" for ForAnyValue
-			if len(contextStrings) == 0 {
-				return false
-			}
-
-			anySatisfied := false
-			for _, contextValue := range contextStrings {
-				contextValueMatchedSet := false
-				for _, expected := range expectedStrings {
-					if useWildcard {
-						if awsIAMResourceMatch(expected, contextValue, evalCtx) {
-							contextValueMatchedSet = true
-							break
-						}
-					} else {
-						if expandPolicyVariables(expected, evalCtx) == contextValue {
-							contextValueMatchedSet = true
-							break
-						}
-					}
-				}
-
-				// Apply operator (equals vs not-equals)
-				satisfied := contextValueMatchedSet
-				if !shouldMatch {
-					satisfied = !contextValueMatchedSet
-				}
-
-				if satisfied {
-					anySatisfied = true
-					break
-				}
-			}
-
-			if !anySatisfied {
-				return false
-			}
+func evaluateStrings(block map[string]interface{}, evalCtx *EvaluationContext, shouldMatch, forAllValues bool, matches func(expected, value string) bool) bool {
+	for key, expectedValues := range block {
+		contextValue, _ := evalCtx.contextValue(key)
+		expected := conditionStrings(expectedValues)
+		if !valuesSatisfy(conditionStrings(contextValue), forAllValues, func(value string) bool {
+			return shouldMatch == slices.ContainsFunc(expected, func(pattern string) bool { return matches(pattern, value) })
+		}) {
+			return false
 		}
 	}
-
 	return true
 }
 
@@ -1560,580 +1352,46 @@ func stringifyClaimValue(value interface{}) (string, bool) {
 
 // evaluateStringConditionIgnoreCase evaluates string conditions with case insensitivity
 func (e *PolicyEngine) evaluateStringConditionIgnoreCase(block map[string]interface{}, evalCtx *EvaluationContext, shouldMatch bool, useWildcard bool, forAllValues bool) bool {
-	for key, expectedValues := range block {
-		contextValue, exists := evalCtx.contextValue(key)
-		if !exists {
-			if !shouldMatch {
-				continue // For NotEquals, missing key is OK
-			}
-			return false
+	return evaluateStrings(block, evalCtx, shouldMatch, forAllValues, func(expected, value string) bool {
+		if useWildcard {
+			return awsIAMMatch(expected, value, evalCtx)
 		}
-
-		// Convert context value to string slice
-		var contextStrings []string
-		switch v := contextValue.(type) {
-		case string:
-			contextStrings = []string{v}
-		case []string:
-			contextStrings = v
-		case []interface{}:
-			for _, item := range v {
-				if str, ok := item.(string); ok {
-					contextStrings = append(contextStrings, str)
-				}
-			}
-		default:
-			// Fallback for non-string types
-			contextStrings = []string{fmt.Sprintf("%v", contextValue)}
-		}
-
-		if forAllValues {
-			// ForAllValues: Every value in context must match at least one expected value
-			if len(contextStrings) == 0 {
-				continue
-			}
-
-			allSatisfied := true
-			for _, ctxStr := range contextStrings {
-				itemMatchedSet := false
-
-				// Check against all expected values
-				switch v := expectedValues.(type) {
-				case string:
-					if useWildcard {
-						if awsIAMMatch(v, ctxStr, evalCtx) {
-							itemMatchedSet = true
-						}
-					} else {
-						if strings.EqualFold(expandPolicyVariables(v, evalCtx), ctxStr) {
-							itemMatchedSet = true
-						}
-					}
-				case []interface{}, []string:
-					var slice []string
-					if s, ok := v.([]string); ok {
-						slice = s
-					} else {
-						for _, item := range v.([]interface{}) {
-							if str, ok := item.(string); ok {
-								slice = append(slice, str)
-							}
-						}
-					}
-					for _, valStr := range slice {
-						if useWildcard {
-							if awsIAMMatch(valStr, ctxStr, evalCtx) {
-								itemMatchedSet = true
-								break
-							}
-						} else {
-							if strings.EqualFold(expandPolicyVariables(valStr, evalCtx), ctxStr) {
-								itemMatchedSet = true
-								break
-							}
-						}
-					}
-				}
-
-				// Apply operator (equals vs not-equals)
-				satisfied := itemMatchedSet
-				if !shouldMatch {
-					satisfied = !itemMatchedSet
-				}
-
-				if !satisfied {
-					allSatisfied = false
-					break
-				}
-			}
-
-			if !allSatisfied {
-				return false
-			}
-
-		} else {
-			// ForAnyValue (default): Any value in context must match any expected value
-			anySatisfied := false
-			for _, ctxStr := range contextStrings {
-				itemMatchedSet := false
-
-				// Handle different value types
-				switch v := expectedValues.(type) {
-				case string:
-					if useWildcard {
-						if awsIAMMatch(v, ctxStr, evalCtx) {
-							itemMatchedSet = true
-						}
-					} else {
-						if strings.EqualFold(expandPolicyVariables(v, evalCtx), ctxStr) {
-							itemMatchedSet = true
-						}
-					}
-				case []interface{}, []string:
-					var slice []string
-					if s, ok := v.([]string); ok {
-						slice = s
-					} else {
-						for _, item := range v.([]interface{}) {
-							if str, ok := item.(string); ok {
-								slice = append(slice, str)
-							}
-						}
-					}
-					for _, valStr := range slice {
-						if useWildcard {
-							if awsIAMMatch(valStr, ctxStr, evalCtx) {
-								itemMatchedSet = true
-								break
-							}
-						} else {
-							if strings.EqualFold(expandPolicyVariables(valStr, evalCtx), ctxStr) {
-								itemMatchedSet = true
-								break
-							}
-						}
-					}
-				}
-
-				// Apply operator (equals vs not-equals)
-				satisfied := itemMatchedSet
-				if !shouldMatch {
-					satisfied = !itemMatchedSet
-				}
-
-				if satisfied {
-					anySatisfied = true
-					break
-				}
-			}
-
-			if !anySatisfied {
-				return false
-			}
-		}
-	}
-	return true
+		return strings.EqualFold(expandPolicyVariables(expected, evalCtx), value)
+	})
 }
 
 // evaluateNumericCondition evaluates numeric conditions
 func (e *PolicyEngine) evaluateNumericCondition(block map[string]interface{}, evalCtx *EvaluationContext, operator string, forAllValues bool) bool {
-	for key, expectedValues := range block {
-		contextValue, exists := evalCtx.contextValue(key)
-		if !exists {
-			return false
-		}
-
-		// Parse context values (handle single or list)
-		var contextNums []float64
-		switch v := contextValue.(type) {
-		case []interface{}:
-			for _, item := range v {
-				if num, err := parseNumeric(item); err == nil {
-					contextNums = append(contextNums, num)
-				}
-			}
-		case []string:
-			for _, item := range v {
-				if num, err := parseNumeric(item); err == nil {
-					contextNums = append(contextNums, num)
-				}
-			}
-		default:
-			if num, err := parseNumeric(v); err == nil {
-				contextNums = append(contextNums, num)
-			}
-		}
-
-		if len(contextNums) == 0 {
-			if forAllValues {
-				continue
-			}
-			return false
-		}
-
-		if forAllValues {
-			// ForAllValues: All context nums must match at least one expected value
-			allMatch := true
-			for _, contextNum := range contextNums {
-				itemMatched := false
-				switch v := expectedValues.(type) {
-				case string:
-					if expectedNum, err := parseNumeric(v); err == nil {
-						itemMatched = compareNumbers(contextNum, expectedNum, operator)
-					}
-				case float64:
-					itemMatched = compareNumbers(contextNum, v, operator)
-				case int:
-					itemMatched = compareNumbers(contextNum, float64(v), operator)
-				case int64:
-					itemMatched = compareNumbers(contextNum, float64(v), operator)
-				case []interface{}, []string:
-					// Convert to unified slice of interface{} if it's []string
-					var slice []interface{}
-					if s, ok := v.([]string); ok {
-						slice = make([]interface{}, len(s))
-						for i, item := range s {
-							slice[i] = item
-						}
-					} else {
-						slice = v.([]interface{})
-					}
-
-					if operator == "!=" {
-						// For NotEquals, itemMatched means it matches NONE of the expected values
-						anyMatch := false
-						for _, val := range slice {
-							if expectedNum, err := parseNumeric(val); err == nil {
-								if compareNumbers(contextNum, expectedNum, "==") {
-									anyMatch = true
-									break
-								}
-							}
-						}
-						itemMatched = !anyMatch
-					} else {
-						for _, val := range slice {
-							if expectedNum, err := parseNumeric(val); err == nil {
-								if compareNumbers(contextNum, expectedNum, operator) {
-									itemMatched = true
-									break
-								}
-							}
-						}
-					}
-				}
-				if !itemMatched {
-					allMatch = false
-					break
-				}
-			}
-			if !allMatch {
-				return false
-			}
-		} else {
-			// ForAnyValue: Any context num must match any expected value
-			matched := false
-			for _, contextNum := range contextNums {
-				itemMatched := false
-				switch v := expectedValues.(type) {
-				case string:
-					if expectedNum, err := parseNumeric(v); err == nil {
-						itemMatched = compareNumbers(contextNum, expectedNum, operator)
-					}
-				case float64:
-					itemMatched = compareNumbers(contextNum, v, operator)
-				case int:
-					itemMatched = compareNumbers(contextNum, float64(v), operator)
-				case int64:
-					itemMatched = compareNumbers(contextNum, float64(v), operator)
-				case []interface{}, []string:
-					// Convert to unified slice of interface{} if it's []string
-					var slice []interface{}
-					if s, ok := v.([]string); ok {
-						slice = make([]interface{}, len(s))
-						for i, item := range s {
-							slice[i] = item
-						}
-					} else {
-						slice = v.([]interface{})
-					}
-
-					if operator == "!=" {
-						// For NotEquals, itemMatched means it matches NONE of the expected values
-						anyMatch := false
-						for _, val := range slice {
-							if expectedNum, err := parseNumeric(val); err == nil {
-								if compareNumbers(contextNum, expectedNum, "==") {
-									anyMatch = true
-									break
-								}
-							}
-						}
-						itemMatched = !anyMatch
-					} else {
-						for _, val := range slice {
-							if expectedNum, err := parseNumeric(val); err == nil {
-								if compareNumbers(contextNum, expectedNum, operator) {
-									itemMatched = true
-									break
-								}
-							}
-						}
-					}
-				}
-				if itemMatched {
-					matched = true
-					break
-				}
-			}
-
-			if !matched {
-				return false
-			}
-		}
-	}
-	return true
+	return evaluateParsed(block, evalCtx, operator, forAllValues, parseNumeric, compareNumbers)
 }
 
 // evaluateDateCondition evaluates date conditions
 func (e *PolicyEngine) evaluateDateCondition(block map[string]interface{}, evalCtx *EvaluationContext, operator string, forAllValues bool) bool {
-	for key, expectedValues := range block {
-		contextValue, exists := evalCtx.contextValue(key)
-		if !exists {
-			return false
-		}
-
-		// Parse context values (handle single or list)
-		var contextTimes []time.Time
-		switch v := contextValue.(type) {
-		case []interface{}:
-			for _, item := range v {
-				if t, err := parseDateTime(item); err == nil {
-					contextTimes = append(contextTimes, t)
-				}
-			}
-		case []string:
-			for _, item := range v {
-				if t, err := parseDateTime(item); err == nil {
-					contextTimes = append(contextTimes, t)
-				}
-			}
-		default:
-			if t, err := parseDateTime(v); err == nil {
-				contextTimes = append(contextTimes, t)
-			}
-		}
-
-		if len(contextTimes) == 0 {
-			if forAllValues {
-				continue
-			}
-			return false
-		}
-
-		if forAllValues {
-			allMatch := true
-			for _, contextTime := range contextTimes {
-				itemMatched := false
-				switch v := expectedValues.(type) {
-				case string:
-					if expectedTime, err := parseDateTime(v); err == nil {
-						itemMatched = compareDates(contextTime, expectedTime, operator)
-					}
-				case []interface{}, []string:
-					// Convert to unified slice of interface{} if it's []string
-					var slice []interface{}
-					if s, ok := v.([]string); ok {
-						slice = make([]interface{}, len(s))
-						for i, item := range s {
-							slice[i] = item
-						}
-					} else {
-						slice = v.([]interface{})
-					}
-
-					if operator == "!=" {
-						// For NotEquals, itemMatched means it matches NONE of the expected values
-						anyMatch := false
-						for _, val := range slice {
-							if expectedTime, err := parseDateTime(val); err == nil {
-								if compareDates(contextTime, expectedTime, "==") {
-									anyMatch = true
-									break
-								}
-							}
-						}
-						itemMatched = !anyMatch
-					} else {
-						for _, val := range slice {
-							if expectedTime, err := parseDateTime(val); err == nil {
-								if compareDates(contextTime, expectedTime, operator) {
-									itemMatched = true
-									break
-								}
-							}
-						}
-					}
-				}
-				if !itemMatched {
-					allMatch = false
-					break
-				}
-			}
-			if !allMatch {
-				return false
-			}
-		} else {
-			matched := false
-			for _, contextTime := range contextTimes {
-				itemMatched := false
-				switch v := expectedValues.(type) {
-				case string:
-					if expectedTime, err := parseDateTime(v); err == nil {
-						itemMatched = compareDates(contextTime, expectedTime, operator)
-					}
-				case []interface{}, []string:
-					// Convert to unified slice of interface{} if it's []string
-					var slice []interface{}
-					if s, ok := v.([]string); ok {
-						slice = make([]interface{}, len(s))
-						for i, item := range s {
-							slice[i] = item
-						}
-					} else {
-						slice = v.([]interface{})
-					}
-
-					if operator == "!=" {
-						// For NotEquals, itemMatched means it matches NONE of the expected values
-						anyMatch := false
-						for _, val := range slice {
-							if expectedTime, err := parseDateTime(val); err == nil {
-								if compareDates(contextTime, expectedTime, "==") {
-									anyMatch = true
-									break
-								}
-							}
-						}
-						itemMatched = !anyMatch
-					} else {
-						for _, val := range slice {
-							if expectedTime, err := parseDateTime(val); err == nil {
-								if compareDates(contextTime, expectedTime, operator) {
-									itemMatched = true
-									break
-								}
-							}
-						}
-					}
-				}
-				if itemMatched {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				return false
-			}
-		}
-	}
-	return true
+	return evaluateParsed(block, evalCtx, operator, forAllValues, parseDateTime, compareDates)
 }
 
 // evaluateBoolCondition evaluates boolean conditions
 func (e *PolicyEngine) evaluateBoolCondition(block map[string]interface{}, evalCtx *EvaluationContext, forAllValues bool) bool {
+	return evaluateParsed(block, evalCtx, "==", forAllValues, parseBool, func(a, b bool, _ string) bool { return a == b })
+}
+
+// evaluateParsed evaluates conditions that compare more than text. A value that
+// does not parse is in no relation to another one, so only "!=" holds for it.
+func evaluateParsed[T any](block map[string]interface{}, evalCtx *EvaluationContext, operator string, forAllValues bool, parse func(interface{}) (T, error), compare func(a, b T, operator string) bool) bool {
+	negated := operator == "!="
+	if negated {
+		operator = "=="
+	}
 	for key, expectedValues := range block {
-		contextValue, exists := evalCtx.contextValue(key)
-		if !exists {
+		contextValue, _ := evalCtx.contextValue(key)
+		if !valuesSatisfy(conditionItems(contextValue), forAllValues, func(item interface{}) bool {
+			value, err := parse(item)
+			return negated != (err == nil && slices.ContainsFunc(conditionItems(expectedValues), func(expected interface{}) bool {
+				expectedValue, err := parse(expected)
+				return err == nil && compare(value, expectedValue, operator)
+			}))
+		}) {
 			return false
-		}
-
-		// Parse context values (handle single or list)
-		var contextBools []bool
-		switch v := contextValue.(type) {
-		case []interface{}:
-			for _, item := range v {
-				if b, err := parseBool(item); err == nil {
-					contextBools = append(contextBools, b)
-				}
-			}
-		case []string:
-			for _, item := range v {
-				if b, err := parseBool(item); err == nil {
-					contextBools = append(contextBools, b)
-				}
-			}
-		default:
-			if b, err := parseBool(v); err == nil {
-				contextBools = append(contextBools, b)
-			}
-		}
-
-		if len(contextBools) == 0 {
-			if forAllValues {
-				continue
-			}
-			return false
-		}
-
-		if forAllValues {
-			allMatch := true
-			for _, contextBool := range contextBools {
-				itemMatched := false
-				switch v := expectedValues.(type) {
-				case string:
-					if expectedBool, err := parseBool(v); err == nil {
-						itemMatched = contextBool == expectedBool
-					}
-				case bool:
-					itemMatched = contextBool == v
-				case []interface{}, []string:
-					var slice []interface{}
-					if s, ok := v.([]string); ok {
-						slice = make([]interface{}, len(s))
-						for i, item := range s {
-							slice[i] = item
-						}
-					} else {
-						slice = v.([]interface{})
-					}
-					for _, val := range slice {
-						expectedBool, err := parseBool(val)
-						if err != nil {
-							continue
-						}
-						if contextBool == expectedBool {
-							itemMatched = true
-							break
-						}
-					}
-				}
-				if !itemMatched {
-					allMatch = false
-					break
-				}
-			}
-			if !allMatch {
-				return false
-			}
-		} else {
-			matched := false
-			for _, contextBool := range contextBools {
-				switch v := expectedValues.(type) {
-				case string:
-					if expectedBool, err := parseBool(v); err == nil {
-						matched = contextBool == expectedBool
-					}
-				case bool:
-					matched = contextBool == v
-				case []interface{}, []string:
-					var slice []interface{}
-					if s, ok := v.([]string); ok {
-						slice = make([]interface{}, len(s))
-						for i, item := range s {
-							slice[i] = item
-						}
-					} else {
-						slice = v.([]interface{})
-					}
-					for _, val := range slice {
-						expectedBool, err := parseBool(val)
-						if err != nil {
-							continue
-						}
-						if contextBool == expectedBool {
-							matched = true
-							break
-						}
-					}
-				}
-				if matched {
-					break
-				}
-			}
-			if !matched {
-				return false
-			}
 		}
 	}
 	return true

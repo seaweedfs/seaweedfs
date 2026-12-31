@@ -106,3 +106,49 @@ func TestConditionsOnAKeyWithoutValues(t *testing.T) {
 		}
 	}
 }
+
+// Each value of a list counts, whatever its type, as a single one does.
+func TestConditionsOnValuesOfAnotherType(t *testing.T) {
+	engine := newMemoryPolicyEngine(t)
+	for _, tc := range []struct {
+		operator, expected, value string
+		want                      bool
+	}{
+		{"ForAllValues:StringEquals", `"staff"`, `[1]`, false},
+		{"ForAllValues:StringEquals", `"staff"`, `["staff", 1]`, false},
+		{"ForAllValues:StringEquals", `["staff", "1"]`, `["staff", 1]`, true},
+		{"ForAllValues:StringLikeIgnoreCase", `"staff*"`, `["Staff", true]`, false},
+		{"ForAnyValue:StringEquals", `"1"`, `["staff", 1]`, true},
+		{"ForAnyValue:StringNotEquals", `"staff"`, `["staff", 1]`, true},
+		{"StringEquals", `"1"`, `[1]`, true},
+		{"StringNotEquals", `"staff"`, `[1]`, true},
+		{"StringNotEqualsIgnoreCase", `"staff"`, `[1]`, true},
+		{"StringEqualsIgnoreCase", `["staff", 1]`, `1`, true},
+		{"StringEquals", `"1234567"`, `1234567`, true},
+		{"StringEquals", `1234567`, `[1234567]`, true},
+
+		{"ForAllValues:NumericLessThan", `"10"`, `[1, "2"]`, true},
+		{"ForAllValues:NumericLessThan", `"10"`, `[1, "low"]`, false},
+		{"ForAllValues:NumericEquals", `"1"`, `"low"`, false},
+		{"NumericNotEquals", `"1"`, `"low"`, true},
+		{"NumericNotEquals", `["1", "2"]`, `2`, false},
+		{"ForAllValues:DateLessThan", `"2026-01-01"`, `["2025-01-01", "soon"]`, false},
+		{"DateNotEquals", `"2026-01-01"`, `"soon"`, true},
+		{"ForAllValues:Bool", `"true"`, `[true, "maybe"]`, false},
+		{"ForAllValues:IpAddress", `"10.0.0.0/8"`, `["10.0.0.1", 1]`, false},
+		{"NotIpAddress", `"10.0.0.0/8"`, `"unknown"`, true},
+		{"NotIpAddress", `"10.0.0.0/8"`, `"10.0.0.1"`, false},
+	} {
+		var expected, value interface{}
+		if err := json.Unmarshal([]byte(tc.expected), &expected); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal([]byte(tc.value), &value); err != nil {
+			t.Fatal(err)
+		}
+		block := map[string]map[string]interface{}{tc.operator: {"oidc:groups": expected}}
+		if got := engine.matchesConditions(block, &EvaluationContext{RequestContext: map[string]interface{}{"oidc:groups": value}}); got != tc.want {
+			t.Errorf("%s %s on %s: got %v, want %v", tc.operator, tc.expected, tc.value, got, tc.want)
+		}
+	}
+}
