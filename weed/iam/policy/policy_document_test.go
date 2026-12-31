@@ -27,7 +27,7 @@ func TestPolicyWithASingleStatement(t *testing.T) {
 	for _, misspelt := range []string{`{"Effect":"Allow","Conditions":{}}`, `[{"Effect":"Allow","Conditions":{}}]`} {
 		require.ErrorContains(t, json.Unmarshal(document(misspelt), &submitted), `unknown field "Conditions"`)
 	}
-	require.ErrorContains(t, json.Unmarshal([]byte(`{"Statment":`+statement+`}`), &submitted), `unknown field "Statment"`)
+	require.ErrorContains(t, json.Unmarshal([]byte(`{"Statements":`+statement+`}`), &submitted), `unknown field "Statements"`)
 	require.Error(t, json.Unmarshal(document(`"Allow"`), &submitted))
 	require.ErrorContains(t, json.Unmarshal(document(`{"Effect":"Deny","Conditions":{}},"Statement":`+statement), &submitted), "more than one Statement")
 }
