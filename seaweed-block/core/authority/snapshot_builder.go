@@ -443,6 +443,7 @@ func assembleVolumeTopology(
 			placeholder := ReplicaCandidate{
 				ReplicaID: e.ReplicaID,
 				ServerID:  e.ServerID,
+				Unheard:   true,
 			}
 			if hasAuthorityLine && authorityLine.ReplicaID == e.ReplicaID {
 				placeholder.DataAddr = authorityLine.DataAddr

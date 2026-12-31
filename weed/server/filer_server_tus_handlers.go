@@ -213,13 +213,16 @@ func canonicalTusTargetPath(target string) string {
 
 // writeTusCompleteError maps a completeTusUpload failure to the same HTTP status
 // the normal write path uses: a read-only prefix returns 507 and a WORM-protected
-// target returns 403, rather than a generic 500.
+// target returns 403, rather than a generic 500. A write turned down unapplied
+// returns 503.
 func writeTusCompleteError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, ErrReadOnly):
 		http.Error(w, err.Error(), http.StatusInsufficientStorage)
 	case errors.Is(err, ErrWormEnforced):
 		http.Error(w, err.Error(), http.StatusForbidden)
+	case filer_pb.IsLockUnsettled(err):
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 	default:
 		http.Error(w, "Failed to complete upload", http.StatusInternalServerError)
 	}

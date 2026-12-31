@@ -24,7 +24,11 @@ func (fs *FilerServer) PutTaggingHandler(w http.ResponseWriter, r *http.Request)
 		path = path[:len(path)-1]
 	}
 
-	unlock, _ := fs.lockEntryWrite("PutTagging", util.FullPath(path))
+	unlock, _, err := fs.lockEntryWrite("PutTagging", util.FullPath(path))
+	if err != nil {
+		writeJsonError(w, r, http.StatusServiceUnavailable, err)
+		return
+	}
 	defer unlock()
 	existingEntry, err := fs.filer.FindEntry(ctx, util.FullPath(path))
 	if err != nil {
@@ -77,7 +81,11 @@ func (fs *FilerServer) DeleteTaggingHandler(w http.ResponseWriter, r *http.Reque
 		path = path[:len(path)-1]
 	}
 
-	unlock, _ := fs.lockEntryWrite("DeleteTagging", util.FullPath(path))
+	unlock, _, err := fs.lockEntryWrite("DeleteTagging", util.FullPath(path))
+	if err != nil {
+		writeJsonError(w, r, http.StatusServiceUnavailable, err)
+		return
+	}
 	defer unlock()
 	existingEntry, err := fs.filer.FindEntry(ctx, util.FullPath(path))
 	if err != nil {

@@ -238,7 +238,7 @@ stateDiagram-v2
 
 This section is the replication engine as a core component. Kubernetes volumes use it when their StorageClass sets `replicationFactor` to 2 or 3 (the default is 1); agent workspaces do not use it (they run RF=1). The product view (StorageClass and Helm settings, failure detection, the promotion gate, multipath, readiness) is in the [Kubernetes block design](kubernetes-block-design.md).
 
-**Shipping.** The primary writes locally first, then ships each write to every replica in LSN order (`core/replication/volume.go` `OnLocalWrite`), through a per-peer FIFO.
+**Shipping.** The primary writes locally first, then ships each write to every replica in LSN order (`core/replication/volume.go` `OnLocalWrite`), through a per-peer FIFO. A write is sent from memory. The log is read only for what the FIFO did not bring: a gap below a write, an unsent write that a sync finds missing on a healthy replica (one that was sent and is missing degrades the replica), or a debt that nothing reduces for 8 ticks of 5 ms. A sync sends up to its own LSN, the other two up to the end of the log (`core/transport/wal_shipper.go` `driveLocked`, `tick`; `core/replication/peer.go` `syncBarrier`).
 
 **Durable acknowledgement.** `ReplicationVolume.Sync` enqueues a barrier for the target LSN on every peer queue, runs the local `fsync` in parallel, and judges the result by mode (`core/replication/durability.go`):
 - `best_effort`: the local `fsync` is enough; a failed peer barrier degrades that peer;
@@ -267,7 +267,8 @@ stateDiagram-v2
   Healthy --> Healthy: delayed probe retains completed durable R
   Healthy --> Healthy: completed recovery certifies P, prune version suffix
   Healthy --> Healthy: live entry at the store's next LSN over a valid epoch table advances P to it, prune versions through P
-  Healthy --> Healthy: live ship moves the shipper cursor only over an LSN written or acknowledged
+  Healthy --> Healthy: live ship sends each write from memory in LSN order, and moves the shipper cursor only over an LSN written or acknowledged
+  Healthy --> Healthy: an LSN above the shipper cursor is sent from the log if it is below an offered write or a sync, or unsent for 8 timer ticks
   CatchingUp --> Healthy: caught up to the target and reconciled in sync by (epoch, LSN)
   CatchingUp --> Degraded: catch-up fails, or the replica's history is not the primary's (the engine pins a rebuild)
   Degraded --> Healthy: recovers and reconciles in sync by (epoch, LSN), never by length, with no degrade since the heal began

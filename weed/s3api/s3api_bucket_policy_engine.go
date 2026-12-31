@@ -259,5 +259,8 @@ func principalVariables(principal string, claims map[string]interface{}) map[str
 			vars["aws:userid"] = []string{user}
 		}
 	}
+	if owners, _ := claims[s3_constants.SessionOwnersClaim].([]string); len(vars[policy_engine.PrincipalArnKey]) > 0 {
+		vars[policy_engine.PrincipalArnKey] = append(vars[policy_engine.PrincipalArnKey], owners...)
+	}
 	return vars
 }

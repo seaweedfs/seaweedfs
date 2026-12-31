@@ -776,6 +776,30 @@ func (p *ReplicaPeer) barrier(ctx context.Context, targetLSN uint64) (transport.
 	return ack, nil
 }
 
+// syncBarrier is barrier for a sync, of a Healthy peer. A write during a
+// membership change is offered to no peer: a peer that lacks only what its
+// live lane has not sent gets it, up to targetLSN, and is asked again.
+// Worker-only, like barrier.
+func (p *ReplicaPeer) syncBarrier(ctx context.Context, targetLSN uint64) (transport.BarrierAck, error) {
+	p.mu.Lock()
+	seen := p.degrades
+	p.mu.Unlock()
+	sent, _ := p.laneEnd()
+	ack, err := p.barrier(ctx, targetLSN)
+	if err != nil || ack.AchievedLSN >= targetLSN || ack.AchievedLSN < sent {
+		return ack, err
+	}
+	// The shipper's timer may have sent some of it meanwhile.
+	if sent, ok := p.laneEnd(); !ok || ack.AchievedLSN > sent {
+		return ack, nil
+	}
+	if err := p.resumeLive(ack.AchievedLSN, targetLSN, seen); err != nil {
+		log.Printf("replication: peer %s is not sent what it lacks: %v", p.target.ReplicaID, err)
+		return ack, nil
+	}
+	return p.barrier(ctx, targetLSN)
+}
+
 // resumeLive sends the peer, on its live session, the entries above endLSN,
 // the end it has just reported in a barrier, through head, and lets the writes
 // after them follow (see live; seen is its degrades when the heal began).

@@ -168,9 +168,9 @@ class PortTests(unittest.TestCase):
         text = (ROOT / ".github/workflows/block-known-bugs.yml").read_text()
         self.assertIn("bash .github/scripts/known-bugs-test.sh", text)
         self.assertIn("bash .github/scripts/known-bugs.sh <<'LIST'", text)
-        rows = text.split("<<'LIST'\n", 1)[1].split("\n          LIST", 1)[0].split("\n")
-        self.assertTrue(rows)
-        for row in rows:
+        rows = re.search(r"<<'LIST'\n((?: +#.*\n)*) +LIST\n", text)
+        self.assertIsNotNone(rows)
+        for row in rows[1].splitlines():  # none while no known bug is open
             issue, pkg, test = row.split()
             sources = (ROOT / "seaweed-block" / pkg).glob("*_test.go")
             self.assertTrue(any("func " + test + "(" in s.read_text() for s in sources), row)

@@ -394,6 +394,9 @@ func (f *ambiguousPutFiler) DeleteEntry(_ context.Context, req *filer_pb.DeleteE
 	if f.refusesNonEmpty(key, req.IsRecursive) {
 		return &filer_pb.DeleteEntryResponse{Error: filer.MsgFailDelNonEmptyFolder + ": " + key}, nil
 	}
+	if req.IfNotModifiedAfter > 0 && f.entries[key].GetAttributes().GetMtime() > req.IfNotModifiedAfter {
+		return &filer_pb.DeleteEntryResponse{}, nil
+	}
 	delete(f.entries, key)
 	return &filer_pb.DeleteEntryResponse{}, nil
 }
