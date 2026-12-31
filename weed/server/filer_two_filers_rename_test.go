@@ -143,6 +143,7 @@ func TestTwoFilersDoNotRenameADirectoryAtOnce(t *testing.T) {
 }
 
 // A filer of the lock ring that does not answer holds a rename up for a moment.
+// The directory is empty: files in it need locks of their own.
 func TestDirectoryRenameGoesOnWithoutALock(t *testing.T) {
 	defer func(wait time.Duration) { directoryLockWait = wait }(directoryLockWait)
 	directoryLockWait = 200 * time.Millisecond
@@ -154,12 +155,12 @@ func TestDirectoryRenameGoesOnWithoutALock(t *testing.T) {
 	for primary := h.addrA; primary != gone; primary, _ = h.fsA.filer.Dlm.LockRing.GetPrimaryAndBackup("rename./ckpt/" + name) {
 		name += "d"
 	}
-	shared.putDirectory(name, 2)
+	shared.putDirectory(name, 0)
 	if err := h.renameOn(h.addrA, name, "new"); err != nil {
 		t.Fatal(err)
 	}
-	if at := shared.where(); len(at) != 1 || at["new has "+name] != 2 {
-		t.Errorf("files: %v", at)
+	if shared.entries["/ckpt/new"] == nil || shared.entries["/ckpt/"+name] != nil {
+		t.Error("the directory is not renamed")
 	}
 }
 
