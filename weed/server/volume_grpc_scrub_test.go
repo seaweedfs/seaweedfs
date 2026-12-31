@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
@@ -75,7 +76,17 @@ func TestScrubVolumeNamesDamagedNeedles(t *testing.T) {
 			got = append(got, fmt.Sprintf("needle %d of volume %d, size %d", n.NeedleId, n.VolumeId, n.Size))
 		}
 		assert.Equal(t, want, got, mode)
+		assert.EqualValues(t, 3, res.TotalFiles, mode)
 	}
+
+	// no needle can be read from such a volume, so this must not look like an intact one
+	v.MarkUnavailable("disk failed")
+	res, err := vs.scrubVolumes(context.Background(), &volume_server_pb.ScrubVolumeRequest{Mode: volume_server_pb.VolumeScrubMode_FULL}, []needle.VolumeId{vid}, true)
+	require.NoError(t, err)
+	assert.Empty(t, res.BrokenNeedles)
+	assert.EqualValues(t, 0, res.TotalFiles)
+	assert.Equal(t, []uint32{1}, res.BrokenVolumeIds)
+	assert.Contains(t, strings.Join(res.Details, "; "), "disk failed")
 }
 
 // newEcScrubServer mounts one EC shard (plus the shared index) so FindEcVolume

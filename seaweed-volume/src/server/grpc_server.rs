@@ -614,7 +614,13 @@ impl VolumeGrpcService {
                 let result = if mode == 1 {
                     scanned.scrub_index()
                 } else {
-                    scanned.scrub_needles().map(|(files, broken, needles)| {
+                    scanned.scrub_needles().map(|(files, mut broken, needles)| {
+                        if let Some(e) = scanned.unavailable_error() {
+                            // Every read fails there, whatever the records are like: none is
+                            // named as damaged, and none counts as good.
+                            broken.push(e.to_string());
+                            return (0, broken);
+                        }
                         damaged = needles;
                         (files, broken)
                     })
@@ -18234,6 +18240,38 @@ mod tests {
             let resp = scrub.await.unwrap();
             let broken = if vacuum { vec![] } else { vec![1] };
             assert_eq!(resp.broken_volume_ids, broken, "{:?}", resp.details);
+        }
+    }
+
+    /// No needle can be read from an unavailable volume, so its scrub must not look like
+    /// that of an intact one.
+    #[tokio::test]
+    async fn test_scrub_of_an_unavailable_volume() {
+        const ID: u64 = 0x6e7a_2141;
+        let (service, tmp) = make_local_service_with_volume("", None);
+        let found = service.state.store.read().unwrap().find_volume(VolumeId(1));
+        let vol = found.unwrap().1;
+        let (offset, _, _) = vol
+            .write_needle(&mut scrub_test_needle(ID), true, false)
+            .unwrap();
+        damage_scrub_test_needle(tmp.path(), offset);
+        for unavailable in [false, true] {
+            if unavailable {
+                vol.mark_unavailable("disk failed".to_string());
+            }
+            let req = volume_server_pb::ScrubVolumeRequest {
+                mode: 2,
+                volume_ids: vec![1],
+                ..Default::default()
+            };
+            let resp = service.scrub_volumes(&req, vec![VolumeId(1)], true).await;
+            let resp = resp.unwrap().into_inner();
+            assert_eq!(resp.broken_volume_ids, vec![1]);
+            // the volume has another needle, which is intact
+            let read = if unavailable { (0, 0) } else { (2, 1) };
+            assert_eq!((resp.total_files, resp.broken_needles.len()), read);
+            let details = resp.details.join("; ");
+            assert_eq!(details.contains("disk failed"), unavailable, "{details}");
         }
     }
 

@@ -75,6 +75,11 @@ func (vs *VolumeServer) scrubVolumes(ctx context.Context, req *volume_server_pb.
 			fallthrough
 		case volume_server_pb.VolumeScrubMode_FULL:
 			files, serrs = v.Scrub()
+			if err := v.UnavailableError(); err != nil {
+				// Every read fails there, whatever the records are like: none is named
+				// as damaged, and none counts as good.
+				files, serrs = 0, append(serrs, err)
+			}
 		default:
 			return nil, fmt.Errorf("unsupported volume scrub mode %d", m)
 		}
