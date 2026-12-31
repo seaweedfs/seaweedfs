@@ -165,6 +165,8 @@ type ReplicaPeer struct {
 	// ends it.
 	live   bool
 	liveAt uint64
+	// seeded: see SeededInSync.
+	seeded bool
 	// beforeHealCommit, nil in production, runs in HealIfInSync between the
 	// heal's verdict and its commit: tests land a newer fact there.
 	beforeHealCommit func()
@@ -309,6 +311,7 @@ func (p *ReplicaPeer) SeedLiveShipCursor(achievedLSN uint64, reason string) {
 		p.mu.Unlock()
 		return
 	}
+	p.seeded = true
 	replicaID := p.target.ReplicaID
 	executor := p.executor
 	p.mu.Unlock()
@@ -316,6 +319,14 @@ func (p *ReplicaPeer) SeedLiveShipCursor(achievedLSN uint64, reason string) {
 	executor.AdvanceLiveShipCursor(replicaID, achievedLSN)
 	log.Printf("replication: peer %s seeded live cursor lsn=%d reason=%s",
 		replicaID, achievedLSN, reason)
+}
+
+// SeededInSync reports whether the seed barrier found the peer in sync. All
+// that such a peer has taken since came from this primary.
+func (p *ReplicaPeer) SeededInSync() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.seeded
 }
 
 // SetProbeCooldownConfig overrides the default probe cooldown config

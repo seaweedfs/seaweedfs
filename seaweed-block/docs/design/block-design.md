@@ -260,7 +260,7 @@ stateDiagram-v2
   Healthy --> Degraded: barrier or ship failure
   Healthy --> Degraded: peer queue saturated, an enqueue to a full queue saw no job taken or frame written for 10 s
   Healthy --> NeedsRebuild: seed barrier finds diverged history (another epoch at the same LSNs, or a tail above the frontier), via Degraded
-  Degraded --> CatchingUp: next LSN R + 1 at or above the WAL's first LSN S
+  Degraded --> CatchingUp: next LSN R + 1 at or above the WAL's first LSN S, and in sync at the seed, at this epoch already, or R not above the primary's frontier read when the peer was added (not checked if that read failed)
   CatchingUp --> CatchingUp: identical recovery facts retain the prepared session
   CatchingUp --> CatchingUp: active session refuses promotion readiness
   Healthy --> Healthy: delayed probe retains completed durable R
@@ -273,6 +273,7 @@ stateDiagram-v2
   Degraded --> Healthy: recovers and reconciles in sync by (epoch, LSN), never by length, with no degrade since the heal began
   Degraded --> NeedsRebuild: a heal's reconciliation finds diverged history
   Degraded --> NeedsRebuild: R + 1 below S (beyond WAL retention) or retries exhausted
+  Degraded --> NeedsRebuild: not in sync at the seed, not at this epoch yet, and R above the primary's frontier read when the peer was added
   CatchingUp --> NeedsRebuild: WAL recycled
   NeedsRebuild --> CatchingUp: the probe loop reports it diverged, the engine starts a rebuild (dual-lane only)
 ```
