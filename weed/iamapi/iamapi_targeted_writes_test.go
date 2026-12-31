@@ -256,6 +256,7 @@ func TestIamApiDeleteUserPolicyTargeted(t *testing.T) {
 type halfDeleteStore struct {
 	*memory.MemoryStore
 	failing string
+	updates int // of a user, which bring the other S3 servers up to date
 }
 
 func (s *halfDeleteStore) fail(write string) error {
@@ -270,6 +271,7 @@ func (s *halfDeleteStore) UpdateUser(ctx context.Context, username string, ident
 	if err := s.fail("UpdateUser"); err != nil {
 		return err
 	}
+	s.updates++
 	return s.MemoryStore.UpdateUser(ctx, username, identity)
 }
 
@@ -283,6 +285,9 @@ func (s *halfDeleteStore) SaveConfiguration(ctx context.Context, config *iam_pb.
 func (s *halfDeleteStore) DeleteUserInlinePolicy(ctx context.Context, userName, policyName string) error {
 	if err := s.fail("DeleteUserInlinePolicy"); err != nil {
 		return err
+	}
+	if s.failing == "UpdateUser after it" {
+		s.failing = "UpdateUser"
 	}
 	return s.MemoryStore.DeleteUserInlinePolicy(ctx, userName, policyName)
 }
@@ -334,6 +339,32 @@ func TestIamApiDeletePolicyAgainAfterAFailure(t *testing.T) {
 			require.Equal(t, http.StatusNotFound, post("Delete"))
 		})
 	}
+}
+
+// When only the last write of a policy delete failed, the policy is gone, and the same
+// request still brings the other S3 servers up to date.
+func TestIamApiDeleteUserPolicyAgainReachesTheOtherServers(t *testing.T) {
+	ctx := context.Background()
+	srv, cm, _ := iamApiServerWithCredentialManager()
+	srv.s3ApiConfig = &IamS3ApiConfigure{option: &IamServerOption{}, credentialManager: cm}
+	store := &halfDeleteStore{MemoryStore: cm.Store.(*memory.MemoryStore)}
+	cm.Store = store
+	require.NoError(t, cm.CreateUser(ctx, &iam_pb.Identity{Name: "alice"}))
+	post := func(action string) int {
+		form := url.Values{"Action": {action}, "UserName": {"alice"}, "PolicyName": {"p"}, "PolicyDocument": {targetedTestPolicy}}
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rr := httptest.NewRecorder()
+		srv.DoActions(rr, req)
+		return rr.Code
+	}
+	require.Equal(t, http.StatusOK, post("PutUserPolicy"))
+	store.failing = "UpdateUser after it"
+	require.Equal(t, http.StatusInternalServerError, post("DeleteUserPolicy"))
+
+	store.updates = 0
+	require.Equal(t, http.StatusNotFound, post("DeleteUserPolicy"))
+	require.Equal(t, 1, store.updates)
 }
 
 func TestIamApiUpdateUserRenameTargeted(t *testing.T) {

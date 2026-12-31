@@ -196,6 +196,7 @@ func TestEmbeddedIamPutUserPolicyTargeted(t *testing.T) {
 type halfDeleteStore struct {
 	*memory.MemoryStore
 	failing string
+	updates int // of a user, which bring the other S3 servers up to date
 }
 
 func (s *halfDeleteStore) fail(write string) error {
@@ -210,12 +211,16 @@ func (s *halfDeleteStore) UpdateUser(ctx context.Context, username string, ident
 	if err := s.fail("UpdateUser"); err != nil {
 		return err
 	}
+	s.updates++
 	return s.MemoryStore.UpdateUser(ctx, username, identity)
 }
 
 func (s *halfDeleteStore) DeleteUserInlinePolicy(ctx context.Context, userName, policyName string) error {
 	if err := s.fail("DeleteUserInlinePolicy"); err != nil {
 		return err
+	}
+	if s.failing == "UpdateUser after it" {
+		s.failing = "UpdateUser"
 	}
 	return s.MemoryStore.DeleteUserInlinePolicy(ctx, userName, policyName)
 }
@@ -251,6 +256,29 @@ func TestEmbeddedIamDeleteUserPolicyAgainAfterAFailure(t *testing.T) {
 			require.Empty(t, names)
 		})
 	}
+}
+
+// When only the last write of a policy delete failed, the policy is gone, and the same
+// request still brings the other S3 servers up to date.
+func TestEmbeddedIamDeleteUserPolicyAgainReachesTheOtherServers(t *testing.T) {
+	ctx := context.Background()
+	api, rec := newTargetedWriteTestApi(t, &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{{Name: "alice"}}})
+	store := &halfDeleteStore{MemoryStore: rec.MemoryStore}
+	api.credentialManager.Store = store
+	executeAction(t, api, url.Values{
+		"Action": {"PutUserPolicy"}, "UserName": {"alice"}, "PolicyName": {"p"}, "PolicyDocument": {iamTargetedTestPolicy},
+	})
+	store.failing = "UpdateUser after it"
+	del := url.Values{"Action": {"DeleteUserPolicy"}, "UserName": {"alice"}, "PolicyName": {"p"}}
+	_, iamErr := api.ExecuteAction(ctx, del, false, "")
+	require.NotNil(t, iamErr)
+	require.Equal(t, iam.ErrCodeServiceFailureException, iamErr.Code)
+
+	store.updates = 0
+	_, iamErr = api.ExecuteAction(ctx, del, false, "")
+	require.NotNil(t, iamErr)
+	require.Equal(t, iam.ErrCodeNoSuchEntityException, iamErr.Code)
+	require.Equal(t, 1, store.updates)
 }
 
 func TestEmbeddedIamDeleteUserPolicyTargeted(t *testing.T) {

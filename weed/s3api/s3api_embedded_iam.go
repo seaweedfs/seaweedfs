@@ -1673,6 +1673,10 @@ func (e *EmbeddedIamApi) DeleteUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, valu
 				return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
 			}
 			if !slices.Contains(policyNames, policyName) {
+				// A delete that failed in its last write may not have reached the other S3 servers.
+				if err := persist(); err != nil {
+					return resp, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
+				}
 				return resp, &iamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf("the user policy with name %s cannot be found", policyName)}
 			}
 

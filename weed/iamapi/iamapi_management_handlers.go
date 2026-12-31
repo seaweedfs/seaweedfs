@@ -614,6 +614,12 @@ func (iama *IamApiServer) DeleteUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, val
 	// Without this policy there is nothing to delete, and the user keeps its actions,
 	// which can be from elsewhere.
 	if _, found := policies.InlinePolicies[userName][policyName]; !found {
+		// A delete that failed in its last write may not have reached the other S3 servers.
+		if cm := iama.targetedCredentialManager(userName); cm != nil {
+			if err := persistIdentity(context.Background(), cm, s3cfg, userName); err != nil {
+				return resp, &IamError{Code: s3api.CredentialErrToIamErrCode(err), Error: err}
+			}
+		}
 		return resp, &IamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf("the user policy with name %s cannot be found", policyName)}
 	}
 	delete(policies.InlinePolicies[userName], policyName)
