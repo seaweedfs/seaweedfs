@@ -303,3 +303,76 @@ func TestRewriteManifestsRefusesAManifestThatLostItsEntries(t *testing.T) {
 		t.Error("the table lost the manifest's file")
 	}
 }
+
+// listedManifest is a manifest with the counts its list gives, -1 for none.
+type listedManifest struct {
+	iceberg.ManifestFile
+	added, existing int32
+}
+
+func (m listedManifest) AddedDataFiles() int32    { return m.added }
+func (m listedManifest) ExistingDataFiles() int32 { return m.existing }
+
+// Without counts in the manifest list, which v1 allows, a manifest is taken for one without live files only when it lists
+// files that left.
+func TestCheckNoLiveFilesWithoutCounts(t *testing.T) {
+	schema, spec := newTestSchema(), *iceberg.UnpartitionedSpec
+	specs := map[int]iceberg.PartitionSpec{spec.ID(): spec}
+	df, err := iceberg.NewDataFileBuilder(spec, iceberg.EntryContentData, "s3://b/t/data/a.parquet", iceberg.ParquetFile, nil, nil, nil, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, seq := int64(1), int64(0)
+	var buf bytes.Buffer
+	written, err := iceberg.WriteManifest("s3://b/t/metadata/m.avro", &buf, 1, spec, schema, snap,
+		[]iceberg.ManifestEntry{iceberg.NewManifestEntry(iceberg.EntryStatusDELETED, &snap, &seq, &seq, df.Build())})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := buf.Bytes()
+	header := data[:bytes.Index(data, data[len(data)-16:])+16]
+	manifest := func(added, existing int32) iceberg.ManifestFile {
+		return listedManifest{written, added, existing}
+	}
+	for _, tc := range []struct {
+		name            string
+		added, existing int32
+		data            []byte
+		refused         bool
+	}{
+		{"counted as none", 0, 0, data, false},
+		{"no counts, a file that left", -1, -1, data, false},
+		{"no counts, cut after its header", -1, -1, header, true},
+		{"one count missing, cut after its header", 0, -1, header, true},
+		{"counted as live", 1, 0, data, true},
+		{"counted as live, the other missing", -1, 2, data, true},
+	} {
+		if err := checkNoLiveFiles(manifest(tc.added, tc.existing), tc.data, specs, schema); (err != nil) != tc.refused {
+			t.Errorf("%s: %v, want refused %v", tc.name, err, tc.refused)
+		}
+	}
+}
+
+// Under a where filter too, manifests that are each the only one of their spec in scope are no work, though there may be
+// as many as the threshold.
+func TestManifestsInScopeCountOnlyWhenTheyMerge(t *testing.T) {
+	a := map[int]any{wholePassNameField: "a"}
+	files := []wholePassFile{
+		{Name: "p1.parquet", Content: iceberg.EntryContentData, SpecID: 1, Partition: a, Seq: 1, Rows: []idNameRow{{1, "a"}}},
+		{Name: "q1.parquet", Content: iceberg.EntryContentData, SpecID: 2, Partition: a, Seq: 2, Rows: []idNameRow{{2, "a"}}},
+		{Name: "p2.parquet", Content: iceberg.EntryContentData, SpecID: 1, Partition: a, Seq: 3, Rows: []idNameRow{{3, "a"}}},
+	}
+	everything := &partitionPredicate{} // has no clause a file could fail
+	for n, want := range map[int]int64{1: 0, 2: 0, 3: 3} {
+		fs, client := startFakeFiler(t)
+		meta := populateWholePassTable(t, fs, files[:n], table.UnsortedSortOrder)
+		got, err := countDataManifestsInScope(context.Background(), client, wholePassSetup.BucketName, wholePassSetup.dataPath(),
+			currentManifests(t, client, wholePassSetup), meta, everything, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Errorf("%d manifests of 2 specs: %d to merge, want %d", n, got, want)
+		}
+	}
+}
