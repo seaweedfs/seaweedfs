@@ -216,15 +216,18 @@ func (bpe *BucketPolicyEngine) EvaluatePolicy(bucket, object, action, principal 
 }
 
 // accountNames returns the names that a policy can have for the account of a
-// principal, none for an anonymous one. The ARN of a user can have the
+// principal, none for an anonymous one. The ARN of the principal can have the
 // placeholder for the account instead of the id that GetCallerIdentity returns,
-// so a policy with either of them means the account.
+// or like that of a federated session no account at all. So a policy with
+// either of the two means the account.
 func (bpe *BucketPolicyEngine) accountNames(principal string) (names []string) {
-	arn := strings.Split(principal, ":")
-	if len(arn) < 6 {
+	if !strings.HasPrefix(principal, "arn:") {
 		return nil
 	}
-	ids := []string{arn[4], defaultAccountID}
+	ids := []string{defaultAccountID}
+	if arn := strings.Split(principal, ":"); len(arn) > 5 {
+		ids = append(ids, arn[4])
+	}
 	if bpe.AccountID != nil {
 		ids = append(ids, bpe.AccountID())
 	}

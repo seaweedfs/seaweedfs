@@ -42,7 +42,8 @@ func TestPolicyThatNamesTheAccount(t *testing.T) {
 		"arn:aws:iam::" + defaultAccountID + ":user/u":                   true,
 		"arn:aws:iam::" + id + ":user/u":                                 true,
 		"arn:aws:sts::" + defaultAccountID + ":assumed-role/app/session": true,
-		"*": false, // anonymous
+		"arn:aws:sts::assumed-role/app/session":                          true,  // of a federated user
+		"*":                                                              false, // anonymous
 	}
 	for name, ours := range map[string]bool{defaultAccountID: true, id: true, "999999999999": false} {
 		for _, name := range []string{name, "arn:aws:iam::" + name + ":root"} {
