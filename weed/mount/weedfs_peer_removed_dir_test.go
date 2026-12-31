@@ -1179,6 +1179,26 @@ func TestRenameOverADirectoryJustMadeDropsTheKernelsLookup(t *testing.T) {
 	}
 }
 
+// An NFS server finds a directory by its handle, which the kernel can have forgotten.
+func TestRenameToTheNameOfALaterDirectoryFoundByItsHandle(t *testing.T) {
+	for _, forgotten := range []bool{false, true} {
+		r := newRemovedDirTest(t, false)
+		table := r.wfs.inodeToPath
+		renamedNs := time.Now().UnixNano()
+		if forgotten {
+			table.Forget(r.sub, 1, nil, nil)
+		}
+		if !table.LookupHandle("/sub", 42, true, renamedNs+1, table.DirMoves()) {
+			t.Fatal("the handle is refused")
+		}
+		table.Lookup("/other", 9, true, false, 77, true)
+		table.MoveDirectory(77, "/other", "/sub", 77, renamedNs, renamedNs)
+		if path, _ := table.GetPath(42); path != "/sub" {
+			t.Errorf("forgotten %v: the later directory is at %q", forgotten, path)
+		}
+	}
+}
+
 // The kernel drops a name once the mkdir of it is done, and would drop the directory
 // that was made.
 func TestRenameToTheNameOfADirectoryBeingMadeLeavesTheKernelsLookup(t *testing.T) {

@@ -568,8 +568,8 @@ func (i *InodeToPath) lookup(path util.FullPath, unixTime int64, isDirectory boo
 // LookupHandle takes a lookup reference on inode, the node id of a file handle
 // being decoded, entering it at path when it was forgotten. It reports false,
 // changing nothing, when the inode is forgotten and path is no longer its
-// retained path or now names another inode. commitTsNs and moves are as for
-// LookupStored.
+// retained path or now names another inode. A file has a handle by the number it is
+// stored with. commitTsNs and moves are as for LookupStored.
 func (i *InodeToPath) LookupHandle(path util.FullPath, inode uint64, isDirectory bool, commitTsNs int64, moves uint64) bool {
 	i.Lock()
 	defer i.Unlock()
@@ -578,6 +578,9 @@ func (i *InodeToPath) LookupHandle(path util.FullPath, inode uint64, isDirectory
 		if isDirectory && i.path2inode[path] == inode { // else it was removed or renamed here since
 			if d := i.dirStates[inode]; d != nil {
 				d.storedNs = max(d.storedNs, commitTsNs)
+				if d.fileInode == inode {
+					d.numberNs = max(d.numberNs, commitTsNs)
+				}
 				if d.moves < moves {
 					d.moves = moves
 				}
@@ -597,7 +600,7 @@ func (i *InodeToPath) LookupHandle(path util.FullPath, inode uint64, isDirectory
 	i.path2inode[path] = inode
 	i.inode2path[inode] = &InodeEntry{path: path, nlookup: 1}
 	if isDirectory {
-		i.setDirState(inode, &dirState{path: path, moves: moves, storedNs: commitTsNs})
+		i.setDirState(inode, &dirState{path: path, fileInode: inode, fileInodeNs: time.Now().UnixNano(), moves: moves, storedNs: commitTsNs, numberNs: commitTsNs})
 		i.directoryFound(path, inode, inode)
 	}
 	if i.forgotten != nil {
