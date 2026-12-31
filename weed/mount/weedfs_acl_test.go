@@ -482,6 +482,34 @@ func TestOldAccessACLStaysAfterAWriteToASetIDFile(t *testing.T) {
 	}
 }
 
+// A link made here between an ACL and the flush that stores it does not have a
+// peer's change undo the ACL.
+func TestAccessACLSurvivesALinkMeanwhile(t *testing.T) {
+	shortFilerRetry(t)
+	wfs, fh, fake := newAppendFlush(t, false)
+	wfs.option.ConcurrentWriteMerge = true
+	named := bobsACL(6, 7, 5, 7, 4)
+	if code := (&aclTest{T: t, wfs: wfs, header: fuse.InHeader{NodeId: fh.inode}}).setACL(named); code != fuse.OK {
+		t.Fatal(code)
+	}
+	linked := proto.Clone(fh.baseEntry.Load()).(*filer_pb.Entry)
+	linked.HardLinkId, linked.HardLinkCounter = []byte("link"), 2
+	fh.adoptLinkChange(linked, 0, 0)
+	if len(fh.baseEntry.Load().HardLinkId) == 0 {
+		t.Fatal("the link was not adopted")
+	}
+	fake.mu.Lock()
+	fake.stored = proto.Clone(linked).(*filer_pb.Entry)
+	fake.stored.Attributes.FileMode = syscall.S_IFREG | 0o600
+	fake.mu.Unlock()
+	if code := flushAppendHandle(wfs, fh); code != fuse.OK {
+		t.Fatalf("close: %v", code)
+	}
+	if e := fake.entry(); e.Attributes.FileMode&0o7777 != 0o674 || !bytes.Equal(e.Extended[accessACLKey], named) {
+		t.Fatalf("stored mode %o, ACL %x", e.Attributes.FileMode, e.Extended[accessACLKey])
+	}
+}
+
 // Another client has made a file at this name since the open, and an ACL was set on one of
 // the two: whom it admits may not be whom the other file did. The create stays refused.
 func TestNewFileDoesNotGoOnWithOneOfAnotherACL(t *testing.T) {
