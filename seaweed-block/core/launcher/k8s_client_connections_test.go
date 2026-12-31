@@ -97,6 +97,12 @@ func TestAPassThatFailsIsFollowedByANewConnection(t *testing.T) {
 			w.(http.Flusher).Flush()
 			panic(http.ErrAbortHandler)
 		},
+		"a refusal that stops": func(w http.ResponseWriter, _ *http.Request, _ func()) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"kind":`))
+			w.(http.Flusher).Flush()
+			panic(http.ErrAbortHandler)
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx, giveUp := context.WithCancel(context.Background())

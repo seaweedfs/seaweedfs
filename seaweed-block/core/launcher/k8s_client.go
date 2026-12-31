@@ -207,7 +207,7 @@ func (c *KubernetesDeploymentClient) doJSON(req *http.Request, want int, out any
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != want {
-		return responseError(resp)
+		return c.responseError(resp)
 	}
 	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
 		resp.Body.Close()
@@ -228,7 +228,7 @@ func (c *KubernetesDeploymentClient) do(req *http.Request, want ...int) error {
 			return nil
 		}
 	}
-	return responseError(resp)
+	return c.responseError(resp)
 }
 
 func (c *KubernetesDeploymentClient) send(req *http.Request) (*http.Response, error) {
@@ -254,8 +254,12 @@ func (c *KubernetesDeploymentClient) dropSharedClient() {
 	}
 }
 
-func responseError(resp *http.Response) error {
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+func (c *KubernetesDeploymentClient) responseError(resp *http.Response) error {
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if err != nil {
+		resp.Body.Close()
+		c.dropSharedClient()
+	}
 	body := strings.TrimSpace(string(raw))
 	if body == "" {
 		body = resp.Status
