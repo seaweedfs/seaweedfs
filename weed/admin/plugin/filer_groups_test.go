@@ -89,7 +89,7 @@ func TestDetectionOfVolumesAsksOnce(t *testing.T) {
 	require.Len(t, asked, 1)
 }
 
-// Groups that a detection had no time for come first in the next one.
+// Groups that a detection had not enough time for come first in the next one.
 func TestDetectionResumesWithTheGroupItMissed(t *testing.T) {
 	p, err := New(Options{})
 	require.NoError(t, err)
@@ -112,9 +112,33 @@ func TestDetectionResumesWithTheGroupItMissed(t *testing.T) {
 
 	_, err = p.RunDetectionWithReport(t.Context(), "s3_lifecycle", groups, 10)
 	require.NoError(t, err)
+	require.Equal(t, "g2", <-asked)
 	require.Equal(t, "g3", <-asked)
 	require.Equal(t, "g4", <-asked)
 	require.Equal(t, "g1", <-asked)
+}
+
+func TestDetectionInterruptedInOneFilerGroup(t *testing.T) {
+	for _, tc := range []struct{ interrupted, next string }{
+		{"g1", "g2"}, // it had all the time there is
+		{"g3", "g3"}, // the last one
+	} {
+		p, err := New(Options{})
+		require.NoError(t, err)
+		defer p.Shutdown()
+		session := newDetectorSession(p, "worker-a", "s3_lifecycle")
+		ctx, cancel := context.WithCancel(t.Context())
+		answerDetections(t, p, session, func(request *plugin_pb.RunDetectionRequest) (*plugin_pb.DetectionComplete, []*plugin_pb.JobProposal) {
+			if request.ClusterContext.FilerGroup == tc.interrupted {
+				cancel()
+				time.Sleep(100 * time.Millisecond) // the admin gives up first
+			}
+			return &plugin_pb.DetectionComplete{Success: true}, nil
+		})
+		groups := contextOfFilerGroups("g1", "g2", "g3")
+		_, _ = p.RunDetectionWithReport(ctx, "s3_lifecycle", groups, 10)
+		require.Equal(t, tc.next, p.filerGroupsInTurn("s3_lifecycle", groups)[0], "after an interrupted %s", tc.interrupted)
+	}
 }
 
 func TestSkippedOnlyIfEveryFilerGroupIs(t *testing.T) {
@@ -263,4 +287,39 @@ func TestDetectionTimeoutFreesTheDetector(t *testing.T) {
 	p.detectorLeaseMu.Lock()
 	defer p.detectorLeaseMu.Unlock()
 	require.Empty(t, p.detectorLeases["s3_lifecycle"])
+}
+
+// The last heartbeat of a stuck detector may be older than what it is stuck in.
+func TestNextFilerGroupGoesToAnIdleDetector(t *testing.T) {
+	p, err := New(Options{})
+	require.NoError(t, err)
+	defer p.Shutdown()
+	require.NoError(t, p.store.SaveDescriptor("s3_lifecycle", &plugin_pb.JobTypeDescriptor{
+		JobType:              "s3_lifecycle",
+		AdminRuntimeDefaults: &plugin_pb.AdminRuntimeDefaults{Enabled: true, DetectionTimeoutSeconds: 1},
+	}))
+	stuck := make(chan struct{})
+	defer close(stuck)
+	asked := map[string]<-chan string{}
+	for _, workerID := range []string{"worker-a", "worker-b"} {
+		session := newDetectorSession(p, workerID, "s3_lifecycle")
+		p.registry.UpdateHeartbeat(workerID, &plugin_pb.WorkerHeartbeat{WorkerId: workerID, DetectionSlotsTotal: 1})
+		asked[workerID] = answerDetections(t, p, session, func(request *plugin_pb.RunDetectionRequest) (*plugin_pb.DetectionComplete, []*plugin_pb.JobProposal) {
+			if request.ClusterContext.FilerGroup == "g1" {
+				<-stuck
+			}
+			return &plugin_pb.DetectionComplete{Success: true}, nil
+		})
+	}
+	p.setDetectorLease("s3_lifecycle", "worker-a") // a tie picks it again
+	report, err := p.RunDetectionWithReport(t.Context(), "s3_lifecycle", contextOfFilerGroups("g1", "g2", "g3"), 10)
+	require.NoError(t, err)
+	require.Contains(t, report.Complete.ErrorMessage, `filer group "g1"`)
+	require.NotContains(t, report.Complete.ErrorMessage, `filer group "g2"`)
+	require.Len(t, asked["worker-a"], 1)
+	require.Len(t, asked["worker-b"], 2)
+
+	p.registry.UpdateHeartbeat("worker-a", &plugin_pb.WorkerHeartbeat{WorkerId: "worker-a", DetectionSlotsTotal: 1})
+	worker, _ := p.registry.Get("worker-a")
+	require.Equal(t, 1, availableDetectionSlots(worker, worker.Capabilities["s3_lifecycle"]), "the worker says that it is idle again")
 }

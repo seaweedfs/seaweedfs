@@ -108,11 +108,13 @@ func (r *Plugin) runDetectionPerFilerGroup(
 	var found [][]*plugin_pb.JobProposal
 	var errs []error
 	scanned, skipped := 0, 0
-	next := ""
+	next, interrupted := "", false
 	for i, filerGroup := range filerGroups {
 		if ctx.Err() != nil {
 			errs = append(errs, fmt.Errorf("%d of %d filer groups not scanned: %w", len(filerGroups)-i, len(filerGroups), ctx.Err()))
-			next = filerGroup
+			if !interrupted {
+				next = filerGroup
+			}
 			break
 		}
 		narrowed, err := clusterContextOf(clusterContext, filerGroup)
@@ -138,8 +140,13 @@ func (r *Plugin) runDetectionPerFilerGroup(
 		}
 		merged.RequestID, merged.WorkerID = report.RequestID, report.WorkerID
 		if err != nil {
+			if ctx.Err() != nil && i > 0 {
+				// It had less time than the first one, which had all there is.
+				next, interrupted = filerGroup, true
+			}
 			if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
 				// The worker may still be busy with this group.
+				r.registry.DetectionTimedOut(report.WorkerID)
 				r.clearDetectorLease(jobType, report.WorkerID)
 			}
 			errs = append(errs, fmt.Errorf("filer group %q: %w", filerGroup, err))
@@ -195,7 +202,7 @@ func interleave(found [][]*plugin_pb.JobProposal) (proposals []*plugin_pb.JobPro
 }
 
 // filerGroupsInTurn lists the groups, starting with the one that the last
-// detection did not get to.
+// detection did not get to or not finish.
 func (r *Plugin) filerGroupsInTurn(jobType string, clusterContext *plugin_pb.ClusterContext) []string {
 	var filerGroups []string
 	for _, nodes := range clusterContext.FilerGroups {
