@@ -37,4 +37,15 @@ func TestListClusterNodesOfAllFilerGroups(t *testing.T) {
 	if filer := ms.GetOneFiler(""); filer != "" {
 		t.Errorf("a filer %q for a group without one", filer)
 	}
+
+	ms.Cluster.AddClusterNode("g1", cluster.FilerType, "", "", "f3:8888", "v")
+	ms.Cluster.AddClusterNode("g1", cluster.FilerType, "", "", "f4:8888", "v")
+	for range 20 {
+		if two := list(&master_pb.ListClusterNodesRequest{FilerGroup: "g1", Limit: 2}); len(two) != 2 {
+			t.Fatalf("limit 2 of 3 filers: %v", two)
+		}
+		if each := list(&master_pb.ListClusterNodesRequest{AllFilerGroups: true, Limit: 1}); len(each) != 2 || each["f2:8888"] != "g2" {
+			t.Fatalf("limit 1 of each group: %v", each)
+		}
+	}
 }
