@@ -102,7 +102,11 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 		// Check unix permission bits for the requested access mode. With
 		// default_permissions the kernel already enforced them before this
 		// open, so the check (and its supplementary-group lookup) is redundant.
-		if mask := openFlagsToAccessMask(flags); !wfs.option.DefaultPermissions && mask != 0 {
+		mask := openFlagsToAccessMask(flags)
+		if wfs.option.DefaultPermissions {
+			mask = 0
+		}
+		if mask != 0 {
 			owner, group, mode, ok := wfs.accessPermissions(existingFh, entry)
 			if ok && !hasAccess(uid, gid, owner, group, mode, mask) {
 				if answer != nil {
@@ -148,6 +152,14 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 			// Another opener created the handle while our lookup was in flight;
 			// install only state that provably improves on what it holds.
 			fileHandle.installAckedEntry(entry, entryVersionTsNs.tsNs, entryVersionTsNs.signature)
+		}
+		if existed && mask != 0 {
+			// The handle may have gone on with another client's file since the
+			// check above. joinCreatedFile sees this open from here on.
+			if owner, group, mode, ok := wfs.accessPermissions(fileHandle, nil); ok && !hasAccess(uid, gid, owner, group, mode, mask) {
+				wfs.ReleaseHandle(openFh)
+				return nil, 0, fuse.EACCES
+			}
 		}
 		// A peer's rename may have taken the name off the inode since it was
 		// read, when a handle at the new name keeps the file: the kernel looks

@@ -535,9 +535,13 @@ func TestCreateThatDoesNotAppendToAnotherClientsFile(t *testing.T) {
 				if tc.setup != nil {
 					tc.setup(t, wfs, fh, fake)
 				}
-				size := int(filer.FileSize(fh.GetEntry().GetEntry()))
+				made := proto.Clone(fh.GetEntry().GetEntry()).(*filer_pb.Entry)
+				size := int(filer.FileSize(made))
 				if code := flushNewLog(wfs, fh); code != fuse.EIO {
 					t.Fatalf("flush = %v, want EIO", code)
+				}
+				if a, b := fh.GetEntry().GetEntry().Attributes, made.Attributes; a.Uid != b.Uid || a.Gid != b.Gid || a.FileMode != b.FileMode {
+					t.Fatalf("the handle has the owner and mode of %v, want still those of %v", a, b)
 				}
 				if got := fake.entry(); !proto.Equal(got, tc.peer) {
 					t.Fatalf("stored %v, want what was there: %v", got, tc.peer)
@@ -602,4 +606,66 @@ func TestCreateWhoseAnswerWasLostIsNotAppendedAgain(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Another program opens the new log while its flush goes over to the other client's
+// file, which that program may not read.
+func TestOpenWhileANewFileGoesOverToAnotherClients(t *testing.T) {
+	private := peerLog(func(e *filer_pb.Entry) { e.Attributes.FileMode = 0o600 })
+	setup := func(t *testing.T) (*WFS, *FileHandle, *appendFiler) {
+		wfs := newInvalidateTestWFS(t)
+		fake := attachAppendFiler(t, wfs)
+		fake.stored = proto.Clone(private).(*filer_pb.Entry)
+		fh := openNewLog(t, wfs, newLogFlags, ownRecord)
+		fh.UpdateEntry(func(e *filer_pb.Entry) { e.Attributes.FileMode = 0o644 })
+		return wfs, fh, fake
+	}
+
+	t.Run("the open checks once more when it is in the handle", func(t *testing.T) {
+		wfs, fh, fake := setup(t)
+		lookup := lookupSupplementaryGroupIDs
+		t.Cleanup(func() {
+			lookupSupplementaryGroupIDs = lookup
+			clearSupplementaryGroupCache()
+		})
+		clearSupplementaryGroupCache()
+		var once sync.Once
+		lookupSupplementaryGroupIDs = func(uint32) ([]string, error) { // during the first check
+			once.Do(func() {
+				if code := flushNewLog(wfs, fh); code != fuse.OK {
+					t.Errorf("flush = %v, want OK", code)
+				}
+			})
+			return nil, nil
+		}
+		if _, _, code := wfs.AcquireHandle(context.Background(), fh.inode, syscall.O_RDONLY, 3000, 3000); code != fuse.EACCES {
+			t.Fatalf("open = %v, want EACCES", code)
+		}
+		wantAppendedTo(t, fh, fake, private, len(ownRecord))
+	})
+
+	// With the map locked in turns, the flush stops at its look for other opens.
+	t.Run("the mode is in place before the look for opens", func(t *testing.T) {
+		inPlace := false
+		for try := 0; try < 20 && !inPlace; try++ {
+			wfs, fh, _ := setup(t)
+			flushed := make(chan fuse.Status, 1)
+			go func() { flushed <- flushNewLog(wfs, fh) }()
+			for len(flushed) == 0 {
+				wfs.fhMap.Lock()
+				time.Sleep(200 * time.Microsecond)
+				fh.entry.RLock()
+				a := fh.entry.Attributes
+				inPlace = inPlace || a.FileMode&0o777 == 0o600 && a.Inode == fh.inode
+				fh.entry.RUnlock()
+				wfs.fhMap.Unlock()
+			}
+			if code := <-flushed; code != fuse.OK {
+				t.Fatalf("flush = %v, want OK", code)
+			}
+		}
+		if !inPlace {
+			t.Fatal("an open after the look for opens is checked by the mode of the file made here")
+		}
+	})
 }

@@ -243,8 +243,16 @@ func (wfs *WFS) joinCreatedFile(ctx context.Context, fh *FileHandle, dir, name s
 		return false, nil
 	}
 	// The owner and the mode of the file made here admitted the other opens: that
-	// file must admit them all as well.
+	// file must admit them all as well. Its own are in place before the look for
+	// opens: one that comes later is checked by them (AcquireHandle).
+	setOwner := func(a *filer_pb.FuseAttributes) {
+		fh.UpdateEntry(func(e *filer_pb.Entry) {
+			e.Attributes.Uid, e.Attributes.Gid, e.Attributes.FileMode = a.Uid, a.Gid, a.FileMode
+		})
+	}
+	setOwner(is)
 	if wfs.fhMap.hasOtherOpen(fh) && (pending&owners != 0 || is.Uid != made.Uid || is.Gid != made.Gid || made.FileMode&^is.FileMode&0o777 != 0) {
+		setOwner(made)
 		return false, nil
 	}
 	glog.V(1).Infof("content flush %s: another client has made this file since the open, appending to it", path)
