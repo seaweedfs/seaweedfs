@@ -263,7 +263,9 @@ func SetAllowBackslashInObjectKey(allow bool) {
 // segment, or embed a NUL byte. Such keys are collapsed by filepath.Join
 // inside the filer and would escape the bucket directory, so they must not
 // reach the gRPC layer. Keys inside the bucket's multipart staging folder
-// are rejected too: its parts belong to the multipart APIs.
+// are rejected too: its parts belong to the multipart APIs. So is a key of
+// slashes alone. Normalization leaves nothing of it, and the path of the bucket
+// itself would stand for the object.
 // Gorilla mux URL-decodes captured vars before this runs, so `%2e%2e` is
 // already `..` here.
 func IsValidObjectKey(object string) bool {
@@ -276,7 +278,11 @@ func IsValidObjectKey(object string) bool {
 	if !allowBackslashInObjectKey.Load() {
 		object = strings.ReplaceAll(object, "\\", "/")
 	}
-	segments := strings.Split(strings.TrimLeft(object, "/"), "/")
+	object = strings.TrimLeft(object, "/")
+	if object == "" {
+		return false
+	}
+	segments := strings.Split(object, "/")
 	if segments[0] == MultipartUploadsFolder {
 		return false
 	}
