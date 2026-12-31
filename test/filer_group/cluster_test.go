@@ -202,21 +202,26 @@ func (c *cluster) logTail(name string) string {
 // shell runs a script in weed shell and returns what it prints, and the error
 // it ends with.
 func (c *cluster) shell(group, script string) string {
-	return c.runShell(script, "-filerGroup="+group)
+	output, err := c.runShell(script, "-filerGroup="+group)
+	if err != nil {
+		return output + "\n" + err.Error()
+	}
+	return output
 }
 
+// shellAt runs a script that has to succeed on one filer.
 func (c *cluster) shellAt(s *server, script string) string {
-	return c.runShell(script, "-filerGroup="+s.group, "-filer="+s.address)
+	c.t.Helper()
+	output, err := c.runShell(script, "-filerGroup="+s.group, "-filer="+s.address)
+	require.NoError(c.t, err, "%s on %s: %s", script, s.name, output)
+	return output
 }
 
-func (c *cluster) runShell(script string, args ...string) string {
+func (c *cluster) runShell(script string, args ...string) (string, error) {
 	cmd := exec.Command(c.weed, append([]string{"-config_dir=" + filepath.Join(c.dir, "config"), "shell", "-master=" + c.master}, args...)...)
 	cmd.Stdin = strings.NewReader(script + "\nexit\n")
 	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return string(output) + "\n" + err.Error()
-	}
-	return string(output)
+	return string(output), err
 }
 
 // startAdmin starts one admin server and one worker for the whole cluster.

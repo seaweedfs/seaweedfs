@@ -5,6 +5,7 @@ package filer_group
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 	"github.com/stretchr/testify/require"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -194,9 +196,10 @@ func TestFilerGroups(t *testing.T) {
 	t.Run("volume.fsck and the metadata logs of each filer", func(t *testing.T) {
 		// The filers of west and of the default group wrote theirs when they stopped.
 		require.Subset(t, collections(c), []string{"_meta", "west__meta"})
-		c.shell("", "lock\nvolume.fsck -reallyDeleteFromVolume -forcePurging -cutoffTimeAgo=1s -collection=_meta,east__meta,west__meta\nunlock")
+		output, err := c.runShell("lock\nvolume.fsck -reallyDeleteFromVolume -forcePurging -cutoffTimeAgo=1s -collection=_meta,east__meta,west__meta\nunlock", "-filerGroup=")
+		require.NoError(t, err, output)
 		for _, s := range c.of("west") {
-			require.NotContains(t, c.shellAt(s, "fs.tree /topics/.system/log"), " 0 files", s.name)
+			require.Regexp(t, `directories, [1-9]\d* files`, c.shellAt(s, "fs.tree /topics/.system/log"), s.name)
 			output := c.shellAt(s, "lock\nvolume.fsck -findMissingChunksInFiler -cutoffTimeAgo=1s\nunlock")
 			require.NotContains(t, output, "/topics/.system/log/", "%s lost chunks", s.name)
 		}
@@ -276,10 +279,11 @@ func TestFilerGroups(t *testing.T) {
 		run := c.runJobs("admin_script")
 		require.Equal(t, 1, run.Success, c.logTail("worker"))
 		for _, s := range c.of("east") {
-			require.Eventually(t, func() bool { return putFails(s) }, time.Minute, 50*time.Millisecond, "%s is over its quota", s.name)
+			require.Eventually(t, func() bool { return isReadOnly(s) }, time.Minute, 50*time.Millisecond, "%s is over its quota", s.name)
+			waitFor(t, c, "east", "cat.jpg", contentOf("east", "cat.jpg"))
 		}
 		for _, group := range []string{"", "west"} {
-			require.False(t, putFails(c.of(group)[0]), "group %q is within its quota", group)
+			put(t, c.of(group)[0], "probe", "x")
 		}
 	})
 
@@ -313,18 +317,55 @@ func TestFilerGroups(t *testing.T) {
 	})
 
 	t.Run("volume jobs run once", func(t *testing.T) {
-		var found struct {
-			Error string `json:"error"`
+		// Most of what the volumes of this bucket hold is garbage.
+		west := c.of("west")[0]
+		for i := range 20 {
+			key := fmt.Sprint("garbage", i)
+			put(t, west, key, strings.Repeat(contentOf("west", key), 20))
+			_, err := west.s3.DeleteObject(context.Background(), &s3.DeleteObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)})
+			require.NoError(t, err)
 		}
-		c.admin("", http.MethodPost, "/api/plugin/job-types/vacuum/detect", map[string]any{}, &found)
-		require.Empty(t, found.Error)
+
+		var found struct {
+			Error     string `json:"error"`
+			Total     int    `json:"total_proposals"`
+			Proposals []struct {
+				Parameters map[string]struct {
+					Value string `json:"int64_value"`
+				} `json:"parameters"`
+			} `json:"proposals"`
+		}
+		require.Eventually(t, func() bool {
+			c.admin("", http.MethodPost, "/api/plugin/job-types/vacuum/detect", map[string]any{}, &found)
+			require.Empty(t, found.Error)
+			return found.Total > 0
+		}, time.Minute, 500*time.Millisecond, "the master learns of the garbage with a heartbeat")
+		require.Len(t, found.Proposals, found.Total)
+		seen := map[string]bool{}
+		for _, proposal := range found.Proposals {
+			volume := proposal.Parameters["volume_id"].Value
+			require.NotEmpty(t, volume)
+			require.False(t, seen[volume], "volume %s is proposed twice", volume)
+			seen[volume] = true
+		}
+
+		run := c.runJobs("vacuum")
+		require.Empty(t, run.Problem)
+		require.Equal(t, 0, run.Errors, c.logTail("worker"))
+		require.Positive(t, run.Success)
+		require.Equal(t, run.Detected, run.Success)
+		for _, group := range groups {
+			waitFor(t, c, group, "cat.jpg", contentOf(group, "cat.jpg"))
+		}
 	})
 }
 
-func putFails(s *server) bool {
+// isReadOnly tells whether the gateway refuses a write as it does over the quota.
+func isReadOnly(s *server) bool {
 	_, err := s.s3.PutObject(context.Background(), &s3.PutObjectInput{Bucket: aws.String(bucket), Key: aws.String("probe"), Body: strings.NewReader("x")},
 		func(o *s3.Options) { o.Retryer = aws.NopRetryer{} })
-	return err != nil
+	var apiErr smithy.APIError
+	return errors.As(err, &apiErr) && apiErr.ErrorCode() == "AccessDenied"
 }
 
 func waitGone(t *testing.T, servers []*server, key string) {
