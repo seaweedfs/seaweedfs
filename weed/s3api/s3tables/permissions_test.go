@@ -924,28 +924,6 @@ func TestPrincipalNamingTheCallersArnGrants(t *testing.T) {
 	}
 }
 
-// A statement that names a role names the sessions of the role.
-func TestPrincipalNamingARoleIsForItsSessions(t *testing.T) {
-	bucket := "arn:aws:s3tables:us-east-1:000000000000:bucket/b"
-	session := &PolicyContext{PrincipalArn: "arn:aws:sts::000000000000:assumed-role/app/alice"}
-	for principal, want := range map[string]bool{
-		"arn:aws:iam:::role/app":             true,
-		"arn:aws:iam::000000000000:role/app": true,
-		"arn:aws:iam:::role/other":           false,
-		"arn:aws:iam::111111111111:role/app": false,
-	} {
-		allow := `{"Statement":[{"Effect":"Allow","Principal":{"AWS":"` + principal + `"},"Action":"s3tables:GetTable","Resource":"*"}]}`
-		if got := CheckPermissionWithContext("GetTable", "alice-session", "owner", allow, bucket, session); got != want {
-			t.Errorf("Allow for %s: got %v, want %v", principal, got, want)
-		}
-		deny := strings.Replace(allow, `[`, `[{"Effect":"Allow","Principal":"*","Action":"s3tables:GetTable","Resource":"*"},`, 1)
-		deny = strings.Replace(deny, `{"Effect":"Allow","Principal":{`, `{"Effect":"Deny","Principal":{`, 1)
-		if got := CheckPermissionWithContext("GetTable", "alice-session", "owner", deny, bucket, session); got == want {
-			t.Errorf("Deny for %s: got %v, want %v", principal, got, !want)
-		}
-	}
-}
-
 // A service wildcard administers only its own service: s3tables:* satisfies
 // the admin and identity grants for table operations but must not reach an
 // s3vectors operation.

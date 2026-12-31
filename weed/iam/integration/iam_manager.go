@@ -1658,6 +1658,14 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 		Resource:       request.Resource,
 		RequestContext: request.RequestContext,
 	}
+	if m.stsService != nil {
+		if sessionInfo != nil {
+			evalCtx.SessionOwners = m.stsService.SessionOwners(sessionInfo)
+		} else {
+			// The principal of an OIDC token used as is, is its role.
+			evalCtx.SessionOwners = m.stsService.RoleARNs(request.Principal)
+		}
+	}
 
 	// Ensure RequestContext exists and populate with principal info
 	if evalCtx.RequestContext == nil {

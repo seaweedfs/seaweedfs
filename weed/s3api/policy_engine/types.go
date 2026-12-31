@@ -13,7 +13,6 @@ import (
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
-	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
 	s3const "github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
 )
@@ -420,10 +419,13 @@ const (
 
 // PolicyEvaluationArgs contains the arguments for policy evaluation
 type PolicyEvaluationArgs struct {
-	Action     string
-	Resource   string
-	Principal  string
-	Conditions map[string][]string
+	Action    string
+	Resource  string
+	Principal string
+	// SessionOwners are the ARNs of the role or the user whose session the
+	// principal is. A statement for one of them is for the session as well.
+	SessionOwners []string
+	Conditions    map[string][]string
 	// ObjectEntry is the object's metadata from entry.Extended.
 	// Used for evaluating conditions like s3:ExistingObjectTag/<tag-key>.
 	// Tags are stored with s3_constants.AmzObjectTaggingPrefix (X-Amz-Tagging-) prefix.
@@ -950,8 +952,8 @@ func (cs *CompiledStatement) EvaluateStatement(args *PolicyEvaluationArgs) bool 
 
 	// Principal / NotPrincipal (mutually exclusive per AWS): NotPrincipal makes
 	// the statement apply to everyone EXCEPT the named principals; a plain
-	// Principal requires a match, of the principal or, for a session, of its role.
-	// Both static matchers and dynamic (policy-variable) patterns are honored.
+	// Principal requires a match, of the principal or of whose session it is. Both
+	// static matchers and dynamic (policy-variable) patterns are honored.
 	if len(cs.NotPrincipalMatchers) > 0 || len(cs.DynamicNotPrincipalPatterns) > 0 {
 		if cs.matchesPrincipalSet(args, args.Principal, cs.NotPrincipalMatchers, cs.DynamicNotPrincipalPatterns) {
 			return false
@@ -960,7 +962,7 @@ func (cs *CompiledStatement) EvaluateStatement(args *PolicyEvaluationArgs) bool 
 		matches := func(principal string) bool {
 			return cs.matchesPrincipalSet(args, principal, cs.PrincipalMatchers, cs.DynamicPrincipalPatterns)
 		}
-		if !matches(args.Principal) && !slices.ContainsFunc(utils.SessionRoleARNs(args.Principal), matches) {
+		if !matches(args.Principal) && !slices.ContainsFunc(args.SessionOwners, matches) {
 			return false
 		}
 	}

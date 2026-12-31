@@ -3,8 +3,10 @@ package integration
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
+	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -247,41 +249,50 @@ func TestTrustPolicyPlainStringPrincipal(t *testing.T) {
 	}
 }
 
-// A role can trust another one: the sessions of that role may assume it. A bucket
-// policy that names a role is for its sessions as well.
-func TestPolicyNamesTheRoleOfASession(t *testing.T) {
+// To a trust policy and to a bucket policy, a session is the role or the user that it
+// was issued for. Its principal does not tell: a user has one like that of a role with
+// the same name.
+func TestPolicyNamesTheOwnerOfASession(t *testing.T) {
 	m := setupIntegratedIAMSystem(t)
 	ctx := context.Background()
-	const session, target = "arn:aws:sts::000000000000:assumed-role/S3ReadOnlyRole/alice", "arn:aws:iam:::role/Target"
+	const principal, role, user = "arn:aws:sts::000000000000:assumed-role/S3ReadOnlyRole/alice", "arn:aws:iam::000000000000:role/S3ReadOnlyRole", "arn:aws:iam::000000000000:user/S3ReadOnlyRole"
+	aws := func(names ...interface{}) map[string]interface{} { return map[string]interface{}{"AWS": names} }
 	for _, tc := range []struct {
-		name      string
-		principal interface{}
-		caller    string
-		want      bool
+		name            string
+		principal       interface{}
+		toRole, toUsers bool // is it for the session of the role, and for that of the user
 	}{
-		{"role as the IAM API returns it", map[string]interface{}{"AWS": "arn:aws:iam:::role/S3ReadOnlyRole"}, session, true},
-		{"role with the account", map[string]interface{}{"AWS": "arn:aws:iam::000000000000:role/S3ReadOnlyRole"}, session, true},
-		{"list with the role", map[string]interface{}{"AWS": []interface{}{"arn:aws:iam:::role/Other", "arn:aws:iam:::role/S3ReadOnlyRole"}}, session, true},
-		{"role as a plain string", "arn:aws:iam:::role/S3ReadOnlyRole", session, true},
-		{"session", map[string]interface{}{"AWS": session}, session, true},
-		{"another role", map[string]interface{}{"AWS": "arn:aws:iam:::role/Other"}, session, false},
-		{"role of another account", map[string]interface{}{"AWS": "arn:aws:iam::111111111111:role/S3ReadOnlyRole"}, session, false},
-		{"federated principal with the name of the role", map[string]interface{}{"Federated": "arn:aws:iam:::role/S3ReadOnlyRole"}, session, false},
-		{"user with the name of the role", map[string]interface{}{"AWS": "arn:aws:iam:::role/S3ReadOnlyRole"}, "arn:aws:iam::000000000000:user/S3ReadOnlyRole", false},
+		{"role as the IAM API returns it", map[string]interface{}{"AWS": "arn:aws:iam:::role/S3ReadOnlyRole"}, true, false},
+		{"role with the account", aws(role), true, false},
+		{"list with the role", aws("arn:aws:iam:::role/Other", "arn:aws:iam:::role/S3ReadOnlyRole"), true, false},
+		{"role as a plain string", "arn:aws:iam:::role/S3ReadOnlyRole", true, false},
+		{"another role", aws("arn:aws:iam:::role/Other"), false, false},
+		{"role of another account", aws("arn:aws:iam::111111111111:role/S3ReadOnlyRole"), false, false},
+		{"federated principal with the name of the role", map[string]interface{}{"Federated": "arn:aws:iam:::role/S3ReadOnlyRole"}, false, false},
+		{"user", aws(user), false, true},
+		{"session", aws(principal), true, true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			require.NoError(t, m.CreateRole(ctx, "", "Target", &RoleDefinition{TrustPolicy: &policy.PolicyDocument{Version: "2012-10-17", Statement: []policy.Statement{{
-				Effect: "Allow", Principal: tc.principal, Action: []string{"sts:AssumeRole"},
-			}}}}))
-			err := m.ValidateTrustPolicyForPrincipal(ctx, target, tc.caller)
-			assert.Equal(t, tc.want, err == nil, "%v", err)
+		for issuedFor, want := range map[string]bool{role: tc.toRole, user: tc.toUsers} {
+			t.Run(tc.name+" and a session of "+issuedFor, func(t *testing.T) {
+				require.NoError(t, m.CreateRole(ctx, "", "Target", &RoleDefinition{TrustPolicy: &policy.PolicyDocument{Version: "2012-10-17", Statement: []policy.Statement{{
+					Effect: "Allow", Principal: tc.principal, Action: []string{"sts:AssumeRole"},
+				}}}}))
+				caller := sts.WithCallerSession(ctx, &sts.SessionInfo{RoleArn: issuedFor, Principal: principal})
+				err := m.ValidateTrustPolicyForPrincipal(caller, "arn:aws:iam:::role/Target", principal)
+				assert.Equal(t, want, err == nil, "%v", err)
 
-			require.NoError(t, m.CreatePolicy(ctx, "", "bucket-policy:guarded", &policy.PolicyDocument{Version: "2012-10-17", Statement: []policy.Statement{{
-				Effect: "Deny", Principal: tc.principal, Action: []string{"s3:GetObject"}, Resource: []string{"arn:aws:s3:::guarded/*"},
-			}}}))
-			allowed, err := m.IsActionAllowed(ctx, &ActionRequest{Principal: tc.caller, Action: "s3:GetObject", Resource: "arn:aws:s3:::guarded/key", PolicyNames: []string{"S3ReadOnlyPolicy"}})
-			require.NoError(t, err)
-			assert.Equal(t, !tc.want, allowed, "with a Deny in the bucket policy")
-		})
+				require.NoError(t, m.CreatePolicy(ctx, "", "bucket-policy:guarded", &policy.PolicyDocument{Version: "2012-10-17", Statement: []policy.Statement{{
+					Effect: "Deny", Principal: tc.principal, Action: []string{"s3:GetObject"}, Resource: []string{"arn:aws:s3:::guarded/*"},
+				}}}))
+				sessionId, err := sts.GenerateSessionId()
+				require.NoError(t, err)
+				token, err := m.stsService.GetTokenGenerator().GenerateJWTWithClaims(sts.NewSTSSessionClaims(sessionId, m.stsService.Config.Issuer, time.Now().Add(time.Hour)).
+					WithSessionName("alice").WithRoleInfo(issuedFor, principal, principal))
+				require.NoError(t, err)
+				allowed, err := m.IsActionAllowed(ctx, &ActionRequest{Principal: principal, Action: "s3:GetObject", Resource: "arn:aws:s3:::guarded/key", SessionToken: token, PolicyNames: []string{"S3ReadOnlyPolicy"}})
+				require.NoError(t, err)
+				assert.Equal(t, !want, allowed, "with a Deny in the bucket policy")
+			})
+		}
 	}
 }

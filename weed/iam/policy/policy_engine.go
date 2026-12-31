@@ -176,6 +176,10 @@ type EvaluationContext struct {
 
 	// RequestContext contains additional request information
 	RequestContext map[string]interface{} `json:"requestContext,omitempty"`
+
+	// SessionOwners are the ARNs of the role or the user whose session the
+	// principal is. A statement for one of them is for the session as well.
+	SessionOwners []string `json:"sessionOwners,omitempty"`
 }
 
 // contextValue returns the value of a condition key, read only under the
@@ -783,10 +787,10 @@ func (e *PolicyEngine) matchesPrincipal(principal interface{}, evalCtx *Evaluati
 
 		// For non-wildcard string principals, we'd need specific matching logic
 		// For now, treat as a match if it equals the principal in context, or
-		// its role if that is a session
+		// whose session that is
 		if contextPrincipal, exists := evalCtx.RequestContext["principal"]; exists {
 			if contextPrincipalStr, ok := contextPrincipal.(string); ok {
-				return principalStr == contextPrincipalStr || slices.Contains(utils.SessionRoleARNs(contextPrincipalStr), principalStr)
+				return principalStr == contextPrincipalStr || slices.Contains(evalCtx.SessionOwners, principalStr)
 			}
 		}
 		return false
@@ -800,7 +804,7 @@ func (e *PolicyEngine) matchesPrincipal(principal interface{}, evalCtx *Evaluati
 			contextKey := getPrincipalContextKey(principalType)
 
 			if !e.evaluatePrincipalValue(principalValue, evalCtx, contextKey) &&
-				!(principalType == "AWS" && namesSessionRole(principalValue, evalCtx)) {
+				!(principalType == "AWS" && namesSessionOwner(principalValue, evalCtx)) {
 				return false
 			}
 		}
@@ -811,20 +815,19 @@ func (e *PolicyEngine) matchesPrincipal(principal interface{}, evalCtx *Evaluati
 	return false
 }
 
-// namesSessionRole reports whether an AWS principal of a statement is the role of the
-// session in the evaluation context, or a list with it.
-func namesSessionRole(principalValue interface{}, evalCtx *EvaluationContext) bool {
-	principal, _ := evalCtx.RequestContext["aws:PrincipalArn"].(string)
-	roles := utils.SessionRoleARNs(principal)
+// namesSessionOwner reports whether an AWS principal of a statement is the role or the
+// user whose session the request is made with, or a list with it.
+func namesSessionOwner(principalValue interface{}, evalCtx *EvaluationContext) bool {
+	isOwner := func(name string) bool { return slices.Contains(evalCtx.SessionOwners, name) }
 	switch principals := principalValue.(type) {
 	case string:
-		return slices.Contains(roles, principals)
+		return isOwner(principals)
 	case []string:
-		return slices.ContainsFunc(principals, func(name string) bool { return slices.Contains(roles, name) })
+		return slices.ContainsFunc(principals, isOwner)
 	case []interface{}:
 		return slices.ContainsFunc(principals, func(principal interface{}) bool {
 			name, ok := principal.(string)
-			return ok && slices.Contains(roles, name)
+			return ok && isOwner(name)
 		})
 	}
 	return false
