@@ -206,6 +206,10 @@ func TestFilerGroups(t *testing.T) {
 	})
 
 	c.startAdmin()
+	// The jobs run when the test says so. One the scheduler is running already is skipped.
+	for _, jobType := range []string{"s3_lifecycle", "vacuum"} {
+		c.admin("", http.MethodPut, "/api/plugin/job-types/"+jobType+"/config", map[string]any{"admin_runtime": map[string]any{"enabled": false}}, nil)
+	}
 
 	t.Run("admin pages of each group", func(t *testing.T) {
 		var list struct {
@@ -380,10 +384,14 @@ func waitGone(t *testing.T, servers []*server, key string) {
 
 func backdate(t *testing.T, s *server, dir, name string) {
 	t.Helper()
-	resp, err := s.files.LookupDirectoryEntry(context.Background(), &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
-	require.NoError(t, err)
+	var resp *filer_pb.LookupDirectoryEntryResponse
+	require.Eventually(t, func() bool {
+		var err error
+		resp, err = s.files.LookupDirectoryEntry(context.Background(), &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
+		return err == nil
+	}, time.Minute, 50*time.Millisecond, "%s/%s is not on %s, whose gateway may have used another filer", dir, name, s.name)
 	resp.Entry.Attributes.Mtime = time.Now().Add(-30 * 24 * time.Hour).Unix()
-	_, err = s.files.UpdateEntry(context.Background(), &filer_pb.UpdateEntryRequest{Directory: dir, Entry: resp.Entry})
+	_, err := s.files.UpdateEntry(context.Background(), &filer_pb.UpdateEntryRequest{Directory: dir, Entry: resp.Entry})
 	require.NoError(t, err)
 }
 
