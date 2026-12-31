@@ -273,8 +273,10 @@ impl WriteBuf {
         self.names.contains(path) && !self.replaced.contains(path)
     }
 
-    /// The names follow a rename here, also those below a directory.
-    fn renamed(&mut self, old: &str, new: &str) {
+    /// The names follow a rename here, also those below a directory. `replacements` is
+    /// the count before it, if there was a buffer: a mark made since can be of a copy
+    /// that was renamed.
+    fn renamed(&mut self, old: &str, new: &str, replacements: Option<u64>) {
         for n in std::mem::take(&mut self.names) {
             let Some(moved) = rekey_renamed(old, new, &n) else {
                 self.names.insert(n);
@@ -282,7 +284,7 @@ impl WriteBuf {
             };
             if self.replaced.remove(&n) {
                 self.replaced.insert(moved.clone());
-            } else {
+            } else if replacements == Some(self.replacements) {
                 self.replaced.remove(&moved);
             }
             self.names.insert(moved);
@@ -2431,6 +2433,10 @@ async fn handle_rename(
         Ok(file) => file,
         Err(reply) => return (reply, Vec::new()),
     };
+    let replacements: HashMap<_, _> = {
+        let bufs = st.bufs.lock().unwrap();
+        bufs.iter().map(|(f, b)| (*f, b.replacements)).collect()
+    };
     match st
         .client
         .rename(old_dir, old_name, new_dir, new_name, st.signature)
@@ -2439,8 +2445,8 @@ async fn handle_rename(
         Ok(()) => {
             drop_replaced(st, new, replaced);
             st.links.renamed(old, new);
-            for b in st.bufs.lock().unwrap().values_mut() {
-                b.renamed(old, new);
+            for (file, b) in st.bufs.lock().unwrap().iter_mut() {
+                b.renamed(old, new, replacements.get(file).copied());
             }
             (SwvfsReply::ok(req.tag), Vec::new())
         }
@@ -4283,7 +4289,7 @@ mod setattr_tests {
             new_parent_path: "/".to_string(),
             ..Default::default()
         };
-        invalidate::mark_replaced_name(&st.bufs, "/", &renamed);
+        invalidate::mark_replaced_name(&st.bufs, "/", &renamed, st.signature);
     }
 
     #[tokio::test]
@@ -4340,7 +4346,7 @@ mod setattr_tests {
                 .unwrap()
                 .get_mut(&original)
                 .unwrap()
-                .renamed("/a", "/c");
+                .renamed("/a", "/c", Some(0));
             filer.put("/a", None);
 
             // The original is still found by the name it had.
@@ -4353,6 +4359,59 @@ mod setattr_tests {
             let bufs = st.bufs.lock().unwrap();
             let names: Vec<_> = bufs.values().map(|b| b.names.clone()).collect();
             assert_eq!(names, [BTreeSet::from(["/c".to_string()])]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_copy_renamed_here_before_its_event_does_not_share_writes() {
+        for (old, new, from, to) in [("/a", "/c", "/a", "/c"), ("/d", "/e", "/d/a", "/e/a")] {
+            // Which events come before the rename is answered: of the copy, of the rename.
+            for during in [[false, false], [true, true], [false, true]] {
+                let (filer, client) = FakeFiler::serve(linked("f", "id"), |_| ()).await;
+                let mut st = state(client);
+                for name in [from, "/b"] {
+                    assert_eq!(ask(&mut st, OP_WRITE, name, b"B").await.error, 0);
+                }
+                let (from_dir, name) = split_path(from);
+                let (to_dir, new_name) = split_path(to);
+                filer.put(from, Some(linked(name, "other id")));
+                let signature = st.signature;
+                let bufs = st.bufs.clone();
+                let tell = move |directory: &str, old: &str, new_dir: &str, new: &str, by| {
+                    let ev = sw_client::filer_pb::EventNotification {
+                        old_entry: Some(linked(old, "other id")),
+                        new_entry: Some(linked(new, "other id")),
+                        new_parent_path: new_dir.to_string(),
+                        signatures: vec![by],
+                        ..Default::default()
+                    };
+                    invalidate::mark_replaced_name(&bufs, directory, &ev, signature);
+                };
+
+                let (is_renamed, answer) = filer.hold_next_rename();
+                let mut other = st.clone();
+                let renamed = tokio::spawn(async move {
+                    let req: SwvfsReq = unsafe { std::mem::zeroed() };
+                    handle_rename(&mut other, &req, old, new).await.0.error
+                });
+                is_renamed.await.unwrap();
+                filer.put(from, None);
+                filer.put(to, Some(linked(new_name, "other id")));
+                let tell_if = |now: [bool; 2]| {
+                    if now[0] {
+                        tell("/", "copy", from_dir, name, signature + 1);
+                    }
+                    if now[1] {
+                        tell(from_dir, name, to_dir, new_name, signature);
+                    }
+                };
+                tell_if(during);
+                answer.send(()).unwrap();
+                assert_eq!(renamed.await.unwrap(), 0);
+                tell_if(during.map(|told| !told));
+                assert_eq!(ask(&mut st, OP_WRITE, to, b"C").await.error, 0);
+                assert_eq!(names(&st), [["/b"], [to]], "{during:?}");
+            }
         }
     }
 
@@ -4550,11 +4609,11 @@ mod setattr_tests {
         let mut b = WriteBuf::from_entry(&linked("a", "id"), 1024);
         b.names = ["/a", "/b", "/d/c"].map(String::from).into();
         b.replaced = ["/a", "/d/c"].map(String::from).into();
-        b.renamed("/d", "/e");
-        b.renamed("/b", "/a");
+        b.renamed("/d", "/e", Some(0));
+        b.renamed("/b", "/a", Some(0));
         assert_eq!(b.names, ["/a", "/e/c"].map(String::from).into());
         assert_eq!(b.replaced, ["/e/c".to_string()].into());
-        b.renamed("/e/c", "/a");
+        b.renamed("/e/c", "/a", Some(0));
         assert!(!b.is_named("/a"));
     }
 

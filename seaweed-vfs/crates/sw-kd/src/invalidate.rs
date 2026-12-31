@@ -322,6 +322,7 @@ async fn follow(
                     if ev.old_entry.as_ref().is_some_and(|e| e.is_directory) {
                         dirs.numbers.clear(); // it may have another path now
                     }
+                    mark_replaced_name(bufs, &resp.directory, ev, signature);
                     if !ev.signatures.contains(&signature) && !unchanged {
                         // Another client's change. Evict our own read-entry
                         // cache BEFORE the kernel push: the kernel re-reads as
@@ -333,7 +334,6 @@ async fn follow(
                         // its entry before this event cannot re-store it after
                         // the eviction (store_if refuses).
                         read_entry.invalidate_all();
-                        mark_replaced_name(bufs, &resp.directory, ev);
                         // Push each affected inode; propagate a device-write
                         // failure for the same replay-not-drop reason.
                         for stale in invalidations(&resp.directory, ev) {
@@ -397,12 +397,22 @@ pub(crate) fn drop_saved(bufs: &WriteBufs, ino: u64) {
 }
 
 /// Another client can have put a copy, with the inode of the original, at a name of the
-/// original.
-pub(crate) fn mark_replaced_name(bufs: &WriteBufs, directory: &str, ev: &EventNotification) {
+/// original. A rename here, by `signature`, can have moved the copy before its event came.
+pub(crate) fn mark_replaced_name(
+    bufs: &WriteBufs,
+    directory: &str,
+    ev: &EventNotification,
+    signature: i32,
+) {
     let Some(entry) = ev.new_entry.as_ref() else {
         return;
     };
     let path = child_path(new_parent(directory, ev), &entry.name);
+    let old = ev.old_entry.as_ref();
+    let moved = old.is_some_and(|old| child_path(directory, &old.name) != path);
+    if ev.signatures.contains(&signature) && !moved {
+        return;
+    }
     let ino = ino_for_entry(&path, entry);
     for (file, b) in bufs.lock().unwrap().iter_mut() {
         // A request can be about to add the name.
