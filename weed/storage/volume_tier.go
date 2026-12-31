@@ -243,9 +243,9 @@ func (v *Volume) RemoveLeftDat() error {
 		return fmt.Errorf("open data file %s: %w", name, err)
 	}
 	v.dataFileAccessLock.RLock()
-	remote := v.DataBackend
+	remote, tiered := v.DataBackend, v.HasRemoteFile()
 	v.dataFileAccessLock.RUnlock()
-	if _, isLocal := remote.(*backend.DiskFile); remote == nil || isLocal {
+	if remote == nil || !tiered {
 		err = errors.New("the volume does not read a remote copy")
 	} else {
 		err = sameEnd(dat, remote)
