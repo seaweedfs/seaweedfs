@@ -455,6 +455,12 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 
 	policyEngine.UploadConditions = s3ApiServer.uploadConditions
 	policyEngine.RestrictsPublicBuckets = s3ApiServer.restrictsPublicBuckets
+	policyEngine.AccountID = func() string {
+		if s3ApiServer.stsHandlers != nil {
+			return s3ApiServer.stsHandlers.getAccountID()
+		}
+		return defaultAccountID
+	}
 
 	// Advanced-IAM authorization evaluates the bucket-policy:<bucket> mirror
 	// before any handler runs, so the auth path has to be what triggers the
