@@ -472,6 +472,58 @@ func TestLaterFileWithAnInodeOfItsOwn(t *testing.T) {
 	}
 }
 
+// A file open here gives its name up to the next file also when no note can lead the
+// event to it: one stored without a creation time, or with hard links.
+func TestCreateFindsTheFileAfterOneWithoutANote(t *testing.T) {
+	for name, c := range map[string]struct {
+		change func(*filer_pb.Entry)
+		flush  fuse.Status
+	}{
+		"no creation time": {func(e *filer_pb.Entry) { e.Attributes.Crtime = 0 }, fuse.EIO},
+		"hard link":        {func(e *filer_pb.Entry) { e.HardLinkId, e.HardLinkCounter = []byte("link"), 2 }, fuse.OK},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newLostNameRun(t)
+			r.fake.mu.Lock()
+			stored := r.fake.resolve("tmp")
+			c.change(stored)
+			r.fake.store(stored)
+			r.fake.mu.Unlock()
+			r.cache("tmp")
+			_, flush := r.openForAWhile("fsync")
+			r.wfs.inodeToPath.NoteChanged("/tmp")
+			events := []*filer_pb.SubscribeMetadataResponse{r.renameOnFiler("tmp", "final", 77)}
+			r.lookup(fuse.ENOENT)
+			next := r.replaceOnFiler()
+			r.fake.mu.Lock()
+			r.fake.records["tmp"].Attributes.FileMode = 0o666
+			next.EventNotification.NewEntry = r.fake.resolve("tmp")
+			r.fake.mu.Unlock()
+			events = append(events, next)
+			header, out := r.header(2), &fuse.CreateOut{}
+			header.NodeId = 1
+			if code := r.wfs.Create(make(chan struct{}), &fuse.CreateIn{InHeader: header, Flags: uint32(os.O_WRONLY | os.O_CREATE), Mode: 0o644}, "tmp", out); code != fuse.OK {
+				t.Fatalf("create: %v", code)
+			}
+			fh := r.wfs.GetHandle(FileHandleId(out.Fh))
+			defer r.wfs.ReleaseHandle(fh.fh)
+			if number, _, _ := fh.fileIdentity(); number != 43 || out.NodeId == r.inode {
+				t.Fatalf("the program has the file %d as inode %d", number, out.NodeId)
+			}
+			for _, event := range events {
+				deliverPeerDelete(t, r.wfs, event)
+			}
+			if code := flush(); code != c.flush {
+				t.Errorf("fsync of the first file: %v, want %v", code, c.flush)
+			}
+			wantStored(t, r.fake, "tmp", 1, 0)
+			if inode, _ := r.wfs.inodeToPath.GetInode("/tmp"); inode != out.NodeId || r.wfs.handleDeleted(fh) {
+				t.Errorf("tmp is inode %d, want %d; deleted: %v", inode, out.NodeId, r.wfs.handleDeleted(fh))
+			}
+		})
+	}
+}
+
 // The filer cannot say whether a file still has its name, and the event that takes it
 // comes meanwhile: the open is not of the file that has gone, whose writes are dropped.
 func TestOpenOfAFileThatGoesMeanwhile(t *testing.T) {
