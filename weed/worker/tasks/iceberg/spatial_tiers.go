@@ -251,7 +251,8 @@ type keyRangeSource struct {
 	held      map[string]int64
 	stops     map[string]int
 	next      string
-	replan    bool // detection's cached answer is wrong: take it out
+	refused   func(compactionBin) error // why the merge would refuse a partition, nil for those it takes
+	replan    bool                      // detection's cached answer is wrong: take it out
 	reads     int
 	readBytes int64
 	spent     bool      // the plan has read as many footers as it may
@@ -812,6 +813,9 @@ func planTierBins(ctx context.Context, entries []iceberg.ManifestEntry, plan *co
 	groups, release := holdOpenTimePartitions(groups, specs, plan, config, now)
 	source.recheckAt(release)
 	groups = slices.DeleteFunc(groups, func(g compactionBin) bool {
+		if source.refused != nil && source.refused(g) != nil {
+			return true
+		}
 		until, held := source.remembered.Held[shortHash(tierGroupKey(g.SpecID, g.PartitionKey))]
 		if held {
 			source.recheckAt(time.UnixMilli(until))

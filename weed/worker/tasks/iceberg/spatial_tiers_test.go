@@ -1064,3 +1064,31 @@ func TestTierPlanGoesOnWithTheMemoryFull(t *testing.T) {
 		source.save(context.Background())
 	}
 }
+
+// A partition the merge would refuse takes no part of the run, nor is it read.
+func TestTierPlanLeavesOutRefusedPartitions(t *testing.T) {
+	fs, client := startFakeFiler(t)
+	setup := tierTestSetup
+	partitionedOverlaps(t, fs, 2)
+	entries := currentDataEntries(t, client, setup)
+	state, err := loadCurrentMetadata(context.Background(), client, setup.BucketName, setup.tablePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := tierTestConfig
+	config.TargetFileSizeBytes = 1 << 10
+	plan := &compactionRewritePlan{strategy: rewriteStrategySpatial, spatial: &spatialPlan{fieldID: geoTestGeomField, column: "geom", geographic: true, tiers: resolveSpatialTiers(config)}}
+	plan.layGrid(entries)
+	source := newKeyRangeSource(client, setup.BucketName, setup.tablePath(), setup.dataPath(), entries, nil)
+	lost := partitionKey(entries[0].DataFile().Partition())
+	source.refused = func(bin compactionBin) error {
+		if bin.PartitionKey == lost {
+			return errors.New("lost")
+		}
+		return nil
+	}
+	bins := planTierBins(context.Background(), entries, plan, specByID(state.Metadata), config, source)
+	if len(bins) != 1 || bins[0].PartitionKey == lost || source.reads != 6 {
+		t.Errorf("%d sets after %d reads, want the one of the other partition after 6", len(bins), source.reads)
+	}
+}

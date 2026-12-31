@@ -338,6 +338,9 @@ func (h *Handler) compactPass(
 	// their own, whatever min_input_files says.
 	var bins []compactionBin
 	ranges := newKeyRangeSource(filerClient, bucketName, tablePath, dataPath, allEntries, config.registration)
+	ranges.refused = func(bin compactionBin) error {
+		return checkNullPartitions(eqDeleteGroups, bin, specsByID, schema, manifestsSchema)
+	}
 	reached := 0     // the bin the run is at: those after it have not been tried
 	settled := false // the pass came to an end of its own: a commit, or nothing to commit
 	stopping := func() bool { return errors.Is(ctx.Err(), context.Canceled) && time.Since(start) < tierSlowMerge }

@@ -784,13 +784,17 @@ func compactionEligibility(
 	}
 	bins = append(bins, heavyBins...)
 	bins = filterCompactionBinsByPlan(bins, config, rewritePlan)
+	var refused func(compactionBin) error
 	if columnDropped {
 		groups, err := equalityDeleteScopes(deleteEntries, predicate, specsByID, current, schema)
 		if err != nil {
 			return false, time.Time{}, err
 		}
+		refused = func(bin compactionBin) error {
+			return checkNullPartitions(groups, bin, specsByID, current, schema)
+		}
 		bins = slices.DeleteFunc(bins, func(bin compactionBin) bool {
-			return !bin.DropOnly && checkNullPartitions(groups, bin, specsByID, current, schema) != nil
+			return !bin.DropOnly && refused(bin) != nil
 		})
 	}
 	bins, release := holdOpenTimePartitions(bins, specsByID, rewritePlan, config, time.Now())
@@ -798,6 +802,7 @@ func compactionEligibility(
 		return len(bins) > 0, release, nil
 	}
 	ranges := newKeyRangeSource(filerClient, bucketName, tablePath, dataPath, allEntries, config.registration)
+	ranges.refused = refused
 	ranges.recheckAt(release)
 	tierBins := planTierBins(ctx, candidateEntries, rewritePlan, specsByID, config, ranges)
 	ranges.save(ctx)
