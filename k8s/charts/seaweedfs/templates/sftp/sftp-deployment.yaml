@@ -291,7 +291,7 @@ spec:
         {{- if eq .Values.sftp.logs.type "existingClaim" }}
         - name: logs
           persistentVolumeClaim:
-            claimName: {{ .Values.sftp.logs.claimName }}
+            claimName: {{ .Values.sftp.logs.claimName | quote }}
         {{- end }}
         {{- if include "seaweedfs.securityConfigEnabled" . }}
         - name: security-config

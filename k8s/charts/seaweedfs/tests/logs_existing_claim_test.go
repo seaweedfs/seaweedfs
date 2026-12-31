@@ -10,7 +10,7 @@ import (
 func TestLogsExistingClaim(t *testing.T) {
 	for _, component := range []string{"s3", "sftp"} {
 		t.Run(component, func(t *testing.T) {
-			_, documents := render(t, component+".enabled=true", component+".logs.type=existingClaim", component+".logs.claimName=my-logs")
+			_, documents := render(t, component+".enabled=true", component+".logs.type=existingClaim", component+".logs.claimName=1234")
 			workload := findDocument(documents, "Deployment", "vector-test-seaweedfs-"+component)
 			if workload == nil {
 				t.Fatalf("no %s Deployment", component)
@@ -43,8 +43,8 @@ func TestLogsExistingClaim(t *testing.T) {
 					}
 				}
 			}
-			if claim != "my-logs" {
-				t.Errorf("logs volume claim %q, want my-logs", claim)
+			if claim != "1234" {
+				t.Errorf("logs volume claim %q, want 1234", claim)
 			}
 		})
 	}

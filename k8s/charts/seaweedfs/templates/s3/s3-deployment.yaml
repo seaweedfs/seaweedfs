@@ -308,7 +308,7 @@ spec:
         {{- if eq .Values.s3.logs.type "existingClaim" }}
         - name: logs
           persistentVolumeClaim:
-            claimName: {{ .Values.s3.logs.claimName }}
+            claimName: {{ .Values.s3.logs.claimName | quote }}
         {{- end }}
         {{- if include "seaweedfs.securityConfigEnabled" . }}
         - name: security-config
