@@ -1017,6 +1017,56 @@ func TestCompactNeedleWithDamagedFlags(t *testing.T) {
 	}
 }
 
+// A deleted needle whose record is damaged is gone after a vacuum, as any other.
+func TestCompactDropsDeletedDamagedNeedle(t *testing.T) {
+	for name, compact := range map[string]func(v *Volume) error{
+		"by index": func(v *Volume) error { return v.CompactByIndex(nil) },
+		"by data":  func(v *Volume) error { return v.CompactByVolumeData(nil) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+			if err != nil {
+				t.Fatalf("volume creation: %v", err)
+			}
+			defer func() { v.Close() }()
+			for id := uint64(1); id <= 3; id++ {
+				if _, _, _, err := v.writeNeedle2(newRandomNeedle(id), true, false, false); err != nil {
+					t.Fatalf("write needle %d: %v", id, err)
+				}
+			}
+			nv, _ := v.nm.Get(2)
+			dataAt := nv.Offset.ToActualOffset() + types.NeedleHeaderSize + 4
+			b := make([]byte, 1)
+			if _, err := v.DataBackend.ReadAt(b, dataAt); err != nil {
+				t.Fatalf("read needle 2: %v", err)
+			}
+			if _, err := v.DataBackend.WriteAt([]byte{^b[0]}, dataAt); err != nil {
+				t.Fatalf("damage needle 2: %v", err)
+			}
+			if _, err := v.deleteNeedle2(&needle.Needle{Id: 2}, false); err != nil {
+				t.Fatalf("delete needle 2: %v", err)
+			}
+			syncVolumeFiles(t, v)
+
+			if err := compact(v); err != nil {
+				t.Fatalf("compact: %v", err)
+			}
+			if err := v.CommitCompact(); err != nil {
+				t.Fatalf("commit: %v", err)
+			}
+			for id := uint64(1); id <= 3; id++ {
+				_, err := v.readNeedle(&needle.Needle{Id: types.NeedleId(id)}, nil, nil)
+				if id == 2 && !errors.Is(err, ErrorNotFound) {
+					t.Errorf("read the deleted needle: %v, want that it is not found", err)
+				} else if id != 2 && err != nil {
+					t.Errorf("read needle %d: %v", id, err)
+				}
+			}
+		})
+	}
+}
+
 func newRandomNeedle(id uint64) *needle.Needle {
 	n := new(needle.Needle)
 	// never zero bytes: an empty needle writes a size-0 .dat record, indistinguishable from a delete marker

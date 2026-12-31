@@ -49,7 +49,7 @@ func isSkippableNeedleReadError(err error) bool {
 // the needle looks like one that was deleted, and nothing brings back the lost copy.
 func readDamagedRecord(dat backend.BackendStorageFile, version needle.Version, offset int64, size Size, readErr error) ([]byte, error) {
 	// The older versions check the data of their last needle when they are loaded.
-	if !errors.Is(readErr, needle.ErrorCorrupted) || version != needle.Version3 {
+	if !errors.Is(readErr, needle.ErrorCorrupted) || version != needle.Version3 || size.IsDeleted() {
 		return nil, nil
 	}
 	record, err := needle.ReadNeedleBlob(dat, offset, size, version)
