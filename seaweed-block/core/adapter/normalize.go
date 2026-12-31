@@ -84,8 +84,8 @@ const (
 	// acknowledgement set while the current primary is alive); no fencing
 	// round, FencedEpoch 0.
 	BasisPlanned
-	// BasisHeal: the line's own primary continued at FencedEpoch after a
-	// fencing round that published nothing.
+	// BasisHeal: the line's own primary continued at FencedEpoch, after a
+	// fencing round that published nothing or after its process restarted.
 	BasisHeal
 )
 
