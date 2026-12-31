@@ -567,7 +567,8 @@ impl State {
                 if b.is_named(path) {
                     return Ok(vec![*file]);
                 }
-                let names: Vec<_> = b.names.difference(&b.replaced).cloned().collect();
+                let marked = |n: &String| (n.clone(), b.replaced.contains(n));
+                let names: Vec<_> = b.names.iter().map(marked).collect();
                 let was_named = b.old_names.contains(path);
                 others.push((*file, names, was_named, b.link.clone(), b.replacements));
             }
@@ -592,13 +593,17 @@ impl State {
                     continue;
                 }
                 let mut named = false;
-                for name in &names {
+                for (name, replaced) in &names {
                     // Another client can have put a copy at one of the names.
                     let Some(other) = self.lookup_inode(name, ino).await? else {
                         continue;
                     };
                     named = true;
-                    let linked = !other.hard_link_id.is_empty();
+                    let linked = if link.is_empty() {
+                        !replaced && !other.hard_link_id.is_empty()
+                    } else {
+                        other.hard_link_id == link
+                    };
                     if match &entry {
                         Some(e) => linked && e.hard_link_id == other.hard_link_id,
                         None => linked || was_named,
@@ -4297,6 +4302,29 @@ mod setattr_tests {
         assert_eq!(names(&st), [vec!["/b"], vec!["/a", "/copy2"]]);
         assert_eq!(ask(&mut st, OP_WRITE, "/c", b"B").await.error, 0);
         assert_eq!(names(&st), [["/b", "/c"], ["/a", "/copy2"]]);
+    }
+
+    #[tokio::test]
+    async fn a_copy_whose_name_is_gone_does_not_share_writes() {
+        for (id, told) in [
+            ("other id", false),
+            ("other id", true),
+            ("", false),
+            ("", true),
+        ] {
+            let (filer, mut st) = written_to_a().await;
+            let copy = linked("a", id);
+            filer.put("/copy", None);
+            filer.put("/a", Some(copy.clone()));
+            if told {
+                tell_replaced(&st, copy);
+            }
+            let written = ask(&mut st, OP_WRITE, "/copy", b"C").await;
+            assert_eq!(written.error, -libc::ENOENT, "{id:?} {told}");
+            let bufs = st.bufs.lock().unwrap();
+            let original: Vec<_> = bufs.values().map(|b| b.names.clone()).collect();
+            assert_eq!(original, [BTreeSet::from(["/a".to_string()])]);
+        }
     }
 
     #[tokio::test]
