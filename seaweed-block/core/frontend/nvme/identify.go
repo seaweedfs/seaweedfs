@@ -241,8 +241,11 @@ func (s *Session) buildIdentifyController() []byte {
 	// We have ioFlush mapped to Good in ckpt 7; VWC=1 is
 	// consistent (advertise cache → host issues Flush → we
 	// return Good). Symmetric to iSCSI MODE SENSE page 08
-	// WCE=1 decision in Batch 10.5.
-	buf[525] = 0x01
+	// WCE=1 decision in Batch 10.5. A volume that answers a write only
+	// once it is durable has no such cache.
+	if !s.handler.writeThrough() {
+		buf[525] = 0x01
+	}
 
 	// bytes 536-539: SGLS (SGL Support). bit 0 = SGLs supported
 	// (REQUIRED for NVMe/TCP transport per spec).

@@ -223,7 +223,8 @@ Do these steps before you start blockvolume:
        `--replication-ack` `sync-quorum` or `sync-all`, the new primary holds
        every write that a successful flush (`fsync`) covered on the old one.
        The disk reports a write cache, so a write that completed after the
-       last flush may be missing: recover the guest as after a crash (see the
+       last flush may be missing (not with `--write-through`, below): recover
+       the guest as after a crash (see the
        [operator guide](operator-guide.md#replicated-volumes-preview)). Over
        NVMe/TCP with native multipath, a flush in flight when the target
        stops can report success without being durable: there, count the writes
@@ -446,7 +447,7 @@ volume or prove frontend readiness.
 | `SWB_ISCSI_LUN` | `--iscsi-lun` | `0` | LUN id |
 | `SWB_ISCSI_DATAOUT_TIMEOUT` | `--iscsi-dataout-timeout` | `0` (target default) | R2T/Data-Out wait bound |
 | `SW_BLOCK_ISCSI_CHAP_USERNAME`, `SW_BLOCK_ISCSI_CHAP_SECRET` | `--iscsi-chap-username`, `--iscsi-chap-secret` | empty | Target-side CHAP; requires `--iscsi-listen` |
-| `SWB_REPLICATION_ACK` | `--replication-ack` | `best-effort` | `best-effort`, `sync-quorum` or `sync-all` |
+| `SWB_REPLICATION_ACK` | `--replication-ack` | `best-effort` | `best-effort`, `sync-quorum` or `sync-all`. With one of the last two, `--write-through` in `SWB_VOLUME_EXTRA_ARGS` of every replica completes a write only once it is on the disks of the replicas that the profile needs: a failover then loses no write that the guest saw complete, and a write without a flush waits for those disks too ([operator guide](operator-guide.md#replicated-volumes-preview)) |
 | `SWB_WAL_RETENTION_LSNS` | `--wal-retention-lsns` | `0` | walstore: WAL kept past the checkpoint for catch-up |
 | `SWB_RECOVERY_MODE` | `--recovery-mode` | `legacy` | `dual-lane` rebuilds a replica that fell behind the primary's WAL; `legacy` refuses that rebuild and the replica stays degraded (`legacy_rebuild_refused`). Set `dual-lane` on the primary and on its replicas: a dual-lane replica also listens on its data port + 1, which the primary must reach. Only the sending primary refuses: a replica still accepts a legacy rebuild from a primary not yet upgraded, so upgrade primaries first. Until both ends run `dual-lane`, a lagging replica stays degraded: a `legacy` primary refuses the rebuild, and a `dual-lane` primary cannot reach a replica that does not listen on port + 1 |
 | `SWB_DEGRADED_PROBE_INTERVAL` | `--degraded-probe-interval` | `0` (off) | Degraded-peer probe interval |

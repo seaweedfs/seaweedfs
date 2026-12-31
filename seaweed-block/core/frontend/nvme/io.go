@@ -330,6 +330,9 @@ func (h *IOHandler) discardUnit() uint32 {
 	return 0
 }
 
+// writeThrough reports whether the volume has no volatile write cache.
+func (h *IOHandler) writeThrough() bool { return h != nil && frontend.WritesThrough(h.backend) }
+
 // discard checks every range and the total before the first write.
 func (h *IOHandler) discard(ctx context.Context, cmd IOCommand) IOResult {
 	ctx, cancel := frontend.WithBackendWriteBudget(ctx, time.Time{}, h.backend)

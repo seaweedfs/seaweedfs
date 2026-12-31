@@ -6,7 +6,8 @@ import "time"
 //
 // Scope (port plan §7 Batch 11b):
 //   - Set Features  (opcode 0x09)
-//       FID 0x06  Volatile Write Cache   — always enabled; a disable is refused
+//       FID 0x06  Volatile Write Cache   — always enabled; a disable is refused.
+//                 A volume that writes through has no such cache and no such feature
 //       FID 0x07  Number of Queues       — grants NSQR/NCQR
 //       FID 0x0B  Async Event Configuration — the events a host wants notices of
 //       FID 0x0F  Keep Alive Timer       — store only (no timer)
@@ -96,6 +97,8 @@ func (s *Session) handleSetFeatures(req *Request) error {
 		return nil
 	case featVolatileWriteCache:
 		switch {
+		case s.handler.writeThrough():
+			req.resp.Status = MakeStatusField(SCTGeneric, SCInvalidField, true)
 		case s.isNamespace(cmd.NSID):
 			req.resp.Status = MakeStatusField(SCTCommandSpecific, SCFeatureNotNamespaceSpecific, true)
 		case !namesController(cmd.NSID):
@@ -103,8 +106,8 @@ func (s *Session) handleSetFeatures(req *Request) error {
 		case cmd.D10&(1<<31) != 0:
 			req.resp.Status = MakeStatusField(SCTCommandSpecific, SCFeatureNotSaveable, true)
 		case cmd.D11&volatileWriteCacheEnabled == 0:
-			// A write is durable only after a Flush or with FUA. No mode syncs
-			// each write, so a disable must not be acknowledged.
+			// A write is durable only after a Flush or with FUA, and the host
+			// cannot change that, so a disable must not be acknowledged.
 			req.resp.Status = MakeStatusField(SCTCommandSpecific, SCFeatureNotChangeable, true)
 		}
 		s.enqueueResponse(&response{resp: req.resp})
@@ -180,9 +183,12 @@ func (s *Session) handleGetFeatures(req *Request) error {
 		s.enqueueResponse(&response{resp: req.resp, c2hData: data})
 		return nil
 	case featVolatileWriteCache:
-		if s.isNamespace(cmd.NSID) || namesController(cmd.NSID) {
+		switch {
+		case s.handler.writeThrough():
+			req.resp.Status = MakeStatusField(SCTGeneric, SCInvalidField, true)
+		case s.isNamespace(cmd.NSID) || namesController(cmd.NSID):
 			req.resp.DW0 = volatileWriteCacheEnabled // as Identify Controller advertises
-		} else {
+		default:
 			req.resp.Status = MakeStatusField(SCTGeneric, SCInvalidNamespaceOrFormat, true)
 		}
 		s.enqueueResponse(&response{resp: req.resp})
