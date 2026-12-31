@@ -540,32 +540,37 @@ func TestPutOfAMarkerReplacesAVersionStoredAfterTheRead(t *testing.T) {
 }
 
 // A marker was stored, its answer was lost, and a version was stored next. It is newer
-// than the marker, and stays what the key holds.
+// than the marker, and stays what the key holds, also when a filer that has no record
+// of the transaction is sent it again.
 func TestPutOfALockedMarkerLeavesAVersionStoredAfterALostAnswer(t *testing.T) {
-	s3a, f := newVersionedDirKeyServer(t)
-	putDirKeyBody(t, s3a, "dir/", largeBody(2200))
-	lockDirKeyBucket(s3a)
-	var version string
-	once := false
-	f.mu.Lock()
-	f.txnCheck = func(req *filer_pb.ObjectTransactionRequest) {
-		f.txnErr = nil
-		if !once && req.Mutations[0].GetEntry().GetIsDirectory() {
-			f.txnErr = status.Error(codes.DeadlineExceeded, "no answer")
-		}
+	for name, code := range map[string]codes.Code{"not sent again": codes.DeadlineExceeded, "sent again": codes.Unavailable} {
+		t.Run(name, func(t *testing.T) {
+			s3a, f := newVersionedDirKeyServer(t)
+			putDirKeyBody(t, s3a, "dir/", largeBody(2200))
+			lockDirKeyBucket(s3a)
+			var version string
+			once := false
+			f.mu.Lock()
+			f.txnCheck = func(req *filer_pb.ObjectTransactionRequest) {
+				f.txnErr = nil
+				if !once && req.Mutations[0].GetEntry().GetIsDirectory() {
+					f.txnErr = status.Error(code, "no answer")
+				}
+			}
+			f.afterTxn = func(req *filer_pb.ObjectTransactionRequest) {
+				if !once && req.Mutations[0].GetEntry().GetIsDirectory() {
+					once = true
+					version = putDirKeyBody(t, s3a, "dir/", largeBody(3600))
+				}
+			}
+			f.mu.Unlock()
+			putDirKeyBody(t, s3a, "dir/", "small")
+			require.True(t, once)
+			requireDirKeyReads(t, s3a, "dir/", "", largeBody(3600), version)
+			null := dirKeyRequest(t, s3a.GetObjectHandler, http.MethodGet, "dir/", "versionId=null", "")
+			require.Equal(t, "small", null.Body.String())
+		})
 	}
-	f.afterTxn = func(req *filer_pb.ObjectTransactionRequest) {
-		if !once && req.Mutations[0].GetEntry().GetIsDirectory() {
-			once = true
-			version = putDirKeyBody(t, s3a, "dir/", largeBody(3600))
-		}
-	}
-	f.mu.Unlock()
-	putDirKeyBody(t, s3a, "dir/", "small")
-	require.True(t, once)
-	requireDirKeyReads(t, s3a, "dir/", "", largeBody(3600), version)
-	null := dirKeyRequest(t, s3a.GetObjectHandler, http.MethodGet, "dir/", "versionId=null", "")
-	require.Equal(t, "small", null.Body.String())
 }
 
 // A mount changes the time of a directory when it adds a child. The PUT still knows its

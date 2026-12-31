@@ -937,18 +937,18 @@ func (s3a *S3ApiServer) writeDirectoryMarker(r *http.Request, bucket, object, di
 			err = s3a.mkdirIf(dir, name, cond, fillSent)
 			break
 		}
-		if filerAnswerLost(err) {
-			// Whether this attempt stored its marker is settled before the next one
-			// reads the pointer, which can be the one of a newer version by then.
-			stored, readErr := s3a.getObjectScopedEntryRoutedByKey(bucket, strings.TrimSuffix(object, "/"), dir, name)
-			if readErr == nil && stored.GetAttributes().GetMtime() == now && isSentDirectoryMarker(stored, []*filer_pb.Entry{marker}) {
-				err = nil
-				break
-			}
-			if readErr != nil && !errors.Is(readErr, filer_pb.ErrNotFound) {
-				break
-			}
-		} else if !errors.Is(err, errDirectoryMarkerChanged) {
+		if !filerAnswerLost(err) && !errors.Is(err, errDirectoryMarkerChanged) {
+			break
+		}
+		// Whether this attempt stored its marker is settled before the next one reads
+		// the pointer, which can be the one of a newer version by then. A filer that
+		// restarted finds the folder changed by the transaction it is sent again.
+		stored, readErr := s3a.getObjectScopedEntryRoutedByKey(bucket, strings.TrimSuffix(object, "/"), dir, name)
+		if readErr == nil && stored.GetAttributes().GetMtime() == now && isSentDirectoryMarker(stored, []*filer_pb.Entry{marker}) {
+			err = nil
+			break
+		}
+		if readErr != nil && !errors.Is(readErr, filer_pb.ErrNotFound) {
 			break
 		}
 	}
