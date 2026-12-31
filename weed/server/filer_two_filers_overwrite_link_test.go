@@ -286,7 +286,7 @@ func TestForwardedCopyChecksTheDestination(t *testing.T) {
 			changed := overwriting(r.dir, x, raceChunk("5,4300000001"))
 			changed.FileSize = 9
 			var forwarded atomic.Int32
-			h.callsA.onForwardedCreate(func() {
+			h.callsA.onForwardedWrite(func() {
 				if forwarded.Add(1) > 1 {
 					return
 				}
@@ -322,7 +322,7 @@ func TestForwardedDataCopyOverAFileThatIsGone(t *testing.T) {
 		t.Fatal(err)
 	}
 	var forwarded atomic.Int32
-	h.callsA.onForwardedCreate(func() {
+	h.callsA.onForwardedWrite(func() {
 		if forwarded.Add(1) == 1 {
 			if err := h.fsA.filer.Store.DeleteEntry(context.Background(), path); err != nil {
 				t.Error(err)

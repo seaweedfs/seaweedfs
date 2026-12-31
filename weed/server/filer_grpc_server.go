@@ -292,8 +292,16 @@ func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntr
 		if err := fs.checkForwardedWrite(ctx, entryRouteKey(fullpath)); err != nil {
 			return &filer_pb.CreateEntryResponse{}, err
 		}
-	} else if ownerResp, handled, err := fs.forwardCreateEntry(ctx, req, fullpath); handled {
-		return ownerResp, err
+	} else {
+		answered := func() {}
+		if !routed {
+			answered = fs.noteSentWrite(fullpath)
+		}
+		ownerResp, handled, err := fs.forwardCreateEntry(ctx, req, fullpath)
+		answered()
+		if handled {
+			return ownerResp, err
+		}
 	}
 	return fs.applyCreateEntry(ctx, req, routed)
 }
@@ -1943,6 +1951,10 @@ func (fs *FilerServer) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	if !req.IsMoved {
 		var ownerResp *filer_pb.UpdateEntryResponse
 		key := entryRouteKey(util.FullPath(fullpath))
+		answered := func() {}
+		if !routed {
+			answered = fs.noteSentWrite(util.FullPath(fullpath))
+		}
 		handled, forwardErr := fs.forwardToWriteOwner(ctx, key, func(owner pb.ServerAddress) error {
 			glog.V(2).InfofCtx(ctx, "UpdateEntry %s: forwarding to owner %s", fullpath, owner)
 			req.IsMoved = true
@@ -1956,6 +1968,7 @@ func (fs *FilerServer) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 				return nil
 			})
 		})
+		answered()
 		if handled {
 			if forwardErr != nil {
 				return &filer_pb.UpdateEntryResponse{}, forwardErr

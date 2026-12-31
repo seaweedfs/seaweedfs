@@ -26,16 +26,79 @@ import (
 // fenced lookup cannot read renamed state under a fence preceding its events.
 // Path order avoids deadlock with a reverse rename. A create below either
 // path takes that path's lock shared and so waits; the returned func releases.
+// Writes sent on from below either path are waited for (noteSentWrite).
 func (fs *FilerServer) acquireRenamePathLocks(intention string, oldPath, newPath util.FullPath) func() {
 	unlock, _ := filer.LockEntryPaths(fs.entryLockTable, intention, oldPath, newPath)
+	fs.sentWrites.wait(oldPath, newPath)
 	return unlock
 }
 
 // lockEntryWrite takes the entry lock of a path about to be created, changed
 // or deleted and, shared, those of its ancestors: the write lands before a
 // rename or delete of a directory above it, or after. waited reports the second.
+// Writes sent on from path or below it are waited for (noteSentWrite).
 func (fs *FilerServer) lockEntryWrite(intention string, path util.FullPath) (unlock func(), waited bool) {
-	return filer.LockEntryPaths(fs.entryLockTable, intention, "", path)
+	unlock, waited = filer.LockEntryPaths(fs.entryLockTable, intention, "", path)
+	fs.sentWrites.wait(path)
+	return unlock, waited
+}
+
+// sentWrites are the overwrites this filer has sent to their write owner and
+// has no answer to yet.
+type sentWrites struct {
+	mu    sync.Mutex
+	paths map[chan struct{}]util.FullPath
+}
+
+// sentWriteWait bounds the wait for a sent write, which its caller spends with
+// the path locked: while the rings disagree, two filers can wait for each other.
+var sentWriteWait = 5 * time.Second
+
+// noteSentWrite has later writes of path on this filer wait until answered is
+// called. The sender does not hold the path meanwhile, and one that read the
+// entry now would store it over the sent write, with chunks that one deletes.
+func (fs *FilerServer) noteSentWrite(path util.FullPath) (answered func()) {
+	unlock, _ := filer.LockEntryPaths(fs.entryLockTable, "sentWrite", "", path)
+	defer unlock()
+	s, done := &fs.sentWrites, make(chan struct{})
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.paths == nil {
+		s.paths = make(map[chan struct{}]util.FullPath)
+	}
+	s.paths[done] = path
+	return func() {
+		s.mu.Lock()
+		delete(s.paths, done)
+		s.mu.Unlock()
+		close(done)
+	}
+}
+
+// wait returns once the writes sent from targets, or from below them, are
+// answered. The caller has targets locked, so that no more are sent.
+func (s *sentWrites) wait(targets ...util.FullPath) {
+	var sent []chan struct{}
+	s.mu.Lock()
+	for done, path := range s.paths {
+		if slices.ContainsFunc(targets, func(target util.FullPath) bool { return path == target || path.IsUnder(target) }) {
+			sent = append(sent, done)
+		}
+	}
+	s.mu.Unlock()
+	if len(sent) == 0 {
+		return
+	}
+	limit := time.NewTimer(sentWriteWait)
+	defer limit.Stop()
+	for _, done := range sent {
+		select {
+		case <-done:
+		case <-limit.C:
+			glog.Warningf("a write sent on from %v is not answered after %v, going on", targets, sentWriteWait)
+			return
+		}
+	}
 }
 
 // checkRenameTarget refuses a rename onto a path where its storage rule would

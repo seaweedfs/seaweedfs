@@ -137,6 +137,7 @@ func (fs *FilerServer) createEntryOverLinkable(ctx context.Context, unlock func(
 	}
 	dir, _ := entry.DirAndName()
 	key := entryRouteKey(entry.FullPath)
+	answered := fs.noteSentWrite(entry.FullPath)
 	forwarded, err := fs.forwardToWriteOwner(ctx, key, func(owner pb.ServerAddress) error {
 		req := &filer_pb.CreateEntryRequest{
 			Directory: dir, Entry: entry.ToProtoEntry(), SkipCheckParentDirectory: skipParents, Fsync: filer.SyncWrite(ctx), Condition: condition,
@@ -146,6 +147,7 @@ func (fs *FilerServer) createEntryOverLinkable(ctx context.Context, unlock func(
 			return filer_pb.CreateEntry(fs.peerContext(ctx), client, req)
 		})
 	})
+	answered()
 	if forwarded {
 		return true, err
 	}
