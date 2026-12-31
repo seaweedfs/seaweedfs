@@ -60,7 +60,7 @@ func TestUploadWithTagsNeedsPutObjectTagging(t *testing.T) {
 		{"a service account for Write of one whose policy allows both", nil, []string{"Write"}, "", statement("Allow", "", both), s3err.ErrNone},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			iam := &IdentityAccessManagement{isAuthEnabled: true, policyEngine: NewBucketPolicyEngine()}
+			iam := &IdentityAccessManagement{isAuthEnabled: true}
 			bob := &iam_pb.Identity{Name: "bob", Actions: tc.actions}
 			config := &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{bob}}
 			if tc.ownPolicy != "" {
@@ -68,9 +68,17 @@ func TestUploadWithTagsNeedsPutObjectTagging(t *testing.T) {
 				config.Policies = []*iam_pb.Policy{{Name: "p", Content: `{"Version":"2012-10-17","Statement":[` + tc.ownPolicy + `]}`}}
 			}
 			require.NoError(t, iam.ReplaceS3ApiConfiguration(config))
-			if tc.bucketPolicy != "" {
-				require.NoError(t, iam.policyEngine.engine.SetBucketPolicy("b", `{"Version":"2012-10-17","Statement":[`+tc.bucketPolicy+`]}`))
+			// The policy comes into the engine with the bucket.
+			load := func() {
+				iam.policyEngine = NewBucketPolicyEngine()
+				iam.primeBucketForIAM = func(string) s3err.ErrorCode {
+					if tc.bucketPolicy != "" {
+						require.NoError(t, iam.policyEngine.engine.SetBucketPolicy("b", `{"Version":"2012-10-17","Statement":[`+tc.bucketPolicy+`]}`))
+					}
+					return s3err.ErrNone
+				}
 			}
+			load()
 			caller := iam.lookupByIdentityName("bob")
 			if tc.limitedTo != nil {
 				credential := &iam_pb.Credential{AccessKey: "key", SecretKey: "secret"}
@@ -103,9 +111,7 @@ func TestUploadWithTagsNeedsPutObjectTagging(t *testing.T) {
 				}
 				assert.Equal(t, want, iam.authorizeRequest(upload.r, caller, s3_constants.ACTION_WRITE), name)
 			}
-			if caller.isAdmin() {
-				return // a key that the URL does not name is not checked for an administrator
-			}
+			load() // without the policy again
 			assert.Equal(t, tc.want, iam.AuthorizeObjectWrite(request(http.MethodPut, "", tags), caller, "b", "other"), "a key that the URL does not name")
 		})
 	}

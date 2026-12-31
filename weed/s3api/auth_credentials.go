@@ -3434,6 +3434,18 @@ func (iam *IdentityAccessManagement) evaluateBucketPolicy(bucket, object, action
 	return r, allowed, evaluated, err
 }
 
+// loadBucketPolicy brings the policy of a bucket into the policy engine. A bucket that does
+// not exist has none.
+func (iam *IdentityAccessManagement) loadBucketPolicy(bucket string) s3err.ErrorCode {
+	if iam.primeBucketForIAM == nil {
+		return s3err.ErrNone
+	}
+	if errCode := iam.primeBucketForIAM(bucket); errCode != s3err.ErrNoSuchBucket {
+		return errCode
+	}
+	return s3err.ErrNone
+}
+
 func (iam *IdentityAccessManagement) authorizeObjectKeyAction(r *http.Request, identity *Identity, method string, action Action, bucket, objectKey, versionId string) s3err.ErrorCode {
 	if identity == nil {
 		return s3err.ErrAccessDenied
@@ -3448,10 +3460,8 @@ func (iam *IdentityAccessManagement) authorizeObjectKeyAction(r *http.Request, i
 	keyReq := objectKeyPolicyRequest(r, method, bucket, objectKey, versionId)
 
 	if iam.policyEngine != nil {
-		if iam.primeBucketForIAM != nil {
-			if code := iam.primeBucketForIAM(bucket); code != s3err.ErrNone && code != s3err.ErrNoSuchBucket {
-				return code
-			}
+		if errCode := iam.loadBucketPolicy(bucket); errCode != s3err.ErrNone {
+			return errCode
 		}
 		principal := buildPrincipalARN(identity, keyReq)
 		policyReq, allowed, evaluated, err := iam.evaluateBucketPolicy(bucket, objectKey, string(action), principal, keyReq, identity.Claims)
@@ -3576,6 +3586,9 @@ func (iam *IdentityAccessManagement) authorizeUploadTags(r *http.Request, identi
 	}
 	policyAllows := false
 	if iam.policyEngine != nil {
+		if errCode := iam.loadBucketPolicy(bucket); errCode != s3err.ErrNone {
+			return errCode
+		}
 		policyReq, allowed, evaluated, err := iam.evaluateBucketPolicy(bucket, object, action, buildPrincipalARN(identity, r), r, identity.Claims)
 		if err != nil || evaluated && !allowed {
 			return s3err.ErrAccessDenied
