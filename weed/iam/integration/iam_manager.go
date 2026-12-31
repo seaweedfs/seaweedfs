@@ -486,6 +486,11 @@ type RoleDefinition struct {
 	// AttachedPolicies lists the policy names attached to this role
 	AttachedPolicies []string `json:"attachedPolicies"`
 
+	// InlinePolicies are the policies that only this role has, by name. They
+	// are read for each request, so a change is in force for the sessions that
+	// the role already has. A document is not changed in place, only replaced.
+	InlinePolicies map[string]*policy.PolicyDocument `json:"inlinePolicies,omitempty"`
+
 	// Description is an optional description of the role
 	Description string `json:"description,omitempty"`
 
@@ -510,6 +515,14 @@ type RoleDefinition struct {
 	// the ID the session carries — so a session outlives neither the role's
 	// deletion nor a later role that reuses its name.
 	RoleId string `json:"roleId,omitempty"`
+}
+
+// inlinePolicies returns the inline policies of a role, none for no role.
+func (r *RoleDefinition) inlinePolicies() map[string]*policy.PolicyDocument {
+	if r == nil {
+		return nil
+	}
+	return r.InlinePolicies
 }
 
 // NewRoleID returns a fresh, random role ID in AWS's AROA form.
@@ -1223,6 +1236,11 @@ func PrepareRoleDefinition(roleName string, roleDef *RoleDefinition) error {
 			return fmt.Errorf("invalid trust policy: %w", err)
 		}
 	}
+	for name, document := range roleDef.InlinePolicies {
+		if err := policy.ValidatePolicyDocument(document); err != nil {
+			return fmt.Errorf("invalid inline policy %s: %w", name, err)
+		}
+	}
 
 	// Validate per-role MaxSessionDuration if specified. AWS bounds: 1h..12h.
 	if roleDef.MaxSessionDuration != 0 {
@@ -1706,6 +1724,9 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 		if len(policies) > 0 {
 			hasManagedSubject = true
 		}
+		// A session carries the names of its role's attached policies, and not
+		// that there are inline ones.
+		role := boundRole
 		if len(policies) == 0 {
 			// Extract role name from principal ARN
 			roleName := utils.ExtractRoleNameFromPrincipal(request.Principal)
@@ -1740,6 +1761,7 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 
 				hasManagedSubject = true
 				policies = roleDef.AttachedPolicies
+				role = roleDef
 			}
 		}
 		if bucketPolicyName != "" {
@@ -1753,7 +1775,7 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 			policies = append(copied, bucketPolicyName)
 		}
 
-		baseResult, err = m.policyEngine.Evaluate(ctx, "", evalCtx, policies)
+		baseResult, err = m.policyEngine.EvaluateWithInline(ctx, "", evalCtx, policies, role.inlinePolicies())
 		if err != nil {
 			return false, fmt.Errorf("policy evaluation failed: %w", err)
 		}
@@ -1852,6 +1874,7 @@ func (m *IAMManager) IsPrincipalActionExplicitlyDenied(ctx context.Context, prin
 	// tokens (validated on the JWT path); for our own session tokens, reject a
 	// revoked session.
 	var sessionInfo *sts.SessionInfo
+	var role *RoleDefinition
 	if sessionToken != "" && m.stsService != nil && !isOIDCToken(sessionToken) {
 		var err error
 		sessionInfo, err = m.stsService.ValidateSessionToken(ctx, sessionToken)
@@ -1867,7 +1890,7 @@ func (m *IAMManager) IsPrincipalActionExplicitlyDenied(ctx context.Context, prin
 				return false, fmt.Errorf("session has been revoked")
 			}
 		}
-		if _, err := m.checkSessionRoleBinding(ctx, sessionInfo); err != nil {
+		if role, err = m.checkSessionRoleBinding(ctx, sessionInfo); err != nil {
 			return false, err
 		}
 	}
@@ -1887,9 +1910,9 @@ func (m *IAMManager) IsPrincipalActionExplicitlyDenied(ctx context.Context, prin
 	}
 
 	// Base policies: the caller's attached identity policies, or for a chained
-	// caller the assumed role's attached policies.
-	if len(policyNames) > 0 {
-		result, err := m.policyEngine.Evaluate(ctx, "", evalCtx, policyNames)
+	// caller the assumed role's attached and inline policies.
+	if inline := role.inlinePolicies(); len(policyNames) > 0 || len(inline) > 0 {
+		result, err := m.policyEngine.EvaluateWithInline(ctx, "", evalCtx, policyNames, inline)
 		if err != nil {
 			return false, fmt.Errorf("policy evaluation failed: %w", err)
 		}

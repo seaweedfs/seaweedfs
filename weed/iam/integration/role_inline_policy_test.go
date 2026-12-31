@@ -1,0 +1,127 @@
+package integration
+
+import (
+	"context"
+	"testing"
+
+	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
+	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func statementPolicy(effect, action, resource string) *policy.PolicyDocument {
+	return &policy.PolicyDocument{Version: "2012-10-17", Statement: []policy.Statement{{
+		Effect: effect, Action: []string{action}, Resource: []string{resource},
+	}}}
+}
+
+// The inline policies of a role are evaluated with its attached ones, for the
+// sessions it already has as well: they are those of the role as it is now.
+func TestInlinePoliciesOfARole(t *testing.T) {
+	ctx := context.Background()
+	m := setupIntegratedIAMSystem(t)
+	resp, err := m.AssumeRoleWithWebIdentity(ctx, &sts.AssumeRoleWithWebIdentityRequest{
+		RoleArn:          "arn:aws:iam::role/S3ReadOnlyRole",
+		WebIdentityToken: createTestJWT(t, "https://test-issuer.com", "test-user-123", "test-signing-key"),
+		RoleSessionName:  "inline-test",
+	})
+	require.NoError(t, err)
+	const secret, public = "arn:aws:s3:::bucket/secret/key", "arn:aws:s3:::bucket/public/key"
+
+	setInline := func(inline map[string]*policy.PolicyDocument) {
+		t.Helper()
+		require.NoError(t, m.UpdateRole(ctx, "S3ReadOnlyRole", func(role *RoleDefinition) (*RoleDefinition, error) {
+			role.InlinePolicies = inline
+			return role, nil
+		}))
+	}
+	// A session carries the names of the attached policies; one without them has
+	// those looked up.
+	for _, carried := range [][]string{{"S3ReadOnlyPolicy"}, nil} {
+		allowed := func(action, resource string) bool {
+			t.Helper()
+			ok, err := m.IsActionAllowed(ctx, &ActionRequest{
+				Principal:    resp.AssumedRoleUser.Arn,
+				Action:       action,
+				Resource:     resource,
+				SessionToken: resp.Credentials.SessionToken,
+				PolicyNames:  carried,
+			})
+			require.NoError(t, err)
+			return ok
+		}
+		denied := func(action, resource string) bool {
+			t.Helper()
+			d, err := m.IsPrincipalActionExplicitlyDenied(ctx, resp.AssumedRoleUser.Arn, action, resource, carried, resp.Credentials.SessionToken, nil)
+			require.NoError(t, err)
+			return d
+		}
+
+		setInline(nil)
+		assert.True(t, allowed("s3:GetObject", secret))
+		assert.False(t, allowed("s3:PutObject", public))
+
+		setInline(map[string]*policy.PolicyDocument{
+			"write":      statementPolicy("Allow", "s3:PutObject", "arn:aws:s3:::bucket/public/*"),
+			"no-secrets": statementPolicy("Deny", "s3:*", "arn:aws:s3:::bucket/secret/*"),
+		})
+		assert.True(t, allowed("s3:PutObject", public), "an inline policy adds to the attached ones")
+		assert.False(t, allowed("s3:PutObject", "arn:aws:s3:::other/public/key"))
+		assert.True(t, allowed("s3:GetObject", public))
+		assert.False(t, allowed("s3:GetObject", secret), "an inline Deny wins over an attached policy")
+		assert.True(t, denied("s3:GetObject", secret), "and over a bucket policy")
+		assert.False(t, denied("s3:GetObject", public))
+	}
+}
+
+// A role that has nothing but inline policies has the rights they give, and no
+// others, also where the default is to allow.
+func TestARoleWithInlinePoliciesOnly(t *testing.T) {
+	ctx := context.Background()
+	for _, defaultEffect := range []string{"Deny", "Allow"} {
+		m := NewIAMManager()
+		require.NoError(t, m.Initialize(&IAMConfig{
+			STS:    &sts.STSConfig{Issuer: "test-sts", SigningKey: []byte("test-signing-key-32-characters-long")},
+			Policy: &policy.PolicyEngineConfig{DefaultEffect: defaultEffect, StoreType: "memory"},
+			Roles:  &RoleStoreConfig{StoreType: "memory"},
+		}, func() string { return "localhost:8888" }))
+		require.NoError(t, m.CreateRole(ctx, "", "app", &RoleDefinition{
+			InlinePolicies: map[string]*policy.PolicyDocument{"read": statementPolicy("Allow", "s3:GetObject", "arn:aws:s3:::bucket/*")},
+		}))
+		for action, want := range map[string]bool{"s3:GetObject": true, "s3:PutObject": false} {
+			allowed, err := m.IsActionAllowed(ctx, &ActionRequest{
+				Principal: "arn:aws:sts::000000000000:assumed-role/app/session",
+				Action:    action,
+				Resource:  "arn:aws:s3:::bucket/key",
+			})
+			require.NoError(t, err)
+			assert.Equal(t, want, allowed, "%s with default effect %s", action, defaultEffect)
+		}
+	}
+}
+
+func TestAnInvalidInlinePolicyIsNotStored(t *testing.T) {
+	m := setupIntegratedIAMSystem(t)
+	for name, document := range map[string]*policy.PolicyDocument{
+		"no document":  nil,
+		"wrong effect": statementPolicy("allow", "s3:GetObject", "*"),
+	} {
+		err := m.CreateRole(context.Background(), "", "app", &RoleDefinition{InlinePolicies: map[string]*policy.PolicyDocument{"p": document}})
+		assert.ErrorContains(t, err, "invalid inline policy p", name)
+	}
+}
+
+// What a caller does to a role it got does not change the stored one.
+func TestACopiedRoleHasInlinePoliciesOfItsOwn(t *testing.T) {
+	for name, copyRole := range map[string]func(*RoleDefinition) *RoleDefinition{
+		"memory store": copyRoleDefinition,
+		"cache":        genericCopyRoleDefinition,
+	} {
+		stored := &RoleDefinition{InlinePolicies: map[string]*policy.PolicyDocument{"read": statementPolicy("Allow", "s3:GetObject", "*")}}
+		copied := copyRole(stored)
+		assert.Equal(t, stored.InlinePolicies, copied.InlinePolicies, name)
+		delete(copied.InlinePolicies, "read")
+		assert.Contains(t, stored.InlinePolicies, "read", name)
+	}
+}

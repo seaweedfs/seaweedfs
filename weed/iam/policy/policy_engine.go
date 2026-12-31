@@ -434,6 +434,12 @@ func (e *PolicyEngine) StoreType() string {
 
 // Evaluate evaluates policies against a request context (filerAddress ignored for memory stores)
 func (e *PolicyEngine) Evaluate(ctx context.Context, filerAddress string, evalCtx *EvaluationContext, policyNames []string) (*EvaluationResult, error) {
+	return e.EvaluateWithInline(ctx, filerAddress, evalCtx, policyNames, nil)
+}
+
+// EvaluateWithInline is Evaluate for a principal that has the policies in inline,
+// by name, besides those stored under policyNames.
+func (e *PolicyEngine) EvaluateWithInline(ctx context.Context, filerAddress string, evalCtx *EvaluationContext, policyNames []string, inline map[string]*PolicyDocument) (*EvaluationResult, error) {
 	if !e.initialized {
 		return nil, fmt.Errorf("policy engine not initialized")
 	}
@@ -456,14 +462,8 @@ func (e *PolicyEngine) Evaluate(ctx context.Context, filerAddress string, evalCt
 	explicitDeny := false
 	hasAllow := false
 
-	// Evaluate each policy
-	for _, policyName := range policyNames {
-		policy, err := e.store.GetPolicy(ctx, filerAddress, policyName)
-		if err != nil {
-			continue // Skip policies that can't be loaded
-		}
-
-		// Evaluate each statement in the policy
+	// Evaluate each statement in the policy
+	evaluate := func(policyName string, policy *PolicyDocument) {
 		for _, statement := range policy.Statement {
 			e.noteObjectTagUse(ctx, &statement, evalCtx)
 			if e.statementMatches(&statement, evalCtx) {
@@ -482,6 +482,18 @@ func (e *PolicyEngine) Evaluate(ctx context.Context, filerAddress string, evalCt
 				}
 			}
 		}
+	}
+
+	// Evaluate each policy
+	for _, policyName := range policyNames {
+		policy, err := e.store.GetPolicy(ctx, filerAddress, policyName)
+		if err != nil {
+			continue // Skip policies that can't be loaded
+		}
+		evaluate(policyName, policy)
+	}
+	for policyName, policy := range inline {
+		evaluate(policyName, policy)
 	}
 
 	result.MatchingStatements = matchingStatements
