@@ -427,7 +427,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	if replacesSource && (replaceMeta || replaceTagging || changesStorageClass) && s3a.canUseMetadataOnlySelfCopy(entry, r, dstBucket, dstObject) {
 		// No data moves here, but a new checksum has to read all of it, which
 		// takes as long. It is read before the lock that the update can take.
-		keepAlive := startCopyKeepAlive(w, r, checksum.changes(entry), copySourceVersionHeader(copySourceVersionId), requestedEncryptionHeaders(r, deserializeEntrySSEKMSKey(entry.Extended)))
+		keepAlive := startCopyKeepAlive(w, r, checksum.algorithm != ChecksumAlgorithmNone, copySourceVersionHeader(copySourceVersionId), requestedEncryptionHeaders(r, deserializeEntrySSEKMSKey(entry.Extended)))
 		defer keepAlive.halt()
 		if err := checksum.compute(s3a, r, entry); err != nil {
 			glog.Errorf("CopyObjectHandler: checksum of %s/%s: %v", srcBucket, srcObject, err)

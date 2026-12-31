@@ -281,6 +281,44 @@ func TestCopyObjectChecksumAlgorithmKeepsSelfCopyAlive(t *testing.T) {
 	require.Contains(t, keptAliveBody(t, w), "<ChecksumSHA256>"+sha256Base64(data)+"</ChecksumSHA256>")
 }
 
+// The object may be replaced by one without the checksum before it is updated.
+func TestCopyObjectChecksumAlgorithmKeepsReplacedSelfCopyAlive(t *testing.T) {
+	m := newSSES3MultipartTest(t)
+	oldDelay, oldInterval := copyKeepAliveDelay, copyKeepAliveInterval
+	t.Cleanup(func() { copyKeepAliveDelay, copyKeepAliveInterval = oldDelay, oldInterval })
+	copyKeepAliveDelay, copyKeepAliveInterval = 0, time.Millisecond
+	m.multipartObject("obj", false, false)
+	withChecksum := m.entry("/buckets/b/obj")
+	data := m.multipartObject("new", false, false)
+	replaced := proto.Clone(m.entry("/buckets/b/new")).(*filer_pb.Entry)
+	replaced.Name = "obj"
+	withChecksum.Extended[s3_constants.ExtChecksumAlgorithm] = []byte(s3_constants.AmzChecksumSHA256)
+	withChecksum.Extended[s3_constants.ExtChecksumValue] = []byte(sha256Base64([]byte("before")))
+	withChecksum.Extended[s3_constants.ExtChecksumType] = []byte(s3_constants.ChecksumTypeFullObject)
+
+	lookups, replaceAt := 0, 0
+	m.filer.beforeLookup = func(key string) {
+		if key != "/buckets/b/obj" {
+			return
+		}
+		if lookups++; lookups == replaceAt {
+			m.filer.entries[key] = replaced
+		}
+	}
+	update := func() *httptest.ResponseRecorder {
+		m.filer.mu.Lock()
+		m.filer.entries["/buckets/b/obj"] = proto.Clone(withChecksum).(*filer_pb.Entry)
+		lookups = 0
+		m.filer.mu.Unlock()
+		return copyWithHeaders(m.s3a, "obj", "obj", map[string]string{s3_constants.AmzChecksumAlgorithm: "SHA256",
+			s3_constants.AmzServerSideEncryption: s3_constants.SSEAlgorithmAES256, s3_constants.AmzUserMetaDirective: DirectiveReplace})
+	}
+	require.Equal(t, http.StatusOK, update().Code)
+	replaceAt = lookups // the last one reads what the update is based on
+	m.volume.beforeRead = func(string) { time.Sleep(20 * time.Millisecond) }
+	require.Contains(t, keptAliveBody(t, update()), "<ChecksumSHA256>"+sha256Base64(data)+"</ChecksumSHA256>")
+}
+
 func TestCopyObjectRefusesChecksumAlgorithm(t *testing.T) {
 	s3a, filer, _ := routedNotificationServer(t, "")
 	filer.mu.Lock()
