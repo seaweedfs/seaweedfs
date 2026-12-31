@@ -958,6 +958,7 @@ func (scanner *VolumeFileScanner4Vacuum) VisitNeedle(n *needle.Needle, offset in
 			return fmt.Errorf("cannot append needle: %s", err)
 		}
 		scanner.newOffset += int64(len(record))
+		scanner.writeThrottler.MaybeSlowdown(int64(len(record)))
 		return nil
 	}
 	if isVacuumTtlExpired(n, scanner.v.Ttl, time.Unix(int64(scanner.now), 0)) {
