@@ -130,10 +130,11 @@ type stubFilerServer struct {
 	// volumeUrls locates volumes for LookupVolume; other volumes are not found.
 	volumeUrls map[string]string
 	filerGroup string
+	signature  int32
 }
 
 func (s *stubFilerServer) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
-	return &filer_pb.GetFilerConfigurationResponse{DirBuckets: "/buckets", FilerGroup: s.filerGroup}, nil
+	return &filer_pb.GetFilerConfigurationResponse{DirBuckets: "/buckets", FilerGroup: s.filerGroup, Signature: s.signature}, nil
 }
 
 func (s *stubFilerServer) LookupVolume(ctx context.Context, req *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
