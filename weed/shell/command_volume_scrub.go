@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -236,26 +237,25 @@ func (c *commandVolumeScrub) repairNeedles(writer io.Writer, maxParallelization 
 				fmt.Fprintf(writer, "volume %d on %s: repaired %d of %d damaged needles\n", vid, addr, len(needles)-len(left), len(needles))
 				if err != nil {
 					fmt.Fprintf(writer, "\t%v\n", err)
+					err = fmt.Errorf("repair volume %d on %s: %w", vid, addr, err)
 				}
 				for _, n := range left {
-					if len(n.reasons) != 0 {
-						fmt.Fprintf(writer, "\tneedle %s: %s\n", types.NeedleId(n.NeedleId).FileId(vid), strings.Join(n.reasons, ", "))
-					}
+					// those that were not tried after the error above have no reason
+					reasons := cmp.Or(strings.Join(n.reasons, ", "), "not repaired")
+					fmt.Fprintf(writer, "\tneedle %s: %s\n", types.NeedleId(n.NeedleId).FileId(vid), reasons)
 				}
-				return nil
+				return err
 			})
 		}
 	}
-	if err := ewg.Wait(); err != nil {
-		return err
-	}
+	err = ewg.Wait()
 	if total != 0 {
 		fmt.Fprintf(writer, "Repaired %d of %d damaged needles\n", repaired, total)
 	}
 	if repaired != 0 {
 		fmt.Fprintf(writer, "The old records of these are reported until their volumes are vacuumed.\n")
 	}
-	return nil
+	return err
 }
 
 // unrepairedNeedle is a damaged needle, with why each replica that was asked cannot help.

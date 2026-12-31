@@ -2,6 +2,7 @@ package mount
 
 import (
 	"bufio"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	hpb "github.com/seaweedfs/seaweedfs/weed/pb/mount_handover_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // Handover state: what a new `weed mount` process needs, beyond the FUSE
@@ -189,6 +191,10 @@ func (wfs *WFS) ExportHandoverState(w io.Writer) (err error) {
 	}
 	if wfs.exportedHandles != nil {
 		identity.NfsOwner = wfs.exportedHandles.owner
+	}
+	if wfs.rootACL.Load() != nil {
+		root, _, _ := wfs.maybeLoadEntry(context.Background(), util.FullPath(wfs.option.FilerMountRootPath))
+		identity.RootAcl = root.GetExtended()[accessACLKey]
 	}
 	if err := e.write(&hpb.HandoverFrame{Body: &hpb.HandoverFrame_Identity{Identity: identity}}); err != nil {
 		return err
@@ -436,6 +442,9 @@ func (wfs *WFS) installHandover(imp *handoverImport) error {
 
 	wfs.signature = imp.identity.Signature
 	wfs.posixSid = imp.identity.PosixSid
+	if _, ok := aclMode(imp.identity.RootAcl); ok {
+		wfs.keepRootACL(imp.identity.RootAcl)
+	}
 	wfs.handoverMetaTsNs = imp.identity.MetaResumeTsNs
 	wfs.handoverMetaIsStreamPosition = imp.identity.MetaResumeIsStreamPosition
 	if wfs.metaCache != nil {

@@ -288,7 +288,8 @@ func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, v
 				result.deleteMarker = true
 			}
 		}
-		governanceBypassAllowed := s3a.evaluateGovernanceBypassRequest(r, bucket, object)
+		// DeleteObjects names the version in its body, not in the query.
+		governanceBypassAllowed := s3a.evaluateGovernanceBypassRequest(objectKeyPolicyRequest(r, r.Method, bucket, object, versionId), bucket, object)
 		if err := s3a.enforceObjectLockProtections(r, bucket, object, versionId, governanceBypassAllowed); err != nil {
 			glog.V(2).Infof("deleteVersionedObject: object lock check failed for %s/%s version %s: %v", bucket, object, versionId, err)
 			return result, s3err.ErrAccessDenied
@@ -374,7 +375,7 @@ func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, v
 		return result, s3err.ErrNone
 
 	case versioningState == s3_constants.VersioningSuspended:
-		governanceBypassAllowed := s3a.evaluateGovernanceBypassRequest(r, bucket, object)
+		governanceBypassAllowed := s3a.evaluateGovernanceBypassRequest(objectKeyPolicyRequest(r, r.Method, bucket, object, versionId), bucket, object)
 		if err := s3a.enforceObjectLockProtections(r, bucket, object, "null", governanceBypassAllowed); err != nil {
 			glog.V(2).Infof("deleteVersionedObject: object lock check failed for %s/%s null version: %v", bucket, object, err)
 			return result, s3err.ErrAccessDenied
@@ -796,10 +797,11 @@ func (s3a *S3ApiServer) DeleteMultipleObjectsHandler(w http.ResponseWriter, r *h
 				outcome.code = s3err.ErrAccessDenied
 				return outcome
 			}
-			if authErr := s3a.iam.AuthorizeObjectDelete(r, identity, bucket, key, object.VersionId); authErr != s3err.ErrNone {
+			keyReq := requestWithIfMatch(r, object.ETag)
+			if authErr := s3a.iam.AuthorizeObjectDelete(keyReq, identity, bucket, key, object.VersionId); authErr != s3err.ErrNone {
 				// Defer to the recheck, mirroring the copy-source fallback: a
 				// tag-conditioned Allow may still grant what phase one denied.
-				if authErr != s3err.ErrAccessDenied || s3a.recheckPolicyForKeyWithLookup(r, http.MethodDelete, bucket, key, object.VersionId, string(s3_constants.ACTION_WRITE), "DeleteMultipleObjectsHandler") != s3err.ErrNone {
+				if authErr != s3err.ErrAccessDenied || s3a.recheckPolicyForKeyWithLookup(keyReq, http.MethodDelete, bucket, key, object.VersionId, string(s3_constants.ACTION_WRITE), "DeleteMultipleObjectsHandler") != s3err.ErrNone {
 					outcome.code = authErr
 					return outcome
 				}
@@ -807,7 +809,7 @@ func (s3a *S3ApiServer) DeleteMultipleObjectsHandler(w http.ResponseWriter, r *h
 			if outcome.code = s3a.checkVersionIdConfigured(bucket, object.VersionId); outcome.code != s3err.ErrNone {
 				return outcome
 			}
-			if outcome.code = s3a.recheckTagConditionedPolicyWithLookup(objectKeyPolicyRequest(r, http.MethodDelete, bucket, key, object.VersionId), bucket, key, object.VersionId, string(s3_constants.ACTION_WRITE), "DeleteMultipleObjectsHandler"); outcome.code != s3err.ErrNone {
+			if outcome.code = s3a.recheckTagConditionedPolicyWithLookup(objectKeyPolicyRequest(keyReq, http.MethodDelete, bucket, key, object.VersionId), bucket, key, object.VersionId, string(s3_constants.ACTION_WRITE), "DeleteMultipleObjectsHandler"); outcome.code != s3err.ErrNone {
 				return outcome
 			}
 
@@ -856,7 +858,7 @@ func (s3a *S3ApiServer) DeleteMultipleObjectsHandler(w http.ResponseWriter, r *h
 					return s3err.ErrNone
 				}
 
-				governanceBypassAllowed := s3a.evaluateGovernanceBypassRequest(r, bucket, key)
+				governanceBypassAllowed := s3a.evaluateGovernanceBypassRequest(objectKeyPolicyRequest(r, r.Method, bucket, key, object.VersionId), bucket, key)
 				if err := s3a.enforceObjectLockProtections(r, bucket, key, "", governanceBypassAllowed); err != nil {
 					glog.V(2).Infof("DeleteMultipleObjectsHandler: object lock check failed for %s/%s: %v", bucket, key, err)
 					return s3err.ErrAccessDenied

@@ -22,6 +22,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync/atomic"
 
@@ -61,6 +62,7 @@ const (
 	AmzDeleteMarker     = "X-Amz-Delete-Marker"
 
 	SeaweedFSUploadId                = "X-Seaweedfs-Upload-Id"
+	SeaweedFSUploadHeaders           = "X-Seaweedfs-Upload-Headers" // of CreateMultipartUpload, for the policies on its parts
 	SeaweedFSExtract                 = "X-Seaweedfs-Extract"
 	SeaweedFSExtractedCount          = "X-Seaweedfs-Extracted-Count"
 	AmzMetaSnowballAutoExtract       = "X-Amz-Meta-Snowball-Auto-Extract"
@@ -263,7 +265,9 @@ func SetAllowBackslashInObjectKey(allow bool) {
 // segment, or embed a NUL byte. Such keys are collapsed by filepath.Join
 // inside the filer and would escape the bucket directory, so they must not
 // reach the gRPC layer. Keys inside the bucket's multipart staging folder
-// are rejected too: its parts belong to the multipart APIs.
+// are rejected too: its parts belong to the multipart APIs. So is a key of
+// slashes alone. Normalization leaves nothing of it, and the path of the bucket
+// itself would stand for the object.
 // Gorilla mux URL-decodes captured vars before this runs, so `%2e%2e` is
 // already `..` here.
 func IsValidObjectKey(object string) bool {
@@ -276,7 +280,11 @@ func IsValidObjectKey(object string) bool {
 	if !allowBackslashInObjectKey.Load() {
 		object = strings.ReplaceAll(object, "\\", "/")
 	}
-	segments := strings.Split(strings.TrimLeft(object, "/"), "/")
+	object = strings.TrimLeft(object, "/")
+	if object == "" {
+		return false
+	}
+	segments := strings.Split(object, "/")
 	if segments[0] == MultipartUploadsFolder {
 		return false
 	}
@@ -335,6 +343,24 @@ func NormalizeObjectKey(object string) string {
 	}
 
 	return object
+}
+
+// ParseCopySource returns the object that an X-Amz-Copy-Source header names, and
+// its version if it names one.
+func ParseCopySource(header string) (bucket, object, versionId string) {
+	path := header
+	if beforeQuery, query, found := strings.Cut(header, "?"); found {
+		if values, err := url.ParseQuery(query); err == nil && values.Has("versionId") {
+			path, versionId = beforeQuery, values.Get("versionId")
+		}
+	}
+	// A path, where a plus sign is no space. One that cannot be decoded is taken
+	// as it is.
+	if decoded, err := url.PathUnescape(path); err == nil {
+		path = decoded
+	}
+	bucket, object, _ = strings.Cut(strings.TrimPrefix(path, "/"), "/")
+	return bucket, NormalizeObjectKey(object), versionId
 }
 
 // removeDuplicateSlashes removes consecutive slashes from a path

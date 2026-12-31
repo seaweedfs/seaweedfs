@@ -56,3 +56,29 @@ func TestTrustPolicyWithTagSession(t *testing.T) {
 		require.Equal(t, want, result.Effect, actions)
 	}
 }
+
+func TestTrustPolicyNamesAPrincipal(t *testing.T) {
+	for principal, valid := range map[string]bool{
+		`"*"`:          true,
+		`{"AWS": "*"}`: true,
+		`{"AWS": ["arn:aws:iam::000000000000:user/dev"], "Service": "ec2.amazonaws.com"}`: true,
+
+		`""`:                                     false,
+		`{}`:                                     false,
+		`{"AWS": ""}`:                            false,
+		`{"AWS": []}`:                            false,
+		`{"AWS": [""]}`:                          false,
+		`{"AWS": null}`:                          false,
+		`{"AWS": 1}`:                             false,
+		`{"AWS": "*", "Federated": []}`:          false,
+		`["arn:aws:iam::000000000000:user/dev"]`: false,
+		`{"AWS": {"Federated": "*"}}`:            false,
+		`{"AWS": [["*"]]}`:                       false,
+	} {
+		var document PolicyDocument
+		require.NoError(t, json.Unmarshal([]byte(`{"Version": "2012-10-17", "Statement": [{"Effect": "Allow",
+			"Principal": `+principal+`, "Action": "sts:AssumeRole"}]}`), &document))
+		err := ValidateTrustPolicyDocument(&document)
+		require.Equal(t, valid, err == nil, "%s: %v", principal, err)
+	}
+}

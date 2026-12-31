@@ -3707,6 +3707,8 @@ impl Volume {
                 sb.version = version;
                 sb.to_bytes()
             };
+            // version() prefers the .vif version, which a leftover .vif sets
+            self.volume_info.write().unwrap().version = version.0 as u32;
             dat_file.seek(SeekFrom::Start(0))?;
             dat_file.write_all(&bytes)?;
             dat_file.sync_all()?;
@@ -6061,21 +6063,20 @@ impl Volume {
     }
 
     /// Whether a read of the needle gets the damaged record: it was neither deleted
-    /// nor written again since. Mirrors Go's Volume.ReadsRecordOf.
-    pub fn reads_record_of(&self, damaged: &DamagedNeedle) -> bool {
+    /// nor written again since. An error means that this is not known. Mirrors Go's
+    /// Volume.ReadsRecordOf.
+    pub fn reads_record_of(&self, damaged: &DamagedNeedle) -> Result<bool, VolumeError> {
         let _guard = self.data_file_access_control.read_lock();
-        if self.unavailable_error().is_some() {
-            return false;
+        if let Some(e) = self.unavailable_error() {
+            return Err(e);
         }
         let io = self.io.read().unwrap();
         let Some(nm) = io.nm.as_ref() else {
-            return false;
+            return Ok(false);
         };
-        self.lookup(nm, damaged.id).is_ok_and(|found| {
-            found.is_some_and(|nv| {
-                !nv.size.is_deleted() && nv.offset == damaged.offset && nv.size == damaged.size
-            })
-        })
+        Ok(self.lookup(nm, damaged.id)?.is_some_and(|nv| {
+            !nv.size.is_deleted() && nv.offset == damaged.offset && nv.size == damaged.size
+        }))
     }
 
     /// For a caller that holds the sync lock, without which the .dat can have a
@@ -13846,7 +13847,7 @@ mod tests {
         let scrub = || {
             let (_, broken, damaged) = v.scrub_needles().unwrap();
             assert_eq!(broken.len(), damaged.len(), "{broken:?}");
-            let read = damaged.iter().filter(|d| v.reads_record_of(d));
+            let read = damaged.iter().filter(|d| v.reads_record_of(d).unwrap());
             let read: Vec<u64> = read.map(|d| d.id.0).collect();
             (damaged.iter().map(|d| d.id.0).collect::<Vec<_>>(), read)
         };
@@ -15682,6 +15683,61 @@ mod tests {
                 assert_eq!(v.read_needle_with_option(&mut got, &mut option).unwrap(), 0);
                 assert_eq!(got.cookie, empty.cookie, "version {version:?}");
                 assert_eq!(v.get_io_error_state().1, 0, "version {version:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_new_volume_runs_as_its_super_block_version() {
+        for version in [VERSION_1, VERSION_2, VERSION_3] {
+            for leftover_vif in [false, true] {
+                let tmp = TempDir::new().unwrap();
+                let dir = tmp.path().to_str().unwrap();
+                if leftover_vif {
+                    fs::write(tmp.path().join("1.vif"), "{}").unwrap();
+                }
+                let open = || {
+                    Volume::new(
+                        dir,
+                        dir,
+                        VolumeId(1),
+                        NeedleMapKind::InMemory,
+                        &VolumeSpec {
+                            version,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap()
+                };
+                let v = open();
+                assert_eq!(v.version(), version, "leftover .vif {leftover_vif}");
+                let mut n = Needle {
+                    id: NeedleId(1),
+                    cookie: Cookie(0x1234),
+                    data: b"payload".to_vec(),
+                    data_size: 7,
+                    ..Needle::default()
+                };
+                v.write_needle(&mut n, true, false).unwrap();
+                drop(v);
+
+                let v = open();
+                assert_eq!(v.version(), version, "leftover .vif {leftover_vif}");
+                let read = || {
+                    let mut got = Needle {
+                        id: NeedleId(1),
+                        ..Needle::default()
+                    };
+                    let count = v
+                        .read_needle(&mut got)
+                        .unwrap_or_else(|e| panic!("version {version:?}: {e}"));
+                    assert_eq!(count, 7, "version {version:?}");
+                    got.data
+                };
+                assert_eq!(read(), b"payload");
+                v.compact_by_index(0, 0, |_| true).unwrap();
+                v.commit_compact().unwrap();
+                assert_eq!(read(), b"payload", "version {version:?} after a vacuum");
             }
         }
     }

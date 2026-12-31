@@ -43,6 +43,24 @@ func Region() string {
 	return ""
 }
 
+// BucketRegion is the region that clients are told for a bucket. Without a
+// configured one any is accepted, and it is that of GetBucketLocation, whose
+// empty answer means us-east-1.
+func BucketRegion() string {
+	if r := Region(); r != "" {
+		return r
+	}
+	return "us-east-1"
+}
+
+// isHeadBucket reports whether r is a HeadBucket. S3 answers it with the region
+// even if the caller has no access to the bucket, and the SDKs look for a region
+// with a request that is not signed.
+func isHeadBucket(r *http.Request) bool {
+	vars := mux.Vars(r)
+	return r.Method == http.MethodHead && vars["bucket"] != "" && vars["object"] == ""
+}
+
 func isWrongRegion(errorCode ErrorCode) bool {
 	return errorCode == ErrAuthorizationHeaderWrongRegion || errorCode == ErrAuthorizationQueryWrongRegion
 }
@@ -88,8 +106,8 @@ func WriteErrorResponseWithMessage(w http.ResponseWriter, r *http.Request, error
 		// waits instead of retrying straight into the overload.
 		w.Header().Set("Retry-After", "1")
 	}
-	if isWrongRegion(errorCode) {
-		w.Header().Set(BucketRegionHeader, errorResponse.Region)
+	if isWrongRegion(errorCode) || isHeadBucket(r) && errorCode != ErrNoSuchBucket {
+		w.Header().Set(BucketRegionHeader, BucketRegion())
 	}
 	WriteXMLResponse(w, r, apiError.HTTPStatusCode, errorResponse)
 	PostLog(r, apiError.HTTPStatusCode, errorCode)

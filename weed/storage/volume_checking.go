@@ -145,15 +145,18 @@ type DamagedNeedle struct {
 func (d *DamagedNeedle) Error() string { return d.err.Error() }
 
 // ReadsRecordOf reports whether a read of the needle gets the damaged record: it was
-// neither deleted nor written again since.
-func (v *Volume) ReadsRecordOf(d *DamagedNeedle) bool {
+// neither deleted nor written again since. An error means that this is not known.
+func (v *Volume) ReadsRecordOf(d *DamagedNeedle) (bool, error) {
 	v.dataFileAccessLock.RLock()
 	defer v.dataFileAccessLock.RUnlock()
-	if v.nm == nil || v.UnavailableError() != nil {
-		return false
+	if err := v.UnavailableError(); err != nil || v.nm == nil {
+		return false, err
 	}
 	nv, found, err := v.lookup(d.Id)
-	return err == nil && found && !nv.Size.IsDeleted() && nv.Offset == d.offset && nv.Size == d.Size
+	if err != nil || !found {
+		return false, err
+	}
+	return !nv.Size.IsDeleted() && nv.Offset == d.offset && nv.Size == d.Size, nil
 }
 
 func (s *volumeScrub) run() (int64, []error) {

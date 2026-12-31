@@ -78,6 +78,22 @@ func TestRenameObject(t *testing.T) {
 	assert.Equal(t, aws.ToString(put.ETag), aws.ToString(resp.ETag), "ETag must survive the rename")
 }
 
+// TestRenameObjectKeepsOctetStream renames octets to the name of a page, which must
+// not make them one.
+func TestRenameObjectKeepsOctetStream(t *testing.T) {
+	client := getS3Client(t)
+	bucketName := getNewBucketName()
+	createBucket(t, client, bucketName)
+	defer deleteBucket(t, client, bucketName)
+
+	putObjectWithMetadata(t, client, bucketName, "source", "<html></html>", nil, "application/octet-stream")
+	renameObject(t, client, bucketName, "source", "page.html")
+
+	resp := getObject(t, client, bucketName, "page.html")
+	assert.Equal(t, "<html></html>", getObjectBody(t, resp))
+	assert.Equal(t, "application/octet-stream", aws.ToString(resp.ContentType))
+}
+
 // TestRenameObjectOverwritesDestination: without a conditional header a rename
 // replaces whatever the destination key held.
 func TestRenameObjectOverwritesDestination(t *testing.T) {

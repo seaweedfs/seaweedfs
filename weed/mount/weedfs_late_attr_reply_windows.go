@@ -6,3 +6,8 @@ import "github.com/seaweedfs/go-fuse/v2/fuse"
 func serverTakesLateAttrReply(*fuse.Server) bool {
 	return false
 }
+
+// WinFsp passes no ACLs on.
+func serverIgnoresACLs(*fuse.Server) bool {
+	return true
+}

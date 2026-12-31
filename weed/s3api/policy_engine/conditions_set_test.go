@@ -189,14 +189,14 @@ func TestOriginalGrantsSupplementOnlyForAnyValue(t *testing.T) {
 	anyValue := PolicyConditions{
 		"ForAnyValue:StringEquals": {key: NewStringOrStringSlice("uri=original")},
 	}
-	if !evaluateConditions(anyValue, contextValues, nil, nil, originalGrants) {
+	if !evaluateConditions(anyValue, contextValues, nil, nil, originalGrants, PolicyEffectDeny) {
 		t.Error("ForAnyValue should see the original grant values")
 	}
 
 	allValues := PolicyConditions{
 		"ForAllValues:StringEquals": {key: NewStringOrStringSlice("id=canonical")},
 	}
-	if !evaluateConditions(allValues, contextValues, nil, nil, originalGrants) {
+	if !evaluateConditions(allValues, contextValues, nil, nil, originalGrants, PolicyEffectDeny) {
 		t.Error("ForAllValues should be evaluated on the canonical values only")
 	}
 }

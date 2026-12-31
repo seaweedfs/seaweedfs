@@ -310,6 +310,10 @@ type WFS struct {
 	kernelAttrNow func() time.Time
 	// lateAttrReplies: the kernel is one of kernelTakesLateAttrReply.
 	lateAttrReplies bool
+	// noACLs: the kernel is one of serverIgnoresACLs.
+	noACLs bool
+	// rootACL is the access ACL set for the mount's root, see keepRootACL.
+	rootACL atomic.Pointer[[]byte]
 
 	// asyncFlushWg tracks pending background flush work items for writebackCache mode.
 	// Must be waited on before unmount cleanup to prevent data loss.
@@ -909,6 +913,7 @@ func (wfs *WFS) String() string {
 func (wfs *WFS) Init(server *fuse.Server) {
 	wfs.fuseServer = server
 	wfs.lateAttrReplies = serverTakesLateAttrReply(server)
+	wfs.noACLs = serverIgnoresACLs(server)
 }
 
 // interruptGrace is how long an interrupted request may go on, see ctxFromCancel.
@@ -1044,7 +1049,7 @@ func (wfs *WFS) maybeLoadEntry(ctx context.Context, fullpath util.FullPath) (*fi
 
 	// return a valid entry for the mount root
 	if string(fullpath) == wfs.option.FilerMountRootPath {
-		return &filer_pb.Entry{
+		root := &filer_pb.Entry{
 			Name:        name,
 			IsDirectory: true,
 			Attributes: &filer_pb.FuseAttributes{
@@ -1054,7 +1059,12 @@ func (wfs *WFS) maybeLoadEntry(ctx context.Context, fullpath util.FullPath) (*fi
 				Gid:      wfs.option.MountGid,
 				Crtime:   wfs.option.MountCtime.Unix(),
 			},
-		}, entryVersion{}, fuse.OK
+		}
+		if acl := wfs.rootACL.Load(); acl != nil {
+			root.Extended = map[string][]byte{accessACLKey: *acl}
+			chmodACL(root) // there may have been one since
+		}
+		return root, entryVersion{}, fuse.OK
 	}
 
 	entry, version, status := wfs.lookupEntry(ctx, fullpath)

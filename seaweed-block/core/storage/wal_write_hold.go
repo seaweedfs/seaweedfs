@@ -18,6 +18,7 @@ type walWriteArrival struct {
 	store   *WALStore
 	arrival time.Time
 	order   uint64
+	fence   uint64 // the store's localFence at the arrival
 }
 
 func newWALWriteArrival(s *WALStore, arrival time.Time) walWriteArrival {
@@ -28,7 +29,7 @@ func newWALWriteArrival(s *WALStore, arrival time.Time) walWriteArrival {
 	if s.admission != nil {
 		order = s.admission.newCommandOrder()
 	}
-	return walWriteArrival{store: s, arrival: arrival, order: order}
+	return walWriteArrival{store: s, arrival: arrival, order: order, fence: s.localFence.Load()}
 }
 
 func writeArrivalFor(ctx context.Context, s *WALStore) *walWriteArrival {

@@ -80,15 +80,25 @@ func (vs *VolumeServer) scrubVolumes(ctx context.Context, req *volume_server_pb.
 		}
 
 		var damagedNeedles []*volume_server_pb.BrokenNeedle
+		var unknown error // why some or all needles may be damaged without being named
 		for _, err := range serrs {
-			if damaged, ok := err.(*storage.DamagedNeedle); ok && v.ReadsRecordOf(damaged) {
+			damaged, ok := err.(*storage.DamagedNeedle)
+			if !ok {
+				continue
+			}
+			if reads, err := v.ReadsRecordOf(damaged); err != nil {
+				unknown = err
+			} else if reads {
 				damagedNeedles = append(damagedNeedles, &volume_server_pb.BrokenNeedle{VolumeId: uint32(v.Id), NeedleId: uint64(damaged.Id), Size: int32(damaged.Size)})
 			}
 		}
 		if err := v.UnavailableError(); err != nil && req.GetMode() != volume_server_pb.VolumeScrubMode_INDEX {
 			// Every read fails there, whatever the records are like: none is named as
-			// damaged, and none counts as good. This comes after the reads above.
-			files, serrs, damagedNeedles = 0, append(serrs, err), nil
+			// damaged. This comes after the reads above.
+			unknown, damagedNeedles = err, nil
+		}
+		if unknown != nil {
+			files, serrs = 0, append(serrs, unknown) // none counts as good
 		}
 		if len(serrs) != 0 && !vs.hasFilesOf(v, generation) {
 			// what was found is not of the files that are here now

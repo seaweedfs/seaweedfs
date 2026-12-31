@@ -3,7 +3,10 @@ package s3api
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
+	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -14,14 +17,15 @@ import (
 // BucketPolicyEngine wraps the policy_engine to provide bucket policy evaluation
 type BucketPolicyEngine struct {
 	engine *policy_engine.PolicyEngine
-	// MultipartSSELookup retrieves the canonical SSE algorithm ("AES256" or
-	// "aws:kms") that was stored when a multipart upload was initiated.
-	// Returns "" when the upload had no SSE or when the entry cannot be found.
-	// Set by S3ApiServer after construction to give the engine filer access.
-	MultipartSSELookup func(bucket, object, uploadID string) string
+	// UploadConditions is S3ApiServer.uploadConditions. Set by S3ApiServer after
+	// construction to give the engine filer access.
+	UploadConditions func(bucket, object, uploadID string) map[string][]string
 	// RestrictsPublicBuckets reports whether a bucket's public access block
 	// sets RestrictPublicBuckets. Set by S3ApiServer after construction.
 	RestrictsPublicBuckets func(bucket string) bool
+	// AccountID returns the id of the account that GetCallerIdentity tells the
+	// callers. Set by S3ApiServer after construction.
+	AccountID func() string
 }
 
 // NewBucketPolicyEngine creates a new bucket policy engine
@@ -158,6 +162,7 @@ func (bpe *BucketPolicyEngine) EvaluatePolicy(bucket, object, action, principal 
 		ObjectUnread: objectEntry == nil && object != "" && object != "/",
 	}
 	args.SessionOwners, _ = claims[s3_constants.SessionOwnersClaim].([]string)
+	args.Accounts = bpe.accountNames(principal)
 
 	// glog.V(4).Infof("EvaluatePolicy [Wrapper]: bucket=%s, resource=%s, action=%s, principal=%s",
 	// 	bucket, resource, s3Action, principal)
@@ -167,6 +172,8 @@ func (bpe *BucketPolicyEngine) EvaluatePolicy(bucket, object, action, principal 
 		args.OriginalGrantConditions = policy_engine.OriginalGrantConditionsFromRequest(r)
 		args.Conditions = bpe.engine.ExtractConditionValuesFromRequest(r)
 		addEmptyListPrefix(args.Conditions, r, Action(action))
+		maps.Copy(args.Conditions, conditionalWriteKeys(r, s3Action))
+		addUploadConditions(args.Conditions, r, s3Action, bucket, object, bpe.UploadConditions)
 
 		// Extract principal-related variables (aws:username, etc.) from principal ARN
 		principalVars := principalVariables(principal, claims)
@@ -182,8 +189,6 @@ func (bpe *BucketPolicyEngine) EvaluatePolicy(bucket, object, action, principal 
 			// But the caller is responsible for passing them.
 			// Falling back to empty claims if not provided.
 		}
-
-		args.InheritedSSEAlgorithm = inheritedSSE(r, s3Action, bucket, object, bpe.MultipartSSELookup)
 	}
 
 	result := bpe.engine.EvaluatePolicy(bucket, args)
@@ -205,6 +210,30 @@ func (bpe *BucketPolicyEngine) EvaluatePolicy(bucket, object, action, principal 
 	default:
 		return false, false, fmt.Errorf("unknown policy result: %v", result)
 	}
+}
+
+// accountNames returns the names that a policy can have for the account of a
+// principal, none for an anonymous one. The ARN of the principal can have the
+// placeholder for the account instead of the id that GetCallerIdentity returns,
+// or like that of a federated session no account at all. So a policy with
+// either of the two means the account.
+func (bpe *BucketPolicyEngine) accountNames(principal string) (names []string) {
+	if !strings.HasPrefix(principal, "arn:") {
+		return nil
+	}
+	ids := []string{defaultAccountID}
+	if arn := strings.Split(principal, ":"); len(arn) > 5 {
+		ids = append(ids, arn[4])
+	}
+	if bpe.AccountID != nil {
+		ids = append(ids, bpe.AccountID())
+	}
+	for _, id := range ids {
+		if id != "" && !slices.Contains(names, id) {
+			names = append(names, id, "arn:aws:iam::"+id+":root")
+		}
+	}
+	return names
 }
 
 // restrictsPublicPolicy reports whether RestrictPublicBuckets denies the
@@ -231,15 +260,4 @@ func principalVariables(principal string, claims map[string]interface{}) map[str
 		}
 	}
 	return vars
-}
-
-// inheritedSSE is the encryption of the upload a request adds a part to or
-// completes. Such a request names none of its own, so a policy condition on
-// s3:x-amz-server-side-encryption means the upload's.
-func inheritedSSE(r *http.Request, s3Action, bucket, object string, lookup func(bucket, object, uploadID string) string) string {
-	uploadID := r.URL.Query().Get("uploadId")
-	if lookup == nil || uploadID == "" || !policy_engine.IsMultipartContinuationAction(s3Action) {
-		return ""
-	}
-	return lookup(bucket, object, uploadID)
 }

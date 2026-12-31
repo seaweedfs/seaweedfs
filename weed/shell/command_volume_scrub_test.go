@@ -202,7 +202,15 @@ func (s *repairTestVolumeServer) ScrubVolume(context.Context, *volume_server_pb.
 	_, errs := s.v.Scrub()
 	for _, err := range errs {
 		res.BrokenVolumeIds = []uint32{uint32(s.v.Id)}
-		if d, ok := err.(*storage.DamagedNeedle); ok && !s.earlier && s.v.ReadsRecordOf(d) {
+		d, ok := err.(*storage.DamagedNeedle)
+		if !ok || s.earlier {
+			continue
+		}
+		reads, err := s.v.ReadsRecordOf(d)
+		if err != nil {
+			return nil, err
+		}
+		if reads {
 			res.BrokenNeedles = append(res.BrokenNeedles, &volume_server_pb.BrokenNeedle{VolumeId: uint32(s.v.Id), NeedleId: uint64(d.Id), Size: int32(d.Size)})
 		}
 	}
@@ -392,8 +400,15 @@ func TestVolumeScrubRepair(t *testing.T) {
 
 	damage(replicas[0], 6)
 	replicas[0].RestoreMarks(true, false)
-	if output := scrub("-repair"); !strings.Contains(output, "the volume takes no needle") || !strings.Contains(output, "read only") || read(replicas[0], 6) != "damaged" {
-		t.Errorf("-repair of a volume that is read-only: %s", output)
+	var refused bytes.Buffer
+	err = (&commandVolumeScrub{}).Do([]string{"-repair"}, commandEnv, &refused)
+	if err == nil || !strings.Contains(err.Error(), "the volume takes no needle") || !strings.Contains(err.Error(), "read only") || read(replicas[0], 6) != "damaged" {
+		t.Errorf("-repair of a volume that is read-only: %v", err)
+	}
+	_, left, _ := strings.Cut(refused.String(), "volume 5 on "+nodes[0].Id+": repaired 0 of 4 damaged needles\n")
+	left, _, _ = strings.Cut(left, "volume 5 on ")
+	if strings.Count(left, "\tneedle 5,") != 4 {
+		t.Errorf("-repair of a volume that is read-only does not tell what is left: %s", refused.String())
 	}
 	for _, args := range [][]string{{"-repair", "-markBrokenReadonly"}, {"-repair", "-mode", "index"}} {
 		if err := (&commandVolumeScrub{}).Do(args, commandEnv, &bytes.Buffer{}); err == nil {
