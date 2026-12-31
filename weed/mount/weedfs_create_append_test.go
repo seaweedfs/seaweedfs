@@ -245,28 +245,28 @@ func TestAttributesOfANewFileThatAnotherClientMade(t *testing.T) {
 			}
 		})
 	}
-	t.Run("times, on a file of another user", func(t *testing.T) {
+	t.Run("the time now, on a file of another user", func(t *testing.T) {
 		wfs := newInvalidateTestWFS(t)
 		fake := attachAppendFiler(t, wfs)
 		peer := peerLog(func(e *filer_pb.Entry) { e.Attributes.Uid, e.Attributes.FileMode = 2001, 0o666 })
 		fake.stored = proto.Clone(peer).(*filer_pb.Entry)
 		fh := openNewLog(t, wfs, newLogFlags, ownRecord)
-		setNewLogMtime(t, wfs, fh, mtime)
+		setNewLogMtime(t, wfs, fh, mtime, fuse.FATTR_MTIME_NOW)
 		if code := flushNewLog(wfs, fh); code != fuse.OK {
 			t.Fatalf("flush = %v, want OK", code)
 		}
 		wantAppendedTo(t, fh, fake, peer, len(ownRecord))
 		wantStoredMode(t, fake, 0o666)
-		if got := fake.entry().Attributes.Mtime; got != mtime {
-			t.Fatalf("stored mtime %d, want %d", got, mtime)
-		}
 	})
 }
 
-func setNewLogMtime(t *testing.T, wfs *WFS, fh *FileHandle, mtime uint64) {
+func setNewLogMtime(t *testing.T, wfs *WFS, fh *FileHandle, mtime uint64, now ...uint32) {
 	t.Helper()
 	in := &fuse.SetAttrIn{}
 	in.NodeId, in.Valid, in.Mtime = fh.inode, fuse.FATTR_MTIME, mtime
+	for _, valid := range now {
+		in.Valid |= valid
+	}
 	if code := wfs.SetAttr(nil, in, &fuse.AttrOut{}); code != fuse.OK {
 		t.Fatalf("futimens = %v", code)
 	}
@@ -508,6 +508,9 @@ func TestCreateThatDoesNotAppendToAnotherClientsFile(t *testing.T) {
 		{"a filer that does not answer the lookup", newLogFlags, peerLog(nil), func(_ *testing.T, _ *WFS, _ *FileHandle, fake *appendFiler) { fake.failLookups.Store(true) }},
 		{"a chmod of someone else's file", newLogFlags, someoneElses(0o666), func(t *testing.T, wfs *WFS, fh *FileHandle, _ *appendFiler) {
 			fchmodAppendHandle(t, wfs, fh, 0o640)
+		}},
+		{"a time set on someone else's file", newLogFlags, someoneElses(0o666), func(t *testing.T, wfs *WFS, fh *FileHandle, _ *appendFiler) {
+			setNewLogMtime(t, wfs, fh, 1600000000)
 		}},
 		{"a file that the user may not write", newLogFlags, someoneElses(0o644), nil},
 		{"a file sealed by a WORM rule", newLogFlags, peerLog(func(e *filer_pb.Entry) { e.WormEnforcedAtTsNs = 1 }), nil},

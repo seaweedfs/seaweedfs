@@ -74,7 +74,7 @@ type FileHandle struct {
 	// which the next append flush sends only after a look at the entry.
 	appendKept *keptAppend
 	// pendingAttrs: the attribute changes (fuse.FATTR_MODE, _UID, _GID,
-	// _MTIME, and pendingXattr) made while the handle was dirty, which its
+	// _MTIME, pendingMtimeSet and pendingXattr) made while the handle was dirty, which its
 	// flush still publishes. An append flush publishes them after the append.
 	pendingAttrs          uint32
 	attrChanges           uint64 // attribute changes made through the handle

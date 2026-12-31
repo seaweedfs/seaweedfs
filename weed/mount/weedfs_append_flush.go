@@ -202,7 +202,7 @@ func (wfs *WFS) appendsTo(fh *FileHandle, base *filer_pb.Entry) bool {
 // those that a program has set through the handle (pendingAttrs).
 //
 // Any other create counts on the file being its own and stays refused, as with O_EXCL.
-// So does one whose opens, chmod or chown would have failed on that file, and one with
+// So does one whose opens, chmod, chown or utimes would have failed on that file, and one with
 // a send whose answer was lost: what is there may be that send, with another client's
 // change since. The caller holds the handle's and the publication's locks.
 func (wfs *WFS) joinCreatedFile(ctx context.Context, fh *FileHandle, dir, name string, commit *commitBudget, publication *contentPublication, refusal error) (handled bool, err error) {
@@ -235,7 +235,7 @@ func (wfs *WFS) joinCreatedFile(ctx context.Context, fh *FileHandle, dir, name s
 	wfs.mapPbIdFromFilerToLocal(stored)
 	const owners = fuse.FATTR_MODE | fuse.FATTR_UID | fuse.FATTR_GID
 	pending := fh.pendingAttrs
-	if pending&owners != 0 && opener.Uid != 0 && opener.Uid != stored.Attributes.Uid {
+	if pending&(owners|pendingMtimeSet) != 0 && opener.Uid != 0 && opener.Uid != stored.Attributes.Uid {
 		return false, nil
 	}
 	is, made := stored.Attributes, own.Attributes
@@ -460,6 +460,10 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 // pendingXattr marks, in FileHandle.pendingAttrs, an extended attribute
 // changed while the handle was dirty.
 const pendingXattr uint32 = 1 << 31
+
+// pendingMtimeSet comes with fuse.FATTR_MTIME there for a time that the program
+// gave, which only the owner of a file may set. Any writer may set the time to now.
+const pendingMtimeSet uint32 = 1 << 30
 
 // reapplyPendingAttrs puts the attribute changes pending names back from
 // wanted, the handle's entry before the append, onto the adopted entry, and
