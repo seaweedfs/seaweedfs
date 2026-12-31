@@ -193,6 +193,9 @@ struct WriteBuf {
     /// What renames here turned into one of `names`. A descriptor of another mount
     /// can still have such a name.
     old_names: BTreeSet<String>,
+    /// The hard link id of the file, which a copy does not have. Empty if the file had
+    /// none when it was read or last saved.
+    link: Vec<u8>,
     stager: StreamingWriteBuffer,
     /// Overlay chunks uploaded this session, not yet persisted to the filer.
     uploaded: Vec<FileChunk>,
@@ -240,6 +243,7 @@ impl WriteBuf {
         WriteBuf {
             names: BTreeSet::new(),
             old_names: BTreeSet::new(),
+            link: entry.hard_link_id.clone(),
             stager,
             uploaded: Vec::new(),
             base: entry.chunks.clone(),
@@ -255,6 +259,11 @@ impl WriteBuf {
             sealing: HashSet::new(),
             inflight_bytes: 0,
         }
+    }
+
+    /// Whether `entry`, which has the inode, is of a copy.
+    fn is_copy(&self, entry: &Entry) -> bool {
+        !self.link.is_empty() && entry.hard_link_id != self.link
     }
 
     /// A synthetic entry exposing the file's currently-readable committed content
@@ -356,6 +365,7 @@ impl WriteBuf {
 
     /// The session goes on from the `entry` just stored.
     fn saved(&mut self, entry: &Entry) {
+        self.link = entry.hard_link_id.clone();
         self.saved_size = entry.attributes.as_ref().map_or(0, |a| a.file_size);
         self.stager.truncate(self.saved_size);
         self.base = compact_shadowed(entry.chunks.clone());
@@ -525,7 +535,8 @@ impl State {
                 if b.names.contains(path) {
                     return Ok(vec![*file]);
                 }
-                others.push((*file, b.names.clone(), b.old_names.contains(path)));
+                let was_named = b.old_names.contains(path);
+                others.push((*file, b.names.clone(), was_named, b.link.clone()));
             }
             if others.is_empty() {
                 return Ok(Vec::new());
@@ -534,7 +545,13 @@ impl State {
             // link id. A name that is gone was a link if there are links.
             let entry = self.lookup_inode(path, ino).await?;
             let mut moved = None;
-            for (file, names, was_named) in others {
+            for (file, names, was_named, link) in others {
+                if let Some(e) = entry.as_ref().filter(|_| !link.is_empty()) {
+                    if e.hard_link_id == link {
+                        return Ok(vec![file]);
+                    }
+                    continue;
+                }
                 let mut named = false;
                 for name in &names {
                     // Another client can have put a copy at one of the names.
@@ -1872,7 +1889,18 @@ async fn handle_write(
 async fn handle_flush(st: &mut State, req: &SwvfsReq, path: &str) -> (SwvfsReply, Vec<u8>) {
     let mut reply = SwvfsReply::ok(req.tag);
     let files = match st.buffered(path, req.expected_ino).await {
-        Ok(files) => files,
+        Ok(mut files) => {
+            // The descriptor can be of the file that had the name before a copy.
+            let bufs = st.bufs.lock().unwrap();
+            let replaced = copies(&bufs, st.key(path, req.expected_ino))
+                .filter(|(f, b)| {
+                    !b.link.is_empty() && b.old_names.contains(path) && !files.contains(f)
+                })
+                .map(|(f, _)| *f)
+                .collect::<Vec<_>>();
+            files.extend(replaced);
+            files
+        }
         Err(e) => {
             log::error!("flush lookup {path}: {e:#}");
             reply = SwvfsReply::err(req.tag, -libc::EIO);
@@ -1928,6 +1956,7 @@ async fn save_writes(
                     return Err(libc::ESTALE);
                 }
                 match st.bufs.lock().unwrap().get(&file) {
+                    Some(b) if b.is_copy(entry) => Err(libc::ESTALE),
                     Some(b) => {
                         read = b.cuts.is_some().then(|| entry.clone());
                         b.apply(entry, mtime).map_err(|_| libc::EIO)
@@ -4191,6 +4220,91 @@ mod setattr_tests {
         filer.put("/a", Some(linked("a", "other id")));
         assert_eq!(ask(&mut st, OP_WRITE, "/c", b"C").await.error, 0);
         assert_eq!(names(&st), [["/a", "/b", "/c"]]);
+    }
+
+    /// Another client renames a copy over `/a`, which was written through here.
+    fn copy_takes_a(filer: &FakeFiler, st: &State) {
+        let copy = linked("a", "other id");
+        filer.put("/a", Some(copy.clone()));
+        let renamed = sw_client::filer_pb::EventNotification {
+            old_entry: Some(linked("copy", "other id")),
+            new_entry: Some(copy),
+            new_parent_path: "/".to_string(),
+            ..Default::default()
+        };
+        invalidate::drop_replaced_name(&st.bufs, "/", &renamed);
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_took_a_written_name_does_not_share_writes() {
+        let (filer, mut st) = written_to_a().await;
+        assert_eq!(ask(&mut st, OP_WRITE, "/b", b"B").await.error, 0);
+        // Through another hard link of the copy, before the event comes.
+        for name in ["/a", "/copy2"] {
+            filer.put(name, Some(linked("copy", "other id")));
+        }
+        assert_eq!(ask(&mut st, OP_WRITE, "/copy2", b"C").await.error, 0);
+        assert_eq!(names(&st), [vec!["/a", "/b"], vec!["/copy2"]]);
+        copy_takes_a(&filer, &st);
+        assert_eq!(names(&st), [["/b"], ["/copy2"]]);
+        assert_eq!(ask(&mut st, OP_WRITE, "/a", b"C").await.error, 0);
+        assert_eq!(names(&st), [vec!["/b"], vec!["/a", "/copy2"]]);
+        assert_eq!(ask(&mut st, OP_WRITE, "/c", b"B").await.error, 0);
+        assert_eq!(names(&st), [["/b", "/c"], ["/a", "/copy2"]]);
+    }
+
+    #[tokio::test]
+    async fn a_save_does_not_go_into_a_copy_that_took_the_name() {
+        for told in [false, true] {
+            // Another name was written through as well: the save goes there.
+            let (filer, mut st) = written_to_a().await;
+            let file = st.buffered("/a", 9).await.unwrap()[0];
+            assert_eq!(truncate(&mut st, "/b", 5).await.error, 0);
+            st.bufs
+                .lock()
+                .unwrap()
+                .get_mut(&file)
+                .unwrap()
+                .stager
+                .truncate(0);
+            let copy = Some(linked("a", "other id"));
+            filer.put("/a", copy.clone());
+            if told {
+                copy_takes_a(&filer, &st);
+            }
+            assert_eq!(ask(&mut st, OP_FLUSH, "/a", &[]).await.error, 0);
+            assert_eq!(filer.get("/a"), copy);
+            assert_eq!(filer.updates(), 1);
+
+            // No other name is known: the writer is told.
+            let (filer, mut st) = written_to_a().await;
+            let file = st.buffered("/a", 9).await.unwrap()[0];
+            st.bufs
+                .lock()
+                .unwrap()
+                .get_mut(&file)
+                .unwrap()
+                .stager
+                .truncate(0);
+            filer.put("/a", copy.clone());
+            if told {
+                copy_takes_a(&filer, &st);
+            }
+            let flushed = ask(&mut st, OP_FLUSH, "/a", &[]).await;
+            assert_eq!(flushed.error, -libc::ESTALE);
+            assert_eq!(filer.get("/a"), copy);
+            assert!(st.bufs.lock().unwrap().is_empty());
+        }
+    }
+
+    /// An event can be older than the buffer.
+    #[tokio::test]
+    async fn a_late_event_does_not_part_a_file_from_its_writes() {
+        let (filer, mut st) = written_to_a().await;
+        copy_takes_a(&filer, &st);
+        filer.put("/a", Some(linked("a", "id")));
+        assert_eq!(ask(&mut st, OP_WRITE, "/a", b"A").await.error, 0);
+        assert_eq!(names(&st), [["/a"]]);
     }
 
     #[tokio::test]
