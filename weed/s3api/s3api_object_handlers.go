@@ -819,12 +819,12 @@ func newListEntry(s3a *S3ApiServer, entry *filer_pb.Entry, key string, dir strin
 	if v, ok := entry.Extended[s3_constants.AmzStorageClass]; ok {
 		storageClass = string(v)
 	}
-	keyFormat := "%s/%s"
-	if isDirectory {
-		keyFormat += "/"
-	}
 	if key == "" {
-		key = fmt.Sprintf(keyFormat, dir, name)[len(bucketPrefix):]
+		key = dir + "/" + name
+		if isDirectory {
+			key += "/"
+		}
+		key = key[len(bucketPrefix):]
 	}
 	if encodingTypeUrl {
 		key = urlPathEscape(key)
