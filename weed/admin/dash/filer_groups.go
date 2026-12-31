@@ -93,11 +93,11 @@ func (s *AdminServer) clusterNodesRequest(clientType string) *master_pb.ListClus
 	return request
 }
 
-// otherFilerGroup names the group of a node in a list of the whole cluster. It is
-// empty where all nodes are of the server's own group.
-func (s *AdminServer) otherFilerGroup(filerGroup string) string {
+// otherFilerGroupPath returns the path in front of the pages of the group of a
+// node. It is empty where all nodes are of the server's own group.
+func (s *AdminServer) otherFilerGroupPath(filerGroup string) string {
 	if s.ServesAllFilerGroups() {
-		return filerGroup
+		return FilerGroupPath(filerGroup)
 	}
 	return ""
 }

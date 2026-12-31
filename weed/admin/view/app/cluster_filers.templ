@@ -70,7 +70,7 @@ templ ClusterFilers(data dash.ClusterFilersData) {
 											</a>
 										</td>
 										<td>
-											@FilerGroupLink(filer.FilerGroup)
+											@FilerGroupLink(filer.FilerGroup, filer.FilerGroupPath)
 										</td>
 										<td>
 											<span class="badge bg-light text-dark">{ filer.Version }</span>
@@ -90,7 +90,7 @@ templ ClusterFilers(data dash.ClusterFilersData) {
 										</td>
 										<td>
 											<div class="btn-group btn-group-sm" role="group">
-												<button type="button" class="btn btn-outline-secondary btn-sm" title="File Browser" data-action="open-filer" data-address={ filer.Address } data-group-path={ dash.FilerGroupPath(filer.FilerGroup) }>
+												<button type="button" class="btn btn-outline-secondary btn-sm" title="File Browser" data-action="open-filer" data-address={ filer.Address } data-group-path={ filer.FilerGroupPath }>
 													<i class="bi bi-folder2-open"></i>
 												</button>
 											</div>

@@ -339,12 +339,13 @@ type ClusterMastersData struct {
 }
 
 type FilerInfo struct {
-	FilerGroup string    `json:"filer_group,omitempty"`
-	Address    string    `json:"address"`
-	DataCenter string    `json:"datacenter"`
-	Rack       string    `json:"rack"`
-	Version    string    `json:"version"`
-	CreatedAt  time.Time `json:"created_at"`
+	FilerGroup     string    `json:"filer_group,omitempty"`
+	FilerGroupPath string    `json:"-"`
+	Address        string    `json:"address"`
+	DataCenter     string    `json:"datacenter"`
+	Rack           string    `json:"rack"`
+	Version        string    `json:"version"`
+	CreatedAt      time.Time `json:"created_at"`
 }
 
 type ClusterFilersData struct {
@@ -374,12 +375,13 @@ type MountClientsData struct {
 }
 
 type MessageBrokerInfo struct {
-	FilerGroup string    `json:"filer_group,omitempty"`
-	Address    string    `json:"address"`
-	DataCenter string    `json:"datacenter"`
-	Rack       string    `json:"rack"`
-	Version    string    `json:"version"`
-	CreatedAt  time.Time `json:"created_at"`
+	FilerGroup     string    `json:"filer_group,omitempty"`
+	FilerGroupPath string    `json:"-"`
+	Address        string    `json:"address"`
+	DataCenter     string    `json:"datacenter"`
+	Rack           string    `json:"rack"`
+	Version        string    `json:"version"`
+	CreatedAt      time.Time `json:"created_at"`
 }
 
 type ClusterBrokersData struct {
@@ -390,11 +392,12 @@ type ClusterBrokersData struct {
 }
 
 type S3ServerInfo struct {
-	FilerGroup string    `json:"filer_group,omitempty"`
-	Address    string    `json:"address"`
-	DataCenter string    `json:"datacenter"`
-	Version    string    `json:"version"`
-	CreatedAt  time.Time `json:"created_at"`
+	FilerGroup     string    `json:"filer_group,omitempty"`
+	FilerGroupPath string    `json:"-"`
+	Address        string    `json:"address"`
+	DataCenter     string    `json:"datacenter"`
+	Version        string    `json:"version"`
+	CreatedAt      time.Time `json:"created_at"`
 }
 
 type ClusterS3ServersData struct {

@@ -65,7 +65,7 @@ templ ClusterS3Servers(data dash.ClusterS3ServersData) {
 											{ s3Server.Address }
 										</td>
 										<td>
-											@FilerGroupLink(s3Server.FilerGroup)
+											@FilerGroupLink(s3Server.FilerGroup, s3Server.FilerGroupPath)
 										</td>
 										<td>
 											<span class="badge bg-light text-dark">{ s3Server.Version }</span>

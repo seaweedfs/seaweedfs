@@ -66,7 +66,7 @@ templ ClusterBrokers(data dash.ClusterBrokersData) {
 											{ broker.Address }
 										</td>
 										<td>
-											@FilerGroupLink(broker.FilerGroup)
+											@FilerGroupLink(broker.FilerGroup, broker.FilerGroupPath)
 										</td>
 										<td>
 											<span class="badge bg-light text-dark">{ broker.Version }</span>

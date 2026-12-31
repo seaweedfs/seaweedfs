@@ -1483,12 +1483,13 @@ func (s *AdminServer) GetClusterFilers() (*ClusterFilersData, error) {
 			createdAt := time.Unix(0, node.CreatedAtNs)
 
 			filerInfo := FilerInfo{
-				FilerGroup: s.otherFilerGroup(node.FilerGroup),
-				Address:    pb.ServerAddress(node.Address).ToHttpAddress(),
-				DataCenter: node.DataCenter,
-				Rack:       node.Rack,
-				Version:    node.Version,
-				CreatedAt:  createdAt,
+				FilerGroup:     node.FilerGroup,
+				FilerGroupPath: s.otherFilerGroupPath(node.FilerGroup),
+				Address:        pb.ServerAddress(node.Address).ToHttpAddress(),
+				DataCenter:     node.DataCenter,
+				Rack:           node.Rack,
+				Version:        node.Version,
+				CreatedAt:      createdAt,
 			}
 
 			filers = append(filers, filerInfo)
@@ -1529,12 +1530,13 @@ func (s *AdminServer) GetClusterBrokers() (*ClusterBrokersData, error) {
 			createdAt := time.Unix(0, node.CreatedAtNs)
 
 			brokerInfo := MessageBrokerInfo{
-				FilerGroup: s.otherFilerGroup(node.FilerGroup),
-				Address:    pb.ServerAddress(node.Address).ToHttpAddress(),
-				DataCenter: node.DataCenter,
-				Rack:       node.Rack,
-				Version:    node.Version,
-				CreatedAt:  createdAt,
+				FilerGroup:     node.FilerGroup,
+				FilerGroupPath: s.otherFilerGroupPath(node.FilerGroup),
+				Address:        pb.ServerAddress(node.Address).ToHttpAddress(),
+				DataCenter:     node.DataCenter,
+				Rack:           node.Rack,
+				Version:        node.Version,
+				CreatedAt:      createdAt,
 			}
 
 			brokers = append(brokers, brokerInfo)
@@ -1575,11 +1577,12 @@ func (s *AdminServer) GetClusterS3Servers() (*ClusterS3ServersData, error) {
 			createdAt := time.Unix(0, node.CreatedAtNs)
 
 			s3ServerInfo := S3ServerInfo{
-				FilerGroup: s.otherFilerGroup(node.FilerGroup),
-				Address:    pb.ServerAddress(node.Address).ToHttpAddress(),
-				DataCenter: node.DataCenter,
-				Version:    node.Version,
-				CreatedAt:  createdAt,
+				FilerGroup:     node.FilerGroup,
+				FilerGroupPath: s.otherFilerGroupPath(node.FilerGroup),
+				Address:        pb.ServerAddress(node.Address).ToHttpAddress(),
+				DataCenter:     node.DataCenter,
+				Version:        node.Version,
+				CreatedAt:      createdAt,
 			}
 
 			s3Servers = append(s3Servers, s3ServerInfo)

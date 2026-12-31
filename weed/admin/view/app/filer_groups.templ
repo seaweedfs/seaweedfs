@@ -6,11 +6,13 @@ import (
 )
 
 // FilerGroupLink names a filer group and leads to its pages.
-templ FilerGroupLink(filerGroup string) {
+templ FilerGroupLink(filerGroup, path string) {
 	if filerGroup == "" {
 		<span class="text-muted">default</span>
+	} else if path == "" {
+		{ filerGroup }
 	} else {
-		<a class="text-decoration-none" href={ dash.PUrl(ctx, dash.FilerGroupPath(filerGroup)+"/admin") }>{ filerGroup }</a>
+		<a class="text-decoration-none" href={ dash.PUrl(ctx, path+"/admin") }>{ filerGroup }</a>
 	}
 }
 
