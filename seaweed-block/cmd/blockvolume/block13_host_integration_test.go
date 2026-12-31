@@ -1232,8 +1232,10 @@ func TestBlock13Host_AWishThatIsNotSafeMovesNoUnit(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				lines := regexp.MustCompile(`(?m)^.*`+c.pattern+`.*$`).FindAllString(string(b), -1)
-				if !slices.ContainsFunc(lines, func(l string) bool { return strings.Contains(l, "(INJECTED)") }) {
+				asked := regexp.MustCompile(c.pattern)
+				if !slices.ContainsFunc(straceCalls(string(b)), func(s straceCall) bool {
+					return s.injected() && asked.MatchString(s.name+"("+s.args+") = "+s.result)
+				}) {
 					t.Fatalf("no call failed: the test shows nothing; strace: %s", b)
 				}
 				if got.Outcome != "refused" || got.Reason != "wish_not_written" {
