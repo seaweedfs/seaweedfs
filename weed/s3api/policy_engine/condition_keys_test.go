@@ -204,3 +204,57 @@ func TestCopySourcePatternsAreWrittenAsClientsDo(t *testing.T) {
 		}
 	}
 }
+
+// A policy can match on how a client writes the source. That can refuse a copy, not allow one.
+func TestCopySourceHeaderCanRefuseACopy(t *testing.T) {
+	claims := map[string]interface{}{"source": "src/a%20b/x", "source?versionId=v": "src/x"}
+	for _, c := range []struct {
+		effect                    PolicyEffect
+		operator, pattern, source string
+		want                      bool
+	}{
+		{PolicyEffectDeny, "StringLike", "*/src/secret/*", "/src/secret/x", true},
+		{PolicyEffectDeny, "StringLike", "*versionId=*", "src/x?versionId=v", true},
+		{PolicyEffectDeny, "StringLike", "*versionId*", "src/x?versionId=v", true},
+		{PolicyEffectDeny, "StringLike", "src/*versionId=old", "src/x?versionId=old", true},
+		{PolicyEffectDeny, "StringLike", "*versionId=*", "src/x", false},
+		{PolicyEffectDeny, "StringLikeIfExists", "*versionId=*", "src/x?versionId=v", true},
+		{PolicyEffectDeny, "ForAnyValue:StringLike", "*versionId=*", "src/x?versionId=v", true},
+		{PolicyEffectDeny, "ForAllValues:StringLike", "*versionId=*", "src/x?versionId=v", true},
+		{PolicyEffectDeny, "StringLike", "*%20*", "src/a%20b", true},
+		{PolicyEffectDeny, "StringEquals", "${jwt:source}", "src/a%20b/x", true},
+		{PolicyEffectDeny, "StringEquals", "${jwt:source?versionId=v}", "src/x", true},
+		{PolicyEffectDeny, "StringEquals", "src/x?versionId=null;", "src/x?versionId=null;", true},
+		{PolicyEffectDeny, "StringEqualsIgnoreCase", "src/x?versionId=NULL", "src/x?versionId=null", true},
+		{PolicyEffectDeny, "StringLike", "src/secret/*", "/src/s%65cret/x", true},
+		{PolicyEffectDeny, "StringNotLike", "src/*", "/src/x", false},
+		{PolicyEffectDeny, "StringNotLike", "src/*", "other/x", true},
+		{PolicyEffectDeny, "Null", "true", "src/x", false},
+		{PolicyEffectAllow, "StringLike", "*/src/public/*", "other/src/public/x", true},
+		{PolicyEffectAllow, "StringLike", "*/src/public/*", "/src/public/x", false},
+		{PolicyEffectAllow, "StringNotLike", "*versionId=*", "src/x?versionId=v", false},
+		{PolicyEffectAllow, "StringNotLike", "*versionId=*", "src/x", true},
+		{PolicyEffectAllow, "StringNotLike", "src/secret/*", "/src/secret/x", false},
+	} {
+		r := httptest.NewRequest("PUT", "/b/key", nil)
+		r.Header.Set("X-Amz-Copy-Source", c.source)
+		conditions := PolicyConditions{c.operator: {CopySourceKey: NewStringOrStringSlice(c.pattern)}}
+		if got := evaluateConditions(conditions, RequestConditionValues(r), nil, claims, nil, c.effect); got != c.want {
+			t.Errorf("%s %s %s, a copy of %s: %v, want %v", c.effect, c.operator, c.pattern, c.source, got, c.want)
+		}
+	}
+
+	engine := NewPolicyEngine()
+	if err := engine.SetBucketPolicy("b", `{"Version":"2012-10-17","Statement":[
+		{"Effect":"Allow","Principal":"*","Action":"s3:PutObject","Resource":"arn:aws:s3:::b/*"},
+		{"Effect":"Deny","Principal":"*","Action":"s3:PutObject","Resource":"arn:aws:s3:::b/*","Condition":{"StringLike":{"s3:x-amz-copy-source":"*versionId=*"}}}]}`); err != nil {
+		t.Fatal(err)
+	}
+	for source, want := range map[string]PolicyEvaluationResult{"src/x": PolicyResultAllow, "src/x?versionId=v": PolicyResultDeny} {
+		r := httptest.NewRequest("PUT", "/b/key", nil)
+		r.Header.Set("X-Amz-Copy-Source", source)
+		if got := engine.EvaluatePolicyForRequest("b", "key", "PutObject", "*", r); got != want {
+			t.Errorf("a copy of %s: %v, want %v", source, got, want)
+		}
+	}
+}

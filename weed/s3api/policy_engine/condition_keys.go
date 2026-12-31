@@ -86,12 +86,21 @@ func CanonicalConditionKey(key string) string {
 }
 
 // CopySourceKey has the object that a request copies as its value, as bucket/key.
-// CopySourceVersionKey has the version, if the request names one. No header has a slash in its
-// name, so a client cannot set it.
+// CopySourceVersionKey has the version, if the request names one, and CopySourceHeaderKey the
+// header as the client sent it. No header has a slash in its name, so a client cannot set them.
 const (
 	CopySourceKey        = "s3:x-amz-copy-source"
 	CopySourceVersionKey = CopySourceKey + "/versionId"
+	CopySourceHeaderKey  = CopySourceKey + "/header"
 )
+
+// ComparesCopySourceHeader reports whether a condition on CopySourceKey is also compared with the
+// header as sent, and the policy as written. That is where a match refuses the copy and there was
+// none: a policy on the spelling of the header can refuse a copy, but not let one through.
+func ComparesCopySourceHeader(operator string, deny, satisfied bool) bool {
+	negated := strings.Contains(operator, "Not")
+	return satisfied != deny && negated != deny
+}
 
 // escapeCharacters writes the characters that are special in a pattern so that they stand for
 // themselves, and encodedCharacters does so for those that are percent-encoded.

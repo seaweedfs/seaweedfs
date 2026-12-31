@@ -696,14 +696,14 @@ func (e *PolicyEngine) EvaluatePolicyDocument(ctx context.Context, evalCtx *Eval
 
 // statementMatches checks if a statement matches the evaluation context
 func (e *PolicyEngine) statementMatches(statement *Statement, evalCtx *EvaluationContext) bool {
-	if !e.statementApplies(statement, evalCtx) || !e.matchesConditions(statement.Condition, evalCtx) {
+	if !e.statementApplies(statement, evalCtx) || !e.matchesConditions(statement.Condition, evalCtx, statement.Effect) {
 		return false
 	}
 	// The tags of an object do not grant s3:PutObject and others that
 	// IsExistingObjectTagAction leaves out: an Allow has to hold for an object
 	// without tags too. They can keep the caller from any action.
 	return statement.Effect != "Allow" || !policy_engine.HasExistingObjectTagKey(statement.Condition) ||
-		policy_engine.IsExistingObjectTagAction(evalCtx.Action) || e.matchesConditions(statement.Condition, evalCtx.withoutObjectTags())
+		policy_engine.IsExistingObjectTagAction(evalCtx.Action) || e.matchesConditions(statement.Condition, evalCtx.withoutObjectTags(), statement.Effect)
 }
 
 // noteObjectTagUse tells the caller when a statement that applies to the
@@ -952,18 +952,41 @@ func getPrincipalContextKey(principalType string) string {
 }
 
 // matchesConditions checks if all conditions are satisfied
-func (e *PolicyEngine) matchesConditions(conditions map[string]map[string]interface{}, evalCtx *EvaluationContext) bool {
+func (e *PolicyEngine) matchesConditions(conditions map[string]map[string]interface{}, evalCtx *EvaluationContext, effect string) bool {
 	if len(conditions) == 0 {
 		return true // No conditions means always match
 	}
 
 	for conditionType, conditionBlock := range conditions {
+		for key, value := range conditionBlock {
+			if policy_engine.CanonicalConditionKey(key) != policy_engine.CopySourceKey || strings.Contains(conditionType, "Null") {
+				continue
+			}
+			if !e.matchesCopySource(conditionType, value, evalCtx, effect) {
+				return false
+			}
+			conditionBlock = maps.Clone(conditionBlock)
+			delete(conditionBlock, key)
+		}
 		if !e.evaluateConditionBlock(conditionType, conditionBlock, evalCtx) {
 			return false
 		}
 	}
 
 	return true
+}
+
+// matchesCopySource checks a condition on the object that a request copies.
+func (e *PolicyEngine) matchesCopySource(conditionType string, value interface{}, evalCtx *EvaluationContext, effect string) bool {
+	version, _ := evalCtx.contextValue(policy_engine.CopySourceVersionKey)
+	patterns := policy_engine.CopySourcePatterns(conditionType, conditionStrings(value), conditionStrings(version), func(v string) string {
+		return expandPolicyVariables(v, evalCtx)
+	})
+	satisfied := e.evaluateConditionBlock(conditionType, map[string]interface{}{policy_engine.CopySourceKey: patterns}, evalCtx)
+	if _, sent := evalCtx.contextValue(policy_engine.CopySourceHeaderKey); sent && policy_engine.ComparesCopySourceHeader(conditionType, effect == "Deny", satisfied) {
+		return e.evaluateConditionBlock(conditionType, map[string]interface{}{policy_engine.CopySourceHeaderKey: value}, evalCtx)
+	}
+	return satisfied
 }
 
 func isEmptyList(value interface{}) bool {
@@ -988,16 +1011,6 @@ func (e *PolicyEngine) evaluateConditionBlock(conditionType string, block map[st
 		conditionType = strings.TrimPrefix(conditionType, "ForAnyValue:")
 		// ForAnyValue is the default behavior (Any context value matches Any condition value),
 		// so we just strip the prefix
-	}
-
-	for key, value := range block {
-		if conditionType != "Null" && policy_engine.CanonicalConditionKey(key) == policy_engine.CopySourceKey {
-			version, _ := evalCtx.contextValue(policy_engine.CopySourceVersionKey)
-			block = maps.Clone(block)
-			block[key] = policy_engine.CopySourcePatterns(conditionType, conditionStrings(value), conditionStrings(version), func(v string) string {
-				return expandPolicyVariables(v, evalCtx)
-			})
-		}
 	}
 
 	if base, ifExists := policy_engine.CutIfExists(conditionType); ifExists {

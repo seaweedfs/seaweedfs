@@ -736,16 +736,16 @@ func getConditionContextValue(key string, contextValues map[string][]string, obj
 	return []string{}
 }
 
-// EvaluateConditions evaluates all conditions in a policy statement
+// EvaluateConditions evaluates all conditions in a policy statement that allows
 // objectEntry is the object's metadata from entry.Extended (can be nil)
 // claims are JWT claims for jwt:* policy variables (can be nil)
 func EvaluateConditions(conditions PolicyConditions, contextValues map[string][]string, objectEntry map[string][]byte, claims map[string]interface{}) bool {
-	return evaluateConditions(conditions, contextValues, objectEntry, claims, nil)
+	return evaluateConditions(conditions, contextValues, objectEntry, claims, nil, PolicyEffectAllow)
 }
 
 // evaluateConditions supplements positive string grant conditions in explicit denies with the original complete list.
 // Select values per operator so whitespace or escapes cannot change negative conditions on the same key.
-func evaluateConditions(conditions PolicyConditions, contextValues map[string][]string, objectEntry map[string][]byte, claims map[string]interface{}, originalGrants map[string][]string) bool {
+func evaluateConditions(conditions PolicyConditions, contextValues map[string][]string, objectEntry map[string][]byte, claims map[string]interface{}, originalGrants map[string][]string, effect PolicyEffect) bool {
 	if len(conditions) == 0 {
 		return true // No conditions means always true
 	}
@@ -781,20 +781,24 @@ func evaluateConditions(conditions PolicyConditions, contextValues map[string][]
 					return SubstituteVariables(v, contextValues, claims)
 				})
 			}
-			var conditionValue interface{}
-			if like {
-				conditionValue = likePatterns{patterns: expectedValues, expand: func(v string) string {
-					return SubstituteVariables(v, contextValues, claims)
-				}}
-			} else {
+			evaluate := func(expectedValues, contextVals []string) bool {
+				if like {
+					return conditionEvaluator.Evaluate(likePatterns{patterns: expectedValues, expand: func(v string) string {
+						return SubstituteVariables(v, contextValues, claims)
+					}}, contextVals)
+				}
 				substitutedValues := make([]string, len(expectedValues))
 				for i, v := range expectedValues {
 					substitutedValues[i] = SubstituteVariables(v, contextValues, claims)
 				}
-				conditionValue = substitutedValues
+				return conditionEvaluator.Evaluate(substitutedValues, contextVals)
 			}
 
-			if !conditionEvaluator.Evaluate(conditionValue, contextVals) {
+			satisfied := evaluate(expectedValues, contextVals)
+			if sent := contextValues[CopySourceHeaderKey]; key == CopySourceKey && len(sent) != 0 && ComparesCopySourceHeader(operator, effect == PolicyEffectDeny, satisfied) {
+				satisfied = evaluate(value.Strings(), sent)
+			}
+			if !satisfied {
 				return false // If any condition fails, the whole condition block fails
 			}
 		}

@@ -311,10 +311,10 @@ func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *Pol
 		if IsMultipartContinuationAction(args.Action) {
 			condCtx = injectSSEForMultipart(args.Conditions, args.InheritedSSEAlgorithm)
 		}
-		match := EvaluateConditions(stmt.Statement.Condition, condCtx, args.ObjectEntry, args.Claims)
+		match := evaluateConditions(stmt.Statement.Condition, condCtx, args.ObjectEntry, args.Claims, nil, stmt.Statement.Effect)
 		// Preserve positive string denies on the original complete list; allows, negative conditions, and variables remain canonical.
 		if !match && stmt.Statement.Effect == PolicyEffectDeny && len(args.OriginalGrantConditions) != 0 {
-			match = evaluateConditions(stmt.Statement.Condition, condCtx, args.ObjectEntry, args.Claims, args.OriginalGrantConditions)
+			match = evaluateConditions(stmt.Statement.Condition, condCtx, args.ObjectEntry, args.Claims, args.OriginalGrantConditions, stmt.Statement.Effect)
 		}
 		if !match {
 			return false
@@ -678,6 +678,7 @@ func RequestConditionValues(r *http.Request) map[string][]string {
 	if source := r.Header.Get("X-Amz-Copy-Source"); source != "" {
 		bucket, object, versionId := s3_constants.ParseCopySource(source)
 		values[CopySourceKey] = []string{bucket + "/" + object}
+		values[CopySourceHeaderKey] = r.Header.Values("X-Amz-Copy-Source")
 		if versionId != "" {
 			values[CopySourceVersionKey] = []string{versionId}
 		}
