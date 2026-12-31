@@ -58,10 +58,10 @@ type Topology struct {
 	volumeSizeLimit          uint64
 	replicationAsMin         bool
 	maxWritableVolumes       int
-	degradedGrown            atomic.Bool // set once a volume was grown degraded, see volume_growth_degraded.go
-	vacuumDisabledByOperator atomic.Bool // true when operator manually disables vacuum
-	vacuumDisabledByPlugin   atomic.Bool // true when disabled by the vacuum plugin monitor
-	adminServerConnectedFunc func() bool // optional callback to check admin server presence
+	degradedGrown            atomic.Bool  // set once a volume was grown degraded, see volume_growth_degraded.go
+	vacuumDisabledByOperator atomic.Bool  // true when operator manually disables vacuum
+	vacuumLeftToPluginUntil  atomic.Int64 // unix nanoseconds, renewed by the vacuum plugin monitor
+	adminServerConnectedFunc func() bool  // optional callback to check admin server presence
 
 	Sequence sequence.Sequencer
 
@@ -2147,7 +2147,7 @@ func (t *Topology) DataNodeRegistration(dcName, rackName string, dn *DataNode) {
 // IsVacuumDisabled returns true if vacuum is disabled by either the
 // operator or the plugin monitor.
 func (t *Topology) IsVacuumDisabled() bool {
-	return t.vacuumDisabledByOperator.Load() || t.vacuumDisabledByPlugin.Load()
+	return t.vacuumDisabledByOperator.Load() || t.IsVacuumDisabledByPlugin()
 }
 
 // DisableVacuum is called by the operator (shell command / manual RPC).
@@ -2164,27 +2164,30 @@ func (t *Topology) EnableVacuum() {
 	t.vacuumDisabledByOperator.Store(false)
 }
 
-// DisableVacuumByPlugin is called by the admin server's vacuum monitor
-// while a vacuum plugin worker is connected. Only sets the plugin flag.
-// The monitor repeats the call on every poll, so only a change is logged.
+// pluginVacuumLease outlasts a few of the polls that renew it.
+const pluginVacuumLease = 2 * time.Minute
+
+// DisableVacuumByPlugin is called by the admin server's vacuum monitor on every
+// poll while a vacuum plugin worker is connected. It lasts until the calls stop
+// for the lease, or EnableVacuumByPlugin.
 func (t *Topology) DisableVacuumByPlugin() {
-	if !t.vacuumDisabledByPlugin.Swap(true) {
+	now := time.Now()
+	if t.vacuumLeftToPluginUntil.Swap(now.Add(pluginVacuumLease).UnixNano()) <= now.UnixNano() {
 		glog.V(0).Infof("DisableVacuum (by plugin worker)")
 	}
 }
 
-// EnableVacuumByPlugin is called by the admin server's vacuum monitor
-// while no vacuum plugin worker is connected. Only clears the plugin flag.
-// The monitor repeats the call on every poll, so only a change is logged.
+// EnableVacuumByPlugin is called by the admin server's vacuum monitor when its
+// last vacuum plugin worker disconnects. Only ends the lease of the plugin.
 func (t *Topology) EnableVacuumByPlugin() {
-	if t.vacuumDisabledByPlugin.Swap(false) {
+	if t.vacuumLeftToPluginUntil.Swap(0) > time.Now().UnixNano() {
 		glog.V(0).Infof("EnableVacuum (by plugin worker)")
 	}
 }
 
 // IsVacuumDisabledByPlugin returns whether the plugin monitor has disabled vacuum.
 func (t *Topology) IsVacuumDisabledByPlugin() bool {
-	return t.vacuumDisabledByPlugin.Load()
+	return t.vacuumLeftToPluginUntil.Load() > time.Now().UnixNano()
 }
 
 // SetAdminServerConnectedFunc sets an optional callback used by the vacuum
