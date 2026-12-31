@@ -20355,6 +20355,36 @@ mod tests {
         );
     }
 
+    /// Writes other garbage to each shard at `body` of `ec_1_with_a_manifest_needle`,
+    /// moved by `offset`, so that none can make up for it.
+    fn damage_ec_1(tmp: &TempDir, body: &[u8], offset: isize, length: usize) {
+        let ec00 = std::fs::read(tmp.path().join("1.ec00")).unwrap();
+        let at = ec00.windows(body.len()).position(|w| w == body).unwrap();
+        let at = at.checked_add_signed(offset).unwrap();
+        for id in 0..14u8 {
+            let path = tmp.path().join(format!("1.ec{id:02}"));
+            let mut bytes = std::fs::read(&path).unwrap();
+            bytes[at..at + length].fill(0x51u8.wrapping_add(id.wrapping_mul(id).wrapping_mul(7)));
+            std::fs::write(path, bytes).unwrap();
+        }
+    }
+
+    /// A damaged id in the header must not send the delete to another needle.
+    #[tokio::test]
+    async fn test_batch_delete_ec_needle_with_a_damaged_id() {
+        let (service, tmp) = ec_1_with_a_manifest_needle().await;
+        // before the sizes of the record and of the data
+        let id_at = -8 - NEEDLE_ID_SIZE as isize;
+        damage_ec_1(&tmp, b"ec-generate", id_at, NEEDLE_ID_SIZE);
+
+        let (status, error) = batch_delete_1(&service, 11, 0x3344, false).await;
+        assert_eq!((status, error.as_str()), (202, ""));
+        assert_eq!(
+            batch_delete_1(&service, 11, 0x3344, true).await,
+            (304, String::new())
+        );
+    }
+
     /// The filer deletes a manifest chunk's own fid, with the cookie check skipped.
     #[tokio::test]
     async fn test_batch_delete_ec_manifest_is_refused_only_with_the_cookie_check() {

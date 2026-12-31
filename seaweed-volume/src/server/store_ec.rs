@@ -311,7 +311,10 @@ pub async fn read_ec_shard_needle_or_miss(
     needle_id: NeedleId,
 ) -> io::Result<Result<Needle, EcMiss>> {
     let read = read_ec_needle_record(state, vid, needle_id).await?;
-    Ok(read.map(|(needle, _)| needle))
+    Ok(read.map(|(needle, _)| Needle {
+        id: needle_id, // a damaged header can have another one
+        ..needle
+    }))
 }
 
 /// The needle, and the bytes of its record as they were encoded: a shard that

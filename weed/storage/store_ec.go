@@ -692,7 +692,9 @@ func (s *Store) ReadEcShardNeedle(vid needle.VolumeId, n *needle.Needle, onReadS
 			if len(intervals) > 1 {
 				glog.V(3).Infof("ReadEcShardNeedle needle id %s intervals:%+v", n.String(), intervals)
 			}
+			needleId := n.Id
 			record, err := s.readEcNeedleRecord(n, localEcVolume, offset.ToActualOffset(), size, intervals)
+			n.Id = needleId // a damaged header can have another one
 			return len(record), err
 		}
 	}
