@@ -404,10 +404,20 @@ func (r readerWithContext) Read(p []byte) (int, error) {
 // parquetSchemaByIcebergPath reads a file's parquet schema from its footer,
 // so the file's body is never fetched: a chunked file's ReadAt pulls only the
 // chunks the footer spans.
-func parquetSchemaByIcebergPath(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName, dataPath, icebergPath string) (*parquet.Schema, error) {
+func parquetSchemaByIcebergPath(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName, dataPath, icebergPath string) (schema *parquet.Schema, err error) {
+	err = withParquetFooter(ctx, client, bucketName, dataPath, icebergPath, func(f *parquet.File) error {
+		schema = f.Schema()
+		return nil
+	})
+	return schema, err
+}
+
+// withParquetFooter hands use a file opened by its footer; its body can be
+// read only while use runs.
+func withParquetFooter(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName, dataPath, icebergPath string, use func(*parquet.File) error) error {
 	entry, err := lookupFileByIcebergPath(ctx, client, bucketName, dataPath, icebergPath)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	var readerAt io.ReaderAt
@@ -422,16 +432,16 @@ func parquetSchemaByIcebergPath(ctx context.Context, client filer_pb.SeaweedFile
 		readerAt = reader
 		if size <= 0 {
 			if size, err = reader.Seek(0, io.SeekEnd); err != nil {
-				return nil, fmt.Errorf("size of %s: %w", icebergPath, err)
+				return fmt.Errorf("size of %s: %w", icebergPath, err)
 			}
 		}
 	}
 
 	f, err := parquet.OpenFile(readerAt, size)
 	if err != nil {
-		return nil, fmt.Errorf("open parquet file %s: %w", icebergPath, err)
+		return fmt.Errorf("open parquet file %s: %w", icebergPath, err)
 	}
-	return f.Schema(), nil
+	return use(f)
 }
 
 // newParquetReader opens data as a parquet file. parquet.NewReader panics on

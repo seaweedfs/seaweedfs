@@ -671,9 +671,7 @@ func (s3a *S3ApiServer) HeadBucketHandler(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	if region := s3err.Region(); region != "" {
-		w.Header().Set(s3err.BucketRegionHeader, region)
-	}
+	w.Header().Set(s3err.BucketRegionHeader, s3err.BucketRegion())
 	writeSuccessResponseEmpty(w, r)
 }
 
@@ -1144,9 +1142,11 @@ func (s3a *S3ApiServer) GetBucketAclHandler(w http.ResponseWriter, r *http.Reque
 	ownerId := s3a.ownerAccountId(r)
 	var storedGrants []*s3.Grant
 	if bucketConfig, errCode := s3a.getBucketConfig(bucket); errCode == s3err.ErrNone {
-		storedGrants = parseAclGrants(bucketConfig.ACL)
-		if bucketConfig.Owner != "" {
-			ownerId = bucketConfig.Owner
+		if !bucketConfig.aclsDisabled() {
+			storedGrants = parseAclGrants(bucketConfig.ACL)
+		}
+		if bucketConfig.Owner != "" || bucketConfig.aclsDisabled() {
+			ownerId = bucketConfig.aclOwner()
 		}
 	}
 	// Stored grants are reported verbatim: an explicitly saved anonymous
@@ -1186,8 +1186,8 @@ func (s3a *S3ApiServer) PutBucketAclHandler(w http.ResponseWriter, r *http.Reque
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
-	if bucketConfig.Owner != "" {
-		ownerId = bucketConfig.Owner
+	if bucketConfig.Owner != "" || bucketConfig.aclsDisabled() {
+		ownerId = bucketConfig.aclOwner()
 	}
 
 	// Get bucket ownership settings (these would be used for ownership validation in a full implementation)
@@ -1196,9 +1196,6 @@ func (s3a *S3ApiServer) PutBucketAclHandler(w http.ResponseWriter, r *http.Reque
 
 	// Use the existing ACL parsing logic to handle both canned ACLs and XML body
 	grants, errCode := ExtractAcl(r, s3a.iam, bucketOwnership, bucketOwnerId, ownerId, aclAccountId)
-	if errCode == s3err.ErrNone {
-		errCode = rejectPublicGrants(bucketConfig, grants)
-	}
 	if errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
@@ -1209,29 +1206,30 @@ func (s3a *S3ApiServer) PutBucketAclHandler(w http.ResponseWriter, r *http.Reque
 	glog.V(3).Infof("PutBucketAclHandler: bucket=%s, isPublicReadGrants=%v", bucket, isPublic)
 
 	// Store the bucket ACL in bucket metadata
-	errCode = s3a.updateBucketConfig(bucket, func(config *BucketConfig) error {
-		if len(grants) > 0 {
-			grantsBytes, err := json.Marshal(grants)
-			if err != nil {
-				glog.Errorf("PutBucketAclHandler: failed to marshal grants: %v", err)
-				return err
-			}
-			config.ACL = grantsBytes
-			// Cache the public-read status to avoid JSON parsing on every request
-			config.IsPublicRead = isPublicReadGrants(grants)
-			glog.V(4).Infof("PutBucketAclHandler: bucket=%s, setting IsPublicRead=%v", bucket, config.IsPublicRead)
-		} else {
-			config.ACL = nil
-			config.IsPublicRead = false
+	var grantsBytes []byte
+	if len(grants) > 0 {
+		var err error
+		if grantsBytes, err = json.Marshal(grants); err != nil {
+			glog.Errorf("PutBucketAclHandler: failed to marshal grants: %v", err)
+			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+			return
 		}
+	}
+	errCode = s3a.updateBucketACLSettings(r.Context(), bucket, func(config *BucketConfig) s3err.ErrorCode {
+		if config.aclsDisabled() {
+			return s3err.ErrAccessControlListNotSupported
+		}
+		if errCode := rejectPublicGrants(config, grants); errCode != s3err.ErrNone {
+			return errCode
+		}
+		config.ACL = grantsBytes
 		// An ACL update never takes over ownership: an ownerless bucket adopts
 		// the ACL's owner so the stored owner and full-control grantee agree.
 		if config.Owner == "" {
 			config.Owner = ownerId
 		}
-		return nil
+		return s3err.ErrNone
 	})
-
 	if errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
@@ -1581,7 +1579,7 @@ func (s3a *S3ApiServer) PutBucketOwnershipControls(w http.ResponseWriter, r *htt
 	}
 
 	// Persist even when it matches the implicit default, so a later delete has something to remove.
-	if errCode := s3a.setBucketOwnership(bucket, ownership); errCode != s3err.ErrNone {
+	if errCode := s3a.setBucketOwnership(r.Context(), bucket, ownership); errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}

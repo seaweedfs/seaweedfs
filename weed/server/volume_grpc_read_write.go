@@ -2,10 +2,15 @@ package weed_server
 
 import (
 	"context"
+	"errors"
 	"fmt"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
+	"github.com/seaweedfs/seaweedfs/weed/storage"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 )
@@ -82,7 +87,13 @@ func (vs *VolumeServer) WriteNeedleBlob(ctx context.Context, req *volume_server_
 		if v == nil {
 			return fmt.Errorf("not found volume id %d", req.VolumeId)
 		}
-		if err = v.WriteNeedleBlob(types.NeedleId(req.NeedleId), req.NeedleBlob, types.Size(req.Size)); err != nil {
+		write := v.WriteNeedleBlob
+		if req.Repair {
+			write = v.RepairNeedle
+		}
+		if err = write(types.NeedleId(req.NeedleId), req.NeedleBlob, types.Size(req.Size)); errors.Is(err, storage.ErrNotRepaired) {
+			return status.Error(codes.FailedPrecondition, err.Error())
+		} else if err != nil {
 			return fmt.Errorf("write blob needle %d size %d: %v", req.NeedleId, req.Size, err)
 		}
 

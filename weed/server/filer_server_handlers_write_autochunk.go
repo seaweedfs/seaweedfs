@@ -553,7 +553,7 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 	// maybe compact entry chunks
 	unmanifested := mergedChunks
 	var manifestChunks []*filer_pb.FileChunk
-	saveChunk := fs.saveAsChunk(ctx, so)
+	saveChunk := fs.saveAsChunk(ctx, so, filer.HasCipherKey(mergedChunks))
 	mergedChunks, replyerr = filer.MaybeManifestize(func(reader io.Reader, name string, offset int64, tsNs int64, size uint64) (*filer_pb.FileChunk, error) {
 		chunk, err := saveChunk(reader, name, offset, tsNs, size)
 		if err == nil {
@@ -768,7 +768,8 @@ func (fs *FilerServer) uploadedChunksNotReferenced(ctx context.Context, path uti
 	return unreferenced
 }
 
-func (fs *FilerServer) saveAsChunk(ctx context.Context, so *operation.StorageOption) filer.SaveDataAsChunkFunctionType {
+// saveAsChunk encrypts what it stores when cipher is set or the filer encrypts all.
+func (fs *FilerServer) saveAsChunk(ctx context.Context, so *operation.StorageOption, cipher bool) filer.SaveDataAsChunkFunctionType {
 
 	return func(reader io.Reader, name string, offset int64, tsNs int64, expectedDataSize uint64) (*filer_pb.FileChunk, error) {
 		// A retry sends the data again, and the reader can be read only once.
@@ -793,7 +794,7 @@ func (fs *FilerServer) saveAsChunk(ctx context.Context, so *operation.StorageOpt
 			uploadOption := &operation.UploadOption{
 				UploadUrl:         urlLocation,
 				Filename:          name,
-				Cipher:            fs.option.Cipher,
+				Cipher:            cipher || fs.option.Cipher,
 				IsInputCompressed: false,
 				MimeType:          "",
 				PairMap:           nil,

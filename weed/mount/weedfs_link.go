@@ -754,10 +754,11 @@ func (fh *FileHandle) adoptLinkChangeLocked(stored *filer_pb.Entry, versionTsNs 
 				a.Ctime, a.CtimeNs = b.Ctime, b.CtimeNs
 			}
 		})
+		fh.adoptPeerBase(linked)
 	} else {
 		fh.SetEntry(proto.Clone(linked).(*filer_pb.Entry))
+		fh.setAuthoritativeBase(linked)
 	}
-	fh.setAuthoritativeBase(linked)
 	fh.advanceEntryVersion(versionTsNs, signature)
 }
 

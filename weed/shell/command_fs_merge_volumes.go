@@ -1144,8 +1144,7 @@ func (c *commandFsMergeVolumes) rewriteManifestChunk(
 		collection = info.Collection
 	}
 	// The manifest lists the cipher key of each of its chunks.
-	cipher := len(chunk.CipherKey) > 0 ||
-		slices.ContainsFunc(subChunks, func(sub *filer_pb.FileChunk) bool { return len(sub.CipherKey) > 0 })
+	cipher := len(chunk.CipherKey) > 0 || filer.HasCipherKey(subChunks)
 	newChunk, err := c.uploadManifestChunk(ctx, commandEnv, entryPath, collection, plan, data, cipher)
 	if err != nil {
 		abandon()

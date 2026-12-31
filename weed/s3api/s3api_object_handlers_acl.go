@@ -126,6 +126,12 @@ func (s3a *S3ApiServer) GetObjectAclHandler(w http.ResponseWriter, r *http.Reque
 		objectOwner = amzAccountId
 	}
 
+	// With ACLs disabled, the bucket owner has every object and the stored ACL no effect.
+	grants := GetAcpGrants(entry.Extended)
+	if bucketConfig, errCode := s3a.getBucketConfig(bucket); errCode == s3err.ErrNone && bucketConfig.aclsDisabled() {
+		objectOwner, grants = bucketConfig.aclOwner(), nil
+	}
+
 	objectOwnerDisplayName = s3a.iam.GetAccountNameById(objectOwner)
 
 	// Build ACL response from stored ACL metadata (or the owner's default grant).
@@ -134,7 +140,7 @@ func (s3a *S3ApiServer) GetObjectAclHandler(w http.ResponseWriter, r *http.Reque
 			ID:          objectOwner,
 			DisplayName: objectOwnerDisplayName,
 		},
-		AccessControlList: buildAccessControlList(s3a.iam, GetAcpGrants(entry.Extended), objectOwner, objectOwnerDisplayName),
+		AccessControlList: buildAccessControlList(s3a.iam, grants, objectOwner, objectOwnerDisplayName),
 	}
 
 	writeSuccessResponseXML(w, r, response)
@@ -252,6 +258,20 @@ func (s3a *S3ApiServer) PutObjectAclHandler(w http.ResponseWriter, r *http.Reque
 	// Without auth there is no caller to check, as in checkAccessByOwnership.
 	isAdmin := s3a.isUserAdmin(r) || (s3a.iam != nil && !s3a.iam.isEnabled())
 
+	// Get bucket config for ownership settings
+	bucketConfig, errCode := s3a.getBucketConfig(bucket)
+	if errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
+
+	// With ACLs disabled the uploader does not matter: the bucket owner, whom
+	// GetObjectAcl reports, has every object, and no ACL is written below.
+	aclsDisabled := bucketConfig.aclsDisabled()
+	if aclsDisabled {
+		objectOwner = bucketConfig.aclOwner()
+	}
+
 	// Without stored owner metadata there is no way to prove a non-admin
 	// caller owns this object, so they must not modify its ACL or claim it.
 	// Admins keep the fallback below to take over ownerless objects, which
@@ -270,7 +290,7 @@ func (s3a *S3ApiServer) PutObjectAclHandler(w http.ResponseWriter, r *http.Reque
 	// 1. Check if user is admin (admins can modify any ACL)
 	if !isAdmin {
 		// 2. Check object ownership - only object owner can modify ACL (unless admin)
-		if objectOwner != amzAccountId {
+		if objectOwner != amzAccountId && !aclsDisabled {
 			glog.V(3).Infof("PutObjectAclHandler: Access denied - user %s is not owner of object %s/%s (owner: %s)",
 				amzAccountId, bucket, object, objectOwner)
 			s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
@@ -291,19 +311,15 @@ func (s3a *S3ApiServer) PutObjectAclHandler(w http.ResponseWriter, r *http.Reque
 		glog.V(3).Infof("PutObjectAclHandler: Admin user %s granted ACL modification permission for %s/%s", amzAccountId, bucket, object)
 	}
 
-	// Get bucket config for ownership settings
-	bucketConfig, errCode := s3a.getBucketConfig(bucket)
-	if errCode != s3err.ErrNone {
-		s3err.WriteErrorResponse(w, r, errCode)
-		return
-	}
-
 	bucketOwnership := bucketConfig.Ownership
 	bucketOwnerId := bucketConfig.Owner
 
 	// Extract ACL from request (either canned ACL or XML body)
 	// This function also validates that the owner in the request matches the object owner
 	grants, errCode := ExtractAcl(r, s3a.iam, bucketOwnership, bucketOwnerId, objectOwner, amzAccountId)
+	if errCode == s3err.ErrNone && aclsDisabled {
+		errCode = s3err.ErrAccessControlListNotSupported
+	}
 	if errCode == s3err.ErrNone {
 		errCode = rejectPublicGrants(bucketConfig, grants)
 	}
