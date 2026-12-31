@@ -1043,7 +1043,8 @@ func buildResourceARN(bucket, object string) string {
 }
 
 // AuthWithPublicRead allows anonymous reads granted by bucket policies or ACLs,
-// deferring object ACL decisions until the GET/HEAD handler selects its entry.
+// deferring object ACL decisions until the GET/HEAD handler selects its entry. A
+// caller with credentials that allow no more may read what everyone may.
 func (s3a *S3ApiServer) AuthWithPublicRead(handler http.HandlerFunc, action Action) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		bucket, object := s3_constants.GetBucketAndObject(r)
@@ -1109,7 +1110,7 @@ func (s3a *S3ApiServer) AuthWithPublicRead(handler http.HandlerFunc, action Acti
 
 		// For all authenticated requests and anonymous requests to non-public buckets,
 		// use normal IAM auth to enforce policies
-		s3a.iam.Auth(handler, action)(w, r)
+		s3a.iam.authOrPublic(handler, action, s3a.publicRead)(w, r)
 	}
 }
 
