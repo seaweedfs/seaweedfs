@@ -992,8 +992,10 @@ func (e *PolicyEngine) evaluateConditionBlock(conditionType string, block map[st
 
 	for key, value := range block {
 		if conditionType != "Null" && policy_engine.CanonicalConditionKey(key) == policy_engine.CopySourceKey {
+			version, _ := evalCtx.contextValue(policy_engine.CopySourceVersionKey)
+			like := strings.Contains(conditionType, "Like") || strings.Contains(conditionType, "Arn")
 			block = maps.Clone(block)
-			block[key] = policy_engine.CopySourcePatterns(conditionStrings(value), func(v string) string {
+			block[key] = policy_engine.CopySourcePatterns(conditionStrings(value), conditionStrings(version), like, func(v string) string {
 				return expandPolicyVariables(v, evalCtx)
 			})
 		}

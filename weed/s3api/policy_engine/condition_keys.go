@@ -2,9 +2,11 @@ package policy_engine
 
 import (
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
 )
 
 // conditionKeys maps the lowercase name of a condition key to the spelling that
@@ -79,7 +81,12 @@ func CanonicalConditionKey(key string) string {
 }
 
 // CopySourceKey has the object that a request copies as its value, as bucket/key.
-const CopySourceKey = "s3:x-amz-copy-source"
+// CopySourceVersionKey has the version, if the request names one. No header has a slash in its
+// name, so a client cannot set it.
+const (
+	CopySourceKey        = "s3:x-amz-copy-source"
+	CopySourceVersionKey = CopySourceKey + "/versionId"
+)
 
 // escapeCharacters writes the characters that are special in a pattern so that they stand for
 // themselves, and encodedCharacters does so for those that are percent-encoded.
@@ -109,10 +116,21 @@ func normalizeCopySource(pattern string) string {
 
 // CopySourcePatterns returns the values that a policy has for CopySourceKey in the form in
 // which a request has it. A policy may write them as clients write the header: with a leading
-// slash, or percent-encoded. expand returns the value of a policy variable.
-func CopySourcePatterns(values []string, expand func(string) string) []string {
+// slash, or percent-encoded. One with a version is left out if the request is for another one;
+// versions are those of the request, and like is whether the operator knows wildcards. expand
+// returns the value of a policy variable.
+func CopySourcePatterns(values, versions []string, like bool, expand func(string) string) []string {
 	patterns := make([]string, 0, len(values))
 	add := func(pattern string) {
+		pattern, version, named := strings.Cut(pattern, "?versionId=")
+		if named && !slices.ContainsFunc(versions, func(v string) bool {
+			if like {
+				return wildcard.MatchesExpandedWildcard(version, PolicyVariableRegex, expand, v, false)
+			}
+			return expand(version) == v
+		}) {
+			return
+		}
 		pattern = strings.TrimPrefix(pattern, "/")
 		if at := PolicyVariableRegex.FindStringIndex(pattern); at != nil && at[0] == 0 {
 			if source, slash := strings.CutPrefix(expand(pattern[:at[1]]), "/"); slash {

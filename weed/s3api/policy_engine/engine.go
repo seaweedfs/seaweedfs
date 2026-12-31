@@ -639,8 +639,11 @@ func RequestConditionValues(r *http.Request) map[string][]string {
 	// write it with or without a leading slash, percent-encoded or not, and
 	// with a version.
 	if source := r.Header.Get("X-Amz-Copy-Source"); source != "" {
-		bucket, object, _ := s3_constants.ParseCopySource(source)
+		bucket, object, versionId := s3_constants.ParseCopySource(source)
 		values[CopySourceKey] = []string{bucket + "/" + object}
+		if versionId != "" {
+			values[CopySourceVersionKey] = []string{versionId}
+		}
 	}
 
 	// Normalize s3:x-amz-server-side-encryption value to canonical form.

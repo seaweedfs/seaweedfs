@@ -28,7 +28,23 @@ func TestSTSSessionPolicyEvaluatesRequestConditions(t *testing.T) {
 			{
 				Effect:   "Allow",
 				Action:   []string{"s3:PutObject"},
-				Resource: []string{"arn:aws:s3:::cond-bucket/*", "arn:aws:s3:::kms-bucket/*", "arn:aws:s3:::tls-bucket/*", "arn:aws:s3:::copy-bucket/*", "arn:aws:s3:::copy-only-bucket/*"},
+				Resource: []string{"arn:aws:s3:::cond-bucket/*", "arn:aws:s3:::kms-bucket/*", "arn:aws:s3:::tls-bucket/*", "arn:aws:s3:::copy-bucket/*", "arn:aws:s3:::copy-only-bucket/*", "arn:aws:s3:::copy-version-bucket/*"},
+			},
+			{
+				Effect:   "Deny",
+				Action:   []string{"s3:PutObject"},
+				Resource: []string{"arn:aws:s3:::copy-version-bucket/*"},
+				Condition: map[string]map[string]interface{}{
+					"StringEquals": {"s3:x-amz-copy-source": "src/x?versionId=old"},
+				},
+			},
+			{
+				Effect:   "Allow",
+				Action:   []string{"s3:PutObject"},
+				Resource: []string{"arn:aws:s3:::copy-other-bucket/*"},
+				Condition: map[string]map[string]interface{}{
+					"StringNotEquals": {"s3:x-amz-copy-source": "src/secret"},
+				},
 			},
 			{
 				Effect:   "Deny",
@@ -134,6 +150,11 @@ func TestSTSSessionPolicyEvaluatesRequestConditions(t *testing.T) {
 		{name: "copy where nothing else is allowed", bucket: "copy-only-bucket", headers: map[string]string{"X-Amz-Copy-Source": "src/x"}, want: s3err.ErrNone},
 		{name: "upload where only copies are allowed", bucket: "copy-only-bucket", want: s3err.ErrAccessDenied},
 		{name: "copy from elsewhere", bucket: "copy-bucket", headers: map[string]string{"X-Amz-Copy-Source": "/src/secret/x"}, want: s3err.ErrAccessDenied},
+		{name: "copy of a denied version", bucket: "copy-version-bucket", headers: map[string]string{"X-Amz-Copy-Source": "/src/%78?versionId=old"}, want: s3err.ErrAccessDenied},
+		{name: "copy of another version", bucket: "copy-version-bucket", headers: map[string]string{"X-Amz-Copy-Source": "src/x?versionId=new"}, want: s3err.ErrNone},
+		{name: "copy of an object with a denied version", bucket: "copy-version-bucket", headers: map[string]string{"X-Amz-Copy-Source": "src/x"}, want: s3err.ErrNone},
+		{name: "copy of a version of an object that is not allowed", bucket: "copy-other-bucket", headers: map[string]string{"X-Amz-Copy-Source": "src/secret?versionId=null"}, want: s3err.ErrAccessDenied},
+		{name: "copy of a version of another object", bucket: "copy-other-bucket", headers: map[string]string{"X-Amz-Copy-Source": "src/x?versionId=null"}, want: s3err.ErrNone},
 		{name: "presigned v4", bucket: "cond-bucket", query: "?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=key%2F20261119%2Fus-east-1%2Fs3%2Faws4_request", want: s3err.ErrAccessDenied},
 		{name: "presigned v2", bucket: "cond-bucket", query: "?AWSAccessKeyId=key&Expires=1&Signature=sig", want: s3err.ErrAccessDenied},
 		{name: "request object tag", bucket: "cond-bucket", headers: map[string]string{"X-Amz-Tagging": "classification=secret"}, want: s3err.ErrAccessDenied},
