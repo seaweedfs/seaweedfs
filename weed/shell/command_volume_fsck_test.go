@@ -762,6 +762,37 @@ func TestVolumeFsckHttpDeleteBatchDeduplicatesAndRecordsDirs(t *testing.T) {
 	}
 }
 
+func TestUnreadFilerGroup(t *testing.T) {
+	groups := func(names ...string) map[string]bool {
+		set := make(map[string]bool)
+		for _, name := range names {
+			set[name] = true
+		}
+		return set
+	}
+	for _, tc := range []struct {
+		collection     string
+		inUse          bool
+		read, logged   map[string]bool
+		unread, unsure bool
+	}{
+		{"west_photos", false, groups(""), nil, true, false},
+		{"west_photos", true, groups(""), nil, false, false}, // no named group in sight
+		{"west_photos", true, groups("", "east"), nil, false, true},
+		{"west_photos", true, groups(""), groups("east"), false, true},
+		{"west_photos", true, groups(""), groups("west"), true, false},
+		{"west_photos", true, groups("", "west"), groups("west"), false, false},
+		{"photos", true, groups("west"), nil, false, true},
+		{"photos", true, groups(""), groups("west"), false, false},
+		{"", true, groups("west"), nil, false, false},
+	} {
+		_, unread, unsure := unreadFilerGroup(tc.collection, tc.inUse, tc.read, tc.logged)
+		if unread != tc.unread || unsure != tc.unsure {
+			t.Errorf("collection %q, in use %v, read %v, logged %v: unread %v unsure %v", tc.collection, tc.inUse, tc.read, tc.logged, unread, unsure)
+		}
+	}
+}
+
 func TestMetaLogCollections(t *testing.T) {
 	collections, filerGroups := metaLogCollections(map[string]bool{"west_audit": true}, map[uint32]bool{1: true, 2: true}, map[uint32]string{
 		1: "", 2: "west_logs", 3: "west_logs", 4: "_meta", 5: "east__meta", 6: "photos", 7: "west_audit",

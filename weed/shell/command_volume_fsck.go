@@ -701,17 +701,11 @@ func (c *commandVolumeFsck) findExtraChunksInVolumeServers(dataNodeVolumeIdToVIn
 			filerGroups[env.FilerGroup()] = true
 		}
 		metaLogs, loggedGroups := metaLogCollections(c.logCollections, c.metaLogVolumeIds, c.knownCollections)
-		// A file of another group may use the collection too, which tells nothing
-		// about the files of a group known by its metadata logs.
-		notRead := func(collection string) (filerGroup string, yes bool) {
-			filerGroup, missing := missingFilerGroup(collection, filerGroups)
-			return filerGroup, missing && (collectionInUse[collection] == 0 || loggedGroups[filerGroup])
-		}
 		// All groups keep the files outside of buckets in the collection with no
 		// name, so its orphans are only known with every group running.
 		groupMissing := !filerGroups[""]
 		for _, collection := range c.knownCollections {
-			if _, yes := notRead(collection); yes {
+			if _, unread, unsure := unreadFilerGroup(collection, collectionInUse[collection] > 0, filerGroups, loggedGroups); unread || unsure {
 				groupMissing = true
 			}
 		}
@@ -730,8 +724,14 @@ func (c *commandVolumeFsck) findExtraChunksInVolumeServers(dataNodeVolumeIdToVIn
 				skippedVolumeIds = append(skippedVolumeIds, volumeId)
 				continue
 			}
-			if filerGroup, yes := notRead(collection); yes && !isMetaLog {
+			filerGroup, unread, unsure := unreadFilerGroup(collection, collectionInUse[collection] > 0, filerGroups, loggedGroups)
+			if unread && !isMetaLog {
 				fmt.Fprintf(c.writer, "skip purging volume %d: collection %s looks like a bucket of filer group %q, which has no filer running; use collection.delete if it is gone\n", volumeId, collection, filerGroup)
+				skippedVolumeIds = append(skippedVolumeIds, volumeId)
+				continue
+			}
+			if unsure && !c.collectionMatcher.Names(collection) {
+				fmt.Fprintf(c.writer, "skip purging volume %d: collection %s is in use, but may also be a bucket of filer group %q, which has no filer running; if there is no such group, purge it with -collection=%s\n", volumeId, collection, filerGroup, collection)
 				skippedVolumeIds = append(skippedVolumeIds, volumeId)
 				continue
 			}
@@ -775,6 +775,26 @@ func (c *commandVolumeFsck) findExtraChunksInVolumeServers(dataNodeVolumeIdToVIn
 	}
 
 	return nil
+}
+
+// unreadFilerGroup tells whether a collection is of a filer group that was not
+// read, so that what its files refer to is not known. It is unsure about one in
+// use by the groups that were read: a file of any group can be put into it, but
+// its name may as well just contain an underscore. That is taken for granted
+// only in a cluster without a sign of named groups.
+func unreadFilerGroup(collection string, inUse bool, read, loggedGroups map[string]bool) (filerGroup string, unread, unsure bool) {
+	filerGroup, missing := missingFilerGroup(collection, read)
+	if !missing {
+		return filerGroup, false, false
+	}
+	if !inUse || loggedGroups[filerGroup] {
+		return filerGroup, true, false
+	}
+	named := len(loggedGroups) > 0
+	for group := range read {
+		named = named || group != ""
+	}
+	return filerGroup, false, named
 }
 
 // metaLogCollections returns the collections of metadata logs: those named so by
