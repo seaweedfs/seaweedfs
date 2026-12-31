@@ -632,7 +632,10 @@ func NotFoundEverywhere(last, other error) error {
 	if last == nil || other == nil || !errors.Is(last, ErrNotFound) {
 		return last
 	}
-	return fmt.Errorf("%v; another location: %w", last, other)
+	// Without the text of ErrNotFound: behind an SDK that keeps only the text of an
+	// error, filer.backup knows a chunk that is gone by it.
+	text := strings.ReplaceAll(last.Error(), ": "+ErrNotFound.Error(), "")
+	return fmt.Errorf("%s; another location: %w", text, other)
 }
 
 // notFoundError is a 404's StatusError that also matches ErrNotFound, keeping

@@ -79,6 +79,10 @@ func (n *Needle) ReadBytes(bytes []byte, offset int64, size Size, version Versio
 		if err != nil && err != io.EOF {
 			return err
 		}
+		if size > 0 && len(n.Data) == 0 {
+			// A needle with no data is written with size 0, and the checksum of empty data is not checked.
+			return fmt.Errorf("needle %v at %d has size %d but no data: %w", n.Id, offset, size, ErrorCorrupted)
+		}
 	}
 	err = n.readNeedleTail(bytes[NeedleHeaderSize+int(size):], version)
 	if err != nil {

@@ -75,11 +75,11 @@ func (iam *IdentityAccessManagement) calculateSeedSignature(r *http.Request) (cr
 
 const maxLineLength = 4 * humanize.KiByte // assumed <= bufio.defaultBufSize 4KiB
 
-// lineTooLong is generated as chunk header is bigger than 4KiB.
-var errLineTooLong = errors.New("header line too long")
-
 // Malformed encoding is generated when chunk header is wrongly formed.
 var errMalformedEncoding = errors.New("malformed chunked encoding")
+
+// lineTooLong is generated as chunk header is bigger than 4KiB.
+var errLineTooLong = fmt.Errorf("%w: header line too long", errMalformedEncoding)
 
 // newChunkedReader returns a new s3ChunkedReader that translates the data read from r
 // out of HTTP "chunked" format before returning it.
@@ -286,7 +286,10 @@ func (cr *s3ChunkedReader) Read(buf []byte) (n int, err error) {
 				// The error returned by peekCRLF is the same as the one by readCRLF.
 				readCRLF(cr.reader)
 				cr.err = err
-			} else if err != nil && err != errMalformedEncoding {
+				if err == errMalformedEncoding {
+					return 0, err
+				}
+			} else if err != nil && (err != errMalformedEncoding || cr.chunkSignature == "" && !cr.hasTrailer) {
 				cr.err = err
 				return 0, errMalformedEncoding
 			} else { // equivalent to isTrailingChunk && err == errMalformedEncoding
@@ -306,6 +309,8 @@ func (cr *s3ChunkedReader) Read(buf []byte) (n int, err error) {
 				cr.state = verifyChunk
 			} else if cr.lastChunk && cr.hasTrailer {
 				cr.state = readTrailerChunk
+			} else if cr.lastChunk {
+				cr.state = eofChunk
 			} else {
 				cr.state = readChunkHeader
 			}
@@ -611,6 +616,9 @@ func parseChunkSignature(chunk []byte) []byte {
 }
 
 func parseHexUint(v []byte) (n uint64, err error) {
+	if len(v) == 0 {
+		return 0, fmt.Errorf("%w: empty chunk length", errMalformedEncoding)
+	}
 	for i, b := range v {
 		switch {
 		case '0' <= b && b <= '9':
@@ -620,10 +628,10 @@ func parseHexUint(v []byte) (n uint64, err error) {
 		case 'A' <= b && b <= 'F':
 			b = b - 'A' + 10
 		default:
-			return 0, errors.New("invalid byte in chunk length")
+			return 0, fmt.Errorf("%w: invalid byte in chunk length", errMalformedEncoding)
 		}
 		if i == 16 {
-			return 0, errors.New("http chunk length too large")
+			return 0, fmt.Errorf("%w: chunk length too large", errMalformedEncoding)
 		}
 		n <<= 4
 		n |= uint64(b)

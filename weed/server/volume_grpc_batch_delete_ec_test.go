@@ -1,6 +1,7 @@
 package weed_server
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net"
@@ -247,4 +248,39 @@ func TestDeleteHandlerOnEcVolume(t *testing.T) {
 			require.Len(t, recorder.chunks, tc.chunks)
 		})
 	}
+
+	// damage writes other garbage to each shard, so that none can make up for it
+	damage := func(at int64, length int) {
+		for shardId := range erasure_coding.TotalShardsCount {
+			f, err := os.OpenFile(base+erasure_coding.ToExt(shardId), os.O_RDWR, 0)
+			require.NoError(t, err)
+			_, err = f.WriteAt(bytes.Repeat([]byte{byte(0x51 + 7*shardId*shardId)}, length), at)
+			require.NoError(t, err)
+			require.NoError(t, f.Close())
+		}
+	}
+	batchDelete := func(skipCookieCheck bool) *volume_server_pb.DeleteResult {
+		ctx := peer.NewContext(context.Background(), &peer.Peer{Addr: &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 12345}})
+		resp, err := vs.BatchDelete(ctx, &volume_server_pb.BatchDeleteRequest{FileIds: []string{"44,0700001234"}, SkipCookieCheck: skipCookieCheck})
+		require.NoError(t, err)
+		require.Len(t, resp.Results, 1)
+		return resp.Results[0]
+	}
+	header := int64(super_block.SuperBlockSize) // needle 7 is the first one
+	t.Run("damaged id", func(t *testing.T) {
+		damage(header+types.CookieSize, types.NeedleIdSize)
+		recorder.ecDeletes = nil
+		result := batchDelete(false)
+		require.EqualValues(t, http.StatusAccepted, result.Status, result.Error)
+		require.Equal(t, []string{types.NeedleId(7).String()}, recorder.ecDeletes)
+	})
+	t.Run("damaged data", func(t *testing.T) {
+		damage(header+types.NeedleHeaderSize+types.DataSizeSize, len(plain.Data))
+		recorder.ecDeletes = nil
+		require.EqualValues(t, http.StatusNotFound, batchDelete(false).Status)
+		require.Empty(t, recorder.ecDeletes)
+		result := batchDelete(true)
+		require.EqualValues(t, http.StatusAccepted, result.Status, result.Error)
+		require.Equal(t, []string{types.NeedleId(7).String()}, recorder.ecDeletes)
+	})
 }

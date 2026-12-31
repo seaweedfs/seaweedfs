@@ -6,6 +6,7 @@ import (
 	"os"
 	"sync"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -195,6 +196,82 @@ func TestLinkEntryWhileTheOnlyNameGoes(t *testing.T) {
 		}
 	}
 	t.Logf("%d of 300 links came first", made)
+}
+
+// Two of the file's three names go after LinkEntry has read the count, and before
+// the filer that stores the new name does so.
+func TestLinkEntryWhileOtherNamesGo(t *testing.T) {
+	h := newLinkingFilers(t, newMapStore(t))
+	for _, owner := range []struct {
+		name string
+		fs   *FilerServer
+		addr pb.ServerAddress
+	}{{"on the filer that read the count", h.fsA, h.addrA}, {"on another filer", h.fsB, h.addrB}} {
+		t.Run(owner.name, func(t *testing.T) {
+			h.rounds++
+			r := &linkedRound{h: h, dir: fmt.Sprintf("/links/%d", h.rounds), fileId: needle.NewFileId(3, uint64(h.rounds), 1).String()}
+			x, added := r.nameOwnedBy("x", h.addrA), r.nameOwnedBy("new", owner.addr)
+			attributes := raceFileAttributes()
+			attributes.Inode = 77
+			if err := r.create(h.addrA, &filer_pb.Entry{Name: x, Attributes: attributes, Chunks: raceChunk(r.fileId)}, false); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"a", "b"} {
+				if resp, err := r.linkEntry(h.addrA, 77, x, name); err != nil || resp.Created.ErrorCode != filer_pb.FilerError_OK {
+					t.Fatalf("link %s: %v %v", name, resp, err)
+				}
+			}
+			before, err := r.lookup(h.addrA, x)
+			if err != nil || before.HardLinkCounter != 3 {
+				t.Fatalf("%s as set up: %v %v", x, before, err)
+			}
+			r.linkId = before.HardLinkId
+
+			unlock, _ := owner.fs.lockEntryWrite("test", util.NewFullPath(r.dir, added))
+			release := sync.OnceFunc(unlock)
+			defer release()
+			linked := make(chan error, 1)
+			go func() {
+				resp, err := r.linkEntry(h.addrA, 77, x, added)
+				if err == nil && resp.Created.ErrorCode != filer_pb.FilerError_OK {
+					err = fmt.Errorf("%v", resp.Created)
+				}
+				linked <- err
+			}()
+			for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+				now, err := r.lookup(h.addrA, x)
+				if err != nil || time.Now().After(deadline) {
+					t.Fatalf("the link did not update %s: %v %v", x, now, err)
+				}
+				if now.CommitTsNs != before.CommitTsNs {
+					break
+				}
+			}
+			for _, name := range []string{"a", "b"} {
+				if err := r.unlink(h.addrA, name); err != nil {
+					t.Fatal(err)
+				}
+			}
+			release()
+			if err := <-linked; err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{x, added} {
+				if entry, err := r.lookup(h.addrA, name); err != nil || entry.HardLinkCounter != 2 {
+					t.Errorf("%s: %v %v, want 2 names", name, entry, err)
+				}
+			}
+			if r.unlinkAllBut(x, added) {
+				t.Error("the data went before the last name")
+			}
+			if err := r.unlink(h.addrA, x); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := h.shared.KvGet(context.Background(), r.linkId); err != filer.ErrKvNotFound {
+				t.Errorf("the file's record outlived its last name: %v", err)
+			}
+		})
+	}
 }
 
 func TestCreateOfALinkWhoseFileIsGone(t *testing.T) {

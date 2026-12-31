@@ -105,6 +105,9 @@ def run(op, name, arg=None):
         data = memoryview(name[-1:].encode() * int(arg))
         while data:
             data = data[os.write(fds[name], data):]
+    elif op == "has":
+        if os.pread(fds[name], 4096, 0) != name[-1:].encode() * int(arg):
+            raise OSError(errno.ENODATA, name)
     elif op == "seek":
         os.lseek(fds[name], int(arg), os.SEEK_SET)
     elif op == "truncate":
@@ -223,6 +226,13 @@ def allocate(): # inside what the other mount wrote
     os.posix_fallocate(fd, 0, 4096)
     if os.stat(f"{b}/s").st_size != 9999:
         print("allocate", os.stat(f"{b}/s").st_size)
+    for m in (a, b): # without a name, and with outdated attributes
+        put(f"{a}/s", b"z" * 9999)
+        fd = os.open(f"{a}/s", os.O_WRONLY)
+        os.link(f"{a}/s", f"{a}/t")
+        os.unlink(f"{m}/s")
+        os.unlink(f"{m}/t")
+        os.posix_fallocate(fd, 0, 4096)
 def append(): # beside writes and appends of the other mount
     put(f"{a}/w")
     fd = os.open(f"{b}/w", os.O_WRONLY)
@@ -254,6 +264,11 @@ does() { # want, op, name, [arg]
     shift
     file "$@"
     check "$*" "$answer" "$want"
+}
+empty() { # what, file
+    local x
+    x=$(cat "$2") || die "$1"
+    check "$1" "$x" ""
 }
 content() { # name, size: that many of the name's last letter
     check "$1 has its $2 bytes" "$(cmp "$M/$1" <(head -c "$2" /dev/zero | tr '\0' "${1: -1}") 2>&1)" ""
@@ -408,14 +423,85 @@ for transport in "" "--io-uring"; do
 
     # The files of a copied bucket have the numbers of the original.
     b="$M/buckets/${t}orig"
-    mkdir -p "$b"
+    mkdir -p "$b/sub"
+    printf 'old' >"$b/e"
     printf 'old' >"$b/f"
     printf 'old' >"$b/g"
+    : >"$b/h"
+    : >"$b/j"
+    printf 'old' >"$b/sub/g"
     weed_shell "fs.meta.save -o $W/${t}meta /buckets/${t}orig"
     python3 -c 'import sys
 data = open(sys.argv[1], "rb").read()
 open(sys.argv[1], "wb").write(data.replace(b"orig", b"copy"))' "$W/${t}meta"
     weed_shell "fs.meta.load $W/${t}meta"
+    # One mount has both open.
+    for f in e sub/g; do
+        does ok open "buckets/${t}orig/$f"
+        ls -lR "$M/buckets" >/dev/null
+        does ok open "buckets/${t}copy/$f"
+        before=$(cat "$M/buckets/${t}copy/$f")
+        does ok write "buckets/${t}orig/$f" 7
+        check "a write to $f does not show in the copy" "$(cat "$M/buckets/${t}copy/$f")" "$before"
+        does ok write "buckets/${t}copy/$f" 6
+        does ok close "buckets/${t}orig/$f"
+        does ok close "buckets/${t}copy/$f"
+        x=${f: -1}
+        check "each $f has what was written to it" \
+            "$(saved "buckets/${t}orig/$f") $(saved "buckets/${t}copy/$f")" "$x$x$x$x$x$x$x $x$x$x$x$x$x"
+    done
+    # A directory renamed elsewhere takes its open files along, also if there is a copy.
+    does ok open "buckets/${t}orig/sub/g"
+    does ok open "buckets/${t}copy/sub/g"
+    mv "$M2/buckets/${t}orig/sub" "$M2/buckets/${t}orig/was"
+    check "the renamed directory shows" "$(cat "$b/was/g")" ggggggg
+    does ok write "buckets/${t}orig/sub/g" 9
+    does ok close "buckets/${t}orig/sub/g"
+    does ok close "buckets/${t}copy/sub/g"
+    check "the write went to the renamed directory" \
+        "$(saved "buckets/${t}orig/was/g") $(saved "buckets/${t}copy/sub/g")" "ggggggggg gggggg"
+    # What was removed here does not come back as the copy.
+    does ok open "buckets/${t}orig/h"
+    echo 2 >/proc/sys/vm/drop_caches
+    does ok write "buckets/${t}orig/h" 7
+    check "the original has the write" "$(cat "$b/h")" hhhhhhh
+    rm "$b/h" || die "rm h"
+    empty "the copy of a removed file is still empty" "$M/buckets/${t}copy/h"
+    does ok open "buckets/${t}copy/h"
+    does ok write "buckets/${t}copy/h" 5
+    does ok close "buckets/${t}copy/h"
+    file close "buckets/${t}orig/h"
+    check "and what was written to it" "$(saved "buckets/${t}copy/h")" hhhhh
+    # Nor do hard links to a file and to its copy get mixed up.
+    does ok open "buckets/${t}orig/j"
+    does ok write "buckets/${t}orig/j" 7
+    ln "$b/j" "$b/k"
+    ln "$M2/buckets/${t}orig/j" "$M2/buckets/${t}orig/l"
+    ln "$M2/buckets/${t}copy/j" "$M2/buckets/${t}copy/k"
+    empty "a link to the copy has its content" "$M/buckets/${t}copy/k"
+    check "the links to the original have the write" "$(cat "$b/k") $(cat "$b/l")" "jjjjjjj jjjjjjj"
+    does ok open "buckets/${t}copy/k"
+    does ok write "buckets/${t}copy/k" 5
+    does ok close "buckets/${t}orig/j"
+    does ok close "buckets/${t}copy/k"
+    check "each is saved with its links" \
+        "$(saved "buckets/${t}orig/l") $(saved "buckets/${t}copy/j")" "jjjjjjj kkkkk"
+    # A file that is open here, and linked elsewhere, stays one file when its name goes.
+    for f in m n; do
+        does ok open "buckets/${t}orig/$f"
+        does ok write "buckets/${t}orig/$f" 3
+        does ok fsync "buckets/${t}orig/$f"
+        does ok has "buckets/${t}orig/$f" 3
+        ln "$M2/buckets/${t}orig/$f" "$M2/buckets/${t}orig/$f$f"
+        if [ "$f" = m ]; then rm "$b/m"; else mv "$b/e" "$b/n"; fi || die "$f stays"
+        does ok open "buckets/${t}orig/$f$f"
+        does ok write "buckets/${t}orig/$f$f" 5
+        does ok has "buckets/${t}orig/$f" 5
+        does ok close "buckets/${t}orig/$f$f"
+        does ok close "buckets/${t}orig/$f"
+        check "$f$f is saved" "$(saved "buckets/${t}orig/$f$f")" "$f$f$f$f$f"
+    done
+    # And each of two mounts has one.
     does ok open "buckets/${t}orig/f"
     does ok open "$M2/buckets/${t}copy/f"
     check "both have one number" "$(stat -c %i "$b/f")" "$(stat -c %i "$M2/buckets/${t}copy/f")"
@@ -431,13 +517,15 @@ open(sys.argv[1], "wb").write(data.replace(b"orig", b"copy"))' "$W/${t}meta"
         "$(cat "$b/f") $(cat "$M2/buckets/${t}copy/f")" "fffff ffff"
     # So does a directory copied within the bucket.
     mkdir "$b/dir-a"
-    for f in f g h; do printf 'old' >"$b/dir-a/$f"; done
+    for f in f g h p q r s; do printf 'old' >"$b/dir-a/$f"; done
     weed_shell "fs.meta.save -o $W/${t}meta /buckets/${t}orig/dir-a"
     python3 -c 'import sys
 data = open(sys.argv[1], "rb").read()
 open(sys.argv[1], "wb").write(data.replace(b"dir-a", b"dir-b"))' "$W/${t}meta"
     weed_shell "fs.meta.load $W/${t}meta"
     a="buckets/${t}orig/dir-a" c="$M2/buckets/${t}orig/dir-b"
+    # The two share their chunks, which go when either is written.
+    for f in f g h p q r s; do printf 'old' >"$c/$f"; printf 'old' >"$M/$a/$f"; done
     for f in f g; do
         does ok open "$a/$f"
         does ok open "$c/$f"
@@ -465,6 +553,56 @@ open(sys.argv[1], "wb").write(data.replace(b"dir-a", b"dir-b"))' "$W/${t}meta"
     does ok close "$c/h"
     check "a renamed file and its copy have their writes" \
         "$(saved "$a/was") $(saved "buckets/${t}orig/dir-b/h")" "hhhhhhh hld"
+    # A link made here and replaced elsewhere by the copy: other links are still found.
+    does ok open "$a/p"
+    does ok write "$a/p" 5
+    does ok fsync "$a/p"
+    does ok has "$a/p" 5
+    ln "$M/$a/p" "$M/$a/pp" || die "ln pp"
+    rm "$M2/$a/pp" || die "rm pp"
+    ln "$c/p" "$M2/$a/pp" || die "ln the copy to pp"
+    ln "$M2/$a/p" "$M2/$a/ppp" || die "ln ppp"
+    does ok open "$a/ppp"
+    does ok write "$a/ppp" 7
+    does ok has "$a/p" 7
+    does ok close "$a/ppp"
+    does ok close "$a/p"
+    # Nor does an open file become the copy that took its name elsewhere.
+    does ok open "$a/q"
+    does ok write "$a/q" 5
+    does ok fsync "$a/q"
+    does ok has "$a/q" 5
+    ln "$M/$a/q" "$M/$a/qq" || die "ln qq"
+    rm "$M/$a/qq" || die "rm qq"
+    ln "$c/q" "$c/qq" || die "ln the copy"
+    rm "$M2/$a/q" || die "rm q elsewhere"
+    ln "$c/q" "$M2/$a/q" || die "ln the copy to q"
+    rm "$M/$a/q" || die "rm q"
+    check "a link to the copy has its content" "$(cat "$M/buckets/${t}orig/dir-b/qq")" old
+    does ok has "$a/q" 5
+    file close "$a/q"
+    # And the name shows the copy at once.
+    does ok open "$a/r"
+    does ok write "$a/r" 5
+    does ok fsync "$a/r"
+    does ok has "$a/r" 5
+    ln "$M/$a/r" "$M/$a/rr" || die "ln rr"
+    ln "$c/r" "$M2/$a/link" || die "ln the copy to link"
+    # Not with mv, for which the two are one file.
+    python3 -I -c 'import os, sys; os.rename(*sys.argv[1:])' "$M2/$a/link" "$M2/$a/r" || die "mv link r"
+    check "a replaced name shows the copy" "$(cat "$M/$a/r")" old
+    does ok has "$a/r" 5
+    check "a mode set by name is set for the copy" \
+        "$(chmod 604 "$M/$a/r"; stat -c %a "$M/$a/r" "$c/r" "$M/$a/rr" | xargs)" "604 604 644"
+    does ok close "$a/r"
+    # What is mounted on a file goes when the copy takes the name.
+    ln "$M/$a/s" "$M/$a/ss" || die "ln ss"
+    mount --bind "$W/both.py" "$M/$a/s" || die "mount on s"
+    touch "$M2/$a/beside"
+    check "a mount on a file stays" "$(cmp "$M/$a/s" "$W/both.py" 2>&1)" ""
+    ln "$c/s" "$M2/$a/link" || die "ln the copy of s to link"
+    python3 -I -c 'import os, sys; os.rename(*sys.argv[1:])' "$M2/$a/link" "$M2/$a/s" || die "mv link s"
+    check "until the copy replaces it" "$(cat "$M/$a/s") $(grep -c "$M/$a/s " /proc/mounts)" "old 0"
     # A release that finds its file replaced tells the others that have it open,
     # also if there are unsaved changes in the copy.
     does ok open "buckets/${t}orig/f"

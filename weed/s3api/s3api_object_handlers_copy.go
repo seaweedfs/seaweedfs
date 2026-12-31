@@ -166,6 +166,12 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 		cpSrcPath = rawCopySource
 	}
 
+	if _, sourceQuery, _ := strings.Cut(rawCopySource, "?"); sourceQuery != "" {
+		if query, _ := url.ParseQuery(sourceQuery); namesEmptyVersion(query) {
+			s3err.WriteErrorResponseWithMessage(w, r, s3err.ErrInvalidArgument, emptyVersionMessage)
+			return
+		}
+	}
 	srcBucket, srcObject, srcVersionId := pathToBucketObjectAndVersion(rawCopySource, cpSrcPath)
 
 	glog.V(3).Infof("CopyObjectHandler %s %s (version: %s) => %s %s", srcBucket, srcObject, srcVersionId, dstBucket, dstObject)
@@ -222,6 +228,12 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 
 	if sc := r.Header.Get(s3_constants.AmzStorageClass); sc != "" && !validateStorageClass(sc) {
 		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidStorageClass)
+		return
+	}
+
+	checksum, errCode := requestedCopyChecksum(r)
+	if errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
 
@@ -308,7 +320,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	// A "dir/" key names the marker kept on the directory's own entry; a copy
 	// onto itself updates that marker in place.
 	if isDirectoryMarkerSelfCopy(srcBucket, srcObject, srcVersionId, dstBucket, dstObject) {
-		s3a.copyDirectoryMarkerOntoItself(w, r, dstPolicyReq, dstBucket, dstObject, srcVersionId, srcVersioningState, replaceMeta, replaceTagging, requestsEncryption, t)
+		s3a.copyDirectoryMarkerOntoItself(w, r, dstPolicyReq, dstBucket, dstObject, srcVersionId, srcVersioningState, replaceMeta, replaceTagging, requestsEncryption, checksum, t)
 		return
 	}
 
@@ -419,6 +431,15 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	}
 
 	if replacesSource && (replaceMeta || replaceTagging || changesStorageClass) && s3a.canUseMetadataOnlySelfCopy(entry, r, dstBucket, dstObject) {
+		// No data moves here, but a new checksum has to read all of it, which
+		// takes as long. It is read before the lock that the update can take.
+		keepAlive := startCopyKeepAlive(w, r, checksum.algorithm != ChecksumAlgorithmNone, copySourceVersionHeader(copySourceVersionId), requestedEncryptionHeaders(r, deserializeEntrySSEKMSKey(entry.Extended)))
+		defer keepAlive.halt()
+		if err := checksum.compute(s3a, r, entry); err != nil {
+			glog.Errorf("CopyObjectHandler: checksum of %s/%s: %v", srcBucket, srcObject, err)
+			keepAlive.writeError(s3a.mapCopyErrorToS3Error(err))
+			return
+		}
 		var dstVersionId string
 		var etag string
 		var copied *filer_pb.Entry
@@ -491,6 +512,12 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 			if errCode := s3a.applyCopyObjectLockHeaders(r, dstBucket, dstObject, updatedEntry); errCode != s3err.ErrNone {
 				return errCode
 			}
+			// Reads the data again only if it is not what was read above.
+			if err := checksum.compute(s3a, r, currentEntry); err != nil {
+				glog.Errorf("CopyObjectHandler: checksum of %s/%s: %v", srcBucket, srcObject, err)
+				return s3a.mapCopyErrorToS3Error(err)
+			}
+			checksum.apply(updatedEntry)
 			if updatedEntry.Attributes == nil {
 				updatedEntry.Attributes = &filer_pb.FuseAttributes{}
 			}
@@ -541,7 +568,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 			}, selfCopyBody)
 		}
 		if updateCode != s3err.ErrNone {
-			s3err.WriteErrorResponse(w, r, updateCode)
+			keepAlive.writeError(updateCode)
 			return
 		}
 		s3a.publishObjectEvent(r, s3notification.Event{
@@ -549,13 +576,14 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 			Size: size, ETag: etag, VersionID: dstVersionId, LogTsNs: logTsNs,
 		})
 
-		if dstVersionId != "" {
-			w.Header().Set("x-amz-version-id", dstVersionId)
-		}
-		setCopySourceVersionId(w, copySourceVersionId)
-		setEtag(w, etag)
-		s3a.addSSEResponseHeadersFromEntry(w, r, copied, s3a.detectPrimarySSEType(copied))
-		writeSuccessResponseXML(w, r, copyObjectResult(etag, t, copied))
+		keepAlive.writeSuccess(func() {
+			if dstVersionId != "" {
+				w.Header().Set("x-amz-version-id", dstVersionId)
+			}
+			setCopySourceVersionId(w, copySourceVersionId)
+			setEtag(w, etag)
+			s3a.addSSEResponseHeadersFromEntry(w, r, copied, s3a.detectPrimarySSEType(copied))
+		}, copyObjectResult(etag, t, copied))
 		return
 	}
 
@@ -664,6 +692,12 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 		}
 	}
 
+	if err := checksum.compute(s3a, r, entry); err != nil {
+		glog.Errorf("CopyObjectHandler: checksum of %s/%s: %v", srcBucket, srcObject, err)
+		keepAlive.writeError(s3a.mapCopyErrorToS3Error(err))
+		return
+	}
+
 	// Determine whether we can reuse the source MD5 (direct copy without encryption changes).
 	var copiedChunks []*filer_pb.FileChunk
 	canReuseSourceMd5 := false
@@ -760,6 +794,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	var etag string
 	var logTsNs int64
 	applyPutObjectACL(r, dstEntry)
+	checksum.apply(dstEntry)
 
 	writeAttempted := false
 	owner := s3a.objectWriteOwner(dstBucket, dstObject)
@@ -819,8 +854,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	}, copyObjectResult(etag, t, dstEntry))
 }
 
-// copyObjectResult answers a copy, with the checksum that copied has from its
-// source.
+// copyObjectResult answers a copy, with the checksum that copied has.
 func copyObjectResult(etag string, lastModified time.Time, copied *filer_pb.Entry) CopyObjectResult {
 	result := CopyObjectResult{ETag: quoteETag(etag), LastModified: lastModified}
 	if checksum := objectAttributesChecksum(copied); checksum != nil {
@@ -1256,6 +1290,12 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 		cpSrcPath = rawCopySource
 	}
 
+	if _, sourceQuery, _ := strings.Cut(rawCopySource, "?"); sourceQuery != "" {
+		if query, _ := url.ParseQuery(sourceQuery); namesEmptyVersion(query) {
+			s3err.WriteErrorResponseWithMessage(w, r, s3err.ErrInvalidArgument, emptyVersionMessage)
+			return
+		}
+	}
 	srcBucket, srcObject, srcVersionId := pathToBucketObjectAndVersion(rawCopySource, cpSrcPath)
 
 	glog.V(4).Infof("CopyObjectPart: Parsed srcBucket=%q, srcObject=%q, srcVersionId=%q",

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -600,44 +601,24 @@ func TestCompactByIndex_DropsDanglingNeedle(t *testing.T) {
 	v.Close()
 }
 
-// A needle whose body fails its CRC is dropped from the compacted index, and
-// the drop is counted per collection.
-func TestCompactByIndex_CountsDroppedCrcDamagedNeedle(t *testing.T) {
+// A needle that the volume does not have is dropped from the compacted index, and the
+// drop is counted per collection.
+func TestCompactByIndex_CountsDroppedNeedle(t *testing.T) {
 	dir := t.TempDir()
-	const collection = "vacuum_crc_drop"
+	const collection = "vacuum_drop"
 
 	v, err := NewVolume(dir, dir, collection, 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
 	if err != nil {
 		t.Fatalf("volume creation: %v", err)
 	}
 	defer v.Close()
-
-	for i := uint64(1); i <= 3; i++ {
-		if _, _, _, err := v.writeNeedle2(newRandomNeedle(i), true, false, false); err != nil {
-			t.Fatalf("write needle %d: %v", i, err)
-		}
+	if _, _, _, err := v.writeNeedle2(newRandomNeedle(1), true, false, false); err != nil {
+		t.Fatalf("write needle: %v", err)
 	}
-	damagedKey := types.Uint64ToNeedleId(2)
-	nv, ok := v.nm.Get(damagedKey)
-	if !ok {
-		t.Fatalf("needle %d not in index", damagedKey)
+	if err := v.nm.Put(2, types.ToOffset(1024*1024), 2048); err != nil {
+		t.Fatalf("index a needle past the end of the .dat: %v", err)
 	}
-	// The first body byte follows the header and the 4-byte DataSize field.
-	at := nv.Offset.ToActualOffset() + types.NeedleHeaderSize + 4
-	b := make([]byte, 1)
-	if _, err := v.DataBackend.ReadAt(b, at); err != nil {
-		t.Fatalf("read body byte: %v", err)
-	}
-	b[0] ^= 0xff
-	if _, err := v.DataBackend.WriteAt(b, at); err != nil {
-		t.Fatalf("damage body byte: %v", err)
-	}
-	if err := v.DataBackend.Sync(); err != nil {
-		t.Fatalf("sync .dat: %v", err)
-	}
-	if err := v.nm.Sync(); err != nil {
-		t.Fatalf("sync .idx: %v", err)
-	}
+	syncVolumeFiles(t, v)
 
 	dropped := stats.VolumeServerVacuumingDroppedNeedlesCounter.WithLabelValues(collection)
 	before := testutil.ToFloat64(dropped)
@@ -647,23 +628,89 @@ func TestCompactByIndex_CountsDroppedCrcDamagedNeedle(t *testing.T) {
 	if got := testutil.ToFloat64(dropped) - before; got != 1 {
 		t.Fatalf("dropped needle counter moved by %v, want 1", got)
 	}
+}
 
-	cpx, err := os.Open(filepath.Join(dir, collection+"_1.cpx"))
-	if err != nil {
-		t.Fatalf("open .cpx: %v", err)
-	}
-	defer cpx.Close()
-	kept := map[types.NeedleId]bool{}
-	if err := idx.WalkIndexFile(cpx, 0, func(key types.NeedleId, _ types.Offset, size types.Size) error {
-		if !size.IsDeleted() {
-			kept[key] = true
-		}
-		return nil
-	}); err != nil {
-		t.Fatalf("walk .cpx: %v", err)
-	}
-	if kept[damagedKey] || !kept[types.Uint64ToNeedleId(1)] || !kept[types.Uint64ToNeedleId(3)] {
-		t.Fatalf("compacted keys = %v, want 1 and 3 only", kept)
+// A needle that fails its checksum stays in the volume as it is: a scrub goes on
+// reporting it, and it can be repaired from another replica. One whose id in the header
+// is damaged keeps the id that the index has.
+func TestCompactKeepsDamagedNeedles(t *testing.T) {
+	for name, compact := range map[string]func(v *Volume) error{
+		"by index": func(v *Volume) error { return v.CompactByIndex(nil) },
+		"by data":  func(v *Volume) error { return v.CompactByVolumeData(nil) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+			if err != nil {
+				t.Fatalf("volume creation: %v", err)
+			}
+			defer func() { v.Close() }()
+			needles := map[uint64]*needle.Needle{}
+			for id := uint64(1); id <= 5; id++ {
+				needles[id] = newRandomNeedle(id)
+				if _, _, _, err := v.writeNeedle2(needles[id], true, false, false); err != nil {
+					t.Fatalf("write needle %d: %v", id, err)
+				}
+			}
+			if _, err := v.deleteNeedle2(&needle.Needle{Id: 1}, false); err != nil {
+				t.Fatalf("delete needle 1: %v", err)
+			}
+			record := func(id uint64) []byte {
+				t.Helper()
+				nv, found := v.nm.Get(types.NeedleId(id))
+				if !found {
+					t.Fatalf("needle %d is not in the index", id)
+				}
+				record, err := v.ReadNeedleBlob(nv.Offset.ToActualOffset(), nv.Size)
+				if err != nil {
+					t.Fatalf("read the record of needle %d: %v", id, err)
+				}
+				return record
+			}
+			damage := func(id uint64, at int64) {
+				nv, _ := v.nm.Get(types.NeedleId(id))
+				if _, err := v.DataBackend.WriteAt([]byte{^record(id)[at]}, nv.Offset.ToActualOffset()+at); err != nil {
+					t.Fatalf("damage needle %d: %v", id, err)
+				}
+			}
+			intact := record(5)
+			damage(5, types.NeedleHeaderSize+4) // the last one, which is checked when a volume is loaded
+			damaged := record(5)
+			damage(5, types.CookieSize)
+			damage(3, types.CookieSize+types.NeedleIdSize-1)
+			syncVolumeFiles(t, v)
+
+			if err := compact(v); err != nil {
+				t.Fatalf("compact: %v", err)
+			}
+			if err := v.CommitCompact(); err != nil {
+				t.Fatalf("commit: %v", err)
+			}
+			if v.IsReadOnly() {
+				t.Error("the volume is read-only")
+			}
+			for id := uint64(2); id <= 4; id++ {
+				n := &needle.Needle{Id: types.NeedleId(id)}
+				if _, err := v.readNeedle(n, nil, nil); err != nil || !bytes.Equal(n.Data, needles[id].Data) {
+					t.Errorf("read needle %d: %d bytes, %v", id, len(n.Data), err)
+				}
+			}
+			if _, err := v.readNeedle(&needle.Needle{Id: 5}, nil, nil); !errors.Is(err, needle.ErrorCorrupted) {
+				t.Errorf("read the damaged needle: %v, want that it is corrupted", err)
+			}
+			if !bytes.Equal(record(5), damaged) {
+				t.Error("the record of the damaged needle is not the same")
+			}
+			if errs := scrubVolumeErrors(t, v); len(errs) != 1 || !strings.Contains(errs[0].Error(), "failed to read needle 5") {
+				t.Errorf("scrub: %v, want needle 5 reported", errs)
+			}
+			if err := v.WriteNeedleBlob(5, intact, needles[5].Size); err != nil {
+				t.Fatalf("write needle 5 again: %v", err)
+			}
+			if _, err := v.readNeedle(&needle.Needle{Id: 5}, nil, nil); err != nil {
+				t.Errorf("read needle 5 after its repair: %v", err)
+			}
+		})
 	}
 }
 
@@ -924,6 +971,263 @@ type needleInfo struct {
 	crc  needle.CRC
 }
 
+// The checksum does not cover the flags. Without the one for its name, a needle is
+// written shorter than it was, and with one for a TTL that it does not have, longer:
+// the index has to point to it, and to all after it.
+func TestCompactNeedleWithDamagedFlags(t *testing.T) {
+	type compact func(v *Volume) error
+	byIndex := compact(func(v *Volume) error { return v.CompactByIndex(nil) })
+	byData := compact(func(v *Volume) error { return v.CompactByVolumeData(nil) })
+	for _, tc := range []struct {
+		name    string
+		compact compact
+		flags   byte
+	}{
+		{"by index, without the name", byIndex, 0},
+		{"by data, without the name", byData, 0},
+		{"by index, with a TTL", byIndex, needle.FlagHasName | needle.FlagHasTtl},
+		{"by data, with a TTL", byData, needle.FlagHasName | needle.FlagHasTtl},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+			if err != nil {
+				t.Fatalf("volume creation: %v", err)
+			}
+			defer func() { v.Close() }()
+			needles := map[uint64]*needle.Needle{}
+			for id := uint64(1); id <= 4; id++ {
+				n := newRandomNeedle(id)
+				n.Name = []byte("a name that takes more than the padding")
+				n.SetHasName()
+				needles[id] = n
+				if _, _, _, err := v.writeNeedle2(n, true, false, false); err != nil {
+					t.Fatalf("write needle %d: %v", id, err)
+				}
+			}
+			nv, _ := v.nm.Get(2)
+			flagsAt := nv.Offset.ToActualOffset() + types.NeedleHeaderSize + 4 + int64(len(needles[2].Data))
+			if _, err := v.DataBackend.WriteAt([]byte{tc.flags}, flagsAt); err != nil {
+				t.Fatalf("damage the flags: %v", err)
+			}
+			syncVolumeFiles(t, v)
+
+			if err := tc.compact(v); err != nil {
+				t.Fatalf("compact: %v", err)
+			}
+			if err := v.CommitCompact(); err != nil {
+				t.Fatalf("commit: %v", err)
+			}
+			for id := uint64(1); id <= 4; id++ {
+				n := &needle.Needle{Id: types.NeedleId(id)}
+				if _, err := v.readNeedle(n, nil, nil); err != nil || !bytes.Equal(n.Data, needles[id].Data) {
+					t.Errorf("read needle %d: %d bytes, %v", id, len(n.Data), err)
+				}
+			}
+		})
+	}
+}
+
+// Without its name the record of the only needle is shorter than the size that the
+// old index has for it. That is no short copy.
+func TestCompactOnlyNeedleWithDamagedFlags(t *testing.T) {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	if err != nil {
+		t.Fatalf("volume creation: %v", err)
+	}
+	defer func() { v.Close() }()
+	n := &needle.Needle{Id: 1, Data: []byte("x"), Name: bytes.Repeat([]byte("n"), 255)}
+	n.Checksum = needle.NewCRC(n.Data)
+	n.SetHasName()
+	if _, _, _, err := v.writeNeedle2(n, true, false, false); err != nil {
+		t.Fatalf("write needle: %v", err)
+	}
+	nv, _ := v.nm.Get(1)
+	if _, err := v.DataBackend.WriteAt([]byte{0}, nv.Offset.ToActualOffset()+types.NeedleHeaderSize+4+1); err != nil {
+		t.Fatalf("damage the flags: %v", err)
+	}
+	syncVolumeFiles(t, v)
+
+	if err := v.CompactByIndex(nil); err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+	if err := v.CommitCompact(); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	read := &needle.Needle{Id: 1}
+	if _, err := v.readNeedle(read, nil, nil); err != nil || string(read.Data) != "x" {
+		t.Errorf("read needle: %q, %v", read.Data, err)
+	}
+}
+
+// The checksum does not cover the data size either: a needle whose data size is damaged
+// to 0 does not become an empty one, it stays damaged.
+func TestCompactNeedleWithDamagedDataSize(t *testing.T) {
+	for name, compact := range map[string]func(v *Volume) error{
+		"by index": func(v *Volume) error { return v.CompactByIndex(nil) },
+		"by data":  func(v *Volume) error { return v.CompactByVolumeData(nil) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+			if err != nil {
+				t.Fatalf("volume creation: %v", err)
+			}
+			defer func() { v.Close() }()
+			for id := uint64(1); id <= 20; id++ {
+				// The first byte of the data is read as the flags then: 0 is what goes unnoticed.
+				n := &needle.Needle{Id: types.NeedleId(id), Data: make([]byte, 1024)}
+				n.Checksum = needle.NewCRC(n.Data)
+				if _, _, _, err := v.writeNeedle2(n, true, false, false); err != nil {
+					t.Fatalf("write needle %d: %v", id, err)
+				}
+			}
+			nv, _ := v.nm.Get(2)
+			if _, err := v.DataBackend.WriteAt(make([]byte, types.DataSizeSize), nv.Offset.ToActualOffset()+types.NeedleHeaderSize); err != nil {
+				t.Fatalf("damage the data size: %v", err)
+			}
+			syncVolumeFiles(t, v)
+			check := func(when string) []byte {
+				t.Helper()
+				for _, option := range []*ReadOption{nil, {AttemptMetaOnly: true, HasRange: true}} {
+					if _, err := v.readNeedle(&needle.Needle{Id: 2}, option, nil); !errors.Is(err, needle.ErrorCorrupted) {
+						t.Errorf("%s: read with %+v: %v, want that the needle is corrupted", when, option, err)
+					}
+				}
+				// a delete compares the cookie
+				if _, err := v.readNeedle(&needle.Needle{Id: 2}, &ReadOption{AttemptMetaOnly: true, MustMetaOnly: true}, nil); err != nil {
+					t.Errorf("%s: read the metadata: %v", when, err)
+				}
+				if errs := scrubVolumeErrors(t, v); len(errs) != 1 || !strings.Contains(errs[0].Error(), "failed to read needle 2 ") {
+					t.Errorf("%s: scrub: %v, want needle 2 reported", when, errs)
+				}
+				nv, _ := v.nm.Get(2)
+				record, err := v.ReadNeedleBlob(nv.Offset.ToActualOffset(), nv.Size)
+				if err != nil {
+					t.Fatalf("%s: read the record: %v", when, err)
+				}
+				return record
+			}
+
+			damaged := check("before the vacuum")
+			if err := compact(v); err != nil {
+				t.Fatalf("compact: %v", err)
+			}
+			if err := v.CommitCompact(); err != nil {
+				t.Fatalf("commit: %v", err)
+			}
+			if !bytes.Equal(check("after the vacuum"), damaged) {
+				t.Error("the record of the damaged needle is not the same")
+			}
+		})
+	}
+}
+
+// A deleted needle whose record is damaged is gone after a vacuum, as any other.
+func TestCompactDropsDeletedDamagedNeedle(t *testing.T) {
+	for name, compact := range map[string]func(v *Volume) error{
+		"by index": func(v *Volume) error { return v.CompactByIndex(nil) },
+		"by data":  func(v *Volume) error { return v.CompactByVolumeData(nil) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+			if err != nil {
+				t.Fatalf("volume creation: %v", err)
+			}
+			defer func() { v.Close() }()
+			for id := uint64(1); id <= 3; id++ {
+				if _, _, _, err := v.writeNeedle2(newRandomNeedle(id), true, false, false); err != nil {
+					t.Fatalf("write needle %d: %v", id, err)
+				}
+			}
+			nv, _ := v.nm.Get(2)
+			dataAt := nv.Offset.ToActualOffset() + types.NeedleHeaderSize + 4
+			b := make([]byte, 1)
+			if _, err := v.DataBackend.ReadAt(b, dataAt); err != nil {
+				t.Fatalf("read needle 2: %v", err)
+			}
+			if _, err := v.DataBackend.WriteAt([]byte{^b[0]}, dataAt); err != nil {
+				t.Fatalf("damage needle 2: %v", err)
+			}
+			if _, err := v.deleteNeedle2(&needle.Needle{Id: 2}, false); err != nil {
+				t.Fatalf("delete needle 2: %v", err)
+			}
+			syncVolumeFiles(t, v)
+
+			if err := compact(v); err != nil {
+				t.Fatalf("compact: %v", err)
+			}
+			if err := v.CommitCompact(); err != nil {
+				t.Fatalf("commit: %v", err)
+			}
+			for id := uint64(1); id <= 3; id++ {
+				_, err := v.readNeedle(&needle.Needle{Id: types.NeedleId(id)}, nil, nil)
+				if id == 2 && !errors.Is(err, ErrorNotFound) {
+					t.Errorf("read the deleted needle: %v, want that it is not found", err)
+				} else if id != 2 && err != nil {
+					t.Errorf("read needle %d: %v", id, err)
+				}
+			}
+		})
+	}
+}
+
+func TestCompactOlderVersions(t *testing.T) {
+	for name, compact := range map[string]func(v *Volume) error{
+		"by index": func(v *Volume) error { return v.CompactByIndex(nil) },
+		"by data":  func(v *Volume) error { return v.CompactByVolumeData(nil) },
+	} {
+		for _, version := range []needle.Version{needle.Version1, needle.Version2} {
+			t.Run(fmt.Sprintf("%s v%d", name, version), func(t *testing.T) {
+				dir := t.TempDir()
+				open := func() *Volume {
+					v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+					if err != nil {
+						t.Fatalf("open the volume: %v", err)
+					}
+					return v
+				}
+				// A new volume always has the current version.
+				v := open()
+				if _, err := v.DataBackend.WriteAt([]byte{byte(version)}, 0); err != nil {
+					t.Fatalf("set the version: %v", err)
+				}
+				v.Close()
+				if err := os.Remove(v.FileName(".vif")); err != nil {
+					t.Fatalf("remove the .vif: %v", err)
+				}
+				v = open()
+				defer func() { v.Close() }()
+				needles := map[uint64]*needle.Needle{}
+				for id := uint64(1); id <= 4; id++ {
+					needles[id] = newRandomNeedle(id)
+					if _, _, _, err := v.writeNeedle2(needles[id], true, false, false); err != nil {
+						t.Fatalf("write needle %d: %v", id, err)
+					}
+				}
+				syncVolumeFiles(t, v)
+				if err := compact(v); err != nil {
+					t.Fatalf("compact: %v", err)
+				}
+				if err := v.CommitCompact(); err != nil {
+					t.Fatalf("commit: %v", err)
+				}
+				if v.Version() != version {
+					t.Fatalf("the volume has version %d, want %d", v.Version(), version)
+				}
+				for id := uint64(1); id <= 4; id++ {
+					n := &needle.Needle{Id: types.NeedleId(id)}
+					if _, err := v.readNeedle(n, nil, nil); err != nil || !bytes.Equal(n.Data, needles[id].Data) {
+						t.Errorf("read needle %d: %d bytes, %v", id, len(n.Data), err)
+					}
+				}
+			})
+		}
+	}
+}
+
 func newRandomNeedle(id uint64) *needle.Needle {
 	n := new(needle.Needle)
 	// never zero bytes: an empty needle writes a size-0 .dat record, indistinguishable from a delete marker
@@ -942,10 +1246,10 @@ func newEmptyNeedle(id uint64) *needle.Needle {
 }
 
 // A run of records whose header ids are damaged but whose sizes are intact:
-// data compaction keeps the records around it, and resuming at each damaged
-// record does not walk the rest of the run again, so the resumed scans read
-// each header once instead of once per later resume.
-func TestCompactByVolumeData_SkipsRunOfDamagedIds(t *testing.T) {
+// data compaction keeps them with the ids that the index has, and resuming at
+// a damaged record does not walk the rest of the run again, so the resumed scans
+// read each record once instead of once per later resume.
+func TestCompactByVolumeData_KeepsRunOfDamagedIds(t *testing.T) {
 	const run = 32
 	dir := t.TempDir()
 	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
@@ -986,12 +1290,16 @@ func TestCompactByVolumeData_SkipsRunOfDamagedIds(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("walk .cpx: %v", err)
 	}
-	if want := []types.NeedleId{1, run + 2}; !slices.Equal(kept, want) {
+	var want []types.NeedleId
+	for id := types.NeedleId(1); id <= run+2; id++ {
+		want = append(want, id)
+	}
+	if !slices.Equal(kept, want) {
 		t.Errorf("compacted index holds %v, want %v", kept, want)
 	}
-	// The main scan reads through its own handle; the copies of the two kept
+	// The main scan reads through its own handle; the copies of the kept
 	// records and the resumed scans read through v.DataBackend.
-	if reads.readCount > 2*run {
+	if reads.readCount > 3*run {
 		t.Errorf("resumed scans made %d reads for a run of %d damaged headers", reads.readCount, run)
 	}
 }

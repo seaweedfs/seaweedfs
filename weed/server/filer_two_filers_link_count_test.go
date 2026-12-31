@@ -18,6 +18,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -32,6 +33,15 @@ import (
 type gatedStore struct {
 	*racingStore
 	gate atomic.Pointer[pausePoint]
+	read atomic.Pointer[pausePoint] // holds a read of its key that has its answer
+}
+
+func (s *gatedStore) KvGet(ctx context.Context, key []byte) ([]byte, error) {
+	value, err := s.racingStore.KvGet(ctx, key)
+	if read := s.read.Load(); read != nil && bytes.Equal(read.key, key) {
+		read.hold()
+	}
+	return value, err
 }
 
 func (s *gatedStore) KvPut(ctx context.Context, key []byte, value []byte) error {
@@ -438,40 +448,74 @@ func TestRenamesOfTwoLinkedFilesOverEachOther(t *testing.T) {
 	}
 }
 
-// Two creates that each put a linked file over a name of the other: both files
-// are counted right, whichever comes first.
+// Two writes that each put a linked file over a name of the other: both files
+// are counted right, whichever comes first, and neither waits for ever.
 func TestLinkedFilesWrittenOverEachOther(t *testing.T) {
-	h := newLinkingFilers(t, newMapStore(t))
-	for range 20 {
-		one, two := h.newRound(), h.newRound()
-		var wg sync.WaitGroup
-		began := time.Now()
-		for _, write := range []struct {
-			addr       pb.ServerAddress
-			file, over *linkedRound
-		}{{h.addrA, one, two}, {h.addrB, two, one}} {
-			entry, err := write.file.lookup(write.addr, "x")
-			if err != nil {
-				t.Fatal(err)
+	exists := &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_EXISTS}}}
+	transact := func(over *linkedRound, addr pb.ServerAddress, condition *filer_pb.WriteCondition, put *filer_pb.ObjectMutation) error {
+		put.Type, put.Directory = filer_pb.ObjectMutation_PUT, over.dir
+		return over.call(addr, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+			resp, err := client.ObjectTransaction(ctx, &filer_pb.ObjectTransactionRequest{
+				LockKey: string(util.NewFullPath(over.dir, put.Entry.Name)), Condition: condition, Mutations: []*filer_pb.ObjectMutation{put},
+			})
+			if err == nil && resp.GetError() != "" {
+				err = errors.New(resp.GetError())
 			}
-			entry.Name = "y"
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				if err := write.over.create(write.addr, entry, false); err != nil {
-					t.Errorf("write %s/x over %s/y: %v", write.file.dir, write.over.dir, err)
-				}
-			}()
-		}
-		wg.Wait()
-		for _, r := range []*linkedRound{one, two} {
-			if count := r.recordedCount(); count != 2 {
-				t.Fatalf("%s has two names, its record counts %d", r.dir, count)
+			return err
+		})
+	}
+	for _, tc := range []struct {
+		name  string
+		write func(over *linkedRound, addr pb.ServerAddress, entry *filer_pb.Entry) error
+	}{
+		{"create", func(over *linkedRound, addr pb.ServerAddress, entry *filer_pb.Entry) error {
+			return over.create(addr, entry, false)
+		}},
+		{"transaction with a condition", func(over *linkedRound, addr pb.ServerAddress, entry *filer_pb.Entry) error {
+			return transact(over, addr, exists, &filer_pb.ObjectMutation{Entry: entry})
+		}},
+		{"mutation with a condition", func(over *linkedRound, addr pb.ServerAddress, entry *filer_pb.Entry) error {
+			return transact(over, addr, nil, &filer_pb.ObjectMutation{Entry: entry, Condition: exists})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newLinkingFilers(t, newMapStore(t))
+			for range 20 {
+				writeLinkedFilesOverEachOther(t, h, tc.write)
 			}
+		})
+	}
+}
+
+func writeLinkedFilesOverEachOther(t *testing.T, h *linkingFilers, write func(over *linkedRound, addr pb.ServerAddress, entry *filer_pb.Entry) error) {
+	one, two := h.newRound(), h.newRound()
+	var wg sync.WaitGroup
+	began := time.Now()
+	for _, w := range []struct {
+		addr       pb.ServerAddress
+		file, over *linkedRound
+	}{{h.addrA, one, two}, {h.addrB, two, one}} {
+		entry, err := w.file.lookup(w.addr, "x")
+		if err != nil {
+			t.Fatal(err)
 		}
-		if took := time.Since(began); took > 5*time.Second {
-			t.Fatalf("the two writes waited for each other for %v", took)
+		entry.Name = "y"
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := write(w.over, w.addr, entry); err != nil {
+				t.Errorf("write %s/x over %s/y: %v", w.file.dir, w.over.dir, err)
+			}
+		}()
+	}
+	wg.Wait()
+	for _, r := range []*linkedRound{one, two} {
+		if count := r.recordedCount(); count != 2 {
+			t.Fatalf("%s has two names, its record counts %d", r.dir, count)
 		}
+	}
+	if took := time.Since(began); took > 5*time.Second {
+		t.Fatalf("the two writes waited for each other for %v", took)
 	}
 }
 
@@ -594,6 +638,191 @@ func TestConditionalDeleteWaitsForAWriteOfALinkedName(t *testing.T) {
 	}
 	if count := r.recordedCount(); count != 3 {
 		t.Errorf("the file has 3 names, its record counts %d", count)
+	}
+}
+
+// conditionalWrites are the writes of a name that check a condition first.
+var conditionalWrites = []struct {
+	name  string
+	write func(ctx context.Context, client filer_pb.SeaweedFilerClient, r *linkedRound, condition *filer_pb.WriteCondition, entry *filer_pb.Entry) (refused bool, err error)
+}{
+	{"create", func(ctx context.Context, client filer_pb.SeaweedFilerClient, r *linkedRound, condition *filer_pb.WriteCondition, entry *filer_pb.Entry) (bool, error) {
+		resp, err := client.CreateEntry(ctx, &filer_pb.CreateEntryRequest{Directory: r.dir, Entry: entry, Condition: condition})
+		return refusedOrFailed(resp, err)
+	}},
+	{"update", func(ctx context.Context, client filer_pb.SeaweedFilerClient, r *linkedRound, condition *filer_pb.WriteCondition, entry *filer_pb.Entry) (bool, error) {
+		_, err := client.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{Directory: r.dir, Entry: entry, Condition: condition})
+		if status.Code(err) == codes.FailedPrecondition {
+			return true, nil
+		}
+		return false, err
+	}},
+	{"transaction put", func(ctx context.Context, client filer_pb.SeaweedFilerClient, r *linkedRound, condition *filer_pb.WriteCondition, entry *filer_pb.Entry) (bool, error) {
+		return transactOnce(ctx, client, r, entry.Name, condition, &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_PUT, Entry: entry})
+	}},
+	{"transaction delete", func(ctx context.Context, client filer_pb.SeaweedFilerClient, r *linkedRound, condition *filer_pb.WriteCondition, entry *filer_pb.Entry) (bool, error) {
+		return transactOnce(ctx, client, r, entry.Name, condition, &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_DELETE, Name: entry.Name, IsDeleteData: true})
+	}},
+	{"transaction patch", func(ctx context.Context, client filer_pb.SeaweedFilerClient, r *linkedRound, condition *filer_pb.WriteCondition, entry *filer_pb.Entry) (bool, error) {
+		return transactOnce(ctx, client, r, entry.Name, condition, &filer_pb.ObjectMutation{
+			Type: filer_pb.ObjectMutation_PATCH_EXTENDED, Name: entry.Name, SetExtended: map[string][]byte{"patched": []byte("1")}})
+	}},
+	{"mutation put", func(ctx context.Context, client filer_pb.SeaweedFilerClient, r *linkedRound, condition *filer_pb.WriteCondition, entry *filer_pb.Entry) (bool, error) {
+		return transactOnce(ctx, client, r, entry.Name, nil, &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_PUT, Entry: entry, Condition: condition})
+	}},
+	{"mutation delete", func(ctx context.Context, client filer_pb.SeaweedFilerClient, r *linkedRound, condition *filer_pb.WriteCondition, entry *filer_pb.Entry) (bool, error) {
+		return transactOnce(ctx, client, r, entry.Name, nil, &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_DELETE, Name: entry.Name, IsDeleteData: true, Condition: condition})
+	}},
+}
+
+func transactOnce(ctx context.Context, client filer_pb.SeaweedFilerClient, r *linkedRound, name string, condition *filer_pb.WriteCondition, m *filer_pb.ObjectMutation) (bool, error) {
+	m.Directory = r.dir
+	resp, err := client.ObjectTransaction(ctx, &filer_pb.ObjectTransactionRequest{
+		LockKey: string(util.NewFullPath(r.dir, name)), Condition: condition, Mutations: []*filer_pb.ObjectMutation{m},
+	})
+	return refusedOrFailed(resp, err)
+}
+
+// refusedOrFailed tells a write refused by its condition from one that failed,
+// which the filer reports in the response too.
+func refusedOrFailed(resp interface {
+	GetError() string
+	GetErrorCode() filer_pb.FilerError
+}, err error) (refused bool, _ error) {
+	if err != nil {
+		return false, err
+	}
+	if resp.GetErrorCode() == filer_pb.FilerError_PRECONDITION_FAILED {
+		return true, nil
+	}
+	if resp.GetError() != "" {
+		return false, errors.New(resp.GetError())
+	}
+	return false, nil
+}
+
+// writeDuringUpdate runs write through filer A while filer B stores changed
+// over the same name of a linked file: write has found the name as it was, and
+// waits for B.
+func (r *linkedRound) writeDuringUpdate(changed *filer_pb.Entry, write func(ctx context.Context, client filer_pb.SeaweedFilerClient) (refused bool, err error)) (refused bool, err error) {
+	t, h := r.h.t, r.h
+	t.Helper()
+	pause := newPausePoint("", r.linkId)
+	h.storeB.gate.Store(pause)
+	updated := make(chan error, 1)
+	go func() {
+		_, err := h.fsB.UpdateEntry(context.Background(), &filer_pb.UpdateEntryRequest{Directory: r.dir, Entry: changed})
+		updated <- err
+	}()
+	select {
+	case <-pause.reached:
+	case err := <-updated:
+		t.Fatalf("ended without a write of %s: %v", changed.Name, err)
+	}
+	written := make(chan struct{})
+	read := newPausePoint("", r.linkId)
+	close(read.resume)
+	h.storeA.read.Store(read)
+	go func() {
+		defer close(written)
+		err = r.call(h.addrA, func(ctx context.Context, client filer_pb.SeaweedFilerClient) (err error) {
+			refused, err = write(ctx, client)
+			return err
+		})
+	}()
+	select {
+	case <-read.reached:
+	case <-written:
+		t.Fatalf("ended without a lookup of %s: %v", changed.Name, err)
+	}
+	close(pause.resume)
+	if err := <-updated; err != nil {
+		t.Error(err)
+	}
+	<-written
+	return refused, err
+}
+
+// newLinkedName returns a third name of a new file, whose writes go to filer A,
+// and its entry.
+func (h *linkingFilers) newLinkedName() (r *linkedRound, stored *filer_pb.Entry) {
+	h.t.Helper()
+	r = h.newRound()
+	x := r.nameOwnedBy("a", h.addrA)
+	if err := r.link(h.addrA, "x", x); err != nil {
+		h.t.Fatal(err)
+	}
+	stored, err := r.lookup(h.addrB, x)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return r, stored
+}
+
+// A conditional write that waits for the filer writing the name goes by what is
+// written, not by what it found before.
+func TestConditionalWriteWaitsForAWriteOfALinkedName(t *testing.T) {
+	for _, tc := range conditionalWrites {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newLinkingFilers(t, newMapStore(t))
+			r, stored := h.newLinkedName()
+			x := stored.Name
+			changed := proto.Clone(stored).(*filer_pb.Entry)
+			changed.Extended = map[string][]byte{"version": []byte("2")}
+			unchanged := &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: stored}}}
+			refused, err := r.writeDuringUpdate(changed, func(ctx context.Context, client filer_pb.SeaweedFilerClient) (bool, error) {
+				return tc.write(ctx, client, r, unchanged, &filer_pb.Entry{Name: x, Attributes: raceFileAttributes(), Content: []byte("new")})
+			})
+			if err != nil || !refused {
+				t.Errorf("refused %v, %v: the entry changed while it waited", refused, err)
+			}
+			if entry, err := r.lookup(h.addrA, x); err != nil || string(entry.Extended["version"]) != "2" || !bytes.Equal(entry.HardLinkId, r.linkId) {
+				t.Errorf("the other filer's write is gone: %v, %v", entry, err)
+			}
+			if count := r.recordedCount(); count != 3 {
+				t.Errorf("the file has 3 names, its record counts %d", count)
+			}
+		})
+	}
+}
+
+// What the other filer wrote has expired when the wait ends: the condition is
+// checked on no entry, as a lookup finds none, and the name is counted off.
+func TestConditionalWriteWaitsForALinkedNameThatExpires(t *testing.T) {
+	for _, s3Expiring := range []bool{false, true} {
+		for _, wanted := range []filer_pb.WriteCondition_Kind{filer_pb.WriteCondition_IF_EXISTS, filer_pb.WriteCondition_IF_NOT_EXISTS} {
+			for _, tc := range conditionalWrites {
+				t.Run(fmt.Sprintf("%s %v s3=%v", tc.name, wanted, s3Expiring), func(t *testing.T) {
+					h := newLinkingFilers(t, newMapStore(t))
+					r, stored := h.newLinkedName()
+					x := stored.Name
+					expired := proto.Clone(stored).(*filer_pb.Entry)
+					expired.Attributes.TtlSec = 1 // its times are long past
+					if s3Expiring {
+						expired.Extended = map[string][]byte{s3_constants.SeaweedFSExpiresS3: []byte("true")}
+					}
+					condition := &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: wanted}}}
+					refused, err := r.writeDuringUpdate(expired, func(ctx context.Context, client filer_pb.SeaweedFilerClient) (bool, error) {
+						return tc.write(ctx, client, r, condition, &filer_pb.Entry{Name: x, Attributes: raceFileAttributes(), Content: []byte("new")})
+					})
+					if tc.name == "update" {
+						if status.Code(err) != codes.NotFound {
+							t.Errorf("update of no entry: %v", err)
+						}
+					} else if err != nil || refused != (wanted == filer_pb.WriteCondition_IF_EXISTS) {
+						t.Errorf("refused %v, %v", refused, err)
+					}
+					if wanted == filer_pb.WriteCondition_IF_NOT_EXISTS && slices.Contains([]string{"create", "transaction put", "mutation put"}, tc.name) {
+						if entry, err := r.lookup(h.addrA, x); err != nil || string(entry.Content) != "new" {
+							t.Errorf("not written: %v, %v", entry, err)
+						}
+					}
+					if count := r.recordedCount(); count != 2 {
+						t.Errorf("the file has 2 names left, its record counts %d", count)
+					}
+				})
+			}
+		}
 	}
 }
 

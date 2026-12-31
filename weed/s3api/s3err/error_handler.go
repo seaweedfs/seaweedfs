@@ -153,16 +153,20 @@ func getRESTErrorResponse(err APIError, resource string, bucket, object, request
 
 // Encodes the response headers into XML format.
 func EncodeXMLResponse(response interface{}) []byte {
-	return append([]byte(xml.Header), EncodeXMLBody(response)...)
+	return encodeXML(xml.Header, response)
 }
 
 // EncodeXMLBody encodes response without the XML declaration, for a body
 // whose declaration was already sent.
 func EncodeXMLBody(response interface{}) []byte {
-	var bytesBuffer bytes.Buffer
-	e := xml.NewEncoder(&bytesBuffer)
-	e.Encode(response)
-	return bytesBuffer.Bytes()
+	return encodeXML("", response)
+}
+
+func encodeXML(declaration string, response interface{}) []byte {
+	var body bytes.Buffer
+	body.WriteString(declaration)
+	xml.NewEncoder(&body).Encode(response)
+	return body.Bytes()
 }
 
 func setCommonHeaders(w http.ResponseWriter, r *http.Request) {
@@ -224,7 +228,7 @@ func WriteResponse(w http.ResponseWriter, r *http.Request, statusCode int, respo
 	}
 	w.WriteHeader(statusCode)
 	if response != nil && canHaveBody && r.Method != http.MethodHead {
-		glog.V(4).Infof("status %d %s: %s", statusCode, mType, string(response))
+		glog.V(4).Infof("status %d %s: %s", statusCode, mType, response)
 		_, err := w.Write(response)
 		if err != nil {
 			glog.V(1).Infof("write err: %v", err)

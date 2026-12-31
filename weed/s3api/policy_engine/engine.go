@@ -270,18 +270,19 @@ func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *Pol
 		}
 	}
 
-	// Check if principal matches
+	// Check if principal matches, itself or as the session of one that does
 	if len(stmt.PrincipalPatterns) > 0 || len(stmt.DynamicPrincipalPatterns) > 0 {
-		matchedPrincipal := engine.matchesPatterns(stmt.PrincipalPatterns, args.Principal)
-		if !matchedPrincipal {
-			matchedPrincipal = engine.matchesDynamicPatterns(stmt.DynamicPrincipalPatterns, args.Principal, args)
+		matches := func(principal string) bool {
+			return engine.matchesPatterns(stmt.PrincipalPatterns, principal) ||
+				engine.matchesDynamicPatterns(stmt.DynamicPrincipalPatterns, principal, args)
 		}
-		if !matchedPrincipal {
+		if !matches(args.Principal) && !slices.ContainsFunc(args.SessionOwners, matches) {
 			return false
 		}
 	}
 
-	// Check NotPrincipal (statement applies to everyone EXCEPT these principals)
+	// Check NotPrincipal (statement applies to everyone EXCEPT these principals).
+	// As in AWS, it has to name the session: the role of it alone does not except it.
 	if len(stmt.NotPrincipalPatterns) > 0 || len(stmt.DynamicNotPrincipalPatterns) > 0 {
 		matchedNotPrincipal := engine.matchesPatterns(stmt.NotPrincipalPatterns, args.Principal)
 		if !matchedNotPrincipal {
@@ -570,14 +571,6 @@ func WithRequestObjectTags(ctx context.Context, tags map[string]string) context.
 	return context.WithValue(ctx, requestObjectTagsKey{}, tags)
 }
 
-type formUploadKey struct{}
-
-// WithFormUpload marks a signed browser-based POST upload, whose signature is a
-// form field that RequestConditionValues cannot see.
-func WithFormUpload(ctx context.Context) context.Context {
-	return context.WithValue(ctx, formUploadKey{}, true)
-}
-
 // RequestConditionValues returns the condition keys read from the request
 // itself, leaving out aws:SourceIp and the bucket-listing keys, which depend
 // on the caller's proxy and listing handling.
@@ -620,18 +613,7 @@ func RequestConditionValues(r *http.Request) map[string][]string {
 		values[RequestObjectTagKeys] = slices.Sorted(maps.Keys(tags))
 	}
 
-	// Authentication method
-	if form, _ := r.Context().Value(formUploadKey{}).(bool); form {
-		values["s3:authType"] = []string{"POST"}
-	} else if authHeader := r.Header.Get("Authorization"); authHeader != "" {
-		if strings.HasPrefix(authHeader, "AWS4-HMAC-SHA256") {
-			values["s3:authType"] = []string{"REST-HEADER"}
-		} else if strings.HasPrefix(authHeader, "AWS ") {
-			values["s3:authType"] = []string{"REST-HEADER"}
-		}
-	} else if query := r.URL.Query(); query.Get("AWSAccessKeyId") != "" || query.Get("X-Amz-Credential") != "" {
-		values["s3:authType"] = []string{"REST-QUERY-STRING"}
-	}
+	addSignatureValues(values, r, now)
 
 	// HTTP method
 	values["s3:RequestMethod"] = []string{r.Method}

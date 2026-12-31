@@ -87,7 +87,7 @@ func (s3a *S3ApiServer) RenameObjectHandler(w http.ResponseWriter, r *http.Reque
 		// phase ran without the source's tags, so a tag-gated Allow can still
 		// grant both the read and the delete the rename performs.
 		if s3a.recheckPolicyForKeyWithLookup(r, http.MethodGet, bucket, srcObject, "", string(s3_constants.ACTION_READ), "RenameObjectHandler") != s3err.ErrNone ||
-			s3a.recheckPolicyForKeyWithLookup(r, http.MethodDelete, bucket, srcObject, "", string(s3_constants.ACTION_WRITE), "RenameObjectHandler") != s3err.ErrNone {
+			s3a.recheckPolicyForKeyWithLookup(renameSourceRequest(r), http.MethodDelete, bucket, srcObject, "", string(s3_constants.ACTION_WRITE), "RenameObjectHandler") != s3err.ErrNone {
 			s3err.WriteErrorResponse(w, r, errCode)
 			return
 		}
@@ -137,7 +137,7 @@ func (s3a *S3ApiServer) RenameObjectHandler(w http.ResponseWriter, r *http.Reque
 		}
 		// The rename also deletes the source; a tag-gated Deny on the delete
 		// applies the same way it does to a direct DELETE.
-		if errCode := s3a.recheckPolicyWithObjectEntry(objectKeyPolicyRequest(r, http.MethodDelete, bucket, srcObject, ""), bucket, srcObject, string(s3_constants.ACTION_WRITE), entry.Extended, "RenameObjectHandler"); errCode != s3err.ErrNone {
+		if errCode := s3a.recheckPolicyWithObjectEntry(objectKeyPolicyRequest(renameSourceRequest(r), http.MethodDelete, bucket, srcObject, ""), bucket, srcObject, string(s3_constants.ACTION_WRITE), entry.Extended, "RenameObjectHandler"); errCode != s3err.ErrNone {
 			return errCode
 		}
 		if errCode := validateSourceConditionalHeaders(r, entry, renameSourceConditionalHeaders); errCode != s3err.ErrNone {
@@ -257,6 +257,12 @@ func renameSourceAbsent(entry *filer_pb.Entry, err error) bool {
 	return err == nil || errors.Is(err, filer_pb.ErrNotFound) || status.Code(err) == codes.NotFound
 }
 
+// renameSourceRequest is the request for the delete of the source, whose condition has a
+// header of its own: If-Match is that of the destination.
+func renameSourceRequest(r *http.Request) *http.Request {
+	return requestWithIfMatch(r, r.Header.Get(s3_constants.AmzRenameSourceIfMatch))
+}
+
 func (s3a *S3ApiServer) authorizeRenameSource(r *http.Request, bucket, srcObject string) s3err.ErrorCode {
 	if s3a.iam == nil || !s3a.iam.isEnabled() {
 		return s3err.ErrNone
@@ -269,7 +275,7 @@ func (s3a *S3ApiServer) authorizeRenameSource(r *http.Request, bucket, srcObject
 	if errCode := s3a.iam.AuthorizeCopySource(r, identity, bucket, srcObject, ""); errCode != s3err.ErrNone {
 		return errCode
 	}
-	return s3a.iam.AuthorizeObjectDelete(r, identity, bucket, srcObject, "")
+	return s3a.iam.AuthorizeObjectDelete(renameSourceRequest(r), identity, bucket, srcObject, "")
 }
 
 // renameTokenValidity bounds how long a committed rename answers for its own

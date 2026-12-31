@@ -116,48 +116,28 @@ func copyWithDecryption(filerSource *source.FilerSource, entry *filer_pb.Entry, 
 	}
 }
 
+// copyChunkFromReplicas passes a chunk on to a sink, which cannot take back what it has.
+// So a replica that is asked after another one broke off has to have the same data up to
+// there, see util_http.StreamChunk.
 func copyChunkFromReplicas(chunk *filer.ChunkView, fileUrls []string, filerJwt security.FilerJwtProvider, writeFunc func([]byte) error) error {
 	if len(fileUrls) == 0 {
 		return fmt.Errorf("no locations for chunk %s", chunk.FileId)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	jwt := filer.ChunkReadJwt(fileUrls, chunk.FileId)
-	if filerJwt != nil && util_http.IsProxyChunkUrl(fileUrls[0]) {
-		jwt = string(filerJwt(false))
+	selectJwt := func() string {
+		if filerJwt != nil && util_http.IsProxyChunkUrl(fileUrls[0]) {
+			return string(filerJwt(false))
+		}
+		return filer.ChunkReadJwt(fileUrls, chunk.FileId)
 	}
-	var lastErr error
-	for _, fileURL := range fileUrls {
-		var written uint64
-		var writeErr error
-		retryable, err := util_http.ReadUrlAsStream(ctx, fileURL, jwt, chunk.CipherKey, chunk.IsGzipped, chunk.IsFullChunk(), chunk.OffsetInChunk, int(chunk.ViewSize), func(data []byte) {
-			if writeErr != nil {
-				return
+	var passed util_http.PassedOn
+	_, _, err := util_http.StreamChunk(context.Background(), util_http.ReachableFirst(fileUrls), selectJwt, chunk.CipherKey, chunk.IsGzipped,
+		chunk.IsFullChunk(), chunk.OffsetInChunk, int(chunk.ViewSize), &passed, func(data []byte) (int, error) {
+			if err := writeFunc(data); err != nil {
+				return 0, err
 			}
-			if writeErr = writeFunc(data); writeErr != nil {
-				cancel()
-				return
-			}
-			written += uint64(len(data))
+			return len(data), nil
 		})
-		if writeErr != nil {
-			return writeErr
-		}
-		if err == nil {
-			if written == chunk.ViewSize {
-				return nil
-			}
-			err, retryable = io.ErrUnexpectedEOF, true
-		}
-		// The sink cannot rewind bytes already delivered, and a failed
-		// read can report a bad checksum after its last callback.
-		if written != 0 || !retryable {
-			return err
-		}
-		glog.V(1).Infof("read from %s: %v", fileURL, err)
-		lastErr = err
-	}
-	return lastErr
+	return err
 }
 
 // CloseReader closes r if it implements io.Closer.
