@@ -447,6 +447,29 @@ func TestDeferredFlushAfterAnOpenOfAFileThatHasGone(t *testing.T) {
 	}
 }
 
+// What is kept of a renamed file that has gone stays so when another file is renamed to
+// the name much later.
+func TestLaterRenameOverTheNameOfAFileThatHasGone(t *testing.T) {
+	r := newLostNameRun(t)
+	id := r.open(1, os.O_WRONLY, fuse.OK)
+	fh := r.wfs.GetHandle(id)
+	now := time.Now().UnixNano()
+	r.wfs.inodeToPath.RemovePathOf(r.inode, "/tmp")
+	number, crtime, _ := fh.fileIdentity()
+	lock := r.wfs.fhLockTable.AcquireLock("test", fh.fh, util.ExclusiveLock)
+	fh.followedRename = followedRename{to: "/final", tsNs: now - 1}
+	r.wfs.fhLockTable.ReleaseLock(fh.fh, lock)
+	r.wfs.fhMap.SetRenamedTo("/final", fh, now-1, nil)
+	r.wfs.followFromTakenName(meta_cache.EntryInvalidation{Path: "/final", Deleted: true, TsNs: now, MutationTsNs: now, Inode: number, Crtime: crtime, Signatures: []int32{77}})
+	writeUnstored(fh)
+	much := now + int64(time.Minute)
+	fh.openedToWrite.Add(-int64(time.Minute))
+	r.wfs.followFromTakenName(meta_cache.EntryInvalidation{Path: "/next", RenamedTo: "/final", TsNs: much, MutationTsNs: much, Inode: 99, Crtime: crtime + 1, Signatures: []int32{77}})
+	if code := r.close(id); code != fuse.EIO {
+		t.Errorf("close: %v, want EIO", code)
+	}
+}
+
 // openOther opens another file than tmp.
 func (r *lostNameRun) openOther() FileHandleId {
 	r.Helper()

@@ -128,6 +128,13 @@ func (i *FileHandleToInode) IsRenamedTo(fh *FileHandle) bool {
 	return false
 }
 
+// DropRenamedTo removes the notes of fh, see SetRenamedTo and NoteLeft.
+func (i *FileHandleToInode) DropRenamedTo(fh *FileHandle) {
+	i.Lock()
+	defer i.Unlock()
+	i.dropRenamedTo(fh)
+}
+
 // dropRenamedTo needs the lock held.
 func (i *FileHandleToInode) dropRenamedTo(fh *FileHandle) {
 	maps.DeleteFunc(i.renamedTo, func(_ util.FullPath, noted renamedNote) bool { return noted.fh == fh })
