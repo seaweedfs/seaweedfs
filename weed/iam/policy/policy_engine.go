@@ -1457,17 +1457,19 @@ func validateStatementWithType(statement *Statement, policyType string) error {
 			return fmt.Errorf("trust policy statement must have Principal field")
 		}
 
-		// Trust policies typically have specific actions
-		validTrustActions := map[string]bool{
-			"sts:AssumeRole":                true,
-			"sts:AssumeRoleWithWebIdentity": true,
-			"sts:AssumeRoleWithCredentials": true,
-		}
-
 		for _, action := range statement.Action {
-			if !validTrustActions[action] {
-				return fmt.Errorf("invalid action for trust policy: %s", action)
+			switch strings.ToLower(action) {
+			case "sts:assumerole", "sts:assumerolewithwebidentity", "sts:assumerolewithcredentials":
+				continue
+			case "sts:tagsession", "sts:setsourceidentity":
+				// Trust policies for AWS allow them along with sts:AssumeRole, as those
+				// for EKS and GitHub Actions do. A caller cannot give a session tags or
+				// a source identity here, so there is nothing that a Deny would stop.
+				if statement.Effect == "Allow" {
+					continue
+				}
 			}
+			return fmt.Errorf("invalid action for trust policy: %s", action)
 		}
 	}
 

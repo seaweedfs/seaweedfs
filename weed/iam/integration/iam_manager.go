@@ -2179,7 +2179,7 @@ func (m *IAMManager) validateTrustPolicyForCredentials(ctx context.Context, role
 	for _, statement := range roleDef.TrustPolicy.Statement {
 		if statement.Effect == "Allow" {
 			for _, action := range statement.Action {
-				if action == "sts:AssumeRoleWithCredentials" {
+				if strings.EqualFold(action, sts.ActionAssumeRoleWithCredentials) {
 					if principal, ok := statement.Principal.(map[string]interface{}); ok {
 						if federated, ok := principal["Federated"].(string); ok {
 							if federated == request.ProviderName && m.evaluateTrustPolicy(&policy.PolicyDocument{Statement: []policy.Statement{statement}}, evalCtx) {
