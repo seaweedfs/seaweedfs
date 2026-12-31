@@ -211,6 +211,7 @@ func (mc *MasterCluster) StartNode(i int) {
 	n.cmd.Stderr = logFile
 	n.stopped = false
 	if err := n.cmd.Start(); err != nil {
+		n.cmd = nil // nothing to stop: cleanup must not signal a process that never ran
 		mc.t.Fatalf("start node %d: %v", i, err)
 	}
 }
@@ -486,13 +487,17 @@ func findOrBuildWeedBinary() (string, error) {
 		return "", fmt.Errorf("WEED_BINARY not executable: %s", fromEnv)
 	}
 
-	// Check if already built
+	return buildWeedBinaryOnce()
+}
+
+// Tests run in parallel, so the binary is built once per test run: a second
+// build would rewrite the file while another test starts it.
+var buildWeedBinaryOnce = sync.OnceValues(func() (string, error) {
 	binDir := filepath.Join(os.TempDir(), "seaweedfs_multi_master_it_bin")
-	os.MkdirAll(binDir, 0o755)
-	binPath := filepath.Join(binDir, "weed")
-	if isExecutableFile(binPath) {
-		return binPath, nil
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		return "", fmt.Errorf("create binary directory: %w", err)
 	}
+	binPath := filepath.Join(binDir, "weed")
 
 	cmd := exec.Command("go", "build", "-o", binPath, ".")
 	cmd.Dir = filepath.Join("..", "..", "weed")
@@ -503,7 +508,7 @@ func findOrBuildWeedBinary() (string, error) {
 		return "", fmt.Errorf("build weed binary: %w\n%s", err, out.String())
 	}
 	return binPath, nil
-}
+})
 
 func isExecutableFile(path string) bool {
 	info, err := os.Stat(path)

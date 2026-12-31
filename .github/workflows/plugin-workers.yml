@@ -25,7 +25,8 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')) }}
+  # On our own runners a started run finishes: pushes come faster than all suites complete.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/') && !vars.MASTER_PUSH_RUNNER) }}
 
 permissions:
   contents: read
@@ -33,7 +34,9 @@ permissions:
 jobs:
   plugin-worker:
     name: "Plugin Worker: ${{ matrix.worker }}"
-    runs-on: ubuntu-24.04
+    # Pushes to master run on our own machines, see .github/OWN_RUNNERS.md.
+    # Pull requests always stay on GitHub-hosted runners.
+    runs-on: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && vars.MASTER_PUSH_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 10
     strategy:
       fail-fast: false
@@ -59,4 +62,4 @@ jobs:
         id: go
 
       - name: Run plugin worker tests
-        run: go test -v ./${{ matrix.path }}
+        run: go test -v -count=1 ./${{ matrix.path }}
