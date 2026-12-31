@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"math/rand"
 	"path"
 	"slices"
@@ -131,6 +132,11 @@ func TestPickTierSet(t *testing.T) {
 	for i := int64(0); i < 6; i++ {
 		steps = append(steps, tierFile{bytes: 128 * mb, keys: keyRange{lo: all / 11 * i, hi: all / 11 * (i + 6), merge: fmt.Sprint(i)}})
 	}
+	var ends []tierFile // eight files over the middle, where none of them has its own
+	for i := range 8 {
+		lo := int64(i/4) * 40
+		ends = append(ends, tierFile{bytes: 128 * mb, keys: keyRange{lo: all / 100 * lo, hi: all / 100 * (lo + 60), merge: fmt.Sprint(i)}})
+	}
 	for _, tc := range []struct {
 		name  string
 		files []tierFile
@@ -139,6 +145,7 @@ func TestPickTierSet(t *testing.T) {
 	}{
 		{"a sorted table is left alone", tiles(40), 1024, 0},
 		{"files that overlap in part: too little for the rewriting", steps, 1024, 0},
+		{"files that overlap at their ends only", ends, 1024, 8},
 		{"too few files over it", append(tiles(40), young(4, 128)...), 1024, 0},
 		{"enough files over it", append(tiles(40), young(6, 128)...), 1024, 6},
 		{"up to what a run may rewrite", append(tiles(40), young(12, 128)...), 1024, 8},
@@ -159,6 +166,53 @@ func TestPickTierSet(t *testing.T) {
 			}
 			if len(set) != tc.want || bytes > tc.cap*mb {
 				t.Errorf("%d files (%d MB, gain %.1f), want %d", len(set), bytes/mb, gain, tc.want)
+			}
+		})
+	}
+}
+
+// The mass of a file is what all files hold within its range, however short some of them are.
+func TestPickTierSetMass(t *testing.T) {
+	rnd := rand.New(rand.NewSource(5))
+	var files []tierFile
+	for i := range 300 {
+		lo, width := rnd.Int63n(1<<61), int64(1)<<rnd.Intn(61)
+		files = append(files, tierFile{bytes: 1 + rnd.Int63n(1<<27), keys: keyRange{lo: lo, hi: lo + width, merge: fmt.Sprint(i)}})
+	}
+	pickTierSet(context.Background(), files, &spatialTiers{minFiles: 6, minGain: spatialTierMinGain, maxInputBytes: 1 << 30, wholeFile: 1 << 26})
+	total := 0.0
+	for _, f := range files {
+		total += float64(f.bytes)
+	}
+	for i, f := range files {
+		want := 0.0
+		for _, g := range files {
+			want += float64(g.bytes) * max(0, min(f.hi, g.hi)-max(f.lo, g.lo)) / (g.hi - g.lo)
+		}
+		if math.Abs(f.mass-want) > total*1e-12 {
+			t.Errorf("file %d: mass %g, want %g", i, f.mass, want)
+		}
+	}
+}
+
+func BenchmarkPickTierSet(b *testing.B) {
+	const n, all = 10000, int64(1) << 60
+	tiles := make([]tierFile, n)
+	for i := range tiles {
+		tiles[i] = tierFile{bytes: 128 << 20, keys: keyRange{lo: all / n * int64(i), hi: all / n * int64(i+2), merge: fmt.Sprint(i)}}
+	}
+	young := slices.Clone(tiles)
+	for i := range 6 {
+		young = append(young, tierFile{bytes: 128 << 20, keys: keyRange{hi: all, merge: fmt.Sprint("young", i)}})
+	}
+	small := make([]tierFile, n)
+	for i := range small {
+		small[i] = tierFile{bytes: 1 << 20, keys: keyRange{lo: int64(i) << 20, hi: all + int64(i)<<20, merge: fmt.Sprint(i)}}
+	}
+	for name, files := range map[string][]tierFile{"nothing overlaps enough": tiles, "large files under young ones": young, "small files over each other": small} {
+		b.Run(name, func(b *testing.B) {
+			for range b.N {
+				pickTierSet(context.Background(), files, &spatialTiers{minFiles: 6, minGain: spatialTierMinGain, maxInputBytes: 1 << 30, wholeFile: 64 << 20})
 			}
 		})
 	}

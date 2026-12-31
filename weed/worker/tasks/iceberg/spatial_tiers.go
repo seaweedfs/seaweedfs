@@ -557,34 +557,51 @@ func pickTierSet(ctx context.Context, files []tierFile, tiers *spatialTiers) ([]
 		return nil, 0
 	}
 	points := make([]float64, 0, 2*len(files))
+	starts, ends := make([]int, len(files)), make([]int, len(files))
 	for i := range files {
 		f := &files[i]
 		f.lo, f.hi = float64(f.keys.lo>>planUnits), float64(f.keys.hi>>planUnits+1)
 		points = append(points, f.lo, f.hi)
+		starts[i], ends[i] = i, i
 	}
 	slices.Sort(points)
 	points = slices.Compact(points)
-	below := make([]float64, len(points)) // bytes of the table before each point
-	for i, x := range points {
-		if ctx.Err() != nil {
-			return nil, 0
-		}
-		for _, f := range files {
-			if x >= f.hi {
-				below[i] += float64(f.bytes)
-			} else if x > f.lo {
-				below[i] += float64(f.bytes) * (x - f.lo) / (f.hi - f.lo)
+	slices.SortFunc(starts, func(a, b int) int { return cmp.Compare(files[a].lo, files[b].lo) })
+	slices.SortFunc(ends, func(a, b int) int { return cmp.Compare(files[a].hi, files[b].hi) })
+	// sweep passes the points in order: the files that end at one leave, those that start there enter.
+	sweep := func(leave, enter func(file int), at func(point int)) {
+		s, e := 0, 0
+		for p, x := range points {
+			for ; e < len(ends) && files[ends[e]].hi == x; e++ {
+				leave(ends[e])
 			}
+			for ; s < len(starts) && files[starts[s]].lo == x; s++ {
+				enter(starts[s])
+			}
+			at(p)
 		}
 	}
-	mass := func(lo, hi float64) float64 {
-		i, _ := slices.BinarySearch(points, lo)
-		j, _ := slices.BinarySearch(points, hi)
-		return below[j] - below[i]
-	}
+	below := make([]float64, len(points)) // bytes of the table before each point
+	rates := make(rateSum, 2*len(files))
+	sweep(func(i int) { rates.set(i, 0) },
+		func(i int) { rates.set(i, float64(files[i].bytes)/(files[i].hi-files[i].lo)) },
+		func(p int) {
+			if p+1 < len(points) {
+				below[p+1] = below[p] + rates[1]*(points[p+1]-points[p])
+			}
+		})
+	first, last := make([]int, len(files)), make([]int, len(files)) // the points a file starts and ends at
+	mergeOf, ids := make([]int, len(files)), map[string]int{}
 	widest, densest := make([]int, len(files)), make([]int, len(files))
 	for i := range files {
-		files[i].mass, widest[i], densest[i] = mass(files[i].lo, files[i].hi), i, i
+		f := &files[i]
+		first[i], _ = slices.BinarySearch(points, f.lo)
+		last[i], _ = slices.BinarySearch(points, f.hi)
+		f.mass, widest[i], densest[i] = below[last[i]]-below[first[i]], i, i
+		if _, ok := ids[f.keys.merge]; !ok {
+			ids[f.keys.merge] = len(ids)
+		}
+		mergeOf[i] = ids[f.keys.merge]
 	}
 	// Two orders to fill a run in: the files most lookups open first, and those that cost least for it first. The second
 	// is for a large file under many small ones, which alone would take up the run.
@@ -599,41 +616,97 @@ func pickTierSet(ctx context.Context, files []tierFile, tiers *spatialTiers) ([]
 		smallest = min(smallest, f.bytes)
 	}
 
+	// The files over the stretch the sweep is at, in either order, by rank. Every stretch is tried: files may overlap most
+	// where none of them has its middle.
+	orders := [][]int{widest, densest}
+	ranks, over := make([][]int, len(orders)), make([][]int, len(orders))
+	looked := make([]int, len(orders)) // how many of over the last run was chosen from: it is the same while they are
+	for o, order := range orders {
+		ranks[o] = make([]int, len(files))
+		for rank, i := range order {
+			ranks[o][i] = rank
+		}
+	}
+	merges := make([]int64, len(ids)) // bytes by merge: two outputs of one merge do not come apart by sorting them again
+	set := make([]int, 0, len(files))
+	enough := int64(tiers.minFiles) * tiers.wholeFile
+	overlap := int64(0) // what the files over the stretch count for, at most
 	var best []int
 	bestGain := 0.0
-	for _, f := range files {
-		if ctx.Err() != nil {
-			return nil, 0
+	sweep(func(i int) {
+		overlap -= min(files[i].bytes, tiers.wholeFile)
+		for o := range orders {
+			at, _ := slices.BinarySearch(over[o], ranks[o][i])
+			over[o] = slices.Delete(over[o], at, at+1)
+			if at < looked[o] {
+				looked[o] = 0
+			}
 		}
-		at := (f.lo + f.hi) / 2
-		for _, order := range [][]int{widest, densest} {
-			var set []int
-			merges := map[string]int64{} // bytes by merge: two outputs of one merge do not come apart by sorting them again
-			count := int64(0)            // of files, in bytes of wholeFile each
+	}, func(i int) {
+		overlap += min(files[i].bytes, tiers.wholeFile)
+		for o := range orders {
+			at, _ := slices.BinarySearch(over[o], ranks[o][i])
+			over[o] = slices.Insert(over[o], at, ranks[o][i])
+			if at <= looked[o] {
+				looked[o] = 0
+			}
+		}
+	}, func(int) {
+		if overlap < enough || ctx.Err() != nil {
+			return
+		}
+		for o, order := range orders {
+			if looked[o] > 0 {
+				continue
+			}
+			set, pays := set[:0], 0
+			count := int64(0) // of files, in bytes of wholeFile each
 			var bytes int64
-			sum, lo, hi := 0.0, math.Inf(1), math.Inf(-1)
-			for _, i := range order {
-				g := files[i]
+			sum, lo, hi := 0.0, len(points), 0
+			for _, rank := range over[o] {
 				if bytes+smallest > tiers.maxInputBytes {
 					break
 				}
-				if at < g.lo || at >= g.hi || bytes+g.bytes > tiers.maxInputBytes {
+				looked[o]++
+				i := order[rank]
+				g := &files[i]
+				if bytes+g.bytes > tiers.maxInputBytes {
 					continue
 				}
-				set, bytes, sum, lo, hi = append(set, i), bytes+g.bytes, sum+g.mass, min(lo, g.lo), max(hi, g.hi)
-				before := merges[g.keys.merge]
-				merges[g.keys.merge] = before + g.bytes
+				set, bytes, sum, lo, hi = append(set, i), bytes+g.bytes, sum+g.mass, min(lo, first[i]), max(hi, last[i])
+				before := merges[mergeOf[i]]
+				merges[mergeOf[i]] = before + g.bytes
 				count += min(before+g.bytes, tiers.wholeFile) - min(before, tiers.wholeFile)
-				if count < int64(tiers.minFiles)*tiers.wholeFile {
+				if count < enough {
 					continue
 				}
-				if gain := (sum - mass(lo, hi)) / float64(max(bytes, 1)); gain >= tiers.minGain && gain > bestGain {
-					best, bestGain = slices.Clone(set), gain
+				if gain := (sum - below[hi] + below[lo]) / float64(max(bytes, 1)); gain >= tiers.minGain && gain > bestGain {
+					pays, bestGain = len(set), gain
 				}
 			}
+			if pays > 0 {
+				best = slices.Clone(set[:pays])
+			}
+			for _, i := range set {
+				merges[mergeOf[i]] = 0
+			}
 		}
+	})
+	if ctx.Err() != nil {
+		return nil, 0
 	}
 	return best, bestGain
+}
+
+// rateSum is a sum of terms that come and go, at [1], over a tree of partial sums. Taken off a running sum, the rate of a
+// file with a short range would leave a rounding error that is many files over a long one.
+type rateSum []float64
+
+func (s rateSum) set(i int, v float64) {
+	i += len(s) / 2
+	for s[i] = v; i > 1; i /= 2 {
+		s[i/2] = s[i] + s[i^1]
+	}
 }
 
 // pickTierSetOfAnySize is pickTierSet, and when that finds nothing, the best set among the small files alone.
