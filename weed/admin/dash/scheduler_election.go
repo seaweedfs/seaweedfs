@@ -50,19 +50,23 @@ func (e *schedulerElection) Status() (active bool, other string) {
 	return false, other
 }
 
-// Run takes part in the election until ctx ends. It calls onStandby whenever
-// another server turns out to have the lock.
+// Run takes part in the election until ctx ends. It keeps calling onStandby while
+// another server has the lock: a worker may have been connecting the last time.
 func (e *schedulerElection) Run(ctx context.Context, onStandby func()) {
 	e.lock.Start()
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	known := ""
 	for {
-		if other, err := e.findOther(ctx); err == nil && other != known {
-			known = other
-			e.other.Store(other)
+		if other, err := e.findOther(ctx); err == nil {
+			if other != known {
+				known = other
+				e.other.Store(other)
+				if other != "" {
+					glog.V(0).Infof("%s schedules the jobs, this admin server stands by", other)
+				}
+			}
 			if other != "" {
-				glog.V(0).Infof("%s schedules the jobs, this admin server stands by", other)
 				onStandby()
 			}
 		}
