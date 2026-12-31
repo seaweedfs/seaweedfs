@@ -110,6 +110,7 @@ pub async fn cluster(url: &str) -> Arc<AdminCluster> {
 pub async fn storage() -> weed_lance_worker::dataset::Storage {
     cluster(&namespace_url().unwrap_or_default())
         .await
+        .of(None)
         .storage()
         .expect("storage")
 }
