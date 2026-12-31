@@ -24,17 +24,22 @@ func isAnonymousObjectRead(r *http.Request) bool {
 	return marked
 }
 
+// isRawObjectRead reports whether a request is a GET or HEAD of an object itself,
+// which the ACL of the object can allow, and not of one of its subresources.
+func isRawObjectRead(r *http.Request, action Action, bucket, object string) bool {
+	if action != s3_constants.ACTION_READ || object == "" || object == "/" ||
+		(r.Method != http.MethodGet && r.Method != http.MethodHead) || isSOSAPIObject(strings.TrimPrefix(object, "/")) {
+		return false
+	}
+	resolved := ResolveS3Action(r, string(action), bucket, object)
+	return !r.URL.Query().Has("uploads") && (resolved == s3_constants.S3_ACTION_GET_OBJECT || resolved == s3_constants.S3_ACTION_GET_OBJECT_VERSION)
+}
+
 // deferAnonymousObjectRead only grants entry-dependent authorization to raw
 // GET/HEAD reads. Subresources, writes and requests carrying credentials keep
 // their normal authentication path; no-auth development mode is unchanged.
 func (s3a *S3ApiServer) deferAnonymousObjectRead(r *http.Request, action Action, bucket, object string) (*http.Request, bool) {
-	if s3a.iam == nil || !s3a.iam.isEnabled() || action != s3_constants.ACTION_READ ||
-		!s3a.iam.isAnonymousRequest(r) || object == "" || object == "/" ||
-		(r.Method != http.MethodGet && r.Method != http.MethodHead) || isSOSAPIObject(strings.TrimPrefix(object, "/")) {
-		return r, false
-	}
-	resolved := ResolveS3Action(r, string(action), bucket, object)
-	if r.URL.Query().Has("uploads") || (resolved != s3_constants.S3_ACTION_GET_OBJECT && resolved != s3_constants.S3_ACTION_GET_OBJECT_VERSION) {
+	if s3a.iam == nil || !s3a.iam.isEnabled() || !s3a.iam.isAnonymousRequest(r) || !isRawObjectRead(r, action, bucket, object) {
 		return r, false
 	}
 	// A session token without a signature names no session; drop it so it
@@ -51,6 +56,33 @@ func (s3a *S3ApiServer) deferAnonymousObjectRead(r *http.Request, action Action,
 	identity, _, _ := s3a.iam.authenticateRequestInternal(r)
 	ctx := recordIdentityInContext(r, identity)
 	return r.WithContext(context.WithValue(ctx, anonymousObjectReadContextKey{}, true)), true
+}
+
+// publicRead returns the request to serve for a caller who has proved an identity
+// that is not allowed the read, or nil. All users, whom a public ACL names, are also
+// those who sign their requests, so the caller is treated like an anonymous one: the
+// handler authorizes the read of an object on its entry, and a public-read bucket is
+// listed. A denial in a policy and a permission boundary still come first.
+func (s3a *S3ApiServer) publicRead(r *http.Request, identity *Identity, action Action) *http.Request {
+	bucket, object := s3_constants.GetBucketAndObject(r)
+	bounded := object
+	if isBucketListingRequest(r, action) {
+		bounded = s3_constants.GetPrefix(r)
+	}
+	if !identity.allowsPermissionBoundary(r, action, bucket, bounded) {
+		return nil
+	}
+	if isRawObjectRead(r, action, bucket, object) {
+		return r.WithContext(context.WithValue(r.Context(), anonymousObjectReadContextKey{}, true))
+	}
+	if object != "" && object != "/" || !s3a.isBucketPublicRead(bucket) {
+		return nil
+	}
+	if code, _ := s3a.checkPolicyWithEntry(r, bucket, "", string(action), "", nil); code != s3err.ErrNone ||
+		s3a.iam.isActionExplicitlyDeniedByApplicablePolicies(r, identity, action, bucket, "") {
+		return nil
+	}
+	return r
 }
 
 // isVersionFileKey reports whether object names a stored version's physical
@@ -83,6 +115,9 @@ func (s3a *S3ApiServer) authorizeAnonymousObjectRead(r *http.Request, bucket, ob
 		return code
 	}
 	identity, _ := s3_constants.GetIdentityFromContext(r).(*Identity)
+	if identity != nil && !identity.allowsPermissionBoundary(r, s3_constants.ACTION_READ, bucket, object) {
+		return s3err.ErrAccessDenied
+	}
 	r = r.WithContext(policy_engine.WithExistingObjectTags(r.Context(), readObjectEntry(extended)))
 	code, policyAllowed := s3a.checkPolicyWithEntry(r, bucket, object, string(s3_constants.ACTION_READ), buildPrincipalARN(identity, r), extended)
 	if code != s3err.ErrNone {

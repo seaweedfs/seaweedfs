@@ -1,12 +1,26 @@
 package http
 
 import (
-	"sync"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
+
+// useSecurityToml points the process-wide configuration at a new
+// security.toml holding contents. A new directory takes effect at once.
+func useSecurityToml(t *testing.T, contents string) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "security.toml"), []byte(contents), 0600); err != nil {
+		t.Fatal(err)
+	}
+	saved := util.ConfigurationFileDirectory
+	util.ConfigurationFileDirectory = util.DirectoryValueType(dir)
+	t.Cleanup(func() { util.ConfigurationFileDirectory = saved })
+}
 
 func TestIsProxyChunkUrl(t *testing.T) {
 	for _, tc := range []struct {
@@ -32,9 +46,7 @@ func TestJwtForFilerServer(t *testing.T) {
 		writeKey = "filer-write-key"
 		readKey  = "filer-read-key"
 	)
-	v := util.GetViper()
-	v.Set("jwt.filer_signing.key", writeKey)
-	v.Set("jwt.filer_signing.read.key", readKey)
+	useSecurityToml(t, "[jwt.filer_signing]\nkey = \""+writeKey+"\"\n[jwt.filer_signing.read]\nkey = \""+readKey+"\"\n")
 
 	for _, tc := range []struct {
 		name     string
@@ -62,10 +74,7 @@ func TestJwtForFilerServer(t *testing.T) {
 }
 
 func TestJwtForFilerServerWithoutKeys(t *testing.T) {
-	loadFilerJwtConfigOnce.Do(func() {})
-	write, read := filerSigningKey, filerReadSigningKey
-	t.Cleanup(func() { filerSigningKey, filerReadSigningKey = write, read })
-	filerSigningKey, filerReadSigningKey = nil, nil
+	useSecurityToml(t, "")
 
 	for _, isWrite := range []bool{false, true} {
 		if token := JwtForFilerServer(isWrite); token != "" {
@@ -75,13 +84,7 @@ func TestJwtForFilerServerWithoutKeys(t *testing.T) {
 }
 
 func TestWithFilerBasicAuth(t *testing.T) {
-	loadFilerJwtConfigOnce.Do(func() {})
-	write, read := filerSigningKey, filerReadSigningKey
-	t.Cleanup(func() {
-		filerSigningKey, filerReadSigningKey = write, read
-		loadFilerJwtConfigOnce = sync.Once{}
-	})
-	filerSigningKey, filerReadSigningKey = nil, nil
+	useSecurityToml(t, "")
 	basic := security.FilerBasicAuth("admin", "secret")
 
 	if WithFilerBasicAuth(nil, "") != nil {

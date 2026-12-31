@@ -161,12 +161,6 @@ func (sftpOpt *SftpOptions) startSftpServer() bool {
 		glog.V(0).Infof("SFTP SSE-S3 decryption enabled from configuration")
 	}
 
-	// Load JWT configuration for filer signing
-	v := util.GetViper()
-	filerSigningKey := v.GetString("jwt.filer_signing.key")
-	v.SetDefault("jwt.filer_signing.expires_after_seconds", 600)
-	filerSigningExpiresAfter := v.GetInt("jwt.filer_signing.expires_after_seconds")
-
 	// metrics read from the filer
 	var metricsAddress string
 	var metricsIntervalSec int
@@ -214,14 +208,12 @@ func (sftpOpt *SftpOptions) startSftpServer() bool {
 
 	if stdio {
 		if err := sftpOpt.serveStdio(&sftpd.SFTPServiceOptions{
-			GrpcDialOption:           grpcDialOption,
-			DataCenter:               *sftpOpt.dataCenter,
-			FilerGroup:               filerGroup,
-			Filer:                    filerAddress,
-			FilerSigningKey:          []byte(filerSigningKey),
-			FilerSigningExpiresAfter: filerSigningExpiresAfter,
-			BucketsDir:               bucketsDir,
-			SSEKeyManager:            sseKM,
+			GrpcDialOption: grpcDialOption,
+			DataCenter:     *sftpOpt.dataCenter,
+			FilerGroup:     filerGroup,
+			Filer:          filerAddress,
+			BucketsDir:     bucketsDir,
+			SSEKeyManager:  sseKM,
 		}); err != nil {
 			glog.Errorf("sftp subsystem: %v", err)
 			SetCommandExitStatus(1)
@@ -239,24 +231,22 @@ func (sftpOpt *SftpOptions) startSftpServer() bool {
 
 	// Create a new SFTP service instance with all options
 	service := sftpd.NewSFTPService(&sftpd.SFTPServiceOptions{
-		GrpcDialOption:           grpcDialOption,
-		DataCenter:               *sftpOpt.dataCenter,
-		FilerGroup:               filerGroup,
-		Filer:                    filerAddress,
-		SshPrivateKey:            *sftpOpt.sshPrivateKey,
-		HostKeysFolder:           *sftpOpt.hostKeysFolder,
-		AuthMethods:              authMethods,
-		MaxAuthTries:             *sftpOpt.maxAuthTries,
-		BannerMessage:            *sftpOpt.bannerMessage,
-		LoginGraceTime:           *sftpOpt.loginGraceTime,
-		ClientAliveInterval:      *sftpOpt.clientAliveInterval,
-		ClientAliveCountMax:      *sftpOpt.clientAliveCountMax,
-		UserStoreFile:            *sftpOpt.userStoreFile,
-		TrustedUserCAKeysFile:    *sftpOpt.trustedUserCAKeysFile,
-		FilerSigningKey:          []byte(filerSigningKey),
-		FilerSigningExpiresAfter: filerSigningExpiresAfter,
-		BucketsDir:               bucketsDir,
-		SSEKeyManager:            sseKM,
+		GrpcDialOption:        grpcDialOption,
+		DataCenter:            *sftpOpt.dataCenter,
+		FilerGroup:            filerGroup,
+		Filer:                 filerAddress,
+		SshPrivateKey:         *sftpOpt.sshPrivateKey,
+		HostKeysFolder:        *sftpOpt.hostKeysFolder,
+		AuthMethods:           authMethods,
+		MaxAuthTries:          *sftpOpt.maxAuthTries,
+		BannerMessage:         *sftpOpt.bannerMessage,
+		LoginGraceTime:        *sftpOpt.loginGraceTime,
+		ClientAliveInterval:   *sftpOpt.clientAliveInterval,
+		ClientAliveCountMax:   *sftpOpt.clientAliveCountMax,
+		UserStoreFile:         *sftpOpt.userStoreFile,
+		TrustedUserCAKeysFile: *sftpOpt.trustedUserCAKeysFile,
+		BucketsDir:            bucketsDir,
+		SSEKeyManager:         sseKM,
 	})
 
 	// Register reload hook for HUP signal

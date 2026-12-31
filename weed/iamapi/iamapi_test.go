@@ -81,6 +81,33 @@ func TestListUsers(t *testing.T) {
 	assert.Equal(t, http.StatusOK, response.Code)
 }
 
+func TestListsUnderAnotherPathAreEmpty(t *testing.T) {
+	config := &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{{Name: "user"}}, Groups: []*iam_pb.Group{{Name: "group"}}}
+	for prefix, want := range map[string]int{"": 1, "/": 1, "/team/": 0} {
+		assert.Len(t, (&IamApiServer{}).ListUsers(config, url.Values{"PathPrefix": {prefix}}).ListUsersResult.Users, want, "users under %q", prefix)
+		assert.Len(t, (&IamApiServer{}).ListGroups(config, url.Values{"PathPrefix": {prefix}}).ListGroupsResult.Groups, want, "groups under %q", prefix)
+	}
+}
+
+func TestPolicyListsUnderAnotherPathAreEmpty(t *testing.T) {
+	iama := &IamApiServer{s3ApiConfig: &mockIamS3ApiConfig{policies: Policies{Policies: map[string]policy_engine.PolicyDocument{"read": {}}}}}
+	config := &iam_pb.S3ApiConfiguration{
+		Identities: []*iam_pb.Identity{{Name: "user", PolicyNames: []string{"read"}}},
+		Groups:     []*iam_pb.Group{{Name: "group", PolicyNames: []string{"read"}}},
+	}
+	for prefix, want := range map[string]int{"": 1, "/": 1, "/team/": 0} {
+		policies, iamErr := iama.ListPolicies(config, url.Values{"PathPrefix": {prefix}})
+		assert.Nil(t, iamErr)
+		assert.Len(t, policies.ListPoliciesResult.Policies, want, "policies under %q", prefix)
+		ofUser, iamErr := iama.ListAttachedUserPolicies(config, url.Values{"UserName": {"user"}, "PathPrefix": {prefix}})
+		assert.Nil(t, iamErr)
+		assert.Len(t, ofUser.ListAttachedUserPoliciesResult.AttachedPolicies, want, "policies of the user under %q", prefix)
+		ofGroup, iamErr := iama.ListAttachedGroupPolicies(config, url.Values{"GroupName": {"group"}, "PathPrefix": {prefix}})
+		assert.Nil(t, iamErr)
+		assert.Len(t, ofGroup.ListAttachedGroupPoliciesResult.AttachedPolicies, want, "policies of the group under %q", prefix)
+	}
+}
+
 func TestListUsersRequestIdMatchesResponseHeader(t *testing.T) {
 	params := &iam.ListUsersInput{}
 	req, _ := iam.New(session.New()).ListUsersRequest(params)

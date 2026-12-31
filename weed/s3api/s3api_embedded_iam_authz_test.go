@@ -392,7 +392,7 @@ func TestAuthorizeIamActionMatchesWhatTheActionNames(t *testing.T) {
 
 func testIamActionsMatchWhatTheyName(t *testing.T, account string) {
 	iam := newIamAuthzTestIam(t)
-	for _, kind := range []string{"user", "group", "policy"} {
+	for _, kind := range []string{"user", "group", "role", "policy"} {
 		alice := "arn:aws:iam::" + account + ":" + kind + "/alice"
 		require.NoError(t, iam.PutPolicy(kind+"-only", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:*","Resource":"`+alice+`"}]}`))
 		require.NoError(t, iam.PutPolicy(kind+"-not", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:*","Resource":"*"},{"Effect":"Deny","Action":"iam:*","Resource":"`+alice+`"}]}`))
@@ -408,6 +408,8 @@ func testIamActionsMatchWhatTheyName(t *testing.T, account string) {
 		{"user", "ParentUser", "CreateServiceAccount"},
 		{"group", "GroupName", "CreateGroup GetGroup UpdateGroup DeleteGroup AddUserToGroup RemoveUserFromGroup " +
 			"PutGroupPolicy GetGroupPolicy DeleteGroupPolicy ListGroupPolicies AttachGroupPolicy DetachGroupPolicy ListAttachedGroupPolicies"},
+		{"role", "RoleName", "CreateRole GetRole DeleteRole UpdateAssumeRolePolicy AttachRolePolicy DetachRolePolicy ListAttachedRolePolicies " +
+			"PutRolePolicy GetRolePolicy DeleteRolePolicy ListRolePolicies ListInstanceProfilesForRole"},
 		{"policy", "PolicyName", "CreatePolicy"},
 		{"policy", "PolicyArn", "GetPolicy DeletePolicy ListEntitiesForPolicy CreatePolicyVersion GetPolicyVersion DeletePolicyVersion ListPolicyVersions"},
 	} {
@@ -425,6 +427,17 @@ func testIamActionsMatchWhatTheyName(t *testing.T, account string) {
 			assert.Equal(t, s3err.ErrNone, authorize(c.kind+"-not", "bob"), action)
 			assert.Equal(t, s3err.ErrNone, authorize("any", "alice"), action)
 		}
+	}
+}
+
+// The role actions leave out white space around the name, which must not hide the
+// role from a denial.
+func TestAuthorizeIamActionOnARoleNameWithSpace(t *testing.T) {
+	iam := newIamAuthzTestIam(t)
+	require.NoError(t, iam.PutPolicy("not-admin", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:*","Resource":"*"},{"Effect":"Deny","Action":"iam:*","Resource":"arn:aws:iam:::role/admin"}]}`))
+	for _, name := range []string{"admin", " admin", "admin\n"} {
+		r := iamFormRequest(t, url.Values{"Action": {"PutRolePolicy"}, "RoleName": {name}})
+		assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(r, &Identity{Name: "operator", PolicyNames: []string{"not-admin"}}, "PutRolePolicy", ""), "%q", name)
 	}
 }
 

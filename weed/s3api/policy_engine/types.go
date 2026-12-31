@@ -368,14 +368,18 @@ func (p *SubmittedPolicy) UnmarshalJSON(data []byte) error {
 	}
 
 	var elements struct {
-		Version, Id, Statement json.RawMessage
+		Version, Id json.RawMessage
+		Statement   Occurrences
 	}
 	if err := UnmarshalKnownFields(data, &elements); err != nil {
 		return err
 	}
+	if len(elements.Statement) != 1 {
+		return errors.New("a policy must have one Statement element")
+	}
 	var statements []json.RawMessage
-	if err := json.Unmarshal(elements.Statement, &statements); err != nil {
-		statements = []json.RawMessage{elements.Statement} // a single one without a list
+	if err := json.Unmarshal(elements.Statement[0], &statements); err != nil {
+		statements = elements.Statement // a single one without a list
 	}
 	for i, statement := range statements {
 		if err := UnmarshalKnownFields(statement, &PolicyStatement{}); err != nil {
@@ -383,6 +387,14 @@ func (p *SubmittedPolicy) UnmarshalJSON(data []byte) error {
 		}
 	}
 	p.PolicyDocument = doc
+	return nil
+}
+
+// Occurrences has every value of an element, of which encoding/json keeps the last.
+type Occurrences []json.RawMessage
+
+func (o *Occurrences) UnmarshalJSON(value []byte) error {
+	*o = append(*o, bytes.Clone(value))
 	return nil
 }
 
@@ -590,12 +602,12 @@ func CompilePolicy(policy *PolicyDocument) (*CompiledPolicy, error) {
 	return compiled, nil
 }
 
-// CanonicalIAMResource drops the account from the ARN of a user, group or policy as
-// the IAM API returns it, with the placeholder account: IAM actions are authorized
-// against the ARN without one.
+// CanonicalIAMResource drops the placeholder account from the ARN of a user, group,
+// role or policy, which the IAM API returns some of them with: IAM actions are
+// authorized against the ARN without one.
 func CanonicalIAMResource(resource string) string {
 	name, found := strings.CutPrefix(resource, "arn:aws:iam::000000000000:")
-	if found && (strings.HasPrefix(name, "user/") || strings.HasPrefix(name, "group/") || strings.HasPrefix(name, "policy/")) {
+	if found && (strings.HasPrefix(name, "user/") || strings.HasPrefix(name, "group/") || strings.HasPrefix(name, "role/") || strings.HasPrefix(name, "policy/")) {
 		return "arn:aws:iam:::" + name
 	}
 	return resource

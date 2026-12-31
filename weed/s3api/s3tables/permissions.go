@@ -3,6 +3,7 @@ package s3tables
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -220,7 +221,8 @@ func CheckTableOrBucketPermission(operation, principal, resourceOwner, resourceP
 // rule that allows more than its author wrote.
 func CheckPolicyElements(raw string) error {
 	var doc struct {
-		Version, Id, Statement json.RawMessage
+		Version, Id json.RawMessage
+		Statement   policy_engine.Occurrences
 	}
 	if err := policy_engine.UnmarshalKnownFields([]byte(raw), &doc); err != nil {
 		return err
@@ -228,9 +230,12 @@ func CheckPolicyElements(raw string) error {
 	if len(doc.Statement) == 0 {
 		return nil
 	}
+	if len(doc.Statement) > 1 {
+		return errors.New("a policy must have one Statement element")
+	}
 	var statements []json.RawMessage
-	if err := json.Unmarshal(doc.Statement, &statements); err != nil {
-		statements = []json.RawMessage{doc.Statement} // a single one without a list
+	if err := json.Unmarshal(doc.Statement[0], &statements); err != nil {
+		statements = doc.Statement // a single one without a list
 	}
 	for i, statement := range statements {
 		var elements struct {

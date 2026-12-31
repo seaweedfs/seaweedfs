@@ -66,6 +66,7 @@ type listedPlus struct {
 	names  []string
 	nodes  []*fuse.EntryOut
 	offset uint64
+	taken  func() // runs once an entry is in the reply, if set
 }
 
 func (s *listedPlus) AddEntry(fuse.DirEntry) bool { return false }
@@ -78,6 +79,9 @@ func (s *listedPlus) AddEntryPlus(entry fuse.DirEntry) *fuse.EntryOut {
 	out := &fuse.EntryOut{}
 	if entry.Name != "." && entry.Name != ".." {
 		s.names, s.nodes = append(s.names, entry.Name), append(s.nodes, out)
+		if s.taken != nil {
+			s.taken()
+		}
 	}
 	return out
 }

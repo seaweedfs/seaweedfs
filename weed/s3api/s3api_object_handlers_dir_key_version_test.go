@@ -2,7 +2,9 @@ package s3api
 
 import (
 	"context"
+	"crypto/md5"
 	"encoding/xml"
+	"fmt"
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +19,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/chunk_cache"
@@ -24,6 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 // dirKeyFiler stores chunks on a volume that serves them, under file ids in the form
@@ -331,6 +335,111 @@ func TestCopyFromDirectoryKeyStoredAsAVersion(t *testing.T) {
 	requireDirKeyReads(t, s3a, "copy", "", small, rr.Header().Get("x-amz-version-id"))
 }
 
+// A copy of the key onto itself is refused while it holds a version, whose body no
+// marker holds. One of the null version makes the marker current, as a PUT does, on
+// conditions that the version it replaces meets.
+func TestCopyOfADirectoryKeyStoredAsAVersionOntoItself(t *testing.T) {
+	large, small := largeBody(2200), "small"
+	etag := func(body string) string { return fmt.Sprintf(`"%x"`, md5.Sum([]byte(body))) }
+	for _, versioning := range []string{s3_constants.VersioningEnabled, s3_constants.VersioningSuspended} {
+		t.Run(versioning, func(t *testing.T) {
+			s3a, _ := newVersionedDirKeyServer(t)
+			putDirKeyBody(t, s3a, "dir/", small)
+			version := putDirKeyBody(t, s3a, "dir/", large)
+			s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: versioning})
+			replace := map[string]string{s3_constants.AmzUserMetaDirective: DirectiveReplace, "X-Amz-Meta-Color": "red"}
+
+			requireS3Error(t, copyOntoItself(s3a, "dir/", replace), s3err.ErrNotImplemented)
+			null := map[string]string{"X-Amz-Copy-Source": "/b/dir/?versionId=null", "If-Match": etag(small)}
+			requireS3Error(t, copyOntoItself(s3a, "dir/", null), s3err.ErrPreconditionFailed)
+			requireDirKeyReads(t, s3a, "dir/", "", large, version)
+
+			null["If-Match"] = etag(large)
+			rr := copyOntoItself(s3a, "dir/", null)
+			require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+			require.Equal(t, "null", rr.Header().Get("x-amz-copy-source-version-id"))
+			requireDirKeyReads(t, s3a, "dir/", "", small, "")
+			require.ElementsMatch(t, []string{"dir/ null 5 *", "dir/ " + version + " 2200"}, listedVersions(t, s3a))
+
+			rr = copyOntoItself(s3a, "dir/", replace)
+			require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+			require.Equal(t, []string{"red"}, userMetadata(headDirectoryMarker(t, s3a, "dir/"), "x-amz-meta-color"))
+			requireDirKeyReads(t, s3a, "dir/", "", small, "")
+		})
+	}
+}
+
+// The PUT of a version does not wait for a copy of the key onto itself. One that is
+// stored while the copy runs stays what the key holds.
+func TestCopyOfADirectoryKeyOntoItselfLeavesAVersionStoredMeanwhile(t *testing.T) {
+	for name, source := range map[string]string{"the marker": "/b/dir/", "the null version": "/b/dir/?versionId=null"} {
+		t.Run(name, func(t *testing.T) {
+			s3a, f := newVersionedDirKeyServer(t)
+			putDirKeyBody(t, s3a, "dir/", "small")
+			if name == "the null version" {
+				putDirKeyBody(t, s3a, "dir/", largeBody(2200))
+			}
+			stored := func() map[string]*filer_pb.Entry {
+				entries := map[string]*filer_pb.Entry{}
+				for key, entry := range f.entries {
+					entries[key] = proto.Clone(entry).(*filer_pb.Entry)
+				}
+				return entries
+			}
+			f.mu.Lock()
+			before := stored()
+			f.mu.Unlock()
+			version := putDirKeyBody(t, s3a, "dir/", largeBody(3600))
+			f.mu.Lock()
+			after := stored()
+			f.entries = before
+			f.beforeUpdate = func() {
+				for key, entry := range after {
+					if strings.HasPrefix(key, "/buckets/b/dir/.versions") {
+						f.entries[key] = entry
+					}
+				}
+			}
+			f.mu.Unlock()
+
+			rr := copyOntoItself(s3a, "dir/", map[string]string{"X-Amz-Copy-Source": source, s3_constants.AmzUserMetaDirective: DirectiveReplace, "X-Amz-Meta-Color": "red"})
+			require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+			requireDirKeyReads(t, s3a, "dir/", "", largeBody(3600), version)
+			null := dirKeyRequest(t, s3a.HeadObjectHandler, http.MethodHead, "dir/", "versionId=null", "")
+			require.Equal(t, []string{"red"}, userMetadata(null, "x-amz-meta-color"))
+		})
+	}
+}
+
+// A key whose only body is a version has no null version to copy. The copy wrote an
+// empty marker for it and made that current, in place of the version.
+func TestCopyOfAMissingNullVersionOfADirectoryKeyOntoItself(t *testing.T) {
+	s3a, _ := newVersionedDirKeyServer(t)
+	version := putDirKeyBody(t, s3a, "dir/", largeBody(2200))
+
+	requireS3Error(t, copyOntoItself(s3a, "dir/", map[string]string{
+		"X-Amz-Copy-Source":               "/b/dir/?versionId=null",
+		s3_constants.AmzUserMetaDirective: DirectiveReplace,
+	}), s3err.ErrNoSuchVersion)
+	requireDirKeyReads(t, s3a, "dir/", "", largeBody(2200), version)
+	require.Equal(t, []string{"dir/ " + version + " 2200 *"}, listedVersions(t, s3a))
+
+	for _, versioning := range []string{s3_constants.VersioningEnabled, s3_constants.VersioningSuspended} {
+		s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: versioning})
+		for source, code := range map[string]s3err.ErrorCode{
+			"/b/missing/?versionId=null": s3err.ErrNoSuchVersion,
+			"/b/missing/":                s3err.ErrNoSuchKey,
+		} {
+			t.Run(versioning+" "+source, func(t *testing.T) {
+				requireS3Error(t, copyOntoItself(s3a, "missing/", map[string]string{
+					"X-Amz-Copy-Source":               source,
+					s3_constants.AmzUserMetaDirective: DirectiveReplace,
+				}), code)
+			})
+		}
+	}
+}
+
 // A marker written by an older build has no version id and left the pointer of the
 // key's versions as it was, so only the times tell which was written last. That of
 // the directory is no help once the marker has an id: a mount sets it when it adds
@@ -369,6 +478,32 @@ func TestDirectoryKeyWithAMarkerAndAPointer(t *testing.T) {
 			requireDirKeyReads(t, s3a, "dir/", "", tc.body, version)
 			require.Equal(t, map[string]int64{"dir/": int64(len(tc.body))}, listedSizes(t, s3a, ""))
 			require.ElementsMatch(t, latest, listedVersions(t, s3a))
+
+			f.beforeUpdate = func() {
+				require.False(t, directoryKeyHoldsVersion(f.entries["/buckets/b/dir"], f.entries["/buckets/b/dir/.versions"]),
+					"an update that fails here leaves the version current")
+			}
+
+			// The conditions of a copy onto itself are those of the same body.
+			rr := copyOntoItself(s3a, "dir/", map[string]string{"If-Match": fmt.Sprintf(`"%x"`, md5.Sum([]byte(tc.body))), s3_constants.AmzUserMetaDirective: DirectiveReplace})
+			if tc.body == small {
+				require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+			} else {
+				requireS3Error(t, rr, s3err.ErrNotImplemented)
+			}
+			requireDirKeyReads(t, s3a, "dir/", "", tc.body, version)
+			require.ElementsMatch(t, latest, listedVersions(t, s3a))
+
+			if tc.body != small {
+				return
+			}
+			// A version written after the copy is what the key holds, whatever the
+			// time of the directory.
+			f.mu.Lock()
+			f.entries["/buckets/b/dir"].Attributes.Mtime = time.Now().Unix() + 10
+			f.mu.Unlock()
+			version = putDirKeyBody(t, s3a, "dir/", largeBody(3600))
+			requireDirKeyReads(t, s3a, "dir/", "", largeBody(3600), version)
 		})
 	}
 }

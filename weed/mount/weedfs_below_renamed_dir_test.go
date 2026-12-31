@@ -109,7 +109,7 @@ func TestDirectoryAtTheOldNameSinceStaysThere(t *testing.T) {
 	peerRenamesDir(wfs, oldDirName, newDirName)
 	wfs.inodeToPath.Lookup(oldDirName, 1, true, false, dirNumber+2, true)
 	found := wfs.inodeToPath.Lookup(oldDirName+"/found", 1, true, false, dirNumber+3, true)
-	listed := wfs.inodeToPath.LookupListed(oldDirName+"/listed", 1, true, false, dirNumber+4, 0, wfs.inodeToPath.DirMoves())
+	listed := wfs.inodeToPath.LookupListed(0, oldDirName+"/listed", 1, true, false, dirNumber+4, 0, wfs.inodeToPath.DirMoves())
 	wfs.inodeToPath.MovePath("/run/other", oldDirName+"/moved", 0)
 	for inode, want := range map[uint64]util.FullPath{found: oldDirName + "/found", listed: oldDirName + "/listed", moved: oldDirName + "/moved"} {
 		if path, _ := wfs.inodeToPath.GetPath(inode); path != want {
@@ -269,6 +269,12 @@ func (s overtakenFiler) CreateEntry(ctx context.Context, r *filer_pb.CreateEntry
 	return resp, err
 }
 
+func (s overtakenFiler) ListEntries(r *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
+	err := s.tellingFiler.ListEntries(r, stream)
+	s.rename()
+	return err
+}
+
 // What a request found, or made, before the rename went along, also when the event
 // of the rename comes in before the request has entered it.
 func TestDirectoryFoundWhileTheOneAboveIsRenamedGoesAlong(t *testing.T) {
@@ -276,7 +282,7 @@ func TestDirectoryFoundWhileTheOneAboveIsRenamedGoesAlong(t *testing.T) {
 	list := func(wfs *WFS, dir fuse.InHeader) fuse.Status {
 		wfs.dhMap = NewDirectoryHandleToInode()
 		dhid, _ := wfs.AcquireDirectoryHandle()
-		return wfs.doReadDirectory(context.Background(), &fuse.ReadIn{InHeader: dir, Fh: uint64(dhid), Size: 1 << 20}, &benchSink{plus: true, takesRef: true, sinkLimit: 16}, true)
+		return new(listedPlus).read(wfs, dir.NodeId, dhid, true)
 	}
 	lookup := func(wfs *WFS, dir fuse.InHeader) fuse.Status {
 		return wfs.Lookup(nil, &dir, "sub", &fuse.EntryOut{})
@@ -295,11 +301,16 @@ func TestDirectoryFoundWhileTheOneAboveIsRenamedGoesAlong(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			wfs, _ := newCreateTestWFS(t)
 			fake := &renameRaceFiler{entries: storedDirs("/run", oldDirName, sub)}
-			rename := sync.OnceFunc(func() { peerRenamesDir(wfs, oldDirName, newDirName) })
-			switch name {
-			case "listed":
-				fake.listing = rename
-			case "made here":
+			fake.entries[sub].Attributes.Inode = dirNumber + 1
+			rename := sync.OnceFunc(func() {
+				fake.mu.Lock()
+				fake.entries[newDirName], fake.entries[newDirName+"/sub"] = fake.entries[oldDirName], fake.entries[sub]
+				delete(fake.entries, oldDirName)
+				delete(fake.entries, sub)
+				fake.mu.Unlock()
+				peerRenamesDir(wfs, oldDirName, newDirName)
+			})
+			if name == "made here" {
 				delete(fake.entries, sub)
 			}
 			startFakeFiler(t, wfs, overtakenFiler{tellingFiler{fake}, rename})
@@ -313,7 +324,7 @@ func TestDirectoryFoundWhileTheOneAboveIsRenamedGoesAlong(t *testing.T) {
 			}
 			inode, found := wfs.inodeToPath.GetInode(sub)
 			if !found {
-				t.Fatalf("it is not entered at %s", sub)
+				inode, _ = wfs.inodeToPath.GetInode(newDirName + "/sub")
 			}
 			if path, _ := wfs.inodeToPath.GetPath(inode); path != newDirName+"/sub" {
 				t.Errorf("it is at %q before its event", path)
@@ -350,7 +361,7 @@ func TestEarlierRenameOfTheNameAboveMovesNothing(t *testing.T) {
 	t.Run("known, and found again by its handle", func(t *testing.T) {
 		wfs := table(t)
 		renamedNs := time.Now().UnixNano()
-		inode := wfs.inodeToPath.LookupStored(sub, 1, true, false, dirNumber+2, true, renamedNs-1, wfs.inodeToPath.DirMoves())
+		inode := wfs.inodeToPath.LookupStored(0, sub, 1, true, false, dirNumber+2, true, renamedNs-1, wfs.inodeToPath.DirMoves())
 		if !wfs.inodeToPath.LookupHandle(sub, inode, true, renamedNs+1, wfs.inodeToPath.DirMoves()) {
 			t.Fatal("the handle is refused")
 		}

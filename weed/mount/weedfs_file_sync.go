@@ -822,6 +822,7 @@ func (wfs *WFS) lockFlushTarget(fh *FileHandle, intention, dir, name string) (ut
 	for attempt := 0; ; attempt++ {
 		unlock := wfs.lockMetadataPublication(fileFullPath)
 		fhActiveLock := wfs.fhLockTable.AcquireLock(intention, fh.fh, util.ExclusiveLock)
+		wfs.followDirectory(fh)
 		nowPath, nowDir, nowName := wfs.flushTarget(fh, dir, name)
 		if nowPath == fileFullPath && nowDir == dir && nowName == name {
 			return fileFullPath, dir, name, func() {

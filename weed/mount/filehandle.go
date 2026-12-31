@@ -110,6 +110,10 @@ type FileHandle struct {
 	// nil for any other: it may replace a file made at its name since. See
 	// createAgain.
 	truncatedBy *fuse.Owner
+	// createdIn is the directory this unpublished create was made in, by its inode
+	// for the kernel: the file goes along when another client renames it, see
+	// followDirectory.
+	createdIn atomic.Uint64
 	// linkRefresh is the hard link id of a link change whose stored entry
 	// could not be read; the next flush reads it before publishing.
 	linkRefresh []byte
@@ -788,11 +792,12 @@ func (fh *FileHandle) setAuthoritativeBase(base *filer_pb.Entry) {
 
 // installCreated puts the handle in the state Create leaves it in: a deferred
 // create dirty with no filer base, an eager one clean on the entry the filer
-// acknowledged. truncatedBy is who opened it with O_TRUNC, if so. The caller
-// holds the handle's lock, or has not exposed the handle yet.
-func (fh *FileHandle) installCreated(entry *filer_pb.Entry, deferred bool, truncatedBy *fuse.Owner) {
+// acknowledged. The caller holds the handle's lock, or has not exposed the handle
+// yet.
+func (fh *FileHandle) installCreated(entry *filer_pb.Entry, deferred bool, in *fuse.CreateIn) {
 	fh.sseCreate = nil
-	fh.truncatedBy = truncatedBy
+	fh.truncatedBy = createTruncatedBy(in)
+	fh.createdIn.Store(in.NodeId)
 	fh.dirtyMetadata.Store(deferred)
 	if deferred {
 		// A local placeholder, not an acknowledged filer base.

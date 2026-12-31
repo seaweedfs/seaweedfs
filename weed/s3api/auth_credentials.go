@@ -1839,6 +1839,13 @@ func (iam *IdentityAccessManagement) isConfiguredAccountID(id string) bool {
 }
 
 func (iam *IdentityAccessManagement) Auth(f http.HandlerFunc, action Action) http.HandlerFunc {
+	return iam.authOrPublic(f, action, nil)
+}
+
+// authOrPublic is Auth, but asks public about a request whose caller has proved an
+// identity that is not allowed it. public returns the request to serve all the same,
+// or nil.
+func (iam *IdentityAccessManagement) authOrPublic(f http.HandlerFunc, action Action, public func(r *http.Request, identity *Identity, action Action) *http.Request) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		scrubInternalHeaders(r)
 		if !iam.isEnabled() {
@@ -1855,11 +1862,20 @@ func (iam *IdentityAccessManagement) Auth(f http.HandlerFunc, action Action) htt
 		ctx, _ := policy_engine.WithObjectTagUse(r.Context())
 		r = r.WithContext(ctx)
 
-		// authRequestWithAuthType keeps the resolved identity when authN
-		// succeeds but authZ denies, so the denied request still audits its
-		// requester; a failed authN resolves no identity at all.
+		// The resolved identity is kept when authN succeeds but authZ denies, so
+		// the denied request still audits its requester; a failed authN resolves
+		// no identity at all.
 		since := iam.inFlightGeneration()
-		identity, errCode, _ := iam.authRequestWithAuthType(r, action)
+		identity, errCode, _ := iam.authenticateRequestInternal(r)
+		if errCode == s3err.ErrNone {
+			errCode = iam.authorizeRequest(r, identity, action)
+			if errCode == s3err.ErrAccessDenied && public != nil {
+				if served := public(r.WithContext(recordIdentityInContext(r, identity)), identity, action); served != nil {
+					f(w, served)
+					return
+				}
+			}
+		}
 		errCode = iam.refineDenialForBucketName(r, identity, errCode)
 		if errCode != s3err.ErrNone {
 			glog.V(3).Infof("auth error: %v", errCode)
