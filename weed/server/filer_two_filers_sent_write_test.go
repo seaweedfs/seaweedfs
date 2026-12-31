@@ -48,13 +48,10 @@ func changeDuringOverwrite(t *testing.T, givenUp, refused bool) {
 			answer := httptest.NewRecorder()
 			if method == http.MethodDelete {
 				r.h.fsB.DeleteTaggingHandler(answer, req)
-			} else {
-				r.h.fsB.PutTaggingHandler(answer, req)
+				return answerError(answer, http.StatusAccepted, http.StatusOK) // OK: the overwrite left no such tag
 			}
-			if answer.Code == http.StatusServiceUnavailable {
-				return filer_pb.LockUnsettledError("%s", answer.Body)
-			}
-			return nil
+			r.h.fsB.PutTaggingHandler(answer, req)
+			return answerError(answer, http.StatusAccepted)
 		}
 	}
 	for _, change := range []struct {
@@ -145,12 +142,30 @@ func changeDuringOverwrite(t *testing.T, givenUp, refused bool) {
 				if !readsChunk(entry, newChunk) {
 					t.Errorf("the file has %v, not what was written", entry.Chunks)
 				}
+				if _, tagged := entry.Extended["Seaweed-New"]; tagged != (change.name == "put tags" && !refused) {
+					t.Errorf("the file has the new tag: %v", tagged)
+				}
+				if _, tagged := entry.Extended["Seaweed-Old"]; tagged && change.name == "delete tags" && !refused {
+					t.Error("the file still has the old tag")
+				}
 				if deleted := append(queuedDeletions(h.fsA.filer), queuedDeletions(h.fsB.filer)...); slices.Contains(deleted, newChunk) {
 					t.Errorf("deleted %v", deleted)
 				}
 			})
 		}
 	}
+}
+
+// answerError is the error of a handler that answers none of accepted: that of
+// a refusal that asks for a retry if it is 503.
+func answerError(answer *httptest.ResponseRecorder, accepted ...int) error {
+	switch {
+	case slices.Contains(accepted, answer.Code):
+		return nil
+	case answer.Code == http.StatusServiceUnavailable:
+		return filer_pb.LockUnsettledError("%s", answer.Body)
+	}
+	return fmt.Errorf("answer %d: %s", answer.Code, answer.Body)
 }
 
 // Two filers may wait for each other while their rings disagree, but not for
