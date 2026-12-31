@@ -139,6 +139,7 @@ type AdminServer struct {
 
 	filerGroups           []*plugin_pb.FilerGroupNodes
 	lastFilerGroupsUpdate time.Time
+	filerGroupsRetryAt    time.Time
 	filerGroupsMu         sync.Mutex
 
 	// Volume server version reporting: the heartbeat topology carries no

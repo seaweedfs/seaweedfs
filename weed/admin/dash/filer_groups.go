@@ -111,11 +111,14 @@ func (s *AdminServer) filerGroupNodes() []*plugin_pb.FilerGroupNodes {
 	if len(s.filerGroups) > 0 && time.Since(s.lastFilerGroupsUpdate) < s.filerCacheExpiration {
 		return s.filerGroups
 	}
+	if time.Now().Before(s.filerGroupsRetryAt) {
+		return s.filerGroups
+	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), masterWait)
+	defer cancel()
 	var filers, s3Servers []*master_pb.ListClusterNodesResponse_ClusterNode
-	err := s.WithMasterClient(func(client master_pb.SeaweedClient) error {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
+	err := s.masterClient.WithClient(ctx, false, func(client master_pb.SeaweedClient) error {
 		resp, err := client.ListClusterNodes(ctx, s.clusterNodesRequest(cluster.FilerType))
 		if err != nil {
 			return err
@@ -129,6 +132,7 @@ func (s *AdminServer) filerGroupNodes() []*plugin_pb.FilerGroupNodes {
 	})
 	if err != nil {
 		glog.Warningf("Failed to list filer groups: %v", err)
+		s.filerGroupsRetryAt = time.Now().Add(masterRetryDelay)
 		return s.filerGroups
 	}
 	s.filerGroups = groupClusterNodes(filers, s3Servers)
