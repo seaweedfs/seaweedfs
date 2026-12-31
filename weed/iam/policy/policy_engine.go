@@ -986,6 +986,10 @@ func (e *PolicyEngine) evaluateConditionBlock(conditionType string, block map[st
 		block = present
 	}
 
+	// Without a qualifier, a negated operator needs every value to differ: one
+	// that is equal is what the policy excludes.
+	forAllValues = forAllValues || !forAnyValue && strings.Contains(conditionType, "Not")
+
 	switch conditionType {
 	// IP Address conditions
 	case "IpAddress":
