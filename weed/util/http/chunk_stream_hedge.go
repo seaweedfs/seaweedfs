@@ -298,7 +298,10 @@ func StreamChunk(ctx context.Context, urls []string, selectJwt func() string, ci
 			r.err, r.retryable = io.ErrUnexpectedEOF, true
 		}
 		if r.err == nil {
-			damaged.Delete(r.attempt.url)
+			if isFullChunk {
+				// a range is right when its own blocks are
+				damaged.Delete(r.attempt.url)
+			}
 			for _, a := range attempts {
 				if a.differs {
 					recordDamaged(a.url)

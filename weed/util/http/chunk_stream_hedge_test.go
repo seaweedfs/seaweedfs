@@ -671,7 +671,7 @@ func TestStreamChunkAsksADamagedCopyLast(t *testing.T) {
 	}
 }
 
-// A copy that seemed damaged and is read to its end is not asked last any more.
+// A copy that seemed damaged and is read to its end, whole, is not asked last any more.
 func TestStreamChunkClearsACopyThatIsRight(t *testing.T) {
 	shortStreamDelays(t, 5*time.Second)
 	payload := testPayload(1000)
@@ -680,6 +680,10 @@ func TestStreamChunkClearsACopyThatIsRight(t *testing.T) {
 	urls := []string{first.url(), second.url()}
 	recordDamaged(first.url())
 	recordDamaged(second.url())
+	stream(context.Background(), readPath{body: payload}, len(payload), ReachableFirst(urls)...).mustBe(t, payload)
+	if !isDamaged(first.url()) {
+		t.Fatal("a range that is right cleared the whole chunk")
+	}
 	stream(context.Background(), readPath{body: payload, isFullChunk: true}, len(payload), ReachableFirst(urls)...).mustBe(t, payload)
 	if isDamaged(first.url()) || !isDamaged(second.url()) {
 		t.Fatalf("the one that was read is recorded as damaged: %v, the other one: %v", isDamaged(first.url()), isDamaged(second.url()))
