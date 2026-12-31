@@ -60,7 +60,7 @@ flowchart TD
 
 The NVMe and ublk frontends advertise a volatile write cache, so the guest sends flushes and FUA writes; nothing is acknowledged as durable before `Sync` returns. ublk is created without user recovery: if the server process dies, the kernel fails outstanding and new I/O on the device (`core/frontend/ublk/doc.go`).
 
-Before every `Read`, `Write` and `Sync`, `durable.StorageBackend.admit` checks that the backend is open and ready, that an attached chunk layer is not fenced, and that the current projection still has the same `{volume, replica, epoch, endpoint version}` and is healthy (`core/frontend/durable/storage_adapter.go` `admit`, `gate`, `lineageCheck`). Any drift returns `ErrStalePrimary` with no partial I/O. A deposed primary is refused on its next I/O, not on its next notification.
+Before every `Read`, `Write` and `Sync`, `durable.StorageBackend.admit` checks that the backend is open and ready, that an attached chunk layer is not fenced, and that the current projection still has the same `{volume, replica, epoch, endpoint version}` and is healthy (`core/frontend/durable/storage_adapter.go` `admit`, `gate`, `lineageCheck`). Any drift returns `ErrStalePrimary` with no partial I/O. A deposed primary is refused on its next I/O, not on its next notification. A write that was admitted before, and still waits for its place in the log, ends with `ErrStalePrimary` too: the host fences the store (`storage.LocalWriteFencer`) before it takes the role that the other primary's assignment gives it.
 
 ```mermaid
 stateDiagram-v2
@@ -68,6 +68,7 @@ stateDiagram-v2
   NotReady --> Serving: operational and lineage matches the projection
   Serving --> Serving: Read / Write / Sync admitted
   Serving --> StalePrimary: projection epoch, replica or endpoint changed, or unhealthy
+  Serving --> StalePrimary: another replica is the primary, an admitted write has no LSN yet
   Serving --> StalePrimary: chunk layer fenced
   StalePrimary --> [*]: provider reopens for the new lineage
   Serving --> Closed: Close (owned by the provider)
