@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,6 +13,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -439,6 +442,66 @@ func TestPointerUpdateKeepsTheObjectAtTheFolder(t *testing.T) {
 			require.Equal(t, "cloud", entry.GetRemoteEntry().GetStorageName())
 			require.EqualValues(t, 7, entry.WormEnforcedAtTsNs)
 			require.Equal(t, "alice", string(entry.Extended[s3_constants.ExtAmzOwnerKey]))
+		})
+	}
+}
+
+// The folder "a.versions" is removed only as it was read: a marker "a.versions/" that is
+// written in between stays, and a folder that only changed is read again.
+func TestVersionCleanupKeepsAMarkerWrittenMeanwhile(t *testing.T) {
+	const versionsPath = "/buckets/b/a" + s3_constants.VersionsFolder
+	folder := func() *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "a.versions", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}
+	}
+	marker := folder()
+	marker.Attributes.Mime = s3_constants.FolderMimeType
+	marker.Extended = map[string][]byte{s3_constants.ExtETagKey: []byte("x"), s3_constants.ExtAmzOwnerKey: []byte("alice")}
+	touched := folder()
+	touched.Attributes.Mtime = 5
+
+	afterDelete := func(s3a *S3ApiServer) error { return s3a.rmVersionsDir(context.Background(), "b", "a") }
+	read := func(s3a *S3ApiServer) error {
+		_, err := s3a.doGetLatestObjectVersion("b", "a", 1)
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	for _, tc := range []struct {
+		name      string
+		cleanup   func(s3a *S3ApiServer) error
+		meanwhile *filer_pb.Entry
+		noTxn     bool
+		wantErr   error
+		kept      bool
+	}{
+		{name: "delete, marker written", cleanup: afterDelete, meanwhile: marker, wantErr: errNotVersionsFolder, kept: true},
+		{name: "delete, folder changed", cleanup: afterDelete, meanwhile: touched},
+		{name: "delete, filer without transactions", cleanup: afterDelete, noTxn: true},
+		{name: "read, marker written", cleanup: read, meanwhile: marker, kept: true},
+		{name: "read, nothing written", cleanup: read},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{versionsPath: folder()}}
+			write := func() {
+				if tc.meanwhile != nil {
+					f.entries[versionsPath], tc.meanwhile = tc.meanwhile, nil
+				}
+			}
+			f.txnCheck = func(*filer_pb.ObjectTransactionRequest) { write() }
+			f.beforeDelete = write
+			if tc.noTxn {
+				f.txnErr, f.txnNoApply = status.Error(codes.Unimplemented, "no transactions"), true
+			}
+			require.ErrorIs(t, tc.cleanup(newPutTestServer(t, startFakeFiler(t, f))), tc.wantErr)
+
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if tc.kept {
+				require.Contains(t, f.entries, versionsPath)
+			} else {
+				require.NotContains(t, f.entries, versionsPath)
+			}
 		})
 	}
 }

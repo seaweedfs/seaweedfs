@@ -1900,7 +1900,11 @@ func TestLifecycleDelete_ExpiredNullDeleteMarkerIsRemoved(t *testing.T) {
 				"/buckets/b/obj.versions/v_null": proto.Clone(marker).(*filer_pb.Entry),
 			}}
 			var txns int
-			fake.txnCheck = func(*filer_pb.ObjectTransactionRequest) { txns++ }
+			fake.txnCheck = func(req *filer_pb.ObjectTransactionRequest) {
+				if req.RouteKey != "" {
+					txns++
+				}
+			}
 			newer := proto.Clone(marker).(*filer_pb.Entry)
 			newer.Attributes.Mtime += 100
 			if tc.replaced {
