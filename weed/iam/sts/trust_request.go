@@ -48,3 +48,17 @@ func WithRequestedSession(ctx context.Context, name string, durationSeconds *int
 func RequestedSession(ctx context.Context) bool {
 	return ctx.Value(requestedSessionKey{}) != nil
 }
+
+type callerSessionKey struct{}
+
+// WithCallerSession hands the verified session that a request for a role was signed with
+// to the trust policy evaluations under ctx.
+func WithCallerSession(ctx context.Context, session *SessionInfo) context.Context {
+	return context.WithValue(ctx, callerSessionKey{}, session)
+}
+
+// CallerSession returns the session WithCallerSession put in ctx, nil without one.
+func CallerSession(ctx context.Context) *SessionInfo {
+	session, _ := ctx.Value(callerSessionKey{}).(*SessionInfo)
+	return session
+}

@@ -5,6 +5,8 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/storage"
 
@@ -389,33 +391,74 @@ func (h *Host) reportReplaces(notSubmitted string, submitErr error, outcomes map
 	}
 }
 
+// gateOutcome is what a promotion gate did for one volume.
+type gateOutcome struct {
+	probes, blocked int
+	asks            []authority.AssignmentAsk
+	// server is the primary's server as a report newer than the snapshot
+	// shows it (refreshCurrentSlot); nil: the snapshot's stands.
+	server *authority.ServerObservation
+}
+
+// turnLimit is how long a volume holds up the decisions of the next ones.
+// Volumes whose replicas all answer are decided within it, one at a time.
+const turnLimit = 20 * time.Millisecond
+
+// decideEach decides volumes 0 to n-1 in turn and returns the outcomes in that
+// order. A replica that does not answer makes each round of its volume wait
+// probeRoundWait, and a lost server has a replica of many volumes: a volume
+// that is not decided within turnLimit passes the turn on and goes on beside
+// the next ones, so their waits overlap.
+func decideEach(n int, decide func(i int) gateOutcome) []gateOutcome {
+	outcomes := make([]gateOutcome, n)
+	turn := make(chan struct{}, 1)
+	var undecided sync.WaitGroup
+	for i := range n {
+		turn <- struct{}{}
+		undecided.Go(func() {
+			pass := sync.OnceFunc(func() { <-turn })
+			defer pass()
+			defer time.AfterFunc(turnLimit, pass).Stop()
+			outcomes[i] = decide(i)
+		})
+	}
+	undecided.Wait()
+	return outcomes
+}
+
+func sumOutcomes(outcomes []gateOutcome) (probes, blocked int, asks []authority.AssignmentAsk) {
+	for _, o := range outcomes {
+		probes, blocked, asks = probes+o.probes, blocked+o.blocked, append(asks, o.asks...)
+	}
+	return probes, blocked, asks
+}
+
 func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int, int, []authority.AssignmentAsk) {
 	if snap == nil || len(snap.Volumes) == 0 {
 		return 0, 0, nil
 	}
-	probeCount, blockedCount := 0, 0
-	var directAsks []authority.AssignmentAsk
 	serverIndex := map[string]authority.ServerObservation{}
 	for _, server := range snap.Servers {
 		serverIndex[server.ServerID] = server
 	}
-	for vi := range snap.Volumes {
+	outcomes := decideEach(len(snap.Volumes), func(vi int) (out gateOutcome) {
 		vol := &snap.Volumes[vi]
+		servers := serverIndex
 		h.noteSlotServers(vol.VolumeID, vol.Slots)
 		// Every replicated volume (RF2 and RF3) decides a promotion here.
 		if len(vol.Slots) < 2 || !vol.Authority.Assigned {
-			continue
+			return out
 		}
 		currentIdx := replicaIndex(vol.Slots, vol.Authority.ReplicaID)
 		if currentIdx < 0 {
-			continue
+			return out
 		}
 		// Creation is its own phase: no replacement decision of any kind
 		// (no reassign, no fencing round, no heal at a higher epoch) for a
 		// volume whose master record still awaits its replica stores.
 		if why := h.inCreationPhase(vol.VolumeID, vol.Authority, nil); why != "" {
 			h.holdCreating(vol, why)
-			continue
+			return out
 		}
 		restarted, process := authority.PrimaryRestarted(vol.Slots[currentIdx], vol.Authority), vol.Slots[currentIdx].Incarnation
 		// A restarted primary is continued below instead, as the process and at
@@ -426,7 +469,7 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 			}
 			ask, ok := h.healAfterFailedFence(vol.VolumeID, vol.Authority)
 			if ok {
-				directAsks = append(directAsks, ask)
+				out.asks = append(out.asks, ask)
 			}
 			return ok
 		}
@@ -435,7 +478,7 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 		// published: they refuse the primary at its epoch (and may no longer
 		// look ready), so heal before anything else while it is acceptable.
 		if pend := h.pendingFence(vol.VolumeID, vol.Authority.Epoch); pend && currentAcceptable && heal() {
-			continue
+			return out
 		}
 		candidates := make([]authority.ReplicaCandidate, 0, len(vol.Slots)-1)
 		readyCandidate := false
@@ -454,16 +497,16 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 		// reassignment (that needs the primary's own not-ready answer).
 		lost := h.primaryLostAt(vol.VolumeID, vol.Authority.ReplicaID, vol.Authority.Epoch)
 		if currentAcceptable && !lost && !readyCandidate && !restarted {
-			continue
+			return out
 		}
-		probeCount++
+		out.probes++
 		result, ok := h.probePromotionCandidatesCurrent(vol.VolumeID, vol.Authority, candidates)
 		// The same phase by the primary's own answer: its assignment at
 		// this line's epoch still awaits the stores (the master's wait may
 		// be over while the re-sent assignment has not arrived).
 		if why := h.inCreationPhase(vol.VolumeID, vol.Authority, answerOf(result, ok)); why != "" {
 			h.holdCreating(vol, why)
-			continue
+			return out
 		}
 		allowed := promotionAllowedReplicas(result, ok, len(candidates), h.freshPromotionPeers(vol.VolumeID, candidates))
 		// Replacing the primary (it is not acceptable, or answered not
@@ -476,8 +519,11 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 		bootGrace := replaceWanted && !lost && h.primaryBootGraceHoldsNow(vol.VolumeID, vol.Authority.ReplicaID)
 		// The snapshot is older than the probe. Read after the grace, which a
 		// ready report ends.
-		if !currentAcceptable && !lost && !bootGrace && h.refreshCurrentSlot(snap, serverIndex, vol.VolumeID, &vol.Slots[currentIdx]) {
-			replaceWanted = result.CurrentKnown && !result.Current.Ready
+		if !currentAcceptable && !lost && !bootGrace {
+			if server, ok := h.refreshCurrentSlot(vol.VolumeID, &vol.Slots[currentIdx]); ok {
+				replaceWanted = result.CurrentKnown && !result.Current.Ready
+				out.server, servers = &server, map[string]authority.ServerObservation{server.ServerID: server}
+			}
 		}
 		replacing := replaceWanted && !bootGrace
 		// decision names, on the gate's line, the branch this tick took, so a
@@ -486,7 +532,7 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 		replaceDecided := false // the gate decided to replace the primary (reported after the submit)
 		switch {
 		case !replaceWanted:
-			decision = "keep_current(" + gateAcceptance(vol.Slots[currentIdx], serverIndex, h.placementEligible(vol.Slots[currentIdx].ServerID)) + ")"
+			decision = "keep_current(" + gateAcceptance(vol.Slots[currentIdx], servers, h.placementEligible(vol.Slots[currentIdx].ServerID)) + ")"
 		case bootGrace:
 			decision = "keep_current(boot_grace)"
 		}
@@ -579,7 +625,7 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 			current.ReadyForPrimary = false
 			if target, ok := chooseAllowedPromotionTarget(*vol, result, allowed); ok {
 				h.log.Printf("blockmaster: promotion gate volume=%s direct_reassign=%s current=%s", vol.VolumeID, target.ReplicaID, vol.Authority.ReplicaID)
-				directAsks = append(directAsks, authority.AssignmentAsk{
+				out.asks = append(out.asks, authority.AssignmentAsk{
 					VolumeID:  vol.VolumeID,
 					ReplicaID: target.ReplicaID,
 					DataAddr:  target.DataAddr,
@@ -599,18 +645,29 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 			slot.ReissuedByGate = true
 			placeable := *slot
 			placeable.ReadyForPrimary = true // it is not until it has its line
-			if slot.Incarnation == process && candidateAcceptableForPromotionGate(placeable, serverIndex) {
+			if slot.Incarnation == process && candidateAcceptableForPromotionGate(placeable, servers) {
 				if ask, ok := h.continueRestarted(vol.VolumeID, vol.Authority, *slot, result.Current); ok {
-					directAsks = append(directAsks, ask)
+					out.asks = append(out.asks, ask)
 				}
 			}
 		}
 		if !enabledCandidate {
-			blockedCount++
+			out.blocked++
 			h.recordVolumeBlockedEvent(vol.VolumeID, ops.ReasonNoPromotionReadyCandidate)
 		}
+		return out
+	})
+	for _, o := range outcomes {
+		if o.server == nil {
+			continue
+		}
+		if i := slices.IndexFunc(snap.Servers, func(s authority.ServerObservation) bool { return s.ServerID == o.server.ServerID }); i >= 0 {
+			snap.Servers[i] = *o.server
+		} else {
+			snap.Servers = append(snap.Servers, *o.server)
+		}
 	}
-	return probeCount, blockedCount, directAsks
+	return sumOutcomes(outcomes)
 }
 
 // fencedDecision runs the fencing round for every replica that answered the
@@ -874,15 +931,14 @@ func (h *Host) applyUnsupportedPromotionEvidenceGate(placements []lifecycle.Plac
 	if len(report.Unsupported) == 0 {
 		return 0, 0, nil
 	}
-	probeCount, blockedCount := 0, 0
-	var directAsks []authority.AssignmentAsk
-	for _, placement := range placements {
+	return sumOutcomes(decideEach(len(placements), func(pi int) (out gateOutcome) {
+		placement := placements[pi]
 		if supported[placement.VolumeID] {
-			continue
+			return out
 		}
 		evidence, ok := report.Unsupported[placement.VolumeID]
 		if !ok {
-			continue
+			return out
 		}
 		// Record the current primary's own fresh slot fact for every
 		// unsupported volume, whatever the reason and whether or not a
@@ -893,7 +949,7 @@ func (h *Host) applyUnsupportedPromotionEvidenceGate(placements []lifecycle.Plac
 		if line, ok := h.Publisher().VolumeAuthorityLine(placement.VolumeID); ok {
 			if why := h.inCreationPhase(placement.VolumeID, line, nil); why != "" {
 				h.noteCreating(placement.VolumeID, line.ReplicaID, why)
-				continue
+				return out
 			}
 		}
 		// A fencing round fenced survivors above this line and nothing was
@@ -903,24 +959,24 @@ func (h *Host) applyUnsupportedPromotionEvidenceGate(placements []lifecycle.Plac
 		if line, ok := h.Publisher().VolumeAuthorityLine(placement.VolumeID); ok && line.Assigned &&
 			h.pendingFence(placement.VolumeID, line.Epoch) && h.freshPrimaryAcceptable(placement.VolumeID, line.ReplicaID) {
 			if heal, healed := h.healAfterFailedFence(placement.VolumeID, line); healed {
-				directAsks = append(directAsks, heal)
-				continue
+				out.asks = append(out.asks, heal)
+				return out
 			}
 		}
 		if len(placement.Slots) < 2 || !placementIsConcreteExistingReplica(placement) || !unsupportedReasonsAllowPromotionProbe(evidence.Reasons) {
-			continue
+			return out
 		}
 		current, ok := h.Publisher().VolumeAuthorityLine(placement.VolumeID)
 		if !ok || !current.Assigned {
-			continue
+			return out
 		}
 		vol, ok := topologyFromUnsupportedPlacement(placement, current)
 		if !ok {
-			continue
+			return out
 		}
 		currentIdx := replicaIndex(vol.Slots, current.ReplicaID)
 		if currentIdx < 0 {
-			continue
+			return out
 		}
 		candidates := make([]authority.ReplicaCandidate, 0, len(vol.Slots)-1)
 		for _, slot := range vol.Slots {
@@ -928,11 +984,11 @@ func (h *Host) applyUnsupportedPromotionEvidenceGate(placements []lifecycle.Plac
 				candidates = append(candidates, slot)
 			}
 		}
-		probeCount++
+		out.probes++
 		result, probeOK := h.probePromotionCandidatesCurrent(vol.VolumeID, current, candidates)
 		if why := h.inCreationPhase(vol.VolumeID, current, answerOf(result, probeOK)); why != "" {
 			h.noteCreating(vol.VolumeID, current.ReplicaID, why)
-			continue
+			return out
 		}
 		allowed := promotionAllowedReplicas(result, probeOK, len(candidates), h.freshPromotionPeers(vol.VolumeID, candidates))
 		if probeOK {
@@ -950,7 +1006,7 @@ func (h *Host) applyUnsupportedPromotionEvidenceGate(placements []lifecycle.Plac
 			if reason, why := automaticFailoverHold(result); reason != "" {
 				h.log.Printf("blockmaster: promotion gate unsupported volume=%s current=%s %s: no automatic failover", vol.VolumeID, current.ReplicaID, why)
 				h.recordVolumeBlockedEvent(vol.VolumeID, reason)
-				continue
+				return out
 			}
 		}
 		enabledCandidate := false
@@ -971,11 +1027,11 @@ func (h *Host) applyUnsupportedPromotionEvidenceGate(placements []lifecycle.Plac
 			// fresh heartbeat slot as it is now.
 			if now, ok := h.Publisher().VolumeAuthorityLine(vol.VolumeID); !ok || now.ReplicaID != current.ReplicaID || now.Epoch != current.Epoch || now.EndpointVersion != current.EndpointVersion {
 				h.log.Printf("blockmaster: promotion gate unsupported volume=%s authority moved during the probe; no direct reassign", vol.VolumeID)
-				continue
+				return out
 			}
 			if h.primaryBootGraceHoldsNow(vol.VolumeID, current.ReplicaID) {
 				h.log.Printf("blockmaster: promotion gate unsupported volume=%s current=%s not ready but in boot grace; no direct reassign", vol.VolumeID, current.ReplicaID)
-				continue
+				return out
 			}
 			// One decision function: the failover is read from a fencing
 			// round here too, never from the plain answers.
@@ -983,15 +1039,15 @@ func (h *Host) applyUnsupportedPromotionEvidenceGate(placements []lifecycle.Plac
 			if len(allowed) == 0 {
 				h.noteFencePending(vol.VolumeID, current.Epoch+1)
 				if heal, healed := h.healAfterFailedFence(vol.VolumeID, current); healed {
-					directAsks = append(directAsks, heal)
+					out.asks = append(out.asks, heal)
 				} else {
 					h.recordVolumeBlockedEvent(vol.VolumeID, ops.ReasonFenceRoundIncomplete)
 				}
-				continue
+				return out
 			}
 			if target, ok := chooseAllowedPromotionTarget(vol, result, allowed); ok {
 				h.log.Printf("blockmaster: promotion gate unsupported volume=%s direct_reassign=%s current=%s", vol.VolumeID, target.ReplicaID, current.ReplicaID)
-				directAsks = append(directAsks, authority.AssignmentAsk{
+				out.asks = append(out.asks, authority.AssignmentAsk{
 					VolumeID:  vol.VolumeID,
 					ReplicaID: target.ReplicaID,
 					DataAddr:  target.DataAddr,
@@ -1000,14 +1056,14 @@ func (h *Host) applyUnsupportedPromotionEvidenceGate(placements []lifecycle.Plac
 					Evidence:  promotionEvidenceFor(result, target.ReplicaID),
 				})
 			}
-			continue
+			return out
 		}
 		if !enabledCandidate {
-			blockedCount++
+			out.blocked++
 			h.recordVolumeBlockedEvent(vol.VolumeID, ops.ReasonNoPromotionReadyCandidate)
 		}
-	}
-	return probeCount, blockedCount, directAsks
+		return out
+	}))
 }
 
 // gateAcceptance names the fields the gate read to keep the current primary
@@ -1481,26 +1537,20 @@ func (h *Host) recordCurrentBootFact(volumeID string) {
 }
 
 // refreshCurrentSlot replaces the current primary's slot of the tick's
-// snapshot with a newer report from the same server that reads acceptable,
-// and reports whether it did. The controller decides nothing on the older
-// report (supersededFactsLocked), so a fencing round for it would only cut
-// the primary off from its replicas. The server's facts are of the same report:
-// the snapshot can lack the server, or hold it as unreachable.
-func (h *Host) refreshCurrentSlot(snap *authority.ClusterSnapshot, serverIndex map[string]authority.ServerObservation, volumeID string, slot *authority.ReplicaCandidate) bool {
+// snapshot with its newest report, when that is of the same server and reads
+// acceptable by now, and reports whether it did. The controller decides nothing
+// on an older report (supersededFactsLocked), so a fencing round for it would
+// only cut the primary off from its replicas. The server's facts are returned:
+// the snapshot can lack the server, or hold it as unreachable, and any volume's
+// report brings it back.
+func (h *Host) refreshCurrentSlot(volumeID string, slot *authority.ReplicaCandidate) (authority.ServerObservation, bool) {
 	now, ok := h.freshCurrentSlot(volumeID, slot.ReplicaID)
-	if !ok || now.ServerID != slot.ServerID || !now.ObservedAt.After(slot.ObservedAt) ||
+	if !ok || now.ServerID != slot.ServerID ||
 		!now.ReadyForPrimary || !now.Reachable || !now.Eligible || now.Withdrawn || !h.placementEligible(now.ServerID) {
-		return false
+		return authority.ServerObservation{}, false
 	}
 	*slot = now
-	server := authority.ServerObservation{ServerID: now.ServerID, Reachable: true, Eligible: true}
-	serverIndex[server.ServerID] = server
-	if i := slices.IndexFunc(snap.Servers, func(s authority.ServerObservation) bool { return s.ServerID == server.ServerID }); i >= 0 {
-		snap.Servers[i] = server
-	} else {
-		snap.Servers = append(snap.Servers, server)
-	}
-	return true
+	return authority.ServerObservation{ServerID: now.ServerID, Reachable: true, Eligible: true}, true
 }
 
 // freshCurrentSlot returns the replica's own fresh heartbeat slot from

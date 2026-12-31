@@ -1,8 +1,10 @@
 package shell
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -10,6 +12,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
@@ -887,5 +890,109 @@ func TestReportSources(t *testing.T) {
 	}
 	if strings.Contains(out.String(), fmt.Sprintf("on %s ", c.replicas[7][0].server)) {
 		t.Fatalf("expected no line for the emptied replica, got %q", out.String())
+	}
+}
+
+type mergeManifestFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	fileId, volumeUrl string
+}
+
+func (s *mergeManifestFiler) AssignVolume(context.Context, *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
+	return &filer_pb.AssignVolumeResponse{FileId: s.fileId, Location: &filer_pb.Location{Url: s.volumeUrl}}, nil
+}
+
+// A manifest lists the cipher key of each of its chunks. A rewritten one must
+// not put those keys on a volume server in the clear.
+func TestRewrittenManifestKeepsKeysEncrypted(t *testing.T) {
+	const sourceFid, target = "1,0100000007", "2,0200000007"
+	for _, tc := range []struct {
+		name                                       string
+		chunkHasKey, manifestHasKey, wantEncrypted bool
+	}{
+		{"encrypted file", true, true, true},
+		{"encrypted chunks in a plain manifest", true, false, true},
+		{"plain chunks in an encrypted manifest", false, true, true},
+		{"plain file", false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sub := &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 2, FileKey: 9, Cookie: 7}, Size: 10, ModifiedTsNs: 1}
+			if tc.chunkHasKey {
+				sub.CipherKey = util.GenCipherKey()
+			}
+			blob, err := proto.Marshal(&filer_pb.FileChunkManifest{Chunks: []*filer_pb.FileChunk{sub}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			source := &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 1, FileKey: 1, Cookie: 7}, Size: 10, ModifiedTsNs: 1, IsChunkManifest: true}
+			if tc.manifestHasKey {
+				source.CipherKey = util.GenCipherKey()
+				if blob, err = util.Encrypt(blob, source.CipherKey); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			var mu sync.Mutex
+			needles := map[string][]byte{"/" + sourceFid: blob}
+			volumeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				if r.Method != http.MethodPost {
+					_, _ = w.Write(needles[r.URL.Path])
+					return
+				}
+				form, err := r.MultipartReader()
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				part, err := form.NextRawPart()
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				data, err := io.ReadAll(part)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				needles[r.URL.Path] = data
+				w.WriteHeader(http.StatusCreated)
+				fmt.Fprintf(w, `{"size":%d}`, len(data))
+			}))
+			defer volumeServer.Close()
+			lookupFn := func(_ context.Context, fileId string) ([]string, error) {
+				return []string{volumeServer.URL + "/" + fileId}, nil
+			}
+
+			filerServer := &mergeManifestFiler{fileId: target, volumeUrl: strings.TrimPrefix(volumeServer.URL, "http://")}
+			commandEnv, _, cleanup := newFsVerifyTestCommandEnv(t, filerServer, &volume_server_pb.UnimplementedVolumeServerServer{})
+			defer cleanup()
+			c := newMergeCmd(250000, &master_pb.VolumeInformationMessage{Id: 1, Size: 100}, &master_pb.VolumeInformationMessage{Id: 2, Size: 200})
+			plan := newMergePlan(c.volumeSizeLimit)
+			plan.targets[1] = []needle.VolumeId{2}
+
+			moved, changed, _, err := c.rewriteManifestChunk(context.Background(), commandEnv, lookupFn, plan, "/f", source, true, func(needle.VolumeId) {})
+			if err != nil || !changed {
+				t.Fatalf("rewrite: changed %v, err %v", changed, err)
+			}
+			mu.Lock()
+			stored := needles["/"+target]
+			mu.Unlock()
+			if len(stored) == 0 {
+				t.Fatal("the rewritten manifest is not on the volume server")
+			}
+			if len(sub.CipherKey) > 0 && bytes.Contains(stored, sub.CipherKey) {
+				t.Error("the volume server holds the data chunk's key in the clear")
+			}
+			if got := len(moved.CipherKey) > 0; got != tc.wantEncrypted {
+				t.Errorf("rewritten manifest has a key: %v, want %v", got, tc.wantEncrypted)
+			}
+			moved.FileId = target
+			chunks, err := filer.ResolveOneChunkManifest(context.Background(), lookupFn, moved, nil)
+			if err != nil || len(chunks) != 1 || !bytes.Equal(chunks[0].CipherKey, sub.CipherKey) {
+				t.Fatalf("rewritten manifest reads %v, err %v", chunks, err)
+			}
+		})
 	}
 }

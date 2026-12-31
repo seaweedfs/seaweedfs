@@ -248,10 +248,17 @@ func TestWALStoreV3TornUnsyncedTailIsNeverAFalseCorrupt(t *testing.T) {
 // resurrectionSchedule is the G1 schedule (DESIGN 6.6): records dropped by
 // one recovery must not resurface after a second crash. Without the fence,
 // re-filling the gap with a record of the same size re-chains the old
-// record behind it.
+// record behind it. The old record begins a page: the zeros behind the new
+// one (pageRestV3) would wipe a record that begins in the same page.
 func resurrectionSchedule(t *testing.T, mode WMode, skipFence bool) (resurrected bool) {
 	t.Helper()
-	s, path := newStoreV3(t, mode)
+	const size, fifth = walEntryHeaderSizeV3 + v3TestBlock, 5 * 4096
+	path := filepath.Join(t.TempDir(), "store.v3")
+	s, err := createWALStoreV3AtCursorForTest(path, 64, v3TestBlock, v3TestWAL, mode, fifth-4*size)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.DisableAutoFlushForRecoveryTest()
 	writeSynced(t, s, 1, 3)
 	for _, lba := range []uint32{4, 5} { // unsynced
 		if _, err := s.Write(lba, blk(byte(lba))); err != nil {

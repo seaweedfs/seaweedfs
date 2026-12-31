@@ -172,6 +172,7 @@ func (s3iam *S3IAMIntegration) AuthenticateJWT(ctx context.Context, r *http.Requ
 		// Set critical claims explicitly, overwriting any from attributes to ensure correctness.
 		claims["sub"] = identity.UserID
 		claims["role"] = identity.RoleArn
+		claims[sessionOwnersClaim] = s3iam.stsService.RoleARNs(identity.RoleArn)
 		claims["iss"] = identity.Issuer
 
 		// The bare sub collides across issuers; aws:userid carries the same

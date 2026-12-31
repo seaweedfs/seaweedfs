@@ -1521,7 +1521,7 @@ func runVolume(f flags, exits *processExit) int {
 			prov := provider
 			var probeProvider iscsi.ProbeBackendProvider
 			if durableProv != nil {
-				probeProvider = &durableProbeProvider{provider: durableProv}
+				probeProvider = &durableProbeProvider{provider: durableProv, standby: h.AnotherIsPrimary}
 			}
 			negotiation := iscsi.NegotiableConfig{}
 			if f.iscsiCHAPSecret != "" {
@@ -1620,7 +1620,7 @@ func runVolume(f flags, exits *processExit) int {
 			} else {
 				var probeProvider nvme.ProbeBackendProvider
 				if durableProv != nil {
-					probeProvider = &durableProbeProvider{provider: durableProv}
+					probeProvider = &durableProbeProvider{provider: durableProv, standby: h.AnotherIsPrimary}
 				}
 				var gate *frontend.FaultGate
 				if faults != nil {

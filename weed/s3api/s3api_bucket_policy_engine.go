@@ -105,6 +105,10 @@ func (bpe *BucketPolicyEngine) ListBucketPolicies() []string {
 	return bpe.engine.GetAllBucketsWithPolicies()
 }
 
+// sessionOwnersClaim has the ARNs of the role or the user whose session an identity is.
+// The server sets it from the verified session, whatever the attributes of a token say.
+const sessionOwnersClaim = "seaweed:session-owners"
+
 // EvaluatePolicy evaluates whether an action is allowed by bucket policy
 //
 // Parameters:
@@ -156,6 +160,7 @@ func (bpe *BucketPolicyEngine) EvaluatePolicy(bucket, object, action, principal 
 		ObjectEntry:  objectEntry,
 		ObjectUnread: objectEntry == nil && object != "" && object != "/",
 	}
+	args.SessionOwners, _ = claims[sessionOwnersClaim].([]string)
 
 	// glog.V(4).Infof("EvaluatePolicy [Wrapper]: bucket=%s, resource=%s, action=%s, principal=%s",
 	// 	bucket, resource, s3Action, principal)
