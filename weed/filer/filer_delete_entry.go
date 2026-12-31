@@ -211,7 +211,7 @@ func (f *Filer) deleteEntryMetaAndData(ctx context.Context, p util.FullPath, isR
 	if findErr != nil {
 		return findErr
 	}
-	ctx, entry, release, err := f.HoldLinkOfName(ctx, p, entry)
+	ctx, entry, release, err := f.Store.(*FilerStoreWrapper).holdLinkOfName(ctx, p, entry)
 	if err != nil {
 		return err
 	}
@@ -463,6 +463,14 @@ func (f *Filer) deleteChunksOfRemovedChildren(ctx context.Context, dir util.Full
 	f.doDeleteChunks(ctx, dir, fsyncChunks, true)
 }
 
+// doBatchDeleteFolderMetaAndData deletes what the folder entry holds; the
+// folder's own entry is left to the caller.
+//
+// ignoreRecursiveError goes on past a child that fails. A folder below that the
+// store failed to empty keeps its entry even so, as does every folder above it:
+// without them nothing would list, delete or free what is still in there. None
+// of them is swept, and the error reaches the caller, whose next delete finds
+// the rest.
 func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry, isRecursive, ignoreRecursiveError, shouldDeleteChunks, isDeletingBucket, isFromOtherCluster bool, signatures []int32, children *multipartRemoval) (err error) {
 
 	var dirTombstoneTs int64
@@ -485,6 +493,8 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 			indexed = append(indexed, &Entry{FullPath: sub.FullPath, Attr: Attr{Inode: sub.Inode, Indexed: true, IndexedFromRoot: sub.IndexedFromRoot}})
 		}
 	}
+	// why the first folder below that is not empty yet could not be emptied
+	var leftBelow error
 	lastFileName := ""
 	includeLastFile := false
 	// A store that keeps each bucket apart drops a deleted bucket whole, so
@@ -509,6 +519,10 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 
 			for _, sub := range entries {
 				_, lastFileName = path.Split(string(sub.FullPath))
+				if leftBelow != nil && !sub.IsDirectory() {
+					// it stays for the next delete, so nobody is told that it is gone
+					continue
+				}
 				if !keepsRemoteObject(ctx) {
 					f.noteRemoteDeletion(sub.FullPath, sub.IsDirectory(), f.LogFenceTsNs())
 				}
@@ -516,6 +530,9 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 					subIsDeletingBucket := f.IsBucket(sub)
 					noteIndexed(sub)
 					err = f.doBatchDeleteFolderMetaAndData(ctx, sub, isRecursive, ignoreRecursiveError, shouldDeleteChunks, subIsDeletingBucket, isFromOtherCluster, nil, nil)
+					if leftBelow == nil {
+						leftBelow = err
+					}
 				} else {
 					if !isFromOtherCluster && !keepsRemoteObject(ctx) {
 						if _, remoteErr := f.maybeDeleteFromRemote(ctx, sub); remoteErr != nil {
@@ -577,6 +594,10 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 	}
 
 	glog.V(3).InfofCtx(ctx, "deleting directory %v delete chunks: %v", entry.FullPath, shouldDeleteChunks)
+
+	if leftBelow != nil {
+		return leftBelow
+	}
 
 	// a non-recursive delete proved the folder empty above and sweeps only to
 	// free an empty bucket the store keeps apart

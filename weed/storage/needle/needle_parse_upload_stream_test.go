@@ -13,9 +13,8 @@ import (
 	"testing"
 )
 
-// TestParseUpload_GzipStreamCount: gzipped uploads without Content-MD5
-// must take the stream-count path and skip the uncompressed-slice
-// allocation. See #6541.
+// TestParseUpload_GzipStreamCount: a gzipped upload is measured and checked
+// without holding its uncompressed bytes.
 func TestParseUpload_GzipStreamCount(t *testing.T) {
 	const uncompressedSize = 4 * 1024 * 1024 // 4 MiB
 	uncompressed := make([]byte, uncompressedSize)
@@ -26,16 +25,15 @@ func TestParseUpload_GzipStreamCount(t *testing.T) {
 	uncompressedMD5 := base64.StdEncoding.EncodeToString(md5sum(uncompressed))
 
 	cases := []struct {
-		name       string
-		md5OnPart  string
-		md5OnReq   string
-		crcOnReq   string
-		wantStream bool
+		name      string
+		md5OnPart string
+		md5OnReq  string
+		crcOnReq  string
 	}{
-		{name: "no MD5: stream-count", wantStream: true},
-		{name: "CRC32C only: stream-count", crcOnReq: ContentCrc32c(uncompressed), wantStream: true},
-		{name: "MD5 on part: materialize", md5OnPart: uncompressedMD5},
-		{name: "MD5 on request: materialize", md5OnReq: uncompressedMD5},
+		{name: "no checksum"},
+		{name: "CRC32C", crcOnReq: ContentCrc32c(uncompressed)},
+		{name: "MD5 on part", md5OnPart: uncompressedMD5},
+		{name: "MD5 on request", md5OnReq: uncompressedMD5},
 	}
 
 	// Warm the gzip.Reader sync.Pool so per-test alloc is steady-state.
@@ -66,14 +64,8 @@ func TestParseUpload_GzipStreamCount(t *testing.T) {
 				t.Errorf("OriginalDataSize=%d, want %d", pu.OriginalDataSize, uncompressedSize)
 			}
 
-			if c.wantStream {
-				if allocated > uint64(uncompressedSize) {
-					t.Errorf("stream path allocated %d, bound %d", allocated, uncompressedSize)
-				}
-			} else {
-				if allocated < uint64(uncompressedSize) {
-					t.Errorf("materialize path allocated %d, want >= %d", allocated, uncompressedSize)
-				}
+			if allocated > uint64(uncompressedSize) {
+				t.Errorf("allocated %d, bound %d", allocated, uncompressedSize)
 			}
 			t.Logf("allocated=%d bytes (gzipped=%d, uncompressed=%d)",
 				allocated, len(gzipped), uncompressedSize)

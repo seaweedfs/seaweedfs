@@ -19,7 +19,12 @@ on:
       - 'go.sum'
       - '.github/maven-settings.xml'
       - '.github/workflows/s3-snowflake-tests.yml'
+  # Full set only: on a pull request this runs when it has the label full-ci,
+  # and every night on master. See .github/PR_CHECKS.md.
+  schedule:
+    - cron: '27 9 * * *'
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
     branches: [ master ]
     paths:
       - 'weed/s3api/**'
@@ -39,7 +44,7 @@ on:
       - '.github/workflows/s3-snowflake-tests.yml'
 
 concurrency:
-  group: ${{ github.event.pull_request.number || github.ref }}/s3-snowflake-tests
+  group: ${{ github.event.pull_request.number || github.ref }}/s3-snowflake-tests${{ github.event_name == 'schedule' && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 permissions:
@@ -52,6 +57,7 @@ jobs:
     timeout-minutes: 30
     env:
       WORK_DIR: /tmp/seaweedfs-snowflake-tests
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     steps:
       - name: Check out code
         uses: actions/checkout@v7

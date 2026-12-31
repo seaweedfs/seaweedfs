@@ -31,6 +31,7 @@ case $cfg in
   S9b_*)                            spec=RetentionGCMulti ;;
   S9_*)                             spec=RetentionGCTiming ;;
   HostTickets_*)                    spec=HostTickets ;;
+  PromoSelect_*)                    spec=PromoSelect ;;
   *) echo "run.sh: no spec for config '$cfg'" >&2; exit 2 ;;
 esac
 

@@ -34,6 +34,7 @@ import (
 //	lostNames                               crosses, and its second begins anew: the kernel still
 //	                                        resolves paths by the names lost during the handover.
 //	lostNamesSwept, lostNamesKept           dropped: the next lost name sweeps.
+//	changedNames, changedNamesSwept         dropped: lookups start without a cache.
 //	forgotten, forgottenInodes              cross when the importer retains them (-nfsExport):
 //	                                        a handle the NFS server holds resolves through them.
 //	elsewhere                               dropped: an event it waits for comes within moments. After

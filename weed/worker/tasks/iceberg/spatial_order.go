@@ -50,6 +50,9 @@ type spatialPlan struct {
 	fieldID    int
 	column     string
 	geographic bool // lon/lat: the key spans the whole globe, the same for every bin and run
+	// set with SpatialTierMinFiles (spatial_tiers.go); grid is then the table's, for every bin and run (layGrid)
+	tiers *spatialTiers
+	grid  *spatialGrid
 }
 
 // resolveSpatialPlan is the spatial plan for the table, or nil when it does not qualify.
@@ -78,7 +81,7 @@ func resolveSpatialPlan(config Config, meta table.Metadata) *spatialPlan {
 		return nil
 	}
 	g := chosen[0].Type.(iceberg.GeometryType)
-	return &spatialPlan{fieldID: chosen[0].ID, column: chosen[0].Name, geographic: isLonLatCRS(g.CRS())}
+	return &spatialPlan{fieldID: chosen[0].ID, column: chosen[0].Name, geographic: isLonLatCRS(g.CRS()), tiers: resolveSpatialTiers(config)}
 }
 
 func isLonLatCRS(crs string) bool {
@@ -90,10 +93,14 @@ func isLonLatCRS(crs string) bool {
 }
 
 // spatialExtent is the box the key's grid spans: the globe for a lon/lat column, else the union of the bin's file
-// bounds. False when a projected column's files carry no bounds at all (the bin is then bin-packed).
+// bounds, or the table's fixed grid when it has one. False when a projected column's files carry no bounds at all (the
+// bin is then bin-packed).
 func (p *spatialPlan) extent(entries []iceberg.ManifestEntry) (geoBox4, bool) {
 	if p.geographic {
 		return geoBox4{-180, -90, 180, 90}, true
+	}
+	if p.grid != nil {
+		return p.grid.box, true
 	}
 	var box geoBox4
 	has := false

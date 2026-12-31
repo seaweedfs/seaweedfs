@@ -242,6 +242,30 @@ func TestResolveS3Action_VersionAcl(t *testing.T) {
 	}
 }
 
+// Setting an ACL on the start of a multipart upload needs s3:PutObjectAcl, as it
+// does for PutObject. An Allow of s3:PutObject alone is not enough.
+func TestMultipartCreationAclNeedsPutObjectAcl(t *testing.T) {
+	for policyActions, want := range map[string]s3err.ErrorCode{
+		`"s3:PutObject"`:                   s3err.ErrAccessDenied,
+		`"s3:PutObject","s3:PutObjectAcl"`: s3err.ErrNone,
+	} {
+		iam := &IdentityAccessManagement{isAuthEnabled: true}
+		if err := iam.PutPolicy("upload", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":[`+policyActions+`],"Resource":"arn:aws:s3:::bucket/*"}]}`); err != nil {
+			t.Fatal(err)
+		}
+		identity := &Identity{Name: "uploader", PolicyNames: []string{"upload"}, Account: &Account{Id: "test-account"}}
+		for _, start := range []struct{ method, query string }{{http.MethodPut, ""}, {http.MethodPost, "?uploads"}} {
+			r, _ := http.NewRequest(start.method, "http://localhost/bucket/key"+start.query, nil)
+			if got := iam.VerifyActionPermission(r, identity, s3_constants.ACTION_WRITE, "bucket", "key"); got != s3err.ErrNone {
+				t.Errorf("Allow of %s, %s%s: write = %v, want none", policyActions, start.method, start.query, got)
+			}
+			if got := iam.VerifyActionPermission(r, identity, s3_constants.ACTION_WRITE_ACP, "bucket", "key"); got != want {
+				t.Errorf("Allow of %s, %s%s: ACL = %v, want %v", policyActions, start.method, start.query, got, want)
+			}
+		}
+	}
+}
+
 // An attributes request carrying versionId targets a specific version and
 // must resolve to the version attributes action.
 func TestResolveS3Action_VersionAttributes(t *testing.T) {

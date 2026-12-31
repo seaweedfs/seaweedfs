@@ -27,6 +27,7 @@ func TestLayoutStoreReadyDecisionSites(t *testing.T) {
 		"lifecycle_snapshot.go verifyPlacements readyPlacements":                 1,
 		"product_loop.go RunLifecycleProductTick SubmitAssignmentAsk":            2,
 		"product_loop.go RunLifecycleProductTick readyPlacements":                2,
+		"product_loop.go leaveRestartsToGate readyPlacements":                    1,
 		"product_loop.go submitPlacementSnapshots readyPlacements":               1,
 		"workspace_binding.go PlaceWorkspace workspaceVolume":                    1,
 		"workspace_binding.go RegisterWorkspaceBinding workspaceVolume":          1,

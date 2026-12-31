@@ -8,7 +8,12 @@ on:
       - 'weed/**'
       - '.github/maven-settings.xml'
       - '.github/workflows/java_integration_tests.yml'
+  # Full set only: on a pull request this runs when it has the label full-ci,
+  # and every night on master. See .github/PR_CHECKS.md.
+  schedule:
+    - cron: '44 11 * * *'
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
     branches: [ master ]
     paths:
       - 'other/java/**'
@@ -28,6 +33,7 @@ jobs:
     strategy:
       matrix:
         java: ['11', '17']
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     
     steps:
       - name: Checkout code

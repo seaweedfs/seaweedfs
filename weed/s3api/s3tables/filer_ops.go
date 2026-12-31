@@ -205,7 +205,7 @@ func (h *S3TablesHandler) removeExtendedAttributes(ctx context.Context, client f
 var catalogRecordKeys = []string{
 	ExtendedKeyMetadata, ExtendedKeyMetadataVersion, ExtendedKeyPolicy, ExtendedKeyTags, ExtendedKeyEntryType,
 	ExtendedKeyMaintenance, ExtendedKeyMaintenanceStatus, ExtendedKeyDeleting, ExtendedKeyMoving, ExtendedKeyIngest,
-	ExtendedKeyTopicDetached,
+	ExtendedKeyTopicDetached, ExtendedKeyCompactionKeyRanges,
 }
 
 // removeExtendedAttributesIf drops the given attributes only while they still
@@ -259,13 +259,15 @@ func claimExtended(extended map[string][]byte, path string, attrs map[string][]b
 		}
 	} else {
 		for _, key := range s3tablesExtendedKeys {
-			if _, ok := extended[key]; ok && key != ExtendedKeyIngest {
+			if _, ok := extended[key]; ok && key != ExtendedKeyIngest && key != ExtendedKeyCompactionKeyRanges {
 				return fmt.Errorf("%w: %s set on %s", ErrNameTaken, key, path)
 			}
 		}
 		// An ingest attribute without a record is what a delete by an
-		// older release leaves; the incarnation it names is over.
+		// older release leaves; the incarnation it names is over. So is the
+		// table a compaction remembered.
 		delete(extended, ExtendedKeyIngest)
+		delete(extended, ExtendedKeyCompactionKeyRanges)
 	}
 	for key, data := range attrs {
 		extended[key] = data
@@ -420,6 +422,7 @@ var s3tablesExtendedKeys = []string{
 	ExtendedKeyVectorPolicy,
 	ExtendedKeyIngest,
 	ExtendedKeyTopicDetached,
+	ExtendedKeyCompactionKeyRanges,
 }
 
 // SnapshotExtended captures an entry's attributes as an UpdateEntry

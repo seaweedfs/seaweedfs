@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"regexp"
 	"strings"
 	"sync"
@@ -791,4 +792,43 @@ func TestTrailerLengthIsBounded(t *testing.T) {
 	assert.NoError(t, read(signed, func(body string) string {
 		return strings.Replace(body, "\r\nx-amz-trailer-signature:", "\n\r\nx-amz-trailer-signature:", 1)
 	}), "the minio-go separator still passes")
+}
+
+// An unsigned body may come without a trailer. What is not chunked encoding is the
+// client's error, not one of the server.
+func TestUnsignedStreamingUploadFraming(t *testing.T) {
+	const trailer = "x-amz-checksum-crc32:NhCmhg==\r\n\r\n"
+	for _, tc := range []struct {
+		name, body string
+		trailer    bool
+		want       error
+	}{
+		{"no trailer", "3\r\nhel\r\n2\r\nlo\r\n0\r\n\r\n", false, nil},
+		{"a trailer", "3\r\nhel\r\n2\r\nlo\r\n0\r\n" + trailer, true, nil},
+		{"a trailer that is not announced", "5\r\nhello\r\n0\r\n" + trailer, false, errMalformedEncoding},
+		{"no line after the last chunk", "5\r\nhello\r\n0\r\n", false, errMalformedEncoding},
+		{"no last chunk", "5\r\nhello\r\n", false, io.ErrUnexpectedEOF},
+		{"an empty size line before the last chunk", "3\r\nhel\r\n\r\n\r\n2\r\nlo\r\n0\r\n\r\n", false, errMalformedEncoding},
+		{"other bytes than CRLF after a chunk", "3\r\nhelXX2\r\nlo\r\n0\r\n\r\n", false, errMalformedEncoding},
+		{"a chunk longer than its size, with a trailer", "3\r\nhello\r\n0\r\n" + trailer, true, errMalformedEncoding},
+		{"a size that is no number", "five\r\nhello\r\n0\r\n\r\n", false, errMalformedEncoding},
+		{"a negative size", "-5\r\nhello\r\n0\r\n\r\n", false, errMalformedEncoding},
+		{"a size that is too large", "10000000000000005\r\nhello\r\n0\r\n\r\n", false, errMalformedEncoding},
+		{"a size line that is too long", "5;" + strings.Repeat("a", maxLineLength) + "\r\nhello\r\n0\r\n\r\n", false, errMalformedEncoding},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPut, "/bucket/key", strings.NewReader(tc.body))
+			req.Header.Set("X-Amz-Content-Sha256", streamingUnsignedPayload)
+			if tc.trailer {
+				req.Header.Set("X-Amz-Trailer", "x-amz-checksum-crc32")
+			}
+			reader, errCode := (&IdentityAccessManagement{}).newChunkedReader(req)
+			assert.Equal(t, s3err.ErrNone, errCode)
+			body, err := io.ReadAll(reader)
+			assert.ErrorIs(t, err, tc.want)
+			if tc.want == nil {
+				assert.Equal(t, "hello", string(body))
+			}
+		})
+	}
 }

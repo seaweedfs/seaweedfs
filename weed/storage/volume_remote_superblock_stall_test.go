@@ -71,6 +71,7 @@ func TestReadRemoteSuperBlockStallSkipsBackend(t *testing.T) {
 	require.EqualValues(t, 1, b.reads.Load(), "a stalled backend must not be asked again within the stall period")
 
 	close(b.release)
+	remoteSuperBlockTimeout = time.Minute // a busy machine may take more than 50ms
 	remoteSuperBlockStalls.Store(testBackendName, time.Now().Add(-time.Second))
 	sb, err := readRemoteSuperBlock(testBackendName, f)
 	require.NoError(t, err)
@@ -177,6 +178,7 @@ func TestRemoteTier_IdxHeadRepairWaitsForReachableBackend(t *testing.T) {
 
 	backend.BackendStorages[testBackendName] = local
 	remoteSuperBlockStalls.Delete(testBackendName)
+	remoteSuperBlockTimeout = time.Minute
 	v = reloadVolume(t, dir, vid)
 	defer v.Close()
 	require.Greater(t, fileSize(t, idxPath), sizeBefore, "the repair did not run once the backend answered")

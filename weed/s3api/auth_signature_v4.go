@@ -666,11 +666,12 @@ func extractV4AuthInfo(r *http.Request) (*v4AuthInfo, s3err.ErrorCode) {
 	return extractV4AuthInfoFromHeader(r)
 }
 
+const maxClockSkew = 15 * time.Minute
+
 // checkClockSkew refuses a request signed more than 15 minutes away from the
 // server's time, so that a captured one cannot be replayed later.
 func checkClockSkew(signedAt time.Time) s3err.ErrorCode {
-	const maxSkew = 15 * time.Minute
-	if skew := time.Since(signedAt); skew > maxSkew || skew < -maxSkew {
+	if skew := time.Since(signedAt); skew > maxClockSkew || skew < -maxClockSkew {
 		return s3err.ErrRequestTimeTooSkewed
 	}
 	return s3err.ErrNone
@@ -824,6 +825,11 @@ func checkPresignedRequestExpiry(r *http.Request, t time.Time) s3err.ErrorCode {
 	}
 	if expires > 604800 {
 		return s3err.ErrMaximumExpires
+	}
+	// Dated ahead, a URL would be good for longer than that: from now on until
+	// seven days after its date.
+	if time.Until(t) > maxClockSkew {
+		return s3err.ErrRequestNotReadyYet
 	}
 
 	expirationTime := t.Add(time.Duration(expires) * time.Second)

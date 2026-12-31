@@ -757,7 +757,7 @@ func (s3a *S3ApiServer) suspendedNullFinalize(bucket, object string) []*filer_pb
 	if demote := s3a.latestDemotion(bucket, object, markerName, time.Now().UnixNano()); demote != nil {
 		mutations = append(mutations, demote)
 	}
-	return append(mutations,
+	mutations = append(mutations,
 		&filer_pb.ObjectMutation{
 			Type:        filer_pb.ObjectMutation_PATCH_EXTENDED,
 			Directory:   vdir,
@@ -766,9 +766,14 @@ func (s3a *S3ApiServer) suspendedNullFinalize(bucket, object string) []*filer_pb
 			DeleteExtended: []string{s3_constants.ExtLatestVersionIdKey, s3_constants.ExtLatestVersionFileNameKey,
 				s3_constants.ExtLatestVersionSizeKey, s3_constants.ExtLatestVersionMtimeKey, s3_constants.ExtLatestVersionETagKey,
 				s3_constants.ExtLatestVersionOwnerKey, s3_constants.ExtLatestVersionIsDeleteMarker, s3_constants.ExtLatestVersionStorageClassKey},
-		},
-		&filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_DELETE, Directory: versionsPath, Name: markerName, IsDeleteData: true},
-	)
+		})
+	// The key "<object>.versions/v_null" has its object there. Without an answer
+	// the marker stays, which the null version at the regular path outranks.
+	marker, err := s3a.getObjectScopedEntryRoutedByKey(bucket, object, versionsPath, markerName)
+	if err == nil && versionIdFromEntry(marker) == "" || err != nil && !isObjectEntryMiss(err) {
+		return mutations
+	}
+	return append(mutations, &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_DELETE, Directory: versionsPath, Name: markerName, IsDeleteData: true})
 }
 
 // finalizeSuspendedNullWrite retires the null delete marker a suspended DELETE left

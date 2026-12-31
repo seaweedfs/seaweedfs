@@ -186,3 +186,37 @@ func TestAppendWithChgrpKeepsSetIdCleared(t *testing.T) {
 		t.Fatalf("stored gid %d mode %o, want gid 2000 without the set-id bits", stored.GetGid(), stored.GetFileMode())
 	}
 }
+
+// A chown that clears the set-ID bits is no chmod: the permission bits that a peer took
+// away before the append stay away.
+func TestAppendWithChgrpKeepsAPeersChmod(t *testing.T) {
+	for name, tc := range map[string]struct{ valid, want uint32 }{
+		"chgrp":        {fuse.FATTR_GID | fuse.FATTR_MODE, 0o600},
+		"chgrp, chmod": {fuse.FATTR_MODE, 0o666},
+	} {
+		t.Run(name, func(t *testing.T) {
+			wfs, fh, fake := newAppendFlush(t, true)
+			base := proto.Clone(fh.baseEntry.Load()).(*filer_pb.Entry)
+			base.Attributes.FileMode = 0102666
+			fh.setAuthoritativeBase(base)
+			fh.UpdateEntry(func(e *filer_pb.Entry) { e.Attributes.FileMode = 0102666 })
+			fake.mu.Lock()
+			fake.stored.Attributes.FileMode = 0102600
+			fake.mu.Unlock()
+			for _, valid := range []uint32{fuse.FATTR_GID | fuse.FATTR_MODE, tc.valid} {
+				in := &fuse.SetAttrIn{}
+				in.NodeId, in.Valid, in.Gid, in.Mode = fh.inode, valid, 2000, 0o666
+				if code := wfs.SetAttr(nil, in, &fuse.AttrOut{}); code != fuse.OK {
+					t.Fatalf("setattr = %v", code)
+				}
+			}
+			if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+				t.Fatalf("close = %v, want OK", got)
+			}
+			wantFileOfThreeRecords(t, fh, fake)
+			if stored := fake.entry().GetAttributes(); stored.GetGid() != 2000 || stored.GetFileMode()&0o7777 != tc.want {
+				t.Fatalf("stored gid %d mode %o, want gid 2000 mode %o", stored.GetGid(), stored.GetFileMode(), tc.want)
+			}
+		})
+	}
+}

@@ -217,7 +217,7 @@ func TestCompactMaxInputIsSeenByDetection(t *testing.T) {
 	unlimited := compactionPlanningConfigHash(config)
 	for limit, want := range map[int64]bool{0: false, size: true} {
 		config.CompactMaxInputBytes = limit
-		got, _, err := compactionEligibility(ctx, client, setup.BucketName, setup.dataPath(), manifests, config, meta, nil)
+		got, _, err := compactionEligibility(ctx, client, setup.BucketName, setup.tablePath(), setup.dataPath(), manifests, config, meta, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
