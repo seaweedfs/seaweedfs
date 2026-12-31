@@ -29,6 +29,12 @@ var (
 	chunkReadStallDelay  = 100 * time.Millisecond
 )
 
+// chunkReadHangDelay is how long a body may stop arriving before its server is taken
+// for one that hangs, and not for one that is slow. The read then leaves it on no
+// budget: once every reader waits for such a server, nobody earns a hedge. A location
+// that has not answered at all runs into the timeout of the transport. Tests shorten it.
+var chunkReadHangDelay = 10 * time.Second
+
 // maxHedgesPerRead caps the extra requests a single chunk read can make.
 const maxHedgesPerRead = 2
 
@@ -59,6 +65,11 @@ func (p *chunkProgress) answer() {
 		p.answered.Store(true)
 		p.arrived()
 	}
+}
+
+// hangs reports whether the body stopped arriving chunkReadHangDelay ago.
+func (p *chunkProgress) hangs() bool {
+	return p.answered.Load() && time.Since(time.Unix(0, p.lastArrival.Load())) >= chunkReadHangDelay
 }
 
 // progressReader reports every piece of a response body that arrives.
@@ -323,13 +334,15 @@ func hedgedChunkPass(ctx context.Context, urls []string, buffer []byte, hedging 
 		return pick
 	}
 
-	waitsFor := func() (urls []string) {
+	waitsFor := func() (urls []string, hang bool) {
+		hang = true
 		for _, a := range attempts {
 			if !a.finished {
 				urls = append(urls, a.url)
+				hang = hang && a.progress.hangs()
 			}
 		}
-		return urls
+		return urls, hang
 	}
 
 	askNext()
@@ -373,7 +386,8 @@ func hedgedChunkPass(ctx context.Context, urls []string, buffer []byte, hedging 
 			}
 			// The token comes first: room for a buffer may evict cached
 			// chunks, which is only worth it for a hedge that is sent.
-			free := unasked && leavesUnanswering(waitsFor(), url)
+			waiting, hang := waitsFor()
+			free := hang || unasked && leavesUnanswering(waiting, url)
 			if !free && !chunkReadHedges.Spend() {
 				noHedgeTil = time.Now().Add(chunkReadAnswerDelay)
 				continue
