@@ -211,6 +211,9 @@ func compactionPlanningConfigHash(config Config) string {
 	if config.CompactFullBins {
 		hash += "|fullbins"
 	}
+	if config.SpatialTierMinFiles > 0 {
+		hash += fmt.Sprintf("|tier=%d|tiercap=%d", config.SpatialTierMinFiles, config.SpatialTierMaxInputBytes)
+	}
 	return hash
 }
 
@@ -244,7 +247,7 @@ func mergePlanningIndexSections(index, existing *planningIndex) *planningIndex {
 func buildPlanningIndexFromManifests(
 	ctx context.Context,
 	filerClient filer_pb.SeaweedFilerClient,
-	bucketName, dataPath string,
+	bucketName, tablePath, dataPath string,
 	meta table.Metadata,
 	config Config,
 	ops []string,
@@ -265,7 +268,7 @@ func buildPlanningIndexFromManifests(
 	}
 
 	if operationRequested(ops, "compact") {
-		eligible, release, err := compactionEligibility(ctx, filerClient, bucketName, dataPath, manifests, config, meta, predicate)
+		eligible, release, err := compactionEligibility(ctx, filerClient, bucketName, tablePath, dataPath, manifests, config, meta, predicate)
 		if err != nil {
 			return nil, err
 		}
@@ -355,5 +358,29 @@ func persistPlanningIndex(
 	if err != nil {
 		return fmt.Errorf("update table entry: %w", err)
 	}
+	return nil
+}
+
+// dropCachedCompactionPlan takes the cached compaction answer out of a table's catalog entry, so the next detection plans
+// again although the table has not changed.
+func dropCachedCompactionPlan(entry *filer_pb.Entry) error {
+	raw := entry.Extended[s3tables.ExtendedKeyMetadata]
+	var internalMeta, index map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &internalMeta); err != nil {
+		return fmt.Errorf("unmarshal metadata xattr: %w", err)
+	}
+	if json.Unmarshal(internalMeta["planningIndex"], &index) != nil || index["compaction"] == nil {
+		return nil
+	}
+	delete(index, "compaction")
+	indexJSON, err := json.Marshal(index)
+	if err != nil {
+		return fmt.Errorf("marshal planning index: %w", err)
+	}
+	internalMeta["planningIndex"] = indexJSON
+	if raw, err = json.Marshal(internalMeta); err != nil {
+		return fmt.Errorf("marshal updated metadata xattr: %w", err)
+	}
+	entry.Extended[s3tables.ExtendedKeyMetadata] = raw
 	return nil
 }
