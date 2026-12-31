@@ -693,3 +693,26 @@ func TestCountOfALookupLeavesTheCountListedSince(t *testing.T) {
 		}
 	}
 }
+
+// lockCheckingBatchStore reports a listing that is stored without the lock.
+type lockCheckingBatchStore struct {
+	metaBatchStore
+	mc *MetaCache
+	t  *testing.T
+}
+
+func (s *lockCheckingBatchStore) BatchInsertEntries(ctx context.Context, entries []*filer.Entry) error {
+	if s.mc.TryLock() {
+		s.mc.Unlock()
+		s.t.Error("a link count can be read before the listed row and written back over it")
+	}
+	return s.metaBatchStore.BatchInsertEntries(ctx, entries)
+}
+
+func TestListingWaitsForALinkCountUpdate(t *testing.T) {
+	mc, _ := newLinkedFile(t)
+	mc.batchStore = &lockCheckingBatchStore{mc.batchStore, mc, t}
+	if err := mc.doBatchInsertEntries(context.Background(), []*filer.Entry{linkedName("/d2/f", linkedFileId, 24, 3)}); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -278,9 +278,11 @@ func (mc *MetaCache) doInsertEntry(ctx context.Context, entry *filer.Entry, vers
 }
 
 // doBatchInsertEntries inserts multiple entries using LevelDB's batch write.
-// This is more efficient than inserting entries one by one.
-
+// This is more efficient than inserting entries one by one. A link count is
+// read and written back under the lock, so a listed row must not land in between.
 func (mc *MetaCache) doBatchInsertEntries(ctx context.Context, entries []*filer.Entry) error {
+	mc.Lock()
+	defer mc.Unlock()
 	if err := mc.batchStore.BatchInsertEntries(ctx, entries); err != nil {
 		return err
 	}
@@ -292,9 +294,7 @@ func (mc *MetaCache) doBatchInsertEntries(ctx context.Context, entries []*filer.
 	}
 	if len(linked) != 0 {
 		dir, _ := entries[0].DirAndName()
-		mc.Lock()
 		mc.listedHardLinks[util.FullPath(dir)] = append(mc.listedHardLinks[util.FullPath(dir)], linked...)
-		mc.Unlock()
 	}
 	return nil
 }
