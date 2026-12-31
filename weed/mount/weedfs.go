@@ -1609,8 +1609,8 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 // would lose its working directory. A mkdir enters what it made before it counts as
 // done, so whether there is one is asked first.
 func (wfs *WFS) laterDirectoryTook(vacated meta_cache.EntryInvalidation) bool {
-	if wfs.metaCache.IsMakingDirectory(vacated.Path) {
-		return true
+	if made, making := wfs.metaCache.MakingDirectory(vacated.Path); making {
+		return made != vacated.Inode // else another client had it before the mkdir has its answer
 	}
 	inode, found := wfs.inodeToPath.GetInode(vacated.Path)
 	return found && wfs.inodeToPath.IsOtherDirectory(inode, vacated.Inode)

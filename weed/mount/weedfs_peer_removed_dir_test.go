@@ -905,6 +905,33 @@ func TestEventOfAnEarlierDirectoryLeavesALaterOne(t *testing.T) {
 	}
 }
 
+// Another client can remove a directory before the mkdir that made it has its answer.
+// The kernel drops the name once the mkdir is done, or the next one fails with EEXIST.
+func TestRemovalOfADirectoryBeingMadeDropsItsName(t *testing.T) {
+	for _, known := range []bool{false, true} {
+		t.Run(fmt.Sprintf("an earlier one known %v", known), func(t *testing.T) {
+			r := newRemovedDirTest(t, false)
+			if !known {
+				r.wfs.Forget(r.sub, 1)
+			}
+			r.removeOnFiler()
+			dropped := recordKernelDrops(t, r.wfs)
+			r.srv.afterCreate = func() error {
+				made := proto.Clone(r.srv.records["sub"]).(*filer_pb.Entry)
+				delete(r.srv.records, "sub")
+				r.tell(&filer_pb.EventNotification{OldEntry: made, DeleteChunks: true})
+				return nil
+			}
+			if code := r.wfs.Mkdir(nil, &fuse.MkdirIn{InHeader: fuse.InHeader{NodeId: 1}, Mode: 0o755}, "sub", &fuse.EntryOut{}); code != fuse.OK {
+				t.Fatal(code)
+			}
+			if names := dropped(); !slices.Contains(names, "sub") {
+				t.Errorf("the kernel dropped %v, want the removed directory", names)
+			}
+		})
+	}
+}
+
 // One below a renamed directory that no filer answers for counts as moved, and stays
 // the one it was.
 func TestRenameWithoutANumberKeepsTheOneKnown(t *testing.T) {
