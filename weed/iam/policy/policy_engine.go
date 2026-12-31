@@ -719,7 +719,10 @@ func (e *PolicyEngine) statementApplies(statement *Statement, evalCtx *Evaluatio
 	// Check principal match (for trust policies)
 	// If Principal field is present, it must match
 	if statement.Principal != nil {
-		if !e.matchesPrincipal(statement.Principal, evalCtx) {
+		// A stored Deny with an empty Principal keeps denying everybody.
+		principals, isMap := statement.Principal.(map[string]interface{})
+		deniesAll := isMap && len(principals) == 0 && statement.Effect == "Deny"
+		if !deniesAll && !e.matchesPrincipal(statement.Principal, evalCtx) {
 			return false
 		}
 	}

@@ -394,3 +394,16 @@ func TestTrustPolicyWithNobodyInItsPrincipal(t *testing.T) {
 		assert.Error(t, iamManager.ValidateTrustPolicyForCredentials(ctx, "arn:aws:iam::role/nobody", &providers.ExternalIdentity{UserID: "dev", Provider: "test-ldap"}), "%v", principal)
 	}
 }
+
+func TestStoredDenyWithEmptyPrincipalDeniesEverybody(t *testing.T) {
+	iamManager := setupIntegratedIAMSystem(t)
+	ctx := context.Background()
+	require.NoError(t, iamManager.GetRoleStore().StoreRole(ctx, "", "closed", &RoleDefinition{RoleName: "closed", TrustPolicy: &policy.PolicyDocument{
+		Version: "2012-10-17",
+		Statement: []policy.Statement{
+			{Effect: "Allow", Principal: "*", Action: []string{"sts:AssumeRole"}},
+			{Effect: "Deny", Principal: map[string]interface{}{}, Action: []string{"sts:AssumeRole"}},
+		},
+	}}))
+	assert.ErrorIs(t, iamManager.ValidateTrustPolicyForPrincipal(ctx, "arn:aws:iam::role/closed", "arn:aws:iam::000000000000:user/dev"), ErrTrustPolicyDenied)
+}
