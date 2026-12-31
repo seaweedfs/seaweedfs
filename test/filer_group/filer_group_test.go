@@ -163,15 +163,19 @@ func TestFilerGroups(t *testing.T) {
 			note, err := servers[0].files.LookupDirectoryEntry(context.Background(), &filer_pb.LookupDirectoryEntryRequest{Directory: "/notes", Name: "a.txt"})
 			require.NoError(t, err)
 			require.NotEmpty(t, note.Entry.Chunks)
-			if group != "" { // its log tells that the group exists, whoever else uses the collection
-				putFile(t, c.of("")[0], "/notes/shared.txt?collection="+collectionOf(group), contentOf("", "shared.txt"))
+			// Another group uses the collection too, which tells nothing about the stopped
+			// one. West is known to exist by its log.
+			other, skipped := "", `collection west_photos looks like a bucket of filer group "west"`
+			if group == "" {
+				other, skipped = "east", `collection photos is in use, but may also be a bucket of filer group ""`
 			}
+			putFile(t, c.of(other)[0], "/notes/shared.txt?collection="+collectionOf(group), contentOf(other, "shared.txt"))
 			for _, s := range servers {
 				s.stop()
 			}
 			require.Eventually(t, func() bool { return !slices.ContainsFunc(servers, c.registered) }, time.Minute, 100*time.Millisecond)
 			output := c.shell("", "lock\nvolume.fsck -reallyDeleteFromVolume -forcePurging -cutoffTimeAgo=0\nunlock")
-			require.Contains(t, output, fmt.Sprintf("collection %s looks like a bucket of filer group %q", collectionOf(group), group))
+			require.Contains(t, output, skipped)
 			require.Contains(t, output, "files outside of buckets may be those of a filer group that is not running")
 			require.Contains(t, output, "metadata logs may be those of a filer that is not running")
 			output = c.shell("", fmt.Sprintf("lock\nvolume.fsck -reallyDeleteFromVolume -forcePurging -cutoffTimeAgo=0 -volumeId=%d\nunlock", note.Entry.Chunks[0].Fid.VolumeId))
