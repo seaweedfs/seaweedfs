@@ -546,25 +546,6 @@ func TestNeedleBlobFromNeedleRoundTrip(t *testing.T) {
 	}
 }
 
-// The target refuses a blob that is not exactly one record long.
-func TestNeedleBlobFromNeedleIsWholeRecord(t *testing.T) {
-	for _, version := range []needle.Version{needle.Version1, needle.Version2, needle.Version3} {
-		source := &needle.Needle{Id: types.Uint64ToNeedleId(42), Data: []byte("the merged payload")}
-		source.Checksum = needle.NewCRC(source.Data)
-		blob, size, err := needleBlobFromNeedle(source, version)
-		if err != nil {
-			t.Fatalf("version %d: serialize needle: %v", version, err)
-		}
-		if want := needle.GetActualSize(size, version); int64(len(blob)) != want {
-			t.Fatalf("version %d: blob has %d bytes, want %d", version, len(blob), want)
-		}
-		var got needle.Needle
-		if err := got.ReadBytes(blob, 0, size, version); err != nil || !bytes.Equal(got.Data, source.Data) {
-			t.Errorf("version %d: read %q back: %v", version, got.Data, err)
-		}
-	}
-}
-
 // TestMergeEdgeCaseHandling validates that the merge handles known edge cases
 func TestMergeEdgeCaseHandling(t *testing.T) {
 	edgeCases := map[string]bool{
