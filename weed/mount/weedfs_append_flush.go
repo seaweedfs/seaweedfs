@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sort"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
@@ -33,9 +34,10 @@ import (
 // back to that flush as well when it is not a pure append over the entry the
 // filer acknowledged (a rewrite, a truncate, a manifest), under the writeback
 // cache, under a -dlm handle lock (AppendToEntry takes a lock of the same
-// name), for an unpublished create, inline content, a hard link or an
-// encrypted object, and with a filer that has no AppendToEntry or does not
-// advertise the append conditions.
+// name), for an unpublished create (one that is refused goes on as an append,
+// see joinCreatedFile), inline content, a hard link or an encrypted object, and
+// with a filer that has no AppendToEntry or does not advertise the append
+// conditions.
 //
 // The append names the file it extends (must_exist, and the inode the handle
 // read): a file deleted, or deleted and created again, while open for append
@@ -158,32 +160,137 @@ func appendedChunks(base, entry *filer_pb.Entry) (tail []*filer_pb.FileChunk, em
 // appendFlushBase is the acknowledged entry fh's flush appends to, when the
 // flush is an append through the filer. The caller holds the handle's lock.
 func (wfs *WFS) appendFlushBase(fh *FileHandle) (*filer_pb.Entry, bool) {
-	if wfs.option.WritebackCache || fh.dlmLock != nil || fh.nonAppendWrite || !wfs.fhMap.hasAppendOpen(fh) {
-		return nil, false
-	}
 	base := fh.baseEntry.Load()
+	return base, wfs.appendsTo(fh, base)
+}
+
+// appendsTo reports whether what fh has not published yet can go out as an append
+// through the filer to base: its own base, or the file that joinCreatedFile found.
+func (wfs *WFS) appendsTo(fh *FileHandle, base *filer_pb.Entry) bool {
+	if wfs.option.WritebackCache || fh.dlmLock != nil || fh.nonAppendWrite || !wfs.fhMap.hasAppendOpen(fh) {
+		return false
+	}
 	// The filer appends to chunks only: not to inline content nor to a file
 	// whose content is only in remote storage.
 	if base == nil || len(base.GetContent()) > 0 || base.IsInRemoteOnly() || len(base.GetHardLinkId()) > 0 {
-		return nil, false
+		return false
 	}
 	// A base sized past its chunks holds bytes the handle published the size
 	// of but not yet the chunk: the filer would append after that size and
 	// leave them a hole. The ordinary flush stores them where they were written.
 	if base.GetAttributes().GetFileSize() > filer.TotalSize(base.GetChunks()) {
-		return nil, false
+		return false
 	}
 	if fh.GetEntry().sseType() != filer_pb.SSEType_NONE {
-		return nil, false
+		return false
 	}
 	// A truncate or a rewrite over the base is not a record: it publishes
 	// through the ordinary flush, as before. Once that flush is acknowledged
 	// the handle has a new base with nothing marked, and appends again (a
 	// logger whose file was truncated in place keeps the append path).
-	if m := fh.markSince(base); m.truncatedTo >= 0 || m.grew || m.rewrote {
-		return nil, false
+	m := fh.markSince(fh.baseEntry.Load())
+	return m.truncatedTo < 0 && !m.grew && !m.rewrote
+}
+
+// joinCreatedFile has fh, a create that was refused over a file which another
+// client has made at the name since the open, go on as an open of that file, and
+// appends what was written to it. handled is false where the refusal stands.
+//
+// Programs on several machines that open one new log with O_CREAT|O_APPEND all
+// find none, and the first to flush creates it. The others would have opened it:
+// their records go after what it has by now, and it keeps its attributes, but for
+// those that a program has set through the handle (pendingAttrs).
+//
+// Any other create counts on the file being its own and stays refused, as with O_EXCL.
+// So does one whose opens, chmod, chown or utimes would have failed on that file, and one with
+// a send whose answer was lost: what is there may be that send, with another client's
+// change since. The caller holds the handle's and the publication's locks.
+func (wfs *WFS) joinCreatedFile(ctx context.Context, fh *FileHandle, dir, name string, commit *commitBudget, publication *contentPublication, refusal error) (handled bool, err error) {
+	if !fh.unpublishedCreate() || fh.createFlags&syscall.O_EXCL != 0 || fh.nameTaken || fh.truncatedBy != nil || len(fh.markSince(nil).sends) > 0 {
+		return false, nil
 	}
-	return base, true
+	path := util.NewFullPath(dir, name)
+	var stored *filer_pb.Entry
+	var version entryVersion
+	lookupCtx, end := commit.begin(ctx)
+	// On a filer without the conditions, the handle's later flushes would store its
+	// records at the offsets that the kernel gives them, over the other client's.
+	if has, capErr := wfs.filerHasCapability(lookupCtx, filer_pb.CapabilityAppendConditions); capErr == nil && has {
+		stored, version, err = wfs.lookupOwnerEntry(lookupCtx, path)
+	}
+	end()
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		// The other file is gone again: the next attempt creates this one.
+		publication.refused = false
+		return true, &flushAgainError{refused: refusal}
+	}
+	var own *filer_pb.Entry
+	fh.UpdateEntry(func(e *filer_pb.Entry) { own = proto.Clone(e).(*filer_pb.Entry) })
+	opener := fuse.Owner{Uid: own.Attributes.Uid, Gid: own.Attributes.Gid}
+	if stored == nil || !wfs.mayTruncate(opener, stored) || stored.WormEnforcedAtTsNs != 0 ||
+		stored.SSEType() != filer_pb.SSEType_NONE || !wfs.appendsTo(fh, stored) {
+		return false, nil
+	}
+	filer_pb.AfterEntryDeserialization(stored.Chunks)
+	wfs.mapPbIdFromFilerToLocal(stored)
+	const owners = fuse.FATTR_MODE | fuse.FATTR_UID | fuse.FATTR_GID
+	pending := fh.pendingAttrs
+	if pending&(owners|pendingMtimeSet) != 0 && opener.Uid != 0 && opener.Uid != stored.Attributes.Uid {
+		return false, nil
+	}
+	is, made := stored.Attributes, own.Attributes
+	if fh.createFlags&o_ACCMODE != syscall.O_WRONLY && !hasAccess(opener.Uid, opener.Gid, is.Uid, is.Gid, is.FileMode, fuse.R_OK) {
+		return false, nil
+	}
+	// The owner and the mode of the file made here admitted the other opens: that
+	// file must admit them all as well. An open that comes after the look for them
+	// waits until it is settled which file the handle has (AcquireHandle).
+	// With default_permissions the kernel admits opens, by an owner and a mode that it may
+	// have read before or during this: those of both files must be the same.
+	if wfs.option.DefaultPermissions && (is.Uid != made.Uid || is.Gid != made.Gid || (is.FileMode^made.FileMode)&0o777 != 0) {
+		return false, nil
+	}
+	fh.joining.Add(1)
+	defer fh.joining.Add(1)
+	if wfs.fhMap.hasOtherOpen(fh) && (pending&owners != 0 || is.Uid != made.Uid || is.Gid != made.Gid || made.FileMode&^is.FileMode&0o777 != 0) {
+		return false, nil
+	}
+	glog.V(1).Infof("content flush %s: another client has made this file since the open, appending to it", path)
+
+	if filer.FileSize(own) == 0 {
+		// Nothing was written: there is only an open file to go on with.
+		fh.ResetDirtyPages()
+		wfs.dropKernelFileCache(fh.inode)
+		wfs.adoptAppendedEntry(fh, path, stored, version)
+		if pending == 0 {
+			return true, nil
+		}
+		reapplyPendingAttrs(fh, &filer_pb.Entry{}, own, pending)
+		return true, &flushAgainError{refused: refusal}
+	}
+
+	joined := proto.Clone(stored).(*filer_pb.Entry)
+	joined.Chunks = append(joined.Chunks, own.Chunks...)
+	joined.Attributes.FileSize = uint64(max(int64(filer.FileSize(stored)), int64(filer.FileSize(own))))
+	fh.rebaseEntry(joined, own)
+	fh.setAuthoritativeBase(stored)
+	fh.advanceEntryVersion(version.tsNs, version.signature)
+	if pending != 0 {
+		reapplyPendingAttrs(fh, &filer_pb.Entry{}, own, pending)
+	}
+	handled, err = wfs.flushAppendToFiler(ctx, fh, dir, name, commit, publication)
+	if fh.baseEntry.Load() == stored && !fh.appendUnsettled && fh.appendKept == nil {
+		// The filer has none of the records. The handle is a create again, and the next
+		// flush begins anew: with that file as its base, one that is no append would
+		// store them where the kernel put them, over the other client's.
+		fh.rebaseEntry(own, joined)
+		fh.setAuthoritativeBase(nil)
+		return handled, err
+	}
+	if handled {
+		return true, err
+	}
+	return true, &flushAgainError{refused: refusal} // the records are stored, the attributes are not
 }
 
 // flushAppendToFiler publishes fh's appended bytes through AppendToEntry and
@@ -361,6 +468,10 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 // pendingXattr marks, in FileHandle.pendingAttrs, an extended attribute
 // changed while the handle was dirty.
 const pendingXattr uint32 = 1 << 31
+
+// pendingMtimeSet comes with fuse.FATTR_MTIME there for a time that the program
+// gave, which only the owner of a file may set. Any writer may set the time to now.
+const pendingMtimeSet uint32 = 1 << 30
 
 // reapplyPendingAttrs puts the attribute changes pending names back from
 // wanted, the handle's entry before the append, onto the adopted entry, and

@@ -55,7 +55,7 @@ func TestUploadQueueTimeRefusesAndMarksTheReplica(t *testing.T) {
 		t.Fatalf("allocate replicated volume on node1: %v", err)
 	}
 	client := framework.NewHTTPClient()
-	if !waitForMasterReplicaCount(t, client, clusterHarness.MasterURL(), replicatedVolume, 2, 10*time.Second) {
+	if !framework.WaitForMasterReplicaCount(t, client, clusterHarness.MasterURL(), replicatedVolume, 2, 10*time.Second) {
 		t.Fatalf("master did not report 2 replica locations for volume %d", replicatedVolume)
 	}
 

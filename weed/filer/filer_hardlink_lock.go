@@ -77,11 +77,26 @@ func (f *Filer) HoldLink(ctx context.Context, hardLinkId HardLinkId) (held conte
 	return f.Store.(*FilerStoreWrapper).holdLink(ctx, hardLinkId)
 }
 
-// HoldLinkOfName is HoldLink for the file that current, the row read at p, is a
-// name of. It returns the row as it is by then, nil if it is gone: what decides
-// whether to delete it is checked on that one.
+// HoldLinkOfName is HoldLink for the file that current, looked up at p, is a
+// name of. It returns what a lookup finds by then, nil if that is nothing: what
+// decides whether to write or delete it is checked on that one. A row that
+// expired during the wait is removed, and its link counted off.
 func (f *Filer) HoldLinkOfName(ctx context.Context, p util.FullPath, current *Entry) (held context.Context, row *Entry, release func(), err error) {
-	return f.Store.(*FilerStoreWrapper).holdLinkOfName(ctx, p, current)
+	if current == nil || len(current.HardLinkId) == 0 {
+		return ctx, current, func() {}, nil
+	}
+	held, row, release, err = f.Store.(*FilerStoreWrapper).holdLinkOfName(ctx, p, current)
+	if err != nil || row == nil || !listingExpired(row) {
+		return held, row, release, err
+	}
+	if row, err = f.FindEntryWithoutRemoteFetch(held, p); err == nil {
+		return held, row, release, nil
+	}
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return held, nil, release, nil
+	}
+	release()
+	return ctx, nil, func() {}, err
 }
 
 func (fsw *FilerStoreWrapper) holdLink(ctx context.Context, hardLinkId HardLinkId) (context.Context, func(), error) {

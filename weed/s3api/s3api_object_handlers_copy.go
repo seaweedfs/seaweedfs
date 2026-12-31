@@ -28,6 +28,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
@@ -642,6 +643,12 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidTag)
 		return
 	}
+	if !replaceTagging {
+		if errCode := s3a.authorizeCopiedTags(dstPolicyReq, dstBucket, dstObject, processedMetadata); errCode != s3err.ErrNone {
+			s3err.WriteErrorResponse(w, r, errCode)
+			return
+		}
+	}
 	if errCode := s3a.applyBucketDefaultStorageClass(r.Header, dstBucket, processedMetadata); errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
@@ -1175,6 +1182,28 @@ func (s3a *S3ApiServer) authorizeCopySource(r *http.Request, srcBucket, srcObjec
 		identity = id
 	}
 	return s3a.iam.AuthorizeCopySource(r, identity, srcBucket, srcObject, srcVersionId)
+}
+
+// authorizeCopiedTags checks the tags a copy takes from its source, which the
+// Auth middleware does not know yet, like the tags of an upload.
+func (s3a *S3ApiServer) authorizeCopiedTags(r *http.Request, bucket, object string, metadata map[string][]byte) s3err.ErrorCode {
+	if s3a.iam == nil || !s3a.iam.isEnabled() {
+		return s3err.ErrNone
+	}
+	tags := make(map[string]string)
+	for k, v := range metadata {
+		if key, ok := strings.CutPrefix(k, S3TAG_PREFIX); ok {
+			tags[key] = string(v)
+		}
+	}
+	if len(tags) == 0 {
+		return s3err.ErrNone
+	}
+	identity, _ := s3_constants.GetIdentityFromContext(r).(*Identity)
+	if identity == nil {
+		return s3err.ErrAccessDenied
+	}
+	return s3a.iam.authorizeUploadTags(r.WithContext(policy_engine.WithRequestObjectTags(r.Context(), tags)), identity, bucket, object)
 }
 
 func (s3a *S3ApiServer) canUseMetadataOnlySelfCopy(entry *filer_pb.Entry, r *http.Request, bucket, object string) bool {
