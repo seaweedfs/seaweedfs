@@ -3,6 +3,7 @@ package shell
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -23,6 +24,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestVolumeServerAddressesUseRegisteredGrpcPort(t *testing.T) {
@@ -215,12 +218,20 @@ func (s *repairTestVolumeServer) ReadNeedleBlob(_ context.Context, req *volume_s
 }
 
 func (s *repairTestVolumeServer) WriteNeedleBlob(_ context.Context, req *volume_server_pb.WriteNeedleBlobRequest) (*volume_server_pb.WriteNeedleBlobResponse, error) {
-	return &volume_server_pb.WriteNeedleBlobResponse{}, s.v.WriteNeedleBlob(types.NeedleId(req.NeedleId), req.NeedleBlob, types.Size(req.Size))
+	if !req.Repair {
+		return nil, errors.New("not a repair")
+	}
+	err := s.v.RepairNeedle(types.NeedleId(req.NeedleId), req.NeedleBlob, types.Size(req.Size))
+	if errors.Is(err, storage.ErrNotRepaired) {
+		err = status.Error(codes.FailedPrecondition, err.Error())
+	}
+	return &volume_server_pb.WriteNeedleBlobResponse{}, err
 }
 
 func TestVolumeScrubRepair(t *testing.T) {
 	const vid = 5
 	content := func(id uint64) string { return fmt.Sprintf("the content of needle %d", id) }
+	otherVersion := map[uint64]string{4: "another version of it", 5: strings.ToUpper(content(5))}
 	var replicas []*storage.Volume
 	var nodes []*master_pb.DataNodeInfo
 	for i := range 3 {
@@ -228,8 +239,8 @@ func TestVolumeScrubRepair(t *testing.T) {
 		files := newTestRestoreVolume(t, filepath.Join(dir, strconv.Itoa(vid)))
 		for id := uint64(1); id <= 6; id++ {
 			data := content(id)
-			if id == 4 && i > 0 {
-				data = "another version of it"
+			if other, found := otherVersion[id]; found && i > 0 {
+				data = other
 			}
 			files.write(id, 7, []byte(data), false)
 		}
@@ -305,8 +316,9 @@ func TestVolumeScrubRepair(t *testing.T) {
 		return output.String()
 	}
 
-	// 1 is damaged on one replica, 2 on two, 3 on all. Of 4 the others have another version.
-	damage(replicas[0], 1, 2, 3, 4)
+	// 1 is damaged on one replica, 2 on two, 3 on all. Of 4 and 5 the others have another
+	// version, which is as long for 5.
+	damage(replicas[0], 1, 2, 3, 4, 5)
 	damage(replicas[1], 2, 3)
 	damage(replicas[2], 3)
 
@@ -315,11 +327,12 @@ func TestVolumeScrubRepair(t *testing.T) {
 	}
 	output := scrub("-repair")
 	for _, want := range []string{
-		"volume 5 on " + nodes[0].Id + ": repaired 2 of 4 damaged needles",
+		"volume 5 on " + nodes[0].Id + ": repaired 2 of 5 damaged needles",
 		": repaired 1 of 2 damaged needles",
 		": repaired 0 of 1 damaged needles",
-		"Repaired 3 of 7 damaged needles",
-		"has another one, of size",
+		"Repaired 3 of 8 damaged needles",
+		"has another version of it, of size",
+		"the other record may be another version of it",
 		"A vacuum drops the needles that are still damaged.",
 	} {
 		if !strings.Contains(output, want) {
@@ -330,10 +343,10 @@ func TestVolumeScrubRepair(t *testing.T) {
 		for id := uint64(1); id <= 6; id++ {
 			want := content(id)
 			switch {
-			case id == 3, id == 4 && i == 0:
+			case id == 3, i == 0 && otherVersion[id] != "":
 				want = "damaged"
-			case id == 4:
-				want = "another version of it"
+			case otherVersion[id] != "":
+				want = otherVersion[id]
 			}
 			if got := read(v, id); got != want {
 				t.Errorf("replica %d, needle %d: read %q, want %q", i, id, got, want)
@@ -342,13 +355,13 @@ func TestVolumeScrubRepair(t *testing.T) {
 	}
 
 	// What is repaired is not repaired again, though its old record is still there.
-	if output := scrub("-repair"); !strings.Contains(output, "Repaired 0 of 4 damaged needles") {
+	if output := scrub("-repair"); !strings.Contains(output, "Repaired 0 of 5 damaged needles") {
 		t.Errorf("a second -repair: %s", output)
 	}
 
-	damage(replicas[0], 5)
+	damage(replicas[0], 6)
 	replicas[0].RestoreMarks(true, false)
-	if output := scrub("-repair"); !strings.Contains(output, "the volume takes no needle") || !strings.Contains(output, "read only") || read(replicas[0], 5) != "damaged" {
+	if output := scrub("-repair"); !strings.Contains(output, "the volume takes no needle") || !strings.Contains(output, "read only") || read(replicas[0], 6) != "damaged" {
 		t.Errorf("-repair of a volume that is read-only: %s", output)
 	}
 	if err := (&commandVolumeScrub{}).Do([]string{"-repair", "-markBrokenReadonly"}, commandEnv, &bytes.Buffer{}); err == nil {

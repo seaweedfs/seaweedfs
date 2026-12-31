@@ -149,11 +149,11 @@ func (d *DamagedNeedle) Error() string { return d.err.Error() }
 func (v *Volume) ReadsRecordOf(d *DamagedNeedle) bool {
 	v.dataFileAccessLock.RLock()
 	defer v.dataFileAccessLock.RUnlock()
-	if v.UnavailableError() != nil {
+	if v.nm == nil || v.UnavailableError() != nil {
 		return false
 	}
 	nv, found, err := v.lookup(d.Id)
-	return err == nil && found && nv.Offset == d.offset && nv.Size == d.Size
+	return err == nil && found && !nv.Size.IsDeleted() && nv.Offset == d.offset && nv.Size == d.Size
 }
 
 func (s *volumeScrub) run() (int64, []error) {

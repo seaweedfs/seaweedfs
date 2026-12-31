@@ -18,6 +18,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func init() {
@@ -254,7 +256,6 @@ func (c *commandVolumeScrub) repairVolume(addr pb.ServerAddress, damaged []*volu
 	for _, n := range damaged {
 		left = append(left, unrepairedNeedle{BrokenNeedle: n})
 	}
-	vcd := &volumeCheckDisk{commandEnv: c.env, writer: io.Discard}
 	for _, replica := range replicas {
 		source := pb.NewServerAddressFromDataNode(replica.location.dataNode)
 		if source == addr {
@@ -263,27 +264,9 @@ func (c *commandVolumeScrub) repairVolume(addr pb.ServerAddress, damaged []*volu
 		if len(left) == 0 {
 			break
 		}
-		index := needle_map.NewMemDb()
-		defer index.Close()
-		indexErr := vcd.readIndexDatabase(index, replica.info.Collection, replica.info.Id, source)
-		var next []unrepairedNeedle
-		for i, n := range left {
-			var blob []byte
-			sourceErr := indexErr
-			if sourceErr == nil {
-				blob, sourceErr = c.intactBlob(vcd, source, replica.info, index, n.BrokenNeedle)
-			}
-			if sourceErr != nil {
-				n.reasons = append(n.reasons, fmt.Sprintf("%s: %v", source, sourceErr))
-				next = append(next, n)
-				continue
-			}
-			if err := vcd.writeNeedleBlobToTarget(addr, n.VolumeId, needle_map.NeedleValue{Key: types.NeedleId(n.NeedleId), Size: types.Size(n.Size)}, blob); err != nil {
-				// a volume that does not take one needle does not take the others either
-				return append(next, left[i:]...), fmt.Errorf("the volume takes no needle: %w", err)
-			}
+		if left, err = c.repairFrom(source, replica.info, addr, left); err != nil {
+			return left, err
 		}
-		left = next
 	}
 	for i := range left {
 		if left[i].reasons == nil {
@@ -293,26 +276,62 @@ func (c *commandVolumeScrub) repairVolume(addr pb.ServerAddress, damaged []*volu
 	return left, nil
 }
 
-// intactBlob reads the record of a needle from a replica, and checks it: the replica may
-// have it damaged, too.
-func (c *commandVolumeScrub) intactBlob(vcd *volumeCheckDisk, source pb.ServerAddress, volume *master_pb.VolumeInformationMessage, index *needle_map.MemDb, d *volume_server_pb.BrokenNeedle) ([]byte, error) {
+// repairFrom is repairVolume with one replica to take the needles from.
+func (c *commandVolumeScrub) repairFrom(source pb.ServerAddress, volume *master_pb.VolumeInformationMessage, addr pb.ServerAddress, damaged []unrepairedNeedle) (left []unrepairedNeedle, err error) {
+	vcd := &volumeCheckDisk{commandEnv: c.env, writer: io.Discard}
+	index := needle_map.NewMemDb()
+	defer index.Close()
+	indexErr := vcd.readIndexDatabase(index, volume.Collection, volume.Id, source)
+	for i, n := range damaged {
+		needleErr := indexErr
+		var record []byte
+		if needleErr == nil {
+			record, needleErr = c.intactRecord(vcd, source, volume, index, n.BrokenNeedle)
+		}
+		if needleErr == nil {
+			err := operation.WithVolumeServerClient(false, addr, c.env.option.GrpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
+				_, err := client.WriteNeedleBlob(context.Background(), &volume_server_pb.WriteNeedleBlobRequest{
+					VolumeId: n.VolumeId, NeedleId: n.NeedleId, Size: n.Size, NeedleBlob: record, Repair: true,
+				})
+				return err
+			})
+			if err == nil {
+				continue
+			}
+			// The volume server decides whether the needle is still the damaged one, and
+			// whether this is the same needle: writes and deletes go on meanwhile.
+			if status.Code(err) != codes.FailedPrecondition {
+				// a volume that does not take one needle does not take the others either
+				return append(left, damaged[i:]...), fmt.Errorf("the volume takes no needle: %w", err)
+			}
+			needleErr = errors.New(status.Convert(err).Message())
+		}
+		n.reasons = append(n.reasons, fmt.Sprintf("%s: %v", source, needleErr))
+		left = append(left, n)
+	}
+	return left, nil
+}
+
+// intactRecord reads the record of a needle from a replica, and checks it: the replica
+// may have it damaged, too.
+func (c *commandVolumeScrub) intactRecord(vcd *volumeCheckDisk, source pb.ServerAddress, volume *master_pb.VolumeInformationMessage, index *needle_map.MemDb, d *volume_server_pb.BrokenNeedle) ([]byte, error) {
 	value, found := index.Get(types.NeedleId(d.NeedleId))
 	if !found || value.Size.IsDeleted() {
 		return nil, errors.New("does not have it")
 	}
 	if int32(value.Size) != d.Size {
-		return nil, fmt.Errorf("has another one, of size %d and not %d", value.Size, d.Size)
+		return nil, fmt.Errorf("has another version of it, of size %d and not %d", value.Size, d.Size)
 	}
-	blob, err := vcd.readSourceNeedleBlob(source, d.VolumeId, *value)
+	record, err := vcd.readSourceNeedleBlob(source, d.VolumeId, *value)
 	if err != nil {
 		return nil, err
 	}
 	n := new(needle.Needle)
-	if err := n.ReadBytes(blob, value.Offset.ToActualOffset(), value.Size, needle.Version(volume.Version)); err != nil {
+	if err := n.ReadBytes(record, value.Offset.ToActualOffset(), value.Size, needle.Version(volume.Version)); err != nil {
 		return nil, err
 	}
 	if n.Id != types.NeedleId(d.NeedleId) {
 		return nil, fmt.Errorf("has the record of needle %d in its place", n.Id)
 	}
-	return blob, nil
+	return record, nil
 }

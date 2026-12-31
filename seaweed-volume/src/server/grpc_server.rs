@@ -3370,14 +3370,22 @@ impl VolumeServer for VolumeGrpcService {
         };
 
         let disk = vol.disk();
-        let write = move || vol.write_needle_blob_and_index(needle_id, &req.needle_blob, size);
+        let write = move || match req.repair {
+            true => vol.repair_needle(needle_id, &req.needle_blob, size),
+            false => vol.write_needle_blob_and_index(needle_id, &req.needle_blob, size),
+        };
         let written = disk_io::append(disk, write).await;
-        written.unwrap_or_else(|e| Err(e.into())).map_err(|e| {
-            failed_write(Status::internal(format!(
-                "write blob needle {} size {}: {}",
-                needle_id.0, size.0, e
-            )))
-        })?;
+        written
+            .unwrap_or_else(|e| Err(e.into()))
+            .map_err(|e| match e {
+                VolumeError::NotRepaired(_) => {
+                    failed_write(Status::failed_precondition(e.to_string()))
+                }
+                e => failed_write(Status::internal(format!(
+                    "write blob needle {} size {}: {}",
+                    needle_id.0, size.0, e
+                ))),
+            })?;
 
         Ok(Response::new(volume_server_pb::WriteNeedleBlobResponse {}))
     }
@@ -16629,7 +16637,7 @@ mod tests {
                 volume_id: 1,
                 needle_id: 11,
                 size: -100,
-                needle_blob: vec![],
+                ..Default::default()
             }))
             .await
             .expect_err("negative size must be rejected");

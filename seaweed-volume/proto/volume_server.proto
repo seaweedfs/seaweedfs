@@ -426,6 +426,10 @@ message WriteNeedleBlobRequest {
     uint64 needle_id = 2;
     int32 size = 3;
     bytes needle_blob = 4;
+    // write only in the place of a damaged record of the same needle. It fails with
+    // FAILED_PRECONDITION if the needle is not damaged anymore, was deleted or written
+    // again, or if the blob may be another version of it.
+    bool repair = 5;
 }
 message WriteNeedleBlobResponse {
 }

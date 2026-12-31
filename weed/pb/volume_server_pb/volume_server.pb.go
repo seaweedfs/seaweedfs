@@ -3018,11 +3018,15 @@ func (x *ReadNeedleMetaResponse) GetAppendAtNs() uint64 {
 }
 
 type WriteNeedleBlobRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	VolumeId      uint32                 `protobuf:"varint,1,opt,name=volume_id,json=volumeId,proto3" json:"volume_id,omitempty"`
-	NeedleId      uint64                 `protobuf:"varint,2,opt,name=needle_id,json=needleId,proto3" json:"needle_id,omitempty"`
-	Size          int32                  `protobuf:"varint,3,opt,name=size,proto3" json:"size,omitempty"`
-	NeedleBlob    []byte                 `protobuf:"bytes,4,opt,name=needle_blob,json=needleBlob,proto3" json:"needle_blob,omitempty"`
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	VolumeId   uint32                 `protobuf:"varint,1,opt,name=volume_id,json=volumeId,proto3" json:"volume_id,omitempty"`
+	NeedleId   uint64                 `protobuf:"varint,2,opt,name=needle_id,json=needleId,proto3" json:"needle_id,omitempty"`
+	Size       int32                  `protobuf:"varint,3,opt,name=size,proto3" json:"size,omitempty"`
+	NeedleBlob []byte                 `protobuf:"bytes,4,opt,name=needle_blob,json=needleBlob,proto3" json:"needle_blob,omitempty"`
+	// write only in the place of a damaged record of the same needle. It fails with
+	// FAILED_PRECONDITION if the needle is not damaged anymore, was deleted or written
+	// again, or if the blob may be another version of it.
+	Repair        bool `protobuf:"varint,5,opt,name=repair,proto3" json:"repair,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3083,6 +3087,13 @@ func (x *WriteNeedleBlobRequest) GetNeedleBlob() []byte {
 		return x.NeedleBlob
 	}
 	return nil
+}
+
+func (x *WriteNeedleBlobRequest) GetRepair() bool {
+	if x != nil {
+		return x.Repair
+	}
+	return false
 }
 
 type WriteNeedleBlobResponse struct {
@@ -7681,13 +7692,14 @@ const file_volume_server_proto_rawDesc = "" +
 	"\x03crc\x18\x03 \x01(\rR\x03crc\x12\x10\n" +
 	"\x03ttl\x18\x04 \x01(\tR\x03ttl\x12 \n" +
 	"\fappend_at_ns\x18\x05 \x01(\x04R\n" +
-	"appendAtNs\"\x87\x01\n" +
+	"appendAtNs\"\x9f\x01\n" +
 	"\x16WriteNeedleBlobRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\rR\bvolumeId\x12\x1b\n" +
 	"\tneedle_id\x18\x02 \x01(\x04R\bneedleId\x12\x12\n" +
 	"\x04size\x18\x03 \x01(\x05R\x04size\x12\x1f\n" +
 	"\vneedle_blob\x18\x04 \x01(\fR\n" +
-	"needleBlob\"\x19\n" +
+	"needleBlob\x12\x16\n" +
+	"\x06repair\x18\x05 \x01(\bR\x06repair\"\x19\n" +
 	"\x17WriteNeedleBlobResponse\"6\n" +
 	"\x15ReadAllNeedlesRequest\x12\x1d\n" +
 	"\n" +

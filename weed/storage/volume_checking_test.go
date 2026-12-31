@@ -2,6 +2,7 @@ package storage
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -824,8 +825,8 @@ func TestScrubTellsWhichDamagedNeedlesAreRead(t *testing.T) {
 	}
 
 	for _, id := range []uint64{1, 2} {
-		if err := v.WriteNeedleBlob(types.NeedleId(id), blobs[id], needles[id].Size); err != nil {
-			t.Fatalf("write needle %d again: %v", id, err)
+		if err := v.RepairNeedle(types.NeedleId(id), blobs[id], needles[id].Size); err != nil {
+			t.Fatalf("repair needle %d: %v", id, err)
 		}
 		n := &needle.Needle{Id: types.NeedleId(id)}
 		if _, err := v.readNeedle(n, nil, nil); err != nil || !bytes.Equal(n.Data, needles[id].Data) {
@@ -836,4 +837,144 @@ func TestScrubTellsWhichDamagedNeedlesAreRead(t *testing.T) {
 	if damaged, read := scrub(); fmt.Sprint(damaged, read) != "[1 2 3 4] []" {
 		t.Fatalf("after the repair: damaged records of needles %v, those that are read %v; want the old records only", damaged, read)
 	}
+}
+
+// The index of a volume can have the delete marker of a needle, which is a record, too.
+// Nobody reads that.
+func TestReadsRecordOfADeletedNeedle(t *testing.T) {
+	for _, kind := range []NeedleMapKind{NeedleMapInMemory, NeedleMapLevelDb} {
+		dir := t.TempDir()
+		v, err := NewVolume(dir, dir, "", 1, kind, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+		if err != nil {
+			t.Fatalf("volume creation: %v", err)
+		}
+		if _, _, _, err := v.writeNeedle2(newRandomNeedle(1), true, false, false); err != nil {
+			t.Fatal(err)
+		}
+		marker, _, err := v.DataBackend.GetStat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := v.deleteNeedle2(&needle.Needle{Id: 1}, false); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := v.DataBackend.WriteAt([]byte{0xff}, marker+types.CookieSize); err != nil {
+			t.Fatal(err)
+		}
+		syncVolumeFiles(t, v)
+		errs := scrubVolumeErrors(t, v)
+		if len(errs) != 1 {
+			t.Fatalf("scrub: %v, want the delete marker reported", errs)
+		}
+		if d, ok := errs[0].(*DamagedNeedle); !ok || v.ReadsRecordOf(d) {
+			t.Errorf("needle map %d: %v is taken for the record of a needle that is read", kind, errs[0])
+		}
+		v.Close()
+		if d, ok := errs[0].(*DamagedNeedle); !ok || v.ReadsRecordOf(d) {
+			t.Error("a closed volume has the record of a needle that is read")
+		}
+	}
+}
+
+// A repair is asked for some time after the scrub that found the damage. It takes the
+// place of the damaged record of the same needle only.
+func TestRepairNeedle(t *testing.T) {
+	const content, asLong, longer = "the content of the needle", "the CONTENT of the needle", "other content of another length"
+	newNeedle := func(data string) *needle.Needle {
+		return &needle.Needle{Id: 1, Cookie: 7, Data: []byte(data), Checksum: needle.NewCRC([]byte(data))}
+	}
+	for _, tc := range []struct {
+		name    string
+		prepare func(t *testing.T, v *Volume, record []byte, flip func(at int))
+		refused string // "" for a needle that is repaired
+	}{
+		{"data", func(t *testing.T, v *Volume, record []byte, flip func(at int)) { flip(types.NeedleHeaderSize + 4) }, ""},
+		{"checksum", func(t *testing.T, v *Volume, record []byte, flip func(at int)) {
+			flip(types.NeedleHeaderSize + int(sizeInHeader(t, record)))
+		}, ""},
+		{"id", func(t *testing.T, v *Volume, record []byte, flip func(at int)) { flip(types.CookieSize) }, ""},
+		{"size", func(t *testing.T, v *Volume, record []byte, flip func(at int)) { flip(types.NeedleHeaderSize - 1) }, ""},
+		{"not damaged", func(t *testing.T, v *Volume, record []byte, flip func(at int)) {}, "it is not damaged"},
+		{"deleted", func(t *testing.T, v *Volume, record []byte, flip func(at int)) {
+			flip(types.NeedleHeaderSize + 4)
+			if _, err := v.deleteNeedle2(newNeedle(""), false); err != nil {
+				t.Fatal(err)
+			}
+		}, "it was deleted"},
+		{"written again", func(t *testing.T, v *Volume, record []byte, flip func(at int)) {
+			flip(types.NeedleHeaderSize + 4)
+			if _, _, _, err := v.writeNeedle2(newNeedle(longer), true, false, false); err != nil {
+				t.Fatal(err)
+			}
+		}, "it was written again"},
+		{"another version", func(t *testing.T, v *Volume, record []byte, flip func(at int)) {
+			if _, _, _, err := v.writeNeedle2(newNeedle(asLong), true, false, false); err != nil {
+				t.Fatal(err)
+			}
+			flip(types.NeedleHeaderSize + 4)
+		}, "may be another version"},
+		{"both damaged", func(t *testing.T, v *Volume, record []byte, flip func(at int)) {
+			flip(types.NeedleHeaderSize + 4)
+			record[types.NeedleHeaderSize+5] ^= 1
+		}, "the other record is damaged, too"},
+		{"no record", func(t *testing.T, v *Volume, record []byte, flip func(at int)) {
+			if err := v.nm.Put(1, types.ToOffset(1024*1024), sizeInHeader(t, record)); err != nil {
+				t.Fatal(err)
+			}
+		}, "the volume ends before its record"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+			if err != nil {
+				t.Fatalf("volume creation: %v", err)
+			}
+			defer v.Close()
+			n := newNeedle(content)
+			if _, _, _, err := v.writeNeedle2(n, true, false, false); err != nil {
+				t.Fatal(err)
+			}
+			nv, _ := v.nm.Get(1)
+			record, err := v.ReadNeedleBlob(nv.Offset.ToActualOffset(), nv.Size)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.prepare(t, v, record, func(at int) {
+				nv, _ := v.nm.Get(1)
+				b := make([]byte, 1)
+				if _, err := v.DataBackend.ReadAt(b, nv.Offset.ToActualOffset()+int64(at)); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := v.DataBackend.WriteAt([]byte{b[0] ^ 1}, nv.Offset.ToActualOffset()+int64(at)); err != nil {
+					t.Fatal(err)
+				}
+			})
+			before, _ := v.nm.Get(1)
+
+			err = v.RepairNeedle(1, record, n.Size)
+			if tc.refused != "" {
+				if !errors.Is(err, ErrNotRepaired) || !strings.Contains(err.Error(), tc.refused) {
+					t.Errorf("got %v, want it refused: %s", err, tc.refused)
+				}
+				if after, _ := v.nm.Get(1); *after != *before {
+					t.Errorf("the index has %v now, and had %v", after, before)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			read := &needle.Needle{Id: 1}
+			if _, err := v.readNeedle(read, nil, nil); err != nil || string(read.Data) != content {
+				t.Errorf("read %q, %v", read.Data, err)
+			}
+		})
+	}
+}
+
+func sizeInHeader(t *testing.T, record []byte) types.Size {
+	t.Helper()
+	n := new(needle.Needle)
+	n.ParseNeedleHeader(record)
+	return n.Size
 }
