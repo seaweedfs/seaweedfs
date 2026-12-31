@@ -126,6 +126,12 @@ func (s3a *S3ApiServer) GetObjectAclHandler(w http.ResponseWriter, r *http.Reque
 		objectOwner = amzAccountId
 	}
 
+	// With ACLs disabled, the bucket owner has every object and the stored ACL no effect.
+	grants := GetAcpGrants(entry.Extended)
+	if bucketConfig, errCode := s3a.getBucketConfig(bucket); errCode == s3err.ErrNone && bucketConfig.aclsDisabled() {
+		objectOwner, grants = bucketConfig.aclOwner(), nil
+	}
+
 	objectOwnerDisplayName = s3a.iam.GetAccountNameById(objectOwner)
 
 	// Build ACL response from stored ACL metadata (or the owner's default grant).
@@ -134,7 +140,7 @@ func (s3a *S3ApiServer) GetObjectAclHandler(w http.ResponseWriter, r *http.Reque
 			ID:          objectOwner,
 			DisplayName: objectOwnerDisplayName,
 		},
-		AccessControlList: buildAccessControlList(s3a.iam, GetAcpGrants(entry.Extended), objectOwner, objectOwnerDisplayName),
+		AccessControlList: buildAccessControlList(s3a.iam, grants, objectOwner, objectOwnerDisplayName),
 	}
 
 	writeSuccessResponseXML(w, r, response)
@@ -306,6 +312,9 @@ func (s3a *S3ApiServer) PutObjectAclHandler(w http.ResponseWriter, r *http.Reque
 	grants, errCode := ExtractAcl(r, s3a.iam, bucketOwnership, bucketOwnerId, objectOwner, amzAccountId)
 	if errCode == s3err.ErrNone {
 		errCode = rejectPublicGrants(bucketConfig, grants)
+	}
+	if errCode == s3err.ErrNone && bucketConfig.aclsDisabled() {
+		errCode = s3err.ErrAccessControlListNotSupported
 	}
 	if errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)

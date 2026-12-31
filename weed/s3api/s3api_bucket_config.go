@@ -280,6 +280,22 @@ func (s3a *S3ApiServer) getBucketConfig(bucket string) (*BucketConfig, s3err.Err
 	return config, s3err.ErrNone
 }
 
+// aclsDisabled reports whether BucketOwnerEnforced is set, which leaves the ACLs
+// of the bucket and of its objects without effect. A bucket that has no
+// ownership controls recorded keeps accepting ACLs.
+func (config *BucketConfig) aclsDisabled() bool {
+	return config.Ownership != "" && s3_constants.EffectiveOwnership(config.Ownership) == s3_constants.OwnershipBucketOwnerEnforced
+}
+
+// aclOwner returns the account that owns the bucket, or the one that a bucket
+// without a recorded owner has.
+func (config *BucketConfig) aclOwner() string {
+	if config.Owner == "" {
+		return AccountAdmin.Id
+	}
+	return config.Owner
+}
+
 // newBucketConfigFromEntry builds a BucketConfig from the bucket's filer
 // entry, parsing Entry.Extended / Entry.Content into the cached fields
 // (versioning flag, ACL, owner, object lock, bucket policy, CORS, tags,
@@ -314,7 +330,7 @@ func (s3a *S3ApiServer) newBucketConfigFromEntry(bucket string, entry *filer_pb.
 		if acl, exists := entry.Extended[s3_constants.ExtAmzAclKey]; exists {
 			config.ACL = acl
 			// Parse ACL once and cache public-read status.
-			config.IsPublicRead = !config.PublicAccessBlock.ignoresPublicAcls() && parseAndCachePublicReadStatus(acl)
+			config.IsPublicRead = !config.aclsDisabled() && !config.PublicAccessBlock.ignoresPublicAcls() && parseAndCachePublicReadStatus(acl)
 		}
 		config.Owner = bucketOwnerAccountId(s3a.iam, entry)
 		if identityId, exists := entry.Extended[s3_constants.AmzIdentityId]; exists {

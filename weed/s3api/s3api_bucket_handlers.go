@@ -1144,7 +1144,9 @@ func (s3a *S3ApiServer) GetBucketAclHandler(w http.ResponseWriter, r *http.Reque
 	ownerId := s3a.ownerAccountId(r)
 	var storedGrants []*s3.Grant
 	if bucketConfig, errCode := s3a.getBucketConfig(bucket); errCode == s3err.ErrNone {
-		storedGrants = parseAclGrants(bucketConfig.ACL)
+		if !bucketConfig.aclsDisabled() {
+			storedGrants = parseAclGrants(bucketConfig.ACL)
+		}
 		if bucketConfig.Owner != "" {
 			ownerId = bucketConfig.Owner
 		}
@@ -1198,6 +1200,9 @@ func (s3a *S3ApiServer) PutBucketAclHandler(w http.ResponseWriter, r *http.Reque
 	grants, errCode := ExtractAcl(r, s3a.iam, bucketOwnership, bucketOwnerId, ownerId, aclAccountId)
 	if errCode == s3err.ErrNone {
 		errCode = rejectPublicGrants(bucketConfig, grants)
+	}
+	if errCode == s3err.ErrNone && bucketConfig.aclsDisabled() {
+		errCode = s3err.ErrAccessControlListNotSupported
 	}
 	if errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
@@ -1575,6 +1580,16 @@ func (s3a *S3ApiServer) PutBucketOwnershipControls(w http.ResponseWriter, r *htt
 	case s3_constants.OwnershipBucketOwnerPreferred:
 	case s3_constants.OwnershipBucketOwnerEnforced:
 		printOwnership = false
+		// This disables ACLs. As in S3, that of the bucket must not give others access
+		// any more: the admin decides on that, not the change of this setting.
+		config, errCode := s3a.getBucketConfig(bucket)
+		if errCode == s3err.ErrNone && !config.aclsDisabled() && grantsOthers(parseAclGrants(config.ACL), config.aclOwner()) {
+			errCode = s3err.ErrInvalidBucketAclWithObjectOwnership
+		}
+		if errCode != s3err.ErrNone {
+			s3err.WriteErrorResponse(w, r, errCode)
+			return
+		}
 	default:
 		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
 		return

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -395,6 +396,13 @@ func buildAccessControlList(accountManager AccountManager, grants []*s3.Grant, o
 		acl.Grant = append(acl.Grant, localGrant)
 	}
 	return acl
+}
+
+// grantsOthers reports whether grants name anyone but the owner.
+func grantsOthers(grants []*s3.Grant, ownerId string) bool {
+	return slices.ContainsFunc(grants, func(grant *s3.Grant) bool {
+		return grant != nil && grant.Grantee != nil && aws.StringValue(grant.Grantee.ID) != ownerId
+	})
 }
 
 // GetAcpGrants return grants parsed from entry
