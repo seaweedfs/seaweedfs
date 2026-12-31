@@ -568,24 +568,29 @@ const RoleSourceStaticConfig = "static-config"
 // must be the one the session carries. It runs for every session carrying a
 // role ID, whatever policies the session embeds — the policies a session
 // embeds are the ones its role had, and outlive the role otherwise. A session
-// issued before role IDs were recorded carries none and is not bound. It
-// returns the role it checked, nil for an unbound session.
+// issued before role IDs were recorded, or without the role being resolved,
+// carries none and is not bound. It returns the role of the session, whose
+// inline policies hold for an unbound one as well, and nil if it has none.
 func (m *IAMManager) checkSessionRoleBinding(ctx context.Context, sessionInfo *sts.SessionInfo) (*RoleDefinition, error) {
-	if sessionInfo == nil || sessionInfo.RoleId == "" {
+	if sessionInfo == nil || sts.IsClaimBasedPolicyRoleArn(sessionInfo.RoleArn) {
 		return nil, nil
 	}
 	roleName := utils.ExtractRoleNameFromArn(sessionInfo.RoleArn)
 	if roleName == "" {
 		return nil, nil
 	}
+	bound := sessionInfo.RoleId != ""
 	role, err := m.roleStore.GetRole(ctx, m.getFilerAddress(), roleName)
 	if errors.Is(err, ErrRoleNotFound) {
+		if !bound {
+			return nil, nil
+		}
 		return nil, fmt.Errorf("session was issued for role %s, which no longer exists", roleName)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("resolve role %s for session: %w", roleName, err)
 	}
-	if role.RoleId != sessionInfo.RoleId {
+	if bound && role.RoleId != sessionInfo.RoleId {
 		return nil, fmt.Errorf("session was issued for an earlier role named %s", roleName)
 	}
 	return role, nil
@@ -1627,10 +1632,11 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 	// We always try to validate with the internal STS service first if it's a SeaweedFS token.
 	// This ensures that session policies embedded in the token are correctly extracted and enforced.
 	var sessionInfo *sts.SessionInfo
-	// boundRole is the role a session carrying a role ID was checked against;
-	// its policies are the ones evaluated, so the check and the evaluation
-	// see one definition even if the role is replaced in between.
-	var boundRole *RoleDefinition
+	// sessionRole is the role of the session, the one that a session carrying a
+	// role ID was checked against; its policies are the ones evaluated, so the
+	// check and the evaluation see one definition even if the role is replaced
+	// in between.
+	var sessionRole *RoleDefinition
 	if request.SessionToken != "" {
 		// Parse unverified to check issuer
 		parsed, _, err := new(jwt.Parser).ParseUnverified(request.SessionToken, jwt.MapClaims{})
@@ -1663,7 +1669,7 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 					return false, fmt.Errorf("session has been revoked")
 				}
 			}
-			if boundRole, err = m.checkSessionRoleBinding(ctx, sessionInfo); err != nil {
+			if sessionRole, err = m.checkSessionRoleBinding(ctx, sessionInfo); err != nil {
 				return false, err
 			}
 		}
@@ -1726,7 +1732,7 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 		}
 		// A session carries the names of its role's attached policies, and not
 		// that there are inline ones.
-		role := boundRole
+		role := sessionRole
 		if len(policies) == 0 {
 			// Extract role name from principal ARN
 			roleName := utils.ExtractRoleNameFromPrincipal(request.Principal)
@@ -1751,7 +1757,7 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 				policies = user.GetPolicyNames()
 			} else {
 				// Get role definition
-				roleDef := boundRole
+				roleDef := sessionRole
 				if roleDef == nil || roleDef.RoleName != roleName {
 					roleDef, err = m.roleStore.GetRole(ctx, m.getFilerAddress(), roleName)
 					if err != nil {

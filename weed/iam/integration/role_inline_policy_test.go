@@ -3,6 +3,7 @@ package integration
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
@@ -73,6 +74,44 @@ func TestInlinePoliciesOfARole(t *testing.T) {
 		assert.True(t, denied("s3:GetObject", secret), "and over a bucket policy")
 		assert.False(t, denied("s3:GetObject", public))
 	}
+}
+
+// The inline policies hold for a session that carries no role ID too: one issued
+// before the IDs were recorded, for a role without one, or by the Iceberg catalog.
+func TestInlinePoliciesForASessionWithoutARoleID(t *testing.T) {
+	ctx := context.Background()
+	m := setupIntegratedIAMSystem(t)
+	const resource, principal = "arn:aws:s3:::bucket/key", "arn:aws:sts::000000000000:assumed-role/S3ReadOnlyRole/old"
+	session := func(roleName string) string {
+		sessionId, err := sts.GenerateSessionId()
+		require.NoError(t, err)
+		token, err := m.stsService.GetTokenGenerator().GenerateJWTWithClaims(sts.NewSTSSessionClaims(sessionId, m.stsService.Config.Issuer, time.Now().Add(time.Hour)).
+			WithSessionName("old").
+			WithRoleInfo("arn:aws:iam::role/"+roleName, principal, principal))
+		require.NoError(t, err)
+		return token
+	}
+	check := func(roleName string) (allowed, denied bool) {
+		t.Helper()
+		token, carried := session(roleName), []string{"S3ReadOnlyPolicy"}
+		allowed, err := m.IsActionAllowed(ctx, &ActionRequest{Principal: principal, Action: "s3:GetObject", Resource: resource, SessionToken: token, PolicyNames: carried})
+		require.NoError(t, err)
+		denied, err = m.IsPrincipalActionExplicitlyDenied(ctx, principal, "s3:GetObject", resource, carried, token, nil)
+		require.NoError(t, err)
+		return allowed, denied
+	}
+
+	allowed, denied := check("S3ReadOnlyRole")
+	assert.True(t, allowed && !denied, "without an inline policy")
+	require.NoError(t, m.UpdateRole(ctx, "S3ReadOnlyRole", func(role *RoleDefinition) (*RoleDefinition, error) {
+		role.InlinePolicies = map[string]*policy.PolicyDocument{"none": statementPolicy("Deny", "s3:*", "*")}
+		return role, nil
+	}))
+	allowed, denied = check("S3ReadOnlyRole")
+	assert.True(t, !allowed && denied, "with an inline Deny")
+
+	allowed, denied = check("DeletedRole")
+	assert.True(t, allowed && !denied, "a session that is not bound to its role outlives it")
 }
 
 // A role that has nothing but inline policies has the rights they give, and no
