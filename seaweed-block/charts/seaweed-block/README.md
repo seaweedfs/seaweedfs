@@ -18,7 +18,7 @@ Use generated values for the supported alpha install path: run
 the images, as in
 [the Kubernetes quick start](../../docs/quickstart-kubernetes.md#step-1--generate-helm-values).
 Without `--image` and `--csi-image` both images get the tag `alpha`, which is an
-older line: set both to `v1.2.2`.
+older line: set both to `v1.2.3`.
 It reads the live Kubernetes nodes and writes the node names/IPs that the
 launcher uses for placement. On a single-node lab it keeps loopback/local-consumer
 mode; on a multi-node lab it switches to non-loopback iSCSI with CHAP. For the
@@ -37,7 +37,7 @@ are the rendered ones: each `blockNodes[]` entry's `serverID`, or its `name`
 when no `serverID` is set.
 
 Set `TAG` to the release you checked out (the chart and the images must be the
-same release), for example `TAG=v1.2.1`:
+same release), for example `TAG=v1.2.3`:
 
 ```bash
 sw-block ops generate-helm-values --out values.day1.yaml \

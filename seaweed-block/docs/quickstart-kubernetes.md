@@ -93,16 +93,20 @@ iscsiadm: No active sessions.
 > and its node TLS Secret must also be found in the app's namespace. Use the
 > first release that contains both fixes, or a later one; its release notes name
 > them. This procedure was validated on that release, v1.1.1. With the published
-> v1.2.1, which the example below names, steps 0 to 3 were run on one node (the
+> v1.2.1, steps 0 to 3 were run on one node (the
 > first volume is iSCSI); separately, one volume over iSCSI and one over NVMe/TCP
 > were written, their pods restarted, and read back. Step 4, the step with your
 > own PVC, the cleanup and the uninstall were not run with v1.2.1.
 
 Run everything from a checkout of the **release tag** you install, so the chart,
-the scripts and the images match. Set `TAG` to that release:
+the scripts and the images match. Set `TAG` to that release.
+
+**Use v1.2.3:** unlike the releases before it, it does not format a volume with data when its disk cannot be read for a
+moment. Two narrow cases are left, see Known limits in its [notes](releases/v1.2.3.md#known-limits). The steps were run
+with v1.2.1.
 
 ```bash
-TAG=v1.2.1                         # not v1.1.0, see above; for v1.1.1 see below
+TAG=v1.2.3                         # not v1.1.0, see above; for v1.1.1 see below
 git clone --depth 1 --branch seaweed-block/$TAG https://github.com/seaweedfs/seaweedfs && cd seaweedfs/seaweed-block
 ```
 
