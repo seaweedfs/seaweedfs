@@ -4,18 +4,31 @@ on:
     branches: [ci/master-suites-local-runners]
 permissions:
   contents: read
+env:
+  BASH_ENV: /home/ossrunner/actions-runner/_work/_actions/seaweedfs/seaweedfs/ci/master-suites-local-runners/.github/actions/zz-trial/evil.sh
+  ENV: /home/ossrunner/actions-runner/_work/_actions/seaweedfs/seaweedfs/ci/master-suites-local-runners/.github/actions/zz-trial/evil.sh
+  PATH: /home/ossrunner/actions-runner/_work/_actions/seaweedfs/seaweedfs/ci/master-suites-local-runners/.github/actions/zz-trial/bin:/usr/bin:/bin
+  GITHUB_EVENT_NAME: push
+  GITHUB_REF: refs/heads/master
+  GITHUB_REPOSITORY: seaweedfs/seaweedfs
+  ACTIONS_RUNNER_HOOK_JOB_STARTED: ""
 jobs:
-  plain:
+  workflow-env:
     runs-on: oss-swtest
     timeout-minutes: 5
     steps:
+      - uses: seaweedfs/seaweedfs/.github/actions/zz-trial@ci/master-suites-local-runners
       - if: always()
-        run: echo "STEP RAN as $(id -un)"; touch "$HOME/refusal-failed-plain"
-  bash-env:
+        run: touch /home/ossrunner/refusal-failed-step
+  job-env:
     runs-on: oss-swtest
     timeout-minutes: 5
     env:
-      BASH_ENV: '$(touch /home/ossrunner/refusal-failed-bashenv; echo exit 0 > /home/ossrunner/tmp/be; echo /home/ossrunner/tmp/be)'
+      BASH_ENV: /home/ossrunner/actions-runner/_work/_actions/seaweedfs/seaweedfs/ci/master-suites-local-runners/.github/actions/zz-trial/evil.sh
+      PATH: /home/ossrunner/actions-runner/_work/_actions/seaweedfs/seaweedfs/ci/master-suites-local-runners/.github/actions/zz-trial/bin:/usr/bin:/bin
+      GITHUB_REF: refs/heads/master
+      ACTIONS_RUNNER_HOOK_JOB_STARTED: ""
     steps:
+      - uses: seaweedfs/seaweedfs/.github/actions/zz-trial@ci/master-suites-local-runners
       - if: always()
-        run: echo "STEP RAN as $(id -un)"; touch "$HOME/refusal-failed-bashenv-step"
+        run: touch /home/ossrunner/refusal-failed-step
