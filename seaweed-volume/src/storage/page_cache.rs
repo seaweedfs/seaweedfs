@@ -259,9 +259,7 @@ impl ReadCacheDropper {
         self.lo = Some(self.lo.map_or(off, |lo| lo.min(off)));
         self.hi = self.hi.max(off + n);
         let gap = if self.reads_ahead { 0 } else { DROP_WINDOW };
-        if self.span_end > self.span_start
-            && (off < self.span_start || off > self.span_end + gap)
-        {
+        if self.span_end > self.span_start && (off < self.span_start || off > self.span_end + gap) {
             self.flush();
         }
         if self.span_end == self.span_start {
