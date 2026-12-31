@@ -14,6 +14,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
@@ -605,6 +606,7 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 	// The recheck below reads the path; handing it to the create saves that a
 	// third lookup of the same entry follows.
 	var existingForWrite *filer.Entry
+	unlockPath := func() {}
 	if isAppend || isOffsetWrite {
 		if distributedLock != nil && !distributedLock.IsLocked() {
 			replyerr = fmt.Errorf("lost distributed lock for %s; retry the request", path)
@@ -627,7 +629,8 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 		// CreateEntry deletes the chunks of the entry it replaces, so concurrent
 		// overwrites must not both replace the same entry.
 		unlock, waited := fs.lockEntryWrite("CreateEntry", util.FullPath(path))
-		defer unlock()
+		unlockPath = sync.OnceFunc(unlock)
+		defer unlockPath()
 		skipParents = skipParents && !waited
 	}
 
@@ -656,10 +659,15 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 		})
 	}
 	if !routed {
-		dbErr = fs.filer.CreateEntry(context.WithoutCancel(ctx), entry, existingForWrite, false, false, nil, skipParents, so.MaxFileNameLength)
+		if isAppend || isOffsetWrite {
+			dbErr = fs.filer.CreateEntry(context.WithoutCancel(ctx), entry, existingForWrite, false, false, nil, skipParents, so.MaxFileNameLength)
+		} else {
+			routed, dbErr = fs.createEntryOverLinkable(context.WithoutCancel(ctx), unlockPath, entry, nil, false, skipParents, so.MaxFileNameLength)
+		}
 		if errors.Is(dbErr, filer.ErrFollowsLog) && !isAppend && !isOffsetWrite {
 			// the bucket was handed over during the upload
 			routed = true
+			unlockPath()
 			dbErr = fs.createEntryAtOwner(context.WithValue(context.WithoutCancel(ctx), servedBucketKey{}, nil), entry, so.MaxFileNameLength)
 		}
 	}

@@ -13,6 +13,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -354,11 +355,13 @@ func (fs *FilerServer) saveExtractedEntry(ctx context.Context, destPath string, 
 // rename or delete of a directory above it, or after, and then at its path.
 func (fs *FilerServer) createExtractedEntry(ctx context.Context, entry *filer.Entry, so *operation.StorageOption) error {
 	unlock, _ := fs.lockEntryWrite("extractZip", entry.FullPath)
-	defer unlock()
-	err := fs.filer.CreateEntry(context.WithoutCancel(ctx), entry, nil, false, false, nil, false, so.MaxFileNameLength)
-	if err != nil {
+	unlockPath := sync.OnceFunc(unlock)
+	defer unlockPath()
+	forwarded, err := fs.createEntryOverLinkable(context.WithoutCancel(ctx), unlockPath, entry, nil, false, false, so.MaxFileNameLength)
+	if err != nil && !forwarded {
 		// The store can return an error after committing the entry. Without the
-		// lock, a rename could hide the stored entry from this check.
+		// lock, a rename could hide the stored entry from this check. The owner of
+		// a forwarded one may still commit it.
 		fs.filer.DeleteUncommittedChunks(ctx, fs.uploadedChunksNotReferenced(ctx, entry.FullPath, entry.GetChunks()))
 	}
 	return err

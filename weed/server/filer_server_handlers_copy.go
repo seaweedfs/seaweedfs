@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -225,7 +226,8 @@ func (fs *FilerServer) commitCopiedEntry(ctx context.Context, newEntry, readDstE
 	// The path is not resolved again: the lock covers the request's path, and
 	// the check refuses a destination that became a directory since.
 	unlock, _ := fs.lockEntryWrite("copy", newEntry.FullPath)
-	defer unlock()
+	unlockPath := sync.OnceFunc(unlock)
+	defer unlockPath()
 
 	// The destination may have changed while the chunks were copied.
 	dstEntry, code, err := fs.checkCopyDestination(ctx, newEntry.FullPath, overwrite, preconditions)
@@ -252,7 +254,7 @@ func (fs *FilerServer) commitCopiedEntry(ctx context.Context, newEntry, readDstE
 
 	// Pass o_excl = !overwrite so the default copy refuses to replace an
 	// existing destination, while overwrite=true updates the pre-created target.
-	if err = fs.filer.CreateEntry(ctx, newEntry, dstEntry, !overwrite, false, nil, false, fs.filer.MaxFilenameLength); err != nil {
+	if _, err = fs.createEntryOverLinkable(ctx, unlockPath, newEntry, dstEntry, !overwrite, false, fs.filer.MaxFilenameLength); err != nil {
 		return http.StatusInternalServerError, true, err
 	}
 	return 0, true, nil

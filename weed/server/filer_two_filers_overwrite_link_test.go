@@ -3,6 +3,8 @@ package weed_server
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"sync"
 	"testing"
@@ -10,6 +12,8 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -38,6 +42,21 @@ var plainWrites = []struct {
 		_, err := fs.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{Directory: dir, Entry: updated})
 		return err
 	}},
+	{"HTTP upload", func(ctx context.Context, fs *FilerServer, dir, x string, _ *filer_pb.Entry, chunks []*filer_pb.FileChunk) error {
+		r := httptest.NewRequest(http.MethodPut, dir+"/"+x, nil)
+		_, err, _ := fs.saveMetaData(ctx, r, x, "", &operation.StorageOption{}, 4, nil, chunks, 4, nil)
+		return err
+	}},
+	{"extracted file", func(ctx context.Context, fs *FilerServer, dir, x string, _ *filer_pb.Entry, chunks []*filer_pb.FileChunk) error {
+		return fs.createExtractedEntry(ctx, overwriting(dir, x, chunks), &operation.StorageOption{})
+	}},
+	{"copy", func(ctx context.Context, fs *FilerServer, dir, x string, _ *filer_pb.Entry, chunks []*filer_pb.FileChunk) error {
+		_, _, err := fs.commitCopiedEntry(ctx, overwriting(dir, x, chunks), nil, true, false, copyRequestPreconditions{}, 0)
+		return err
+	}},
+	{"resumable upload", func(ctx context.Context, fs *FilerServer, dir, x string, _ *filer_pb.Entry, chunks []*filer_pb.FileChunk) error {
+		return fs.createEntryAtOwner(ctx, overwriting(dir, x, chunks), 255)
+	}},
 }
 
 func createThrough(ctx context.Context, fs *FilerServer, dir string, entry *filer_pb.Entry) error {
@@ -46,6 +65,11 @@ func createThrough(ctx context.Context, fs *FilerServer, dir string, entry *file
 		err = errors.New(resp.GetError())
 	}
 	return err
+}
+
+func overwriting(dir, x string, chunks []*filer_pb.FileChunk) *filer.Entry {
+	now := time.Now()
+	return &filer.Entry{FullPath: util.NewFullPath(dir, x), Attr: filer.Attr{Mtime: now, Crtime: now, Mode: 0644, FileSize: 4}, Chunks: chunks}
 }
 
 // checkDataLeft deletes the names one by one, and fails when a chunk goes while

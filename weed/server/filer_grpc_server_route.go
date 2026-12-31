@@ -113,6 +113,38 @@ func (fs *FilerServer) linkablesAtOwner(ctx context.Context, fullpath util.FullP
 	return filer.WithLinkableRefused(ctx)
 }
 
+// createEntryOverLinkable is filer.CreateEntry for a caller that has authorized
+// the entry and holds its path until unlock. The write goes to the write owner
+// of the path if it has to (linkablesAtOwner), without this filer's lock.
+func (fs *FilerServer) createEntryOverLinkable(ctx context.Context, unlock func(), entry, existing *filer.Entry, exclusive, skipParents bool, maxFilenameLength uint32) (forwarded bool, err error) {
+	create := func(ctx context.Context) error {
+		return fs.filer.CreateEntry(ctx, entry, existing, exclusive, false, nil, skipParents, maxFilenameLength)
+	}
+	if !fs.ownerSharesStore(entry.FullPath) {
+		return false, create(ctx)
+	}
+	if err = create(filer.WithLinkableRefused(ctx)); !errors.Is(err, filer.ErrReplacesLinkable) {
+		return false, err
+	}
+	unlock()
+	dir, _ := entry.DirAndName()
+	key := entryRouteKey(entry.FullPath)
+	forwarded, err = fs.forwardToWriteOwner(ctx, key, func(owner pb.ServerAddress) error {
+		return fs.callWriteOwner(ctx, false, key, owner, func(client filer_pb.SeaweedFilerClient) error {
+			return filer_pb.CreateEntry(fs.peerContext(ctx), client, &filer_pb.CreateEntryRequest{
+				Directory: dir, Entry: entry.ToProtoEntry(), IsMoved: true, SkipCheckParentDirectory: skipParents, Fsync: filer.SyncWrite(ctx),
+			})
+		})
+	})
+	if forwarded {
+		return true, err
+	}
+	relock, waited := fs.lockEntryWrite("CreateEntry", entry.FullPath)
+	defer relock()
+	skipParents = skipParents && !waited
+	return false, create(ctx)
+}
+
 // forwardDeleteEntry sends the delete to its write owner. handled=false means
 // this filer is the owner and applies it.
 func (fs *FilerServer) forwardDeleteEntry(ctx context.Context, req *filer_pb.DeleteEntryRequest, fullpath util.FullPath) (*filer_pb.DeleteEntryResponse, bool, error) {
