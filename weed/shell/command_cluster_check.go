@@ -66,19 +66,14 @@ func (c *commandClusterCheck) Do(args []string, commandEnv *CommandEnv, writer i
 
 	// collect filers
 	var filers []pb.ServerAddress
-	err = commandEnv.MasterClient.WithClient(context.Background(), false, func(client master_pb.SeaweedClient) error {
-		resp, err := client.ListClusterNodes(context.Background(), &master_pb.ListClusterNodesRequest{
-			ClientType: cluster.FilerType,
-			FilerGroup: *commandEnv.option.FilerGroup,
-		})
-
-		for _, node := range resp.ClusterNodes {
-			filers = append(filers, pb.ServerAddress(node.Address))
-		}
-		return err
-	})
+	filerGroups := make(map[pb.ServerAddress]string)
+	filerNodes, err := commandEnv.listClusterNodes(context.Background(), cluster.FilerType)
 	if err != nil {
 		return
+	}
+	for _, node := range filerNodes {
+		filers = append(filers, pb.ServerAddress(node.Address))
+		filerGroups[pb.ServerAddress(node.Address)] = node.FilerGroup
 	}
 	fmt.Fprintf(writer, "the cluster has %d filers: %+v\n", len(filers), filers)
 
@@ -229,6 +224,9 @@ func (c *commandClusterCheck) Do(args []string, commandEnv *CommandEnv, writer i
 	// check between filers, and need to connect to itself
 	for _, sourceFiler := range filers {
 		for _, targetFiler := range filers {
+			if filerGroups[sourceFiler] != filerGroups[targetFiler] {
+				continue // filers of different groups do not talk to each other
+			}
 			fmt.Fprintf(writer, "checking filer %s to %s ... ", string(sourceFiler), string(targetFiler))
 			err := commandEnv.WithFilerClientAt(sourceFiler, false, func(client filer_pb.SeaweedFilerClient) error {
 				pong, err := client.Ping(context.Background(), &filer_pb.PingRequest{
