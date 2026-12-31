@@ -252,8 +252,9 @@ func TestFilerGroups(t *testing.T) {
 		backdate(t, s, "/buckets/"+bucket+"/old", "a.jpg")
 	}
 
+	oldObject(t, "east") // for the lifecycle test, as the quota makes east read only
+
 	t.Run("bucket quota by an admin script", func(t *testing.T) {
-		oldObject(t, "east") // for the lifecycle test, as east becomes read only
 		large := make([]byte, 3<<20)
 		_, _ = rand.Read(large) // or it is compressed below the quota
 		put(t, c.of("east")[0], "large.bin", string(large))
