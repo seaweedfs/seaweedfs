@@ -351,6 +351,9 @@ func (h *Handler) compactPass(
 				if settled || i > reached {
 					break
 				}
+				if ctx.Err() != nil && i < reached {
+					continue // merged: it is the next one that took too long, and without it this one is committed
+				}
 				if stopping() {
 					ranges.stopped(bin)
 				} else {

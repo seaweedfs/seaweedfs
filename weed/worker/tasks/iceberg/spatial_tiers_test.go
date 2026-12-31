@@ -1092,3 +1092,38 @@ func TestTierPlanLeavesOutRefusedPartitions(t *testing.T) {
 		t.Errorf("%d sets after %d reads, want the one of the other partition after 6", len(bins), source.reads)
 	}
 }
+
+// A worker stopped in the second partition of a run does not count for the first, whose merge had ended.
+func TestCompactSpatialTiersCountsAStopForThePartitionItWasAt(t *testing.T) {
+	fs, client := startFakeFiler(t)
+	setup := tierTestSetup
+	files := scatteredGeoFiles(16, 500, 9)
+	today := int32(time.Now().UTC().Unix() / 86400)
+	partition := map[string]int{}
+	for i := range files {
+		files[i].Day = today - 10 + int32(i/8)
+		partition[files[i].Name] = i / 8
+	}
+	populateGeoTable(t, fs, setup, files, geoTableOptions{dayPartitioned: true})
+	if !tierEligible(t, client, setup, tierTestConfig) { // reads the footers
+		t.Fatal("not eligible")
+	}
+	stopped, stop := context.WithCancel(context.Background())
+	defer stop()
+	seen := map[int]bool{}
+	fs.beforeLookup = func(_ *fakeFilerServer, req *filer_pb.LookupDirectoryEntryRequest) {
+		if p, ok := partition[req.Name]; ok && req.Directory == dvTestDataDir {
+			if seen[p] = true; len(seen) == 2 {
+				stop()
+			}
+		}
+	}
+	if _, _, err := NewHandler(nil).compactDataFiles(stopped, client, setup.BucketName, setup.tablePath(), tierTestConfig, nil); err == nil {
+		t.Fatal("a stopped run ended well")
+	}
+	fs.beforeLookup = nil
+	m := parseTierMemory(fs.getEntry(path.Join(s3tables.TablesPath, setup.BucketName, setup.Namespace), setup.TableName))
+	if len(seen) != 2 || len(m.Stops) != 1 || len(m.Held) != 0 {
+		t.Errorf("%d partitions read, %d counted as stopped, %d held; want 2, 1 and 0", len(seen), len(m.Stops), len(m.Held))
+	}
+}
