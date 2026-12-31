@@ -713,6 +713,31 @@ and the volume does not serve. A monitor that only watches for failed units does
   holder cannot keep its lease and restarts (exit 75) again and again. Nothing but a blockmaster restart clears it:
   once the store answers again, restart blockmaster; it reads the record back and serves the volume again.
 
+## Metrics
+
+`GET /metrics` on the status listener (`--status-addr`) answers in the text format of Prometheus. A `blockvolume`
+process serves one volume, so each process is one target; the label `volume` names the volume. The listener is on
+loopback, so what scrapes it runs on the same host. The numbers are atomic counters that start at 0 with the process: a
+scrape is answered also while the disk or a replica is stuck.
+
+| Metric | Type | What it says |
+|---|---|---|
+| `swblock_io_duration_seconds` | histogram | how long the requests of the hosts took in `blockvolume`, without the network to the host; only requests that succeeded |
+| `swblock_io_bytes_total` | counter | bytes that the hosts read and wrote |
+| `swblock_io_errors_total` | counter | requests that ended in an error. `class="retryable"`: the host repeats the request, or takes it to another path (the volume is not ready, its log is full, too few replicas answer, another replica is the primary). `class="permanent"`: the guest sees it (a disk error) |
+| `swblock_io_in_progress` | gauge | requests that have not ended yet |
+| `swblock_wal_hold_active` | gauge | writes that wait for log space now |
+| `swblock_wal_hold_commands_total`, `swblock_wal_hold_wait_nanoseconds_total` | counter | writes that had to wait for log space, and how long |
+| `swblock_wal_reclaim_stalled_total`, `swblock_wal_hold_cap_total` | counter | writes given up because no log space was freed for five seconds, or at the [limit of their wait](#host-io-timeout-configuration) |
+| `swblock_wal_reclaim_degraded` | gauge | 1 after such a stall, until log space is freed |
+| `swblock_wal_extent_bytes_total`, `swblock_wal_reclaimed_bytes_total` | counter | bytes copied from the log to the data area, and log bytes freed by it |
+
+The label `op` of the first four is `read`, `write` or `flush`, and `discard` on a volume that takes discards. A write
+with FUA is a write and a flush.
+
+- What 99 of 100 flushes stay below: `histogram_quantile(0.99, rate(swblock_io_duration_seconds_bucket{op="flush"}[5m]))`.
+- A volume that hangs: `swblock_io_in_progress` stays above 0 while `rate(swblock_io_duration_seconds_count[1m])` is 0.
+
 ## Limits
 
 - **One filer per chunk store.** It is a single point of availability for cuts, snapshots and moves.
@@ -783,6 +808,6 @@ For NVMe/TCP, the per-command WAL-pressure hold limit, `--wal-hold-timeout`, def
 
 For NVMe/TCP, a store append with enough space and no waiter proceeds without a queue ticket. Otherwise each store append waiting on WAL capacity keeps its FIFO position until that append returns; a new call cannot bypass a waiter even if reclaim has just made room. A command keeps its arrival cap across batches, and each batch rejoins admission by the original command arrival: an older command precedes younger waiters, while an append already admitted completes first. The ticket is released before read-modify-write reads and replica acknowledgement waits. Reclaimed WAL bytes or successful extent writes renew that command's five-second inactivity window; identical samples and flusher phase changes do not. At the hold cap or a five-second reclaim stall, NVMe returns retryable SC `0x82` (CRD2 when ACRE is negotiated). Permanent storage faults keep their original failure classification.
 
-A five-second reclaim stall also sets diagnostic `Degraded` in status. Read `GET /status/wal-hold?volume=<name>` for atomic hold counters, reclaimed/extent bytes and flusher phase, or `GET /metrics?volume=<name>` for numeric metrics. These endpoints share the status listener's access rules and avoid frontier locks. A degraded reclaim diagnostic does not remove authority or turn frontend readiness off. Successful reclaim/extent progress clears that diagnostic. Hold events name `wal_hold_cap`, `wal_reclaim_stalled`, completion, cancellation or a write failure, with accumulated admission-wait nanoseconds.
+A five-second reclaim stall also sets diagnostic `Degraded` in status. Read `GET /status/wal-hold?volume=<name>` for atomic hold counters, reclaimed/extent bytes and flusher phase, or [`GET /metrics`](#metrics) for the counters alone. These endpoints share the status listener's access rules and avoid frontier locks. A degraded reclaim diagnostic does not remove authority or turn frontend readiness off. Successful reclaim/extent progress clears that diagnostic. Hold events name `wal_hold_cap`, `wal_reclaim_stalled`, completion, cancellation or a write failure, with accumulated admission-wait nanoseconds.
 
 The extended WAL-pressure hold policy is currently limited to NVMe/TCP. The serial iSCSI session keeps its existing short write/admission budget (four seconds for a command, about three seconds for WAL admission), returning BUSY under transient pressure; it does not hold its reader for the extended window. Long iSCSI holds require concurrent session command handling and initiator qualification. ublk and NBD retain an explicit four-second backend Write budget and can return a final EIO under pressure. That budget applies only to Write: FUA then performs Sync with the original caller context, exactly as a separate write plus flush; standalone flush keeps that context too. Their final-error 30-second stall policy and device-timeout-derived cap are deferred until actual device timeout configuration and native controls are wired; the network host timeout declaration does not configure those devices. Do not assume the extended slow-reclaim guarantee for ublk/NBD.

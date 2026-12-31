@@ -440,7 +440,7 @@ func (s *StatusServer) Start(addr string) (string, error) {
 	registerLabHeapProfile(mux)
 	mux.HandleFunc("/status", s.handleStatus)
 	mux.HandleFunc("/status/recovery-progress", s.handleRecoveryProgress)
-	mux.HandleFunc("/metrics", s.handleWALHoldMetrics)
+	mux.HandleFunc("/metrics", s.handleMetrics)
 	mux.HandleFunc("/status/wal-hold", s.handleWALHoldStatus)
 	mux.HandleFunc("/status/peers", s.handleStatusPeers)
 	mux.HandleFunc("/status/durable", s.handleStatusDurable)
