@@ -30,7 +30,8 @@ waiting for them does not fall back by itself.
   `permissions: contents: read`.
 - Run Go tests with `-count=1`. These machines keep Go's cache, and Go does not notice
   that the `weed` program a test starts has changed, so it can replay an old pass.
-- Copy the `runs-on` line from a suite that already runs there. Never use a runner
-  label of ours in any other condition.
+- Copy the `runs-on` and `cancel-in-progress` lines from a suite that already runs there.
+  A newer push then waits for the started run instead of cancelling it. Never use a
+  runner label of ours in any other condition.
 - Add the workflow file to the runner group's list.
 - The machines are small (2 cores, 8 GB) and run one job each. Keep long builds out.
