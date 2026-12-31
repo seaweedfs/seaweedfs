@@ -715,6 +715,46 @@ func TestProxyReadGoesWhereThereIsRoom(t *testing.T) {
 	}
 }
 
+// A read does not stay with a server that hangs when the only one that can serve it
+// had no slot free at first.
+func TestProxyReadComesBackToAFullReplica(t *testing.T) {
+	serve := func(handler http.HandlerFunc) (url, host string) {
+		server := httptest.NewServer(handler)
+		host = server.Listener.Addr().String()
+		t.Cleanup(server.Close)
+		t.Cleanup(func() { proxySemaphores.Delete(host) })
+		return server.URL + "/" + proxyTestFileId, host
+	}
+	broken, _ := serve(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusInternalServerError) })
+	full, fullHost := serve(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "chunk") })
+	hung, _ := serve(func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() })
+
+	fs := &FilerServer{volumeGuard: security.NewGuard([]string{}, "", 10, "", 10, "", "")}
+	read := func(urls ...string) (int, string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodGet, "http://filer:8888/?proxyChunkId="+proxyTestFileId, nil).WithContext(ctx)
+		fs.proxyToVolumeServerURL(w, r, proxyTestFileId, urls...)
+		return w.Code, w.Body.String()
+	}
+	for range 100 { // fill the budget that the second requests are on
+		read(full)
+	}
+	if code, body := read(hung, full); code != http.StatusOK || body != "chunk" { // finds out that it hangs
+		t.Fatalf("got %d %q", code, body)
+	}
+
+	for range proxyReadConcurrencyPerVolumeServer {
+		if err := acquireProxySemaphore(context.Background(), fullHost); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if code, body := read(broken, full, hung); code != http.StatusOK || body != "chunk" {
+		t.Errorf("got %d %q, want the chunk from the full server", code, body)
+	}
+}
+
 // proxyReplicasMaster tells its clients that volume 3 is on every one of hosts.
 type proxyReplicasMaster struct {
 	master_pb.UnimplementedSeaweedServer

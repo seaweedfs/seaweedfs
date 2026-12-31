@@ -2,7 +2,6 @@ package weed_server
 
 import (
 	"context"
-	"errors"
 	"net/url"
 	"slices"
 	"sync"
@@ -212,8 +211,6 @@ func (fs *FilerServer) proxyToVolumeServerURL(w http.ResponseWriter, r *http.Req
 	}
 }
 
-var errNoProxySlot = errors.New("as many reads as the volume server gets at a time")
-
 // proxyRead asks the volume servers for a chunk: the next one once one fails, and as
 // well once one does not answer, see util_http.OpenChunk.
 //
@@ -235,24 +232,23 @@ func (fs *FilerServer) proxyRead(r *http.Request, fileId string, targetURLs []st
 			return nil, &proxyFailure{status: http.StatusServiceUnavailable}
 		}
 		var firstAsked atomic.Bool
-		asked, unanswered := 0, 0
-		var withoutRoom []string
+		unanswered := 0
+		var asked []string
 
 		response, _, err := util_http.OpenChunk(ctx, targetURLs, func(ctx context.Context, targetURL string) (*http.Response, error) {
 			host := hostOfUrl(targetURL)
 			hasSlot := targetURL == first && firstAsked.CompareAndSwap(false, true) || tryAcquireProxySemaphore(host)
 
 			mu.Lock()
-			if !hasSlot && unanswered == 0 && asked > 0 {
+			if !hasSlot && unanswered == 0 && len(asked) > 0 {
 				// All before it have failed. The others may have room.
-				withoutRoom = append(withoutRoom, targetURL)
 				mu.Unlock()
-				return nil, errNoProxySlot
+				return nil, util_http.ErrAskLater
 			}
 			// A read whose server does not answer, or was just found not to, leaves it
 			// without a wait for a slot at the next one: there are no more of these than
 			// slots of servers that hang.
-			asked++
+			asked = append(asked, targetURL)
 			unanswered++
 			mu.Unlock()
 
@@ -286,7 +282,7 @@ func (fs *FilerServer) proxyRead(r *http.Request, fileId string, targetURLs []st
 			return nil, &proxyFailure{status: http.StatusServiceUnavailable}
 		}
 		mu.Lock()
-		targetURLs = withoutRoom
+		targetURLs = slices.DeleteFunc(targetURLs, func(targetURL string) bool { return slices.Contains(asked, targetURL) })
 		mu.Unlock()
 	}
 	return nil, failure
