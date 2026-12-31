@@ -2299,6 +2299,40 @@ func TestUploadWaitsForAServerThatForwardsALargeBody(t *testing.T) {
 	}
 }
 
+// replayClient takes the first send of a body slowly and fails it, and is slow to
+// connect for the second one.
+type replayClient struct {
+	sends atomic.Int32
+}
+
+func (c *replayClient) Do(req *http.Request) (*http.Response, error) {
+	if req.Method != http.MethodPost {
+		return nil, errors.New("no cleanup")
+	}
+	if c.sends.Add(1) == 1 {
+		for range 15 {
+			time.Sleep(uploadHungTimeout / 10)
+			_, _ = req.Body.Read(make([]byte, 1))
+		}
+		return nil, io.EOF
+	}
+	select {
+	case <-req.Context().Done():
+		return nil, req.Context().Err()
+	case <-time.After(uploadHungTimeout * 8 / 10):
+	}
+	_, _ = io.Copy(io.Discard, req.Body)
+	return &http.Response{StatusCode: http.StatusCreated, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"size":4}`))}, nil
+}
+
+// A body that is sent again does not make the server look silent since the start.
+func TestUploadCountsWhatAServerTookBeforeAReplay(t *testing.T) {
+	setUploadHungTimeout(t, time.Second, 1<<30)
+	if volume, took := uploadToEither(t, newUploader(&replayClient{}), [2]string{"first:1", "second:1"}, []byte("data")); volume != "1" {
+		t.Errorf("volume %s has the data after %v, want volume 1", volume, took)
+	}
+}
+
 // A caller with one volume only waits for the transport's timeout.
 func TestUploadToOneVolumeWaitsForItsServer(t *testing.T) {
 	setUploadHungTimeout(t, 50*time.Millisecond, 1<<30)

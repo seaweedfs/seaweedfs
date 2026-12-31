@@ -1018,7 +1018,9 @@ func (uploader *Uploader) upload_content(ctx context.Context, data []byte, optio
 	var curProgressAt atomic.Pointer[atomic.Int64]
 	progressAt := &atomic.Int64{}
 	curProgressAt.Store(progressAt)
-	req.Body = &watchdogBody{ReadCloser: req.Body, sentAt: bodySentAt, progressAt: progressAt}
+	// takenAt is the same over all sends of the body.
+	var takenAt atomic.Int64
+	req.Body = &watchdogBody{ReadCloser: req.Body, sentAt: bodySentAt, progressAt: progressAt, takenAt: &takenAt}
 	// The transport sends a fresh copy of the body by itself when a pooled
 	// conn fails before it wrote anything, and so does a redirect: the copy is
 	// a new send of the body, which the watches follow from here.
@@ -1032,7 +1034,7 @@ func (uploader *Uploader) upload_content(ctx context.Context, data []byte, optio
 			sentAt, progressAt := &atomic.Int64{}, &atomic.Int64{}
 			curProgressAt.Store(progressAt)
 			curBodySentAt.Store(sentAt)
-			return &watchdogBody{ReadCloser: rc, sentAt: sentAt, progressAt: progressAt}, nil
+			return &watchdogBody{ReadCloser: rc, sentAt: sentAt, progressAt: progressAt, takenAt: &takenAt}, nil
 		}
 	}
 	mark, hostWasFast := uploader.fastUploadHosts.Load(req.URL.Host)
@@ -1167,7 +1169,7 @@ func (uploader *Uploader) upload_content(ctx context.Context, data []byte, optio
 	var cutAsHung atomic.Bool
 	stopHungWatch := func() {}
 	if option.Reassigns {
-		lastSign := func() int64 { return max(curProgressAt.Load().Load(), hostAnsweredAt.Load()) }
+		lastSign := func() int64 { return max(takenAt.Load(), hostAnsweredAt.Load()) }
 		stopHungWatch = watchHungHost(max(uploadHungTimeout, uploadBodyDeadline(bodySize)), lastSign, func(quiet time.Duration) {
 			if !uploadDone.CompareAndSwap(false, true) {
 				return
@@ -1223,7 +1225,7 @@ func (uploader *Uploader) upload_content(ctx context.Context, data []byte, optio
 					if !uploadDone.Load() {
 						stopProgress = watchProgress()
 					}
-					req.Body = &watchdogBody{ReadCloser: newBody, sentAt: bodySentAt, progressAt: progressAt}
+					req.Body = &watchdogBody{ReadCloser: newBody, sentAt: bodySentAt, progressAt: progressAt, takenAt: &takenAt}
 					resp, post_err = uploader.httpClient.Do(req)
 					stopProgress()
 					stopBodyDeadline(bodyTimer)
@@ -1491,12 +1493,15 @@ type watchdogBody struct {
 	io.ReadCloser
 	sentAt     *atomic.Int64
 	progressAt *atomic.Int64
+	takenAt    *atomic.Int64
 }
 
 func (b *watchdogBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
 	if n > 0 {
-		b.progressAt.Store(uploadClockNow())
+		now := uploadClockNow()
+		b.progressAt.Store(now)
+		b.takenAt.Store(now)
 	}
 	if err == io.EOF {
 		b.sentAt.Store(time.Now().UnixNano())
