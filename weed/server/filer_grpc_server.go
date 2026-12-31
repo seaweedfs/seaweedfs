@@ -1649,8 +1649,8 @@ func (fs *FilerServer) applyRecomputeLatest(ctx context.Context, m *filer_pb.Obj
 			return true, nil
 		}
 		if s3Versions {
-			id, ok := strings.CutPrefix(entry.Name(), "v_")
-			if !ok || id == "" || entry.IsDirectory() {
+			id := s3lifecycle.VersionIDOfFile(entry.Name(), entry.Extended)
+			if id == "" || entry.IsDirectory() {
 				return true, nil
 			}
 			if chosen == nil || s3lifecycle.CompareVersionIds(id, chosenID) < 0 {
@@ -1803,6 +1803,9 @@ func (fs *FilerServer) findNullVersion(ctx context.Context, versionsDir util.Ful
 			err = nil
 		}
 		return nil, nil, err
+	}
+	if s3lifecycle.VersionIDOfFile(marker.Name(), marker.Extended) == "" {
+		return nil, nil, nil
 	}
 	return nil, marker, nil
 }
