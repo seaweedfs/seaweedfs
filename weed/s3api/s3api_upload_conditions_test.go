@@ -4,9 +4,11 @@ import (
 	"encoding/xml"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -121,22 +123,33 @@ func TestConditionsOfAnUploadWithoutItsHeaders(t *testing.T) {
 		"headers that cannot be read": {map[string][]byte{s3_constants.SeaweedFSUploadHeaders: []byte("X-Amz-Acl=%"), s3_constants.SeaweedFSSSES3Encryption: []byte("AES256")},
 			map[string][]string{sse: {"AES256"}}},
 	} {
-		assert.Equal(t, tc.want, uploadEntryConditions(&filer_pb.Entry{Extended: tc.extended}), name)
+		assert.Equal(t, tc.want, uploadEntryConditions(&filer_pb.Entry{Extended: tc.extended}, ""), name)
 	}
 }
 
-// What is left of a retention gets less with every day. A part that comes later is judged
-// by what it was when the upload was created.
+// What is left of a retention gets less with every day. A part that comes later, and a
+// completion that is sent again, are judged by what it was when the upload was created.
 func TestConditionsOfAnUploadWithARetention(t *testing.T) {
-	created := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	created := time.Now()
+	uploadID := new(S3ApiServer).generateUploadID("k") + "_" + strings.ReplaceAll(uuid.Must(uuid.NewV7()).String(), "-", "")
 	headers := http.Header{}
 	headers.Set(s3_constants.AmzObjectLockMode, "GOVERNANCE")
-	headers.Set(s3_constants.AmzObjectLockRetainUntilDate, "2026-12-31T12:00:00Z")
-	conditions := uploadEntryConditions(&filer_pb.Entry{
-		Attributes: &filer_pb.FuseAttributes{Crtime: created.Unix()},
-		Extended:   map[string][]byte{s3_constants.SeaweedFSUploadHeaders: []byte(encodeUploadHeaders(headers))},
-	})
-	assert.Equal(t, []string{"GOVERNANCE"}, conditions["s3:object-lock-mode"])
-	assert.Equal(t, []string{"2026-12-31T12:00:00Z"}, conditions["s3:object-lock-retain-until-date"])
-	assert.Equal(t, []string{"30"}, conditions["s3:object-lock-remaining-retention-days"])
+	retainUntil := created.Add(30*24*time.Hour - time.Hour).UTC().Format(time.RFC3339)
+	headers.Set(s3_constants.AmzObjectLockRetainUntilDate, retainUntil)
+	for name, tc := range map[string]struct {
+		uploadID string
+		crtime   time.Time
+	}{
+		"the upload":                    {uploadID, created},
+		"the object, two days later":    {uploadID, created.Add(48 * time.Hour)},
+		"an upload id without the time": {"id", created},
+	} {
+		conditions := uploadEntryConditions(&filer_pb.Entry{
+			Attributes: &filer_pb.FuseAttributes{Crtime: tc.crtime.Unix()},
+			Extended:   map[string][]byte{s3_constants.SeaweedFSUploadHeaders: []byte(encodeUploadHeaders(headers))},
+		}, tc.uploadID)
+		assert.Equal(t, []string{"GOVERNANCE"}, conditions["s3:object-lock-mode"], name)
+		assert.Equal(t, []string{retainUntil}, conditions["s3:object-lock-retain-until-date"], name)
+		assert.Equal(t, []string{"30"}, conditions["s3:object-lock-remaining-retention-days"], name)
+	}
 }

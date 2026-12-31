@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
@@ -64,10 +65,21 @@ func (s3a *S3ApiServer) uploadConditions(bucket, object, uploadID string) map[st
 	if err != nil || entry == nil {
 		return nil
 	}
-	return uploadEntryConditions(entry)
+	return uploadEntryConditions(entry, uploadID)
 }
 
-func uploadEntryConditions(entry *filer_pb.Entry) map[string][]string {
+// uploadCreationTime is when the upload was created. Its id has the time, and so has the
+// object that it became, whose own creation time is that of the completion.
+func uploadCreationTime(entry *filer_pb.Entry, uploadID string) time.Time {
+	if _, suffix, ok := strings.Cut(uploadID, "_"); ok {
+		if id, err := uuid.Parse(suffix); err == nil && id.Version() == 7 {
+			return time.Unix(id.Time().UnixTime())
+		}
+	}
+	return time.Unix(entry.Attributes.GetCrtime(), 0)
+}
+
+func uploadEntryConditions(entry *filer_pb.Entry, uploadID string) map[string][]string {
 	headers, err := url.ParseQuery(string(entry.Extended[s3_constants.SeaweedFSUploadHeaders]))
 	if err != nil {
 		glog.Errorf("headers of the upload %s: %v", entry.Name, err)
@@ -81,7 +93,7 @@ func uploadEntryConditions(entry *filer_pb.Entry) map[string][]string {
 		}
 	}
 	// as of then: what is left of a retention gets less with every day
-	ctx := policy_engine.WithRequestTime(context.Background(), time.Unix(entry.Attributes.GetCrtime(), 0))
+	ctx := policy_engine.WithRequestTime(context.Background(), uploadCreationTime(entry, uploadID))
 	creation, err := http.NewRequestWithContext(ctx, http.MethodPost, "/?uploads=", nil)
 	if err != nil {
 		return nil
