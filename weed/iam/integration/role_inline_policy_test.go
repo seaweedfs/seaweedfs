@@ -54,7 +54,7 @@ func TestInlinePoliciesOfARole(t *testing.T) {
 		}
 		denied := func(action, resource string) bool {
 			t.Helper()
-			d, err := m.IsPrincipalActionExplicitlyDenied(ctx, resp.AssumedRoleUser.Arn, action, resource, carried, resp.Credentials.SessionToken, nil)
+			d, err := m.IsPrincipalActionExplicitlyDenied(ctx, resp.AssumedRoleUser.Arn, action, resource, carried, resp.Credentials.SessionToken, nil, nil)
 			require.NoError(t, err)
 			return d
 		}
@@ -96,7 +96,7 @@ func TestInlinePoliciesForASessionWithoutARoleID(t *testing.T) {
 		token, carried := session(roleName), []string{"S3ReadOnlyPolicy"}
 		allowed, err := m.IsActionAllowed(ctx, &ActionRequest{Principal: principal, Action: "s3:GetObject", Resource: resource, SessionToken: token, PolicyNames: carried})
 		require.NoError(t, err)
-		denied, err = m.IsPrincipalActionExplicitlyDenied(ctx, principal, "s3:GetObject", resource, carried, token, nil)
+		denied, err = m.IsPrincipalActionExplicitlyDenied(ctx, principal, "s3:GetObject", resource, carried, token, nil, nil)
 		require.NoError(t, err)
 		return allowed, denied
 	}
@@ -130,13 +130,13 @@ func TestPoliciesOfTheRoleOfAnOIDCToken(t *testing.T) {
 		require.NoError(t, m.CreateRole(ctx, "", name, role))
 		for resource, want := range map[string]bool{"arn:aws:s3:::bucket/secret/key": name != "none", "arn:aws:s3:::bucket/public/key": false} {
 			for _, policyNames := range [][]string{nil, {"group-read"}} {
-				denied, err := m.IsPrincipalActionExplicitlyDenied(ctx, "arn:aws:iam::role/"+name, "s3:GetObject", resource, policyNames, token, nil)
+				denied, err := m.IsPrincipalActionExplicitlyDenied(ctx, "arn:aws:iam::role/"+name, "s3:GetObject", resource, policyNames, token, nil, nil)
 				require.NoError(t, err)
 				assert.Equal(t, want, denied, "%s on %s with %v", name, resource, policyNames)
 			}
 		}
 	}
-	denied, err := m.IsPrincipalActionExplicitlyDenied(ctx, "arn:aws:iam::role/not-there", "s3:GetObject", "arn:aws:s3:::bucket/key", nil, token, nil)
+	denied, err := m.IsPrincipalActionExplicitlyDenied(ctx, "arn:aws:iam::role/not-there", "s3:GetObject", "arn:aws:s3:::bucket/key", nil, token, nil, nil)
 	require.NoError(t, err)
 	assert.False(t, denied)
 }

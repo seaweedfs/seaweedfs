@@ -9,7 +9,12 @@ on:
       - 'go.mod'
       - 'go.sum'
       - '.github/workflows/test-s3-over-https-using-awscli.yml'
+  # Full set only: on a pull request this runs when it has the label full-ci,
+  # and every night on master. See .github/PR_CHECKS.md.
+  schedule:
+    - cron: '48 9 * * *'
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
     branches: [master, test-https-s3-awscli]
     paths:
       - 'weed/s3api/**'
@@ -35,6 +40,7 @@ jobs:
   awscli-tests:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     steps:
       - uses: actions/checkout@v7
 

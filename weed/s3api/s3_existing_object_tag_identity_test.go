@@ -270,11 +270,11 @@ func TestAttachedPolicyConditionSeesTheUploadsEncryption(t *testing.T) {
 		"Condition":{"Null":{"s3:x-amz-server-side-encryption":"true"}}}`
 	iam := newIdentityTagIAM(t, `{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::tag-bucket/*"},`+denyPlain)
 	iam.policyEngine = NewBucketPolicyEngine()
-	iam.policyEngine.MultipartSSELookup = func(_, _, uploadID string) string {
+	iam.policyEngine.UploadConditions = func(_, _, uploadID string) map[string][]string {
 		if uploadID == "encrypted" {
-			return "AES256"
+			return map[string][]string{"s3:x-amz-server-side-encryption": {"AES256"}}
 		}
-		return ""
+		return nil
 	}
 	request := func(method, query string) *http.Request {
 		req := mustNewRequest(method, "http://127.0.0.1:9000/"+identityTagBucket+"/big.bin?"+query, 0, nil, t)

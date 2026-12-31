@@ -2,8 +2,12 @@ package policy
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 )
 
 func TestConditionKeyNamesIgnoreCase(t *testing.T) {
@@ -43,7 +47,7 @@ func TestConditionKeyNamesIgnoreCase(t *testing.T) {
 		if err := json.Unmarshal([]byte(tc.condition), &condition); err != nil {
 			t.Fatal(err)
 		}
-		if got := NewPolicyEngine().matchesConditions(condition, evalCtx); got != tc.want {
+		if got := NewPolicyEngine().matchesConditions(condition, evalCtx, "Allow"); got != tc.want {
 			t.Errorf("%s: got %v, want %v", tc.condition, got, tc.want)
 		}
 	}
@@ -66,7 +70,7 @@ func TestConditionsOnAnEmptyList(t *testing.T) {
 	engine := newMemoryPolicyEngine(t)
 	matches := func(operator string, requestContext map[string]interface{}) bool {
 		block := map[string]map[string]interface{}{operator: {"oidc:groups": "staff"}}
-		return engine.matchesConditions(block, &EvaluationContext{RequestContext: requestContext})
+		return engine.matchesConditions(block, &EvaluationContext{RequestContext: requestContext}, "Allow")
 	}
 	for operator, want := range map[string]bool{
 		"StringEquals":                 false,
@@ -90,6 +94,51 @@ func TestConditionsOnAnEmptyList(t *testing.T) {
 		}
 		if got := matches(operator, map[string]interface{}{}); got != want {
 			t.Errorf("%s without the key: got %v, want %v as on an empty list", operator, got, want)
+		}
+	}
+}
+
+// A policy can match on how a client writes the source. That can refuse a copy, not allow one.
+func TestCopySourceHeaderCanRefuseACopy(t *testing.T) {
+	for _, c := range []struct {
+		effect                    string
+		operator, pattern, source string
+		want                      bool
+	}{
+		{"Deny", "StringLike", "*/src/secret/*", "/src/secret/x", true},
+		{"Deny", "StringLike", "*versionId=*", "src/x?versionId=v", true},
+		{"Deny", "StringLike", "*versionId*", "src/x?versionId=v", true},
+		{"Deny", "StringLike", "src/*versionId=old", "src/x?versionId=old", true},
+		{"Deny", "StringLike", "*versionId=*", "src/x", false},
+		{"Deny", "StringLikeIfExists", "*versionId=*", "src/x?versionId=v", true},
+		{"Deny", "ForAnyValue:StringLike", "*versionId=*", "src/x?versionId=v", true},
+		{"Deny", "ForAllValues:StringLike", "*versionId=*", "src/x?versionId=v", true},
+		{"Deny", "StringLike", "*%20*", "src/a%20b", true},
+		{"Deny", "StringEquals", "${jwt:source}", "src/a%20b/x", true},
+		{"Deny", "StringEquals", "${jwt:source?versionId=v}", "src/x", true},
+		{"Deny", "StringEquals", "src/x?versionId=null;", "src/x?versionId=null;", true},
+		{"Deny", "StringEqualsIgnoreCase", "src/x?versionId=NULL", "src/x?versionId=null", true},
+		{"Deny", "StringLike", "src/secret/*", "/src/s%65cret/x", true},
+		{"Deny", "StringNotLike", "src/*", "/src/x", false},
+		{"Deny", "StringNotLike", "src/*", "other/x", true},
+		{"Deny", "Null", "true", "src/x", false},
+		{"Allow", "StringLike", "*/src/public/*", "other/src/public/x", true},
+		{"Allow", "StringLike", "*/src/public/*", "/src/public/x", false},
+		{"Allow", "StringNotLike", "*versionId=*", "src/x?versionId=v", false},
+		{"Allow", "StringNotLike", "*versionId=*", "src/x", true},
+		{"Allow", "StringNotLike", "src/secret/*", "/src/secret/x", false},
+	} {
+		r := httptest.NewRequest(http.MethodPut, "/b/key", nil)
+		r.Header.Set("X-Amz-Copy-Source", c.source)
+		requestContext := map[string]interface{}{"jwt:source": "src/a%20b/x", "jwt:source?versionId=v": "src/x"}
+		for key, values := range policy_engine.RequestConditionValues(r) {
+			requestContext[key] = values
+		}
+		statement := &Statement{Effect: c.effect, Action: []string{"s3:PutObject"}, Resource: []string{"*"},
+			Condition: map[string]map[string]interface{}{c.operator: {policy_engine.CopySourceKey: c.pattern}}}
+		evalCtx := &EvaluationContext{Action: "s3:PutObject", Resource: "arn:aws:s3:::b/key", RequestContext: requestContext}
+		if got := NewPolicyEngine().statementMatches(statement, evalCtx); got != c.want {
+			t.Errorf("%s %s %s, a copy of %s: %v, want %v", c.effect, c.operator, c.pattern, c.source, got, c.want)
 		}
 	}
 }

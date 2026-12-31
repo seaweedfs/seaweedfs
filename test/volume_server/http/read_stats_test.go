@@ -170,7 +170,7 @@ func TestManifestReadCountsTheChunkVolume(t *testing.T) {
 	}
 	// The manifest's chunks are looked up on the master, which learns about a
 	// hand-allocated volume from a heartbeat.
-	if !waitForMasterReplicaCount(t, client, clusterHarness.MasterURL(), chunkVolumeID, 1, 10*time.Second) {
+	if !framework.WaitForMasterReplicaCount(t, client, clusterHarness.MasterURL(), chunkVolumeID, 1, 10*time.Second) {
 		t.Fatalf("master did not report volume %d within deadline", chunkVolumeID)
 	}
 	if last := lastRead(chunkVolumeID); last != 0 {

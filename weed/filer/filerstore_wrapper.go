@@ -221,6 +221,9 @@ func (fsw *FilerStoreWrapper) InsertEntryKnownAbsent(ctx context.Context, entry 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := CheckFirstLinksHeld(ctx); err != nil {
+		return err
+	}
 	ctx = context.WithoutCancel(ctx)
 	actualStore := fsw.getActualStore(entry.FullPath)
 	defer insertRequests.begin(actualStore).end()

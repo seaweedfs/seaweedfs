@@ -47,6 +47,10 @@ const (
 	// ExtendedKeyTopicDetached marks a table an MQ topic left while it held no
 	// snapshot; the topic's copier refuses to publish onto a table carrying it.
 	ExtendedKeyTopicDetached = s3_constants.ExtS3TablesPrefix + "topicDetached"
+	// ExtendedKeyCompactionKeyRanges is what the compaction of a spatial table
+	// remembers between its runs. It goes with the record, and one left without
+	// a record means nothing.
+	ExtendedKeyCompactionKeyRanges = s3_constants.ExtS3TablesPrefix + "compactionKeyRanges"
 
 	// ExtendedKeyVectorPolicy is written by the S3 Vectors service on table
 	// buckets. It lives here rather than in the vectors package so the catalog

@@ -5,12 +5,14 @@ import (
 	"crypto/md5"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/xml"
 	"errors"
 	"io"
 	"net/http"
 	"net/url"
 	"strings"
 
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 )
@@ -160,6 +162,48 @@ func bindSignedPayload(r *http.Request, hashedPayload string) s3err.ErrorCode {
 	}
 	signed.wrap(&r.Body)
 	return s3err.ErrNone
+}
+
+// withBodyConditions returns r with the tags, the retention or the legal hold
+// that its body sets on an object, on which policies can have conditions. The
+// handler reads the body again, and refuses one that cannot be parsed.
+func withBodyConditions(r *http.Request, action Action) (*http.Request, s3err.ErrorCode) {
+	if _, object := s3_constants.GetBucketAndObject(r); r.Method != http.MethodPut || object == "" || object == "/" {
+		return r, s3err.ErrNone
+	}
+	var settings any
+	switch action {
+	case s3_constants.ACTION_TAGGING:
+		settings = &Tagging{}
+	case s3_constants.ACTION_PUT_OBJECT_RETENTION:
+		settings = &ObjectRetention{}
+	case s3_constants.ACTION_PUT_OBJECT_LEGAL_HOLD:
+		settings = &ObjectLegalHold{}
+	default:
+		return r, s3err.ErrNone
+	}
+	body, err := readRequestBody(r, s3_constants.GetRequestBodyLimitFromContext(r, iamRequestBodyLimit))
+	if err != nil {
+		return r, requestBodyErrorCode(err, s3err.ErrMalformedXML)
+	}
+	ctx := r.Context()
+	if xml.Unmarshal(body, settings) == nil {
+		switch set := settings.(type) {
+		case *Tagging:
+			ctx = policy_engine.WithRequestObjectTags(ctx, set.ToTags())
+		case *ObjectRetention:
+			lock := policy_engine.RequestObjectLock{Mode: set.Mode}
+			if set.RetainUntilDate != nil {
+				lock.RetainUntilDate = *set.RetainUntilDate
+			}
+			ctx = policy_engine.WithRequestObjectLock(ctx, lock)
+		case *ObjectLegalHold:
+			ctx = policy_engine.WithRequestObjectLock(ctx, policy_engine.RequestObjectLock{LegalHold: set.Status})
+		}
+	}
+	r = r.WithContext(ctx)
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	return r, s3err.ErrNone
 }
 
 // parseCanonicalContentMd5 decodes the single Content-MD5 header, rejecting a

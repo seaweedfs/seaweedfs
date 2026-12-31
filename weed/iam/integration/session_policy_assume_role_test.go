@@ -33,7 +33,7 @@ func TestSessionPolicyBoundsAssumeRole(t *testing.T) {
 	}
 	denied := func(token, action, resource string) bool {
 		t.Helper()
-		d, err := iamManager.IsPrincipalActionExplicitlyDenied(ctx, principal, action, resource, nil, token, nil)
+		d, err := iamManager.IsPrincipalActionExplicitlyDenied(ctx, principal, action, resource, nil, token, nil, nil)
 		require.NoError(t, err)
 		return d
 	}
@@ -72,7 +72,7 @@ func TestSessionPolicyAssumeRoleIdentityConditions(t *testing.T) {
 			WithSessionPolicy(sessionPolicy)
 		token, err := stsService.GetTokenGenerator().GenerateJWTWithClaims(claims)
 		require.NoError(t, err)
-		d, err := iamManager.IsPrincipalActionExplicitlyDenied(ctx, principal, "sts:AssumeRole", readerRole, nil, token, nil)
+		d, err := iamManager.IsPrincipalActionExplicitlyDenied(ctx, principal, "sts:AssumeRole", readerRole, nil, token, nil, nil)
 		require.NoError(t, err)
 		return d
 	}
