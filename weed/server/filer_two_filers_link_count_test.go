@@ -648,7 +648,7 @@ var conditionalWrites = []struct {
 }{
 	{"create", func(ctx context.Context, client filer_pb.SeaweedFilerClient, r *linkedRound, condition *filer_pb.WriteCondition, entry *filer_pb.Entry) (bool, error) {
 		resp, err := client.CreateEntry(ctx, &filer_pb.CreateEntryRequest{Directory: r.dir, Entry: entry, Condition: condition})
-		return resp.GetErrorCode() == filer_pb.FilerError_PRECONDITION_FAILED, err
+		return refusedOrFailed(resp, err)
 	}},
 	{"update", func(ctx context.Context, client filer_pb.SeaweedFilerClient, r *linkedRound, condition *filer_pb.WriteCondition, entry *filer_pb.Entry) (bool, error) {
 		_, err := client.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{Directory: r.dir, Entry: entry, Condition: condition})
@@ -680,7 +680,25 @@ func transactOnce(ctx context.Context, client filer_pb.SeaweedFilerClient, r *li
 	resp, err := client.ObjectTransaction(ctx, &filer_pb.ObjectTransactionRequest{
 		LockKey: string(util.NewFullPath(r.dir, name)), Condition: condition, Mutations: []*filer_pb.ObjectMutation{m},
 	})
-	return resp.GetErrorCode() == filer_pb.FilerError_PRECONDITION_FAILED, err
+	return refusedOrFailed(resp, err)
+}
+
+// refusedOrFailed tells a write refused by its condition from one that failed,
+// which the filer reports in the response too.
+func refusedOrFailed(resp interface {
+	GetError() string
+	GetErrorCode() filer_pb.FilerError
+}, err error) (refused bool, _ error) {
+	if err != nil {
+		return false, err
+	}
+	if resp.GetErrorCode() == filer_pb.FilerError_PRECONDITION_FAILED {
+		return true, nil
+	}
+	if resp.GetError() != "" {
+		return false, errors.New(resp.GetError())
+	}
+	return false, nil
 }
 
 // writeDuringUpdate runs write through filer A while filer B stores changed
@@ -793,6 +811,11 @@ func TestConditionalWriteWaitsForALinkedNameThatExpires(t *testing.T) {
 						}
 					} else if err != nil || refused != (wanted == filer_pb.WriteCondition_IF_EXISTS) {
 						t.Errorf("refused %v, %v", refused, err)
+					}
+					if wanted == filer_pb.WriteCondition_IF_NOT_EXISTS && slices.Contains([]string{"create", "transaction put", "mutation put"}, tc.name) {
+						if entry, err := r.lookup(h.addrA, x); err != nil || string(entry.Content) != "new" {
+							t.Errorf("not written: %v, %v", entry, err)
+						}
 					}
 					if count := r.recordedCount(); count != 2 {
 						t.Errorf("the file has 2 names left, its record counts %d", count)
