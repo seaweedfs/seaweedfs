@@ -664,6 +664,7 @@ func latestVersionTooRecent(entry *filer_pb.Entry, cutoff time.Time) bool {
 
 // latestVersionName names the latest version of a .versions directory for the
 // report: its version id, "null" for the null version, "none" without a pointer.
+// Only the delete marker of the null version is stored under the id "null".
 // Attributes that disagree with the id are added, as they may be all that differs.
 func latestVersionName(entry *filer_pb.Entry) string {
 	id := string(entry.GetExtended()[s3_constants.ExtLatestVersionIdKey])
@@ -676,7 +677,10 @@ func latestVersionName(entry *filer_pb.Entry) string {
 		name = "null"
 	case id == "":
 		name = "none"
-	case nullIsLatest:
+	case id == "null":
+		name = "null delete marker"
+	}
+	if id != "" && nullIsLatest {
 		name += ", null version marked latest"
 	}
 	if id != "" && file == "" {

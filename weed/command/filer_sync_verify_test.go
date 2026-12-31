@@ -1251,6 +1251,8 @@ func TestLatestVersionName(t *testing.T) {
 	for _, tc := range []struct{ id, file, null, want string }{
 		{"1", "v_1", "", "1"},
 		{"", "", "true", "null"},
+		{"null", "v_null", "", "null delete marker"},
+		{"null", "v_null", "true", "null delete marker, null version marked latest"},
 		{"", "", "", "none"},
 		{"1", "v_2", "", "1, file v_2"},
 		{"1", "", "", "1, no file name"},
