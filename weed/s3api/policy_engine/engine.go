@@ -571,14 +571,6 @@ func WithRequestObjectTags(ctx context.Context, tags map[string]string) context.
 	return context.WithValue(ctx, requestObjectTagsKey{}, tags)
 }
 
-type formUploadKey struct{}
-
-// WithFormUpload marks a signed browser-based POST upload, whose signature is a
-// form field that RequestConditionValues cannot see.
-func WithFormUpload(ctx context.Context) context.Context {
-	return context.WithValue(ctx, formUploadKey{}, true)
-}
-
 // RequestConditionValues returns the condition keys read from the request
 // itself, leaving out aws:SourceIp and the bucket-listing keys, which depend
 // on the caller's proxy and listing handling.
@@ -627,18 +619,7 @@ func RequestConditionValues(r *http.Request) map[string][]string {
 		values["s3:VersionId"] = []string{versionId}
 	}
 
-	// Authentication method
-	if form, _ := r.Context().Value(formUploadKey{}).(bool); form {
-		values["s3:authType"] = []string{"POST"}
-	} else if authHeader := r.Header.Get("Authorization"); authHeader != "" {
-		if strings.HasPrefix(authHeader, "AWS4-HMAC-SHA256") {
-			values["s3:authType"] = []string{"REST-HEADER"}
-		} else if strings.HasPrefix(authHeader, "AWS ") {
-			values["s3:authType"] = []string{"REST-HEADER"}
-		}
-	} else if query := r.URL.Query(); query.Get("AWSAccessKeyId") != "" || query.Get("X-Amz-Credential") != "" {
-		values["s3:authType"] = []string{"REST-QUERY-STRING"}
-	}
+	addSignatureValues(values, r, now)
 
 	// HTTP method
 	values["s3:RequestMethod"] = []string{r.Method}

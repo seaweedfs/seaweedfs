@@ -211,7 +211,7 @@ func (f *Filer) deleteEntryMetaAndData(ctx context.Context, p util.FullPath, isR
 	if findErr != nil {
 		return findErr
 	}
-	ctx, entry, release, err := f.HoldLinkOfName(ctx, p, entry)
+	ctx, entry, release, err := f.Store.(*FilerStoreWrapper).holdLinkOfName(ctx, p, entry)
 	if err != nil {
 		return err
 	}
