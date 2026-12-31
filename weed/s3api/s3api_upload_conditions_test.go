@@ -91,7 +91,11 @@ func TestPartsAreJudgedByTheHeadersOfTheirUpload(t *testing.T) {
 						part := send("a part", http.MethodPut, "partNumber=1&uploadId="+*out.UploadId, "content", s3a.PutObjectPartHandler, nil)
 						body := `<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>` + part.Header()["ETag"][0] + `</ETag></Part></CompleteMultipartUpload>`
 						send("the completion", http.MethodPost, "uploadId="+*out.UploadId, body, s3a.CompleteMultipartUploadHandler, nil)
-						// again, as if the answer had been lost: the upload is gone by now
+						// Again, as if the answer had been lost. The upload is gone by now, and the
+						// object can have other tags.
+						w := httptest.NewRecorder()
+						s3a.PutObjectTaggingHandler(w, objectRequest(http.MethodPut, key, "tagging", tagSetBody("team", "b")))
+						require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 						send("the completion again", http.MethodPost, "uploadId="+*out.UploadId, body, s3a.CompleteMultipartUploadHandler, nil)
 					}
 				})
@@ -110,7 +114,6 @@ func TestConditionsOfAnUploadWithoutItsHeaders(t *testing.T) {
 		"plain":   {nil, map[string][]string{}},
 		"SSE-S3":  {map[string][]byte{s3_constants.SeaweedFSSSES3Encryption: []byte("AES256")}, map[string][]string{sse: {"AES256"}}},
 		"SSE-KMS": {map[string][]byte{s3_constants.SeaweedFSSSEKMSKeyID: []byte("k")}, map[string][]string{sse: {"aws:kms"}}},
-		"a tag":   {map[string][]byte{S3TAG_PREFIX + "team": []byte("a")}, map[string][]string{"s3:RequestObjectTag/team": {"a"}, "s3:RequestObjectTagKeys": {"team"}}},
 		"headers that cannot be read": {map[string][]byte{s3_constants.SeaweedFSUploadHeaders: []byte("X-Amz-Acl=%"), s3_constants.SeaweedFSSSES3Encryption: []byte("AES256")},
 			map[string][]string{sse: {"AES256"}}},
 	} {

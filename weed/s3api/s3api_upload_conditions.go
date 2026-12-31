@@ -17,8 +17,7 @@ import (
 // uploadHeaders are headers with settings of an object that CreateMultipartUpload has, and
 // the parts and the completion of the upload do not. Policies for s3:PutObject can have
 // conditions on them, and that action covers all of these requests. So they are judged by
-// the headers that the upload was created with, as on AWS. Tags are not among them, since
-// the upload has those anyway.
+// the headers that the upload was created with, as on AWS.
 var uploadHeaders = []string{
 	s3_constants.AmzCannedAcl,
 	s3_constants.AmzAclFullControl,
@@ -30,6 +29,7 @@ var uploadHeaders = []string{
 	s3_constants.AmzServerSideEncryptionAwsKmsKeyId,
 	s3_constants.AmzServerSideEncryptionCustomerAlgorithm,
 	s3_constants.AmzStorageClass,
+	s3_constants.AmzObjectTagging,
 	s3_constants.AmzObjectLockMode,
 	s3_constants.AmzObjectLockRetainUntilDate,
 	s3_constants.AmzObjectLockLegalHold,
@@ -80,15 +80,9 @@ func uploadEntryConditions(entry *filer_pb.Entry) map[string][]string {
 			headers.Set(s3_constants.AmzServerSideEncryption, s3_constants.SSEAlgorithmAES256)
 		}
 	}
-	tags := make(map[string]string)
-	for key, value := range entry.Extended {
-		if tag, ok := strings.CutPrefix(key, S3TAG_PREFIX); ok {
-			tags[tag] = string(value)
-		}
-	}
 	// as of then: what is left of a retention gets less with every day
 	ctx := policy_engine.WithRequestTime(context.Background(), time.Unix(entry.Attributes.GetCrtime(), 0))
-	creation, err := http.NewRequestWithContext(policy_engine.WithRequestObjectTags(ctx, tags), http.MethodPost, "/?uploads=", nil)
+	creation, err := http.NewRequestWithContext(ctx, http.MethodPost, "/?uploads=", nil)
 	if err != nil {
 		return nil
 	}
