@@ -62,6 +62,7 @@ type commandVolumeFsck struct {
 	collection                *string
 	collectionMatcher         *wildcard.CollectionMatcher
 	knownVolumeIds            map[uint32]bool
+	knownCollections          map[string]bool // of all volumes, also those this run leaves out
 	volumeIds                 map[uint32]bool
 	tempFolder                string
 	verbose                   *bool
@@ -696,8 +697,8 @@ func (c *commandVolumeFsck) findExtraChunksInVolumeServers(dataNodeVolumeIdToVIn
 		// All groups keep the files outside of buckets in the collection with no
 		// name, so its orphans are only known with every group running.
 		groupMissing := !filerGroups[""]
-		for collection, inUse := range collectionInUse {
-			if _, missing := missingFilerGroup(collection, filerGroups); missing && inUse == 0 {
+		for collection := range c.knownCollections {
+			if _, missing := missingFilerGroup(collection, filerGroups); missing && collectionInUse[collection] == 0 {
 				groupMissing = true
 			}
 		}
@@ -1368,6 +1369,7 @@ func (c *commandVolumeFsck) collectVolumeIds() (volumeIdToServer map[string]map[
 	}
 
 	volumeIdToServer = make(map[string]map[uint32]VInfo)
+	c.knownCollections = make(map[string]bool)
 	// collect topology information
 	topologyInfo, _, err := collectTopologyInfo(c.env, 0)
 	if err != nil {
@@ -1399,6 +1401,7 @@ func (c *commandVolumeFsck) collectVolumeIds() (volumeIdToServer map[string]map[
 		for _, diskInfo := range t.DiskInfos {
 			for _, ecShardInfo := range diskInfo.EcShardInfos {
 				ecShardCount += 1
+				c.knownCollections[ecShardInfo.Collection] = true
 				hasShards[ecShardInfo.Id] = true
 				// zero: the server does not tell
 				if ecShardInfo.EncodeTsNs != 0 && ecShardInfo.EncodeTsNs < lastEncode[ecShardInfo.Id] {
@@ -1421,6 +1424,7 @@ func (c *commandVolumeFsck) collectVolumeIds() (volumeIdToServer map[string]map[
 		for _, diskInfo := range t.DiskInfos {
 			for _, vi := range diskInfo.VolumeInfos {
 				volumeCount += 1
+				c.knownCollections[vi.Collection] = true
 				// Beside shards of the same id, a normal volume's index lacks the
 				// needles of the shards.
 				if hasShards[vi.Id] {

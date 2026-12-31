@@ -160,6 +160,9 @@ func TestFilerGroups(t *testing.T) {
 		t.Run(fmt.Sprintf("volume.fsck without the filers of group %q", group), func(t *testing.T) {
 			servers := c.of(group)
 			putFile(t, servers[0], "/notes/a.txt", contentOf(group, "a.txt"))
+			note, err := servers[0].files.LookupDirectoryEntry(context.Background(), &filer_pb.LookupDirectoryEntryRequest{Directory: "/notes", Name: "a.txt"})
+			require.NoError(t, err)
+			require.NotEmpty(t, note.Entry.Chunks)
 			for _, s := range servers {
 				s.stop()
 			}
@@ -168,6 +171,8 @@ func TestFilerGroups(t *testing.T) {
 			require.Contains(t, output, fmt.Sprintf("collection %s looks like a bucket of filer group %q", collectionOf(group), group))
 			require.Contains(t, output, "files outside of buckets may be those of a filer group that is not running")
 			require.Contains(t, output, "metadata logs may be those of a filer that is not running")
+			output = c.shell("", fmt.Sprintf("lock\nvolume.fsck -reallyDeleteFromVolume -forcePurging -cutoffTimeAgo=0 -volumeId=%d\nunlock", note.Entry.Chunks[0].Fid.VolumeId))
+			require.Contains(t, output, "files outside of buckets may be those of a filer group that is not running")
 			for _, s := range servers {
 				c.startServer(s)
 			}
