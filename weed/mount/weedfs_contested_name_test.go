@@ -400,6 +400,32 @@ func TestLaterFileAtTheNewName(t *testing.T) {
 	}
 }
 
+// The inode of the file here is not the number it is stored with, as another file had
+// that one. The event of an earlier rename leaves it at the name all the same.
+func TestLaterFileWithAnInodeOfItsOwn(t *testing.T) {
+	r := newLostNameRun(t)
+	r.wfs.inodeToPath.Lookup("/other", 2, false, false, 43, true)
+	_, flush := r.openForAWhile("fsync")
+	away := r.renameOnFiler("tmp", "final", 77)
+	r.putNew()
+	here, _ := r.wfs.inodeToPath.GetInode("/new")
+	if here == 43 {
+		t.Fatal("the file has the number it is stored with")
+	}
+	r.renameHere("new", "final", fuse.OK)
+	deliverPeerDelete(t, r.wfs, away)
+	if inode, _ := r.wfs.inodeToPath.GetInode("/final"); inode != here {
+		t.Errorf("final is inode %d, want %d", inode, here)
+	}
+	r.fake.mu.Lock()
+	delete(r.fake.records, "final")
+	r.fake.mu.Unlock()
+	deliverPeerDelete(t, r.wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: r.fake.stamp, EventNotification: &filer_pb.EventNotification{OldEntry: away.EventNotification.NewEntry, Signatures: []int32{r.wfs.signature}}})
+	if code := flush(); code != fuse.OK {
+		t.Fatalf("fsync of the file that was replaced: %v", code)
+	}
+}
+
 // The note ends after a while, and is dropped with the next one.
 func TestChangedLatelyEnds(t *testing.T) {
 	table := NewInodeToPath("/", 0)

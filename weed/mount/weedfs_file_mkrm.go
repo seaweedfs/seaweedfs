@@ -1219,7 +1219,7 @@ func (wfs *WFS) holdsLaterFileAt(path util.FullPath, rename meta_cache.EntryInva
 		return fh.tookNameAfter(rename)
 	}
 	cached, _, newer := wfs.cachedEntrySince(path, rename.TsNs)
-	return newer && cached.Inode == inode && rename.FileInode() != 0 && rename.FileInode() != inode
+	return newer && cached.Inode == wfs.inodeToPath.StoredNumber(inode) && rename.FileInode() != 0 && rename.FileInode() != cached.Inode
 }
 
 // holdsLaterDirectoryAt reports whether the filer stored another directory at path

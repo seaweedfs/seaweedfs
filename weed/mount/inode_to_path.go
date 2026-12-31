@@ -424,6 +424,13 @@ func (i *InodeToPath) storedNumber(inode uint64) uint64 {
 	return inode
 }
 
+// StoredNumber is storedNumber for a caller without the table lock.
+func (i *InodeToPath) StoredNumber(inode uint64) uint64 {
+	i.RLock()
+	defer i.RUnlock()
+	return i.storedNumber(inode)
+}
+
 // noteFileInode notes the number the file inode is stored with. Requires the table
 // lock.
 func (i *InodeToPath) noteFileInode(inode, fileInode uint64) {
