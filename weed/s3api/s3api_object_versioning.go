@@ -626,6 +626,8 @@ type versionCollector struct {
 	// directoryMarkers has the listed null version of each key "<dir>/" and the
 	// directory's entry, until the walk meets the .versions folder of the key.
 	directoryMarkers map[string]listedDirectoryMarker
+	// unversioned marks a listing of a bucket that never had versioning.
+	unversioned bool
 	// prefetch reads the folders of a page ahead of the walk, which enters them
 	// one at a time. nil: each folder is listed when the walk gets there.
 	prefetch      *listPrefetcher
@@ -651,7 +653,7 @@ func (vc *versionCollector) readAhead() *listPrefetcher {
 // descends reports whether the walk lists a folder: any that holds versions, and
 // the others unless a delimiter rolls them up, which it mostly does.
 func (vc *versionCollector) descends(entry *filer_pb.Entry) bool {
-	return entry.IsDirectory && (vc.delimiter == "" || strings.HasSuffix(entry.Name, s3_constants.VersionsFolder)) &&
+	return entry.IsDirectory && (vc.delimiter == "" || isHistoryFolder(entry, vc.unversioned)) &&
 		!strings.HasPrefix(entry.Name, s3_constants.MultipartUploadsFolder)
 }
 
@@ -1068,6 +1070,9 @@ func (vc *versionCollector) processRegularFile(currentPath, entryPath string, en
 			return err
 		}
 	}
+	if versionsDirEntry != nil && !isHistoryFolder(versionsDirEntry, vc.unversioned) {
+		versionsDirEntry = nil
+	}
 	if versionsDirEntry != nil && !hasVersionMeta {
 		// .versions exists but file has no version metadata - check for null version in .versions
 		versions, err := vc.getObjectVersionList(normalizedObjectKey, versionsDirEntry)
@@ -1146,6 +1151,8 @@ func (s3a *S3ApiServer) findVersionsRecursively(currentPath, relativePath string
 		delimiter:        delimiter,
 		commonPrefixes:   commonPrefixes,
 	}
+	versioned, versioningErr := s3a.isVersioningConfigured(bucket)
+	vc.unversioned = versioningErr == nil && !versioned
 
 	walked := false
 	var walkErr error
@@ -1197,7 +1204,12 @@ func (vc *versionCollector) collectVersions(currentPath, relativePath string) er
 			if !vc.descends(entry) {
 				continue
 			}
-			if key := versionsFolderKey(path.Join(relativePath, entry.Name)); strings.HasPrefix(key, vc.prefix) && key >= vc.keyMarker {
+			folder := path.Join(relativePath, entry.Name)
+			key := folder + "/"
+			if isHistoryFolder(entry, vc.unversioned) {
+				key = versionsFolderKey(folder)
+			}
+			if strings.HasPrefix(key, vc.prefix) && key >= vc.keyMarker {
 				vc.readAhead().add(currentPath + "/" + entry.Name)
 			}
 		}
@@ -1221,7 +1233,7 @@ func (vc *versionCollector) collectVersions(currentPath, relativePath string) er
 			// A .versions directory stands for the key it holds the versions of: the
 			// prefix and the delimiter apply to that key, not to the directory's name.
 			fullKey := entryPath
-			isVersionsDirectory := entry.IsDirectory && strings.HasSuffix(entry.Name, s3_constants.VersionsFolder)
+			isVersionsDirectory := isHistoryFolder(entry, vc.unversioned)
 			if isVersionsDirectory {
 				fullKey = strings.TrimSuffix(entryPath, s3_constants.VersionsFolder)
 				if !strings.HasPrefix(fullKey, vc.prefix) {
