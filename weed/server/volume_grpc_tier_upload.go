@@ -72,10 +72,16 @@ func (vs *VolumeServer) VolumeTierMoveDatToRemote(req *volume_server_pb.VolumeTi
 	// locate the disk file
 	diskFile, ok := v.DataBackend.(*backend.DiskFile)
 	if !ok {
+		if !v.HasRemoteFile() {
+			return fmt.Errorf("volume %d is memory-mapped or being reloaded", req.VolumeId)
+		}
 		// Already on the remote tier. An earlier call may have failed only to
 		// sync the .vif rename, and success means it is durable.
 		if err := util.FsyncDir(filepath.Dir(v.FileName(".vif"))); err != nil {
 			return fmt.Errorf("volume %d is tiered, fsync dir of its .vif: %w", req.VolumeId, err)
+		}
+		if !req.KeepLocalDatFile {
+			return v.RemoveLeftDat()
 		}
 		return nil
 	}
