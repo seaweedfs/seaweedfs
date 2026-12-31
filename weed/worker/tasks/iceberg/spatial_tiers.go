@@ -261,8 +261,9 @@ type keyRangeSource struct {
 
 // tierMemory is what the catalog entry keeps between runs. Files are named by a hash of their path.
 type tierMemory struct {
-	Grid  string              `json:"grid"`
-	Files map[string][3]int64 `json:"files,omitempty"` // first key, last key, schema
+	Grid string `json:"grid"`
+	// Files: first key, last key and schema; for one whose footer could not be read spatialKeyNone and when to try again
+	Files map[string][3]int64 `json:"files,omitempty"`
 	// Held: partitions left alone until a time (unix ms) after a failed merge
 	Held map[string]int64 `json:"held,omitempty"`
 	// Stops: how many merges of a partition in a row were cancelled early
@@ -335,7 +336,7 @@ func (s *keyRangeSource) load(ctx context.Context, grid *spatialGrid, now time.T
 	if kept.Grid == grid.label && len(kept.Files) > 0 {
 		for _, e := range s.live {
 			key := s.key(e.DataFile())
-			if v, ok := kept.Files[key]; ok {
+			if v, ok := kept.Files[key]; ok && (v[0] != spatialKeyNone || now.UnixMilli() < v[1]) {
 				s.remembered.Files[key] = v
 			}
 		}
@@ -382,6 +383,10 @@ func (s *keyRangeSource) of(plan *spatialPlan, entry iceberg.ManifestEntry) (key
 		return r, r.lo != spatialKeyNone
 	}
 	if r, ok := s.remembered.Files[s.key(entry.DataFile())]; ok {
+		if r[0] == spatialKeyNone {
+			s.recheckAt(time.UnixMilli(r[1]))
+			return keyRange{}, false
+		}
 		return keyRange{lo: r[0], hi: r[1], schema: uint32(r[2]), merge: filePath}, true
 	}
 	b, ok := entryGeoBox(entry, plan.fieldID)
@@ -425,16 +430,24 @@ func (s *keyRangeSource) refine(ctx context.Context, plan *spatialPlan, entry ic
 	})
 	if err != nil {
 		glog.V(1).Infof("iceberg compact: key range of %s: %v", entry.DataFile().FilePath(), err)
-		s.recheckAt(time.Now().Add(footerRetryAfter))
+		retry := time.Now().Add(footerRetryAfter)
+		s.recheckAt(retry)
 		s.readBytes -= size // files that cannot be read must not keep the others from being
+		if !full && ctx.Err() == nil {
+			s.remember(entry, [3]int64{spatialKeyNone, retry.UnixMilli()})
+		}
 		return keyRange{}, false
 	}
 	if full {
 		return refined, true
 	}
-	facts := [3]int64{refined.lo, refined.hi, int64(refined.schema)}
-	s.remembered.Files[s.key(entry.DataFile())], s.added[s.key(entry.DataFile())] = facts, facts
+	s.remember(entry, [3]int64{refined.lo, refined.hi, int64(refined.schema)})
 	return refined, true
+}
+
+func (s *keyRangeSource) remember(entry iceberg.ManifestEntry, facts [3]int64) {
+	key := s.key(entry.DataFile())
+	s.remembered.Files[key], s.added[key] = facts, facts
 }
 
 // footerKeyRange is the key range of the file's row groups' boxes, less the tenth of the rows at either end: in a sorted

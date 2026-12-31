@@ -817,20 +817,31 @@ func TestTierPlanReadsABoundedNumberOfFooters(t *testing.T) {
 	if full.spent && full.recheck.Before(time.Now().Add(time.Hour)) {
 		t.Errorf("the next plan reads the same footers again at %v", full.recheck)
 	}
-	// files that cannot be read are not read again at once
-	for _, f := range files {
-		fs.putEntry(dvTestDataDir, f.Name, &filer_pb.Entry{Name: f.Name, Content: []byte("not a parquet file")})
-	}
-	broken := newKeyRangeSource(client, setup.BucketName, setup.tablePath(), setup.dataPath(), entries, nil)
-	if bins := planTierBins(context.Background(), entries, plan, specs, config, broken); len(bins) != 0 || broken.reads == 0 || broken.recheck.Before(time.Now().Add(time.Hour)) {
-		t.Errorf("broken files: %d sets, %d reads, recheck %v", len(bins), broken.reads, broken.recheck)
-	}
 	if budget := newKeyRangeSource(client, setup.BucketName, setup.tablePath(), setup.dataPath(), entries, nil); true {
 		budget.load(context.Background(), plan.spatial.grid, time.Now())
 		budget.reads = maxFooterReadsPerPlan
 		if bins := planTierBins(context.Background(), entries, plan, specs, config, budget); len(bins) != 0 || !budget.spent || budget.recheck.IsZero() {
 			t.Errorf("no footers left: %d sets, spent %v, recheck %v", len(bins), budget.spent, budget.recheck)
 		}
+	}
+	// files that cannot be read are not read again at once
+	for _, f := range files {
+		fs.putEntry(dvTestDataDir, f.Name, &filer_pb.Entry{Name: f.Name, Content: []byte("not a parquet file")})
+	}
+	reads := 0
+	for pass := range 2 { // the second goes on to the files the first had no reads left for
+		broken := newKeyRangeSource(client, setup.BucketName, setup.tablePath(), setup.dataPath(), entries, nil)
+		if bins := planTierBins(context.Background(), entries, plan, specs, config, broken); len(bins) != 0 || broken.reads == 0 {
+			t.Errorf("broken files: %d sets, %d reads", len(bins), broken.reads)
+		}
+		if again := broken.recheck.Before(time.Now().Add(time.Hour)); again != (pass == 0) {
+			t.Errorf("broken files, pass %d: recheck %v", pass, broken.recheck)
+		}
+		broken.save(context.Background())
+		reads += broken.reads
+	}
+	if reads > len(files) {
+		t.Errorf("%d reads of %d broken files", reads, len(files))
 	}
 }
 
