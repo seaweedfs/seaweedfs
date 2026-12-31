@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/apache/iceberg-go"
-	"github.com/apache/iceberg-go/table"
 	"github.com/google/uuid"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -2512,7 +2511,7 @@ func (h *S3TablesHandler) checkMetadataFile(w http.ResponseWriter, r *http.Reque
 		h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, fmt.Sprintf("failed to read metadata at %s", metadataLocation))
 		return "", err
 	}
-	metadata, err := table.ParseMetadataBytes(data)
+	metadata, err := ParseTableMetadata(data)
 	if err != nil {
 		return invalid(fmt.Errorf("invalid metadata at %s: %w", metadataLocation, err))
 	}

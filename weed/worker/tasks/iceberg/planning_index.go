@@ -112,7 +112,7 @@ func parseTableMetadataEnvelope(metadataBytes []byte, bucketName, tablePath stri
 	}
 	var meta table.Metadata
 	if envelope.Metadata != nil && len(envelope.Metadata.FullMetadata) > 0 {
-		parsed, err := table.ParseMetadataBytes(envelope.Metadata.FullMetadata)
+		parsed, err := s3tables.ParseTableMetadata(envelope.Metadata.FullMetadata)
 		if err != nil {
 			return nil, fmt.Errorf("parse iceberg metadata: %w", err)
 		}

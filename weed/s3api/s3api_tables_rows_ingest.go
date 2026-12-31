@@ -206,7 +206,7 @@ func (ri *tableRowIngester) tableMetadata(ctx context.Context, bucket string, re
 	if cached, ok := ri.metadata.Get(key); ok && cached.sum == sum {
 		return cached.metadata, nil
 	}
-	metadata, err := table.ParseMetadataBytes(source)
+	metadata, err := s3tables.ParseTableMetadata(source)
 	if err != nil {
 		return nil, fmt.Errorf("parse table metadata: %w", err)
 	}

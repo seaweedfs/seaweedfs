@@ -533,7 +533,7 @@ func (s *Server) handleRegisterTable(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "BadRequestException", "Cannot read metadata at "+req.MetadataLocation)
 		return
 	}
-	registered, err := table.ParseMetadataBytes(metadataBytes)
+	registered, err := s3tables.ParseTableMetadata(metadataBytes)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "BadRequestException", fmt.Sprintf("Invalid metadata at %s: %v", req.MetadataLocation, err))
 		return
