@@ -25,7 +25,7 @@ use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
-use rustls::server::{ParsedCertificate, WebPkiClientVerifier};
+use rustls::server::{NoServerSessionStorage, ParsedCertificate, WebPkiClientVerifier};
 use rustls::{
     ClientConfig, DigitallySignedStruct, DistinguishedName, RootCertStore, ServerConfig,
     SignatureScheme,
@@ -221,6 +221,9 @@ fn build_config(files: &GrpcServerTls) -> Result<ServerConfig> {
         })?;
     config.alpn_protocols = vec![b"h2".to_vec()];
     config.require_ems = config.require_ems || crate::tls::require_ems();
+    // A resumed session skips the client certificate check, so a client could
+    // outlive its certificate.
+    config.session_storage = Arc::new(NoServerSessionStorage {});
     Ok(config)
 }
 
@@ -719,6 +722,47 @@ mod tests {
             "the handshake waited behind a silent peer"
         );
         client.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_second_connection_does_not_resume_the_first() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        crate::tls::install_default_crypto_provider();
+        let dir = tempfile::tempdir().unwrap();
+        let tls = ServerTls::load(install(dir.path(), "a")).unwrap();
+
+        for version in [&rustls::version::TLS13, &rustls::version::TLS12] {
+            let mut roots = RootCertStore::empty();
+            for cert in CertificateDer::pem_file_iter(fixture("ca.pem")).unwrap() {
+                roots.add(cert.unwrap()).unwrap();
+            }
+            let config = rustls::ClientConfig::builder_with_protocol_versions(&[version])
+                .with_root_certificates(roots)
+                .with_client_auth_cert(
+                    vec![CertificateDer::from_pem_file(fixture("a.pem")).unwrap()],
+                    PrivateKeyDer::from_pem_file(fixture("a.key")).unwrap(),
+                )
+                .unwrap();
+            let connector = TlsConnector::from(Arc::new(config));
+            for _ in 0..2 {
+                let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+                let (client, server) = tokio::join!(
+                    connector.connect("localhost".try_into().unwrap(), client_io),
+                    tls.acceptor().accept(server_io),
+                );
+                let (mut client, mut server) = (client.unwrap(), server.unwrap());
+                // TLS 1.3 tickets arrive with the first read.
+                server.write_all(b"x").await.unwrap();
+                server.flush().await.unwrap();
+                client.read_u8().await.unwrap();
+                assert_eq!(
+                    server.get_ref().1.handshake_kind(),
+                    Some(rustls::HandshakeKind::Full),
+                    "{:?}",
+                    version.version
+                );
+            }
+        }
     }
 
     #[test]
