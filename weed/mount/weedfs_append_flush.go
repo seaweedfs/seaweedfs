@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sort"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
@@ -200,12 +201,12 @@ func (wfs *WFS) appendsTo(fh *FileHandle, base *filer_pb.Entry) bool {
 // their records go after what it has by now, and it keeps its attributes, but for
 // those that a program has set through the handle (pendingAttrs).
 //
-// Any other create counts on the file being its own and stays refused. So does one
-// whose open, chmod or chown would have failed on that file, and one with a send whose
-// answer was lost: what is there may be that send, with another client's change since.
-// The caller holds the handle's and the publication's locks.
+// Any other create counts on the file being its own and stays refused, as with O_EXCL.
+// So does one whose open, chmod or chown would have failed on that file, and one with
+// a send whose answer was lost: what is there may be that send, with another client's
+// change since. The caller holds the handle's and the publication's locks.
 func (wfs *WFS) joinCreatedFile(ctx context.Context, fh *FileHandle, dir, name string, commit *commitBudget, publication *contentPublication, refusal error) (handled bool, err error) {
-	if !fh.unpublishedCreate() || fh.nameTaken || fh.truncatedBy != nil || len(fh.markSince(nil).sends) > 0 {
+	if !fh.unpublishedCreate() || fh.createFlags&syscall.O_EXCL != 0 || fh.nameTaken || fh.truncatedBy != nil || len(fh.markSince(nil).sends) > 0 {
 		return false, nil
 	}
 	path := util.NewFullPath(dir, name)

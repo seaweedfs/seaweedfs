@@ -301,6 +301,26 @@ func TestNewFileWhoseNameIsFreeAgain(t *testing.T) {
 	}
 }
 
+// An open with O_EXCL was told that the file is its own. With the writeback cache its
+// create waits as well, and the name that another client had since is not taken again.
+func TestExclusiveCreateWhoseNameIsFreeAgain(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	wfs.option.WritebackCache = true
+	fake := attachAppendFiler(t, wfs)
+	fake.stored = peerLog(nil)
+	fake.afterRefused = func() { fake.stored = nil }
+	fh := openNewLog(t, wfs, newLogFlags|syscall.O_EXCL, ownRecord)
+	if err := fh.dirtyPages.FlushData(); err != nil {
+		t.Fatal(err)
+	}
+	if err := wfs.flushMetadataToFiler(context.Background(), fh, "/dir", "file", 0, 0, nil); err == nil {
+		t.Fatalf("flush = OK, stored %v", fake.entry())
+	}
+	if creates := fake.creates.Load(); creates != 1 || fake.entry() != nil {
+		t.Fatalf("%d creates, stored %v, want one that is refused", creates, fake.entry())
+	}
+}
+
 // The filer does not append the records to the other client's file. The flush fails,
 // and the next one starts over: it appends them, or creates the file if the name is
 // free. After a write that is no append it is refused, and the file stays as it is.
@@ -437,6 +457,7 @@ func TestCreateThatDoesNotAppendToAnotherClientsFile(t *testing.T) {
 	}{
 		{"an open without O_APPEND", syscall.O_CREAT | syscall.O_WRONLY, peerLog(nil), nil},
 		{"an open with O_TRUNC, over a file with another mode", newLogFlags | syscall.O_TRUNC, peerLog(nil), nil},
+		{"an open with O_EXCL", newLogFlags | syscall.O_EXCL, peerLog(nil), nil},
 		{"a write without O_APPEND", newLogFlags, peerLog(nil), func(t *testing.T, wfs *WFS, fh *FileHandle, _ *appendFiler) {
 			writeAtEnd(t, wfs, fh, syscall.O_WRONLY, laterRecord)
 		}},
