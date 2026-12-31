@@ -43,6 +43,24 @@ func Region() string {
 	return ""
 }
 
+// BucketRegion is the region that clients are told for a bucket. Without a
+// configured one any is accepted, and it is that of GetBucketLocation, whose
+// empty answer means us-east-1.
+func BucketRegion() string {
+	if r := Region(); r != "" {
+		return r
+	}
+	return "us-east-1"
+}
+
+// isHeadBucket reports whether r is a HeadBucket. S3 answers it with the region
+// even if the caller has no access to the bucket, and the SDKs look for a region
+// with a request that is not signed.
+func isHeadBucket(r *http.Request) bool {
+	vars := mux.Vars(r)
+	return r.Method == http.MethodHead && vars["bucket"] != "" && vars["object"] == ""
+}
+
 func isWrongRegion(errorCode ErrorCode) bool {
 	return errorCode == ErrAuthorizationHeaderWrongRegion || errorCode == ErrAuthorizationQueryWrongRegion
 }
@@ -88,8 +106,8 @@ func WriteErrorResponseWithMessage(w http.ResponseWriter, r *http.Request, error
 		// waits instead of retrying straight into the overload.
 		w.Header().Set("Retry-After", "1")
 	}
-	if isWrongRegion(errorCode) {
-		w.Header().Set(BucketRegionHeader, errorResponse.Region)
+	if isWrongRegion(errorCode) || isHeadBucket(r) && errorCode != ErrNoSuchBucket {
+		w.Header().Set(BucketRegionHeader, BucketRegion())
 	}
 	WriteXMLResponse(w, r, apiError.HTTPStatusCode, errorResponse)
 	PostLog(r, apiError.HTTPStatusCode, errorCode)
@@ -153,16 +171,20 @@ func getRESTErrorResponse(err APIError, resource string, bucket, object, request
 
 // Encodes the response headers into XML format.
 func EncodeXMLResponse(response interface{}) []byte {
-	return append([]byte(xml.Header), EncodeXMLBody(response)...)
+	return encodeXML(xml.Header, response)
 }
 
 // EncodeXMLBody encodes response without the XML declaration, for a body
 // whose declaration was already sent.
 func EncodeXMLBody(response interface{}) []byte {
-	var bytesBuffer bytes.Buffer
-	e := xml.NewEncoder(&bytesBuffer)
-	e.Encode(response)
-	return bytesBuffer.Bytes()
+	return encodeXML("", response)
+}
+
+func encodeXML(declaration string, response interface{}) []byte {
+	var body bytes.Buffer
+	body.WriteString(declaration)
+	xml.NewEncoder(&body).Encode(response)
+	return body.Bytes()
 }
 
 func setCommonHeaders(w http.ResponseWriter, r *http.Request) {
@@ -224,7 +246,7 @@ func WriteResponse(w http.ResponseWriter, r *http.Request, statusCode int, respo
 	}
 	w.WriteHeader(statusCode)
 	if response != nil && canHaveBody && r.Method != http.MethodHead {
-		glog.V(4).Infof("status %d %s: %s", statusCode, mType, string(response))
+		glog.V(4).Infof("status %d %s: %s", statusCode, mType, response)
 		_, err := w.Write(response)
 		if err != nil {
 			glog.V(1).Infof("write err: %v", err)

@@ -142,11 +142,12 @@ type installHandleV3 struct {
 	completed atomic.Bool
 }
 
-// beginBaseInstallV3 is the DESIGN 8.1 begin. It refuses, before any
-// descriptor or extent write, unless BaseLSN covers both the acknowledged W
-// and the checkpoint. It then freezes P (the writer's head, a record
-// boundary), publishes installing (BaseLSN, BaseCursor = P, the new ID) and
-// republishes it into the other slot, so both fallback choices are
+// beginBaseInstallV3 is the DESIGN 8.1 begin. The BASE of an earlier install
+// retires first, if it is still there. The begin refuses, before any
+// descriptor or extent write of its own, unless BaseLSN covers both the
+// acknowledged W and the checkpoint. It then freezes P (the writer's head, a
+// record boundary), publishes installing (BaseLSN, BaseCursor = P, the new ID)
+// and republishes it into the other slot, so both fallback choices are
 // installing before the first BASE mutation is admitted.
 func (s *WALStore) beginBaseInstallV3(baseLSN uint64, id [16]byte) (*installHandleV3, error) {
 	v := s.v3
@@ -168,6 +169,9 @@ func (s *WALStore) beginBaseInstallV3(baseLSN uint64, id [16]byte) (*installHand
 	defer s.captureMu.Unlock()
 	s.lifecycleMu.RLock()
 	defer s.lifecycleMu.RUnlock()
+	if err := s.retireInstalledBaseV3(); err != nil {
+		return nil, err
+	}
 	v.syncMu.Lock()
 	defer v.syncMu.Unlock()
 	s.mu.Lock()
@@ -189,8 +193,8 @@ func (s *WALStore) beginBaseInstallV3(baseLSN uint64, id [16]byte) (*installHand
 	d := v.pub.current()
 	switch d.BaseState {
 	case BaseInstalled:
-		// installed -> installing is not an 8.5 edge: retire first. A
-		// replica re-added with its older store meets this (v1 limit).
+		// installed -> installing is not an 8.5 edge, and this store keeps its
+		// BASE (DeferBaseRetirementV3).
 		return nil, fmt.Errorf("%w: begin while installed (retire first): %w", errDescriptorTransition, ErrRebuildRetainedBase)
 	case BaseInstalling:
 		if d.BaseInstallID == id {
@@ -263,6 +267,33 @@ func (s *WALStore) beginBaseInstallV3(baseLSN uint64, id [16]byte) (*installHand
 		return nil, err
 	}
 	return &installHandleV3{s: s, id: id, epoch: v.installEpoch}, nil
+}
+
+// retireInstalledBaseV3 retires the BASE that the last install left, for a
+// new one to begin (DESIGN 8.5: installed -> none -> installing). The first
+// checkpoint that covers BaseLSN retires it, but the flusher makes none while
+// the volume takes no write. The completion has synced the whole image, so
+// that checkpoint is due: it is published like an inherited frontier, below
+// which no record is needed. A hold does not stop it: it is a primary's, and a
+// store that takes a BASE is no primary's. The caller holds installMu,
+// captureMu and lifecycleMu, so nothing is appended meanwhile.
+func (s *WALStore) retireInstalledBaseV3() error {
+	v := s.v3
+	s.mu.RLock()
+	usable := !s.closed && v.w != nil
+	s.mu.RUnlock()
+	if !usable || v.pub.current().BaseState != BaseInstalled || v.pub.retireGate.Load() == retireDeferredV3 {
+		return nil // if the begin must be refused, it says why
+	}
+	// The flusher publishes no checkpoint meanwhile, as in markBaseCompleteV3.
+	cp := s.HoldCheckpointBelow(1)
+	defer s.CancelCheckpointHold(1)
+	d := v.pub.current()
+	if d.BaseState != BaseInstalled {
+		return nil // its last one retired the BASE
+	}
+	_, err := s.publishCheckpointV3(max(cp, d.BaseLSN), true, v.recoverGen.Load())
+	return err
 }
 
 // BeginBaseInstall is the BASE install seam (DESIGN 8.7). A v3 store runs
@@ -678,11 +709,11 @@ func (s *WALStore) InstalledBaseLSN() (uint64, bool) {
 
 // Caller holds installMu exclusively and no lower lock. The returned release
 // must be deferred before acquiring captureMu, so it runs after lower unlocks.
-// ErrRebuildRetainedBase: a rebuild began on a store whose earlier BASE is
-// still installed (a replica removed and added back with its older store).
-// v1 does not retire it for a new rebuild; the operator wipes the replica's
-// data directory and adds it back as a new replica.
-var ErrRebuildRetainedBase = errors.New("re-add with a retained base is not supported in v1: wipe the replica's data directory and re-add")
+// ErrRebuildRetainedBase: a rebuild began on a store that keeps the BASE of
+// an earlier one (DeferBaseRetirementV3). Every other store retires it first
+// (retireInstalledBaseV3). The operator wipes the replica's data directory
+// and adds it back as a new replica.
+var ErrRebuildRetainedBase = errors.New("this store keeps the base of an earlier rebuild: wipe the replica's data directory and re-add")
 
 func holdChunkBaseTransitionV3(h *chunkHooks) (func(), error) {
 	if h == nil {

@@ -5,8 +5,8 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1402,16 +1402,28 @@ func TestChunkReadAtBoundaryReadDoesNotWaitForTheChunkItLeaves(t *testing.T) {
 	if err := <-head; err != context.Canceled {
 		t.Fatalf("the head read: got %v, want context.Canceled", err)
 	}
-	before := runtime.NumGoroutine()
 	boundary := make(chan error, 1)
+	readID := make(chan string, 1)
 	go func() {
+		readID <- goroutineID()
 		_, err := reader.ReadAt(make([]byte, chunkSize+8<<10), base)
 		boundary <- err
 	}()
 	select {
 	case <-chunk1Started:
-		if started := runtime.NumGoroutine() - before; started >= views {
-			t.Errorf("the read runs %d goroutines with %d views of the chunk it leaves", started, views)
+		// those done with the other chunks can take a moment to exit
+		createdByRead := " in goroutine " + <-readID + "\n"
+		running := views
+		for deadline := time.Now().Add(5 * time.Second); running >= views && time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+			running = 0
+			for _, g := range goroutineStacks() {
+				if strings.Contains(g, createdByRead) {
+					running++
+				}
+			}
+		}
+		if running == 0 || running >= views {
+			t.Errorf("the read runs %d goroutines with %d views of the chunk it leaves", running, views)
 		}
 	case <-time.After(5 * time.Second):
 		t.Error("chunk1 was not fetched while chunk0 was still downloading")

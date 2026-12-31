@@ -91,7 +91,7 @@ func TestWriteNeedle_CompatibilityWithLegacy(t *testing.T) {
 				Name:         []byte("filename.txt"),
 				Mime:         []byte("text/plain"),
 				LastModified: 0x1234567890,
-				Ttl:          nil, // Add TTL if needed
+				Ttl:          &TTL{Count: 3, Unit: Day},
 				Pairs:        []byte("key=value"),
 				PairsSize:    9,
 				Checksum:     0xCAFEBABE,
@@ -124,6 +124,22 @@ func TestWriteNeedle_CompatibilityWithLegacy(t *testing.T) {
 				t.Errorf("Data layout mismatch for version %d\nLegacy: %x\nNew:    %x", version, legacyBuf.Bytes(), newBuf.Bytes())
 			}
 		})
+	}
+}
+
+func TestWriteNeedleReportsTheRecordLength(t *testing.T) {
+	for _, version := range []Version{Version1, Version2, Version3} {
+		for dataSize := 1; dataSize <= 16; dataSize++ {
+			n := &Needle{Id: 1, Data: make([]byte, dataSize)}
+			buf := &bytes.Buffer{}
+			_, actualSize, err := writeNeedleByVersion(version, n, 0, buf)
+			if err != nil {
+				t.Fatalf("version %d: write %d data bytes: %v", version, dataSize, err)
+			}
+			if actualSize != int64(buf.Len()) {
+				t.Errorf("version %d: %d data bytes: reported %d bytes, wrote %d", version, dataSize, actualSize, buf.Len())
+			}
+		}
 	}
 }
 

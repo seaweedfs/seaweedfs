@@ -3,7 +3,7 @@ package volume_server_merge_test
 import (
 	"context"
 	"fmt"
-	"os"
+	"net/http"
 	"os/exec"
 	"strings"
 	"testing"
@@ -14,441 +14,267 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 )
 
-// runWeedShell executes a weed shell command by providing commands via stdin with lock/unlock.
-// It uses a timeout to prevent hanging if the weed shell process becomes unresponsive.
-func runWeedShell(t *testing.T, weedBinary, masterAddr, shellCommand string) (output string, err error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
+const testCookie = uint32(0x5EA3EED5)
 
-	cmd := exec.CommandContext(ctx, weedBinary, "shell", "-master="+masterAddr)
-	// Wrap command in lock/unlock for cluster-wide operations
-	shellCommands := "lock\n" + shellCommand + "\nunlock\nexit\n"
-	cmd.Stdin = strings.NewReader(shellCommands)
-	outputBytes, err := cmd.CombinedOutput()
-	output = string(outputBytes)
-	if err != nil {
-		if ctx.Err() == context.DeadlineExceeded {
-			t.Logf("weed shell command '%s' timed out after 30s", shellCommand)
-		} else {
-			t.Logf("weed shell command '%s' output: %s, error: %v", shellCommand, output, err)
-		}
-	}
-	return output, err
+// replicatedVolume is a volume with replicas on servers 0 and 1 of a three
+// server cluster. volume.merge uses server 2 for its temporary copy.
+type replicatedVolume struct {
+	id         uint32
+	cluster    *framework.MultiVolumeCluster
+	grpc       []volume_server_pb.VolumeServerClient
+	httpClient *http.Client
 }
 
-// TestVolumeMergeBasic verifies the basic volume.merge workflow using the weed shell command
+func newReplicatedVolume(t *testing.T, volumeID uint32) *replicatedVolume {
+	t.Helper()
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	v := &replicatedVolume{
+		id:         volumeID,
+		cluster:    framework.StartTripleVolumeCluster(t, matrix.P1()),
+		httpClient: framework.NewHTTPClient(),
+	}
+	for i := 0; i < 3; i++ {
+		conn, client := framework.DialVolumeServer(t, v.cluster.VolumeGRPCAddress(i))
+		t.Cleanup(func() { conn.Close() })
+		v.grpc = append(v.grpc, client)
+	}
+	for i := 0; i < 2; i++ {
+		framework.AllocateVolume(t, v.grpc[i], volumeID, "")
+	}
+	if !framework.WaitForMasterReplicaCount(t, v.httpClient, v.cluster.MasterURL(), volumeID, 2, 10*time.Second) {
+		t.Fatalf("master did not learn both replicas of volume %d", volumeID)
+	}
+	return v
+}
+
+// url addresses one replica only: type=replicate keeps a delete, and
+// proxied=true a read, from reaching the other one.
+func (v *replicatedVolume) url(server int, key uint64) string {
+	return fmt.Sprintf("%s/%s?type=replicate&proxied=true", v.cluster.VolumeAdminURL(server), framework.NewFileID(v.id, key, testCookie))
+}
+
+func (v *replicatedVolume) write(t *testing.T, server int, key uint64, content string) {
+	t.Helper()
+	fid := framework.NewFileID(v.id, key, testCookie) + "?type=replicate"
+	resp := framework.UploadBytes(t, v.httpClient, v.cluster.VolumeAdminURL(server), fid, []byte(content))
+	body := framework.ReadAllAndClose(t, resp)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("write key %d on server %d: status %d: %s", key, server, resp.StatusCode, body)
+	}
+}
+
+func (v *replicatedVolume) writeAll(t *testing.T, key uint64, content string) {
+	t.Helper()
+	for server := 0; server < 2; server++ {
+		v.write(t, server, key, content)
+	}
+}
+
+func (v *replicatedVolume) delete(t *testing.T, server int, key uint64) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodDelete, v.url(server, key), nil)
+	if err != nil {
+		t.Fatalf("build delete request: %v", err)
+	}
+	resp := framework.DoRequest(t, v.httpClient, req)
+	body := framework.ReadAllAndClose(t, resp)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("delete key %d on server %d: status %d: %s", key, server, resp.StatusCode, body)
+	}
+}
+
+// expect checks what one server returns for a key; an empty want means the key
+// must not be found.
+func (v *replicatedVolume) expect(t *testing.T, server int, key uint64, want string) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, v.url(server, key), nil)
+	if err != nil {
+		t.Fatalf("build read request: %v", err)
+	}
+	resp := framework.DoRequest(t, v.httpClient, req)
+	body := string(framework.ReadAllAndClose(t, resp))
+	if want == "" {
+		if resp.StatusCode != http.StatusNotFound {
+			t.Errorf("key %d on server %d: got status %d %q, want 404", key, server, resp.StatusCode, body)
+		}
+		return
+	}
+	if resp.StatusCode != http.StatusOK || body != want {
+		t.Errorf("key %d on server %d: got status %d %q, want %q", key, server, resp.StatusCode, body, want)
+	}
+}
+
+func (v *replicatedVolume) expectAll(t *testing.T, key uint64, want string) {
+	t.Helper()
+	for server := 0; server < 2; server++ {
+		v.expect(t, server, key, want)
+	}
+}
+
+func (v *replicatedVolume) markReadonly(t *testing.T) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for server := 0; server < 2; server++ {
+		if _, err := v.grpc[server].VolumeMarkReadonly(ctx, &volume_server_pb.VolumeMarkReadonlyRequest{VolumeId: v.id}); err != nil {
+			t.Fatalf("mark volume %d readonly on server %d: %v", v.id, server, err)
+		}
+	}
+	v.expectReadonly(t, true)
+}
+
+func (v *replicatedVolume) expectReadonly(t *testing.T, want bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for server := 0; server < 2; server++ {
+		status, err := v.grpc[server].VolumeStatus(ctx, &volume_server_pb.VolumeStatusRequest{VolumeId: v.id})
+		if err != nil {
+			t.Fatalf("status of volume %d on server %d: %v", v.id, server, err)
+		}
+		if status.GetIsReadOnly() != want {
+			t.Errorf("volume %d on server %d: readonly = %v, want %v", v.id, server, status.GetIsReadOnly(), want)
+		}
+	}
+}
+
+func (v *replicatedVolume) expectNoTemporaryCopy(t *testing.T) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := v.grpc[2].VolumeStatus(ctx, &volume_server_pb.VolumeStatusRequest{VolumeId: v.id})
+	if err == nil || !strings.Contains(err.Error(), "not found volume") {
+		t.Errorf("temporary copy of volume %d on server 2: got %v, want not found", v.id, err)
+	}
+}
+
+func (v *replicatedVolume) runMerge(t *testing.T) (string, error) {
+	t.Helper()
+	weedBinary, err := framework.FindOrBuildWeedBinary()
+	if err != nil {
+		t.Fatalf("find weed binary: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, weedBinary, "shell", "-master="+v.cluster.MasterAddress())
+	cmd.Stdin = strings.NewReader(fmt.Sprintf("lock\nvolume.merge -volumeId %d\nunlock\nexit\n", v.id))
+	output, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatalf("volume.merge did not finish: %v\n%s", ctx.Err(), output)
+	}
+	return string(output), err
+}
+
+func (v *replicatedVolume) merge(t *testing.T) {
+	t.Helper()
+	output, err := v.runMerge(t)
+	if err != nil {
+		t.Fatalf("volume.merge: %v\n%s", err, output)
+	}
+	if !strings.Contains(output, fmt.Sprintf("merged volume %d from 2 replicas", v.id)) {
+		t.Fatalf("no success message from volume.merge:\n%s", output)
+	}
+	v.expectNoTemporaryCopy(t)
+}
+
 func TestVolumeMergeBasic(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping integration test in short mode")
-	}
+	v := newReplicatedVolume(t, 100)
+	v.writeAll(t, 1, "same on both")
 
-	// Start a triple cluster with 3 volume servers (needed for merge which allocates to a third location)
-	cluster := framework.StartTripleVolumeCluster(t, matrix.P1())
+	v.merge(t)
 
-	// Connect to volume servers to allocate volumes
-	conn0, volumeClient0 := framework.DialVolumeServer(t, cluster.VolumeGRPCAddress(0))
-	defer conn0.Close()
-
-	conn1, volumeClient1 := framework.DialVolumeServer(t, cluster.VolumeGRPCAddress(1))
-	defer conn1.Close()
-
-	const volumeID = uint32(100)
-
-	// Allocate volume on only 2 servers (replicas)
-	// The merge command will allocate on the 3rd server as a temporary location
-	framework.AllocateVolume(t, volumeClient0, volumeID, "")
-	framework.AllocateVolume(t, volumeClient1, volumeID, "")
-
-	t.Logf("Successfully allocated volume %d on servers 0 and 1 as replicas", volumeID)
-
-	// Get weed binary
-	weedBinary := os.Getenv("WEED_BINARY")
-	if weedBinary == "" {
-		var err error
-		weedBinary, err = framework.FindOrBuildWeedBinary()
-		if err != nil {
-			t.Fatalf("failed to find weed binary: %v", err)
-		}
-	}
-
-	// Execute volume.merge command via weed shell
-	output, err := runWeedShell(t, weedBinary, cluster.MasterAddress(), fmt.Sprintf("volume.merge -volumeId %d", volumeID))
-
-	t.Logf("volume.merge command output:\n%s", output)
-
-	if err != nil {
-		t.Fatalf("volume.merge command failed: %v\noutput: %s", err, output)
-	}
-
-	// Verify the success message in output
-	if !strings.Contains(output, fmt.Sprintf("merged volume %d", volumeID)) {
-		t.Fatalf("expected success message in output, got: %s", output)
-	}
-
-	t.Logf("Successfully executed volume.merge command for volume %d", volumeID)
+	v.expectAll(t, 1, "same on both")
 }
 
-// TestVolumeMergeReadonly verifies that volume.merge requires readonly state
+// Writable replicas are frozen for the merge and accept writes again after it.
 func TestVolumeMergeReadonly(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping integration test in short mode")
-	}
+	v := newReplicatedVolume(t, 101)
+	v.writeAll(t, 1, "before")
+	v.expectReadonly(t, false)
 
-	cluster := framework.StartTripleVolumeCluster(t, matrix.P1())
+	v.merge(t)
 
-	// Connect to volume servers
-	conn0, volumeClient0 := framework.DialVolumeServer(t, cluster.VolumeGRPCAddress(0))
-	defer conn0.Close()
-
-	conn1, volumeClient1 := framework.DialVolumeServer(t, cluster.VolumeGRPCAddress(1))
-	defer conn1.Close()
-
-	const volumeID = uint32(101)
-
-	// Allocate volumes on only 2 servers (the merge will allocate on the 3rd)
-	framework.AllocateVolume(t, volumeClient0, volumeID, "")
-	framework.AllocateVolume(t, volumeClient1, volumeID, "")
-
-	// Get weed binary
-	weedBinary := os.Getenv("WEED_BINARY")
-	if weedBinary == "" {
-		var err error
-		weedBinary, err = framework.FindOrBuildWeedBinary()
-		if err != nil {
-			t.Fatalf("failed to find weed binary: %v", err)
-		}
-	}
-
-	// Test 1: Merge while writable (merge command will mark volumes readonly as needed)
-	output, err := runWeedShell(t, weedBinary, cluster.MasterAddress(), fmt.Sprintf("volume.merge -volumeId %d", volumeID))
-	if err != nil {
-		t.Logf("merge on writable volumes failed: %v\noutput: %s", err, output)
-		t.Fatalf("volume.merge should work on writable volumes (marks them readonly internally)")
-	}
-
-	if !strings.Contains(output, fmt.Sprintf("merged volume %d", volumeID)) {
-		t.Fatalf("expected success message in output, got: %s", output)
-	}
-
-	// Verify volumes were marked readonly during merge and restored after
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	// Check that volumes are writable again after merge (were restored)
-	status0, err := volumeClient0.VolumeStatus(ctx, &volume_server_pb.VolumeStatusRequest{
-		VolumeId: volumeID,
-	})
-	if err != nil {
-		t.Fatalf("failed to get status after merge: %v", err)
-	}
-
-	status1, err := volumeClient1.VolumeStatus(ctx, &volume_server_pb.VolumeStatusRequest{
-		VolumeId: volumeID,
-	})
-	if err != nil {
-		t.Fatalf("failed to get status from server 1 after merge: %v", err)
-	}
-
-	if status0.GetIsReadOnly() {
-		t.Fatalf("expected volume to be writable again after merge on server 0")
-	}
-
-	if status1.GetIsReadOnly() {
-		t.Fatalf("expected volume to be writable again after merge on server 1")
-	}
-
-	t.Logf("Successfully tested merge on writable volumes and writable restoration")
+	v.expectReadonly(t, false)
+	v.writeAll(t, 2, "after")
+	v.expectAll(t, 1, "before")
+	v.expectAll(t, 2, "after")
 }
 
-// TestVolumeMergeRestore verifies that merge restores writable state for originally-writable replicas
+// Replicas that were readonly without persisting it are writable once rebuilt.
 func TestVolumeMergeRestore(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping integration test in short mode")
-	}
+	v := newReplicatedVolume(t, 102)
+	v.writeAll(t, 1, "content")
+	v.markReadonly(t)
 
-	cluster := framework.StartTripleVolumeCluster(t, matrix.P1())
+	v.merge(t)
 
-	conn0, volumeClient0 := framework.DialVolumeServer(t, cluster.VolumeGRPCAddress(0))
-	defer conn0.Close()
-
-	conn1, volumeClient1 := framework.DialVolumeServer(t, cluster.VolumeGRPCAddress(1))
-	defer conn1.Close()
-
-	const volumeID = uint32(102)
-
-	// Allocate volume on only 2 servers (the merge will allocate on the 3rd)
-	framework.AllocateVolume(t, volumeClient0, volumeID, "")
-	framework.AllocateVolume(t, volumeClient1, volumeID, "")
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	// Mark both as readonly
-	_, err := volumeClient0.VolumeMarkReadonly(ctx, &volume_server_pb.VolumeMarkReadonlyRequest{
-		VolumeId: volumeID,
-		Persist:  false,
-	})
-	if err != nil {
-		t.Fatalf("failed to mark readonly: %v", err)
-	}
-
-	_, err = volumeClient1.VolumeMarkReadonly(ctx, &volume_server_pb.VolumeMarkReadonlyRequest{
-		VolumeId: volumeID,
-		Persist:  false,
-	})
-	if err != nil {
-		t.Fatalf("failed to mark readonly on server 1: %v", err)
-	}
-
-	// Get weed binary
-	weedBinary := os.Getenv("WEED_BINARY")
-	if weedBinary == "" {
-		var err error
-		weedBinary, err = framework.FindOrBuildWeedBinary()
-		if err != nil {
-			t.Fatalf("failed to find weed binary: %v", err)
-		}
-	}
-
-	// Execute volume.merge via shell
-	output, err := runWeedShell(t, weedBinary, cluster.MasterAddress(), fmt.Sprintf("volume.merge -volumeId %d", volumeID))
-
-	t.Logf("volume.merge output: %s, error: %v", output, err)
-
-	if err != nil {
-		t.Fatalf("volume.merge failed: %v\noutput: %s", err, output)
-	}
-
-	if !strings.Contains(output, fmt.Sprintf("merged volume %d", volumeID)) {
-		t.Fatalf("expected success message in output, got: %s", output)
-	}
-
-	// After merge, verify that originally-writable replicas are writable again
-	// (The merge command should restore writable state for replicas that were writable before readonly)
-	// Actually both were writable initially, then marked readonly, so both should be restored
-
-	// Poll for writable state restoration instead of fixed sleep
-	maxRetries := 50 // ~5s total with 100ms sleeps
-	for retries := 0; retries < maxRetries; retries++ {
-		status0, err := volumeClient0.VolumeStatus(ctx, &volume_server_pb.VolumeStatusRequest{
-			VolumeId: volumeID,
-		})
-		if err == nil && !status0.GetIsReadOnly() {
-			// Server 0 is writable, check server 1
-			status1, err := volumeClient1.VolumeStatus(ctx, &volume_server_pb.VolumeStatusRequest{
-				VolumeId: volumeID,
-			})
-			if err == nil && !status1.GetIsReadOnly() {
-				// Both are writable, break out
-				break
-			}
-		}
-		if retries < maxRetries-1 {
-			time.Sleep(100 * time.Millisecond)
-		}
-	}
-
-	status0Final, err := volumeClient0.VolumeStatus(ctx, &volume_server_pb.VolumeStatusRequest{
-		VolumeId: volumeID,
-	})
-	if err != nil {
-		t.Fatalf("failed to get final status for server 0: %v", err)
-	}
-
-	status1Final, err := volumeClient1.VolumeStatus(ctx, &volume_server_pb.VolumeStatusRequest{
-		VolumeId: volumeID,
-	})
-	if err != nil {
-		t.Fatalf("failed to get final status for server 1: %v", err)
-	}
-
-	if status0Final.GetIsReadOnly() {
-		t.Fatalf("expected volume %d to be writable on server 0 after merge, but it's still readonly", volumeID)
-	}
-
-	if status1Final.GetIsReadOnly() {
-		t.Fatalf("expected volume %d to be writable on server 1 after merge, but it's still readonly", volumeID)
-	}
-
-	t.Logf("After merge - volume %d on server 0: readonly=%v, server 1: readonly=%v", volumeID, status0Final.GetIsReadOnly(), status1Final.GetIsReadOnly())
-
-	t.Logf("Successfully tested merge and restore workflow for volume %d", volumeID)
+	v.expectReadonly(t, false)
+	v.expectAll(t, 1, "content")
 }
 
-// TestVolumeMergeTailNeedles verifies the volume.merge command with empty volumes
+// An overwrite and a delete both replicas have survive the merge.
 func TestVolumeMergeTailNeedles(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping integration test in short mode")
+	v := newReplicatedVolume(t, 200)
+	const keys = 50
+	for key := uint64(1); key <= keys; key++ {
+		v.writeAll(t, key, fmt.Sprintf("needle %d", key))
+	}
+	v.writeAll(t, 1, "overwritten")
+	for server := 0; server < 2; server++ {
+		v.delete(t, server, 2)
 	}
 
-	cluster := framework.StartTripleVolumeCluster(t, matrix.P1())
+	v.merge(t)
 
-	conn0, volumeClient0 := framework.DialVolumeServer(t, cluster.VolumeGRPCAddress(0))
-	defer conn0.Close()
-
-	conn1, volumeClient1 := framework.DialVolumeServer(t, cluster.VolumeGRPCAddress(1))
-	defer conn1.Close()
-
-	const volumeID = uint32(200)
-
-	// Allocate empty volumes on only 2 servers (the merge will allocate on the 3rd)
-	framework.AllocateVolume(t, volumeClient0, volumeID, "")
-	framework.AllocateVolume(t, volumeClient1, volumeID, "")
-
-	// Mark as readonly
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	_, err := volumeClient0.VolumeMarkReadonly(ctx, &volume_server_pb.VolumeMarkReadonlyRequest{
-		VolumeId: volumeID,
-		Persist:  false,
-	})
-	if err != nil {
-		t.Fatalf("failed to mark readonly on server 0: %v", err)
+	v.expectAll(t, 1, "overwritten")
+	v.expectAll(t, 2, "")
+	for key := uint64(3); key <= keys; key++ {
+		v.expectAll(t, key, fmt.Sprintf("needle %d", key))
 	}
-
-	_, err = volumeClient1.VolumeMarkReadonly(ctx, &volume_server_pb.VolumeMarkReadonlyRequest{
-		VolumeId: volumeID,
-		Persist:  false,
-	})
-	if err != nil {
-		t.Fatalf("failed to mark readonly on server 1: %v", err)
-	}
-
-	// Get weed binary
-	weedBinary := os.Getenv("WEED_BINARY")
-	if weedBinary == "" {
-		var err error
-		weedBinary, err = framework.FindOrBuildWeedBinary()
-		if err != nil {
-			t.Fatalf("failed to find weed binary: %v", err)
-		}
-	}
-
-	// Execute volume.merge command on empty volumes
-	output, err := runWeedShell(t, weedBinary, cluster.MasterAddress(), fmt.Sprintf("volume.merge -volumeId %d", volumeID))
-
-	t.Logf("merge empty volumes - output: %s, error: %v", output, err)
-
-	if err != nil {
-		t.Fatalf("volume.merge failed on empty volumes: %v\noutput: %s", err, output)
-	}
-
-	// Verify merge completed successfully
-	if !strings.Contains(output, fmt.Sprintf("merged volume %d", volumeID)) {
-		t.Fatalf("expected success message in output, got: %s", output)
-	}
-
-	t.Logf("Successfully merged empty volumes %d", volumeID)
 }
 
-// TestVolumeMergeDivergentReplicas simulates a realistic merge scenario using shell command
+// Each replica misses changes the other one has.
 func TestVolumeMergeDivergentReplicas(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping integration test in short mode")
+	v := newReplicatedVolume(t, 201)
+	v.writeAll(t, 1, "same on both")
+	v.writeAll(t, 2, "old")
+	v.writeAll(t, 3, "deleted on server 0")
+	v.write(t, 0, 4, "only on server 0")
+	v.write(t, 1, 5, "only on server 1")
+	v.write(t, 0, 2, "new")
+	v.delete(t, 0, 3)
+
+	v.expect(t, 1, 2, "old")
+	v.expect(t, 1, 3, "deleted on server 0")
+	v.expect(t, 1, 4, "")
+	v.expect(t, 0, 5, "")
+
+	v.merge(t)
+
+	v.expectAll(t, 1, "same on both")
+	v.expectAll(t, 2, "new")
+	v.expectAll(t, 3, "")
+	v.expectAll(t, 4, "only on server 0")
+	v.expectAll(t, 5, "only on server 1")
+}
+
+// An empty merged copy never replaces the replicas.
+func TestVolumeMergeEmptyReplicas(t *testing.T) {
+	v := newReplicatedVolume(t, 202)
+
+	output, err := v.runMerge(t)
+	if err == nil {
+		t.Fatalf("volume.merge accepted empty replicas:\n%s", output)
+	}
+	if !strings.Contains(output, fmt.Sprintf("merged volume %d is empty; keeping original replicas", v.id)) {
+		t.Fatalf("unexpected volume.merge output:\n%s", output)
 	}
 
-	cluster := framework.StartTripleVolumeCluster(t, matrix.P1())
-
-	// Connect to both servers
-	conn0, volumeClient0 := framework.DialVolumeServer(t, cluster.VolumeGRPCAddress(0))
-	defer conn0.Close()
-
-	conn1, volumeClient1 := framework.DialVolumeServer(t, cluster.VolumeGRPCAddress(1))
-	defer conn1.Close()
-
-	const volumeID = uint32(201)
-
-	// Allocate the same volume on only 2 servers (the merge will allocate on the 3rd)
-	framework.AllocateVolume(t, volumeClient0, volumeID, "")
-	framework.AllocateVolume(t, volumeClient1, volumeID, "")
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	// Verify both volumes are initially writable
-	status0, err := volumeClient0.VolumeStatus(ctx, &volume_server_pb.VolumeStatusRequest{
-		VolumeId: volumeID,
-	})
-	if err != nil {
-		t.Fatalf("failed to get status for server 0: %v", err)
-	}
-
-	status1, err := volumeClient1.VolumeStatus(ctx, &volume_server_pb.VolumeStatusRequest{
-		VolumeId: volumeID,
-	})
-	if err != nil {
-		t.Fatalf("failed to get status for server 1: %v", err)
-	}
-
-	if status0.GetIsReadOnly() || status1.GetIsReadOnly() {
-		t.Fatalf("expected both volumes to be writable initially")
-	}
-
-	// Mark both as readonly to simulate merge precondition
-	_, err = volumeClient0.VolumeMarkReadonly(ctx, &volume_server_pb.VolumeMarkReadonlyRequest{
-		VolumeId: volumeID,
-		Persist:  false,
-	})
-	if err != nil {
-		t.Fatalf("failed to mark readonly on server 0: %v", err)
-	}
-
-	_, err = volumeClient1.VolumeMarkReadonly(ctx, &volume_server_pb.VolumeMarkReadonlyRequest{
-		VolumeId: volumeID,
-		Persist:  false,
-	})
-	if err != nil {
-		t.Fatalf("failed to mark readonly on server 1: %v", err)
-	}
-
-	// Verify both are readonly
-	status0Again, err := volumeClient0.VolumeStatus(ctx, &volume_server_pb.VolumeStatusRequest{
-		VolumeId: volumeID,
-	})
-	if err != nil {
-		t.Fatalf("failed to get status after readonly: %v", err)
-	}
-
-	if !status0Again.GetIsReadOnly() {
-		t.Fatalf("expected volume %d to be readonly", volumeID)
-	}
-
-	// Also verify server 1 is readonly
-	status1Again, err := volumeClient1.VolumeStatus(ctx, &volume_server_pb.VolumeStatusRequest{
-		VolumeId: volumeID,
-	})
-	if err != nil {
-		t.Fatalf("failed to get status on server 1 after readonly: %v", err)
-	}
-
-	if !status1Again.GetIsReadOnly() {
-		t.Fatalf("expected volume %d to be readonly on server 1", volumeID)
-	}
-
-	// Get weed binary
-	weedBinary := os.Getenv("WEED_BINARY")
-	if weedBinary == "" {
-		var err error
-		weedBinary, err = framework.FindOrBuildWeedBinary()
-		if err != nil {
-			t.Fatalf("failed to find weed binary: %v", err)
-		}
-	}
-
-	// Execute volume.merge command via shell
-	output, err := runWeedShell(t, weedBinary, cluster.MasterAddress(), fmt.Sprintf("volume.merge -volumeId %d", volumeID))
-
-	t.Logf("merge divergent replicas - output: %s, error: %v", output, err)
-
-	if err != nil {
-		t.Fatalf("volume.merge failed: %v\noutput: %s", err, output)
-	}
-
-	// Verify merge completed successfully
-	if !strings.Contains(output, fmt.Sprintf("merged volume %d", volumeID)) {
-		t.Fatalf("expected success message in output, got: %s", output)
-	}
-
-	t.Logf("Successfully merged divergent replicas for volume %d using shell command", volumeID)
+	v.expectNoTemporaryCopy(t)
+	v.expectReadonly(t, false)
+	v.writeAll(t, 1, "still writable")
+	v.expectAll(t, 1, "still writable")
 }

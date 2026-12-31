@@ -165,7 +165,7 @@ func (s3a *S3ApiServer) DeleteBucketPolicyHandler(w http.ResponseWriter, r *http
 	// Check if bucket policy exists
 	if _, err := s3a.getBucketPolicy(bucket); err != nil {
 		if errors.Is(err, ErrPolicyNotFound) {
-			s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchBucketPolicy)
+			w.WriteHeader(http.StatusNoContent)
 		} else if errors.Is(err, ErrBucketNotFound) {
 			s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchBucket)
 		} else {

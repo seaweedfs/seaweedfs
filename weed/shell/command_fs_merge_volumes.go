@@ -1143,7 +1143,9 @@ func (c *commandFsMergeVolumes) rewriteManifestChunk(
 	if info, ok := c.volumes[manifestVid]; ok {
 		collection = info.Collection
 	}
-	newChunk, err := c.uploadManifestChunk(ctx, commandEnv, entryPath, collection, plan, data)
+	// The manifest lists the cipher key of each of its chunks.
+	cipher := len(chunk.CipherKey) > 0 || filer.HasCipherKey(subChunks)
+	newChunk, err := c.uploadManifestChunk(ctx, commandEnv, entryPath, collection, plan, data, cipher)
 	if err != nil {
 		abandon()
 		return chunk, false, rewrittenNeedles{}, fmt.Errorf("upload new manifest: %w", err)
@@ -1172,6 +1174,7 @@ func (c *commandFsMergeVolumes) uploadManifestChunk(
 	collection string,
 	plan *mergePlan,
 	data []byte,
+	cipher bool,
 ) (*filer_pb.FileChunk, error) {
 	const manifestAssignAttempts = 10
 	var assignResp *filer_pb.AssignVolumeResponse
@@ -1223,6 +1226,7 @@ func (c *commandFsMergeVolumes) uploadManifestChunk(
 
 	uploadResult, err := uploader.UploadData(ctx, data, &operation.UploadOption{
 		UploadUrl: uploadUrl,
+		Cipher:    cipher,
 		Jwt:       volumeWriteJwt(assignResp.Auth, assignResp.FileId),
 	})
 	if err == nil && uploadResult.Error != "" {

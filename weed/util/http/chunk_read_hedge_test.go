@@ -454,6 +454,43 @@ func TestChunkReadsAllLeaveAServerThatHangs(t *testing.T) {
 	}
 }
 
+// TestChunkReadLeavesABodyThatHangs: servers that hang in the middle of a chunk have
+// used up the budget, and with all readers waiting for them nobody earns a hedge. The
+// reads move on after a while all the same.
+func TestChunkReadLeavesABodyThatHangs(t *testing.T) {
+	saved := chunkReadHangDelay
+	defer func() { chunkReadHangDelay = saved }()
+	payload := testPayload(64 * 1024)
+	p := readPath{name: "direct", body: payload, isFullChunk: true}
+	for name, read := range map[string]func(ctx context.Context, urls ...string) ([]byte, time.Duration, error){
+		"into a buffer": func(ctx context.Context, urls ...string) ([]byte, time.Duration, error) {
+			return fetch(ctx, p, len(payload), urls, nil)
+		},
+		"as a stream": func(ctx context.Context, urls ...string) ([]byte, time.Duration, error) {
+			s := stream(ctx, p, len(payload), urls...)
+			return s.data, s.took, s.err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			shortStreamDelays(t, 20*time.Millisecond)
+			chunkReadHangDelay = 400 * time.Millisecond
+			chunkReadHedges.tokens.Store(-hedgeTokenEarn) // the read earns that much
+			var hanging *chunkServer
+			hanging = newChunkServer(t, stallsAfter(&hanging, payload, len(payload)/2, false))
+			live := newChunkServer(t, answers(payload, false))
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			got, took, err := read(ctx, hanging.url(), live.url())
+			if err != nil || !bytes.Equal(got, payload) {
+				t.Fatalf("got %d bytes, %v; want the chunk from the second location", len(got), err)
+			}
+			if took < chunkReadHangDelay || chunkReadHedges.tokens.Load() != 0 {
+				t.Fatalf("read took %v, budget %d; want it to wait %v and to leave the budget", took, chunkReadHedges.tokens.Load(), chunkReadHangDelay)
+			}
+		})
+	}
+}
+
 // TestChunkReadSkipsAnotherServerThatHangs: a read waits for the first of two
 // servers that hang when other reads find out about both. It moves on to the
 // third, though the second comes before it and there is no budget.
@@ -469,8 +506,9 @@ func TestChunkReadSkipsAnotherServerThatHangs(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	defer time.AfterFunc(2*chunkReadAnswerDelay, func() {
-		recordUnreachable(hostOf(first.url()), errNoAnswer)
+		// second goes first: in between, the read must not take it for a way out
 		recordUnreachable(hostOf(second.url()), errNoAnswer)
+		recordUnreachable(hostOf(first.url()), errNoAnswer)
 	}).Stop()
 
 	urls := []string{first.url(), second.url(), live.url()}

@@ -2,9 +2,9 @@ package s3api
 
 import (
 	"bytes"
-	"context"
+	"cmp"
 	"errors"
-	"io"
+	"maps"
 	"net/http"
 	"os"
 	"slices"
@@ -23,14 +23,12 @@ import (
 )
 
 // isDirectoryMarkerSelfCopy reports whether a copy names a "dir/" key as both its
-// source and its destination in a bucket that has never been versioned. There the
-// key can only be the marker kept on the directory's own entry, so the copy updates
-// that entry in place. Once versioning has been configured, the key may also name
-// an object stored as a version, and the copy keeps the object path.
-func isDirectoryMarkerSelfCopy(srcBucket, srcObject, srcVersionId, srcVersioningState, dstBucket, dstObject string) bool {
+// source and its destination. The marker is kept on the directory's own entry and is
+// not versioned, so the copy updates that entry in place.
+func isDirectoryMarkerSelfCopy(srcBucket, srcObject, srcVersionId, dstBucket, dstObject string) bool {
 	return srcBucket == dstBucket && srcObject == dstObject && (srcVersionId == "" || srcVersionId == "null") &&
 		strings.HasSuffix(srcObject, "/") && strings.Trim(srcObject, "/") != "" &&
-		srcVersioningState == "" && !inReservedDirectory(strings.Trim(srcObject, "/"))
+		!inReservedDirectory(strings.Trim(srcObject, "/"))
 }
 
 // inReservedDirectory reports whether a key lies in a directory the gateway
@@ -70,38 +68,24 @@ func (s3a *S3ApiServer) directoryMarkerSource(bucket, object, versionId string) 
 	marker.IsDirectory = false
 	marker.Attributes.FileMode &^= uint32(os.ModeDir)
 	marker.Attributes.FileSize = uint64(len(marker.Content))
+	// Readers get this one for a marker without a type, not one from its name.
+	marker.Attributes.Mime = cmp.Or(marker.Attributes.Mime, octetStream)
 	return marker, nil
 }
 
 // copyToDirectoryMarker copies source onto a "dir/" key as a PUT of its bytes
 // would store them, with the metadata the copy resolved.
 func (s3a *S3ApiServer) copyToDirectoryMarker(w http.ResponseWriter, r *http.Request, source *filer_pb.Entry, metadata map[string][]byte, mime, bucket, object string, t time.Time) {
-	var data []byte
-	size := int64(filer.FileSize(source))
-	if len(source.Content) > 0 {
-		var err error
-		data, err = s3a.decryptInlineContent(source, IsSSECEncrypted(source.Extended), IsSSEKMSEncrypted(source.Extended), IsSSES3EncryptedInternal(source.Extended), r)
-		if err != nil {
-			glog.Errorf("CopyObjectHandler: read %s/%s source: %v", bucket, object, err)
-			s3err.WriteErrorResponse(w, r, s3a.mapCopyErrorToS3Error(err))
-			return
-		}
-	} else if size > 0 {
-		reader, err := s3a.openSourcePlaintextReader(r.Context(), source, r.Header, 0, size-1)
-		if err == nil {
-			data, err = io.ReadAll(reader)
-			reader.Close()
-		}
-		if err != nil || int64(len(data)) != size {
-			glog.Errorf("CopyObjectHandler: read %s/%s source: %d of %d bytes: %v", bucket, object, len(data), size, err)
-			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
-			return
-		}
+	var body bytes.Buffer
+	if err := s3a.readCopySource(r, source, &body); err != nil {
+		glog.Errorf("CopyObjectHandler: read %s/%s source: %v", bucket, object, err)
+		s3err.WriteErrorResponse(w, r, s3a.mapCopyErrorToS3Error(err))
+		return
 	}
 
 	// The marker takes its metadata from these headers, as on a PUT.
 	put, commit := withObjectCommit(r.Clone(r.Context()))
-	put.ContentLength = int64(len(data))
+	put.ContentLength = int64(body.Len())
 	for name := range put.Header {
 		if hasPrefixFold(name, s3_constants.AmzUserMetaPrefix) || slices.Contains(copyReplaceSystemHeaders, name) {
 			delete(put.Header, name)
@@ -121,13 +105,20 @@ func (s3a *S3ApiServer) copyToDirectoryMarker(w http.ResponseWriter, r *http.Req
 	if mime != "" {
 		put.Header.Set("Content-Type", mime)
 	}
+	// The checksum algorithm is that of the source, unless the copy names one
+	// or fips140=only refuses it.
+	if algorithm, _, code := detectRequestedChecksumAlgorithm(put); code == s3err.ErrNone && algorithm == ChecksumAlgorithmNone {
+		if name := checksumAlgorithmNameFromHeaderName(string(source.Extended[s3_constants.ExtChecksumAlgorithm])); name != "" && !(name == "SHA1" && fips140Enforced()) {
+			put.Header.Set(s3_constants.AmzChecksumAlgorithm, name)
+		}
+	}
 	objectLockEnabled, err := s3a.isObjectLockEnabled(bucket)
 	if err != nil {
 		glog.Errorf("CopyObjectHandler: object lock state for bucket %s: %v", bucket, err)
 		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
 		return
 	}
-	etag, errCode, sseMetadata := s3a.putDirectoryMarker(put, bucket, object, bytes.NewReader(data), tagSet, objectLockEnabled)
+	etag, errCode, sseMetadata := s3a.putDirectoryMarker(put, bucket, object, &body, tagSet, objectLockEnabled)
 	if errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
@@ -139,10 +130,10 @@ func (s3a *S3ApiServer) copyToDirectoryMarker(w http.ResponseWriter, r *http.Req
 	})
 	s3a.setSSEResponseHeaders(w, put, sseMetadata)
 	setEtag(w, etag)
-	writeSuccessResponseXML(w, r, CopyObjectResult{
-		ETag:         quoteETag(etag),
-		LastModified: t,
-	})
+	result := copyObjectResult(etag, t, nil)
+	result.SetChecksum(sseMetadata.ChecksumHeaderName, sseMetadata.ChecksumValue)
+	result.ChecksumType = sseMetadata.ChecksumType
+	writeSuccessResponseXML(w, r, result)
 }
 
 // directoryMarkerEncryptionHeaders are the request headers that ask for the
@@ -167,10 +158,22 @@ var directoryMarkerEncryptionHeaders = []string{
 // another way is not implemented. File-system clients such as s3fs change a
 // directory's mode, owner and times this way; before, the copy failed with
 // NoSuchKey because the source is a directory.
-func (s3a *S3ApiServer) copyDirectoryMarkerOntoItself(w http.ResponseWriter, r, dstPolicyReq *http.Request, bucket, object, versionId string, replaceMeta, replaceTagging, requestsEncryption bool, t time.Time) {
+//
+// In a versioned bucket the marker is the null version of its key, and the copy
+// makes it what the key holds, as a PUT does. While the key holds a version, whose
+// body no marker can hold, only a copy that names the null version finds one.
+func (s3a *S3ApiServer) copyDirectoryMarkerOntoItself(w http.ResponseWriter, r, dstPolicyReq *http.Request, bucket, object, versionId, versioningState string, replaceMeta, replaceTagging, requestsEncryption bool, checksum *copyChecksum, t time.Time) {
 	// The marker is found the way its HEAD and DELETE find it.
 	key := strings.TrimSuffix(strings.TrimPrefix(object, "/"), "/")
-	parentDir, _ := util.FullPath(s3a.bucketDir(bucket) + "/" + key).DirAndName()
+	parentDir, name := util.FullPath(s3a.bucketDir(bucket) + "/" + key).DirAndName()
+	objectLockEnabled, err := s3a.isObjectLockEnabled(bucket)
+	if err != nil {
+		glog.Errorf("CopyObjectHandler: object lock state for bucket %s: %v", bucket, err)
+		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+		return
+	}
+	// A copy that changes nothing is refused where it is for an object.
+	mayChangeNothing := versioningState == s3_constants.VersioningEnabled || versioningState != "" && versionId != ""
 
 	var etag string
 	var size, logTsNs int64
@@ -184,10 +187,33 @@ func (s3a *S3ApiServer) copyDirectoryMarkerOntoItself(w http.ResponseWriter, r, 
 		current, err := s3a.getObjectEntryRoutedByKey(bucket, key)
 		if err != nil {
 			if errors.Is(err, filer_pb.ErrNotFound) {
+				if versioningState != "" {
+					return s3a.versionMissCode(bucket, object, versionId, err)
+				}
 				return s3err.ErrNoSuchKey
 			}
 			glog.Errorf("CopyObjectHandler: read directory marker %s/%s: %v", bucket, object, err)
 			return filerErrorToS3Error(err)
+		}
+		versionsEntry, err := s3a.directoryKeyVersions(bucket, object)
+		holdsVersion := false
+		if err == nil {
+			holdsVersion, err = s3a.directoryKeyReadsVersionIn(bucket, object, current, versionsEntry)
+		}
+		if holdsVersion && versionId == "" {
+			return s3err.ErrNotImplemented
+		}
+		replaced := current // what the key holds until the copy
+		if holdsVersion {
+			replaced, err = s3a.getLatestObjectVersion(bucket, object)
+		}
+		if err != nil {
+			glog.Errorf("CopyObjectHandler: read versions of %s/%s: %v", bucket, object, err)
+			return filerErrorToS3Error(err)
+		}
+		if versioningState != "" && versionId != "" && !isDirectoryMarkerOnly(current) {
+			// A plain directory is no null version of the key.
+			return s3a.versionMissCode(bucket, object, versionId, filer_pb.ErrNotFound)
 		}
 		if !isDirectoryMarkerEntry(current) {
 			// A file there, or data of the key without the slash: no marker.
@@ -199,7 +225,7 @@ func (s3a *S3ApiServer) copyDirectoryMarkerOntoItself(w http.ResponseWriter, r, 
 		// Whether the copy changes anything is decided on the first read: after a
 		// commit whose reply was lost, a retry reads the change already made.
 		if !changeChecked {
-			if !(replaceMeta || replaceTagging || requestsEncryption || s3a.copyChangesStorageClass(r.Header, current)) {
+			if !(replaceMeta || replaceTagging || requestsEncryption || mayChangeNothing || s3a.copyChangesStorageClass(r.Header, current)) {
 				return s3err.ErrInvalidCopyDest
 			}
 			changeChecked = true
@@ -211,8 +237,18 @@ func (s3a *S3ApiServer) copyDirectoryMarkerOntoItself(w http.ResponseWriter, r, 
 		if errCode != s3err.ErrNone {
 			return errCode
 		}
-		if errCode = s3a.validateConditionalHeaders(r, headers, current, bucket, object); errCode != s3err.ErrNone {
+		if errCode = s3a.validateConditionalHeaders(r, headers, replaced, bucket, object); errCode != s3err.ErrNone {
 			return errCode
+		}
+		if objectLockEnabled {
+			// As for a PUT, a lock on the marker stands in the way on either filer.
+			if errCode = s3a.checkDirectoryMarkerWrite(r, bucket, object, parentDir, name, true); errCode != s3err.ErrNone {
+				return errCode
+			}
+			if err := s3a.enforceObjectLockOnEntry(current, bucket, object, "", s3a.evaluateGovernanceBypassRequest(r, bucket, object)); err != nil {
+				glog.V(2).Infof("CopyObjectHandler: directory marker %s/%s is locked: %v", bucket, object, err)
+				return s3err.ErrAccessDenied
+			}
 		}
 		if errCode = s3a.recheckPolicyWithObjectEntry(dstPolicyReq, bucket, object, string(s3_constants.ACTION_WRITE), current.Extended, "CopyObjectHandler"); errCode != s3err.ErrNone {
 			return errCode
@@ -249,9 +285,21 @@ func (s3a *S3ApiServer) copyDirectoryMarkerOntoItself(w http.ResponseWriter, r, 
 		applyPutObjectACL(r, &filer_pb.Entry{Extended: updatedMetadata})
 		updated := cloneProtoEntry(current)
 		updated.Extended = mergeCopyMetadata(updated.Extended, updatedMetadata)
+		maps.DeleteFunc(updated.Extended, func(k string, _ []byte) bool { return isCopyLockKey(k) })
+		if versioningState != "" {
+			// As on a PUT, so that a version written later is known to be.
+			updated.Extended[s3_constants.ExtVersionIdKey] = []byte("null")
+		}
 		if errCode := s3a.applyCopyObjectLockHeaders(r, bucket, object, updated); errCode != s3err.ErrNone {
 			return errCode
 		}
+		// The size of the directory is not that of the marker.
+		marker := &filer_pb.Entry{Content: current.Content, Extended: current.Extended}
+		if err := checksum.compute(s3a, r, marker); err != nil {
+			glog.Errorf("CopyObjectHandler: checksum of directory marker %s/%s: %v", bucket, object, err)
+			return s3a.mapCopyErrorToS3Error(err)
+		}
+		checksum.apply(updated)
 		if updated.Attributes == nil {
 			updated.Attributes = &filer_pb.FuseAttributes{}
 		}
@@ -265,11 +313,11 @@ func (s3a *S3ApiServer) copyDirectoryMarkerOntoItself(w http.ResponseWriter, r, 
 			updated.Attributes.Mime = s3_constants.FolderMimeType
 		}
 		updated.Attributes.Mtime = t.Unix()
-		if logTsNs, err = s3a.conditionalUpdateEntry(context.Background(), parentDir, updated, current); err != nil {
-			switch status.Code(err) {
-			case codes.FailedPrecondition:
+		if logTsNs, err = s3a.updateDirectoryMarker(bucket, object, parentDir, updated, current, versionsEntry, holdsVersion); err != nil {
+			switch {
+			case errors.Is(err, errDirectoryMarkerChanged), errors.Is(err, filer_pb.ErrPreconditionFailed), status.Code(err) == codes.FailedPrecondition:
 				return s3err.ErrConditionalRequestConflict
-			case codes.NotFound:
+			case status.Code(err) == codes.NotFound:
 				return s3err.ErrNoSuchKey
 			}
 			glog.Errorf("CopyObjectHandler: update directory marker %s/%s: %v", bucket, object, err)
@@ -295,11 +343,8 @@ func (s3a *S3ApiServer) copyDirectoryMarkerOntoItself(w http.ResponseWriter, r, 
 		Name: s3notification.EventObjectCreatedCopy, Bucket: bucket, Key: object,
 		Size: size, ETag: etag, LogTsNs: logTsNs,
 	})
-	setCopySourceVersionId(w, versionId)
+	setCopySourceVersionId(w, resolveCopySourceVersionId(versionId, versioningState, nil))
 	setEtag(w, etag)
 	s3a.addSSEResponseHeadersFromEntry(w, r, copied, s3a.detectPrimarySSEType(copied))
-	writeSuccessResponseXML(w, r, CopyObjectResult{
-		ETag:         quoteETag(etag),
-		LastModified: t,
-	})
+	writeSuccessResponseXML(w, r, copyObjectResult(etag, t, copied))
 }

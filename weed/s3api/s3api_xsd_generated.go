@@ -621,6 +621,8 @@ type CopyObjectResponse struct {
 type CopyObjectResult struct {
 	LastModified time.Time `xml:"LastModified"`
 	ETag         string    `xml:"ETag"`
+	ChecksumType string    `xml:"ChecksumType,omitempty"`
+	ChecksumResult
 }
 
 // MarshalXML has a value receiver: handlers pass CopyObjectResult by value, and
@@ -1154,6 +1156,9 @@ type ListEntry struct {
 }
 
 func (t *ListEntry) MarshalXML(e *xml.Encoder, start xml.StartElement) error {
+	if t.UserMetadata == nil {
+		return e.EncodeElement(xmlElements{t.elements()}, start)
+	}
 	type T ListEntry
 	var layout struct {
 		*T

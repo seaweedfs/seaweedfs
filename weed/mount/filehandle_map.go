@@ -208,7 +208,7 @@ func (i *FileHandleToInode) AcquireCreatedFileHandle(wfs *WFS, path util.FullPat
 		if named, found := wfs.inodeToPath.GetInode(path); !found || named != inode {
 			return false
 		}
-		fh.installCreated(entry, deferred, createTruncatedBy(in))
+		fh.installCreated(entry, deferred, in)
 		return true
 	})
 }
@@ -272,6 +272,10 @@ func (i *FileHandleToInode) hold(fh *FileHandle) (FileHandleId, bool) {
 	fh.counter++
 	openFh := FileHandleId(util.RandomUint64())
 	fh.fhs[openFh] = false
+	if fh.holds == nil {
+		fh.holds = make(map[FileHandleId]bool)
+	}
+	fh.holds[openFh] = true
 	i.fh2inode[openFh] = fh.inode
 	return openFh, true
 }
@@ -297,6 +301,18 @@ func (i *FileHandleToInode) hasAppendOpen(fh *FileHandle) bool {
 	return false
 }
 
+// hasOtherOpen reports whether a program has fh open besides the one that made it.
+func (i *FileHandleToInode) hasOtherOpen(fh *FileHandle) bool {
+	i.RLock()
+	defer i.RUnlock()
+	for open := range fh.fhs {
+		if open != fh.fh && !fh.holds[open] {
+			return true
+		}
+	}
+	return false
+}
+
 func (i *FileHandleToInode) ReleaseByHandle(fh FileHandleId) *FileHandle {
 	i.Lock()
 	defer i.Unlock()
@@ -314,6 +330,7 @@ func (i *FileHandleToInode) ReleaseByHandle(fh FileHandleId) *FileHandle {
 		return nil
 	}
 	delete(fhHandle.fhs, fh)
+	delete(fhHandle.holds, fh)
 
 	// If the counter is already <= 0, a prior Release already started the
 	// drain.  Return nil to prevent double-processing.

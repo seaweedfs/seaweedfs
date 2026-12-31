@@ -127,6 +127,28 @@ func (wfs *WFS) SetXAttr(cancel <-chan struct{}, input *fuse.SetXAttrIn, attr st
 		}
 	}
 
+	change := func(path util.FullPath, entry *filer_pb.Entry) fuse.Status {
+		return applyXAttr(entry, input.Flags, attr, data)
+	}
+	retain := func(live, acked *filer_pb.Entry) {
+		retainXAttr(live, acked, XATTR_PREFIX+attr)
+	}
+	isACL, pending := attr == accessACL && runtime.GOOS == "linux", pendingXattr
+	if isACL {
+		if wfs.noACLs {
+			// The kernel has not checked who asks. Programs that get this
+			// answer set the permission bits themselves.
+			return fuse.Status(syscall.ENOTSUP)
+		}
+		change = func(path util.FullPath, entry *filer_pb.Entry) fuse.Status {
+			return wfs.applyAccessACL(path, input.NodeId, data, entry)
+		}
+		retain = func(live, acked *filer_pb.Entry) {
+			retainSetAttr(aclChmod(input.NodeId), live, acked)
+		}
+		pending |= fuse.FATTR_MODE
+	}
+
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
 	if status := wfs.flushOpenCSIHandle(ctx, input.NodeId); status != fuse.OK {
@@ -153,13 +175,11 @@ func (wfs *WFS) SetXAttr(cancel <-chan struct{}, input *fuse.SetXAttrIn, attr st
 	}
 	if snapshot, ok := wfs.attributeEntrySnapshot(fh, entry); ok && path != "" {
 		_, code := wfs.saveEntryAttributes(ctx, path, snapshot, 0, func(next *filer_pb.Entry) fuse.Status {
-			return applyXAttr(next, input.Flags, attr, data)
-		}, func(live, acked *filer_pb.Entry) {
-			if live.Extended == nil {
-				live.Extended = make(map[string][]byte)
-			}
-			live.Extended[XATTR_PREFIX+attr] = append([]byte(nil), acked.Extended[XATTR_PREFIX+attr]...)
-		})
+			return change(path, next)
+		}, retain)
+		if code == fuse.OK && isACL && input.NodeId == 1 {
+			wfs.keepRootACL(data)
+		}
 		return code
 	}
 	if fh != nil {
@@ -177,12 +197,15 @@ func (wfs *WFS) SetXAttr(cancel <-chan struct{}, input *fuse.SetXAttrIn, attr st
 		entry = fh.entry.Entry
 	}
 
-	if code := applyXAttr(entry, input.Flags, attr, data); code != fuse.OK {
+	if code := change(path, entry); code != fuse.OK {
 		return code
 	}
 
 	if fh != nil {
-		fh.pendingAttrs |= pendingXattr
+		if isACL {
+			fh.markBase(func(m *baseMark) { m.aclSet = true })
+		}
+		fh.pendingAttrs |= pending
 		fh.attrChanges++
 		fh.dirtyMetadata.Store(true)
 		return fuse.OK
@@ -233,7 +256,7 @@ func (wfs *WFS) ListXAttr(cancel <-chan struct{}, header *fuse.InHeader, dest []
 }
 
 // RemoveXAttr removes an extended attribute.
-func (wfs *WFS) RemoveXAttr(cancel <-chan struct{}, header *fuse.InHeader, attr string) fuse.Status {
+func (wfs *WFS) RemoveXAttr(cancel <-chan struct{}, header *fuse.InHeader, attr string) (code fuse.Status) {
 
 	if wfs.option.DisableXAttr {
 		return fuse.Status(syscall.ENOTSUP)
@@ -241,6 +264,18 @@ func (wfs *WFS) RemoveXAttr(cancel <-chan struct{}, header *fuse.InHeader, attr 
 
 	if len(attr) == 0 {
 		return fuse.EINVAL
+	}
+	if attr == accessACL || attr == defaultACL {
+		// A file system with ACLs takes the removal of one that is not there,
+		// and one that names nobody was not kept.
+		defer func() {
+			if code == fuse.ENOATTR {
+				code = fuse.OK
+			}
+			if code == fuse.OK && attr == accessACL && header.NodeId == 1 {
+				wfs.rootACL.Store(nil)
+			}
+		}()
 	}
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
@@ -294,6 +329,9 @@ func (wfs *WFS) RemoveXAttr(cancel <-chan struct{}, header *fuse.InHeader, attr 
 	}
 
 	if fh != nil {
+		if attr == accessACL {
+			fh.markBase(func(m *baseMark) { m.aclRemoved = true })
+		}
 		fh.pendingAttrs |= pendingXattr
 		fh.attrChanges++
 		fh.dirtyMetadata.Store(true)

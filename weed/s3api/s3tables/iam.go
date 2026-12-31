@@ -255,6 +255,17 @@ func callerPrincipalArn(r *http.Request) string {
 	return getIdentityPrincipalArn(r)
 }
 
+// callerArns returns the ARNs by which a policy can name the caller: its own, and for a
+// session those of the role or the user whose session it is.
+func callerArns(r *http.Request) []string {
+	var arns []string
+	if arn := callerPrincipalArn(r); arn != "" {
+		arns = append(arns, arn)
+	}
+	owners, _ := getIdentityClaims(r)[s3_constants.SessionOwnersClaim].([]string)
+	return append(arns, owners...)
+}
+
 func getIdentityPolicyNames(r *http.Request) []string {
 	val, ok := getIdentityStructValue(r)
 	if !ok {

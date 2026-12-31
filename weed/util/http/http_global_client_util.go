@@ -474,12 +474,17 @@ func readUrlAsStream(ctx context.Context, fileUrl, jwt string, cipherKey []byte,
 		return retryable, statusErrorOf(fileUrl, r)
 	}
 
+	contentEncoding := r.Header.Get("Content-Encoding")
+	if isFullChunk && size > 0 && r.ContentLength > int64(size) && contentEncoding == "" {
+		r.Body.Close()
+		return readTruncatedChunk(ctx, fileUrl, jwt, offset, size, fn, progress)
+	}
+
 	var raw io.Reader = r.Body
 	if progress != nil {
 		raw = progressReader{reader: r.Body, progress: progress}
 	}
 	var reader io.Reader
-	contentEncoding := r.Header.Get("Content-Encoding")
 	switch contentEncoding {
 	case "gzip":
 		gz, gzErr := util.NewGzipReader(raw)
@@ -503,7 +508,7 @@ func readUrlAsStream(ctx context.Context, fileUrl, jwt string, cipherKey []byte,
 	buf := mem.Allocate(256 * 1024)
 	defer mem.Free(buf)
 
-	for {
+	for left := size; ; {
 		// Check for context cancellation before each read
 		select {
 		case <-ctx.Done():
@@ -512,21 +517,37 @@ func readUrlAsStream(ctx context.Context, fileUrl, jwt string, cipherKey []byte,
 		}
 
 		m, err = body.Read(buf)
+		left -= m
+		ended := err == io.EOF || (err == nil && size > 0 && left == 0)
+		if ended {
+			// A needle that fails its checksum aborts the response at its end, and
+			// a truncated chunk ends before that. So the last bytes wait for it.
+			_, err = io.Copy(io.Discard, reader)
+		}
+		if err != nil {
+			return true, err // and what came with it does not count
+		}
 		if m > 0 {
 			fn(buf[:m])
 		}
-		if err == io.EOF {
-			// a needle that fails its checksum aborts the response at the end
-			if _, err = io.Copy(io.Discard, reader); err != nil {
-				return true, err
-			}
+		if ended {
 			return false, nil
-		}
-		if err != nil {
-			return true, err
 		}
 	}
 
+}
+
+// readTruncatedChunk asks for a chunk as a range, once the answer to a request
+// for all of its needle turned out to be longer. Whether a needle is damaged is
+// known only at its end, but a range is checked before it is sent.
+func readTruncatedChunk(ctx context.Context, fileUrl, jwt string, offset int64, size int, fn func(data []byte), progress *chunkProgress) (retryable bool, err error) {
+	retryable, err = readUrlAsStream(ctx, fileUrl, jwt, nil, false, false, offset, size, fn, progress)
+	var statusErr *HTTPStatusError
+	if errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusUnauthorized {
+		// the first request was let in, so the token has expired since
+		retryable = true
+	}
+	return retryable, err
 }
 
 func readEncryptedUrl(ctx context.Context, fileUrl, jwt string, cipherKey []byte, isContentCompressed bool, isFullChunk bool, offset int64, size int, fn func(data []byte), progress *chunkProgress) (bool, error) {
@@ -611,7 +632,10 @@ func NotFoundEverywhere(last, other error) error {
 	if last == nil || other == nil || !errors.Is(last, ErrNotFound) {
 		return last
 	}
-	return fmt.Errorf("%v; another location: %w", last, other)
+	// Without the text of ErrNotFound: behind an SDK that keeps only the text of an
+	// error, filer.backup knows a chunk that is gone by it.
+	text := strings.ReplaceAll(last.Error(), ": "+ErrNotFound.Error(), "")
+	return fmt.Errorf("%s; another location: %w", text, other)
 }
 
 // notFoundError is a 404's StatusError that also matches ErrNotFound, keeping
@@ -1029,6 +1053,20 @@ func readUrlDirectToBuffer(ctx context.Context, fileUrl, jwt string, buffer []by
 		return 0, retryable, statusErrorOf(fileUrl, r)
 	}
 
+	readRange := func() (n int, retryable bool, err error) {
+		r.Body.Close()
+		retryable, err = readTruncatedChunk(ctx, fileUrl, jwt, 0, len(buffer), func(data []byte) {
+			n += copy(buffer[n:], data)
+		}, progress)
+		if err == nil && n < len(buffer) {
+			return n, true, io.ErrUnexpectedEOF
+		}
+		return n, retryable, err
+	}
+	if r.ContentLength > int64(len(buffer)) {
+		return readRange()
+	}
+
 	// Read directly into the buffer without intermediate copying
 	// This is significantly faster for large chunks (16MB+)
 	var totalRead int
@@ -1054,6 +1092,20 @@ func readUrlDirectToBuffer(ctx context.Context, fileUrl, jwt string, buffer []by
 				return totalRead, false, nil
 			}
 			return totalRead, true, readErr
+		}
+	}
+
+	if r.ContentLength < 0 {
+		// Only the end of the body tells whether the needle goes on.
+		var endErr error
+		if !readUnwantedBody(r, func() { _, endErr = io.ReadFull(r.Body, make([]byte, 1)) }) {
+			return totalRead, true, fmt.Errorf("%s: response did not end within %v", fileUrl, unwantedBodyTimeout)
+		}
+		if endErr == nil {
+			return readRange()
+		}
+		if endErr != io.EOF {
+			return totalRead, true, endErr
 		}
 	}
 

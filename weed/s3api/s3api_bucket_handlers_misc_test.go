@@ -16,7 +16,6 @@ import (
 	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
-	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/stretchr/testify/require"
@@ -65,41 +64,33 @@ func TestHasExplicitBucketACL(t *testing.T) {
 }
 
 func TestGetBucketPolicyStatusIsPublic(t *testing.T) {
-	cases := []struct {
-		name string
-		raw  string
-		want bool
+	const allow = `{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::status/*"`
+	for _, tc := range []struct {
+		name, statement string
+		public          bool
 	}{
-		{
-			name: "public allow star",
-			raw:  `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::b/*"}]}`,
-			want: true,
-		},
-		{
-			name: "deny is not public",
-			raw:  `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::b/*"}]}`,
-			want: false,
-		},
-		{
-			name: "condition makes it non-public",
-			raw:  `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::b/*","Condition":{"IpAddress":{"aws:SourceIp":"10.0.0.0/8"}}}]}`,
-			want: false,
-		},
-		{
-			name: "specific principal is not public",
-			raw:  `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"arn:aws:iam::1:user/a","Action":"s3:GetObject","Resource":"arn:aws:s3:::b/*"}]}`,
-			want: false,
-		},
-	}
-	for _, tc := range cases {
+		{"everyone", allow + `}`, true},
+		{"everyone over TLS", allow + `,"Condition":{"Bool":{"aws:SecureTransport":"true"}}}`, true},
+		{"everyone with a referer", allow + `,"Condition":{"StringLike":{"aws:Referer":"https://example.com/*"}}}`, true},
+		{"everyone from any address", allow + `,"Condition":{"IpAddress":{"aws:SourceIp":"0.0.0.0/0"}}}`, true},
+		{"every account", strings.Replace(allow, `"*"`, `{"AWS":"arn:aws:iam::*:root"}`, 1) + `}`, true},
+		{"one network", allow + `,"Condition":{"IpAddress":{"aws:SourceIp":"10.0.0.0/8"}}}`, false},
+		{"one user", strings.Replace(allow, `"*"`, `{"AWS":"arn:aws:iam::123456789012:user/a"}`, 1) + `}`, false},
+		{"a deny", strings.Replace(allow, "Allow", "Deny", 1) + `}`, false},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var doc policy_engine.PolicyDocument
-			if err := json.Unmarshal([]byte(tc.raw), &doc); err != nil {
-				t.Fatalf("unmarshal: %v", err)
-			}
-			if got := isPolicyPublic(&doc); got != tc.want {
-				t.Fatalf("isPolicyPublic = %v, want %v", got, tc.want)
-			}
+			s3a := newPutTestServer(t, startFakeFiler(t, &ambiguousPutFiler{entries: map[string]*filer_pb.Entry{
+				"/buckets/status": {Name: "status", IsDirectory: true, Extended: map[string][]byte{
+					BUCKET_POLICY_METADATA_KEY: []byte(`{"Version":"2012-10-17","Statement":[` + tc.statement + `]}`),
+				}},
+			}}))
+			s3a.iam = &IdentityAccessManagement{}
+			rr := httptest.NewRecorder()
+			s3a.GetBucketPolicyStatusHandler(rr, newBucketRequest(http.MethodGet, "status", "policyStatus", ""))
+			require.Equal(t, http.StatusOK, rr.Code, rr.Body)
+			var status policyStatusResponse
+			require.NoError(t, xml.Unmarshal(rr.Body.Bytes(), &status))
+			require.Equal(t, tc.public, status.IsPublic, rr.Body)
 		})
 	}
 }
@@ -237,6 +228,105 @@ func TestPutBucketObjectOwnershipNeedsItsPermission(t *testing.T) {
 			if entry != nil {
 				require.Equal(t, tc.ownership, string(entry.Extended[s3_constants.ExtOwnershipKey]))
 			}
+		})
+	}
+}
+
+// An ACL and Object Lock need the permissions of PUT ?acl, ?object-lock and
+// ?versioning besides s3:CreateBucket.
+func TestPutBucketSettingsNeedTheirPermissions(t *testing.T) {
+	const bucket = "app-uploads"
+	allow := func(action string) string {
+		return `{"Effect":"Allow","Action":"` + action + `","Resource":"arn:aws:s3:::app-*"}`
+	}
+	deny := func(action string) string {
+		return `{"Effect":"Allow","Action":"s3:*","Resource":"*"},{"Effect":"Deny","Action":"` + action + `","Resource":"*"}`
+	}
+	create := allow("s3:CreateBucket")
+	publicRead := map[string]string{s3_constants.AmzCannedAcl: "public-read"}
+	grantRead := map[string]string{s3_constants.AmzAclRead: `uri="http://acs.amazonaws.com/groups/global/AllUsers"`}
+	lock := map[string]string{s3_constants.AmzBucketObjectLockEnabled: "true"}
+	for _, tc := range []struct {
+		name, statements string
+		actions          []Action
+		headers          map[string]string
+		status           int
+	}{
+		{name: "acl, create only", statements: create, headers: publicRead, status: http.StatusForbidden},
+		{name: "grant header, create only", statements: create, headers: grantRead, status: http.StatusForbidden},
+		{name: "private acl, create only", statements: create, headers: map[string]string{s3_constants.AmzCannedAcl: "private"}, status: http.StatusOK},
+		{name: "acl, both allowed", statements: create + "," + allow("s3:PutBucketAcl"), headers: publicRead, status: http.StatusOK},
+		{name: "acl, explicit deny", statements: deny("s3:PutBucketAcl"), headers: publicRead, status: http.StatusForbidden},
+		{name: "no acl, explicit deny", statements: deny("s3:PutBucketAcl"), status: http.StatusOK},
+		{name: "acl, scoped admin action", actions: []Action{"Admin:app-*"}, headers: publicRead, status: http.StatusOK},
+		{name: "lock, create only", statements: create, headers: lock, status: http.StatusForbidden},
+		{name: "lock not asked for, create only", statements: create, headers: map[string]string{s3_constants.AmzBucketObjectLockEnabled: "false"}, status: http.StatusOK},
+		{name: "lock, no versioning", statements: create + "," + allow("s3:PutBucketObjectLockConfiguration"), headers: lock, status: http.StatusForbidden},
+		{name: "lock, versioning only", statements: create + "," + allow("s3:PutBucketVersioning"), headers: lock, status: http.StatusForbidden},
+		{name: "lock, all allowed", statements: create + "," + allow("s3:PutBucketObjectLockConfiguration") + "," + allow("s3:PutBucketVersioning"), headers: lock, status: http.StatusOK},
+		{name: "lock, explicit deny", statements: deny("s3:PutBucketObjectLockConfiguration"), headers: lock, status: http.StatusForbidden},
+		{name: "lock, scoped admin action", actions: []Action{"Admin:app-*"}, headers: lock, status: http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{}}
+			s3a := newPutTestServer(t, startFakeFiler(t, f))
+			s3a.iam = &IdentityAccessManagement{isAuthEnabled: true}
+			s3a.bucketRegistry = NewBucketRegistry(s3a)
+			s3a.iam.accounts = map[string]*Account{AccountAdmin.Id: &AccountAdmin}
+			identity := &Identity{Name: "app", Account: &AccountAdmin, Actions: tc.actions}
+			if tc.statements != "" {
+				require.NoError(t, s3a.iam.PutPolicy("app-policy", `{"Version":"2012-10-17","Statement":[`+tc.statements+`]}`))
+				identity.PolicyNames = []string{"app-policy"}
+			}
+			r := newBucketRequest(http.MethodPut, bucket, "", "")
+			for name, value := range tc.headers {
+				r.Header.Set(name, value)
+			}
+			require.Equal(t, s3err.ErrNone, s3a.iam.authorizeRequest(r, identity, s3_constants.ACTION_ADMIN))
+			w := httptest.NewRecorder()
+			s3a.PutBucketHandler(w, r.WithContext(recordIdentityInContext(r, identity)))
+			require.Equal(t, tc.status, w.Code, "%s", w.Body)
+			require.Equal(t, tc.status == http.StatusOK, f.entries["/buckets/"+bucket] != nil)
+		})
+	}
+}
+
+// The account of a session is not in the account directory. It may own a bucket
+// with an ACL all the same, but no grant may name another unknown account.
+func TestPutBucketACLOfASessionAccount(t *testing.T) {
+	const bucket, account = "session-bucket", "arn:aws:sts::000000000000:federated-user/app"
+	for _, tc := range []struct {
+		name, header, value string
+		status              int
+		grantees            []string
+	}{
+		{name: "public-read", header: s3_constants.AmzCannedAcl, value: "public-read", status: http.StatusOK,
+			grantees: []string{account, s3_constants.GranteeGroupAllUsers}},
+		{name: "authenticated-read", header: s3_constants.AmzCannedAcl, value: "authenticated-read", status: http.StatusOK,
+			grantees: []string{account, s3_constants.GranteeGroupAuthenticatedUsers}},
+		{name: "own account", header: s3_constants.AmzAclFullControl, value: `id="` + account + `"`, status: http.StatusOK,
+			grantees: []string{account}},
+		{name: "unknown account", header: s3_constants.AmzAclRead, value: `id="` + account + `2"`, status: http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{}}
+			s3a := newPutTestServer(t, startFakeFiler(t, f))
+			s3a.iam = &IdentityAccessManagement{isAuthEnabled: true, accounts: map[string]*Account{AccountAdmin.Id: &AccountAdmin}}
+			s3a.bucketRegistry = NewBucketRegistry(s3a)
+			identity := &Identity{Name: "app", Account: &Account{Id: account}, Actions: []Action{"Admin:" + bucket}}
+			r := newBucketRequest(http.MethodPut, bucket, "", "")
+			r.Header.Set(tc.header, tc.value)
+			require.Equal(t, s3err.ErrNone, s3a.iam.authorizeRequest(r, identity, s3_constants.ACTION_ADMIN))
+			w := httptest.NewRecorder()
+			s3a.PutBucketHandler(w, r.WithContext(recordIdentityInContext(r, identity)))
+			require.Equal(t, tc.status, w.Code, "%s", w.Body)
+			var grantees []string
+			if entry := f.entries["/buckets/"+bucket]; entry != nil {
+				for _, grant := range GetAcpGrants(entry.Extended) {
+					grantees = append(grantees, aws.StringValue(grant.Grantee.ID)+aws.StringValue(grant.Grantee.URI))
+				}
+			}
+			require.Equal(t, tc.grantees, grantees)
 		})
 	}
 }
@@ -738,13 +828,13 @@ func TestPutBucketAclWithoutAuth(t *testing.T) {
 	s3a.iam.Auth(s3a.PutBucketAclHandler, s3_constants.ACTION_WRITE_ACP)(rr, req)
 	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
 
-	require.Len(t, filer.txnSeen, 1)
+	require.NotNil(t, filer.updated)
 	var grants []*s3.Grant
-	require.NoError(t, json.Unmarshal(filer.txnSeen[0].Mutations[0].SetExtended[s3_constants.ExtAmzAclKey], &grants))
+	require.NoError(t, json.Unmarshal(filer.updated.Extended[s3_constants.ExtAmzAclKey], &grants))
 	require.Len(t, grants, 2)
 	require.Equal(t, s3_constants.AccountAdminId, aws.StringValue(grants[0].Grantee.ID))
 	require.Equal(t, s3_constants.GranteeGroupAllUsers, aws.StringValue(grants[1].Grantee.URI))
-	require.Equal(t, s3_constants.AccountAdminId, string(filer.txnSeen[0].Mutations[0].SetExtended[s3_constants.ExtAmzOwnerKey]))
+	require.Equal(t, s3_constants.AccountAdminId, string(filer.updated.Extended[s3_constants.ExtAmzOwnerKey]))
 }
 
 // GetBucketAcl reports the admin account for an ownerless bucket without
@@ -836,10 +926,10 @@ func TestPutBucketAclKeepsOwner(t *testing.T) {
 		require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
 		s3a.iam.Shutdown()
 
-		require.Len(t, filer.txnSeen, 1)
-		require.NotContains(t, filer.txnSeen[0].Mutations[0].DeleteExtended, s3_constants.ExtAmzOwnerKey)
+		require.NotNil(t, filer.updated)
+		require.Equal(t, "team-a", string(filer.updated.Extended[s3_constants.ExtAmzOwnerKey]))
 		var grants []*s3.Grant
-		require.NoError(t, json.Unmarshal(filer.txnSeen[0].Mutations[0].SetExtended[s3_constants.ExtAmzAclKey], &grants))
+		require.NoError(t, json.Unmarshal(filer.updated.Extended[s3_constants.ExtAmzAclKey], &grants))
 		require.Equal(t, "team-a", aws.StringValue(grants[0].Grantee.ID))
 	}
 }

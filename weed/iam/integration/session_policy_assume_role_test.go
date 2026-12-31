@@ -33,7 +33,7 @@ func TestSessionPolicyBoundsAssumeRole(t *testing.T) {
 	}
 	denied := func(token, action, resource string) bool {
 		t.Helper()
-		d, err := iamManager.IsPrincipalActionExplicitlyDenied(ctx, principal, action, resource, nil, token, nil)
+		d, err := iamManager.IsPrincipalActionExplicitlyDenied(ctx, principal, action, resource, nil, token, nil, nil)
 		require.NoError(t, err)
 		return d
 	}
@@ -72,7 +72,7 @@ func TestSessionPolicyAssumeRoleIdentityConditions(t *testing.T) {
 			WithSessionPolicy(sessionPolicy)
 		token, err := stsService.GetTokenGenerator().GenerateJWTWithClaims(claims)
 		require.NoError(t, err)
-		d, err := iamManager.IsPrincipalActionExplicitlyDenied(ctx, principal, "sts:AssumeRole", readerRole, nil, token, nil)
+		d, err := iamManager.IsPrincipalActionExplicitlyDenied(ctx, principal, "sts:AssumeRole", readerRole, nil, token, nil, nil)
 		require.NoError(t, err)
 		return d
 	}
@@ -80,4 +80,38 @@ func TestSessionPolicyAssumeRoleIdentityConditions(t *testing.T) {
 	assert.False(t, denied("chain", "bob"), "the session's user satisfies the condition")
 	assert.True(t, denied("chain", "alice"), "another user does not")
 	assert.True(t, denied("bob", "alice"), "the session name is not the user")
+}
+
+// A session policy that denies everything but one bucket keeps the session out of
+// the others, although its role may read them.
+func TestSessionPolicyWithNotResource(t *testing.T) {
+	iamManager := setupIntegratedIAMSystem(t)
+	stsService := iamManager.GetSTSService()
+	principal := "arn:aws:sts::000000000000:assumed-role/S3ReadOnlyRole/scoped"
+	for name, statements := range map[string]string{
+		"deny":  `{"Effect":"Allow","Action":"s3:*","Resource":"*"},{"Effect":"Deny","Action":"s3:*","NotResource":["arn:aws:s3:::mine/*"]}`,
+		"allow": `{"Effect":"Allow","Action":"s3:*","NotResource":["arn:aws:s3:::theirs/*"]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			sessionPolicy, err := sts.NormalizeSessionPolicy(`{"Version":"2012-10-17","Statement":[` + statements + `]}`)
+			require.NoError(t, err)
+			sessionId, err := sts.GenerateSessionId()
+			require.NoError(t, err)
+			token, err := stsService.GetTokenGenerator().GenerateJWTWithClaims(sts.NewSTSSessionClaims(sessionId, stsService.Config.Issuer, time.Now().Add(time.Hour)).
+				WithSessionName("scoped").
+				WithRoleInfo("arn:aws:iam::role/S3ReadOnlyRole", principal, principal).
+				WithSessionPolicy(sessionPolicy))
+			require.NoError(t, err)
+			for resource, want := range map[string]bool{"arn:aws:s3:::mine/key": true, "arn:aws:s3:::theirs/key": false} {
+				allowed, err := iamManager.IsActionAllowed(context.Background(), &ActionRequest{
+					Principal:    principal,
+					Action:       "s3:GetObject",
+					Resource:     resource,
+					SessionToken: token,
+				})
+				require.NoError(t, err)
+				assert.Equal(t, want, allowed, resource)
+			}
+		})
+	}
 }

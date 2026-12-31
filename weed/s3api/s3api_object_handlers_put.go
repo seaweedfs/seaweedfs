@@ -27,6 +27,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/s3_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/mount_write"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
@@ -88,6 +89,7 @@ type SSEResponseMetadata struct {
 	// Checksum fields for S3 additional checksum support
 	ChecksumHeaderName string // e.g. "X-Amz-Checksum-Sha256"
 	ChecksumValue      string // base64-encoded checksum value
+	ChecksumType       string // empty for a part, which AWS does not answer with one
 }
 
 func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request) {
@@ -689,9 +691,7 @@ func (s3a *S3ApiServer) putDirectoryMarker(r *http.Request, bucket, object strin
 		}
 		return s3a.checkDirectoryMarkerWrite(r, bucket, object, fullDirPath, entryName, objectLockEnabled)
 	}, func() s3err.ErrorCode {
-		var sent []*filer_pb.Entry
-		if err := s3a.mkdirIf(
-			fullDirPath, entryName, s3a.directoryMarkerCondition(r, bucket, object, objectLockEnabled),
+		return s3a.writeDirectoryMarker(r, bucket, object, fullDirPath, entryName, objectLockEnabled,
 			func(entry *filer_pb.Entry) {
 				if objectContentType == "" {
 					objectContentType = s3_constants.FolderMimeType
@@ -735,17 +735,7 @@ func (s3a *S3ApiServer) putDirectoryMarker(r *http.Request, bucket, object strin
 				if lockErr := s3a.extractObjectLockMetadataFromRequest(r, entry); lockErr != nil {
 					glog.Errorf("PutObjectHandler: failed to extract object lock metadata for %s/%s: %v", bucket, object, lockErr)
 				}
-				sent = append(sent, entry)
-			}); err != nil {
-			return s3a.directoryMarkerWriteError(r, err, bucket, object, fullDirPath, entryName, objectLockEnabled, sent)
-		}
-		if versioned {
-			if err := s3a.makeDirectoryMarkerCurrent(bucket, object); err != nil {
-				glog.Errorf("PutObjectHandler: marker %s/%s is stored, but an older version still counts as the latest: %v", bucket, object, err)
-				return s3err.ErrInternalError
-			}
-		}
-		return s3err.ErrNone
+			})
 	})
 	if markerCode != s3err.ErrNone {
 		return "", markerCode, SSEResponseMetadata{}
@@ -754,6 +744,7 @@ func (s3a *S3ApiServer) putDirectoryMarker(r *http.Request, bucket, object strin
 	sseRespMetadata := SSEResponseMetadata{SSEType: sseResult.SSEType}
 	if checksumValue != "" {
 		sseRespMetadata.ChecksumHeaderName, sseRespMetadata.ChecksumValue = checksumHeaderName, checksumValue
+		sseRespMetadata.ChecksumType = s3_constants.ChecksumTypeFullObject
 	}
 	if sseResult.SSEKMSKey != nil {
 		sseRespMetadata.KMSKeyID = sseResult.SSEKMSKey.KeyID
@@ -1146,11 +1137,6 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 
 	// Step 4: Create metadata entry
 	now := time.Now()
-	mimeType := r.Header.Get("Content-Type")
-	if mimeType == "" {
-		mimeType = "application/octet-stream"
-	}
-
 	// Create entry
 	fileMode := s3a.resolveFileMode(r)
 	entry := &filer_pb.Entry{
@@ -1162,12 +1148,16 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			FileMode: fileMode,
 			Uid:      filer_pb.OS_UID,
 			Gid:      filer_pb.OS_GID,
-			Mime:     mimeType,
+			Mime:     octetStream,
 			FileSize: uint64(chunkResult.TotalSize),
 			TtlSec:   lifecycleTTLSec,
 		},
 		Chunks:   chunkResult.FileChunks, // All chunks from auto-chunking
 		Extended: make(map[string][]byte),
+	}
+
+	if contentType := r.Header.Get("Content-Type"); contentType != "" {
+		setContentType(entry, object, contentType)
 	}
 
 	// Only a complete body has a plaintext object MD5. A range POST gets
@@ -1553,6 +1543,9 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 	if echoChecksum {
 		responseMetadata.ChecksumHeaderName = checksumHeaderName
 		responseMetadata.ChecksumValue = checksumBase64
+		if ranges == nil && !isMultipartPartRequest(r) {
+			responseMetadata.ChecksumType = s3_constants.ChecksumTypeFullObject
+		}
 	}
 
 	// For SSE-KMS, include key ID and bucket-key-enabled flag from stored metadata
@@ -2202,6 +2195,9 @@ func (s3a *S3ApiServer) setSSEResponseHeaders(w http.ResponseWriter, r *http.Req
 	// Set checksum response header if a checksum was computed
 	if sseMetadata.ChecksumHeaderName != "" && sseMetadata.ChecksumValue != "" {
 		w.Header().Set(sseMetadata.ChecksumHeaderName, sseMetadata.ChecksumValue)
+		if sseMetadata.ChecksumType != "" {
+			w.Header().Set(s3_constants.AmzChecksumType, sseMetadata.ChecksumType)
+		}
 	}
 }
 
@@ -2357,12 +2353,14 @@ func mapChunkedUploadErrorToS3Error(reqCtx context.Context, err error) s3err.Err
 	case strings.Contains(err.Error(), s3err.ErrMsgContentSha256Mismatch):
 		return s3err.ErrContentSHA256Mismatch
 	case strings.Contains(err.Error(), s3err.ErrMsgPayloadChecksumMismatch):
-		return s3err.ErrInvalidDigest
+		// boto3 sends the body again after this one, not after InvalidDigest.
+		return s3err.ErrBadDigest
 	case strings.Contains(err.Error(), s3err.ErrMsgChunkSignatureMismatch):
 		return s3err.ErrSignatureDoesNotMatch
-	case errors.Is(err, operation.ErrTruncatedBody), errors.Is(err, errDecodedLengthShort):
+	case errors.Is(err, operation.ErrTruncatedBody), errors.Is(err, errDecodedLengthShort), errors.Is(err, errMalformedEncoding):
 		return s3err.ErrIncompleteBody
-	case errors.Is(err, errDecodedLengthExceeded), errors.Is(err, errTrailerTooLong):
+	case errors.Is(err, errDecodedLengthExceeded), errors.Is(err, errTrailerTooLong),
+		strings.Contains(err.Error(), s3err.ErrMsgChecksumAlgorithmMismatch):
 		return s3err.ErrInvalidRequest
 	case operation.IsUploadOverloaded(err), errors.Is(err, operation.ErrUploadStalled), errors.Is(err, operation.ErrChunkTimedOut):
 		// The volumes are short of upload budget, a stalled write used up its
@@ -2610,7 +2608,7 @@ func (s3a *S3ApiServer) removeNullVersionFile(bucket, object string) {
 		return
 	}
 	for _, entry := range entries {
-		if string(entry.Extended[s3_constants.ExtVersionIdKey]) != "null" {
+		if versionIdFromEntry(entry) != "null" {
 			continue
 		}
 		if rmErr := s3a.rm(context.Background(), versionsDir, entry.Name, true, false); rmErr != nil {
@@ -3113,6 +3111,7 @@ func (s3a *S3ApiServer) checkObjectLockHeaderPermission(r *http.Request, bucket,
 			return false
 		}
 	}
+	r = r.WithContext(policy_engine.WithRequestObjectLock(r.Context(), policy_engine.ObjectLockFromHeaders(r.Header)))
 	return s3a.iam.authorizeObjectKeyAction(r, identity, r.Method, action, bucket, s3_constants.NormalizeObjectKey(object), "") == s3err.ErrNone
 }
 

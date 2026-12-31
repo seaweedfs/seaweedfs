@@ -50,11 +50,16 @@ type appendFiler struct {
 	replaceAfterAppend bool
 	// linkAfterAppend: a peer makes a hard link of the file once an append is stored
 	linkAfterAppend bool
-	// afterLookup and afterAppend, when set, run once: after a lookup read the
-	// entry, after an append is stored
-	afterLookup, afterAppend func()
+	// afterLookup, beforeAppend and afterAppend, when set, run once: after a lookup
+	// read the entry, before an append is looked at, after one is stored
+	afterLookup, beforeAppend, afterAppend func()
 	// notOwnerFor: this many appends are refused as NOT_WRITE_OWNER
 	notOwnerFor atomic.Int32
+	// afterRefused and loseCreate, when set, run once: after a create is refused,
+	// and after one is stored whose answer is lost
+	afterRefused, loseCreate func()
+	// failAppends, when set, answers every append, which stores nothing
+	failAppends error
 }
 
 func (s *appendFiler) entry() *filer_pb.Entry {
@@ -100,13 +105,23 @@ func (s *appendFiler) CreateEntry(ctx context.Context, req *filer_pb.CreateEntry
 	s.creates.Add(1)
 	s.mu.Lock()
 	for _, c := range req.GetCondition().GetClauses() {
-		if c.Kind == filer_pb.WriteCondition_IF_ENTRY_EQUAL && !sameChunkIds(c.ExpectedEntry, s.stored) {
+		if c.Kind == filer_pb.WriteCondition_IF_NOT_EXISTS && s.stored != nil ||
+			c.Kind == filer_pb.WriteCondition_IF_ENTRY_EQUAL && !sameChunkIds(c.ExpectedEntry, s.stored) {
+			if s.afterRefused != nil {
+				s.afterRefused()
+				s.afterRefused = nil
+			}
 			s.mu.Unlock()
 			return &filer_pb.CreateEntryResponse{Error: "entry changed", ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
 		}
 	}
 	s.stored = proto.Clone(req.Entry).(*filer_pb.Entry)
 	s.mu.Unlock()
+	if s.loseCreate != nil {
+		s.loseCreate()
+		s.loseCreate = nil
+		return nil, status.Error(codes.Unavailable, "connection reset after the request was sent")
+	}
 	return s.fakeFilerServer.CreateEntry(ctx, req)
 }
 
@@ -116,7 +131,14 @@ func (s *appendFiler) AppendToEntry(ctx context.Context, req *filer_pb.AppendToE
 		st, _ := status.New(codes.Unavailable, "not the write owner").WithDetails(&errdetails.ErrorInfo{Reason: filer_pb.NotWriteOwnerReason})
 		return nil, st.Err()
 	}
+	if s.failAppends != nil {
+		return nil, s.failAppends
+	}
 	s.mu.Lock()
+	if s.beforeAppend != nil {
+		s.beforeAppend()
+		s.beforeAppend = nil
+	}
 	s.lastAppend = proto.Clone(req).(*filer_pb.AppendToEntryRequest)
 	if req.MustExist && s.stored == nil {
 		s.mu.Unlock()
@@ -230,15 +252,20 @@ func appendBaseEntry() *filer_pb.Entry {
 // holding appendBaseEntry, advertising the append conditions.
 func attachAppendFiler(t *testing.T, wfs *WFS) *appendFiler {
 	t.Helper()
+	fake := &appendFiler{slowDataFiler: slowDataFiler{volume: newVolumeStub(t)}, stored: appendBaseEntry(),
+		capabilities: []string{filer_pb.CapabilityAppendConditions}}
+	fake.serve(t, wfs)
+	return fake
+}
+
+func (s *appendFiler) serve(t *testing.T, wfs *WFS) {
+	t.Helper()
 	wfs.option.ConcurrentWriters = 4
 	wfs.option.uniqueCacheDirForWrite = t.TempDir()
 	wfs.concurrentWriters = util.NewLimitedConcurrentExecutor(4)
-	fake := &appendFiler{slowDataFiler: slowDataFiler{volume: newVolumeStub(t)}, stored: appendBaseEntry(),
-		capabilities: []string{filer_pb.CapabilityAppendConditions}}
-	startFakeFiler(t, wfs, fake)
+	startFakeFiler(t, wfs, s)
 	wfs.option.VolumeServerAccess = "direct"
 	wfs.filerClient = wdclient.NewFilerClient(wfs.option.FilerAddresses, wfs.option.GrpcDialOption, "")
-	return fake
 }
 
 // peerAppends lets another mount append peerRecord at the filer.

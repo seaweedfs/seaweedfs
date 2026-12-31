@@ -864,3 +864,80 @@ func TestLinkCountInsideACallersTransactionOpensNone(t *testing.T) {
 	require.NoError(t, f.CommitTransaction(ctx))
 	require.Equal(t, int32(3), linkCount(t, store.stubFilerStore, id))
 }
+
+// Another name goes after a write read the count and before it stores the file:
+// the count it read is not stored again. What a client adds to the count for the
+// name it is about to make stays.
+func TestWriteOverACountFromBeforeAnUnlink(t *testing.T) {
+	for _, write := range []struct {
+		name string
+		sent int32
+		run  func(f *Filer, ctx context.Context, read, entry *Entry) error
+		want int32
+	}{
+		{"update", 3, func(f *Filer, ctx context.Context, read, entry *Entry) error {
+			return f.UpdateEntry(ctx, read, entry, false)
+		}, 2},
+		{"update that adds a link", 4, func(f *Filer, ctx context.Context, read, entry *Entry) error {
+			return f.UpdateEntry(ctx, read, entry, false)
+		}, 3},
+		{"create over the name", 3, func(f *Filer, ctx context.Context, read, entry *Entry) error {
+			return f.CreateEntry(ctx, entry, read, false, false, nil, true, 255)
+		}, 2},
+		{"another name", 3, func(f *Filer, ctx context.Context, read, entry *Entry) error {
+			entry.FullPath = "/d/new"
+			if err := f.Store.DeleteEntry(ctx, "/d/z"); err != nil {
+				return err
+			}
+			return f.Store.InsertEntry(WithLinkCountRead(WithAddedLink(ctx, true), read.HardLinkCounter), entry)
+		}, 2},
+		{"another name sent by a peer", 3, func(f *Filer, ctx context.Context, read, entry *Entry) error {
+			entry.FullPath = "/d/new"
+			if err := f.Store.DeleteEntry(ctx, "/d/z"); err != nil {
+				return err
+			}
+			return f.Store.InsertEntry(WithAddedLink(ctx, true), entry)
+		}, 3},
+	} {
+		t.Run(write.name, func(t *testing.T) {
+			store := newStubFilerStore()
+			id := linkedFile(t, store, "/d/x", "/d/y", "/d/z")
+			f := &Filer{Store: countingWrapper(store)}
+			ctx := context.Background()
+
+			read, err := f.Store.FindEntry(ctx, "/d/x")
+			require.NoError(t, err)
+			require.NoError(t, f.Store.DeleteEntry(ctx, "/d/y"))
+			entry := linkName(id, "/d/x", write.sent)
+			require.NoError(t, write.run(f, WithReplacedChunksKept(WithSuppressedMetadataEvents(ctx)), read, entry))
+			require.Equal(t, write.want, linkCount(t, store, id))
+			require.Equal(t, write.want, entry.HardLinkCounter, "the event carries the count")
+			require.Equal(t, int32(2), namesCounted(t, store, id))
+		})
+	}
+}
+
+// A rename brings the count its source was read with. Once names went since,
+// the record's count is right, unless an earlier rename that was cut off left
+// the source uncounted: its path is not recorded then.
+func TestRenameWithACountFromBeforeAnUnlink(t *testing.T) {
+	for _, recorded := range []bool{true, false} {
+		t.Run(fmt.Sprintf("path recorded %v", recorded), func(t *testing.T) {
+			store := newStubFilerStore()
+			id := linkedFile(t, store, "/d/x", "/d/y")
+			wrapper := countingWrapper(store)
+			ctx := context.Background()
+			if recorded {
+				require.NoError(t, wrapper.UpdateEntry(ctx, linkName(id, "/d/x", 2)))
+			}
+			require.NoError(t, wrapper.DeleteEntry(ctx, "/d/y"))
+
+			require.NoError(t, wrapper.InsertEntry(WithMovedLink(ctx, "/d/x"), linkName(id, "/d/y", 2)))
+			want := int32(1)
+			if !recorded {
+				want = 2
+			}
+			require.Equal(t, want, linkCount(t, store, id))
+		})
+	}
+}

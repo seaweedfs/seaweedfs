@@ -261,6 +261,9 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 	// response. A "private" canned ACL is the default and counts as no explicit ACL.
 	requestHasACL := hasExplicitBucketACL(r)
 
+	// Object Lock is set in the same call that creates the bucket.
+	objectLockEnabled := strings.EqualFold(r.Header.Get(s3_constants.AmzBucketObjectLockEnabled), "true")
+
 	// Whether ACLs count in the bucket, and who owns what others upload.
 	ownership := r.Header.Get(s3_constants.AmzObjectOwnership)
 	if ownership != "" && !s3_constants.ValidateOwnership(ownership) {
@@ -271,18 +274,30 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidBucketAclWithObjectOwnership)
 		return
 	}
-	// As in AWS, s3:CreateBucket alone does not allow setting the ownership.
-	if ownership != "" && s3a.iam.isEnabled() {
-		if _, allowed := s3a.userCanAdminBucket(r, bucket, "ownershipControls"); !allowed {
-			s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
-			return
+	// As in AWS, s3:CreateBucket alone does not allow these settings.
+	var subresources []string
+	if ownership != "" {
+		subresources = append(subresources, "ownershipControls")
+	}
+	if requestHasACL {
+		subresources = append(subresources, "acl")
+	}
+	if objectLockEnabled {
+		subresources = append(subresources, "object-lock", "versioning")
+	}
+	if s3a.iam.isEnabled() {
+		for _, subresource := range subresources {
+			if _, allowed := s3a.userCanAdminBucket(r, bucket, subresource); !allowed {
+				s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
+				return
+			}
 		}
 	}
 
 	var aclGrantsBytes []byte
 	if requestHasACL {
 		accountId := s3a.ownerAccountId(r)
-		_, grants, errCode := ParseAndValidateAclHeaders(r, s3a.iam, "", accountId, accountId, false)
+		_, grants, errCode := ParseAndValidateAclHeaders(r, aclOwnerAccountManager{AccountManager: s3a.iam, ownerId: accountId}, "", accountId, accountId, false)
 		if errCode != s3err.ErrNone {
 			s3err.WriteErrorResponse(w, r, errCode)
 			return
@@ -347,10 +362,6 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 	if collectionExists {
 		glog.Warningf("PutBucketHandler: collection exists but bucket directory missing for %s, recovering by creating bucket directory", bucket)
 	}
-
-	// Check for x-amz-bucket-object-lock-enabled header BEFORE creating bucket
-	// This allows us to create the bucket with Object Lock configuration atomically
-	objectLockEnabled := strings.EqualFold(r.Header.Get(s3_constants.AmzBucketObjectLockEnabled), "true")
 
 	// Capture any Object Lock configuration error from within the callback
 	// The mkdir callback doesn't support returning errors, so we capture it here
@@ -660,9 +671,7 @@ func (s3a *S3ApiServer) HeadBucketHandler(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	if region := s3err.Region(); region != "" {
-		w.Header().Set(s3err.BucketRegionHeader, region)
-	}
+	w.Header().Set(s3err.BucketRegionHeader, s3err.BucketRegion())
 	writeSuccessResponseEmpty(w, r)
 }
 
@@ -1043,7 +1052,8 @@ func buildResourceARN(bucket, object string) string {
 }
 
 // AuthWithPublicRead allows anonymous reads granted by bucket policies or ACLs,
-// deferring object ACL decisions until the GET/HEAD handler selects its entry.
+// deferring object ACL decisions until the GET/HEAD handler selects its entry. A
+// caller with credentials that allow no more may read what everyone may.
 func (s3a *S3ApiServer) AuthWithPublicRead(handler http.HandlerFunc, action Action) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		bucket, object := s3_constants.GetBucketAndObject(r)
@@ -1109,7 +1119,7 @@ func (s3a *S3ApiServer) AuthWithPublicRead(handler http.HandlerFunc, action Acti
 
 		// For all authenticated requests and anonymous requests to non-public buckets,
 		// use normal IAM auth to enforce policies
-		s3a.iam.Auth(handler, action)(w, r)
+		s3a.iam.authOrPublic(handler, action, s3a.publicRead)(w, r)
 	}
 }
 
@@ -1132,9 +1142,11 @@ func (s3a *S3ApiServer) GetBucketAclHandler(w http.ResponseWriter, r *http.Reque
 	ownerId := s3a.ownerAccountId(r)
 	var storedGrants []*s3.Grant
 	if bucketConfig, errCode := s3a.getBucketConfig(bucket); errCode == s3err.ErrNone {
-		storedGrants = parseAclGrants(bucketConfig.ACL)
-		if bucketConfig.Owner != "" {
-			ownerId = bucketConfig.Owner
+		if !bucketConfig.aclsDisabled() {
+			storedGrants = parseAclGrants(bucketConfig.ACL)
+		}
+		if bucketConfig.Owner != "" || bucketConfig.aclsDisabled() {
+			ownerId = bucketConfig.aclOwner()
 		}
 	}
 	// Stored grants are reported verbatim: an explicitly saved anonymous
@@ -1174,8 +1186,8 @@ func (s3a *S3ApiServer) PutBucketAclHandler(w http.ResponseWriter, r *http.Reque
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
-	if bucketConfig.Owner != "" {
-		ownerId = bucketConfig.Owner
+	if bucketConfig.Owner != "" || bucketConfig.aclsDisabled() {
+		ownerId = bucketConfig.aclOwner()
 	}
 
 	// Get bucket ownership settings (these would be used for ownership validation in a full implementation)
@@ -1184,9 +1196,6 @@ func (s3a *S3ApiServer) PutBucketAclHandler(w http.ResponseWriter, r *http.Reque
 
 	// Use the existing ACL parsing logic to handle both canned ACLs and XML body
 	grants, errCode := ExtractAcl(r, s3a.iam, bucketOwnership, bucketOwnerId, ownerId, aclAccountId)
-	if errCode == s3err.ErrNone {
-		errCode = rejectPublicGrants(bucketConfig, grants)
-	}
 	if errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
@@ -1197,29 +1206,30 @@ func (s3a *S3ApiServer) PutBucketAclHandler(w http.ResponseWriter, r *http.Reque
 	glog.V(3).Infof("PutBucketAclHandler: bucket=%s, isPublicReadGrants=%v", bucket, isPublic)
 
 	// Store the bucket ACL in bucket metadata
-	errCode = s3a.updateBucketConfig(bucket, func(config *BucketConfig) error {
-		if len(grants) > 0 {
-			grantsBytes, err := json.Marshal(grants)
-			if err != nil {
-				glog.Errorf("PutBucketAclHandler: failed to marshal grants: %v", err)
-				return err
-			}
-			config.ACL = grantsBytes
-			// Cache the public-read status to avoid JSON parsing on every request
-			config.IsPublicRead = isPublicReadGrants(grants)
-			glog.V(4).Infof("PutBucketAclHandler: bucket=%s, setting IsPublicRead=%v", bucket, config.IsPublicRead)
-		} else {
-			config.ACL = nil
-			config.IsPublicRead = false
+	var grantsBytes []byte
+	if len(grants) > 0 {
+		var err error
+		if grantsBytes, err = json.Marshal(grants); err != nil {
+			glog.Errorf("PutBucketAclHandler: failed to marshal grants: %v", err)
+			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+			return
 		}
+	}
+	errCode = s3a.updateBucketACLSettings(r.Context(), bucket, func(config *BucketConfig) s3err.ErrorCode {
+		if config.aclsDisabled() {
+			return s3err.ErrAccessControlListNotSupported
+		}
+		if errCode := rejectPublicGrants(config, grants); errCode != s3err.ErrNone {
+			return errCode
+		}
+		config.ACL = grantsBytes
 		// An ACL update never takes over ownership: an ownerless bucket adopts
 		// the ACL's owner so the stored owner and full-control grantee agree.
 		if config.Owner == "" {
 			config.Owner = ownerId
 		}
-		return nil
+		return s3err.ErrNone
 	})
-
 	if errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
@@ -1569,7 +1579,7 @@ func (s3a *S3ApiServer) PutBucketOwnershipControls(w http.ResponseWriter, r *htt
 	}
 
 	// Persist even when it matches the implicit default, so a later delete has something to remove.
-	if errCode := s3a.setBucketOwnership(bucket, ownership); errCode != s3err.ErrNone {
+	if errCode := s3a.setBucketOwnership(r.Context(), bucket, ownership); errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
@@ -1626,22 +1636,6 @@ func (s3a *S3ApiServer) DeleteBucketOwnershipControls(w http.ResponseWriter, r *
 	errCode := s3a.checkAccessByOwnership(r, bucket)
 	if errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
-		return
-	}
-
-	bucketEntry, err := s3a.getEntry(s3a.option.BucketsPath, bucket)
-	if err != nil {
-		if errors.Is(err, filer_pb.ErrNotFound) {
-			s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchBucket)
-			return
-		}
-		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
-		return
-	}
-
-	_, ok := bucketEntry.Extended[s3_constants.ExtOwnershipKey]
-	if !ok {
-		s3err.WriteErrorResponse(w, r, s3err.OwnershipControlsNotFoundError)
 		return
 	}
 

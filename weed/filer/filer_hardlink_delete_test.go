@@ -467,17 +467,28 @@ func TestRecursiveDeleteAnnouncesANameItLeavesToTheFolder(t *testing.T) {
 // announcedLinkCounts returns the link count in each delete event of a file.
 func announcedLinkCounts(t *testing.T, f *Filer) (announced []int32) {
 	t.Helper()
+	for _, event := range announcedDeletes(t, f) {
+		if old := event.EventNotification.OldEntry; !old.IsDirectory {
+			announced = append(announced, old.HardLinkCounter)
+		}
+	}
+	return announced
+}
+
+// announcedDeletes returns the delete events the filer has logged.
+func announcedDeletes(t *testing.T, f *Filer) (deletes []*filer_pb.SubscribeMetadataResponse) {
+	t.Helper()
 	_, _, err := f.LocalMetaLogBuffer.LoopProcessLogData("test", log_buffer.NewMessagePosition(1, log_buffer.EvictionGatedOffset), 0,
 		func() bool { return false }, func(logEntry *filer_pb.LogEntry) (bool, error) {
 			event := &filer_pb.SubscribeMetadataResponse{}
 			if err := proto.Unmarshal(logEntry.Data, event); err != nil {
 				return false, err
 			}
-			if old := event.EventNotification.OldEntry; !old.IsDirectory {
-				announced = append(announced, old.HardLinkCounter)
+			if event.EventNotification.OldEntry != nil && event.EventNotification.NewEntry == nil {
+				deletes = append(deletes, event)
 			}
 			return false, nil
 		})
 	require.NoError(t, err)
-	return announced
+	return deletes
 }

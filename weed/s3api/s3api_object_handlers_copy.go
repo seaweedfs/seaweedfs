@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -27,6 +28,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
@@ -56,6 +58,15 @@ var copyReplaceSystemHeaders = []string{
 	"Content-Disposition",
 	"Content-Language",
 	"Expires",
+}
+
+// copySourceContentType is the type that readers get for the source of a copy, which its
+// copy has as well. A symlink is one in the copy, too, and needs no type of its own.
+func copySourceContentType(entry *filer_pb.Entry) string {
+	if isSymlinkEntry(entry) {
+		return storedContentType(entry)
+	}
+	return objectContentType(entry)
 }
 
 func resolveDestinationMime(reqHeader http.Header, sourceMime string, replaceMeta bool) string {
@@ -157,15 +168,13 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 
 	// Copy source path.
 	rawCopySource := r.Header.Get("X-Amz-Copy-Source")
-	// Use PathUnescape (not QueryUnescape) because the copy source is a path,
-	// not a query string. QueryUnescape would incorrectly convert '+' to space.
-	cpSrcPath, err := url.PathUnescape(rawCopySource)
-	if err != nil {
-		// Save unescaped string as is.
-		cpSrcPath = rawCopySource
+	if _, sourceQuery, _ := strings.Cut(rawCopySource, "?"); sourceQuery != "" {
+		if query, _ := url.ParseQuery(sourceQuery); namesEmptyVersion(query) {
+			s3err.WriteErrorResponseWithMessage(w, r, s3err.ErrInvalidArgument, emptyVersionMessage)
+			return
+		}
 	}
-
-	srcBucket, srcObject, srcVersionId := pathToBucketObjectAndVersion(rawCopySource, cpSrcPath)
+	srcBucket, srcObject, srcVersionId := s3_constants.ParseCopySource(rawCopySource)
 
 	glog.V(3).Infof("CopyObjectHandler %s %s (version: %s) => %s %s", srcBucket, srcObject, srcVersionId, dstBucket, dstObject)
 	if len(dstObject) > s3_constants.MaxS3ObjectKeyLength {
@@ -188,7 +197,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	}
 
 	// Validate copy source and destination
-	if err := validateCopySource(cpSrcPath, srcBucket, srcObject, srcVersionId); err != nil {
+	if err := validateCopySource(rawCopySource, srcBucket, srcObject, srcVersionId); err != nil {
 		glog.V(2).Infof("CopyObjectHandler validation error: %v", err)
 		errCode := MapCopyValidationError(err)
 		s3err.WriteErrorResponse(w, r, errCode)
@@ -221,6 +230,12 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 
 	if sc := r.Header.Get(s3_constants.AmzStorageClass); sc != "" && !validateStorageClass(sc) {
 		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidStorageClass)
+		return
+	}
+
+	checksum, errCode := requestedCopyChecksum(r)
+	if errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
 
@@ -306,16 +321,15 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 
 	// A "dir/" key names the marker kept on the directory's own entry; a copy
 	// onto itself updates that marker in place.
-	if isDirectoryMarkerSelfCopy(srcBucket, srcObject, srcVersionId, srcVersioningState, dstBucket, dstObject) {
-		s3a.copyDirectoryMarkerOntoItself(w, r, dstPolicyReq, dstBucket, dstObject, srcVersionId, replaceMeta, replaceTagging, requestsEncryption, t)
+	if isDirectoryMarkerSelfCopy(srcBucket, srcObject, srcVersionId, dstBucket, dstObject) {
+		s3a.copyDirectoryMarkerOntoItself(w, r, dstPolicyReq, dstBucket, dstObject, srcVersionId, srcVersioningState, replaceMeta, replaceTagging, requestsEncryption, checksum, t)
 		return
 	}
 
 	entry, err := s3a.resolveCopySourceEntry(srcBucket, srcObject, srcVersionId, srcVersioningState)
 	entry = prefixObjectSource(entry, srcObject)
-	// In a versioned bucket a copy of "dir/" onto itself keeps to the object path.
 	sameDestination := srcBucket == dstBucket && srcObject == dstObject
-	if (srcVersionId == "" || srcVersionId == "null") && !(sameDestination && srcVersioningState != "") {
+	if srcVersionId == "" || srcVersionId == "null" {
 		if marker, markerErr := s3a.directoryMarkerSource(srcBucket, srcObject, srcVersionId); marker != nil || markerErr != nil {
 			entry, err = marker, markerErr
 		}
@@ -419,6 +433,15 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	}
 
 	if replacesSource && (replaceMeta || replaceTagging || changesStorageClass) && s3a.canUseMetadataOnlySelfCopy(entry, r, dstBucket, dstObject) {
+		// No data moves here, but a new checksum has to read all of it, which
+		// takes as long. It is read before the lock that the update can take.
+		keepAlive := startCopyKeepAlive(w, r, checksum.algorithm != ChecksumAlgorithmNone, copySourceVersionHeader(copySourceVersionId), requestedEncryptionHeaders(r, deserializeEntrySSEKMSKey(entry.Extended)))
+		defer keepAlive.halt()
+		if err := checksum.compute(s3a, r, entry); err != nil {
+			glog.Errorf("CopyObjectHandler: checksum of %s/%s: %v", srcBucket, srcObject, err)
+			keepAlive.writeError(s3a.mapCopyErrorToS3Error(err))
+			return
+		}
 		var dstVersionId string
 		var etag string
 		var copied *filer_pb.Entry
@@ -491,15 +514,21 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 			if errCode := s3a.applyCopyObjectLockHeaders(r, dstBucket, dstObject, updatedEntry); errCode != s3err.ErrNone {
 				return errCode
 			}
+			// Reads the data again only if it is not what was read above.
+			if err := checksum.compute(s3a, r, currentEntry); err != nil {
+				glog.Errorf("CopyObjectHandler: checksum of %s/%s: %v", srcBucket, srcObject, err)
+				return s3a.mapCopyErrorToS3Error(err)
+			}
+			checksum.apply(updatedEntry)
 			if updatedEntry.Attributes == nil {
 				updatedEntry.Attributes = &filer_pb.FuseAttributes{}
 			}
-			updatedEntry.Attributes.Mime = resolveDestinationMime(r.Header, currentEntry.GetAttributes().GetMime(), replaceMeta)
 			updatedEntry.Attributes.FileMode = fileMode
 			if updatedEntry.IsDirectory {
 				updatedEntry.Attributes.FileMode |= uint32(os.ModeDir)
 			}
 			keepSymlink(updatedEntry.Attributes, currentEntry.Attributes)
+			setContentType(updatedEntry, dstObject, resolveDestinationMime(r.Header, copySourceContentType(currentEntry), replaceMeta))
 			updatedEntry.Attributes.Mtime = t.Unix()
 			copied = updatedEntry
 			size = int64(filer.FileSize(currentEntry))
@@ -541,7 +570,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 			}, selfCopyBody)
 		}
 		if updateCode != s3err.ErrNone {
-			s3err.WriteErrorResponse(w, r, updateCode)
+			keepAlive.writeError(updateCode)
 			return
 		}
 		s3a.publishObjectEvent(r, s3notification.Event{
@@ -549,16 +578,14 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 			Size: size, ETag: etag, VersionID: dstVersionId, LogTsNs: logTsNs,
 		})
 
-		if dstVersionId != "" {
-			w.Header().Set("x-amz-version-id", dstVersionId)
-		}
-		setCopySourceVersionId(w, copySourceVersionId)
-		setEtag(w, etag)
-		s3a.addSSEResponseHeadersFromEntry(w, r, copied, s3a.detectPrimarySSEType(copied))
-		writeSuccessResponseXML(w, r, CopyObjectResult{
-			ETag:         quoteETag(etag),
-			LastModified: t,
-		})
+		keepAlive.writeSuccess(func() {
+			if dstVersionId != "" {
+				w.Header().Set("x-amz-version-id", dstVersionId)
+			}
+			setCopySourceVersionId(w, copySourceVersionId)
+			setEtag(w, etag)
+			s3a.addSSEResponseHeadersFromEntry(w, r, copied, s3a.detectPrimarySSEType(copied))
+		}, copyObjectResult(etag, t, copied))
 		return
 	}
 
@@ -617,6 +644,12 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidTag)
 		return
 	}
+	if !replaceTagging {
+		if errCode := s3a.authorizeCopiedTags(dstPolicyReq, dstBucket, dstObject, processedMetadata); errCode != s3err.ErrNone {
+			s3err.WriteErrorResponse(w, r, errCode)
+			return
+		}
+	}
 	if errCode := s3a.applyBucketDefaultStorageClass(r.Header, dstBucket, processedMetadata); errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
@@ -632,7 +665,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	}
 
 	if strings.HasSuffix(dstObject, "/") {
-		dstMime := resolveDestinationMime(r.Header, entry.GetAttributes().GetMime(), replaceMeta)
+		dstMime := resolveDestinationMime(r.Header, copySourceContentType(entry), replaceMeta)
 		setCopySourceVersionId(w, copySourceVersionId)
 		s3a.copyToDirectoryMarker(w, r, entry, dstMeta.Extended, dstMime, dstBucket, dstObject, t)
 		return
@@ -667,6 +700,12 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 		}
 	}
 
+	if err := checksum.compute(s3a, r, entry); err != nil {
+		glog.Errorf("CopyObjectHandler: checksum of %s/%s: %v", srcBucket, srcObject, err)
+		keepAlive.writeError(s3a.mapCopyErrorToS3Error(err))
+		return
+	}
+
 	// Determine whether we can reuse the source MD5 (direct copy without encryption changes).
 	var copiedChunks []*filer_pb.FileChunk
 	canReuseSourceMd5 := false
@@ -682,7 +721,6 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 			FileSize: entry.Attributes.FileSize,
 			Mtime:    t.Unix(),
 			Crtime:   entry.Attributes.Crtime,
-			Mime:     resolveDestinationMime(r.Header, entry.Attributes.Mime, replaceMeta),
 			FileMode: s3a.resolveFileMode(r),
 			Uid:      filer_pb.OS_UID,
 			Gid:      filer_pb.OS_GID,
@@ -690,6 +728,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 		Extended: dstMeta.Extended,
 	}
 	keepSymlink(dstEntry.Attributes, entry.Attributes)
+	setContentType(dstEntry, dstObject, resolveDestinationMime(r.Header, copySourceContentType(entry), replaceMeta))
 
 	// For zero-size files or files without chunks, handle inline content
 	// This includes encrypted inline files that need decryption/re-encryption
@@ -763,6 +802,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	var etag string
 	var logTsNs int64
 	applyPutObjectACL(r, dstEntry)
+	checksum.apply(dstEntry)
 
 	writeAttempted := false
 	owner := s3a.objectWriteOwner(dstBucket, dstObject)
@@ -819,10 +859,16 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 		}
 		setEtag(w, etag)
 		s3a.addSSEResponseHeadersFromEntry(w, r, dstEntry, s3a.detectPrimarySSEType(dstEntry))
-	}, CopyObjectResult{
-		ETag:         quoteETag(etag),
-		LastModified: t,
-	})
+	}, copyObjectResult(etag, t, dstEntry))
+}
+
+// copyObjectResult answers a copy, with the checksum that copied has.
+func copyObjectResult(etag string, lastModified time.Time, copied *filer_pb.Entry) CopyObjectResult {
+	result := CopyObjectResult{ETag: quoteETag(etag), LastModified: lastModified}
+	if checksum := objectAttributesChecksum(copied); checksum != nil {
+		result.ChecksumType, result.ChecksumResult = checksum.ChecksumType, checksum.ChecksumResult
+	}
+	return result
 }
 
 // fillCopySource caches a remote-only copy source on the cluster, the way a
@@ -1139,56 +1185,34 @@ func (s3a *S3ApiServer) authorizeCopySource(r *http.Request, srcBucket, srcObjec
 	return s3a.iam.AuthorizeCopySource(r, identity, srcBucket, srcObject, srcVersionId)
 }
 
+// authorizeCopiedTags checks the tags a copy takes from its source, which the
+// Auth middleware does not know yet, like the tags of an upload.
+func (s3a *S3ApiServer) authorizeCopiedTags(r *http.Request, bucket, object string, metadata map[string][]byte) s3err.ErrorCode {
+	if s3a.iam == nil || !s3a.iam.isEnabled() {
+		return s3err.ErrNone
+	}
+	tags := make(map[string]string)
+	for k, v := range metadata {
+		if key, ok := strings.CutPrefix(k, S3TAG_PREFIX); ok {
+			tags[key] = string(v)
+		}
+	}
+	if len(tags) == 0 {
+		return s3err.ErrNone
+	}
+	identity, _ := s3_constants.GetIdentityFromContext(r).(*Identity)
+	if identity == nil {
+		return s3err.ErrAccessDenied
+	}
+	return s3a.iam.authorizeUploadTags(r.WithContext(policy_engine.WithRequestObjectTags(r.Context(), tags)), identity, bucket, object)
+}
+
 func (s3a *S3ApiServer) canUseMetadataOnlySelfCopy(entry *filer_pb.Entry, r *http.Request, bucket, object string) bool {
 	srcPath := fmt.Sprintf("%s/%s", s3a.bucketDir(bucket), s3_constants.NormalizeObjectKey(object))
 	state := DetectEncryptionStateWithEntry(entry, r, srcPath, srcPath)
 	s3a.applyCopyBucketDefaultEncryption(state, bucket)
 	strategy, err := DetermineUnifiedCopyStrategy(state, entry.Extended, r)
 	return err == nil && strategy == CopyStrategyDirect
-}
-
-func pathToBucketAndObject(path string) (bucket, object string) {
-	// Remove leading slash if present
-	path = strings.TrimPrefix(path, "/")
-
-	// Split by first slash to separate bucket and object
-	parts := strings.SplitN(path, "/", 2)
-	if len(parts) == 2 {
-		bucket = parts[0]
-		object = parts[1]
-		return bucket, object
-	} else if len(parts) == 1 && parts[0] != "" {
-		// Only bucket provided, no object
-		return parts[0], ""
-	}
-	// Empty path
-	return "", ""
-}
-
-func pathToBucketObjectAndVersion(rawPath, decodedPath string) (bucket, object, versionId string) {
-	pathForBucket := decodedPath
-
-	if rawPath != "" {
-		if idx := strings.Index(rawPath, "?"); idx != -1 {
-			queryPart := rawPath[idx+1:]
-			if values, err := url.ParseQuery(queryPart); err == nil && values.Has("versionId") {
-				versionId = values.Get("versionId")
-
-				rawPathNoQuery := rawPath[:idx]
-				if unescaped, err := url.PathUnescape(rawPathNoQuery); err == nil {
-					pathForBucket = unescaped
-				} else {
-					pathForBucket = rawPathNoQuery
-				}
-
-				bucket, object = pathToBucketAndObject(pathForBucket)
-				return bucket, s3_constants.NormalizeObjectKey(object), versionId
-			}
-		}
-	}
-
-	bucket, object = pathToBucketAndObject(pathForBucket)
-	return bucket, s3_constants.NormalizeObjectKey(object), versionId
 }
 
 type CopyPartResult struct {
@@ -1243,16 +1267,13 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 
 	glog.V(4).Infof("CopyObjectPart: Raw copy source header=%q", rawCopySource)
 
-	// Use PathUnescape (not QueryUnescape) because the copy source is a path,
-	// not a query string. QueryUnescape would incorrectly convert '+' to space.
-	cpSrcPath, err := url.PathUnescape(rawCopySource)
-	if err != nil {
-		// If unescaping fails, log and use original
-		glog.V(4).Infof("CopyObjectPart: Failed to unescape copy source %q: %v, using as-is", rawCopySource, err)
-		cpSrcPath = rawCopySource
+	if _, sourceQuery, _ := strings.Cut(rawCopySource, "?"); sourceQuery != "" {
+		if query, _ := url.ParseQuery(sourceQuery); namesEmptyVersion(query) {
+			s3err.WriteErrorResponseWithMessage(w, r, s3err.ErrInvalidArgument, emptyVersionMessage)
+			return
+		}
 	}
-
-	srcBucket, srcObject, srcVersionId := pathToBucketObjectAndVersion(rawCopySource, cpSrcPath)
+	srcBucket, srcObject, srcVersionId := s3_constants.ParseCopySource(rawCopySource)
 
 	glog.V(4).Infof("CopyObjectPart: Parsed srcBucket=%q, srcObject=%q, srcVersionId=%q",
 		srcBucket, srcObject, srcVersionId)
@@ -1269,7 +1290,7 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 	}
 
 	// Validate the copy source as CopyObject does.
-	if err := validateCopySource(cpSrcPath, srcBucket, srcObject, srcVersionId); err != nil {
+	if err := validateCopySource(rawCopySource, srcBucket, srcObject, srcVersionId); err != nil {
 		glog.V(2).Infof("CopyObjectPartHandler validation error: %v", err)
 		s3err.WriteErrorResponse(w, r, MapCopyValidationError(err))
 		return
@@ -2385,84 +2406,67 @@ func newChunkUploadOption(chunkData []byte, assignResult *filer_pb.AssignVolumeR
 	}
 }
 
-// downloadChunkData downloads chunk data from the first source replica that
-// serves it. Replicas can differ: one may be down, or may be missing a needle
-// the others hold, and a copy must not fail while a readable copy exists.
+// downloadChunkData downloads size bytes of a chunk from offset on, or the whole
+// ciphertext of a chunk with a cipherKey, from the first source replica that serves
+// them. Replicas can differ: one may be down, or may be missing a needle the others
+// hold, and a copy must not fail while a readable copy exists.
 func (s3a *S3ApiServer) downloadChunkData(srcUrls []string, fileId string, offset, size int64, cipherKey []byte) ([]byte, error) {
 	if len(srcUrls) == 0 {
 		return nil, fmt.Errorf("download chunk %s: no source location", fileId)
 	}
 	var errs []error
-	for _, srcUrl := range srcUrls {
-		chunkData, err := s3a.downloadChunkDataFrom(srcUrl, fileId, offset, size, cipherKey)
+	for len(srcUrls) > 0 {
+		chunkData, srcUrl, err := downloadChunkDataFrom(srcUrls, fileId, offset, size, cipherKey)
 		if err == nil {
 			return chunkData, nil
 		}
 		errs = append(errs, err)
+		if srcUrl == "" {
+			break // no replica is left that would answer
+		}
+		srcUrls = slices.DeleteFunc(slices.Clone(srcUrls), func(url string) bool { return url == srcUrl })
 	}
 	return nil, errors.Join(errs...)
 }
 
-// downloadChunkDataFrom downloads chunk data from one source URL
-func (s3a *S3ApiServer) downloadChunkDataFrom(srcUrl, fileId string, offset, size int64, cipherKey []byte) ([]byte, error) {
-	jwt := filer.JwtForVolumeServer(fileId)
-	// Only perform HEAD request for encrypted chunks to get physical size
-	if offset == 0 && len(cipherKey) > 0 {
-		req, err := http.NewRequest(http.MethodHead, srcUrl, nil)
-		if err == nil {
-			if jwt != "" {
-				req.Header.Set("Authorization", security.BearerPrefix+string(jwt))
-			}
-			resp, err := util_http.GetGlobalHttpClient().Do(req)
-			if err == nil {
-				defer util_http.CloseResponse(resp)
-				if resp.StatusCode == http.StatusOK {
-					contentLengthStr := resp.Header.Get("Content-Length")
-					if contentLength, err := strconv.ParseInt(contentLengthStr, 10, 64); err == nil {
-						// Validate contentLength fits in int32 range before comparison
-						if contentLength > int64(2147483647) { // math.MaxInt32
-							return nil, fmt.Errorf("content length %d exceeds maximum int32 size", contentLength)
-						}
-						if contentLength > size {
-							size = contentLength
-						}
-					}
-				}
-			}
-		}
+// downloadChunkDataFrom downloads chunk data from the first of srcUrls that opens
+// it, and returns that one as well once it has.
+func downloadChunkDataFrom(srcUrls []string, fileId string, offset, size int64, cipherKey []byte) ([]byte, string, error) {
+	header, wanted := copySourceRange(offset, size), size
+	if len(cipherKey) > 0 {
+		// Only the replica knows how long the ciphertext is.
+		header, wanted = nil, 0
 	}
-	// Validate size fits in int32 range before conversion to int
-	if size > int64(2147483647) { // math.MaxInt32
-		return nil, fmt.Errorf("chunk size %d exceeds maximum int32 size", size)
+	resp, srcUrl, err := openCopySource(context.Background(), srcUrls, filer.JwtForVolumeServer(fileId), header, wanted)
+	if err != nil {
+		return nil, "", fmt.Errorf("download chunk: %w", err)
 	}
-	sizeInt := int(size)
-	// Pre-size the receive buffer to the known chunk size so the streaming
-	// callback below does not trigger geometric `append`-grow on a nil slice.
-	// Receiving a 64 MiB chunk through 256 KiB callback ticks would otherwise
-	// allocate ~2x the chunk size, and with concurrent UploadPartCopy requests
+	defer util_http.CloseResponse(resp)
+	expected := max(size, resp.ContentLength)
+	if expected > math.MaxInt32 {
+		return nil, srcUrl, fmt.Errorf("chunk size %d exceeds maximum int32 size", expected)
+	}
+	// Pre-size the receive buffer to the known chunk size, and the room that a
+	// Buffer wants before it sees the end, so that it does not grow: growing it
+	// allocates ~2x the chunk size, and with concurrent UploadPartCopy requests
 	// (Harbor-style assemble loops) this caused the runaway-RSS pattern in
 	// https://github.com/seaweedfs/seaweedfs/issues/6541.
-	chunkData := make([]byte, 0, sizeInt)
-	shouldRetry, err := util_http.ReadUrlAsStream(context.Background(), srcUrl, jwt, nil, false, false, offset, sizeInt, func(data []byte) {
-		chunkData = append(chunkData, data...)
-	})
-	if err != nil {
-		return nil, fmt.Errorf("download chunk: %w", err)
+	received := bytes.NewBuffer(make([]byte, 0, expected+bytes.MinRead))
+	if _, err := received.ReadFrom(resp.Body); err != nil {
+		return nil, srcUrl, fmt.Errorf("download chunk %s: %w", srcUrl, err)
 	}
-	if shouldRetry {
-		return nil, fmt.Errorf("download chunk: retry needed")
-	}
-	if len(cipherKey) == 0 && int64(len(chunkData)) < size {
-		return nil, fmt.Errorf("download chunk %s: got %d of %d bytes", srcUrl, len(chunkData), size)
+	chunkData := received.Bytes()
+	if len(cipherKey) == 0 && int64(len(chunkData)) != size {
+		return nil, srcUrl, fmt.Errorf("download chunk %s: got %d of %d bytes", srcUrl, len(chunkData), size)
 	}
 	// A compressed ciphertext has no expected length; the GCM tag catches a
 	// truncated or diverged needle instead.
-	if len(cipherKey) > 0 && offset == 0 {
+	if len(cipherKey) > 0 {
 		if _, err := util.Decrypt(chunkData, util.CipherKey(cipherKey)); err != nil {
-			return nil, fmt.Errorf("download chunk %s: %d encrypted bytes do not decrypt: %w", srcUrl, len(chunkData), err)
+			return nil, srcUrl, fmt.Errorf("download chunk %s: %d encrypted bytes do not decrypt: %w", srcUrl, len(chunkData), err)
 		}
 	}
-	return chunkData, nil
+	return chunkData, srcUrl, nil
 }
 
 // copyMultipartSSECChunks handles copying multipart SSE-C objects

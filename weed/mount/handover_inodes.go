@@ -21,16 +21,20 @@ import (
 //	dirStates.isChildrenCached, readDirDirect, cachedExpiresTime, lastAccess, lastRefresh,
 //	lastRebuildAttempt, lastSectionAttempts dropped: the meta cache starts empty, so every
 //	                                        listing reloads from the filer.
+//	fileInodes                              crosses, and with it the number of a directory that
+//	                                        differs from its inode: hasLeft needs it before the
+//	                                        next lookup tells it.
 //	dirStates.fileInode, fileInodeNs        dropped: the next lookup of the directory tells it.
 //	dirStates.sameAs, heldAs                dropped: a request in the inode without the path has
 //	                                        the directory looked up again.
-//	dirStates.moves, storedNs               dropped, as are dirMoves and dirMoved: the events
+//	dirStates.moves, storedNs, numberNs     dropped, as are dirMoves and dirMoved: the events
 //	                                        still to come move what is in a renamed directory.
 //	dirPaths                                rebuilt from dirStates and the primary path.
 //	wasCachedDirs, wasCachedOrder, wasCachedGen dropped: a hint for rebuilding dropped listings.
 //	lostNames                               crosses, and its second begins anew: the kernel still
 //	                                        resolves paths by the names lost during the handover.
 //	lostNamesSwept, lostNamesKept           dropped: the next lost name sweeps.
+//	changedNames, changedNamesSwept         dropped: lookups start without a cache.
 //	forgotten, forgottenInodes              cross when the importer retains them (-nfsExport):
 //	                                        a handle the NFS server holds resolves through them.
 //	elsewhere                               dropped: an event it waits for comes within moments. After
@@ -58,6 +62,9 @@ func (i *InodeToPath) exportHandover(e *handoverEncoder) error {
 		}
 		if d, isDir := i.dirStates[inode]; isDir {
 			rec.IsDir, rec.Subdirs = true, d.subdirCount
+		}
+		if number := i.storedNumber(inode); number != inode {
+			rec.FileInode = number
 		}
 		if lost, found := i.lostNames[inode]; found {
 			rec.LostName = &hpb.LostName{}
@@ -122,6 +129,7 @@ type handoverInodeTable struct {
 	path2inode map[util.FullPath]uint64
 	dirStates  map[uint64]*dirState
 	dirPaths   map[util.FullPath]*dirState
+	fileInodes map[uint64]uint64
 	lostNames  map[uint64]lostName
 	fixups     []*hpb.NameFixup
 	forgotten  []*hpb.Forgotten
@@ -133,6 +141,7 @@ func newHandoverInodeTable() *handoverInodeTable {
 		path2inode: make(map[util.FullPath]uint64),
 		dirStates:  make(map[uint64]*dirState),
 		dirPaths:   make(map[util.FullPath]*dirState),
+		fileInodes: make(map[uint64]uint64),
 		lostNames:  make(map[uint64]lostName),
 	}
 }
@@ -159,6 +168,9 @@ func (t *handoverInodeTable) addInode(rec *hpb.Inode) error {
 		if ie.path != "" {
 			t.dirPaths[ie.path] = d
 		}
+	}
+	if rec.FileInode != 0 {
+		t.fileInodes[rec.Inode] = rec.FileInode
 	}
 	if rec.LostName != nil {
 		told := make(map[lostNameUser]bool, len(rec.LostName.Told))
@@ -199,6 +211,7 @@ func (i *InodeToPath) installHandover(t *handoverInodeTable) {
 	i.path2inode = t.path2inode
 	i.dirStates = t.dirStates
 	i.dirPaths = t.dirPaths
+	i.fileInodes = t.fileInodes
 	i.wasCachedDirs = make(map[util.FullPath]uint64)
 	i.wasCachedOrder = nil
 	if i.forgotten == nil {

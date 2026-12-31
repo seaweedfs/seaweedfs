@@ -502,6 +502,8 @@ func TestSpaceBack_TrimOfAnEmpty100GBVolume(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("a sparse 100 GB file needs Linux")
 	}
+	t.Setenv("SWBLOCK_ALLOCATION", "sparse")
+	t.Cleanup(durable.SetRootFreeForTest(1 << 50)) // a create needs room for the full size
 	v := sbOpen(t, testutil.NewLayoutFixture(t, "v1", blocks, chunkBlocks), t.TempDir(), v1View(), blocks, chunkBlocks)
 	at, start := v.position(), time.Now()
 	for lba := uint64(0); lba < blocks; lba += sbCommandSize / 4096 {

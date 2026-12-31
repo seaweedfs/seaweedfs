@@ -137,6 +137,14 @@ systemd and root access.
      5 seconds, the new connection is refused as busy. That limit decides who gets in; it does not promise an answer
      within 5 seconds. NVMe multipath to one volume is not supported: a second path of the same host ends the first.
      This holds for NVMe/TCP only, not for iSCSI or NVMe/RDMA.
+     A host that vanished without closing its connection keeps its place until TCP gives it up: about 2.5 minutes
+     with nothing on the way to it, else about 15 minutes with the default settings of Linux.
+     **This rule does not keep out a host that was only cut off.** It can still have its file system mounted. If
+     another host was connected in between and has left, the first one gets in when it connects again, and sends its
+     unanswered writes over the newer data: its new login looks like any other. Before another host uses the volume,
+     unmount the file system on the first one and then run `nvme disconnect` there. If the unmount does not end,
+     because its writes wait for the volume, power that host off: its unanswered writes are then lost. Or use
+     `--attach-rights`: once the volume is given to another host, the old login of the first one is refused for good.
      A named volume started with `--attach-rights` lets in only the host that was named last. It starts with nobody.
      Give it to a host, and take it from the host before in the same step, with:
 
@@ -671,7 +679,10 @@ whole timeout before the next retry starts. After 20 s every running volume has 
 can have less time left, so these budgets can be shorter. This assumes blockmaster accepts connections promptly once
 it serves again: a connection attempt that stalls instead of being refused can take up to 5 s more (the link's
 minimum connect timeout), which shortens the budget to about 4 s when blockmaster answers at once and leaves no safe
-restart time when its answers take up to 2 s. A fenced volume stops I/O, its holder exits 75 and is started again by
+restart time when its answers take up to 2 s. A connection that goes silent instead of closing, because the network
+drops its packets or because blockmaster moved to another host behind the same address, is given up after about 5 s
+(up to about 15 s when the volume had nothing under way to blockmaster but its open streams) and then made again in
+the same way. A fenced volume stops I/O, its holder exits 75 and is started again by
 its unit 5 s later, and it serves again with its data once blockmaster renews its lease. At format level 1 that is
 at once if the renewal arrives before the volume's lease deadline on blockmaster (30 s after it loads its state at
 startup, later if it renewed the lease since), otherwise at the re-grant barrier: that deadline plus the 20 s

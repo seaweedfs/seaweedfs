@@ -293,7 +293,13 @@ func TestVolumeJwtExpiryProxyForwarding(t *testing.T) {
 	filerKey := security.SigningKey("disposable-proxy-filer-key")
 	vs := expiryVolume(t, volumeKey)
 	var hits atomic.Int32
+	fid := "1,0000000100001234"
 	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// A gRPC client of an earlier test may redial a port that is reused here.
+		if r.URL.Path != "/"+fid {
+			w.WriteHeader(404)
+			return
+		}
 		if hits.Add(1) == 1 {
 			claims := &security.SeaweedFileIdClaims{}
 			parsed, err := security.DecodeJwt(volumeKey, security.GetJwt(r), claims)
@@ -313,7 +319,6 @@ func TestVolumeJwtExpiryProxyForwarding(t *testing.T) {
 	}))
 	defer volume.Close()
 	fs := &FilerServer{filerGuard: security.NewGuard(nil, string(filerKey), 3600, "", 0, "", ""), volumeGuard: security.NewGuard(nil, string(volumeKey), 10, "", 0, "", "")}
-	fid := "1,0000000100001234"
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Exercise the same real caller verifier as filerHandler, then its actual
 		// forwarding function with an already-resolved synthetic target.

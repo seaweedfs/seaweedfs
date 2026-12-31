@@ -11,7 +11,6 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
-	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -22,6 +21,20 @@ const (
 	listPrefetchBytes   = 128 << 10
 	listReadAheadBytes  = 1 << 20
 )
+
+// listedSize is about the size of an entry's message, for the byte limits above.
+// proto.Size finds out the exact one, by reflection for the extended attributes.
+func listedSize(entry *filer_pb.Entry) int {
+	const fixed, perAttribute, perChunk = 80, 6, 64
+	size := fixed + len(entry.Name) + len(entry.Content) + perChunk*len(entry.Chunks)
+	if attributes := entry.Attributes; attributes != nil {
+		size += len(attributes.Mime) + len(attributes.SymlinkTarget)
+	}
+	for name, value := range entry.Extended {
+		size += perAttribute + len(name) + len(value)
+	}
+	return size
+}
 
 // listPrefetcher reads directories ahead of a recursive listing walk. The walk enters
 // directories one at a time, so a tree of many small directories costs one filer round
@@ -80,10 +93,17 @@ func newListPrefetcher(ctx context.Context, client filer_pb.SeaweedFilerClient, 
 	return p
 }
 
-// listWalkDescends reports whether a recursive walk lists the directory's children.
-func listWalkDescends(entry *filer_pb.Entry) bool {
-	return entry.IsDirectory && entry.Name != s3_constants.MultipartUploadsFolder &&
-		!strings.HasSuffix(entry.Name, s3_constants.VersionsFolder)
+// descends reports whether a recursive walk lists the directory's children.
+func (cursor *ListingCursor) descends(entry *filer_pb.Entry) bool {
+	return entry.IsDirectory && entry.Name != s3_constants.MultipartUploadsFolder && !isHistoryFolder(entry, cursor.unversioned)
+}
+
+// isHistoryFolder reports whether a listing takes entry for the versions of a key.
+// In a bucket that never had versioning, "k.versions" is the folder of the keys
+// "k.versions/...", unless it has the pointer that comes with a version.
+func isHistoryFolder(entry *filer_pb.Entry, unversioned bool) bool {
+	return entry.IsDirectory && strings.HasSuffix(entry.Name, s3_constants.VersionsFolder) &&
+		(!unversioned || len(entry.Extended[s3_constants.ExtLatestVersionIdKey]) > 0 || nullVersionIsLatest(entry))
 }
 
 func (p *listPrefetcher) add(dir string) {
@@ -255,7 +275,7 @@ func (p *listPrefetcher) read(dir string, w *prefetchedWindow) {
 			continue
 		}
 		w.entries = append(w.entries, resp.Entry)
-		if size += proto.Size(resp.Entry); size >= listPrefetchBytes {
+		if size += listedSize(resp.Entry); size >= listPrefetchBytes {
 			w.more = true
 			break
 		}
@@ -325,7 +345,7 @@ func (a *listAhead) read(stream listEntriesStream, dir string, descends func(*fi
 		}
 		entry := resp.Entry
 		if entry != nil {
-			size := proto.Size(entry)
+			size := listedSize(entry)
 			a.entries = append(a.entries, entry)
 			a.sizes = append(a.sizes, size)
 			a.size += size

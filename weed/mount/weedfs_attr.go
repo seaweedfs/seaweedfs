@@ -181,6 +181,7 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 	if status != fuse.OK || entry == nil {
 		return status
 	}
+	was := modeOf(fh, entry) // before a flush below takes a peer's
 	if size, ok := input.GetSize(); ok && size != 0 && isSSEAtSize(fh, entry, size) {
 		// Nothing to change, and the size path's flush would merge the
 		// ciphertext chunks. Other sizes are refused under the lock below.
@@ -246,7 +247,7 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 					grown = g
 				}
 			}
-			return wfs.applySetAttr(path, input, next)
+			return wfs.applySetAttr(path, withPeersMode(input, was, next), next)
 		}, func(live, acked *filer_pb.Entry) {
 			retainSetAttr(input, live, acked)
 		})
@@ -268,13 +269,18 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		wfs.applyInMemoryAtime(&out.Attr, input.NodeId)
 		return fuse.OK
 	}
-	if size, ok := input.GetSize(); ok && fh != nil && (fh.dirtyPages.HasWrites() && size < uint64(fh.servedSize()) || name != "" && fh.dirtyMetadata.Load() && !wfs.option.WritebackCache) {
+	if size, ok := input.GetSize(); ok && fh != nil && (fh.dirtyPages.HasWrites() && size < uint64(fh.servedSize()) || (name != "" || size == 0 && fh.baseEntry.Load() == nil) && fh.dirtyMetadata.Load() && !wfs.option.WritebackCache) {
 		// The truncation below trims chunks; dirty pages it cannot see. Left
 		// alone, pages beyond the new size come back with the next flush and
 		// grow the file again, so turn them into chunks first. Runs before
 		// the entry locks below: the flush takes its own. It also leaves only
-		// the truncate to undo when the file lost its name.
-		if flushStatus := wfs.doFlush(withFlushName(context.Background(), name, nil), fh, input.Uid, input.Gid, false, metadataFlushTimeout); flushStatus != fuse.OK {
+		// the truncate to undo when the file lost its name, and has a new file
+		// that is to be emptied go on with one made at its name since.
+		ctx := context.Background()
+		if size == 0 {
+			ctx = withEmptying(ctx)
+		}
+		if flushStatus := wfs.doFlush(withFlushName(ctx, name, nil), fh, input.Uid, input.Gid, false, metadataFlushTimeout); flushStatus != fuse.OK {
 			return flushStatus
 		}
 		flushed = fh
@@ -368,6 +374,7 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		}
 	}
 
+	input = withPeersMode(input, was, entry)
 	modeBefore := entry.GetAttributes().GetFileMode()
 	if code := wfs.applySetAttr(path, input, entry); code != fuse.OK {
 		return code
@@ -393,6 +400,12 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 
 	if fh != nil {
 		fh.pendingAttrs |= input.Valid & (fuse.FATTR_MODE | fuse.FATTR_UID | fuse.FATTR_GID | fuse.FATTR_MTIME)
+		if input.Valid&fuse.FATTR_MODE != 0 && !modeSentAlong(input, modeBefore, entry.GetAttributes().GetFileMode()) {
+			fh.markBase(func(m *baseMark) { m.chmod = true })
+		}
+		if input.Valid&(fuse.FATTR_MTIME|fuse.FATTR_MTIME_NOW) == fuse.FATTR_MTIME {
+			fh.pendingAttrs |= pendingMtimeSet
+		}
 		fh.attrChanges++
 		if entry.GetAttributes().GetFileMode() != modeBefore {
 			// a chown that cleared the set-id bits
@@ -501,6 +514,7 @@ func retainSetAttr(input *fuse.SetAttrIn, live, acked *filer_pb.Entry) {
 	if _, ok := input.GetMode(); ok {
 		live.Attributes.FileMode = chmod(live.Attributes.FileMode, acked.Attributes.FileMode)
 		live.WormEnforcedAtTsNs = acked.WormEnforcedAtTsNs
+		retainXAttr(live, acked, accessACLKey)
 	}
 	_, uidSet := input.GetUID()
 	_, gidSet := input.GetGID()
@@ -540,7 +554,11 @@ func (wfs *WFS) applySetAttr(path util.FullPath, input *fuse.SetAttrIn, entry *f
 		}
 
 		// glog.V(4).Infof("setAttr mode %o", mode)
-		entry.Attributes.FileMode = chmod(entry.Attributes.FileMode, mode)
+		was := entry.Attributes.FileMode
+		entry.Attributes.FileMode = chmod(was, mode)
+		if !modeSentAlong(input, was, entry.Attributes.FileMode) {
+			chmodACL(entry)
+		}
 		if input.NodeId == 1 {
 			wfs.option.MountMode = os.FileMode(chmod(uint32(wfs.option.MountMode), mode))
 		}
@@ -578,6 +596,40 @@ func (wfs *WFS) applySetAttr(path util.FullPath, input *fuse.SetAttrIn, entry *f
 	entry.Attributes.CtimeNs = int32(now.Nanosecond())
 
 	return fuse.OK
+}
+
+// clearsSetID reports whether mode is was, or was without set-ID bits: what a write
+// or a chown leaves, which is no chmod.
+func clearsSetID(was, mode uint32) bool {
+	return mode&^was == 0 && was&^mode&^0o6000 == 0
+}
+
+// modeSentAlong reports whether the mode of input is no chmod: Linux sends the one that
+// a chown or a truncate leaves with it.
+func modeSentAlong(input *fuse.SetAttrIn, was, mode uint32) bool {
+	return input.Valid&(fuse.FATTR_UID|fuse.FATTR_GID|fuse.FATTR_SIZE) != 0 && clearsSetID(was, mode)
+}
+
+// modeOf returns the mode of entry, which is fh's if that is not nil.
+func modeOf(fh *FileHandle, entry *filer_pb.Entry) uint32 {
+	if fh != nil {
+		fh.entry.RLock()
+		defer fh.entry.RUnlock()
+		entry = fh.entry.Entry
+	}
+	return entry.GetAttributes().GetFileMode()
+}
+
+// withPeersMode returns input for entry, which may have a peer's mode in place of was:
+// a mode that was sent along only takes the set-ID bits from it.
+func withPeersMode(input *fuse.SetAttrIn, was uint32, entry *filer_pb.Entry) *fuse.SetAttrIn {
+	mode, ok := input.GetMode()
+	if mode = chmod(was, mode); !ok || !modeSentAlong(input, was, mode) {
+		return input
+	}
+	settled := *input
+	settled.Mode = entry.GetAttributes().GetFileMode() &^ (was &^ mode)
+	return &settled
 }
 
 func (wfs *WFS) setRootAttr(out *fuse.AttrOut) {

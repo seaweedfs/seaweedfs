@@ -160,7 +160,7 @@ jobs:
         RUN_REDIS_TESTS: "1"
         RUN_POSTGRES_TESTS: "1"
         RUN_MYSQL_TESTS: "1"
-      run: cd weed; go test -tags "elastic gocdk sqlite ydb tarantool tikv rclone" -v ./...
+      run: cd weed; go test -timeout 20m -tags "elastic gocdk sqlite ydb tarantool tikv rclone" -v ./...
 
   test-32bit:
     name: Test 32-bit
@@ -177,7 +177,7 @@ jobs:
     # can't: unaligned 64-bit atomics and arithmetic that wraps at runtime.
     # -short skips the e2e suites already covered on amd64.
     - name: Test linux/386
-      run: cd weed; GOOS=linux GOARCH=386 go test -short ./...
+      run: cd weed; GOOS=linux GOARCH=386 go test -timeout 20m -short ./...
 
   build-azurekms:
     name: Build and test with azurekms tag

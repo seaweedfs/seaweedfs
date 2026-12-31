@@ -38,6 +38,8 @@ func TestPeerAdapterAReplacedPeersDispatchNeverActsOnItsSuccessor(t *testing.T) 
 
 	peerAt := func(addr string, epoch uint64) *replication.ReplicaPeer {
 		exec := transport.NewBlockExecutor(storage.NewBlockStore(8, 4096), addr)
+		// A probe still running after the test could reach the next test's replica on a reused port.
+		t.Cleanup(exec.Stop)
 		p, err := replication.NewReplicaPeer(replication.ReplicaTarget{ReplicaID: "r2", DataAddr: addr, ControlAddr: addr, Epoch: epoch, EndpointVersion: 1}, exec)
 		if err != nil {
 			t.Fatal(err)

@@ -131,6 +131,10 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 	if wfs.isDirectAppend(in) {
 		// The kernel's idea of the end may be behind another mount's records.
 		offset = int64(entry.Attributes.FileSize)
+	} else if wfs.isAppendWrite(in) && in.WriteFlags&fuse.WRITE_CACHE == 0 && len(fh.baseEntry.Load().GetContent()) > 0 && offset < int64(entry.Attributes.FileSize) {
+		// So it is here, and the filer places no append to inline content.
+		offset = int64(entry.Attributes.FileSize)
+		wfs.dropKernelFileCache(fh.inode)
 	}
 	buffered, err := fh.dirtyPages.AddPage(offset, data, fh.dirtyPages.writerPattern.IsSequentialMode(), tsNs)
 	if err != nil {

@@ -2,6 +2,7 @@ package policy
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -232,6 +233,12 @@ func TestExpandPolicyVariables(t *testing.T) {
 			expected: "alice/sub123/data",
 		},
 		{
+			name:     "escaped characters",
+			pattern:  "${*}/${?}/${$}{aws:username}",
+			evalCtx:  evalCtx,
+			expected: "*/?/${aws:username}",
+		},
+		{
 			name:     "no variables to expand",
 			pattern:  "static/path/file.txt",
 			evalCtx:  evalCtx,
@@ -242,6 +249,12 @@ func TestExpandPolicyVariables(t *testing.T) {
 			pattern:  "home/${aws:username}/file",
 			evalCtx:  nil,
 			expected: "home/${aws:username}/file",
+		},
+		{
+			name:     "escaped characters, nil request context",
+			pattern:  "${*}/${aws:username}",
+			evalCtx:  &EvaluationContext{},
+			expected: "*/${aws:username}",
 		},
 		{
 			name:     "missing variable in context",
@@ -332,7 +345,7 @@ func TestResourceMatchingIsCaseSensitive(t *testing.T) {
 				Principal: "user",
 				Action:    "s3:getobject",
 				Resource:  tt.resource,
-			}, []string{"object-policy"})
+			}, []string{"object-policy"}, nil)
 			require.NoError(t, err)
 			assert.Equal(t, tt.expected, result.Effect)
 		})
@@ -401,7 +414,7 @@ func TestArnConditionsInDenyStatements(t *testing.T) {
 			}
 			result, err := engine.Evaluate(context.Background(), "", &EvaluationContext{
 				Principal: dan, Action: "s3:GetObject", Resource: "arn:aws:s3:::b/k", RequestContext: requestContext,
-			}, []string{"p"})
+			}, []string{"p"}, nil)
 			require.NoError(t, err)
 			assert.Equal(t, tt.expected, result.Effect)
 		})
@@ -443,7 +456,7 @@ func TestIfExistsConditions(t *testing.T) {
 			}}))
 			result, err := engine.Evaluate(context.Background(), "", &EvaluationContext{
 				Principal: "arn:aws:iam::000000000000:user/dan", Action: "s3:GetObject", Resource: "arn:aws:s3:::b/k", RequestContext: tt.context,
-			}, []string{"p"})
+			}, []string{"p"}, nil)
 			require.NoError(t, err)
 			assert.Equal(t, tt.expected, result.Effect)
 		})
@@ -462,4 +475,41 @@ func tagsOf(t *testing.T, extended map[string][]byte) map[string]interface{} {
 		}
 	}
 	return requestContext
+}
+
+// A policy can have the values of a condition in a list, also the one of Null. That did not
+// count there, and "true" became its opposite.
+func TestNullConditionValues(t *testing.T) {
+	for _, tc := range []struct {
+		values              string
+		missing, notMissing Effect // of a request without the key, and of one with it
+	}{
+		{`"true"`, EffectDeny, EffectAllow},
+		{`"True"`, EffectDeny, EffectAllow},
+		{`true`, EffectDeny, EffectAllow},
+		{`["true"]`, EffectDeny, EffectAllow},
+		{`[true]`, EffectDeny, EffectAllow},
+		{`"false"`, EffectAllow, EffectDeny},
+		{`["false"]`, EffectAllow, EffectDeny},
+		{`["true","false"]`, EffectDeny, EffectDeny},
+	} {
+		var document PolicyDocument
+		require.NoError(t, json.Unmarshal([]byte(`{"Version":"2012-10-17","Statement":[
+			{"Effect":"Allow","Action":"s3:PutObject","Resource":"*"},
+			{"Effect":"Deny","Action":"s3:PutObject","Resource":"*","Condition":{"Null":{"s3:x-amz-server-side-encryption":`+tc.values+`}}}]}`), &document))
+		engine := NewPolicyEngine()
+		require.NoError(t, engine.Initialize(&PolicyEngineConfig{DefaultEffect: "Deny", StoreType: "memory"}))
+		require.NoError(t, engine.AddPolicy("", "p", &document))
+		for _, request := range []struct {
+			context map[string]interface{}
+			want    Effect
+		}{
+			{map[string]interface{}{}, tc.missing},
+			{map[string]interface{}{"s3:x-amz-server-side-encryption": []string{"AES256"}}, tc.notMissing},
+		} {
+			result, err := engine.Evaluate(context.Background(), "", &EvaluationContext{Action: "s3:PutObject", Resource: "arn:aws:s3:::b/k", RequestContext: request.context}, []string{"p"}, nil)
+			require.NoError(t, err)
+			assert.Equal(t, request.want, result.Effect, "Null %s, request with %v", tc.values, request.context)
+		}
+	}
 }

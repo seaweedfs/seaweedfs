@@ -95,14 +95,43 @@ func hostDown(err error) bool {
 	return opErr.Timeout() || noRoute(err)
 }
 
-// ReachableFirst orders urls so that hosts which recently failed to answer
-// come last, keeping the order within each group. Once the retry interval has
-// passed, such a host is probed in the background rather than by a read, so a
-// dead replica never costs a read the dial timeout again.
+// damagedRetryInterval is how long a copy of a chunk that seems damaged is asked
+// last.
+const damagedRetryInterval = 10 * time.Minute
+
+// damaged maps the url of such a copy to when it was found.
+var damaged sync.Map
+
+func recordDamaged(url string) {
+	damaged.Range(func(url, at any) bool {
+		if time.Since(at.(time.Time)) >= damagedRetryInterval {
+			damaged.CompareAndDelete(url, at) // it may have been found again
+		}
+		return true
+	})
+	damaged.Store(url, time.Now())
+}
+
+// clearDamaged takes the url off the list, unless it was found damaged after since.
+func clearDamaged(url string, since time.Time) {
+	if at, found := damaged.Load(url); found && at.(time.Time).Before(since) {
+		damaged.CompareAndDelete(url, at)
+	}
+}
+
+func isDamaged(url string) bool {
+	at, found := damaged.Load(url)
+	return found && time.Since(at.(time.Time)) < damagedRetryInterval
+}
+
+// ReachableFirst orders urls so that hosts which recently failed to answer, and
+// copies that seem damaged, come last, keeping the order within each group. Once
+// the retry interval has passed, such a host is probed in the background rather
+// than by a read, so a dead replica never costs a read the dial timeout again.
 func ReachableFirst(urls []string) []string {
 	var reachable, failed []string
 	for _, u := range urls {
-		if isUnanswering(hostOf(u)) {
+		if isUnanswering(hostOf(u)) || isDamaged(u) {
 			failed = append(failed, u)
 		} else {
 			reachable = append(reachable, u)
@@ -120,15 +149,13 @@ func ReachableFirst(urls []string) []string {
 // reads that wait for a server when it hangs are more than a budget holds, and no
 // other reads fill it once every reader waits.
 func leavesUnanswering(waitsFor []string, url string) bool {
-	if isUnanswering(hostOf(url)) {
-		return false
-	}
 	for _, u := range waitsFor {
 		if !isUnanswering(hostOf(u)) {
 			return false
 		}
 	}
-	return true
+	// last, as other reads may just have found out about both
+	return !isUnanswering(hostOf(url))
 }
 
 func isUnanswering(host string) bool {

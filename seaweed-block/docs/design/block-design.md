@@ -60,7 +60,7 @@ flowchart TD
 
 The NVMe and ublk frontends advertise a volatile write cache, so the guest sends flushes and FUA writes; nothing is acknowledged as durable before `Sync` returns. ublk is created without user recovery: if the server process dies, the kernel fails outstanding and new I/O on the device (`core/frontend/ublk/doc.go`).
 
-Before every `Read`, `Write` and `Sync`, `durable.StorageBackend.admit` checks that the backend is open and ready, that an attached chunk layer is not fenced, and that the current projection still has the same `{volume, replica, epoch, endpoint version}` and is healthy (`core/frontend/durable/storage_adapter.go` `admit`, `gate`, `lineageCheck`). Any drift returns `ErrStalePrimary` with no partial I/O. A deposed primary is refused on its next I/O, not on its next notification.
+Before every `Read`, `Write` and `Sync`, `durable.StorageBackend.admit` checks that the backend is open and ready, that an attached chunk layer is not fenced, and that the current projection still has the same `{volume, replica, epoch, endpoint version}` and is healthy (`core/frontend/durable/storage_adapter.go` `admit`, `gate`, `lineageCheck`). Any drift returns `ErrStalePrimary` with no partial I/O. A deposed primary is refused on its next I/O, not on its next notification. A write that was admitted before, and still waits for its place in the log, ends with `ErrStalePrimary` too: the host fences the store (`storage.LocalWriteFencer`) before it takes the role that the other primary's assignment gives it.
 
 ```mermaid
 stateDiagram-v2
@@ -68,6 +68,7 @@ stateDiagram-v2
   NotReady --> Serving: operational and lineage matches the projection
   Serving --> Serving: Read / Write / Sync admitted
   Serving --> StalePrimary: projection epoch, replica or endpoint changed, or unhealthy
+  Serving --> StalePrimary: another replica is the primary, an admitted write has no LSN yet
   Serving --> StalePrimary: chunk layer fenced
   StalePrimary --> [*]: provider reopens for the new lineage
   Serving --> Closed: Close (owned by the provider)
@@ -122,7 +123,7 @@ The [exact temporary legacy test inventory](format-v3-legacy-test-inventory.md) 
 
 Numbers in the figure, all from the code: the superblock is 4096 bytes and the WAL starts at offset 4096 (`superblock.go` `superblockSize`, `newSuperblock`, `validate`), and 96 bytes of it are encoded (`superblock.writeTo`); the WAL region is 64 MiB (the `newSuperblock` default, which walstore does not override), and the extent starts at `WALOffset + WALSize` with one slot per block (`walstore.go` `CreateWALStoreWithOptions`, `openInitializedWithMetadata`); a record has a 30-byte prefix and an 8-byte trailer (`wal_entry.go` `walEntryPrefixSize`, `walEntryHeaderSize`); the group committer waits up to 1 ms or 64 waiters (`openInitializedWithMetadata`, `NewGroupCommitter`); the flusher runs every 100 ms (`flusher.go` `newFlusher`). A store may also bind an optional metadata region after the extent through a metadata factory (`block_metadata.go` `bindBlockMetadata`); it is not shown.
 
-**Write.** `WALStore.Write` takes the capture barrier (shared), the lifecycle lock and WAL admission (back-pressure when the WAL is full), assigns the next LSN under `mu`, appends the record with `pwrite` only, updates the dirty map and notifies an attached chunk layer. The write is not durable until a covering `Sync` returns.
+**Write.** `WALStore.Write` takes the capture barrier (shared), the lifecycle lock and WAL admission (back-pressure when the WAL is full), assigns the next LSN under `mu`, appends the record with `pwrite` only, updates the dirty map and notifies an attached chunk layer. The write is not durable until a covering `Sync` returns. The v3 writer also fills the record's last page with zeros where the ring is free: to change only a part of a page that it does not hold, the kernel first reads that page from the disk (`wal_io_v3.go` `pageRestV3`).
 
 **Sync.** `WALStore.Sync` records the current head, runs a group-committed `fsync` (`core/storage/group_commit.go`), and returns the new durable frontier. A request whose writes are already covered by a completed physical sync reuses it (`walSyncCovered`, `syncWALBatch`); reuse is disabled when a chunk layer is attached or after replica apply and direct extent writes.
 
@@ -216,7 +217,7 @@ stateDiagram-v2
   Unbound --> Bound: IntentBind (epoch 1)
   Bound --> Bound: same assignment republished
   Bound --> Bound: IntentRefreshEndpoint (endpoint version + 1), only on the line it was decided against
-  Bound --> Reassigned: IntentReassign (max epoch + 1)
+  Bound --> Reassigned: IntentReassign (max epoch + 1), also to the same replica when its process restarted (replicated volumes)
   Reassigned --> Bound: new primary serves at the new epoch
   Bound --> Deleting: deletion reservation (id never reused)
   Deleting --> [*]

@@ -468,9 +468,11 @@ func TestDeleteNullVersionAsksTheOwner(t *testing.T) {
 func TestDeleteNullVersionTheOwnerDidNotCommit(t *testing.T) {
 	marker := &filer_pb.Entry{Name: "k", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mime: s3_constants.FolderMimeType}}
 	file := &filer_pb.Entry{Name: "k", Attributes: &filer_pb.FuseAttributes{FileSize: 1}}
+	unavailable := status.Error(codes.Unavailable, "filer down")
 	for _, tc := range []struct {
 		name      string
 		atDefault *filer_pb.Entry
+		lookupErr error
 		committed bool
 		wantCode  int
 	}{
@@ -478,12 +480,29 @@ func TestDeleteNullVersionTheOwnerDidNotCommit(t *testing.T) {
 		{name: "other key's entry on the default filer", atDefault: marker, wantCode: http.StatusInternalServerError},
 		{name: "null version on the default filer", atDefault: file, wantCode: http.StatusNoContent},
 		{name: "only the answer is lost", committed: true, wantCode: http.StatusNoContent},
+		{name: "missing after a failed lookup", lookupErr: unavailable, wantCode: http.StatusInternalServerError},
+		{name: "only the answer is lost before a failed lookup", lookupErr: unavailable, committed: true, wantCode: http.StatusNoContent},
 	} {
 		for _, batch := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/batch=%v", tc.name, batch), func(t *testing.T) {
 				s3a, atOwner, atDefault := suspendedDeleteServer(t)
 				s3a.iam = &IdentityAccessManagement{}
-				atOwner.txnErr, atOwner.txnNoApply = status.Error(codes.Unavailable, "filer down"), !tc.committed
+				atOwner.txnErr, atOwner.txnNoApply = unavailable, !tc.committed
+				// Only the first lookup after the owner's failure fails.
+				atOwner.txnCheck = func(*filer_pb.ObjectTransactionRequest) {
+					atDefault.mu.Lock()
+					defer atDefault.mu.Unlock()
+					atDefault.lookupErr, atDefault.lookupFailKey = tc.lookupErr, "/buckets/b/k"
+				}
+				failed := false
+				atDefault.beforeLookup = func(key string) {
+					if key == "/buckets/b/k" && atDefault.lookupErr != nil {
+						if failed {
+							atDefault.lookupErr = nil
+						}
+						failed = true
+					}
+				}
 				delete(atDefault.entries, "/buckets/b/k")
 				if tc.atDefault != nil {
 					atDefault.entries["/buckets/b/k"] = proto.Clone(tc.atDefault).(*filer_pb.Entry)
@@ -501,6 +520,7 @@ func TestDeleteNullVersionTheOwnerDidNotCommit(t *testing.T) {
 
 				atDefault.mu.Lock()
 				defer atDefault.mu.Unlock()
+				require.Equal(t, tc.lookupErr != nil, failed)
 				if tc.atDefault == marker {
 					require.Contains(t, atDefault.entries, "/buckets/b/k")
 				} else {

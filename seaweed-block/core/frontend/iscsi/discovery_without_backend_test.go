@@ -9,12 +9,15 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend"
 	"github.com/seaweedfs/seaweed-block/core/frontend/iscsi"
+	"github.com/seaweedfs/seaweed-block/core/frontend/testback"
+	"github.com/seaweedfs/seaweed-block/internal/testutil/waits"
 )
 
 // neverReadyProvider: every Provider.Open call blocks until
@@ -106,51 +109,70 @@ func runDiscoveryExchange(t *testing.T, addr string) error {
 	return nil
 }
 
-// Regression pin for the "Normal session gracefully closes on
-// Provider.Open failure" path — a Normal login against a
-// never-ready volume must fail cleanly after login, not hang.
-// (The fix: Provider.Open happens AFTER login; a failure closes
-// the session.)
-func TestT2Route_ISCSI_NormalSessionClosesWhenProviderNotReady(t *testing.T) {
-	prov := &neverReadyProvider{}
-	tg := iscsi.NewTarget(iscsi.TargetConfig{
-		Listen:   "127.0.0.1:0",
-		IQN:      "iqn.2026-04.example.v3:v1",
-		VolumeID: "v1",
-		Provider: prov,
-	})
-	addr, err := tg.Start()
-	if err != nil {
-		t.Fatalf("target Start: %v", err)
+// openOnRelease: Open waits for the gate, and then returns the backend, or
+// ErrNotReady without one.
+type openOnRelease struct {
+	gate    *waits.Gate
+	backend frontend.Backend
+}
+
+func (p *openOnRelease) Open(context.Context, string) (frontend.Backend, error) {
+	p.gate.Arrive()
+	if p.backend == nil {
+		return nil, frontend.ErrNotReady
 	}
-	defer tg.Close()
+	return p.backend, nil
+}
 
-	// Normal session: login succeeds (negotiator doesn't need
-	// backend), then the session's post-login Open blocks on
-	// neverReadyProvider until the target closes the context
-	// on shutdown. We give it a short window then tear down;
-	// the test proves the target at least ACCEPTS the login
-	// before the block.
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
+// A Normal login has its last answer once the volume is open. If the volume
+// does not open, the connection ends without that answer: an initiator that
+// was told that it is in would send its commands, and count a failed try for
+// each of them. Discovery goes on meanwhile.
+func TestT2Route_ISCSI_NormalLoginEndsWithTheOpenOfTheVolume(t *testing.T) {
+	for name, backend := range map[string]frontend.Backend{
+		"it opens":        testback.NewRecordingBackend(frontend.Identity{VolumeID: "v1"}),
+		"it is not ready": nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := waits.Deadline(t, context.Background(), 20*time.Second)
+			defer cancel()
+			prov := &openOnRelease{gate: waits.NewGate(t), backend: backend}
+			tg, addr := startTarget(t, iscsi.TargetConfig{Provider: prov})
+			defer tg.Close()
+			defer prov.gate.Release()
 
-	// dialAndLogin completes the login exchange. If this hangs,
-	// the target still opens backend BEFORE login — the old
-	// broken behavior.
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		cli := dialAndLogin(t, addr)
-		// We don't reach this point's SCSI path because Open
-		// blocks indefinitely; the test passes as long as login
-		// itself completed.
-		_ = cli.conn.Close()
-	}()
-
-	select {
-	case <-done:
-		// Login succeeded before Open block — correct behavior.
-	case <-ctx.Done():
-		t.Fatal("Normal-session login did not complete — target blocked before login (regression)")
+			cli := dialAndRequestLogin(t, addr, loginOptions{})
+			defer func() { _ = cli.conn.Close() }()
+			var answered atomic.Bool
+			login := make(chan error, 1)
+			go func() {
+				resp, err := iscsi.ReadPDU(cli.conn)
+				answered.Store(true)
+				if err == nil && (resp.Opcode() != iscsi.OpLoginResp || resp.LoginStatusClass() != iscsi.LoginStatusSuccess) {
+					err = errors.New("not the success of a login")
+				}
+				login <- err
+			}()
+			if err := prov.gate.Arrived(ctx, "the open of the volume"); err != nil {
+				t.Fatal(err)
+			}
+			if err := waits.Absent(ctx, "an answer before the volume is open", 100*time.Millisecond, answered.Load); err != nil {
+				t.Error(err)
+			}
+			if err := runDiscoveryExchange(t, addr); err != nil {
+				t.Errorf("a discovery meanwhile: %v", err)
+			}
+			prov.gate.Release()
+			err, waitErr := waits.Recv(ctx, "the end of the login", login)
+			if waitErr != nil {
+				t.Fatal(waitErr)
+			}
+			if backend != nil && err != nil {
+				t.Errorf("the login failed: %v", err)
+			}
+			if backend == nil && !errors.Is(err, io.EOF) {
+				t.Errorf("the login ended with %v, want the end of the connection", err)
+			}
+		})
 	}
 }

@@ -368,14 +368,18 @@ func (p *SubmittedPolicy) UnmarshalJSON(data []byte) error {
 	}
 
 	var elements struct {
-		Version, Id, Statement json.RawMessage
+		Version, Id json.RawMessage
+		Statement   Occurrences
 	}
 	if err := UnmarshalKnownFields(data, &elements); err != nil {
 		return err
 	}
+	if len(elements.Statement) != 1 {
+		return errors.New("a policy must have one Statement element")
+	}
 	var statements []json.RawMessage
-	if err := json.Unmarshal(elements.Statement, &statements); err != nil {
-		statements = []json.RawMessage{elements.Statement} // a single one without a list
+	if err := json.Unmarshal(elements.Statement[0], &statements); err != nil {
+		statements = elements.Statement // a single one without a list
 	}
 	for i, statement := range statements {
 		if err := UnmarshalKnownFields(statement, &PolicyStatement{}); err != nil {
@@ -383,6 +387,14 @@ func (p *SubmittedPolicy) UnmarshalJSON(data []byte) error {
 		}
 	}
 	p.PolicyDocument = doc
+	return nil
+}
+
+// Occurrences has every value of an element, of which encoding/json keeps the last.
+type Occurrences []json.RawMessage
+
+func (o *Occurrences) UnmarshalJSON(value []byte) error {
+	*o = append(*o, bytes.Clone(value))
 	return nil
 }
 
@@ -419,9 +431,17 @@ const (
 
 // PolicyEvaluationArgs contains the arguments for policy evaluation
 type PolicyEvaluationArgs struct {
-	Action     string
-	Resource   string
-	Principal  string
+	Action    string
+	Resource  string
+	Principal string
+	// SessionOwners are the ARNs of the role or the user whose session the
+	// principal is. A statement for one of them is for the session as well.
+	SessionOwners []string
+	// Accounts has the names that policies have for the account of the
+	// principal: its id, and the ARN of its root. A Deny for the account holds
+	// for everyone in it. An Allow does not: as in AWS, it leaves it to the
+	// account who has access, and so to the policies of the principal.
+	Accounts   []string
 	Conditions map[string][]string
 	// ObjectEntry is the object's metadata from entry.Extended.
 	// Used for evaluating conditions like s3:ExistingObjectTag/<tag-key>.
@@ -433,17 +453,20 @@ type PolicyEvaluationArgs struct {
 	ObjectUnread bool
 	// Claims are JWT claims for jwt:* policy variables (can be nil)
 	Claims map[string]interface{}
-	// InheritedSSEAlgorithm is the canonical SSE algorithm ("AES256" or "aws:kms")
-	// inherited from the CreateMultipartUpload request for UploadPart and
-	// UploadPartCopy actions. The empty string means no SSE was used.
-	InheritedSSEAlgorithm string
-
 	// Original complete grant values supplement only positive string conditions in explicit denies, never allows or negative conditions.
 	OriginalGrantConditions map[string][]string
 
 	// ObjectTagUse, if set, is called for a statement that applies to the
 	// request and has a condition on s3:ExistingObjectTag.
 	ObjectTagUse func()
+}
+
+// namedIn reports whether a statement with the effect is for the principal: by its
+// own name, by that of one whose session it is, or for a Deny by that of its account.
+// matches tells whether the statement has a name.
+func (args *PolicyEvaluationArgs) namedIn(effect PolicyEffect, matches func(name string) bool) bool {
+	return matches(args.Principal) || slices.ContainsFunc(args.SessionOwners, matches) ||
+		effect == PolicyEffectDeny && slices.ContainsFunc(args.Accounts, matches)
 }
 
 // hasObjectTags reports whether the object was read and has tags.
@@ -587,12 +610,12 @@ func CompilePolicy(policy *PolicyDocument) (*CompiledPolicy, error) {
 	return compiled, nil
 }
 
-// CanonicalIAMResource drops the account from the ARN of a user, group or policy as
-// the IAM API returns it, with the placeholder account: IAM actions are authorized
-// against the ARN without one.
+// CanonicalIAMResource drops the placeholder account from the ARN of a user, group,
+// role or policy, which the IAM API returns some of them with: IAM actions are
+// authorized against the ARN without one.
 func CanonicalIAMResource(resource string) string {
 	name, found := strings.CutPrefix(resource, "arn:aws:iam::000000000000:")
-	if found && (strings.HasPrefix(name, "user/") || strings.HasPrefix(name, "group/") || strings.HasPrefix(name, "policy/")) {
+	if found && (strings.HasPrefix(name, "user/") || strings.HasPrefix(name, "group/") || strings.HasPrefix(name, "role/") || strings.HasPrefix(name, "policy/")) {
 		return "arn:aws:iam:::" + name
 	}
 	return resource
@@ -918,17 +941,17 @@ func (cs *CompiledStatement) MatchesPrincipal(principal string) bool {
 	return false
 }
 
-// matchesPrincipalSet reports whether the request principal matches any static
+// matchesPrincipalSet reports whether a principal of the request matches any static
 // matcher or dynamic (policy-variable) pattern in the given set.
-func (cs *CompiledStatement) matchesPrincipalSet(args *PolicyEvaluationArgs, matchers []*wildcard.WildcardMatcher, dynamic []string) bool {
+func (cs *CompiledStatement) matchesPrincipalSet(args *PolicyEvaluationArgs, principal string, matchers []*wildcard.WildcardMatcher, dynamic []string) bool {
 	for _, matcher := range matchers {
-		if matcher.Match(args.Principal) {
+		if matcher.Match(principal) {
 			return true
 		}
 	}
 	expand := func(v string) string { return SubstituteVariables(v, args.Conditions, args.Claims) }
 	for _, pattern := range dynamic {
-		if wildcard.MatchesExpandedWildcard(pattern, PolicyVariableRegex, expand, args.Principal, false) {
+		if wildcard.MatchesExpandedWildcard(pattern, PolicyVariableRegex, expand, principal, false) {
 			return true
 		}
 	}
@@ -949,14 +972,17 @@ func (cs *CompiledStatement) EvaluateStatement(args *PolicyEvaluationArgs) bool 
 
 	// Principal / NotPrincipal (mutually exclusive per AWS): NotPrincipal makes
 	// the statement apply to everyone EXCEPT the named principals; a plain
-	// Principal requires a match. Both static matchers and dynamic
-	// (policy-variable) patterns are honored.
+	// Principal requires a match, of the principal or of whose session it is. Both
+	// static matchers and dynamic (policy-variable) patterns are honored.
 	if len(cs.NotPrincipalMatchers) > 0 || len(cs.DynamicNotPrincipalPatterns) > 0 {
-		if cs.matchesPrincipalSet(args, cs.NotPrincipalMatchers, cs.DynamicNotPrincipalPatterns) {
+		if cs.matchesPrincipalSet(args, args.Principal, cs.NotPrincipalMatchers, cs.DynamicNotPrincipalPatterns) {
 			return false
 		}
 	} else if len(cs.PrincipalMatchers) > 0 || len(cs.DynamicPrincipalPatterns) > 0 {
-		if !cs.matchesPrincipalSet(args, cs.PrincipalMatchers, cs.DynamicPrincipalPatterns) {
+		matches := func(principal string) bool {
+			return cs.matchesPrincipalSet(args, principal, cs.PrincipalMatchers, cs.DynamicPrincipalPatterns)
+		}
+		if !args.namedIn(cs.Statement.Effect, matches) {
 			return false
 		}
 	}

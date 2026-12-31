@@ -278,6 +278,103 @@ func TestSignedConditionalReadRechecksObjectTags(t *testing.T) {
 	}
 }
 
+// The public ACLs name all users. A caller whose credentials allow it nothing could
+// read what is public only without them.
+func TestSignedReadOfWhatIsPublic(t *testing.T) {
+	const bucket = "shared-bucket"
+	const denyRead = `{"Effect":"Deny","Principal":"*","Action":["s3:GetObject","s3:ListBucket"],"Resource":["arn:aws:s3:::shared-bucket","arn:aws:s3:::shared-bucket/*"]}`
+	newServer := func(t *testing.T, publicBucket bool) (*S3ApiServer, *Identity, func(method, target string, change func(*http.Request)) *httptest.ResponseRecorder) {
+		s3a, f, _ := newHeaderTestServer(t, "")
+		s3a.bucketConfigCache.Set(bucket, &BucketConfig{Name: bucket, Ownership: s3_constants.OwnershipObjectWriter, IsPublicRead: publicBucket})
+		f.entries["/buckets/"+bucket] = &filer_pb.Entry{Name: bucket, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}
+		for name, acl := range map[string][]byte{"public": anonymousReadGrant("READ"), "private": []byte(`[]`)} {
+			entry := anonymousReadEntry(acl)
+			entry.Name = name
+			f.entries["/buckets/"+bucket+"/"+name] = entry
+		}
+		s3a.policyEngine = NewBucketPolicyEngine()
+		s3a.iam = setupRoutingTestServer(t).iam
+		t.Cleanup(s3a.iam.Shutdown)
+		s3a.iam.policyEngine = s3a.policyEngine
+		identity := s3a.iam.accessKeyIdent[routingTestAccessKey]
+		identity.Actions = []Action{"Read:another-bucket"}
+		s3a.cb = &CircuitBreaker{s3a: s3a}
+		router := mux.NewRouter()
+		s3a.registerRouter(router)
+		return s3a, identity, func(method, target string, change func(*http.Request)) *httptest.ResponseRecorder {
+			r := httptest.NewRequest(method, "/"+bucket+target, nil)
+			signRoutingTestRequest(t, r, "", "s3")
+			if change != nil {
+				change(r)
+			}
+			rr := httptest.NewRecorder()
+			router.ServeHTTP(rr, r)
+			return rr
+		}
+	}
+
+	t.Run("object", func(t *testing.T) {
+		_, _, send := newServer(t, false)
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			require.Equal(t, 200, send(method, "/public", nil).Code, method)
+			require.Equal(t, 403, send(method, "/private", nil).Code, method)
+			require.Equal(t, 403, send(method, "/missing", nil).Code, method)
+		}
+		require.Equal(t, "hello world", send(http.MethodGet, "/public", nil).Body.String())
+		for _, target := range []string{"/public?acl", "/public?tagging", "/public?attributes", "/", "/?list-type=2"} {
+			require.Equal(t, 403, send(http.MethodGet, target, nil).Code, target)
+		}
+		require.Equal(t, 403, send(http.MethodPut, "/public", nil).Code)
+		require.Equal(t, 403, send(http.MethodDelete, "/public", nil).Code)
+		// The credentials still have to be right.
+		require.Equal(t, 403, send(http.MethodGet, "/public", func(r *http.Request) {
+			r.Header.Set("Authorization", r.Header.Get("Authorization")+"0")
+		}).Code)
+	})
+	t.Run("bucket", func(t *testing.T) {
+		_, _, send := newServer(t, true)
+		require.Equal(t, 200, send(http.MethodHead, "/", nil).Code)
+		for _, target := range []string{"/", "/?list-type=2"} {
+			rr := send(http.MethodGet, target, nil)
+			require.Equal(t, 200, rr.Code, target)
+			require.Contains(t, rr.Body.String(), "<Key>private</Key>", target)
+		}
+		require.Equal(t, 403, send(http.MethodGet, "/private", nil).Code, "the object has an ACL of its own")
+		require.Equal(t, 404, send(http.MethodGet, "/missing", nil).Code)
+		require.Equal(t, 403, send(http.MethodGet, "/?versions", nil).Code)
+		require.Equal(t, 403, send(http.MethodGet, "/?acl", nil).Code)
+	})
+	t.Run("a denial comes first", func(t *testing.T) {
+		requireDenied := func(send func(string, string, func(*http.Request)) *httptest.ResponseRecorder) {
+			require.Equal(t, 403, send(http.MethodGet, "/public", nil).Code)
+			require.Equal(t, 403, send(http.MethodGet, "/?list-type=2", nil).Code)
+		}
+		s3a, _, send := newServer(t, true)
+		require.NoError(t, s3a.policyEngine.engine.SetBucketPolicy(bucket, `{"Version":"2012-10-17","Statement":[`+denyRead+`]}`))
+		requireDenied(send)
+		s3a, identity, send := newServer(t, true)
+		s3a.iam.iamPolicyEngine = policy_engine.NewPolicyEngine()
+		require.NoError(t, s3a.iam.iamPolicyEngine.SetBucketPolicy("no-read", `{"Version":"2012-10-17","Statement":[`+denyRead+`]}`))
+		identity.PolicyNames = []string{"no-read"}
+		requireDenied(send)
+	})
+	t.Run("a permission boundary holds", func(t *testing.T) {
+		s3a, identity, send := newServer(t, true)
+		require.NoError(t, s3a.policyEngine.engine.SetBucketPolicy(bucket, `{"Version":"2012-10-17","Statement":[
+			{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::shared-bucket/private"}]}`))
+		identity.Account = &AccountAdmin
+		identity.permissionBoundary = []Action{s3_constants.ACTION_WRITE}
+		for _, target := range []string{"/public", "/private", "/missing", "/", "/?list-type=2"} {
+			require.Equal(t, 403, send(http.MethodGet, target, nil).Code, target)
+		}
+		require.Equal(t, 403, send(http.MethodHead, "/", nil).Code)
+		identity.permissionBoundary = []Action{s3_constants.ACTION_READ, s3_constants.ACTION_LIST}
+		for _, target := range []string{"/public", "/private", "/", "/?list-type=2"} {
+			require.Equal(t, 200, send(http.MethodGet, target, nil).Code, target)
+		}
+	})
+}
+
 func TestSignedReadOfVersionFileKey(t *testing.T) {
 	s3a, f := newAnonymousReadTestServer(t)
 	config, _ := s3a.getBucketConfig("b")
@@ -319,7 +416,7 @@ func TestSignedReadOfVersionFileKey(t *testing.T) {
 		require.Equal(t, s3err.ErrNone, s3a.recheckTagConditionedPolicyWithLookup(r, "b", "o", "v1", action, "t"))
 		require.Equal(t, s3err.ErrNone, s3a.recheckTagConditionedPolicyWithLookup(r, "b", "u.versions/v_literal", "", action, "t"))
 	}
-	require.Equal(t, s3err.ErrAccessDenied, s3a.deleteDirectoryMarker(r, "b", "o.versions/v_v1/", nil))
+	require.Equal(t, s3err.ErrAccessDenied, s3a.deleteDirectoryMarker(r, "b", "o.versions/v_v1/", nil, nil))
 	require.Contains(t, f.entries, "/buckets/b/o.versions/v_v1")
 	chunked := anonymousReadEntry(nil)
 	chunked.Name = "v_v2"
@@ -327,7 +424,7 @@ func TestSignedReadOfVersionFileKey(t *testing.T) {
 	chunked.Chunks = []*filer_pb.FileChunk{{FileId: "1,02", Size: 11}}
 	chunked.Extended[s3_constants.ExtVersionIdKey] = []byte("v2")
 	f.entries["/buckets/b/o.versions/v_v2"] = chunked
-	require.Equal(t, s3err.ErrAccessDenied, s3a.deleteDirectoryMarker(r, "b", "o.versions/v_v2/", nil))
+	require.Equal(t, s3err.ErrAccessDenied, s3a.deleteDirectoryMarker(r, "b", "o.versions/v_v2/", nil, nil))
 }
 
 func TestWriteToVersionFileKey(t *testing.T) {

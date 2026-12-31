@@ -388,7 +388,7 @@ func New(cfg Config) (*Host, error) {
 	var conn *grpc.ClientConn
 	if !cfg.Named {
 		var err error
-		if conn, err = link.DialMaster(cfg.MasterAddr, cfg.MasterTLS, link.MasterReconnect()); err != nil {
+		if conn, err = link.DialMaster(cfg.MasterAddr, cfg.MasterTLS, link.MasterReconnect()...); err != nil {
 			return nil, fmt.Errorf("volume.New: dial master %q: %w", cfg.MasterAddr, err)
 		}
 	}
@@ -930,6 +930,18 @@ func (h *Host) IsSuperseded(selfReplicaID string, selfEpoch, selfEV uint64) bool
 	return other.Epoch > selfEpoch || other.Epoch == selfEpoch && other.EndpointVersion > selfEV
 }
 
+// AnotherIsPrimary reports whether the newest line that the master gave this
+// process names another one as the volume's primary. A process that has just
+// started was given none that it may act on: it can be the primary, restarted.
+// The line of the process before it counts too, although it is not adopted: an
+// older line that names another primary does not outlast it.
+func (h *Host) AnotherIsPrimary() bool {
+	other := h.LastOtherLine()
+	h.epochStartRetryMu.Lock()
+	defer h.epochStartRetryMu.Unlock()
+	return other != nil && other.Epoch == h.seenEpoch && other.EndpointVersion == h.seenEndpointVersion
+}
+
 // ProjectionView returns the AdapterProjectionView that bridges
 // the adapter's engine projection to the frontend contract. Used
 // by the volume's status endpoint and by L1/L2 tests that want
@@ -1372,6 +1384,14 @@ func (h *Host) applyFactAt(fact *control.AssignmentFact, expect uint64) {
 		// line first so AdapterProjectionView can keep this replica frontend-
 		// unhealthy even if its local engine is otherwise caught up.
 		h.recordOtherLine(fact)
+		// The frontend admits no more writes, but one that it admitted before
+		// may still be on its way to the log. It must not take an LSN there:
+		// the other replica numbers the entries now. Before the role call,
+		// which lets that replica's entries in, or records its epoch from the
+		// next LSN on.
+		if f, ok := h.getReplication().(storage.LocalWriteFencer); ok {
+			f.FenceLocalWrites()
+		}
 		if info, ok := decodeSelfPeerAssignment(fact, h.cfg.ReplicaID); ok {
 			if blocked, reason := h.deferIfReadinessBlocked(fact, applySeq); blocked {
 				h.log.Printf("blockvolume: volume %s local readiness blocked (%s); NOT admitting supporting replica %s at epoch=%d EV=%d",
@@ -1535,6 +1555,10 @@ func (h *Host) applyFactAt(fact *control.AssignmentFact, expect uint64) {
 		h.log.Printf("blockvolume: volume %s could not fence its own replica listener at epoch %d: %v — NOT applying to adapter (fail-closed)",
 			h.cfg.VolumeID, info.Epoch, err)
 		return
+	}
+	// No replicated entry lands any more: this node numbers the entries again.
+	if f, ok := rv.(storage.LocalWriteFencer); ok {
+		f.AdmitLocalWrites()
 	}
 	// A node taking the primary role from another role holds entries it
 	// applied as a replica, which never passed its own ship order: move the

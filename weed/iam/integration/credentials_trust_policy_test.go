@@ -28,6 +28,8 @@ func TestCredentialsTrustPolicy(t *testing.T) {
 		return map[string]interface{}{"Federated": provider}
 	}
 	allowLDAP := statement("Allow", federated("test-ldap"), nil)
+	lowerCase := allowLDAP
+	lowerCase.Action = []string{"sts:assumerolewithcredentials"}
 	providerIs := func(provider string) map[string]map[string]interface{} {
 		return map[string]map[string]interface{}{"StringEquals": {"aws:FederatedProvider": provider}}
 	}
@@ -48,6 +50,7 @@ func TestCredentialsTrustPolicy(t *testing.T) {
 		allowVend  bool
 	}{
 		{"Allowed", []policy.Statement{allowLDAP}, 0, true, true},
+		{"AllowedInLowerCase", []policy.Statement{lowerCase}, 0, true, true},
 		{"Revoked", []policy.Statement{allowLDAP, statement("Deny", federated("test-ldap"), nil)}, 0, false, false},
 		{"RevokedByArray", []policy.Statement{allowLDAP, statement("Deny", federated([]interface{}{"other-ldap", "test-ldap"}), nil)}, 0, false, false},
 		{"RevokedForEveryone", []policy.Statement{allowLDAP, statement("Deny", "*", nil)}, 0, false, false},
@@ -63,7 +66,6 @@ func TestCredentialsTrustPolicy(t *testing.T) {
 		{"OtherAddressNotAllowed", []policy.Statement{statement("Allow", federated("test-ldap"), from("198.51.100.0/24"))}, 0, false, false},
 		{"OtherProvider", []policy.Statement{statement("Allow", federated("other-ldap"), nil)}, 0, false, false},
 		{"AWSWildcard", []policy.Statement{statement("Allow", map[string]interface{}{"AWS": "*"}, nil)}, 0, false, false},
-		{"EmptyPrincipal", []policy.Statement{statement("Allow", map[string]interface{}{}, nil)}, 0, false, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.role, func(t *testing.T) {

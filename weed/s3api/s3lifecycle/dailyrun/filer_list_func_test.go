@@ -322,9 +322,9 @@ func TestFilerListFunc_VersionedExpansionMarksLatestByPointer(t *testing.T) {
 	t2 := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
 	t3 := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
 	versions := []*filer_pb.Entry{
-		fileWithExt("v1", t1, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("v1")}),
-		fileWithExt("v2", t2, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("v2")}),
-		fileWithExt("v3", t3, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("v3")}),
+		fileWithExt("v_v1", t1, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("v1")}),
+		fileWithExt("v_v2", t2, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("v2")}),
+		fileWithExt("v_v3", t3, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("v3")}),
 	}
 	client := &fakeFiler{tree: map[string][]*filer_pb.Entry{
 		"/buckets/bkt": {versionsDir("foo"+s3_constants.VersionsFolder, "v2")},
@@ -360,8 +360,8 @@ func TestFilerListFunc_VersionedExpansionStalePointerFallsBackToNewestSibling(t 
 	tOld := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	tNew := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
 	versions := []*filer_pb.Entry{
-		fileWithExt("v_old", tOld, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("vold")}),
-		fileWithExt("v_new", tNew, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("vnew")}),
+		fileWithExt("v_5000000000000000aaaaaaaaaaaaaaaa", tOld, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("5000000000000000aaaaaaaaaaaaaaaa")}),
+		fileWithExt("v_4fffffffffffffffbbbbbbbbbbbbbbbb", tNew, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("4fffffffffffffffbbbbbbbbbbbbbbbb")}),
 	}
 	client := &fakeFiler{tree: map[string][]*filer_pb.Entry{
 		"/buckets/bkt": {versionsDir("foo"+s3_constants.VersionsFolder, "v_GHOST")},
@@ -378,18 +378,18 @@ func TestFilerListFunc_VersionedExpansionStalePointerFallsBackToNewestSibling(t 
 	for _, e := range got {
 		byID[e.VersionID] = e
 	}
-	assert.True(t, byID["vnew"].IsLatest, "stale pointer must fall back to newest sibling")
-	assert.False(t, byID["vold"].IsLatest)
+	assert.True(t, byID["4fffffffffffffffbbbbbbbbbbbbbbbb"].IsLatest, "stale pointer must fall back to newest sibling")
+	assert.False(t, byID["5000000000000000aaaaaaaaaaaaaaaa"].IsLatest)
 }
 
 func TestFilerListFunc_VersionedExpansionNoPointerNewestSiblingWins(t *testing.T) {
 	// Parent has no ExtLatestVersionIdKey. With no explicit-null bare
-	// version, the newest-by-mtime sibling becomes latest.
+	// version, the newest sibling becomes latest.
 	tNew := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
 	tOld := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	versions := []*filer_pb.Entry{
-		fileWithExt("v_old", tOld, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("vold")}),
-		fileWithExt("v_new", tNew, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("vnew")}),
+		fileWithExt("v_5000000000000000aaaaaaaaaaaaaaaa", tOld, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("5000000000000000aaaaaaaaaaaaaaaa")}),
+		fileWithExt("v_4fffffffffffffffbbbbbbbbbbbbbbbb", tNew, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("4fffffffffffffffbbbbbbbbbbbbbbbb")}),
 	}
 	client := &fakeFiler{tree: map[string][]*filer_pb.Entry{
 		"/buckets/bkt": {versionsDir("foo"+s3_constants.VersionsFolder, "")},
@@ -406,8 +406,8 @@ func TestFilerListFunc_VersionedExpansionNoPointerNewestSiblingWins(t *testing.T
 	for _, e := range got {
 		byID[e.VersionID] = e
 	}
-	assert.True(t, byID["vnew"].IsLatest, "newest sibling wins when pointer is absent")
-	assert.False(t, byID["vold"].IsLatest)
+	assert.True(t, byID["4fffffffffffffffbbbbbbbbbbbbbbbb"].IsLatest, "newest sibling wins when pointer is absent")
+	assert.False(t, byID["5000000000000000aaaaaaaaaaaaaaaa"].IsLatest)
 }
 
 func TestFilerListFunc_VersionedExpansionExplicitNullIsLatestWhenPointerMissing(t *testing.T) {
@@ -422,7 +422,7 @@ func TestFilerListFunc_VersionedExpansionExplicitNullIsLatestWhenPointerMissing(
 			versionsDir("foo"+s3_constants.VersionsFolder, ""),
 		},
 		"/buckets/bkt/foo" + s3_constants.VersionsFolder: {
-			fileWithExt("v1", t1, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("v1")}),
+			fileWithExt("v_v1", t1, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("v1")}),
 		},
 	}}
 	listFn := FilerListFunc(client, "/buckets", nil)
@@ -469,7 +469,7 @@ func TestFilerListFunc_VersionedExpansionExplicitNullBeatsNewerSiblingWhenPointe
 			versionsDir("foo"+s3_constants.VersionsFolder, ""),
 		},
 		"/buckets/bkt/foo" + s3_constants.VersionsFolder: {
-			fileWithExt("v1", tV1, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("v1")}),
+			fileWithExt("v_v1", tV1, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("v1")}),
 		},
 	}}
 	listFn := FilerListFunc(client, "/buckets", nil)
@@ -487,6 +487,119 @@ func TestFilerListFunc_VersionedExpansionExplicitNullBeatsNewerSiblingWhenPointe
 	require.NotNil(t, byID["v1"])
 	assert.True(t, byID["null"].IsLatest, "explicit null must stay latest even when older than noncurrent siblings")
 	assert.False(t, byID["v1"].IsLatest)
+}
+
+// A pointer that names no version of the key does not make an older null object current:
+// the newest version would expire as a noncurrent one.
+func TestFilerListFunc_PointerToAnotherKeyLeavesTheNewestVersionCurrent(t *testing.T) {
+	older := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	newer := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	for _, pointer := range []string{"null", "foo"} {
+		for _, nullIsNewer := range []bool{false, true} {
+			nullTime, versionTime := older, newer
+			if nullIsNewer {
+				nullTime, versionTime = newer, older
+			}
+			client := &fakeFiler{tree: map[string][]*filer_pb.Entry{
+				"/buckets/bkt": {
+					fileWithExt("k", nullTime, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null")}),
+					versionsDir("k"+s3_constants.VersionsFolder, pointer),
+				},
+				"/buckets/bkt/k" + s3_constants.VersionsFolder: {
+					fileWithExt("v_v1", versionTime, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("v1")}),
+				},
+			}}
+			latest := map[string]bool{}
+			require.NoError(t, FilerListFunc(client, "/buckets", nil)(context.Background(), "bkt", "", func(e *bootstrap.Entry) error {
+				latest[e.VersionID] = e.IsLatest
+				return nil
+			}))
+			assert.Equal(t, map[string]bool{"null": nullIsNewer, "v1": !nullIsNewer}, latest, "pointer %s", pointer)
+		}
+	}
+}
+
+// Without a pointer to go by the ids tell which version is the newest, as for a GET: a
+// COPY has the time it began at.
+func TestFilerListFunc_PointerToAnotherKeyComparesTheIds(t *testing.T) {
+	at := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	first, second := "5000000000000000aaaaaaaaaaaaaaaa", "4fffffffffffffffbbbbbbbbbbbbbbbb"
+	require.Negative(t, s3lifecycle.CompareVersionIds(second, first))
+	for nullTime, want := range map[time.Time]string{at.Add(-time.Hour): second, at.Add(30 * time.Second): "null", at.Add(time.Hour): "null"} {
+		client := &fakeFiler{tree: map[string][]*filer_pb.Entry{
+			"/buckets/bkt": {
+				fileWithExt("k", nullTime, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null")}),
+				versionsDir("k"+s3_constants.VersionsFolder, "foo"),
+			},
+			"/buckets/bkt/k" + s3_constants.VersionsFolder: {
+				fileWithExt("v_"+second, at, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte(second)}),
+				fileWithExt("v_"+first, at.Add(time.Minute), 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte(first)}),
+			},
+		}}
+		var latest []string
+		require.NoError(t, FilerListFunc(client, "/buckets", nil)(context.Background(), "bkt", "", func(e *bootstrap.Entry) error {
+			if e.IsLatest {
+				latest = append(latest, e.VersionID)
+			}
+			return nil
+		}))
+		assert.Equal(t, []string{want}, latest)
+	}
+}
+
+// A null delete marker next to the null object is one the object's write replaced, so a GET
+// returns the object when the marker is newer than the versions.
+func TestFilerListFunc_NullObjectOutranksANullMarkerWithoutAPointer(t *testing.T) {
+	at := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		null, marker time.Duration
+		want         string
+	}{
+		{time.Minute, time.Hour, "object"},
+		{-time.Minute, time.Hour, "object"},
+		{time.Minute, -time.Hour, "object"},
+		{-time.Minute, -time.Hour, "v1"},
+	} {
+		client := &fakeFiler{tree: map[string][]*filer_pb.Entry{
+			"/buckets/bkt": {
+				fileWithExt("k", at.Add(tc.null), 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null")}),
+				versionsDir("k"+s3_constants.VersionsFolder, "foo"),
+			},
+			"/buckets/bkt/k" + s3_constants.VersionsFolder: {
+				fileWithExt("v_null", at.Add(tc.marker), 0, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null"), s3_constants.ExtDeleteMarkerKey: []byte("true")}),
+				fileWithExt("v_v1", at, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("v1")}),
+			},
+		}}
+		var latest []string
+		require.NoError(t, FilerListFunc(client, "/buckets", nil)(context.Background(), "bkt", "", func(e *bootstrap.Entry) error {
+			if e.IsLatest {
+				switch {
+				case e.IsDeleteMarker:
+					latest = append(latest, "marker")
+				case e.VersionID == "null":
+					latest = append(latest, "object")
+				default:
+					latest = append(latest, e.VersionID)
+				}
+			}
+			return nil
+		}))
+		assert.Equal(t, []string{tc.want}, latest, "%+v", tc)
+	}
+}
+
+// Only a folder with the versions of a key has version files, not a bucket with such a name.
+func TestFilerListFunc_BucketNamedLikeAVersionsFolder(t *testing.T) {
+	name := "v_0123456789abcdef"
+	client := &fakeFiler{tree: map[string][]*filer_pb.Entry{
+		"/buckets/my.versions": {file(name, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), 1)},
+	}}
+	var got []string
+	require.NoError(t, FilerListFunc(client, "/buckets", nil)(context.Background(), "my.versions", "", func(e *bootstrap.Entry) error {
+		got = append(got, e.Path)
+		return nil
+	}))
+	assert.Equal(t, []string{name}, got)
 }
 
 func TestFilerListFunc_VersionsDirWithoutMarkersRecursesAsRegular(t *testing.T) {
@@ -512,7 +625,7 @@ func TestFilerListFunc_VersionsDirWithoutMarkersRecursesAsRegular(t *testing.T) 
 func TestFilerListFunc_VersionedDeleteMarkerPropagates(t *testing.T) {
 	mtime := time.Now()
 	versions := []*filer_pb.Entry{
-		fileWithExt("v1", mtime, 0, map[string][]byte{
+		fileWithExt("v_v1", mtime, 0, map[string][]byte{
 			s3_constants.ExtVersionIdKey:    []byte("v1"),
 			s3_constants.ExtDeleteMarkerKey: []byte("true"),
 		}),
@@ -556,7 +669,7 @@ func resumeTestTree() *fakeFiler {
 	t1 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	t2 := t1.Add(time.Hour)
 	ver := func(id string, mtime time.Time) *filer_pb.Entry {
-		return fileWithExt(id, mtime, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte(id)})
+		return fileWithExt("v_"+id, mtime, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte(id)})
 	}
 	mpu := dir("u1")
 	mpu.Extended = map[string][]byte{s3_constants.ExtMultipartObjectKey: []byte("foo/big")}
@@ -577,7 +690,13 @@ func resumeTestTree() *fakeFiler {
 			versionsDir("v"+vs, "v2"),
 			file("x", t1, 1),
 		},
-		"/buckets/bkt/foo/v" + vs: {ver("v1", t1), ver("v2", t2)},
+		// beside the versions of foo/v, the objects of two keys below "foo/v.versions/"
+		"/buckets/bkt/foo/v" + vs: {
+			dir("sub"),
+			fileWithExt("v_null", t1, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null")}),
+			ver("v1", t1), ver("v2", t2),
+		},
+		"/buckets/bkt/foo/v" + vs + "/sub": {file("y", t1, 1)},
 	}}
 }
 
@@ -612,7 +731,7 @@ func TestFilerListFunc_ResumeFollowsTraversalOrder(t *testing.T) {
 		"zeta@null", "zeta@z1",
 		".uploads/u1@",
 		"alpha@",
-		"foo/v@v2", "foo/v@v1",
+		"foo/v.versions/sub/y@", "foo/v.versions/v_null@", "foo/v@v2", "foo/v@v1",
 		"foo/x@",
 		"foo.txt@",
 		"zz@",
@@ -626,7 +745,8 @@ func TestFilerListFunc_ResumeFollowsTraversalOrder(t *testing.T) {
 	}
 	assert.Equal(t, "", full[0].Resume, "only a group's last version moves the position")
 	assert.Equal(t, "1:zeta.versions", full[1].Resume)
-	assert.Equal(t, "2:foo/1:v.versions", full[5].Resume)
+	assert.Equal(t, "2:foo/1:v.versions/2:sub/2:y", full[4].Resume)
+	assert.Equal(t, "2:foo/1:v.versions", full[7].Resume)
 
 	client.listCalls = 0
 	listFrom(t, listFn, "2:foo.txt")
@@ -733,9 +853,9 @@ func TestFilerListFunc_EntriesCarryListedIdentity(t *testing.T) {
 	mtime := time.Date(2026, 5, 11, 12, 0, 0, 1234, time.UTC)
 	flat := fileWithExt("flat", mtime, 4096, map[string][]byte{"k": []byte("v")})
 	flat.Chunks = []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: 4096}}
-	latest := fileWithExt("v1", mtime, 8, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("v1")})
+	latest := fileWithExt("v_v1", mtime, 8, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("v1")})
 	latest.Chunks = []*filer_pb.FileChunk{{FileId: "4,02a1b2c3d4", Size: 8}}
-	older := fileWithExt("v0", mtime.Add(-time.Minute), 9, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("v0")})
+	older := fileWithExt("v_v0", mtime.Add(-time.Minute), 9, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("v0")})
 	older.Chunks = []*filer_pb.FileChunk{{FileId: "5,03a1b2c3d4", Size: 9}}
 	client := &fakeFiler{tree: map[string][]*filer_pb.Entry{
 		"/buckets/bkt": {flat, versionsDir("foo"+s3_constants.VersionsFolder, "v1")},
@@ -862,10 +982,10 @@ func TestFilerListFunc_PrunesVersionsDirsOutsidePrefixes(t *testing.T) {
 			dir("other"),
 		},
 		"/buckets/bkt/data" + s3_constants.VersionsFolder: {
-			fileWithExt("v1", mtime, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("v1")}),
+			fileWithExt("v_v1", mtime, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("v1")}),
 		},
 		"/buckets/bkt/stray" + s3_constants.VersionsFolder: {
-			fileWithExt("v1", mtime, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("v1")}),
+			fileWithExt("v_v1", mtime, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("v1")}),
 		},
 		"/buckets/bkt/other": {file("x.txt", mtime, 1)},
 	}}

@@ -29,6 +29,8 @@ type FileHandle struct {
 	fh      FileHandleId
 	counter int64
 	fhs     map[FileHandleId]bool // live fh values, one per open; guarded by fhMap's lock
+	holds   map[FileHandleId]bool // those of fhs that are the mount's own, see hold
+	joining atomic.Uint32         // odd while joinCreatedFile settles which file this is
 	entry   *LockedEntry
 	// Nested handle lock order: wfs.fhLockTable[fh.fh] -> entryLock ->
 	// LockedEntry.RWMutex. Paths may use a subset, but must never acquire an
@@ -73,7 +75,7 @@ type FileHandle struct {
 	// which the next append flush sends only after a look at the entry.
 	appendKept *keptAppend
 	// pendingAttrs: the attribute changes (fuse.FATTR_MODE, _UID, _GID,
-	// _MTIME, and pendingXattr) made while the handle was dirty, which its
+	// _MTIME, pendingMtimeSet and pendingXattr) made while the handle was dirty, which its
 	// flush still publishes. An append flush publishes them after the append.
 	pendingAttrs          uint32
 	attrChanges           uint64 // attribute changes made through the handle
@@ -110,6 +112,13 @@ type FileHandle struct {
 	// nil for any other: it may replace a file made at its name since. See
 	// createAgain.
 	truncatedBy *fuse.Owner
+	// createFlags are the flags of the open that made this unpublished create: they
+	// decide whether it takes a file made at its name since. See openStored.
+	createFlags uint32
+	// createdIn is the directory this unpublished create was made in, by its inode
+	// for the kernel: the file goes along when another client renames it, see
+	// followDirectory.
+	createdIn atomic.Uint64
 	// linkRefresh is the hard link id of a link change whose stored entry
 	// could not be read; the next flush reads it before publishing.
 	linkRefresh []byte
@@ -128,6 +137,9 @@ type FileHandle struct {
 	// nanoseconds, or zero once the filer has stored the file at its name
 	// since: see awaitTakenName.
 	openedToWrite atomic.Int64
+	// opensToWrite counts the opens for writing that are not in openedToWrite yet,
+	// as the filer is asked: an event does not end the handle meanwhile.
+	opensToWrite atomic.Int32
 	// dirSaved is closed once the times are saved that the file's create gave
 	// its directory, when its flushes wait for that: see awaitDirSaved.
 	dirSaved atomic.Value // <-chan struct{}
@@ -438,15 +450,17 @@ func (fh *FileHandle) installStoredChunks(stored, sent *filer_pb.Entry) {
 // adoptIdentity gives the handle's file the inode number and the creation time
 // that an acknowledged create left it with. They are not those the create sent
 // when it went over another client's file (see createAgain): the filer keeps
-// that file's, and later events name the file by them.
+// that file's, and later events name the file by them. The link count is not
+// the one sent either when another name went meanwhile: the next flush would
+// bring that one back.
 func (fh *FileHandle) adoptIdentity(stored *filer_pb.Entry) {
 	was := stored.GetAttributes()
-	if number, crtime, _ := fh.fileIdentity(); was.GetInode() == 0 || number == was.Inode && crtime == was.Crtime {
-		return
-	}
 	fh.UpdateEntry(func(e *filer_pb.Entry) {
-		if e.Attributes != nil {
+		if was.GetInode() != 0 && e.Attributes != nil {
 			e.Attributes.Inode, e.Attributes.Crtime = was.Inode, was.Crtime
+		}
+		if len(e.HardLinkId) > 0 && bytes.Equal(e.HardLinkId, stored.GetHardLinkId()) {
+			e.HardLinkCounter = stored.HardLinkCounter
 		}
 	})
 }
@@ -551,14 +565,17 @@ func mergeKeepsBuffered(merged, local *filer_pb.Entry) bool {
 
 // baseMark records what the handle did over base that its entry does not
 // show: the lowest size a truncate set (-1 for none), a truncate that grew the
-// file, a whole-file rewrite of its chunks, and what the flushes that failed
-// over base sent where the filer may have stored one (committed with its
-// answer lost).
+// file, a whole-file rewrite of its chunks, a chmod, an access ACL that was set
+// or removed, not only changed by a chmod, and what the flushes that failed over
+// base sent where the filer may have stored one (committed with its answer lost).
 type baseMark struct {
 	base        *filer_pb.Entry
 	truncatedTo int64
 	grew        bool
 	rewrote     bool
+	chmod       bool
+	aclSet      bool
+	aclRemoved  bool
 	folds       []*chunkFold
 	sent        *sentChunks
 	// sends are the entries such flushes of an unpublished create sent: a
@@ -788,11 +805,13 @@ func (fh *FileHandle) setAuthoritativeBase(base *filer_pb.Entry) {
 
 // installCreated puts the handle in the state Create leaves it in: a deferred
 // create dirty with no filer base, an eager one clean on the entry the filer
-// acknowledged. truncatedBy is who opened it with O_TRUNC, if so. The caller
-// holds the handle's lock, or has not exposed the handle yet.
-func (fh *FileHandle) installCreated(entry *filer_pb.Entry, deferred bool, truncatedBy *fuse.Owner) {
+// acknowledged. The caller holds the handle's lock, or has not exposed the handle
+// yet.
+func (fh *FileHandle) installCreated(entry *filer_pb.Entry, deferred bool, in *fuse.CreateIn) {
 	fh.sseCreate = nil
-	fh.truncatedBy = truncatedBy
+	fh.truncatedBy = createTruncatedBy(in)
+	fh.createFlags = in.Flags
+	fh.createdIn.Store(in.NodeId)
 	fh.dirtyMetadata.Store(deferred)
 	if deferred {
 		// A local placeholder, not an acknowledged filer base.

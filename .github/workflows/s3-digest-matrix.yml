@@ -34,7 +34,12 @@ on:
       - 'go.mod'
       - 'go.sum'
       - '.github/workflows/s3-digest-matrix.yml'
+  # Full set only: on a pull request this runs when it has the label full-ci,
+  # and every night on master. See .github/PR_CHECKS.md.
+  schedule:
+    - cron: '24 9 * * *'
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
     branches: [ master ]
     paths:
       - 'weed/s3api/**'
@@ -70,6 +75,7 @@ jobs:
     name: Build weed (GOFIPS140) and weed-volume
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     steps:
       - uses: actions/checkout@v7
 
@@ -123,6 +129,7 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     steps:
       - uses: actions/checkout@v7
 
@@ -177,6 +184,7 @@ jobs:
               --deselect s3tests/functional/test_s3.py::test_object_write_check_etag
               --deselect s3tests/functional/test_s3.py::test_put_obj_enc_conflict_c_s3
               --deselect s3tests/functional/test_s3.py::test_put_obj_enc_conflict_c_kms
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     steps:
       - uses: actions/checkout@v7
 
