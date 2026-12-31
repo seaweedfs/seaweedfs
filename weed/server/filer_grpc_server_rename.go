@@ -190,7 +190,7 @@ func (fs *FilerServer) linksAt(ctx context.Context, paths []util.FullPath) (link
 
 // lockFilesIn takes the locks that keep the files in dir, which a rename moves,
 // from getting their first link. It returns what is in dir by then, or nil if
-// that is much: the locks are those of any file then.
+// it is to be listed: the locks are those of any file then, or filers share none.
 func (fs *FilerServer) lockFilesIn(ctx context.Context, dir util.FullPath) (held context.Context, unlock func(), entries []*filer.Entry, err error) {
 	held, unlock = ctx, func() {}
 	if !fs.ringPeerSharesStore() || !fs.filer.SharesLinkLock(ctx) {
@@ -212,6 +212,9 @@ func (fs *FilerServer) lockFilesIn(ctx context.Context, dir util.FullPath) (held
 			}
 		}
 		if !slices.ContainsFunc(ids, func(id filer.HardLinkId) bool { return !filer.HoldsLink(held, id) }) {
+			if len(entries) == 0 && !hasMore {
+				entries = []*filer.Entry{}
+			}
 			return held, unlock, entries, nil
 		}
 		unlock()

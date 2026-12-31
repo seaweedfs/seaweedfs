@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -462,5 +463,86 @@ func TestFilesInAFolderAreLockedBeforeTheTransaction(t *testing.T) {
 	defer unlock()
 	if !filer.HoldsLink(held, filer.FirstLinkLock(dir.Child("f"))) {
 		t.Error("the file is not locked")
+	}
+}
+
+// A file that is made in a folder while the folder is renamed gets its first
+// link as the rename stores it. The rename has not listed the file, or it moves
+// it with its lock.
+func TestFirstLinkOfAFileMadeInAFolderThatIsRenamed(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		isolating bool // the store takes no locks inside a transaction
+		more      int  // files in the folder before
+	}{
+		{name: "empty folder"},
+		{name: "folder with a file", more: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolating := newTxnRenameStore()
+			store := isolating.renameTestStore
+			store.kv = map[string][]byte{}
+			var shared filer.FilerStore = store
+			if tc.isolating {
+				shared = isolating
+			}
+			h := newLinkingFilers(t, shared)
+			r := h.newRound()
+			dir := r.dir + "/d"
+			if err := r.create(h.addrA, &filer_pb.Entry{Name: "d", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0755)}}, false); err != nil {
+				t.Fatal(err)
+			}
+			for i := range tc.more {
+				r.newFile(dir, fmt.Sprintf("more%d", i), uint64(0x100+i))
+			}
+			f := (&linkedRound{h: h, dir: dir}).nameOwnedBy("f", h.addrA)
+			var lists atomic.Int32
+			store.afterList = func(p util.FullPath) {
+				if p == util.FullPath(dir) {
+					if lists.Add(1) == int32(tc.more)+1 { // the last one before the files are moved
+						r.newFile(dir, f, 0x11)
+					}
+				}
+			}
+
+			moved := util.NewFullPath(r.dir+"/e", f)
+			pause := newPausePoint(moved, nil)
+			renamed, linked := make(chan error, 1), make(chan error, 1)
+			go func() {
+				_, err := h.fsB.AtomicRenameEntry(context.WithValue(context.Background(), pauseKey{}, pause), &filer_pb.AtomicRenameEntryRequest{
+					OldDirectory: r.dir, OldName: "d", NewDirectory: r.dir, NewName: "e",
+				})
+				renamed <- err
+			}()
+			select {
+			case <-pause.reached:
+			case err := <-renamed: // the file is not moved
+				renamed <- err
+			}
+			go func() { linked <- r.linkFrom(h.addrA, dir, f, "w") }()
+			select {
+			case err := <-linked:
+				linked <- err
+			case <-time.After(300 * time.Millisecond): // waits for the rename
+			}
+			close(pause.resume)
+			// without a transaction, the folder that got a file is not deleted
+			if err := <-renamed; err != nil && tc.isolating {
+				t.Fatal(err)
+			}
+			linkErr := <-linked
+			if linkErr != nil && status.Code(linkErr) != codes.NotFound {
+				t.Fatal(linkErr)
+			}
+			paths := []util.FullPath{moved, util.NewFullPath(r.dir, "w"), util.NewFullPath(dir, f)}
+			paths = slices.DeleteFunc(paths, func(p util.FullPath) bool {
+				_, err := h.shared.FindEntry(context.Background(), p)
+				return errors.Is(err, filer_pb.ErrNotFound)
+			})
+			if len(paths) == 0 {
+				t.Fatal("the file is gone")
+			}
+			r.checkNamesKeepData(paths...)
+		})
 	}
 }
