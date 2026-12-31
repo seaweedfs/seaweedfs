@@ -126,6 +126,14 @@ func TestOpenChunkOffersAReadAgainToALocationWithoutRoom(t *testing.T) {
 	if len(offered) != 4 {
 		t.Fatalf("%d offers to two locations without room, want two each", len(offered))
 	}
+
+	offered = make(chan string, 10)
+	if _, _, err = OpenChunk(context.Background(), []string{broken, full}, open); !errors.Is(err, ErrAskLater) {
+		t.Fatalf("got %v, want %v", err, ErrAskLater)
+	}
+	if len(offered) != 3 {
+		t.Fatalf("%d offers, want two to the last location, which has no room", len(offered))
+	}
 }
 
 // Two locations can answer at the same moment. One response is returned, and the

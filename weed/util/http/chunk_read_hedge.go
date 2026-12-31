@@ -453,6 +453,9 @@ func hedgedChunkPass(ctx context.Context, urls []string, buffer []byte, hedging 
 					putBack = append(putBack, a.url)
 					urls = append(urls[:len(urls):len(urls)], a.url)
 				}
+				if running == 0 {
+					askNext() // it was the last one
+				}
 				continue
 			}
 			if !r.retryable {
