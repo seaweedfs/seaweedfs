@@ -49,6 +49,7 @@ func TestPutObjectAclPermissions(t *testing.T) {
 		policy        string
 		retiredOwner  bool
 		ownerMetadata string
+		ownership     string
 		body          string
 		status        int
 	}{
@@ -78,6 +79,11 @@ func TestPutObjectAclPermissions(t *testing.T) {
 		{name: "ownerless bucket policy denied", account: owner, policy: "bucket-allow", acl: "private", ownerMetadata: "absent", status: http.StatusForbidden},
 		{name: "admin takes ownerless object private", account: AccountAdmin.Id, action: "Admin", acl: "private", ownerMetadata: "absent", status: http.StatusOK},
 		{name: "admin takes ownerless object public-read", account: AccountAdmin.Id, action: "Admin", acl: "public-read", ownerMetadata: "nil", status: http.StatusOK},
+		{name: "acls disabled, bucket owner", account: bucketOwner, action: "WriteAcp:acl-bucket", acl: "private", ownership: s3_constants.OwnershipBucketOwnerEnforced, status: http.StatusBadRequest},
+		{name: "acls disabled, bucket owner sends the reported acl", account: bucketOwner, action: "WriteAcp:acl-bucket", body: xmlACL(bucketOwner, bucketOwner), ownership: s3_constants.OwnershipBucketOwnerEnforced, status: http.StatusBadRequest},
+		{name: "acls disabled, ownerless object", account: bucketOwner, action: "WriteAcp:acl-bucket", acl: "private", ownerMetadata: "absent", ownership: s3_constants.OwnershipBucketOwnerEnforced, status: http.StatusBadRequest},
+		{name: "acls disabled, uploader", account: owner, action: "WriteAcp:acl-bucket", acl: "private", ownership: s3_constants.OwnershipBucketOwnerEnforced, status: http.StatusBadRequest},
+		{name: "acls disabled, read-only grant denied", account: bucketOwner, action: "Read:acl-bucket", acl: "private", ownership: s3_constants.OwnershipBucketOwnerEnforced, status: http.StatusForbidden},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -97,7 +103,11 @@ func TestPutObjectAclPermissions(t *testing.T) {
 			}
 			s3a := newHeadBucketTestServer(t, filer)
 			s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
-			s3a.bucketConfigCache.Set(bucket, &BucketConfig{Name: bucket, Ownership: s3_constants.OwnershipObjectWriter, Owner: bucketOwner})
+			ownership := s3_constants.OwnershipObjectWriter
+			if tt.ownership != "" {
+				ownership = tt.ownership
+			}
+			s3a.bucketConfigCache.Set(bucket, &BucketConfig{Name: bucket, Ownership: ownership, Owner: bucketOwner})
 			s3a.iam = NewIdentityAccessManagementWithStore(s3a.option, nil, "memory")
 			t.Cleanup(s3a.iam.Shutdown)
 			s3a.iam.isAuthEnabled = true
@@ -144,6 +154,9 @@ func TestPutObjectAclPermissions(t *testing.T) {
 			rr := httptest.NewRecorder()
 			s3a.iam.Auth(s3a.PutObjectAclHandler, s3_constants.ACTION_WRITE_ACP)(rr, req)
 			require.Equal(t, tt.status, rr.Code, rr.Body.String())
+			if tt.ownership != "" && tt.status == http.StatusBadRequest {
+				require.Contains(t, rr.Body.String(), "AccessControlListNotSupported")
+			}
 
 			filer.mu.Lock()
 			update := filer.update
