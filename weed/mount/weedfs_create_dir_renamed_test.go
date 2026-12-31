@@ -208,6 +208,7 @@ func TestNewFileWhoseNameIsTakenInTheRenamedDirectory(t *testing.T) {
 		fh := m.make(m.dir, "new")
 		tell := m.rename(oldDirName, newDirName)
 		found := m.theirs(newDirName, "new")
+		fh.dirtyContent = true // without content it goes on with the file that is there
 		if open {
 			m.wfs.openMtimeCache = make(map[uint64][2]int64)
 			var out fuse.OpenOut

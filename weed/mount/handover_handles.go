@@ -32,7 +32,8 @@ import (
 //	isDeleted, deleteEpoch,     cross: they change what a later flush, rename or unlink does.
 //	isRenamed, nameTaken,
 //	linkRefresh, linkedAt
-//	truncatedBy, createdIn      dropped: only an unpublished create goes by them, which does not cross.
+//	truncatedBy, createFlags,   dropped: only an unpublished create goes by them, which does not cross.
+//	createdIn
 //	contentType                 crosses: the mime the next flush stamps.
 //	sinceBase                   crosses its scalars (truncatedTo, rewrote) when it still marks the
 //	                            current base; empty of failed-flush folds, sent chunks and sent

@@ -268,13 +268,18 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		wfs.applyInMemoryAtime(&out.Attr, input.NodeId)
 		return fuse.OK
 	}
-	if size, ok := input.GetSize(); ok && fh != nil && (fh.dirtyPages.HasWrites() && size < uint64(fh.servedSize()) || name != "" && fh.dirtyMetadata.Load() && !wfs.option.WritebackCache) {
+	if size, ok := input.GetSize(); ok && fh != nil && (fh.dirtyPages.HasWrites() && size < uint64(fh.servedSize()) || (name != "" || size == 0 && fh.baseEntry.Load() == nil) && fh.dirtyMetadata.Load() && !wfs.option.WritebackCache) {
 		// The truncation below trims chunks; dirty pages it cannot see. Left
 		// alone, pages beyond the new size come back with the next flush and
 		// grow the file again, so turn them into chunks first. Runs before
 		// the entry locks below: the flush takes its own. It also leaves only
-		// the truncate to undo when the file lost its name.
-		if flushStatus := wfs.doFlush(withFlushName(context.Background(), name, nil), fh, input.Uid, input.Gid, false, metadataFlushTimeout); flushStatus != fuse.OK {
+		// the truncate to undo when the file lost its name, and has a new file
+		// that is to be emptied go on with one made at its name since.
+		ctx := context.Background()
+		if size == 0 {
+			ctx = withEmptying(ctx)
+		}
+		if flushStatus := wfs.doFlush(withFlushName(ctx, name, nil), fh, input.Uid, input.Gid, false, metadataFlushTimeout); flushStatus != fuse.OK {
 			return flushStatus
 		}
 		flushed = fh
