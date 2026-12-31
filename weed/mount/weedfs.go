@@ -1559,6 +1559,9 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	if invalidation.RenamedTo != "" {
 		// What still has the old name took it after the rename.
 		wfs.inodeToPath.KeepName(invalidation.Path)
+		if wfs.holdsLaterDirectoryAt(invalidation.RenamedTo, invalidation) {
+			wfs.inodeToPath.KeepName(invalidation.RenamedTo)
+		}
 	}
 	// The kernel holds a lookup of an inode without a handle as well.
 	detached = detached || len(losing) > 0 && invalidation.RenamedTo != "" && !laterDirectory
@@ -1567,7 +1570,7 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	// no other handle's lock.
 	if replacedInode != 0 {
 		wfs.markHandleReplaced(replacedInode, invalidation)
-		if invalidation.WasDirectory {
+		if invalidation.WasDirectory && !wfs.madeAfterRename(invalidation, replacedInode) {
 			// The kernel has the new name with the inode that just lost it, from
 			// a lookup that found the name before this event. It does not redo a
 			// mkdir or a symlink on ESTALE, so it looks the name up again.
@@ -1597,7 +1600,9 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	// A directory rename replayed here left what the event is about at another
 	// name.
 	if path, found := wfs.inodeToPath.TakeElsewhere(invalidation.Path, invalidation.Inode); found && path != invalidation.RenamedTo {
-		wfs.invalidateKernelEntry(invalidation.Path)
+		if !wfs.laterDirectoryTook(invalidation) {
+			wfs.invalidateKernelEntry(invalidation.Path)
+		}
 		invalidation.Path = path
 		wfs.onEntryInvalidation(invalidation)
 	}
@@ -1614,6 +1619,16 @@ func (wfs *WFS) laterDirectoryTook(vacated meta_cache.EntryInvalidation) bool {
 	}
 	inode, found := wfs.inodeToPath.GetInode(vacated.Path)
 	return found && wfs.inodeToPath.IsOtherDirectory(inode, vacated.Inode)
+}
+
+// madeAfterRename reports whether the kernel has, or is about to get, another directory
+// at the new name than the renamed one or replaced, the inode the rename took it from.
+// As for laterDirectoryTook, a mkdir that is still running counts.
+func (wfs *WFS) madeAfterRename(rename meta_cache.EntryInvalidation, replaced uint64) bool {
+	if made, making := wfs.metaCache.MakingDirectory(rename.RenamedTo); making {
+		return made != rename.Inode && made != wfs.inodeToPath.DirectoryNumber(replaced)
+	}
+	return wfs.holdsLaterDirectoryAt(rename.RenamedTo, rename)
 }
 
 // renameUnhandled runs when the event of a rename has found nothing open at the
@@ -2297,11 +2312,15 @@ func (wfs *WFS) holdsHardLinkAt(path util.FullPath, hardLinkId []byte) bool {
 // laterFileAt reports whether the inode at the event's path is that of a file
 // which took the name after the event: another one than had, which had the name
 // as the event got here, or by the number a cached listing has for it. A file
-// that got the number of the one before cannot be told from it.
+// that got the number of the one before cannot be told from it. A directory is not
+// the file that the event is about either.
 func (wfs *WFS) laterFileAt(event meta_cache.EntryInvalidation, had uint64) bool {
 	inode, found := wfs.inodeToPath.GetInode(event.Path)
 	if !found || inode != had {
 		return found
+	}
+	if !event.WasDirectory && wfs.inodeToPath.IsDirectory(inode) {
+		return true
 	}
 	entry, _, newer := wfs.cachedEntrySince(event.Path, event.TsNs)
 	return newer && entry.Inode != event.Inode && inode == entry.Inode
