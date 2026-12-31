@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"os"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -151,20 +153,53 @@ func (s3a *S3ApiServer) directoryKeyListEntry(bucket, dir string, directory, ver
 	return &filer_pb.Entry{Name: directory.Name, IsDirectory: true, Attributes: attributes, Extended: version.Extended}, nil
 }
 
-// makeDirectoryMarkerCurrent makes the marker just written what its key holds, not
-// the version the key held until then, as a write in a suspended bucket does.
-func (s3a *S3ApiServer) makeDirectoryMarkerCurrent(bucket, object string) error {
-	versionsEntry, err := s3a.directoryKeyVersions(bucket, object)
-	if err != nil {
-		return err
+// putDirectoryMarkerOver writes marker for the key object, while cond holds for the
+// directory's entry, and makes it what the key holds in place of the version that
+// versionsEntry, its "<dir>/.versions" folder, points to. One transaction does both:
+// a marker with a retention that is stored without clearing the pointer refuses the
+// retry that would clear it. It answers errDirectoryMarkerChanged when the folder is
+// not as read, ErrPreconditionFailed when cond fails, and errNoObjectTransaction on
+// a filer without transactions.
+func (s3a *S3ApiServer) putDirectoryMarkerOver(bucket, object string, marker *filer_pb.Entry, cond *filer_pb.WriteCondition, versionsEntry *filer_pb.Entry) (logTsNs int64, err error) {
+	filePath := strings.TrimSuffix(s3a.toFilerPath(bucket, object), "/")
+	put := &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_PUT, Directory: path.Dir(filePath), Entry: marker, Condition: cond}
+	req := &filer_pb.ObjectTransactionRequest{
+		RequestId:    uuid.NewString(),
+		LockKey:      filePath,
+		RouteKey:     s3a.objectRouteKey(bucket, object),
+		ConditionKey: s3a.toFilerPath(bucket, object+s3_constants.VersionsFolder),
+		Condition:    entryUnchanged(versionsEntry),
+		Mutations:    append([]*filer_pb.ObjectMutation{put}, s3a.suspendedNullFinalize(bucket, object)...),
 	}
-	return s3a.makeDirectoryMarkerCurrentOver(bucket, object, versionsEntry)
+	var resp *filer_pb.ObjectTransactionResponse
+	err = s3a.withWriteOwnerFilerClient(s3a.objectWriteOwner(bucket, object), func(client filer_pb.SeaweedFilerClient) (err error) {
+		resp, err = sendObjectTransaction(context.Background(), client, req)
+		return err
+	})
+	switch {
+	case err != nil:
+		return 0, err
+	case resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED && resp.FailedMutation == nil:
+		return 0, errDirectoryMarkerChanged
+	case resp.GetFailedMutation() > 0:
+		// The filer stored the marker before a later step failed.
+		glog.Warningf("putDirectoryMarkerOver: marker %s/%s is stored, clearing the older version as the latest again: %s", bucket, object, resp.Error)
+		return 0, s3a.makeDirectoryMarkerCurrentOver(bucket, object, versionsEntry)
+	}
+	if sentinel := filer_pb.FilerErrorToSentinel(resp.ErrorCode); sentinel != nil {
+		return 0, sentinel
+	}
+	if resp.Error != "" {
+		return 0, errors.New(resp.Error)
+	}
+	return resp.LogTsNs, nil
 }
 
-// makeDirectoryMarkerCurrentOver does so for a marker that replaced what the key
-// held with versionsEntry as its "<dir>/.versions" folder. The PUT of a version does
-// not take the object write lock: one that was written since is the newer write, and
-// stays what the key holds.
+// makeDirectoryMarkerCurrentOver makes the marker just written what its key holds, as
+// a write in a suspended bucket does, not the version the key held until then with
+// versionsEntry as its "<dir>/.versions" folder. The PUT of a version does not take
+// the object write lock: one that was written since is the newer write, and stays
+// what the key holds.
 func (s3a *S3ApiServer) makeDirectoryMarkerCurrentOver(bucket, object string, versionsEntry *filer_pb.Entry) error {
 	replaced := versionsEntry.GetExtended()[s3_constants.ExtLatestVersionFileNameKey]
 	for range directoryMarkerRemoveAttempts {
@@ -839,6 +874,62 @@ func directoryMarkerHoldsNoObject() *filer_pb.WriteCondition {
 		{Kind: filer_pb.WriteCondition_IF_EXTENDED_NOT_EQUAL, ExtKey: s3_constants.SeaweedFSPrefixObject, ExtValue: "true"},
 		{Kind: filer_pb.WriteCondition_IF_CHUNKS_EQUAL},
 	}}
+}
+
+// writeDirectoryMarker writes the marker of the key object at dir/name, with what fill
+// adds to it, and makes it what the key holds. Callers hold the object write lock.
+func (s3a *S3ApiServer) writeDirectoryMarker(r *http.Request, bucket, object, dir, name string, objectLockEnabled bool, fill func(entry *filer_pb.Entry)) s3err.ErrorCode {
+	cond := s3a.directoryMarkerCondition(r, bucket, object, objectLockEnabled)
+	var sent []*filer_pb.Entry
+	fillSent := func(entry *filer_pb.Entry) {
+		fill(entry)
+		sent = append(sent, entry)
+	}
+	var versionsEntry *filer_pb.Entry
+	var err error
+	for range directoryMarkerRemoveAttempts {
+		if versionsEntry, err = s3a.directoryKeyVersions(bucket, object); err != nil {
+			glog.Errorf("writeDirectoryMarker: read versions of %s/%s: %v", bucket, object, err)
+			return s3err.ErrInternalError
+		}
+		if !hasLatestVersionPointer(versionsEntry) {
+			err = s3a.mkdirIf(dir, name, cond, fillSent)
+			break
+		}
+		now := time.Now().Unix()
+		marker := &filer_pb.Entry{
+			Name:        name,
+			IsDirectory: true,
+			Attributes: &filer_pb.FuseAttributes{
+				Mtime:    now,
+				Crtime:   now,
+				FileMode: uint32(0777 | os.ModeDir),
+				Uid:      filer_pb.OS_UID,
+				Gid:      filer_pb.OS_GID,
+			},
+		}
+		fillSent(marker)
+		if _, err = s3a.putDirectoryMarkerOver(bucket, object, marker, cond, versionsEntry); err == nil {
+			return s3err.ErrNone
+		}
+		if errors.Is(err, errNoObjectTransaction) {
+			err = s3a.mkdirIf(dir, name, cond, fillSent)
+			break
+		}
+		if !errors.Is(err, errDirectoryMarkerChanged) && !filerAnswerLost(err) {
+			break
+		}
+	}
+	if err != nil {
+		if code := s3a.directoryMarkerWriteError(r, err, bucket, object, dir, name, objectLockEnabled, sent); code != s3err.ErrNone {
+			return code
+		}
+	}
+	if err = s3a.makeDirectoryMarkerCurrentOver(bucket, object, versionsEntry); err != nil {
+		glog.Errorf("writeDirectoryMarker: marker %s/%s is stored, but an older version still counts as the latest: %v", bucket, object, err)
+		return s3err.ErrInternalError
+	}
+	return s3err.ErrNone
 }
 
 // directoryMarkerWriteError maps a failed marker create to its S3 error. A failed

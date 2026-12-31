@@ -690,9 +690,7 @@ func (s3a *S3ApiServer) putDirectoryMarker(r *http.Request, bucket, object strin
 		}
 		return s3a.checkDirectoryMarkerWrite(r, bucket, object, fullDirPath, entryName, objectLockEnabled)
 	}, func() s3err.ErrorCode {
-		var sent []*filer_pb.Entry
-		if err := s3a.mkdirIf(
-			fullDirPath, entryName, s3a.directoryMarkerCondition(r, bucket, object, objectLockEnabled),
+		return s3a.writeDirectoryMarker(r, bucket, object, fullDirPath, entryName, objectLockEnabled,
 			func(entry *filer_pb.Entry) {
 				if objectContentType == "" {
 					objectContentType = s3_constants.FolderMimeType
@@ -736,17 +734,7 @@ func (s3a *S3ApiServer) putDirectoryMarker(r *http.Request, bucket, object strin
 				if lockErr := s3a.extractObjectLockMetadataFromRequest(r, entry); lockErr != nil {
 					glog.Errorf("PutObjectHandler: failed to extract object lock metadata for %s/%s: %v", bucket, object, lockErr)
 				}
-				sent = append(sent, entry)
-			}); err != nil {
-			return s3a.directoryMarkerWriteError(r, err, bucket, object, fullDirPath, entryName, objectLockEnabled, sent)
-		}
-		if versioned {
-			if err := s3a.makeDirectoryMarkerCurrent(bucket, object); err != nil {
-				glog.Errorf("PutObjectHandler: marker %s/%s is stored, but an older version still counts as the latest: %v", bucket, object, err)
-				return s3err.ErrInternalError
-			}
-		}
-		return s3err.ErrNone
+			})
 	})
 	if markerCode != s3err.ErrNone {
 		return "", markerCode, SSEResponseMetadata{}
