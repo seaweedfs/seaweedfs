@@ -10,11 +10,14 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
 
@@ -151,4 +154,90 @@ func TestCopySourceContentTypeOfSymlink(t *testing.T) {
 	setContentType(link, "link.html", octetStream)
 	link.Attributes.Mime = "" // as the store of a filer does
 	assert.Equal(t, octetStream, copySourceContentType(link))
+}
+
+// A renamed object has the type that it had, whatever the names are.
+func TestRenameKeepsContentType(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	link := uint32(os.ModeSymlink | 0o777)
+	for _, tc := range []struct {
+		name, from, to string
+		nested         bool // other keys are under the new name
+		mode           uint32
+		mime, stored   string
+		want           string
+		updates        int
+	}{
+		{name: "octets become a page", from: "src", to: "page.html", want: octetStream, updates: 1},
+		{name: "octets become a page that holds keys", from: "src", to: "page.html", nested: true, want: octetStream},
+		{name: "another page", from: "src.html", to: "page.html", want: "text/html; charset=utf-8"},
+		{name: "a page loses its extension", from: "src.html", to: "page", want: "text/html; charset=utf-8", updates: 1},
+		{name: "octets stay octets", from: "src", to: "page", want: octetStream},
+		{name: "a type of the client", from: "src.html", to: "page.csv", mime: "text/plain", want: "text/plain"},
+		{name: "octets of the client", from: "src.html", to: "page", stored: octetStream, want: octetStream},
+		{name: "symlink", from: "src", to: "page.html", mode: link, want: s3_constants.SymlinkContentType},
+		{name: "symlink with a type", from: "src", to: "page", mode: link, stored: octetStream, want: octetStream},
+	} {
+		for _, token := range []string{"", "token"} {
+			t.Run(tc.name+"/token="+token, func(t *testing.T) {
+				filer := newStampingFiler(t)
+				s3a := newPutTestServer(t, startFakeFiler(t, filer))
+				src := &filer_pb.Entry{Name: tc.from, Attributes: &filer_pb.FuseAttributes{Mime: tc.mime, FileMode: tc.mode}}
+				if tc.stored != "" {
+					src.Extended = map[string][]byte{"Content-Type": []byte(tc.stored)}
+				}
+				filer.entries["/buckets/b/"+tc.from] = src
+				if tc.nested {
+					filer.entries["/buckets/b/"+tc.to] = &filer_pb.Entry{Name: tc.to, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}
+				}
+				entry, err := s3a.getEntry("/buckets/b", tc.from)
+				require.NoError(t, err)
+				require.Equal(t, s3err.ErrNone, s3a.stampRenameSource("b", tc.from, tc.to, entry, token, tc.from, tc.nested))
+				require.Equal(t, s3err.ErrNone, s3a.renameObjectEntry(t.Context(), "b", tc.from, tc.to, entry, tc.nested))
+
+				renamed := filer.entries["/buckets/b/"+tc.to]
+				if renamed.Attributes.Mime == octetStream {
+					renamed.Attributes.Mime = "" // as the store of a filer does
+				}
+				assert.Equal(t, tc.want, objectContentType(renamed))
+				_, marked := renamed.Extended[s3_constants.SeaweedFSRenameToken]
+				assert.Equal(t, token != "", marked)
+				if token != "" && !tc.nested {
+					tc.updates = 1
+				}
+				assert.Len(t, filer.updateConds, tc.updates)
+			})
+		}
+	}
+}
+
+// Without its type, the object could be shown as a page, so it is not renamed then. A
+// token that cannot be stored does not stop a rename.
+func TestRenameFailsWhenTheTypeCannotBeKept(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want s3err.ErrorCode
+	}{
+		{status.Error(codes.FailedPrecondition, "changed"), s3err.ErrConditionalRequestConflict},
+		{status.Error(codes.NotFound, "gone"), s3err.ErrNoSuchKey},
+		{status.Error(codes.Unavailable, "down"), s3err.ErrServiceUnavailable},
+	} {
+		filer := newStampingFiler(t)
+		filer.updateErr, filer.updateFailKey = tc.err, "/buckets/b/src"
+		s3a := newPutTestServer(t, startFakeFiler(t, filer))
+		filer.entries["/buckets/b/src"] = &filer_pb.Entry{Name: "src", Attributes: &filer_pb.FuseAttributes{}}
+		rename := func(to string) *httptest.ResponseRecorder {
+			r := objectRequest(http.MethodPut, to, "renameObject", "")
+			r.Header.Set(s3_constants.AmzRenameSource, "src")
+			r.Header.Set(s3_constants.AmzClientToken, "token")
+			w := httptest.NewRecorder()
+			s3a.RenameObjectHandler(w, r)
+			return w
+		}
+		w := rename("page.html")
+		assert.Equal(t, s3err.GetAPIError(tc.want).HTTPStatusCode, w.Code, w.Body.String())
+		assert.Contains(t, filer.entries, "/buckets/b/src")
+		assert.NotContains(t, filer.entries, "/buckets/b/page.html")
+		assert.Equal(t, http.StatusOK, rename("page").Code)
+	}
 }
