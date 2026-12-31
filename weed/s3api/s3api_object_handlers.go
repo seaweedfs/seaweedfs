@@ -2555,10 +2555,11 @@ const octetStream = "application/octet-stream"
 // filer stores none for application/octet-stream, which it also has for a file
 // that it knows nothing about, and objectContentType takes one from the name
 // then. If the name says something else, the type is stored with the other
-// headers: a page that was uploaded as octets must not be served as HTML.
+// headers: a page that was uploaded as octets must not be served as HTML. So is
+// that of a symlink, which has a type of its own.
 func setContentType(entry *filer_pb.Entry, key, contentType string) {
 	entry.Attributes.Mime = contentType
-	if contentType == octetStream && contentTypeOfName(key) != "" {
+	if contentType == octetStream && (isSymlinkEntry(entry) || contentTypeOfName(key) != "") {
 		if entry.Extended == nil {
 			entry.Extended = make(map[string][]byte)
 		}
@@ -2566,6 +2567,10 @@ func setContentType(entry *filer_pb.Entry, key, contentType string) {
 	} else {
 		delete(entry.Extended, "Content-Type")
 	}
+}
+
+func isSymlinkEntry(entry *filer_pb.Entry) bool {
+	return os.FileMode(entry.GetAttributes().GetFileMode())&os.ModeSymlink != 0
 }
 
 func contentTypeOfName(name string) string {
@@ -2586,7 +2591,7 @@ func storedContentType(entry *filer_pb.Entry) string {
 // symlink, else one guessed from the name.
 func objectContentType(entry *filer_pb.Entry) string {
 	mimeType := storedContentType(entry)
-	if mimeType == "" && os.FileMode(entry.GetAttributes().GetFileMode())&os.ModeSymlink != 0 {
+	if mimeType == "" && isSymlinkEntry(entry) {
 		// The name says nothing about an empty body; call it what file(1) does.
 		mimeType = s3_constants.SymlinkContentType
 	}

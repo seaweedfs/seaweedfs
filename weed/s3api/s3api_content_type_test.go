@@ -90,6 +90,21 @@ func TestOctetStreamIsKeptWhateverTheName(t *testing.T) {
 				want(octetStream, "edited-copy.html")
 			}
 
+			// So has a copy of a symlink, which is a symlink as well.
+			if versioning == "" {
+				send(s3a.PutObjectHandler, http.MethodPut, "link.html", "", "", "Content-Type", octetStream)
+				filer.mu.Lock()
+				filer.entries["/buckets/b/link.html"].Attributes.FileMode |= uint32(os.ModeSymlink)
+				filer.entries["/buckets/b/untyped-link.html"] = &filer_pb.Entry{Name: "untyped-link.html", Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeSymlink | 0o777)}}
+				filer.mu.Unlock()
+				for _, key := range []string{"link", "link.unknownx", "link-copy.html", "link.html"} {
+					send(s3a.CopyObjectHandler, http.MethodPut, key, "", "", "X-Amz-Copy-Source", "/b/link.html", "X-Amz-Storage-Class", "STANDARD_IA")
+					want(octetStream, key)
+				}
+				send(s3a.CopyObjectHandler, http.MethodPut, "untyped-link", "", "", "X-Amz-Copy-Source", "/b/untyped-link.html")
+				want(s3_constants.SymlinkContentType, "untyped-link")
+			}
+
 			// Another type replaces it.
 			send(s3a.CopyObjectHandler, http.MethodPut, "replaced.html", "", "", "X-Amz-Copy-Source", "/b/empty.html", "X-Amz-Metadata-Directive", "REPLACE", "Content-Type", "text/csv")
 			want("text/csv", "replaced.html")
