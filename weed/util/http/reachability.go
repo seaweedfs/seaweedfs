@@ -114,6 +114,21 @@ func ReachableFirst(urls []string) []string {
 	return append(reachable, failed...)
 }
 
+// leavesUnanswering reports whether the servers that a read waits for did not
+// answer other reads either, unlike the one at url. A read that starts now asks
+// url first (see ReachableFirst), so this one may as well, on no budget: all the
+// reads that wait for a server when it hangs are more than a budget holds, and no
+// other reads fill it once every reader waits.
+func leavesUnanswering(waitsFor []string, url string) bool {
+	for _, u := range waitsFor {
+		if !isUnanswering(hostOf(u)) {
+			return false
+		}
+	}
+	// last, as other reads may just have found out about both
+	return !isUnanswering(hostOf(url))
+}
+
 func isUnanswering(host string) bool {
 	for _, key := range [2]any{host, machineOf(host)} {
 		v, found := unreachable.Load(key)

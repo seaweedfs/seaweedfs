@@ -475,6 +475,162 @@ func TestLinkedFilesWrittenOverEachOther(t *testing.T) {
 	}
 }
 
+// One filer stores a name of a linked file, or moves it, while another takes the
+// name off the file. The names that are left are counted, whoever is first.
+func TestNameTakenOffWhileAnotherFilerStoresIt(t *testing.T) {
+	rename := func(ctx context.Context, r *linkedRound, x, z string) error {
+		_, err := r.h.fsB.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{OldDirectory: r.dir, OldName: x, NewDirectory: r.dir, NewName: z})
+		return err
+	}
+	update := func(ctx context.Context, r *linkedRound, x, _ string) error {
+		entry, err := r.lookup(r.h.addrB, x)
+		if err != nil {
+			return err
+		}
+		entry.Attributes.Mtime++
+		_, err = r.h.fsB.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{Directory: r.dir, Entry: entry})
+		return err
+	}
+	unlink := func(r *linkedRound, x string) error { return r.unlink(r.h.addrA, x) }
+	replace := func(r *linkedRound, x string) error {
+		return r.create(r.h.addrA, &filer_pb.Entry{Name: x, Attributes: raceFileAttributes(), Content: []byte("new")}, false)
+	}
+	for _, tc := range []struct {
+		name    string
+		store   func(ctx context.Context, r *linkedRound, x, z string) error
+		takeOff func(r *linkedRound, x string) error
+		moved   bool
+	}{
+		{"unlink during rename", rename, unlink, true},
+		{"replace during rename", rename, replace, true},
+		{"unlink during update", update, unlink, false},
+		{"replace during update", update, replace, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newLinkingFilers(t, newMapStore(t))
+			r := h.newRound()
+			x, z := r.nameOwnedBy("a", h.addrA), r.nameOwnedBy("z", h.addrA)
+			if err := r.link(h.addrA, "x", x); err != nil {
+				t.Fatal(err)
+			}
+			written := x
+			if tc.moved {
+				written = z
+			}
+			pause := newPausePoint(util.NewFullPath(r.dir, written), nil)
+			stored, takenOff := make(chan error, 1), make(chan error, 1)
+			go func() { stored <- tc.store(context.WithValue(context.Background(), pauseKey{}, pause), r, x, z) }()
+			select {
+			case <-pause.reached:
+			case err := <-stored:
+				t.Fatalf("ended without a write of %s: %v", written, err)
+			}
+			go func() { takenOff <- tc.takeOff(r, x) }()
+			time.Sleep(200 * time.Millisecond) // it waits for the other filer
+			close(pause.resume)
+			if err := <-stored; err != nil {
+				t.Error(err)
+			}
+			if err := <-takenOff; err != nil {
+				t.Error(err)
+			}
+			names := int32(0)
+			for _, name := range []string{"x", "y", x, z} {
+				if entry, err := h.shared.FindEntry(context.Background(), util.NewFullPath(r.dir, name)); err == nil && bytes.Equal(entry.HardLinkId, r.linkId) {
+					names++
+				}
+			}
+			if count := r.recordedCount(); count != names {
+				t.Errorf("the file has %d names, its record counts %d", names, count)
+			}
+		})
+	}
+}
+
+// A delete that waits for the filer writing the name goes by the attributes
+// written, not by those it found before.
+func TestConditionalDeleteWaitsForAWriteOfALinkedName(t *testing.T) {
+	h := newLinkingFilers(t, newMapStore(t))
+	r := h.newRound()
+	x := r.nameOwnedBy("a", h.addrA)
+	if err := r.link(h.addrA, "x", x); err != nil {
+		t.Fatal(err)
+	}
+	entry, err := r.lookup(h.addrB, x)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry.Extended = map[string][]byte{"version": []byte("2")}
+	pause := newPausePoint("", r.linkId)
+	h.storeB.gate.Store(pause)
+	stored, deleted := make(chan error, 1), make(chan error, 1)
+	go func() {
+		_, err := h.fsB.UpdateEntry(context.Background(), &filer_pb.UpdateEntryRequest{Directory: r.dir, Entry: entry})
+		stored <- err
+	}()
+	select {
+	case <-pause.reached:
+	case err := <-stored:
+		t.Fatalf("ended without a write of %s: %v", x, err)
+	}
+	go func() {
+		deleted <- r.call(h.addrA, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+			_, err := client.DeleteEntry(ctx, &filer_pb.DeleteEntryRequest{
+				Directory: r.dir, Name: x, IsDeleteData: true, ExpectedExtended: map[string][]byte{"version": nil},
+			})
+			return err
+		})
+	}()
+	time.Sleep(200 * time.Millisecond) // it waits for the other filer
+	close(pause.resume)
+	if err := <-stored; err != nil {
+		t.Error(err)
+	}
+	if err := <-deleted; status.Code(err) != codes.FailedPrecondition {
+		t.Errorf("delete: %v", err)
+	}
+	if _, err := r.lookup(h.addrA, x); err != nil {
+		t.Errorf("%s: %v", x, err)
+	}
+	if count := r.recordedCount(); count != 3 {
+		t.Errorf("the file has 3 names, its record counts %d", count)
+	}
+}
+
+// A linked name in a folder that is renamed is replaced after it was listed: the
+// file that replaced it is moved, not the link.
+func TestLinkedNameReplacedInAFolderBeingRenamed(t *testing.T) {
+	store := newRenameTestStore()
+	store.kv = map[string][]byte{}
+	h := newLinkingFilers(t, store)
+	r := h.newRound()
+	if err := r.link(h.addrA, "x", "sub/z"); err != nil {
+		t.Fatal(err)
+	}
+	var once sync.Once
+	store.afterList = func(dir util.FullPath) {
+		if dir == util.NewFullPath(r.dir, "sub") {
+			once.Do(func() {
+				if err := r.create(h.addrA, &filer_pb.Entry{Name: "sub/z", Attributes: raceFileAttributes(), Content: []byte("new")}, false); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+	}
+	if err := r.call(h.addrB, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+		_, err := client.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{OldDirectory: r.dir, OldName: "sub", NewDirectory: r.dir, NewName: "moved"})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if moved, err := r.lookup(h.addrA, "moved/z"); err != nil || len(moved.HardLinkId) > 0 || string(moved.Content) != "new" {
+		t.Errorf("moved: %v, %v", moved, err)
+	}
+	if count := r.recordedCount(); count != 2 {
+		t.Errorf("the file has 2 names, its record counts %d", count)
+	}
+}
+
 // A filer that stalls past its lease does not write the count it read before.
 func TestLinkIsNotCountedUnderALostLock(t *testing.T) {
 	h := newLinkingFilers(t, newMapStore(t))

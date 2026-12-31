@@ -166,7 +166,11 @@ struct swvfs_attr {
 	__u32 nlink;
 	__u32 rdev; /* device (new_encode_dev); for DIRECTORIES: the 32-bit
 		     * generation (fold of the filer's stored inode) -> kernel
-		     * i_generation -> directory handles. 0 = unknown. */
+		     * i_generation -> directory handles. 0 = unknown.
+		     * For regular files and symlinks: a hash of the hard link id,
+		     * which all names of the file have and a copy does not, or 0
+		     * without one. A daemon sends it only to a module with
+		     * "link-id" among its features. */
 	__u32 mtime_nsec;
 	__u32 ctime_nsec;
 	__u32 atime_nsec;

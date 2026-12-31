@@ -45,13 +45,11 @@ type Option struct {
 	filerIndex int32 // align memory for atomic read/write
 	// Takeover is set for a process that takes a live mount over from another
 	// one: it gets cache directories of its own.
-	Takeover                    bool
-	FilerAddresses              []pb.ServerAddress
-	MountDirectory              string
-	FilerBucketsPath            string
-	GrpcDialOption              grpc.DialOption
-	FilerSigningKey             security.SigningKey
-	FilerSigningExpiresAfterSec int
+	Takeover         bool
+	FilerAddresses   []pb.ServerAddress
+	MountDirectory   string
+	FilerBucketsPath string
+	GrpcDialOption   grpc.DialOption
 	// FilerTokenSource, when set, authorizes every filer gRPC call, stream
 	// opening and subscription of this mount; nil keeps the connection's own
 	// credentials. It is never sent to master, volume or peer mount services.
@@ -1535,6 +1533,9 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 		// event is about its file is for the handle to tell.
 		handled, replacedInode, detached = wfs.invalidateOpenFileHandle(invalidation)
 	}
+	if invalidation.RenamedTo != "" && invalidation.WasDirectory {
+		wfs.followDirectories()
+	}
 	if !handled && invalidation.RenamedTo == "" && len(invalidation.LiveHardLinkId) > 0 {
 		// Otherwise the next open by nodeid resolves to the deleted name. It
 		// stays if a newer stored entry shows the file has it again.
@@ -1586,8 +1587,8 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	// moved the inode off it before this event, which then detaches nothing.
 	// So does a removed directory, which a mkdir would find there.
 	removedDir := invalidation.Deleted && invalidation.WasDirectory && invalidation.RenamedTo == "" && !wfs.ownEvent(invalidation)
-	if detached || removedDir || len(invalidation.LiveHardLinkId) > 0 ||
-		(invalidation.RenamedTo != "" && len(invalidation.HardLinkId) > 0) {
+	if (detached || removedDir || len(invalidation.LiveHardLinkId) > 0 ||
+		(invalidation.RenamedTo != "" && len(invalidation.HardLinkId) > 0)) && !wfs.laterDirectoryTook(invalidation) {
 		wfs.invalidateKernelEntry(invalidation.Path)
 	}
 	if invalidation.RenamedTo == "" && !invalidation.Deleted {
@@ -1600,6 +1601,19 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 		invalidation.Path = path
 		wfs.onEntryInvalidation(invalidation)
 	}
+}
+
+// laterDirectoryTook reports whether another directory has the name that the event
+// vacated: one that was made, found or moved there since, or is just being made. The
+// kernel goes by the name alone and would drop that one, and a program that works in it
+// would lose its working directory. A mkdir enters what it made before it counts as
+// done, so whether there is one is asked first.
+func (wfs *WFS) laterDirectoryTook(vacated meta_cache.EntryInvalidation) bool {
+	if made, making := wfs.metaCache.MakingDirectory(vacated.Path); making {
+		return made != vacated.Inode // else another client had it before the mkdir has its answer
+	}
+	inode, found := wfs.inodeToPath.GetInode(vacated.Path)
+	return found && wfs.inodeToPath.IsOtherDirectory(inode, vacated.Inode)
 }
 
 // renameUnhandled runs when the event of a rename has found nothing open at the

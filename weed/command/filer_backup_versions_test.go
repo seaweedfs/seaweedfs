@@ -327,7 +327,7 @@ func TestFlattenNullVersionDeletedScansPastOnePage(t *testing.T) {
 	var newest *filer_pb.Entry
 	for i := 1; i <= filer.PaginationSize+1; i++ {
 		v := &filer_pb.Entry{
-			Name:   fmt.Sprintf("v_%032x", i),
+			Name:   fmt.Sprintf("v_17979cfe362a0190%016x", i),
 			Chunks: []*filer_pb.FileChunk{{FileId: fmt.Sprintf("1,%02x", i)}},
 		}
 		entries["/buckets/b/k.versions/"+v.Name] = v

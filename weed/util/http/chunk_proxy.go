@@ -3,10 +3,8 @@ package http
 import (
 	"fmt"
 	"strings"
-	"sync"
 
 	"github.com/seaweedfs/seaweedfs/weed/security"
-	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // ProxyChunkIdParam is the query parameter a filer reads to serve one chunk
@@ -34,38 +32,13 @@ const (
 	VolumeNoLocationValue = "no-location"
 )
 
-var (
-	filerSigningKey            security.SigningKey
-	filerSigningKeyExpires     int
-	filerReadSigningKey        security.SigningKey
-	filerReadSigningKeyExpires int
-	loadFilerJwtConfigOnce     sync.Once
-)
-
-func loadFilerJwtConfig() {
-	v := util.GetViper()
-	filerSigningKey = security.SigningKey(v.GetString("jwt.filer_signing.key"))
-	filerSigningKeyExpires = v.GetInt("jwt.filer_signing.expires_after_seconds")
-	if filerSigningKeyExpires == 0 {
-		filerSigningKeyExpires = 10
-	}
-	filerReadSigningKey = security.SigningKey(v.GetString("jwt.filer_signing.read.key"))
-	filerReadSigningKeyExpires = v.GetInt("jwt.filer_signing.read.expires_after_seconds")
-	if filerReadSigningKeyExpires == 0 {
-		filerReadSigningKeyExpires = 60
-	}
-}
-
 // JwtForFilerServer generates a JWT for the filer's HTTP API if jwt.filer_signing
 // is configured for that access level, the way filer.JwtForVolumeServer does for
 // volume servers. Empty when the key is unset, which is also when the filer
-// serves the request unsigned.
+// serves the request unsigned. The keys follow security.toml as it is now; see
+// security.FilerHTTPToken.
 func JwtForFilerServer(isWrite bool) string {
-	loadFilerJwtConfigOnce.Do(loadFilerJwtConfig)
-	if isWrite {
-		return string(security.GenJwtForFilerServer(filerSigningKey, filerSigningKeyExpires))
-	}
-	return string(security.GenJwtForFilerServer(filerReadSigningKey, filerReadSigningKeyExpires))
+	return string(security.FilerHTTPToken(isWrite))
 }
 
 // WithFilerBasicAuth returns a provider that sends basic, a filer's

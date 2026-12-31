@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"regexp"
 	"strings"
 	"sync"
@@ -197,6 +198,7 @@ func copyRoleDefinition(original *RoleDefinition) *RoleDefinition {
 		copied.AttachedPolicies = make([]string, len(original.AttachedPolicies))
 		copy(copied.AttachedPolicies, original.AttachedPolicies)
 	}
+	copied.InlinePolicies = maps.Clone(original.InlinePolicies)
 
 	return copied
 }
@@ -660,6 +662,10 @@ func RolesAttachingPolicy(ctx context.Context, store RoleStore, policyName strin
 // MaxManagedPoliciesPerRole caps the managed policies attached to one role,
 // as AWS's default quota does (and as MaxManagedPoliciesPerUser does for users).
 const MaxManagedPoliciesPerRole = 10
+
+// MaxInlinePolicySizePerRole is how many characters the inline policies of a
+// role may have together, without white space, as in AWS.
+const MaxInlinePolicySizePerRole = 10240
 
 var roleNamePattern = regexp.MustCompile(`^[\w+=,.@-]{1,64}$`)
 

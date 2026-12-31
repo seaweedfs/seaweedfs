@@ -344,3 +344,51 @@ func TestDropUnstoredOnAFullDiskDropsTheListing(t *testing.T) {
 		})
 	}
 }
+
+// Another client renames the directory of a file that no filer has yet. What the cache
+// has of the file goes along, and what it has of other files stays: one at the old name
+// since, and one that the renamed directory has by the name.
+func TestMoveUnstoredMovesThatFileOnly(t *testing.T) {
+	const from, to = util.FullPath("/dir.tmp/f"), util.FullPath("/dir/f")
+	for name, tc := range map[string]struct {
+		cached map[util.FullPath]uint64 // by path, the number of the file there
+		want   map[util.FullPath]uint64
+	}{
+		"the entry of its create":      {map[util.FullPath]uint64{from: 7}, map[util.FullPath]uint64{to: 7}},
+		"no entry":                     {nil, map[util.FullPath]uint64{to: 7}},
+		"a later file at the old name": {map[util.FullPath]uint64{from: 8}, map[util.FullPath]uint64{from: 8, to: 7}},
+		"another file at the new one":  {map[util.FullPath]uint64{from: 7, to: 9}, map[util.FullPath]uint64{to: 9}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mc, _, _, _ := newFullDiskMetaCache(t, "/dir.tmp", "/dir")
+			defer mc.Shutdown()
+			entry := func(path util.FullPath, inode uint64) *filer.Entry {
+				return &filer.Entry{FullPath: path, Attr: filer.Attr{Mode: 0644, Inode: inode}}
+			}
+			for path, inode := range tc.cached {
+				versionTsNs := int64(5)
+				if inode == 7 {
+					versionTsNs = 0
+				}
+				if err := mc.InsertEntry(context.Background(), entry(path, inode), versionTsNs); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := mc.MoveUnstored(context.Background(), from, entry(to, 7)); err != nil {
+				t.Fatal(err)
+			}
+			for _, path := range []util.FullPath{from, to} {
+				var inode uint64
+				if found, _, err := mc.FindEntry(context.Background(), path); err == nil && found != nil {
+					inode = found.Attr.Inode
+				}
+				if inode != tc.want[path] {
+					t.Errorf("%s has the file %d, want %d", path, inode, tc.want[path])
+				}
+			}
+			if tc.want[to] == 7 && !mc.DropUnstored(context.Background(), to, 7) {
+				t.Error("it does not count as a file that no filer has")
+			}
+		})
+	}
+}

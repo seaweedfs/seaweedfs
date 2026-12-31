@@ -92,9 +92,9 @@ func TestDistributedPolicyEngine(t *testing.T) {
 		}
 
 		// Evaluate policy on all instances
-		result1, err1 := instance1.Evaluate(ctx, "", evalCtx, []string{"TestPolicy"})
-		result2, err2 := instance2.Evaluate(ctx, "", evalCtx, []string{"TestPolicy"})
-		result3, err3 := instance3.Evaluate(ctx, "", evalCtx, []string{"TestPolicy"})
+		result1, err1 := instance1.Evaluate(ctx, "", evalCtx, []string{"TestPolicy"}, nil)
+		result2, err2 := instance2.Evaluate(ctx, "", evalCtx, []string{"TestPolicy"}, nil)
+		result3, err3 := instance3.Evaluate(ctx, "", evalCtx, []string{"TestPolicy"}, nil)
 
 		require.NoError(t, err1, "Evaluation should succeed on instance 1")
 		require.NoError(t, err2, "Evaluation should succeed on instance 2")
@@ -124,9 +124,9 @@ func TestDistributedPolicyEngine(t *testing.T) {
 		}
 
 		// All instances should consistently apply deny precedence
-		result1, err1 := instance1.Evaluate(ctx, "", evalCtx, []string{"TestPolicy"})
-		result2, err2 := instance2.Evaluate(ctx, "", evalCtx, []string{"TestPolicy"})
-		result3, err3 := instance3.Evaluate(ctx, "", evalCtx, []string{"TestPolicy"})
+		result1, err1 := instance1.Evaluate(ctx, "", evalCtx, []string{"TestPolicy"}, nil)
+		result2, err2 := instance2.Evaluate(ctx, "", evalCtx, []string{"TestPolicy"}, nil)
+		result3, err3 := instance3.Evaluate(ctx, "", evalCtx, []string{"TestPolicy"}, nil)
 
 		require.NoError(t, err1)
 		require.NoError(t, err2)
@@ -151,9 +151,9 @@ func TestDistributedPolicyEngine(t *testing.T) {
 			Resource:  "arn:aws:filer::path/test",
 		}
 
-		result1, err1 := instance1.Evaluate(ctx, "", evalCtx, []string{"TestPolicy"})
-		result2, err2 := instance2.Evaluate(ctx, "", evalCtx, []string{"TestPolicy"})
-		result3, err3 := instance3.Evaluate(ctx, "", evalCtx, []string{"TestPolicy"})
+		result1, err1 := instance1.Evaluate(ctx, "", evalCtx, []string{"TestPolicy"}, nil)
+		result2, err2 := instance2.Evaluate(ctx, "", evalCtx, []string{"TestPolicy"}, nil)
+		result3, err3 := instance3.Evaluate(ctx, "", evalCtx, []string{"TestPolicy"}, nil)
 
 		require.NoError(t, err1)
 		require.NoError(t, err2)
@@ -201,8 +201,8 @@ func TestPolicyEngineConfigurationConsistency(t *testing.T) {
 			Resource:  "arn:aws:test:::resource",
 		}
 
-		result1, _ := instance1.Evaluate(context.Background(), "", evalCtx, []string{})
-		result2, _ := instance2.Evaluate(context.Background(), "", evalCtx, []string{})
+		result1, _ := instance1.Evaluate(context.Background(), "", evalCtx, []string{}, nil)
+		result2, _ := instance2.Evaluate(context.Background(), "", evalCtx, []string{}, nil)
 
 		// Results should be different due to different default effects
 		assert.NotEqual(t, result1.Effect, result2.Effect, "Different default effects should produce different results")
@@ -283,7 +283,7 @@ func TestPolicyStoreDistributed(t *testing.T) {
 		}
 
 		// Evaluate with non-existent policies
-		result, err := engine.Evaluate(ctx, "", evalCtx, []string{"NonExistentPolicy1", "NonExistentPolicy2"})
+		result, err := engine.Evaluate(ctx, "", evalCtx, []string{"NonExistentPolicy1", "NonExistentPolicy2"}, nil)
 		require.NoError(t, err, "Should not error on missing policies")
 
 		// Should use default effect when no policies can be loaded
@@ -374,7 +374,7 @@ func TestPolicyEvaluationPerformance(t *testing.T) {
 	// Measure evaluation time
 	start := time.Now()
 	for i := 0; i < 100; i++ {
-		_, err := engine.Evaluate(ctx, "", evalCtx, policyNames)
+		_, err := engine.Evaluate(ctx, "", evalCtx, policyNames, nil)
 		require.NoError(t, err)
 	}
 	duration := time.Since(start)

@@ -260,6 +260,40 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 	// can be validated, persisted on creation, and factored into the already-exists
 	// response. A "private" canned ACL is the default and counts as no explicit ACL.
 	requestHasACL := hasExplicitBucketACL(r)
+
+	// Object Lock is set in the same call that creates the bucket.
+	objectLockEnabled := strings.EqualFold(r.Header.Get(s3_constants.AmzBucketObjectLockEnabled), "true")
+
+	// Whether ACLs count in the bucket, and who owns what others upload.
+	ownership := r.Header.Get(s3_constants.AmzObjectOwnership)
+	if ownership != "" && !s3_constants.ValidateOwnership(ownership) {
+		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidArgument)
+		return
+	}
+	if ownership == s3_constants.OwnershipBucketOwnerEnforced && requestHasACL {
+		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidBucketAclWithObjectOwnership)
+		return
+	}
+	// As in AWS, s3:CreateBucket alone does not allow these settings.
+	var subresources []string
+	if ownership != "" {
+		subresources = append(subresources, "ownershipControls")
+	}
+	if requestHasACL {
+		subresources = append(subresources, "acl")
+	}
+	if objectLockEnabled {
+		subresources = append(subresources, "object-lock", "versioning")
+	}
+	if s3a.iam.isEnabled() {
+		for _, subresource := range subresources {
+			if _, allowed := s3a.userCanAdminBucket(r, bucket, subresource); !allowed {
+				s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
+				return
+			}
+		}
+	}
+
 	var aclGrantsBytes []byte
 	if requestHasACL {
 		accountId := s3a.ownerAccountId(r)
@@ -329,10 +363,6 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 		glog.Warningf("PutBucketHandler: collection exists but bucket directory missing for %s, recovering by creating bucket directory", bucket)
 	}
 
-	// Check for x-amz-bucket-object-lock-enabled header BEFORE creating bucket
-	// This allows us to create the bucket with Object Lock configuration atomically
-	objectLockEnabled := strings.EqualFold(r.Header.Get(s3_constants.AmzBucketObjectLockEnabled), "true")
-
 	// Capture any Object Lock configuration error from within the callback
 	// The mkdir callback doesn't support returning errors, so we capture it here
 	var objectLockSetupError error
@@ -354,6 +384,13 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 				entry.Extended = make(map[string][]byte)
 			}
 			entry.Extended[s3_constants.ExtAmzAclKey] = aclGrantsBytes
+		}
+
+		if ownership != "" {
+			if entry.Extended == nil {
+				entry.Extended = make(map[string][]byte)
+			}
+			entry.Extended[s3_constants.ExtOwnershipKey] = []byte(ownership)
 		}
 
 		// Set Object Lock configuration atomically during bucket creation
@@ -420,6 +457,10 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 	// Remove bucket from negative cache after successful creation
 	if s3a.bucketConfigCache != nil {
 		s3a.bucketConfigCache.RemoveNegativeCache(bucket)
+	}
+	// The table bucket check above cached the name as not found here as well.
+	if s3a.bucketRegistry != nil {
+		s3a.bucketRegistry.unMarkNotFound(bucket)
 	}
 
 	// Index the bucket under its owner; the metadata subscription would catch
@@ -788,7 +829,7 @@ func (s3a *S3ApiServer) autoCreateBucket(r *http.Request, bucket string) error {
 	}
 
 	// Check if user may administer this bucket
-	adminIdentity, allowed := s3a.userCanAdminBucket(r, bucket)
+	adminIdentity, allowed := s3a.userCanAdminBucket(r, bucket, "")
 	if !allowed {
 		return fmt.Errorf("auto-create bucket %s: %w", bucket, ErrAutoCreatePermissionDenied)
 	}
@@ -931,10 +972,10 @@ func (s3a *S3ApiServer) isUserAdmin(r *http.Request) bool {
 // CreateBucket already enforces, including attached IAM policy denies.
 // The verified identity is returned so callers can attribute ownership even
 // when no middleware recorded it in the request context.
-func (s3a *S3ApiServer) userCanAdminBucket(r *http.Request, bucket string) (*Identity, bool) {
+func (s3a *S3ApiServer) userCanAdminBucket(r *http.Request, bucket, subresource string) (*Identity, bool) {
 	if identityObj := s3_constants.GetIdentityFromContext(r); identityObj != nil {
 		if identity, ok := identityObj.(*Identity); ok {
-			return identity, s3a.verifyBucketAdmin(r, identity, bucket)
+			return identity, s3a.verifyBucketAdmin(r, identity, bucket, subresource)
 		}
 	}
 	if s3a.iam == nil {
@@ -944,22 +985,28 @@ func (s3a *S3ApiServer) userCanAdminBucket(r *http.Request, bucket string) (*Ide
 	if errCode != s3err.ErrNone {
 		return nil, false
 	}
-	return identity, s3a.verifyBucketAdmin(r, identity, bucket)
+	return identity, s3a.verifyBucketAdmin(r, identity, bucket, subresource)
 }
 
-// verifyBucketAdmin evaluates bucket administration as s3:CreateBucket through
-// the same policy-aware path explicit creation uses: a synthesized PUT
-// /bucket request makes attached IAM policies resolve (and deny) against the
-// bucket ARN regardless of the real request's method or query.
-func (s3a *S3ApiServer) verifyBucketAdmin(r *http.Request, identity *Identity, bucket string) bool {
+// verifyBucketAdmin evaluates bucket administration as s3:CreateBucket, or as
+// the action of PUT /bucket?subresource, through the same policy-aware path
+// explicit creation uses: a synthesized PUT /bucket request makes attached IAM
+// policies resolve (and deny) against the bucket ARN regardless of the real
+// request's method or query.
+func (s3a *S3ApiServer) verifyBucketAdmin(r *http.Request, identity *Identity, bucket, subresource string) bool {
 	if identity == nil {
 		return false
 	}
 	if s3a.iam == nil {
 		return identity.CanDo(s3_constants.ACTION_ADMIN, bucket, "")
 	}
-	createReq := objectKeyPolicyRequest(r, http.MethodPut, bucket, "", "")
-	return s3a.iam.VerifyActionPermission(createReq, identity, s3_constants.ACTION_ADMIN, bucket, "") == s3err.ErrNone
+	adminReq := objectKeyPolicyRequest(r, http.MethodPut, bucket, "", "")
+	if subresource != "" {
+		query := adminReq.URL.Query()
+		query.Set(subresource, "")
+		adminReq.URL.RawQuery = query.Encode()
+	}
+	return s3a.iam.VerifyActionPermission(adminReq, identity, s3_constants.ACTION_ADMIN, bucket, "") == s3err.ErrNone
 }
 
 // isBucketPublicRead checks if a bucket allows anonymous read access based on its cached ACL status
@@ -1007,7 +1054,8 @@ func buildResourceARN(bucket, object string) string {
 }
 
 // AuthWithPublicRead allows anonymous reads granted by bucket policies or ACLs,
-// deferring object ACL decisions until the GET/HEAD handler selects its entry.
+// deferring object ACL decisions until the GET/HEAD handler selects its entry. A
+// caller with credentials that allow no more may read what everyone may.
 func (s3a *S3ApiServer) AuthWithPublicRead(handler http.HandlerFunc, action Action) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		bucket, object := s3_constants.GetBucketAndObject(r)
@@ -1073,7 +1121,7 @@ func (s3a *S3ApiServer) AuthWithPublicRead(handler http.HandlerFunc, action Acti
 
 		// For all authenticated requests and anonymous requests to non-public buckets,
 		// use normal IAM auth to enforce policies
-		s3a.iam.Auth(handler, action)(w, r)
+		s3a.iam.authOrPublic(handler, action, s3a.publicRead)(w, r)
 	}
 }
 

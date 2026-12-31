@@ -452,6 +452,7 @@ func uploadChunk(ctx context.Context, assignResult *AssignResult, data []byte, p
 	// keeps its retries, where absorbing a blip locally beats cancelling
 	// every holder and re-uploading the chunk.
 	uploadOption.MaxAttempts = 1
+	uploadOption.Reassigns = true
 	if assignResult.Fsync {
 		uploadOption.UploadUrl += "?fsync=true"
 	}

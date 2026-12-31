@@ -24,15 +24,13 @@ import (
 )
 
 type SftpServer struct {
-	filerAddr                pb.ServerAddress
-	grpcDialOption           grpc.DialOption
-	dataCenter               string
-	filerGroup               string
-	user                     *user.User
-	principal                user.Principal
-	filerSigningKey          []byte
-	filerSigningExpiresAfter int
-	bucketsDir               string
+	filerAddr      pb.ServerAddress
+	grpcDialOption grpc.DialOption
+	dataCenter     string
+	filerGroup     string
+	user           *user.User
+	principal      user.Principal
+	bucketsDir     string
 
 	downloads *downloads // shared by all sessions
 
@@ -46,16 +44,14 @@ type SftpServer struct {
 }
 
 // NewSftpServer constructs the server for an authenticated Principal.
-func NewSftpServer(filerAddr pb.ServerAddress, grpcDialOption grpc.DialOption, dataCenter, filerGroup string, principal user.Principal, filerSigningKey []byte, filerSigningExpiresAfter int, bucketsDir string) SftpServer {
+func NewSftpServer(filerAddr pb.ServerAddress, grpcDialOption grpc.DialOption, dataCenter, filerGroup string, principal user.Principal, bucketsDir string) SftpServer {
 	return SftpServer{
-		filerAddr:                filerAddr,
-		grpcDialOption:           grpcDialOption,
-		dataCenter:               dataCenter,
-		filerGroup:               filerGroup,
-		principal:                principal,
-		filerSigningKey:          filerSigningKey,
-		filerSigningExpiresAfter: filerSigningExpiresAfter,
-		bucketsDir:               bucketsDir,
+		filerAddr:      filerAddr,
+		grpcDialOption: grpcDialOption,
+		dataCenter:     dataCenter,
+		filerGroup:     filerGroup,
+		principal:      principal,
+		bucketsDir:     bucketsDir,
 	}
 }
 

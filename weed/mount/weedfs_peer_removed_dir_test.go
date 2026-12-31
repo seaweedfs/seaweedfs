@@ -100,6 +100,15 @@ func (r *removedDirTest) stat() (fuse.Attr, fuse.Status) {
 	return out.Attr, code
 }
 
+// store gives the filer an entry for the name.
+func (r *removedDirTest) store(name string, entry *filer_pb.Entry) {
+	entry = proto.Clone(entry).(*filer_pb.Entry)
+	entry.Name = name
+	r.srv.mu.Lock()
+	defer r.srv.mu.Unlock()
+	r.srv.records[name] = entry
+}
+
 // removeOnFiler takes /sub off the filer, and tell delivers the event of a change.
 func (r *removedDirTest) removeOnFiler() {
 	r.srv.mu.Lock()
@@ -789,6 +798,148 @@ func TestRemovalEventDropsTheKernelsLookupOfADirectory(t *testing.T) {
 	r.remove()
 	if names := dropped(); !slices.Contains(names, "sub") {
 		t.Errorf("dropped %v, want sub", names)
+	}
+}
+
+// By the time the event comes, or is handled, another directory can have the name. The
+// kernel would drop that one, and a program that works in it would lose its working
+// directory. If it went along with the renamed one here, what the program creates would
+// be stored in there.
+func TestEventOfAnEarlierDirectoryLeavesALaterOne(t *testing.T) {
+	gone := removedDirEntryOf(5)
+	gone.Name = "gone"
+	mkdir := func(r *removedDirTest) {
+		if code := r.wfs.Mkdir(nil, &fuse.MkdirIn{InHeader: fuse.InHeader{NodeId: 1}, Mode: 0o755}, "sub", &fuse.EntryOut{}); code != fuse.OK {
+			r.Fatal(code)
+		}
+	}
+	another := removedDirEntryOf(9)
+	another.Attributes.Inode = 77
+	knownForLong := func(r *removedDirTest) {
+		r.store("other", another)
+		r.lookup("other")
+		r.wfs.inodeToPath.dirStateOf("/other").fileInodeNs = time.Now().Add(-time.Hour).UnixNano()
+	}
+	for what, event := range map[string]*filer_pb.EventNotification{
+		"removed": {OldEntry: removedDirEntryOf(5), DeleteChunks: true},
+		"renamed": {OldEntry: removedDirEntryOf(5), NewEntry: gone, NewParentPath: "/"},
+	} {
+		for later, happen := range map[string]func(r *removedDirTest){
+			"no other": func(r *removedDirTest) { r.tell(event) },
+			"made": func(r *removedDirTest) {
+				mkdir(r)
+				r.tell(event)
+			},
+			"made before the event is handled": func(r *removedDirTest) {
+				handle := make(chan struct{})
+				r.wfs.SetEntryChangeListener(func(meta_cache.EntryInvalidation) { <-handle })
+				r.apply(event)
+				mkdir(r)
+				close(handle)
+				r.wfs.metaCache.WaitForEntryInvalidations()
+			},
+			"being made": func(r *removedDirTest) {
+				r.srv.afterCreate = func() error {
+					r.tell(event)
+					return nil
+				}
+				mkdir(r)
+			},
+			"found": func(r *removedDirTest) {
+				r.store("sub", another)
+				r.lookup("sub")
+				r.tell(event)
+			},
+			"renamed to there": func(r *removedDirTest) {
+				knownForLong(r)
+				if code := r.wfs.Rename(nil, &fuse.RenameIn{InHeader: fuse.InHeader{NodeId: 1}, Newdir: 1}, "other", "sub"); code != fuse.OK {
+					r.Fatal(code)
+				}
+				r.tell(event)
+			},
+			// by way of another filer, whose events are here first
+			"renamed to there by a third client": func(r *removedDirTest) {
+				knownForLong(r)
+				r.store("sub", another)
+				was := proto.Clone(another).(*filer_pb.Entry)
+				was.Name = "other"
+				r.tell(&filer_pb.EventNotification{OldEntry: was, NewEntry: another, NewParentPath: "/"})
+				r.tell(event)
+			},
+		} {
+			for _, known := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s, %s, known %v", what, later, known), func(t *testing.T) {
+					r := newRemovedDirTest(t, false)
+					if !known {
+						r.wfs.Forget(r.sub, 1)
+					}
+					dropped := recordKernelDrops(t, r.wfs)
+					r.removeOnFiler()
+					happen(r)
+					want := 0
+					switch later {
+					case "no other": // the kernel is not told of a rename of what it does not hold
+						if known || what == "removed" {
+							want = 1
+						}
+					case "renamed to there by a third client": // over the directory the kernel holds
+						if known {
+							want = 1
+						}
+					}
+					drops := 0
+					for _, name := range dropped() {
+						if name == "sub" {
+							drops++
+						}
+					}
+					if drops != want {
+						t.Errorf("the kernel dropped the name %d times, want %d", drops, want)
+					}
+					if _, found := r.wfs.inodeToPath.GetInode("/sub"); !found && later != "no other" {
+						t.Error("the later directory does not have the name any more")
+					}
+				})
+			}
+		}
+	}
+}
+
+// Another client can remove a directory before the mkdir that made it has its answer.
+// The kernel drops the name once the mkdir is done, or the next one fails with EEXIST.
+func TestRemovalOfADirectoryBeingMadeDropsItsName(t *testing.T) {
+	for _, known := range []bool{false, true} {
+		t.Run(fmt.Sprintf("an earlier one known %v", known), func(t *testing.T) {
+			r := newRemovedDirTest(t, false)
+			if !known {
+				r.wfs.Forget(r.sub, 1)
+			}
+			r.removeOnFiler()
+			dropped := recordKernelDrops(t, r.wfs)
+			r.srv.afterCreate = func() error {
+				made := proto.Clone(r.srv.records["sub"]).(*filer_pb.Entry)
+				delete(r.srv.records, "sub")
+				r.tell(&filer_pb.EventNotification{OldEntry: made, DeleteChunks: true})
+				return nil
+			}
+			if code := r.wfs.Mkdir(nil, &fuse.MkdirIn{InHeader: fuse.InHeader{NodeId: 1}, Mode: 0o755}, "sub", &fuse.EntryOut{}); code != fuse.OK {
+				t.Fatal(code)
+			}
+			if names := dropped(); !slices.Contains(names, "sub") {
+				t.Errorf("the kernel dropped %v, want the removed directory", names)
+			}
+		})
+	}
+}
+
+// One below a renamed directory that no filer answers for counts as moved, and stays
+// the one it was.
+func TestRenameWithoutANumberKeepsTheOneKnown(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	inode := wfs.inodeToPath.Lookup("/dir", 1, true, false, 7, true)
+	wfs.moveRenamedLocally("/dir", "/moved", &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{}}, inode, "", nil, 0)
+	if !wfs.inodeToPath.IsOtherDirectory(inode, 8) {
+		t.Error("the mount does not know any more which directory it is")
 	}
 }
 
