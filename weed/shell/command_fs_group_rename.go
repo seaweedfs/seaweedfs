@@ -1,0 +1,113 @@
+package shell
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+)
+
+func init() {
+	Commands = append(Commands, &commandFsGroupRename{})
+}
+
+type commandFsGroupRename struct {
+}
+
+func (c *commandFsGroupRename) Name() string {
+	return "fs.group.rename"
+}
+
+func (c *commandFsGroupRename) Help() string {
+	return `let the filers of the shell's filer group start with another -filerGroup
+
+	fs.group.rename -to=<filer group> [-join] [-apply]
+
+	A filer store belongs to one filer group, and a filer of another group does
+	not start on it. This changes the group in the stores of all running filers
+	of the group that the shell was started with. Then restart each of them with
+	the new -filerGroup. Until all are restarted, those of the old name and those
+	of the new one do not see the writes of one another. To undo it before the
+	restart, use -to with the current name.
+
+	Existing volumes keep their collections, while the group's new writes go to
+	<filer group>_<bucket>. So the size of a bucket leaves out its old volumes,
+	and they stay when the bucket is deleted.
+
+	-to="" is the default group. -join is needed if the other group has running
+	filers: the files of both become one tree.
+`
+}
+
+func (c *commandFsGroupRename) HasTag(CommandTag) bool {
+	return false
+}
+
+func (c *commandFsGroupRename) Do(args []string, commandEnv *CommandEnv, writer io.Writer) (err error) {
+
+	renameCommand := flag.NewFlagSet(c.Name(), flag.ContinueOnError)
+	to := renameCommand.String("to", "", "the new name of the filer group")
+	join := renameCommand.Bool("join", false, "join a filer group that has running filers")
+	apply := renameCommand.Bool("apply", false, "apply the change")
+	if err = renameCommand.Parse(args); err != nil {
+		return err
+	}
+	named := false
+	renameCommand.Visit(func(f *flag.Flag) { named = named || f.Name == "to" })
+	if !named {
+		return fmt.Errorf("need the new name of the filer group by -to=<filer group>")
+	}
+	infoAboutSimulationMode(writer, *apply, "-apply")
+	if err = commandEnv.confirmIsLocked(args); err != nil && *apply {
+		return err
+	}
+
+	ctx := context.Background()
+	from := commandEnv.FilerGroup()
+	nodes, err := commandEnv.listClusterNodesOf(ctx, cluster.FilerType, true)
+	if err != nil {
+		return fmt.Errorf("list filers: %w", err)
+	}
+	var filers []pb.ServerAddress
+	for _, node := range nodes {
+		if node.FilerGroup == from {
+			filers = append(filers, pb.ServerAddress(node.Address))
+		} else if node.FilerGroup == *to && !*join {
+			return fmt.Errorf("filer group %q has a running filer, %s: use -join to make the files of both groups one tree", *to, node.Address)
+		}
+	}
+	if len(filers) == 0 {
+		return fmt.Errorf("filer group %q has no running filer%s", from, filerGroupsHint(nodes))
+	}
+
+	var errs []error
+	for _, address := range filers {
+		if *apply {
+			if err := setFilerStoreGroup(ctx, commandEnv, address, *to); err != nil {
+				errs = append(errs, fmt.Errorf("filer %s: %w", address, err))
+				continue
+			}
+		}
+		fmt.Fprintf(writer, "filer %s: filer group %q => %q\n", address, from, *to)
+	}
+	return errors.Join(errs...)
+}
+
+func setFilerStoreGroup(ctx context.Context, commandEnv *CommandEnv, address pb.ServerAddress, filerGroup string) error {
+	return commandEnv.WithFilerClientAt(address, false, func(client filer_pb.SeaweedFilerClient) error {
+		resp, err := client.KvPut(ctx, &filer_pb.KvPutRequest{Key: []byte(filer.FilerStoreGroup), Value: filer.FilerStoreGroupValue(filerGroup)})
+		if err != nil {
+			return err
+		}
+		if resp.Error != "" {
+			return errors.New(resp.Error)
+		}
+		return nil
+	})
+}
