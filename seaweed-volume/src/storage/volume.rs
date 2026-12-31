@@ -2011,6 +2011,31 @@ impl RemoteDatFile {
         Self::fill(buf, offset, data)
     }
 
+    /// Removes the .dat that an earlier upload left beside this copy: one that was
+    /// to keep it, or that failed after the copy was recorded. The copy is the only
+    /// one then, so its end is read and compared first. Mirrors Go's removeLeftDat.
+    pub(crate) fn remove_left_dat(&self, path: &str) -> io::Result<()> {
+        let dat = match File::open(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            dat => dat?,
+        };
+        let size = dat.metadata()?.len();
+        if size != self.file_size {
+            return Err(io::Error::other(format!(
+                "it has {} bytes, and the remote copy {}",
+                size, self.file_size
+            )));
+        }
+        let mut end = vec![0u8; size.min(4096) as usize];
+        let at = size - end.len() as u64;
+        read_exact_at(&dat, &mut end, at)?;
+        if self.read_slice(at, end.len())? != end {
+            return Err(io::Error::other("the remote copy is another one"));
+        }
+        drop(dat);
+        std::fs::remove_file(path)
+    }
+
     /// `read_exact_at` that fails with `TimedOut` once `timeout` passes.
     pub(crate) fn read_exact_at_within(
         &self,

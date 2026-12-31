@@ -36,10 +36,6 @@ use super::volume_server::VolumeServerState;
 
 type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
 
-fn volume_is_remote_only(vol: &crate::storage::volume::Volume) -> bool {
-    vol.remote_dat_file().is_some()
-}
-
 /// Map a numeric `VolumeScrubMode` to its proto enum name, matching Go's
 /// `req.GetMode().String()` used for the Prometheus `mode` label.
 fn scrub_mode_label(mode: i32) -> &'static str {
@@ -5048,6 +5044,39 @@ impl VolumeServer for VolumeGrpcService {
         let vid = VolumeId(req.volume_id);
         let claim = TierMoveClaim::try_new(&self.state, vid)?;
 
+        // Match Go's DiskFile check: the backend in use decides, not a .dat
+        // that a tier-up left on disk.
+        let found = self.state.store.read().unwrap().find_volume(vid);
+        if let Some((_, vol)) = found.filter(|(_, vol)| vol.collection == req.collection)
+            && let Some(remote) = vol.remote_dat_file()
+        {
+            // Already on the remote tier. An earlier call may have failed only
+            // to sync the .vif rename, and success means it is durable.
+            let dat_path = vol.dat_path();
+            crate::storage::volume::fsync_dir(&dat_path).map_err(|e| {
+                Status::internal(format!(
+                    "volume {} is tiered, fsync dir of its .vif: {}",
+                    vid, e
+                ))
+            })?;
+            if !req.keep_local_dat_file {
+                let path = dat_path.clone();
+                tokio::task::spawn_blocking(move || remote.remove_left_dat(&path))
+                    .await
+                    .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+                    .map_err(|e| {
+                        Status::internal(format!(
+                            "volume {} keeps its data file {}: {}",
+                            vid, dat_path, e
+                        ))
+                    })?;
+            }
+            let stream = tokio_stream::empty();
+            return Ok(Response::new(
+                Box::pin(stream) as Self::VolumeTierMoveDatToRemoteStream
+            ));
+        }
+
         // Validate volume exists and collection matches
         let (dat_path, instance, compaction_revision) = {
             let store = self.state.store.read().unwrap();
@@ -5063,23 +5092,6 @@ impl VolumeServer for VolumeGrpcService {
             }
 
             let dat_path = vol.dat_path();
-
-            // Match Go's DiskFile check: the backend in use decides, not a .dat
-            // that a tier-up left on disk.
-            if volume_is_remote_only(&vol) {
-                // Already on the remote tier. An earlier call may have failed only
-                // to sync the .vif rename, and success means it is durable.
-                crate::storage::volume::fsync_dir(&dat_path).map_err(|e| {
-                    Status::internal(format!(
-                        "volume {} is tiered, fsync dir of its .vif: {}",
-                        vid, e
-                    ))
-                })?;
-                let stream = tokio_stream::empty();
-                return Ok(Response::new(
-                    Box::pin(stream) as Self::VolumeTierMoveDatToRemoteStream
-                ));
-            }
 
             if vol.is_compacting() {
                 return Err(Status::failed_precondition(format!(
@@ -9855,7 +9867,7 @@ mod tests {
     }
 
     #[test]
-    fn test_volume_is_remote_only_ignores_a_leftover_local_dat_file() {
+    fn test_remote_dat_file_ignores_a_leftover_local_dat_file() {
         let (service, temp_dir) = make_local_service_with_volume("", None);
         let dat_path = temp_dir.path().join("1.dat");
         register_tier_backend("s3.remote_only", "http://127.0.0.1:1".to_string());
@@ -9872,11 +9884,11 @@ mod tests {
             })
         })
         .unwrap();
-        assert!(!volume_is_remote_only(&vol));
+        assert!(vol.remote_dat_file().is_none());
 
         vol.load_remote_dat_file().unwrap();
         assert!(dat_path.exists());
-        assert!(volume_is_remote_only(&vol));
+        assert!(vol.remote_dat_file().is_some());
         global_s3_tier_registry()
             .write()
             .unwrap()
@@ -11828,9 +11840,10 @@ mod tests {
         set_mode(0o300);
         s3.release.add_permits(1);
         let terminal = tier_move_error(stream).await;
+        // Keeping the .dat, as this S3 has no object to compare it with.
         let retry = async || {
             service
-                .volume_tier_move_dat_to_remote(tier_up_request("s3.tier_up_unsynced", false))
+                .volume_tier_move_dat_to_remote(tier_up_request("s3.tier_up_unsynced", true))
                 .await
                 .map(|_| ())
         };
@@ -11856,6 +11869,75 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::Internal, "{err:?}");
         retried.expect("the volume already serves from the remote copy, as in Go");
         let _ = s3.shutdown.send(());
+    }
+
+    // The .dat that an upload was to keep goes with the next one that is not, once
+    // the end of the remote copy was read. Mirrors Go's
+    // TestTierUploadRemovesTheDatThatAnEarlierOneKept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_tier_move_to_remote_removes_the_dat_that_an_earlier_one_kept() {
+        let (service, tmp) = make_local_service_with_volume("", None);
+        seed_compactable_volume(&service);
+        let dat = tmp.path().join("1.dat");
+        let dat_bytes = std::fs::read(&dat).unwrap();
+        let mut other = dat_bytes.clone();
+        *other.last_mut().unwrap() ^= 1;
+        let (endpoint, shutdown_tx, _deletes) = spawn_fake_s3_server(other);
+        let (good_endpoint, good_shutdown_tx, _deletes) = spawn_fake_s3_server(dat_bytes.clone());
+        register_tier_backend("s3.tier_up_kept", endpoint);
+        let load_remote = || {
+            let store = service.state.store.read().unwrap();
+            let (_, vol) = store.find_volume(VolumeId(1)).unwrap();
+            vol.update_remote_files(|files| {
+                files.clear();
+                files.push(volume_server_pb::RemoteFile {
+                    backend_type: "s3".to_string(),
+                    backend_id: "tier_up_kept".to_string(),
+                    key: "remote-key".to_string(),
+                    offset: 0,
+                    file_size: dat_bytes.len() as u64,
+                    modified_time: 0,
+                    extension: ".dat".to_string(),
+                })
+            })
+            .unwrap();
+            vol.save_volume_info().unwrap();
+            vol.load_remote_dat_file().unwrap();
+        };
+        let upload = async |keep| {
+            service
+                .volume_tier_move_dat_to_remote(tier_up_request("s3.tier_up_kept", keep))
+                .await
+                .map(|_| ())
+        };
+
+        load_remote();
+        let differs = upload(false).await;
+        let kept_with_another_copy = dat.exists();
+        register_tier_backend("s3.tier_up_kept", good_endpoint);
+        load_remote();
+        let to_keep = upload(true).await;
+        let kept = dat.exists();
+        let not_to_keep = upload(false).await;
+        let removed = !dat.exists();
+        let again = upload(false).await;
+        let read = read_surviving_needle(&service);
+        global_s3_tier_registry()
+            .write()
+            .unwrap()
+            .remove("s3.tier_up_kept");
+        let _ = shutdown_tx.send(());
+        let _ = good_shutdown_tx.send(());
+
+        let err = differs.expect_err("the remote copy is not the one of this .dat");
+        assert!(err.message().contains("is another one"), "{err:?}");
+        assert!(kept_with_another_copy);
+        to_keep.unwrap();
+        assert!(kept);
+        not_to_keep.unwrap();
+        assert!(removed);
+        again.unwrap();
+        assert_eq!(read.unwrap(), b"needle-2");
     }
 
     // A tier move that lands while the copy runs leaves a compaction that

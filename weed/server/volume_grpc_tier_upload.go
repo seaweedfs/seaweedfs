@@ -1,13 +1,17 @@
 package weed_server
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
+	"github.com/seaweedfs/seaweedfs/weed/storage"
 	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -76,6 +80,9 @@ func (vs *VolumeServer) VolumeTierMoveDatToRemote(req *volume_server_pb.VolumeTi
 		// sync the .vif rename, and success means it is durable.
 		if err := util.FsyncDir(filepath.Dir(v.FileName(".vif"))); err != nil {
 			return fmt.Errorf("volume %d is tiered, fsync dir of its .vif: %w", req.VolumeId, err)
+		}
+		if !req.KeepLocalDatFile {
+			return removeLeftDat(v)
 		}
 		return nil
 	}
@@ -154,5 +161,52 @@ func (vs *VolumeServer) VolumeTierMoveDatToRemote(req *volume_server_pb.VolumeTi
 		os.Remove(v.FileName(".dat"))
 	}
 
+	return nil
+}
+
+// removeLeftDat removes the .dat that an earlier upload left beside the remote copy of a
+// tiered volume: one that was to keep it, or that failed after the copy was recorded.
+// The remote copy is the only one then, so its end is read and compared first.
+func removeLeftDat(v *storage.Volume) error {
+	name := v.FileName(".dat")
+	dat, err := os.Open(name)
+	if os.IsNotExist(err) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("open data file %s: %w", name, err)
+	}
+	err = sameEnd(dat, v.DataBackend)
+	dat.Close()
+	if err != nil {
+		return fmt.Errorf("volume %d keeps its data file %s: %w", v.Id, name, err)
+	}
+	if err := os.Remove(name); err != nil {
+		return fmt.Errorf("remove data file %s: %w", name, err)
+	}
+	return nil
+}
+
+func sameEnd(dat *os.File, remote backend.BackendStorageFile) error {
+	stat, err := dat.Stat()
+	if err != nil {
+		return err
+	}
+	size, _, err := remote.GetStat()
+	if err != nil {
+		return fmt.Errorf("stat the remote copy: %w", err)
+	}
+	if stat.Size() != size {
+		return fmt.Errorf("it has %d bytes, and the remote copy %d", stat.Size(), size)
+	}
+	local, copied := make([]byte, min(size, 4096)), make([]byte, min(size, 4096))
+	if _, err := dat.ReadAt(local, size-int64(len(local))); err != nil && err != io.EOF {
+		return err
+	}
+	if n, err := remote.ReadAt(copied, size-int64(len(copied))); n < len(copied) {
+		return fmt.Errorf("read the remote copy: %w", err)
+	}
+	if !bytes.Equal(local, copied) {
+		return errors.New("the remote copy is another one")
+	}
 	return nil
 }
