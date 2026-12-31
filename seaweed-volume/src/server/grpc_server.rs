@@ -5061,15 +5061,19 @@ impl VolumeServer for VolumeGrpcService {
                 ))
             })?;
             if !req.keep_local_dat_file {
-                tokio::task::spawn_blocking(move || vol.remove_left_dat())
-                    .await
-                    .unwrap_or_else(|e| Err(std::io::Error::other(e)))
-                    .map_err(|e| {
-                        Status::internal(format!(
-                            "volume {} keeps its data file {}: {}",
-                            vid, dat_path, e
-                        ))
-                    })?;
+                tokio::task::spawn_blocking(move || {
+                    // The removal goes on when the client cancels.
+                    let _claim = claim;
+                    vol.remove_left_dat()
+                })
+                .await
+                .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+                .map_err(|e| {
+                    Status::internal(format!(
+                        "volume {} keeps its data file {}: {}",
+                        vid, dat_path, e
+                    ))
+                })?;
             }
             let stream = tokio_stream::empty();
             return Ok(Response::new(
@@ -11918,7 +11922,21 @@ mod tests {
         load_remote();
         let to_keep = upload(true).await;
         let kept = dat.exists();
-        let not_to_keep = upload(false).await;
+        // The removal waits for this lease, and its client is gone by then.
+        let found = service.state.store.read().unwrap().find_volume(VolumeId(1));
+        let lease = found.unwrap().1.instance().read_lock();
+        let cancelled =
+            tokio::time::timeout(std::time::Duration::from_millis(300), upload(false)).await;
+        let during_the_removal = upload(true).await;
+        drop(lease);
+        let not_to_keep = loop {
+            match upload(false).await {
+                Err(e) if e.code() == tonic::Code::Unavailable => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await
+                }
+                done => break done,
+            }
+        };
         let removed = !dat.exists();
         let again = upload(false).await;
         let read = read_surviving_needle(&service);
@@ -11941,6 +11959,9 @@ mod tests {
         assert!(kept_with_another_copy);
         to_keep.unwrap();
         assert!(kept);
+        assert!(cancelled.is_err());
+        let err = during_the_removal.expect_err("the removal still runs");
+        assert_eq!(err.code(), tonic::Code::Unavailable, "{err:?}");
         not_to_keep.unwrap();
         assert!(removed);
         again.unwrap();
