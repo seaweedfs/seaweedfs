@@ -7041,6 +7041,10 @@ impl Volume {
         if let Err(e) = intact.read_bytes(needle_blob, offset, size, version) {
             return refused(&format!("the other record is damaged, too: {e}"));
         }
+        // The time of the write counts for the TTL, so the needle would come back.
+        if needle_expired(&intact) {
+            return refused("its TTL has passed");
+        }
         let record = match self.read_needle_blob_unlocked(io, offset, size) {
             Err(VolumeError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
                 return refused(
@@ -13845,6 +13849,45 @@ mod tests {
                 other => panic!("{name}: got {other:?}, want it refused: {refused}"),
             }
             assert_eq!(indexed(), before, "{name}: the index changed");
+        }
+    }
+
+    #[test]
+    fn test_repair_needle_with_ttl() {
+        use crate::storage::needle::TTL;
+        for (age, refused) in [(30u64, false), (90, true)] {
+            let tmp = TempDir::new().unwrap();
+            let v = make_test_volume(tmp.path().to_str().unwrap());
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            let written = now.as_secs() - age;
+            let mut n = status_test_needle(1);
+            n.last_modified = written;
+            n.set_has_last_modified_date();
+            n.ttl = Some(TTL::read("1m").unwrap());
+            n.set_has_ttl();
+            v.write_needle(&mut n, true, false).unwrap();
+            let nv = {
+                let io = v.io.read().unwrap();
+                io.nm.as_ref().unwrap().get(NeedleId(1)).unwrap().unwrap()
+            };
+            let offset = nv.offset.to_actual_offset();
+            let mut record = v.read_needle_blob(offset, nv.size).unwrap();
+            let at = NEEDLE_HEADER_SIZE + nv.size.0 as usize + NEEDLE_CHECKSUM_SIZE;
+            let written_ns = written * 1_000_000_000;
+            record[at..at + TIMESTAMP_SIZE].copy_from_slice(&written_ns.to_be_bytes());
+            let mut dat = OpenOptions::new()
+                .write(true)
+                .open(v.file_name(".dat"))
+                .unwrap();
+            let data_at = offset as u64 + NEEDLE_HEADER_SIZE as u64 + 4;
+            dat.seek(SeekFrom::Start(data_at)).unwrap();
+            dat.write_all(&[!n.data[0]]).unwrap();
+
+            match v.repair_needle(NeedleId(1), &record, nv.size) {
+                Ok(()) if !refused => {}
+                Err(VolumeError::NotRepaired(why)) if refused && why == "its TTL has passed" => {}
+                other => panic!("written {age} s ago: {other:?}, want refused: {refused}"),
+            }
         }
     }
 

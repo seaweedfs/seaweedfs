@@ -1025,6 +1025,10 @@ func (v *Volume) checkRepair(needleId NeedleId, needleBlob []byte, size Size, nv
 	if err := intact.ReadBytes(needleBlob, offset, size, version); err != nil {
 		return fmt.Errorf("%w: the other record is damaged, too: %v", ErrNotRepaired, err)
 	}
+	// The time of the write counts for the TTL, so the needle would come back.
+	if isNeedleTtlExpired(intact, time.Now()) {
+		return fmt.Errorf("%w: its TTL has passed", ErrNotRepaired)
+	}
 	record, err := needle.ReadNeedleBlob(v.DataBackend, offset, size, version)
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return fmt.Errorf("%w: the volume ends before its record, so nothing tells which version it was", ErrNotRepaired)
@@ -1058,6 +1062,9 @@ func (v *Volume) writeNeedleBlob(needleId NeedleId, needleBlob []byte, size Size
 		return err
 	}
 
+	if v.nm == nil || v.DataBackend == nil {
+		return fmt.Errorf("volume %d is closed", v.Id)
+	}
 	// nm.Put on a read-only volume fails only after the blob is appended to .dat.
 	if v.IsReadOnly() {
 		return fmt.Errorf("volume %d is read only", v.Id)

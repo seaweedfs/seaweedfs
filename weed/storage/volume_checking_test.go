@@ -17,6 +17,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 func TestScrubVolumeData(t *testing.T) {
@@ -974,6 +975,66 @@ func TestRepairNeedle(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRepairNeedleWithTtl(t *testing.T) {
+	for _, tc := range []struct {
+		age     time.Duration
+		refused string
+	}{{30 * time.Second, ""}, {90 * time.Second, "its TTL has passed"}} {
+		dir := t.TempDir()
+		v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+		if err != nil {
+			t.Fatalf("volume creation: %v", err)
+		}
+		defer v.Close()
+		written := time.Now().Add(-tc.age)
+		n := newRandomNeedle(1)
+		n.LastModified = uint64(written.Unix())
+		n.SetHasLastModifiedDate()
+		n.Ttl, _ = needle.ReadTTL("1m")
+		n.SetHasTtl()
+		if _, _, _, err := v.writeNeedle2(n, true, false, false); err != nil {
+			t.Fatal(err)
+		}
+		nv, _ := v.nm.Get(1)
+		record, err := v.ReadNeedleBlob(nv.Offset.ToActualOffset(), nv.Size)
+		if err != nil {
+			t.Fatal(err)
+		}
+		util.Uint64toBytes(record[types.NeedleHeaderSize+int(nv.Size)+needle.NeedleChecksumSize:], uint64(written.UnixNano()))
+		if _, err := v.DataBackend.WriteAt([]byte{^n.Data[0]}, nv.Offset.ToActualOffset()+types.NeedleHeaderSize+4); err != nil {
+			t.Fatal(err)
+		}
+
+		err = v.RepairNeedle(1, record, nv.Size)
+		if tc.refused == "" && err != nil || tc.refused != "" && (!errors.Is(err, ErrNotRepaired) || !strings.Contains(err.Error(), tc.refused)) {
+			t.Errorf("a needle with a TTL of 1m that was written %v ago: %v, want refused: %q", tc.age, err, tc.refused)
+		}
+	}
+}
+
+// A volume can be unmounted while a caller has a hold of it.
+func TestWriteNeedleBlobToAClosedVolume(t *testing.T) {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	if err != nil {
+		t.Fatalf("volume creation: %v", err)
+	}
+	if _, _, _, err := v.writeNeedle2(newRandomNeedle(1), true, false, false); err != nil {
+		t.Fatal(err)
+	}
+	nv, _ := v.nm.Get(1)
+	record, err := v.ReadNeedleBlob(nv.Offset.ToActualOffset(), nv.Size)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.Close()
+	for name, write := range map[string]func(types.NeedleId, []byte, types.Size) error{"repair": v.RepairNeedle, "write": v.WriteNeedleBlob} {
+		if err := write(1, record, nv.Size); err == nil || !strings.Contains(err.Error(), "closed") {
+			t.Errorf("%s: %v, want that the volume is closed", name, err)
+		}
 	}
 }
 
