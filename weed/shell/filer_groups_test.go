@@ -195,6 +195,36 @@ func TestVolumeFsckReadsEveryFilerGroup(t *testing.T) {
 	}
 }
 
+// lateFilerMaster has a filer in the group g2, and one in the default group from late on.
+type lateFilerMaster struct {
+	fakeDiscoveryServer
+	late time.Time
+}
+
+func (m *lateFilerMaster) ListClusterNodes(_ context.Context, req *master_pb.ListClusterNodesRequest) (*master_pb.ListClusterNodesResponse, error) {
+	resp := &master_pb.ListClusterNodesResponse{}
+	if req.AllFilerGroups {
+		resp.ClusterNodes = append(resp.ClusterNodes, &master_pb.ListClusterNodesResponse_ClusterNode{Address: "127.0.0.1:8802", FilerGroup: "g2"})
+	}
+	if time.Now().After(m.late) {
+		resp.ClusterNodes = append(resp.ClusterNodes, &master_pb.ListClusterNodesResponse_ClusterNode{Address: "127.0.0.1:8801"})
+	}
+	return resp, nil
+}
+
+func TestFilerDiscoveryWaitsWhileOtherGroupsHaveFilers(t *testing.T) {
+	wait := otherFilerGroupsWait
+	otherFilerGroupsWait = 0
+	t.Cleanup(func() { otherFilerGroupsWait = wait })
+	master := &lateFilerMaster{late: time.Now().Add(2 * time.Second)}
+	master.leader = startFakeDiscoveryMaster(t, master)
+	env, cancel := discoveryEnv(master.leader, 20*time.Second)
+	defer cancel()
+	if got := env.FilerAddress(); got != "127.0.0.1:8801" {
+		t.Fatalf("discovered %q, want the filer that the shell's group gets later", got)
+	}
+}
+
 func TestClusterPsListsEveryFilerGroup(t *testing.T) {
 	filerOf := func() string {
 		return string(startStubFiler(t, &stubFilerServer{entries: map[string]*filer_pb.Entry{}}).option.FilerAddress)

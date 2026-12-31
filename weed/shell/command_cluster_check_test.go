@@ -24,10 +24,14 @@ import (
 type pingMaster struct {
 	fsckIndexMaster
 	filer   string
+	filers  []*master_pb.ListClusterNodesResponse_ClusterNode // instead of filer
 	pingErr error
 }
 
 func (m *pingMaster) ListClusterNodes(context.Context, *master_pb.ListClusterNodesRequest) (*master_pb.ListClusterNodesResponse, error) {
+	if len(m.filers) > 0 {
+		return &master_pb.ListClusterNodesResponse{ClusterNodes: m.filers}, nil
+	}
 	return &master_pb.ListClusterNodesResponse{ClusterNodes: []*master_pb.ListClusterNodesResponse_ClusterNode{{Address: m.filer}}}, nil
 }
 
@@ -109,4 +113,24 @@ func TestClusterCheckFailsWhenACheckFails(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestClusterCheckOfAFilerInTwoGroups(t *testing.T) {
+	node := startConfigureReplicationTestVolumeServer(t, &pingVolumeServer{})
+	_, topology := configureReplicationTestEnv(node)
+	topology.DiskInfos = map[string]*master_pb.DiskInfo{"": {MaxVolumeCount: 8}}
+	a, b, c := startPingFiler(t, &pingFiler{}), startPingFiler(t, &pingFiler{}), startPingFiler(t, &pingFiler{})
+	leader := &pingMaster{fsckIndexMaster: fsckIndexMaster{topology: topology}, filers: []*master_pb.ListClusterNodesResponse_ClusterNode{
+		{Address: a}, {Address: b}, {Address: a, FilerGroup: "g1"}, {Address: c, FilerGroup: "g1"},
+	}}
+	leader.leader = startFakeDiscoveryMaster(t, leader)
+	env, cancel := discoveryEnv(leader.leader, 3*time.Second)
+	defer cancel()
+
+	var out bytes.Buffer
+	require.NoError(t, (&commandClusterCheck{}).Do(nil, env, &out), out.String())
+	for _, pair := range [][2]string{{a, b}, {b, a}, {a, c}, {c, a}} {
+		assert.Contains(t, out.String(), fmt.Sprintf("checking filer %s to %s ... ok", pair[0], pair[1]))
+	}
+	assert.NotContains(t, out.String(), fmt.Sprintf("checking filer %s to %s ", b, c))
 }
