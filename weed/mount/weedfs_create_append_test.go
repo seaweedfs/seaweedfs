@@ -321,6 +321,21 @@ func TestExclusiveCreateWhoseNameIsFreeAgain(t *testing.T) {
 	}
 }
 
+// Another program here has the new log open too. What each of them could do with the file
+// made here, it could with the other client's.
+func TestTwoOpensOfANewFileThatAnotherClientMade(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	fake := attachAppendFiler(t, wfs)
+	peer := peerLog(nil)
+	fake.stored = proto.Clone(peer).(*filer_pb.Entry)
+	fh := openNewLog(t, wfs, syscall.O_CREAT|syscall.O_RDWR|syscall.O_APPEND, ownRecord)
+	wfs.fhMap.AcquireFileHandle(wfs, fh.inode, nil, 0, 0, true)
+	if code := flushNewLog(wfs, fh); code != fuse.OK {
+		t.Fatalf("flush = %v, want OK", code)
+	}
+	wantAppendedTo(t, fh, fake, peer, len(ownRecord))
+}
+
 // The filer does not append the records to the other client's file. The flush fails,
 // and the next one starts over: it appends them, or creates the file if the name is
 // free. After a write that is no append it is refused, and the file stays as it is.
@@ -458,6 +473,14 @@ func TestCreateThatDoesNotAppendToAnotherClientsFile(t *testing.T) {
 		{"an open without O_APPEND", syscall.O_CREAT | syscall.O_WRONLY, peerLog(nil), nil},
 		{"an open with O_TRUNC, over a file with another mode", newLogFlags | syscall.O_TRUNC, peerLog(nil), nil},
 		{"an open with O_EXCL", newLogFlags | syscall.O_EXCL, peerLog(nil), nil},
+		{"an open for reading as well, of a file that the user may only write", syscall.O_CREAT | syscall.O_RDWR | syscall.O_APPEND, someoneElses(0o622), nil},
+		{"another open here, which that file's mode may not admit", newLogFlags, peerLog(func(e *filer_pb.Entry) { e.Attributes.FileMode = 0o600 }), func(_ *testing.T, wfs *WFS, fh *FileHandle, _ *appendFiler) {
+			fh.UpdateEntry(func(e *filer_pb.Entry) { e.Attributes.FileMode = 0o666 })
+			wfs.fhMap.AcquireFileHandle(wfs, fh.inode, nil, 0, 0, true)
+		}},
+		{"another open here, of a file of someone else", newLogFlags, someoneElses(0o666), func(_ *testing.T, wfs *WFS, fh *FileHandle, _ *appendFiler) {
+			wfs.fhMap.AcquireFileHandle(wfs, fh.inode, nil, 0, 0, true)
+		}},
 		{"a write without O_APPEND", newLogFlags, peerLog(nil), func(t *testing.T, wfs *WFS, fh *FileHandle, _ *appendFiler) {
 			writeAtEnd(t, wfs, fh, syscall.O_WRONLY, laterRecord)
 		}},

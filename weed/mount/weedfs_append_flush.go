@@ -202,7 +202,7 @@ func (wfs *WFS) appendsTo(fh *FileHandle, base *filer_pb.Entry) bool {
 // those that a program has set through the handle (pendingAttrs).
 //
 // Any other create counts on the file being its own and stays refused, as with O_EXCL.
-// So does one whose open, chmod or chown would have failed on that file, and one with
+// So does one whose opens, chmod or chown would have failed on that file, and one with
 // a send whose answer was lost: what is there may be that send, with another client's
 // change since. The caller holds the handle's and the publication's locks.
 func (wfs *WFS) joinCreatedFile(ctx context.Context, fh *FileHandle, dir, name string, commit *commitBudget, publication *contentPublication, refusal error) (handled bool, err error) {
@@ -236,6 +236,15 @@ func (wfs *WFS) joinCreatedFile(ctx context.Context, fh *FileHandle, dir, name s
 	const owners = fuse.FATTR_MODE | fuse.FATTR_UID | fuse.FATTR_GID
 	pending := fh.pendingAttrs
 	if pending&owners != 0 && opener.Uid != 0 && opener.Uid != stored.Attributes.Uid {
+		return false, nil
+	}
+	is, made := stored.Attributes, own.Attributes
+	if fh.createFlags&o_ACCMODE != syscall.O_WRONLY && !hasAccess(opener.Uid, opener.Gid, is.Uid, is.Gid, is.FileMode, fuse.R_OK) {
+		return false, nil
+	}
+	// The owner and the mode of the file made here admitted the other opens: that
+	// file must admit them all as well.
+	if wfs.fhMap.hasOtherOpen(fh) && (pending&owners != 0 || is.Uid != made.Uid || is.Gid != made.Gid || made.FileMode&^is.FileMode&0o777 != 0) {
 		return false, nil
 	}
 	glog.V(1).Infof("content flush %s: another client has made this file since the open, appending to it", path)

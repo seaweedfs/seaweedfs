@@ -297,6 +297,18 @@ func (i *FileHandleToInode) hasAppendOpen(fh *FileHandle) bool {
 	return false
 }
 
+// hasOtherOpen reports whether fh has an open besides the one that made it.
+func (i *FileHandleToInode) hasOtherOpen(fh *FileHandle) bool {
+	i.RLock()
+	defer i.RUnlock()
+	for open := range fh.fhs {
+		if open != fh.fh {
+			return true
+		}
+	}
+	return false
+}
+
 func (i *FileHandleToInode) ReleaseByHandle(fh FileHandleId) *FileHandle {
 	i.Lock()
 	defer i.Unlock()
