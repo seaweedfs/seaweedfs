@@ -743,6 +743,11 @@ func (s3a *S3ApiServer) latestDemotion(bucket, object, skip string, nowNs int64)
 	}
 }
 
+// latestVersionPointerKeys are what a .versions directory records of the latest version.
+var latestVersionPointerKeys = []string{s3_constants.ExtLatestVersionIdKey, s3_constants.ExtLatestVersionFileNameKey,
+	s3_constants.ExtLatestVersionSizeKey, s3_constants.ExtLatestVersionMtimeKey, s3_constants.ExtLatestVersionETagKey,
+	s3_constants.ExtLatestVersionOwnerKey, s3_constants.ExtLatestVersionIsDeleteMarker, s3_constants.ExtLatestVersionStorageClassKey}
+
 // suspendedNullFinalize makes the null version a routed PUT writes at the
 // regular path current in the same transaction, so a conditional delete under
 // that lock sees either the prior latest or the new null version, never the new
@@ -759,13 +764,11 @@ func (s3a *S3ApiServer) suspendedNullFinalize(bucket, object string) []*filer_pb
 	}
 	mutations = append(mutations,
 		&filer_pb.ObjectMutation{
-			Type:        filer_pb.ObjectMutation_PATCH_EXTENDED,
-			Directory:   vdir,
-			Name:        vname,
-			SetExtended: map[string][]byte{s3_constants.ExtNullVersionIsLatestKey: []byte("true")},
-			DeleteExtended: []string{s3_constants.ExtLatestVersionIdKey, s3_constants.ExtLatestVersionFileNameKey,
-				s3_constants.ExtLatestVersionSizeKey, s3_constants.ExtLatestVersionMtimeKey, s3_constants.ExtLatestVersionETagKey,
-				s3_constants.ExtLatestVersionOwnerKey, s3_constants.ExtLatestVersionIsDeleteMarker, s3_constants.ExtLatestVersionStorageClassKey},
+			Type:           filer_pb.ObjectMutation_PATCH_EXTENDED,
+			Directory:      vdir,
+			Name:           vname,
+			SetExtended:    map[string][]byte{s3_constants.ExtNullVersionIsLatestKey: []byte("true")},
+			DeleteExtended: latestVersionPointerKeys,
 		})
 	// The key "<object>.versions/v_null" has its object there. Without an answer
 	// the marker stays, which the null version at the regular path outranks.
