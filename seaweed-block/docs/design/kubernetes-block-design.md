@@ -220,13 +220,13 @@ The volume computes whether it may become primary; blockmaster decides; only the
 
 **A current primary that does not answer is unknown, not failed.** When its status cannot be read while its heartbeats arrive and it is acceptable (its slot is ready, eligible and not withdrawn; its server is reachable, eligible and not below the cluster's format level), blockmaster does not reassign on either path, however ready the survivors: the primary may still be serving. Two things move the line automatically, and the fencing round decides on both: a primary that answers not ready, or is not acceptable, once its boot grace is over, and a primary that is lost (see Detection). Otherwise, as when a round cannot decide, failover is a manual admin action in this release; a `best_effort` volume is refused there too and waits for its primary. The admin's failover of an unreachable primary (no fresh, reachable heartbeat) is decided on the fencing round, at any replica count: every other replica is fenced at N+1, the target must hold the highest fenced end and be ready, and the line carries basis Fenced; a round that publishes nothing leaves the fence pending, and the line's own primary is continued at N+1 when it answers ready again. The round stops the old primary's writes, not its reads: confirm the old node is off or cut from its clients first.
 
-**What blocks a promotion:** any engine reason above; a current primary whose status cannot be read while its heartbeats arrive and it is acceptable; `unhealthy_reason` set or withdrawn; an unreachable or ineligible server; boot grace still holding; a current primary whose probe is ready; a snapshot rejected for slot count; slots that changed while the probe ran.
+**What blocks a promotion:** any engine reason above; a current primary whose status cannot be read while its heartbeats arrive and it is acceptable; `unhealthy_reason` set or withdrawn; an unreachable or ineligible server; boot grace still holding; a current primary that blockmaster has not heard since it started or resumed, until the freshness window is over; a current primary whose probe is ready; a snapshot rejected for slot count; slots that changed while the probe ran.
 
 ```mermaid
 stateDiagram-v2
   [*] --> Serving: assignment at epoch N
   Serving --> Suspect: heartbeat expired or unhealthy_reason
-  Suspect --> Serving: boot grace holds, or current primary probes ready
+  Suspect --> Serving: boot grace holds, current primary probes ready, or no report of it yet since blockmaster started or resumed (inside the window)
   Suspect --> Blocked: no promotion-ready candidate
   Blocked --> Suspect: next product tick
   Suspect --> Reassigned: candidate chosen, IntentReassign

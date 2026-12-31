@@ -38,7 +38,10 @@ type ReplicaCandidate struct {
 	PlannedMoveAllowed bool
 	Eligible           bool
 	Withdrawn          bool
-	EvidenceScore      uint64
+	// Unheard: the snapshot has no fresh report of this slot (the current
+	// primary's placeholder), so the flags above say nothing about it.
+	Unheard       bool
+	EvidenceScore uint64
 	// Incarnation identifies the reporting volume process; it changes
 	// on every process start. Empty from older volume binaries.
 	Incarnation string

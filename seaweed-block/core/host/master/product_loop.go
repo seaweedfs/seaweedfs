@@ -460,7 +460,18 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 			h.holdCreating(vol, why)
 			return out
 		}
-		currentAcceptable := candidateAcceptableForPromotionGate(vol.Slots[currentIdx], serverIndex) && h.placementEligible(vol.Slots[currentIdx].ServerID)
+		// The snapshot is older than this decision, more so after the probe.
+		refresh := func() bool {
+			server, ok := h.refreshCurrentSlot(vol.VolumeID, &vol.Slots[currentIdx])
+			if ok {
+				out.server, servers = &server, map[string]authority.ServerObservation{server.ServerID: server}
+			}
+			return ok
+		}
+		if vol.Slots[currentIdx].Unheard {
+			refresh()
+		}
+		currentAcceptable := candidateAcceptableForPromotionGate(vol.Slots[currentIdx], servers) && h.placementEligible(vol.Slots[currentIdx].ServerID)
 		// A fencing round fenced survivors above this line and nothing was
 		// published: they refuse the primary at its epoch (and may no longer
 		// look ready), so heal before anything else while it is acceptable.
@@ -486,6 +497,13 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 		// runs a fencing round or records too-few, never a direct
 		// reassignment (that needs the primary's own not-ready answer).
 		lost := h.primaryLostAt(vol.VolumeID, vol.Authority.ReplicaID, vol.Authority.Epoch)
+		// No fresh report of the primary's slot is not yet a loss: a master
+		// that just started or resumed often hears the survivors first.
+		if vol.Slots[currentIdx].Unheard && !lost {
+			closeCandidates(vol)
+			h.log.Printf("blockmaster: promotion gate volume=%s current=%s: no report of its slot yet: kept until it reports, or is silent for the freshness window", vol.VolumeID, vol.Authority.ReplicaID)
+			return out
+		}
 		if currentAcceptable && !lost && !readyCandidate {
 			return out
 		}
@@ -507,13 +525,9 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 		// cuts it off from its replicas while it starts.
 		replaceWanted := !currentAcceptable || (result.CurrentKnown && !result.Current.Ready) || lost
 		bootGrace := replaceWanted && !lost && h.primaryBootGraceHoldsNow(vol.VolumeID, vol.Authority.ReplicaID)
-		// The snapshot is older than the probe. Read after the grace, which a
-		// ready report ends.
-		if !currentAcceptable && !lost && !bootGrace {
-			if server, ok := h.refreshCurrentSlot(vol.VolumeID, &vol.Slots[currentIdx]); ok {
-				replaceWanted = result.CurrentKnown && !result.Current.Ready
-				out.server, servers = &server, map[string]authority.ServerObservation{server.ServerID: server}
-			}
+		// Read after the grace, which a ready report ends.
+		if !currentAcceptable && !lost && !bootGrace && refresh() {
+			replaceWanted = result.CurrentKnown && !result.Current.Ready
 		}
 		replacing := replaceWanted && !bootGrace
 		// decision names, on the gate's line, the branch this tick took, so a
@@ -1639,6 +1653,12 @@ func answerOf(result PromotionProbeResult, ok bool) *PromotionProbeResult {
 // no candidate is enabled (the controller reassigns only to an enabled
 // slot), and the wait is visible.
 func (h *Host) holdCreating(vol *authority.VolumeTopologySnapshot, why string) {
+	closeCandidates(vol)
+	h.noteCreating(vol.VolumeID, vol.Authority.ReplicaID, why)
+}
+
+// closeCandidates leaves the controller no replica to move the volume to.
+func closeCandidates(vol *authority.VolumeTopologySnapshot) {
 	for si := range vol.Slots {
 		slot := &vol.Slots[si]
 		if slot.ReplicaID == vol.Authority.ReplicaID {
@@ -1648,7 +1668,6 @@ func (h *Host) holdCreating(vol *authority.VolumeTopologySnapshot, why string) {
 		slot.PromotionEvidence = adapter.PrimaryEvidence{}
 		slot.PlannedMoveAllowed = false
 	}
-	h.noteCreating(vol.VolumeID, vol.Authority.ReplicaID, why)
 }
 
 // noteCreating makes the hold of a creating volume visible.

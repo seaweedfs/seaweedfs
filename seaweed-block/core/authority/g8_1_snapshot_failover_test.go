@@ -54,9 +54,15 @@ func TestG8_1_BuildSnapshot_ExistingAuthorityLineAllowsDegradedFailoverInput(t *
 	if r1.Reachable || r1.ReadyForPrimary || r1.Eligible || r1.DataAddr != "data-r1" || r1.CtrlAddr != "ctrl-r1" {
 		t.Fatalf("stale current replica should be an unreachable placeholder, got %+v", r1)
 	}
+	if !r1.Unheard {
+		t.Fatalf("the placeholder does not say that the replica is not heard: %+v", r1)
+	}
 	r2, ok := candidateByReplica(v, "r2")
 	if !ok || !r2.Reachable || !r2.ReadyForPrimary || !r2.Eligible || r2.DataAddr == "" || r2.CtrlAddr == "" {
 		t.Fatalf("fresh replica must remain acceptable failover candidate, got ok=%v slot=%+v", ok, r2)
+	}
+	if r2.Unheard {
+		t.Fatalf("a replica that reported reads as not heard: %+v", r2)
 	}
 	if !v.Authority.Assigned || v.Authority.ReplicaID != "r1" || v.Authority.Epoch != 1 {
 		t.Fatalf("snapshot must carry current authority basis for failover stale-resistance, got %+v", v.Authority)
