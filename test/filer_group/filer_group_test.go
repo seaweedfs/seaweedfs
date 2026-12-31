@@ -242,7 +242,15 @@ func TestFilerGroups(t *testing.T) {
 		}
 	})
 
+	oldObject := func(t *testing.T, group string) {
+		s := c.of(group)[0]
+		put(t, s, "old/a.jpg", "old")
+		waitFor(t, c, group, "old/a.jpg", "old") // the gateway may use another filer of the group
+		backdate(t, s, "/buckets/"+bucket+"/old", "a.jpg")
+	}
+
 	t.Run("bucket quota by an admin script", func(t *testing.T) {
+		oldObject(t, "east") // for the lifecycle test, as east becomes read only
 		large := make([]byte, 3<<20)
 		_, _ = rand.Read(large) // or it is compressed below the quota
 		put(t, c.of("east")[0], "large.bin", string(large))
@@ -278,9 +286,7 @@ func TestFilerGroups(t *testing.T) {
 				}}},
 			})
 			require.NoError(t, err)
-			put(t, s, "old/a.jpg", "old")
-			waitFor(t, c, group, "old/a.jpg", "old") // the gateway may use another filer of the group
-			backdate(t, s, "/buckets/"+bucket+"/old", "a.jpg")
+			oldObject(t, group)
 		}
 		// No rule in east, whose object of the same name stays.
 		run := c.runJobs("s3_lifecycle")
@@ -295,6 +301,7 @@ func TestFilerGroups(t *testing.T) {
 			waitGone(t, c.of(group), "old/a.jpg")
 			waitFor(t, c, group, "cat.jpg", contentOf(group, "cat.jpg"))
 		}
+		waitFor(t, c, "east", "old/a.jpg", "old")
 	})
 
 	t.Run("volume jobs run once", func(t *testing.T) {

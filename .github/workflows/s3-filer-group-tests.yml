@@ -48,7 +48,7 @@ jobs:
         working-directory: .
         run: |
           go build -o "$RUNNER_TEMP/weed" ./weed
-          WEED_BINARY="$RUNNER_TEMP/weed" go test -v -timeout=15m ./test/filer_group
+          WEED_BINARY="$RUNNER_TEMP/weed" go test -v -count=1 -timeout=15m ./test/filer_group
 
   s3-filer-group-tests:
     name: S3 Filer Group Integration Tests
