@@ -10,6 +10,7 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -114,6 +115,9 @@ func TestHeadBucketSeparatesLookupFailureFromMissingBucket(t *testing.T) {
 
 			if rr.Code != tc.wantCode {
 				t.Fatalf("status = %d, want %d: %s", rr.Code, tc.wantCode, rr.Body.String())
+			}
+			if tc.wantCode == http.StatusOK && rr.Header().Get(s3err.BucketRegionHeader) != "us-east-1" {
+				t.Fatalf("region = %q, want the one of GetBucketLocation", rr.Header().Get(s3err.BucketRegionHeader))
 			}
 			// HEAD returns the status without an XML error body, including for
 			// lookup failures and missing buckets.
