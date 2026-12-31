@@ -62,6 +62,8 @@ func TestPutObjectAclPermissions(t *testing.T) {
 		{name: "admin sets public-read", account: AccountAdmin.Id, action: "Admin", acl: "public-read", status: http.StatusOK},
 		{name: "iam policy allow", account: owner, policy: "iam-allow", acl: "private", status: http.StatusOK},
 		{name: "bucket policy allow", account: owner, policy: "bucket-allow", acl: "private", status: http.StatusOK},
+		{name: "bucket policy allows an anonymous owner", account: AccountAnonymous.Id, policy: "bucket-allow", acl: "public-read", status: http.StatusOK},
+		{name: "anonymous owner without a policy denied", account: AccountAnonymous.Id, acl: "public-read", status: http.StatusForbidden},
 		{name: "iam policy explicit deny", account: owner, action: "WriteAcp:acl-bucket", policy: "iam-deny", acl: "private", status: http.StatusForbidden},
 		{name: "bucket policy explicit deny", account: owner, action: "WriteAcp:acl-bucket", policy: "bucket-deny", acl: "private", status: http.StatusForbidden},
 		{name: "retired owner private", account: AccountAdmin.Id, action: "Admin", acl: "private", retiredOwner: true, status: http.StatusOK},
@@ -94,6 +96,10 @@ func TestPutObjectAclPermissions(t *testing.T) {
 				delete(filer.entry.Extended, s3_constants.ExtAmzOwnerKey)
 			case "empty":
 				filer.entry.Extended[s3_constants.ExtAmzOwnerKey] = []byte{}
+			}
+			anonymous := tt.account == AccountAnonymous.Id
+			if anonymous {
+				filer.entry.Extended[s3_constants.ExtAmzOwnerKey] = []byte(tt.account)
 			}
 			s3a := newHeadBucketTestServer(t, filer)
 			s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
@@ -135,7 +141,9 @@ func TestPutObjectAclPermissions(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPut, "http://s3/"+bucket+"/"+object+"?acl", strings.NewReader(tt.body))
 			req = mux.SetURLVars(req, map[string]string{"bucket": bucket, "object": object})
 			req.Header.Set(s3_constants.AmzCannedAcl, tt.acl)
-			signRoutingTestRequest(t, req, tt.body, "s3")
+			if !anonymous {
+				signRoutingTestRequest(t, req, tt.body, "s3")
+			}
 			// The signing helper replaces the body; restore the bodyless shape
 			// a real HTTP request has so it is not mistaken for an empty XML ACL.
 			if tt.body == "" {
@@ -155,7 +163,7 @@ func TestPutObjectAclPermissions(t *testing.T) {
 			require.NotNil(t, update)
 			require.Equal(t, "/buckets/acl-bucket/allowed", update.Directory)
 			wantOwner := owner
-			if tt.ownerMetadata != "" {
+			if tt.ownerMetadata != "" || anonymous {
 				// Admins keep the existing fallback that establishes them as
 				// owner of objects without stored owner metadata.
 				wantOwner = tt.account

@@ -1747,6 +1747,15 @@ func (iam *IdentityAccessManagement) isAnonymousRequest(r *http.Request) bool {
 // those. It has no permissions of its own: a bucket policy has to allow what it does.
 var everyone = &Identity{Name: s3_constants.AccountAnonymousId, Account: &AccountAnonymous}
 
+// ifAllowedToEveryone returns everyone if that is the caller of the request and the policy
+// of the bucket allows it, and nil otherwise.
+func (iam *IdentityAccessManagement) ifAllowedToEveryone(r *http.Request, action Action) *Identity {
+	if anyone := iam.asEveryone(r); anyone != nil && iam.authorizeRequest(r, anyone, action) == s3err.ErrNone {
+		return anyone
+	}
+	return nil
+}
+
 // asEveryone returns everyone for an anonymous request on a bucket with a policy, and
 // nil for any other request. The policy itself is for identities only, as in AWS.
 func (iam *IdentityAccessManagement) asEveryone(r *http.Request) *Identity {
@@ -1911,7 +1920,7 @@ func (iam *IdentityAccessManagement) authOrPublic(f http.HandlerFunc, action Act
 					return
 				}
 			}
-		} else if anyone := iam.asEveryone(r); anyone != nil && iam.authorizeRequest(r, anyone, action) == s3err.ErrNone {
+		} else if anyone := iam.ifAllowedToEveryone(r, action); anyone != nil {
 			identity, errCode = anyone, s3err.ErrNone
 		}
 		errCode = iam.refineDenialForBucketName(r, identity, errCode)
@@ -1945,7 +1954,7 @@ func (iam *IdentityAccessManagement) AuthPostPolicy(f http.HandlerFunc, action A
 
 		// Special handling for PostPolicy: if AccessDenied (likely because Anonymous to private bucket)
 		// AND it looks like a PostPolicy request, allow it to proceed to handler for verification.
-		if errCode == s3err.ErrAccessDenied {
+		if errCode == s3err.ErrAccessDenied || identity == everyone {
 			if authType == authTypeAnonymous &&
 				r.Method == http.MethodPost &&
 				strings.Contains(r.Header.Get("Content-Type"), "multipart/form-data") {
@@ -2239,6 +2248,9 @@ func multipartListingAction(r *http.Request, action Action) Action {
 func (iam *IdentityAccessManagement) authRequestWithAuthType(r *http.Request, action Action) (*Identity, s3err.ErrorCode, authType) {
 	identity, s3Err, reqAuthType := iam.authenticateRequestInternal(r)
 	if s3Err != s3err.ErrNone {
+		if anyone := iam.ifAllowedToEveryone(r, action); anyone != nil {
+			return anyone, s3err.ErrNone, reqAuthType
+		}
 		return identity, s3Err, reqAuthType
 	}
 	return identity, iam.authorizeRequest(r, identity, action), reqAuthType

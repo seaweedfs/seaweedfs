@@ -72,18 +72,20 @@ func TestAnonymousRequestAllowedByBucketPolicy(t *testing.T) {
 	}
 }
 
-// The end of the policy ends what it allowed to everyone, and no other change does.
+// The end of the policy ends the requests that it allowed to everyone, and no other
+// change does. Those are requests that authentication admits, so not reads of an object,
+// which the handler authorizes on the object.
 func TestAbortAnonymousRequestsOfARemovedPolicy(t *testing.T) {
 	iam := newRevokeIAM(t, revokeIdentity("bob", revokeKeyB, revokeSecretB, "Read"))
 	iam.policyEngine = NewBucketPolicyEngine()
 	for _, bucket := range []string{"bkt", "other"} {
 		require.NoError(t, iam.policyEngine.engine.SetBucketPolicy(bucket,
-			`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::`+bucket+`/*"}]}`))
+			`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObjectTagging","Resource":"arn:aws:s3:::`+bucket+`/*"}]}`))
 	}
 	started := make(chan struct{}, 2)
 	base := serveRevokeS3(t, started, authRead(iam))
-	revoked := download(t, base+"/bkt/object", "", "")
-	kept := download(t, base+"/other/object", "", "")
+	revoked := download(t, base+"/bkt/object?tagging", "", "")
+	kept := download(t, base+"/other/object?tagging", "", "")
 	waitStarted(t, started, 2)
 
 	require.NoError(t, iam.policyEngine.DeleteBucketPolicy("bkt"))
