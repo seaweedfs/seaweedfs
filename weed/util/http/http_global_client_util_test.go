@@ -239,6 +239,38 @@ func TestFetchOfATruncatedChunk(t *testing.T) {
 	}
 }
 
+// The token of the first request can expire before the range is asked for. The read then
+// starts again with a new one.
+func TestFetchOfATruncatedChunkWithAnExpiredToken(t *testing.T) {
+	needle := testPayload(300 << 10)
+	const size = 100 << 10
+
+	for name, p := range map[string]readPath{
+		"into a buffer": {isFullChunk: true},
+		"as a stream":   {isFullChunk: true, isGzipped: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			forgetUnreachable(t)
+			hedgeDelays(t, time.Minute, time.Minute)
+			server := newChunkServer(t, func(n int32, w http.ResponseWriter, r *http.Request) {
+				if n == 2 {
+					http.Error(w, "wrong jwt", http.StatusUnauthorized)
+					return
+				}
+				stored(readPath{body: needle}, needle)(n, w, r)
+			})
+
+			got, _, err := fetch(context.Background(), p, size, []string{server.url()}, nil)
+			if err != nil || !bytes.Equal(got, needle[:size]) {
+				t.Fatalf("got %d bytes, %v; want the chunk", len(got), err)
+			}
+			if n := server.requests.Load(); n != 4 {
+				t.Fatalf("%d requests, want 4", n)
+			}
+		})
+	}
+}
+
 func TestReadErrorsCarryTheServerMessage(t *testing.T) {
 	InitGlobalHttpClient()
 

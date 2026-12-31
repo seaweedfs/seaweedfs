@@ -476,9 +476,8 @@ func readUrlAsStream(ctx context.Context, fileUrl, jwt string, cipherKey []byte,
 
 	contentEncoding := r.Header.Get("Content-Encoding")
 	if isFullChunk && size > 0 && r.ContentLength > int64(size) && contentEncoding == "" {
-		// a truncated chunk, see readUrlDirectToBuffer
 		r.Body.Close()
-		return readUrlAsStream(ctx, fileUrl, jwt, nil, false, false, offset, size, fn, progress)
+		return readTruncatedChunk(ctx, fileUrl, jwt, offset, size, fn, progress)
 	}
 
 	var raw io.Reader = r.Body
@@ -533,6 +532,19 @@ func readUrlAsStream(ctx context.Context, fileUrl, jwt string, cipherKey []byte,
 		}
 	}
 
+}
+
+// readTruncatedChunk asks for a chunk as a range, once the answer to a request
+// for all of its needle turned out to be longer. Whether a needle is damaged is
+// known only at its end, but a range is checked before it is sent.
+func readTruncatedChunk(ctx context.Context, fileUrl, jwt string, offset int64, size int, fn func(data []byte), progress *chunkProgress) (retryable bool, err error) {
+	retryable, err = readUrlAsStream(ctx, fileUrl, jwt, nil, false, false, offset, size, fn, progress)
+	var statusErr *HTTPStatusError
+	if errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusUnauthorized {
+		// the first request was let in, so the token has expired since
+		retryable = true
+	}
+	return retryable, err
 }
 
 func readEncryptedUrl(ctx context.Context, fileUrl, jwt string, cipherKey []byte, isContentCompressed bool, isFullChunk bool, offset int64, size int, fn func(data []byte), progress *chunkProgress) (bool, error) {
@@ -1035,11 +1047,9 @@ func readUrlDirectToBuffer(ctx context.Context, fileUrl, jwt string, buffer []by
 		return 0, retryable, statusErrorOf(fileUrl, r)
 	}
 
-	// The needle of a truncated chunk goes on behind it, and whether it is
-	// damaged is known only at its end. A range is checked before it is sent.
 	readRange := func() (n int, retryable bool, err error) {
 		r.Body.Close()
-		retryable, err = readUrlAsStream(ctx, fileUrl, jwt, nil, false, false, 0, len(buffer), func(data []byte) {
+		retryable, err = readTruncatedChunk(ctx, fileUrl, jwt, 0, len(buffer), func(data []byte) {
 			n += copy(buffer[n:], data)
 		}, progress)
 		if err == nil && n < len(buffer) {
