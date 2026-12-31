@@ -151,12 +151,14 @@ func percentDecoded(pattern string, unescape func(string) (string, error)) []str
 // versions are those of the request. expand returns the value of a policy variable.
 func CopySourcePatterns(operator string, values, versions []string, expand func(string) string) []string {
 	like := strings.Contains(operator, "Like") || strings.Contains(operator, "Arn")
+	ignoreCase := strings.Contains(operator, "IgnoreCase")
 	matchesVersion := func(pattern string) bool {
 		return slices.ContainsFunc(versions, func(version string) bool {
 			if like {
-				return wildcard.MatchesExpandedWildcard(pattern, PolicyVariableRegex, expand, version, false)
+				return wildcard.MatchesExpandedWildcard(pattern, PolicyVariableRegex, expand, version, ignoreCase)
 			}
-			return expand(pattern) == version
+			expanded := expand(pattern)
+			return expanded == version || ignoreCase && strings.EqualFold(expanded, version)
 		})
 	}
 	patterns := make([]string, 0, len(values))
