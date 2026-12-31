@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -239,9 +240,9 @@ func (c *commandVolumeScrub) repairNeedles(writer io.Writer, maxParallelization 
 					err = fmt.Errorf("repair volume %d on %s: %w", vid, addr, err)
 				}
 				for _, n := range left {
-					if len(n.reasons) != 0 {
-						fmt.Fprintf(writer, "\tneedle %s: %s\n", types.NeedleId(n.NeedleId).FileId(vid), strings.Join(n.reasons, ", "))
-					}
+					// those that were not tried after the error above have no reason
+					reasons := cmp.Or(strings.Join(n.reasons, ", "), "not repaired")
+					fmt.Fprintf(writer, "\tneedle %s: %s\n", types.NeedleId(n.NeedleId).FileId(vid), reasons)
 				}
 				return err
 			})

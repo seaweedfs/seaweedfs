@@ -397,7 +397,9 @@ func TestVolumeScrubRepair(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "the volume takes no needle") || !strings.Contains(err.Error(), "read only") || read(replicas[0], 6) != "damaged" {
 		t.Errorf("-repair of a volume that is read-only: %v", err)
 	}
-	if !strings.Contains(refused.String(), "volume 5 on "+nodes[0].Id+": repaired 0 of 4 damaged needles") {
+	_, left, _ := strings.Cut(refused.String(), "volume 5 on "+nodes[0].Id+": repaired 0 of 4 damaged needles\n")
+	left, _, _ = strings.Cut(left, "volume 5 on ")
+	if strings.Count(left, "\tneedle 5,") != 4 {
 		t.Errorf("-repair of a volume that is read-only does not tell what is left: %s", refused.String())
 	}
 	for _, args := range [][]string{{"-repair", "-markBrokenReadonly"}, {"-repair", "-mode", "index"}} {
