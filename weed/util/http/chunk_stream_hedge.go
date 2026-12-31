@@ -226,6 +226,7 @@ func StreamChunk(ctx context.Context, urls []string, selectJwt func() string, ci
 					patience = chunkReadAnswerDelay // it is quiet already
 				}
 				a.want, a.compares = checksumAgain(attemptCtx, passed.url, jwt, passed.N, patience)
+				jwt = selectJwt() // the other one may have expired
 				mu.Lock()
 				a.waits, a.started = false, time.Now()
 				progress.arrived()

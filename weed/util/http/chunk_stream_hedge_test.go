@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -860,5 +862,30 @@ func TestStreamChunkComparesWithTheReplicaThatSentTheBeginning(t *testing.T) {
 	got := stream(context.Background(), readPath{isFullChunk: true}, len(payload), first.url(), live.url())
 	if !errors.Is(got.err, ErrReplicasDiffer) {
 		t.Fatalf("got %d of %d bytes, %v", len(got.data), len(payload), got.err)
+	}
+}
+
+// Reading the beginning again takes time, and the token of that request may not outlive it.
+func TestStreamChunkTakesANewTokenAfterTheChecksum(t *testing.T) {
+	shortStreamDelays(t, 5*time.Second)
+	payload, _ := largeChunk()
+	var token atomic.Int32
+	first := newChunkServer(t, func(n int32, w http.ResponseWriter, r *http.Request) {
+		if n > 1 {
+			token.Add(1)
+		}
+		breaksOff(payload, len(payload)/2)(n, w, r)
+	})
+	next := newChunkServer(t, func(n int32, w http.ResponseWriter, r *http.Request) {
+		if want := security.AuthorizationValue(security.EncodedJwt(fmt.Sprint(token.Load()))); r.Header.Get("Authorization") != want {
+			http.Error(w, "expired", http.StatusUnauthorized)
+			return
+		}
+		answers(payload, false)(n, w, r)
+	})
+	var got bytes.Buffer
+	_, _, err := StreamChunk(context.Background(), []string{first.url(), next.url()}, func() string { return fmt.Sprint(token.Load()) }, nil, false, true, 0, len(payload), &Streamed{}, got.Write)
+	if err != nil || !bytes.Equal(got.Bytes(), payload) {
+		t.Fatalf("got %d of %d bytes, %v", got.Len(), len(payload), err)
 	}
 }
