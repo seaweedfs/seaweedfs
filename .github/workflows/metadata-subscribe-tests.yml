@@ -67,7 +67,7 @@ jobs:
         echo "============================================"
         
         # Run tests with verbose output
-        go test -v -timeout=${{ env.TEST_TIMEOUT }} ./...
+        go test -v -count=1 -timeout=${{ env.TEST_TIMEOUT }} ./...
         
         echo "============================================"
         echo "Metadata Subscribe integration tests completed"

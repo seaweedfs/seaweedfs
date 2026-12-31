@@ -55,4 +55,4 @@ jobs:
         id: go
 
       - name: Run plugin worker tests
-        run: go test -v ./${{ matrix.path }}
+        run: go test -v -count=1 ./${{ matrix.path }}

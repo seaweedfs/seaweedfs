@@ -58,7 +58,7 @@ jobs:
         # "volume growth in progress".
         run: |
           export WEED_BINARY=$(go env GOPATH)/bin/weed
-          go test -v -timeout=8m ./test/master_cold_start/...
+          go test -v -count=1 -timeout=8m ./test/master_cold_start/...
 
       - name: Collect server logs on failure
         if: failure()
