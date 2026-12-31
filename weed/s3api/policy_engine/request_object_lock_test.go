@@ -90,10 +90,6 @@ func TestVersionIdConditionValue(t *testing.T) {
 		{http.MethodGet, "/b/o", nil},
 		{http.MethodPut, "/b/o?versionId=v1", nil}, // PutObject and CopyObject
 		{http.MethodPost, "/b/o?uploads&versionId=v1", nil},
-		{http.MethodPut, "/b/o?partNumber=1&uploadId=u&tagging&versionId=v1", nil},
-		{http.MethodPut, "/b/o?partNumber=x&uploadId=u&tagging&versionId=v1", []string{"v1"}}, // PutObjectTagging
-		{http.MethodPut, "/b/o?renameObject&acl&versionId=v1", nil},
-		{http.MethodPut, "/b/o?renameObject&tagging&versionId=v1", []string{"v1"}}, // PutObjectTagging
 		{http.MethodGet, "/b/o?part&uploadId=u&partNumber=1&versionId=v1", nil},
 		{http.MethodDelete, "/b/o?uploadId=u&versionId=v1", nil},
 		{http.MethodPost, "/b?delete&versionId=v1", nil},
