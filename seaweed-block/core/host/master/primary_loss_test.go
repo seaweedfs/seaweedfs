@@ -509,11 +509,11 @@ func TestAPrimaryThatIsNotHeardYetIsKept(t *testing.T) {
 			if !strings.Contains(buf.String(), "volume=vol-rf3 current=r1: no report of its slot yet") {
 				t.Fatalf("the hold is not logged:\n%s", buf.String())
 			}
-			r.at(start + 2100*time.Millisecond) // a window after the start, or after the first report that followed the pause
 			if !tc.dead {
 				r.at(start + 1950*time.Millisecond)
 				r.report(t, "r1")
 			}
+			r.at(start + 2100*time.Millisecond) // a window after the start, or after the first report that followed the pause
 			r.report(t, "r2", "r3")
 			open := r.gate(t, h)
 			if tc.dead && (open == 0 || len(p.survivors) != 2) {
