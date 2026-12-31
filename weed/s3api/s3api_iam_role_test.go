@@ -306,7 +306,7 @@ func TestReadOnlyAllowsRoleReadsAndDeniesMutations(t *testing.T) {
 	}
 	for _, action := range []string{actionCreateRole, actionDeleteRole, actionUpdateAssumeRolePolicy, actionAttachRolePolicy, actionDetachRolePolicy, actionPutRolePolicy, actionDeleteRolePolicy} {
 		_, iamErr := roleAction(t, api, map[string]string{"Action": action, "RoleName": "app", "PolicyName": "p", "PolicyDocument": readBucketDocument})
-		assert.NotNil(t, iamErr, "%s must be denied in read-only mode", action)
+		requireIamCode(t, iamErr, "AccessDenied")
 	}
 }
 
