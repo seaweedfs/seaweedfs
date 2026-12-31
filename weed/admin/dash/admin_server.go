@@ -135,6 +135,7 @@ type AdminServer struct {
 	// Filer discovery and caching
 	cachedFilers         []string
 	lastFilerUpdate      time.Time
+	filersRetryAt        time.Time
 	filerCacheExpiration time.Duration
 
 	filerGroups           []*plugin_pb.FilerGroupNodes

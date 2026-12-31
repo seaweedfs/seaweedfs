@@ -96,6 +96,9 @@ func (s *AdminServer) getDiscoveredFilers() []string {
 	if time.Since(s.lastFilerUpdate) < s.filerCacheExpiration && len(s.cachedFilers) > 0 {
 		return s.cachedFilers
 	}
+	if time.Now().Before(s.filersRetryAt) {
+		return s.cachedFilers
+	}
 
 	// Discover filers from masters
 	ctx, cancel := context.WithTimeout(context.Background(), masterWait)
@@ -118,7 +121,7 @@ func (s *AdminServer) getDiscoveredFilers() []string {
 		currentMaster := s.masterClient.GetMaster(ctx)
 		glog.Warningf("Failed to discover filers from master %s: %v", currentMaster, err)
 		// Return cached filers even if expired, better than nothing
-		s.lastFilerUpdate = time.Now().Add(masterRetryDelay - s.filerCacheExpiration)
+		s.filersRetryAt = time.Now().Add(masterRetryDelay)
 		return s.cachedFilers
 	}
 

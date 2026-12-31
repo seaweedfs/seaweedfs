@@ -40,5 +40,11 @@ func TestFilersWithoutAMaster(t *testing.T) {
 		start = time.Now()
 		require.Equal(t, "filer", s.GetFilerAddress())
 		require.Equal(t, masterWait, time.Since(start), "it asks for a master again")
+
+		s.InvalidateCache()
+		start = time.Now()
+		require.Empty(t, s.GetFilerAddress())
+		require.Empty(t, s.GetFilerAddress())
+		require.Equal(t, masterWait, time.Since(start), "nor does it wait again with no filer known")
 	})
 }
