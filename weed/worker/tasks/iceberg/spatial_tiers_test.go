@@ -1127,3 +1127,48 @@ func TestCompactSpatialTiersCountsAStopForThePartitionItWasAt(t *testing.T) {
 		t.Errorf("%d partitions read, %d counted as stopped, %d held; want 2, 1 and 0", len(seen), len(m.Stops), len(m.Held))
 	}
 }
+
+// A run cancelled between two merges counts against the partition that was next, not the one that was merged.
+func TestCompactSpatialTiersCountsAStopBetweenMergesForTheNext(t *testing.T) {
+	fs, client := startFakeFiler(t)
+	setup := tierTestSetup
+	files := scatteredGeoFiles(16, 500, 9)
+	today := int32(time.Now().UTC().Unix() / 86400)
+	for i := range files {
+		files[i].Day = today - 10 + int32(i/8)
+	}
+	populateGeoTable(t, fs, setup, files, geoTableOptions{dayPartitioned: true})
+	if !tierEligible(t, client, setup, tierTestConfig) { // reads the footers
+		t.Fatal("not eligible")
+	}
+	stops := func() map[string]int {
+		return parseTierMemory(fs.getEntry(path.Join(s3tables.TablesPath, setup.BucketName, setup.Namespace), setup.TableName)).Stops
+	}
+	// the first run is stopped in the first merge, the second right after it
+	stopped, stop := context.WithCancel(context.Background())
+	defer stop()
+	fs.beforeLookup = func(_ *fakeFilerServer, req *filer_pb.LookupDirectoryEntryRequest) {
+		if req.Directory == dvTestDataDir {
+			stop()
+		}
+	}
+	if _, _, err := NewHandler(nil).compactDataFiles(stopped, client, setup.BucketName, setup.tablePath(), tierTestConfig, nil); err == nil {
+		t.Fatal("a stopped run ended well")
+	}
+	fs.beforeLookup = nil
+	first := stops()
+	between, stopBetween := context.WithCancel(context.Background())
+	defer stopBetween()
+	if _, _, err := NewHandler(nil).compactDataFiles(between, client, setup.BucketName, setup.tablePath(), tierTestConfig, func(int, int) { stopBetween() }); err == nil {
+		t.Fatal("a stopped run ended well")
+	}
+	second := stops()
+	if len(first) != 1 || len(second) != 2 {
+		t.Fatalf("stops %v, then %v; want one partition, then both", first, second)
+	}
+	for group, n := range second {
+		if n != 1 {
+			t.Errorf("partition %s counted %d times", group, n)
+		}
+	}
+}

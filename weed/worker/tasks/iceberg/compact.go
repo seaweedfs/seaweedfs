@@ -484,13 +484,16 @@ func (h *Handler) compactPass(
 		}
 	}()
 
+	cutShort := false // the last merge failed in a run that was over
 	for binIdx, bin := range bins {
+		if !cutShort {
+			reached = binIdx
+		}
 		select {
 		case <-ctx.Done():
 			return "", nil, ctx.Err()
 		default:
 		}
-		reached = binIdx
 
 		if bin.DropOnly {
 			// every row is deleted: the files go, nothing is read or written
@@ -603,6 +606,7 @@ func (h *Handler) compactPass(
 		failBin := func(err error, wait time.Duration) {
 			glog.Warningf("iceberg compact: %s/%s bin %d (%d files) not compacted: %v", bucketName, tablePath, binIdx, len(bin.Entries), err)
 			binFailure = err
+			cutShort = ctx.Err() != nil
 			if bin.Tier && stopping() {
 				ranges.stopped(bin)
 			} else if bin.Tier {
