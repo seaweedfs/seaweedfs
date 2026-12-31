@@ -224,7 +224,7 @@ func WriteResponse(w http.ResponseWriter, r *http.Request, statusCode int, respo
 	}
 	w.WriteHeader(statusCode)
 	if response != nil && canHaveBody && r.Method != http.MethodHead {
-		glog.V(4).Infof("status %d %s: %s", statusCode, mType, string(response))
+		glog.V(4).Infof("status %d %s: %s", statusCode, mType, response)
 		_, err := w.Write(response)
 		if err != nil {
 			glog.V(1).Infof("write err: %v", err)

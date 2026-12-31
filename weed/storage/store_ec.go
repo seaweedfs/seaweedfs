@@ -690,7 +690,7 @@ func (s *Store) ReadEcShardNeedle(vid needle.VolumeId, n *needle.Needle, onReadS
 			glog.V(3).Infof("read ec volume %d offset %d size %d intervals:%+v", vid, offset.ToActualOffset(), size, intervals)
 
 			if len(intervals) > 1 {
-				glog.V(3).Infof("ReadEcShardNeedle needle id %s intervals:%+v", n.String(), intervals)
+				glog.V(3).Infof("ReadEcShardNeedle needle id %s intervals:%+v", n, intervals)
 			}
 			// ReadBytes re-reads the id out of a possibly corrupt header, so the
 			// requested id is kept aside for the rebuild path to recover under.
