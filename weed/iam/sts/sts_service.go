@@ -1019,9 +1019,10 @@ func (s *STSService) ValidateSessionToken(ctx context.Context, sessionToken stri
 // SessionOwners returns the ARNs of the role or the user that a session was issued for.
 // A policy that names one of them as its principal is for the session as well, as in AWS.
 // The principal of the session does not tell whose it is: that of the session which a user
-// assumes for itself is like that of a role with the name of the user.
+// assumes for itself is like that of a role with the name of the user. A claim-based
+// session has no owner: nobody assumed the role that its ARN looks like.
 func (s *STSService) SessionOwners(session *SessionInfo) []string {
-	if session == nil {
+	if session == nil || IsClaimBasedPolicyRoleArn(session.RoleArn) {
 		return nil
 	}
 	if utils.ExtractUserNameFromPrincipal(session.RoleArn) != "" {

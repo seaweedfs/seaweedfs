@@ -17,7 +17,8 @@ func TestSessionOwners(t *testing.T) {
 		"arn:aws:iam::000000000000:user/app":                 {"arn:aws:iam::000000000000:user/app"},
 		"arn:aws:sts::000000000000:assumed-role/app/session": nil,
 		"arn:aws:sts::000000000000:federated-user/app":       nil,
-		"": nil,
+		ClaimBasedPolicyRoleArn:                              nil,
+		"":                                                   nil,
 	} {
 		// The principal is the same for a role and a user of that name.
 		session := &SessionInfo{RoleArn: issuedFor, Principal: "arn:aws:sts::000000000000:assumed-role/app/session"}

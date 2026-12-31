@@ -303,3 +303,28 @@ func TestPolicyNamesTheOwnerOfASession(t *testing.T) {
 		}
 	}
 }
+
+// Nobody assumed a role for a claim-based session, so a policy that names a role with
+// the name in its ARN is not for it.
+func TestPolicyThatNamesARoleIsNotForClaimBasedSessions(t *testing.T) {
+	m := setupIntegratedIAMSystem(t)
+	ctx := context.Background()
+	const principal = "arn:aws:sts::000000000000:assumed-role/sts-claim-based/alice"
+	statement := policy.Statement{Effect: "Allow", Principal: map[string]interface{}{"AWS": sts.ClaimBasedPolicyRoleArn}, Action: []string{"sts:AssumeRole"}}
+	for _, name := range []string{"sts-claim-based", "Target"} {
+		require.NoError(t, m.CreateRole(ctx, "", name, &RoleDefinition{TrustPolicy: &policy.PolicyDocument{Version: "2012-10-17", Statement: []policy.Statement{statement}}}))
+	}
+	caller := sts.WithCallerSession(ctx, &sts.SessionInfo{RoleArn: sts.ClaimBasedPolicyRoleArn, Principal: principal})
+	require.Error(t, m.ValidateTrustPolicyForPrincipal(caller, "arn:aws:iam:::role/Target", principal))
+
+	statement.Action, statement.Resource = []string{"s3:PutObject"}, []string{"arn:aws:s3:::shared/*"}
+	require.NoError(t, m.CreatePolicy(ctx, "", "bucket-policy:shared", &policy.PolicyDocument{Version: "2012-10-17", Statement: []policy.Statement{statement}}))
+	sessionId, err := sts.GenerateSessionId()
+	require.NoError(t, err)
+	token, err := m.stsService.GetTokenGenerator().GenerateJWTWithClaims(sts.NewSTSSessionClaims(sessionId, m.stsService.Config.Issuer, time.Now().Add(time.Hour)).
+		WithSessionName("alice").WithRoleInfo(sts.ClaimBasedPolicyRoleArn, principal, principal))
+	require.NoError(t, err)
+	allowed, err := m.IsActionAllowed(ctx, &ActionRequest{Principal: principal, Action: "s3:PutObject", Resource: "arn:aws:s3:::shared/key", SessionToken: token, PolicyNames: []string{"S3ReadOnlyPolicy"}})
+	require.NoError(t, err)
+	assert.False(t, allowed)
+}
