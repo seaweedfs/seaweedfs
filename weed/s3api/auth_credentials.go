@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -3006,6 +3007,7 @@ func (iam *IdentityAccessManagement) evaluateAttachedIAMPolicies(r *http.Request
 	explicitAllow := false
 	conditions := engine.ExtractConditionValuesFromRequest(r)
 	addEmptyListPrefix(conditions, r, action)
+	maps.Copy(conditions, conditionalWriteKeys(r, s3Action))
 	for key, values := range vectorIAMConditions(r) {
 		conditions[key] = values
 	}
@@ -3109,6 +3111,9 @@ func (iam *IdentityAccessManagement) isActionExplicitlyDeniedByIAM(r *http.Reque
 		requestContext = make(map[string]interface{})
 	}
 	addIdentityClaims(requestContext, identity.Claims)
+	for key, values := range conditionalWriteKeys(r, action) {
+		requestContext[key] = values
+	}
 	switch action {
 	case s3_constants.S3_ACTION_LIST_BUCKET, s3_constants.S3_ACTION_LIST_BUCKET_VERSIONS, s3_constants.S3_ACTION_LIST_MULTIPART_UPLOADS:
 		addBucketListingConditions(requestContext, r, "")
