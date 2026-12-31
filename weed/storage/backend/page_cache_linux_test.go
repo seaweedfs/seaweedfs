@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -209,4 +210,46 @@ func TestWriteCacheDropperReturnsWritebackError(t *testing.T) {
 		r.Close()
 		w.Close()
 	}
+}
+
+// Each of several streams in one file gets what it asked for before it reads there.
+func TestReadCacheDropperReadsAhead(t *testing.T) {
+	dir := t.TempDir()
+	skipWithoutDroppableCache(t, dir)
+	path := filepath.Join(dir, "1.dat")
+	writeTestFile(t, path)
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := unix.Fsync(int(f.Fd())); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Fadvise(int(f.Fd()), 0, 0, unix.FADV_DONTNEED); err != nil {
+		t.Fatal(err)
+	}
+
+	const n = 4 << 20
+	d := NewReadCacheDropper(f, BackgroundOpEcEncode, false)
+	defer d.Close()
+	for _, off := range []int64{0, pageCacheDropWindow} {
+		d.ReadAhead(off, n)
+	}
+	for _, off := range []int64{0, pageCacheDropWindow} {
+		deadline := time.Now().Add(10 * time.Second)
+		for got := 0.0; got < 1; got = residentFraction(t, f, off, off+n) {
+			if time.Now().After(deadline) {
+				if got == 0 {
+					t.Skip("the file system does not read ahead into the page cache")
+				}
+				t.Fatalf("%.2f of the range at %d was read ahead", got, off)
+			}
+			time.Sleep(time.Millisecond)
+		}
+		if got := residentFraction(t, f, off+n, off+2*n); got != 0 {
+			t.Errorf("%.2f of what lies behind the range at %d was read, too", got, off)
+		}
+	}
+	d.ReadAhead(testFileSize-1, n) // the end of the file is within the range
 }

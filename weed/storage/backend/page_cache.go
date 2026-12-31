@@ -65,6 +65,17 @@ func NewReadCacheDropper(f *os.File, op string, sequential bool) *ReadCacheDropp
 	return d
 }
 
+// ReadAhead starts to read [off, off+n) into the page cache. The kernel does so by itself
+// for one stream of reads, but not for several that take turns in the same file.
+func (d *ReadCacheDropper) ReadAhead(off, n int64) {
+	if d == nil || d.f == nil {
+		return
+	}
+	if err := readAhead(d.f, off, n); err != nil {
+		glog.V(1).Infof("read ahead for %s on %s: %v", d.op, d.f.Name(), err)
+	}
+}
+
 // Done records that [off, off+n) has been read and processed.
 func (d *ReadCacheDropper) Done(off, n int64) {
 	if d == nil || n <= 0 {

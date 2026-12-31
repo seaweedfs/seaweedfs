@@ -77,6 +77,27 @@ mod sys {
         }
     }
 
+    /// Starts to read the range into the page cache and does not wait. A call with
+    /// FADV_WILLNEED reads no more than the device takes at a time or its readahead,
+    /// which is 128 KB by default, whichever is more.
+    pub fn read_ahead(fd: i32, mut off: u64, mut n: u64) -> io::Result<()> {
+        while n > 0 {
+            let step = n.min(128 << 10);
+            match unsafe {
+                libc::posix_fadvise(
+                    fd,
+                    off as libc::off_t,
+                    step as libc::off_t,
+                    libc::POSIX_FADV_WILLNEED,
+                )
+            } {
+                0 => (off, n) = (off + step, n - step),
+                e => return Err(io::Error::from_raw_os_error(e)),
+            }
+        }
+        Ok(())
+    }
+
     // FADV_DONTNEED skips dirty pages, so it never loses data.
     pub fn drop_pages(fd: i32, off: u64, n: u64) -> io::Result<()> {
         if n == 0 {
@@ -130,6 +151,9 @@ mod sys {
 mod sys {
     use std::io;
     pub fn advise_sequential(_fd: ()) -> io::Result<()> {
+        Ok(())
+    }
+    pub fn read_ahead(_fd: (), _off: u64, _n: u64) -> io::Result<()> {
         Ok(())
     }
     pub fn drop_pages(_fd: (), _off: u64, _n: u64) -> io::Result<()> {
@@ -207,6 +231,16 @@ impl ReadCacheDropper {
             d.disable(e);
         }
         d
+    }
+
+    /// Starts to read `[off, off + n)` into the page cache. The kernel does so by itself
+    /// for one stream of reads, but not for several that take turns in the same file.
+    pub fn read_ahead(&self, off: u64, n: u64) {
+        if let Some(fd) = &self.fd
+            && let Err(e) = sys::read_ahead(fd.raw(), off, n)
+        {
+            tracing::debug!(op = self.op, error = %e, "read ahead");
+        }
     }
 
     /// Records that `[off, off + n)` has been read and processed.
@@ -451,6 +485,39 @@ mod tests {
             .with_label_values(&[OP_COPY])
             .get();
         assert_eq!(after - before, FILE_SIZE);
+    }
+
+    /// Each of several streams in one file gets what it asked for before it reads there.
+    #[test]
+    fn read_dropper_reads_ahead() {
+        let dir = tempfile::tempdir().unwrap();
+        if !droppable(dir.path()) {
+            return;
+        }
+        let f = write_test_file(&dir.path().join("1.dat"));
+        sys::drop_pages(fd_of(&f).unwrap().raw(), 0, FILE_SIZE).unwrap();
+        const N: u64 = 4 << 20;
+        let d = ReadCacheDropper::new(Some(&f), OP_EC_ENCODE, false);
+        for off in [0, DROP_WINDOW] {
+            d.read_ahead(off, N);
+        }
+        for off in [0, DROP_WINDOW] {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let got = resident_fraction(&f, off, off + N);
+                if got == 1.0 {
+                    break;
+                }
+                if std::time::Instant::now() > deadline {
+                    // some file systems do not read ahead into the page cache
+                    assert_eq!(got, 0.0, "at {off}");
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert_eq!(resident_fraction(&f, off + N, off + 2 * N), 0.0);
+        }
+        d.read_ahead(FILE_SIZE - 1, N); // the end of the file is within the range
     }
 
     #[test]
