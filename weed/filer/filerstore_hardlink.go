@@ -143,6 +143,11 @@ func (fsw *FilerStoreWrapper) writeWithHardLink(ctx context.Context, entry *Entr
 // it gets back before it stores the name.
 func (fsw *FilerStoreWrapper) saveHardLink(ctx context.Context, entry *Entry, joins bool) (names *linkNames, err error) {
 	if fsw.countsLinks {
+		// Before the names: a store may refuse a commit only over a key that was
+		// read and written, and a write that adds no name does not write the names.
+		if _, err = fsw.KvGet(ctx, entry.HardLinkId); err != nil && !errors.Is(err, ErrKvNotFound) {
+			return nil, err
+		}
 		if names, err = fsw.countLink(ctx, entry, joins); err != nil {
 			return nil, err
 		}
