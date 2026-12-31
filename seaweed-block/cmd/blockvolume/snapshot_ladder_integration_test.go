@@ -103,8 +103,8 @@ func TestSnapshotLadderA2IncrementalSnapshot(t *testing.T) {
 // then a last snapshot is taken. Each snapshot taken during the writes is
 // one point in time: of those writes it holds a prefix (every write up to
 // some point, none after). The last snapshot holds them all. A run where
-// every snapshot landed before or after all of its writes proves nothing
-// about the middle and fails as inconclusive.
+// every snapshot landed before or after all the writes made while it ran
+// proves nothing about the middle and fails as inconclusive.
 func TestSnapshotLadderA3WritesDuringASnapshot(t *testing.T) {
 	const most = 4000           // blocks each snapshot has for its writes
 	starts := []int{0, 40, 120} // writes issued before each snapshot starts
@@ -125,12 +125,13 @@ func TestSnapshotLadderA3WritesDuringASnapshot(t *testing.T) {
 		env.restoreInto(t, "v1", name, target)
 		k := env.prefixLength(t, "n-"+target, first, n, blockAt)
 		t.Logf("snapshot %s (started after %d writes) holds the first %d of %d writes", name, startAfter, k, n)
-		if k > 0 && k < n {
+		// The last write followed the snapshot.
+		if k > startAfter && k < n-1 {
 			inconclusive = false
 		}
 	}
 	if inconclusive {
-		t.Fatal("inconclusive: every snapshot landed before or after all of its writes")
+		t.Fatal("inconclusive: every snapshot landed before or after all the writes made while it ran")
 	}
 	env.snapshot(t, "s1", "v1", "after")
 	env.restoreInto(t, "v1", "after", "v5")
