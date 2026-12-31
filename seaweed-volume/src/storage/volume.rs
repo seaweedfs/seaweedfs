@@ -2011,6 +2011,10 @@ impl RemoteDatFile {
         Self::fill(buf, offset, data)
     }
 
+    fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.backend, &other.backend) && self.key == other.key
+    }
+
     /// Checks that a local .dat has the size and the end of this copy.
     fn same_end(&self, dat: &File) -> io::Result<()> {
         let size = dat.metadata()?.len();
@@ -3522,8 +3526,10 @@ impl Volume {
         // While the remote copy was read, the volume can have been deleted, and the
         // file be that of a new one.
         let _guard = self.data_file_access_control.write_lock();
-        if self.remote_dat_file().is_none() {
-            return Err(io::Error::other("the volume was deleted meanwhile"));
+        if !self.remote_dat_file().is_some_and(|now| now.is(&remote)) {
+            return Err(io::Error::other(
+                "the volume was deleted or loaded again meanwhile",
+            ));
         }
         std::fs::remove_file(&path)
     }

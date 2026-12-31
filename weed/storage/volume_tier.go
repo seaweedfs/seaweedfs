@@ -280,12 +280,15 @@ func sameEnd(dat *os.File, remote backend.BackendStorageFile) error {
 	if stat.Size() != size {
 		return fmt.Errorf("it has %d bytes, and the remote copy %d", stat.Size(), size)
 	}
-	length := min(int(size), 4096)
-	local, copied := make([]byte, length), make([]byte, length)
-	if _, err := dat.ReadAt(local, size-int64(length)); err != nil && err != io.EOF {
+	start := size - 4096
+	if start < 0 {
+		start = 0
+	}
+	local, copied := make([]byte, size-start), make([]byte, size-start)
+	if _, err := dat.ReadAt(local, start); err != nil && err != io.EOF {
 		return err
 	}
-	if n, err := remote.ReadAt(copied, size-int64(length)); n < length {
+	if n, err := remote.ReadAt(copied, start); n < len(copied) {
 		return fmt.Errorf("read the remote copy: %w", err)
 	}
 	if !bytes.Equal(local, copied) {
