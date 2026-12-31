@@ -221,7 +221,10 @@ func (ce *CommandEnv) discoverFiler() {
 				break
 			}
 			if listErr == nil {
-				if others, err := ce.listClusterNodesOf(ctx, cluster.FilerType, true); err == nil {
+				hintCtx, cancelHint := context.WithTimeout(ctx, time.Second)
+				others, err := ce.listClusterNodesOf(hintCtx, cluster.FilerType, true)
+				cancelHint()
+				if err == nil {
 					if hint = filerGroupsHint(others); hint != "" && !hinted && time.Since(start) > otherFilerGroupsWait {
 						hinted = true
 						fmt.Fprintf(os.Stderr, "waiting for a filer of filer group %q%s\n", *ce.option.FilerGroup, hint)
