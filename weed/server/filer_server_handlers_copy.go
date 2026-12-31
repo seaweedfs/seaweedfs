@@ -271,6 +271,9 @@ func (fs *FilerServer) tryCommitCopiedEntry(ctx context.Context, newEntry, readD
 	// Pass o_excl = !overwrite so the default copy refuses to replace an
 	// existing destination, while overwrite=true updates the pre-created target.
 	if _, err = fs.createEntryOverLinkable(ctx, unlockPath, newEntry, dstEntry, !overwrite, false, fs.filer.MaxFilenameLength); err != nil {
+		if filer_pb.IsLockUnsettled(err) {
+			return http.StatusServiceUnavailable, true, err
+		}
 		return http.StatusInternalServerError, true, err
 	}
 	return 0, true, nil

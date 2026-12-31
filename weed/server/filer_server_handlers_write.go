@@ -236,6 +236,9 @@ func (fs *FilerServer) move(ctx context.Context, w http.ResponseWriter, r *http.
 		return nil
 	})
 	if err != nil {
+		if filer_pb.IsLockUnsettled(err) {
+			failedStatus = http.StatusServiceUnavailable
+		}
 		err = fmt.Errorf("failed to move entry from '%s' to '%s', err: %s", src, dst, err)
 		writeJsonError(w, r, failedStatus, err)
 		return

@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -68,6 +69,12 @@ func changeDuringOverwrite(t *testing.T, givenUp, refused bool) {
 			_, err := r.h.fsB.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{OldDirectory: dir, OldName: name, NewDirectory: dir, NewName: name + "moved"})
 			return err
 		}, func(r *linkedRound, x string) (string, string) { return r.dir + "moved", x }},
+		{"move over HTTP", func(ctx context.Context, r *linkedRound, x string) error {
+			answer := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, r.dir+"/moved?mv.from="+r.dir+"/"+x, nil).WithContext(ctx)
+			r.h.fsB.move(ctx, answer, req, &operation.StorageOption{})
+			return answerError(answer, http.StatusNoContent)
+		}, func(r *linkedRound, x string) (string, string) { return r.dir, "moved" }},
 		{"put tags", tagging(http.MethodPut, "?tagging"), inDir},
 		{"delete tags", tagging(http.MethodDelete, "?tagging=Old"), inDir},
 		{"evict", func(ctx context.Context, r *linkedRound, x string) error {
@@ -166,6 +173,56 @@ func answerError(answer *httptest.ResponseRecorder, accepted ...int) error {
 		return filer_pb.LockUnsettledError("%s", answer.Body)
 	}
 	return fmt.Errorf("answer %d: %s", answer.Code, answer.Body)
+}
+
+// The write owner refuses an overwrite sent on to it, as it waits for a write of
+// its own. The client is to try again.
+func TestSentOverwriteRefusedByTheOwner(t *testing.T) {
+	limit := sentWriteWait
+	sentWriteWait = 20 * time.Millisecond
+	t.Cleanup(func() { sentWriteWait = limit })
+	const oldChunk = "5,6300000001"
+	for _, tc := range []struct {
+		name  string
+		write func(r *linkedRound, x string) error
+	}{
+		{"copy", func(r *linkedRound, x string) error {
+			if err := r.create(r.h.addrA, &filer_pb.Entry{Name: "src", Attributes: raceFileAttributes(), Content: []byte("text")}, false); err != nil {
+				return err
+			}
+			answer := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, r.dir+"/"+x+"?cp.from="+r.dir+"/src&overwrite=true", nil)
+			r.h.fsB.copy(req.Context(), answer, req, &operation.StorageOption{})
+			return answerError(answer, http.StatusNoContent)
+		}},
+		{"resumable upload", func(r *linkedRound, x string) error {
+			answer := httptest.NewRecorder()
+			if err := r.h.fsB.createEntryAtOwner(context.Background(), overwriting(r.dir, x, raceChunk("5,6400000001")), 255); err != nil {
+				writeTusCompleteError(answer, fmt.Errorf("create final file entry: %w", err))
+			}
+			return answerError(answer, http.StatusOK)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newLinkingFilers(t, newMapStore(t))
+			r := h.newRound()
+			x := r.nameOwnedBy("f", h.addrA)
+			if err := r.create(h.addrA, &filer_pb.Entry{Name: x, Attributes: raceFileAttributes(), Chunks: raceChunk(oldChunk)}, false); err != nil {
+				t.Fatal(err)
+			}
+			answered := h.fsA.noteSentWrite(util.NewFullPath(r.dir, x))
+			if err := tc.write(r, x); !filer_pb.IsLockUnsettled(err) {
+				t.Errorf("refused overwrite: %v", err)
+			}
+			if entry, err := h.fsA.filer.FindEntry(context.Background(), util.NewFullPath(r.dir, x)); err != nil || !readsChunk(entry, oldChunk) {
+				t.Errorf("the file has %v, %v", entry, err)
+			}
+			answered(nil)
+			if err := tc.write(r, x); err != nil {
+				t.Errorf("overwrite after that: %v", err)
+			}
+		})
+	}
 }
 
 // Two filers may wait for each other while their rings disagree, but not for
