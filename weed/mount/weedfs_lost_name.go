@@ -249,10 +249,10 @@ func (wfs *WFS) removedAnother(fh *FileHandle, resp *filer_pb.DeleteEntryRespons
 }
 
 // leftBeforeRename asks the filer whether the file open here as inode is still
-// at path, which a rename is about to replace: the answer to the rename does not
-// say what it replaced. If another client has taken the name from the file, the
-// handle is noted as noteTakenName describes. The name of a hard-linked file is
-// not all that leads to it (see leaveLastName).
+// at path, which a rename or a create is about to give to another: the answer to
+// a rename does not say what it replaced. If another client has taken the name from
+// the file, the handle is noted as noteTakenName describes. The name of a
+// hard-linked file is not all that leads to it (see leaveLastName).
 func (wfs *WFS) leftBeforeRename(ctx context.Context, inode uint64, path util.FullPath) bool {
 	fh, open := wfs.fhMap.FindFileHandle(inode)
 	if !open {
@@ -268,6 +268,20 @@ func (wfs *WFS) leftBeforeRename(ctx context.Context, inode uint64, path util.Fu
 		wfs.noteTakenName(fh, path)
 	}
 	return left
+}
+
+// releaseReplacedName takes path off the inode of an open file if another client has
+// put the file stored as entry there, and the event is still to come. A create that
+// found entry then opens it by an inode of its own.
+func (wfs *WFS) releaseReplacedName(ctx context.Context, path util.FullPath, entry *filer_pb.Entry) {
+	inode, found := wfs.inodeToPath.GetInode(path)
+	if !found {
+		return
+	}
+	fh, open := wfs.fhMap.FindFileHandle(inode)
+	if open && replacedByAnotherFile(entry, fh.baseEntry.Load()) && wfs.leftBeforeRename(ctx, inode, path) {
+		wfs.inodeToPath.RemovePathOf(inode, path)
+	}
 }
 
 type flushNameKey struct{}

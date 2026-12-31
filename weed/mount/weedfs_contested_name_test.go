@@ -179,17 +179,25 @@ func TestCreateOverAFileThatHasLeftTheName(t *testing.T) {
 // A second program opens the file for writing just before another client renames
 // it. The first one's writes go where the file goes all the same.
 func TestFlushFollowsARenameAfterASecondOpen(t *testing.T) {
-	r := newLostNameRun(t)
-	fh, flush := r.openForAWhile("fsync")
-	fh.openedToWrite.Store(time.Now().UnixNano())
-	r.wfs.inodeToPath.NoteChanged("/tmp")
-	r.open(2, os.O_WRONLY, fuse.OK)
-	away := r.renameOnFiler("tmp", "final", 77)
-	time.AfterFunc(20*time.Millisecond, func() { deliverPeerDelete(t, r.wfs, away) })
-	if code := flush(); code != fuse.OK {
-		t.Fatalf("fsync: %v", code)
+	for _, call := range []string{"open", "create"} {
+		t.Run(call, func(t *testing.T) {
+			r := newLostNameRun(t)
+			fh, flush := r.openForAWhile("fsync")
+			fh.openedToWrite.Store(time.Now().UnixNano())
+			r.wfs.inodeToPath.NoteChanged("/tmp")
+			if call == "open" {
+				r.open(2, os.O_WRONLY, fuse.OK)
+			} else {
+				r.create(2, 1, "tmp", fuse.OK)
+			}
+			away := r.renameOnFiler("tmp", "final", 77)
+			time.AfterFunc(20*time.Millisecond, func() { deliverPeerDelete(t, r.wfs, away) })
+			if code := flush(); code != fuse.OK {
+				t.Fatalf("fsync: %v", code)
+			}
+			wantStored(t, r.fake, "final", 2, 0)
+		})
 	}
-	wantStored(t, r.fake, "final", 2, 0)
 }
 
 // The file has left the name, and the event is still to come: the open starts over.
@@ -459,6 +467,53 @@ func TestLaterFileWithAnInodeOfItsOwn(t *testing.T) {
 	deliverPeerDelete(t, r.wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: r.fake.stamp, EventNotification: &filer_pb.EventNotification{OldEntry: away.EventNotification.NewEntry, Signatures: []int32{r.wfs.signature}}})
 	if code := flush(); code != fuse.OK {
 		t.Fatalf("fsync of the file that was replaced: %v", code)
+	}
+}
+
+// The kernel found nothing at the name, and by the time it asks for a file there another
+// client has put the next one there. The program gets that one, and not the file that
+// another program here still writes to.
+func TestCreateFindsTheNextFile(t *testing.T) {
+	for name, flags := range map[string]int{"write": os.O_WRONLY, "cut": os.O_WRONLY | os.O_TRUNC, "read": os.O_RDONLY} {
+		t.Run(name, func(t *testing.T) {
+			r := newLostNameRun(t)
+			_, flush := r.openForAWhile("fsync")
+			r.wfs.inodeToPath.NoteChanged("/tmp")
+			events := []*filer_pb.SubscribeMetadataResponse{r.renameOnFiler("tmp", "final", 77)}
+			r.lookup(fuse.ENOENT)
+			next := r.replaceOnFiler()
+			r.fake.mu.Lock()
+			r.fake.records["tmp"].Attributes.FileMode = 0o666
+			next.EventNotification.NewEntry = r.fake.resolve("tmp")
+			r.fake.mu.Unlock()
+			events = append(events, next)
+			header, out := r.header(2), &fuse.CreateOut{}
+			header.NodeId = 1
+			if code := r.wfs.Create(make(chan struct{}), &fuse.CreateIn{InHeader: header, Flags: uint32(flags | os.O_CREATE), Mode: 0o644}, "tmp", out); code != fuse.OK {
+				t.Fatalf("create: %v", code)
+			}
+			fh := r.wfs.GetHandle(FileHandleId(out.Fh))
+			defer r.wfs.ReleaseHandle(fh.fh)
+			if number, _, _ := fh.fileIdentity(); number != 43 || out.NodeId == r.inode {
+				t.Fatalf("the program has the file %d as inode %d", number, out.NodeId)
+			}
+			told := make(chan struct{})
+			time.AfterFunc(20*time.Millisecond, func() {
+				defer close(told)
+				for _, event := range events {
+					deliverPeerDelete(t, r.wfs, event)
+				}
+			})
+			code := flush()
+			<-told
+			if code != fuse.OK {
+				t.Fatalf("fsync of the first file: %v", code)
+			}
+			wantStored(t, r.fake, "final", 2, 0)
+			if inode, _ := r.wfs.inodeToPath.GetInode("/tmp"); inode != out.NodeId || r.wfs.handleDeleted(fh) {
+				t.Errorf("tmp is inode %d, want %d; deleted: %v", inode, out.NodeId, r.wfs.handleDeleted(fh))
+			}
+		})
 	}
 }
 

@@ -397,6 +397,7 @@ func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, en
 			wfs.Forget(inode, 1)
 		}
 	}()
+	wfs.releaseReplacedName(ctx, entryFullPath, entry)
 	var fileHandle *FileHandle
 	var openFh FileHandleId
 	for {
@@ -420,12 +421,9 @@ func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, en
 		wfs.ReleaseHandle(openFh)
 		wfs.Forget(inode, 1)
 	}
-	opened, openedBefore := time.Now().UnixNano(), int64(0)
-	if in.Flags&fuse.O_ANYWRITE != 0 {
-		openedBefore = fileHandle.openedToWrite.Swap(opened)
-	}
-
 	if in.Flags&syscall.O_TRUNC != 0 && in.Flags&fuse.O_ANYWRITE != 0 {
+		opened := time.Now().UnixNano()
+		openedBefore := fileHandle.openedToWrite.Swap(opened)
 		var code fuse.Status
 		if wfs.option.SSES3CSIWrite {
 			code = wfs.resizeCSIEncryptedFile(ctx, fileHandle, 0)
@@ -447,6 +445,11 @@ func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, en
 		wfs.outputHandleEntry(&out.EntryOut, inode, fileHandle)
 		entry = fileHandle.GetEntry().GetEntry()
 	} else {
+		if in.Flags&fuse.O_ANYWRITE != 0 && wfs.noteOpenToWrite(ctx, fileHandle) {
+			// The event is not waited for: the kernel has the directory locked.
+			wfs.ReleaseHandle(openFh)
+			return wfs.pathlessInodeStatus(inode, fuse.ENOENT)
+		}
 		wfs.outputPbEntry(&out.EntryOut, inode, entry)
 	}
 	openFlags, sseStatus := wfs.encryptedOpenFlags(fileHandle, in.Flags)
