@@ -135,6 +135,34 @@ func TestNewMultipartUploadInitiateACL(t *testing.T) {
 		require.True(t, publicRead, "public-read grants should persist on the upload entry: %s", string(uploadEntry(t, f).Extended[s3_constants.ExtAmzAclKey]))
 	})
 
+	// Presigners put the ACL into the query. It counts there, so a policy has to see it.
+	t.Run("policy against public ACLs", func(t *testing.T) {
+		for _, denied := range []string{`"s3:PutObject"`, `"s3:PutObjectAcl"`, `"s3:PutObject","s3:PutObjectAcl"`} {
+			for _, where := range []string{"header", "query"} {
+				s3a, f := setup(t, true)
+				s3a.iam.policyEngine = NewBucketPolicyEngine()
+				require.NoError(t, s3a.iam.policyEngine.engine.SetBucketPolicy(bucket, `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*",
+					"Action":[`+denied+`],"Resource":"arn:aws:s3:::`+bucket+`/*","Condition":{"StringEquals":{"s3:x-amz-acl":"public-read"}}}]}`))
+				for acl, want := range map[string]int{"private": http.StatusOK, "public-read": http.StatusForbidden} {
+					req := httptest.NewRequest(http.MethodPost, "http://s3/"+bucket+"/"+object+"?uploads", nil)
+					if where == "header" {
+						req.Header.Set(s3_constants.AmzCannedAcl, acl)
+					} else {
+						req.URL.RawQuery += "=&x-amz-acl=" + acl
+					}
+					req = mux.SetURLVars(req, map[string]string{"bucket": bucket, "object": object})
+					signRoutingTestRequest(t, req, "", "s3")
+					rr := httptest.NewRecorder()
+					s3a.iam.Auth(s3a.NewMultipartUploadHandler, s3_constants.ACTION_WRITE)(rr, req)
+					require.Equal(t, want, rr.Code, "Deny of %s, %s in the %s: %s", denied, acl, where, rr.Body.String())
+				}
+				for _, grant := range GetAcpGrants(uploadEntry(t, f).Extended) {
+					require.Nil(t, grant.Grantee.URI)
+				}
+			}
+		}
+	})
+
 	t.Run("blocked public acl is refused", func(t *testing.T) {
 		s3a, f := setup(t, true)
 		config, _ := s3a.bucketConfigCache.Get(bucket)
