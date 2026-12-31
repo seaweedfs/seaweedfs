@@ -106,7 +106,7 @@ var damaged sync.Map
 func recordDamaged(url, intact string) {
 	damaged.Range(func(url, at any) bool {
 		if time.Since(at.(time.Time)) >= damagedRetryInterval {
-			damaged.Delete(url)
+			damaged.CompareAndDelete(url, at) // it may have been found again
 		}
 		return true
 	})
