@@ -72,6 +72,7 @@ type Plugin struct {
 	schedulerMu       sync.Mutex
 	nextDetectionAt   map[string]time.Time
 	detectionInFlight map[string]bool
+	nextFilerGroup    map[string]string // job type to the group its next detection starts with
 
 	detectorLeaseMu sync.Mutex
 	detectorLeases  map[string]string
@@ -160,6 +161,7 @@ type pendingDetectionState struct {
 	complete  chan *plugin_pb.DetectionComplete
 	jobType   string
 	workerID  string
+	quiet     bool
 }
 
 // detectionWorkerDisconnectedError reports a detection whose worker session
@@ -520,6 +522,23 @@ func (r *Plugin) runDetectionWithReport(
 	releaseGate := r.acquireDetectionExecutionGate(jobType, false)
 	defer releaseGate()
 
+	if runsPerFilerGroup(jobType) && len(clusterContext.GetFilerGroups()) > 0 {
+		return r.runDetectionPerFilerGroup(ctx, jobType, clusterContext, maxResults, avoid)
+	}
+	return r.requestDetection(ctx, jobType, clusterContext, maxResults, avoid, false)
+}
+
+// requestDetection sends one detection request to a worker and waits for its
+// answer. A quiet one, of many alike, leaves no activity unless it finds
+// something or fails.
+func (r *Plugin) requestDetection(
+	ctx context.Context,
+	jobType string,
+	clusterContext *plugin_pb.ClusterContext,
+	maxResults int32,
+	avoid *streamSession,
+	quiet bool,
+) (*DetectionReport, error) {
 	detector, err := r.pickDetector(jobType, avoid)
 	if err != nil {
 		return nil, err
@@ -543,6 +562,7 @@ func (r *Plugin) runDetectionWithReport(
 		complete: make(chan *plugin_pb.DetectionComplete, 1),
 		jobType:  jobType,
 		workerID: detector.WorkerID,
+		quiet:    quiet,
 	}
 	r.pendingDetectionMu.Lock()
 	r.pendingDetection[requestID] = state
@@ -553,18 +573,20 @@ func (r *Plugin) runDetectionWithReport(
 		r.pendingDetectionMu.Unlock()
 	}()
 
-	r.appendActivity(JobActivity{
-		JobType:    jobType,
-		RequestID:  requestID,
-		WorkerID:   detector.WorkerID,
-		Source:     "detector",
-		Stage:      "requested",
-		Message:    "detection requested",
-		OccurredAt: timeToPtr(time.Now().UTC()),
-		Details: map[string]interface{}{
-			"max_results": maxResults,
-		},
-	})
+	if !quiet {
+		r.appendActivity(JobActivity{
+			JobType:    jobType,
+			RequestID:  requestID,
+			WorkerID:   detector.WorkerID,
+			Source:     "detector",
+			Stage:      "requested",
+			Message:    "detection requested",
+			OccurredAt: timeToPtr(time.Now().UTC()),
+			Details: map[string]interface{}{
+				"max_results": maxResults,
+			},
+		})
+	}
 
 	message := &plugin_pb.AdminToWorkerMessage{
 		RequestId: requestID,
@@ -831,7 +853,16 @@ func (r *Plugin) executeJobWithExecutor(
 	// types without an allocator registered. MaxJobsPerDetection caps
 	// the divisor so a singleton job (maxJobs=1) gets the full budget on
 	// the single active worker, not 1/N of it.
-	clusterContext = r.decorateClusterContextForJob(clusterContext, job.JobType, adminConfigValues, int(adminRuntime.GetMaxJobsPerDetection()))
+	resolvedRuntime, err := r.resolvedAdminRuntime(job.JobType)
+	if err != nil {
+		return nil, err
+	}
+	jobsPerWorker := min(resolvedRuntime.GetPerWorkerExecutionConcurrency(), max(1, resolvedRuntime.GetGlobalExecutionConcurrency()))
+	concurrentJobs := r.concurrentJobs(job.JobType, resolvedRuntime, filerGroupCount(clusterContext, job.JobType))
+	if clusterContext, err = clusterContextForJob(clusterContext, job); err != nil {
+		return nil, err
+	}
+	clusterContext = r.decorateClusterContextForJob(clusterContext, job.JobType, adminConfigValues, concurrentJobs, int(jobsPerWorker))
 
 	// The request goes out on this stream and no other, so a newer stream
 	// of the worker can tell it never received it.
@@ -1366,6 +1397,9 @@ func (r *Plugin) handleDetectionProposals(workerID string, message *plugin_pb.De
 		resolvedJobType = "unknown"
 	}
 
+	if state.quiet && len(message.Proposals) == 0 {
+		return
+	}
 	r.appendActivity(JobActivity{
 		JobType:    resolvedJobType,
 		RequestID:  message.RequestId,
@@ -1471,16 +1505,18 @@ func (r *Plugin) handleDetectionComplete(workerID string, message *plugin_pb.Det
 	if message.EligibleAfter != nil {
 		details["eligible_after"] = message.EligibleAfter.AsTime().UTC().Format(time.RFC3339)
 	}
-	r.appendActivity(JobActivity{
-		JobType:    resolvedJobType,
-		RequestID:  message.RequestId,
-		WorkerID:   resolvedWorkerID,
-		Source:     "detector",
-		Stage:      stage,
-		Message:    messageText,
-		OccurredAt: timeToPtr(time.Now().UTC()),
-		Details:    details,
-	})
+	if !state.quiet || !message.Success {
+		r.appendActivity(JobActivity{
+			JobType:    resolvedJobType,
+			RequestID:  message.RequestId,
+			WorkerID:   resolvedWorkerID,
+			Source:     "detector",
+			Stage:      stage,
+			Message:    messageText,
+			OccurredAt: timeToPtr(time.Now().UTC()),
+			Details:    details,
+		})
+	}
 
 	r.safeSendDetectionComplete(message.RequestId, message)
 }
