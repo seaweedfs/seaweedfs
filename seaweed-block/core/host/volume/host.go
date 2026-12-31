@@ -930,6 +930,19 @@ func (h *Host) IsSuperseded(selfReplicaID string, selfEpoch, selfEV uint64) bool
 	return other.Epoch > selfEpoch || other.Epoch == selfEpoch && other.EndpointVersion > selfEV
 }
 
+// AnotherIsPrimary reports whether the newest line that the master gave this
+// process names another one as the volume's primary. A process that has just
+// started was given none that it may act on: it can be the primary, restarted.
+func (h *Host) AnotherIsPrimary() bool {
+	h.ownAssignmentMu.RLock()
+	defer h.ownAssignmentMu.RUnlock()
+	h.otherMu.Lock()
+	defer h.otherMu.Unlock()
+	other := h.lastOther
+	return other != nil && (other.Epoch > h.ownAssignmentEpoch ||
+		other.Epoch == h.ownAssignmentEpoch && other.EndpointVersion >= h.ownAssignmentEV)
+}
+
 // ProjectionView returns the AdapterProjectionView that bridges
 // the adapter's engine projection to the frontend contract. Used
 // by the volume's status endpoint and by L1/L2 tests that want
