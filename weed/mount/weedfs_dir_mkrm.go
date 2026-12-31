@@ -99,7 +99,7 @@ func (wfs *WFS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out
 	}
 
 	glog.V(1).Infof("mkdir: %v", request)
-	wfs.metaCache.BeginNewDirectory(entryFullPath)
+	wfs.metaCache.BeginNewDirectory(entryFullPath, inode)
 	var answerLost atomic.Bool
 	resp, err := wfs.streamCreateEntry(context.Background(), request, &answerLost)
 	// A directory this mkdir stored before its answer was lost may hold what
