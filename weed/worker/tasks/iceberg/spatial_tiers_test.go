@@ -905,3 +905,39 @@ func TestCompactSpatialTiersRefusesADeleteDuringTheMerge(t *testing.T) {
 		t.Error("eligible again right after its commit was refused")
 	}
 }
+
+// A worker stopped while it reads the files of one partition counts for that one, not for the next in the plan.
+func TestCompactSpatialTiersCountsAStopOnce(t *testing.T) {
+	fs, client := startFakeFiler(t)
+	setup := tierTestSetup
+	files := scatteredGeoFiles(16, 500, 9)
+	today := int32(time.Now().UTC().Unix() / 86400)
+	for i := range files {
+		files[i].Day = today - 10 + int32(i/8)
+	}
+	populateGeoTable(t, fs, setup, files, geoTableOptions{dayPartitioned: true})
+	if !tierEligible(t, client, setup, tierTestConfig) { // reads the footers
+		t.Fatal("not eligible")
+	}
+	stopped, stop := context.WithCancel(context.Background())
+	defer stop()
+	seen := map[string]int{}
+	fs.beforeLookup = func(_ *fakeFilerServer, req *filer_pb.LookupDirectoryEntryRequest) {
+		// the plan looks at no data file again: the first is an input of the first merge
+		if req.Directory == dvTestDataDir {
+			seen[req.Name]++
+			stop()
+		}
+	}
+	if _, _, err := NewHandler(nil).compactDataFiles(stopped, client, setup.BucketName, setup.tablePath(), tierTestConfig, nil); err == nil {
+		t.Fatal("a stopped run ended well")
+	}
+	fs.beforeLookup = nil
+	if len(seen) == 0 {
+		t.Fatal("no input was read: this checks nothing")
+	}
+	m := parseTierMemory(fs.getEntry(path.Join(s3tables.TablesPath, setup.BucketName, setup.Namespace), setup.TableName))
+	if len(m.Stops) != 1 || len(m.Held) != 0 {
+		t.Errorf("%d partitions counted as stopped and %d held, want 1 and 0", len(m.Stops), len(m.Held))
+	}
+}

@@ -402,6 +402,9 @@ func (s *keyRangeSource) refine(ctx context.Context, plan *spatialPlan, entry ic
 	}
 	if s.spent || s.reads >= maxFooterReadsPerPlan || s.reads > 0 && s.readBytes+size > maxFooterFileBytesPerPlan {
 		s.spent = true
+		if full {
+			glog.V(1).Infof("iceberg compact: %s/%s: %d footers are remembered, the most there may be: files past this plan's reads wait", s.bucketName, s.tablePath, maxRememberedFiles)
+		}
 		if full || len(s.added) == 0 { // the next pass would read the same files again
 			s.recheckAt(time.Now().Add(footerRetryAfter))
 		} else {
@@ -563,6 +566,9 @@ func pickTierSet(ctx context.Context, files []tierFile, tiers *spatialTiers) ([]
 	points = slices.Compact(points)
 	below := make([]float64, len(points)) // bytes of the table before each point
 	for i, x := range points {
+		if ctx.Err() != nil {
+			return nil, 0
+		}
 		for _, f := range files {
 			if x >= f.hi {
 				below[i] += float64(f.bytes)

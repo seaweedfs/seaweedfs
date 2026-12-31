@@ -479,12 +479,12 @@ func (h *Handler) compactPass(
 	}()
 
 	for binIdx, bin := range bins {
-		reached = binIdx
 		select {
 		case <-ctx.Done():
 			return "", nil, ctx.Err()
 		default:
 		}
+		reached = binIdx
 
 		if bin.DropOnly {
 			// every row is deleted: the files go, nothing is read or written
