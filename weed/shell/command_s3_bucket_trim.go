@@ -172,9 +172,10 @@ func checkTrimmable(bucket *filer_pb.Entry, bucketsPath string, remoteMounts []s
 	if status := string(bucket.Extended[s3_constants.ExtVersioningKey]); status != "" {
 		return fmt.Errorf("bucket %s has versioning %s: a deleted object would stay as a noncurrent version", bucket.Name, status)
 	}
-	dir := bucketsPath + "/" + bucket.Name
+	dir := bucketsPath + "/" + bucket.Name + "/"
 	for _, mount := range remoteMounts {
-		if mount == dir || strings.HasPrefix(mount, dir+"/") {
+		mountDir := strings.TrimSuffix(mount, "/") + "/"
+		if strings.HasPrefix(mountDir, dir) || strings.HasPrefix(dir, mountDir) {
 			return fmt.Errorf("bucket %s has a remote mount at %s: the deletes would reach the remote storage", bucket.Name, mount)
 		}
 	}

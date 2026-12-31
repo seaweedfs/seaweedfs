@@ -308,6 +308,7 @@ func TestCheckTrimmable(t *testing.T) {
 		{"plain", &filer_pb.Entry{Name: "b"}, []string{"/buckets/b2"}, ""},
 		{"versioned", &filer_pb.Entry{Name: "b", Extended: versioned}, nil, "versioning Suspended"},
 		{"mounted", &filer_pb.Entry{Name: "b"}, []string{"/buckets/b"}, "remote mount"},
+		{"mounted above", &filer_pb.Entry{Name: "b"}, []string{"/buckets"}, "remote mount"},
 		{"mounted below", &filer_pb.Entry{Name: "b"}, []string{"/buckets/b/x"}, "remote mount"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
