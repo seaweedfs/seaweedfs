@@ -187,6 +187,7 @@ type volOpts struct {
 	durableRoot    string
 	logTag         string
 	replicationAck string
+	extra          []string // after the other flags, so a repeated one wins
 }
 
 func startG54Volume(t *testing.T, bins l2bins, art string, o volOpts) *proc {
@@ -224,6 +225,7 @@ func startG54Volume(t *testing.T, bins l2bins, art string, o volOpts) *proc {
 	if o.replicationAck != "" {
 		cmd.Args = append(cmd.Args, "--replication-ack", o.replicationAck)
 	}
+	cmd.Args = append(cmd.Args, o.extra...)
 	stripSystemdForTestLockDir(cmd)
 	cmd.Stdout = lf
 	cmd.Stderr = lf
