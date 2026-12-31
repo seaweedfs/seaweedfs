@@ -486,6 +486,11 @@ func GetIdentityNameFromContext(r *http.Request) string {
 	return ""
 }
 
+// SessionOwnersClaim is the claim of an identity that has the ARNs of the role or the
+// user whose session it is. The server sets it from the verified session, whatever the
+// attributes of a token say.
+const SessionOwnersClaim = "seaweed:session-owners"
+
 // SetPrincipalArnInContext stores the authenticated principal ARN in the request
 // context. For an STS session the identity name is an opaque session subject, so
 // the ARN is the only place the assumed role and session name survive to the

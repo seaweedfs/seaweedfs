@@ -888,7 +888,7 @@ func (h *S3TablesHandler) authorizeViewOp(r *http.Request, operation, principal,
 	ctx := &PolicyContext{
 		TrustedIssuers:   h.trustedIssuers(r),
 		Subject:          callerSubject(r),
-		PrincipalArn:     callerPrincipalArn(r),
+		CallerArns:       callerArns(r),
 		IsLocalAccountID: h.localAccountIDs,
 		TableBucketName:  bucketName,
 		Namespace:        namespace,

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -29,12 +30,22 @@ var (
 	chunkReadStallDelay  = 100 * time.Millisecond
 )
 
+// chunkReadHangDelay is how long a body may stop arriving before its server is taken
+// for one that hangs, and not for one that is slow. The read then leaves it on no
+// budget: once every reader waits for such a server, nobody earns a hedge. A location
+// that has not answered at all runs into the timeout of the transport. Tests shorten it.
+var chunkReadHangDelay = 10 * time.Second
+
 // maxHedgesPerRead caps the extra requests a single chunk read can make.
 const maxHedgesPerRead = 2
 
 // errNoAnswer marks a location that had not even sent its response headers by
 // the time another location delivered the chunk.
 var errNoAnswer = errors.New("no response headers before another location delivered the chunk")
+
+// ErrAskLater is the error of a location that was not asked, as it has no room for
+// the read now. It is offered the read once more, after the other locations.
+var ErrAskLater = errors.New("no room for the read now")
 
 // Hedging is budgeted so that a cluster that is slow everywhere is not asked
 // for every chunk twice: hedges stay below a tenth of the chunk reads. Reads
@@ -59,6 +70,11 @@ func (p *chunkProgress) answer() {
 		p.answered.Store(true)
 		p.arrived()
 	}
+}
+
+// hangs reports whether the body stopped arriving chunkReadHangDelay ago.
+func (p *chunkProgress) hangs() bool {
+	return p.answered.Load() && time.Since(time.Unix(0, p.lastArrival.Load())) >= chunkReadHangDelay
 }
 
 // progressReader reports every piece of a response body that arrives.
@@ -199,8 +215,9 @@ func hedgedChunkPass(ctx context.Context, urls []string, buffer []byte, hedging 
 		noHedgeTil time.Time // no budget or memory was left for a hedge, look again then
 		stopAsking bool
 		finalErr   error
-		throttled  error // a hedge's server was too busy to serve it
-		otherErr   error // a location that failed other than with a 404
+		throttled  error    // a hedge's server was too busy to serve it
+		otherErr   error    // a location that failed other than with a 404
+		putBack    []string // the locations with ErrAskLater
 	)
 
 	// destination is where a new request reads: the caller's buffer when no
@@ -323,13 +340,15 @@ func hedgedChunkPass(ctx context.Context, urls []string, buffer []byte, hedging 
 		return pick
 	}
 
-	waitsFor := func() (urls []string) {
+	waitsFor := func() (urls []string, hang bool) {
+		hang = true
 		for _, a := range attempts {
 			if !a.finished {
 				urls = append(urls, a.url)
+				hang = hang && a.progress.hangs()
 			}
 		}
-		return urls
+		return urls, hang
 	}
 
 	askNext()
@@ -373,7 +392,8 @@ func hedgedChunkPass(ctx context.Context, urls []string, buffer []byte, hedging 
 			}
 			// The token comes first: room for a buffer may evict cached
 			// chunks, which is only worth it for a hedge that is sent.
-			free := unasked && leavesUnanswering(waitsFor(), url)
+			waiting, hang := waitsFor()
+			free := hang || unasked && leavesUnanswering(waiting, url)
 			if !free && !chunkReadHedges.Spend() {
 				noHedgeTil = time.Now().Add(chunkReadAnswerDelay)
 				continue
@@ -436,6 +456,21 @@ func hedgedChunkPass(ctx context.Context, urls []string, buffer []byte, hedging 
 			}
 			if a.scratch {
 				freeScratch(a.dst)
+			}
+			if errors.Is(r.err, ErrAskLater) {
+				if err == nil {
+					err, retryable = r.err, true
+				}
+				askNext()
+				// behind the one just asked, which may not answer
+				if !slices.Contains(putBack, a.url) {
+					putBack = append(putBack, a.url)
+					urls = append(urls[:len(urls):len(urls)], a.url)
+				}
+				if running == 0 {
+					askNext() // it was the last one
+				}
+				continue
 			}
 			if !r.retryable {
 				if a.hedge && errors.Is(r.err, ErrTooManyRequests) {

@@ -1670,8 +1670,11 @@ type CreateEntryRequest struct {
 	ExpectedCollection string `protobuf:"bytes,14,opt,name=expected_collection,json=expectedCollection,proto3" json:"expected_collection,omitempty"`
 	// Refuse with PRECONDITION_FAILED when no name has entry.hard_link_id any more.
 	LinkMustExist bool `protobuf:"varint,15,opt,name=link_must_exist,json=linkMustExist,proto3" json:"link_must_exist,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// The log_signature of the filer whose store entry.hard_link_counter was read
+	// from. A filer on that store takes the names that went since off the count.
+	LinkCountSignature int32 `protobuf:"varint,16,opt,name=link_count_signature,json=linkCountSignature,proto3" json:"link_count_signature,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *CreateEntryRequest) Reset() {
@@ -1807,6 +1810,13 @@ func (x *CreateEntryRequest) GetLinkMustExist() bool {
 		return x.LinkMustExist
 	}
 	return false
+}
+
+func (x *CreateEntryRequest) GetLinkCountSignature() int32 {
+	if x != nil {
+		return x.LinkCountSignature
+	}
+	return 0
 }
 
 // WriteCondition is the precondition the filer evaluates against the existing
@@ -9013,7 +9023,7 @@ const file_filer_proto_rawDesc = "" +
 	"\x04path\x18\x01 \x01(\fR\x04path\x12 \n" +
 	"\fhard_link_id\x18\x02 \x01(\fR\n" +
 	"hardLinkId\x12!\n" +
-	"\fbucket_inode\x18\x03 \x01(\x06R\vbucketInode\"\xb0\x05\n" +
+	"\fbucket_inode\x18\x03 \x01(\x06R\vbucketInode\"\xe2\x05\n" +
 	"\x12CreateEntryRequest\x12\x1c\n" +
 	"\tdirectory\x18\x01 \x01(\tR\tdirectory\x12%\n" +
 	"\x05entry\x18\x02 \x01(\v2\x0f.filer_pb.EntryR\x05entry\x12\x15\n" +
@@ -9034,7 +9044,8 @@ const file_filer_proto_rawDesc = "" +
 	"\n" +
 	"lock_token\x18\r \x01(\tR\tlockToken\x12/\n" +
 	"\x13expected_collection\x18\x0e \x01(\tR\x12expectedCollection\x12&\n" +
-	"\x0flink_must_exist\x18\x0f \x01(\bR\rlinkMustExist\x1a<\n" +
+	"\x0flink_must_exist\x18\x0f \x01(\bR\rlinkMustExist\x120\n" +
+	"\x14link_count_signature\x18\x10 \x01(\x05R\x12linkCountSignature\x1a<\n" +
 	"\x0eChunkAuthEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xf6\x05\n" +

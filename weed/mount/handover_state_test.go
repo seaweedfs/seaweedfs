@@ -894,7 +894,7 @@ func TestHandoverClassifiesEveryHandleField(t *testing.T) {
 		},
 		"InodeEntry": {"path": "crosses", "nlookup": "crosses", "extraPaths": "crosses"},
 		"dirState": {
-			"path": "crosses", "fileInode": "dropped", "fileInodeNs": "dropped", "moves": "dropped", "storedNs": "dropped", "isChildrenCached": "dropped", "readDirDirect": "dropped", "cachedExpiresTime": "dropped",
+			"path": "crosses", "fileInode": "dropped", "fileInodeNs": "dropped", "moves": "dropped", "storedNs": "dropped", "numberNs": "dropped", "isChildrenCached": "dropped", "readDirDirect": "dropped", "cachedExpiresTime": "dropped",
 			"lastAccess": "dropped", "lastRefresh": "dropped", "lastRebuildAttempt": "dropped",
 			"lastSectionAttempts": "dropped", "subdirCount": "crosses", "sameAs": "dropped", "heldAs": "dropped",
 		},
