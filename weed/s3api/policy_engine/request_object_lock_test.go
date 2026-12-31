@@ -34,6 +34,7 @@ func TestObjectLockConditionValues(t *testing.T) {
 		{name: "PutObject", method: http.MethodPut, target: "/b/o", retainUntil: days(10), want: lockOf("2026-01-20T12:00:00Z", "10")},
 		{name: "a second of the ten days has passed", method: http.MethodPut, target: "/b/o", retainUntil: days(10).Add(-time.Second), want: lockOf("2026-01-20T11:59:59Z", "10")},
 		{name: "a second more than ten days", method: http.MethodPut, target: "/b/o", retainUntil: days(10).Add(time.Second), want: lockOf("2026-01-20T12:00:01Z", "11")},
+		{name: "a thousand years", method: http.MethodPut, target: "/b/o", retainUntil: now.AddDate(1000, 0, 0), want: lockOf("3026-01-10T12:00:00Z", "365242")},
 		{name: "in the past", method: http.MethodPut, target: "/b/o", retainUntil: days(-2), want: lockOf("2026-01-08T12:00:00Z", "-2")},
 		{name: "another time zone", method: http.MethodPut, target: "/b/o", retainUntil: days(1).In(time.FixedZone("", 3600)), want: lockOf("2026-01-11T12:00:00Z", "1")},
 		{name: "CopyObject", method: http.MethodPut, target: "/b/o", header: map[string]string{"X-Amz-Copy-Source": "/b/src"}, retainUntil: days(1), want: lockOf("2026-01-11T12:00:00Z", "1")},

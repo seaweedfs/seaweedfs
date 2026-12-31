@@ -60,8 +60,8 @@ func addObjectLockValues(values map[string][]string, r *http.Request, now time.T
 	if !lock.RetainUntilDate.IsZero() {
 		values[objectLockRetainUntilKey] = []string{lock.RetainUntilDate.UTC().Format(time.RFC3339)}
 		// A part of a day counts as a day: when the request arrives, less is left than
-		// the days that the client asked for.
-		days := math.Ceil(lock.RetainUntilDate.Sub(now).Hours() / 24)
+		// the days that the client asked for. Sub does not count beyond 292 years.
+		days := math.Ceil(float64(lock.RetainUntilDate.Unix()-now.Unix()) / (24 * 60 * 60))
 		values[objectLockRemainingDaysKey] = []string{strconv.FormatInt(int64(days), 10)}
 	}
 	if lock.LegalHold != "" {
