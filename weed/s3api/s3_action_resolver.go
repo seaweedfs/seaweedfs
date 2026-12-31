@@ -178,6 +178,12 @@ func resolveFromQueryParameters(query url.Values, method string, hasObject bool)
 		}
 	}
 
+	// RenameObject writes its destination, whatever else is in the query. Only
+	// the route of tagging precedes it.
+	if hasObject && method == http.MethodPut && query.Has("renameObject") && !query.Has("tagging") {
+		return s3_constants.S3_ACTION_PUT_OBJECT
+	}
+
 	// ACL operations. A versionId retargets the request at a specific
 	// version, so the version ACL action applies, not the current-object one.
 	if query.Has("acl") {

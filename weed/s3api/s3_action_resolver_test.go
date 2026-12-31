@@ -180,6 +180,42 @@ func TestEmptyVersionIdDoesNotBypassCurrentObjectDeny(t *testing.T) {
 	}
 }
 
+// The route of RenameObject precedes those of the other PUT subresources but
+// tagging, so their parameters do not make it another action.
+func TestRenameObjectDoesNotBypassPutObjectDeny(t *testing.T) {
+	iam := &IdentityAccessManagement{isAuthEnabled: true}
+	if err := iam.PutPolicy("NoPut", `{"Version":"2012-10-17","Statement":[
+		{"Effect":"Allow","Action":"s3:*","Resource":"arn:aws:s3:::abc/*"},
+		{"Effect":"Deny","Action":"s3:PutObject","Resource":"arn:aws:s3:::abc/*"}]}`); err != nil {
+		t.Fatal(err)
+	}
+	identity := &Identity{Name: "locker", PolicyNames: []string{"NoPut"}, Account: &Account{Id: "test-account"}}
+	tests := []struct {
+		query      string
+		wantAction string
+		want       s3err.ErrorCode
+	}{
+		{"renameObject", s3_constants.S3_ACTION_PUT_OBJECT, s3err.ErrAccessDenied},
+		{"renameObject&acl", s3_constants.S3_ACTION_PUT_OBJECT, s3err.ErrAccessDenied},
+		{"renameObject&acl&versionId=v1", s3_constants.S3_ACTION_PUT_OBJECT, s3err.ErrAccessDenied},
+		{"renameObject&retention", s3_constants.S3_ACTION_PUT_OBJECT, s3err.ErrAccessDenied},
+		{"renameObject&legal-hold", s3_constants.S3_ACTION_PUT_OBJECT, s3err.ErrAccessDenied},
+		{"renameObject&tagging", s3_constants.S3_ACTION_PUT_OBJECT_TAGGING, s3err.ErrNone},
+		{"acl", s3_constants.S3_ACTION_PUT_OBJECT_ACL, s3err.ErrNone},
+	}
+	for _, tt := range tests {
+		t.Run(tt.query, func(t *testing.T) {
+			r, _ := http.NewRequest(http.MethodPut, "http://localhost/abc/key?"+tt.query, nil)
+			if got := ResolveS3Action(r, s3_constants.ACTION_WRITE, "abc", "key"); got != tt.wantAction {
+				t.Errorf("ResolveS3Action() = %q, want %q", got, tt.wantAction)
+			}
+			if got := iam.VerifyActionPermission(r, identity, s3_constants.ACTION_WRITE, "abc", "key"); got != tt.want {
+				t.Errorf("VerifyActionPermission() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 // A tagging request carrying versionId targets a specific version and must
 // resolve to the version-tagging action so a grant limited to current-object
 // tagging cannot reach historical versions.
