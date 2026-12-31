@@ -477,6 +477,8 @@ func TestFirstLinkOfAFileMadeInAFolderThatIsRenamed(t *testing.T) {
 	}{
 		{name: "empty folder"},
 		{name: "folder with a file", more: 1},
+		{name: "empty folder, isolating store", isolating: true},
+		{name: "folder with a file, isolating store", isolating: true, more: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			isolating := newTxnRenameStore()

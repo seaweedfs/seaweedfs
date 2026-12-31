@@ -293,7 +293,7 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 	// a SQL store keeps the transaction in the context and refuses calls
 	// through it once committed; the work after the commit uses this one
 	afterCommitCtx := ctx
-	effects, err := fs.runRenameTransaction(ctx, fmt.Sprintf("%s/%s", req.OldDirectory, req.OldName), req.Signatures, func(ctx context.Context, effects *renameEffects) (bool, error) {
+	effects, err := fs.runRenameTransaction(ctx, oldPath, req.Signatures, func(ctx context.Context, effects *renameEffects) (bool, error) {
 		oldEntry, err := fs.filer.FindEntry(ctx, oldParent.Child(req.OldName))
 		if err != nil {
 			// nothing is done yet, so a conflict here may run again
@@ -433,7 +433,7 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 	var shown *renameResponseSender
 	// Without the client's signature, so that it is sent the events of a rename
 	// that fails: it may have missed some of the responses.
-	effects, err := fs.runRenameTransaction(afterCommitCtx, fmt.Sprintf("%s/%s", req.OldDirectory, req.OldName), nil, func(ctx context.Context, effects *renameEffects) (bool, error) {
+	effects, err := fs.runRenameTransaction(afterCommitCtx, oldPath, nil, func(ctx context.Context, effects *renameEffects) (bool, error) {
 		held, shown = nil, nil
 		oldEntry, err := fs.filer.FindEntry(ctx, oldParent.Child(req.OldName))
 		if err != nil {
@@ -572,7 +572,7 @@ type renameEffects struct {
 // the transaction, it runs again in a new one, which reads that write and
 // moves it along instead of failing the rename. The signatures are for the
 // events of a rename that fails (endFailedRename).
-func (fs *FilerServer) runRenameTransaction(ctx context.Context, oldPath string, signatures []int32, attempt func(ctx context.Context, effects *renameEffects) (retryable bool, err error)) (*renameEffects, error) {
+func (fs *FilerServer) runRenameTransaction(ctx context.Context, oldPath util.FullPath, signatures []int32, attempt func(ctx context.Context, effects *renameEffects) (retryable bool, err error)) (*renameEffects, error) {
 	for n := 1; ; n++ {
 		txCtx, err := fs.filer.BeginTransaction(ctx)
 		if err != nil {
@@ -589,7 +589,13 @@ func (fs *FilerServer) runRenameTransaction(ctx context.Context, oldPath string,
 			time.Sleep(time.Duration(n) * 10 * time.Millisecond)
 			continue
 		}
-		commitErr := fs.filer.CommitTransaction(txCtx)
+		var commitErr error
+		if retryable { // one that cannot run again would be left half done
+			commitErr = fs.checkMovedFilesLocked(ctx, oldPath, effects.metadataEvents)
+		}
+		if commitErr == nil {
+			commitErr = fs.filer.CommitTransaction(txCtx)
+		}
 		if commitErr == nil {
 			fs.dropMovedNames(context.WithoutCancel(ctx), effects.metadataEvents)
 			return effects, nil
@@ -601,8 +607,38 @@ func (fs *FilerServer) runRenameTransaction(ctx context.Context, oldPath string,
 			return nil, fmt.Errorf("%s move commit error, attempt %d: %w", oldPath, n, commitErr)
 		}
 		glog.V(0).Infof("rename %s: running it again (%d of %d) after a concurrent write: %v", oldPath, n+1, renameAttempts, commitErr)
+		if errors.Is(commitErr, errMovedUnlocked) {
+			held, unlock, err := fs.filer.HoldFirstLinks(ctx, filer.AllFirstLinkLocks(oldPath))
+			if err != nil {
+				return nil, fmt.Errorf("lock the files in %s: %w", oldPath, err)
+			}
+			defer unlock()
+			ctx = held
+			continue
+		}
 		time.Sleep(time.Duration(n) * 10 * time.Millisecond)
 	}
+}
+
+var errMovedUnlocked = fmt.Errorf("%w: a file was made in the folder", filer.ErrTransactionConflict)
+
+// checkMovedFilesLocked fails with errMovedUnlocked if a rename moved a file out
+// of folder without its lock: one made after lockLinksAt had listed the folder,
+// where no lock can be taken inside the transaction.
+func (fs *FilerServer) checkMovedFilesLocked(ctx context.Context, folder util.FullPath, events []metadataEvent) error {
+	if !fs.ringPeerSharesStore() || !fs.filer.LocksBeforeTransaction() || fs.filer.RefusesConflictingCommits(ctx, folder) {
+		return nil
+	}
+	for _, event := range events {
+		if event.oldEntry == nil || event.newEntry == nil || event.oldEntry.IsDirectory() || len(event.oldEntry.HardLinkId) > 0 {
+			continue
+		}
+		p := event.oldEntry.FullPath
+		if dir, _ := p.DirAndName(); dir == string(folder) && !filer.HoldsLink(ctx, filer.FirstLinkLock(p)) {
+			return errMovedUnlocked
+		}
+	}
+	return nil
 }
 
 // endFailedRename rolls back the transaction txCtx of a rename that failed. A
