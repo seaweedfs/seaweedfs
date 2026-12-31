@@ -61,10 +61,10 @@ var copyReplaceSystemHeaders = []string{
 }
 
 // copySourceContentType is the type that readers get for the source of a copy, which its
-// copy has as well. A symlink is one in the copy, too, and needs no type.
+// copy has as well. A symlink is one in the copy, too, and needs no type of its own.
 func copySourceContentType(entry *filer_pb.Entry) string {
 	if os.FileMode(entry.GetAttributes().GetFileMode())&os.ModeSymlink != 0 {
-		return entry.GetAttributes().GetMime()
+		return storedContentType(entry)
 	}
 	return objectContentType(entry)
 }

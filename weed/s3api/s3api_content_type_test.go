@@ -4,6 +4,7 @@ import (
 	"encoding/xml"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -127,4 +128,12 @@ func TestMountEditKeepsOctetStream(t *testing.T) {
 	}
 	assert.Equal(t, octetStream, edit(""))
 	assert.Equal(t, "text/csv", edit("text/csv"))
+}
+
+func TestCopySourceContentTypeOfSymlink(t *testing.T) {
+	link := &filer_pb.Entry{Name: "link.html", Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeSymlink | 0o777)}}
+	assert.Empty(t, copySourceContentType(link))
+	setContentType(link, "link.html", octetStream)
+	link.Attributes.Mime = "" // as the store of a filer does
+	assert.Equal(t, octetStream, copySourceContentType(link))
 }

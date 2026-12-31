@@ -2575,12 +2575,17 @@ func contentTypeOfName(name string) string {
 	return ""
 }
 
+// storedContentType is the type that a client asked for, else the one of the filer. A mount
+// keeps the first, but sets the second to what it detects.
+func storedContentType(entry *filer_pb.Entry) string {
+	return cmp.Or(string(entry.GetExtended()["Content-Type"]), entry.GetAttributes().GetMime())
+}
+
 // objectContentType is the Content-Type GET and HEAD send for entry, and a
 // metadata=true listing shows: the stored type, else inode/symlink for a
 // symlink, else one guessed from the name.
 func objectContentType(entry *filer_pb.Entry) string {
-	// First the type that a client asked for: a mount keeps it, but sets Mime to what it detects.
-	mimeType := cmp.Or(string(entry.GetExtended()["Content-Type"]), entry.GetAttributes().GetMime())
+	mimeType := storedContentType(entry)
 	if mimeType == "" && os.FileMode(entry.GetAttributes().GetFileMode())&os.ModeSymlink != 0 {
 		// The name says nothing about an empty body; call it what file(1) does.
 		mimeType = s3_constants.SymlinkContentType
