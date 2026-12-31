@@ -34,6 +34,10 @@ jobs:
     # Pull requests always stay on GitHub-hosted runners.
     runs-on: ${{ github.event_name == 'push' && github.ref == 'refs/heads/ci/master-suites-local-runners' && vars.MASTER_PUSH_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        try: [1, 2, 3, 4]
     steps:
       - name: Check out code
         uses: actions/checkout@v7
