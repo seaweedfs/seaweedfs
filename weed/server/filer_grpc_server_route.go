@@ -115,9 +115,11 @@ func (fs *FilerServer) linkablesAtOwner(ctx context.Context, fullpath util.FullP
 
 // createEntryOverLinkable is filer.CreateEntry for a caller that has authorized
 // the entry and holds its path until unlock. The write goes to the write owner
-// of the path if it has to (linkablesAtOwner), without this filer's lock.
-// unlocked reports that the caller does not hold the path any more: a rename
-// can hide an entry stored in spite of err.
+// of the path if it has to (linkablesAtOwner), without this filer's lock. It
+// then fails with ErrPreconditionFailed if existing, an entry that the caller
+// has checked, is no longer what the path has. unlocked reports that the caller
+// does not hold the path any more: a rename can hide an entry stored in spite
+// of err.
 func (fs *FilerServer) createEntryOverLinkable(ctx context.Context, unlock func(), entry, existing *filer.Entry, exclusive, skipParents bool, maxFilenameLength uint32) (unlocked bool, err error) {
 	create := func(ctx context.Context) error {
 		return fs.filer.CreateEntry(ctx, entry, existing, exclusive, false, nil, skipParents, maxFilenameLength)
@@ -129,11 +131,15 @@ func (fs *FilerServer) createEntryOverLinkable(ctx context.Context, unlock func(
 		return false, err
 	}
 	unlock()
+	var condition *filer_pb.WriteCondition
+	if existing != nil {
+		condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: existing.ToProtoEntry()}}}
+	}
 	dir, _ := entry.DirAndName()
 	key := entryRouteKey(entry.FullPath)
 	forwarded, err := fs.forwardToWriteOwner(ctx, key, func(owner pb.ServerAddress) error {
 		req := &filer_pb.CreateEntryRequest{
-			Directory: dir, Entry: entry.ToProtoEntry(), SkipCheckParentDirectory: skipParents, Fsync: filer.SyncWrite(ctx),
+			Directory: dir, Entry: entry.ToProtoEntry(), SkipCheckParentDirectory: skipParents, Fsync: filer.SyncWrite(ctx), Condition: condition,
 		}
 		fs.moveCreate(req, owner)
 		return fs.callWriteOwner(ctx, false, key, owner, func(client filer_pb.SeaweedFilerClient) error {
@@ -142,6 +148,9 @@ func (fs *FilerServer) createEntryOverLinkable(ctx context.Context, unlock func(
 	})
 	if forwarded {
 		return true, err
+	}
+	if existing != nil {
+		return true, filer_pb.ErrPreconditionFailed // checked before the lock was released
 	}
 	relock, waited := fs.lockEntryWrite("CreateEntry", entry.FullPath)
 	defer relock()

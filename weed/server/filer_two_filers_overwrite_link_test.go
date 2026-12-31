@@ -3,6 +3,7 @@ package weed_server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -257,5 +258,94 @@ func TestForwardedOverwriteRefusedByNonOwner(t *testing.T) {
 	}
 	if deleted := append(queuedDeletions(h.fsA.filer), queuedDeletions(h.fsB.filer)...); len(deleted) > 0 {
 		t.Errorf("refused writes deleted %v", deleted)
+	}
+}
+
+// A copy checks the file it replaces, and the write owner stores the copy only
+// over that file.
+func TestForwardedCopyChecksTheDestination(t *testing.T) {
+	size := int64(4)
+	for _, tc := range []struct {
+		name          string
+		preconditions copyRequestPreconditions
+		refused       bool
+		want          string
+	}{
+		{name: "any size", want: "5,4200000001"},
+		{name: "size given", preconditions: copyRequestPreconditions{dstSize: &size}, refused: true, want: "5,4300000001"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newLinkingFilers(t, newMapStore(t))
+			r := h.newRound()
+			x := r.nameOwnedBy("f", h.addrA)
+			if err := r.create(h.addrA, &filer_pb.Entry{Name: x, Attributes: raceFileAttributes(), Chunks: raceChunk("5,4100000001")}, false); err != nil {
+				t.Fatal(err)
+			}
+			// A holds the path, so the copy waits there after its check.
+			unlock, _ := h.fsA.lockEntryWrite("test", util.NewFullPath(r.dir, x))
+			type result struct {
+				code   int
+				stored bool
+				err    error
+			}
+			copied := make(chan result, 1)
+			go func() {
+				code, stored, err := h.fsB.commitCopiedEntry(context.Background(), overwriting(r.dir, x, raceChunk("5,4200000001")), nil, true, false, tc.preconditions, 0)
+				copied <- result{code, stored, err}
+			}()
+			time.Sleep(300 * time.Millisecond)
+			changed := overwriting(r.dir, x, raceChunk("5,4300000001"))
+			changed.FileSize = 9
+			err := h.fsA.filer.CreateEntry(context.Background(), changed, nil, false, false, nil, false, 255)
+			unlock()
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := <-copied
+			if (got.err != nil) != tc.refused || (got.code == http.StatusPreconditionFailed) != tc.refused || got.stored == tc.refused {
+				t.Errorf("answer %+v", got)
+			}
+			if entry, err := r.lookup(h.addrA, x); err != nil || entry.Chunks[0].GetFileIdString() != tc.want {
+				t.Errorf("the file has %v, %v, want %s", entry, err, tc.want)
+			}
+		})
+	}
+}
+
+// The filer becomes the write owner itself after it released the path. A file
+// that the caller has read may have a link by then.
+func TestOverwriteWhenTheOwnerChanges(t *testing.T) {
+	for _, checked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("checked=%v", checked), func(t *testing.T) {
+			h := newLinkingFilers(t, newMapStore(t))
+			r := h.newRound()
+			x := r.nameOwnedBy("f", h.addrA)
+			if err := r.create(h.addrA, &filer_pb.Entry{Name: x, Attributes: raceFileAttributes(), Chunks: raceChunk("5,5100000001")}, false); err != nil {
+				t.Fatal(err)
+			}
+			var existing *filer.Entry
+			if checked {
+				var err error
+				if existing, err = h.fsB.filer.FindEntry(context.Background(), util.NewFullPath(r.dir, x)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			unlock := func() {
+				if _, err := r.linkEntry(h.addrA, 0, x, "w"); err != nil {
+					t.Error(err)
+				}
+				setRing(h.fsB, 0, []pb.ServerAddress{h.addrB})
+			}
+			unlocked, err := h.fsB.createEntryOverLinkable(context.Background(), unlock, overwriting(r.dir, x, raceChunk("5,5200000001")), existing, false, false, 255)
+			if !unlocked || errors.Is(err, filer_pb.ErrPreconditionFailed) != checked || (err != nil) != checked {
+				t.Fatalf("unlocked %v, %v", unlocked, err)
+			}
+			if deleted := append(queuedDeletions(h.fsA.filer), queuedDeletions(h.fsB.filer)...); slices.Contains(deleted, "5,5100000001") {
+				t.Errorf("deleted %v, which w has", deleted)
+			}
+			if entry, err := r.lookup(h.addrA, "w"); err != nil || len(entry.Chunks) != 1 {
+				t.Errorf("w has %v, %v", entry, err)
+			}
+		})
 	}
 }

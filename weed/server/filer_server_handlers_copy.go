@@ -3,6 +3,7 @@ package weed_server
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -221,8 +222,20 @@ func (fs *FilerServer) checkCopyDestination(ctx context.Context, dstPath util.Fu
 
 // commitCopiedEntry stores the copy under the destination's entry lock: as a
 // create, it lands before a rename or delete of a directory above, or after.
-// stored is false when it failed before CreateEntry; code is the status then.
+// stored is false when it failed before it could store the entry. The check of
+// the destination runs again if the filer that the copy was sent on to finds
+// another entry there.
 func (fs *FilerServer) commitCopiedEntry(ctx context.Context, newEntry, readDstEntry *filer.Entry, overwrite, dataOnly bool, preconditions copyRequestPreconditions, ttlSeconds int32) (code int, stored bool, err error) {
+	for range entryUpdateAttempts {
+		code, stored, err = fs.tryCommitCopiedEntry(ctx, newEntry, readDstEntry, overwrite, dataOnly, preconditions, ttlSeconds)
+		if !stored || !errors.Is(err, filer_pb.ErrPreconditionFailed) {
+			return code, stored, err
+		}
+	}
+	return http.StatusPreconditionFailed, false, err
+}
+
+func (fs *FilerServer) tryCommitCopiedEntry(ctx context.Context, newEntry, readDstEntry *filer.Entry, overwrite, dataOnly bool, preconditions copyRequestPreconditions, ttlSeconds int32) (code int, stored bool, err error) {
 	// The path is not resolved again: the lock covers the request's path, and
 	// the check refuses a destination that became a directory since.
 	unlock, _ := fs.lockEntryWrite("copy", newEntry.FullPath)
