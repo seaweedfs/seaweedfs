@@ -135,6 +135,9 @@ type FileHandle struct {
 	// nanoseconds, or zero once the filer has stored the file at its name
 	// since: see awaitTakenName.
 	openedToWrite atomic.Int64
+	// opensToWrite counts the opens for writing that are not in openedToWrite yet,
+	// as the filer is asked: an event does not end the handle meanwhile.
+	opensToWrite atomic.Int32
 	// dirSaved is closed once the times are saved that the file's create gave
 	// its directory, when its flushes wait for that: see awaitDirSaved.
 	dirSaved atomic.Value // <-chan struct{}
