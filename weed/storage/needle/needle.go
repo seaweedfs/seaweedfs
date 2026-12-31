@@ -12,6 +12,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/images"
 	. "github.com/seaweedfs/seaweedfs/weed/storage/types"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 const (
@@ -127,6 +128,19 @@ func CreateNeedleFromRequest(r *http.Request, fixJpgOrientation bool, sizeLimit 
 
 	return
 }
+
+// Decompress replaces gzipped data with the bytes it holds.
+func (n *Needle) Decompress() error {
+	data, err := util.DecompressData(n.Data)
+	if err != nil {
+		return fmt.Errorf("decompress needle %s: %w", n.Id, err)
+	}
+	n.Data = data
+	n.Checksum = NewCRC(data)
+	n.Flags &^= FlagIsCompressed
+	return n.checkDataSize()
+}
+
 func (n *Needle) ParsePath(fid string) (err error) {
 	length := len(fid)
 	if length <= CookieSize*2 {

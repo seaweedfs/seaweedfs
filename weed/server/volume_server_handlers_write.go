@@ -156,6 +156,20 @@ func (vs *VolumeServer) PostHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// a version 1 record has no flag to tell that its data is compressed
+	if v := vs.store.GetVolume(volumeId); v != nil && v.Version() == needle.Version1 && reqNeedle.IsCompressed() {
+		if int64(originalSize) > vs.fileSizeLimitBytes {
+			ne = fmt.Errorf("file over the limited %d bytes", vs.fileSizeLimitBytes)
+		} else {
+			ne = reqNeedle.Decompress()
+		}
+		if ne != nil {
+			stats.VolumeServerFileWriteFailures.Inc()
+			writeJsonError(w, r, http.StatusBadRequest, ne)
+			return
+		}
+	}
+
 	// use context.WithoutCancel to avoid context cancellation when the client connection is closed
 	isUnchanged, writeError := topology.ReplicatedWrite(context.WithoutCancel(ctx), vs.GetMaster, vs.grpcDialOption, vs.store, volumeId, reqNeedle, r, vs.replicaJwt(r, vid, fid, writeSigningKey), vs.replicaContentMd5(reqNeedle, contentMd5), vs.replicaContentCrc32c(reqNeedle, r.Header.Get(needle.ContentCrc32cHeader)))
 	if writeError != nil {

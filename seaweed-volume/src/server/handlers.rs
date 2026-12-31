@@ -4876,6 +4876,34 @@ async fn store_upload(
         (body_data, is_gzipped)
     };
 
+    // A version 1 record has no flag to tell that its data is compressed.
+    let is_version1 = || {
+        let store = state.store.read().unwrap();
+        store
+            .find_volume(vid)
+            .is_some_and(|(_, v)| v.version() == VERSION_1)
+    };
+    let (final_data, final_is_gzipped) = if final_is_gzipped && is_version1() {
+        let limit = state.file_size_limit_bytes;
+        if limit > 0 && original_data_size as i64 > limit {
+            return write_failure(
+                StatusCode::BAD_REQUEST,
+                format!("file over the limited {limit} bytes"),
+                Some(&query),
+            );
+        }
+        let Ok(data) = maybe_decompress_gzip(&final_data) else {
+            return write_failure(
+                StatusCode::BAD_REQUEST,
+                format!("decompress needle {needle_id}: not valid gzip data"),
+                Some(&query),
+            );
+        };
+        (data, false)
+    } else {
+        (final_data, final_is_gzipped)
+    };
+
     let mut n = Needle {
         id: needle_id,
         cookie,
@@ -15998,6 +16026,71 @@ pub(crate) mod tests {
             assert_eq!(replica.last_modified, 1700000000);
         }
         peer_server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_version1_volume_stores_uncompressed_bytes() {
+        use crate::storage::volume::VolumeSpec;
+        use tower::ServiceExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let spec = VolumeSpec {
+            version: VERSION_1,
+            ..Default::default()
+        };
+        state
+            .store
+            .write()
+            .unwrap()
+            .add_volume(VolumeId(2), DiskType::HardDrive, &spec)
+            .unwrap();
+        let payload = "compressible version 1 text ".repeat(64).into_bytes();
+        let gzipped = try_gzip_data(&payload).unwrap();
+        let send = |request: Request<Body>| {
+            super::super::volume_server::build_admin_router(state.clone()).oneshot(request)
+        };
+        for (id, query, encoding, body, status) in [
+            (0x6e7a_0c10u64, "", None, &payload, StatusCode::CREATED),
+            (0x6e7a_0c11, "", Some("gzip"), &gzipped, StatusCode::CREATED),
+            (
+                0x6e7a_0c12,
+                "?type=replicate",
+                Some("gzip"),
+                &gzipped,
+                StatusCode::CREATED,
+            ),
+            (
+                0x6e7a_0c13,
+                "",
+                Some("gzip"),
+                &payload,
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let path = format!("/2,{id:x}{TEST_COOKIE:08x}");
+            let mut request = Request::builder()
+                .method(Method::POST)
+                .uri(format!("{path}{query}"))
+                .header(header::CONTENT_TYPE, "text/plain");
+            if let Some(encoding) = encoding {
+                request = request.header(header::CONTENT_ENCODING, encoding);
+            }
+            let response = send(request.body(Body::from(body.clone())).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status, "upload {id:x}");
+            if status != StatusCode::CREATED {
+                continue;
+            }
+            let response = send(Request::builder().uri(&path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "read {id:x}");
+            let read = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert!(read == payload, "read {id:x}: {} bytes", read.len());
+        }
     }
 
     #[tokio::test]
