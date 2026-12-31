@@ -563,6 +563,23 @@ func StaticRoleID(role *RoleDefinition) string {
 // file.
 const RoleSourceStaticConfig = "static-config"
 
+// roleOfPrincipal returns the role that a principal names, nil if it names none
+// or one that does not exist.
+func (m *IAMManager) roleOfPrincipal(ctx context.Context, principal string) (*RoleDefinition, error) {
+	roleName := utils.ExtractRoleNameFromPrincipal(principal)
+	if roleName == "" {
+		return nil, nil
+	}
+	role, err := m.roleStore.GetRole(ctx, m.getFilerAddress(), roleName)
+	if errors.Is(err, ErrRoleNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("resolve role %s: %w", roleName, err)
+	}
+	return role, nil
+}
+
 // checkSessionRoleBinding refuses a session issued for a role that has since
 // been deleted, or replaced by a role reusing its name: the role's current ID
 // must be the one the session carries. It runs for every session carrying a
@@ -1769,6 +1786,11 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 				policies = roleDef.AttachedPolicies
 				role = roleDef
 			}
+		} else if sessionInfo == nil {
+			// The names of an OIDC token used as is can be those of a group.
+			if role, err = m.roleOfPrincipal(ctx, request.Principal); err != nil {
+				return false, err
+			}
 		}
 		if bucketPolicyName != "" {
 			// Enforce an upper bound on the number of policies to avoid excessive allocations
@@ -1899,13 +1921,12 @@ func (m *IAMManager) IsPrincipalActionExplicitlyDenied(ctx context.Context, prin
 		if role, err = m.checkSessionRoleBinding(ctx, sessionInfo); err != nil {
 			return false, err
 		}
-	} else if roleName := utils.ExtractRoleNameFromPrincipal(principal); roleName != "" {
+	} else {
 		// An OIDC token used as is has its role as the principal, and the
 		// caller knows none of the role's policies.
 		var err error
-		role, err = m.roleStore.GetRole(ctx, m.getFilerAddress(), roleName)
-		if err != nil && !errors.Is(err, ErrRoleNotFound) {
-			return false, fmt.Errorf("resolve role %s: %w", roleName, err)
+		if role, err = m.roleOfPrincipal(ctx, principal); err != nil {
+			return false, err
 		}
 		if role != nil && len(policyNames) == 0 {
 			policyNames = role.AttachedPolicies

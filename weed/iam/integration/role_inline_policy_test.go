@@ -140,6 +140,29 @@ func TestPoliciesOfTheRoleOfAnOIDCToken(t *testing.T) {
 
 // A role that has nothing but inline policies has the rights they give, and no
 // others, also where the default is to allow.
+// The caller can have the policies of a group besides, which take the place of the
+// attached ones of the role only.
+func TestInlinePoliciesOfTheRoleOfAnOIDCTokenWithPolicyNames(t *testing.T) {
+	ctx := context.Background()
+	m := setupIntegratedIAMSystem(t)
+	token := createTestJWT(t, "https://test-issuer.com", "test-user-123", "test-signing-key")
+	require.NoError(t, m.CreatePolicy(ctx, "", "group-read", statementPolicy("Allow", "s3:GetObject", "arn:aws:s3:::bucket/*")))
+	require.NoError(t, m.CreateRole(ctx, "", "app", &RoleDefinition{
+		InlinePolicies: map[string]*policy.PolicyDocument{"no-secrets": statementPolicy("Deny", "s3:*", "arn:aws:s3:::bucket/secret/*")},
+	}))
+	for _, tt := range []struct {
+		role, key string
+		want      bool
+	}{{"app", "public/key", true}, {"app", "secret/key", false}, {"not-there", "secret/key", true}} {
+		allowed, err := m.IsActionAllowed(ctx, &ActionRequest{
+			Principal: "arn:aws:iam::role/" + tt.role, Action: "s3:GetObject", Resource: "arn:aws:s3:::bucket/" + tt.key,
+			SessionToken: token, PolicyNames: []string{"group-read"},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, tt.want, allowed, "%s on %s", tt.role, tt.key)
+	}
+}
+
 func TestARoleWithInlinePoliciesOnly(t *testing.T) {
 	ctx := context.Background()
 	for _, defaultEffect := range []string{"Deny", "Allow"} {
