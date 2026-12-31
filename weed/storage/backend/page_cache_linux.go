@@ -21,6 +21,19 @@ func adviseSequential(f *os.File) error {
 	return unix.Fadvise(int(f.Fd()), 0, 0, unix.FADV_SEQUENTIAL)
 }
 
+// readAhead starts to read the range into the page cache and does not wait. A call with
+// FADV_WILLNEED reads no more than the device takes at a time or its readahead, which is
+// 128 KB by default, whichever is more.
+func readAhead(f *os.File, off, n int64) error {
+	const step = 128 << 10
+	for ; n > 0; off, n = off+step, n-step {
+		if err := unix.Fadvise(int(f.Fd()), off, min(n, step), unix.FADV_WILLNEED); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // FADV_DONTNEED skips dirty pages, so it never loses data.
 func dropPages(f *os.File, off, n int64) error {
 	if n <= 0 {

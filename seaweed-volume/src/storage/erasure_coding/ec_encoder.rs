@@ -349,6 +349,12 @@ pub fn rebuild_ec_files(
     while remaining > 0 {
         let to_process = remaining.min(block_size as i64) as usize;
 
+        if offset.is_multiple_of(EC_READ_AHEAD as u64) {
+            for c in input_caches.iter_mut().flatten() {
+                c.read_ahead(offset, remaining.min(EC_READ_AHEAD as i64) as u64);
+            }
+        }
+
         // Allocate buffers for all shards. Option<Vec<u8>> is required by rs.reconstruct()
         let mut buffers: Vec<Option<Vec<u8>>> = vec![None; total_shards];
 
@@ -950,6 +956,12 @@ fn read_from_data_shards(
 /// the uniform block is.
 const ENCODE_BUFFER_SIZE: usize = 256 * 1024;
 
+/// How much of each shard is read at a time. An encode reads the data shards from places
+/// in the .dat that are a block apart, a rebuild reads them from a file each. A spinning
+/// disk needs longer to get from one to the next than to read one buffer there. Mirrors
+/// Go's ecReadAhead.
+const EC_READ_AHEAD: usize = 4 << 20;
+
 /// Shape of one encode run: the Reed-Solomon split and the block sizes that
 /// fix where every byte of the .dat lands in the shards. Mirrors Go's
 /// `ECContext`. `buffer_size` must divide both block sizes.
@@ -1057,7 +1069,15 @@ impl EncodeRun<'_> {
         }
         let batch_count = block_size / buffer_size;
         for b in 0..batch_count {
-            self.encode_one_batch(row_offset + (b * buffer_size) as u64, block_size)?;
+            let done = b * buffer_size;
+            if done.is_multiple_of(EC_READ_AHEAD) {
+                let n = EC_READ_AHEAD.min(block_size - done) as u64;
+                for i in 0..self.data_shards {
+                    let shard = row_offset + (i * block_size) as u64;
+                    self.dat_cache.read_ahead(shard + done as u64, n);
+                }
+            }
+            self.encode_one_batch(row_offset + done as u64, block_size)?;
         }
         Ok(())
     }
