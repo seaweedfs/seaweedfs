@@ -262,6 +262,9 @@ func (s3iam *S3IAMIntegration) AuthorizeAction(ctx context.Context, identity *IA
 	// prefix promoted into objectKey is not part of the URL; resolve against
 	// the bucket-level object so ?versions and ?uploads keep their own action.
 	specificAction, resourceArn := resolveS3AuthTarget(action, bucket, resourceObjectKey, r)
+	for key, values := range conditionalWriteKeys(r, specificAction) {
+		requestContext[key] = values
+	}
 
 	// Create action request
 	actionRequest := &integration.ActionRequest{
