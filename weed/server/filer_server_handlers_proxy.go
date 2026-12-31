@@ -227,53 +227,63 @@ func (fs *FilerServer) proxyRead(r *http.Request, fileId string, targetURLs []st
 		slices.SortStableFunc(targetURLs, func(a, b string) int { return proxySlotsTaken(a) - proxySlotsTaken(b) })
 		targetURLs = util_http.ReachableFirst(targetURLs) // a server that hangs has room
 		first := targetURLs[0]
-		if err := acquireProxySemaphore(ctx, hostOfUrl(first)); err != nil {
-			glog.V(0).InfofCtx(ctx, "proxy to %s cancelled while waiting: %v", hostOfUrl(first), err)
+		firstSlot := newProxySlot(hostOfUrl(first))
+		if err := acquireProxySemaphore(ctx, firstSlot.host); err != nil {
+			glog.V(0).InfofCtx(ctx, "proxy to %s cancelled while waiting: %v", firstSlot.host, err)
 			return nil, &proxyFailure{status: http.StatusServiceUnavailable}
 		}
-		var firstAsked atomic.Bool
-		unanswered := 0
+		firstSlotFree := true       // not taken by a request yet
+		var unanswered []*proxySlot // of the requests without an answer
 		var asked []string
 
 		response, _, err := util_http.OpenChunk(ctx, targetURLs, func(ctx context.Context, targetURL string) (*http.Response, error) {
 			host := hostOfUrl(targetURL)
-			hasSlot := targetURL == first && firstAsked.CompareAndSwap(false, true) || tryAcquireProxySemaphore(host)
+			var slot *proxySlot
 
 			mu.Lock()
-			if !hasSlot && unanswered == 0 && len(asked) > 0 {
+			switch {
+			case targetURL == first && firstSlotFree:
+				slot, firstSlotFree = firstSlot, false
+			case tryAcquireProxySemaphore(host):
+				slot = newProxySlot(host)
+			case len(unanswered) > 0:
+				// A read whose server does not answer does not wait for a slot at the
+				// next one. It keeps the slot that it has until both requests have
+				// ended, so there are no more of these than slots of other servers.
+				slot = unanswered[0].share()
+			case len(asked) == 0 && firstSlotFree:
+				slot = firstSlot.share() // first was just found not to answer
+			default:
 				// All before it have failed. The others may have room.
 				mu.Unlock()
 				return nil, util_http.ErrAskLater
 			}
-			// A read whose server does not answer, or was just found not to, leaves it
-			// without a wait for a slot at the next one: there are no more of these than
-			// slots of servers that hang.
 			asked = append(asked, targetURL)
-			unanswered++
+			unanswered = append(unanswered, slot)
 			mu.Unlock()
 
 			response, failed := fs.askVolumeServer(ctx, r, fileId, targetURL)
 
 			mu.Lock()
 			defer mu.Unlock()
-			unanswered--
-			release := func() {}
-			if hasSlot {
-				release = sync.OnceFunc(func() { releaseProxySemaphore(host) })
-			}
+			i := slices.Index(unanswered, slot)
+			unanswered = slices.Delete(unanswered, i, i+1)
 			if failed != nil {
-				release()
+				slot.release()
 				if failed.rank() >= failure.rank() {
 					failure = failed
 				}
 				return nil, failed
 			}
-			response.Body = &proxySlotBody{ReadCloser: response.Body, release: release}
+			response.Body = &proxySlotBody{ReadCloser: response.Body, release: sync.OnceFunc(slot.release)}
 			return response, nil
 		})
-		if !firstAsked.Swap(true) {
-			releaseProxySemaphore(hostOfUrl(first))
+		mu.Lock()
+		if firstSlotFree {
+			firstSlotFree = false
+			firstSlot.release()
 		}
+		mu.Unlock()
 		if err == nil {
 			return response, nil
 		}
@@ -286,6 +296,29 @@ func (fs *FilerServer) proxyRead(r *http.Request, fileId string, targetURLs []st
 		mu.Unlock()
 	}
 	return nil, failure
+}
+
+// proxySlot is a slot of a volume server that one or more requests of a read hold.
+type proxySlot struct {
+	host    string
+	holders atomic.Int32
+}
+
+func newProxySlot(host string) *proxySlot {
+	s := &proxySlot{host: host}
+	return s.share()
+}
+
+func (s *proxySlot) share() *proxySlot {
+	s.holders.Add(1)
+	return s
+}
+
+// release gives the slot back with the last request that holds it.
+func (s *proxySlot) release() {
+	if s.holders.Add(-1) == 0 {
+		releaseProxySemaphore(s.host)
+	}
 }
 
 // proxySlotBody gives the slot of a read back when its body is closed.

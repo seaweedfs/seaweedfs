@@ -755,6 +755,116 @@ func TestProxyReadComesBackToAFullReplica(t *testing.T) {
 	}
 }
 
+// A request to a server without a free slot counts for the server that the read left:
+// that slot is free again once both requests have ended, whichever ends first.
+func TestProxyReadKeepsTheSlotOfTheServerItLeft(t *testing.T) {
+	const wait = 5 * time.Second
+	serve := func(handler http.HandlerFunc) (url, host string) {
+		server := httptest.NewServer(handler)
+		host = server.Listener.Addr().String()
+		t.Cleanup(server.Close)
+		t.Cleanup(func() { proxySemaphores.Delete(host) })
+		return server.URL + "/" + proxyTestFileId, host
+	}
+	fail, failed := make(chan struct{}), make(chan struct{}, 10)
+	slow, slowHost := serve(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-fail: // one request, the others get no answer
+			w.WriteHeader(http.StatusInternalServerError)
+			failed <- struct{}{}
+		case <-r.Context().Done():
+		}
+	})
+	fullAsked, answer := make(chan struct{}, 10), make(chan struct{})
+	full, fullHost := serve(func(w http.ResponseWriter, r *http.Request) {
+		fullAsked <- struct{}{}
+		select {
+		case <-answer:
+			io.WriteString(w, "chunk")
+			w.(http.Flusher).Flush()
+		case <-r.Context().Done():
+		}
+		<-r.Context().Done() // the body does not end
+	})
+	good, _ := serve(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "chunk") })
+
+	fs := &FilerServer{volumeGuard: security.NewGuard([]string{}, "", 10, "", 10, "", "")}
+	read := func(ctx context.Context, urls ...string) int {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodGet, "http://filer:8888/?proxyChunkId="+proxyTestFileId, nil).WithContext(ctx)
+		fs.proxyToVolumeServerURL(w, r, proxyTestFileId, urls...)
+		return w.Code
+	}
+	receive := func(c <-chan struct{}, what string) {
+		t.Helper()
+		select {
+		case <-c:
+		case <-time.After(wait):
+			t.Fatalf("%s did not happen", what)
+		}
+	}
+	for range 100 { // fill the budget that the second requests are on
+		read(context.Background(), good)
+	}
+	// one slot is left at the slow server, and none at the full one
+	for i := range 2*proxyReadConcurrencyPerVolumeServer - 1 {
+		host := fullHost
+		if i >= proxyReadConcurrencyPerVolumeServer {
+			host = slowHost
+		}
+		if err := acquireProxySemaphore(context.Background(), host); err != nil {
+			t.Fatal(err)
+		}
+	}
+	slotIsFree := func() bool {
+		t.Helper()
+		for deadline := time.Now().Add(wait); len(proxySemaphore(slowHost)) == proxyReadConcurrencyPerVolumeServer; time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				return false
+			}
+		}
+		return len(proxySemaphore(slowHost)) == proxyReadConcurrencyPerVolumeServer-1
+	}
+
+	// The slow server fails while the full one does not answer.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{}, 1)
+	go func() { read(ctx, slow, full); done <- struct{}{} }()
+	receive(fullAsked, "the request to the full server")
+	fail <- struct{}{}
+	receive(failed, "the answer of the slow server")
+	later, cancelLater := context.WithTimeout(context.Background(), 600*time.Millisecond)
+	defer cancelLater()
+	if code := read(later, slow, full); code != http.StatusServiceUnavailable {
+		t.Errorf("got %d, want 503 for a read that waits for a slot", code)
+	}
+	if len(fullAsked) > 0 {
+		t.Error("a later read went to the full server without a slot as well")
+	}
+	cancel()
+	receive(done, "the end of the first read")
+	if !slotIsFree() {
+		t.Errorf("%d slots of the slow server are taken after the first read", len(proxySemaphore(slowHost)))
+	}
+
+	// The slow server does not answer, and the full one sends the chunk.
+	ctx, cancel = context.WithCancel(context.Background())
+	defer cancel()
+	go func() { read(ctx, slow, full); done <- struct{}{} }()
+	receive(fullAsked, "the request to the full server")
+	close(answer)
+	time.Sleep(100 * time.Millisecond) // the request to the slow server is given up
+	if n := len(proxySemaphore(slowHost)); n != proxyReadConcurrencyPerVolumeServer {
+		t.Errorf("%d slots of the slow server are taken while the full one sends the chunk", n)
+	}
+	cancel()
+	receive(done, "the end of the second read")
+	if !slotIsFree() {
+		t.Errorf("%d slots of the slow server are taken after the second read", len(proxySemaphore(slowHost)))
+	}
+}
+
 // proxyReplicasMaster tells its clients that volume 3 is on every one of hosts.
 type proxyReplicasMaster struct {
 	master_pb.UnimplementedSeaweedServer
