@@ -474,12 +474,18 @@ func readUrlAsStream(ctx context.Context, fileUrl, jwt string, cipherKey []byte,
 		return retryable, statusErrorOf(fileUrl, r)
 	}
 
+	contentEncoding := r.Header.Get("Content-Encoding")
+	if isFullChunk && size > 0 && r.ContentLength > int64(size) && contentEncoding == "" {
+		// a truncated chunk, see readUrlDirectToBuffer
+		r.Body.Close()
+		return readUrlAsStream(ctx, fileUrl, jwt, nil, false, false, offset, size, fn, progress)
+	}
+
 	var raw io.Reader = r.Body
 	if progress != nil {
 		raw = progressReader{reader: r.Body, progress: progress}
 	}
 	var reader io.Reader
-	contentEncoding := r.Header.Get("Content-Encoding")
 	switch contentEncoding {
 	case "gzip":
 		gz, gzErr := util.NewGzipReader(raw)
@@ -1029,6 +1035,19 @@ func readUrlDirectToBuffer(ctx context.Context, fileUrl, jwt string, buffer []by
 		return 0, retryable, statusErrorOf(fileUrl, r)
 	}
 
+	if r.ContentLength > int64(len(buffer)) {
+		// The needle of a truncated chunk goes on behind it, and whether it is
+		// damaged is known only at its end. A range is checked before it is sent.
+		r.Body.Close()
+		retryable, err = readUrlAsStream(ctx, fileUrl, jwt, nil, false, false, 0, len(buffer), func(data []byte) {
+			n += copy(buffer[n:], data)
+		}, progress)
+		if err == nil && n < len(buffer) {
+			return n, true, io.ErrUnexpectedEOF
+		}
+		return n, retryable, err
+	}
+
 	// Read directly into the buffer without intermediate copying
 	// This is significantly faster for large chunks (16MB+)
 	var totalRead int
@@ -1057,10 +1076,5 @@ func readUrlDirectToBuffer(ctx context.Context, fileUrl, jwt string, buffer []by
 		}
 	}
 
-	// A needle that fails its checksum aborts the response at its end, which is
-	// behind that of a truncated chunk.
-	if _, err = io.Copy(io.Discard, progressReader{reader: r.Body, progress: progress}); err != nil {
-		return totalRead, true, err
-	}
 	return totalRead, false, nil
 }
