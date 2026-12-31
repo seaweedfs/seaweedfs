@@ -221,7 +221,8 @@ Do these steps before you start blockvolume:
        through a fencing round. blockmaster fences the other replicas at the
        next epoch and promotes one only when enough of them answer. With
        `--replication-ack` `sync-quorum` or `sync-all`, the new primary holds
-       every write that a successful flush (`fsync`) covered on the old one.
+       every write that a successful flush (`fsync`) covered on the old one,
+       except as below.
        The disk reports a write cache, so a write that completed after the
        last flush may be missing: recover the guest as after a crash (see the
        [operator guide](operator-guide.md#replicated-volumes-preview)). Over

@@ -34,7 +34,8 @@ writing guest:
    waits for a majority. For what a failover can lose, see the [known issue](#known-issue-up-to-v12x-a-failover-could-lose-flushed-writes).
 6. **An operator failover can be undone by an automatic rebalance.** With `sync-all`, or `sync-quorum` and two
    replicas, a rebalance blockmaster decided just before `sw-block ops failover` can still be applied after it and move
-   the primary again. No acknowledged write is lost. After a failover, read the line with
+   the primary again. For what a failover can lose, see the
+   [known issue](#known-issue-up-to-v12x-a-failover-could-lose-flushed-writes). After a failover, read the line with
    `sw-block ops volumes --master-api <addr> -o json`, and if the primary moved, repeat the failover against it. A
    read shows the line at that moment only: blockmaster applies the queued rebalance when its assignment queue reaches
    it, not at a fixed time, so the primary can still move after any read, and the guest is then started again on the
@@ -60,6 +61,9 @@ guest had flushed and read. The status does not show it. It was reported with tw
 the rest is read from the code. v1.3.0 repairs it (#15043): the primary asks for the replica's history before it lets it
 catch up. We have not run the repair ourselves. With the default recovery mode such a replica is not rebuilt, it stays
 degraded. Do not create volumes with a replication factor above 1.
+
+Two more faults are open, in v1.2.2 and in v1.3.0. An acknowledged write can be lost at a failover (#15064). A primary
+that restarts can lose flushed writes at the next failover (#15071).
 
 ### Known issue (added after release): a replicated volume may not fail over after a replica rebuild
 

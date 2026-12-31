@@ -137,6 +137,14 @@ systemd and root access.
      5 seconds, the new connection is refused as busy. That limit decides who gets in; it does not promise an answer
      within 5 seconds. NVMe multipath to one volume is not supported: a second path of the same host ends the first.
      This holds for NVMe/TCP only, not for iSCSI or NVMe/RDMA.
+     A host that vanished without closing its connection keeps its place until TCP gives it up: about 2.5 minutes
+     with nothing on the way to it, else about 15 minutes with the default settings of Linux.
+     **This rule does not keep out a host that was only cut off.** It can still have its file system mounted. If
+     another host was connected in between and has left, the first one gets in when it connects again, and sends its
+     unanswered writes over the newer data: its new login looks like any other. Before another host uses the volume,
+     unmount the file system on the first one and then run `nvme disconnect` there. If the unmount does not end,
+     because its writes wait for the volume, power that host off: its unanswered writes are then lost. Or use
+     `--attach-rights`: once the volume is given to another host, the old login of the first one is refused for good.
      A named volume started with `--attach-rights` lets in only the host that was named last. It starts with nobody.
      Give it to a host, and take it from the host before in the same step, with:
 
@@ -1595,7 +1603,7 @@ When the store is full, a serving volume can go on locally. Check `Chunk.Stats.L
 see [What is not yet in the store](#what-is-not-yet-in-the-store)) and add capacity. The timer tries again where it
 is on (every 5 minutes by default); a checkpoint started by hand does not: start it again.
 
-**Alarm well before the store is full, and add capacity then.** In current SeaweedFS releases a filer whose cluster
+**Alarm well before the store is full, and add capacity then.** In SeaweedFS releases before 4.60 a filer whose cluster
 stays full stops answering creates, renames and deletes after about a quarter of an hour
 ([#14809](https://github.com/seaweedfs/seaweedfs/pull/14809)). Deleting files does not make room any more at that
 point. Checkpoints, starts and deletes of volumes wait, and the data on the hosts' disks goes on growing.
