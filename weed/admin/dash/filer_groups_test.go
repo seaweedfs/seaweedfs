@@ -48,3 +48,23 @@ func TestFilersWithoutAMaster(t *testing.T) {
 		require.Equal(t, masterWait, time.Since(start), "nor does it wait again with no filer known")
 	})
 }
+
+func TestKeepFilerGroup(t *testing.T) {
+	all := func() *plugin_pb.ClusterContext {
+		return &plugin_pb.ClusterContext{FilerAddresses: []string{"f0"}, FilerGroups: []*plugin_pb.FilerGroupNodes{
+			{FilerAddresses: []string{"f0"}, S3GrpcAddresses: []string{"s0"}},
+			{FilerGroup: "g1", FilerAddresses: []string{"f1"}, S3GrpcAddresses: []string{"s1"}},
+		}}
+	}
+	clusterContext := all()
+	require.NoError(t, keepFilerGroup(clusterContext, "g1"))
+	require.Equal(t, "g1", clusterContext.FilerGroup)
+	require.Len(t, clusterContext.FilerGroups, 1)
+	require.Equal(t, []string{"f1"}, clusterContext.FilerAddresses)
+	require.Equal(t, []string{"s1"}, clusterContext.S3GrpcAddresses)
+	require.Error(t, keepFilerGroup(all(), "gone"))
+
+	// an admin server started for g1
+	require.NoError(t, keepFilerGroup(&plugin_pb.ClusterContext{FilerGroup: "g1"}, "g1"))
+	require.Error(t, keepFilerGroup(&plugin_pb.ClusterContext{FilerGroup: "g1"}, "g2"))
+}
