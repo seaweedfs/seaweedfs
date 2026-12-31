@@ -553,15 +553,7 @@ impl ServerCertVerifier for ServerIdentityVerifier {
 fn server_identities(cert: &CertificateDer<'_>) -> Result<(Vec<String>, Vec<String>)> {
     let (_, certificate) = X509Certificate::from_der(cert.as_ref())
         .map_err(|e| anyhow::anyhow!("parse X.509 certificate failed: {e}"))?;
-    let mut names = vec![
-        certificate
-            .subject()
-            .iter_common_name()
-            .next()
-            .and_then(|common_name| common_name.as_str().ok())
-            .unwrap_or_default()
-            .to_string(),
-    ];
+    let mut names = vec![subject_common_name(&certificate)];
     let mut uris = Vec::new();
     if let Ok(Some(san)) = certificate.subject_alternative_name() {
         for name in &san.value.general_names {
@@ -578,13 +570,18 @@ fn server_identities(cert: &CertificateDer<'_>) -> Result<(Vec<String>, Vec<Stri
 fn parse_common_name(cert: &CertificateDer<'_>) -> Result<String> {
     let (_, certificate) = X509Certificate::from_der(cert.as_ref())
         .map_err(|e| anyhow::anyhow!("parse X.509 certificate failed: {e}"))?;
-    Ok(certificate
+    Ok(subject_common_name(&certificate))
+}
+
+/// Go's Subject.CommonName: the last CN of the subject.
+fn subject_common_name(certificate: &X509Certificate<'_>) -> String {
+    certificate
         .subject()
         .iter_common_name()
-        .next()
-        .and_then(|common_name| common_name.as_str().ok())
-        .map(str::to_string)
-        .unwrap_or_default())
+        .filter_map(|common_name| common_name.as_str().ok())
+        .last()
+        .unwrap_or_default()
+        .to_string()
 }
 
 fn common_name_is_allowed(
@@ -808,6 +805,15 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("engine-b"), "{err}");
         assert_eq!(parse_common_name(&leaf("b.pem")).unwrap(), "engine-b");
+    }
+
+    #[test]
+    fn the_last_common_name_counts() {
+        // CN=probe,CN=Users,DC=example,DC=com
+        const TWO_CN_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIB9DCCAZmgAwIBAgIUHlmLNmRTpTrMiLHfr8hyU/fCDhEwCgYIKoZIzj0EAwIw\nTjETMBEGCgmSJomT8ixkARkWA2NvbTEXMBUGCgmSJomT8ixkARkWB2V4YW1wbGUx\nDjAMBgNVBAMMBVVzZXJzMQ4wDAYDVQQDDAVwcm9iZTAgFw0yNjEyMzEyMzE3NDJa\nGA8yMTI2MTIwNzIzMTc0MlowTjETMBEGCgmSJomT8ixkARkWA2NvbTEXMBUGCgmS\nJomT8ixkARkWB2V4YW1wbGUxDjAMBgNVBAMMBVVzZXJzMQ4wDAYDVQQDDAVwcm9i\nZTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABNqH6vDl8rjTWl4J1hn+E6EWMIxe\n0Um25CWWddDNF5Mc5S4Tq1f9vR01K1O5/iJ8teql/od+WEyYI+CC1B9/T7qjUzBR\nMB0GA1UdDgQWBBTu5681Z5b8vl/1+um3sdsLDVtWMjAfBgNVHSMEGDAWgBTu5681\nZ5b8vl/1+um3sdsLDVtWMjAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0kA\nMEYCIQDzkaI2w7ucoqWMEnsGhv+U6wbnXSPLRT4uUc/avacrQAIhAPSHC7N1ldWW\nzkLykPEmtrYx9ZfU54PhiIrQwl+x52YG\n-----END CERTIFICATE-----\n";
+        let cert = CertificateDer::from_pem_slice(TWO_CN_PEM.as_bytes()).unwrap();
+        assert_eq!(parse_common_name(&cert).unwrap(), "probe");
+        assert_eq!(server_identities(&cert).unwrap().0, ["probe"]);
     }
 
     #[test]
