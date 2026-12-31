@@ -689,3 +689,26 @@ func TestStreamChunkClearsACopyThatIsRight(t *testing.T) {
 		t.Fatalf("the one that was read is recorded as damaged: %v, the other one: %v", isDamaged(first.url()), isDamaged(second.url()))
 	}
 }
+
+// Another read found the copy damaged while this one was under way.
+func TestStreamChunkKeepsANewerDamagedMark(t *testing.T) {
+	shortStreamDelays(t, 5*time.Second)
+	payload := testPayload(1000)
+	var url string
+	server := newChunkServer(t, func(n int32, w http.ResponseWriter, r *http.Request) {
+		if n == 1 {
+			recordDamaged(url)
+		}
+		answers(payload, false)(n, w, r)
+	})
+	url = server.url()
+	p := readPath{body: payload, isFullChunk: true}
+	stream(context.Background(), p, len(payload), url).mustBe(t, payload)
+	if !isDamaged(url) {
+		t.Fatal("an older read cleared the copy")
+	}
+	stream(context.Background(), p, len(payload), url).mustBe(t, payload)
+	if isDamaged(url) {
+		t.Fatal("a later read did not clear the copy")
+	}
+}

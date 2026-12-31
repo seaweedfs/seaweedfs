@@ -166,10 +166,9 @@ func StreamChunk(ctx context.Context, urls []string, selectJwt func() string, ci
 			return
 		}
 		attemptCtx, cancel := context.WithCancel(ctx)
-		a := &streamAttempt{url: urls[next], hedge: hedge, cancel: cancel}
+		a := &streamAttempt{url: urls[next], hedge: hedge, cancel: cancel, started: time.Now()}
 		progress := &a.progress
 		if len(urls) > 1 {
-			a.started = time.Now()
 			progress.lastArrival.Store(a.started.UnixNano())
 		} else {
 			progress = nil // there is nowhere else to ask
@@ -300,7 +299,7 @@ func StreamChunk(ctx context.Context, urls []string, selectJwt func() string, ci
 		if r.err == nil {
 			if isFullChunk {
 				// a range is right when its own blocks are
-				damaged.Delete(r.attempt.url)
+				clearDamaged(r.attempt.url, r.attempt.started)
 			}
 			for _, a := range attempts {
 				if a.differs {

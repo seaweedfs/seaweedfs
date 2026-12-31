@@ -112,6 +112,13 @@ func recordDamaged(url string) {
 	damaged.Store(url, time.Now())
 }
 
+// clearDamaged takes the url off the list, unless it was found damaged after since.
+func clearDamaged(url string, since time.Time) {
+	if at, found := damaged.Load(url); found && at.(time.Time).Before(since) {
+		damaged.CompareAndDelete(url, at)
+	}
+}
+
 func isDamaged(url string) bool {
 	at, found := damaged.Load(url)
 	return found && time.Since(at.(time.Time)) < damagedRetryInterval
