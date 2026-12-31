@@ -109,7 +109,7 @@ func TestWALStoreV3WriteKeepsWriterPreferenceUnderReaders(t *testing.T) {
 // Short locks block; an expired command refuses after the wait, without
 // mutating (revises the polling-era lock tests to the agreed lock policy).
 func TestWALStoreV3ExpiredWriterRefusesAfterShortLockWait(t *testing.T) {
-	for _, lock := range []string{"store", "descriptor", "writer"} {
+	for _, lock := range []string{"store", "writer"} {
 		t.Run(lock, func(t *testing.T) {
 			s, _ := newMappedCheckpointStoreV3(t)
 			var unlock func()
@@ -117,9 +117,6 @@ func TestWALStoreV3ExpiredWriterRefusesAfterShortLockWait(t *testing.T) {
 			case "store":
 				s.mu.Lock()
 				unlock = s.mu.Unlock
-			case "descriptor":
-				s.v3.pub.descMu.Lock()
-				unlock = s.v3.pub.descMu.Unlock
 			default:
 				s.v3.w.mu.Lock()
 				unlock = s.v3.w.mu.Unlock
@@ -147,79 +144,6 @@ func TestWALStoreV3ExpiredWriterRefusesAfterShortLockWait(t *testing.T) {
 			}
 			if s.NextLSN() != 1 || s.dm.len() != 0 {
 				t.Fatal("expired writer mutated after the lock wait")
-			}
-		})
-	}
-}
-
-// #252 residual P1: the budget is checked inside the WAL writer, after its
-// descriptor snapshot and writer lock wait. A real concurrent Sync holds the
-// descriptor lock (its slot write, without the store lock) until the command
-// has expired; the append waiting behind it must then refuse before any
-// payload write, and the Sync completes normally.
-func TestWALStoreV3WriteBudgetRefusesAfterDescriptorWaitBehindSync(t *testing.T) {
-	for _, batch := range []bool{false, true} {
-		name := map[bool]string{false: "single", true: "batch"}[batch]
-		t.Run(name, func(t *testing.T) {
-			s, _ := newMappedCheckpointStoreV3(t)
-			if _, err := s.Write(7, blk(7)); err != nil { // unsynced: the Sync has a slot to publish
-				t.Fatal(err)
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
-			defer cancel()
-			entered := make(chan struct{})
-			var enterOnce sync.Once
-			s.v3.testBeforeSlotWrite = func() error {
-				enterOnce.Do(func() { close(entered) })
-				<-ctx.Done() // the command expires while the Sync holds the descriptor lock
-				return nil
-			}
-			// The Sync runs first and parks at its leader point (past its store
-			// lock phase); the write's post-rollover hook releases it, so it takes
-			// the descriptor lock for its slot write after the write's rollover
-			// snapshot and before the write's own append snapshot.
-			atLeader, proceed := make(chan struct{}), make(chan struct{})
-			var leaderOnce, proceedOnce sync.Once
-			release := func() { proceedOnce.Do(func() { close(proceed) }) }
-			s.v3.testLeaderWaiting = func() {
-				leaderOnce.Do(func() { close(atLeader); <-proceed })
-			}
-			syncDone := make(chan error, 1)
-			t.Cleanup(func() {
-				release()
-				cancel()
-				select {
-				case <-syncDone:
-				case <-time.After(5 * time.Second):
-					t.Error("the concurrent Sync did not finish")
-				}
-			})
-			go func() { _, err := s.Sync(); syncDone <- err }()
-			<-atLeader
-			s.v3.testAfterRollover = func() {
-				release()
-				<-entered
-			}
-			head := s.v3.w.head
-			var err error
-			if batch {
-				_, err = s.WriteBatchContext(ctx, 0, [][]byte{blk(1), blk(2)})
-			} else {
-				_, err = s.WriteContext(ctx, 0, blk(1))
-			}
-			if !errors.Is(err, ErrWALPressureTimeout) {
-				t.Fatalf("expired command after the descriptor wait: %v", err)
-			}
-			if s.v3.w.head != head {
-				t.Fatalf("expired command started payload WAL I/O after the descriptor wait: head %d -> %d", head, s.v3.w.head)
-			}
-			if err := <-syncDone; err != nil {
-				t.Fatalf("the concurrent Sync: %v", err)
-			}
-			syncDone <- nil
-			s.v3.testAfterRollover, s.v3.testBeforeSlotWrite, s.v3.testLeaderWaiting = nil, nil, nil
-			if _, err := s.WriteContext(context.Background(), 0, blk(3)); err != nil {
-				t.Fatalf("a fresh write after the refusal: %v", err)
 			}
 		})
 	}

@@ -51,6 +51,7 @@ func TestWALLSNOrderV3_RestoreUsesKeptNotDroppedFrontier(t *testing.T) {
 	d.MapCoveredCheckpoint = 100
 	d.W = 100
 	p.cur = d
+	p.showLocked()
 	w, e := newWALWriterV3(f, p)
 	if e != nil {
 		t.Fatal(e)
@@ -95,6 +96,7 @@ func TestWALLSNOrderV3_DescriptorFloorIsAlreadyConsumed(t *testing.T) {
 	d.MapCoveredCheckpoint = 100
 	d.W = 100
 	p.cur = d
+	p.showLocked()
 	w, e := newWALWriterV3(f, p)
 	if e != nil {
 		t.Fatal(e)

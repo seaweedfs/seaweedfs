@@ -429,7 +429,7 @@ type SyncPhaseStats struct {
 	LifecycleWaitNs  int64 `json:"lifecycleWaitNs"`  // waiting for the store's lifecycle lock
 	StoreWaitNs      int64 `json:"storeWaitNs"`      // waiting for the store lock
 	GroupCommitNs    int64 `json:"groupCommitNs"`    // in the group commit that made the data durable
-	CompletionWaitNs int64 `json:"completionWaitNs"` // waiting for the sync leader role to validate the completion
+	CompletionWaitNs int64 `json:"completionWaitNs"` // waiting for the store lock to validate the completion
 }
 
 type chunkCutStats struct {

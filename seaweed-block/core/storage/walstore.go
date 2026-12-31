@@ -1041,36 +1041,28 @@ func (s *WALStore) syncWithPhases(phases *SyncPhaseStats) (uint64, error) {
 		phases.GroupCommitNs += time.Since(at).Nanoseconds()
 	}
 	s.syncs.Add(1)
-	{
-
-		v := s.v3
-		if h := v.testSyncBeforeCompletion; h != nil {
-			h()
-		}
-		// The completion is validated against the recovery generation under
-		// the leader role: a recovery since the capture refuses the ack.
-		if phases != nil {
-			at = time.Now()
-		}
-		v.syncMu.Lock()
-		if phases != nil {
-			phases.CompletionWaitNs += time.Since(at).Nanoseconds()
-		}
-		defer v.syncMu.Unlock()
-		if v.recoverGen.Load() != targetGen {
-			return 0, errV3RecoveredMeanwhile
-		}
-		if v.pub.current().BaseState == BaseInstalling {
-			return 0, ErrBaseInstalling // an install began meanwhile
-		}
+	v := s.v3
+	if h := v.testSyncBeforeCompletion; h != nil {
+		h()
 	}
-
 	if phases != nil {
 		at = time.Now()
 	}
 	s.mu.Lock()
 	if phases != nil {
-		phases.StoreWaitNs += time.Since(at).Nanoseconds()
+		phases.CompletionWaitNs += time.Since(at).Nanoseconds()
+	}
+	// A recovery or a reset since the capture refuses the acknowledgement, and
+	// so does an install that runs. Each of them holds s.mu from its first
+	// change to its last. It holds the leader role too, but a Sync that asked
+	// for that role here would wait for the fsync of the next batch.
+	if v.recoverGen.Load() != targetGen {
+		s.mu.Unlock()
+		return 0, errV3RecoveredMeanwhile
+	}
+	if v.pub.current().BaseState == BaseInstalling {
+		s.mu.Unlock()
+		return 0, ErrBaseInstalling // an install began meanwhile
 	}
 	// A fault latched while this Sync waited (another caller's fsync or
 	// append, or a flusher fsync) refuses it: nothing is acknowledged.

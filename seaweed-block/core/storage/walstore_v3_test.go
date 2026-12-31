@@ -5,7 +5,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"syscall"
 	"testing"
@@ -417,12 +416,11 @@ func TestWALStoreV3RefusesPathsOfLaterRows(t *testing.T) {
 	}
 }
 
-// A batch's acknowledgement rechecks the store fault
-// under the store lock. Schedule, in both modes: batch A's slot write is
-// parked (A holds descMu); B's Write, already past capacity admission,
-// takes s.mu exclusively and waits on descMu in the writer's snapshot;
-// A is released, B's pwrite fails and latches while B
-// still holds s.mu; A must then refuse without advancing the acknowledged W.
+// A batch's acknowledgement rechecks the store fault under the store lock.
+// Schedule, in both modes: batch A is parked behind its slot publication;
+// B's append, which owns s.mu, is parked inside its WAL write; A is released
+// and waits for s.mu; B's write fails and latches the fault while B still
+// holds s.mu; A must then refuse without advancing the acknowledged W.
 func TestWALStoreV3SyncRechecksTheFaultAtTheAckBoundary(t *testing.T) {
 	for _, mode := range []WMode{WModeLagged, WModeStrict} {
 		s, _ := newStoreV3(t, mode)
@@ -430,47 +428,22 @@ func TestWALStoreV3SyncRechecksTheFaultAtTheAckBoundary(t *testing.T) {
 		if _, err := s.Write(2, blk(2)); err != nil {
 			t.Fatal(err)
 		}
-		// This ACK-boundary schedule parks before the append lock. Disable
-		// admission so it does not reserve that lock via the no-ticket path;
-		// fast-path reservation and queued ordering have separate controls.
-		s.admission = nil
 		prev := s.v3.wack.Load()
-		parked, release := make(chan struct{}), make(chan struct{})
-		rel := sync.OnceFunc(func() { close(release) })
-		t.Cleanup(rel)
-		var once sync.Once
-		s.v3.testBeforeSlotWrite = func() error {
-			once.Do(func() { close(parked); <-release })
-			return nil
-		}
-		// Finish B's admission before A parks descMu. Native capacity sampling
-		// itself may briefly hold s.mu shared; that is not the append boundary.
-		admitted, appendB := make(chan struct{}), make(chan struct{})
-		resumeB := sync.OnceFunc(func() { close(appendB) })
-		t.Cleanup(resumeB)
-		s.testAfterAdmit = func() { close(admitted); <-appendB }
+		a, b := newHeldV3(t), newHeldV3(t)
+		s.v3.testBatchBeforeAck = a.hold
 		boom := errors.New("injected append write error")
-		s.v3.w.writeAt = func([]byte, int64) (int, error) { return 0, boom }
-		bErr := make(chan error, 1)
-		go func() { _, err := s.Write(3, blk(3)); bErr <- err }()
-		waitV3(t, admitted, "B after capacity admission")
-		aErr := make(chan error, 1)
-		go func() { _, err := s.Sync(); aErr <- err }()
-		waitV3(t, parked, "the parked publication")
-		resumeB()
-		deadline := time.Now().Add(10 * time.Second)
-		for s.mu.TryRLock() { // only an exclusive append owner defeats TryRLock
-			s.mu.RUnlock()
-			if time.Now().After(deadline) {
-				t.Fatal("timed out waiting for B to take s.mu")
-			}
-			runtime.Gosched()
-		}
-		rel()
-		if err := recvErrV3(t, bErr, "B"); !errors.Is(err, boom) {
+		s.v3.w.writeAt = func([]byte, int64) (int, error) { b.hold(); return 0, boom }
+		synced := a.start(func() error { _, err := s.Sync(); return err })
+		waitV3(t, a.parked, "A behind its publication")
+		wrote := b.start(func() error { _, err := s.Write(3, blk(3)); return err })
+		waitV3(t, b.parked, "B inside its WAL write")
+		a.rel()
+		notDoneV3(t, synced, "A")
+		b.rel()
+		if err := b.result(wrote, "B"); !errors.Is(err, boom) {
 			t.Fatalf("mode %d: B: err = %v, want the append write error", mode, err)
 		}
-		if err := recvErrV3(t, aErr, "A"); err == nil {
+		if err := a.result(synced, "A"); err == nil {
 			t.Fatalf("mode %d: A acknowledged after B latched the store fault", mode)
 		}
 		if got := s.v3.wack.Load(); got != prev {
@@ -789,7 +762,7 @@ func (h *heldV3) result(c chan error, what string) error {
 	return err
 }
 
-// notDoneV3 asserts a worker is still waiting on the leader role. It waits
+// notDoneV3 asserts a worker is still waiting for a lock. It waits
 // up to 300ms for the worker to (wrongly) finish: the wait only gives a
 // broken implementation time to show itself, so a mutant that lets the
 // worker run is caught reliably; a correct implementation passes whatever
@@ -799,7 +772,7 @@ func notDoneV3(t *testing.T, c chan error, what string) {
 	select {
 	case err := <-c:
 		c <- err
-		t.Fatalf("%s returned (%v) while it should be waiting on the leader role", what, err)
+		t.Fatalf("%s returned (%v) while it should be waiting for a lock", what, err)
 	case <-time.After(300 * time.Millisecond):
 	}
 }

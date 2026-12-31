@@ -42,10 +42,9 @@ func (l *chunkLayerImpl) persistCapturedMapV3(versions map[uint64]uint64) {
 			v.mapEntries.set(int(idx), e)
 		}
 	}
-	v.pub.descMu.Lock()
-	cp := v.pub.cur.CheckpointLSN
-	need := v.mapEntries.view.entries.root != v.pub.mapCurrent.entries.root
-	v.pub.descMu.Unlock()
+	view := v.pub.view.Load()
+	cp := view.cur.CheckpointLSN
+	need := v.mapEntries.view.entries.root != view.mapCurrent.entries.root
 	s.mu.Unlock()
 	if !need {
 		return
