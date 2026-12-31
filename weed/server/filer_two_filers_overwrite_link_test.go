@@ -262,6 +262,36 @@ func TestForwardedOverwriteRefusedByNonOwner(t *testing.T) {
 	}
 }
 
+// A filer also refuses an overwrite that was passed on to it when it does not
+// know yet that the owner in its own ring runs on its store.
+func TestForwardedOverwriteRefusedBeforeTheOwnersStoreIsKnown(t *testing.T) {
+	slack := notWriteOwnerRetrySlack
+	notWriteOwnerRetrySlack = 200 * time.Millisecond
+	t.Cleanup(func() { notWriteOwnerRetrySlack = slack })
+
+	h := newLinkingFilers(t, newMapStore(t))
+	r := h.newRound()
+	x := r.nameOwnedBy("f", h.addrB)
+	if err := r.create(h.addrB, &filer_pb.Entry{Name: x, Attributes: raceFileAttributes(), Chunks: raceChunk("5,3300000001")}, false); err != nil {
+		t.Fatal(err)
+	}
+	old, err := r.lookup(h.addrB, x)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setRing(h.fsB, time.Minute, []pb.ServerAddress{h.addrA}, []pb.ServerAddress{h.addrA, h.addrB})
+	h.fsB.filer.MetaAggregator = filer.NewMetaAggregator(h.fsB.filer, h.addrB, h.dial)
+	t.Cleanup(h.fsB.filer.MetaAggregator.Shutdown)
+	for _, tc := range plainWrites {
+		if err := tc.write(context.Background(), h.fsA, r.dir, x, old, raceChunk("5,3400000001")); !filer_pb.IsNotWriteOwner(err) {
+			t.Errorf("%s: %v", tc.name, err)
+		}
+	}
+	if entry, err := r.lookup(h.addrA, x); err != nil || !proto.Equal(entry.Chunks[0], old.Chunks[0]) {
+		t.Errorf("a refused write changed the file: %v, %v", entry, err)
+	}
+}
+
 // A copy checks the file it replaces, and the write owner stores the copy only
 // over that file.
 func TestForwardedCopyChecksTheDestination(t *testing.T) {

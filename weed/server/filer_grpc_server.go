@@ -284,7 +284,7 @@ func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntr
 	// are upserts either way and stay local, unless linkablesAtOwner has them go.
 	routed := req.OExcl || conditionIsSet(req.Condition)
 	fullpath := util.NewFullPath(req.Directory, req.Entry.Name)
-	if !routed {
+	if !routed && !req.IsMoved {
 		resp, err = fs.applyCreateEntry(fs.linkablesAtOwner(ctx, fullpath, filer_pb.SeaweedFiler_CreateEntry_FullMethodName), req, false)
 		if !errors.Is(err, filer.ErrReplacesLinkable) {
 			return resp, err
@@ -2002,7 +2002,7 @@ func (fs *FilerServer) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 			return fs.cleanupChunks(ctx, fullpath, existing, existing, entry, "")
 		})
 	}
-	if !routed {
+	if !routed && !req.IsMoved {
 		resp, err := apply(fs.linkablesAtOwner(ctx, util.FullPath(fullpath), filer_pb.SeaweedFiler_UpdateEntry_FullMethodName))
 		if !errors.Is(err, filer.ErrReplacesLinkable) {
 			return resp, lockRefusalStatus(err)
