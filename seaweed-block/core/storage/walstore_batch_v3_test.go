@@ -284,8 +284,8 @@ func TestWALStoreV3ReplicatedApply(t *testing.T) {
 
 // v3 ScanLBAs, the primary's catch-up source: single and batch records in
 // LSN order (a batch one entry per block), from the start and from the
-// middle of a batch; a fromLSN the retention gate has recycled is refused
-// with the typed WALRecycled failure. Mutants: the v2 scan on a v3 store
+// middle of a batch; a fromLSN below the first of the log is refused with
+// the typed WALRecycled failure. Mutants: the v2 scan on a v3 store
 // (emits nothing), a batch emitting only its first block, no ordering.
 func TestWALStoreV3ScanLBAs(t *testing.T) {
 	s, _ := newStoreV3(t, WModeStrict)
@@ -322,10 +322,8 @@ func TestWALStoreV3ScanLBAs(t *testing.T) {
 	if len(mid) != 2 || mid[0].LSN != 6 || mid[0].LBA != 12 || mid[1].LSN != 7 {
 		t.Fatalf("ScanLBAs(6) = %+v, want LSNs 6 and 7 at LBAs 12 and 13", mid)
 	}
-	c, _, _ := checkpointedStoreV3(t, 4)
-	err := c.ScanLBAs(1, func(RecoveryEntry) error { return nil })
-	if !errors.Is(err, ErrWALRecycled) {
-		t.Fatalf("ScanLBAs below the checkpoint: err = %v, want ErrWALRecycled", err)
+	if err := s.ScanLBAs(0, func(RecoveryEntry) error { return nil }); !errors.Is(err, ErrWALRecycled) {
+		t.Fatalf("ScanLBAs below the first LSN: err = %v, want ErrWALRecycled", err)
 	}
 }
 

@@ -9,8 +9,9 @@ package storage
 //     metadata). 3 writes to same LBA → ScanLBAs emits 3 entries.
 //   - No "data staleness" semantic — emitted Data is contemporaneous
 //     with emitted LSN.
-//   - ErrWALRecycled boundary is `checkpointLSN` (advanced by the
-//     flusher), not a fixed retention window.
+//   - ErrWALRecycled boundary is the oldest record that the ring still
+//     holds whole, not `checkpointLSN` (advanced by the flusher) and not
+//     a fixed retention window.
 
 import (
 	"bytes"
@@ -178,9 +179,8 @@ func TestWalstoreRecovery_ScanLBAs_PerLSNNotDeduped(t *testing.T) {
 
 // --- Capability #1 + #4: ErrWALRecycled boundary ---
 
-// TestWalstoreRecovery_ScanLBAs_ErrWALRecycled — when fromLSN <=
-// checkpointLSN, ErrWALRecycled fires. Walstore's checkpoint advances
-// after the flusher writes WAL entries to the extent.
+// TestWalstoreRecovery_ScanLBAs_ErrWALRecycled — when fromLSN is below
+// the first LSN that the log retains, ErrWALRecycled fires.
 func TestWalstoreRecovery_ScanLBAs_ErrWALRecycled(t *testing.T) {
 	s := poWalstore(t)
 	for i := uint32(0); i < 5; i++ {
@@ -189,44 +189,26 @@ func TestWalstoreRecovery_ScanLBAs_ErrWALRecycled(t *testing.T) {
 	if _, err := s.Sync(); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
+	const tail = 4
+	s.AdvanceWALTail(tail)
 
-	// Force checkpoint advance by triggering flush.
-	if s.flusher != nil {
-		s.flusher.NotifyUrgent()
-		// Wait for flusher to advance checkpoint.
-		deadline := time.Now().Add(2 * time.Second)
-		for s.CheckpointLSN() == 0 && time.Now().Before(deadline) {
-			time.Sleep(10 * time.Millisecond)
+	// Below the tail, just below it too: expect ErrWALRecycled.
+	for _, from := range []uint64{1, tail - 1} {
+		err := s.ScanLBAs(from, func(e RecoveryEntry) error { return nil })
+		if !errors.Is(err, ErrWALRecycled) {
+			t.Fatalf("ScanLBAs(%d) with the tail at %d: got %v want ErrWALRecycled", from, tail, err)
 		}
 	}
-	cp := s.CheckpointLSN()
-	if cp == 0 {
-		t.Skip("checkpoint did not advance in test window; flusher not driving in this build — skip ErrWALRecycled test")
-	}
 
-	// fromLSN=1 (below checkpoint): expect ErrWALRecycled.
-	err := s.ScanLBAs(1, func(e RecoveryEntry) error { return nil })
-	if !errors.Is(err, ErrWALRecycled) {
-		t.Fatalf("ScanLBAs(1) with checkpointLSN=%d: got %v want ErrWALRecycled",
-			cp, err)
-	}
-
-	// fromLSN=cp (at boundary, inclusive): also recycled.
-	err = s.ScanLBAs(cp, func(e RecoveryEntry) error { return nil })
-	if !errors.Is(err, ErrWALRecycled) {
-		t.Fatalf("ScanLBAs(%d=cp) at boundary: got %v want ErrWALRecycled", cp, err)
-	}
-
-	// fromLSN=cp+1 (just above): must succeed if there are entries left.
+	// fromLSN=tail: must succeed with the entries left.
 	count := 0
-	err = s.ScanLBAs(cp+1, func(e RecoveryEntry) error {
+	err := s.ScanLBAs(tail, func(e RecoveryEntry) error {
 		count++
 		return nil
 	})
-	if err != nil {
-		t.Fatalf("ScanLBAs(%d=cp+1) just above boundary: %v", cp+1, err)
+	if err != nil || count != 2 {
+		t.Fatalf("ScanLBAs(%d=tail): %d entries, %v; want 2", tail, count, err)
 	}
-	t.Logf("walstore retention: checkpoint=%d, scan from cp+1 returned %d entries", cp, count)
 }
 
 // --- Capability #2: extent enumeration ---
@@ -357,11 +339,12 @@ func walWriteOnce(s *WALStore, lba uint32, marker byte) (uint64, error) {
 
 // TestWalstoreRecovery_RetentionBoundary_Characterized — measures
 // walstore's retention semantic. Unlike smartwal (fixed walSlots),
-// walstore retention is bounded by checkpointLSN advancement: the
-// flusher can advance checkpoint at any time, recycling WAL space.
+// walstore retention is bounded by the ring: the flusher can advance
+// the checkpoint and release WAL space at any time, and what it released
+// is served until a later record takes its place.
 //
 // For POC characterization: confirm that ErrWALRecycled fires
-// precisely when fromLSN <= checkpointLSN.
+// precisely below the S that the store reports.
 func TestWalstoreRecovery_RetentionBoundary_Characterized(t *testing.T) {
 	s := poWalstore(t)
 
@@ -393,17 +376,20 @@ func TestWalstoreRecovery_RetentionBoundary_Characterized(t *testing.T) {
 		t.Skip("flusher did not advance checkpoint; cannot characterize boundary")
 	}
 
-	// Boundary verification: ScanLBAs(cpAfter+1) must succeed if any
-	// entries above exist; ScanLBAs(cpAfter) must fail.
-	err := s.ScanLBAs(cpAfter, func(e RecoveryEntry) error { return nil })
-	if !errors.Is(err, ErrWALRecycled) {
-		t.Fatalf("ScanLBAs(%d=cp) want ErrWALRecycled, got %v", cpAfter, err)
+	// Boundary verification: the checkpoint takes no entry away.
+	// ScanLBAs(S) must succeed; ScanLBAs(S-1) must fail.
+	_, tail, _ := s.Boundaries()
+	if tail > cpAfter {
+		t.Fatalf("S=%d with the checkpoint at %d, want the released entries served", tail, cpAfter)
 	}
-	if cpAfter+1 < s.NextLSN() {
-		err = s.ScanLBAs(cpAfter+1, func(e RecoveryEntry) error { return nil })
-		if err != nil {
-			t.Fatalf("ScanLBAs(%d=cp+1) want nil, got %v", cpAfter+1, err)
-		}
+	count := uint64(0)
+	err := s.ScanLBAs(tail, func(e RecoveryEntry) error { count++; return nil })
+	if err != nil || count != s.NextLSN()-tail {
+		t.Fatalf("ScanLBAs(%d=S): %d entries, %v; want %d", tail, count, err, s.NextLSN()-tail)
+	}
+	err = s.ScanLBAs(tail-1, func(e RecoveryEntry) error { return nil })
+	if !errors.Is(err, ErrWALRecycled) {
+		t.Fatalf("ScanLBAs(%d=S-1) want ErrWALRecycled, got %v", tail-1, err)
 	}
 }
 

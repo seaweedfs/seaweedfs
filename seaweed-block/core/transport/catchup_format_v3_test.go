@@ -55,9 +55,9 @@ func TestCatchUpV3AfterCheckpointRingReuse(t *testing.T) {
 	if got := v3Read(t, replica, 0); !bytes.Equal(got, v3RepBlk(byte(last%256))) {
 		t.Fatal("catch-up after physical reuse returned wrong bytes")
 	}
-	r = runCatchUpFrom(t, NewBlockExecutor(primary, l.Addr()), last-1, last+1)
+	r = runCatchUpFrom(t, NewBlockExecutor(primary, l.Addr()), 1, last+1)
 	if r.Success || r.FailureKind != engine.RecoveryFailureWALRecycled {
-		t.Fatalf("released prefix must route to rebuild: %+v", r)
+		t.Fatalf("a prefix that the ring lost must route to rebuild: %+v", r)
 	}
 }
 

@@ -256,6 +256,7 @@ func (s *WALStore) beginBaseInstallV3(baseLSN uint64, id [16]byte) (*installHand
 	if _, err := v.pub.publish(nil, nil, nil); err != nil {
 		return nil, err
 	}
+	v.w.cutHeldV3(baseLSN + 1)
 	v.liveInstallID = id
 	v.installEpoch++
 	v.installReopen = nil

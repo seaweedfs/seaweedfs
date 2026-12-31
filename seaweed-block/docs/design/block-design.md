@@ -248,7 +248,7 @@ This section is the replication engine as a core component. Kubernetes volumes u
 **Replica fencing.** The replica listener persists its epoch floor before acting on a higher epoch (`core/transport/replica.go` `raiseFloor`; `floor.go`). It refuses frames below the floor, frames that arrive while it is primary, and frames before its role is known (`acceptMutationLineage`, `EnterDualLane`). A failed `ApplyEntry` closes the connection, so no barrier can acknowledge past the gap. Replication listeners open only when the assignment has replica slots (`cmd/blockvolume/replication_ingress.go`).
 
 **Catch-up and rebuild.** The engine decides per peer (`core/engine/state.go` `RecoveryDecision`):
-- **catch-up** when the gap is still in the primary's WAL: replay WAL entries. The decision is by length, so the catch-up first compares histories, as a heal does, and leaves a diverged replica to a rebuild (`core/transport/catchup_sender.go` `requireSharedHistory`);
+- **catch-up** when the gap is still in the primary's WAL: replay WAL entries. The WAL serves every entry that its ring still holds, also those the checkpoint has released: up to a ring full of the latest writes (`core/storage/wal_held_v3.go`). After a restart it holds those that the checkpoint kept: the ones above it, and `--wal-retention-lsns` below. The decision is by length, so the catch-up first compares histories, as a heal does, and leaves a diverged replica to a rebuild (`core/transport/catchup_sender.go` `requireSharedHistory`);
 - **rebuild** when it is not: a dual-lane session copies the base image while also feeding live WAL entries, and the receiver arbitrates per LBA with a bitmap ("WAL has won base") (`core/recovery/doc.go`). After the base lane finishes, the seal before the barrier sends every write readable in the primary's store, or refuses and fails the session, and the barrier's close takes that sealed cut as its witness (`core/transport/wal_shipper.go` `SealSession`). While a rebuild is active, the primary's checkpoint is clamped to the session's pin floor so the WAL it needs is retained (`walstore.go` `persistCheckpointReleasing`).
 
 **Promotion.** A replica is promotion-ready only if it is a member, reachable, caught up, has completed its fence at the current epoch, and has delivered the post-rebuild durable acknowledgement (`core/engine/promotion_ready.go` `BuildPromotionReadyFact`).
@@ -272,7 +272,7 @@ stateDiagram-v2
   CatchingUp --> Degraded: catch-up fails, or the replica's history is not the primary's (the engine pins a rebuild)
   Degraded --> Healthy: recovers and reconciles in sync by (epoch, LSN), never by length, with no degrade since the heal began
   Degraded --> NeedsRebuild: a heal's reconciliation finds diverged history
-  Degraded --> NeedsRebuild: R + 1 below S (beyond WAL retention) or retries exhausted
+  Degraded --> NeedsRebuild: R + 1 below S (the WAL does not hold it any more) or retries exhausted
   Degraded --> NeedsRebuild: not in sync at the seed, not at this epoch yet, and R above the primary's frontier read when the peer was added
   CatchingUp --> NeedsRebuild: WAL recycled
   NeedsRebuild --> CatchingUp: the probe loop reports it diverged, the engine starts a rebuild (dual-lane only)
@@ -302,7 +302,8 @@ While invalid the volume reports no last data epoch: it reconciles as diverged, 
 | The rebuild port applies the same admission rules | `transport/replica.go` `EnterDualLane` | `TestDualLaneRebuildPort_RefusesStaleSenderAfterFence`, `TestDualLaneRebuildPort_RefusesBeforeRoleKnown` (`core/transport/g6_dual_lane_fence_test.go`) | — |
 | A failed apply closes the connection; no barrier acknowledges past a gap | `transport/replica.go` `handleConn` | `TestReplicaApplyFailureStopsBarrierAtTheGap` (`core/transport/replica_apply_error_test.go`); `TestReplicaApplyFailure_PrimaryDegradesRecoversAndReplaysFailedLSN` (`core/replication/component/replica_apply_failure_recovery_test.go`) | — |
 | Replication ports are open only for assigned replica slots | `cmd/blockvolume/replication_ingress.go` | `TestBinaryReplicationIngressFollowsAssignedSlots` (`cmd/blockvolume/replication_ingress_binary_test.go`) | — |
-| Catch-up versus rebuild follows WAL retention | `core/engine/apply.go` | `TestV3_Decision_CatchUp_GapWithinWAL`, `TestV3_Decision_Rebuild_GapBeyondWAL` (`core/engine/apply_test.go`) | — |
+| Catch-up versus rebuild follows what the WAL holds | `core/engine/apply.go` | `TestV3_Decision_CatchUp_GapWithinWAL`, `TestV3_Decision_Rebuild_GapBeyondWAL` (`core/engine/apply_test.go`) | — |
+| The WAL holds an entry until the writer comes round to its record, not until the checkpoint passes it | `core/storage/wal_held_v3.go` `heldLogV3` | `TestTheLogServesWhatItsRingStillHolds` (`core/storage/wal_held_v3_test.go`); `TestAReplicaThatMissesEntriesOfTheCheckpointIsCaughtUp` (`core/transport/catchup_lane_start_test.go`) | — |
 | Only a fenced, caught-up member is promotion-ready | `engine/promotion_ready.go` | `TestBuildPromotionReadyFact_RefusesPendingFence` (`core/engine/promotion_ready_test.go`) | yes (RF=2: acknowledged writes survive failover) |
 
 **Tests and coverage.** Unit and component tests with in-process replicas; binary tests for ingress. Not modelled: RF=3 quorum, catch-up and rebuild interleavings, startup grace after a primary restart.

@@ -44,6 +44,7 @@ type walWriterV3 struct {
 	// Volatile record boundaries, never payloads. Recovery reconstructs
 	// only the trusted kept prefix; a batch is one indivisible point.
 	reclaim []walReclaimPointV3
+	held    heldLogV3
 	instr   *writeInstrumentation
 	writes  uint64 // WAL region writes by this writer (a fence that saw no write since need not repeat)
 }
@@ -68,7 +69,9 @@ func newWALWriterV3(fd *os.File, pub *descriptorPublisherV3) (*walWriterV3, erro
 	if !ok || d.MigrationPhase != MigrationNormal {
 		return nil, errWALBindingV3
 	}
-	return &walWriterV3{pub: pub, nonce: d.Nonce, head: d.RetainedHead, highestLSN: max(d.CheckpointLSN, d.BaseLSN), writeAt: fd.WriteAt}, nil
+	highest := max(d.CheckpointLSN, d.BaseLSN)
+	return &walWriterV3{pub: pub, nonce: d.Nonce, head: d.RetainedHead, highestLSN: highest, writeAt: fd.WriteAt,
+		held: heldLogV3{size: d.WALSize, next: highest + 1, written: d.RetainedHead}}, nil
 }
 
 // budget (nil = none) is the guest command's budget: checked after the
@@ -169,6 +172,8 @@ func (w *walWriterV3) append(e walEntryV3, durableLSN uint64, budget func() erro
 			return 0, err
 		}
 	}
+	rest := pageRestV3(&d, floor, start+size)
+	w.held.overwrite(start + size + rest)
 	if len(pad) > 0 {
 		if err := write(pad, w.head, 0); err != nil {
 			return 0, err
@@ -178,7 +183,7 @@ func (w *walWriterV3) append(e walEntryV3, durableLSN uint64, budget func() erro
 		w.instr.recordWALAppendWrap(gap)
 	}
 	// A suffix shorter than 70 is skipped geometrically, never decoded as a record.
-	if err := write(buf, start, pageRestV3(&d, floor, start+size)); err != nil {
+	if err := write(buf, start, rest); err != nil {
 		return 0, err
 	}
 	w.head = start + size
@@ -187,6 +192,7 @@ func (w *walWriterV3) append(e walEntryV3, durableLSN uint64, budget func() erro
 		w.highestLSN += e.BatchCount - 1
 	}
 	w.reclaim = append(w.reclaim, walReclaimPointV3{w.highestLSN, w.head})
+	w.held.add(e.LSN, w.highestLSN, start)
 	return start % d.WALSize, nil
 }
 
@@ -292,6 +298,8 @@ func (w *walWriterV3) indexReclaimScanLockedV3(r walScanResultV3) {
 func (w *walWriterV3) indexReclaimScanLockedV3Progress(r walScanResultV3, progress *recoveryReporter) {
 	defer progress.finish()
 	w.reclaim = w.reclaim[:0]
+	w.held.cut(r.Frontier + 1)
+	w.held.written = r.End
 	for _, rec := range r.Records {
 		if rec.End > r.End {
 			break
@@ -305,6 +313,7 @@ func (w *walWriterV3) indexReclaimScanLockedV3Progress(r walScanResultV3, progre
 		}
 		if rec.Entry.Type == walEntryWrite || rec.Entry.Type == walEntryWriteBatch {
 			w.reclaim = append(w.reclaim, walReclaimPointV3{last, rec.End})
+			w.held.add(rec.Entry.LSN, last, rec.Entry.LogicalStart)
 		}
 		progress.advance(1)
 	}
@@ -371,71 +380,10 @@ func scanWALV3AcceptedProgress(ctx context.Context, fd *os.File, d descriptorV3,
 	r.End = start
 	r.Frontier = base
 	r.HighestLSN = base
-	for cursor := start; cursor < limit; {
-		if err := ctx.Err(); err != nil {
-			return r, err
-		}
-		remaining := d.WALSize - cursor%d.WALSize
-		if remaining < walEntryHeaderSizeV3 {
-			if remaining > limit-cursor {
-				break
-			}
-			cursor += remaining
-			r.End = cursor
-			continue
-		}
-		if limit-cursor < walEntryHeaderSizeV3 {
-			break
-		}
-		header := make([]byte, walEntryPrefixSizeV3)
-		if _, err := fd.ReadAt(header, int64(d.WALOffset+cursor%d.WALSize)); err != nil {
-			if errors.Is(err, io.EOF) {
-				r.StopCause = errEntryTruncated
-				break
-			}
-			return r, err
-		}
-		// Check the binding BEFORE using attacker-controlled Length or count.
-		le := binary.LittleEndian
-		var nonce [16]byte
-		copy(nonce[:], header[46:62])
-		if nonce != d.Nonce || le.Uint64(header[38:46]) != cursor {
-			r.StopCause = errWALBindingV3
-			break
-		}
-		e := walEntryV3{LSN: le.Uint64(header[0:8]), BatchCount: le.Uint64(header[8:16]), Type: header[16], Flags: header[17], LBA: le.Uint64(header[18:26]), Length: le.Uint32(header[26:30]), DurableLSN: le.Uint64(header[30:38]), LogicalStart: cursor, Nonce: nonce}
-		n, err := e.payloadSizeV3(d.BlockSize, d.VolumeSize/uint64(d.BlockSize))
-		if err != nil {
-			r.StopCause = err
-			break
-		}
-		size := uint64(walEntryHeaderSizeV3) + n
-		if (e.Type == walEntryPadding && size != remaining) || size > remaining || size > limit-cursor {
-			r.StopCause = errEntryTruncated
-			break
-		}
-		buf := make([]byte, int(size))
-		if _, err := fd.ReadAt(buf, int64(d.WALOffset+cursor%d.WALSize)); err != nil {
-			if errors.Is(err, io.EOF) {
-				r.StopCause = errEntryTruncated
-				break
-			}
-			return r, err
-		}
-		e, err = decodeWALEntryV3(buf, d.BlockSize, d.VolumeSize/uint64(d.BlockSize))
-		if err != nil {
-			r.StopCause = err
-			break
-		}
-		if e.Nonce != d.Nonce || e.LogicalStart != cursor || uint64(walEntryHeaderSizeV3+len(e.Data)) != size {
-			r.StopCause = errWALBindingV3
-			break
-		}
-		cursor += size
+	r.End, r.StopCause, err = walkWALV3(ctx, fd, d, start, limit, func(e walEntryV3, end uint64) bool {
 		progress.advance(1)
-		r.End = cursor
 		if e.Type == walEntryPadding {
-			continue
+			return true
 		}
 		r.MaxDurableLSN = max(r.MaxDurableLSN, e.DurableLSN)
 		last := e.LSN
@@ -443,7 +391,11 @@ func scanWALV3AcceptedProgress(ctx context.Context, fd *os.File, d descriptorV3,
 			last += e.BatchCount - 1
 		}
 		r.HighestLSN = max(r.HighestLSN, last)
-		r.Records = append(r.Records, walScannedRecordV3{Entry: e, End: cursor})
+		r.Records = append(r.Records, walScannedRecordV3{Entry: e, End: end})
+		return true
+	})
+	if err != nil {
+		return r, err
 	}
 	// LSN interval union, not an expansion proportional to an untrusted LSN gap
 	// or batch count. Record geometry and endpoints have already been validated.
@@ -486,4 +438,69 @@ func scanWALV3AcceptedProgress(ctx context.Context, fd *os.File, d descriptorV3,
 	}
 	frontierProgress.finish()
 	return r, nil
+}
+
+// walkWALV3 reads the chain of records from the cursor start on, up to the
+// cursor limit, a record that does not belong to the chain (stop says why), or
+// the first one for which visit returns false. It returns the cursor behind
+// the last record that belongs to the chain.
+func walkWALV3(ctx context.Context, fd *os.File, d descriptorV3, start, limit uint64, visit func(e walEntryV3, end uint64) bool) (cursor uint64, stop, err error) {
+	for cursor = start; cursor < limit; {
+		if err := ctx.Err(); err != nil {
+			return cursor, nil, err
+		}
+		remaining := d.WALSize - cursor%d.WALSize
+		if remaining < walEntryHeaderSizeV3 {
+			if remaining > limit-cursor {
+				break
+			}
+			cursor += remaining
+			continue
+		}
+		if limit-cursor < walEntryHeaderSizeV3 {
+			break
+		}
+		header := make([]byte, walEntryPrefixSizeV3)
+		if _, err := fd.ReadAt(header, int64(d.WALOffset+cursor%d.WALSize)); err != nil {
+			if errors.Is(err, io.EOF) {
+				return cursor, errEntryTruncated, nil
+			}
+			return cursor, nil, err
+		}
+		// Check the binding BEFORE using attacker-controlled Length or count.
+		le := binary.LittleEndian
+		var nonce [16]byte
+		copy(nonce[:], header[46:62])
+		if nonce != d.Nonce || le.Uint64(header[38:46]) != cursor {
+			return cursor, errWALBindingV3, nil
+		}
+		e := walEntryV3{LSN: le.Uint64(header[0:8]), BatchCount: le.Uint64(header[8:16]), Type: header[16], Flags: header[17], LBA: le.Uint64(header[18:26]), Length: le.Uint32(header[26:30]), DurableLSN: le.Uint64(header[30:38]), LogicalStart: cursor, Nonce: nonce}
+		n, err := e.payloadSizeV3(d.BlockSize, d.VolumeSize/uint64(d.BlockSize))
+		if err != nil {
+			return cursor, err, nil
+		}
+		size := uint64(walEntryHeaderSizeV3) + n
+		if (e.Type == walEntryPadding && size != remaining) || size > remaining || size > limit-cursor {
+			return cursor, errEntryTruncated, nil
+		}
+		buf := make([]byte, int(size))
+		if _, err := fd.ReadAt(buf, int64(d.WALOffset+cursor%d.WALSize)); err != nil {
+			if errors.Is(err, io.EOF) {
+				return cursor, errEntryTruncated, nil
+			}
+			return cursor, nil, err
+		}
+		e, err = decodeWALEntryV3(buf, d.BlockSize, d.VolumeSize/uint64(d.BlockSize))
+		if err != nil {
+			return cursor, err, nil
+		}
+		if e.Nonce != d.Nonce || e.LogicalStart != cursor || uint64(walEntryHeaderSizeV3+len(e.Data)) != size {
+			return cursor, errWALBindingV3, nil
+		}
+		cursor += size
+		if !visit(e, cursor) {
+			break
+		}
+	}
+	return cursor, nil, nil
 }

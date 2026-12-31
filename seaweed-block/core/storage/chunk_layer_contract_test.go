@@ -131,7 +131,7 @@ func TestChunkLayer_C2_StalledUploadDoesNotGateLocal(t *testing.T) {
 	if cp := s.CheckpointLSN(); cp < lastLSN {
 		t.Fatalf("checkpoint %d did not reach %d while the upload stalled", cp, lastLSN)
 	}
-	if r, tail, h := s.Boundaries(); r < lastLSN || h < lastLSN || tail != s.CheckpointLSN()+1 {
+	if r, tail, h := s.Boundaries(); r < lastLSN || h < lastLSN || tail != 1 { // the log holds them all
 		t.Fatalf("boundaries R=%d S=%d H=%d changed by a stalled upload (checkpoint %d, last %d)", r, tail, h, s.CheckpointLSN(), lastLSN)
 	}
 	casBefore := f.stats().cas
