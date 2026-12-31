@@ -253,3 +253,68 @@ func jsonSemanticEqual(t *testing.T, a, b string) bool {
 	}
 	return reflect.DeepEqual(av, bv)
 }
+
+// A role in a bucket policy stands for all its sessions. The IAM API returns the ARN of
+// a role without an account.
+func TestBucketPolicyNamesTheRoleOfASession(t *testing.T) {
+	const session = "arn:aws:sts::000000000000:assumed-role/app/alice"
+	evaluate := func(element, effect, name, principal string) (byEngine, byPolicy bool) {
+		t.Helper()
+		document := `{"Version":"2012-10-17","Statement":[{"Effect":"` + effect + `","` + element + `":{"AWS":["arn:aws:iam:::user/x","` + name + `"]},"Action":"s3:GetObject","Resource":"arn:aws:s3:::b/*"}]}`
+		args := &PolicyEvaluationArgs{Action: "s3:GetObject", Resource: "arn:aws:s3:::b/k", Principal: principal}
+		engine := NewPolicyEngine()
+		if err := engine.SetBucketPolicy("b", document); err != nil {
+			t.Fatal(err)
+		}
+		policy, err := ParsePolicy(document)
+		if err != nil {
+			t.Fatal(err)
+		}
+		compiled, err := CompilePolicy(policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := PolicyResultAllow
+		if effect == "Deny" {
+			want = PolicyResultDeny
+		}
+		allow, got := compiled.EvaluatePolicy(args)
+		return engine.EvaluatePolicy("b", args) == want, allow || effect == "Deny" && got == PolicyEffectDeny && statementApplies(compiled, args)
+	}
+	for _, tc := range []struct {
+		name, principal string
+		want            bool
+	}{
+		{session, session, true},
+		{"arn:aws:iam:::role/app", session, true},
+		{"arn:aws:iam::000000000000:role/app", session, true},
+		{"arn:aws:iam::role/app", session, true},
+		{"arn:aws:iam::000000000000:role/a*", session, true},
+		{"arn:aws:iam:::role/app", "arn:aws:sts::assumed-role/app/alice", true},
+		{"arn:aws:iam:::role/other", session, false},
+		{"arn:aws:iam:::role/alice", session, false},
+		{"arn:aws:iam:::user/app", session, false},
+		{"arn:aws:iam::111111111111:role/app", session, false},
+		{"arn:aws:sts::000000000000:assumed-role/app/bob", session, false},
+		{"arn:aws:iam::000000000000:role/app", "arn:aws:iam::000000000000:user/app", false},
+	} {
+		for _, effect := range []string{"Allow", "Deny"} {
+			if byEngine, byPolicy := evaluate("Principal", effect, tc.name, tc.principal); byEngine != tc.want || byPolicy != tc.want {
+				t.Errorf("%s for %s applies to %s: %v and %v, want %v", effect, tc.name, tc.principal, byEngine, byPolicy, tc.want)
+			}
+		}
+	}
+
+	// As in AWS, NotPrincipal has to name the session.
+	for name, want := range map[string]bool{"arn:aws:iam:::role/app": true, session: false} {
+		if byEngine, byPolicy := evaluate("NotPrincipal", "Deny", name, session); byEngine != want || byPolicy != want {
+			t.Errorf("Deny for all but %s applies to a session of it: %v and %v, want %v", name, byEngine, byPolicy, want)
+		}
+	}
+}
+
+// statementApplies reports whether a statement of the policy is for the request, as a
+// policy without one denies as well.
+func statementApplies(policy *CompiledPolicy, args *PolicyEvaluationArgs) bool {
+	return slices.ContainsFunc(policy.Statements, func(statement *CompiledStatement) bool { return statement.EvaluateStatement(args) })
+}

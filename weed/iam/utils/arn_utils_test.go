@@ -1,6 +1,9 @@
 package utils
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 // TestExtractRoleNameFromArn tests the ExtractRoleNameFromArn function with
 // comprehensive test cases covering:
@@ -642,5 +645,23 @@ func TestEdgeCaseExtremelyLongRoleName(t *testing.T) {
 				t.Errorf("ParseRoleARN(%q).RoleName = %q, want %q", tc.roleArn, arnInfo.RoleName, tc.expected)
 			}
 		})
+	}
+}
+
+func TestSessionRoleARNs(t *testing.T) {
+	for principal, want := range map[string][]string{
+		"arn:aws:sts::123456789012:assumed-role/app/alice": {"arn:aws:iam:::role/app", "arn:aws:iam::role/app", "arn:aws:iam::123456789012:role/app"},
+		"arn:aws:sts::assumed-role/app/alice":              {"arn:aws:iam:::role/app", "arn:aws:iam::role/app"},
+		"arn:aws:sts::123456789012:federated-user/alice":   nil,
+		"arn:aws:sts::123456789012:assumed-role/":          nil,
+		"arn:aws:iam::123456789012:role/app":               nil,
+		"arn:aws:iam::123456789012:user/app":               nil,
+		"app":                                              nil,
+		"*":                                                nil,
+		"":                                                 nil,
+	} {
+		if got := SessionRoleARNs(principal); !slices.Equal(got, want) {
+			t.Errorf("SessionRoleARNs(%q) = %q, want %q", principal, got, want)
+		}
 	}
 }

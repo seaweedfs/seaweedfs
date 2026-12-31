@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
 	s3const "github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
 )
@@ -918,17 +919,17 @@ func (cs *CompiledStatement) MatchesPrincipal(principal string) bool {
 	return false
 }
 
-// matchesPrincipalSet reports whether the request principal matches any static
+// matchesPrincipalSet reports whether a principal of the request matches any static
 // matcher or dynamic (policy-variable) pattern in the given set.
-func (cs *CompiledStatement) matchesPrincipalSet(args *PolicyEvaluationArgs, matchers []*wildcard.WildcardMatcher, dynamic []string) bool {
+func (cs *CompiledStatement) matchesPrincipalSet(args *PolicyEvaluationArgs, principal string, matchers []*wildcard.WildcardMatcher, dynamic []string) bool {
 	for _, matcher := range matchers {
-		if matcher.Match(args.Principal) {
+		if matcher.Match(principal) {
 			return true
 		}
 	}
 	expand := func(v string) string { return SubstituteVariables(v, args.Conditions, args.Claims) }
 	for _, pattern := range dynamic {
-		if wildcard.MatchesExpandedWildcard(pattern, PolicyVariableRegex, expand, args.Principal, false) {
+		if wildcard.MatchesExpandedWildcard(pattern, PolicyVariableRegex, expand, principal, false) {
 			return true
 		}
 	}
@@ -949,14 +950,17 @@ func (cs *CompiledStatement) EvaluateStatement(args *PolicyEvaluationArgs) bool 
 
 	// Principal / NotPrincipal (mutually exclusive per AWS): NotPrincipal makes
 	// the statement apply to everyone EXCEPT the named principals; a plain
-	// Principal requires a match. Both static matchers and dynamic
-	// (policy-variable) patterns are honored.
+	// Principal requires a match, of the principal or, for a session, of its role.
+	// Both static matchers and dynamic (policy-variable) patterns are honored.
 	if len(cs.NotPrincipalMatchers) > 0 || len(cs.DynamicNotPrincipalPatterns) > 0 {
-		if cs.matchesPrincipalSet(args, cs.NotPrincipalMatchers, cs.DynamicNotPrincipalPatterns) {
+		if cs.matchesPrincipalSet(args, args.Principal, cs.NotPrincipalMatchers, cs.DynamicNotPrincipalPatterns) {
 			return false
 		}
 	} else if len(cs.PrincipalMatchers) > 0 || len(cs.DynamicPrincipalPatterns) > 0 {
-		if !cs.matchesPrincipalSet(args, cs.PrincipalMatchers, cs.DynamicPrincipalPatterns) {
+		matches := func(principal string) bool {
+			return cs.matchesPrincipalSet(args, principal, cs.PrincipalMatchers, cs.DynamicPrincipalPatterns)
+		}
+		if !matches(args.Principal) && !slices.ContainsFunc(utils.SessionRoleARNs(args.Principal), matches) {
 			return false
 		}
 	}

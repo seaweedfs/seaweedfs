@@ -13,6 +13,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
+	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
@@ -661,8 +662,11 @@ func matchCaller(principalSpec interface{}, principal string, ctx *PolicyContext
 	if matchPrincipal(principalSpec, principal, forDeny) {
 		return true
 	}
-	if ctx != nil && ctx.PrincipalArn != "" && namesArn(principalSpec, ctx.PrincipalArn) {
-		return true
+	if ctx != nil && ctx.PrincipalArn != "" {
+		names := func(arn string) bool { return namesArn(principalSpec, arn) }
+		if names(ctx.PrincipalArn) || slices.ContainsFunc(utils.SessionRoleARNs(ctx.PrincipalArn), names) {
+			return true
+		}
 	}
 	switch p := principalSpec.(type) {
 	case string:

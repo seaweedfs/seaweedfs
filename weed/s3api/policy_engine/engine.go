@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
 )
@@ -270,18 +271,19 @@ func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *Pol
 		}
 	}
 
-	// Check if principal matches
+	// Check if principal matches. The role of a session is a principal as well.
 	if len(stmt.PrincipalPatterns) > 0 || len(stmt.DynamicPrincipalPatterns) > 0 {
-		matchedPrincipal := engine.matchesPatterns(stmt.PrincipalPatterns, args.Principal)
-		if !matchedPrincipal {
-			matchedPrincipal = engine.matchesDynamicPatterns(stmt.DynamicPrincipalPatterns, args.Principal, args)
+		matches := func(principal string) bool {
+			return engine.matchesPatterns(stmt.PrincipalPatterns, principal) ||
+				engine.matchesDynamicPatterns(stmt.DynamicPrincipalPatterns, principal, args)
 		}
-		if !matchedPrincipal {
+		if !matches(args.Principal) && !slices.ContainsFunc(utils.SessionRoleARNs(args.Principal), matches) {
 			return false
 		}
 	}
 
-	// Check NotPrincipal (statement applies to everyone EXCEPT these principals)
+	// Check NotPrincipal (statement applies to everyone EXCEPT these principals).
+	// As in AWS, it has to name the session: its role alone does not except it.
 	if len(stmt.NotPrincipalPatterns) > 0 || len(stmt.DynamicNotPrincipalPatterns) > 0 {
 		matchedNotPrincipal := engine.matchesPatterns(stmt.NotPrincipalPatterns, args.Principal)
 		if !matchedNotPrincipal {

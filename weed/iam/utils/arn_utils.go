@@ -294,3 +294,23 @@ func ParsePrincipalARN(principal string) ARNInfo {
 	// Handle IAM role format
 	return ParseRoleARN(principal)
 }
+
+// SessionRoleARNs returns the ARNs of the role of an assumed-role session: with the
+// account of the session, without one, as the IAM API returns it, and in the legacy
+// format. A policy that names the role as a principal is for all sessions of the role.
+// For any other principal it returns none.
+func SessionRoleARNs(principal string) []string {
+	if !strings.HasPrefix(principal, stsPrefix) {
+		return nil
+	}
+	info := ParsePrincipalARN(principal)
+	if info.RoleName == "" {
+		return nil
+	}
+	role := iamRoleMarker + info.RoleName
+	arns := []string{iamPrefix + ":" + role, iamPrefix + role}
+	if info.AccountID != "" {
+		arns = append(arns, iamPrefix+info.AccountID+":"+role)
+	}
+	return arns
+}

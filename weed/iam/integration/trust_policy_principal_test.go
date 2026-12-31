@@ -246,3 +246,42 @@ func TestTrustPolicyPlainStringPrincipal(t *testing.T) {
 		assert.Contains(t, err.Error(), "trust policy denies access")
 	}
 }
+
+// A role can trust another one: the sessions of that role may assume it. A bucket
+// policy that names a role is for its sessions as well.
+func TestPolicyNamesTheRoleOfASession(t *testing.T) {
+	m := setupIntegratedIAMSystem(t)
+	ctx := context.Background()
+	const session, target = "arn:aws:sts::000000000000:assumed-role/S3ReadOnlyRole/alice", "arn:aws:iam:::role/Target"
+	for _, tc := range []struct {
+		name      string
+		principal interface{}
+		caller    string
+		want      bool
+	}{
+		{"role as the IAM API returns it", map[string]interface{}{"AWS": "arn:aws:iam:::role/S3ReadOnlyRole"}, session, true},
+		{"role with the account", map[string]interface{}{"AWS": "arn:aws:iam::000000000000:role/S3ReadOnlyRole"}, session, true},
+		{"list with the role", map[string]interface{}{"AWS": []interface{}{"arn:aws:iam:::role/Other", "arn:aws:iam:::role/S3ReadOnlyRole"}}, session, true},
+		{"role as a plain string", "arn:aws:iam:::role/S3ReadOnlyRole", session, true},
+		{"session", map[string]interface{}{"AWS": session}, session, true},
+		{"another role", map[string]interface{}{"AWS": "arn:aws:iam:::role/Other"}, session, false},
+		{"role of another account", map[string]interface{}{"AWS": "arn:aws:iam::111111111111:role/S3ReadOnlyRole"}, session, false},
+		{"federated principal with the name of the role", map[string]interface{}{"Federated": "arn:aws:iam:::role/S3ReadOnlyRole"}, session, false},
+		{"user with the name of the role", map[string]interface{}{"AWS": "arn:aws:iam:::role/S3ReadOnlyRole"}, "arn:aws:iam::000000000000:user/S3ReadOnlyRole", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, m.CreateRole(ctx, "", "Target", &RoleDefinition{TrustPolicy: &policy.PolicyDocument{Version: "2012-10-17", Statement: []policy.Statement{{
+				Effect: "Allow", Principal: tc.principal, Action: []string{"sts:AssumeRole"},
+			}}}}))
+			err := m.ValidateTrustPolicyForPrincipal(ctx, target, tc.caller)
+			assert.Equal(t, tc.want, err == nil, "%v", err)
+
+			require.NoError(t, m.CreatePolicy(ctx, "", "bucket-policy:guarded", &policy.PolicyDocument{Version: "2012-10-17", Statement: []policy.Statement{{
+				Effect: "Deny", Principal: tc.principal, Action: []string{"s3:GetObject"}, Resource: []string{"arn:aws:s3:::guarded/*"},
+			}}}))
+			allowed, err := m.IsActionAllowed(ctx, &ActionRequest{Principal: tc.caller, Action: "s3:GetObject", Resource: "arn:aws:s3:::guarded/key", PolicyNames: []string{"S3ReadOnlyPolicy"}})
+			require.NoError(t, err)
+			assert.Equal(t, !tc.want, allowed, "with a Deny in the bucket policy")
+		})
+	}
+}
