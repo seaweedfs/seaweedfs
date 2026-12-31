@@ -2118,7 +2118,7 @@ func mergeParquetFilesSortedInto(
 	var extent geoBox4
 	if spatial {
 		var ok bool
-		if extent, ok = rewritePlan.spatial.extent(entries); !ok {
+		if extent, ok = rewritePlan.spatial.extent(); !ok {
 			// a projected column whose files carry no geometry bounds: nothing to lay the grid over
 			return 0, fmt.Errorf("%w: no geometry bounds on the bin's files", errSpatialOrderUnavailable)
 		}
