@@ -1239,7 +1239,11 @@ func (s *NodeServer) NodeUnpublishVolume(ctx context.Context, req *csipb.NodeUnp
 			return nil, status.Errorf(codes.Internal, "unmount: %v", err)
 		}
 	}
-	_ = os.RemoveAll(req.GetTargetPath())
+	// Only the empty directory of the mount. Files in it are the volume's: it was
+	// mounted here twice, or just after the check above.
+	if err := os.Remove(req.GetTargetPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, status.Errorf(codes.Internal, "remove the target path: %v", err)
+	}
 	return &csipb.NodeUnpublishVolumeResponse{}, nil
 }
 
