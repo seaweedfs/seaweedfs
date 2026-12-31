@@ -273,3 +273,32 @@ func TestCompleteMultipartUploadWithoutAlgorithmCombinesPartCRC64NVME(t *testing
 		})
 	}
 }
+
+// S3 refuses the completion checksum of a newer algorithm that the upload was
+// not created with, and ignores that of an older one.
+func TestCompleteMultipartUploadWithUndeclaredChecksum(t *testing.T) {
+	for _, entry := range checksumHeaders {
+		want := s3err.ErrInvalidRequest
+		switch entry.alg {
+		case ChecksumAlgorithmCRC32, ChecksumAlgorithmCRC32C, ChecksumAlgorithmCRC64NVMe, ChecksumAlgorithmSHA1, ChecksumAlgorithmSHA256:
+			want = s3err.ErrNone
+		}
+		for _, inQuery := range []bool{false, true} {
+			f := &memCompleteFiler{entries: map[string]map[string]*filer_pb.Entry{}}
+			s3a := newCompleteTestServer(t, f)
+			r := httptest.NewRequest(http.MethodPost, "/b/a.bin?uploadId=u1", nil)
+			if inQuery {
+				r.URL.RawQuery += "&" + entry.header + "=AAAA"
+			} else {
+				r.Header.Set(entry.header, "AAAA")
+			}
+			input, parts := completionOfU1()
+			if _, code := s3a.completeMultipartUpload(r, input, parts); code != want {
+				t.Errorf("%s, in query %v: code = %v, want %v", entry.header, inQuery, s3err.GetAPIError(code).Code, s3err.GetAPIError(want).Code)
+			}
+			if stored := f.entries[s3a.bucketDir("b")]["a.bin"] != nil; stored != (want == s3err.ErrNone) {
+				t.Errorf("%s, in query %v: object stored %v", entry.header, inQuery, stored)
+			}
+		}
+	}
+}

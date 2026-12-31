@@ -286,8 +286,11 @@ func expandVersionsDir(ctx context.Context, client filer_pb.SeaweedFilerClient, 
 	}
 	items := make([]versionItem, 0, len(children)+1)
 	for _, e := range children {
-		if id, ok := e.Extended[s3_constants.ExtVersionIdKey]; ok && len(id) > 0 {
-			items = append(items, versionItem{entry: e, versionID: string(id)})
+		if len(e.Extended[s3_constants.ExtVersionIdKey]) == 0 {
+			continue
+		}
+		if id := s3lifecycle.VersionIDOfFile(e.Name, e.Extended); id != "" {
+			items = append(items, versionItem{entry: e, versionID: id})
 		}
 	}
 	if len(items) == 0 {
@@ -387,8 +390,8 @@ func expandVersionsDir(ctx context.Context, client filer_pb.SeaweedFilerClient, 
 }
 
 // lookupNullVersion returns the bare-key entry that represents the null
-// version of logical, if any. Both regular files and S3 directory-key
-// markers qualify. explicit is true when the entry carries
+// version of logical, if any. Regular files qualify, and the S3 directory-key
+// marker for a logical key that ends in a slash. explicit is true when the entry carries
 // ExtVersionIdKey == "null" — the marker the suspended-versioning
 // write path applies; only an explicit-null bare can outrank a missing
 // `.versions/` pointer per the latest-resolution rules above.
@@ -403,6 +406,10 @@ func lookupNullVersion(ctx context.Context, client filer_pb.SeaweedFilerClient, 
 	}
 	e := resp.Entry
 	if e.IsDirectory && !e.IsDirectoryKeyObject() {
+		return nil, "", false, false
+	}
+	if router.IsFolderObject(strings.TrimSuffix(logical, "/"), e) != strings.HasSuffix(logical, "/") {
+		// The keys "dir" and "dir/" share the entry, which holds the other one.
 		return nil, "", false, false
 	}
 	explicit := false

@@ -93,14 +93,15 @@ func TestWriteConditionalCheckErrorDeleteMarker(t *testing.T) {
 
 func TestWriteConditionalCheckErrorDeleteMarkerVersionFromName(t *testing.T) {
 	s3a := &S3ApiServer{}
+	id := generateVersionId(true)
 	marker := &filer_pb.Entry{
-		Name:     "v_named",
+		Name:     "v_" + id,
 		Extended: map[string][]byte{s3_constants.ExtDeleteMarkerKey: []byte("true")},
 	}
 	w := httptest.NewRecorder()
 	s3a.writeConditionalCheckError(w, httptest.NewRequest(http.MethodGet, "/bucket/object", nil), "bucket", "object", "TestHandler", ConditionalHeaderResult{ErrorCode: s3err.ErrNoSuchKey, DeleteMarker: marker})
 	require.Equal(t, http.StatusNotFound, w.Code)
-	require.Equal(t, "named", w.Header().Get("x-amz-version-id"))
+	require.Equal(t, id, w.Header().Get("x-amz-version-id"))
 }
 
 func newDeleteMarkerTestServer(t *testing.T) *S3ApiServer {
@@ -279,7 +280,7 @@ func TestDeleteNullDeleteMarker(t *testing.T) {
 
 			r := mux.SetURLVars(httptest.NewRequest(http.MethodDelete, "/b/o?versionId=null", nil), map[string]string{"bucket": "b", "object": "o"})
 			if tc.batchPath {
-				result, code := s3a.deleteVersionedObject(r, "b", "o", "null", s3_constants.VersioningSuspended, "")
+				result, code := s3a.deleteVersionedObject(r, "b", "o", "null", s3_constants.VersioningSuspended, nil)
 				require.Equal(t, s3err.ErrNone, code)
 				require.True(t, result.deleteMarker)
 				require.Equal(t, "null", result.versionId)

@@ -3,6 +3,7 @@ package volume
 import (
 	"context"
 	"net"
+	"slices"
 	"testing"
 
 	"github.com/seaweedfs/seaweed-block/core/adapter"
@@ -151,6 +152,7 @@ func newPeerForWiringTest(t *testing.T, id, dataAddr, ctrlAddr string, epoch, ev
 	// wiring tests.
 	primary := storage.NewBlockStore(8, 4096)
 	exec := transport.NewBlockExecutor(primary, dataAddr)
+	t.Cleanup(exec.Stop)
 	peer, err := replication.NewReplicaPeer(target, exec)
 	if err != nil {
 		t.Fatalf("NewReplicaPeer: %v", err)
@@ -205,5 +207,112 @@ func TestProductionProbeFn_ContextCancelled_ReturnsErr(t *testing.T) {
 	err := fn(ctx, peer)
 	if err == nil {
 		t.Fatal("cancelled context should produce a non-nil err")
+	}
+}
+
+// divergedPeer is a peer whose history a barrier found to be another one. Both
+// logs end at the same LSN, so only the peer's state says it needs a rebuild.
+func divergedPeer(t *testing.T) *replication.ReplicaPeer {
+	t.Helper()
+	primary, replica := storage.NewBlockStore(8, 4096), storage.NewBlockStore(8, 4096)
+	for _, s := range []*storage.BlockStore{primary, replica} {
+		if _, err := s.Write(0, make([]byte, 4096)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Sync(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	addr := closedLoopbackAddr(t)
+	listener, err := transport.NewReplicaListener(addr, replica)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener.Serve()
+	t.Cleanup(listener.Stop)
+	exec := transport.NewBlockExecutor(primary, addr)
+	t.Cleanup(exec.Stop)
+	peer, err := replication.NewReplicaPeer(replication.ReplicaTarget{ReplicaID: "r1", DataAddr: addr, ControlAddr: addr, Epoch: 1, EndpointVersion: 1}, exec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer.Invalidate("the test: another history")
+	peer.SetState(replication.ReplicaNeedsRebuild)
+	return peer
+}
+
+// A barrier found that the peer's history is another one. Both logs end at the
+// same LSN, so only the peer's state says that it needs a rebuild: the probe
+// has to pass that on, and the engine starts one.
+func TestProductionProbeFn_PassesOnThatThePeerDiverged(t *testing.T) {
+	peer := divergedPeer(t)
+	addr := peer.Target().DataAddr
+	adpt := adapter.NewVolumeReplicaAdapter(fakeExecutorAdapter())
+	adpt.OnAssignment(adapter.AssignmentInfo{VolumeID: "vol1", ReplicaID: "r1", Epoch: 1, EndpointVersion: 1, DataAddr: addr, CtrlAddr: addr})
+
+	if err := ProductionProbeFn(staticRouter(adpt))(context.Background(), peer); err != nil {
+		t.Fatal(err)
+	}
+
+	if log := adpt.CommandLog(); !slices.Contains(log, "StartRebuild") {
+		t.Fatalf("commands %v; want a rebuild", log)
+	}
+}
+
+// recordingRebuildExecutor is a peer's executor whose rebuilds the test runs.
+// The probe that the assignment starts does not end before the test.
+type recordingRebuildExecutor struct {
+	*PeerCommandExecutor
+	rebuilds []uint64
+	done     chan struct{}
+}
+
+func (e *recordingRebuildExecutor) Probe(string, string, string, uint64, uint64, uint64) adapter.ProbeResult {
+	<-e.done
+	return adapter.ProbeResult{}
+}
+
+func (e *recordingRebuildExecutor) StartRebuild(_ string, sessionID, _, _, _ uint64) error {
+	e.rebuilds = append(e.rebuilds, sessionID)
+	return nil
+}
+
+func (e *recordingRebuildExecutor) RebuildRefusal() string { return "" }
+func (e *recordingRebuildExecutor) PublishHealthy(string)  {}
+
+// The probe of the assignment and one of the loop both read that the peer has
+// diverged. The answer that arrives after the rebuild must not start another
+// one, which a store that still holds the base of the first refuses for good.
+func TestALateProbeOfADivergedPeerStartsNoSecondRebuild(t *testing.T) {
+	peer := divergedPeer(t)
+	target := peer.Target()
+	exec := &recordingRebuildExecutor{PeerCommandExecutor: NewPeerCommandExecutor(peer), done: make(chan struct{})}
+	t.Cleanup(func() { close(exec.done) })
+	adpt := adapter.NewVolumeReplicaAdapter(exec)
+	adpt.OnAssignment(adapter.AssignmentInfo{VolumeID: "vol1", ReplicaID: "r1", Epoch: 1, EndpointVersion: 1, DataAddr: target.DataAddr, CtrlAddr: target.ControlAddr})
+	probe := func() adapter.ProbeResult {
+		r := exec.PeerCommandExecutor.Probe("r1", target.DataAddr, target.ControlAddr, replication.MintProbeSessionID(), 1, 1)
+		if !r.Success || !r.Diverged {
+			t.Fatalf("probe %+v; want a success that reports the peer diverged", r)
+		}
+		return r
+	}
+	late, first := probe(), probe()
+
+	adpt.OnProbeResult(first)
+	if len(exec.rebuilds) != 1 {
+		t.Fatalf("%d rebuilds after the first answer; want 1", len(exec.rebuilds))
+	}
+	adpt.OnSessionStart(adapter.SessionStartResult{ReplicaID: "r1", SessionID: exec.rebuilds[0]})
+	adpt.OnSessionClose(adapter.SessionCloseResult{ReplicaID: "r1", SessionID: exec.rebuilds[0], Success: true, AchievedLSN: first.PrimaryHeadLSN})
+
+	adpt.OnProbeResult(late)
+	if len(exec.rebuilds) != 1 {
+		t.Fatalf("the late answer started a rebuild: %v", exec.rebuilds)
+	}
+
+	adpt.OnProbeResult(probe())
+	if len(exec.rebuilds) != 2 {
+		t.Fatalf("%d rebuilds; a peer that is diverged after its rebuild needs another", len(exec.rebuilds))
 	}
 }

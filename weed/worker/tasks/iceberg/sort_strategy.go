@@ -18,6 +18,8 @@ type compactionRewritePlan struct {
 	// Carried on the plan so the merge does not need the whole Config.
 	bufferRows int64
 	spillDir   string
+	// fullBins: Config.CompactFullBins
+	fullBins bool
 }
 
 type compactionSortField struct {
@@ -27,6 +29,14 @@ type compactionSortField struct {
 }
 
 func resolveCompactionRewritePlan(config Config, meta table.Metadata) (*compactionRewritePlan, error) {
+	plan, err := resolveCompactionStrategy(config, meta)
+	if plan != nil {
+		plan.fullBins = config.CompactFullBins
+	}
+	return plan, err
+}
+
+func resolveCompactionStrategy(config Config, meta table.Metadata) (*compactionRewritePlan, error) {
 	strategy := strings.TrimSpace(strings.ToLower(config.RewriteStrategy))
 	if strategy == "" {
 		strategy = defaultRewriteStrategy
@@ -148,6 +158,17 @@ func compactionInputCapForPlan(config Config, plan *compactionRewritePlan) int64
 		return 0
 	}
 	return config.SortMaxInputBytes
+}
+
+// deleteHeavyInputCapForPlan is compactionInputCapForPlan for the bins that are
+// packed by their live bytes: those may read many times that, so the limit of
+// one job holds for each of them too.
+func deleteHeavyInputCapForPlan(config Config, plan *compactionRewritePlan) int64 {
+	inputCap := compactionInputCapForPlan(config, plan)
+	if limit := config.CompactMaxInputBytes; limit > 0 && (inputCap == 0 || limit < inputCap) {
+		return limit
+	}
+	return inputCap
 }
 
 func filterCompactionBinsByPlan(bins []compactionBin, config Config, plan *compactionRewritePlan) []compactionBin {

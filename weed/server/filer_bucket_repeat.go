@@ -31,7 +31,7 @@ func (fs *FilerServer) repeatBucketEvents(ctx context.Context) {
 	defer ticker.Stop()
 	for {
 		changed := make(map[string]map[util.FullPath]bool)
-		since := uint64(time.Now().UnixNano())
+		since := uint64(fs.filer.Now().UnixNano())
 		for _, bucket := range c.toRepeat() {
 			if !fs.servesBucket(bucket) {
 				if shard, _, _ := fs.bucketShards.get(bucket); shard == nil || !fs.option.Host.Equals(pb.ServerAddress(shard.Owner)) {

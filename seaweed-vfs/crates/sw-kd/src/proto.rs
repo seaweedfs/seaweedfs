@@ -53,6 +53,7 @@ pub const GETATTR_FILE: u32 = 1; // expected_ino is a file inode
 pub const GETATTR_DIR: u32 = 2; // expected_ino is a directory generation
 
 pub const XATTR_REMOVE: u32 = 1; /* req.valid bit for removexattr */
+pub const RELEASE_KEEP: u32 = 1; /* req.valid bit: others write the file */
 /// req.valid bit on SETXATTR: `expected_ino` is a directory generation, not a
 /// file inode (req.mode is taken by the xattr flags, so the type rides here).
 pub const EXPECT_DIR: u32 = 2;

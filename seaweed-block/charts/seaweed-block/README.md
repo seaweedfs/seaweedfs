@@ -17,8 +17,7 @@ Use generated values for the supported alpha install path: run
 `sw-block ops generate-helm-values` from the same release tag as the chart and
 the images, as in
 [the Kubernetes quick start](../../docs/quickstart-kubernetes.md#step-1--generate-helm-values).
-Without `--image` and `--csi-image` both images get the tag `alpha`, which is an
-older line: set both to `v1.2.2`.
+Without `--image` and `--csi-image` the chart starts the images of its own release.
 It reads the live Kubernetes nodes and writes the node names/IPs that the
 launcher uses for placement. On a single-node lab it keeps loopback/local-consumer
 mode; on a multi-node lab it switches to non-loopback iSCSI with CHAP. For the
@@ -102,7 +101,10 @@ blockNodes:
 ```
 
 RDMA requires a non-loopback RoCE frontend address and host `nvme-rdma`,
-`nvmet-rdma`, NBD, configfs, and RDMA-device prerequisites. This supported-lab
+`nvmet-rdma`, NBD, configfs, and RDMA-device prerequisites. Load the modules on
+the host: `modprobe nvmet-rdma` and `modprobe nbd max_part=0 nbds_max=16`. The
+volume uses modules that are loaded, and tries to load one only if it is not.
+This supported-lab
 path does not claim RDMA multipath, failover, performance improvement, or an
 SLO.
 
@@ -142,11 +144,18 @@ such as the generated host-path one, which pins blockmaster to a node; on their
 own they do not render. `replication.ackProfile` reaches the
 volumes only when `compat.launcherReplicationAckFlag` is true: without it the
 chart omits `--launcher-replication-ack` and blockmaster starts every holder
-`best-effort`, whatever `ackProfile` says. Set the gate only with an image of
-the same release as the chart. `sw-block ops
-generate-helm-values --ack-profile sync-quorum` also leaves the gate off: set
-it in the generated file. Replace the CHAP secret placeholder with a real
-secret.
+`best-effort`, so the chart refuses to render any other `ackProfile` without it.
+Set the gate only with an image of the same release as the chart. `sw-block ops
+generate-helm-values --ack-profile sync-quorum` sets it.
+
+Choose the profile at the install. blockmaster leaves a holder Deployment that
+exists as it is, so the volumes of a release keep the profile they were created
+with, and a primary does not serve a replicated volume when blockmaster's
+profile is another one. An upgrade of a release that named `sync-quorum` without
+the gate is refused, because its volumes run `best-effort`: set `ackProfile:
+best-effort` there, and leave the gate off.
+
+Replace the CHAP secret placeholder with a real secret.
 
 ```yaml
 storageClass:
@@ -244,7 +253,28 @@ replaced. It survives a container restart within the same Pod.
 ## Current Boundary
 
 - Use immutable image tags such as `sha-<commit>` for QA and release checks.
-- `:alpha` is a convenience tag and can drift from local source.
+- Without a tag in the values, the chart starts the images of its own release
+  (`v` and the `appVersion` in `Chart.yaml`), and so do values that
+  `generate-helm-values` writes without `--image` and `--csi-image`. A chart
+  from the source tree between releases names an image that does not exist:
+  set `image.tag` and `csiImage.tag` to a published one whose `sw-block` has
+  `prepare-dir`. With an older image blockmaster and
+  the volumes do not start.
+- `:alpha` is a tag of the v1.1 line. Do not use it with this chart. An upgrade
+  with `--reuse-values` keeps a tag that the old release had: set it anew.
+- A volume's Deployment keeps the image it was made with. An upgrade of the
+  chart does not change it.
+- Before blockmaster or a volume starts, its pod's first container
+  (`sw-block prepare-dir`) makes the directory on the node and gives it to
+  65532:65532. While that runs, nobody else may move, replace, remove or mount
+  anything at the state path, above it or on the way to the directory. What
+  lies above the state path is yours and trusted: a link there is followed, a
+  link at the state path or on the way from it to the directory is refused. The
+  command does not look at or change what lies in the directory. Files of another owner there (a volume that
+  ran over NVMe/RDMA runs as root; so does a copy made by hand) end the start
+  with their path. Then stop the volume, check that nothing is mounted below its
+  directory and that no file in it has a second name elsewhere, and give the
+  files to 65532:65532.
 - Dynamic node discovery/onboarding is not yet handled by this chart. For now,
   update `blockNodes` and run `helm upgrade`.
 - Operator-managed node discovery, repair, and upgrade flows are future work.

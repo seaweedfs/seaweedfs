@@ -3,6 +3,7 @@ package s3tables
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -215,6 +216,38 @@ func CheckTableOrBucketPermission(operation, principal, resourceOwner, resourceP
 	return resourceOK || bucketOK
 }
 
+// CheckPolicyElements fails at an element of a submitted policy that Statement
+// does not hold: dropped, a misspelt Condition or a NotPrincipal would leave a
+// rule that allows more than its author wrote.
+func CheckPolicyElements(raw string) error {
+	var doc struct {
+		Version, Id json.RawMessage
+		Statement   policy_engine.Occurrences
+	}
+	if err := policy_engine.UnmarshalKnownFields([]byte(raw), &doc); err != nil {
+		return err
+	}
+	if len(doc.Statement) == 0 {
+		return nil
+	}
+	if len(doc.Statement) > 1 {
+		return errors.New("a policy must have one Statement element")
+	}
+	var statements []json.RawMessage
+	if err := json.Unmarshal(doc.Statement[0], &statements); err != nil {
+		statements = doc.Statement // a single one without a list
+	}
+	for i, statement := range statements {
+		var elements struct {
+			Sid, Effect, Principal, Action, Resource, Condition json.RawMessage
+		}
+		if err := policy_engine.UnmarshalKnownFields(statement, &elements); err != nil {
+			return fmt.Errorf("statement %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
 // validatePolicyDocument rejects a policy the evaluator could not honor: one
 // that does not parse, whose actions and resources name the vector service,
 // whose conditions the evaluator cannot compare, or whose Allow carries a null
@@ -225,6 +258,9 @@ func CheckTableOrBucketPermission(operation, principal, resourceOwner, resourceP
 func validatePolicyDocument(raw string) error {
 	var doc PolicyDocument
 	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+		return fmt.Errorf("invalid policy document: %w", err)
+	}
+	if err := CheckPolicyElements(raw); err != nil {
 		return fmt.Errorf("invalid policy document: %w", err)
 	}
 	for _, stmt := range doc.Statement {

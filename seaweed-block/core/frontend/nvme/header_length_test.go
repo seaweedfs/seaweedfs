@@ -115,10 +115,28 @@ func ioRoundTrip(t *testing.T, c *nvmeClient, lba uint64, fill byte, what string
 	}
 }
 
+// openIOQueue opens I/O queue qid of the login of c.
+func openIOQueue(t *testing.T, addr string, c *nvmeClient, qid uint16) (net.Conn, *nvme.Reader, *nvme.Writer) {
+	t.Helper()
+	conn := dialAndHandshake(t, addr)
+	r, w := nvme.NewReader(conn), nvme.NewWriter(conn)
+	data := make([]byte, 1024)
+	(&nvme.ConnectData{HostID: [16]byte{0x01, 0x02, 0x03, 0x04}, CNTLID: c.cntlID,
+		SubNQN: "nqn.2026-04.example.v3:subsys", HostNQN: "nqn.2026-04.example.host:1"}).Marshal(data)
+	if err := w.SendWithData(0x4, 0, &nvme.CapsuleCommand{OpCode: 0x7F, FCType: 0x01, CID: 1, D10: uint32(qid) << 16}, 64, data); err != nil {
+		t.Fatal(err)
+	}
+	if resp := recvCapsuleResp(t, r); resp.Status != 0 {
+		t.Fatalf("connect of I/O queue %d: status 0x%04x", qid, resp.Status)
+	}
+	return conn, r, w
+}
+
 // A refused header ends ITS session only. Session B is connected
-// and does I/O; for each refused case session A sends the bad header and the
-// target closes A's connection; B then writes and reads a block, and a NEW
-// connection is admitted and does I/O.
+// and does I/O; for each refused case session A sends the bad header, on a
+// connection before its login or on a second I/O queue of B's login, and the
+// target closes A's connection; B then writes and reads a block. A NEW login is
+// admitted and does I/O; a bad header on its admin connection ends all of it.
 func TestNVMeRefusedHeaderEndsOnlyItsSession(t *testing.T) {
 	rec := testback.NewRecordingBackend(frontend.Identity{VolumeID: "v1", ReplicaID: "r1", Epoch: 1, EndpointVersion: 1})
 	addr := newHeaderTarget(t, rec)
@@ -157,24 +175,23 @@ func TestNVMeRefusedHeaderEndsOnlyItsSession(t *testing.T) {
 	for _, hlen := range []int{8, 9, 23, 25} {
 		hlen := hlen
 		cases = append(cases, badCase{fmt.Sprintf("H2CData HeaderLength %d in an R2T window", hlen), func(t *testing.T) net.Conn {
-			a := dialAndConnect(t, addr)
-			_ = a.admin.Close()
+			conn, r, w := openIOQueue(t, addr, b, 2)
 			cmd := nvme.CapsuleCommand{OpCode: 0x01, CID: 7, NSID: 1, D10: 2, D12: 0}
-			if err := a.ioW.SendHeaderOnly(0x4, &cmd, 64); err != nil {
+			if err := w.SendHeaderOnly(0x4, &cmd, 64); err != nil {
 				t.Fatal(err)
 			}
-			ch, err := a.ioR.Dequeue()
+			ch, err := r.Dequeue()
 			if err != nil || ch.Type != 0x9 {
 				t.Fatalf("want an R2T for the write: %v type %v", err, ch)
 			}
 			var r2t nvme.R2THeader
-			if err := a.ioR.Receive(&r2t); err != nil {
+			if err := r.Receive(&r2t); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := a.io.Write(headerOnlyPDU(0x6, hlen)); err != nil {
+			if _, err := conn.Write(headerOnlyPDU(0x6, hlen)); err != nil {
 				t.Fatal(err)
 			}
-			return a.io
+			return conn
 		}})
 	}
 	// In-capsule data above the advertised in-capsule size,
@@ -199,6 +216,29 @@ func TestNVMeRefusedHeaderEndsOnlyItsSession(t *testing.T) {
 	fresh := dialAndConnect(t, addr)
 	defer fresh.close()
 	ioRoundTrip(t, fresh, 100, 0x7E, "a new connection after every refused header")
+	if _, err := fresh.admin.Write(headerOnlyPDU(0x4, 9)); err != nil {
+		t.Fatal(err)
+	}
+	closedByPeer(t, fresh.admin, "a refused header on the admin connection")
+	closedByPeer(t, fresh.io, "the I/O connection after a refused header on its admin connection")
+}
+
+// The admin Disconnect is answered, and it ends the I/O connection too.
+func TestNVMeAdminDisconnectIsAnswered(t *testing.T) {
+	addr := newHeaderTarget(t, testback.NewRecordingBackend(frontend.Identity{VolumeID: "v1"}))
+	for range 20 {
+		c := dialAndConnect(t, addr)
+		_ = c.admin.SetReadDeadline(time.Now().Add(10 * time.Second))
+		if err := c.adminW.SendHeaderOnly(0x4, &nvme.CapsuleCommand{OpCode: 0x7F, FCType: 0x08, CID: 77}, 64); err != nil {
+			t.Fatal(err)
+		}
+		if r := recvCapsuleResp(t, c.adminR); r.CID != 77 || r.Status != 0 {
+			t.Fatalf("Disconnect: %+v; want success for CID 77", r)
+		}
+		closedByPeer(t, c.io, "the I/O connection after the admin Disconnect")
+		closedByPeer(t, c.admin, "the admin connection after its Disconnect")
+		c.close()
+	}
 }
 
 // panicProvider is an internal fault on the connection's own goroutine

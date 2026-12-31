@@ -615,7 +615,12 @@ func startAdminServer(ctx context.Context, options AdminOptions, enableUI bool, 
 	}
 
 	if useMTLS {
-		server.TLSConfig = security.LoadClientTLSHTTP(clientCertFile)
+		cfg, caProvider, caErr := security.NewReloadingClientTLSHTTP(clientCertFile)
+		if caErr != nil {
+			return fmt.Errorf("load admin HTTPS CA certificate: %w", caErr)
+		}
+		defer caProvider.Close()
+		server.TLSConfig = cfg
 	}
 
 	if useTLS {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -77,10 +78,11 @@ func newTruncatingCreate(t *testing.T, flags uint32) (wfs *WFS, fh *FileHandle, 
 	mine = []*filer_pb.FileChunk{lostCreateChunk(1)}
 	wfs, fh = newLostCreate(t, fake, mine, nil)
 	fh.UpdateEntry(func(e *filer_pb.Entry) { e.Attributes.Uid, e.Attributes.Gid = 1000, 20 })
-	fh.installCreated(fh.GetEntry().GetEntry(), true, createTruncatedBy(&fuse.CreateIn{
+	fh.installCreated(fh.GetEntry().GetEntry(), true, &fuse.CreateIn{
 		InHeader: fuse.InHeader{Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}},
 		Flags:    flags,
-	}))
+	})
+	fh.fhs[fh.fh] = flags&syscall.O_APPEND != 0
 	return wfs, fh, fake, mine
 }
 
@@ -178,6 +180,243 @@ func TestTruncatingCreateWithoutContentKeepsAPeersContent(t *testing.T) {
 			if got := fake.stored(); !tc.ok && !proto.Equal(got, tc.peer) {
 				t.Fatalf("stored %v, want what was there: %v", got, tc.peer)
 			}
+		})
+	}
+}
+
+// newEmptyCreate opens /file as newTruncatingCreate does, and writes nothing.
+func newEmptyCreate(t *testing.T, flags uint32) (wfs *WFS, fh *FileHandle, fake *conditionLogFiler) {
+	t.Helper()
+	wfs, fh, fake, _ = newTruncatingCreate(t, flags)
+	fh.UpdateEntry(func(e *filer_pb.Entry) { e.Chunks, e.Attributes.FileSize = nil, 0 })
+	return wfs, fh, fake
+}
+
+// Two clients run touch on a new file. The one that closes last has opened the other's
+// file then: it leaves it as it is, and stores nothing.
+func TestCreateThatWroteNothingGoesOnWithAPeersFile(t *testing.T) {
+	const touch = syscall.O_CREAT | syscall.O_WRONLY
+	empty := func(e *filer_pb.Entry) { e.Chunks, e.Attributes.FileSize = nil, 0 }
+	for _, tc := range []struct {
+		name  string
+		flags uint32
+		peer  *filer_pb.Entry
+		here  func(*WFS, *FileHandle)
+		ok    bool
+	}{
+		{"a file with content", touch, peerFile(nil), nil, true},
+		{"an empty file", touch, peerFile(empty), nil, true},
+		{"a file with inline content", touch, peerFile(func(e *filer_pb.Entry) { e.Chunks, e.Content, e.Attributes.FileSize = nil, []byte("peer"), 4 }), nil, true},
+		{"a file with a lifetime and an attribute", touch, peerFile(func(e *filer_pb.Entry) {
+			e.Attributes.TtlSec, e.Attributes.Crtime = 3600, time.Now().Unix()
+			e.Extended = map[string][]byte{"xattr-user.tag": []byte("a")}
+		}), nil, true},
+		{"after a send whose answer was lost", touch, peerFile(nil), func(_ *WFS, fh *FileHandle) {
+			fh.noteFailedFlush(nil, nil, peerFile(empty))
+		}, true},
+		{"an empty file, with O_APPEND", touch | syscall.O_APPEND, peerFile(empty), nil, true},
+		{"a file with content, with O_APPEND", touch | syscall.O_APPEND, peerFile(nil), nil, false},
+		{"a file with content, opened again with O_APPEND", touch, peerFile(nil), func(wfs *WFS, fh *FileHandle) {
+			wfs.fhMap.AcquireFileHandle(wfs, fh.inode, nil, 0, 0, true)
+		}, false},
+		{"a file with content, that open closed", touch, peerFile(nil), func(wfs *WFS, fh *FileHandle) {
+			_, open, _, _ := wfs.fhMap.AcquireFileHandle(wfs, fh.inode, nil, 0, 0, true)
+			wfs.fhMap.ReleaseByHandle(open)
+		}, true},
+		{"with O_EXCL", touch | syscall.O_EXCL, peerFile(nil), nil, false},
+		{"a file with another mode", touch, peerFile(func(e *filer_pb.Entry) { e.Attributes.FileMode = 0o666 }), nil, false},
+		{"a file of another user", touch, peerFile(func(e *filer_pb.Entry) { e.Attributes.Uid = 2001 }), nil, false},
+		{"a file of another group", touch, peerFile(func(e *filer_pb.Entry) { e.Attributes.Gid = 21 }), nil, false},
+		{"a file sealed by a WORM rule", touch, peerFile(func(e *filer_pb.Entry) { e.WormEnforcedAtTsNs = 1 }), nil, false},
+		{"a file with another name", touch, peerFile(func(e *filer_pb.Entry) { e.HardLinkId, e.HardLinkCounter = []byte("link"), 2 }), nil, false},
+		{"a file with an object in remote storage", touch, peerFile(func(e *filer_pb.Entry) { e.RemoteEntry = &filer_pb.RemoteEntry{StorageName: "s3", RemoteSize: 900} }), nil, false},
+		{"a file that S3 encrypted", touch, peerFile(func(e *filer_pb.Entry) { e.Chunks[0].SseType = filer_pb.SSEType_SSE_S3 }), nil, false},
+		{"a directory", touch, peerFile(func(e *filer_pb.Entry) { e.IsDirectory = true }), nil, false},
+		{"after a chmod here", touch, peerFile(nil), func(_ *WFS, fh *FileHandle) { fh.pendingAttrs = fuse.FATTR_MODE }, false},
+		{"after content that was cut here", touch, peerFile(nil), func(_ *WFS, fh *FileHandle) { fh.dirtyContent = true }, false},
+		{"after fallocate here", touch, peerFile(nil), func(_ *WFS, fh *FileHandle) {
+			fh.UpdateEntry(func(e *filer_pb.Entry) { e.Attributes.FileSize = 100 })
+		}, false},
+		{"with writeback", touch, peerFile(nil), func(wfs *WFS, fh *FileHandle) {
+			wfs.option.WritebackCache, fh.writebackContentError = true, new(atomic.Bool)
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs, fh, fake := newEmptyCreate(t, tc.flags)
+			if tc.here != nil {
+				tc.here(wfs, fh)
+			}
+			fake.put(tc.peer)
+
+			code := wfs.doFlush(context.Background(), fh, 0, 0, false, 0)
+			if got := fake.stored(); !proto.Equal(got, tc.peer) {
+				t.Fatalf("stored %v, want what was there: %v", got, tc.peer)
+			}
+			if !tc.ok {
+				if code == fuse.OK {
+					t.Fatal("flush = OK")
+				}
+				return
+			}
+			if code != fuse.OK {
+				t.Fatalf("flush = %v, want OK", code)
+			}
+			requirePublished(t, wfs, fake.lostCreateFiler, fh, tc.peer.Chunks, filer.FileSize(tc.peer))
+			if out := (&fuse.EntryOut{}); wfs.Lookup(nil, &fuse.InHeader{NodeId: 1}, "file", out) != fuse.OK || out.Size != filer.FileSize(tc.peer) || out.NodeId != fh.inode || out.Uid != 1000 {
+				t.Fatalf("lookup shows inode %d of %d bytes of the user %d, want %d of %d of 1000", out.NodeId, out.Size, out.Uid, fh.inode, filer.FileSize(tc.peer))
+			}
+		})
+	}
+}
+
+// The handle goes on as an open of that file: touch sets its times, and what is
+// written goes into it. The kernel, which had an empty file, asks for it again.
+func TestCreateGoesOnAfterItOpenedAPeersFile(t *testing.T) {
+	wfs, fh, fake := newEmptyCreate(t, syscall.O_CREAT|syscall.O_WRONLY)
+	dropped := make(chan uint64, 8)
+	old := kernelInodeNotify
+	kernelInodeNotify = func(_ *fuse.Server, inode uint64, offset, length int64) fuse.Status {
+		if offset == 0 && length == -1 {
+			dropped <- inode
+		}
+		return fuse.OK
+	}
+	t.Cleanup(func() { kernelInodeNotify = old })
+	wfs.fuseServer = &fuse.Server{}
+	fake.put(peerFile(nil))
+	if code := wfs.doFlush(context.Background(), fh, 0, 0, false, 0); code != fuse.OK {
+		t.Fatalf("flush = %v, want OK", code)
+	}
+	select {
+	case inode := <-dropped:
+		if inode != fh.inode {
+			t.Fatalf("the kernel dropped inode %d, want %d", inode, fh.inode)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the kernel keeps an empty file")
+	}
+
+	in := &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{InHeader: fuse.InHeader{NodeId: fh.inode, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}, Valid: fuse.FATTR_MTIME, Mtime: 77}}
+	if code := wfs.SetAttr(nil, in, &fuse.AttrOut{}); code != fuse.OK {
+		t.Fatalf("setattr = %v", code)
+	}
+	if code := wfs.doFlush(context.Background(), fh, 0, 0, false, 0); code != fuse.OK {
+		t.Fatalf("flush of the time = %v, want OK", code)
+	}
+	if got := fake.stored(); got.Attributes.Mtime != 77 || got.Attributes.FileSize != 900 || got.Attributes.Inode != 99 {
+		t.Fatalf("stored %v, want the other client's file with the time set here", got)
+	}
+
+	fh.UpdateEntry(func(e *filer_pb.Entry) { e.Chunks = append(e.Chunks, lostCreateChunk(3)) })
+	fh.dirtyMetadata.Store(true)
+	if code := wfs.doFlush(context.Background(), fh, 0, 0, false, 0); code != fuse.OK {
+		t.Fatalf("flush of a write = %v, want OK", code)
+	}
+	requirePublished(t, wfs, fake.lostCreateFiler, fh, append(peerFile(nil).Chunks, lostCreateChunk(3)), 900)
+}
+
+// The other client may have renamed its file away by the time this one looks. The
+// name is free again then, for what was written here as well.
+func TestCreateWhoseNameIsFreeAgain(t *testing.T) {
+	const plain = syscall.O_CREAT | syscall.O_WRONLY
+	for _, tc := range []struct {
+		name  string
+		wrote bool
+	}{
+		{"with content", true},
+		{"without", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs, fh, fake, mine := newTruncatingCreate(t, plain)
+			if !tc.wrote {
+				mine = nil
+				fh.UpdateEntry(func(e *filer_pb.Entry) { e.Chunks, e.Attributes.FileSize = nil, 0 })
+			}
+			fake.put(peerFile(nil))
+			fake.refused = []*filer_pb.Entry{nil}
+			if code := wfs.doFlush(context.Background(), fh, 0, 0, false, 0); code != fuse.OK {
+				t.Fatalf("flush = %v, want OK", code)
+			}
+			if got, want := fake.conditions(), []filer_pb.WriteCondition_Kind{ifNotExists, ifNotExists}; !slices.Equal(got, want) {
+				t.Fatalf("creates went out under %v, want %v", got, want)
+			}
+			if got := fake.stored().Attributes; got.Inode == 99 || got.Uid != 2000 {
+				t.Fatalf("stored %v, want the file made here", got)
+			}
+			requirePublished(t, wfs, fake.lostCreateFiler, fh, mine, filer.TotalSize(mine))
+		})
+	}
+}
+
+// The name may be free because the send whose answer was lost is what the other
+// client renamed: the create is not sent once more.
+func TestCreateThatMayBeStoredIsNotSentAgain(t *testing.T) {
+	for _, wrote := range []bool{true, false} {
+		wfs, fh, fake, _ := newTruncatingCreate(t, syscall.O_CREAT|syscall.O_WRONLY)
+		if !wrote {
+			fh.UpdateEntry(func(e *filer_pb.Entry) { e.Chunks, e.Attributes.FileSize = nil, 0 })
+		}
+		fake.lose.Store(1)
+		fake.afterLost = func(s *lostCreateFiler) { s.put(peerFile(nil)) }
+		fake.refused = []*filer_pb.Entry{nil}
+		if code := wfs.doFlush(context.Background(), fh, 0, 0, false, 0); code == fuse.OK {
+			t.Fatalf("wrote %v: flush = OK", wrote)
+		}
+		if got := fake.stored(); got != nil {
+			t.Fatalf("wrote %v: stored %v once more", wrote, got)
+		}
+	}
+}
+
+// A second program here opens the file with O_TRUNC, or the one that made it cuts it
+// to nothing. Nothing was written to it, so that is done to the other client's file.
+func TestTruncateOfAnEmptyCreateEmptiesAPeersFile(t *testing.T) {
+	const plain, trunc = syscall.O_CREAT | syscall.O_WRONLY, syscall.O_CREAT | syscall.O_WRONLY | syscall.O_TRUNC
+	for _, tc := range []struct {
+		name     string
+		flags    uint32
+		wrote    bool
+		byHandle bool
+		size     uint64
+		peer     *filer_pb.Entry
+		ok       bool
+	}{
+		{"opened with O_TRUNC", trunc, false, false, 0, peerFile(nil), true},
+		{"opened without", plain, false, false, 0, peerFile(nil), true},
+		{"through the handle", plain, false, true, 0, peerFile(nil), true},
+		{"with content", trunc, true, false, 0, peerFile(nil), true},
+		{"opened without, with content", plain, true, false, 0, peerFile(nil), false},
+		{"to a size", trunc, false, false, 10, peerFile(nil), false},
+		{"with O_EXCL", trunc | syscall.O_EXCL, false, false, 0, peerFile(nil), false},
+		{"a file with another mode", trunc, false, false, 0, peerFile(func(e *filer_pb.Entry) { e.Attributes.FileMode = 0o600 }), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs, fh, fake, _ := newTruncatingCreate(t, tc.flags)
+			if !tc.wrote {
+				fh.UpdateEntry(func(e *filer_pb.Entry) { e.Chunks, e.Attributes.FileSize = nil, 0 })
+			}
+			fake.put(tc.peer)
+			in := &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{InHeader: fuse.InHeader{NodeId: fh.inode}, Valid: fuse.FATTR_SIZE, Size: tc.size}}
+			if tc.byHandle {
+				in.Valid, in.Fh = in.Valid|fuse.FATTR_FH, uint64(fh.fh)
+			}
+			code := wfs.SetAttr(nil, in, &fuse.AttrOut{})
+			if !tc.ok {
+				if code == fuse.OK {
+					t.Fatal("setattr = OK")
+				}
+				if got := fake.stored(); !proto.Equal(got, tc.peer) {
+					t.Fatalf("stored %v, want what was there: %v", got, tc.peer)
+				}
+				return
+			}
+			if code != fuse.OK {
+				t.Fatalf("setattr = %v, want OK", code)
+			}
+			if got := fake.stored(); filer.FileSize(got) != 0 || len(got.Chunks) > 0 || got.Attributes.Inode != 99 {
+				t.Fatalf("stored %v, want the other client's file, empty", got)
+			}
+			requirePublished(t, wfs, fake.lostCreateFiler, fh, nil, 0)
 		})
 	}
 }
@@ -352,6 +591,9 @@ func TestCreateRemembersATruncatingOpen(t *testing.T) {
 			}
 			if got := fh.truncatedBy; (got != nil) != tc.want || got != nil && *got != opener {
 				t.Fatalf("the handle has %v as who truncates, want %v by %v", got, tc.want, opener)
+			}
+			if fh.createFlags != tc.flags {
+				t.Fatalf("the handle has flags %o, want %o", fh.createFlags, tc.flags)
 			}
 		})
 	}

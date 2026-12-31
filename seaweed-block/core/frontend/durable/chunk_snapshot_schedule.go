@@ -322,7 +322,7 @@ func (p *DurableProvider) chunkSnapshotLoop(ctx context.Context, volumeID string
 		lock := p.autoSendLock(volumeID)
 		lock.Lock()
 		if held := p.sendsHeldUntil(volumeID); time.Now().Before(held) {
-			// A failed attempt of this volume sent objects within T.
+			// A failed attempt of this volume sent objects lately.
 			lock.Unlock()
 			timer.Reset(time.Until(held))
 			continue
@@ -355,9 +355,10 @@ func (p *DurableProvider) chunkSnapshotLoop(ctx context.Context, volumeID string
 		slot.record(now, err)
 		if failedSend(err, after.PutsIssued-before.PutsIssued) {
 			// It sent objects, none reused by the next attempt: this
-			// volume's automatic cuts wait the timer T (failedSendWait).
-			t := now.Add(failedSendWait(p.cutTimer(volumeID)))
-			p.holdSends(volumeID, t)
+			// volume's automatic cuts wait (failedSendWait).
+			failed := p.failedSends(volumeID, after.CutSeq) + 1
+			t := now.Add(failedSendWait(p.cutTimer(volumeID), failed))
+			p.holdSends(volumeID, t, failed, after.CutSeq)
 			slot.mu.Lock()
 			if t.After(slot.s.next) {
 				slot.s.next = t

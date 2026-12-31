@@ -728,6 +728,12 @@ func TestRunLaneSchedulerIterationLockBehavior(t *testing.T) {
 
 			ls := pluginSvc.lanes[tt.lane]
 			pluginSvc.runLaneSchedulerIteration(ls)
+			// A lane without a lock leaves its job types running.
+			for deadline := time.Now().Add(10 * time.Second); len(ls.runningJobTypes()) > 0; time.Sleep(time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatal("the job type did not end")
+				}
+			}
 
 			if got := lm.count(); (got > 0) != tt.wantLock {
 				t.Errorf("lock acquired %d times, wantLock=%v", got, tt.wantLock)

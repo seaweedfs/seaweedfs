@@ -182,6 +182,25 @@ func TestFilerPolicyStoreGetPolicyPrefersCanonicalFiles(t *testing.T) {
 	assert.Equal(t, "arn:aws:s3:::cli-allowed-bucket", document.Statement[0].Resource[0])
 }
 
+func TestFilerPolicyStoreGetPolicyStaysInThePolicyDirectory(t *testing.T) {
+	ctx := context.Background()
+	store, server := newTestFilerPolicyStore(t)
+	document := testPolicyDocument("s3:*", "arn:aws:s3:::*")
+
+	for _, name := range []string{"../../../buckets/b/pol", "x/../../../../buckets/b/pol", "/../../../buckets/b/pol"} {
+		server.putPolicyFile(t, store.basePath, name+".json", document)
+		server.putPolicyFile(t, store.basePath, "policy_"+name+".json", document)
+		_, err := store.GetPolicy(ctx, "", name)
+		assert.Error(t, err, name)
+	}
+
+	for _, name := range []string{"team/readonly", "with.dot", "bucket-policy:b"} {
+		server.putPolicyFile(t, store.basePath, name+".json", document)
+		_, err := store.GetPolicy(ctx, "", name)
+		assert.NoError(t, err, name)
+	}
+}
+
 func TestFilerPolicyStoreListPoliciesIncludesCanonicalAndLegacyFiles(t *testing.T) {
 	ctx := context.Background()
 	store, server := newTestFilerPolicyStore(t)

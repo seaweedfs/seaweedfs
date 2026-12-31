@@ -68,7 +68,7 @@ async fn a_save_keeps_an_append_and_a_chmod_that_came_in_between() {
     };
     assert_eq!(filer.updates(), 2);
     assert_eq!(filer.entry().as_ref(), Some(&entry));
-    assert_eq!(chunks(&entry), [("1,a", 10), ("2,b", 10), ("3,c", 1)]);
+    assert_eq!(chunks(&entry), [("1,a", 10), ("3,c", 1), ("2,b", 10)]);
     let attributes = entry.attributes.unwrap();
     assert_eq!((attributes.file_size, attributes.file_mode), (20, 0o700));
     assert_eq!((attributes.mtime, attributes.mtime_ns), (5, 6));

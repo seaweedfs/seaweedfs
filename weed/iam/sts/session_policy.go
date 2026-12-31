@@ -20,14 +20,14 @@ func NormalizeSessionPolicy(policyJSON string) (string, error) {
 		return "", fmt.Errorf("session policy exceeds maximum size of %d characters", maxSessionPolicySize)
 	}
 
-	var policyDoc policy.PolicyDocument
-	if err := json.Unmarshal([]byte(trimmed), &policyDoc); err != nil {
+	var submitted policy.SubmittedPolicy
+	if err := json.Unmarshal([]byte(trimmed), &submitted); err != nil {
 		return "", fmt.Errorf("invalid session policy JSON: %w", err)
 	}
-	if err := policy.ValidatePolicyDocument(&policyDoc); err != nil {
+	if err := policy.ValidatePolicyDocument(&submitted.PolicyDocument); err != nil {
 		return "", fmt.Errorf("invalid session policy document: %w", err)
 	}
-	normalized, err := json.Marshal(&policyDoc)
+	normalized, err := json.Marshal(&submitted.PolicyDocument)
 	if err != nil {
 		return "", fmt.Errorf("failed to normalize session policy: %w", err)
 	}

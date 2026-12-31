@@ -504,6 +504,21 @@ already stored is not. A snapshot with more than about 4.7 GiB changed does not 
 rerun it, and each rerun sends only the chunks not yet stored. In 1.0.0 the pacing was charged for stored chunks too,
 so such a rerun did not finish either.
 
+### Space of files deleted in the guest
+
+`blockvolume --space-back` (off by default, only with `--durable-impl=walstore-chunk`) lets the guest give back the
+space of files it deleted. Run `fstrim` in the guest, over NVMe/TCP.
+
+- Only whole 4 MiB chunks are given back. The volume writes zeros to them, and the local disk frees their blocks.
+  Smaller pieces keep their space.
+- The kernel cuts a long trim into requests, and a chunk at a cut can keep its space: about one eighth of the freed
+  range in our test, on Linux 6.8 and 6.12. We did not measure whether another `fstrim` frees it.
+- The filer gets the space back later: the next cut names no object for a chunk of zeros, and the old object goes when
+  no snapshot names it any more and the cleaning has run.
+- A trim is a write. It needs the same room in the log, and a volume that takes no writes takes no trim.
+- With `SWBLOCK_PREZERO=1` or `SWBLOCK_ALLOCATION=prezero` the local disk frees nothing.
+- After a change of the flag, connect the host again: it reads the limits when it connects.
+
 ## Moving a volume, and returning it
 
 [Volume lifecycle](volume-lifecycle.md):
@@ -516,7 +531,8 @@ so such a rerun did not finish either.
 
 Replicated volumes (`replication_factor` above 1) are a preview in v1.x (v1.0 and v1.1.x). In the acknowledging modes (`sync-quorum`,
 `sync-all`), after an unplanned failover, writes the guest saw complete after its last successful flush (`fsync`)
-may be missing on the promoted replica: stop the workload and recover the guest as after a crash (below). Over NVMe/TCP with native multipath, a flush in flight when the
+may be missing on the promoted replica, and in v1.1.4 and v1.2.x flushed
+writes too ([known issue](releases/replicated-volumes-preview.md#known-issue-up-to-v12x-a-failover-could-lose-flushed-writes)): stop the workload and recover the guest as after a crash (below). Over NVMe/TCP with native multipath, a flush in flight when the
 target stopped can be reported successful
 ([known issue](releases/v1.1.4.md#known-issue-a-flush-in-flight-when-the-target-stops-can-be-reported-successful-over-nvmetcp-native-multipath)),
 so a successful flush there is not proof either. The default `best-effort` acknowledges a write with no replica, and a
@@ -549,10 +565,12 @@ acts. The limits, as they show on a running system:
   SCSI command timeout), and the guest gets `EIO` only if the replicas do not acknowledge within that budget. Through
   v1.1.3 the write failed at once with `EIO`. With three replicas and `sync-quorum`, one replica left out as above
   plus one more fault loses the quorum; a single failover can already leave too few replicas, depending on timing.
-- **`sync-all` refuses every write while any replica is down.** It needs every replica for each write.
+- **`sync-all` refuses every write while a replica that the primary counts is down.** A replica that was already down
+  when this primary took over may not be counted (by the code, not tried).
 - **Under `best-effort` (the default), a replica can fall behind while it shows `healthy`.** A `best-effort` write
   waits for no replica, so a replica whose connection dropped can keep showing `healthy` in the primary's status
-  while it misses writes. Use `sync-quorum` when the replicas must hold the data.
+  while it misses writes. `sync-quorum` waits for a majority. For what a
+  failover can lose, see the [known issue](releases/replicated-volumes-preview.md#known-issue-up-to-v12x-a-failover-could-lose-flushed-writes).
 - **No path failover in the guest.** A guest on one target has no replica path to switch to. When an NVMe/TCP target
   returns a stale-primary completion, it sets Do Not Retry. No path failover in a standalone setup or any
   Kubernetes install: Stage 2 mounted failover (iSCSI ALUA/dm-multipath) is
@@ -667,8 +685,9 @@ with it; if only its holder stopped, the guest's I/O waits and then fails as abo
 restarts first). Either way, after a failover start the guest on the new primary's host and connect it there: that host's blockvolume logs `adopted as
 PRIMARY` and its `/status?volume=<id>` shows `"AuthorityRole":"primary"`.
 
-**Kubernetes.** The CSI node stages iSCSI by default (`protocol: iscsi`). With `protocol: nvme` it connects with a
-plain `nvme connect` and the kernel defaults, and then (NVMe/TCP only) a pod whose holder does not come back holds I/O for about 600 s when the holder's node is up, and some 13 minutes when the node is powered
+**Kubernetes.** The CSI node stages iSCSI by default (`protocol: iscsi`). With `protocol: nvme` it connects with
+`nvme connect`, a host NQN and host identifier derived from its `--node-id` (two nodes must not have the same one),
+and the kernel defaults, and then (NVMe/TCP only) a pod whose holder does not come back holds I/O for about 600 s when the holder's node is up, and some 13 minutes when the node is powered
 off or unreachable (derived as above): its reads and writes block (processes in uninterruptible sleep, probes that
 touch the volume time out), then fail. Recovery is by recreating the pod, which stages the volume again on the
 current primary ([operations](operations-v1.md)). The CSI node passing the settings above is planned for a later release.

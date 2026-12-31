@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"os"
 	"path"
@@ -39,6 +40,41 @@ type compactionBin struct {
 	// DropOnly: every row of every file is deleted; the files
 	// leave the table without being read and nothing is written for them.
 	DropOnly bool
+}
+
+// sortOldestFirst puts the bins with the oldest data first: by the data sequence
+// number of their oldest file, and in a v1 table, which has none, by the time of
+// the snapshot that added it. A snapshot the table no longer lists is older than
+// those it does.
+func sortOldestFirst(bins []compactionBin, meta table.Metadata) {
+	added := make(map[int64]int64)
+	for _, snap := range meta.Snapshots() {
+		added[snap.SnapshotID] = snap.TimestampMs
+	}
+	age := func(b compactionBin) [2]int64 {
+		oldest := [2]int64{math.MaxInt64, math.MaxInt64}
+		for _, entry := range b.Entries {
+			if file := [2]int64{entry.DataSequenceNumber(), added[entry.SnapshotID()]}; slices.Compare(file[:], oldest[:]) < 0 {
+				oldest = file
+			}
+		}
+		return oldest
+	}
+	slices.SortStableFunc(bins, func(a, b compactionBin) int {
+		x, y := age(a), age(b)
+		return slices.Compare(x[:], y[:])
+	})
+}
+
+// full reports whether a bin is as good as full: one more file like its own would not fit targetSize, and no file of it
+// is more than 3/5 of it, so merging it copies no large file for the sake of a few small ones. A full bin is more than
+// 2/3 of targetSize: the file it makes, unless much smaller than what it read, is not merged again by this rule.
+func (b compactionBin) full(targetSize int64) bool {
+	n, largest := int64(len(b.Entries)), int64(0)
+	for _, entry := range b.Entries {
+		largest = max(largest, entry.DataFile().FileSizeBytes())
+	}
+	return n >= 2 && b.TotalSize > targetSize-b.TotalSize/n && b.TotalSize/5*3 >= largest
 }
 
 // compactDataFiles reads manifests to find small Parquet data files, groups
@@ -243,7 +279,7 @@ func (h *Handler) compactDataFiles(
 	// ordering its inputs had. Files with many deleted rows get bins of
 	// their own, whatever min_input_files says.
 	bins := buildPlannedCompactionBins(candidateEntries, targetSize, minInputFiles, meta, rewritePlan)
-	heavyBins, err := buildDeleteHeavyBins(heavyEntries, dvs, targetSize, compactionInputCapForPlan(config, rewritePlan), meta, rewritePlan, bucketName, dataPath)
+	heavyBins, err := buildDeleteHeavyBins(heavyEntries, dvs, targetSize, deleteHeavyInputCapForPlan(config, rewritePlan), meta, rewritePlan, bucketName, dataPath)
 	if err != nil {
 		return "", nil, err
 	}
@@ -257,6 +293,12 @@ func (h *Handler) compactDataFiles(
 			return fmt.Sprintf("no files eligible for compaction: %d bin(s) in open time partitions, left in write order until they close", beforeHold), nil, nil
 		}
 		return compactionNoEligibleMessage(config, rewritePlan, initialBinCount), nil, nil
+	}
+
+	if config.CompactMaxInputBytes > 0 {
+		// Oldest data first: in any fixed order, a bin behind one that new files
+		// keep filling would wait for ever.
+		sortOldestFirst(bins, meta)
 	}
 
 	// Build a lookup from spec ID to PartitionSpec for per-bin manifest writing.
@@ -280,6 +322,8 @@ func (h *Handler) compactDataFiles(
 	var deletedManifestEntries []iceberg.ManifestEntry
 	var summary snapshotSummary
 	totalMerged := 0
+	var mergedBytes int64 // read by the bins that were merged; one that fails does not use up the job
+	binsLeft := 0         // for the next job: this one has merged CompactMaxInputBytes
 	// written bins of a spatial plan: in spatial order, and bin-packed because the order could not be laid over them
 	spatialBins, spatialFallbackBins := 0, 0
 
@@ -360,6 +404,14 @@ func (h *Handler) compactDataFiles(
 			continue
 		}
 
+		if config.CompactMaxInputBytes > 0 && mergedBytes > 0 && mergedBytes+bin.TotalSize > config.CompactMaxInputBytes {
+			binsLeft++
+			if onProgress != nil {
+				onProgress(binIdx, len(bins))
+			}
+			continue
+		}
+
 		mergedFileName := fmt.Sprintf("compact-%d-%d-%s-%d.parquet", snapshotID, newSnapID, artifactSuffix, binIdx)
 		mergedFilePath := absoluteIcebergPath(bucketName, dataPath, "data", mergedFileName)
 
@@ -399,6 +451,7 @@ func (h *Handler) compactDataFiles(
 		if recordCount == 0 {
 			// the deletes left no row: no empty file is written
 			removeBinEntries(bin)
+			mergedBytes += bin.TotalSize
 			goto binDone
 		}
 		// A default-CRS geometry column declares no CRS (geometry_crs.go). A
@@ -479,6 +532,7 @@ func (h *Handler) compactDataFiles(
 
 			// Mark original entries as deleted
 			removeBinEntries(bin)
+			mergedBytes += bin.TotalSize
 			if fellBack {
 				spatialFallbackBins++
 			} else {
@@ -663,7 +717,7 @@ func (h *Handler) compactDataFiles(
 					"maintenance":      "compact_data_files",
 					"merged-files":     fmt.Sprintf("%d", totalMerged),
 					"new-files":        fmt.Sprintf("%d", len(newManifestEntries)),
-					"compaction-bins":  fmt.Sprintf("%d", len(bins)),
+					"compaction-bins":  fmt.Sprintf("%d", len(bins)-binsLeft),
 					"rewrite-strategy": rewritePlan.strategy,
 				}),
 				SchemaID: func() *int {
@@ -727,12 +781,15 @@ func (h *Handler) compactDataFiles(
 	metrics := map[string]int64{
 		MetricFilesMerged:  int64(totalMerged),
 		MetricFilesWritten: int64(len(newManifestEntries)),
-		MetricBins:         int64(len(bins)),
+		MetricBins:         int64(len(bins) - binsLeft),
 		MetricDurationMs:   time.Since(start).Milliseconds(),
 	}
-	result := fmt.Sprintf("compacted %d files into %d (across %d bins)", totalMerged, len(newManifestEntries), len(bins))
+	result := fmt.Sprintf("compacted %d files into %d (across %d bins)", totalMerged, len(newManifestEntries), len(bins)-binsLeft)
 	if rewritePlan.sorts() && (rewritePlan.spatial == nil || spatialBins > 0) {
 		result = fmt.Sprintf("%s using %s", result, rewritePlan.summaryLabel())
+	}
+	if binsLeft > 0 {
+		result = fmt.Sprintf("%s, %d bin(s) left for the next run", result, binsLeft)
 	}
 	return result, metrics, nil
 }
@@ -756,6 +813,11 @@ func buildCompactionBins(entries []iceberg.ManifestEntry, targetSize int64, minF
 func buildPlannedCompactionBins(entries []iceberg.ManifestEntry, targetSize int64, minFiles int, meta table.Metadata, plan *compactionRewritePlan) []compactionBin {
 	if minFiles < 2 {
 		minFiles = 2
+	}
+
+	fullBins := plan != nil && plan.fullBins
+	worth := func(bin compactionBin) bool {
+		return len(bin.Entries) >= minFiles || fullBins && bin.full(targetSize)
 	}
 
 	// Group entries by spec ID + partition key so that files from different
@@ -792,26 +854,29 @@ func buildPlannedCompactionBins(entries []iceberg.ManifestEntry, targetSize int6
 	// format) cannot veto ordering for the ones that can.
 	var result []compactionBin
 	for groupKey, bin := range groups {
-		if len(bin.Entries) < minFiles {
+		if len(bin.Entries) < minFiles && !fullBins {
 			continue
 		}
 		order := compactionOrderFor(meta, bin.Entries, plan)
 		order.sortEntries(bin.Entries)
 		cuts := order.cutsAround(bin.Entries, outside[groupKey])
 		if bin.TotalSize <= targetSize && len(cuts) == 0 {
-			result = append(result, *bin)
+			if worth(*bin) {
+				result = append(result, *bin)
+			}
 		} else if order != nil {
-			runs, leftover := splitOrderedBin(*bin, targetSize, minFiles, cuts)
+			runs, leftover := splitOrderedBin(*bin, targetSize, worth, cuts)
 			result = append(result, runs...)
 			if order.bestEffort && len(leftover) > 0 {
 				runtBin := compactionBin{PartitionKey: bin.PartitionKey, Partition: bin.Partition, SpecID: bin.SpecID, Entries: leftover}
-				packed := splitOversizedBin(runtBin, targetSize, minFiles)
-				if len(packed) == 0 {
+				packed := packOversizedBin(runtBin, targetSize, worth)
+				// With full bins on, the stragglers merge once they fill a bin of their own.
+				if len(packed) == 0 && !fullBins {
 					// Stragglers cannot merge even with each other; repacking
 					// the whole bin lets them pair across the ordered runs.
 					// Only replace the runs when the repack yields bins —
 					// otherwise the runs stay valid compaction work.
-					if full := splitOversizedBin(*bin, targetSize, minFiles); len(full) > 0 {
+					if full := packOversizedBin(*bin, targetSize, worth); len(full) > 0 {
 						result = result[:len(result)-len(runs)]
 						packed = full
 					}
@@ -819,7 +884,7 @@ func buildPlannedCompactionBins(entries []iceberg.ManifestEntry, targetSize int6
 				result = append(result, packed...)
 			}
 		} else {
-			result = append(result, splitOversizedBin(*bin, targetSize, minFiles)...)
+			result = append(result, packOversizedBin(*bin, targetSize, worth)...)
 		}
 	}
 
@@ -839,6 +904,12 @@ func buildPlannedCompactionBins(entries []iceberg.ManifestEntry, targetSize int6
 // without violating targetSize are left uncompacted rather than merged into
 // oversized bins.
 func splitOversizedBin(bin compactionBin, targetSize int64, minFiles int) []compactionBin {
+	return packOversizedBin(bin, targetSize, func(b compactionBin) bool { return len(b.Entries) >= minFiles })
+}
+
+// packOversizedBin is splitOversizedBin with the caller's word on which bins
+// are worth a merge.
+func packOversizedBin(bin compactionBin, targetSize int64, worth func(compactionBin) bool) []compactionBin {
 	// Sort largest-first for better packing.
 	sorted := make([]iceberg.ManifestEntry, len(bin.Entries))
 	copy(sorted, bin.Entries)
@@ -871,7 +942,7 @@ func splitOversizedBin(bin compactionBin, targetSize int64, minFiles int) []comp
 	var valid []compactionBin
 	var pending []compactionBin
 	for _, candidate := range bins {
-		if len(candidate.Entries) >= minFiles {
+		if worth(candidate) {
 			valid = append(valid, candidate)
 			continue
 		}

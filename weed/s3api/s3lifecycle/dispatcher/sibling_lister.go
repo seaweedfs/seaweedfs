@@ -7,6 +7,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/router"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -92,7 +93,7 @@ func (l *filerSiblingLister) ListVersions(ctx context.Context, bucket, objectKey
 			if e.Attributes == nil || e.IsDirectory {
 				return nil
 			}
-			if id, ok := e.Extended[s3_constants.ExtVersionIdKey]; !ok || len(id) == 0 {
+			if len(e.Extended[s3_constants.ExtVersionIdKey]) == 0 || s3lifecycle.VersionIDOfFile(e.Name, e.Extended) == "" {
 				return nil
 			}
 			versions = append(versions, e)

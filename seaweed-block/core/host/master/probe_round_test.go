@@ -1,18 +1,23 @@
 package master
 
 import (
+	"context"
 	"testing"
 	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/seaweedfs/seaweed-block/core/authority"
 	"github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"github.com/seaweedfs/seaweed-block/core/storage"
+	"github.com/seaweedfs/seaweed-block/internal/testutil/waits"
 )
 
 // roundNode is a node on the hub that answers its rounds with answer(round).
 func roundNode(t *testing.T, hub *probeHub, serverID string, answer func(*control.ProbeRound) *control.ProbeAnswer) {
 	t.Helper()
-	rounds, cancel := hub.subscribe(serverID)
+	rounds, cancel := hub.subscribe(serverID, "")
 	done := make(chan struct{})
 	t.Cleanup(func() { cancel(); close(done) })
 	go func() {
@@ -162,5 +167,59 @@ func TestProbeRound_CarriesThePrimarysAwaitingStoresEpoch(t *testing.T) {
 	}
 	if !res.CurrentKnown || res.Current.Ready || res.Current.AwaitingReplicaStoresEpoch != 3 {
 		t.Fatalf("current %+v known=%t; want not ready, awaiting replica stores at epoch 3", res.Current, res.CurrentKnown)
+	}
+}
+
+// Many volumes have a replica on one node, each with a process and a round
+// stream of its own: a round goes to the process it asks, and the rounds of
+// the other volumes do not fill that one's stream. A process of an older
+// release names no volume and gets every round of the node.
+func TestARoundGoesToTheProcessOfItsVolume(t *testing.T) {
+	h := newTestMaster(t, t.TempDir())
+	defer closeTestMaster(t, h)
+	conn, err := grpc.NewClient(h.Addr(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	ctx, cancel := waits.Deadline(t, t.Context(), 30*time.Second)
+	defer cancel()
+	stream := func(volumeID string) func() uint64 {
+		s, err := control.NewAssignmentServiceClient(conn).SubscribeProbeRounds(ctx, &control.ProbeRoundSubscription{ServerId: "s1", VolumeId: volumeID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return func() uint64 {
+			t.Helper()
+			r, err := s.Recv()
+			if err != nil {
+				t.Fatal(err)
+			}
+			return r.GetRoundId()
+		}
+	}
+	v1, v2, older := stream("v1"), stream("v2"), stream("")
+	if err := waits.Poll(ctx, "the three streams", time.Millisecond, func(context.Context) (bool, error) {
+		h.probeHub.mu.Lock()
+		defer h.probeHub.mu.Unlock()
+		return len(h.probeHub.subs["s1"]) == 3, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ask := func(round uint64, volumeID string) {
+		t.Helper()
+		if !h.probeHub.ask(round, h.probeHub.open(round, volumeID), "s1", "r1") {
+			t.Fatalf("round %d of %s was sent to no process", round, volumeID)
+		}
+	}
+	for round := uint64(1); round <= 40; round++ {
+		ask(round, "v1")
+		if a, b := v1(), older(); a != round || b != round {
+			t.Fatalf("round %d of v1: its process got round %d, the older one %d", round, a, b)
+		}
+	}
+	ask(100, "v2")
+	if got := v2(); got != 100 {
+		t.Fatalf("v2's process got round %d, of v1, before its own", got)
 	}
 }

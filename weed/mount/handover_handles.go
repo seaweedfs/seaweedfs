@@ -32,7 +32,8 @@ import (
 //	isDeleted, deleteEpoch,     cross: they change what a later flush, rename or unlink does.
 //	isRenamed, nameTaken,
 //	linkRefresh, linkedAt
-//	truncatedBy                 dropped: only an unpublished create goes by it, which does not cross.
+//	truncatedBy, createFlags,   dropped: only an unpublished create goes by them, which does not cross.
+//	createdIn
 //	contentType                 crosses: the mime the next flush stamps.
 //	sinceBase                   crosses its scalars (truncatedTo, rewrote) when it still marks the
 //	                            current base; empty of failed-flush folds, sent chunks and sent
@@ -238,6 +239,8 @@ func (wfs *WFS) exportFileHandles(e *handoverEncoder, handles []*FileHandle) err
 // fallback for a handle the process has never seen, not a faithful resume).
 // lastListedName is how far the store listing reached, ahead of what the
 // kernel has consumed, so it only makes sense together with the entries.
+// That the directory has left its path here is not copied: the next listing
+// at that path finds it again.
 func (wfs *WFS) captureDirHandles() (records []*hpb.DirHandle, blockers handoverBlockers) {
 	wfs.dhMap.Lock()
 	defer wfs.dhMap.Unlock()

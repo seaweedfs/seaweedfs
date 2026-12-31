@@ -13,7 +13,7 @@ import (
 // admin keeps a stored descriptor unless the new one's version is not lower,
 // so a form that gains a field must raise DescriptorVersion, or the old
 // worker's form replaces it and the field disappears from the admin.
-func TestDescriptorWithRowGroupSizeIsNotReplacedByAnOlderWorkersForm(t *testing.T) {
+func TestDescriptorIsNotReplacedByAnOlderWorkersForm(t *testing.T) {
 	store, err := plugin.NewConfigStore("")
 	if err != nil {
 		t.Fatal(err)
@@ -22,7 +22,8 @@ func TestDescriptorWithRowGroupSizeIsNotReplacedByAnOlderWorkersForm(t *testing.
 	if err := store.SaveDescriptor(jobType, current); err != nil {
 		t.Fatal(err)
 	}
-	old := &plugin_pb.JobTypeDescriptor{JobType: jobType, DescriptorVersion: 1}
+	// version 3 was the last without compact_max_input_mb
+	old := &plugin_pb.JobTypeDescriptor{JobType: jobType, DescriptorVersion: 3}
 	if err := store.SaveDescriptor(jobType, old); err != nil {
 		t.Fatal(err)
 	}
@@ -34,8 +35,10 @@ func TestDescriptorWithRowGroupSizeIsNotReplacedByAnOlderWorkersForm(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(text), "row_group_size_mb") {
-		t.Fatalf("an older worker's version-%d form replaced the version-%d descriptor: row_group_size_mb is gone",
-			old.DescriptorVersion, current.DescriptorVersion)
+	for _, field := range []string{"row_group_size_mb", "compact_full_bins", "compact_max_input_mb"} {
+		if !strings.Contains(string(text), field) {
+			t.Errorf("an older worker's version-%d form replaced the version-%d descriptor: %s is gone",
+				old.DescriptorVersion, current.DescriptorVersion, field)
+		}
 	}
 }

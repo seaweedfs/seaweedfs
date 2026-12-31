@@ -426,6 +426,7 @@ func TestEverySessionDrawIsFollowedByALiveRedraw(t *testing.T) {
 		"prepareQueuedCommands/StartRecovery": 1, // recovery session: afterSessionClose re-draws
 		"prepareQueuedCommands/FenceAtEpoch":  1, // fence: afterFence re-draws
 		"prepareQueuedCommands/ProbeReplica":  1, // non-moving: the replica validates a probe without taking its lineage
+		"OnSessionClose":                      1, // non-moving: the primary only compares it (ClosedAt), no session carries it
 	}
 	fset := token.NewFileSet()
 	pkgs, err := parser.ParseDir(fset, filepath.Join("..", "..", "adapter"), func(fi fs.FileInfo) bool { return !strings.HasSuffix(fi.Name(), "_test.go") }, 0)

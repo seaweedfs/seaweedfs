@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"regexp"
 	"strings"
 	"sync"
@@ -197,6 +198,7 @@ func copyRoleDefinition(original *RoleDefinition) *RoleDefinition {
 		copied.AttachedPolicies = make([]string, len(original.AttachedPolicies))
 		copy(copied.AttachedPolicies, original.AttachedPolicies)
 	}
+	copied.InlinePolicies = maps.Clone(original.InlinePolicies)
 
 	return copied
 }
@@ -245,6 +247,9 @@ func (f *FilerRoleStore) StoreRole(ctx context.Context, filerAddress string, rol
 	}
 	if role == nil {
 		return fmt.Errorf("role cannot be nil")
+	}
+	if err := checkRoleHasNoPath(roleName); err != nil {
+		return err
 	}
 
 	// Serialize role to JSON
@@ -298,6 +303,9 @@ func (f *FilerRoleStore) UpdateRole(ctx context.Context, filerAddress string, ro
 	}
 	if roleName == "" {
 		return fmt.Errorf("role name cannot be empty")
+	}
+	if err := checkRoleHasNoPath(roleName); err != nil {
+		return err
 	}
 	return f.withFilerClient(filerAddress, func(client filer_pb.SeaweedFilerClient) error {
 		for attempt := 0; attempt < maxRoleUpdateAttempts; attempt++ {
@@ -429,6 +437,9 @@ func (f *FilerRoleStore) GetRole(ctx context.Context, filerAddress string, roleN
 	if roleName == "" {
 		return nil, fmt.Errorf("role name cannot be empty")
 	}
+	if err := checkRoleHasNoPath(roleName); err != nil {
+		return nil, err
+	}
 
 	var roleData []byte
 	err := f.withFilerClient(filerAddress, func(client filer_pb.SeaweedFilerClient) error {
@@ -538,6 +549,9 @@ func (f *FilerRoleStore) DeleteRole(ctx context.Context, filerAddress string, ro
 	if roleName == "" {
 		return fmt.Errorf("role name cannot be empty")
 	}
+	if checkRoleHasNoPath(roleName) != nil {
+		return nil // Idempotent, as below
+	}
 
 	return f.withFilerClient(filerAddress, func(client filer_pb.SeaweedFilerClient) error {
 		request := &filer_pb.DeleteEntryRequest{
@@ -567,6 +581,15 @@ func (f *FilerRoleStore) DeleteRole(ctx context.Context, filerAddress string, ro
 }
 
 // Helper methods for FilerRoleStore
+
+// checkRoleHasNoPath refuses a name with a path in it: the filer resolves "..",
+// so it could name an entry outside basePath.
+func checkRoleHasNoPath(roleName string) error {
+	if strings.Contains(roleName, "/") {
+		return fmt.Errorf("%w: a stored role name cannot contain a slash: %s", ErrRoleNotFound, roleName)
+	}
+	return nil
+}
 
 func (f *FilerRoleStore) getRoleFileName(roleName string) string {
 	return roleName + ".json"
@@ -639,6 +662,10 @@ func RolesAttachingPolicy(ctx context.Context, store RoleStore, policyName strin
 // MaxManagedPoliciesPerRole caps the managed policies attached to one role,
 // as AWS's default quota does (and as MaxManagedPoliciesPerUser does for users).
 const MaxManagedPoliciesPerRole = 10
+
+// MaxInlinePolicySizePerRole is how many characters the inline policies of a
+// role may have together, without white space, as in AWS.
+const MaxInlinePolicySizePerRole = 10240
 
 var roleNamePattern = regexp.MustCompile(`^[\w+=,.@-]{1,64}$`)
 

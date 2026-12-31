@@ -8,7 +8,8 @@
 # too; blank lines are not text (stricter, on purpose, than "not empty"). A
 # candidate is cut while that file is still the placeholder
 # "# vX.Y.Z (unreleased)"; the final version refuses it, so a stable release
-# is never published without notes. Run by the publish workflow before any
+# is never published without notes. The chart's appVersion must be the version
+# too, since the chart names its images by it. Run by the publish workflow before any
 # image is built or pushed.
 set -euo pipefail
 [ "$#" -ge 1 ] && [ "$#" -le 2 ] || { echo "usage: release-notes-check.sh VERSION [MODULE]" >&2; exit 2; }
@@ -42,5 +43,12 @@ if [[ "$version" != *-* ]]; then
   case "$lower" in
     *unreleased*) echo "refusing to publish: release notes $notes still begin with the unreleased placeholder: $first" >&2; exit 1 ;;
   esac
+fi
+# By default the chart starts the images of its own release, tag v<appVersion>. A candidate publishes no other tag
+# than its own, so its chart must name the candidate.
+app=$(LC_ALL=C awk '/^appVersion:/ { gsub(/["\r]/, ""); print $2 }' "$module/charts/seaweed-block/Chart.yaml" 2>/dev/null) || app=
+if [ "v$app" != "$version" ]; then
+  echo "refusing to publish: the chart's appVersion is ${app:-missing}, the tag is $version" >&2
+  exit 1
 fi
 echo "$notes"

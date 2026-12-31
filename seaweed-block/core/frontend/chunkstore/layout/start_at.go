@@ -66,7 +66,7 @@ func StartAt(ctx context.Context, st StartStore, host string, ep Endpoint, local
 	// its never-served retry) claims; an old copy, or one not at P, would be
 	// named by the record over a disk of another history.
 	if local.Claimed {
-		return Head{}, fmt.Errorf("%w (%w): this copy %s carries a landed claim (its store is marked) and never claims again: its local coverage is trusted only under that claim (this copy %s is retained and never removed automatically; do not reuse it); start the claim with a fresh --durable-root; keep this root, 1.2 has no command that removes it safely", ErrStaleLocalRoot, ErrNotHolder, local.ClaimID, local.ClaimID)
+		return Head{}, fmt.Errorf("%w (%w): this copy %s carries a landed claim (its store is marked) and %s: its local coverage is trusted only under that claim (this copy %s is retained; do not reuse it); start the claim with a fresh --durable-root; keep this root and do not delete it by hand; only sw-block host removes an old copy safely, on a disk that was given to it", ErrStaleLocalRoot, ErrNotHolder, local.ClaimID, NoMoreClaims, local.ClaimID)
 	}
 	if !local.Fresh || local.Position != h.Position {
 		return Head{}, fmt.Errorf("%w (%w): a claim needs an empty copy seeded at the record's position %d; this copy is fresh=%t at %d", ErrStaleLocalRoot, ErrNotHolder, h.Position, local.Fresh, local.Position)

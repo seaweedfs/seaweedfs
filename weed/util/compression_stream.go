@@ -38,17 +38,33 @@ func GzipStream(w io.Writer, r io.Reader) (int64, error) {
 }
 
 func GunzipStream(w io.Writer, r io.Reader) (int64, error) {
-	gr, ok := gzipReaderPool.Get().(*gzip.Reader)
-	if !ok {
-		return 0, fmt.Errorf("gzip: new reader error")
-	}
-
-	if err := gr.Reset(r); err != nil {
+	gr, err := NewGzipReader(r)
+	if err != nil {
 		return 0, err
 	}
-	defer func() {
-		gr.Close()
-		gzipReaderPool.Put(gr)
-	}()
+	defer gr.Close()
 	return io.Copy(w, gr)
+}
+
+// NewGzipReader is gzip.NewReader with a reader that was used before, if there is
+// one. Close gives it back.
+func NewGzipReader(r io.Reader) (io.ReadCloser, error) {
+	gr := gzipReaderPool.Get().(*gzip.Reader)
+	if err := gr.Reset(r); err != nil {
+		gzipReaderPool.Put(gr)
+		return nil, err
+	}
+	return &pooledGzipReader{gr}, nil
+}
+
+type pooledGzipReader struct{ *gzip.Reader }
+
+func (r *pooledGzipReader) Close() error {
+	if r.Reader == nil {
+		return nil // closed before
+	}
+	err := r.Reader.Close()
+	gzipReaderPool.Put(r.Reader)
+	r.Reader = nil
+	return err
 }

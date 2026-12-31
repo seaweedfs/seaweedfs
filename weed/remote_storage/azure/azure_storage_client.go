@@ -656,9 +656,44 @@ func (az *azureRemoteStorageClient) CreateBucket(name string) (err error) {
 	containerClient := az.client.ServiceClient().NewContainerClient(name)
 	_, err = containerClient.Create(context.Background(), nil)
 	if err != nil {
+		if bloberror.HasCode(err, bloberror.ContainerAlreadyExists) {
+			empty, listErr := isEmptyContainer(containerClient)
+			if empty {
+				return nil
+			}
+			if listErr != nil {
+				return fmt.Errorf("create bucket %s: %w, and list its blobs: %v", name, err, listErr)
+			}
+			return fmt.Errorf("create bucket %s: %w: it has blobs already: %w", name, remote_storage.ErrBucketNameTaken, err)
+		}
+		if bloberror.HasCode(err, bloberror.InvalidResourceName, bloberror.OutOfRangeInput) {
+			return fmt.Errorf("create bucket %s: %w: %w", name, remote_storage.ErrBucketNameInvalid, err)
+		}
 		return fmt.Errorf("create bucket %s: %w", name, err)
 	}
 	return
+}
+
+// isEmptyContainer tells whether a container that is there already can be taken
+// for a new bucket. DeleteBucket deletes a container with all its blobs, where
+// other storages refuse, so the blobs of someone else would go with the bucket,
+// and so would the versions and deleted blobs that the container retains and
+// uploads that are not complete yet.
+func isEmptyContainer(containerClient *container.Client) (bool, error) {
+	pager := containerClient.NewListBlobsFlatPager(&container.ListBlobsFlatOptions{
+		Include:    container.ListBlobsInclude{Versions: true, Deleted: true, UncommittedBlobs: true},
+		MaxResults: to.Ptr(int32(1)),
+	})
+	for pager.More() { // a page can be empty and have a next one
+		page, err := pager.NextPage(context.Background())
+		if err != nil {
+			return false, err
+		}
+		if len(page.Segment.BlobItems) > 0 {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func (az *azureRemoteStorageClient) DeleteBucket(name string) (err error) {

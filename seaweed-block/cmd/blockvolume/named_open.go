@@ -30,6 +30,7 @@ var statNamedCopy = os.Stat
 // before anything local exists (Block 1.2).
 type namedOpen struct {
 	ref       chunkstore.VolumeRef // from OpenNamed: the only way to a named reference
+	at        layout.At            // the version the opening names
 	geometry  layout.Geometry      // the record's birth
 	blocks    uint32
 	blockSize int
@@ -66,9 +67,15 @@ func openNamedVolume(ctx context.Context, cat *chunkstore.BCatalog, f flags) (na
 		return namedOpen{}, fmt.Errorf("blockvolume: named volume %q: %w", f.namedVolume, err)
 	}
 	at := f.namedOpen
+	if f.wishFile != "" && ref.ID != f.wishID {
+		return namedOpen{}, fmt.Errorf("%w: %s: its arguments name %q, whose id is %s", errWishNotUnderstood, f.wishFile, f.namedVolume, ref.ID)
+	}
 	g, _ := h.Birth() // OpenNamed refuses a record with no birth (layout.DecodeNamedHead)
 	if g.BlockSize == 0 || g.SizeBytes%uint64(g.BlockSize) != 0 || g.SizeBytes/uint64(g.BlockSize) > uint64(^uint32(0)) {
 		return namedOpen{}, fmt.Errorf("%w: the birth of %q is %+v", layout.ErrGeometryMismatch, f.namedVolume, g)
+	}
+	if f.expectSize != 0 && f.expectSize != g.SizeBytes {
+		return namedOpen{}, fmt.Errorf("%w: the birth of %q has %d bytes; this start expects %d, which is what this server has counted for it", layout.ErrGeometryMismatch, f.namedVolume, g.SizeBytes, f.expectSize)
 	}
 	blocks := uint32(g.SizeBytes / uint64(g.BlockSize))
 	// A stated limit: this process runs chunks of durable.DefaultChunkBlocks
@@ -82,6 +89,14 @@ func openNamedVolume(ctx context.Context, cat *chunkstore.BCatalog, f flags) (na
 			layout.ErrGeometryMismatch, f.durableBlocks, f.durableBlockSize, blocks, g.BlockSize)
 	}
 	root := filepath.Join(f.durableRoot, ref.ID.String())
+	if f.restartOnly() {
+		if h.State != layout.StateLive || h.Holder != chunkHolder(f) {
+			return namedOpen{}, fmt.Errorf("%w: the record of %q is %s, held by %q; this start names no version, so it only restarts a volume that is live and held by %q: %s", layout.ErrNotAtVersion, f.namedVolume, layout.StateName(h.State), h.Holder, chunkHolder(f), layout.NeedsStartCall)
+		}
+		// The generation just read: no Detached record has it, so the
+		// opening can restart this copy and cannot claim.
+		at.Gen = h.Gen
+	}
 	// The kernel's own check says whether the record is Detached at exactly
 	// --at (the claim's precondition); the claim's write checks it again.
 	switch r := f.namedRestore; {
@@ -110,17 +125,21 @@ func openNamedVolume(ctx context.Context, cat *chunkstore.BCatalog, f flags) (na
 		// says nothing about the copy (it may be intact and hold acknowledged
 		// writes past the record's position), so it is never final and never
 		// advises recovery.
-		switch _, serr := statNamedCopy(root); {
+		copyHere := root
+		if f.restartOnly() {
+			copyHere = filepath.Join(root, f.volumeID+".bin") // a directory without a store would get a new one
+		}
+		switch _, serr := statNamedCopy(copyHere); {
 		case serr == nil:
 		case errors.Is(serr, fs.ErrNotExist):
-			return namedOpen{}, fmt.Errorf("%w: the record of %q is live (holder %q, generation %d) and there is no local copy of it under %s. If that holder is this host, LOOK FOR THE COPY FIRST: %s. Found there: start it by name on it, nothing is given up. If another host holds the volume, pause it there. A restore gives up every write after the last checkpoint: only when the loss or a fault of the copy is confirmed in another way and that holder is fenced", layout.ErrNotAtVersion, f.namedVolume, h.Holder, h.Gen, f.durableRoot, layout.WhereACopyMayBe)
+			return namedOpen{}, fmt.Errorf("%w: the record of %q is live (holder %q, generation %d) and %s under %s. If that holder is this host, LOOK FOR THE COPY FIRST: %s. Found there: start it by name on it, nothing is given up. If another host holds the volume, pause it there. A restore gives up every write after the last checkpoint: only when the loss or a fault of the copy is confirmed in another way and that holder is fenced", layout.ErrNotAtVersion, f.namedVolume, h.Holder, h.Gen, layout.NoLocalCopy, f.durableRoot, layout.WhereACopyMayBe)
 		default:
 			return namedOpen{}, fmt.Errorf("%w: %v: nothing was written and nothing was seeded; start it again on this disk", errNamedCopyUnknown, serr)
 		}
 	default:
 		return namedOpen{}, fmt.Errorf("%w: the record of %q is %s, volume %s at generation %d; --at names volume %s at generation %d", layout.ErrNotAtVersion, f.namedVolume, layout.StateName(h.State), h.VolumeID, h.Gen, at.VolumeID, at.Gen)
 	}
-	return namedOpen{ref: ref, geometry: g, blocks: blocks, blockSize: int(g.BlockSize), root: root}, nil
+	return namedOpen{ref: ref, at: at, geometry: g, blocks: blocks, blockSize: int(g.BlockSize), root: root}, nil
 }
 
 // namedRestoreRefusal: the record is not what the restore names. Final, with
@@ -133,6 +152,6 @@ func namedRestoreRefusal(name string, h layout.Head, r layout.Restore) error {
 	case layout.StatePublished, layout.StateDeleting, layout.StateDeleted:
 		instead = "it cannot be opened (a published image starts a new volume; a deleted volume is gone)"
 	}
-	return fmt.Errorf("%w: the record of %q is %s, volume %s at generation %d, history %d, held by %q; --restore names volume %s at generation %d, history %d, held by %q: %s",
-		layout.ErrNotAtVersion, name, layout.StateName(h.State), h.VolumeID, h.Gen, h.History(), h.Holder, r.At.VolumeID, r.At.Gen, r.History, r.OldHolder, instead)
+	return fmt.Errorf("%w: %s: the record of %q is %s, volume %s at generation %d, history %d, held by %q; --restore names volume %s at generation %d, history %d, held by %q: %s",
+		layout.ErrNotAtVersion, layout.NotAtRestore, name, layout.StateName(h.State), h.VolumeID, h.Gen, h.History(), h.Holder, r.At.VolumeID, r.At.Gen, r.History, r.OldHolder, instead)
 }

@@ -153,6 +153,12 @@ type Config struct {
 	// SpatialOpenPartitionGrace has passed (spatial_open.go).
 	SpatialHoldOpenPartitions bool
 	SpatialOpenPartitionGrace time.Duration
+	// CompactMaxInputBytes (0 = no limit) is about the most one job merges of a table's files: it commits that much,
+	// and the next job goes on. A job that runs into its time limit loses all it merged.
+	CompactMaxInputBytes int64
+	// CompactFullBins (off by default) also merges a bin that is full with fewer than MinInputFiles files
+	// (compactionBin.full).
+	CompactFullBins bool
 	// registration is the CreatedAt of the table record the job planned for
 	registration *time.Time
 }
@@ -179,6 +185,7 @@ func ParseConfig(values map[string]*plugin_pb.ConfigValue) Config {
 		Where:                       strings.TrimSpace(readStringConfig(values, "where", "")),
 		RewriteStrategy:             strings.TrimSpace(strings.ToLower(readStringConfig(values, "rewrite_strategy", defaultRewriteStrategy))),
 		SortMaxInputBytes:           readSizeMBConfig(values, "sort_max_input_mb", 0),
+		CompactMaxInputBytes:        readSizeMBConfig(values, "compact_max_input_mb", 0),
 		SortBufferRows:              readInt64Config(values, "sort_buffer_rows", defaultSortBufferRows),
 		SortSpillDir:                strings.TrimSpace(readStringConfig(values, "sort_spill_dir", "")),
 		SpatialClustering:           readBoolConfig(values, "spatial_clustering", false),
@@ -187,6 +194,7 @@ func ParseConfig(values map[string]*plugin_pb.ConfigValue) Config {
 		SpatialHoldOpenPartitions:   readBoolConfig(values, "spatial_hold_open_partitions", true),
 		SpatialOpenPartitionGrace: time.Duration(readInt64Config(values, "spatial_open_partition_grace_minutes",
 			defaultSpatialOpenPartitionGraceMinutes)) * time.Minute,
+		CompactFullBins: readBoolConfig(values, "compact_full_bins", false),
 	}
 	if cfg.SpatialOpenPartitionGrace < 0 {
 		cfg.SpatialOpenPartitionGrace = 0

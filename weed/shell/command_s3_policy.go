@@ -88,7 +88,7 @@ func (c *commandS3Policy) Do(args []string, commandEnv *CommandEnv, writer io.Wr
 			}
 
 			// Validate JSON
-			var policy policy_engine.PolicyDocument
+			var policy policy_engine.SubmittedPolicy
 			if err := json.Unmarshal(data, &policy); err != nil {
 				return fmt.Errorf("invalid policy json: %v", err)
 			}

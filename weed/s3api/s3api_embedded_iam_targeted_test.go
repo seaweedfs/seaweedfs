@@ -192,6 +192,151 @@ func TestEmbeddedIamPutUserPolicyTargeted(t *testing.T) {
 	require.NotNil(t, doc)
 }
 
+// halfDeleteStore fails one of the two writes of a policy delete, once.
+type halfDeleteStore struct {
+	*memory.MemoryStore
+	failing string
+	updates int // of a user, which bring the other S3 servers up to date
+}
+
+func (s *halfDeleteStore) fail(write string) error {
+	if s.failing != write {
+		return nil
+	}
+	s.failing = ""
+	return errors.New(write + " failed")
+}
+
+func (s *halfDeleteStore) UpdateUser(ctx context.Context, username string, identity *iam_pb.Identity) error {
+	if err := s.fail("UpdateUser"); err != nil {
+		return err
+	}
+	s.updates++
+	return s.MemoryStore.UpdateUser(ctx, username, identity)
+}
+
+func (s *halfDeleteStore) DeleteUserInlinePolicy(ctx context.Context, userName, policyName string) error {
+	if err := s.fail("DeleteUserInlinePolicy"); err != nil {
+		return err
+	}
+	if s.failing == "UpdateUser after it" {
+		s.failing = "UpdateUser"
+	}
+	return s.MemoryStore.DeleteUserInlinePolicy(ctx, userName, policyName)
+}
+
+// A policy delete that failed half way is completed by the same request, and does not
+// leave the user the actions of the policy.
+func TestEmbeddedIamDeleteUserPolicyAgainAfterAFailure(t *testing.T) {
+	for _, write := range []string{"UpdateUser", "DeleteUserInlinePolicy"} {
+		t.Run(write, func(t *testing.T) {
+			ctx := context.Background()
+			api, rec := newTargetedWriteTestApi(t, &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{{Name: "alice"}}})
+			store := &halfDeleteStore{MemoryStore: rec.MemoryStore}
+			api.credentialManager.Store = store
+			_, iamErr := api.ExecuteAction(ctx, url.Values{
+				"Action": {"PutUserPolicy"}, "UserName": {"alice"}, "PolicyName": {"p"},
+				"PolicyDocument": {`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:Get*","Resource":"arn:aws:s3:::b/*"}]}`},
+			}, false, "")
+			require.Nil(t, iamErr)
+
+			store.failing = write
+			del := url.Values{"Action": {"DeleteUserPolicy"}, "UserName": {"alice"}, "PolicyName": {"p"}}
+			_, iamErr = api.ExecuteAction(ctx, del, false, "")
+			require.NotNil(t, iamErr)
+			require.Equal(t, iam.ErrCodeServiceFailureException, iamErr.Code)
+
+			_, iamErr = api.ExecuteAction(ctx, del, false, "")
+			require.Nil(t, iamErr)
+			alice, err := store.GetUser(ctx, "alice")
+			require.NoError(t, err)
+			require.Empty(t, alice.Actions)
+			names, err := store.ListUserInlinePolicies(ctx, "alice")
+			require.NoError(t, err)
+			require.Empty(t, names)
+		})
+	}
+}
+
+// When only the last write of a policy delete failed, the policy is gone, and the same
+// request still brings the other S3 servers up to date.
+func TestEmbeddedIamDeleteUserPolicyAgainReachesTheOtherServers(t *testing.T) {
+	ctx := context.Background()
+	api, rec := newTargetedWriteTestApi(t, &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{{Name: "alice"}}})
+	store := &halfDeleteStore{MemoryStore: rec.MemoryStore}
+	api.credentialManager.Store = store
+	executeAction(t, api, url.Values{
+		"Action": {"PutUserPolicy"}, "UserName": {"alice"}, "PolicyName": {"p"}, "PolicyDocument": {iamTargetedTestPolicy},
+	})
+	store.failing = "UpdateUser after it"
+	del := url.Values{"Action": {"DeleteUserPolicy"}, "UserName": {"alice"}, "PolicyName": {"p"}}
+	_, iamErr := api.ExecuteAction(ctx, del, false, "")
+	require.NotNil(t, iamErr)
+	require.Equal(t, iam.ErrCodeServiceFailureException, iamErr.Code)
+
+	store.updates = 0
+	_, iamErr = api.ExecuteAction(ctx, del, false, "")
+	require.NotNil(t, iamErr)
+	require.Equal(t, iam.ErrCodeNoSuchEntityException, iamErr.Code)
+	require.Equal(t, 1, store.updates)
+}
+
+// revokingStore revokes an access key of alice, as another server can, once a request
+// that has loaded the configuration reads her policies.
+type revokingStore struct {
+	*memory.MemoryStore
+	accessKey string
+}
+
+func (s *revokingStore) ListUserInlinePolicies(ctx context.Context, userName string) ([]string, error) {
+	if accessKey := s.accessKey; accessKey != "" {
+		s.accessKey = ""
+		if err := s.MemoryStore.DeleteAccessKey(ctx, "alice", accessKey); err != nil {
+			return nil, err
+		}
+	}
+	return s.MemoryStore.ListUserInlinePolicies(ctx, userName)
+}
+
+// The delete of a policy that is not there writes the user as it is stored by then, not
+// as the request has loaded it, and this server reloads it too.
+func TestEmbeddedIamDeleteOfAMissingPolicyBringsNoKeyBack(t *testing.T) {
+	ctx := context.Background()
+	api, rec := newTargetedWriteTestApi(t, &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{{
+		Name: "alice", Credentials: []*iam_pb.Credential{{AccessKey: "AKIATESTFAKEKEY00001", SecretKey: "secret"}},
+	}}})
+	store := &revokingStore{MemoryStore: rec.MemoryStore, accessKey: "AKIATESTFAKEKEY00001"}
+	api.credentialManager.Store = store
+	reloads := 0
+	api.reloadConfigurationFunc = func() error { reloads++; return nil }
+
+	_, iamErr := api.ExecuteAction(ctx, url.Values{"Action": {"DeleteUserPolicy"}, "UserName": {"alice"}, "PolicyName": {"p"}}, false, "")
+	require.NotNil(t, iamErr)
+	require.Equal(t, iam.ErrCodeNoSuchEntityException, iamErr.Code)
+	alice, err := store.GetUser(ctx, "alice")
+	require.NoError(t, err)
+	require.Empty(t, alice.Credentials)
+	require.Equal(t, 1, reloads)
+}
+
+// A repeated delete finds nothing, and still reloads a server that missed the first one.
+func TestEmbeddedIamRepeatedDeleteReloads(t *testing.T) {
+	api, _ := newTargetedWriteTestApi(t, &iam_pb.S3ApiConfiguration{
+		Identities: []*iam_pb.Identity{{Name: "alice"}}, Groups: []*iam_pb.Group{{Name: "staff"}},
+	})
+	reloads := 0
+	api.reloadConfigurationFunc = func() error { reloads++; return nil }
+	for i, vals := range []url.Values{
+		{"Action": {"DeleteAccessKey"}, "UserName": {"alice"}, "AccessKeyId": {"AKIATESTFAKEKEY00001"}},
+		{"Action": {"DeleteGroupPolicy"}, "GroupName": {"staff"}, "PolicyName": {"p"}},
+	} {
+		_, iamErr := api.ExecuteAction(context.Background(), vals, false, "")
+		require.NotNil(t, iamErr)
+		require.Equal(t, iam.ErrCodeNoSuchEntityException, iamErr.Code)
+		require.Equal(t, i+1, reloads, vals.Get("Action"))
+	}
+}
+
 func TestEmbeddedIamDeleteUserPolicyTargeted(t *testing.T) {
 	api, rec := newTargetedWriteTestApi(t, &iam_pb.S3ApiConfiguration{
 		Identities: []*iam_pb.Identity{{Name: "alice"}},
@@ -212,7 +357,7 @@ func TestEmbeddedIamDeleteUserPolicyTargeted(t *testing.T) {
 		"PolicyName": {"read-bench"},
 	})
 	require.Equal(t, 0, rec.saves, "DeleteUserPolicy must not SaveConfiguration")
-	require.Equal(t, 2, rec.updateUsers)
+	require.Equal(t, 3, rec.updateUsers)
 
 	policies, err := api.credentialManager.ListUserInlinePolicies(ctx, "alice")
 	require.NoError(t, err)

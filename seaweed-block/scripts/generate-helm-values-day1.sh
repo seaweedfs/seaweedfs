@@ -155,6 +155,10 @@ EXTERNAL_ISCSI="false"
 EXTERNAL_STATUS="false"
 REJECT_LOOPBACK="false"
 CHAP_ENABLED="false"
+LAUNCHER_ACK_FLAG="false"
+if [[ "$ACK_PROFILE" != "best-effort" ]]; then
+  LAUNCHER_ACK_FLAG="true" # without it the chart refuses the profile
+fi
 
 if [[ "$NODE_COUNT" -gt 1 ]]; then
   NETWORK_MODE="external-iscsi"
@@ -202,7 +206,7 @@ mkdir -p "$(dirname "$OUT")"
   echo "  rejectLoopbackPublishTargets: $REJECT_LOOPBACK"
   echo "compat:"
   echo "  launcherDurableImplFlag: false"
-  echo "  launcherReplicationAckFlag: false"
+  echo "  launcherReplicationAckFlag: $LAUNCHER_ACK_FLAG"
   echo "  launcherRejectLoopbackFlag: false"
   echo "chap:"
   echo "  enabled: $CHAP_ENABLED"
@@ -255,3 +259,6 @@ stage2_multipath=$(is_true "$STAGE2_MULTIPATH" && echo true || echo false)
 next_lint=helm lint "$ROOT/charts/seaweed-block" -f "$OUT"
 next_install=helm install sw-block "$ROOT/charts/seaweed-block" --namespace kube-system -f "$OUT"
 EOF
+if [[ "$ACK_PROFILE" != "best-effort" ]]; then
+  echo "warning=ack profile $ACK_PROFILE is for a new install: replicated volumes that already run best-effort stop serving under it"
+fi
