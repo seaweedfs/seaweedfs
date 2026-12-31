@@ -1932,7 +1932,7 @@ func setPrincipalContext(requestContext map[string]interface{}, principal string
 // A chained session that fails validation, has been revoked, or outlived its
 // role yields an error so callers fail closed. Raw OIDC tokens are skipped here — they are validated on
 // the JWT path, not by the STS service.
-func (m *IAMManager) IsPrincipalActionExplicitlyDenied(ctx context.Context, principal, action, resource string, policyNames []string, sessionToken string, requestContext map[string]interface{}) (bool, error) {
+func (m *IAMManager) IsPrincipalActionExplicitlyDenied(ctx context.Context, principal, action, resource string, policyNames []string, sessionToken string, requestContext map[string]interface{}, originalGrants map[string][]string) (bool, error) {
 	if !m.initialized {
 		return false, fmt.Errorf("IAM manager not initialized")
 	}
@@ -1984,6 +1984,7 @@ func (m *IAMManager) IsPrincipalActionExplicitlyDenied(ctx context.Context, prin
 		Action:         action,
 		Resource:       resource,
 		RequestContext: requestContext,
+		OriginalGrants: originalGrants,
 		SessionOwners:  m.sessionOwners(sessionInfo, principal),
 	}
 

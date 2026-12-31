@@ -296,7 +296,7 @@ func TestPolicyNamesTheOwnerOfASession(t *testing.T) {
 				require.NoError(t, m.CreatePolicy(ctx, "", "attached", &policy.PolicyDocument{Version: "2012-10-17", Statement: []policy.Statement{{
 					Effect: "Deny", Principal: tc.principal, Action: []string{"s3:GetObject"}, Resource: []string{"*"},
 				}}}))
-				denied, err := m.IsPrincipalActionExplicitlyDenied(ctx, principal, "s3:GetObject", "arn:aws:s3:::bucket/key", []string{"attached"}, token, nil)
+				denied, err := m.IsPrincipalActionExplicitlyDenied(ctx, principal, "s3:GetObject", "arn:aws:s3:::bucket/key", []string{"attached"}, token, nil, nil)
 				require.NoError(t, err)
 				assert.Equal(t, want, denied, "with a Deny in an attached policy")
 			})

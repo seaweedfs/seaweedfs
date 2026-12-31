@@ -154,3 +154,21 @@ func TestPoliciesSeeGrantsHoweverWritten(t *testing.T) {
 		check("Null", "true", "", true)
 	}
 }
+
+// A bucket policy that allows a request does not get it past a Deny of the IAM, which
+// holds for the grants as sent there, too.
+func TestExplicitDenyCheckSeesGrantsAsSent(t *testing.T) {
+	manager := newTestSTSIntegrationManager(t)
+	require.NoError(t, manager.CreatePolicy(t.Context(), "", "NoPublicGrants", &policy.PolicyDocument{
+		Version: "2012-10-17",
+		Statement: []policy.Statement{{Effect: "Deny", Action: []string{"s3:PutBucketAcl"}, Resource: []string{"*"},
+			Condition: map[string]map[string]interface{}{"StringLike": {"s3:x-amz-grant-read": `uri = "http://acs.amazonaws.com/groups/global/*`}}}},
+	}))
+	iam := &IdentityAccessManagement{iamIntegration: NewS3IAMIntegration(manager, "")}
+	identity := &Identity{Name: "alice", PolicyNames: []string{"NoPublicGrants"}}
+	for header, want := range map[string]bool{`uri = "` + s3_constants.GranteeGroupAllUsers + `"`: true, "id=alice": false} {
+		r := httptest.NewRequest(http.MethodPut, "/bucket?acl", nil)
+		r.Header.Set(s3_constants.AmzAclRead, header)
+		require.Equal(t, want, iam.isActionExplicitlyDeniedByIAM(r, identity, "arn:aws:iam::"+defaultAccountID+":user/alice", "s3:PutBucketAcl", "arn:aws:s3:::bucket"), header)
+	}
+}
