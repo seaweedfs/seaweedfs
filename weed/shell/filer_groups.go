@@ -170,6 +170,10 @@ func (ce *CommandEnv) otherStoreEnvs(ctx context.Context, envs []*CommandEnv) (o
 			if err != nil {
 				return err
 			}
+			if resp.FilerGroup != env.FilerGroup() {
+				// A master before all_filer_groups lists one group, without its name.
+				return fmt.Errorf("it is of filer group %q; are the masters of an older version?", resp.FilerGroup)
+			}
 			key := store{env.FilerGroup(), resp.Signature}
 			isNew, seen[key] = !seen[key], true
 			return nil
