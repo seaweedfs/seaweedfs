@@ -134,6 +134,20 @@ func (k *kernelAttrTest) open(flags uint32) uint32 {
 	return out.OpenFlags
 }
 
+// keepOpen answers an OPEN whose handle stays open until the test ends.
+func (k *kernelAttrTest) keepOpen(flags uint32) *FileHandle {
+	k.t.Helper()
+	if !openMayNotifyKernel(runtime.GOOS) {
+		k.t.Skip("an open notifies the kernel on Linux only")
+	}
+	out := &fuse.OpenOut{}
+	if status := k.wfs.Open(nil, &fuse.OpenIn{InHeader: fuse.InHeader{NodeId: k.inode}, Flags: flags}, out); status != fuse.OK {
+		k.t.Fatalf("Open: %v", status)
+	}
+	k.t.Cleanup(func() { k.wfs.ReleaseHandle(FileHandleId(out.Fh)) })
+	return k.wfs.GetHandle(FileHandleId(out.Fh))
+}
+
 // fileNotifies takes the notifies sent for the file's node id so far.
 func (k *kernelAttrTest) fileNotifies() []kernelAttrNotify {
 	k.mu.Lock()
@@ -181,18 +195,20 @@ func TestOpenInvalidatesKernelAttrOfChangedEntry(t *testing.T) {
 		{name: "mtime only", size: 100, mtime: 1001},
 		{name: "mtime nanoseconds only", size: 100, mtime: 1000, mtimeNs: 1},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			k := newKernelAttrTest(t)
-			k.store(100, 1000, 0)
-			if attr := k.getAttr(); attr.Size != 100 {
-				t.Fatalf("attribute reply size %d, want 100", attr.Size)
-			}
-			k.wantNoNotify("attribute reply")
+		for how, flags := range map[string]uint32{"read": syscall.O_RDONLY, "write": syscall.O_WRONLY, "read and write": syscall.O_RDWR} {
+			t.Run(tc.name+"/"+how, func(t *testing.T) {
+				k := newKernelAttrTest(t)
+				k.store(100, 1000, 0)
+				if attr := k.getAttr(); attr.Size != 100 {
+					t.Fatalf("attribute reply size %d, want 100", attr.Size)
+				}
+				k.wantNoNotify("attribute reply")
 
-			k.store(tc.size, tc.mtime, tc.mtimeNs)
-			k.open(syscall.O_RDONLY)
-			k.wantAttrNotify("open of the changed entry")
-		})
+				k.store(tc.size, tc.mtime, tc.mtimeNs)
+				k.open(flags)
+				k.wantAttrNotify("open of the changed entry")
+			})
+		}
 	}
 }
 
@@ -500,17 +516,24 @@ func TestOpenKeepCacheUnchangedByAttrRefresh(t *testing.T) {
 	}
 }
 
-// Only read-only opens refresh, and not with writeback caching, where the
-// kernel keeps its own size for a regular file.
+// An open for writing refreshes where an open for reading does, and nowhere else.
+// None does with writeback caching, where the kernel keeps its own size for a
+// regular file.
 func TestOpenLeavesKernelAttrAlone(t *testing.T) {
 	t.Run("write open", func(t *testing.T) {
 		k := newKernelAttrTest(t)
 		k.store(100, 1000, 0)
+		k.open(syscall.O_WRONLY)
+		k.wantNoNotify("write open with no record")
 		k.getAttr()
-		k.store(200, 1001, 0)
 		k.open(syscall.O_WRONLY)
 		k.open(syscall.O_RDWR)
-		k.wantNoNotify("write opens of the changed entry")
+		k.wantNoNotify("write opens after a matching GETATTR")
+		k.wfs.invalidateOpenMtimeCache(k.inode)
+		k.open(syscall.O_WRONLY)
+		k.wantAttrNotify("write open after a local change")
+		k.open(syscall.O_WRONLY)
+		k.wantNoNotify("second write open after a local change")
 	})
 	t.Run("writeback cache", func(t *testing.T) {
 		k := newKernelAttrTest(t)
@@ -521,6 +544,76 @@ func TestOpenLeavesKernelAttrAlone(t *testing.T) {
 		k.open(syscall.O_RDONLY)
 		k.wantNoNotify("open with writeback caching")
 	})
+}
+
+// The kernel is also told of a change to a file that a program here holds open, when
+// the open comes before the event has done that.
+func TestOpenOfAnOpenFileInvalidatesKernelAttr(t *testing.T) {
+	for how, flags := range map[string]uint32{"read": syscall.O_RDONLY, "write": syscall.O_WRONLY, "read and write": syscall.O_RDWR} {
+		t.Run(how, func(t *testing.T) {
+			k := newKernelAttrTest(t)
+			k.store(4096, 1000, 0) // whole pages: none is dropped as the file grows
+			fh := k.keepOpen(flags)
+			k.getAttr()
+			k.open(flags)
+			k.wantNoNotify("open after a matching GETATTR")
+			k.version++
+			fh.installAckedEntry(kernelAttrTestEntry(8192, 1001, 0), k.version, 0)
+			k.open(flags)
+			k.wantAttrNotify("open that finds another entry")
+			k.open(flags)
+			k.wantNoNotify("open after the notify")
+		})
+	}
+}
+
+// No open waits for the flush of another program, which has the handle's lock: the
+// kernel is told to ask, unless it does so by itself.
+func TestOpenDuringAFlushDoesNotWait(t *testing.T) {
+	for how, flags := range map[string]uint32{"read": syscall.O_RDONLY, "write": syscall.O_WRONLY, "read and write": syscall.O_RDWR} {
+		for _, late := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, late replies %v", how, late), func(t *testing.T) {
+				k := newKernelAttrTest(t)
+				k.wfs.lateAttrReplies = late
+				k.store(100, 1000, 0)
+				fh := k.keepOpen(syscall.O_RDWR)
+				k.getAttr()
+				flush := k.wfs.fhLockTable.AcquireLock("flush", fh.fh, util.ExclusiveLock)
+				endFlush := sync.OnceFunc(func() { k.wfs.fhLockTable.ReleaseLock(fh.fh, flush) })
+				defer endFlush() // before the cleanup of keepOpen, which takes the lock
+				open := func() {
+					t.Helper()
+					opened := make(chan struct{})
+					go func() {
+						defer close(opened)
+						k.open(flags)
+					}()
+					select {
+					case <-opened:
+					case <-time.After(10 * time.Second):
+						endFlush()
+						<-opened
+						t.Fatal("the open waits for the flush")
+					}
+				}
+				open()
+				k.wantAttrNotify("open during the flush")
+				open()
+				if late {
+					k.wantAttrNotify("open that a reply from before the notify may follow")
+				} else {
+					k.wantNoNotify("open when the kernel trusts no reply")
+				}
+				endFlush()
+				if late {
+					k.expire()
+				}
+				k.getAttr()
+				k.open(flags)
+				k.wantNoNotify("open after the flush")
+			})
+		}
+	}
 }
 
 func kernelAttrTestEvent(size uint64, mtime int64, tsNs int64, signatures ...int32) *filer_pb.SubscribeMetadataResponse {
@@ -871,16 +964,18 @@ func TestOpenWhileNotifyIsOnItsWay(t *testing.T) {
 	}
 	// The kernel answers the second open under the size it still trusts,
 	// unless that open sends a notify of its own.
-	t.Run("another open", func(t *testing.T) {
-		k := changed(t)
-		k.duringNotify = func() { k.open(syscall.O_RDONLY) }
-		k.open(syscall.O_RDONLY)
-		if sent := k.fileNotifies(); len(sent) != 2 || sent[0].off != -1 || sent[1].off != -1 {
-			t.Fatalf("notifies %+v, want one of each open with offset -1", sent)
-		}
-		k.open(syscall.O_RDONLY)
-		k.wantNoNotify("open after both notifies reached the kernel")
-	})
+	for how, flags := range map[string]uint32{"another open": syscall.O_RDONLY, "another open for writing": syscall.O_WRONLY} {
+		t.Run(how, func(t *testing.T) {
+			k := changed(t)
+			k.duringNotify = func() { k.open(flags) }
+			k.open(flags)
+			if sent := k.fileNotifies(); len(sent) != 2 || sent[0].off != -1 || sent[1].off != -1 {
+				t.Fatalf("notifies %+v, want one of each open with offset -1", sent)
+			}
+			k.open(flags)
+			k.wantNoNotify("open after both notifies reached the kernel")
+		})
+	}
 	// The reply may reach the kernel after the notify: its record stays.
 	t.Run("attribute reply", func(t *testing.T) {
 		k := changed(t)
@@ -893,17 +988,19 @@ func TestOpenWhileNotifyIsOnItsWay(t *testing.T) {
 		k.open(syscall.O_RDONLY)
 		k.wantAttrNotify("open after the entry changed again")
 	})
-	t.Run("failed notify", func(t *testing.T) {
-		k := changed(t)
-		k.notifyStatus = fuse.EIO
-		k.open(syscall.O_RDONLY)
-		k.wantAttrNotify("open of the changed entry")
-		k.notifyStatus = fuse.OK
-		k.open(syscall.O_RDONLY)
-		k.wantAttrNotify("open after a notify that failed")
-		k.open(syscall.O_RDONLY)
-		k.wantNoNotify("open after the notify reached the kernel")
-	})
+	for how, flags := range map[string]uint32{"failed notify": syscall.O_RDONLY, "failed notify of an open for writing": syscall.O_WRONLY} {
+		t.Run(how, func(t *testing.T) {
+			k := changed(t)
+			k.notifyStatus = fuse.EIO
+			k.keepOpen(flags)
+			k.wantAttrNotify("open of the changed entry")
+			k.notifyStatus = fuse.OK
+			k.open(flags)
+			k.wantAttrNotify("open after a notify that failed")
+			k.open(flags)
+			k.wantNoNotify("open after the notify reached the kernel")
+		})
+	}
 }
 
 // lookup answers a LOOKUP of the file, an attribute reply for its node id that
