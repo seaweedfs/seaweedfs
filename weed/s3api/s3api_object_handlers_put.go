@@ -2618,7 +2618,7 @@ func (s3a *S3ApiServer) removeNullVersionFile(bucket, object string) {
 		return
 	}
 	for _, entry := range entries {
-		if string(entry.Extended[s3_constants.ExtVersionIdKey]) != "null" {
+		if versionIdFromEntry(entry) != "null" {
 			continue
 		}
 		if rmErr := s3a.rm(context.Background(), versionsDir, entry.Name, true, false); rmErr != nil {

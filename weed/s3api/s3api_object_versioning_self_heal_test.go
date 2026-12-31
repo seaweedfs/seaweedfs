@@ -34,15 +34,15 @@ func TestSelectLatestVersion_MixedFormats(t *testing.T) {
 	newIdLater := createNewFormatVersionId(baseTs + int64(time.Minute)) // chronologically newer
 
 	entries := []*filer_pb.Entry{
-		newVersionEntry("v-old."+oldId, oldId, false),
-		newVersionEntry("v-new-later."+newIdLater, newIdLater, false),
+		newVersionEntry("v_"+oldId, oldId, false),
+		newVersionEntry("v_"+newIdLater, newIdLater, false),
 	}
 
 	latest, latestId, latestName, isDM := selectLatestVersion(entries)
 
 	assert.NotNil(t, latest)
 	assert.Equal(t, newIdLater, latestId, "newer timestamp should win across formats")
-	assert.Equal(t, "v-new-later."+newIdLater, latestName)
+	assert.Equal(t, "v_"+newIdLater, latestName)
 	assert.False(t, isDM)
 }
 
@@ -55,15 +55,15 @@ func TestSelectLatestVersion_PromotesNewestDeleteMarker(t *testing.T) {
 	newerDmId := createOldFormatVersionId(baseTs + int64(time.Minute))
 
 	entries := []*filer_pb.Entry{
-		newVersionEntry("v-content."+olderContentId, olderContentId, false),
-		newVersionEntry("dm-newer."+newerDmId, newerDmId, true),
+		newVersionEntry("v_"+olderContentId, olderContentId, false),
+		newVersionEntry("v_"+newerDmId, newerDmId, true),
 	}
 
 	latest, latestId, latestName, isDM := selectLatestVersion(entries)
 
 	assert.NotNil(t, latest)
 	assert.Equal(t, newerDmId, latestId, "newest delete marker must win")
-	assert.Equal(t, "dm-newer."+newerDmId, latestName)
+	assert.Equal(t, "v_"+newerDmId, latestName)
 	assert.True(t, isDM, "selected entry is a delete marker")
 }
 
@@ -75,15 +75,15 @@ func TestSelectLatestVersion_ContentWinsWhenNewer(t *testing.T) {
 	newerContentId := createOldFormatVersionId(baseTs + int64(time.Minute))
 
 	entries := []*filer_pb.Entry{
-		newVersionEntry("dm-older."+olderDmId, olderDmId, true),
-		newVersionEntry("v-newer."+newerContentId, newerContentId, false),
+		newVersionEntry("v_"+olderDmId, olderDmId, true),
+		newVersionEntry("v_"+newerContentId, newerContentId, false),
 	}
 
 	latest, latestId, latestName, isDM := selectLatestVersion(entries)
 
 	assert.NotNil(t, latest)
 	assert.Equal(t, newerContentId, latestId)
-	assert.Equal(t, "v-newer."+newerContentId, latestName)
+	assert.Equal(t, "v_"+newerContentId, latestName)
 	assert.False(t, isDM)
 }
 
@@ -96,15 +96,15 @@ func TestSelectLatestVersion_OnlyDeleteMarkers(t *testing.T) {
 	dmNewer := createOldFormatVersionId(baseTs + int64(time.Minute))
 
 	entries := []*filer_pb.Entry{
-		newVersionEntry("dm-older."+dmOlder, dmOlder, true),
-		newVersionEntry("dm-newer."+dmNewer, dmNewer, true),
+		newVersionEntry("v_"+dmOlder, dmOlder, true),
+		newVersionEntry("v_"+dmNewer, dmNewer, true),
 	}
 
 	latest, latestId, latestName, isDM := selectLatestVersion(entries)
 
 	assert.NotNil(t, latest, "self-heal must still promote the newest delete marker when that is all that remains")
 	assert.Equal(t, dmNewer, latestId)
-	assert.Equal(t, "dm-newer."+dmNewer, latestName)
+	assert.Equal(t, "v_"+dmNewer, latestName)
 	assert.True(t, isDM)
 }
 
