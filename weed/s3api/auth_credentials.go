@@ -3008,6 +3008,9 @@ func (iam *IdentityAccessManagement) evaluateAttachedIAMPolicies(r *http.Request
 	conditions := engine.ExtractConditionValuesFromRequest(r)
 	addEmptyListPrefix(conditions, r, action)
 	maps.Copy(conditions, conditionalWriteKeys(r, s3Action))
+	if iam.policyEngine != nil {
+		addUploadConditions(conditions, r, s3Action, bucket, object, iam.policyEngine.UploadConditions)
+	}
 	for key, values := range vectorIAMConditions(r) {
 		conditions[key] = values
 	}
@@ -3026,9 +3029,6 @@ func (iam *IdentityAccessManagement) evaluateAttachedIAMPolicies(r *http.Request
 	evalArgs.OriginalGrantConditions = policy_engine.OriginalGrantConditionsFromRequest(r)
 	evalArgs.ObjectEntry, _ = policy_engine.ExistingObjectTags(r.Context())
 	evalArgs.ObjectTagUse = func() { policy_engine.NoteObjectTagUse(r.Context()) }
-	if iam.policyEngine != nil {
-		evalArgs.InheritedSSEAlgorithm = inheritedSSE(r, s3Action, bucket, object, iam.policyEngine.MultipartSSELookup)
-	}
 
 	// Evaluate user's own policies
 	for _, policyName := range identity.PolicyNames {
