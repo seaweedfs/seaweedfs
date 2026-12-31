@@ -2559,7 +2559,7 @@ const octetStream = "application/octet-stream"
 // that of a symlink, which has a type of its own.
 func setContentType(entry *filer_pb.Entry, key, contentType string) {
 	entry.Attributes.Mime = contentType
-	if contentType == octetStream && (isSymlinkEntry(entry) || contentTypeOfName(key) != "") {
+	if contentType == octetStream && (isSymlinkEntry(entry) || cmp.Or(contentTypeOfName(key), octetStream) != octetStream) {
 		if entry.Extended == nil {
 			entry.Extended = make(map[string][]byte)
 		}
