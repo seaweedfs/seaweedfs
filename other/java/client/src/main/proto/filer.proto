@@ -890,6 +890,7 @@ message GetFilerConfigurationResponse {
     int32 minor_version = 15;
     string digest = 16; // "md5" or "sha256": the hash behind ETags and chunk digests
     repeated string capabilities = 17; // guarantees a caller may require of the filer, such as "lock-required-mark"
+    string meta_log_collection = 18; // where this filer keeps its metadata logs
 }
 
 message SubscribeMetadataRequest {
