@@ -919,14 +919,21 @@ func readsEmpty(device string) error {
 // mountedAt reports whether target is a mount point per the mountinfo file:
 // a target that does not exist is not mounted; a mountinfo that cannot be
 // read, or a target whose path cannot be resolved, is an error, never "not
-// mounted".
+// mounted". The root of an XFS that has shut down (its disk failed) answers no
+// lstat. Its mount point is looked for under the name it has in its directory,
+// and is reported as mounted, with the error.
 func mountedAt(mountinfoPath, target string) (bool, error) {
-	resolved, err := filepath.EvalSymlinks(target)
-	if errors.Is(err, os.ErrNotExist) {
+	resolved, resolveErr := filepath.EvalSymlinks(target)
+	if errors.Is(resolveErr, os.ErrNotExist) {
 		return false, nil
 	}
-	if err != nil {
-		return false, fmt.Errorf("resolve %s: %w", target, err)
+	if resolveErr != nil {
+		resolveErr = fmt.Errorf("resolve %s: %w", target, resolveErr)
+		dir, err := filepath.EvalSymlinks(filepath.Dir(target))
+		if err != nil {
+			return false, resolveErr
+		}
+		resolved = filepath.Join(dir, filepath.Base(target))
 	}
 	mountinfo, err := os.ReadFile(mountinfoPath)
 	if err != nil {
@@ -935,10 +942,10 @@ func mountedAt(mountinfoPath, target string) (bool, error) {
 	resolved = filepath.Clean(resolved)
 	for _, line := range strings.Split(string(mountinfo), "\n") {
 		if f := strings.Fields(line); len(f) > 4 && unescapeMountinfo(f[4]) == resolved {
-			return true, nil
+			return true, resolveErr
 		}
 	}
-	return false, nil
+	return false, resolveErr
 }
 
 // unescapeMountinfo decodes the octal escapes (\040 space, \011 tab, \012

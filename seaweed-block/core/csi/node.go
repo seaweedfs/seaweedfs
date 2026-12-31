@@ -80,6 +80,8 @@ type MountUtil interface {
 	FormatAndMount(ctx context.Context, device, target, fsType string, mkfsOptions, mountOptions []string) error
 	BindMount(ctx context.Context, source, target string, readOnly bool) error
 	Unmount(ctx context.Context, target string) error
+	// IsMounted reports whether something is mounted at target. True with an
+	// error: it is, and its root does not answer.
 	IsMounted(ctx context.Context, target string) (bool, error)
 	// DeviceMountPoints lists where the block device, or a partition of it,
 	// is mounted in this mount namespace; an unreadable source is an error.
@@ -1226,8 +1228,9 @@ func (s *NodeServer) NodeUnpublishVolume(ctx context.Context, req *csipb.NodeUnp
 	if s.mountUtil == nil {
 		return nil, status.Error(codes.FailedPrecondition, "mount utility is not configured")
 	}
+	// A filesystem that has shut down is unmounted like any other.
 	mounted, err := s.mountUtil.IsMounted(ctx, req.GetTargetPath())
-	if err != nil {
+	if err != nil && !mounted {
 		return nil, status.Errorf(codes.Internal, "check mount: %v", err)
 	}
 	if mounted {
