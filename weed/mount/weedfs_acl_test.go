@@ -483,6 +483,52 @@ func TestOldAccessACLStaysAfterAWriteToASetIDFile(t *testing.T) {
 	}
 }
 
+// A write that clears the set-ID bits does not undo a peer's chmod, nor what it
+// took from the ACL.
+func TestPeersChmodStaysAfterAWriteToASetIDFile(t *testing.T) {
+	shortFilerRetry(t)
+	for _, tc := range []struct {
+		name            string
+		event           bool
+		acl, peers      []byte
+		peersMode, want uint32
+	}{
+		{"flush", false, nil, nil, 0o6600, 0o600},
+		{"flush, ACL", false, bobsACL(6, 7, 7, 7, 4), bobsACL(6, 7, 7, 0, 0), 0o600, 0o600},
+		{"event first, ACL", true, bobsACL(6, 7, 7, 7, 4), bobsACL(6, 7, 7, 0, 0), 0o600, 0o600},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs, fh, fake := newAppendFlush(t, false)
+			wfs.option.ConcurrentWriteMerge = true
+			give := func(e *filer_pb.Entry, mode uint32, acl []byte) {
+				e.Attributes.FileMode = syscall.S_IFREG | mode
+				if e.Extended = nil; acl != nil {
+					e.Extended = map[string][]byte{accessACLKey: bytes.Clone(acl)}
+				}
+			}
+			base := proto.Clone(fh.baseEntry.Load()).(*filer_pb.Entry)
+			give(base, 0o6774, tc.acl)
+			fh.setAuthoritativeBase(base)
+			fh.UpdateEntry(func(e *filer_pb.Entry) { give(e, 0o774, tc.acl) })
+			fake.mu.Lock()
+			give(fake.stored, tc.peersMode, tc.peers)
+			fake.mu.Unlock()
+			if tc.event {
+				wfs.invalidateOpenFileHandle(meta_cache.EntryInvalidation{Path: "/dir/file", Entry: fake.entry(), TsNs: 6000})
+				if fh.baseEntry.Load() == base {
+					t.Fatal("the event has not come through")
+				}
+			}
+			if code := flushAppendHandle(wfs, fh); code != fuse.OK {
+				t.Fatalf("close: %v", code)
+			}
+			if e := fake.entry(); e.Attributes.FileMode&0o7777 != tc.want || !bytes.Equal(e.Extended[accessACLKey], tc.peers) {
+				t.Errorf("stored mode %o, ACL %x, want %o, %x", e.Attributes.FileMode, e.Extended[accessACLKey], tc.want, tc.peers)
+			}
+		})
+	}
+}
+
 // A link made here between an ACL and the flush that stores it does not have a
 // peer's change undo the ACL.
 func TestAccessACLSurvivesALinkMeanwhile(t *testing.T) {

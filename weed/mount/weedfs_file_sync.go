@@ -1577,6 +1577,12 @@ func mergeContentEntry(stored, base, local, sent *filer_pb.Entry, truncatedTo in
 		switch fd.Name() {
 		case "file_size", "mtime", "mtime_ns", "ctime", "ctime_ns":
 			continue
+		case "file_mode":
+			// A write clears the set-ID bits, which is no chmod: a peer's stays.
+			if cleared := baseAttrs.FileMode &^ localAttrs.FileMode; cleared&^0o6000 == 0 && localAttrs.FileMode|cleared == baseAttrs.FileMode {
+				merged.Attributes.FileMode &^= cleared
+				continue
+			}
 		}
 		if l.Get(fd).Equal(b.Get(fd)) {
 			continue
