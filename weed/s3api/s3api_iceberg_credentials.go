@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
@@ -93,8 +94,9 @@ func (s3a *S3ApiServer) WithTrustConditions(next http.Handler) http.Handler {
 // VendTableCredentials mints credentials that can read exactly one table's
 // prefix, and write it too unless readOnly, for a caller the Iceberg catalog
 // has already authenticated and authorized. Returns nil when no role is
-// configured, or when the caller's own credential expires sooner than the
-// shortest session this vend may get, which leaves the catalog telling the client to
+// configured, when no policy can be limited to the location, or when the
+// caller's own credential expires sooner than the shortest session this vend
+// may get, which leaves the catalog telling the client to
 // keep using its own credentials. The session never outlives the caller's
 // credential.
 //
@@ -126,7 +128,8 @@ func (s3a *S3ApiServer) VendTableCredentials(ctx context.Context, principal, buc
 
 	policy, err := tablePrefixSessionPolicy(bucket, prefix, readOnly)
 	if err != nil {
-		return nil, err
+		glog.Warningf("no table credentials: %v", err)
+		return nil, nil
 	}
 
 	accessKey := s3_constants.AccessKeyIdFromContext(ctx)

@@ -222,6 +222,20 @@ func TestTablePrefixSessionPolicyRefusesWildcards(t *testing.T) {
 	}
 }
 
+// A location no policy can be limited to is no failure of the request: the
+// client keeps its own credentials.
+func TestVendTableCredentialsVendsNothingForAnUnscopableLocation(t *testing.T) {
+	s3a := vendingServer(t)
+	ctx := s3_constants.SetAccessKeyIdInContext(context.Background(), sharedKeyA)
+	ctx = s3_constants.SetStoredAccessKeyIdInContext(ctx, sharedKeyA, sharedSecretA)
+	for _, prefix := range []string{"ns/events${jwt:prov_iss}", "ns/*", ""} {
+		creds, err := s3a.VendTableCredentials(ctx, "shared-user", "warehouse", prefix, false, 0)
+		assert.NoError(t, err, "prefix %q", prefix)
+		assert.Nil(t, creds, "prefix %q", prefix)
+	}
+	assert.Equal(t, int64(3600), vendLifetime(t, s3a, 0), "control: an ordinary location is vended")
+}
+
 // vendLifetime vends with requestedSeconds and returns the session's lifetime
 // as its JWT states it (exp - iat), checking the expiry handed to the client
 // is the JWT's.
