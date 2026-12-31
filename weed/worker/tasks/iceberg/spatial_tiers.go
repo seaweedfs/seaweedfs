@@ -250,6 +250,7 @@ type keyRangeSource struct {
 	forgotten map[string]bool
 	held      map[string]int64
 	stops     map[string]int
+	next      string
 	replan    bool // detection's cached answer is wrong: take it out
 	reads     int
 	readBytes int64
@@ -268,6 +269,8 @@ type tierMemory struct {
 	Held map[string]int64 `json:"held,omitempty"`
 	// Stops: how many merges of a partition in a row were cancelled early
 	Stops map[string]int `json:"stops,omitempty"`
+	// Next is the partition a plan starts at: the last one ran out of footers there and found nothing
+	Next string `json:"next,omitempty"`
 	// Created is of the table record this is about: a table made later under its name starts anew
 	Created time.Time `json:"created"`
 }
@@ -332,7 +335,7 @@ func (s *keyRangeSource) load(ctx context.Context, grid *spatialGrid, now time.T
 			s.created = *s.registration // another table took its place: save refuses
 		}
 	}
-	s.remembered = tierMemory{Grid: grid.label, Files: map[string][3]int64{}, Held: map[string]int64{}, Stops: kept.Stops}
+	s.remembered = tierMemory{Grid: grid.label, Files: map[string][3]int64{}, Held: map[string]int64{}, Stops: kept.Stops, Next: kept.Next}
 	if kept.Grid == grid.label && len(kept.Files) > 0 {
 		for _, e := range s.live {
 			key := s.key(e.DataFile())
@@ -495,7 +498,7 @@ func footerKeyRange(f *parquet.File, plan *spatialPlan) (lo, hi int64, ok bool) 
 // save adds what this run learnt to the table's entry, also when the run was cut short. A hold takes the cached answer of
 // detection with it (planning_index.go): the merge that failed made no snapshot, so that would stay "eligible".
 func (s *keyRangeSource) save(ctx context.Context) {
-	if len(s.added) == 0 && len(s.held) == 0 && len(s.stops) == 0 && !s.replan {
+	if len(s.added) == 0 && len(s.held) == 0 && len(s.stops) == 0 && s.next == "" && !s.replan {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
@@ -508,7 +511,7 @@ func (s *keyRangeSource) save(ctx context.Context) {
 			return fmt.Errorf("%w: another table took its place", errStalePlan)
 		}
 		current := parseTierMemory(entry)
-		merged := tierMemory{Grid: s.remembered.Grid, Files: map[string][3]int64{}, Held: map[string]int64{}, Stops: map[string]int{}, Created: s.created}
+		merged := tierMemory{Grid: s.remembered.Grid, Files: map[string][3]int64{}, Held: map[string]int64{}, Stops: map[string]int{}, Next: cmp.Or(s.next, current.Next), Created: s.created}
 		if current.Grid == merged.Grid {
 			for key, facts := range current.Files {
 				if !s.forgotten[key] {
@@ -819,12 +822,23 @@ func planTierBins(ctx context.Context, entries []iceberg.ManifestEntry, plan *co
 		return tierGroupKey(groups[i].SpecID, groups[i].PartitionKey) < tierGroupKey(groups[j].SpecID, groups[j].PartitionKey)
 	})
 
+	// With the memory full a plan reads what the last one read: it starts where that ended, or no plan gets past it.
+	groupHash := func(i int) string { return shortHash(tierGroupKey(groups[i].SpecID, groups[i].PartitionKey)) }
+	for i := range groups {
+		if groupHash(i) == source.remembered.Next {
+			groups = slices.Concat(groups[i:], groups[:i])
+			break
+		}
+	}
+
 	type found struct {
 		bin  compactionBin
 		gain float64
 	}
 	var sets []found
-	for _, group := range groups {
+	ranOut := ""
+	for g, group := range groups {
+		spent := source.spent
 		var files []tierFile
 		var placed []iceberg.ManifestEntry
 		for _, entry := range group.Entries {
@@ -883,6 +897,12 @@ func planTierBins(ctx context.Context, entries []iceberg.ManifestEntry, plan *co
 				files, placed = f, p
 			}
 		}
+		if source.spent && !spent {
+			ranOut = groupHash(max(g, 1) % len(groups)) // the first had all there was to read
+		}
+	}
+	if len(sets) == 0 && ctx.Err() == nil {
+		source.next = ranOut // a job that follows a plan which found something must find it too
 	}
 	sort.SliceStable(sets, func(i, j int) bool { return sets[i].gain > sets[j].gain })
 	var bins []compactionBin

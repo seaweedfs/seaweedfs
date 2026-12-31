@@ -1033,3 +1033,34 @@ func TestTierPlanWithFootersLeftIsEligible(t *testing.T) {
 		t.Error("not eligible")
 	}
 }
+
+// With no room to remember a footer, the partitions behind those that take all the reads of a plan still get theirs.
+func TestTierPlanGoesOnWithTheMemoryFull(t *testing.T) {
+	fs, client := startFakeFiler(t)
+	setup := tierTestSetup
+	partitions := maxFooterReadsPerPlan/6 + 2
+	files := partitionedOverlaps(t, fs, partitions)
+	for _, f := range files[:6*(partitions-1)] {
+		fs.putEntry(dvTestDataDir, f.Name, &filer_pb.Entry{Name: f.Name, Content: []byte("not a parquet file")})
+	}
+	entries := currentDataEntries(t, client, setup)
+	state, err := loadCurrentMetadata(context.Background(), client, setup.BucketName, setup.tablePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := tierTestConfig
+	config.TargetFileSizeBytes = 1 << 10
+	plan := &compactionRewritePlan{strategy: rewriteStrategySpatial, spatial: &spatialPlan{fieldID: geoTestGeomField, column: "geom", geographic: true, tiers: resolveSpatialTiers(config)}}
+	plan.layGrid(entries)
+	for pass, want := range []int{0, 1, 1} { // the job after a plan that found something finds it too
+		source := newKeyRangeSource(client, setup.BucketName, setup.tablePath(), setup.dataPath(), entries, nil)
+		source.load(context.Background(), plan.spatial.grid, time.Now())
+		for i := range maxRememberedFiles {
+			source.remembered.Files[fmt.Sprint("other", i)] = [3]int64{}
+		}
+		if bins := planTierBins(context.Background(), entries, plan, specByID(state.Metadata), config, source); len(bins) != want {
+			t.Errorf("pass %d: %d sets after %d reads, want %d", pass, len(bins), source.reads, want)
+		}
+		source.save(context.Background())
+	}
+}
