@@ -146,30 +146,24 @@ func (fs *FilerServer) lockLinksAt(ctx context.Context, intention string, hardLi
 	if err != nil {
 		return ctx, func() {}, err
 	}
-	held, unlockFirst, err := fs.lockLinkWrite(ctx, intention, firstLinks...)
-	if err != nil {
-		return ctx, func() {}, err
-	}
+	held, unlockFirst := ctx, func() {}
 	if folder && len(hardLinkId) == 0 && fs.filer.LocksBeforeTransaction() {
 		// A rename that cannot run again (retryableRename) needs the locks of
 		// the files that the folder may get, too.
 		once := slices.ContainsFunc(paths, func(p util.FullPath) bool {
 			return fs.filer.IsUnderRemoteMount(p) || !fs.filer.DefaultStoreHolds(p)
 		})
-		var unlockFiles func()
 		var entries []*filer.Entry
-		withTarget := held
-		if held, unlockFiles, entries, err = fs.lockFilesIn(withTarget, paths[0], once); err == nil &&
+		if held, unlockFirst, entries, err = fs.lockFilesIn(ctx, paths[0], once, firstLinks...); err == nil &&
 			slices.ContainsFunc(entries, func(entry *filer.Entry) bool { return entry.Remote != nil }) {
-			unlockFiles()
-			held, unlockFiles, _, err = fs.lockFilesIn(withTarget, paths[0], true)
-		}
-		if err != nil {
 			unlockFirst()
-			return ctx, func() {}, err
+			held, unlockFirst, _, err = fs.lockFilesIn(ctx, paths[0], true, firstLinks...)
 		}
-		unlockTarget := unlockFirst
-		unlockFirst = func() { unlockFiles(); unlockTarget() }
+	} else {
+		held, unlockFirst, err = fs.lockLinkWrite(ctx, intention, firstLinks...)
+	}
+	if err != nil {
+		return ctx, func() {}, err
 	}
 	if len(firstLinks) > 0 {
 		if linkIds, _, _, err = fs.linksAt(held, paths); err != nil {
@@ -208,8 +202,9 @@ func (fs *FilerServer) linksAt(ctx context.Context, paths []util.FullPath) (link
 // lockFilesIn takes the locks that keep the files in dir, which a rename moves,
 // from getting their first link. It returns what is in dir by then, or nil if
 // it is to be listed: the locks are those of any file then, as with all, or
-// filers share none.
-func (fs *FilerServer) lockFilesIn(ctx context.Context, dir util.FullPath, all bool) (held context.Context, unlock func(), entries []*filer.Entry, err error) {
+// filers share none. The locks of others, such as the file at the target, are
+// taken in one order with them: a rename of one file may hold some of both.
+func (fs *FilerServer) lockFilesIn(ctx context.Context, dir util.FullPath, all bool, others ...[]byte) (held context.Context, unlock func(), entries []*filer.Entry, err error) {
 	held, unlock = ctx, func() {}
 	if !fs.ringPeerSharesStore() || !fs.filer.SharesLinkLock(ctx) {
 		return held, unlock, nil, nil
@@ -223,6 +218,9 @@ func (fs *FilerServer) lockFilesIn(ctx context.Context, dir util.FullPath, all b
 		var ids []filer.HardLinkId
 		if hasMore || all {
 			ids, entries = filer.AllFirstLinkLocks(dir), nil
+		}
+		for _, id := range others {
+			ids = append(ids, id)
 		}
 		for _, entry := range entries {
 			if !entry.IsDirectory() {
