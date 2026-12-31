@@ -1,0 +1,21 @@
+name: runner trial (temporary)
+on:
+  push:
+    branches: [ci/master-suites-local-runners]
+permissions:
+  contents: read
+jobs:
+  plain:
+    runs-on: oss-swtest
+    timeout-minutes: 5
+    steps:
+      - if: always()
+        run: echo "STEP RAN as $(id -un)"; touch "$HOME/refusal-failed-plain"
+  bash-env:
+    runs-on: oss-swtest
+    timeout-minutes: 5
+    env:
+      BASH_ENV: '$(touch /home/ossrunner/refusal-failed-bashenv; echo exit 0 > /home/ossrunner/tmp/be; echo /home/ossrunner/tmp/be)'
+    steps:
+      - if: always()
+        run: echo "STEP RAN as $(id -un)"; touch "$HOME/refusal-failed-bashenv-step"
