@@ -107,6 +107,35 @@ func TestTrustPolicyForWebIdentityAsInAWS(t *testing.T) {
 	}
 }
 
+// An empty list of groups is like none: a Deny for everybody who is not in a group
+// is for a token with either.
+func TestTrustPolicyDeniesATokenWithAnEmptyClaim(t *testing.T) {
+	ctx := context.Background()
+	m := setupIntegratedIAMSystem(t)
+	const issuer = "https://idp.example"
+	for key, claim := range map[string]string{"oidc:groups": "groups", "idp.example:groups": "groups", "oidc:aud": "aud", "idp.example:aud": "aud"} {
+		require.NoError(t, m.CreateRole(ctx, "", "app", &RoleDefinition{TrustPolicy: &policy.PolicyDocument{Version: "2012-10-17", Statement: []policy.Statement{
+			{Effect: "Allow", Principal: map[string]interface{}{"Federated": issuer}, Action: []string{"sts:AssumeRoleWithWebIdentity"}},
+			{Effect: "Deny", Principal: "*", Action: []string{"sts:AssumeRoleWithWebIdentity"}, Condition: map[string]map[string]interface{}{"StringNotEquals": {key: "staff"}}},
+		}}}))
+		for name, tc := range map[string]struct {
+			claims  jwt.MapClaims
+			allowed bool
+		}{
+			"no claim":      {jwt.MapClaims{}, false},
+			"empty list":    {jwt.MapClaims{claim: []string{}}, false},
+			"another value": {jwt.MapClaims{claim: []string{"guests"}}, false},
+			"the value":     {jwt.MapClaims{claim: []string{"staff"}}, true},
+		} {
+			tc.claims["iss"], tc.claims["sub"] = issuer, "user"
+			signed, err := jwt.NewWithClaims(jwt.SigningMethodHS256, tc.claims).SignedString([]byte("key"))
+			require.NoError(t, err)
+			err = m.ValidateTrustPolicyForWebIdentity(ctx, "arn:aws:iam:::role/app", signed, nil)
+			assert.Equal(t, tc.allowed, err == nil, "%s on %s: %v", name, key, err)
+		}
+	}
+}
+
 // Two accounts can have a provider for the same issuer. A role of the one does not
 // trust that of the other.
 func TestTrustPolicyNamesTheProviderOfTheAccount(t *testing.T) {
