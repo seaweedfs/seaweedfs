@@ -801,6 +801,28 @@ func (wfs *WFS) sameApartFromLink(stored, base *filer_pb.Entry) bool {
 	return proto.Equal(current, observed)
 }
 
+// takeHardLinkCount asks the filer for the link count of the file at path after
+// an unlink whose answer was lost, and its position with it. The content is no
+// newer than what is cached then, but the count is. A count set meanwhile can be
+// from before the unlink, and no event of the mount's own unlink follows: the
+// filer is asked again.
+func (wfs *WFS) takeHardLinkCount(ctx context.Context, path util.FullPath, hardLinkId []byte, ctime time.Time) {
+	for range 3 {
+		before := wfs.metaCache.LinkCountState(ctx, path, hardLinkId)
+		entry, tsNs, signature, err := filer_pb.GetEntry(ctx, wfs, path)
+		if err != nil || entry == nil || !bytes.Equal(entry.HardLinkId, hardLinkId) || tsNs == 0 && signature != 0 {
+			return
+		}
+		taken, err := wfs.metaCache.TakeHardLinkCount(ctx, path, hardLinkId, entry.HardLinkCounter, ctime, before)
+		if err != nil {
+			glog.V(4).Infof("link count of %s: %v", path, err)
+		}
+		if taken {
+			return
+		}
+	}
+}
+
 // syncHardLinkSiblings refreshes every sibling link of the given inode from
 // the filer, so their cached HardLinkCounter (and any other fields) reflect
 // the mutation. `authoritativeEntry` identifies the hard-link group;
@@ -836,6 +858,9 @@ func (wfs *WFS) syncHardLinkSiblings(ctx context.Context, inode uint64, authorit
 		}
 		if sibling, _, err := wfs.metaCache.FindEntry(ctx, p); err != nil || sibling == nil {
 			continue
+		}
+		if versionTsNs == 0 {
+			wfs.takeHardLinkCount(ctx, p, authoritativeEntry.HardLinkId, ctime)
 		}
 		// Refresh the sibling from the filer rather than stamping the cached
 		// copy: the cache may predate an in-flight event of its own, and

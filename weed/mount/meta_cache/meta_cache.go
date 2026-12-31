@@ -687,6 +687,47 @@ func (mc *MetaCache) UpdateHardLinkCount(ctx context.Context, path util.FullPath
 	return err
 }
 
+// LinkCountState tells whether a link count has been set since it was taken.
+type LinkCountState struct {
+	tsNs, commitTsNs int64
+	count            int32
+}
+
+// LinkCountState returns the state of the link count of the file hardLinkId,
+// cached under path.
+func (mc *MetaCache) LinkCountState(ctx context.Context, path util.FullPath, hardLinkId filer.HardLinkId) LinkCountState {
+	mc.Lock()
+	defer mc.Unlock()
+	return mc.linkCountStateLocked(ctx, path, hardLinkId)
+}
+
+func (mc *MetaCache) linkCountStateLocked(ctx context.Context, path util.FullPath, hardLinkId filer.HardLinkId) LinkCountState {
+	state := LinkCountState{tsNs: max(mc.hardLinkVersionFloorLocked(ctx, hardLinkId), mc.hardLinkCountTsNsLocked(ctx, hardLinkId))}
+	// a build lists into the row, and its position comes at the end
+	if row, err := mc.leveldbStore.FindEntry(ctx, path); err == nil {
+		state.commitTsNs, state.count = row.CommitTsNs, row.HardLinkCounter
+	}
+	return state
+}
+
+// TakeHardLinkCount is UpdateHardLinkCount with a count that a filer answered,
+// for a change whose position is not known. before is the LinkCountState from
+// before the filer was asked: a count set since then stays, and it returns false.
+func (mc *MetaCache) TakeHardLinkCount(ctx context.Context, path util.FullPath, hardLinkId filer.HardLinkId, count int32, ctime time.Time, before LinkCountState) (bool, error) {
+	ctx = context.WithoutCancel(ctx)
+	mc.Lock()
+	if mc.linkCountStateLocked(ctx, path, hardLinkId) != before {
+		mc.Unlock()
+		return false, nil
+	}
+	err := mc.updateHardLinkCountLocked(ctx, path, hardLinkId, count, ctime, 0)
+	mc.Unlock()
+	if err != nil {
+		mc.dropListingOfRefusedUpdate(path)
+	}
+	return true, err
+}
+
 func (mc *MetaCache) updateHardLinkCountLocked(ctx context.Context, path util.FullPath, hardLinkId filer.HardLinkId, count int32, ctime time.Time, versionTsNs int64) error {
 	if versionTsNs != 0 && mc.linksCountedSinceLocked(ctx, hardLinkId, versionTsNs+1) {
 		return nil
