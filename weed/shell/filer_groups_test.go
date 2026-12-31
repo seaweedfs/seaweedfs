@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
@@ -60,6 +61,25 @@ func TestMissingFilerGroup(t *testing.T) {
 	}
 }
 
+// A shell given a filer by its address works on the group of that filer, which
+// must not pass for the default group.
+func TestFilerGroupEnvsAskTheFilerForItsGroup(t *testing.T) {
+	g1 := string(startStubFiler(t, &stubFilerServer{filerGroup: "g1", entries: map[string]*filer_pb.Entry{}}).option.FilerAddress)
+	master := &filerGroupMaster{topology: &master_pb.TopologyInfo{}, filers: map[string]string{"g1": g1}}
+	master.leader = startFakeDiscoveryMaster(t, master)
+	env, cancel := discoveryEnv(master.leader, 3*time.Second)
+	defer cancel()
+	env.option.FilerAddress = pb.ServerAddress(g1)
+
+	envs, err := env.filerGroupEnvs(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(envs) != 1 || envs[0].FilerGroup() != "g1" {
+		t.Errorf("want one environment, of g1, got %d, the first of %q", len(envs), envs[0].FilerGroup())
+	}
+}
+
 type filerGroupMaster struct {
 	fakeDiscoveryServer
 	topology *master_pb.TopologyInfo
@@ -90,15 +110,15 @@ func TestVolumeFsckReadsEveryFilerGroup(t *testing.T) {
 	for _, key := range []types.NeedleId{1, 2, 3} {
 		ecx = append(ecx, needle_map.ToBytes(key, types.ToOffset(int64(key)*8), 10)...)
 	}
-	fileWithChunk := func(fileKey uint64) string {
-		return string(startStubFiler(t, &stubFilerServer{entries: map[string]*filer_pb.Entry{
+	fileWithChunk := func(filerGroup string, fileKey uint64) string {
+		return string(startStubFiler(t, &stubFilerServer{filerGroup: filerGroup, entries: map[string]*filer_pb.Entry{
 			"/file": {Attributes: &filer_pb.FuseAttributes{}, Chunks: []*filer_pb.FileChunk{{Fid: &filer_pb.FileId{VolumeId: 7, FileKey: fileKey}, Size: 10}}},
 		}}).option.FilerAddress)
 	}
 	node := startConfigureReplicationTestVolumeServer(t, &fsckEcTestVolumeServer{ecx: ecx})
 	node.DiskInfos[""].EcShardInfos = []*master_pb.VolumeEcShardInformationMessage{{Id: 7}}
 	_, topology := configureReplicationTestEnv(node)
-	master := &filerGroupMaster{topology: topology, filers: map[string]string{"g1": fileWithChunk(1), "g2": fileWithChunk(2)}}
+	master := &filerGroupMaster{topology: topology, filers: map[string]string{"g1": fileWithChunk("g1", 1), "g2": fileWithChunk("g2", 2)}}
 	master.leader = startFakeDiscoveryMaster(t, master)
 
 	for _, filerGroup := range []string{"g1", "g2"} {

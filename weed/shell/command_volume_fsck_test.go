@@ -128,10 +128,11 @@ type stubFilerServer struct {
 	deleted            []string
 	// volumeUrls locates volumes for LookupVolume; other volumes are not found.
 	volumeUrls map[string]string
+	filerGroup string
 }
 
 func (s *stubFilerServer) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
-	return &filer_pb.GetFilerConfigurationResponse{DirBuckets: "/buckets"}, nil
+	return &filer_pb.GetFilerConfigurationResponse{DirBuckets: "/buckets", FilerGroup: s.filerGroup}, nil
 }
 
 func (s *stubFilerServer) LookupVolume(ctx context.Context, req *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {

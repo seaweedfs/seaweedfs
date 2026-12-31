@@ -86,24 +86,38 @@ func (ce *CommandEnv) filerGroupEnvs(ctx context.Context) ([]*CommandEnv, error)
 	if err != nil {
 		return nil, fmt.Errorf("list filer groups: %w", err)
 	}
+	// The shell's own filer may be given by its address: it need not be registered,
+	// and it may be of another group than the shell was started with.
+	// Without one, do not wait for a filer to appear.
+	own := ce
+	ce.filerMu.Lock()
+	connected := ce.option.FilerAddress != ""
+	ce.filerMu.Unlock()
+	if connected {
+		err := ce.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+			resp, err := client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
+			if err == nil && resp.FilerGroup != ce.FilerGroup() {
+				own = ce.ForFilerGroup(resp.FilerGroup, ce.FilerAddress())
+			}
+			return err
+		})
+		if err != nil {
+			return nil, fmt.Errorf("filer %s: %w", ce.FilerAddress(), err)
+		}
+	}
 	seen := make(map[string]bool)
 	var envs []*CommandEnv
 	for _, node := range nodes {
-		if node.FilerGroup == ce.FilerGroup() || seen[node.FilerGroup] {
+		if node.FilerGroup == own.FilerGroup() || seen[node.FilerGroup] {
 			continue
 		}
 		seen[node.FilerGroup] = true
 		envs = append(envs, ce.ForFilerGroup(node.FilerGroup, pb.ServerAddress(node.Address)))
 	}
-	// The shell's own filer may be given by its address and not be registered.
-	// Without one, do not wait for a filer to appear.
-	ce.filerMu.Lock()
-	connected := ce.option.FilerAddress != ""
-	ce.filerMu.Unlock()
 	if connected || slices.ContainsFunc(nodes, func(node *master_pb.ListClusterNodesResponse_ClusterNode) bool {
-		return node.FilerGroup == ce.FilerGroup()
+		return node.FilerGroup == own.FilerGroup()
 	}) {
-		envs = append(envs, ce)
+		envs = append(envs, own)
 	}
 	slices.SortFunc(envs, func(a, b *CommandEnv) int { return strings.Compare(a.FilerGroup(), b.FilerGroup()) })
 	return envs, nil
