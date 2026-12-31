@@ -73,15 +73,20 @@ func (fs *FilerServer) lockLinkWrite(ctx context.Context, intention string, hard
 			release()
 		}
 	}
+	wait, cancel := filer.BoundSecondLinkWait(ctx)
+	defer cancel()
 	slices.SortFunc(hardLinkIds, bytes.Compare)
 	for _, hardLinkId := range hardLinkIds {
 		if len(hardLinkId) == 0 || filer.HoldsLink(ctx, hardLinkId) {
 			continue
 		}
 		id := string(hardLinkId)
-		lock, lockErr := fs.waitForLinkLock(ctx, intention, id)
+		lock, lockErr := fs.waitForLinkLock(wait, intention, id)
 		if lockErr != nil {
 			unlock()
+			if ctx.Err() == nil {
+				return ctx, func() {}, status.Errorf(codes.Unavailable, "%s: lock hard link while holding another: %v", intention, lockErr)
+			}
 			return ctx, func() {}, status.FromContextError(lockErr).Err()
 		}
 		unlocks = append(unlocks, func() { fs.linkLockTable.ReleaseLock(id, lock) })
@@ -150,6 +155,24 @@ func (fs *FilerServer) lockWrittenLink(ctx context.Context, intention string, ha
 		return ctx, func() {}, nil
 	}
 	return fs.lockLinksAt(ctx, intention, hardLinkId, path)
+}
+
+// findEntryLockingLink looks up the entry at path for a write made from it. A
+// hard-linked one is returned as it is once its file is locked, until unlock,
+// for what is done with held. The caller holds the path lock.
+func (fs *FilerServer) findEntryLockingLink(ctx context.Context, intention string, path util.FullPath) (held context.Context, entry *filer.Entry, unlock func(), err error) {
+	entry, err = fs.filer.FindEntry(ctx, path)
+	for err == nil && len(entry.HardLinkId) > 0 && !filer.HoldsLink(ctx, entry.HardLinkId) {
+		hardLinkId := entry.HardLinkId
+		if held, unlock, err = fs.lockLinkWrite(ctx, intention, hardLinkId); err != nil {
+			break
+		}
+		if entry, err = fs.filer.FindEntryWithoutRemoteFetch(held, path); err == nil && bytes.Equal(entry.HardLinkId, hardLinkId) {
+			return held, entry, unlock, nil
+		}
+		unlock() // another filer has put another file there, or removed it
+	}
+	return ctx, entry, func() {}, err
 }
 
 func (fs *FilerServer) AtomicRenameEntry(ctx context.Context, req *filer_pb.AtomicRenameEntryRequest) (*filer_pb.AtomicRenameEntryResponse, error) {

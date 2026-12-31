@@ -1535,13 +1535,14 @@ func (fs *FilerServer) applyObjectMutation(ctx context.Context, m *filer_pb.Obje
 
 	case filer_pb.ObjectMutation_PATCH_EXTENDED:
 		fullpath := util.NewFullPath(m.Directory, m.Name)
-		oldEntry, err := fs.filer.FindEntry(ctx, fullpath)
+		ctx, oldEntry, unlockLink, err := fs.findEntryLockingLink(ctx, "ObjectTransaction", fullpath)
 		if err == filer_pb.ErrNotFound {
 			return nil, nil
 		}
 		if err != nil {
 			return nil, err
 		}
+		defer unlockLink()
 		newEntry := patchedEntry(oldEntry, m)
 		fs.filer.StampEntryCommitTsNs(newEntry)
 		if err := fs.filer.UpdateEntry(ctx, oldEntry, newEntry, fromOtherCluster); err != nil {
