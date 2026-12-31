@@ -7168,6 +7168,7 @@ impl Volume {
                     .is_ok()
                     && !old_needle.has_ttl()
                     && !new_needle.has_ttl()
+                    && old_needle.id == new_needle.id
                     && old_needle.cookie == new_needle.cookie
                     && old_needle.checksum == new_needle.checksum
                     && old_needle.data == new_needle.data
@@ -13817,25 +13818,29 @@ mod tests {
             };
             let (offset, size) = indexed();
             let mut record = v.read_needle_blob(offset, size).unwrap();
-            prepare(&v, &mut record, &|at| {
+            let flip = |at| {
                 let at = indexed().0 as usize + at;
                 let dat = v.file_name(".dat");
                 let byte = std::fs::read(&dat).unwrap()[at];
                 let mut dat = OpenOptions::new().write(true).open(dat).unwrap();
                 dat.seek(SeekFrom::Start(at as u64)).unwrap();
                 dat.write_all(&[byte ^ 1]).unwrap();
-            });
-            let before = indexed();
-
-            let repaired = v.repair_needle(NeedleId(1), &record, size);
+            };
             if refused.is_empty() {
-                repaired.unwrap_or_else(|e| panic!("{name}: {e}"));
-                let mut n = needle(b"");
-                v.read_needle(&mut n).unwrap();
-                assert_eq!(n.data, content, "{name}");
+                for write in [Volume::repair_needle, Volume::write_needle_blob_and_index] {
+                    prepare(&v, &mut record, &flip);
+                    write(&v, NeedleId(1), &record, size).unwrap_or_else(|e| panic!("{name}: {e}"));
+                    let (offset, size) = indexed();
+                    let written = v.read_needle_blob(offset, size).unwrap();
+                    let mut n = Needle::default();
+                    n.read_bytes(&written, offset, size, v.version()).unwrap();
+                    assert_eq!((n.id, &n.data[..]), (NeedleId(1), &content[..]), "{name}");
+                }
                 continue;
             }
-            match repaired {
+            prepare(&v, &mut record, &flip);
+            let before = indexed();
+            match v.repair_needle(NeedleId(1), &record, size) {
                 Err(VolumeError::NotRepaired(why)) if why.contains(refused) => {}
                 other => panic!("{name}: got {other:?}, want it refused: {refused}"),
             }

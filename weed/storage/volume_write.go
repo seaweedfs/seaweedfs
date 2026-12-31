@@ -1102,7 +1102,7 @@ func (v *Volume) writeNeedleBlob(needleId NeedleId, needleBlob []byte, size Size
 		if err == nil {
 			newNeedle := new(needle.Needle)
 			err = newNeedle.ReadBytes(needleBlob, nv.Offset.ToActualOffset(), size, v.Version())
-			if err == nil && !oldNeedle.HasTtl() && !newNeedle.HasTtl() && oldNeedle.Cookie == newNeedle.Cookie && oldNeedle.Checksum == newNeedle.Checksum && bytes.Equal(oldNeedle.Data, newNeedle.Data) {
+			if err == nil && !oldNeedle.HasTtl() && !newNeedle.HasTtl() && oldNeedle.Id == newNeedle.Id && oldNeedle.Cookie == newNeedle.Cookie && oldNeedle.Checksum == newNeedle.Checksum && bytes.Equal(oldNeedle.Data, newNeedle.Data) {
 				glog.V(0).Infof("needle %v already exists", needleId)
 				return nil
 			}

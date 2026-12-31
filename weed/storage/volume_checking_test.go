@@ -939,7 +939,7 @@ func TestRepairNeedle(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			tc.prepare(t, v, record, func(at int) {
+			flip := func(at int) {
 				nv, _ := v.nm.Get(1)
 				b := make([]byte, 1)
 				if _, err := v.DataBackend.ReadAt(b, nv.Offset.ToActualOffset()+int64(at)); err != nil {
@@ -948,11 +948,12 @@ func TestRepairNeedle(t *testing.T) {
 				if _, err := v.DataBackend.WriteAt([]byte{b[0] ^ 1}, nv.Offset.ToActualOffset()+int64(at)); err != nil {
 					t.Fatal(err)
 				}
-			})
-			before, _ := v.nm.Get(1)
+			}
 
-			err = v.RepairNeedle(1, record, n.Size)
 			if tc.refused != "" {
+				tc.prepare(t, v, record, flip)
+				before, _ := v.nm.Get(1)
+				err = v.RepairNeedle(1, record, n.Size)
 				if !errors.Is(err, ErrNotRepaired) || !strings.Contains(err.Error(), tc.refused) {
 					t.Errorf("got %v, want it refused: %s", err, tc.refused)
 				}
@@ -961,12 +962,16 @@ func TestRepairNeedle(t *testing.T) {
 				}
 				return
 			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			read := &needle.Needle{Id: 1}
-			if _, err := v.readNeedle(read, nil, nil); err != nil || string(read.Data) != content {
-				t.Errorf("read %q, %v", read.Data, err)
+			for name, write := range map[string]func(types.NeedleId, []byte, types.Size) error{"repair": v.RepairNeedle, "write": v.WriteNeedleBlob} {
+				tc.prepare(t, v, record, flip)
+				if err := write(1, record, n.Size); err != nil {
+					t.Fatalf("%s: %v", name, err)
+				}
+				nv, _ := v.nm.Get(1)
+				read := new(needle.Needle)
+				if err := read.ReadData(v.DataBackend, nv.Offset.ToActualOffset(), nv.Size, v.Version()); err != nil || read.Id != 1 || string(read.Data) != content {
+					t.Errorf("%s: read needle %v, %q, %v", name, read.Id, read.Data, err)
+				}
 			}
 		})
 	}
