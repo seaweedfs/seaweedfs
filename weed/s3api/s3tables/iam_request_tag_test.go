@@ -22,7 +22,7 @@ func (a policyEngineAuthorizer) IsActionAllowed(ctx context.Context, req *integr
 		Action:         req.Action,
 		Resource:       req.Resource,
 		RequestContext: req.RequestContext,
-	}, req.PolicyNames)
+	}, req.PolicyNames, nil)
 	if err != nil {
 		return false, err
 	}

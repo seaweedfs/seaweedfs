@@ -36,7 +36,7 @@ func TestNotResourceDenyOverridesAllow(t *testing.T) {
 			Action:         "s3:PutObject",
 			Resource:       resource,
 			RequestContext: map[string]interface{}{},
-		}, []string{"allow", "deny"})
+		}, []string{"allow", "deny"}, nil)
 		if err != nil {
 			t.Fatalf("evaluate %s: %v", resource, err)
 		}

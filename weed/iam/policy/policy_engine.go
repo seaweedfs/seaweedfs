@@ -432,14 +432,9 @@ func (e *PolicyEngine) StoreType() string {
 	return e.config.StoreType
 }
 
-// Evaluate evaluates policies against a request context (filerAddress ignored for memory stores)
-func (e *PolicyEngine) Evaluate(ctx context.Context, filerAddress string, evalCtx *EvaluationContext, policyNames []string) (*EvaluationResult, error) {
-	return e.EvaluateWithInline(ctx, filerAddress, evalCtx, policyNames, nil)
-}
-
-// EvaluateWithInline is Evaluate for a principal that has the policies in inline,
-// by name, besides those stored under policyNames.
-func (e *PolicyEngine) EvaluateWithInline(ctx context.Context, filerAddress string, evalCtx *EvaluationContext, policyNames []string, inline map[string]*PolicyDocument) (*EvaluationResult, error) {
+// Evaluate evaluates policies against a request context (filerAddress ignored for memory stores):
+// those stored under policyNames, and those that only the principal has, in inline by name.
+func (e *PolicyEngine) Evaluate(ctx context.Context, filerAddress string, evalCtx *EvaluationContext, policyNames []string, inline map[string]*PolicyDocument) (*EvaluationResult, error) {
 	if !e.initialized {
 		return nil, fmt.Errorf("policy engine not initialized")
 	}

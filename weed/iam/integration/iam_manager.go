@@ -1781,7 +1781,7 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 			policies = append(copied, bucketPolicyName)
 		}
 
-		baseResult, err = m.policyEngine.EvaluateWithInline(ctx, "", evalCtx, policies, role.inlinePolicies())
+		baseResult, err = m.policyEngine.Evaluate(ctx, "", evalCtx, policies, role.inlinePolicies())
 		if err != nil {
 			return false, fmt.Errorf("policy evaluation failed: %w", err)
 		}
@@ -1929,7 +1929,7 @@ func (m *IAMManager) IsPrincipalActionExplicitlyDenied(ctx context.Context, prin
 	// Base policies: the caller's attached identity policies, or for a chained
 	// caller the assumed role's attached and inline policies.
 	if inline := role.inlinePolicies(); len(policyNames) > 0 || len(inline) > 0 {
-		result, err := m.policyEngine.EvaluateWithInline(ctx, "", evalCtx, policyNames, inline)
+		result, err := m.policyEngine.Evaluate(ctx, "", evalCtx, policyNames, inline)
 		if err != nil {
 			return false, fmt.Errorf("policy evaluation failed: %w", err)
 		}
