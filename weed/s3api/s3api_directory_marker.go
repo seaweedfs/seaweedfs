@@ -941,7 +941,7 @@ func (s3a *S3ApiServer) writeDirectoryMarker(r *http.Request, bucket, object, di
 			// Whether this attempt stored its marker is settled before the next one
 			// reads the pointer, which can be the one of a newer version by then.
 			stored, readErr := s3a.getObjectScopedEntryRoutedByKey(bucket, strings.TrimSuffix(object, "/"), dir, name)
-			if readErr == nil && isSentDirectoryMarker(stored, []*filer_pb.Entry{marker}) {
+			if readErr == nil && stored.GetAttributes().GetMtime() == now && isSentDirectoryMarker(stored, []*filer_pb.Entry{marker}) {
 				err = nil
 				break
 			}
@@ -998,13 +998,13 @@ func (s3a *S3ApiServer) directoryMarkerWriteError(r *http.Request, err error, bu
 }
 
 // isSentDirectoryMarker reports whether stored is the marker one of the creates
-// in sent wrote, with the same time, body and metadata.
+// in sent wrote, with the same body and metadata.
 func isSentDirectoryMarker(stored *filer_pb.Entry, sent []*filer_pb.Entry) bool {
 	if !isDirectoryMarkerEntry(stored) {
 		return false
 	}
 	for _, entry := range sent {
-		if stored.GetAttributes().GetMtime() == entry.GetAttributes().GetMtime() && bytes.Equal(stored.Content, entry.Content) && stored.GetAttributes().GetMime() == entry.GetAttributes().GetMime() &&
+		if bytes.Equal(stored.Content, entry.Content) && stored.GetAttributes().GetMime() == entry.GetAttributes().GetMime() &&
 			maps.EqualFunc(stored.Extended, entry.Extended, bytes.Equal) {
 			return true
 		}

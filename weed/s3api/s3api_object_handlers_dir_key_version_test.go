@@ -568,6 +568,42 @@ func TestPutOfALockedMarkerLeavesAVersionStoredAfterALostAnswer(t *testing.T) {
 	require.Equal(t, "small", null.Body.String())
 }
 
+// A mount changes the time of a directory when it adds a child. The PUT still knows its
+// own marker, whether the filer finished the transaction or stopped after the marker.
+func TestPutOfALockedMarkerInADirectoryChangedAfterALostAnswer(t *testing.T) {
+	for name, stopped := range map[string]bool{"finished": false, "stopped after the marker": true} {
+		t.Run(name, func(t *testing.T) {
+			s3a, f := newVersionedDirKeyServer(t)
+			putDirKeyBody(t, s3a, "dir/", largeBody(2200))
+			lockDirKeyBucket(s3a)
+			once := false
+			f.mu.Lock()
+			f.txnCheck = func(req *filer_pb.ObjectTransactionRequest) {
+				f.txnErr, f.txnNoApply = nil, false
+				if once || !req.Mutations[0].GetEntry().GetIsDirectory() {
+					return
+				}
+				f.txnErr, f.txnNoApply = status.Error(codes.DeadlineExceeded, "no answer"), stopped
+				if stopped {
+					f.entries["/buckets/b/dir"] = proto.Clone(req.Mutations[0].Entry).(*filer_pb.Entry)
+				}
+			}
+			f.afterTxn = func(req *filer_pb.ObjectTransactionRequest) {
+				if !once && req.Mutations[0].GetEntry().GetIsDirectory() {
+					once = true
+					f.mu.Lock()
+					f.entries["/buckets/b/dir"].Attributes.Mtime += 5
+					f.mu.Unlock()
+				}
+			}
+			f.mu.Unlock()
+			putDirKeyBody(t, s3a, "dir/", "small")
+			require.True(t, once)
+			requireDirKeyReads(t, s3a, "dir/", "", "small", "")
+		})
+	}
+}
+
 // The first attempt stored nothing, a version was stored next, and the attempt that
 // went over it stopped after its marker. Both answers were lost.
 func TestPutOfALockedMarkerAfterTwoLostAnswers(t *testing.T) {
