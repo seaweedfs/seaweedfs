@@ -794,6 +794,21 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 		return resp, nil
 	}
 
+	// A linked file put over a name of another takes both files' locks, in the
+	// order every such write does: before the conditions take that of the other.
+	for _, m := range req.Mutations {
+		if m.Type != filer_pb.ObjectMutation_PUT || len(m.GetEntry().GetHardLinkId()) == 0 {
+			continue
+		}
+		var unlockLinks func()
+		var err error
+		if ctx, unlockLinks, err = fs.lockWrittenLink(ctx, "ObjectTransaction", m.Entry.HardLinkId, util.NewFullPath(m.Directory, m.Entry.Name)); err != nil {
+			return nil, err
+		}
+		defer unlockLinks()
+		break
+	}
+
 	resp := &filer_pb.ObjectTransactionResponse{}
 	// Outcomes are replayed rather than re-run: a mutation error may follow a
 	// partial apply, and a retry that re-runs could write the stale mutation

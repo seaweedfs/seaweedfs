@@ -438,40 +438,74 @@ func TestRenamesOfTwoLinkedFilesOverEachOther(t *testing.T) {
 	}
 }
 
-// Two creates that each put a linked file over a name of the other: both files
-// are counted right, whichever comes first.
+// Two writes that each put a linked file over a name of the other: both files
+// are counted right, whichever comes first, and neither waits for ever.
 func TestLinkedFilesWrittenOverEachOther(t *testing.T) {
-	h := newLinkingFilers(t, newMapStore(t))
-	for range 20 {
-		one, two := h.newRound(), h.newRound()
-		var wg sync.WaitGroup
-		began := time.Now()
-		for _, write := range []struct {
-			addr       pb.ServerAddress
-			file, over *linkedRound
-		}{{h.addrA, one, two}, {h.addrB, two, one}} {
-			entry, err := write.file.lookup(write.addr, "x")
-			if err != nil {
-				t.Fatal(err)
+	exists := &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_EXISTS}}}
+	transact := func(over *linkedRound, addr pb.ServerAddress, condition *filer_pb.WriteCondition, put *filer_pb.ObjectMutation) error {
+		put.Type, put.Directory = filer_pb.ObjectMutation_PUT, over.dir
+		return over.call(addr, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+			resp, err := client.ObjectTransaction(ctx, &filer_pb.ObjectTransactionRequest{
+				LockKey: string(util.NewFullPath(over.dir, put.Entry.Name)), Condition: condition, Mutations: []*filer_pb.ObjectMutation{put},
+			})
+			if err == nil && resp.GetError() != "" {
+				err = errors.New(resp.GetError())
 			}
-			entry.Name = "y"
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				if err := write.over.create(write.addr, entry, false); err != nil {
-					t.Errorf("write %s/x over %s/y: %v", write.file.dir, write.over.dir, err)
-				}
-			}()
-		}
-		wg.Wait()
-		for _, r := range []*linkedRound{one, two} {
-			if count := r.recordedCount(); count != 2 {
-				t.Fatalf("%s has two names, its record counts %d", r.dir, count)
+			return err
+		})
+	}
+	for _, tc := range []struct {
+		name  string
+		write func(over *linkedRound, addr pb.ServerAddress, entry *filer_pb.Entry) error
+	}{
+		{"create", func(over *linkedRound, addr pb.ServerAddress, entry *filer_pb.Entry) error {
+			return over.create(addr, entry, false)
+		}},
+		{"transaction with a condition", func(over *linkedRound, addr pb.ServerAddress, entry *filer_pb.Entry) error {
+			return transact(over, addr, exists, &filer_pb.ObjectMutation{Entry: entry})
+		}},
+		{"mutation with a condition", func(over *linkedRound, addr pb.ServerAddress, entry *filer_pb.Entry) error {
+			return transact(over, addr, nil, &filer_pb.ObjectMutation{Entry: entry, Condition: exists})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newLinkingFilers(t, newMapStore(t))
+			for range 20 {
+				writeLinkedFilesOverEachOther(t, h, tc.write)
 			}
+		})
+	}
+}
+
+func writeLinkedFilesOverEachOther(t *testing.T, h *linkingFilers, write func(over *linkedRound, addr pb.ServerAddress, entry *filer_pb.Entry) error) {
+	one, two := h.newRound(), h.newRound()
+	var wg sync.WaitGroup
+	began := time.Now()
+	for _, w := range []struct {
+		addr       pb.ServerAddress
+		file, over *linkedRound
+	}{{h.addrA, one, two}, {h.addrB, two, one}} {
+		entry, err := w.file.lookup(w.addr, "x")
+		if err != nil {
+			t.Fatal(err)
 		}
-		if took := time.Since(began); took > 5*time.Second {
-			t.Fatalf("the two writes waited for each other for %v", took)
+		entry.Name = "y"
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := write(w.over, w.addr, entry); err != nil {
+				t.Errorf("write %s/x over %s/y: %v", w.file.dir, w.over.dir, err)
+			}
+		}()
+	}
+	wg.Wait()
+	for _, r := range []*linkedRound{one, two} {
+		if count := r.recordedCount(); count != 2 {
+			t.Fatalf("%s has two names, its record counts %d", r.dir, count)
 		}
+	}
+	if took := time.Since(began); took > 5*time.Second {
+		t.Fatalf("the two writes waited for each other for %v", took)
 	}
 }
 
