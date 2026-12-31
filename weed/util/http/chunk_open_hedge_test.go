@@ -111,15 +111,20 @@ func TestOpenChunkKeepsOneOfTwoAnswers(t *testing.T) {
 				servers[i].wait(r)
 			})
 		}
-		abandoned := func() int32 { return servers[0].abandoned.Load() + servers[1].abandoned.Load() }
+		// a request can be given up before it gets to its server
+		open := func() int32 {
+			abandoned := servers[0].abandoned.Load() + servers[1].abandoned.Load()
+			return servers[0].requests.Load() + servers[1].requests.Load() - abandoned
+		}
 
 		resp, _, err := openFrom(context.Background(), servers[0].url(), servers[1].url())
 		if err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, "the other request to be given up", func() bool { return abandoned() == 1 })
+		t.Cleanup(func() { resp.Body.Close() }) // or a server waits for it without end
+		waitFor(t, "the other request to be given up", func() bool { return open() == 1 })
 		resp.Body.Close()
-		waitFor(t, "the request to end with its body", func() bool { return abandoned() == 2 })
+		waitFor(t, "the request to end with its body", func() bool { return open() == 0 })
 	}
 }
 
