@@ -176,8 +176,8 @@ func TestReadUrlAsStreamReportsAbortPastChunkSize(t *testing.T) {
 	if err == nil || !retryable {
 		t.Fatalf("aborted response read as retryable=%v err=%v, want a retryable error", retryable, err)
 	}
-	if got != 100 {
-		t.Fatalf("delivered %d bytes, want 100", got)
+	if got >= 100 {
+		t.Fatalf("delivered all %d bytes of a chunk whose checksum may be wrong", got)
 	}
 }
 

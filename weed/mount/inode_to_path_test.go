@@ -331,7 +331,7 @@ func TestLookupDropsNameAnotherFileTook(t *testing.T) {
 		t.Fatalf("a listed plain entry got inode %d, want %d", got, inode)
 	}
 	references := table.inode2path[inode].nlookup
-	if got := table.LookupListed("/x", 2, false, false, 77, 0, 0); got != inode || table.inode2path[inode].nlookup != references+1 {
+	if got := table.LookupListed(0, "/x", 2, false, false, 77, 0, 0); got != inode || table.inode2path[inode].nlookup != references+1 {
 		t.Fatalf("a listed plain entry got inode %d with %d references, want %d with %d", got, table.inode2path[got].nlookup, inode, references+1)
 	}
 	got := table.Lookup("/x", 2, false, false, 77, true)

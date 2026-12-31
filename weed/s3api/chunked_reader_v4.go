@@ -21,8 +21,10 @@ package s3api
 import (
 	"bufio"
 	"bytes"
+	"crypto/md5"
 	"crypto/sha1"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -37,8 +39,10 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 
+	"github.com/cespare/xxhash/v2"
 	"github.com/dustin/go-humanize"
 	"github.com/minio/crc64nvme"
+	"github.com/zeebo/xxh3"
 )
 
 // calculateSeedSignature - Calculate seed signature in accordance with
@@ -125,7 +129,7 @@ func (iam *IdentityAccessManagement) newChunkedReader(req *http.Request) (io.Rea
 		glog.V(3).Infof("error extracting checksum algorithm: %v", err)
 		return nil, s3err.ErrInvalidRequest
 	}
-	if checksumAlgorithm == ChecksumAlgorithmSHA1 && fips140Enforced() {
+	if checksumAlgorithm.refusedByFips140() {
 		return nil, s3err.ErrNotImplemented
 	}
 
@@ -151,22 +155,13 @@ func (iam *IdentityAccessManagement) newChunkedReader(req *http.Request) (io.Rea
 func extractChecksumAlgorithm(amzTrailerHeader string) (ChecksumAlgorithm, error) {
 	// Extract checksum algorithm from the x-amz-trailer header.
 	amzTrailerHeader = strings.ToLower(strings.TrimSpace(amzTrailerHeader))
-	switch amzTrailerHeader {
-	case "x-amz-checksum-crc32":
-		return ChecksumAlgorithmCRC32, nil
-	case "x-amz-checksum-crc32c":
-		return ChecksumAlgorithmCRC32C, nil
-	case "x-amz-checksum-crc64nvme":
-		return ChecksumAlgorithmCRC64NVMe, nil
-	case "x-amz-checksum-sha1":
-		return ChecksumAlgorithmSHA1, nil
-	case "x-amz-checksum-sha256":
-		return ChecksumAlgorithmSHA256, nil
-	case "":
+	if amzTrailerHeader == "" {
 		return ChecksumAlgorithmNone, nil
-	default:
-		return ChecksumAlgorithmNone, errors.New("unsupported checksum algorithm '" + amzTrailerHeader + "'")
 	}
+	if m, ok := trailerToChecksumAlgorithm[amzTrailerHeader]; ok {
+		return m.alg, nil
+	}
+	return ChecksumAlgorithmNone, errors.New("unsupported checksum algorithm '" + amzTrailerHeader + "'")
 }
 
 // Represents the overall state that is required for decoding a
@@ -646,7 +641,17 @@ const (
 	ChecksumAlgorithmCRC64NVMe
 	ChecksumAlgorithmSHA1
 	ChecksumAlgorithmSHA256
+	ChecksumAlgorithmSHA512
+	ChecksumAlgorithmMD5
+	ChecksumAlgorithmXXHASH64
+	ChecksumAlgorithmXXHASH3
+	ChecksumAlgorithmXXHASH128
 )
+
+// refusedByFips140 reports whether fips140=only does not allow the algorithm.
+func (ca ChecksumAlgorithm) refusedByFips140() bool {
+	return (ca == ChecksumAlgorithmSHA1 || ca == ChecksumAlgorithmMD5) && fips140Enforced()
+}
 
 func (ca ChecksumAlgorithm) String() string {
 	switch ca {
@@ -662,8 +667,28 @@ func (ca ChecksumAlgorithm) String() string {
 		return "x-amz-checksum-sha1"
 	case ChecksumAlgorithmSHA256:
 		return "x-amz-checksum-sha256"
+	case ChecksumAlgorithmSHA512:
+		return "x-amz-checksum-sha512"
+	case ChecksumAlgorithmMD5:
+		return "x-amz-checksum-md5"
+	case ChecksumAlgorithmXXHASH64:
+		return "x-amz-checksum-xxhash64"
+	case ChecksumAlgorithmXXHASH3:
+		return "x-amz-checksum-xxhash3"
+	case ChecksumAlgorithmXXHASH128:
+		return "x-amz-checksum-xxhash128"
 	}
 	return ""
+}
+
+// xxh128 is XXH3 with its result of 128 bits.
+type xxh128 struct{ *xxh3.Hasher }
+
+func (h xxh128) Size() int { return 16 }
+
+func (h xxh128) Sum(b []byte) []byte {
+	sum := h.Sum128().Bytes()
+	return append(b, sum[:]...)
 }
 
 // getCheckSumWriter - get checksum writer.
@@ -679,6 +704,16 @@ func getCheckSumWriter(checksumAlgorithm ChecksumAlgorithm) hash.Hash {
 		return sha1.New()
 	case ChecksumAlgorithmSHA256:
 		return sha256.New()
+	case ChecksumAlgorithmSHA512:
+		return sha512.New()
+	case ChecksumAlgorithmMD5:
+		return md5.New()
+	case ChecksumAlgorithmXXHASH64:
+		return xxhash.New()
+	case ChecksumAlgorithmXXHASH3:
+		return xxh3.New()
+	case ChecksumAlgorithmXXHASH128:
+		return xxh128{xxh3.New()}
 	}
 	return nil
 }

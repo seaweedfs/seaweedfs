@@ -237,7 +237,7 @@ func (s3a *S3ApiServer) authorizeArchiveRead(r *http.Request, bucket, archive, v
 	if s3a.iam == nil || !s3a.iam.isEnabled() {
 		return s3err.ErrNone
 	}
-	if s3a.iam.isAnonymousRequest(r) {
+	if isAnonymousObjectRead(r) || s3a.iam.isAnonymousRequest(r) {
 		return s3a.authorizeAnonymousObjectRead(r, bucket, archive, entry.Extended)
 	}
 	// Tag conditions are decided on the entry that is served, not on one looked

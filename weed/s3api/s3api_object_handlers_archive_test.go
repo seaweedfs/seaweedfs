@@ -246,6 +246,33 @@ func TestAnonymousReadOfArchiveMemberNeedsBothKeys(t *testing.T) {
 	}
 }
 
+// The ACL of a public archive names callers with credentials too, unless the
+// permission boundary of theirs leaves the archive out.
+func TestSignedReadOfPublicArchiveMember(t *testing.T) {
+	s3a, f := signedArchiveServer(t, `{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::another-bucket/*"}`)
+	f.mu.Lock()
+	f.entries["/buckets/"+identityTagBucket+"/a.zip"].Extended[s3_constants.ExtAmzAclKey] = anonymousReadGrant("READ")
+	f.mu.Unlock()
+	reader := s3a.iam.lookupByIdentityName("reader")
+	for _, tc := range []struct {
+		name     string
+		boundary []Action
+		allowed  bool
+	}{
+		{"no boundary", nil, true},
+		{"boundary with the archive", []Action{"Read:" + identityTagBucket + "/a.zip*"}, true},
+		{"boundary with the member only", []Action{"Read:" + identityTagBucket + "/a.zip/*"}, false},
+		{"boundary without reads", []Action{s3_constants.ACTION_WRITE}, false},
+	} {
+		reader.permissionBoundary = tc.boundary
+		w := httptest.NewRecorder()
+		s3a.AuthWithPublicRead(s3a.GetObjectHandler, s3_constants.ACTION_READ)(w, identityTagRequest(t, http.MethodGet, "a.zip/x?extract=zip"))
+		if (w.Code == http.StatusOK) != tc.allowed || tc.allowed && w.Body.String() != "1" {
+			t.Errorf("%s: %d %q", tc.name, w.Code, w.Body)
+		}
+	}
+}
+
 func TestListInsideArchive(t *testing.T) {
 	s3a, filerImpl := newArchiveTestServer(t, map[string][]byte{
 		"a.zip": makeZipArchive(t, map[string]string{"1": "x", "d/1": "x", "d/2": "xy", "d/s/3": "x", "e/1": "x", "z z": "x"}),

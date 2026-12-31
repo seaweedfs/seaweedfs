@@ -13,13 +13,19 @@ import (
 
 func render(t *testing.T, settings ...string) (string, []map[string]interface{}) {
 	t.Helper()
-	if _, err := exec.LookPath("helm"); err != nil {
-		t.Skip("helm is not installed")
-	}
-	args := []string{"template", "vector-test", ".."}
+	var args []string
 	for _, setting := range settings {
 		args = append(args, "--set", setting)
 	}
+	return renderWithArgs(t, args...)
+}
+
+func renderWithArgs(t *testing.T, flags ...string) (string, []map[string]interface{}) {
+	t.Helper()
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+	args := append([]string{"template", "vector-test", ".."}, flags...)
 	output, err := exec.Command("helm", args...).CombinedOutput()
 	if err != nil {
 		t.Fatalf("helm: %v\n%s", err, output)

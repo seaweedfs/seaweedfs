@@ -45,13 +45,11 @@ type Option struct {
 	filerIndex int32 // align memory for atomic read/write
 	// Takeover is set for a process that takes a live mount over from another
 	// one: it gets cache directories of its own.
-	Takeover                    bool
-	FilerAddresses              []pb.ServerAddress
-	MountDirectory              string
-	FilerBucketsPath            string
-	GrpcDialOption              grpc.DialOption
-	FilerSigningKey             security.SigningKey
-	FilerSigningExpiresAfterSec int
+	Takeover         bool
+	FilerAddresses   []pb.ServerAddress
+	MountDirectory   string
+	FilerBucketsPath string
+	GrpcDialOption   grpc.DialOption
 	// FilerTokenSource, when set, authorizes every filer gRPC call, stream
 	// opening and subscription of this mount; nil keeps the connection's own
 	// credentials. It is never sent to master, volume or peer mount services.
@@ -1534,6 +1532,9 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 		// A create or an open put a handle on the inode since: whether the
 		// event is about its file is for the handle to tell.
 		handled, replacedInode, detached = wfs.invalidateOpenFileHandle(invalidation)
+	}
+	if invalidation.RenamedTo != "" && invalidation.WasDirectory {
+		wfs.followDirectories()
 	}
 	if !handled && invalidation.RenamedTo == "" && len(invalidation.LiveHardLinkId) > 0 {
 		// Otherwise the next open by nodeid resolves to the deleted name. It
