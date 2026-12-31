@@ -304,6 +304,9 @@ func TestProcedureStartInsideTheBarrierWaitIsReGranted(t *testing.T) {
 		if !last.IsZero() || asked < 50*time.Second || try == 3 {
 			break
 		}
+		if ready[0].Sub(stopped) < asked {
+			t.Fatalf("the returning holder served %v after the stop and first asked for its lease %v after it: it served without a lease", ready[0].Sub(stopped), asked)
+		}
 		// A slow disk held up its start.
 		t.Logf("the returning holder first asked for its lease %v after the stop, which can be past the barrier: trying again", asked)
 	}
