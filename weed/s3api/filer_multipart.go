@@ -979,11 +979,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 					copySSEHeadersFromFirstPart(versionEntry, firstPartEntry, "versioned")
 				}
 				applyMultipartSSES3HeadersFromUploadEntry(versionEntry, completionState.sses3Info)
-				if completionState.pentry.Attributes != nil && completionState.pentry.Attributes.Mime != "" {
-					versionEntry.Attributes.Mime = completionState.pentry.Attributes.Mime
-				} else if completionState.mime != "" {
-					versionEntry.Attributes.Mime = completionState.mime
-				}
+				setContentType(versionEntry, *input.Key, completionState.mime)
 				versionEntry.Attributes.FileMode = s3a.resolveMultipartFileMode(completionState.pentry)
 				versionEntry.Attributes.FileSize = uint64(completionState.offset)
 				versionEntry.Attributes.Mtime = versionMtime
@@ -1125,11 +1121,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 						entry.Extended[s3_constants.ExtChecksumType] = []byte(completionState.checksumType)
 					}
 				}
-				if completionState.pentry.Attributes != nil && completionState.pentry.Attributes.Mime != "" {
-					entry.Attributes.Mime = completionState.pentry.Attributes.Mime
-				} else if completionState.mime != "" {
-					entry.Attributes.Mime = completionState.mime
-				}
+				setContentType(entry, *input.Key, completionState.mime)
 				entry.Attributes.FileMode = s3a.resolveMultipartFileMode(completionState.pentry)
 				entry.Attributes.FileSize = uint64(completionState.offset)
 				completedEntry = entry
@@ -1229,11 +1221,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 					entry.Extended[s3_constants.ExtChecksumType] = []byte(completionState.checksumType)
 				}
 			}
-			if completionState.pentry.Attributes != nil && completionState.pentry.Attributes.Mime != "" {
-				entry.Attributes.Mime = completionState.pentry.Attributes.Mime
-			} else if completionState.mime != "" {
-				entry.Attributes.Mime = completionState.mime
-			}
+			setContentType(entry, *input.Key, completionState.mime)
 			entry.Attributes.FileMode = s3a.resolveMultipartFileMode(completionState.pentry)
 			entry.Attributes.FileSize = uint64(completionState.offset)
 			// Set TTL-based S3 expiry (modification time)

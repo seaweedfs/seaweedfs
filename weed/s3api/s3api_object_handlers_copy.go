@@ -60,6 +60,15 @@ var copyReplaceSystemHeaders = []string{
 	"Expires",
 }
 
+// copySourceContentType is the type that readers get for the source of a copy, which its
+// copy has as well. A symlink is one in the copy, too, and needs no type.
+func copySourceContentType(entry *filer_pb.Entry) string {
+	if os.FileMode(entry.GetAttributes().GetFileMode())&os.ModeSymlink != 0 {
+		return entry.GetAttributes().GetMime()
+	}
+	return objectContentType(entry)
+}
+
 func resolveDestinationMime(reqHeader http.Header, sourceMime string, replaceMeta bool) string {
 	if replaceMeta {
 		if ct := reqHeader.Get("Content-Type"); ct != "" {
@@ -522,7 +531,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 			if updatedEntry.Attributes == nil {
 				updatedEntry.Attributes = &filer_pb.FuseAttributes{}
 			}
-			updatedEntry.Attributes.Mime = resolveDestinationMime(r.Header, currentEntry.GetAttributes().GetMime(), replaceMeta)
+			setContentType(updatedEntry, dstObject, resolveDestinationMime(r.Header, copySourceContentType(currentEntry), replaceMeta))
 			updatedEntry.Attributes.FileMode = fileMode
 			if updatedEntry.IsDirectory {
 				updatedEntry.Attributes.FileMode |= uint32(os.ModeDir)
@@ -720,13 +729,13 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 			FileSize: entry.Attributes.FileSize,
 			Mtime:    t.Unix(),
 			Crtime:   entry.Attributes.Crtime,
-			Mime:     resolveDestinationMime(r.Header, entry.Attributes.Mime, replaceMeta),
 			FileMode: s3a.resolveFileMode(r),
 			Uid:      filer_pb.OS_UID,
 			Gid:      filer_pb.OS_GID,
 		},
 		Extended: dstMeta.Extended,
 	}
+	setContentType(dstEntry, dstObject, resolveDestinationMime(r.Header, copySourceContentType(entry), replaceMeta))
 	keepSymlink(dstEntry.Attributes, entry.Attributes)
 
 	// For zero-size files or files without chunks, handle inline content
