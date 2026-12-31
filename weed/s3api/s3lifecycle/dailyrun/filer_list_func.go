@@ -190,7 +190,7 @@ func walkBucketTree(ctx context.Context, client filer_pb.SeaweedFilerClient, dir
 		if versioned && e.IsDirectory && isVersionsDir(e) {
 			return nil
 		}
-		if versioned && !e.IsDirectory && strings.HasSuffix(dir, s3_constants.VersionsFolder) && s3lifecycle.VersionIDOfFile(e.Name, e.Extended) != "" {
+		if versioned && !e.IsDirectory && dir != bucketRoot && strings.HasSuffix(dir, s3_constants.VersionsFolder) && s3lifecycle.VersionIDOfFile(e.Name, e.Extended) != "" {
 			return nil // expandVersionsDir lists it
 		}
 		if e.IsDirectory {
