@@ -117,7 +117,7 @@ func (wfs *WFS) awaitTakenName(fh *FileHandle, name util.FullPath) bool {
 	deadline := start.Add(lostNameWait)
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
-	if start.Sub(time.Unix(0, fh.openedToWrite.Load())) < lostNameWait || !wfs.lostNameOnFiler(ctx, fh, name, nil) {
+	if fh.openedLately() || !wfs.lostNameOnFiler(ctx, fh, name, nil) {
 		return false
 	}
 	// It ends as well when the event leaves the handle at a name which another
@@ -149,6 +149,57 @@ func (wfs *WFS) awaitTakenName(fh *FileHandle, name util.FullPath) bool {
 		time.Sleep(poll)
 	}
 	return false
+}
+
+// noteOpenToWrite notes an open for writing of the file that fh stands for, see
+// openedToWrite. After an open that is noted, a close does not wait for the event of
+// another client's change. So where one has changed the name lately, the filer is
+// asked whether it still has the file there: then the open is meant for that file,
+// and needs no note. If not, it is meant for what has the name now, and starts over.
+func (wfs *WFS) noteOpenToWrite(ctx context.Context, fh *FileHandle) (lost bool) {
+	fh.opensToWrite.Add(1)
+	defer fh.opensToWrite.Add(-1)
+	opened, name := fh.openedToWrite.Load(), fh.FullPath()
+	if wfs.opensByPath() && wfs.inodeToPath.ChangedLately(name) && fh.takenName.Load() != name {
+		if inode, found := wfs.inodeToPath.GetInode(name); found && inode == fh.inode {
+			if left, known := wfs.leftName(ctx, fh, name); known {
+				if !left {
+					fh.openedToWrite.CompareAndSwap(opened, 0)
+				}
+				return left
+			}
+			// The event may have come meanwhile. Writes to a handle it ended are dropped.
+			if inode, found := wfs.inodeToPath.GetInode(name); !found || inode != fh.inode {
+				return true
+			}
+		}
+	}
+	fh.openedToWrite.Store(time.Now().UnixNano())
+	return false
+}
+
+// leftName asks the filer whether the handle's file, which it has had, is no longer
+// at name: another client has renamed, removed or replaced it. known is false if the
+// filer does not answer, does not have the file yet, or cannot tell it from another,
+// as with a hard link.
+func (wfs *WFS) leftName(ctx context.Context, fh *FileHandle, name util.FullPath) (left, known bool) {
+	base := fh.baseEntry.Load()
+	if !noteFindable(base) || len(base.HardLinkId) > 0 || wfs.sendingCreate(base.Attributes.Inode) {
+		return false, false
+	}
+	ctx, cancel := context.WithTimeout(ctx, wfs.filerRPCWait())
+	defer cancel()
+	stored, _, _, err := filer_pb.GetEntry(ctx, wfs, name)
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return true, true
+	}
+	return replacedByAnotherFile(stored, base), err == nil && stored.GetAttributes().GetInode() != 0
+}
+
+// openedLately reports whether what is written to the handle may be meant for
+// another file, one that had taken the name when it was opened: see openedToWrite.
+func (fh *FileHandle) openedLately() bool {
+	return time.Since(time.Unix(0, fh.openedToWrite.Load())) < lostNameWait
 }
 
 // noteTakenName is for an open file that a change made here takes path from, but
@@ -213,18 +264,49 @@ func (wfs *WFS) leftBeforeRename(ctx context.Context, inode uint64, path util.Fu
 	}
 	lock := wfs.fhLockTable.AcquireLock("leftBeforeRename", fh.fh, util.ExclusiveLock)
 	defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
-	base := fh.baseEntry.Load()
-	if fh.isDeleted || !noteFindable(base) || len(base.HardLinkId) > 0 {
+	if fh.isDeleted {
 		return false
+	}
+	left, _ := wfs.leftName(ctx, fh, path)
+	if left {
+		wfs.noteTakenName(fh, path)
+	}
+	return left
+}
+
+// releaseReplacedName takes path off the inode of an open file if another client has
+// put the file stored as entry there, and the event is still to come. A create that
+// found entry then opens it by an inode of its own. A handle that no event finds by a
+// note (see noteFindable) is not marked deleted: its flush fails, as the file may live on.
+func (wfs *WFS) releaseReplacedName(ctx context.Context, path util.FullPath, entry *filer_pb.Entry) {
+	inode, found := wfs.inodeToPath.GetInode(path)
+	if !found {
+		return
+	}
+	fh, open := wfs.fhMap.FindFileHandle(inode)
+	if !open || !replacedByAnotherFile(entry, fh.baseEntry.Load()) {
+		return
+	}
+	lock := wfs.fhLockTable.AcquireLock("releaseReplacedName", fh.fh, util.ExclusiveLock)
+	defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
+	base := fh.baseEntry.Load()
+	if fh.isDeleted || wfs.sendingCreate(base.GetAttributes().GetInode()) {
+		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, wfs.filerRPCWait())
 	defer cancel()
 	stored, _, _, err := filer_pb.GetEntry(ctx, wfs, path)
-	if err != nil && !errors.Is(err, filer_pb.ErrNotFound) || stored != nil && !replacedByAnotherFile(stored, base) {
-		return false
+	if err != nil || !replacedByAnotherFile(stored, base) {
+		return
 	}
-	wfs.noteTakenName(fh, path)
-	return true
+	if len(base.HardLinkId) > 0 && wfs.followSurvivingLink(fh, inode, path) {
+		fh.linkRefresh = base.HardLinkId
+		return
+	}
+	if !wfs.leaveLastName(fh, base.HardLinkId) && noteFindable(base) {
+		wfs.noteTakenName(fh, path)
+	}
+	wfs.inodeToPath.RemovePathOf(inode, path)
 }
 
 type flushNameKey struct{}

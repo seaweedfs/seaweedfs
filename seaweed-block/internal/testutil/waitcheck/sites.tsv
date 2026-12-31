@@ -550,8 +550,8 @@ core/host/master/primary_boot_grace_gate_test.go	TestBootGrace_NoFencingRoundIns
 core/host/master/primary_boot_grace_gate_test.go	TestBootGrace_UnsupportedPathHonorsGraceThenFailsOver	sleep	1
 core/host/master/primary_boot_grace_gate_test.go	expectLineStaysR1	sleep	1
 core/host/master/primary_boot_grace_gate_test.go	heldTickAfter	sleep	1
-core/host/master/primary_boot_grace_gate_test.go	newBootGraceMasterCreating	addr0	1
 core/host/master/primary_boot_grace_gate_test.go	newBootGraceMasterCreating	sleep	1
+core/host/master/primary_boot_grace_gate_test.go	startLoopbackMaster	addr0	1
 core/host/master/primary_boot_grace_probe_test.go	TestBootGrace_ProductionProbeRecoveredButExcludedFailsOver	sleep	1
 core/host/master/primary_boot_grace_probe_test.go	engineReadyOnly	sleep	1
 core/host/master/primary_boot_grace_probe_test.go	recovers	sleep	1

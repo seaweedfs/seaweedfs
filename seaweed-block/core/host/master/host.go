@@ -402,6 +402,7 @@ func New(cfg Config) (*Host, error) {
 		Freshness: cfg.Freshness,
 		Topology:  cfg.Topology,
 		Sink:      sink,
+		Mark:      h.leaveRestartsToGate,
 		Reader:    boot.Publisher,
 	})
 	// A published line changes what the observation build reads, and no

@@ -37,6 +37,9 @@ func (s *WALStore) writeBudgetError(ctx context.Context, deadline time.Time, fre
 	if err := s.stickyIOFault(); err != nil {
 		return err
 	}
+	if s.locallyFenced(ctx) {
+		return ErrLocalWritesFenced
+	}
 	if ctx.Err() == context.Canceled {
 		return context.Canceled
 	}

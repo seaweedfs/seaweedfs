@@ -114,6 +114,18 @@ func (s *racingStore) FindEntry(ctx context.Context, p util.FullPath) (*filer.En
 	return ownCopy(entry), nil
 }
 
+func (s *racingStore) ListDirectoryEntries(ctx context.Context, dir util.FullPath, start string, includeStart bool, limit int64, each filer.ListEachEntryFunc) (string, error) {
+	return s.FilerStore.ListDirectoryEntries(ctx, dir, start, includeStart, limit, func(entry *filer.Entry) (bool, error) {
+		return each(ownCopy(entry))
+	})
+}
+
+func (s *racingStore) ListDirectoryPrefixedEntries(ctx context.Context, dir util.FullPath, start string, includeStart bool, limit int64, prefix string, each filer.ListEachEntryFunc) (string, error) {
+	return s.FilerStore.ListDirectoryPrefixedEntries(ctx, dir, start, includeStart, limit, prefix, func(entry *filer.Entry) (bool, error) {
+		return each(ownCopy(entry))
+	})
+}
+
 func (s *racingStore) KvGet(ctx context.Context, key []byte) ([]byte, error) {
 	yieldAtRandom()
 	return s.FilerStore.KvGet(ctx, key)
@@ -689,6 +701,7 @@ func runTwoFilerRaces(t *testing.T, newStore func(t *testing.T) filer.FilerStore
 	for i := range twoFilerRaces {
 		rc := &twoFilerRaces[i]
 		t.Run(rc.name, func(t *testing.T) {
+			t.Parallel()
 			h := newRacingFilers(t, newStore(t))
 			paused := h.paused(rc)
 			raced := h.raced(rc, twoFilerRaceRounds)

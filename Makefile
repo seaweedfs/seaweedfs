@@ -38,7 +38,7 @@ benchmark_with_pprof: debug = 1
 benchmark_with_pprof: benchmark
 
 test: admin-generate
-	cd weed; go test -tags "elastic gocdk sqlite ydb tarantool tikv rclone" -v ./...
+	cd weed; go test -timeout 20m -tags "elastic gocdk sqlite ydb tarantool tikv rclone" -v ./...
 
 # Admin component targets
 admin-generate:

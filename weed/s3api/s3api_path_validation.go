@@ -3,6 +3,7 @@ package s3api
 import (
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/gorilla/mux"
@@ -74,6 +75,15 @@ func hasAmbiguousSubresource(query url.Values) bool {
 	return false
 }
 
+const emptyVersionMessage = "Version id cannot be the empty string"
+
+// namesEmptyVersion reports whether query has a versionId that is empty. A client that
+// asks for one version and has lost its id must not get the current one instead, and
+// least of all delete it.
+func namesEmptyVersion(query url.Values) bool {
+	return slices.Contains(query["versionId"], "")
+}
+
 func hasInvalidPathSegment(values []string) bool {
 	for _, value := range values {
 		if value != "" && !s3_constants.IsValidPathSegment(value) {
@@ -117,6 +127,10 @@ func validateRequestPath(next http.Handler) http.Handler {
 			// versionId and uploadId are later used as filer entry names, and
 			// the encoded spelling of either still names one.
 			if hasPathSegmentQuery(r.URL.RawQuery) {
+				if namesEmptyVersion(query) && vars["object"] != "" {
+					s3err.WriteErrorResponseWithMessage(w, r, s3err.ErrInvalidArgument, emptyVersionMessage)
+					return
+				}
 				if hasInvalidPathSegment(query["versionId"]) || hasInvalidPathSegment(query["uploadId"]) {
 					s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
 					return

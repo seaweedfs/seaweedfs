@@ -74,15 +74,20 @@ func (fs *FilerServer) lockLinkWrite(ctx context.Context, intention string, hard
 			release()
 		}
 	}
+	wait, cancel := filer.BoundSecondLinkWait(ctx)
+	defer cancel()
 	slices.SortFunc(hardLinkIds, bytes.Compare)
 	for _, hardLinkId := range hardLinkIds {
 		if len(hardLinkId) == 0 || filer.HoldsLink(ctx, hardLinkId) {
 			continue
 		}
 		id := string(hardLinkId)
-		lock, lockErr := fs.waitForLinkLock(ctx, intention, id)
+		lock, lockErr := fs.waitForLinkLock(wait, intention, id)
 		if lockErr != nil {
 			unlock()
+			if ctx.Err() == nil {
+				return ctx, func() {}, status.Errorf(codes.Unavailable, "%s: lock hard link while holding another: %v", intention, lockErr)
+			}
 			return ctx, func() {}, status.FromContextError(lockErr).Err()
 		}
 		unlocks = append(unlocks, func() { fs.linkLockTable.ReleaseLock(id, lock) })
@@ -134,33 +139,140 @@ func (fs *FilerServer) newRingLockClient() *cluster.LockClient {
 }
 
 // lockRename takes the locks for a rename that the filers on this store share:
-// those of the hard-linked files at its two names, or lockDirectoryMove. Without
-// a lock that filers share, linked files are locked as they are changed. The
-// caller holds the path locks.
+// lockDirectoryMove if it is one of a directory, and then lockLinksAt, which
+// looks at what is there once other filers are done. The caller holds the path
+// locks.
 func (fs *FilerServer) lockRename(ctx context.Context, intention string, oldPath, newPath util.FullPath) (held context.Context, unlock func(), err error) {
 	// Of two filers at one rename, the store refuses the later one's commit. It
 	// does so for what it holds itself, not for what is in a path-specific store.
 	refuses := func(p util.FullPath) bool {
 		return fs.filer.RefusesConflictingCommits(ctx, p) && fs.filer.DefaultStoreHolds(p)
 	}
-	var ids [][]byte
+	unlockMove := func() {}
 	if fs.ringPeerSharesStore() && !(refuses(oldPath) && refuses(newPath)) {
-		for _, p := range []util.FullPath{oldPath, newPath} {
-			entry, findErr := fs.filer.FindEntryWithoutRemoteFetch(ctx, p)
-			if errors.Is(findErr, filer_pb.ErrNotFound) {
-				continue
+		entry, findErr := fs.filer.FindEntryWithoutRemoteFetch(ctx, oldPath)
+		if findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
+			return ctx, nil, renameSourceLookupError(oldPath, findErr)
+		}
+		if findErr == nil && entry.IsDirectory() {
+			if unlockMove, err = fs.lockDirectoryMove(ctx, intention, oldPath, newPath); err != nil {
+				return ctx, nil, err
 			}
-			if findErr != nil {
-				return ctx, nil, renameSourceLookupError(p, findErr)
-			}
-			if p == oldPath && entry.IsDirectory() {
-				unlock, err = fs.lockDirectoryMove(ctx, intention, oldPath, newPath)
-				return ctx, unlock, err
-			}
-			ids = append(ids, entry.HardLinkId)
 		}
 	}
-	return fs.lockLinkWrite(ctx, intention, ids...)
+	held, unlockLinks, err := fs.lockLinksAt(ctx, intention, nil, oldPath, newPath)
+	if err != nil {
+		unlockMove()
+		return ctx, nil, err
+	}
+	return held, func() { unlockLinks(); unlockMove() }, nil
+}
+
+// lockLinksAt is lockLinkWrite for a file a write brings, if any, and those that
+// have the paths it changes. Without a lock that filers share, those are locked
+// as they are changed. A file at paths that has no hard link is kept from
+// getting its first one meanwhile, or from being renamed when the write brings
+// that link. The caller holds the path locks.
+func (fs *FilerServer) lockLinksAt(ctx context.Context, intention string, hardLinkId []byte, paths ...util.FullPath) (held context.Context, unlock func(), err error) {
+	if !fs.ringPeerSharesStore() || fs.filer.RefusesConflictingCommits(ctx, paths[0]) {
+		return fs.lockLinkWrite(ctx, intention, hardLinkId)
+	}
+	linkIds, firstLinks, folder, err := fs.linksAt(ctx, paths)
+	if err != nil {
+		return ctx, func() {}, err
+	}
+	held, unlockFirst := ctx, func() {}
+	if folder && len(hardLinkId) == 0 && fs.filer.LocksBeforeTransaction() {
+		// A rename that cannot run again (retryableRename) needs the locks of
+		// the files that the folder may get, too.
+		once := slices.ContainsFunc(paths, func(p util.FullPath) bool {
+			return fs.filer.IsUnderRemoteMount(p) || !fs.filer.DefaultStoreHolds(p)
+		})
+		var entries []*filer.Entry
+		if held, unlockFirst, entries, err = fs.lockFilesIn(ctx, paths[0], once, firstLinks...); err == nil &&
+			slices.ContainsFunc(entries, func(entry *filer.Entry) bool { return entry.Remote != nil }) {
+			unlockFirst()
+			held, unlockFirst, _, err = fs.lockFilesIn(ctx, paths[0], true, firstLinks...)
+		}
+	} else {
+		held, unlockFirst, err = fs.lockLinkWrite(ctx, intention, firstLinks...)
+	}
+	if err != nil {
+		return ctx, func() {}, err
+	}
+	if len(firstLinks) > 0 {
+		if linkIds, _, _, err = fs.linksAt(held, paths); err != nil {
+			unlockFirst()
+			return ctx, func() {}, err
+		}
+	}
+	held, unlockLinks, err := fs.lockLinkWrite(held, intention, append(linkIds, hardLinkId)...)
+	if err != nil {
+		unlockFirst()
+		return ctx, func() {}, err
+	}
+	return held, func() { unlockLinks(); unlockFirst() }, nil
+}
+
+// linksAt returns the links of the files at paths, the locks for those that
+// have none, and whether there is a folder at the first path.
+func (fs *FilerServer) linksAt(ctx context.Context, paths []util.FullPath) (linkIds, firstLinks [][]byte, folder bool, err error) {
+	for i, p := range paths {
+		entry, findErr := fs.filer.FindEntryWithoutRemoteFetch(ctx, p)
+		switch {
+		case errors.Is(findErr, filer_pb.ErrNotFound):
+		case findErr != nil:
+			return nil, nil, false, fmt.Errorf("look up %s: %w", p, findErr)
+		case len(entry.HardLinkId) > 0:
+			linkIds = append(linkIds, entry.HardLinkId)
+		case !entry.IsDirectory():
+			firstLinks = append(firstLinks, filer.FirstLinkLock(p))
+		case i == 0:
+			folder = true
+		}
+	}
+	return linkIds, firstLinks, folder, nil
+}
+
+// lockFilesIn takes the locks that keep the files in dir, which a rename moves,
+// from getting their first link. It returns what is in dir by then, or nil if
+// it is to be listed: the locks are those of any file then, as with all, or
+// filers share none. The locks of others, such as the file at the target, are
+// taken in one order with them: a rename of one file may hold some of both.
+func (fs *FilerServer) lockFilesIn(ctx context.Context, dir util.FullPath, all bool, others ...[]byte) (held context.Context, unlock func(), entries []*filer.Entry, err error) {
+	held, unlock = ctx, func() {}
+	if !fs.ringPeerSharesStore() || !fs.filer.SharesLinkLock(ctx) {
+		return held, unlock, nil, nil
+	}
+	for {
+		entries, hasMore, err := fs.filer.ListDirectoryEntries(held, dir, "", false, filer.FirstLinkLocks, "", "", "")
+		if err != nil {
+			unlock()
+			return ctx, func() {}, nil, err
+		}
+		var ids []filer.HardLinkId
+		if hasMore || all {
+			ids, entries = filer.AllFirstLinkLocks(dir), nil
+		}
+		for _, id := range others {
+			ids = append(ids, id)
+		}
+		for _, entry := range entries {
+			if !entry.IsDirectory() {
+				ids = append(ids, filer.FirstLinkLock(entry.FullPath))
+			}
+		}
+		if !slices.ContainsFunc(ids, func(id filer.HardLinkId) bool { return !filer.HoldsLink(held, id) }) {
+			if len(entries) == 0 && !hasMore && !all {
+				entries = []*filer.Entry{}
+			}
+			return held, unlock, entries, nil
+		}
+		unlock()
+		if held, unlock, err = fs.filer.HoldFirstLinks(ctx, ids); err != nil {
+			return ctx, func() {}, nil, fmt.Errorf("lock the files in %s: %w", dir, err)
+		}
+	}
 }
 
 // directoryLockWait is how long the rename of a directory waits for a filer of
@@ -201,20 +313,35 @@ func (fs *FilerServer) lockDirectoryMove(ctx context.Context, intention string, 
 	return unlock, nil
 }
 
-// lockWrittenLink is lockLinkWrite for the write of one name with a hard-linked
-// file, if it is one, and for the linked file that is there: only one written
-// over a name of another takes two locks. The caller holds the path locks.
+// lockWrittenLink is lockLinksAt for the write of one name. Only a linked file
+// written over a name of another takes two locks.
 func (fs *FilerServer) lockWrittenLink(ctx context.Context, intention string, hardLinkId []byte, path util.FullPath) (held context.Context, unlock func(), err error) {
 	if len(hardLinkId) == 0 {
 		return ctx, func() {}, nil
 	}
-	ids := [][]byte{hardLinkId}
-	if fs.ringPeerSharesStore() && !fs.filer.RefusesConflictingCommits(ctx, path) {
-		if entry, findErr := fs.filer.FindEntryWithoutRemoteFetch(ctx, path); findErr == nil {
-			ids = append(ids, entry.HardLinkId)
+	return fs.lockLinksAt(ctx, intention, hardLinkId, path)
+}
+
+// errLinkNotLocked is a failure to lock a hard-linked file before its write.
+var errLinkNotLocked = errors.New("hard link not locked")
+
+// findEntryLockingLink looks up the entry at path for a write made from it. A
+// hard-linked one is returned as it is once its file is locked, until unlock,
+// for what is done with held. The caller holds the path lock.
+func (fs *FilerServer) findEntryLockingLink(ctx context.Context, intention string, path util.FullPath) (held context.Context, entry *filer.Entry, unlock func(), err error) {
+	entry, err = fs.filer.FindEntry(ctx, path)
+	for err == nil && len(entry.HardLinkId) > 0 && !filer.HoldsLink(ctx, entry.HardLinkId) {
+		hardLinkId := entry.HardLinkId
+		if held, unlock, err = fs.lockLinkWrite(ctx, intention, hardLinkId); err != nil {
+			err = fmt.Errorf("%w: %w", errLinkNotLocked, err)
+			break
 		}
+		if entry, err = fs.filer.FindEntryWithoutRemoteFetch(held, path); err == nil && bytes.Equal(entry.HardLinkId, hardLinkId) {
+			return held, entry, unlock, nil
+		}
+		unlock() // another filer has put another file there, or removed it
 	}
-	return fs.lockLinkWrite(ctx, intention, ids...)
+	return ctx, entry, func() {}, err
 }
 
 func (fs *FilerServer) AtomicRenameEntry(ctx context.Context, req *filer_pb.AtomicRenameEntryRequest) (*filer_pb.AtomicRenameEntryResponse, error) {
@@ -277,7 +404,7 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 	// a SQL store keeps the transaction in the context and refuses calls
 	// through it once committed; the work after the commit uses this one
 	afterCommitCtx := ctx
-	effects, err := fs.runRenameTransaction(ctx, fmt.Sprintf("%s/%s", req.OldDirectory, req.OldName), req.Signatures, func(ctx context.Context, effects *renameEffects) (bool, error) {
+	effects, err := fs.runRenameTransaction(ctx, oldPath, req.Signatures, func(ctx context.Context, effects *renameEffects) (bool, error) {
 		oldEntry, err := fs.filer.FindEntry(ctx, oldParent.Child(req.OldName))
 		if err != nil {
 			// nothing is done yet, so a conflict here may run again
@@ -417,7 +544,7 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 	var shown *renameResponseSender
 	// Without the client's signature, so that it is sent the events of a rename
 	// that fails: it may have missed some of the responses.
-	effects, err := fs.runRenameTransaction(afterCommitCtx, fmt.Sprintf("%s/%s", req.OldDirectory, req.OldName), nil, func(ctx context.Context, effects *renameEffects) (bool, error) {
+	effects, err := fs.runRenameTransaction(afterCommitCtx, oldPath, nil, func(ctx context.Context, effects *renameEffects) (bool, error) {
 		held, shown = nil, nil
 		oldEntry, err := fs.filer.FindEntry(ctx, oldParent.Child(req.OldName))
 		if err != nil {
@@ -556,7 +683,7 @@ type renameEffects struct {
 // the transaction, it runs again in a new one, which reads that write and
 // moves it along instead of failing the rename. The signatures are for the
 // events of a rename that fails (endFailedRename).
-func (fs *FilerServer) runRenameTransaction(ctx context.Context, oldPath string, signatures []int32, attempt func(ctx context.Context, effects *renameEffects) (retryable bool, err error)) (*renameEffects, error) {
+func (fs *FilerServer) runRenameTransaction(ctx context.Context, oldPath util.FullPath, signatures []int32, attempt func(ctx context.Context, effects *renameEffects) (retryable bool, err error)) (*renameEffects, error) {
 	for n := 1; ; n++ {
 		txCtx, err := fs.filer.BeginTransaction(ctx)
 		if err != nil {
@@ -573,7 +700,13 @@ func (fs *FilerServer) runRenameTransaction(ctx context.Context, oldPath string,
 			time.Sleep(time.Duration(n) * 10 * time.Millisecond)
 			continue
 		}
-		commitErr := fs.filer.CommitTransaction(txCtx)
+		var commitErr error
+		if retryable { // one that cannot run again would be left half done
+			commitErr = fs.checkMovedFilesLocked(ctx, oldPath, effects.metadataEvents)
+		}
+		if commitErr == nil {
+			commitErr = fs.filer.CommitTransaction(txCtx)
+		}
 		if commitErr == nil {
 			fs.dropMovedNames(context.WithoutCancel(ctx), effects.metadataEvents)
 			return effects, nil
@@ -585,8 +718,38 @@ func (fs *FilerServer) runRenameTransaction(ctx context.Context, oldPath string,
 			return nil, fmt.Errorf("%s move commit error, attempt %d: %w", oldPath, n, commitErr)
 		}
 		glog.V(0).Infof("rename %s: running it again (%d of %d) after a concurrent write: %v", oldPath, n+1, renameAttempts, commitErr)
+		if errors.Is(commitErr, errMovedUnlocked) {
+			held, unlock, err := fs.filer.HoldFirstLinks(ctx, filer.AllFirstLinkLocks(oldPath))
+			if err != nil {
+				return nil, fmt.Errorf("lock the files in %s: %w", oldPath, err)
+			}
+			defer unlock()
+			ctx = held
+			continue
+		}
 		time.Sleep(time.Duration(n) * 10 * time.Millisecond)
 	}
+}
+
+var errMovedUnlocked = fmt.Errorf("%w: a file was made in the folder", filer.ErrTransactionConflict)
+
+// checkMovedFilesLocked fails with errMovedUnlocked if a rename moved a file out
+// of folder without its lock: one made after lockLinksAt had listed the folder,
+// where no lock can be taken inside the transaction.
+func (fs *FilerServer) checkMovedFilesLocked(ctx context.Context, folder util.FullPath, events []metadataEvent) error {
+	if !fs.ringPeerSharesStore() || !fs.filer.LocksBeforeTransaction() || fs.filer.RefusesConflictingCommits(ctx, folder) {
+		return nil
+	}
+	for _, event := range events {
+		if event.oldEntry == nil || event.newEntry == nil || event.oldEntry.IsDirectory() || len(event.oldEntry.HardLinkId) > 0 {
+			continue
+		}
+		p := event.oldEntry.FullPath
+		if dir, _ := p.DirAndName(); dir == string(folder) && !filer.HoldsLink(ctx, filer.FirstLinkLock(p)) {
+			return errMovedUnlocked
+		}
+	}
+	return nil
 }
 
 // endFailedRename rolls back the transaction txCtx of a rename that failed. A
@@ -1096,13 +1259,21 @@ func (fs *FilerServer) moveFolderSubEntries(ctx context.Context, stream filer_pb
 
 	glog.V(1).Infof("moving folder %s => %s", currentDirPath, newDirPath)
 
+	ctx, unlock, all, err := fs.lockFilesIn(ctx, currentDirPath, false)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	lastFileName := ""
 	includeLastFile := false
 	for {
 
-		entries, hasMore, err := fs.filer.ListDirectoryEntries(ctx, currentDirPath, lastFileName, includeLastFile, 1024, "", "", "")
-		if err != nil {
-			return err
+		entries, hasMore := all, false
+		if entries == nil {
+			if entries, hasMore, err = fs.filer.ListDirectoryEntries(ctx, currentDirPath, lastFileName, includeLastFile, 1024, "", "", ""); err != nil {
+				return err
+			}
 		}
 
 		// println("found", len(entries), "entries under", currentDirPath)
@@ -1263,6 +1434,9 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 		}
 		// without the locks the store refuses the new name, and the target's count
 		// is left as it is, after the target is gone
+		if err := filer.CheckFirstLinksHeld(ctx); err != nil {
+			return err
+		}
 		for _, id := range []filer.HardLinkId{entry.HardLinkId, existingTarget.HardLinkId} {
 			if err := filer.CheckLinkHeld(ctx, id); err != nil {
 				return err
