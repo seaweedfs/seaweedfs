@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -128,10 +129,11 @@ type stubFilerServer struct {
 	deleted            []string
 	// volumeUrls locates volumes for LookupVolume; other volumes are not found.
 	volumeUrls map[string]string
+	filerGroup string
 }
 
 func (s *stubFilerServer) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
-	return &filer_pb.GetFilerConfigurationResponse{DirBuckets: "/buckets"}, nil
+	return &filer_pb.GetFilerConfigurationResponse{DirBuckets: "/buckets", FilerGroup: s.filerGroup}, nil
 }
 
 func (s *stubFilerServer) LookupVolume(ctx context.Context, req *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
@@ -449,12 +451,15 @@ func TestVolumeFsckCollectFilerFileIdsReachesOutsideBucket(t *testing.T) {
 	}
 	directory := &filer_pb.Entry{IsDirectory: true}
 	stub := &stubFilerServer{entries: map[string]*filer_pb.Entry{
-		"/":                    directory,
-		"/buckets":             directory,
-		"/buckets/col1":        directory,
-		"/buckets/col1/object": {Chunks: []*filer_pb.FileChunk{chunk(11)}},
-		"/topics":              directory,
-		"/topics/system-log":   {Chunks: []*filer_pb.FileChunk{chunk(22)}},
+		"/":                     directory,
+		"/buckets":              directory,
+		"/buckets/col1":         directory,
+		"/buckets/col1/object":  {Chunks: []*filer_pb.FileChunk{chunk(11)}},
+		"/topics":               directory,
+		"/topics/system-log":    {Chunks: []*filer_pb.FileChunk{chunk(22)}},
+		"/topics/.system":       directory,
+		"/topics/.system/log":   directory,
+		"/topics/.system/log/a": {Chunks: []*filer_pb.FileChunk{{Size: 1, Fid: &filer_pb.FileId{VolumeId: 8, FileKey: 44, Cookie: 1}}}},
 	}}
 
 	verbose, findMissing, verify, force := false, false, false, false
@@ -472,6 +477,9 @@ func TestVolumeFsckCollectFilerFileIdsReachesOutsideBucket(t *testing.T) {
 	vinfo := map[string]map[uint32]VInfo{"dn1": {7: {collection: "col1"}}}
 	if err := c.collectFilerFileIdAndPaths(vinfo, false, func(purgeItem) {}, 0, 0); err != nil {
 		t.Fatalf("collect filer file ids: %v", err)
+	}
+	if want := map[uint32]bool{8: true}; !maps.Equal(c.metaLogVolumeIds, want) {
+		t.Errorf("volumes with metadata logs: %v, want %v", c.metaLogVolumeIds, want)
 	}
 
 	db := needle_map.NewMemDb()
@@ -751,6 +759,85 @@ func TestVolumeFsckHttpDeleteBatchDeduplicatesAndRecordsDirs(t *testing.T) {
 	}
 	if _, found := c.purgedDirs["/fail"]; found {
 		t.Errorf("expected /fail not to be recorded in purgedDirs on 404")
+	}
+}
+
+func TestUnreadFilerGroup(t *testing.T) {
+	groups := func(names ...string) map[string]bool {
+		set := make(map[string]bool)
+		for _, name := range names {
+			set[name] = true
+		}
+		return set
+	}
+	for _, tc := range []struct {
+		collection     string
+		inUse          bool
+		read, logged   map[string]bool
+		unread, unsure bool
+	}{
+		{"west_photos", false, groups(""), nil, true, false},
+		{"west_photos", true, groups(""), nil, false, false}, // no named group in sight
+		{"west_photos", true, groups("", "east"), nil, false, true},
+		{"west_photos", true, groups(""), groups("east"), false, true},
+		{"west_photos", true, groups(""), groups("west"), true, false},
+		{"west_photos", true, groups("", "west"), groups("west"), false, false},
+		{"photos", true, groups("west"), nil, false, true},
+		{"photos", true, groups(""), groups("west"), false, false},
+		{"", true, groups("west"), nil, false, false},
+	} {
+		_, unread, unsure := unreadFilerGroup(tc.collection, tc.inUse, tc.read, tc.logged)
+		if unread != tc.unread || unsure != tc.unsure {
+			t.Errorf("collection %q, in use %v, read %v, logged %v: unread %v unsure %v", tc.collection, tc.inUse, tc.read, tc.logged, unread, unsure)
+		}
+	}
+}
+
+func TestWhyNotPurge(t *testing.T) {
+	set := func(names ...string) map[string]bool {
+		set := make(map[string]bool)
+		for _, name := range names {
+			set[name] = true
+		}
+		return set
+	}
+	for _, tc := range []struct {
+		collection                 string
+		named, inUse, groupMissing bool
+		metaLogs, read, logged     map[string]bool
+		want                       string // part of the reason
+	}{
+		{collection: "photos", read: set("")},
+		{collection: "logs", metaLogs: set("logs"), read: set(""), want: "-collection=logs"},
+		{collection: "logs", named: true, metaLogs: set("logs"), read: set("")},
+		{collection: "west__meta", metaLogs: set("west__meta"), read: set(""), logged: set("west"), want: "-collection=west__meta"},
+		{collection: "west__meta", named: true, metaLogs: set("west__meta"), read: set(""), logged: set("west")},
+		{collection: "west_photos", named: true, read: set(""), logged: set("west"), want: "collection.delete"},
+		// The default group keeps its logs in the collection of a bucket of west.
+		{collection: "west_photos", named: true, metaLogs: set("west_photos"), read: set(""), logged: set("west"), want: "start one"},
+		{collection: "west_photos", named: true, inUse: true, metaLogs: set("west_photos"), read: set(""), logged: set("west"), want: "start one"},
+		{collection: "west_photos", named: true, inUse: true, metaLogs: set("west_photos"), read: set("", "west"), logged: set("west")},
+		{collection: "west_photos", inUse: true, read: set("", "east"), want: "-collection=west_photos"},
+		{collection: "west_photos", named: true, inUse: true, read: set("", "east")},
+		{collection: "", groupMissing: true, read: set("west"), want: "-collection=_default"},
+		{collection: "", named: true, groupMissing: true, read: set("west")},
+	} {
+		got := whyNotPurge(tc.collection, tc.named, tc.inUse, tc.groupMissing, tc.metaLogs, tc.read, tc.logged)
+		if (got == "") != (tc.want == "") || !strings.Contains(got, tc.want) {
+			t.Errorf("%+v: got %q", tc, got)
+		}
+	}
+}
+
+func TestMetaLogCollections(t *testing.T) {
+	collections, filerGroups := metaLogCollections(map[string]bool{"west_audit": true}, map[uint32]bool{1: true, 2: true}, map[uint32]string{
+		1: "", 2: "west_logs", 3: "west_logs", 4: "_meta", 5: "east__meta", 6: "photos", 7: "west_audit",
+	})
+	if want := map[string]bool{"west_logs": true, "west_audit": true, "_meta": true, "east__meta": true}; !maps.Equal(collections, want) {
+		t.Errorf("collections %v, want %v", collections, want)
+	}
+	if want := map[string]bool{"east": true}; !maps.Equal(filerGroups, want) {
+		t.Errorf("filer groups %v, want %v", filerGroups, want)
 	}
 }
 
