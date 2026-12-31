@@ -579,6 +579,8 @@ func TestOpenDuringAFlushDoesNotWait(t *testing.T) {
 				fh := k.keepOpen(syscall.O_RDWR)
 				k.getAttr()
 				flush := k.wfs.fhLockTable.AcquireLock("flush", fh.fh, util.ExclusiveLock)
+				endFlush := sync.OnceFunc(func() { k.wfs.fhLockTable.ReleaseLock(fh.fh, flush) })
+				defer endFlush() // before the cleanup of keepOpen, which takes the lock
 				open := func() {
 					t.Helper()
 					opened := make(chan struct{})
@@ -589,7 +591,7 @@ func TestOpenDuringAFlushDoesNotWait(t *testing.T) {
 					select {
 					case <-opened:
 					case <-time.After(10 * time.Second):
-						k.wfs.fhLockTable.ReleaseLock(fh.fh, flush)
+						endFlush()
 						<-opened
 						t.Fatal("the open waits for the flush")
 					}
@@ -602,7 +604,7 @@ func TestOpenDuringAFlushDoesNotWait(t *testing.T) {
 				} else {
 					k.wantNoNotify("open when the kernel trusts no reply")
 				}
-				k.wfs.fhLockTable.ReleaseLock(fh.fh, flush)
+				endFlush()
 				if late {
 					k.expire()
 				}
