@@ -83,4 +83,11 @@ func TestTheLoginNeedsNoOtherPermission(t *testing.T) {
 			t.Errorf("%s with %q: --allow-external-nvme-bind %t; want %t", c.listen, c.theirs, got, c.want)
 		}
 	}
+	// The set-up has another address now; the volume has the one from before.
+	for listen, own := range map[string]string{"127.0.0.1": "10.0.0.1:21000", "10.0.0.1": "127.0.0.1:21000"} {
+		n := &Node{setup: Setup{Listen: listen}}
+		if got, want := slices.Contains(n.allArgs(diskFile{}, "", "n1", 1<<30, []string{own}, nil), "--allow-external-nvme-bind"), own == "10.0.0.1:21000"; got != want {
+			t.Errorf("at %s, set-up %s: --allow-external-nvme-bind %t; want %t", own, listen, got, want)
+		}
+	}
 }

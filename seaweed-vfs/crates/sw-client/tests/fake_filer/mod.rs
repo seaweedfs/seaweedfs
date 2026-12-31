@@ -35,6 +35,8 @@ struct Stored {
     /// Told when the next lookup has read the entry, and what lets it answer.
     held: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     updates: usize,
+    /// How many of the next updates are stored without an answer.
+    unanswered: usize,
 }
 
 #[derive(Clone, Default)]
@@ -83,6 +85,16 @@ impl FakeFiler {
     #[allow(dead_code)]
     pub fn updates(&self) -> usize {
         self.0.lock().unwrap().updates
+    }
+
+    #[allow(dead_code)]
+    pub fn lose_answers(&self, updates: usize) {
+        self.0.lock().unwrap().unanswered = updates;
+    }
+
+    #[allow(dead_code)]
+    pub fn change(&self, change: impl FnOnce(&mut Entry)) {
+        change(self.0.lock().unwrap().entry.as_mut().unwrap());
     }
 
     #[allow(dead_code)]
@@ -146,6 +158,10 @@ impl FakeFiler {
             return Err(Status::failed_precondition("precondition failed"));
         }
         *entry = req.entry;
+        if stored.unanswered > 0 {
+            stored.unanswered -= 1;
+            return Err(Status::unavailable("connection lost"));
+        }
         Ok(UpdateEntryResponse::default())
     }
 }

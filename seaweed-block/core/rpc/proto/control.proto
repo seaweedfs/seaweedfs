@@ -661,6 +661,9 @@ message FailbackResponse {
 // ProbeRoundSubscription opens a node's probe round stream.
 message ProbeRoundSubscription {
     string server_id = 1;
+    // The stream carries the rounds of this volume. Empty (a volume process
+    // of an older release): of every volume on the node.
+    string volume_id = 2;
 }
 
 // ProbeRound asks the node's replica of volume_id for its promotion evidence

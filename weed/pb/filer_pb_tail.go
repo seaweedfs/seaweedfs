@@ -74,11 +74,9 @@ type MetadataFollowOption struct {
 	// decodeOnFiler makes subscriptions ask the filer to decode the persisted
 	// log itself instead of sending its chunks, until the resume position gets
 	// past decodeOnFilerUntilNs, the end of the log files the direct read
-	// failed on. A direct read sets it when a log file's volume lookup got no
-	// answer: looked up through a filer, a volume the master no longer knows
-	// gets that same answer, so the client cannot tell a log file that is gone
-	// from one it could not reach. The filer asks the master itself and skips
-	// only the first.
+	// failed on. A direct read sets it when a log file has a missing chunk: the
+	// client cannot tell one that is gone from one it could not reach. The filer
+	// keeps asking the master for a while and skips only the first.
 	decodeOnFiler        bool
 	decodeOnFilerUntilNs int64
 }
@@ -322,7 +320,7 @@ func makeSubscribeMetadataFunc(option *MetadataFollowOption, processEventFn Proc
 				if ctx.Err() != nil && errors.Is(readErr, ctx.Err()) {
 					return resubscribeOr(ctx.Err())
 				}
-				if errors.Is(readErr, ErrLookupUnanswered) {
+				if errors.Is(readErr, ErrLogFileMissing) {
 					option.decodeOnFiler = true
 					for _, ref := range pendingRefs {
 						option.decodeOnFilerUntilNs = max(option.decodeOnFilerUntilNs, ref.FileTsNs+int64(logFileSpan))

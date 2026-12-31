@@ -39,10 +39,14 @@ type storeLog struct {
 	done    []string
 	inside  int
 	holdLBA int64
-	release chan struct{} // nil: nothing is held
-	durable []string      // what the last sync that succeeded covers
-	onSync  func() error  // inside a sync, before it covers anything
-	openErr error         // of every later opening
+	release chan struct{}   // nil: nothing is held
+	durable []string        // what the last sync that succeeded covers
+	onSync  func() error    // inside a sync, before it covers anything
+	openErr error           // of every later opening
+	parks   bool            // every write waits until it is cancelled
+	waiting context.Context // of such a write
+
+	cancelledFirst atomic.Bool // it was cancelled before its connection closed
 
 	// onOpen, if set, runs in every later opening.
 	onOpen func(context.Context) error
@@ -81,10 +85,16 @@ func (s *storeLog) powerLoss() []string {
 	return append([]string(nil), s.durable...)
 }
 
-func (s *storeLog) Write(_ context.Context, offset int64, p []byte) (int, error) {
+func (s *storeLog) Write(ctx context.Context, offset int64, p []byte) (int, error) {
 	lba := offset / int64(nvme.DefaultBlockSize)
 	s.mu.Lock()
 	s.inside++
+	if s.parks {
+		s.waiting = ctx
+		s.mu.Unlock()
+		<-ctx.Done()
+		return 0, ctx.Err()
+	}
 	hold := s.release
 	if lba != s.holdLBA {
 		hold = nil
@@ -205,6 +215,9 @@ func (r *oneHostRig) dial() *queue {
 	r.t.Helper()
 	client, server := net.Pipe()
 	r.t.Cleanup(func() { _ = client.Close() })
+	if r.store.parks {
+		server = &orderConn{Conn: server, store: r.store}
+	}
 	select {
 	case r.conns <- server:
 	case <-time.After(oneHostLimit):
@@ -347,6 +360,45 @@ func TestOneHostSecondHostIsRefused(t *testing.T) {
 		}
 		r.mustWrite(dataA, 2, 'd')
 	})
+}
+
+// Writes that wait when the target stops get no answer: the host sends them
+// again after a planned restart. A status would tell the guest that they failed.
+func TestOneHostAStopDoesNotFailWaitingWrites(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newOneHostRig(t, nil)
+		_, ctrl := r.login(hostA)
+		r.store.parks = true
+		q := r.dataQueue(hostA, ctrl)
+		q.write(1, 'x')
+		r.settle()
+		if n := r.store.held(); n != 1 {
+			t.Fatalf("setup: %d writes wait, want 1", n)
+		}
+		_ = r.target.Close()
+		if a := q.must("the end of the connection"); a.err == nil {
+			t.Fatalf("the waiting write was answered at the stop: %v", a)
+		}
+		if r.store.cancelledFirst.Load() {
+			t.Fatal("the write was cancelled while its connection was open: its failure can reach the host")
+		}
+	})
+}
+
+// orderConn sees at its first Close whether the waiting write was cancelled before.
+type orderConn struct {
+	net.Conn
+	store *storeLog
+	once  sync.Once
+}
+
+func (c *orderConn) Close() error {
+	c.once.Do(func() {
+		c.store.mu.Lock()
+		defer c.store.mu.Unlock()
+		c.store.cancelledFirst.Store(c.store.waiting != nil && c.store.waiting.Err() != nil)
+	})
+	return c.Conn.Close()
 }
 
 // When the admin connection of a host has ended, its data connection cannot

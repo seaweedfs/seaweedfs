@@ -198,3 +198,49 @@ func TestAReportDuringTheProbeBringsItsServer(t *testing.T) {
 		})
 	}
 }
+
+// The server's newer facts can come with a report of another volume: they hold
+// for every primary on it.
+func TestAnotherVolumesReportBringsThePrimarysServer(t *testing.T) {
+	for _, back := range []bool{true, false} {
+		t.Run(map[bool]string{true: "reachable again", false: "still unreachable"}[back], func(t *testing.T) {
+			h := newBootGraceMaster(t, Config{})
+			defer closeTestMaster(t, h)
+			p := probeOf(t, h)
+			p.setCurrentReady(true)
+			ingestRF3Incarnations(t, h, silent, readySlot("r2-a"), readySlot("r3-a"))
+			report := func(volume string, reachable bool) {
+				t.Helper()
+				if err := ingestV11(h, authority.Observation{
+					ServerID:   "node-a",
+					ObservedAt: time.Now().UTC(),
+					Server:     authority.ServerFact{Reachable: reachable, Eligible: true},
+					Slots: []authority.SlotFact{{
+						VolumeID: volume, ReplicaID: "r1", DataAddr: "127.0.0.1:19101", CtrlAddr: "127.0.0.1:19102",
+						Reachable: true, ReadyForPrimary: true, Eligible: true, Incarnation: "r1-a",
+					}},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			report("vol-rf3", false)
+			topology, ok := acceptedTopologyFromPlacementIntents(h.lifecycle.Placements.ListPlacements())
+			if !ok {
+				t.Fatal("fixture: no accepted topology")
+			}
+			build := authority.BuildSnapshot(h.obs.Store().Snapshot(), topology, h.Publisher())
+			snap := &build.Snapshot
+			if len(snap.Volumes) != 1 || len(snap.Servers) != 3 || snap.Servers[0].Reachable {
+				t.Fatalf("fixture: volumes=%v servers=%v; want r1's server unreachable", snap.Volumes, snap.Servers)
+			}
+			report("another", back)
+			h.applyPromotionEvidenceGate(snap)
+			if n := fenceCallsOf(p); (n == 0) != back {
+				t.Fatalf("%d fencing rounds with r1's server reachable=%t", n, back)
+			}
+			if snap.Servers[0].Reachable != back {
+				t.Fatalf("servers=%v; want r1's server as its newest report has it", snap.Servers)
+			}
+		})
+	}
+}

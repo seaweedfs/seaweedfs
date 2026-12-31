@@ -2,11 +2,15 @@ package filer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -195,4 +199,177 @@ func TestLockLostWhileTheNamesAreLookedUp(t *testing.T) {
 	require.Error(t, wrapper.DeleteHardLink(ctx, "/d/x", id))
 	_, err := store.KvGet(ctx, id)
 	require.NoError(t, err, "another filer may have counted a name since")
+}
+
+// failingLookupStore fails the next fails lookups of path.
+type failingLookupStore struct {
+	*stubFilerStore
+	path  util.FullPath
+	fails int
+}
+
+func (s *failingLookupStore) FindEntry(ctx context.Context, p util.FullPath) (*Entry, error) {
+	if p == s.path && s.fails > 0 {
+		s.fails--
+		return nil, errors.New("the store does not answer")
+	}
+	return s.stubFilerStore.FindEntry(ctx, p)
+}
+
+// A deleted name is counted off even when the store fails the lookup that asks
+// whether the name has the link again. The path stays listed then, and does not
+// keep the record once the last name goes.
+func TestNameIsCountedOffWhenItsPathCannotBeLookedUp(t *testing.T) {
+	store := &failingLookupStore{stubFilerStore: newStubFilerStore(), path: "/d/x"}
+	wrapper := countingWrapper(store)
+	ctx := context.Background()
+	id := NewHardLinkId()
+	require.NoError(t, wrapper.InsertEntry(ctx, linkName(id, "/d/x", 1)))
+	require.NoError(t, wrapper.InsertEntry(ctx, linkName(id, "/d/y", 1)))
+
+	require.NoError(t, store.stubFilerStore.DeleteEntry(ctx, "/d/x"))
+	store.fails = 1
+	require.NoError(t, wrapper.DeleteHardLink(ctx, "/d/x", id))
+	require.Zero(t, store.fails)
+	require.Equal(t, int32(1), linkCount(t, store.stubFilerStore, id))
+	require.Equal(t, int32(1), namesCounted(t, store.stubFilerStore, id))
+
+	require.NoError(t, store.stubFilerStore.DeleteEntry(ctx, "/d/y"))
+	store.path, store.fails = "/d/y", 1
+	require.NoError(t, wrapper.DeleteHardLink(ctx, "/d/y", id))
+	require.Zero(t, store.fails)
+	for _, key := range LinkKeys(id) {
+		_, err := store.KvGet(ctx, key)
+		require.ErrorIs(t, err, ErrKvNotFound, "%q", key)
+	}
+}
+
+// A name that cannot be looked up may have the link again: the record stays.
+func TestRecordStaysWhileANameCannotBeLookedUp(t *testing.T) {
+	store := &failingLookupStore{stubFilerStore: newStubFilerStore(), path: "/d/x"}
+	wrapper := countingWrapper(store)
+	ctx := context.Background()
+	id := NewHardLinkId()
+	require.NoError(t, wrapper.InsertEntry(ctx, linkName(id, "/d/x", 1)))
+
+	store.fails = 1
+	require.NoError(t, wrapper.DeleteHardLink(ctx, "/d/x", id))
+	require.Equal(t, int32(1), linkCount(t, store.stubFilerStore, id), "/d/x has the link")
+
+	store.fails = 2
+	require.Error(t, wrapper.DeleteHardLink(ctx, "/d/x", id))
+	require.Equal(t, int32(1), linkCount(t, store.stubFilerStore, id), "/d/x may have the link")
+}
+
+// Another filer moves a name after this one has read it and before it has the
+// lock of the file: the name is not taken off the file a second time.
+func TestNameMovedBeforeItsFileIsLocked(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		take func(wrapper *FilerStoreWrapper, read *Entry) error
+	}{
+		{"delete", func(wrapper *FilerStoreWrapper, read *Entry) error {
+			return wrapper.DeleteEntry(context.Background(), "/d/x")
+		}},
+		{"delete of the entry read", func(wrapper *FilerStoreWrapper, read *Entry) error {
+			return wrapper.DeleteOneEntry(context.Background(), read)
+		}},
+		{"insert", func(wrapper *FilerStoreWrapper, read *Entry) error {
+			return wrapper.InsertEntry(context.Background(), &Entry{FullPath: "/d/x", Attr: Attr{Mode: 0o644}})
+		}},
+		{"update over the entry read", func(wrapper *FilerStoreWrapper, read *Entry) error {
+			return wrapper.UpdateEntryReplaces(context.Background(), &Entry{FullPath: "/d/x", Attr: Attr{Mode: 0o644}}, read)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newStubFilerStore()
+			id := linkedFile(t, store, "/d/x", "/d/y")
+			wrapper, other := countingWrapper(store), countingWrapper(store)
+			ctx := context.Background()
+			read, err := wrapper.FindEntry(ctx, "/d/x")
+			require.NoError(t, err)
+			moved := false
+			wrapper.linkLock = func(context.Context, HardLinkId) (func(), func() bool, error) {
+				if !moved {
+					moved = true
+					require.NoError(t, other.InsertEntry(WithMovedLink(ctx, "/d/x"), linkName(id, "/d/z", 2)))
+					require.NoError(t, other.DeleteEntry(context.WithValue(ctx, "OP", "MV"), "/d/x"))
+				}
+				return func() {}, func() bool { return true }, nil
+			}
+			require.NoError(t, tc.take(wrapper, read))
+			require.True(t, moved)
+			checkNames(t, wrapper, 2, "/d/y", "/d/z")
+		})
+	}
+}
+
+// refreshedWhileLocked makes f wait for the lock of the linked file at /d/x and
+// has another filer write the name through meanwhile.
+func refreshedWhileLocked(t *testing.T, f *Filer, other *FilerStoreWrapper, fresh *Entry) (waited *bool) {
+	waited = new(bool)
+	f.SetLinkLock(func(context.Context, HardLinkId) (func(), func() bool, error) {
+		if !*waited {
+			*waited = true
+			require.NoError(t, other.UpdateEntry(context.Background(), fresh))
+		}
+		return func() {}, func() bool { return true }, nil
+	})
+	return waited
+}
+
+func TestLinkedNameRefreshedBeforeItsExpiryDelete(t *testing.T) {
+	old := time.Now().Add(-time.Hour)
+	for _, s3Expiring := range []bool{false, true} {
+		for _, tc := range []struct {
+			name  string
+			visit func(f *Filer) error
+		}{
+			{"listed", func(f *Filer) error { return f.deleteExpiredEntry(context.Background(), "/d/x") }},
+			{"looked up", func(f *Filer) error {
+				if _, err := f.FindEntry(context.Background(), "/d/x"); !errors.Is(err, filer_pb.ErrNotFound) {
+					return err
+				}
+				return nil
+			}},
+		} {
+			t.Run(fmt.Sprintf("%s s3=%v", tc.name, s3Expiring), func(t *testing.T) {
+				f, store := newTestFilerWithStubStore(t)
+				f.Store = countingWrapper(store)
+				other := countingWrapper(store)
+				id := linkedFile(t, store, "/d/x", "/d/y")
+				expired := linkName(id, "/d/x", 2)
+				expired.Crtime, expired.Mtime, expired.TtlSec = old, old, 120
+				if s3Expiring {
+					expired.Extended = map[string][]byte{s3_constants.SeaweedFSExpiresS3: []byte("true")}
+				}
+				require.NoError(t, other.UpdateEntry(context.Background(), expired))
+				fresh := linkName(id, "/d/x", 2)
+				fresh.Crtime, fresh.Mtime = old, time.Now()
+				waited := refreshedWhileLocked(t, f, other, fresh)
+
+				require.NoError(t, tc.visit(f))
+				require.True(t, *waited)
+				checkNames(t, other, 2, "/d/x", "/d/y")
+			})
+		}
+	}
+}
+
+func TestLinkedNameRefreshedBeforeItsConditionalDelete(t *testing.T) {
+	f, store := newTestFilerWithStubStore(t)
+	f.Store = countingWrapper(store)
+	other := countingWrapper(store)
+	id := linkedFile(t, store, "/d/x", "/d/y")
+	cutoff := time.Now().Add(-time.Minute)
+	fresh := linkName(id, "/d/x", 2)
+	fresh.Mtime = time.Now()
+	waited := refreshedWhileLocked(t, f, other, fresh)
+
+	require.NoError(t, f.DeleteEntryMetaAndData(context.Background(), "/d/x", false, false, true, false, nil, cutoff))
+	require.True(t, *waited)
+	checkNames(t, other, 2, "/d/x", "/d/y")
+
+	require.NoError(t, f.DeleteEntryMetaAndData(context.Background(), "/d/x", false, false, true, false, nil, time.Time{}))
+	checkNames(t, other, 1, "/d/y")
 }

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/ops"
 	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 )
@@ -76,7 +77,7 @@ func chunkAttachShow(args []string, stdout, stderr io.Writer) int {
 		return chunkFail(name, stdout, stderr, chunkExitFailed, codeInternalCLI, fmt.Sprintf("HTTP %d: %v", resp.StatusCode, err), false)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return chunkFail(name, stdout, stderr, chunkExitFailed, got.Code, got.Message, false)
+		return chunkResult(name, nil, &chunkstore.CatalogError{Code: got.Code, Message: got.Message}, stdout, stderr)
 	}
 	return chunkResult(name, got, nil, stdout, stderr)
 }

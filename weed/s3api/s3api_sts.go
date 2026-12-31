@@ -436,6 +436,7 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	r = h.withTrustConditions(r, selfSessionUser)
+	r = r.WithContext(sts.WithCallerSession(r.Context(), callerSession))
 
 	glog.V(2).Infof("AssumeRole: caller identity=%s, roleArn=%s, sessionName=%s",
 		identity.Name, roleArn, roleSessionName)
@@ -489,6 +490,11 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			callerIsSession, callerSessionPolicy = true, callerSession.SessionPolicy
+			// The next session is one of the same role: it is bound to the role, and
+			// policies that name the role are for it.
+			if !callerSession.IsClaimBased() && utils.ExtractRoleNameFromArn(callerSession.RoleArn) != "" {
+				roleArn = callerSession.RoleArn
+			}
 		}
 	}
 

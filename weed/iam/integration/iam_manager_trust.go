@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
+	"github.com/seaweedfs/seaweedfs/weed/iam"
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
@@ -59,6 +61,9 @@ func (m *IAMManager) ResolveRoleForPrincipal(ctx context.Context, roleArn, princ
 		Resource:       roleArn,
 		RequestContext: requestContext,
 	}
+	if caller := sts.CallerSession(ctx); caller != nil {
+		evalCtx.SessionOwners = m.sessionOwners(caller, principalArn)
+	}
 
 	// Evaluate the trust policy
 	if !m.evaluateTrustPolicy(roleDef.TrustPolicy, evalCtx) {
@@ -66,4 +71,54 @@ func (m *IAMManager) ResolveRoleForPrincipal(ctx context.Context, roleArn, princ
 	}
 
 	return roleDef, nil
+}
+
+// webIdentityProviderNames returns the names that a trust policy can have for the
+// provider of an issuer: the URL of the issuer, with and without its scheme, and
+// the ARN of the provider. An ARN has the account of the provider, which is that
+// of this server if it belongs to none, or leaves the account out, as the ARNs
+// of roles do here.
+func (m *IAMManager) webIdentityProviderNames(issuer, roleAccountID string) []string {
+	account := iam.DefaultAccountID
+	if m.stsService != nil {
+		if m.stsService.Config != nil && m.stsService.Config.AccountId != "" {
+			account = m.stsService.Config.AccountId
+		}
+		// A provider of the IAM API goes by its ARN.
+		if provider, ok := m.stsService.WebIdentityProvider(issuer, roleAccountID); ok {
+			if arn := strings.SplitN(provider.Name(), ":", 6); len(arn) == 6 && arn[0] == "arn" && arn[4] != "" {
+				account = arn[4]
+			}
+		}
+	}
+	names := []string{issuer, issuerWithoutScheme(issuer)}
+	for _, accountID := range []string{account, ""} {
+		if arn, err := DeriveOIDCProviderARN(accountID, issuer); err == nil {
+			names = append(names, arn)
+		}
+	}
+	return names
+}
+
+// addIssuerConditionKeys adds the claims of a token under the names that AWS has
+// for them, the issuer without its scheme and the claim, such as
+// token.actions.githubusercontent.com:sub. An issuer that is a single word, such as
+// https://aws, gets none: its claims would pass for keys like aws:PrincipalArn, which
+// say what is known of the request itself.
+func addIssuerConditionKeys(requestContext, claims map[string]interface{}) {
+	issuer, _ := claims["iss"].(string)
+	name := issuerWithoutScheme(issuer)
+	if !strings.ContainsAny(name, "./:") {
+		return
+	}
+	for claim, value := range claims {
+		requestContext[name+":"+claim] = value
+	}
+}
+
+func issuerWithoutScheme(issuer string) string {
+	if _, rest, found := strings.Cut(issuer, "://"); found {
+		return rest
+	}
+	return issuer
 }

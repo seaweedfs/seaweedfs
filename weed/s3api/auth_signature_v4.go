@@ -558,6 +558,10 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 	}
 	// Token attributes reach the request context; only the bearer path asserts trusted issuers.
 	delete(claims, "seaweed:oidc-issuers")
+	delete(claims, sessionOwnersClaim)
+	if integration, ok := iam.iamIntegration.(*S3IAMIntegration); ok {
+		claims[sessionOwnersClaim] = integration.stsService.SessionOwners(sessionInfo)
+	}
 	// The session's user is the one it was issued to, never a claim the
 	// identity provider forwarded.
 	if sessionInfo.ExternalUserId != "" {

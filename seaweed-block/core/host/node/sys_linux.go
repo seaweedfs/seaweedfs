@@ -136,15 +136,21 @@ func lockVolume(name string) (unlock func(), err error) {
 		return nil, err
 	}
 	path := lockPlace + "/" + name + ".lock"
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	const flags = unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK // a pipe would hold up the opening
+	fd, err := unix.Open(path, flags, 0)
 	if errors.Is(err, unix.ENOENT) {
-		fd, err = unix.Open(path, unix.O_RDONLY|unix.O_CREAT|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0o644)
+		fd, err = unix.Open(path, flags|unix.O_CREAT, 0o644)
 		if err == nil {
 			err = unix.Fchmod(fd, 0o644) // whatever the umask is
 		}
 	}
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFREG {
+		_ = unix.Close(fd)
+		return nil, errors.Join(err, fmt.Errorf("%s is not a plain file", path))
 	}
 	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		_ = unix.Close(fd)

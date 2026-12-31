@@ -1,5 +1,7 @@
 {{- include "seaweedfs.compat" . -}}
 {{- if .Values.filer.enabled }}
+{{- $extraVolumes := include "seaweedfs.tplvalues.render" (dict "value" (.Values.filer.extraVolumes | default "") "context" $) }}
+{{- $extraVolumeMounts := include "seaweedfs.tplvalues.render" (dict "value" (.Values.filer.extraVolumeMounts | default "") "context" $) }}
 {{- $s3PreStopSeconds := 0 }}
 {{- if .Values.filer.s3.enabled }}
 {{- $s3PreStopSeconds = .Values.filer.s3.preStopSeconds | int }}
@@ -305,7 +307,7 @@ spec:
               {{ . }} \
               {{- end }}
           volumeMounts:
-            {{- include "seaweedfs.tmpDirVolumeMount" (list . .Values.filer.containerSecurityContext (tpl (.Values.filer.extraVolumeMounts | default "") .) (tpl (.Values.filer.extraVolumes | default "") .)) | nindent 12 }}
+            {{- include "seaweedfs.tmpDirVolumeMount" (list . .Values.filer.containerSecurityContext $extraVolumeMounts $extraVolumes) | nindent 12 }}
             {{- if (or (eq .Values.filer.logs.type "hostPath") (eq .Values.filer.logs.type "persistentVolumeClaim") (eq .Values.filer.logs.type "emptyDir") (eq .Values.filer.logs.type "existingClaim")) }}
             - name: seaweedfs-filer-log-volume
               mountPath: "/logs/"
@@ -351,7 +353,7 @@ spec:
             {{- include "seaweedfs.s3.tlsVolumeMount" . | nindent 12 }}
             {{- end }}
             {{- end }}
-            {{ tpl .Values.filer.extraVolumeMounts . | nindent 12 | trim }}
+            {{- with $extraVolumeMounts }}{{ . | nindent 12 }}{{- end }}
           ports:
             - containerPort: {{ .Values.filer.port }}
               name: swfs-filer
@@ -423,7 +425,7 @@ spec:
         {{- include "seaweedfs.tplvalues.render" (dict "value" .Values.filer.sidecars "context" $) | nindent 8 }}
         {{- end }}
       volumes:
-        {{- include "seaweedfs.tmpDirVolume" (list . .Values.filer.containerSecurityContext (tpl (.Values.filer.extraVolumeMounts | default "") .) (tpl (.Values.filer.extraVolumes | default "") .) false) | nindent 8 }}
+        {{- include "seaweedfs.tmpDirVolume" (list . .Values.filer.containerSecurityContext $extraVolumeMounts $extraVolumes false) | nindent 8 }}
         {{- if eq .Values.filer.logs.type "hostPath" }}
         - name: seaweedfs-filer-log-volume
           hostPath:
@@ -498,7 +500,7 @@ spec:
         {{- include "seaweedfs.s3.tlsVolume" . | nindent 8 }}
         {{- end }}
         {{- end }}
-        {{ tpl .Values.filer.extraVolumes . | indent 8 | trim }}
+        {{- with $extraVolumes }}{{ . | nindent 8 }}{{- end }}
       {{- if .Values.filer.nodeSelector }}
       nodeSelector:
         {{ tpl .Values.filer.nodeSelector . | indent 8 | trim }}

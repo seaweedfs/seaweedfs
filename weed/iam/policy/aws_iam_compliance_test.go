@@ -332,7 +332,7 @@ func TestResourceMatchingIsCaseSensitive(t *testing.T) {
 				Principal: "user",
 				Action:    "s3:getobject",
 				Resource:  tt.resource,
-			}, []string{"object-policy"})
+			}, []string{"object-policy"}, nil)
 			require.NoError(t, err)
 			assert.Equal(t, tt.expected, result.Effect)
 		})
@@ -401,7 +401,7 @@ func TestArnConditionsInDenyStatements(t *testing.T) {
 			}
 			result, err := engine.Evaluate(context.Background(), "", &EvaluationContext{
 				Principal: dan, Action: "s3:GetObject", Resource: "arn:aws:s3:::b/k", RequestContext: requestContext,
-			}, []string{"p"})
+			}, []string{"p"}, nil)
 			require.NoError(t, err)
 			assert.Equal(t, tt.expected, result.Effect)
 		})
@@ -443,7 +443,7 @@ func TestIfExistsConditions(t *testing.T) {
 			}}))
 			result, err := engine.Evaluate(context.Background(), "", &EvaluationContext{
 				Principal: "arn:aws:iam::000000000000:user/dan", Action: "s3:GetObject", Resource: "arn:aws:s3:::b/k", RequestContext: tt.context,
-			}, []string{"p"})
+			}, []string{"p"}, nil)
 			require.NoError(t, err)
 			assert.Equal(t, tt.expected, result.Effect)
 		})

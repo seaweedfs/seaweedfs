@@ -546,7 +546,7 @@ func isVersionFileWrite(entry *filer_pb.Entry) bool {
 	if entry == nil || entry.IsDirectory || isDeleteMarkerEntry(entry) {
 		return false
 	}
-	return len(entry.Extended[s3_constants.ExtVersionIdKey]) > 0
+	return len(entry.Extended[s3_constants.ExtVersionIdKey]) > 0 && s3lifecycle.VersionIDOfFile(entry.Name, entry.Extended) != ""
 }
 
 // routeVersionFileExpiration schedules current-version expiration from a

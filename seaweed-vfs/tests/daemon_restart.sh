@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # What happens to unsynced writes of the kernel mount when sw-kd goes away: a
-# stop saves them, and after a kill fsync() and close() fail. Over both
-# transports.
+# stop saves them, and after a kill fsync() and close() fail. Also what two mounts
+# show of each other's changes. Over both transports.
 #
 # Run as root. Needs weed in PATH (or WEED_BIN), a built sw-kd (or SW_KD_BIN),
 # python3, and the headers of the running kernel.
@@ -105,6 +105,9 @@ def run(op, name, arg=None):
         data = memoryview(name[-1:].encode() * int(arg))
         while data:
             data = data[os.write(fds[name], data):]
+    elif op == "has":
+        if os.pread(fds[name], 4096, 0) != name[-1:].encode() * int(arg):
+            raise OSError(errno.ENODATA, name)
     elif op == "seek":
         os.lseek(fds[name], int(arg), os.SEEK_SET)
     elif op == "truncate":
@@ -128,6 +131,130 @@ for line in sys.stdin:
     except OSError as e:
         print(errno.errorcode[e.errno], flush=True)
 P
+# Work on the same files in two directories, which are of two mounts. Prints what
+# goes wrong.
+cat >"$W/both.py" <<'P'
+import fcntl, multiprocessing, os, sys, time
+a, b = sys.argv[2:]
+def put(path, data=b"x"):
+    with open(path, "wb") as f:
+        f.write(data)
+def beside(*jobs): # run them until the caller is done
+    def run(job):
+        while True:
+            job()
+    started = [multiprocessing.Process(target=run, args=(j,), daemon=True) for j in jobs]
+    for p in started:
+        p.start()
+    return lambda: [p.terminate() or p.join() for p in started]
+def appended(path, key, lines):
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND)
+    for i in range(lines):
+        os.write(fd, b"%s%04d\n" % (key, i))
+    os.close(fd)
+def read(): # an open file, without a stat of it
+    put(f"{a}/r", b"one")
+    fd = os.open(f"{b}/r", os.O_RDONLY)
+    got = [os.read(fd, 99)]
+    with open(f"{a}/r", "ab") as f:
+        f.write(b"two")
+    got.append(os.read(fd, 99))
+    os.truncate(f"{a}/r", 2)
+    got += [os.pread(fd, 99, 0), os.lseek(fd, 0, os.SEEK_END)]
+    if got != [b"one", b"two", b"on", 2]:
+        print("read", got)
+def unlock(): # through a descriptor that is only for reading
+    put(f"{a}/l")
+    w, r = os.open(f"{a}/l", os.O_WRONLY), os.open(f"{b}/l", os.O_RDONLY)
+    os.write(w, b"new")
+    os.chmod(f"{b}/l", 0o640)
+    fcntl.flock(r, fcntl.LOCK_SH)
+    before = os.stat(f"{a}/l").st_mtime_ns, os.stat(f"{b}/l").st_mtime_ns
+    fcntl.flock(r, fcntl.LOCK_UN)
+    after = os.stat(f"{a}/l").st_mtime_ns, os.stat(f"{b}/l").st_mtime_ns
+    if before[0] == after[0] or before[1] == after[1] or after[0] != after[1]:
+        print("unlock", before, after)
+def fstat(): # a file that has lost the name it was opened by
+    for i in range(60):
+        put(f"{a}/f{i}")
+        fds = [os.open(f"{m}/f{i}", os.O_RDONLY) for m in (a, b)]
+        os.link(f"{a}/f{i}", f"{a}/g{i}")
+        os.unlink(f"{a}/f{i}")
+        if [os.fstat(fd).st_nlink for fd in fds] != [1, 1]:
+            print("fstat", i)
+def links(): # the count, while others fetch it
+    put(f"{a}/n")
+    stop = beside(lambda: os.stat(f"{a}/n"), lambda: os.stat(f"{a}/n"), lambda: os.chmod(f"{b}/n", 0o640))
+    for i in range(100):
+        os.link(f"{a}/n", f"{a}/o")
+        if i % 2:
+            put(f"{a}/p")
+            os.rename(f"{a}/p", f"{a}/o")
+        os.unlink(f"{a}/o")
+        if os.stat(f"{a}/n").st_nlink != 1:
+            print("links", i)
+    stop()
+def last(): # a name that was the last one, until the other mount made a link
+    for d in ("d", "e"):
+        os.mkdir(f"{a}/{d}")
+    put(f"{a}/d/f")
+    def stat(name):
+        try:
+            os.stat(f"{a}/{name}")
+        except FileNotFoundError:
+            pass
+    stop = beside(lambda: stat("d/f"), lambda: stat("d/f"), lambda: stat("e/g"))
+    for i in range(100):
+        put(f"{a}/d/f")
+        os.stat(f"{a}/d/f")
+        os.link(f"{b}/d/f", f"{b}/e/g")
+        os.unlink(f"{a}/d/f")
+        try:
+            os.link(f"{a}/e/g", f"{a}/e/h")
+            if os.stat(f"{a}/e/g").st_nlink != 2:
+                print("last", i)
+            os.unlink(f"{a}/e/h")
+        except FileNotFoundError:
+            print("last: no link", i)
+        os.unlink(f"{a}/e/g")
+    stop()
+def allocate(): # inside what the other mount wrote
+    put(f"{a}/s")
+    fd = os.open(f"{a}/s", os.O_WRONLY)
+    os.fstat(fd)
+    put(f"{b}/s", b"z" * 9999)
+    os.posix_fallocate(fd, 0, 4096)
+    if os.stat(f"{b}/s").st_size != 9999:
+        print("allocate", os.stat(f"{b}/s").st_size)
+    for m in (a, b): # without a name, and with outdated attributes
+        put(f"{a}/s", b"z" * 9999)
+        fd = os.open(f"{a}/s", os.O_WRONLY)
+        os.link(f"{a}/s", f"{a}/t")
+        os.unlink(f"{m}/s")
+        os.unlink(f"{m}/t")
+        os.posix_fallocate(fd, 0, 4096)
+def append(): # beside writes and appends of the other mount
+    put(f"{a}/w")
+    fd = os.open(f"{b}/w", os.O_WRONLY)
+    stop = beside(lambda: os.pwrite(fd, b"y", 0), lambda: os.pwrite(fd, b"y", 0))
+    appended(f"{a}/w", b"a", 200)
+    stop()
+    with open(f"{a}/w", "rb") as f:
+        lines = f.read()[1:].splitlines()
+    if lines != [b"a%04d" % i for i in range(200)]:
+        print("append", len(set(lines)), "of 200 lines beside writes")
+    put(f"{a}/log", b"")
+    both = [multiprocessing.Process(target=appended, args=(f"{m}/log", k, 200)) for m, k in ((a, b"a"), (b, b"b"))]
+    for p in both:
+        p.start()
+    for p in both:
+        p.join()
+    with open(f"{a}/log", "rb") as f:
+        lines = f.read().splitlines()
+    if sorted(lines) != [b"%s%04d" % (k, i) for k in (b"a", b"b") for i in range(200)]:
+        print("append", len(set(lines)), "of 400 lines")
+globals()[sys.argv[1]]()
+P
 file() { # op, name, [arg]
     echo "$*" >&"${WRITER[1]}"
     read -r answer <&"${WRITER[0]}" || die "the writer ended"
@@ -137,6 +264,11 @@ does() { # want, op, name, [arg]
     shift
     file "$@"
     check "$*" "$answer" "$want"
+}
+empty() { # what, file
+    local x
+    x=$(cat "$2") || die "$1"
+    check "$1" "$x" ""
 }
 content() { # name, size: that many of the name's last letter
     check "$1 has its $2 bytes" "$(cmp "$M/$1" <(head -c "$2" /dev/zero | tr '\0' "${1: -1}") 2>&1)" ""
@@ -291,14 +423,85 @@ for transport in "" "--io-uring"; do
 
     # The files of a copied bucket have the numbers of the original.
     b="$M/buckets/${t}orig"
-    mkdir -p "$b"
+    mkdir -p "$b/sub"
+    printf 'old' >"$b/e"
     printf 'old' >"$b/f"
     printf 'old' >"$b/g"
+    : >"$b/h"
+    : >"$b/j"
+    printf 'old' >"$b/sub/g"
     weed_shell "fs.meta.save -o $W/${t}meta /buckets/${t}orig"
     python3 -c 'import sys
 data = open(sys.argv[1], "rb").read()
 open(sys.argv[1], "wb").write(data.replace(b"orig", b"copy"))' "$W/${t}meta"
     weed_shell "fs.meta.load $W/${t}meta"
+    # One mount has both open.
+    for f in e sub/g; do
+        does ok open "buckets/${t}orig/$f"
+        ls -lR "$M/buckets" >/dev/null
+        does ok open "buckets/${t}copy/$f"
+        before=$(cat "$M/buckets/${t}copy/$f")
+        does ok write "buckets/${t}orig/$f" 7
+        check "a write to $f does not show in the copy" "$(cat "$M/buckets/${t}copy/$f")" "$before"
+        does ok write "buckets/${t}copy/$f" 6
+        does ok close "buckets/${t}orig/$f"
+        does ok close "buckets/${t}copy/$f"
+        x=${f: -1}
+        check "each $f has what was written to it" \
+            "$(saved "buckets/${t}orig/$f") $(saved "buckets/${t}copy/$f")" "$x$x$x$x$x$x$x $x$x$x$x$x$x"
+    done
+    # A directory renamed elsewhere takes its open files along, also if there is a copy.
+    does ok open "buckets/${t}orig/sub/g"
+    does ok open "buckets/${t}copy/sub/g"
+    mv "$M2/buckets/${t}orig/sub" "$M2/buckets/${t}orig/was"
+    check "the renamed directory shows" "$(cat "$b/was/g")" ggggggg
+    does ok write "buckets/${t}orig/sub/g" 9
+    does ok close "buckets/${t}orig/sub/g"
+    does ok close "buckets/${t}copy/sub/g"
+    check "the write went to the renamed directory" \
+        "$(saved "buckets/${t}orig/was/g") $(saved "buckets/${t}copy/sub/g")" "ggggggggg gggggg"
+    # What was removed here does not come back as the copy.
+    does ok open "buckets/${t}orig/h"
+    echo 2 >/proc/sys/vm/drop_caches
+    does ok write "buckets/${t}orig/h" 7
+    check "the original has the write" "$(cat "$b/h")" hhhhhhh
+    rm "$b/h" || die "rm h"
+    empty "the copy of a removed file is still empty" "$M/buckets/${t}copy/h"
+    does ok open "buckets/${t}copy/h"
+    does ok write "buckets/${t}copy/h" 5
+    does ok close "buckets/${t}copy/h"
+    file close "buckets/${t}orig/h"
+    check "and what was written to it" "$(saved "buckets/${t}copy/h")" hhhhh
+    # Nor do hard links to a file and to its copy get mixed up.
+    does ok open "buckets/${t}orig/j"
+    does ok write "buckets/${t}orig/j" 7
+    ln "$b/j" "$b/k"
+    ln "$M2/buckets/${t}orig/j" "$M2/buckets/${t}orig/l"
+    ln "$M2/buckets/${t}copy/j" "$M2/buckets/${t}copy/k"
+    empty "a link to the copy has its content" "$M/buckets/${t}copy/k"
+    check "the links to the original have the write" "$(cat "$b/k") $(cat "$b/l")" "jjjjjjj jjjjjjj"
+    does ok open "buckets/${t}copy/k"
+    does ok write "buckets/${t}copy/k" 5
+    does ok close "buckets/${t}orig/j"
+    does ok close "buckets/${t}copy/k"
+    check "each is saved with its links" \
+        "$(saved "buckets/${t}orig/l") $(saved "buckets/${t}copy/j")" "jjjjjjj kkkkk"
+    # A file that is open here, and linked elsewhere, stays one file when its name goes.
+    for f in m n; do
+        does ok open "buckets/${t}orig/$f"
+        does ok write "buckets/${t}orig/$f" 3
+        does ok fsync "buckets/${t}orig/$f"
+        does ok has "buckets/${t}orig/$f" 3
+        ln "$M2/buckets/${t}orig/$f" "$M2/buckets/${t}orig/$f$f"
+        if [ "$f" = m ]; then rm "$b/m"; else mv "$b/e" "$b/n"; fi || die "$f stays"
+        does ok open "buckets/${t}orig/$f$f"
+        does ok write "buckets/${t}orig/$f$f" 5
+        does ok has "buckets/${t}orig/$f" 5
+        does ok close "buckets/${t}orig/$f$f"
+        does ok close "buckets/${t}orig/$f"
+        check "$f$f is saved" "$(saved "buckets/${t}orig/$f$f")" "$f$f$f$f$f"
+    done
+    # And each of two mounts has one.
     does ok open "buckets/${t}orig/f"
     does ok open "$M2/buckets/${t}copy/f"
     check "both have one number" "$(stat -c %i "$b/f")" "$(stat -c %i "$M2/buckets/${t}copy/f")"
@@ -314,13 +517,15 @@ open(sys.argv[1], "wb").write(data.replace(b"orig", b"copy"))' "$W/${t}meta"
         "$(cat "$b/f") $(cat "$M2/buckets/${t}copy/f")" "fffff ffff"
     # So does a directory copied within the bucket.
     mkdir "$b/dir-a"
-    for f in f g h; do printf 'old' >"$b/dir-a/$f"; done
+    for f in f g h p q r s; do printf 'old' >"$b/dir-a/$f"; done
     weed_shell "fs.meta.save -o $W/${t}meta /buckets/${t}orig/dir-a"
     python3 -c 'import sys
 data = open(sys.argv[1], "rb").read()
 open(sys.argv[1], "wb").write(data.replace(b"dir-a", b"dir-b"))' "$W/${t}meta"
     weed_shell "fs.meta.load $W/${t}meta"
     a="buckets/${t}orig/dir-a" c="$M2/buckets/${t}orig/dir-b"
+    # The two share their chunks, which go when either is written.
+    for f in f g h p q r s; do printf 'old' >"$c/$f"; printf 'old' >"$M/$a/$f"; done
     for f in f g; do
         does ok open "$a/$f"
         does ok open "$c/$f"
@@ -348,6 +553,56 @@ open(sys.argv[1], "wb").write(data.replace(b"dir-a", b"dir-b"))' "$W/${t}meta"
     does ok close "$c/h"
     check "a renamed file and its copy have their writes" \
         "$(saved "$a/was") $(saved "buckets/${t}orig/dir-b/h")" "hhhhhhh hld"
+    # A link made here and replaced elsewhere by the copy: other links are still found.
+    does ok open "$a/p"
+    does ok write "$a/p" 5
+    does ok fsync "$a/p"
+    does ok has "$a/p" 5
+    ln "$M/$a/p" "$M/$a/pp" || die "ln pp"
+    rm "$M2/$a/pp" || die "rm pp"
+    ln "$c/p" "$M2/$a/pp" || die "ln the copy to pp"
+    ln "$M2/$a/p" "$M2/$a/ppp" || die "ln ppp"
+    does ok open "$a/ppp"
+    does ok write "$a/ppp" 7
+    does ok has "$a/p" 7
+    does ok close "$a/ppp"
+    does ok close "$a/p"
+    # Nor does an open file become the copy that took its name elsewhere.
+    does ok open "$a/q"
+    does ok write "$a/q" 5
+    does ok fsync "$a/q"
+    does ok has "$a/q" 5
+    ln "$M/$a/q" "$M/$a/qq" || die "ln qq"
+    rm "$M/$a/qq" || die "rm qq"
+    ln "$c/q" "$c/qq" || die "ln the copy"
+    rm "$M2/$a/q" || die "rm q elsewhere"
+    ln "$c/q" "$M2/$a/q" || die "ln the copy to q"
+    rm "$M/$a/q" || die "rm q"
+    check "a link to the copy has its content" "$(cat "$M/buckets/${t}orig/dir-b/qq")" old
+    does ok has "$a/q" 5
+    file close "$a/q"
+    # And the name shows the copy at once.
+    does ok open "$a/r"
+    does ok write "$a/r" 5
+    does ok fsync "$a/r"
+    does ok has "$a/r" 5
+    ln "$M/$a/r" "$M/$a/rr" || die "ln rr"
+    ln "$c/r" "$M2/$a/link" || die "ln the copy to link"
+    # Not with mv, for which the two are one file.
+    python3 -I -c 'import os, sys; os.rename(*sys.argv[1:])' "$M2/$a/link" "$M2/$a/r" || die "mv link r"
+    check "a replaced name shows the copy" "$(cat "$M/$a/r")" old
+    does ok has "$a/r" 5
+    check "a mode set by name is set for the copy" \
+        "$(chmod 604 "$M/$a/r"; stat -c %a "$M/$a/r" "$c/r" "$M/$a/rr" | xargs)" "604 604 644"
+    does ok close "$a/r"
+    # What is mounted on a file goes when the copy takes the name.
+    ln "$M/$a/s" "$M/$a/ss" || die "ln ss"
+    mount --bind "$W/both.py" "$M/$a/s" || die "mount on s"
+    touch "$M2/$a/beside"
+    check "a mount on a file stays" "$(cmp "$M/$a/s" "$W/both.py" 2>&1)" ""
+    ln "$c/s" "$M2/$a/link" || die "ln the copy of s to link"
+    python3 -I -c 'import os, sys; os.rename(*sys.argv[1:])' "$M2/$a/link" "$M2/$a/s" || die "mv link s"
+    check "until the copy replaces it" "$(cat "$M/$a/s") $(grep -c "$M/$a/s " /proc/mounts)" "old 0"
     # A release that finds its file replaced tells the others that have it open,
     # also if there are unsaved changes in the copy.
     does ok open "buckets/${t}orig/f"
@@ -382,6 +637,65 @@ open(sys.argv[1], "wb").write(data.replace(b"dir-a", b"dir-b"))' "$W/${t}meta"
     does EIO fsync "buckets/${t}orig/h"
     does ok fsync "buckets/${t}orig/h"
     does ok close "buckets/${t}orig/h"
+
+    # Each mount shows at once what was changed through the other.
+    d="${t}both"
+    mkdir "$M/$d"
+    printf 'one' >"$M/$d/f"
+    check "names" "$(ls "$M2/$d")" f
+    check "content" "$(cat "$M2/$d/f")" one
+    ln "$M/$d/f" "$M/$d/g"
+    check "a link counts in the other mount" "$(stat -c %h "$M2/$d/f")" 2
+    printf 'two' >"$M2/$d/g"
+    check "a write shows under the other name" "$(cat "$M/$d/f")" two
+    chmod 640 "$M/$d/f"
+    truncate -s 2 "$M/$d/f"
+    check "so do a mode and a size" "$(stat -c '%a %s' "$M2/$d/g") $(cat "$M2/$d/g")" "640 2 tw"
+    does ok open "$d/f"
+    does ok write "$d/f" 3
+    check "and what is not saved yet" "$(cat "$M2/$d/f")" fff
+    before=$(stat -c %y "$M2/$d/f")
+    does ok close "$d/f"
+    check "the save shows its time" "$([ "$(stat -c %y "$M2/$d/f")" != "$before" ] && echo new)" new
+    rm "$M/$d/g"
+    check "a removed name is gone" "$(ls "$M2/$d") $(stat -c %h "$M2/$d/f")" "f 1"
+    printf 'new' >"$M2/$d/tmp"
+    exec {fd}<"$M/$d/f"
+    old=$(stat -L -c %i "/proc/self/fd/$fd")
+    mv "$M2/$d/tmp" "$M2/$d/f"
+    check "a replaced name has the new file" "$(cat "$M/$d/f")" new
+    check "a descriptor keeps the old one" "$(stat -L -c %i "/proc/self/fd/$fd")" "$old"
+    exec {fd}<&-
+    mkdir "$M/$d/sub"
+    check "a directory that is not there" "$(ls "$M2/$d/moved" 2>&1 | grep -o 'No such file')" "No such file"
+    mv "$M/$d/sub" "$M/$d/moved"
+    printf 'in' >"$M/$d/moved/i"
+    check "a moved one shows what is in it" "$(cat "$M2/$d/moved/i")" in
+    # What is mounted in a mount stays when a name beside it changes.
+    mkdir -p "$M/$d/over/deep"
+    mount -t tmpfs tmpfs "$M2/$d/over" && mkdir "$M2/$d/over/in" || die "tmpfs"
+    mount -t tmpfs tmpfs "$M2/$d/moved" || die "tmpfs"
+    touch "$M/$d/beside"
+    check "a name made in the other mount" "$(ls "$M2/$d")" "$(printf 'beside\nf\nmoved\nover')"
+    check "leaves a mount" "$(ls "$M2/$d/over")" in
+    elsewhere PUT "$d/remote"
+    until_true $$ "" test -e "$M2/$d/remote"
+    check "so does one made by another client" "$(ls "$M2/$d/over")" in
+    umount "$M2/$d/over"
+    check "which hid the directory" "$(ls "$M2/$d/over")" deep
+    rm -r "$M/$d/moved"
+    check "a removed directory is gone with its mount" \
+        "$(ls "$M2/$d/moved" 2>&1 | grep -o 'No such file') $(grep -c "$M2/$d/moved" /proc/mounts)" "No such file 0"
+    for test in read unlock fstat links last allocate append; do
+        check "$test in two mounts" "$(python3 -I "$W/both.py" "$test" "$M/$d" "$M2/$d" 2>&1; echo $?)" 0
+    done
+    rm -r "$M2/$d"
+    check "all gone" "$(ls "$M/$d" 2>&1 | grep -o 'No such file')" "No such file"
+    for test in "shared_inodes.sh $M $M2" "concurrent_attrs.sh $M $M2" "concurrent_attrs.sh $M2 $M"; do
+        # shellcheck disable=SC2086
+        out=$(bash "$HERE"/$test 2>&1)
+        check "$test" "$? $(grep FAIL <<<"$out")" "0 "
+    done
 
     # A file that is open and saved shows what another client then writes. The
     # changes are told in their order.

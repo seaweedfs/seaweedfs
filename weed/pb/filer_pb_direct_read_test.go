@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -294,8 +295,8 @@ func failingReaderFn(base LogFileReaderFn, failKey string, err error) LogFileRea
 	}
 }
 
-// A real (non not-found) read error must fail the whole replay, not silently
-// drop the file and advance the cursor.
+// A read error must fail the whole replay, not silently drop the file and
+// advance the cursor.
 func TestReadLogFileRefsMultiFilerGenuineErrorAborts(t *testing.T) {
 	files := newTestLogFiles(3, 2, 10, 0)
 	failKey := files.refs[2].Chunks[0].FileId // filer01's first file
@@ -313,25 +314,51 @@ func TestReadLogFileRefsMultiFilerGenuineErrorAborts(t *testing.T) {
 	}
 }
 
-// A chunk-not-found error skips only that file (volume gone), not the replay.
-func TestReadLogFileRefsMultiFilerNotFoundSkips(t *testing.T) {
-	files := newTestLogFiles(3, 2, 10, 0)
-	skipKey := files.refs[2].Chunks[0].FileId // filer01's first file
-	readerFn := failingReaderFn(files.readerFn(), skipKey, fmt.Errorf("volume not found: %s", skipKey))
+// A missing chunk fails the replay, even one in the middle of a log file: its
+// volume may be one the master has not heard from yet. What the replay did not
+// deliver stays ahead of its last checkpoint.
+func TestReadLogFileRefsMissingChunkFails(t *testing.T) {
+	for name, missing := range map[string]error{
+		"its volume is not known":  errors.New("volume 7 not found"),
+		"its lookup got no answer": fmt.Errorf("volume 7 not found for fileId 7,01: provider lookup failed: %w: all filers down", ErrLookupUnanswered),
+		"its volume lacks it":      errors.New("http://volume:8080/7,01: 404 Not Found: not found"),
+	} {
+		for _, filers := range []int{1, 3} {
+			t.Run(fmt.Sprintf("%s, %d filers", name, filers), func(t *testing.T) {
+				files := newTestLogFiles(filers, 3, 10, 0)
+				replay := func(readerFn LogFileReaderFn) (delivered []int64, checkpoint int64, err error) {
+					_, err = ReadLogFileRefs(context.Background(), files.refs, readerFn, 0, 0,
+						PathFilter{PathPrefix: "/"},
+						func(resp *filer_pb.SubscribeMetadataResponse) error {
+							delivered = append(delivered, resp.TsNs)
+							return nil
+						}, func(tsNs int64) { checkpoint = tsNs })
+					return delivered, checkpoint, err
+				}
+				all, _, err := replay(files.readerFn())
+				if err != nil {
+					t.Fatalf("replay with every chunk there: %v", err)
+				}
 
-	var count int64
-	_, err := ReadLogFileRefs(context.Background(), files.refs, readerFn, 0, 0,
-		PathFilter{PathPrefix: "/"},
-		func(resp *filer_pb.SubscribeMetadataResponse) error {
-			atomic.AddInt64(&count, 1)
-			return nil
-		}, nil)
-	if err != nil {
-		t.Fatalf("chunk-not-found should be skipped, got error: %v", err)
-	}
-	expected := int64(files.totalEvents() - 10) // one skipped file's events
-	if count != expected {
-		t.Fatalf("expected %d events after skipping one file, got %d", expected, count)
+				gone := files.refs[1].Chunks[0].FileId // the first filer's second file
+				delivered, checkpoint, err := replay(func(chunks []*filer_pb.FileChunk) (io.ReadCloser, error) {
+					if chunks[0].FileId != gone {
+						return files.readerFn()(chunks)
+					}
+					data := files.fileData[gone]
+					return io.NopCloser(io.MultiReader(bytes.NewReader(data[:len(data)/2]), iotest.ErrReader(missing))), nil
+				})
+				if !errors.Is(err, ErrLogFileMissing) || !errors.Is(err, missing) {
+					t.Fatalf("the replay ended with %v, want ErrLogFileMissing for %v", err, missing)
+				}
+				if len(delivered) >= len(all) || !slices.Equal(delivered, all[:len(delivered)]) {
+					t.Fatalf("%d of %d events delivered, and not the first ones", len(delivered), len(all))
+				}
+				if checkpoint >= all[len(delivered)] {
+					t.Fatalf("the checkpoint is past an event that was not delivered")
+				}
+			})
+		}
 	}
 }
 
@@ -504,51 +531,6 @@ func TestReadLogFileRefsCancelDoesNotWaitForWedgedReader(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("a cancelled replay kept waiting for a wedged chunk read")
-	}
-}
-
-// TestReadLogFileRefsSingleFilerNotFoundSkips confirms a chunk-not-found on the
-// single-filer path skips just that file, not the whole replay.
-func TestReadLogFileRefsSingleFilerNotFoundSkips(t *testing.T) {
-	files := newTestLogFiles(1, 3, 10, 0)
-	skipKey := files.refs[1].Chunks[0].FileId // second file
-	readerFn := failingReaderFn(files.readerFn(), skipKey, fmt.Errorf("volume not found: %s", skipKey))
-
-	var count int
-	_, err := ReadLogFileRefs(context.Background(), files.refs, readerFn, 0, 0,
-		PathFilter{PathPrefix: "/"},
-		func(resp *filer_pb.SubscribeMetadataResponse) error {
-			count++
-			return nil
-		}, nil)
-	if err != nil {
-		t.Fatalf("chunk-not-found should be skipped, got error: %v", err)
-	}
-	if want := files.totalEvents() - 10; count != want {
-		t.Fatalf("expected %d events after skipping one file, got %d", want, count)
-	}
-}
-
-// A lookup that got no answer says nothing about the volume, even when its
-// error reads "volume N not found": the file must fail the replay, not be
-// skipped. The mount's lookup fails like this inside the reader, on Read.
-func TestReadLogFileRefsUnansweredLookupAborts(t *testing.T) {
-	files := newTestLogFiles(1, 3, 10, 0)
-	failKey := files.refs[1].Chunks[0].FileId // second file
-	lookupErr := fmt.Errorf("volume 7 not found for fileId 7,01: provider lookup failed: %w: all filers down", ErrLookupUnanswered)
-	base := files.readerFn()
-	readerFn := func(chunks []*filer_pb.FileChunk) (io.ReadCloser, error) {
-		if chunks[0].FileId == failKey {
-			return io.NopCloser(iotest.ErrReader(lookupErr)), nil
-		}
-		return base(chunks)
-	}
-
-	_, err := ReadLogFileRefs(context.Background(), files.refs, readerFn, 0, 0,
-		PathFilter{PathPrefix: "/"},
-		func(*filer_pb.SubscribeMetadataResponse) error { return nil }, nil)
-	if !errors.Is(err, ErrLookupUnanswered) {
-		t.Fatalf("a log file whose volume lookup got no answer was skipped, err=%v", err)
 	}
 }
 

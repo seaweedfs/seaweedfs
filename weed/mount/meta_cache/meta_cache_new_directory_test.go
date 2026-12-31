@@ -40,7 +40,7 @@ func TestNewDirectoryStaysCached(t *testing.T) {
 			mc, cached, _, _ := newTestMetaCache(t, map[util.FullPath]bool{"/": true})
 			defer mc.Shutdown()
 			mc.SetUncacheFn(func(dir util.FullPath) { cached[dir] = false })
-			mc.BeginNewDirectory(dir)
+			mc.BeginNewDirectory(dir, 1)
 			mc.PublishNewDirectory(ctx, dir, 7, 1000, true)
 			if tt.listed {
 				if err := mc.BeginDirectoryBuild(ctx, dir); err != nil {
@@ -155,7 +155,7 @@ func TestNewDirectoryIsForgotten(t *testing.T) {
 	ctx, dir := context.Background(), util.FullPath("/dir")
 	for name, end := range map[string]func(*MetaCache){
 		"not made": func(mc *MetaCache) {
-			mc.BeginNewDirectory(dir)
+			mc.BeginNewDirectory(dir, 1)
 			mc.AbortNewDirectory(dir)
 		},
 		"left by the kernel": func(mc *MetaCache) { mc.PurgeDirectoryChildren(dir, nil) },
@@ -194,7 +194,7 @@ func TestNewDirectoryEventUnderAnEarlierVersion(t *testing.T) {
 	if err := mc.InsertEntry(ctx, filer.FromPbEntry(string(dir), fileEntry("f", 1)), 900); err != nil {
 		t.Fatal(err)
 	}
-	mc.BeginNewDirectory(dir)
+	mc.BeginNewDirectory(dir, 1)
 	if err := mc.ApplyMetadataResponse(ctx, &filer_pb.SubscribeMetadataResponse{Directory: string(dir), TsNs: 800,
 		EventNotification: &filer_pb.EventNotification{NewEntry: fileEntry("f", 1), NewParentPath: string(dir)}}, SubscriberMetadataResponseApplyOptions); err != nil {
 		t.Fatal(err)
@@ -218,7 +218,7 @@ func TestNewDirectoryDiscardsAListingInFlight(t *testing.T) {
 	if err := mc.InsertEntry(ctx, filer.FromPbEntry(string(dir), fileEntry("old", 1)), 900); err != nil {
 		t.Fatal(err)
 	}
-	mc.BeginNewDirectory(dir)
+	mc.BeginNewDirectory(dir, 1)
 	mc.PublishNewDirectory(ctx, dir, 7, 1000, true)
 	if err := mc.CompleteDirectoryBuild(ctx, dir, 950, nil); !errors.Is(err, ErrDirectoryBuildDiscarded) {
 		t.Fatalf("completing the listing in flight: %v", err)
@@ -248,7 +248,7 @@ func TestNewDirectoryAfterAListingPublishedMeanwhile(t *testing.T) {
 	mc, cached, _, _ := newTestMetaCache(t, map[util.FullPath]bool{"/": true})
 	defer mc.Shutdown()
 	mc.SetUncacheFn(func(dir util.FullPath) { cached[dir] = false })
-	mc.BeginNewDirectory(dir)
+	mc.BeginNewDirectory(dir, 1)
 	if err := mc.BeginDirectoryBuild(ctx, dir); err != nil {
 		t.Fatal(err)
 	}
@@ -276,7 +276,7 @@ func TestNewDirectoryListingDoesNotPublishWithoutItsRows(t *testing.T) {
 	}
 	const n = 8 * rebuildWipeBatchSize // a wipe of them takes several holds of the lock
 	fillRebuildWipeDir(t, mc, dir, n)
-	mc.BeginNewDirectory(dir)
+	mc.BeginNewDirectory(dir, 1)
 	completed := make(chan error, 1)
 	var started sync.Once
 	complete := func() {
@@ -335,7 +335,7 @@ func TestNewDirectoryLeavesTheVersionsOfAnEarlierOne(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			mc.BeginNewDirectory(dir)
+			mc.BeginNewDirectory(dir, 1)
 			mc.PublishNewDirectory(ctx, dir, 7, 2000, true)
 			if !mc.IsDirectoryCached(dir) {
 				t.Fatal("the new directory is not cached")
@@ -387,7 +387,7 @@ func TestVersionRecordsThatStayLeaveTheDirectoryUncached(t *testing.T) {
 			}
 		}},
 		{"a new directory", func(t *testing.T, mc *MetaCache) {
-			mc.BeginNewDirectory(dir)
+			mc.BeginNewDirectory(dir, 1)
 			mc.PublishNewDirectory(ctx, dir, 7, 2000, true)
 		}},
 	} {

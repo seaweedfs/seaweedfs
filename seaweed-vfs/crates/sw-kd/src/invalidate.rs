@@ -7,7 +7,8 @@
 //! * **Cache invalidation**: for entries *another* client changed, push the
 //!   affected inodes to the kernel so it drops stale attrs, page cache, and
 //!   dentries without waiting out the attr TTL. Our own mutations (carrying our
-//!   signature) are skipped — they are already reflected locally.
+//!   signature) are skipped — the module has them in the mount that made them,
+//!   and drops what its other mounts cached.
 //! * **Forwarding index** ([`crate::fwd`]): every rename/link/delete — our own
 //!   *included* — updates the rename-forwarding records that keep NFS handles
 //!   resolving (docs/nfs-stale-inode.md).
@@ -351,7 +352,7 @@ async fn follow(
                             }
                         }
                     }
-                    // else: our own mutation, already reflected locally.
+                    // else: our own mutation, which the module told its mounts.
                 }
                 // Advance the cursor only after the event is fully handled, so
                 // a failure above leaves it pointing before this event for

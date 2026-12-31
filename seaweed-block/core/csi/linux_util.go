@@ -3,6 +3,7 @@ package csi
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -38,7 +39,7 @@ func NewDefaultNodeServerWithState(nodeID, iqnPrefix, nqnPrefix, stateDir string
 		NQNPrefix:     nqnPrefix,
 		StateDir:      stateDir,
 		ISCSIUtil:     &realISCSIUtil{},
-		NVMeUtil:      &realNVMeUtil{},
+		NVMeUtil:      &realNVMeUtil{nodeID: nodeID},
 		MountUtil:     &realMountUtil{},
 		Lookup:        lookup,
 		EventReporter: reporter,
@@ -379,7 +380,9 @@ func (r *realISCSIUtil) RescanDevice(ctx context.Context, iqn string) error {
 
 // realNVMeUtil reads the kernel's NVMe state under sysRoot ("/sys" when empty).
 // loadCore loads the nvme_core kernel module ("modprobe nvme_core" when nil).
+// nodeID is the CSI node ID that the node's NVMe host identity comes from.
 type realNVMeUtil struct {
+	nodeID   string
 	sysRoot  string
 	loadCore func(ctx context.Context) error
 }
@@ -400,7 +403,9 @@ func (r *realNVMeUtil) Connect(ctx context.Context, transport FrontendTransport,
 	if err != nil {
 		return err
 	}
-	cmd := exec.CommandContext(ctx, "nvme", "connect", "-t", string(transport), "-a", host, "-s", port, "-n", nqn)
+	identity := nodeNVMeHostIdentity(r.nodeID)
+	cmd := exec.CommandContext(ctx, "nvme", "connect", "-t", string(transport), "-a", host, "-s", port, "-n", nqn,
+		"--hostnqn", identity.nqn, "--hostid", identity.id)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		if nvmeConnectAlreadyConnected(string(out)) {
@@ -409,6 +414,26 @@ func (r *realNVMeUtil) Connect(ctx context.Context, transport FrontendTransport,
 		return fmt.Errorf("nvme connect: %s: %w", string(out), err)
 	}
 	return nil
+}
+
+// nvmeHostIdentity is what a target tells hosts apart by. The kernel refuses one
+// NQN with two identifiers and one identifier with two NQNs, so the two always
+// go together.
+type nvmeHostIdentity struct {
+	nqn string
+	id  string
+}
+
+// nodeNVMeHostIdentity derives the identity from the node ID, so it is the
+// node's own and outlives the plugin. /etc/nvme of the image is no identity: it
+// is the same on every node.
+func nodeNVMeHostIdentity(nodeID string) nvmeHostIdentity {
+	sum := sha256.Sum256([]byte(DriverName + "/node/" + nodeID))
+	u := sum[:16]
+	u[6] = u[6]&0x0f | 0x80 // UUID version 8
+	u[8] = u[8]&0x3f | 0x80 // RFC 9562 variant
+	id := fmt.Sprintf("%x-%x-%x-%x-%x", u[:4], u[4:6], u[6:8], u[8:10], u[10:])
+	return nvmeHostIdentity{nqn: "nqn.2014-08.org.nvmexpress:uuid:" + id, id: id}
 }
 
 func nvmeConnectAlreadyConnected(out string) bool {

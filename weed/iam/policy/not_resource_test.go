@@ -2,6 +2,7 @@ package policy
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 )
 
@@ -36,12 +37,69 @@ func TestNotResourceDenyOverridesAllow(t *testing.T) {
 			Action:         "s3:PutObject",
 			Resource:       resource,
 			RequestContext: map[string]interface{}{},
-		}, []string{"allow", "deny"})
+		}, []string{"allow", "deny"}, nil)
 		if err != nil {
 			t.Fatalf("evaluate %s: %v", resource, err)
 		}
 		if res.Effect != want {
 			t.Errorf("%s: got %s, want %s", resource, res.Effect, want)
+		}
+	}
+}
+
+// A statement with NotResource alone means the same after it was stored: session
+// policies and the policies in a filer store are read back from JSON.
+func TestNotResourceSurvivesStorage(t *testing.T) {
+	document := func(effect string) *PolicyDocument {
+		stored, err := json.Marshal(&PolicyDocument{
+			Version:   "2012-10-17",
+			Statement: []Statement{{Effect: effect, Action: []string{"s3:GetObject"}, NotResource: []string{"arn:aws:s3:::listed/*"}}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var read PolicyDocument
+		if err := json.Unmarshal(stored, &read); err != nil {
+			t.Fatal(err)
+		}
+		if err := ValidatePolicyDocument(&read); err != nil {
+			t.Fatalf("%s is refused: %v", stored, err)
+		}
+		return &read
+	}
+	engine := newMemoryPolicyEngine(t)
+	for _, tc := range []struct{ effect, resource, want string }{
+		{"Deny", "arn:aws:s3:::other/key", "Deny"},
+		{"Deny", "arn:aws:s3:::listed/key", ""},
+		{"Allow", "arn:aws:s3:::other/key", "Allow"},
+		{"Allow", "arn:aws:s3:::listed/key", ""},
+	} {
+		result, err := engine.EvaluatePolicyDocument(context.Background(), &EvaluationContext{
+			Action:         "s3:GetObject",
+			Resource:       tc.resource,
+			RequestContext: map[string]interface{}{},
+		}, "stored", document(tc.effect), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(result.Effect) != tc.want {
+			t.Errorf("%s of what is not in listed/*, on %s: got %q, want %q", tc.effect, tc.resource, result.Effect, tc.want)
+		}
+	}
+}
+
+// A null where a list has to be is no list.
+func TestNullListIsRefused(t *testing.T) {
+	for _, statement := range []string{
+		`{"Effect":"Allow","Action":null,"Resource":"*"}`,
+		`{"Effect":"Allow","Action":"s3:*","Resource":null}`,
+	} {
+		var document PolicyDocument
+		if err := json.Unmarshal([]byte(`{"Version":"2012-10-17","Statement":[`+statement+`]}`), &document); err != nil {
+			t.Fatal(err)
+		}
+		if ValidatePolicyDocument(&document) == nil {
+			t.Errorf("%s is accepted", statement)
 		}
 	}
 }

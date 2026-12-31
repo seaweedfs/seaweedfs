@@ -304,7 +304,7 @@ func TestRowsPayloadHeaderRefusals(t *testing.T) {
 			r.Header.Set(s3_constants.AmzChecksumSHA256, rowsChecksum(ChecksumAlgorithmSHA256, body))
 		}, "exactly one payload checksum"},
 		{"algorithm mismatch", func(r *http.Request) { r.Header.Set(s3_constants.AmzSdkChecksumAlgorithm, "SHA256") }, "does not match"},
-		{"unknown algorithm", func(r *http.Request) { r.Header.Set(s3_constants.AmzSdkChecksumAlgorithm, "MD5") }, "must be one of"},
+		{"unknown algorithm", func(r *http.Request) { r.Header.Set(s3_constants.AmzSdkChecksumAlgorithm, "CRC16") }, "must be one of"},
 		{"checksum not base64", func(r *http.Request) { r.Header.Set(s3_constants.AmzChecksumCRC32, "!!!") }, "not a base64"},
 		{"checksum of the wrong size", func(r *http.Request) {
 			r.Header.Set(s3_constants.AmzChecksumCRC32, rowsChecksum(ChecksumAlgorithmSHA256, body))

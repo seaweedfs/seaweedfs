@@ -3,6 +3,7 @@ package storage
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -117,5 +118,25 @@ func TestTheStoreHasItsOwnerFromTheOpening(t *testing.T) {
 	_ = s.Close()
 	if told != 2 {
 		t.Errorf("the owner was told %d times; want once for each opening", told)
+	}
+}
+
+// The attach that makes the record ends with a sync of the volume's directory.
+func TestAFailedSyncAtTheEndOfTheUpgradeStopsAManagedStore(t *testing.T) {
+	withV11Format(t)
+	s, path := v11Store(t)
+	s.recordSyncStops = true
+	real := syncRecordDir
+	t.Cleanup(func() { syncRecordDir = real })
+	syncRecordDir = func(dir string) error {
+		if dir == filepath.Dir(path) {
+			return errors.New("injected fault of the disk")
+		}
+		return real(dir)
+	}
+	cfg := ctConfig(1)
+	cfg.Bitmap = nil
+	if _, err := attachChunkLayer(s, newFakeChunkRemote(), cfg); err == nil || s.Stopped() == nil {
+		t.Fatalf("the attach: %v, the store stopped: %v; want an error and a stop", err, s.Stopped())
 	}
 }

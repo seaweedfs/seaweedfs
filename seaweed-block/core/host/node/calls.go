@@ -325,8 +325,8 @@ func (n *Node) start(ctx context.Context, c startCall) Answer {
 	}
 	if len(units) == 0 { // else they are its own
 		for _, a := range next.addresses() {
-			if !portFree(a) {
-				return refused(nof("port_taken", "another program has %s, a port of the volume, which is found at %s", a, next.address()))
+			if err := portFree(a); err != nil {
+				return refused(nof("port_taken", "%s, a port of the volume, which is found at %s, cannot be had: %v", a, next.address(), err))
 			}
 		}
 	}

@@ -307,8 +307,8 @@ func removeLegacyPresence(path string) error {
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("storage: chunk presence: remove: %w", err)
 	}
-	if err := syncDir(filepath.Dir(path)); err != nil {
-		return fmt.Errorf("storage: chunk presence: fsync directory: %w", err)
+	if err := syncRecordDir(filepath.Dir(path)); err != nil {
+		return fmt.Errorf("storage: chunk presence: fsync directory: %w: %w", errLocalSync, err)
 	}
 	return nil
 }

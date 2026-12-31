@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"os"
 	"syscall"
 	"testing"
 )
@@ -123,6 +124,24 @@ func TestAMapWriteWithoutRoomIsTriedAgain(t *testing.T) {
 					}
 				}
 			})
+		}
+	}
+}
+
+func TestOnlyNoSpace(t *testing.T) {
+	full := &os.PathError{Op: "write", Path: "x", Err: syscall.ENOSPC}
+	for _, c := range []struct {
+		err  error
+		want bool
+	}{
+		{nil, false},
+		{full, true},
+		{fmt.Errorf("a: %w", errors.Join(fmt.Errorf("b: %w", full), syscall.EDQUOT)), true},
+		{errors.Join(full, syscall.EIO), false},
+		{fmt.Errorf("%w: %w", errLocalSync, full), false},
+	} {
+		if got := OnlyNoSpace(c.err); got != c.want {
+			t.Errorf("%v: %t, want %t", c.err, got, c.want)
 		}
 	}
 }

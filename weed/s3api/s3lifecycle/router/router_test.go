@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path"
 	"slices"
 	"testing"
 	"time"
@@ -40,7 +41,7 @@ func eventCreate(bucket, key string, modTimeS, size int64, ts int64) *reader.Eve
 		Bucket: bucket,
 		Key:    key,
 		NewEntry: &filer_pb.Entry{
-			Name: key,
+			Name: path.Base(key),
 			Attributes: &filer_pb.FuseAttributes{
 				Mtime:    modTimeS,
 				FileSize: uint64(size),

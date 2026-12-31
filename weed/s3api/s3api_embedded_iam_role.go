@@ -5,16 +5,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/aws/aws-sdk-go/service/iam"
 	iamlib "github.com/seaweedfs/seaweedfs/weed/iam"
 	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 )
 
 // Role IAM actions handled by this file.
@@ -28,6 +32,9 @@ const (
 	actionDetachRolePolicy         = "DetachRolePolicy"
 	actionListAttachedRolePolicies = "ListAttachedRolePolicies"
 	actionListRolePolicies         = "ListRolePolicies"
+	actionPutRolePolicy            = "PutRolePolicy"
+	actionGetRolePolicy            = "GetRolePolicy"
+	actionDeleteRolePolicy         = "DeleteRolePolicy"
 
 	actionListInstanceProfilesForRole = "ListInstanceProfilesForRole"
 )
@@ -37,7 +44,8 @@ func isRoleAction(action string) bool {
 	switch action {
 	case actionCreateRole, actionGetRole, actionListRoles, actionDeleteRole,
 		actionUpdateAssumeRolePolicy, actionAttachRolePolicy, actionDetachRolePolicy,
-		actionListAttachedRolePolicies, actionListRolePolicies, actionListInstanceProfilesForRole:
+		actionListAttachedRolePolicies, actionListRolePolicies, actionPutRolePolicy, actionGetRolePolicy,
+		actionDeleteRolePolicy, actionListInstanceProfilesForRole:
 		return true
 	default:
 		return false
@@ -65,7 +73,7 @@ func (e *EmbeddedIamApi) dispatchRoleAction(ctx context.Context, values url.Valu
 		resp, err := e.getRole(ctx, mgr, values)
 		return resp, err, true
 	case actionListRoles:
-		resp, err := e.listRoles(ctx, mgr)
+		resp, err := e.listRoles(ctx, mgr, values)
 		return resp, err, true
 	case actionDeleteRole:
 		resp, err := e.deleteRole(ctx, mgr, values)
@@ -84,6 +92,15 @@ func (e *EmbeddedIamApi) dispatchRoleAction(ctx context.Context, values url.Valu
 		return resp, err, true
 	case actionListRolePolicies:
 		resp, err := e.listRolePolicies(ctx, mgr, values)
+		return resp, err, true
+	case actionPutRolePolicy:
+		resp, err := e.putRolePolicy(ctx, mgr, values)
+		return resp, err, true
+	case actionGetRolePolicy:
+		resp, err := e.getRolePolicy(ctx, mgr, values)
+		return resp, err, true
+	case actionDeleteRolePolicy:
+		resp, err := e.deleteRolePolicy(ctx, mgr, values)
 		return resp, err, true
 	case actionListInstanceProfilesForRole:
 		resp, err := e.listInstanceProfilesForRole(ctx, mgr, values)
@@ -286,12 +303,15 @@ func (e *EmbeddedIamApi) getRole(ctx context.Context, mgr *integration.IAMManage
 	return resp, nil
 }
 
-func (e *EmbeddedIamApi) listRoles(ctx context.Context, mgr *integration.IAMManager) (*iamlib.ListRolesResponse, *iamError) {
+func (e *EmbeddedIamApi) listRoles(ctx context.Context, mgr *integration.IAMManager, values url.Values) (*iamlib.ListRolesResponse, *iamError) {
+	resp := &iamlib.ListRolesResponse{}
+	if !iamlib.ListsRootPath(values.Get("PathPrefix")) {
+		return resp, nil
+	}
 	roles, err := mgr.ListRoles(ctx)
 	if err != nil {
 		return nil, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
 	}
-	resp := &iamlib.ListRolesResponse{}
 	resp.ListRolesResult.Roles = make([]*iamlib.IAMRole, 0, len(roles))
 	for _, role := range roles {
 		view := toIAMRole(role)
@@ -307,7 +327,7 @@ func (e *EmbeddedIamApi) deleteRole(ctx context.Context, mgr *integration.IAMMan
 	}
 	// The delete is decided against the role as it is when deleted, in the
 	// store's atomic update: a policy attached meanwhile on another server is
-	// a DeleteConflict, as AWS reports a role with managed policies attached.
+	// a DeleteConflict, as AWS reports a role that still has policies.
 	var refused *iamError
 	err := mgr.UpdateRole(ctx, role.RoleName, func(current *integration.RoleDefinition) (*integration.RoleDefinition, error) {
 		if current == nil {
@@ -316,6 +336,10 @@ func (e *EmbeddedIamApi) deleteRole(ctx context.Context, mgr *integration.IAMMan
 		}
 		if len(current.AttachedPolicies) > 0 {
 			refused = &iamError{Code: iam.ErrCodeDeleteConflictException, Error: fmt.Errorf("role %s has attached policies; detach them first", role.RoleName)}
+			return nil, errRoleUpdateRefused
+		}
+		if len(current.InlinePolicies) > 0 {
+			refused = &iamError{Code: iam.ErrCodeDeleteConflictException, Error: fmt.Errorf("role %s has inline policies; delete them first", role.RoleName)}
 			return nil, errRoleUpdateRefused
 		}
 		return nil, nil
@@ -419,6 +443,9 @@ func (e *EmbeddedIamApi) listAttachedRolePolicies(ctx context.Context, mgr *inte
 		return nil, iamErr
 	}
 	resp := &iamlib.ListAttachedRolePoliciesResponse{}
+	if !iamlib.ListsRootPath(values.Get("PathPrefix")) {
+		return resp, nil
+	}
 	resp.ListAttachedRolePoliciesResult.AttachedPolicies = make([]*iamlib.IAMAttachedPolicy, 0, len(role.AttachedPolicies))
 	for _, name := range role.AttachedPolicies {
 		resp.ListAttachedRolePoliciesResult.AttachedPolicies = append(resp.ListAttachedRolePoliciesResult.AttachedPolicies,
@@ -427,13 +454,149 @@ func (e *EmbeddedIamApi) listAttachedRolePolicies(ctx context.Context, mgr *inte
 	return resp, nil
 }
 
-// listRolePolicies lists a role's inline policies. A role holds none here, but
-// tools that manage roles ask.
+// listRolePolicies lists the names of a role's inline policies.
 func (e *EmbeddedIamApi) listRolePolicies(ctx context.Context, mgr *integration.IAMManager, values url.Values) (*iamlib.ListRolePoliciesResponse, *iamError) {
-	if _, iamErr := requireRole(ctx, mgr, values); iamErr != nil {
+	role, iamErr := requireRole(ctx, mgr, values)
+	if iamErr != nil {
 		return nil, iamErr
 	}
-	return &iamlib.ListRolePoliciesResponse{}, nil
+	resp := &iamlib.ListRolePoliciesResponse{}
+	resp.ListRolePoliciesResult.PolicyNames = slices.Sorted(maps.Keys(role.InlinePolicies))
+	return resp, nil
+}
+
+var inlinePolicyNamePattern = regexp.MustCompile(`^[\w+=,.@-]{1,128}$`)
+
+// putRolePolicy adds an inline policy to a role, or replaces the one of the name.
+func (e *EmbeddedIamApi) putRolePolicy(ctx context.Context, mgr *integration.IAMManager, values url.Values) (*iamlib.PutRolePolicyResponse, *iamError) {
+	role, iamErr := requireMutableRole(ctx, mgr, values)
+	if iamErr != nil {
+		return nil, iamErr
+	}
+	name := values.Get("PolicyName")
+	if !inlinePolicyNamePattern.MatchString(name) {
+		return nil, &iamError{Code: iam.ErrCodeInvalidInputException, Error: fmt.Errorf("invalid PolicyName %q: must be 1-128 characters of letters, digits and +=,.@_-", name)}
+	}
+	document, iamErr := e.parseRolePolicy(values.Get("PolicyDocument"))
+	if iamErr != nil {
+		return nil, iamErr
+	}
+	if iamErr := updateRole(ctx, mgr, role.RoleName, func(current *integration.RoleDefinition) *iamError {
+		if current.InlinePolicies == nil {
+			current.InlinePolicies = make(map[string]*policy.PolicyDocument)
+		}
+		current.InlinePolicies[name] = document
+		size := 0
+		for _, inline := range current.InlinePolicies {
+			characters, err := policyCharacters(inline)
+			if err != nil {
+				return &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
+			}
+			size += characters
+		}
+		if size > integration.MaxInlinePolicySizePerRole {
+			return &iamError{Code: iam.ErrCodeLimitExceededException,
+				Error: fmt.Errorf("the inline policies of role %s have %d characters, more than %d", current.RoleName, size, integration.MaxInlinePolicySizePerRole)}
+		}
+		return nil
+	}); iamErr != nil {
+		return nil, iamErr
+	}
+	return &iamlib.PutRolePolicyResponse{}, nil
+}
+
+// policyCharacters counts the characters of a policy without white space, as AWS
+// does for its quotas. How it was written is not known any more, so a list of one
+// counts as the value alone, and a character that JSON can escape as the character.
+func policyCharacters(document *policy.PolicyDocument) (int, error) {
+	text, err := json.Marshal(document)
+	if err != nil {
+		return 0, err
+	}
+	var written policy_engine.PolicyDocument
+	if err := json.Unmarshal(text, &written); err != nil {
+		return 0, err
+	}
+	if text, err = json.Marshal(written); err != nil {
+		return 0, err
+	}
+	return utf8.RuneCountInString(htmlEscapes.Replace(string(text))), nil
+}
+
+// htmlEscapes are the escapes that json.Marshal writes for characters that need none.
+var htmlEscapes = strings.NewReplacer(`\u0026`, "&", `\u003c`, "<", `\u003e`, ">")
+
+// parseRolePolicy decodes and validates a PolicyDocument like that of a managed
+// policy, which is evaluated for a role as this one is.
+func (e *EmbeddedIamApi) parseRolePolicy(text string) (*policy.PolicyDocument, *iamError) {
+	if strings.TrimSpace(text) == "" {
+		return nil, &iamError{Code: iam.ErrCodeInvalidInputException, Error: errors.New("PolicyDocument is required")}
+	}
+	malformed := func(err error) *iamError {
+		return &iamError{Code: iam.ErrCodeMalformedPolicyDocumentException, Error: err}
+	}
+	submitted, err := e.GetPolicyDocument(&text)
+	if err != nil {
+		return nil, malformed(err)
+	}
+	normalized, err := json.Marshal(submitted)
+	if err != nil {
+		return nil, malformed(err)
+	}
+	document := &policy.PolicyDocument{}
+	if err := json.Unmarshal(normalized, document); err != nil {
+		return nil, malformed(err)
+	}
+	if err := integration.ValidateInlinePolicy(document); err != nil {
+		return nil, malformed(err)
+	}
+	return document, nil
+}
+
+// getRolePolicy returns an inline policy of a role.
+func (e *EmbeddedIamApi) getRolePolicy(ctx context.Context, mgr *integration.IAMManager, values url.Values) (*iamlib.GetRolePolicyResponse, *iamError) {
+	role, iamErr := requireRole(ctx, mgr, values)
+	if iamErr != nil {
+		return nil, iamErr
+	}
+	name := values.Get("PolicyName")
+	document, found := role.InlinePolicies[name]
+	if !found {
+		return nil, noSuchRolePolicy(role.RoleName, name)
+	}
+	text, err := json.Marshal(document)
+	if err != nil {
+		return nil, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
+	}
+	resp := &iamlib.GetRolePolicyResponse{}
+	resp.GetRolePolicyResult.RoleName = role.RoleName
+	resp.GetRolePolicyResult.PolicyName = name
+	// AWS returns the document URL-encoded.
+	resp.GetRolePolicyResult.PolicyDocument = url.PathEscape(iamlib.PolicyDocumentText(text))
+	return resp, nil
+}
+
+// deleteRolePolicy removes an inline policy from a role.
+func (e *EmbeddedIamApi) deleteRolePolicy(ctx context.Context, mgr *integration.IAMManager, values url.Values) (*iamlib.DeleteRolePolicyResponse, *iamError) {
+	role, iamErr := requireMutableRole(ctx, mgr, values)
+	if iamErr != nil {
+		return nil, iamErr
+	}
+	name := values.Get("PolicyName")
+	if iamErr := updateRole(ctx, mgr, role.RoleName, func(current *integration.RoleDefinition) *iamError {
+		if _, found := current.InlinePolicies[name]; !found {
+			return noSuchRolePolicy(current.RoleName, name)
+		}
+		delete(current.InlinePolicies, name)
+		return nil
+	}); iamErr != nil {
+		return nil, iamErr
+	}
+	return &iamlib.DeleteRolePolicyResponse{}, nil
+}
+
+func noSuchRolePolicy(roleName, policyName string) *iamError {
+	return &iamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf("the role policy with name %s cannot be found on role %s", policyName, roleName)}
 }
 
 // listInstanceProfilesForRole lists the instance profiles that hold a role.

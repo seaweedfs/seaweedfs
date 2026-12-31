@@ -62,10 +62,6 @@ type SFTPServiceOptions struct {
 	// Certificate Authentication
 	TrustedUserCAKeysFile string // Path to file with trusted user CA public keys (OpenSSH authorized_keys format)
 
-	// JWT Configuration for Filer
-	FilerSigningKey          []byte // JWT signing key for filer uploads
-	FilerSigningExpiresAfter int    // JWT token expiration time in seconds
-
 	BucketsDir string // S3 buckets folder on the filer
 
 	// SSEKeyManager serves the plaintext of SSE-S3 objects when non-nil and
@@ -227,8 +223,6 @@ func (s *SFTPService) handleSSHConnection(conn net.Conn, config *ssh.ServerConfi
 		s.options.DataCenter,
 		s.options.FilerGroup,
 		principal,
-		s.options.FilerSigningKey,
-		s.options.FilerSigningExpiresAfter,
 		s.options.BucketsDir,
 	)
 	userFs.downloads = s.downloads

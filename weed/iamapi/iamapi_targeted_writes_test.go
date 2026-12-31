@@ -152,15 +152,15 @@ func TestIamApiDeleteAccessKeyTargeted(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, ident.Credentials)
 
-	// Deleting a key that does not exist still answers 200 and stays targeted.
+	// Whoever mistypes the key to revoke must not be told that it is gone.
 	req, _ = iam.New(session.New()).DeleteAccessKeyRequest(&iam.DeleteAccessKeyInput{
 		UserName:    aws.String("alice"),
 		AccessKeyId: aws.String("AKIATESTFAKEKEY99999"),
 	})
 	_ = req.Build()
-	resp, err = executeRequestWith(srv, req.HTTPRequest, &out)
-	require.NoError(t, err)
-	require.Equal(t, http.StatusOK, resp.Code)
+	resp, _ = executeRequestWith(srv, req.HTTPRequest, &out)
+	require.Equal(t, http.StatusNotFound, resp.Code)
+	require.Contains(t, resp.Body.String(), "<Code>NoSuchEntity</Code>")
 	assert.Equal(t, 0, counter.putCalled)
 }
 
@@ -245,11 +245,197 @@ func TestIamApiDeleteUserPolicyTargeted(t *testing.T) {
 	require.Equal(t, http.StatusOK, resp.Code)
 
 	assert.Equal(t, 0, counter.putCalled, "DeleteUserPolicy must not PutS3ApiConfiguration")
-	assert.Equal(t, 2, rec.updateUsers)
+	assert.Equal(t, 3, rec.updateUsers)
 
 	policies := Policies{}
 	require.NoError(t, srv.s3ApiConfig.GetPolicies(&policies))
 	assert.Empty(t, policies.InlinePolicies["alice"])
+}
+
+// halfDeleteStore fails one of the two writes of a policy delete, once.
+type halfDeleteStore struct {
+	*memory.MemoryStore
+	failing string
+	updates int // of a user, which bring the other S3 servers up to date
+}
+
+func (s *halfDeleteStore) fail(write string) error {
+	if s.failing != write {
+		return nil
+	}
+	s.failing = ""
+	return errors.New(write + " failed")
+}
+
+func (s *halfDeleteStore) UpdateUser(ctx context.Context, username string, identity *iam_pb.Identity) error {
+	if err := s.fail("UpdateUser"); err != nil {
+		return err
+	}
+	s.updates++
+	return s.MemoryStore.UpdateUser(ctx, username, identity)
+}
+
+func (s *halfDeleteStore) SaveConfiguration(ctx context.Context, config *iam_pb.S3ApiConfiguration) error {
+	if err := s.fail("SaveConfiguration"); err != nil {
+		return err
+	}
+	return s.MemoryStore.SaveConfiguration(ctx, config)
+}
+
+func (s *halfDeleteStore) DeleteUserInlinePolicy(ctx context.Context, userName, policyName string) error {
+	if err := s.fail("DeleteUserInlinePolicy"); err != nil {
+		return err
+	}
+	if s.failing == "UpdateUser after it" {
+		s.failing = "UpdateUser"
+	}
+	return s.MemoryStore.DeleteUserInlinePolicy(ctx, userName, policyName)
+}
+
+func (s *halfDeleteStore) DeleteGroupInlinePolicy(ctx context.Context, groupName, policyName string) error {
+	if err := s.fail("DeleteGroupInlinePolicy"); err != nil {
+		return err
+	}
+	return s.MemoryStore.DeleteGroupInlinePolicy(ctx, groupName, policyName)
+}
+
+// A policy delete that failed half way is completed by the same request, and does not
+// leave anybody the actions of the policy.
+func TestIamApiDeletePolicyAgainAfterAFailure(t *testing.T) {
+	for _, tc := range []struct{ kind, name, write string }{
+		{"User", "alice", "UpdateUser"},
+		{"User", "alice", "DeleteUserInlinePolicy"},
+		{"Group", "devs", "SaveConfiguration"},
+		{"Group", "devs", "DeleteGroupInlinePolicy"},
+	} {
+		t.Run(tc.kind+"/"+tc.write, func(t *testing.T) {
+			ctx := context.Background()
+			srv, cm, _ := iamApiServerWithCredentialManager()
+			srv.s3ApiConfig = &IamS3ApiConfigure{option: &IamServerOption{}, credentialManager: cm}
+			store := &halfDeleteStore{MemoryStore: cm.Store.(*memory.MemoryStore)}
+			cm.Store = store
+			require.NoError(t, cm.CreateUser(ctx, &iam_pb.Identity{Name: "alice"}))
+			require.NoError(t, cm.CreateGroup(ctx, &iam_pb.Group{Name: "devs", Members: []string{"alice"}}))
+			post := func(action string) int {
+				form := url.Values{"Action": {action + tc.kind + "Policy"}, tc.kind + "Name": {tc.name}, "PolicyName": {"p"}, "PolicyDocument": {targetedTestPolicy}}
+				req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form.Encode()))
+				req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+				rr := httptest.NewRecorder()
+				srv.DoActions(rr, req)
+				return rr.Code
+			}
+			actions := func() []string {
+				alice, err := cm.GetUser(ctx, "alice")
+				require.NoError(t, err)
+				return alice.Actions
+			}
+			require.Equal(t, http.StatusOK, post("Put"))
+			require.NotEmpty(t, actions())
+
+			store.failing = tc.write
+			require.Equal(t, http.StatusInternalServerError, post("Delete"))
+			require.Equal(t, http.StatusOK, post("Delete"))
+			require.Empty(t, actions())
+			require.Equal(t, http.StatusNotFound, post("Delete"))
+		})
+	}
+}
+
+// When only the last write of a policy delete failed, the policy is gone, and the same
+// request still brings the other S3 servers up to date.
+func TestIamApiDeleteUserPolicyAgainReachesTheOtherServers(t *testing.T) {
+	ctx := context.Background()
+	srv, cm, _ := iamApiServerWithCredentialManager()
+	srv.s3ApiConfig = &IamS3ApiConfigure{option: &IamServerOption{}, credentialManager: cm}
+	store := &halfDeleteStore{MemoryStore: cm.Store.(*memory.MemoryStore)}
+	cm.Store = store
+	require.NoError(t, cm.CreateUser(ctx, &iam_pb.Identity{Name: "alice"}))
+	post := func(action string) int {
+		form := url.Values{"Action": {action}, "UserName": {"alice"}, "PolicyName": {"p"}, "PolicyDocument": {targetedTestPolicy}}
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rr := httptest.NewRecorder()
+		srv.DoActions(rr, req)
+		return rr.Code
+	}
+	require.Equal(t, http.StatusOK, post("PutUserPolicy"))
+	store.failing = "UpdateUser after it"
+	require.Equal(t, http.StatusInternalServerError, post("DeleteUserPolicy"))
+
+	store.updates = 0
+	require.Equal(t, http.StatusNotFound, post("DeleteUserPolicy"))
+	require.Equal(t, 1, store.updates)
+}
+
+// revokingStore revokes an access key of alice, as another server can, once a request
+// that has loaded the configuration reads the policies.
+type revokingStore struct {
+	*memory.MemoryStore
+	accessKey string
+}
+
+func (s *revokingStore) LoadInlinePolicies(ctx context.Context) (map[string]map[string]policy_engine.PolicyDocument, error) {
+	if accessKey := s.accessKey; accessKey != "" {
+		s.accessKey = ""
+		if err := s.MemoryStore.DeleteAccessKey(ctx, "alice", accessKey); err != nil {
+			return nil, err
+		}
+	}
+	return s.MemoryStore.LoadInlinePolicies(ctx)
+}
+
+// The delete of a policy that is not there writes the user as it is stored by then, not
+// as the request has loaded it, and this server reloads it too.
+func TestIamApiDeleteOfAMissingPolicyBringsNoKeyBack(t *testing.T) {
+	ctx := context.Background()
+	const accessKey = "AKIATESTFAKEKEY00001"
+	srv, cm, _ := iamApiServerWithCredentialManager()
+	srv.s3ApiConfig = &IamS3ApiConfigure{option: &IamServerOption{}, credentialManager: cm}
+	store := &revokingStore{MemoryStore: cm.Store.(*memory.MemoryStore)}
+	cm.Store = store
+	require.NoError(t, cm.CreateUser(ctx, &iam_pb.Identity{Name: "alice", Credentials: []*iam_pb.Credential{{AccessKey: accessKey, SecretKey: "secret"}}}))
+	require.NoError(t, srv.iam.LoadS3ApiConfigurationFromCredentialManager())
+	_, _, found := srv.iam.LookupByAccessKey(accessKey)
+	require.True(t, found)
+
+	store.accessKey = accessKey
+	form := url.Values{"Action": {"DeleteUserPolicy"}, "UserName": {"alice"}, "PolicyName": {"p"}}
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rr := httptest.NewRecorder()
+	srv.DoActions(rr, req)
+	require.Equal(t, http.StatusNotFound, rr.Code, rr.Body.String())
+	alice, err := store.GetUser(ctx, "alice")
+	require.NoError(t, err)
+	require.Empty(t, alice.Credentials)
+	_, _, found = srv.iam.LookupByAccessKey(accessKey)
+	require.False(t, found)
+}
+
+// A repeated delete finds nothing, and still reloads a server that missed the first one.
+func TestIamApiRepeatedDeleteReloads(t *testing.T) {
+	ctx := context.Background()
+	const accessKey = "AKIATESTFAKEKEY00001"
+	for _, form := range []url.Values{
+		{"Action": {"DeleteAccessKey"}, "UserName": {"alice"}, "AccessKeyId": {accessKey}},
+		{"Action": {"DeleteGroupPolicy"}, "GroupName": {"staff"}, "PolicyName": {"p"}},
+	} {
+		srv, cm, _ := iamApiServerWithCredentialManager()
+		require.NoError(t, cm.CreateUser(ctx, &iam_pb.Identity{Name: "alice", Credentials: []*iam_pb.Credential{{AccessKey: accessKey, SecretKey: "secret"}}}))
+		require.NoError(t, cm.CreateGroup(ctx, &iam_pb.Group{Name: "staff"}))
+		require.NoError(t, srv.iam.LoadS3ApiConfigurationFromCredentialManager())
+		require.NoError(t, cm.DeleteAccessKey(ctx, "alice", accessKey))
+		_, _, found := srv.iam.LookupByAccessKey(accessKey)
+		require.True(t, found)
+
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rr := httptest.NewRecorder()
+		srv.DoActions(rr, req)
+		require.Equal(t, http.StatusNotFound, rr.Code, rr.Body.String())
+		_, _, found = srv.iam.LookupByAccessKey(accessKey)
+		require.False(t, found, form.Get("Action"))
+	}
 }
 
 func TestIamApiUpdateUserRenameTargeted(t *testing.T) {
