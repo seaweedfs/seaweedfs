@@ -461,6 +461,7 @@ impl Needle {
 
         if version == VERSION_1 {
             self.data = bytes[body_start..body_end].to_vec();
+            self.data_size = self.data.len() as u32;
         } else {
             self.read_body_v2(&bytes[body_start..body_end])?;
             if self.size.0 > 0 && self.data.is_empty() {

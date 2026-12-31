@@ -15357,8 +15357,10 @@ mod tests {
                         id: NeedleId(1),
                         ..Needle::default()
                     };
-                    v.read_needle(&mut got)
+                    let count = v
+                        .read_needle(&mut got)
                         .unwrap_or_else(|e| panic!("version {version:?}: {e}"));
+                    assert_eq!(count, 7, "version {version:?}");
                     got.data
                 };
                 assert_eq!(read(), b"payload");
