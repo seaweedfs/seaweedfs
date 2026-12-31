@@ -133,7 +133,8 @@ func TestCopySourceIsTheObjectThatIsCopied(t *testing.T) {
 
 // A policy can have the source as a client writes it, also in the value of a variable.
 func TestCopySourcePatternsAreWrittenAsClientsDo(t *testing.T) {
-	claims := map[string]interface{}{"source": "/src/a b/x", "dir": "/src/a b", "bucket": "src", "wild": "/src/*"}
+	claims := map[string]interface{}{"source": "/src/a b/x", "dir": "/src/a b", "bucket": "src", "wild": "/src/*",
+		"https://example.com/source": "src/secret/x", "https://example.com/dir": "/src/secret"}
 	for _, c := range []struct {
 		operator, pattern, source string
 		want                      bool
@@ -158,6 +159,9 @@ func TestCopySourcePatternsAreWrittenAsClientsDo(t *testing.T) {
 		{"StringLike", "/${jwt:bucket}/a%20b/*", "src/a%20b/x", true},
 		{"StringLike", "${jwt:wild}", "src/secret", false},
 		{"StringLike", "${jwt:wild}", "src/%2A", true},
+		{"StringEquals", "${jwt:https://example.com/source}", "/src/secret/x", true},
+		{"StringLike", "${jwt:https://example.com/dir}//*", "src/secret/x", true},
+		{"StringLike", "src//${jwt:bucket}//*", "src/src/x", true},
 		{"StringNotLike", "src/a%20b/*", "src/a%20b/x", false},
 		{"StringNotEquals", "${jwt:source}", "src/a%20b/x", false},
 	} {

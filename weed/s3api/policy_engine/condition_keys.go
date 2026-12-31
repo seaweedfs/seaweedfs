@@ -89,6 +89,24 @@ var (
 		"%24", "${$}", "$%7B", "${$}{", "$%7b", "${$}{")
 )
 
+// normalizeCopySource normalizes a pattern as an object key, but not the names of its variables,
+// which can be URLs.
+func normalizeCopySource(pattern string) string {
+	var normalized strings.Builder
+	text := func(s string) {
+		// Only the slash that the pattern begins with is dropped, not one after a variable.
+		normalized.WriteString(s3_constants.NormalizeObjectKey("$" + s)[1:])
+	}
+	end := 0
+	for _, at := range PolicyVariableRegex.FindAllStringIndex(pattern, -1) {
+		text(pattern[end:at[0]])
+		normalized.WriteString(pattern[at[0]:at[1]])
+		end = at[1]
+	}
+	text(pattern[end:])
+	return strings.TrimPrefix(normalized.String(), "/")
+}
+
 // CopySourcePatterns returns the values that a policy has for CopySourceKey in the form in
 // which a request has it. A policy may write them as clients write the header: with a leading
 // slash, or percent-encoded. expand returns the value of a policy variable.
@@ -101,7 +119,7 @@ func CopySourcePatterns(values []string, expand func(string) string) []string {
 				pattern = escapeCharacters.Replace(source) + pattern[at[1]:]
 			}
 		}
-		patterns = append(patterns, s3_constants.NormalizeObjectKey(pattern))
+		patterns = append(patterns, normalizeCopySource(pattern))
 	}
 	for _, value := range values {
 		add(value)
