@@ -6061,21 +6061,20 @@ impl Volume {
     }
 
     /// Whether a read of the needle gets the damaged record: it was neither deleted
-    /// nor written again since. Mirrors Go's Volume.ReadsRecordOf.
-    pub fn reads_record_of(&self, damaged: &DamagedNeedle) -> bool {
+    /// nor written again since. An error means that this is not known. Mirrors Go's
+    /// Volume.ReadsRecordOf.
+    pub fn reads_record_of(&self, damaged: &DamagedNeedle) -> Result<bool, VolumeError> {
         let _guard = self.data_file_access_control.read_lock();
-        if self.unavailable_error().is_some() {
-            return false;
+        if let Some(e) = self.unavailable_error() {
+            return Err(e);
         }
         let io = self.io.read().unwrap();
         let Some(nm) = io.nm.as_ref() else {
-            return false;
+            return Ok(false);
         };
-        self.lookup(nm, damaged.id).is_ok_and(|found| {
-            found.is_some_and(|nv| {
-                !nv.size.is_deleted() && nv.offset == damaged.offset && nv.size == damaged.size
-            })
-        })
+        Ok(self.lookup(nm, damaged.id)?.is_some_and(|nv| {
+            !nv.size.is_deleted() && nv.offset == damaged.offset && nv.size == damaged.size
+        }))
     }
 
     /// For a caller that holds the sync lock, without which the .dat can have a
@@ -13846,7 +13845,7 @@ mod tests {
         let scrub = || {
             let (_, broken, damaged) = v.scrub_needles().unwrap();
             assert_eq!(broken.len(), damaged.len(), "{broken:?}");
-            let read = damaged.iter().filter(|d| v.reads_record_of(d));
+            let read = damaged.iter().filter(|d| v.reads_record_of(d).unwrap());
             let read: Vec<u64> = read.map(|d| d.id.0).collect();
             (damaged.iter().map(|d| d.id.0).collect::<Vec<_>>(), read)
         };

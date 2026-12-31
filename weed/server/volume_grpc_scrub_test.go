@@ -89,6 +89,41 @@ func TestScrubVolumeNamesDamagedNeedles(t *testing.T) {
 	assert.Contains(t, strings.Join(res.Details, "; "), "disk failed")
 }
 
+// A lookup that fails does not tell whether reads get the damaged record, so this must
+// not look like an intact volume either.
+func TestScrubVolumeOfAnIndexThatCannotBeRead(t *testing.T) {
+	vid := needle.VolumeId(1)
+	vs, _ := newMaintenanceModeServer(t, vid, "")
+	n := &needle.Needle{Id: 1, Data: []byte("the content of a needle")}
+	n.Checksum = needle.NewCRC(n.Data)
+	_, err := vs.store.WriteVolumeNeedle(vid, n, true, false)
+	require.NoError(t, err)
+	content, err := os.ReadFile(vs.store.GetVolume(vid).FileName(".dat"))
+	require.NoError(t, err)
+	_, err = vs.store.GetVolume(vid).DataBackend.WriteAt([]byte("X"), int64(bytes.Index(content, []byte("the content"))))
+	require.NoError(t, err)
+	// mounted read-only, it looks needles up in the .sdx
+	require.NoError(t, vs.store.MarkVolumeReadonly(vid, false, true))
+	require.NoError(t, vs.store.UnmountVolume(vid))
+	require.NoError(t, vs.store.MountVolume(vid, nil))
+
+	scrub := func() *volume_server_pb.ScrubVolumeResponse {
+		res, err := vs.scrubVolumes(context.Background(), &volume_server_pb.ScrubVolumeRequest{Mode: volume_server_pb.VolumeScrubMode_FULL}, []needle.VolumeId{vid}, true)
+		require.NoError(t, err)
+		assert.Equal(t, []uint32{1}, res.BrokenVolumeIds)
+		return res
+	}
+	res := scrub()
+	assert.Len(t, res.BrokenNeedles, 1)
+	assert.EqualValues(t, 1, res.TotalFiles)
+
+	require.NoError(t, os.Truncate(vs.store.GetVolume(vid).FileName(".sdx"), 0))
+	res = scrub()
+	assert.Empty(t, res.BrokenNeedles)
+	assert.EqualValues(t, 0, res.TotalFiles)
+	assert.Contains(t, strings.Join(res.Details, "; "), "look up needle")
+}
+
 // newEcScrubServer mounts one EC shard (plus the shared index) so FindEcVolume
 // resolves, which is all an INDEX-mode scrub needs.
 func newEcScrubServer(t *testing.T, vid needle.VolumeId, collection string) *VolumeServer {

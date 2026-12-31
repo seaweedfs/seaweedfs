@@ -619,16 +619,27 @@ impl VolumeGrpcService {
                         (files, broken)
                     })
                 };
-                damaged.retain(|needle| scanned.reads_record_of(needle));
+                // why some or all needles may be damaged without being named
+                let mut unknown = None;
+                damaged.retain(|needle| {
+                    scanned.reads_record_of(needle).unwrap_or_else(|e| {
+                        unknown = Some(e);
+                        false
+                    })
+                });
                 if mode != 1
                     && let Some(e) = scanned.unavailable_error()
-                    && let Ok((files, broken)) = &mut result
                 {
                     // Every read fails there, whatever the records are like: none is named
-                    // as damaged, and none counts as good. This comes after the reads above.
-                    *files = 0;
-                    broken.push(e.to_string());
+                    // as damaged. This comes after the reads above.
+                    unknown = Some(e);
                     damaged.clear();
+                }
+                if let Some(e) = unknown
+                    && let Ok((files, broken)) = &mut result
+                {
+                    *files = 0; // none counts as good
+                    broken.push(e.to_string());
                 }
                 (result, damaged)
             });
@@ -18277,6 +18288,52 @@ mod tests {
             assert_eq!((resp.total_files, resp.broken_needles.len()), read);
             let details = resp.details.join("; ");
             assert_eq!(details.contains("disk failed"), unavailable, "{details}");
+        }
+    }
+
+    /// A lookup that fails does not tell whether reads get the damaged record, so this
+    /// must not look like an intact volume either.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn test_scrub_of_an_index_that_cannot_be_read() {
+        const ID: u64 = 0x6e7a_2151;
+        let (service, tmp) = make_local_service_with_volume("", None);
+        let state = &service.state;
+        let volume = || {
+            let found = state.store.read().unwrap().find_volume(VolumeId(1));
+            found.unwrap().1
+        };
+        let (offset, _, _) = volume()
+            .write_needle(&mut scrub_test_needle(ID), true, false)
+            .unwrap();
+        damage_scrub_test_needle(tmp.path(), offset);
+        // mounted read-only, it looks needles up in the .sdx
+        volume().set_read_only_persist(false, true).unwrap();
+        {
+            let mut store = state.store.write().unwrap();
+            store.unmount_volume(VolumeId(1)).unwrap();
+            store.mount_volume_by_id(VolumeId(1), None).unwrap();
+        }
+        for unreadable in [false, true] {
+            if unreadable {
+                std::fs::write(volume().file_name(".sdx"), b"").unwrap();
+            }
+            let req = volume_server_pb::ScrubVolumeRequest {
+                mode: 2,
+                volume_ids: vec![1],
+                ..Default::default()
+            };
+            let resp = service.scrub_volumes(&req, vec![VolumeId(1)], true).await;
+            let resp = resp.unwrap().into_inner();
+            assert_eq!(resp.broken_volume_ids, vec![1]);
+            // the volume has another needle, which is intact
+            let read = if unreadable { (0, 0) } else { (2, 1) };
+            let details = resp.details.join("; ");
+            assert_eq!(
+                (resp.total_files, resp.broken_needles.len()),
+                read,
+                "{details}"
+            );
         }
     }
 

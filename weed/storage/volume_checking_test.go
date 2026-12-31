@@ -815,8 +815,13 @@ func TestScrubTellsWhichDamagedNeedlesAreRead(t *testing.T) {
 		for _, err := range scrubVolumeErrors(t, v) {
 			if d, ok := err.(*DamagedNeedle); !ok {
 				t.Errorf("scrub: %v", err)
-			} else if damaged = append(damaged, uint64(d.Id)); v.ReadsRecordOf(d) {
-				read = append(read, uint64(d.Id))
+			} else {
+				damaged = append(damaged, uint64(d.Id))
+				if reads, err := v.ReadsRecordOf(d); err != nil {
+					t.Error(err)
+				} else if reads {
+					read = append(read, uint64(d.Id))
+				}
 			}
 		}
 		return damaged, read
@@ -867,12 +872,16 @@ func TestReadsRecordOfADeletedNeedle(t *testing.T) {
 		if len(errs) != 1 {
 			t.Fatalf("scrub: %v, want the delete marker reported", errs)
 		}
-		if d, ok := errs[0].(*DamagedNeedle); !ok || v.ReadsRecordOf(d) {
-			t.Errorf("needle map %d: %v is taken for the record of a needle that is read", kind, errs[0])
+		d, ok := errs[0].(*DamagedNeedle)
+		if !ok {
+			t.Fatalf("scrub: %v, want the delete marker reported", errs)
+		}
+		if reads, err := v.ReadsRecordOf(d); err != nil || reads {
+			t.Errorf("needle map %d: %v is taken for the record of a needle that is read (%v)", kind, d, err)
 		}
 		v.Close()
-		if d, ok := errs[0].(*DamagedNeedle); !ok || v.ReadsRecordOf(d) {
-			t.Error("a closed volume has the record of a needle that is read")
+		if reads, err := v.ReadsRecordOf(d); err != nil || reads {
+			t.Errorf("a closed volume has the record of a needle that is read (%v)", err)
 		}
 	}
 }

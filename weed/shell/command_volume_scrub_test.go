@@ -202,7 +202,15 @@ func (s *repairTestVolumeServer) ScrubVolume(context.Context, *volume_server_pb.
 	_, errs := s.v.Scrub()
 	for _, err := range errs {
 		res.BrokenVolumeIds = []uint32{uint32(s.v.Id)}
-		if d, ok := err.(*storage.DamagedNeedle); ok && !s.earlier && s.v.ReadsRecordOf(d) {
+		d, ok := err.(*storage.DamagedNeedle)
+		if !ok || s.earlier {
+			continue
+		}
+		reads, err := s.v.ReadsRecordOf(d)
+		if err != nil {
+			return nil, err
+		}
+		if reads {
 			res.BrokenNeedles = append(res.BrokenNeedles, &volume_server_pb.BrokenNeedle{VolumeId: uint32(s.v.Id), NeedleId: uint64(d.Id), Size: int32(d.Size)})
 		}
 	}
