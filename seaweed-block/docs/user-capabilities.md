@@ -75,7 +75,8 @@ mountOptions: [noatime]
   them out if any node that can run the pod has such a kernel. A kernel older
   than 4.9 also needs `reflink=0` in the same list.
 - Leave out `-f` as well. Without it `mkfs.xfs` refuses a disk that already holds
-  a file system.
+  a file system. The plugin adds it by itself in one case: the `mkfs.xfs` of the
+  volume was cut off before its end, so no node has ever mounted it.
 - Up to v1.2.2 the CSI plugin dropped `mountOptions` without a word. A
   PersistentVolume keeps the options its StorageClass had when it was made. They
   take effect at the first attach after the upgrade, and an option that the file
