@@ -173,7 +173,7 @@ func (wfs *WFS) noteOpenToWrite(ctx context.Context, fh *FileHandle, name util.F
 		}
 	}
 	noted := time.Now().UnixNano()
-	fh.openedToWrite.Store(noted)
+	opened = fh.openedToWrite.Swap(noted)
 	if byPath && !wfs.hasName(fh, name) {
 		// The event has come meanwhile. Writes to a handle that it ended before
 		// the note are dropped.
