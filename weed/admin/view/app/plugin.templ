@@ -3048,7 +3048,11 @@ templ Plugin(page string, initialJob string, lane string) {
                 try {
                     state.config = await pluginRequest('PUT', '/api/plugin/job-types/' + encodePath(jobType) + '/config', payload);
                     document.getElementById('plugin-config-updated-at').textContent = 'Updated: ' + (parseTime(state.config.updated_at) || state.config.updated_at || 'just now');
-                    notify('Config saved for ' + jobType, 'success');
+                    if (state.scheduledBy) {
+                        notify('Config for ' + jobType + ' saved on this admin server, which is on standby. ' + state.scheduledBy + ' schedules the jobs, and uses this config only if both have the same data directory.', 'warning');
+                    } else {
+                        notify('Config saved for ' + jobType, 'success');
+                    }
                 } catch (e) {
                     notify('Failed to save config: ' + e.message, 'error');
                 }
