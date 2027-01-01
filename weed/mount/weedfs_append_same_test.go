@@ -1168,6 +1168,36 @@ func TestPeriodicFlushDuringADoubt(t *testing.T) {
 	})
 }
 
+// A mount goes on with the file that another client has made before it, and its append gets no
+// answer. Its periodic flush leaves what the other has stored, as do the flushes after it.
+func TestPeriodicFlushAfterJoiningAFile(t *testing.T) {
+	quickFlushRetries(t)
+	const theirs, own, more = "a line of theirs\n", "one of ours\n", "and another\n"
+	for call, stored := range map[string]bool{"lost": false, "answer lost": true} {
+		t.Run(call, func(t *testing.T) {
+			s := newSharedFile(t)
+			p := s.mount(t).mustOpen()
+			p.writes(own)
+			s.put(t, 0, theirs, 0, true)
+			s.hook = func(call string, through bool) error {
+				if call == "append" && through == stored {
+					return status.Error(codes.Unavailable, "connection reset by peer")
+				}
+				return nil
+			}
+			if code := p.fsync(); code != fuse.EIO || p.handle().appendKept == nil {
+				t.Fatalf("fsync without an answer = %v, and the handle keeps %v", code, p.handle().appendKept)
+			}
+			s.hook = nil
+			p.writes(more)
+			p.flushesPeriodically()
+			p.mustStore(theirs + own + more)
+			p.mustFsync()
+			p.wants(theirs + own + more)
+		})
+	}
+}
+
 // A periodic flush leaves in memory what fills no chunk yet, unless it has to compare it.
 func TestPeriodicFlushWithBytesInMemory(t *testing.T) {
 	const first, start = "first\n", len("first\n")

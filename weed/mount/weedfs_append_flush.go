@@ -277,10 +277,18 @@ func (wfs *WFS) joinCreatedFile(ctx context.Context, fh *FileHandle, dir, name s
 		return true, &flushAgainError{refused: refusal}
 	}
 
-	since := fh.sinceBase.Load()
+	if err := uploadWritten(ctx, fh, commit, publication); err != nil {
+		return true, err
+	}
+	fh.UpdateEntry(func(e *filer_pb.Entry) { own = proto.Clone(e).(*filer_pb.Entry) })
+	since, elsewhere := fh.sinceBase.Load(), fh.stream.elsewhere
+	// The handle may keep them, and its periodic flush publishes its entry as it is: they
+	// are not to lie over what the other client has stored.
+	behind := filer.FileSize(stored)
 	joined := proto.Clone(stored).(*filer_pb.Entry)
-	joined.Chunks = append(joined.Chunks, own.Chunks...)
-	joined.Attributes.FileSize = uint64(max(int64(filer.FileSize(stored)), int64(filer.FileSize(own))))
+	joined.Chunks = append(joined.Chunks, chunksFrom(own.Chunks, int64(behind))...)
+	joined.Attributes.FileSize = behind + filer.FileSize(own)
+	fh.stream.elsewhere = elsewhere || behind > 0
 	fh.rebaseEntry(joined, own)
 	fh.setAuthoritativeBase(stored)
 	fh.advanceEntryVersion(version.tsNs, version.signature)
@@ -298,6 +306,7 @@ func (wfs *WFS) joinCreatedFile(ctx context.Context, fh *FileHandle, dir, name s
 		// flush begins anew: with that file as its base, one that is no append would
 		// store them where the kernel put them, over the other client's.
 		fh.rebaseEntry(own, joined)
+		fh.stream.elsewhere = elsewhere
 		fh.setAuthoritativeBase(nil)
 		fh.sinceBase.Store(since)
 		return handled, err
@@ -348,23 +357,8 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 	// ordinary flush: it stores the handle's chunks at the kernel's offsets,
 	// over another mount's records, with fsync ok. A flush that cannot append
 	// fails, the handle keeping its bytes.
-	//
-	// doFlush uploaded the pages before taking these locks; a write that
-	// landed since is in no chunk yet, or still uploading. With the handle
-	// lock held no write lands from here on: buffered pages are uploaded
-	// here, as the chunk merge does, which also waits for the uploads in
-	// flight. With no write since, an upload in flight is waited for within
-	// the flush's budget (an upload adds its chunk under the entry lock,
-	// which is not held here). Waiting first would wait out the budget on
-	// buffered pages no upload has taken.
-	if fh.pageWrites.Load() != publication.writes {
-		if err := fh.dirtyPages.FlushData(); err != nil {
-			return true, &pageUploadError{err: err}
-		}
-	} else if fh.dirtyPages.HasPendingUploads() {
-		if err := waitForUploads(ctx, fh, commit); err != nil {
-			return true, &appendRefusedError{err: err}
-		}
+	if err := uploadWritten(ctx, fh, commit, publication); err != nil {
+		return true, err
 	}
 	var entry *filer_pb.Entry
 	fh.UpdateEntry(func(e *filer_pb.Entry) { entry = proto.Clone(e).(*filer_pb.Entry) })
@@ -697,6 +691,29 @@ func (wfs *WFS) dropKernelFileCache(inode uint64) {
 		wfs.kernelNotifies.pages.Delete(inode)
 		notify(server, inode, 0, -1)
 	})
+}
+
+// uploadWritten has all that was written to fh in chunks of its entry.
+//
+// doFlush uploaded the pages before taking these locks; a write that
+// landed since is in no chunk yet, or still uploading. With the handle
+// lock held no write lands from here on: buffered pages are uploaded
+// here, as the chunk merge does, which also waits for the uploads in
+// flight. With no write since, an upload in flight is waited for within
+// the flush's budget (an upload adds its chunk under the entry lock,
+// which is not held here). Waiting first would wait out the budget on
+// buffered pages no upload has taken.
+func uploadWritten(ctx context.Context, fh *FileHandle, commit *commitBudget, publication *contentPublication) error {
+	if fh.pageWrites.Load() != publication.writes {
+		if err := fh.dirtyPages.FlushData(); err != nil {
+			return &pageUploadError{err: err}
+		}
+	} else if fh.dirtyPages.HasPendingUploads() {
+		if err := waitForUploads(ctx, fh, commit); err != nil {
+			return &appendRefusedError{err: err}
+		}
+	}
+	return nil
 }
 
 // waitForUploads waits, within what is left of the flush's budget, for the
