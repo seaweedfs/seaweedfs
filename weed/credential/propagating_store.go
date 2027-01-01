@@ -3,6 +3,7 @@ package credential
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sync"
 	"time"
 
@@ -418,9 +419,30 @@ func (s *PropagatingCredentialStore) ListUserInlinePolicies(ctx context.Context,
 
 func (s *PropagatingCredentialStore) PutGroupInlinePolicy(ctx context.Context, groupName, policyName string, document policy_engine.PolicyDocument) error {
 	if store, ok := s.CredentialStore.(GroupInlinePolicyStore); ok {
-		return store.PutGroupInlinePolicy(ctx, groupName, policyName, document)
+		if err := store.PutGroupInlinePolicy(ctx, groupName, policyName, document); err != nil {
+			return err
+		}
+		s.propagateGroup(ctx, groupName)
+		return nil
 	}
 	return unkeptPolicyError(document)
+}
+
+// propagateGroup tells the S3 servers of a group whose inline policies have changed: they read
+// those when they get the group. Only with a filer store they see such a change by themselves.
+func (s *PropagatingCredentialStore) propagateGroup(ctx context.Context, groupName string) {
+	group, err := s.CredentialStore.GetGroup(ctx, groupName)
+	if err != nil {
+		// The policies of a deleted group go after it.
+		if !errors.Is(err, ErrGroupNotFound) {
+			glog.Warningf("failed to get group %s after changing its inline policies: %v", groupName, err)
+		}
+		return
+	}
+	s.propagateChange(ctx, func(tx context.Context, client s3_pb.SeaweedS3IamCacheClient) error {
+		_, err := client.PutGroup(tx, &iam_pb.PutGroupRequest{Group: group})
+		return err
+	})
 }
 
 func (s *PropagatingCredentialStore) GetGroupInlinePolicy(ctx context.Context, groupName, policyName string) (*policy_engine.PolicyDocument, error) {
@@ -432,7 +454,10 @@ func (s *PropagatingCredentialStore) GetGroupInlinePolicy(ctx context.Context, g
 
 func (s *PropagatingCredentialStore) DeleteGroupInlinePolicy(ctx context.Context, groupName, policyName string) error {
 	if store, ok := s.CredentialStore.(GroupInlinePolicyStore); ok {
-		return store.DeleteGroupInlinePolicy(ctx, groupName, policyName)
+		if err := store.DeleteGroupInlinePolicy(ctx, groupName, policyName); err != nil {
+			return err
+		}
+		s.propagateGroup(ctx, groupName)
 	}
 	return nil
 }
