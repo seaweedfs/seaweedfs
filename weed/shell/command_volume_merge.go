@@ -15,7 +15,6 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
-	"github.com/seaweedfs/seaweedfs/weed/operation/volume_move"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
@@ -114,11 +113,9 @@ func (c *commandVolumeMerge) Do(args []string, commandEnv *CommandEnv, writer io
 	saved := make([]*volume_server_pb.VolumeInfo, len(replicas))
 	for i, replica := range replicas {
 		server := pb.NewServerAddressFromDataNode(replica.location.dataNode)
-		status, statusErr := volume_move.NewMover(commandEnv.option.GrpcDialOption).ReadVolumeFileStatus(context.Background(), volumeId, server)
-		if statusErr != nil {
-			return fmt.Errorf("read volume %d status on %s: %w", volumeId, server, statusErr)
+		if saved[i], err = savedVolumeInfo(commandEnv, volumeId, server); err != nil {
+			return fmt.Errorf("read volume %d status on %s: %w", volumeId, server, err)
 		}
-		saved[i] = status.GetVolumeInfo()
 	}
 
 	volumeInfo := replicas[0].info
