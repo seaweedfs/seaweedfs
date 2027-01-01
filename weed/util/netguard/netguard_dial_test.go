@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -44,24 +45,26 @@ func TestDialContextTriesEveryAddress(t *testing.T) {
 
 // One that does not answer leaves time for the others, whoever set the limit.
 func TestDialContextSharesTheTimeOfTheRequest(t *testing.T) {
-	savedLookup, savedDial := LookupIPAddr, dialAddress
-	defer func() { LookupIPAddr, dialAddress = savedLookup, savedDial }()
-	LookupIPAddr = func(context.Context, string) ([]net.IPAddr, error) {
-		return []net.IPAddr{{IP: net.ParseIP("192.0.2.1")}, {IP: net.ParseIP("192.0.2.2")}}, nil
-	}
-	dialAddress = func(ctx context.Context, _, address string) (net.Conn, error) {
-		if address == "192.0.2.1:80" {
-			<-ctx.Done()
-			return nil, ctx.Err()
+	synctest.Test(t, func(t *testing.T) {
+		savedLookup, savedDial := LookupIPAddr, dialAddress
+		defer func() { LookupIPAddr, dialAddress = savedLookup, savedDial }()
+		LookupIPAddr = func(context.Context, string) ([]net.IPAddr, error) {
+			return []net.IPAddr{{IP: net.ParseIP("192.0.2.1")}, {IP: net.ParseIP("192.0.2.2")}}, nil
 		}
-		client, _ := net.Pipe()
-		return client, ctx.Err()
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	conn, err := DialContext("http://storage.test", Local)(ctx, "tcp", "storage.test:80")
-	if err != nil {
-		t.Fatalf("the second address answers: %v", err)
-	}
-	conn.Close()
+		dialAddress = func(ctx context.Context, _, address string) (net.Conn, error) {
+			if address == "192.0.2.1:80" {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			client, _ := net.Pipe()
+			return client, ctx.Err()
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		conn, err := DialContext("http://storage.test", Local)(ctx, "tcp", "storage.test:80")
+		if err != nil {
+			t.Fatalf("the second address answers: %v", err)
+		}
+		conn.Close()
+	})
 }
