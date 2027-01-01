@@ -2,10 +2,14 @@ package weed_server
 
 import (
 	"bytes"
+	"fmt"
 	"io"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -232,4 +236,52 @@ func TestLargeReadOfDamagedDataDoesNotGoOnFromTheShards(t *testing.T) {
 	require.False(t, vs.store.HasVolume(vid))
 	require.NotEmpty(t, w.Body.Bytes(), "nothing was sent before the volume was deleted")
 	require.Less(t, w.Body.Len(), len(data), "a damaged download was completed")
+}
+
+// The ranges of one request share what was read from the shards.
+func TestRangesOfALargeReadShareTheEncodedNeedle(t *testing.T) {
+	const vid = needle.VolumeId(1)
+	data := make([]byte, 3<<20+77)
+	for i := range data {
+		data[i] = byte(i * 7 / 5)
+	}
+	vs := newDownloadLimitedServer(t)
+	vs.guard = security.NewGuard(nil, "", 0, "", 0, "", "")
+	vs.hasSlowRead, vs.readBufferSizeMB = true, 1
+	n := &needle.Needle{Id: 0x77, Cookie: 0x89abcdef, Data: data, LastModified: 1}
+	n.SetHasLastModifiedDate()
+	n.Checksum = needle.NewCRC(data)
+	_, err := vs.store.WriteVolumeNeedle(vid, n, true, false)
+	require.NoError(t, err)
+	encodeVolume(t, vs, vid)
+
+	const ranges = 50
+	var header []string
+	for i := range ranges {
+		header = append(header, fmt.Sprintf("%d-%d", i*60000, i*60000+99))
+	}
+	r := httptest.NewRequest(http.MethodGet, "/1,7789abcdef", nil)
+	r.Header.Set("Range", "bytes="+strings.Join(header, ","))
+	w := &hookedResponse{httptest.NewRecorder(), func() {
+		if vs.store.HasVolume(vid) {
+			require.NoError(t, vs.store.DeleteVolume(vid, false, false, false))
+		}
+	}, func() {}}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	vs.GetOrHeadHandler(w, r)
+	runtime.ReadMemStats(&after)
+
+	require.Equal(t, http.StatusPartialContent, w.Code)
+	_, params, err := mime.ParseMediaType(w.ResponseRecorder.Header().Get("Content-Type"))
+	require.NoError(t, err)
+	parts := multipart.NewReader(w.Body, params["boundary"])
+	for i := range ranges {
+		part, err := parts.NextPart()
+		require.NoError(t, err)
+		got, err := io.ReadAll(part)
+		require.NoError(t, err)
+		require.True(t, bytes.Equal(data[i*60000:i*60000+100], got), "range %d", i)
+	}
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(ranges*len(data)/2), "the needle was read again for each range")
 }

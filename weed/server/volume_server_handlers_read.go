@@ -679,12 +679,22 @@ func (vs *VolumeServer) streamWriteResponseContent(filename string, mimeType str
 		return
 	}
 
+	var encoded *needle.Needle // for the ranges that follow
 	ProcessRangeRequest(r, w, totalSize, mimeType, func(offset int64, size int64) (filer.DoStreamContent, error) {
 		return func(writer io.Writer) error {
 			var sent sentBytes
 			err := vs.store.ReadVolumeNeedleDataInto(volumeId, n, readOption, io.MultiWriter(writer, &sent), offset, size)
 			if err != nil && r.Context().Err() == nil && !vs.store.HasVolume(volumeId) && vs.hasVolume(volumeId) {
-				return vs.writeFromEcShards(volumeId, n, writer, offset, size, sent)
+				if encoded == nil {
+					if encoded, err = vs.readFromEcShards(volumeId, n); err != nil {
+						return err
+					}
+				}
+				part := encoded.Data[offset : offset+size]
+				if needle.NewCRC(part[:sent.size]) != sent.crc {
+					return fmt.Errorf("volume %d needle %s: the first %d bytes sent were damaged", volumeId, n.Id, sent.size)
+				}
+				_, err = writer.Write(part[sent.size:])
 			}
 			return err
 		}, nil
@@ -704,22 +714,16 @@ func (s *sentBytes) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// writeFromEcShards writes what is not sent yet of a part of n, which was read
-// from a volume that ec.encode has deleted since.
-func (vs *VolumeServer) writeFromEcShards(volumeId needle.VolumeId, n *needle.Needle, writer io.Writer, offset int64, size int64, sent sentBytes) error {
+// readFromEcShards reads n again, whose volume ec.encode has deleted since.
+func (vs *VolumeServer) readFromEcShards(volumeId needle.VolumeId, n *needle.Needle) (*needle.Needle, error) {
 	encoded := &needle.Needle{Id: n.Id}
 	if _, err := vs.store.ReadEcShardNeedle(volumeId, encoded, nil); err != nil {
-		return err
+		return nil, err
 	}
 	// The metadata read keeps a pre-3.09 checksum as it is stored.
 	sameChecksum := encoded.Checksum == n.Checksum || encoded.Checksum.Value() == uint32(n.Checksum)
-	if encoded.Cookie != n.Cookie || !sameChecksum || int64(len(encoded.Data)) < offset+size {
-		return storage.ErrorNotFound
+	if encoded.Cookie != n.Cookie || !sameChecksum || len(encoded.Data) != int(n.DataSize) {
+		return nil, storage.ErrorNotFound
 	}
-	part := encoded.Data[offset : offset+size]
-	if needle.NewCRC(part[:sent.size]) != sent.crc {
-		return fmt.Errorf("volume %d needle %s: the first %d bytes sent were damaged", volumeId, n.Id, sent.size)
-	}
-	_, err := writer.Write(part[sent.size:])
-	return err
+	return encoded, nil
 }
