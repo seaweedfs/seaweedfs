@@ -275,6 +275,32 @@ func TestPeerTakesThePrefixObjectOffTheFolderEvent(t *testing.T) {
 	requireObjectGone(t, peer)
 }
 
+// Where the remote object goes after the event, the delete was noted before it. Noted
+// again, nothing would confirm it, and the key stays hidden for a day.
+func TestRemovedPrefixObjectIsNotedBeforeItsEvent(t *testing.T) {
+	f, store, remote := newPrefixObjectFiler(t, nil)
+	stored, folder := store.getEntry(string(prefixObjectPath)), plainFolder(store)
+	f.StampEntryCommitTsNs(folder)
+	pending := func() (noted, pending bool) {
+		_, commitTsNs, pending := f.remoteTombstones.blockedSince(string(prefixObjectPath))
+		return commitTsNs != 0, pending
+	}
+
+	f.NoteRemovedPrefixObject(stored, folder, false)
+	noted, waits := pending()
+	require.True(t, noted && waits)
+	f.NotifyUpdateEvent(context.Background(), stored, folder, false, false, nil)
+	noted, waits = pending()
+	require.True(t, noted)
+	require.False(t, waits, "the event confirms it")
+
+	f.unnoteRemoteDeletion(prefixObjectPath, folder.CommitTsNs) // the write-back has passed the event
+	require.NoError(t, f.DeleteRemovedPrefixObject(context.Background(), stored, folder, false))
+	require.NotContains(t, remote.objects, "/d/key")
+	noted, _ = pending()
+	require.False(t, noted)
+}
+
 // A folder that got a key while it was deleted is put back, without the object that
 // is no longer on the remote.
 func TestFolderPutBackHasNoPrefixObject(t *testing.T) {

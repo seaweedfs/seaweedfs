@@ -41,17 +41,25 @@ func RemovesPrefixObject(message *filer_pb.EventNotification) bool {
 // DeleteRemovedPrefixObject deletes the remote object of the directory oldEntry if
 // writing newEntry over it takes the object off.
 func (f *Filer) DeleteRemovedPrefixObject(ctx context.Context, oldEntry, newEntry *Entry, isFromOtherCluster bool) error {
-	if oldEntry == nil || !f.holdsRemotePrefixObject(oldEntry) || !RemovesPrefixObject(&filer_pb.EventNotification{
-		OldEntry: oldEntry.ToProtoEntry(), NewEntry: newEntry.ToProtoEntry(), IsFromOtherCluster: isFromOtherCluster,
-	}) {
+	if !f.removesRemotePrefixObject(oldEntry, newEntry, isFromOtherCluster) {
 		return nil
 	}
-	if err := f.deletePrefixObjectFromRemote(ctx, oldEntry); err != nil {
-		return err
+	return f.deletePrefixObjectFromRemote(ctx, oldEntry)
+}
+
+// NoteRemovedPrefixObject keeps lazy reads from importing the object that
+// DeleteRemovedPrefixObject deletes. It comes before the event, which confirms it.
+func (f *Filer) NoteRemovedPrefixObject(oldEntry, newEntry *Entry, isFromOtherCluster bool) {
+	if f.removesRemotePrefixObject(oldEntry, newEntry, isFromOtherCluster) {
+		// the event has the stamp of newEntry
+		f.noteRemoteDeletion(newEntry.FullPath, false, cmp.Or(newEntry.CommitTsNs, f.LogFenceTsNs()))
 	}
-	// the event has the stamp of newEntry
-	f.noteRemoteDeletion(newEntry.FullPath, false, cmp.Or(newEntry.CommitTsNs, f.LogFenceTsNs()))
-	return nil
+}
+
+func (f *Filer) removesRemotePrefixObject(oldEntry, newEntry *Entry, isFromOtherCluster bool) bool {
+	return oldEntry != nil && f.holdsRemotePrefixObject(oldEntry) && RemovesPrefixObject(&filer_pb.EventNotification{
+		OldEntry: oldEntry.ToProtoEntry(), NewEntry: newEntry.ToProtoEntry(), IsFromOtherCluster: isFromOtherCluster,
+	})
 }
 
 // holdsRemotePrefixObject reports a directory under a remote mount that holds an
