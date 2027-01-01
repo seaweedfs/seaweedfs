@@ -9,6 +9,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -443,6 +444,9 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 	}
 	r = h.withTrustConditions(r, selfSessionUser)
 	r = r.WithContext(sts.WithCallerSession(r.Context(), callerSession))
+	trustConditions := sts.TrustRequest(r.Context())
+	maps.Copy(trustConditions, principalTags(identity.Claims))
+	r = r.WithContext(sts.WithTrustRequest(r.Context(), trustConditions))
 
 	glog.V(2).Infof("AssumeRole: caller identity=%s, roleArn=%s, sessionName=%s",
 		identity.Name, roleArn, roleSessionName)

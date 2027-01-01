@@ -250,7 +250,8 @@ func (bpe *BucketPolicyEngine) restrictsPublicPolicy(bucket string) bool {
 
 // principalVariables resolves the policy variables of a principal. A role
 // session's ARN ends in the session name the caller chose, so its user comes
-// from the session itself: the user the session was issued to.
+// from the session itself: the user the session was issued to. The tags of a
+// principal are in its claims.
 func principalVariables(principal string, claims map[string]interface{}) map[string][]string {
 	vars := policy_engine.ExtractPrincipalVariables(principal)
 	if types := vars["aws:principaltype"]; len(types) == 1 && types[0] == "AssumedRole" {
@@ -261,6 +262,11 @@ func principalVariables(principal string, claims map[string]interface{}) map[str
 	}
 	if owners, _ := claims[s3_constants.SessionOwnersClaim].([]string); len(vars[policy_engine.PrincipalArnKey]) > 0 {
 		vars[policy_engine.PrincipalArnKey] = append(vars[policy_engine.PrincipalArnKey], owners...)
+	}
+	for key, value := range principalTags(claims) {
+		if tag, ok := value.(string); ok {
+			vars[key] = []string{tag}
+		}
 	}
 	return vars
 }
