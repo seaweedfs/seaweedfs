@@ -2049,6 +2049,9 @@ func (iam *IdentityAccessManagement) authOrPublic(f http.HandlerFunc, action Act
 		scrubInternalHeaders(r)
 		if !iam.isEnabled() {
 			errCode := iam.checkUnverifiedSigningRegion(r)
+			if errCode == s3err.ErrNone && isRequestPresignedSignatureV4(r) {
+				errCode = applyPresignedQueryHeaders(r)
+			}
 			if errCode == s3err.ErrNone {
 				r, errCode = withBodyConditions(r, action)
 			}
