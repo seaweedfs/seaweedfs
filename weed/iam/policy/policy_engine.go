@@ -528,6 +528,9 @@ func (e *PolicyEngine) AddPolicy(filerAddress string, name string, policy *Polic
 	return e.store.StorePolicy(context.Background(), filerAddress, name, policy)
 }
 
+// UnusablePolicy is evaluated in the place of a policy that cannot be read or is not valid.
+const UnusablePolicy = `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"*","Resource":"*"}]}`
+
 // SetRuntimePolicies installs the policies this server holds itself. They go ahead of
 // the store, which does not get them and whose cached policies are read again. A nil
 // document grants nothing and keeps its name taken.

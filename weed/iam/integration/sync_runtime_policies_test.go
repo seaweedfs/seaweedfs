@@ -73,6 +73,14 @@ func TestSyncRuntimePoliciesWithFilerPolicyStore(t *testing.T) {
 	sync(map[string]string{"stored": deny})
 	requireAllowed(false, "the server has another document than the cache", "docs", "stored")
 
+	sync(map[string]string{"usable": allow, "unusable": `{"Statement":[]}`})
+	requireAllowed(true, "another policy cannot be used", "docs", "usable")
+	requireAllowed(false, "attached policy that cannot be used", "docs", "usable", "unusable")
+	static["unusable"] = &iam_pb.Policy{}
+	sync(map[string]string{"usable": allow, "unusable": ""})
+	requireAllowed(true, "attached policy that the config file no longer has", "docs", "usable", "unusable")
+	delete(static, "unusable")
+
 	static["stored"] = &iam_pb.Policy{}
 	sync(map[string]string{"stored": "{"})
 	requireAllowed(false, "config-file policy without a usable document", "docs", "stored")
