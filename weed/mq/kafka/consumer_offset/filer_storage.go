@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer_client"
+	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -91,15 +92,20 @@ func (f *FilerStorage) FetchOffset(group, topic string, partition int32) (int64,
 
 	// Read offset file
 	offsetData, err := f.readFile(offsetPath)
-	if err != nil {
+	if filer_pb.IsLookupMiss(err) {
 		// File doesn't exist, no offset committed
 		return -1, "", nil
+	}
+	if err != nil {
+		return -1, "", fmt.Errorf("read the offset of %s partition %d for group %s: %w", topic, partition, group, err)
 	}
 
 	// Parse JSON format
 	var position KafkaConsumerPosition
 	if err := json.Unmarshal(offsetData, &position); err != nil {
-		return -1, "", fmt.Errorf("failed to parse offset JSON: %w", err)
+		// asking again would not help: start as if there was none, the next commit replaces it
+		glog.Warningf("offset of %s partition %d for group %s is damaged: %v", topic, partition, group, err)
+		return -1, "", nil
 	}
 
 	return position.Value, position.Metadata, nil
@@ -136,7 +142,6 @@ func (f *FilerStorage) FetchAllOffsets(group string) (map[TopicPartition]OffsetM
 				continue
 			}
 
-			// read here, as FetchOffset answers "nothing committed" for a read that failed
 			data, err := f.readFile(f.getOffsetPath(group, topicName, partition))
 			if filer_pb.IsLookupMiss(err) {
 				continue
@@ -234,6 +239,7 @@ func (f *FilerStorage) readFile(path string) ([]byte, error) {
 	dir, name := fullPath.DirAndName()
 
 	var data []byte
+	var missing bool
 	err := f.fca.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		// Get the entry
 		resp, err := client.LookupDirectoryEntry(context.Background(), &filer_pb.LookupDirectoryEntryRequest{
@@ -241,6 +247,7 @@ func (f *FilerStorage) readFile(path string) ([]byte, error) {
 			Name:      name,
 		})
 		if err != nil {
+			missing = missing || filer_pb.IsLookupMiss(err)
 			return err
 		}
 
@@ -263,6 +270,10 @@ func (f *FilerStorage) readFile(path string) ([]byte, error) {
 
 		return fmt.Errorf("chunked files not supported for offset storage")
 	})
+	if err != nil && missing {
+		// one filer knows that there is none, even if another one is down
+		return nil, filer_pb.ErrNotFound
+	}
 
 	return data, err
 }
