@@ -335,6 +335,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	}
 
 	entry, err := s3a.resolveCopySourceEntry(srcBucket, srcObject, srcVersionId, srcVersioningState)
+	storedSource := cloneProtoEntry(entry) // the copy changes entry, for one to read a manifest
 	entry = prefixObjectSource(entry, srcObject)
 	sameDestination := srcBucket == dstBucket && srcObject == dstObject
 	if srcVersionId == "" || srcVersionId == "null" {
@@ -428,7 +429,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 			s3err.WriteErrorResponse(w, r, errCode)
 			return
 		}
-		entry, remoteOnly = cachedEntry, false
+		entry, storedSource, remoteOnly = cachedEntry, cloneProtoEntry(cachedEntry), false
 		if err := s3a.validateConditionalCopyHeaders(r, entry); err != s3err.ErrNone {
 			s3err.WriteErrorResponse(w, r, err)
 			return
@@ -714,7 +715,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 			keepAlive.writeErrorHeaders(errCode, func(h http.Header) { h.Set("Retry-After", "5") })
 			return
 		}
-		entry = cachedEntry
+		entry, storedSource = cachedEntry, cloneProtoEntry(cachedEntry)
 		if err := s3a.validateConditionalCopyHeaders(r, entry); err != s3err.ErrNone {
 			keepAlive.writeError(err)
 			return
@@ -850,6 +851,10 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 		if guard, errCode = s3a.mayReplace(replace, checkAgain); errCode != s3err.ErrNone {
 			return errCode
 		}
+		if replacesSource {
+			// What was written since the source was read stays.
+			guard.replaced = entryUnchanged(storedSource)
+		}
 		return s3a.checkConditionalHeaders(r, dstBucket, dstObject)
 	}
 	commit := func() s3err.ErrorCode {
@@ -870,6 +875,9 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 			// Either the request's condition failed or the guard.
 			if errCode := s3a.checkConditionalHeaders(r, dstBucket, dstObject); errCode != s3err.ErrNone {
 				return errCode
+			}
+			if replacesSource {
+				return s3err.ErrConditionalRequestConflict
 			}
 			replacedChanged = true
 			return s3err.ErrServiceUnavailable
@@ -1302,6 +1310,11 @@ func (s3a *S3ApiServer) authorizeCopiedSettings(r *http.Request, bucket, object 
 }
 
 func (s3a *S3ApiServer) canUseMetadataOnlySelfCopy(entry *filer_pb.Entry, r *http.Request, bucket, object string) bool {
+	// The age of an object starts again with a copy, but that of its chunks does
+	// not: with a TTL they would be gone before the object is.
+	if entry.GetAttributes().GetTtlSec() > 0 && len(entry.GetChunks()) > 0 {
+		return false
+	}
 	state := s3a.selfCopyEncryptionState(entry, r, bucket, object)
 	strategy, err := determineEntryCopyStrategy(state, entry, r)
 	if err != nil || strategy != CopyStrategyDirect {
