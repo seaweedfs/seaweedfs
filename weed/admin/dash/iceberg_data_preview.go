@@ -351,22 +351,14 @@ func (s *AdminServer) readFilerFileContent(ctx context.Context, fullPath string)
 	if err != nil {
 		return nil, err
 	}
-	if len(entry.Content) > 0 || len(entry.GetChunks()) == 0 {
-		return entry.Content, nil
-	}
-	size := int64(filer.FileSize(entry))
-	if size > icebergPreviewMaxMetaBytes {
-		return nil, fmt.Errorf("file too large to load (%d bytes)", size)
-	}
-	streamFn, err := filer.PrepareStreamContentWithThrottler(ctx, s.GetMasterClient(), VolumeServerReadJwt, entry.GetChunks(), 0, size, 0)
+	content, more, err := s.ReadEntryContent(ctx, entry, icebergPreviewMaxMetaBytes)
 	if err != nil {
 		return nil, err
 	}
-	var buf bytes.Buffer
-	if err := streamFn(&buf); err != nil {
-		return nil, err
+	if more {
+		return nil, fmt.Errorf("file too large to load (%d bytes)", filer.FileSize(entry))
 	}
-	return buf.Bytes(), nil
+	return content, nil
 }
 
 func (s *AdminServer) readParquetRows(ctx context.Context, fullPath string, want int) ([]string, [][]string, error) {
