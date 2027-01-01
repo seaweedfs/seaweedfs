@@ -294,7 +294,7 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 			// Delete markers are zero-content version entries, so they
 			// would be filtered out by the HasData check below.
 			if isDeleteMarker(message.NewEntry) {
-				if newParent, newName, ok := rewriteVersionedSourcePath(message.NewParentPath, message.NewEntry.Name); ok {
+				if newParent, newName, ok := rewriteVersionedSourcePath(message.NewParentPath, message.NewEntry); ok {
 					bucket, remoteStorageMountLocation, remoteStorage, ok := option.detectBucketInfo(newParent)
 					if !ok {
 						return nil
@@ -328,7 +328,7 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 			// to prevent double-versioning when central also has versioning enabled
 			parentPath, entryName := message.NewParentPath, message.NewEntry.Name
 			isRewrittenVersion := false
-			if newParent, newName, ok := rewriteVersionedSourcePath(parentPath, entryName); ok {
+			if newParent, newName, ok := rewriteVersionedSourcePath(parentPath, message.NewEntry); ok {
 				glog.V(0).Infof("rewrite versioned path %s/%s -> %s/%s", parentPath, entryName, newParent, newName)
 				parentPath, entryName = newParent, newName
 				isRewrittenVersion = true
@@ -379,9 +379,9 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 			}
 			// Skip deletion of internal version files; individual version
 			// deletes should not propagate to the remote object
-			if isVersionedPath(resp.Directory, message.OldEntry.Name, message.OldEntry.IsDirectory) {
+			if isVersionedPath(resp.Directory, message.OldEntry) {
 				if releasesVersionLock(message.OldEntry, nil) {
-					return syncGatewayKeptDeleteMarker(option, option, resp.Directory, message.OldEntry.Name)
+					return syncGatewayKeptDeleteMarker(option, option, resp.Directory, message.OldEntry)
 				}
 				glog.V(2).Infof("skipping delete of internal version path: %s/%s", resp.Directory, message.OldEntry.Name)
 				return nil
@@ -431,9 +431,9 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 				return nil
 			}
 			// Skip updates to internal version paths
-			if isVersionedPath(message.NewParentPath, message.NewEntry.Name, message.NewEntry.IsDirectory) {
+			if isVersionedPath(message.NewParentPath, message.NewEntry) {
 				if releasesVersionLock(message.OldEntry, message.NewEntry) {
-					return syncGatewayKeptDeleteMarker(option, option, message.NewParentPath, message.NewEntry.Name)
+					return syncGatewayKeptDeleteMarker(option, option, message.NewParentPath, message.NewEntry)
 				}
 				glog.V(2).Infof("skipping update of internal version path: %s/%s", message.NewParentPath, message.NewEntry.Name)
 				return nil
@@ -728,8 +728,8 @@ func gatewayRemoteOnlyRename(filerClient filer_pb.FilerClient, option *RemoteGat
 
 // syncGatewayKeptDeleteMarker runs syncKeptDeleteMarker against the object
 // key that the version file's bucket mount maps to.
-func syncGatewayKeptDeleteMarker(filerClient filer_pb.FilerClient, option *RemoteGatewayOptions, versionsDir, versionName string) error {
-	newParent, newName, ok := rewriteVersionedSourcePath(versionsDir, versionName)
+func syncGatewayKeptDeleteMarker(filerClient filer_pb.FilerClient, option *RemoteGatewayOptions, versionsDir string, version *filer_pb.Entry) error {
+	newParent, newName, ok := rewriteVersionedSourcePath(versionsDir, version)
 	if !ok {
 		return nil
 	}
