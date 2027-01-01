@@ -30,25 +30,27 @@ func (f *Filer) IsBucket(entry *Entry) bool {
 // claimNewBucket claims the name of the bucket that storing entry makes: entry
 // itself, or the missing bucket directory above it. An entry is stored before its
 // parents, so without the name it would be left there without a directory.
-func (f *Filer) claimNewBucket(ctx context.Context, entry *Entry, skipParents bool) error {
+func (f *Filer) claimNewBucket(ctx context.Context, entry *Entry) error {
 	bucket := f.DetectBucket(entry.FullPath)
 	if f.ClaimBucketName == nil || bucket == "" || strings.HasPrefix(bucket, ".") {
 		return nil
 	}
 	if !f.IsBucket(entry) {
-		if _, known := f.knownBuckets.Load(bucket); known || skipParents {
+		if _, known := f.knownBuckets.Load(bucket); known {
 			return nil
 		}
 		dir := util.FullPath(f.DirBucketsPath).Child(bucket)
 		if dir == entry.FullPath {
 			return nil // a file
 		}
-		_, err := f.FindEntry(context.WithValue(ctx, lazyFetchContextKey{}, true), dir)
-		if err == nil {
-			f.knownBuckets.Store(bucket, true)
-		}
-		if !errors.Is(err, filer_pb.ErrNotFound) {
+		dirEntry, err := f.FindEntry(context.WithValue(ctx, lazyFetchContextKey{}, true), dir)
+		if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
 			return err
+		}
+		// a file there becomes a bucket with the first entry below it
+		if err == nil && dirEntry.IsDirectory() {
+			f.knownBuckets.Store(bucket, true)
+			return nil
 		}
 	}
 	if err := f.ClaimBucketName(ctx, bucket); err != nil {
