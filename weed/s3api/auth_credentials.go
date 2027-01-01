@@ -2441,6 +2441,10 @@ func (iam *IdentityAccessManagement) authorizeRequest(r *http.Request, identity 
 	if s3Err != s3err.ErrNone {
 		return s3Err
 	}
+	if action == s3_constants.ACTION_LIST && bucket == "" {
+		// As bucketVisibleToIdentity does for each bucket.
+		r = objectKeyPolicyRequest(r, http.MethodGet, "", "", "")
+	}
 	prefix := s3_constants.GetPrefix(r)
 
 	// For bucket listings, use prefix for permission checking if available:
