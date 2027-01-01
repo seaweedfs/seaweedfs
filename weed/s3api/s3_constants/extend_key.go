@@ -41,6 +41,10 @@ const (
 	// replica may simply not have received yet, this is an explicit signal.
 	ExtNullVersionIsLatestKey = "Seaweed-X-Amz-Null-Version-Is-Latest"
 
+	// Set on a null object that a multipart completion wrote before it retired
+	// the latest pointer: the version file the pointer named at that time.
+	ExtMultipartDisplacedVersionKey = "Seaweed-X-Amz-Multipart-Displaced-Version"
+
 	// Per-bucket opt-in for the PutObject lifecycle TTL fast path ("true"
 	// to enable). When on, an Expiration.Days rule is stamped as a volume
 	// TTL at write time instead of being expired by the worker. Off by
