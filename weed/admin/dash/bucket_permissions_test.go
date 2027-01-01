@@ -6,12 +6,18 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables/s3tablestest"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3vectors"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 // Deleting a bucket tells who still has permissions for its name, and removes
@@ -60,4 +66,44 @@ func TestPermissionsOfADeletedBucket(t *testing.T) {
 	require.Equal(t, http.StatusOK, code)
 	require.Empty(t, got.Users)
 	require.Equal(t, []string{"Read:other"}, actions())
+}
+
+// The users are named too when a table bucket or a vector bucket is deleted.
+func TestUsersOfADeletedTableBucket(t *testing.T) {
+	ctx := context.Background()
+	fs := s3tablestest.Start(t)
+	client := s3tables.NewManagerClient(fs.Client)
+	trusted := newS3TablesManager()
+	trusted.SetTrusted(true)
+	s := &AdminServer{
+		grpcDialOption:       grpc.WithTransportCredentials(insecure.NewCredentials()),
+		cachedFilers:         []string{string(dashAuthAddress(fs.Address))},
+		lastFilerUpdate:      time.Now(),
+		filerCacheExpiration: time.Hour,
+		credentialManager:    newAdminServerWithMemoryStore(t).credentialManager,
+		s3TablesManager:      trusted,
+		s3VectorsServer:      s3vectors.NewServer(client, nil, nil),
+	}
+	require.NoError(t, s.credentialManager.CreateUser(ctx, &iam_pb.Identity{Name: "gone-reader", Actions: []string{"s3vectors:*:gone", "Read:other"}}))
+	t.Cleanup(func() { s.credentialManager.DeleteUser(ctx, "gone-reader") })
+
+	for _, tc := range []struct {
+		handler http.HandlerFunc
+		target  string
+	}{
+		{s.DeleteS3VectorsBucket, "/?bucket=gone"},
+		{s.DeleteS3TablesBucket, "/?bucket=arn:aws:s3tables:us-east-1:000000000000:bucket/gone"},
+	} {
+		require.NoError(t, trusted.Execute(ctx, client, "CreateTableBucket", &s3tables.CreateTableBucketRequest{Name: "gone", Format: s3tables.FormatLance}, nil, "000000000000"))
+		recorder := httptest.NewRecorder()
+		tc.handler(recorder, httptest.NewRequest(http.MethodDelete, tc.target, nil))
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		var got struct {
+			Bucket string
+			Users  []credential.BucketUser `json:"users_with_permissions"`
+		}
+		require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &got))
+		require.Equal(t, "gone", got.Bucket)
+		require.Equal(t, []credential.BucketUser{{Username: "gone-reader", Actions: []string{"s3vectors:*:gone"}}}, got.Users)
+	}
 }

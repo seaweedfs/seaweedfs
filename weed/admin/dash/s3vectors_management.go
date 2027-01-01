@@ -238,7 +238,7 @@ func (s *AdminServer) DeleteS3VectorsBucket(w http.ResponseWriter, r *http.Reque
 		writeS3VectorsError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]interface{}{"message": "Vector bucket deleted"})
+	s.writeBucketDeleted(w, r, bucket, "Vector bucket deleted")
 }
 
 func (s *AdminServer) GetS3VectorsBucketAPI(w http.ResponseWriter, r *http.Request) {
