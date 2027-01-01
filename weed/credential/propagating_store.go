@@ -146,9 +146,13 @@ func inTurn(server string, fn func() error) error {
 		return fmt.Errorf("no answer to the changes before, for %v", waited)
 	}
 	err := fn()
-	turn.unanswered = errors.Is(err, context.DeadlineExceeded)
+	turn.unanswered = errors.Is(err, errNoAnswer)
 	return err
 }
+
+// errNoAnswer is for a change that the server has not confirmed in time. A store that could not
+// be read in time is not the fault of the server.
+var errNoAnswer = errors.New("no answer in time")
 
 // timeToRead leaves half of the time of ctx for sending what was read.
 func timeToRead(ctx context.Context) (context.Context, context.CancelFunc) {
@@ -174,7 +178,7 @@ func (s *PropagatingCredentialStore) tellServer(ctx context.Context, server stri
 		return fn(sendCtx, s3_pb.NewSeaweedS3IamCacheClient(conn))
 	}, server, false, s.grpcDialOption)
 	if err != nil && sendCtx.Err() != nil {
-		return fmt.Errorf("%w: %w", sendCtx.Err(), err)
+		return fmt.Errorf("%w: %w", errNoAnswer, err)
 	}
 	return err
 }

@@ -2,6 +2,7 @@ package credential
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/stretchr/testify/assert"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 // The clock of these tests is that of synctest: it goes on when every goroutine waits.
@@ -45,7 +47,7 @@ func TestChangesAreGivenUpOnlyWithoutAnAnswer(t *testing.T) {
 	for name, test := range map[string]struct {
 		answer error
 		told   int
-	}{"slow": {nil, 8}, "no answer": {context.DeadlineExceeded, 2}} {
+	}{"slow": {nil, 8}, "no answer": {errNoAnswer, 2}, "slow store": {context.DeadlineExceeded, 8}} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				t.Cleanup(s3ServerTurns.Clear)
@@ -130,4 +132,21 @@ func TestADeleteIsToldWhenTheStoreDoesNotAnswer(t *testing.T) {
 		}
 		assert.ElementsMatch(t, []string{"user", "group", "policy"}, server.names)
 	})
+}
+
+// Only a server that has not answered lets the changes after this one be given up.
+func TestASlowStoreIsNotTakenForASilentServer(t *testing.T) {
+	store := &PropagatingCredentialStore{grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials())}
+	tell := func(ctx context.Context) error {
+		return store.tellServer(ctx, "127.0.0.1:1", func(context.Context, s3_pb.SeaweedS3IamCacheClient) error {
+			return fmt.Errorf("read alice: %w", context.DeadlineExceeded)
+		})
+	}
+	err := tell(context.Background())
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.NotErrorIs(t, err, errNoAnswer)
+
+	over, cancel := context.WithDeadline(context.Background(), time.Now())
+	defer cancel()
+	assert.ErrorIs(t, tell(over), errNoAnswer)
 }
