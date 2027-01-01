@@ -162,7 +162,7 @@ func (s *STSService) SigningKeys() (signingKey, previousKey []byte) {
 }
 
 // SetSigningKeys replaces the keys of the sessions. Those signed with previousKey,
-// if there is one, go on, and those signed with any other key end.
+// if it is one that could sign them, go on, and those signed with any other key end.
 func (s *STSService) SetSigningKeys(signingKey, previousKey []byte) error {
 	if len(signingKey) < MinSigningKeyLength {
 		return fmt.Errorf(ErrSigningKeyTooShort, MinSigningKeyLength)
@@ -172,7 +172,7 @@ func (s *STSService) SetSigningKeys(signingKey, previousKey []byte) error {
 	}
 	generator := NewTokenGenerator(signingKey, s.Config.Issuer)
 	var previousGenerator *TokenGenerator
-	if len(previousKey) > 0 {
+	if len(previousKey) >= MinSigningKeyLength {
 		previousGenerator = NewTokenGenerator(previousKey, s.Config.Issuer)
 	}
 	s.keysMu.Lock()
