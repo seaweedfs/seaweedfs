@@ -196,8 +196,9 @@ func NewNodeServer(cfg NodeConfig) *NodeServer {
 }
 
 func (s *NodeServer) NodeStageVolume(ctx context.Context, req *csipb.NodeStageVolumeRequest) (*csipb.NodeStageVolumeResponse, error) {
-	resp, err := s.stageVolume(ctx, req)
-	if status.Code(err) == codes.Internal {
+	admitted := false
+	resp, err := s.stageVolume(ctx, req, &admitted)
+	if admitted && status.Code(err) == codes.Internal {
 		// The mount, session or path of this stage, or of the one it retries,
 		// may still be on the node. Kubelet takes Internal for the end of the
 		// stage and never unstages the volume. After Aborted it does, once no
@@ -207,7 +208,9 @@ func (s *NodeServer) NodeStageVolume(ctx context.Context, req *csipb.NodeStageVo
 	return resp, err
 }
 
-func (s *NodeServer) stageVolume(ctx context.Context, req *csipb.NodeStageVolumeRequest) (*csipb.NodeStageVolumeResponse, error) {
+// stageVolume sets admitted once the volume's mount, sessions or paths on the
+// node may be unstaged. Before that they may be another's.
+func (s *NodeServer) stageVolume(ctx context.Context, req *csipb.NodeStageVolumeRequest, admitted *bool) (*csipb.NodeStageVolumeResponse, error) {
 	volumeID := req.GetVolumeId()
 	stagingPath := req.GetStagingTargetPath()
 	if volumeID == "" {
@@ -232,6 +235,7 @@ func (s *NodeServer) stageVolume(ctx context.Context, req *csipb.NodeStageVolume
 	}
 	defer unlock()
 	mounted, err := s.mountUtil.IsMounted(ctx, stagingPath)
+	*admitted = mounted
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "check mount: %v", err)
 	}
@@ -281,12 +285,12 @@ func (s *NodeServer) stageVolume(ctx context.Context, req *csipb.NodeStageVolume
 		return nil, err
 	}
 	if transportFromContext(req.GetPublishContext(), req.GetVolumeContext()) == transportNVMe {
-		return s.stageNVMe(ctx, req, volumeID, stagingPath)
+		return s.stageNVMe(ctx, req, volumeID, stagingPath, admitted)
 	}
-	return s.stageISCSI(ctx, req, volumeID, stagingPath)
+	return s.stageISCSI(ctx, req, volumeID, stagingPath, admitted)
 }
 
-func (s *NodeServer) stageISCSI(ctx context.Context, req *csipb.NodeStageVolumeRequest, volumeID, stagingPath string) (*csipb.NodeStageVolumeResponse, error) {
+func (s *NodeServer) stageISCSI(ctx context.Context, req *csipb.NodeStageVolumeRequest, volumeID, stagingPath string, admitted *bool) (*csipb.NodeStageVolumeResponse, error) {
 	if s.iscsiUtil == nil {
 		return nil, status.Error(codes.FailedPrecondition, "iSCSI attach utility is not configured")
 	}
@@ -374,6 +378,7 @@ func (s *NodeServer) stageISCSI(ctx context.Context, req *csipb.NodeStageVolumeR
 		}
 		loggedIn[p] = true
 	}
+	*admitted = true
 	loginStarted := false
 	success := false
 	keepPaths := false
@@ -465,7 +470,7 @@ func (s *NodeServer) stageISCSI(ctx context.Context, req *csipb.NodeStageVolumeR
 	return &csipb.NodeStageVolumeResponse{}, nil
 }
 
-func (s *NodeServer) stageNVMe(ctx context.Context, req *csipb.NodeStageVolumeRequest, volumeID, stagingPath string) (*csipb.NodeStageVolumeResponse, error) {
+func (s *NodeServer) stageNVMe(ctx context.Context, req *csipb.NodeStageVolumeRequest, volumeID, stagingPath string, admitted *bool) (*csipb.NodeStageVolumeResponse, error) {
 	if s.nvmeUtil == nil {
 		return nil, status.Error(codes.FailedPrecondition, "NVMe attach utility is not configured")
 	}
@@ -529,6 +534,7 @@ func (s *NodeServer) stageNVMe(ctx context.Context, req *csipb.NodeStageVolumeRe
 			return nil, refuseLeftoverPaths(volumeID, replicationFactor, nqn)
 		}
 	}
+	*admitted = true
 	existingControllers := make(map[string]struct{}, len(pathsBeforeConnect))
 	for _, path := range pathsBeforeConnect {
 		if path.Controller == "" {

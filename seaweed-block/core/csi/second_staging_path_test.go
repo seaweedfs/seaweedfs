@@ -215,6 +215,37 @@ func TestAFailureAfterTheLoginOrConnectIsNotFinal(t *testing.T) {
 	}
 }
 
+type unreadableSessions struct{ *mockISCSIUtil }
+
+func (unreadableSessions) SessionPortals(context.Context, string) ([]string, error) {
+	return nil, errors.New("inventory unreadable")
+}
+
+type unreadablePaths struct{ *mockNVMeUtil }
+
+func (unreadablePaths) ListPaths(context.Context, string) ([]NVMeConnectedPath, error) {
+	return nil, errors.New("inventory unreadable")
+}
+
+// A stage that cannot read what is on the node stays final: the session or path
+// there may be another's, and an unstage would drop it.
+func TestAStageThatCannotReadTheInventoryIsNotUnstaged(t *testing.T) {
+	for _, proto := range []string{transportNVMe, transportISCSI} {
+		t.Run(proto, func(t *testing.T) {
+			mi, mn := newMockISCSIUtil(), newMockNVMeUtil()
+			ns := newTestNodeWithNVMe(mi, mn, newMockMountUtil())
+			ns.iscsiUtil, ns.nvmeUtil = unreadableSessions{mi}, unreadablePaths{mn}
+			_, err := ns.NodeStageVolume(context.Background(), replicatedStageRequest(t, proto))
+			if status.Code(err) != codes.Internal || !strings.Contains(err.Error(), "inventory unreadable") {
+				t.Fatalf("stage: err=%v, want Internal", err)
+			}
+			if len(mi.loggedIn)+len(mn.connectedPaths) != 0 {
+				t.Fatalf("the stage attached: %v %v", mi.loggedIn, mn.connectedPaths)
+			}
+		})
+	}
+}
+
 // A single-replica stage over two portals leaves no session of its own: it
 // refuses a session it does not know before its first login, and a login that
 // fails takes back the one before it. So the retry does not find its own
