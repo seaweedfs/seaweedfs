@@ -233,13 +233,13 @@ func readZipEntry(r *bufio.Reader, entry, names []byte) ([]byte, error) {
 }
 
 // zipSizes returns the sizes of a directory entry and the offset of its local
-// header, from the zip64 field where they do not fit.
+// header, from the zip64 fields where they do not fit. As in archive/zip, each
+// field has the sizes again, but the offset only until one has told it.
 func zipSizes(entry, extra []byte) (size, compressed, header uint64, err error) {
 	size = uint64(binary.LittleEndian.Uint32(entry[24:]))
 	compressed = uint64(binary.LittleEndian.Uint32(entry[20:]))
 	header = uint64(binary.LittleEndian.Uint32(entry[42:]))
-	wide := []*uint64{&size, &compressed, &header}
-	wide = slices.DeleteFunc(wide, func(v *uint64) bool { return *v != math.MaxUint32 })
+	wideSize, wideCompressed := size == math.MaxUint32, compressed == math.MaxUint32
 	for len(extra) >= 4 {
 		id, n := binary.LittleEndian.Uint16(extra), int(binary.LittleEndian.Uint16(extra[2:]))
 		if extra = extra[4:]; n > len(extra) {
@@ -247,11 +247,17 @@ func zipSizes(entry, extra []byte) (size, compressed, header uint64, err error) 
 		}
 		if id == zip64ExtraID {
 			field := extra[:n]
-			for _, v := range wide {
+			for _, v := range []struct {
+				value *uint64
+				wide  bool
+			}{{&size, wideSize}, {&compressed, wideCompressed}, {&header, header == math.MaxUint32}} {
+				if !v.wide {
+					continue
+				}
 				if len(field) < 8 {
 					return 0, 0, 0, errors.New("damaged zip64 field")
 				}
-				*v, field = binary.LittleEndian.Uint64(field), field[8:]
+				*v.value, field = binary.LittleEndian.Uint64(field), field[8:]
 			}
 		}
 		extra = extra[n:]

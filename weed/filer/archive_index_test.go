@@ -246,6 +246,38 @@ func TestZipDirectoryMatchesArchiveZip(t *testing.T) {
 	}
 }
 
+func TestZipDirectoryWithSeveralZip64Fields(t *testing.T) {
+	plain := zipOf(t, zip.Store, testMember{name: "a", content: "hello"})
+	entry := bytes.Index(plain, binary.LittleEndian.AppendUint32(nil, zipEntrySignature))
+	end := len(plain) - zipEndLen
+	field := func(values ...uint64) []byte {
+		b := binary.LittleEndian.AppendUint16(nil, zip64ExtraID)
+		b = binary.LittleEndian.AppendUint16(b, uint16(8*len(values)))
+		for _, v := range values {
+			b = binary.LittleEndian.AppendUint64(b, v)
+		}
+		return b
+	}
+	for name, tc := range map[string]struct {
+		wide   []int // the values of the entry that do not fit
+		fields [][]byte
+	}{
+		"offset, then none":    {[]int{42}, [][]byte{field(0), field()}},
+		"two offsets":          {[]int{42}, [][]byte{field(0), field(1)}},
+		"sizes twice":          {[]int{24, 20}, [][]byte{field(1, 1), field(5, 5)}},
+		"sizes and the offset": {[]int{24, 20, 42}, [][]byte{field(1, 1, 0), field(5, 5)}},
+	} {
+		extra := slices.Concat(tc.fields...)
+		archive := slices.Concat(plain[:end], extra, plain[end:])
+		for _, at := range tc.wide {
+			binary.LittleEndian.PutUint32(archive[entry+at:], math.MaxUint32)
+		}
+		binary.LittleEndian.PutUint16(archive[entry+30:], uint16(len(extra)))
+		binary.LittleEndian.PutUint32(archive[end+len(extra)+12:], uint32(end+len(extra)-entry))
+		checkZipDirectory(t, name, archive)
+	}
+}
+
 func checkZipDirectory(t *testing.T, name string, archive []byte) {
 	t.Helper()
 	zr, err := zip.NewReader(bytes.NewReader(archive), int64(len(archive)))
