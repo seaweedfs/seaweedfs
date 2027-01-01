@@ -371,6 +371,45 @@ func TestPutGroupRaceKeepsNewerInlinePolicy(t *testing.T) {
 		"a stale group push must not restore a grant the newer policy revoked")
 }
 
+// A removal that arrives while a push has read the store and not installed it yet.
+func TestRemovalDuringAPushHolds(t *testing.T) {
+	s3a := newTestS3ApiServerWithMemoryIAM(t, []*iam_pb.Identity{{Name: "alice"}})
+	iam, ctx := s3a.iam, context.Background()
+	pauser := &pausingInlineStore{
+		CredentialStore: iam.credentialManager.GetStore(),
+		userPaused:      make(chan struct{}),
+		userRelease:     make(chan struct{}),
+		groupPaused:     make(chan struct{}),
+		groupRelease:    make(chan struct{}),
+	}
+	iam.credentialManager.Store = pauser
+	require.NoError(t, pauser.CreateGroup(ctx, &iam_pb.Group{Name: "devs"}))
+	require.NoError(t, pauser.PutUserInlinePolicy(ctx, "alice", "p", policy_engine.PolicyDocument{}))
+	require.NoError(t, pauser.PutGroupInlinePolicy(ctx, "devs", "p", policy_engine.PolicyDocument{}))
+
+	race := func(paused, release chan struct{}, push func() error, remove func()) {
+		var wg sync.WaitGroup
+		wg.Go(func() { assert.NoError(t, push()) })
+		select {
+		case <-paused:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the push did not read the inline policy")
+		}
+		wg.Go(remove)
+		time.Sleep(50 * time.Millisecond)
+		close(release)
+		wg.Wait()
+	}
+	race(pauser.userPaused, pauser.userRelease,
+		func() error { return iam.UpsertIdentity(&iam_pb.Identity{Name: "alice"}) },
+		func() { iam.RemoveIdentity("alice") })
+	assert.False(t, hasIdentity(iam, "alice"))
+	race(pauser.groupPaused, pauser.groupRelease,
+		func() error { return iam.PutGroup(&iam_pb.Group{Name: "devs"}) },
+		func() { iam.RemoveGroup("devs") })
+	assert.False(t, hasGroup(iam, "devs"))
+}
+
 // Service account changes push the parent identity, whose proto carries only
 // the user's own keys. The upsert must rebuild the parent's service account
 // keys from the store instead of dropping them.

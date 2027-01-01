@@ -1540,6 +1540,8 @@ func (iam *IdentityAccessManagement) MergeS3ApiConfiguration(config *iam_pb.S3Ap
 func (iam *IdentityAccessManagement) RemoveIdentity(name string) {
 	glog.V(1).Infof("IAM: remove identity %s", name)
 	defer iam.revalidateInFlight()
+	iam.reloadMu.Lock()
+	defer iam.reloadMu.Unlock()
 	iam.m.Lock()
 	defer iam.m.Unlock()
 
@@ -4077,6 +4079,8 @@ func (iam *IdentityAccessManagement) GetPolicy(name string) (*iam_pb.Policy, err
 
 // DeletePolicy removes a policy, unless it is one of a config file.
 func (iam *IdentityAccessManagement) DeletePolicy(name string) error {
+	iam.reloadMu.Lock()
+	defer iam.reloadMu.Unlock()
 	iam.m.Lock()
 	if iam.staticPolicies[name] != nil {
 		iam.m.Unlock()
@@ -4188,6 +4192,8 @@ func (iam *IdentityAccessManagement) RemoveGroup(groupName string) {
 	glog.V(1).Infof("IAM: remove group %s", groupName)
 
 	defer iam.revalidateInFlight()
+	iam.reloadMu.Lock()
+	defer iam.reloadMu.Unlock()
 	iam.m.Lock()
 	defer iam.m.Unlock()
 
