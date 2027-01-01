@@ -377,7 +377,7 @@ func (s *Server) handleListVectorBuckets(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
-	maxResults := 0
+	maxResults := vectorsBucketPage
 	if req.MaxResults != nil {
 		if *req.MaxResults < 1 || *req.MaxResults > vectorsMaxListPage {
 			writeError(w, http.StatusBadRequest, "ValidationException", fmt.Sprintf("maxResults must be between 1 and %d", vectorsMaxListPage))
@@ -385,52 +385,64 @@ func (s *Server) handleListVectorBuckets(w http.ResponseWriter, r *http.Request)
 		}
 		maxResults = *req.MaxResults
 	}
-	var resp struct {
-		TableBuckets []struct {
-			Arn       string `json:"arn"`
-			Name      string `json:"name"`
-			CreatedAt string `json:"createdAt"`
-			Format    string `json:"format"`
-		} `json:"tableBuckets"`
-		ContinuationToken string `json:"continuationToken"`
-	}
-	// The listing runs internal and filters on the vector policy itself: a
-	// shared-slot check would hide buckets the caller was granted under
-	// s3vectors actions, while showing ones they were not.
-	err := s.internalCatalog(r.Context(), "ListTableBuckets",
-		&s3tables.ListTableBucketsRequest{
-			MaxBuckets: maxResults, ContinuationToken: req.NextToken, Prefix: req.Prefix,
-		}, &resp)
-	if err != nil {
-		catalogErr(w, err)
-		return
-	}
 	principal := s.tables.PrincipalFor(r)
-	// The catalog token continues the filtered page: ICEBERG buckets drop out
-	// of the listing, Lance and format-less legacy buckets stay.
-	out := &ListVectorBucketsResponse{NextToken: resp.ContinuationToken, VectorBuckets: []*VectorBucket{}}
-	for _, b := range resp.TableBuckets {
-		if !IsVectorBucketFormat(b.Format) {
-			continue
+	out := &ListVectorBucketsResponse{VectorBuckets: []*VectorBucket{}}
+	// The catalog's token can name a bucket that the caller may not see, so it only
+	// continues the scan here, and nextToken is the last bucket of the filtered page.
+	for token, page := req.NextToken, maxResults; ; page = min(2*page, vectorsMaxListPage) {
+		var resp struct {
+			TableBuckets []struct {
+				Arn       string `json:"arn"`
+				Name      string `json:"name"`
+				CreatedAt string `json:"createdAt"`
+				Format    string `json:"format"`
+			} `json:"tableBuckets"`
+			ContinuationToken string `json:"continuationToken"`
 		}
-		owner, ownerIdentity, policy, tags, err := s.vectorPolicyView(r.Context(), b.Name)
+		// The listing runs internal and filters on the vector policy itself: a
+		// shared-slot check would hide buckets the caller was granted under
+		// s3vectors actions, while showing ones they were not.
+		err := s.internalCatalog(r.Context(), "ListTableBuckets",
+			&s3tables.ListTableBucketsRequest{
+				MaxBuckets: page, ContinuationToken: token, Prefix: req.Prefix,
+			}, &resp)
 		if err != nil {
-			// A bucket that vanished mid-list drops out of the page rather
-			// than failing the whole listing.
-			continue
+			catalogErr(w, err)
+			return
 		}
-		arn := s.vectorBucketArn(b.Name)
-		pctx := s.policyContext(r, b.Name, ownerIdentity, tags, tags, tagRequest{})
-		if !s.checkPermission(r, "s3vectors:ListVectorBuckets", principal, owner, policy, arn, pctx) &&
-			!s.checkPermission(r, "s3vectors:GetVectorBucket", principal, owner, policy, arn, pctx) {
-			continue
+		for _, b := range resp.TableBuckets {
+			// ICEBERG buckets drop out of the listing, Lance and format-less
+			// legacy buckets stay.
+			if !IsVectorBucketFormat(b.Format) {
+				continue
+			}
+			owner, ownerIdentity, policy, tags, err := s.vectorPolicyView(r.Context(), b.Name)
+			if err != nil {
+				// A bucket that vanished mid-list drops out of the page rather
+				// than failing the whole listing.
+				continue
+			}
+			arn := s.vectorBucketArn(b.Name)
+			pctx := s.policyContext(r, b.Name, ownerIdentity, tags, tags, tagRequest{})
+			if !s.checkPermission(r, "s3vectors:ListVectorBuckets", principal, owner, policy, arn, pctx) &&
+				!s.checkPermission(r, "s3vectors:GetVectorBucket", principal, owner, policy, arn, pctx) {
+				continue
+			}
+			created, _ := time.Parse(time.RFC3339, b.CreatedAt)
+			out.VectorBuckets = append(out.VectorBuckets, &VectorBucket{
+				VectorBucketArn:  arn,
+				VectorBucketName: b.Name,
+				CreationTime:     created,
+			})
+			if len(out.VectorBuckets) == maxResults {
+				out.NextToken = b.Name
+				break
+			}
 		}
-		created, _ := time.Parse(time.RFC3339, b.CreatedAt)
-		out.VectorBuckets = append(out.VectorBuckets, &VectorBucket{
-			VectorBucketArn:  s.vectorBucketArn(b.Name),
-			VectorBucketName: b.Name,
-			CreationTime:     created,
-		})
+		if out.NextToken != "" || resp.ContinuationToken == "" {
+			break
+		}
+		token = resp.ContinuationToken
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -1770,12 +1782,14 @@ func (s *Server) handleListVectors(w http.ResponseWriter, r *http.Request) {
 // The page constants mirror the engine's page sizing so a segmented listing
 // pages like a plain one does; vectorsMaxPage is also the AWS ListVectors
 // maxResults cap, and vectorsMaxTopK the AWS QueryVectors limit.
+// vectorsBucketPage is the default page of ListTableBuckets.
 const (
 	vectorsDefaultPage = 500
 	vectorsMaxGetKeys  = 100
 	vectorsMaxPutBatch = 500
 	vectorsMaxPage     = 1000
 	vectorsMaxListPage = 500
+	vectorsBucketPage  = 100
 	vectorsMaxTopK     = 10000
 	vectorsMaxSegments = 16
 )
