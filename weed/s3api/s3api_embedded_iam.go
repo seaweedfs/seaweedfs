@@ -3331,6 +3331,8 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 	// Lock to prevent concurrent read-modify-write race conditions
 	e.policyLock.Lock()
 	defer e.policyLock.Unlock()
+	// A change takes several writes. It is completed also when the client is gone.
+	ctx = context.WithoutCancel(ctx)
 
 	action := values.Get("Action")
 	if e.readOnly {

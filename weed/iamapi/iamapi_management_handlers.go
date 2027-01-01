@@ -1631,6 +1631,8 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 	defer policyLock.Unlock()
 
 	r, reqID := request_id.Ensure(r)
+	// A change takes several writes. It is completed also when the client is gone.
+	r = r.WithContext(context.WithoutCancel(r.Context()))
 
 	if err := r.ParseForm(); err != nil {
 		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
