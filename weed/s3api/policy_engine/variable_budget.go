@@ -28,7 +28,7 @@ func VariablesTooLong(values []string, expand func(string) string) bool {
 		longest := 0
 		for _, form := range forms {
 			size := 0
-			for _, variable := range PolicyVariableRegex.FindAllString(form, -1) {
+			for _, variable := range policyVariables(form) {
 				if size += len(expand(variable)); total+size > maxSubstitutedBytes {
 					return true
 				}
