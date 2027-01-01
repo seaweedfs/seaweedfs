@@ -42,8 +42,8 @@ func TestAFilesystemThatHasShutDownIsUnmountedAndNotPublished(t *testing.T) {
 		t.Errorf("publish to the next pod: %v, want Internal", err)
 	}
 	_, err = ns.NodeStageVolume(ctx, &csipb.NodeStageVolumeRequest{VolumeId: "v1", StagingTargetPath: staging, VolumeCapability: testVolumeCapability()})
-	if status.Code(err) != codes.Internal {
-		t.Errorf("stage over it: %v, want Internal", err)
+	if status.Code(err) != codes.Aborted {
+		t.Errorf("stage over it: %v, want Aborted: after Internal kubelet does not unstage the volume", err)
 	}
 	if _, err := ns.NodeUnstageVolume(ctx, &csipb.NodeUnstageVolumeRequest{VolumeId: "v1", StagingTargetPath: staging}); err != nil {
 		t.Errorf("the volume cannot leave the node: %v", err)

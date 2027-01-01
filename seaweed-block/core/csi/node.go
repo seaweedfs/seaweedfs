@@ -196,6 +196,18 @@ func NewNodeServer(cfg NodeConfig) *NodeServer {
 }
 
 func (s *NodeServer) NodeStageVolume(ctx context.Context, req *csipb.NodeStageVolumeRequest) (*csipb.NodeStageVolumeResponse, error) {
+	resp, err := s.stageVolume(ctx, req)
+	if status.Code(err) == codes.Internal {
+		// The mount, session or path of this stage, or of the one it retries,
+		// may still be on the node. Kubelet takes Internal for the end of the
+		// stage and never unstages the volume. After Aborted it does, once no
+		// pod here needs the volume.
+		err = status.Error(codes.Aborted, status.Convert(err).Message())
+	}
+	return resp, err
+}
+
+func (s *NodeServer) stageVolume(ctx context.Context, req *csipb.NodeStageVolumeRequest) (*csipb.NodeStageVolumeResponse, error) {
 	volumeID := req.GetVolumeId()
 	stagingPath := req.GetStagingTargetPath()
 	if volumeID == "" {
@@ -268,18 +280,10 @@ func (s *NodeServer) NodeStageVolume(ctx context.Context, req *csipb.NodeStageVo
 	if err := s.refuseAnotherStagingPath(ctx, req.GetVolumeContext(), volumeID, stagingPath); err != nil {
 		return nil, err
 	}
-	stage := s.stageISCSI
 	if transportFromContext(req.GetPublishContext(), req.GetVolumeContext()) == transportNVMe {
-		stage = s.stageNVMe
+		return s.stageNVMe(ctx, req, volumeID, stagingPath)
 	}
-	resp, err := stage(ctx, req, volumeID, stagingPath)
-	if status.Code(err) == codes.Internal {
-		// The session or path of this stage may still be on the node. Kubelet
-		// takes Internal for the end of the stage and never unstages the
-		// volume. After Aborted it does, once no pod here needs the volume.
-		err = status.Error(codes.Aborted, status.Convert(err).Message())
-	}
-	return resp, err
+	return s.stageISCSI(ctx, req, volumeID, stagingPath)
 }
 
 func (s *NodeServer) stageISCSI(ctx context.Context, req *csipb.NodeStageVolumeRequest, volumeID, stagingPath string) (*csipb.NodeStageVolumeResponse, error) {
