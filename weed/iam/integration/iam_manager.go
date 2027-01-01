@@ -22,6 +22,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/iam/providers"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 )
@@ -2353,6 +2354,12 @@ func (m *IAMManager) GetPoliciesForUser(ctx context.Context, username string) ([
 // GetSTSService returns the STS service instance
 func (m *IAMManager) GetSTSService() *sts.STSService {
 	return m.stsService
+}
+
+// SetFilerClient assigns the filers that a filer policy store is read from. It is for
+// the startup, before requests are authorized.
+func (m *IAMManager) SetFilerClient(client filer_pb.FilerClient) {
+	m.policyEngine.SetFilerClient(client)
 }
 
 // DefaultAllow returns whether the default effect is Allow

@@ -187,6 +187,7 @@ type FilerPolicyStore struct {
 	grpcDialOption       grpc.DialOption
 	basePath             string
 	filerAddressProvider func() string
+	filerClient          filer_pb.FilerClient // takes the place of the address once set
 }
 
 // NewFilerPolicyStore creates a new filer-based policy store
@@ -413,6 +414,10 @@ func (s *FilerPolicyStore) ListPolicies(ctx context.Context, filerAddress string
 func (s *FilerPolicyStore) withFilerClient(filerAddress string, fn func(client filer_pb.SeaweedFilerClient) error) error {
 	if filerAddress == "" {
 		return fmt.Errorf("filer address is required for FilerPolicyStore")
+	}
+
+	if s.filerClient != nil {
+		return s.filerClient.WithFilerClient(false, fn)
 	}
 
 	// Use the pb.WithGrpcFilerClient helper similar to existing SeaweedFS code
