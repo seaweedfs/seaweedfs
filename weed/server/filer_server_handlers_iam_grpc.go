@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -99,6 +100,11 @@ func (s *IamGrpcServer) PutConfiguration(ctx context.Context, req *iam_pb.PutCon
 		return nil, status.Errorf(codes.InvalidArgument, "configuration is nil")
 	}
 
+	if err := s.clearNewGroups(ctx, req.Configuration.Groups); err != nil {
+		glog.Errorf("Failed to save configuration: %v", err)
+		return nil, err
+	}
+
 	err := s.credentialManager.SaveConfiguration(ctx, req.Configuration)
 	if err != nil {
 		glog.Errorf("Failed to save configuration: %v", err)
@@ -106,6 +112,34 @@ func (s *IamGrpcServer) PutConfiguration(ctx context.Context, req *iam_pb.PutCon
 	}
 
 	return &iam_pb.PutConfigurationResponse{}, nil
+}
+
+// clearNewGroups removes the inline policies that earlier groups left under the names of the
+// groups that are not stored yet. It runs before the save, which tells the S3 servers of them.
+func (s *IamGrpcServer) clearNewGroups(ctx context.Context, groups []*iam_pb.Group) error {
+	if len(groups) == 0 {
+		return nil
+	}
+	stored, err := s.credentialManager.ListGroups(ctx)
+	if err != nil {
+		return fmt.Errorf("list groups: %w", err)
+	}
+	for _, g := range groups {
+		groupName := strings.TrimSpace(g.GetName()) // as the filer store saves it
+		if slices.Contains(stored, groupName) {
+			continue
+		}
+		policyNames, err := s.credentialManager.ListGroupInlinePolicies(ctx, groupName)
+		if err != nil {
+			return fmt.Errorf("list inline policies of an earlier group %s: %w", groupName, err)
+		}
+		for _, policyName := range policyNames {
+			if err := s.credentialManager.DeleteGroupInlinePolicy(ctx, groupName, policyName); err != nil {
+				return fmt.Errorf("remove inline policy %s of an earlier group %s: %w", policyName, groupName, err)
+			}
+		}
+	}
+	return nil
 }
 
 //////////////////////////////////////////////////
