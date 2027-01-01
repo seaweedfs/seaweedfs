@@ -286,12 +286,16 @@ func (s3a *S3ApiServer) settleBucketPolicyMirror(bucket string, mirrored *bucket
 	}
 	for c := s3a.bucketCopies.get(bucket); c != mirrored; c = s3a.bucketCopies.get(bucket) {
 		if !c.atHand() {
-			if err := s3a.loadBucket(bucket, nil); err != nil {
+			// What was read counts, as there may be no room to keep it.
+			var read *bucketCopy
+			if err := s3a.loadBucket(bucket, func(c *bucketCopy) { read = c }); err != nil {
 				glog.Warningf("read bucket %s to mirror its policy to IAM: %v", bucket, err)
 				return
 			}
-			if c = s3a.bucketCopies.get(bucket); c != nil && !c.atHand() {
-				continue // it was changed again
+			if c = read; c == nil {
+				if c = s3a.bucketCopies.get(bucket); c != nil && !c.atHand() {
+					continue // it was changed again
+				}
 			}
 		}
 		if err := s3a.writeBucketPolicyMirror(bucket, c); err != nil {

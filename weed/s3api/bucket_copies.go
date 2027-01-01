@@ -203,8 +203,12 @@ func (s3a *S3ApiServer) settleBucketRead(bucket string, entry *filer_pb.Entry, s
 	case asked == askedOneFiler:
 		return bucketReadBehind
 	case entry == nil:
-		// The copy may come back with a filer that did not answer.
-		s3a.installBucketCopy(bucket, &bucketCopy{deleted: true, change: s3a.bucketCopies.changes.Add(1)})
+		next := &bucketCopy{deleted: true, change: s3a.bucketCopies.changes.Add(1)}
+		// Else the copy may come back with a filer that did not answer.
+		if asked == askedAllFilers {
+			next.stampNs, next.confirmed = c.stampNs, time.Now()
+		}
+		s3a.installBucketCopy(bucket, next)
 		c = nil
 	default:
 		// No filer has the newer version any more.

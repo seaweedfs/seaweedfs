@@ -382,6 +382,29 @@ func TestKnownBucketMissingOnFilersThatAnswer(t *testing.T) {
 	require.False(t, s3a.policyEngine.HasPolicyForBucket("a"))
 }
 
+// A bucket that is gone on all filers does not come back with a read from before.
+func TestReadFromBeforeABucketWasFoundGone(t *testing.T) {
+	f := &versionsFiler{}
+	s3a, _ := newBucketCopiesTestServer(t, f)
+	former := f.store("/buckets", olderVersion).EventNotification.NewEntry
+	loadBothCaches(t, s3a)
+	since := s3a.bucketCopies.changes.Load()
+	_, err := f.DeleteEntry(context.Background(), &filer_pb.DeleteEntryRequest{Directory: "/buckets", Name: "a"})
+	require.NoError(t, err)
+	s3a.removeBucketCopy("a", nil)
+	_, code := s3a.getBucketConfig("a")
+	require.Equal(t, s3err.ErrNoSuchBucket, code)
+
+	counts := &bucketCopy{}
+	require.Equal(t, bucketReadSettled, s3a.settleBucketRead("a", former, since, askedOneFiler, func(c *bucketCopy) { counts = c }))
+	require.Nil(t, counts)
+	require.False(t, s3a.policyEngine.HasPolicyForBucket("a"))
+
+	f.store("/buckets", newerVersion)
+	s3a.bucketConfigCache.RemoveNegativeCache("a")
+	loadBothCaches(t, s3a)
+}
+
 // An update that changes nothing leaves the version as it was, so the event of the
 // bucket's deletion still counts.
 func TestBucketDeletedAfterUpdateWithoutChange(t *testing.T) {
