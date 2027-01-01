@@ -237,7 +237,7 @@ func (iam *IdentityAccessManagement) currentIdentity(req *inFlightRequest) *Iden
 // the re-check of the URL has nothing against.
 func (iam *IdentityAccessManagement) refreshIdentity(r *http.Request, identity *Identity) (*http.Request, *Identity, s3err.ErrorCode) {
 	req, ok := r.Context().Value(inFlightRequestKey{}).(*inFlightRequest)
-	if !ok || identity != req.identity {
+	if !ok || identity == nil || identity.Name != req.identity.Name {
 		return r, identity, s3err.ErrNone
 	}
 	// Not req itself: its copy of the request belongs to revalidate.

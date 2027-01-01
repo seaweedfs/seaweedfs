@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -617,6 +618,31 @@ func TestBodyIsAuthorizedWithCurrentPermissions(t *testing.T) {
 			})
 		}
 	}
+}
+
+// A request can reach its handler with a newer identity than it was admitted with.
+func TestRefreshIdentityGoesByName(t *testing.T) {
+	iam := newRevokeIAM(t, revokeIdentity("bob", revokeKeyB, revokeSecretB, "Write:b"))
+	admitted := iam.lookupByIdentityName("bob")
+	r := httptest.NewRequest(http.MethodPost, "/b?delete", nil)
+	r = r.WithContext(context.WithValue(r.Context(), inFlightRequestKey{}, &inFlightRequest{
+		req: r, admitted: time.Now(), identity: admitted, source: fromAccessKey, accessKey: revokeKeyB,
+	}))
+	replace := func(identities ...*iam_pb.Identity) {
+		require.NoError(t, iam.ReplaceS3ApiConfiguration(&iam_pb.S3ApiConfiguration{Identities: identities}))
+	}
+	replace(revokeIdentity("bob", revokeKeyB, revokeSecretB, "Write:b", "Read:b"))
+	newer := iam.lookupByIdentityName("bob")
+	require.NotSame(t, admitted, newer)
+
+	replace(revokeIdentity("bob", revokeKeyB, revokeSecretB, "Read:b"))
+	_, current, code := iam.refreshIdentity(r, newer)
+	require.Equal(t, s3err.ErrNone, code)
+	require.Same(t, iam.lookupByIdentityName("bob"), current)
+
+	replace()
+	_, _, code = iam.refreshIdentity(r, newer)
+	require.Equal(t, s3err.ErrAccessDenied, code)
 }
 
 // slowRecheck makes the checks on slowBucket wait for release once slow is set, and
