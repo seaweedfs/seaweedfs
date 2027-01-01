@@ -3562,7 +3562,8 @@ func objectKeyPolicyRequest(r *http.Request, method, bucket, objectKey, versionI
 // the object. Read that early, a negated condition on s3:ExistingObjectTag
 // sees no tag and would deny an object whose tag satisfies it, and an Allow
 // with such a condition does not count yet. If that can change the answer, the
-// policy is decided again on the tags the object has. The returned request
+// policy is decided again on the tags the object has, which the caller puts in
+// the request's context if it has read them. The returned request
 // carries those tags to the identity checks, which evaluate the mirrored
 // bucket policy again.
 func (iam *IdentityAccessManagement) evaluateBucketPolicy(bucket, object, action, principal string, r *http.Request, claims map[string]interface{}) (policyReq *http.Request, allowed, evaluated bool, err error) {
@@ -3575,7 +3576,7 @@ func (iam *IdentityAccessManagement) evaluateBucketPolicy(bucket, object, action
 		iam.objectEntryForPolicy == nil || !iam.policyEngine.HasExistingObjectTagCondition(bucket, effect) {
 		return r, allowed, evaluated, err
 	}
-	extended, known := servedObjectEntry(r, bucket, object)
+	extended, known := policy_engine.ExistingObjectTags(r.Context())
 	if !known {
 		extended, known = iam.objectEntryForPolicy(r, bucket, object)
 	}
@@ -3665,10 +3666,7 @@ func (iam *IdentityAccessManagement) decideOnObjectTags(r *http.Request, bucket,
 	if !used() {
 		return errCode
 	}
-	extended, found := servedObjectEntry(r, bucket, object)
-	if !found {
-		extended, found = iam.objectEntryForPolicy(r, bucket, object)
-	}
+	extended, found := iam.objectEntryForPolicy(r, bucket, object)
 	if !found {
 		return errCode
 	}

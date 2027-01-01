@@ -785,7 +785,7 @@ func (s3a *S3ApiServer) recheckPolicyWithObjectEntry(r *http.Request, bucket, ob
 	if objectEntry == nil {
 		objectEntry = map[string][]byte{} // read, and without tags
 	}
-	recordServedObjectEntry(r, bucket, object, objectEntry)
+	recordServedObjectEntry(r, bucket, object, routeAction(action), objectEntry)
 	if isAnonymousObjectRead(r) {
 		// Refined like writeAnonymousAwareNotFound's masked miss, so a denied
 		// existing key and a missing key answer alike on a malformed name.
