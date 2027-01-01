@@ -172,6 +172,26 @@ func (entry *Entry) IsVersionsFolder(heldVersion bool) bool {
 	return true
 }
 
+// IsCatalogRecord reports whether the directory is an S3 Tables namespace, table or
+// view, which is stored in the attributes of its directory.
+func (entry *Entry) IsCatalogRecord() bool {
+	if entry == nil || !entry.IsDirectory {
+		return false
+	}
+	for key := range entry.Extended {
+		if strings.HasPrefix(key, s3_constants.ExtS3TablesPrefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsKeptWhenEmpty reports whether the directory is there for itself, so that it stays
+// when the last entry in it goes.
+func (entry *Entry) IsKeptWhenEmpty() bool {
+	return entry.IsDirectoryKeyObject() || entry.IsCatalogRecord()
+}
+
 // MarkPrefixObject turns a file entry into the directory entry that stores it, so keys
 // nested under its key can be created beside it.
 func (entry *Entry) MarkPrefixObject() {
