@@ -276,9 +276,8 @@ func (s *IamGrpcServer) UpdateUser(ctx context.Context, req *iam_pb.UpdateUserRe
 	if newName := req.Identity.Name; newName != "" && newName != req.Username {
 		s.groupMu.Lock()
 		defer s.groupMu.Unlock()
-		err = s.clearNameForRename(ctx, req.Username, newName)
-	}
-	if err == nil {
+		err = s.renameUser(ctx, req.Username, req.Identity)
+	} else {
 		err = s.credentialManager.UpdateUser(ctx, req.Username, req.Identity)
 	}
 	if err != nil {
@@ -295,15 +294,43 @@ func (s *IamGrpcServer) UpdateUser(ctx context.Context, req *iam_pb.UpdateUserRe
 	return &iam_pb.UpdateUserResponse{}, nil
 }
 
-// clearNameForRename removes what an earlier user left under the new name of a user.
-func (s *IamGrpcServer) clearNameForRename(ctx context.Context, username, newName string) error {
-	if err := credential.ValidateUserOrGroupName(newName); err != nil {
+// renameUser takes the inline policies along: the grpc store does not show them to the caller.
+// What the new name has already stays. It can be what the caller has moved there.
+func (s *IamGrpcServer) renameUser(ctx context.Context, username string, identity *iam_pb.Identity) error {
+	if err := credential.ValidateUserOrGroupName(identity.Name); err != nil {
 		return err
 	}
 	if _, err := s.credentialManager.GetUser(ctx, username); err != nil {
 		return err
 	}
-	return s.credentialManager.ClearUserLeftovers(ctx, newName)
+	policyNames, err := s.credentialManager.ListUserInlinePolicies(ctx, username)
+	if err != nil {
+		return fmt.Errorf("list inline policies: %w", err)
+	}
+	for _, policyName := range policyNames {
+		doc, err := s.credentialManager.GetUserInlinePolicy(ctx, username, policyName)
+		if err != nil {
+			return fmt.Errorf("read inline policy %s: %w", policyName, err)
+		}
+		if doc == nil {
+			continue
+		}
+		if err := s.credentialManager.PutUserInlinePolicy(ctx, identity.Name, policyName, *doc); err != nil {
+			return fmt.Errorf("copy inline policy %s: %w", policyName, err)
+		}
+	}
+	if err := s.credentialManager.UpdateUser(ctx, username, identity); err != nil {
+		return err
+	}
+	if _, err := s.credentialManager.GetUser(ctx, username); !errors.Is(err, credential.ErrUserNotFound) {
+		return err // the store does not rename this way, and the user has the old name still
+	}
+	for _, policyName := range policyNames {
+		if err := s.credentialManager.DeleteUserInlinePolicy(ctx, username, policyName); err != nil {
+			return fmt.Errorf("remove inline policy %s from the old name: %w", policyName, err)
+		}
+	}
+	return nil
 }
 
 func (s *IamGrpcServer) DeleteUser(ctx context.Context, req *iam_pb.DeleteUserRequest) (*iam_pb.DeleteUserResponse, error) {

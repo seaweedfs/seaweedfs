@@ -29,11 +29,13 @@ func (cm *CredentialManager) filerKeepsReferences() bool {
 
 // ClearUserLeftovers removes what an earlier user left under a name that a new user is about to
 // get. A user that is there already keeps everything. It fails if it cannot tell whether a name
-// with leftovers is free. With the grpc store it does nothing: the filer does this when it
-// creates or renames the user.
+// with leftovers is free. A rename calls it before anything is moved to the new name.
 func (cm *CredentialManager) ClearUserLeftovers(ctx context.Context, username string) error {
-	if cm.filerKeepsReferences() || cm.IsStaticIdentity(username) {
+	if cm.IsStaticIdentity(username) {
 		return nil
+	}
+	if cm.filerKeepsReferences() {
+		return cm.clearLeftoversAtFiler(ctx, username)
 	}
 	refs, err := cm.findUserReferences(ctx, username)
 	if err != nil {
@@ -49,6 +51,26 @@ func (cm *CredentialManager) ClearUserLeftovers(ctx context.Context, username st
 	glog.V(0).Infof("IAM: remove what an earlier user %s left: groups %q, inline policies %q, service accounts %q",
 		username, refs.groups, refs.inlinePolicies, refs.serviceAccounts)
 	return cm.removeUserReferences(ctx, username, refs)
+}
+
+// clearLeftoversAtFiler has the filer finish the delete of the earlier user. Only the filer knows
+// the inline policies.
+func (cm *CredentialManager) clearLeftoversAtFiler(ctx context.Context, username string) error {
+	exists, err := cm.isInConfiguration(ctx, username)
+	if err != nil || exists {
+		return err
+	}
+	var refs userReferences
+	if refs.serviceAccounts, err = cm.serviceAccountsOf(ctx, username); err != nil {
+		return err
+	}
+	if err := cm.removeUserReferences(ctx, username, refs); err != nil {
+		return err
+	}
+	if err := cm.Store.DeleteUser(ctx, username); err != nil && !errors.Is(err, ErrUserNotFound) {
+		return fmt.Errorf("remove what an earlier user %s left: %w", username, err)
+	}
+	return nil
 }
 
 // isInConfiguration also finds a user that is still in the legacy file, which GetUser does not.

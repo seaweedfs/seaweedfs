@@ -35,12 +35,16 @@ func (store *IamGrpcStore) SaveConfiguration(ctx context.Context, config *iam_pb
 }
 
 func (store *IamGrpcStore) CreateUser(ctx context.Context, identity *iam_pb.Identity) error {
-	return store.withIamClient(ctx, func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) error {
+	err := store.withIamClient(ctx, func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) error {
 		_, err := client.CreateUser(ctx, &iam_pb.CreateUserRequest{
 			Identity: identity,
 		})
 		return err
 	})
+	if status.Code(err) == codes.AlreadyExists {
+		return credential.ErrUserAlreadyExists
+	}
+	return err
 }
 
 func (store *IamGrpcStore) GetUser(ctx context.Context, username string) (*iam_pb.Identity, error) {

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -885,6 +886,18 @@ func (e *EmbeddedIamApi) UpdateUser(ctx context.Context, s3cfg *iam_pb.S3ApiConf
 		}
 	}
 	return resp, nil
+}
+
+// LeftByRename reports whether the inline policies stored under the new name of a user can be
+// copies that an earlier rename left when it failed: each is one of the user's own. Others
+// would be given to the user by the rename.
+func LeftByRename(existing, own map[string]policy_engine.PolicyDocument) bool {
+	for policyName, doc := range existing {
+		if ownDoc, found := own[policyName]; !found || !reflect.DeepEqual(doc, ownDoc) {
+			return false
+		}
+	}
+	return true
 }
 
 // CreateAccessKey creates an access key for a user.

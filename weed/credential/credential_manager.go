@@ -190,8 +190,10 @@ func (cm *CredentialManager) CreateUser(ctx context.Context, identity *iam_pb.Id
 	if err := ValidateUserOrGroupName(identity.GetName()); err != nil {
 		return err
 	}
-	if err := cm.ClearUserLeftovers(ctx, identity.Name); err != nil {
-		return err
+	if !cm.filerKeepsReferences() {
+		if err := cm.ClearUserLeftovers(ctx, identity.Name); err != nil {
+			return err
+		}
 	}
 	return cm.Store.CreateUser(ctx, identity)
 }

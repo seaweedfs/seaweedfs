@@ -190,13 +190,6 @@ func TestIamGrpc_NewUserInheritsNothing(t *testing.T) {
 			_, err := s.CreateUser(ctx, &iam_pb.CreateUserRequest{Identity: &iam_pb.Identity{Name: name}})
 			return err
 		},
-		"UpdateUser": func(s *IamGrpcServer, ctx context.Context, name string) error {
-			if _, err := s.CreateUser(ctx, &iam_pb.CreateUserRequest{Identity: &iam_pb.Identity{Name: "dave"}}); err != nil {
-				return err
-			}
-			_, err := s.UpdateUser(ctx, &iam_pb.UpdateUserRequest{Username: "dave", Identity: &iam_pb.Identity{Name: name}})
-			return err
-		},
 		"PutConfiguration": func(s *IamGrpcServer, ctx context.Context, name string) error {
 			_, err := s.PutConfiguration(ctx, &iam_pb.PutConfigurationRequest{Configuration: &iam_pb.S3ApiConfiguration{
 				Identities: []*iam_pb.Identity{{Name: "alice"}, {Name: "bob"}, {Name: name}},
@@ -256,4 +249,18 @@ func TestIamGrpc_RenamingAMissingUserRemovesNothing(t *testing.T) {
 	names, err := store.ListUserInlinePolicies(ctx, "carol")
 	require.NoError(t, err)
 	require.Equal(t, []string{"old"}, names)
+}
+
+// The caller clears the new name before it moves anything there.
+func TestIamGrpc_RenameLosesNoInlinePolicy(t *testing.T) {
+	s, ctx, store := newDeleteUserTestServer(t)
+	require.NoError(t, store.PutUserInlinePolicy(ctx, "carol", "moved", policy_engine.PolicyDocument{Version: "2012-10-17"}))
+	_, err := s.UpdateUser(ctx, &iam_pb.UpdateUserRequest{Username: "alice", Identity: &iam_pb.Identity{Name: "carol"}})
+	require.NoError(t, err)
+	names, err := store.ListUserInlinePolicies(ctx, "carol")
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"moved", "rw"}, names)
+	names, err = store.ListUserInlinePolicies(ctx, "alice")
+	require.NoError(t, err)
+	require.Empty(t, names)
 }

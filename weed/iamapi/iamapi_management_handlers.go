@@ -311,7 +311,8 @@ func (iama *IamApiServer) GetUser(s3cfg *iam_pb.S3ApiConfiguration, userName str
 	return resp, &IamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf(USER_DOES_NOT_EXIST, userName)}
 }
 
-func (iama *IamApiServer) UpdateUser(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) (resp *UpdateUserResponse, err *IamError) {
+// UpdateUser renames a user. persist stores the user with its new name, and what refers to it.
+func (iama *IamApiServer) UpdateUser(s3cfg *iam_pb.S3ApiConfiguration, values url.Values, persist func() *IamError) (resp *UpdateUserResponse, err *IamError) {
 	resp = &UpdateUserResponse{}
 	userName := values.Get("UserName")
 	newUserName := values.Get("NewUserName")
@@ -359,7 +360,11 @@ func (iama *IamApiServer) UpdateUser(s3cfg *iam_pb.S3ApiConfiguration, values ur
 		return resp, &IamError{Code: iam.ErrCodeEntityAlreadyExistsException, Error: fmt.Errorf("%s is the name of an account", newUserName)}
 	}
 	if cm := iama.targetedCredentialManager(userName); cm != nil {
-		if err := cm.ClearUserLeftovers(context.Background(), newUserName); err != nil {
+		err := cm.ClearUserLeftovers(context.Background(), newUserName)
+		if err == nil {
+			_, err = iama.dropLegacyUserPolicies(context.Background(), newUserName)
+		}
+		if err != nil {
 			return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: err}
 		}
 	}
@@ -368,30 +373,24 @@ func (iama *IamApiServer) UpdateUser(s3cfg *iam_pb.S3ApiConfiguration, values ur
 	if pErr := iama.s3ApiConfig.GetPolicies(&policies); pErr != nil && !errors.Is(pErr, filer_pb.ErrNotFound) {
 		return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: pErr}
 	}
-	if policies.InlinePolicies != nil {
-		if _, exists := policies.InlinePolicies[newUserName]; exists {
-			return resp, &IamError{
-				Code:  iam.ErrCodeEntityAlreadyExistsException,
-				Error: fmt.Errorf("inline policies already exist for user %s", newUserName),
-			}
+	userPolicies, hasPolicies := policies.InlinePolicies[userName]
+	if !s3api.LeftByRename(policies.InlinePolicies[newUserName], userPolicies) {
+		return resp, &IamError{
+			Code:  iam.ErrCodeEntityAlreadyExistsException,
+			Error: fmt.Errorf("inline policies already exist for user %s", newUserName),
 		}
 	}
 
-	sourceIdent.Name = newUserName
-	// Move any inline policies from old username to new username
-	if policies.InlinePolicies != nil {
-		if userPolicies, exists := policies.InlinePolicies[userName]; exists {
-			delete(policies.InlinePolicies, userName)
-			policies.InlinePolicies[newUserName] = userPolicies
-			if pErr := iama.s3ApiConfig.PutPolicies(&policies); pErr != nil {
-				// Rollback: restore identity name and inline policies
-				sourceIdent.Name = userName
-				delete(policies.InlinePolicies, newUserName)
-				policies.InlinePolicies[userName] = userPolicies
-				return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: pErr}
-			}
+	// Both names have the policies while the user is renamed: the actions of a user
+	// without its policies allow more than the policies did.
+	if hasPolicies {
+		policies.InlinePolicies[newUserName] = userPolicies
+		defer func() { err = iama.dropPoliciesOfRenamedUser(userName, newUserName, err) }()
+		if pErr := iama.s3ApiConfig.PutPolicies(&policies); pErr != nil {
+			return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: pErr}
 		}
 	}
+	sourceIdent.Name = newUserName
 	// Update group membership references
 	updateUserInGroups(s3cfg, userName, newUserName)
 	// Update service account parent references
@@ -400,7 +399,44 @@ func (iama *IamApiServer) UpdateUser(s3cfg *iam_pb.S3ApiConfiguration, values ur
 			sa.ParentUser = newUserName
 		}
 	}
-	return resp, nil
+	return resp, persist()
+}
+
+// dropPoliciesOfRenamedUser removes the inline policies from the name that is not the user's
+// after a rename that ended with err. It returns err, or what went wrong here.
+func (iama *IamApiServer) dropPoliciesOfRenamedUser(oldName, newName string, err *IamError) *IamError {
+	unused := oldName
+	if err != nil {
+		switch {
+		case iama.isUserMissing(newName):
+			unused = newName
+		case !iama.isUserMissing(oldName):
+			return err
+		}
+	}
+	policies := Policies{}
+	dropErr := iama.s3ApiConfig.GetPolicies(&policies)
+	if _, exists := policies.InlinePolicies[unused]; exists && dropErr == nil {
+		delete(policies.InlinePolicies, unused)
+		dropErr = iama.s3ApiConfig.PutPolicies(&policies)
+	}
+	if dropErr != nil && !errors.Is(dropErr, filer_pb.ErrNotFound) {
+		glog.Warningf("rename user %s to %s: the inline policies are still stored for %s, too: %v", oldName, newName, unused, dropErr)
+		if err == nil {
+			return &IamError{Code: iam.ErrCodeServiceFailureException, Error: dropErr}
+		}
+	}
+	return err
+}
+
+// isUserMissing reports whether the credential store is known to have no such user.
+func (iama *IamApiServer) isUserMissing(userName string) bool {
+	cm := iama.targetedCredentialManager(userName)
+	if cm == nil {
+		return false
+	}
+	_, err := cm.GetUser(context.Background(), userName)
+	return errors.Is(err, credential.ErrUserNotFound)
 }
 
 func GetPolicyDocument(policy *string) (policy_engine.PolicyDocument, error) {
@@ -1430,6 +1466,14 @@ func (iama *IamApiServer) targetedCredentialManager(userName string) *credential
 	return cm
 }
 
+// dropLegacyUserPolicies is for a name that no user has any more. A new user would get them.
+func (iama *IamApiServer) dropLegacyUserPolicies(ctx context.Context, userName string) (bool, error) {
+	if configure, ok := iama.s3ApiConfig.(*IamS3ApiConfigure); ok {
+		return configure.dropLegacyUserPolicies(ctx, userName)
+	}
+	return false, nil
+}
+
 // findIdentityByName returns the identity named userName in s3cfg, or nil.
 func findIdentityByName(s3cfg *iam_pb.S3ApiConfiguration, userName string) *iam_pb.Identity {
 	for _, ident := range s3cfg.Identities {
@@ -1575,7 +1619,7 @@ func (iama *IamApiServer) reloadIfMissing(iamErr *IamError) {
 // credential manager: the identity, the groups that listed the old name and the service accounts
 // it parented. UpdateUser under the old name moves the record in stores that treat a changed Name
 // as a rename (filer_etc, memory), and the propagating store propagates the new identity and the
-// old name's removal; UpdateUser already moved the inline policies through PutPolicies. A store
+// old name's removal; the handler has copied the inline policies to the new name before. A store
 // that did not move the record still holds the user under the old name; the caller is told so
 // (false) and keeps the full save, which is what renames such a store today.
 func persistRenamedIdentity(ctx context.Context, cm *credential.CredentialManager, s3cfg *iam_pb.S3ApiConfiguration, oldName, newName string, groups []*iam_pb.Group, accounts []*iam_pb.ServiceAccount) (bool, error) {
@@ -1806,13 +1850,21 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 		}
 		changed = false
 	case "CreateUser":
+		isNewUser := findIdentityByName(s3cfg, values.Get("UserName")) == nil
 		response = iama.CreateUser(s3cfg, values)
 		// Use targeted create to avoid rewriting all existing user files via SaveConfiguration.
 		// credentialManager.CreateUser writes only the new user's file.
 		if iama.iam != nil {
 			if cm := iama.iam.GetCredentialManager(); cm != nil {
 				userName := values.Get("UserName")
-				if err := cm.CreateUser(r.Context(), &iam_pb.Identity{Name: userName}); err != nil {
+				var err error
+				if isNewUser {
+					_, err = iama.dropLegacyUserPolicies(r.Context(), userName)
+				}
+				if err == nil {
+					err = cm.CreateUser(r.Context(), &iam_pb.Identity{Name: userName})
+				}
+				if err != nil {
 					writeIamErrorResponse(w, r, reqID, &IamError{Code: s3api.CredentialErrToIamErrCode(err), Error: err})
 					return
 				}
@@ -1835,26 +1887,28 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 		groups := groupsWithMember(s3cfg, userName)
 		accounts := serviceAccountsOf(s3cfg, userName)
 		var err *IamError
-		response, err = iama.UpdateUser(s3cfg, values)
+		response, err = iama.UpdateUser(s3cfg, values, func() *IamError {
+			// Write the renamed identity, its groups and service accounts through the credential
+			// manager instead of rewriting every identity via SaveConfiguration.
+			if cm := iama.targetedCredentialManager(userName); cm != nil {
+				renamed, err := persistRenamedIdentity(r.Context(), cm, s3cfg, userName, newUserName, groups, accounts)
+				if err != nil {
+					return &IamError{Code: s3api.CredentialErrToIamErrCode(err), Error: err}
+				}
+				if renamed {
+					return nil
+				}
+			}
+			if err := iama.s3ApiConfig.PutS3ApiConfiguration(s3cfg); err != nil {
+				return &IamError{Code: iam.ErrCodeServiceFailureException, Error: err}
+			}
+			return nil
+		})
 		if err != nil {
 			writeIamErrorResponse(w, r, reqID, err)
 			return
 		}
-		// Write the renamed identity, its groups and service accounts through the credential
-		// manager instead of rewriting every identity via SaveConfiguration. A request that
-		// renames nothing changed nothing, so there is nothing to write either way.
-		if cm := iama.targetedCredentialManager(userName); cm != nil {
-			renamed := true
-			if newUserName != "" && newUserName != userName {
-				var err error
-				renamed, err = persistRenamedIdentity(r.Context(), cm, s3cfg, userName, newUserName, groups, accounts)
-				if err != nil {
-					writeIamErrorResponse(w, r, reqID, &IamError{Code: s3api.CredentialErrToIamErrCode(err), Error: err})
-					return
-				}
-			}
-			changed, persisted = !renamed, renamed
-		}
+		changed, persisted = false, true
 	case "DeleteUser":
 		userName := values.Get("UserName")
 		var err *IamError
@@ -1868,7 +1922,14 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 		// the user, instead of rewriting every remaining identity. A user without a record may
 		// be one whose earlier delete failed after that; this finishes it.
 		if cm != nil {
-			if err := cm.DeleteUser(r.Context(), userName); err != nil {
+			wasGone := err != nil
+			err := cm.DeleteUser(r.Context(), userName)
+			if err == nil || wasGone && errors.Is(err, credential.ErrUserNotFound) {
+				if dropped, dropErr := iama.dropLegacyUserPolicies(r.Context(), userName); dropped || dropErr != nil {
+					err = dropErr
+				}
+			}
+			if err != nil {
 				writeIamErrorResponse(w, r, reqID, &IamError{Code: s3api.CredentialErrToIamErrCode(err), Error: err})
 				return
 			}
@@ -1890,7 +1951,11 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 		// not know. A user that is only in the legacy file still needs the full save.
 		if cm := iama.targetedCredentialManager(userName); cm != nil {
 			if _, known := cm.GetUser(r.Context(), userName); isNewUser && errors.Is(known, credential.ErrUserNotFound) {
-				if err := cm.CreateUser(r.Context(), findIdentityByName(s3cfg, userName)); err != nil {
+				_, err := iama.dropLegacyUserPolicies(r.Context(), userName)
+				if err == nil {
+					err = cm.CreateUser(r.Context(), findIdentityByName(s3cfg, userName))
+				}
+				if err != nil {
 					writeIamErrorResponse(w, r, reqID, &IamError{Code: s3api.CredentialErrToIamErrCode(err), Error: err})
 					return
 				}
