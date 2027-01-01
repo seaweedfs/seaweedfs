@@ -1,12 +1,16 @@
 package shell
 
 import (
+	"io"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"github.com/stretchr/testify/assert"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 func buildTestTopologyWithRemoteVolumes() *master_pb.TopologyInfo {
@@ -339,4 +343,18 @@ func TestPlanTierCompactResync(t *testing.T) {
 		[]wdclient.Location{loc("d")})
 	assert.Equal(t, []string{"b", "d"}, urls(order))
 	assert.Equal(t, []string{"c"}, urls(deleter))
+}
+
+func TestTierCompactRerunTakesReplicaNotCompactedYet(t *testing.T) {
+	// an interrupted run compacted the first replica only
+	c := newTierDownloadCluster(t, tierReplicaRemote, tierReplicaRemote)
+	c.garbage = map[pb.ServerAddress]float64{c.servers[1]: 0.5}
+	topo, err := c.readTopology()
+	assert.NoError(t, err)
+
+	env := &CommandEnv{option: &ShellOptions{GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials())}}
+	rv := remoteVolumeInfo{vid: 7, collection: "c", remoteStorageName: "s3.default"}
+	// the fake servers cannot compact, so the run ends after the download
+	doVolumeTierCompact(env, io.Discard, topo, rv, 0.3, 0)
+	assert.Equal(t, tierReplicaLocal, c.replicas[c.servers[1]], "the replica with garbage is not downloaded")
 }

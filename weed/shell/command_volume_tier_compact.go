@@ -270,16 +270,24 @@ func doVolumeTierCompact(commandEnv *CommandEnv, writer io.Writer, topoInfo *mas
 	if len(tieredLocations) == 0 {
 		return fmt.Errorf("volume %d has no remote replica", rv.vid)
 	}
-	source := tieredLocations[0].ServerAddress()
 	// all replicas of the volume: tiered ones share one remote object, and any
 	// local copy is re-pointed at the new object during the resync below
 	locations := append(append([]wdclient.Location{}, tieredLocations...), localLocations...)
 
-	// step 1: check garbage level
-	garbageRatio, err := checkVolumeGarbage(grpcDialOption, rv.vid, source)
-	if err != nil {
-		return fmt.Errorf("check garbage for volume %d: %v", rv.vid, err)
+	// step 1: check garbage level. The replica with the most is the source: after
+	// an interrupted run some are compacted already, and the others are not.
+	garbageRatio := 0.0
+	for i, loc := range tieredLocations {
+		ratio, err := checkVolumeGarbage(grpcDialOption, rv.vid, loc.ServerAddress())
+		if err != nil {
+			return fmt.Errorf("check garbage for volume %d on %s: %v", rv.vid, loc.Url, err)
+		}
+		if ratio > garbageRatio {
+			garbageRatio = ratio
+			tieredLocations[0], tieredLocations[i] = tieredLocations[i], tieredLocations[0]
+		}
 	}
+	source := tieredLocations[0].ServerAddress()
 
 	if garbageRatio < garbageThreshold {
 		fmt.Fprintf(writer, "volume %d garbage ratio %.4f below threshold %.4f, skipping\n",
