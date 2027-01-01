@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -91,9 +92,80 @@ func (fs *FilerServer) appendsAtOwner(fullpath util.FullPath) bool {
 // here could read the file before it got the link, and delete the chunks that
 // its new name has.
 func (fs *FilerServer) deletesAtOwner(ctx context.Context, fullpath util.FullPath) bool {
+	return fs.ownerSharesStore(fullpath) && scopeAllowsMethod(ctx, filer_pb.SeaweedFiler_DeleteEntry_FullMethodName)
+}
+
+// ownerSharesStore reports whether the write owner of the entry at fullpath is
+// another filer on this store.
+func (fs *FilerServer) ownerSharesStore(fullpath util.FullPath) bool {
 	owner, ma := fs.writeOwner(entryRouteKey(fullpath)), fs.filer.MetaAggregator
-	return owner != "" && ma != nil && ma.SharesStore(owner) && fs.filer.DefaultStoreHolds(fullpath) &&
-		scopeAllowsMethod(ctx, filer_pb.SeaweedFiler_DeleteEntry_FullMethodName)
+	return owner != "" && ma != nil && ma.SharesStore(owner) && fs.filer.DefaultStoreHolds(fullpath)
+}
+
+// linkablesAtOwner has a plain write of fullpath with the returned context fail
+// with ErrReplacesLinkable where it has to go to the write owner: it deletes
+// chunks of a file that may get its first hard link there meanwhile, and the
+// new name has them. A delete goes there as well (deletesAtOwner).
+func (fs *FilerServer) linkablesAtOwner(ctx context.Context, fullpath util.FullPath, method string) context.Context {
+	if !fs.ownerSharesStore(fullpath) || fs.filer.RefusesConflictingCommits(ctx, fullpath) || !scopeAllowsMethod(ctx, method) {
+		return ctx
+	}
+	return filer.WithLinkableRefused(ctx)
+}
+
+// createEntryOverLinkable is filer.CreateEntry for a caller that has authorized
+// the entry and holds its path until unlock. The write goes to the write owner
+// of the path if it has to (linkablesAtOwner), without this filer's lock. It
+// then fails with ErrPreconditionFailed if existing, an entry that the caller
+// has checked, is no longer what the path has. unlocked reports that the entry
+// was sent on or stored after the caller's lock was released: a rename can hide
+// an entry stored in spite of err.
+func (fs *FilerServer) createEntryOverLinkable(ctx context.Context, unlock func(), entry, existing *filer.Entry, exclusive, skipParents bool, maxFilenameLength uint32) (unlocked bool, err error) {
+	create := func(ctx context.Context) error {
+		return fs.filer.CreateEntry(ctx, entry, existing, exclusive, false, nil, skipParents, maxFilenameLength)
+	}
+	if !fs.ownerSharesStore(entry.FullPath) {
+		return false, create(ctx)
+	}
+	if err = create(filer.WithLinkableRefused(ctx)); !errors.Is(err, filer.ErrReplacesLinkable) {
+		return false, err
+	}
+	unlock()
+	var condition *filer_pb.WriteCondition
+	if existing != nil {
+		condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: existing.ToProtoEntry()}}}
+	}
+	dir, _ := entry.DirAndName()
+	key := entryRouteKey(entry.FullPath)
+	answered := fs.noteSentWrite(entry.FullPath)
+	ctx = context.WithoutCancel(ctx) // or the owner could still make the write after this returns
+	forwarded, err := fs.forwardToWriteOwner(ctx, key, func(owner pb.ServerAddress) error {
+		req := &filer_pb.CreateEntryRequest{
+			Directory: dir, Entry: entry.ToProtoEntry(), SkipCheckParentDirectory: skipParents, Fsync: filer.SyncWrite(ctx), Condition: condition,
+		}
+		fs.moveCreate(req, owner)
+		return fs.callWriteOwner(ctx, false, key, owner, func(client filer_pb.SeaweedFilerClient) error {
+			return filer_pb.CreateEntry(fs.peerContext(ctx), client, req)
+		})
+	})
+	answered(err)
+	if forwarded {
+		return true, err
+	}
+	if existing != nil {
+		return true, filer_pb.ErrPreconditionFailed // checked before the lock was released
+	}
+	relock, _, err := fs.lockEntryWrite("CreateEntry", entry.FullPath)
+	if err != nil {
+		return false, err
+	}
+	defer relock()
+	// A directory above can be gone since the path was released, without a wait.
+	if err = fs.checkBucketStillThere(ctx, entry.FullPath); err != nil {
+		return false, err
+	}
+	skipParents = false
+	return true, create(ctx)
 }
 
 // forwardDeleteEntry sends the delete to its write owner. handled=false means

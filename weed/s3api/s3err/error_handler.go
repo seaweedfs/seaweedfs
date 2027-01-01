@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/aws/aws-sdk-go/private/protocol/xml/xmlutil"
 	"github.com/gorilla/mux"
@@ -41,6 +42,24 @@ func Region() string {
 		return *r
 	}
 	return ""
+}
+
+// BucketRegion is the region that clients are told for a bucket. Without a
+// configured one any is accepted, and it is that of GetBucketLocation, whose
+// empty answer means us-east-1.
+func BucketRegion() string {
+	if r := Region(); r != "" {
+		return r
+	}
+	return "us-east-1"
+}
+
+// isHeadBucket reports whether r is a HeadBucket. S3 answers it with the region
+// even if the caller has no access to the bucket, and the SDKs look for a region
+// with a request that is not signed.
+func isHeadBucket(r *http.Request) bool {
+	vars := mux.Vars(r)
+	return r.Method == http.MethodHead && vars["bucket"] != "" && vars["object"] == ""
 }
 
 func isWrongRegion(errorCode ErrorCode) bool {
@@ -88,8 +107,8 @@ func WriteErrorResponseWithMessage(w http.ResponseWriter, r *http.Request, error
 		// waits instead of retrying straight into the overload.
 		w.Header().Set("Retry-After", "1")
 	}
-	if isWrongRegion(errorCode) {
-		w.Header().Set(BucketRegionHeader, errorResponse.Region)
+	if isWrongRegion(errorCode) || isHeadBucket(r) && errorCode != ErrNoSuchBucket {
+		w.Header().Set(BucketRegionHeader, BucketRegion())
 	}
 	WriteXMLResponse(w, r, apiError.HTTPStatusCode, errorResponse)
 	PostLog(r, apiError.HTTPStatusCode, errorCode)
@@ -140,13 +159,30 @@ func drainRequestBody(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.Copy(io.Discard, body)
 }
 
+// maxErrorText is enough for the longest path to an object: a bucket name of
+// 63 bytes and a key of 1024.
+const maxErrorText = 1100
+
+// ErrorText returns text for an error response, which anyone can get, cut if it
+// is longer than the name of an object can be.
+func ErrorText(text string) string {
+	if len(text) <= maxErrorText {
+		return text
+	}
+	cut := maxErrorText
+	for cut > maxErrorText-utf8.UTFMax && !utf8.RuneStart(text[cut]) {
+		cut--
+	}
+	return text[:cut] + "..."
+}
+
 func getRESTErrorResponse(err APIError, resource string, bucket, object, requestID string) RESTErrorResponse {
 	return RESTErrorResponse{
 		Code:       err.Code,
-		BucketName: bucket,
-		Key:        object,
+		BucketName: ErrorText(bucket),
+		Key:        ErrorText(object),
 		Message:    err.Description,
-		Resource:   resource,
+		Resource:   ErrorText(resource),
 		RequestID:  requestID,
 	}
 }

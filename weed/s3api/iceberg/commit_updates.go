@@ -3,8 +3,11 @@ package iceberg
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 
 	"github.com/apache/iceberg-go/table"
+	"github.com/apache/iceberg-go/view"
 )
 
 type statisticsUpdate struct {
@@ -59,13 +62,76 @@ type removeStatisticsUpdate struct {
 	SnapshotID int64  `json:"snapshot-id"`
 }
 
+// maxCommitUpdates bounds the updates and the requirements one commit has for a
+// table or view: applying an update can take a pass over those before it.
+// Removals do not count, as older clients expire each snapshot with its own.
+const maxCommitUpdates = 10_000
+
+var errTooManyUpdates = fmt.Errorf("more than %d updates or requirements for one table or view", maxCommitUpdates)
+
+// maxComparedUpdates bounds the updates of each kind for which iceberg-go goes
+// over all that the table or view has of that kind. Applying them then takes no
+// more than a fixed multiple of the size of the request and the metadata.
+const maxComparedUpdates = 20
+
+// updateCounts counts the updates of one table or view by action.
+type updateCounts map[string]int
+
+func (c updateCounts) add(action string) error {
+	if !strings.HasPrefix(action, "remove-") {
+		if c[""]++; c[""] > maxCommitUpdates {
+			return errTooManyUpdates
+		}
+	}
+	switch action {
+	case table.UpdateAddSchema, table.UpdateAddSpec, table.UpdateAddSortOrder, view.UpdateAddViewVersion,
+		table.UpdateRemoveSchemas, table.UpdateRemoveSpec, table.UpdateRemoveSnapshots:
+		if c[action]++; c[action] > maxComparedUpdates {
+			return fmt.Errorf("more than %d %s updates for one table or view", maxComparedUpdates, action)
+		}
+	}
+	return nil
+}
+
 func parseCommitUpdates(rawUpdates []json.RawMessage) (table.Updates, []statisticsUpdate, error) {
 	filtered := make([]json.RawMessage, 0, len(rawUpdates))
 	statisticsUpdates := make([]statisticsUpdate, 0)
+	counts := updateCounts{}
+	// Removals of snapshots that follow each other are applied as one. Those of
+	// statistics, which older clients send in between, make no difference to them.
+	removal := -1
+	var removed []int64
 
 	for _, raw := range rawUpdates {
 		var action commitAction
 		if err := json.Unmarshal(raw, &action); err != nil {
+			return nil, nil, err
+		}
+
+		switch action.Action {
+		case table.UpdateRemoveSnapshots:
+			var remove struct {
+				SnapshotIDs []int64 `json:"snapshot-ids"`
+			}
+			if err := json.Unmarshal(raw, &remove); err != nil {
+				return nil, nil, err
+			}
+			if remove.SnapshotIDs == nil {
+				return nil, nil, errors.New("remove-snapshots without snapshot-ids")
+			}
+			if removal >= 0 {
+				removed = append(removed, remove.SnapshotIDs...)
+				continue
+			}
+			removal, removed = len(filtered), remove.SnapshotIDs
+		case table.UpdateRemoveStatistics, table.UpdateRemovePartitionStatistics:
+		default:
+			if err := mergeRemovals(filtered, removal, removed); err != nil {
+				return nil, nil, err
+			}
+			removal, removed = -1, nil
+		}
+		if err := counts.add(action.Action); err != nil {
 			return nil, nil, err
 		}
 
@@ -92,6 +158,9 @@ func parseCommitUpdates(rawUpdates []json.RawMessage) (table.Updates, []statisti
 		}
 	}
 
+	if err := mergeRemovals(filtered, removal, removed); err != nil {
+		return nil, nil, err
+	}
 	if len(filtered) == 0 {
 		return nil, statisticsUpdates, nil
 	}
@@ -106,6 +175,14 @@ func parseCommitUpdates(rawUpdates []json.RawMessage) (table.Updates, []statisti
 	}
 
 	return updates, statisticsUpdates, nil
+}
+
+// mergeRemovals makes the update at index, if there is one, remove all of the snapshots.
+func mergeRemovals(updates []json.RawMessage, index int, snapshotIDs []int64) (err error) {
+	if index >= 0 {
+		updates[index], err = json.Marshal(table.NewRemoveSnapshotsUpdate(snapshotIDs, false))
+	}
+	return err
 }
 
 func applyStatisticsUpdates(metadataBytes []byte, updates []statisticsUpdate) ([]byte, error) {

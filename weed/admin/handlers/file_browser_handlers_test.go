@@ -3,6 +3,7 @@ package handlers
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"mime/multipart"
 	"net"
@@ -12,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/admin/dash"
@@ -20,6 +22,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestValidateAndCleanFilePath_AllowsControlChars(t *testing.T) {
@@ -393,5 +397,132 @@ func TestCreateFolderKeepsAnExistingEntry(t *testing.T) {
 	defer fileFiler.mu.Unlock()
 	if b := fileFiler.entries["/buckets/b"]; b.Quota != 1024 || string(b.Extended["versioning"]) != "Enabled" {
 		t.Errorf("existing entry was replaced: quota %d, extended %v", b.Quota, b.Extended)
+	}
+}
+
+type uploadFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	volume string
+	create func() (*filer_pb.CreateEntryResponse, error)
+}
+
+func (f *uploadFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
+	return &filer_pb.GetFilerConfigurationResponse{}, nil
+}
+
+func (f *uploadFiler) AssignVolume(context.Context, *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
+	return &filer_pb.AssignVolumeResponse{FileId: "3,0144b2b3c4", Count: 1, Location: &filer_pb.Location{Url: f.volume, PublicUrl: f.volume}}, nil
+}
+
+func (f *uploadFiler) CreateEntry(context.Context, *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	return f.create()
+}
+
+type uploadMaster struct {
+	createFolderMaster
+	lookups atomic.Int32
+}
+
+func (m *uploadMaster) LookupVolume(context.Context, *master_pb.LookupVolumeRequest) (*master_pb.LookupVolumeResponse, error) {
+	m.lookups.Add(1)
+	return &master_pb.LookupVolumeResponse{}, nil
+}
+
+func TestUploadDeletesItsChunksOnlyIfTheFilerRefusedTheFile(t *testing.T) {
+	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		fmt.Fprint(w, `{"size":4,"eTag":"098f6bcd"}`)
+	}))
+	t.Cleanup(volume.Close)
+
+	for _, tc := range []struct {
+		name    string
+		create  func() (*filer_pb.CreateEntryResponse, error)
+		deletes bool
+	}{
+		{"refused", func() (*filer_pb.CreateEntryResponse, error) {
+			return &filer_pb.CreateEntryResponse{ErrorCode: filer_pb.FilerError_READ_ONLY, Error: "read only"}, nil
+		}, true},
+		{"answer lost", func() (*filer_pb.CreateEntryResponse, error) {
+			return nil, status.Error(codes.Unavailable, "the filer was killed")
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			filerServer := &uploadFiler{volume: strings.TrimPrefix(volume.URL, "http://"), create: tc.create}
+			filerAddress := serveCreateFolderTest(t, func(s *grpc.Server) { filer_pb.RegisterSeaweedFilerServer(s, filerServer) })
+			master := &uploadMaster{createFolderMaster: createFolderMaster{filer: filerAddress}}
+			masterAddress := serveCreateFolderTest(t, func(s *grpc.Server) { master_pb.RegisterSeaweedServer(s, master) })
+			adminServer := dash.NewAdminServer(masterAddress, "", nil, "", 0, 0, "")
+			t.Cleanup(adminServer.Shutdown)
+			h := &FileBrowserHandlers{adminServer: adminServer}
+
+			err := h.uploadFileGrpc(t.Context(), "/buckets/b/f", "f", "text/plain", strings.NewReader("test"))
+			if err == nil || !strings.Contains(err.Error(), "create entry") {
+				t.Fatalf("upload error = %v, want that of the create", err)
+			}
+			if deletes := master.lookups.Load() > 0; deletes != tc.deletes {
+				t.Errorf("chunks deleted = %v, want %v", deletes, tc.deletes)
+			}
+		})
+	}
+}
+
+// growingFiler answers each lookup of the file with the next of its sizes.
+type growingFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	mu    sync.Mutex
+	sizes []uint64
+}
+
+func (f *growingFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	size := f.sizes[0]
+	if len(f.sizes) > 1 {
+		f.sizes = f.sizes[1:]
+	}
+	return &filer_pb.LookupDirectoryEntryResponse{Entry: &filer_pb.Entry{Name: req.Name, Attributes: &filer_pb.FuseAttributes{FileSize: size}}}, nil
+}
+
+func TestViewFileOfAFileThatGrows(t *testing.T) {
+	filerServer := &growingFiler{}
+	filerAddress := serveCreateFolderTest(t, func(s *grpc.Server) { filer_pb.RegisterSeaweedFilerServer(s, filerServer) })
+	masterAddress := serveCreateFolderTest(t, func(s *grpc.Server) {
+		master_pb.RegisterSeaweedServer(s, &createFolderMaster{filer: filerAddress})
+	})
+	adminServer := dash.NewAdminServer(masterAddress, "", nil, "", 0, 0, "")
+	t.Cleanup(adminServer.Shutdown)
+	h := &FileBrowserHandlers{adminServer: adminServer}
+
+	const tooLarge = "File too large for viewing (>1MB)"
+	for _, tc := range []struct {
+		name   string
+		sizes  []uint64
+		length int
+		reason string
+	}{
+		{"at the limit", []uint64{maxViewFileSize}, maxViewFileSize, ""},
+		{"above the limit", []uint64{maxViewFileSize + 1}, 0, tooLarge},
+		{"grown above the limit", []uint64{600, maxViewFileSize + 1}, 0, tooLarge},
+		{"larger than an int64", []uint64{1 << 63}, 0, tooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			filerServer.mu.Lock()
+			filerServer.sizes = tc.sizes
+			filerServer.mu.Unlock()
+			w := httptest.NewRecorder()
+			h.ViewFile(w, httptest.NewRequest(http.MethodGet, "/api/files/view?path=/buckets/b/notes.txt", nil))
+			var got struct {
+				Content  string
+				Viewable bool
+				Reason   string
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+				t.Fatalf("%v: %.200s", err, w.Body.String())
+			}
+			if got.Viewable != (tc.reason == "") || len(got.Content) != tc.length || got.Reason != tc.reason {
+				t.Errorf("viewable %v with %d bytes, reason %q", got.Viewable, len(got.Content), got.Reason)
+			}
+		})
 	}
 }

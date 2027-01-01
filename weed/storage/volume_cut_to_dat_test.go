@@ -71,7 +71,8 @@ func TestCutIndexToDat(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		// The .dat has that many records and bytes of the next, then zeros up to its
-		// size after the last one and more than that. It ends without any if more is
+		// size after the last one and more than that. The zeros begin with a block of
+		// the disk, so at a multiple of 8 in a record. It ends without any if more is
 		// noZeros.
 		whole      int
 		into, more int64
@@ -87,8 +88,8 @@ func TestCutIndexToDat(t *testing.T) {
 		{"rows for some of the zeros", 3, 0, 0, 4 * row, 0, 1},
 		{"fewer rows than records before the zeros", 4, 0, 0, 2 * row, 0, 0},
 		{"no rows for the records before the zeros", 4, 0, 0, 0, 0, 0},
-		{"zeros from within a record", 4, 20, 0, 6 * row, 0, 2},
-		{"zeros from within a record, without rows", 4, 20, 0, 4 * row, 0, 0},
+		{"zeros from within a record", 4, 16, 0, 6 * row, 0, 2},
+		{"zeros from within a record, without rows", 4, 16, 0, 4 * row, 0, 0},
 		{"more zeros than the records had", 6, 0, 4096, 6 * row, 0, 0},
 		{"nothing but zeros after the superblock", 0, 0, 0, 6 * row, 0, 6},
 		{"both end in zeros", 4, 0, 0, 4 * row, 2 * row, 2},
@@ -124,9 +125,6 @@ func TestCutIndexToDat(t *testing.T) {
 				c.expectCut(test.cut, false)
 
 				written, deleted := 0, 0
-				if test.idx <= 2*row {
-					deleted++ // a load makes a needle without data of a delete that has no row
-				}
 				for i := test.whole; i < records; i++ {
 					switch {
 					case i == 3 || i == 5:

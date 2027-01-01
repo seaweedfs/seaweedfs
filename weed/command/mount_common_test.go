@@ -139,10 +139,9 @@ func (c *allowEmptyFoldersInnerClient) UpdateEntry(_ context.Context, in *filer_
 	if c.beforeUpdate != nil {
 		c.beforeUpdate()
 	}
-	for key, expected := range in.ExpectedExtended {
-		actual, found := c.entry.Extended[key]
-		if found && !bytes.Equal(actual, expected) || !found && len(expected) > 0 {
-			return nil, status.Error(codes.FailedPrecondition, "extended attribute changed")
+	for _, clause := range in.GetCondition().GetClauses() {
+		if clause.Kind == filer_pb.WriteCondition_IF_ENTRY_EQUAL && !proto.Equal(c.entry, clause.ExpectedEntry) {
+			return nil, status.Error(codes.FailedPrecondition, "entry changed")
 		}
 	}
 	c.entry = proto.Clone(in.Entry).(*filer_pb.Entry)
@@ -288,7 +287,7 @@ func (f *mountRootFiler) LookupDirectoryEntry(_ context.Context, _ *filer_pb.Loo
 	if f.entry == nil {
 		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
 	}
-	return &filer_pb.LookupDirectoryEntryResponse{Entry: proto.Clone(f.entry).(*filer_pb.Entry)}, nil
+	return &filer_pb.LookupDirectoryEntryResponse{LogTsNs: 1, Entry: proto.Clone(f.entry).(*filer_pb.Entry)}, nil
 }
 
 func (f *mountRootFiler) CreateEntry(_ context.Context, in *filer_pb.CreateEntryRequest, _ ...grpc.CallOption) (*filer_pb.CreateEntryResponse, error) {

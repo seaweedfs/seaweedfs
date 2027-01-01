@@ -97,15 +97,20 @@ func (l *loggingT) fatalStackRecord(trace []byte, file string, line int) []byte 
 	if !IsJSONMode() {
 		return trace
 	}
+	return jsonRecord("FATAL", file, line, strings.TrimRight(string(trace), "\n"))
+}
+
+// jsonRecord returns the JSON log line of a message that no logging call made.
+func jsonRecord(level, file string, line int, msg string) []byte {
 	var b strings.Builder
 	b.WriteString(`{"ts":"`)
 	b.WriteString(timeNow().UTC().Format(time.RFC3339Nano))
-	b.WriteString(`","level":"FATAL","file":"`)
+	b.WriteString(`","level":"` + level + `","file":"`)
 	b.WriteString(jsonEscapeString(file))
 	b.WriteString(`","line":`)
 	b.WriteString(itoa(line))
 	b.WriteString(`,"msg":"`)
-	b.WriteString(jsonEscapeString(strings.TrimRight(string(trace), "\n")))
+	b.WriteString(jsonEscapeString(msg))
 	b.WriteString("\"}\n")
 	return []byte(b.String())
 }

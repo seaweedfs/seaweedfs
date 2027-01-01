@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"hash/maphash"
+	"math"
 	"runtime"
 	"syscall"
 	"time"
@@ -82,12 +83,17 @@ func (wfs *WFS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut)
 	writes := in.Flags&fuse.O_ANYWRITE != 0
 	if writes {
 		wfs.awaitMove(cancel, in.NodeId)
+		ctx = withFound(ctx)
 	}
 	fileHandle, openFh, status = wfs.AcquireHandle(ctx, in.NodeId, in.Flags, in.Uid, in.Gid)
 	if status == fuse.Status(syscall.ESTALE) {
 		// The kernel looks the path up again only once: an event that takes the
 		// name from the inode it finds then would fail the open.
 		wfs.awaitMove(cancel, in.NodeId)
+	}
+	var name util.FullPath
+	if status == fuse.OK {
+		name = fileHandle.FullPath()
 	}
 	// An open told so by AcquireHandle has the thread told as well.
 	if (status == fuse.OK || status == fuse.Status(syscall.ESTALE)) && writes && wfs.resolvedLostName(&in.InHeader) {
@@ -97,7 +103,7 @@ func (wfs *WFS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut)
 		return fuse.Status(syscall.ESTALE)
 	}
 	if status == fuse.OK {
-		if name := fileHandle.FullPath(); writes && wfs.noteOpenToWrite(ctx, fileHandle) {
+		if writes && wfs.noteOpenToWrite(ctx, fileHandle, name) {
 			wfs.ReleaseHandle(openFh)
 			return wfs.awaitLostName(&in.InHeader, name, since)
 		}
@@ -130,9 +136,11 @@ func (wfs *WFS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut)
 		}
 		// OPEN carries no attributes: the kernel reads this entry under the
 		// size it has cached for the node id, another file's once a peer
-		// replaced it. With writeback caching the kernel keeps its own size.
-		if in.Flags&fuse.O_ANYWRITE == 0 && wfs.fuseServer != nil && !wfs.option.WritebackCache && openMayNotifyKernel(runtime.GOOS) {
-			wfs.refreshKernelAttr(in.NodeId, wfs.handleKernelAttr(fileHandle))
+		// replaced it, and a program that seeks to the end to write there gets
+		// that size too. With writeback caching the kernel keeps its own size.
+		if wfs.fuseServer != nil && !wfs.option.WritebackCache && openMayNotifyKernel(runtime.GOOS) &&
+			!fileHandle.formerEnd.holdsBack() { // else it asks once the page is gone
+			wfs.refreshKernelAttr(in.NodeId, wfs.openKernelAttr(fileHandle))
 		}
 	}
 	return status
@@ -337,8 +345,25 @@ func kernelAttrOf(entry *filer_pb.Entry) kernelAttr {
 // handleKernelAttr is kernelAttrOf the entry a handle serves, read under the
 // locks GetAttr reads it under.
 func (wfs *WFS) handleKernelAttr(fh *FileHandle) kernelAttr {
-	fhActiveLock := wfs.fhLockTable.AcquireLock("Open", fh.fh, util.SharedLock)
+	fhActiveLock := wfs.fhLockTable.AcquireLock("handleKernelAttr", fh.fh, util.SharedLock)
 	defer wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+	return fh.kernelAttrLocked()
+}
+
+// openKernelAttr is handleKernelAttr for an open. That does not wait for a
+// flush of the file that another program has under way: it returns what no
+// reply carried then, and the kernel asks when it needs to know.
+func (wfs *WFS) openKernelAttr(fh *FileHandle) kernelAttr {
+	fhActiveLock, free := wfs.fhLockTable.TryAcquireLock("Open", fh.fh, util.SharedLock)
+	if !free {
+		return kernelAttr{size: math.MaxUint64}
+	}
+	defer wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+	return fh.kernelAttrLocked()
+}
+
+// kernelAttrLocked needs the handle's lock held.
+func (fh *FileHandle) kernelAttrLocked() kernelAttr {
 	fh.entry.RLock()
 	defer fh.entry.RUnlock()
 	attr := kernelAttrOf(fh.entry.Entry)
@@ -562,10 +587,10 @@ func (wfs *WFS) Release(cancel <-chan struct{}, in *fuse.ReleaseIn) {
 	// lock_owner for flock holders, so OFD and leftover POSIX locks are
 	// drained through the owners recorded for this open's fh value.
 	if in.ReleaseFlags&fuse.FUSE_RELEASE_FLOCK_UNLOCK != 0 {
-		wfs.releaseFlockOwner(in.NodeId, in.LockOwner)
+		wfs.releaseFlockOwner(in.NodeId, in.LockOwner, in.Fh)
 	}
 	for owner := range wfs.fhLocks.pop(in.Fh) {
-		wfs.releasePosixOwner(in.NodeId, owner)
+		wfs.releasePosixOwner(in.NodeId, owner, in.Fh)
 	}
 	// Flush is usually sent before Release, but the FUSE protocol does not
 	// guarantee it. Route every Release through doFlush so a dirty handle

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -39,31 +40,75 @@ func (s *recordHookStore) KvPut(ctx context.Context, key []byte, value []byte) e
 	return s.FilerStore.KvPut(ctx, key, value)
 }
 
+// writesFromEntry are made from the entry they looked up at x.
+var writesFromEntry = []struct {
+	name  string
+	write func(ctx context.Context, client filer_pb.SeaweedFilerClient, r *linkedRound) error
+	done  func(entry *filer_pb.Entry) bool
+}{
+	{"transaction patch", func(ctx context.Context, client filer_pb.SeaweedFilerClient, r *linkedRound) error {
+		return r.patch(ctx, client, "x")
+	}, isPatched},
+	{"patch in a longer transaction", func(ctx context.Context, client filer_pb.SeaweedFilerClient, r *linkedRound) error {
+		return r.patch(ctx, client, "x", "missing")
+	}, isPatched},
+	{"append", func(ctx context.Context, client filer_pb.SeaweedFilerClient, r *linkedRound) error {
+		resp, err := client.AppendToEntry(ctx, &filer_pb.AppendToEntryRequest{Directory: r.dir, EntryName: "x", Chunks: raceChunk("4,0100000001")})
+		if err == nil && (len(resp.GetEntry().GetChunks()) != 2 || resp.LogTsNs == 0) {
+			err = fmt.Errorf("answered with %v", resp)
+		}
+		return err
+	}, func(entry *filer_pb.Entry) bool { return len(entry.Chunks) == 2 }},
+}
+
+func isPatched(entry *filer_pb.Entry) bool { return string(entry.Extended["patched"]) == "1" }
+
+// patchRequest patches names in one transaction.
+func (r *linkedRound) patchRequest(names ...string) *filer_pb.ObjectTransactionRequest {
+	req := &filer_pb.ObjectTransactionRequest{LockKey: r.dir + "/x"}
+	for _, name := range names {
+		req.Mutations = append(req.Mutations, &filer_pb.ObjectMutation{
+			Type: filer_pb.ObjectMutation_PATCH_EXTENDED, Directory: r.dir, Name: name, SetExtended: map[string][]byte{"patched": []byte("1")},
+		})
+	}
+	return req
+}
+
+func (r *linkedRound) patch(ctx context.Context, client filer_pb.SeaweedFilerClient, names ...string) error {
+	resp, err := client.ObjectTransaction(ctx, r.patchRequest(names...))
+	if err == nil && resp.Error != "" {
+		err = errors.New(resp.Error)
+	}
+	return err
+}
+
+// checkBothWrites checks that both names have what done looks for and the
+// version that another write stored.
+func (r *linkedRound) checkBothWrites(done func(entry *filer_pb.Entry) bool) {
+	r.h.t.Helper()
+	for _, addr := range []pb.ServerAddress{r.h.addrA, r.h.addrB} {
+		for _, name := range []string{"x", "y"} {
+			entry, err := r.lookup(addr, name)
+			if err != nil {
+				r.h.t.Fatal(err)
+			}
+			if string(entry.Extended["version"]) != "2" {
+				r.h.t.Errorf("%s: the write through the other name is gone: %v", name, entry.Extended)
+			}
+			if !done(entry) {
+				r.h.t.Errorf("%s: not written: %v", name, entry)
+			}
+		}
+	}
+	if count := r.recordedCount(); count != 2 {
+		r.h.t.Errorf("the file has two names, its record counts %d", count)
+	}
+}
+
 // A write made from the entry it looked up keeps what is written meanwhile
 // through another name of the hard-linked file, on this filer or on another.
 func TestWriteFromEntryKeepsAWriteThroughAnotherName(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		write func(ctx context.Context, client filer_pb.SeaweedFilerClient, r *linkedRound) error
-		done  func(entry *filer_pb.Entry) bool
-	}{
-		{"transaction patch", func(ctx context.Context, client filer_pb.SeaweedFilerClient, r *linkedRound) error {
-			resp, err := client.ObjectTransaction(ctx, &filer_pb.ObjectTransactionRequest{
-				LockKey: r.dir + "/x",
-				Mutations: []*filer_pb.ObjectMutation{{
-					Type: filer_pb.ObjectMutation_PATCH_EXTENDED, Directory: r.dir, Name: "x", SetExtended: map[string][]byte{"patched": []byte("1")},
-				}},
-			})
-			if err == nil && resp.Error != "" {
-				err = errors.New(resp.Error)
-			}
-			return err
-		}, func(entry *filer_pb.Entry) bool { return string(entry.Extended["patched"]) == "1" }},
-		{"append", func(ctx context.Context, client filer_pb.SeaweedFilerClient, r *linkedRound) error {
-			_, err := client.AppendToEntry(ctx, &filer_pb.AppendToEntryRequest{Directory: r.dir, EntryName: "x", Chunks: raceChunk("4,0100000001")})
-			return err
-		}, func(entry *filer_pb.Entry) bool { return len(entry.Chunks) == 2 }},
-	} {
+	for _, tc := range writesFromEntry {
 		for _, other := range []string{"same filer", "another filer"} {
 			t.Run(tc.name+" "+other, func(t *testing.T) {
 				store := &recordHookStore{FilerStore: newMapStore(t)}
@@ -114,23 +159,7 @@ func TestWriteFromEntryKeepsAWriteThroughAnotherName(t *testing.T) {
 				if unlocked.Load() {
 					t.Error("the file was written without its lock")
 				}
-				for _, addr := range []pb.ServerAddress{h.addrA, h.addrB} {
-					for _, name := range []string{"x", "y"} {
-						entry, err := r.lookup(addr, name)
-						if err != nil {
-							t.Fatal(err)
-						}
-						if string(entry.Extended["version"]) != "2" {
-							t.Errorf("%s: the write through the other name is gone: %v", name, entry.Extended)
-						}
-						if !tc.done(entry) {
-							t.Errorf("%s: not written: %v", name, entry)
-						}
-					}
-				}
-				if count := r.recordedCount(); count != 2 {
-					t.Errorf("the file has two names, its record counts %d", count)
-				}
+				r.checkBothWrites(tc.done)
 			})
 		}
 	}
@@ -195,4 +224,69 @@ func TestWaitForASecondLinkEnds(t *testing.T) {
 	case <-time.After(30 * time.Second):
 		t.Fatal("still waiting for the second file")
 	}
+}
+
+// On a store that refuses conflicting commits the filers share no lock: the
+// write runs again on what another filer has committed meanwhile.
+func TestWriteFromEntryRunsAgainOnAConflictRefusingStore(t *testing.T) {
+	for _, tc := range writesFromEntry {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newLinkingFilers(t, newLevelDB3Store(t)).newRound()
+			if err := r.updateMeanwhile(func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+				return tc.write(ctx, client, r)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			r.checkBothWrites(tc.done)
+		})
+	}
+}
+
+// Run again, a patch is held to its condition on what the other filer wrote.
+func TestPatchRunAgainChecksItsCondition(t *testing.T) {
+	r := newLinkingFilers(t, newLevelDB3Store(t)).newRound()
+	var resp *filer_pb.ObjectTransactionResponse
+	if err := r.updateMeanwhile(func(ctx context.Context, client filer_pb.SeaweedFilerClient) (err error) {
+		req := r.patchRequest("x", "missing")
+		req.Mutations[0].Condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
+			{Kind: filer_pb.WriteCondition_IF_EXTENDED_NOT_EQUAL, ExtKey: "version", ExtValue: "2"},
+		}}
+		resp, err = client.ObjectTransaction(ctx, req)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if resp.ErrorCode != filer_pb.FilerError_PRECONDITION_FAILED || resp.FailedMutation == nil || *resp.FailedMutation != 0 {
+		t.Errorf("answered with %v", resp)
+	}
+	r.checkBothWrites(func(entry *filer_pb.Entry) bool { return !isPatched(entry) })
+}
+
+// updateMeanwhile runs write through one filer, and stores a version of the file
+// through the other right before write stores the file.
+func (r *linkedRound) updateMeanwhile(write func(ctx context.Context, client filer_pb.SeaweedFilerClient) error) error {
+	r.h.t.Helper()
+	changed, err := r.lookup(r.h.addrA, "y")
+	if err != nil {
+		r.h.t.Fatal(err)
+	}
+	changed = proto.Clone(changed).(*filer_pb.Entry)
+	changed.Extended = map[string][]byte{"version": []byte("2")}
+
+	gate := newPausePoint("", r.linkId)
+	r.h.storeA.gate.Store(gate)
+	done := make(chan error, 1)
+	go func() { done <- r.call(r.h.addrA, write) }()
+	select {
+	case <-gate.reached:
+	case err := <-done:
+		r.h.t.Fatalf("did not write the file: %v", err)
+	}
+	_, updateErr := r.h.fsB.UpdateEntry(context.Background(), &filer_pb.UpdateEntryRequest{Directory: r.dir, Entry: changed})
+	close(gate.resume)
+	err = <-done
+	if updateErr != nil {
+		r.h.t.Fatalf("update y: %v", updateErr)
+	}
+	return err
 }

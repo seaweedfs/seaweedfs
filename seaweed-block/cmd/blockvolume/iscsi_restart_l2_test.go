@@ -67,12 +67,16 @@ func TestISCSI_L2DurableRestartReconnect_PreservesData(t *testing.T) {
 		iscsiIQN:    iqn,
 		durableRoot: store,
 		logTag:      "iscsi-restart-r1-restarted",
+		extra:       []string{"--durable-blocks", "2048"}, // an existing store keeps its 256
 	})
 	_ = r1Restart
 	waitHealthyReplica(t, statusAddr, "r1", 10*time.Second)
 	waitProductIscsiReady(t, iscsiAddr, 5*time.Second)
 
 	c2 := dialG8Iscsi(t, iscsiAddr, iqn)
+	if lastLBA, blockSize := c2.readCapacity10(t); lastLBA != 255 || blockSize != durableBlockSize {
+		t.Fatalf("the restarted volume advertises last LBA %d in blocks of %d, want its store's 255 in blocks of %d", lastLBA, blockSize, durableBlockSize)
+	}
 	got := c2.read10(t, 11, 1, durableBlockSize)
 	c2.close(t)
 	if !bytes.Equal(got, payload) {

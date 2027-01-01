@@ -394,6 +394,11 @@ func (f *ambiguousPutFiler) DeleteEntry(_ context.Context, req *filer_pb.DeleteE
 	if f.refusesNonEmpty(key, req.IsRecursive) {
 		return &filer_pb.DeleteEntryResponse{Error: filer.MsgFailDelNonEmptyFolder + ": " + key}, nil
 	}
+	attr := f.entries[key].GetAttributes()
+	if req.IfNotModifiedAfter > 0 && attr.GetMtime() > req.IfNotModifiedAfter ||
+		req.IfNotModifiedAfterNs > 0 && attr.GetMtime()*1e9+int64(attr.GetMtimeNs()) > req.IfNotModifiedAfterNs {
+		return &filer_pb.DeleteEntryResponse{}, nil
+	}
 	delete(f.entries, key)
 	return &filer_pb.DeleteEntryResponse{}, nil
 }
@@ -471,6 +476,8 @@ func (f *ambiguousPutFiler) objectTransaction(_ context.Context, req *filer_pb.O
 				if current != nil && string(current.Extended[s3_constants.ExtDeleteMarkerKey]) == "true" {
 					current = nil
 				}
+			} else if current == nil && !nullVersionIsLatest(versionsEntry) {
+				return nil, status.Error(codes.Unknown, "no latest-version pointer")
 			}
 		}
 	}
@@ -864,7 +871,8 @@ func TestPutToFilerPostCommitErrorOnFailoverFilerKeepsChunks(t *testing.T) {
 	}
 }
 
-// A create the filer definitively refused still cleans up the uploaded chunks.
+// A create without a condition that the filer refused still cleans up the uploaded
+// chunks. That of an object has one: its filer forwards it, and the entry can be there.
 func TestPutToFilerConfirmedFailureDeletesOrphans(t *testing.T) {
 	volume := startFakeVolumeServer(t)
 	filerImpl := &ambiguousPutFiler{
@@ -875,9 +883,16 @@ func TestPutToFilerConfirmedFailureDeletesOrphans(t *testing.T) {
 	}
 	s3a := newPutTestServer(t, startFakeFiler(t, filerImpl))
 
-	_, code := putTestObject(t, s3a)
-	if code == s3err.ErrNone {
+	if _, code := putTestObject(t, s3a); code == s3err.ErrNone {
 		t.Fatal("expected an error when the entry was not created")
+	}
+	s3a.orphanCleanups.Wait(time.Minute)
+	if deleted := volume.deleted(); len(deleted) != 0 {
+		t.Fatalf("chunks that an entry may have were deleted: %v", deleted)
+	}
+	r := httptest.NewRequest(http.MethodPut, "/b/o", nil)
+	if _, code, _ := s3a.putToFiler(r, "/buckets/b/.uploads/u/0001.part", strings.NewReader("hello world"), "b", "", 1, 0, nil, false, ""); code == s3err.ErrNone {
+		t.Fatal("expected an error when the part was not created")
 	}
 	s3a.orphanCleanups.Wait(time.Minute)
 	if deleted := volume.deleted(); len(deleted) == 0 {
@@ -1894,7 +1909,7 @@ func TestPutToFilerRefusedWriteAnswersBeforeOrphanCleanup(t *testing.T) {
 			}
 			done := make(chan s3err.ErrorCode, 1)
 			go func() {
-				_, code, _ := s3a.putToFiler(r, "/buckets/b/o", strings.NewReader("hello world"), "b", "o", 1, 0, nil, false, "")
+				_, code, _ := s3a.putToFiler(r, "/buckets/b/.uploads/u/0001.part", strings.NewReader("hello world"), "b", "", 1, 0, nil, false, "")
 				done <- code
 			}()
 			select {

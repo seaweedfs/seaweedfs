@@ -31,6 +31,7 @@ func (c *commandRemoteUncache) Help() string {
 
 	This is designed to run regularly. So you can add it to some cronjob.
 	If a file is not synchronized with the remote copy, the file will be skipped to avoid loss of data.
+	A file with S3 server-side encryption is skipped, too: the remote copy alone cannot be decrypted.
 
 	remote.uncache -dir=/xxx
 	remote.uncache -dir=/xxx/some/sub/dir
@@ -98,6 +99,11 @@ func (c *commandRemoteUncache) uncacheContentData(commandEnv *CommandEnv, writer
 
 		if !isSyncedWithRemote(entry) {
 			return true // should not uncache an entry that is not synchronized with remote
+		}
+
+		if filer.NeedsLocalCopy(entry) {
+			fmt.Fprintf(writer, "Keep %+v: it is encrypted, and the remote copy alone cannot be decrypted\n", dir.Child(entry.Name))
+			return true
 		}
 
 		fmt.Fprintf(writer, "Uncache %+v ... ", dir.Child(entry.Name))

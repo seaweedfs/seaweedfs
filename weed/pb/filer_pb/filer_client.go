@@ -389,7 +389,14 @@ func doMkdir(ctx context.Context, client SeaweedFilerClient, parentDirectoryPath
 }
 
 func MkFile(ctx context.Context, filerClient FilerClient, parentDirectoryPath string, fileName string, chunks []*FileChunk, fn func(entry *Entry)) error {
-	return filerClient.WithFilerClient(false, func(client SeaweedFilerClient) error {
+	return MkFileIf(ctx, filerClient, parentDirectoryPath, fileName, nil, chunks, fn)
+}
+
+// MkFileIf creates the file only while cond holds for the entry at the path, as
+// MkdirIf does a directory.
+func MkFileIf(ctx context.Context, filerClient FilerClient, parentDirectoryPath string, fileName string, cond *WriteCondition, chunks []*FileChunk, fn func(entry *Entry)) error {
+	var refused error
+	err := filerClient.WithFilerClient(false, func(client SeaweedFilerClient) error {
 
 		entry := &Entry{
 			Name:        fileName,
@@ -411,16 +418,25 @@ func MkFile(ctx context.Context, filerClient FilerClient, parentDirectoryPath st
 		request := &CreateEntryRequest{
 			Directory: parentDirectoryPath,
 			Entry:     entry,
+			Condition: cond,
 		}
 
 		glog.V(1).InfofCtx(ctx, "create file: %s/%s", parentDirectoryPath, fileName)
 		if err := CreateEntry(ctx, client, request); err != nil {
+			if errors.Is(err, ErrPreconditionFailed) {
+				refused = fmt.Errorf("create file %s/%s: %w", parentDirectoryPath, fileName, err)
+				return nil
+			}
 			glog.V(0).InfofCtx(ctx, "create file %s/%s: %v", parentDirectoryPath, fileName, err)
 			return fmt.Errorf("create file %s/%s: %w", parentDirectoryPath, fileName, err)
 		}
 
 		return nil
 	})
+	if err == nil {
+		err = refused
+	}
+	return err
 }
 
 func Remove(ctx context.Context, filerClient FilerClient, parentDirectoryPath, name string, isDeleteData, isRecursive, ignoreRecursiveErr, isFromOtherCluster bool, signatures []int32) error {

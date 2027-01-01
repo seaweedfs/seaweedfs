@@ -312,3 +312,71 @@ func TestBucketPolicyNamesTheOwnerOfASession(t *testing.T) {
 		}
 	}
 }
+
+// A Deny for the account of the principal is for the principal, an Allow is not.
+func TestBucketPolicyNamesTheAccount(t *testing.T) {
+	accounts := []string{"000000000000", "arn:aws:iam::000000000000:root"}
+	for _, name := range append(accounts, "arn:aws:iam::111111111111:root", "${aws:username}") {
+		for effect, want := range map[string]PolicyEvaluationResult{"Allow": PolicyResultIndeterminate, "Deny": PolicyResultDeny} {
+			if !slices.Contains(accounts, name) {
+				want = PolicyResultIndeterminate
+			}
+			document := `{"Version":"2012-10-17","Statement":[{"Effect":"` + effect + `","Principal":{"AWS":"` + name + `"},"Action":"s3:GetObject","Resource":"arn:aws:s3:::b/*"}]}`
+			args := &PolicyEvaluationArgs{Action: "s3:GetObject", Resource: "arn:aws:s3:::b/k", Principal: "arn:aws:iam::000000000000:user/alice", Accounts: accounts,
+				Conditions: map[string][]string{"aws:username": {"alice"}}}
+			engine := NewPolicyEngine()
+			if err := engine.SetBucketPolicy("b", document); err != nil {
+				t.Fatal(err)
+			}
+			if got := engine.EvaluatePolicy("b", args); got != want {
+				t.Errorf("%s for %s: %v, want %v", effect, name, got, want)
+			}
+			policy, err := ParsePolicy(document)
+			if err != nil {
+				t.Fatal(err)
+			}
+			compiled, err := CompilePolicy(policy)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := compiled.Statements[0].EvaluateStatement(args); got != (want == PolicyResultDeny) {
+				t.Errorf("%s for %s applies: %v", effect, name, got)
+			}
+		}
+	}
+}
+
+// An empty Principal is refused. In a policy stored before, it allows nobody, and a Deny
+// still applies to everyone.
+func TestEmptyPrincipal(t *testing.T) {
+	for _, principal := range []string{`[]`, `""`, `[""]`} {
+		for effect, want := range map[string]PolicyEvaluationResult{"Allow": PolicyResultIndeterminate, "Deny": PolicyResultDeny} {
+			t.Run(effect+" "+principal, func(t *testing.T) {
+				policy := `{"Version":"2012-10-17","Statement":[{"Effect":"` + effect + `","Principal":` + principal + `,"Action":"s3:GetObject","Resource":"arn:aws:s3:::b/*"}]}`
+				doc, err := ParsePolicy(policy)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if ValidateBucketPolicy(doc, "b") == nil {
+					t.Error("accepted as a new bucket policy")
+				}
+				engine := NewPolicyEngine()
+				if err := engine.SetBucketPolicy("b", policy); err != nil {
+					t.Fatal(err)
+				}
+				for _, caller := range []string{AnonymousPrincipal, "arn:aws:iam::000000000000:user/bob"} {
+					if got := engine.EvaluatePolicy("b", &PolicyEvaluationArgs{Action: "s3:GetObject", Resource: "arn:aws:s3:::b/k", Principal: caller}); got != want {
+						t.Errorf("%s: %v, want %v", caller, got, want)
+					}
+				}
+			})
+		}
+	}
+	doc, err := ParsePolicy(`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":["","arn:aws:iam::000000000000:user/bob"],"Action":"s3:GetObject","Resource":"arn:aws:s3:::b/*"}]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ValidateBucketPolicy(doc, "b") == nil {
+		t.Error("an empty value in a list was accepted")
+	}
+}

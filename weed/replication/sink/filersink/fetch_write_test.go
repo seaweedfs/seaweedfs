@@ -955,11 +955,15 @@ func TestReplicateChunksFollowsTheTargetsEncryption(t *testing.T) {
 	filer_pb.BeforeEntrySerialization(packed)
 	manifest, err := proto.Marshal(&filer_pb.FileChunkManifest{Chunks: packed})
 	require.NoError(t, err)
+	packedSealed := []*filer_pb.FileChunk{{FileId: "5,02637037d6", Size: uint64(len(plain)), CipherKey: sourceKey}}
+	filer_pb.BeforeEntrySerialization(packedSealed)
+	manifestOfSealed, err := proto.Marshal(&filer_pb.FileChunkManifest{Chunks: packedSealed})
+	require.NoError(t, err)
 
 	for name, encrypts := range map[string]bool{"plain target": false, "encrypting target": true} {
 		t.Run(name, func(t *testing.T) {
 			volume := &memoryVolume{
-				data:    map[string][]byte{"5,01637037d6": plain, "5,02637037d6": sealed, "6,03637037d6": manifest},
+				data:    map[string][]byte{"5,01637037d6": plain, "5,02637037d6": sealed, "6,03637037d6": manifest, "6,04637037d6": manifestOfSealed},
 				gzipped: map[string]bool{},
 			}
 			server := httptest.NewServer(volume)
@@ -977,6 +981,7 @@ func TestReplicateChunksFollowsTheTargetsEncryption(t *testing.T) {
 				{FileId: "5,01637037d6", Size: uint64(len(plain)), ETag: "plain"},
 				{FileId: "5,02637037d6", Size: uint64(len(plain)), CipherKey: sourceKey, ETag: "sealed"},
 				{FileId: "6,03637037d6", Size: uint64(len(plain)), IsChunkManifest: true, ETag: "manifest"},
+				{FileId: "6,04637037d6", Size: uint64(len(plain)), IsChunkManifest: true, ETag: "manifest of sealed"},
 			}
 			fs := &FilerSink{
 				filerSource:    startSourceFilerWithEntry(t, &filer_pb.Entry{Chunks: chunks}, volumeAddress, "5", "6"),
@@ -1007,6 +1012,15 @@ func TestReplicateChunksFollowsTheTargetsEncryption(t *testing.T) {
 			require.Equal(t, encrypts, len(listed.Chunks[0].CipherKey) > 0, "listed chunk key")
 			require.Equal(t, "listed", listed.Chunks[0].ETag)
 			require.Equal(t, plain, volume.open(t, listed.Chunks[0]))
+
+			require.NotEmpty(t, copied[3].CipherKey, "a manifest that lists a key is encrypted for either target")
+			require.False(t, bytes.Contains(volume.data[copied[3].FileId], sourceKey), "the listed key is in the clear")
+			listed = &filer_pb.FileChunkManifest{}
+			require.NoError(t, proto.Unmarshal(volume.open(t, copied[3]), listed))
+			require.Len(t, listed.Chunks, 1)
+			filer_pb.AfterEntryDeserialization(listed.Chunks)
+			require.Equal(t, []byte(sourceKey), listed.Chunks[0].CipherKey)
+			require.Equal(t, sealed, volume.data[listed.Chunks[0].FileId])
 		})
 	}
 }
@@ -3241,7 +3255,7 @@ func TestAnsweredUploadFailureCannotBypassAttemptBoundByHostname(t *testing.T) {
 
 		done := make(chan error, 1)
 		go func() {
-			_, uploadErr := fs.uploadManifestChunk("/dst/x.bin", live, "7,01abc", make([]byte, 11))
+			_, uploadErr := fs.uploadManifestChunk("/dst/x.bin", live, "7,01abc", make([]byte, 11), false)
 			done <- uploadErr
 		}()
 		select {
@@ -3305,7 +3319,7 @@ func TestUploadManifestChunkKeepsRetryingTargetBackpressure(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		_, uploadErr := fs.uploadManifestChunk("/dst/x.bin", live, "7,01abc", make([]byte, 11))
+		_, uploadErr := fs.uploadManifestChunk("/dst/x.bin", live, "7,01abc", make([]byte, 11), false)
 		done <- uploadErr
 	}()
 	select {

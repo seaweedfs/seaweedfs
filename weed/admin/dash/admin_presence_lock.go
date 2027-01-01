@@ -4,11 +4,18 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient/exclusive_locks"
 )
 
-const adminPresenceClientName = "admin-server"
+const (
+	adminPresenceClientName = "admin-server"
+
+	// presenceReleaseTimeout is how long Stop waits for a master to take the lock
+	// back. The master drops a lock that is not renewed anyway.
+	presenceReleaseTimeout = 3 * time.Second
+)
 
 // adminPresenceLock tells the master that an admin server is connected. It asks
 // for the lock until it has it, and again when it is lost.
@@ -63,7 +70,17 @@ func (l *adminPresenceLock) Stop() {
 	default:
 		close(l.stopCh)
 	}
-	if l.locker != nil {
+	if l.locker == nil || !l.locker.IsLocked() {
+		return
+	}
+	released := make(chan struct{})
+	go func() {
 		l.locker.ReleaseLock()
+		close(released)
+	}()
+	select {
+	case <-released:
+	case <-time.After(presenceReleaseTimeout):
+		glog.Warningf("no master took the admin presence lock back in %v, leaving it to expire", presenceReleaseTimeout)
 	}
 }

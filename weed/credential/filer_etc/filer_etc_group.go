@@ -80,6 +80,9 @@ func (store *FilerEtcStore) saveGroup(ctx context.Context, group *iam_pb.Group) 
 	if group.Name == "" {
 		return fmt.Errorf("group name is required")
 	}
+	if err := checkFileName(group.Name); err != nil {
+		return err
+	}
 	return store.withFilerClient(func(client filer_pb.SeaweedFilerClient) error {
 		data, err := json.MarshalIndent(group, "", "  ")
 		if err != nil {
@@ -118,18 +121,13 @@ func (store *FilerEtcStore) CreateGroup(ctx context.Context, group *iam_pb.Group
 	if group == nil || group.Name == "" {
 		return fmt.Errorf("group name is required")
 	}
-	existing, err := store.GetGroup(ctx, group.Name)
-	if err != nil {
-		if !errors.Is(err, credential.ErrGroupNotFound) {
-			return err
-		}
-	} else if existing != nil {
-		return credential.ErrGroupAlreadyExists
-	}
-	return store.saveGroup(ctx, group)
+	return store.putRecord(ctx, IamGroupsDirectory, group.Name, group, credential.ErrGroupAlreadyExists, nil)
 }
 
 func (store *FilerEtcStore) GetGroup(ctx context.Context, groupName string) (*iam_pb.Group, error) {
+	if checkFileName(groupName) != nil {
+		return nil, credential.ErrGroupNotFound
+	}
 	var group *iam_pb.Group
 	err := store.withFilerClient(func(client filer_pb.SeaweedFilerClient) error {
 		data, err := filer.ReadInsideFiler(ctx, client, filer.IamConfigDirectory+"/"+IamGroupsDirectory, groupName+".json")
@@ -182,8 +180,28 @@ func (store *FilerEtcStore) UpdateGroup(ctx context.Context, group *iam_pb.Group
 	if group == nil || group.Name == "" {
 		return fmt.Errorf("group name is required")
 	}
-	if _, err := store.GetGroup(ctx, group.Name); err != nil {
-		return err
+	if checkFileName(group.Name) != nil {
+		return credential.ErrGroupNotFound
 	}
-	return store.saveGroup(ctx, group)
+	return store.putRecord(ctx, IamGroupsDirectory, group.Name, group, nil, credential.ErrGroupNotFound)
+}
+
+// ChangeGroup implements credential.RecordChanger
+func (store *FilerEtcStore) ChangeGroup(ctx context.Context, groupName string, change func(group *iam_pb.Group) error) error {
+	if checkFileName(groupName) != nil {
+		return credential.ErrGroupNotFound
+	}
+	return store.updateInsideFiler(ctx, filer.IamConfigDirectory+"/"+IamGroupsDirectory, groupName+".json", func(content []byte) ([]byte, error) {
+		if len(content) == 0 {
+			return nil, credential.ErrGroupNotFound
+		}
+		group := &iam_pb.Group{}
+		if err := json.Unmarshal(content, group); err != nil {
+			return nil, err
+		}
+		if err := change(group); err != nil {
+			return nil, err
+		}
+		return json.MarshalIndent(group, "", "  ")
+	})
 }

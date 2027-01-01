@@ -2867,7 +2867,7 @@ templ Plugin(page string, initialJob string, lane string) {
                     html += '<div class="alert alert-info">Skipped: ' + escapeHtml(String(data.skipped_reason || skippedActivity.message || 'detection skipped'));
                     if (eligibleAfter) html += ' · Eligible after: ' + escapeHtml(parseTime(eligibleAfter) || eligibleAfter);
                     html += '</div>';
-                } else if (!data.error && proposals.length === 0) {
+                } else if (!data.error && !data.detection_error && proposals.length === 0) {
                     html += '<div class="text-muted">Scan completed: no eligible volumes or jobs.</div>';
                 }
                 if (requestID) {
@@ -2879,6 +2879,8 @@ templ Plugin(page string, initialJob string, lane string) {
                 html += '<div><small>proposals: ' + escapeHtml(String(responseCount)) + ' / total: ' + escapeHtml(String(totalProposals)) + '</small></div>';
                 if (data.error) {
                     html += '<div class="mt-1 text-danger"><small>' + escapeHtml(String(data.error)) + '</small></div>';
+                } else if (data.detection_error) {
+                    html += '<div class="mt-1 text-warning"><small>Scan incomplete: ' + escapeHtml(String(data.detection_error)) + '</small></div>';
                 }
 
                 if (!proposals.length) {

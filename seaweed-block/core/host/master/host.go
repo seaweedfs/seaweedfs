@@ -158,7 +158,8 @@ type Host struct {
 	attest              *storeAttestations // primaries' attested write-ACK stores
 	healthMu            sync.Mutex         // orders replica health events with their accepted heartbeats (#128 rule 6)
 	log                 *log.Logger
-	gateNoteMu          sync.Mutex        // guards gateNoteLast and gateReplaces
+	gateNoteMu          sync.Mutex        // guards gateNoteLast, unplacedLast and gateReplaces
+	unplacedLast        map[string]string // per volume without a placement, the reason last logged (noteUnplaced)
 	gateNoteLast        map[string]string // per kind, the last skip or drop a product-loop tick logged (noteGate)
 	gateReplaces        []gateReplace     // this tick's replace decisions, reported after the submit (reportReplaces)
 	primaryLossMu       sync.Mutex        // guards primaryLoss
@@ -196,6 +197,8 @@ type Host struct {
 	noWork sync.Map
 	// noWorkChanges counts Store and Delete of noWork (the product loop's skip key).
 	noWorkChanges atomic.Uint64
+	// unknownVolumes are the ones that LeaveUnknownVolume has logged.
+	unknownVolumes sync.Map
 	// loopSkip is the product loop's last full no-op tick (workspaceMu held).
 	loopSkip productLoopSkip
 	// productLoopClock replaces time.Now in the product loop's skip decision (tests).
@@ -402,6 +405,7 @@ func New(cfg Config) (*Host, error) {
 		Freshness: cfg.Freshness,
 		Topology:  cfg.Topology,
 		Sink:      sink,
+		Mark:      h.leaveRestartsToGate,
 		Reader:    boot.Publisher,
 	})
 	// A published line changes what the observation build reads, and no

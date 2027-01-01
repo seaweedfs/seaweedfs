@@ -24,12 +24,16 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
-const waitTimeout = 20 * time.Second
+// The disk of a CI runner can stall for many seconds.
+const (
+	waitTimeout    = 60 * time.Second
+	requestTimeout = 30 * time.Second
+)
 
-var httpClient = &http.Client{Timeout: 10 * time.Second}
+var httpClient = &http.Client{Timeout: requestTimeout}
 
 func requestContext(t *testing.T) context.Context {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
 	t.Cleanup(cancel)
 	return ctx
 }

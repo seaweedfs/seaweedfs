@@ -8,26 +8,29 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 )
 
-// NOTE: The gRPC store uses a load-modify-save pattern for all operations,
-// which is inherently subject to race conditions under concurrent access.
-// This matches the existing pattern used for identities and policies.
-// A future improvement would add dedicated gRPC RPCs for atomic group operations.
+func (store *IamGrpcStore) changeStoredGroup(ctx context.Context, groupName string, change func(stored *iam_pb.Group) (*iam_pb.Group, error)) error {
+	return store.withIamClient(ctx, func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) error {
+		return credential.ChangeGroupOfFiler(ctx, client, groupName, func(stored *iam_pb.Group) (*iam_pb.Group, error) {
+			if stored == nil {
+				return nil, credential.ErrGroupNotFound
+			}
+			return change(stored)
+		})
+	})
+}
 
 func (store *IamGrpcStore) CreateGroup(ctx context.Context, group *iam_pb.Group) error {
 	if group == nil || group.Name == "" {
 		return fmt.Errorf("group name is required")
 	}
-	config, err := store.LoadConfiguration(ctx)
-	if err != nil {
-		return err
-	}
-	for _, g := range config.Groups {
-		if g.Name == group.Name {
-			return credential.ErrGroupAlreadyExists
-		}
-	}
-	config.Groups = append(config.Groups, group)
-	return store.SaveConfiguration(ctx, config)
+	return store.withIamClient(ctx, func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) error {
+		return credential.ChangeGroupOfFiler(ctx, client, group.Name, func(stored *iam_pb.Group) (*iam_pb.Group, error) {
+			if stored != nil {
+				return nil, credential.ErrGroupAlreadyExists
+			}
+			return group, nil
+		})
+	})
 }
 
 func (store *IamGrpcStore) GetGroup(ctx context.Context, groupName string) (*iam_pb.Group, error) {
@@ -44,17 +47,7 @@ func (store *IamGrpcStore) GetGroup(ctx context.Context, groupName string) (*iam
 }
 
 func (store *IamGrpcStore) DeleteGroup(ctx context.Context, groupName string) error {
-	config, err := store.LoadConfiguration(ctx)
-	if err != nil {
-		return err
-	}
-	for i, g := range config.Groups {
-		if g.Name == groupName {
-			config.Groups = append(config.Groups[:i], config.Groups[i+1:]...)
-			return store.SaveConfiguration(ctx, config)
-		}
-	}
-	return credential.ErrGroupNotFound
+	return store.changeStoredGroup(ctx, groupName, func(*iam_pb.Group) (*iam_pb.Group, error) { return nil, nil })
 }
 
 func (store *IamGrpcStore) ListGroups(ctx context.Context) ([]string, error) {
@@ -73,15 +66,12 @@ func (store *IamGrpcStore) UpdateGroup(ctx context.Context, group *iam_pb.Group)
 	if group == nil || group.Name == "" {
 		return fmt.Errorf("group name is required")
 	}
-	config, err := store.LoadConfiguration(ctx)
-	if err != nil {
-		return err
-	}
-	for i, g := range config.Groups {
-		if g.Name == group.Name {
-			config.Groups[i] = group
-			return store.SaveConfiguration(ctx, config)
-		}
-	}
-	return credential.ErrGroupNotFound
+	return store.changeStoredGroup(ctx, group.Name, func(*iam_pb.Group) (*iam_pb.Group, error) { return group, nil })
+}
+
+// ChangeGroup implements credential.RecordChanger
+func (store *IamGrpcStore) ChangeGroup(ctx context.Context, groupName string, change func(group *iam_pb.Group) error) error {
+	return store.changeStoredGroup(ctx, groupName, func(stored *iam_pb.Group) (*iam_pb.Group, error) {
+		return stored, change(stored)
+	})
 }

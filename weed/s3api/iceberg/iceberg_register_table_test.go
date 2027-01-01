@@ -320,6 +320,7 @@ func TestRegisterTableKeepsOversizedMetadataByLocation(t *testing.T) {
 // copy that would shadow the freshly staged file.
 func TestCommitTableOnOversizedRegistration(t *testing.T) {
 	fc := newMemFiler()
+	fc.serveVolumes(t)
 	seedNamespace(fc, registerTestBucket, "finance", "alice")
 	s := NewServer(fc, nil)
 

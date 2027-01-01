@@ -12,7 +12,7 @@
 //!   Tail:
 //!     Checksum(4) + [if V3: AppendAtNs(8)] + Padding(0-7)
 
-use super::crc::CRC;
+use super::crc::{CRC, TOMBSTONE_CHECKSUM};
 use super::ttl::TTL;
 use crate::storage::types::*;
 
@@ -678,8 +678,10 @@ impl Needle {
             }
         }
 
-        // Compute checksum
-        self.checksum = CRC::new(&self.data);
+        // Compute checksum. The record of a delete keeps its own.
+        if !self.data.is_empty() || self.checksum != TOMBSTONE_CHECKSUM {
+            self.checksum = CRC::new(&self.data);
+        }
 
         // Tail: Checksum + [V3: AppendAtNs] + Padding
         buf.extend_from_slice(&self.checksum.0.to_be_bytes());
@@ -692,6 +694,16 @@ impl Needle {
         buf.extend(std::iter::repeat_n(0u8, padding));
 
         buf
+    }
+
+    /// Whether the record, which was read with its checksum, is that of a
+    /// delete. Older Go servers wrote the checksum of the deleted data into it.
+    /// Where they did not know that one, and in older Rust servers, it is the
+    /// same as the record of an empty file, and this is false. Mirrors Go's
+    /// Needle.IsTombstone.
+    pub fn is_tombstone(&self) -> bool {
+        let no_data = CRC::new(&[]);
+        self.size.0 == 0 && self.checksum != no_data && self.checksum.0 != no_data.legacy_value()
     }
 
     /// Total disk size of this needle including header, body, checksum, timestamp, and padding.
@@ -896,16 +908,15 @@ impl std::fmt::Display for FileId {
 }
 
 /// Format NeedleId + Cookie as hex, stripping leading zero bytes from NeedleId only.
-/// Matches Go: strips leading zero bytes up to NeedleIdSize (8), so cookie is always present.
+/// Matches Go: a zero key keeps one byte, or the result would be too short to parse.
 fn format_needle_id_cookie(key: NeedleId, cookie: Cookie) -> String {
     // Encode 12 bytes: 8 for NeedleId + 4 for Cookie
     let mut bytes = [0u8; 12];
     key.to_bytes(&mut bytes[0..8]);
     cookie.to_bytes(&mut bytes[8..12]);
 
-    // Strip leading zero bytes, but only within NeedleId portion (first 8 bytes)
     let mut nonzero_index = 0;
-    while nonzero_index < NEEDLE_ID_SIZE && bytes[nonzero_index] == 0 {
+    while nonzero_index < NEEDLE_ID_SIZE - 1 && bytes[nonzero_index] == 0 {
         nonzero_index += 1;
     }
     hex::encode(&bytes[nonzero_index..])
@@ -1287,6 +1298,13 @@ mod tests {
         let (key, cookie) = parse_needle_id_cookie(&s).unwrap();
         assert_eq!(key, NeedleId(1));
         assert_eq!(cookie, Cookie(0x12345678));
+    }
+
+    #[test]
+    fn test_zero_needle_id_round_trip() {
+        let fid = FileId::new(VolumeId(9), NeedleId(0), Cookie(0x12345678));
+        assert_eq!(fid.to_string(), "9,0012345678");
+        assert_eq!(FileId::parse("9,0012345678").unwrap(), fid);
     }
 
     #[test]

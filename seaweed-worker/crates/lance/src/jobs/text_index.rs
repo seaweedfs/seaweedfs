@@ -1058,6 +1058,32 @@ mod tests {
         assert!(handler.waiting.lock().unwrap()[""].is_empty());
     }
 
+    /// Tables of the same name in two filer groups are different tables.
+    #[test]
+    fn a_filer_group_keeps_its_waits_when_another_drops_its_own() {
+        let handler = TextIndexHandler::new(Arc::new(AdminCluster::default()));
+        let long_ago = Instant::now()
+            .checked_sub(Duration::from_secs(700))
+            .unwrap();
+        for group in ["g1", "g2"] {
+            let waits = HashMap::from([("t/c".to_string(), (1, long_ago))]);
+            handler
+                .waiting
+                .lock()
+                .unwrap()
+                .insert(group.to_string(), waits);
+        }
+        let g2_waited = || handler.waited("g2", "t", "c", Some(1)) >= Duration::from_secs(700);
+
+        assert!(handler.waited("g1", "t", "c", Some(2)) < Duration::from_secs(700));
+        assert!(g2_waited());
+        handler.forget_unseen("g1", &Default::default(), &[]);
+        assert!(handler.waiting.lock().unwrap()["g1"].is_empty());
+        assert!(g2_waited());
+        handler.waited("g1", "t", "c", None);
+        assert!(g2_waited());
+    }
+
     #[test]
     fn an_unreadable_table_keeps_its_waits() {
         let handler = TextIndexHandler::new(Arc::new(AdminCluster::default()));

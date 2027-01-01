@@ -12,9 +12,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
+	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 )
 
@@ -118,4 +121,59 @@ func TestSTSSessionTokenDoesNotRevealCredential(t *testing.T) {
 	_, errCode = s3iam.AuthenticateJWT(context.Background(), bearerReq)
 	require.NotEqual(t, s3err.ErrNone, errCode,
 		"an STS session token must not authenticate as a bearer token")
+}
+
+// A session works while a configured key has the id of its key, and so does that key.
+func TestSessionAndConfiguredKeyOfOneId(t *testing.T) {
+	stsService, config := setupTestSTSService(t)
+	iam := NewIdentityAccessManagementWithStore(&S3ApiServerOption{}, nil, "memory")
+	iam.SetIAMIntegration(&S3IAMIntegration{stsService: stsService, enabled: true})
+	session, token := issueTestSession(t, stsService, config)
+	id := session.Credentials.AccessKeyId
+	require.NoError(t, iam.loadS3ApiConfiguration(&iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{{
+		Name:        "someone",
+		Credentials: []*iam_pb.Credential{{AccessKey: id, SecretKey: "secret_key_1"}},
+		Actions:     []string{"Admin"},
+	}}}))
+
+	for version, verify := range map[string]func(secret, token string) (*http.Request, *Identity, s3err.ErrorCode){
+		"V4": func(secret, token string) (*http.Request, *Identity, s3err.ErrorCode) {
+			req := mustNewRequest(http.MethodGet, "http://127.0.0.1:9000/bucket/object", 0, nil, t)
+			if token != "" {
+				req.Header.Set("X-Amz-Security-Token", token)
+			}
+			require.NoError(t, signRequestV4(req, id, secret))
+			identity, errCode := iam.reqSignatureV4Verify(req)
+			return req, identity, errCode
+		},
+		"V2": func(secret, token string) (*http.Request, *Identity, s3err.ErrorCode) {
+			req := mustNewRequest(http.MethodGet, "http://127.0.0.1:9000/bucket/object", 0, nil, t)
+			if token != "" {
+				req.Header.Set("X-Amz-Security-Token", token)
+			}
+			req.Header.Set("Date", time.Now().UTC().Format(http.TimeFormat))
+			req.Header.Set("Authorization", signatureV2(&Credential{AccessKey: id, SecretKey: secret}, req.Method, "/bucket/object", "", req.Header))
+			identity, errCode := iam.isReqAuthenticatedV2(req)
+			return req, identity, errCode
+		},
+	} {
+		t.Run(version, func(t *testing.T) {
+			req, identity, errCode := verify(session.Credentials.SecretAccessKey, token)
+			require.Equal(t, s3err.ErrNone, errCode)
+			assert.NotEqual(t, "someone", identity.Name)
+			assert.False(t, s3_constants.IsSessionTokenIgnored(req.Context()))
+
+			_, identity, errCode = verify("secret_key_1", "")
+			require.Equal(t, s3err.ErrNone, errCode)
+			assert.Equal(t, "someone", identity.Name)
+
+			req, identity, errCode = verify("secret_key_1", "vended-static-session-token")
+			require.Equal(t, s3err.ErrNone, errCode)
+			assert.Equal(t, "someone", identity.Name)
+			assert.True(t, s3_constants.IsSessionTokenIgnored(req.Context()))
+
+			_, _, errCode = verify("secret_key_1", token)
+			assert.Equal(t, s3err.ErrSignatureDoesNotMatch, errCode)
+		})
+	}
 }

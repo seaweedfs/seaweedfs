@@ -134,6 +134,31 @@ func (d datHead) ReadAt(p []byte, off int64) (int, error) {
 	return io.NewSectionReader(d.BackendStorageFile, 0, d.size).ReadAt(p, off)
 }
 
+// DamagedNeedle is the error of a scrub for a needle whose record is damaged.
+type DamagedNeedle struct {
+	Id     types.NeedleId
+	Size   types.Size
+	offset types.Offset
+	err    error
+}
+
+func (d *DamagedNeedle) Error() string { return d.err.Error() }
+
+// ReadsRecordOf reports whether a read of the needle gets the damaged record: it was
+// neither deleted nor written again since. An error means that this is not known.
+func (v *Volume) ReadsRecordOf(d *DamagedNeedle) (bool, error) {
+	v.dataFileAccessLock.RLock()
+	defer v.dataFileAccessLock.RUnlock()
+	if err := v.UnavailableError(); err != nil || v.nm == nil {
+		return false, err
+	}
+	nv, found, err := v.lookup(d.Id)
+	if err != nil || !found {
+		return false, err
+	}
+	return !nv.Size.IsDeleted() && nv.Offset == d.offset && nv.Size == d.Size, nil
+}
+
 func (s *volumeScrub) run() (int64, []error) {
 	// full scrubbing means also scrubbing the index
 	var count int64
@@ -160,12 +185,12 @@ func (s *volumeScrub) run() (int64, []error) {
 		readErr := n.ReadData(dat, offset.ToActualOffset(), physicalSize, s.version)
 		cacheDropper.Done(offset.ToActualOffset(), actualSize)
 		if err := readErr; err != nil {
-			errs = append(errs, fmt.Errorf("failed to read needle %d on volume %d: %v", id, s.volumeId, err))
+			errs = append(errs, &DamagedNeedle{id, size, offset, fmt.Errorf("failed to read needle %d on volume %d: %v", id, s.volumeId, err)})
 		} else if n.Id != id {
 			// The data CRC does not cover the header: a damaged needle id still
 			// reads clean while every live-needle lookup on this replica keeps
 			// finding the index key here.
-			errs = append(errs, fmt.Errorf("index key %v does not match needle's Id %v on volume %d", id, n.Id, s.volumeId))
+			errs = append(errs, &DamagedNeedle{id, size, offset, fmt.Errorf("index key %v does not match needle's Id %v on volume %d", id, n.Id, s.volumeId)})
 		}
 
 		totalRead += actualSize
@@ -357,14 +382,13 @@ var errTailRepair = errors.New("repair unindexed .dat tail")
 // padding inside the file, its CRC valid, its append timestamp later than the
 // needle before it) gets the .idx entry the volume server would have written,
 // in .dat order; the .dat is synced first so the rows never become durable
-// ahead of the records they name, and the .idx is synced after. A size 0
-// record is indexed at size 0,
-// the same live entry the write path publishes for a write with no data. A
-// delete appends the identical record, so a recovered size 0 record can also
-// be a delete whose key then reads back as an empty object rather than
-// not-found -- the two cannot be told apart, and resurrecting an empty
-// placeholder beats a wrong tombstone, which drops an acknowledged write's
-// object entirely. Only what follows the last complete
+// ahead of the records they name, and the .idx is synced after. A delete is
+// told from a write with no data by its checksum, see needle.IsTombstone. The
+// record of a delete by an older server can be the same as that of an empty
+// write. It is indexed at size 0 then, as the write path does for an empty
+// write, and the key reads back as an empty object rather than not-found: that
+// beats a wrong tombstone, which drops an acknowledged write's object entirely.
+// Only what follows the last complete
 // needle and is itself incomplete is cut: fewer bytes than a header, a record
 // running past the end of the file, or a last record whose bytes are damaged
 // (its CRC fails or its body does not parse); the .dat is synced after the
@@ -555,10 +579,11 @@ func walkUnindexedDatTail(datFile backend.BackendStorageFile, version needle.Ver
 			return nil, 0, fmt.Errorf("record %v at %d was appended at %d, not after %d: %w", n.Id, at, n.AppendAtNs, lastAppendAtNs, errTailNotTorn)
 		}
 		lastAppendAtNs = n.AppendAtNs
-		// A size 0 record is a delete or an empty write; the two append the
-		// identical record, so it is indexed at size 0 the way the write path
-		// indexes an empty write.
-		entries = append(entries, needle_map.ToBytes(n.Id, types.ToOffset(at), header.Size)...)
+		size := header.Size
+		if n.IsTombstone() {
+			size = types.TombstoneFileSize
+		}
+		entries = append(entries, needle_map.ToBytes(n.Id, types.ToOffset(at), size)...)
 		at = end
 	}
 	return entries, fileSize, nil

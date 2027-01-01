@@ -89,8 +89,8 @@ func CompileCollectionMatcher(filter string) (*CollectionMatcher, error) {
 	return matcher, nil
 }
 
-// Names reports whether an entry of the filter is the collection's own name, and
-// not a wildcard or regex that happens to match it.
+// Names reports whether an entry of the filter is the collection's own name,
+// escaped or not, and not a wildcard or regex that happens to match it.
 func (m *CollectionMatcher) Names(collection string) bool {
 	if m == nil {
 		return false
@@ -98,7 +98,13 @@ func (m *CollectionMatcher) Names(collection string) bool {
 	if collection == "" {
 		return m.matchEmpty
 	}
-	return slices.Contains(m.wildcards, collection) || slices.Contains(m.literals, collection)
+	if slices.Contains(m.wildcards, collection) || slices.Contains(m.literals, collection) {
+		return true
+	}
+	return slices.ContainsFunc(m.regexes, func(re *regexp.Regexp) bool {
+		name, only := re.LiteralPrefix()
+		return only && name == collection
+	})
 }
 
 // splitCollectionEntries splits a filter on the commas that separate entries.

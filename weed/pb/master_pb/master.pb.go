@@ -1570,7 +1570,8 @@ func (x *LockRingUpdate) GetVersion() int64 {
 type LookupVolumeRequest struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	VolumeOrFileIds []string               `protobuf:"bytes,1,rep,name=volume_or_file_ids,json=volumeOrFileIds,proto3" json:"volume_or_file_ids,omitempty"`
-	Collection      string                 `protobuf:"bytes,2,opt,name=collection,proto3" json:"collection,omitempty"` // optional, a bit faster if provided.
+	Collection      string                 `protobuf:"bytes,2,opt,name=collection,proto3" json:"collection,omitempty"`                             // optional, a bit faster if provided.
+	ChunkManifest   bool                   `protobuf:"varint,3,opt,name=chunk_manifest,json=chunkManifest,proto3" json:"chunk_manifest,omitempty"` // the auth of a file id also allows storing it as a chunk manifest.
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
 }
@@ -1617,6 +1618,13 @@ func (x *LookupVolumeRequest) GetCollection() string {
 		return x.Collection
 	}
 	return ""
+}
+
+func (x *LookupVolumeRequest) GetChunkManifest() bool {
+	if x != nil {
+		return x.ChunkManifest
+	}
+	return false
 }
 
 type LookupVolumeResponse struct {
@@ -6508,12 +6516,13 @@ const file_master_proto_rawDesc = "" +
 	"\vfiler_group\x18\x01 \x01(\tR\n" +
 	"filerGroup\x12\x18\n" +
 	"\aservers\x18\x02 \x03(\tR\aservers\x12\x18\n" +
-	"\aversion\x18\x03 \x01(\x03R\aversion\"b\n" +
+	"\aversion\x18\x03 \x01(\x03R\aversion\"\x89\x01\n" +
 	"\x13LookupVolumeRequest\x12+\n" +
 	"\x12volume_or_file_ids\x18\x01 \x03(\tR\x0fvolumeOrFileIds\x12\x1e\n" +
 	"\n" +
 	"collection\x18\x02 \x01(\tR\n" +
-	"collection\"\xc5\x02\n" +
+	"collection\x12%\n" +
+	"\x0echunk_manifest\x18\x03 \x01(\bR\rchunkManifest\"\xc5\x02\n" +
 	"\x14LookupVolumeResponse\x12`\n" +
 	"\x13volume_id_locations\x18\x01 \x03(\v20.master_pb.LookupVolumeResponse.VolumeIdLocationR\x11volumeIdLocations\x1a\xca\x01\n" +
 	"\x10VolumeIdLocation\x12)\n" +

@@ -87,19 +87,28 @@ func (h *AdminHandlers) SetupRoutes(r *mux.Router, authRequired bool, adminUser,
 	}
 
 	if authRequired {
+		credentials := dash.Credentials{
+			AdminUser: adminUser, AdminPassword: adminPassword,
+			ReadOnlyUser: readOnlyUser, ReadOnlyPassword: readOnlyPassword,
+		}
+
 		// Authentication routes (no auth required)
-		r.HandleFunc("/login", h.authHandlers.ShowLogin).Methods(http.MethodGet)
-		r.Handle("/login", h.authHandlers.HandleLogin(adminUser, adminPassword, readOnlyUser, readOnlyPassword)).Methods(http.MethodPost)
+		r.Handle("/login", h.authHandlers.ShowLogin(credentials)).Methods(http.MethodGet)
+		r.Handle("/login", h.authHandlers.HandleLogin(credentials)).Methods(http.MethodPost)
 		r.HandleFunc("/logout", h.authHandlers.HandleLogout).Methods(http.MethodGet)
 
+		portal := r.PathPrefix("/portal").Subrouter()
+		portal.Use(h.adminServer.RequirePortalSession(h.sessionStore))
+		h.registerPortalRoutes(portal)
+
 		protected := r.NewRoute().Subrouter()
-		protected.Use(dash.RequireAuth(h.sessionStore))
+		protected.Use(dash.RequireAuth(h.sessionStore, credentials))
 		protected.Use(h.chooseFilerGroup)
 		h.registerUIRoutes(protected)
 
 		api := r.PathPrefix("/api").Subrouter()
 		api.Use(dash.RequireSameOrigin())
-		api.Use(dash.RequireAuthAPI(h.sessionStore))
+		api.Use(dash.RequireAuthAPI(h.sessionStore, credentials))
 		h.registerAPIRoutes(api, true)
 		return
 	}
@@ -199,6 +208,7 @@ func (h *AdminHandlers) registerAPIRoutes(api *mux.Router, enforceWrite bool) {
 	s3Api.HandleFunc("/buckets", h.adminServer.ListBucketsAPI).Methods(http.MethodGet)
 	s3Api.Handle("/buckets", wrapWrite(h.adminServer.CreateBucket)).Methods(http.MethodPost)
 	s3Api.Handle("/buckets/{bucket}", wrapWrite(h.adminServer.DeleteBucket)).Methods(http.MethodDelete)
+	s3Api.Handle("/buckets/{bucket}/permissions", wrapWrite(h.adminServer.DeleteBucketPermissions)).Methods(http.MethodDelete)
 	s3Api.HandleFunc("/buckets/{bucket}", h.adminServer.ShowBucketDetails).Methods(http.MethodGet)
 	s3Api.HandleFunc("/buckets/{bucket}/lifecycle", h.adminServer.ShowBucketLifecycle).Methods(http.MethodGet)
 	s3Api.Handle("/buckets/{bucket}/lifecycle", wrapWrite(h.adminServer.UpdateBucketLifecycle)).Methods(http.MethodPut)

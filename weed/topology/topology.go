@@ -1138,12 +1138,13 @@ const fileIdCeilingStep = 1 << 20
 // past all of theirs; one drawn before is not, nor one drawn before a leader
 // change gave the ceiling up, and is dropped.
 func (t *Topology) nextFileId(count uint64) (uint64, error) {
-	if _, counted := t.Sequence.(*sequence.MemorySequencer); !counted {
+	_, counted := t.Sequence.(*sequence.MemorySequencer)
+	if count > math.MaxUint32 || !counted && count > sequence.MaxSnowflakeCount {
+		return 0, fmt.Errorf("cannot hand out %d file ids at once", count)
+	}
+	if !counted {
 		// ids made from the clock are not handed out twice
 		return t.Sequence.NextFileId(count), nil
-	}
-	if count > math.MaxUint32 {
-		return 0, fmt.Errorf("cannot hand out %d file ids at once", count)
 	}
 	for {
 		ceiling, own := t.fileIdCeiling.Load(), t.ownFileIdCeiling.Load()
@@ -1239,6 +1240,10 @@ const unrecordedFileIdMargin = 1 << 24
 // up, or read from a corrupt index, and following it would use the ids up.
 const fileIdLimit = 1 << 63
 
+// reservedFileIds is how many file ids are left below fileIdLimit whatever needle
+// id is reported: at a million a second they last for two thousand years.
+const reservedFileIds = 1 << 56
+
 // ReportMaxFileKey takes the largest needle id a volume server holds. One at
 // or past the recorded ceiling was handed out by a master that kept no record,
 // as the masters did before the ceiling existed, and so may others above it
@@ -1247,8 +1252,7 @@ const fileIdLimit = 1 << 63
 // recorded count: the one this master recorded since may already have passed
 // ids that a master in between, or before it took over, handed out.
 func (t *Topology) ReportMaxFileKey(reporter string, key uint64) {
-	// following one this close to the limit would leave no ids to hand out
-	if limit := uint64(fileIdLimit - unrecordedFileIdMargin - 2*fileIdCeilingStep); key >= limit {
+	if limit := uint64(fileIdLimit - reservedFileIds); key >= limit {
 		if prev, seen := t.ignoredFileKeys.Swap(reporter, key); !seen || prev.(uint64) != key {
 			glog.Warningf("ignore max file key %d reported by volume server %s: past %d, a needle id no master hands out", key, reporter, limit)
 		}
@@ -1748,9 +1752,12 @@ func (t *Topology) UnRegisterVolumeLayout(v storage.VolumeInfo, dn *DataNode) {
 	volumeLayout.UnRegisterVolume(&v, dn)
 	// Drop the series only after the last placement is gone. Deleting while
 	// another data node still holds v would hide under-replication until the
-	// next CollectDeadNodeAndFullVolumes cycle recreates the label.
-	if v.ReplicaPlacement.GetCopyCount() > 1 && len(t.Lookup(v.Collection, v.Id)) == 0 {
-		stats.MasterReplicaPlacementMismatch.DeleteLabelValues(v.Collection, v.Id.String())
+	// next CollectDeadNodeAndFullVolumes cycle recreates the label. The EC
+	// shards that Lookup finds for a volume without a collection do not count.
+	if v.ReplicaPlacement.GetCopyCount() > 1 {
+		if c, found := t.FindCollection(v.Collection); !found || len(c.Lookup(v.Id)) == 0 {
+			stats.MasterReplicaPlacementMismatch.DeleteLabelValues(v.Collection, v.Id.String())
+		}
 	}
 	if volumeLayout.isEmpty() {
 		t.DeleteLayout(v.Collection, v.ReplicaPlacement, v.Ttl, diskType)

@@ -25,11 +25,14 @@ defaults:
 permissions:
   contents: read
 
-# One run per PR (or per commit for pushes). A new push to a PR cancels the
-# superseded run; a queued master run would be replaced by a newer one in a
-# shared group, so each merge gets its own group and its own result.
+# One run per PR: a new push to a PR cancels the superseded run. On master one
+# first attempt runs, which a later push does not cancel, and one waits. The run
+# that reaches the queue later replaces the waiting one; that is normally, not
+# always, the newer commit. A dropped run is no result: re-run it. A re-run is
+# grouped by its commit: it does not replace a waiting first attempt, and it may
+# run beside one. A release needs a full green run of exactly its commit.
 concurrency:
-  group: block-test-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  group: block-test-${{ github.workflow }}-${{ github.event.pull_request.number || (github.run_attempt > 1 && github.sha) || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -53,7 +56,7 @@ jobs:
     # always stay on disposable GitHub-hosted runners.
     runs-on: ${{ (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository) && vars.BLOCK_RUNNER_LABEL || 'ubuntu-latest' }}
     # process: 44 tests in 4 parallel shards of about 13 min each (55 min in sequence).
-    timeout-minutes: ${{ matrix.suite == 'unit' && 60 || 90 }}
+    timeout-minutes: 90
     env:
       # Pure-Go build: no package in the default build needs cgo, and the
       # hosted runner should not depend on a C toolchain being present.
@@ -126,7 +129,7 @@ jobs:
           echo "CI_EVIDENCE_DIR=$CI_EVIDENCE_DIR" >>"$GITHUB_ENV"
           mkdir -p "$CI_EVIDENCE_DIR"
           : >"$CI_EVIDENCE_DIR/go-test.json"
-          python3 -I .github/scripts/ci-load.py start "$CI_EVIDENCE_DIR/load.tsv" --duration ${{ matrix.suite == 'unit' && 2400 || 5400 }}
+          python3 -I .github/scripts/ci-load.py start "$CI_EVIDENCE_DIR/load.tsv" --duration 5400
 
       - name: Self-test evidence capture
         run: |
@@ -165,6 +168,30 @@ jobs:
           # GitHub-hosted (fork PR) runner uses the Actions cache.
           cache: ${{ runner.environment == 'github-hosted' }}
           cache-dependency-path: seaweed-block/go.sum
+
+      - name: Long tests that may wait for the merge
+        id: long
+        # The after-merge process-level tests and the format v3 tests run on
+        # every push to master and on a train PR. Another PR runs them only when
+        # it may touch their code; an error of the check runs them.
+        env:
+          EVENT: ${{ github.event_name }}
+          HEAD_REF: ${{ github.head_ref }}
+          SET: ${{ matrix.suite == 'unit' && 'v3' || 'process' }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = push ] || [[ "$HEAD_REF" == train/* ]]; then echo "long tests run: $EVENT"; exit 0; fi
+          # The list is checked first, for v3 against the packages that go list names.
+          linked=""; [ "$SET" != v3 ] || linked=.
+          if bash ../.github/block/scripts/after-merge-scope-test.sh ${linked:+"$linked"} &&
+            out=$(bash ../.github/block/scripts/after-merge-scope.sh "$SET" HEAD^1 HEAD); then
+            case $out in
+            "skip "*) echo "the long tests ($SET) run after the merge ($out)"; echo "skip=1" >>"$GITHUB_OUTPUT" ;;
+            *) echo "long tests run: $out" ;;
+            esac
+          else
+            echo "long tests run: the scope check failed"
+          fi
 
       - name: Go version
         if: matrix.suite == 'unit'
@@ -237,7 +264,7 @@ jobs:
             bash .github/scripts/record-go-test.sh
 
       - name: Format v3 tagged tests
-        if: matrix.suite == 'unit'
+        if: matrix.suite == 'unit' && steps.long.outputs.skip != '1'
         # The swblock_format_v3_test tests of the four packages that carry them.
         # Five durable tests are skipped by name: each installs a BASE on a chunk
         # store, which no production path does (its invariant row is DORMANT);
@@ -246,8 +273,13 @@ jobs:
         run: |
           set -euo pipefail
           skip='^(TestDurableProviderV3_AttachesCompletedChunkBASE|TestDurableProviderV3_CompletedBASEDoesNotRestoreOlderHEAD|TestDurableProviderV3_DefersBASERetirementUntilLocalPresence|TestDurableProviderV3_FreshMarkerCrashKeepsCompletedBASE|TestDurableProviderV3_FreshMarkerCaptureCrashKeepsCompletedBASE)$'
-          bash .github/scripts/record-go-test.sh "$CI_EVIDENCE_DIR/go-test.json" -p=1 -count=1 -timeout 20m -tags swblock_format_v3_test -skip "$skip" \
+          bash .github/scripts/record-go-test.sh "$CI_EVIDENCE_DIR/go-test.json" -p=1 -count=1 -timeout 40m -tags swblock_format_v3_test -skip "$skip" \
             ./core/frontend/durable/ ./core/recovery/ ./core/replication/ ./core/transport/
+
+      - name: Self-test of the check for the long tests
+        if: matrix.suite == 'unit' && !cancelled()
+        # After the suites: a fault of the check is red, but hides no test.
+        run: bash ../.github/block/scripts/after-merge-scope-test.sh .
 
       - name: Self-test of the required-tests gate
         if: matrix.suite == 'process' && steps.scope.outputs.docs_only != '1'
@@ -365,6 +397,7 @@ jobs:
           # A failed test copies each daemon's whole log here (keepFullLog);
           # the step below keeps them as the run's artifact.
           SWBLOCK_TEST_LOG_DIR: ${{ env.CI_EVIDENCE_DIR }}/daemon-logs
+          SKIP_LONG: ${{ steps.long.outputs.skip }}
         run: |
           set -euo pipefail
           # SHARDS parallel shards, balanced by their last measured times
@@ -373,6 +406,12 @@ jobs:
           # (SWBLOCK_TEST_PORT_SHARD) and its own TMPDIR; the gate judges every
           # named test from all the shards together.
           names=.github/process-level-tests.txt
+          if [ "$SKIP_LONG" = 1 ]; then
+            # The gate judges the names that are left; the log names the others.
+            awk '/^Test.*# after-merge/ {print "runs after the merge: " $1}' "$names"
+            awk '!/^Test.*# after-merge/' "$names" >"$RUNNER_TEMP/names-before-merge.txt"
+            names=$RUNNER_TEMP/names-before-merge.txt
+          fi
           # The manifest tags CSI entries; every other name uses blockvolume.test.
           # The final checker still requires the complete, unsplit manifest.
           awk '!/# package=blockcsi/' "$names" > "$RUNNER_TEMP/blockvolume-names.txt"

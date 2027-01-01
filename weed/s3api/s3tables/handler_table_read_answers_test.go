@@ -134,14 +134,14 @@ func TestTableReadAnswers(t *testing.T) {
 			"corrupt table status": ok, "table policy": ok,
 			"corrupt bucket metadata and table tags": internal("failed to unmarshal bucket metadata"),
 			"corrupt table and bucket tags":          internal(notObjectMsg)}},
-		// A table without a policy has nothing to answer, whatever the bucket
-		// holds.
+		// That a table has no policy is told after the authorization, which
+		// reads the tags of the table and of its bucket.
 		{"GetTablePolicy", func(r target) interface{} {
 			return &GetTablePolicyRequest{TableBucketARN: r.arn, Namespace: []string{r.namespace}, Name: r.name}
 		}, map[string]answer{"no bucket": noTable, "no table": noTable, "intact": noPolicy,
-			"no bucket metadata": noPolicy, "corrupt bucket tags": noPolicy, "no table metadata": noTable,
+			"no bucket metadata": noPolicy, "corrupt bucket tags": internal(truncatedMsg), "no table metadata": noTable,
 			"corrupt table metadata": internal("failed to unmarshal table metadata"),
-			"corrupt table tags":     noPolicy, "table policy": ok,
+			"corrupt table tags":     internal(notObjectMsg), "table policy": ok,
 			"table policy, corrupt bucket tags":           internal(truncatedMsg),
 			"table policy, corrupt table and bucket tags": internal(truncatedMsg)}},
 		{"GetTableMaintenanceConfiguration", func(r target) interface{} {

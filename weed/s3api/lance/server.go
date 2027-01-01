@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	jwt "github.com/golang-jwt/jwt/v5"
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -77,6 +78,9 @@ func NewServer(filerClient FilerClient, authenticator S3Authenticator) *Server {
 	// open, so an authenticated caller still passes the normal permission check.
 	if authenticator != nil {
 		manager.SetDefaultAllow(authenticator.DefaultAllow())
+	}
+	if checker, ok := authenticator.(s3tables.SharedPrincipalChecker); ok {
+		manager.SetSharedPrincipalChecker(checker.SharesCatalogPrincipal)
 	}
 	if evaluator, ok := authenticator.(s3tables.IAMPolicyEvaluator); ok {
 		manager.SetIAMPolicyEvaluator(evaluator)
@@ -193,6 +197,14 @@ func (s *Server) authEnabled() bool {
 	return s.authenticator == nil || s.authenticator.AuthEnabled()
 }
 
+// recordTokenExpiration tells a vendor of credentials when the verified token
+// of the request expires.
+func recordTokenExpiration(r *http.Request, expiresAt *jwt.NumericDate) {
+	if expiresAt != nil {
+		s3_constants.RecordCatalogTokenExpiration(r.Context(), expiresAt.Unix())
+	}
+}
+
 // Auth authenticates the caller and puts the identity in the request context.
 // Lance clients authenticate the catalog with a Bearer token or an x-api-key
 // header; the S3 authenticator stays for callers that can SigV4-sign. A
@@ -201,6 +213,7 @@ func (s *Server) authEnabled() bool {
 // signing key, and the catalog is read on its behalf by the trusted manager.
 func (s *Server) Auth(handler http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		handler := s3tables.AbortWhenIdentityGone(s.authenticator, handler)
 		r = r.WithContext(s3tables.WithCaller(r.Context(), r))
 		if s.hasClusterToken(r) {
 			r = r.WithContext(withTrustedCaller(r.Context()))
@@ -215,6 +228,7 @@ func (s *Server) Auth(handler http.HandlerFunc) http.HandlerFunc {
 		// different error that clients cannot act on.
 		// The auth scheme is case-insensitive (RFC 7235).
 		if s.authEnabled() && strings.HasPrefix(strings.ToLower(r.Header.Get("Authorization")), "bearer ") {
+			r = s3_constants.EnsureIdentityHolder(r)
 			if identityName, identity, accessKey, secretKey, ok := s.authenticateBearerKey(r); ok {
 				ctx := r.Context()
 				ctx = s3_constants.SetIdentityNameInContext(ctx, identityName)
@@ -281,6 +295,10 @@ func (s *Server) Auth(handler http.HandlerFunc) http.HandlerFunc {
 			}
 			if identity != nil {
 				ctx = s3_constants.SetIdentityInContext(ctx, identity)
+			}
+			// Without authentication nobody has looked at the token.
+			if s.authEnabled() {
+				ctx = s3tables.WithCallerSession(ctx, r)
 			}
 			r = r.WithContext(ctx)
 		}

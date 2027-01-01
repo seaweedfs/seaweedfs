@@ -22,6 +22,7 @@ import (
 //	fh, fhs, counter            crosses: fhs are the ids the kernel holds, one per open, and counter
 //	                            their number. fh is the id of the first open and keys the handle's
 //	                            lock for as long as the handle lives, also once that open is closed.
+//	appendLost                  crosses with the opens that it names.
 //	inode                       crosses.
 //	entry                       crosses (filer_pb.Entry); the chunk group over it is rebuilt without
 //	                            any RPC, a manifest chunk is resolved lazily (chunkViewStale).
@@ -37,7 +38,7 @@ import (
 //	contentType                 crosses: the mime the next flush stamps.
 //	sinceBase                   crosses its scalars (truncatedTo, rewrote) when it still marks the
 //	                            current base; empty of failed-flush folds, sent chunks and sent
-//	                            entries. grew does not cross: a truncate makes the handle dirty,
+//	                            entries. grew and those of the ACL do not cross: they make the handle dirty,
 //	                            and a dirty handle does not cross (an unlinked file's never flushes).
 //	sseStage, sseWriteErr       empty: local encrypted pages and failed sequences cannot cross.
 //	sseCreate                   empty: only the creator knows the exact revision it can roll back.
@@ -48,6 +49,10 @@ import (
 //	dirtyPages                  empty: unflushed data cannot be carried; a new page writer is built.
 //	appendUnsettled             empty: an append of unknown outcome is settled by this process first.
 //	appendKept                  dropped: it names the record of a dirty handle, which does not cross.
+//	stream                      crosses its to and same, unless openedToAppend is set: the next append
+//	                            begins anew then. The rest speaks for unpublished content.
+//	openedToAppend              dropped with it.
+//	unusedChunks                dropped: a dirty handle has them, which does not cross.
 //	nonAppendWrite              crosses as appends_only, its negation, so an absent word (an older
 //	                            sender) reads as set: not known, the ordinary flush.
 //	interruptedCopy             dropped: it only speaks for the handle's unpublished content, and a dirty
@@ -70,7 +75,6 @@ import (
 //	wfs, entryLock, remoteInstallMu, pageWrites, givenUp, attrChanges, mirrorFile
 //	                            rebuilt: process-local; the counters only compare against themselves.
 //	openedToWrite               rebuilt: as if opened now, when a flush does not follow a rename.
-//	opensToWrite                dropped: counts requests under way.
 //	dirSaved                    dropped: the export is refused while a directory's times are still to
 //	                            be saved, so a flush after it has nothing to wait for.
 //	takenOver                   rebuilt: set on import.
@@ -211,8 +215,11 @@ func (wfs *WFS) exportFileHandles(e *handoverEncoder, handles []*FileHandle) err
 			AppendsOnly:         !fh.nonAppendWrite,
 			RenamedTsNs:         fh.renamedTsNs.Load(),
 		}
+		if !fh.openedToAppend.Load() {
+			rec.AppendedTo, rec.AppendedSame, rec.AppendedApart = fh.stream.to, fh.stream.same, fh.stream.apart
+		}
 		for id, appendMode := range fh.fhs {
-			rec.Opens = append(rec.Opens, &hpb.OpenFh{Fh: uint64(id), Append: appendMode})
+			rec.Opens = append(rec.Opens, &hpb.OpenFh{Fh: uint64(id), Append: appendMode, AppendLost: fh.appendLost[id]})
 		}
 		slices.SortFunc(rec.Opens, func(a, b *hpb.OpenFh) int { return compareU64(a.Fh, b.Fh) })
 		fh.entry.RLock()
@@ -366,6 +373,12 @@ func (wfs *WFS) restoreFileHandle(rec *hpb.FileHandle) *FileHandle {
 	for _, o := range rec.Opens {
 		fh.fhs[FileHandleId(o.Fh)] = o.Append
 		fh.takenOver[FileHandleId(o.Fh)] = true
+		if o.AppendLost {
+			if fh.appendLost == nil {
+				fh.appendLost = make(map[FileHandleId]bool)
+			}
+			fh.appendLost[FileHandleId(o.Fh)] = true
+		}
 	}
 	if rec.SavedName != "" {
 		saved := util.FullPath(rec.SavedDir).Child(rec.SavedName)
@@ -384,6 +397,7 @@ func (wfs *WFS) restoreFileHandle(rec *hpb.FileHandle) *FileHandle {
 	// Only a positive word keeps the append path: a record without it does
 	// not say which writes were appends.
 	fh.nonAppendWrite = !rec.AppendsOnly
+	fh.stream = appendStream{to: rec.AppendedTo, same: rec.AppendedSame, apart: rec.AppendedApart}
 	fh.entryVersionTsNs.Store(rec.VersionTsNs)
 	fh.entryVersionSignature.Store(rec.VersionSignature)
 	fh.renamedTsNs.Store(rec.RenamedTsNs)

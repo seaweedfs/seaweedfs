@@ -21,6 +21,33 @@ func TestDefaultUpsertQueryIsConflictSafe(t *testing.T) {
 	}
 }
 
+// A configured upsert changes no row of another directory either.
+func TestResolveUpsertQuery(t *testing.T) {
+	const (
+		columns = ` (dirhash,name,directory,meta) VALUES($1,$2,$3,$4) ON CONFLICT (dirhash,name) `
+		update  = columns + `DO UPDATE SET directory=EXCLUDED.directory, meta=EXCLUDED.meta`
+	)
+	for query, want := range map[string]string{
+		"":                                     DefaultUpsertQuery,
+		`INSERT INTO "%[1]s"` + update + ";\n": `INSERT INTO "%[1]s" AS t` + update + ` WHERE t.directory=EXCLUDED.directory`,
+		"\n  INSERT INTO \"%[1]s\" (dirhash, name, directory, meta)\n    VALUES($1, $2, $3, $4)\n    ON CONFLICT (dirhash, name) DO UPDATE SET\n      directory=EXCLUDED.directory,\n      meta=EXCLUDED.meta\n": "\n  INSERT INTO \"%[1]s\" AS t (dirhash, name, directory, meta)\n    VALUES($1, $2, $3, $4)\n    ON CONFLICT (dirhash, name) DO UPDATE SET\n      directory=EXCLUDED.directory,\n      meta=EXCLUDED.meta\n WHERE t.directory=EXCLUDED.directory",
+		`INSERT INTO "%s" AS t` + update:                    DefaultUpsertQuery,
+		`INSERT INTO "%s"` + update + `, updated = NOW()`:   `INSERT INTO "%s" AS t` + update + `, updated = NOW() WHERE t.directory=EXCLUDED.directory`,
+		`INSERT INTO "%s"` + update + `, updated = DEFAULT`: DefaultUpsertQuery,
+		`INSERT INTO "%s"` + update + ` WHERE true`:         DefaultUpsertQuery,
+		`INSERT INTO "%s"` + update + ` -- all`:             DefaultUpsertQuery,
+		`INSERT INTO "%s"` + columns + `DO NOTHING`:         DefaultUpsertQuery,
+		`UPSERT INTO "%s" VALUES($1,$2,$3,$4)`:              DefaultUpsertQuery,
+	} {
+		if got := ResolveUpsertQuery(query, true); got != want {
+			t.Errorf("ResolveUpsertQuery(%q) =\n%s, want\n%s", query, got, want)
+		}
+		if got := ResolveUpsertQuery(query, false); got != "" {
+			t.Errorf("ResolveUpsertQuery(%q) without upserts = %q", query, got)
+		}
+	}
+}
+
 func TestDefaultCreateTableQueryRendersValidSql(t *testing.T) {
 	gen := &SqlGenPostgres{CreateTableSqlTemplate: DefaultCreateTableQuery}
 	got := gen.GetSqlCreateTable("filemeta")

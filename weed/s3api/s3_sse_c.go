@@ -244,6 +244,9 @@ func CreateSSECDecryptedReaderWithOffset(r io.Reader, customerKey *SSECustomerKe
 	if customerKey == nil {
 		return r, nil
 	}
+	if err := ValidateIV(iv, "IV"); err != nil {
+		return nil, err
+	}
 
 	// Create AES cipher
 	block, err := aes.NewCipher(customerKey.Key)

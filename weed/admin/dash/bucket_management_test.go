@@ -1,6 +1,7 @@
 package dash
 
 import (
+	"cmp"
 	"context"
 	"net"
 	"testing"
@@ -19,8 +20,10 @@ import (
 // path unless it is exclusive.
 type bucketTestFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
+	buckets string // the folder of the buckets, /buckets if empty
 	entries map[string]*filer_pb.Entry
 	creates []string
+	deletes []*filer_pb.DeleteEntryRequest
 }
 
 func (f *bucketTestFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -40,8 +43,13 @@ func (f *bucketTestFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEnt
 	return &filer_pb.CreateEntryResponse{}, nil
 }
 
+func (f *bucketTestFiler) DeleteEntry(_ context.Context, req *filer_pb.DeleteEntryRequest) (*filer_pb.DeleteEntryResponse, error) {
+	f.deletes = append(f.deletes, req)
+	return &filer_pb.DeleteEntryResponse{}, nil
+}
+
 func (f *bucketTestFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
-	return &filer_pb.GetFilerConfigurationResponse{DirBuckets: "/buckets"}, nil
+	return &filer_pb.GetFilerConfigurationResponse{DirBuckets: cmp.Or(f.buckets, "/buckets")}, nil
 }
 
 func newBucketTestAdmin(t *testing.T, filer *bucketTestFiler) *AdminServer {
@@ -92,4 +100,14 @@ func TestCreateBucketRefusesABucketsPathThatIsAFile(t *testing.T) {
 	assert.Contains(t, err.Error(), "/buckets is not a directory")
 	assert.Same(t, file, filer.entries["//buckets"])
 	assert.Empty(t, filer.creates)
+}
+
+// The filer keeps a collection that other paths use, and then frees the
+// bucket's own data only when asked to.
+func TestDeleteBucketDeletesItsData(t *testing.T) {
+	filer := &bucketTestFiler{entries: map[string]*filer_pb.Entry{"/buckets/b": {Name: "b", IsDirectory: true}}}
+	require.NoError(t, newBucketTestAdmin(t, filer).DeleteS3Bucket("b"))
+	require.Len(t, filer.deletes, 1)
+	require.True(t, filer.deletes[0].IsDeleteData)
+	require.True(t, filer.deletes[0].RefuseObjectLocked)
 }

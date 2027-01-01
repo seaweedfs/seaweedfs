@@ -80,6 +80,43 @@ func TestGrpcDialFallsBackToTcpWhenLocalSocketIsMissing(t *testing.T) {
 	checkGrpcHealth(t, net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
 }
 
+func TestGrpcDialUsesOnlyASocketOfThisProcess(t *testing.T) {
+	isolateLocalGrpcSockets(t)
+	_, port := startHealthGrpcServer(t)
+	dir := localSocketDir(t)
+	other, err := net.Listen("unix", filepath.Join(dir, "other.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	dialed := make(chan struct{}, 1)
+	go func() {
+		for {
+			conn, err := other.Accept()
+			if err != nil {
+				return
+			}
+			conn.Close()
+			select {
+			case dialed <- struct{}{}:
+			default:
+			}
+		}
+	}()
+	socketPath := filepath.Join(dir, "filer.sock")
+	if err := os.Symlink(other.Addr().String(), socketPath); err != nil {
+		t.Fatal(err)
+	}
+	RegisterLocalGrpcSocket("127.0.0.1", port, socketPath)
+
+	checkGrpcHealth(t, net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	select {
+	case <-dialed:
+		t.Fatal("dialed what the path links to")
+	default:
+	}
+}
+
 func TestServeGrpcOnLocalSocketRecreatesRemovedSocket(t *testing.T) {
 	isolateLocalGrpcSockets(t)
 	prevInterval := localSocketCheckInterval

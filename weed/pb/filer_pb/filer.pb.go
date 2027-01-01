@@ -90,6 +90,7 @@ const (
 	FilerError_LOCK_NOT_HELD         FilerError = 9  // lock_token does not hold lock_name
 	FilerError_STORE_NOT_SHARED      FilerError = 10 // a lock_name write while a lock ring peer may run on another store
 	FilerError_BUCKET_NAME_TAKEN     FilerError = 11 // a bucket whose name another filer group has
+	FilerError_BUCKET_DELETED        FilerError = 12 // the bucket was deleted while the write waited
 )
 
 // Enum value maps for FilerError.
@@ -107,6 +108,7 @@ var (
 		9:  "LOCK_NOT_HELD",
 		10: "STORE_NOT_SHARED",
 		11: "BUCKET_NAME_TAKEN",
+		12: "BUCKET_DELETED",
 	}
 	FilerError_value = map[string]int32{
 		"OK":                    0,
@@ -121,6 +123,7 @@ var (
 		"LOCK_NOT_HELD":         9,
 		"STORE_NOT_SHARED":      10,
 		"BUCKET_NAME_TAKEN":     11,
+		"BUCKET_DELETED":        12,
 	}
 )
 
@@ -2501,7 +2504,17 @@ type PosixLockRequest struct {
 	// cooling_probe marks a dual-read a new owner sends to the previous owner
 	// during a ring change, so the previous owner answers from local state
 	// without itself cooling-off (no recursion).
-	CoolingProbe  bool `protobuf:"varint,6,opt,name=cooling_probe,json=coolingProbe,proto3" json:"cooling_probe,omitempty"`
+	CoolingProbe bool `protobuf:"varint,6,opt,name=cooling_probe,json=coolingProbe,proto3" json:"cooling_probe,omitempty"`
+	// leased says that the session re-asserts every lock it holds, well within
+	// the lease, by KEEP_ALIVE with locks. So a key it no longer names is no longer
+	// held, even while it renews others: its release got lost, or the mount died
+	// before its first renewal. Without it, a session's lease is one for all its
+	// keys, and starts with the first renewal.
+	Leased bool `protobuf:"varint,7,opt,name=leased,proto3" json:"leased,omitempty"`
+	// round names the round of renewals that a KEEP_ALIVE of a leased session belongs
+	// to, and increases from one to the next. A key's lease lasts until whole rounds
+	// left it out, however long they take.
+	Round         int64 `protobuf:"varint,8,opt,name=round,proto3" json:"round,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2576,6 +2589,20 @@ func (x *PosixLockRequest) GetCoolingProbe() bool {
 		return x.CoolingProbe
 	}
 	return false
+}
+
+func (x *PosixLockRequest) GetLeased() bool {
+	if x != nil {
+		return x.Leased
+	}
+	return false
+}
+
+func (x *PosixLockRequest) GetRound() int64 {
+	if x != nil {
+		return x.Round
+	}
+	return 0
 }
 
 type PosixLockResponse struct {
@@ -3482,8 +3509,14 @@ type AppendToEntryRequest struct {
 	// resend_checked in the reply.
 	ResendChunks      []*FileChunk `protobuf:"bytes,9,rep,name=resend_chunks,json=resendChunks,proto3" json:"resend_chunks,omitempty"`
 	ResendBaseFileIds []string     `protobuf:"bytes,10,rep,name=resend_base_file_ids,json=resendBaseFileIds,proto3" json:"resend_base_file_ids,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// Refuse the append, storing nothing, with OutOfRange unless the file ends
+	// at this offset, where the first of the chunks goes. Those of the chunks
+	// that an earlier send has stored do not count as the file's. An earlier
+	// filer does not know the field and appends at the end that it finds: the
+	// entry in its reply has where that was.
+	ExpectedOffset *uint64 `protobuf:"varint,11,opt,name=expected_offset,json=expectedOffset,proto3,oneof" json:"expected_offset,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *AppendToEntryRequest) Reset() {
@@ -3586,6 +3619,13 @@ func (x *AppendToEntryRequest) GetResendBaseFileIds() []string {
 	return nil
 }
 
+func (x *AppendToEntryRequest) GetExpectedOffset() uint64 {
+	if x != nil && x.ExpectedOffset != nil {
+		return *x.ExpectedOffset
+	}
+	return 0
+}
+
 type AppendToEntryResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Set when the filer checked must_exist and expected_inode.
@@ -3685,8 +3725,13 @@ type DeleteEntryRequest struct {
 	IsMoved          bool              `protobuf:"varint,13,opt,name=is_moved,json=isMoved,proto3" json:"is_moved,omitempty"`   // set on a forwarded request so the owner applies it locally
 	LockName         string            `protobuf:"bytes,14,opt,name=lock_name,json=lockName,proto3" json:"lock_name,omitempty"` // see UpdateEntryRequest.lock_name
 	LockToken        string            `protobuf:"bytes,15,opt,name=lock_token,json=lockToken,proto3" json:"lock_token,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// Fail with FailedPrecondition, before anything is deleted, if the entry or,
+	// in a recursive delete, one below it is under S3 Object Lock or, unless
+	// is_from_other_cluster is set, write-once by a rule of filer.conf. Checked
+	// under the filer's per-path lock.
+	RefuseObjectLocked bool `protobuf:"varint,16,opt,name=refuse_object_locked,json=refuseObjectLocked,proto3" json:"refuse_object_locked,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *DeleteEntryRequest) Reset() {
@@ -3817,6 +3862,13 @@ func (x *DeleteEntryRequest) GetLockToken() string {
 	return ""
 }
 
+func (x *DeleteEntryRequest) GetRefuseObjectLocked() bool {
+	if x != nil {
+		return x.RefuseObjectLocked
+	}
+	return false
+}
+
 type DeleteEntryResponse struct {
 	state         protoimpl.MessageState     `protogen:"open.v1"`
 	Error         string                     `protobuf:"bytes,1,opt,name=error,proto3" json:"error,omitempty"`
@@ -3880,13 +3932,19 @@ type AtomicRenameEntryRequest struct {
 	// already exists. Lets a caller that authorized the rename without delete
 	// access on an absent target stay safe if one is created concurrently.
 	FailIfTargetExists bool `protobuf:"varint,6,opt,name=fail_if_target_exists,json=failIfTargetExists,proto3" json:"fail_if_target_exists,omitempty"`
+	// When true, the rename fails with FailedPrecondition, before anything moves,
+	// if the source is a directory. Creating an entry below a file turns it into one.
+	FailIfSourceIsDirectory bool `protobuf:"varint,11,opt,name=fail_if_source_is_directory,json=failIfSourceIsDirectory,proto3" json:"fail_if_source_is_directory,omitempty"`
 	// Set on a rename forwarded to the source's write owner, so it is not
 	// forwarded again.
-	IsMoved       bool   `protobuf:"varint,7,opt,name=is_moved,json=isMoved,proto3" json:"is_moved,omitempty"`
-	LockName      string `protobuf:"bytes,8,opt,name=lock_name,json=lockName,proto3" json:"lock_name,omitempty"` // see UpdateEntryRequest.lock_name
-	LockToken     string `protobuf:"bytes,9,opt,name=lock_token,json=lockToken,proto3" json:"lock_token,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	IsMoved   bool   `protobuf:"varint,7,opt,name=is_moved,json=isMoved,proto3" json:"is_moved,omitempty"`
+	LockName  string `protobuf:"bytes,8,opt,name=lock_name,json=lockName,proto3" json:"lock_name,omitempty"` // see UpdateEntryRequest.lock_name
+	LockToken string `protobuf:"bytes,9,opt,name=lock_token,json=lockToken,proto3" json:"lock_token,omitempty"`
+	// Fail with FailedPrecondition, before anything moves, if the source, an
+	// entry below it or the target is under S3 Object Lock or write-once.
+	RefuseObjectLocked bool `protobuf:"varint,10,opt,name=refuse_object_locked,json=refuseObjectLocked,proto3" json:"refuse_object_locked,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *AtomicRenameEntryRequest) Reset() {
@@ -3961,6 +4019,13 @@ func (x *AtomicRenameEntryRequest) GetFailIfTargetExists() bool {
 	return false
 }
 
+func (x *AtomicRenameEntryRequest) GetFailIfSourceIsDirectory() bool {
+	if x != nil {
+		return x.FailIfSourceIsDirectory
+	}
+	return false
+}
+
 func (x *AtomicRenameEntryRequest) GetIsMoved() bool {
 	if x != nil {
 		return x.IsMoved
@@ -3980,6 +4045,13 @@ func (x *AtomicRenameEntryRequest) GetLockToken() string {
 		return x.LockToken
 	}
 	return ""
+}
+
+func (x *AtomicRenameEntryRequest) GetRefuseObjectLocked() bool {
+	if x != nil {
+		return x.RefuseObjectLocked
+	}
+	return false
 }
 
 type AtomicRenameEntryResponse struct {
@@ -8749,9 +8821,11 @@ type FilerConf_PathConf struct {
 	WormRetentionTimeSeconds uint64 `protobuf:"varint,16,opt,name=worm_retention_time_seconds,json=wormRetentionTimeSeconds,proto3" json:"worm_retention_time_seconds,omitempty"`
 	// how many copies of the bucket, besides its owner filer, have a change
 	// before it is answered; unset inherits from the enclosing path rule
-	FilerCopies   *uint32 `protobuf:"varint,17,opt,name=filer_copies,json=filerCopies,proto3,oneof" json:"filer_copies,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	FilerCopies *uint32 `protobuf:"varint,17,opt,name=filer_copies,json=filerCopies,proto3,oneof" json:"filer_copies,omitempty"`
+	// read_only was set with fs.configure: bucket quotas do not clear it
+	ReadOnlyLocked bool `protobuf:"varint,18,opt,name=read_only_locked,json=readOnlyLocked,proto3" json:"read_only_locked,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *FilerConf_PathConf) Reset() {
@@ -8901,6 +8975,13 @@ func (x *FilerConf_PathConf) GetFilerCopies() uint32 {
 		return *x.FilerCopies
 	}
 	return 0
+}
+
+func (x *FilerConf_PathConf) GetReadOnlyLocked() bool {
+	if x != nil {
+		return x.ReadOnlyLocked
+	}
+	return false
 }
 
 var File_filer_proto protoreflect.FileDescriptor
@@ -9174,14 +9255,16 @@ const file_filer_proto_rawDesc = "" +
 	"\x03sid\x18\x04 \x01(\x04R\x03sid\x12\x14\n" +
 	"\x05owner\x18\x05 \x01(\x04R\x05owner\x12\x10\n" +
 	"\x03pid\x18\x06 \x01(\rR\x03pid\x12\x19\n" +
-	"\bis_flock\x18\a \x01(\bR\aisFlock\"\xe9\x01\n" +
+	"\bis_flock\x18\a \x01(\bR\aisFlock\"\x97\x02\n" +
 	"\x10PosixLockRequest\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x19\n" +
 	"\bis_moved\x18\x02 \x01(\bR\aisMoved\x12%\n" +
 	"\x02op\x18\x03 \x01(\x0e2\x15.filer_pb.PosixLockOpR\x02op\x12,\n" +
 	"\x04lock\x18\x04 \x01(\v2\x18.filer_pb.PosixLockRangeR\x04lock\x12.\n" +
 	"\x05locks\x18\x05 \x03(\v2\x18.filer_pb.PosixLockRangeR\x05locks\x12#\n" +
-	"\rcooling_probe\x18\x06 \x01(\bR\fcoolingProbe\"\x86\x01\n" +
+	"\rcooling_probe\x18\x06 \x01(\bR\fcoolingProbe\x12\x16\n" +
+	"\x06leased\x18\a \x01(\bR\x06leased\x12\x14\n" +
+	"\x05round\x18\b \x01(\x03R\x05round\"\x86\x01\n" +
 	"\x11PosixLockResponse\x12\x18\n" +
 	"\agranted\x18\x01 \x01(\bR\agranted\x12!\n" +
 	"\fhas_conflict\x18\x02 \x01(\bR\vhasConflict\x124\n" +
@@ -9259,7 +9342,7 @@ const file_filer_proto_rawDesc = "" +
 	"\x0fclient_atime_ns\x18\x03 \x01(\x03R\rclientAtimeNs\"a\n" +
 	"\x17TouchAccessTimeResponse\x12,\n" +
 	"\x12persisted_atime_ns\x18\x01 \x01(\x03R\x10persistedAtimeNs\x12\x18\n" +
-	"\aupdated\x18\x02 \x01(\bR\aupdated\"\xf8\x03\n" +
+	"\aupdated\x18\x02 \x01(\bR\aupdated\"\xba\x04\n" +
 	"\x14AppendToEntryRequest\x12\x1c\n" +
 	"\tdirectory\x18\x01 \x01(\tR\tdirectory\x12\x1d\n" +
 	"\n" +
@@ -9276,16 +9359,18 @@ const file_filer_proto_rawDesc = "" +
 	"signatures\x128\n" +
 	"\rresend_chunks\x18\t \x03(\v2\x13.filer_pb.FileChunkR\fresendChunks\x12/\n" +
 	"\x14resend_base_file_ids\x18\n" +
-	" \x03(\tR\x11resendBaseFileIds\x1a<\n" +
+	" \x03(\tR\x11resendBaseFileIds\x12,\n" +
+	"\x0fexpected_offset\x18\v \x01(\x04H\x00R\x0eexpectedOffset\x88\x01\x01\x1a<\n" +
 	"\x0eChunkAuthEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xd5\x01\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x12\n" +
+	"\x10_expected_offset\"\xd5\x01\n" +
 	"\x15AppendToEntryResponse\x12-\n" +
 	"\x12conditions_checked\x18\x01 \x01(\bR\x11conditionsChecked\x12\x1a\n" +
 	"\tlog_ts_ns\x18\x02 \x01(\x03R\alogTsNs\x12%\n" +
 	"\x0eresend_checked\x18\x03 \x01(\bR\rresendChecked\x12%\n" +
 	"\x05entry\x18\x04 \x01(\v2\x0f.filer_pb.EntryR\x05entry\x12#\n" +
-	"\rlog_signature\x18\x05 \x01(\x05R\flogSignature\"\xae\x05\n" +
+	"\rlog_signature\x18\x05 \x01(\x05R\flogSignature\"\xe0\x05\n" +
 	"\x12DeleteEntryRequest\x12\x1c\n" +
 	"\tdirectory\x18\x01 \x01(\tR\tdirectory\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12$\n" +
@@ -9304,13 +9389,14 @@ const file_filer_proto_rawDesc = "" +
 	"\bis_moved\x18\r \x01(\bR\aisMoved\x12\x1b\n" +
 	"\tlock_name\x18\x0e \x01(\tR\blockName\x12\x1d\n" +
 	"\n" +
-	"lock_token\x18\x0f \x01(\tR\tlockToken\x1aC\n" +
+	"lock_token\x18\x0f \x01(\tR\tlockToken\x120\n" +
+	"\x14refuse_object_locked\x18\x10 \x01(\bR\x12refuseObjectLocked\x1aC\n" +
 	"\x15ExpectedExtendedEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\fR\x05value:\x028\x01\"w\n" +
 	"\x13DeleteEntryResponse\x12\x14\n" +
 	"\x05error\x18\x01 \x01(\tR\x05error\x12J\n" +
-	"\x0emetadata_event\x18\x02 \x01(\v2#.filer_pb.SubscribeMetadataResponseR\rmetadataEvent\"\xc4\x02\n" +
+	"\x0emetadata_event\x18\x02 \x01(\v2#.filer_pb.SubscribeMetadataResponseR\rmetadataEvent\"\xb4\x03\n" +
 	"\x18AtomicRenameEntryRequest\x12#\n" +
 	"\rold_directory\x18\x01 \x01(\tR\foldDirectory\x12\x19\n" +
 	"\bold_name\x18\x02 \x01(\tR\aoldName\x12#\n" +
@@ -9319,11 +9405,14 @@ const file_filer_proto_rawDesc = "" +
 	"\n" +
 	"signatures\x18\x05 \x03(\x05R\n" +
 	"signatures\x121\n" +
-	"\x15fail_if_target_exists\x18\x06 \x01(\bR\x12failIfTargetExists\x12\x19\n" +
+	"\x15fail_if_target_exists\x18\x06 \x01(\bR\x12failIfTargetExists\x12<\n" +
+	"\x1bfail_if_source_is_directory\x18\v \x01(\bR\x17failIfSourceIsDirectory\x12\x19\n" +
 	"\bis_moved\x18\a \x01(\bR\aisMoved\x12\x1b\n" +
 	"\tlock_name\x18\b \x01(\tR\blockName\x12\x1d\n" +
 	"\n" +
-	"lock_token\x18\t \x01(\tR\tlockToken\"0\n" +
+	"lock_token\x18\t \x01(\tR\tlockToken\x120\n" +
+	"\x14refuse_object_locked\x18\n" +
+	" \x01(\bR\x12refuseObjectLocked\"0\n" +
 	"\x19AtomicRenameEntryResponse\x12\x13\n" +
 	"\x05ts_ns\x18\x01 \x01(\x03R\x04tsNs\"\xc4\x02\n" +
 	"\x18StreamRenameEntryRequest\x12#\n" +
@@ -9539,10 +9628,10 @@ const file_filer_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\fR\x05value\x12\x1c\n" +
 	"\tdirectory\x18\x03 \x01(\tR\tdirectory\"%\n" +
 	"\rKvPutResponse\x12\x14\n" +
-	"\x05error\x18\x01 \x01(\tR\x05error\"\x88\x06\n" +
+	"\x05error\x18\x01 \x01(\tR\x05error\"\xb2\x06\n" +
 	"\tFilerConf\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\x05R\aversion\x12:\n" +
-	"\tlocations\x18\x02 \x03(\v2\x1c.filer_pb.FilerConf.PathConfR\tlocations\x1a\xa4\x05\n" +
+	"\tlocations\x18\x02 \x03(\v2\x1c.filer_pb.FilerConf.PathConfR\tlocations\x1a\xce\x05\n" +
 	"\bPathConf\x12'\n" +
 	"\x0flocation_prefix\x18\x01 \x01(\tR\x0elocationPrefix\x12\x1e\n" +
 	"\n" +
@@ -9564,7 +9653,8 @@ const file_filer_proto_rawDesc = "" +
 	"\x04worm\x18\x0e \x01(\bH\x01R\x04worm\x88\x01\x01\x129\n" +
 	"\x19worm_grace_period_seconds\x18\x0f \x01(\x04R\x16wormGracePeriodSeconds\x12=\n" +
 	"\x1bworm_retention_time_seconds\x18\x10 \x01(\x04R\x18wormRetentionTimeSeconds\x12&\n" +
-	"\ffiler_copies\x18\x11 \x01(\rH\x02R\vfilerCopies\x88\x01\x01B\b\n" +
+	"\ffiler_copies\x18\x11 \x01(\rH\x02R\vfilerCopies\x88\x01\x01\x12(\n" +
+	"\x10read_only_locked\x18\x12 \x01(\bR\x0ereadOnlyLockedB\b\n" +
 	"\x06_fsyncB\a\n" +
 	"\x05_wormB\x0f\n" +
 	"\r_filer_copies\"\xd5\x01\n" +
@@ -9732,7 +9822,7 @@ const file_filer_proto_rawDesc = "" +
 	"\x05SSE_C\x10\x01\x12\v\n" +
 	"\aSSE_KMS\x10\x02\x12\n" +
 	"\n" +
-	"\x06SSE_S3\x10\x03*\x89\x02\n" +
+	"\x06SSE_S3\x10\x03*\x9d\x02\n" +
 	"\n" +
 	"FilerError\x12\x06\n" +
 	"\x02OK\x10\x00\x12\x17\n" +
@@ -9747,7 +9837,8 @@ const file_filer_proto_rawDesc = "" +
 	"\rLOCK_NOT_HELD\x10\t\x12\x14\n" +
 	"\x10STORE_NOT_SHARED\x10\n" +
 	"\x12\x15\n" +
-	"\x11BUCKET_NAME_TAKEN\x10\v*u\n" +
+	"\x11BUCKET_NAME_TAKEN\x10\v\x12\x12\n" +
+	"\x0eBUCKET_DELETED\x10\f*u\n" +
 	"\vPosixLockOp\x12\f\n" +
 	"\bTRY_LOCK\x10\x00\x12\n" +
 	"\n" +
@@ -10143,6 +10234,7 @@ func file_filer_proto_init() {
 	}
 	file_filer_proto_msgTypes[6].OneofWrappers = []any{}
 	file_filer_proto_msgTypes[20].OneofWrappers = []any{}
+	file_filer_proto_msgTypes[37].OneofWrappers = []any{}
 	file_filer_proto_msgTypes[93].OneofWrappers = []any{
 		(*StreamMutateEntryRequest_CreateRequest)(nil),
 		(*StreamMutateEntryRequest_UpdateRequest)(nil),

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/http"
+	"path"
 	"strings"
 	"time"
 
@@ -26,21 +27,15 @@ func sleepBeforeCommitRetry(attempt int) {
 	time.Sleep(time.Duration(50*attempt)*time.Millisecond + jitter)
 }
 
-// stageCommitMetadata writes the metadata file a commit will point the catalog
-// at, returning the name and location it landed on. The exclusive create keeps
+// stageOwnedMetadata writes the metadata file a commit will point the catalog
+// at, returning the name and location it landed on and the token it was tagged
+// with, which discardStagedMetadata needs to remove it. The exclusive create keeps
 // one writer from overwriting another's file; when the name is already taken
 // the metadata goes to a unique one instead of failing, because the file there
 // may be an orphan left by an interrupted commit, and refusing would wedge the
 // table until an orphan sweep ran. The catalog pointer, not the file name,
 // decides which commit won. This mirrors how the maintenance worker stages its
 // own metadata.
-func (s *Server) stageCommitMetadata(ctx context.Context, metadataBucket, metadataPath, location, metadataFileName string, metadataBytes []byte) (string, string, error) {
-	name, metadataLocation, _, err := s.stageOwnedMetadata(ctx, metadataBucket, metadataPath, location, metadataFileName, metadataBytes)
-	return name, metadataLocation, err
-}
-
-// stageOwnedMetadata is stageCommitMetadata that also returns the token the
-// file was tagged with, which discardStagedMetadata needs to remove it.
 func (s *Server) stageOwnedMetadata(ctx context.Context, metadataBucket, metadataPath, location, metadataFileName string, metadataBytes []byte) (string, string, string, error) {
 	token := uuid.NewString()
 	extended := map[string][]byte{stageTokenKey: []byte(token)}
@@ -59,27 +54,71 @@ func (s *Server) stageOwnedMetadata(ctx context.Context, metadataBucket, metadat
 }
 
 // discardStagedMetadata removes a metadata file this request staged and the
-// catalog will never point at. metadataFileName and token must be what
+// catalog will never point at; call it only once the catalog refused the file
+// (registrationRefused). metadataFileName and token must be what
 // stageOwnedMetadata returned. The name alone does not identify the file: the
 // path can be reused once this request's file is gone — the table dropped and
 // its directory purged, then a new create staging the same v1.metadata.json —
 // so the delete goes through only while the entry still carries this
-// request's token, and a replacement is left alone. A client that disconnected
-// does not stop it.
-func (s *Server) discardStagedMetadata(ctx context.Context, metadataBucket, metadataPath, metadataFileName, metadataLocation, token string) {
-	err := s.deleteStagedMetadataFile(context.WithoutCancel(ctx), metadataBucket, metadataPath, metadataFileName, token)
-	if errors.Is(err, errStagedFileReplaced) {
-		glog.V(1).Infof("Iceberg: keeping metadata file %s, it is no longer the one this request staged: %v", metadataLocation, err)
-		return
+// request's token, and a replacement is left alone. So are a file under Object
+// Lock and one that the record at recordPath names. A client that disconnected
+// does not stop it. It reports whether the file is gone.
+func (s *Server) discardStagedMetadata(ctx context.Context, recordPath, metadataBucket, metadataPath, metadataFileName, metadataLocation, token string) bool {
+	ctx = context.WithoutCancel(ctx)
+	named, err := s.recordNames(ctx, recordPath, metadataLocation)
+	if err != nil {
+		glog.Warningf("Iceberg: keeping metadata file %s, cannot read %s: %v", metadataLocation, recordPath, err)
+		return false
+	}
+	if named {
+		glog.Warningf("Iceberg: keeping metadata file %s, %s points at it", metadataLocation, recordPath)
+		return false
+	}
+	err = s.deleteStagedMetadataFile(ctx, metadataBucket, metadataPath, metadataFileName, token)
+	if errors.Is(err, errStagedFileKept) {
+		glog.V(1).Infof("Iceberg: keeping metadata file %s: %v", metadataLocation, err)
+		return false
 	}
 	if err != nil {
 		glog.V(1).Infof("Iceberg: failed to cleanup metadata file %s after the catalog refused it: %v", metadataLocation, err)
 	}
+	return err == nil
 }
 
-// registrationRefused reports whether a failed registration was refused
-// before any record pointing at the staged file became visible, so the file can
-// go. A name already taken, a conflict, and any other 4xx are refused that way:
+// recordNames reports whether the catalog record at recordPath points at
+// metadataLocation.
+func (s *Server) recordNames(ctx context.Context, recordPath, metadataLocation string) (bool, error) {
+	opCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	var data []byte
+	err := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		resp, err := filer_pb.LookupEntry(opCtx, client, &filer_pb.LookupDirectoryEntryRequest{
+			Directory: path.Dir(recordPath),
+			Name:      path.Base(recordPath),
+		})
+		if err == nil {
+			data = resp.Entry.Extended[s3tables.ExtendedKeyMetadata]
+		}
+		return err
+	})
+	if errors.Is(err, filer_pb.ErrNotFound) || err == nil && len(data) == 0 {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var record struct {
+		MetadataLocation string `json:"metadataLocation"`
+	}
+	if err := json.Unmarshal(data, &record); err != nil {
+		return false, err
+	}
+	return record.MetadataLocation == metadataLocation, nil
+}
+
+// registrationRefused reports whether a failed registration, or a failed
+// update of a record, was refused before any record pointing at the staged file
+// became visible, so the file can go. A name already taken, a conflict, and any other 4xx are refused that way:
 // the create wrote nothing, or backed out what it wrote, or lost its
 // still-hidden record to another create. One conflict is not: a create whose
 // record was already visible, and was updated or renamed away before the
@@ -122,6 +161,7 @@ type createOnCommitInput struct {
 	updates           table.Updates
 	statisticsUpdates []statisticsUpdate
 	stagedAt          time.Time
+	repair            *manifestRepair // of the files that updates refer to
 }
 
 func isS3TablesConflict(err error) bool {
@@ -185,8 +225,9 @@ func isS3TablesAlreadyExists(err error) bool {
 	return strings.Contains(strings.ToLower(err.Error()), "already exists")
 }
 
-func (s *Server) finalizeCreateOnCommit(ctx context.Context, input createOnCommitInput) (*CommitTableResponse, *icebergRequestError) {
-	builder, err := table.MetadataBuilderFromBase(input.baseMetadata, input.baseMetadataLoc)
+// buildCommitMetadata applies a commit's updates to the metadata it builds on.
+func buildCommitMetadata(base table.Metadata, baseLocation string, updates table.Updates) (table.Metadata, *icebergRequestError) {
+	builder, err := table.MetadataBuilderFromBase(base, baseLocation)
 	if err != nil {
 		return nil, &icebergRequestError{
 			status:  http.StatusInternalServerError,
@@ -194,7 +235,7 @@ func (s *Server) finalizeCreateOnCommit(ctx context.Context, input createOnCommi
 			message: "Failed to create metadata builder: " + err.Error(),
 		}
 	}
-	for _, update := range input.updates {
+	for _, update := range updates {
 		if err := update.Apply(builder); err != nil {
 			return nil, &icebergRequestError{
 				status:  http.StatusBadRequest,
@@ -211,6 +252,14 @@ func (s *Server) finalizeCreateOnCommit(ctx context.Context, input createOnCommi
 			errType: "BadRequestException",
 			message: "Failed to build new metadata: " + err.Error(),
 		}
+	}
+	return newMetadata, nil
+}
+
+func (s *Server) finalizeCreateOnCommit(ctx context.Context, input createOnCommitInput) (*CommitTableResponse, *icebergRequestError) {
+	newMetadata, reqErr := buildCommitMetadata(input.baseMetadata, input.baseMetadataLoc, input.updates)
+	if reqErr != nil {
+		return nil, reqErr
 	}
 
 	metadataVersion := input.baseMetadataVer + 1
@@ -240,6 +289,9 @@ func (s *Server) finalizeCreateOnCommit(ctx context.Context, input createOnCommi
 	// v{N}.metadata.json files written through this create-on-commit path are
 	// also readable by strict Iceberg clients reading directly from S3.
 	metadataBytes = ensureMetadataSpecCompliance(metadataBytes)
+	if err := s3tables.CheckMetadataNesting(metadataBytes); err != nil {
+		return nil, &icebergRequestError{http.StatusBadRequest, "BadRequestException", err.Error()}
+	}
 	newMetadata, err = table.ParseMetadataBytes(metadataBytes)
 	if err != nil {
 		return nil, &icebergRequestError{
@@ -276,11 +328,7 @@ func (s *Server) finalizeCreateOnCommit(ctx context.Context, input createOnCommi
 	// below without deleting the one the winner's record points at.
 	metadataFileName, newMetadataLocation, stageToken, err := s.stageOwnedMetadata(ctx, metadataBucket, metadataPath, input.location, metadataFileName, metadataBytes)
 	if err != nil {
-		return nil, &icebergRequestError{
-			status:  http.StatusInternalServerError,
-			errType: "InternalServerError",
-			message: "Failed to save metadata file: " + err.Error(),
-		}
+		return nil, saveMetadataError("metadata file", err)
 	}
 
 	createReq := &s3tables.CreateTableRequest{
@@ -311,9 +359,11 @@ func (s *Server) finalizeCreateOnCommit(ctx context.Context, input createOnCommi
 		errType: "CommitFailedException",
 		message: "Table was created concurrently",
 	}
+	recordPath := s3tables.GetTablePath(input.markerBucket, flattenNamespacePath(input.namespace), input.tableName)
 	if createErr != nil {
-		if registrationRefused(createErr) {
-			s.discardStagedMetadata(ctx, metadataBucket, metadataPath, metadataFileName, newMetadataLocation, stageToken)
+		if !registrationRefused(createErr) ||
+			!s.discardStagedMetadata(ctx, recordPath, metadataBucket, metadataPath, metadataFileName, newMetadataLocation, stageToken) {
+			input.repair.keep()
 		}
 		var tableErr *s3tables.S3TablesError
 		if errors.As(createErr, &tableErr) && strings.HasPrefix(tableErr.Message, "a view named ") {
@@ -333,9 +383,12 @@ func (s *Server) finalizeCreateOnCommit(ctx context.Context, input createOnCommi
 	// location rather than an error: another creator won the race. That
 	// location is empty for a table registered without one.
 	if createResp.MetadataLocation != newMetadataLocation {
-		s.discardStagedMetadata(ctx, metadataBucket, metadataPath, metadataFileName, newMetadataLocation, stageToken)
+		if !s.discardStagedMetadata(ctx, recordPath, metadataBucket, metadataPath, metadataFileName, newMetadataLocation, stageToken) {
+			input.repair.keep()
+		}
 		return nil, tableCreatedConcurrently
 	}
+	input.repair.keep()
 
 	markerBucket := input.markerBucket
 	if markerBucket == "" {
@@ -370,15 +423,16 @@ func fitUpdateTableRequest(req *s3tables.UpdateTableRequest) {
 // the caller may update the table. Both commit paths stage the new metadata
 // file in the table's directory before UpdateTable authorizes the pointer
 // flip, so without this gate a caller who may only read the table could still
-// make the server write and delete files under it. UpdateTable decides again
-// when the pointer flips.
-func (s *Server) authorizeCommit(ctx context.Context, bucketARN string, namespace []string, tableName, identityName string) *icebergRequestError {
+// make the server write and delete files under it. location is the directory the
+// commit stages in, so the answer is for the table that was read. UpdateTable
+// decides again when the pointer flips.
+func (s *Server) authorizeCommit(ctx context.Context, bucketARN string, namespace []string, tableName, location, identityName string) *icebergRequestError {
 	err := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		return s.tablesManager.AuthorizeUpdateTable(ctx, s3tables.NewManagerClient(client), &s3tables.UpdateTableRequest{
 			TableBucketARN: bucketARN,
 			Namespace:      namespace,
 			Name:           tableName,
-		}, identityName)
+		}, location, identityName)
 	})
 	if err == nil {
 		bucketName, _ := s3tables.ParseBucketNameFromARN(bucketARN)
@@ -394,6 +448,8 @@ func (s *Server) authorizeCommit(ctx context.Context, bucketARN string, namespac
 			return &icebergRequestError{http.StatusForbidden, "ForbiddenException", fmt.Sprintf("Not authorized to commit to table %s", tableName)}
 		case s3tables.ErrCodeNoSuchTable, s3tables.ErrCodeNoSuchNamespace:
 			return &icebergRequestError{http.StatusNotFound, "NoSuchTableException", "Table does not exist: " + fullName(namespace, tableName)}
+		case s3tables.ErrCodeConflict:
+			return &icebergRequestError{http.StatusConflict, "CommitFailedException", tableErr.Message}
 		}
 	}
 	glog.V(1).Infof("Iceberg: commit authorization for %s failed: %v", tableName, err)
@@ -402,13 +458,13 @@ func (s *Server) authorizeCommit(ctx context.Context, bucketARN string, namespac
 
 // authorizeViewCommit is authorizeCommit for a view, whose update path stages
 // its metadata file before UpdateView authorizes the pointer flip.
-func (s *Server) authorizeViewCommit(ctx context.Context, bucketARN string, namespace []string, viewName, identityName string) *icebergRequestError {
+func (s *Server) authorizeViewCommit(ctx context.Context, bucketARN string, namespace []string, viewName, location, identityName string) *icebergRequestError {
 	err := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		return s.tablesManager.AuthorizeUpdateView(ctx, s3tables.NewManagerClient(client), &s3tables.UpdateViewRequest{
 			TableBucketARN: bucketARN,
 			Namespace:      namespace,
 			Name:           viewName,
-		}, identityName)
+		}, location, identityName)
 	})
 	if err == nil {
 		return nil
@@ -420,6 +476,8 @@ func (s *Server) authorizeViewCommit(ctx context.Context, bucketARN string, name
 			return &icebergRequestError{http.StatusForbidden, "ForbiddenException", fmt.Sprintf("Not authorized to commit to view %s", viewName)}
 		case s3tables.ErrCodeNoSuchView, s3tables.ErrCodeNoSuchNamespace:
 			return &icebergRequestError{http.StatusNotFound, "NoSuchViewException", "View does not exist: " + fullName(namespace, viewName)}
+		case s3tables.ErrCodeConflict:
+			return &icebergRequestError{http.StatusConflict, "CommitFailedException", tableErr.Message}
 		}
 	}
 	glog.V(1).Infof("Iceberg: view commit authorization for %s failed: %v", viewName, err)

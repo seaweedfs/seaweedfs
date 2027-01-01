@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"strings"
 
 	"google.golang.org/grpc"
 
@@ -44,6 +45,12 @@ func (c *commandVolumeTierCompact) Help() string {
 	3. Uploading the compacted .dat file back to remote storage
 
 	This reclaims space on remote storage that was used by deleted files.
+
+	The replicas refuse deletes meanwhile, and go on refusing them when the command
+	is interrupted. To finish such a run:
+	volume.tier.compact -volumeId=7 -garbageThreshold=0
+	If it finds no remote volume, the only remote replica is on local disk already:
+	volume.tier.upload -volumeId=7 -dest=s3.default
 
 `
 }
@@ -187,8 +194,8 @@ func findRemoteVolumeInTopology(topoInfo *master_pb.TopologyInfo, vid needle.Vol
 						vid:               vid,
 						collection:        v.Collection,
 						remoteStorageName: v.RemoteStorageName,
-						serverAddress:     pb.NewServerAddressWithGrpcPort(dn.Id, int(dn.GrpcPort)),
-						serverUrl:         dn.Id,
+						serverAddress:     pb.NewServerAddressFromDataNode(dn),
+						serverUrl:         dataNodeUrl(dn),
 					}
 					found = true
 					return
@@ -224,8 +231,8 @@ func collectRemoteVolumesWithInfo(topoInfo *master_pb.TopologyInfo, collectionPa
 					vid:               needle.VolumeId(v.Id),
 					collection:        v.Collection,
 					remoteStorageName: v.RemoteStorageName,
-					serverAddress:     pb.NewServerAddressWithGrpcPort(dn.Id, int(dn.GrpcPort)),
-					serverUrl:         dn.Id,
+					serverAddress:     pb.NewServerAddressFromDataNode(dn),
+					serverUrl:         dataNodeUrl(dn),
 				})
 			}
 		}
@@ -246,8 +253,8 @@ func collectVolumeTierCompactLocations(topoInfo *master_pb.TopologyInfo, vid nee
 					continue
 				}
 				loc := wdclient.Location{
-					Url:        dn.Id,
-					PublicUrl:  dn.Id,
+					Url:        dataNodeUrl(dn),
+					PublicUrl:  dataNodeUrl(dn),
 					GrpcPort:   int(dn.GrpcPort),
 					DataCenter: string(dc),
 				}
@@ -270,21 +277,40 @@ func doVolumeTierCompact(commandEnv *CommandEnv, writer io.Writer, topoInfo *mas
 	if len(tieredLocations) == 0 {
 		return fmt.Errorf("volume %d has no remote replica", rv.vid)
 	}
-	source := tieredLocations[0].ServerAddress()
 	// all replicas of the volume: tiered ones share one remote object, and any
 	// local copy is re-pointed at the new object during the resync below
 	locations := append(append([]wdclient.Location{}, tieredLocations...), localLocations...)
 
-	// step 1: check garbage level
-	garbageRatio, err := checkVolumeGarbage(grpcDialOption, rv.vid, source)
-	if err != nil {
-		return fmt.Errorf("check garbage for volume %d: %v", rv.vid, err)
+	// step 1: check garbage level. The replica with the most is the source: after
+	// an interrupted run some are compacted already, and the others are not.
+	garbageRatio := 0.0
+	for i, loc := range tieredLocations {
+		ratio, err := checkVolumeGarbage(grpcDialOption, rv.vid, loc.ServerAddress())
+		if err != nil {
+			return fmt.Errorf("check garbage for volume %d on %s: %v", rv.vid, loc.Url, err)
+		}
+		if ratio > garbageRatio {
+			garbageRatio = ratio
+			tieredLocations[0], tieredLocations[i] = tieredLocations[i], tieredLocations[0]
+		}
 	}
+	source := tieredLocations[0].ServerAddress()
 
 	if garbageRatio < garbageThreshold {
 		fmt.Fprintf(writer, "volume %d garbage ratio %.4f below threshold %.4f, skipping\n",
 			rv.vid, garbageRatio, garbageThreshold)
 		return nil
+	}
+
+	// A replica whose server is away still reads the old object, which goes below.
+	// A server can list the volume on two disks, which is one replica.
+	listed := make(map[pb.ServerAddress]bool)
+	for _, loc := range locations {
+		listed[loc.ServerAddress()] = true
+	}
+	if _, _, copies := collectVolumeTierDownloadLocations(topoInfo, rv.vid, rv.collection); len(listed) < copies {
+		return fmt.Errorf("only %d of %d replicas of volume %d are listed, rerun volume.tier.compact when they all are",
+			len(listed), copies, rv.vid)
 	}
 
 	fmt.Fprintf(writer, "volume %d garbage ratio %.4f, starting compaction...\n", rv.vid, garbageRatio)
@@ -304,8 +330,10 @@ func doVolumeTierCompact(commandEnv *CommandEnv, writer io.Writer, topoInfo *mas
 	// Past this point a failure keeps every replica frozen on purpose: a replica
 	// mid-transition may hold divergent data, and thawing it would expose that.
 	// Re-running volume.tier.compact completes the resync and releases the marks.
+	// The threshold of 0 keeps it from skipping when every replica left is compacted.
+	resume := fmt.Sprintf("rerun volume.tier.compact -volumeId=%d -garbageThreshold=0", rv.vid)
 	stillFrozen := func(stageErr error) error {
-		return fmt.Errorf("%v (volume %d replicas stay readonly; rerun volume.tier.compact to resume)", stageErr, rv.vid)
+		return fmt.Errorf("%v (volume %d replicas stay readonly; %s to resume)", stageErr, rv.vid, resume)
 	}
 
 	// step 3: download .dat from remote to local; the shared object stays while
@@ -328,6 +356,10 @@ func doVolumeTierCompact(commandEnv *CommandEnv, writer io.Writer, topoInfo *mas
 	fmt.Fprintf(writer, "  uploading volume %d to %s...\n", rv.vid, rv.remoteStorageName)
 	uploadErr := uploadDatToRemoteTier(grpcDialOption, writer, rv.vid, rv.collection, source, rv.remoteStorageName, false, concurrency)
 	if uploadErr != nil {
+		if len(tieredLocations) == 1 {
+			// no remote replica is left for a rerun to find
+			resume = fmt.Sprintf("run volume.tier.upload -volumeId=%d -dest=%s", rv.vid, rv.remoteStorageName)
+		}
 		if compactErr != nil {
 			return stillFrozen(fmt.Errorf("compaction failed (%v) and re-upload also failed (%v), volume %d remains local",
 				compactErr, uploadErr, rv.vid))
@@ -358,7 +390,12 @@ func doVolumeTierCompact(commandEnv *CommandEnv, writer io.Writer, topoInfo *mas
 	// each. Remote volumes refuse writes regardless; this re-enables deletes.
 	thawed, err := markVolumeReplicasWritable(ctx, grpcDialOption, rv.vid, locations, true, false)
 	if err != nil {
-		return fmt.Errorf("unfreeze volume %d replicas: %v (%d of %d released)", rv.vid, err, len(thawed), len(locations))
+		var readonly []string
+		for _, loc := range locations[len(thawed):] {
+			readonly = append(readonly, string(loc.ServerAddress()))
+		}
+		return fmt.Errorf("unfreeze volume %d replicas: %v (%d of %d released; run volume.mark -volumeId=%d -writable -node=<server> for %s)",
+			rv.vid, err, len(thawed), len(locations), rv.vid, strings.Join(readonly, ", "))
 	}
 
 	fmt.Fprintf(writer, "volume %d compacted and uploaded to %s successfully\n", rv.vid, rv.remoteStorageName)

@@ -302,3 +302,65 @@ func TestCompleteMultipartUploadWithUndeclaredChecksum(t *testing.T) {
 		}
 	}
 }
+
+// An object checksum is compared with that of the upload, so one of another
+// algorithm cannot match, whether or not the right one comes with it. The same
+// goes for the part checksums that a COMPOSITE upload needs.
+func TestCompleteMultipartUploadWithChecksumOfAnotherAlgorithm(t *testing.T) {
+	stored := makeCRC32PartEntry([]byte("hello world"))
+	crc32Value := string(stored.Extended[s3_constants.ExtChecksumValue])
+	header := func(values ...string) func(*http.Request, *CompleteMultipartUpload) {
+		return func(r *http.Request, _ *CompleteMultipartUpload) {
+			for i := 0; i < len(values); i += 2 {
+				r.Header.Set(values[i], values[i+1])
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name         string
+		checksumType string
+		edit         func(*http.Request, *CompleteMultipartUpload)
+		code         s3err.ErrorCode
+	}{
+		{"none", s3_constants.ChecksumTypeFullObject, header(), s3err.ErrNone},
+		{"own", s3_constants.ChecksumTypeFullObject, header(s3_constants.AmzChecksumCRC32, crc32Value), s3err.ErrNone},
+		{"other", s3_constants.ChecksumTypeFullObject, header(s3_constants.AmzChecksumSHA256, "AAAA"), s3err.ErrBadDigest},
+		{"other in the query", s3_constants.ChecksumTypeFullObject, func(r *http.Request, _ *CompleteMultipartUpload) {
+			r.URL.RawQuery += "&x-amz-checksum-crc64nvme=AAAA"
+		}, s3err.ErrBadDigest},
+		{"own and other", s3_constants.ChecksumTypeFullObject, header(s3_constants.AmzChecksumCRC32, crc32Value, s3_constants.AmzChecksumCRC32C, "AAAA"), s3err.ErrBadDigest},
+		{"composite, own", s3_constants.ChecksumTypeComposite, func(_ *http.Request, parts *CompleteMultipartUpload) {
+			parts.Parts[0].ChecksumCRC32 = crc32Value
+		}, s3err.ErrNone},
+		{"composite, other", s3_constants.ChecksumTypeComposite, func(r *http.Request, parts *CompleteMultipartUpload) {
+			parts.Parts[0].ChecksumCRC32 = crc32Value
+			r.Header.Set(s3_constants.AmzChecksumSHA256, "AAAA")
+		}, s3err.ErrBadDigest},
+		{"composite, part without any", s3_constants.ChecksumTypeComposite, header(), s3err.ErrInvalidRequest},
+		{"composite, part with other", s3_constants.ChecksumTypeComposite, func(_ *http.Request, parts *CompleteMultipartUpload) {
+			parts.Parts[0].ChecksumSHA256 = "AAAA"
+		}, s3err.ErrBadDigest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &memCompleteFiler{entries: map[string]map[string]*filer_pb.Entry{}}
+			s3a := newCompleteTestServer(t, f)
+			uploads := s3a.genUploadsFolder("b")
+			upload := f.entries[uploads]["u1"]
+			upload.Extended[s3_constants.ExtChecksumAlgorithm] = []byte(s3_constants.AmzChecksumCRC32)
+			upload.Extended[s3_constants.ExtChecksumType] = []byte(tc.checksumType)
+			part := f.entries[uploads+"/u1"]["0001.part"]
+			part.Extended[s3_constants.ExtChecksumAlgorithm] = stored.Extended[s3_constants.ExtChecksumAlgorithm]
+			part.Extended[s3_constants.ExtChecksumValue] = stored.Extended[s3_constants.ExtChecksumValue]
+
+			r := httptest.NewRequest(http.MethodPost, "/b/a.bin?uploadId=u1", nil)
+			input, parts := completionOfU1()
+			tc.edit(r, parts)
+			if _, code := s3a.completeMultipartUpload(r, input, parts); code != tc.code {
+				t.Errorf("code = %v, want %v", s3err.GetAPIError(code).Code, s3err.GetAPIError(tc.code).Code)
+			}
+			if object := f.entries[s3a.bucketDir("b")]["a.bin"]; (object != nil) != (tc.code == s3err.ErrNone) {
+				t.Errorf("object = %v after %v", object, s3err.GetAPIError(tc.code).Code)
+			}
+		})
+	}
+}

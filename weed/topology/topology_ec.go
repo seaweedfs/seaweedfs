@@ -1,6 +1,7 @@
 package topology
 
 import (
+	"slices"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -233,13 +234,20 @@ func (t *Topology) HasEcShardsAtAddress(vid needle.VolumeId, dn *DataNode) bool 
 	return false
 }
 
+// LookupEcShards returns a copy: heartbeats change the locations in place.
 func (t *Topology) LookupEcShards(vid needle.VolumeId) (locations *EcShardLocations, found bool) {
 	t.ecShardMapLock.RLock()
 	defer t.ecShardMapLock.RUnlock()
 
-	locations, found = t.ecShardMap[vid]
-
-	return
+	current, found := t.ecShardMap[vid]
+	if !found {
+		return nil, false
+	}
+	snapshot := *current
+	for shardId, nodes := range current.Locations {
+		snapshot.Locations[shardId] = slices.Clone(nodes)
+	}
+	return &snapshot, true
 }
 
 // EcVolumeHealth counts EC volumes by how many of their shards are on

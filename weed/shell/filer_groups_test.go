@@ -32,8 +32,10 @@ func TestRunsPerFilerGroup(t *testing.T) {
 		"volume.fsck -findMissingChunksInFiler=false":                           false,
 		"volume.fsck -findMissingChunksInFiler=0":                               false,
 		"volume.fsck -findMissingChunksInFiler=false -findMissingChunksInFiler": true,
-		"cluster.ps":      false,
-		"s3.bucket.names": false,
+		"s3.bucket.names":                                                       false,
+		"s3.bucket.trim -name=b -keepNewestMB=10":                               true,
+		"fs.group.rename -to=g2 -apply":                                         false,
+		"cluster.ps":                                                            false,
 	} {
 		words := strings.Fields(line)
 		if got := RunsPerFilerGroup(words[0], words[1:]); got != want {
@@ -160,20 +162,28 @@ func topologyOfVolumeWithThreeNeedles(t *testing.T) *master_pb.TopologyInfo {
 }
 
 // Filers of a group with a store each keep metadata logs of their own. Those
-// that share a store have the same signature, and it is read once.
-func TestVolumeFsckReadsTheLogsOfEveryStore(t *testing.T) {
+// with the same signature share the default store, but not always that of the logs.
+func TestVolumeFsckReadsTheLogsOfEveryFiler(t *testing.T) {
 	topology := topologyOfVolumeWithThreeNeedles(t)
 	fileWithChunk := func(fileKey uint64) *filer_pb.Entry {
 		return &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}, Chunks: []*filer_pb.FileChunk{{Fid: &filer_pb.FileId{VolumeId: 7, FileKey: fileKey}, Size: 10}}}
 	}
-	first := string(startStubFiler(t, &stubFilerServer{signature: 1, entries: map[string]*filer_pb.Entry{"/file": fileWithChunk(1)}}).option.FilerAddress)
 	for _, tc := range []struct {
 		signature int32
+		firstLog  uint64
 		want      string
 	}{
-		{2, "entries:3\torphan:1\t"},
-		{1, "entries:3\torphan:2\t"},
+		{2, 3, "entries:3\torphan:0\t"},
+		{1, 3, "entries:3\torphan:0\t"},
+		{1, 2, "entries:3\torphan:1\t"}, // the same logs, counted once
 	} {
+		first := string(startStubFiler(t, &stubFilerServer{signature: 1, entries: map[string]*filer_pb.Entry{
+			"/topics":                   {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}},
+			"/topics/.system":           {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}},
+			filer.SystemLogDir:          {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}},
+			"/file":                     fileWithChunk(1),
+			filer.SystemLogDir + "/log": fileWithChunk(tc.firstLog),
+		}}).option.FilerAddress)
 		second := string(startStubFiler(t, &stubFilerServer{signature: tc.signature, entries: map[string]*filer_pb.Entry{
 			filer.SystemLogDir + "/log": fileWithChunk(2),
 		}}).option.FilerAddress)
@@ -224,12 +234,17 @@ func TestVolumeFsckReadsEveryFilerGroup(t *testing.T) {
 // lateFilerMaster has a filer in the group g2, and one in the default group from late on.
 type lateFilerMaster struct {
 	fakeDiscoveryServer
-	late time.Time
+	late          time.Time
+	allGroupsHang bool
 }
 
-func (m *lateFilerMaster) ListClusterNodes(_ context.Context, req *master_pb.ListClusterNodesRequest) (*master_pb.ListClusterNodesResponse, error) {
+func (m *lateFilerMaster) ListClusterNodes(ctx context.Context, req *master_pb.ListClusterNodesRequest) (*master_pb.ListClusterNodesResponse, error) {
 	resp := &master_pb.ListClusterNodesResponse{}
 	if req.AllFilerGroups {
+		if m.allGroupsHang {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
 		resp.ClusterNodes = append(resp.ClusterNodes, &master_pb.ListClusterNodesResponse_ClusterNode{Address: "127.0.0.1:8802", FilerGroup: "g2"})
 	}
 	if time.Now().After(m.late) {
@@ -248,6 +263,37 @@ func TestFilerDiscoveryWaitsWhileOtherGroupsHaveFilers(t *testing.T) {
 	defer cancel()
 	if got := env.FilerAddress(); got != "127.0.0.1:8801" {
 		t.Fatalf("discovered %q, want the filer that the shell's group gets later", got)
+	}
+}
+
+func TestFilerDiscoveryGoesOnWhenTheOtherGroupsCannotBeListed(t *testing.T) {
+	master := &lateFilerMaster{late: time.Now().Add(500 * time.Millisecond), allGroupsHang: true}
+	master.leader = startFakeDiscoveryMaster(t, master)
+	env, cancel := discoveryEnv(master.leader, 20*time.Second)
+	defer cancel()
+	start := time.Now()
+	if got := env.FilerAddress(); got != "127.0.0.1:8801" || time.Since(start) > 10*time.Second {
+		t.Fatalf("discovered %q after %s, want the filer that registered during the wait", got, time.Since(start))
+	}
+}
+
+func TestFilerGroupsHint(t *testing.T) {
+	for _, tc := range []struct {
+		groups []string
+		want   string
+	}{
+		{[]string{"g1"}, "; start the shell with -filerGroup to use one of g1"},
+		{[]string{"g1", ""}, "; start the shell with -filerGroup to use one of g1, or without it to use the default group"},
+		{[]string{""}, "; start the shell without -filerGroup to use the default group"},
+		{nil, ""},
+	} {
+		var nodes []*master_pb.ListClusterNodesResponse_ClusterNode
+		for _, filerGroup := range tc.groups {
+			nodes = append(nodes, &master_pb.ListClusterNodesResponse_ClusterNode{FilerGroup: filerGroup})
+		}
+		if hint := filerGroupsHint(nodes); hint != tc.want {
+			t.Errorf("filers in %q: hint %q, want %q", tc.groups, hint, tc.want)
+		}
 	}
 }
 
