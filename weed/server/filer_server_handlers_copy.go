@@ -320,6 +320,7 @@ func (fs *FilerServer) copyEntry(ctx context.Context, srcEntry *filer.Entry, dst
 			a.Md5 = append([]byte(nil), a.Md5...)
 			a.Crtime = now
 			a.Mtime = now
+			a.Ctime = now
 			a.Inode = 0
 			return a
 		}(srcEntry.Attr),
@@ -417,6 +418,7 @@ func preserveDestinationMetadataForDataCopy(dstEntry, copiedEntry *filer.Entry) 
 	copiedEntry.Crtime = dstEntry.Crtime
 	copiedEntry.Inode = dstEntry.Inode
 	copiedEntry.Mtime = time.Now()
+	copiedEntry.Ctime = copiedEntry.Mtime
 	copiedEntry.Extended = cloneEntryExtended(dstEntry.Extended)
 	copiedEntry.Remote = cloneRemoteEntry(dstEntry.Remote)
 	copiedEntry.Quota = dstEntry.Quota
