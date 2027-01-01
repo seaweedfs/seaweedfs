@@ -281,13 +281,20 @@ func (s *SFTPService) handleChannel(ctx context.Context, newChannel ssh.NewChann
 		return
 	}
 
+	if fs.sessions.Add(1) > maxSessions {
+		fs.sessions.Add(-1)
+		_ = newChannel.Reject(ssh.ResourceShortage, "too many sessions on this connection")
+		return
+	}
 	channel, requests, err := newChannel.Accept()
 	if err != nil {
+		fs.sessions.Add(-1)
 		glog.Errorf("Could not accept channel: %v", err)
 		return
 	}
 
 	go func(in <-chan *ssh.Request) {
+		defer fs.sessions.Add(-1)
 		// in closes when the client closes the channel, which ends this
 		// channel's exec even while the connection stays open
 		channelCtx, cancel := context.WithCancel(ctx)
@@ -327,13 +334,17 @@ func (s *SFTPService) handleChannel(ctx context.Context, newChannel ssh.NewChann
 
 // handleSFTP serves one SFTP session on rw until the client disconnects.
 func handleSFTP(rw io.ReadWriteCloser, fs *SftpServer) error {
-	// Start at virtual root "/" - toAbsolutePath translates this to the user's HomeDir
-	server := sftp.NewRequestServer(rw, sftp.Handlers{
+	return serveSFTP(rw, sftp.Handlers{
 		FileGet:  fs,
 		FilePut:  fs,
 		FileCmd:  fs,
 		FileList: fs,
-	}, sftp.WithStartDirectory("/"))
+	})
+}
+
+func serveSFTP(rw io.ReadWriteCloser, handlers sftp.Handlers) error {
+	// Start at virtual root "/" - toAbsolutePath translates this to the user's HomeDir
+	server := sftp.NewRequestServer(newRequestLimiter(rw), handlers, sftp.WithStartDirectory("/"))
 	defer server.Close()
 	if err := server.Serve(); err != nil && err != io.EOF {
 		return err

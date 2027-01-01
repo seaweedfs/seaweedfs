@@ -8,12 +8,17 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/security"
+	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 )
 
 const (
@@ -25,8 +30,12 @@ const (
 // filerKeyServer issues sessions as a gateway that was started with key and the IAM
 // config in configPath.
 func filerKeyServer(t *testing.T, configPath, key, previousKey string) *S3ApiServer {
+	return filerKeyServerOn(t, configPath, "localhost:8888", key, previousKey)
+}
+
+func filerKeyServerOn(t *testing.T, configPath string, filer pb.ServerAddress, key, previousKey string) *S3ApiServer {
 	t.Helper()
-	manager, err := loadIAMManagerFromConfig(configPath, func() string { return "localhost:8888" }, func() string { return key })
+	manager, err := loadIAMManagerFromConfig(configPath, func() string { return string(filer) }, func() string { return key })
 	require.NoError(t, err)
 	manager.SetUserStore(&mockUserStore{})
 	ctx := context.Background()
@@ -46,7 +55,9 @@ func filerKeyServer(t *testing.T, configPath, key, previousKey string) *S3ApiSer
 	iam.vendedRecordLive = func(context.Context, string) s3err.ErrorCode { return s3err.ErrNone }
 	require.NoError(t, iam.loadS3ApiConfiguration(&iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{sessionUserDev()}}))
 	s3a := &S3ApiServer{
+		option:      &S3ApiServerOption{IamConfig: configPath},
 		iam:         iam,
+		filerClient: wdclient.NewFilerClient([]pb.ServerAddress{filer}, grpc.WithTransportCredentials(insecure.NewCredentials()), ""),
 		filerGuard:  security.NewGuard(nil, key, 10, "", 60, previousKey, ""),
 		stsHandlers: NewSTSHandlers(manager.GetSTSService(), iam),
 	}
@@ -106,11 +117,76 @@ func TestSessionsFollowTheReloadedFilerKey(t *testing.T) {
 	reloadFilerKeys(t, s3a, thirdFilerKey, "")
 	requireUse(s3err.ErrInvalidAccessKeyID, second, "second key is gone")
 	requireUse(s3err.ErrNone, issue(), "third key")
+}
 
-	// A key that is too short for sessions would end them all.
-	third := issue()
+// A filer key that is too short for sessions gives way to the key that the filer
+// keeps, whether a gateway starts with it or gets it by a reload.
+func TestSessionsWithAFilerKeyThatIsTooShort(t *testing.T) {
+	if len(GetSSES3KeyManager().GetMasterKey()) > 0 {
+		t.Skip("an SSE-S3 master key takes precedence")
+	}
+	filer := &stsKeyTestFiler{entries: map[string]*filer_pb.Entry{}}
+	address := pb.ServerAddress(startSTSKeyTestFiler(t, filer))
+	memoryStores := writeTempIamConfig(t, `{"policy":{"defaultEffect":"Deny","storeType":"memory"}}`)
+	gateway := func(key string) *S3ApiServer {
+		return filerKeyServerOn(t, memoryStores, address, key, "")
+	}
+	started, reloaded := gateway("short"), gateway(firstFilerKey)
+	before := requestSession(t, reloaded.stsHandlers, sessionDevKey, assumeSelf)
+
+	reloadFilerKeys(t, reloaded, "short", firstFilerKey)
+	assert.Equal(t, s3err.ErrNone, readWithSession(t, reloaded.stsHandlers, before), "signed with the previous key")
+	for _, issuer := range []*S3ApiServer{started, reloaded} {
+		session := requestSession(t, issuer.stsHandlers, sessionDevKey, assumeSelf)
+		for _, s3a := range []*S3ApiServer{started, reloaded} {
+			assert.Equal(t, s3err.ErrNone, readWithSession(t, s3a.stsHandlers, session))
+		}
+	}
+
+	reloadFilerKeys(t, reloaded, "short", "")
+	assert.Equal(t, s3err.ErrInvalidAccessKeyID, readWithSession(t, reloaded.stsHandlers, before), "the previous key is gone")
+
+	// Nothing is signed with the short key, so as the previous one it has no sessions.
+	reloadFilerKeys(t, reloaded, secondFilerKey, "short")
+	_, previousKey := reloaded.stsService().SigningKeys()
+	assert.Empty(t, previousKey)
+}
+
+// A filer key that is taken out leaves a gateway with the key it would start with.
+func TestSessionsWhenTheFilerKeyIsTakenOut(t *testing.T) {
+	if len(GetSSES3KeyManager().GetMasterKey()) > 0 {
+		t.Skip("an SSE-S3 master key takes precedence")
+	}
+	filer := &stsKeyTestFiler{entries: map[string]*filer_pb.Entry{}}
+	address := pb.ServerAddress(startSTSKeyTestFiler(t, filer))
+	started, reloaded := filerKeyServerOn(t, "", address, "", ""), filerKeyServerOn(t, "", address, firstFilerKey, "")
+	before := requestSession(t, reloaded.stsHandlers, sessionDevKey, assumeSelf)
+	reloadFilerKeys(t, reloaded, "", "")
+	assert.Equal(t, s3err.ErrInvalidAccessKeyID, readWithSession(t, reloaded.stsHandlers, before))
+	session := requestSession(t, reloaded.stsHandlers, sessionDevKey, assumeSelf)
+	assert.Equal(t, s3err.ErrNone, readWithSession(t, started.stsHandlers, session))
+
+	// With an IAM config a gateway does not start without a key, so a reload keeps the one it has.
+	configured := filerKeyServerOn(t, writeTempIamConfig(t, `{"policy":{"defaultEffect":"Deny","storeType":"memory"}}`), address, firstFilerKey, "")
+	session = requestSession(t, configured.stsHandlers, sessionDevKey, assumeSelf)
+	reloadFilerKeys(t, configured, "", "")
+	assert.Equal(t, s3err.ErrNone, readWithSession(t, configured.stsHandlers, session))
+}
+
+// Without another key to go to, a reload changes nothing.
+func TestReloadOfAShortFilerKeyWithoutAFiler(t *testing.T) {
+	if len(GetSSES3KeyManager().GetMasterKey()) > 0 {
+		t.Skip("an SSE-S3 master key takes precedence")
+	}
+	filer := &stsKeyTestFiler{entries: map[string]*filer_pb.Entry{defaultKEKPath: {Name: SSES3KEKFileName, Content: []byte("wrapped")}}}
+	memoryStores := writeTempIamConfig(t, `{"policy":{"defaultEffect":"Deny","storeType":"memory"}}`)
+	s3a := filerKeyServerOn(t, memoryStores, pb.ServerAddress(startSTSKeyTestFiler(t, filer)), firstFilerKey, "")
+	session := requestSession(t, s3a.stsHandlers, sessionDevKey, assumeSelf)
 	reloadFilerKeys(t, s3a, "short", "")
-	requireUse(s3err.ErrNone, third, "short key")
+	assert.Equal(t, s3err.ErrNone, readWithSession(t, s3a.stsHandlers, session))
+
+	_, err := loadIAMManagerFromConfig(memoryStores, func() string { return string(s3a.filerClient.GetCurrentFiler()) }, func() string { return "short" })
+	assert.ErrorContains(t, err, "jwt.filer_signing.key has 5 characters")
 }
 
 func TestReloadKeepsTheSigningKeyOfTheConfigFile(t *testing.T) {

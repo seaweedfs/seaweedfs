@@ -453,6 +453,7 @@ func (fs *FilerServer) findEntryLockingLink(ctx context.Context, intention strin
 func (fs *FilerServer) AtomicRenameEntry(ctx context.Context, req *filer_pb.AtomicRenameEntryRequest) (*filer_pb.AtomicRenameEntryResponse, error) {
 
 	glog.V(1).Infof("AtomicRenameEntry %v", req)
+	req.NewDirectory = cleanFolder(filepath.ToSlash(req.NewDirectory))
 
 	if req.LockName != "" || req.LockToken != "" {
 		oldPath := util.FullPath(filepath.ToSlash(req.OldDirectory)).Child(req.OldName)
@@ -600,6 +601,7 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 func (fs *FilerServer) StreamRenameEntry(req *filer_pb.StreamRenameEntryRequest, stream filer_pb.SeaweedFiler_StreamRenameEntryServer) (err error) {
 
 	glog.V(1).Infof("StreamRenameEntry %v", req)
+	req.NewDirectory = cleanFolder(filepath.ToSlash(req.NewDirectory))
 
 	if req.LockName != "" || req.LockToken != "" {
 		oldPath := util.FullPath(filepath.ToSlash(req.OldDirectory)).Child(req.OldName)

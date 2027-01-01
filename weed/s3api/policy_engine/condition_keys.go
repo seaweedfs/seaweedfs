@@ -34,7 +34,7 @@ func init() {
 		"aws:UserAgent",
 		"aws:userid",
 		"aws:username",
-		"ldap:username",
+		LDAPUsernameKey,
 		"s3:authType",
 		"s3:delimiter",
 		"s3:if-match",
@@ -87,6 +87,10 @@ func CanonicalConditionKey(key string) string {
 	}
 	return key
 }
+
+// LDAPUsernameKey is the condition key with the name that an LDAP provider has for the
+// user who logged in.
+const LDAPUsernameKey = "ldap:username"
 
 // ServerConditionKey reports whether only the server may set key, from the request or from what it
 // knows of the caller, so a claim of that name must not fill it in. Of the aws: keys, only the

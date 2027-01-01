@@ -193,6 +193,9 @@ func (cm *CredentialManager) SaveConfiguration(ctx context.Context, config *iam_
 
 // CreateUser creates a new user, which gets nothing that an earlier user of the name left.
 func (cm *CredentialManager) CreateUser(ctx context.Context, identity *iam_pb.Identity) error {
+	if cm.IsStaticIdentity(identity.GetName()) {
+		return ErrUserAlreadyExists // a stored user of that name has no effect
+	}
 	if err := cm.checkNewAccessKeys(ctx, nil, identity.GetCredentials()...); err != nil {
 		if _, getErr := cm.Store.GetUser(ctx, identity.GetName()); getErr != nil {
 			return err

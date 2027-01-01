@@ -163,6 +163,9 @@ func (s3a *S3ApiServer) bucketVisibleToIdentity(r *http.Request, bucket, owner s
 	if !s3a.iam.isEnabled() {
 		return true, nil
 	}
+	// The query of ListBuckets is not about the bucket: ?location would name
+	// another action, and its prefix is not one of keys.
+	r = objectKeyPolicyRequest(r, http.MethodGet, bucket, "", "")
 	if !identity.allowsPermissionBoundary(r, s3_constants.ACTION_LIST, bucket, "") {
 		return false, nil
 	}
@@ -279,6 +282,10 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 	requestHasACL := hasExplicitBucketACL(r)
 
 	// Object Lock is set in the same call that creates the bucket.
+	if onlyInQuery(r, s3_constants.AmzBucketObjectLockEnabled) {
+		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
+		return
+	}
 	objectLockEnabled := strings.EqualFold(r.Header.Get(s3_constants.AmzBucketObjectLockEnabled), "true")
 
 	// Whether ACLs count in the bucket, and who owns what others upload.

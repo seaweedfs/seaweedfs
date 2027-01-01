@@ -98,6 +98,12 @@ func (s3a *S3ApiServer) isVersionFileKey(object string, extended map[string][]by
 	return version != "" && s3a.hasVersionFileShape(object) && path.Base(s3_constants.NormalizeObjectKey(object)) == s3a.getVersionFileName(version)
 }
 
+// isStoredVersion is isVersionFileKey without the object of a key that ends in
+// ".versions/v_null": the only null version in such a folder is a delete marker.
+func (s3a *S3ApiServer) isStoredVersion(object string, extended map[string][]byte) bool {
+	return s3a.isVersionFileKey(object, extended) && s3lifecycle.VersionIDOfFile(path.Base(object), extended) != ""
+}
+
 func (s3a *S3ApiServer) hasVersionFileShape(object string) bool {
 	key := strings.TrimSuffix(s3_constants.NormalizeObjectKey(object), "/")
 	return strings.HasSuffix(path.Dir(key), s3_constants.VersionsFolder) && strings.HasPrefix(path.Base(key), s3a.getVersionFileName(""))

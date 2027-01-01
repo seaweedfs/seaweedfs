@@ -100,7 +100,7 @@ func (s3a *S3ApiServer) WithTrustConditions(next http.Handler) http.Handler {
 // caller's own credential expires sooner than the shortest session this vend
 // may get, which leaves the catalog telling the client to
 // keep using its own credentials. The session never outlives the caller's
-// credential.
+// credential, or the catalog's OAuth token that the request came with.
 //
 // The access key the caller authenticated with (from ctx) is recorded in the
 // session: a short hash of it ends the session name, so the audit log's
@@ -175,6 +175,7 @@ func (s3a *S3ApiServer) VendTableCredentials(ctx context.Context, principal, buc
 		signingKey, _ := s3a.iam.stsSigningKeys()
 		request.BoundAccessKeyFingerprint = s3_constants.StoredCredentialFingerprint(signingKey, storedKey, storedSecret)
 	}
+	request.BoundIdentity, request.BoundCertificate = s3_constants.UnsignedIdentityFromContext(ctx)
 	duration, shortened := s3a.icebergVendDuration(stsService, requestedSeconds)
 	if duration > 0 {
 		request.DurationSeconds = &duration
@@ -201,6 +202,13 @@ func (s3a *S3ApiServer) VendTableCredentials(ctx context.Context, principal, buc
 		request.NotAfter = time.Unix(expiresAt, 0)
 		if time.Until(request.NotAfter) < time.Duration(floor)*time.Second {
 			return nil, nil
+		}
+	}
+	// It ends with the caller's catalog token as well. That token may be all the
+	// client has, so a short session is better than none.
+	if tokenEnd := s3_constants.CatalogTokenExpirationFromContext(ctx); tokenEnd > 0 {
+		if end := time.Unix(tokenEnd, 0); request.NotAfter.IsZero() || end.Before(request.NotAfter) {
+			request.NotAfter = end
 		}
 	}
 

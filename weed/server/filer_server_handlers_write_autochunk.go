@@ -77,7 +77,8 @@ func (fs *FilerServer) autoChunk(ctx context.Context, w http.ResponseWriter, r *
 			errStr == constants.ErrMsgAppendSaveInsideChunked,
 			errStr == constants.ErrMsgAppendInlineMode,
 			errStr == constants.ErrMsgOffsetWriteInline,
-			errStr == constants.ErrMsgPartialWriteRemoteOnly:
+			errStr == constants.ErrMsgPartialWriteRemoteOnly,
+			errStr == constants.ErrMsgPartialWriteEncrypted:
 			writeJsonError(w, r, http.StatusBadRequest, err)
 		default:
 			writeJsonError(w, r, http.StatusInternalServerError, err)
@@ -488,6 +489,10 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 				return
 			}
 			existingSnapshot = existingEntry.ToProtoEntry()
+			if (len(fileChunks) > 0 || len(content) > 0) && existingSnapshot.SSEType() != filer_pb.SSEType_NONE {
+				replyerr = errors.New(constants.ErrMsgPartialWriteEncrypted)
+				return
+			}
 			if replyerr = checkScopeHardLinkWrite(ctx, existingEntry, existingSnapshot); replyerr != nil {
 				return
 			}
