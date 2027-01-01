@@ -174,10 +174,7 @@ func (fs *SftpServer) readFile(r *sftp.Request) (io.ReaderAt, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := fs.checkFilePermission(absPath, "read"); err != nil {
-		return nil, err
-	}
-	entry, err := fs.getEntry(absPath)
+	entry, err := fs.checkedEntry(absPath, "read")
 	if err != nil {
 		return nil, err
 	}
@@ -594,9 +591,6 @@ func (fs *SftpServer) checkRenameKeepsAcl(absPath, absTarget string) error {
 }
 
 func (fs *SftpServer) setFileStat(absPath string, flags sftp.FileAttrFlags, attrs *sftp.FileStat) error {
-	if err := fs.checkFilePermission(absPath, "write"); err != nil {
-		return err
-	}
 	if flags.Size && attrs.Size > math.MaxInt64 {
 		return fmt.Errorf("size %d is out of range", attrs.Size)
 	}
@@ -604,7 +598,7 @@ func (fs *SftpServer) setFileStat(absPath string, flags sftp.FileAttrFlags, attr
 	// The entry is written back whole, chunks included: written over a
 	// write that landed since the read, it would drop that write's chunks.
 	for attempt := 1; ; attempt++ {
-		entry, err := fs.getEntry(absPath)
+		entry, err := fs.checkedEntry(absPath, "write")
 		if err != nil {
 			return err
 		}
@@ -886,6 +880,11 @@ func (fs *SftpServer) makeDir(absPath string) error {
 		return err
 	}
 	if err := fs.requireParentDir(absPath); err != nil {
+		return err
+	}
+	if entry, err := fs.checkedEntry(absPath, "write"); entry != nil {
+		return os.ErrExist
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	// default mode and ownership

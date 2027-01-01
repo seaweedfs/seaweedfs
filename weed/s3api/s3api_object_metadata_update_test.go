@@ -47,6 +47,8 @@ func chunkFids(entry *filer_pb.Entry) (fids []string) {
 
 func noEntryCheck(*filer_pb.Entry) error { return nil }
 
+func noGovernanceBypass(*filer_pb.Entry) bool { return false }
+
 func sendInBucketB(s3a *S3ApiServer, identity *Identity, method, target, body string, header map[string]string, serve func(*S3ApiServer, http.ResponseWriter, *http.Request)) *httptest.ResponseRecorder {
 	var reader io.Reader
 	if body != "" {

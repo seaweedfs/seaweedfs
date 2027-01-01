@@ -22,6 +22,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"golang.org/x/sync/singleflight"
@@ -254,7 +255,7 @@ func (s3a *S3ApiServer) authorizeArchiveRead(r *http.Request, bucket, archive, v
 // objectEntryForPolicy returns the attributes that conditions on the tags of a
 // key are decided on before the key is read. A member has those of its archive.
 func (s3a *S3ApiServer) objectEntryForPolicy(r *http.Request, bucket, object string) (map[string][]byte, bool) {
-	versionId := r.URL.Query().Get("versionId")
+	versionId := policy_engine.RequestVersionId(r)
 	entry, err := s3a.resolveObjectEntry(bucket, object, versionId)
 	if namesZipExtract(r) && (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
 		(err == nil && isBareDirectory(entry) || err != nil && isObjectEntryMiss(err)) {
