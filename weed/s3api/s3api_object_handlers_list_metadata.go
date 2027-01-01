@@ -120,6 +120,7 @@ func isXMLNameTail(s string) bool {
 // another version of the key. An anonymous caller gets none.
 func (s3a *S3ApiServer) listMetadataFor(r *http.Request, bucket string) func(key string, entry *filer_pb.Entry) *ListUserMetadata {
 	identity, _ := s3_constants.GetIdentityFromContext(r).(*Identity)
+	r = objectKeyPolicyRequest(r, http.MethodGet, bucket, "", "")
 	return func(key string, entry *filer_pb.Entry) *ListUserMetadata {
 		listed := r.WithContext(policy_engine.WithExistingObjectTags(r.Context(), readObjectEntry(entry.GetExtended())))
 		keyReq := objectKeyPolicyRequest(listed, http.MethodGet, bucket, key, "")

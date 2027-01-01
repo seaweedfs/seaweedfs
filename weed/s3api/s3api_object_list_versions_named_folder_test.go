@@ -10,6 +10,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -169,5 +170,49 @@ func TestUnversionedBucketListingFromInsideAHistoryFolder(t *testing.T) {
 		got, walked := list(true)
 		require.Equal(t, want, got, "%+v", tc)
 		require.Equal(t, tc.walked, walked, "%+v", tc)
+	}
+}
+
+// A namespace of S3 Tables that ends in "versions" is not the history of a key,
+// also in a table bucket with versioning.
+func TestVersionedTableBucketListsBelowANamespaceThatEndsInVersions(t *testing.T) {
+	keys := []string{"x.versions/t/data/f", "x.versions/t/metadata/v1", "y/t/data/f"}
+	tree := filerTreeOf("/buckets/test", keys, nil)
+	for _, dir := range []string{"/buckets/test", "/buckets/test/x.versions", "/buckets/test/y"} {
+		for _, record := range tree[dir] {
+			record.Extended = map[string][]byte{s3_constants.ExtS3TablesPrefix + "metadata": []byte("{}")}
+		}
+	}
+	s3a, _ := versionsNamedFolderServer(t, tree)
+	s3a.bucketConfigCache.Set("test", &BucketConfig{Name: "test", Versioning: s3_constants.VersioningEnabled})
+
+	for _, prefix := range []string{"", "x", "x.versions/", "x.versions/t/data/", "y/"} {
+		for _, delimiter := range []string{"", "/"} {
+			name := fmt.Sprintf("prefix %q delimiter %q", prefix, delimiter)
+			want := expectedListing(keys, prefix, delimiter)
+
+			page, err := s3a.listFilerEntries(context.Background(), listObjectsRequest{bucket: "test", prefix: prefix, delimiter: delimiter, maxKeys: 1000})
+			require.NoError(t, err, name)
+			var got []string
+			for _, c := range page.Contents {
+				got = append(got, c.Key)
+			}
+			for _, p := range page.CommonPrefixes {
+				got = append(got, p.Prefix)
+			}
+			assert.Equal(t, want, got, name)
+
+			versions, err := s3a.listObjectVersions("test", prefix, "", "", delimiter, 1000)
+			require.NoError(t, err, name)
+			got = nil
+			for _, e := range versions.Entries {
+				if e.Prefix != nil {
+					got = append(got, e.Prefix.Prefix)
+				} else {
+					got = append(got, e.Version.Key)
+				}
+			}
+			assert.Equal(t, want, got, "versions, "+name)
+		}
 	}
 }

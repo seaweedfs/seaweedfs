@@ -263,6 +263,21 @@ func (t *MetadataProcessor) ResubscribeCh() <-chan struct{} {
 	return t.resubscribeCh
 }
 
+// isOldest reports whether every event before tsNs has been applied.
+func (t *MetadataProcessor) isOldest(tsNs int64) bool {
+	t.activeJobsLock.Lock()
+	defer t.activeJobsLock.Unlock()
+	if t.oldestFailedTsNs != 0 && t.oldestFailedTsNs < tsNs {
+		return false
+	}
+	for active := range t.activeJobTs {
+		if active < tsNs {
+			return false
+		}
+	}
+	return true
+}
+
 // Drain blocks until every admitted job has finished. Callers whose stream
 // just ended use it before reconnecting: a replayed event must not race a
 // still-running job for the same path, or the older write could finish last

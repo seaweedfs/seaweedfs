@@ -3,6 +3,7 @@ package filer
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 )
@@ -57,5 +58,32 @@ func TestStreamListStopsBeforeExpiryAndPatternRefills(t *testing.T) {
 	}
 	if store.getEntry("/dir/a") != nil {
 		t.Fatal("stopping the listing skipped cleanup of the expired entry")
+	}
+}
+
+func TestListDirectoryEntriesMatchesTheWholeNamePattern(t *testing.T) {
+	f, store := newTestFilerWithStubStore(t)
+	putSweepTestEntry(t, store, "/dir", true, 0, time.Now())
+	for _, name := range []string{"a.txt", "log1.txt", "log2.gz", "log2.txt", "log2.txt.bak"} {
+		putSweepTestEntry(t, store, "/dir/"+name, false, 0, time.Now())
+	}
+	for pattern, want := range map[string][]string{
+		"log2.txt": {"log2.txt"},
+		"log?.t*":  {"log1.txt", "log2.txt", "log2.txt.bak"},
+		"log*.tx?": {"log1.txt", "log2.txt"},
+		"?.txt":    {"a.txt"},
+		"none":     nil,
+	} {
+		entries, _, err := f.ListDirectoryEntries(t.Context(), "/dir", "", false, 100, "", pattern, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, entry := range entries {
+			got = append(got, entry.Name())
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("pattern %q lists %v, want %v", pattern, got, want)
+		}
 	}
 }
