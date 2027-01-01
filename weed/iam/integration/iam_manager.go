@@ -2380,6 +2380,12 @@ func (m *IAMManager) GetSTSService() *sts.STSService {
 	return m.stsService
 }
 
+// SetFilerClient assigns the filers that a filer policy store is read from. It is for
+// the startup, before requests are authorized.
+func (m *IAMManager) SetFilerClient(client policy.WithFilerClientFunc) {
+	m.policyEngine.SetFilerClient(client)
+}
+
 // DefaultAllow returns whether the default effect is Allow
 func (m *IAMManager) DefaultAllow() bool {
 	if !m.initialized || m.policyEngine == nil {

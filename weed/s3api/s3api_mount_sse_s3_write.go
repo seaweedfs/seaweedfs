@@ -101,7 +101,8 @@ func (s3a *S3ApiServer) putMountSSES3Object(w http.ResponseWriter, r *http.Reque
 		// Reusing old data is a read as well as a write, even for a pure append.
 		if ranges[0] != s3_constants.MountSSES3Full {
 			if code := s3a.authorizeCopySource(r, bucket, object, ""); code != s3err.ErrNone {
-				if s3a.recheckPolicyForKeyWithLookup(r, http.MethodGet, bucket, object, "", string(s3_constants.ACTION_READ), "putMountSSES3Object") != s3err.ErrNone {
+				recheck := s3a.recheckPolicyForKeyWithLookup(r, http.MethodGet, bucket, object, "", string(s3_constants.ACTION_READ), "putMountSSES3Object")
+				if code = recheckedErrorCode(code, recheck); code != s3err.ErrNone {
 					s3err.WriteErrorResponse(w, r, code)
 					return
 				}

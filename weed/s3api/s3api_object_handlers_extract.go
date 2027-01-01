@@ -245,14 +245,27 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		return root + "/" + rel
 	}
 	// authorizeMember applies to a member key the same checks a standalone
-	// PutObject of that key would face: IAM, table layout, bucket policy,
+	// PutObject of that key would face: IAM, its ACL, table layout, bucket policy,
 	// object-lock header permissions, and existing-entry protections.
 	authorizeMember := func(r *http.Request, memberKey string) s3err.ErrorCode {
 		if !s3_constants.IsValidObjectKey(memberKey) {
 			return s3err.ErrInvalidRequest
 		}
-		if code := s3a.iam.AuthorizeObjectWrite(r, identity, bucket, memberKey); code != s3err.ErrNone {
+		// The policies see the ACL as it counts, also one that is in the signed query.
+		policyReq, code := putObjectACLPolicyRequest(r, s3_constants.ACTION_WRITE, bucket, memberKey)
+		if code != s3err.ErrNone {
 			return code
+		}
+		if code := s3a.iam.AuthorizeObjectWrite(policyReq, identity, bucket, memberKey); code != s3err.ErrNone {
+			return code
+		}
+		if requestsAcl(policyReq) {
+			if code := s3a.iam.AuthorizeObjectAclWrite(policyReq, identity, bucket, memberKey); code != s3err.ErrNone {
+				return code
+			}
+			if code := s3a.checkPutObjectACLPolicy(policyReq, bucket, memberKey); code != s3err.ErrNone {
+				return code
+			}
 		}
 		if err := s3a.validateTableBucketObjectPath(bucket, memberKey); err != nil {
 			return s3err.ErrAccessDenied

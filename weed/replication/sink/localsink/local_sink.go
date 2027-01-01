@@ -360,7 +360,8 @@ func (localsink *LocalSink) createEntry(sourceKey string, entry *filer_pb.Entry,
 		}
 	}()
 
-	if err := tmpFile.Chmod(mode); err != nil {
+	// setuid, setgid and sticky are for the owner of the source, not of the copy
+	if err := tmpFile.Chmod(mode.Perm()); err != nil {
 		return err
 	}
 

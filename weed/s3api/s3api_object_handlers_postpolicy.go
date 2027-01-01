@@ -188,7 +188,7 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 	}
 	// An acl or x-amz-grant-* form field rides onto the upload as ACL headers,
 	// which the PUT path only applies under s3:PutObjectAcl.
-	if postRequestsAcl(r) {
+	if requestsAcl(r) {
 		if errCode := s3a.iam.AuthorizeObjectAclWrite(policyReq, identity, bucket, object); errCode != s3err.ErrNone {
 			s3err.WriteErrorResponse(w, r, s3a.iam.refineDenialForBucketName(r, identity, errCode))
 			return
@@ -223,7 +223,7 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
-	if !s3a.iam.isEnabled() && postRequestsAcl(r) {
+	if requestsAcl(r) {
 		if errCode := s3a.checkPutObjectACLPolicy(policyReq, bucket, object); errCode != s3err.ErrNone {
 			s3err.WriteErrorResponse(w, r, errCode)
 			return
@@ -428,8 +428,8 @@ func validHeaderValues(h http.Header) bool {
 
 var postAclHeaders = []string{s3_constants.AmzCannedAcl, s3_constants.AmzAclFullControl, s3_constants.AmzAclRead, s3_constants.AmzAclReadAcp, s3_constants.AmzAclWrite, s3_constants.AmzAclWriteAcp}
 
-// postRequestsAcl reports whether the POST form fields promoted an ACL.
-func postRequestsAcl(r *http.Request) bool {
+// requestsAcl reports whether the headers, or the form fields promoted to them, set an ACL.
+func requestsAcl(r *http.Request) bool {
 	for _, header := range postAclHeaders {
 		if r.Header.Get(header) != "" {
 			return true

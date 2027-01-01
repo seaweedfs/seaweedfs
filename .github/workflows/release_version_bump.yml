@@ -215,7 +215,20 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.RELEASE_PAT || secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.compute.outputs.app_version }}
-        run: gh release create "$TAG" --title "$TAG" --generate-notes --verify-tag
+        run: |
+          set -euo pipefail
+          NOTES="$RUNNER_TEMP/notes.md"
+          # GitHub refuses a release with more than 125000 characters of notes.
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/releases/generate-notes" -f tag_name="$TAG" --jq .body |
+            sed -E "s|https://github.com/${GITHUB_REPOSITORY}/pull/([0-9]+)|#\1|g" > "$NOTES"
+          if [ "$(LC_ALL=C.UTF-8 wc -m < "$NOTES")" -gt 125000 ]; then
+            echo "::warning::the notes of ${TAG} are too long for a release; the last ones are left out"
+            CHANGELOG=$(tail -n1 "$NOTES")
+            head -c 124000 "$NOTES" | sed '$d' > "$NOTES.cut"
+            printf '\n%s\n' "$CHANGELOG" >> "$NOTES.cut"
+            mv "$NOTES.cut" "$NOTES"
+          fi
+          gh release create "$TAG" --title "$TAG" --notes-file "$NOTES" --verify-tag
 
   downstream:
     needs: release

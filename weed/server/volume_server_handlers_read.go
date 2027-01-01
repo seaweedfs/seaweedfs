@@ -416,7 +416,9 @@ func (vs *VolumeServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request)
 			glog.V(0).Infoln("Unmarshal pairs error:", err)
 		}
 		for k, v := range pairMap {
-			w.Header().Set(k, v)
+			if !needle.IsFramingPair(k) {
+				w.Header().Set(k, v)
+			}
 		}
 	}
 

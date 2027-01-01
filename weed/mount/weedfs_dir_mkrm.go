@@ -214,6 +214,11 @@ func (wfs *WFS) Rmdir(cancel <-chan struct{}, header *fuse.InHeader, name string
 		}
 	}
 
+	// The filer takes a directory for empty while a new file in it is only here.
+	if wfs.holdsUnstoredFile(entryFullPath) {
+		return fuse.Status(syscall.ENOTEMPTY)
+	}
+
 	glog.V(3).Infof("remove directory: %v", entryFullPath)
 	deleteReq := &filer_pb.DeleteEntryRequest{
 		Directory:            string(dirFullPath),

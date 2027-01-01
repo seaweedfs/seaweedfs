@@ -53,6 +53,10 @@ func (f *Filer) replay(peer pb.ServerAddress, resp *filer_pb.SubscribeMetadataRe
 	if inBucketLog && handOn == nil {
 		return nil
 	}
+	if !filer_pb.HasCleanPaths(resp) {
+		glog.V(0).Infof("leave out a change of %q in %q, whose path has no such spelling here", filer_pb.MetadataEventTargetFullPath(resp), resp.Directory)
+		return nil
+	}
 	message := resp.EventNotification
 	dir := resp.Directory
 	if message.NewParentPath != "" {
