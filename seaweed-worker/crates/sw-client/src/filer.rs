@@ -900,8 +900,7 @@ impl FilerClient {
             .delete_entry(req)
             .await
             .map_err(|status| {
-                // The request sets no other precondition.
-                let locked = status.code() == tonic::Code::FailedPrecondition;
+                let locked = refused_for_object_lock(&status);
                 let error = anyhow::Error::new(status).context("DeleteEntry RPC failed");
                 if locked {
                     error.context(ObjectLocked)
@@ -1098,6 +1097,12 @@ impl std::error::Error for EntryExists {}
 /// Whether `err` is an exclusive create that found its entry in place.
 pub fn is_entry_exists(err: &anyhow::Error) -> bool {
     err.downcast_ref::<EntryExists>().is_some()
+}
+
+/// Whether the filer refused a request for S3 Object Lock. It refuses one for a
+/// distributed lock that is not held with the same code, so the text decides.
+fn refused_for_object_lock(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::FailedPrecondition && status.message().contains("Object Lock")
 }
 
 /// Marker [`FilerClient::delete_entry`] attaches when the filer refused to
@@ -1297,6 +1302,23 @@ mod tests {
         assert_eq!(seek_page(10, 10, false, 0), Seek::Restart);
         // EOF does not pin the window: a rewind past a finished listing restarts.
         assert_eq!(seek_page(10, 5, true, 0), Seek::Restart);
+    }
+
+    #[test]
+    fn only_an_object_lock_refusal_counts_as_one() {
+        let locked = "the entry is or holds an object under Object Lock";
+        for (code, message, expected) in [
+            (tonic::Code::FailedPrecondition, locked, true),
+            (
+                tonic::Code::FailedPrecondition,
+                "lock not held: requires t",
+                false,
+            ),
+            (tonic::Code::Unavailable, locked, false),
+        ] {
+            let status = tonic::Status::new(code, message);
+            assert_eq!(refused_for_object_lock(&status), expected, "{status}");
+        }
     }
 
     #[test]
