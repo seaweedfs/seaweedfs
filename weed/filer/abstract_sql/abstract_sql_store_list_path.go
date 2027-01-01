@@ -36,11 +36,15 @@ func SetPathListBatchesForTest(minBatch, maxBatch int64, maxSkip int) (int64, in
 	return prevMin, prevMax, prevSkip
 }
 
-// listDirectoryByPath lists the children of dirPath, stored under shortPath in
+// listDirectoryByPath lists the children of a directory, stored under shortPath in
 // table, from a generator that keys rows by path.
-func (store *AbstractSqlStore) listDirectoryByPath(ctx context.Context, gen PathListSqlGenerator, db TxOrDB, table string, dirPath, shortPath util.FullPath, startFileName string, includeStartFile bool, limit int64, prefix string, eachEntryFunc filer.ListEachEntryFunc) (lastFileName string, err error) {
+func (store *AbstractSqlStore) listDirectoryByPath(ctx context.Context, gen PathListSqlGenerator, db TxOrDB, table string, shortPath util.FullPath, startFileName string, includeStartFile bool, limit int64, prefix string, eachEntryFunc filer.ListEachEntryFunc) (lastFileName string, err error) {
 	dir := string(shortPath)
 	childPrefix := ChildPathPrefix(dir)
+	base := ""
+	if table != DEFAULT_TABLE {
+		base = bucketBase(table)
+	}
 	from := childPrefix + prefix
 	to, _ := PrefixEnd(from)
 	after := ""
@@ -55,7 +59,7 @@ func (store *AbstractSqlStore) listDirectoryByPath(ctx context.Context, gen Path
 	batch := min(max(want, pathListMinBatch), pathListMaxBatch)
 	for want > 0 {
 		sqlText, args := gen.GetSqlListPath(table, dir, after, from, to, batch)
-		entries, read, resume, err := readPathListBatch(ctx, db, sqlText, args, dirPath, dir, childPrefix, want)
+		entries, read, resume, err := readPathListBatch(ctx, db, sqlText, args, base, dir, childPrefix, want)
 		if err != nil {
 			return lastFileName, err
 		}
@@ -100,10 +104,10 @@ type pathListResume struct {
 
 // readPathListBatch returns up to want children of dir from one batch, and
 // where the next batch starts. read counts the rows taken from the batch.
-func readPathListBatch(ctx context.Context, db TxOrDB, sqlText string, args []interface{}, dirPath util.FullPath, dir, childPrefix string, want int64) (entries []*filer.Entry, read int64, resume pathListResume, err error) {
+func readPathListBatch(ctx context.Context, db TxOrDB, sqlText string, args []interface{}, base, dir, childPrefix string, want int64) (entries []*filer.Entry, read int64, resume pathListResume, err error) {
 	rows, err := db.QueryContext(ctx, sqlText, args...)
 	if err != nil {
-		return nil, 0, resume, fmt.Errorf("list %s : %v", dirPath, err)
+		return nil, 0, resume, fmt.Errorf("list %s%s : %v", base, dir, err)
 	}
 	// A transaction has one connection, and the callback may query on it (a
 	// hard link's KvGet), so entries are handed over after the rows close.
@@ -115,7 +119,7 @@ func readPathListBatch(ctx context.Context, db TxOrDB, sqlText string, args []in
 		var rowDir, name string
 		var data []byte
 		if err = rows.Scan(&rowDir, &name, &data); err != nil {
-			return nil, read, resume, fmt.Errorf("scan %s: %v", dirPath, err)
+			return nil, read, resume, fmt.Errorf("scan %s%s: %v", base, dir, err)
 		}
 		read++
 		if rowDir != dir {
@@ -136,7 +140,8 @@ func readPathListBatch(ctx context.Context, db TxOrDB, sqlText string, args []in
 			continue
 		}
 		resume = pathListResume{after: childPrefix + name}
-		entry := &filer.Entry{FullPath: util.NewFullPath(string(dirPath), name)}
+		// The path as it is keyed, which finds the entry again.
+		entry := &filer.Entry{FullPath: util.FullPath(base + childPrefix + name)}
 		if err = decode(entry, util.MaybeDecompressData(data)); err != nil {
 			return nil, read, resume, fmt.Errorf("scan decode %s : %v", entry.FullPath, err)
 		}
@@ -146,7 +151,7 @@ func readPathListBatch(ctx context.Context, db TxOrDB, sqlText string, args []in
 		}
 	}
 	if err = rows.Err(); err != nil {
-		return nil, read, resume, fmt.Errorf("list %s: %w", dirPath, err)
+		return nil, read, resume, fmt.Errorf("list %s%s: %w", base, dir, err)
 	}
 	return entries, read, resume, nil
 }

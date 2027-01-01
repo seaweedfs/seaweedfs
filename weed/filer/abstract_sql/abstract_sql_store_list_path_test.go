@@ -125,6 +125,7 @@ func TestListByPathKeepsDirectoriesWithSlashesApart(t *testing.T) {
 						clear(d.asked)
 						_, err := store.ListDirectoryPrefixedEntries(context.Background(), util.FullPath(dir), start, inclusive, limit, prefix, func(entry *filer.Entry) (bool, error) {
 							got = append(got, entry.Name())
+							require.Equal(t, ChildPathPrefix(dir)+entry.Name(), string(entry.FullPath))
 							return true, nil
 						})
 						what := fmt.Sprintf("list %q from %q (inclusive %v) prefix %q limit %d", dir, start, inclusive, prefix, limit)

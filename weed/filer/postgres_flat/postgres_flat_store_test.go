@@ -178,6 +178,9 @@ func TestListsChildrenBetweenSubtrees(t *testing.T) {
 
 	list := func(dir, start string, inclusive bool, limit int64, prefix string) (names []string) {
 		_, err := store.ListDirectoryPrefixedEntries(ctx, util.FullPath(dir), start, inclusive, limit, prefix, func(entry *filer.Entry) (bool, error) {
+			if _, err := store.FindEntry(ctx, entry.FullPath); err != nil {
+				return false, fmt.Errorf("%s: %w", entry.FullPath, err)
+			}
 			names = append(names, entry.Name())
 			return true, nil
 		})
