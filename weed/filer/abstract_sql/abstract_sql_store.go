@@ -85,6 +85,7 @@ type AbstractSqlStore struct {
 }
 
 var _ filer.BucketAware = (*AbstractSqlStore)(nil)
+var _ filer.BucketForgetter = (*AbstractSqlStore)(nil)
 
 func (store *AbstractSqlStore) CanDropWholeBucket() bool {
 	return store.SupportBucketTable && !store.SkipDDL
@@ -120,6 +121,12 @@ func (store *AbstractSqlStore) OnBucketDeletion(bucket string) {
 	if store.dbs == nil {
 		return
 	}
+	delete(store.dbs, bucket)
+}
+
+func (store *AbstractSqlStore) ForgetBucket(bucket string) {
+	store.dbsLock.Lock()
+	defer store.dbsLock.Unlock()
 	delete(store.dbs, bucket)
 }
 

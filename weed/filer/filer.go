@@ -622,8 +622,8 @@ func (f *Filer) TransactionCovers(ctx context.Context, paths ...util.FullPath) b
 // from BeginTransaction. A store without transactions keeps what is written under
 // ctx, also when that is rolled back.
 func (f *Filer) HasTransaction(ctx context.Context) bool {
-	begun, _ := ctx.Value(transactionBegunKey{}).(bool)
-	return begun
+	transaction, _ := ctx.Value(transactionBegunKey{}).(*begunTransaction)
+	return transaction != nil
 }
 
 // RefusesConflictingCommits reports whether a store transaction begun under ctx
