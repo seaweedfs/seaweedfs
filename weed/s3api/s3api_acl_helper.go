@@ -1,9 +1,7 @@
 package s3api
 
 import (
-	"bytes"
 	"encoding/json"
-	"encoding/xml"
 	"net/http"
 	"slices"
 	"strings"
@@ -68,7 +66,7 @@ func ExtractAcl(r *http.Request, accountManager AccountManager, ownership, bucke
 			return nil, requestBodyErrorCode(err, s3err.ErrInvalidRequest)
 		}
 		var acp s3.AccessControlPolicy
-		err = xmlutil.UnmarshalXML(&acp, xml.NewDecoder(bytes.NewReader(body)), "")
+		err = xmlutil.UnmarshalXML(&acp, newXMLDecoder(body, maxAclGrants), "")
 		if err != nil || acp.Owner == nil || acp.Owner.ID == nil {
 			return nil, s3err.ErrInvalidRequest
 		}

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -391,7 +390,7 @@ func applyPostPolicyFormHeaders(r *http.Request, formValues http.Header) s3err.E
 		tags := url.Values{}
 		if value := formValues.Get("Tagging"); value != "" {
 			tagging := &Tagging{}
-			if err := xml.Unmarshal([]byte(value), tagging); err != nil {
+			if err := unmarshalXML([]byte(value), tagging); err != nil {
 				return s3err.ErrMalformedXML
 			}
 			// Add keeps a repeated key, which the upload then rejects.
