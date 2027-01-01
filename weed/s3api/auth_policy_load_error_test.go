@@ -51,10 +51,10 @@ func TestRequestNeedsThePoliciesOfItsCaller(t *testing.T) {
 		bucket    = "docs"
 		accessKey = "testkey"
 		secretKey = "testsecret"
-		roleArn   = "arn:aws:iam::111122223333:role/Reader"
+		rolePath  = "arn:aws:iam::111122223333:role/"
 	)
 	filer := &policyFiler{files: map[string]string{
-		"allow.json": `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}`,
+		"allow.json": `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"}]}`,
 		"deny.json":  `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"*","Resource":"*"}]}`,
 	}}
 	closed, cancel := context.WithCancel(context.Background())
@@ -76,13 +76,19 @@ func TestRequestNeedsThePoliciesOfItsCaller(t *testing.T) {
 			filer.broken = tt.broken
 			mgr := newTestIAMManagerWithPolicyStore(t, "filer")
 			mgr.SetFilerClient(filer.withFilerClient)
-			require.NoError(t, mgr.CreateRole(context.Background(), "", "Reader", &integration.RoleDefinition{
-				RoleName: "Reader",
-				TrustPolicy: &policy.PolicyDocument{
-					Version:   "2012-10-17",
-					Statement: []policy.Statement{{Effect: "Allow", Principal: "*", Action: []string{"sts:AssumeRole"}}},
-				},
-			}))
+			mgr.SetUserStore(&mockUserStore{})
+			for role, principal := range map[string]any{
+				"TrustsAll":     "*",
+				"TrustsAccount": map[string]any{"AWS": "arn:aws:iam::111122223333:root"},
+			} {
+				require.NoError(t, mgr.CreateRole(context.Background(), "", role, &integration.RoleDefinition{
+					RoleName: role,
+					TrustPolicy: &policy.PolicyDocument{
+						Version:   "2012-10-17",
+						Statement: []policy.Statement{{Effect: "Allow", Principal: principal, Action: []string{"sts:AssumeRole"}}},
+					},
+				}))
+			}
 			iam := &IdentityAccessManagement{iamIntegration: NewS3IAMIntegration(mgr, "")}
 			require.NoError(t, iam.loadS3ApiConfiguration(&iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{{
 				Name:        "test",
@@ -104,19 +110,31 @@ func TestRequestNeedsThePoliciesOfItsCaller(t *testing.T) {
 			require.Equal(t, tt.want, iam.AuthorizeObjectDelete(request(http.MethodPost, "/"+bucket+"?delete"), user, bucket, "key", ""), "batch delete")
 			require.Equal(t, tt.want, iam.authorizeIamActionOn(request(http.MethodPost, "/"), user, "ListAccessKeys", "test", "arn:aws:iam:::user/test"), "own access keys")
 
-			body := url.Values{"Action": {"AssumeRole"}, "Version": {"2011-06-15"}, "RoleArn": {roleArn}, "RoleSessionName": {"session"}}.Encode()
-			req, err := newTestRequest(http.MethodPost, "http://sts.seaweedfs.test/", int64(len(body)), strings.NewReader(body))
-			require.NoError(t, err)
-			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-			require.NoError(t, signRequestV4(req, accessKey, secretKey))
-			rec := httptest.NewRecorder()
-			NewSTSHandlers(mgr.GetSTSService(), iam).handleAssumeRole(rec, req.WithContext(tt.ctx))
 			wantStatus := map[s3err.ErrorCode]int{
 				s3err.ErrNone:          http.StatusOK,
 				s3err.ErrAccessDenied:  http.StatusForbidden,
 				s3err.ErrInternalError: http.StatusInternalServerError,
 			}[tt.want]
-			require.Equal(t, wantStatus, rec.Code, rec.Body.String())
+			sts := NewSTSHandlers(mgr.GetSTSService(), iam)
+			for name, call := range map[string]struct {
+				handle http.HandlerFunc
+				form   url.Values
+			}{
+				"role that trusts all":         {sts.handleAssumeRole, url.Values{"Action": {"AssumeRole"}, "RoleArn": {rolePath + "TrustsAll"}, "RoleSessionName": {"session"}}},
+				"role that trusts the account": {sts.handleAssumeRole, url.Values{"Action": {"AssumeRole"}, "RoleArn": {rolePath + "TrustsAccount"}, "RoleSessionName": {"session"}}},
+				"no role":                      {sts.handleAssumeRole, url.Values{"Action": {"AssumeRole"}, "RoleSessionName": {"session"}}},
+				"federation token":             {sts.handleGetFederationToken, url.Values{"Action": {"GetFederationToken"}, "Name": {"federated"}}},
+			} {
+				call.form.Set("Version", "2011-06-15")
+				body := call.form.Encode()
+				req, err := newTestRequest(http.MethodPost, "http://sts.seaweedfs.test/", int64(len(body)), strings.NewReader(body))
+				require.NoError(t, err)
+				req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+				require.NoError(t, signRequestV4(req, accessKey, secretKey))
+				rec := httptest.NewRecorder()
+				call.handle(rec, req.WithContext(tt.ctx))
+				require.Equal(t, wantStatus, rec.Code, "%s: %s", name, rec.Body.String())
+			}
 		})
 	}
 }

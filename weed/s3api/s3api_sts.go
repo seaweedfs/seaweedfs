@@ -15,7 +15,6 @@ import (
 	"maps"
 	"net/http"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -186,12 +185,15 @@ func (h *STSHandlers) callerPrincipalArn(identity *Identity) string {
 	return fmt.Sprintf("arn:aws:iam::%s:user/%s", h.getAccountID(), identity.Name)
 }
 
-// policiesAllowRole reports whether the policies of the identity allow it to assume
+// policiesAllowRole returns ErrNone if the policies of the identity allow it to assume
 // the role. They can have any of the ARNs of the role, whichever one the request has.
-func (h *STSHandlers) policiesAllowRole(r *http.Request, identity *Identity, roleArn string) bool {
-	return slices.ContainsFunc(h.stsService.RoleARNs(roleArn), func(arn string) bool {
-		return h.iam.verifyActionBeyondS3(r, identity, Action(sts.ActionAssumeRole), arn) == s3err.ErrNone
-	})
+func (h *STSHandlers) policiesAllowRole(r *http.Request, identity *Identity, roleArn string) s3err.ErrorCode {
+	for _, arn := range h.stsService.RoleARNs(roleArn) {
+		if errCode := h.iam.verifyActionBeyondS3(r, identity, Action(sts.ActionAssumeRole), arn); errCode != s3err.ErrAccessDenied {
+			return errCode
+		}
+	}
+	return s3err.ErrAccessDenied
 }
 
 // assumeRoleWithWebIdentity dispatches the request through the IAMManager
@@ -509,6 +511,8 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 	// trustedPrincipal is the caller a named role's trust policy admitted;
 	// issuance evaluates that trust again on the definition it binds.
 	var trustedPrincipal string
+	// trustErrCode is what the caller's policies answer for a role that trusts its account.
+	trustErrCode := s3err.ErrNone
 
 	// A named role is authorized by its trust policy, which declares which
 	// principals may assume it, so no separate identity-side sts:AssumeRole allow
@@ -527,11 +531,12 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 		callerArn := h.callerPrincipalArn(identity)
 		trustedPrincipal = callerArn
 		r = r.WithContext(sts.WithAccountTrust(r.Context(), sync.OnceValue(func() bool {
-			return h.policiesAllowRole(r, identity, roleArn)
+			trustErrCode = h.policiesAllowRole(r, identity, roleArn)
+			return trustErrCode == s3err.ErrNone
 		})))
 		if err := h.iam.ValidateTrustPolicyForPrincipal(r.Context(), roleArn, callerArn); err != nil {
 			glog.V(2).Infof("AssumeRole: %s not authorized to assume %s: %v", identity.Name, roleArn, err)
-			h.writeSTSErrorResponse(w, r, STSErrAccessDenied,
+			h.writePolicyErrorResponse(w, r, trustErrCode,
 				fmt.Errorf("user %s is not authorized to assume role %s", identity.Name, roleArn))
 			return
 		}
@@ -539,13 +544,9 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 		if identity.allowsPermissionBoundary(r, Action(sts.ActionAssumeRole), "", "") {
 			errCode = h.iam.explicitDenyByIAM(r, identity, callerArn, sts.ActionAssumeRole, roleArn)
 		}
-		if errCode == s3err.ErrInternalError {
-			h.writeSTSErrorResponse(w, r, STSErrInternalError, fmt.Errorf("the policies of user %s cannot be loaded", identity.Name))
-			return
-		}
 		if errCode != s3err.ErrNone {
 			glog.V(2).Infof("AssumeRole: identity policy denies %s assuming %s", identity.Name, roleArn)
-			h.writeSTSErrorResponse(w, r, STSErrAccessDenied,
+			h.writePolicyErrorResponse(w, r, errCode,
 				fmt.Errorf("user %s is not authorized to assume role %s", identity.Name, roleArn))
 			return
 		}
@@ -554,9 +555,13 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 		// session ends up with an empty role name in its assumed-role ARN.
 		roleArn = h.callerPrincipalArn(identity)
 		glog.V(2).Infof("AssumeRole: no RoleArn provided, defaulting to caller identity: %s", roleArn)
-		if len(identity.permissionBoundary) > 0 || h.iam.VerifyActionPermission(r, identity, Action(sts.ActionAssumeRole), "", "") != s3err.ErrNone {
+		errCode := s3err.ErrAccessDenied
+		if len(identity.permissionBoundary) == 0 {
+			errCode = h.iam.VerifyActionPermission(r, identity, Action(sts.ActionAssumeRole), "", "")
+		}
+		if errCode != s3err.ErrNone {
 			glog.Warningf("AssumeRole: caller %s attempted to assume role without RoleArn and lacks global sts:AssumeRole permission", identity.Name)
-			h.writeSTSErrorResponse(w, r, STSErrAccessDenied, fmt.Errorf("access denied"))
+			h.writePolicyErrorResponse(w, r, errCode, fmt.Errorf("access denied"))
 			return
 		}
 		if callerSession != nil {
@@ -627,7 +632,7 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 	if errors.Is(err, integration.ErrTrustPolicyDenied) {
 		// The role was replaced after its trust check by one that does not
 		// trust the caller.
-		h.writeSTSErrorResponse(w, r, STSErrAccessDenied, fmt.Errorf("trust policy denies access"))
+		h.writePolicyErrorResponse(w, r, trustErrCode, fmt.Errorf("trust policy denies access"))
 		return
 	}
 	if err != nil {
@@ -872,9 +877,13 @@ func (h *STSHandlers) handleGetFederationToken(w http.ResponseWriter, r *http.Re
 	glog.V(2).Infof("GetFederationToken: caller identity=%s, name=%s", identity.Name, name)
 
 	// Check if the caller is authorized to call GetFederationToken
-	if len(identity.permissionBoundary) > 0 || h.iam.VerifyActionPermission(r, identity, Action(sts.ActionGetFederationToken), "", "") != s3err.ErrNone {
+	policyErrCode := s3err.ErrAccessDenied
+	if len(identity.permissionBoundary) == 0 {
+		policyErrCode = h.iam.VerifyActionPermission(r, identity, Action(sts.ActionGetFederationToken), "", "")
+	}
+	if policyErrCode != s3err.ErrNone {
 		glog.V(2).Infof("GetFederationToken: caller %s is not authorized to call GetFederationToken", identity.Name)
-		h.writeSTSErrorResponse(w, r, STSErrAccessDenied,
+		h.writePolicyErrorResponse(w, r, policyErrCode,
 			fmt.Errorf("user %s is not authorized to call GetFederationToken", identity.Name))
 		return
 	}
@@ -1355,6 +1364,16 @@ type STSErrorResponse struct {
 		Message string `xml:"Message"`
 	} `xml:"Error"`
 	RequestId string `xml:"RequestId"`
+}
+
+// writePolicyErrorResponse answers a request that the policies of its caller do not
+// allow with denied, or with an internal error if one of them could not be loaded.
+func (h *STSHandlers) writePolicyErrorResponse(w http.ResponseWriter, r *http.Request, errCode s3err.ErrorCode, denied error) {
+	if errCode == s3err.ErrInternalError {
+		h.writeSTSErrorResponse(w, r, STSErrInternalError, errors.New("the policies of the caller cannot be loaded"))
+		return
+	}
+	h.writeSTSErrorResponse(w, r, STSErrAccessDenied, denied)
 }
 
 // writeSTSErrorResponse writes an STS error response
