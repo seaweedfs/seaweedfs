@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/metadata"
+
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -123,5 +126,25 @@ func TestRequiredBucketIsWithItsOwner(t *testing.T) {
 				t.Errorf("write into a bucket that its owner has: %v", err)
 			}
 		})
+	}
+}
+
+// The caller deletes the chunks it sent. It does not know the manifest that the
+// filer folded them into.
+func TestRequiredBucketIsMissingForAFoldedFile(t *testing.T) {
+	fs, volume := newReuseManifestServer(t, newRenameTestStore())
+	fs.filer.DirBucketsPath = "/test-buckets"
+	required := metadata.NewIncomingContext(context.Background(), metadata.Pairs(filer_pb.RequireBucketKey, "true"))
+	resp, err := fs.CreateEntry(required, &filer_pb.CreateEntryRequest{
+		Directory: "/test-buckets/gone", Entry: walEntry(filer.SmallChunkManifestBatch + 10),
+	})
+	require.NoError(t, err)
+	require.Equal(t, filer_pb.FilerError_BUCKET_DELETED, resp.ErrorCode)
+	require.Equal(t, 1, volume.uploadCount())
+	var queued []string
+	fs.filer.FileIdDeletionQueue.Consume(func(fileIds []string) { queued = append(queued, fileIds...) })
+	require.Len(t, queued, 1, "only the folded manifest is deleted")
+	for _, chunk := range walChunkIds(walChunks(filer.SmallChunkManifestBatch + 10)) {
+		require.NotEqual(t, chunk, filer.ChunkIdentity(queued[0]))
 	}
 }

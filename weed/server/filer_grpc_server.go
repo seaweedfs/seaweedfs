@@ -552,14 +552,16 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 		fs.filer.DeleteReplacedChunks(newEntry.FullPath, garbage)
 	} else {
 		glog.V(3).InfofCtx(ctx, "CreateEntry %s: %v", filepath.Join(req.Directory, req.Entry.Name), createErr)
-		if errors.Is(createErr, filer.ErrReplacesLinkable) {
-			// the owner folds the chunks again
+		if replacesLinkable := errors.Is(createErr, filer.ErrReplacesLinkable); replacesLinkable || errors.Is(createErr, filer_pb.ErrBucketDeleted) {
+			// the owner folds the chunks again, and the caller does not know the folded ones
 			kept := req.Entry.GetChunks()
 			if replaced != nil {
 				kept = slices.Concat(kept, replaced.GetChunks())
 			}
 			fs.filer.DeleteChunksNotRecursive(filer.DoMinusChunks(chunks, kept))
-			return nil, createErr
+			if replacesLinkable {
+				return nil, createErr
+			}
 		}
 		if errors.Is(createErr, filer.ErrFollowsLog) {
 			return nil, createErr // bucketUnary sends it to the new owner
