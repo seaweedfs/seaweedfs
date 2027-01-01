@@ -1,12 +1,9 @@
 name: Block Test
 
 on:
+  # No path filter here: "block gate" below has to report on every pull request,
+  # or it could not be a required check. The suites start only for a block file.
   pull_request:
-    paths:
-      - "seaweed-block/**"
-      - ".github/workflows/block-*.yml"
-      - ".github/block/**"
-      - ".github/dockerfiles/block-*.Dockerfile"
     # ready_for_review: a Draft runs no Go suite (below); marking it ready starts one.
     types: [opened, synchronize, reopened, ready_for_review]
   push:
@@ -33,7 +30,32 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  scope:
+    name: block files changed?
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      touched: ${{ steps.scope.outputs.touched }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Two commits: the merge commit of the pull request and its base parent.
+          fetch-depth: 2
+
+      - name: Scope
+        id: scope
+        # A merge to master starts this workflow only for a block file (see on).
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            python3 -I ../.github/block/scripts/block-gate.py scope HEAD^1 HEAD >>"$GITHUB_OUTPUT"
+          else
+            echo touched=yes >>"$GITHUB_OUTPUT"
+          fi
+
   test:
+    needs: scope
     # One job, two suites, one runner selection. 'unit' is the Go suite below;
     # 'process' runs the process-level tests: real blockmaster, blockvolume and
     # sw-block against a pinned SeaweedFS release. Those tests are named in
@@ -47,7 +69,7 @@ jobs:
     name: ${{ matrix.suite == 'unit' && 'go test (linux)' || 'process-level tests (real binaries)' }}
     # The suite writes heavily to the runner disk (real files, fsync), so a
     # Draft PR skips it; its author tests locally until the PR is ready.
-    if: github.event_name == 'push' || !github.event.pull_request.draft
+    if: needs.scope.outputs.touched == 'yes' && (github.event_name == 'push' || !github.event.pull_request.draft)
     # Hosted by default until this repository has a registered block pool.
     # Set BLOCK_RUNNER_LABEL only for an available dedicated label. Forks
     # always stay on disposable GitHub-hosted runners.
@@ -90,6 +112,7 @@ jobs:
       - name: Nested module CI contracts
         run: |
           python3 -I ../.github/block/scripts/block-ci-port-test.py
+          python3 -I ../.github/block/scripts/block-gate-test.py
           python3 -B ../.github/block/scripts/runner-workspace-test.py
 
       - name: Relative documentation links
@@ -479,3 +502,24 @@ jobs:
               sys.exit(1)
           print(f"runner_workspace_clean path={str(root)!r}")
           PY
+
+  gate:
+    name: block gate
+    needs: [scope, test]
+    if: always() && github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      SCOPE: ${{ needs.scope.result }}
+      TOUCHED: ${{ needs.scope.outputs.touched }}
+      TESTS: ${{ needs.test.result }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/block/scripts
+
+      - name: Judge
+        working-directory: .
+        run: python3 -I .github/block/scripts/block-gate.py judge "$SCOPE" "$TOUCHED" "$TESTS"

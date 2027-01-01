@@ -498,6 +498,10 @@ class PortTests(unittest.TestCase):
         for name in ("test", "known-bugs"):
             text = (ROOT / (".github/workflows/block-" + name + ".yml")).read_text()
             lines = [line.strip() for line in text.splitlines() if line.strip().startswith("runs-on:")]
+            # "block files changed?" and "block gate" run no test and stay on hosted runners.
+            if name == "test":
+                self.assertEqual(lines.count("runs-on: ubuntu-latest"), 2)
+                lines = [line for line in lines if line != "runs-on: ubuntu-latest"]
             self.assertEqual(lines, ["runs-on: " + expected])
 
     def test_rerun_during_local_checks_cannot_report_ready(self):
