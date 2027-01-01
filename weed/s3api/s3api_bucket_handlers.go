@@ -282,6 +282,10 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 	requestHasACL := hasExplicitBucketACL(r)
 
 	// Object Lock is set in the same call that creates the bucket.
+	if onlyInQuery(r, s3_constants.AmzBucketObjectLockEnabled) {
+		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
+		return
+	}
 	objectLockEnabled := strings.EqualFold(r.Header.Get(s3_constants.AmzBucketObjectLockEnabled), "true")
 
 	// Whether ACLs count in the bucket, and who owns what others upload.

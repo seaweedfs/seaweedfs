@@ -956,6 +956,21 @@ func TestPresignedQueryHeaders(t *testing.T) {
 	require.Equal(t, s3err.ErrNone, verify(r))
 	assert.Empty(t, r.Header.Get("X-Amz-Meta-Foo"))
 
+	// CreateBucket takes those of a bucket.
+	r = presign(http.MethodPut, "x-amz-bucket-object-lock-enabled=true&x-amz-object-ownership=ObjectWriter&"+query, nil)
+	r = mux.SetURLVars(r, map[string]string{"bucket": "bucket"})
+	require.Equal(t, s3err.ErrNone, verify(r))
+	assert.Equal(t, "true", r.Header.Get(s3_constants.AmzBucketObjectLockEnabled))
+	assert.Equal(t, "ObjectWriter", r.Header.Get(s3_constants.AmzObjectOwnership))
+	assert.Empty(t, r.Header.Get("X-Amz-Meta-Foo"))
+
+	// A server without users takes them as well.
+	r = presign(http.MethodPut, query, nil)
+	(&IdentityAccessManagement{}).Auth(func(_ http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "bar", r.Header.Get("X-Amz-Meta-Foo"))
+	}, s3_constants.ACTION_WRITE)(httptest.NewRecorder(), r)
+	assert.Equal(t, "bar", r.Header.Get("X-Amz-Meta-Foo"))
+
 	// A query parameter on a header-signed request is not a header.
 	r = httptest.NewRequest(http.MethodPut, "http://s3.example.com/bucket/key?"+query, nil)
 	require.NoError(t, signRawHTTPRequest(context.Background(), r, regionTestAccessKey, regionTestSecretKey, "us-east-1"))

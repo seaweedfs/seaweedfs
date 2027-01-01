@@ -1237,13 +1237,24 @@ var presignedQueryHeaderNames = map[string]bool{
 	s3_constants.AmzObjectLockLegalHold:                  true,
 }
 
+// presignedBucketQueryHeaderNames are those of CreateBucket.
+var presignedBucketQueryHeaderNames = map[string]bool{
+	s3_constants.AmzBucketObjectLockEnabled: true,
+	s3_constants.AmzObjectOwnership:         true,
+}
+
 // presignedQueryHeaders returns the request headers carried by a presigned
 // URL's query string.
 func presignedQueryHeaders(r *http.Request) http.Header {
+	_, object := s3_constants.GetBucketAndObject(r)
 	headers := make(http.Header)
 	for key, values := range parseRequestQuery(r) {
 		name := http.CanonicalHeaderKey(key)
-		if presignedQueryHeaderNames[name] || hasPrefixFold(name, s3_constants.AmzUserMetaPrefix) {
+		taken := presignedBucketQueryHeaderNames[name]
+		if object != "" {
+			taken = presignedQueryHeaderNames[name] || hasPrefixFold(name, s3_constants.AmzUserMetaPrefix)
+		}
+		if taken {
 			headers[name] = append(headers[name], values...)
 		}
 	}
@@ -1255,11 +1266,15 @@ func presignedQueryHeaders(r *http.Request) http.Header {
 }
 
 // takesPresignedQueryHeaders reports whether the request is a PutObject,
-// CopyObject or CreateMultipartUpload. A part upload or completion uses the
-// settings of its upload, and subresource, STS or bucket requests store none.
+// CopyObject, CreateMultipartUpload or CreateBucket. A part upload or completion
+// uses the settings of its upload, and subresource or STS requests store none.
 func takesPresignedQueryHeaders(r *http.Request) bool {
 	query := r.URL.Query()
-	if _, object := s3_constants.GetBucketAndObject(r); object == "" || query.Has("uploadId") {
+	bucket, object := s3_constants.GetBucketAndObject(r)
+	if object == "" {
+		return bucket != "" && r.Method == http.MethodPut
+	}
+	if query.Has("uploadId") {
 		return false
 	}
 	switch r.Method {
@@ -1296,6 +1311,18 @@ func applyPresignedQueryHeaders(r *http.Request) s3err.ErrorCode {
 	}
 	maps.Copy(r.Header, headers)
 	return s3err.ErrNone
+}
+
+// onlyInQuery reports whether the query has a value for one of the headers that the
+// request does not have as a header, nor got from a presigned query.
+func onlyInQuery(r *http.Request, names ...string) bool {
+	for key, values := range parseRequestQuery(r) {
+		name := http.CanonicalHeaderKey(key)
+		if slices.Contains(names, name) && r.Header.Get(name) == "" && strings.Join(values, "") != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // verifySignedHeadersCoverage checks x-amz-* headers, the vector search mode
