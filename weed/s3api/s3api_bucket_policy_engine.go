@@ -69,9 +69,7 @@ func (bpe *BucketPolicyEngine) LoadBucketPolicy(bucket string, entry *filer_pb.E
 func (bpe *BucketPolicyEngine) LoadBucketPolicyFromCache(bucket string, policyDoc *policy_engine.PolicyDocument) error {
 	bpe.loading.Lock()
 	defer bpe.loading.Unlock()
-	if policyDoc == &unreadableBucketPolicy {
-		bpe.unreadable.Store(bucket, true)
-	} else {
+	if policyDoc != &unreadableBucketPolicy {
 		bpe.unreadable.Delete(bucket)
 	}
 	if policyDoc == nil {
@@ -92,6 +90,10 @@ func (bpe *BucketPolicyEngine) LoadBucketPolicyFromCache(bucket string, policyDo
 	if err := bpe.engine.SetBucketPolicy(bucket, string(policyJSON)); err != nil {
 		glog.Errorf("Failed to load bucket policy for %s: %v", bucket, err)
 		return err
+	}
+
+	if policyDoc == &unreadableBucketPolicy {
+		bpe.unreadable.Store(bucket, true) // not before, as requests do not wait for the lock
 	}
 
 	glog.V(4).Infof("Loaded bucket policy for %s into policy engine from cache", bucket)
