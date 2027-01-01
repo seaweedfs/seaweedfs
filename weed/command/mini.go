@@ -2174,6 +2174,10 @@ func startMiniAdminWithWorker(allServicesReady chan struct{}) {
 	if *miniAdminOptions.dataDir == "" {
 		// Use a subdirectory in the main data folder
 		*miniAdminOptions.dataDir = miniDataPath(*miniDataFolders, "admin")
+		// earlier versions joined the folder to the whole -dir list
+		if old := filepath.Join(*miniDataFolders, "admin"); old != *miniAdminOptions.dataDir && util.FolderExists(old) {
+			glog.Warningf("admin settings in %s are not used: move them to %s, or set -admin.dataDir", old, *miniAdminOptions.dataDir)
+		}
 	}
 
 	// Normalize URL prefix the same way `weed admin` does.
