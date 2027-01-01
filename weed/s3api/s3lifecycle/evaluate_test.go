@@ -4,6 +4,8 @@ import (
 	"math"
 	"testing"
 	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // idx is a small helper for tests that need to express NoncurrentIndex as
@@ -67,7 +69,7 @@ func TestEvaluateAction_ManyDaysAreNotDue(t *testing.T) {
 			if got := EvaluateAction(rule, kind, info, now); got.Action != ActionNone {
 				t.Errorf("%d days, kind %v: action %v after an hour", days, kind, got.Action)
 			}
-			if due := ComputeDueAt(rule, kind, info); due.Before(mod.AddDate(0, 0, 20)) {
+			if due := ComputeDueAt(rule, kind, info); due.Before(mod.Add(100000 * util.LifeCycleInterval)) {
 				t.Errorf("%d days, kind %v: due at %v", days, kind, due)
 			}
 		}
