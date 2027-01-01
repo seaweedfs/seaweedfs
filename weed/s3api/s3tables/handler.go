@@ -698,6 +698,40 @@ func (h *S3TablesHandler) authorizeAbsentTarget(r *http.Request, filerClient Fil
 		grant(operation, canonicalARN, ctx)
 }
 
+// knowsBucket reports whether a caller refused an operation on a table bucket
+// may be told so: it owns the bucket or may read it. Any other caller gets the
+// answer for a missing bucket.
+func knowsBucket(principal, owner, bucketPolicy, bucketARN string, ctx *PolicyContext) bool {
+	return principal == owner && withinActionBoundary("GetTableBucket", ctx) ||
+		CheckPermissionWithContext("GetTableBucket", principal, owner, bucketPolicy, bucketARN, ctx)
+}
+
+// knowsTable is knowsBucket for a table.
+func (h *S3TablesHandler) knowsTable(r *http.Request, filerClient FilerClient, table *filer_pb.Entry, bucketName, namespaceName, tableName, ownerAccountID string) bool {
+	if h.getAccountID(r) == ownerAccountID &&
+		withinActionBoundary("GetTable", &PolicyContext{ActionBoundary: h.actionBoundaryFor(r), TableBucketName: bucketName}) {
+		return true
+	}
+	mayRead, err := h.mayReadTable(r, filerClient, table, bucketName, namespaceName, tableName, ownerAccountID)
+	return err == nil && mayRead
+}
+
+func (h *S3TablesHandler) writeBucketDenied(w http.ResponseWriter, principal, owner, bucketPolicy, bucketARN string, ctx *PolicyContext, message string) {
+	if knowsBucket(principal, owner, bucketPolicy, bucketARN, ctx) {
+		h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, message)
+	} else {
+		h.writeError(w, http.StatusNotFound, ErrCodeNoSuchBucket, fmt.Sprintf("table bucket %s not found", ctx.TableBucketName))
+	}
+}
+
+func (h *S3TablesHandler) writeTableDenied(w http.ResponseWriter, r *http.Request, filerClient FilerClient, table *filer_pb.Entry, bucketName, namespaceName, tableName, ownerAccountID, message string) {
+	if h.knowsTable(r, filerClient, table, bucketName, namespaceName, tableName, ownerAccountID) {
+		h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, message)
+	} else {
+		h.writeError(w, http.StatusNotFound, ErrCodeNoSuchTable, fmt.Sprintf("table %s not found", tableName))
+	}
+}
+
 func (h *S3TablesHandler) readTags(ctx context.Context, client filer_pb.SeaweedFilerClient, path string) (map[string]string, error) {
 	entry, err := h.lookupEntry(ctx, client, path)
 	if err != nil {

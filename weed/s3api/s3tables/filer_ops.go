@@ -470,6 +470,16 @@ func extendedAttr(entry *filer_pb.Entry, key string) ([]byte, error) {
 	return data, nil
 }
 
+// bucketMetadataAttr returns the metadata xattr of a table bucket's entry. A
+// plain bucket has none and reads as a missing entry.
+func bucketMetadataAttr(entry *filer_pb.Entry) ([]byte, error) {
+	data, err := extendedAttr(entry, ExtendedKeyMetadata)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", filer_pb.ErrNotFound, err)
+	}
+	return data, nil
+}
+
 // readNamespaceMetadataAttr returns the namespace-metadata xattr at
 // namespacePath. A directory without it is not a namespace — a delete that kept
 // the data under it leaves one — so its absence reads as a missing entry. So

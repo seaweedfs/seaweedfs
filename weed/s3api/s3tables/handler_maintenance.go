@@ -340,7 +340,7 @@ func (h *S3TablesHandler) authorizeMaintenanceBucket(r *http.Request, filerClien
 		if entry, err = h.lookupEntry(r.Context(), client, bucketPath); err != nil {
 			return err
 		}
-		data, err := extendedAttr(entry, ExtendedKeyMetadata)
+		data, err := bucketMetadataAttr(entry)
 		if err != nil {
 			return err
 		}
@@ -359,7 +359,7 @@ func (h *S3TablesHandler) authorizeMaintenanceBucket(r *http.Request, filerClien
 
 	bucketARN := h.generateTableBucketARN(bucketMetadata.OwnerAccountID, bucketName)
 	principal := h.getAccountID(r)
-	if !CheckPermissionWithContext(operation, principal, bucketMetadata.OwnerAccountID, bucketPolicy, bucketARN, &PolicyContext{
+	ctx := &PolicyContext{
 		TrustedIssuers:   h.trustedIssuers(r),
 		Subject:          callerSubject(r),
 		CallerArns:       callerArns(r),
@@ -371,8 +371,13 @@ func (h *S3TablesHandler) authorizeMaintenanceBucket(r *http.Request, filerClien
 		ActionBoundary:   h.actionBoundaryFor(r),
 		IdentityPolicy:   h.identityPolicyFor(r),
 		DefaultAllow:     h.defaultAllowFor(r),
-	}) {
-		return authorizedBucket{}, NewAuthError(operation, principal, "not authorized to "+operation)
+	}
+	if !CheckPermissionWithContext(operation, principal, bucketMetadata.OwnerAccountID, bucketPolicy, bucketARN, ctx) {
+		denied := NewAuthError(operation, principal, "not authorized to "+operation)
+		if !knowsBucket(principal, bucketMetadata.OwnerAccountID, bucketPolicy, bucketARN, ctx) {
+			return authorizedBucket{}, fmt.Errorf("%w: %w", filer_pb.ErrNotFound, denied)
+		}
+		return authorizedBucket{}, denied
 	}
 
 	return authorizedBucket{arn: bucketARN, entry: entry, createdAt: bucketMetadata.CreatedAt}, nil
@@ -440,7 +445,11 @@ func (h *S3TablesHandler) authorizeMaintenanceTable(r *http.Request, filerClient
 	}
 	if deniedByPolicy(operation, principal, tablePolicy, tableARN, ctx) ||
 		!CheckPermissionWithContext(operation, principal, metadata.OwnerAccountID, bucketPolicy, tableARN, ctx) {
-		return authorizedTable{}, NewAuthError(operation, principal, "not authorized to "+operation)
+		denied := NewAuthError(operation, principal, "not authorized to "+operation)
+		if !h.knowsTable(r, filerClient, table, bucketName, namespaceName, tableName, metadata.OwnerAccountID) {
+			return authorizedTable{}, fmt.Errorf("%w: %w", filer_pb.ErrNotFound, denied)
+		}
+		return authorizedTable{}, denied
 	}
 
 	return authorizedTable{arn: tableARN, table: table, bucket: bucket, createdAt: metadata.CreatedAt}, nil
