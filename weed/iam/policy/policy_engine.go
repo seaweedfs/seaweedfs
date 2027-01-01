@@ -1421,18 +1421,24 @@ func (e *PolicyEngine) evaluateIPCondition(block map[string]interface{}, evalCtx
 
 // EvaluateStringCondition evaluates string-based conditions
 func (e *PolicyEngine) EvaluateStringCondition(block map[string]interface{}, evalCtx *EvaluationContext, shouldMatch bool, useWildcard bool, forAllValues bool) bool {
-	return evaluateStrings(block, evalCtx, shouldMatch, forAllValues, func(expected, value string) bool {
+	return evaluateStrings(block, evalCtx, shouldMatch, useWildcard, forAllValues, func(expected, value string) bool {
 		if useWildcard {
 			return awsIAMResourceMatch(expected, value, evalCtx)
 		}
-		return expandPolicyVariables(expected, evalCtx) == value
+		return expected == value
 	})
 }
 
-func evaluateStrings(block map[string]interface{}, evalCtx *EvaluationContext, shouldMatch, forAllValues bool, matches func(expected, value string) bool) bool {
+func evaluateStrings(block map[string]interface{}, evalCtx *EvaluationContext, shouldMatch, useWildcard, forAllValues bool, matches func(expected, value string) bool) bool {
 	for key, expectedValues := range block {
 		contextValue, _ := evalCtx.contextValue(key)
 		expected := conditionStrings(expectedValues)
+		if !useWildcard {
+			// once, not for each value of the request
+			for i, pattern := range expected {
+				expected[i] = expandPolicyVariables(pattern, evalCtx)
+			}
+		}
 		if !valuesSatisfy(conditionStrings(contextValue), forAllValues, func(value string) bool {
 			return shouldMatch == slices.ContainsFunc(expected, func(pattern string) bool { return matches(pattern, value) })
 		}) {
@@ -1645,11 +1651,11 @@ func stringifyClaimValue(value interface{}) (string, bool) {
 
 // evaluateStringConditionIgnoreCase evaluates string conditions with case insensitivity
 func (e *PolicyEngine) evaluateStringConditionIgnoreCase(block map[string]interface{}, evalCtx *EvaluationContext, shouldMatch bool, useWildcard bool, forAllValues bool) bool {
-	return evaluateStrings(block, evalCtx, shouldMatch, forAllValues, func(expected, value string) bool {
+	return evaluateStrings(block, evalCtx, shouldMatch, useWildcard, forAllValues, func(expected, value string) bool {
 		if useWildcard {
 			return awsIAMMatch(expected, value, evalCtx)
 		}
-		return strings.EqualFold(expandPolicyVariables(expected, evalCtx), value)
+		return strings.EqualFold(expected, value)
 	})
 }
 

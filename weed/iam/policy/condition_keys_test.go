@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -239,6 +241,29 @@ func TestConditionWithTooMuchVariableText(t *testing.T) {
 					}
 				}
 			}
+		}
+	}
+}
+
+// The variables of a condition are replaced once, not for each value that the request has.
+func TestConditionExpandsVariablesOnce(t *testing.T) {
+	keys := make([]string, 2000)
+	for i := range keys {
+		keys[i] = strconv.Itoa(i)
+	}
+	evalCtx := &EvaluationContext{RequestContext: map[string]interface{}{
+		"s3:prefix": strings.Repeat("a", 64<<10), policy_engine.RequestObjectTagKeys: keys,
+	}}
+	for _, operator := range []string{"StringEquals", "StringNotEquals", "StringEqualsIgnoreCase", "StringNotEqualsIgnoreCase"} {
+		conditions := map[string]map[string]interface{}{operator: {policy_engine.RequestObjectTagKeys: "${s3:prefix}"}}
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		if got, want := NewPolicyEngine().matchesConditions(conditions, evalCtx, "Allow"), strings.Contains(operator, "Not"); got != want {
+			t.Errorf("%s: got %v, want %v", operator, got, want)
+		}
+		runtime.ReadMemStats(&after)
+		if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 8<<20 {
+			t.Errorf("%s allocates %d bytes", operator, allocated)
 		}
 	}
 }
