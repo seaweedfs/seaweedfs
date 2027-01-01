@@ -250,6 +250,31 @@ func TestAnAttachmentThatIsNotStoredIsNotGiven(t *testing.T) {
 	}
 }
 
+// The process before may have ended between writing the file and syncing it: a
+// record that was read is stored again before an answer relies on it.
+func TestARecordThatWasReadIsStoredBeforeItIsGiven(t *testing.T) {
+	dir := t.TempDir()
+	a, err := loadNodeAttachments(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.attach("v1", "node-a"); err != nil {
+		t.Fatal(err)
+	}
+	if a, err = loadNodeAttachments(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, nodeAttachmentFile)); err != nil { // as a power loss may leave it
+		t.Fatal(err)
+	}
+	if _, err := a.attach("v1", "node-a"); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := loadNodeAttachments(dir); err != nil || b.vols["v1"].Node != "node-a" {
+		t.Fatalf("after the attach the disk has %+v, %v; want node-a", b.vols, err)
+	}
+}
+
 func TestDamagedNodeAttachmentsStopTheStart(t *testing.T) {
 	for _, body := range []string{"{", `{"last":1,"volumes":{"v1":{"node":"a","number":2}}}`, `{"last":1,"volumes":{"v1":{"node":"a"}}}`} {
 		dir := t.TempDir()

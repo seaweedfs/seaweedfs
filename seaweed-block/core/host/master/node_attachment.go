@@ -28,7 +28,8 @@ type nodeAttachment struct {
 	Node string `json:"node"` // "" after a detach: no node
 	// Number is the change that made this record. No two changes have the same
 	// number, also not those of a deleted volume and of a new one with its name,
-	// or those before and after the file was lost.
+	// or those before and after the file was lost (unless the clock has also
+	// gone back since).
 	Number uint64 `json:"number"`
 }
 
@@ -44,7 +45,9 @@ type nodeAttachments struct {
 	last uint64
 	vols map[string]nodeAttachment
 	// unsure: a write of the file failed, and it may have gone to the disk all
-	// the same. The next call writes the file again before it answers.
+	// the same; or the file was read at the start, and the process that wrote it
+	// may have ended before it was synced. The next call writes the file again
+	// before it answers.
 	unsure bool
 }
 
@@ -76,7 +79,7 @@ func loadNodeAttachments(dir string) (*nodeAttachments, error) {
 		}
 		a.vols[volume] = r
 	}
-	a.last = max(a.last, doc.Last)
+	a.last, a.unsure = max(a.last, doc.Last), true
 	return a, nil
 }
 
