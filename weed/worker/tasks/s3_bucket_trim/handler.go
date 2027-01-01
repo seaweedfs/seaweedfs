@@ -183,6 +183,20 @@ func readTrims(config map[string]*plugin_pb.ConfigValue) (byBucket map[string][]
 	for _, trims := range byBucket {
 		// what goes from a directory makes room in its bucket too
 		slices.SortStableFunc(trims, func(a, b trim) int { return cmp.Compare(len(b.options.Prefix), len(a.options.Prefix)) })
+		// the whole bucket counts for -quotaPercent: only what contains its directory comes later
+		if at := slices.IndexFunc(trims, func(t trim) bool { return t.options.QuotaPercent > 0 }); at >= 0 {
+			directory := trims[at].options.Prefix
+			order := func(t trim) int {
+				switch {
+				case t.options.QuotaPercent > 0:
+					return 1
+				case strings.HasPrefix(directory, t.options.Prefix):
+					return 2
+				}
+				return 0
+			}
+			slices.SortStableFunc(trims, func(a, b trim) int { return cmp.Compare(order(a), order(b)) })
+		}
 	}
 	return byBucket, problems
 }
@@ -280,6 +294,10 @@ func (h *Handler) Execute(ctx context.Context, request *plugin_pb.ExecuteJobRequ
 		if slices.ContainsFunc(failed, func(prefix string) bool { return strings.HasPrefix(prefix, t.options.Prefix) }) {
 			// what the failed one left counts here too, and others would go for it
 			fmt.Fprintf(&out, "%s skipped, since a trim below it failed\n", t.target)
+			continue
+		}
+		if len(failed) > 0 && t.options.QuotaPercent > 0 {
+			fmt.Fprintf(&out, "%s skipped, since another trim of the bucket failed\n", t.target)
 			continue
 		}
 		t.options.Progress = func(message string) {

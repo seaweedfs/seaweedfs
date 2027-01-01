@@ -533,6 +533,8 @@ func TestExecuteKeepsAPercentageOfTheQuota(t *testing.T) {
 		{"too much elsewhere", 85, nil, []string{line}, "", "only 30.00 MiB are below tmp/ and older than 1m0s; deleted 6 objects of 30.00 MiB", "main/tmp/: the bucket stays over"},
 		{"then the whole bucket", 85, nil, []string{line, "-name=main -keepNewestMB=82 -apply"}, "", "; main/ has 1 objects of 85.00 MiB, 82.00 MiB may stay; deleted 1 objects of 85.00 MiB", "main/tmp/: the bucket stays over"},
 		{"not after a failed delete", 60, func(c *testCluster) { c.refused = "tmp/a" }, []string{line, "-name=main -keepNewestMB=82 -apply"}, "a c d e f", "; main/ skipped, since a trim below it failed", "main/tmp/: 1 objects could not be deleted"},
+		{"after another directory", 60, nil, []string{line, "-name=main -prefix=o -keepNewestMB=50 -apply"}, all, "deleted 1 objects of 60.00 MiB, written until ", ""},
+		{"not after another directory failed", 60, func(c *testCluster) { c.refused = "other" }, []string{line, "-name=main -prefix=o -keepNewestMB=50 -apply"}, all, "main/tmp/ skipped, since another trim of the bucket failed", "main/o: 1 objects could not be deleted"},
 		{"dry run", 60, nil, []string{dryRun}, all, "would delete 2 objects of 10.00 MiB", ""},
 		{"dry run with too much elsewhere", 85, nil, []string{dryRun}, all, "would delete 6 objects of 30.00 MiB", ""},
 		{"no quota", 60, func(c *testCluster) { c.dirs["/buckets"]["main"].Quota = 0 }, []string{line}, all, "", "bucket main has no quota"},
