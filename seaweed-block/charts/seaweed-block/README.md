@@ -300,7 +300,8 @@ ephemeral state to a state path.
   first check, on blockmaster's node, that the directory of
   `blockmaster.stateHostPath` is there and holds the state of this blockmaster;
   its disk may not be mounted, or the node may have been replaced. Then update
-  `blockNodes` and run `helm upgrade`. blockmaster reads `blockNodes` only at its
+  `blockNodes` and run `helm upgrade`, with `blockmaster.stateHostPath` and
+  `blockmaster.nodeSelector` as they are now. blockmaster reads `blockNodes` only at its
   start, and an upgrade that changes nothing else does not start it again; one
   with another image or other settings of blockmaster does. If the upgrade did
   not start it again, do that yourself:
