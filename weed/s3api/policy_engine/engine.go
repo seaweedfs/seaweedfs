@@ -566,11 +566,14 @@ func WithRequestVersionId(ctx context.Context, versionId string) context.Context
 }
 
 // RequestVersionId returns the object version that the request is for. The
-// uploads, and what reads or aborts an open one, ignore a versionId in the
-// query, which must not satisfy a policy.
+// uploads, what reads or aborts an open one, and requests for a bucket ignore a
+// versionId in the query, which must not satisfy a policy.
 func RequestVersionId(r *http.Request) string {
 	if versionId, ok := r.Context().Value(requestVersionIdKey{}).(string); ok {
 		return versionId
+	}
+	if !namesObject(r) {
+		return ""
 	}
 	query := r.URL.Query()
 	switch r.Method {
@@ -644,7 +647,7 @@ func RequestConditionValues(r *http.Request) map[string][]string {
 	// Extract custom headers with s3: prefix for AWS-compatible condition keys
 	for key, headerValues := range r.Header {
 		lowerKey := strings.ToLower(key)
-		if strings.HasPrefix(lowerKey, "x-amz-") {
+		if strings.HasPrefix(lowerKey, "x-amz-") && usesHeader(r, lowerKey) {
 			isGrant := IsGrantConditionKey("s3:" + lowerKey)
 			if (isGrant || lowerKey == "x-amz-acl") && strings.Join(headerValues, "") == "" {
 				continue // sets no ACL
@@ -660,7 +663,7 @@ func RequestConditionValues(r *http.Request) map[string][]string {
 	// The copy source is compared as the object that is copied. A client can
 	// write it with or without a leading slash, percent-encoded or not, and
 	// with a version.
-	if source := r.Header.Get("X-Amz-Copy-Source"); source != "" {
+	if source := r.Header.Get("X-Amz-Copy-Source"); source != "" && copiesObject(r) {
 		bucket, object, versionId := s3_constants.ParseCopySource(source)
 		values[CopySourceKey] = []string{bucket + "/" + object}
 		values[CopySourceHeaderKey] = r.Header.Values("X-Amz-Copy-Source")
@@ -732,7 +735,7 @@ func RequestObjectTags(r *http.Request) map[string]string {
 // X-Amz-Tagging header on the object: PutObject, a mount SSE-S3 write, a
 // copy under X-Amz-Tagging-Directive: REPLACE, and CreateMultipartUpload do.
 func storesRequestObjectTags(r *http.Request) bool {
-	if r.Method == http.MethodPost && r.URL.Query().Has(s3_constants.MountSSES3CollectionQuery) {
+	if writesForMount(r) {
 		return true
 	}
 	if r.Method == http.MethodPut && r.Header.Get("X-Amz-Copy-Source") != "" &&
@@ -744,31 +747,98 @@ func storesRequestObjectTags(r *http.Request) bool {
 
 // storesObjectHeaders reports whether the request's handler saves the headers
 // about the object on it: PutObject, CopyObject and CreateMultipartUpload do;
-// every other operation — reads, deletes, part uploads, completion, tagging
-// subresources — does not.
+// every other operation — reads, deletes, part uploads, completion,
+// subresources, those on a bucket — does not.
 func storesObjectHeaders(r *http.Request) bool {
 	query := r.URL.Query()
 	if r.Method == http.MethodPost {
 		return query.Has("uploads") && !query.Has("uploadId")
 	}
-	if r.Method != http.MethodPut {
+	if r.Method != http.MethodPut || !namesObject(r) {
 		return false
 	}
 	// A numeric partNumber together with uploadId routes to the part
 	// handlers — with or without a copy source — which never read these
 	// headers.
-	if query.Has("partNumber") && query.Has("uploadId") && isDigits(query.Get("partNumber")) {
+	if uploadsPart(r) || putsObjectSubresource(query) {
 		return false
 	}
-	// The PUT subresources route before CopyObject and never read them; any
-	// other query key — presign parameters included — still reaches the object
-	// PUT handlers.
-	for _, subresource := range []string{"tagging", "renameObject", "acl", "retention", "legal-hold"} {
-		if query.Has(subresource) {
+	return r.Header.Get("X-Amz-Copy-Source") != "" || (!query.Has("partNumber") && !query.Has("uploadId"))
+}
+
+// putsObjectSubresource reports whether a PUT of an object has a query that routes
+// before CopyObject, to a handler without the headers about the object. Any other
+// query key — presign parameters included — still reaches the object PUT handlers.
+func putsObjectSubresource(query url.Values) bool {
+	return slices.ContainsFunc([]string{"tagging", "renameObject", "acl", "retention", "legal-hold"}, query.Has)
+}
+
+// writesForMount reports whether r is a mount SSE-S3 write, a PutObject sent as POST.
+func writesForMount(r *http.Request) bool {
+	return r.Method == http.MethodPost && r.URL.Query().Has(s3_constants.MountSSES3CollectionQuery)
+}
+
+// uploadsPart reports whether r is for UploadPart or UploadPartCopy.
+func uploadsPart(r *http.Request) bool {
+	query := r.URL.Query()
+	return r.Method == http.MethodPut && namesObject(r) && query.Has("uploadId") && isDigits(query.Get("partNumber"))
+}
+
+// copiesObject reports whether r is for an operation that reads X-Amz-Copy-Source.
+func copiesObject(r *http.Request) bool {
+	return r.Method == http.MethodPut && namesObject(r) && r.Header.Get("X-Amz-Copy-Source") != "" && !putsObjectSubresource(r.URL.Query())
+}
+
+// createsBucket reports whether r is for CreateBucket, whose handler refuses any
+// query but signatures and the "x-" parameters that S3 ignores.
+func createsBucket(r *http.Request) bool {
+	if r.Method != http.MethodPut || namesObject(r) {
+		return false
+	}
+	for key := range r.URL.Query() {
+		switch {
+		case key == "AWSAccessKeyId", key == "Signature", key == "Expires", strings.HasPrefix(strings.ToLower(key), "x-"):
+		default:
 			return false
 		}
 	}
-	return r.Header.Get("X-Amz-Copy-Source") != "" || (!query.Has("partNumber") && !query.Has("uploadId"))
+	return true
+}
+
+// setsACL reports whether the ACL headers have an effect on r.
+func setsACL(r *http.Request) bool {
+	return storesObjectHeaders(r) || writesForMount(r) || r.Method == http.MethodPut && r.URL.Query().Has("acl") || createsBucket(r)
+}
+
+// namesObject reports whether r is for an object, by its route or, if it did not
+// come through the router, by its path.
+func namesObject(r *http.Request) bool {
+	bucket, object := s3_constants.GetBucketAndObject(r)
+	if bucket == "" {
+		_, object, _ = strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
+	}
+	return object != "" && object != "/"
+}
+
+// usesHeader reports whether the operation that r is for uses the x-amz- header. A
+// client can send it with any other one too, where it must not satisfy a policy.
+// Headers that no condition key of S3 is about always count.
+func usesHeader(r *http.Request, lowerKey string) bool {
+	switch {
+	case lowerKey == "x-amz-acl", IsGrantConditionKey("s3:" + lowerKey):
+		return setsACL(r)
+	case lowerKey == "x-amz-object-ownership", lowerKey == "x-amz-bucket-object-lock-enabled":
+		return createsBucket(r)
+	case lowerKey == "x-amz-metadata-directive", lowerKey == "x-amz-tagging-directive", strings.HasPrefix(lowerKey, "x-amz-copy-source"):
+		return copiesObject(r)
+	case strings.HasPrefix(lowerKey, "x-amz-server-side-encryption-customer-"):
+		return storesObjectHeaders(r) || writesForMount(r) || uploadsPart(r)
+	case lowerKey == "x-amz-storage-class", lowerKey == "x-amz-tagging", lowerKey == "x-amz-website-redirect-location",
+		strings.HasPrefix(lowerKey, "x-amz-server-side-encryption"), strings.HasPrefix(lowerKey, "x-amz-object-lock-"),
+		strings.HasPrefix(lowerKey, "x-amz-meta-"):
+		return storesObjectHeaders(r) || writesForMount(r)
+	}
+	return true
 }
 
 // isDigits reports whether s is non-empty and all ASCII digits, matching the

@@ -1052,6 +1052,13 @@ func (s3a *S3ApiServer) verifyBucketAdmin(r *http.Request, identity *Identity, b
 		query := adminReq.URL.Query()
 		query.Set(subresource, "")
 		adminReq.URL.RawQuery = query.Encode()
+	} else {
+		// These headers are for the object of the upload, not for the bucket it creates.
+		adminReq.Header = r.Header.Clone()
+		for _, name := range []string{s3_constants.AmzCannedAcl, s3_constants.AmzAclFullControl, s3_constants.AmzAclRead, s3_constants.AmzAclReadAcp,
+			s3_constants.AmzAclWrite, s3_constants.AmzAclWriteAcp, s3_constants.AmzObjectOwnership, s3_constants.AmzBucketObjectLockEnabled} {
+			adminReq.Header.Del(name)
+		}
 	}
 	return s3a.iam.VerifyActionPermission(adminReq, identity, s3_constants.ACTION_ADMIN, bucket, "") == s3err.ErrNone
 }

@@ -99,6 +99,31 @@ func TestListingConditionKeysAreForListings(t *testing.T) {
 	}
 }
 
+// Headers about a new object give their keys a value where an object is uploaded.
+func TestUploadConditionKeysAreForUploads(t *testing.T) {
+	has := conditionKeyChecks(t, map[string]map[string]any{"StringEquals": {"s3:x-amz-server-side-encryption": "AES256"}})
+	for _, tc := range []struct {
+		method, object, query string
+		action                Action
+		want                  bool
+	}{
+		{http.MethodPut, "key", "", s3_constants.ACTION_WRITE, true},
+		{http.MethodPost, "key", "?uploads", s3_constants.ACTION_WRITE, true},
+		{http.MethodPut, "key", "?partNumber=1&uploadId=u", s3_constants.ACTION_WRITE, false},
+		{http.MethodGet, "key", "", s3_constants.ACTION_READ, false},
+		{http.MethodDelete, "key", "", s3_constants.ACTION_WRITE, false},
+		{http.MethodPut, "", "?policy", s3_constants.ACTION_PUT_BUCKET_POLICY, false},
+		{http.MethodGet, "", "", s3_constants.ACTION_LIST, false},
+	} {
+		r := httptest.NewRequest(tc.method, "/bucket/"+tc.object+tc.query, nil)
+		r = mux.SetURLVars(r, map[string]string{"bucket": "bucket", "object": tc.object})
+		r.Header.Set(s3_constants.AmzServerSideEncryption, "AES256")
+		for place := range has {
+			require.Equal(t, tc.want, has[place](r, tc.action, tc.object), "%s: %s %s", place, r.Method, r.RequestURI)
+		}
+	}
+}
+
 // The parameters of ListBuckets select buckets. Whether one of them can be listed is asked
 // for a listing without parameters.
 func TestListBucketsParametersAreNoListingConditions(t *testing.T) {
@@ -110,5 +135,27 @@ func TestListBucketsParametersAreNoListingConditions(t *testing.T) {
 	}
 	for place, applies := range conditionKeyChecks(t, map[string]map[string]any{"Null": {"s3:delimiter": "true", "s3:max-keys": "true"}}) {
 		require.True(t, applies(r, s3_constants.ACTION_LIST, ""), place)
+	}
+}
+
+// An upload can create its bucket, which then does not get the ACL and the ownership in the
+// headers of the upload.
+func TestBucketOfAnUploadIsNotCreatedWithItsHeaders(t *testing.T) {
+	for header, value := range map[string]string{s3_constants.AmzCannedAcl: "private", s3_constants.AmzObjectOwnership: "BucketOwnerEnforced"} {
+		iam := &IdentityAccessManagement{isAuthEnabled: true}
+		require.NoError(t, iam.PutPolicy("create", mustPolicy(t, map[string]any{"Version": "2012-10-17", "Statement": []any{map[string]any{
+			"Effect": "Allow", "Action": "s3:CreateBucket", "Resource": "*", "Condition": map[string]any{"StringEquals": map[string]any{"s3:" + header: value}},
+		}}})))
+		alice := &Identity{Name: "alice", Account: &AccountAdmin, PolicyNames: []string{"create"}}
+		s3a := &S3ApiServer{iam: iam}
+
+		upload := mux.SetURLVars(httptest.NewRequest(http.MethodPut, "/bucket/key", nil), map[string]string{"bucket": "bucket", "object": "key"})
+		upload.Header.Set(header, value)
+		require.False(t, s3a.verifyBucketAdmin(upload, alice, "bucket", ""), header)
+		require.Equal(t, value, upload.Header.Get(header))
+
+		create := mux.SetURLVars(httptest.NewRequest(http.MethodPut, "/bucket", nil), map[string]string{"bucket": "bucket"})
+		create.Header.Set(header, value)
+		require.Equal(t, s3err.ErrNone, iam.authorizeRequest(create, alice, s3_constants.ACTION_ADMIN), header)
 	}
 }

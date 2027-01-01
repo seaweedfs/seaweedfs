@@ -93,6 +93,8 @@ func TestVersionIdConditionValue(t *testing.T) {
 		{http.MethodGet, "/b/o?part&uploadId=u&partNumber=1&versionId=v1", nil},
 		{http.MethodDelete, "/b/o?uploadId=u&versionId=v1", nil},
 		{http.MethodPost, "/b?delete&versionId=v1", nil},
+		{http.MethodGet, "/b?policy&versionId=v1", nil},
+		{http.MethodDelete, "/b/?versionId=v1", nil},
 	} {
 		r := httptest.NewRequest(tc.method, tc.target, nil)
 		assert.Equal(t, tc.want, RequestConditionValues(r)["s3:VersionId"], tc.method+" "+tc.target)
