@@ -214,7 +214,10 @@ func (c *commandVolumeMerge) Do(args []string, commandEnv *CommandEnv, writer io
 			return fmt.Errorf("rebuild replica %d/%d on %s from merged volume %d: %w; merged copy kept on %s, re-run to finish", i+1, len(replicas), sourceServer, volumeId, err, targetServer)
 		}
 		if saved[i].GetReadOnly() {
-			if markErr := markVolumeState(context.Background(), commandEnv.option.GrpcDialOption, volumeId, sourceServer, false, saved[i].GetReadOnlyCanDelete(), true); markErr != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			markErr := markVolumeState(ctx, commandEnv.option.GrpcDialOption, volumeId, sourceServer, false, saved[i].GetReadOnlyCanDelete(), true)
+			cancel()
+			if markErr != nil {
 				leftWritable = append(leftWritable, fmt.Errorf("volume %d was read-only on %s and is not marked so again: %w", volumeId, replica.location.dataNode.Id, markErr))
 			}
 		}
