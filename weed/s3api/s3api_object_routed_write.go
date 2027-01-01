@@ -233,6 +233,11 @@ func (s3a *S3ApiServer) routedPut(owner pb.ServerAddress, routeKey, lockKey, fil
 	})
 }
 
+// firstMutationFailed reports that the PUT of routedPut failed, not the condition of the request.
+func firstMutationFailed(resp *filer_pb.ObjectTransactionResponse) bool {
+	return resp.FailedMutation != nil && *resp.FailedMutation == 0
+}
+
 // routedMkFile builds an entry like filer_pb.MkFile and writes it through a
 // routed PUT on the owner filer, for callers that would otherwise mkFile to the
 // default filer (e.g. multipart completion of a non-versioned object). cond is
@@ -263,7 +268,9 @@ func (s3a *S3ApiServer) routedMkFile(owner pb.ServerAddress, routeKey, parentDir
 	var mutations []*filer_pb.ObjectMutation
 	if removal != nil {
 		putCondition, putConditionKey = removal.putCondition, removal.putConditionKey
-		mutations = []*filer_pb.ObjectMutation{removal.mutation}
+		if removal.mutation != nil {
+			mutations = []*filer_pb.ObjectMutation{removal.mutation}
+		}
 	}
 	mutations = append(mutations, finalize...)
 	resp, err := s3a.routedPut(owner, routeKey, filePath, filePath, entry, cond, "", condAltKey, condAltKey != "", putCondition, putConditionKey, mutations)
@@ -332,7 +339,8 @@ func (s3a *S3ApiServer) writeMultipartObject(owner pb.ServerAddress, routeKey, d
 // completed upload's directory inside the object's commit transaction. The
 // precondition fails the commit when a delete that does not take the object
 // lock (abort, lifecycle, s3.clean.uploads) removed the directory first,
-// instead of publishing the object over freed chunks.
+// instead of publishing the object over freed chunks. A copy has the precondition
+// only, on the entry that it replaces.
 type uploadRemovalTxn struct {
 	putCondition    *filer_pb.WriteCondition
 	putConditionKey string

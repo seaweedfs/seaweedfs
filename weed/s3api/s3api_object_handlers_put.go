@@ -593,6 +593,10 @@ func (s3a *S3ApiServer) newPutChunkedUploadOption(r *http.Request, bucket, objec
 // putDirectoryMarker stores the body of a "dir/" key as the marker on the
 // directory's own entry. A body past what a marker holds is refused.
 func (s3a *S3ApiServer) putDirectoryMarker(r *http.Request, bucket, object string, dataReader io.Reader, tagSet map[string]string, objectLockEnabled bool) (etag string, errCode s3err.ErrorCode, sseMetadata SSEResponseMetadata) {
+	replace, errCode := s3a.newReplaceCheck(r, bucket, object, "")
+	if errCode != s3err.ErrNone {
+		return "", errCode, SSEResponseMetadata{}
+	}
 	objectContentType := r.Header.Get("Content-Type")
 
 	// Split the object into directory path and name
@@ -689,6 +693,9 @@ func (s3a *S3ApiServer) putDirectoryMarker(r *http.Request, bucket, object strin
 		if errCode := s3a.checkConditionalHeaders(r, bucket, object); errCode != s3err.ErrNone {
 			return errCode
 		}
+		if objectLockEnabled, errCode = s3a.mayReplaceMarker(replace); errCode != s3err.ErrNone {
+			return errCode
+		}
 		return s3a.checkDirectoryMarkerWrite(r, bucket, object, fullDirPath, entryName, objectLockEnabled)
 	}, func() s3err.ErrorCode {
 		return s3a.writeDirectoryMarker(r, bucket, object, fullDirPath, entryName, objectLockEnabled,
@@ -772,6 +779,16 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 	if strings.HasSuffix(filePath, "/") {
 		// The last path element names the entry: "dir/" would be stored as "dir/dir".
 		return "", s3err.ErrEntityTooLarge, SSEResponseMetadata{}
+	}
+	var replace *replaceCheck
+	if object != "" {
+		replacedPath := ""
+		if finalize == nil || finalize.newVersion == nil {
+			replacedPath = filePath
+		}
+		if replace, code = s3a.newReplaceCheck(r, bucket, object, replacedPath); code != s3err.ErrNone {
+			return "", code, SSEResponseMetadata{}
+		}
 	}
 	expectedCollection := mountSSES3Collection(r.Context())
 	var mountBase *filer_pb.Entry
@@ -1295,8 +1312,10 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 	var rollbackErr error
 	entryCreated := false
 	createSubmitted := false
+	refusedUnsent := false
 	var commitLogTsNs int64
 	var owner pb.ServerAddress
+	routedAmbiguous := false
 	preconditionFn := func() s3err.ErrorCode {
 		if object == "" {
 			return s3err.ErrNone
@@ -1305,6 +1324,12 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 	}
 	createUnderLock := func(cond *filer_pb.WriteCondition) s3err.ErrorCode {
 		createCond = cond
+		if replace != nil {
+			if _, code := s3a.mayReplace(replace, false); code != s3err.ErrNone {
+				refusedUnsent = !routedAmbiguous && !createSubmitted
+				return code
+			}
+		}
 		create := func(client filer_pb.SeaweedFilerClient) error {
 			req := &filer_pb.CreateEntryRequest{
 				Directory:          path.Dir(filePath),
@@ -1381,7 +1406,6 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 	// it); unparseable or unroutable conditions fall back to the lock.
 	var createCode s3err.ErrorCode
 	routed := false
-	routedAmbiguous := false
 	answerLost := false
 	condAltKey := ""
 	if finalize != nil {
@@ -1405,18 +1429,41 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			routeKey := s3a.objectRouteKey(bucket, object)
 			var resp *filer_pb.ObjectTransactionResponse
 			var err error
+			var replaceGuard *filer_pb.WriteCondition
 			for attempt := 0; ; attempt++ {
 				guardKey, guard := "", (*filer_pb.WriteCondition)(nil)
 				if finalize != nil && finalize.latestGuard != nil && attempt < maxLatestGuardAttempts {
 					guardKey, guard = finalize.latestGuard()
 				}
+				if replaceGuard, createCode = s3a.mayReplace(replace, attempt > 0); createCode != s3err.ErrNone {
+					break
+				}
+				sent := cond
+				if replaceGuard != nil {
+					guard = replaceGuard
+					if len(finalizeMutations) == 0 && condAltKey == "" {
+						sent, guard = joinGuard(cond, replaceGuard)
+					}
+				}
 				remintVersion()
-				resp, err = s3a.routedPut(owner, routeKey, lockKey, filePath, entry, cond, "", condAltKey, condAltKey != "", guard, guardKey, finalizeMutations)
-				if guard == nil || err != nil || resp.ErrorCode != filer_pb.FilerError_PRECONDITION_FAILED || resp.FailedMutation == nil || *resp.FailedMutation != 0 {
+				resp, err = s3a.routedPut(owner, routeKey, lockKey, filePath, entry, sent, "", condAltKey, condAltKey != "", guard, guardKey, finalizeMutations)
+				if err != nil || resp.ErrorCode != filer_pb.FilerError_PRECONDITION_FAILED {
+					break
+				}
+				if guard == nil && sent != cond {
+					// Either the request's condition failed or the guard.
+					if createCode = s3a.checkConditionalHeaders(r, bucket, object); createCode != s3err.ErrNone {
+						break
+					}
+				} else if guard == nil || !firstMutationFailed(resp) {
+					break
+				}
+				if replaceGuard != nil && attempt+1 == replaceAttempts {
+					createCode = s3err.ErrServiceUnavailable
 					break
 				}
 			}
-			if err == nil && resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED && condAltKey != "" {
+			if createCode == s3err.ErrNone && err == nil && resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED && condAltKey != "" {
 				// A filer that ignores condition_alt_key evaluated the empty
 				// null slot alone; resend the transaction against the entry the
 				// read path serves, still under the object's path lock.
@@ -1428,9 +1475,15 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 					conditionKey = condAltKey + "/" + resolved.Name
 				}
 				glog.Warningf("putToFiler: routed PUT to %s precondition-failed for %s; resending against %s", owner, filePath, conditionKey)
-				resp, err = s3a.routedPut(owner, routeKey, lockKey, filePath, entry, cond, conditionKey, condAltKey, false, nil, "", finalizeMutations)
+				resp, err = s3a.routedPut(owner, routeKey, lockKey, filePath, entry, cond, conditionKey, condAltKey, false, replaceGuard, "", finalizeMutations)
+				if err == nil && resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED && firstMutationFailed(resp) {
+					createCode = s3err.ErrServiceUnavailable
+				}
 			}
 			switch {
+			case createCode != s3err.ErrNone:
+				// Nothing was sent, or the filer refused it before it stored anything.
+				routed, refusedUnsent = true, true
 			case err != nil:
 				routedAmbiguous, answerLost = true, true
 				glog.Warningf("putToFiler: routed PUT to %s failed for %s, falling back to lock: %v", owner, filePath, err)
@@ -1492,10 +1545,15 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		}
 
 		// If the entry was never created, the uploaded chunks are orphaned and must be deleted.
-		if !entryCreated && expectedCollection != "" && !createSubmitted {
+		if !entryCreated && (refusedUnsent || expectedCollection != "" && !createSubmitted) {
 			// A peer may already occupy the name. No metadata RPC could
 			// have referenced these freshly assigned file IDs.
-			s3a.deleteOrphanedChunksAfterAnswer(chunkResult.FileChunks)
+			orphaned := chunkResult.FileChunks
+			if expectedCollection == "" {
+				manifestChunks, _ := filer.SeparateManifestChunks(entry.GetChunks())
+				orphaned = append(manifestChunks, orphaned...)
+			}
+			s3a.deleteOrphanedChunksAfterAnswer(orphaned)
 		} else if !entryCreated {
 			// A failed create does not prove the entry is absent: a lost response
 			// can hide a commit (issue #11366) and the filer can fail after

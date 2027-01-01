@@ -121,6 +121,9 @@ func (s3a *S3ApiServer) RenameObjectHandler(w http.ResponseWriter, r *http.Reque
 	var renamed *filer_pb.Entry
 	var renamedTsNs int64
 	errCode = s3a.withRenameWriteLocks(bucket, srcObject, dstObject, func() s3err.ErrorCode {
+		if errCode := s3a.checkInPlaceWrite(bucket); errCode != s3err.ErrNone {
+			return errCode
+		}
 		// The move runs on the default filer, so the source is read there too —
 		// a routed read could miss an entry the rename can still reach.
 		srcDir, srcName := util.FullPath(s3a.toFilerPath(bucket, srcObject)).DirAndName()

@@ -182,6 +182,9 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
+	// The checks at the commit look at the tags again if a policy of the identity does.
+	tagUseCtx, _ := policy_engine.WithObjectTagUse(policyReq.Context())
+	policyReq = policyReq.WithContext(tagUseCtx)
 	if errCode := s3a.iam.AuthorizeObjectWrite(policyReq, identity, bucket, object); errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, s3a.iam.refineDenialForBucketName(r, identity, errCode))
 		return
@@ -234,6 +237,7 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
+	r = withPolicyRequest(r, policyReq)
 	objectLockEnabled, err := s3a.isObjectLockEnabled(bucket)
 	if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
 		glog.Errorf("PostPolicyBucketHandler: object lock state for bucket %s: %v", bucket, err)
