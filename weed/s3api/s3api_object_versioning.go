@@ -71,14 +71,25 @@ func (s3a *S3ApiServer) markVersionNoncurrent(bucketDir, versionsObjectPath, fil
 		return
 	}
 	versionsDir := bucketDir + "/" + versionsObjectPath
-	// No owner: the current filer, where the caller moves the pointer next, has
-	// the stamp by the time it answers.
-	if _, err := s3a.patchVersionFile("", nil, &filer_pb.ObjectMutation{
+	// Sent through the current filer, where the caller moves the pointer next: it
+	// has the owner's stamp by the time it answers.
+	exists := clause(filer_pb.WriteCondition_IF_EXISTS)
+	stamp := &filer_pb.ObjectMutation{
 		Type:        filer_pb.ObjectMutation_PATCH_EXTENDED,
 		Directory:   versionsDir,
 		Name:        fileName,
 		SetExtended: map[string][]byte{s3_constants.ExtNoncurrentSinceNsKey: []byte(strconv.FormatInt(demotionNs, 10))},
-	}); err != nil {
+	}
+	_, err := s3a.patchVersionFile("", exists, stamp)
+	if status.Code(err) == codes.FailedPrecondition {
+		// The owner may not have the version yet: stamp it on the current filer.
+		_, err = patchAnswer(s3a.objectTxnOnFiler("", &filer_pb.ObjectTransactionRequest{
+			LockKey:   versionsDir + "/" + fileName,
+			Condition: exists,
+			Mutations: []*filer_pb.ObjectMutation{stamp},
+		}))
+	}
+	if err != nil {
 		glog.V(2).Infof("markVersionNoncurrent: update %s/%s: %v", versionsDir, fileName, err)
 	}
 }

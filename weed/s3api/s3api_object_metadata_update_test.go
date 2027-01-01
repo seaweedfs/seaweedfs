@@ -559,7 +559,36 @@ func TestNoncurrentStampKeepsARetentionSetMeanwhile(t *testing.T) {
 	require.Equal(t, []string{"3,0100000001"}, chunkFids(stored))
 	require.NotContains(t, filer.entries, versions+"/v_gone")
 	route := s3a.objectRouteKey("b", "o")
-	require.Equal(t, []string{route, route}, routes)
+	require.Equal(t, []string{route, route, ""}, routes, "a version the owner does not have is looked for on the current filer")
+}
+
+// A version just stored on the current filer may not be on the owner of the
+// object yet. It gets its noncurrent stamp all the same.
+func TestNoncurrentStampOfAVersionTheOwnerDoesNotHaveYet(t *testing.T) {
+	const path = "/buckets/b/o.versions/v_v1"
+	version := objectWithData("3,0100000001", "e1", "owner")
+	version.Name = "v_v1"
+	filer := &ambiguousPutFiler{entries: map[string]*filer_pb.Entry{path: version}}
+	filer.txnCheck = func(req *filer_pb.ObjectTransactionRequest) {
+		filer.txnResp = nil
+		if req.RouteKey == "" {
+			return
+		}
+		// The owner answers: without the condition it has nothing to patch.
+		filer.txnResp = &filer_pb.ObjectTransactionResponse{}
+		if req.Condition != nil {
+			filer.txnResp.ErrorCode = filer_pb.FilerError_PRECONDITION_FAILED
+		}
+	}
+	s3a := newPutTestServer(t, startFakeFiler(t, filer))
+
+	s3a.markVersionNoncurrent("/buckets/b", "o.versions", "v_v1", 7)
+
+	filer.mu.Lock()
+	defer filer.mu.Unlock()
+	stored := filer.entries[path]
+	require.Equal(t, "7", string(stored.Extended[s3_constants.ExtNoncurrentSinceNsKey]))
+	require.Equal(t, []string{"3,0100000001"}, chunkFids(stored))
 }
 
 // Deleting a null version that other keys are nested under leaves its path to
