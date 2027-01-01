@@ -92,6 +92,7 @@ func (pd *PolicyDocument) UnmarshalJSON(data []byte) error {
 		if i < len(raws) {
 			pd.Statement[i].nullCondition, pd.Statement[i].splitCondition = conditionKeys(raws[i])
 		}
+		pd.Statement[i].replaceVariables()
 	}
 	return nil
 }
@@ -113,6 +114,51 @@ type Statement struct {
 	// Those objects decode into one map in which an operator they share keeps
 	// only the last one's keys.
 	splitCondition bool
+	// variable is a policy variable in the statement, which has no value here.
+	variable string
+}
+
+// replaceVariables leaves the names with a policy variable out of an Allow. In a Deny, a
+// variable stands for any text. A condition with one cannot be evaluated.
+func (s *Statement) replaceVariables() {
+	name := func(text string) interface{} {
+		variable := policy_engine.PolicyVariableRegex.FindString(text)
+		if variable == "" {
+			return text
+		}
+		s.variable = variable
+		if s.Effect != "Deny" {
+			return []interface{}{}
+		}
+		return policy_engine.PolicyVariableRegex.ReplaceAllLiteralString(text, "*")
+	}
+	for _, element := range []*interface{}{&s.Principal, &s.Action, &s.Resource} {
+		*element = replaceStrings(*element, name)
+	}
+	for _, keys := range s.Condition {
+		for key, value := range keys {
+			if values := statementActions(value); slices.ContainsFunc(values, policy_engine.PolicyVariableRegex.MatchString) {
+				s.variable = policy_engine.PolicyVariableRegex.FindString(strings.Join(values, " "))
+				keys[key] = nil
+			}
+		}
+	}
+}
+
+func replaceStrings(element interface{}, replace func(string) interface{}) interface{} {
+	switch v := element.(type) {
+	case string:
+		return replace(v)
+	case []interface{}:
+		for i, item := range v {
+			v[i] = replaceStrings(item, replace)
+		}
+	case map[string]interface{}:
+		for key, item := range v {
+			v[key] = replaceStrings(item, replace)
+		}
+	}
+	return element
 }
 
 // conditionKeys walks a statement object's keys, which a map would collapse,
@@ -192,9 +238,13 @@ func (s *Statement) deniesAction(action string) bool {
 
 // CheckApplies fails for a statement that the evaluator skips for every request: one
 // with another Effect than Allow or Deny, and a Deny without a Principal or an Action.
+// It also fails for one with a policy variable.
 func (s *Statement) CheckApplies() error {
 	if s.Effect != "Allow" && s.Effect != "Deny" {
 		return fmt.Errorf("invalid policy document: Effect %q must be Allow or Deny", s.Effect)
+	}
+	if s.variable != "" {
+		return fmt.Errorf("invalid policy document: policy variables such as %s are not supported in the policy of a table or a vector bucket", s.variable)
 	}
 	if s.Effect == "Deny" && principalAbsent(s.Principal) {
 		return errors.New("invalid policy document: a Deny statement needs a Principal")

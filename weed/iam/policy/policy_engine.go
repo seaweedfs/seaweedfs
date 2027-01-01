@@ -910,14 +910,8 @@ func (e *PolicyEngine) excludedByNotResource(statement *Statement, evalCtx *Eval
 // hasUnresolvedVariable reports whether a pattern names a variable the request
 // does not supply.
 func hasUnresolvedVariable(patterns []string, evalCtx *EvaluationContext) bool {
-	for _, pattern := range patterns {
-		for _, variable := range policyVariablePattern.FindAllString(pattern, -1) {
-			if expandPolicyVariables(variable, evalCtx) == variable {
-				return true
-			}
-		}
-	}
-	return false
+	expand := policyVariableLookup(evalCtx)
+	return slices.ContainsFunc(patterns, func(pattern string) bool { return policy_engine.HasMissingVariable(pattern, expand) })
 }
 
 // multipartActionSet contains lowercased S3 multipart upload actions that are
@@ -1083,6 +1077,17 @@ func (e *PolicyEngine) matchesConditions(conditions map[string]map[string]interf
 				continue // the other conditions decide
 			}
 			return false
+		}
+		for key, value := range conditionBlock {
+			values := conditionStrings(value)
+			supplied, usable := policy_engine.SuppliedValues(conditionType, values, policyVariableLookup(evalCtx), effect == "Deny")
+			if !usable {
+				return false
+			}
+			if len(supplied) != len(values) {
+				conditionBlock = maps.Clone(conditionBlock)
+				conditionBlock[key] = supplied
+			}
 		}
 		for key, value := range conditionBlock {
 			if evalCtx.Principal == policy_engine.AnonymousPrincipal {
@@ -1535,7 +1540,8 @@ func expandPolicyVariables(pattern string, evalCtx *EvaluationContext) string {
 func policyVariableLookup(evalCtx *EvaluationContext) func(string) string {
 	return func(match string) string {
 		// Extract variable name from ${variable}
-		variable := policy_engine.CanonicalConditionKey(match[2 : len(match)-1])
+		variable, fallback := policy_engine.CutVariableDefault(match)
+		variable = policy_engine.CanonicalConditionKey(variable)
 		if policy_engine.IsEscapedCharacter(variable) {
 			return variable
 		}
@@ -1543,13 +1549,13 @@ func policyVariableLookup(evalCtx *EvaluationContext) func(string) string {
 		// Only substitute if the variable is in the allowlist or is a dynamic
 		// identity-claim variable (jwt:/saml:/oidc:)
 		if evalCtx == nil || !isSafePolicyVariable(variable) {
-			return match // Leave unrecognised variables as-is
+			return fallback // Leave unrecognised variables as-is
 		}
 
 		// Get value from request context
 		value, exists := evalCtx.RequestContext[variable]
 		if !exists {
-			return match // Variable not supplied: leave placeholder so statement won't match
+			return fallback // Variable not supplied: leave placeholder so statement won't match
 		}
 
 		if str, ok := stringifyClaimValue(value); ok {
