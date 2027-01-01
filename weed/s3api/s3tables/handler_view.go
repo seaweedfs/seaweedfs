@@ -179,7 +179,7 @@ func (h *S3TablesHandler) handleCreateView(w http.ResponseWriter, r *http.Reques
 		return err
 	}
 
-	if err := ValidateMetadataLocation(req.MetadataLocation, bucketName, namespaceName); err != nil {
+	if err := ValidateMetadataLocation(FormatIceberg, req.MetadataLocation, bucketName, namespaceName); err != nil {
 		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
 		return err
 	}
@@ -189,7 +189,7 @@ func (h *S3TablesHandler) handleCreateView(w http.ResponseWriter, r *http.Reques
 	if req.MetadataLocation == "" {
 		warehouseLocation = fmt.Sprintf("s3://%s/%s/%s-%s", bucketName, namespaceName, viewName, uuid.NewString())
 	}
-	root := CatalogRecordRoot(bucketName, viewPath, req.MetadataLocation, warehouseLocation)
+	root := CatalogRecordRoot(bucketName, viewPath, FormatIceberg, req.MetadataLocation, warehouseLocation)
 	if err := h.refuseClaimedLocation(w, r, filerClient, bucketName, viewPath, root); err != nil {
 		return err
 	}
@@ -648,7 +648,7 @@ func (h *S3TablesHandler) handleUpdateView(w http.ResponseWriter, r *http.Reques
 			metadata.Metadata.FullMetadata = req.Metadata.FullMetadata
 		}
 	}
-	newRoot := CatalogRecordRoot(target.bucketName, viewPath, req.MetadataLocation, metadata.WarehouseLocation)
+	newRoot := CatalogRecordRoot(target.bucketName, viewPath, metadata.Format, req.MetadataLocation, metadata.WarehouseLocation)
 	movesRoot := req.MetadataLocation != "" && newRoot != metadata.root(target.bucketName, viewPath)
 	if movesRoot {
 		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, ErrLocationMove.Error())

@@ -16,6 +16,7 @@ use crate::pb::filer_pb;
 use crate::pb::master_pb;
 use crate::pb::volume_server_pb;
 use crate::pb::volume_server_pb::volume_server_server::VolumeServer;
+use crate::security::remote_host;
 use crate::storage::erasure_coding::ec_bitrot;
 use crate::storage::erasure_coding::ec_shard::{ShardId, shard_id_try_from};
 use crate::storage::erasure_coding::ecj_merge::EcjIdDecoder;
@@ -432,7 +433,8 @@ impl VolumeGrpcService {
                 return Err(Status::permission_denied("no peer info"));
             }
         };
-        let host = remote.ip().to_string();
+        // Without the zone, as in Go.
+        let host = remote_host(&std::net::SocketAddr::new(remote.ip(), 0));
         let guard = self.state.guard.read().unwrap();
         if !guard.check_whitelist(&host) {
             tracing::warn!(
@@ -10713,6 +10715,71 @@ mod tests {
         });
         let status = service.volume_ec_shards_copy(ec_req).await.err().unwrap();
         assert_eq!(status.code(), tonic::Code::InvalidArgument, "{}", status);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_whitelist_matches_peer_addresses_like_go() {
+        let (service, _tmp) = make_local_service_with_volume("whitelist_peers", None);
+        #[cfg(unix)]
+        let loopback = if cfg!(target_os = "macos") {
+            "fe80::1%lo0"
+        } else {
+            "fe80::1%lo"
+        };
+        // TestWhiteListPeerAddresses in weed/server holds the same table.
+        for (entry, peer, grpc, http) in [
+            ("fd00::/64", "[fd00::5]:1", true, true),
+            ("fd00::/64", "[fd00::a:b:c:d]:1", true, true),
+            ("fd00::/64", "[fd00:0:0:0:1:2:3:4]:1", true, true),
+            ("fd00::/64", "[fd00::5:1:2:3:4]:1", false, false),
+            ("fd00:1::/96", "[fd00:1::5:a:b]:1", false, false),
+            ("fd00::10", "[fd00::10]:1", true, true),
+            ("fd00::10", "[fd00::10:1]:1", false, false),
+            ("10.0.0.0/8", "10.1.2.3:1", true, true),
+            ("10.0.0.0/8", "[::ffff:10.1.2.3]:1", true, true),
+            ("10.1.2.3", "[::ffff:10.1.2.3]:1", true, true),
+            ("10.1.2.3", "[::ffff:10.1.2.4]:1", false, false),
+            ("::ffff:10.0.0.0/104", "[::ffff:10.1.2.3]:1", true, true),
+            ("::ffff:10.0.0.0/104", "10.1.2.3:1", true, true),
+            ("::ffff:10.0.0.0/104", "11.1.2.3:1", false, false),
+            ("::/0", "10.1.2.3:1", false, false),
+            // Only HTTP looks at the zone.
+            ("fe80::/10", "[fe80::1%1]:1", true, false),
+            ("fe80::1", "[fe80::1%1]:1", true, false),
+            #[cfg(unix)]
+            (loopback, "[fe80::1%1]:1", false, true),
+        ] {
+            let remote: std::net::SocketAddr = peer.parse().unwrap();
+            service
+                .state
+                .guard
+                .write()
+                .unwrap()
+                .update_whitelist(&[entry.to_string()]);
+
+            let mut request = Request::new(());
+            request
+                .extensions_mut()
+                .insert(tonic::transport::server::TcpConnectInfo {
+                    local_addr: None,
+                    remote_addr: Some(remote),
+                });
+            assert_eq!(
+                service.check_grpc_admin_auth(&request).is_ok(),
+                grpc,
+                "gRPC: {entry} {peer}"
+            );
+
+            let mut request = axum::extract::Request::new(axum::body::Body::empty());
+            request
+                .extensions_mut()
+                .insert(axum::extract::ConnectInfo(remote));
+            assert_eq!(
+                crate::server::volume_server::request_is_whitelisted(&service.state, &request),
+                http,
+                "HTTP: {entry} {peer}"
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1,11 +1,9 @@
 package s3api
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"encoding/xml"
 	"errors"
 	"fmt"
 	"net/http"
@@ -919,12 +917,19 @@ func (s3a *S3ApiServer) autoCreateBucket(r *http.Request, bucket string) error {
 			// we'll set it here to ensure consistency.
 			if entry.Extended == nil || len(entry.Extended[s3_constants.AmzIdentityId]) == 0 {
 				// No owner set, assign current admin as owner
-				s3a.setBucketOwner(r, adminIdentity)(entry)
-				if updateErr := s3a.updateEntry(s3a.option.BucketsPath, entry); updateErr != nil {
+				var owner string
+				if updateErr := s3a.updateBucketEntry(r.Context(), bucket, func(entry *filer_pb.Entry) error {
+					if owner = ""; concurrentEntryIsForeign(entry, nil) || len(entry.Extended[s3_constants.AmzIdentityId]) > 0 {
+						return nil
+					}
+					s3a.setBucketOwner(r, adminIdentity)(entry)
+					owner = bucketEntryOwner(entry)
+					return nil
+				}); updateErr != nil {
 					glog.Warningf("autoCreateBucket: failed to set owner for existing bucket %s: %v", bucket, updateErr)
 				} else {
 					glog.V(1).Infof("Set owner for existing bucket %s (created by concurrent request)", bucket)
-					if owner := bucketEntryOwner(entry); owner != "" {
+					if owner != "" {
 						if indexErr := s3a.addBucketToOwnerIndex(owner, bucket, entry.Attributes.Crtime); indexErr != nil {
 							glog.Warningf("autoCreateBucket: owner index add %s/%s: %v", owner, bucket, indexErr)
 						}
@@ -1405,7 +1410,7 @@ func (s3a *S3ApiServer) PutBucketLifecycleConfigurationHandler(w http.ResponseWr
 	}
 
 	lifeCycleConfig := lifecycle_xml.Lifecycle{}
-	if err := xmlDecoder(bytes.NewReader(lifecycleXML), &lifeCycleConfig, int64(len(lifecycleXML))); err != nil {
+	if err := unmarshalXML(lifecycleXML, &lifeCycleConfig); err != nil {
 		glog.Warningf("PutBucketLifecycleConfigurationHandler xml decode: %s", err)
 		s3err.WriteErrorResponse(w, r, s3err.ErrMalformedXML)
 		return
@@ -1622,8 +1627,12 @@ func (s3a *S3ApiServer) PutBucketOwnershipControls(w http.ResponseWriter, r *htt
 	var v s3.OwnershipControls
 	defer util_http.CloseRequest(r)
 
-	err := xmlutil.UnmarshalXML(&v, xml.NewDecoder(r.Body), "")
+	body, err := readRequestBody(r, putBucketMiscConfigMaxBodyBytes)
 	if err != nil {
+		s3err.WriteErrorResponse(w, r, requestBodyErrorCode(err, s3err.ErrInvalidRequest))
+		return
+	}
+	if err = xmlutil.UnmarshalXML(&v, newXMLDecoder(body, 1), ""); err != nil {
 		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
 		return
 	}
@@ -1773,8 +1782,13 @@ func (s3a *S3ApiServer) PutBucketVersioningHandler(w http.ResponseWriter, r *htt
 	var versioningConfig s3.VersioningConfiguration
 	defer util_http.CloseRequest(r)
 
-	err := xmlutil.UnmarshalXML(&versioningConfig, xml.NewDecoder(r.Body), "")
+	body, err := readRequestBody(r, putBucketMiscConfigMaxBodyBytes)
 	if err != nil {
+		glog.Warningf("PutBucketVersioningHandler read body: %s", err)
+		s3err.WriteErrorResponse(w, r, requestBodyErrorCode(err, s3err.ErrMalformedXML))
+		return
+	}
+	if err = xmlutil.UnmarshalXML(&versioningConfig, newXMLDecoder(body, 1), ""); err != nil {
 		glog.Warningf("PutBucketVersioningHandler xml decode: %s", err)
 		s3err.WriteErrorResponse(w, r, s3err.ErrMalformedXML)
 		return

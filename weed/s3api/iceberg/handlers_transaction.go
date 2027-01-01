@@ -101,7 +101,7 @@ func (s *Server) handleCommitTransaction(w http.ResponseWriter, r *http.Request)
 	identityName := s3_constants.GetIdentityNameFromContext(r)
 
 	var req CommitTransactionRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid request body: "+err.Error())
 		return
 	}
@@ -197,11 +197,6 @@ func (s *Server) prepareTableCommit(ctx context.Context, bucketName, bucketARN, 
 	namespace := []string(change.Identifier.Namespace)
 	tableName := change.Identifier.Name
 
-	requirements, updates, statisticsUpdates, reqErr := parseTableChange(change)
-	if reqErr != nil {
-		return nil, reqErr
-	}
-
 	getReq := &s3tables.GetTableRequest{TableBucketARN: bucketARN, Namespace: namespace, Name: tableName}
 	var getResp s3tables.GetTableResponse
 	err := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
@@ -220,6 +215,10 @@ func (s *Server) prepareTableCommit(ctx context.Context, bucketName, bucketARN, 
 		return nil, reqErr
 	}
 	if reqErr := refuseCatalogOnlyCommit(getResp, tableName); reqErr != nil {
+		return nil, reqErr
+	}
+	requirements, updates, statisticsUpdates, reqErr := parseTableChange(change)
+	if reqErr != nil {
 		return nil, reqErr
 	}
 
@@ -305,6 +304,9 @@ func (s *Server) prepareTableCommit(ctx context.Context, bucketName, bucketARN, 
 	}
 	metadataBytes = refreshDefaultNameMapping(metadataBytes, newMetadata)
 	metadataBytes = ensureMetadataSpecCompliance(metadataBytes)
+	if err := s3tables.CheckMetadataNesting(metadataBytes); err != nil {
+		return nil, &icebergRequestError{http.StatusBadRequest, "BadRequestException", err.Error()}
+	}
 
 	metadataBucket, metadataPath, err := parseS3Location(location)
 	if err != nil {

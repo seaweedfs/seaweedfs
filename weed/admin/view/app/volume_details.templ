@@ -2,6 +2,7 @@ package app
 
 import (
     "fmt"
+    "net/url"
     "time"
     "github.com/seaweedfs/seaweedfs/weed/admin/dash"
     "github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -76,7 +77,7 @@ templ VolumeDetails(data dash.VolumeDetailsData) {
                                             <span class="badge bg-secondary">default</span>
                                         </a>
                                     } else {
-                                        <a href={ dash.PUrl(ctx, fmt.Sprintf("/storage/volumes?collection=%s", data.Volume.Collection)) } class="text-decoration-none">
+                                        <a href={ dash.PUrl(ctx, fmt.Sprintf("/storage/volumes?collection=%s", url.QueryEscape(data.Volume.Collection))) } class="text-decoration-none">
                                             <span class="badge bg-secondary">{data.Volume.Collection}</span>
                                         </a>
                                     }
@@ -330,7 +331,7 @@ templ VolumeDetails(data dash.VolumeDetailsData) {
                                             <td>{fmt.Sprintf("%d", replica.FileCount)}</td>
                                             <td><span class="badge bg-info">Replica</span></td>
                                             <td>
-                                                <a href={ dash.PUrl(ctx, fmt.Sprintf("/storage/volumes/%d/%s", replica.Id, replica.Server)) } class="btn btn-sm btn-outline-primary">
+                                                <a href={ dash.PUrl(ctx, fmt.Sprintf("/storage/volumes/%d/%s", replica.Id, url.PathEscape(replica.Server))) } class="btn btn-sm btn-outline-primary">
                                                     <i class="bi bi-eye me-1"></i>View
                                                 </a>
                                             </td>

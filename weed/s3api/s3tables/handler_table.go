@@ -53,6 +53,11 @@ func (h *S3TablesHandler) handleCreateTable(w http.ResponseWriter, r *http.Reque
 		}
 	}
 
+	if err := ValidateTagsWithLimit(req.Tags, MaxResourceTags); err != nil {
+		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
+		return err
+	}
+
 	target, err := h.authorizeCreateTable(w, r, filerClient, req.TableBucketARN, req.Namespace, req.Name, req.Tags, false)
 	if err != nil {
 		return err
@@ -142,7 +147,7 @@ func (h *S3TablesHandler) handleCreateTable(w http.ResponseWriter, r *http.Reque
 		return err
 	}
 
-	if err := ValidateMetadataLocation(req.MetadataLocation, bucketName, namespaceName); err != nil {
+	if err := ValidateMetadataLocation(req.Format, req.MetadataLocation, bucketName, namespaceName); err != nil {
 		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
 		return err
 	}
@@ -176,7 +181,7 @@ func (h *S3TablesHandler) handleCreateTable(w http.ResponseWriter, r *http.Reque
 			}
 		}
 	}
-	root := CatalogRecordRoot(bucketName, tablePath, metadataLocation, warehouseLocation)
+	root := CatalogRecordRoot(bucketName, tablePath, req.Format, metadataLocation, warehouseLocation)
 	if err := h.refuseClaimedLocation(w, r, filerClient, bucketName, tablePath, root); err != nil {
 		return err
 	}
@@ -356,7 +361,7 @@ func (h *S3TablesHandler) handleRegisterTable(w http.ResponseWriter, r *http.Req
 	}
 	bucketName, namespaceName, tableName := target.bucketName, target.namespaceName, target.tableName
 
-	if err := ValidateMetadataLocation(req.MetadataLocation, bucketName, namespaceName); err != nil {
+	if err := ValidateMetadataLocation(FormatIceberg, req.MetadataLocation, bucketName, namespaceName); err != nil {
 		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
 		return err
 	}
@@ -386,7 +391,7 @@ func (h *S3TablesHandler) handleRegisterTable(w http.ResponseWriter, r *http.Req
 		h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, fmt.Sprintf("failed to check table: %v", err))
 		return err
 	}
-	root := CatalogRecordRoot(bucketName, tablePath, req.MetadataLocation, "")
+	root := CatalogRecordRoot(bucketName, tablePath, FormatIceberg, req.MetadataLocation, "")
 	if err := h.refuseClaimedLocation(w, r, filerClient, bucketName, tablePath, root); err != nil {
 		return err
 	}
@@ -989,17 +994,21 @@ func (h *S3TablesHandler) listTablesInAllNamespaces(r *http.Request, client file
 
 	var tables []TableSummary
 	lastNamespace := continuationNamespace
+	// A token with a table part resumes inside the entry it names. Only the first
+	// batch includes that entry, which need not be a namespace.
+	inclusive := startTableName != ""
 	for {
 		// List namespaces in batches
 		resp, err := client.ListEntries(ctx, &filer_pb.ListEntriesRequest{
 			Directory:          bucketPath,
 			Limit:              100,
 			StartFromFileName:  lastNamespace,
-			InclusiveStartFrom: (lastNamespace == continuationNamespace && startTableName != "") || (lastNamespace == "" && continuationNamespace == ""),
+			InclusiveStartFrom: inclusive,
 		})
 		if err != nil {
 			return nil, "", err
 		}
+		inclusive = false
 
 		hasMore := false
 		for {
@@ -1033,10 +1042,6 @@ func (h *S3TablesHandler) listTablesInAllNamespaces(r *http.Request, client file
 			}
 
 			tables = append(tables, nsTables...)
-
-			if namespace == continuationNamespace {
-				startTableName = ""
-			}
 
 			if len(tables) >= maxTables {
 				paginationToken := namespace + "/" + nsToken
@@ -2132,14 +2137,30 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 		if err != nil {
 			return backOutDest(err)
 		}
+		if err := h.checkRootUncontested(r.Context(), client, bucketName, metadata.root(bucketName, destPath), metadata.CreatedAt, srcPath, destPath); err != nil {
+			return backOutDest(err)
+		}
 		// Soft-delete the source catalog identity in place: drop its catalog xattrs
 		// so the name stops resolving while the metadata/ and data/ children stay put
 		// (manifests embed absolute paths, so the data must not move). The rename's
 		// claim stays on the cleared record until the commit lands: a namespace
 		// delete scanning it in between must still refuse, or it removes the
-		// directory the destination keeps pointing at.
+		// directory the destination keeps pointing at. So does the record's hold
+		// on its files: a rename that fails from here on puts the source back,
+		// behind a scan that may have passed it already.
 		step = &markRemovalWrites{SeaweedFilerClient: client}
-		err = markSourceGone(h.removeExtendedAttributesIf(r.Context(), step, srcPath, claimed, renamedTableAttributes...))
+		err = markSourceGone(h.mutateEntryExtended(r.Context(), step, srcPath, func(extended map[string][]byte) error {
+			for key, want := range claimed {
+				if !bytes.Equal(extended[key], want) {
+					return fmt.Errorf("%w: %s changed on %s", ErrConcurrentUpdate, key, srcPath)
+				}
+			}
+			for _, key := range renamedTableAttributes {
+				delete(extended, key)
+			}
+			extended[ExtendedKeyMoving] = metadataBytes
+			return nil
+		}))
 		if err != nil && !step.uncertain {
 			return backOutDest(err)
 		}
@@ -2176,15 +2197,16 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 				// A create that reused the name since the clear owns it now:
 				// restoring over its attributes would clobber a live table.
 				for _, key := range renamedTableAttributes {
-					if _, ok := extended[key]; ok {
+					if data, ok := extended[key]; ok && !(key == ExtendedKeyMoving && bytes.Equal(data, metadataBytes)) {
 						return fmt.Errorf("%w: %s recreated on %s", ErrConcurrentUpdate, key, srcPath)
 					}
 				}
 				for key, data := range srcExtended {
-					if key != ExtendedKeyDeleting && key != ExtendedKeyMoving {
+					if key != ExtendedKeyDeleting {
 						extended[key] = data
 					}
 				}
+				delete(extended, ExtendedKeyMoving)
 				delete(extended, ExtendedKeyDeleting)
 				return nil
 			}); rErr != nil {
@@ -2207,7 +2229,7 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 		var relErr error
 		for attempt := 0; attempt < extendedAttributeUpdateAttempts; attempt++ {
 			if relErr = h.removeExtendedAttributesIf(commitCtx, client, srcPath,
-				map[string][]byte{ExtendedKeyDeleting: []byte("rename")}, ExtendedKeyDeleting); relErr == nil {
+				map[string][]byte{ExtendedKeyDeleting: []byte("rename")}, ExtendedKeyDeleting, ExtendedKeyMoving); relErr == nil {
 				break
 			}
 			if errors.Is(relErr, filer_pb.ErrNotFound) || errors.Is(relErr, ErrConcurrentUpdate) {
@@ -2483,7 +2505,7 @@ func (h *S3TablesHandler) updateTable(w http.ResponseWriter, r *http.Request, fi
 	if req.ClearFullMetadata && metadata.Metadata != nil {
 		metadata.Metadata.FullMetadata = nil
 	}
-	newRoot := CatalogRecordRoot(target.bucketName, target.tablePath, req.MetadataLocation, metadata.WarehouseLocation)
+	newRoot := CatalogRecordRoot(target.bucketName, target.tablePath, metadata.Format, req.MetadataLocation, metadata.WarehouseLocation)
 	movesRoot := req.MetadataLocation != "" && newRoot != metadata.root(target.bucketName, target.tablePath)
 	if movesRoot {
 		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, ErrLocationMove.Error())
@@ -2591,7 +2613,7 @@ func (h *S3TablesHandler) checkMetadataFile(w http.ResponseWriter, r *http.Reque
 	if IsCatalogOnlyFormat(current.Format) {
 		return invalid(fmt.Errorf("table %s is a %s table, not an Iceberg table", target.tableName, current.Format))
 	}
-	location := TableLocation(GetTableResponse{MetadataLocation: current.MetadataLocation, WarehouseLocation: current.WarehouseLocation},
+	location := TableLocation(GetTableResponse{Format: current.Format, MetadataLocation: current.MetadataLocation, WarehouseLocation: current.WarehouseLocation},
 		target.bucketName, []string{target.namespaceName}, target.tableName)
 	name, ok := strings.CutPrefix(metadataLocation, location+"/metadata/")
 	if !ok || strings.Contains(name, "/") || !strings.HasSuffix(name, ".metadata.json") {

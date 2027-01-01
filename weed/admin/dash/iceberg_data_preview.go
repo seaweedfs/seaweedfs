@@ -30,6 +30,11 @@ const (
 	icebergPreviewMaxCellChars = 200
 	icebergPreviewMaxMetaBytes = 64 << 20
 
+	// icebergPreviewMaxDecodedBytes bounds the memory of one decoded manifest,
+	// and of the data file list that is kept from all of them.
+	icebergPreviewMaxDecodedBytes = 256 << 20
+	icebergPreviewFileInfoSize    = 48
+
 	// workerPreviewTimeout bounds one round trip to a worker. A page waiting on
 	// a worker that has gone quiet should say so rather than hang.
 	workerPreviewTimeout = 15 * time.Second
@@ -229,12 +234,15 @@ func (s *AdminServer) listIcebergDataFiles(ctx context.Context, bucketName, name
 	if err != nil {
 		return nil, false, nil, fmt.Errorf("read manifest list %s: %w", manifestListLocation, err)
 	}
+	if err := s3tables.CheckManifestDecodedSize(listBytes, icebergPreviewMaxDecodedBytes); err != nil {
+		return nil, false, nil, fmt.Errorf("check manifest list: %w", err)
+	}
 	manifests, err := s3tables.ReadManifestList(listBytes)
 	if err != nil {
 		return nil, false, nil, fmt.Errorf("parse manifest list: %w", err)
 	}
 
-	scanned := 0
+	scanned, keptBytes := 0, 0
 	for _, mf := range manifests {
 		if mf.ManifestContent() != iceberg.ManifestContentData {
 			hasDeletes = true
@@ -255,6 +263,10 @@ func (s *AdminServer) listIcebergDataFiles(ctx context.Context, bucketName, name
 			notes = append(notes, fmt.Sprintf("Failed to read manifest %s: %v", path.Base(mf.FilePath()), err))
 			continue
 		}
+		if err := s3tables.CheckManifestDecodedSize(mfBytes, icebergPreviewMaxDecodedBytes); err != nil {
+			notes = append(notes, fmt.Sprintf("Skipped manifest %s: %v", path.Base(mf.FilePath()), err))
+			continue
+		}
 		entries, err := iceberg.ReadManifest(mf, bytes.NewReader(mfBytes), true)
 		if err != nil {
 			notes = append(notes, fmt.Sprintf("Failed to parse manifest %s: %v", path.Base(mf.FilePath()), err))
@@ -262,12 +274,19 @@ func (s *AdminServer) listIcebergDataFiles(ctx context.Context, bucketName, name
 		}
 		for _, entry := range entries {
 			df := entry.DataFile()
-			files = append(files, IcebergDataFileInfo{
-				Path:        df.FilePath(),
-				Format:      string(df.FileFormat()),
+			// Cloned, because the decoder's strings share the decoded block.
+			file := IcebergDataFileInfo{
+				Path:        strings.Clone(df.FilePath()),
+				Format:      strings.Clone(string(df.FileFormat())),
 				RecordCount: df.Count(),
 				SizeBytes:   df.FileSizeBytes(),
-			})
+			}
+			keptBytes += icebergPreviewFileInfoSize + len(file.Path) + len(file.Format)
+			if keptBytes > icebergPreviewMaxDecodedBytes {
+				notes = append(notes, fmt.Sprintf("Scanned first %d data files.", len(files)))
+				return files, hasDeletes, notes, nil
+			}
+			files = append(files, file)
 		}
 	}
 	return files, hasDeletes, notes, nil

@@ -6,7 +6,15 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
+	"google.golang.org/protobuf/proto"
 )
+
+func (store *MemoryStore) putServiceAccount(sa *iam_pb.ServiceAccount) {
+	store.serviceAccounts[sa.Id] = proto.Clone(sa).(*iam_pb.ServiceAccount)
+	if sa.Credential != nil && sa.Credential.AccessKey != "" {
+		store.serviceAccountAccessKeys[sa.Credential.AccessKey] = sa.Id
+	}
+}
 
 func (store *MemoryStore) CreateServiceAccount(ctx context.Context, sa *iam_pb.ServiceAccount) error {
 	store.mu.Lock()
@@ -15,10 +23,7 @@ func (store *MemoryStore) CreateServiceAccount(ctx context.Context, sa *iam_pb.S
 	if _, exists := store.serviceAccounts[sa.Id]; exists {
 		return fmt.Errorf("service account already exists")
 	}
-	store.serviceAccounts[sa.Id] = sa
-	if sa.Credential != nil && sa.Credential.AccessKey != "" {
-		store.serviceAccountAccessKeys[sa.Credential.AccessKey] = sa.Id
-	}
+	store.putServiceAccount(sa)
 	return nil
 }
 
@@ -41,11 +46,7 @@ func (store *MemoryStore) UpdateServiceAccount(ctx context.Context, id string, s
 		}
 	}
 
-	store.serviceAccounts[id] = sa
-
-	if sa.Credential != nil && sa.Credential.AccessKey != "" {
-		store.serviceAccountAccessKeys[sa.Credential.AccessKey] = sa.Id
-	}
+	store.putServiceAccount(sa)
 	return nil
 }
 
@@ -68,7 +69,7 @@ func (store *MemoryStore) GetServiceAccount(ctx context.Context, id string) (*ia
 	defer store.mu.RUnlock()
 
 	if sa, exists := store.serviceAccounts[id]; exists {
-		return sa, nil
+		return proto.Clone(sa).(*iam_pb.ServiceAccount), nil
 	}
 	return nil, credential.ErrServiceAccountNotFound
 }
@@ -79,7 +80,7 @@ func (store *MemoryStore) ListServiceAccounts(ctx context.Context) ([]*iam_pb.Se
 
 	var accounts []*iam_pb.ServiceAccount
 	for _, sa := range store.serviceAccounts {
-		accounts = append(accounts, sa)
+		accounts = append(accounts, proto.Clone(sa).(*iam_pb.ServiceAccount))
 	}
 	return accounts, nil
 }

@@ -10,13 +10,17 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_objectlock"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/constants"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
-// errObjectLocked names no path: callers look for other errors in its text.
-// sw-client tells it from other refusals by "Object Lock".
-var errObjectLocked = status.Error(codes.FailedPrecondition, "the entry is or holds an object under Object Lock")
+// These name no path: callers look for other errors in their text. sw-client
+// tells errObjectLocked from other refusals by "Object Lock".
+var (
+	errObjectLocked = status.Error(codes.FailedPrecondition, "the entry is or holds an object under Object Lock")
+	errWriteOnce    = status.Error(codes.FailedPrecondition, constants.ErrMsgHoldsWriteOnce)
+)
 
 // checkObjectUnlocked refuses a change of the entry at p that is under Object
 // Lock or, with subtree, holds an entry that is. The caller has p locked, so no
