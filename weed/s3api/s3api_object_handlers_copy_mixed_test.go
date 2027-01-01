@@ -13,6 +13,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/kms"
 	"github.com/seaweedfs/seaweedfs/weed/kms/local"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/s3_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 )
@@ -41,14 +42,19 @@ func TestCopyEncryptsPlainChunksOfEncryptedSource(t *testing.T) {
 		source, sourceKey, target, read setup
 		sseType                         filer_pb.SSEType
 		keyOnEntryOnly                  bool // as in objects of old versions
+		bucketDefault                   *s3_pb.EncryptionConfiguration
 	}{
-		"SSE-KMS, same key":  {underKMS(kmsKey.KeyID), none, underKMS(kmsKey.KeyID), none, filer_pb.SSEType_SSE_KMS, false},
-		"SSE-KMS, other key": {underKMS(kmsKey.KeyID), none, underKMS(otherKMSKey.KeyID), none, filer_pb.SSEType_SSE_KMS, false},
-		"SSE-KMS, old":       {underKMS(kmsKey.KeyID), none, underKMS(otherKMSKey.KeyID), none, filer_pb.SSEType_SSE_KMS, true},
-		"SSE-C, same key":    {customer(1), sourceKey, customer(1), customer(1), filer_pb.SSEType_SSE_C, false},
-		"SSE-C, other key":   {customer(1), sourceKey, customer(2), customer(2), filer_pb.SSEType_SSE_C, false},
-		"SSE-S3":             {underS3, none, underS3, none, filer_pb.SSEType_SSE_S3, false},
-		"SSE-C to SSE-KMS":   {customer(1), sourceKey, underKMS(kmsKey.KeyID), none, filer_pb.SSEType_SSE_KMS, false},
+		"SSE-KMS, same key":  {underKMS(kmsKey.KeyID), none, underKMS(kmsKey.KeyID), none, filer_pb.SSEType_SSE_KMS, false, nil},
+		"SSE-KMS, other key": {underKMS(kmsKey.KeyID), none, underKMS(otherKMSKey.KeyID), none, filer_pb.SSEType_SSE_KMS, false, nil},
+		"SSE-KMS, old":       {underKMS(kmsKey.KeyID), none, underKMS(otherKMSKey.KeyID), none, filer_pb.SSEType_SSE_KMS, true, nil},
+		"SSE-C, same key":    {customer(1), sourceKey, customer(1), customer(1), filer_pb.SSEType_SSE_C, false, nil},
+		"SSE-C, other key":   {customer(1), sourceKey, customer(2), customer(2), filer_pb.SSEType_SSE_C, false, nil},
+		"SSE-S3":             {underS3, none, underS3, none, filer_pb.SSEType_SSE_S3, false, nil},
+		"SSE-C to SSE-KMS":   {customer(1), sourceKey, underKMS(kmsKey.KeyID), none, filer_pb.SSEType_SSE_KMS, false, nil},
+		"SSE-KMS of the bucket": {underKMS(kmsKey.KeyID), none, none, none, filer_pb.SSEType_SSE_KMS, false,
+			&s3_pb.EncryptionConfiguration{SseAlgorithm: EncryptionTypeKMS, KmsKeyId: kmsKey.KeyID}},
+		"SSE-S3 of the bucket": {underS3, none, none, none, filer_pb.SSEType_SSE_S3, false,
+			&s3_pb.EncryptionConfiguration{SseAlgorithm: EncryptionTypeAES256}},
 	} {
 		for _, encryptedChunks := range []int{1, 2} {
 			if tt.keyOnEntryOnly && encryptedChunks > 1 {
@@ -105,8 +111,12 @@ func TestCopyEncryptsPlainChunksOfEncryptedSource(t *testing.T) {
 					add("src")
 					add("src")
 
-					w = send(m.s3a.CopyObjectHandler, http.MethodPut, target, from("src"), tt.sourceKey, tt.target,
-						func(r *http.Request) { r.Header.Set("X-Amz-Metadata-Directive", "REPLACE") })
+					change := func(r *http.Request) { r.Header.Set("X-Amz-Metadata-Directive", "REPLACE") }
+					if tt.bucketDefault != nil {
+						m.s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Encryption: tt.bucketDefault})
+						change = func(r *http.Request) { r.Header.Set(s3_constants.AmzStorageClass, "STANDARD_IA") }
+					}
+					w = send(m.s3a.CopyObjectHandler, http.MethodPut, target, from("src"), tt.sourceKey, tt.target, change)
 					require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 
 					chunks := m.entry("/buckets/b/" + target).GetChunks()
