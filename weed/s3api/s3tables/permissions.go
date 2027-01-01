@@ -118,22 +118,24 @@ type Statement struct {
 	variable string
 }
 
-// replaceVariables leaves the names with a policy variable out of an Allow. In a Deny, a
-// variable stands for any text. A condition with one cannot be evaluated.
+// replaceVariables leaves the principals and resources with a policy variable out of an Allow.
+// In a Deny, a variable stands for any text. A condition with one cannot be evaluated.
 func (s *Statement) replaceVariables() {
-	name := func(text string) interface{} {
-		variable := policy_engine.PolicyVariableRegex.FindString(text)
-		if variable == "" {
-			return text
-		}
-		s.variable = variable
-		if s.Effect != "Deny" {
-			return []interface{}{}
-		}
-		return policy_engine.PolicyVariableRegex.ReplaceAllLiteralString(text, "*")
-	}
 	for _, element := range []*interface{}{&s.Principal, &s.Action, &s.Resource} {
-		*element = replaceStrings(*element, name)
+		*element = replaceStrings(*element, func(text string) interface{} {
+			variable := policy_engine.PolicyVariableRegex.FindString(text)
+			if variable == "" {
+				return text
+			}
+			s.variable = variable
+			switch {
+			case s.Effect == "Deny":
+				return policy_engine.PolicyVariableRegex.ReplaceAllLiteralString(text, "*")
+			case element == &s.Action:
+				return text // matches no operation, and its service tells whose policy this is
+			}
+			return []interface{}{}
+		})
 	}
 	for _, keys := range s.Condition {
 		for key, value := range keys {
