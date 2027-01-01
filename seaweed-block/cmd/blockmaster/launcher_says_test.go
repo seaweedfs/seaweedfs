@@ -11,6 +11,7 @@ import (
 // the same thing is not printed again, unless it has news. Trouble that comes
 // back after a good pass is.
 func TestTheLauncherRepeatsNoLine(t *testing.T) {
+	launcherSaid.Clear()
 	broken := flags{launcherMasterAddr: "m:9333", launcherManifestDir: "/dev/null/manifests"}
 	out := captureStderr(t, func() {
 		for _, f := range []flags{broken, broken, broken, {}, broken, broken} {
