@@ -167,8 +167,8 @@ func TestARecordWriteFailureAfterTheMountKeepsReplicatedPaths(t *testing.T) {
 				VolumeContext:  map[string]string{"replicationFactor": tc.rf},
 				PublishContext: map[string]string{"protocol": "nvme", "nvmeAddr": "127.0.0.1:4420", "nqn": stateV1NQN},
 			})
-			if err == nil {
-				t.Fatal("stage succeeded although its record could not be written")
+			if status.Code(err) != codes.Aborted || !strings.Contains(err.Error(), "record the stage") {
+				t.Fatalf("stage whose record could not be written: %v, want Aborted", err)
 			}
 			if mm.mounted[staging] != tc.unmountFail {
 				t.Fatalf("staging mounted=%v after the failed stage, want %v", mm.mounted[staging], tc.unmountFail)

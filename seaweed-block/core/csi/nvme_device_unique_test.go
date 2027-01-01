@@ -127,7 +127,7 @@ func TestNVMeDeviceNotReturnedBesideAnUnreadableController(t *testing.T) {
 	refusedNaming(t, "an unreadable controller beside the volume's", device, err, "nvme1")
 }
 
-// The stage answers the refusal as FailedPrecondition, formats and mounts
+// The stage answers the refusal as Aborted, formats and mounts
 // nothing and records no staging. A single-replica volume's stage takes back
 // the path it connected; a replicated volume's stage never disconnects
 // anything (INV-CSI-ONE-STAGING-PATH-PER-REPLICATED-VOLUME-001), and a
@@ -155,8 +155,8 @@ func TestNodeStageRefusesAVolumeWithSeveralNVMeDevices(t *testing.T) {
 				VolumeContext:     volume,
 				PublishContext:    map[string]string{"protocol": "nvme", "nvmeAddr": "127.0.0.1:4420", "nqn": nvmeSubsysNQN},
 			})
-			if status.Code(err) != codes.FailedPrecondition {
-				t.Fatalf("NodeStageVolume: %v, want FailedPrecondition", err)
+			if status.Code(err) != codes.Aborted {
+				t.Fatalf("NodeStageVolume: %v, want Aborted: the path is connected", err)
 			}
 			for _, want := range []string{"/dev/nvme0n1", "/dev/nvme1n1", "nvme_core.multipath=Y", "single path", "nothing was formatted or mounted"} {
 				if !strings.Contains(err.Error(), want) {

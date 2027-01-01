@@ -268,11 +268,18 @@ func (s *NodeServer) NodeStageVolume(ctx context.Context, req *csipb.NodeStageVo
 	if err := s.refuseAnotherStagingPath(ctx, req.GetVolumeContext(), volumeID, stagingPath); err != nil {
 		return nil, err
 	}
-	transport := transportFromContext(req.GetPublishContext(), req.GetVolumeContext())
-	if transport == transportNVMe {
-		return s.stageNVMe(ctx, req, volumeID, stagingPath)
+	stage := s.stageISCSI
+	if transportFromContext(req.GetPublishContext(), req.GetVolumeContext()) == transportNVMe {
+		stage = s.stageNVMe
 	}
-	return s.stageISCSI(ctx, req, volumeID, stagingPath)
+	resp, err := stage(ctx, req, volumeID, stagingPath)
+	if status.Code(err) == codes.Internal {
+		// The session or path of this stage may still be on the node. Kubelet
+		// takes Internal for the end of the stage and never unstages the
+		// volume. After Aborted it does, once no pod here needs the volume.
+		err = status.Error(codes.Aborted, status.Convert(err).Message())
+	}
+	return resp, err
 }
 
 func (s *NodeServer) stageISCSI(ctx context.Context, req *csipb.NodeStageVolumeRequest, volumeID, stagingPath string) (*csipb.NodeStageVolumeResponse, error) {
@@ -349,7 +356,11 @@ func (s *NodeServer) stageISCSI(ctx context.Context, req *csipb.NodeStageVolumeR
 		}
 		if loggedIn && !s.recordedAt(volumeID, stagingPath) {
 			if singleReplicaVolume(replicationFactor) {
-				return nil, status.Errorf(codes.FailedPrecondition, "iSCSI session for %q at %s is already logged in without staged volume identity", iqn, p)
+				code := codes.FailedPrecondition
+				if loginStarted {
+					code = codes.Aborted // this stage has logged in at another portal
+				}
+				return nil, status.Errorf(code, "iSCSI session for %q at %s is already logged in without staged volume identity", iqn, p)
 			}
 			// A replicated volume reuses its session to exactly this portal
 			// (a retry after a stage that logged in and then failed).
@@ -582,7 +593,8 @@ func (s *NodeServer) stageNVMe(ctx context.Context, req *csipb.NodeStageVolumeRe
 	}
 	if singleReplicaVolume(replicationFactor) {
 		if _, err := s.pruneStaleMountedNVMePaths(ctx, nqn, nvmeTransport, addrs); err != nil {
-			return nil, err
+			// The paths are connected: not a code that kubelet takes as final.
+			return nil, status.Error(codes.Aborted, status.Convert(err).Message())
 		}
 	} else {
 		// Paths can arrive, go or change state beside the connect: check
@@ -601,7 +613,7 @@ func (s *NodeServer) stageNVMe(ctx context.Context, req *csipb.NodeStageVolumeRe
 		// INV-CSI-NVME-DEVICE-UNIQUE-001: refused before any format or mount.
 		var notUnique *nvmeDeviceNotUniqueError
 		if errors.As(err, &notUnique) {
-			return nil, status.Errorf(codes.FailedPrecondition, "volume %s: %v; nothing was formatted or mounted", volumeID, err)
+			return nil, status.Errorf(codes.Aborted, "volume %s: %v; nothing was formatted or mounted", volumeID, err)
 		}
 		return nil, status.Errorf(codes.Internal, "get nvme device: %v", err)
 	}
@@ -1018,7 +1030,7 @@ func (s *NodeServer) waitForNVMePathsConnected(ctx context.Context, nqn string, 
 		case <-ctx.Done():
 			return status.Errorf(codes.Internal, "verify nvme path connect: %v", ctx.Err())
 		case <-deadline.C:
-			return status.Errorf(codes.FailedPrecondition, "NVMe %q missing %s path %s", nqn, transport, lastMissing)
+			return status.Errorf(codes.Internal, "NVMe %q missing %s path %s", nqn, transport, lastMissing)
 		case <-ticker.C:
 		}
 	}

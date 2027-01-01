@@ -8,6 +8,7 @@ import (
 	"google.golang.org/grpc/status"
 	"strings"
 	"testing"
+	"time"
 )
 
 // One staging path per volume per node for a replicated volume, and a target
@@ -148,6 +149,81 @@ func TestRetryOfAReplicatedStageReusesItsOwnSessionOrPath(t *testing.T) {
 	}
 }
 
+// The session or path that a failed stage leaves is dropped by the unstage. A
+// target that takes one host at a time refuses every other node until then.
+func TestUnstageAfterAFailedStageLeavesNothingOnTheNode(t *testing.T) {
+	for _, proto := range []string{transportNVMe, transportISCSI} {
+		t.Run(proto, func(t *testing.T) {
+			mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
+			ns := newStateNode(t, privateDir(t), mi, mn, mm)
+			req := replicatedStageRequest(t, proto)
+			mm.formatAndMountErr = errors.New("mount: structure needs cleaning")
+			_, err := ns.NodeStageVolume(context.Background(), req)
+			if status.Code(err) != codes.Aborted || !strings.Contains(err.Error(), "structure needs cleaning") {
+				t.Fatalf("stage: err=%v, want Aborted with the reason", err)
+			}
+			if len(mi.loggedIn)+len(mn.connectedPaths) != 1 {
+				t.Fatalf("the stage keeps its session or path for a retry: %v %v", mi.loggedIn, mn.connectedPaths)
+			}
+			// Twice: kubelet calls again after an answer it did not get.
+			for range 2 {
+				if _, err := ns.NodeUnstageVolume(context.Background(), &csipb.NodeUnstageVolumeRequest{
+					VolumeId: "v1", StagingTargetPath: req.StagingTargetPath}); err != nil {
+					t.Fatalf("unstage: %v", err)
+				}
+				if len(mi.loggedIn)+len(mn.connectedPaths) != 0 {
+					t.Fatalf("left on the node: %v %v", mi.loggedIn, mn.connectedPaths)
+				}
+			}
+		})
+	}
+}
+
+// A failure after this stage's login or connect is not final, also where the
+// same failure before it refuses.
+func TestAFailureAfterTheLoginOrConnectIsNotFinal(t *testing.T) {
+	const nqn, iqn = "nqn.2026-05.io.seaweedfs:v1", "iqn.2026-05.example.v3:v1"
+	for name, c := range map[string]struct {
+		setup   func(mi *mockISCSIUtil, mn *mockNVMeUtil)
+		publish map[string]string
+		reason  string
+	}{
+		"nvme stale path that cannot be disconnected": {
+			func(_ *mockISCSIUtil, mn *mockNVMeUtil) {
+				mn.extraPaths = []NVMeConnectedPath{{Addr: "127.0.0.1:4999", Transport: FrontendTransportTCP, State: "live"}}
+			},
+			map[string]string{"protocol": "nvme", "nqn": nqn, "nvmeAddr": "127.0.0.1:4421"},
+			"no controller for scoped disconnect",
+		},
+		"iscsi second portal logged in already": {
+			func(mi *mockISCSIUtil, _ *mockNVMeUtil) { mi.loggedIn[iqn+"@127.0.0.1:3261"] = true },
+			map[string]string{"protocol": "iscsi", "iqn": iqn, "iscsiAddrs": "127.0.0.1:3260,127.0.0.1:3261", "stage2_multipath": "true"},
+			"already logged in without staged volume identity",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
+			c.setup(mi, mn)
+			ns := newTestNodeWithNVMe(mi, mn, mm)
+			_, err := ns.NodeStageVolume(context.Background(), &csipb.NodeStageVolumeRequest{
+				VolumeId: "v1", StagingTargetPath: t.TempDir(), VolumeCapability: testVolumeCapability(),
+				VolumeContext: map[string]string{"replicationFactor": "1"}, PublishContext: c.publish})
+			if status.Code(err) != codes.Aborted || !strings.Contains(err.Error(), c.reason) {
+				t.Fatalf("stage: err=%v, want Aborted with %q", err, c.reason)
+			}
+		})
+	}
+}
+
+// A path that does not come up fails the stage, it does not refuse it.
+func TestAPathThatDoesNotComeUpIsAFailure(t *testing.T) {
+	ns := newTestNodeWithNVMe(newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil())
+	err := ns.waitForNVMePathsConnected(context.Background(), "nqn.2026-05.io.seaweedfs:v1", FrontendTransportTCP, []string{"127.0.0.1:4421"}, time.Millisecond)
+	if status.Code(err) != codes.Internal {
+		t.Fatalf("err=%v, want Internal, which the stage answers as Aborted", err)
+	}
+}
+
 func replicatedStageRequest(t *testing.T, proto string) *csipb.NodeStageVolumeRequest {
 	pub := map[string]string{"protocol": proto, "nqn": "nqn.2026-05.io.seaweedfs:v1", "nvmeAddr": "127.0.0.1:4421"}
 	if proto == transportISCSI {
@@ -204,6 +280,9 @@ func TestReplicatedStageNeverDropsAPathAtAnyStep(t *testing.T) {
 			}
 			if c.refused && status.Code(err) != codes.FailedPrecondition {
 				t.Fatalf("stage: err=%v, want FailedPrecondition", err)
+			}
+			if !c.refused && status.Code(err) != codes.Aborted {
+				t.Fatalf("stage: err=%v, want Aborted: after another code kubelet does not unstage the volume", err)
 			}
 			for _, call := range append(mi.calls, mn.calls...) {
 				if strings.HasPrefix(call, "disconnect") || strings.HasPrefix(call, "logout:") {
