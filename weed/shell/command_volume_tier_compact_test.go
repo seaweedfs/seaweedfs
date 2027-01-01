@@ -358,3 +358,19 @@ func TestTierCompactRerunTakesReplicaNotCompactedYet(t *testing.T) {
 	doVolumeTierCompact(env, io.Discard, topo, rv, 0.3, 0)
 	assert.Equal(t, tierReplicaLocal, c.replicas[c.servers[1]], "the replica with garbage is not downloaded")
 }
+
+func TestTierCompactErrorNamesTheRerunThatResumes(t *testing.T) {
+	// every replica is compacted, and the run stopped before it released them
+	c := newTierDownloadCluster(t, tierReplicaRemote, tierReplicaRemote)
+	topo, err := c.readTopology()
+	assert.NoError(t, err)
+
+	env := &CommandEnv{option: &ShellOptions{GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials())}}
+	rv := remoteVolumeInfo{vid: 7, collection: "c", remoteStorageName: "s3.default"}
+	assert.NoError(t, doVolumeTierCompact(env, io.Discard, topo, rv, 0.3, 0))
+	assert.Equal(t, 0, c.downloads, "a volume without garbage is left alone")
+
+	err = doVolumeTierCompact(env, io.Discard, topo, rv, 0, 0)
+	assert.ErrorContains(t, err, "volume.tier.compact -volumeId=7 -garbageThreshold=0")
+	assert.Equal(t, 1, c.downloads, "the named command does not skip")
+}

@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"strings"
 
 	"google.golang.org/grpc"
 
@@ -44,6 +45,10 @@ func (c *commandVolumeTierCompact) Help() string {
 	3. Uploading the compacted .dat file back to remote storage
 
 	This reclaims space on remote storage that was used by deleted files.
+
+	The replicas refuse deletes meanwhile, and go on refusing them when the command
+	is interrupted. To finish such a run:
+	volume.tier.compact -volumeId=7 -garbageThreshold=0
 
 `
 }
@@ -312,8 +317,9 @@ func doVolumeTierCompact(commandEnv *CommandEnv, writer io.Writer, topoInfo *mas
 	// Past this point a failure keeps every replica frozen on purpose: a replica
 	// mid-transition may hold divergent data, and thawing it would expose that.
 	// Re-running volume.tier.compact completes the resync and releases the marks.
+	// The threshold of 0 keeps it from skipping when every replica left is compacted.
 	stillFrozen := func(stageErr error) error {
-		return fmt.Errorf("%v (volume %d replicas stay readonly; rerun volume.tier.compact to resume)", stageErr, rv.vid)
+		return fmt.Errorf("%v (volume %d replicas stay readonly; rerun volume.tier.compact -volumeId=%d -garbageThreshold=0 to resume)", stageErr, rv.vid, rv.vid)
 	}
 
 	// step 3: download .dat from remote to local; the shared object stays while
@@ -366,7 +372,12 @@ func doVolumeTierCompact(commandEnv *CommandEnv, writer io.Writer, topoInfo *mas
 	// each. Remote volumes refuse writes regardless; this re-enables deletes.
 	thawed, err := markVolumeReplicasWritable(ctx, grpcDialOption, rv.vid, locations, true, false)
 	if err != nil {
-		return fmt.Errorf("unfreeze volume %d replicas: %v (%d of %d released)", rv.vid, err, len(thawed), len(locations))
+		var readonly []string
+		for _, loc := range locations[len(thawed):] {
+			readonly = append(readonly, string(loc.ServerAddress()))
+		}
+		return fmt.Errorf("unfreeze volume %d replicas: %v (%d of %d released; run volume.mark -volumeId=%d -writable -node=<server> for %s)",
+			rv.vid, err, len(thawed), len(locations), rv.vid, strings.Join(readonly, ", "))
 	}
 
 	fmt.Fprintf(writer, "volume %d compacted and uploaded to %s successfully\n", rv.vid, rv.remoteStorageName)
