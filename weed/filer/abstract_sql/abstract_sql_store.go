@@ -417,8 +417,8 @@ func checkStored(ctx context.Context, db TxOrDB, gen SqlGenerator, table string,
 		return err
 	}
 	sqlText, args := gen.GetSqlFind(table, key)
-	var meta []byte
-	err := db.QueryRowContext(ctx, sqlText, args...).Scan(&meta)
+	var found int
+	err := db.QueryRowContext(ctx, "SELECT 1 FROM ("+sqlText+") AS t", args...).Scan(&found)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrRowOfAnotherDirectory
 	}
