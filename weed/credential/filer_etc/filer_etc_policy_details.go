@@ -80,6 +80,8 @@ func (store *FilerEtcStore) ChangePolicyDetails(ctx context.Context, name string
 // changeStoredPolicy writes what change makes of the file of a policy, and answers
 // ErrPolicyNotFound if there is no such policy, or it is deleted meanwhile.
 func (store *FilerEtcStore) changeStoredPolicy(ctx context.Context, name string, change func(entry *filer_pb.Entry) error) error {
+	// A client that leaves must not stop this between the write and the second look.
+	ctx = context.WithoutCancel(ctx)
 	var migrated []byte
 	err := store.changePolicyFile(ctx, name, func(entry *filer_pb.Entry) error {
 		migrated = nil

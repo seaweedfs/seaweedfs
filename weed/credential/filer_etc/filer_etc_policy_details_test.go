@@ -263,3 +263,26 @@ func TestPolicyDetailsAfterTheNewFileIsWritten(t *testing.T) {
 		})
 	}
 }
+
+// The client leaves while the new file is written, and another server deletes the policy.
+func TestPolicyDetailsWhenTheClientLeaves(t *testing.T) {
+	ctx, leave := context.WithCancel(context.Background())
+	defer leave()
+	store, server := newPolicyTestStoreWithServer(t)
+	another := &FilerEtcStore{filerAddressFunc: store.filerAddressFunc, grpcDialOption: store.grpcDialOption}
+	policies := newPoliciesCollection()
+	policies.Policies["old"] = testPolicyDocument("s3:GetObject", "arn:aws:s3:::b/*")
+	require.NoError(t, store.saveLegacyPoliciesCollection(ctx, policies))
+	server.mu.Lock()
+	server.beforeCreate = func(string, string) error {
+		assert.NoError(t, another.DeletePolicy(context.Background(), "old"))
+		leave()
+		return nil
+	}
+	server.mu.Unlock()
+
+	assert.ErrorIs(t, store.ChangePolicyDetails(ctx, "old", addTag("a")), credential.ErrPolicyNotFound)
+	names, err := store.ListPolicyNames(context.Background())
+	require.NoError(t, err)
+	assert.Empty(t, names)
+}
