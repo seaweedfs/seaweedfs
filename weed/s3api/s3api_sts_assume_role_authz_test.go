@@ -310,9 +310,12 @@ func TestAssumeRole_TrustedAccount(t *testing.T) {
 		Effect: "Deny", Action: []string{"sts:AssumeRole"}, Resource: []string{"*"},
 	}}}))
 	// Conditions on what the request asks for: the sessions here have the name "session".
-	for name, sessionName := range map[string]string{"AssumeDeployAsSession": "session", "AssumeDeployAsOther": "other"} {
+	for name, condition := range map[string]map[string]map[string]interface{}{
+		"AssumeDeployAsSession": {"StringEquals": {"sts:RoleSessionName": "session"}},
+		"AssumeDeployAsOther":   {"StringEqualsIfExists": {"sts:RoleSessionName": "other"}},
+	} {
 		document := allow(roleArn)
-		document.Statement[0].Condition = map[string]map[string]interface{}{"StringEquals": {"sts:RoleSessionName": sessionName}}
+		document.Statement[0].Condition = condition
 		require.NoError(t, manager.CreatePolicy(ctx, "", name, document))
 	}
 	for name, sessionName := range map[string]string{"DenyAllButSession": "session", "DenyAllButOther": "other"} {
