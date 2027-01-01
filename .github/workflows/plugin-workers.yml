@@ -9,7 +9,12 @@ on:
       - 'go.mod'
       - 'go.sum'
       - '.github/workflows/plugin-workers.yml'
+  # Full set only: on a pull request this runs when it has the label full-ci,
+  # and every night on master. See .github/PR_CHECKS.md.
+  schedule:
+    - cron: '58 10 * * *'
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
     branches: [ master ]
     paths:
       - 'weed/**'
@@ -20,7 +25,8 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')) }}
+  # On our own runners a started run finishes: pushes come faster than all suites complete.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/') && !vars.MASTER_PUSH_RUNNER) }}
 
 permissions:
   contents: read
@@ -28,7 +34,9 @@ permissions:
 jobs:
   plugin-worker:
     name: "Plugin Worker: ${{ matrix.worker }}"
-    runs-on: ubuntu-24.04
+    # Pushes to master run on our own machines, see .github/OWN_RUNNERS.md.
+    # Pull requests always stay on GitHub-hosted runners.
+    runs-on: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && vars.MASTER_PUSH_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 10
     strategy:
       fail-fast: false
@@ -40,6 +48,7 @@ jobs:
             path: test/plugin_workers/vacuum
           - worker: volume_balance
             path: test/plugin_workers/volume_balance
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
 
     steps:
       - name: Check out code into the Go module directory
@@ -53,4 +62,4 @@ jobs:
         id: go
 
       - name: Run plugin worker tests
-        run: go test -v ./${{ matrix.path }}
+        run: go test -v -count=1 ./${{ matrix.path }}

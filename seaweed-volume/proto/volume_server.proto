@@ -426,6 +426,10 @@ message WriteNeedleBlobRequest {
     uint64 needle_id = 2;
     int32 size = 3;
     bytes needle_blob = 4;
+    // write only in the place of a damaged record of the same needle. It fails with
+    // FAILED_PRECONDITION if the needle is not damaged anymore, was deleted or written
+    // again, or if the blob may be another version of it.
+    bool repair = 5;
 }
 message WriteNeedleBlobResponse {
 }
@@ -767,6 +771,14 @@ message ScrubVolumeResponse {
     uint64 total_files = 2;
     repeated uint32 broken_volume_ids = 3;
     repeated string details = 4;
+    // the needles whose record is damaged, and whose reads fail for that: not those that
+    // were deleted or written again since. An intact replica can stand in for them.
+    repeated BrokenNeedle broken_needles = 5;
+}
+message BrokenNeedle {
+    uint32 volume_id = 1;
+    uint64 needle_id = 2;
+    int32 size = 3; // as in the index
 }
 
 message ScrubEcVolumeRequest {

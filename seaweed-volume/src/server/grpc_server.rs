@@ -586,6 +586,7 @@ impl VolumeGrpcService {
         let mut total_files: u64 = 0;
         let mut broken_volume_ids: Vec<u32> = Vec::new();
         let mut details: Vec<String> = Vec::new();
+        let mut broken_needles: Vec<volume_server_pb::BrokenNeedle> = Vec::new();
         let mut broken_vols: Vec<(Arc<Volume>, u64)> = Vec::new();
 
         // Scrub phase. The scan of a large volume takes minutes, so it runs on the
@@ -609,18 +610,45 @@ impl VolumeGrpcService {
             let scanned = vol.clone();
             let scan = tokio::task::spawn_blocking(move || {
                 // INDEX mode (1) calls scrub_index; FULL (2) and LOCAL (3) call scrub
-                let result = if mode == 1 {
+                let mut damaged = Vec::new();
+                let mut result = if mode == 1 {
                     scanned.scrub_index()
                 } else {
-                    scanned.scrub()
+                    scanned.scrub_needles().map(|(files, broken, needles)| {
+                        damaged = needles;
+                        (files, broken)
+                    })
                 };
-                // counted here, since it waits for a vacuum that reads its new index
-                let file_count = result.as_ref().map_or_else(|_| scanned.file_count(), |_| 0);
-                (result, file_count)
+                // why some or all needles may be damaged without being named
+                let mut unknown = None;
+                damaged.retain(|needle| {
+                    scanned.reads_record_of(needle).unwrap_or_else(|e| {
+                        unknown = Some(e);
+                        false
+                    })
+                });
+                if mode != 1
+                    && let Some(e) = scanned.unavailable_error()
+                {
+                    // Every read fails there, whatever the records are like: none is named
+                    // as damaged. This comes after the reads above.
+                    unknown = Some(e);
+                    damaged.clear();
+                }
+                if let Some(e) = unknown
+                    && let Ok((files, broken)) = &mut result
+                {
+                    *files = 0; // none counts as good
+                    broken.push(e.to_string());
+                }
+                (result, damaged)
             });
-            let (scrub_result, file_count) = match scan.await {
+            let (scrub_result, damaged) = match scan.await {
                 Ok(done) => done,
-                Err(e) if e.is_panic() => (Err(VolumeError::Io(std::io::Error::other(e))), 0),
+                Err(e) if e.is_panic() => {
+                    let e = VolumeError::Io(std::io::Error::other(e));
+                    (Err(e), Vec::new())
+                }
                 Err(_) => continue, // the runtime shuts down
             };
             if !matches!(&scrub_result, Ok((_, broken)) if broken.is_empty())
@@ -634,6 +662,11 @@ impl VolumeGrpcService {
                 continue;
             }
             total_volumes += 1;
+            broken_needles.extend(damaged.iter().map(|needle| volume_server_pb::BrokenNeedle {
+                volume_id: vid.0,
+                needle_id: needle.id.0,
+                size: needle.size.0,
+            }));
 
             match scrub_result {
                 Ok((files, broken)) => {
@@ -647,7 +680,7 @@ impl VolumeGrpcService {
                     }
                 }
                 Err(e) => {
-                    total_files += file_count.max(0) as u64;
+                    // no needle was read: total_files leaves them out, as in Go
                     broken_vols.push((vol.clone(), generation));
                     broken_volume_ids.push(vid.0);
                     details.push(format!("vol {}: scrub error: {}", vid.0, e));
@@ -712,6 +745,7 @@ impl VolumeGrpcService {
             total_files,
             broken_volume_ids,
             details,
+            broken_needles,
         }))
     }
 
@@ -3360,14 +3394,22 @@ impl VolumeServer for VolumeGrpcService {
         };
 
         let disk = vol.disk();
-        let write = move || vol.write_needle_blob_and_index(needle_id, &req.needle_blob, size);
+        let write = move || match req.repair {
+            true => vol.repair_needle(needle_id, &req.needle_blob, size),
+            false => vol.write_needle_blob_and_index(needle_id, &req.needle_blob, size),
+        };
         let written = disk_io::append(disk, write).await;
-        written.unwrap_or_else(|e| Err(e.into())).map_err(|e| {
-            failed_write(Status::internal(format!(
-                "write blob needle {} size {}: {}",
-                needle_id.0, size.0, e
-            )))
-        })?;
+        written
+            .unwrap_or_else(|e| Err(e.into()))
+            .map_err(|e| match e {
+                VolumeError::NotRepaired(_) => {
+                    failed_write(Status::failed_precondition(e.to_string()))
+                }
+                e => failed_write(Status::internal(format!(
+                    "write blob needle {} size {}: {}",
+                    needle_id.0, size.0, e
+                ))),
+            })?;
 
         Ok(Response::new(volume_server_pb::WriteNeedleBlobResponse {}))
     }
@@ -16759,7 +16801,7 @@ mod tests {
                 volume_id: 1,
                 needle_id: 11,
                 size: -100,
-                needle_blob: vec![],
+                ..Default::default()
             }))
             .await
             .expect_err("negative size must be rejected");
@@ -18246,6 +18288,85 @@ mod tests {
             let resp = scrub.await.unwrap();
             let broken = if vacuum { vec![] } else { vec![1] };
             assert_eq!(resp.broken_volume_ids, broken, "{:?}", resp.details);
+        }
+    }
+
+    /// No needle can be read from an unavailable volume, so its scrub must not look like
+    /// that of an intact one.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn test_scrub_of_an_unavailable_volume() {
+        const ID: u64 = 0x6e7a_2141;
+        let (service, tmp) = make_local_service_with_volume("", None);
+        let found = service.state.store.read().unwrap().find_volume(VolumeId(1));
+        let vol = found.unwrap().1;
+        let (offset, _, _) = vol
+            .write_needle(&mut scrub_test_needle(ID), true, false)
+            .unwrap();
+        damage_scrub_test_needle(tmp.path(), offset);
+        for unavailable in [false, true] {
+            if unavailable {
+                vol.mark_unavailable("disk failed".to_string());
+            }
+            let req = volume_server_pb::ScrubVolumeRequest {
+                mode: 2,
+                volume_ids: vec![1],
+                ..Default::default()
+            };
+            let resp = service.scrub_volumes(&req, vec![VolumeId(1)], true).await;
+            let resp = resp.unwrap().into_inner();
+            assert_eq!(resp.broken_volume_ids, vec![1]);
+            // the volume has another needle, which is intact
+            let read = if unavailable { (0, 0) } else { (2, 1) };
+            assert_eq!((resp.total_files, resp.broken_needles.len()), read);
+            let details = resp.details.join("; ");
+            assert_eq!(details.contains("disk failed"), unavailable, "{details}");
+        }
+    }
+
+    /// A lookup that fails does not tell whether reads get the damaged record, so this
+    /// must not look like an intact volume either.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn test_scrub_of_an_index_that_cannot_be_read() {
+        const ID: u64 = 0x6e7a_2151;
+        let (service, tmp) = make_local_service_with_volume("", None);
+        let state = &service.state;
+        let volume = || {
+            let found = state.store.read().unwrap().find_volume(VolumeId(1));
+            found.unwrap().1
+        };
+        let (offset, _, _) = volume()
+            .write_needle(&mut scrub_test_needle(ID), true, false)
+            .unwrap();
+        damage_scrub_test_needle(tmp.path(), offset);
+        // mounted read-only, it looks needles up in the .sdx
+        volume().set_read_only_persist(false, true).unwrap();
+        {
+            let mut store = state.store.write().unwrap();
+            store.unmount_volume(VolumeId(1)).unwrap();
+            store.mount_volume_by_id(VolumeId(1), None).unwrap();
+        }
+        for unreadable in [false, true] {
+            if unreadable {
+                std::fs::write(volume().file_name(".sdx"), b"").unwrap();
+            }
+            let req = volume_server_pb::ScrubVolumeRequest {
+                mode: 2,
+                volume_ids: vec![1],
+                ..Default::default()
+            };
+            let resp = service.scrub_volumes(&req, vec![VolumeId(1)], true).await;
+            let resp = resp.unwrap().into_inner();
+            assert_eq!(resp.broken_volume_ids, vec![1]);
+            // the volume has another needle, which is intact
+            let read = if unreadable { (0, 0) } else { (2, 1) };
+            let details = resp.details.join("; ");
+            assert_eq!(
+                (resp.total_files, resp.broken_needles.len()),
+                read,
+                "{details}"
+            );
         }
     }
 

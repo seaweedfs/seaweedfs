@@ -11,8 +11,8 @@ import (
 
 // During a rolling upgrade an old worker may serve a descriptor refresh. The
 // admin keeps a stored descriptor unless the new one's version is not lower,
-// so a form that gains a field must raise DescriptorVersion, or the old
-// worker's form replaces it and the field disappears from the admin.
+// so a form that gains or loses a field must raise DescriptorVersion, or the
+// old worker's form replaces it.
 func TestDescriptorIsNotReplacedByAnOlderWorkersForm(t *testing.T) {
 	store, err := plugin.NewConfigStore("")
 	if err != nil {

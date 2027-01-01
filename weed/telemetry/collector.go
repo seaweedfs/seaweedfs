@@ -195,9 +195,8 @@ func (c *Collector) countFilers() int {
 	// Count all filer-type nodes in the cluster
 	// This includes both pure filer servers and S3 servers (which register as filers)
 	count := 0
-	for _, groupName := range c.getAllFilerGroups() {
-		nodes := c.cluster.ListClusterNode(cluster.FilerGroupName(groupName), cluster.FilerType)
-		count += len(nodes)
+	for _, group := range c.cluster.ListFilerGroups(cluster.FilerType) {
+		count += len(c.cluster.ListClusterNode(group, cluster.FilerType))
 	}
 	return count
 }
@@ -206,23 +205,8 @@ func (c *Collector) countFilers() int {
 func (c *Collector) countBrokers() int {
 	// Count brokers across all broker groups
 	count := 0
-	for _, groupName := range c.getAllBrokerGroups() {
-		nodes := c.cluster.ListClusterNode(cluster.FilerGroupName(groupName), cluster.BrokerType)
-		count += len(nodes)
+	for _, group := range c.cluster.ListFilerGroups(cluster.BrokerType) {
+		count += len(c.cluster.ListClusterNode(group, cluster.BrokerType))
 	}
 	return count
-}
-
-// getAllFilerGroups returns all filer group names
-func (c *Collector) getAllFilerGroups() []string {
-	// For simplicity, we check the default group
-	// In a more sophisticated implementation, we could enumerate all groups
-	return []string{""}
-}
-
-// getAllBrokerGroups returns all broker group names
-func (c *Collector) getAllBrokerGroups() []string {
-	// For simplicity, we check the default group
-	// In a more sophisticated implementation, we could enumerate all groups
-	return []string{""}
 }

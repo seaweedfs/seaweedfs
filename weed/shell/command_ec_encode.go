@@ -37,6 +37,10 @@ func (c *commandEcEncode) Help() string {
 	2. apply erasure coding to the volume
 	3. (optionally) re-balance encoded shards across multiple volume servers
 
+	The data of a volume is read first, as only one replica is encoded and all are deleted. If a needle
+	is damaged on it, another replica is encoded that has all needles intact. If there is none, but
+	each needle is intact on some replica, the encode fails: run volume.scrub -repair before it.
+
 	The erasure coding is 10.4. So ideally you have more than 14 volume servers, and you can afford
 	to lose 4 volume servers.
 

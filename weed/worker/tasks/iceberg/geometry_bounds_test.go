@@ -3,6 +3,7 @@ package iceberg
 import (
 	"fmt"
 	"math"
+	"path"
 	"strings"
 	"testing"
 
@@ -30,7 +31,7 @@ func compactedGeoBounds(t *testing.T, client filer_pb.SeaweedFilerClient, setup 
 	geo, idBounded := map[string]*geoBox{}, map[string]bool{}
 	for _, e := range currentDataEntries(t, client, setup) {
 		df := e.DataFile()
-		if !strings.Contains(df.FilePath(), "/compact-") {
+		if !isCompacted(path.Base(df.FilePath())) {
 			continue
 		}
 		idBounded[df.FilePath()] = df.LowerBoundValues()[geoTestIDField] != nil

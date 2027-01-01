@@ -160,7 +160,7 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 							return
 						}
 					} else if len(stagedMetadataBytes) > 0 {
-						stagedMetadata, parseErr := table.ParseMetadataBytes(stagedMetadataBytes)
+						stagedMetadata, parseErr := s3tables.ParseTableMetadata(stagedMetadataBytes)
 						if parseErr != nil {
 							writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to parse staged metadata: "+parseErr.Error())
 							return

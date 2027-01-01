@@ -60,6 +60,15 @@ var copyReplaceSystemHeaders = []string{
 	"Expires",
 }
 
+// copySourceContentType is the type that readers get for the source of a copy, which its
+// copy has as well. A symlink is one in the copy, too, and needs no type of its own.
+func copySourceContentType(entry *filer_pb.Entry) string {
+	if isSymlinkEntry(entry) {
+		return storedContentType(entry)
+	}
+	return objectContentType(entry)
+}
+
 func resolveDestinationMime(reqHeader http.Header, sourceMime string, replaceMeta bool) string {
 	if replaceMeta {
 		if ct := reqHeader.Get("Content-Type"); ct != "" {
@@ -159,21 +168,13 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 
 	// Copy source path.
 	rawCopySource := r.Header.Get("X-Amz-Copy-Source")
-	// Use PathUnescape (not QueryUnescape) because the copy source is a path,
-	// not a query string. QueryUnescape would incorrectly convert '+' to space.
-	cpSrcPath, err := url.PathUnescape(rawCopySource)
-	if err != nil {
-		// Save unescaped string as is.
-		cpSrcPath = rawCopySource
-	}
-
 	if _, sourceQuery, _ := strings.Cut(rawCopySource, "?"); sourceQuery != "" {
 		if query, _ := url.ParseQuery(sourceQuery); namesEmptyVersion(query) {
 			s3err.WriteErrorResponseWithMessage(w, r, s3err.ErrInvalidArgument, emptyVersionMessage)
 			return
 		}
 	}
-	srcBucket, srcObject, srcVersionId := pathToBucketObjectAndVersion(rawCopySource, cpSrcPath)
+	srcBucket, srcObject, srcVersionId := s3_constants.ParseCopySource(rawCopySource)
 
 	glog.V(3).Infof("CopyObjectHandler %s %s (version: %s) => %s %s", srcBucket, srcObject, srcVersionId, dstBucket, dstObject)
 	if len(dstObject) > s3_constants.MaxS3ObjectKeyLength {
@@ -196,7 +197,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	}
 
 	// Validate copy source and destination
-	if err := validateCopySource(cpSrcPath, srcBucket, srcObject, srcVersionId); err != nil {
+	if err := validateCopySource(rawCopySource, srcBucket, srcObject, srcVersionId); err != nil {
 		glog.V(2).Infof("CopyObjectHandler validation error: %v", err)
 		errCode := MapCopyValidationError(err)
 		s3err.WriteErrorResponse(w, r, errCode)
@@ -522,12 +523,12 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 			if updatedEntry.Attributes == nil {
 				updatedEntry.Attributes = &filer_pb.FuseAttributes{}
 			}
-			updatedEntry.Attributes.Mime = resolveDestinationMime(r.Header, currentEntry.GetAttributes().GetMime(), replaceMeta)
 			updatedEntry.Attributes.FileMode = fileMode
 			if updatedEntry.IsDirectory {
 				updatedEntry.Attributes.FileMode |= uint32(os.ModeDir)
 			}
 			keepSymlink(updatedEntry.Attributes, currentEntry.Attributes)
+			setContentType(updatedEntry, dstObject, resolveDestinationMime(r.Header, copySourceContentType(currentEntry), replaceMeta))
 			updatedEntry.Attributes.Mtime = t.Unix()
 			copied = updatedEntry
 			size = int64(filer.FileSize(currentEntry))
@@ -664,7 +665,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	}
 
 	if strings.HasSuffix(dstObject, "/") {
-		dstMime := resolveDestinationMime(r.Header, entry.GetAttributes().GetMime(), replaceMeta)
+		dstMime := resolveDestinationMime(r.Header, copySourceContentType(entry), replaceMeta)
 		setCopySourceVersionId(w, copySourceVersionId)
 		s3a.copyToDirectoryMarker(w, r, entry, dstMeta.Extended, dstMime, dstBucket, dstObject, t)
 		return
@@ -720,7 +721,6 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 			FileSize: entry.Attributes.FileSize,
 			Mtime:    t.Unix(),
 			Crtime:   entry.Attributes.Crtime,
-			Mime:     resolveDestinationMime(r.Header, entry.Attributes.Mime, replaceMeta),
 			FileMode: s3a.resolveFileMode(r),
 			Uid:      filer_pb.OS_UID,
 			Gid:      filer_pb.OS_GID,
@@ -728,6 +728,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 		Extended: dstMeta.Extended,
 	}
 	keepSymlink(dstEntry.Attributes, entry.Attributes)
+	setContentType(dstEntry, dstObject, resolveDestinationMime(r.Header, copySourceContentType(entry), replaceMeta))
 
 	// For zero-size files or files without chunks, handle inline content
 	// This includes encrypted inline files that need decryption/re-encryption
@@ -1214,50 +1215,6 @@ func (s3a *S3ApiServer) canUseMetadataOnlySelfCopy(entry *filer_pb.Entry, r *htt
 	return err == nil && strategy == CopyStrategyDirect
 }
 
-func pathToBucketAndObject(path string) (bucket, object string) {
-	// Remove leading slash if present
-	path = strings.TrimPrefix(path, "/")
-
-	// Split by first slash to separate bucket and object
-	parts := strings.SplitN(path, "/", 2)
-	if len(parts) == 2 {
-		bucket = parts[0]
-		object = parts[1]
-		return bucket, object
-	} else if len(parts) == 1 && parts[0] != "" {
-		// Only bucket provided, no object
-		return parts[0], ""
-	}
-	// Empty path
-	return "", ""
-}
-
-func pathToBucketObjectAndVersion(rawPath, decodedPath string) (bucket, object, versionId string) {
-	pathForBucket := decodedPath
-
-	if rawPath != "" {
-		if idx := strings.Index(rawPath, "?"); idx != -1 {
-			queryPart := rawPath[idx+1:]
-			if values, err := url.ParseQuery(queryPart); err == nil && values.Has("versionId") {
-				versionId = values.Get("versionId")
-
-				rawPathNoQuery := rawPath[:idx]
-				if unescaped, err := url.PathUnescape(rawPathNoQuery); err == nil {
-					pathForBucket = unescaped
-				} else {
-					pathForBucket = rawPathNoQuery
-				}
-
-				bucket, object = pathToBucketAndObject(pathForBucket)
-				return bucket, s3_constants.NormalizeObjectKey(object), versionId
-			}
-		}
-	}
-
-	bucket, object = pathToBucketAndObject(pathForBucket)
-	return bucket, s3_constants.NormalizeObjectKey(object), versionId
-}
-
 type CopyPartResult struct {
 	LastModified time.Time `xml:"LastModified"`
 	ETag         string    `xml:"ETag"`
@@ -1310,22 +1267,13 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 
 	glog.V(4).Infof("CopyObjectPart: Raw copy source header=%q", rawCopySource)
 
-	// Use PathUnescape (not QueryUnescape) because the copy source is a path,
-	// not a query string. QueryUnescape would incorrectly convert '+' to space.
-	cpSrcPath, err := url.PathUnescape(rawCopySource)
-	if err != nil {
-		// If unescaping fails, log and use original
-		glog.V(4).Infof("CopyObjectPart: Failed to unescape copy source %q: %v, using as-is", rawCopySource, err)
-		cpSrcPath = rawCopySource
-	}
-
 	if _, sourceQuery, _ := strings.Cut(rawCopySource, "?"); sourceQuery != "" {
 		if query, _ := url.ParseQuery(sourceQuery); namesEmptyVersion(query) {
 			s3err.WriteErrorResponseWithMessage(w, r, s3err.ErrInvalidArgument, emptyVersionMessage)
 			return
 		}
 	}
-	srcBucket, srcObject, srcVersionId := pathToBucketObjectAndVersion(rawCopySource, cpSrcPath)
+	srcBucket, srcObject, srcVersionId := s3_constants.ParseCopySource(rawCopySource)
 
 	glog.V(4).Infof("CopyObjectPart: Parsed srcBucket=%q, srcObject=%q, srcVersionId=%q",
 		srcBucket, srcObject, srcVersionId)
@@ -1342,7 +1290,7 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 	}
 
 	// Validate the copy source as CopyObject does.
-	if err := validateCopySource(cpSrcPath, srcBucket, srcObject, srcVersionId); err != nil {
+	if err := validateCopySource(rawCopySource, srcBucket, srcObject, srcVersionId); err != nil {
 		glog.V(2).Infof("CopyObjectPartHandler validation error: %v", err)
 		s3err.WriteErrorResponse(w, r, MapCopyValidationError(err))
 		return

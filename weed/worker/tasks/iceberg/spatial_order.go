@@ -50,6 +50,9 @@ type spatialPlan struct {
 	fieldID    int
 	column     string
 	geographic bool // lon/lat: the key spans the whole globe, the same for every bin and run
+	// grid is the table's, for every bin and run (layGrid); nil when no file has bounds
+	tiers *spatialTiers
+	grid  *spatialGrid
 }
 
 // resolveSpatialPlan is the spatial plan for the table, or nil when it does not qualify.
@@ -78,7 +81,7 @@ func resolveSpatialPlan(config Config, meta table.Metadata) *spatialPlan {
 		return nil
 	}
 	g := chosen[0].Type.(iceberg.GeometryType)
-	return &spatialPlan{fieldID: chosen[0].ID, column: chosen[0].Name, geographic: isLonLatCRS(g.CRS())}
+	return &spatialPlan{fieldID: chosen[0].ID, column: chosen[0].Name, geographic: isLonLatCRS(g.CRS()), tiers: resolveSpatialTiers(config)}
 }
 
 func isLonLatCRS(crs string) bool {
@@ -89,33 +92,19 @@ func isLonLatCRS(crs string) bool {
 	return false
 }
 
-// spatialExtent is the box the key's grid spans: the globe for a lon/lat column, else the union of the bin's file
-// bounds. False when a projected column's files carry no bounds at all (the bin is then bin-packed).
-func (p *spatialPlan) extent(entries []iceberg.ManifestEntry) (geoBox4, bool) {
+// extent is the box the key's grid spans: the globe for a lon/lat column, else the table's grid (layGrid). False when a
+// projected column's files carry no bounds at all (its bins are then bin-packed).
+func (p *spatialPlan) extent() (geoBox4, bool) {
 	if p.geographic {
 		return geoBox4{-180, -90, 180, 90}, true
 	}
-	var box geoBox4
-	has := false
-	for _, e := range entries {
-		b, ok := entryGeoBox(e, p.fieldID)
-		if !ok {
-			continue
-		}
-		if !has {
-			box, has = b, true
-			continue
-		}
-		box = box.union(b)
+	if p.grid != nil {
+		return p.grid.box, true
 	}
-	return box, has
+	return geoBox4{}, false
 }
 
 type geoBox4 struct{ xmin, ymin, xmax, ymax float64 }
-
-func (b geoBox4) union(o geoBox4) geoBox4 {
-	return geoBox4{math.Min(b.xmin, o.xmin), math.Min(b.ymin, o.ymin), math.Max(b.xmax, o.xmax), math.Max(b.ymax, o.ymax)}
-}
 
 // entryGeoBox is a data file's geometry bound from its manifest entry.
 func entryGeoBox(e iceberg.ManifestEntry, fieldID int) (geoBox4, bool) {
@@ -210,7 +199,7 @@ func spatialFileOrder(plan *spatialPlan, entries []iceberg.ManifestEntry) *compa
 	if plan == nil || len(entries) == 0 {
 		return nil
 	}
-	extent, ok := plan.extent(entries)
+	extent, ok := plan.extent()
 	if !ok {
 		return nil
 	}

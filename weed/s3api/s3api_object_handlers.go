@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -345,7 +346,10 @@ func mimeDetect(r *http.Request, dataReader io.Reader) io.ReadCloser {
 	mimeBuffer := make([]byte, 512)
 	size, _ := dataReader.Read(mimeBuffer)
 	if size > 0 {
-		r.Header.Set("Content-Type", http.DetectContentType(mimeBuffer[:size]))
+		// What is not detected has no type, not one that the client asked for.
+		if detected := http.DetectContentType(mimeBuffer[:size]); detected != octetStream {
+			r.Header.Set("Content-Type", detected)
+		}
 		return io.NopCloser(io.MultiReader(bytes.NewReader(mimeBuffer[:size]), dataReader))
 	}
 	return io.NopCloser(dataReader)
@@ -2545,22 +2549,57 @@ func (s3a *S3ApiServer) addSSEResponseHeadersFromEntry(w http.ResponseWriter, r 
 	}
 }
 
+const octetStream = "application/octet-stream"
+
+// setContentType gives the entry of key the type that a client asked for. The
+// filer stores none for application/octet-stream, which it also has for a file
+// that it knows nothing about, and objectContentType takes one from the name
+// then. If the name says something else, the type is stored with the other
+// headers: a page that was uploaded as octets must not be served as HTML. So is
+// that of a symlink, which has a type of its own.
+func setContentType(entry *filer_pb.Entry, key, contentType string) {
+	entry.Attributes.Mime = contentType
+	if contentType == octetStream && (isSymlinkEntry(entry) || cmp.Or(contentTypeOfName(key), octetStream) != octetStream) {
+		if entry.Extended == nil {
+			entry.Extended = make(map[string][]byte)
+		}
+		entry.Extended["Content-Type"] = []byte(contentType)
+	} else {
+		delete(entry.Extended, "Content-Type")
+	}
+}
+
+func isSymlinkEntry(entry *filer_pb.Entry) bool {
+	return os.FileMode(entry.GetAttributes().GetFileMode())&os.ModeSymlink != 0
+}
+
+func contentTypeOfName(name string) string {
+	if ext := filepath.Ext(name); ext != "" {
+		return mime.TypeByExtension(ext)
+	}
+	return ""
+}
+
+// storedContentType is the type that a client asked for, else the one of the filer. A mount
+// keeps the first, but sets the second to what it detects.
+func storedContentType(entry *filer_pb.Entry) string {
+	return cmp.Or(string(entry.GetExtended()["Content-Type"]), entry.GetAttributes().GetMime())
+}
+
 // objectContentType is the Content-Type GET and HEAD send for entry, and a
 // metadata=true listing shows: the stored type, else inode/symlink for a
 // symlink, else one guessed from the name.
 func objectContentType(entry *filer_pb.Entry) string {
-	mimeType := entry.GetAttributes().GetMime()
-	if mimeType == "" && os.FileMode(entry.GetAttributes().GetFileMode())&os.ModeSymlink != 0 {
+	mimeType := storedContentType(entry)
+	if mimeType == "" && isSymlinkEntry(entry) {
 		// The name says nothing about an empty body; call it what file(1) does.
 		mimeType = s3_constants.SymlinkContentType
 	}
-	if mimeType == "" && entry.GetName() != "" {
-		if ext := filepath.Ext(entry.GetName()); ext != "" {
-			mimeType = mime.TypeByExtension(ext)
-		}
+	if mimeType == "" {
+		mimeType = contentTypeOfName(entry.GetName())
 	}
 	if mimeType == "" {
-		mimeType = "application/octet-stream"
+		mimeType = octetStream
 	}
 	return mimeType
 }

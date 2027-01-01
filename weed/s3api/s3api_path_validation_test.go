@@ -29,6 +29,9 @@ func TestValidateRequestPath_RejectsTraversal(t *testing.T) {
 		{"percent-encoded dotdot rejected", "/bucket-a/%2e%2e/evil/test.txt", http.StatusBadRequest},
 		{"bare dot object rejected", "/bucket-a/./evil/test.txt", http.StatusBadRequest},
 		{"dotdot bucket rejected", "/../buckets/evil", http.StatusBadRequest},
+		{"slash alone rejected", "/bucket-a//", http.StatusBadRequest},
+		{"slashes alone rejected", "/bucket-a///", http.StatusBadRequest},
+		{"percent-encoded slash alone rejected", "/bucket-a/%2F", http.StatusBadRequest},
 	}
 
 	for _, tt := range tests {

@@ -24,6 +24,8 @@ func (v *Volume) maybeWriteSuperBlock(ver needle.Version) error {
 			return fmt.Errorf("volume super block version %d is not supported", ver)
 		}
 		v.SuperBlock.Version = ver
+		// Version() prefers the .vif version, which defaults to the current one
+		v.volumeInfo.Version = uint32(ver)
 		_, e = v.DataBackend.WriteAt(v.SuperBlock.Bytes(), 0)
 		if e != nil && os.IsPermission(e) {
 			//read-only, but zero length - recreate it!

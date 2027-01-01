@@ -11,7 +11,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
 	. "github.com/seaweedfs/seaweedfs/weed/storage/types"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 var ErrorNotFound = errors.New("not found")
@@ -35,7 +37,7 @@ func (v *Volume) isFileUnchanged(n *needle.Needle) bool {
 			glog.V(0).Infof("Failed to check updated file at offset %d size %d: %v", nv.Offset.ToActualOffset(), nv.Size, err)
 			return false
 		}
-		if oldNeedle.Cookie == n.Cookie && oldNeedle.Checksum == n.Checksum && bytes.Equal(oldNeedle.Data, n.Data) {
+		if oldNeedle.Id == n.Id && oldNeedle.Cookie == n.Cookie && oldNeedle.Checksum == n.Checksum && bytes.Equal(oldNeedle.Data, n.Data) {
 			n.DataSize = oldNeedle.DataSize
 			return !oldNeedle.HasTtl()
 		}
@@ -997,6 +999,59 @@ func (v *Volume) stopWorker() {
 }
 
 func (v *Volume) WriteNeedleBlob(needleId NeedleId, needleBlob []byte, size Size) error {
+	return v.writeNeedleBlob(needleId, needleBlob, size, false)
+}
+
+// ErrNotRepaired marks a needle that RepairNeedle leaves as it is.
+var ErrNotRepaired = errors.New("not repaired")
+
+// RepairNeedle writes the record that another replica has of a needle, if the one of this
+// volume is damaged. It leaves a needle alone that was deleted or written again meanwhile,
+// and one of which the replica may have another version.
+func (v *Volume) RepairNeedle(needleId NeedleId, needleBlob []byte, size Size) error {
+	return v.writeNeedleBlob(needleId, needleBlob, size, true)
+}
+
+// checkRepair is for a caller that holds the locks of a write.
+func (v *Volume) checkRepair(needleId NeedleId, needleBlob []byte, size Size, nv *needle_map.NeedleValue, found bool) error {
+	if !found || nv.Size.IsDeleted() {
+		return fmt.Errorf("%w: it was deleted", ErrNotRepaired)
+	}
+	if nv.Size != size {
+		return fmt.Errorf("%w: it was written again", ErrNotRepaired)
+	}
+	offset, version := nv.Offset.ToActualOffset(), v.Version()
+	intact, damaged := new(needle.Needle), new(needle.Needle)
+	if err := intact.ReadBytes(needleBlob, offset, size, version); err != nil {
+		return fmt.Errorf("%w: the other record is damaged, too: %v", ErrNotRepaired, err)
+	}
+	// The time of the write counts for the TTL, so the needle would come back.
+	if isNeedleTtlExpired(intact, time.Now()) {
+		return fmt.Errorf("%w: its TTL has passed", ErrNotRepaired)
+	}
+	record, err := needle.ReadNeedleBlob(v.DataBackend, offset, size, version)
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return fmt.Errorf("%w: the volume ends before its record, so nothing tells which version it was", ErrNotRepaired)
+	}
+	if isStorageIoError(err) {
+		return fmt.Errorf("%w: its record cannot be read, so nothing tells which version it was: %v", ErrNotRepaired, err)
+	}
+	if err != nil {
+		return err
+	}
+	if err := damaged.ReadBytes(record, offset, size, version); err == nil && damaged.Id == needleId {
+		return fmt.Errorf("%w: it is not damaged", ErrNotRepaired)
+	}
+	// It is the same needle if the cookie is, and the data or the checksum of it.
+	at := NeedleHeaderSize + int(size)
+	checksum := util.BytesToUint32(record[at : at+needle.NeedleChecksumSize])
+	if damaged.Cookie != intact.Cookie || checksum != uint32(intact.Checksum) && checksum != intact.Checksum.Value() && !bytes.Equal(damaged.Data, intact.Data) {
+		return fmt.Errorf("%w: the other record may be another version of it", ErrNotRepaired)
+	}
+	return nil
+}
+
+func (v *Volume) writeNeedleBlob(needleId NeedleId, needleBlob []byte, size Size, repair bool) error {
 
 	v.dataFileSyncLock.Lock()
 	defer v.dataFileSyncLock.Unlock()
@@ -1009,6 +1064,9 @@ func (v *Volume) WriteNeedleBlob(needleId NeedleId, needleBlob []byte, size Size
 		return err
 	}
 
+	if v.nm == nil || v.DataBackend == nil {
+		return fmt.Errorf("volume %d is closed", v.Id)
+	}
 	// nm.Put on a read-only volume fails only after the blob is appended to .dat.
 	if v.IsReadOnly() {
 		return fmt.Errorf("volume %d is read only", v.Id)
@@ -1043,13 +1101,17 @@ func (v *Volume) WriteNeedleBlob(needleId NeedleId, needleBlob []byte, size Size
 	if err != nil {
 		return err
 	}
-	if ok && nv.Size == size {
+	if repair {
+		if err := v.checkRepair(needleId, needleBlob, size, nv, ok); err != nil {
+			return err
+		}
+	} else if ok && nv.Size == size {
 		oldNeedle := new(needle.Needle)
 		err := oldNeedle.ReadData(v.DataBackend, nv.Offset.ToActualOffset(), nv.Size, v.Version())
 		if err == nil {
 			newNeedle := new(needle.Needle)
 			err = newNeedle.ReadBytes(needleBlob, nv.Offset.ToActualOffset(), size, v.Version())
-			if err == nil && !oldNeedle.HasTtl() && !newNeedle.HasTtl() && oldNeedle.Cookie == newNeedle.Cookie && oldNeedle.Checksum == newNeedle.Checksum && bytes.Equal(oldNeedle.Data, newNeedle.Data) {
+			if err == nil && !oldNeedle.HasTtl() && !newNeedle.HasTtl() && oldNeedle.Id == newNeedle.Id && oldNeedle.Cookie == newNeedle.Cookie && oldNeedle.Checksum == newNeedle.Checksum && bytes.Equal(oldNeedle.Data, newNeedle.Data) {
 				glog.V(0).Infof("needle %v already exists", needleId)
 				return nil
 			}

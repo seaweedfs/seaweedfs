@@ -322,7 +322,7 @@ func (fs *FilerSink) replicateOneManifestChunk(ctx context.Context, sourceChunk 
 		return nil, fmt.Errorf("marshal manifest %s: %w", sourceChunk.GetFileIdString(), err)
 	}
 
-	manifest, err := fs.uploadManifestChunk(path, replayed, sourceChunk.GetFileIdString(), manifestData)
+	manifest, err := fs.uploadManifestChunk(path, replayed, sourceChunk.GetFileIdString(), manifestData, filer.HasCipherKey(manifestDataChunks))
 	if err != nil {
 		return nil, err
 	}
@@ -414,8 +414,9 @@ func isTransientResolveError(err error) bool {
 }
 
 // uploadManifestChunk returns the chunk as stored: its file id, and how it is
-// encoded if the sink encrypted it.
-func (fs *FilerSink) uploadManifestChunk(path string, replayed *filer_pb.Entry, sourceFileId string, manifestData []byte) (stored *filer_pb.FileChunk, err error) {
+// encoded if the sink encrypted it, which it does when cipher is set or the
+// target filer encrypts all.
+func (fs *FilerSink) uploadManifestChunk(path string, replayed *filer_pb.Entry, sourceFileId string, manifestData []byte, cipher bool) (stored *filer_pb.FileChunk, err error) {
 	uploader, err := fs.getUploader()
 	if err != nil {
 		glog.V(0).Infof("upload manifest data %v: %v", sourceFileId, err)
@@ -425,13 +426,13 @@ func (fs *FilerSink) uploadManifestChunk(path string, replayed *filer_pb.Entry, 
 	retryName := fmt.Sprintf("replicate manifest chunk %s", sourceFileId)
 	lastingGate := &lastingErrorGate{sink: fs}
 	err = util.RetryUntil(retryName, func() error {
-		cipher, err := fs.targetEncrypts()
+		targetCipher, err := fs.targetEncrypts()
 		if err != nil {
 			return err
 		}
 		uploadOption := &operation.UploadOption{
 			Filename:          "",
-			Cipher:            cipher,
+			Cipher:            cipher || targetCipher,
 			IsInputCompressed: false,
 			MimeType:          "application/octet-stream",
 			PairMap:           nil,

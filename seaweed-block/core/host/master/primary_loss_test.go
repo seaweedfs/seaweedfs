@@ -315,18 +315,20 @@ func newRealReceipts(t *testing.T) *realReceipts {
 	t.Helper()
 	r := &realReceipts{t0: time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)}
 	r.now = r.t0
-	r.store = authority.NewObservationStore(authority.FreshnessConfig{FreshnessWindow: 2 * time.Second}, func() time.Time { return r.now })
+	r.store = authority.NewObservationStore(authority.FreshnessConfig{FreshnessWindow: 2 * time.Second, PendingGrace: 50 * time.Millisecond}, func() time.Time { return r.now })
 	return r
 }
 
 func (r *realReceipts) at(d time.Duration) { r.now = r.t0.Add(d) }
 
-// report accepts a report of replicas' slots of vol-rf3 from their servers.
+// report accepts a report of replicas' slots of vol-rf3, all well, from
+// their servers.
 func (r *realReceipts) report(t *testing.T, replicas ...string) {
 	t.Helper()
 	for _, rep := range replicas {
 		server := "s" + strings.TrimPrefix(rep, "r")
-		if err := r.store.Ingest(authority.Observation{ServerID: server, ObservedAt: r.now, Slots: []authority.SlotFact{{VolumeID: "vol-rf3", ReplicaID: rep}}}); err != nil {
+		if err := r.store.Ingest(authority.Observation{ServerID: server, ObservedAt: r.now, Server: authority.ServerFact{Reachable: true, Eligible: true},
+			Slots: []authority.SlotFact{{VolumeID: "vol-rf3", ReplicaID: rep, DataAddr: "d-" + rep, CtrlAddr: "c-" + rep, Reachable: true, ReadyForPrimary: true, Eligible: true}}}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -441,4 +443,113 @@ func TestAnIdleNodesReportsKeepTheMasterHearing(t *testing.T) {
 			t.Fatalf("slotted=%t: an idle node reports, yet the master counted itself deaf and never lost r1", slotted)
 		}
 	}
+}
+
+// lineR1 is the publisher's line of vol-rf3: r1 at epoch 1.
+type lineR1 struct{}
+
+func (lineR1) LastAuthorityBasis(_, _ string) (authority.AuthorityBasis, bool) {
+	return authority.AuthorityBasis{}, false
+}
+
+func (lineR1) VolumeAuthorityLine(string) (authority.AuthorityBasis, bool) {
+	return rf3DeadPrimary().Volumes[0].Authority, true
+}
+
+// gate runs one tick over the snapshot built from the accepted reports, and
+// returns the replicas it leaves open for a promotion.
+func (r *realReceipts) gate(t *testing.T, h *Host) int {
+	t.Helper()
+	var slots []authority.ExpectedSlot
+	for _, s := range rf3DeadPrimary().Volumes[0].Slots {
+		slots = append(slots, authority.ExpectedSlot{ReplicaID: s.ReplicaID, ServerID: s.ServerID})
+	}
+	receipts := r.store.Snapshot()
+	build := authority.BuildSnapshot(receipts, authority.AcceptedTopology{Volumes: []authority.VolumeExpected{{VolumeID: "vol-rf3", Slots: slots}}}, lineR1{})
+	if len(build.Snapshot.Volumes) != 1 {
+		t.Fatalf("vol-rf3 is not in the snapshot: %+v", build.Report)
+	}
+	h.notePrimaryLosses(receipts, &build.Snapshot)
+	h.applyPromotionEvidenceGate(&build.Snapshot)
+	return len(allowedSlots(build.Snapshot))
+}
+
+// A master that just started, or resumed, often hears the survivors first.
+// The primary it has not heard yet is kept, and nothing is fenced, until the
+// primary reports. One that stays silent for the window is replaced.
+func TestAPrimaryThatIsNotHeardYetIsKept(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		before bool // the primary reported, then the master paused for 10 s
+		dead   bool // the primary never reports (again)
+	}{
+		{name: "the master started"},
+		{name: "the master resumed", before: true},
+		{name: "the master started, the primary is dead", dead: true},
+		{name: "the master resumed, the primary is dead", before: true, dead: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &fenceProbe{plain: lossPlain, fenced: lossFenced}
+			h, buf := lossMaster(t, p)
+			r := newRealReceipts(t)
+			start := time.Duration(0)
+			if tc.before {
+				r.at(100 * time.Millisecond)
+				r.report(t, "r1", "r2", "r3")
+				r.gate(t, h)
+				start = 10 * time.Second
+			}
+			for d := 100 * time.Millisecond; d < 2*time.Second; d += 100 * time.Millisecond {
+				r.at(start + d)
+				r.report(t, "r2", "r3")
+				if open := r.gate(t, h); open != 0 || len(p.survivors) != 0 {
+					t.Fatalf("%v after that, with no report of r1 yet: open for a promotion %d, fenced %v; want none", d, open, p.survivors)
+				}
+			}
+			if !strings.Contains(buf.String(), "volume=vol-rf3 current=r1: no report of its slot yet") {
+				t.Fatalf("the hold is not logged:\n%s", buf.String())
+			}
+			if !tc.dead {
+				r.at(start + 1950*time.Millisecond)
+				r.report(t, "r1")
+			}
+			r.at(start + 2100*time.Millisecond) // a window after the start, or after the first report that followed the pause
+			r.report(t, "r2", "r3")
+			open := r.gate(t, h)
+			if tc.dead && (open == 0 || len(p.survivors) != 2) {
+				t.Fatalf("r1 is silent for the window: open for a promotion %d, fenced %v; want a round over r2 and r3", open, p.survivors)
+			}
+			if !tc.dead && len(p.survivors) != 0 {
+				t.Fatalf("r1 reported, and the gate fenced %v", p.survivors)
+			}
+		})
+	}
+}
+
+// Freshness is on the sender's clock, so the reports of a primary whose clock
+// lags by more than the window arrive expired. It is heard: when it answers
+// not ready it is replaced, as with a right clock.
+func TestAPrimaryWithALaggingClockDoesNotBlockFailover(t *testing.T) {
+	plain := lossPlain
+	plain.CurrentKnown, plain.Current = true, PromotionCandidateEvidence{ReplicaID: "r1"}
+	p := &fenceProbe{plain: plain, fenced: lossFenced}
+	h, _ := lossMaster(t, p)
+	r := newRealReceipts(t)
+	for d := 100 * time.Millisecond; d <= time.Second; d += 100 * time.Millisecond {
+		r.at(d - 3*time.Second)
+		lagging := authority.Observation{ServerID: "s1", ObservedAt: r.now, Server: authority.ServerFact{Reachable: true, Eligible: true},
+			Slots: []authority.SlotFact{{VolumeID: "vol-rf3", ReplicaID: "r1", DataAddr: "d-r1", CtrlAddr: "c-r1", Reachable: true, Eligible: true}}}
+		r.at(d)
+		if err := r.store.Ingest(lagging); err != nil {
+			t.Fatal(err)
+		}
+		r.report(t, "r2", "r3")
+		if open := r.gate(t, h); open != 0 {
+			if h.primaryLostAt("vol-rf3", "r1", 1) || len(p.survivors) != 2 {
+				t.Fatalf("open for a promotion %d, fenced %v; want a round over r2 and r3 for a primary that is not lost", open, p.survivors)
+			}
+			return
+		}
+	}
+	t.Fatal("r1 reports with a lagging clock and answers not ready: no failover for a second")
 }

@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/apache/iceberg-go"
-	"github.com/apache/iceberg-go/table"
 	"github.com/google/uuid"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -1443,6 +1442,7 @@ var renamedTableAttributes = []string{
 	ExtendedKeyIngest,
 	filer_pb.ExtLockRequiredKey,
 	ExtendedKeyTopicDetached,
+	ExtendedKeyCompactionKeyRanges,
 }
 
 // catalogEntryKind describes the entry a rename operates on, so tables and
@@ -1972,8 +1972,9 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 			written[ExtendedKeyMaintenanceStatus] = maintenanceStatusXattr
 		}
 		// The table lock goes with the table, and so does the mark that
-		// makes its writes name it, and the mark of a topic that left it.
-		for _, key := range []string{ExtendedKeyIngest, filer_pb.ExtLockRequiredKey, ExtendedKeyTopicDetached} {
+		// makes its writes name it, the mark of a topic that left it, and
+		// what its compaction remembers.
+		for _, key := range []string{ExtendedKeyIngest, filer_pb.ExtLockRequiredKey, ExtendedKeyTopicDetached, ExtendedKeyCompactionKeyRanges} {
 			if data, ok := srcExtended[key]; ok {
 				written[key] = data
 			}
@@ -2510,7 +2511,7 @@ func (h *S3TablesHandler) checkMetadataFile(w http.ResponseWriter, r *http.Reque
 		h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, fmt.Sprintf("failed to read metadata at %s", metadataLocation))
 		return "", err
 	}
-	metadata, err := table.ParseMetadataBytes(data)
+	metadata, err := ParseTableMetadata(data)
 	if err != nil {
 		return invalid(fmt.Errorf("invalid metadata at %s: %w", metadataLocation, err))
 	}

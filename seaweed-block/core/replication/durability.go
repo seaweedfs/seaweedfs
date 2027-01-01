@@ -62,6 +62,10 @@ var ErrDurabilityQuorumLost error = &transientRefusal{msg: "replication: sync_qu
 
 type transientRefusal struct{ msg string }
 
+func refuseForNow(format string, args ...any) error {
+	return &transientRefusal{msg: fmt.Sprintf(format, args...)}
+}
+
 func (e *transientRefusal) Error() string { return e.msg }
 
 // TransientRefusal implements frontend.TransientRefusal.

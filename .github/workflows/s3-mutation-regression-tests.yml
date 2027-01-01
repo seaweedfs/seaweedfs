@@ -1,7 +1,12 @@
 name: "S3 Mutation Regression Tests"
 
 on:
+  # Full set only: on a pull request this runs when it has the label full-ci,
+  # and every night on master. See .github/PR_CHECKS.md.
+  schedule:
+    - cron: '6 9 * * *'
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
     paths:
       - 'weed/s3api/**'
       - 'test/s3/delete/**'
@@ -24,6 +29,7 @@ jobs:
     name: S3 Versioning Regression Tests
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
 
     steps:
       - name: Check out code
@@ -78,6 +84,7 @@ jobs:
     name: S3 Delete Regression Tests
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
 
     steps:
       - name: Check out code
@@ -117,6 +124,7 @@ jobs:
     name: S3 Distributed Lock Regression Tests
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
 
     steps:
       - name: Check out code
@@ -155,6 +163,7 @@ jobs:
     name: S3 SQLite CBS Regression Tests
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
 
     steps:
       - name: Check out code

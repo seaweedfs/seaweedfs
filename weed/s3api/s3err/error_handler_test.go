@@ -194,6 +194,31 @@ func TestWrongRegionErrorNamesTheRegion(t *testing.T) {
 	}
 }
 
+// The SDKs find the region of a bucket with a HeadBucket that is not signed. S3 names it
+// in the refusal.
+func TestHeadBucketErrorsNameTheRegion(t *testing.T) {
+	t.Cleanup(func() { SetRegion("") })
+	for configured, want := range map[string]string{"": "us-east-1", "eu-west-1": "eu-west-1"} {
+		SetRegion(configured)
+		for _, tc := range []struct {
+			method, object string
+			code           ErrorCode
+			want           string
+		}{
+			{http.MethodHead, "", ErrAccessDenied, want},
+			{http.MethodHead, "", ErrInvalidAccessKeyID, want},
+			{http.MethodHead, "", ErrNoSuchBucket, ""},
+			{http.MethodHead, "key", ErrAccessDenied, ""},
+			{http.MethodGet, "", ErrAccessDenied, ""},
+		} {
+			rr := httptest.NewRecorder()
+			r := mux.SetURLVars(httptest.NewRequest(tc.method, "/bucket/"+tc.object, nil), map[string]string{"bucket": "bucket", "object": tc.object})
+			WriteErrorResponse(rr, r, tc.code)
+			assert.Equal(t, tc.want, rr.Header().Get(BucketRegionHeader), "%s of %q answered with %s", tc.method, tc.object, GetAPIError(tc.code).Code)
+		}
+	}
+}
+
 func TestOtherErrorsCarryNoRegion(t *testing.T) {
 	SetRegion("eu-west-1")
 	t.Cleanup(func() { SetRegion("") })

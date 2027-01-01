@@ -2017,3 +2017,47 @@ func TestDeleteOfTheLatestVersionMindsTheNullVersion(t *testing.T) {
 		})
 	}
 }
+
+// The path of the versions folder is a key as well: an object stored there is not the
+// parent that goes with the last version.
+func TestObjectTransactionDeleteKeepsTheObjectAtTheParent(t *testing.T) {
+	const parent = "/buckets/b/obj.versions"
+	now := time.Unix(1700000000, 0)
+	dir := os.ModeDir | 0755
+	version := &filer.Entry{Attr: filer.Attr{Inode: 10, Mtime: now, Crtime: now, Mode: 0644}}
+	owner := map[string][]byte{s3_constants.ExtAmzOwnerKey: []byte("alice")}
+	cases := []struct {
+		name        string
+		parent      *filer.Entry
+		withVersion bool
+		kept        bool
+	}{
+		{"file", &filer.Entry{Attr: filer.Attr{Inode: 2, Mtime: now, Crtime: now, Mode: 0644}, Extended: owner}, false, true},
+		{"marker", &filer.Entry{Attr: filer.Attr{Inode: 2, Mtime: now, Crtime: now, Mode: dir, Mime: s3_constants.FolderMimeType}, Extended: owner}, false, true},
+		{"marker that held a version", &filer.Entry{Attr: filer.Attr{Inode: 2, Mtime: now, Crtime: now, Mode: dir, Mime: s3_constants.FolderMimeType}, Extended: owner}, true, true},
+		{"typed folder that held a version", &filer.Entry{Attr: filer.Attr{Inode: 2, Mtime: now, Crtime: now, Mode: dir, Mime: s3_constants.FolderMimeType}}, true, false},
+		{"typed folder without one", &filer.Entry{Attr: filer.Attr{Inode: 2, Mtime: now, Crtime: now, Mode: dir, Mime: s3_constants.FolderMimeType}}, false, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			entries := map[string]*filer.Entry{parent: c.parent}
+			if c.withVersion {
+				entries[parent+"/v_a"] = version
+			}
+			fs, store := newTxnTestServer(t, entries)
+			resp, err := fs.ObjectTransaction(context.Background(), &filer_pb.ObjectTransactionRequest{
+				LockKey:   "/buckets/b/obj",
+				Mutations: []*filer_pb.ObjectMutation{{Type: filer_pb.ObjectMutation_DELETE, Directory: parent, Name: "v_a", IsDeleteData: true, RemoveEmptyParent: true}},
+			})
+			if err != nil || resp.Error != "" {
+				t.Fatalf("txn failed: err=%v resp=%q", err, resp.Error)
+			}
+			if _, ok := store.entries[parent+"/v_a"]; ok {
+				t.Error("the version should be deleted")
+			}
+			if _, ok := store.entries[parent]; ok != c.kept {
+				t.Errorf("entry at the parent's path kept = %v, want %v", ok, c.kept)
+			}
+		})
+	}
+}
