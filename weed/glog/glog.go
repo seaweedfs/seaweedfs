@@ -1129,7 +1129,7 @@ func (l *loggingT) createFiles(sev severity) error {
 			logger: l,
 			sev:    s,
 		}
-		if err := sb.rotateFile(time.Now()); err != nil {
+		if err := sb.rotateFile(timeNow()); err != nil {
 			if sb.file != nil { // A full disk took the file and not the header.
 				sb.file.Close()
 				os.Remove(sb.file.Name())
