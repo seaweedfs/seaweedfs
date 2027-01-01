@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -91,9 +92,39 @@ func (fs *FilerServer) filerHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if err := checkRequestPath(r); err != nil {
+		writeJsonError(w, r, http.StatusBadRequest, err)
+		return
+	}
+
 	fs.proxyToBucketOwner(w, r, func(w http.ResponseWriter, r *http.Request) {
 		fs.serveFilerRequest(w, r, &requestMethod)
 	})
+}
+
+// checkRequestPath refuses a write whose decoded path the filers would not all
+// keep as it is: "/a/%2Fb" is "/a//b" here and "/a/b" for peers and backups, and
+// bytes that are not UTF-8 are replaced. What was stored that way can still be
+// read, and deleted unless the store has it under the name of another path.
+func checkRequestPath(r *http.Request) error {
+	p := r.URL.Path
+	_, tagging := r.URL.Query()["tagging"]
+	switch {
+	case r.Method == http.MethodGet || r.Method == http.MethodHead:
+		return nil
+	case r.Method == http.MethodDelete && !tagging:
+		named := util.NormalizePath(p)
+		dir, name := named.DirAndName()
+		if dir == "/" {
+			dir = ""
+		}
+		if dir+"/"+name == string(named) {
+			return nil
+		}
+	case cleanPath(p) == p && utf8.ValidString(p):
+		return nil
+	}
+	return fmt.Errorf("%w: %q", errScopePathNotCanonical, p)
 }
 
 func (fs *FilerServer) serveFilerRequest(w http.ResponseWriter, r *http.Request, requestMethod *string) {

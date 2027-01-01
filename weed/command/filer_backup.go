@@ -593,8 +593,11 @@ func runInitialSnapshot(
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	err := filer_pb.TraverseBfs(ctx, filerSource, util.FullPath(sourcePath), func(parentPath util.FullPath, entry *filer_pb.Entry) error {
+	err := filer_pb.TraverseBfs(ctx, filerSource, util.NormalizePath(sourcePath), func(parentPath util.FullPath, entry *filer_pb.Entry) error {
 		parent := string(parentPath)
+		if !entry.IsCleanlyPlaced(parent) {
+			return nil
+		}
 		sourceKey := parentPath.Child(entry.Name)
 		source := string(sourceKey)
 		// Check exclusion on the entry's own path too — otherwise a walked
