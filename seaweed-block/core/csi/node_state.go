@@ -350,14 +350,11 @@ func (s *NodeServer) commitStageRecord(ctx context.Context, rec nodeRecord) (kee
 // plugin's state files are removed. It returns the volume's transport and
 // target. The caller holds the volume's operation lock.
 func (s *NodeServer) mountedIdentity(ctx context.Context, volumeID, stagingPath string, volumeContext, publishContext map[string]string) (string, string, error) {
+	if other := s.stagedByAnother(volumeID, stagingPath); other != "" {
+		return "", "", status.Errorf(codes.FailedPrecondition, "staging path %q belongs to volume %q", stagingPath, other)
+	}
 	s.stagedMu.Lock()
 	info := s.staged[volumeID]
-	for otherVolume, otherInfo := range s.staged {
-		if otherVolume != volumeID && otherInfo != nil && otherInfo.stagingPath == stagingPath {
-			s.stagedMu.Unlock()
-			return "", "", status.Errorf(codes.FailedPrecondition, "staging path %q belongs to volume %q", stagingPath, otherVolume)
-		}
-	}
 	s.stagedMu.Unlock()
 	if info != nil && info.stagingPath == stagingPath {
 		target := info.iqn
@@ -429,6 +426,19 @@ func (s *NodeServer) mountedIdentity(ctx context.Context, volumeID, stagingPath 
 	}
 	s.logger.Printf("volume %s: adopted the staging at %s (%s %s)", volumeID, stagingPath, transport, target)
 	return transport, target, nil
+}
+
+// stagedByAnother is the volume other than volumeID that this process staged at
+// stagingPath, or "".
+func (s *NodeServer) stagedByAnother(volumeID, stagingPath string) string {
+	s.stagedMu.Lock()
+	defer s.stagedMu.Unlock()
+	for other, info := range s.staged {
+		if other != volumeID && info != nil && sameStagingPath(info.stagingPath, stagingPath) {
+			return other
+		}
+	}
+	return ""
 }
 
 // recordedAt reports whether the node's own facts place volumeID at

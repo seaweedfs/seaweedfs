@@ -258,6 +258,11 @@ func (s *NodeServer) NodeStageVolume(ctx context.Context, req *csipb.NodeStageVo
 func (s *NodeServer) stageVolume(ctx context.Context, req *csipb.NodeStageVolumeRequest, volumeID, stagingPath string, admitted *bool) (*csipb.NodeStageVolumeResponse, error) {
 	mounted, err := s.mountUtil.IsMounted(ctx, stagingPath)
 	if err != nil {
+		// Also for a retry: the path may have gone to another volume since.
+		if other := s.stagedByAnother(volumeID, stagingPath); other != "" {
+			*admitted = false
+			return nil, status.Errorf(codes.FailedPrecondition, "check mount: %v; staging path %q belongs to volume %q", err, stagingPath, other)
+		}
 		if mounted && !*admitted {
 			_, _, identityErr := s.mountedIdentity(ctx, volumeID, stagingPath, req.GetVolumeContext(), req.GetPublishContext())
 			if status.Code(identityErr) == codes.FailedPrecondition {
