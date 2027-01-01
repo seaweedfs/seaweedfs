@@ -252,7 +252,7 @@ func (cm *CredentialManager) DeleteUser(ctx context.Context, username string) er
 		return deleteErr
 	}
 	if deleteErr != nil {
-		if exists, err := cm.isInConfiguration(ctx, username); err != nil {
+		if exists, err := cm.HasUser(ctx, username); err != nil {
 			return err
 		} else if exists {
 			return deleteErr

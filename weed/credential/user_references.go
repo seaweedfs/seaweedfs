@@ -8,6 +8,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
+	"google.golang.org/protobuf/proto"
 )
 
 // userReferences are the records that belong to a user by its name alone.
@@ -29,7 +30,8 @@ func (cm *CredentialManager) filerKeepsReferences() bool {
 
 // ClearUserLeftovers removes what an earlier user left under a name that a new user is about to
 // get. A user that is there already keeps everything. It fails if it cannot tell whether a name
-// with leftovers is free. A rename calls it before anything is moved to the new name.
+// with leftovers is free. A rename calls it before anything is moved to the new name; with the
+// grpc store it returns ErrUserAlreadyExists if the name is taken.
 func (cm *CredentialManager) ClearUserLeftovers(ctx context.Context, username string) error {
 	if cm.IsStaticIdentity(username) {
 		return nil
@@ -44,7 +46,7 @@ func (cm *CredentialManager) ClearUserLeftovers(ctx context.Context, username st
 	if refs.empty() {
 		return nil
 	}
-	exists, err := cm.isInConfiguration(ctx, username)
+	exists, err := cm.HasUser(ctx, username)
 	if err != nil || exists {
 		return err
 	}
@@ -53,33 +55,46 @@ func (cm *CredentialManager) ClearUserLeftovers(ctx context.Context, username st
 	return cm.removeUserReferences(ctx, username, refs)
 }
 
-// clearLeftoversAtFiler has the filer finish the delete of the earlier user. Only the filer knows
-// the inline policies.
+// clearLeftoversAtFiler creates a user of that name and deletes it again. The filer creates a user
+// only if the name is free, and clears it in the same step. Another client that creates the user
+// at that time is refused, or has it and keeps it.
 func (cm *CredentialManager) clearLeftoversAtFiler(ctx context.Context, username string) error {
-	exists, err := cm.isInConfiguration(ctx, username)
-	if err != nil || exists {
+	if exists, err := cm.HasUser(ctx, username); err != nil {
 		return err
+	} else if exists {
+		return ErrUserAlreadyExists
 	}
-	var refs userReferences
-	if refs.serviceAccounts, err = cm.serviceAccountsOf(ctx, username); err != nil {
-		return err
-	}
-	if err := cm.removeUserReferences(ctx, username, refs); err != nil {
-		return err
-	}
-	if err := cm.Store.DeleteUser(ctx, username); err != nil && !errors.Is(err, ErrUserNotFound) {
+	if err := cm.Store.CreateUser(ctx, &iam_pb.Identity{Name: username}); err != nil {
 		return fmt.Errorf("remove what an earlier user %s left: %w", username, err)
+	}
+	if err := cm.Store.DeleteUser(context.WithoutCancel(ctx), username); err != nil && !errors.Is(err, ErrUserNotFound) {
+		return fmt.Errorf("user %s was created to remove what an earlier one left, and has to be deleted: %w", username, err)
 	}
 	return nil
 }
 
-// isInConfiguration also finds a user that is still in the legacy file, which GetUser does not.
-func (cm *CredentialManager) isInConfiguration(ctx context.Context, username string) (bool, error) {
+// HasUser also finds a static user, and one that is still in the legacy file, which GetUser does
+// not.
+func (cm *CredentialManager) HasUser(ctx context.Context, username string) (bool, error) {
+	if cm.IsStaticIdentity(username) {
+		return true, nil
+	}
 	stored, err := cm.Store.LoadConfiguration(ctx)
 	if err != nil {
 		return false, fmt.Errorf("find out whether user %s exists: %w", username, err)
 	}
 	return slices.ContainsFunc(stored.Identities, func(ident *iam_pb.Identity) bool { return ident.Name == username }), nil
+}
+
+// IsTakenByAnother tells, after a rename from oldName, whether the user under the new name is not
+// the renamed one. The old name alone does not tell: it can have a new user by then.
+func (cm *CredentialManager) IsTakenByAnother(ctx context.Context, oldName string, renamed *iam_pb.Identity) bool {
+	stored, err := cm.GetUser(ctx, renamed.Name)
+	if err != nil || proto.Equal(stored, renamed) {
+		return false
+	}
+	_, err = cm.GetUser(ctx, oldName)
+	return err == nil
 }
 
 func (cm *CredentialManager) serviceAccountsOf(ctx context.Context, username string) ([]string, error) {

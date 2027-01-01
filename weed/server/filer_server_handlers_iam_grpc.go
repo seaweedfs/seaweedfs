@@ -284,6 +284,9 @@ func (s *IamGrpcServer) UpdateUser(ctx context.Context, req *iam_pb.UpdateUserRe
 		if err == credential.ErrUserNotFound {
 			return nil, status.Errorf(codes.NotFound, "user %s not found", req.Username)
 		}
+		if errors.Is(err, credential.ErrUserAlreadyExists) {
+			return nil, status.Errorf(codes.AlreadyExists, "user %s already exists", req.Identity.Name)
+		}
 		if errors.Is(err, credential.ErrInvalidName) {
 			return nil, status.Error(codes.InvalidArgument, err.Error())
 		}
@@ -295,13 +298,18 @@ func (s *IamGrpcServer) UpdateUser(ctx context.Context, req *iam_pb.UpdateUserRe
 }
 
 // renameUser takes the inline policies along: the grpc store does not show them to the caller.
-// What the new name has already stays. It can be what the caller has moved there.
+// What a free name has already stays. It can be what the caller has moved there.
 func (s *IamGrpcServer) renameUser(ctx context.Context, username string, identity *iam_pb.Identity) error {
 	if err := credential.ValidateUserOrGroupName(identity.Name); err != nil {
 		return err
 	}
 	if _, err := s.credentialManager.GetUser(ctx, username); err != nil {
 		return err
+	}
+	if taken, err := s.credentialManager.HasUser(ctx, identity.Name); err != nil {
+		return err
+	} else if taken {
+		return credential.ErrUserAlreadyExists
 	}
 	policyNames, err := s.credentialManager.ListUserInlinePolicies(ctx, username)
 	if err != nil {

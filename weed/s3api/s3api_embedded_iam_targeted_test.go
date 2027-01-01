@@ -896,3 +896,80 @@ func TestEmbeddedIamDeleteGroupWithInlinePolicy(t *testing.T) {
 	executeAction(t, api, url.Values{"Action": {"DeleteGroup"}, "GroupName": {"devs"}})
 	assert.Empty(t, store.groups(t))
 }
+
+// takingStore creates the user alicia, as another server would, before the write with that name.
+type takingStore struct {
+	*memory.MemoryStore
+	before       string
+	reuseOldName bool
+}
+
+func (s *takingStore) take(ctx context.Context, write string) {
+	if s.before == write {
+		s.before = ""
+		_ = s.MemoryStore.CreateUser(ctx, &iam_pb.Identity{Name: "alicia"})
+	}
+}
+
+func (s *takingStore) PutUserInlinePolicy(ctx context.Context, userName, policyName string, document policy_engine.PolicyDocument) error {
+	s.take(ctx, "PutUserInlinePolicy")
+	return s.MemoryStore.PutUserInlinePolicy(ctx, userName, policyName, document)
+}
+
+func (s *takingStore) UpdateUser(ctx context.Context, username string, identity *iam_pb.Identity) error {
+	s.take(ctx, "UpdateUser")
+	if err := s.MemoryStore.UpdateUser(ctx, username, identity); err != nil {
+		return err
+	}
+	if s.reuseOldName && username != identity.Name {
+		return s.MemoryStore.CreateUser(ctx, &iam_pb.Identity{Name: username})
+	}
+	return nil
+}
+
+// A new user who gets the old name right after the rename does not undo it.
+func TestEmbeddedIamRenameThatFreesTheNameForAnotherUser(t *testing.T) {
+	api, rec := newTargetedWriteTestApi(t, &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{
+		{Name: "alice", Credentials: []*iam_pb.Credential{{AccessKey: "AKIAALICE", SecretKey: "secret"}}},
+	}})
+	ctx := context.Background()
+	store := &takingStore{MemoryStore: rec.MemoryStore, reuseOldName: true}
+	require.NoError(t, store.PutUserInlinePolicy(ctx, "alice", "p", policy_engine.PolicyDocument{Version: "2012-10-17"}))
+	api.credentialManager.Store = credential.NewPropagatingCredentialStore(store, nil, nil)
+	executeAction(t, api, url.Values{"Action": {"UpdateUser"}, "UserName": {"alice"}, "NewUserName": {"alicia"}})
+	for name, want := range map[string]int{"alice": 0, "alicia": 1} {
+		policyNames, err := store.ListUserInlinePolicies(ctx, name)
+		require.NoError(t, err)
+		require.Len(t, policyNames, want, name)
+	}
+}
+
+func TestEmbeddedIamRenameToANameThatIsTakenMeanwhile(t *testing.T) {
+	for _, write := range []string{"PutUserInlinePolicy", "UpdateUser"} {
+		t.Run(write, func(t *testing.T) {
+			api, rec := newTargetedWriteTestApi(t, &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{
+				{Name: "alice", Credentials: []*iam_pb.Credential{{AccessKey: "AKIAALICE", SecretKey: "secret"}}},
+			}})
+			ctx := context.Background()
+			store := &takingStore{MemoryStore: rec.MemoryStore}
+			require.NoError(t, store.CreateGroup(ctx, &iam_pb.Group{Name: "devs", Members: []string{"alice"}}))
+			require.NoError(t, store.PutUserInlinePolicy(ctx, "alice", "p", policy_engine.PolicyDocument{Version: "2012-10-17"}))
+			store.before = write
+			api.credentialManager.Store = credential.NewPropagatingCredentialStore(store, nil, nil)
+
+			_, iamErr := api.ExecuteAction(ctx, url.Values{"Action": {"UpdateUser"}, "UserName": {"alice"}, "NewUserName": {"alicia"}}, false, "")
+			require.NotNil(t, iamErr)
+			require.Equal(t, iam.ErrCodeEntityAlreadyExistsException, iamErr.Code)
+			for _, name := range []string{"alice", "alicia"} {
+				_, err := store.GetUser(ctx, name)
+				require.NoError(t, err)
+			}
+			policyNames, err := store.ListUserInlinePolicies(ctx, "alice")
+			require.NoError(t, err)
+			require.Equal(t, []string{"p"}, policyNames)
+			g, err := store.GetGroup(ctx, "devs")
+			require.NoError(t, err)
+			require.Equal(t, []string{"alice"}, g.Members)
+		})
+	}
+}

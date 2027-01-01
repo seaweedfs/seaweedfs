@@ -244,12 +244,18 @@ func (e *EmbeddedIamApi) persistRenamedIdentity(ctx context.Context, s3cfg *iam_
 	// What another server has changed since s3cfg was loaded moves along.
 	renamed := proto.Clone(stored).(*iam_pb.Identity)
 	renamed.Name = newName
+	if storedAs == newName && e.credentialManager.IsTakenByAnother(ctx, oldName, findIdentityByName(s3cfg, newName)) {
+		return false, credential.ErrUserAlreadyExists
+	}
 	if err := e.credentialManager.UpdateUser(ctx, storedAs, renamed); err != nil {
 		return false, err
 	}
 	if storedAs == oldName {
 		if _, err := e.credentialManager.GetUser(ctx, newName); err != nil {
 			return false, nil
+		}
+		if e.credentialManager.IsTakenByAnother(ctx, oldName, renamed) {
+			return false, credential.ErrUserAlreadyExists
 		}
 		policyNames, err := e.credentialManager.ListUserInlinePolicies(ctx, oldName)
 		if err != nil {
@@ -860,7 +866,7 @@ func (e *EmbeddedIamApi) UpdateUser(ctx context.Context, s3cfg *iam_pb.S3ApiConf
 	// test exercises the same code path.
 	if e.credentialManager != nil {
 		if err := e.credentialManager.ClearUserLeftovers(ctx, newUserName); err != nil {
-			return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: fmt.Errorf("rename user %s -> %s: %w", userName, newUserName, err)}
+			return resp, &iamError{Code: CredentialErrToIamErrCode(err), Error: fmt.Errorf("rename user %s -> %s: %w", userName, newUserName, err)}
 		}
 		switch supported, err := e.credentialManager.RenameUser(ctx, userName, newUserName); {
 		case err != nil:

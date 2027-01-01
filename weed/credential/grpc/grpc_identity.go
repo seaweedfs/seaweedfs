@@ -69,13 +69,20 @@ func (store *IamGrpcStore) GetUser(ctx context.Context, username string) (*iam_p
 }
 
 func (store *IamGrpcStore) UpdateUser(ctx context.Context, username string, identity *iam_pb.Identity) error {
-	return store.withIamClient(ctx, func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) error {
+	err := store.withIamClient(ctx, func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) error {
 		_, err := client.UpdateUser(ctx, &iam_pb.UpdateUserRequest{
 			Username: username,
 			Identity: identity,
 		})
 		return err
 	})
+	switch status.Code(err) {
+	case codes.NotFound:
+		return credential.ErrUserNotFound
+	case codes.AlreadyExists:
+		return credential.ErrUserAlreadyExists
+	}
+	return err
 }
 
 func (store *IamGrpcStore) DeleteUser(ctx context.Context, username string) error {

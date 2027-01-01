@@ -87,6 +87,15 @@ func (f *entryFiler) DeleteEntry(_ context.Context, req *filer_pb.DeleteEntryReq
 type failingStore struct {
 	credential.CredentialStore
 	failing string
+	before  func(call string) // another client of the filer
+}
+
+func (s *failingStore) LoadConfiguration(ctx context.Context) (*iam_pb.S3ApiConfiguration, error) {
+	config, err := s.CredentialStore.LoadConfiguration(ctx)
+	if s.before != nil {
+		s.before("after LoadConfiguration")
+	}
+	return config, err
 }
 
 func (s *failingStore) fail(write string) error {
@@ -98,10 +107,17 @@ func (s *failingStore) fail(write string) error {
 }
 
 func (s *failingStore) UpdateUser(ctx context.Context, username string, identity *iam_pb.Identity) error {
+	if s.before != nil {
+		s.before("UpdateUser")
+	}
 	if err := s.fail("UpdateUser"); err != nil {
 		return err
 	}
-	return s.CredentialStore.UpdateUser(ctx, username, identity)
+	err := s.CredentialStore.UpdateUser(ctx, username, identity)
+	if s.before != nil {
+		s.before("after UpdateUser")
+	}
+	return err
 }
 
 // leftoverTest is a weed iam next to a filer. alice has two inline policies and is in
@@ -300,7 +316,7 @@ func TestUsersGetAndKeepWhatIsTheirs(t *testing.T) {
 				tc.run(lt)
 				tc.want["bob"] = []string{"deny-bob", "ops"}
 				for userName, want := range tc.want {
-					if storeName == "grpc over memory" {
+					if storeName == "grpc over memory" && strings.HasPrefix(name, "rename") {
 						// The grpc store saves groups with the configuration, and the memory store
 						// takes none from that.
 						want = slices.DeleteFunc(slices.Clone(want), func(what string) bool { return what == "devs" })
@@ -312,4 +328,64 @@ func TestUsersGetAndKeepWhatIsTheirs(t *testing.T) {
 			})
 		}
 	}
+}
+
+// Another client creates carol while alice is renamed to that.
+func TestRenameToANameThatIsTakenMeanwhile(t *testing.T) {
+	ofAlice := []string{"deny-alice", "allow-alice", "devs"}
+	for _, storeName := range []string{"grpc over filer_etc", "grpc over memory"} {
+		for name, at := range map[string]struct {
+			call  string
+			count int
+		}{
+			"before the clean-up":    {"after LoadConfiguration", 1},
+			"within the clean-up":    {"after LoadConfiguration", 2},
+			"before the user record": {"UpdateUser", 1},
+		} {
+			t.Run(storeName+"/"+name, func(t *testing.T) {
+				ctx := context.Background()
+				lt := newLeftoverTest(t, storeName)
+				calls := 0
+				lt.failing.before = func(call string) {
+					if call != at.call {
+						return
+					}
+					if calls++; calls == at.count {
+						require.NoError(t, lt.failing.CredentialStore.CreateUser(ctx, &iam_pb.Identity{
+							Name: "carol", Credentials: []*iam_pb.Credential{{AccessKey: "AKIACAROL", SecretKey: "secret"}},
+						}))
+					}
+				}
+				lt.do(http.StatusConflict, "UpdateUser", "alice", "NewUserName", "carol")
+				lt.failing.before = nil
+				require.GreaterOrEqual(t, calls, at.count)
+
+				carol, err := lt.store.GetUser(ctx, "carol")
+				require.NoError(t, err)
+				require.Len(t, carol.Credentials, 1)
+				_, err = lt.store.GetUser(ctx, "alice")
+				require.NoError(t, err)
+				require.ElementsMatch(t, ofAlice, lt.belongings("alice"))
+				for _, what := range lt.belongings("carol") {
+					require.NotContains(t, ofAlice, what)
+				}
+			})
+		}
+	}
+}
+
+// Another client creates a user with the old name right after the rename.
+func TestRenameThatFreesTheNameForAnotherUser(t *testing.T) {
+	ctx := context.Background()
+	lt := newLeftoverTest(t, "grpc over filer_etc")
+	alice := &iam_pb.Identity{Name: "alice", Credentials: []*iam_pb.Credential{{AccessKey: "AKIAALICE", SecretKey: "secret"}}}
+	require.NoError(t, lt.store.UpdateUser(ctx, "alice", alice))
+	lt.failing.before = func(call string) {
+		if call == "after UpdateUser" {
+			require.NoError(t, lt.failing.CredentialStore.CreateUser(ctx, &iam_pb.Identity{Name: "alice"}))
+		}
+	}
+	lt.do(http.StatusOK, "UpdateUser", "alice", "NewUserName", "carol")
+	require.Subset(t, lt.belongings("carol"), []string{"deny-alice", "allow-alice"})
+	require.Empty(t, lt.belongings("alice"))
 }

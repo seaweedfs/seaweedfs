@@ -251,6 +251,28 @@ func TestIamGrpc_RenamingAMissingUserRemovesNothing(t *testing.T) {
 	require.Equal(t, []string{"old"}, names)
 }
 
+func TestIamGrpc_RenameToATakenNameChangesNothing(t *testing.T) {
+	s, ctx, store := newDeleteUserTestServer(t)
+	s.credentialManager.SetStaticIdentities([]*iam_pb.Identity{{Name: "static"}})
+	of := func(name string) policy_engine.PolicyDocument {
+		return policy_engine.PolicyDocument{Version: "2012-10-17", Statement: []policy_engine.PolicyStatement{{Sid: name}}}
+	}
+	for _, name := range []string{"alice", "bob", "static"} {
+		require.NoError(t, store.PutUserInlinePolicy(ctx, name, "rw", of(name)))
+	}
+	for _, taken := range []string{"bob", "static"} {
+		_, err := s.UpdateUser(ctx, &iam_pb.UpdateUserRequest{Username: "alice", Identity: &iam_pb.Identity{Name: taken}})
+		requireCode(t, err, codes.AlreadyExists)
+	}
+	for _, name := range []string{"alice", "bob", "static"} {
+		doc, err := store.GetUserInlinePolicy(ctx, name, "rw")
+		require.NoError(t, err)
+		require.Equal(t, of(name), *doc)
+	}
+	_, err := store.GetUser(ctx, "alice")
+	require.NoError(t, err)
+}
+
 // The caller clears the new name before it moves anything there.
 func TestIamGrpc_RenameLosesNoInlinePolicy(t *testing.T) {
 	s, ctx, store := newDeleteUserTestServer(t)

@@ -367,7 +367,7 @@ func (iama *IamApiServer) UpdateUser(s3cfg *iam_pb.S3ApiConfiguration, values ur
 			_, err = iama.dropLegacyUserPolicies(context.Background(), newUserName)
 		}
 		if err != nil {
-			return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: err}
+			return resp, &IamError{Code: s3api.CredentialErrToIamErrCode(err), Error: err}
 		}
 	}
 	// Check for inline policy collision
@@ -411,8 +411,8 @@ func (iama *IamApiServer) dropPoliciesOfRenamedUser(oldName, newName string, own
 	unused := oldName
 	if err != nil {
 		switch {
-		case iama.isUserMissing(newName):
-			unused = newName
+		case iama.isUserMissing(newName), err.Code == iam.ErrCodeEntityAlreadyExistsException:
+			unused = newName // another client may have created a user with that name meanwhile
 		case !iama.isUserMissing(oldName):
 			return err
 		}
@@ -1657,6 +1657,9 @@ func persistRenamedIdentity(ctx context.Context, cm *credential.CredentialManage
 	}
 	if _, err := cm.GetUser(ctx, newName); err != nil {
 		return false, nil
+	}
+	if cm.IsTakenByAnother(ctx, oldName, renamed) {
+		return false, credential.ErrUserAlreadyExists
 	}
 	for _, g := range groups {
 		if err := cm.ChangeGroup(ctx, g.Name, func(stored *iam_pb.Group) error {
