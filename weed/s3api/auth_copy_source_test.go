@@ -224,13 +224,13 @@ func TestAuthorizeCopySource_VersionIdPropagated(t *testing.T) {
 // (not in headers), and VerifyActionPermission/authorizeWithIAM use it to
 // route the request to IAM authorization.
 func TestAuthorizeCopySource_PresignedURLSessionTokenPreserved(t *testing.T) {
-	var capturedSessionToken string
+	var capturedSessionToken, requestSessionToken string
 	var capturedRawQuery string
 
 	mock := &MockIAMIntegration{
 		authorizeFunc: func(ctx context.Context, identity *IAMIdentity, action Action, bucket, object string, r *http.Request) s3err.ErrorCode {
 			if r != nil {
-				capturedSessionToken = r.URL.Query().Get("X-Amz-Security-Token")
+				requestSessionToken = extractSessionToken(r)
 				capturedRawQuery = r.URL.RawQuery
 			}
 			// The IAM mock receives the propagated session token via IAMIdentity too.
@@ -271,7 +271,7 @@ func TestAuthorizeCopySource_PresignedURLSessionTokenPreserved(t *testing.T) {
 		"session token from presigned-URL query must reach the IAM check")
 	capturedQuery, err := url.ParseQuery(capturedRawQuery)
 	require.NoError(t, err)
-	assert.Equal(t, "presigned-session-token", capturedQuery.Get("X-Amz-Security-Token"))
+	assert.Equal(t, "presigned-session-token", requestSessionToken)
 	assert.Equal(t, "AWS4-HMAC-SHA256", capturedQuery.Get("X-Amz-Algorithm"))
 	assert.False(t, capturedQuery.Has("versionId"))
 	assert.False(t, capturedQuery.Has("acl"))

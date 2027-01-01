@@ -3739,11 +3739,11 @@ func (iam *IdentityAccessManagement) bucketsNamedByAttachedPolicies(r *http.Requ
 var authQueryParams = []string{
 	"AWSAccessKeyId", "Signature", "Expires",
 	"X-Amz-Algorithm", "X-Amz-Credential", "X-Amz-Date", "X-Amz-Expires",
-	"X-Amz-Signature", "X-Amz-SignedHeaders", "X-Amz-Security-Token",
+	"X-Amz-Signature", "X-Amz-SignedHeaders",
 }
 
 // maxPolicyAuthValueLen is more than the time of a signature takes, which a policy reads.
-// Of the other authQueryParams but the token, it only matters that they are there.
+// Of the other authQueryParams, it only matters that they are there.
 const maxPolicyAuthValueLen = 256
 
 // objectKeyPolicyRequest synthesizes a <method> /<bucket>/<objectKey> request
@@ -3769,11 +3769,13 @@ func objectKeyPolicyRequest(r *http.Request, method, bucket, objectKey, versionI
 		// Only the first value is read, and repeats count against the limit of url.ParseQuery.
 		if query.Has(key) {
 			value := query.Get(key)
-			if key != "X-Amz-Security-Token" {
-				value = value[:min(len(value), maxPolicyAuthValueLen)]
-			}
-			keyQuery.Set(key, value)
+			keyQuery.Set(key, value[:min(len(value), maxPolicyAuthValueLen)])
 		}
+	}
+	// As a header, a long token is not unescaped again for each key.
+	if token := query.Get("X-Amz-Security-Token"); token != "" && r.Header.Get("X-Amz-Security-Token") == "" {
+		keyReq.Header = r.Header.Clone()
+		keyReq.Header.Set("X-Amz-Security-Token", token)
 	}
 	if len(keyQuery) > 0 {
 		keyURL.RawQuery = keyQuery.Encode()
