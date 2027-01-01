@@ -133,7 +133,7 @@ func (wfs *WFS) SetXAttr(cancel <-chan struct{}, input *fuse.SetXAttrIn, attr st
 	}
 	retain := func(live, acked *filer_pb.Entry) {
 		retainXAttr(live, acked, XATTR_PREFIX+attr)
-		live.Attributes.Ctime, live.Attributes.CtimeNs = acked.Attributes.Ctime, acked.Attributes.CtimeNs
+		retainCtime(live, acked)
 	}
 	isACL, pending := attr == accessACL && runtime.GOOS == "linux", pendingXattr
 	if isACL {
@@ -309,7 +309,7 @@ func (wfs *WFS) RemoveXAttr(cancel <-chan struct{}, header *fuse.InHeader, attr 
 			return removeXAttr(next, attr)
 		}, func(live, acked *filer_pb.Entry) {
 			delete(live.Extended, XATTR_PREFIX+attr)
-			live.Attributes.Ctime, live.Attributes.CtimeNs = acked.Attributes.Ctime, acked.Attributes.CtimeNs
+			retainCtime(live, acked)
 		})
 		return code
 	}

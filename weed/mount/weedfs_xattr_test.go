@@ -96,6 +96,33 @@ func TestXAttrChangeMovesCtime(t *testing.T) {
 	}
 }
 
+// A write that comes while the filer stores the attribute has a later ctime, which stays.
+func TestAttributeChangeKeepsTheCtimeOfALaterWrite(t *testing.T) {
+	later := time.Now().Add(time.Hour).Unix()
+	for name, change := range map[string]func(*WFS) fuse.Status{"set": staleSetXAttr, "remove": staleRemoveXAttr, "chmod": func(wfs *WFS) fuse.Status {
+		in := &fuse.SetAttrIn{}
+		in.NodeId, in.Valid, in.Mode = 42, fuse.FATTR_MODE, 0600
+		return wfs.SetAttr(nil, in, &fuse.AttrOut{})
+	}} {
+		t.Run(name, func(t *testing.T) {
+			entry := attributeAppendEntry(1)
+			wfs, fake := staleEntryMount(t, entry, proto.Clone(entry).(*filer_pb.Entry))
+			fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, 42, proto.Clone(entry).(*filer_pb.Entry), 0, 0)
+			fh.RememberPath("/dir/file")
+			fake.beforeUpdate = func(int, *filer_pb.Entry) {
+				fh.UpdateEntry(func(e *filer_pb.Entry) { e.Attributes.Ctime = later })
+				fh.dirtyMetadata.Store(true)
+			}
+			if code := change(wfs); code != fuse.OK {
+				t.Fatal(code)
+			}
+			if got := fh.GetEntry().GetEntry().Attributes.Ctime; got != later {
+				t.Errorf("ctime %d, want %d of the write", got, later)
+			}
+		})
+	}
+}
+
 // The time that a directory shows since a name was made in it is stored with the
 // attribute, whose own time hides it.
 func TestXAttrKeepsTheTimeOfADirectory(t *testing.T) {

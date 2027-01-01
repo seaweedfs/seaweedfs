@@ -530,7 +530,15 @@ func retainSetAttr(input *fuse.SetAttrIn, live, acked *filer_pb.Entry) {
 	if _, ok := input.GetMTime(); ok {
 		live.Attributes.Mtime, live.Attributes.MtimeNs = acked.Attributes.Mtime, acked.Attributes.MtimeNs
 	}
-	live.Attributes.Ctime, live.Attributes.CtimeNs = acked.Attributes.Ctime, acked.Attributes.CtimeNs
+	retainCtime(live, acked)
+}
+
+// retainCtime gives live the ctime of acked, unless a write has set a later one.
+func retainCtime(live, acked *filer_pb.Entry) {
+	a := acked.GetAttributes()
+	if changedBefore(live, time.Unix(a.GetCtime(), int64(a.GetCtimeNs()))) {
+		live.Attributes.Ctime, live.Attributes.CtimeNs = a.Ctime, a.CtimeNs
+	}
 }
 
 // chownKillsSetId reports whether the mount clears the SUID and SGID bits on a
