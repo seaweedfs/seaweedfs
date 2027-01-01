@@ -180,6 +180,49 @@ func TestDeleteFolderChildrenKeepsANameAddedMeanwhile(t *testing.T) {
 	}
 }
 
+// The list's lock runs out while the children are deleted, and another filer
+// creates a file in the folder.
+func TestDeleteFolderChildrenKeepsANameAddedAfterTheLockRanOut(t *testing.T) {
+	store, dir := newTestStore(t)
+	insertTestEntry(t, store, dir.Child("old"), time.Now(), 0)
+	store.Client.AddHook(&beforeCommand{name: "del", key: store.getKey(string(dir.Child("old"))), fn: func() {
+		if err := store.Client.Del(context.Background(), store.getKey(genDirectoryListKey(string(dir)))+"lock").Err(); err != nil {
+			t.Errorf("drop the lock: %v", err)
+		}
+		insertTestEntry(t, store, dir.Child("new"), time.Now(), 0)
+	}})
+
+	if err := store.DeleteFolderChildren(context.Background(), dir); err == nil {
+		t.Error("DeleteFolderChildren succeeded without the lock")
+	}
+
+	if names := listNames(t, store, dir); !slices.Equal(names, []string{"new"}) {
+		t.Fatalf("listed %v, want [new]", names)
+	}
+}
+
+// Deleting the children takes longer than the lease of the list's lock.
+func TestDeleteFolderChildrenHoldsTheLockPastItsLease(t *testing.T) {
+	store, dir := newTestStore(t)
+	lockKey := store.getKey(genDirectoryListKey(string(dir))) + "lock"
+	for _, name := range []string{"a", "b"} {
+		insertTestEntry(t, store, dir.Child(name), time.Now(), 0)
+		store.Client.AddHook(&beforeCommand{name: "del", key: store.getKey(string(dir.Child(name))), fn: func() {
+			time.Sleep(4500 * time.Millisecond)
+			if n, err := store.Client.Exists(context.Background(), lockKey).Result(); err != nil || n != 1 {
+				t.Errorf("before the delete of %s: lock exists %d, %v", name, n, err)
+			}
+		}})
+	}
+
+	if err := store.DeleteFolderChildren(context.Background(), dir); err != nil {
+		t.Fatalf("DeleteFolderChildren: %v", err)
+	}
+	if names := listNames(t, store, dir); len(names) != 0 {
+		t.Fatalf("listed %v, want none", names)
+	}
+}
+
 // beforeCommand runs fn once, right before the first command of one name on key.
 type beforeCommand struct {
 	name string
