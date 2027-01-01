@@ -78,7 +78,8 @@ const catchUpReadV3 = 4 << 20
 // (ErrBaseInstalling); it captures the recovery generation and the descriptor
 // before the read, and starts again from a fresh capture if a Recover, reset
 // or BASE transition ran meanwhile (a new BASE covers every entry delivered so
-// far, so the scan then ends as recycled); and the ring must still hold what
+// far, so the scan then ends as recycled, and after a Recover that follows a
+// delivered part it fails); and the ring must still hold what
 // was read, else the writer came round to it and the failure is a typed
 // WALRecycled one, as for a fromLSN that the log no longer holds. A chain that
 // stops short of the head (the scanner's CRC, binding or truncation stop
@@ -89,6 +90,7 @@ func (s *WALStore) scanLBAsV3(fromLSN uint64, fn func(RecoveryEntry) error) erro
 	v := s.v3
 	const attempts = 8
 	next := fromLSN
+	readGen := uint64(0) // the generation under which the delivered entries were read
 capture:
 	for attempt := 0; attempt < attempts; attempt++ {
 		s.mu.RLock()
@@ -111,12 +113,18 @@ capture:
 			return NewWALRecycledFailure(ErrWALRecycled, fmt.Sprintf(
 				"fromLSN=%d is covered by installed BaseLSN=%d", next, d.BaseLSN))
 		}
-		if next >= headLSN {
-			return nil
-		}
-		if next < max(held, 1) {
+		if next < min(max(held, 1), headLSN) {
 			return NewWALRecycledFailure(ErrWALRecycled, fmt.Sprintf(
 				"fromLSN=%d is below LSN %d, the first that the log holds (head %d)", next, held, headLSN))
+		}
+		if next > fromLSN && gen != readGen {
+			// The recovery may have dropped delivered entries, so neither its
+			// head nor what it holds from next on continues them.
+			return fmt.Errorf("storage: walstore ScanLBAs (v3): a recovery ran after LSN %d was delivered", next-1)
+		}
+		readGen = gen
+		if next >= headLSN {
+			return nil
 		}
 		at, ok := w.heldAtV3(next)
 		for ok && next < headLSN {

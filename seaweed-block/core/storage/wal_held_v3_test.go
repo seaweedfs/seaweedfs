@@ -313,6 +313,37 @@ func TestAScanReadsALongLogInParts(t *testing.T) {
 	}
 }
 
+// A recovery in place can drop entries that a scan has delivered. The scan does
+// not end as complete then, whether the recovered log ends below them or above.
+func TestAScanWhoseDeliveredEntriesARecoveryDropsFails(t *testing.T) {
+	const blocks, kept = 64, 3 * 64
+	for _, rewritten := range []int{0, 30} {
+		h := newHeldLogTest(t, 3*catchUpReadV3)
+		for i := range 40 {
+			h.write(uint32(i*blocks), bytes.Repeat([]byte{byte(i + 1)}, blocks)...)
+		}
+		last, parts := uint64(0), 0
+		h.v3.testScanRead = func() {
+			if parts++; parts != 2 {
+				return
+			}
+			if _, err := h.fd.WriteAt([]byte{0xff, 0xff}, recordOffsetHeld(t, h, kept+1)+200); err != nil {
+				t.Fatal(err)
+			}
+			if r, err := h.Recover(); err != nil || r != kept || last <= kept {
+				t.Fatalf("setup: recovered up to %d, want %d, with %d delivered: %v", r, kept, last, err)
+			}
+			for i := range rewritten {
+				h.write(uint32(i*blocks), bytes.Repeat([]byte{0xee}, blocks)...)
+			}
+		}
+		err := h.ScanLBAs(1, func(e RecoveryEntry) error { last = e.LSN; return nil })
+		if err == nil || parts != 2 {
+			t.Fatalf("%d records rewritten: the scan ended after LSN %d in part %d with %v; want it to fail", rewritten, last, parts, err)
+		}
+	}
+}
+
 // A record near the end of the cursor range is whole until the ring is written over.
 func TestTheLogHoldsARecordNearTheLastCursor(t *testing.T) {
 	const at = uint64(counterMaxV3) - 10000
