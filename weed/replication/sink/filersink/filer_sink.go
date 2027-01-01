@@ -87,8 +87,8 @@ type FilerSink struct {
 	// missingNeedles so the short confirmed grace starts at the first confirmed
 	// answer instead of inheriting the age of an earlier ambiguous 404.
 	confirmedMissingNeedles sync.Map // source file id -> time.Time first confirmed missing
-	// targetCipher is the target filer's -encryptVolumeData, nil until it answered
-	targetCipher atomic.Pointer[bool]
+	// targetConfig is the target filer's configuration, nil until it answered
+	targetConfig atomic.Pointer[filer_pb.GetFilerConfigurationResponse]
 	linkLocks    *util.LockTable[string] // by source link id
 	twoWay       bool                    // another sync runs back from the target
 	// disableErrorRetry returns a lasting chunk error to a caller that logs it and moves on
@@ -157,22 +157,23 @@ func (fs *FilerSink) TargetDigest() (digest string, err error) {
 // targetEncrypts reports whether what is uploaded for the target filer must be
 // encrypted, as that filer does with what it writes itself.
 func (fs *FilerSink) targetEncrypts() (bool, error) {
-	if known := fs.targetCipher.Load(); known != nil {
-		return *known, nil
+	config, err := fs.targetConfiguration()
+	return config.GetCipher(), err
+}
+
+func (fs *FilerSink) targetConfiguration() (config *filer_pb.GetFilerConfigurationResponse, err error) {
+	if known := fs.targetConfig.Load(); known != nil {
+		return known, nil
 	}
-	var cipher bool
-	if err := fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		resp, err := client.GetFilerConfiguration(context.Background(), &filer_pb.GetFilerConfigurationRequest{})
-		if err != nil {
-			return err
-		}
-		cipher = resp.Cipher
-		return nil
-	}); err != nil {
-		return false, fmt.Errorf("read target filer configuration: %w", err)
+	err = fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) (err error) {
+		config, err = client.GetFilerConfiguration(context.Background(), &filer_pb.GetFilerConfigurationRequest{})
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("read target filer configuration: %w", err)
 	}
-	fs.targetCipher.Store(&cipher)
-	return cipher, nil
+	fs.targetConfig.Store(config)
+	return config, nil
 }
 
 // SetUploader sets a custom uploader for this sink, used when the target
@@ -263,39 +264,6 @@ func (fs *FilerSink) ActiveTransfers() []ChunkTransferSnapshot {
 		return true
 	})
 	return transfers
-}
-
-func (fs *FilerSink) DeleteEntry(key string, isDirectory, deleteIncludeChunks bool, signatures []int32) error {
-	return fs.deleteEntry(key, deleteIncludeChunks, false, signatures)
-}
-
-func (fs *FilerSink) DeleteEntryKeepingRemoteObject(key string, isDirectory, deleteIncludeChunks bool, signatures []int32) error {
-	return fs.deleteEntry(key, deleteIncludeChunks, true, signatures)
-}
-
-func (fs *FilerSink) deleteEntry(key string, deleteIncludeChunks, keepRemoteObject bool, signatures []int32) error {
-
-	dir, name := util.FullPath(key).DirAndName()
-
-	glog.V(4).Infof("delete entry: %v", key)
-	err := fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		_, err := filer_pb.DoRemoveRequest(context.Background(), client, &filer_pb.DeleteEntryRequest{
-			Directory:            dir,
-			Name:                 name,
-			IsDeleteData:         deleteIncludeChunks,
-			IsRecursive:          true,
-			IgnoreRecursiveError: true,
-			IsFromOtherCluster:   true,
-			Signatures:           signatures,
-			KeepRemoteObject:     keepRemoteObject,
-		})
-		return err
-	})
-	if err != nil {
-		glog.V(0).Infof("delete entry %s: %v", key, err)
-		return fmt.Errorf("delete entry %s: %w", key, err)
-	}
-	return nil
 }
 
 var _ sink.EntryMover = (*FilerSink)(nil)

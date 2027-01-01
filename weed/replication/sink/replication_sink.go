@@ -51,7 +51,7 @@ func CreateRenameTarget(s ReplicationSink, key string, sourcePath util.FullPath,
 // replicated delete, so a source delete that kept the remote object must stay
 // metadata-only there too.
 type MetadataOnlyDeleter interface {
-	DeleteEntryKeepingRemoteObject(key string, isDirectory, deleteIncludeChunks bool, signatures []int32) error
+	DeleteEntryKeepingRemoteObject(key string, oldEntry *filer_pb.Entry, deleteIncludeChunks bool, signatures []int32) error
 }
 
 // LatestVersionWriter is an optional capability for sinks whose CreateEntry
@@ -70,30 +70,23 @@ func CreateEntryLatest(s ReplicationSink, key string, entry *filer_pb.Entry, sig
 	return s.CreateEntry(key, entry, signatures)
 }
 
-func DeleteEntry(s ReplicationSink, key string, isDirectory, deleteIncludeChunks, keepRemoteObject bool, signatures []int32) error {
-	if deleter, ok := s.(MetadataOnlyDeleter); ok && keepRemoteObject {
-		return deleter.DeleteEntryKeepingRemoteObject(key, isDirectory, deleteIncludeChunks, signatures)
-	}
-	return s.DeleteEntry(key, isDirectory, deleteIncludeChunks, signatures)
-}
-
-// VersionedDeleter is an optional capability for sinks that check a delete
-// against the live source before removing the destination: a delete that
-// reaches the sink after the source recreated the path must not remove the
-// newer destination, since no later event brings it back. tsNs is the
+// VersionedDeleter is an optional capability for sinks that check what a delete
+// was about before removing the destination: a delete that reaches the sink
+// after the source, or for a filer the destination, has put something else at
+// the path must not remove that, since no later event brings it back. tsNs is the
 // delete's mutation time, or 0 when the event does not carry one.
 type VersionedDeleter interface {
 	DeleteEntryVersion(key string, oldEntry *filer_pb.Entry, tsNs int64, deleteIncludeChunks bool, signatures []int32) error
 }
 
 func DeleteEntryVersion(s ReplicationSink, key string, oldEntry *filer_pb.Entry, tsNs int64, deleteIncludeChunks, keepRemoteObject bool, signatures []int32) error {
-	if _, ok := s.(MetadataOnlyDeleter); ok && keepRemoteObject {
-		return DeleteEntry(s, key, oldEntry.IsDirectory, deleteIncludeChunks, keepRemoteObject, signatures)
+	if deleter, ok := s.(MetadataOnlyDeleter); ok && keepRemoteObject {
+		return deleter.DeleteEntryKeepingRemoteObject(key, oldEntry, deleteIncludeChunks, signatures)
 	}
 	if deleter, ok := s.(VersionedDeleter); ok {
 		return deleter.DeleteEntryVersion(key, oldEntry, tsNs, deleteIncludeChunks, signatures)
 	}
-	return DeleteEntry(s, key, oldEntry.IsDirectory, deleteIncludeChunks, keepRemoteObject, signatures)
+	return s.DeleteEntry(key, oldEntry.IsDirectory, deleteIncludeChunks, signatures)
 }
 
 var (

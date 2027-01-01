@@ -178,7 +178,7 @@ func (fs *FilerSink) writeLinkedFile(client filer_pb.SeaweedFilerClient, key str
 	if own == nil {
 		return err
 	}
-	return joinCleanup(err, fs.deleteEntry(ownKey, true, false, signatures))
+	return joinCleanup(err, fs.deleteEntry(ownKey, nil, true, false, signatures))
 }
 
 // joinCleanup adds what a cleanup failed with to err. A write the sink gave up on

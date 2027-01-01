@@ -46,6 +46,8 @@ type moveCluster struct {
 	onCopy func()
 	// onLinkRead runs once, when a hard-linked file's record is read
 	onLinkRead func()
+	// onDelete runs once, when a delete arrives
+	onDelete func()
 	// misses tells whether a lookup of a volume id, or a read of a file id, finds nothing
 	misses func(id string) bool
 }
@@ -78,7 +80,7 @@ func (c *moveCluster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (c *moveCluster) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
-	return &filer_pb.GetFilerConfigurationResponse{}, nil
+	return &filer_pb.GetFilerConfigurationResponse{DirBuckets: "/buckets"}, nil
 }
 
 func (c *moveCluster) LookupVolume(_ context.Context, req *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
