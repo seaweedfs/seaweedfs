@@ -226,6 +226,48 @@ func TestAReportDuringTheProbeBringsItsServer(t *testing.T) {
 	}
 }
 
+// A lost primary's slot can still read as acceptable: that freshness is on the
+// sender's clock, which may be ahead. A report that comes during the probe ends
+// the loss. Without one the primary is replaced, however fresh its slot reads.
+func TestOnlyANewReportEndsTheLossOfAnAcceptablePrimary(t *testing.T) {
+	for _, reports := range []bool{true, false} {
+		t.Run(map[bool]string{true: "reports while probed", false: "stays silent"}[reports], func(t *testing.T) {
+			h := newBootGraceMaster(t, Config{})
+			defer closeTestMaster(t, h)
+			p := probeOf(t, h)
+			p.setCurrentReady(true)
+			ingestRF3Incarnations(t, h, readySlot("r1-a"), readySlot("r2-a"), readySlot("r3-a"))
+			topology, ok := acceptedTopologyFromPlacementIntents(h.lifecycle.Placements.ListPlacements())
+			if !ok {
+				t.Fatal("fixture: no accepted topology")
+			}
+			receipts := h.obs.Store().Snapshot()
+			build := authority.BuildSnapshot(receipts, topology, h.Publisher())
+			snap := &build.Snapshot
+			if len(snap.Volumes) != 1 || len(snap.Servers) != 3 {
+				t.Fatalf("fixture: volumes=%v servers=%v; want the volume and its servers", snap.Volumes, snap.Servers)
+			}
+			h.primaryLoss.lines = map[string]primaryLoss{"vol-rf3": {replica: "r1", epoch: snap.Volumes[0].Authority.Epoch,
+				lost: true, silent: receipts.SlotSilentSince("node-a", "vol-rf3", "r1")}}
+			p.holdNext()
+			gated := make(chan struct{})
+			go func() {
+				h.applyPromotionEvidenceGate(snap)
+				close(gated)
+			}()
+			<-p.entered
+			if reports {
+				ingestRF3Incarnations(t, h, readySlot("r1-a"), silent, silent)
+			}
+			close(p.release)
+			<-gated
+			if n := fenceCallsOf(p); (n == 0) != reports {
+				t.Fatalf("%d fencing rounds", n)
+			}
+		})
+	}
+}
+
 // The server's newer facts can come with a report of another volume: they hold
 // for every primary on it.
 func TestAnotherVolumesReportBringsThePrimarysServer(t *testing.T) {

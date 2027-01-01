@@ -537,7 +537,8 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 		replaceWanted := !currentAcceptable || (result.CurrentKnown && !result.Current.Ready) || lost
 		bootGrace := replaceWanted && !lost && h.primaryBootGraceHoldsNow(vol.VolumeID, vol.Authority.ReplicaID)
 		// Read after the grace, which a ready report ends.
-		if !currentAcceptable && !bootGrace && refresh() {
+		newer := !currentAcceptable || (lost && h.primaryReportedSinceLoss(vol.VolumeID, vol.Slots[currentIdx]))
+		if newer && !bootGrace && refresh() {
 			replaceWanted = result.CurrentKnown && !result.Current.Ready
 		}
 		replacing := replaceWanted && !bootGrace

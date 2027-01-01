@@ -186,6 +186,20 @@ func (h *Host) primaryHeardAt(volume, replica string, epoch uint64) bool {
 	return ok && l.heard && l.replica == replica && l.epoch == epoch
 }
 
+// primaryReportedSinceLoss reports whether the store has received a report of
+// volume's primary since its loss was recorded. Its slot can read as fresh
+// without one: that freshness is on the sender's clock, which may be ahead.
+func (h *Host) primaryReportedSinceLoss(volume string, slot authority.ReplicaCandidate) bool {
+	if h.obs == nil {
+		return false
+	}
+	last := h.obs.Store().Snapshot().SlotSilentSince(slot.ServerID, volume, slot.ReplicaID)
+	h.primaryLossMu.Lock()
+	defer h.primaryLossMu.Unlock()
+	l, ok := h.primaryLoss.lines[volume]
+	return ok && l.replica == slot.ReplicaID && last.After(l.silent)
+}
+
 // primaryLostAt reports whether replica is lost as volume's primary at
 // epoch.
 func (h *Host) primaryLostAt(volume, replica string, epoch uint64) bool {
