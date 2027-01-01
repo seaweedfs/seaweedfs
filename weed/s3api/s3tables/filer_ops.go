@@ -1004,7 +1004,7 @@ func (h *S3TablesHandler) backOutChild(ctx context.Context, client filer_pb.Seaw
 	return err
 }
 
-// markRemovalWrites passes a create's mark-removal calls through to the filer
+// markRemovalWrites passes one step of a create or a rename through to the filer
 // and records whether an UpdateEntry was sent whose outcome is not a refusal:
 // it succeeded, or it failed in a way that does not say whether it landed. A
 // compare the filer refused (FailedPrecondition) or an entry it no longer has

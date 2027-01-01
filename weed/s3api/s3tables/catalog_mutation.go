@@ -145,11 +145,23 @@ func pauseForRetry(ctx context.Context, err error) error {
 	}
 }
 
+// writeContext is ctx for one write of an entry. It drops the cancel, which
+// would fail the call but not a write the filer already has, and keeps the
+// deadline.
+func writeContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if deadline, ok := ctx.Deadline(); ok {
+		return context.WithDeadline(context.WithoutCancel(ctx), deadline)
+	}
+	return context.WithoutCancel(ctx), func() {}
+}
+
 // updateEntryIfUnchanged writes entry while the stored attributes are still
 // expected, and asks for a retry when they are not.
 func updateEntryIfUnchanged(ctx context.Context, client filer_pb.SeaweedFilerClient, p string, entry *filer_pb.Entry, expected map[string][]byte) (retry bool, err error) {
-	dir, _ := splitPath(p)
-	_, err = client.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{
+	dir, name := splitPath(p)
+	writeCtx, cancel := writeContext(ctx)
+	defer cancel()
+	_, err = client.UpdateEntry(writeCtx, &filer_pb.UpdateEntryRequest{
 		Directory:        dir,
 		Entry:            entry,
 		ExpectedExtended: expected,
@@ -171,6 +183,9 @@ func updateEntryIfUnchanged(ctx context.Context, client filer_pb.SeaweedFilerCli
 			return true, fmt.Errorf("write %s: %w", p, coded)
 		}
 		return true, nil
+	}
+	if writeLanded(ctx, client, dir, name, entry) {
+		return false, nil
 	}
 	return false, err
 }
@@ -234,7 +249,9 @@ func (l *tableLocks) write(ctx context.Context, p, lockName string, expected, en
 		return false, err
 	}
 	dir, name := splitPath(p)
-	created, err := l.client.CreateEntry(ctx, &filer_pb.CreateEntryRequest{
+	writeCtx, cancel := writeContext(ctx)
+	defer cancel()
+	created, err := l.client.CreateEntry(writeCtx, &filer_pb.CreateEntryRequest{
 		Directory: dir,
 		Entry:     entry,
 		Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{

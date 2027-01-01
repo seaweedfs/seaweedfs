@@ -1997,16 +1997,22 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 	// destination entry exists — instead of leaving one behind pointing at
 	// data a delete already removed.
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		if err := h.claimCatalogRecord(r.Context(), client, srcPath, snapshotExtended(srcExtended), "rename"); err != nil {
-			return markSourceGone(err)
-		}
+		commitCtx := context.WithoutCancel(r.Context())
 		claimed := snapshotExtended(srcExtended)
 		claimed[ExtendedKeyDeleting] = []byte("rename")
 		releaseClaim := func(err error) error {
-			if relErr := h.releaseCatalogRecord(context.WithoutCancel(r.Context()), client, srcPath, claimed); relErr != nil {
+			if relErr := h.releaseCatalogRecord(commitCtx, client, srcPath, claimed); relErr != nil {
 				glog.Warningf("rename %s: release claim: %v", srcPath, relErr)
 			}
 			return err
+		}
+		// Each step below records whether it may have taken effect although it failed.
+		step := &markRemovalWrites{SeaweedFilerClient: client}
+		if err := h.claimCatalogRecord(r.Context(), step, srcPath, snapshotExtended(srcExtended), "rename"); err != nil {
+			if step.uncertain {
+				return releaseClaim(err)
+			}
+			return markSourceGone(err)
 		}
 		if err := h.ensureDirectory(r.Context(), client, destPath); err != nil {
 			return releaseClaim(err)
@@ -2043,29 +2049,44 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 				written[key] = data
 			}
 		}
+		// The destination stays marked — and so invisible to every other
+		// operation — until the source clears. Confirming it first would publish
+		// a record that a failed source clear would then remove from under
+		// callers that already saw it. It is removed, marked or confirmed, only
+		// while the source is known to hold the record.
+		removeDest := func() {
+			if backErr := h.mutateEntryExtended(commitCtx, client, destPath, func(extended map[string][]byte) error {
+				held := maps.Clone(written)
+				if _, marked := extended[ExtendedKeyDeleting]; !marked {
+					held[ExtendedKeyDeleting] = nil
+				}
+				if err := claimedRecordHeld(extended, held, destPath); err != nil {
+					return err
+				}
+				for key := range written {
+					delete(extended, key)
+				}
+				return nil
+			}); backErr != nil && !errors.Is(backErr, filer_pb.ErrNotFound) {
+				glog.Warningf("rename %s: back out destination: %v", destPath, backErr)
+			}
+			h.removeLeftoverDirectory(commitCtx, client, destPath)
+		}
+		backOutDest := func(err error) error {
+			removeDest()
+			return releaseClaim(err)
+		}
 		// The destination goes up marked like a create, but under the rename's
 		// own claim so a create cannot adopt a record the rename still owes a
 		// publish or a keep. It is confirmed only while its namespace stays
 		// open: a delete that claims the namespace during the rename must find
 		// this record refused, not take a renamed table whose source the
 		// soft-delete below already released.
-		if err := h.claimCatalogEntry(r.Context(), client, destPath, written); err != nil {
-			return releaseClaim(err)
-		}
-		// The destination stays marked — and so invisible to every other
-		// operation — until the source clears. Confirming it first would publish
-		// a record that a failed source clear would then remove from under
-		// callers that already saw it.
-		backOutDest := func(err error) error {
-			ctx := context.WithoutCancel(r.Context())
-			keys := make([]string, 0, len(written))
-			for key := range written {
-				keys = append(keys, key)
+		step = &markRemovalWrites{SeaweedFilerClient: client}
+		if err := h.claimCatalogEntry(r.Context(), step, destPath, written); err != nil {
+			if step.uncertain {
+				return backOutDest(err)
 			}
-			if backErr := h.removeClaimedAttributesIf(ctx, client, destPath, written, keys...); backErr != nil && !errors.Is(backErr, filer_pb.ErrNotFound) {
-				glog.Warningf("rename %s: back out destination: %v", destPath, backErr)
-			}
-			h.removeLeftoverDirectory(ctx, client, destPath)
 			return releaseClaim(err)
 		}
 		if metadata.root(bucketName, srcPath) == srcPath {
@@ -2083,48 +2104,36 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 		// claim stays on the cleared record until the commit lands: a namespace
 		// delete scanning it in between must still refuse, or it removes the
 		// directory the destination keeps pointing at.
-		err = h.removeExtendedAttributesIf(r.Context(), client, srcPath, claimed, renamedTableAttributes...)
-		if err != nil {
-			return backOutDest(markSourceGone(err))
+		step = &markRemovalWrites{SeaweedFilerClient: client}
+		err = markSourceGone(h.removeExtendedAttributesIf(r.Context(), step, srcPath, claimed, renamedTableAttributes...))
+		if err != nil && !step.uncertain {
+			return backOutDest(err)
 		}
 		// Commit on an uncanceled context so a client cancel cannot wedge the
 		// record half-published. Only this rename can touch its marked record,
 		// so the compare cannot lose; the namespace check then runs once more,
 		// since a delete claiming it after the first check scans the still-
 		// marked destination, skips it, and removes it under a rename that
-		// already answered success. On a filer error the source's cleared
-		// attributes go back rather than dropping the table's catalog identity
-		// entirely.
-		commitCtx := context.WithoutCancel(r.Context())
-		destConfirmed := false
-		if err = h.removeClaimedAttributesIf(commitCtx, client, destPath, written, ExtendedKeyDeleting); err == nil {
-			destConfirmed = true
+		// already answered success. On a filer error, a source clear of unknown
+		// outcome included, the source gets its record back before the
+		// destination, which may be the only copy, is removed.
+		if err == nil {
+			err = h.removeClaimedAttributesIf(commitCtx, client, destPath, written, ExtendedKeyDeleting)
+		}
+		if err == nil {
 			err = h.parentStillOpen(commitCtx, client, destNamespacePath, isDestNamespace, destParent)
 		}
 		if err != nil {
-			if destConfirmed {
-				// The recheck failed after the record went live: strip it, so
-				// the failed rename leaves no confirmed destination behind.
-				confirmed := make(map[string][]byte, len(written))
-				keys := make([]string, 0, len(written))
-				for key, data := range written {
-					if key == ExtendedKeyDeleting {
-						continue
-					}
-					confirmed[key] = data
-					keys = append(keys, key)
-				}
-				if backErr := h.removeClaimedAttributesIf(commitCtx, client, destPath, confirmed, keys...); backErr != nil && !errors.Is(backErr, filer_pb.ErrNotFound) {
-					glog.Warningf("rename %s: remove confirmed destination: %v", destPath, backErr)
-				} else {
-					h.removeLeftoverDirectory(commitCtx, client, destPath)
-				}
-			}
 			cleared := snapshotExtended(claimed)
 			for _, key := range renamedTableAttributes {
 				delete(cleared, key)
 			}
 			if rErr := h.mutateEntryExtended(commitCtx, client, srcPath, func(extended map[string][]byte) error {
+				if claimedRecordHeld(extended, claimed, srcPath) == nil {
+					// Never cleared. Lifting the claim also refuses a clear still on its way.
+					delete(extended, ExtendedKeyDeleting)
+					return nil
+				}
 				for key, want := range cleared {
 					if !bytes.Equal(extended[key], want) {
 						return fmt.Errorf("%w: %s changed on %s", ErrConcurrentUpdate, key, srcPath)
@@ -2145,22 +2154,14 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 				delete(extended, ExtendedKeyDeleting)
 				return nil
 			}); rErr != nil {
-				glog.Warningf("rename %s: restore source record: %v", srcPath, rErr)
-			} else if !destConfirmed {
-				// Source restored: drop the unfinished destination too, since a
-				// marked record reads as absent but still refuses its name to
-				// later creates. When the restore fails the marked record is
-				// the only catalog identity left — keep it for recovery. The
-				// compare keeps a record that moved on since the failed publish.
-				keys := make([]string, 0, len(written))
-				for key := range written {
-					keys = append(keys, key)
-				}
-				if backErr := h.removeClaimedAttributesIf(commitCtx, client, destPath, written, keys...); backErr != nil && !errors.Is(backErr, filer_pb.ErrNotFound) {
-					glog.Warningf("rename %s: remove unfinished destination: %v", destPath, backErr)
-				} else {
-					h.removeLeftoverDirectory(commitCtx, client, destPath)
-				}
+				glog.Warningf("rename %s: restore source record, keep the one at %s: %v", srcPath, destPath, rErr)
+			} else {
+				// Source restored: drop the destination too, since a marked
+				// record reads as absent but still refuses its name to later
+				// creates. When the restore fails it is the only catalog
+				// identity left — keep it for recovery. The compare keeps a
+				// record that moved on since the publish.
+				removeDest()
 			}
 			return err
 		}
