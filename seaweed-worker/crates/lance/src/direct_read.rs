@@ -862,7 +862,7 @@ fn generic(err: anyhow::Error) -> Error {
 /// object is under S3 Object Lock.
 #[derive(Debug)]
 pub struct Locked {
-    /// The object's size, 0 when unknown.
+    /// The object's size.
     pub size: u64,
 }
 
@@ -1093,13 +1093,17 @@ impl DirectStore {
         self.reads.stats.deletes.fetch_add(1, Ordering::Relaxed);
         if let Err(err) = self.reads.source.delete(dir, name, false).await {
             if sw_client::is_object_locked(&err) {
-                let entry = self.reads.source.lookup(dir, name).await.ok().flatten();
-                return Err(Error::PermissionDenied {
-                    path: location.to_string(),
-                    source: Box::new(Locked {
-                        size: entry.as_ref().map_or(0, entry_size),
+                let entry = self.reads.source.lookup(dir, name).await;
+                return match entry.with_context(|| format!("looking up {path}")) {
+                    Ok(Some(entry)) => Err(Error::PermissionDenied {
+                        path: location.to_string(),
+                        source: Box::new(Locked {
+                            size: entry_size(&entry),
+                        }),
                     }),
-                });
+                    Ok(None) => Ok(()),
+                    Err(err) => Err(generic(err)),
+                };
             }
             self.reads.stats.failures.fetch_add(1, Ordering::Relaxed);
             return Err(generic(err.context(format!("deleting {path}"))));
