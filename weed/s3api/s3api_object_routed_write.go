@@ -332,6 +332,11 @@ func keptByPathRule(err error) bool {
 		status.Code(err) == codes.FailedPrecondition && strings.Contains(err.Error(), constants.ErrMsgHoldsWriteOnce)
 }
 
+// mayBeWriteOnce tells that the filer keeps entry if a rule in filer.conf says so.
+func mayBeWriteOnce(entry *filer_pb.Entry) bool {
+	return entry.WormEnforcedAtTsNs != 0 && entry.GetAttributes().GetFileMode()&0222 == 0
+}
+
 // failedChangeCode is what a change that failed with err is answered with.
 func failedChangeCode(err error) s3err.ErrorCode {
 	if keptByPathRule(err) {

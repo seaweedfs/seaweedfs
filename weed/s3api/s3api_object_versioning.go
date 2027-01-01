@@ -1852,9 +1852,10 @@ func makeNullVersionLatest(extended map[string][]byte) {
 //
 // When this returns rolled = false the .versions/ pointer was not in
 // sync with the caller's view (some concurrent writer changed it) and
-// the current deletion is no longer touching the latest; the caller
-// proceeds with the historical multi-step path which will re-snapshot
-// the state inside updateLatestVersionAfterDeletion.
+// the current deletion is no longer touching the latest, or the filer may
+// refuse to delete the version; the caller proceeds with the historical
+// multi-step path which will re-snapshot the state inside
+// updateLatestVersionAfterDeletion.
 //
 // All load-bearing filer ops here are wrapped in retryFilerOp so the
 // pre-roll matches the resilience of the post-roll path; without this,
@@ -1897,6 +1898,10 @@ func (s3a *S3ApiServer) repointLatestBeforeDeletion(ctx context.Context, bucket,
 				continue
 			}
 			if string(vidBytes) == versionIdToDelete {
+				if mayBeWriteOnce(entry) {
+					// The filer can refuse the delete, and this version stays latest then.
+					return false, false, nil
+				}
 				continue
 			}
 			scan.add(entry)

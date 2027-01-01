@@ -214,3 +214,73 @@ func TestExpirationSkipsWriteOnceFile(t *testing.T) {
 		}
 	}
 }
+
+// putVersions stores the versions ids of key, oldest first, and has the last one
+// latest. The one named kept is a write-once file.
+func putVersions(t *testing.T, store *faultLevelDBStore, key, kept string, ids ...string) {
+	t.Helper()
+	ctx, folder := context.Background(), util.FullPath("/buckets/b/"+key+s3_constants.VersionsFolder)
+	latest := ids[len(ids)-1]
+	require.NoError(t, store.InsertEntry(ctx, &filer.Entry{
+		FullPath: folder, Attr: filer.Attr{Mode: os.ModeDir | 0755},
+		Extended: map[string][]byte{s3_constants.ExtLatestVersionIdKey: []byte(latest), s3_constants.ExtLatestVersionFileNameKey: []byte("v_" + latest)},
+	}))
+	for i, id := range ids {
+		at := time.Now().Add(time.Duration(i-len(ids)) * time.Hour)
+		entry := &filer.Entry{
+			FullPath: folder.Child("v_" + id), Attr: filer.Attr{Mode: 0644, Mtime: at, Crtime: at},
+			Content: []byte(id), Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(id)},
+		}
+		if id == kept {
+			entry.Mode, entry.WORMEnforcedAtTsNs = 0444, at.UnixNano()
+		}
+		require.NoError(t, store.InsertEntry(ctx, entry))
+	}
+}
+
+func TestRefusedDeleteOfAVersionLeavesItLatest(t *testing.T) {
+	older, newer := invertedVersionId(time.Now().Add(-2*time.Hour)), invertedVersionId(time.Now().Add(-time.Hour))
+	for _, routed := range []bool{true, false} {
+		t.Run(testName(s3_constants.VersioningEnabled, routed), func(t *testing.T) {
+			s3a, store := newWriteOnceServer(t, s3_constants.VersioningEnabled, routed)
+			for _, tc := range []struct {
+				key    string
+				status int
+				latest string
+			}{
+				{"a.bin.v", http.StatusForbidden, newer},
+				{"free", http.StatusNoContent, older}, // no rule keeps it
+			} {
+				putVersions(t, store, tc.key, newer, older, newer)
+				w := httptest.NewRecorder()
+				s3a.DeleteObjectHandler(w, objectRequest(http.MethodDelete, tc.key, "versionId="+newer, ""))
+				require.Equal(t, tc.status, w.Code, w.Body.String())
+				folder, err := store.FindEntry(context.Background(), util.FullPath("/buckets/b/"+tc.key+s3_constants.VersionsFolder))
+				require.NoError(t, err)
+				require.Equal(t, tc.latest, string(folder.Extended[s3_constants.ExtLatestVersionIdKey]))
+				_, err = store.FindEntry(context.Background(), folder.FullPath.Child("v_"+newer))
+				require.Equal(t, tc.status == http.StatusForbidden, err == nil, "%v", err)
+			}
+		})
+	}
+}
+
+func TestExpirationSkipsWriteOnceVersion(t *testing.T) {
+	older, newer := invertedVersionId(time.Now().Add(-2*time.Hour)), invertedVersionId(time.Now().Add(-time.Hour))
+	for _, routed := range []bool{true, false} {
+		t.Run(testName(s3_constants.VersioningEnabled, routed), func(t *testing.T) {
+			s3a, store := newWriteOnceServer(t, s3_constants.VersioningEnabled, routed)
+			putVersions(t, store, "a.bin.v", older, older, newer)
+			folder := "/buckets/b/a.bin.v" + s3_constants.VersionsFolder
+			entry, err := s3a.getEntry(folder, "v_"+older)
+			require.NoError(t, err)
+			resp, err := s3a.lifecycleDispatch(context.Background(), &s3_lifecycle_pb.LifecycleDeleteRequest{
+				Bucket: "b", ObjectPath: "a.bin.v", VersionId: older, ActionKind: s3_lifecycle_pb.ActionKind_NONCURRENT_DAYS, ExpectedIdentity: computeEntryIdentity(entry),
+			}, entry)
+			require.NoError(t, err)
+			require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_SKIPPED_OBJECT_LOCK, resp.Outcome, resp.Reason)
+			_, err = s3a.getEntry(folder, "v_"+older)
+			require.NoError(t, err)
+		})
+	}
+}
