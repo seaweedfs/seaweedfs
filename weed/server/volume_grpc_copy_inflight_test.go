@@ -45,6 +45,17 @@ func TestAllocateVolumeRefusesAVolumeBeingCopied(t *testing.T) {
 	assert.Equal(t, codes.Unavailable, status.Code(err), err)
 }
 
+func TestAllocateVolumeTheCallerGaveUpIsRemoved(t *testing.T) {
+	vs := &VolumeServer{store: newTraversalTestStore(t.TempDir())}
+	t.Cleanup(vs.store.Close)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := vs.AllocateVolume(ctx, &volume_server_pb.AllocateVolumeRequest{VolumeId: 17, Version: uint32(needle.GetCurrentVersion())})
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.False(t, vs.store.HasVolume(17), "nobody asks for the volume any more")
+}
+
 func TestVolumeUnmountRefusesAVolumeBeingCopied(t *testing.T) {
 	vs := &VolumeServer{store: newTraversalTestStore(t.TempDir())}
 	vs.volumeCopyGuard(17).copying = true
