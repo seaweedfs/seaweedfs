@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -74,5 +75,58 @@ func TestDeletedTableBucketLeavesNoActions(t *testing.T) {
 				require.Equal(t, actions, former.Actions)
 			}
 		})
+	}
+}
+
+// With another folder for S3 buckets, one can have the name of a table bucket.
+func TestDeletedBucketLeavesActionsToOneOfTheSameName(t *testing.T) {
+	for name, tc := range map[string]struct {
+		target string
+		status int
+	}{
+		"table bucket": {"/buckets/" + url.PathEscape("arn:aws:s3tables:us-east-1:000000000000:bucket/lake"), http.StatusOK},
+		"S3 bucket":    {"/lake", http.StatusNoContent},
+	} {
+		for _, both := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, both %v", name, both), func(t *testing.T) {
+				s3a, router, fs := newRowsTestServerOnFiler(t)
+				s3a.option.BucketsPath = "/objects"
+				if both || name == "table bucket" {
+					trusted := s3tables.NewManager()
+					trusted.SetTrusted(true)
+					require.NoError(t, trusted.Execute(t.Context(), s3tables.NewManagerClient(fs.Client), "CreateTableBucket",
+						&s3tables.CreateTableBucketRequest{Name: "lake"}, nil, "owner"))
+				}
+				if both || name == "S3 bucket" {
+					require.NoError(t, s3a.mkdir("/objects", "lake", nil))
+				}
+				addRowsIdentity(s3a, "root", s3_constants.ACTION_ADMIN)
+				users, err := credential.NewCredentialManager(credential.StoreTypeMemory, nil, "")
+				require.NoError(t, err)
+				s3a.iam.credentialManager = users
+				actions := []string{"Read:lake", "s3tables:*:lake", "List"}
+				require.NoError(t, users.CreateUser(context.Background(), &iam_pb.Identity{Name: "sharer", Actions: actions}))
+				t.Cleanup(func() { users.DeleteUser(context.Background(), "sharer") })
+
+				r := httptest.NewRequest(http.MethodDelete, "http://localhost:8333"+tc.target, nil)
+				signRowsRequest(t, r, "root", strings.NewReader(""))
+				w := httptest.NewRecorder()
+				if name == "S3 bucket" {
+					r = mux.SetURLVars(r, map[string]string{"bucket": "lake"})
+					s3a.DeleteBucketHandler(w, r)
+				} else {
+					router.ServeHTTP(w, r)
+				}
+				require.Equal(t, tc.status, w.Code, w.Body.String())
+
+				sharer, err := users.GetUser(context.Background(), "sharer")
+				require.NoError(t, err)
+				if both {
+					require.Equal(t, actions, sharer.Actions)
+				} else {
+					require.Equal(t, []string{"List"}, sharer.Actions)
+				}
+			})
+		}
 	}
 }
