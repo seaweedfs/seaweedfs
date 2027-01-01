@@ -179,7 +179,7 @@ func NewMasterServer(r *mux.Router, option *MasterOption, peers map[string]pb.Se
 	topology.VolumeGrowStrategy.CopyOtherCount = v.GetUint32("master.volume_growth.copy_other")
 	topology.VolumeGrowStrategy.Threshold = v.GetFloat64("master.volume_growth.threshold")
 	topology.VolumeGrowStrategy.ReservationTimeout = parseReservationTimeout(v)
-	whiteList := util.StringSplit(v.GetString("guard.white_list"), ",")
+	whiteList := security.WhiteListSetting(v)
 
 	var preallocateSize int64
 	if option.VolumePreallocate {
@@ -262,6 +262,9 @@ func NewMasterServer(r *mux.Router, option *MasterOption, peers map[string]pb.Se
 	}
 
 	ms.guard = security.NewGuard(append(ms.option.WhiteList, whiteList...), signingKey, expiresAfterSec, readSigningKey, readExpiresAfterSec, "", "")
+	if err := ms.guard.CheckWhiteList(); err != nil {
+		glog.Fatal(err)
+	}
 
 	ms.registerRoutes(r)
 

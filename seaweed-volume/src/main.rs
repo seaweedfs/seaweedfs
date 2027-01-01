@@ -421,6 +421,7 @@ async fn run(
         SigningKey(config.jwt_read_signing_key.clone()),
         config.jwt_read_signing_expires_seconds,
     );
+    guard.check_whitelist_entries()?;
     let master_url = config.masters.first().cloned().unwrap_or_default();
     // Defensive-copy the configured seed masters before freezing the lookup
     // set, so any later mutation of config.masters cannot desync them.

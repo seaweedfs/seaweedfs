@@ -221,6 +221,8 @@ pub fn is_expired_volume_jwt(
 pub struct Guard {
     whitelist_ips: HashSet<String>,
     whitelist_cidrs: Vec<(IpAddr, u8)>, // (network, prefix_len)
+    /// No whitelist was given, which admits every host.
+    is_empty_whitelist: bool,
     pub signing_key: SigningKey,
     pub expires_after_sec: i64,
     pub read_signing_key: SigningKey,
@@ -259,6 +261,7 @@ impl Guard {
         let mut guard = Guard {
             whitelist_ips: HashSet::new(),
             whitelist_cidrs: Vec::new(),
+            is_empty_whitelist: true,
             signing_key,
             expires_after_sec,
             read_signing_key,
@@ -271,10 +274,12 @@ impl Guard {
         guard
     }
 
-    /// Update the IP whitelist.
+    /// Replace the IP whitelist. Without entries it admits every host. Entries of
+    /// which none is valid keep the one in effect, or admit no host when there is
+    /// none. Mirrors Go's `Guard.UpdateWhiteList`.
     pub fn update_whitelist(&mut self, entries: &[String]) {
-        self.whitelist_ips.clear();
-        self.whitelist_cidrs.clear();
+        let former_ips = std::mem::take(&mut self.whitelist_ips);
+        let former_cidrs = std::mem::take(&mut self.whitelist_cidrs);
 
         for entry in entries {
             let entry = entry.trim();
@@ -283,7 +288,9 @@ impl Guard {
             }
             if entry.contains('/') {
                 // CIDR range
-                if let Some((ip, prefix)) = parse_cidr(entry) {
+                if let Some((ip, prefix)) = parse_cidr(entry)
+                    && prefix <= if ip.is_ipv4() { 32 } else { 128 }
+                {
                     self.whitelist_cidrs.push((ip, prefix));
                 } else {
                     tracing::error!("Parse CIDR {} in whitelist failed", entry);
@@ -294,9 +301,25 @@ impl Guard {
             }
         }
 
+        if !entries.is_empty() && self.whitelist_ips.is_empty() && self.whitelist_cidrs.is_empty() {
+            if !self.is_empty_whitelist {
+                tracing::error!(
+                    "no valid entry in the new whitelist {:?}, keeping the one in effect",
+                    entries
+                );
+                self.whitelist_ips = former_ips;
+                self.whitelist_cidrs = former_cidrs;
+                return;
+            }
+            tracing::error!(
+                "no valid entry in the whitelist {:?}, no host is admitted",
+                entries
+            );
+        }
+        self.is_empty_whitelist = entries.is_empty();
+
         // Match Go: isWriteActive = !isEmptyWhiteList || len(SigningKey) != 0
-        let is_empty_whitelist = self.whitelist_ips.is_empty() && self.whitelist_cidrs.is_empty();
-        self.is_write_active = !is_empty_whitelist || !self.signing_key.is_empty();
+        self.is_write_active = !self.is_empty_whitelist || !self.signing_key.is_empty();
     }
 
     /// Refresh the JWT signing keys and their expirations in place so operators
@@ -357,13 +380,24 @@ impl Guard {
         self.previous_signing_key = previous_signing_key;
         self.previous_read_signing_key = previous_read_signing_key;
 
-        let is_empty_whitelist = self.whitelist_ips.is_empty() && self.whitelist_cidrs.is_empty();
-        self.is_write_active = !is_empty_whitelist || !self.signing_key.is_empty();
+        self.is_write_active = !self.is_empty_whitelist || !self.signing_key.is_empty();
         true
     }
 
     pub fn has_whitelist(&self) -> bool {
-        !self.whitelist_ips.is_empty() || !self.whitelist_cidrs.is_empty()
+        !self.is_empty_whitelist
+    }
+
+    /// An error when the whitelist has entries and none of them is valid. The
+    /// server does not start with one. Mirrors Go's `Guard.CheckWhiteList`.
+    pub fn check_whitelist_entries(&self) -> Result<(), String> {
+        if self.is_empty_whitelist
+            || !self.whitelist_ips.is_empty()
+            || !self.whitelist_cidrs.is_empty()
+        {
+            return Ok(());
+        }
+        Err("--whiteList and guard.white_list in security.toml have no valid entry; fix them, or leave both empty to admit every host".to_string())
     }
 
     /// Whether any write-side control is configured: a non-empty whitelist or a
@@ -380,7 +414,7 @@ impl Guard {
         if !self.is_write_active {
             return true;
         }
-        if self.whitelist_ips.is_empty() && self.whitelist_cidrs.is_empty() {
+        if self.is_empty_whitelist {
             return true;
         }
 
@@ -727,6 +761,25 @@ mod tests {
             )
         );
         assert!(!is_expired_volume_jwt(&key, &unsigned, fid, &[]));
+    }
+
+    #[test]
+    fn test_guard_whitelist_without_a_valid_entry() {
+        let guard = |entries: &[&str]| {
+            let entries: Vec<String> = entries.iter().map(|entry| entry.to_string()).collect();
+            Guard::new(&entries, SigningKey(vec![]), 0, SigningKey(vec![]), 0)
+        };
+        for invalid in [&["10.0.0.0/x"][..], &["10.0.0.0/33", "::/129"], &[""]] {
+            let guard = guard(invalid);
+            assert!(!guard.check_whitelist("10.0.0.1:8080"), "{invalid:?}");
+            assert!(guard.check_whitelist_entries().is_err(), "{invalid:?}");
+        }
+        assert!(guard(&[]).check_whitelist_entries().is_ok());
+        assert!(
+            guard(&["10.0.0.0/x", "10.0.0.1"])
+                .check_whitelist_entries()
+                .is_ok()
+        );
     }
 
     #[test]

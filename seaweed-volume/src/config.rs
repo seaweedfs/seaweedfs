@@ -32,12 +32,12 @@ fn parse_common_names(value: &str) -> Vec<String> {
         .collect()
 }
 
+/// Blank entries are left to the guard: a list of nothing else is not an empty one.
 fn parse_white_list(value: &str) -> Vec<String> {
-    value
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect()
+    if value.is_empty() {
+        return vec![];
+    }
+    value.split(',').map(|s| s.trim().to_string()).collect()
 }
 
 /// Whether a setting is on, in the spellings viper's GetBool takes.
@@ -1421,9 +1421,11 @@ fn parse_security_config_with_env(path: &str, env: EnvLookup<'_>) -> SecurityCon
             cipher_suites: text("tls.cipher_suites"),
         },
         // An empty one admits everyone, which a broken file does not ask for.
-        guard_white_list: setting("guard.white_list")
-            .map(|list| parse_white_list(&list))
-            .filter(|list| valid || !list.is_empty()),
+        guard_white_list: match toml_entry(&table, &["guard", "white_list"]) {
+            Some(toml::Value::Array(list)) => Some(list.iter().map(toml_text).collect()),
+            _ => setting("guard.white_list").map(|list| parse_white_list(&list)),
+        }
+        .filter(|list| valid || !list.is_empty()),
         access_ui: flag("access.ui"),
         fips_mode: toml_entry(&table, &["fips", "mode"]).map(toml_text),
         ..SecurityConfig::default()

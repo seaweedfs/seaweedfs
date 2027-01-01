@@ -72,6 +72,37 @@ func TestReloadWhiteList(t *testing.T) {
 	reload("[guard]\n")
 	requireAdmitted("10.0.0.4")
 
+	// Entries of which none is valid never admit everyone.
+	for _, invalid := range []string{`"10.0.0.0/x"`, `"10.0.0.0/33,10.0.0.1/"`, `" "`, `","`, `["10.0.0.0/x"]`} {
+		content := "[guard]\nwhite_list = " + invalid + "\n"
+		start([]string{"10.0.0.1", "10.0.0.2"})
+		reload(content)
+		requireAdmitted("10.0.0.1", "10.0.0.2")
+		require.NoError(t, g.CheckWhiteList())
+		start([]string{"10.0.0.1"}, "10.0.0.4")
+		reload(content)
+		requireAdmitted("10.0.0.4")
+
+		start(nil)
+		reload(content)
+		requireAdmitted()
+		start(WhiteListSetting(util.GetViper()))
+		requireAdmitted()
+		require.Error(t, g.CheckWhiteList())
+		g.UpdateSigningKeys("key", 0, "", 0, "", "")
+		requireAdmitted()
+		reload("[guard]\nwhite_list = \"10.0.0.0/x,10.0.0.1,\"\n")
+		requireAdmitted("10.0.0.1")
+		require.NoError(t, g.CheckWhiteList())
+	}
+	reload("[guard]\nwhite_list = [\"10.0.0.2\", \"10.0.0.3\"]\n")
+	requireAdmitted("10.0.0.2", "10.0.0.3")
+	reload("[guard]\nwhite_list = []\n")
+	requireAdmitted(everyone...)
+	start(nil)
+	require.NoError(t, g.CheckWhiteList())
+	flag = []string{"10.0.0.4"}
+
 	t.Setenv("WEED_GUARD_WHITE_LIST", "10.0.0.3")
 	reload("[guard]\n")
 	requireAdmitted("10.0.0.3", "10.0.0.4")

@@ -80,6 +80,7 @@ func NewGuard(whiteList []string, signingKey string, expiresAfterSec int, readSi
 		readExpiresAfterSec:    readExpiresAfterSec,
 		previousSigningKey:     SigningKey(previousSigningKey),
 		previousReadSigningKey: SigningKey(previousReadSigningKey),
+		isEmptyWhiteList:       true,
 	})
 	g.UpdateWhiteList(whiteList)
 	return g
@@ -264,13 +265,37 @@ func (g *Guard) ReloadWhiteList(flagList []string) {
 		}
 		return
 	}
-	g.UpdateWhiteList(append(slices.Clone(flagList), util.StringSplit(fresh.GetString("guard.white_list"), ",")...))
+	g.UpdateWhiteList(append(slices.Clone(flagList), WhiteListSetting(fresh)...))
 }
 
+// WhiteListSetting returns the entries of guard.white_list, which is a comma
+// separated string or an array.
+func WhiteListSetting(v util.Configuration) []string {
+	if list := util.StringSplit(v.GetString("guard.white_list"), ","); len(list) > 0 {
+		return list
+	}
+	return v.GetStringSlice("guard.white_list")
+}
+
+// CheckWhiteList returns an error when the whitelist has entries and none of
+// them is valid. A server does not start with one.
+func (g *Guard) CheckWhiteList() error {
+	if st := g.state.Load(); st.isEmptyWhiteList || len(st.whiteListIp)+len(st.whiteListCIDR) > 0 {
+		return nil
+	}
+	return errors.New("-whiteList and guard.white_list in security.toml have no valid entry; fix them, or leave both empty to admit every host")
+}
+
+// UpdateWhiteList replaces the whitelist. Without entries it admits every host.
+// Entries of which none is valid keep the one in effect, or admit no host when
+// there is none.
 func (g *Guard) UpdateWhiteList(whiteList []string) {
 	whiteListIp := make(map[string]struct{})
 	whiteListCIDR := make(map[string]*net.IPNet)
 	for _, ip := range whiteList {
+		if strings.TrimSpace(ip) == "" {
+			continue
+		}
 		if strings.Contains(ip, "/") {
 			_, cidrnet, err := net.ParseCIDR(ip)
 			if err != nil {
@@ -285,7 +310,14 @@ func (g *Guard) UpdateWhiteList(whiteList []string) {
 	g.updateMu.Lock()
 	defer g.updateMu.Unlock()
 	next := *g.state.Load()
-	next.isEmptyWhiteList = len(whiteListIp) == 0 && len(whiteListCIDR) == 0
+	if len(whiteList) > 0 && len(whiteListIp)+len(whiteListCIDR) == 0 {
+		if !next.isEmptyWhiteList {
+			glog.Errorf("no valid entry in the new whitelist %q, keeping the one in effect", whiteList)
+			return
+		}
+		glog.Errorf("no valid entry in the whitelist %q, no host is admitted", whiteList)
+	}
+	next.isEmptyWhiteList = len(whiteList) == 0
 	next.isWriteActive = !next.isEmptyWhiteList || len(next.signingKey) != 0
 	next.whiteListIp = whiteListIp
 	next.whiteListCIDR = whiteListCIDR
