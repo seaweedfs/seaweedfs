@@ -157,7 +157,12 @@ func (s3a *S3ApiServer) GetObjectAttributesHandler(w http.ResponseWriter, r *htt
 		if versionId != "" {
 			entry, err = s3a.getSpecificObjectVersion(bucket, object, versionId)
 			if versionId == "null" && errors.Is(err, filer_pb.ErrNotFound) {
-				if marker, markerErr := s3a.nullDeleteMarkerEntry(bucket, object); markerErr == nil && marker != nil {
+				marker, markerErr := s3a.nullDeleteMarkerEntry(bucket, object)
+				if markerErr != nil {
+					s3err.WriteErrorResponse(w, r, failedLookupCode(markerErr))
+					return
+				}
+				if marker != nil {
 					entry, err = marker, nil
 				}
 			}

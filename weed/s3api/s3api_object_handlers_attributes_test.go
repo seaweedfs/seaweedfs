@@ -1,14 +1,18 @@
 package s3api
 
 import (
+	"context"
 	"encoding/xml"
 	"net/http"
+	"sync/atomic"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // TestObjectAttributesChecksum verifies that GetObjectAttributes reports the
@@ -170,4 +174,35 @@ func TestGetObjectAttributesOfADeleteMarkerNeedsTheVersionReadGrant(t *testing.T
 			assert.Empty(t, rr.Header().Get("Last-Modified"), action)
 		}
 	}
+}
+
+// failOnceFiler fails the first lookup of one name.
+type failOnceFiler struct {
+	anonymousReadFiler
+	name   string
+	failed atomic.Bool
+}
+
+func (f *failOnceFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	if req.Name == f.name && f.failed.CompareAndSwap(false, true) {
+		return nil, status.Error(codes.Internal, "the store does not answer")
+	}
+	return f.anonymousReadFiler.LookupDirectoryEntry(ctx, req)
+}
+
+// A failed lookup of a null delete marker is a server error, also if the next one finds it.
+func TestGetObjectAttributesWhenTheNullMarkerLookupFails(t *testing.T) {
+	filer := &failOnceFiler{name: "v_null", anonymousReadFiler: anonymousReadFiler{entries: map[string]*filer_pb.Entry{
+		"/buckets/b/o.versions": {Name: "o.versions", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: 784111700}},
+		"/buckets/b/o.versions/v_null": {
+			Name: "v_null", Attributes: &filer_pb.FuseAttributes{Mtime: 784111777},
+			Extended: map[string][]byte{s3_constants.ExtDeleteMarkerKey: []byte("true"), s3_constants.ExtVersionIdKey: []byte("null")},
+		},
+	}}}
+	s3a := newPutTestServer(t, startFakeFiler(t, filer))
+	s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningSuspended})
+
+	rr := sendInBucketB(s3a, nil, http.MethodGet, "/b/o?attributes&versionId=null", "", map[string]string{s3_constants.AmzObjectAttributes: "ObjectSize"}, (*S3ApiServer).GetObjectAttributesHandler)
+	require.True(t, filer.failed.Load())
+	assert.GreaterOrEqual(t, rr.Code, http.StatusInternalServerError, rr.Body)
 }
