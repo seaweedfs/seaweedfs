@@ -36,7 +36,7 @@ func newMockISCSIUtil() *mockISCSIUtil {
 	return &mockISCSIUtil{loggedIn: map[string]bool{}, getDeviceResult: "/dev/sda", multipathDeviceResult: "/dev/mapper/mpatha"}
 }
 
-func (m *mockISCSIUtil) Discovery(_ context.Context, portal string) error {
+func (m *mockISCSIUtil) Discovery(_ context.Context, _, portal string) error {
 	m.calls = append(m.calls, "discovery:"+portal)
 	return m.discoveryErr
 }

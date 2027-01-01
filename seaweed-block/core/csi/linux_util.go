@@ -72,7 +72,8 @@ func (r *realISCSIUtil) nodeISCSIAdm() []string {
 	node, nodeErr := os.Readlink(filepath.Join(proc, "1/ns/mnt"))
 	if ownErr == nil && nodeErr == nil && own != node {
 		for _, path := range []string{"/usr/sbin/iscsiadm", "/sbin/iscsiadm", "/usr/bin/iscsiadm"} {
-			if _, err := os.Stat(filepath.Join(proc, "1/root", path)); err == nil {
+			// Lstat: a link to an absolute path leads elsewhere from here.
+			if _, err := os.Lstat(filepath.Join(proc, "1/root", path)); err == nil {
 				return []string{"nsenter", "--target=1", "--mount", "--", path}
 			}
 		}
@@ -83,7 +84,7 @@ func (r *realISCSIUtil) nodeISCSIAdm() []string {
 	return []string{"iscsiadm"}
 }
 
-func (r *realISCSIUtil) Discovery(ctx context.Context, portal string) error {
+func (r *realISCSIUtil) Discovery(ctx context.Context, iqn, portal string) error {
 	cmd := r.iscsiadm(ctx, "-m", "discovery", "-t", "sendtargets", "-p", portal)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -92,7 +93,7 @@ func (r *realISCSIUtil) Discovery(ctx context.Context, portal string) error {
 	// A node that boots logs in to every "automatic" target it has a record of.
 	// The pod of this volume may run on another node by then. Set here, so that
 	// no stage that fails before its login leaves such a record.
-	cmd = r.iscsiadm(ctx, "-m", "node", "-p", portal, "--op=update", "-n", "node.startup", "-v", "manual")
+	cmd = r.iscsiadm(ctx, "-m", "node", "-T", iqn, "-p", portal, "--op=update", "-n", "node.startup", "-v", "manual")
 	out, err = cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("iscsiadm set node.startup: %s: %w", string(out), err)
