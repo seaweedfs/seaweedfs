@@ -77,6 +77,25 @@ func (e *EmbeddedIamApi) canPersistIdentity(skipPersist bool, userName string) b
 	return e.credentialManager != nil && !skipPersist && !e.credentialManager.IsStaticIdentity(userName)
 }
 
+// StaticUserError returns an error if an IAM action changes a user of the server's configuration
+// file, or one of the environment. The server reads such a user from there alone, so a change of
+// the store would be answered with success and have no effect: a key that was deleted or
+// deactivated went on working, and a new one never did. What the user gets from a group applies.
+func StaticUserError(cm *credential.CredentialManager, action string, values url.Values) error {
+	userName := ""
+	switch action {
+	case "CreateAccessKey", "DeleteAccessKey", "UpdateAccessKey", "PutUserPolicy", "AttachUserPolicy",
+		"TagUser", "UntagUser", "SetUserStatus", "DeleteUser":
+		userName = values.Get("UserName")
+	case "CreateServiceAccount":
+		userName = values.Get("ParentUser")
+	}
+	if userName == "" || cm == nil || !cm.IsStaticIdentity(userName) {
+		return nil
+	}
+	return fmt.Errorf("user %s is in the configuration of the server, and is changed there", userName)
+}
+
 // groupsWithMember returns the groups in s3cfg that list userName as a member. Taken before a
 // handler renames or removes the user, it names the group records that handler will change.
 func groupsWithMember(s3cfg *iam_pb.S3ApiConfiguration, userName string) []*iam_pb.Group {
@@ -103,25 +122,84 @@ func serviceAccountsOf(s3cfg *iam_pb.S3ApiConfiguration, userName string) []*iam
 	return accounts
 }
 
-// persistIdentity writes the one identity a handler changed in s3cfg through the credential
-// manager. The store writes that identity's record and propagates it alone; the other
-// identities are not rewritten.
+// changeIdentity runs handler, which changes one user of s3cfg, on the user as it is stored by
+// now, and writes that user alone. Another server may have changed it since s3cfg was loaded; if
+// one does before the write, handler runs again on that.
+func (e *EmbeddedIamApi) changeIdentity(ctx context.Context, s3cfg *iam_pb.S3ApiConfiguration, userName string, handler func() *iamError) *iamError {
+	i := slices.IndexFunc(s3cfg.Identities, func(ident *iam_pb.Identity) bool { return ident.Name == userName })
+	if i < 0 {
+		return handler() // it says which entity is missing
+	}
+	var refused *iamError
+	err := e.credentialManager.ChangeUser(ctx, userName, func(stored *iam_pb.Identity) error {
+		s3cfg.Identities[i] = stored
+		if refused = handler(); refused != nil {
+			return refused.Error
+		}
+		return nil
+	})
+	return changeError(refused, err)
+}
+
+// changeGroup is changeIdentity for a handler that changes one group of s3cfg.
+func (e *EmbeddedIamApi) changeGroup(ctx context.Context, s3cfg *iam_pb.S3ApiConfiguration, groupName string, handler func() *iamError) *iamError {
+	i := slices.IndexFunc(s3cfg.Groups, func(g *iam_pb.Group) bool { return g.Name == groupName })
+	if i < 0 {
+		return handler()
+	}
+	var refused *iamError
+	err := e.credentialManager.ChangeGroup(ctx, groupName, func(stored *iam_pb.Group) error {
+		s3cfg.Groups[i] = stored
+		if refused = handler(); refused != nil {
+			return refused.Error
+		}
+		return nil
+	})
+	return changeError(refused, err)
+}
+
+// changeError returns what a handler refused, or else the error of the store.
+func changeError(refused *iamError, err error) *iamError {
+	if refused == nil && err != nil {
+		return &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
+	}
+	return refused
+}
+
+// persistIdentity writes the actions that a handler gave a user of s3cfg for its inline policies
+// through the credential manager, which propagates the user. What else the user has stays as it
+// is stored by now.
 func (e *EmbeddedIamApi) persistIdentity(ctx context.Context, s3cfg *iam_pb.S3ApiConfiguration, userName string) error {
 	ident := findIdentityByName(s3cfg, userName)
 	if ident == nil {
 		return credential.ErrUserNotFound
 	}
-	return e.credentialManager.UpdateUser(ctx, userName, ident)
+	return e.credentialManager.ChangeUser(ctx, userName, func(stored *iam_pb.Identity) error {
+		stored.Actions = ident.Actions
+		return nil
+	})
 }
 
-// republishIdentity writes a user as it is stored by now, which brings the other S3 servers
+// persistInlineActions writes the actions that the inline policies of a user give by now, or
+// otherwise if it has none. Another server may store or delete one until the user is written.
+func (e *EmbeddedIamApi) persistInlineActions(ctx context.Context, userName string, otherwise []string) error {
+	return e.credentialManager.ChangeUser(ctx, userName, func(stored *iam_pb.Identity) error {
+		actions, err := e.recomputeActions(ctx, userName, "")
+		if err != nil {
+			return err
+		}
+		if actions == nil {
+			actions = otherwise
+		}
+		stored.Actions = actions
+		return nil
+	})
+}
+
+// republishIdentity propagates a user as it is stored by now, which brings the other S3 servers
 // up to date, and reloads this one.
 func (e *EmbeddedIamApi) republishIdentity(ctx context.Context, userName string) error {
-	stored, err := e.credentialManager.GetUser(ctx, userName)
-	if err != nil {
-		return err
-	}
-	if err := e.credentialManager.UpdateUser(ctx, userName, stored); err != nil {
+	if err := e.credentialManager.ChangeUser(ctx, userName, func(*iam_pb.Identity) error { return nil }); err != nil {
 		return err
 	}
 	if err := e.ReloadConfiguration(); err != nil {
@@ -141,16 +219,6 @@ func (e *EmbeddedIamApi) reloadIfMissing(iamErr *iamError) {
 	}
 }
 
-// persistGroup writes the one group a handler changed in s3cfg through the credential manager.
-func (e *EmbeddedIamApi) persistGroup(ctx context.Context, s3cfg *iam_pb.S3ApiConfiguration, groupName string) error {
-	for _, g := range s3cfg.Groups {
-		if g.Name == groupName {
-			return e.credentialManager.UpdateGroup(ctx, g)
-		}
-	}
-	return credential.ErrGroupNotFound
-}
-
 // persistRenamedIdentity writes a user renamed from oldName to newName by UpdateUser through the
 // credential manager: the identity, the groups that listed the old name and the service accounts
 // it parented. Where the store has RenameUser the handler already moved the record and its inline
@@ -161,15 +229,21 @@ func (e *EmbeddedIamApi) persistGroup(ctx context.Context, s3cfg *iam_pb.S3ApiCo
 // the user under the old name; the caller is told so (false) and keeps the full save, which is
 // what renames such a store today.
 func (e *EmbeddedIamApi) persistRenamedIdentity(ctx context.Context, s3cfg *iam_pb.S3ApiConfiguration, oldName, newName string, groups []*iam_pb.Group, accounts []*iam_pb.ServiceAccount) (bool, error) {
-	ident := findIdentityByName(s3cfg, newName)
-	if ident == nil {
+	if findIdentityByName(s3cfg, newName) == nil {
 		return false, credential.ErrUserNotFound
 	}
-	storedAs := oldName
-	if _, err := e.credentialManager.GetUser(ctx, newName); err == nil {
-		storedAs = newName
+	storedAs := newName
+	stored, err := e.credentialManager.GetUser(ctx, newName)
+	if err != nil {
+		storedAs = oldName
+		if stored, err = e.credentialManager.GetUser(ctx, oldName); err != nil {
+			return false, err
+		}
 	}
-	if err := e.credentialManager.UpdateUser(ctx, storedAs, ident); err != nil {
+	// What another server has changed since s3cfg was loaded moves along.
+	renamed := proto.Clone(stored).(*iam_pb.Identity)
+	renamed.Name = newName
+	if err := e.credentialManager.UpdateUser(ctx, storedAs, renamed); err != nil {
 		return false, err
 	}
 	if storedAs == oldName {
@@ -187,7 +261,12 @@ func (e *EmbeddedIamApi) persistRenamedIdentity(ctx context.Context, s3cfg *iam_
 		}
 	}
 	for _, g := range groups {
-		if err := e.credentialManager.UpdateGroup(ctx, g); err != nil {
+		if err := e.credentialManager.ChangeGroup(ctx, g.Name, func(stored *iam_pb.Group) error {
+			if i := slices.Index(stored.Members, oldName); i >= 0 {
+				stored.Members[i] = newName
+			}
+			return nil
+		}); err != nil {
 			return false, fmt.Errorf("update group %s: %w", g.Name, err)
 		}
 	}
@@ -216,7 +295,10 @@ func (e *EmbeddedIamApi) deleteIdentity(ctx context.Context, userName string, gr
 		return err
 	}
 	for _, g := range groups {
-		if err := e.credentialManager.UpdateGroup(ctx, g); err != nil {
+		if err := e.credentialManager.ChangeGroup(ctx, g.Name, func(stored *iam_pb.Group) error {
+			stored.Members = slices.DeleteFunc(stored.Members, func(member string) bool { return member == userName })
+			return nil
+		}); err != nil {
 			return fmt.Errorf("update group %s: %w", g.Name, err)
 		}
 	}
@@ -310,6 +392,56 @@ func (e *EmbeddedIamApi) deleteGroupInlinePolicies(ctx context.Context, groupNam
 	return nil
 }
 
+func findServiceAccount(s3cfg *iam_pb.S3ApiConfiguration, id string) *iam_pb.ServiceAccount {
+	for _, sa := range s3cfg.ServiceAccounts {
+		if sa.Id == id {
+			return sa
+		}
+	}
+	return nil
+}
+
+// storeNewServiceAccount writes a service account whose ID its user has already.
+func (e *EmbeddedIamApi) storeNewServiceAccount(ctx context.Context, sa *iam_pb.ServiceAccount) error {
+	err := e.credentialManager.CreateServiceAccount(ctx, sa)
+	if err != nil {
+		// The ID of an account that is not there would keep the user from being deleted.
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if cleanupErr := e.removeServiceAccountId(cleanupCtx, sa); cleanupErr != nil {
+			glog.Warningf("remove service account %s of user %s after a failed creation: %v", sa.Id, sa.ParentUser, cleanupErr)
+		}
+	}
+	return err
+}
+
+// deleteStoredServiceAccount removes a service account from its user and then the account, so
+// that a delete that fails half way finds the account when it is repeated.
+func (e *EmbeddedIamApi) deleteStoredServiceAccount(ctx context.Context, sa *iam_pb.ServiceAccount) error {
+	if err := e.removeServiceAccountId(ctx, sa); err != nil {
+		return err
+	}
+	// Not found: another server was first.
+	if err := e.credentialManager.DeleteServiceAccount(ctx, sa.Id); err != nil && !errors.Is(err, credential.ErrServiceAccountNotFound) {
+		return err
+	}
+	return nil
+}
+
+func (e *EmbeddedIamApi) removeServiceAccountId(ctx context.Context, sa *iam_pb.ServiceAccount) error {
+	if e.credentialManager.IsStaticIdentity(sa.ParentUser) {
+		return nil
+	}
+	err := e.credentialManager.ChangeUser(ctx, sa.ParentUser, func(stored *iam_pb.Identity) error {
+		stored.ServiceAccountIds = slices.DeleteFunc(stored.ServiceAccountIds, func(id string) bool { return id == sa.Id })
+		return nil
+	})
+	if errors.Is(err, credential.ErrUserNotFound) {
+		return nil
+	}
+	return err
+}
+
 // reloadsAfterTargetedWrite names the actions that persist through the credential manager
 // rather than SaveConfiguration; the in-memory identity maps are refreshed after them the way
 // they are after a full save.
@@ -318,6 +450,7 @@ func reloadsAfterTargetedWrite(action string) bool {
 	case "AttachUserPolicy", "DetachUserPolicy", "CreatePolicy", "CreatePolicyVersion", "DeletePolicy",
 		"CreateUser", "UpdateUser", "DeleteUser", "CreateAccessKey", "DeleteAccessKey", "UpdateAccessKey",
 		"SetUserStatus", "PutUserPolicy", "DeleteUserPolicy", "TagUser", "UntagUser",
+		"CreateServiceAccount", "DeleteServiceAccount", "UpdateServiceAccount",
 		"CreateGroup", "UpdateGroup", "DeleteGroup", "PutGroupPolicy", "DeleteGroupPolicy",
 		"AddUserToGroup", "RemoveUserFromGroup", "AttachGroupPolicy", "DetachGroupPolicy":
 		return true
@@ -914,7 +1047,8 @@ func (e *EmbeddedIamApi) CreatePolicy(ctx context.Context, values url.Values) (*
 	if err != nil {
 		return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
 	}
-	if existing != nil {
+	// A config-file policy is served beside the store, not from it.
+	if existing != nil || e.iam != nil && e.iam.isStaticPolicy(policyName) {
 		return resp, &iamError{Code: iam.ErrCodeEntityAlreadyExistsException, Error: fmt.Errorf("policy %s already exists", policyName)}
 	}
 	if err := e.credentialManager.CreatePolicy(ctx, policyName, policyDocument); err != nil {
@@ -999,6 +1133,13 @@ func (e *EmbeddedIamApi) DeletePolicy(ctx context.Context, values url.Values) (*
 		roles, err := integration.RolesAttachingPolicy(ctx, mgr.GetRoleStore(), policyName)
 		if err != nil {
 			return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
+		}
+		// A config-file role that attaches a config-file policy does not use the stored one.
+		if e.iam != nil && e.iam.isStaticPolicy(policyName) {
+			roles = slices.DeleteFunc(roles, func(name string) bool {
+				role, err := mgr.GetRole(ctx, name)
+				return err == nil && role != nil && role.Source == integration.RoleSourceStaticConfig
+			})
 		}
 		if len(roles) > 0 {
 			return resp, &iamError{
@@ -1272,6 +1413,9 @@ func (e *EmbeddedIamApi) CreatePolicyVersion(ctx context.Context, values url.Val
 	if err != nil {
 		return resp, &iamError{Code: iam.ErrCodeMalformedPolicyDocumentException, Error: err}
 	}
+	if e.iam != nil && e.iam.isStaticPolicy(policyName) {
+		return resp, &iamError{Code: iam.ErrCodeUnmodifiableEntityException, Error: fmt.Errorf("policy %s is defined in a config file; change it there", policyName)}
+	}
 	existing, err := e.credentialManager.GetPolicy(ctx, policyName)
 	if err != nil {
 		return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
@@ -1348,50 +1492,36 @@ func iamPolicyArn(policyName string) string {
 	return fmt.Sprintf("arn:aws:iam:::policy/%s", policyName)
 }
 
-// getActions extracts actions from a policy document.
+// getActions returns the actions, like those that s3.configure gives to users, that stand
+// for an inline policy, and whether they stand for all of it. Requests are decided by the
+// policy itself where the store keeps it. No action stands for a Deny, so a policy with
+// one has none: they would allow what it denies.
 // S3 ARN format: arn:aws:s3:::bucket or arn:aws:s3:::bucket/path/*
 // res[5] contains the bucket and optional path after :::
-func (e *EmbeddedIamApi) getActions(policy *policy_engine.PolicyDocument) ([]string, error) {
-	var actions []string
-	// statements that no action stands for: the document decides on its own
-	hasVectorPolicy, allowsAnything := false, false
-
+func (e *EmbeddedIamApi) getActions(policy *policy_engine.PolicyDocument) (actions []string, complete bool) {
+	complete = true
 	for _, statement := range policy.Statement {
-		vectorOnly := len(statement.Action.Strings()) > 0
-		for _, action := range statement.Action.Strings() {
-			if !strings.HasPrefix(action, "s3vectors:") {
-				vectorOnly = false
-			}
-		}
-		if vectorOnly && (statement.Effect == policy_engine.PolicyEffectAllow || statement.Effect == policy_engine.PolicyEffectDeny) {
-			for _, resource := range statement.Resource.Strings() {
-				if resource == "*" || strings.HasPrefix(resource, "arn:aws:s3vectors:") {
-					hasVectorPolicy = true
-				}
-			}
-			continue
-		}
-
 		if statement.Effect != policy_engine.PolicyEffectAllow {
-			return nil, fmt.Errorf("not a valid effect: '%s'. Only 'Allow' is possible", statement.Effect)
+			return nil, false
+		}
+		if len(statement.NotResource.Strings()) > 0 {
+			complete = false
+			continue
 		}
 		for _, resource := range statement.Resource.Strings() {
 			resourcePath, ok := s3ResourcePath(resource)
 			if !ok {
+				complete = false
 				continue
 			}
 			for _, action := range statement.Action.Strings() {
-				if action == "*" {
-					allowsAnything = true
+				// No action stands for "*", for other services, or for many
+				// of S3, such as s3:CreateBucket.
+				s3Action, _ := strings.CutPrefix(action, "s3:")
+				statementAction := iamMapToStatementAction(s3Action)
+				if s3Action == action || statementAction == "" {
+					complete = false
 					continue
-				}
-				act := strings.Split(action, ":")
-				if len(act) != 2 || act[0] != "s3" {
-					continue
-				}
-				statementAction := iamMapToStatementAction(act[1])
-				if statementAction == "" {
-					return nil, fmt.Errorf("not a valid action: '%s'", act[1])
 				}
 
 				if resourcePath == "*" {
@@ -1420,11 +1550,7 @@ func (e *EmbeddedIamApi) getActions(policy *policy_engine.PolicyDocument) ([]str
 			}
 		}
 	}
-
-	if len(actions) == 0 && !hasVectorPolicy && !allowsAnything {
-		return nil, fmt.Errorf("no valid actions found in policy document")
-	}
-	return actions, nil
+	return actions, complete
 }
 
 // s3ResourcePath returns the bucket and path an S3 ARN names. AWS IAM treats a
@@ -1516,11 +1642,7 @@ func (e *EmbeddedIamApi) recomputeActions(ctx context.Context, userName, deleted
 		if doc == nil {
 			continue
 		}
-		actions, err := e.getActions(doc)
-		if err != nil {
-			glog.Warningf("recomputeActions: failed to parse inline policy %q for user %s: %v", name, userName, err)
-			continue
-		}
+		actions, _ := e.getActions(doc)
 		for _, a := range actions {
 			if !actionSet[a] {
 				actionSet[a] = true
@@ -1554,9 +1676,9 @@ func (e *EmbeddedIamApi) PutUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values 
 	if err != nil {
 		return resp, &iamError{Code: iam.ErrCodeMalformedPolicyDocumentException, Error: err}
 	}
-	actions, err := e.getActions(&policyDocument)
-	if err != nil {
-		return resp, &iamError{Code: iam.ErrCodeMalformedPolicyDocumentException, Error: err}
+	actions, complete := e.getActions(&policyDocument)
+	if !complete && (e.credentialManager == nil || !e.credentialManager.KeepsInlinePolicies()) {
+		return resp, &iamError{Code: iam.ErrCodeInvalidInputException, Error: credential.ErrPolicyNotKept}
 	}
 	glog.V(3).Infof("PutUserPolicy: actions=%v", actions)
 	for _, ident := range s3cfg.Identities {
@@ -3232,8 +3354,14 @@ func (iam *IdentityAccessManagement) authorizeIamActionOn(r *http.Request, ident
 		}
 		return s3err.ErrNone
 	}
+	return iam.verifyActionBeyondS3(r, identity, Action("iam:"+action), resource)
+}
+
+// verifyActionBeyondS3 is VerifyActionPermission for an action of IAM or STS. An
+// Admin action that stands for a policy with s3:* does not cover those.
+func (iam *IdentityAccessManagement) verifyActionBeyondS3(r *http.Request, identity *Identity, action Action, resource string) s3err.ErrorCode {
 	administers := func(admin *Identity) bool {
-		return admin.isAdmin() && !iam.adminFromPolicy(admin) || iam.evaluateIAMPolicies(r, admin, Action("iam:"+action), resource, "")
+		return admin.isAdmin() && !iam.adminFromPolicy(admin) || iam.evaluateIAMPolicies(r, admin, action, resource, "")
 	}
 	if identity.isAdmin() {
 		if administers(identity) {
@@ -3249,7 +3377,7 @@ func (iam *IdentityAccessManagement) authorizeIamActionOn(r *http.Request, ident
 			return s3err.ErrAccessDenied
 		}
 	}
-	return iam.VerifyActionPermission(r, identity, Action("iam:"+action), resource, "")
+	return iam.VerifyActionPermission(r, identity, action, resource, "")
 }
 
 // AuthIamManagement authenticates an IAM management request and authorizes the
@@ -3340,6 +3468,10 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 		}
 	}
 
+	if err := StaticUserError(e.credentialManager, action, values); err != nil {
+		return nil, &iamError{Code: iam.ErrCodeUnmodifiableEntityException, Error: err}
+	}
+
 	// OIDC provider actions don't operate on S3ApiConfiguration; dispatch
 	// before the unrelated config load + reload churn.
 	if response, iamErr, ok := e.dispatchOIDCProviderAction(ctx, values); ok {
@@ -3371,6 +3503,23 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 	glog.V(4).Infof("IAM ExecuteAction: %+v", iamlib.RedactSensitiveFormValues(values))
 	var response iamlib.RequestIDSetter
 	changed := true
+	// These run a handler that changes one user or one group, and store that record alone. A full
+	// save would also write back every other one as it was loaded, and remove those that another
+	// server has added since.
+	changeUser := func(userName string, handler func() *iamError) *iamError {
+		if !e.canPersistIdentity(skipPersist, userName) {
+			return handler()
+		}
+		changed = false
+		return e.changeIdentity(ctx, s3cfg, userName, handler)
+	}
+	changeGroup := func(handler func() *iamError) *iamError {
+		if e.credentialManager == nil || skipPersist {
+			return handler()
+		}
+		changed = false
+		return e.changeGroup(ctx, s3cfg, values.Get("GroupName"), handler)
+	}
 	switch values.Get("Action") {
 	case "ListUsers":
 		response = e.ListUsers(s3cfg, values)
@@ -3524,8 +3673,10 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 		}
 		// The policy document is already stored; what remains is the identity's recomputed
 		// Actions, written and propagated for that identity alone.
-		if err := persist(); err != nil {
-			return nil, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
+		if e.canPersistIdentity(skipPersist, userName) {
+			if err := e.persistInlineActions(ctx, userName, findIdentityByName(s3cfg, userName).Actions); err != nil {
+				return nil, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
+			}
 		}
 	case "GetUserPolicy":
 		var iamErr *iamError
@@ -3552,8 +3703,10 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 			return nil, iamErr
 		}
 		// Again, now for the other S3 servers: they read the policies when they get the identity.
-		if err := persist(); err != nil {
-			return nil, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
+		if e.canPersistIdentity(skipPersist, userName) {
+			if err := e.persistInlineActions(ctx, userName, nil); err != nil {
+				return nil, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
+			}
 		}
 	case "ListUserPolicies":
 		var iamErr *iamError
@@ -3563,15 +3716,17 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 		}
 		changed = false
 	case "TagUser":
-		var iamErr *iamError
-		response, iamErr = e.TagUser(s3cfg, values)
-		if iamErr != nil {
+		if iamErr := changeUser(values.Get("UserName"), func() (iamErr *iamError) {
+			response, iamErr = e.TagUser(s3cfg, values)
+			return iamErr
+		}); iamErr != nil {
 			return nil, iamErr
 		}
 	case "UntagUser":
-		var iamErr *iamError
-		response, iamErr = e.UntagUser(s3cfg, values)
-		if iamErr != nil {
+		if iamErr := changeUser(values.Get("UserName"), func() (iamErr *iamError) {
+			response, iamErr = e.UntagUser(s3cfg, values)
+			return iamErr
+		}); iamErr != nil {
 			return nil, iamErr
 		}
 	case "ListUserTags":
@@ -3653,44 +3808,46 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 		}
 		changed = false
 	case "SetUserStatus":
-		userName := values.Get("UserName")
-		var iamErr *iamError
-		response, iamErr = e.SetUserStatus(s3cfg, values)
-		if iamErr != nil {
+		if iamErr := changeUser(values.Get("UserName"), func() (iamErr *iamError) {
+			response, iamErr = e.SetUserStatus(s3cfg, values)
+			return iamErr
+		}); iamErr != nil {
 			return nil, iamErr
-		}
-		if e.canPersistIdentity(skipPersist, userName) {
-			if err := e.persistIdentity(ctx, s3cfg, userName); err != nil {
-				return nil, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
-			}
-			changed = false
 		}
 	case "UpdateAccessKey":
-		userName := values.Get("UserName")
-		var iamErr *iamError
-		response, iamErr = e.UpdateAccessKey(s3cfg, values)
-		if iamErr != nil {
+		if iamErr := changeUser(values.Get("UserName"), func() (iamErr *iamError) {
+			response, iamErr = e.UpdateAccessKey(s3cfg, values)
+			return iamErr
+		}); iamErr != nil {
 			return nil, iamErr
-		}
-		if e.canPersistIdentity(skipPersist, userName) {
-			if err := e.persistIdentity(ctx, s3cfg, userName); err != nil {
-				return nil, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
-			}
-			changed = false
 		}
 	// Service Account actions
 	case "CreateServiceAccount":
-		createdBy := values.Get("CreatedBy")
-		var iamErr *iamError
-		response, iamErr = e.CreateServiceAccount(s3cfg, values, createdBy)
-		if iamErr != nil {
+		if iamErr := changeUser(values.Get("ParentUser"), func() (iamErr *iamError) {
+			response, iamErr = e.CreateServiceAccount(s3cfg, values, values.Get("CreatedBy"))
+			return iamErr
+		}); iamErr != nil {
 			return nil, iamErr
 		}
+		if e.credentialManager != nil && !skipPersist {
+			if err := e.storeNewServiceAccount(ctx, s3cfg.ServiceAccounts[len(s3cfg.ServiceAccounts)-1]); err != nil {
+				return nil, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
+			}
+			changed = false
+		}
 	case "DeleteServiceAccount":
+		saId := values.Get("ServiceAccountId")
+		account := findServiceAccount(s3cfg, saId)
 		var iamErr *iamError
 		response, iamErr = e.DeleteServiceAccount(s3cfg, values)
 		if iamErr != nil {
 			return nil, iamErr
+		}
+		if e.credentialManager != nil && !skipPersist {
+			if err := e.deleteStoredServiceAccount(ctx, account); err != nil {
+				return nil, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
+			}
+			changed = false
 		}
 	case "ListServiceAccounts":
 		response = e.ListServiceAccounts(s3cfg, values)
@@ -3707,6 +3864,13 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 		response, iamErr = e.UpdateServiceAccount(s3cfg, values)
 		if iamErr != nil {
 			return nil, iamErr
+		}
+		if e.credentialManager != nil && !skipPersist {
+			account := findServiceAccount(s3cfg, values.Get("ServiceAccountId"))
+			if err := e.credentialManager.UpdateServiceAccount(ctx, account.Id, account); err != nil {
+				return nil, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
+			}
+			changed = false
 		}
 	// Group actions
 	case "CreateGroup":
@@ -3734,14 +3898,22 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 			changed = false
 		}
 	case "UpdateGroup":
-		var iamErr *iamError
-		response, iamErr = e.UpdateGroup(s3cfg, values)
-		if iamErr != nil {
+		update := func() (iamErr *iamError) {
+			response, iamErr = e.UpdateGroup(s3cfg, values)
+			return iamErr
+		}
+		groupName, newGroupName := values.Get("GroupName"), values.Get("NewGroupName")
+		if newGroupName == "" || newGroupName == groupName {
+			if iamErr := changeGroup(update); iamErr != nil {
+				return nil, iamErr
+			}
+			break
+		}
+		if iamErr := update(); iamErr != nil {
 			return nil, iamErr
 		}
 		// A rename moves the group's inline policies too, which a full save does not.
-		groupName, newGroupName := values.Get("GroupName"), values.Get("NewGroupName")
-		if newGroupName != "" && newGroupName != groupName && e.credentialManager != nil && !skipPersist {
+		if e.credentialManager != nil && !skipPersist {
 			if err := e.persistRenamedGroup(ctx, s3cfg, groupName, newGroupName); err != nil {
 				return nil, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
 			}
@@ -3758,27 +3930,31 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 		response = e.ListGroups(s3cfg, values)
 		changed = false
 	case "AddUserToGroup":
-		var iamErr *iamError
-		response, iamErr = e.AddUserToGroup(s3cfg, values)
-		if iamErr != nil {
+		if iamErr := changeGroup(func() (iamErr *iamError) {
+			response, iamErr = e.AddUserToGroup(s3cfg, values)
+			return iamErr
+		}); iamErr != nil {
 			return nil, iamErr
 		}
 	case "RemoveUserFromGroup":
-		var iamErr *iamError
-		response, iamErr = e.RemoveUserFromGroup(s3cfg, values)
-		if iamErr != nil {
+		if iamErr := changeGroup(func() (iamErr *iamError) {
+			response, iamErr = e.RemoveUserFromGroup(s3cfg, values)
+			return iamErr
+		}); iamErr != nil {
 			return nil, iamErr
 		}
 	case "AttachGroupPolicy":
-		var iamErr *iamError
-		response, iamErr = e.AttachGroupPolicy(ctx, s3cfg, values)
-		if iamErr != nil {
+		if iamErr := changeGroup(func() (iamErr *iamError) {
+			response, iamErr = e.AttachGroupPolicy(ctx, s3cfg, values)
+			return iamErr
+		}); iamErr != nil {
 			return nil, iamErr
 		}
 	case "DetachGroupPolicy":
-		var iamErr *iamError
-		response, iamErr = e.DetachGroupPolicy(s3cfg, values)
-		if iamErr != nil {
+		if iamErr := changeGroup(func() (iamErr *iamError) {
+			response, iamErr = e.DetachGroupPolicy(s3cfg, values)
+			return iamErr
+		}); iamErr != nil {
 			return nil, iamErr
 		}
 	case "ListAttachedGroupPolicies":
@@ -3826,22 +4002,6 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 		changed = false
 	default:
 		return nil, &iamError{Code: "InvalidAction", Error: fmt.Errorf("The action %s is not valid for this endpoint", values.Get("Action"))}
-	}
-	if changed && !skipPersist && e.credentialManager != nil {
-		// These change one record. A full save would also write back every other one as it was
-		// loaded, and remove those that another server has added since.
-		var err error
-		switch userName, groupName := values.Get("UserName"), values.Get("GroupName"); action {
-		case "TagUser", "UntagUser":
-			if e.canPersistIdentity(skipPersist, userName) {
-				err, changed = e.persistIdentity(ctx, s3cfg, userName), false
-			}
-		case "UpdateGroup", "AddUserToGroup", "RemoveUserFromGroup", "AttachGroupPolicy", "DetachGroupPolicy":
-			err, changed = e.persistGroup(ctx, s3cfg, groupName), false
-		}
-		if err != nil {
-			return nil, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
-		}
 	}
 	if changed {
 		if !skipPersist {

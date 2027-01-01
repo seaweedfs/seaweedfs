@@ -860,6 +860,14 @@ func (h *Handler) commitWithOptions(
 			return nil // nothing to commit
 		}
 
+		// Metadata a client supplied at create can declare another location. The
+		// catalog wants it to be the directory of the metadata file.
+		if state.MetadataLocation == "" {
+			if err := builder.SetLoc(absoluteIcebergPath(bucketName, dataPath)); err != nil {
+				return fmt.Errorf("set table location (attempt %d): %w", attempt, err)
+			}
+		}
+
 		newMeta, err := builder.Build()
 		if err != nil {
 			return fmt.Errorf("build metadata (attempt %d): %w", attempt, err)

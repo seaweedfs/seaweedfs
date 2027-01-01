@@ -3225,6 +3225,17 @@ fn range_content_range(r: HttpRange, total: i64) -> String {
     format!("bytes {}-{}/{}", r.start, r.start + r.length - 1, total)
 }
 
+/// The Content-Type of every part of a multipart/byteranges reply. The reply is
+/// built in memory, so a type longer than a needle can store, from the request
+/// or a chunk manifest, is not repeated for each range.
+fn byteranges_part_content_type(headers: &HeaderMap) -> &str {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| v.len() < 256)
+        .unwrap_or("application/octet-stream")
+}
+
 fn range_error_response(mut headers: HeaderMap, msg: &str) -> Response {
     // net/http.Error resets Content-Type and sets nosniff even when a
     // caller already set the object's MIME type.
@@ -3296,11 +3307,7 @@ fn handle_range_request_with(
     } else {
         // Multi-range: build multipart/byteranges response
         let boundary = "SeaweedFSBoundary";
-        let content_type = headers
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("application/octet-stream")
-            .to_string();
+        let content_type = byteranges_part_content_type(&headers).to_string();
 
         let mut body = Vec::new();
         for (i, r) in ranges.iter().enumerate() {
@@ -3439,11 +3446,7 @@ fn handle_range_request_from_source(
     }
 
     let boundary = "SeaweedFSBoundary";
-    let content_type = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/octet-stream")
-        .to_string();
+    let content_type = byteranges_part_content_type(&headers).to_string();
 
     let mut body = Vec::new();
     for (i, r) in ranges.iter().enumerate() {
@@ -7874,6 +7877,15 @@ pub(crate) mod tests {
         assert_eq!(err.reason, ReplicationFailure::ServerError);
     }
 
+    /// An address that refuses connections. It is bound but not listening, so
+    /// no other server gets the port while the socket is kept.
+    fn refusing_addr() -> (tokio::net::TcpSocket, std::net::SocketAddr) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = socket.local_addr().unwrap();
+        (socket, addr)
+    }
+
     /// Tests run in parallel, so a counter can only be checked to have moved.
     #[tokio::test]
     async fn test_replications_are_counted() {
@@ -7881,9 +7893,7 @@ pub(crate) mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let up = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let down = closed.local_addr().unwrap();
-        drop(closed);
+        let (_down_socket, down) = refusing_addr();
 
         for (peer, method, operation, result) in [
             (up, Method::POST, "write", "success"),
@@ -9168,10 +9178,8 @@ pub(crate) mod tests {
             tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             addr.to_string()
         }
-        let down = {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            listener.local_addr().unwrap().to_string()
-        };
+        let (_down_socket, down) = refusing_addr();
+        let down = down.to_string();
         // a server without volume 3
         let moved = serve(super::super::volume_server::build_public_router(
             streaming_test_state(),
@@ -11520,9 +11528,7 @@ pub(crate) mod tests {
     /// silence: the next write is a probe again.
     #[tokio::test]
     async fn http_replicated_write_does_not_mark_a_refused_connection() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let peer = listener.local_addr().unwrap();
-        drop(listener);
+        let (_peer_socket, peer) = refusing_addr();
         let tmp = tempfile::TempDir::new().unwrap();
         let pace = UploadPace::new(true);
         let state = replicated_test_state(&tmp, peer, pace).await;
@@ -11885,10 +11891,7 @@ pub(crate) mod tests {
     /// not answer, the read waits here: this server has the file.
     #[tokio::test]
     async fn download_limit_waits_when_no_replica_answers() {
-        let down = {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            listener.local_addr().unwrap()
-        };
+        let (_down_socket, down) = refusing_addr();
         let tmp = tempfile::TempDir::new().unwrap();
         // the master lists this server and `down`
         let mut state = replicated_test_state(&tmp, down, UploadPace::default()).await;
@@ -13868,6 +13871,45 @@ pub(crate) mod tests {
         assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE);
         assert_eq!(headers["Content-Range"], "bytes */24");
         assert_eq!(fetched(), [0, 0, 0]);
+    }
+
+    /// A long Content-Type, asked for by the client or named by a manifest, is
+    /// not repeated in every part of a multi-range reply.
+    #[tokio::test]
+    async fn test_multi_range_parts_do_not_repeat_a_long_content_type() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let data = vec![b'x'; 1000];
+        let long = format!("a/{}", "b".repeat(4096));
+        let plain = put_test_needle(&state, 0x6e7a_0911, &data);
+        let gz = try_gzip_data(&data).unwrap();
+        let gzipped = put_test_needle_with(&state, 0x6e7a_0912, &gz, |n| n.set_is_compressed());
+        let manifest = |mime: &str| {
+            format!(
+                r#"{{"mime":"{mime}","size":1000,"chunks":[{{"fid":"{}","offset":0,"size":1000}}]}}"#,
+                &plain[1..]
+            )
+        };
+        let short_mime = put_manifest(&state, 0x6e7a_0913, &manifest("text/plain"));
+        let long_mime = put_manifest(&state, 0x6e7a_0914, &manifest(&long));
+        let range = format!("bytes={}", vec!["0-0"; 300].join(","));
+
+        let asked = |path: &str, ty: &str| format!("{path}?response-content-type={ty}");
+        for (path, part_type) in [
+            (asked(&plain, "text/css"), "text/css"),
+            (asked(&plain, &long), "application/octet-stream"),
+            (asked(&gzipped, &long), "application/octet-stream"),
+            (short_mime, "text/plain"),
+            (long_mime, "application/octet-stream"),
+        ] {
+            let (status, _, body) =
+                send_read(&state, Method::GET, &path, Some(range.as_bytes())).await;
+            assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+            assert!(body.len() < 300 * 200, "{} bytes", body.len());
+            let body = String::from_utf8(body).unwrap();
+            let part = format!("Content-Type: {part_type}\r\nContent-Range: bytes 0-0/1000\r\n");
+            assert_eq!(body.matches(&part).count(), 300);
+        }
     }
 
     /// Ranges served from fetched chunks read what assembly would: clamped

@@ -168,7 +168,7 @@ func loadCurrentMetadata(ctx context.Context, client filer_pb.SeaweedFilerClient
 
 // metadataFileMaxBytes bounds the chunked read a location-only record may
 // trigger: the location comes from the catalog record and can name any file
-// in the bucket, not only ones a commit wrote. Inline content is exempt —
+// of the table, not only ones a commit wrote. Inline content is exempt —
 // the REST load path accepts it unbounded and the lookup already holds it in
 // memory, so refusing it would only strand a table that loads fine.
 var metadataFileMaxBytes int64 = 64 << 20
@@ -232,27 +232,55 @@ func isFilerNotFound(err error) bool {
 	return errors.Is(err, filer_pb.ErrNotFound) || status.Code(err) == codes.NotFound
 }
 
+// errOutsideTable is the answer for a reference to a file that is not below
+// the table's directory.
+var errOutsideTable = errors.New("outside the table's directory")
+
 // lookupResolvedEntry returns the entry and filer path holding an
-// Iceberg-style reference under the verbatim-first rule.
+// Iceberg-style reference under the verbatim-first rule. Only files below
+// dataPath are looked up, whichever spelling names them: the references are
+// the table writer's, the read is the worker's.
 func lookupResolvedEntry(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName, dataPath, icebergPath string) (*filer_pb.Entry, string, error) {
 	fullPath, err := icebergFilerPath(bucketName, dataPath, icebergPath)
 	if err != nil {
 		return nil, "", err
 	}
-	resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
-		Directory: path.Dir(fullPath),
-		Name:      path.Base(fullPath),
-	})
-	if err == nil {
-		return resp.Entry, fullPath, nil
-	}
-	if !isFilerNotFound(err) {
-		return nil, "", err
+	if belowTable(bucketName, dataPath, fullPath) {
+		resp, lookupErr := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
+			Directory: path.Dir(fullPath),
+			Name:      path.Base(fullPath),
+		})
+		if lookupErr == nil {
+			return resp.Entry, fullPath, nil
+		}
+		if !isFilerNotFound(lookupErr) {
+			return nil, "", lookupErr
+		}
+		err = lookupErr
+	} else {
+		err = fmt.Errorf("%s: %w", icebergPath, errOutsideTable)
 	}
 	if decoded, decErr := url.PathUnescape(icebergPath); decErr == nil && decoded != icebergPath {
 		return lookupResolvedEntry(ctx, client, bucketName, dataPath, decoded)
 	}
 	return nil, "", err
+}
+
+func belowTable(bucketName, dataPath, filerPath string) bool {
+	return strings.HasPrefix(filerPath, path.Join(s3tables.TablesPath, bucketName, dataPath)+"/")
+}
+
+// outsideTable reports whether lookupResolvedEntry would refuse every spelling
+// of a reference.
+func outsideTable(bucketName, dataPath, icebergPath string) bool {
+	spellings := map[string]struct{}{}
+	addFilerPathSpellings(spellings, bucketName, dataPath, icebergPath)
+	for filerPath := range spellings {
+		if belowTable(bucketName, dataPath, filerPath) {
+			return false
+		}
+	}
+	return true
 }
 
 // addFilerPathSpellings records every filer path lookupResolvedEntry can

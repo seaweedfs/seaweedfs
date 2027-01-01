@@ -36,6 +36,8 @@ func (k RowKey) Args(extra ...interface{}) []interface{} {
 
 // SqlGenerator returns each statement together with its arguments.
 type SqlGenerator interface {
+	// GetSqlInsert leaves a row that has the key's hash and name but another
+	// directory as it is, and affects no row then or fails.
 	GetSqlInsert(tableName string, key RowKey, meta []byte) (string, []interface{})
 	GetSqlUpdate(tableName string, key RowKey, meta []byte) (string, []interface{})
 	GetSqlFind(tableName string, key RowKey) (string, []interface{})
@@ -85,6 +87,7 @@ type AbstractSqlStore struct {
 }
 
 var _ filer.BucketAware = (*AbstractSqlStore)(nil)
+var _ filer.BucketForgetter = (*AbstractSqlStore)(nil)
 
 func (store *AbstractSqlStore) CanDropWholeBucket() bool {
 	return store.SupportBucketTable && !store.SkipDDL
@@ -120,6 +123,12 @@ func (store *AbstractSqlStore) OnBucketDeletion(bucket string) {
 	if store.dbs == nil {
 		return
 	}
+	delete(store.dbs, bucket)
+}
+
+func (store *AbstractSqlStore) ForgetBucket(bucket string) {
+	store.dbsLock.Lock()
+	defer store.dbsLock.Unlock()
 	delete(store.dbs, bucket)
 }
 
@@ -392,8 +401,7 @@ func (store *AbstractSqlStore) InsertEntry(ctx context.Context, entry *filer.Ent
 			return fmt.Errorf("%s %s: %w", sqlInsert, entry.FullPath, err)
 		}
 
-		_, err = res.RowsAffected()
-		if err != nil {
+		if err = checkStored(ctx, db, store.SqlGenerator, bucket, key, res); err != nil {
 			return fmt.Errorf("%s %s but no rows affected: %w", sqlInsert, entry.FullPath, err)
 		}
 
@@ -407,6 +415,21 @@ func (store *AbstractSqlStore) InsertEntry(ctx context.Context, entry *filer.Ent
 		return util.RetryUntil("InsertEntry", doInsert, store.RetryableErrorCallback)
 	}
 	return doInsert()
+}
+
+// checkStored returns ErrRowOfAnotherDirectory if a write that affected no row
+// found the key taken. MySQL also counts no row when the value was the same.
+func checkStored(ctx context.Context, db TxOrDB, gen SqlGenerator, table string, key RowKey, res sql.Result) error {
+	if affected, err := res.RowsAffected(); err != nil || affected > 0 {
+		return err
+	}
+	sqlText, args := gen.GetSqlFind(table, key)
+	var found int
+	err := db.QueryRowContext(ctx, "SELECT 1 FROM ("+sqlText+") AS t", args...).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrRowOfAnotherDirectory
+	}
+	return err
 }
 
 func (store *AbstractSqlStore) UpdateEntry(ctx context.Context, entry *filer.Entry) (err error) {
@@ -670,6 +693,10 @@ func (store *AbstractSqlStore) Shutdown() {
 		store.ScanDB.Close()
 	}
 }
+
+// ErrRowOfAnotherDirectory refuses a write whose row key, the hash of the
+// directory and the name, belongs to an entry of another directory.
+var ErrRowOfAnotherDirectory = errors.New("the row key belongs to another directory")
 
 // ErrInvalidBucketName refuses a path below a folder of /buckets whose name
 // cannot be a bucket: there is no table for it, so nothing is stored there.

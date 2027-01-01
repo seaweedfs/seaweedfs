@@ -193,7 +193,7 @@ func (engine *PolicyEngine) evaluateCompiledPolicy(policy *CompiledPolicy, args 
 
 // matchesDynamicPatterns checks if a value matches any of the dynamic patterns after variable substitution
 func (engine *PolicyEngine) matchesDynamicPatterns(patterns []string, value string, args *PolicyEvaluationArgs) bool {
-	expand := func(v string) string { return SubstituteVariables(v, args.Conditions, args.Claims) }
+	expand := policyVariableLookup(args.Conditions, args.Claims)
 	for _, pattern := range patterns {
 		if wildcard.MatchesExpandedWildcard(pattern, PolicyVariableRegex, expand, value, false) {
 			return true
@@ -240,27 +240,20 @@ func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *Pol
 	hasResource := len(stmt.ResourcePatterns) > 0 || len(stmt.DynamicResourcePatterns) > 0
 	hasNotResource := len(stmt.NotResourcePatterns) > 0 || len(stmt.DynamicNotResourcePatterns) > 0
 	if hasResource {
-		matchedResource := engine.matchesPatterns(stmt.ResourcePatterns, args.Resource)
-		if !matchedResource {
-			matchedResource = engine.matchesDynamicPatterns(stmt.DynamicResourcePatterns, args.Resource, args)
-		}
+		matchedResource := MatchesResourceARN(args.Resource, func(resource string) bool {
+			return engine.matchesPatterns(stmt.ResourcePatterns, resource) ||
+				engine.matchesDynamicPatterns(stmt.DynamicResourcePatterns, resource, args)
+		})
 		if !matchedResource {
 			return false
 		}
 	}
 
 	if hasNotResource {
-		matchedNotResource := false
-		for _, matcher := range stmt.NotResourceMatchers {
-			if matcher.Match(args.Resource) {
-				matchedNotResource = true
-				break
-			}
-		}
-
-		if !matchedNotResource {
-			matchedNotResource = engine.matchesDynamicPatterns(stmt.DynamicNotResourcePatterns, args.Resource, args)
-		}
+		matchedNotResource := MatchesResourceARN(args.Resource, func(resource string) bool {
+			return engine.matchesPatterns(stmt.NotResourcePatterns, resource) ||
+				engine.matchesDynamicPatterns(stmt.DynamicNotResourcePatterns, resource, args)
+		})
 		if !matchedNotResource && stmt.Statement.Effect == PolicyEffectAllow {
 			matchedNotResource = hasUnresolvedVariable(stmt.DynamicNotResourcePatterns, args)
 		}
@@ -344,7 +337,12 @@ func IsEscapedCharacter(variable string) bool {
 //   - JWT claims (jwt:preferred_username, jwt:sub, jwt:*)
 //   - LDAP claims (ldap:username, ldap:dn, ldap:*)
 func SubstituteVariables(pattern string, context map[string][]string, claims map[string]interface{}) string {
-	result := PolicyVariableRegex.ReplaceAllStringFunc(pattern, func(match string) string {
+	return PolicyVariableRegex.ReplaceAllStringFunc(pattern, policyVariableLookup(context, claims))
+}
+
+// policyVariableLookup returns the function that gives the value of one ${variable}.
+func policyVariableLookup(context map[string][]string, claims map[string]interface{}) func(string) string {
+	return func(match string) string {
 		// match is like "${aws:username}"
 		// extract variable name "aws:username"
 		variable := match[2 : len(match)-1]
@@ -422,8 +420,7 @@ func SubstituteVariables(pattern string, context map[string][]string, claims map
 
 		// Variable not found, leave as-is to avoid unexpected matching
 		return match
-	})
-	return result
+	}
 }
 
 // ExtractPrincipalVariables extracts policy variables from a principal ARN
@@ -484,25 +481,11 @@ func ExtractPrincipalVariables(principal string) map[string][]string {
 	return vars
 }
 
-// ExtractConditionValuesFromRequest extracts condition values from HTTP request
+// ExtractConditionValuesFromRequest extracts condition values from HTTP request.
+// Only the caller knows whether it is a listing, so it adds the keys of those.
 func (engine *PolicyEngine) ExtractConditionValuesFromRequest(r *http.Request) map[string][]string {
 	values := RequestConditionValues(r)
 	values["aws:SourceIp"] = []string{engine.extractSourceIP(r)}
-
-	// S3 bucket-level conditions
-	if delimiter := r.URL.Query().Get("delimiter"); delimiter != "" {
-		values["s3:delimiter"] = []string{delimiter}
-	}
-
-	if prefix := r.URL.Query().Get("prefix"); prefix != "" {
-		values["s3:prefix"] = []string{prefix}
-	}
-
-	// Multipart listings use max-uploads, so max-keys cannot constrain them.
-	if maxKeys := r.URL.Query().Get("max-keys"); maxKeys != "" && !r.URL.Query().Has("uploads") {
-		values["s3:max-keys"] = []string{maxKeys}
-	}
-
 	return values
 }
 
@@ -580,11 +563,14 @@ func WithRequestVersionId(ctx context.Context, versionId string) context.Context
 }
 
 // RequestVersionId returns the object version that the request is for. The
-// uploads, and what reads or aborts an open one, ignore a versionId in the
-// query, which must not satisfy a policy.
+// uploads, what reads or aborts an open one, and requests for a bucket ignore a
+// versionId in the query, which must not satisfy a policy.
 func RequestVersionId(r *http.Request) string {
 	if versionId, ok := r.Context().Value(requestVersionIdKey{}).(string); ok {
 		return versionId
+	}
+	if !namesObject(r) {
+		return ""
 	}
 	query := r.URL.Query()
 	switch r.Method {
@@ -656,10 +642,15 @@ func RequestConditionValues(r *http.Request) map[string][]string {
 	values["s3:RequestMethod"] = []string{r.Method}
 
 	// Extract custom headers with s3: prefix for AWS-compatible condition keys
+	used := usedHeaders(r)
 	for key, headerValues := range r.Header {
 		lowerKey := strings.ToLower(key)
-		if strings.HasPrefix(lowerKey, "x-amz-") {
-			if IsGrantConditionKey("s3:" + lowerKey) {
+		if strings.HasPrefix(lowerKey, "x-amz-") && used(lowerKey) {
+			isGrant := IsGrantConditionKey("s3:" + lowerKey)
+			if (isGrant || lowerKey == "x-amz-acl") && strings.Join(headerValues, "") == "" {
+				continue // sets no ACL
+			}
+			if isGrant {
 				// The same grantees can be written in several ways, on one line or more.
 				headerValues = []string{CanonicalGrants(strings.Join(headerValues, ","))}
 			}
@@ -670,7 +661,7 @@ func RequestConditionValues(r *http.Request) map[string][]string {
 	// The copy source is compared as the object that is copied. A client can
 	// write it with or without a leading slash, percent-encoded or not, and
 	// with a version.
-	if source := r.Header.Get("X-Amz-Copy-Source"); source != "" {
+	if source := r.Header.Get("X-Amz-Copy-Source"); source != "" && copiesObject(r) {
 		bucket, object, versionId := s3_constants.ParseCopySource(source)
 		values[CopySourceKey] = []string{bucket + "/" + object}
 		values[CopySourceHeaderKey] = r.Header.Values("X-Amz-Copy-Source")
@@ -742,7 +733,7 @@ func RequestObjectTags(r *http.Request) map[string]string {
 // X-Amz-Tagging header on the object: PutObject, a mount SSE-S3 write, a
 // copy under X-Amz-Tagging-Directive: REPLACE, and CreateMultipartUpload do.
 func storesRequestObjectTags(r *http.Request) bool {
-	if r.Method == http.MethodPost && r.URL.Query().Has(s3_constants.MountSSES3CollectionQuery) {
+	if writesForMount(r) {
 		return true
 	}
 	if r.Method == http.MethodPut && r.Header.Get("X-Amz-Copy-Source") != "" &&
@@ -754,31 +745,114 @@ func storesRequestObjectTags(r *http.Request) bool {
 
 // storesObjectHeaders reports whether the request's handler saves the headers
 // about the object on it: PutObject, CopyObject and CreateMultipartUpload do;
-// every other operation — reads, deletes, part uploads, completion, tagging
-// subresources — does not.
+// every other operation — reads, deletes, part uploads, completion,
+// subresources, those on a bucket — does not.
 func storesObjectHeaders(r *http.Request) bool {
 	query := r.URL.Query()
 	if r.Method == http.MethodPost {
 		return query.Has("uploads") && !query.Has("uploadId")
 	}
-	if r.Method != http.MethodPut {
+	if r.Method != http.MethodPut || !namesObject(r) {
 		return false
 	}
-	// A numeric partNumber together with uploadId routes to the part
-	// handlers — with or without a copy source — which never read these
-	// headers.
-	if query.Has("partNumber") && query.Has("uploadId") && isDigits(query.Get("partNumber")) {
+	if uploadsPart(r) || objectSubresource(r) != "" {
 		return false
 	}
-	// The PUT subresources route before CopyObject and never read them; any
-	// other query key — presign parameters included — still reaches the object
-	// PUT handlers.
+	return r.Header.Get("X-Amz-Copy-Source") != "" || (!query.Has("partNumber") && !query.Has("uploadId"))
+}
+
+// objectSubresource returns the subresource that a PUT of an object is for, if any.
+// The order is that of the routes: parts come first, then these, then CopyObject and
+// PutObject, which any other query key, presign parameters included, still reaches.
+func objectSubresource(r *http.Request) string {
+	if r.Method != http.MethodPut || !namesObject(r) || uploadsPart(r) {
+		return ""
+	}
+	query := r.URL.Query()
 	for _, subresource := range []string{"tagging", "renameObject", "acl", "retention", "legal-hold"} {
 		if query.Has(subresource) {
+			return subresource
+		}
+	}
+	return ""
+}
+
+// writesForMount reports whether r is a mount SSE-S3 write, a PutObject sent as POST.
+func writesForMount(r *http.Request) bool {
+	return r.Method == http.MethodPost && r.URL.Query().Has(s3_constants.MountSSES3CollectionQuery)
+}
+
+// uploadsPart reports whether r is for UploadPart or UploadPartCopy, which read
+// no headers about the object but a customer key.
+func uploadsPart(r *http.Request) bool {
+	query := r.URL.Query()
+	return r.Method == http.MethodPut && namesObject(r) && query.Has("uploadId") && isDigits(query.Get("partNumber"))
+}
+
+// copiesObject reports whether r is for an operation that reads X-Amz-Copy-Source.
+func copiesObject(r *http.Request) bool {
+	return r.Method == http.MethodPut && namesObject(r) && r.Header.Get("X-Amz-Copy-Source") != "" && objectSubresource(r) == ""
+}
+
+// createsBucket reports whether r is for CreateBucket, whose handler refuses any
+// query but signatures and the "x-" parameters that S3 ignores.
+func createsBucket(r *http.Request) bool {
+	if r.Method != http.MethodPut || namesObject(r) {
+		return false
+	}
+	for key := range r.URL.Query() {
+		switch {
+		case key == "AWSAccessKeyId", key == "Signature", key == "Expires", strings.HasPrefix(strings.ToLower(key), "x-"):
+		default:
 			return false
 		}
 	}
-	return r.Header.Get("X-Amz-Copy-Source") != "" || (!query.Has("partNumber") && !query.Has("uploadId"))
+	return true
+}
+
+// setsACL reports whether the ACL headers have an effect on r.
+func setsACL(r *http.Request) bool {
+	return storesObjectHeaders(r) || writesForMount(r) || createsBucket(r) || objectSubresource(r) == "acl" ||
+		r.Method == http.MethodPut && !namesObject(r) && r.URL.Query().Has("acl")
+}
+
+// namesObject reports whether r is for an object, by its route or, if it did not
+// come through the router, by its path.
+func namesObject(r *http.Request) bool {
+	bucket, object := s3_constants.GetBucketAndObject(r)
+	if bucket == "" {
+		_, object, _ = strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
+	}
+	return object != "" && object != "/"
+}
+
+// usedHeaders returns whether the operation that r is for uses an x-amz- header. A
+// client can send it with any other one too, where it must not satisfy a policy.
+// Headers that no condition key of S3 is about always count. What the operation is
+// takes a parse of the query, so it is found out once for all headers.
+func usedHeaders(r *http.Request) func(lowerKey string) bool {
+	stores := sync.OnceValue(func() bool { return storesObjectHeaders(r) || writesForMount(r) })
+	takesKey := sync.OnceValue(func() bool { return stores() || uploadsPart(r) })
+	acl := sync.OnceValue(func() bool { return setsACL(r) })
+	creates := sync.OnceValue(func() bool { return createsBucket(r) })
+	copies := sync.OnceValue(func() bool { return copiesObject(r) })
+	return func(lowerKey string) bool {
+		switch {
+		case lowerKey == "x-amz-acl", IsGrantConditionKey("s3:" + lowerKey):
+			return acl()
+		case lowerKey == "x-amz-object-ownership", lowerKey == "x-amz-bucket-object-lock-enabled":
+			return creates()
+		case lowerKey == "x-amz-metadata-directive", lowerKey == "x-amz-tagging-directive", strings.HasPrefix(lowerKey, "x-amz-copy-source"):
+			return copies()
+		case strings.HasPrefix(lowerKey, "x-amz-server-side-encryption-customer-"):
+			return takesKey()
+		case lowerKey == "x-amz-storage-class", lowerKey == "x-amz-tagging", lowerKey == "x-amz-website-redirect-location",
+			strings.HasPrefix(lowerKey, "x-amz-server-side-encryption"), strings.HasPrefix(lowerKey, "x-amz-object-lock-"),
+			strings.HasPrefix(lowerKey, "x-amz-meta-"):
+			return stores()
+		}
+		return true
+	}
 }
 
 // isDigits reports whether s is non-empty and all ASCII digits, matching the

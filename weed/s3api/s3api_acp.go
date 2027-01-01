@@ -36,6 +36,12 @@ func (s3a *S3ApiServer) ownerAccountId(r *http.Request) string {
 	return accountId
 }
 
+// isFormerOwner reports whether earlier versions recorded the caller as ownerId.
+func isFormerOwner(r *http.Request, ownerId string) bool {
+	identity, _ := s3_constants.GetIdentityFromContext(r).(*Identity)
+	return identity != nil && ownerId != "" && ownerId == identity.formerOwnerID
+}
+
 func (s3a *S3ApiServer) checkAccessByOwnership(r *http.Request, bucket string) s3err.ErrorCode {
 	metadata, errCode := s3a.bucketRegistry.GetBucketMetadata(bucket)
 	if errCode != s3err.ErrNone {
@@ -50,7 +56,7 @@ func (s3a *S3ApiServer) checkAccessByOwnership(r *http.Request, bucket string) s
 		return s3err.ErrNone
 	}
 	accountId := getAccountId(r)
-	if metadata.Owner != nil && metadata.Owner.ID != nil && accountId == *metadata.Owner.ID {
+	if metadata.Owner != nil && metadata.Owner.ID != nil && (accountId == *metadata.Owner.ID || isFormerOwner(r, *metadata.Owner.ID)) {
 		return s3err.ErrNone
 	}
 	return s3err.ErrAccessDenied

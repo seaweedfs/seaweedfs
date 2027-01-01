@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -473,6 +474,23 @@ func TestRenameKeepsASourceWrittenMeanwhile(t *testing.T) {
 	}
 }
 
+// The copy a rename makes beside nested keys is a file of its own, not a name of the
+// source's hard link.
+func TestRenameBesideNestedKeysLeavesTheHardLink(t *testing.T) {
+	filer := newStampingFiler(t)
+	s3a := newPutTestServer(t, startFakeFiler(t, filer))
+	filer.entries["/buckets/b/src"] = &filer_pb.Entry{Name: "src", Attributes: &filer_pb.FuseAttributes{FileSize: 6}, Content: []byte("linked"),
+		HardLinkId: []byte("0123456789abcdef\x01"), HardLinkCounter: 2}
+	filer.entries["/buckets/b/dst"] = &filer_pb.Entry{Name: "dst", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}
+
+	require.Equal(t, http.StatusOK, renameObject(s3a, "src", "dst"))
+	require.NotContains(t, filer.entries, "/buckets/b/src")
+	dst := filer.entries["/buckets/b/dst"]
+	require.Equal(t, "linked", string(dst.Content))
+	require.Empty(t, dst.HardLinkId)
+	require.Zero(t, dst.HardLinkCounter)
+}
+
 // An object whose body is only on the remote has nothing to copy to the new key. One
 // that is cached is copied, and the new key has no remote object yet.
 func TestRenameBesideNestedKeysInARemoteMount(t *testing.T) {
@@ -562,5 +580,38 @@ func TestRenameObjectRefusedByTheStorageRule(t *testing.T) {
 		if got != tc.want {
 			t.Errorf("rename refused with %v: %v, want %v", tc.refused, s3err.GetAPIError(got).Code, s3err.GetAPIError(tc.want).Code)
 		}
+	}
+}
+
+// nestedKeyFiler gets a key nested under the source or the destination of a rename
+// before the rename arrives.
+type nestedKeyFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	underSource bool
+	renames     atomic.Int32
+}
+
+func (f *nestedKeyFiler) AtomicRenameEntry(_ context.Context, req *filer_pb.AtomicRenameEntryRequest) (*filer_pb.AtomicRenameEntryResponse, error) {
+	f.renames.Add(1)
+	if !f.underSource {
+		return nil, fmt.Errorf("move error: %s/%s: %w", req.NewDirectory, req.NewName, filer_pb.ErrExistingIsDirectory)
+	}
+	if req.FailIfSourceIsDirectory {
+		return nil, status.Errorf(codes.FailedPrecondition, "%s/%s: %v", req.OldDirectory, req.OldName, filer_pb.ErrExistingIsDirectory)
+	}
+	return &filer_pb.AtomicRenameEntryResponse{}, nil
+}
+
+// A rename moves one object. It is not made when a key was nested under either of
+// its keys in the meantime, and another filer, which may not know yet, is not asked.
+func TestRenameObjectConflictsWithANewNestedKey(t *testing.T) {
+	for _, underSource := range []bool{true, false} {
+		t.Run(fmt.Sprintf("underSource=%v", underSource), func(t *testing.T) {
+			first, second := &nestedKeyFiler{underSource: underSource}, &nestedKeyFiler{underSource: underSource}
+			s3a := newPutTestServer(t, startFakeFiler(t, first), startFakeFiler(t, second))
+			got := s3a.renameObjectEntry(t.Context(), "b", "src", "dst", &filer_pb.Entry{Name: "src"}, nil)
+			assert.Equal(t, s3err.ErrConditionalRequestConflict, got)
+			assert.EqualValues(t, 1, first.renames.Load()+second.renames.Load())
+		})
 	}
 }

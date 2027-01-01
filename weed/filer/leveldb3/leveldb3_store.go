@@ -349,7 +349,14 @@ func (store *LevelDB3Store) closeUnusedBucketsOver(limit int) {
 	}
 }
 
-func (store *LevelDB3Store) closeDB(bucket string) {
+// dropDB takes the folder of a bucket away while no other request can open it, as
+// that one would keep a db without files. Removing the files can take long.
+func (store *LevelDB3Store) dropDB(bucket string) {
+	if !isBucketFolder(bucket) { // just to make sure
+		return
+	}
+	dir, old := filepath.Join(store.dir, bucket), filepath.Join(store.dir, oldCopyPrefix+bucket)
+	defer os.RemoveAll(old)
 
 	store.dbsLock.Lock()
 	defer store.dbsLock.Unlock()
@@ -358,7 +365,9 @@ func (store *LevelDB3Store) closeDB(bucket string) {
 		db.Close()
 		delete(store.dbs, bucket)
 	}
-
+	if err := os.Rename(dir, old); err != nil {
+		os.RemoveAll(dir)
+	}
 }
 
 func (store *LevelDB3Store) InsertEntry(ctx context.Context, entry *filer.Entry) (err error) {
@@ -485,10 +494,7 @@ func (store *LevelDB3Store) DeleteFolderChildren(ctx context.Context, fullpath w
 	}
 
 	if bucket != DEFAULT && shortPath == "/" {
-		store.closeDB(bucket)
-		if bucket != "" { // just to make sure
-			os.RemoveAll(store.dir + "/" + bucket)
-		}
+		store.dropDB(bucket)
 		return nil
 	}
 

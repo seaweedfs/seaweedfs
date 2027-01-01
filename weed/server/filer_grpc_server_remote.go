@@ -347,8 +347,8 @@ func (fs *FilerServer) cacheRemoteObjectOnce(ctx context.Context, req *filer_pb.
 			switch followErr := fs.followRemoteObject(ctx, lockPath, entry, storageConf, remoteLocation); {
 			case followErr == nil:
 				return nil, errRemoteEntryFollowed
-			case errors.Is(followErr, remote_storage.ErrRemoteObjectNotFound):
-				err = followErr // deleted by now
+			case errors.Is(followErr, remote_storage.ErrRemoteObjectNotFound), errors.Is(followErr, filer_pb.ErrNotFound):
+				err = followErr // deleted by now, or overwritten for good
 			default:
 				err = fmt.Errorf("%w, and its entry does not follow: %v", err, followErr)
 			}
@@ -500,6 +500,11 @@ func IsPermanentCacheError(err error) bool {
 func (fs *FilerServer) followRemoteObject(ctx context.Context, p util.FullPath, fetched *filer.Entry, storageConf *remote_pb.RemoteConf, remoteLocation *remote_pb.RemoteStorageLocation) error {
 	if !isPrunableRemoteEntry(fetched) || fetched.FileSize != uint64(fetched.Remote.RemoteSize) || len(fetched.Extended[filer.ExtRemoteRenameSourceKey]) > 0 {
 		return errors.New("it is more than a view of the object")
+	}
+	if versioned, err := fs.filer.HasVersions(ctx, p); err != nil {
+		return err
+	} else if versioned {
+		return fmt.Errorf("a version of %s has taken its remote object: %w", p, filer_pb.ErrNotFound)
 	}
 	client, err := BuildGuardedRemoteStorageClient(ctx, storageConf, fs.option.AllowUntrustedRemoteEndpoints)
 	if err != nil {

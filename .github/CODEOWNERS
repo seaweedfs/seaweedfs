@@ -1,0 +1,2 @@
+# Owners of one path go on one line: with several matching lines, only the last counts.
+/seaweed-block/ @pingqiu @chrislusf

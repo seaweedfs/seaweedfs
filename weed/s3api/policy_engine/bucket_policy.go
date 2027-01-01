@@ -7,7 +7,8 @@ import (
 
 // MaxBucketPolicySize mirrors AWS S3's 20 KB bucket-policy limit, enforced
 // by both writers (the S3 gateway's PutBucketPolicy and the admin UI) so
-// neither surface can store a document the other refuses to manage.
+// neither surface can store a document the other refuses to manage. Table and
+// vector bucket policies have the same limit.
 const MaxBucketPolicySize = 20 * 1024
 
 // ValidateBucketPolicy performs bucket-specific policy validation, on top of

@@ -1,14 +1,14 @@
 package s3api
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"maps"
 	"net/http"
-	"slices"
-	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -171,7 +171,7 @@ func (bpe *BucketPolicyEngine) EvaluatePolicy(bucket, object, action, principal 
 	if r != nil {
 		args.OriginalGrantConditions = policy_engine.OriginalGrantConditionsFromRequest(r)
 		args.Conditions = bpe.engine.ExtractConditionValuesFromRequest(r)
-		addEmptyListPrefix(args.Conditions, r, Action(action))
+		addListingConditions(args.Conditions, r, Action(action))
 		maps.Copy(args.Conditions, conditionalWriteKeys(r, s3Action))
 		addUploadConditions(args.Conditions, r, s3Action, bucket, object, bpe.UploadConditions)
 
@@ -213,27 +213,14 @@ func (bpe *BucketPolicyEngine) EvaluatePolicy(bucket, object, action, principal 
 }
 
 // accountNames returns the names that a policy can have for the account of a
-// principal, none for an anonymous one. The ARN of the principal can have the
-// placeholder for the account instead of the id that GetCallerIdentity returns,
-// or like that of a federated session no account at all. So a policy with
-// either of the two means the account.
-func (bpe *BucketPolicyEngine) accountNames(principal string) (names []string) {
-	if !strings.HasPrefix(principal, "arn:") {
-		return nil
-	}
-	ids := []string{defaultAccountID}
-	if arn := strings.Split(principal, ":"); len(arn) > 5 {
-		ids = append(ids, arn[4])
-	}
+// principal: with the placeholder for the account, or the id that GetCallerIdentity
+// returns.
+func (bpe *BucketPolicyEngine) accountNames(principal string) []string {
+	accountID := ""
 	if bpe.AccountID != nil {
-		ids = append(ids, bpe.AccountID())
+		accountID = bpe.AccountID()
 	}
-	for _, id := range ids {
-		if id != "" && !slices.Contains(names, id) {
-			names = append(names, id, "arn:aws:iam::"+id+":root")
-		}
-	}
-	return names
+	return utils.AccountNames(principal, defaultAccountID, accountID)
 }
 
 // restrictsPublicPolicy reports whether RestrictPublicBuckets denies the
@@ -248,16 +235,17 @@ func (bpe *BucketPolicyEngine) restrictsPublicPolicy(bucket string) bool {
 	return bpe.RestrictsPublicBuckets != nil && bpe.RestrictsPublicBuckets(bucket)
 }
 
-// principalVariables resolves the policy variables of a principal. A role
-// session's ARN ends in the session name the caller chose, so its user comes
-// from the session itself: the user the session was issued to. The tags of a
-// principal are in its claims.
+// principalVariables resolves the policy variables of a principal. Many users
+// share a role, and a role session's ARN ends in the session name the caller
+// chose, so the user comes from the claims: the one the session was issued to,
+// or the one of an OIDC token. The tags of a principal are in its claims.
 func principalVariables(principal string, claims map[string]interface{}) map[string][]string {
 	vars := policy_engine.ExtractPrincipalVariables(principal)
-	if types := vars["aws:principaltype"]; len(types) == 1 && types[0] == "AssumedRole" {
+	if utils.ExtractRoleNameFromPrincipal(principal) != "" {
 		if user, ok := claims["aws:username"].(string); ok && user != "" {
+			userID, _ := claims["aws:userid"].(string)
 			vars["aws:username"] = []string{user}
-			vars["aws:userid"] = []string{user}
+			vars["aws:userid"] = []string{cmp.Or(userID, user)}
 		}
 	}
 	if owners, _ := claims[s3_constants.SessionOwnersClaim].([]string); len(vars[policy_engine.PrincipalArnKey]) > 0 {

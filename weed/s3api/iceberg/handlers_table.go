@@ -220,7 +220,7 @@ func (s *Server) handleCreateTable(w http.ResponseWriter, r *http.Request) {
 	}
 
 	config, storageCredentials := s.buildFileIOConfig(r, plan.location, func() bool {
-		return s.mayUpdateTable(r, bucketName, namespace, req.Name)
+		return s.mayUpdateTable(r, bucketName, namespace, req.Name, plan.location)
 	})
 	result := LoadTableResult{
 		MetadataLocation:   plan.metadataLocation,
@@ -676,7 +676,7 @@ func (s *Server) buildLoadTableResult(r *http.Request, getResp s3tables.GetTable
 
 	catalogOnly := s3tables.IsCatalogOnlyFormat(getResp.Format)
 	config, storageCredentials := s.buildFileIOConfig(r, location, func() bool {
-		return !catalogOnly && s.mayUpdateTable(r, bucketName, namespace, tableName)
+		return !catalogOnly && s.mayUpdateTable(r, bucketName, namespace, tableName, location)
 	})
 	return LoadTableResult{
 		MetadataLocation:   getResp.MetadataLocation,
@@ -856,10 +856,10 @@ func vendedUntil(config iceberg.Properties) time.Time {
 	return time.UnixMilli(ms)
 }
 
-// mayUpdateTable reports whether the caller may commit to the table the
-// credentials would cover. The session stays read-only when it may not, so
+// mayUpdateTable reports whether the caller may commit to the table at
+// location, which the credentials would cover. The session stays read-only when it may not, so
 // the vend carries no more authority than the caller holds at the catalog.
-func (s *Server) mayUpdateTable(r *http.Request, bucketName string, namespace []string, tableName string) bool {
+func (s *Server) mayUpdateTable(r *http.Request, bucketName string, namespace []string, tableName, location string) bool {
 	updateReq := &s3tables.UpdateTableRequest{
 		TableBucketARN: buildTableBucketARN(bucketName),
 		Namespace:      namespace,
@@ -867,7 +867,7 @@ func (s *Server) mayUpdateTable(r *http.Request, bucketName string, namespace []
 	}
 	identityName := s3_constants.GetIdentityNameFromContext(r)
 	err := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		return s.tablesManager.AuthorizeUpdateTable(r.Context(), s3tables.NewManagerClient(client), updateReq, identityName)
+		return s.tablesManager.AuthorizeUpdateTable(r.Context(), s3tables.NewManagerClient(client), updateReq, location, identityName)
 	})
 	if err == nil {
 		err = s.tablesManager.CheckVectorNamespaceWrite(r.Context(), s.filerClient, bucketName, namespace)
@@ -879,7 +879,7 @@ func (s *Server) mayUpdateTable(r *http.Request, bucketName string, namespace []
 }
 
 // mayUpdateView is mayUpdateTable for a view, whose commit path is UpdateView.
-func (s *Server) mayUpdateView(r *http.Request, bucketName string, namespace []string, viewName string) bool {
+func (s *Server) mayUpdateView(r *http.Request, bucketName string, namespace []string, viewName, location string) bool {
 	updateReq := &s3tables.UpdateViewRequest{
 		TableBucketARN: buildTableBucketARN(bucketName),
 		Namespace:      namespace,
@@ -887,7 +887,7 @@ func (s *Server) mayUpdateView(r *http.Request, bucketName string, namespace []s
 	}
 	identityName := s3_constants.GetIdentityNameFromContext(r)
 	err := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		return s.tablesManager.AuthorizeUpdateView(r.Context(), s3tables.NewManagerClient(client), updateReq, identityName)
+		return s.tablesManager.AuthorizeUpdateView(r.Context(), s3tables.NewManagerClient(client), updateReq, location, identityName)
 	})
 	if err != nil {
 		glog.V(1).Infof("Iceberg: UpdateView check for %s/%s failed, vending read-only: %v", bucketName, viewName, err)
@@ -1093,7 +1093,8 @@ func isNoSuchTableError(err error) bool {
 // have confirmed via the catalog that no table is registered at this name —
 // live tables must never be touched by this helper. Missing paths are not
 // an error. A location for which a non-nil holdsFiles reports files the
-// dropped entry did not write is left alone.
+// dropped entry did not write is left alone, and so is one that holds an
+// object under Object Lock.
 //
 // The tablePath is validated to contain only safe, relative segments before
 // being joined with the bucket prefix, so a maliciously crafted location
@@ -1139,13 +1140,16 @@ func (s *Server) cleanupStaleTableLocation(ctx context.Context, bucketName, tabl
 			if holds {
 				return fmt.Errorf("keeping %s: it holds files the dropped entry did not write", path.Join(parentDir, name))
 			}
-			// The scan takes time in proportion to the tree; a record that
-			// claimed the location meanwhile keeps it.
-			if err := checkUnclaimed(); err != nil {
-				return err
-			}
 		}
-		err := filer_pb.DoRemove(ctx, client, parentDir, name, true, true, true, false, nil)
+		if err := s3tables.CheckNoObjectLock(ctx, client, path.Join(parentDir, name), nil); err != nil {
+			return err
+		}
+		// The scans take time in proportion to the tree; a record that
+		// claimed the location meanwhile keeps it.
+		if err := checkUnclaimed(); err != nil {
+			return err
+		}
+		err := s3tables.RemoveUnlocked(ctx, client, path.Join(parentDir, name))
 		if err == nil || errors.Is(err, filer_pb.ErrNotFound) {
 			return nil
 		}
