@@ -520,6 +520,15 @@ func TestAnonymousObjectACLDoesNotReplaceAuthentication(t *testing.T) {
 		s3a.AuthWithPublicRead(func(http.ResponseWriter, *http.Request) { called = true }, s3_constants.ACTION_READ)(rr, r)
 		require.False(t, called, query)
 	}
+	// Nor does a public-read bucket stand in for the ACL of the object then.
+	s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Ownership: s3_constants.OwnershipObjectWriter, IsPublicRead: true})
+	f.entries["/buckets/b/o"] = anonymousReadEntry([]byte(`[]`))
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		for _, query := range []string{"", "uploads", "uploads=%0A", "uploadId=%0A", "tagging=%0A"} {
+			rr := serveAnonymousRead(s3a, method, "o", query, nil)
+			require.Equal(t, 403, rr.Code, "%s ?%s", method, query)
+		}
+	}
 	// Keep the existing no-auth development mode, including objects without ACLs.
 	s3a.iam.isAuthEnabled = false
 	f.entries["/buckets/b/o"] = anonymousReadEntry(nil)
