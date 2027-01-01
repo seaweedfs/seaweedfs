@@ -731,12 +731,15 @@ func (s3a *S3ApiServer) findUserObject(ctx context.Context, bucket string) (dir,
 func (s3a *S3ApiServer) listOnFiler(ctx context.Context, filer pb.ServerAddress, dir, startFrom string, limit uint32) (entries []*filer_pb.Entry, isLast bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, bucketAskTimeout)
 	defer cancel()
-	err = s3a.onConnectedFiler(ctx, filer, func(client filer_pb.SeaweedFilerClient) error {
-		return filer_pb.SeaweedList(ctx, client, dir, "", func(entry *filer_pb.Entry, isLastEntry bool) error {
-			entries = append(entries, entry)
-			isLast = isLastEntry
-			return nil
-		}, startFrom, false, limit)
+	err = listRetry(dir, func() error {
+		entries, isLast = nil, false
+		return s3a.onConnectedFiler(ctx, filer, func(client filer_pb.SeaweedFilerClient) error {
+			return filer_pb.SeaweedList(ctx, client, dir, "", func(entry *filer_pb.Entry, isLastEntry bool) error {
+				entries = append(entries, entry)
+				isLast = isLastEntry
+				return nil
+			}, startFrom, false, limit)
+		})
 	})
 	return entries, isLast || len(entries) == 0, err
 }
@@ -753,13 +756,7 @@ func firstUserObject(root string, list func(dir, startFrom string, limit uint32)
 		limit := uint32(10)
 		for {
 			entries, isLast, err := list(dir, startFrom, limit)
-			if err != nil {
-				if isFilerNotFound(err) {
-					break // the directory was deleted between listing and walking it
-				}
-				return "", "", err
-			}
-			for _, entry := range entries {
+			for _, entry := range entries { // also those before an error
 				startFrom = entry.Name
 				if entry.Name == "" || entry.Name == "." || entry.Name == ".." || strings.Contains(entry.Name, "/") {
 					continue
@@ -778,6 +775,12 @@ func firstUserObject(root string, list func(dir, startFrom string, limit uint32)
 					continue
 				}
 				dirs = append(dirs, dir+"/"+entry.Name)
+			}
+			if isFilerNotFound(err) {
+				break // the directory was deleted between listing and walking it
+			}
+			if err != nil {
+				return "", "", err
 			}
 			if isLast || len(entries) == 0 {
 				break

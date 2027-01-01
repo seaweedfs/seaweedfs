@@ -297,6 +297,19 @@ func (f *followingFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream fi
 	return f.fakeBucketDeleteFiler.ListEntries(req, stream)
 }
 
+// brokenListFiler ends its listings with an error, the first few or all.
+type brokenListFiler struct {
+	fakeBucketDeleteFiler
+	failures atomic.Int32
+}
+
+func (f *brokenListFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
+	if err := f.fakeBucketDeleteFiler.ListEntries(req, stream); err != nil || f.failures.Add(-1) < 0 {
+		return err
+	}
+	return status.Error(codes.Unavailable, "the connection is lost")
+}
+
 // silentLookupFiler takes lookups and never answers them.
 type silentLookupFiler struct {
 	fakeBucketDeleteFiler
@@ -366,6 +379,24 @@ func TestBucketHasUserObjects_FilersFollowEachOther(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, got)
 	})
+
+	for name, tc := range map[string]struct {
+		failures int32
+		entries  []*filer_pb.Entry
+	}{
+		"a listing breaks off once": {1, []*filer_pb.Entry{{Name: "a"}}},
+		"every listing breaks off":  {1000, []*filer_pb.Entry{{Name: "a"}, {Name: "b"}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			broken := &brokenListFiler{fakeBucketDeleteFiler: fakeBucketDeleteFiler{entriesByDir: map[string][]*filer_pb.Entry{"/buckets/b": tc.entries}}}
+			broken.failures.Store(tc.failures)
+			s3a := newFailoverTestServer(t, startFakeFiler(t, &fakeBucketDeleteFiler{entriesByDir: empty}), startFakeFiler(t, broken))
+			s3a.option.BucketsPath = "/buckets"
+			got, err := s3a.bucketHasUserObjects(context.Background(), "b")
+			require.NoError(t, err)
+			require.True(t, got)
+		})
+	}
 
 	t.Run("the client is gone before all are asked", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
