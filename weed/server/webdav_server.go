@@ -812,8 +812,14 @@ func NewWebDavFileSystem(option *WebDavOption) (webdav.FileSystem, error) {
 	cacheUniqueId := util.Md5String([]byte("webdav" + string(option.Filer) + version.Version()))[0:8]
 	cacheDir := path.Join(option.CacheDir, cacheUniqueId)
 
-	os.MkdirAll(cacheDir, os.FileMode(0755))
-	chunkCache := chunk_cache.NewTieredChunkCache(256<<20, cacheDir, option.CacheSizeMB, 1024*1024, nil)
+	cacheSizeMB := option.CacheSizeMB
+	if err := util.EnsurePrivateDir(cacheDir); err != nil {
+		if cacheSizeMB > 0 {
+			glog.Warningf("webdav: no cache on disk: %v; remove it or choose another cache directory", err)
+		}
+		cacheDir, cacheSizeMB = "", 0
+	}
+	chunkCache := chunk_cache.NewTieredChunkCache(256<<20, cacheDir, cacheSizeMB, 1024*1024, nil)
 	t := &WebDavFileSystem{
 		option:     option,
 		chunkCache: chunkCache,
