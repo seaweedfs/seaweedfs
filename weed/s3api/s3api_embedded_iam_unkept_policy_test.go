@@ -40,7 +40,7 @@ func TestInlinePolicyConditionIsNotDropped(t *testing.T) {
 			}
 
 			for _, document := range []string{conditional, denial} {
-				_, iamErr := e.PutUserPolicy(s3cfg, values(document))
+				_, iamErr := e.PutUserPolicy(s3cfg, values(document), func() error { return nil })
 				require.NotNil(t, iamErr, document)
 				assert.Equal(t, iam.ErrCodeInvalidInputException, iamErr.Code)
 				assert.Empty(t, s3cfg.Identities[0].Actions)
@@ -51,7 +51,7 @@ func TestInlinePolicyConditionIsNotDropped(t *testing.T) {
 			}
 
 			// the actions say all of a policy without either
-			_, iamErr := e.PutUserPolicy(s3cfg, values(plain))
+			_, iamErr := e.PutUserPolicy(s3cfg, values(plain), func() error { return nil })
 			require.Nil(t, iamErr)
 			assert.Equal(t, []string{"Read:bkt"}, s3cfg.Identities[0].Actions)
 		})

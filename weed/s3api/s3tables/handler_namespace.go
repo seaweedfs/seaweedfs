@@ -937,10 +937,9 @@ func (h *S3TablesHandler) handleDeleteNamespace(w http.ResponseWriter, r *http.R
 					}
 					// A record still marked by its create is absent to readers and
 					// cannot confirm under the claim this delete holds, so it is no
-					// child — the delete removes it with the namespace.
-					if isUnfinishedCreate(entry.Entry.Extended) {
-						continue
-					}
+					// child. The mark says nothing about what it was written onto:
+					// a file, or a directory holding a renamed-away table's data.
+					unfinished := isUnfinishedCreate(entry.Entry.Extended)
 					// Only consider it a child if it's a table (has metadata), a file,
 					// or a record an in-flight operation claimed — a rename's cleared
 					// source still holds its claim, and removing its directory takes
@@ -949,7 +948,7 @@ func (h *S3TablesHandler) handleDeleteNamespace(w http.ResponseWriter, r *http.R
 					// namespace from being deleted.
 					_, hasMetadata := entry.Entry.Extended[ExtendedKeyMetadata]
 					_, claimed := entry.Entry.Extended[ExtendedKeyDeleting]
-					if hasMetadata || claimed || !entry.Entry.IsDirectory {
+					if (!unfinished && (hasMetadata || claimed)) || !entry.Entry.IsDirectory {
 						hasChildren = true
 						break
 					}
@@ -1003,6 +1002,8 @@ func (h *S3TablesHandler) handleDeleteNamespace(w http.ResponseWriter, r *http.R
 		releaseClaim()
 		if errors.Is(err, ErrConcurrentUpdate) {
 			h.writeError(w, http.StatusConflict, ErrCodeConflict, "namespace changed during delete, retry the request")
+		} else if errors.Is(err, ErrObjectLocked) {
+			h.writeError(w, http.StatusConflict, ErrCodeNamespaceNotEmpty, err.Error())
 		} else {
 			h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to delete namespace")
 		}

@@ -182,9 +182,9 @@ func CheckPermissionWithContext(operation, principal, owner, resourcePolicy, res
 		return false
 	}
 
-	// Admin always has permission.
+	// Admin always has permission, short of a Deny in its own IAM policies.
 	if principal == s3_constants.AccountAdminId && adminCaller(operation, ctx) {
-		return true
+		return !identityPolicyDenies(operation, resourceARN, ctx)
 	}
 
 	glog.V(2).Infof("S3Tables: CheckPermission operation=%s principal=%s owner=%s", operation, principal, owner)
@@ -199,13 +199,15 @@ func CheckTableOrBucketPermission(operation, principal, resourceOwner, resourceP
 	if principal == "" {
 		return false
 	}
+	if identityPolicyDenies(operation, resourceARN, ctx) ||
+		identityPolicyDenies(operation, bucketARN, ctx) {
+		return false
+	}
 	if principal == s3_constants.AccountAdminId && adminCaller(operation, ctx) {
 		return true
 	}
 	if matchesDenyStatement(operation, principal, resourcePolicy, resourceARN, ctx) ||
-		matchesDenyStatement(operation, principal, bucketPolicy, bucketARN, ctx) ||
-		identityPolicyDenies(operation, resourceARN, ctx) ||
-		identityPolicyDenies(operation, bucketARN, ctx) {
+		matchesDenyStatement(operation, principal, bucketPolicy, bucketARN, ctx) {
 		return false
 	}
 	// Each side fails closed when its owner is unknown, matching
@@ -398,12 +400,13 @@ func statementActions(spec interface{}) []string {
 	return nil
 }
 
-// deniedByPolicy reports whether another applicable resource policy vetoes the
-// request. The admin account is exempt, matching CheckPermissionWithContext.
+// deniedByPolicy reports whether the caller's IAM policies or another applicable
+// resource policy veto the request. The admin account is exempt from resource
+// policies, matching CheckPermissionWithContext.
 func deniedByPolicy(operation, principal, resourcePolicy, resourceARN string, ctx *PolicyContext) bool {
-	return (principal != s3_constants.AccountAdminId || !adminCaller(operation, ctx)) &&
-		(matchesDenyStatement(operation, principal, resourcePolicy, resourceARN, ctx) ||
-			identityPolicyDenies(operation, resourceARN, ctx))
+	return identityPolicyDenies(operation, resourceARN, ctx) ||
+		((principal != s3_constants.AccountAdminId || !adminCaller(operation, ctx)) &&
+			matchesDenyStatement(operation, principal, resourcePolicy, resourceARN, ctx))
 }
 
 // identityPolicy is the verdict of the caller's attached IAM policies on

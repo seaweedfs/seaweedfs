@@ -344,7 +344,7 @@ func (s3a *S3ApiServer) getObjectRetention(bucket, object, versionId string) (*O
 // object's writes route to, and returns the entry and the filer's stamp of the
 // update. check refuses an entry the update reads, as the checks of the
 // retention itself do.
-func (s3a *S3ApiServer) setObjectRetention(bucket, object, versionId string, retention *ObjectRetention, bypassGovernance bool, check func(entry *filer_pb.Entry) error) (*filer_pb.Entry, int64, error) {
+func (s3a *S3ApiServer) setObjectRetention(bucket, object, versionId string, retention *ObjectRetention, bypassGovernance func(entry *filer_pb.Entry) bool, check func(entry *filer_pb.Entry) error) (*filer_pb.Entry, int64, error) {
 	resolved, entryPath, nullVersion, err := s3a.getObjectEntryForUpdate(bucket, object, versionId)
 	if err != nil {
 		return nil, 0, err
@@ -365,7 +365,7 @@ func (s3a *S3ApiServer) setObjectRetention(bucket, object, versionId string, ret
 		if err := check(entry); err != nil {
 			return false, err
 		}
-		return true, applyObjectRetention(entry, retention, bypassGovernance)
+		return true, applyObjectRetention(entry, retention, bypassGovernance(entry))
 	})
 	if err != nil {
 		return nil, 0, objectUpdateMiss(err, bucket, object)
@@ -616,6 +616,14 @@ func (s3a *S3ApiServer) evaluateGovernanceBypassRequest(r *http.Request, bucket,
 	return true
 }
 
+// governanceBypassAllowedOn decides a granted bypass again on the tags of the
+// entry whose retention it lifts, which the grant was decided without.
+func (s3a *S3ApiServer) governanceBypassAllowedOn(r *http.Request, entry *filer_pb.Entry, bucket, object string) bool {
+	key := s3_constants.NormalizeObjectKey(object)
+	keyReq := objectKeyPolicyRequest(r, r.Method, bucket, key, policy_engine.RequestVersionId(r))
+	return s3a.recheckPolicyWithObjectEntry(keyReq, bucket, key, s3_constants.ACTION_BYPASS_GOVERNANCE_RETENTION, entry.GetExtended(), "governanceBypassAllowedOn") == s3err.ErrNone
+}
+
 // enforceObjectLockProtections enforces object lock protections for operations
 func (s3a *S3ApiServer) enforceObjectLockProtections(request *http.Request, bucket, object, versionId string, governanceBypassAllowed bool) error {
 	// Quick check: if bucket doesn't have Object Lock enabled, skip the expensive entry lookup
@@ -658,7 +666,7 @@ func (s3a *S3ApiServer) enforceObjectLockProtections(request *http.Request, buck
 		return err
 	}
 
-	return s3a.enforceObjectLockOnEntry(entry, bucket, object, versionId, governanceBypassAllowed)
+	return s3a.enforceObjectLockOnEntry(request, entry, bucket, object, versionId, governanceBypassAllowed)
 }
 
 // isObjectLocked tells a lock from a check that failed: read or transport errors
@@ -671,7 +679,7 @@ func isObjectLocked(err error) bool {
 // operation. Callers holding the entry already -- one reached without a version id
 // of its own, or the one a write is about to replace -- use it directly, so that
 // the decision lives in one place.
-func (s3a *S3ApiServer) enforceObjectLockOnEntry(entry *filer_pb.Entry, bucket, object, versionId string, governanceBypassAllowed bool) error {
+func (s3a *S3ApiServer) enforceObjectLockOnEntry(request *http.Request, entry *filer_pb.Entry, bucket, object, versionId string, governanceBypassAllowed bool) error {
 	// Delete markers are never WORM-protected; a lock recorded on one must
 	// not keep it from being removed.
 	if isDeleteMarkerEntry(entry) {
@@ -701,11 +709,9 @@ func (s3a *S3ApiServer) enforceObjectLockOnEntry(entry *filer_pb.Entry, bucket, 
 		}
 
 		if retention.Mode == s3_constants.RetentionModeGovernance {
-			if !governanceBypassAllowed {
+			if !governanceBypassAllowed || !s3a.governanceBypassAllowedOn(request, entry, bucket, object) {
 				return ErrGovernanceModeActive
 			}
-			// Note: governanceBypassAllowed parameter is already validated by evaluateGovernanceBypassRequest()
-			// which checks both header presence and IAM permissions, so we trust it here
 		}
 	}
 

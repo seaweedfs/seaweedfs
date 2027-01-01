@@ -66,7 +66,7 @@ func TestConditionsOnWhatTheBodySets(t *testing.T) {
 			"legal-hold", s3_constants.ACTION_PUT_OBJECT_LEGAL_HOLD,
 			map[string]int{legalHold("ON"): ok, legalHold("OFF"): denied}},
 	} {
-		for _, policyOf := range []string{"bucket", "user"} {
+		for _, policyOf := range []string{"bucket", "bucket, for everyone", "user"} {
 			t.Run(tc.name+", policy of the "+policyOf, func(t *testing.T) {
 				signer := &iam_pb.Identity{Name: "signer", Credentials: []*iam_pb.Credential{{AccessKey: "access_key_1", SecretKey: "secret_key_1"}}}
 				config := &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{signer}}
@@ -74,7 +74,7 @@ func TestConditionsOnWhatTheBodySets(t *testing.T) {
 				policy := func(principal string) string {
 					return `{"Version":"2012-10-17","Statement":[` + strings.ReplaceAll(tc.statements, "PRINCIPAL", principal) + `]}`
 				}
-				if policyOf == "bucket" {
+				if policyOf != "user" {
 					require.NoError(t, iam.policyEngine.engine.SetBucketPolicy("vault", policy(`"Principal":"*",`)))
 				} else {
 					signer.PolicyNames = []string{"p"}
@@ -91,6 +91,9 @@ func TestConditionsOnWhatTheBodySets(t *testing.T) {
 						got = string(read)
 					}, tc.action)
 					r := mustNewSignedRequest(http.MethodPut, "http://127.0.0.1:8333/vault/o?"+tc.query, int64(len(body)), strings.NewReader(body), t)
+					if policyOf == "bucket, for everyone" {
+						r = httptest.NewRequest(http.MethodPut, "http://127.0.0.1:8333/vault/o?"+tc.query, strings.NewReader(body))
+					}
 					r = mux.SetURLVars(r, map[string]string{"bucket": "vault", "object": "o"})
 					rec := httptest.NewRecorder()
 					serve(rec, r)
@@ -114,4 +117,24 @@ func TestBodyConditionsNeedTheSignedBody(t *testing.T) {
 	iam.Auth(func(http.ResponseWriter, *http.Request) { t.Error("the handler was called") }, s3_constants.ACTION_PUT_OBJECT_LEGAL_HOLD)(rec, r)
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 	assert.Contains(t, rec.Body.String(), "XAmzContentSHA256Mismatch")
+}
+
+// A body that is too large to be read is refused, whoever sent it.
+func TestBodyConditionsNeedTheWholeBody(t *testing.T) {
+	signer := &iam_pb.Identity{Name: "signer", Credentials: []*iam_pb.Credential{{AccessKey: "access_key_1", SecretKey: "secret_key_1"}}}
+	anonymous := &iam_pb.Identity{Name: s3_constants.AccountAnonymousId}
+	for name, identities := range map[string][]*iam_pb.Identity{"anonymous identity": {signer, anonymous}, "no anonymous identity": {signer}} {
+		t.Run(name, func(t *testing.T) {
+			iam := &IdentityAccessManagement{policyEngine: NewBucketPolicyEngine()}
+			require.NoError(t, iam.policyEngine.engine.SetBucketPolicy("vault", `{"Version":"2012-10-17","Statement":[
+				{"Effect":"Allow","Principal":"*","Action":"s3:*","Resource":"arn:aws:s3:::vault/*"}]}`))
+			require.NoError(t, iam.ReplaceS3ApiConfiguration(&iam_pb.S3ApiConfiguration{Identities: identities}))
+			body := strings.Repeat(" ", iamRequestBodyLimit+1) + "<Tagging></Tagging>"
+			r := httptest.NewRequest(http.MethodPut, "http://127.0.0.1:8333/vault/o?tagging", strings.NewReader(body))
+			r = mux.SetURLVars(r, map[string]string{"bucket": "vault", "object": "o"})
+			rec := httptest.NewRecorder()
+			iam.Auth(func(http.ResponseWriter, *http.Request) { t.Error("the handler was called") }, s3_constants.ACTION_TAGGING)(rec, r)
+			assert.Contains(t, rec.Body.String(), "EntityTooLarge")
+		})
+	}
 }

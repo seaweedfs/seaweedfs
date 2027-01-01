@@ -1032,7 +1032,7 @@ func (s3a *S3ApiServer) GetObjectHandler(w http.ResponseWriter, r *http.Request)
 	// answer the request as a plain object.
 	versionId := r.URL.Query().Get("versionId")
 	if errCode := s3a.checkVersionIdConfigured(bucket, versionId); errCode != s3err.ErrNone {
-		s3err.WriteErrorResponse(w, r, errCode)
+		s3a.writeAnonymousAwareNotFound(w, r, bucket, errCode)
 		return
 	}
 
@@ -2818,7 +2818,7 @@ func (s3a *S3ApiServer) HeadObjectHandler(w http.ResponseWriter, r *http.Request
 	// answer the request as a plain object.
 	versionId := r.URL.Query().Get("versionId")
 	if errCode := s3a.checkVersionIdConfigured(bucket, versionId); errCode != s3err.ErrNone {
-		s3err.WriteErrorResponse(w, r, errCode)
+		s3a.writeAnonymousAwareNotFound(w, r, bucket, errCode)
 		return
 	}
 

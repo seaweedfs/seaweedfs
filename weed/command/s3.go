@@ -1090,10 +1090,8 @@ func s3Handler(router, vectors *mux.Router) http.Handler {
 // isVectorsRequest routes by the SigV4 credential scope — the s3vectors
 // service name lives there, not in the path.
 func isVectorsRequest(r *http.Request) bool {
-	if v := r.Header.Get("Authorization"); v != "" {
-		return strings.Contains(v, "/s3vectors/")
-	}
-	return strings.Contains(r.URL.Query().Get("X-Amz-Credential"), "/s3vectors/")
+	_, service := s3api.RequestSigningScope(r)
+	return service == "s3vectors"
 }
 
 // deriveLanceStorageEndpoint picks the endpoint the Lance namespace puts in

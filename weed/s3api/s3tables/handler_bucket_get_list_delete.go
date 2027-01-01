@@ -130,9 +130,13 @@ func (h *S3TablesHandler) handleListTableBuckets(w http.ResponseWriter, r *http.
 		return err
 	}
 
-	// No account-level gate: visibility is enforced per bucket below, so an
-	// owner can always list its own buckets and others are filtered out.
+	// No account-level grant is needed: visibility is enforced per bucket below, so
+	// an owner can list its own buckets and others are filtered out.
 	accountID := h.getAccountID(r)
+	if identityPolicyDenies("ListTableBuckets", h.generateTableBucketARN(accountID, "*"), &PolicyContext{IdentityPolicy: h.identityPolicyFor(r)}) {
+		h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, "not authorized to list table buckets")
+		return NewAuthError("ListTableBuckets", accountID, "not authorized to list table buckets")
+	}
 
 	maxBuckets := req.MaxBuckets
 	if maxBuckets <= 0 {
@@ -499,6 +503,12 @@ func (h *S3TablesHandler) handleDeleteTableBucket(w http.ResponseWriter, r *http
 
 	// Delete the bucket
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		// One locked hidden file refuses the delete before anything else goes.
+		for _, name := range hidden {
+			if err := CheckNoObjectLock(r.Context(), client, path.Join(bucketPath, name), nil); err != nil {
+				return err
+			}
+		}
 		// Drop the leaf entry first, so it does not outlive the directory.
 		if tableObjErr := h.deleteEntryIfExists(r.Context(), client, GetTableObjectBucketPath(bucketName)); tableObjErr != nil {
 			glog.V(1).Infof("failed to delete table object for %s: %v", bucketName, tableObjErr)
@@ -526,6 +536,8 @@ func (h *S3TablesHandler) handleDeleteTableBucket(w http.ResponseWriter, r *http
 	if err != nil {
 		if errors.Is(err, errDirNotEmpty) {
 			h.writeError(w, http.StatusConflict, ErrCodeBucketNotEmpty, "table bucket is not empty")
+		} else if errors.Is(err, ErrObjectLocked) {
+			h.writeError(w, http.StatusConflict, ErrCodeBucketNotEmpty, err.Error())
 		} else if errors.Is(err, ErrConcurrentUpdate) {
 			h.writeError(w, http.StatusConflict, ErrCodeConflict, "table bucket changed during delete, retry the request")
 		} else {

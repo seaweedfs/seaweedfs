@@ -100,6 +100,9 @@ func NewIamApiServerWithStore(router *mux.Router, option *IamServerOption, expli
 		FilerTokenSource: security.FilerAdminToken,
 	})
 	iam := s3api.NewIdentityAccessManagementWithStore(&s3Option, filerClient, explicitStore)
+	// S3 servers trust what this server stores, and may have identities from a
+	// config file that it does not know of: no identity here is not "allow all".
+	iam.EnableAuthEnforcement()
 	configure.credentialManager = iam.GetCredentialManager()
 
 	iamApiServer = &IamApiServer{
@@ -110,12 +113,7 @@ func NewIamApiServerWithStore(router *mux.Router, option *IamServerOption, expli
 		masterClient:    masterClient,
 	}
 
-	// Keep attempting to load configuration from filer now that we have a client
-	go func() {
-		if err := iam.LoadS3ApiConfigurationFromCredentialManager(); err != nil {
-			glog.Warningf("Failed to load IAM config from credential manager after client update: %v", err)
-		}
-	}()
+	go iam.FollowIamConfigChanges(shutdownCtx, &s3Option)
 
 	iamApiServer.registerRouter(router)
 

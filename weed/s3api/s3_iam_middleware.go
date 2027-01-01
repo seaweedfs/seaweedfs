@@ -147,42 +147,14 @@ func (s3iam *S3IAMIntegration) AuthenticateJWT(ctx context.Context, r *http.Requ
 			return nil, s3err.ErrAccessDenied
 		}
 
-		// Create claims map and populate with standard claims and attributes
-		claims := make(map[string]interface{}, len(identity.Attributes)+5)
+		// What policies know of the identity is the same as in a session for this token.
+		claims := identity.Claims
 
-		// Add all attributes from the identity to the claims
-		// This makes attributes like "preferred_username" available for policy substitution
-		for k, v := range identity.Attributes {
-			claims[k] = v
-		}
-
-		// Add standard OIDC fields to claims so they are available as variables
-		// This ensures ${jwt:email}, ${jwt:name}, etc. work as documented in the wiki
-		if identity.Email != "" {
-			claims["email"] = identity.Email
-		}
-		if identity.DisplayName != "" {
-			claims["name"] = identity.DisplayName
-		}
-		if len(identity.Groups) > 0 {
-			claims["groups"] = identity.Groups
-		}
-
-		// Set critical claims explicitly, overwriting any from attributes to ensure correctness.
-		claims["sub"] = identity.UserID
+		// Set critical claims explicitly, overwriting any from the token to ensure correctness.
 		claims["role"] = identity.RoleArn
 		claims[s3_constants.SessionOwnersClaim] = s3iam.stsService.RoleARNs(identity.RoleArn)
 		claims["iss"] = identity.Issuer
 
-		// The bare sub collides across issuers; aws:userid carries the same
-		// (sub, iss) hash STS sessions already expose, so downstream ownership
-		// keys stay namespaced per identity provider. A claim the token itself
-		// supplies is always scrubbed, never adopted.
-		if parentUser := sts.ComputeParentUser(identity.UserID, identity.Issuer); parentUser != "" {
-			claims["aws:userid"] = parentUser
-		} else {
-			delete(claims, "aws:userid")
-		}
 		if issuers := s3iam.trustedOIDCIssuers(ctx); len(issuers) > 0 {
 			claims["seaweed:oidc-issuers"] = strings.Join(issuers, " ")
 		} else {
@@ -509,8 +481,7 @@ type OIDCIdentity struct {
 	Issuer      string
 	Email       string
 	DisplayName string
-	Groups      []string
-	Attributes  map[string]string
+	Claims      map[string]interface{}
 }
 
 // validateExternalOIDCToken validates an external OIDC token using the STS service's secure issuer-based lookup
@@ -573,8 +544,7 @@ func (s3iam *S3IAMIntegration) validateExternalOIDCToken(ctx context.Context, to
 		Issuer:      externalIdentity.Issuer,
 		Email:       externalIdentity.Email,
 		DisplayName: externalIdentity.DisplayName,
-		Groups:      externalIdentity.Groups,
-		Attributes:  externalIdentity.Attributes,
+		Claims:      sts.WebIdentityRequestContext(externalIdentity),
 	}, nil
 }
 

@@ -156,10 +156,11 @@ func (f *s3VersionFlattener) process(resp *filer_pb.SubscribeMetadataResponse) (
 	targetDir := filer_pb.MetadataEventTargetDirectory(resp)
 	// TsNs is the time of the delivery
 	tsNs := cmp.Or(resp.MutationTsNs, resp.TsNs)
+	bucketTsNs := tsNs
 	// An entry without a mark can be an object of a bucket made in the same second,
 	// so its time does not count.
 	if !namesVersion(message.OldEntry) && !namesVersion(message.NewEntry) {
-		tsNs = math.MaxInt64
+		bucketTsNs = math.MaxInt64
 	}
 
 	entry := message.NewEntry
@@ -173,7 +174,7 @@ func (f *s3VersionFlattener) process(resp *filer_pb.SubscribeMetadataResponse) (
 		versionsDir = targetDir
 	}
 	if versionsDir != "" {
-		if kept, err := f.keepsVersions(versionsDir, tsNs); !kept {
+		if kept, err := f.keepsVersions(versionsDir, bucketTsNs); !kept {
 			return err != nil, err
 		}
 		// A version file changed; while the pointer names another version the
@@ -189,7 +190,7 @@ func (f *s3VersionFlattener) process(resp *filer_pb.SubscribeMetadataResponse) (
 		if latestName := latestPointer(dirEntry); latestName != "" && latestName != entry.Name {
 			return true, nil
 		}
-		_, err = f.applyLatest(util.FullPath(versionsDir), dirEntry, false, message.Signatures)
+		_, err = f.applyLatest(util.FullPath(versionsDir), dirEntry, false, tsNs, message.Signatures)
 		return true, err
 	}
 
@@ -205,12 +206,12 @@ func (f *s3VersionFlattener) process(resp *filer_pb.SubscribeMetadataResponse) (
 		return f.processRegularPath(resp, targetDir, message)
 	}
 	// a rename stays in its bucket
-	if kept, err := f.keepsVersions(targetDir, tsNs); !kept {
+	if kept, err := f.keepsVersions(targetDir, bucketTsNs); !kept {
 		return err != nil, err
 	}
 
 	if newVersionsDir != "" {
-		_, err := f.applyLatest(util.FullPath(newVersionsDir), message.NewEntry, message.OldEntry == nil, message.Signatures)
+		_, err := f.applyLatest(util.FullPath(newVersionsDir), message.NewEntry, message.OldEntry == nil, tsNs, message.Signatures)
 		if skipSSEC(newVersionsDir, err) {
 			// like a rename whose new name cannot be written, keep the old key
 			return true, nil
@@ -229,10 +230,10 @@ func (f *s3VersionFlattener) process(resp *filer_pb.SubscribeMetadataResponse) (
 		if err := f.waitRemoved(objectKey, util.FullPath(oldVersionsDir), message.OldEntry); err != nil {
 			return true, err
 		}
-		if found, err := f.uploadNullObject(objectKey, message.Signatures); found || err != nil {
+		if found, err := f.uploadNullObject(objectKey, tsNs, message.Signatures); found || err != nil {
 			return true, err
 		}
-		if err := f.deleteObject(objectKey, message.Signatures); err != nil {
+		if err := f.deleteObject(objectKey, tsNs, message.Signatures); err != nil {
 			return true, err
 		}
 	}
@@ -268,7 +269,7 @@ func (f *s3VersionFlattener) seed(dir util.FullPath, entry *filer_pb.Entry) (boo
 		if !entry.IsDirectory {
 			return false, nil
 		}
-		return f.refreshIfVersioned(dir, entry, nil)
+		return f.refreshIfVersioned(dir, entry, 0, nil)
 	}
 	if kept, err := f.keepsVersions(string(dir), math.MaxInt64); !kept {
 		return err != nil, err
@@ -276,7 +277,7 @@ func (f *s3VersionFlattener) seed(dir util.FullPath, entry *filer_pb.Entry) (boo
 	if isVersion {
 		return true, nil
 	}
-	_, err := f.applyLatest(dir.Child(entry.Name), entry, true, nil)
+	_, err := f.applyLatest(dir.Child(entry.Name), entry, true, 0, nil)
 	return true, err
 }
 
@@ -294,7 +295,8 @@ func objectKeyOf(versionsDir util.FullPath) util.FullPath {
 // other is handed to the generic path as a lone delete or create. Keys with
 // no .versions sibling are left to the generic path entirely.
 func (f *s3VersionFlattener) processRegularPath(resp *filer_pb.SubscribeMetadataResponse, targetDir string, message *filer_pb.EventNotification) (bool, error) {
-	oldHandled, err := f.refreshIfVersioned(util.FullPath(resp.Directory), message.OldEntry, message.Signatures)
+	tsNs := cmp.Or(resp.MutationTsNs, resp.TsNs)
+	oldHandled, err := f.refreshIfVersioned(util.FullPath(resp.Directory), message.OldEntry, tsNs, message.Signatures)
 	if skipSSEC(string(util.FullPath(resp.Directory).Child(message.OldEntry.GetName())), err) {
 		// only this key: the new one may still need a copy
 		err = nil
@@ -304,7 +306,7 @@ func (f *s3VersionFlattener) processRegularPath(resp *filer_pb.SubscribeMetadata
 	}
 	newHandled := oldHandled
 	if !filer_pb.IsUpdate(resp) {
-		newHandled, err = f.refreshIfVersioned(util.FullPath(targetDir), message.NewEntry, message.Signatures)
+		newHandled, err = f.refreshIfVersioned(util.FullPath(targetDir), message.NewEntry, tsNs, message.Signatures)
 		if skipSSEC(string(util.FullPath(targetDir).Child(message.NewEntry.GetName())), err) {
 			// like a rename whose new name cannot be written, keep the old key
 			return true, nil
@@ -334,7 +336,7 @@ func (f *s3VersionFlattener) processRegularPath(resp *filer_pb.SubscribeMetadata
 // only refreshes through it and never writes the flattened key directly. A
 // folder shares its path on the sink with that key, and is mirrored only while
 // no object is there. The folder object "k/" is another key than "k".
-func (f *s3VersionFlattener) refreshIfVersioned(dir util.FullPath, entry *filer_pb.Entry, signatures []int32) (bool, error) {
+func (f *s3VersionFlattener) refreshIfVersioned(dir util.FullPath, entry *filer_pb.Entry, tsNs int64, signatures []int32) (bool, error) {
 	isFolder := entry.GetIsDirectory() && !entry.IsPrefixObject()
 	if entry == nil || isFolder && entry.IsDirectoryKeyObject() {
 		return false, nil
@@ -353,7 +355,7 @@ func (f *s3VersionFlattener) refreshIfVersioned(dir util.FullPath, entry *filer_
 	if kept, err := f.keepsVersions(string(dir), math.MaxInt64); !kept {
 		return err != nil, err
 	}
-	held, err := f.applyLatest(versionsDir, dirEntry, false, signatures)
+	held, err := f.applyLatest(versionsDir, dirEntry, false, tsNs, signatures)
 	return held || err != nil || !isFolder, err
 }
 
@@ -361,7 +363,7 @@ func (f *s3VersionFlattener) refreshIfVersioned(dir util.FullPath, entry *filer_
 // flattened key: the latest version file, a delete marker (flat delete), or,
 // when it names none, what uploadNullLatest finds. It reports whether the key
 // may hold an object then.
-func (f *s3VersionFlattener) applyLatest(versionsDir util.FullPath, dirEntry *filer_pb.Entry, isCreate bool, signatures []int32) (bool, error) {
+func (f *s3VersionFlattener) applyLatest(versionsDir util.FullPath, dirEntry *filer_pb.Entry, isCreate bool, tsNs int64, signatures []int32) (bool, error) {
 	objectKey := objectKeyOf(versionsDir)
 	if f.isExcludedObject(objectKey, versionsDir, dirEntry) {
 		return false, nil
@@ -371,16 +373,16 @@ func (f *s3VersionFlattener) applyLatest(versionsDir util.FullPath, dirEntry *fi
 	latestName := latestPointer(dirEntry)
 	switch {
 	case latestName != "" && string(extended[s3_constants.ExtLatestVersionIsDeleteMarker]) == "true":
-		return false, f.deleteObject(objectKey, signatures)
+		return false, f.deleteObject(objectKey, tsNs, signatures)
 	case string(extended[s3_constants.ExtNullVersionIsLatestKey]) == "true":
-		return f.uploadNullLatest(objectKey, versionsDir, signatures)
+		return f.uploadNullLatest(objectKey, versionsDir, tsNs, signatures)
 	case latestName != "":
-		return f.uploadLatest(objectKey, versionsDir.Child(latestName), signatures)
+		return f.uploadLatest(objectKey, versionsDir.Child(latestName), tsNs, signatures)
 	case isCreate:
 		// A create event lands before the pointer is written.
 		return true, nil
 	default:
-		return f.uploadNullLatest(objectKey, versionsDir, signatures)
+		return f.uploadNullLatest(objectKey, versionsDir, tsNs, signatures)
 	}
 }
 
@@ -389,18 +391,18 @@ func (f *s3VersionFlattener) applyLatest(versionsDir util.FullPath, dirEntry *fi
 // without touching the pointer, so on a miss the newest remaining version wins
 // (or a flat delete when none survives) — the same rescan the S3 read path
 // falls back to.
-func (f *s3VersionFlattener) uploadNullLatest(objectKey, versionsDir util.FullPath, signatures []int32) (bool, error) {
-	if found, err := f.uploadNullObject(objectKey, signatures); found || err != nil {
+func (f *s3VersionFlattener) uploadNullLatest(objectKey, versionsDir util.FullPath, tsNs int64, signatures []int32) (bool, error) {
+	if found, err := f.uploadNullObject(objectKey, tsNs, signatures); found || err != nil {
 		return true, err
 	}
-	latestName, err := f.latestVersionFileName(versionsDir)
+	latestName, err := latestVersionFileName(context.Background(), f.filerSource, versionsDir)
 	if err != nil {
 		return true, err
 	}
 	if latestName == "" {
-		return false, f.deleteObject(objectKey, signatures)
+		return false, f.deleteObject(objectKey, tsNs, signatures)
 	}
-	return f.uploadLatest(objectKey, versionsDir.Child(latestName), signatures)
+	return f.uploadLatest(objectKey, versionsDir.Child(latestName), tsNs, signatures)
 }
 
 // nullObject returns the object at the regular path, or nil. A folder is none,
@@ -414,34 +416,39 @@ func (f *s3VersionFlattener) nullObject(objectKey util.FullPath) (*filer_pb.Entr
 }
 
 // uploadNullObject flattens the null object and reports whether there is one.
-func (f *s3VersionFlattener) uploadNullObject(objectKey util.FullPath, signatures []int32) (bool, error) {
+func (f *s3VersionFlattener) uploadNullObject(objectKey util.FullPath, tsNs int64, signatures []int32) (bool, error) {
 	if object, err := f.nullObject(objectKey); object == nil {
 		return false, err
 	}
-	return f.uploadLatest(objectKey, objectKey, signatures)
+	return f.uploadLatest(objectKey, objectKey, tsNs, signatures)
 }
 
 // latestVersionFileName returns the name of the newest version file under
 // versionsDir by version-id order — delete markers included, the upload
-// resolves them to a flat delete — or "" when no version entry remains. It
+// resolves them to a flat delete — or "" when no version entry remains. A null
+// delete marker has no time in its id, so its mtime is compared instead. It
 // paginates: the filer caps one request at DirListingLimit, and old-format
 // version names sort oldest-first, so a single page can miss the true latest.
-func (f *s3VersionFlattener) latestVersionFileName(versionsDir util.FullPath) (string, error) {
-	var latestName, latestId string
-	err := f.filerSource.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+func latestVersionFileName(ctx context.Context, filerClient filer_pb.FilerClient, versionsDir util.FullPath) (string, error) {
+	var latest, nullMarker *filer_pb.Entry
+	err := filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		startFrom := ""
 		for {
 			var lastName string
 			var pageCount uint32
-			if err := filer_pb.SeaweedList(context.Background(), client, string(versionsDir), "", func(entry *filer_pb.Entry, _ bool) error {
+			if err := filer_pb.SeaweedList(ctx, client, string(versionsDir), "", func(entry *filer_pb.Entry, _ bool) error {
 				pageCount++
 				if entry == nil {
 					return nil
 				}
 				lastName = entry.Name
 				versionId := s3api.VersionIdFromEntry(entry)
-				if versionId != "" && (latestId == "" || s3api.CompareVersionIds(versionId, latestId) < 0) {
-					latestId, latestName = versionId, entry.Name
+				switch {
+				case versionId == "":
+				case versionId == "null":
+					nullMarker = entry
+				case latest == nil || s3api.CompareVersionIds(versionId, s3api.VersionIdFromEntry(latest)) < 0:
+					latest = entry
 				}
 				return nil
 			}, startFrom, false, filer.PaginationSize); err != nil {
@@ -453,10 +460,13 @@ func (f *s3VersionFlattener) latestVersionFileName(versionsDir util.FullPath) (s
 			startFrom = lastName
 		}
 	})
-	return latestName, err
+	if s3api.SelectLatestVersionId([]*filer_pb.Entry{latest, nullMarker}) == "null" {
+		latest = nullMarker
+	}
+	return latest.GetName(), err
 }
 
-func (f *s3VersionFlattener) uploadLatest(objectKey, sourceKey util.FullPath, signatures []int32) (bool, error) {
+func (f *s3VersionFlattener) uploadLatest(objectKey, sourceKey util.FullPath, tsNs int64, signatures []int32) (bool, error) {
 	entry, _, _, err := filer_pb.GetEntry(context.Background(), f.filerSource, sourceKey)
 	if err != nil {
 		if errors.Is(err, filer_pb.ErrNotFound) {
@@ -471,10 +481,10 @@ func (f *s3VersionFlattener) uploadLatest(objectKey, sourceKey util.FullPath, si
 	if sourceKey != objectKey && s3api.VersionIdFromEntry(entry) == "" {
 		// The pointer names the object of another key.
 		versionsDir, _ := sourceKey.DirAndName()
-		return f.uploadNullLatest(objectKey, util.FullPath(versionsDir), signatures)
+		return f.uploadNullLatest(objectKey, util.FullPath(versionsDir), tsNs, signatures)
 	}
 	if string(entry.Extended[s3_constants.ExtDeleteMarkerKey]) == "true" {
-		return false, f.deleteObject(objectKey, signatures)
+		return false, f.deleteObject(objectKey, tsNs, signatures)
 	}
 	entry = s3api.PrefixObjectSource(entry)
 	var mTime int64
@@ -498,9 +508,11 @@ func (f *s3VersionFlattener) isExcludedObject(objectKey, versionsDir util.FullPa
 		isEntryExcluded(dir, &filer_pb.Entry{Name: name}, f.reExcludeFileName, f.excludeFileNames, f.excludePathPatterns)
 }
 
-func (f *s3VersionFlattener) deleteObject(objectKey util.FullPath, signatures []int32) error {
+// deleteObject deletes the flattened key, which holds nothing since the change at
+// tsNs, 0 if that is not known.
+func (f *s3VersionFlattener) deleteObject(objectKey util.FullPath, tsNs int64, signatures []int32) error {
 	if !f.doDeleteFiles || f.dataSink.IsIncremental() {
 		return nil
 	}
-	return sink.DeleteObject(f.dataSink, destKey(f.dataSink, f.targetPath, f.sourcePath, objectKey, 0), signatures)
+	return sink.DeleteEntryLatest(f.dataSink, destKey(f.dataSink, f.targetPath, f.sourcePath, objectKey, 0), tsNs, signatures)
 }

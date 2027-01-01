@@ -34,6 +34,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // A bucket creation lists collections. The RPC carried no deadline, so a
@@ -256,6 +258,11 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 	// Get authenticated identity from context (secure, cannot be spoofed)
 	currentIdentityId := s3_constants.GetIdentityNameFromContext(r)
 
+	if _, errCode := putObjectACLValue(r, nil, s3_constants.AmzCannedAcl); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
+
 	// Parse any requested bucket ACL (canned ACL or grant headers) up front so it
 	// can be validated, persisted on creation, and factored into the already-exists
 	// response. A "private" canned ACL is the default and counts as no explicit ACL.
@@ -274,6 +281,11 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidBucketAclWithObjectOwnership)
 		return
 	}
+	tags, errCode := newBucketTags(r)
+	if errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
 	// As in AWS, s3:CreateBucket alone does not allow these settings.
 	var subresources []string
 	if ownership != "" {
@@ -284,6 +296,9 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 	}
 	if objectLockEnabled {
 		subresources = append(subresources, "object-lock", "versioning")
+	}
+	if len(tags) > 0 {
+		subresources = append(subresources, "tagging")
 	}
 	if s3a.iam.isEnabled() {
 		for _, subresource := range subresources {
@@ -310,6 +325,15 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 				return
 			}
 			aclGrantsBytes = grantsBytes
+		}
+	}
+
+	var metadataBytes []byte
+	if len(tags) > 0 {
+		if metadataBytes, err = (&BucketMetadata{Tags: tags}).marshal(); err != nil {
+			glog.Errorf("PutBucketHandler: tags of %s: %v", bucket, err)
+			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+			return
 		}
 	}
 
@@ -391,6 +415,10 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 				entry.Extended = make(map[string][]byte)
 			}
 			entry.Extended[s3_constants.ExtOwnershipKey] = []byte(ownership)
+		}
+
+		if len(metadataBytes) > 0 {
+			entry.Content = metadataBytes
 		}
 
 		// Set Object Lock configuration atomically during bucket creation
@@ -555,9 +583,30 @@ func (s3a *S3ApiServer) DeleteBucketHandler(w http.ResponseWriter, r *http.Reque
 	}
 	// The filer resolves and drops the bucket's collection inside the delete;
 	// it keeps a shared one rather than risk another bucket's volumes.
-	err := s3a.rm(r.Context(), s3a.option.BucketsPath, bucket, false, true)
+	holdsLockedObject := false
+	err := retryFilerOp(r.Context(), "rm bucket "+bucket, func() error {
+		return s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+			_, err := filer_pb.DoRemoveRequest(r.Context(), client, &filer_pb.DeleteEntryRequest{
+				Directory:            s3a.option.BucketsPath,
+				Name:                 bucket,
+				IsRecursive:          true,
+				IgnoreRecursiveError: true,
+				// one can be stored behind the checks above
+				RefuseObjectLocked: true,
+			})
+			if holdsLockedObject = status.Code(err) == codes.FailedPrecondition; holdsLockedObject {
+				return nil // an answer: neither sent again nor to another filer
+			}
+			return err
+		})
+	})
 	if err != nil {
+		glog.Errorf("DeleteBucketHandler: delete bucket %s: %v", bucket, err)
 		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+		return
+	}
+	if holdsLockedObject {
+		s3err.WriteErrorResponse(w, r, s3err.ErrBucketNotEmpty)
 		return
 	}
 
@@ -1056,6 +1105,7 @@ func buildResourceARN(bucket, object string) string {
 // caller with credentials that allow no more may read what everyone may.
 func (s3a *S3ApiServer) AuthWithPublicRead(handler http.HandlerFunc, action Action) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		scrubInternalHeaders(r)
 		bucket, object := s3_constants.GetBucketAndObject(r)
 		if objectRequest, deferred := s3a.deferAnonymousObjectRead(r, action, bucket, object); deferred {
 			handler(w, objectRequest)
@@ -1066,8 +1116,12 @@ func (s3a *S3ApiServer) AuthWithPublicRead(handler http.HandlerFunc, action Acti
 
 		glog.V(4).Infof("AuthWithPublicRead: bucket=%s, object=%s, authType=%v, isAnonymous=%v", bucket, object, authType, isAnonymous)
 
+		// An object read that was not deferred names a subresource: what its bucket
+		// grants to the public says nothing about it.
+		decidedOnEntry := object != "" && s3a.iam.isEnabled() && !isSOSAPIObject(strings.TrimPrefix(object, "/"))
+
 		// For anonymous requests, check if bucket allows public read via bucket policies or ACLs
-		if isAnonymous {
+		if isAnonymous && !decidedOnEntry {
 			// Loading the bucket config on a cache miss also refreshes the
 			// compiled policy, so a remotely deleted policy cannot leave a
 			// stale verdict in the engine.

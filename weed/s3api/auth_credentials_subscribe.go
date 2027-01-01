@@ -3,6 +3,7 @@ package s3api
 import (
 	"context"
 	"strings"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -10,6 +11,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/s3_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -83,6 +85,40 @@ func (s3a *S3ApiServer) subscribeMetaEvents(clientName string, lastTsNs int64, p
 		glog.V(1).Infof("iam follow metadata changes: %v", err)
 		return true
 	})
+}
+
+// FollowIamConfigChanges reloads the identities after each change under /etc/iam
+// until ctx is done, for a server that has no S3ApiServer to subscribe for it.
+func (iam *IdentityAccessManagement) FollowIamConfigChanges(ctx context.Context, option *S3ApiServerOption) {
+	iam.m.RLock()
+	filerClient := iam.filerClient
+	iam.m.RUnlock()
+	// The credential store then reads from the filer that is followed.
+	iam.SetFilerClient(filerClient)
+
+	metadataFollowOption := &pb.MetadataFollowOption{
+		ClientName:       "iam",
+		ClientId:         util.RandomInt32(),
+		PathPrefix:       filer.IamConfigDirectory,
+		StartTsNs:        metadataFollowStart(option),
+		FilerTokenSource: security.FilerAdminToken,
+		ParentContext:    ctx,
+	}
+	for i := 1; ctx.Err() == nil; i++ {
+		iam.scheduleReload(filer.IamConfigDirectory)
+		current := filerClient.GetCurrentFiler()
+		metadataFollowOption.ClientEpoch++
+		err := pb.FollowMetadata(current, option.GrpcDialOption, metadataFollowOption, func(resp *filer_pb.SubscribeMetadataResponse) error {
+			iam.scheduleReload(resp.Directory)
+			return nil
+		})
+		glog.V(1).Infof("iam follow metadata changes on %s: %v", current, err)
+		filerClient.SwitchCurrentFiler(current, option.Filers[i%len(option.Filers)])
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Second):
+		}
+	}
 }
 
 // onIamConfigChange handles IAM config file changes (create, update, delete).

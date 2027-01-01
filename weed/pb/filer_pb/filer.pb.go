@@ -89,6 +89,7 @@ const (
 	FilerError_TTL_NOT_ALLOWED       FilerError = 8  // require_no_ttl and the path resolves to a TTL
 	FilerError_LOCK_NOT_HELD         FilerError = 9  // lock_token does not hold lock_name
 	FilerError_STORE_NOT_SHARED      FilerError = 10 // a lock_name write while a lock ring peer may run on another store
+	FilerError_BUCKET_DELETED        FilerError = 12 // the bucket was deleted while the write waited
 )
 
 // Enum value maps for FilerError.
@@ -105,6 +106,7 @@ var (
 		8:  "TTL_NOT_ALLOWED",
 		9:  "LOCK_NOT_HELD",
 		10: "STORE_NOT_SHARED",
+		12: "BUCKET_DELETED",
 	}
 	FilerError_value = map[string]int32{
 		"OK":                    0,
@@ -118,6 +120,7 @@ var (
 		"TTL_NOT_ALLOWED":       8,
 		"LOCK_NOT_HELD":         9,
 		"STORE_NOT_SHARED":      10,
+		"BUCKET_DELETED":        12,
 	}
 )
 
@@ -3682,8 +3685,12 @@ type DeleteEntryRequest struct {
 	IsMoved          bool              `protobuf:"varint,13,opt,name=is_moved,json=isMoved,proto3" json:"is_moved,omitempty"`   // set on a forwarded request so the owner applies it locally
 	LockName         string            `protobuf:"bytes,14,opt,name=lock_name,json=lockName,proto3" json:"lock_name,omitempty"` // see UpdateEntryRequest.lock_name
 	LockToken        string            `protobuf:"bytes,15,opt,name=lock_token,json=lockToken,proto3" json:"lock_token,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// Fail with FailedPrecondition, before anything is deleted, if the entry or,
+	// in a recursive delete, one below it is under S3 Object Lock. Checked under
+	// the filer's per-path lock.
+	RefuseObjectLocked bool `protobuf:"varint,16,opt,name=refuse_object_locked,json=refuseObjectLocked,proto3" json:"refuse_object_locked,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *DeleteEntryRequest) Reset() {
@@ -3814,6 +3821,13 @@ func (x *DeleteEntryRequest) GetLockToken() string {
 	return ""
 }
 
+func (x *DeleteEntryRequest) GetRefuseObjectLocked() bool {
+	if x != nil {
+		return x.RefuseObjectLocked
+	}
+	return false
+}
+
 type DeleteEntryResponse struct {
 	state         protoimpl.MessageState     `protogen:"open.v1"`
 	Error         string                     `protobuf:"bytes,1,opt,name=error,proto3" json:"error,omitempty"`
@@ -3879,11 +3893,14 @@ type AtomicRenameEntryRequest struct {
 	FailIfTargetExists bool `protobuf:"varint,6,opt,name=fail_if_target_exists,json=failIfTargetExists,proto3" json:"fail_if_target_exists,omitempty"`
 	// Set on a rename forwarded to the source's write owner, so it is not
 	// forwarded again.
-	IsMoved       bool   `protobuf:"varint,7,opt,name=is_moved,json=isMoved,proto3" json:"is_moved,omitempty"`
-	LockName      string `protobuf:"bytes,8,opt,name=lock_name,json=lockName,proto3" json:"lock_name,omitempty"` // see UpdateEntryRequest.lock_name
-	LockToken     string `protobuf:"bytes,9,opt,name=lock_token,json=lockToken,proto3" json:"lock_token,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	IsMoved   bool   `protobuf:"varint,7,opt,name=is_moved,json=isMoved,proto3" json:"is_moved,omitempty"`
+	LockName  string `protobuf:"bytes,8,opt,name=lock_name,json=lockName,proto3" json:"lock_name,omitempty"` // see UpdateEntryRequest.lock_name
+	LockToken string `protobuf:"bytes,9,opt,name=lock_token,json=lockToken,proto3" json:"lock_token,omitempty"`
+	// Fail with FailedPrecondition, before anything moves, if the source, an
+	// entry below it or the target is under S3 Object Lock.
+	RefuseObjectLocked bool `protobuf:"varint,10,opt,name=refuse_object_locked,json=refuseObjectLocked,proto3" json:"refuse_object_locked,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *AtomicRenameEntryRequest) Reset() {
@@ -3977,6 +3994,13 @@ func (x *AtomicRenameEntryRequest) GetLockToken() string {
 		return x.LockToken
 	}
 	return ""
+}
+
+func (x *AtomicRenameEntryRequest) GetRefuseObjectLocked() bool {
+	if x != nil {
+		return x.RefuseObjectLocked
+	}
+	return false
 }
 
 type AtomicRenameEntryResponse struct {
@@ -9274,7 +9298,7 @@ const file_filer_proto_rawDesc = "" +
 	"\tlog_ts_ns\x18\x02 \x01(\x03R\alogTsNs\x12%\n" +
 	"\x0eresend_checked\x18\x03 \x01(\bR\rresendChecked\x12%\n" +
 	"\x05entry\x18\x04 \x01(\v2\x0f.filer_pb.EntryR\x05entry\x12#\n" +
-	"\rlog_signature\x18\x05 \x01(\x05R\flogSignature\"\xae\x05\n" +
+	"\rlog_signature\x18\x05 \x01(\x05R\flogSignature\"\xe0\x05\n" +
 	"\x12DeleteEntryRequest\x12\x1c\n" +
 	"\tdirectory\x18\x01 \x01(\tR\tdirectory\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12$\n" +
@@ -9293,13 +9317,14 @@ const file_filer_proto_rawDesc = "" +
 	"\bis_moved\x18\r \x01(\bR\aisMoved\x12\x1b\n" +
 	"\tlock_name\x18\x0e \x01(\tR\blockName\x12\x1d\n" +
 	"\n" +
-	"lock_token\x18\x0f \x01(\tR\tlockToken\x1aC\n" +
+	"lock_token\x18\x0f \x01(\tR\tlockToken\x120\n" +
+	"\x14refuse_object_locked\x18\x10 \x01(\bR\x12refuseObjectLocked\x1aC\n" +
 	"\x15ExpectedExtendedEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\fR\x05value:\x028\x01\"w\n" +
 	"\x13DeleteEntryResponse\x12\x14\n" +
 	"\x05error\x18\x01 \x01(\tR\x05error\x12J\n" +
-	"\x0emetadata_event\x18\x02 \x01(\v2#.filer_pb.SubscribeMetadataResponseR\rmetadataEvent\"\xc4\x02\n" +
+	"\x0emetadata_event\x18\x02 \x01(\v2#.filer_pb.SubscribeMetadataResponseR\rmetadataEvent\"\xf6\x02\n" +
 	"\x18AtomicRenameEntryRequest\x12#\n" +
 	"\rold_directory\x18\x01 \x01(\tR\foldDirectory\x12\x19\n" +
 	"\bold_name\x18\x02 \x01(\tR\aoldName\x12#\n" +
@@ -9312,7 +9337,9 @@ const file_filer_proto_rawDesc = "" +
 	"\bis_moved\x18\a \x01(\bR\aisMoved\x12\x1b\n" +
 	"\tlock_name\x18\b \x01(\tR\blockName\x12\x1d\n" +
 	"\n" +
-	"lock_token\x18\t \x01(\tR\tlockToken\"0\n" +
+	"lock_token\x18\t \x01(\tR\tlockToken\x120\n" +
+	"\x14refuse_object_locked\x18\n" +
+	" \x01(\bR\x12refuseObjectLocked\"0\n" +
 	"\x19AtomicRenameEntryResponse\x12\x13\n" +
 	"\x05ts_ns\x18\x01 \x01(\x03R\x04tsNs\"\xc4\x02\n" +
 	"\x18StreamRenameEntryRequest\x12#\n" +
@@ -9720,7 +9747,7 @@ const file_filer_proto_rawDesc = "" +
 	"\x05SSE_C\x10\x01\x12\v\n" +
 	"\aSSE_KMS\x10\x02\x12\n" +
 	"\n" +
-	"\x06SSE_S3\x10\x03*\xf2\x01\n" +
+	"\x06SSE_S3\x10\x03*\x86\x02\n" +
 	"\n" +
 	"FilerError\x12\x06\n" +
 	"\x02OK\x10\x00\x12\x17\n" +
@@ -9734,7 +9761,8 @@ const file_filer_proto_rawDesc = "" +
 	"\x0fTTL_NOT_ALLOWED\x10\b\x12\x11\n" +
 	"\rLOCK_NOT_HELD\x10\t\x12\x14\n" +
 	"\x10STORE_NOT_SHARED\x10\n" +
-	"*u\n" +
+	"\x12\x12\n" +
+	"\x0eBUCKET_DELETED\x10\f*u\n" +
 	"\vPosixLockOp\x12\f\n" +
 	"\bTRY_LOCK\x10\x00\x12\n" +
 	"\n" +

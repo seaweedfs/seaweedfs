@@ -1100,6 +1100,7 @@ func (s3a *S3ApiServer) finalizeCopyDestination(owner pb.ServerAddress, dstBucke
 	default:
 		cleanupVersioningMetadata(dstEntry.Extended)
 		dstEntry.Extended[s3_constants.ExtETagKey] = []byte(etag)
+		s3a.markNotVersion(normalizedObject, dstEntry)
 
 		// Copy source reads resolve on the key's write owner, so a copy
 		// destination must commit there too — a destination written to the

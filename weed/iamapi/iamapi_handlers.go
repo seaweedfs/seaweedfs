@@ -36,9 +36,9 @@ func writeIamErrorResponse(w http.ResponseWriter, r *http.Request, reqID string,
 	switch errCode {
 	case iam.ErrCodeNoSuchEntityException:
 		s3err.WriteXMLResponse(w, r, http.StatusNotFound, errorResp)
-	case iam.ErrCodeMalformedPolicyDocumentException, iam.ErrCodeInvalidInputException, "ValidationError":
+	case iam.ErrCodeMalformedPolicyDocumentException, iam.ErrCodeInvalidInputException, iam.ErrCodeUnmodifiableEntityException, "ValidationError":
 		s3err.WriteXMLResponse(w, r, http.StatusBadRequest, errorResp)
-	case iam.ErrCodeDeleteConflictException, iam.ErrCodeEntityAlreadyExistsException:
+	case iam.ErrCodeDeleteConflictException, iam.ErrCodeEntityAlreadyExistsException, iam.ErrCodeConcurrentModificationException:
 		s3err.WriteXMLResponse(w, r, http.StatusConflict, errorResp)
 	case iam.ErrCodeServiceFailureException:
 		// We do not want to expose internal server error to the client

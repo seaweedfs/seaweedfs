@@ -311,6 +311,36 @@ func TestFlattenNullVersionDeletedRescansNewestVersion(t *testing.T) {
 	require.Empty(t, rs.deleted)
 }
 
+// A DELETE in a suspended bucket replaces the null version with a null delete
+// marker, which is the latest version although older versions have an id.
+func TestLatestVersionFileNameComparesTheNullMarkerByTime(t *testing.T) {
+	const older, newer = "v_00000000000000010000000000000000", "v_00000000000000020000000000000000"
+	for _, tc := range []struct {
+		name       string
+		markerTime int64
+		versions   []string
+		want       string
+	}{
+		{"newer marker", 30, []string{older, newer}, "v_null"},
+		{"older marker", 10, []string{older, newer}, newer},
+		{"only the marker", 10, nil, "v_null"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entries := map[string]*filer_pb.Entry{"/buckets/b/k.versions/v_null": {
+				Name:       "v_null",
+				Attributes: &filer_pb.FuseAttributes{Mtime: tc.markerTime},
+				Extended:   map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null"), s3_constants.ExtDeleteMarkerKey: []byte("true")},
+			}}
+			for _, name := range tc.versions {
+				entries["/buckets/b/k.versions/"+name] = &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{Mtime: 20}}
+			}
+			got, err := latestVersionFileName(context.Background(), &stubFilerClient{entries: entries}, "/buckets/b/k.versions")
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
 func TestFlattenNullVersionDeletedNewestIsDeleteMarker(t *testing.T) {
 	marker := &filer_pb.Entry{
 		Name:     "v_00000000000000020000000000000000",
@@ -840,4 +870,52 @@ func TestFlattenNullObjectOnFolder(t *testing.T) {
 	require.NotNil(t, rs.created["/b/k"])
 	require.False(t, rs.created["/b/k"].IsDirectory)
 	require.Equal(t, "data", string(rs.created["/b/k"].Content))
+}
+
+type latestSink struct {
+	*recordSink
+	deletedAt []int64
+}
+
+func (s *latestSink) CreateEntryLatest(key string, entry *filer_pb.Entry, signatures []int32) error {
+	return s.CreateEntry(key, entry, signatures)
+}
+
+func (s *latestSink) DeleteEntryLatest(key string, tsNs int64, signatures []int32) error {
+	s.deletedAt = append(s.deletedAt, tsNs)
+	return s.DeleteEntry(key, false, true, signatures)
+}
+
+// The sink keeps what was written on the target after the delete, so it needs
+// the time of the delete, not that of its delivery or none.
+func TestFlattenTellsWhenTheKeyWasDeleted(t *testing.T) {
+	marker := &filer_pb.Entry{Name: "k.versions", IsDirectory: true, Extended: pointerTo("2")}
+	marker.Extended[s3_constants.ExtLatestVersionIsDeleteMarker] = []byte("true")
+	empty := &filer_pb.Entry{Name: "k.versions", IsDirectory: true}
+	for _, tc := range []struct {
+		name     string
+		versions *filer_pb.Entry
+		event    *filer_pb.SubscribeMetadataResponse
+	}{
+		{"delete marker", marker, event("/buckets/b", "/buckets/b", empty, marker)},
+		{"last version", empty, event("/buckets/b/k.versions", "", &filer_pb.Entry{Name: "v_1", Extended: stampedAs("1")}, nil)},
+		{"null object", empty, event("/buckets/b", "", &filer_pb.Entry{Name: "k"}, nil)},
+		{"versions folder", nil, event("/buckets/b", "", empty, nil)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entries := map[string]*filer_pb.Entry{}
+			if tc.versions != nil {
+				entries["/buckets/b/k.versions"] = tc.versions
+			}
+			f, rs := newFlattener(entries)
+			s := &latestSink{recordSink: rs}
+			f.dataSink = s
+			tc.event.MutationTsNs, tc.event.TsNs = tc.event.TsNs, int64(30*time.Second)
+			handled, err := f.process(tc.event)
+			require.NoError(t, err)
+			require.True(t, handled)
+			require.Equal(t, []string{"/b/k"}, rs.deleted)
+			require.Equal(t, []int64{int64(10 * time.Second)}, s.deletedAt)
+		})
+	}
 }

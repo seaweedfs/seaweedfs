@@ -231,8 +231,8 @@ func TestRenameRefusesProtectedSourceAndTarget(t *testing.T) {
 			if err != nil {
 				t.Fatalf("rename: %v", err)
 			}
-			if len(renames) != 1 {
-				t.Fatalf("got %d AtomicRenameEntry calls, want 1", len(renames))
+			if len(renames) != 1 || !renames[0].RefuseObjectLocked {
+				t.Fatalf("got %d AtomicRenameEntry calls, want 1 that refuses locked objects", len(renames))
 			}
 		})
 	}

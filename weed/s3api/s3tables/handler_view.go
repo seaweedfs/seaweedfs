@@ -784,6 +784,9 @@ func (h *S3TablesHandler) handleDeleteView(w http.ResponseWriter, r *http.Reques
 		if err != nil {
 			return err
 		}
+		if err := checkViewRootUnlocked(r.Context(), client, bucketName, viewPath, &current); err != nil {
+			return err
+		}
 		// The claim holds only while the view is as authorization read it, so
 		// a policy changed, set or removed since then sends the delete back.
 		claimed := snapshotExtended(view.Extended)
@@ -807,6 +810,10 @@ func (h *S3TablesHandler) handleDeleteView(w http.ResponseWriter, r *http.Reques
 			h.writeError(w, http.StatusConflict, ErrCodeConflict, "view changed during delete, retry the request")
 			return err
 		}
+		if errors.Is(err, ErrObjectLocked) {
+			h.writeError(w, http.StatusConflict, ErrCodeConflict, err.Error())
+			return err
+		}
 		if errors.Is(err, filer_pb.ErrNotFound) {
 			h.writeError(w, http.StatusNotFound, ErrCodeNoSuchView, fmt.Sprintf("view %s not found", viewName))
 			return err
@@ -821,6 +828,25 @@ func (h *S3TablesHandler) handleDeleteView(w http.ResponseWriter, r *http.Reques
 
 	h.writeJSON(w, http.StatusOK, nil)
 	return nil
+}
+
+// checkViewRootUnlocked returns ErrObjectLocked when a renamed view's files,
+// which stay at its old path, are under Object Lock. Files that are not only
+// this view's outlive it, so they do not keep it.
+func checkViewRootUnlocked(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName, viewPath string, metadata *tableMetadataInternal) error {
+	root := metadata.root(bucketName, viewPath)
+	if root == viewPath {
+		return nil
+	}
+	if err := checkLocationUnclaimed(ctx, client, bucketName, viewPath, root); errors.Is(err, ErrLocationInUse) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if holds, err := ViewHoldsFiles(ctx, client, root, metadata.CreatedAt); holds || err != nil {
+		return err
+	}
+	return CheckNoObjectLock(ctx, client, root, nil)
 }
 
 // parseViewRef validates and resolves a (bucketARN, namespace, name) triple.

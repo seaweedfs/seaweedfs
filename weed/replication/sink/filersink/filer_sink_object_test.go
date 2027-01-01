@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -18,8 +19,9 @@ import (
 // onePathFiler holds one entry, and refuses what a filer refuses.
 type onePathFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
-	entry   *filer_pb.Entry
-	hasKeys bool
+	entry    *filer_pb.Entry
+	hasKeys  bool
+	onDelete func()
 }
 
 func (f *onePathFiler) LookupDirectoryEntry(context.Context, *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -30,6 +32,12 @@ func (f *onePathFiler) LookupDirectoryEntry(context.Context, *filer_pb.LookupDir
 }
 
 func (f *onePathFiler) DeleteEntry(_ context.Context, req *filer_pb.DeleteEntryRequest) (*filer_pb.DeleteEntryResponse, error) {
+	if f.onDelete != nil {
+		f.onDelete()
+	}
+	if req.IfNotModifiedAfterNs > 0 && getEntryMtimeNs(f.entry) > req.IfNotModifiedAfterNs {
+		return &filer_pb.DeleteEntryResponse{}, nil
+	}
 	if f.hasKeys && !req.IsRecursive {
 		return &filer_pb.DeleteEntryResponse{Error: filer.MsgFailDelNonEmptyFolder + ": " + req.Name}, nil
 	}
@@ -77,7 +85,7 @@ func folderObject() *filer_pb.Entry {
 	return &filer_pb.Entry{Name: "k", IsDirectory: true, Content: []byte("body"), Attributes: &filer_pb.FuseAttributes{Mime: s3_constants.FolderMimeType}}
 }
 
-func TestDeleteObjectLeavesOtherKeys(t *testing.T) {
+func TestDeleteEntryLatestLeavesOtherKeys(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		entry   *filer_pb.Entry
@@ -93,7 +101,7 @@ func TestDeleteObjectLeavesOtherKeys(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &onePathFiler{entry: tc.entry, hasKeys: tc.hasKeys}
-			require.NoError(t, sinkOn(t, f).DeleteObject("/buckets/b/k", nil))
+			require.NoError(t, sinkOn(t, f).DeleteEntryLatest("/buckets/b/k", 0, nil))
 			require.Equal(t, tc.hasKeys, f.hasKeys)
 			require.Equal(t, tc.stays, f.entry != nil)
 			if tc.hasKeys {
@@ -102,6 +110,45 @@ func TestDeleteObjectLeavesOtherKeys(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDeleteEntryLatestKeepsWhatIsNewer(t *testing.T) {
+	written := func(mtime int64, versionId string, onFolder bool) *filer_pb.Entry {
+		entry := storedObject(onFolder)
+		entry.Attributes.Mtime = mtime
+		if versionId != "" {
+			entry.Extended = map[string][]byte{s3_constants.ExtVersionIdKey: []byte(versionId)}
+		}
+		return entry
+	}
+	const deletedAt = int64(10 * time.Second)
+	for _, tc := range []struct {
+		name  string
+		entry *filer_pb.Entry
+		tsNs  int64
+		stays bool
+	}{
+		{"older", written(9, "", false), deletedAt, false},
+		{"newer", written(11, "", false), deletedAt, true},
+		{"newer null version", written(11, "null", false), deletedAt, true},
+		{"newer on a folder", written(11, "", true), deletedAt, true},
+		{"copy of a version", written(11, "v1", false), deletedAt, false},
+		{"time of the delete not known", written(11, "", false), 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &onePathFiler{entry: tc.entry, hasKeys: tc.entry.IsDirectory}
+			require.NoError(t, sinkOn(t, f).DeleteEntryLatest("/buckets/b/k", tc.tsNs, nil))
+			require.Equal(t, tc.stays, f.entry != nil)
+			if tc.stays {
+				require.Equal(t, "data", string(f.entry.Content))
+			}
+		})
+	}
+
+	f := &onePathFiler{entry: written(9, "", false)}
+	f.onDelete = func() { f.entry = written(11, "", false) }
+	require.NoError(t, sinkOn(t, f).DeleteEntryLatest("/buckets/b/k", deletedAt, nil))
+	require.NotNil(t, f.entry, "written between the lookup and the delete")
 }
 
 func TestCreateEntryLatestOnFolder(t *testing.T) {
