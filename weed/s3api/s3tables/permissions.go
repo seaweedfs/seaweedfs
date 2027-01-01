@@ -396,6 +396,9 @@ func validatePolicyDocument(raw string) error {
 			if strings.EqualFold(arnService(resource), "s3vectors") {
 				return fmt.Errorf("resource %q is not enforceable in a resource policy", resource)
 			}
+			if err := policy_engine.CheckResource(resource); err != nil {
+				return fmt.Errorf("invalid policy document: %w", err)
+			}
 		}
 	}
 	return nil
@@ -569,7 +572,7 @@ func matchesDenyStatement(operation, principal, resourcePolicy, resourceARN stri
 		if stmt.Effect != "Deny" ||
 			!stmt.deniesCaller(principal, ctx) ||
 			!stmt.deniesAction(fullAction) ||
-			(resourceARN != "" && !matchesResource(stmt.Resource, resourceARN)) {
+			(resourceARN != "" && !deniesResource(stmt.Resource, resourceARN)) {
 			continue
 		}
 		matched, usable := matchesConditions(stmt.Condition, ctx)
@@ -677,7 +680,7 @@ func denyLeftBehind(srcPolicy, srcARN string, src *PolicyContext, destPolicy, de
 // coversName reports whether a Deny can apply to the table or view that ctx names,
 // going by its Resource and its conditions on the namespace and the name.
 func coversName(stmt Statement, resourceARN string, ctx *PolicyContext) bool {
-	if !matchesResource(stmt.Resource, resourceARN) {
+	if !deniesResource(stmt.Resource, resourceARN) {
 		return false
 	}
 	if _, usable := matchesConditions(stmt.Condition, ctx); !usable || stmt.splitCondition {
@@ -1248,6 +1251,15 @@ func matchesResource(resourceSpec interface{}, resourceARN string) bool {
 	}
 
 	return false
+}
+
+// deniesResource is matchesResource for a Deny, which also applies to what it names without an ARN.
+func deniesResource(resourceSpec interface{}, resourceARN string) bool {
+	return matchesResource(resourceSpec, resourceARN) || slices.ContainsFunc(statementActions(resourceSpec), func(resource string) bool {
+		return policy_engine.NamesResource(resource, resourceARN, func(pattern, name string) bool {
+			return wildcard.MatchesWildcard(pattern, name) || wildcard.MatchesWildcard("bucket/"+pattern, name)
+		})
+	})
 }
 
 // matchesResourcePattern checks if a resource ARN matches a pattern (supports wildcards)

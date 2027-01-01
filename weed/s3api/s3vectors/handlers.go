@@ -585,6 +585,9 @@ func validateVectorPolicy(raw string) error {
 			if service := arnService(resource); service != "" && service != "s3vectors" {
 				return fmt.Errorf("invalid policy document: resource %q is not enforceable in a vector bucket policy", resource)
 			}
+			if err := policy_engine.CheckResource(resource); err != nil {
+				return fmt.Errorf("invalid policy document: %w", err)
+			}
 		}
 	}
 	return nil
