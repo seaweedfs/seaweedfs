@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/pkg/sftp"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -634,5 +635,26 @@ func TestUploadedStatKeepsLaterChanges(t *testing.T) {
 				t.Fatalf("the id of the upload stays on the entry")
 			}
 		})
+	}
+}
+
+// Under a TTL rule, a file that keeps an old mtime lives as long as any other.
+func TestUploadWithOldMtimeUnderTtl(t *testing.T) {
+	const p = "/buckets/b/f"
+	now := time.Now()
+	stored := &filer.Entry{FullPath: p, Attr: filer.Attr{Crtime: now, Mtime: now, Mode: 0644}, Extended: map[string][]byte{extUploadIdKey: []byte("mine")}}
+	stored.ApplyStorageTtl(3600)
+	fs, fake := newLockTestServer(t, map[string]*filer_pb.Entry{p: stored.ToProtoEntry()})
+	old := uint32(now.AddDate(-1, 0, 0).Unix())
+	stats := []fileStat{{flags: sftp.FileAttrFlags{Acmodtime: true}, attrs: &sftp.FileStat{Mtime: old, Atime: old}}}
+	if err := fs.setUploadedStat(p, "mine", nil, stats); err != nil {
+		t.Fatalf("set attributes: %v", err)
+	}
+	got := fake.lastUpdate.GetEntry()
+	if got.GetAttributes().GetMtime() != int64(old) || got.GetAttributes().GetTtlSec() != 3600 {
+		t.Fatalf("stored %v, want the old mtime and the TTL", got)
+	}
+	if got.IsExpired() {
+		t.Fatalf("the new file has expired: %v", got)
 	}
 }

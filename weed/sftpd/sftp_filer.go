@@ -27,6 +27,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/security/user"
 	weed_server "github.com/seaweedfs/seaweedfs/weed/server"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
@@ -1059,8 +1060,9 @@ func (fs *SftpServer) putFile(filepath string, reader io.Reader, principal user.
 const setUploadedStatAttempts = 10
 
 // extUploadIdKey marks the entry of an upload until its attributes are set. The
-// filer stores headers with this prefix, and no S3 reader gets them.
-const extUploadIdKey = s3_constants.ExtAmzPrefix + "Sftp-Upload-Id"
+// filer stores headers that start with Seaweed-; one with ExtAmzPrefix would
+// make the file an S3 object, whose TTL counts from its mtime.
+const extUploadIdKey = needle.PairNamePrefix + "X-Sftp-Upload-Id"
 
 // setUploadedStat sets the owner and the attributes of the upload uploadId that
 // the filer has stored. The entry is written back whole, so it is read again if
