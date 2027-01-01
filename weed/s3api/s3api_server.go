@@ -1007,7 +1007,13 @@ func recheckedErrorCode(errCode, recheck s3err.ErrorCode) s3err.ErrorCode {
 // For example, if domains are ["s3.example.com", "develop.s3.example.com"],
 // then "develop.s3.example.com" is path-style (parent "s3.example.com" is in the list),
 // while "s3.example.com" is virtual-host style.
-func classifyDomainNames(domainNames []string) (pathStyleDomains, virtualHostDomains []string) {
+func classifyDomainNames(configured []string) (pathStyleDomains, virtualHostDomains []string) {
+	var domainNames []string
+	for _, domainName := range configured {
+		if domainName = strings.TrimSpace(domainName); domainName != "" {
+			domainNames = append(domainNames, domainName)
+		}
+	}
 	for _, domainName := range domainNames {
 		parts := strings.SplitN(domainName, ".", 2)
 		if len(parts) == 2 && slices.Contains(domainNames, parts[1]) {
