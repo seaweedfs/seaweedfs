@@ -81,6 +81,10 @@ func (s *Transactions) txnOf(ctx context.Context) *txn {
 	return t
 }
 
+func (s *Transactions) InTransaction(ctx context.Context) bool {
+	return s.txnOf(ctx) != nil
+}
+
 func (t *txn) of(db *DB) *dbTxn {
 	for _, b := range t.dbs {
 		if b.db == db {
