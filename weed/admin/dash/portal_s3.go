@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math/rand/v2"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -32,6 +33,7 @@ var (
 	errS3LoginRefused = errors.New("the S3 gateway refused the access key")
 	errS3AuthDisabled = errors.New("the S3 gateway does not check signatures")
 	errNoS3Endpoint   = errors.New("no S3 gateway address is known")
+	errS3NotHTTPS     = errors.New("[https.client] is enabled, but the S3 gateway address does not use https")
 )
 
 // signInWithS3Key lets the S3 gateway decide whether the key pair is valid.
@@ -114,8 +116,9 @@ func (s *AdminServer) PortalS3Client(r *http.Request) (*s3.Client, error) {
 // portalS3Endpoint is the configured S3 address, or else one that a running
 // gateway reported to the master.
 func (s *AdminServer) portalS3Endpoint(ctx context.Context) (string, error) {
+	httpsOnly := util_http.GetGlobalHttpClient().GetHttpScheme() == "https"
 	if s.s3PublicEndpoint != "" {
-		return s.s3PublicEndpoint, nil
+		return pickS3Endpoint([]string{s.s3PublicEndpoint}, httpsOnly)
 	}
 	if s.masterClient == nil {
 		return "", errNoS3Endpoint
@@ -137,8 +140,20 @@ func (s *AdminServer) portalS3Endpoint(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return pickS3Endpoint(endpoints, httpsOnly)
+}
+
+func pickS3Endpoint(endpoints []string, httpsOnly bool) (string, error) {
 	if len(endpoints) == 0 {
 		return "", errNoS3Endpoint
+	}
+	if httpsOnly {
+		endpoints = slices.DeleteFunc(endpoints, func(endpoint string) bool {
+			return !strings.HasPrefix(strings.ToLower(endpoint), "https://")
+		})
+		if len(endpoints) == 0 {
+			return "", errS3NotHTTPS
+		}
 	}
 	return endpoints[rand.IntN(len(endpoints))], nil
 }
@@ -225,6 +240,9 @@ func portalLoginErrorMessage(err error) string {
 		return "Invalid credentials"
 	case errors.Is(err, errNoS3Endpoint):
 		return "Invalid credentials. Sign-in with an S3 access key is not available: no S3 gateway was found."
+	case errors.Is(err, errS3NotHTTPS):
+		glog.Warningf("S3 portal sign-in refused: %v", err)
+		return "Sign-in with an S3 access key is not available: the S3 gateway address does not use HTTPS."
 	case errors.Is(err, errS3AuthDisabled):
 		glog.Warningf("S3 portal sign-in refused: %v", err)
 		return "Sign-in with an S3 access key is not available: the S3 gateway has no users configured."
