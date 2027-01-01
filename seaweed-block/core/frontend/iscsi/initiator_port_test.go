@@ -65,7 +65,8 @@ func startFirstWriteTarget(t *testing.T, givesUp bool, set ...func(*iscsi.Target
 	return tg, addr, b, ctx
 }
 
-var onePort = loginOptions{ISID: [6]byte{0x02, 0x3d, 0, 0, 0, 0xaa}}
+// The ISIDs that dialAndRequestLogin gives start with 0x02.
+var onePort = loginOptions{ISID: [6]byte{0x80, 0x3d, 0, 0, 0, 0xaa}}
 
 func sendWrite(t *testing.T, cli *testClient, lba uint32, block []byte) {
 	t.Helper()
