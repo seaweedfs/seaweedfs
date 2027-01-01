@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"math/rand"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -44,6 +45,8 @@ func TestARebuildTakesMoreWritesThanTheLogHolds(t *testing.T) {
 	base := pacedBase{primary, make(chan struct{}, blocks)}
 	exec := NewBlockExecutorWithDualLane(base, "", addr, coord, "r1")
 	defer exec.Stop()
+	end := sync.OnceFunc(func() { close(base.turns) })
+	defer end() // before Stop, which waits for a base lane that waits for a turn
 	closed := make(chan adapter.SessionCloseResult, 1)
 	exec.SetOnSessionClose(func(r adapter.SessionCloseResult) { closed <- r })
 	if err := exec.StartRebuild("r1", 7, 1, 1, 0); err != nil {
@@ -70,7 +73,7 @@ func TestARebuildTakesMoreWritesThanTheLogHolds(t *testing.T) {
 			base.turns <- struct{}{}
 		}
 	}
-	close(base.turns)
+	end()
 	ctx, cancel := waits.Deadline(t, t.Context(), 30*time.Second)
 	defer cancel()
 	r, err := waits.Recv(ctx, "the end of the rebuild", closed)
