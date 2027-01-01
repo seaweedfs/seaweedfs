@@ -252,3 +252,34 @@ func TestFilerConfRulesGoWithTheFile(t *testing.T) {
 		}
 	})
 }
+
+// recreatingStore writes filer.conf again right after a lookup that missed it.
+type recreatingStore struct {
+	*stubFilerStore
+	recreate func()
+}
+
+func (s *recreatingStore) FindEntry(ctx context.Context, p util.FullPath) (*Entry, error) {
+	entry, err := s.stubFilerStore.FindEntry(ctx, p)
+	if recreate := s.recreate; err != nil && recreate != nil {
+		s.recreate = nil
+		recreate()
+	}
+	return entry, err
+}
+
+func TestFilerConfWrittenWhileItsDeletionIsRead(t *testing.T) {
+	store := &recreatingStore{stubFilerStore: newStubFilerStore()}
+	f := newTestFiler(t, store.stubFilerStore, nil)
+	f.Store = NewFilerStoreWrapper(store)
+	store.recreate = func() {
+		conf := &Entry{FullPath: util.NewFullPath(DirectoryEtcSeaweedFS, FilerConfName), Attr: Attr{Mode: 0644}, Content: []byte(`{"locations":[{"locationPrefix":"/data/","fsync":true}]}`)}
+		if err := f.CreateEntry(context.Background(), conf, nil, false, false, nil, false, 0); err != nil {
+			t.Error(err)
+		}
+	}
+	f.LoadFilerConf()
+	if !f.FilerConf.MatchStorageRule("/data/file").GetFsync() {
+		t.Error("the rule of the new filer.conf is gone")
+	}
+}

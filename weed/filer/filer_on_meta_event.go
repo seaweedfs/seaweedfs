@@ -212,19 +212,27 @@ func (f *Filer) reloadFilerConfiguration(entry *filer_pb.Entry) {
 		glog.Errorf("read filer conf chunks: %v", err)
 		return
 	}
+	f.filerConfUpdates.Add(1)
 	f.publishFilerConf(fc)
 }
 
 func (f *Filer) LoadFilerConf() {
-	fc := NewFilerConf()
-	err := util.Retry("loadFilerConf", func() error {
-		return fc.loadFromFiler(f)
-	})
-	if err != nil {
-		glog.Errorf("read filer conf: %v", err)
-		return
+	for {
+		updates := f.filerConfUpdates.Load()
+		fc := NewFilerConf()
+		err := util.Retry("loadFilerConf", func() error {
+			return fc.loadFromFiler(f)
+		})
+		if err != nil {
+			glog.Errorf("read filer conf: %v", err)
+			return
+		}
+		f.publishFilerConf(fc)
+		// An update meanwhile can be newer than what was read: read again.
+		if f.filerConfUpdates.Load() == updates {
+			return
+		}
 	}
-	f.publishFilerConf(fc)
 }
 
 // //////////////////////////////////
