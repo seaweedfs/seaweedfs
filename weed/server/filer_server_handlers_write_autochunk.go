@@ -263,7 +263,11 @@ func (fs *FilerServer) checkPermissions(ctx context.Context, r *http.Request, fi
 // a directory, a file above it. Each goes by the rule of its own path.
 func (fs *FilerServer) wormEnforcedForEntry(ctx context.Context, fullPath string) (bool, error) {
 	conf := fs.filer.FilerConf.Snapshot()
-	for p := fullPath; p != "/" && p != ""; p, _ = util.FullPath(p).DirAndName() {
+	from, found := conf.WormFrom(fullPath)
+	if !found {
+		return false, nil
+	}
+	for p := fullPath; len(p) >= from && p != "/" && p != ""; p, _ = util.FullPath(p).DirAndName() {
 		if !conf.MatchStorageRule(p).GetWorm() {
 			continue
 		}

@@ -108,6 +108,12 @@ func TestWormEnforcedAndIntersectsWorm(t *testing.T) {
 	assert.True(t, fc.IntersectsWorm("/buckets/open/"), "trailing slash")
 	assert.False(t, fc.IntersectsWorm("/buckets/open/other"))
 	assert.False(t, fc.IntersectsWorm("/buckets/op"), "a name prefix is not a directory prefix")
+
+	from, found := fc.Snapshot().WormFrom("/buckets/open/deep/a/b")
+	assert.True(t, found)
+	assert.Equal(t, len("/buckets/open/deep/"), from)
+	_, found = fc.Snapshot().WormFrom("/buckets/open/a/b")
+	assert.False(t, found, "no parent can be write-once")
 }
 
 // TestWormLegacyFalseIsNotAnOverride pins that the explicit "worm": false every
