@@ -1013,6 +1013,9 @@ func (s *WALStore) ReadRun(ctx context.Context, lba uint32, p []byte) (int, erro
 			}
 		}
 	}
+	if err := ctx.Err(); err != nil { // as ReadContext: a late read is no success
+		return 0, hydrationPending(err)
+	}
 	return int(n), nil
 }
 

@@ -105,6 +105,36 @@ func TestReadRunEndsWithItsContext(t *testing.T) {
 	if n, err := s.ReadRun(ctx, 0, make([]byte, 4*4096)); n != 0 || !errors.Is(err, context.Canceled) {
 		t.Fatalf("%d blocks, %v", n, err)
 	}
+
+	// It ends while the run reads: the run is late, but damage is still damage.
+	real := s.metadata
+	t.Cleanup(func() { s.metadata = real })
+	for _, damaged := range []bool{false, true} {
+		ctx, cancel := context.WithCancel(context.Background())
+		s.metadata = endsContext{cancel: cancel, damaged: damaged}
+		n, err := s.ReadRun(ctx, 0, make([]byte, 4*4096))
+		if n != 0 || err == nil || errors.Is(err, context.Canceled) == damaged {
+			t.Fatalf("damaged %v: %d blocks, %v", damaged, n, err)
+		}
+		if !damaged && !errors.Is(err, ErrChunkHydrationPending) {
+			t.Fatalf("%v, want %v, which the frontend retries", err, ErrChunkHydrationPending)
+		}
+	}
+}
+
+// endsContext ends the context of a run while its blocks are verified.
+type endsContext struct {
+	BlockMetadata
+	cancel  context.CancelFunc
+	damaged bool
+}
+
+func (m endsContext) VerifyExtent(uint32, []byte) error {
+	m.cancel()
+	if m.damaged {
+		return errors.New("damaged")
+	}
+	return nil
 }
 
 // A landing holds the lock of its block: a run that read past it could return
