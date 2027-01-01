@@ -1376,6 +1376,44 @@ func AppendCatalogRecordRoots(roots map[string][]string, bucketName, namespacePa
 // AddStagedRoots adds every live Iceberg stage-create to roots, under its
 // marker: its location and the record its commit would write.
 func AddStagedRoots(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName string, roots map[string][]string) error {
+	bucketPath := GetTableBucketPath(bucketName) + "/"
+	now := time.Now().UTC()
+	return eachStage(ctx, client, bucketName, func(markerPath, recordPath, location string, expiresAt time.Time) {
+		if root := warehouseDir(location); expiresAt.After(now) && strings.HasPrefix(root, bucketPath) {
+			roots[markerPath] = []string{root, recordPath}
+		}
+	})
+}
+
+// removeExpiredStages removes the Iceberg stage-creates of the bucket that
+// have expired, with the metadata staged for them, as the next stage of their
+// names would. One under Object Lock stays.
+func removeExpiredStages(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName string) error {
+	var expired []string
+	now := time.Now().UTC()
+	if err := eachStage(ctx, client, bucketName, func(markerPath, _, _ string, expiresAt time.Time) {
+		if !expiresAt.IsZero() && expiresAt.Before(now) {
+			expired = append(expired, markerPath)
+		}
+	}); err != nil {
+		return err
+	}
+	for _, markerPath := range expired {
+		// The marker goes last: without it nothing would find the metadata.
+		for _, name := range []string{strings.TrimSuffix(markerPath, ".json"), markerPath} {
+			if err := RemoveUnlocked(ctx, client, name); errors.Is(err, ErrObjectLocked) {
+				break
+			} else if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// eachStage calls visit for every stage-create marker of the bucket, with the
+// record that its commit would write. expiresAt is zero if it cannot be read.
+func eachStage(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName string, visit func(markerPath, recordPath, location string, expiresAt time.Time)) error {
 	stagedDir := path.Join(GetTableBucketPath(bucketName), StagedTablesDirName)
 	var namespaceKeys []string
 	if err := eachDirEntry(ctx, client, stagedDir, func(entry *filer_pb.Entry) bool {
@@ -1386,8 +1424,6 @@ func AddStagedRoots(ctx context.Context, client filer_pb.SeaweedFilerClient, buc
 	}); err != nil {
 		return err
 	}
-	bucketPath := GetTableBucketPath(bucketName) + "/"
-	now := time.Now().UTC()
 	for _, key := range namespaceKeys {
 		decoded, err := url.PathUnescape(key)
 		if err != nil {
@@ -1420,12 +1456,8 @@ func AddStagedRoots(ctx context.Context, client filer_pb.SeaweedFilerClient, buc
 				if entry.IsDirectory || json.Unmarshal(entry.Content, &marker) != nil {
 					return true
 				}
-				if expiresAt, err := time.Parse(time.RFC3339Nano, marker.ExpiresAt); err != nil || !expiresAt.After(now) {
-					return true
-				}
-				if root := warehouseDir(marker.Location); strings.HasPrefix(root, bucketPath) {
-					roots[path.Join(markerDir, entry.Name)] = []string{root, recordPath}
-				}
+				expiresAt, _ := time.Parse(time.RFC3339Nano, marker.ExpiresAt)
+				visit(path.Join(markerDir, entry.Name), recordPath, marker.Location, expiresAt)
 				return true
 			}); err != nil {
 				return err

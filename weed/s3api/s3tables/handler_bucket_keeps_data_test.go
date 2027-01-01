@@ -131,6 +131,32 @@ func TestDeleteTableBucketKeepsDataUnderAHiddenDirectory(t *testing.T) {
 	}
 }
 
+// A stage-create that was never committed keeps the bucket until it expires,
+// and then goes with it.
+func TestDeleteTableBucketAfterAStageExpired(t *testing.T) {
+	for expiresIn, want := range map[time.Duration]int{time.Hour: http.StatusConflict, -time.Hour: http.StatusOK} {
+		fs, m := startEmptyBucket(t)
+		markerDir := GetTableBucketPath(renameTestBucket)
+		for _, name := range []string{StagedTablesDirName, "ns", "t"} {
+			fs.Put(markerDir, name, nil)
+			markerDir = path.Join(markerDir, name)
+		}
+		fs.Put(markerDir, "stage", nil)
+		fs.PutFile(path.Join(markerDir, "stage"), "v1.metadata.json", time.Now())
+		content, err := json.Marshal(map[string]any{"location": renameLocation("ns/t"), "expires_at": time.Now().Add(expiresIn)})
+		require.NoError(t, err)
+		_, err = fs.Client.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{
+			Directory: markerDir, Entry: &filer_pb.Entry{Name: "stage.json", Content: content},
+		})
+		require.NoError(t, err)
+
+		status, resp := runHandler(t, m, fs.Client, "DeleteTableBucket", deleteTableBucketRequest(t))
+		assert.Equal(t, want, status, "expires in %v: %+v", expiresIn, resp)
+		assert.Equal(t, want == http.StatusConflict, fs.Get(path.Join(markerDir, "stage"), "v1.metadata.json") != nil)
+		assert.Equal(t, want == http.StatusConflict, fs.Get(TablesPath, renameTestBucket) != nil)
+	}
+}
+
 // pauseListClient runs pause just before the nth listing of dir, so a test can
 // land a competing write at a chosen step of a delete's directory walk.
 type pauseListClient struct {
