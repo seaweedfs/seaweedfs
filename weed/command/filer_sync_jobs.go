@@ -702,29 +702,30 @@ func eventLinks(resp *filer_pb.SubscribeMetadataResponse) (links []string) {
 	return links
 }
 
-// writeBackLinks adds the object keys a file event is about: every version of a
-// key is written to one remote object, so their events apply in log order. Of the
-// directories only one that releases a lock is about such a key, see retryKeptVersion.
+// writeBackLinks adds the object keys an event can write: every version of a key
+// goes to one remote object, so their events apply in log order. A directory entry
+// can hold the null version of "dir" and of "dir/".
 func writeBackLinks(resp *filer_pb.SubscribeMetadataResponse) []string {
 	links := eventLinks(resp)
-	if old := resp.EventNotification.OldEntry; old.GetIsDirectory() && releasesVersionLock(old, resp.EventNotification.NewEntry) {
-		key := string(util.NewFullPath(resp.Directory, old.Name))
-		links = append(links, key, key+"/")
-	}
-	addKey := func(dir string, entry *filer_pb.Entry) {
-		if entry == nil || entry.IsDirectory {
+	addKeys := func(dir string, entry *filer_pb.Entry) {
+		if entry == nil {
 			return
 		}
-		key, isVersion := strings.CutSuffix(dir, s3_constants.VersionsFolder)
-		if !isVersion {
-			key = string(util.NewFullPath(dir, entry.Name))
+		key := string(util.NewFullPath(dir, entry.Name))
+		keys := []string{key}
+		if entry.IsDirectory {
+			keys = append(keys, key+"/")
+		} else if versionOf, isVersion := strings.CutSuffix(dir, s3_constants.VersionsFolder); isVersion {
+			keys = append(keys, versionOf)
 		}
-		if !slices.Contains(links, key) {
-			links = append(links, key)
+		for _, key := range keys {
+			if !slices.Contains(links, key) {
+				links = append(links, key)
+			}
 		}
 	}
-	addKey(resp.Directory, resp.EventNotification.OldEntry)
-	addKey(filer_pb.MetadataEventTargetDirectory(resp), resp.EventNotification.NewEntry)
+	addKeys(resp.Directory, resp.EventNotification.OldEntry)
+	addKeys(filer_pb.MetadataEventTargetDirectory(resp), resp.EventNotification.NewEntry)
 	return links
 }
 

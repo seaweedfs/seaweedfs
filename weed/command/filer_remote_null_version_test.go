@@ -272,6 +272,12 @@ func TestWriteBackOrdersTheVersionsOfAKey(t *testing.T) {
 	}
 	directoryReleased := &filer_pb.SubscribeMetadataResponse{Directory: bucket, TsNs: 1, EventNotification: &filer_pb.EventNotification{
 		OldEntry: directory(s3_constants.LegalHoldOn), NewEntry: directory(s3_constants.LegalHoldOff), NewParentPath: bucket}}
+	retained := &filer_pb.Entry{Name: "k", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+		s3_constants.ExtObjectLockModeKey:     []byte(s3_constants.RetentionModeGovernance),
+		s3_constants.ExtRetentionUntilDateKey: []byte(fmt.Sprint(time.Now().Add(time.Hour).Unix()))}}
+	// its retention can end before the job looks at it
+	directoryRetained := &filer_pb.SubscribeMetadataResponse{Directory: bucket, TsNs: 1, EventNotification: &filer_pb.EventNotification{
+		OldEntry: retained, NewEntry: retained, NewParentPath: bucket}}
 	nullDeleted := &filer_pb.SubscribeMetadataResponse{Directory: bucket, TsNs: 1, EventNotification: &filer_pb.EventNotification{OldEntry: file("k")}}
 
 	for _, tc := range []struct {
@@ -286,6 +292,10 @@ func TestWriteBackOrdersTheVersionsOfAKey(t *testing.T) {
 		{"two new versions", create(bucket+"/k.versions", "v_1"), create(bucket+"/k.versions", "v_2"), true},
 		{"lock of a directory entry released, then a new version", directoryReleased, create(bucket+"/k.versions", "v_2"), true},
 		{"lock of a directory entry released, then a new version of k/", directoryReleased, create(bucket+"/k/.versions", "v_2"), true},
+		{"directory entry under retention updated, then a new version", directoryRetained, create(bucket+"/k.versions", "v_2"), true},
+		{"directory entry under retention updated, then a new version of k/", directoryRetained, create(bucket+"/k/.versions", "v_2"), true},
+		{"directory entry updated, then a key below it", directoryRetained, create(bucket+"/k", "x"), false},
+		{"object in a folder with the suffix, then a new version of it", create(bucket+"/k.versions", "x"), create(bucket+"/k.versions/x.versions", "v_2"), true},
 		{"a version of another key", nullUpdated, create(bucket+"/other.versions", "v_2"), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
