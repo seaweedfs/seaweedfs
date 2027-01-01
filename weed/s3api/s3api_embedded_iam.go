@@ -1359,50 +1359,36 @@ func iamPolicyArn(policyName string) string {
 	return fmt.Sprintf("arn:aws:iam:::policy/%s", policyName)
 }
 
-// getActions extracts actions from a policy document.
+// getActions returns the actions, like those that s3.configure gives to users, that stand
+// for an inline policy, and whether they stand for all of it. Requests are decided by the
+// policy itself where the store keeps it. No action stands for a Deny, so a policy with
+// one has none: they would allow what it denies.
 // S3 ARN format: arn:aws:s3:::bucket or arn:aws:s3:::bucket/path/*
 // res[5] contains the bucket and optional path after :::
-func (e *EmbeddedIamApi) getActions(policy *policy_engine.PolicyDocument) ([]string, error) {
-	var actions []string
-	// statements that no action stands for: the document decides on its own
-	hasVectorPolicy, allowsAnything := false, false
-
+func (e *EmbeddedIamApi) getActions(policy *policy_engine.PolicyDocument) (actions []string, complete bool) {
+	complete = true
 	for _, statement := range policy.Statement {
-		vectorOnly := len(statement.Action.Strings()) > 0
-		for _, action := range statement.Action.Strings() {
-			if !strings.HasPrefix(action, "s3vectors:") {
-				vectorOnly = false
-			}
-		}
-		if vectorOnly && (statement.Effect == policy_engine.PolicyEffectAllow || statement.Effect == policy_engine.PolicyEffectDeny) {
-			for _, resource := range statement.Resource.Strings() {
-				if resource == "*" || strings.HasPrefix(resource, "arn:aws:s3vectors:") {
-					hasVectorPolicy = true
-				}
-			}
-			continue
-		}
-
 		if statement.Effect != policy_engine.PolicyEffectAllow {
-			return nil, fmt.Errorf("not a valid effect: '%s'. Only 'Allow' is possible", statement.Effect)
+			return nil, false
+		}
+		if len(statement.NotResource.Strings()) > 0 {
+			complete = false
+			continue
 		}
 		for _, resource := range statement.Resource.Strings() {
 			resourcePath, ok := s3ResourcePath(resource)
 			if !ok {
+				complete = false
 				continue
 			}
 			for _, action := range statement.Action.Strings() {
-				if action == "*" {
-					allowsAnything = true
+				// No action stands for "*", for other services, or for many
+				// of S3, such as s3:CreateBucket.
+				s3Action, _ := strings.CutPrefix(action, "s3:")
+				statementAction := iamMapToStatementAction(s3Action)
+				if s3Action == action || statementAction == "" {
+					complete = false
 					continue
-				}
-				act := strings.Split(action, ":")
-				if len(act) != 2 || act[0] != "s3" {
-					continue
-				}
-				statementAction := iamMapToStatementAction(act[1])
-				if statementAction == "" {
-					return nil, fmt.Errorf("not a valid action: '%s'", act[1])
 				}
 
 				if resourcePath == "*" {
@@ -1431,11 +1417,7 @@ func (e *EmbeddedIamApi) getActions(policy *policy_engine.PolicyDocument) ([]str
 			}
 		}
 	}
-
-	if len(actions) == 0 && !hasVectorPolicy && !allowsAnything {
-		return nil, fmt.Errorf("no valid actions found in policy document")
-	}
-	return actions, nil
+	return actions, complete
 }
 
 // s3ResourcePath returns the bucket and path an S3 ARN names. AWS IAM treats a
@@ -1527,11 +1509,7 @@ func (e *EmbeddedIamApi) recomputeActions(ctx context.Context, userName, deleted
 		if doc == nil {
 			continue
 		}
-		actions, err := e.getActions(doc)
-		if err != nil {
-			glog.Warningf("recomputeActions: failed to parse inline policy %q for user %s: %v", name, userName, err)
-			continue
-		}
+		actions, _ := e.getActions(doc)
 		for _, a := range actions {
 			if !actionSet[a] {
 				actionSet[a] = true
@@ -1565,9 +1543,9 @@ func (e *EmbeddedIamApi) PutUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values 
 	if err != nil {
 		return resp, &iamError{Code: iam.ErrCodeMalformedPolicyDocumentException, Error: err}
 	}
-	actions, err := e.getActions(&policyDocument)
-	if err != nil {
-		return resp, &iamError{Code: iam.ErrCodeMalformedPolicyDocumentException, Error: err}
+	actions, complete := e.getActions(&policyDocument)
+	if !complete && (e.credentialManager == nil || !e.credentialManager.KeepsInlinePolicies()) {
+		return resp, &iamError{Code: iam.ErrCodeInvalidInputException, Error: credential.ErrPolicyNotKept}
 	}
 	glog.V(3).Infof("PutUserPolicy: actions=%v", actions)
 	for _, ident := range s3cfg.Identities {
