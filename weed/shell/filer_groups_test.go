@@ -3,6 +3,8 @@ package shell
 import (
 	"bytes"
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +17,31 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 )
+
+func TestRunsPerFilerGroup(t *testing.T) {
+	for line, want := range map[string]bool{
+		"s3.clean.uploads -timeAgo=24h":                                         true,
+		"s3.bucket.quota.enforce -apply":                                        true,
+		"fs.log.purge":                                                          true,
+		"mq.balance":                                                            true,
+		"volume.balance -force":                                                 false,
+		"ec.encode -fullPercent=95":                                             false,
+		"volume.fsck -reallyDeleteFromVolume":                                   false,
+		"volume.fsck -findMissingChunksInFiler":                                 true,
+		"volume.fsck --findMissingChunksInFiler=true":                           true,
+		"volume.fsck -findMissingChunksInFiler=false":                           false,
+		"volume.fsck -findMissingChunksInFiler=0":                               false,
+		"volume.fsck -findMissingChunksInFiler=false -findMissingChunksInFiler": true,
+		"s3.bucket.trim -name=b -keepNewestMB=10":                               true,
+		"fs.group.rename -to=g2 -apply":                                         false,
+		"cluster.ps":                                                            false,
+	} {
+		words := strings.Fields(line)
+		if got := RunsPerFilerGroup(words[0], words[1:]); got != want {
+			t.Errorf("%s: %v, want %v", line, got, want)
+		}
+	}
+}
 
 func TestMissingFilerGroup(t *testing.T) {
 	type answer struct {
@@ -290,5 +317,24 @@ func TestClusterPsListsEveryFilerGroup(t *testing.T) {
 	}
 	if hint := filerGroupsHint([]*master_pb.ListClusterNodesResponse_ClusterNode{{FilerGroup: "g2"}, {FilerGroup: "g1"}, {FilerGroup: "g1"}}); !strings.Contains(hint, "one of g1, g2") {
 		t.Errorf("hint %q", hint)
+	}
+}
+
+func TestOutputFileOfFilerGroups(t *testing.T) {
+	dir := t.TempDir()
+	name := filepath.Join(dir, "backup.meta.gz")
+	group := "west"
+	shell := &CommandEnv{option: &ShellOptions{FilerGroup: &group}}
+	for got, want := range map[string]string{
+		shell.outputFile(name):                                 name,
+		shell.ForFilerGroup("", "").outputFile(name):           name,
+		shell.ForFilerGroup("east", "").outputFile(name):       filepath.Join(dir, "east_backup.meta.gz"),
+		shell.ForFilerGroup("a/b", "").outputFile(name):        filepath.Join(dir, "a%2Fb_backup.meta.gz"),
+		shell.ForFilerGroup("east", "").outputFile(""):         "",
+		shell.ForFilerGroup("east", "").outputFile(os.DevNull): os.DevNull,
+	} {
+		if got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
 	}
 }

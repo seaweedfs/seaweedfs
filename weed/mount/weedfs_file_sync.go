@@ -108,7 +108,7 @@ func (wfs *WFS) Flush(cancel <-chan struct{}, in *fuse.FlushIn) fuse.Status {
 	if fh == nil {
 		// If handle is not found, it might have been already released
 		// This is not an error condition for FLUSH
-		if in.LockOwner != 0 && wfs.releasePosixOwner(in.NodeId, in.LockOwner) {
+		if in.LockOwner != 0 && wfs.releasePosixOwner(in.NodeId, in.LockOwner, 0) {
 			wfs.forgetLockOwner(in.NodeId, in.LockOwner)
 		}
 		return fuse.OK
@@ -130,7 +130,7 @@ func (wfs *WFS) Flush(cancel <-chan struct{}, in *fuse.FlushIn) fuse.Status {
 	// overwhelmed filer without failing benign flushes. doFlush charges it only
 	// for the commit's filer calls, so a slow upload cannot use it up.
 	status := wfs.flushAndFollow(fh, FileHandleId(in.Fh), in.Uid, in.Gid, allowAsync)
-	if in.LockOwner != 0 && wfs.releasePosixOwner(in.NodeId, in.LockOwner) {
+	if in.LockOwner != 0 && wfs.releasePosixOwner(in.NodeId, in.LockOwner, 0) {
 		wfs.forgetLockOwner(in.NodeId, in.LockOwner)
 	}
 	// The file is stored: the wait for its directory holds no lock.

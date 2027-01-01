@@ -3,7 +3,11 @@ package shell
 import (
 	"context"
 	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
@@ -11,7 +15,38 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
+
+// RunsPerFilerGroup tells whether a command works on the files, buckets or
+// topics of one filer group, so that a script for the whole cluster has to run
+// it once in each. Every other command works on the volumes or servers that all
+// groups share.
+func RunsPerFilerGroup(name string, args []string) bool {
+	if name == "volume.fsck" {
+		// Orphans are looked for in all groups at once, missing chunks in one.
+		findMissing := false
+		for _, arg := range args {
+			flag, value, hasValue := strings.Cut(strings.TrimLeft(arg, "-"), "=")
+			if strings.HasPrefix(arg, "-") && flag == "findMissingChunksInFiler" {
+				findMissing = !hasValue
+				if hasValue {
+					findMissing, _ = strconv.ParseBool(value)
+				}
+			}
+		}
+		return findMissing
+	}
+	if name == "fs.group.rename" {
+		return false // it would give all groups the same name
+	}
+	for _, prefix := range []string{"fs.", "s3.", "s3tables.", "mq.", "remote."} {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
+}
 
 // FilerGroup returns the filer group the commands work on.
 func (ce *CommandEnv) FilerGroup() string {
@@ -34,7 +69,22 @@ func (ce *CommandEnv) ForFilerGroup(filerGroup string, filer pb.ServerAddress) *
 		noLock:       ce.noLock,
 		forceNoLock:  ce.forceNoLock,
 		verbose:      ce.verbose,
+		perGroup:     true,
 	}
+}
+
+// outputFile resolves the path of a file to write. A command that runs once in
+// each filer group writes <filerGroup>_<name> for a named group, so that the
+// groups do not overwrite one another.
+func (ce *CommandEnv) outputFile(name string) string {
+	name = util.ResolvePath(name)
+	if name == "" || !ce.perGroup || ce.FilerGroup() == "" {
+		return name
+	}
+	if info, err := os.Stat(name); err == nil && !info.Mode().IsRegular() {
+		return name
+	}
+	return filepath.Join(filepath.Dir(name), url.PathEscape(ce.FilerGroup())+"_"+filepath.Base(name))
 }
 
 // listClusterNodes returns the nodes of the shell's filer group, or those of

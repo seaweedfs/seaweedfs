@@ -23,8 +23,15 @@ import (
 type tornOp struct {
 	id    uint64
 	del   bool
-	empty bool // a write with no data, which appends a size 0 record like a delete
+	old   *needle.CRC // the checksum that an older server had in the record of the delete
+	empty bool        // a write with no data, which appends a size 0 record like a delete
 }
+
+// What the record of a delete had for a checksum before there was needle.TombstoneChecksum.
+var (
+	checksumOfNoData      = needle.NewCRC(nil)
+	checksumOfDeletedData = needle.NewCRC([]byte("deleted"))
+)
 
 type tornFixture struct {
 	dir     string
@@ -59,6 +66,13 @@ func buildTornFixture(t *testing.T, ops []tornOp, unindexed int) *tornFixture {
 		if op.del {
 			if _, err := v.doDeleteRequest(newEmptyNeedle(op.id)); err != nil {
 				t.Fatalf("delete needle %d: %v", op.id, err)
+			}
+			if op.old != nil {
+				checksum := make([]byte, needle.NeedleChecksumSize)
+				util.Uint32toBytes(checksum, uint32(*op.old))
+				if _, err := v.DataBackend.WriteAt(checksum, at+types.NeedleHeaderSize); err != nil {
+					t.Fatal(err)
+				}
 			}
 			continue
 		}
@@ -157,9 +171,6 @@ func assertNotReadable(t *testing.T, v *Volume, id uint64) {
 	}
 }
 
-// A recovered size 0 record indexes as a live empty needle: a delete and a
-// write with no data append the identical record, so the repair cannot tell
-// them apart and indexes the entry the write path would have written.
 func assertEmpty(t *testing.T, v *Volume, id uint64) {
 	t.Helper()
 	n := &needle.Needle{Id: types.Uint64ToNeedleId(id)}
@@ -199,8 +210,16 @@ func TestVolumeLoadRepairsUnindexedDatTail(t *testing.T) {
 			ops: writes(1, 2, 3, 4, 5), unindexed: 2,
 			wantSize: func(f *tornFixture) int64 { return f.end }, reindexed: 2,
 			readable: []uint64{1, 2, 3, 4, 5}},
-		{name: "an unindexed delete is re-indexed as an empty live needle",
+		{name: "an unindexed delete is re-indexed as a delete",
 			ops: append(writes(1, 2, 3), tornOp{id: 2, del: true}), unindexed: 1,
+			wantSize: func(f *tornFixture) int64 { return f.end }, reindexed: 1,
+			readable: []uint64{1, 3}, absent: []uint64{2}},
+		{name: "an older server's unindexed delete with the checksum of the data is re-indexed as a delete",
+			ops: append(writes(1, 2, 3), tornOp{id: 2, del: true, old: &checksumOfDeletedData}), unindexed: 1,
+			wantSize: func(f *tornFixture) int64 { return f.end }, reindexed: 1,
+			readable: []uint64{1, 3}, absent: []uint64{2}},
+		{name: "an older server's unindexed delete without a checksum is re-indexed as an empty live needle",
+			ops: append(writes(1, 2, 3), tornOp{id: 2, del: true, old: &checksumOfNoData}), unindexed: 1,
 			wantSize: func(f *tornFixture) int64 { return f.end }, reindexed: 1,
 			readable: []uint64{1, 3}, empty: []uint64{2}},
 		{name: "an unindexed empty write of a live id stays an empty needle",
@@ -243,11 +262,11 @@ func TestVolumeLoadRepairsUnindexedDatTail(t *testing.T) {
 		{name: "an unindexed write and delete of the same id are re-indexed in order",
 			ops: append(writes(1, 2, 3), tornOp{id: 3, del: true}), unindexed: 2,
 			wantSize: func(f *tornFixture) int64 { return f.end }, reindexed: 2,
-			readable: []uint64{1, 2}, empty: []uint64{3}},
+			readable: []uint64{1, 2}, absent: []uint64{3}},
 		{name: "an unindexed empty write and its delete are re-indexed in order",
 			ops: append(writes(1, 2), tornOp{id: 3, empty: true}, tornOp{id: 3, del: true}), unindexed: 2,
 			wantSize: func(f *tornFixture) int64 { return f.end }, reindexed: 2,
-			readable: []uint64{1, 2}, empty: []uint64{3}},
+			readable: []uint64{1, 2}, absent: []uint64{3}},
 		{name: "a partial needle after an indexed tombstone is cut",
 			ops: append(append(writes(1, 2, 3), tornOp{id: 2, del: true}), tornOp{id: 4}), unindexed: 1,
 			damage:   func(t *testing.T, f *tornFixture) { f.truncateDat(t, f.midRecord(4)) },
@@ -298,6 +317,9 @@ func TestVolumeLoadRepairsUnindexedDatTail(t *testing.T) {
 			for _, id := range tc.readable {
 				assertReadable(t, v2, f.written[id])
 			}
+			for _, id := range tc.absent {
+				assertNotReadable(t, v2, id)
+			}
 			assertReadable(t, v2, extra)
 		})
 	}
@@ -326,8 +348,12 @@ func TestVolumeLoadRepairsTailPastEmptyIndex(t *testing.T) {
 			ops:      writes(1, 2, 3),
 			wantSize: func(f *tornFixture) int64 { return f.end }, reindexed: 3,
 			readable: []uint64{1, 2, 3}},
-		{name: "an unindexed delete is re-indexed as an empty live needle",
+		{name: "an unindexed delete is re-indexed as a delete",
 			ops:      append(writes(1, 2, 3), tornOp{id: 2, del: true}),
+			wantSize: func(f *tornFixture) int64 { return f.end }, reindexed: 4,
+			readable: []uint64{1, 3}, absent: []uint64{2}},
+		{name: "an older server's unindexed delete without a checksum is re-indexed as an empty live needle",
+			ops:      append(writes(1, 2, 3), tornOp{id: 2, del: true, old: &checksumOfNoData}),
 			wantSize: func(f *tornFixture) int64 { return f.end }, reindexed: 4,
 			readable: []uint64{1, 3}, empty: []uint64{2}},
 		{name: "a complete needle is re-indexed and the partial one after it cut",
@@ -381,6 +407,9 @@ func TestVolumeLoadRepairsTailPastEmptyIndex(t *testing.T) {
 			}
 			for _, id := range tc.empty {
 				assertEmpty(t, v2, id)
+			}
+			for _, id := range tc.absent {
+				assertNotReadable(t, v2, id)
 			}
 		})
 	}

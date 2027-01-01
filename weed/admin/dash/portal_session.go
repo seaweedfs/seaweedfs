@@ -27,8 +27,9 @@ const (
 type PortalSession struct {
 	AccessKey string
 
-	secretKey string
-	expiresAt time.Time
+	filerGroup string // whose users have the key
+	secretKey  string
+	expiresAt  time.Time
 }
 
 type portalSessions struct {
@@ -58,7 +59,7 @@ func (p *portalSessions) add(session *PortalSession, now time.Time) (string, err
 		if oldest == "" || old.expiresAt.Before(p.byID[oldest].expiresAt) {
 			oldest = oldID
 		}
-		if old.AccessKey == session.AccessKey {
+		if old.AccessKey == session.AccessKey && old.filerGroup == session.filerGroup {
 			ofKey++
 			if oldestOfKey == "" || old.expiresAt.Before(p.byID[oldestOfKey].expiresAt) {
 				oldestOfKey = oldID
@@ -98,12 +99,16 @@ func (s *AdminServer) PortalSessionOf(store sessions.Store, r *http.Request) *Po
 		return nil
 	}
 	id, _ := cookie.Values[portalSessionIDKey].(string)
-	return s.portalSessions.get(id, time.Now())
+	session := s.signIns().portalSessions.get(id, time.Now())
+	if session == nil || session.filerGroup != s.filerGroup {
+		return nil
+	}
+	return session
 }
 
 func (s *AdminServer) startPortalSession(store sessions.Store, w http.ResponseWriter, r *http.Request, session *PortalSession) error {
 	s.EndPortalSession(store, w, r)
-	id, err := s.portalSessions.add(session, time.Now())
+	id, err := s.signIns().portalSessions.add(session, time.Now())
 	if err != nil {
 		return err
 	}
@@ -112,7 +117,7 @@ func (s *AdminServer) startPortalSession(store sessions.Store, w http.ResponseWr
 	cookie.Values[portalSessionIDKey] = id
 	cookie.Options.MaxAge = int(portalSessionLifetime / time.Second)
 	if err := cookie.Save(r, w); err != nil {
-		s.portalSessions.remove(id)
+		s.signIns().portalSessions.remove(id)
 		return err
 	}
 	return nil
@@ -125,7 +130,7 @@ func (s *AdminServer) EndPortalSession(store sessions.Store, w http.ResponseWrit
 		return
 	}
 	if id, ok := cookie.Values[portalSessionIDKey].(string); ok {
-		s.portalSessions.remove(id)
+		s.signIns().portalSessions.remove(id)
 	}
 	delete(cookie.Values, portalSessionIDKey)
 	cookie.Options.MaxAge = -1
