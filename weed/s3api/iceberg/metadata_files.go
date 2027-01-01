@@ -94,14 +94,9 @@ func (s *Server) saveMetadataBlob(ctx context.Context, bucketName, tablePath, me
 			return nil
 		}
 
-		bucketDir := path.Join(bucketsPath, bucketName)
-		// 1. Ensure bucket directory exists: <bucketsPath>/<bucket>
-		if err := ensureDir(bucketsPath, bucketName, "bucket directory"); err != nil {
-			return err
-		}
-
-		// 2. Ensure table path exists under the bucket directory
-		tableDir := bucketDir
+		// 1. Ensure table path exists under the bucket directory. A bucket that
+		// was deleted meanwhile is not made again.
+		tableDir := path.Join(bucketsPath, bucketName)
 		if tablePath != "" {
 			segments := strings.Split(tablePath, "/")
 			for _, segment := range segments {
@@ -115,13 +110,13 @@ func (s *Server) saveMetadataBlob(ctx context.Context, bucketName, tablePath, me
 			}
 		}
 
-		// 3. Ensure metadata directory exists: <bucketsPath>/<bucket>/<tablePath>/metadata
+		// 2. Ensure metadata directory exists: <bucketsPath>/<bucket>/<tablePath>/metadata
 		metadataDir := path.Join(tableDir, "metadata")
 		if err := ensureDir(tableDir, "metadata", "metadata directory"); err != nil {
 			return err
 		}
 
-		// 4. Write the file
+		// 3. Write the file
 		resp, err := client.CreateEntry(opCtx, &filer_pb.CreateEntryRequest{
 			Directory: metadataDir,
 			OExcl:     exclusive,

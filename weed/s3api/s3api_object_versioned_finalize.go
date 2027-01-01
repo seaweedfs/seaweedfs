@@ -113,6 +113,8 @@ func (s3a *S3ApiServer) routedVersionedFinalize(owner pb.ServerAddress, bucket, 
 		return 0, s3err.ErrInternalError
 	case resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED:
 		return 0, s3err.ErrPreconditionFailed
+	case resp.ErrorCode == filer_pb.FilerError_BUCKET_DELETED:
+		return 0, s3err.ErrNoSuchBucket
 	case resp.Error != "":
 		glog.Errorf("routedVersionedFinalize: %s/%s: %s", bucket, object, resp.Error)
 		return 0, s3err.ErrInternalError
@@ -225,6 +227,8 @@ func (s3a *S3ApiServer) routedMultipartFinalize(owner pb.ServerAddress, bucket, 
 		return 0, s3err.ErrNoSuchUpload
 	case resp.ErrorCode == filer_pb.FilerError_READ_ONLY:
 		return 0, s3err.ErrAccessDenied
+	case resp.ErrorCode == filer_pb.FilerError_BUCKET_DELETED:
+		return 0, s3err.ErrNoSuchBucket
 	case resp.Error != "":
 		glog.Errorf("routedMultipartFinalize: %s/%s upload %s: %s", bucket, object, uploadID, resp.Error)
 		return 0, s3err.ErrInternalError

@@ -219,8 +219,8 @@ func (s *Server) writeStageCreateMarker(ctx context.Context, bucketName string, 
 			return nil
 		}
 
-		segments := []string{bucketName, stageCreateMarkerDirName, stageCreateMarkerNamespaceKey(namespace), tableName}
-		currentDir := s3tables.TablesPath
+		segments := []string{stageCreateMarkerDirName, stageCreateMarkerNamespaceKey(namespace), tableName}
+		currentDir := s3tables.GetTableBucketPath(bucketName)
 		for _, segment := range segments {
 			if segment == "" {
 				continue

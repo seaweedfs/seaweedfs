@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -9,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
@@ -202,5 +205,57 @@ func TestPutFallbackNameRefusalReclaimsChunks(t *testing.T) {
 	s3a.orphanCleanups.Wait(time.Minute)
 	if deleted := volume.deleted(); len(deleted) != 1 {
 		t.Fatalf("deleted chunks %v, want the one uploaded chunk", deleted)
+	}
+}
+
+// deletedBucketFiler is a filer whose bucket went away while the body arrived.
+type deletedBucketFiler struct{ *ambiguousPutFiler }
+
+func (f deletedBucketFiler) CreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	if !filer_pb.BucketRequired(ctx) {
+		return f.ambiguousPutFiler.CreateEntry(ctx, req)
+	}
+	return &filer_pb.CreateEntryResponse{Error: filer_pb.ErrBucketDeleted.Error(), ErrorCode: filer_pb.FilerError_BUCKET_DELETED}, nil
+}
+
+func (f deletedBucketFiler) ObjectTransaction(ctx context.Context, req *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
+	if !filer_pb.BucketRequired(ctx) {
+		return f.ambiguousPutFiler.ObjectTransaction(ctx, req)
+	}
+	return &filer_pb.ObjectTransactionResponse{Error: filer_pb.ErrBucketDeleted.Error(), ErrorCode: filer_pb.FilerError_BUCKET_DELETED}, nil
+}
+
+func TestPutIntoDeletedBucket(t *testing.T) {
+	for _, routed := range []bool{false, true} {
+		for _, ifNoneMatch := range []string{"", "*"} {
+			t.Run(fmt.Sprintf("routed=%v,if-none-match=%q", routed, ifNoneMatch), func(t *testing.T) {
+				volume := startFakeVolumeServer(t)
+				filerAddr := startFakeFiler(t, deletedBucketFiler{&ambiguousPutFiler{
+					volume: volume,
+					apply:  true,
+					entries: map[string]*filer_pb.Entry{
+						"/buckets/b": {Name: "b", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}},
+					},
+				}})
+				s3a := newPutTestServer(t, filerAddr)
+				s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+				if routed {
+					s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, filerAddr)
+					s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{filerAddr}, 1)
+				}
+
+				r := httptest.NewRequest(http.MethodPut, "/b/k", nil)
+				if ifNoneMatch != "" {
+					r.Header.Set(s3_constants.IfNoneMatch, ifNoneMatch)
+				}
+				if _, code, _ := s3a.putToFiler(r, "/buckets/b/k", strings.NewReader("hello"), "b", "k", 1, 0, nil, false, ""); code != s3err.ErrNoSuchBucket {
+					t.Errorf("putToFiler = %v, want ErrNoSuchBucket", code)
+				}
+				s3a.orphanCleanups.Wait(time.Minute)
+				if deleted := volume.deleted(); len(deleted) != 1 {
+					t.Errorf("deleted chunks %v, want the one uploaded chunk", deleted)
+				}
+			})
+		}
 	}
 }

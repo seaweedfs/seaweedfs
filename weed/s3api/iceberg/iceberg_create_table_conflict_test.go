@@ -1000,6 +1000,21 @@ func TestStageCreateMarkerKeepsADirectoryCreatedSinceTheLookup(t *testing.T) {
 	}
 }
 
+// A commit can outlast its table bucket, which it must not make again.
+func TestMetadataWritesDoNotMakeTheBucket(t *testing.T) {
+	e := newConflictEnv(t)
+	e.hooks.beforeCreate = func(req *filer_pb.CreateEntryRequest) {
+		if req.Directory == s3tables.TablesPath {
+			t.Errorf("the table bucket %s was created", req.Entry.Name)
+		}
+	}
+	if _, err := e.filer.DeleteEntry(t.Context(), &filer_pb.DeleteEntryRequest{Directory: s3tables.TablesPath, Name: conflictBucket, IsRecursive: true}); err != nil {
+		t.Fatal(err)
+	}
+	_ = e.server.saveMetadataBlob(t.Context(), conflictBucket, path.Join(conflictNamespace, conflictTable), "v1.metadata.json", []byte("{}"), "application/json", true, nil)
+	_ = e.server.writeStageCreateMarker(t.Context(), conflictBucket, []string{conflictNamespace}, conflictTable, uuid.New(), conflictLocation, "", time.Time{})
+}
+
 // Two stage-create commits for one name: one creates the table and the other is
 // told it lost, and the file the catalog points at belongs to the winner.
 func TestConcurrentFinalizeCreateOnCommitHasOneWinner(t *testing.T) {

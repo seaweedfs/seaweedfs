@@ -15,6 +15,7 @@ import (
 	"github.com/viant/ptrie"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
@@ -487,7 +488,7 @@ var (
 	ErrTtlNotAllowed       = errors.New("ttl not allowed")
 	ErrLockNotHeld         = errors.New("lock not held")
 	ErrStoreNotShared      = errors.New("store not shared")
-	ErrBucketDeleted       = errors.New("the bucket was deleted while the write waited")
+	ErrBucketDeleted       = errors.New("the bucket was deleted before the write")
 )
 
 // NotWriteOwnerReason marks a routed write refused by a filer whose own ring
@@ -796,3 +797,21 @@ func (fp *FilerConf_PathConf) Key() interface{} {
 // PlacementOnlyKey asks AssignVolume to resolve the storage rule without
 // allocating a file ID. Older filers return a full assignment, also usable.
 const PlacementOnlyKey = "weed-placement-only"
+
+// RequireBucketKey has CreateEntry and ObjectTransaction answer BUCKET_DELETED
+// when the bucket of a new entry is missing, instead of making the bucket.
+// Older filers ignore it.
+const RequireBucketKey = "weed-require-bucket"
+
+func WithBucketRequired(ctx context.Context) context.Context {
+	if md, _ := metadata.FromOutgoingContext(ctx); len(md.Get(RequireBucketKey)) > 0 {
+		return ctx
+	}
+	return metadata.AppendToOutgoingContext(ctx, RequireBucketKey, "true")
+}
+
+// BucketRequired reports whether the caller that ctx serves sent RequireBucketKey.
+func BucketRequired(ctx context.Context) bool {
+	v := metadata.ValueFromIncomingContext(ctx, RequireBucketKey)
+	return len(v) > 0 && v[0] == "true"
+}

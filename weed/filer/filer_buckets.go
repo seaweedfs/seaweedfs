@@ -1,9 +1,14 @@
 package filer
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"strings"
 
+	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -21,6 +26,60 @@ func (f *Filer) IsBucket(entry *Entry) bool {
 
 	return true
 
+}
+
+// bucketAbove returns the path of the bucket that p is in, empty when p is in
+// none, is a bucket itself or is below a directory such as .system.
+func (f *Filer) bucketAbove(p util.FullPath) util.FullPath {
+	bucket := f.DetectBucket(p)
+	bucketPath := util.NewFullPath(f.DirBucketsPath, bucket)
+	if bucket == "" || strings.HasPrefix(bucket, ".") || p == bucketPath {
+		return ""
+	}
+	return bucketPath
+}
+
+// CheckBucketStillThere fails with ErrBucketDeleted if the bucket that p is in
+// is missing.
+func (f *Filer) CheckBucketStillThere(ctx context.Context, p util.FullPath) error {
+	bucketPath := f.bucketAbove(p)
+	if bucketPath == "" {
+		return nil
+	}
+	_, err := f.FindEntryWithoutRemoteFetch(ctx, bucketPath)
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return fmt.Errorf("%w: %s", filer_pb.ErrBucketDeleted, bucketPath.Name())
+	}
+	return err
+}
+
+type existingBucketKey struct{}
+
+// WithExistingBucket has the creates under ctx fail with ErrBucketDeleted when
+// their bucket is missing, where others make it like any missing parent.
+// elsewhere tells whether another filer has a bucket that this store lacks.
+func WithExistingBucket(ctx context.Context, elsewhere func(bucketPath util.FullPath) bool) context.Context {
+	return context.WithValue(ctx, existingBucketKey{}, elsewhere)
+}
+
+func (f *Filer) checkExistingBucket(ctx context.Context, p util.FullPath) error {
+	elsewhere, required := ctx.Value(existingBucketKey{}).(func(util.FullPath) bool)
+	if !required {
+		return nil
+	}
+	err := f.CheckBucketStillThere(ctx, p)
+	if errors.Is(err, filer_pb.ErrBucketDeleted) && elsewhere(f.bucketAbove(p)) {
+		return nil
+	}
+	return err
+}
+
+// dropFromDeletedBucket removes an entry that was stored while another filer
+// deleted its bucket, or a new bucket of that name would list it.
+func (f *Filer) dropFromDeletedBucket(ctx context.Context, p util.FullPath) {
+	if err := f.Store.DeleteEntry(ctx, p); err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+		glog.WarningfCtx(ctx, "remove %s of a deleted bucket: %v", p, err)
+	}
 }
 
 // bucketLogHas reports whether the store has a change below dir at tsNs from the
