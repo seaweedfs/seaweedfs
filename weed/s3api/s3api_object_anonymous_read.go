@@ -166,6 +166,9 @@ func (s3a *S3ApiServer) authorizeAnonymousObjectRead(r *http.Request, bucket, ob
 // which keys exist in the bucket: bucket listing via policy or identity, or a
 // public-read bucket. Anything else masks the miss as AccessDenied.
 func (s3a *S3ApiServer) authorizeAnonymousBucketList(r *http.Request, bucket string) s3err.ErrorCode {
+	if errCode := s3a.iam.loadBucketPolicy(bucket); errCode != s3err.ErrNone {
+		return errCode
+	}
 	identity, _ := s3_constants.GetIdentityFromContext(r).(*Identity)
 	object := s3_constants.NormalizeObjectKey(mux.Vars(r)["object"])
 	// The caller's query parameters would otherwise retarget these checks

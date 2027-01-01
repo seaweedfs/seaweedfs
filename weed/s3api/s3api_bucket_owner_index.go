@@ -167,7 +167,7 @@ func (s3a *S3ApiServer) resolveGrantedBuckets(r *http.Request, identity *Identit
 			}
 			continue
 		}
-		if !s3a.bucketVisibleToIdentity(r, name, config.IdentityId, identity) {
+		if visible, err := s3a.bucketVisibleToIdentity(r, name, config.IdentityId, identity); err != nil || !visible {
 			continue
 		}
 		granted = append(granted, ListAllMyBucketsEntry{

@@ -2355,8 +2355,8 @@ func (iam *IdentityAccessManagement) authorizeRequest(r *http.Request, identity 
 			if isBucketListingRequest(r, action) {
 				policyObject = ""
 			}
-			if iam.primeBucketForIAM != nil {
-				iam.primeBucketForIAM(bucket)
+			if errCode := iam.loadBucketPolicy(bucket); errCode != s3err.ErrNone {
+				return errCode
 			}
 			policyReq, allowed, evaluated, err := iam.evaluateBucketPolicy(bucket, policyObject, string(action), principal, r, claims)
 			r = policyReq
@@ -3525,7 +3525,8 @@ func (iam *IdentityAccessManagement) evaluateBucketPolicy(bucket, object, action
 }
 
 // loadBucketPolicy brings the policy of a bucket into the policy engine. A bucket that does
-// not exist has none.
+// not exist has none. Any other failure has to end the request: to the engine, a policy
+// that is not loaded is no policy.
 func (iam *IdentityAccessManagement) loadBucketPolicy(bucket string) s3err.ErrorCode {
 	if iam.primeBucketForIAM == nil {
 		return s3err.ErrNone
@@ -3718,8 +3719,10 @@ func (iam *IdentityAccessManagement) authorizeWithIAM(r *http.Request, identity 
 	// The evaluation below consults the bucket-policy:<bucket> mirror, so the
 	// bucket's lazy load (which backfills that mirror) must happen first -
 	// nothing earlier on a denied request's path would ever trigger it.
-	if iam.primeBucketForIAM != nil && bucket != "" && !strings.HasPrefix(string(action), "s3vectors:") && !strings.HasPrefix(string(action), "iam:") {
-		iam.primeBucketForIAM(bucket)
+	if bucket != "" && !strings.HasPrefix(string(action), "s3vectors:") && !strings.HasPrefix(string(action), "iam:") {
+		if errCode := iam.loadBucketPolicy(bucket); errCode != s3err.ErrNone {
+			return errCode
+		}
 	}
 
 	// JWT authentication records its token in SeaweedFSSessionTokenHeader;
