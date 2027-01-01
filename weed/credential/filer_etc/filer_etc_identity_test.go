@@ -448,3 +448,14 @@ func TestFailedRenameKeepsTheUser(t *testing.T) {
 	require.Error(t, store.UpdateUser(ctx, "alice", identity))
 	assert.NotNil(t, storedIdentity(t, server, "alice"))
 }
+
+func TestRenameKeepsAUserOfTheNewName(t *testing.T) {
+	ctx := context.Background()
+	store, server := newPolicyTestStoreWithServer(t)
+	for _, name := range []string{"alice", "bob"} {
+		require.NoError(t, store.CreateUser(ctx, &iam_pb.Identity{Name: name, Actions: []string{"Read:" + name}}))
+	}
+	require.ErrorIs(t, store.UpdateUser(ctx, "alice", &iam_pb.Identity{Name: "bob"}), credential.ErrUserAlreadyExists)
+	assert.NotNil(t, storedIdentity(t, server, "alice"))
+	assert.Equal(t, []string{"Read:bob"}, storedIdentity(t, server, "bob").GetActions())
+}

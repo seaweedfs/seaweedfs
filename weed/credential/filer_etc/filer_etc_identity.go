@@ -473,7 +473,7 @@ func (store *FilerEtcStore) UpdateUser(ctx context.Context, username string, ide
 		if _, err := store.GetUser(ctx, username); err != nil {
 			return err
 		}
-		if err := store.saveIdentity(ctx, identity); err != nil {
+		if err := store.CreateUser(ctx, identity); err != nil {
 			return err
 		}
 		// The old record goes last, so that a failure never loses the user.
