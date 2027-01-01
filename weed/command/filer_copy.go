@@ -209,11 +209,17 @@ func readFilerConfiguration(grpcDialOption grpc.DialOption, filerGrpcAddress pb.
 	return
 }
 
-func genFileCopyTask(fileOrDir string, destPath string, fileCopyTaskChan chan<- FileCopyTask, reportError func(error)) {
+// genFileCopyTask queues fileOrDir and what is below it. parents are the folders that
+// the walk is in.
+func genFileCopyTask(fileOrDir string, destPath string, fileCopyTaskChan chan<- FileCopyTask, reportError func(error), parents ...os.FileInfo) {
 
 	fi, err := os.Stat(fileOrDir)
 	if err != nil {
 		reportError(err)
+		return
+	}
+	if slices.ContainsFunc(parents, func(parent os.FileInfo) bool { return os.SameFile(parent, fi) }) {
+		reportError(fmt.Errorf("skip %s: it links to a folder that it is in", fileOrDir))
 		return
 	}
 
@@ -256,7 +262,7 @@ func genFileCopyTask(fileOrDir string, destPath string, fileCopyTaskChan chan<- 
 			if childPrefix != "" {
 				child = childPrefix + subFileOrDir.Name()
 			}
-			genFileCopyTask(child, childDestPath, fileCopyTaskChan, reportError)
+			genFileCopyTask(child, childDestPath, fileCopyTaskChan, reportError, append(parents, fi)...)
 		}
 	}
 }

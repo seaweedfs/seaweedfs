@@ -733,6 +733,35 @@ func TestGenFileCopyTaskDotDotThroughSymlink(t *testing.T) {
 	}
 }
 
+func TestGenFileCopyTaskSkipsALinkToAFolderAboveIt(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "repo")
+	if err := os.MkdirAll(filepath.Join(root, "sub"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for link, target := range map[string]string{"self": ".", filepath.Join("sub", "up"): "..", "other": "sub"} {
+		if err := os.Symlink(target, filepath.Join(root, link)); err != nil {
+			t.Skip(err)
+		}
+	}
+
+	tasks := make(chan FileCopyTask, 10)
+	skipped := 0
+	go func() {
+		defer close(tasks)
+		genFileCopyTask(root, "/dest/", tasks, func(error) { skipped++ })
+	}()
+	var got []string
+	for task := range tasks {
+		if got = append(got, task.destinationUrlPath+filepath.Base(task.sourceLocation)); len(got) > 10 {
+			t.Fatalf("the copy does not end: %q", got)
+		}
+	}
+	slices.Sort(got)
+	if want := []string{"/dest/repo", "/dest/repo/other", "/dest/repo/sub"}; !slices.Equal(got, want) || skipped != 3 {
+		t.Errorf("creates %q and skips %d links, want %q and 3", got, skipped, want)
+	}
+}
+
 func TestGenFileCopyTaskBareDrive(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("drive-relative paths exist only on Windows")
