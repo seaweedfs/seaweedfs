@@ -1295,7 +1295,7 @@ func (e *EmbeddedIamApi) CreatePolicyVersion(ctx context.Context, values url.Val
 		return resp, &iamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf("policy %s not found", policyName)}
 	}
 	if err := e.credentialManager.UpdatePolicy(ctx, policyName, policyDocument); err != nil {
-		return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
+		return resp, &iamError{Code: policyErrCode(err), Error: err}
 	}
 
 	versionID := "v1"

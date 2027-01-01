@@ -224,12 +224,14 @@ func (store *FilerEtcStore) CreatePolicy(ctx context.Context, name string, docum
 
 // UpdatePolicy updates an existing IAM policy in the filer
 func (store *FilerEtcStore) UpdatePolicy(ctx context.Context, name string, document policy_engine.PolicyDocument) error {
-	return store.savePolicy(ctx, name, document)
+	return store.changeStoredPolicy(ctx, name, func(entry *filer_pb.Entry) error {
+		return setPolicyDocument(entry, document)
+	})
 }
 
 // PutPolicy creates or updates an IAM policy in the filer
 func (store *FilerEtcStore) PutPolicy(ctx context.Context, name string, document policy_engine.PolicyDocument) error {
-	return store.UpdatePolicy(ctx, name, document)
+	return store.savePolicy(ctx, name, document)
 }
 
 // DeletePolicy deletes an IAM policy from the filer
@@ -245,7 +247,7 @@ func (store *FilerEtcStore) DeletePolicy(ctx context.Context, name string) error
 		return err
 	}
 
-	// The file of all policies comes first, see ChangePolicyDetails.
+	// The file of all policies comes first, see changeStoredPolicy.
 	if foundLegacy {
 		if _, exists := policiesCollection.Policies[name]; exists {
 			delete(policiesCollection.Policies, name)

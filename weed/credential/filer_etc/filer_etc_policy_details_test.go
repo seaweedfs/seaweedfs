@@ -47,9 +47,10 @@ func TestPolicyDetails(t *testing.T) {
 	_, err := store.GetPolicyDetails(ctx, "p")
 	assert.ErrorIs(t, err, credential.ErrPolicyNotFound)
 	assert.ErrorIs(t, store.ChangePolicyDetails(ctx, "p", addTag("a")), credential.ErrPolicyNotFound)
+	assert.ErrorIs(t, store.UpdatePolicy(ctx, "p", write), credential.ErrPolicyNotFound)
 	names, err := store.ListPolicyNames(ctx)
 	require.NoError(t, err)
-	assert.Empty(t, names, "a tag makes no policy")
+	assert.Empty(t, names, "neither makes a policy")
 
 	require.NoError(t, store.CreatePolicyWithDetails(ctx, "p", read, credential.PolicyDetails{
 		Description: "reads", Tags: []*iam_pb.UserTag{{Key: "a", Value: "1"}},
@@ -57,8 +58,10 @@ func TestPolicyDetails(t *testing.T) {
 	check(read, "reads", "a")
 	require.NoError(t, store.ChangePolicyDetails(ctx, "p", addTag("b")))
 	check(read, "reads", "a", "b")
-	require.NoError(t, store.PutPolicy(ctx, "p", write))
+	require.NoError(t, store.UpdatePolicy(ctx, "p", write))
 	check(write, "reads", "a", "b")
+	require.NoError(t, store.PutPolicy(ctx, "p", read))
+	check(read, "reads", "a", "b")
 
 	require.NoError(t, store.DeletePolicy(ctx, "p"))
 	_, err = store.GetPolicyDetails(ctx, "p")
@@ -99,7 +102,9 @@ func TestPolicyDetailsNextToChangesOfAnotherServer(t *testing.T) {
 	tag := func(key string) func(store *FilerEtcStore) error {
 		return func(store *FilerEtcStore) error { return store.ChangePolicyDetails(ctx, "p", addTag(key)) }
 	}
-	replace := func(store *FilerEtcStore) error { return store.PutPolicy(ctx, "p", write) }
+	replace := func(store *FilerEtcStore) error { return store.UpdatePolicy(ctx, "p", write) }
+	put := func(store *FilerEtcStore) error { return store.PutPolicy(ctx, "p", write) }
+	remove := func(store *FilerEtcStore) error { return store.DeletePolicy(ctx, "p") }
 	for _, tt := range []struct {
 		name            string
 		change, another func(store *FilerEtcStore) error
@@ -109,7 +114,10 @@ func TestPolicyDetailsNextToChangesOfAnotherServer(t *testing.T) {
 		{"two tags", tag("b"), tag("c"), &read, []string{"a", "c", "b"}},
 		{"a document and a tag", replace, tag("c"), &write, []string{"a", "c"}},
 		{"a tag and a document", tag("b"), replace, &write, []string{"a", "b"}},
-		{"a tag and a deletion", tag("b"), func(store *FilerEtcStore) error { return store.DeletePolicy(ctx, "p") }, nil, nil},
+		{"a document that may be new and a tag", put, tag("c"), &write, []string{"a", "c"}},
+		{"a tag and a deletion", tag("b"), remove, nil, nil},
+		{"a document and a deletion", replace, remove, nil, nil},
+		{"a document that may be new and a deletion", put, remove, &write, nil},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			store, server := newPolicyTestStoreWithServer(t)
@@ -141,11 +149,14 @@ func TestPolicyDetailsNextToChangesOfAnotherServer(t *testing.T) {
 	}
 }
 
-// A policy in the file of all policies is deleted while it gets its first tag. Whichever comes
-// first, it is gone after that.
+// A policy in the file of all policies is deleted while it gets its first tag, or another
+// document. Whichever comes first, it is gone after that.
 func TestPolicyDetailsNextToTheDeletionFromTheOldFile(t *testing.T) {
 	ctx := context.Background()
 	tag := func(store *FilerEtcStore) error { return store.ChangePolicyDetails(ctx, "old", addTag("a")) }
+	replace := func(store *FilerEtcStore) error {
+		return store.UpdatePolicy(ctx, "old", testPolicyDocument("s3:PutObject", "arn:aws:s3:::b/*"))
+	}
 	remove := func(store *FilerEtcStore) error { return store.DeletePolicy(ctx, "old") }
 	for _, tt := range []struct {
 		name         string
@@ -153,6 +164,7 @@ func TestPolicyDetailsNextToTheDeletionFromTheOldFile(t *testing.T) {
 		hook         func(server *policyTestFilerServer, run func(string, string) error) // where other runs inside first
 	}{
 		{"deleted before the new file is written", tag, remove, func(server *policyTestFilerServer, run func(string, string) error) { server.beforeCreate = run }},
+		{"deleted before the new file with another document is written", replace, remove, func(server *policyTestFilerServer, run func(string, string) error) { server.beforeCreate = run }},
 		{"tagged before the old file is written", remove, tag, func(server *policyTestFilerServer, run func(string, string) error) { server.beforeUpdate = run }},
 		{"tagged after the old file is written", remove, tag, func(server *policyTestFilerServer, run func(string, string) error) { server.beforeDelete = run }},
 	} {

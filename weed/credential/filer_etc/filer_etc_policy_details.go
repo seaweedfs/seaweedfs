@@ -62,6 +62,21 @@ func (store *FilerEtcStore) GetPolicyDetails(ctx context.Context, name string) (
 
 // ChangePolicyDetails implements credential.PolicyDetailsStore
 func (store *FilerEtcStore) ChangePolicyDetails(ctx context.Context, name string, change func(details *credential.PolicyDetails) error) error {
+	return store.changeStoredPolicy(ctx, name, func(entry *filer_pb.Entry) error {
+		details, err := policyDetailsOf(entry)
+		if err != nil {
+			return err
+		}
+		if err := change(&details); err != nil {
+			return err
+		}
+		return setPolicyDetails(entry, details)
+	})
+}
+
+// changeStoredPolicy writes what change makes of the file of a policy, and answers
+// ErrPolicyNotFound if there is no such policy, or it is deleted meanwhile.
+func (store *FilerEtcStore) changeStoredPolicy(ctx context.Context, name string, change func(entry *filer_pb.Entry) error) error {
 	fromOldFile := false
 	err := store.changePolicyFile(ctx, name, func(entry *filer_pb.Entry) error {
 		if fromOldFile = entry.Attributes == nil; fromOldFile {
@@ -77,14 +92,7 @@ func (store *FilerEtcStore) ChangePolicyDetails(ctx context.Context, name string
 				return err
 			}
 		}
-		details, err := policyDetailsOf(entry)
-		if err != nil {
-			return err
-		}
-		if err := change(&details); err != nil {
-			return err
-		}
-		return setPolicyDetails(entry, details)
+		return change(entry)
 	})
 	if err != nil || !fromOldFile {
 		return err
