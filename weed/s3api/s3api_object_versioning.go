@@ -3403,6 +3403,12 @@ func nullObjectWins(regular, latest *filer_pb.Entry) bool {
 	return regular.GetAttributes().GetMtime() > latest.GetAttributes().GetMtime()
 }
 
+// NullObjectWins exposes nullObjectWins to callers outside this package that resolve
+// the current version without a pointer.
+func NullObjectWins(regular, latest *filer_pb.Entry) bool {
+	return nullObjectWins(regular, latest)
+}
+
 // nullVersionIsLatest reports the explicit signal a suspended-versioning write
 // leaves on the .versions directory when the null object is current.
 func nullVersionIsLatest(versionsDirEntry *filer_pb.Entry) bool {

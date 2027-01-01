@@ -9605,6 +9605,15 @@ impl CompactionPause {
         }
     }
 
+    /// How long a pause that starts at `now` may last.
+    fn bound(&self, now: std::time::Instant) -> std::time::Duration {
+        let remaining = self.remaining.get();
+        match self.caller_deadline {
+            Some(deadline) => remaining.min(deadline.saturating_duration_since(now) / 2),
+            None => remaining,
+        }
+    }
+
     /// Blocks the compaction thread while the container is near its memory
     /// limit, until the allowance is spent. It returns false only when
     /// `cancelled` reports that the caller went away first. Go's
@@ -9617,19 +9626,13 @@ impl CompactionPause {
         if !pressure.refusing() {
             return true;
         }
-        let remaining = self.remaining.get();
-        let wait = match self.caller_deadline {
-            Some(deadline) => {
-                remaining.min(deadline.saturating_duration_since(std::time::Instant::now()) / 2)
-            }
-            None => remaining,
-        };
+        let start = std::time::Instant::now();
+        let wait = self.bound(start);
         if wait.is_zero() {
             return true;
         }
         crate::memory_pressure::MemoryPressure::refused(crate::memory_pressure::KIND_COMPACT);
         tracing::info!("compaction paused: container memory is near its limit");
-        let start = std::time::Instant::now();
         let deadline = start + wait;
         let resumed = loop {
             if !pressure.refusing() {
@@ -9647,7 +9650,7 @@ impl CompactionPause {
             std::thread::sleep(self.poll.min(deadline - now));
         };
         self.remaining
-            .set(remaining.saturating_sub(start.elapsed()));
+            .set(self.remaining.get().saturating_sub(start.elapsed()));
         resumed
     }
 }
@@ -16936,19 +16939,35 @@ mod tests {
         use std::time::{Duration, Instant};
         let poll = Duration::from_millis(5);
         let never = || false;
+        let minute = Duration::from_secs(60);
         let fresh = move |pause| CompactionPause::new(pause, poll, None);
+        // No upper bound on a measured time: a busy machine exceeds any.
+        let pause_briefly = |pause: &CompactionPause| {
+            let pressure = Arc::new(crate::memory_pressure::MemoryPressure::default());
+            let lift = crate::memory_pressure::under_memory_pressure(&pressure);
+            let lift = std::cell::Cell::new(Some(lift));
+            let polls = std::cell::Cell::new(0);
+            let start = Instant::now();
+            assert!(pause.wait_out(&pressure, || {
+                if polls.replace(polls.get() + 1) == 10 {
+                    lift.take().unwrap()();
+                }
+                false
+            }));
+            start.elapsed()
+        };
 
         // No pressure does not wait.
         let pressure = Arc::new(crate::memory_pressure::MemoryPressure::default());
-        let start = Instant::now();
-        assert!(fresh(Duration::from_secs(60)).wait_out(&pressure, never));
-        assert!(start.elapsed() < Duration::from_millis(50));
+        let pause = fresh(minute);
+        assert!(pause.wait_out(&pressure, never));
+        assert_eq!(pause.remaining.get(), minute, "waited without pressure");
 
         // Waits until memory falls.
         let lift = crate::memory_pressure::under_memory_pressure(&pressure);
         let waiter = {
             let pressure = pressure.clone();
-            std::thread::spawn(move || fresh(Duration::from_secs(60)).wait_out(&pressure, never))
+            std::thread::spawn(move || fresh(minute).wait_out(&pressure, never))
         };
         std::thread::sleep(Duration::from_millis(60));
         assert!(
@@ -16966,104 +16985,58 @@ mod tests {
         let start = Instant::now();
         assert!(pause.wait_out(&pressure, never));
         assert!(start.elapsed() >= Duration::from_millis(40));
-        let start = Instant::now();
-        for _ in 0..10 {
-            assert!(pause.wait_out(&pressure, never));
-        }
         assert!(
-            start.elapsed() < Duration::from_millis(20),
-            "a later needle paused again"
+            pause.bound(Instant::now()).is_zero(),
+            "a later needle pauses again"
         );
+        assert!(pause.wait_out(&pressure, never));
 
         // Stops when the caller goes away.
         let deadline = Instant::now() + Duration::from_millis(30);
-        assert!(!fresh(Duration::from_secs(60)).wait_out(&pressure, || Instant::now() >= deadline));
+        assert!(!fresh(minute).wait_out(&pressure, || Instant::now() >= deadline));
 
         // A caller with a deadline shorter than twice the allowance (the
         // master and the vacuum worker give a small volume three minutes)
         // gets half its time left as the allowance, so the compaction goes
         // on and can finish before the caller gives up on it.
-        let caller_deadline = Instant::now() + Duration::from_millis(400);
-        let pause = CompactionPause::new(Duration::from_secs(60), poll, Some(caller_deadline));
-        let start = Instant::now();
+        let now = Instant::now();
+        let pause = CompactionPause::new(minute, poll, Some(now + Duration::from_millis(400)));
+        assert_eq!(pause.bound(now), Duration::from_millis(200));
         assert!(pause.wait_out(&pressure, never));
-        let waited = start.elapsed();
-        assert!(waited >= Duration::from_millis(150), "{waited:?}");
-        assert!(waited < Duration::from_millis(300), "{waited:?}");
-        assert!(
-            Instant::now() < caller_deadline,
-            "no time was left for the compaction"
-        );
+        assert!(now.elapsed() >= Duration::from_millis(200), "did not pause");
+        // That pause reached its bound under pressure that did not lift: the
+        // copy gets the rest of the time, not half of it again.
+        assert!(pause.bound(now).is_zero());
 
         // The bound holds at every pause, not only the first: a compaction
         // that paused briefly and then copied for most of the caller's time
         // still leaves half of what is left to the copy at its second pause.
-        let pressure = Arc::new(crate::memory_pressure::MemoryPressure::default());
-        let caller_deadline = Instant::now() + Duration::from_millis(600);
-        let pause = CompactionPause::new(Duration::from_secs(60), poll, Some(caller_deadline));
-        let lift = crate::memory_pressure::under_memory_pressure(&pressure);
-        let lifter = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
-            lift();
-        });
-        assert!(pause.wait_out(&pressure, never));
-        lifter.join().unwrap();
-        std::thread::sleep(Duration::from_millis(300)); // copying, under no pressure
-        let _lift = crate::memory_pressure::under_memory_pressure(&pressure);
-        let left = caller_deadline.saturating_duration_since(Instant::now());
-        let start = Instant::now();
-        assert!(pause.wait_out(&pressure, never));
-        let waited = start.elapsed();
-        assert!(
-            waited + Duration::from_millis(20) >= left / 2,
-            "{waited:?} of {left:?}"
-        );
-        assert!(
-            waited < left / 2 + Duration::from_millis(60),
-            "the second pause took more than half the time left: {waited:?} of {left:?}"
-        );
-        assert!(
-            Instant::now() < caller_deadline,
-            "no time was left for the compaction"
-        );
-        // That pause reached its bound under pressure that did not lift: the
-        // copy gets the rest of the time, not half of it again.
-        let start = Instant::now();
-        assert!(pause.wait_out(&pressure, never));
-        assert!(
-            start.elapsed() < Duration::from_millis(20),
-            "a pause after one that reached its bound"
-        );
+        let caller_deadline = Instant::now() + minute;
+        let pause = CompactionPause::new(minute, poll, Some(caller_deadline));
+        pause_briefly(&pause);
+        let later = caller_deadline - Duration::from_secs(20);
+        assert_eq!(pause.bound(later), Duration::from_secs(10));
 
-        // Only time spent paused counts: a compaction that copied for longer
-        // than the allowance between two pauses can still pause again.
-        let pressure = Arc::new(crate::memory_pressure::MemoryPressure::default());
-        let pause = fresh(Duration::from_millis(200));
-        let lift = crate::memory_pressure::under_memory_pressure(&pressure);
-        let lifter = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
-            lift();
-        });
-        assert!(pause.wait_out(&pressure, never));
-        lifter.join().unwrap();
+        // Only time spent paused counts: what a compaction copies between two
+        // pauses is not charged to the allowance.
+        let pause = fresh(minute);
+        let mut waited = pause_briefly(&pause);
         std::thread::sleep(Duration::from_millis(250)); // copying, under no pressure
-        let _lift = crate::memory_pressure::under_memory_pressure(&pressure);
-        let start = Instant::now();
-        assert!(pause.wait_out(&pressure, never));
-        let waited = start.elapsed();
+        waited += pause_briefly(&pause);
+        let charged = minute - pause.bound(Instant::now());
         assert!(
-            waited >= Duration::from_millis(100),
-            "the copying time was charged to the allowance: {waited:?}"
+            charged <= waited,
+            "the copying time was charged to the allowance: {charged:?} of {waited:?}"
         );
         assert!(
-            waited < Duration::from_millis(190),
-            "the first pause was not charged: {waited:?}"
+            charged >= 20 * poll,
+            "a pause was not charged: {charged:?}"
         );
     }
 
     /// The pause is bounded by the caller's `grpc-timeout`, as Go bounds it by
     /// the stream context's deadline: under pressure that does not lift, a
-    /// compaction whose caller allows it 600 ms pauses for about half of that
+    /// compaction whose caller allows it 4 seconds pauses for about half of that
     /// and then completes, rather than for the 5-minute allowance.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_vacuum_compact_pause_follows_the_caller_deadline() {
@@ -17091,14 +17064,14 @@ mod tests {
         });
         request
             .metadata_mut()
-            .insert("grpc-timeout", "600m".parse().unwrap());
+            .insert("grpc-timeout", "4S".parse().unwrap());
         let start = std::time::Instant::now();
         let mut stream = service
             .vacuum_volume_compact(request)
             .await
             .unwrap()
             .into_inner();
-        let finished = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let finished = tokio::time::timeout(std::time::Duration::from_secs(60), async {
             while let Some(message) = stream.next().await {
                 message.expect("the compaction must succeed");
             }
@@ -17110,11 +17083,11 @@ mod tests {
         );
         let elapsed = start.elapsed();
         assert!(
-            elapsed >= std::time::Duration::from_millis(250),
+            elapsed >= std::time::Duration::from_millis(1900),
             "the compaction did not pause: {elapsed:?}"
         );
         assert!(
-            elapsed < std::time::Duration::from_millis(600),
+            elapsed < std::time::Duration::from_secs(4),
             "the compaction ran past the caller's deadline: {elapsed:?}"
         );
     }

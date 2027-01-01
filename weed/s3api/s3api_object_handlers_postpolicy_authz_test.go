@@ -247,11 +247,24 @@ func TestAuthorizeObjectWrite(t *testing.T) {
 	assert.Equal(t, s3err.ErrNone,
 		s3a.iam.AuthorizeObjectWrite(req, tester, postAuthzBucket, "allowed/report.txt"),
 		"a key the policy does not deny must clear on the coarse Write grant")
+	assert.Equal(t, s3err.ErrAccessDenied,
+		s3a.iam.AuthorizeObjectWrite(req, tester, postAuthzBucket, ""),
+		"without a key there is nothing to allow")
 
 	admin := &Identity{Name: "admin", Actions: []Action{s3_constants.ACTION_ADMIN}}
 	assert.Equal(t, s3err.ErrNone,
 		s3a.iam.AuthorizeObjectWrite(req, admin, postAuthzBucket, "denied/secret.txt"),
 		"an admin is not confined by the bucket policy")
+}
+
+// A key of slashes alone names no object, so a form that carries one is refused.
+func TestPostPolicyBucketHandlerRefusesAKeyOfSlashes(t *testing.T) {
+	s3a := newPostAuthzServer(t)
+	for _, key := range []string{"/", "//", `\`} {
+		rec := httptest.NewRecorder()
+		s3a.PostPolicyBucketHandler(rec, newSignedPostRequestFor(t, key, postAuthzAccessKey, postAuthzSecretKey, nil))
+		assert.Equal(t, http.StatusBadRequest, rec.Code, "key %q: %s", key, rec.Body.String())
+	}
 }
 
 // TestPostPolicyBucketHandlerGatesAclFields drives signed POST uploads carrying
@@ -315,6 +328,9 @@ func TestAuthorizeObjectAclWrite(t *testing.T) {
 	assert.Equal(t, s3err.ErrAccessDenied,
 		s3a.iam.AuthorizeObjectAclWrite(req, aclwriter, postAuthzBucket, "acl-denied/secret.txt"),
 		"a bucket-policy PutObjectAcl deny must block the ACL-bearing upload")
+	assert.Equal(t, s3err.ErrAccessDenied,
+		s3a.iam.AuthorizeObjectAclWrite(req, aclwriter, postAuthzBucket, ""),
+		"without a key there is nothing to allow")
 
 	admin := &Identity{Name: "admin", Actions: []Action{s3_constants.ACTION_ADMIN}}
 	assert.Equal(t, s3err.ErrNone,
