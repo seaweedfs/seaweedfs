@@ -2079,6 +2079,10 @@ async fn read_and_respond(
             ControlFlow::Break(Some(resp)) => ControlFlow::Break(resp),
             // ec.encode leaves the shards here or on other servers.
             ControlFlow::Break(None) => {
+                // A disk that refuses a read drops its reservation.
+                if reserved && reservation.is_none() {
+                    track_download = true;
+                }
                 let has_ec_volume = state.store.read().unwrap().has_ec_volume(vid);
                 if !has_ec_volume {
                     return proxy_missing_volume(
@@ -12174,6 +12178,69 @@ pub(crate) mod tests {
             assert_eq!(state.inflight_download_bytes.load(Ordering::Relaxed), 0);
             peer_server.abort();
         }
+    }
+
+    /// A disk that hangs refuses the read, and the volume leaves meanwhile. The
+    /// reply from the shards on another disk is counted all the same.
+    #[tokio::test(start_paused = true)]
+    async fn download_is_counted_when_its_disk_hangs_and_its_volume_leaves() {
+        use crate::storage::erasure_coding::ec_encoder::write_ec_files;
+        const ID: u64 = 0x6e7b_0014;
+        const SOON: std::time::Duration = std::time::Duration::from_millis(10);
+        let data = vec![b'z'; 1000];
+        let (tmp, other) = (
+            tempfile::TempDir::new().unwrap(),
+            tempfile::TempDir::new().unwrap(),
+        );
+        let (dir, other) = (tmp.path().to_str().unwrap(), other.path().to_str().unwrap());
+        let mut state = volume_test_state(&tmp);
+        let path = put_test_needle(&state, ID, &data);
+        let size = reserved_download_size(&state, ID);
+        set_download_limit(&mut state, size, std::time::Duration::from_secs(3600));
+        test_volume(&state).sync_to_disk().unwrap();
+        write_ec_files(dir, dir, "", VolumeId(1), 10, 4).unwrap();
+        for file in std::fs::read_dir(dir).unwrap() {
+            let name = file.unwrap().file_name().into_string().unwrap();
+            if name.starts_with("1.ec") {
+                std::fs::rename(format!("{dir}/{name}"), format!("{other}/{name}")).unwrap();
+            }
+        }
+        let free = crate::config::MinFreeSpace::Percent(1.0);
+        state
+            .store
+            .write()
+            .unwrap()
+            .add_location(other, other, 1, DiskType::HardDrive, free, Vec::new())
+            .unwrap();
+
+        let first = start_get(&state, &path).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let second = tokio::spawn({
+            let state = state.clone();
+            async move { start_get(&state, &path).await }
+        });
+        tokio::time::sleep(SOON).await;
+        let _places = DiskQueue::of(dir).hang_for_test();
+        drop(first);
+        tokio::time::sleep(SOON).await;
+        assert!(!second.is_finished(), "the disk does not hang");
+        {
+            let mut store = state.store.write().unwrap();
+            let shards: Vec<_> = (0..14).collect();
+            store.mount_ec_shards(VolumeId(1), "", &shards).unwrap();
+            store
+                .delete_volume(VolumeId(1), false, false, false)
+                .unwrap();
+        }
+        let second = second.await.unwrap();
+        assert_eq!(second.status(), StatusCode::OK);
+        let in_flight = || state.inflight_download_bytes.load(Ordering::Relaxed);
+        assert_eq!(in_flight(), data.len() as i64, "while the reply is sent");
+        let body = axum::body::to_bytes(second.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(body, data);
+        assert_eq!(in_flight(), 0);
     }
 
     /// A streamed read counts what it reserved once, and holds it until its
