@@ -691,6 +691,35 @@ func TestFilerChunkAppendEmptyKeepsContentDigests(t *testing.T) {
 	requireContentDigestKeys(t, updated)
 }
 
+func TestFilerEmptyOffsetWriteKeepsTheFile(t *testing.T) {
+	ctx := context.Background()
+	const filePath = "/chunked.txt"
+	store := newRenameTestStore()
+	f := newRenameTestFiler(t, store)
+	if err := store.InsertEntry(ctx, &filer.Entry{
+		FullPath: util.FullPath(filePath),
+		Attr:     filer.Attr{Mtime: time.Unix(1, 0), Crtime: time.Unix(1, 0), FileSize: 4},
+		Chunks:   []*filer_pb.FileChunk{{FileId: "1,00000001", Offset: 0, Size: 4}},
+	}); err != nil {
+		t.Fatalf("insert chunk-backed entry: %v", err)
+	}
+
+	fs := &FilerServer{filer: f, option: &FilerOption{MaxMB: 1}}
+	r := httptest.NewRequest(http.MethodPut, filePath+"?offset=2", bytes.NewReader(nil))
+	recorder := httptest.NewRecorder()
+	fs.autoChunk(ctx, recorder, r, 0, &operation.StorageOption{})
+	if recorder.Code != http.StatusCreated {
+		t.Fatalf("PUT status = %d, body %s", recorder.Code, recorder.Body.String())
+	}
+	updated, err := f.FindEntry(ctx, util.FullPath(filePath))
+	if err != nil {
+		t.Fatalf("find updated entry: %v", err)
+	}
+	if updated.FileSize != 4 || len(updated.GetChunks()) != 1 {
+		t.Fatalf("size %d with %d chunks after an empty write, want 4 with 1", updated.FileSize, len(updated.GetChunks()))
+	}
+}
+
 func TestFilerInlineAppendPromotesAtLimit(t *testing.T) {
 	for _, tc := range []struct {
 		name          string

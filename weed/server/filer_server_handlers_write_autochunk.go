@@ -423,6 +423,11 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 
 	isAppend := isAppend(r)
 	isOffsetWrite := len(fileChunks) > 0 && fileChunks[0].Offset > 0
+	if len(fileChunks) == 0 {
+		// An empty body has no chunk that tells.
+		offset, _ := requestOffset(r)
+		isOffsetWrite = offset > 0
+	}
 	var existingEntry *filer.Entry
 	var existingSnapshot *filer_pb.Entry
 	var distributedLock *cluster.LiveLock
