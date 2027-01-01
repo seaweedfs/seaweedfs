@@ -143,14 +143,19 @@ func TestOwnChangeAfterAPeerChangeFromAClockAhead(t *testing.T) {
 		deliverPeerDelete(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: ahead.UnixNano(), EventNotification: &filer_pb.EventNotification{
 			NewEntry: fileOfPeer(7, 200), Signatures: []int32{peerSignature},
 		}})
-		wfs.touchDirMtimeCtimeBest(util.FullPath("/dir"))
-		if attr := dirAttr(t, wfs, dir); !movedSince(attr, ahead.Add(1)) {
-			t.Fatalf("writeback %v: the directory shows mtime %d.%09d, want it past the peer's change", writeback, attr.Mtime, attr.Mtimensec)
-		}
-		if !writeback {
-			saveDirTimesNow(t, wfs)
-			if attr := dirAttr(t, wfs, dir); !movedSince(attr, ahead.Add(1)) {
-				t.Fatalf("after the save, the directory shows mtime %d.%09d", attr.Mtime, attr.Mtimensec)
+		last := ahead
+		for change := 1; change <= 3; change++ {
+			wfs.touchDirMtimeCtimeBest(util.FullPath("/dir"))
+			attr := dirAttr(t, wfs, dir)
+			if !movedSince(attr, last.Add(1)) {
+				t.Fatalf("writeback %v: after change %d the directory shows mtime %d.%09d, want it past %d.%09d", writeback, change, attr.Mtime, attr.Mtimensec, last.Unix(), last.Nanosecond())
+			}
+			last = time.Unix(int64(attr.Mtime), int64(attr.Mtimensec))
+			if !writeback {
+				saveDirTimesNow(t, wfs)
+				if attr := dirAttr(t, wfs, dir); !movedSince(attr, last) {
+					t.Fatalf("after save %d, the directory shows mtime %d.%09d", change, attr.Mtime, attr.Mtimensec)
+				}
 			}
 		}
 	}

@@ -757,8 +757,10 @@ func (wfs *WFS) touchDirFor(dirPath util.FullPath, fh *FileHandle) {
 	now := time.Now()
 	if wfs.option.NfsExport {
 		// A peer's change can show a time from a clock ahead (touchDirForPeer).
+		// Kept past the save, for the next change to move past it as well.
 		if shown, ok := wfs.dirMtimeOverlay(inodes[0]); ok && !now.After(shown) {
 			now = shown.Add(time.Nanosecond)
+			wfs.setDirMtime(inodes[0], now)
 		}
 	}
 	if wfs.option.WritebackCache {
