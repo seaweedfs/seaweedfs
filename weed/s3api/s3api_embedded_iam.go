@@ -914,7 +914,8 @@ func (e *EmbeddedIamApi) CreatePolicy(ctx context.Context, values url.Values) (*
 	if err != nil {
 		return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
 	}
-	if existing != nil {
+	// A config-file policy is served beside the store, not from it.
+	if existing != nil || e.iam != nil && e.iam.isStaticPolicy(policyName) {
 		return resp, &iamError{Code: iam.ErrCodeEntityAlreadyExistsException, Error: fmt.Errorf("policy %s already exists", policyName)}
 	}
 	if err := e.credentialManager.CreatePolicy(ctx, policyName, policyDocument); err != nil {
@@ -999,6 +1000,13 @@ func (e *EmbeddedIamApi) DeletePolicy(ctx context.Context, values url.Values) (*
 		roles, err := integration.RolesAttachingPolicy(ctx, mgr.GetRoleStore(), policyName)
 		if err != nil {
 			return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
+		}
+		// A config-file role that attaches a config-file policy does not use the stored one.
+		if e.iam != nil && e.iam.isStaticPolicy(policyName) {
+			roles = slices.DeleteFunc(roles, func(name string) bool {
+				role, err := mgr.GetRole(ctx, name)
+				return err == nil && role != nil && role.Source == integration.RoleSourceStaticConfig
+			})
 		}
 		if len(roles) > 0 {
 			return resp, &iamError{
@@ -1271,6 +1279,9 @@ func (e *EmbeddedIamApi) CreatePolicyVersion(ctx context.Context, values url.Val
 	policyDocument, err := e.GetPolicyDocument(&policyDocumentString)
 	if err != nil {
 		return resp, &iamError{Code: iam.ErrCodeMalformedPolicyDocumentException, Error: err}
+	}
+	if e.iam != nil && e.iam.isStaticPolicy(policyName) {
+		return resp, &iamError{Code: iam.ErrCodeUnmodifiableEntityException, Error: fmt.Errorf("policy %s is defined in a config file; change it there", policyName)}
 	}
 	existing, err := e.credentialManager.GetPolicy(ctx, policyName)
 	if err != nil {

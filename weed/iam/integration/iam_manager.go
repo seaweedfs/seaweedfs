@@ -44,6 +44,8 @@ type IAMManager struct {
 	// staticRoles are the roles of this server's IAM config file, by name, once
 	// LoadStaticRoles has run (see installRoleStore).
 	staticRoles map[string]*RoleDefinition
+	// staticPolicies are the policies of this server's IAM config file, by name
+	staticPolicies map[string]*iam_pb.Policy
 	// oidcRetryMu guards the background refresh retry and which store is
 	// current: cancelOIDCLoad stops the retry, oidcRetryGen names the one
 	// running (0 when none) so at most one runs, and oidcRetryAgain records a
@@ -63,10 +65,6 @@ type IAMManager struct {
 	revocationStore      SessionRevocationStore
 	filerAddressProvider func() string // Function to get current filer address
 	initialized          bool
-	runtimePolicyMu      sync.Mutex
-	runtimePolicyNames   map[string]struct{}
-	// configPolicyNames are the policies CreatePolicy stored (see SyncRuntimePolicies)
-	configPolicyNames map[string]struct{}
 }
 
 // SetOIDCProviderAuditSink configures the lifecycle event sink. When nil
@@ -650,9 +648,31 @@ func (m *IAMManager) SetUserStore(store UserStore) {
 	m.userStore = store
 }
 
+// LoadStaticPolicies installs the policies of the IAM config file. A persistent store
+// gets them too: there they can be listed and attached, and servers without the file use them.
+func (m *IAMManager) LoadStaticPolicies(ctx context.Context, policies map[string]*policy.PolicyDocument) {
+	m.staticPolicies = make(map[string]*iam_pb.Policy, len(policies))
+	for name, document := range policies {
+		if err := m.CreatePolicy(ctx, "", name, document); err != nil {
+			glog.Warningf("Failed to create policy %s: %v", name, err)
+		}
+		content, err := json.Marshal(document)
+		if err != nil {
+			glog.Warningf("Failed to encode policy %s: %v", name, err)
+		}
+		m.staticPolicies[name] = &iam_pb.Policy{Name: name, Content: string(content)}
+	}
+}
+
+// StaticPolicies returns the policies of the IAM config file by name.
+func (m *IAMManager) StaticPolicies() map[string]*iam_pb.Policy {
+	return m.staticPolicies
+}
+
 // SyncRuntimePolicies makes the policies that the S3 server holds the ones that the
-// policy engine of the advanced IAM authorizer evaluates, with any policy store.
-func (m *IAMManager) SyncRuntimePolicies(ctx context.Context, policies []*iam_pb.Policy) error {
+// policy engine of the advanced IAM authorizer evaluates, with any policy store. Those
+// named in static come from config files.
+func (m *IAMManager) SyncRuntimePolicies(ctx context.Context, policies []*iam_pb.Policy, static map[string]*iam_pb.Policy) error {
 	if !m.initialized || m.policyEngine == nil {
 		return nil
 	}
@@ -674,52 +694,19 @@ func (m *IAMManager) SyncRuntimePolicies(ctx context.Context, policies []*iam_pb
 			err = policy.ValidatePolicyDocument(&document)
 		}
 		if err != nil {
-			// Drop just this one: aborting here would leave every other policy
-			// unsynced. Leaving it out of desiredPolicies also deletes it from
-			// the engine below, which is the point — a policy whose stored
-			// definition the engine cannot load must stop granting access rather
-			// than keep enforcing a document the operator can no longer see.
+			// Drop just this one: a policy whose definition the engine cannot load
+			// must stop granting access rather than keep enforcing a document the
+			// operator can no longer see. One of a config file keeps its name taken.
 			glog.Warningf("skipping runtime policy %q: %v", runtimePolicy.Name, err)
+			if _, isStatic := static[runtimePolicy.Name]; isStatic {
+				desiredPolicies[runtimePolicy.Name] = nil
+			}
 			continue
 		}
 
 		desiredPolicies[runtimePolicy.Name] = &document
 	}
-
-	m.runtimePolicyMu.Lock()
-	defer m.runtimePolicyMu.Unlock()
-
-	// A persistent store outlives this process and can be shared, so it does not get
-	// these. What the IAM config file stored is read from there.
-	if m.policyEngine.StoreType() != sts.StoreTypeMemory {
-		for policyName := range m.configPolicyNames {
-			delete(desiredPolicies, policyName)
-		}
-		m.policyEngine.SetRuntimePolicies(desiredPolicies)
-		return nil
-	}
-
-	filerAddress := m.getFilerAddress()
-	for policyName := range m.runtimePolicyNames {
-		if _, keep := desiredPolicies[policyName]; keep {
-			continue
-		}
-		if err := m.policyEngine.DeletePolicy(ctx, filerAddress, policyName); err != nil {
-			return fmt.Errorf("failed to delete runtime policy %q: %w", policyName, err)
-		}
-	}
-
-	for policyName, document := range desiredPolicies {
-		if err := m.policyEngine.AddPolicy(filerAddress, policyName, document); err != nil {
-			return fmt.Errorf("failed to sync runtime policy %q: %w", policyName, err)
-		}
-	}
-
-	m.runtimePolicyNames = make(map[string]struct{}, len(desiredPolicies))
-	for policyName := range desiredPolicies {
-		m.runtimePolicyNames[policyName] = struct{}{}
-	}
-
+	m.policyEngine.SetRuntimePolicies(desiredPolicies)
 	return nil
 }
 
@@ -1215,16 +1202,7 @@ func (m *IAMManager) CreatePolicy(ctx context.Context, filerAddress string, name
 		return fmt.Errorf("IAM manager not initialized")
 	}
 
-	if err := m.policyEngine.AddPolicy(filerAddress, name, policyDoc); err != nil {
-		return err
-	}
-	m.runtimePolicyMu.Lock()
-	defer m.runtimePolicyMu.Unlock()
-	if m.configPolicyNames == nil {
-		m.configPolicyNames = make(map[string]struct{})
-	}
-	m.configPolicyNames[name] = struct{}{}
-	return nil
+	return m.policyEngine.AddPolicy(filerAddress, name, policyDoc)
 }
 
 // CreateRole creates a new role with trust policy and attached policies
