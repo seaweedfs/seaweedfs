@@ -878,7 +878,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 		if errors.Is(finalizeErr, errLatestVersionChanged) {
 			return s3err.ErrConditionalRequestConflict
 		}
-		writeAttempted = !errors.Is(finalizeErr, errCopyVersionLookup)
+		writeAttempted = !errors.Is(finalizeErr, errCopyVersionLookup) && !errors.Is(finalizeErr, filer_pb.ErrExistingIsDirectory)
 		if finalizeErr != nil {
 			return filerErrorToS3Error(finalizeErr)
 		}

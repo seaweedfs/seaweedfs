@@ -1639,7 +1639,8 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			refused := lockCond != nil && errors.Is(createErr, filer_pb.ErrPreconditionFailed) ||
 				!routedAmbiguous && !answerLost && mountCreateRefused(createErr) || errors.Is(createErr, filer_pb.ErrEntryNameTooLong)
 			reclaim := createCond == nil || createErr == nil || refused
-			if createCode != s3err.ErrNone && (refused || absent && reclaim) {
+			overMarker := !answerLost && errors.Is(createErr, filer_pb.ErrExistingIsDirectory)
+			if createCode != s3err.ErrNone && (refused || overMarker || absent && reclaim) {
 				orphaned := chunkResult.FileChunks
 				if manifestChunks, _ := filer.SeparateManifestChunks(entry.GetChunks()); len(manifestChunks) > 0 {
 					orphaned = append(manifestChunks, orphaned...)
