@@ -867,25 +867,34 @@ func (iam *IdentityAccessManagement) loadS3ApiConfigurationFromFile(fileName str
 	return nil
 }
 
-// reloadS3ApiConfigurationFromFile reads the config file again. A policy that is no
-// longer in it stays until the store is loaded, which can have one of that name.
+// reloadS3ApiConfigurationFromFile reads the config file again. The store is loaded
+// after it if a policy or an identity is no longer in the file: the store can have one
+// of that name, which had to give way to it. The policy stays until then.
 func (iam *IdentityAccessManagement) reloadS3ApiConfigurationFromFile(fileName string) error {
-	before := iam.currentFilePolicies()
+	policies, identities := iam.currentFileNames()
 	err := iam.loadS3ApiConfigurationFromFile(fileName)
-	now := iam.currentFilePolicies()
-	for name := range before {
-		if now[name] == nil {
-			iam.scheduleReload(fileName)
-			break
-		}
+	nowPolicies, nowIdentities := iam.currentFileNames()
+	if hasDropped(policies, nowPolicies) || hasDropped(identities, nowIdentities) {
+		iam.scheduleReload(fileName)
 	}
 	return err
 }
 
-func (iam *IdentityAccessManagement) currentFilePolicies() map[string]*iam_pb.Policy {
+func hasDropped[V any](before, now map[string]V) bool {
+	for name := range before {
+		if _, found := now[name]; !found {
+			return true
+		}
+	}
+	return false
+}
+
+// currentFileNames returns the policies and the identities of the config file, by
+// name. The maps are replaced, never changed.
+func (iam *IdentityAccessManagement) currentFileNames() (map[string]*iam_pb.Policy, map[string]bool) {
 	iam.m.RLock()
 	defer iam.m.RUnlock()
-	return iam.filePolicies
+	return iam.filePolicies, iam.fileIdentityNames
 }
 
 // nonIdentityS3ConfigKeys are the top-level sections of a config file that
