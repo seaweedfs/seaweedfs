@@ -106,6 +106,14 @@ func TestReadTTLRefusesAnUnknownUnit(t *testing.T) {
 	}
 }
 
+func TestReadTTLRefusesANegativeCount(t *testing.T) {
+	for _, input := range []string{"-3d", "-5"} {
+		if ttl, err := ReadTTL(input); err == nil {
+			t.Errorf("ReadTTL(%q) = %q, want an error", input, ttl)
+		}
+	}
+}
+
 func TestReadTTLSeconds(t *testing.T) {
 	for input, want := range map[string]int32{
 		"": 0, "0y": 0, "5": 300, "257m": 4 * 3600,
