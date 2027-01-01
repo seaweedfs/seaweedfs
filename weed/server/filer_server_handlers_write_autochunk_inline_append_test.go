@@ -193,7 +193,7 @@ func requireContentDigestKeys(t *testing.T, entry *filer.Entry) {
 	t.Helper()
 	for _, key := range filer_pb.S3ContentDigestKeys {
 		if string(entry.Extended[key]) != "stored" {
-			t.Fatalf("empty append dropped %s: %q", key, entry.Extended[key])
+			t.Fatalf("empty write dropped %s: %q", key, entry.Extended[key])
 		}
 	}
 }
@@ -694,12 +694,14 @@ func TestFilerChunkAppendEmptyKeepsContentDigests(t *testing.T) {
 func TestFilerEmptyOffsetWriteKeepsTheFile(t *testing.T) {
 	ctx := context.Background()
 	const filePath = "/chunked.txt"
+	md5 := util.Md5([]byte("old-"))
 	store := newRenameTestStore()
 	f := newRenameTestFiler(t, store)
 	if err := store.InsertEntry(ctx, &filer.Entry{
 		FullPath: util.FullPath(filePath),
-		Attr:     filer.Attr{Mtime: time.Unix(1, 0), Crtime: time.Unix(1, 0), FileSize: 4},
+		Attr:     filer.Attr{Mtime: time.Unix(1, 0), Crtime: time.Unix(1, 0), FileSize: 4, Md5: md5},
 		Chunks:   []*filer_pb.FileChunk{{FileId: "1,00000001", Offset: 0, Size: 4}},
+		Extended: contentDigestKeys(),
 	}); err != nil {
 		t.Fatalf("insert chunk-backed entry: %v", err)
 	}
@@ -718,6 +720,13 @@ func TestFilerEmptyOffsetWriteKeepsTheFile(t *testing.T) {
 	if updated.FileSize != 4 || len(updated.GetChunks()) != 1 {
 		t.Fatalf("size %d with %d chunks after an empty write, want 4 with 1", updated.FileSize, len(updated.GetChunks()))
 	}
+	if got := updated.GetChunks()[0].GetFileIdString(); got != "1,00000001" {
+		t.Fatalf("the chunk is %s now", got)
+	}
+	if !bytes.Equal(updated.Md5, md5) {
+		t.Fatalf("empty write dropped the MD5: %x", updated.Md5)
+	}
+	requireContentDigestKeys(t, updated)
 }
 
 func TestFilerInlineAppendPromotesAtLimit(t *testing.T) {

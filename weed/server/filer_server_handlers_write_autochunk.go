@@ -588,7 +588,7 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 
 		if !inlineAppendHandled {
 			entry.Mtime = time.Now()
-			if chunkOffset > 0 {
+			if len(fileChunks) > 0 {
 				entry.ClearContentDigest()
 			}
 			// New request chunks start at offset zero; append them after the
@@ -664,7 +664,9 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 	}()
 	entry.Chunks = mergedChunks
 	if isOffsetWrite {
-		entry.ClearContentDigest()
+		if len(fileChunks) > 0 {
+			entry.ClearContentDigest()
+		}
 		entry.FileSize = entry.Size()
 	}
 
