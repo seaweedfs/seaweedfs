@@ -49,8 +49,8 @@ func (c *commandS3BucketTrim) Help() string {
 
 	A lifecycle rule deletes objects after a number of days. This deletes them
 	when they take too much space, for data that is worth keeping only while
-	there is room, such as caches or intermediate results. Run it regularly, for
-	example in the admin_script plugin job.
+	there is room, such as caches or intermediate results. The s3_bucket_trim
+	plugin job runs it regularly, for the buckets and directories it is given.
 
 	Example:
 		# show what would be deleted to keep 100 GiB
