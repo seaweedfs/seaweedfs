@@ -303,3 +303,28 @@ func (b *effectThenRefuse) Write(context.Context, int64, []byte) (int, error) {
 	return 0, b.err
 }
 func (b *effectThenRefuse) Sync(context.Context) error { b.calls++; return b.err }
+
+type writeThroughScriptBackend struct{ *reopenScriptBackend }
+
+func (writeThroughScriptBackend) WriteThrough() bool { return true }
+
+// The NBD bridge asks the provider glue whether a FUA write needs a Sync.
+func TestProviderBackendSaysWhetherItsVolumeWritesThrough(t *testing.T) {
+	through := writeThroughScriptBackend{&reopenScriptBackend{writeN: 4}}
+	for _, tc := range []struct {
+		name    string
+		backend frontend.Backend
+		want    bool
+	}{{"write-through", through, true}, {"write-back", through.reopenScriptBackend, false}} {
+		b := &providerBackend{provider: &reopenScriptProvider{backends: []frontend.Backend{tc.backend}}, volumeID: "v1"}
+		if frontend.WritesThrough(b) {
+			t.Errorf("%s: it writes through before a backend is open", tc.name)
+		}
+		if _, err := b.Write(context.Background(), 0, []byte("data")); err != nil {
+			t.Fatal(err)
+		}
+		if got := frontend.WritesThrough(b); got != tc.want {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

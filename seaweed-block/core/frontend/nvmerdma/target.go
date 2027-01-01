@@ -194,6 +194,14 @@ func (b *providerBackend) Sync(ctx context.Context) error {
 	return backend.Sync(ctx)
 }
 
+// WriteThrough answers for the open backend. It is false while none is open, as
+// during a reopen: then a FUA write is synced once more.
+func (b *providerBackend) WriteThrough() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return frontend.WritesThrough(b.backend)
+}
+
 // refusedBeforeEffect: only then may the operation run again on another handle.
 func refusedBeforeEffect(err error) bool {
 	return errors.Is(err, frontend.ErrStalePrimary) && !errors.Is(err, frontend.ErrEffectUncertain)
