@@ -20,6 +20,37 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 )
 
+// A client can send any path: with more slashes than a file id has, with a comma
+// or a dot where none belongs. None of them may crash the handler.
+func TestParseAnyURLPath(t *testing.T) {
+	type parsed struct {
+		vid, fid, filename, ext string
+		isVolumeIdOnly          bool
+	}
+	for path, want := range map[string]parsed{
+		"/3":                           {vid: "3", isVolumeIdOnly: true},
+		"/3,01637037d6":                {vid: "3", fid: "01637037d6"},
+		"/3,01637037d6.jpg":            {vid: "3", fid: "01637037d6", ext: ".jpg"},
+		"/3/01637037d6.jpg":            {vid: "3", fid: "01637037d6", ext: ".jpg"},
+		"/3/01637037d6/photo.jpg":      {vid: "3", fid: "01637037d6", filename: "photo.jpg", ext: ".jpg"},
+		"/a/b/c/3":                     {vid: "3", isVolumeIdOnly: true},
+		"/a/b/c/3,01637037d6":          {vid: "3", fid: "01637037d6"},
+		"/a/b/c/3,01637037d6.jpg":      {vid: "3", fid: "01637037d6", ext: ".jpg"},
+		"/3,01637037d6.tar,gz":         {vid: "3", fid: "01637037d6", ext: ".tar,gz"},
+		"/index.html,v":                {vid: "index.html", fid: "v"},
+		"/v1.0/a/b/3,01637037d6.a.jpg": {vid: "3", fid: "01637037d6.a", ext: ".jpg"},
+		"/":                            {isVolumeIdOnly: true},
+		"":                             {isVolumeIdOnly: true},
+		"*":                            {vid: "*", isVolumeIdOnly: true},
+	} {
+		var got parsed
+		got.vid, got.fid, got.filename, got.ext, got.isVolumeIdOnly = parseURLPath(path)
+		if got != want {
+			t.Errorf("parseURLPath(%q) = %+v, want %+v", path, got, want)
+		}
+	}
+}
+
 func TestParseURL(t *testing.T) {
 	if vid, fid, _, _, _ := parseURLPath("/1,06dfa8a684"); true {
 		if vid != "1" {
