@@ -8,7 +8,6 @@ on:
       - 'weed/**'
       # not used by this suite
       - '!weed/mount/**'
-      - '!weed/s3api/**'
       - '!weed/credential/**'
       - '!weed/iam/**'
       - '!weed/iamapi/**'
@@ -36,7 +35,6 @@ on:
       - 'weed/**'
       # not used by this suite
       - '!weed/mount/**'
-      - '!weed/s3api/**'
       - '!weed/credential/**'
       - '!weed/iam/**'
       - '!weed/iamapi/**'

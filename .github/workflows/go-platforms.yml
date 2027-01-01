@@ -4,12 +4,9 @@ on:
   push:
     branches: [ master ]
     paths:
-      - 'weed/**/*.go'
-      - 'telemetry/proto/**'
-      - 'test/plugin_workers/**'
-      - 'test/testutil/**'
-      - 'test/volume_server/framework/**'
-      - 'test/volume_server/matrix/**'
+      - '**/*.go'
+      # a module of its own
+      - '!seaweed-block/**'
       - 'go.mod'
       - 'go.sum'
       - '.github/workflows/go-platforms.yml'
@@ -21,12 +18,9 @@ on:
     types: [opened, synchronize, reopened, labeled]
     branches: [ master ]
     paths:
-      - 'weed/**/*.go'
-      - 'telemetry/proto/**'
-      - 'test/plugin_workers/**'
-      - 'test/testutil/**'
-      - 'test/volume_server/framework/**'
-      - 'test/volume_server/matrix/**'
+      - '**/*.go'
+      # a module of its own
+      - '!seaweed-block/**'
       - 'go.mod'
       - 'go.sum'
       - '.github/workflows/go-platforms.yml'
