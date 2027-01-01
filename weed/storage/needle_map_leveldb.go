@@ -1,10 +1,12 @@
 package storage
 
 import (
+	stderrors "errors"
 	"fmt"
 	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/syndtr/goleveldb/leveldb/errors"
@@ -31,10 +33,14 @@ var metricSnapshotKey = []byte("idx_metric_snapshot")
 
 const metricSnapshotSize = 8 * 8
 
+// openLevelDb opens the database of a needle map; a var so tests can have it fail.
+var openLevelDb = leveldb.OpenFile
+
 type LevelDbNeedleMap struct {
 	baseNeedleMapper
 	dbFileName    string
 	db            *leveldb.DB
+	rows          needle_map.NeedleValueMap // in place of db if there was no room for that, see useMemory
 	ldbOpts       *opt.Options
 	ldbAccessLock sync.RWMutex
 	exitChan      chan bool
@@ -46,7 +52,54 @@ type LevelDbNeedleMap struct {
 	metricStale bool
 }
 
-func NewLevelDbNeedleMap(dbFileName string, indexFile *os.File, opts *opt.Options, ldbTimeout int64, version needle.Version) (m *LevelDbNeedleMap, err error) {
+// NewLevelDbNeedleMap loads an index into a database, or into memory if there is no
+// room for that.
+func NewLevelDbNeedleMap(dbFileName string, indexFile *os.File, opts *opt.Options, ldbTimeout int64, version needle.Version) (*LevelDbNeedleMap, error) {
+	m, err := newLevelDbNeedleMap(dbFileName, indexFile, opts, ldbTimeout, version)
+	if err == nil {
+		return m, nil
+	}
+	m = &LevelDbNeedleMap{dbFileName: dbFileName, version: version}
+	m.indexFile = indexFile
+	inMemory, err := m.useMemory(err)
+	if err != nil {
+		return nil, err
+	}
+	m.indexFileOffset = inMemory.indexFileOffset
+	m.mapMetric = inMemory.mapMetric
+	return m, nil
+}
+
+// useMemory has the rows of the .idx in memory from here on, in place of a database that
+// found no room, as err then says. LevelDB fails every write after one that failed until it
+// is opened again, and that takes room, too. The next load builds the database again. Other
+// errors come back. The caller keeps reads and writes out.
+func (m *LevelDbNeedleMap) useMemory(err error) (*NeedleMap, error) {
+	if !isFullDisk(err) {
+		return nil, err
+	}
+	inMemory, loadErr := LoadCompactNeedleMap(m.indexFile, m.version)
+	if loadErr != nil {
+		return nil, fmt.Errorf("%w; load %s to memory: %w", err, m.indexFile.Name(), loadErr)
+	}
+	glog.Warningf("%s is kept in memory until the volume is loaded again, there is no room for its database: %v", m.indexFile.Name(), err)
+	m.rows = inMemory.m
+	if m.db != nil {
+		m.db.Close()
+		m.db = nil
+	}
+	if rmErr := os.RemoveAll(m.dbFileName); rmErr != nil {
+		glog.Warningf("remove %s: %v", m.dbFileName, rmErr)
+	}
+	return inMemory, nil
+}
+
+// isFullDisk tells whether there was no room for a write.
+func isFullDisk(err error) bool {
+	return stderrors.Is(err, syscall.ENOSPC) || stderrors.Is(err, syscall.EDQUOT)
+}
+
+func newLevelDbNeedleMap(dbFileName string, indexFile *os.File, opts *opt.Options, ldbTimeout int64, version needle.Version) (m *LevelDbNeedleMap, err error) {
 	m = &LevelDbNeedleMap{dbFileName: dbFileName, version: version}
 	m.indexFile = indexFile
 	idxStat, err := indexFile.Stat()
@@ -57,7 +110,7 @@ func NewLevelDbNeedleMap(dbFileName string, indexFile *os.File, opts *opt.Option
 	// database holds every row.
 	var mm *mapMetric
 	var ok bool
-	if m.db, err = leveldb.OpenFile(dbFileName, opts); err == nil {
+	if m.db, err = openLevelDb(dbFileName, opts); err == nil {
 		if mm, ok, err = takeMetricSnapshot(m.db, idxStat); !ok {
 			m.db.Close()
 		}
@@ -74,7 +127,7 @@ func NewLevelDbNeedleMap(dbFileName string, indexFile *os.File, opts *opt.Option
 		if mm, err = newNeedleMapMetricFromIndexFile(indexFile, version); err != nil {
 			return nil, err
 		}
-		if m.db, err = leveldb.OpenFile(dbFileName, opts); err != nil {
+		if m.db, err = openLevelDb(dbFileName, opts); err != nil {
 			return nil, err
 		}
 	}
@@ -170,14 +223,23 @@ func (m *LevelDbNeedleMap) lookup(key NeedleId) (element *needle_map.NeedleValue
 		}
 		defer m.ldbAccessLock.RUnlock()
 	}
-	if element, err = levelDbGet(m.db, key); err != nil {
+	if element, err = m.get(key); err != nil {
 		return nil, false, fmt.Errorf("look up needle %s in %s: %w", key, m.dbFileName, err)
 	}
 	return element, element != nil, nil
 }
 
+// get returns nil when the key has no row.
+func (m *LevelDbNeedleMap) get(key NeedleId) (*needle_map.NeedleValue, error) {
+	if m.rows != nil {
+		element, _ := m.rows.Get(key)
+		return element, nil
+	}
+	return levelDbGet(m.db, key)
+}
+
 func (m *LevelDbNeedleMap) getFromDb(key NeedleId) (element *needle_map.NeedleValue, ok bool) {
-	element, err := levelDbGet(m.db, key)
+	element, err := m.get(key)
 	return element, err == nil && element != nil
 }
 
@@ -212,9 +274,18 @@ func (m *LevelDbNeedleMap) Put(key NeedleId, offset Offset, size Size) error {
 // A row that only reached the .idx must be replayed on the next open: save no
 // counters that skip the replay, and no watermark past the row.
 func (m *LevelDbNeedleMap) storeRow(key NeedleId, offset Offset, size Size, watermark uint64) error {
+	if m.rows != nil {
+		if size.IsDeleted() {
+			m.rows.Delete(key)
+		} else {
+			m.rows.Set(key, offset, size)
+		}
+		return nil
+	}
 	err := levelDbWrite(m.db, key, offset, size, watermark != 0, watermark)
 	if err != nil {
 		m.metricStale = true
+		_, err = m.useMemory(err) // it has the row, from the .idx
 	}
 	return err
 }
@@ -357,7 +428,7 @@ func (m *LevelDbNeedleMap) Delete(key NeedleId, offset Offset) error {
 		}
 		defer m.ldbAccessLock.RUnlock()
 	}
-	oldNeedle, err := levelDbGet(m.db, key)
+	oldNeedle, err := m.get(key)
 	if err != nil {
 		return fmt.Errorf("read needle %d from %s: %w", key, m.dbFileName, err)
 	}
@@ -563,7 +634,7 @@ func (m *LevelDbNeedleMap) DoOffsetLoading(v *Volume, indexFile *os.File, startF
 func (m *LevelDbNeedleMap) ensureLdbLoaded() error {
 	for {
 		m.ldbAccessLock.RLock()
-		if m.db != nil {
+		if m.db != nil || m.rows != nil {
 			return nil
 		}
 		m.ldbAccessLock.RUnlock()
