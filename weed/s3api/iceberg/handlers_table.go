@@ -190,13 +190,17 @@ func (s *Server) handleCreateTable(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		stagedMetadataLocation := fmt.Sprintf("s3://%s/%s/metadata/%s", plan.metadataBucket, stagedTablePath, plan.metadataFileName)
+		// The commit dates the table from its stage.
+		stagedAt := time.Now()
+		r = vendingFor(r, bucketName, namespace, tableName, stagedAt, stagedTablePath+".json")
+
 		// The staged table is not registered yet, so there is nothing to
 		// authorize an update against; the create gate above is the write
 		// authority for the prefix the staged table will occupy.
 		config, storageCredentials := s.buildFileIOConfig(r, plan.location, s.dataAccess(r, bucketName, namespace, tableName, "", func() bool { return true }))
 		// The marker is how the commit finds the location handed out here, and
 		// holds that location for as long as the credentials can write it.
-		if markerErr := s.writeStageCreateMarker(r.Context(), bucketName, namespace, tableName, plan.tableUUID, plan.location, stagedMetadataLocation, vendedUntil(config)); markerErr != nil {
+		if markerErr := s.writeStageCreateMarker(r.Context(), bucketName, namespace, tableName, plan.tableUUID, plan.location, stagedMetadataLocation, stagedAt, vendedUntil(config)); markerErr != nil {
 			glog.V(1).Infof("Iceberg: failed to persist stage-create marker for %s.%s: %v", flattenNamespacePath(namespace), tableName, markerErr)
 			writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to save stage-create marker")
 			return
@@ -221,6 +225,7 @@ func (s *Server) handleCreateTable(w http.ResponseWriter, r *http.Request) {
 		writeError(w, reqErr.status, reqErr.errType, reqErr.message)
 		return
 	}
+	r = vendingFor(r, bucketName, namespace, tableName, plan.createdAt, "")
 
 	config, storageCredentials := s.buildFileIOConfig(r, plan.location, s.dataAccess(r, bucketName, namespace, req.Name, plan.location, func() bool {
 		return s.mayUpdateTable(r, bucketName, namespace, req.Name, plan.location)
@@ -271,6 +276,8 @@ type createTablePlan struct {
 	metadataLocation string
 	metadataBucket   string
 	metadataPath     string
+	// createdAt is when the catalog registered the table.
+	createdAt time.Time
 	// namespaceCreatedAt identifies the namespace the create was authorized in.
 	namespaceCreatedAt time.Time
 }
@@ -478,6 +485,7 @@ func (s *Server) registerCreateTable(ctx context.Context, plan *createTablePlan,
 		glog.V(1).Infof("Iceberg: CreateTable error: %v", err)
 		return managerRequestError(err)
 	}
+	plan.createdAt = createResp.CreatedAt
 
 	if markerErr := s.deleteStageCreateMarkers(ctx, bucketName, namespace, tableName, location); markerErr != nil {
 		glog.V(1).Infof("Iceberg: failed to cleanup stage-create markers for %s.%s after create: %v", flattenNamespacePath(namespace), tableName, markerErr)
@@ -488,6 +496,7 @@ func (s *Server) registerCreateTable(ctx context.Context, plan *createTablePlan,
 // handleRegisterTable registers an existing metadata.json under a new catalog
 // entry without generating new metadata.
 func (s *Server) handleRegisterTable(w http.ResponseWriter, r *http.Request) {
+	r = s3tables.WithObjectReader(r, s.authenticator)
 	vars := mux.Vars(r)
 	namespace := parseNamespace(vars["namespace"])
 	if len(namespace) == 0 {
@@ -515,15 +524,20 @@ func (s *Server) handleRegisterTable(w http.ResponseWriter, r *http.Request) {
 
 	// The location is checked without reading anything (in the bucket, no
 	// traversal, a file directly in a table's metadata directory), then the
-	// caller's right to create the table and the location's owner, and only
-	// then is anything read: the file read (and, in a mounted bucket, fetched)
-	// on a caller's word would otherwise tell a caller without rights whether a
-	// file exists and is metadata.
+	// caller's right to create the table, the location's owner and the caller's
+	// right to read there, and only then is anything read: the file read (and,
+	// in a mounted bucket, fetched) on a caller's word would otherwise tell a
+	// caller without rights whether a file exists and is metadata.
 	if _, err := metadataLocationPath(bucketName, req.MetadataLocation); err != nil {
 		writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid metadata-location: "+err.Error())
 		return
 	}
-	if _, authErr := s.authorizeCreateTable(r.Context(), bucketARN, namespace, req.Name, identityName, req.MetadataLocation); authErr != nil {
+	if authErr := s.tablesManager.AuthorizeRegisterTable(r.Context(), s.filerClient, &s3tables.RegisterTableRequest{
+		TableBucketARN:   bucketARN,
+		Namespace:        namespace,
+		Name:             req.Name,
+		MetadataLocation: req.MetadataLocation,
+	}, identityName); authErr != nil {
 		writeManagerError(w, authErr)
 		return
 	}
@@ -591,6 +605,7 @@ func (s *Server) handleRegisterTable(w http.ResponseWriter, r *http.Request) {
 	getResp := s3tables.GetTableResponse{
 		MetadataLocation: req.MetadataLocation,
 		Metadata:         registeredMetadata,
+		CreatedAt:        registerResp.CreatedAt,
 	}
 	result, buildErr := s.buildLoadTableResult(r, getResp, bucketName, namespace, req.Name)
 	if buildErr != nil {
@@ -677,6 +692,8 @@ func (s *Server) buildLoadTableResult(r *http.Request, getResp s3tables.GetTable
 	if err != nil {
 		return LoadTableResult{}, err
 	}
+
+	r = vendingFor(r, bucketName, namespace, tableName, getResp.CreatedAt, "")
 
 	catalogOnly := s3tables.IsCatalogOnlyFormat(getResp.Format)
 	config, storageCredentials := s.buildFileIOConfig(r, location, s.dataAccess(r, bucketName, namespace, tableName, location, func() bool {
@@ -815,6 +832,12 @@ func (s *Server) buildFileIOConfig(r *http.Request, location string, access func
 	return config, []StorageCredential{{Prefix: location, Config: credentialConfig}}
 }
 
+// vendingFor tells the credentials of the request which table or view they are
+// for.
+func vendingFor(r *http.Request, bucketName string, namespace []string, name string, createdAt time.Time, stage string) *http.Request {
+	return r.WithContext(s3tables.WithVendedRecord(r.Context(), bucketName, namespace, name, createdAt, stage))
+}
+
 // vendCredentials mints credentials limited to this table's prefix. It returns
 // nil when the deployment has no vending configured, a policy keeps the caller
 // from the files or the mint failed, which leaves buildFileIOConfig withholding
@@ -826,6 +849,9 @@ func (s *Server) vendCredentials(r *http.Request, location string, access func()
 	}
 
 	bucket, prefix, err := parseS3Location(location)
+	if err == nil && bucket != getBucketFromPrefix(r) {
+		err = errors.New("the location is outside the table bucket of the request")
+	}
 	if err != nil {
 		glog.V(1).Infof("Iceberg: cannot vend credentials for %s: %v", location, err)
 		return nil
@@ -1017,10 +1043,10 @@ func (s *Server) handleDropTable(w http.ResponseWriter, r *http.Request) {
 	// subsequent CREATE TABLE at the same name (issue #9074) does not trip
 	// Trino's "non-empty location" pre-check. We only purge when the catalog
 	// told us a location: if GetTable above failed, there is no mapping to
-	// trust and we leave storage alone.
+	// trust and we leave storage alone, as we do for one in another bucket.
 	if storedMetadataLocation != "" {
 		if tableLoc := tableLocationFromMetadataLocation(storedMetadataLocation); tableLoc != "" {
-			if dataBucket, dataPath, parseErr := parseS3Location(tableLoc); parseErr == nil {
+			if dataBucket, dataPath, parseErr := parseS3Location(tableLoc); parseErr == nil && dataBucket == bucketName {
 				var holdsFiles func(filer_pb.SeaweedFilerClient, string) (bool, error)
 				if !storedCreatedAt.IsZero() {
 					holdsFiles = func(client filer_pb.SeaweedFilerClient, dir string) (bool, error) {

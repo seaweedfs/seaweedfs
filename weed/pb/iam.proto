@@ -247,6 +247,7 @@ message ServiceAccount {
 message PutPolicyRequest {
     string name = 1;
     string content = 2;
+    bool create_only = 3;              // Answer ALREADY_EXISTS instead of replacing a policy
 }
 
 message PutPolicyResponse {

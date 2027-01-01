@@ -2749,6 +2749,37 @@ fn split_etag_list(header: &str) -> Vec<&str> {
     tags
 }
 
+/// Whether a pair, named without `Seaweed-`, would frame the reply or control
+/// its connection. Such a pair is neither stored nor returned.
+fn is_framing_pair(name: &str) -> bool {
+    static NAMES: std::sync::LazyLock<std::collections::HashSet<String>> =
+        std::sync::LazyLock::new(|| {
+            hop_by_hop_names(
+                &HeaderMap::new(),
+                &["content-length", "content-range", "transfer-encoding"],
+            )
+        });
+    NAMES.contains(&name.to_ascii_lowercase())
+}
+
+fn insert_pair_headers(n: &Needle, response_headers: &mut HeaderMap) {
+    if n.has_pairs()
+        && !n.pairs.is_empty()
+        && let Ok(pair_map) =
+            serde_json::from_slice::<std::collections::HashMap<String, String>>(&n.pairs)
+    {
+        for (k, v) in &pair_map {
+            if let (Ok(hname), Ok(hval)) = (
+                axum::http::HeaderName::from_bytes(k.as_bytes()),
+                axum::http::HeaderValue::from_str(v),
+            ) && !is_framing_pair(hname.as_str())
+            {
+                response_headers.insert(hname, hval);
+            }
+        }
+    }
+}
+
 /// The 200 reply headers, and the extension, which falls back to the stored name's.
 fn read_response_headers(
     n: &Needle,
@@ -2762,20 +2793,7 @@ fn read_response_headers(
     response_headers.insert(header::ETAG, etag.parse().unwrap());
 
     // H1: Emit pairs as response headers
-    if n.has_pairs()
-        && !n.pairs.is_empty()
-        && let Ok(pair_map) =
-            serde_json::from_slice::<std::collections::HashMap<String, String>>(&n.pairs)
-    {
-        for (k, v) in &pair_map {
-            if let (Ok(hname), Ok(hval)) = (
-                axum::http::HeaderName::from_bytes(k.as_bytes()),
-                axum::http::HeaderValue::from_str(v),
-            ) {
-                response_headers.insert(hname, hval);
-            }
-        }
-    }
+    insert_pair_headers(n, &mut response_headers);
 
     // H8: Use needle stored name when URL path has no filename (only vid,fid)
     let mut filename = extract_filename_from_path(path);
@@ -4892,7 +4910,10 @@ async fn store_upload(
         .iter()
         .filter_map(|(k, v)| {
             let key = k.as_str();
-            if key.len() > 8 && key[..8].eq_ignore_ascii_case("seaweed-") {
+            if key.len() > 8
+                && key[..8].eq_ignore_ascii_case("seaweed-")
+                && !is_framing_pair(&key[8..])
+            {
                 if let Ok(val) = v.to_str() {
                     // Store with the prefix stripped and Title-Cased (matching Go's trimmedPairMap)
                     Some((to_title_case(&key[8..]), val.to_string()))
@@ -6295,20 +6316,7 @@ fn chunk_manifest_response_headers(
         response_headers.insert(header::LAST_MODIFIED, hval);
     }
 
-    if n.has_pairs()
-        && !n.pairs.is_empty()
-        && let Ok(pair_map) =
-            serde_json::from_slice::<std::collections::HashMap<String, String>>(&n.pairs)
-    {
-        for (k, v) in &pair_map {
-            if let (Ok(hname), Ok(hval)) = (
-                axum::http::HeaderName::from_bytes(k.as_bytes()),
-                axum::http::HeaderValue::from_str(v),
-            ) {
-                response_headers.insert(hname, hval);
-            }
-        }
-    }
+    insert_pair_headers(n, &mut response_headers);
 
     if let Some(ref cc) = query.response_cache_control
         && let Ok(hval) = cc.parse()
@@ -14994,6 +15002,118 @@ pub(crate) mod tests {
         assert_eq!(body, b"AAAA");
         assert_eq!(headers[header::CONTENT_TYPE], "application/octet-stream");
         assert_eq!(taken(&reads), vec![1]);
+    }
+
+    const FRAMING_PAIRS: [(&str, &str); 9] = [
+        ("Content-Length", "2"),
+        ("transfer-encoding", "chunked"),
+        ("Content-Range", "bytes 0-1/2"),
+        ("Connection", "X-Extra"),
+        ("Keep-Alive", "timeout=1"),
+        ("Te", "trailers"),
+        ("Trailer", "X-Extra"),
+        ("Upgrade", "h2c"),
+        ("Proxy-Connection", "close"),
+    ];
+
+    /// Whatever a needle stores as pairs, its reply is framed by the body that
+    /// goes out, on every read path; other pairs are still returned.
+    #[tokio::test]
+    async fn test_stored_pairs_do_not_frame_the_reply() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let set_pairs = |n: &mut Needle| {
+            let mut pairs: HashMap<&str, &str> = FRAMING_PAIRS.into_iter().collect();
+            pairs.insert("Content-Encoding", "identity");
+            pairs.insert("Color", "blue");
+            n.pairs = serde_json::to_vec(&pairs).unwrap();
+            n.pairs_size = n.pairs.len() as u16;
+            n.set_has_pairs();
+        };
+        let data = b"0123456789abcdef";
+        let plain = put_test_needle_with(&state, 0x6e7a_0e31, data, set_pairs);
+        let gz = try_gzip_data(data).unwrap();
+        let gzipped = put_test_needle_with(&state, 0x6e7a_0e32, &gz, |n| {
+            n.set_is_compressed();
+            set_pairs(n);
+        });
+        let json = format!(
+            r#"{{"size":16,"chunks":[{{"fid":"{}","offset":0,"size":16}}]}}"#,
+            &plain[1..]
+        );
+        let manifest = put_test_needle_with(&state, 0x6e7a_0e33, json.as_bytes(), |n| {
+            n.set_is_chunk_manifest();
+            set_pairs(n);
+        });
+        let large = vec![b'x'; STREAMING_THRESHOLD as usize + 1];
+        let streamed = put_test_needle_with(&state, 0x6e7a_0e34, &large, set_pairs);
+
+        for (path, size) in [
+            (&plain, data.len()),
+            (&gzipped, data.len()),
+            (&manifest, data.len()),
+            (&streamed, large.len()),
+        ] {
+            for (method, range) in [
+                (Method::HEAD, None),
+                (Method::GET, None),
+                (Method::GET, Some("bytes=0-3")),
+                (Method::GET, Some("bytes=0-1,4-5")),
+                (Method::GET, Some("bytes=0-,0-")),
+                (Method::GET, Some("bytes=bad")),
+            ] {
+                let case = format!("{method} {path} {range:?}");
+                let head = method == Method::HEAD;
+                let (_, headers, body) =
+                    send_read(&state, method, path, range.map(str::as_bytes)).await;
+                let want = if head { size } else { body.len() };
+                assert_eq!(headers[header::CONTENT_LENGTH], want.to_string(), "{case}");
+                assert_eq!(
+                    headers.contains_key(header::CONTENT_RANGE),
+                    range == Some("bytes=0-3"),
+                    "{case}"
+                );
+                for (name, _) in &FRAMING_PAIRS {
+                    let framing = ["content-length", "content-range"];
+                    if !framing.contains(&name.to_ascii_lowercase().as_str()) {
+                        assert!(!headers.contains_key(*name), "{case} {name}");
+                    }
+                }
+                assert_eq!(headers["color"], "blue", "{case}");
+                assert_eq!(headers[header::CONTENT_ENCODING], "identity", "{case}");
+            }
+        }
+    }
+
+    /// An upload stores its pairs without those that would frame a reply.
+    #[tokio::test]
+    async fn test_upload_leaves_out_framing_pairs() {
+        use tower::ServiceExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let id = 0x6e7a_0e41u64;
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/1,{id:x}{TEST_COOKIE:08x}"))
+            .header("Seaweed-Color", "blue");
+        for (name, value) in FRAMING_PAIRS {
+            request = request.header(format!("Seaweed-{name}"), value);
+        }
+        let response = super::super::volume_server::build_admin_router(state.clone())
+            .oneshot(request.body(Body::from("0123456789")).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+
+        let store = state.store.read().unwrap();
+        let (_, volume) = store.find_volume(VolumeId(1)).unwrap();
+        let mut stored = Needle {
+            id: NeedleId(id),
+            cookie: Cookie(TEST_COOKIE),
+            ..Needle::default()
+        };
+        volume.read_needle(&mut stored).unwrap();
+        assert_eq!(stored.pairs, br#"{"Color":"blue"}"#);
     }
 
     /// A proxied read forwards request headers as raw bytes, as Go does: a

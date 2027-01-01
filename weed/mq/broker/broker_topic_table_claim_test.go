@@ -105,7 +105,7 @@ func TestTopicTableChangeDuringRenameOrDelete(t *testing.T) {
 
 			var changeErr error
 			tables.filer.BeforeDelete = func() {
-				if claim := tables.claim("events"); claim != "delete" {
+				if claim := tables.claim("events"); !s3tables.IsDeleteClaim([]byte(claim)) {
 					t.Errorf("precondition: the record is claimed as %q, want delete", claim)
 				}
 				changeErr = configure()

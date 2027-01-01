@@ -226,6 +226,7 @@ func (s *Server) handleCreateView(w http.ResponseWriter, r *http.Request) {
 		writeViewAlreadyExists(w, namespace, req.Name)
 		return
 	}
+	r = vendingFor(r, bucketName, namespace, req.Name, createResp.CreatedAt, "")
 
 	config, _ := s.buildFileIOConfig(r, location, s.dataAccess(r, bucketName, namespace, req.Name, location, func() bool {
 		return s.mayUpdateView(r, bucketName, namespace, req.Name, location)
@@ -318,7 +319,7 @@ func (s *Server) handleDropView(w http.ResponseWriter, r *http.Request) {
 
 	if storedMetadataLocation != "" {
 		if viewLoc := tableLocationFromMetadataLocation(storedMetadataLocation); viewLoc != "" {
-			if dataBucket, dataPath, parseErr := parseS3Location(viewLoc); parseErr == nil {
+			if dataBucket, dataPath, parseErr := parseS3Location(viewLoc); parseErr == nil && dataBucket == getBucketFromPrefix(r) {
 				holdsFiles := func(client filer_pb.SeaweedFilerClient, dir string) (bool, error) {
 					return s3tables.ViewHoldsFiles(r.Context(), client, dir, storedCreatedAt)
 				}
@@ -368,6 +369,7 @@ func (s *Server) buildViewResponse(r *http.Request, getResp s3tables.GetViewResp
 	if getResp.Metadata == nil || len(getResp.Metadata.FullMetadata) == 0 {
 		return ViewResponse{}, fmt.Errorf("view %s has no metadata", viewName)
 	}
+	r = vendingFor(r, bucketName, namespace, viewName, getResp.CreatedAt, "")
 	metadata, err := view.ParseMetadataBytes(getResp.Metadata.FullMetadata)
 	if err != nil {
 		return ViewResponse{}, fmt.Errorf("failed to parse view metadata: %w", err)

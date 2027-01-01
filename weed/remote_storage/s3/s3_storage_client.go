@@ -506,10 +506,8 @@ func (s *s3RemoteStorageClient) ReadFileWithConcurrency(loc *remote_pb.RemoteSto
 		u.Concurrency = concurrency
 	}, s3manager.WithDownloaderRequestOptions(requireETag(loc.IfMatchEtag)))
 
-	dataSlice := make([]byte, int(size))
-	writerAt := aws.NewWriteAtBuffer(dataSlice)
-
-	n, err := downloader.Download(writerAt, &s3.GetObjectInput{
+	data = make([]byte, size)
+	n, err := downloader.Download(fixedBuffer(data), &s3.GetObjectInput{
 		Bucket: aws.String(loc.Bucket),
 		Key:    aws.String(loc.Path[1:]),
 		Range:  aws.String(fmt.Sprintf("bytes=%d-%d", offset, offset+size-1)),
@@ -527,7 +525,18 @@ func (s *s3RemoteStorageClient) ReadFileWithConcurrency(loc *remote_pb.RemoteSto
 		return nil, fmt.Errorf("short read from %s%s at offset %d: got %d bytes, want %d", loc.Bucket, loc.Path, offset, n, size)
 	}
 
-	return writerAt.Bytes(), nil
+	return data, nil
+}
+
+// fixedBuffer takes no more than its length, where an aws.WriteAtBuffer grows
+// with whatever a store answers a range with.
+type fixedBuffer []byte
+
+func (b fixedBuffer) WriteAt(p []byte, off int64) (int, error) {
+	if off < 0 || off > int64(len(b)) || len(p) > len(b)-int(off) {
+		return 0, fmt.Errorf("more than the %d bytes of the range", len(b))
+	}
+	return copy(b[off:], p), nil
 }
 
 func (s *s3RemoteStorageClient) ReadFileAsStream(ctx context.Context, loc *remote_pb.RemoteStorageLocation, offset int64, size int64) (reader io.ReadCloser, err error) {

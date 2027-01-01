@@ -460,6 +460,11 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	if err := checkScopeRetainedData(ctx, string(fullpath), existing, req.Entry, req.GetChunkAuth(), false, fs.newScopeManifestReader()); err != nil {
 		return &filer_pb.CreateEntryResponse{}, err
 	}
+	if existing == nil || !req.OExcl { // else it answers that the entry exists
+		if err := fs.keepGatewayAttributes(ctx, existing, newEntry); err != nil {
+			return &filer_pb.CreateEntryResponse{}, err
+		}
+	}
 	// Lookups inside the transaction read the store only, so remote parents
 	// are fetched first and get promoted rather than hidden by a directory.
 	if transactional && !req.SkipCheckParentDirectory {
@@ -689,9 +694,11 @@ func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_
 	if replaced == nil && !req.SkipCheckParentDirectory {
 		fs.ensureParentsAfterCommit(ctx, newEntry, req.IsFromOtherCluster)
 	}
+	fs.filer.NoteRemovedPrefixObject(replaced, newEntry, req.IsFromOtherCluster)
 	fs.filer.NotifyUpdateEvent(ctx, replaced, newEntry, true, req.IsFromOtherCluster, req.Signatures)
 	fs.filer.DeleteChunksIfNotNew(ctx, replaced, newEntry)
-	return false, nil
+	err = fs.filer.DeleteRemovedPrefixObject(ctx, replaced, newEntry, req.IsFromOtherCluster)
+	return err != nil, err
 }
 
 // ensureParentsAfterCommit makes the directories missing above entry, which a
@@ -2238,6 +2245,13 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	if err := checkScopeRetainedData(ctx, string(lockPath), entry, req.Entry, req.GetChunkAuth(), false, manifests); err != nil {
 		return &filer_pb.UpdateEntryResponse{}, err
 	}
+	if isPathScoped(ctx) {
+		kept := filer.FromPbEntry(req.Directory, req.Entry)
+		if err := fs.keepGatewayAttributes(ctx, entry, kept); err != nil {
+			return &filer_pb.UpdateEntryResponse{}, err
+		}
+		req.Entry.Extended, req.Entry.Quota, req.Entry.Content = kept.Extended, kept.Quota, kept.Content
+	}
 
 	prepared := entry
 	chunks, garbage, err := prepareChunks(ctx, fullpath, prepared, req.Entry)
@@ -2305,8 +2319,16 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	fs.filer.DeleteReplacedChunks(newEntry.FullPath, garbage)
 
 	ctx, eventSink := filer.WithMetadataEventSink(ctx)
+	if transactional {
+		fs.filer.NoteRemovedPrefixObject(entry, newEntry, req.IsFromOtherCluster)
+	}
 	fs.filer.NotifyUpdateEvent(ctx, entry, newEntry, true, req.IsFromOtherCluster, req.Signatures)
 	resp.MetadataEvent = eventSink.Last()
+	if transactional {
+		if err := fs.filer.DeleteRemovedPrefixObject(ctx, entry, newEntry, req.IsFromOtherCluster); err != nil {
+			return &filer_pb.UpdateEntryResponse{}, err
+		}
+	}
 
 	return resp, nil
 }

@@ -192,7 +192,7 @@ func (t *remoteDeletionTombstones) upsert(path string, isDir bool, commitTsNs, s
 		m = t.dirs
 	}
 	if cur, ok := m[path]; ok {
-		if commitTsNs < cur.commitTsNs {
+		if commitTsNs < cur.commitTsNs || !fromEvent && commitTsNs == cur.commitTsNs {
 			return
 		}
 		m[path] = remoteDeletionTombstone{commitTsNs: commitTsNs, streamTsNs: streamTsNs}
@@ -558,7 +558,8 @@ func (f *Filer) remoteDeletionRebuildStartTsNs(ctx context.Context, mounts []uti
 
 // onRemoteDeletionEvents folds peer and local metadata events into the
 // tombstone set: a delete or rename source is tombstoned at the event
-// timestamp, a create/update/rename target lifts a file tombstone.
+// timestamp, as is a directory whose own object was deleted; a create/update/rename
+// target lifts a file tombstone.
 func (f *Filer) onRemoteDeletionEvents(event *filer_pb.SubscribeMetadataResponse) {
 	message := event.EventNotification
 	if message == nil {
@@ -569,15 +570,18 @@ func (f *Filer) onRemoteDeletionEvents(event *filer_pb.SubscribeMetadataResponse
 	commitTsNs := eventMutationTsNs(event)
 	if message.OldEntry != nil && !IsMetadataOnlyDelete(message.OldEntry) {
 		sourcePath := filer_pb.MetadataEventSourceFullPath(event)
-		if message.NewEntry == nil || sourcePath != filer_pb.MetadataEventTargetFullPath(event) {
+		gone := message.NewEntry == nil || sourcePath != filer_pb.MetadataEventTargetFullPath(event)
+		if gone || RemovesPrefixObject(message) {
 			if f.RemoteStorage != nil && f.remoteTombstones != nil {
 				if _, remoteLoc := f.RemoteStorage.FindMountDirectory(util.FullPath(sourcePath)); remoteLoc != nil {
-					f.remoteTombstones.addFromEvent(sourcePath, message.OldEntry.IsDirectory, commitTsNs, event.TsNs)
+					goneFolder := gone && message.OldEntry.IsDirectory && !KeepsRemoteFolder(message.OldEntry)
+					f.remoteTombstones.addFromEvent(sourcePath, goneFolder, commitTsNs, event.TsNs)
 				}
 			}
 		}
 	}
-	if message.NewEntry != nil {
+	// A plain directory is not the object of its key.
+	if message.NewEntry != nil && (!message.NewEntry.IsDirectory || HoldsPrefixObject(message.NewEntry)) {
 		f.remoteTombstones.clear(filer_pb.MetadataEventTargetFullPath(event), commitTsNs)
 	}
 }

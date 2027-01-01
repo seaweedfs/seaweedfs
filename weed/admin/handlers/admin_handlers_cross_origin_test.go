@@ -18,16 +18,9 @@ func TestAPIRefusesCrossOriginWrites(t *testing.T) {
 
 		var cookies []*http.Cookie
 		if authRequired {
-			req := httptest.NewRequest(http.MethodGet, "http://admin.example:23646/", nil)
-			rec := httptest.NewRecorder()
-			session, _ := h.sessionStore.Get(req, dash.SessionName())
-			session.Values["authenticated"] = true
-			session.Values["username"] = "admin"
-			session.Values["role"] = "admin"
-			if err := session.Save(req, rec); err != nil {
-				t.Fatalf("save session: %v", err)
-			}
-			cookies = rec.Result().Cookies()
+			b := &portalBrowser{t: t, handler: router, cookies: map[string]*http.Cookie{}}
+			b.login("", "admin", "password")
+			cookies = append(cookies, b.cookies[dash.SessionName()])
 		}
 
 		cases := []struct {

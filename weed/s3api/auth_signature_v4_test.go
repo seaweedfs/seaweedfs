@@ -926,6 +926,27 @@ func TestPresignedQueryHeaders(t *testing.T) {
 	r.Header["X-Amz-Meta-Foo"] = []string{"b", "a"}
 	assert.Equal(t, s3err.ErrNone, verify(r))
 
+	// The router has joined the lines of the header.
+	r.Header.Set("X-Amz-Meta-Foo", "b,a")
+	assert.Equal(t, s3err.ErrNone, verify(r))
+
+	r = presign(http.MethodPut, "x-amz-meta-foo=b&x-amz-meta-foo=a", nil)
+	require.Equal(t, s3err.ErrNone, verify(r))
+	assert.Equal(t, []string{"a,b"}, r.Header["X-Amz-Meta-Foo"])
+
+	// Spaces at the ends of a value do not count, also when it is verified again.
+	for query, want := range map[string]string{"x-amz-meta-foo=%20a%20": "a", "x-amz-meta-foo=%20b&x-amz-meta-foo=a%20": "b,a"} {
+		r = presign(http.MethodPut, query, nil)
+		require.Equal(t, s3err.ErrNone, verify(r), query)
+		assert.Equal(t, []string{want}, r.Header["X-Amz-Meta-Foo"], query)
+		assert.Equal(t, s3err.ErrNone, verify(r.Clone(r.Context())), query)
+	}
+
+	// A setting with several values is refused, in any case of its name.
+	for _, query := range []string{"x-amz-storage-class=STANDARD&x-amz-storage-class=GLACIER", "x-amz-tagging=a%3D1&X-Amz-Tagging=a%3D2"} {
+		assert.Equal(t, s3err.ErrInvalidRequest, verify(presign(http.MethodPut, query, nil)), query)
+	}
+
 	// Only a request that takes the query value may repeat it as a header.
 	for _, subresource := range []string{"", "renameObject&"} {
 		r = presign(http.MethodPut, subresource+"x-amz-server-side-encryption=AES256", nil)
