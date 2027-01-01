@@ -23,7 +23,7 @@ while not all((root / (g + ".started")).exists() for g in os.environ["EXPECTED_G
     time.sleep(.01)
 flags = sys.argv[2:]
 assert "-p=" + ("4" if group == "g3" else "1") in flags
-assert "-short" in flags and "-count=1" in flags and "20m" in flags
+assert "-short" in flags and "-count=1" in flags and "40m" in flags
 if sys.platform == "linux":
     wal = Path(os.environ["TMPDIR"]) / "v1.bin"
     with wal.open("w") as descriptor:
