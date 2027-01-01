@@ -148,6 +148,30 @@ func (entry *Entry) IsPrefixObject() bool {
 	return len(entry.GetChunks()) > 0
 }
 
+// IsVersionsFolder reports whether the entry at "<key>.versions" only holds the versions
+// of that key, so that it can go with the last one. The path is a key as well: a file, a
+// directory marker or an object with keys below it is there for itself. Releases 3.98 to
+// 4.03 gave the folder the type of a marker, but no owner or ETag. An empty marker of an
+// older release looks the same, so the caller tells whether the entry heldVersion.
+func (entry *Entry) IsVersionsFolder(heldVersion bool) bool {
+	if entry == nil || !entry.IsDirectory {
+		return false
+	}
+	if !entry.IsDirectoryKeyObject() {
+		return true
+	}
+	if !heldVersion || entry.GetAttributes().GetMime() != s3_constants.FolderMimeType ||
+		len(entry.GetContent()) > 0 || entry.IsInRemoteOnly() || entry.IsPrefixObject() {
+		return false
+	}
+	for key := range entry.Extended {
+		if !strings.HasPrefix(key, s3_constants.ExtLatestVersionPrefix) && key != s3_constants.ExtNullVersionIsLatestKey {
+			return false
+		}
+	}
+	return true
+}
+
 // MarkPrefixObject turns a file entry into the directory entry that stores it, so keys
 // nested under its key can be created beside it.
 func (entry *Entry) MarkPrefixObject() {
@@ -401,6 +425,7 @@ var (
 	ErrTtlNotAllowed       = errors.New("ttl not allowed")
 	ErrLockNotHeld         = errors.New("lock not held")
 	ErrStoreNotShared      = errors.New("store not shared")
+	ErrBucketDeleted       = errors.New("the bucket was deleted while the write waited")
 )
 
 // NotWriteOwnerReason marks a routed write refused by a filer whose own ring
@@ -449,6 +474,8 @@ func FilerErrorToSentinel(code FilerError) error {
 		return ErrLockNotHeld
 	case FilerError_STORE_NOT_SHARED:
 		return ErrStoreNotShared
+	case FilerError_BUCKET_DELETED:
+		return ErrBucketDeleted
 	default:
 		return nil
 	}

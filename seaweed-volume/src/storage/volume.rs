@@ -4384,16 +4384,16 @@ impl Volume {
             .iter()
             .zip(&staged)
             .filter(|(_, r)| matches!(r, Ok(Some(_))))
-            .map(|((n, _), _)| n.last_modified)
+            .map(|((n, _), _)| n.append_at_ns)
             .max();
         let last = staged.iter().rposition(|r| matches!(r, Ok(Some(_))));
-        if let (Some(last_modified), Some(last)) = (written, last) {
+        if let (Some(append_at_ns), Some(last)) = (written, last) {
             // Sent one at a time, the last write to land would have cleared
             // the streak of the appends before it, and the ones after it
             // would have failed on top of that.
             let _guard = self.data_file_access_control.write_lock();
             let mut io = self.io.write().unwrap();
-            self.finish_write(&mut io, last_modified, sync, marks[last]);
+            self.finish_write(&mut io, append_at_ns, sync, marks[last]);
         }
 
         run.iter()
@@ -4573,7 +4573,7 @@ impl Volume {
             self.flush_idx(io)?;
         }
 
-        self.finish_write(io, n.last_modified, fsync, self.io_errors.mark());
+        self.finish_write(io, n.append_at_ns, fsync, self.io_errors.mark());
 
         // Return Size(n.DataSize) as the logical size, matching Go's doWriteRequest
         Ok((offset, Size(n.data_size as i32), false))
@@ -4770,20 +4770,24 @@ impl Volume {
         Ok(())
     }
 
+    /// Moves the clock the whole volume expires by. It takes the append time, as
+    /// a needle's last_modified is whatever the uploader sent.
+    fn advance_last_modified(&self, append_at_ns: u64) {
+        self.last_modified_ts_seconds
+            .fetch_max(append_at_ns / 1_000_000_000, Ordering::Relaxed);
+    }
+
     /// The bookkeeping after a write is fully down. `landed_at` is the point
     /// in the I/O error streak where the write landed; errors counted after
     /// it, by later appends of the same run, are not cleared.
     fn finish_write(
         &self,
         io: &mut VolumeIo,
-        last_modified: u64,
+        append_at_ns: u64,
         idx_synced: bool,
         landed_at: StreakMark,
     ) {
-        if self.last_modified_ts_seconds.load(Ordering::Relaxed) < last_modified {
-            self.last_modified_ts_seconds
-                .store(last_modified, Ordering::Relaxed);
-        }
+        self.advance_last_modified(append_at_ns);
 
         let checkpoint_ok = self.maybe_checkpoint_index(io, idx_synced);
 
@@ -6063,21 +6067,20 @@ impl Volume {
     }
 
     /// Whether a read of the needle gets the damaged record: it was neither deleted
-    /// nor written again since. Mirrors Go's Volume.ReadsRecordOf.
-    pub fn reads_record_of(&self, damaged: &DamagedNeedle) -> bool {
+    /// nor written again since. An error means that this is not known. Mirrors Go's
+    /// Volume.ReadsRecordOf.
+    pub fn reads_record_of(&self, damaged: &DamagedNeedle) -> Result<bool, VolumeError> {
         let _guard = self.data_file_access_control.read_lock();
-        if self.unavailable_error().is_some() {
-            return false;
+        if let Some(e) = self.unavailable_error() {
+            return Err(e);
         }
         let io = self.io.read().unwrap();
         let Some(nm) = io.nm.as_ref() else {
-            return false;
+            return Ok(false);
         };
-        self.lookup(nm, damaged.id).is_ok_and(|found| {
-            found.is_some_and(|nv| {
-                !nv.size.is_deleted() && nv.offset == damaged.offset && nv.size == damaged.size
-            })
-        })
+        Ok(self.lookup(nm, damaged.id)?.is_some_and(|nv| {
+            !nv.size.is_deleted() && nv.offset == damaged.offset && nv.size == damaged.size
+        }))
     }
 
     /// For a caller that holds the sync lock, without which the .dat can have a
@@ -7368,6 +7371,7 @@ impl Volume {
         io.last_write_append_at_ns = append_at_ns;
         io.last_write_needle_key = needle_id;
         io.last_write_deleted = false;
+        self.advance_last_modified(append_at_ns);
 
         // Update needle map index
         let offset = Offset::from_actual_offset(dat_size);
@@ -11475,7 +11479,8 @@ mod tests {
         let dat_len_before = dat_len(&v);
         let last_append_before = v.io.read().unwrap().last_append_at_ns;
         let last_write_append_before = v.io.read().unwrap().last_write_append_at_ns;
-        let last_modified_before = v.last_modified_ts();
+        let last_modified_before = v.last_modified_ts() - 1000;
+        v.set_last_modified_ts_for_test(last_modified_before);
         let file_count_before = v.file_count();
 
         let mut writes = vec![
@@ -11483,9 +11488,6 @@ mod tests {
             (batch_needle(2, 0xbb, b"durable"), true),
             (batch_needle(3, 0xcc, b"lazy"), false),
         ];
-        for (n, _) in writes.iter_mut() {
-            n.last_modified = last_modified_before + 1000;
-        }
         v.fail_next_fsync_for_test(true);
         let results = v.write_needles_grouped(&mut writes);
         v.fail_next_fsync_for_test(false);
@@ -13295,9 +13297,9 @@ mod tests {
         );
     }
 
-    // A write's client supplied modified time can lie ahead of or behind when
-    // it was appended; the commit keeps the server-side write watermark the
-    // recovery scan would recompute.
+    // The clock can have drifted ahead of or behind when the last write was
+    // appended; the commit keeps the server-side write watermark the recovery
+    // scan would recompute.
     #[test]
     fn test_ttl_clock_at_commit_uses_append_time() {
         let tmp = TempDir::new().unwrap();
@@ -13316,17 +13318,56 @@ mod tests {
             cookie: Cookie(1),
             data,
             data_size: 4,
-            last_modified: future,
             ..Needle::default()
         };
         v.write_needle(&mut n, true, false).unwrap();
-        assert!(v.last_modified_ts() >= future);
+        v.set_last_modified_ts_for_test(future);
         let append_watermark_sec = v.io.read().unwrap().last_write_append_at_ns / 1_000_000_000;
 
         v.compact_by_index(0, 0, |_| true).unwrap();
         v.commit_compact().unwrap();
 
         assert_eq!(v.last_modified_ts(), append_watermark_sec);
+    }
+
+    // The expiry of a volume counts from when its last needle was appended,
+    // not from the modified time that came with the upload.
+    #[test]
+    fn test_ttl_clock_ignores_client_modified_time() {
+        let ttl = crate::storage::needle::ttl::TTL::read("1y").unwrap();
+        for fsync in [false, true] {
+            for last_modified in [1, u64::MAX] {
+                let tmp = TempDir::new().unwrap();
+                let v = make_ttl_volume(tmp.path().to_str().unwrap(), ttl);
+                let mut writes = vec![(batch_needle(1, 0xaa, b"data"), fsync)];
+                writes[0].0.last_modified = last_modified;
+                assert!(v.write_needles_grouped(&mut writes)[0].is_ok());
+
+                let append_at_sec = writes[0].0.append_at_ns / 1_000_000_000;
+                assert_eq!(v.expire_at_sec(), append_at_sec + ttl.to_seconds());
+            }
+        }
+    }
+
+    // volume.merge fills a new volume with copied needles only.
+    #[test]
+    fn test_ttl_clock_follows_copied_needles() {
+        let ttl = crate::storage::needle::ttl::TTL::read("5m").unwrap();
+        let (source_dir, target_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let source = make_ttl_volume(source_dir.path().to_str().unwrap(), ttl);
+        let target = make_ttl_volume(target_dir.path().to_str().unwrap(), ttl);
+        let mut n = batch_needle(1, 0xaa, b"data");
+        let (offset, _, _) = source.write_needle(&mut n, true, false).unwrap();
+        let blob = source.read_needle_blob(offset as i64, n.size).unwrap();
+
+        target
+            .write_needle_blob_and_index(NeedleId(1), &blob, n.size)
+            .unwrap();
+
+        let append_at_sec = target.io.read().unwrap().last_write_append_at_ns / 1_000_000_000;
+        assert_eq!(target.expire_at_sec(), append_at_sec + ttl.to_seconds());
+        assert!(!target.is_expired(target.content_size(), 1024 * 1024));
+        assert!(!target.is_expired_long_enough(10));
     }
 
     // A vacuum commit whose newest write was deleted first: the carried
@@ -13848,7 +13889,7 @@ mod tests {
         let scrub = || {
             let (_, broken, damaged) = v.scrub_needles().unwrap();
             assert_eq!(broken.len(), damaged.len(), "{broken:?}");
-            let read = damaged.iter().filter(|d| v.reads_record_of(d));
+            let read = damaged.iter().filter(|d| v.reads_record_of(d).unwrap());
             let read: Vec<u64> = read.map(|d| d.id.0).collect();
             (damaged.iter().map(|d| d.id.0).collect::<Vec<_>>(), read)
         };

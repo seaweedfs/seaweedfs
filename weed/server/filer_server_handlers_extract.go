@@ -13,6 +13,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -82,6 +83,7 @@ func (fs *FilerServer) extractZipArchive(ctx context.Context, w http.ResponseWri
 		return
 	}
 	defer cleanup()
+	ctx = filer.WithZipMemberCharge(ctx, size)
 	zr, err := zip.NewReader(ra, size)
 	if err != nil {
 		writeJsonError(w, r, http.StatusBadRequest, fmt.Errorf("extract zip: %w", err))
@@ -215,7 +217,10 @@ func (fs *FilerServer) mkdirExtracted(ctx context.Context, destPath string, zf *
 		return ErrReadOnly
 	}
 	// The lookup and the create are one step under the member's entry lock.
-	unlock, _ := fs.lockEntryWrite("extractZip", util.FullPath(destPath))
+	unlock, _, err := fs.lockEntryCreate(ctx, "extractZip", util.FullPath(destPath))
+	if err != nil {
+		return err
+	}
 	defer unlock()
 	existing, findErr := fs.filer.FindEntry(ctx, util.FullPath(destPath))
 	if findErr == nil {
@@ -318,7 +323,7 @@ func (fs *FilerServer) saveExtractedEntry(ctx context.Context, destPath string, 
 	}
 	// No entry references the member's own uploads yet.
 	fs.filer.DeleteUncommittedChunks(ctx, filer.DoMinusChunks(fileChunks, mergedChunks))
-	mergedChunks, manifestErr := filer.MaybeManifestize(fs.saveAsChunk(ctx, so), fs.filer.DeleteChunksNotRecursive, mergedChunks)
+	mergedChunks, manifestErr := filer.MaybeManifestize(fs.saveAsChunk(ctx, so, filer.HasCipherKey(mergedChunks)), fs.filer.DeleteChunksNotRecursive, mergedChunks)
 	if manifestErr != nil {
 		fs.filer.DeleteUncommittedChunks(ctx, mergedChunks)
 		return nil, manifestErr
@@ -353,10 +358,15 @@ func (fs *FilerServer) saveExtractedEntry(ctx context.Context, destPath string, 
 // store write and its rollback only: as an upload, the member lands before a
 // rename or delete of a directory above it, or after, and then at its path.
 func (fs *FilerServer) createExtractedEntry(ctx context.Context, entry *filer.Entry, so *operation.StorageOption) error {
-	unlock, _ := fs.lockEntryWrite("extractZip", entry.FullPath)
-	defer unlock()
-	err := fs.filer.CreateEntry(context.WithoutCancel(ctx), entry, nil, false, false, nil, false, so.MaxFileNameLength)
+	unlock, _, err := fs.lockEntryCreate(ctx, "extractZip", entry.FullPath)
 	if err != nil {
+		fs.filer.DeleteUncommittedChunks(ctx, entry.GetChunks())
+		return err
+	}
+	unlockPath := sync.OnceFunc(unlock)
+	defer unlockPath()
+	unlocked, err := fs.createEntryOverLinkable(context.WithoutCancel(ctx), unlockPath, entry, nil, false, false, so.MaxFileNameLength)
+	if err != nil && !unlocked {
 		// The store can return an error after committing the entry. Without the
 		// lock, a rename could hide the stored entry from this check.
 		fs.filer.DeleteUncommittedChunks(ctx, fs.uploadedChunksNotReferenced(ctx, entry.FullPath, entry.GetChunks()))

@@ -32,6 +32,7 @@ type roleStoreTestFiler struct {
 	entries       map[string]*filer_pb.Entry
 	afterLookup   func()
 	failListAfter int
+	lookupErr     error
 }
 
 func (s *roleStoreTestFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -39,7 +40,11 @@ func (s *roleStoreTestFiler) LookupDirectoryEntry(_ context.Context, req *filer_
 	entry, found := s.entries[req.Name]
 	hook := s.afterLookup
 	s.afterLookup = nil
+	lookupErr := s.lookupErr
 	s.mu.Unlock()
+	if lookupErr != nil {
+		return nil, lookupErr
+	}
 	if hook != nil {
 		defer hook()
 	}

@@ -532,6 +532,39 @@ func TestObjectTransactionIdempotentNoops(t *testing.T) {
 	}
 }
 
+// A patch of an entry beside lock_key holds that entry's lock too, so a writer of
+// the entry cannot land between the patch's read and its write.
+func TestObjectTransactionPatchLocksThePatchedEntry(t *testing.T) {
+	const version = "/buckets/b/obj.versions/v_1"
+	fs, store := newTxnTestServer(t, map[string]*filer.Entry{version: {Attr: filer.Attr{Inode: 1, Mode: 0644}}})
+	lookups := 0
+	store.afterFind = func(p util.FullPath) {
+		if p != version {
+			return
+		}
+		lookups++
+		if lock, free := fs.entryLockTable.TryAcquireLock("test", version, util.ExclusiveLock); free {
+			fs.entryLockTable.ReleaseLock(version, lock)
+			t.Error("the entry is patched without its lock")
+		}
+	}
+
+	resp, err := fs.ObjectTransaction(context.Background(), &filer_pb.ObjectTransactionRequest{
+		LockKey: "/buckets/b/obj",
+		Mutations: []*filer_pb.ObjectMutation{{
+			Type: filer_pb.ObjectMutation_PATCH_EXTENDED, Directory: "/buckets/b/obj.versions", Name: "v_1",
+			SetExtended: map[string][]byte{"k": []byte("v")},
+		}},
+	})
+
+	if err != nil || resp.Error != "" {
+		t.Fatalf("txn failed: err=%v resp=%q", err, resp.GetError())
+	}
+	if got := string(store.entries[version].Extended["k"]); got != "v" || lookups == 0 {
+		t.Errorf("k = %q after %d lookups, want v", got, lookups)
+	}
+}
+
 // RECOMPUTE_LATEST copies the chosen child's size/mtime to the pointer and
 // stamps the demote key on the prior latest when the pointer moves.
 func TestObjectTransactionRecomputeDemoteAndAttrs(t *testing.T) {
@@ -2013,6 +2046,50 @@ func TestDeleteOfTheLatestVersionMindsTheNullVersion(t *testing.T) {
 			}
 			if deleted := string(pointer[s3_constants.ExtLatestVersionIsDeleteMarker]) == "true"; deleted != (tc.want == "v_null") {
 				t.Errorf("latest version is a delete marker = %v", deleted)
+			}
+		})
+	}
+}
+
+// The path of the versions folder is a key as well: an object stored there is not the
+// parent that goes with the last version.
+func TestObjectTransactionDeleteKeepsTheObjectAtTheParent(t *testing.T) {
+	const parent = "/buckets/b/obj.versions"
+	now := time.Unix(1700000000, 0)
+	dir := os.ModeDir | 0755
+	version := &filer.Entry{Attr: filer.Attr{Inode: 10, Mtime: now, Crtime: now, Mode: 0644}}
+	owner := map[string][]byte{s3_constants.ExtAmzOwnerKey: []byte("alice")}
+	cases := []struct {
+		name        string
+		parent      *filer.Entry
+		withVersion bool
+		kept        bool
+	}{
+		{"file", &filer.Entry{Attr: filer.Attr{Inode: 2, Mtime: now, Crtime: now, Mode: 0644}, Extended: owner}, false, true},
+		{"marker", &filer.Entry{Attr: filer.Attr{Inode: 2, Mtime: now, Crtime: now, Mode: dir, Mime: s3_constants.FolderMimeType}, Extended: owner}, false, true},
+		{"marker that held a version", &filer.Entry{Attr: filer.Attr{Inode: 2, Mtime: now, Crtime: now, Mode: dir, Mime: s3_constants.FolderMimeType}, Extended: owner}, true, true},
+		{"typed folder that held a version", &filer.Entry{Attr: filer.Attr{Inode: 2, Mtime: now, Crtime: now, Mode: dir, Mime: s3_constants.FolderMimeType}}, true, false},
+		{"typed folder without one", &filer.Entry{Attr: filer.Attr{Inode: 2, Mtime: now, Crtime: now, Mode: dir, Mime: s3_constants.FolderMimeType}}, false, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			entries := map[string]*filer.Entry{parent: c.parent}
+			if c.withVersion {
+				entries[parent+"/v_a"] = version
+			}
+			fs, store := newTxnTestServer(t, entries)
+			resp, err := fs.ObjectTransaction(context.Background(), &filer_pb.ObjectTransactionRequest{
+				LockKey:   "/buckets/b/obj",
+				Mutations: []*filer_pb.ObjectMutation{{Type: filer_pb.ObjectMutation_DELETE, Directory: parent, Name: "v_a", IsDeleteData: true, RemoveEmptyParent: true}},
+			})
+			if err != nil || resp.Error != "" {
+				t.Fatalf("txn failed: err=%v resp=%q", err, resp.Error)
+			}
+			if _, ok := store.entries[parent+"/v_a"]; ok {
+				t.Error("the version should be deleted")
+			}
+			if _, ok := store.entries[parent]; ok != c.kept {
+				t.Errorf("entry at the parent's path kept = %v, want %v", ok, c.kept)
 			}
 		})
 	}

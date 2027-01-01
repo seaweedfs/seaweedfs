@@ -39,8 +39,6 @@ const (
 	minSpatialRowGroupRows       = 16
 	// a closed day or hour partition still takes late batches for a while: its spatial rewrite waits
 	defaultSpatialOpenPartitionGraceMinutes = 120
-	// the most one run rewrites of the files past the target size (spatial_tiers.go)
-	defaultSpatialTierMaxInputMB = 1024
 
 	// Metric keys returned by maintenance operations.
 	MetricFilesMerged          = "files_merged"
@@ -148,7 +146,8 @@ type Config struct {
 	RowGroupSizeBytes int64
 	RowGroupRowLimit  int64
 	// SpatialClustering (off by default) writes a v3 table with one geometry column and no declared sort order in the
-	// spatial order of its geometries (spatial_order.go), in row groups of about SpatialRowGroupSizeBytes.
+	// spatial order of its geometries (spatial_order.go), in row groups of about SpatialRowGroupSizeBytes. Files past the
+	// target size are merged too, where they overlap (spatial_tiers.go).
 	SpatialClustering        bool
 	SpatialRowGroupSizeBytes int64
 	// SpatialHoldOpenPartitions leaves a day or hour partition in write (time) order until it has closed and
@@ -161,10 +160,6 @@ type Config struct {
 	// CompactFullBins (off by default) also merges a bin that is full with fewer than MinInputFiles files
 	// (compactionBin.full).
 	CompactFullBins bool
-	// SpatialTierMinFiles (0 = off) merges files past the target size too, where at least this many overlap in space
-	// (spatial_tiers.go), at most SpatialTierMaxInputBytes a run.
-	SpatialTierMinFiles      int64
-	SpatialTierMaxInputBytes int64
 	// registration is the CreatedAt of the table record the job planned for
 	registration *time.Time
 }
@@ -191,8 +186,6 @@ func ParseConfig(values map[string]*plugin_pb.ConfigValue) Config {
 		Where:                       strings.TrimSpace(readStringConfig(values, "where", "")),
 		RewriteStrategy:             strings.TrimSpace(strings.ToLower(readStringConfig(values, "rewrite_strategy", defaultRewriteStrategy))),
 		SortMaxInputBytes:           readSizeMBConfig(values, "sort_max_input_mb", 0),
-		SpatialTierMinFiles:         readInt64Config(values, "spatial_tier_min_files", 0),
-		SpatialTierMaxInputBytes:    readSizeMBConfig(values, "spatial_tier_max_input_mb", defaultSpatialTierMaxInputMB),
 		CompactMaxInputBytes:        readSizeMBConfig(values, "compact_max_input_mb", 0),
 		SortBufferRows:              readInt64Config(values, "sort_buffer_rows", defaultSortBufferRows),
 		SortSpillDir:                strings.TrimSpace(readStringConfig(values, "sort_spill_dir", "")),
@@ -203,9 +196,6 @@ func ParseConfig(values map[string]*plugin_pb.ConfigValue) Config {
 		SpatialOpenPartitionGrace: time.Duration(readInt64Config(values, "spatial_open_partition_grace_minutes",
 			defaultSpatialOpenPartitionGraceMinutes)) * time.Minute,
 		CompactFullBins: readBoolConfig(values, "compact_full_bins", false),
-	}
-	if cfg.SpatialTierMinFiles < 2 {
-		cfg.SpatialTierMinFiles = 0
 	}
 	if cfg.SpatialOpenPartitionGrace < 0 {
 		cfg.SpatialOpenPartitionGrace = 0

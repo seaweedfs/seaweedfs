@@ -9,6 +9,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
 
@@ -168,7 +169,7 @@ func extractSessionToken(r *http.Request) string {
 
 // authorizeIAMAction judges action on resources under the caller's IAM
 // policies; resourceCtx, when set, carries the tags aws:ResourceTag and
-// s3tables:TableBucketTag conditions read.
+// s3tables:TableBucketTag conditions read, and the requested encryption.
 func (h *S3TablesHandler) authorizeIAMAction(r *http.Request, identityPolicyNames []string, action string, requestTags map[string]string, resourceCtx *PolicyContext, resources ...string) (bool, error) {
 	if h.iamAuthorizer == nil {
 		err := fmt.Errorf("nil iamAuthorizer in authorizeIAMAction")
@@ -196,6 +197,9 @@ func (h *S3TablesHandler) authorizeIAMAction(r *http.Request, identityPolicyName
 		}
 		for key, value := range resourceCtx.TableBucketTags {
 			requestContext["s3tables:TableBucketTag/"+key] = value
+		}
+		if resourceCtx.SSEAlgorithm != "" {
+			requestContext["s3tables:SSEAlgorithm"] = resourceCtx.SSEAlgorithm
 		}
 	}
 	policyNames := identityPolicyNames
@@ -333,26 +337,7 @@ func buildIAMRequestContext(r *http.Request, claims map[string]interface{}, requ
 	if referer := r.Header.Get("Referer"); referer != "" {
 		ctx["referer"] = referer
 	}
-	for k, v := range claims {
-		if strings.HasPrefix(k, "jwt:") {
-			if _, exists := ctx[k]; !exists {
-				ctx[k] = v
-			}
-		}
-	}
-	for k, v := range claims {
-		if strings.HasPrefix(k, "jwt:") {
-			continue
-		}
-		// A claim may not stand in for a key the request or catalog lacks.
-		if _, exists := ctx[k]; !exists && !tableConditionKey(k) {
-			ctx[k] = v
-		}
-		jwtKey := "jwt:" + k
-		if _, exists := ctx[jwtKey]; !exists {
-			ctx[jwtKey] = v
-		}
-	}
+	policy_engine.AddIdentityClaims(ctx, claims)
 	if len(ctx) == 0 {
 		return nil
 	}

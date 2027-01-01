@@ -306,6 +306,7 @@ message LockRingUpdate {
 message LookupVolumeRequest {
   repeated string volume_or_file_ids = 1;
   string collection = 2; // optional, a bit faster if provided.
+  bool chunk_manifest = 3; // the auth of a file id also allows storing it as a chunk manifest.
 }
 message LookupVolumeResponse {
   message VolumeIdLocation {
@@ -594,6 +595,7 @@ message ListClusterNodesRequest {
   string client_type = 1;
   string filer_group = 2;
   int32 limit = 4;
+  bool all_filer_groups = 5; // nodes of every group, whatever filer_group says
 }
 message ListClusterNodesResponse {
   message ClusterNode {
@@ -605,6 +607,7 @@ message ListClusterNodesResponse {
     string data_center = 5;
     string rack = 6;
     bool lance_tls = 9;
+    string filer_group = 10;
   }
   repeated ClusterNode cluster_nodes = 1;
 }

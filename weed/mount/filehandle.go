@@ -135,11 +135,8 @@ type FileHandle struct {
 	takenName atomic.Value // util.FullPath
 	// openedToWrite is the time of the last open for writing, in Unix
 	// nanoseconds, or zero once the filer has stored the file at its name
-	// since: see awaitTakenName.
+	// since: see awaitTakenName and endHandle.
 	openedToWrite atomic.Int64
-	// opensToWrite counts the opens for writing that are not in openedToWrite yet,
-	// as the filer is asked: an event does not end the handle meanwhile.
-	opensToWrite atomic.Int32
 	// dirSaved is closed once the times are saved that the file's create gave
 	// its directory, when its flushes wait for that: see awaitDirSaved.
 	dirSaved atomic.Value // <-chan struct{}
@@ -565,14 +562,17 @@ func mergeKeepsBuffered(merged, local *filer_pb.Entry) bool {
 
 // baseMark records what the handle did over base that its entry does not
 // show: the lowest size a truncate set (-1 for none), a truncate that grew the
-// file, a whole-file rewrite of its chunks, and what the flushes that failed
-// over base sent where the filer may have stored one (committed with its
-// answer lost).
+// file, a whole-file rewrite of its chunks, a chmod, an access ACL that was set
+// or removed, not only changed by a chmod, and what the flushes that failed over
+// base sent where the filer may have stored one (committed with its answer lost).
 type baseMark struct {
 	base        *filer_pb.Entry
 	truncatedTo int64
 	grew        bool
 	rewrote     bool
+	chmod       bool
+	aclSet      bool
+	aclRemoved  bool
 	folds       []*chunkFold
 	sent        *sentChunks
 	// sends are the entries such flushes of an unpublished create sent: a

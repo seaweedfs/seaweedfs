@@ -57,7 +57,7 @@ func TestValidateUserOrGroupName(t *testing.T) {
 			t.Errorf("%q: %v", name, err)
 		}
 	}
-	for _, name := range []string{"", ".", "..", "a/b", "/a", "a\x00b", "a\nb"} {
+	for _, name := range []string{"", ".", "..", "a/b", "/a", "a\x00b", "a\nb", "a:b", "arn:a", " a", "a ", "a\u00a0"} {
 		if err := ValidateUserOrGroupName(name); !errors.Is(err, ErrInvalidName) {
 			t.Errorf("%q: %v, want ErrInvalidName", name, err)
 		}

@@ -81,10 +81,24 @@ func IsReplacedByRename(oldEntry *filer_pb.Entry) bool {
 	return marked
 }
 
+// ExtEmptyFolderDeleteKey marks the folder in the event of a delete that was not
+// recursive: the folder was empty here. Whoever applies the event elsewhere can
+// find entries in it, which the delete was not about. It is set on the event
+// only, like ExtKeepRemoteObjectKey.
+const ExtEmptyFolderDeleteKey = "Seaweed-X-Empty-Folder-Delete"
+
+// IsEmptyFolderDelete reports a delete event's entry marked with
+// ExtEmptyFolderDeleteKey.
+func IsEmptyFolderDelete(oldEntry *filer_pb.Entry) bool {
+	_, marked := oldEntry.GetExtended()[ExtEmptyFolderDeleteKey]
+	return marked
+}
+
 // dropEventMarks takes what is set on events only off an entry to store.
 func dropEventMarks(entry *Entry) {
 	delete(entry.Extended, ExtKeepRemoteObjectKey)
 	delete(entry.Extended, ExtReplacedByRenameKey)
+	delete(entry.Extended, ExtEmptyFolderDeleteKey)
 }
 
 type keepRemoteObjectKey struct{}
@@ -292,7 +306,7 @@ func (f *Filer) deleteEntryMetaAndData(ctx context.Context, p util.FullPath, isR
 			// the same, or a master that is down parks this handler indefinitely and
 			// every client retry behind it parks another
 			collectionCtx, cancelCollection := context.WithTimeout(context.WithoutCancel(ctx), collectionDeleteTimeout)
-			if err := f.DoDeleteCollection(collectionCtx, collectionName); err != nil {
+			if err := f.dropBucketCollection(collectionCtx, collectionName); err != nil {
 				glog.Warningf("bucket %s is deleted but the deletion of its collection %s is not confirmed: %v", entry.Name(), collectionName, err)
 			}
 			cancelCollection()
@@ -612,7 +626,11 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 	}
 
 	if children == nil {
-		f.NotifyUpdateEvent(ctx, deleteEventEntry(ctx, entry), nil, shouldDeleteChunks, isFromOtherCluster, signatures)
+		deleted := deleteEventEntry(ctx, entry)
+		if !isRecursive {
+			deleted = MarkedForEvent(deleted, ExtEmptyFolderDeleteKey)
+		}
+		f.NotifyUpdateEvent(ctx, deleted, nil, shouldDeleteChunks, isFromOtherCluster, signatures)
 	}
 	if !f.FilerConf.MatchStorageRule(string(entry.FullPath)).DisableChunkDeletion {
 		// a child's own path decides fsync, as when it is deleted alone
@@ -723,17 +741,8 @@ const collectionDeleteTimeout = 15 * time.Second
 // other paths still write to. A listing failure keeps the collection, the
 // safe side of an unknown.
 func (f *Filer) bucketCollection(ctx context.Context, bucket string) (collection string) {
-	bucketDir := f.DirBucketsPath + "/" + bucket + "/"
 	rules := f.FilerConf.Snapshot()
-	resolve := func(dir, name string) string {
-		if f.MasterClient != nil {
-			if group := f.MasterClient.FilerGroup; group != "" {
-				return group + "_" + name
-			}
-		}
-		return util.Nvl(rules.MatchStorageRule(dir).Collection, name)
-	}
-	collection = resolve(bucketDir, bucket)
+	collection = f.collectionOfBucket(rules, bucket)
 
 	// Rule-less writes outside buckets fall back to the filer's default
 	// collection, so a bucket resolving there shares it with them. The
@@ -746,6 +755,19 @@ func (f *Filer) bucketCollection(ctx context.Context, bucket string) (collection
 		return ""
 	}
 
+	if shared, err := f.isSharedCollection(ctx, rules, bucket, collection); err != nil {
+		glog.ErrorfCtx(ctx, "find other users of collection %s: %v", collection, err)
+		return ""
+	} else if shared {
+		return ""
+	}
+	return collection
+}
+
+// isSharedCollection reports whether a rule, a mark or another bucket says that
+// others than bucket use its collection.
+func (f *Filer) isSharedCollection(ctx context.Context, rules StorageRules, bucket, collection string) (bool, error) {
+	bucketDir := f.DirBucketsPath + "/" + bucket + "/"
 	// A rule whose prefix escapes the bucket can route other paths into the
 	// same collection, including prefixes nested under surviving buckets.
 	for _, rule := range rules.toProto().Locations {
@@ -754,21 +776,28 @@ func (f *Filer) bucketCollection(ctx context.Context, bucket string) (collection
 			continue
 		}
 		if rules.MatchStorageRule(prefix).Collection == collection {
-			return ""
+			return true, nil
 		}
+	}
+
+	// Clients can name a collection that no rule shows.
+	if marked, err := f.isMarkedShared(ctx, collection); err != nil {
+		return false, fmt.Errorf("find its mark: %w", err)
+	} else if marked {
+		glog.V(1).InfofCtx(ctx, "collection %s of bucket %s is used by others, as %s says", collection, bucket, sharedCollectionMark(collection))
+		return true, nil
 	}
 
 	siblings, err := f.listBuckets(ctx)
 	if err != nil {
-		glog.ErrorfCtx(ctx, "list buckets for collection check: %v", err)
-		return ""
+		return false, fmt.Errorf("list buckets: %w", err)
 	}
 	for _, sibling := range siblings {
-		if sibling != bucket && resolve(f.DirBucketsPath+"/"+sibling+"/", sibling) == collection {
-			return ""
+		if sibling != bucket && f.collectionOfBucket(rules, sibling) == collection {
+			return true, nil
 		}
 	}
-	return collection
+	return false, nil
 }
 
 func (f *Filer) listBuckets(ctx context.Context) (buckets []string, err error) {

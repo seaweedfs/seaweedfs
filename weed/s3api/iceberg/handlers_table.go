@@ -533,7 +533,7 @@ func (s *Server) handleRegisterTable(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "BadRequestException", "Cannot read metadata at "+req.MetadataLocation)
 		return
 	}
-	registered, err := table.ParseMetadataBytes(metadataBytes)
+	registered, err := s3tables.ParseTableMetadata(metadataBytes)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "BadRequestException", fmt.Sprintf("Invalid metadata at %s: %v", req.MetadataLocation, err))
 		return
@@ -1093,7 +1093,8 @@ func isNoSuchTableError(err error) bool {
 // have confirmed via the catalog that no table is registered at this name —
 // live tables must never be touched by this helper. Missing paths are not
 // an error. A location for which a non-nil holdsFiles reports files the
-// dropped entry did not write is left alone.
+// dropped entry did not write is left alone, and so is one that holds an
+// object under Object Lock.
 //
 // The tablePath is validated to contain only safe, relative segments before
 // being joined with the bucket prefix, so a maliciously crafted location
@@ -1139,13 +1140,16 @@ func (s *Server) cleanupStaleTableLocation(ctx context.Context, bucketName, tabl
 			if holds {
 				return fmt.Errorf("keeping %s: it holds files the dropped entry did not write", path.Join(parentDir, name))
 			}
-			// The scan takes time in proportion to the tree; a record that
-			// claimed the location meanwhile keeps it.
-			if err := checkUnclaimed(); err != nil {
-				return err
-			}
 		}
-		err := filer_pb.DoRemove(ctx, client, parentDir, name, true, true, true, false, nil)
+		if err := s3tables.CheckNoObjectLock(ctx, client, path.Join(parentDir, name), nil); err != nil {
+			return err
+		}
+		// The scans take time in proportion to the tree; a record that
+		// claimed the location meanwhile keeps it.
+		if err := checkUnclaimed(); err != nil {
+			return err
+		}
+		err := s3tables.RemoveUnlocked(ctx, client, path.Join(parentDir, name))
 		if err == nil || errors.Is(err, filer_pb.ErrNotFound) {
 			return nil
 		}

@@ -337,8 +337,19 @@ type tableBucketMetadata struct {
 	Name                    string                 `json:"name"`
 	CreatedAt               time.Time              `json:"createdAt"`
 	OwnerAccountID          string                 `json:"ownerAccountId"`
+	OwnerIdentity           string                 `json:"ownerIdentity,omitempty"` // the identity of that account that created the bucket
 	Format                  string                 `json:"format,omitempty"`
 	EncryptionConfiguration map[string]interface{} `json:"encryptionConfiguration,omitempty"`
+}
+
+// BucketOwnerIdentity returns the identity a table bucket entry records as its
+// creator, which also owns the namespaces, tables and views in it.
+func BucketOwnerIdentity(extended map[string][]byte) string {
+	var metadata tableBucketMetadata
+	if json.Unmarshal(extended[ExtendedKeyMetadata], &metadata) != nil {
+		return ""
+	}
+	return metadata.OwnerIdentity
 }
 
 // namespaceMetadata stores metadata for a namespace

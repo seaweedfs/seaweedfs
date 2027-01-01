@@ -370,6 +370,7 @@ func (h *S3TablesHandler) authorizeMaintenanceBucket(r *http.Request, filerClien
 		IdentityActions:  getIdentityActions(r),
 		ActionBoundary:   h.actionBoundaryFor(r),
 		IdentityPolicy:   h.identityPolicyFor(r),
+		isOwner:          h.ownerCheck(r, bucketMetadata.OwnerIdentity),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}) {
 		return authorizedBucket{}, NewAuthError(operation, principal, "not authorized to "+operation)
@@ -436,9 +437,11 @@ func (h *S3TablesHandler) authorizeMaintenanceTable(r *http.Request, filerClient
 		IdentityActions:  getIdentityActions(r),
 		ActionBoundary:   h.actionBoundaryFor(r),
 		IdentityPolicy:   h.identityPolicyFor(r),
+		isOwner:          h.ownerCheck(r, BucketOwnerIdentity(bucket.Extended)),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}
 	if deniedByPolicy(operation, principal, tablePolicy, tableARN, ctx) ||
+		deniedByPolicy(operation, principal, bucketPolicy, h.bucketARNFromEntry(bucket, bucketName), ctx) ||
 		!CheckPermissionWithContext(operation, principal, metadata.OwnerAccountID, bucketPolicy, tableARN, ctx) {
 		return authorizedTable{}, NewAuthError(operation, principal, "not authorized to "+operation)
 	}

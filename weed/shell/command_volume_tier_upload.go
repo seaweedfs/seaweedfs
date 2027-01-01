@@ -98,6 +98,12 @@ func (c *commandVolumeTierUpload) Help() string {
 	uploaded if one replica lacks files that another one has: volume.check.disk -slow
 	shows them. To repair that, it needs -apply and the options it names.
 
+	The data of a volume with several replicas is read first, as only one of them is
+	uploaded. If a needle is damaged on it, another replica is uploaded that has all
+	needles intact. If there is none, but each needle is intact on some replica, the
+	upload fails: run volume.scrub -repair before it. After an upload with
+	-keepLocalDatFile, the one that ends the local copies reads the remote copy.
+
 	-maxParallelization uploads that many volumes at a time in batch mode, at most
 	one per source server; -concurrency sets the multipart parts of each upload.
 
@@ -418,7 +424,11 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 	}
 
 	source := existingLocations[0].ServerAddress()
-	attached := tierUploadSourceAttached(commandEnv, vid, source)
+	info, err := savedVolumeInfo(commandEnv, vid, source)
+	if err != nil {
+		return fmt.Errorf("read the status of volume %d on %s: %w", vid, existingLocations[0].Url, err)
+	}
+	attached := len(info.GetFiles()) > 0
 	// The upload itself lifts the freeze on a single copy, but not when there is
 	// nothing left to upload.
 	liftFreeze := copies > 1 || attached
@@ -436,16 +446,10 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 	}
 
 	// The remote copy and the .idx of the source replace the files of the other
-	// replicas, so a needle that only they have would be lost, and a delete that only
-	// they have undone.
+	// replicas, so a needle that only they have, or have intact, would be lost, and a
+	// delete that only they have undone.
 	if !keepLocalDatFile {
-		best, selectErr := volume_replica.SelectSourceIfIndexesMatch(commandEnv.option.GrpcDialOption, vid, collection, existingLocations, existingLocations[0].Url, writer)
-		if errors.Is(selectErr, volume_replica.ErrNoLiveNeedle) {
-			selectErr = nil
-		}
-		if selectErr == nil && attached && best.Url != existingLocations[0].Url {
-			selectErr = fmt.Errorf("the replica on %s, which is uploaded already, missed deletes that %s has, run volume.check.disk -volumeId %d -slow -syncDeleted -fixReadOnly -apply first", existingLocations[0].Url, best.Url, vid)
-		}
+		best, selectErr := selectTierUploadSource(commandEnv, writer, vid, collection, existingLocations, attached)
 		if selectErr != nil {
 			restoreErr := restoreTierUploadReplicasWritable(commandEnv, vid, existingLocations, readOnly)
 			return errors.Join(fmt.Errorf("volume %d is not uploaded: %w", vid, selectErr), restoreErr)
@@ -516,6 +520,44 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 	}
 
 	return nil
+}
+
+// selectTierUploadSource returns the replica that the others get their files from. If the
+// first one is uploaded already, there is no choice: it is that one, or an error.
+func selectTierUploadSource(commandEnv *CommandEnv, writer io.Writer, vid needle.VolumeId, collection string, locations []wdclient.Location, attached bool) (wdclient.Location, error) {
+	first := locations[0]
+	selectSource := func(readData bool) (wdclient.Location, error) {
+		best, err := volume_replica.SelectSourceIfIndexesMatch(context.Background(), commandEnv.option.GrpcDialOption, vid, collection, locations, first.Url, readData, writer)
+		if errors.Is(err, volume_replica.ErrNoLiveNeedle) {
+			err = nil
+		}
+		return best, err
+	}
+	best, err := selectSource(!attached)
+	if err != nil || !attached {
+		return best, err
+	}
+	if best.Url != first.Url {
+		return best, fmt.Errorf("the replica on %s, which is uploaded already, missed deletes that %s has, run volume.check.disk -volumeId %d -slow -syncDeleted -fixReadOnly -apply first", first.Url, best.Url, vid)
+	}
+
+	// With -keepLocalDatFile, nothing was given up, and so nothing read, when it was
+	// uploaded. That is made up for before the last local copy goes, from the remote tier.
+	local := false
+	for _, location := range locations[1:] {
+		info, err := savedVolumeInfo(commandEnv, vid, location.ServerAddress())
+		if err != nil {
+			return best, fmt.Errorf("read the status on %s: %w", location.Url, err)
+		}
+		local = local || len(info.GetFiles()) == 0
+	}
+	if !local {
+		return best, nil
+	}
+	if best, err = selectSource(true); err == nil && best.Url != first.Url {
+		err = fmt.Errorf("the replica on %s, which is uploaded already, has damaged needles that %s has intact, run volume.tier.download -volumeId %d and volume.scrub -volumeId %d -repair first", first.Url, best.Url, vid, vid)
+	}
+	return best, err
 }
 
 // liftTierUploadFreeze lets the uploaded replica accept deletes again; being

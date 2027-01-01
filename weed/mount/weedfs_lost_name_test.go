@@ -38,6 +38,9 @@ func newLostNameRun(t *testing.T) *lostNameRun {
 	wfs.option.MountMode = os.ModeDir | 0o777
 	wfs.ReleaseHandle(fh.fh)
 	r := &lostNameRun{T: t, wfs: wfs, fake: fake, inode: inode}
+	fake.mu.Lock()
+	fake.stamp = time.Now().UnixNano()
+	fake.mu.Unlock()
 	wfs.inodeToPath.MarkChildrenCached("/")
 	r.cache("tmp")
 	return r

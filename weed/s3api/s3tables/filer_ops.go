@@ -18,6 +18,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_objectlock"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -28,6 +29,7 @@ var (
 	ErrConcurrentUpdate    = errors.New("attribute changed concurrently")
 	ErrNameTaken           = errors.New("catalog name is taken")
 	ErrLocationInUse       = errors.New("location is in use by another table or view")
+	ErrObjectLocked        = errors.New("the location holds objects under Object Lock retention or legal hold")
 	ErrClientTableLocation = errors.New("a new table's or view's location is assigned by the catalog; to use existing files, register their metadata")
 	ErrLocationMove        = errors.New("a table's or view's location cannot be changed; commits write under the location it has")
 	// ErrPublishedRecordChanged is the ErrConcurrentUpdate a create returns
@@ -548,10 +550,62 @@ func (h *S3TablesHandler) lookupEntry(ctx context.Context, client filer_pb.Seawe
 	return resp.Entry, nil
 }
 
-// deleteDirectory deletes a directory and all its contents
-func (h *S3TablesHandler) deleteDirectory(ctx context.Context, client filer_pb.SeaweedFilerClient, path string) error {
+// CheckNoObjectLock returns ErrObjectLocked while the entry at path, or one
+// below it, is under retention or a legal hold. An older filer does not check
+// that in a recursive delete. A nil entry is looked up.
+func CheckNoObjectLock(ctx context.Context, client filer_pb.SeaweedFilerClient, path string, entry *filer_pb.Entry) error {
+	if entry == nil {
+		dir, name := splitPath(path)
+		resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		entry = resp.Entry
+	}
+	locked := s3_objectlock.EntryHasActiveLock(entry, time.Now())
+	if !locked {
+		var err error
+		if locked, err = s3_objectlock.HasObjectsWithActiveLocks(ctx, client, path); err != nil {
+			return err
+		}
+	}
+	if locked {
+		return ErrObjectLocked
+	}
+	return nil
+}
+
+// RemoveUnlocked deletes the entry at path with all it holds. ErrObjectLocked is
+// the filer's refusal when an object there was locked since CheckNoObjectLock.
+func RemoveUnlocked(ctx context.Context, client filer_pb.SeaweedFilerClient, path string) error {
 	dir, name := splitPath(path)
-	return filer_pb.DoRemove(ctx, client, dir, name, true, true, true, false, nil)
+	_, err := filer_pb.DoRemoveRequest(ctx, client, &filer_pb.DeleteEntryRequest{
+		Directory:            dir,
+		Name:                 name,
+		IsDeleteData:         true,
+		IsRecursive:          true,
+		IgnoreRecursiveError: true,
+		RefuseObjectLocked:   true,
+	})
+	if coded := filer_pb.FilerErrorFromStatus(err); errors.Is(coded, filer_pb.ErrLockNotHeld) || errors.Is(coded, filer_pb.ErrStoreNotShared) {
+		return fmt.Errorf("delete %s: %w", path, coded)
+	}
+	if status.Code(err) == codes.FailedPrecondition {
+		return ErrObjectLocked
+	}
+	return err
+}
+
+// deleteDirectory deletes a directory and all its contents, or nothing and
+// returns ErrObjectLocked when an object in it is under Object Lock.
+func (h *S3TablesHandler) deleteDirectory(ctx context.Context, client filer_pb.SeaweedFilerClient, path string) error {
+	if err := CheckNoObjectLock(ctx, client, path, nil); err != nil {
+		return err
+	}
+	return RemoveUnlocked(ctx, client, path)
 }
 
 // deleteDirectoryIfMatches deletes a directory and all its contents only
@@ -561,8 +615,12 @@ func (h *S3TablesHandler) deleteDirectory(ctx context.Context, client filer_pb.S
 // delete with ErrConcurrentUpdate instead of losing the replacement. The raw
 // RPC, not DoRemoveRequest: the filer answers a precondition delete on an
 // entry that is already gone with FailedPrecondition carrying the not-found
-// text, which that helper reads as a completed delete.
+// text, which that helper reads as a completed delete. An object under Object
+// Lock stops it as it stops deleteDirectory.
 func (h *S3TablesHandler) deleteDirectoryIfMatches(ctx context.Context, client filer_pb.SeaweedFilerClient, path string, expected *filer_pb.Entry) error {
+	if err := CheckNoObjectLock(ctx, client, path, expected); err != nil {
+		return err
+	}
 	dir, name := splitPath(path)
 	req := &filer_pb.DeleteEntryRequest{
 		Directory:            dir,
@@ -571,6 +629,7 @@ func (h *S3TablesHandler) deleteDirectoryIfMatches(ctx context.Context, client f
 		IsRecursive:          true,
 		IgnoreRecursiveError: true,
 		ExpectedExtended:     snapshotExtended(expected.Extended),
+		RefuseObjectLocked:   true,
 	}
 	release, err := nameTableLock(ctx, client, req, expected)
 	if err != nil {
@@ -582,6 +641,10 @@ func (h *S3TablesHandler) deleteDirectoryIfMatches(ctx context.Context, client f
 		return fmt.Errorf("delete %s: %w", path, coded)
 	}
 	if status.Code(err) == codes.FailedPrecondition {
+		// the filer has one code for a changed entry and for a lock
+		if lockErr := CheckNoObjectLock(ctx, client, path, nil); errors.Is(lockErr, ErrObjectLocked) {
+			return lockErr
+		}
 		return fmt.Errorf("%w: %s", ErrConcurrentUpdate, path)
 	}
 	if err != nil {

@@ -13,6 +13,7 @@ const (
 	ExtDeleteMarkerKey          = "Seaweed-X-Amz-Delete-Marker"
 	ExtIsLatestKey              = "Seaweed-X-Amz-Is-Latest"
 	ExtETagKey                  = "Seaweed-X-Amz-ETag"
+	ExtLatestVersionPrefix      = "Seaweed-X-Amz-Latest-Version-"
 	ExtLatestVersionIdKey       = "Seaweed-X-Amz-Latest-Version-Id"
 	ExtLatestVersionFileNameKey = "Seaweed-X-Amz-Latest-Version-File-Name"
 	ExtAllowEmptyFolders        = "Seaweed-X-Amz-Allow-Empty-Folders"

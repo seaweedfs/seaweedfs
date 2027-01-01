@@ -173,6 +173,9 @@ type Filer struct {
 	// assignPool hands out the file ids of uploads, drawn from the master in
 	// batches. Nil until InitAssignPool.
 	assignPool *assignPool
+	// sharedCollections has true for the collections known to have a mark in
+	// SharedCollectionsDir.
+	sharedCollections sync.Map
 	// startedTsNs is when this process started. UniqueFilerId is new on every
 	// start, so log files named before it may be an earlier run's.
 	startedTsNs int64
@@ -789,6 +792,12 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 		}
 	}
 
+	if !o_excl {
+		if err := CheckLinkableRefused(ctx, oldEntry, entry.GetChunks()); err != nil {
+			return err
+		}
+	}
+
 	if !isFromOtherCluster {
 		if err := CheckLockMark(ctx, oldEntry, entry); err != nil {
 			return err
@@ -814,6 +823,11 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 	}()
 
 	if oldEntry == nil {
+		if ctx.Value(storeTransactionKey{}) == nil {
+			if err := f.NoteNewBucket(ctx, entry); err != nil {
+				return err
+			}
+		}
 		f.ensureEntryInode(entry)
 		f.stampEntryCommitTsNs(entry)
 		stamped = true
@@ -1513,6 +1527,13 @@ func (f *Filer) DeleteEmptyParentDirectories(ctx context.Context, dirPath util.F
 		return
 	}
 
+	// The caller can hold entry locks itself, so a path in use is left alone.
+	unlock, acquired := f.TryLockEntryPath("DeleteEmptyParentDirectories", dirPath)
+	if !acquired {
+		return
+	}
+	defer unlock()
+
 	// Check if directory is empty
 	isEmpty, err := f.IsDirectoryEmpty(ctx, dirPath)
 	if err != nil {
@@ -1530,7 +1551,7 @@ func (f *Filer) DeleteEmptyParentDirectories(ctx context.Context, dirPath util.F
 	glog.V(2).InfofCtx(ctx, "DeleteEmptyParentDirectories: deleting empty directory %s", dirPath)
 	parentDir, _ := dirPath.DirAndName()
 	if dirEntry, findErr := f.FindEntry(ctx, dirPath); findErr == nil {
-		if dirEntry.IsDirectoryKeyObject() {
+		if !dirEntry.IsDirectory() || dirEntry.IsDirectoryKeyObject() {
 			return
 		}
 		delErr := f.doDeleteEntryMetaAndData(f.emptyFolderDeleteContext(ctx, dirPath), dirEntry, false, false, nil)
@@ -1539,6 +1560,7 @@ func (f *Filer) DeleteEmptyParentDirectories(ctx context.Context, dirPath util.F
 		}
 		if delErr == nil {
 			// Successfully deleted, continue checking upwards
+			unlock()
 			f.DeleteEmptyParentDirectories(ctx, util.FullPath(parentDir), stopAtPath)
 		} else {
 			// Failed to delete, stop cleanup

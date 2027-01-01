@@ -28,12 +28,14 @@ import (
 // receivedUpdates counts the UpdateEntry requests a filer receives over gRPC,
 // and how many of them another filer forwarded (is_moved). refused, if set,
 // runs when the filer refuses a call as not the write owner, before the
-// sender sees the refusal; renamed when a rename reaches the filer.
+// sender sees the refusal; renamed when a rename reaches the filer; written when
+// a create or update that another filer forwarded does.
 type receivedUpdates struct {
 	mu                 sync.Mutex
 	updates, moved     int
 	pingAuthorizations [][]string
 	refused, renamed   func()
+	written            func()
 }
 
 func (c *receivedUpdates) intercept(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
@@ -45,6 +47,12 @@ func (c *receivedUpdates) intercept(ctx context.Context, req any, _ *grpc.UnaryS
 	}
 	if _, ok := req.(*filer_pb.AtomicRenameEntryRequest); ok {
 		c.noteRename()
+	}
+	if r, ok := req.(interface{ GetIsMoved() bool }); ok && r.GetIsMoved() {
+		switch req.(type) {
+		case *filer_pb.CreateEntryRequest, *filer_pb.UpdateEntryRequest:
+			c.noteWrite()
+		}
 	}
 	if r, ok := req.(*filer_pb.UpdateEntryRequest); ok {
 		c.mu.Lock()
@@ -86,6 +94,21 @@ func (c *receivedUpdates) noteRename() {
 	c.mu.Unlock()
 	if renamed != nil {
 		renamed()
+	}
+}
+
+func (c *receivedUpdates) onForwardedWrite(written func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.written = written
+}
+
+func (c *receivedUpdates) noteWrite() {
+	c.mu.Lock()
+	written := c.written
+	c.mu.Unlock()
+	if written != nil {
+		written()
 	}
 }
 

@@ -12,14 +12,14 @@ import (
 var _ filer.BucketAware = (*LevelDB3Store)(nil)
 
 func (store *LevelDB3Store) OnBucketCreation(bucket string) {
-	if !isBucketFolder(bucket) {
+	if !store.isBucket(bucket) {
 		return
 	}
 	store.createDB(bucket)
 }
 
 func (store *LevelDB3Store) OnBucketDeletion(bucket string) {
-	if !isBucketFolder(bucket) {
+	if !store.isBucket(bucket) {
 		return
 	}
 	if path := util.FullPath("/buckets/" + bucket); util.FolderExists(store.dir + "/" + bucket) {

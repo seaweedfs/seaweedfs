@@ -60,6 +60,15 @@ var copyReplaceSystemHeaders = []string{
 	"Expires",
 }
 
+// copySourceContentType is the type that readers get for the source of a copy, which its
+// copy has as well. A symlink is one in the copy, too, and needs no type of its own.
+func copySourceContentType(entry *filer_pb.Entry) string {
+	if isSymlinkEntry(entry) {
+		return storedContentType(entry)
+	}
+	return objectContentType(entry)
+}
+
 func resolveDestinationMime(reqHeader http.Header, sourceMime string, replaceMeta bool) string {
 	if replaceMeta {
 		if ct := reqHeader.Get("Content-Type"); ct != "" {
@@ -105,6 +114,12 @@ func prefixObjectSource(entry *filer_pb.Entry, object string) *filer_pb.Entry {
 	}
 	delete(flattened.Extended, s3_constants.SeaweedFSPrefixObject)
 	return flattened
+}
+
+// PrefixObjectSource exposes prefixObjectSource to callers outside this package
+// (e.g. filer.backup's flattener).
+func PrefixObjectSource(entry *filer_pb.Entry) *filer_pb.Entry {
+	return prefixObjectSource(entry, "")
 }
 
 // classifyCopySourceError maps a copy-source lookup to an S3 error: a missing
@@ -514,12 +529,12 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 			if updatedEntry.Attributes == nil {
 				updatedEntry.Attributes = &filer_pb.FuseAttributes{}
 			}
-			updatedEntry.Attributes.Mime = resolveDestinationMime(r.Header, currentEntry.GetAttributes().GetMime(), replaceMeta)
 			updatedEntry.Attributes.FileMode = fileMode
 			if updatedEntry.IsDirectory {
 				updatedEntry.Attributes.FileMode |= uint32(os.ModeDir)
 			}
 			keepSymlink(updatedEntry.Attributes, currentEntry.Attributes)
+			setContentType(updatedEntry, dstObject, resolveDestinationMime(r.Header, copySourceContentType(currentEntry), replaceMeta))
 			updatedEntry.Attributes.Mtime = t.Unix()
 			copied = updatedEntry
 			size = int64(filer.FileSize(currentEntry))
@@ -656,7 +671,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	}
 
 	if strings.HasSuffix(dstObject, "/") {
-		dstMime := resolveDestinationMime(r.Header, entry.GetAttributes().GetMime(), replaceMeta)
+		dstMime := resolveDestinationMime(r.Header, copySourceContentType(entry), replaceMeta)
 		setCopySourceVersionId(w, copySourceVersionId)
 		s3a.copyToDirectoryMarker(w, r, entry, dstMeta.Extended, dstMime, dstBucket, dstObject, t)
 		return
@@ -712,7 +727,6 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 			FileSize: entry.Attributes.FileSize,
 			Mtime:    t.Unix(),
 			Crtime:   entry.Attributes.Crtime,
-			Mime:     resolveDestinationMime(r.Header, entry.Attributes.Mime, replaceMeta),
 			FileMode: s3a.resolveFileMode(r),
 			Uid:      filer_pb.OS_UID,
 			Gid:      filer_pb.OS_GID,
@@ -720,6 +734,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 		Extended: dstMeta.Extended,
 	}
 	keepSymlink(dstEntry.Attributes, entry.Attributes)
+	setContentType(dstEntry, dstObject, resolveDestinationMime(r.Header, copySourceContentType(entry), replaceMeta))
 
 	// For zero-size files or files without chunks, handle inline content
 	// This includes encrypted inline files that need decryption/re-encryption
@@ -1085,6 +1100,7 @@ func (s3a *S3ApiServer) finalizeCopyDestination(owner pb.ServerAddress, dstBucke
 	default:
 		cleanupVersioningMetadata(dstEntry.Extended)
 		dstEntry.Extended[s3_constants.ExtETagKey] = []byte(etag)
+		s3a.markNotVersion(normalizedObject, dstEntry)
 
 		// Copy source reads resolve on the key's write owner, so a copy
 		// destination must commit there too — a destination written to the
