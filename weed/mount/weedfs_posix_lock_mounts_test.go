@@ -745,6 +745,47 @@ func TestReadLockLeavesTheWriteLockOnTheOtherFileOfThatName(t *testing.T) {
 	}
 }
 
+// The filer is asked for such a read lock in parts. When it refuses one, the process
+// keeps the write lock that it wanted to lower.
+func TestRefusedReadLockLeavesTheWriteLock(t *testing.T) {
+	const key = posixLockKeyPrefix + "/new"
+	fake, a, _ := openLockTestFile(t)
+	inode := a.inodeToPath.Lookup("/new", 2, false, false, a.fh.inode+1, true)
+	replaced := a
+	replaced.fh, _, _, _ = a.fhMap.AcquireFileHandle(a.WFS, inode, &filer_pb.Entry{Name: "new", Attributes: &filer_pb.FuseAttributes{Inode: inode, FileMode: 0o600}}, 0, 0)
+	replaced.fh.RememberPath("/new")
+	wantStatus(t, "lock the file to replace", replaced.lockf(f_WRLCK, 7, 10, 19), fuse.OK)
+	a.inodeToPath.MovePath("/tmp", "/new", 0)
+	a.fh.RememberPath("/new")
+	wantStatus(t, "lock", a.lockf(f_WRLCK, 7, 0, 5), fuse.OK)
+	wantStatus(t, "lock", a.lockf(f_WRLCK, 7, 22, 24), fuse.OK)
+
+	other := posixlock.Range{Start: 29, End: 29, Type: posixlock.Write, Sid: 99, Owner: 1}
+	fake.locks.TryLock(key, other, testLease)
+	wantHeld := func(when string, want ...posixlock.Range) {
+		t.Helper()
+		var got []posixlock.Range
+		for _, lk := range fake.locks.Held(key) {
+			if lk.Sid == a.posixSid {
+				got = append(got, posixlock.Range{Start: lk.Start, End: lk.End, Type: lk.Type})
+			}
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("%s: %v is locked, want %v", when, got, want)
+		}
+	}
+	write := posixlock.Range{Start: 10, End: 19, Type: posixlock.Write}
+	wantStatus(t, "lock what another mount has locked", a.lockf(f_RDLCK, 7, 0, 29), fuse.EAGAIN)
+	wantHeld("refused", posixlock.Range{Start: 0, End: 5, Type: posixlock.Write}, write, posixlock.Range{Start: 22, End: 24, Type: posixlock.Write})
+
+	fake.locks.Unlock(key, other)
+	wantStatus(t, "lock", a.lockf(f_RDLCK, 7, 0, 29), fuse.OK)
+	lowered := []posixlock.Range{{Start: 0, End: 9, Type: posixlock.Read}, write, {Start: 20, End: 29, Type: posixlock.Read}}
+	wantHeld("granted", lowered...)
+	a.renewPosixLeases()
+	wantHeld("renewed", lowered...)
+}
+
 // A handover from an earlier release tells a key's locks but not which of the files of that name has them.
 // Nobody closes the others with that number, so they do not keep a lock.
 func TestCloseAfterAHandoverGivesTheLockUp(t *testing.T) {
