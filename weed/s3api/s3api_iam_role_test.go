@@ -515,9 +515,18 @@ func TestRoleTags(t *testing.T) {
 	do(actionUntagRole, "TagKeys.member.1", "team", "TagKeys.member.2", "not there")
 	expect(tag("env", "prod"), tag("owner", "x"))
 
-	roles := do(actionListRoles).(*iamlib.ListRolesResponse).ListRolesResult.Roles
-	require.Len(t, roles, 1)
-	assert.Empty(t, roles[0].Tags, "as in AWS, a list of roles has no tags")
+	// As in AWS, a list of roles has no tags, and a list of no tags is empty.
+	answer := func(action string) string {
+		t.Helper()
+		text, err := xml.Marshal(do(action))
+		require.NoError(t, err)
+		return string(text)
+	}
+	assert.NotContains(t, answer(actionListRoles), "<Tags>")
+	do(actionUntagRole, "TagKeys.member.1", "env", "TagKeys.member.2", "owner")
+	assert.NotContains(t, answer(actionGetRole), "<Tags>")
+	assert.Contains(t, answer(actionListRoleTags), "<Tags></Tags>")
+	do(actionTagRole, "Tags.member.1.Key", "env", "Tags.member.1.Value", "prod", "Tags.member.2.Key", "owner", "Tags.member.2.Value", "x")
 
 	// The limit counts the tags of the role, not those of the request.
 	for i := range MaxTagsPerRole - 2 {

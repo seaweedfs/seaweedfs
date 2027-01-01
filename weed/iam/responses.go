@@ -23,7 +23,7 @@ type IAMTag struct {
 // users return them without their tags, as AWS does.
 type IAMUser struct {
 	iam.User
-	Tags []*IAMTag `xml:"Tags>member"`
+	Tags []*IAMTag `xml:"Tags>member,omitempty"`
 }
 
 // OpenIDConnectProviderListEntry is one element of ListOpenIDConnectProviders.
@@ -573,7 +573,7 @@ type IAMRole struct {
 	AssumeRolePolicyDocument string    `xml:"AssumeRolePolicyDocument,omitempty"`
 	Description              string    `xml:"Description,omitempty"`
 	MaxSessionDuration       int64     `xml:"MaxSessionDuration,omitempty"`
-	Tags                     []*IAMTag `xml:"Tags>member"`
+	Tags                     []*IAMTag `xml:"Tags>member,omitempty"`
 }
 
 // IAMAttachedPolicy is one element of ListAttachedRolePolicies.
