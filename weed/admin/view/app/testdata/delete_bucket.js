@@ -9,6 +9,7 @@ const shown = [];
 const hidden = {};
 let reloads = 0;
 let onConfirm;
+let onDelete;
 Object.assign(globalThis, {
     window: globalThis,
     location: { reload: () => reloads++ },
@@ -16,13 +17,14 @@ Object.assign(globalThis, {
     setTimeout: run => run(),
     basePath: path => path,
     bootstrap: { Modal: class { static getInstance() { return new this(); } show() {} hide() {} } },
-    document: { addEventListener: nothing, querySelector: () => null, getElementById: id => ({ dataset: { bucketArn: 'arn:b' }, addEventListener: (event, run) => { hidden[id] = run; } }) },
+    document: { addEventListener: nothing, querySelector: () => null, querySelectorAll: () => folders.map(name => ({ value: '/buckets/' + name })), getElementById: id => ({ dataset: { bucketArn: 'arn:b' }, addEventListener: (event, run) => { hidden[id] = run; } }) },
     alert: message => shown.push(message),
     showAlert: message => shown.push(message),
     showConfirm: (message, run) => {
         shown.push(message);
         onConfirm = run;
     },
+    showDeleteConfirm: (name, run) => { onDelete = run; },
     fetch: async (path, options) => {
         requests.push(options.method + ' ' + path);
         if (!path.endsWith('/permissions')) confirmDeleteBucket('picked-meanwhile');
@@ -39,7 +41,8 @@ confirmDeleteBucket('b');
     } else if (folders?.length === 1) {
         await deleteFile('/buckets/' + folders[0]);
     } else if (folders) {
-        await deleteSelectedFiles(folders.map(name => '/buckets/' + name));
+        confirmDeleteSelected();
+        await onDelete();
     } else {
         await deleteBucket();
     }

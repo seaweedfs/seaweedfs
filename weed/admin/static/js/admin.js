@@ -975,16 +975,16 @@ function confirmDeleteSelected() {
     }
 
     const fileNames = selectedPaths.map(path => path.split('/').pop()).join(', ');
-    const message = selectedPaths.length === 1
-        ? `Are you sure you want to delete "${fileNames}"?`
-        : `Are you sure you want to delete ${selectedPaths.length} selected items?\n\n${fileNames.substring(0, 200)}${fileNames.length > 200 ? '...' : ''}`;
 
-    if (typeof window.showConfirm === 'function') {
-        window.showConfirm(message, function () {
-            deleteSelectedFiles(selectedPaths);
-        }, { title: 'Confirm Delete' });
+    // Not showConfirm: its dialog may still be closing when the answer needs it for
+    // the permissions of deleted buckets.
+    if (typeof window.showDeleteConfirm === 'function') {
+        window.showDeleteConfirm(
+            fileNames.substring(0, 200) + (fileNames.length > 200 ? '...' : ''),
+            () => deleteSelectedFiles(selectedPaths),
+            selectedPaths.length === 1 ? undefined : `Are you sure you want to delete ${selectedPaths.length} selected items?`);
     } else {
-        console.error('showConfirm() is not available');
+        console.error('showDeleteConfirm() is not available');
     }
 }
 
