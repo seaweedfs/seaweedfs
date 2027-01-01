@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
@@ -48,6 +49,10 @@ func (s3a *S3ApiServer) EvaluateIAMPolicy(r *http.Request, action, resource stri
 		conditions["aws:TagKeys"] = policyContext.TagKeys
 	}
 	r = r.WithContext(context.WithValue(r.Context(), vectorIAMConditionsKey{}, conditions))
+
+	if policyContext.StatedDenyOnly {
+		r = r.WithContext(integration.WithStatedDenyOnly(r.Context()))
+	}
 
 	result := s3a.iam.evaluateAttachedIAMPolicies(r, identity, Action(action), resource, "")
 	denied = result == attachedIAMPolicyDeny || s3a.iam.isActionExplicitlyDeniedByIAM(r, identity, buildPrincipalARN(identity, r), action, resource)

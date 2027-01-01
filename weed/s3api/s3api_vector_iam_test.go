@@ -130,3 +130,35 @@ func TestTablePolicyForARoleKeepsTheSessionPolicy(t *testing.T) {
 	require.True(t, permitted("ListNamespaces", onlyList, `{"Statement":[`+allow+`]}`))
 	require.False(t, permitted("DeleteTableBucket", onlyList, `{"Statement":[`+allow+`]}`))
 }
+
+// Where only a stated Deny counts, a session policy that leaves the action out
+// is none, and one that denies it is.
+func TestStatedDenyOfASessionPolicy(t *testing.T) {
+	manager := newTestSTSIntegrationManager(t)
+	s3a := &S3ApiServer{iam: &IdentityAccessManagement{iamIntegration: NewS3IAMIntegration(manager, "")}}
+	require.NoError(t, manager.CreateRole(context.Background(), "", "engineer", &integration.RoleDefinition{}))
+	const getTable = `{"Effect":"Allow","Action":"s3tables:GetTable","Resource":"*"}`
+	for name, tc := range map[string]struct {
+		statements          string
+		limited, statedDeny bool
+	}{
+		"left out": {getTable, true, false},
+		"denied":   {getTable + `,{"Effect":"Deny","Action":"s3tables:GetTableData","Resource":"*"}`, true, true},
+		"allowed":  {`{"Effect":"Allow","Action":"s3tables:*","Resource":"*"}`, false, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			creds, _, err := NewSTSHandlers(manager.GetSTSService(), s3a.iam).prepareSTSCredentials(context.Background(),
+				"arn:aws:iam::"+defaultAccountID+":role/engineer", "", "job", nil, `{"Version":"2012-10-17","Statement":[`+tc.statements+`]}`, nil)
+			require.NoError(t, err)
+			r := httptest.NewRequest(http.MethodPost, "/", nil)
+			r.Header.Set(s3_constants.SeaweedFSSessionTokenHeader, creds.SessionToken)
+			identity, _, _ := s3a.iam.validateSTSSessionToken(r, creds.SessionToken, creds.AccessKeyId)
+			require.NotNil(t, identity)
+			r = r.WithContext(s3_constants.SetIdentityInContext(r.Context(), identity))
+			for stated, want := range map[bool]bool{false: tc.limited, true: tc.statedDeny} {
+				_, denied := s3a.EvaluateIAMPolicy(r, "s3tables:GetTableData", "arn:aws:s3tables:us-east-1:000000000000:bucket/b/table/ns/t", &s3tables.PolicyContext{StatedDenyOnly: stated})
+				require.Equal(t, want, denied, "stated Deny only: %v", stated)
+			}
+		})
+	}
+}
