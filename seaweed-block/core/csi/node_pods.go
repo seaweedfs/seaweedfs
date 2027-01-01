@@ -57,7 +57,7 @@ func (p *InClusterNodePods) List(ctx context.Context) ([]NodePod, error) {
 		m := item.Metadata
 		pod := NodePod{Namespace: m.Namespace, Name: m.Name, UID: m.UID, Ending: m.DeletionTimestamp != nil}
 		for _, owner := range m.OwnerReferences {
-			pod.Replaced = pod.Replaced || owner.Controller && owner.Kind != "Node"
+			pod.Replaced = pod.Replaced || owner.Controller && owner.Kind != "Node" && owner.Kind != "Job"
 		}
 		pods = append(pods, pod)
 	}

@@ -257,7 +257,8 @@ replaced. It survives a container restart within the same Pod.
 When a volume gets another primary and the old one does not come back in time,
 the filesystem in the pod stops for good. The container then fails at each
 restart until someone deletes the pod. `csiNode.deleteDeadFilesystemPods: true`
-has the CSI node plugin delete it, if a controller makes a new one. It lets the
+has the CSI node plugin delete it, if a controller makes a new one (a Job may
+not, so its pods are left alone). It lets the
 CSI service account list and delete pods in every namespace, so it is off by
 default. See "Mounted Recovery ACK Profiles" in `docs/operations-v1.md`.
 

@@ -49,7 +49,8 @@ const maxPodDeletionPause = 5 * time.Minute
 type NodePod struct {
 	Namespace, Name, UID string
 	// Replaced: a controller makes a new pod when this one is gone. A bare
-	// pod would be lost, and kubelet makes a static pod again itself.
+	// pod would be lost, and kubelet makes a static pod again itself. A Job
+	// counts the deletion as a failure, and may end with it.
 	Replaced bool
 	Ending   bool
 }
@@ -118,7 +119,7 @@ func (d *DeadFilesystemPods) look(ctx context.Context, now time.Time) error {
 		case !pod.Replaced:
 			if !d.told[pod.UID] {
 				d.told[pod.UID] = true
-				d.Logger.Printf("DeadFilesystemPods: pod %s/%s: %s; no controller would replace the pod: delete it and create it again", pod.Namespace, pod.Name, why)
+				d.Logger.Printf("DeadFilesystemPods: pod %s/%s: %s; no controller is sure to replace the pod: delete it, or the Job that has it, and create it again", pod.Namespace, pod.Name, why)
 			}
 		default:
 			if err := d.Pods.Delete(ctx, pod); err != nil {
