@@ -15,7 +15,7 @@ require (
 	github.com/IBM/sarama v1.62.0
 	github.com/Jille/raft-grpc-transport v1.6.1
 	github.com/KimMachineGun/automemlimit v1.0.2
-	github.com/RoaringBitmap/roaring/v2 v2.30.0
+	github.com/RoaringBitmap/roaring/v2 v2.37.0
 	github.com/ThreeDotsLabs/watermill v1.5.3
 	github.com/a-h/templ v0.3.1118
 	github.com/andybalholm/brotli v1.3.0
