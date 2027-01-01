@@ -607,10 +607,18 @@ func TestBodyIsAuthorizedWithCurrentPermissions(t *testing.T) {
 				}
 				req.Body, req.ContentLength = io.NopCloser(hook), int64(len(tc.body))
 				req = mux.SetURLVars(s3_constants.EnsureIdentityHolder(req), map[string]string{"bucket": "b", "object": tc.object})
+				stored := make(map[string]proto.Message)
+				for path, entry := range filer.entries {
+					stored[path] = proto.Clone(entry)
+				}
 				rec := httptest.NewRecorder()
 				s3a.iam.Auth(tc.handler(s3a), tc.action)(rec, req)
 				if revoked {
 					assert.Contains(t, rec.Body.String(), tc.refused)
+					assert.Len(t, filer.entries, len(stored))
+					for path, entry := range stored {
+						assert.True(t, proto.Equal(entry, filer.entries[path]), "%s was changed", path)
+					}
 				} else {
 					assert.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 					assert.Contains(t, rec.Body.String(), tc.done)
