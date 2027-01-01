@@ -68,9 +68,10 @@ func (f *s3VersionFlattener) keepsVersions(dir string, tsNs int64) (bool, error)
 	return hasObjectLock || s3api.GetVersioningStatus(entry) != "" || tsNs/1e9 <= entry.GetAttributes().GetCrtime(), nil
 }
 
-// holdsVersion reports whether entry, in dir, is a version file. A bucket holds none.
+// holdsVersion reports whether entry, in dir, is a version file, as on the S3 read
+// path: one without a stamped id counts by its name. A bucket holds none.
 func (f *s3VersionFlattener) holdsVersion(dir string, entry *filer_pb.Entry) bool {
-	return entry != nil && !entry.IsDirectory && insideVersionsDir(dir) && path.Dir(dir) != f.bucketsPath && isVersionFile(entry)
+	return insideVersionsDir(dir) && path.Dir(dir) != f.bucketsPath && s3api.VersionIdFromEntry(entry) != ""
 }
 
 // latestPointer is the version file a .versions directory names, if it does so
@@ -82,9 +83,10 @@ func latestPointer(dirEntry *filer_pb.Entry) string {
 	return string(dirEntry.Extended[s3_constants.ExtLatestVersionFileNameKey])
 }
 
-// namesVersion reports whether a .versions directory tells what its key holds.
-func namesVersion(dirEntry *filer_pb.Entry) bool {
-	return latestPointer(dirEntry) != "" || string(dirEntry.GetExtended()[s3_constants.ExtNullVersionIsLatestKey]) == "true"
+// namesVersion reports whether the S3 gateway marked entry, a .versions directory
+// or a version file, as such.
+func namesVersion(entry *filer_pb.Entry) bool {
+	return entry != nil && (latestPointer(entry) != "" || string(entry.Extended[s3_constants.ExtNullVersionIsLatestKey]) == "true" || isVersionFile(entry))
 }
 
 // lockFor serializes the handling of one event by the key the flattened mirror
@@ -154,6 +156,11 @@ func (f *s3VersionFlattener) process(resp *filer_pb.SubscribeMetadataResponse) (
 	targetDir := filer_pb.MetadataEventTargetDirectory(resp)
 	// TsNs is the time of the delivery
 	tsNs := cmp.Or(resp.MutationTsNs, resp.TsNs)
+	// An entry without a mark can be an object of a bucket made in the same second,
+	// so its time does not count.
+	if !namesVersion(message.OldEntry) && !namesVersion(message.NewEntry) {
+		tsNs = math.MaxInt64
+	}
 
 	entry := message.NewEntry
 	if entry == nil {
@@ -196,11 +203,6 @@ func (f *s3VersionFlattener) process(resp *filer_pb.SubscribeMetadataResponse) (
 	}
 	if oldVersionsDir == "" && newVersionsDir == "" {
 		return f.processRegularPath(resp, targetDir, message)
-	}
-	// A folder that names no version can be an object of a bucket made in the same
-	// second, so its time does not count.
-	if !namesVersion(message.OldEntry) && !namesVersion(message.NewEntry) {
-		tsNs = math.MaxInt64
 	}
 	// a rename stays in its bucket
 	if kept, err := f.keepsVersions(targetDir, tsNs); !kept {

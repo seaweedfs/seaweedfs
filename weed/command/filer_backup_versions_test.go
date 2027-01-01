@@ -393,6 +393,23 @@ func TestFlattenVersionFileEventRefreshesCurrentVersion(t *testing.T) {
 	require.Same(t, version, rs.created["/b/k"])
 }
 
+// A version stored before versions were stamped with their id has it in its name only.
+func TestFlattenVersionFileWithoutStamp(t *testing.T) {
+	const id = "00000000000000010000000000000000"
+	version := &filer_pb.Entry{Name: "v_" + id}
+	f, rs := newFlattener(map[string]*filer_pb.Entry{
+		"/buckets/b/k.versions":         {Name: "k.versions", IsDirectory: true, Extended: pointerTo(id)},
+		"/buckets/b/k.versions/v_" + id: version,
+	})
+	handled, err := f.process(event("/buckets/b/k.versions", "/buckets/b/k.versions", version, version))
+	require.NoError(t, err)
+	require.True(t, handled)
+	require.Same(t, version, rs.created["/b/k"])
+	handled, err = f.seed("/buckets/b/k.versions", version)
+	require.NoError(t, err)
+	require.True(t, handled)
+}
+
 func TestFlattenExcludedObjectNameIsNotCopiedOrDeleted(t *testing.T) {
 	f, rs := newFlattener(nil)
 	f.excludeFileNames = wildcard.CompileWildcardMatchers("*.tmp")
@@ -712,6 +729,11 @@ func TestFlattenOnlyInBucketsWithVersions(t *testing.T) {
 		})
 	}
 
+	f, _ := newFlattener(map[string]*filer_pb.Entry{"/buckets/b": recreated})
+	handled, err := f.process(event("/buckets/b/k.versions", "", nil, &filer_pb.Entry{Name: "v_00000000000000010000000000000000"}))
+	require.NoError(t, err)
+	require.False(t, handled)
+
 	// An event of an earlier bucket can be delivered after the new one was made.
 	recreated.Attributes.Crtime = 20
 	for _, resp := range []*filer_pb.SubscribeMetadataResponse{
@@ -740,7 +762,7 @@ func TestFlattenOnlyInBucketsWithVersions(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, handled)
 	}
-	handled, err := f.process(event("/buckets/b", "/buckets/b", nil, &filer_pb.Entry{Name: "k"}))
+	handled, err = f.process(event("/buckets/b", "/buckets/b", nil, &filer_pb.Entry{Name: "k"}))
 	require.NoError(t, err)
 	require.False(t, handled)
 	require.Empty(t, rs.created)
