@@ -433,12 +433,16 @@ func (s *IamGrpcServer) PutPolicy(ctx context.Context, req *iam_pb.PutPolicyRequ
 	}
 
 	var policy policy_engine.SubmittedPolicy
-	if err := json.Unmarshal([]byte(req.Content), &policy); err != nil {
-		glog.Errorf("Failed to unmarshal policy %s: %v", req.Name, err)
+	err := json.Unmarshal([]byte(req.Content), &policy)
+	if err == nil {
+		err = policy_engine.ValidatePolicy(&policy.PolicyDocument)
+	}
+	if err != nil {
+		glog.Errorf("Refused policy %s: %v", req.Name, err)
 		return nil, status.Errorf(codes.InvalidArgument, "policy %s: %v", req.Name, err)
 	}
 
-	err := s.credentialManager.PutPolicy(ctx, req.Name, policy.PolicyDocument)
+	err = s.credentialManager.PutPolicy(ctx, req.Name, policy.PolicyDocument)
 	if err != nil {
 		glog.Errorf("Failed to put policy %s: %v", req.Name, err)
 		return nil, err
