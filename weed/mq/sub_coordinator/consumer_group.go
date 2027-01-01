@@ -55,6 +55,12 @@ func (cg *ConsumerGroup) deliverAdjustments() {
 			if !ok {
 				return
 			}
+			select {
+			case <-adjustment.instance.left:
+				glog.V(0).Infof("consumer group instance %s has left", adjustment.consumer)
+				continue
+			default:
+			}
 			if adjustment.isAssign {
 				if conf, err := cg.filerClientAccessor.ReadTopicConfFromFiler(context.Background(), cg.topic); err == nil {
 					for _, assignment := range conf.BrokerPartitionAssignments {
@@ -93,12 +99,6 @@ func (cg *ConsumerGroup) deliverAdjustments() {
 // made for. Nobody reads the responses of a consumer that has left, so it does not
 // wait for that one: the others of the group would get nothing any more.
 func (cg *ConsumerGroup) deliver(adjustment *Adjustment, response *mq_pb.SubscriberToSubCoordinatorResponse) {
-	select {
-	case <-adjustment.instance.left:
-		glog.V(0).Infof("consumer group instance %s has left", adjustment.consumer)
-		return
-	default:
-	}
 	select {
 	case adjustment.instance.ResponseChan <- response:
 		glog.V(0).Infof("send %v to %s", response, adjustment.consumer)
