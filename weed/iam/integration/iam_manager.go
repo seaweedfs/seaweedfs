@@ -65,6 +65,8 @@ type IAMManager struct {
 	initialized          bool
 	runtimePolicyMu      sync.Mutex
 	runtimePolicyNames   map[string]struct{}
+	// configPolicyNames are the policies CreatePolicy stored (see SyncRuntimePolicies)
+	configPolicyNames map[string]struct{}
 }
 
 // SetOIDCProviderAuditSink configures the lifecycle event sink. When nil
@@ -648,19 +650,21 @@ func (m *IAMManager) SetUserStore(store UserStore) {
 	m.userStore = store
 }
 
-// SyncRuntimePolicies keeps zero-config runtime policies available to the
-// in-memory policy engine used by the advanced IAM authorizer.
+// SyncRuntimePolicies makes the policies that the S3 server holds the ones that the
+// policy engine of the advanced IAM authorizer evaluates, with any policy store.
 func (m *IAMManager) SyncRuntimePolicies(ctx context.Context, policies []*iam_pb.Policy) error {
 	if !m.initialized || m.policyEngine == nil {
-		return nil
-	}
-	if m.policyEngine.StoreType() != sts.StoreTypeMemory {
 		return nil
 	}
 
 	desiredPolicies := make(map[string]*policy.PolicyDocument, len(policies))
 	for _, runtimePolicy := range policies {
 		if runtimePolicy == nil || runtimePolicy.Name == "" {
+			continue
+		}
+		// A persistent store keeps the mirrors beside the managed policies. They follow
+		// the bucket (UpdateBucketPolicy), and a loaded copy can be older.
+		if strings.HasPrefix(runtimePolicy.Name, "bucket-policy:") {
 			continue
 		}
 
@@ -684,6 +688,16 @@ func (m *IAMManager) SyncRuntimePolicies(ctx context.Context, policies []*iam_pb
 
 	m.runtimePolicyMu.Lock()
 	defer m.runtimePolicyMu.Unlock()
+
+	// A persistent store outlives this process and can be shared, so it does not get
+	// these. What the IAM config file stored is read from there.
+	if m.policyEngine.StoreType() != sts.StoreTypeMemory {
+		for policyName := range m.configPolicyNames {
+			delete(desiredPolicies, policyName)
+		}
+		m.policyEngine.SetRuntimePolicies(desiredPolicies)
+		return nil
+	}
 
 	filerAddress := m.getFilerAddress()
 	for policyName := range m.runtimePolicyNames {
@@ -1195,13 +1209,22 @@ func (m *IAMManager) addStaticOIDCProvider(provider *oidc.OIDCProvider) {
 	m.staticOIDCProviders[arn] = static
 }
 
-// CreatePolicy creates a new policy
+// CreatePolicy creates a new policy of the IAM config file
 func (m *IAMManager) CreatePolicy(ctx context.Context, filerAddress string, name string, policyDoc *policy.PolicyDocument) error {
 	if !m.initialized {
 		return fmt.Errorf("IAM manager not initialized")
 	}
 
-	return m.policyEngine.AddPolicy(filerAddress, name, policyDoc)
+	if err := m.policyEngine.AddPolicy(filerAddress, name, policyDoc); err != nil {
+		return err
+	}
+	m.runtimePolicyMu.Lock()
+	defer m.runtimePolicyMu.Unlock()
+	if m.configPolicyNames == nil {
+		m.configPolicyNames = make(map[string]struct{})
+	}
+	m.configPolicyNames[name] = struct{}{}
+	return nil
 }
 
 // CreateRole creates a new role with trust policy and attached policies
@@ -1759,14 +1782,21 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 	}
 
 	// Create evaluation context
+	var err error
+	sessionOwners := m.sessionOwners(sessionInfo, request.Principal, sessionRole)
+	if sessionInfo == nil {
+		if sessionOwners, err = m.SessionOwners(ctx, nil, request.Principal); err != nil {
+			return false, err
+		}
+	}
 	evalCtx := &policy.EvaluationContext{
 		Principal:      request.Principal,
 		Action:         request.Action,
 		Resource:       request.Resource,
 		RequestContext: request.RequestContext,
 		OriginalGrants: request.OriginalGrants,
+		SessionOwners:  sessionOwners,
 	}
-	evalCtx.SessionOwners = m.sessionOwners(sessionInfo, request.Principal)
 
 	// Ensure RequestContext exists and populate with principal info
 	if evalCtx.RequestContext == nil {
@@ -1800,7 +1830,6 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 	}
 
 	var baseResult *policy.EvaluationResult
-	var err error
 	// hasManagedSubject is true once we've resolved the principal to a registered
 	// IAM user or role (or the caller has supplied PolicyNames directly). For a
 	// managed subject, "no matching statement" must deny — the DefaultEffect=Allow
@@ -1932,13 +1961,37 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 	return true, nil
 }
 
-// sessionOwners returns the ARNs of the role or the user that a request is made for.
+// SessionOwners returns the ARNs of the role or the user that a request is made for.
 // The principal of an OIDC token that is used as it is, without a session, is its role.
-func (m *IAMManager) sessionOwners(session *sts.SessionInfo, principal string) []string {
-	if session == nil {
-		return m.stsService.RoleARNs(principal)
+func (m *IAMManager) SessionOwners(ctx context.Context, session *sts.SessionInfo, principal string) ([]string, error) {
+	// Claim-based sessions, and others without a role, do not depend on the role store.
+	if len(m.sessionOwners(session, principal, nil)) == 0 {
+		return nil, nil
 	}
-	return m.stsService.SessionOwners(session)
+	rolePrincipal := principal
+	if session != nil {
+		rolePrincipal = session.RoleArn
+	}
+	role, err := m.roleOfPrincipal(ctx, rolePrincipal)
+	if err != nil {
+		return nil, err
+	}
+	return m.sessionOwners(session, principal, role), nil
+}
+
+// sessionOwners is SessionOwners for a request whose role was read already, nil if there
+// is none. The ARN that a role is stored with can name any account, and is one of its names.
+func (m *IAMManager) sessionOwners(session *sts.SessionInfo, principal string, role *RoleDefinition) []string {
+	var owners []string
+	if session == nil {
+		owners = m.stsService.RoleARNs(principal)
+	} else {
+		owners = m.stsService.SessionOwners(session)
+	}
+	if len(owners) > 0 && role != nil && role.RoleArn != "" && !slices.Contains(owners, role.RoleArn) {
+		owners = append(owners, role.RoleArn)
+	}
+	return owners
 }
 
 // setPrincipalContext fills the principal's identity keys (e.g. ${aws:username})
@@ -2043,7 +2096,7 @@ func (m *IAMManager) IsPrincipalActionExplicitlyDenied(ctx context.Context, prin
 		Resource:       resource,
 		RequestContext: requestContext,
 		OriginalGrants: originalGrants,
-		SessionOwners:  m.sessionOwners(sessionInfo, principal),
+		SessionOwners:  m.sessionOwners(sessionInfo, principal, role),
 	}
 
 	// Base policies: the caller's attached identity policies, or for a chained

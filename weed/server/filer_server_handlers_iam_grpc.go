@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
+	"sync"
 
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -29,6 +31,9 @@ type IamGrpcServer struct {
 	adminGuard        *security.Guard
 	oidcProviderStore integration.OIDCProviderStore
 	roleStore         integration.RoleStore
+	// groupMu is held by the RPCs that write groups, from the check of what is stored to the last
+	// write. Nothing done under it may call this service.
+	groupMu sync.Mutex
 }
 
 // NewIamGrpcServer creates a new IAM gRPC server. If adminGuard has no write
@@ -98,6 +103,13 @@ func (s *IamGrpcServer) PutConfiguration(ctx context.Context, req *iam_pb.PutCon
 		return nil, status.Errorf(codes.InvalidArgument, "configuration is nil")
 	}
 
+	s.groupMu.Lock()
+	defer s.groupMu.Unlock()
+	if err := s.clearNewGroups(ctx, req.Configuration.Groups); err != nil {
+		glog.Errorf("Failed to save configuration: %v", err)
+		return nil, err
+	}
+
 	err := s.credentialManager.SaveConfiguration(ctx, req.Configuration)
 	if err != nil {
 		glog.Errorf("Failed to save configuration: %v", err)
@@ -105,6 +117,53 @@ func (s *IamGrpcServer) PutConfiguration(ctx context.Context, req *iam_pb.PutCon
 	}
 
 	return &iam_pb.PutConfigurationResponse{}, nil
+}
+
+// clearNewGroups removes the inline policies that earlier groups left under the names of new
+// groups. It runs before the save, which tells the S3 servers of the groups. A group that is there
+// already keeps its policies. It fails if it cannot tell whether a group with policies is new.
+func (s *IamGrpcServer) clearNewGroups(ctx context.Context, groups []*iam_pb.Group) error {
+	if len(groups) == 0 {
+		return nil
+	}
+	// Loaded before the groups are: a policy that is added later is not a leftover.
+	inline, err := s.credentialManager.LoadAllGroupInlinePolicies(ctx)
+	if err != nil {
+		return fmt.Errorf("load group inline policies: %w", err)
+	}
+	if len(inline) == 0 {
+		return nil
+	}
+	listed, err := s.credentialManager.ListGroups(ctx)
+	if err != nil {
+		return fmt.Errorf("list groups: %w", err)
+	}
+	var names []string
+	for _, g := range groups {
+		name := strings.TrimSpace(g.GetName()) // as the filer store saves it
+		if len(inline[name]) > 0 && !slices.Contains(listed, name) {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	// A group that is not listed can still be in the legacy file.
+	stored, err := s.credentialManager.LoadConfiguration(ctx)
+	if err != nil {
+		return fmt.Errorf("groups %q have inline policies, and whether they are new is unknown: %w", names, err)
+	}
+	for _, name := range names {
+		if slices.ContainsFunc(stored.Groups, func(g *iam_pb.Group) bool { return strings.TrimSpace(g.Name) == name }) {
+			continue
+		}
+		for policyName := range inline[name] {
+			if err := s.credentialManager.DeleteGroupInlinePolicy(ctx, name, policyName); err != nil {
+				return fmt.Errorf("remove inline policy %s of an earlier group %s: %w", policyName, name, err)
+			}
+		}
+	}
+	return nil
 }
 
 //////////////////////////////////////////////////
@@ -228,6 +287,8 @@ func (s *IamGrpcServer) DeleteUser(ctx context.Context, req *iam_pb.DeleteUserRe
 // their Deny statements. If the cleanup fails, a retry finds no record and finishes the cleanup.
 // A static identity stays active under its name, so it keeps them.
 func (s *IamGrpcServer) deleteUserAndReferences(ctx context.Context, username string) error {
+	s.groupMu.Lock()
+	defer s.groupMu.Unlock()
 	deleteErr := s.credentialManager.DeleteUser(ctx, username)
 	if deleteErr != nil && !errors.Is(deleteErr, credential.ErrUserNotFound) {
 		return deleteErr

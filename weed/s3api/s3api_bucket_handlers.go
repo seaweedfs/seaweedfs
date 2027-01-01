@@ -34,6 +34,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // A bucket creation lists collections. The RPC carried no deadline, so a
@@ -255,6 +257,11 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 	// Check if bucket already exists and handle ownership/settings
 	// Get authenticated identity from context (secure, cannot be spoofed)
 	currentIdentityId := s3_constants.GetIdentityNameFromContext(r)
+
+	if _, errCode := putObjectACLValue(r, nil, s3_constants.AmzCannedAcl); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
 
 	// Parse any requested bucket ACL (canned ACL or grant headers) up front so it
 	// can be validated, persisted on creation, and factored into the already-exists
@@ -576,9 +583,30 @@ func (s3a *S3ApiServer) DeleteBucketHandler(w http.ResponseWriter, r *http.Reque
 	}
 	// The filer resolves and drops the bucket's collection inside the delete;
 	// it keeps a shared one rather than risk another bucket's volumes.
-	err := s3a.rm(r.Context(), s3a.option.BucketsPath, bucket, false, true)
+	holdsLockedObject := false
+	err := retryFilerOp(r.Context(), "rm bucket "+bucket, func() error {
+		return s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+			_, err := filer_pb.DoRemoveRequest(r.Context(), client, &filer_pb.DeleteEntryRequest{
+				Directory:            s3a.option.BucketsPath,
+				Name:                 bucket,
+				IsRecursive:          true,
+				IgnoreRecursiveError: true,
+				// one can be stored behind the checks above
+				RefuseObjectLocked: true,
+			})
+			if holdsLockedObject = status.Code(err) == codes.FailedPrecondition; holdsLockedObject {
+				return nil // an answer: neither sent again nor to another filer
+			}
+			return err
+		})
+	})
 	if err != nil {
+		glog.Errorf("DeleteBucketHandler: delete bucket %s: %v", bucket, err)
 		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+		return
+	}
+	if holdsLockedObject {
+		s3err.WriteErrorResponse(w, r, s3err.ErrBucketNotEmpty)
 		return
 	}
 

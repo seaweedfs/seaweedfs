@@ -192,6 +192,23 @@ func TestSubresourceValueWithNewlineRejected(t *testing.T) {
 	assert.False(t, hasAmbiguousSubresource(req.URL.Query()), "an object key may hold a newline")
 }
 
+// mux finds the subresource in a query that url.ParseQuery gives up on.
+func TestSubresourceInUnparsableQueryRejected(t *testing.T) {
+	root, _ := newSubresourceTestRouter(t)
+	for _, target := range []string{
+		"PUT /bucket?lifecycle", "PUT /bucket?encryption", "PUT /bucket?acl", "GET /bucket?policy", "GET /bucket?versions",
+		"GET /bucket/key?tagging", "PUT /bucket/key?retention", "DELETE /bucket/key?uploadId=x",
+	} {
+		method, url, _ := strings.Cut(target, " ")
+		for _, suffix := range []string{strings.Repeat("&", 10000), "&x=%zz"} {
+			rec := httptest.NewRecorder()
+			root.ServeHTTP(rec, httptest.NewRequest(method, url+suffix, nil))
+			assert.Equal(t, http.StatusBadRequest, rec.Code, "%s%.10s", target, suffix)
+			assert.Contains(t, rec.Body.String(), "<Code>InvalidRequest</Code>", "%s%.10s", target, suffix)
+		}
+	}
+}
+
 // mux matches Queries() on the raw query, splitting pairs on ';', before any
 // router middleware runs, while handlers and the IAM resolver read the escaped
 // query. The server escapes ahead of the router so both see one operation.

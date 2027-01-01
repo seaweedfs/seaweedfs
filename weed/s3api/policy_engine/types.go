@@ -395,9 +395,6 @@ func (p *SubmittedPolicy) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// iamOnlyOperators are applied by the IAM integration only, and not with IfExists.
-var iamOnlyOperators = strings.NewReplacer("StringLikeIgnoreCase", "StringLike", "StringNotLikeIgnoreCase", "StringNotLike")
-
 // refuseNeverMatching is not a part of ValidatePolicy: that is for stored policies
 // too, which would be left out with their other statements.
 func refuseNeverMatching(stmt *PolicyStatement) error {
@@ -414,12 +411,8 @@ func refuseNeverMatching(stmt *PolicyStatement) error {
 		}
 	}
 	for operator := range stmt.Condition {
-		base, ifExists := CutIfExists(operator)
-		if !ifExists {
-			base = iamOnlyOperators.Replace(base)
-		}
-		if _, err := GetConditionEvaluator(base); err != nil {
-			return fmt.Errorf("unsupported condition operator: %s", operator)
+		if err := CheckOperator(operator); err != nil {
+			return err
 		}
 	}
 	return nil

@@ -58,6 +58,9 @@ func (iam *IdentityAccessManagement) reqSignatureV4Verify(r *http.Request) (*Ide
 	if errCode != s3err.ErrNone {
 		return identity, errCode
 	}
+	if signedHash, _ := decodeContentSha256(authInfo.HashedPayload); signedHash == nil {
+		s3_constants.RecordUnsignedBody(r.Context())
+	}
 	return identity, bindSignedPayload(r, authInfo.HashedPayload)
 }
 
@@ -349,6 +352,14 @@ func (iam *IdentityAccessManagement) verifyV4Signature(r *http.Request, shouldCh
 		return nil, nil, "", nil, errCode
 	}
 
+	// 5b. Clients send this one to every catalog, so it is ignored unless signed, not refused.
+	if _, sent := r.Header[s3_constants.IcebergAccessDelegation]; sent && !slices.ContainsFunc(authInfo.SignedHeaders, func(name string) bool {
+		return http.CanonicalHeaderKey(name) == s3_constants.IcebergAccessDelegation
+	}) {
+		glog.V(2).Infof("%s %s: ignore %s, which is not in SignedHeaders", r.Method, r.URL.Path, s3_constants.IcebergAccessDelegation)
+		r.Header.Del(s3_constants.IcebergAccessDelegation)
+	}
+
 	// 6. Get the query string for the canonical request
 	queryStr := getCanonicalQueryString(r, authInfo.IsPresigned)
 
@@ -585,8 +596,13 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 			claims["is_admin"] = true
 		}
 	}
-	if integration, ok := iam.iamIntegration.(*S3IAMIntegration); ok {
-		claims[s3_constants.SessionOwnersClaim] = integration.stsService.SessionOwners(sessionInfo)
+	if integration, ok := iam.iamIntegration.(*S3IAMIntegration); ok && integration.iamManager != nil {
+		owners, err := integration.iamManager.SessionOwners(ctx, sessionInfo, sessionInfo.Principal)
+		if err != nil {
+			glog.Errorf("STS session %s: %v", sessionInfo.SessionId, err)
+			return nil, nil, s3err.ErrInternalError
+		}
+		claims[s3_constants.SessionOwnersClaim] = owners
 	}
 	// The session's user is the one it was issued to, never a claim the
 	// identity provider forwarded.

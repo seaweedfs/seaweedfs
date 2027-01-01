@@ -65,6 +65,7 @@ const (
 	SeaweedFSUploadHeaders           = "X-Seaweedfs-Upload-Headers" // of CreateMultipartUpload, for the policies on its parts
 	SeaweedFSExtract                 = "X-Seaweedfs-Extract"
 	SeaweedFSExtractedCount          = "X-Seaweedfs-Extracted-Count"
+	IcebergAccessDelegation          = "X-Iceberg-Access-Delegation"
 	AmzMetaSnowballAutoExtract       = "X-Amz-Meta-Snowball-Auto-Extract"
 	AmzMetaSnowballPrefix            = "X-Amz-Meta-Minio-Snowball-Prefix"
 	AmzMetaSnowballIgnoreDirs        = "X-Amz-Meta-Minio-Snowball-Ignore-Dirs"
@@ -436,6 +437,7 @@ type identityHolder struct {
 	accessKeyId      atomic.Pointer[string]
 	storedCredential atomic.Pointer[storedCredential]
 	credentialExpiry atomic.Int64
+	unsignedBody     atomic.Bool
 }
 
 // storedCredential is the stored-identity credential a request authenticated
@@ -676,6 +678,19 @@ func RecordCredentialExpiration(ctx context.Context, expiresAtUnix int64) {
 	if h, ok := ctx.Value(contextKeyIdentityHolder).(*identityHolder); ok && h != nil {
 		h.credentialExpiry.Store(expiresAtUnix)
 	}
+}
+
+// RecordUnsignedBody notes that the request's signature does not cover its body.
+func RecordUnsignedBody(ctx context.Context) {
+	if h, ok := ctx.Value(contextKeyIdentityHolder).(*identityHolder); ok && h != nil {
+		h.unsignedBody.Store(true)
+	}
+}
+
+// IsBodyUnsigned reports what RecordUnsignedBody noted.
+func IsBodyUnsigned(ctx context.Context) bool {
+	h, ok := ctx.Value(contextKeyIdentityHolder).(*identityHolder)
+	return ok && h != nil && h.unsignedBody.Load()
 }
 
 // CredentialExpirationFromContext returns the Unix second the request's
