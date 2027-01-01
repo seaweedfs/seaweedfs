@@ -46,7 +46,7 @@ const (
 )
 
 // changeStored runs change once at the given moment, with the entries of filer locked,
-// and returns the body to send. At the commit the write is routed to its owner.
+// and returns the body to send. At the commit no lock of the gateway helps any more.
 func changeStored(s3a *S3ApiServer, filer *ambiguousPutFiler, moment, payload string, routed bool, change func()) io.Reader {
 	if routed {
 		s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, s3a.option.Filers[0])
@@ -73,6 +73,7 @@ func changeStored(s3a *S3ApiServer, filer *ambiguousPutFiler, moment, payload st
 		}
 	case atCommit:
 		filer.txnCheck = func(*filer_pb.ObjectTransactionRequest) { once.Do(change) }
+		filer.beforeCreate = func() { once.Do(change) }
 	}
 	return strings.NewReader(payload)
 }
@@ -132,10 +133,12 @@ func TestPutObjectKeepsObjectLockedMeanwhile(t *testing.T) {
 		{object: "o", moment: duringBody, want: s3err.ErrOperationAborted},
 		{object: "o", moment: duringBody, routed: true, want: s3err.ErrOperationAborted},
 		{object: "o", moment: atWriteLock, want: s3err.ErrOperationAborted},
+		{object: "o", moment: atCommit, want: s3err.ErrOperationAborted},
 		{object: "o", moment: atCommit, routed: true, want: s3err.ErrOperationAborted},
 		{object: "o", moment: atCommit, ifMatch: "*", routed: true, want: s3err.ErrOperationAborted},
 		{versioning: s3_constants.VersioningSuspended, object: "o", moment: duringBody, want: s3err.ErrOperationAborted},
 		{versioning: s3_constants.VersioningSuspended, object: "o", moment: duringBody, routed: true, want: s3err.ErrOperationAborted},
+		{versioning: s3_constants.VersioningSuspended, object: "o", moment: atCommit, want: s3err.ErrOperationAborted},
 		{versioning: s3_constants.VersioningSuspended, object: "o", moment: atCommit, routed: true, want: s3err.ErrOperationAborted},
 		{versioning: s3_constants.VersioningSuspended, object: "o", moment: atCommit, ifMatch: "*", routed: true, want: s3err.ErrOperationAborted},
 		{object: "o/", moment: duringBody, want: s3err.ErrAccessDenied},
@@ -199,14 +202,21 @@ func TestPutObjectIsDecidedOnTheTagsItReplaces(t *testing.T) {
 		{object: "o", moment: duringBody},
 		{object: "o", moment: duringBody, routed: true},
 		{object: "o", moment: atWriteLock},
+		{object: "o", moment: atCommit},
 		{object: "o", moment: atCommit, routed: true},
 		{versioning: s3_constants.VersioningSuspended, object: "o", moment: duringBody},
 		{versioning: s3_constants.VersioningSuspended, object: "o", moment: duringBody, routed: true},
+		{versioning: s3_constants.VersioningSuspended, object: "o", moment: atCommit},
 		{versioning: s3_constants.VersioningSuspended, object: "o", moment: atCommit, routed: true},
 		{versioning: s3_constants.VersioningEnabled, object: "o", moment: duringBody},
 		{versioning: s3_constants.VersioningEnabled, object: "o", moment: duringBody, routed: true},
+		{versioning: s3_constants.VersioningEnabled, object: "o", moment: atCommit},
+		{versioning: s3_constants.VersioningEnabled, object: "o", moment: atCommit, routed: true},
 		{object: "o/", moment: duringBody},
 		{object: "o/", moment: atWriteLock},
+		{object: "o/", moment: atCommit},
+		{versioning: s3_constants.VersioningSuspended, object: "o/", moment: atCommit},
+		{versioning: s3_constants.VersioningEnabled, object: "o/", moment: atCommit},
 	} {
 		for _, existed := range []bool{true, false} {
 			for _, denied := range []bool{true, false} {
@@ -243,7 +253,7 @@ func TestPutObjectIsDecidedOnTheTagsItReplaces(t *testing.T) {
 						return
 					}
 					require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
-					if tt.versioning != s3_constants.VersioningEnabled {
+					if tt.versioning != s3_constants.VersioningEnabled || tt.object == "o/" {
 						require.NotContains(t, filer.entry("/buckets/b/o").Extended, s3_constants.AmzObjectTaggingPrefix+"unrelated")
 					}
 				})
@@ -284,6 +294,143 @@ func TestPutObjectStopsWhenObjectKeepsChanging(t *testing.T) {
 	requireS3Error(t, rr, s3err.ErrServiceUnavailable)
 	require.Equal(t, replaceAttempts, filer.txnCount)
 	require.Equal(t, "original", string(filer.entry("/buckets/b/o").Content))
+}
+
+// storeVersion stores a version of the object at key and makes it the latest.
+func storeVersion(filer *ambiguousPutFiler, key, versionId string, tags ...string) (path string) {
+	version := storedObjectEntry("v_" + versionId)
+	version.Extended = map[string][]byte{s3_constants.ExtVersionIdKey: []byte(versionId)}
+	for _, tag := range tags {
+		version.Extended[s3_constants.AmzObjectTaggingPrefix+tag] = []byte("true")
+	}
+	folder := key + s3_constants.VersionsFolder
+	filer.entries[folder] = &filer_pb.Entry{Name: folder[strings.LastIndex(folder, "/")+1:], IsDirectory: true, Attributes: &filer_pb.FuseAttributes{},
+		Extended: map[string][]byte{
+			s3_constants.ExtLatestVersionIdKey:       []byte(versionId),
+			s3_constants.ExtLatestVersionFileNameKey: []byte(version.Name),
+		}}
+	filer.entries[folder+"/"+version.Name] = version
+	return folder + "/" + version.Name
+}
+
+// The tags are those of the latest version, which is not the entry that the write
+// stores or replaces. They change in the last moment, also when the version has the
+// tags of the decision and another one becomes the latest.
+func TestWriteIsDecidedOnTheTagsOfTheLatestVersion(t *testing.T) {
+	first, second := generateVersionId(true), generateVersionId(true)
+	if compareVersionIds(first, second) < 0 {
+		first, second = second, first
+	}
+	for _, versioning := range []string{s3_constants.VersioningEnabled, s3_constants.VersioningSuspended} {
+		for _, write := range []string{"put", "copy", "marker"} {
+			for _, routed := range []bool{true, false} {
+				for _, tt := range []struct {
+					name   string
+					change func(filer *ambiguousPutFiler, key, version string)
+					denied bool
+				}{
+					{"tag", func(filer *ambiguousPutFiler, _, version string) {
+						filer.entries[version].Extended[s3_constants.AmzObjectTaggingPrefix+"protected"] = []byte("true")
+					}, true},
+					{"unrelated tag", func(filer *ambiguousPutFiler, _, version string) {
+						filer.entries[version].Extended[s3_constants.AmzObjectTaggingPrefix+"unrelated"] = []byte("true")
+					}, false},
+					{"new version", func(filer *ambiguousPutFiler, key, _ string) { storeVersion(filer, key, second, "protected") }, true},
+				} {
+					t.Run(fmt.Sprintf("%s %s %s routed=%v", versioning, write, tt.name, routed), func(t *testing.T) {
+						bucket, object, key := "b", "o", "/buckets/b/o"
+						s3a, stamping := tagDenyServer(t, versioning, "s3:PutObject")
+						filer := stamping.ambiguousPutFiler
+						r := putBodyRequest("o", strings.NewReader("update"), len("update"))
+						handler := s3a.PutObjectHandler
+						switch write {
+						case "marker":
+							object, key = "o/", "/buckets/b/o/"
+							r = putBodyRequest(object, strings.NewReader("update"), len("update"))
+							filer.entries["/buckets/b/o"] = &filer_pb.Entry{Name: "o", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}
+						case "copy":
+							bucket, object, key = keepAliveDst, keepAliveObject, "/buckets/"+keepAliveDst+"/"+keepAliveObject
+							filer = &ambiguousPutFiler{volume: startFakeVolumeServer(t), entries: map[string]*filer_pb.Entry{}, apply: true}
+							s3a, _ = replacingCopyServer(t, filer)
+							s3a.policyEngine = NewBucketPolicyEngine()
+							require.NoError(t, s3a.policyEngine.engine.SetBucketPolicy(bucket, `{"Version":"2012-10-17","Statement":[{
+								"Effect":"Deny","Principal":"*","Action":"s3:PutObject","Resource":"arn:aws:s3:::`+bucket+`/*",
+								"Condition":{"StringEquals":{"s3:ExistingObjectTag/protected":"true"}}}]}`))
+							s3a.bucketConfigCache.Set(bucket, &BucketConfig{Name: bucket, Versioning: versioning})
+							r, handler = copyObjectRequest("/"+keepAliveSrc+"/"+keepAliveObject), s3a.CopyObjectHandler
+						}
+						version := storeVersion(filer, key, first)
+						var changed map[string]*filer_pb.Entry
+						changeStored(s3a, filer, atCommit, "", routed, func() {
+							tt.change(filer, key, version)
+							changed = map[string]*filer_pb.Entry{}
+							for path, entry := range filer.entries {
+								changed[path] = proto.Clone(entry).(*filer_pb.Entry)
+							}
+						})
+						s3a.newObjectWriteLock = func(string, string) (objectWriteLock, error) { return noopObjectWriteLock{}, nil }
+						rr := httptest.NewRecorder()
+
+						handler(rr, asTagDenyWriter(r))
+
+						require.NotNil(t, changed, "the version never changed")
+						if !tt.denied {
+							require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+							latest, err := s3a.resolveObjectEntry(bucket, object, "")
+							require.NoError(t, err)
+							require.NotContains(t, latest.Extended, s3_constants.AmzObjectTaggingPrefix+"unrelated")
+							return
+						}
+						requireS3Error(t, rr, s3err.ErrAccessDenied)
+						filer.mu.Lock()
+						defer filer.mu.Unlock()
+						require.Len(t, filer.entries, len(changed))
+						for path, entry := range changed {
+							require.True(t, proto.Equal(entry, filer.entries[path]), path)
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+// Where a folder of versions names none of them as the latest, and there is no null
+// version, the filer cannot tell which entry is the object.
+func TestPutObjectWithoutALatestVersion(t *testing.T) {
+	for _, versioning := range []string{s3_constants.VersioningEnabled, s3_constants.VersioningSuspended} {
+		for _, routed := range []bool{true, false} {
+			for _, tt := range []struct {
+				ifNoneMatch string
+				protected   bool
+				want        s3err.ErrorCode
+			}{{"", true, s3err.ErrAccessDenied}, {"", false, s3err.ErrNone}, {"*", true, s3err.ErrAccessDenied}, {"*", false, s3err.ErrNone}} {
+				t.Run(fmt.Sprintf("%s routed=%v if-none-match=%s protected=%v", versioning, routed, tt.ifNoneMatch, tt.protected), func(t *testing.T) {
+					s3a, filer := tagDenyServer(t, versioning, "s3:PutObject")
+					filer.entries["/buckets/b/o.versions"] = &filer_pb.Entry{Name: "o.versions", IsDirectory: true,
+						Attributes: &filer_pb.FuseAttributes{Mtime: time.Now().Unix()}, Extended: map[string][]byte{"kept": []byte("true")}}
+					body := changeStored(s3a, filer.ambiguousPutFiler, atCommit, "update", routed, func() {
+						if tt.protected {
+							storeVersion(filer.ambiguousPutFiler, "/buckets/b/o", generateVersionId(true), "protected")
+						}
+					})
+					r := putBodyRequest("o", body, len("update"))
+					if tt.ifNoneMatch != "" {
+						r.Header.Set(s3_constants.IfNoneMatch, tt.ifNoneMatch)
+					}
+					rr := httptest.NewRecorder()
+
+					s3a.PutObjectHandler(rr, asTagDenyWriter(r))
+
+					if tt.want != s3err.ErrNone {
+						requireS3Error(t, rr, tt.want)
+					} else {
+						require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+					}
+				})
+			}
+		}
+	}
 }
 
 // A form upload names its key in the form only.
@@ -368,7 +515,7 @@ func replacingCopyServer(t *testing.T, filer *ambiguousPutFiler) (*S3ApiServer, 
 }
 
 func TestCopyObjectKeepsDestinationChangedMeanwhile(t *testing.T) {
-	const duringCopy = "during the copy"
+	const duringCopy, atCommitOnly = "during the copy", "at the commit without an owner"
 	dstKey := "/buckets/" + keepAliveDst + "/" + keepAliveObject
 	lock := func(s3a *S3ApiServer, filer *ambiguousPutFiler) {
 		putUnderObjectLock(s3a, filer, keepAliveDst, keepAliveObject)
@@ -377,7 +524,7 @@ func TestCopyObjectKeepsDestinationChangedMeanwhile(t *testing.T) {
 		filer.entries[dstKey].Extended = map[string][]byte{s3_constants.AmzObjectTaggingPrefix + "protected": []byte("true")}
 	}
 	for _, versioning := range []string{"", s3_constants.VersioningSuspended} {
-		for _, moment := range []string{duringCopy, atCommit} {
+		for _, moment := range []string{duringCopy, atCommit, atCommitOnly} {
 			for _, ifMatch := range []string{"", "*"} {
 				for name, tt := range map[string]struct {
 					change func(*S3ApiServer, *ambiguousPutFiler)
@@ -401,7 +548,7 @@ func TestCopyObjectKeepsDestinationChangedMeanwhile(t *testing.T) {
 							tt.change(s3a, filer)
 							kept = proto.Clone(filer.entries[dstKey]).(*filer_pb.Entry)
 						}
-						changeStored(s3a, filer, moment, "", moment == atCommit, change)
+						changeStored(s3a, filer, strings.TrimSuffix(moment, " without an owner"), "", moment == atCommit, change)
 						if versioning == s3_constants.VersioningSuspended {
 							s3a.newObjectWriteLock = func(string, string) (objectWriteLock, error) { return noopObjectWriteLock{}, nil }
 						}
@@ -458,6 +605,55 @@ func TestCopyObjectRetriesChangedDestination(t *testing.T) {
 			require.Len(t, filer.entries[dstKey].Chunks, 2)
 		}
 	}
+}
+
+// A copy answers as a PUT does when its destination changes before every commit.
+func TestCopyObjectStopsWhenDestinationKeepsChanging(t *testing.T) {
+	for _, routed := range []bool{true, false} {
+		filer := &ambiguousPutFiler{volume: startFakeVolumeServer(t), entries: map[string]*filer_pb.Entry{}, apply: true}
+		s3a, _ := replacingCopyServer(t, filer)
+		dstKey := "/buckets/" + keepAliveDst + "/" + keepAliveObject
+		filer.entries[dstKey] = storedObjectEntry(keepAliveObject)
+		changeStored(s3a, filer, "", "", routed, nil)
+		attempts := 0
+		change := func() {
+			attempts++
+			filer.entries[dstKey].Attributes.Mtime++
+			filer.entries[dstKey].Extended = lockAttributes()
+		}
+		filer.txnCheck = func(*filer_pb.ObjectTransactionRequest) { change() }
+		filer.beforeCreate = change
+		r := copyObjectRequest("/" + keepAliveSrc + "/" + keepAliveObject)
+		r.Header.Set(s3_constants.IfMatch, "*")
+		rr := httptest.NewRecorder()
+
+		s3a.CopyObjectHandler(rr, r)
+
+		requireS3Error(t, rr, s3err.ErrServiceUnavailable)
+		require.Equal(t, replaceAttempts, attempts)
+		require.Equal(t, "original", string(filer.entries[dstKey].Content))
+	}
+}
+
+// Without an owner too, a copy of an object onto itself keeps what was stored since
+// it was read.
+func TestSelfCopyKeepsObjectChangedAtCommit(t *testing.T) {
+	s3a, filer := tagDenyServer(t, "", "s3:PutObject")
+	filer.entries["/buckets/b/o"] = storedObjectEntry("o")
+	var kept *filer_pb.Entry
+	changeStored(s3a, filer.ambiguousPutFiler, atCommit, "", false, func() {
+		filer.entries["/buckets/b/o"].Extended = map[string][]byte{s3_constants.AmzObjectTaggingPrefix + "protected": []byte("true")}
+		kept = proto.Clone(filer.entries["/buckets/b/o"]).(*filer_pb.Entry)
+	})
+	r := putBodyRequest("o", nil, 0)
+	r.Header.Set("X-Amz-Copy-Source", "/b/o")
+	r.Header.Set(s3_constants.AmzUserMetaDirective, DirectiveReplace)
+	rr := httptest.NewRecorder()
+
+	s3a.CopyObjectHandler(rr, asTagDenyWriter(r))
+
+	requireS3Error(t, rr, s3err.ErrAccessDenied)
+	requireEntryKept(t, filer.ambiguousPutFiler, "/buckets/b/o", kept)
 }
 
 // Neither a copy of an object onto itself nor a rename sends data, and both can wait

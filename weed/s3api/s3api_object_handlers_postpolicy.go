@@ -262,7 +262,7 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 	case isDirectoryMarker:
 		var tagSet map[string]string
 		if tagSet, errCode = validatePutHeaders(r); errCode == s3err.ErrNone {
-			etag, errCode, sseMetadata = s3a.putDirectoryMarker(r, bucket, object, fileBody, tagSet, objectLockEnabled)
+			etag, errCode, sseMetadata = s3a.putDirectoryMarker(r, bucket, object, fileBody, tagSet)
 		}
 	case versioningState == s3_constants.VersioningEnabled:
 		versionId, etag, errCode, sseMetadata = s3a.putVersionedObject(r, bucket, object, fileBody, contentType)

@@ -112,13 +112,7 @@ func (s3a *S3ApiServer) copyToDirectoryMarker(w http.ResponseWriter, r, dstPolic
 			put.Header.Set(s3_constants.AmzChecksumAlgorithm, name)
 		}
 	}
-	objectLockEnabled, err := s3a.isObjectLockEnabled(bucket)
-	if err != nil {
-		glog.Errorf("CopyObjectHandler: object lock state for bucket %s: %v", bucket, err)
-		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
-		return
-	}
-	etag, errCode, sseMetadata := s3a.putDirectoryMarker(put, bucket, object, &body, tagSet, objectLockEnabled)
+	etag, errCode, sseMetadata := s3a.putDirectoryMarker(put, bucket, object, &body, tagSet)
 	if errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
