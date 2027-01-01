@@ -131,12 +131,16 @@ func TestAPrimaryWhoseDiskFailedStepsDown(t *testing.T) {
 // A supporting replica whose disk failed is not a replica to promote.
 func TestAReplicaWhoseDiskFailedIsNotReadyForPromotion(t *testing.T) {
 	h, store, _, _ := hostOverAStore(t)
-	h.SetProbeRoleSource(func() (bool, bool) { return true, false }) // its own view: ready
+	status := NewStatusServer(h.view)
+	h.SetProbeRoleSource(status.ProbeRoles)
+	primary := selfFact(2)
+	primary.ReplicaId, primary.ServerId = "rA", "another-server"
+	h.applyFixtureFact(primary)
 	if err := h.fenceSelf(selfRoleReplica, 2); err != nil {
 		t.Fatal(err)
 	}
-	if s := reportSlot(t, h); !h.probeAnswer(1).GetReplicaReady() || !s.Eligible {
-		t.Fatalf("before the error: probe %v, slot %v; want a replica that is ready", h.probeAnswer(1), s)
+	if s, role := reportSlot(t, h), status.statusProjection().ReplicationRole; !h.probeAnswer(1).GetReplicaReady() || !s.Eligible || role != ReplicationRoleReady {
+		t.Fatalf("before the error: probe %v, slot %v, role %s; want a replica that is ready", h.probeAnswer(1), s, role)
 	}
 	store.FailWALWritesForTest(errDisk)
 	if _, err := store.Write(0, make([]byte, 4096)); !errors.Is(err, errDisk) {
@@ -144,5 +148,9 @@ func TestAReplicaWhoseDiskFailedIsNotReadyForPromotion(t *testing.T) {
 	}
 	if s := reportSlot(t, h); h.probeAnswer(2).GetReplicaReady() || s.Eligible || s.UnhealthyReason != UnhealthyIOError {
 		t.Errorf("after the error: ready %t, eligible %t, reason %q; want not ready, not eligible, %s", h.probeAnswer(2).GetReplicaReady(), s.Eligible, s.UnhealthyReason, UnhealthyIOError)
+	}
+	// An operator who looks for a replacement reads the status, not the probe.
+	if role := status.statusProjection().ReplicationRole; role != ReplicationRoleNotReady {
+		t.Errorf("status after the error: role %s, want %s", role, ReplicationRoleNotReady)
 	}
 }

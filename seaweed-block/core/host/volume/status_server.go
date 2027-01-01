@@ -758,6 +758,8 @@ func (s *StatusServer) authorityProjection() StatusProjection {
 	case superseded:
 		authorityRole = AuthorityRoleSuperseded
 		replicationRole = ReplicationRoleNotReady
+	case supportingReady && s.view.storeStopped() != "": // its engine state is from before the disk error
+		replicationRole = ReplicationRoleNotReady
 	case ep.Mode == engine.ModeRecovering:
 		replicationRole = ReplicationRoleRecovering
 	case ep.Mode == engine.ModeHealthy && supportingReady:
