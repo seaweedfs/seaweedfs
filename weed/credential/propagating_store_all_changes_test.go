@@ -356,3 +356,22 @@ func TestAChangeReachesTheS3ServersWhenTheClientLeaves(t *testing.T) {
 	require.NoError(t, s.DeleteUser(ctx, "alice"))
 	cache.checkUpToDate(t, "DeleteUser")
 }
+
+// nilRefusingStore refuses a record that is missing, as the Postgres store does.
+type nilRefusingStore struct{ credential.CredentialStore }
+
+func (nilRefusingStore) GetServiceAccount(context.Context, string) (*iam_pb.ServiceAccount, error) {
+	return nil, credential.ErrServiceAccountNotFound
+}
+
+func (nilRefusingStore) UpdateServiceAccount(_ context.Context, _ string, sa *iam_pb.ServiceAccount) error {
+	if sa == nil {
+		return errors.New("service account is nil")
+	}
+	return nil
+}
+
+func TestTheStoreRefusesAMissingRecord(t *testing.T) {
+	store := credential.NewPropagatingCredentialStore(nilRefusingStore{}, nil, nil)
+	require.ErrorContains(t, store.UpdateServiceAccount(t.Context(), "sa", nil), "is nil")
+}

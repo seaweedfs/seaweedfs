@@ -281,11 +281,11 @@ func (s *PropagatingCredentialStore) SaveConfiguration(ctx context.Context, conf
 }
 
 func (s *PropagatingCredentialStore) CreateUser(ctx context.Context, identity *iam_pb.Identity) error {
-	glog.V(4).Infof("IAM: PropagatingCredentialStore.CreateUser %s", identity.Name)
+	glog.V(4).Infof("IAM: PropagatingCredentialStore.CreateUser %s", identity.GetName())
 	if err := s.CredentialStore.CreateUser(ctx, identity); err != nil {
 		return err
 	}
-	s.propagateUsers(ctx, false, identity.Name)
+	s.propagateUsers(ctx, false, identity.GetName())
 	return nil
 }
 
@@ -294,7 +294,7 @@ func (s *PropagatingCredentialStore) UpdateUser(ctx context.Context, username st
 	if err := s.CredentialStore.UpdateUser(ctx, username, identity); err != nil {
 		return err
 	}
-	s.propagateUsers(ctx, false, identity.Name, username)
+	s.propagateUsers(ctx, false, identity.GetName(), username)
 	return nil
 }
 
@@ -595,17 +595,17 @@ func (s *PropagatingCredentialStore) UpdatePolicy(ctx context.Context, name stri
 }
 
 func (s *PropagatingCredentialStore) CreateServiceAccount(ctx context.Context, sa *iam_pb.ServiceAccount) error {
-	glog.V(4).Infof("IAM: PropagatingCredentialStore.CreateServiceAccount %s (parent: %s)", sa.Id, sa.ParentUser)
+	glog.V(4).Infof("IAM: PropagatingCredentialStore.CreateServiceAccount %s (parent: %s)", sa.GetId(), sa.GetParentUser())
 	if err := s.CredentialStore.CreateServiceAccount(ctx, sa); err != nil {
 		return err
 	}
-	s.propagateUsers(ctx, false, sa.ParentUser)
+	s.propagateUsers(ctx, false, sa.GetParentUser())
 	return nil
 }
 
 func (s *PropagatingCredentialStore) UpdateServiceAccount(ctx context.Context, id string, sa *iam_pb.ServiceAccount) error {
 	// The one that it belongs to until now loses its key.
-	parents := append(s.parentsOfServiceAccount(ctx, id), sa.ParentUser)
+	parents := append(s.parentsOfServiceAccount(ctx, id), sa.GetParentUser())
 	if err := s.CredentialStore.UpdateServiceAccount(ctx, id, sa); err != nil {
 		return err
 	}
@@ -618,7 +618,7 @@ func (s *PropagatingCredentialStore) UpdateServiceAccount(ctx context.Context, i
 func (s *PropagatingCredentialStore) parentsOfServiceAccount(ctx context.Context, id string) []string {
 	sa, err := s.CredentialStore.GetServiceAccount(ctx, id)
 	if err == nil {
-		return []string{sa.ParentUser}
+		return []string{sa.GetParentUser()}
 	}
 	if errors.Is(err, ErrServiceAccountNotFound) || ValidateServiceAccountId(id) != nil {
 		return nil
@@ -637,12 +637,12 @@ func (s *PropagatingCredentialStore) DeleteServiceAccount(ctx context.Context, i
 
 func (s *PropagatingCredentialStore) CreateGroup(ctx context.Context, group *iam_pb.Group) error {
 	if group != nil {
-		glog.V(4).Infof("IAM: PropagatingCredentialStore.CreateGroup %s", group.Name)
+		glog.V(4).Infof("IAM: PropagatingCredentialStore.CreateGroup %s", group.GetName())
 	}
 	if err := s.CredentialStore.CreateGroup(ctx, group); err != nil {
 		return err
 	}
-	s.propagateGroup(ctx, false, group.Name)
+	s.propagateGroup(ctx, false, group.GetName())
 	return nil
 }
 
@@ -665,12 +665,12 @@ func (s *PropagatingCredentialStore) ListGroups(ctx context.Context) ([]string, 
 
 func (s *PropagatingCredentialStore) UpdateGroup(ctx context.Context, group *iam_pb.Group) error {
 	if group != nil {
-		glog.V(4).Infof("IAM: PropagatingCredentialStore.UpdateGroup %s", group.Name)
+		glog.V(4).Infof("IAM: PropagatingCredentialStore.UpdateGroup %s", group.GetName())
 	}
 	if err := s.CredentialStore.UpdateGroup(ctx, group); err != nil {
 		return err
 	}
-	s.propagateGroup(ctx, false, group.Name)
+	s.propagateGroup(ctx, false, group.GetName())
 	return nil
 }
 
