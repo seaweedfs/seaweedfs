@@ -3,6 +3,7 @@ package http
 import (
 	"bytes"
 	"context"
+	"errors"
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
@@ -105,6 +106,35 @@ func TestChunkOfUnknownSizeIsLimited(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestReceivedCiphertextIsLimited(t *testing.T) {
+	key := util.GenCipherKey()
+	encrypted, err := util.Encrypt(make([]byte, 1000), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	url := serveChunk(t, encrypted, "") + "?cm=false"
+	if got, _, err := getAuthenticated(context.Background(), url, "", 1000+cipherOverhead, nil); err != nil || !bytes.Equal(got, encrypted) {
+		t.Errorf("at the limit: %d bytes, %v", len(got), err)
+	}
+	if got, retryable, err := getAuthenticated(context.Background(), url, "", 1000+cipherOverhead-1, nil); !errors.Is(err, util.ErrOverSizeLimit) || retryable {
+		t.Errorf("over the limit: %d bytes, %v, retry %v", len(got), err, retryable)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		part := make([]byte, 1<<20)
+		for sent := 0; sent <= maxUnsizedChunkSize; sent += len(part) {
+			w.Write(part)
+		}
+	}))
+	defer server.Close()
+	for _, isCompressed := range []bool{false, true} {
+		_, err := ReadUrlAsStream(context.Background(), server.URL, "", key, isCompressed, true, 0, 0, func(data []byte) { t.Errorf("passed on %d bytes", len(data)) })
+		if !errors.Is(err, util.ErrOverSizeLimit) {
+			t.Errorf("unknown size, compressed %v: %v", isCompressed, err)
+		}
 	}
 }
 

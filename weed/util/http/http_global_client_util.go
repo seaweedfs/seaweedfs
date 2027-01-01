@@ -49,6 +49,8 @@ const (
 	// Chunks that are read without a known size are held in memory: manifests and
 	// pieces of the metadata log, which are a few megabytes.
 	maxUnsizedChunkSize = 256 << 20
+	// What util.Encrypt adds: the nonce and the GCM tag.
+	cipherOverhead = 12 + 16
 )
 
 func AppendQueryParameter(rawURL, key, value string) string {
@@ -124,10 +126,12 @@ func Get(url string) ([]byte, bool, error) {
 }
 
 func GetAuthenticated(ctx context.Context, url, jwt string) ([]byte, bool, error) {
-	return getAuthenticated(ctx, url, jwt, false, nil)
+	return getAuthenticated(ctx, url, jwt, 0, nil)
 }
 
-func getAuthenticated(ctx context.Context, url, jwt string, isCiphertext bool, progress *chunkProgress) ([]byte, bool, error) {
+// getAuthenticated reads an encrypted chunk if ciphertextLimit, the most bytes it
+// can have, is not 0.
+func getAuthenticated(ctx context.Context, url, jwt string, ciphertextLimit int64, progress *chunkProgress) ([]byte, bool, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, true, err
@@ -156,9 +160,12 @@ func getAuthenticated(ctx context.Context, url, jwt string, isCiphertext bool, p
 	if progress != nil {
 		body = progressReader{reader: response.Body, progress: progress}
 	}
+	if ciphertextLimit > 0 {
+		body = util.LimitSize(body, ciphertextLimit)
+	}
 	isGzipped := response.Header.Get("Content-Encoding") == "gzip"
 	var b []byte
-	if isCiphertext && isGzipped {
+	if ciphertextLimit > 0 && isGzipped {
 		if b, err = io.ReadAll(body); err == nil {
 			b, err = GunzipCiphertext(b)
 		}
@@ -177,7 +184,7 @@ func getAuthenticated(ctx context.Context, url, jwt string, isCiphertext bool, p
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, false, ctxErr
 		}
-		return nil, true, err
+		return nil, !errors.Is(err, util.ErrOverSizeLimit), err
 	}
 	return b, false, nil
 }
@@ -576,8 +583,12 @@ func readTruncatedChunk(ctx context.Context, fileUrl, jwt string, offset int64, 
 }
 
 func readEncryptedUrl(ctx context.Context, fileUrl, jwt string, cipherKey []byte, isContentCompressed bool, isFullChunk bool, offset int64, size int, fn func(data []byte), progress *chunkProgress) (bool, error) {
+	ciphertextLimit := int64(maxChunkSize + cipherOverhead)
+	if size == 0 {
+		ciphertextLimit = maxUnsizedChunkSize + cipherOverhead
+	}
 	// cm=false: an encrypted chunk is one needle, never a list of others
-	encryptedData, retryable, err := getAuthenticated(ctx, AppendQueryParameter(fileUrl, "cm", "false"), jwt, true, progress)
+	encryptedData, retryable, err := getAuthenticated(ctx, AppendQueryParameter(fileUrl, "cm", "false"), jwt, ciphertextLimit, progress)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			// as on the plain read: another location may hold the needle
