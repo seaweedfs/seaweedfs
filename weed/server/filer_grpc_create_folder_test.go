@@ -90,3 +90,21 @@ func TestCreatesCleanTheirFolder(t *testing.T) {
 		}
 	}
 }
+
+// The mutations of one transaction name the same entry, however the folder is written.
+func TestTransactionMutationsShareTheCleanFolder(t *testing.T) {
+	h := newLinkingFilers(t, newMapStore(t))
+	r := h.newFile(77)
+	err := r.call(h.addrA, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+		folder := r.dir + "//sub"
+		resp, err := client.ObjectTransaction(ctx, &filer_pb.ObjectTransactionRequest{LockKey: r.dir + "/sub/new", Mutations: []*filer_pb.ObjectMutation{
+			{Type: filer_pb.ObjectMutation_PUT, Directory: folder, Entry: &filer_pb.Entry{Name: "new", Attributes: raceFileAttributes(), Content: []byte("text")}},
+			{Type: filer_pb.ObjectMutation_DELETE, Directory: folder, Name: "new"},
+		}})
+		require.NoError(t, err)
+		require.Empty(t, resp.Error)
+		_, err = filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: r.dir + "/sub", Name: "new"})
+		return err
+	})
+	require.ErrorIs(t, err, filer_pb.ErrNotFound)
+}

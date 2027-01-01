@@ -810,9 +810,7 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 	}
 
 	for _, m := range req.Mutations {
-		if m.Type == filer_pb.ObjectMutation_PUT {
-			m.Directory = cleanFolder(m.Directory)
-		}
+		m.Directory = cleanFolder(m.Directory)
 	}
 
 	// Resolving manifests of discarded upload attempts can require volume
