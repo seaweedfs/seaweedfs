@@ -15,6 +15,8 @@ import (
 //
 //	atimeMap, dirMtimeMap      cross (bounded, 8192 each): overlays on the attributes the
 //	                           kernel sees; dropped, times would step back to the filer's.
+//	peerDirTimes               dropped: a directory changed while the kernel did not hold it
+//	                           shows the filer's times until its next change.
 //	removedDirs                crosses: the only copy of a removed directory's entry, which
 //	                           serves fstat on a descriptor still open until the final forget.
 //	writebackContentErrors     crosses, set flags only (writeback mode): the sticky refusal of

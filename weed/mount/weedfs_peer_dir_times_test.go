@@ -1,0 +1,95 @@
+//go:build !freebsd
+
+package mount
+
+import (
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+)
+
+const peerSignature = 99
+
+func fileOfPeer(inode uint64, mtime int64) *filer_pb.Entry {
+	return &filer_pb.Entry{Name: "file", Attributes: &filer_pb.FuseAttributes{Inode: inode, FileMode: 0o644, Crtime: 200, Mtime: mtime, Ctime: mtime}}
+}
+
+func deliverInDir(t *testing.T, wfs *WFS, signature int32, event *filer_pb.EventNotification) {
+	t.Helper()
+	event.Signatures = []int32{signature}
+	deliverPeerDelete(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: time.Now().UnixNano(), EventNotification: event})
+}
+
+func movedSince(attr fuse.Attr, t time.Time) bool {
+	return !time.Unix(int64(attr.Ctime), int64(attr.Ctimensec)).Before(t) && attr.Mtime == attr.Ctime && attr.Mtimensec == attr.Ctimensec
+}
+
+// An NFS client keeps the listing of a directory until the directory's times
+// move, so with -nfsExport they move when another client changes which files
+// the directory has, and only then.
+func TestPeerChangeMovesDirectoryTimesWithNfsExport(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		nfsExport bool
+		event     *filer_pb.EventNotification
+		own       bool
+		moves     bool
+	}{
+		{"create", true, &filer_pb.EventNotification{NewEntry: fileOfPeer(7, 200)}, false, true},
+		{"delete", true, &filer_pb.EventNotification{OldEntry: fileOfPeer(7, 200)}, false, true},
+		{"rename away", true, &filer_pb.EventNotification{OldEntry: fileOfPeer(7, 200), NewEntry: fileOfPeer(7, 200), NewParentPath: "/other"}, false, true},
+		{"another file at the name", true, &filer_pb.EventNotification{OldEntry: fileOfPeer(7, 200), NewEntry: fileOfPeer(8, 300), NewParentPath: "/dir"}, false, true},
+		{"write", true, &filer_pb.EventNotification{OldEntry: fileOfPeer(7, 200), NewEntry: fileOfPeer(7, 300), NewParentPath: "/dir"}, false, false},
+		{"own create", true, &filer_pb.EventNotification{NewEntry: fileOfPeer(7, 200)}, true, false},
+		{"create without the flag", false, &filer_pb.EventNotification{NewEntry: fileOfPeer(7, 200)}, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs, _, dir := newDirTimesWFS(t)
+			wfs.option.NfsExport = tc.nfsExport
+			wfs.inodeToPath.MarkChildrenCached(util.FullPath("/dir"))
+			signature := int32(peerSignature)
+			if tc.own {
+				signature = wfs.signature
+			}
+			before := time.Now()
+			deliverInDir(t, wfs, signature, tc.event)
+			if attr := dirAttr(t, wfs, dir); movedSince(attr, before) != tc.moves {
+				t.Fatalf("the directory shows mtime %d ctime %d after the event at %d, want moved %v", attr.Mtime, attr.Ctime, before.Unix(), tc.moves)
+			}
+		})
+	}
+}
+
+// The NFS server's kernel drops a directory under memory pressure while clients
+// keep its listing. They must find the times of a change made before that, or
+// meanwhile, when they come back.
+func TestPeerChangeShowsAfterTheKernelForgotTheDirectory(t *testing.T) {
+	for _, changeFirst := range []bool{true, false} {
+		name := "changed while forgotten"
+		if changeFirst {
+			name = "changed before"
+		}
+		t.Run(name, func(t *testing.T) {
+			wfs, _, dir := newDirTimesWFS(t)
+			wfs.option.NfsExport = true
+			before := time.Now()
+			if changeFirst {
+				deliverInDir(t, wfs, peerSignature, &filer_pb.EventNotification{NewEntry: fileOfPeer(7, 200)})
+			}
+			wfs.Forget(dir, 1)
+			if wfs.inodeToPath.HasInode(dir) {
+				t.Fatal("the directory is still held")
+			}
+			if !changeFirst {
+				deliverInDir(t, wfs, peerSignature, &filer_pb.EventNotification{NewEntry: fileOfPeer(7, 200)})
+			}
+			again := wfs.inodeToPath.Lookup(util.FullPath("/dir"), 100, true, false, dir, true)
+			if attr := dirAttr(t, wfs, again); !movedSince(attr, before) {
+				t.Fatalf("the directory shows mtime %d ctime %d, want the change at %d", attr.Mtime, attr.Ctime, before.Unix())
+			}
+		})
+	}
+}

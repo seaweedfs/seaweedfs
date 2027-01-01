@@ -897,6 +897,16 @@ func (wfs *WFS) dirMtimeOverlay(inode uint64) (t time.Time, ok bool) {
 			t, ok = kept, true
 		}
 	}
+	if wfs.option.NfsExport {
+		if path, status := wfs.inodeToPath.GetPath(inode); status == fuse.OK {
+			wfs.dirMtimeMu.Lock()
+			kept, found := wfs.peerDirTimes[path]
+			wfs.dirMtimeMu.Unlock()
+			if found && (!ok || kept.After(t)) {
+				t, ok = kept, true
+			}
+		}
+	}
 	return t, ok
 }
 
@@ -938,16 +948,44 @@ func (wfs *WFS) setDirMtime(inode uint64, t time.Time) {
 	if wfs.dirMtimeMap == nil {
 		wfs.dirMtimeMap = make(map[uint64]time.Time)
 	}
-	if kept, found := wfs.dirMtimeMap[inode]; found && !t.After(kept) {
+	keepDirTime(wfs.dirMtimeMap, inode, t)
+}
+
+func keepDirTime[K comparable](times map[K]time.Time, key K, t time.Time) {
+	kept, found := times[key]
+	if found && !t.After(kept) {
 		return // a later time is kept already, as when saves fail out of order
 	}
-	if len(wfs.dirMtimeMap) >= dirMtimeMapMaxSize {
-		for k := range wfs.dirMtimeMap {
-			delete(wfs.dirMtimeMap, k)
+	if !found && len(times) >= dirMtimeMapMaxSize {
+		for k := range times {
+			delete(times, k)
 			break
 		}
 	}
-	wfs.dirMtimeMap[inode] = t
+	times[key] = t
+}
+
+// touchDirForPeer shows now as the times of a directory in which another client
+// added or removed a name. An NFS client keeps a listing until the directory's
+// times move, and the filer moves them for no such change. They are not saved:
+// every mount that exports the directory would write them.
+func (wfs *WFS) touchDirForPeer(dirPath util.FullPath) {
+	now := time.Now()
+	inodes := wfs.inodeToPath.InodesOf(dirPath)
+	for _, inode := range inodes {
+		wfs.setDirMtime(inode, now)
+	}
+	if len(inodes) > 0 {
+		return
+	}
+	// The kernel forgot the directory, or never asked for it. An NFS client can
+	// have its listing all the same.
+	wfs.dirMtimeMu.Lock()
+	defer wfs.dirMtimeMu.Unlock()
+	if wfs.peerDirTimes == nil {
+		wfs.peerDirTimes = make(map[util.FullPath]time.Time)
+	}
+	keepDirTime(wfs.peerDirTimes, dirPath, now)
 }
 
 // applyInMemoryDirMtime overlays the in-memory mtime/ctime onto fuse.Attr
@@ -991,9 +1029,13 @@ func (wfs *WFS) forgetInMemoryTimes(inode uint64) {
 	delete(wfs.atimeMap, inode)
 	wfs.atimeMu.Unlock()
 
-	wfs.dirMtimeMu.Lock()
-	delete(wfs.dirMtimeMap, inode)
-	wfs.dirMtimeMu.Unlock()
+	// An NFS client that comes back to the directory must not find the times from
+	// before a change. A later directory with the number has later times itself.
+	if !wfs.option.NfsExport {
+		wfs.dirMtimeMu.Lock()
+		delete(wfs.dirMtimeMap, inode)
+		wfs.dirMtimeMu.Unlock()
+	}
 
 	wfs.removedDirMu.Lock()
 	delete(wfs.removedDirs, inode)
