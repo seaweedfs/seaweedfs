@@ -111,7 +111,7 @@ func init() {
 	cmdMount.Run = runMount // break init cycle
 	mountOptions.filer = cmdMount.Flag.String("filer", "localhost:8888", "comma-separated weed filer location")
 	mountOptions.filerMountRootPath = cmdMount.Flag.String("filer.path", "/", "mount this remote path from filer server")
-	mountOptions.filerTokenFile = cmdMount.Flag.String("filer.tokenFile", "", "file holding a pre-issued filer gRPC token, re-read for every filer call so a replaced file takes effect without a restart; a missing or empty file fails the call. Cannot be combined with -peer.enable or -dlm. copy_file_range's server-side copy signs its filer HTTP request with jwt.filer_signing.key, not this token, and is unsupported with it")
+	mountOptions.filerTokenFile = cmdMount.Flag.String("filer.tokenFile", "", "file holding a pre-issued filer gRPC token, re-read for every filer call so a replaced file takes effect without a restart; a missing or empty file fails the call. With a -filer.path that is only a parent of paths the token grants, the mount shows those paths and follows the token as it grants more or fewer. Cannot be combined with -peer.enable or -dlm. copy_file_range's server-side copy signs its filer HTTP request with jwt.filer_signing.key, not this token, and is unsupported with it")
 	mountOptions.dir = cmdMount.Flag.String("dir", ".", "mount weed filer to this directory")
 	mountOptions.volumeName = cmdMount.Flag.String("volumeName", "", "name the mount shown by the platform (Finder/Explorer, or \"mount\"/\"df\" on Linux and FreeBSD), overriding the name taken from -filer.path or -dir")
 	mountOptions.dirAutoCreate = cmdMount.Flag.Bool("dirAutoCreate", false, "auto create the directory to mount to")
