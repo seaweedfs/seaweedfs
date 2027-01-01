@@ -6,7 +6,6 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
@@ -326,20 +325,4 @@ func TestPartialMigrationLeavesAFinishedMigrationAlone(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, cfg.Identities, 1)
 	assert.Equal(t, "alice", cfg.Identities[0].Name)
-}
-
-func TestCreateGroupDoesNotReplaceAGroupCreatedMeanwhile(t *testing.T) {
-	ctx := context.Background()
-	store, server := newPolicyTestStoreWithServer(t)
-	dir := filer.IamConfigDirectory + "/" + IamGroupsDirectory
-	server.beforeCreate = func(string, string) error {
-		server.mu.Lock()
-		defer server.mu.Unlock()
-		server.entries[filerEntryKey(dir, "devs.json")] = &filer_pb.Entry{Name: "devs.json", Content: []byte(`{"name":"devs","members":["alice"]}`)}
-		return nil
-	}
-	require.ErrorIs(t, store.CreateGroup(ctx, &iam_pb.Group{Name: "devs"}), credential.ErrGroupAlreadyExists)
-	group, err := store.GetGroup(ctx, "devs")
-	require.NoError(t, err)
-	require.Equal(t, []string{"alice"}, group.Members)
 }

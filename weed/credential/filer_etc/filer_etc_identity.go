@@ -204,10 +204,7 @@ func (store *FilerEtcStore) migrateToMultiFile(ctx context.Context, legacyConten
 		if loaded[subDir+"/"+name] {
 			return nil
 		}
-		if err := store.createIfAbsent(ctx, subDir, name, v); !errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
-			return err
-		}
-		return nil
+		return store.createIfAbsent(ctx, subDir, name, v)
 	}
 	// An entry that fails keeps the legacy file in place, but not the entries after it.
 	remaining := proto.Clone(legacy).(*iam_pb.S3ApiConfiguration)
@@ -322,7 +319,7 @@ func (store *FilerEtcStore) SaveConfiguration(ctx context.Context, config *iam_p
 
 	// 2b. Save all groups
 	for _, g := range config.Groups {
-		if err := store.saveGroup(ctx, g, false); err != nil {
+		if err := store.saveGroup(ctx, g); err != nil {
 			return err
 		}
 	}
@@ -648,7 +645,7 @@ func (store *FilerEtcStore) createIfAbsent(ctx context.Context, subDir, name str
 	}
 	contentMd5 := util.Md5(data)
 	return store.withFilerClient(func(client filer_pb.SeaweedFilerClient) error {
-		return filer_pb.CreateEntry(ctx, client, &filer_pb.CreateEntryRequest{
+		err := filer_pb.CreateEntry(ctx, client, &filer_pb.CreateEntryRequest{
 			Directory: filer.IamConfigDirectory + "/" + subDir,
 			Entry: &filer_pb.Entry{
 				Name:    name + ".json",
@@ -663,6 +660,10 @@ func (store *FilerEtcStore) createIfAbsent(ctx context.Context, subDir, name str
 			},
 			OExcl: true,
 		})
+		if errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
+			return nil
+		}
+		return err
 	})
 }
 
