@@ -49,6 +49,7 @@ func checkPreconditions(w http.ResponseWriter, r *http.Request, entry *filer.Ent
 		return false
 	}
 	w.Header().Set("Last-Modified", entry.Attr.Mtime.UTC().Format(http.TimeFormat))
+	lastModified := entry.Attr.Mtime.Truncate(time.Second) // what the client was told
 
 	ifMatchValues := r.Header.Values("If-Match")
 	ifUnmodifiedSinceHeader := r.Header.Get("If-Unmodified-Since")
@@ -59,7 +60,7 @@ func checkPreconditions(w http.ResponseWriter, r *http.Request, entry *filer.Ent
 		}
 	} else if ifUnmodifiedSinceHeader != "" {
 		if t, parseError := time.Parse(http.TimeFormat, ifUnmodifiedSinceHeader); parseError == nil {
-			if t.Before(entry.Attr.Mtime) {
+			if t.Before(lastModified) {
 				w.WriteHeader(http.StatusPreconditionFailed)
 				return true
 			}
@@ -70,21 +71,35 @@ func checkPreconditions(w http.ResponseWriter, r *http.Request, entry *filer.Ent
 	ifModifiedSinceHeader := r.Header.Get("If-Modified-Since")
 	if len(ifNoneMatchValues) != 0 {
 		if util.ETagListMatches(strings.Join(ifNoneMatchValues, ","), etag, true) {
-			SetEtag(w, etag)
-			w.WriteHeader(http.StatusNotModified)
+			writeNotModified(w, r, entry, etag)
 			return true
 		}
 	} else if ifModifiedSinceHeader != "" {
 		if t, parseError := time.Parse(http.TimeFormat, ifModifiedSinceHeader); parseError == nil {
-			if !t.Before(entry.Attr.Mtime) {
-				SetEtag(w, etag)
-				w.WriteHeader(http.StatusNotModified)
+			if !t.Before(lastModified) {
+				writeNotModified(w, r, entry, etag)
 				return true
 			}
 		}
 	}
 
 	return false
+}
+
+// writeNotModified answers 304 with the caching headers of the 200 it stands for.
+func writeNotModified(w http.ResponseWriter, r *http.Request, entry *filer.Entry, etag string) {
+	for _, name := range []string{"Cache-Control", "Expires"} {
+		if v, found := entry.Extended[name]; found {
+			w.Header().Set(name, string(v))
+		}
+	}
+	for param, values := range r.URL.Query() {
+		if name := s3_constants.PassThroughHeaders[strings.ToLower(param)]; name == "Cache-Control" || name == "Expires" {
+			w.Header().Set(name, values[0])
+		}
+	}
+	SetEtag(w, etag)
+	w.WriteHeader(http.StatusNotModified)
 }
 
 func (fs *FilerServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request) {

@@ -149,7 +149,7 @@ func keyWorks(ident *iam_pb.Identity, accounts []*iam_pb.ServiceAccount, accessK
 }
 
 // groupsWithMember returns the groups in s3cfg that list userName as a member. Taken before a
-// handler renames or removes the user, it names the group records that handler will change.
+// handler renames the user, it names the group records that handler will change.
 func groupsWithMember(s3cfg *iam_pb.S3ApiConfiguration, userName string) []*iam_pb.Group {
 	var groups []*iam_pb.Group
 	for _, g := range s3cfg.Groups {
@@ -346,45 +346,6 @@ func (e *EmbeddedIamApi) undoInlinePolicyCopy(ctx context.Context, newName strin
 			glog.Errorf("remove inline policy %s, copied to %s by a failed rename: %v", policyName, newName, err)
 		}
 	}
-}
-
-// deleteIdentity removes a user deleted by DeleteUser through the credential manager: its inline
-// policies, its record (the store propagates the one removal) and the groups that listed it,
-// whose membership DeleteUser already changed in s3cfg.
-func (e *EmbeddedIamApi) deleteIdentity(ctx context.Context, userName string, groups []*iam_pb.Group) error {
-	policyNames, err := e.credentialManager.ListUserInlinePolicies(ctx, userName)
-	if err != nil {
-		return fmt.Errorf("list inline policies for %s: %w", userName, err)
-	}
-	if len(policyNames) > 0 {
-		// If the delete fails half way, the user may not keep the actions of its policies
-		// without them.
-		stored, err := e.credentialManager.GetUser(ctx, userName)
-		if err == nil {
-			stored.Actions = nil
-			err = e.credentialManager.UpdateUser(ctx, userName, stored)
-		}
-		if err != nil && !errors.Is(err, credential.ErrUserNotFound) {
-			return err
-		}
-	}
-	for _, policyName := range policyNames {
-		if err := e.credentialManager.DeleteUserInlinePolicy(ctx, userName, policyName); err != nil {
-			return fmt.Errorf("remove inline policy %s from %s: %w", policyName, userName, err)
-		}
-	}
-	if err := e.credentialManager.DeleteUser(ctx, userName); err != nil {
-		return err
-	}
-	for _, g := range groups {
-		if err := e.credentialManager.ChangeGroup(ctx, g.Name, func(stored *iam_pb.Group) error {
-			stored.Members = slices.DeleteFunc(stored.Members, func(member string) bool { return member == userName })
-			return nil
-		}); err != nil {
-			return fmt.Errorf("update group %s: %w", g.Name, err)
-		}
-	}
-	return nil
 }
 
 // persistRenamedGroup moves a group to its new name through the credential manager. The old
@@ -870,11 +831,11 @@ func (e *EmbeddedIamApi) DeleteUser(s3cfg *iam_pb.S3ApiConfiguration, userName s
 		if userName == ident.Name {
 			// AWS IAM behavior: prevent deletion if user has dependent resources.
 			// This ensures explicit cleanup and prevents orphaned resources.
-			if len(ident.ServiceAccountIds) > 0 {
+			if accounts := serviceAccountsOf(s3cfg, userName); len(accounts) > 0 {
 				return resp, &iamError{
 					Code: iam.ErrCodeDeleteConflictException,
 					Error: fmt.Errorf("cannot delete user %s: user has %d service account(s). Delete service accounts first",
-						userName, len(ident.ServiceAccountIds)),
+						userName, len(accounts)),
 				}
 			}
 			if len(ident.Credentials) > 0 {
@@ -959,6 +920,9 @@ func (e *EmbeddedIamApi) UpdateUser(ctx context.Context, s3cfg *iam_pb.S3ApiConf
 
 	var userPolicies map[string]policy_engine.PolicyDocument
 	if e.credentialManager != nil {
+		if err := e.credentialManager.ClearUserLeftovers(ctx, newUserName); err != nil {
+			return resp, copied, &iamError{Code: CredentialErrToIamErrCode(err), Error: fmt.Errorf("rename user %s -> %s: %w", userName, newUserName, err)}
+		}
 		var err error
 		if userPolicies, err = e.userInlinePolicies(ctx, userName); err != nil {
 			return resp, copied, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
@@ -987,6 +951,9 @@ func (e *EmbeddedIamApi) UpdateUser(ctx context.Context, s3cfg *iam_pb.S3ApiConf
 		switch supported, err := e.credentialManager.RenameUser(ctx, userName, newUserName); {
 		case err != nil:
 			return resp, copied, &iamError{Code: iam.ErrCodeServiceFailureException, Error: fmt.Errorf("rename user %s -> %s: %w", userName, newUserName, err)}
+		case !supported && e.credentialManager.GetStoreName() == string(credential.StoreTypePostgres):
+			// Behind the propagating store. UpdateUser moves the inline policies with the user.
+			copied = map[string]policy_engine.PolicyDocument{}
 		case !supported:
 			// Fallback: copy the inline policies under the new name and
 			// let the subsequent SaveConfiguration prune CASCADE the old
@@ -3439,10 +3406,16 @@ func iamTargetUserName(action string, r *http.Request) string {
 // iam:<Action> grant as AWS requires, authorized against the target user's
 // ARN (the caller's own when UserName is empty), so a policy can confine it
 // to the caller's own keys. Session callers always need that grant.
+//
+// A form in a body that the signature does not cover is refused, as STS does.
 func (iam *IdentityAccessManagement) AuthorizeIamAction(r *http.Request, identity *Identity, action, targetUserName string) s3err.ErrorCode {
 	// The anonymous identity has no user of its own, so every self-service
 	// action it names would run against someone else's.
 	if identity == nil || identity.Name == s3_constants.AccountAnonymousId {
+		return s3err.ErrAccessDenied
+	}
+	if len(r.PostForm) > 0 && s3_constants.IsBodyUnsigned(r.Context()) {
+		glog.V(2).Infof("reject IAM %s of %s: the signature does not cover the request body", action, identity.Name)
 		return s3err.ErrAccessDenied
 	}
 	r = withIamRequestTagConditions(r, action)
@@ -3740,16 +3713,17 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 		}
 	case "DeleteUser":
 		userName := values.Get("UserName")
-		groups := groupsWithMember(s3cfg, userName)
 		var iamErr *iamError
 		response, iamErr = e.DeleteUser(s3cfg, userName)
-		if iamErr != nil {
+		targeted := e.canPersistIdentity(skipPersist, userName)
+		if iamErr != nil && (!targeted || iamErr.Code != iam.ErrCodeNoSuchEntityException) {
 			return nil, iamErr
 		}
-		// Targeted delete: one record removed and one removal propagated, plus the groups whose
-		// membership changed, instead of rewriting every remaining identity.
-		if e.canPersistIdentity(skipPersist, userName) {
-			if err := e.deleteIdentity(ctx, userName, groups); err != nil {
+		// Targeted delete: one record removed and one removal propagated, plus what belongs to
+		// the user, instead of rewriting every remaining identity. A user without a record may
+		// be one whose earlier delete failed after that; this finishes it.
+		if targeted {
+			if err := e.credentialManager.DeleteUser(ctx, userName); err != nil {
 				return nil, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
 			}
 			changed = false

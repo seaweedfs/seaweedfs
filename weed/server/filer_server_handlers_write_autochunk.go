@@ -232,20 +232,35 @@ func refusesObjectLocked(r *http.Request) bool {
 	return r.URL.Query().Get("refuseObjectLocked") == "true"
 }
 
-// requestChunkSize resolves the auto-chunking size from the maxMB query param
-// or the server default, clamped so the int32 chunk size cannot overflow into
-// a non-positive value that would drop the upload's contents.
+// requestChunkSize resolves the auto-chunking size from the maxMB query param,
+// up to requestMaxChunkSizeMB or a larger -maxMB, or the server default. It is
+// never below 1 MiB nor overflows the int32: a non-positive chunk size would drop
+// the upload's contents.
 func (fs *FilerServer) requestChunkSize(query url.Values) int32 {
 	parsedMaxMB, _ := strconv.ParseInt(query.Get("maxMB"), 10, 32)
-	maxMB := parsedMaxMB
+	maxMB := min(parsedMaxMB, max(int64(fs.option.MaxMB), requestMaxChunkSizeMB))
 	if maxMB <= 0 {
 		maxMB = int64(fs.option.MaxMB)
 	}
-	const maxChunkSizeMB = math.MaxInt32 / (1024 * 1024) // 2047
-	if maxMB > maxChunkSizeMB {
-		maxMB = maxChunkSizeMB
+	if maxMB <= 0 {
+		maxMB = filerDefaultChunkSizeMB
 	}
-	return int32(maxMB) * 1024 * 1024
+	return int32(min(maxMB, filerMaxChunkSizeMB)) * 1024 * 1024
+}
+
+// extractChunkSize is requestChunkSize for the members of an archive, where
+// maxMB can only ask for less than the server default: they inflate to more than
+// the client has to send.
+func (fs *FilerServer) extractChunkSize(query url.Values) int32 {
+	return min(fs.requestChunkSize(query), fs.requestChunkSize(nil))
+}
+
+// maxChunkBuffers is how many chunks of chunkSize one upload holds at most:
+// fewer of those that are larger than the server's own, so that the size a
+// client asks for does not decide how much memory it takes.
+func (fs *FilerServer) maxChunkBuffers(chunkSize int64) int64 {
+	held := max(util.MaxChunkBuffers*int64(fs.requestChunkSize(nil)), requestMaxChunkSizeMB<<20)
+	return min(max(held/max(chunkSize, 1), 1), util.MaxChunkBuffers)
 }
 
 func (fs *FilerServer) checkPermissions(ctx context.Context, r *http.Request, fileName string) error {

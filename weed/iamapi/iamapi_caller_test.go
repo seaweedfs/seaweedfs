@@ -54,7 +54,8 @@ func TestRequestOfAUserThatWasDisabledMeanwhile(t *testing.T) {
 			return nil
 		})
 	}
-	deleteUser := func() error { return cm.DeleteUser(ctx, "power_user") }
+	// By an earlier version, which did not refuse a user with service accounts.
+	deleteUser := func() error { return store.DeleteUser(ctx, "power_user") }
 	for _, tt := range []struct {
 		what          string
 		keyId, secret string

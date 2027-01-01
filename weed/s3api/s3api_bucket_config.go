@@ -64,7 +64,6 @@ type BucketConfig struct {
 	Tags                       map[string]string              // parsed from entry content
 	Encryption                 *s3_pb.EncryptionConfiguration // parsed from entry content
 	DeclaredEncryption         *s3_pb.EncryptionConfiguration // declared by a table bucket's record
-	KMSKeyCache                *BucketKMSCache                // Per-bucket KMS key cache for SSE-KMS operations
 	LastModified               time.Time
 	PublicAccessBlock          *PublicAccessBlockConfiguration
 	// NotificationXML is the stored notification configuration as served by
@@ -745,6 +744,29 @@ func (s3a *S3ApiServer) isObjectLockEnabled(bucket string) (bool, error) {
 	}
 
 	return config.ObjectLockConfig != nil, nil
+}
+
+// isObjectLockEnabledOnFiler is isObjectLockEnabled for a caller that removes or
+// replaces data for good. The cache learns of changes from events, which can be
+// far behind, so the filer has to confirm that the bucket has no Object Lock.
+func (s3a *S3ApiServer) isObjectLockEnabledOnFiler(bucket string) (bool, error) {
+	enabled, err := s3a.isObjectLockEnabled(bucket)
+	if enabled || err != nil {
+		return enabled, err
+	}
+	s3a.bucketCopies.init()
+	if _, ok := s3a.bucketCopies.unlocked.Get(bucket); ok { // Contains counts expired ones, too
+		return false, nil
+	}
+	entry, err := s3a.readBucketEntry(bucket)
+	if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+		return false, fmt.Errorf("read bucket %s: %w", bucket, err)
+	}
+	if _, enabled = LoadObjectLockConfigurationFromExtended(entry); !enabled {
+		s3a.bucketCopies.unlocked.Add(bucket, struct{}{})
+		return false, nil
+	}
+	return true, s3a.loadBucket(bucket, nil)
 }
 
 // getVersioningState returns the detailed versioning state for a bucket

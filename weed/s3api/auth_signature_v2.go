@@ -110,7 +110,12 @@ func (iam *IdentityAccessManagement) isReqAuthenticatedV2(r *http.Request) (*Ide
 	if errCode != s3err.ErrNone {
 		return identity, errCode
 	}
-	return identity, bindSignedPayload(r, unsignedPayload)
+	// V2 signs this hash and Content-MD5 whenever they are sent.
+	hashedPayload := payloadHashHeader(r)
+	if hashedPayload == unsignedPayload && r.Header.Get("Content-Md5") == "" {
+		s3_constants.RecordUnsignedBody(r.Context())
+	}
+	return identity, bindSignedPayload(r, hashedPayload)
 }
 
 // doesPolicySignatureV2Match verifies a SigV2 POST policy signature. It signs

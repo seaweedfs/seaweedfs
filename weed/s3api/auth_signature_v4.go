@@ -59,10 +59,15 @@ func (iam *IdentityAccessManagement) reqSignatureV4Verify(r *http.Request) (*Ide
 	if errCode != s3err.ErrNone {
 		return identity, errCode
 	}
-	if signedHash, _ := decodeContentSha256(authInfo.HashedPayload); signedHash == nil {
+	hashedPayload := authInfo.HashedPayload
+	if hashedPayload == unsignedPayload && authInfo.signsHeader("X-Amz-Content-Sha256") {
+		// A presigned URL can have the hash in a header only.
+		hashedPayload = payloadHashHeader(r)
+	}
+	if signedHash, _ := decodeContentSha256(hashedPayload); signedHash == nil {
 		s3_constants.RecordUnsignedBody(r.Context())
 	}
-	return identity, bindSignedPayload(r, authInfo.HashedPayload)
+	return identity, bindSignedPayload(r, hashedPayload)
 }
 
 // Constants specific to this file
@@ -268,6 +273,13 @@ type v4AuthInfo struct {
 	IsPresigned   bool
 }
 
+// signsHeader reports whether SignedHeaders has the header of that canonical name.
+func (a *v4AuthInfo) signsHeader(canonicalName string) bool {
+	return slices.ContainsFunc(a.SignedHeaders, func(name string) bool {
+		return http.CanonicalHeaderKey(name) == canonicalName
+	})
+}
+
 // verifyV4Signature is the single entry point for verifying any AWS Signature V4 request.
 // It handles standard requests, presigned URLs, and the seed signature for streaming uploads.
 func (iam *IdentityAccessManagement) verifyV4Signature(r *http.Request, shouldCheckPermissions bool) (identity *Identity, credential *Credential, calculatedSignature string, authInfo *v4AuthInfo, errCode s3err.ErrorCode) {
@@ -354,9 +366,7 @@ func (iam *IdentityAccessManagement) verifyV4Signature(r *http.Request, shouldCh
 	}
 
 	// 5b. Clients send this one to every catalog, so it is ignored unless signed, not refused.
-	if _, sent := r.Header[s3_constants.IcebergAccessDelegation]; sent && !slices.ContainsFunc(authInfo.SignedHeaders, func(name string) bool {
-		return http.CanonicalHeaderKey(name) == s3_constants.IcebergAccessDelegation
-	}) {
+	if _, sent := r.Header[s3_constants.IcebergAccessDelegation]; sent && !authInfo.signsHeader(s3_constants.IcebergAccessDelegation) {
 		glog.V(2).Infof("%s %s: ignore %s, which is not in SignedHeaders", r.Method, r.URL.Path, s3_constants.IcebergAccessDelegation)
 		r.Header.Del(s3_constants.IcebergAccessDelegation)
 	}

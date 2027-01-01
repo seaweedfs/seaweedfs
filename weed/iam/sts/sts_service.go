@@ -665,11 +665,14 @@ func (s *STSService) AssumeRoleWithWebIdentity(ctx context.Context, request *Ass
 	// authorization, so there is no role definition to consult.
 	if !claimMode {
 		if roleMappingRefuses(provider, request.RoleArn, externalIdentity) {
-			return nil, fmt.Errorf("role assumption denied: the provider's role mapping does not assign %s to this token", request.RoleArn)
+			return nil, fmt.Errorf("%w: the provider's role mapping does not assign %s to this token", ErrTypedRoleAssumptionDenied, request.RoleArn)
 		}
 		trustCtx := WithRequestedSession(ctx, request.RoleSessionName, request.DurationSeconds)
 		if err := s.validateRoleAssumptionForWebIdentity(trustCtx, request.RoleArn, request.WebIdentityToken, request.DurationSeconds); err != nil {
-			return nil, fmt.Errorf("role assumption denied: %w", err)
+			if errors.Is(err, ErrTypedInternal) {
+				return nil, err
+			}
+			return nil, fmt.Errorf("%w: %w", ErrTypedRoleAssumptionDenied, err)
 		}
 	}
 
@@ -750,23 +753,15 @@ func WebIdentityRequestContext(externalIdentity *providers.ExternalIdentity) map
 	// Add sub as well since it's commonly used
 	requestContext["sub"] = externalIdentity.UserID
 
-	// Surface federated group memberships so resource (permission) policies can do
-	// group-based ABAC - not just role trust policies. Stored as a []string; the
-	// string-condition evaluator already handles multi-valued context keys, and the
-	// S3 middleware additionally exposes it as jwt:groups. Without this, "groups"
-	// was excluded from the OIDC attributes (see oidc_provider processedClaims) and
-	// so only usable at assume-time (trust policy), never at request-time - meaning
-	// a single role's permission policy could not scope access by the caller's
-	// groups (aggregate/ABAC).
-	if len(externalIdentity.Groups) > 0 {
+	// Surface federated group memberships, if not already present, so resource
+	// (permission) policies can do group-based ABAC - not just role trust policies.
+	// The S3 middleware additionally exposes them as jwt:groups.
+	if _, ok := requestContext["groups"]; !ok && len(externalIdentity.Groups) > 0 {
 		requestContext["groups"] = externalIdentity.Groups
 	}
 
-	// Same for the caller's roles (the `roles` claim). Surfaced as a []string so a
-	// resource policy can gate on jwt:roles - the S3 middleware exposes it that way.
-	// Without this, "roles" was excluded from the OIDC attributes (processedClaims)
-	// and so unusable in a request-time permission policy.
-	if len(externalIdentity.Roles) > 0 {
+	// Same for the caller's roles (the `roles` claim), as jwt:roles.
+	if _, ok := requestContext["roles"]; !ok && len(externalIdentity.Roles) > 0 {
 		requestContext["roles"] = externalIdentity.Roles
 	}
 
@@ -1205,6 +1200,42 @@ func (s *STSService) validateWebIdentityToken(ctx context.Context, token, roleAc
 	}
 
 	return identity, provider, nil
+}
+
+// CheckWebIdentityToken accepts a token that one of the providers of its issuer
+// accepts, whichever account that one is for. So neither the answer nor its error
+// depends on the role that is asked for.
+func (s *STSService) CheckWebIdentityToken(ctx context.Context, token string) error {
+	issuer, err := s.extractIssuerFromJWT(token)
+	if err != nil {
+		return fmt.Errorf("web identity token must be a valid JWT token: %w", err)
+	}
+	var accounts []string
+	if _, found := s.lookupOIDCProviderForAccount(issuer, ""); found {
+		accounts = append(accounts, "")
+	}
+	s.iamManagedOIDCMu.RLock()
+	for _, scoped := range s.iamManagedOIDCByIssuer[issuer] {
+		if scoped.AccountID != "" {
+			accounts = append(accounts, scoped.AccountID)
+		}
+	}
+	s.iamManagedOIDCMu.RUnlock()
+	if len(accounts) == 0 {
+		return fmt.Errorf("no identity provider registered for issuer: %s", issuer)
+	}
+	var refused error
+	for _, account := range accounts {
+		_, _, err := s.validateWebIdentityToken(ctx, token, account)
+		if err == nil {
+			return nil
+		}
+		// A client gets a new token when this one has expired.
+		if refused == nil || errors.Is(err, ErrTypedTokenExpired) {
+			refused = err
+		}
+	}
+	return refused
 }
 
 // ValidateWebIdentityToken is a public method that exposes secure token validation for external use
