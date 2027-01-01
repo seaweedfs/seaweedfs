@@ -38,6 +38,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/gorilla/mux"
 	"golang.org/x/net/http/httpguts"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -419,19 +420,10 @@ hostCandidates:
 		if found {
 			s3_constants.RecordStoredAccessKeyId(r.Context(), cred.AccessKey, cred.SecretKey)
 		}
-		signedBucket, signedByVirtualHost := bucketFromVirtualHost(matchedHost, iam.domain)
-		hostBucket, routedByHost := bucketFromVirtualHost(r.Host, iam.domain)
-		if !signedByVirtualHost && routedByHost {
-			if h, port, err := net.SplitHostPort(r.Host); err == nil && matchedHost == h && (port == "80" || port == "443") {
-				signedBucket = hostBucket
-			}
-		}
-		if signedByVirtualHost || routedByHost {
-			if routedBucket, _ := s3_constants.GetBucketAndObject(r); routedBucket != "" && routedBucket != signedBucket {
-				glog.V(2).Infof("reject %s %s: signed host %q implies bucket %q but routed to %q",
-					r.Method, r.URL.Path, matchedHost, signedBucket, routedBucket)
-				return nil, nil, "", nil, s3err.ErrAccessDenied
-			}
+		if !iam.signedHostAddressesRoute(r, matchedHost, authInfo) {
+			glog.V(2).Infof("reject %s %s: signed host %q does not address the route of host %q",
+				r.Method, r.URL.Path, matchedHost, r.Host)
+			return nil, nil, "", nil, s3err.ErrAccessDenied
 		}
 		if authInfo.IsPresigned {
 			if errCode = applyPresignedQueryHeaders(r); errCode != s3err.ErrNone {
@@ -1331,6 +1323,47 @@ func bucketFromVirtualHost(host, domainConfig string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+type virtualHostRouteKey struct{}
+
+// markVirtualHostRoute records that the router took the bucket from the Host header.
+func markVirtualHostRoute(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), virtualHostRouteKey{}, true)))
+	})
+}
+
+func isVirtualHostRoute(r *http.Request) bool {
+	marked, _ := r.Context().Value(virtualHostRouteKey{}).(bool)
+	return marked
+}
+
+// signedHostAddressesRoute reports whether the matched route serves what the signer
+// addressed: one path names different resources in path style, under a virtual host
+// and on a route without a bucket.
+func (iam *IdentityAccessManagement) signedHostAddressesRoute(r *http.Request, signedHost string, authInfo *v4AuthInfo) bool {
+	// The canonical request holds the trimmed value.
+	signedHost = strings.TrimSpace(signedHost)
+	signedBucket, signedVirtualHost := bucketFromVirtualHost(signedHost, iam.domain)
+	routedBucket, _ := s3_constants.GetBucketAndObject(r)
+	switch {
+	case routedBucket == "" && (authInfo.Service != "s3" || mux.CurrentRoute(r) == nil): // or never routed
+		return true
+	case routedBucket == "" && authInfo.IsPresigned:
+		// ListBuckets is the only S3 operation without a bucket.
+		return !signedVirtualHost && r.Method == http.MethodGet && r.URL.Path == "/"
+	case routedBucket == "":
+		// Catalog clients sign for s3 too, and their host may be below the domain.
+		return !signedVirtualHost || r.URL.Path != "/"
+	case !isVirtualHostRoute(r):
+		return !signedVirtualHost
+	case signedVirtualHost:
+		return signedBucket == routedBucket
+	}
+	// A signed host leaves out port 80 or 443, which the domain may name.
+	host, port, err := net.SplitHostPort(r.Host)
+	return err == nil && signedHost == host && (port == "80" || port == "443")
 }
 
 // joinSignedHost renders host:port the way AWS SDKs sign it: default ports are stripped
