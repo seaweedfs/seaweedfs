@@ -381,3 +381,56 @@ func TestLinkEntryOnAFilerThatLagsBehind(t *testing.T) {
 		t.Errorf("the file's last event counts %d names at %d, after the new name's at %d; want 4", count, source.GetTsNs(), created.TsNs)
 	}
 }
+
+// The filer that passes a link on hears of the file and then of its new name.
+// It answers once it has both: until then a delete of the old name would be that
+// of the last one, and take the chunks.
+func TestForwardedLinkIsAnsweredWithItsNewName(t *testing.T) {
+	swapNotificationQueue(t, &captureQueue{})
+	var stores []*replayedStore
+	c := newTwoFilers(t, func(fs *FilerServer) {
+		store := &replayedStore{FilerStore: newMapStore(t)}
+		stores = append(stores, store)
+		fs.filer.Store = filer.NewFilerStoreWrapper(store)
+		filer.CountLinksForTesting(fs.filer)
+		fs.filer.Signature = int32(len(stores))
+	})
+	ring := []pb.ServerAddress{c.addrA, c.addrB}
+	setRing(c.fsA, 0, ring)
+	setRing(c.fsB, 0, ring)
+	ma := filer.NewMetaAggregator(c.fsA.filer, c.addrA, c.dial)
+	c.fsA.filer.MetaAggregator = ma
+	t.Cleanup(ma.Shutdown)
+	ma.TrackPeerForTesting(c.addrB)
+	r := &linkedRound{h: &linkingFilers{twoFilers: c, t: t}, dir: "/links", fileId: needle.NewFileId(3, 1, 1).String()}
+
+	x, b := r.nameOwnedBy("x", c.addrB), r.nameOwnedBy("b", c.addrB)
+	attributes := raceFileAttributes()
+	attributes.Inode = 77
+	for _, addr := range ring {
+		if err := r.create(addr, &filer_pb.Entry{Name: x, Attributes: attributes, Chunks: raceChunk(r.fileId)}, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stores[1].replay = func(_ context.Context, entry *filer.Entry) {
+		if entry.Name() != b {
+			return
+		}
+		replayed := *entry
+		ma.ReportPeerWatermarksForTesting(c.addrB, entry.CommitTsNs-1, 0)
+		time.AfterFunc(200*time.Millisecond, func() {
+			if err := c.fsA.filer.Store.InsertEntry(context.Background(), &replayed); err != nil {
+				t.Error(err)
+			}
+			ma.ReportPeerWatermarksForTesting(c.addrB, entry.CommitTsNs, 0)
+		})
+	}
+
+	if resp, err := r.linkEntry(c.addrA, 77, x, b); err != nil || resp.Created.ErrorCode != filer_pb.FilerError_OK {
+		t.Fatalf("link: %v %v", resp, err)
+	}
+	if _, err := r.lookup(c.addrA, b); err != nil {
+		t.Errorf("the link is answered by a filer that does not have the new name: %v", err)
+	}
+	time.Sleep(300 * time.Millisecond) // the replay above
+}

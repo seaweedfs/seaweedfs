@@ -45,7 +45,7 @@ func (fs *FilerServer) LinkEntry(ctx context.Context, req *filer_pb.LinkEntryReq
 				if e != nil {
 					return e
 				}
-				fs.awaitOwnerEvents(ctx, owner, forwardedWriteTsNs(forwarded.GetSource().GetMetadataEvent(), forwarded.GetSource().GetLogTsNs()))
+				fs.awaitLinkEvents(ctx, owner, forwarded.GetSource(), forwarded.GetCreated())
 				ownerResp = forwarded
 				return nil
 			})
@@ -129,6 +129,23 @@ func (fs *FilerServer) LinkEntry(ctx context.Context, req *filer_pb.LinkEntryReq
 		return &filer_pb.LinkEntryResponse{Source: source, Created: created}, nil
 	}
 	return nil, status.Errorf(codes.Aborted, "%s keeps changing", oldPath)
+}
+
+// awaitLinkEvents waits until this filer has replayed a link that owner made: with
+// the file's event alone it knows of one name, and a delete of that name here would
+// take the chunks that the new one has.
+func (fs *FilerServer) awaitLinkEvents(ctx context.Context, owner pb.ServerAddress, source *filer_pb.UpdateEntryResponse, created *filer_pb.CreateEntryResponse) {
+	tsNs := forwardedWriteTsNs(source.GetMetadataEvent(), source.GetLogTsNs())
+	switch created.GetLogSignature() {
+	case source.GetLogSignature():
+		tsNs = max(tsNs, forwardedWriteTsNs(created.GetMetadataEvent(), created.GetLogTsNs()))
+	case 0, fs.filer.Signature: // not stored, or stored here
+	default: // the new name is a third filer's
+		if err := fs.awaitPeerEvents(ctx); err != nil {
+			glog.WarningfCtx(ctx, "answering a link without all changes of other filers: %v", err)
+		}
+	}
+	fs.awaitOwnerEvents(ctx, owner, tsNs)
 }
 
 // publishLinkCount logs the file once more when the event of its new name counts
