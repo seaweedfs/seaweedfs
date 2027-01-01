@@ -598,6 +598,16 @@ func (h *S3TablesHandler) generateTableARN(ownerAccountID, bucketName, tableID s
 	return buildARN(h.region, ownerAccountID, fmt.Sprintf("bucket/%s/table/%s", bucketName, tableID))
 }
 
+// bucketARNFromEntry is the ARN of the table bucket read as entry, or "", which
+// every Resource matches in a Deny, when its metadata names no owner.
+func (h *S3TablesHandler) bucketARNFromEntry(entry *filer_pb.Entry, bucketName string) string {
+	var metadata tableBucketMetadata
+	if json.Unmarshal(entry.Extended[ExtendedKeyMetadata], &metadata) != nil || metadata.OwnerAccountID == "" {
+		return ""
+	}
+	return h.generateTableBucketARN(metadata.OwnerAccountID, bucketName)
+}
+
 func (h *S3TablesHandler) generateViewARN(ownerAccountID, bucketName, viewID string) string {
 	return buildARN(h.region, ownerAccountID, fmt.Sprintf("bucket/%s/view/%s", bucketName, viewID))
 }

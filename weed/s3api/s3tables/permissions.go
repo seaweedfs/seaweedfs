@@ -192,9 +192,18 @@ func CheckPermissionWithContext(operation, principal, owner, resourcePolicy, res
 	return checkPermission(operation, principal, owner, resourcePolicy, resourceARN, ctx)
 }
 
+// checkCreatePermission is CheckTableOrBucketPermission for adding a table or
+// view at entryARN. The bucket grants the create, and a Deny may name either.
+func checkCreatePermission(operation, principal, namespaceOwner, namespacePolicy, entryARN, bucketOwner, bucketPolicy, bucketARN string, ctx *PolicyContext) bool {
+	return !deniedByPolicy(operation, principal, bucketPolicy, entryARN, ctx) &&
+		CheckTableOrBucketPermission(operation, principal, namespaceOwner, namespacePolicy, bucketARN,
+			bucketOwner, bucketPolicy, bucketARN, ctx)
+}
+
 // CheckTableOrBucketPermission combines a table or namespace policy with its
 // table bucket's policy into one decision: a matching Deny on either policy
-// vetoes the request even when the other policy would allow it.
+// vetoes the request even when the other policy would allow it. A Deny in the
+// bucket policy may name the bucket or the resource in it.
 func CheckTableOrBucketPermission(operation, principal, resourceOwner, resourcePolicy, resourceARN, bucketOwner, bucketPolicy, bucketARN string, ctx *PolicyContext) bool {
 	if principal == "" {
 		return false
@@ -207,7 +216,8 @@ func CheckTableOrBucketPermission(operation, principal, resourceOwner, resourceP
 		return true
 	}
 	if matchesDenyStatement(operation, principal, resourcePolicy, resourceARN, ctx) ||
-		matchesDenyStatement(operation, principal, bucketPolicy, bucketARN, ctx) {
+		matchesDenyStatement(operation, principal, bucketPolicy, bucketARN, ctx) ||
+		matchesDenyStatement(operation, principal, bucketPolicy, resourceARN, ctx) {
 		return false
 	}
 	// Each side fails closed when its owner is unknown, matching
