@@ -244,9 +244,9 @@ func (cm *CredentialManager) ChangeUser(ctx context.Context, username string, ch
 
 // ChangeUserActions saves the actions that actionsOf makes of the policies of a user. The policies
 // are not part of the user, so another server can change them before the user is saved. It starts
-// over then.
+// over then. If it gives up, the server that made the last change still saves the actions.
 func (cm *CredentialManager) ChangeUserActions(ctx context.Context, username string, actionsOf func(identity *iam_pb.Identity) ([]string, error)) error {
-	for {
+	for range maxChangeAttempts {
 		var saved *iam_pb.Identity
 		if err := cm.ChangeUser(ctx, username, func(identity *iam_pb.Identity) (err error) {
 			saved = identity
@@ -260,6 +260,7 @@ func (cm *CredentialManager) ChangeUserActions(ctx context.Context, username str
 			return err
 		}
 	}
+	return fmt.Errorf("gave up after %d attempts, the policies of user %s keep changing", maxChangeAttempts, username)
 }
 
 // sameActions compares actions in any order: those of several policies come in a random one.
