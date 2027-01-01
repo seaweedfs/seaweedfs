@@ -258,6 +258,11 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 	// Get authenticated identity from context (secure, cannot be spoofed)
 	currentIdentityId := s3_constants.GetIdentityNameFromContext(r)
 
+	if _, errCode := putObjectACLValue(r, nil, s3_constants.AmzCannedAcl); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
+
 	// Parse any requested bucket ACL (canned ACL or grant headers) up front so it
 	// can be validated, persisted on creation, and factored into the already-exists
 	// response. A "private" canned ACL is the default and counts as no explicit ACL.
