@@ -1593,6 +1593,13 @@ func (wfs *WFS) moveRenamedLocally(oldPath, newPath util.FullPath, event *filer_
 		}
 		// invalidate attr and data
 		// wfs.fuseServer.InodeNotify(sourceInode, 0, -1)
+		if stored.GetIsDirectory() {
+			// A change that another client made in it before can have its event
+			// still to come. That has the old name, where nothing is found any
+			// more, and the kernel would keep the listing from before the change.
+			// Not waited for: the rename may hold up a listing that is being read.
+			go wfs.invalidateKernelListingsOf([]uint64{sourceInode})
+		}
 	}
 	if targetInode != 0 {
 		// invalidate attr and data
