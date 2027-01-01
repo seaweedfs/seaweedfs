@@ -1295,12 +1295,20 @@ func (m *IAMManager) UpdateRole(ctx context.Context, roleName string, update Rol
 	}
 	return m.roleStore.UpdateRole(ctx, "", roleName, func(current *RoleDefinition) (*RoleDefinition, error) {
 		var stored *policy.PolicyDocument
+		var listedID string
 		if current != nil {
 			stored = current.TrustPolicy
+			if current.RoleId == "" {
+				// Earlier versions stored none. It keeps the one it is listed with.
+				listedID = StaticRoleID(current)
+			}
 		}
 		next, err := update(current)
 		if err != nil || next == nil {
 			return next, err
+		}
+		if next.RoleId == "" {
+			next.RoleId = listedID
 		}
 		// A trust policy stored before it would be refused does not block other changes.
 		trust := next.TrustPolicy
