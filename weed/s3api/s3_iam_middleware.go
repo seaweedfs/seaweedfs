@@ -234,7 +234,7 @@ func (s3iam *S3IAMIntegration) AuthorizeAction(ctx context.Context, identity *IA
 
 	// Build resource ARN for the S3 operation
 
-	addIdentityClaims(requestContext, identity.Claims)
+	policy_engine.AddIdentityClaims(requestContext, identity.Claims)
 
 	// Determine the specific S3 action based on the HTTP request details. The
 	// prefix promoted into objectKey is not part of the URL; resolve against
@@ -366,44 +366,6 @@ func buildS3ResourceArn(bucket string, objectKey string) string {
 	objectKey = strings.TrimPrefix(objectKey, "/")
 
 	return "arn:aws:s3:::" + bucket + "/" + objectKey
-}
-
-// addIdentityClaims adds identity claims to requestContext for policy
-// variables and conditions, without overwriting request-derived keys.
-func addIdentityClaims(requestContext map[string]interface{}, claims map[string]interface{}) {
-	for k, v := range claims {
-		if _, exists := requestContext[k]; !exists && !requestOnlyConditionKey(k) {
-			requestContext[k] = v
-		}
-
-		// An unnamespaced claim (e.g. "email") is also reachable as ${jwt:email}.
-		if !strings.Contains(k, ":") {
-			jwtKey := "jwt:" + k
-			if _, exists := requestContext[jwtKey]; !exists {
-				requestContext[jwtKey] = v
-			}
-		}
-	}
-}
-
-// requestOnlyConditionKey reports whether only the request may set key, so an
-// identity claim of that name must not fill it in. Of the aws: keys, only the
-// principal and session ones come from the identity.
-func requestOnlyConditionKey(key string) bool {
-	lower := strings.ToLower(key)
-	for _, ns := range []string{"s3:", "s3vectors:", "s3tables:", "s3express:"} {
-		if strings.HasPrefix(lower, ns) {
-			return true
-		}
-	}
-	if !strings.HasPrefix(lower, "aws:") {
-		return false
-	}
-	switch lower {
-	case "aws:userid", "aws:username", "aws:federatedprovider", "aws:sourceidentity", "aws:tokenissuetime":
-		return false
-	}
-	return !strings.HasPrefix(lower, "aws:principal") && !strings.HasPrefix(lower, "aws:multifactorauth")
 }
 
 // extractRequestContext extracts request context for policy conditions

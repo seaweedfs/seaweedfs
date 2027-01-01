@@ -3253,7 +3253,7 @@ func (iam *IdentityAccessManagement) isActionExplicitlyDeniedByIAM(r *http.Reque
 	if requestContext == nil {
 		requestContext = make(map[string]interface{})
 	}
-	addIdentityClaims(requestContext, identity.Claims)
+	policy_engine.AddIdentityClaims(requestContext, identity.Claims)
 	for key, values := range conditionalWriteKeys(r, action) {
 		requestContext[key] = values
 	}
