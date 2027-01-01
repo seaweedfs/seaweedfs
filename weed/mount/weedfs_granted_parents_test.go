@@ -50,6 +50,8 @@ func TestNewGrantedParents(t *testing.T) {
 			names:    map[string][]string{"/b": {"x"}}},
 		{name: "the root is granted", root: "/b", token: scopedToken(key, "t", "/b", "/b/x")},
 		{name: "the root is below a prefix", root: "/b/x/y", token: scopedToken(key, "t", "/b/x")},
+		{name: "an empty root", root: "", token: scopedToken(key, "t", "/b/x")},
+		{name: "a relative root", root: "b", token: scopedToken(key, "t", "/b/x")},
 		{name: "nothing granted below the root", root: "/b", token: scopedToken(key, "t", "/c")},
 		{name: "not scoped", root: "/b", token: security.GenJwtForFilerAdmin(key, 3600)},
 		{name: "a prefix the filer refuses", root: "/b", token: scopedToken(key, "t", "/b/x", "/b/../c")},

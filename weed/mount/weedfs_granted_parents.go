@@ -33,10 +33,11 @@ type grantedParents struct {
 }
 
 // newGrantedParents returns nil unless root is a parent of a prefix the token
-// grants and not itself inside one.
+// grants and not itself inside one. An empty -filer.path is no parent: walking
+// up from a prefix never reaches it.
 func newGrantedParents(root string, token security.EncodedJwt) *grantedParents {
 	granted, ok := security.FilerTokenPrefixes(token)
-	if !ok || len(granted) == 0 || security.MetadataPathInScope(root, granted) {
+	if !ok || len(granted) == 0 || root == "" || security.MetadataPathInScope(root, granted) {
 		return nil
 	}
 	slices.Sort(granted)
