@@ -8,9 +8,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
 
@@ -307,16 +309,24 @@ func (m *Manager) GetTableBucketEntry(ctx context.Context, filerClient FilerClie
 type callerKey struct{}
 
 // WithCaller makes the requests a Manager builds under ctx carry r's client
-// address, TLS state and request headers that policy conditions read, so an
-// operation run for r is judged as r itself would be.
+// address, TLS state, signature and request headers that policy conditions read,
+// so an operation run for r is judged as r itself would be. All of them are
+// judged as of now.
 func WithCaller(ctx context.Context, r *http.Request) context.Context {
-	caller := &http.Request{RemoteAddr: r.RemoteAddr, TLS: r.TLS, Header: make(http.Header)}
-	for _, key := range []string{"X-Forwarded-For", "X-Real-Ip", "User-Agent", "Referer"} {
+	caller := &http.Request{RemoteAddr: r.RemoteAddr, TLS: r.TLS, Header: make(http.Header), URL: &url.URL{}}
+	for _, key := range []string{"X-Forwarded-For", "X-Real-Ip", "User-Agent", "Referer", "Authorization", "X-Amz-Content-Sha256"} {
 		if values := r.Header.Values(key); len(values) > 0 {
 			caller.Header[key] = values
 		}
 	}
-	return context.WithValue(ctx, callerKey{}, caller)
+	query, signature := r.URL.Query(), url.Values{}
+	for _, key := range []string{"X-Amz-Credential", "X-Amz-Date"} {
+		if values, ok := query[key]; ok {
+			signature[key] = values
+		}
+	}
+	caller.URL.RawQuery = signature.Encode()
+	return context.WithValue(policy_engine.WithRequestTime(ctx, time.Now()), callerKey{}, caller)
 }
 
 func newManagerRequest(ctx context.Context, operation string, body []byte, identity string) (*http.Request, error) {
@@ -328,6 +338,7 @@ func newManagerRequest(ctx context.Context, operation string, body []byte, ident
 		httpReq.RemoteAddr = caller.RemoteAddr
 		httpReq.TLS = caller.TLS
 		httpReq.Header = caller.Header.Clone()
+		httpReq.URL.RawQuery = caller.URL.RawQuery
 	}
 	httpReq.Header.Set("Content-Type", "application/x-amz-json-1.1")
 	httpReq.Header.Set("X-Amz-Target", "S3Tables."+operation)
