@@ -71,6 +71,10 @@ func readJSON(r *http.Request, req interface{}) error {
 	if err != nil {
 		return err
 	}
+	return decodeJSON(body, req)
+}
+
+func decodeJSON(body []byte, req interface{}) error {
 	return json.NewDecoder(bytes.NewReader(body)).Decode(req)
 }
 

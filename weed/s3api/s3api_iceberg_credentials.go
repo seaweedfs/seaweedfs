@@ -100,7 +100,7 @@ func (s3a *S3ApiServer) WithTrustConditions(next http.Handler) http.Handler {
 // caller's own credential expires sooner than the shortest session this vend
 // may get, which leaves the catalog telling the client to
 // keep using its own credentials. The session never outlives the caller's
-// credential.
+// credential, or the catalog's OAuth token that the request came with.
 //
 // The access key the caller authenticated with (from ctx) is recorded in the
 // session: a short hash of it ends the session name, so the audit log's
@@ -172,8 +172,10 @@ func (s3a *S3ApiServer) VendTableCredentials(ctx context.Context, principal, buc
 	// tokens minted before the binding existed.
 	if storedKey, storedSecret := s3_constants.StoredCredentialFromContext(ctx); storedKey != "" {
 		request.BoundAccessKeyId = storedKey
-		request.BoundAccessKeyFingerprint = s3_constants.StoredCredentialFingerprint(s3a.iam.stsSigningKey(), storedKey, storedSecret)
+		signingKey, _ := s3a.iam.stsSigningKeys()
+		request.BoundAccessKeyFingerprint = s3_constants.StoredCredentialFingerprint(signingKey, storedKey, storedSecret)
 	}
+	request.BoundIdentity, request.BoundCertificate = s3_constants.UnsignedIdentityFromContext(ctx)
 	duration, shortened := s3a.icebergVendDuration(stsService, requestedSeconds)
 	if duration > 0 {
 		request.DurationSeconds = &duration
@@ -189,10 +191,24 @@ func (s3a *S3ApiServer) VendTableCredentials(ctx context.Context, principal, buc
 	// The vended session must not outlive the caller's own credential. When
 	// too little of it remains for the shortest session this vend may get,
 	// vend nothing: the client keeps using its own credentials until they expire.
-	if expiresAt := s3_constants.CredentialExpirationFromContext(ctx); expiresAt > 0 {
+	expiresAt := s3_constants.CredentialExpirationFromContext(ctx)
+	if expiresAt == 0 && request.BoundAccessKeyId != "" {
+		// A catalog token or an API key does not tell when the key behind it ends.
+		if _, key, found := s3a.iam.lookupByAccessKey(request.BoundAccessKeyId); found {
+			expiresAt = key.Expiration
+		}
+	}
+	if expiresAt > 0 {
 		request.NotAfter = time.Unix(expiresAt, 0)
 		if time.Until(request.NotAfter) < time.Duration(floor)*time.Second {
 			return nil, nil
+		}
+	}
+	// It ends with the caller's catalog token as well. That token may be all the
+	// client has, so a short session is better than none.
+	if tokenEnd := s3_constants.CatalogTokenExpirationFromContext(ctx); tokenEnd > 0 {
+		if end := time.Unix(tokenEnd, 0); request.NotAfter.IsZero() || end.Before(request.NotAfter) {
+			request.NotAfter = end
 		}
 	}
 
@@ -238,11 +254,13 @@ func (iam *IdentityAccessManagement) stsService() *sts.STSService {
 	return manager.GetSTSService()
 }
 
-func (iam *IdentityAccessManagement) stsSigningKey() []byte {
-	if s := iam.stsService(); s != nil && s.Config != nil {
-		return s.Config.SigningKey
+// stsSigningKeys returns the key that signs sessions, and the previous one if it
+// is still accepted.
+func (iam *IdentityAccessManagement) stsSigningKeys() (signingKey, previousKey []byte) {
+	if s := iam.stsService(); s != nil {
+		return s.SigningKeys()
 	}
-	return nil
+	return nil, nil
 }
 
 // tablePrefixSessionPolicy narrows a session to one table's files plus the

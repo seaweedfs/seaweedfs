@@ -36,6 +36,9 @@ func (store *AbstractSqlStore) ListRecursivePrefixedEntries(ctx context.Context,
 		return "", nil
 	}
 	if err != nil {
+		if errors.Is(err, ErrInvalidBucketName) {
+			return "", nil
+		}
 		return "", fmt.Errorf("findDB %s : %v", dirPath, err)
 	}
 	base := ""

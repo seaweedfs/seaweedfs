@@ -15,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
@@ -60,6 +61,8 @@ type IamApiServer struct {
 	shutdownContext context.Context
 	shutdownCancel  context.CancelFunc
 	masterClient    *wdclient.MasterClient
+	// roleStore is where the S3 servers keep the roles on the filer.
+	roleStore integration.RoleStore
 }
 
 var s3ApiConfigure IamS3ApiConfig
@@ -113,12 +116,20 @@ func NewIamApiServerWithStore(router *mux.Router, option *IamServerOption, expli
 	})
 	configure.credentialManager = iam.GetCredentialManager()
 
+	roleStore, err := integration.NewFilerRoleStore(nil, func() string { return string(filerClient.GetCurrentFiler()) })
+	if err != nil {
+		shutdownCancel()
+		return nil, err
+	}
+	roleStore.SetGrpcDialOption(option.GrpcDialOption)
+
 	iamApiServer = &IamApiServer{
 		s3ApiConfig:     s3ApiConfigure,
 		iam:             iam,
 		shutdownContext: shutdownCtx,
 		shutdownCancel:  shutdownCancel,
 		masterClient:    masterClient,
+		roleStore:       roleStore,
 	}
 
 	go iam.FollowIamConfigChanges(shutdownCtx, &s3Option)

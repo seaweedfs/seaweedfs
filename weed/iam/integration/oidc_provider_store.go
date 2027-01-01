@@ -20,7 +20,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -231,7 +230,7 @@ func (m *MemoryOIDCProviderStore) UpdateProvider(ctx context.Context, _ string, 
 // FilerOIDCProviderStore persists records as JSON files in a filer directory,
 // mirroring FilerRoleStore.
 type FilerOIDCProviderStore struct {
-	grpcDialOption       grpc.DialOption
+	filerDialOption
 	basePath             string
 	filerAddressProvider func() string
 	names                *storedNameRekey
@@ -246,7 +245,7 @@ func NewFilerOIDCProviderStore(config map[string]interface{}, filerAddressProvid
 	}
 	if config != nil {
 		if bp, ok := config["basePath"].(string); ok && bp != "" {
-			store.basePath = strings.TrimSuffix(bp, "/")
+			store.basePath = strings.TrimRight(bp, "/")
 		}
 	}
 	store.names = &storedNameRekey{

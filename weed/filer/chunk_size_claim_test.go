@@ -49,8 +49,10 @@ func TestReadChunkOfWrongSize(t *testing.T) {
 			} else {
 				require.Error(t, err)
 			}
-			_, err = rc.ReadChunkAt(context.Background(), make([]byte, 100), "1,bbbbbbbb", nil, compressed, 0, int(size), false)
-			require.Error(t, err)
+			if size <= math.MaxInt {
+				_, err = rc.ReadChunkAt(context.Background(), make([]byte, 100), "1,bbbbbbbb", nil, compressed, 0, int(size), false)
+				require.Error(t, err)
+			}
 			require.LessOrEqual(t, largest, int64(util_http.ChunkBufferAhead))
 			rc.destroy()
 		}

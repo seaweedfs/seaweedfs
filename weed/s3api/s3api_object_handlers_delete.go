@@ -787,6 +787,13 @@ func (s3a *S3ApiServer) DeleteMultipleObjectsHandler(w http.ResponseWriter, r *h
 		auditLog = s3err.GetAccessLog(r, http.StatusNoContent, s3err.ErrNone)
 	}
 
+	release, errCode := s3a.LimitBucketOnly(r, bucket, s3_constants.ACTION_WRITE)
+	defer release()
+	if errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
+
 	// Get detailed versioning state for proper handling of suspended vs enabled versioning
 	versioningState, err := s3a.getVersioningState(bucket)
 	if err != nil {
@@ -814,6 +821,7 @@ func (s3a *S3ApiServer) DeleteMultipleObjectsHandler(w http.ResponseWriter, r *h
 
 	outcomes := make([]deleteKeyOutcome, len(deleteObjects.Objects))
 	err = s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		r := objectKeyPolicyRequest(r, r.Method, bucket, "", "")
 		// delete file entries
 		deleteKey := func(object ObjectIdentifier) (outcome deleteKeyOutcome) {
 			if outcome.code = validateDeleteObjectIdentifier(object); outcome.code != s3err.ErrNone {
@@ -831,6 +839,11 @@ func (s3a *S3ApiServer) DeleteMultipleObjectsHandler(w http.ResponseWriter, r *h
 			}
 			if _, err := s3a.validateTableBucketObjectPathOrVerify(bucket, key); err != nil {
 				outcome.code = s3err.ErrAccessDenied
+				return outcome
+			}
+			r, identity, code := s3a.iam.refreshIdentity(r, identity)
+			if code != s3err.ErrNone {
+				outcome.code = code
 				return outcome
 			}
 			keyReq := requestWithIfMatch(r, object.ETag)
