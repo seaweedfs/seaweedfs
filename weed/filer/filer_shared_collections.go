@@ -90,10 +90,10 @@ func (f *Filer) isMarkedShared(ctx context.Context, collection string) (bool, er
 	return err == nil, err
 }
 
-// NoteNewBucket is called before entry is stored at a path that was free. If it
-// is a bucket and its collection is there already, that is marked: what it holds
-// is not from this bucket. CreateEntry calls it, except in a store transaction,
-// which must not wait for the master: call it before the transaction begins.
+// NoteNewBucket is called before bucket is stored. If it is a bucket that is not
+// there yet and its collection is, that is marked: what it holds is not from this
+// bucket. CreateEntry calls it, except in a store transaction, which must not
+// wait for the master: call it before the transaction begins.
 func (f *Filer) NoteNewBucket(ctx context.Context, bucket *Entry) error {
 	if f.MasterClient == nil || !f.IsBucket(bucket) {
 		return nil
@@ -101,6 +101,11 @@ func (f *Filer) NoteNewBucket(ctx context.Context, bucket *Entry) error {
 	// a bucket that fs.meta.load or filer.sync puts back comes after its volumes
 	if !bucket.Crtime.IsZero() && time.Since(bucket.Crtime) > time.Hour {
 		return nil
+	}
+	if _, err := f.FindEntryWithoutRemoteFetch(ctx, bucket.FullPath); err == nil {
+		return nil // an update of a bucket, whose collection is its own
+	} else if !errors.Is(err, filer_pb.ErrNotFound) {
+		return fmt.Errorf("find bucket %s: %w", bucket.Name(), err)
 	}
 	rules := f.FilerConf.Snapshot()
 	collection := f.collectionOfBucket(rules, bucket.Name())
