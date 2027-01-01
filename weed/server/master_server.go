@@ -305,7 +305,7 @@ func (ms *MasterServer) registerRoutes(r *mux.Router) {
 		r.HandleFunc("/vol/status", ms.guard.WhiteList(ms.proxyToLeader(requestIDMiddleware(ms.volumeStatusHandler))))
 		r.HandleFunc("/vol/vacuum", ms.guard.WhiteList(ms.proxyToLeader(requestIDMiddleware(ms.volumeVacuumHandler))))
 		r.HandleFunc("/submit", ms.guard.WhiteList(requestIDMiddleware(ms.submitFromMasterServerHandler)))
-		r.HandleFunc("/collection/info", ms.guard.WhiteList(requestIDMiddleware(ms.collectionInfoHandler)))
+		r.HandleFunc("/collection/info", ms.guard.WhiteList(ms.proxyToLeader(requestIDMiddleware(ms.collectionInfoHandler))))
 		/*
 			r.HandleFunc("/stats/health", ms.guard.WhiteList(statsHealthHandler))
 			r.HandleFunc("/stats/counter", ms.guard.WhiteList(statsCounterHandler))
