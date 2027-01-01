@@ -1308,12 +1308,12 @@ func TestVerifySyncLeavesOutWhatIsNeverSynced(t *testing.T) {
 		t.Errorf("missing=%d onlyInB=%d, want only lost.txt missing", missing, onlyInB)
 	}
 
-	// Nothing on B: the three top directories and the two objects are missing,
-	// the log, the cursor and the upload of A are not.
+	// Nothing on B: two top directories and the two objects are missing. The log
+	// of A with its parents, the cursor and the upload are not.
 	empty := &verifyTestFilerClient{entriesByDir: map[string][]*filer_pb.Entry{}}
 	result = compare(clientA, empty)
-	if missing := result.missingCount.Load(); missing != 5 {
-		t.Errorf("missing=%d on an empty cluster, want buckets, etc, topics and the two objects", missing)
+	if missing := result.missingCount.Load(); missing != 4 {
+		t.Errorf("missing=%d on an empty cluster, want buckets, etc and the two objects", missing)
 	}
 }
 

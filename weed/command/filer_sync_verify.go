@@ -464,8 +464,12 @@ func compareDirectory(ctx context.Context,
 				// child write can bump the parent's mtime even though
 				// older missing files exist underneath. The cutoff is
 				// applied per-file inside countMissingRecursive.
-				reportDiff(diffMissing, dirA, entryA, nil, result)
-				countMissingRecursive(ctx, clientA, path.Join(dirA, entryA.Name), cutoffTime, result)
+				missing := path.Join(dirA, entryA.Name)
+				// a filer makes the parents of its metadata log without an event
+				if !strings.HasPrefix(filer.SystemLogDir, missing+"/") {
+					reportDiff(diffMissing, dirA, entryA, nil, result)
+				}
+				countMissingRecursive(ctx, clientA, missing, cutoffTime, result)
 			} else if isTooRecent(entryA, cutoffTime) {
 				result.skippedRecent.Add(1)
 			} else {
