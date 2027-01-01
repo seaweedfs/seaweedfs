@@ -378,7 +378,7 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		})
 		memberReq.Header.Del("Content-Type") // the archive's
 		memberReq.ContentLength = 0
-		etag, errCode, _ := s3a.putDirectoryMarker(memberReq, bucket, markerKey, http.NoBody, tagSet, objectLockEnabled)
+		etag, errCode, _ := s3a.putDirectoryMarker(memberReq, bucket, markerKey, http.NoBody, tagSet)
 		if errCode != s3err.ErrNone {
 			fail(memberKey, errCode)
 			return
