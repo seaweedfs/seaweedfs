@@ -1,8 +1,10 @@
 package policy_engine
 
 import (
+	"fmt"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -32,6 +34,7 @@ func init() {
 		"aws:UserAgent",
 		"aws:userid",
 		"aws:username",
+		LDAPUsernameKey,
 		"s3:authType",
 		"s3:delimiter",
 		"s3:if-match",
@@ -85,6 +88,78 @@ func CanonicalConditionKey(key string) string {
 	return key
 }
 
+// LDAPUsernameKey is the condition key with the name that an LDAP provider has for the
+// user who logged in.
+const LDAPUsernameKey = "ldap:username"
+
+// ServerConditionKey reports whether only the server may set key, from the request or from what it
+// knows of the caller, so a claim of that name must not fill it in. Of the aws: keys, only the
+// tags, the user and some of the session come from the identity.
+func ServerConditionKey(key string) bool {
+	lower := strings.ToLower(key)
+	for _, ns := range []string{"s3:", "s3vectors:", "s3tables:", "s3express:", "sts:"} {
+		if strings.HasPrefix(lower, ns) {
+			return true
+		}
+	}
+	if !strings.HasPrefix(lower, "aws:") {
+		return false
+	}
+	switch lower {
+	case "aws:userid", "aws:username", "aws:sourceidentity", "aws:tokenissuetime":
+		return false
+	case "aws:principalaccount", "aws:principalarn", "aws:principaltype":
+		return true
+	}
+	return !strings.HasPrefix(lower, "aws:principal") && !strings.HasPrefix(lower, "aws:multifactorauth")
+}
+
+// AddIdentityClaims adds the claims of the caller to the context that its policies are decided on:
+// under their names, unless the key is the server's or has a value, and under jwt:<name>. A claim
+// that is itself named jwt:<name> does not stand in for the claim of that name. is_admin as a bool
+// is a flag of the gateway, not a claim, which would be text.
+func AddIdentityClaims(requestContext, claims map[string]interface{}) {
+	for name, value := range claims {
+		if _, exists := requestContext[name]; !exists && !ServerConditionKey(name) {
+			requestContext[name] = value
+		}
+	}
+	for name, value := range claims {
+		if flag, _ := value.(bool); flag && name == "is_admin" {
+			continue
+		}
+		if !strings.HasPrefix(name, "jwt:") {
+			requestContext["jwt:"+name] = value
+		}
+	}
+}
+
+// ClaimValues returns what a condition compares for a claim: its value, or those of a list.
+func ClaimValues(claim interface{}) []string {
+	switch v := claim.(type) {
+	case nil:
+		return nil
+	case []string:
+		return v
+	case []interface{}:
+		values := make([]string, len(v))
+		for i, item := range v {
+			values[i] = claimString(item)
+		}
+		return values
+	}
+	return []string{claimString(claim)}
+}
+
+// claimString writes a claim as text, and a number, which JSON has as a float64, without
+// an exponent if it is a whole one.
+func claimString(claim interface{}) string {
+	if v, ok := claim.(float64); ok && v == float64(int64(v)) {
+		return strconv.FormatInt(int64(v), 10)
+	}
+	return fmt.Sprintf("%v", claim)
+}
+
 // CopySourceKey has the object that a request copies as its value, as bucket/key.
 // CopySourceVersionKey has the version, if the request names one, and CopySourceHeaderKey the
 // header as the client sent it. No header has a slash in its name, so a client cannot set them.
@@ -131,9 +206,7 @@ func normalizeCopySource(pattern string) string {
 // cutCopySourceVersion splits a pattern where ParseCopySource splits a header, but not in the name
 // of a variable. In a pattern with wildcards, an earlier question mark is one of them.
 func cutCopySourceVersion(pattern string, like bool) (path, version string, named bool) {
-	masked := PolicyVariableRegex.ReplaceAllStringFunc(pattern, func(variable string) string {
-		return strings.Repeat("_", len(variable))
-	})
+	masked := maskVariables(pattern)
 	path, query, named := strings.Cut(masked, "?versionId=")
 	if !named || !like && strings.Contains(path, "?") {
 		return pattern, "", false

@@ -52,9 +52,10 @@ func (st *S3TablesApiServer) SetDefaultAllow(allow bool) {
 	st.handler.SetDefaultAllow(allow)
 }
 
-// SetIAMAuthorizer injects the IAM authorizer for S3 Tables IAM checks.
-func (st *S3TablesApiServer) SetIAMAuthorizer(authorizer s3tables.IAMAuthorizer) {
-	st.handler.SetIAMAuthorizer(authorizer)
+// SetIAMAuthorizer injects the IAM authorizer for S3 Tables IAM checks, and what
+// yields the values that a request has for conditions.
+func (st *S3TablesApiServer) SetIAMAuthorizer(authorizer s3tables.IAMAuthorizer, requestConditions func(*http.Request) map[string]interface{}) {
+	st.handler.SetIAMAuthorizer(authorizer, requestConditions)
 }
 
 // SetIAMPolicyEvaluator injects the evaluator of the caller's attached IAM policies.
@@ -66,6 +67,12 @@ func (st *S3TablesApiServer) SetIAMPolicyEvaluator(evaluator s3tables.IAMPolicyE
 // account IDs for S3 Tables legacy-owner checks.
 func (st *S3TablesApiServer) SetLocalAccountChecker(fn func(string) bool) {
 	st.handler.SetLocalAccountChecker(fn)
+}
+
+// SetSharedPrincipalChecker injects the predicate recognizing accounts that
+// several configured identities share.
+func (st *S3TablesApiServer) SetSharedPrincipalChecker(fn func(principal, name string) bool) {
+	st.handler.SetSharedPrincipalChecker(fn)
 }
 
 // SetEncryptionChecker sets the handler's SSE-S3 availability predicate.
@@ -86,7 +93,7 @@ func (st *S3TablesApiServer) SetTrustedIssuerSource(fn func(context.Context) []s
 
 // S3TablesHandler handles S3 Tables API requests
 func (st *S3TablesApiServer) S3TablesHandler(w http.ResponseWriter, r *http.Request) {
-	st.handler.HandleRequest(w, r, st)
+	st.handler.HandleRequest(w, s3tables.WithObjectReader(r, st.s3a), st)
 }
 
 // WithFilerClient implements the s3tables.FilerClient interface
@@ -103,14 +110,16 @@ func (s3a *S3ApiServer) registerS3TablesRoutes(router *mux.Router) *mux.Router {
 	s3TablesApi.SetMetadataReader(func(ctx context.Context, bucketName, metadataLocation string) ([]byte, error) {
 		return iceberg.MetadataAtLocation(ctx, s3a, bucketName, metadataLocation)
 	})
+	s3TablesApi.handler.SetBucketDeleted(s3a.PruneBucketActions)
 	if s3a.iam != nil {
-		s3TablesApi.SetLocalAccountChecker(s3a.iam.isConfiguredAccountID)
+		s3TablesApi.SetLocalAccountChecker(s3a.iam.IsConfiguredAccountID)
+		s3TablesApi.SetSharedPrincipalChecker(s3a.SharesCatalogPrincipal)
 		s3TablesApi.SetIAMPolicyEvaluator(s3a)
 	}
 	if s3a.iam != nil && s3a.iam.iamIntegration != nil {
 		s3TablesApi.SetDefaultAllow(s3a.iam.iamIntegration.DefaultAllow())
 		if s3Integration, ok := s3a.iam.iamIntegration.(*S3IAMIntegration); ok && s3Integration.iamManager != nil {
-			s3TablesApi.SetIAMAuthorizer(s3Integration.iamManager)
+			s3TablesApi.SetIAMAuthorizer(s3Integration.iamManager, s3Integration.extractRequestContext)
 			s3TablesApi.SetTrustedIssuerSource(s3Integration.trustedOIDCIssuers)
 		}
 	} else {
@@ -802,30 +811,8 @@ func buildUntagResourceRequest(r *http.Request) (interface{}, error) {
 // internal test harnesses running against a default-allow server —
 // must sign with SERVICE=s3tables.
 func isS3TablesSignedRequest(r *http.Request) bool {
-	// AK/DATE/REGION/SERVICE/aws4_request, split the way parseCredentialHeader
-	// does: a region named s3tables must not match.
-	parts := strings.Split(extractCredentialScope(r), "/")
-	return len(parts) == 5 && parts[3] == "s3tables"
-}
-
-// extractCredentialScope returns the raw credential value from either the
-// Authorization header or the X-Amz-Credential query parameter, without the
-// "Credential=" prefix. Returns the empty string when neither is present.
-func extractCredentialScope(r *http.Request) string {
-	if auth := r.Header.Get("Authorization"); auth != "" {
-		idx := strings.Index(auth, "Credential=")
-		if idx >= 0 {
-			tail := auth[idx+len("Credential="):]
-			if comma := strings.IndexByte(tail, ','); comma >= 0 {
-				tail = tail[:comma]
-			}
-			return strings.TrimSpace(tail)
-		}
-	}
-	if cred := r.URL.Query().Get("X-Amz-Credential"); cred != "" {
-		return cred
-	}
-	return ""
+	_, service := RequestSigningScope(r)
+	return service == "s3tables"
 }
 
 // authenticateS3Tables wraps the handler with IAM authentication using AuthSignatureOnly
@@ -833,6 +820,7 @@ func extractCredentialScope(r *http.Request) string {
 // which performs granular permission checks based on the specific operation.
 func (s3a *S3ApiServer) authenticateS3Tables(f http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		f := s3a.AbortWhenIdentityGone(f)
 		r, errCode := s3a.authenticateS3TablesRequest(r)
 		if errCode != s3err.ErrNone {
 			s3err.WriteErrorResponse(w, r, errCode)
@@ -850,6 +838,7 @@ func (s3a *S3ApiServer) authenticateS3TablesRequest(r *http.Request) (*http.Requ
 		return r, s3err.ErrNone
 	}
 
+	r = s3_constants.EnsureIdentityHolder(r) // for the access key
 	// Use AuthSignatureOnly to authenticate the request without authorizing specific actions
 	identity, errCode := s3a.iam.AuthSignatureOnly(r)
 	if errCode != s3err.ErrNone {

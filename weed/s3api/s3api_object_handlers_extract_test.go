@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"archive/tar"
 	"archive/zip"
 	"bytes"
 	"crypto/md5"
@@ -14,11 +15,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 func makeZipArchive(t *testing.T, members map[string]string) []byte {
@@ -272,6 +276,48 @@ func TestExtractZipPutObjectGoodArchiveMd5(t *testing.T) {
 	}
 }
 
+// A policy sees the headers of the upload for every member, also those that
+// describe the archive and so are not applied to the members.
+func TestExtractPolicySeesArchiveChecksumHeaders(t *testing.T) {
+	for _, tc := range []struct{ header, value string }{
+		{"x-amz-content-sha256", "UNSIGNED-PAYLOAD"},
+		{"x-amz-sdk-checksum-algorithm", "CRC32"},
+		{"x-amz-trailer", "x-amz-checksum-crc32"},
+	} {
+		for _, kind := range []string{"zip", "tar"} {
+			t.Run(tc.header+" "+kind, func(t *testing.T) {
+				s3a, filerImpl := newExtractTestServer(t)
+				s3a.policyEngine = NewBucketPolicyEngine()
+				if err := s3a.policyEngine.engine.SetBucketPolicy("b", `{"Version":"2012-10-17","Statement":[
+					{"Effect":"Deny","Principal":"*","Action":"s3:PutObject","Resource":"arn:aws:s3:::b/audit/*",
+					 "Condition":{"StringEquals":{"s3:`+tc.header+`":"`+tc.value+`"}}}]}`); err != nil {
+					t.Fatal(err)
+				}
+				body := makeZipArchive(t, map[string]string{"a.txt": "hello", "audit/log.txt": "x", "audit/dir/": ""})
+				headers := []string{tc.header, tc.value, "Content-Encoding", "gzip", s3_constants.AmzMetaSnowballIgnoreErrors, "true"}
+				if kind == "tar" {
+					body = makeTarArchive(t,
+						&tar.Header{Name: "audit/log.txt"},
+						&tar.Header{Name: "audit/dir/", Typeflag: tar.TypeDir},
+						&tar.Header{Name: "a.txt"})
+				}
+				extractSnowball(t, s3a, filerImpl, body, headers...)
+
+				entry := filerImpl.entries["/buckets/b/a.txt"]
+				if len(filerImpl.entries) != 1 || entry == nil {
+					t.Fatalf("entries = %v, want a.txt only", filerImpl.entries)
+				}
+				if got := string(entry.Extended[s3_constants.ExtChecksumAlgorithm]); got != s3_constants.AmzChecksumCRC64NVME {
+					t.Errorf("checksum algorithm of the member = %q, want the default", got)
+				}
+				if got, found := entry.Extended["Content-Encoding"]; found {
+					t.Errorf("the member has the archive's Content-Encoding %q", got)
+				}
+			})
+		}
+	}
+}
+
 func TestExtractZipPutObjectNotAZip(t *testing.T) {
 	s3a, filerImpl := newExtractTestServer(t)
 
@@ -461,5 +507,101 @@ func TestExtractZipMembersStayOutOfReservedFolders(t *testing.T) {
 				t.Fatalf("%s replaced: %+v", tc.path, entry)
 			}
 		})
+	}
+}
+
+// The ACL of an archive's request is set on each member, so each needs s3:PutObjectAcl
+// for its own key, as a PutObject of that key with the ACL does.
+func TestExtractZipMembersNeedPermissionForTheirACL(t *testing.T) {
+	const keepPrivate = `{"Effect":"Deny","Action":"s3:PutObjectAcl","Resource":"arn:aws:s3:::b/dir/private*"}`
+	const keepPrivateWrites = `{"Effect":"Deny","Action":"s3:PutObject","Resource":"arn:aws:s3:::b/dir/private*","Condition":{"StringEquals":{"s3:x-amz-acl":"public-read"}}}`
+	const keepUntagged = `{"Effect":"Deny","Action":"s3:PutObjectAcl","Resource":"arn:aws:s3:::b/dir/*","Condition":{"StringNotEquals":{"s3:ExistingObjectTag/class":"public"}}}`
+	const keepTagged = `{"Effect":"Deny","Action":"s3:PutObjectAcl","Resource":"arn:aws:s3:::b/dir/*","Condition":{"StringEquals":{"s3:ExistingObjectTag/class":"private"}}}`
+	publicTags := map[string]string{"open.txt": "public", "opened": "public", "private.txt": "private", "privates": "private", "archive.zip": "public"}
+	allow := func(actions string) string {
+		return `{"Effect":"Allow","Action":[` + actions + `],"Resource":"arn:aws:s3:::b/*"}`
+	}
+	writes := allow(`"s3:PutObject","s3:PutObjectAcl"`)
+	document := func(statements string) string { return `{"Version":"2012-10-17","Statement":[` + statements + `]}` }
+
+	for _, tc := range []struct {
+		name, userPolicy, bucketPolicy string
+		actions                        []Action
+		authOff                        bool
+		stored                         map[string]string
+	}{
+		{name: "user policy", userPolicy: writes + "," + keepPrivate},
+		{name: "condition of a user policy", userPolicy: writes + "," + keepPrivateWrites},
+		{name: "ACL allowed elsewhere only", userPolicy: allow(`"s3:PutObject"`) + `,{"Effect":"Allow","Action":"s3:PutObjectAcl","Resource":["arn:aws:s3:::b/dir/archive.zip","arn:aws:s3:::b/dir/open*"]}`},
+		{name: "bucket policy", actions: []Action{"Write:b", "WriteAcp:b"}, bucketPolicy: keepPrivate},
+		{name: "bucket policy for an administrator", actions: []Action{s3_constants.ACTION_ADMIN}, bucketPolicy: keepPrivate},
+		{name: "bucket policy, authentication off", authOff: true, bucketPolicy: keepPrivate},
+		{name: "tags of the stored objects", actions: []Action{"Write:b", "WriteAcp:b"}, bucketPolicy: keepUntagged, stored: publicTags},
+		{name: "denied tag of the stored objects", actions: []Action{"Write:b", "WriteAcp:b"}, bucketPolicy: keepTagged, stored: publicTags},
+		{name: "tags of the stored objects for an administrator", actions: []Action{s3_constants.ACTION_ADMIN}, bucketPolicy: keepUntagged, stored: publicTags},
+		{name: "tags of the stored objects, authentication off", authOff: true, bucketPolicy: keepUntagged, stored: publicTags},
+		{name: "actions", actions: []Action{"Write:b", "WriteAcp:b/dir/archive*", "WriteAcp:b/dir/open*"}},
+	} {
+		for _, acl := range []string{"none", "header", "query"} {
+			t.Run(tc.name+"/"+acl, func(t *testing.T) {
+				s3a, filerImpl := newExtractTestServer(t)
+				s3a.policyEngine = NewBucketPolicyEngine()
+				s3a.iam.policyEngine = s3a.policyEngine
+				s3a.iam.objectEntryForPolicy = s3a.objectEntryForPolicy
+				before := map[string]*filer_pb.Entry{}
+				for name, class := range tc.stored {
+					marker := !strings.Contains(name, ".")
+					entry := &filer_pb.Entry{Name: name, IsDirectory: marker, Attributes: &filer_pb.FuseAttributes{},
+						Extended: map[string][]byte{s3_constants.AmzObjectTaggingPrefix + "class": []byte(class)}}
+					if marker {
+						entry.Attributes.Mime = s3_constants.FolderMimeType
+					}
+					filerImpl.entries["/buckets/b/dir/"+name] = entry
+					before[name] = proto.Clone(entry).(*filer_pb.Entry)
+				}
+				if tc.bucketPolicy != "" {
+					statement := strings.Replace(tc.bucketPolicy, `{"Effect"`, `{"Principal":"*","Effect"`, 1)
+					require.NoError(t, s3a.policyEngine.engine.SetBucketPolicy("b", document(statement)))
+				}
+				account := &Account{Id: "archiver", DisplayName: "archiver"}
+				identity := &Identity{Name: "archiver", Account: account, IsStatic: true, Actions: tc.actions,
+					Credentials: []*Credential{{AccessKey: routingTestAccessKey, SecretKey: routingTestSecretKey}}}
+				if tc.userPolicy != "" {
+					require.NoError(t, s3a.iam.PutPolicy("archive", document(tc.userPolicy)))
+					identity.PolicyNames = []string{"archive"}
+				}
+				s3a.iam.accounts[account.Id] = account
+				s3a.iam.accessKeyIdent[routingTestAccessKey] = identity
+				s3a.iam.nameToIdentity[identity.Name] = identity
+				s3a.iam.isAuthEnabled = !tc.authOff
+				s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Owner: account.Id, Ownership: s3_constants.OwnershipObjectWriter})
+
+				body := makeZipArchive(t, map[string]string{"open.txt": "1", "opened/": "", "private.txt": "2", "privates/": ""})
+				r := httptest.NewRequest(http.MethodPut, "http://s3/b/dir/archive.zip", bytes.NewReader(body))
+				r = mux.SetURLVars(r, map[string]string{"bucket": "b", "object": "dir/archive.zip"})
+				r.Header.Set(s3_constants.SeaweedFSExtract, "zip")
+				switch acl {
+				case "header":
+					r.Header.Set(s3_constants.AmzCannedAcl, "public-read")
+				case "query":
+					r.URL.RawQuery = "x-amz-acl=public-read"
+				}
+				signRoutingTestRequest(t, r, string(body), "s3")
+				rec := httptest.NewRecorder()
+				s3a.iam.Auth(s3a.PutObjectHandler, s3_constants.ACTION_WRITE)(rec, r)
+
+				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+				for key, written := range map[string]bool{"open.txt": true, "opened": true, "private.txt": acl == "none", "privates": acl == "none"} {
+					entry := filerImpl.entries["/buckets/b/dir/"+key]
+					if written {
+						// It replaces what was stored before, and has no tags.
+						require.NotNil(t, entry, "%s: %s", key, rec.Body.String())
+						require.NotContains(t, entry.Extended, s3_constants.AmzObjectTaggingPrefix+"class", key)
+					} else {
+						require.True(t, proto.Equal(before[key], entry), "%s changed to %v: %s", key, entry, rec.Body.String())
+					}
+				}
+			})
+		}
 	}
 }

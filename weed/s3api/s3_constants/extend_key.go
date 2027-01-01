@@ -1,5 +1,7 @@
 package s3_constants
 
+import "strings"
+
 const (
 	ExtAmzPrefix                = "Seaweed-X-Amz-"
 	ExtAmzOwnerKey              = "Seaweed-X-Amz-Owner"
@@ -28,6 +30,7 @@ const (
 	ExtMultipartCommitTarget        = "Seaweed-Multipart-Commit-Target"
 	ExtMultipartFileMode            = "Seaweed-X-Amz-Multipart-File-Mode"
 	ExtMultipartInitiator           = "Seaweed-X-Amz-Multipart-Initiator"
+	ExtMultipartDefaultRetention    = "Seaweed-X-Amz-Multipart-Default-Retention"
 	// Wall-clock nanoseconds (int64 as decimal string) captured at the
 	// moment a versioned entry was demoted from current to noncurrent
 	// by a later PUT or delete marker. Read by the s3 lifecycle engine
@@ -40,6 +43,10 @@ const (
 	// the directory becomes current. Unlike an absent latest pointer, which a
 	// replica may simply not have received yet, this is an explicit signal.
 	ExtNullVersionIsLatestKey = "Seaweed-X-Amz-Null-Version-Is-Latest"
+
+	// Set on a null object that a multipart completion wrote before it retired
+	// the latest pointer: the version file the pointer named at that time.
+	ExtMultipartDisplacedVersionKey = "Seaweed-X-Amz-Multipart-Displaced-Version"
 
 	// Per-bucket opt-in for the PutObject lifecycle TTL fast path ("true"
 	// to enable). When on, an Expiration.Days rule is stamped as a volume
@@ -92,3 +99,41 @@ const (
 	VersioningEnabled   = "Enabled"
 	VersioningSuspended = "Suspended"
 )
+
+// IsGatewayAttribute reports whether an extended attribute holds what the
+// gateways decide by: owners, ACLs, policies, bucket settings, tags, locks,
+// versions, open uploads and the records of the table catalog. Only the
+// gateways and the admin tools write these. Encryption state is not included.
+func IsGatewayAttribute(key string) bool {
+	switch key {
+	case ExtAllowEmptyFolders, // a mount sets it on its bucket
+		ExtETagKey: // describes the content, goes when that changes
+		return false
+	case ExtMultipartObjectKey, ExtMultipartCommitTarget, SeaweedFSUploadHeaders:
+		return true
+	}
+	for _, prefix := range gatewayAttributePrefixes {
+		if strings.HasPrefix(key, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+var gatewayAttributePrefixes = []string{
+	ExtAmzPrefix,
+	ExtS3TablesPrefix,
+	AmzObjectTaggingPrefix,
+	"s3vectors-",
+	"s3-", // the owner, the policy and the lifecycle configuration of a bucket
+	"Lock-Default-",
+}
+
+// LatestVersionFileName returns the name of the file that the latest pointer of a
+// .versions folder points to, or "" when it has none that can be a file of that folder.
+func LatestVersionFileName(extended map[string][]byte) string {
+	if name := string(extended[ExtLatestVersionFileNameKey]); IsValidPathSegment(name) {
+		return name
+	}
+	return ""
+}

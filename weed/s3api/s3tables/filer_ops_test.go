@@ -8,6 +8,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables/s3tablestest"
+	"github.com/seaweedfs/seaweedfs/weed/util/constants"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -27,6 +28,10 @@ type deleteEntryStub struct {
 func (s *deleteEntryStub) DeleteEntry(_ context.Context, req *filer_pb.DeleteEntryRequest, _ ...grpc.CallOption) (*filer_pb.DeleteEntryResponse, error) {
 	s.req = req
 	return s.resp, s.err
+}
+
+func (s *deleteEntryStub) LookupDirectoryEntry(context.Context, *filer_pb.LookupDirectoryEntryRequest, ...grpc.CallOption) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	return nil, filer_pb.ErrNotFound
 }
 
 func TestDeleteDirectoryReportsRejectedDelete(t *testing.T) {
@@ -79,7 +84,7 @@ func TestDeleteDirectoryDeletesTheSubtree(t *testing.T) {
 // delete must keep the conflict itself: a name that changed under the delete
 // is a concurrent update, not a success.
 func TestDeleteDirectoryIfMatchesReportsAVanishedEntry(t *testing.T) {
-	stub := &deleteEntryStub{err: status.Error(codes.FailedPrecondition,
+	stub := &deleteEntryStub{SeaweedFilerClient: s3tablestest.Start(t).Client, err: status.Error(codes.FailedPrecondition,
 		"extended attribute precondition /buckets/b/ns: "+filer_pb.ErrNotFound.Error())}
 
 	err := (&S3TablesHandler{}).deleteDirectoryIfMatches(context.Background(), stub, "/buckets/b/ns",
@@ -88,10 +93,23 @@ func TestDeleteDirectoryIfMatchesReportsAVanishedEntry(t *testing.T) {
 	assert.ErrorIs(t, err, ErrConcurrentUpdate)
 }
 
+// A retry does not get past a write-once file, so it is no concurrent update.
+func TestDeleteDirectoryReportsAWriteOnceFile(t *testing.T) {
+	stub := &deleteEntryStub{SeaweedFilerClient: s3tablestest.Start(t).Client, err: status.Error(codes.FailedPrecondition, constants.ErrMsgHoldsWriteOnce)}
+	for name, err := range map[string]error{
+		"deleteDirectory":          (&S3TablesHandler{}).deleteDirectory(context.Background(), stub, "/buckets/b/ns/t"),
+		"deleteDirectoryIfMatches": (&S3TablesHandler{}).deleteDirectoryIfMatches(context.Background(), stub, "/buckets/b/ns/t", &filer_pb.Entry{}),
+	} {
+		assert.ErrorIs(t, err, ErrObjectLocked, name)
+		assert.NotErrorIs(t, err, ErrConcurrentUpdate, name)
+		assert.ErrorContains(t, err, "write-once", name)
+	}
+}
+
 // A precondition delete the filer refuses inside the response is not a
 // success either.
 func TestDeleteDirectoryIfMatchesReportsResponseError(t *testing.T) {
-	stub := &deleteEntryStub{resp: &filer_pb.DeleteEntryResponse{Error: "fail to delete non-empty folder"}}
+	stub := &deleteEntryStub{SeaweedFilerClient: s3tablestest.Start(t).Client, resp: &filer_pb.DeleteEntryResponse{Error: "fail to delete non-empty folder"}}
 
 	err := (&S3TablesHandler{}).deleteDirectoryIfMatches(context.Background(), stub, "/buckets/b/ns", &filer_pb.Entry{})
 

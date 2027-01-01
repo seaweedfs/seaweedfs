@@ -7,9 +7,11 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -173,8 +175,14 @@ func (f *liveTreeKvFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream g
 	return f.tree.ListEntries(req, stream)
 }
 
-func (f *liveTreeKvFiler) LookupDirectoryEntry(context.Context, *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
-	return &filer_pb.LookupDirectoryEntryResponse{}, nil
+func (f *liveTreeKvFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	resp := &filer_pb.LookupDirectoryEntryResponse{}
+	for _, entry := range f.tree.dirs[req.Directory] {
+		if entry.Name == req.Name {
+			resp.Entry = entry
+		}
+	}
+	return resp, nil
 }
 
 func startLiveTreeBackup(t *testing.T) (*liveTreeKvFiler, pb.ServerAddress, grpc.DialOption, string, FilerBackupOptions) {
@@ -287,5 +295,102 @@ func TestFilerBackup_SkipsSSECObjects(t *testing.T) {
 				t.Errorf("resume position %d is held before the last event %d", resumeTsNs, lastTsNs)
 			}
 		})
+	}
+}
+
+// What no later try can store is left out, and the backup goes on.
+func TestFilerBackup_LeavesOutWhatCannotBeStored(t *testing.T) {
+	file := func(name string) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: name, Content: []byte("plain"), Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 5}}
+	}
+	folder := func(name string) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: name, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0755)}}
+	}
+	link := file("link")
+	link.Attributes.FileMode, link.Attributes.SymlinkTarget = uint32(os.ModeSymlink|0777), strings.Repeat("a/", 5000)
+	for name, tc := range map[string]struct {
+		dir   string
+		entry *filer_pb.Entry
+		tree  []*filer_pb.Entry // of /live
+	}{
+		"link with a long target": {"/live", link, []*filer_pb.Entry{link}},
+		"file in the way":         {"/live/kept", file("b"), []*filer_pb.Entry{folder("kept")}},
+		"folder in the way":       {"/live", file("folder"), []*filer_pb.Entry{file("folder")}},
+	} {
+		for _, inWalk := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, in the first walk=%t", name, inWalk), func(t *testing.T) {
+				fake, _, dial, destination, options := startLiveTreeBackup(t)
+				kept := []string{filepath.Join(destination, "live", "kept"), filepath.Join(destination, "live", "folder", "kept")}
+				if err := os.MkdirAll(filepath.Dir(kept[1]), 0755); err != nil {
+					t.Fatal(err)
+				}
+				for _, path := range kept {
+					if err := os.WriteFile(path, []byte("kept"), 0644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				fake.tree.dirs["/live"] = append(slices.Clone(tc.tree), file("z.txt"))
+				if tc.dir != "/live" {
+					fake.tree.dirs[tc.dir] = []*filer_pb.Entry{tc.entry}
+				}
+				var timeAgo time.Duration
+				lastTsNs := time.Now().UnixNano()
+				if !inWalk {
+					timeAgo = time.Minute
+					for _, created := range []*filer_pb.SubscribeMetadataResponse{event(tc.dir, tc.dir, nil, tc.entry), event("/live", "/live", nil, file("z.txt"))} {
+						lastTsNs++
+						created.TsNs = lastTsNs
+						fake.events = append(fake.events, created)
+					}
+				}
+				options.timeAgo = &timeAgo
+
+				before := notBackedUp.Load()
+				resumeTsNs, err := doFilerBackup(dial, &options, nil, nil, nil, 1, 1, 0)
+				if err == nil || !strings.Contains(err.Error(), "end of events") {
+					t.Fatalf("doFilerBackup = %v, want it to reach the end of the events", err)
+				}
+				if _, err := os.Stat(filepath.Join(destination, "live", "z.txt")); err != nil {
+					t.Errorf("the next file is not backed up: %v", err)
+				}
+				for _, path := range kept {
+					if content, err := os.ReadFile(path); string(content) != "kept" {
+						t.Errorf("%s in the backup is %q, %v", path, content, err)
+					}
+				}
+				if left := notBackedUp.Load() - before; left != 1 {
+					t.Errorf("%d entries were counted as left out, want 1", left)
+				}
+				if !inWalk && resumeTsNs < lastTsNs-1 {
+					t.Errorf("resume position %d is held before the last event %d", resumeTsNs, lastTsNs)
+				}
+			})
+		}
+	}
+}
+
+// A file in the way can go with an event that is still being applied.
+func TestEntryInTheWayIsFinalOnlyForTheOldestEvent(t *testing.T) {
+	clash := fmt.Errorf("mkdir: %w", filer_pb.ErrParentIsFile)
+	release, started := make(chan struct{}), make(chan struct{})
+	processor := NewMetadataProcessor(func(resp *filer_pb.SubscribeMetadataResponse) error {
+		close(started)
+		<-release
+		return nil
+	}, 4, 0)
+	older := event("/live", "", &filer_pb.Entry{Name: "a"}, nil)
+	older.TsNs = 1
+	processor.AddSyncJob(older)
+	<-started
+	if skipForGood("/live/a/b", clash, processor.isOldest(2)) {
+		t.Error("skipped while an older event is applied")
+	}
+	close(release)
+	processor.Drain()
+	if !skipForGood("/live/a/b", clash, processor.isOldest(2)) {
+		t.Error("not skipped with nothing older left")
+	}
+	if skipForGood("/live/a/b", syscall.ENOSPC, true) {
+		t.Error("skipped for a full disk")
 	}
 }

@@ -29,7 +29,7 @@ type PublicAccessBlockConfiguration struct {
 
 func parsePublicAccessBlock(data []byte) (*PublicAccessBlockConfiguration, error) {
 	var config PublicAccessBlockConfiguration
-	if err := xml.Unmarshal(data, &config); err != nil {
+	if err := unmarshalXML(data, &config); err != nil {
 		return nil, err
 	}
 	if len(config.Unknown) > 0 {
@@ -217,4 +217,17 @@ func rejectPublicGrants(config *BucketConfig, grants []*s3.Grant) s3err.ErrorCod
 		return s3err.ErrAccessDenied
 	}
 	return s3err.ErrNone
+}
+
+// mayStoreGrants is rejectPublicGrants with the setting that the bucket has now. It
+// runs before the grants are stored, as the data they come with can take long.
+func (s3a *S3ApiServer) mayStoreGrants(bucket string, grants []*s3.Grant) s3err.ErrorCode {
+	if !hasPublicGrant(grants) {
+		return s3err.ErrNone
+	}
+	config, errCode := s3a.getBucketConfig(bucket)
+	if errCode != s3err.ErrNone {
+		return errCode
+	}
+	return rejectPublicGrants(config, grants)
 }

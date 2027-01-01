@@ -12,6 +12,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	weed_server "github.com/seaweedfs/seaweedfs/weed/server"
 	stats_collect "github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -598,6 +599,7 @@ func runServer(cmd *Command, args []string) bool {
 	}
 
 	if *isStartingIam {
+		iamOptions.s3ConfigFile = s3Options.config
 		go func() {
 			time.Sleep(2 * time.Second)
 			iamOptions.startIamServer()
@@ -655,7 +657,25 @@ func idleTimeoutSeconds(seconds *int) time.Duration {
 	return time.Duration(min(int64(*seconds), math.MaxInt64/int64(time.Second))) * time.Second
 }
 
+// clientCertificateMargin is how long before its client certificate expires a
+// connection is closed. By default, an idle one is closed sooner than that.
+const clientCertificateMargin = 5 * time.Minute
+
+// closeBeforeCertificateExpires has a client open a new connection, with the
+// certificate it has by then, when that of the connection is about to expire.
+func closeBeforeCertificateExpires(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if end := security.ClientCertificateEnd(r.TLS); !end.IsZero() && time.Until(end) < clientCertificateMargin {
+			w.Header().Set("Connection", "close")
+		}
+		h.ServeHTTP(w, r)
+	})
+}
+
 func newHttpServer(h http.Handler, tlsConfig *tls.Config) *http.Server {
+	if tlsConfig != nil {
+		h = closeBeforeCertificateExpires(h)
+	}
 	s := &http.Server{
 		Handler:     util.PauseIdleTimeoutWhileHandling(h),
 		ConnContext: util.ConnContext,

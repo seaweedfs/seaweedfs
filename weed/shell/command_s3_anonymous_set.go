@@ -7,6 +7,7 @@ import (
 	"io"
 	"strings"
 
+	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -75,28 +76,27 @@ func (c *commandS3AnonymousSet) Do(args []string, commandEnv *CommandEnv, writer
 			return err
 		}
 
-		// Remove existing actions for this bucket
-		var kept []string
-		for _, a := range identity.Actions {
-			parts := strings.SplitN(a, ":", 2)
-			if len(parts) != 2 || parts[1] != *bucket {
-				kept = append(kept, a)
+		setAccess := func(identity *iam_pb.Identity) error {
+			// Remove existing actions for this bucket
+			var kept []string
+			for _, a := range identity.Actions {
+				parts := strings.SplitN(a, ":", 2)
+				if len(parts) != 2 || parts[1] != *bucket {
+					kept = append(kept, a)
+				}
 			}
+			for _, action := range granted {
+				kept = append(kept, action+":"+*bucket)
+			}
+			identity.Actions = kept
+			return nil
 		}
-
-		for _, action := range granted {
-			kept = append(kept, action+":"+*bucket)
-		}
-
-		identity.Actions = kept
 
 		if isNew {
+			setAccess(identity)
 			_, err = client.CreateUser(ctx, &iam_pb.CreateUserRequest{Identity: identity})
 		} else {
-			_, err = client.UpdateUser(ctx, &iam_pb.UpdateUserRequest{
-				Username: anonymousUserName,
-				Identity: identity,
-			})
+			err = credential.ChangeUserOfFiler(ctx, client, anonymousUserName, setAccess)
 		}
 		if err != nil {
 			return err

@@ -20,7 +20,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -642,6 +644,44 @@ func TestAtomicRenameEntrySkipsDescendantTargetLookups(t *testing.T) {
 
 	if got := len(queue.snapshot()); got != 3 {
 		t.Fatalf("event count = %d, want 3", got)
+	}
+}
+
+// A rename of a file finds a directory once an entry was created below the file.
+// A caller that asks for it then gets a refusal, and nothing moves.
+func TestAtomicRenameEntryFailIfSourceIsDirectory(t *testing.T) {
+	ctx := context.Background()
+	store := newRenameTestStore()
+	store.entries["/a"] = newFileEntry("/a", 101)
+	queue := &captureQueue{}
+	swapNotificationQueue(t, queue)
+	server := &FilerServer{filer: newRenameTestFiler(t, store), entryLockTable: util.NewLockTable[util.FullPath]()}
+	rename := func(from, to string) error {
+		_, err := server.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{
+			OldDirectory: "/", OldName: from, NewDirectory: "/", NewName: to, FailIfSourceIsDirectory: true,
+		})
+		return err
+	}
+
+	if err := rename("a", "b"); err != nil {
+		t.Fatalf("rename of a file: %v", err)
+	}
+	if err := server.filer.CreateEntry(ctx, newFileEntry("/b/child", 102), nil, false, false, nil, false, 255); err != nil {
+		t.Fatalf("create below the file: %v", err)
+	}
+
+	before := len(queue.snapshot())
+	err := rename("b", "c")
+	if status.Code(err) != codes.FailedPrecondition || !strings.HasSuffix(err.Error(), ": "+filer_pb.ErrExistingIsDirectory.Error()) {
+		t.Errorf("rename of a directory: %v, want FailedPrecondition: %v", err, filer_pb.ErrExistingIsDirectory)
+	}
+	for path, want := range map[util.FullPath]error{"/b": nil, "/b/child": nil, "/c": filer_pb.ErrNotFound, "/c/child": filer_pb.ErrNotFound} {
+		if _, err := store.FindEntry(ctx, path); err != want {
+			t.Errorf("find %s: %v, want %v", path, err, want)
+		}
+	}
+	if sent := len(queue.snapshot()) - before; sent != 0 {
+		t.Errorf("the refused rename sent %d events", sent)
 	}
 }
 

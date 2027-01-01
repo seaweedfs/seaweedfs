@@ -229,6 +229,16 @@ async fn join_parts<T>(
 
 // Not-found rules as in remote_storage/s3.rs: HEAD by the raw 404 status,
 // GET by the NoSuchKey code only.
+/// Stays at 4 GiB, as S3 takes parts of 5 MiB to 5 GiB. It takes 10000 of them,
+/// enough for the largest volume of 8 TiB. Mirrors uploadPartSize in Go.
+fn upload_part_size(file_size: u64) -> u64 {
+    let mut part_size: u64 = 64 << 20;
+    while part_size * 1000 < file_size && part_size < 4 << 30 {
+        part_size *= 4;
+    }
+    part_size
+}
+
 fn head_object_error(key: &str, e: SdkError<HeadObjectError, HttpResponse>) -> TierError {
     let message = format!("failed to head object {}: {}", key, DisplayErrorContext(&e));
     match e {
@@ -346,11 +356,7 @@ impl S3TierBackend {
             .map_err(|e| TierError::Io(format!("failed to stat file {}: {}", file_path, e)))?;
         let file_size = metadata.len();
 
-        // Calculate part size: start at 64MB, scale up for very large files (matches Go)
-        let mut part_size: u64 = 64 * 1024 * 1024;
-        while part_size * 1000 < file_size {
-            part_size *= 4;
-        }
+        let part_size = upload_part_size(file_size);
 
         // Initiate multipart upload
         let create_resp = self
@@ -546,7 +552,10 @@ impl S3TierBackend {
             .await
             .map_err(|e| head_object_error(key, e))?;
 
-        let file_size = head_resp.content_length().unwrap_or(0) as u64;
+        let file_size = head_resp
+            .content_length()
+            .and_then(|size| u64::try_from(size).ok())
+            .ok_or_else(|| TierError::Io(format!("head object {} returned no size", key)))?;
 
         // Pre-allocate file to full size so concurrent WriteAt-style writes work
         {
@@ -612,6 +621,16 @@ impl S3TierBackend {
                     .await
                     .map_err(|e| TierError::Io(format!("failed to read body: {}", e)))?;
                 let bytes = body.into_bytes();
+                // The file already has its full length, so missing bytes would stay zeros.
+                if bytes.len() as u64 != size {
+                    return Err(TierError::Io(format!(
+                        "get object {} range {} returned {} bytes, expected {}",
+                        key,
+                        range,
+                        bytes.len(),
+                        size
+                    )));
+                }
 
                 // Write at the correct offset (like Go's WriteAt)
                 let mut file = tokio::fs::OpenOptions::new()
@@ -942,6 +961,22 @@ mod tests {
     }
 
     #[test]
+    fn upload_part_size_is_within_the_limits_of_s3() {
+        for (file_size, want) in [
+            (0u64, 64u64 << 20),
+            (64_000 << 20, 64 << 20),
+            ((64_000 << 20) + 1, 256 << 20),
+            (1 << 40, 4 << 30),
+            ((4000 << 30) + 1, 4 << 30),
+            ((8 << 40) + (512 << 20), 4 << 30), // a volume with 5-byte offsets
+        ] {
+            let got = upload_part_size(file_size);
+            assert_eq!(got, want, "{} bytes", file_size);
+            assert!(got <= 5 << 30 && got * 10000 >= file_size);
+        }
+    }
+
+    #[test]
     fn block_on_tier_future_reuses_one_runtime() {
         let (first_runtime, first_thread) = probe().expect("first call");
         let (second_runtime, second_thread) = probe().expect("second call");
@@ -1075,6 +1110,79 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, TierError::Io(_)), "{err:?}");
+    }
+
+    /// Reports `head_size` for the object and answers every GET with "abc".
+    #[derive(Debug, Clone)]
+    struct ThreeBytes {
+        head_size: Option<u64>,
+    }
+
+    impl HttpConnector for ThreeBytes {
+        fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+            let (body, size) = if request.method() == "HEAD" {
+                (SdkBody::empty(), self.head_size)
+            } else {
+                (SdkBody::from("abc"), Some(3))
+            };
+            let mut response = HttpResponse::new(StatusCode::try_from(200).unwrap(), body);
+            if let Some(size) = size {
+                response
+                    .headers_mut()
+                    .insert("Content-Length", size.to_string());
+            }
+            HttpConnectorFuture::ready(Ok(response))
+        }
+    }
+
+    impl HttpClient for ThreeBytes {
+        fn http_connector(
+            &self,
+            _settings: &HttpConnectorSettings,
+            _components: &RuntimeComponents,
+        ) -> SharedHttpConnector {
+            SharedHttpConnector::new(self.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn download_checks_the_size_of_the_object() {
+        for (head_size, want_err) in [
+            (Some(3), None),
+            (Some(10), Some("returned 3 bytes, expected 10")),
+            (Some(2), Some("returned 3 bytes, expected 2")),
+            (None, Some("returned no size")),
+        ] {
+            let config = aws_sdk_s3::Config::builder()
+                .behavior_version(BehaviorVersion::latest())
+                .region(Region::new("us-east-1"))
+                .credentials_provider(Credentials::new("AKIATEST", "secret", None, None, "test"))
+                .endpoint_url("http://127.0.0.1:1")
+                .force_path_style(true)
+                .http_client(ThreeBytes { head_size })
+                .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled())
+                .build();
+            let backend = S3TierBackend {
+                client: Client::from_conf(config),
+                bucket: "bucket".to_string(),
+                storage_class: "STANDARD".to_string(),
+            };
+            let tmp = tempfile::tempdir().unwrap();
+            let dest = tmp.path().join("1.dat");
+            let result = backend
+                .download_file(dest.to_str().unwrap(), "key", |_, _| Ok(()))
+                .await;
+            match want_err {
+                None => {
+                    assert_eq!(result.unwrap(), 3);
+                    assert_eq!(std::fs::read(&dest).unwrap(), b"abc");
+                }
+                Some(want) => {
+                    let err = result.expect_err(want);
+                    assert!(err.to_string().contains(want), "{head_size:?}: {err}");
+                }
+            }
+        }
     }
 
     const SECOND_PART: u64 = 64 * 1024 * 1024;

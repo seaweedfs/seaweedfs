@@ -190,6 +190,44 @@ func TestFilerUploadChargeFollowsRequestMaxMB(t *testing.T) {
 	}
 }
 
+// An upload holds as much memory as the server allows, whatever chunk size the
+// client asks for, and is charged no more than it can hold.
+func TestFilerUploadMemoryDoesNotFollowRequestMaxMB(t *testing.T) {
+	for _, tc := range []struct {
+		maxMB                   int
+		query                   string
+		chunkMB, buffers        int64
+		extractedMB, extractsMB int64
+	}{
+		{4, "", 4, 4, 4, 16},
+		{4, "&maxMB=1", 1, 4, 1, 4},
+		{4, "&maxMB=64", 64, 4, 4, 16},
+		{4, "&maxMB=100", 100, 2, 4, 16},
+		{4, "&maxMB=256", 256, 1, 4, 16},
+		{4, "&maxMB=2047", 256, 1, 4, 16},
+		{4, "&maxMB=-5", 4, 4, 4, 16},
+		{512, "", 512, 4, 512, 2048},
+		{512, "&maxMB=2047", 512, 4, 512, 2048},
+		{0, "&maxMB=2047", 256, 1, filerDefaultChunkSizeMB, 4 * filerDefaultChunkSizeMB},
+	} {
+		fs := newLimitedFiler(0, 0)
+		fs.option.MaxMB = tc.maxMB
+		req := httptest.NewRequest(http.MethodPut, "/dir/file?a=b"+tc.query, strings.NewReader("data"))
+		req.ContentLength = 1 << 40
+		chunk := int64(fs.requestChunkSize(req.URL.Query()))
+		if chunk != tc.chunkMB<<20 || fs.maxChunkBuffers(chunk) != tc.buffers {
+			t.Errorf("-maxMB %d %q: %d buffers of %d MiB, want %d of %d", tc.maxMB, tc.query, fs.maxChunkBuffers(chunk), chunk>>20, tc.buffers, tc.chunkMB)
+		}
+		if got := fs.uploadCharge(req); got != tc.buffers*chunk {
+			t.Errorf("-maxMB %d %q: charge %d MiB, want %d", tc.maxMB, tc.query, got>>20, tc.buffers*tc.chunkMB)
+		}
+		chunk = int64(fs.extractChunkSize(req.URL.Query()))
+		if chunk != tc.extractedMB<<20 || fs.maxChunkBuffers(chunk)*chunk != tc.extractsMB<<20 {
+			t.Errorf("-maxMB %d %q: an archive takes %d buffers of %d MiB, want %d MiB of %d", tc.maxMB, tc.query, fs.maxChunkBuffers(chunk), chunk>>20, tc.extractsMB, tc.extractedMB)
+		}
+	}
+}
+
 // An upload stored inside the filer entry is buffered whole, so it reserves its
 // whole length; two such uploads that together exceed the budget do not run
 // side by side.
@@ -249,5 +287,36 @@ func TestFilerHandsTheChargeToTheUpload(t *testing.T) {
 	unlimited := newLimitedFiler(0, 0)
 	if got := util.ChunkBuffers(unlimited.withUploadCharge(filerPutRequest(context.Background()), chunk).Context(), chunk); got != util.MaxChunkBuffers {
 		t.Fatalf("without a budget an upload may hold %d buffers, want %d", got, util.MaxChunkBuffers)
+	}
+}
+
+// An archive to extract reserves the buffer its members inflate into, however
+// short it is.
+func TestFilerUploadChargeCoversExtractedMembers(t *testing.T) {
+	const chunk, spool = 4 << 20, 32 << 20
+	fs := newLimitedFiler(1<<30, 0)
+	for _, tc := range []struct {
+		target        string
+		contentLength int64
+		wantCharge    int64
+	}{
+		{"/dir/a.zip?extract=zip&maxMB=4", 1000, 1000 + chunk},
+		{"/dir/a.zip?extract=zip&maxMB=2", 1000, 1000 + 2<<20},
+		{"/dir/a.zip?extract=zip&maxMB=64", 1000, 1000 + chunk},
+		{"/dir/a.zip?extract=zip&maxMB=2047", 1 << 30, spool + 4*chunk},
+		{"/dir/a.zip?extract=zip&maxMB=4", -1, spool + chunk},
+		{"/dir/a.zip?extract=zip&maxMB=4", 1 << 30, spool + 4*chunk},
+		{"/dir/a.zip?extract=zip&maxMB=4&saveInside=true", 1000, 1000 + saveInsideMaxBytes},
+		{"/etc/a.zip?extract=zip&maxMB=4", 1000, 1000 + saveInsideMaxBytes},
+		{"/a.zip?extract=zip&maxMB=4", 1000, 1000 + saveInsideMaxBytes},
+		{"/?extract=zip&maxMB=4", 1000, 1000 + saveInsideMaxBytes},
+		{"/dir/../etc/a.zip?extract=zip&maxMB=4", 1000, 1000 + saveInsideMaxBytes},
+	} {
+		req := httptest.NewRequest(http.MethodPut, tc.target, strings.NewReader("data"))
+		req.ContentLength = tc.contentLength
+		charge := fs.uploadCharge(req)
+		if charge != tc.wantCharge {
+			t.Errorf("%s with %d bytes: charged %d, want %d", tc.target, tc.contentLength, charge, tc.wantCharge)
+		}
 	}
 }

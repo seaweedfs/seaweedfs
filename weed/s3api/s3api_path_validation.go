@@ -62,10 +62,17 @@ var operationSubresources = map[string]bool{
 
 func hasAmbiguousSubresource(query url.Values) bool {
 	seen := 0
-	for key := range query {
+	for key, values := range query {
 		// bucketQueryActions keys select an operation by definition, so they
 		// count even if operationSubresources was not updated for them.
-		if _, ok := bucketQueryActions[key]; !ok && !operationSubresources[key] {
+		_, selects := bucketQueryActions[key]
+		selects = selects || operationSubresources[key]
+		// The `.*` of a route stops at a newline, so such a value misses the route
+		// of the key that authorization sees. part tells GetPart from ListParts.
+		if (selects || key == "part") && slices.ContainsFunc(values, func(value string) bool { return strings.Contains(value, "\n") }) {
+			return true
+		}
+		if !selects {
 			continue
 		}
 		if seen++; seen > 1 {
@@ -111,6 +118,13 @@ func validateRequestPath(next http.Handler) http.Handler {
 				s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
 				return
 			}
+			if len(bucket) > s3_constants.MaxBucketNameLength {
+				s3err.WriteErrorResponse(w, r, s3err.ErrInvalidBucketName)
+				return
+			}
+			// What keeps the name, as caches and metrics do, must not keep the
+			// request line that it is a part of.
+			vars["bucket"] = strings.Clone(bucket)
 		}
 		if object, ok := vars["object"]; ok {
 			if object == "" || !s3_constants.IsValidObjectKey(object) {

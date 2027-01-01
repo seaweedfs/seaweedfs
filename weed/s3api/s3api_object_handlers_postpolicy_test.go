@@ -179,8 +179,8 @@ func TestPostPolicyFilenameSubstitution(t *testing.T) {
 	}
 }
 
-// TestExtractPostPolicyFormValues tests the form value extraction
-func TestExtractPostPolicyFormValues(t *testing.T) {
+// TestReadPostPolicyForm tests the form value extraction
+func TestReadPostPolicyForm(t *testing.T) {
 	tests := []struct {
 		name          string
 		key           string
@@ -226,24 +226,19 @@ func TestExtractPostPolicyFormValues(t *testing.T) {
 			err = writer.Close()
 			assert.NoError(t, err)
 
-			// Parse the form
-			reader := multipart.NewReader(&buf, writer.Boundary())
-			form, err := reader.ReadForm(5 * 1024 * 1024)
-			assert.NoError(t, err)
-			defer form.RemoveAll()
-
-			// Extract values using the actual function
-			filePart, fileName, fileContentType, fileSize, formValues, err := extractPostPolicyFormValues(form)
+			req := httptest.NewRequest(http.MethodPost, "/b", &buf)
+			req.Header.Set("Content-Type", writer.FormDataContentType())
+			filePart, formValues, err := readPostPolicyForm(req)
 
 			if tt.expectSuccess {
-				assert.NoError(t, err)
-				assert.NotNil(t, filePart)
-				assert.Equal(t, tt.fileName, fileName)
-				assert.NotEmpty(t, fileContentType)
-				assert.Greater(t, fileSize, int64(0))
+				require.NoError(t, err)
+				require.NotNil(t, filePart)
+				assert.Equal(t, tt.fileName, filePart.FileName())
+				assert.NotEmpty(t, filePart.Header.Get("Content-Type"))
 				assert.Equal(t, tt.key, formValues.Get("Key"))
-
-				filePart.Close()
+				data, err := io.ReadAll(filePart)
+				assert.NoError(t, err)
+				assert.Equal(t, tt.fileContent, string(data))
 			}
 		})
 	}
@@ -251,17 +246,15 @@ func TestExtractPostPolicyFormValues(t *testing.T) {
 
 // A part is a form field by its name, with or without a filename, as AWS reads
 // the form; only "file" is the upload.
-func TestExtractPostPolicyFormValuesWithFilenames(t *testing.T) {
-	extract := func(t *testing.T, write func(*multipart.Writer)) (io.ReadCloser, string, http.Header, error) {
+func TestReadPostPolicyFormWithFilenames(t *testing.T) {
+	extract := func(t *testing.T, write func(*multipart.Writer)) (*multipart.Part, http.Header, error) {
 		var buf bytes.Buffer
 		writer := multipart.NewWriter(&buf)
 		write(writer)
 		require.NoError(t, writer.Close())
-		form, err := multipart.NewReader(&buf, writer.Boundary()).ReadForm(5 * 1024 * 1024)
-		require.NoError(t, err)
-		t.Cleanup(func() { form.RemoveAll() })
-		filePart, fileName, _, _, formValues, err := extractPostPolicyFormValues(form)
-		return filePart, fileName, formValues, err
+		req := httptest.NewRequest(http.MethodPost, "/b", &buf)
+		req.Header.Set("Content-Type", writer.FormDataContentType())
+		return readPostPolicyForm(req)
 	}
 	withFilename := func(writer *multipart.Writer, name, value string) {
 		part, err := writer.CreateFormFile(name, name)
@@ -269,7 +262,7 @@ func TestExtractPostPolicyFormValuesWithFilenames(t *testing.T) {
 		_, err = io.WriteString(part, value)
 		require.NoError(t, err)
 	}
-	content := func(t *testing.T, filePart io.ReadCloser) string {
+	content := func(t *testing.T, filePart *multipart.Part) string {
 		require.NotNil(t, filePart)
 		data, err := io.ReadAll(filePart)
 		require.NoError(t, err)
@@ -277,7 +270,7 @@ func TestExtractPostPolicyFormValuesWithFilenames(t *testing.T) {
 	}
 
 	t.Run("fields with a filename", func(t *testing.T) {
-		filePart, fileName, formValues, err := extract(t, func(w *multipart.Writer) {
+		filePart, formValues, err := extract(t, func(w *multipart.Writer) {
 			withFilename(w, "key", "a/b.txt")
 			withFilename(w, "x-amz-meta-color", "blue")
 			withFilename(w, "file", "payload")
@@ -286,11 +279,11 @@ func TestExtractPostPolicyFormValuesWithFilenames(t *testing.T) {
 		assert.Equal(t, "a/b.txt", formValues.Get("Key"))
 		assert.Equal(t, "blue", formValues.Get("X-Amz-Meta-Color"))
 		assert.Empty(t, formValues["File"])
-		assert.Equal(t, "file", fileName)
+		assert.Equal(t, "file", filePart.FileName())
 		assert.Equal(t, "payload", content(t, filePart))
 	})
 	t.Run("file sent without a filename", func(t *testing.T) {
-		filePart, _, formValues, err := extract(t, func(w *multipart.Writer) {
+		filePart, formValues, err := extract(t, func(w *multipart.Writer) {
 			withFilename(w, "key", "a/b.txt")
 			require.NoError(t, w.WriteField("file", "payload"))
 		})
@@ -299,7 +292,7 @@ func TestExtractPostPolicyFormValuesWithFilenames(t *testing.T) {
 		assert.Equal(t, "payload", content(t, filePart))
 	})
 	t.Run("empty file without a filename", func(t *testing.T) {
-		filePart, _, _, err := extract(t, func(w *multipart.Writer) {
+		filePart, _, err := extract(t, func(w *multipart.Writer) {
 			withFilename(w, "key", "a/b.txt")
 			require.NoError(t, w.WriteField("file", ""))
 		})
@@ -307,23 +300,23 @@ func TestExtractPostPolicyFormValuesWithFilenames(t *testing.T) {
 		assert.Empty(t, content(t, filePart))
 	})
 	t.Run("no file", func(t *testing.T) {
-		filePart, _, _, err := extract(t, func(w *multipart.Writer) {
+		filePart, _, err := extract(t, func(w *multipart.Writer) {
 			withFilename(w, "key", "a/b.txt")
 		})
 		require.NoError(t, err)
 		assert.Nil(t, filePart)
 	})
 	t.Run("field too large", func(t *testing.T) {
-		_, _, _, err := extract(t, func(w *multipart.Writer) {
+		_, _, err := extract(t, func(w *multipart.Writer) {
 			withFilename(w, "x-amz-meta-big", strings.Repeat("a", 1024*1024+1))
 			withFilename(w, "file", "payload")
 		})
 		assert.Error(t, err)
 	})
 	t.Run("too many large fields", func(t *testing.T) {
-		_, _, _, err := extract(t, func(w *multipart.Writer) {
-			for i := 0; i < 11; i++ {
-				withFilename(w, fmt.Sprintf("x-amz-meta-%d", i), strings.Repeat("a", 1024*1024))
+		_, _, err := extract(t, func(w *multipart.Writer) {
+			for i := 0; i < 5; i++ {
+				withFilename(w, fmt.Sprintf("x-amz-meta-%d", i), strings.Repeat("a", 256*1024))
 			}
 			withFilename(w, "file", "payload")
 		})
@@ -397,7 +390,7 @@ func TestPostPolicyPathConstruction(t *testing.T) {
 }
 
 // canonicalFormValues builds an http.Header mirroring how
-// extractPostPolicyFormValues canonicalizes the keys in the POST form.
+// readPostPolicyForm canonicalizes the keys in the POST form.
 func canonicalFormValues(pairs map[string]string) http.Header {
 	h := make(http.Header)
 	for k, v := range pairs {
@@ -620,12 +613,7 @@ func TestPostPolicyBucketHandlerKeyExtraction(t *testing.T) {
 			// Set up mux vars (simulating router)
 			req = mux.SetURLVars(req, map[string]string{"bucket": tt.bucket})
 
-			// Parse form to extract key
-			reader, _ := req.MultipartReader()
-			form, _ := reader.ReadForm(5 * 1024 * 1024)
-			defer form.RemoveAll()
-
-			_, _, _, _, formValues, _ := extractPostPolicyFormValues(form)
+			_, formValues, _ := readPostPolicyForm(req)
 
 			// Apply the same normalization as PostPolicyBucketHandler
 			object := s3_constants.NormalizeObjectKey(formValues.Get("Key"))
@@ -789,8 +777,8 @@ func TestPostPolicyBucketHandler_AuthDisabledSkipsSignature(t *testing.T) {
 
 	now := time.Now().UTC()
 	credential := fmt.Sprintf("ANYKEY/%s/us-east-1/s3/aws4_request", now.Format(yyyymmdd))
-	policyJSON := fmt.Sprintf(`{"expiration":"%s","conditions":[["eq","$key","required.txt"]]}`,
-		now.Add(time.Hour).Format("2006-01-02T15:04:05.000Z"))
+	policyJSON := fmt.Sprintf(`{"expiration":"%s","conditions":[{"bucket":"%s"},["eq","$key","required.txt"]]}`,
+		now.Add(time.Hour).Format("2006-01-02T15:04:05.000Z"), testBucket)
 
 	var buf bytes.Buffer
 	writer := multipart.NewWriter(&buf)
@@ -830,6 +818,8 @@ func TestPostPolicyBucketHandler_RejectsControlCharsInHeaderFields(t *testing.T)
 		{"content-type crlf", "Content-Type", "text/plain\r\nContent-MD5: x"},
 		{"content-disposition newline", "Content-Disposition", "inline\n"},
 		{"metadata newline", "x-amz-meta-foo", "a\nb"},
+		{"name with a space", "X-Amz-Meta-Foo Bar", "a"},
+		{"name that is not ASCII", "X-Amz-Server-S\u0130de-Encryption", "aws:kms"},
 	}
 
 	for _, tt := range tests {
@@ -948,6 +938,7 @@ func TestValidHeaderValues(t *testing.T) {
 	assert.True(t, validHeaderValues(http.Header{"Content-Type": {"text/plain; charset=utf-8"}, "X-Amz-Meta-Name": {"café\tbar"}}))
 	assert.False(t, validHeaderValues(http.Header{"Content-Type": {"\r\n"}}))
 	assert.False(t, validHeaderValues(http.Header{"Cache-Control": {"no-cache\x00"}}))
+	assert.False(t, validHeaderValues(http.Header{"X-Amz-Meta-\u212aey": {"a"}}))
 }
 
 func TestGetRedirectPostRawQueryKeepsRedirectQuery(t *testing.T) {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math/rand/v2"
 	"mime"
@@ -269,7 +270,12 @@ func relayResponse(w http.ResponseWriter, response *http.Response) {
 	w.WriteHeader(response.StatusCode)
 	buf := mem.Allocate(128 * 1024)
 	defer mem.Free(buf)
-	io.CopyBuffer(w, response.Body, buf)
+	if _, err := io.CopyBuffer(w, response.Body, buf); err != nil && response.Request.Context().Err() == nil {
+		// Without a Content-Length, as of an answer decompressed on the way, the
+		// client would take what it got for all of it.
+		glog.V(0).Infof("relay the answer to %s: %v", redactedURL(response.Request), err)
+		panic(http.ErrAbortHandler)
+	}
 }
 
 // notModified checks If-Modified-Since only when there is no If-None-Match
@@ -359,6 +365,11 @@ func (vs *VolumeServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request)
 		}
 	}()
 
+	if err != nil && hasVolume && !vs.store.HasVolume(volumeId) {
+		// The volume left meanwhile. ec.encode leaves its shards here or on other servers.
+		vs.GetOrHeadHandler(w, r)
+		return
+	}
 	if err != nil && err != storage.ErrorDeleted && hasVolume {
 		glog.V(4).Infof("read needle: %v", err)
 		// start to fix it from other replicas, if not deleted and hasVolume and is not a replicated request
@@ -416,7 +427,9 @@ func (vs *VolumeServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request)
 			glog.V(0).Infoln("Unmarshal pairs error:", err)
 		}
 		for k, v := range pairMap {
-			w.Header().Set(k, v)
+			if !needle.IsFramingPair(k) {
+				w.Header().Set(k, v)
+			}
 		}
 	}
 
@@ -442,7 +455,10 @@ func (vs *VolumeServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request)
 		_, _, _, shouldResize := shouldResizeImages(ext, r)
 		_, _, _, _, shouldCrop := shouldCropImages(ext, r)
 		if shouldResize || shouldCrop {
-			if data, err := util.DecompressData(n.Data); err != nil {
+			if data, err := util.DecompressData(n.Data); errors.Is(err, util.ErrOverSizeLimit) {
+				writeJsonError(w, r, http.StatusRequestEntityTooLarge, err)
+				return
+			} else if err != nil {
 				glog.V(0).Infoln("ungzip error:", err, r.URL.Path)
 			} else {
 				n.Data = data
@@ -454,7 +470,10 @@ func (vs *VolumeServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request)
 			w.Header().Set("Content-Encoding", "gzip")
 		} else {
 			// data that does not decompress is served as stored
-			if data, err := util.DecompressData(n.Data); err != nil {
+			if data, err := util.DecompressData(n.Data); errors.Is(err, util.ErrOverSizeLimit) {
+				writeJsonError(w, r, http.StatusRequestEntityTooLarge, err)
+				return
+			} else if err != nil {
 				glog.V(0).Infoln("uncompress error:", err, r.URL.Path)
 			} else {
 				n.Data = data
@@ -548,7 +567,7 @@ func (vs *VolumeServer) tryHandleChunkedFile(n *needle.Needle, fileName string, 
 	// The request was authorized for the manifest; its chunks are read with
 	// this server's own token for each.
 	chunkedFileReader.ReadJwt = func(fileId string) string {
-		return string(security.GenJwtForVolumeServer(vs.guard.ReadSigningKey(), vs.guard.ReadExpiresAfterSec(), baseFid(fileId)))
+		return string(security.GenJwtForVolumeServer(vs.guard.ReadSigningKey(), vs.guard.ReadExpiresAfterSec(), fileId))
 	}
 
 	rs := conditionallyCropImages(chunkedFileReader, ext, r)
@@ -567,7 +586,7 @@ func conditionallyResizeImages(originalDataReaderSeeker io.ReadSeeker, ext strin
 	}
 	width, height, mode, shouldResize := shouldResizeImages(ext, r)
 	if shouldResize {
-		rs, _, _ = images.Resized(ext, originalDataReaderSeeker, width, height, mode)
+		rs, _, _ = images.Resized(r.Context(), ext, originalDataReaderSeeker, width, height, mode)
 	}
 	return rs
 }
@@ -594,7 +613,7 @@ func conditionallyCropImages(originalDataReaderSeeker io.ReadSeeker, ext string,
 	x1, y1, x2, y2, shouldCrop := shouldCropImages(ext, r)
 	if shouldCrop {
 		var err error
-		rs, err = images.Cropped(ext, rs, x1, y1, x2, y2)
+		rs, err = images.Cropped(r.Context(), ext, rs, x1, y1, x2, y2)
 		if err != nil {
 			glog.Errorf("Cropping images error: %s", err)
 		}
@@ -673,10 +692,51 @@ func (vs *VolumeServer) streamWriteResponseContent(filename string, mimeType str
 		return
 	}
 
+	var encoded *needle.Needle // for the ranges that follow
 	ProcessRangeRequest(r, w, totalSize, mimeType, func(offset int64, size int64) (filer.DoStreamContent, error) {
 		return func(writer io.Writer) error {
-			return vs.store.ReadVolumeNeedleDataInto(volumeId, n, readOption, writer, offset, size)
+			var sent sentBytes
+			err := vs.store.ReadVolumeNeedleDataInto(volumeId, n, readOption, io.MultiWriter(writer, &sent), offset, size)
+			if err != nil && r.Context().Err() == nil && !vs.store.HasVolume(volumeId) && vs.hasVolume(volumeId) {
+				if encoded == nil {
+					if encoded, err = vs.readFromEcShards(volumeId, n); err != nil {
+						return err
+					}
+				}
+				part := encoded.Data[offset : offset+size]
+				if needle.NewCRC(part[:sent.size]) != sent.crc {
+					return fmt.Errorf("volume %d needle %s: the first %d bytes sent were damaged", volumeId, n.Id, sent.size)
+				}
+				_, err = writer.Write(part[sent.size:])
+			}
+			return err
 		}, nil
 	})
 
+}
+
+// sentBytes counts and sums the bytes written to it.
+type sentBytes struct {
+	size int64
+	crc  needle.CRC
+}
+
+func (s *sentBytes) Write(p []byte) (int, error) {
+	s.size += int64(len(p))
+	s.crc = s.crc.Update(p)
+	return len(p), nil
+}
+
+// readFromEcShards reads n again, whose volume ec.encode has deleted since.
+func (vs *VolumeServer) readFromEcShards(volumeId needle.VolumeId, n *needle.Needle) (*needle.Needle, error) {
+	encoded := &needle.Needle{Id: n.Id}
+	if _, err := vs.store.ReadEcShardNeedle(volumeId, encoded, nil); err != nil {
+		return nil, err
+	}
+	// The metadata read keeps a pre-3.09 checksum as it is stored.
+	sameChecksum := encoded.Checksum == n.Checksum || encoded.Checksum.Value() == uint32(n.Checksum)
+	if encoded.Cookie != n.Cookie || !sameChecksum || len(encoded.Data) != int(n.DataSize) {
+		return nil, storage.ErrorNotFound
+	}
+	return encoded, nil
 }

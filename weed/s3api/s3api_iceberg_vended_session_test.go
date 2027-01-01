@@ -16,6 +16,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 )
 
 // vendingServer is an S3ApiServer whose catalog role trusts the vendor, with
@@ -36,9 +37,16 @@ func vendingServer(t *testing.T) *S3ApiServer {
 	}))
 	iam := newSharedIdentityIAM()
 	iam.SetIAMIntegration(NewS3IAMIntegration(mgr, ""))
+	iam.vendedRecordLive = func(context.Context, string) s3err.ErrorCode { return s3err.ErrNone }
 	s3a := &S3ApiServer{iam: iam}
 	s3a.SetIcebergCredentialRole("arn:aws:iam::role/IcebergTableAccess", 3600)
 	return s3a
+}
+
+// forTable is ctx of a request for the table ns.t, whose credentials the tests
+// of other rules vend.
+func forTable(ctx context.Context) context.Context {
+	return s3tables.WithVendedRecord(ctx, "warehouse", []string{"ns"}, "t", time.Now(), "")
 }
 
 // vend mints table credentials for principal as if its request had been
@@ -53,7 +61,7 @@ func vend(t *testing.T, s3a *S3ApiServer, principal, accessKey, secret string) *
 	if secret != "" {
 		ctx = s3_constants.SetStoredAccessKeyIdInContext(ctx, accessKey, secret)
 	}
-	creds, err := s3a.VendTableCredentials(ctx, principal, "warehouse", "ns/t", false, 0)
+	creds, err := s3a.VendTableCredentials(forTable(ctx), principal, "warehouse", "ns/t", false, 0)
 	require.NoError(t, err)
 	require.NotNil(t, creds)
 	return creds
@@ -194,8 +202,8 @@ func TestVendedSessionStaysBoundWhenTheKeyIsGoneAtVend(t *testing.T) {
 	assert.Equal(t, s3err.ErrInvalidAccessKeyID, use(t, s3a, session), "the dead key's session is refused")
 }
 
-// Only sessions the catalog vended are bound; any other STS session (web
-// identity, AssumeRole) is validated as before.
+// A session of a role (web identity, AssumeRole) is not bound to a key unless
+// the catalog vended it.
 func TestOtherSessionsAreNotBoundToAKey(t *testing.T) {
 	iam := newSharedIdentityIAM()
 	iam.iamIntegration = &MockIAMIntegration{
@@ -220,7 +228,7 @@ func TestOtherSessionsAreNotBoundToAKey(t *testing.T) {
 
 // The check on the request path is one read-locked map lookup and a scan of
 // one identity's keys.
-func BenchmarkVendedSessionKeyLive(b *testing.B) {
+func BenchmarkSessionKeyLive(b *testing.B) {
 	iam := newSharedIdentityIAM()
 	for i := 0; i < 1000; i++ {
 		name := fmt.Sprintf("user-%04d", i)
@@ -229,7 +237,7 @@ func BenchmarkVendedSessionKeyLive(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if iam.vendedSessionKeyLive("shared-user", sharedKeyB, "") != s3err.ErrNone {
+		if iam.sessionKeyLive("shared-user", sharedKeyB, "") != s3err.ErrNone {
 			b.Fatal("refused")
 		}
 	}
@@ -245,7 +253,7 @@ func TestVendedSessionEndsWithTheCallersCredential(t *testing.T) {
 		ctx := s3_constants.SetAccessKeyIdInContext(r.Context(), "ASIATEMPORARYKEY0001")
 		expiresAt := time.Now().Add(remaining).Truncate(time.Second)
 		s3_constants.RecordCredentialExpiration(ctx, expiresAt.Unix())
-		creds, err := s3a.VendTableCredentials(ctx, "47ad4828c45b3f337bc3146081ba8f0f", "warehouse", "ns/t", false, 0)
+		creds, err := s3a.VendTableCredentials(forTable(ctx), "47ad4828c45b3f337bc3146081ba8f0f", "warehouse", "ns/t", false, 0)
 		require.NoError(t, err)
 		return creds, expiresAt
 	}
@@ -263,6 +271,31 @@ func TestVendedSessionEndsWithTheCallersCredential(t *testing.T) {
 	assert.Nil(t, creds, "less than the shortest STS session remains")
 }
 
+// A catalog token may be all that its client has, so it gets a session until the
+// token ends, also when that is soon.
+func TestVendedSessionEndsWithTheCatalogToken(t *testing.T) {
+	s3a := vendingServer(t)
+	now := time.Now()
+	for name, tc := range map[string]struct{ token, key, want time.Duration }{
+		"token ends soon":        {token: 5 * time.Minute, want: 5 * time.Minute},
+		"token ends later":       {token: 3 * time.Hour, want: time.Hour},
+		"credential ends first":  {token: 40 * time.Minute, key: 30 * time.Minute, want: 30 * time.Minute},
+		"token before the other": {token: 5 * time.Minute, key: 30 * time.Minute, want: 5 * time.Minute},
+	} {
+		r := s3_constants.EnsureIdentityHolder(httptest.NewRequest(http.MethodGet, "/", nil))
+		ctx := r.Context()
+		s3_constants.RecordCatalogTokenExpiration(ctx, now.Add(tc.token).Unix())
+		if tc.key > 0 {
+			s3_constants.RecordCredentialExpiration(ctx, now.Add(tc.key).Unix())
+		}
+		creds, err := s3a.VendTableCredentials(forTable(ctx), "alice", "warehouse", "ns/t", false, 0)
+		require.NoError(t, err, name)
+		require.NotNil(t, creds, name)
+		assert.WithinDuration(t, now.Add(tc.want), creds.Expiration, 5*time.Second, name)
+		assert.Equal(t, s3err.ErrNone, use(t, s3a, creds), name)
+	}
+}
+
 // A vend the caller shortened below 900 s needs only the catalog's floor of
 // the caller's credential to remain.
 func TestShortenedVendFitsTheCallersRemainingCredential(t *testing.T) {
@@ -272,7 +305,7 @@ func TestShortenedVendFitsTheCallersRemainingCredential(t *testing.T) {
 		r := s3_constants.EnsureIdentityHolder(httptest.NewRequest(http.MethodGet, "/", nil))
 		ctx := s3_constants.SetAccessKeyIdInContext(r.Context(), "ASIATEMPORARYKEY0001")
 		s3_constants.RecordCredentialExpiration(ctx, time.Now().Add(remaining).Unix())
-		creds, err := s3a.VendTableCredentials(ctx, "47ad4828c45b3f337bc3146081ba8f0f", "warehouse", "ns/t", false, requestedSeconds)
+		creds, err := s3a.VendTableCredentials(forTable(ctx), "47ad4828c45b3f337bc3146081ba8f0f", "warehouse", "ns/t", false, requestedSeconds)
 		require.NoError(t, err)
 		return creds
 	}
@@ -300,7 +333,7 @@ func TestVendingFollowsTheConditionsOfTheTrustPolicy(t *testing.T) {
 		r := httptest.NewRequest(http.MethodGet, "/v1/warehouse/namespaces/ns/tables/t", nil)
 		r.RemoteAddr = address + ":1234"
 		s3a.WithTrustConditions(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-			_, err = s3a.VendTableCredentials(r.Context(), "caller", "warehouse", "ns/t", false, 0)
+			_, err = s3a.VendTableCredentials(forTable(r.Context()), "caller", "warehouse", "ns/t", false, 0)
 		})).ServeHTTP(httptest.NewRecorder(), r)
 		return err
 	}
@@ -329,4 +362,70 @@ func TestVendingFollowsTheConditionsOfTheTrustPolicy(t *testing.T) {
 		assert.Equal(t, tt.inside, vendTo("192.0.2.1") == nil, "%s %s %s, from inside", tt.operator, tt.key, tt.value)
 		assert.Equal(t, tt.outside, vendTo("198.51.100.1") == nil, "%s %s %s, from outside", tt.operator, tt.key, tt.value)
 	}
+}
+
+// A vended session is one of the role it was issued for, like those of AssumeRole: it ends
+// when the role is deleted, and is not one of a role made later under the name.
+func TestVendedSessionEndsWithItsRole(t *testing.T) {
+	ctx := context.Background()
+	s3a := vendingServer(t)
+	mgr := s3a.iam.iamManager()
+	role, err := mgr.GetRole(ctx, "IcebergTableAccess")
+	require.NoError(t, err)
+	require.NoError(t, mgr.CreatePolicy(ctx, "", "tables", &policy.PolicyDocument{
+		Version:   "2012-10-17",
+		Statement: []policy.Statement{{Effect: "Allow", Action: []string{"s3:*"}, Resource: []string{"arn:aws:s3:::warehouse/*"}}},
+	}))
+	role.AttachedPolicies = []string{"tables"}
+	require.NoError(t, mgr.CreateRole(ctx, "", role.RoleName, role))
+
+	session := vend(t, s3a, "shared-user", sharedKeyA, sharedSecretA)
+	assert.Equal(t, role.RoleId, sessionInfo(t, s3a, session).RoleId)
+	allowed := func(creds *VendedCredentials) bool {
+		ok, _ := mgr.IsActionAllowed(ctx, &integration.ActionRequest{
+			Principal:    sessionInfo(t, s3a, creds).Principal,
+			Action:       "s3:GetObject",
+			Resource:     "arn:aws:s3:::warehouse/ns/t/data/f.parquet",
+			SessionToken: creds.SessionToken,
+		})
+		return ok
+	}
+	require.True(t, allowed(session))
+
+	require.NoError(t, mgr.DeleteRole(ctx, role.RoleName))
+	assert.False(t, allowed(session), "the role is deleted")
+
+	role.RoleId = ""
+	require.NoError(t, mgr.CreateRole(ctx, "", role.RoleName, role))
+	assert.False(t, allowed(session), "the role is another one of the same name")
+	assert.True(t, allowed(vend(t, s3a, "shared-user", sharedKeyA, sharedSecretA)))
+}
+
+func TestVendedSessionFollowsTheMaxSessionDurationOfTheRole(t *testing.T) {
+	s3a := vendingServer(t)
+	s3a.SetIcebergCredentialRole("arn:aws:iam::role/IcebergTableAccess", 7200)
+	require.Equal(t, int64(7200), vendLifetime(t, s3a, 0), "the role has no limit")
+
+	require.NoError(t, s3a.iam.iamManager().UpdateRole(context.Background(), "IcebergTableAccess", func(role *integration.RoleDefinition) (*integration.RoleDefinition, error) {
+		role.MaxSessionDuration = 3600
+		return role, nil
+	}))
+	assert.Equal(t, int64(3600), vendLifetime(t, s3a, 0), "configured")
+	assert.Equal(t, int64(3600), vendLifetime(t, s3a, 5400), "requested")
+	assert.Equal(t, int64(1200), vendLifetime(t, s3a, 1200), "shorter")
+
+	// The trust policy sees what was asked for, as with AssumeRole.
+	require.NoError(t, s3a.iam.iamManager().UpdateRole(context.Background(), "IcebergTableAccess", func(role *integration.RoleDefinition) (*integration.RoleDefinition, error) {
+		role.TrustPolicy.Statement[0].Condition = map[string]map[string]interface{}{"NumericEquals": {"sts:DurationSeconds": "7200"}}
+		return role, nil
+	}))
+	assert.Equal(t, int64(3600), vendLifetime(t, s3a, 0), "a condition on the duration")
+	require.NoError(t, s3a.iam.iamManager().UpdateRole(context.Background(), "IcebergTableAccess", func(role *integration.RoleDefinition) (*integration.RoleDefinition, error) {
+		role.TrustPolicy.Statement[0].Condition = nil
+		return role, nil
+	}))
+
+	s3a.SetIcebergCredentialRole("arn:aws:iam::role/IcebergTableAccess", 0)
+	s3a.stsService().Config.TokenDuration = sts.FlexibleDuration{Duration: 2 * time.Hour}
+	assert.Equal(t, int64(3600), vendLifetime(t, s3a, 0), "default")
 }

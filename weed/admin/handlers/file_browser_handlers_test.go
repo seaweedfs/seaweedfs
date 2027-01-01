@@ -3,6 +3,7 @@ package handlers
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"mime/multipart"
 	"net"
@@ -461,6 +462,66 @@ func TestUploadDeletesItsChunksOnlyIfTheFilerRefusedTheFile(t *testing.T) {
 			}
 			if deletes := master.lookups.Load() > 0; deletes != tc.deletes {
 				t.Errorf("chunks deleted = %v, want %v", deletes, tc.deletes)
+			}
+		})
+	}
+}
+
+// growingFiler answers each lookup of the file with the next of its sizes.
+type growingFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	mu    sync.Mutex
+	sizes []uint64
+}
+
+func (f *growingFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	size := f.sizes[0]
+	if len(f.sizes) > 1 {
+		f.sizes = f.sizes[1:]
+	}
+	return &filer_pb.LookupDirectoryEntryResponse{Entry: &filer_pb.Entry{Name: req.Name, Attributes: &filer_pb.FuseAttributes{FileSize: size}}}, nil
+}
+
+func TestViewFileOfAFileThatGrows(t *testing.T) {
+	filerServer := &growingFiler{}
+	filerAddress := serveCreateFolderTest(t, func(s *grpc.Server) { filer_pb.RegisterSeaweedFilerServer(s, filerServer) })
+	masterAddress := serveCreateFolderTest(t, func(s *grpc.Server) {
+		master_pb.RegisterSeaweedServer(s, &createFolderMaster{filer: filerAddress})
+	})
+	adminServer := dash.NewAdminServer(masterAddress, "", nil, "", 0, 0, "")
+	t.Cleanup(adminServer.Shutdown)
+	h := &FileBrowserHandlers{adminServer: adminServer}
+
+	const tooLarge = "File too large for viewing (>1MB)"
+	for _, tc := range []struct {
+		name   string
+		sizes  []uint64
+		length int
+		reason string
+	}{
+		{"at the limit", []uint64{maxViewFileSize}, maxViewFileSize, ""},
+		{"above the limit", []uint64{maxViewFileSize + 1}, 0, tooLarge},
+		{"grown above the limit", []uint64{600, maxViewFileSize + 1}, 0, tooLarge},
+		{"larger than an int64", []uint64{1 << 63}, 0, tooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			filerServer.mu.Lock()
+			filerServer.sizes = tc.sizes
+			filerServer.mu.Unlock()
+			w := httptest.NewRecorder()
+			h.ViewFile(w, httptest.NewRequest(http.MethodGet, "/api/files/view?path=/buckets/b/notes.txt", nil))
+			var got struct {
+				Content  string
+				Viewable bool
+				Reason   string
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+				t.Fatalf("%v: %.200s", err, w.Body.String())
+			}
+			if got.Viewable != (tc.reason == "") || len(got.Content) != tc.length || got.Reason != tc.reason {
+				t.Errorf("viewable %v with %d bytes, reason %q", got.Viewable, len(got.Content), got.Reason)
 			}
 		})
 	}

@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"strings"
 
 	"github.com/apache/iceberg-go/view"
 	"github.com/google/uuid"
@@ -27,7 +26,7 @@ func (s *Server) handleUpdateView(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req UpdateViewRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid request body: "+err.Error())
 		return
 	}
@@ -36,6 +35,7 @@ func (s *Server) handleUpdateView(w http.ResponseWriter, r *http.Request) {
 	bucketARN := buildTableBucketARN(bucketName)
 	identityName := s3_constants.GetIdentityNameFromContext(r)
 
+	var updates view.Updates
 	const maxCommitAttempts = 3
 	for attempt := 1; attempt <= maxCommitAttempts; attempt++ {
 		getResp, err := s.getView(r, namespace, viewName)
@@ -48,8 +48,26 @@ func (s *Server) handleUpdateView(w http.ResponseWriter, r *http.Request) {
 			writeManagerError(w, err)
 			return
 		}
-		if reqErr := s.authorizeViewCommit(r.Context(), bucketARN, namespace, viewName, identityName); reqErr != nil {
+		location := s3tables.TableLocation(s3tables.GetTableResponse{MetadataLocation: getResp.MetadataLocation, WarehouseLocation: getResp.WarehouseLocation}, bucketName, namespace, viewName)
+		if reqErr := s.authorizeViewCommit(r.Context(), bucketARN, namespace, viewName, location, identityName); reqErr != nil {
 			writeError(w, reqErr.status, reqErr.errType, reqErr.message)
+			return
+		}
+		if len(req.Updates) > 0 && updates == nil {
+			if err := json.Unmarshal(req.Updates, &updates); err != nil {
+				writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid request body: "+err.Error())
+				return
+			}
+			counts := updateCounts{}
+			for _, update := range updates {
+				if err := counts.add(update.Action()); err != nil {
+					writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid request body: "+err.Error())
+					return
+				}
+			}
+		}
+		if len(req.Requirements) > maxCommitUpdates {
+			writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid request body: "+errTooManyUpdates.Error())
 			return
 		}
 		if getResp.Metadata == nil || len(getResp.Metadata.FullMetadata) == 0 {
@@ -57,7 +75,7 @@ func (s *Server) handleUpdateView(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		currentMetadata, err := view.ParseMetadataBytes(getResp.Metadata.FullMetadata)
+		currentMetadata, err := s3tables.ParseViewMetadata(getResp.Metadata.FullMetadata)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to parse current view metadata: "+err.Error())
 			return
@@ -75,29 +93,30 @@ func (s *Server) handleUpdateView(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to create view metadata builder: "+err.Error())
 			return
 		}
-		for _, update := range req.Updates {
+		for _, update := range updates {
 			if err := update.Apply(builder); err != nil {
 				writeError(w, http.StatusBadRequest, "BadRequestException", "Failed to apply update: "+err.Error())
 				return
 			}
 		}
+		// The catalog places a view, as in its create.
+		builder.SetLoc(location)
 		newMetadata, err := builder.Build()
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "BadRequestException", "Failed to build new view metadata: "+err.Error())
 			return
 		}
 
-		location := tableLocationFromMetadataLocation(getResp.MetadataLocation)
-		if location == "" {
-			location = newMetadata.Location()
-		}
 		metadataVersion := getResp.MetadataVersion + 1
 		metadataFileName := fmt.Sprintf("v%d.metadata.json", metadataVersion)
-		newMetadataLocation := fmt.Sprintf("%s/metadata/%s", strings.TrimSuffix(location, "/"), metadataFileName)
 
 		metadataBytes, err := json.Marshal(newMetadata)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to serialize view metadata: "+err.Error())
+			return
+		}
+		if err := s3tables.CheckMetadataNesting(metadataBytes); err != nil {
+			writeError(w, http.StatusBadRequest, "BadRequestException", err.Error())
 			return
 		}
 
@@ -110,9 +129,10 @@ func (s *Server) handleUpdateView(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "BadRequestException", err.Error())
 			return
 		}
-		metadataFileName, newMetadataLocation, err = s.stageCommitMetadata(r.Context(), metadataBucket, metadataPath, location, metadataFileName, metadataBytes)
+		metadataFileName, newMetadataLocation, stageToken, err := s.stageOwnedMetadata(r.Context(), metadataBucket, metadataPath, location, metadataFileName, metadataBytes)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to save view metadata file: "+err.Error())
+			reqErr := saveMetadataError("view metadata file", err)
+			writeError(w, reqErr.status, reqErr.errType, reqErr.message)
 			return
 		}
 
@@ -120,6 +140,7 @@ func (s *Server) handleUpdateView(w http.ResponseWriter, r *http.Request) {
 		if tableUUID == uuid.Nil {
 			tableUUID = currentMetadata.ViewUUID()
 		}
+		r = vendingFor(r, bucketName, namespace, viewName, getResp.CreatedAt, "")
 		updateReq := &s3tables.UpdateViewRequest{
 			TableBucketARN: bucketARN,
 			Namespace:      namespace,
@@ -137,7 +158,7 @@ func (s *Server) handleUpdateView(w http.ResponseWriter, r *http.Request) {
 			return s.tablesManager.Execute(r.Context(), mgrClient, "UpdateView", updateReq, nil, identityName)
 		})
 		if err == nil {
-			config, _ := s.buildFileIOConfig(r, location, func() bool { return true })
+			config, _ := s.buildFileIOConfig(r, location, s.dataAccess(r, bucketName, namespace, viewName, location, func() bool { return true }))
 			writeLoadResult(w, http.StatusOK, ViewResponse{
 				MetadataLocation: newMetadataLocation,
 				Metadata:         newMetadata,
@@ -146,10 +167,10 @@ func (s *Server) handleUpdateView(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		if registrationRefused(err) {
+			s.discardStagedMetadata(r.Context(), s3tables.GetTablePath(bucketName, flattenNamespacePath(namespace), viewName), metadataBucket, metadataPath, metadataFileName, newMetadataLocation, stageToken)
+		}
 		if isS3TablesConflict(err) {
-			if cleanupErr := s.deleteMetadataFile(r.Context(), metadataBucket, metadataPath, metadataFileName); cleanupErr != nil {
-				glog.V(1).Infof("Iceberg: failed to cleanup view metadata file %s on conflict: %v", newMetadataLocation, cleanupErr)
-			}
 			if attempt < maxCommitAttempts {
 				glog.V(1).Infof("Iceberg: UpdateView conflict for %s (attempt %d/%d), retrying", viewName, attempt, maxCommitAttempts)
 				sleepBeforeCommitRetry(attempt)
@@ -159,9 +180,6 @@ func (s *Server) handleUpdateView(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		if cleanupErr := s.deleteMetadataFile(r.Context(), metadataBucket, metadataPath, metadataFileName); cleanupErr != nil {
-			glog.V(1).Infof("Iceberg: failed to cleanup view metadata file %s after update failure: %v", newMetadataLocation, cleanupErr)
-		}
 		glog.Errorf("Iceberg: UpdateView error: %v", err)
 		writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to commit view update: "+err.Error())
 		return

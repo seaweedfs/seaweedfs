@@ -120,10 +120,11 @@ impl Security {
         Ok(Self {
             grpc_tls: settings.grpc_tls()?,
             https_tls: settings.https_tls()?,
-            read_key: settings.signing_key("jwt.signing.read"),
-            subscribe_key: settings
-                .get("jwt.filer_signing.subscribe.key")
-                .and_then(|_| settings.signing_key("jwt.filer_signing")),
+            read_key: settings.signing_key("jwt.signing.read")?,
+            subscribe_key: match settings.text("jwt.filer_signing.subscribe.key")? {
+                Some(_) => settings.signing_key("jwt.filer_signing")?,
+                None => None,
+            },
         })
     }
 
@@ -174,10 +175,21 @@ impl Settings {
     /// A dotted key, from its `WEED_` variable or else the file. Empty is unset,
     /// and case does not matter, as for viper.
     fn get(&self, key: &str) -> Option<String> {
+        self.in_env(key)
+            .cloned()
+            .or_else(|| match self.in_file(key)? {
+                toml::Value::String(s) => Some(s.clone()).filter(|s| !s.is_empty()),
+                toml::Value::Table(_) => None,
+                other => Some(other.to_string()),
+            })
+    }
+
+    fn in_env(&self, key: &str) -> Option<&String> {
         let name = format!("WEED_{}", key.to_uppercase().replace('.', "_"));
-        if let Some(value) = self.env.get(&name).filter(|v| !v.is_empty()) {
-            return Some(value.clone());
-        }
+        self.env.get(&name).filter(|v| !v.is_empty())
+    }
+
+    fn in_file(&self, key: &str) -> Option<&toml::Value> {
         fn entry<'t>(table: &'t toml::Table, key: &str) -> Option<&'t toml::Value> {
             table
                 .iter()
@@ -189,11 +201,46 @@ impl Settings {
         for part in parts {
             value = entry(value.as_table()?, part)?;
         }
-        match value {
-            toml::Value::String(s) => Some(s.clone()).filter(|s| !s.is_empty()),
-            toml::Value::Table(_) => None,
-            other => Some(other.to_string()),
+        Some(value)
+    }
+
+    /// `get` for a setting whose value has to be one text. An array or a table
+    /// is an error, not another text or nothing.
+    fn text(&self, key: &str) -> Result<Option<String>> {
+        if self.in_env(key).is_none() {
+            for parent in key.match_indices('.').map(|(i, _)| &key[..i]) {
+                if self.in_file(parent).is_some_and(|v| !v.is_table()) {
+                    bail!("{parent} in {FILE_NAME} has to be a table");
+                }
+            }
+            if self
+                .in_file(key)
+                .is_some_and(|v| v.is_array() || v.is_table())
+            {
+                bail!("{key} in {FILE_NAME} has to be text");
+            }
         }
+        Ok(self.get(key))
+    }
+
+    /// The entries of comma separated text or an array of it, trimmed, without
+    /// empty ones.
+    fn list(&self, key: &str) -> Result<Vec<String>> {
+        let array = self.in_file(key).and_then(|v| v.as_array());
+        let text = match array.filter(|_| self.in_env(key).is_none()) {
+            Some(array) => array
+                .iter()
+                .map(|v| v.as_str())
+                .collect::<Option<Vec<_>>>()
+                .with_context(|| format!("{key} in {FILE_NAME} has an entry that is not text"))?
+                .join(","),
+            None => self.text(key)?.unwrap_or_default(),
+        };
+        Ok(text
+            .split(',')
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty())
+            .collect())
     }
 
     fn get_bool(&self, key: &str) -> bool {
@@ -209,13 +256,15 @@ impl Settings {
         }
     }
 
-    fn signing_key(&self, section: &str) -> Option<SigningKey> {
-        let key = self.get(&format!("{section}.key"))?;
+    fn signing_key(&self, section: &str) -> Result<Option<SigningKey>> {
+        let Some(key) = self.text(&format!("{section}.key"))? else {
+            return Ok(None);
+        };
         let expires = self
             .get(&format!("{section}.expires_after_seconds"))
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
-        Some(SigningKey::new(key.as_bytes(), expires))
+        Ok(Some(SigningKey::new(key.as_bytes(), expires)))
     }
 
     fn grpc_tls(&self) -> Result<Option<GrpcTls>> {
@@ -229,17 +278,17 @@ impl Settings {
         let ca = self
             .get("grpc.ca")
             .context("grpc.client cert and key are set but grpc.ca is not")?;
-        let first = |name: &str| {
-            self.get(&format!("grpc.client.{name}"))
-                .or_else(|| self.get(&format!("grpc.{name}")))
-                .unwrap_or_default()
-        };
-        let allowed_names: Vec<String> = first("allowed_server_commonNames")
-            .split(',')
-            .map(|name| name.trim().to_string())
-            .filter(|name| !name.is_empty())
-            .collect();
-        let allowed_wildcard_domain = first("allowed_server_wildcard_domain");
+        let mut allowed_names = self.list("grpc.client.allowed_server_commonNames")?;
+        if allowed_names.is_empty() {
+            allowed_names = self.list("grpc.allowed_server_commonNames")?;
+        }
+        let allowed_wildcard_domain =
+            match self.text("grpc.client.allowed_server_wildcard_domain")? {
+                Some(domain) => domain,
+                None => self
+                    .text("grpc.allowed_server_wildcard_domain")?
+                    .unwrap_or_default(),
+            };
         if allowed_names.is_empty() && allowed_wildcard_domain.is_empty() {
             if let Some(key) = self.per_target_allowlist() {
                 bail!("{key} is set, but a mount has one allowlist for every server: set grpc.client.allowed_server_commonNames");
@@ -313,7 +362,7 @@ mod tests {
         Ok(Security {
             grpc_tls: settings.grpc_tls()?,
             https_tls: settings.https_tls()?,
-            read_key: settings.signing_key("jwt.signing.read"),
+            read_key: settings.signing_key("jwt.signing.read")?,
             subscribe_key: None,
         })
     }
@@ -367,6 +416,42 @@ mod tests {
             &[]
         )
         .is_err());
+    }
+
+    #[test]
+    fn allowed_names_can_be_an_array_and_other_settings_cannot() {
+        let client = "[grpc]\nca = \"$CERTS/ca.pem\"\n[grpc.client]\n\
+                      cert = \"$CERTS/cert.pem\"\nkey = \"$CERTS/key.pem\"\n";
+        let array = format!("{client}allowed_server_commonNames = [\"a\", \" b, c\"]\n");
+        let grpc = read(&array, &[]).unwrap().grpc_tls.unwrap();
+        assert_eq!(grpc.allowed_names, ["a", "b", "c"]);
+
+        for (content, name) in [
+            (
+                format!("{client}allowed_server_commonNames = [[\"secret\"]]\n"),
+                "grpc.client.allowed_server_commonNames",
+            ),
+            (
+                format!("{client}allowed_server_wildcard_domain = [\"secret\"]\n"),
+                "grpc.client.allowed_server_wildcard_domain",
+            ),
+            (
+                "[jwt.signing.read]\nkey = [\"secret\"]\n".to_string(),
+                "jwt.signing.read.key",
+            ),
+            (
+                "[jwt.signing]\nread = \"secret\"\n".to_string(),
+                "jwt.signing.read",
+            ),
+        ] {
+            let error = read(&content, &[]).err().unwrap().to_string();
+            assert!(
+                error.starts_with(name) && !error.contains("secret"),
+                "{error}"
+            );
+        }
+        let env = [("WEED_JWT_SIGNING_READ_KEY", "other")];
+        assert!(read("[jwt.signing.read]\nkey = [\"secret\"]\n", &env).is_ok());
     }
 
     #[test]

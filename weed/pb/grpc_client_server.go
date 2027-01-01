@@ -339,11 +339,19 @@ func GrpcDial(ctx context.Context, address string, waitForReady bool, opts ...gr
 
 	// Route through Unix socket if one is registered for this address's port.
 	// The socket file can vanish under a running server (temp cleaners age
-	// /tmp), so a failed socket dial falls back to TCP.
+	// /tmp), so a failed socket dial falls back to TCP. So does a socket that
+	// someone else has at the path, where this process could not bind its own.
 	if socketPath := resolveLocalGrpcSocket(address); socketPath != "" {
 		options = append(options, grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
-			d := net.Dialer{Control: setLocalSocketBuffers}
-			conn, err := d.DialContext(ctx, "unix", socketPath)
+			fi, err := os.Lstat(socketPath)
+			if err == nil && (fi.Mode().Type() != os.ModeSocket || !util.DirOwnedBySelf(fi)) {
+				err = errors.New("not a socket of this process")
+			}
+			var conn net.Conn
+			if err == nil {
+				d := net.Dialer{Control: setLocalSocketBuffers}
+				conn, err = d.DialContext(ctx, "unix", socketPath)
+			}
 			if err != nil && ctx.Err() == nil {
 				glog.V(1).Infof("dial unix %s: %v, dialing %s over TCP", socketPath, err, addr)
 				return dialGrpcTcp(ctx, addr)
@@ -552,8 +560,9 @@ func isClientSideMarshalError(err error) bool {
 // shouldInvalidateConnection checks if an error indicates the cached connection
 // should be invalidated. ctx must be the context that bounds this RPC attempt; it
 // disambiguates a genuinely broken channel from the RPC hitting its own deadline
-// or cancellation. A nil or non-cancellable ctx carries no such evidence.
-func shouldInvalidateConnection(ctx context.Context, err error) bool {
+// or cancellation. A nil or non-cancellable ctx carries no such evidence. state
+// is what the channel reports after the attempt.
+func shouldInvalidateConnection(ctx context.Context, state connectivity.State, err error) bool {
 	if err == nil {
 		return false
 	}
@@ -605,7 +614,7 @@ func shouldInvalidateConnection(ctx context.Context, err error) bool {
 			// carries details is the peer answering over a working channel,
 			// e.g. a master follower turning down an assign.
 			return len(s.Proto().GetDetails()) == 0
-		case codes.Aborted, codes.Internal:
+		case codes.Internal:
 			return true
 		case codes.ResourceExhausted:
 			// Server-side backpressure on a healthy channel (e.g. the master's
@@ -615,7 +624,7 @@ func shouldInvalidateConnection(ctx context.Context, err error) bool {
 			// the caller retry.
 			return false
 		case codes.InvalidArgument, codes.NotFound, codes.AlreadyExists,
-			codes.FailedPrecondition, codes.OutOfRange, codes.DataLoss:
+			codes.FailedPrecondition, codes.OutOfRange, codes.DataLoss, codes.Aborted:
 			// gRPC never raises these itself, so the peer answered. Its
 			// message can name a path such as /transport, which must not
 			// reach the string matching below.
@@ -631,6 +640,12 @@ func shouldInvalidateConnection(ctx context.Context, err error) bool {
 			// "stale channel" for every caller with no deadline to honor.
 			return ctx != nil && ctx.Done() != nil && ctx.Err() == nil
 		}
+	}
+
+	// The text repeats names of the request, and a role or a path can be called
+	// "transport". A broken transport does not leave the channel Ready.
+	if state == connectivity.Ready {
+		return false
 	}
 
 	// Fall back to string matching for transport-level errors not captured by gRPC codes
@@ -672,7 +687,7 @@ func WithGrpcClient(ctx context.Context, streamingMode bool, signature int32, fn
 			return fmt.Errorf("getOrCreateConnection %s: %v", address, err)
 		}
 		executionErr := fn(vgc.ClientConn)
-		if executionErr != nil && shouldInvalidateConnection(ctx, executionErr) {
+		if executionErr != nil && shouldInvalidateConnection(ctx, vgc.GetState(), executionErr) {
 			grpcClientsLock.Lock()
 			t, ok := grpcClients[address]
 			shouldClose := ok && t.version == vgc.version
@@ -700,7 +715,7 @@ func WithGrpcClient(ctx context.Context, streamingMode bool, signature int32, fn
 	}
 	defer grpcConnection.Close()
 	executionErr := fn(grpcConnection)
-	if executionErr != nil && shouldInvalidateConnection(ctx, executionErr) {
+	if executionErr != nil && shouldInvalidateConnection(ctx, grpcConnection.GetState(), executionErr) {
 		// The streaming channel is dedicated to this caller, but unrelated
 		// request-path callers share a cached non-streaming ClientConn to the
 		// same peer. When the stream dies of a peer that went away, drop that

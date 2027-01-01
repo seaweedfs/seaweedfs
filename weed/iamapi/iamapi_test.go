@@ -818,7 +818,9 @@ func TestIamApiRefusesUnusableNames(t *testing.T) {
 	require.NoError(t, cm.CreateGroup(context.Background(), &iam_pb.Group{Name: "devs"}))
 	for _, params := range []url.Values{
 		{"Action": {"CreateUser"}, "UserName": {"bad/name"}},
+		{"Action": {"CreateAccessKey"}, "UserName": {"alice.json/x"}}, // creates a user that it does not know
 		{"Action": {"UpdateUser"}, "UserName": {"alice"}, "NewUserName": {"bad/name"}},
+		{"Action": {"UpdateUser"}, "UserName": {"alice"}, "NewUserName": {"bob:x"}},
 		{"Action": {"CreateGroup"}, "GroupName": {".."}},
 		{"Action": {"UpdateGroup"}, "GroupName": {"devs"}, "NewGroupName": {"a/b"}},
 	} {

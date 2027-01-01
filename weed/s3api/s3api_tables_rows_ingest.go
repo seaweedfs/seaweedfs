@@ -14,6 +14,7 @@ import (
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables/rowchannel"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables/rowingest"
@@ -31,7 +32,7 @@ type tableRowIngester struct {
 	s3a       *S3ApiServer
 	validator *rowingest.Cache
 	channels  *rowchannel.Ingester
-	metadata  *lru.Cache[string, *rowsMetadata]
+	metadata  *lru.Cache[rowchannel.Table, *rowsMetadata]
 }
 
 // rowsMetadata is parsed table metadata, kept while its source is unchanged.
@@ -41,7 +42,7 @@ type rowsMetadata struct {
 }
 
 func newTableRowIngester(s3a *S3ApiServer) *tableRowIngester {
-	metadata, _ := lru.New[string, *rowsMetadata](256)
+	metadata, _ := lru.New[rowchannel.Table, *rowsMetadata](256)
 	return &tableRowIngester{
 		s3a:       s3a,
 		validator: rowingest.NewCache(0),
@@ -76,21 +77,22 @@ func (ri *tableRowIngester) PutRows(r *http.Request, it *s3tables.IngestTable, _
 		return 0, admissionError(rowchannel.ErrClosed)
 	}
 	// no commit lands on a table a delete claimed, so its rows would never publish
-	if string(it.Entry.Extended[s3tables.ExtendedKeyDeleting]) == "delete" {
+	if s3tables.IsDeleteClaim(it.Entry.Extended[s3tables.ExtendedKeyDeleting]) {
 		return 0, admissionError(rowchannel.ErrClosed)
 	}
 	bucket, _, _, err := s3tables.ParseTableFromARN(it.ARN)
 	if err != nil {
 		return 0, err
 	}
-	metadata, err := ri.tableMetadata(ctx, bucket, record)
+	current, err := ri.tableMetadata(ctx, bucket, record)
 	if err != nil {
 		return 0, err
 	}
+	metadata := current.metadata
 	if v := metadata.FormatVersion(); v != 2 {
 		return 0, badRowsRequest("row ingestion supports Iceberg v2 tables; this table is v%d", v)
 	}
-	target := rowingest.Table{Tenant: record.Owner, UUID: record.Ingest.TableUUID, Schema: metadata.CurrentSchema(), Spec: metadata.PartitionSpec()}
+	target := rowingest.Table{Incarnation: t.Incarnation, MetadataSum: current.sum, Schema: metadata.CurrentSchema(), Spec: metadata.PartitionSpec()}
 	if _, err := ri.validator.Validator(target); err != nil {
 		return 0, badRowsRequest("the table schema is not supported for row ingestion: %v", err)
 	}
@@ -193,7 +195,7 @@ func admissionError(err error) error {
 
 // tableMetadata returns the table's current Iceberg metadata: the copy its
 // record keeps, else the file its metadata location names in its bucket.
-func (ri *tableRowIngester) tableMetadata(ctx context.Context, bucket string, record *rowchannel.Record) (table.Metadata, error) {
+func (ri *tableRowIngester) tableMetadata(ctx context.Context, bucket string, record *rowchannel.Record) (*rowsMetadata, error) {
 	source := []byte(record.FullMetadata)
 	if len(source) == 0 || string(source) == "null" {
 		var err error
@@ -201,17 +203,18 @@ func (ri *tableRowIngester) tableMetadata(ctx context.Context, bucket string, re
 			return nil, err
 		}
 	}
-	key := record.Ingest.TableUUID + "\x00" + record.MetadataLocation
+	key := record.Table()
 	sum := sha256.Sum256(source)
 	if cached, ok := ri.metadata.Get(key); ok && cached.sum == sum {
-		return cached.metadata, nil
+		return cached, nil
 	}
 	metadata, err := s3tables.ParseTableMetadata(source)
 	if err != nil {
 		return nil, fmt.Errorf("parse table metadata: %w", err)
 	}
-	ri.metadata.Add(key, &rowsMetadata{sum: sum, metadata: metadata})
-	return metadata, nil
+	parsed := &rowsMetadata{sum: sum, metadata: metadata}
+	ri.metadata.Add(key, parsed)
+	return parsed, nil
 }
 
 func (ri *tableRowIngester) readMetadataFile(ctx context.Context, bucket, location string) ([]byte, error) {
@@ -235,10 +238,13 @@ func (ri *tableRowIngester) readMetadataFile(ctx context.Context, bucket, locati
 	if size := filer.FileSize(entry); size > rowsMetadataMaxBytes {
 		return nil, fmt.Errorf("table metadata %s is %d bytes", location, size)
 	}
-	if len(entry.Content) > 0 {
-		return entry.Content, nil
+	content := entry.Content
+	if len(content) == 0 {
+		reader := filer.NewChunkStreamReaderFromLookup(ctx, filer.LookupFn(ri.s3a), entry.GetChunks())
+		defer reader.Close()
+		if content, err = io.ReadAll(reader); err != nil {
+			return nil, err
+		}
 	}
-	reader := filer.NewChunkStreamReaderFromLookup(ctx, filer.LookupFn(ri.s3a), entry.GetChunks())
-	defer reader.Close()
-	return io.ReadAll(reader)
+	return s3_sse.MaybeDecryptContent(content, entry)
 }

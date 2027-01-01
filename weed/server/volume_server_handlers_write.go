@@ -58,14 +58,19 @@ func (vs *VolumeServer) replicaContentCrc32c(n *needle.Needle, contentCrc32c str
 // replicaJwt returns the source of the write JWT a replica forward carries,
 // called right before each replica request. Reading the body can outlast the
 // incoming JWT, so with a signing key every forward gets a fresh JWT for the
-// base file ID, which the request was already authorized for. Without a
+// file ID, which the request was already authorized for. Without a
 // signing key the incoming JWT passes through unchanged.
-func (vs *VolumeServer) replicaJwt(r *http.Request, vid, fid string, signingKey security.SigningKey) func() security.EncodedJwt {
+func (vs *VolumeServer) replicaJwt(r *http.Request, vid, fid string, isChunkManifest bool, signingKey security.SigningKey) func() security.EncodedJwt {
+	genJwt, expiresAfterSec := security.GenJwtForVolumeServer, vs.guard.ExpiresAfterSec()
+	if isChunkManifest {
+		genJwt = security.GenJwtForChunkManifest
+		signingKey, _, expiresAfterSec = vs.guard.ChunkManifestKeys()
+	}
 	if len(signingKey) == 0 {
 		incoming := security.GetJwt(r)
 		return func() security.EncodedJwt { return incoming }
 	}
-	fileId := vid + "," + baseFid(fid)
+	fileId := vid + "," + fid
 	return func() security.EncodedJwt {
 		// Minting unconditionally, rather than forwarding a still-valid incoming
 		// JWT, keeps a forward from carrying one that expires in flight. The cost
@@ -73,7 +78,7 @@ func (vs *VolumeServer) replicaJwt(r *http.Request, vid, fid string, signingKey 
 		// on this server, so a new write signing key must be present as
 		// previous_key (verify-only) on every volume server before any volume
 		// server makes the new key current.
-		return security.GenJwtForVolumeServer(signingKey, vs.guard.ExpiresAfterSec(), fileId)
+		return genJwt(signingKey, expiresAfterSec, fileId)
 	}
 }
 
@@ -86,7 +91,7 @@ func (vs *VolumeServer) checkUploadJwt(w http.ResponseWriter, r *http.Request, v
 	// ParseForm does not read multipart bodies, so only they get the retry marker.
 	contentType, _, typeErr := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if typeErr == nil && contentType == "multipart/form-data" {
-		if security.IsExpiredVolumeJwt(signingKey, security.GetJwt(r), vid+","+baseFid(fid), previousSigningKey) {
+		if security.IsExpiredVolumeJwt(signingKey, security.GetJwt(r), vid+","+fid, previousSigningKey) {
 			w.Header().Set(util_http.WriteOutcomeHeader, util_http.WriteOutcomeExpiredJwtBeforeAppend)
 		}
 	}
@@ -104,6 +109,21 @@ type volumeUploadResponse struct {
 	ContentMd5 string `json:"contentMd5,omitempty"`
 }
 
+// uploadNeedle returns the needle that an upload's path names. fid is what the
+// request is authorized for, and it has to be what CreateNeedleFromRequest, here
+// and on the replicas, finds in the path.
+func uploadNeedle(urlPath, fid string) (*needle.Needle, error) {
+	n, named := new(needle.Needle), new(needle.Needle)
+	if err := n.ParsePath(fid); err != nil {
+		return nil, err
+	}
+	if err := named.ParseUploadPath(urlPath); err != nil || named.Id != n.Id || named.Cookie != n.Cookie {
+		return nil, fmt.Errorf("ambiguous file id in path %s", urlPath)
+	}
+	return n, nil
+}
+
+// PostHandler stores an upload that handleUploadRequest has checked.
 func (vs *VolumeServer) PostHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	// The body is file data whatever its Content-Type: keep ParseForm, which
@@ -130,6 +150,7 @@ func (vs *VolumeServer) PostHandler(w http.ResponseWriter, r *http.Request) {
 	if !vs.checkUploadJwt(w, r, vid, fid, writeSigningKey, previousWriteSigningKey) {
 		return
 	}
+	authorizedAt := time.Now()
 
 	intake := vs.enterUploadIntake(ctx, r, volumeId)
 	defer intake.done()
@@ -148,17 +169,20 @@ func (vs *VolumeServer) PostHandler(w http.ResponseWriter, r *http.Request) {
 		writeJsonError(w, r, http.StatusBadRequest, ne)
 		return
 	}
-	// fid is what the request was checked and tracked as.
-	checked := new(needle.Needle)
-	if e := checked.ParsePath(fid); e != nil || checked.Id != reqNeedle.Id || checked.Cookie != reqNeedle.Cookie {
-		stats.VolumeServerFileWriteFailures.Inc()
-		writeJsonError(w, r, http.StatusBadRequest, fmt.Errorf("ambiguous file id in path %s", r.URL.Path))
-		return
+
+	if reqNeedle.IsChunkedManifest() {
+		signingKey, previousSigningKey, _ := vs.guard.ChunkManifestKeys()
+		// Reading the body can outlast the JWT.
+		if !security.AllowsChunkManifest(signingKey, security.GetJwt(r), vid+","+fid, authorizedAt, previousSigningKey) {
+			stats.VolumeServerFileWriteFailures.Inc()
+			writeJsonError(w, r, http.StatusUnauthorized, errors.New("jwt does not allow a chunk manifest"))
+			return
+		}
 	}
 
 	// a version 1 record has no flag to tell that its data is compressed
 	if v := vs.store.GetVolume(volumeId); v != nil && v.Version() == needle.Version1 && reqNeedle.IsCompressed() {
-		if ne = reqNeedle.Decompress(vs.FixJpgOrientation, vs.fileSizeLimitBytes); ne != nil {
+		if ne = reqNeedle.Decompress(r.Context(), vs.FixJpgOrientation, vs.fileSizeLimitBytes); ne != nil {
 			stats.VolumeServerFileWriteFailures.Inc()
 			writeJsonError(w, r, http.StatusBadRequest, ne)
 			return
@@ -166,7 +190,7 @@ func (vs *VolumeServer) PostHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// use context.WithoutCancel to avoid context cancellation when the client connection is closed
-	isUnchanged, writeError := topology.ReplicatedWrite(context.WithoutCancel(ctx), vs.GetMaster, vs.grpcDialOption, vs.store, volumeId, reqNeedle, r, vs.replicaJwt(r, vid, fid, writeSigningKey), vs.replicaContentMd5(reqNeedle, contentMd5), vs.replicaContentCrc32c(reqNeedle, r.Header.Get(needle.ContentCrc32cHeader)))
+	isUnchanged, writeError := topology.ReplicatedWrite(context.WithoutCancel(ctx), vs.GetMaster, vs.grpcDialOption, vs.store, volumeId, reqNeedle, r, vs.replicaJwt(r, vid, fid, reqNeedle.IsChunkedManifest(), writeSigningKey), vs.replicaContentMd5(reqNeedle, contentMd5), vs.replicaContentCrc32c(reqNeedle, r.Header.Get(needle.ContentCrc32cHeader)))
 	if writeError != nil {
 		stats.VolumeServerFileWriteFailures.Inc()
 		writeJsonError(w, r, replicatedWriteFailure(w, writeError), writeError)

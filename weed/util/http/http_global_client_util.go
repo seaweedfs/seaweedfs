@@ -1,10 +1,12 @@
 package http
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 
@@ -39,6 +41,16 @@ type jwtSigningReadConfig struct {
 var (
 	jwtSigningReadConfigPtr atomic.Pointer[jwtSigningReadConfig]
 	loadJwtConfigOnce       sync.Once
+)
+
+const (
+	// A chunk's logical size is a uint32.
+	maxChunkSize = math.MaxUint32
+	// Chunks that are read without a known size are held in memory: manifests and
+	// pieces of the metadata log, which are a few megabytes.
+	maxUnsizedChunkSize = 256 << 20
+	// What util.Encrypt adds: the nonce and the GCM tag.
+	cipherOverhead = 12 + 16
 )
 
 func AppendQueryParameter(rawURL, key, value string) string {
@@ -114,10 +126,12 @@ func Get(url string) ([]byte, bool, error) {
 }
 
 func GetAuthenticated(ctx context.Context, url, jwt string) ([]byte, bool, error) {
-	return getAuthenticated(ctx, url, jwt, nil)
+	return getAuthenticated(ctx, url, jwt, 0, nil)
 }
 
-func getAuthenticated(ctx context.Context, url, jwt string, progress *chunkProgress) ([]byte, bool, error) {
+// getAuthenticated reads an encrypted chunk if ciphertextLimit, the most bytes it
+// can have, is not 0.
+func getAuthenticated(ctx context.Context, url, jwt string, ciphertextLimit int64, progress *chunkProgress) ([]byte, bool, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, true, err
@@ -146,27 +160,44 @@ func getAuthenticated(ctx context.Context, url, jwt string, progress *chunkProgr
 	if progress != nil {
 		body = progressReader{reader: response.Body, progress: progress}
 	}
-	var reader io.Reader
-	switch response.Header.Get("Content-Encoding") {
-	case "gzip":
-		gz, gzErr := util.NewGzipReader(body)
-		if gzErr != nil {
-			return nil, true, gzErr
-		}
-		defer gz.Close()
-		reader = gz
-	default:
-		reader = body
+	if ciphertextLimit > 0 {
+		body = util.LimitSize(body, ciphertextLimit)
 	}
-
-	b, err := io.ReadAll(reader)
+	isGzipped := response.Header.Get("Content-Encoding") == "gzip"
+	var b []byte
+	if ciphertextLimit > 0 && isGzipped {
+		if b, err = io.ReadAll(body); err == nil {
+			b, err = GunzipCiphertext(b)
+		}
+	} else {
+		if isGzipped {
+			gz, gzErr := util.NewGzipReader(body, maxChunkSize)
+			if gzErr != nil {
+				return nil, true, gzErr
+			}
+			defer gz.Close()
+			body = gz
+		}
+		b, err = io.ReadAll(body)
+	}
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, false, ctxErr
 		}
-		return nil, true, err
+		return nil, !errors.Is(err, util.ErrOverSizeLimit), err
 	}
 	return b, false, nil
+}
+
+// GunzipCiphertext undoes the Content-Encoding of an encrypted chunk. Encrypted
+// data does not get smaller, so it holds no more than what was received.
+func GunzipCiphertext(data []byte) ([]byte, error) {
+	gz, err := util.NewGzipReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return nil, err
+	}
+	defer gz.Close()
+	return io.ReadAll(gz)
 }
 
 func Head(url string) (http.Header, error) {
@@ -367,7 +398,7 @@ func ReadUrl(ctx context.Context, fileUrl string, cipherKey []byte, isContentCom
 	if cipherKey != nil {
 		var n int
 		_, err := readEncryptedUrl(ctx, fileUrl, "", cipherKey, isContentCompressed, isFullChunk, offset, size, func(data []byte) {
-			n = copy(buf, data)
+			n += copy(buf[n:], data)
 		}, nil)
 		return int64(n), err
 	}
@@ -427,9 +458,8 @@ func ReadUrl(ctx context.Context, fileUrl string, cipherKey []byte, isContentCom
 		}
 	}
 	// drains the response body to avoid memory leak
-	data, _ := io.ReadAll(reader)
-	if len(data) != 0 {
-		glog.V(1).InfofCtx(ctx, "%s reader has remaining %d bytes", contentEncoding, len(data))
+	if remaining, _ := io.Copy(io.Discard, reader); remaining != 0 {
+		glog.V(1).InfofCtx(ctx, "%s reader has remaining %d bytes", contentEncoding, remaining)
 	}
 	return n, err
 }
@@ -487,7 +517,7 @@ func readUrlAsStream(ctx context.Context, fileUrl, jwt string, cipherKey []byte,
 	var reader io.Reader
 	switch contentEncoding {
 	case "gzip":
-		gz, gzErr := util.NewGzipReader(raw)
+		gz, gzErr := util.NewGzipReader(raw, maxChunkSize)
 		if gzErr != nil {
 			return true, gzErr
 		}
@@ -500,6 +530,8 @@ func readUrlAsStream(ctx context.Context, fileUrl, jwt string, cipherKey []byte,
 	if size > 0 {
 		// a truncated chunk's needle can hold more than the chunk's recorded size
 		body = io.LimitReader(reader, int64(size))
+	} else {
+		body = util.LimitSize(reader, maxUnsizedChunkSize)
 	}
 
 	var (
@@ -551,7 +583,12 @@ func readTruncatedChunk(ctx context.Context, fileUrl, jwt string, offset int64, 
 }
 
 func readEncryptedUrl(ctx context.Context, fileUrl, jwt string, cipherKey []byte, isContentCompressed bool, isFullChunk bool, offset int64, size int, fn func(data []byte), progress *chunkProgress) (bool, error) {
-	encryptedData, retryable, err := getAuthenticated(ctx, fileUrl, jwt, progress)
+	ciphertextLimit := int64(maxChunkSize + cipherOverhead)
+	if size == 0 {
+		ciphertextLimit = maxUnsizedChunkSize + cipherOverhead
+	}
+	// cm=false: an encrypted chunk is one needle, never a list of others
+	encryptedData, retryable, err := getAuthenticated(ctx, AppendQueryParameter(fileUrl, "cm", "false"), jwt, ciphertextLimit, progress)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			// as on the plain read: another location may hold the needle
@@ -568,10 +605,14 @@ func readEncryptedUrl(ctx context.Context, fileUrl, jwt string, cipherKey []byte
 		return false, fmt.Errorf("decrypt %s: %v", fileUrl, err)
 	}
 	if isContentCompressed {
-		decryptedData, err = util.DecompressData(decryptedData)
-		if err != nil {
-			glog.V(0).InfofCtx(ctx, "unzip decrypt %s: %v", fileUrl, err)
+		if util.IsGzippedContent(decryptedData) {
+			err = gunzipChunk(ctx, decryptedData, isFullChunk, offset, size, fn)
+			if err != nil && ctx.Err() == nil {
+				err = fmt.Errorf("unzip decrypted %s [%d, %d): %v", fileUrl, offset, int(offset)+size, err)
+			}
+			return false, err
 		}
+		glog.V(0).InfofCtx(ctx, "unzip decrypt %s: %v", fileUrl, util.UnsupportedCompression)
 	}
 	if len(decryptedData) < int(offset)+size {
 		return false, fmt.Errorf("read decrypted %s size %d [%d, %d)", fileUrl, len(decryptedData), offset, int(offset)+size)
@@ -583,6 +624,52 @@ func readEncryptedUrl(ctx context.Context, fileUrl, jwt string, cipherKey []byte
 		fn(decryptedData[int(offset):sliceEnd])
 	}
 	return false, nil
+}
+
+// gunzipChunk passes on size bytes from offset of what data expands to, or all
+// of it for a full chunk of unknown size, without holding them.
+func gunzipChunk(ctx context.Context, data []byte, isFullChunk bool, offset int64, size int, fn func(data []byte)) error {
+	isWhole := isFullChunk && size == 0
+	sizeLimit := int64(maxChunkSize)
+	if isWhole {
+		sizeLimit = maxUnsizedChunkSize
+	}
+	gz, err := util.NewGzipReader(bytes.NewReader(data), sizeLimit)
+	if err != nil {
+		return err
+	}
+	defer gz.Close()
+	var content io.Reader = gz
+	if !isWhole {
+		if _, err = io.CopyN(io.Discard, gz, offset); err != nil {
+			return err
+		}
+		content = io.LimitReader(gz, int64(size))
+	}
+
+	buf := mem.Allocate(256 * 1024)
+	defer mem.Free(buf)
+	passed := 0
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n, err := content.Read(buf)
+		if n > 0 {
+			fn(buf[:n])
+			passed += n
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if !isWhole && passed < size {
+		return fmt.Errorf("only %d bytes", passed)
+	}
+	return nil
 }
 
 func ReadUrlAsReaderCloser(fileUrl string, jwt string, rangeHeader string) (*http.Response, io.ReadCloser, error) {
