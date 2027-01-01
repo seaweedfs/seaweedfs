@@ -9,6 +9,7 @@ import (
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topictable"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 )
 
@@ -166,5 +167,29 @@ func TestRewriteManifestsAddsNoFile(t *testing.T) {
 				t.Errorf("the merged manifest counts %d added and %d existing files, want 0 and 3", added, existing)
 			}
 		})
+	}
+}
+
+func TestCollectSnapshotFilesReadsASharedManifestOnce(t *testing.T) {
+	fs, client := startFakeFiler(t)
+	setup := populateSmallManifests(t, fs)
+	lookups := make(map[string]int)
+	fs.beforeLookup = func(_ *fakeFilerServer, req *filer_pb.LookupDirectoryEntryRequest) { lookups[req.Name]++ }
+
+	snapshots := []table.Snapshot{{SnapshotID: 1, ManifestList: "metadata/snap-1.avro"}, {SnapshotID: 2, ManifestList: "metadata/snap-1.avro"}}
+	files, err := collectSnapshotFiles(context.Background(), client, setup.BucketName, setup.dataPath(), snapshots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 5; i++ {
+		manifest := fmt.Sprintf("small-manifest-%d.avro", i)
+		if lookups[manifest] != 1 {
+			t.Errorf("%s was read %d times", manifest, lookups[manifest])
+		}
+		for _, file := range []string{"metadata/" + manifest, fmt.Sprintf("data/rewrite-%d.parquet", i)} {
+			if _, ok := files[file]; !ok {
+				t.Errorf("%s is missing", file)
+			}
+		}
 	}
 }

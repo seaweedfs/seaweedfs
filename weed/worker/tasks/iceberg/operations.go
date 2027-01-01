@@ -300,6 +300,9 @@ func collectSnapshotFiles(
 	snapshots []table.Snapshot,
 ) (map[string]struct{}, error) {
 	files := make(map[string]struct{})
+	var reader s3tables.ManifestReader
+	// Snapshots share most of their manifests.
+	read := make(map[string]struct{})
 	for _, snap := range snapshots {
 		if snap.ManifestList == "" {
 			continue
@@ -310,19 +313,23 @@ func collectSnapshotFiles(
 		if err != nil {
 			return nil, fmt.Errorf("read manifest list %s: %w", snap.ManifestList, err)
 		}
-		manifests, err := s3tables.ReadManifestList(manifestListData)
+		manifests, err := reader.ReadManifestList(manifestListData)
 		if err != nil {
 			return nil, fmt.Errorf("parse manifest list %s: %w", snap.ManifestList, err)
 		}
 
 		for _, mf := range manifests {
 			files[mf.FilePath()] = struct{}{}
+			if _, ok := read[mf.FilePath()]; ok {
+				continue
+			}
+			read[mf.FilePath()] = struct{}{}
 
 			manifestData, err := loadFileByIcebergPath(ctx, filerClient, bucketName, dataPath, mf.FilePath())
 			if err != nil {
 				return nil, fmt.Errorf("read manifest %s: %w", mf.FilePath(), err)
 			}
-			entries, err := s3tables.ReadManifest(mf, manifestData, false, nil, nil)
+			entries, err := reader.ReadManifest(mf, manifestData, false, nil, nil)
 			if err != nil {
 				return nil, fmt.Errorf("parse manifest %s: %w", mf.FilePath(), err)
 			}
@@ -494,7 +501,8 @@ func (h *Handler) rewriteManifests(
 		return "", nil, fmt.Errorf("read manifest list: %w", err)
 	}
 
-	manifests, err := s3tables.ReadManifestList(manifestListData)
+	var reader s3tables.ManifestReader
+	manifests, err := reader.ReadManifestList(manifestListData)
 	if err != nil {
 		return "", nil, fmt.Errorf("parse manifest list: %w", err)
 	}
@@ -532,7 +540,7 @@ func (h *Handler) rewriteManifests(
 		if err != nil {
 			return "", nil, fmt.Errorf("read manifest %s: %w", mf.FilePath(), err)
 		}
-		entries, err := s3tables.ReadManifest(mf, manifestData, true, specByID, schema)
+		entries, err := reader.ReadManifest(mf, manifestData, true, specByID, schema)
 		if err != nil {
 			return "", nil, fmt.Errorf("parse manifest %s: %w", mf.FilePath(), err)
 		}
