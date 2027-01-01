@@ -28,6 +28,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -547,11 +548,14 @@ func (s *sharedFile) mount(t *testing.T) *sharingMount {
 	wfs.option.VolumeServerAccess = "direct"
 	wfs.filerClient = wdclient.NewFilerClient(wfs.option.FilerAddresses, wfs.option.GrpcDialOption, "")
 	t.Cleanup(func() {
-		// Pages that were never published count for the tests after this one: with too many,
-		// theirs go to the swap file.
+		// What a mount leaves behind counts for the tests after this one. Its uploads read what
+		// they set, with too many of its pages theirs go to the swap file, and its connections
+		// fill the stacks in which some of them look for a goroutine.
 		for _, fh := range wfs.fhMap.inode2fh {
+			_ = fh.dirtyPages.FlushData()
 			fh.dirtyPages.Destroy()
 		}
+		pb.InvalidateGrpcConnection(wfs.option.FilerAddresses[0].ToGrpcAddress())
 	})
 	return &sharingMount{WFS: wfs, t: t, file: s, dir: wfs.inodeToPath.Lookup("/dir", 1, true, false, 7, true)}
 }

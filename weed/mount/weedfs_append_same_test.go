@@ -791,6 +791,11 @@ func TestAppendsLaidOverOthers(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Error("the kernel keeps its pages")
 			}
+			waitUntil(t, "the last notification", func() bool {
+				fh.formerEnd.mu.Lock()
+				defer fh.formerEnd.mu.Unlock()
+				return len(fh.formerEnd.pages) == 0
+			})
 		})
 	}
 }
