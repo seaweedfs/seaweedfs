@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -79,6 +81,8 @@ func (s *PropagatingCredentialStore) propagateChange(ctx context.Context, fn fun
 	if s.masterClient == nil {
 		return
 	}
+	// The change is stored: a client that leaves does not keep it from the S3 servers.
+	ctx = context.WithoutCancel(ctx)
 
 	// List S3 servers. The IAM API holds its lock meanwhile, so it may not wait for a master for ever.
 	listCtx, cancelList := context.WithTimeout(ctx, 30*time.Second)
@@ -141,16 +145,7 @@ func (s *PropagatingCredentialStore) AttachUserPolicy(ctx context.Context, usern
 	if err := s.CredentialStore.AttachUserPolicy(ctx, username, policyName); err != nil {
 		return err
 	}
-	// Fetch updated identity to propagate
-	identity, err := s.CredentialStore.GetUser(ctx, username)
-	if err != nil {
-		glog.Warningf("failed to get user %s after attaching policy: %v", username, err)
-		return nil
-	}
-	s.propagateChange(ctx, func(tx context.Context, client s3_pb.SeaweedS3IamCacheClient) error {
-		_, err := client.PutIdentity(tx, &iam_pb.PutIdentityRequest{Identity: identity})
-		return err
-	})
+	s.propagateUsers(ctx, false, username)
 	return nil
 }
 
@@ -159,16 +154,7 @@ func (s *PropagatingCredentialStore) DetachUserPolicy(ctx context.Context, usern
 	if err := s.CredentialStore.DetachUserPolicy(ctx, username, policyName); err != nil {
 		return err
 	}
-	// Fetch updated identity to propagate
-	identity, err := s.CredentialStore.GetUser(ctx, username)
-	if err != nil {
-		glog.Warningf("failed to get user %s after detaching policy: %v", username, err)
-		return nil
-	}
-	s.propagateChange(ctx, func(tx context.Context, client s3_pb.SeaweedS3IamCacheClient) error {
-		_, err := client.PutIdentity(tx, &iam_pb.PutIdentityRequest{Identity: identity})
-		return err
-	})
+	s.propagateUsers(ctx, false, username)
 	return nil
 }
 
@@ -200,34 +186,32 @@ func (s *PropagatingCredentialStore) SaveConfiguration(ctx context.Context, conf
 		return err
 	}
 
-	keptUsers := make(map[string]struct{}, len(config.Identities))
-	for _, ident := range config.Identities {
-		if ident != nil {
-			keptUsers[ident.Name] = struct{}{}
-		}
-	}
-	keptGroups := make(map[string]struct{}, len(config.Groups))
-	for _, g := range config.Groups {
-		if g != nil {
-			keptGroups[g.Name] = struct{}{}
-		}
-	}
-
 	s.propagateChange(ctx, func(tx context.Context, client s3_pb.SeaweedS3IamCacheClient) error {
-		for _, ident := range config.Identities {
+		// As it is stored by now, see propagateUsers.
+		stored, err := s.CredentialStore.LoadConfiguration(tx)
+		if err != nil {
+			stored = config
+		}
+		// One that cannot be told does not keep the others from the server.
+		var errs []error
+		keptUsers := make(map[string]struct{}, len(stored.Identities))
+		for _, ident := range stored.Identities {
 			if ident == nil {
 				continue
 			}
+			keptUsers[ident.Name] = struct{}{}
 			if _, err := client.PutIdentity(tx, &iam_pb.PutIdentityRequest{Identity: ident}); err != nil {
-				return err
+				errs = append(errs, fmt.Errorf("user %s: %w", ident.Name, err))
 			}
 		}
-		for _, g := range config.Groups {
+		keptGroups := make(map[string]struct{}, len(stored.Groups))
+		for _, g := range stored.Groups {
 			if g == nil {
 				continue
 			}
+			keptGroups[g.Name] = struct{}{}
 			if _, err := client.PutGroup(tx, &iam_pb.PutGroupRequest{Group: g}); err != nil {
-				return err
+				errs = append(errs, fmt.Errorf("group %s: %w", g.Name, err))
 			}
 		}
 		for _, name := range priorUsers {
@@ -235,7 +219,7 @@ func (s *PropagatingCredentialStore) SaveConfiguration(ctx context.Context, conf
 				continue
 			}
 			if _, err := client.RemoveIdentity(tx, &iam_pb.RemoveIdentityRequest{Username: name}); err != nil {
-				return err
+				errs = append(errs, fmt.Errorf("removed user %s: %w", name, err))
 			}
 		}
 		for _, name := range priorGroups {
@@ -243,10 +227,10 @@ func (s *PropagatingCredentialStore) SaveConfiguration(ctx context.Context, conf
 				continue
 			}
 			if _, err := client.RemoveGroup(tx, &iam_pb.RemoveGroupRequest{GroupName: name}); err != nil {
-				return err
+				errs = append(errs, fmt.Errorf("removed group %s: %w", name, err))
 			}
 		}
-		return nil
+		return errors.Join(errs...)
 	})
 	return nil
 }
@@ -256,10 +240,7 @@ func (s *PropagatingCredentialStore) CreateUser(ctx context.Context, identity *i
 	if err := s.CredentialStore.CreateUser(ctx, identity); err != nil {
 		return err
 	}
-	s.propagateChange(ctx, func(tx context.Context, client s3_pb.SeaweedS3IamCacheClient) error {
-		_, err := client.PutIdentity(tx, &iam_pb.PutIdentityRequest{Identity: identity})
-		return err
-	})
+	s.propagateUsers(ctx, false, identity.Name)
 	return nil
 }
 
@@ -268,33 +249,16 @@ func (s *PropagatingCredentialStore) UpdateUser(ctx context.Context, username st
 	if err := s.CredentialStore.UpdateUser(ctx, username, identity); err != nil {
 		return err
 	}
-	s.propagateChange(ctx, func(tx context.Context, client s3_pb.SeaweedS3IamCacheClient) error {
-		if _, err := client.PutIdentity(tx, &iam_pb.PutIdentityRequest{Identity: identity}); err != nil {
-			return err
-		}
-		if username != identity.Name {
-			if _, err := client.RemoveIdentity(tx, &iam_pb.RemoveIdentityRequest{Username: username}); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
+	s.propagateUsers(ctx, false, identity.Name, username)
 	return nil
 }
 
 func (s *PropagatingCredentialStore) ChangeUser(ctx context.Context, username string, change func(identity *iam_pb.Identity) error) error {
 	glog.V(4).Infof("IAM: PropagatingCredentialStore.ChangeUser %s", username)
-	var changed *iam_pb.Identity
-	if err := changeUser(ctx, s.CredentialStore, username, func(identity *iam_pb.Identity) error {
-		changed = identity
-		return change(identity)
-	}); err != nil {
+	if err := changeUser(ctx, s.CredentialStore, username, change); err != nil {
 		return err
 	}
-	s.propagateChange(ctx, func(tx context.Context, client s3_pb.SeaweedS3IamCacheClient) error {
-		_, err := client.PutIdentity(tx, &iam_pb.PutIdentityRequest{Identity: changed})
-		return err
-	})
+	s.propagateUsers(ctx, false, username)
 	return nil
 }
 
@@ -303,10 +267,7 @@ func (s *PropagatingCredentialStore) DeleteUser(ctx context.Context, username st
 	if err := s.CredentialStore.DeleteUser(ctx, username); err != nil {
 		return err
 	}
-	s.propagateChange(ctx, func(tx context.Context, client s3_pb.SeaweedS3IamCacheClient) error {
-		_, err := client.RemoveIdentity(tx, &iam_pb.RemoveIdentityRequest{Username: username})
-		return err
-	})
+	s.propagateUsers(ctx, true, username)
 	return nil
 }
 
@@ -314,16 +275,7 @@ func (s *PropagatingCredentialStore) CreateAccessKey(ctx context.Context, userna
 	if err := s.CredentialStore.CreateAccessKey(ctx, username, credential); err != nil {
 		return err
 	}
-	// Fetch updated identity to propagate
-	identity, err := s.CredentialStore.GetUser(ctx, username)
-	if err != nil {
-		glog.Warningf("failed to get user %s after creating access key: %v", username, err)
-		return nil
-	}
-	s.propagateChange(ctx, func(tx context.Context, client s3_pb.SeaweedS3IamCacheClient) error {
-		_, err := client.PutIdentity(tx, &iam_pb.PutIdentityRequest{Identity: identity})
-		return err
-	})
+	s.propagateUsers(ctx, false, username)
 	return nil
 }
 
@@ -331,16 +283,7 @@ func (s *PropagatingCredentialStore) DeleteAccessKey(ctx context.Context, userna
 	if err := s.CredentialStore.DeleteAccessKey(ctx, username, accessKey); err != nil {
 		return err
 	}
-	// Fetch updated identity to propagate
-	identity, err := s.CredentialStore.GetUser(ctx, username)
-	if err != nil {
-		glog.Warningf("failed to get user %s after deleting access key: %v", username, err)
-		return nil
-	}
-	s.propagateChange(ctx, func(tx context.Context, client s3_pb.SeaweedS3IamCacheClient) error {
-		_, err := client.PutIdentity(tx, &iam_pb.PutIdentityRequest{Identity: identity})
-		return err
-	})
+	s.propagateUsers(ctx, false, username)
 	return nil
 }
 
@@ -349,14 +292,7 @@ func (s *PropagatingCredentialStore) PutPolicy(ctx context.Context, name string,
 	if err := s.CredentialStore.PutPolicy(ctx, name, document); err != nil {
 		return err
 	}
-	s.propagateChange(ctx, func(tx context.Context, client s3_pb.SeaweedS3IamCacheClient) error {
-		content, err := json.Marshal(document)
-		if err != nil {
-			return err
-		}
-		_, err = client.PutPolicy(tx, &iam_pb.PutPolicyRequest{Name: name, Content: string(content)})
-		return err
-	})
+	s.propagatePolicy(ctx, false, name)
 	return nil
 }
 
@@ -365,10 +301,7 @@ func (s *PropagatingCredentialStore) DeletePolicy(ctx context.Context, name stri
 	if err := s.CredentialStore.DeletePolicy(ctx, name); err != nil {
 		return err
 	}
-	s.propagateChange(ctx, func(tx context.Context, client s3_pb.SeaweedS3IamCacheClient) error {
-		_, err := client.DeletePolicy(tx, &iam_pb.DeletePolicyRequest{Name: name})
-		return err
-	})
+	s.propagatePolicy(ctx, true, name)
 	return nil
 }
 
@@ -410,7 +343,11 @@ func (s *PropagatingCredentialStore) LoadInlinePolicies(ctx context.Context) (ma
 
 func (s *PropagatingCredentialStore) PutUserInlinePolicy(ctx context.Context, userName, policyName string, document policy_engine.PolicyDocument) error {
 	if store, ok := s.CredentialStore.(InlinePolicyStore); ok {
-		return store.PutUserInlinePolicy(ctx, userName, policyName, document)
+		if err := store.PutUserInlinePolicy(ctx, userName, policyName, document); err != nil {
+			return err
+		}
+		s.propagateUsers(ctx, false, userName)
+		return nil
 	}
 	return unkeptPolicyError(document)
 }
@@ -424,7 +361,10 @@ func (s *PropagatingCredentialStore) GetUserInlinePolicy(ctx context.Context, us
 
 func (s *PropagatingCredentialStore) DeleteUserInlinePolicy(ctx context.Context, userName, policyName string) error {
 	if store, ok := s.CredentialStore.(InlinePolicyStore); ok {
-		return store.DeleteUserInlinePolicy(ctx, userName, policyName)
+		if err := store.DeleteUserInlinePolicy(ctx, userName, policyName); err != nil {
+			return err
+		}
+		s.propagateUsers(ctx, false, userName)
 	}
 	return nil
 }
@@ -441,26 +381,70 @@ func (s *PropagatingCredentialStore) PutGroupInlinePolicy(ctx context.Context, g
 		if err := store.PutGroupInlinePolicy(ctx, groupName, policyName, document); err != nil {
 			return err
 		}
-		s.propagateGroup(ctx, groupName)
+		s.propagateGroup(ctx, false, groupName)
 		return nil
 	}
 	return unkeptPolicyError(document)
 }
 
-// propagateGroup tells the S3 servers of a group whose inline policies have changed: they read
-// those when they get the group. Only with a filer store they see such a change by themselves.
-func (s *PropagatingCredentialStore) propagateGroup(ctx context.Context, groupName string) {
+// propagateUsers tells the S3 servers of users that have changed, as they are stored by then:
+// listing the servers can take a while, and another server may have changed the user meanwhile.
+// The servers read the inline policies and the service accounts of a user when they get it.
+// A user that was deleted counts as gone if the store cannot be read.
+func (s *PropagatingCredentialStore) propagateUsers(ctx context.Context, deleted bool, usernames ...string) {
+	usernames = slices.Compact(usernames)
+	if len(usernames) == 0 {
+		return
+	}
 	s.propagateChange(ctx, func(tx context.Context, client s3_pb.SeaweedS3IamCacheClient) error {
-		// Read only now: listing the S3 servers can take a while, and another server may have
-		// changed the group meanwhile.
-		group, err := s.CredentialStore.GetGroup(ctx, groupName)
-		if errors.Is(err, ErrGroupNotFound) {
-			return nil // the policies of a deleted group go after it
+		var errs []error
+		for _, username := range usernames {
+			identity, err := s.CredentialStore.GetUser(tx, username)
+			if err == nil {
+				_, err = client.PutIdentity(tx, &iam_pb.PutIdentityRequest{Identity: identity})
+			} else if deleted || errors.Is(err, ErrUserNotFound) {
+				_, err = client.RemoveIdentity(tx, &iam_pb.RemoveIdentityRequest{Username: username})
+			}
+			if err != nil {
+				errs = append(errs, fmt.Errorf("user %s: %w", username, err))
+			}
+		}
+		return errors.Join(errs...)
+	})
+}
+
+// propagateGroup tells the S3 servers of a group that has changed, as propagateUsers does.
+func (s *PropagatingCredentialStore) propagateGroup(ctx context.Context, deleted bool, groupName string) {
+	s.propagateChange(ctx, func(tx context.Context, client s3_pb.SeaweedS3IamCacheClient) error {
+		group, err := s.CredentialStore.GetGroup(tx, groupName)
+		if err == nil {
+			_, err = client.PutGroup(tx, &iam_pb.PutGroupRequest{Group: group})
+		} else if deleted || errors.Is(err, ErrGroupNotFound) {
+			_, err = client.RemoveGroup(tx, &iam_pb.RemoveGroupRequest{GroupName: groupName})
 		}
 		if err != nil {
-			return fmt.Errorf("get group %s after changing its inline policies: %w", groupName, err)
+			return fmt.Errorf("group %s: %w", groupName, err)
 		}
-		_, err = client.PutGroup(tx, &iam_pb.PutGroupRequest{Group: group})
+		return nil
+	})
+}
+
+// propagatePolicy tells the S3 servers of a policy that has changed, as propagateUsers does.
+func (s *PropagatingCredentialStore) propagatePolicy(ctx context.Context, deleted bool, name string) {
+	s.propagateChange(ctx, func(tx context.Context, client s3_pb.SeaweedS3IamCacheClient) error {
+		document, err := s.CredentialStore.GetPolicy(tx, name)
+		if err != nil && !deleted {
+			return fmt.Errorf("policy %s: %w", name, err)
+		}
+		if err != nil || document == nil {
+			_, err = client.DeletePolicy(tx, &iam_pb.DeletePolicyRequest{Name: name})
+			return err
+		}
+		content, err := json.Marshal(document)
+		if err != nil {
+			return err
+		}
+		_, err = client.PutPolicy(tx, &iam_pb.PutPolicyRequest{Name: name, Content: string(content)})
 		return err
 	})
 }
@@ -477,7 +461,7 @@ func (s *PropagatingCredentialStore) DeleteGroupInlinePolicy(ctx context.Context
 		if err := store.DeleteGroupInlinePolicy(ctx, groupName, policyName); err != nil {
 			return err
 		}
-		s.propagateGroup(ctx, groupName)
+		s.propagateGroup(ctx, false, groupName)
 	}
 	return nil
 }
@@ -506,14 +490,7 @@ func (s *PropagatingCredentialStore) CreatePolicy(ctx context.Context, name stri
 			return err
 		}
 	}
-	s.propagateChange(ctx, func(tx context.Context, client s3_pb.SeaweedS3IamCacheClient) error {
-		content, err := json.Marshal(document)
-		if err != nil {
-			return err
-		}
-		_, err = client.PutPolicy(tx, &iam_pb.PutPolicyRequest{Name: name, Content: string(content)})
-		return err
-	})
+	s.propagatePolicy(ctx, false, name)
 	return nil
 }
 
@@ -525,14 +502,7 @@ func (s *PropagatingCredentialStore) CreatePolicyWithDetails(ctx context.Context
 	if err := store.CreatePolicyWithDetails(ctx, name, document, details); err != nil {
 		return err
 	}
-	s.propagateChange(ctx, func(tx context.Context, client s3_pb.SeaweedS3IamCacheClient) error {
-		content, err := json.Marshal(document)
-		if err != nil {
-			return err
-		}
-		_, err = client.PutPolicy(tx, &iam_pb.PutPolicyRequest{Name: name, Content: string(content)})
-		return err
-	})
+	s.propagatePolicy(ctx, false, name)
 	return nil
 }
 
@@ -554,14 +524,7 @@ func (s *PropagatingCredentialStore) UpdatePolicy(ctx context.Context, name stri
 			return err
 		}
 	}
-	s.propagateChange(ctx, func(tx context.Context, client s3_pb.SeaweedS3IamCacheClient) error {
-		content, err := json.Marshal(document)
-		if err != nil {
-			return err
-		}
-		_, err = client.PutPolicy(tx, &iam_pb.PutPolicyRequest{Name: name, Content: string(content)})
-		return err
-	})
+	s.propagatePolicy(ctx, false, name)
 	return nil
 }
 
@@ -570,62 +533,39 @@ func (s *PropagatingCredentialStore) CreateServiceAccount(ctx context.Context, s
 	if err := s.CredentialStore.CreateServiceAccount(ctx, sa); err != nil {
 		return err
 	}
-	// Fetch parent identity to propagate
-	identity, err := s.CredentialStore.GetUser(ctx, sa.ParentUser)
-	if err != nil {
-		glog.Warningf("failed to get parent user %s after creating service account: %v", sa.ParentUser, err)
-		return nil
-	}
-	s.propagateChange(ctx, func(tx context.Context, client s3_pb.SeaweedS3IamCacheClient) error {
-		_, err := client.PutIdentity(tx, &iam_pb.PutIdentityRequest{Identity: identity})
-		return err
-	})
+	s.propagateUsers(ctx, false, sa.ParentUser)
 	return nil
 }
 
 func (s *PropagatingCredentialStore) UpdateServiceAccount(ctx context.Context, id string, sa *iam_pb.ServiceAccount) error {
+	// The one that it belongs to until now loses its key.
+	parents := append(s.parentsOfServiceAccount(ctx, id), sa.ParentUser)
 	if err := s.CredentialStore.UpdateServiceAccount(ctx, id, sa); err != nil {
 		return err
 	}
-	// Fetch parent identity to propagate
-	identity, err := s.CredentialStore.GetUser(ctx, sa.ParentUser)
-	if err != nil {
-		glog.Warningf("failed to get parent user %s after updating service account: %v", sa.ParentUser, err)
-		return nil
-	}
-	s.propagateChange(ctx, func(tx context.Context, client s3_pb.SeaweedS3IamCacheClient) error {
-		_, err := client.PutIdentity(tx, &iam_pb.PutIdentityRequest{Identity: identity})
-		return err
-	})
+	s.propagateUsers(ctx, false, parents...)
 	return nil
 }
 
-func (s *PropagatingCredentialStore) DeleteServiceAccount(ctx context.Context, id string) error {
-	// Retrieve SA first to get ParentUser
+// parentsOfServiceAccount returns who may have the key of a service account. If it cannot be
+// read, its id tells for whom it was created.
+func (s *PropagatingCredentialStore) parentsOfServiceAccount(ctx context.Context, id string) []string {
 	sa, err := s.CredentialStore.GetServiceAccount(ctx, id)
-	if err != nil {
-		// If accessing non-existent SA, just proceed to delete (idempotency)
-		// But we can't propagate to parent...
-		if err := s.CredentialStore.DeleteServiceAccount(ctx, id); err != nil {
-			return err
-		}
+	if err == nil {
+		return []string{sa.ParentUser}
+	}
+	if errors.Is(err, ErrServiceAccountNotFound) || ValidateServiceAccountId(id) != nil {
 		return nil
 	}
+	return []string{strings.Split(id, ":")[1]}
+}
 
+func (s *PropagatingCredentialStore) DeleteServiceAccount(ctx context.Context, id string) error {
+	parents := s.parentsOfServiceAccount(ctx, id)
 	if err := s.CredentialStore.DeleteServiceAccount(ctx, id); err != nil {
 		return err
 	}
-
-	// Fetch parent identity to propagate
-	identity, err := s.CredentialStore.GetUser(ctx, sa.ParentUser)
-	if err != nil {
-		glog.Warningf("failed to get parent user %s after deleting service account: %v", sa.ParentUser, err)
-		return nil
-	}
-	s.propagateChange(ctx, func(tx context.Context, client s3_pb.SeaweedS3IamCacheClient) error {
-		_, err := client.PutIdentity(tx, &iam_pb.PutIdentityRequest{Identity: identity})
-		return err
-	})
+	s.propagateUsers(ctx, false, parents...)
 	return nil
 }
 
@@ -636,10 +576,7 @@ func (s *PropagatingCredentialStore) CreateGroup(ctx context.Context, group *iam
 	if err := s.CredentialStore.CreateGroup(ctx, group); err != nil {
 		return err
 	}
-	s.propagateChange(ctx, func(tx context.Context, client s3_pb.SeaweedS3IamCacheClient) error {
-		_, err := client.PutGroup(tx, &iam_pb.PutGroupRequest{Group: group})
-		return err
-	})
+	s.propagateGroup(ctx, false, group.Name)
 	return nil
 }
 
@@ -652,10 +589,7 @@ func (s *PropagatingCredentialStore) DeleteGroup(ctx context.Context, groupName 
 	if err := s.CredentialStore.DeleteGroup(ctx, groupName); err != nil {
 		return err
 	}
-	s.propagateChange(ctx, func(tx context.Context, client s3_pb.SeaweedS3IamCacheClient) error {
-		_, err := client.RemoveGroup(tx, &iam_pb.RemoveGroupRequest{GroupName: groupName})
-		return err
-	})
+	s.propagateGroup(ctx, true, groupName)
 	return nil
 }
 
@@ -670,25 +604,15 @@ func (s *PropagatingCredentialStore) UpdateGroup(ctx context.Context, group *iam
 	if err := s.CredentialStore.UpdateGroup(ctx, group); err != nil {
 		return err
 	}
-	s.propagateChange(ctx, func(tx context.Context, client s3_pb.SeaweedS3IamCacheClient) error {
-		_, err := client.PutGroup(tx, &iam_pb.PutGroupRequest{Group: group})
-		return err
-	})
+	s.propagateGroup(ctx, false, group.Name)
 	return nil
 }
 
 func (s *PropagatingCredentialStore) ChangeGroup(ctx context.Context, groupName string, change func(group *iam_pb.Group) error) error {
 	glog.V(4).Infof("IAM: PropagatingCredentialStore.ChangeGroup %s", groupName)
-	var changed *iam_pb.Group
-	if err := changeGroup(ctx, s.CredentialStore, groupName, func(group *iam_pb.Group) error {
-		changed = group
-		return change(group)
-	}); err != nil {
+	if err := changeGroup(ctx, s.CredentialStore, groupName, change); err != nil {
 		return err
 	}
-	s.propagateChange(ctx, func(tx context.Context, client s3_pb.SeaweedS3IamCacheClient) error {
-		_, err := client.PutGroup(tx, &iam_pb.PutGroupRequest{Group: changed})
-		return err
-	})
+	s.propagateGroup(ctx, false, groupName)
 	return nil
 }
