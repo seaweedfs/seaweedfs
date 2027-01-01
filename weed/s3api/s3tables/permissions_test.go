@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
@@ -471,6 +472,45 @@ func TestCheckPermissionLegacyPolicyPrincipalShapes(t *testing.T) {
 	}
 }
 
+func TestMatchCallerNestedPrincipal(t *testing.T) {
+	const issuer = "https://sts.example"
+	const role = "arn:aws:iam::123456789012:role/reader"
+	scoped := sts.ComputeParentUser("alice-sub", issuer)
+	ctx := &PolicyContext{TrustedIssuers: []string{issuer}, CallerArns: []string{role}}
+	nest := func(leaf interface{}) interface{} {
+		for i := 0; i < 20000; i++ {
+			leaf = map[string]interface{}{"AWS": leaf}
+		}
+		return leaf
+	}
+
+	start := time.Now()
+	for _, tc := range []struct {
+		leaf      interface{}
+		principal string
+		forDeny   bool
+		want      bool
+	}{
+		{"nobody", "bob", false, false},
+		{"nobody", "bob", true, false},
+		{"bob", "bob", false, true},
+		{role, "bob", false, true},
+		{[]interface{}{"nobody", role}, "bob", false, true},
+		{[]interface{}{"nobody", "alice-sub"}, scoped, false, true},
+		{"arn:aws:iam::123456789012:user/bob", "bob", false, false},
+		{"arn:aws:iam::123456789012:user/bob", "bob", true, true},
+		{map[string]interface{}{"Service": "*"}, "bob", true, false},
+		{nil, "bob", true, false},
+	} {
+		if got := matchCaller(nest(tc.leaf), tc.principal, ctx, tc.forDeny); got != tc.want {
+			t.Errorf("leaf %v, principal %q, forDeny %v: got %v, want %v", tc.leaf, tc.principal, tc.forDeny, got, tc.want)
+		}
+	}
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Errorf("matching took %v, every level walks the ones below it again", elapsed)
+	}
+}
+
 func TestValidatePolicyDocument(t *testing.T) {
 	valid := `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3tables:GetTable","Resource":"*"}]}`
 	if err := validatePolicyDocument(valid); err != nil {
@@ -478,6 +518,13 @@ func TestValidatePolicyDocument(t *testing.T) {
 	}
 	if err := validatePolicyDocument("not-json"); err == nil {
 		t.Fatal("malformed policy should be rejected")
+	}
+	atLimit := valid + strings.Repeat(" ", policy_engine.MaxBucketPolicySize-len(valid))
+	if err := validatePolicyDocument(atLimit); err != nil {
+		t.Fatalf("policy at the size limit rejected: %v", err)
+	}
+	if err := validatePolicyDocument(atLimit + " "); err == nil {
+		t.Fatal("policy over the size limit should be rejected")
 	}
 	dead := `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3vectors:PutVectors","Resource":"*"}]}`
 	if err := validatePolicyDocument(dead); err == nil {

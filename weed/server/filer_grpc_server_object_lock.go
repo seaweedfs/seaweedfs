@@ -14,7 +14,8 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// These name no path: callers look for other errors in their text.
+// These name no path: callers look for other errors in their text. sw-client
+// tells errObjectLocked from other refusals by "Object Lock".
 var (
 	errObjectLocked = status.Error(codes.FailedPrecondition, "the entry is or holds an object under Object Lock")
 	errWriteOnce    = status.Error(codes.FailedPrecondition, "the entry is or holds a write-once file")

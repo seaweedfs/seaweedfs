@@ -7,7 +7,6 @@ import (
 	"io"
 	"math"
 	"strings"
-	"sync"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/viant/ptrie"
@@ -52,7 +51,7 @@ type FilerStoreWrapper struct {
 	// some entries, such as a mount's metadata cache, stores the count and
 	// the ctime it is given.
 	countsLinks bool
-	linkLocks   [64]sync.Mutex
+	linkLocks   *util.LockTable[string] // by link id
 	linkLock    LinkLock
 }
 
@@ -64,6 +63,7 @@ func NewFilerStoreWrapper(store FilerStore) *FilerStoreWrapper {
 		defaultStore:   store,
 		pathToStore:    ptrie.New[string](),
 		storeIdToStore: make(map[string]FilerStore),
+		linkLocks:      util.NewLockTable[string](),
 	}
 }
 
@@ -245,7 +245,7 @@ func (fsw *FilerStoreWrapper) InsertEntryKnownAbsent(ctx context.Context, entry 
 	fsw.giveCtime(entry)
 	dropEventMarks(entry)
 
-	if len(entry.HardLinkId) > 0 {
+	if len(entry.HardLinkId) > 0 && !entry.IsDirectory() {
 		glog.V(4).InfofCtx(ctx, "InsertEntryKnownAbsent %s has HardLinkId %x counter=%d",
 			entry.FullPath, entry.HardLinkId, entry.HardLinkCounter)
 		var names *linkNames
@@ -377,14 +377,20 @@ func (fsw *FilerStoreWrapper) DeleteEntry(ctx context.Context, fp util.FullPath)
 	if existingEntry == nil {
 		return nil
 	}
+	// a rename takes the name, link and all, elsewhere
+	dropsLink := len(existingEntry.HardLinkId) > 0 && ctx.Value("OP") != "MV"
+	if dropsLink {
+		if dropsLink, err = fsw.countsNameAt(ctx, fp); err != nil {
+			return err
+		}
+	}
 	if err := actualStore.DeleteEntry(ctx, fp); err != nil {
 		return err
 	}
 	if len(existingEntry.HardLinkId) == 0 {
 		fsw.dropInodeRow(ctx, existingEntry)
 	}
-	if ctx.Value("OP") != "MV" {
-		// a rename takes the name, link and all, elsewhere
+	if dropsLink {
 		fsw.dropLink(ctx, fp, existingEntry.HardLinkId)
 	}
 	return nil
@@ -407,15 +413,21 @@ func (fsw *FilerStoreWrapper) DeleteOneEntry(ctx context.Context, existingEntry 
 	if existingEntry == nil {
 		return nil
 	}
-	if err := actualStore.DeleteEntry(ctx, existingEntry.FullPath); err != nil {
+	// a rename takes the name, link and all, elsewhere
+	dropsLink := len(existingEntry.HardLinkId) > 0 && ctx.Value("OP") != "MV"
+	if dropsLink {
+		if dropsLink, err = fsw.countsNameAt(ctx, p); err != nil {
+			return err
+		}
+	}
+	if err := actualStore.DeleteEntry(ctx, p); err != nil {
 		return err
 	}
 	if len(existingEntry.HardLinkId) == 0 {
 		fsw.dropInodeRow(ctx, existingEntry)
 	}
-	if ctx.Value("OP") != "MV" {
-		// a rename takes the name, link and all, elsewhere
-		fsw.dropLink(ctx, existingEntry.FullPath, existingEntry.HardLinkId)
+	if dropsLink {
+		fsw.dropLink(ctx, p, existingEntry.HardLinkId)
 	}
 	return nil
 }

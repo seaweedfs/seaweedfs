@@ -682,7 +682,7 @@ func TestFurtherGrantsAllowedByBucketPolicy(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/"+tc.bucket+"/key?attributes&versionId=v1", nil)
 			req = req.WithContext(s3_constants.SetIdentityInContext(req.Context(), tc.identity))
 			assert.Equal(t, tc.version, s3a.checkVersionReadGrant(req, tc.bucket, "key", "v1", tc.entry))
-			assert.Equal(t, tc.incomplete, s3a.checkIncompleteUploadGrant(req, tc.bucket, "key"))
+			assert.Equal(t, tc.incomplete, s3a.checkIncompleteUploadGrant(req, tc.bucket, "key", tc.entry))
 		})
 	}
 }

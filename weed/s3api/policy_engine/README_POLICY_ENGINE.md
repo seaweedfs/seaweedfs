@@ -198,6 +198,7 @@ This allows anonymous access only to objects that have a tag `status=public`.
 
 Tag-based conditions (`s3:ExistingObjectTag/<key>`) are evaluated for the following operations:
 - `s3:GetObject` / `s3:GetObjectVersion` / `s3:HeadObject` (object reads, including the source of CopyObject, UploadPartCopy and RenameObject)
+- `s3:GetObject` / `s3:GetIncompleteUpload` of GetPart. A part of an open upload has the tags that CreateMultipartUpload set, not those of the object stored at the key. Requests that write, list, complete or abort the upload do not see them as existing tags.
 - `s3:DeleteObject` / `s3:DeleteObjectVersion` (single and batch deletes)
 - `s3:GetObjectAcl` / `s3:PutObjectAcl`
 - `s3:GetObjectTagging` / `s3:PutObjectTagging` / `s3:DeleteObjectTagging`

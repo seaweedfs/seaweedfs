@@ -516,6 +516,9 @@ var errNoVectorPolicy = errors.New("vector bucket policy not found")
 // naming another service is a dead rule the writer believes is enforced. The
 // document must decode into the same typed form the evaluator uses.
 func validateVectorPolicy(raw string) error {
+	if len(raw) > policy_engine.MaxBucketPolicySize {
+		return fmt.Errorf("invalid policy document: %d bytes exceeds the %d byte limit", len(raw), policy_engine.MaxBucketPolicySize)
+	}
 	var typed s3tables.PolicyDocument
 	if err := json.Unmarshal([]byte(raw), &typed); err != nil {
 		return fmt.Errorf("invalid policy document: %w", err)
