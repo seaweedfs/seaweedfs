@@ -5,7 +5,9 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
@@ -94,4 +96,32 @@ func TestEventsOnAKeptName(t *testing.T) {
 		require.NoError(t, move("e", "d", entryAt("e", true, 1))(fs))
 		require.Nil(t, target.at("/buckets/b/e"))
 	})
+}
+
+// The write of a hard-linked file can come with the move of one of its names.
+func TestMoveOfAHardLinkToAKeptName(t *testing.T) {
+	linkId := filer.NewHardLinkId()
+	linked := func(entry *filer_pb.Entry, linkId []byte) *filer_pb.Entry {
+		entry = proto.Clone(entry).(*filer_pb.Entry)
+		entry.HardLinkId, entry.HardLinkCounter = linkId, 2
+		return entry
+	}
+	target, fs := newMoveCluster(t, liveAt(linked(renamed, linkId)))
+	targetId := fs.targetLinkId(linkId)
+	stale := linked(copyOf(sourceFile(".m.tmp", 40, 40, "a")), targetId)
+	target.put("/dst", stale)
+	require.NoError(t, target.putLinked(stale))
+	target.put("/dst", entryAt("m", true, 2))
+	target.put("/dst/m", entryAt("new", false, 2))
+
+	require.NoError(t, fs.MoveEntry("/dst/.m.tmp", "/dst/m", linked(dated, linkId), linked(renamed, linkId), nil))
+
+	require.NoError(t, fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		file, err := linkedFile(client, "/dst/.m.tmp", targetId)
+		require.Len(t, file.GetChunks(), len(renamed.Chunks), "its other names show this")
+		require.Equal(t, renamed.Attributes.Mtime, file.GetAttributes().GetMtime())
+		return err
+	}))
+	require.True(t, target.at("/dst/m").GetIsDirectory())
+	require.Len(t, target.entries, 3, "the old name, the kept folder and the file in it")
 }

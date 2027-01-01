@@ -289,6 +289,10 @@ func (fs *FilerSink) MoveEntry(oldKey, newKey string, oldEntry, newEntry *filer_
 		return fmt.Errorf("move %s => %s: %w", oldKey, newKey, err)
 	}
 	if kept {
+		if len(newEntry.HardLinkId) > 0 {
+			// leaves newKey alone too, and brings the file's other names up to date
+			return fs.CreateEntry(newKey, newEntry, signatures)
+		}
 		return nil
 	}
 

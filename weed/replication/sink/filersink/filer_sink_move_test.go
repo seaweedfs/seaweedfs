@@ -128,12 +128,17 @@ func (c *moveCluster) KvGet(_ context.Context, req *filer_pb.KvGetRequest) (*fil
 	if onLinkRead != nil {
 		onLinkRead()
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return &filer_pb.KvGetResponse{Value: c.links[string(req.Key)]}, nil
 }
 
 func (c *moveCluster) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
 	c.put(req.Directory, req.Entry)
-	return &filer_pb.CreateEntryResponse{}, nil
+	if req.OExcl { // a further name of the file as it is
+		return &filer_pb.CreateEntryResponse{}, nil
+	}
+	return &filer_pb.CreateEntryResponse{}, c.putLinked(req.Entry)
 }
 
 func (c *moveCluster) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
@@ -150,7 +155,7 @@ func (c *moveCluster) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryRe
 		}
 	}
 	c.put(req.Directory, req.Entry)
-	return &filer_pb.UpdateEntryResponse{}, nil
+	return &filer_pb.UpdateEntryResponse{}, c.putLinked(req.Entry)
 }
 
 func (c *moveCluster) AtomicRenameEntry(_ context.Context, req *filer_pb.AtomicRenameEntryRequest) (*filer_pb.AtomicRenameEntryResponse, error) {
@@ -192,6 +197,20 @@ func (c *moveCluster) put(dir string, entry *filer_pb.Entry) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.entries[dir+"/"+entry.Name] = proto.Clone(entry).(*filer_pb.Entry)
+}
+
+// putLinked stores what all names of a hard-linked file share, as filers do.
+func (c *moveCluster) putLinked(entry *filer_pb.Entry) error {
+	if len(entry.HardLinkId) == 0 {
+		return nil
+	}
+	entry = proto.Clone(entry).(*filer_pb.Entry)
+	filer_pb.BeforeEntrySerialization(entry.Chunks)
+	record, err := filer.FromPbEntry("/dst", entry).EncodeAttributesAndChunks()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.links[string(entry.HardLinkId)] = record
+	return err
 }
 
 func (c *moveCluster) at(path string) *filer_pb.Entry {
