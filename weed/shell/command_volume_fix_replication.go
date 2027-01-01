@@ -499,6 +499,7 @@ func (c *commandVolumeFixReplication) deleteOneVolume(commandEnv *CommandEnv, wr
 					continue
 				}
 				if checkErr != nil {
+					err = errors.Join(err, fmt.Errorf("surplus replica of volume %d on %s is not deleted: %w", replica.info.Id, replica.location.dataNode.Id, checkErr))
 					break
 				}
 			}

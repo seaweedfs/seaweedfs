@@ -127,8 +127,18 @@ func TestFixUnderReplicatedVolumesRetriesTheOnlyServer(t *testing.T) {
 	}
 }
 
-// refusingTrimServer does not let go of volume 1.
-type refusingTrimServer struct{ trimTestVolumeServer }
+// refusingTrimServer does not let go of volume 1, or does not even answer for it.
+type refusingTrimServer struct {
+	trimTestVolumeServer
+	away bool
+}
+
+func (s *refusingTrimServer) CopyFile(req *volume_server_pb.CopyFileRequest, stream volume_server_pb.VolumeServer_CopyFileServer) error {
+	if s.away && req.VolumeId == 1 {
+		return status.Error(codes.Unavailable, "restarting")
+	}
+	return s.trimTestVolumeServer.CopyFile(req, stream)
+}
 
 func (s *refusingTrimServer) VolumeDelete(ctx context.Context, req *volume_server_pb.VolumeDeleteRequest) (*volume_server_pb.VolumeDeleteResponse, error) {
 	if req.VolumeId == 1 {
@@ -145,10 +155,11 @@ func TestFixReplicationFailsWhenASurplusReplicaStays(t *testing.T) {
 	for _, tt := range []struct {
 		name    string
 		missing bool // volume 3 has no second replica, and no server has room for one
-	}{{"alone", false}, {"with a volume that cannot be copied", true}} {
+		away    bool // the check before the delete fails already
+	}{{name: "alone"}, {name: "with a volume that cannot be copied", missing: true}, {name: "that cannot be checked", away: true}} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			servers := []*refusingTrimServer{{}, {}}
+			servers := []*refusingTrimServer{{away: tt.away}, {away: tt.away}}
 			var nodes []*master_pb.DataNodeInfo
 			for _, server := range servers {
 				nodes = append(nodes, startConfigureReplicationTestVolumeServer(t, server, 1, 2))
