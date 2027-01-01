@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -95,16 +96,13 @@ func TestLinkRecordsDoNotWaitForEachOther(t *testing.T) {
 		t.Fatal("the record of another file waits")
 	}
 
-	same := make(chan struct{})
-	go func() {
-		defer close(same)
-		wrapper.holdLinkRecord(id)()
-	}()
-	select {
-	case <-same:
+	if _, acquired := wrapper.linkLocks.TryAcquireLock("test", string(id), util.ExclusiveLock); acquired {
 		t.Error("two changes of one record at the same time")
-	case <-time.After(50 * time.Millisecond):
 	}
 	release()
-	<-same
+	lock, acquired := wrapper.linkLocks.TryAcquireLock("test", string(id), util.ExclusiveLock)
+	if !acquired {
+		t.Fatal("the record is still held after its release")
+	}
+	wrapper.linkLocks.ReleaseLock(string(id), lock)
 }
