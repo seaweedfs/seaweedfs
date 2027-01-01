@@ -60,9 +60,6 @@ func (g *fakeS3Gateway) deny(w http.ResponseWriter, status int, code string) {
 }
 
 func (g *fakeS3Gateway) authenticate(w http.ResponseWriter, r *http.Request) bool {
-	if g.secrets == nil {
-		return true
-	}
 	auth := r.Header.Get("Authorization")
 	_, rest, _ := strings.Cut(auth, "Credential=")
 	scope := strings.Split(strings.SplitN(rest, ",", 2)[0], "/")
@@ -72,6 +69,9 @@ func (g *fakeS3Gateway) authenticate(w http.ResponseWriter, r *http.Request) boo
 		w.Header().Set("x-amz-bucket-region", g.region)
 		g.deny(w, http.StatusBadRequest, "AuthorizationHeaderMalformed")
 		return false
+	}
+	if g.secrets == nil {
+		return true
 	}
 	secret, found := g.secrets[accessKey]
 	if !found {
@@ -388,6 +388,31 @@ func TestPortalEndsWhenKeyIsRemoved(t *testing.T) {
 	b.cookies["s3-portal-session"] = &stolen
 	if rec := b.get("/portal"); rec.Code != http.StatusSeeOther {
 		t.Errorf("an ended session still opens the portal: %d", rec.Code)
+	}
+}
+
+func TestPortalEndsWhenGatewayLosesItsUsers(t *testing.T) {
+	gateway := newFakeS3Gateway(t)
+	b, _ := newPortalBrowser(t, gateway.URL, "")
+	for _, target := range []string{"/portal", "/portal/buckets/app-a", "/portal/buckets/app-a/download?key=" + url.QueryEscape("docs/a+b <c>.html")} {
+		gateway.setSecrets(map[string]string{portalTestKey: portalTestSecret})
+		b.login("", portalTestKey, portalTestSecret)
+		gateway.setSecrets(nil)
+		if got := b.get(target).Header().Get("Location"); !strings.Contains(got, "no+users") || b.cookies["s3-portal-session"] != nil {
+			t.Errorf("%s: %q, cookies %v", target, got, b.cookies)
+		}
+	}
+}
+
+func TestPortalFollowsTheRegionOfTheGateway(t *testing.T) {
+	gateway := newFakeS3Gateway(t)
+	b, _ := newPortalBrowser(t, gateway.URL, "")
+	b.login("", portalTestKey, portalTestSecret)
+	gateway.mu.Lock()
+	gateway.region = "us-west-2"
+	gateway.mu.Unlock()
+	if rec := b.get("/portal"); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "app-a") {
+		t.Errorf("a gateway of another region: %d to %q", rec.Code, rec.Header().Get("Location"))
 	}
 }
 

@@ -23,6 +23,9 @@ import (
 const (
 	portalLoginTimeout  = 15 * time.Second
 	defaultPortalRegion = "us-east-1"
+
+	// portalCheckAccessKey belongs to nobody. It shows up in the audit log of the gateway.
+	portalCheckAccessKey = "admin-portal-check"
 )
 
 var (
@@ -45,36 +48,43 @@ func (s *AdminServer) signInWithS3Key(r *http.Request, accessKey, secretKey stri
 	if err != nil {
 		return nil, err
 	}
-	session := &PortalSession{AccessKey: accessKey, secretKey: secretKey, region: defaultPortalRegion}
-	err = probeS3Key(ctx, r, endpoint, session)
-	if region := expectedRegion(err); region != "" {
-		session.region = region
-		err = probeS3Key(ctx, r, endpoint, session)
-	}
+	region, err := checkS3Gateway(ctx, r, endpoint)
 	if err != nil {
 		return nil, err
 	}
-
-	// A gateway without any identity accepts every signature. Signing in must
-	// not open such a gateway to whoever can reach the admin port.
-	wrongSecret, err := generateCSRFToken()
-	if err != nil {
-		return nil, err
-	}
-	forged := *session
-	forged.secretKey = wrongSecret
-	err = probeS3Key(ctx, r, endpoint, &forged)
-	if err == nil {
-		return nil, errS3AuthDisabled
-	}
-	if !errors.Is(err, errS3LoginRefused) {
+	session := &PortalSession{AccessKey: accessKey, secretKey: secretKey}
+	if err := probeS3Key(ctx, r, endpoint, region, session); err != nil {
 		return nil, err
 	}
 	return session, nil
 }
 
-func probeS3Key(ctx context.Context, r *http.Request, endpoint string, session *PortalSession) error {
-	_, err := newPortalS3Client(endpoint, session, r).ListBuckets(ctx, &s3.ListBucketsInput{MaxBuckets: aws.Int32(1)})
+// checkS3Gateway returns the region the gateway wants requests signed for, once
+// it has refused a made-up key. A gateway without any identity accepts every
+// signature, and the portal must not open it to whoever can reach the admin port.
+func checkS3Gateway(ctx context.Context, r *http.Request, endpoint string) (string, error) {
+	wrongSecret, err := generateCSRFToken()
+	if err != nil {
+		return "", err
+	}
+	region, forged := defaultPortalRegion, &PortalSession{AccessKey: portalCheckAccessKey, secretKey: wrongSecret}
+	err = probeS3Key(ctx, r, endpoint, region, forged)
+	if expected := expectedRegion(err); expected != "" {
+		region = expected
+		err = probeS3Key(ctx, r, endpoint, region, forged)
+	}
+	if err == nil {
+		return "", errS3AuthDisabled
+	}
+	// The region is checked without any identity too, so that refusal proves nothing.
+	if !errors.Is(err, errS3LoginRefused) || expectedRegion(err) != "" {
+		return "", err
+	}
+	return region, nil
+}
+
+func probeS3Key(ctx context.Context, r *http.Request, endpoint, region string, session *PortalSession) error {
+	_, err := newPortalS3Client(endpoint, region, session, r).ListBuckets(ctx, &s3.ListBucketsInput{MaxBuckets: aws.Int32(1)})
 	if status := S3ErrorStatus(err); status >= 400 && status < 500 && status != http.StatusTooManyRequests {
 		return errors.Join(errS3LoginRefused, err)
 	}
@@ -94,7 +104,11 @@ func (s *AdminServer) PortalS3Client(r *http.Request) (*s3.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newPortalS3Client(endpoint, session, r), nil
+	region, err := checkS3Gateway(ctx, r, endpoint)
+	if err != nil {
+		return nil, err
+	}
+	return newPortalS3Client(endpoint, region, session, r), nil
 }
 
 // portalS3Endpoint is the configured S3 address, or else one that a running
@@ -129,12 +143,12 @@ func (s *AdminServer) portalS3Endpoint(ctx context.Context) (string, error) {
 	return endpoints[rand.IntN(len(endpoints))], nil
 }
 
-func newPortalS3Client(endpoint string, session *PortalSession, r *http.Request) *s3.Client {
+func newPortalS3Client(endpoint, region string, session *PortalSession, r *http.Request) *s3.Client {
 	return s3.New(s3.Options{
 		BaseEndpoint:                aws.String(endpoint),
 		UsePathStyle:                true,
 		DisableS3ExpressSessionAuth: aws.Bool(true),
-		Region:                      session.region,
+		Region:                      region,
 		Credentials:                 credentials.NewStaticCredentialsProvider(session.AccessKey, session.secretKey, ""),
 		ResponseChecksumValidation:  aws.ResponseChecksumValidationWhenRequired,
 		HTTPClient: &http.Client{
@@ -184,14 +198,17 @@ func S3ErrorCode(err error) string {
 	return ""
 }
 
-// IsPortalKeyRejected tells that the gateway no longer accepts the key of a
-// portal session.
-func IsPortalKeyRejected(err error) bool {
-	switch S3ErrorCode(err) {
-	case "InvalidAccessKeyId", "SignatureDoesNotMatch", "AuthorizationHeaderMalformed":
-		return true
+// PortalSignOutReason tells the user why err ends their portal session, or is ""
+// when it does not.
+func PortalSignOutReason(err error) string {
+	if errors.Is(err, errS3AuthDisabled) {
+		return portalLoginErrorMessage(err)
 	}
-	return false
+	switch S3ErrorCode(err) {
+	case "InvalidAccessKeyId", "SignatureDoesNotMatch":
+		return "Your S3 access key is no longer valid. Please sign in again."
+	}
+	return ""
 }
 
 func expectedRegion(err error) string {

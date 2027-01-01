@@ -191,11 +191,11 @@ func (h *AdminHandlers) renderPortal(w http.ResponseWriter, r *http.Request, sta
 }
 
 // renderPortalError passes on what the gateway answered, and signs the browser
-// out when the gateway no longer accepts its key.
+// out when the gateway no longer accepts its key, or accepts any key.
 func (h *AdminHandlers) renderPortalError(w http.ResponseWriter, r *http.Request, page dash.PortalPage, err error) {
-	if dash.IsPortalKeyRejected(err) {
+	if reason := dash.PortalSignOutReason(err); reason != "" {
 		h.adminServer.EndPortalSession(h.sessionStore, w, r)
-		http.Redirect(w, r, dash.P(r.Context(), "/login?error="+url.QueryEscape("Your S3 access key is no longer valid. Please sign in again.")), http.StatusSeeOther)
+		http.Redirect(w, r, dash.P(r.Context(), "/login?error="+url.QueryEscape(reason)), http.StatusSeeOther)
 		return
 	}
 	status := dash.S3ErrorStatus(err)

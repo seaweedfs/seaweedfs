@@ -28,7 +28,6 @@ type PortalSession struct {
 	AccessKey string
 
 	secretKey string
-	region    string
 	expiresAt time.Time
 }
 
