@@ -14,6 +14,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
+	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/iceberg"
@@ -161,7 +162,6 @@ func TestMayReadObjectIsJudgedOnTheCallersRequest(t *testing.T) {
 	s3a := vendingServer(t)
 	s3a.iam.isAuthEnabled = true
 	s3a.iam.SetIAMIntegration(NewS3IAMIntegration(manager, ""))
-	s3a.SetIcebergCredentialRole("arn:aws:iam::role/TableFiles", 3600)
 	authenticated := func(r *http.Request) *http.Request {
 		r = s3_constants.EnsureIdentityHolder(r)
 		_, identity, errCode := s3a.AuthenticateRequest(r)
@@ -169,10 +169,15 @@ func TestMayReadObjectIsJudgedOnTheCallersRequest(t *testing.T) {
 		return r.WithContext(s3_constants.SetIdentityInContext(r.Context(), identity))
 	}
 
-	session, err := s3a.VendTableCredentials(t.Context(), "writer", "bkt", "ns/mine", true, 0)
+	oneTable, err := tablePrefixSessionPolicy("bkt", "ns/mine", true)
 	require.NoError(t, err)
+	assumed, err := s3a.stsService().AssumeRoleForPrincipal(t.Context(), &sts.AssumeRoleForPrincipalRequest{
+		RoleArn: "arn:aws:iam::role/TableFiles", Principal: "writer", RoleSessionName: "session", ProviderName: icebergVendedCredentialsProvider, Policy: &oneTable,
+	})
+	require.NoError(t, err)
+	session := assumed.Credentials
 	signed := httptest.NewRequest(http.MethodPost, "http://localhost:8333/", nil)
-	_, err = v4.NewSigner(credentials.NewStaticCredentials(session.AccessKeyID, session.SecretAccessKey, session.SessionToken)).Sign(signed, nil, "s3", rowsTestRegion, time.Now())
+	_, err = v4.NewSigner(credentials.NewStaticCredentials(session.AccessKeyId, session.SecretAccessKey, session.SessionToken)).Sign(signed, nil, "s3", rowsTestRegion, time.Now())
 	require.NoError(t, err)
 	signed = authenticated(signed)
 	require.True(t, s3a.MayReadObject(signed, "bkt", "ns/mine/"))
