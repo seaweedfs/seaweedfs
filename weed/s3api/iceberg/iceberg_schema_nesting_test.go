@@ -158,3 +158,29 @@ func TestCommitUpdateLimit(t *testing.T) {
 		})
 	}
 }
+
+// A view that was stored before the bound answers with an error, and can be
+// dropped.
+func TestStoredViewOverTheNestingBound(t *testing.T) {
+	const bucket = "warehouse"
+	fc := newMemFiler()
+	seedNamespace(fc, bucket, "finance", "alice")
+	seedOwnedView(fc, bucket, "finance", "quarterly_view", "alice", []byte(`{"doc":`+strings.Repeat("[", 9000)+strings.Repeat("]", 9000)+`}`))
+	s := NewServer(fc, actionsOf("alice"))
+	router := mux.NewRouter().SkipClean(true)
+	s.RegisterRoutes(router)
+	for _, tc := range []struct {
+		method string
+		status int
+		text   string
+	}{
+		{http.MethodGet, http.StatusInternalServerError, s3tables.ErrMetadataNesting.Error()},
+		{http.MethodDelete, http.StatusNoContent, ""},
+	} {
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest(tc.method, "/v1/"+bucket+"/namespaces/finance/views/quarterly_view", nil))
+		if w.Code != tc.status || !strings.Contains(w.Body.String(), tc.text) {
+			t.Errorf("%s: status = %d, want %d (body: %.300s)", tc.method, w.Code, tc.status, w.Body.String())
+		}
+	}
+}

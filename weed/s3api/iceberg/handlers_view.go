@@ -383,7 +383,7 @@ func (s *Server) buildViewResponse(r *http.Request, getResp s3tables.GetViewResp
 	if getResp.Metadata == nil || len(getResp.Metadata.FullMetadata) == 0 {
 		return ViewResponse{}, fmt.Errorf("view %s has no metadata", viewName)
 	}
-	metadata, err := view.ParseMetadataBytes(getResp.Metadata.FullMetadata)
+	metadata, err := s3tables.ParseViewMetadata(getResp.Metadata.FullMetadata)
 	if err != nil {
 		return ViewResponse{}, fmt.Errorf("failed to parse view metadata: %w", err)
 	}
