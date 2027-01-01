@@ -269,6 +269,9 @@ func TestFilerUploadChargeCoversExtractedMembers(t *testing.T) {
 		{"/dir/a.zip?extract=zip&maxMB=4", 1 << 30, spool + 4*chunk, 4},
 		{"/dir/a.zip?extract=zip&maxMB=4&saveInside=true", 1000, 1000 + saveInsideMaxBytes, 4},
 		{"/etc/a.zip?extract=zip&maxMB=4", 1000, 1000 + saveInsideMaxBytes, 4},
+		{"/a.zip?extract=zip&maxMB=4", 1000, 1000 + saveInsideMaxBytes, 4},
+		{"/?extract=zip&maxMB=4", 1000, 1000 + saveInsideMaxBytes, 4},
+		{"/dir/../etc/a.zip?extract=zip&maxMB=4", 1000, 1000 + saveInsideMaxBytes, 4},
 	} {
 		req := httptest.NewRequest(http.MethodPut, tc.target, strings.NewReader("data"))
 		req.ContentLength = tc.contentLength

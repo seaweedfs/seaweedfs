@@ -181,7 +181,8 @@ func (fs *FilerServer) uploadCharge(r *http.Request) int64 {
 	chunk = min(chunk, filerMaxChunkSizeMB<<20)
 	inline := (r.Method == http.MethodPost || r.Method == http.MethodPut) && (query.Get("saveInside") == "true" || util.IsEqualOrUnder(r.URL.Path, filer.DirectoryEtcRoot))
 	if isExtractZip(r) {
-		if inline {
+		// From the root, a member can be named etc/...
+		if root := extractZipRoot(r); inline || root == "" || util.IsEqualOrUnder(root, filer.DirectoryEtcRoot) {
 			chunk = max(chunk, saveInsideMaxBytes)
 		}
 		return filer.ZipExtractUploadCharge(r.ContentLength, chunk, limit)
