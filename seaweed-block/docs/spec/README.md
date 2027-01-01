@@ -763,4 +763,5 @@ The supplied [CutTime r8b settlement refinement](cuttime/README.md) records
 NoFalseFailure / settlement-sequence mutants. A lost manual publish answer
 is settled inside the same progress window; completed reads renew both the
 worker and its observed sequence. Only unanswered settlement ends unknown.
-The checked-in verdicts are supplied model evidence, not a local rerun.
+These r8b verdicts were supplied model evidence, not a local rerun; the
+checked-in `verdicts.txt` replaces them.
