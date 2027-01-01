@@ -1003,6 +1003,9 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 			// The kept append is in the file, where the filer has put it.
 			withoutPlacedOwnChunks(fold.unfold(stored), base, ownSent, &ownSent)
 			mark.sent = mark.sent.without(unfoldedLocal.GetChunks())
+			if mark.grew {
+				own.Attributes.FileSize = filer.FileSize(unfoldedLocal)
+			}
 		}
 		next, ok := wfs.mergeOwnContent(fold.unfold(stored), base, own, ownSent, mark)
 		if !ok && sameContentFile(stored, base) {

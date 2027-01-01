@@ -493,3 +493,41 @@ func TestPeriodicFlushLeavesAKeptAppendWhereTheFilerPutIt(t *testing.T) {
 		})
 	}
 }
+
+// A truncate after the append was kept sets the size that the file has in the end.
+func TestKeptAppendKeepsALaterTruncate(t *testing.T) {
+	for i := range 4 {
+		grow, behind := i&1 != 0, i&2 != 0
+		t.Run(fmt.Sprintf("grow %v behind a peer's %v", grow, behind), func(t *testing.T) {
+			wfs, fh, fake := newResendFlush(t)
+			wfs.option.ConcurrentWriteMerge = true
+			if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+				t.Fatalf("the first fsync = %v, want OK", got)
+			}
+			end := fake.entry().Attributes.FileSize
+			writeRecordAt(t, fh, int64(end), laterRecord)
+			if behind {
+				peerAppendsRecord(fake.appendFiler, "7,01637037d7", peerRecord)
+			}
+			fake.dropReplies = appendResendAttempts
+			if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
+				t.Fatalf("fsync = %v, want EIO", got)
+			}
+			size := end + 5
+			if grow {
+				size = end + 100
+			}
+			in := &fuse.SetAttrIn{}
+			in.NodeId, in.Fh, in.Size, in.Valid = fh.inode, uint64(fh.fh), size, fuse.FATTR_SIZE|fuse.FATTR_FH
+			if got := wfs.SetAttr(nil, in, &fuse.AttrOut{}); got != fuse.OK {
+				t.Fatalf("truncate = %v, want OK", got)
+			}
+			if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+				t.Errorf("the next fsync = %v, want OK", got)
+			}
+			if got := fake.entry().Attributes.FileSize; got != size {
+				t.Errorf("the file has %d bytes, want %d", got, size)
+			}
+		})
+	}
+}
