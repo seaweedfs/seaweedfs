@@ -1878,12 +1878,15 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 		baseResult = &policy.EvaluationResult{Effect: policy.EffectAllow}
 	} else {
 		policies := request.PolicyNames
+		// A session carries the names of its role's attached policies, and not
+		// that there are inline ones. Both are those of the role as it was read here.
+		role := sessionRole
+		if role != nil && len(policies) > 0 {
+			policies = role.AttachedPolicies
+		}
 		if len(policies) > 0 {
 			hasManagedSubject = true
 		}
-		// A session carries the names of its role's attached policies, and not
-		// that there are inline ones.
-		role := sessionRole
 		if len(policies) == 0 {
 			// Extract role name from principal ARN
 			roleName := utils.ExtractRoleNameFromPrincipal(request.Principal)
