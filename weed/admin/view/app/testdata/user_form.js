@@ -12,7 +12,7 @@ function element(id) {
         get selectedOptions() { return this.options.filter(option => option.selected); },
         append(...nodes) { this.children.push(...nodes); },
         appendChild(node) { (node.tag === 'option' ? this.options : this.children).push(node); },
-        replaceChildren() { this.children = []; },
+        replaceChildren(...nodes) { [this.options, this.children] = [nodes, []]; },
         setAttribute() {},
         addEventListener() {},
         reset() {},
@@ -77,7 +77,8 @@ const selected = id => getElementById(id).selectedOptions.map(option => option.v
         [saved, alerts] = [undefined, []];
         const edit = !!c.actions;
         if (edit) {
-            user = { actions: c.actions };
+            user = { actions: c.actions, policy_names: c.policies };
+            if (c.listed) getElementById('editPolicies').options = c.listed.map(value => ({ value, selected: false }));
             await editUser('dev');
         }
         const shown = { permissions: selected('editActions'), buckets: selected('editSelectedBuckets') };
@@ -88,7 +89,7 @@ const selected = id => getElementById(id).selectedOptions.map(option => option.v
             select(edit ? 'editSelectedBuckets' : 'selectedBuckets', c.buckets || []);
         }
         await (edit ? handleUpdateUser() : handleCreateUser());
-        results.push({ saved: saved ? saved.actions : null, shown, alerts });
+        results.push({ saved: saved ? saved.actions : null, policies: saved ? saved.policy_names : null, shown, alerts });
     }
     process.stdout.write(JSON.stringify(results));
 })();
