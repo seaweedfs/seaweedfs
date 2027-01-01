@@ -108,6 +108,7 @@ func (s *Server) lanceTableIDs(r *http.Request, bucket string, summaries []s3tab
 // handleDeclareTable records a table that does not exist on storage yet. This
 // is what a Lance client calls on CREATE TABLE, before it writes any data.
 func (s *Server) handleDeclareTable(w http.ResponseWriter, r *http.Request) {
+	r = s3tables.WithObjectReader(r, s.authenticator)
 	id, _, ok := routeIdentifier(w, r)
 	if !ok {
 		return
@@ -343,6 +344,7 @@ func (s *Server) handleTableExists(w http.ResponseWriter, r *http.Request) {
 
 // handleRegisterTable points a table name at an existing dataset.
 func (s *Server) handleRegisterTable(w http.ResponseWriter, r *http.Request) {
+	r = s3tables.WithObjectReader(r, s.authenticator)
 	id, _, ok := routeIdentifier(w, r)
 	if !ok {
 		return
@@ -425,9 +427,8 @@ func (s *Server) handleRegisterTable(w http.ResponseWriter, r *http.Request) {
 		}
 		if recordErr != nil {
 			// a register of a new name needs an existing dataset; authorize before probing the location
-			if _, authErr := s.manager(r).AuthorizeCreateTable(r.Context(), s.filerClient, &s3tables.CreateTableRequest{
-				TableBucketARN: bucketARN(bucket), Namespace: ns, Name: name, Format: s3tables.FormatLance,
-				MetadataLocation: location,
+			if authErr := s.manager(r).AuthorizeRegisterTable(r.Context(), s.filerClient, &s3tables.RegisterTableRequest{
+				TableBucketARN: bucketARN(bucket), Namespace: ns, Name: name, MetadataLocation: location,
 			}, s3_constants.GetIdentityNameFromContext(r)); authErr != nil {
 				writeStorageError(w, r, authErr)
 				return

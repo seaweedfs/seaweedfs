@@ -180,6 +180,22 @@ func (h *S3TablesHandler) handleCreateTable(w http.ResponseWriter, r *http.Reque
 	if err := h.refuseClaimedLocation(w, r, filerClient, bucketName, tablePath, root); err != nil {
 		return err
 	}
+	// A Lance table is at the path of its name, with the files that are there.
+	if req.Format == FormatLance {
+		holdsFiles := false
+		if err := filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) (err error) {
+			holdsFiles, err = DirHoldsFiles(r.Context(), client, root, time.Time{})
+			return err
+		}); err != nil {
+			h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to check location")
+			return err
+		}
+		if holdsFiles {
+			if err := h.refuseUnreadableFiles(w, r, bucketName, root, metadataLocation); err != nil {
+				return err
+			}
+		}
+	}
 
 	// Create the table
 	now := time.Now()
@@ -372,6 +388,9 @@ func (h *S3TablesHandler) handleRegisterTable(w http.ResponseWriter, r *http.Req
 	}
 	root := CatalogRecordRoot(bucketName, tablePath, req.MetadataLocation, "")
 	if err := h.refuseClaimedLocation(w, r, filerClient, bucketName, tablePath, root); err != nil {
+		return err
+	}
+	if err := h.refuseUnreadableFiles(w, r, bucketName, root, req.MetadataLocation); err != nil {
 		return err
 	}
 

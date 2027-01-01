@@ -493,6 +493,7 @@ func (s *Server) registerCreateTable(ctx context.Context, plan *createTablePlan,
 // handleRegisterTable registers an existing metadata.json under a new catalog
 // entry without generating new metadata.
 func (s *Server) handleRegisterTable(w http.ResponseWriter, r *http.Request) {
+	r = s3tables.WithObjectReader(r, s.authenticator)
 	vars := mux.Vars(r)
 	namespace := parseNamespace(vars["namespace"])
 	if len(namespace) == 0 {
@@ -520,15 +521,20 @@ func (s *Server) handleRegisterTable(w http.ResponseWriter, r *http.Request) {
 
 	// The location is checked without reading anything (in the bucket, no
 	// traversal, a file directly in a table's metadata directory), then the
-	// caller's right to create the table and the location's owner, and only
-	// then is anything read: the file read (and, in a mounted bucket, fetched)
-	// on a caller's word would otherwise tell a caller without rights whether a
-	// file exists and is metadata.
+	// caller's right to create the table, the location's owner and the caller's
+	// right to read there, and only then is anything read: the file read (and,
+	// in a mounted bucket, fetched) on a caller's word would otherwise tell a
+	// caller without rights whether a file exists and is metadata.
 	if _, err := metadataLocationPath(bucketName, req.MetadataLocation); err != nil {
 		writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid metadata-location: "+err.Error())
 		return
 	}
-	if _, authErr := s.authorizeCreateTable(r.Context(), bucketARN, namespace, req.Name, identityName, req.MetadataLocation); authErr != nil {
+	if authErr := s.tablesManager.AuthorizeRegisterTable(r.Context(), s.filerClient, &s3tables.RegisterTableRequest{
+		TableBucketARN:   bucketARN,
+		Namespace:        namespace,
+		Name:             req.Name,
+		MetadataLocation: req.MetadataLocation,
+	}, identityName); authErr != nil {
 		writeManagerError(w, authErr)
 		return
 	}
