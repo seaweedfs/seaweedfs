@@ -36,7 +36,8 @@ func TestStoredResourceWithoutARN(t *testing.T) {
 				assert.Equal(t, effect == "Deny" && element == "NotResource", matches(tt.other), text)
 
 				var submitted SubmittedPolicy
-				assert.ErrorContains(t, json.Unmarshal([]byte(text), &submitted), "must be an ARN", text)
+				require.NoError(t, json.Unmarshal([]byte(text), &submitted))
+				assert.ErrorContains(t, submitted.CheckResources(), "must be an ARN", text)
 			}
 		}
 	}

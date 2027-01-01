@@ -18,7 +18,7 @@ func TestCheckResource(t *testing.T) {
 		assert.NoError(t, CheckResource(resource), resource)
 	}
 	for _, resource := range []string{
-		"", "b", "b/*", "/b/*", "b/${aws:username}/*", "s3://b/*", "s3:::b/*", "ARN:aws:s3:::b/*", "arn", "arn:aws:s3", "arn:aws:iam", "arn:aws:b/*", "arn:aws:s3tables::bucket/b",
+		"", "b", "b/*", "/b/*", "b/${aws:username}/*", "s3://b/*", "s3:::b/*", "ARN:aws:s3:::b/*", "arn", "arn:aws:s3", "arn:aws:iam", "arn:aws:iam:", "arn:aws:iam:user/b", "arn:aws:iam:user/b*", "arn:aws:b/*", "arn:aws:s3tables::bucket/b",
 		"arn:s3:::b/*", "arn:aws:s3::b/*", "arn:aws:s3::b", "arn:aws:s3:b/*", "arn:aws:s3::b/a:b", "arn:aws-cn:s3:::b/*",
 	} {
 		assert.Error(t, CheckResource(resource), resource)

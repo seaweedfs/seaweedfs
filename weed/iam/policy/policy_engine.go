@@ -152,7 +152,7 @@ func (o *occurrences) UnmarshalJSON(value []byte) error {
 // SubmittedPolicy is a policy that a caller sends. An element that no policy has
 // is an error in it, as in AWS: dropped like in a stored policy, a misspelt
 // Condition would leave a statement that allows more than its author wrote. The same
-// goes for a condition operator that the engine does not have, and a Resource that is no ARN.
+// goes for a condition operator that the engine does not have.
 type SubmittedPolicy struct{ PolicyDocument }
 
 // UnmarshalJSON implements json.Unmarshaler for SubmittedPolicy
@@ -161,16 +161,21 @@ func (p *SubmittedPolicy) UnmarshalJSON(data []byte) error {
 		return errors.New(strings.TrimPrefix(err.Error(), "json: "))
 	}
 	for i, statement := range p.Statement {
-		// A trust policy names principals, and its Resource means nothing.
-		if statement.Principal == nil && statement.NotPrincipal == nil {
-			for _, resource := range slices.Concat(statement.Resource, statement.NotResource) {
-				if err := policy_engine.CheckResource(resource); err != nil {
-					return fmt.Errorf("statement %d: %w", i, err)
-				}
-			}
-		}
 		for operator := range statement.Condition {
 			if err := policy_engine.CheckOperator(operator); err != nil {
+				return fmt.Errorf("statement %d: %w", i, err)
+			}
+		}
+	}
+	return nil
+}
+
+// CheckResources fails for a Resource that is no ARN. It is not for a trust policy, in which
+// the Resource means nothing.
+func (p *SubmittedPolicy) CheckResources() error {
+	for i, statement := range p.Statement {
+		for _, resource := range slices.Concat(statement.Resource, statement.NotResource) {
+			if err := policy_engine.CheckResource(resource); err != nil {
 				return fmt.Errorf("statement %d: %w", i, err)
 			}
 		}

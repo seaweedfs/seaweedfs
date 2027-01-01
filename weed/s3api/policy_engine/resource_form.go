@@ -29,9 +29,11 @@ func CheckResource(resource string) error {
 		return notAnARN(resource)
 	}
 	// The ARNs of other services can lack a colon, as arn:aws:iam::role/name does.
-	isS3 := len(parts) == 3 || slices.Contains([]string{"s3", "s3tables", "s3vectors"}, parts[2])
-	incomplete := len(parts) < 6 && !open
-	if isS3 && (incomplete || strings.Contains(strings.Join(parts[2:min(5, len(parts))], ":"), "/")) {
+	complete := 6
+	if len(parts) > 3 && !slices.Contains([]string{"s3", "s3tables", "s3vectors"}, parts[2]) {
+		complete = 5
+	}
+	if len(parts) < complete && !open || strings.Contains(strings.Join(parts[2:min(complete-1, len(parts))], ":"), "/") {
 		return notAnARN(resource)
 	}
 	return nil
