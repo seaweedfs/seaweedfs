@@ -81,10 +81,24 @@ func IsReplacedByRename(oldEntry *filer_pb.Entry) bool {
 	return marked
 }
 
+// ExtEmptyFolderDeleteKey marks the folder in the event of a delete that was not
+// recursive: the folder was empty here. Whoever applies the event elsewhere can
+// find entries in it, which the delete was not about. It is set on the event
+// only, like ExtKeepRemoteObjectKey.
+const ExtEmptyFolderDeleteKey = "Seaweed-X-Empty-Folder-Delete"
+
+// IsEmptyFolderDelete reports a delete event's entry marked with
+// ExtEmptyFolderDeleteKey.
+func IsEmptyFolderDelete(oldEntry *filer_pb.Entry) bool {
+	_, marked := oldEntry.GetExtended()[ExtEmptyFolderDeleteKey]
+	return marked
+}
+
 // dropEventMarks takes what is set on events only off an entry to store.
 func dropEventMarks(entry *Entry) {
 	delete(entry.Extended, ExtKeepRemoteObjectKey)
 	delete(entry.Extended, ExtReplacedByRenameKey)
+	delete(entry.Extended, ExtEmptyFolderDeleteKey)
 }
 
 type keepRemoteObjectKey struct{}
@@ -612,7 +626,11 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 	}
 
 	if children == nil {
-		f.NotifyUpdateEvent(ctx, deleteEventEntry(ctx, entry), nil, shouldDeleteChunks, isFromOtherCluster, signatures)
+		deleted := deleteEventEntry(ctx, entry)
+		if !isRecursive {
+			deleted = MarkedForEvent(deleted, ExtEmptyFolderDeleteKey)
+		}
+		f.NotifyUpdateEvent(ctx, deleted, nil, shouldDeleteChunks, isFromOtherCluster, signatures)
 	}
 	if !f.FilerConf.MatchStorageRule(string(entry.FullPath)).DisableChunkDeletion {
 		// a child's own path decides fsync, as when it is deleted alone
