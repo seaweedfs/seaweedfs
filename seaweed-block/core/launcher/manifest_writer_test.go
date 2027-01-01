@@ -1,6 +1,7 @@
 package launcher
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -38,7 +39,7 @@ func TestG15e_ManifestWriter_SyncRemovesStaleRenderedFiles(t *testing.T) {
 	}
 	if err := SyncRenderedManifests(dir, []RenderedManifest{
 		{Name: "sw-blockvolume-keep-r1", YAML: []byte("new keep\n")},
-	}); err != nil {
+	}, nil); err != nil {
 		t.Fatalf("SyncRenderedManifests: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "sw-blockvolume-old-r1.yaml")); !os.IsNotExist(err) {
@@ -50,6 +51,34 @@ func TestG15e_ManifestWriter_SyncRemovesStaleRenderedFiles(t *testing.T) {
 	}
 	if string(raw) != "new keep\n" {
 		t.Fatalf("kept manifest=%q", raw)
+	}
+}
+
+// A volume whose manifests could not be made keeps its files, and no other
+// volume's stale ones.
+func TestManifestWriter_SyncKeepsOnlyTheFilesOfMissingVolumes(t *testing.T) {
+	dir := t.TempDir()
+	var old []RenderedManifest
+	for _, volume := range []string{"pvc-a", "pvc-a-b"} {
+		plan := sampleWorkloadPlan()
+		plan.VolumeID = volume
+		manifests, err := RenderBlockVolumeDeployments(plan, K8sRenderConfig{MasterAddr: "m:9333"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		old = append(old, manifests...)
+	}
+	if err := WriteRenderedManifests(dir, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := SyncRenderedManifests(dir, nil, map[string]error{"pvc-a": errors.New("no manifest")}); err != nil {
+		t.Fatal(err)
+	}
+	for i, manifest := range old {
+		_, err := os.Stat(filepath.Join(dir, manifest.Name+".yaml"))
+		if kept := err == nil; kept != (i < len(old)/2) {
+			t.Errorf("%s is kept: %v", manifest.Name, kept)
+		}
 	}
 }
 

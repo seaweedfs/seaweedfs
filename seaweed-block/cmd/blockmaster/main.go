@@ -658,11 +658,7 @@ func runLifecycleLauncherTick(h *master.Host, f flags) error {
 		rendered = append(rendered, manifests...)
 	}
 	if f.launcherManifestDir != "" {
-		write := launcher.SyncRenderedManifests
-		if len(missing) > 0 {
-			write = launcher.WriteRenderedManifests // removes no file: theirs are not stale
-		}
-		if err := write(f.launcherManifestDir, rendered); err != nil {
+		if err := launcher.SyncRenderedManifests(f.launcherManifestDir, rendered, missing); err != nil {
 			return err
 		}
 	}

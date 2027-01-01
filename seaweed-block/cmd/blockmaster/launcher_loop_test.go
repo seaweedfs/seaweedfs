@@ -330,6 +330,10 @@ func TestG15e_BlockmasterLauncherTickRemovesManifestAfterVolumeDelete(t *testing
 	}
 	named := f
 	named.launcherPVCOwnerRef = true
+	stale := filepath.Join(outDir, "sw-blockvolume-pvc-old-r1.yaml")
+	if err := os.WriteFile(stale, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	said := map[string]int{}
 	for range 20 {
 		said[fmt.Sprint(runLifecycleLauncherTick(h, named))]++
@@ -338,6 +342,9 @@ func TestG15e_BlockmasterLauncherTickRemovesManifestAfterVolumeDelete(t *testing
 		if _, err := os.Stat(filepath.Join(outDir, "sw-blockvolume-"+volume+"-r1.yaml")); err != nil {
 			t.Errorf("%s has no manifest: %v", volume, err)
 		}
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Errorf("the file of a volume that is gone stays: %v", err)
 	}
 	const noPVC = "launcher: pvc owner reference requires pvc name, namespace, and uid"
 	if want := "volume pvc-a: " + noPVC + "\nvolume pvc-c: " + noPVC; said[want] != 20 {
