@@ -10844,6 +10844,47 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_reload_keeps_a_signing_key_that_the_file_does_not_set() {
+        let (mut service, tmp) = make_local_service_with_volume("reload_signing_keys", None);
+        let security_file = tmp.path().join("security.toml");
+        let state = Arc::get_mut(&mut service.state).unwrap();
+        state.security_file = security_file.to_str().unwrap().to_string();
+
+        for (content, want) in [
+            ("[jwt.signing]\nkey = \"a\"\n", ("a", 10, "", 0)),
+            (
+                "[jwt.signing]\nkey = \"a\"\nexpires_after_seconds = 30\n\
+                 [jwt.signing.read]\nkey = \"b\"\nexpires_after_seconds = 40\n",
+                ("a", 30, "b", 40),
+            ),
+            ("[jwt.signing]\n", ("a", 30, "b", 40)),
+            ("", ("a", 30, "b", 40)),
+            ("[jwt.signing]\nkey = [\"c\"]\n", ("a", 30, "b", 40)),
+            ("[jwt.signing]\nkey = \"\"\nnot toml\n", ("a", 30, "b", 40)),
+            (
+                "[jwt.signing]\nexpires_after_seconds = 20\n[jwt.signing.read]\nkey = \"c\"\n",
+                ("a", 20, "c", 40),
+            ),
+            ("[jwt.signing]\nkey = \"\"\n", ("", 20, "c", 40)),
+        ] {
+            std::fs::write(&security_file, content).unwrap();
+            service.state.reload_security_config();
+            let guard = service.state.guard.read().unwrap();
+            assert_eq!(
+                (
+                    std::str::from_utf8(&guard.signing_key.0).unwrap(),
+                    guard.expires_after_sec,
+                    std::str::from_utf8(&guard.read_signing_key.0).unwrap(),
+                    guard.read_expires_after_sec,
+                ),
+                want,
+                "after {content:?}"
+            );
+            assert_eq!(guard.is_write_active(), !want.0.is_empty());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_vacuum_volume_commit_missing_volume_is_not_found() {
         let (service, _tmp) = make_local_service_with_volume("vacuum_commit_missing", None);
 

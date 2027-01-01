@@ -203,11 +203,44 @@ impl VolumeServerState {
             whitelist.extend(sec.guard_white_list.into_iter().flatten());
             guard.update_whitelist(&whitelist);
         }
-        guard.update_signing_keys(
-            SigningKey(sec.jwt_signing_key),
+        // Nor does a current key that is gone turn the check off.
+        let is_set = |setting: &str| sec.jwt_settings.contains(&setting);
+        let key = |setting: &str, new: Vec<u8>, current: &SigningKey| {
+            if is_set(setting) {
+                SigningKey(new)
+            } else {
+                current.clone()
+            }
+        };
+        // Without a key there may be no expiry in effect yet.
+        let expires = |setting: &str, new: i64, current: i64| {
+            if is_set(setting) || current == 0 {
+                new
+            } else {
+                current
+            }
+        };
+        let signing_key = key("jwt.signing.key", sec.jwt_signing_key, &guard.signing_key);
+        let signing_expires = expires(
+            "jwt.signing.expires_after_seconds",
             sec.jwt_signing_expires,
-            SigningKey(sec.jwt_read_signing_key),
+            guard.expires_after_sec,
+        );
+        let read_signing_key = key(
+            "jwt.signing.read.key",
+            sec.jwt_read_signing_key,
+            &guard.read_signing_key,
+        );
+        let read_signing_expires = expires(
+            "jwt.signing.read.expires_after_seconds",
             sec.jwt_read_signing_expires,
+            guard.read_expires_after_sec,
+        );
+        guard.update_signing_keys(
+            signing_key,
+            signing_expires,
+            read_signing_key,
+            read_signing_expires,
             SigningKey(sec.jwt_previous_signing_key),
             SigningKey(sec.jwt_previous_read_signing_key),
         );

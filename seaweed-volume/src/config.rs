@@ -1218,6 +1218,14 @@ const DOMAIN_SETTINGS: [&str; 3] = [
     "grpc.volume.allowed_server_wildcard_domain",
 ];
 
+/// The settings that stay in effect when a reload does not find them.
+const RELOADED_JWT_SETTINGS: [&str; 4] = [
+    "jwt.signing.key",
+    "jwt.signing.expires_after_seconds",
+    "jwt.signing.read.key",
+    "jwt.signing.read.expires_after_seconds",
+];
+
 /// The WEED_ variable that overrides `setting`, as Go's viper names it:
 /// `jwt.filer_signing.key` is `WEED_JWT_FILER_SIGNING_KEY`.
 fn env_name(setting: &str) -> String {
@@ -1264,6 +1272,8 @@ pub struct SecurityConfig {
     pub guard_white_list: Option<Vec<String>>,
     /// The settings of a check whose value is neither text nor a list of it.
     pub invalid_settings: Vec<&'static str>,
+    /// Those of `RELOADED_JWT_SETTINGS` that the file or a WEED_ variable sets.
+    pub jwt_settings: Vec<&'static str>,
     /// `[fips] mode` as the file sets it, read like every other key here;
     /// `WEED_FIPS_MODE` is applied by `seaweed_common::fips::resolve`.
     pub fips_mode: Option<String>,
@@ -1500,6 +1510,11 @@ fn parse_security_config_with_env(path: &str, env: EnvLookup<'_>) -> SecurityCon
     cfg.invalid_settings = lists
         .chain(domains)
         .filter(|name| !in_env(name) && (uses_tls || *name == "guard.white_list"))
+        .collect();
+    // An empty key turns the check off, which a broken file does not ask for.
+    cfg.jwt_settings = RELOADED_JWT_SETTINGS
+        .into_iter()
+        .filter(|name| in_env(name) || setting(name).is_some_and(|v| valid || !v.is_empty()))
         .collect();
     cfg.file_read = true;
     cfg.file_used = Some(config_path);
