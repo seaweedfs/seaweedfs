@@ -123,3 +123,36 @@ func TestStagingSweepRunsOnlyAtStoreStart(t *testing.T) {
 		t.Fatalf("a reload must not sweep while operations may be in flight: %v", err)
 	}
 }
+
+func TestStoreStartRemovesCopyThatWasCutOff(t *testing.T) {
+	dir, idxDir := t.TempDir(), t.TempDir()
+	write := func(dir, name string) string {
+		t.Helper()
+		p := filepath.Join(dir, "copying", name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	staged := []string{write(dir, "c_7.dat"), write(dir, "c_7.vif"), write(idxDir, "c_7.idx")}
+	backups := []string{write(dir, "replaced_c_8.dat"), write(dir, "replaced_9.dat.1"), write(idxDir, "replaced_c_8.idx")}
+
+	store := NewStore(nil, "localhost", 8080, 18080, "http://localhost:8080", "store-id",
+		[]string{dir}, []int32{10}, []util.MinFreeSpace{{}}, idxDir, NeedleMapInMemory,
+		[]types.DiskType{types.HardDriveType}, nil, 3, stats.DefaultDiskIOProbeConfig())
+	defer store.Close()
+
+	for _, p := range staged {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Errorf("%s of a copy that was cut off stays (err=%v)", p, err)
+		}
+	}
+	for _, p := range backups {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("the backup %s is gone: %v", p, err)
+		}
+	}
+}
