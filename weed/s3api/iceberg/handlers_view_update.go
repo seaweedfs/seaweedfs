@@ -54,7 +54,11 @@ func (s *Server) handleUpdateView(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if len(req.Updates) > 0 && updates == nil {
-			if err := json.Unmarshal(req.Updates, &updates); err != nil {
+			err := json.Unmarshal(req.Updates, &updates)
+			if err == nil && max(len(updates), len(req.Requirements)) > maxCommitUpdates {
+				err = errTooManyUpdates
+			}
+			if err != nil {
 				writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid request body: "+err.Error())
 				return
 			}

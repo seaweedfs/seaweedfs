@@ -115,3 +115,44 @@ func TestRequestBodyLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestCommitUpdateLimit(t *testing.T) {
+	const bucket = "warehouse"
+	repeat := func(n int, item string) string {
+		return "[" + strings.TrimSuffix(strings.Repeat(item+",", n), ",") + "]"
+	}
+	property := `{"action":"set-properties","updates":{"k":"v"}}`
+	commit := func(requirements, updates string) string {
+		return `{"identifier":{"namespace":["finance"],"name":"quarterly_reports"},"requirements":` + requirements + `,"updates":` + updates + `}`
+	}
+	table, view, transaction := "/namespaces/finance/tables/quarterly_reports", "/namespaces/finance/views/quarterly_view", "/transactions/commit"
+	updates := commit("[]", repeat(maxCommitUpdates+1, property))
+	requirements := commit(repeat(maxCommitUpdates+1, `{"type":"assert-current-schema-id","current-schema-id":0}`), "[]")
+	viewRequirements := commit(repeat(maxCommitUpdates+1, `{"type":"assert-view-uuid","uuid":"00000000-0000-0000-0000-000000000001"}`), "["+property+"]")
+	for name, tc := range map[string]struct {
+		path, body string
+		refused    bool
+	}{
+		"table at the limit":       {table, commit("[]", repeat(maxCommitUpdates, property)), false},
+		"table removals":           {table, commit("[]", repeat(maxCommitUpdates+1, `{"action":"remove-snapshots","snapshot-ids":[1]}`)), false},
+		"table updates":            {table, updates, true},
+		"table requirements":       {table, requirements, true},
+		"transaction updates":      {transaction, `{"table-changes":[` + updates + `]}`, true},
+		"transaction requirements": {transaction, `{"table-changes":[` + requirements + `]}`, true},
+		"view updates":             {view, updates, true},
+		"view requirements":        {view, viewRequirements, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fc := newMemFiler()
+			seedNamespace(fc, bucket, "finance", "alice")
+			seedOwnedTable(fc, bucket, "finance", "quarterly_reports", "alice")
+			seedOwnedView(fc, bucket, "finance", "quarterly_view", "alice", viewMetadataJSON(t, "s3://"+bucket+"/finance/quarterly_view"))
+
+			w := postAs(NewServer(fc, actionsOf("alice")), "/v1/"+bucket+tc.path, tc.body)
+
+			if refused := strings.Contains(w.Body.String(), errTooManyUpdates.Error()); refused != tc.refused || refused == (w.Code == http.StatusOK) {
+				t.Errorf("status = %d, want refused = %v (body: %.300s)", w.Code, tc.refused, w.Body.String())
+			}
+		})
+	}
+}
