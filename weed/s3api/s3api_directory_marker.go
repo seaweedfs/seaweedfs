@@ -51,12 +51,12 @@ import (
 // what the directory's own entry stores. A delete marker there is from an older
 // build and leaves the key to the directory.
 func directoryKeyHoldsVersion(directory, versionsEntry *filer_pb.Entry) bool {
-	if versionsEntry == nil || string(versionsEntry.Extended[s3_constants.ExtLatestVersionIsDeleteMarker]) == "true" {
+	if versionsEntry == nil || deleteMarkerIsLatest(versionsEntry) {
 		return false
 	}
 	if !hasLatestVersionPointer(versionsEntry) {
-		// The pointer can be lost, or replicate after the versions. A marker wins
-		// then, as a null version does for any other key.
+		// The pointer can be lost, name no file of the folder, or replicate after the
+		// versions. A marker wins then.
 		return !isDirectoryMarkerOnly(directory) && !nullVersionIsLatest(versionsEntry)
 	}
 	if !isDirectoryMarkerOnly(directory) || len(directory.Extended[s3_constants.ExtVersionIdKey]) > 0 {
