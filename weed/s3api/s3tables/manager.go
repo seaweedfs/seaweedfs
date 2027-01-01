@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
 
@@ -310,15 +311,32 @@ type callerKey struct{}
 
 // WithCaller makes the requests a Manager builds under ctx carry r's client
 // address, TLS state and request headers that policy conditions read, so an
-// operation run for r is judged as r itself would be.
+// operation run for r is judged as r itself would be. All of them are judged as
+// of now.
 func WithCaller(ctx context.Context, r *http.Request) context.Context {
 	caller := &http.Request{RemoteAddr: r.RemoteAddr, TLS: r.TLS, Header: make(http.Header)}
-	for _, key := range []string{"X-Forwarded-For", "X-Real-Ip", "User-Agent", "Referer"} {
+	for _, key := range []string{"X-Forwarded-For", "X-Real-Ip", "User-Agent", "Referer", "X-Amz-Content-Sha256"} {
 		if values := r.Header.Values(key); len(values) > 0 {
 			caller.Header[key] = values
 		}
 	}
+	ctx = policy_engine.WithRequestTime(ctx, time.Now())
 	return context.WithValue(ctx, callerKey{}, caller)
+}
+
+type callerSessionKey struct{}
+
+// WithCallerSession makes the requests a Manager builds under ctx carry the
+// signature and the session token of r, so the policies of the session and its
+// role apply to them. r must have been authenticated by its signature: what an
+// authentication ignored does not count. A nil r takes the session away again.
+func WithCallerSession(ctx context.Context, r *http.Request) context.Context {
+	token := ""
+	if r != nil {
+		token = extractSessionToken(r)
+		ctx = policy_engine.WithSignatureOf(ctx, r)
+	}
+	return context.WithValue(ctx, callerSessionKey{}, token)
 }
 
 func newManagerRequest(ctx context.Context, operation string, body []byte, identity string) (*http.Request, error) {
@@ -330,6 +348,9 @@ func newManagerRequest(ctx context.Context, operation string, body []byte, ident
 		httpReq.RemoteAddr = caller.RemoteAddr
 		httpReq.TLS = caller.TLS
 		httpReq.Header = caller.Header.Clone()
+	}
+	if token, _ := ctx.Value(callerSessionKey{}).(string); token != "" {
+		httpReq.Header.Set(s3_constants.SeaweedFSSessionTokenHeader, token)
 	}
 	httpReq.Header.Set("Content-Type", "application/x-amz-json-1.1")
 	httpReq.Header.Set("X-Amz-Target", "S3Tables."+operation)
