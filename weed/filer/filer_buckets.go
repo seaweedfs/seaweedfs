@@ -61,16 +61,27 @@ func WithExistingBucket(ctx context.Context, elsewhere func(bucketPath util.Full
 	return context.WithValue(ctx, existingBucketKey{}, elsewhere)
 }
 
-func (f *Filer) checkExistingBucket(ctx context.Context, p util.FullPath) error {
+// checkExistingBucket looks the bucket up beside what the caller does until it
+// asks for the answer. In a store transaction, which has one connection, it
+// does so when asked.
+func (f *Filer) checkExistingBucket(ctx context.Context, p util.FullPath) (check func() error) {
 	elsewhere, required := ctx.Value(existingBucketKey{}).(func(util.FullPath) bool)
-	if !required {
-		return nil
+	if !required || f.bucketAbove(p) == "" {
+		return func() error { return nil }
 	}
-	err := f.CheckBucketStillThere(ctx, p)
-	if errors.Is(err, filer_pb.ErrBucketDeleted) && elsewhere(f.bucketAbove(p)) {
-		return nil
+	find := func() error { return f.CheckBucketStillThere(ctx, p) }
+	if ctx.Value(storeTransactionKey{}) == nil {
+		answer := make(chan error, 1)
+		go func() { answer <- f.CheckBucketStillThere(ctx, p) }()
+		find = func() error { return <-answer }
 	}
-	return err
+	return func() error {
+		err := find()
+		if errors.Is(err, filer_pb.ErrBucketDeleted) && elsewhere(f.bucketAbove(p)) {
+			return nil
+		}
+		return err
+	}
 }
 
 // bucketLogHas reports whether the store has a change below dir at tsNs from the
