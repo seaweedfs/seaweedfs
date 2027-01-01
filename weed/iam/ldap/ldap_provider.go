@@ -492,6 +492,9 @@ func (p *LDAPProvider) searchUserGroups(conn *ldap.Conn, userDN string, config *
 
 	result, err := conn.Search(searchRequest)
 	if err != nil {
+		if ldap.IsErrorWithCode(err, ldap.ErrorNetwork) {
+			conn.Close() // timed out, don't return to pool
+		}
 		return nil, err
 	}
 
@@ -549,6 +552,7 @@ func (p *LDAPProvider) GetUserInfo(ctx context.Context, userID string) (*provide
 
 	result, err := conn.Search(searchRequest)
 	if err != nil {
+		conn.Close() // Close on error, don't return to pool
 		return nil, fmt.Errorf("LDAP user search failed: %w", err)
 	}
 

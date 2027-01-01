@@ -234,3 +234,28 @@ func TestStartTLSGivesUpOnASilentServer(t *testing.T) {
 		})
 	}
 }
+
+func TestTimedOutConnectionLeavesThePool(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer lis.Close()
+
+	p := NewLDAPProvider("test")
+	require.NoError(t, p.Initialize(&LDAPConfig{
+		Server:            "ldap://" + lis.Addr().String(),
+		BaseDN:            "dc=example",
+		GroupFilter:       "(member=%s)",
+		ConnectionTimeout: 100 * time.Millisecond,
+	}))
+
+	_, err = p.GetUserInfo(context.Background(), "alice")
+	require.Error(t, err)
+	assert.Empty(t, p.pool.conns, "after a user search")
+
+	conn, err := p.getConnection()
+	require.NoError(t, err)
+	_, err = p.searchUserGroups(conn, "uid=alice,dc=example", p.config)
+	require.Error(t, err)
+	p.returnConnection(conn)
+	assert.Empty(t, p.pool.conns, "after a group search")
+}
