@@ -418,7 +418,7 @@ func (p *LDAPProvider) Authenticate(ctx context.Context, credentials string) (*p
 		DisplayName: userEntry.GetAttributeValue(config.Attributes.DisplayName),
 		Groups:      userEntry.GetAttributeValues(config.Attributes.Groups),
 		Provider:    p.name,
-		Attributes: map[string]string{
+		Attributes: map[string]interface{}{
 			"dn":  userDN,
 			"uid": userID,
 		},
@@ -563,7 +563,7 @@ func (p *LDAPProvider) GetUserInfo(ctx context.Context, userID string) (*provide
 		DisplayName: userEntry.GetAttributeValue(config.Attributes.DisplayName),
 		Groups:      userEntry.GetAttributeValues(config.Attributes.Groups),
 		Provider:    p.name,
-		Attributes: map[string]string{
+		Attributes: map[string]interface{}{
 			"dn":  userEntry.DN,
 			"uid": userID,
 		},
