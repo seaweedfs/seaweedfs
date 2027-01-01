@@ -7,7 +7,11 @@ import (
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
 )
+
+// actionServices are the services that come before the operation in an action.
+var actionServices = []string{"s3", "s3tables", "s3vectors"}
 
 // ActionNamesBucket reports whether a configured action string like
 // "Read:bucket", "Write:bucket/prefix" or "Write:bucket/prefix/*" is scoped
@@ -16,13 +20,18 @@ import (
 // wildcard confined to the object path stays scoped to this bucket.
 func ActionNamesBucket(action, bucket string) bool {
 	name, resource, found := strings.Cut(action, ":")
-	switch name {
-	case "s3", "s3tables", "s3vectors":
-		// such as "s3tables:GetTable:bucket"
-		_, resource, found = strings.Cut(resource, ":")
-	}
 	if !found {
 		return false
+	}
+	if slices.ContainsFunc(actionServices, func(service string) bool { return wildcard.MatchesWildcard(name, service) }) {
+		// Such as "s3tables:GetTable:bucket". A wildcard also matches the rest of
+		// a name, as in "s3*:bucket", and a path can have a colon.
+		operation, scope, scoped := strings.Cut(resource, ":")
+		if scoped && !strings.Contains(operation, "/") {
+			resource = scope
+		} else if !strings.ContainsAny(name, "*?") {
+			return false
+		}
 	}
 	bucketSeg, _, _ := strings.Cut(resource, "/")
 	if strings.ContainsAny(bucketSeg, "*?") {
