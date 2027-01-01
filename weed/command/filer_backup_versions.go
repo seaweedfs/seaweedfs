@@ -67,10 +67,9 @@ func (f *s3VersionFlattener) keepsVersions(dir string, tsNs int64) (bool, error)
 	return hasObjectLock || s3api.GetVersioningStatus(entry) != "" || tsNs/1e9 <= entry.GetAttributes().GetCrtime(), nil
 }
 
-// holdsVersion reports whether entry, in dir, is a version file. The key
-// "k.versions/v_1" can be an object of its own there.
+// holdsVersion reports whether entry, in dir, is a version file. A bucket holds none.
 func (f *s3VersionFlattener) holdsVersion(dir string, entry *filer_pb.Entry) bool {
-	return insideVersionsDir(dir) && path.Dir(dir) != f.bucketsPath && s3api.VersionIdFromEntry(entry) != ""
+	return entry != nil && !entry.IsDirectory && insideVersionsDir(dir) && path.Dir(dir) != f.bucketsPath && isVersionFile(entry)
 }
 
 // latestPointer is the version file a .versions directory names, if it does so
