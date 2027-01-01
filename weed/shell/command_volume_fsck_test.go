@@ -220,22 +220,27 @@ func (s *stubFilerServer) DeleteEntry(ctx context.Context, req *filer_pb.DeleteE
 // environment whose filer client reaches it.
 func startStubFiler(t *testing.T, stub *stubFilerServer) *CommandEnv {
 	t.Helper()
+	return &CommandEnv{
+		option: &ShellOptions{
+			FilerAddress:   startFiler(t, stub),
+			GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		},
+		MasterClient: wdclient.NewMasterClient(grpc.WithTransportCredentials(insecure.NewCredentials()), "", "shell", "", "", "", pb.ServerDiscovery{}),
+	}
+}
+
+func startFiler(t *testing.T, server filer_pb.SeaweedFilerServer) pb.ServerAddress {
+	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
 	srv := grpc.NewServer()
-	filer_pb.RegisterSeaweedFilerServer(srv, stub)
+	filer_pb.RegisterSeaweedFilerServer(srv, server)
 	go srv.Serve(lis)
 	t.Cleanup(srv.Stop)
 	pb.InvalidateGrpcConnection(lis.Addr().String())
-	return &CommandEnv{
-		option: &ShellOptions{
-			FilerAddress:   pb.ServerAddress(fmt.Sprintf("127.0.0.1:1.%d", lis.Addr().(*net.TCPAddr).Port)),
-			GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
-		},
-		MasterClient: wdclient.NewMasterClient(grpc.WithTransportCredentials(insecure.NewCredentials()), "", "shell", "", "", "", pb.ServerDiscovery{}),
-	}
+	return pb.ServerAddress(fmt.Sprintf("127.0.0.1:1.%d", lis.Addr().(*net.TCPAddr).Port))
 }
 
 // startStubManifestVolume serves each manifest's chunks as its blob and returns

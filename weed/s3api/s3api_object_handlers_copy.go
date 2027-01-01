@@ -1302,8 +1302,22 @@ func (s3a *S3ApiServer) authorizeCopiedSettings(r *http.Request, bucket, object 
 }
 
 func (s3a *S3ApiServer) canUseMetadataOnlySelfCopy(entry *filer_pb.Entry, r *http.Request, bucket, object string) bool {
-	strategy, err := determineEntryCopyStrategy(s3a.selfCopyEncryptionState(entry, r, bucket, object), entry, r)
-	return err == nil && strategy == CopyStrategyDirect
+	state := s3a.selfCopyEncryptionState(entry, r, bucket, object)
+	strategy, err := determineEntryCopyStrategy(state, entry, r)
+	if err != nil || strategy != CopyStrategyDirect {
+		return false
+	}
+	if !state.IsTargetEncrypted() || !filer.HasChunkManifest(entry.GetChunks()) {
+		return true
+	}
+	// Only the chunks in the manifests tell whether all are encrypted alike.
+	// The copy that moves the data reports a manifest that cannot be read.
+	flat := &filer_pb.Entry{Chunks: entry.Chunks}
+	if _, err := s3a.flattenManifestChunks(r.Context(), flat); err != nil {
+		glog.Warningf("self-copy of %s/%s: resolve chunk manifests: %v", bucket, object, err)
+		return false
+	}
+	return !hasMixedSSEChunks(flat)
 }
 
 // selfCopyKeepsEncryption reports whether the object is encrypted after a copy

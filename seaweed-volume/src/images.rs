@@ -10,27 +10,52 @@ use std::io::Cursor;
 use image::{
     DynamicImage, GenericImageView, ImageDecoder, ImageFormat, ImageReader, ImageResult, RgbaImage,
 };
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 /// Bounds the picture that is decoded for a transformation. A larger one is
 /// stored and served as it is. Matches Go's `maxDecodePixels`.
 const MAX_DECODE_PIXELS: u64 = 1 << 26;
 
-/// Checks the size in the header before decoding. Without a format it is
-/// guessed from the data.
-pub fn decode_image(data: &[u8], format: Option<ImageFormat>) -> ImageResult<DynamicImage> {
-    let cursor = Cursor::new(data);
-    let reader = match format {
-        Some(format) => ImageReader::with_format(cursor, format),
-        None => ImageReader::new(cursor).with_guessed_format()?,
+/// Pictures are decoded at the same time up to a sum of `MAX_DECODE_PIXELS`, so
+/// the largest one gets its turn. Those of up to `SMALL_DECODE_PIXELS` have a sum
+/// of their own and do not wait for larger ones. Matches Go's `smallDecodes` and
+/// `largeDecodes`.
+const SMALL_DECODE_PIXELS: u64 = 1 << 24;
+static SMALL_DECODES: Semaphore = Semaphore::const_new(MAX_DECODE_PIXELS as usize);
+static LARGE_DECODES: Semaphore = Semaphore::const_new(MAX_DECODE_PIXELS as usize);
+
+/// Checks the size in the header before decoding, and waits for its turn. The
+/// caller keeps the permit as long as it needs the picture or what it made of it.
+/// Without a format it is guessed from the data.
+pub async fn decode_image(
+    data: &[u8],
+    format: Option<ImageFormat>,
+) -> ImageResult<(DynamicImage, SemaphorePermit<'static>)> {
+    let decoder = || {
+        let cursor = Cursor::new(data);
+        match format {
+            Some(format) => ImageReader::with_format(cursor, format),
+            None => ImageReader::new(cursor).with_guessed_format()?,
+        }
+        .into_decoder()
     };
-    let decoder = reader.into_decoder()?;
-    let (width, height) = decoder.dimensions();
-    if u64::from(width) * u64::from(height) > MAX_DECODE_PIXELS {
+    let (width, height) = decoder()?.dimensions();
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels > MAX_DECODE_PIXELS {
         return Err(image::ImageError::Limits(
             image::error::LimitError::from_kind(image::error::LimitErrorKind::DimensionError),
         ));
     }
-    DynamicImage::from_decoder(decoder)
+    let decodes = if pixels <= SMALL_DECODE_PIXELS {
+        &SMALL_DECODES
+    } else {
+        &LARGE_DECODES
+    };
+    let turn = decodes
+        .acquire_many(pixels as u32)
+        .await
+        .expect("the semaphores of the decodes are never closed");
+    Ok((DynamicImage::from_decoder(decoder()?)?, turn))
 }
 
 /// EXIF orientation tag values.
@@ -54,7 +79,7 @@ const LEFT_SIDE_BOTTOM: u32 = 8;
 /// - No orientation tag is present
 /// - Orientation is already 1 (normal)
 /// - Image decoding or re-encoding fails
-pub fn fix_jpg_orientation(data: &[u8]) -> Vec<u8> {
+pub async fn fix_jpg_orientation(data: &[u8]) -> Vec<u8> {
     // Parse EXIF data
     let orientation = match read_exif_orientation(data) {
         Some(o) => o,
@@ -79,8 +104,8 @@ pub fn fix_jpg_orientation(data: &[u8]) -> Vec<u8> {
     };
 
     // Decode the image
-    let src_image = match decode_image(data, Some(ImageFormat::Jpeg)) {
-        Ok(img) => img,
+    let (src_image, _turn) = match decode_image(data, Some(ImageFormat::Jpeg)).await {
+        Ok(decoded) => decoded,
         Err(_) => return data.to_vec(),
     };
 
@@ -210,41 +235,69 @@ pub(crate) mod tests {
         data
     }
 
-    fn is_over_bound(data: &[u8]) -> bool {
-        matches!(decode_image(data, None), Err(image::ImageError::Limits(_)))
+    async fn is_over_bound(data: &[u8]) -> bool {
+        matches!(
+            decode_image(data, None).await,
+            Err(image::ImageError::Limits(_))
+        )
     }
 
-    #[test]
-    fn test_decode_is_bounded_by_the_header() {
+    #[tokio::test]
+    async fn test_decode_is_bounded_by_the_header() {
         let bound = MAX_DECODE_PIXELS as u32;
-        assert!(is_over_bound(&png_declaring(bound + 1, 1)));
-        assert!(is_over_bound(&png_declaring(1, bound + 1)));
-        assert!(is_over_bound(&png_declaring(8193, 8192)));
-        assert!(!is_over_bound(&png_declaring(8, 4)));
+        assert!(is_over_bound(&png_declaring(bound + 1, 1)).await);
+        assert!(is_over_bound(&png_declaring(1, bound + 1)).await);
+        assert!(is_over_bound(&png_declaring(8193, 8192)).await);
+        assert!(!is_over_bound(&png_declaring(8, 4)).await);
 
         let large = jpeg_declaring(8193, 8192);
-        assert!(is_over_bound(&large));
-        assert!(fix_jpg_orientation(&large) == large);
-        let fixed = fix_jpg_orientation(&jpeg_declaring(8, 4));
-        assert_eq!(decode_image(&fixed, None).unwrap().dimensions(), (4, 8));
+        assert!(is_over_bound(&large).await);
+        assert!(fix_jpg_orientation(&large).await == large);
+        let fixed = fix_jpg_orientation(&jpeg_declaring(8, 4)).await;
+        assert_eq!(
+            decode_image(&fixed, None).await.unwrap().0.dimensions(),
+            (4, 8)
+        );
     }
 
-    #[test]
-    fn test_non_jpeg_data_returned_unchanged() {
+    #[tokio::test]
+    async fn test_decodes_wait_for_their_turn() {
+        let all = MAX_DECODE_PIXELS as u32;
+        let held = LARGE_DECODES.acquire_many(all).await.unwrap();
+
+        let small = jpeg_declaring(8, 4);
+        assert!(fix_jpg_orientation(&small).await != small);
+
+        let large = jpeg_declaring(4104, 4096);
+        let mut gone = Box::pin(fix_jpg_orientation(&large));
+        let mut next = Box::pin(fix_jpg_orientation(&large));
+        assert!(futures::poll!(gone.as_mut()).is_pending());
+        assert!(futures::poll!(next.as_mut()).is_pending());
+        drop(gone);
+        drop(held);
+        next.await;
+
+        // Nothing keeps its turn.
+        drop(LARGE_DECODES.acquire_many(all).await.unwrap());
+        drop(SMALL_DECODES.acquire_many(all).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_non_jpeg_data_returned_unchanged() {
         let data = b"not a jpeg file at all";
-        let result = fix_jpg_orientation(data);
+        let result = fix_jpg_orientation(data).await;
         assert_eq!(result, data);
     }
 
-    #[test]
-    fn test_jpeg_without_exif_returned_unchanged() {
+    #[tokio::test]
+    async fn test_jpeg_without_exif_returned_unchanged() {
         // Create a minimal JPEG without EXIF data
         let img = DynamicImage::ImageRgba8(RgbaImage::new(2, 2));
         let mut buf = Cursor::new(Vec::new());
         img.write_to(&mut buf, ImageFormat::Jpeg).unwrap();
         let jpeg_data = buf.into_inner();
 
-        let result = fix_jpg_orientation(&jpeg_data);
+        let result = fix_jpg_orientation(&jpeg_data).await;
         // Should return data unchanged (no EXIF orientation tag)
         // Just verify it's still valid JPEG
         assert!(!result.is_empty());

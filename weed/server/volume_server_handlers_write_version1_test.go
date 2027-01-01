@@ -88,5 +88,7 @@ func TestVersion1VolumeFixesTheOrientationOfAGzippedJpeg(t *testing.T) {
 	_, err = vs.store.ReadVolumeNeedle(vid, stored, nil, nil)
 	require.NoError(t, err)
 	require.False(t, bytes.Equal(tagged, stored.Data))
-	require.True(t, bytes.Equal(images.FixJpgOrientation(tagged), stored.Data))
+	oriented, err := images.FixJpgOrientation(t.Context(), tagged)
+	require.NoError(t, err)
+	require.True(t, bytes.Equal(oriented, stored.Data))
 }

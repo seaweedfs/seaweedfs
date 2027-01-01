@@ -2,6 +2,7 @@ package images
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"image"
 	"image/draw"
@@ -10,13 +11,16 @@ import (
 )
 
 // many code is copied from http://camlistore.org/pkg/images/images.go
-func FixJpgOrientation(data []byte) (oriented []byte) {
+
+// FixJpgOrientation returns data itself when there is nothing to fix or it cannot be
+// decoded. The only error is that ctx ended while it waited for its turn.
+func FixJpgOrientation(ctx context.Context, data []byte) (oriented []byte, err error) {
 	angle := 0
 	flipMode := FlipDirection(0)
 	switch readOrientation(data) {
 	case topLeftSide:
 		// do nothing
-		return data
+		return data, nil
 	case topRightSide:
 		flipMode = 2
 	case bottomRightSide:
@@ -35,17 +39,18 @@ func FixJpgOrientation(data []byte) (oriented []byte) {
 	case leftSideBottom:
 		angle = 90
 	default:
-		return data
+		return data, nil
 	}
 
-	if srcImage, err := decodeImage(bytes.NewReader(data)); err == nil {
+	if srcImage, done, err := decodeImage(ctx, bytes.NewReader(data)); err == nil {
+		defer done()
 		dstImage := flip(rotate(srcImage, angle), flipMode)
 		var buf bytes.Buffer
 		jpeg.Encode(&buf, dstImage, nil)
-		return buf.Bytes()
+		return buf.Bytes(), nil
 	}
 
-	return data
+	return data, ctx.Err()
 }
 
 // readOrientation returns the Exif orientation of a JPEG, or 0 without one. No

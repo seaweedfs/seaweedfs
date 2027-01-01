@@ -2360,11 +2360,6 @@ func (m *IAMManager) validateTrustPolicyForWebIdentity(ctx context.Context, role
 			// Map subject to aws:userid as well for compatibility
 			requestContext["aws:userid"] = sub
 		}
-		// One audience or a list of them, which a Kubernetes token has
-		switch aud := tokenClaims["aud"].(type) {
-		case string, []interface{}:
-			requestContext["oidc:aud"] = aud
-		}
 		// Custom claims can be prefixed if needed, but for "be 100% compatible with AWS",
 		// we should rely on standard OIDC claims.
 
@@ -2372,7 +2367,7 @@ func (m *IAMManager) validateTrustPolicyForWebIdentity(ctx context.Context, role
 		// This enables checking claims like "oidc:roles", "oidc:groups", "oidc:email", etc.
 		for k, v := range tokenClaims {
 			// Skip claims we've already handled explicitly or shouldn't expose
-			if k == "iss" || k == "sub" || k == "aud" {
+			if k == "iss" || k == "sub" {
 				continue
 			}
 
@@ -2522,8 +2517,14 @@ func parseJWTTokenForTrustPolicy(tokenString string) (map[string]interface{}, er
 	}
 
 	var claims map[string]interface{}
-	if err := json.Unmarshal(decoded, &claims); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(decoded))
+	decoder.UseNumber()
+	if err := decoder.Decode(&claims); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal JWT claims: %w", err)
+	}
+	// As the policies of a role and of a bucket see them.
+	for name, claim := range claims {
+		claims[name] = oidc.ClaimAttribute(claim)
 	}
 
 	return claims, nil

@@ -147,6 +147,9 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 		defer func() { <-wfs.concurrentCopiersSem }()
 	}
 
+	// The reply has 32 bits for what is copied. A caller goes on after less.
+	length := min(int64(in.Len), 1<<30)
+
 	// We want to stream the copy operation to avoid allocating massive buffers.
 	// The destination is readied for it before the first write, which a copy
 	// from the source's end never makes.
@@ -175,7 +178,7 @@ copying:
 
 		// We can save one IO by breaking early if we already know the next read
 		// will result in zero bytes.
-		remaining := int64(in.Len) - totalCopied
+		remaining := length - totalCopied
 		readLen := min(remaining, int64(len(buff)))
 		if readLen == 0 {
 			break
