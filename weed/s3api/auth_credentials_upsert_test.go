@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -20,6 +21,33 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// storeAndUpsertIdentity saves an identity before it is pushed, as the sender of a push does.
+func storeAndUpsertIdentity(iam *IdentityAccessManagement, ident *iam_pb.Identity) error {
+	if cm := iam.credentialManager; cm != nil {
+		err := cm.UpdateUser(context.Background(), ident.Name, ident)
+		if errors.Is(err, credential.ErrUserNotFound) {
+			err = cm.CreateUser(context.Background(), ident)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return iam.UpsertIdentity(ident)
+}
+
+func storeAndPutGroup(iam *IdentityAccessManagement, group *iam_pb.Group) error {
+	if cm := iam.credentialManager; cm != nil {
+		err := cm.UpdateGroup(context.Background(), group)
+		if errors.Is(err, credential.ErrGroupNotFound) {
+			err = cm.CreateGroup(context.Background(), group)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return iam.PutGroup(group)
+}
 
 // PutIdentity pushes carry the persisted identity proto, which records the
 // inline policy flattened into Actions but not its runtime policy name. The
@@ -408,6 +436,43 @@ func TestRemovalDuringAPushHolds(t *testing.T) {
 		func() error { return iam.PutGroup(&iam_pb.Group{Name: "devs"}) },
 		func() { iam.RemoveGroup("devs") })
 	assert.False(t, hasGroup(iam, "devs"))
+}
+
+// A push that was read before a later change arrives after it.
+func TestLatePushInstallsWhatIsStored(t *testing.T) {
+	const allowAll = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}`
+	const allowList = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:ListBucket","Resource":"*"}]}`
+	s3a := newTestS3ApiServerWithMemoryIAM(t, []*iam_pb.Identity{{Name: "kept"}})
+	iam, ctx := s3a.iam, s3LocalPeerCtx()
+	require.NoError(t, iam.credentialManager.CreateGroup(ctx, &iam_pb.Group{Name: "kept"}))
+	var document policy_engine.PolicyDocument
+	require.NoError(t, document.UnmarshalJSON([]byte(allowList)))
+	require.NoError(t, iam.credentialManager.PutPolicy(ctx, "kept", document))
+
+	for _, name := range []string{"deleted", "kept"} {
+		_, err := s3a.PutIdentity(ctx, &iam_pb.PutIdentityRequest{Identity: &iam_pb.Identity{
+			Name: name, Actions: []string{"Read:bucket"},
+			Credentials: []*iam_pb.Credential{{AccessKey: "AK" + name, SecretKey: "secret"}},
+		}})
+		require.NoError(t, err)
+		_, err = s3a.PutGroup(ctx, &iam_pb.PutGroupRequest{Group: &iam_pb.Group{Name: name, Members: []string{"kept"}}})
+		require.NoError(t, err)
+		_, err = s3a.PutPolicy(ctx, &iam_pb.PutPolicyRequest{Name: name, Content: allowAll})
+		require.NoError(t, err)
+		_, _, found := iam.LookupByAccessKey("AK" + name)
+		assert.False(t, found, name)
+	}
+
+	assert.False(t, hasIdentity(iam, "deleted"))
+	assert.False(t, hasGroup(iam, "deleted"))
+	assert.False(t, hasPolicy(iam, "deleted"))
+	require.True(t, hasIdentity(iam, "kept"))
+	assert.Empty(t, iam.lookupByIdentityName("kept").Actions)
+	assert.True(t, hasGroup(iam, "kept"))
+	assert.Empty(t, iam.userGroups["kept"])
+	policy, err := iam.GetPolicy("kept")
+	require.NoError(t, err)
+	assert.JSONEq(t, allowList, policy.Content)
 }
 
 // Service account changes push the parent identity, whose proto carries only

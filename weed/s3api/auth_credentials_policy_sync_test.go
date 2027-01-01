@@ -334,7 +334,7 @@ func TestResync_EveryPolicyStore(t *testing.T) {
 			var deny policy_engine.PolicyDocument
 			require.NoError(t, json.Unmarshal([]byte(denyAll), &deny))
 			require.NoError(t, store.PutGroupInlinePolicy(ctx, "staff", "deny", deny))
-			require.NoError(t, iam.PutGroup(&iam_pb.Group{Name: "staff", Members: []string{"test"}}))
+			require.NoError(t, storeAndPutGroup(iam, &iam_pb.Group{Name: "staff", Members: []string{"test"}}))
 			names := iam.attachedPolicyNames(&Identity{Name: "test", PolicyNames: []string{"managed"}})
 			require.Len(t, names, 2)
 			requireEffect(false, true, "group inline policy", names...)

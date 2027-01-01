@@ -129,11 +129,11 @@ func TestUserSessionFollowsItsUser(t *testing.T) {
 			} {
 				dev := sessionUserDev()
 				tt.change(dev)
-				require.NoError(t, h.iam.UpsertIdentity(dev))
+				require.NoError(t, storeAndUpsertIdentity(h.iam, dev))
 				assert.Equal(t, tt.want, readWithSession(t, h, session), tt.name)
 			}
 
-			require.NoError(t, h.iam.PutGroup(&iam_pb.Group{Name: "held", Members: []string{"dev"}, PolicyNames: []string{"DenyAll"}}))
+			require.NoError(t, storeAndPutGroup(h.iam, &iam_pb.Group{Name: "held", Members: []string{"dev"}, PolicyNames: []string{"DenyAll"}}))
 			assert.Equal(t, s3err.ErrAccessDenied, readWithSession(t, h, session), "Deny of a group")
 			h.iam.RemoveGroup("held")
 			require.Equal(t, s3err.ErrNone, readWithSession(t, h, session), "no group")
@@ -153,12 +153,12 @@ func TestSelfAssumedAdminSessionFollowsItsUser(t *testing.T) {
 
 	boss := sessionUserBoss()
 	boss.PolicyNames = []string{"DenyAll"}
-	require.NoError(t, h.iam.UpsertIdentity(boss))
+	require.NoError(t, storeAndUpsertIdentity(h.iam, boss))
 	assert.Equal(t, s3err.ErrAccessDenied, readWithSession(t, h, session), "Deny attached")
 
 	boss = sessionUserBoss()
 	boss.Actions = nil
-	require.NoError(t, h.iam.UpsertIdentity(boss))
+	require.NoError(t, storeAndUpsertIdentity(h.iam, boss))
 	assert.Equal(t, s3err.ErrAccessDenied, readWithSession(t, h, session), "not an admin anymore")
 
 	h.iam.RemoveIdentity("boss")
@@ -175,7 +175,7 @@ func TestSelfAssumedSessionOfNewAdmin(t *testing.T) {
 
 	dev := sessionUserDev()
 	dev.PolicyNames, dev.Actions = nil, []string{"Admin"}
-	require.NoError(t, h.iam.UpsertIdentity(dev))
+	require.NoError(t, storeAndUpsertIdentity(h.iam, dev))
 	assert.Equal(t, s3err.ErrNone, readWithSession(t, h, session))
 	assert.Equal(t, s3err.ErrAccessDenied, readWithSession(t, h, restricted), "session policy")
 }
@@ -200,7 +200,7 @@ func TestUserSessionWithoutKeyFollowsItsUser(t *testing.T) {
 
 	dev := sessionUserDev()
 	dev.PolicyNames = nil
-	require.NoError(t, h.iam.UpsertIdentity(dev))
+	require.NoError(t, storeAndUpsertIdentity(h.iam, dev))
 	assert.Equal(t, s3err.ErrAccessDenied, readWithSession(t, h, session), "policy detached")
 	h.iam.RemoveIdentity("dev")
 	assert.Equal(t, s3err.ErrInvalidAccessKeyID, readWithSession(t, h, session), "user deleted")

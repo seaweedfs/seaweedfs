@@ -48,6 +48,7 @@ func TestAccessKeyIdOfTheConfigFileKeepsItsOwner(t *testing.T) {
 		require.True(t, found, id)
 		assert.Equal(t, "alice", owner.Name)
 	}
+	require.NoError(t, iam.credentialManager.GetStore().CreateUser(ctx, alice()))
 	require.NoError(t, iam.UpsertIdentity(alice()))
 	check("user pushed")
 	require.NoError(t, iam.loadS3ApiConfigurationFromFile(path))

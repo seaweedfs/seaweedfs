@@ -78,7 +78,8 @@ func (s3a *S3ApiServer) PutPolicy(ctx context.Context, req *iam_pb.PutPolicyRequ
 		return nil, status.Errorf(codes.Internal, "IAM not initialized")
 	}
 
-	if err := s3a.iam.PutPolicy(req.Name, req.Content); err != nil {
+	// The pushed copy can be older than what is stored.
+	if err := s3a.iam.LoadS3ApiConfigurationFromCredentialManager(); err != nil {
 		glog.Errorf("failed to update policy cache for %s: %v", req.Name, err)
 		return nil, status.Errorf(codes.Internal, "failed to update policy cache: %v", err)
 	}

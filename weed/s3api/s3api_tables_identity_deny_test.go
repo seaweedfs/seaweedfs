@@ -53,9 +53,9 @@ func TestS3TablesDenyHoldsForTablesAdmin(t *testing.T) {
 				if attachedTo == "user" {
 					identity.PolicyNames = []string{"deny"}
 				} else {
-					require.NoError(t, s3a.iam.PutGroup(&iam_pb.Group{Name: "operators", Members: []string{"ops"}, PolicyNames: []string{"deny"}}))
+					require.NoError(t, storeAndPutGroup(s3a.iam, &iam_pb.Group{Name: "operators", Members: []string{"ops"}, PolicyNames: []string{"deny"}}))
 				}
-				require.NoError(t, s3a.iam.UpsertIdentity(identity))
+				require.NoError(t, storeAndUpsertIdentity(s3a.iam, identity))
 				ops := credentials.NewStaticCredentials("ops", "ops-secret", "")
 
 				requireTables(t, http.StatusForbidden, "not authorized to delete table", catalog, ops, http.MethodDelete, "/v1/"+rowsTestBucket+"/namespaces/ns/tables/events", "")
@@ -76,8 +76,8 @@ func TestS3TablesGroupDenyOfBucketCreation(t *testing.T) {
 	lance.NewServer(s3a, s3a).RegisterRoutes(lanceCatalog)
 	require.NoError(t, s3a.iam.PutPolicy("deny", `{"Version":"2012-10-17","Statement":[{"Effect":"Deny",`+
 		`"Action":"s3tables:CreateTableBucket","Resource":"arn:aws:s3tables:*:*:bucket/private-*"}]}`))
-	require.NoError(t, s3a.iam.PutGroup(&iam_pb.Group{Name: "makers", Members: []string{"maker"}, PolicyNames: []string{"deny"}}))
-	require.NoError(t, s3a.iam.UpsertIdentity(&iam_pb.Identity{Name: "maker", Actions: []string{"s3tables:CreateTableBucket"},
+	require.NoError(t, storeAndPutGroup(s3a.iam, &iam_pb.Group{Name: "makers", Members: []string{"maker"}, PolicyNames: []string{"deny"}}))
+	require.NoError(t, storeAndUpsertIdentity(s3a.iam, &iam_pb.Identity{Name: "maker", Actions: []string{"s3tables:CreateTableBucket"},
 		Credentials: []*iam_pb.Credential{{AccessKey: "maker", SecretKey: "maker-secret"}}}))
 	maker := credentials.NewStaticCredentials("maker", "maker-secret", "")
 
@@ -142,7 +142,7 @@ func TestCreateTableBucketDenyOnEncryption(t *testing.T) {
 			s3a, router, _ := newRowsTestServerOnFiler(t)
 			require.NoError(t, s3a.iam.PutPolicy("encryption", `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"s3tables:CreateTableBucket","Resource":"*",`+
 				`"Condition":{"`+tt.operator+`":{"s3tables:SSEAlgorithm":"AES256"}}}]}`))
-			require.NoError(t, s3a.iam.UpsertIdentity(&iam_pb.Identity{Name: "ops", Actions: []string{"Admin"}, PolicyNames: []string{"encryption"},
+			require.NoError(t, storeAndUpsertIdentity(s3a.iam, &iam_pb.Identity{Name: "ops", Actions: []string{"Admin"}, PolicyNames: []string{"encryption"},
 				Account: &iam_pb.Account{Id: "admin"}, Credentials: []*iam_pb.Credential{{AccessKey: "ops", SecretKey: "ops-secret"}}}))
 			ops := credentials.NewStaticCredentials("ops", "ops-secret", "")
 			requireTables(t, tt.code, tt.message, router, ops, http.MethodPut, "/buckets", `{"name":"another-bucket"`+tt.encryption+`}`)

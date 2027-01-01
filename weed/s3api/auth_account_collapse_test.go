@@ -220,7 +220,7 @@ func TestInlineIdentityAccountIsRegisteredOnUpsert(t *testing.T) {
 
 	iam := NewIdentityAccessManagementWithStore(&S3ApiServerOption{Config: tmp.Name()}, nil, "memory")
 
-	require.NoError(t, iam.UpsertIdentity(&iam_pb.Identity{
+	require.NoError(t, storeAndUpsertIdentity(iam, &iam_pb.Identity{
 		Name:        "alice",
 		Account:     &iam_pb.Account{Id: "100000000001", DisplayName: "Alice", EmailAddress: "alice@example.com"},
 		Credentials: []*iam_pb.Credential{{AccessKey: "alice_ak", SecretKey: "alice_sk"}},
@@ -236,7 +236,7 @@ func TestInlineIdentityAccountIsRegisteredOnUpsert(t *testing.T) {
 
 	// Changing the email keeps the account id, so the merge starts from a cached
 	// account that still carries the old address.
-	require.NoError(t, iam.UpsertIdentity(&iam_pb.Identity{
+	require.NoError(t, storeAndUpsertIdentity(iam, &iam_pb.Identity{
 		Name:        "alice",
 		Account:     &iam_pb.Account{Id: "100000000001", DisplayName: "Alice Smith", EmailAddress: "alice.smith@example.com"},
 		Credentials: []*iam_pb.Credential{{AccessKey: "alice_ak", SecretKey: "alice_sk"}},
@@ -268,13 +268,13 @@ func TestInlineAccountEmailClaimAndHandoff(t *testing.T) {
 
 	iam := NewIdentityAccessManagementWithStore(&S3ApiServerOption{Config: tmp.Name()}, nil, "memory")
 
-	require.NoError(t, iam.UpsertIdentity(&iam_pb.Identity{
+	require.NoError(t, storeAndUpsertIdentity(iam, &iam_pb.Identity{
 		Name:        "alice",
 		Account:     &iam_pb.Account{Id: "100000000001", DisplayName: "Alice", EmailAddress: "shared@example.com"},
 		Credentials: []*iam_pb.Credential{{AccessKey: "alice_ak", SecretKey: "alice_sk"}},
 		Actions:     []string{"Read"},
 	}))
-	require.NoError(t, iam.UpsertIdentity(&iam_pb.Identity{
+	require.NoError(t, storeAndUpsertIdentity(iam, &iam_pb.Identity{
 		Name:        "bob",
 		Account:     &iam_pb.Account{Id: "100000000002", DisplayName: "Bob", EmailAddress: "shared@example.com"},
 		Credentials: []*iam_pb.Credential{{AccessKey: "bob_ak", SecretKey: "bob_sk"}},
@@ -284,7 +284,7 @@ func TestInlineAccountEmailClaimAndHandoff(t *testing.T) {
 	assert.Equal(t, "100000000001", iam.GetAccountIdByEmail("shared@example.com"), "the first account to claim an email keeps it")
 
 	// alice moves off the shared address, freeing it
-	require.NoError(t, iam.UpsertIdentity(&iam_pb.Identity{
+	require.NoError(t, storeAndUpsertIdentity(iam, &iam_pb.Identity{
 		Name:        "alice",
 		Account:     &iam_pb.Account{Id: "100000000001", DisplayName: "Alice", EmailAddress: "alice@example.com"},
 		Credentials: []*iam_pb.Credential{{AccessKey: "alice_ak", SecretKey: "alice_sk"}},
@@ -293,7 +293,7 @@ func TestInlineAccountEmailClaimAndHandoff(t *testing.T) {
 	assert.Equal(t, "100000000001", iam.GetAccountIdByEmail("alice@example.com"), "the moved account indexes its new email")
 
 	// bob re-syncs unchanged and picks up the address he never got to claim
-	require.NoError(t, iam.UpsertIdentity(&iam_pb.Identity{
+	require.NoError(t, storeAndUpsertIdentity(iam, &iam_pb.Identity{
 		Name:        "bob",
 		Account:     &iam_pb.Account{Id: "100000000002", DisplayName: "Bob", EmailAddress: "shared@example.com"},
 		Credentials: []*iam_pb.Credential{{AccessKey: "bob_ak", SecretKey: "bob_sk"}},

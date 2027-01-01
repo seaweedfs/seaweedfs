@@ -25,10 +25,10 @@ func TestS3TablesGroupPolicies(t *testing.T) {
 	require.NoError(t, s3a.iam.PutPolicy("DenyGetNamespace", `{"Version":"2012-10-17","Statement":[{"Effect":"Deny",`+
 		`"Action":"s3tables:GetNamespace","Resource":"*"}]}`))
 	for _, name := range []string{"member", "outsider"} {
-		require.NoError(t, s3a.iam.UpsertIdentity(&iam_pb.Identity{Name: name,
+		require.NoError(t, storeAndUpsertIdentity(s3a.iam, &iam_pb.Identity{Name: name,
 			Credentials: []*iam_pb.Credential{{AccessKey: name, SecretKey: name + "-secret"}}}))
 	}
-	require.NoError(t, s3a.iam.PutGroup(&iam_pb.Group{Name: "admin", Members: []string{"member"}, PolicyNames: []string{"ListNamespaces"}}))
+	require.NoError(t, storeAndPutGroup(s3a.iam, &iam_pb.Group{Name: "admin", Members: []string{"member"}, PolicyNames: []string{"ListNamespaces"}}))
 
 	catalog := mux.NewRouter().SkipClean(true)
 	iceberg.NewServer(s3a, s3a).RegisterRoutes(catalog)
@@ -68,12 +68,12 @@ func TestS3TablesGroupPolicies(t *testing.T) {
 	require.NotEqual(t, http.StatusOK, tablesAPI)
 	require.NotEqual(t, http.StatusOK, icebergCatalog)
 
-	require.NoError(t, s3a.iam.PutGroup(&iam_pb.Group{Name: "admin", Members: []string{"member"}, PolicyNames: []string{"ListNamespaces", "DenyGetNamespace"}}))
+	require.NoError(t, storeAndPutGroup(s3a.iam, &iam_pb.Group{Name: "admin", Members: []string{"member"}, PolicyNames: []string{"ListNamespaces", "DenyGetNamespace"}}))
 	require.NotEqual(t, http.StatusOK, getNamespace("member"), "a group Deny vetoes the group's own Allow")
 	tablesAPI, _ = listNamespaces("member")
 	require.Equal(t, http.StatusOK, tablesAPI)
 
-	require.NoError(t, s3a.iam.PutGroup(&iam_pb.Group{Name: "admin", PolicyNames: []string{"ListNamespaces"}}))
+	require.NoError(t, storeAndPutGroup(s3a.iam, &iam_pb.Group{Name: "admin", PolicyNames: []string{"ListNamespaces"}}))
 	tablesAPI, icebergCatalog = listNamespaces("member")
 	require.NotEqual(t, http.StatusOK, tablesAPI)
 	require.NotEqual(t, http.StatusOK, icebergCatalog)
@@ -97,10 +97,10 @@ func TestS3TablesIdentityPolicyBucketTagDeny(t *testing.T) {
 		router.ServeHTTP(rr, r)
 		return rr.Code
 	}
-	require.NoError(t, s3a.iam.UpsertIdentity(&iam_pb.Identity{Name: "owner",
+	require.NoError(t, storeAndUpsertIdentity(s3a.iam, &iam_pb.Identity{Name: "owner",
 		Credentials: []*iam_pb.Credential{{AccessKey: "owner", SecretKey: "owner-secret"}}}))
 	require.Equal(t, http.StatusOK, getTableBucket())
-	require.NoError(t, s3a.iam.UpsertIdentity(&iam_pb.Identity{Name: "owner", PolicyNames: []string{"DenyRestricted"},
+	require.NoError(t, storeAndUpsertIdentity(s3a.iam, &iam_pb.Identity{Name: "owner", PolicyNames: []string{"DenyRestricted"},
 		Credentials: []*iam_pb.Credential{{AccessKey: "owner", SecretKey: "owner-secret"}}}))
 	require.NotEqual(t, http.StatusOK, getTableBucket())
 }
@@ -111,7 +111,7 @@ func TestS3TablesIdentityPolicySourceIp(t *testing.T) {
 	s3a, router, _ := newRowsTestServerOnFiler(t)
 	require.NoError(t, s3a.iam.PutPolicy("FromOffice", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow",`+
 		`"Action":"s3tables:ListNamespaces","Resource":"*","Condition":{"IpAddress":{"aws:SourceIp":"192.0.2.0/24"}}}]}`))
-	require.NoError(t, s3a.iam.UpsertIdentity(&iam_pb.Identity{Name: "member", PolicyNames: []string{"FromOffice"},
+	require.NoError(t, storeAndUpsertIdentity(s3a.iam, &iam_pb.Identity{Name: "member", PolicyNames: []string{"FromOffice"},
 		Credentials: []*iam_pb.Credential{{AccessKey: "member", SecretKey: "member-secret"}}}))
 	catalog := mux.NewRouter().SkipClean(true)
 	iceberg.NewServer(s3a, s3a).RegisterRoutes(catalog)

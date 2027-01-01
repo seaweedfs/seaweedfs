@@ -85,7 +85,7 @@ func TestConditionOfPolicyOnEveryBucketHolds(t *testing.T) {
 					t.Run("loaded", check)
 					pushed, err := cm.GetUser(ctx, "dev")
 					require.NoError(t, err)
-					require.NoError(t, iam.UpsertIdentity(pushed))
+					require.NoError(t, storeAndUpsertIdentity(iam, pushed))
 					t.Run("pushed", check)
 				})
 			}
@@ -114,7 +114,7 @@ func TestConditionPutOnPolicyLaterHolds(t *testing.T) {
 		{"policy of group changed", nil, map[string]string{"p": open}, []*iam_pb.Group{group("p")},
 			func(iam *IdentityAccessManagement) error { return iam.PutPolicy("p", limited) }},
 		{"group changed", nil, map[string]string{"p": limited, "q": open}, []*iam_pb.Group{group("q")},
-			func(iam *IdentityAccessManagement) error { return iam.PutGroup(group("p")) }},
+			func(iam *IdentityAccessManagement) error { return storeAndPutGroup(iam, group("p")) }},
 		{"group removed", []string{"p"}, map[string]string{"p": limited, "q": open}, []*iam_pb.Group{group("q")},
 			func(iam *IdentityAccessManagement) error { iam.RemoveGroup("devs"); return nil }},
 	} {
@@ -167,19 +167,19 @@ func TestAdminActionReturnsWithoutConditionalPolicy(t *testing.T) {
 		restrict, lift func(iam *IdentityAccessManagement) error
 	}{
 		{"member removed",
-			func(iam *IdentityAccessManagement) error { return iam.PutGroup(group("dev", "p")) },
-			func(iam *IdentityAccessManagement) error { return iam.PutGroup(group("other", "p")) }},
+			func(iam *IdentityAccessManagement) error { return storeAndPutGroup(iam, group("dev", "p")) },
+			func(iam *IdentityAccessManagement) error { return storeAndPutGroup(iam, group("other", "p")) }},
 		{"policy detached from group",
-			func(iam *IdentityAccessManagement) error { return iam.PutGroup(group("dev", "p")) },
-			func(iam *IdentityAccessManagement) error { return iam.PutGroup(group("dev")) }},
+			func(iam *IdentityAccessManagement) error { return storeAndPutGroup(iam, group("dev", "p")) },
+			func(iam *IdentityAccessManagement) error { return storeAndPutGroup(iam, group("dev")) }},
 		{"group removed",
-			func(iam *IdentityAccessManagement) error { return iam.PutGroup(group("dev", "p")) },
+			func(iam *IdentityAccessManagement) error { return storeAndPutGroup(iam, group("dev", "p")) },
 			func(iam *IdentityAccessManagement) error { iam.RemoveGroup("devs"); return nil }},
 		{"policy changed",
-			func(iam *IdentityAccessManagement) error { return iam.PutGroup(group("dev", "p")) },
+			func(iam *IdentityAccessManagement) error { return storeAndPutGroup(iam, group("dev", "p")) },
 			func(iam *IdentityAccessManagement) error { return iam.PutPolicy("p", narrower) }},
 		{"policy deleted",
-			func(iam *IdentityAccessManagement) error { return iam.PutGroup(group("dev", "p")) },
+			func(iam *IdentityAccessManagement) error { return storeAndPutGroup(iam, group("dev", "p")) },
 			func(iam *IdentityAccessManagement) error { return iam.DeletePolicy("p") }},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -218,7 +218,7 @@ func TestAdminActionReturnsWithoutConditionalPolicy(t *testing.T) {
 			// A user pushed without the action does not get it back.
 			require.NoError(t, tt.restrict(iam))
 			require.NoError(t, iam.PutPolicy("p", limited))
-			require.NoError(t, iam.UpsertIdentity(identity("dev", "Read")))
+			require.NoError(t, storeAndUpsertIdentity(iam, identity("dev", "Read")))
 			require.NoError(t, tt.lift(iam))
 			assert.False(t, admin("devkey"))
 		})

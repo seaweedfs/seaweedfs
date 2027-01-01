@@ -117,15 +117,17 @@ func TestS3IamCache_ValidToken_WritesIdentity(t *testing.T) {
 	if good == "" {
 		t.Fatal("GenJwtForFilerAdmin returned empty")
 	}
-	_, err := s.PutIdentity(s3IamCacheBearerCtx(string(good)), &iam_pb.PutIdentityRequest{
-		Identity: &iam_pb.Identity{
-			Name:    "pushed",
-			Actions: []string{"Admin"},
-			Credentials: []*iam_pb.Credential{
-				{AccessKey: "AKIAPUSHED", SecretKey: "s3cr3t"},
-			},
+	pushed := &iam_pb.Identity{
+		Name:    "pushed",
+		Actions: []string{"Admin"},
+		Credentials: []*iam_pb.Credential{
+			{AccessKey: "AKIAPUSHED", SecretKey: "s3cr3t"},
 		},
-	})
+	}
+	if err := s.iam.credentialManager.CreateUser(context.Background(), pushed); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	_, err := s.PutIdentity(s3IamCacheBearerCtx(string(good)), &iam_pb.PutIdentityRequest{Identity: pushed})
 	if err != nil {
 		t.Fatalf("PutIdentity with valid token: unexpected error %v", err)
 	}

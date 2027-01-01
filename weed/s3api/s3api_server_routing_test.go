@@ -256,7 +256,7 @@ func setupRoutingTestServerWithCreator(t *testing.T) *S3ApiServer {
 		Policies:   []*iam_pb.Policy{{Name: "CreateSvcAcctZonePolicy", Content: zonePolicy}},
 	}))
 	for _, ident := range idents {
-		require.NoError(t, s3a.iam.UpsertIdentity(ident))
+		require.NoError(t, storeAndUpsertIdentity(s3a.iam, ident))
 	}
 	s3a.cb = NewCircuitBreaker(s3a.option)
 	return s3a

@@ -377,7 +377,7 @@ func withRowsIAMPolicies(t *testing.T, s3a *S3ApiServer, policies map[string]str
 		require.NoError(t, s3a.iam.PutPolicy(name, doc))
 	}
 	for _, ident := range identities {
-		require.NoError(t, s3a.iam.UpsertIdentity(ident))
+		require.NoError(t, storeAndUpsertIdentity(s3a.iam, ident))
 	}
 	router := mux.NewRouter().SkipClean(true)
 	s3a.registerRouter(router)

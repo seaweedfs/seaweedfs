@@ -105,7 +105,7 @@ func TestUpsertIdentityKeepsOtherDynamicIdentities(t *testing.T) {
 		t.Fatalf("failed to load from credential manager: %v", err)
 	}
 
-	if err := s3a.iam.UpsertIdentity(&iam_pb.Identity{Name: "bob", Actions: []string{"Read"}}); err != nil {
+	if err := storeAndUpsertIdentity(s3a.iam, &iam_pb.Identity{Name: "bob", Actions: []string{"Read"}}); err != nil {
 		t.Fatalf("failed to upsert bob: %v", err)
 	}
 	for _, name := range []string{"static-admin", "alice", "anonymous", "bob"} {
@@ -235,7 +235,7 @@ func TestFullStateMergeReconcilesPoliciesAndGroups(t *testing.T) {
 	}
 
 	// partial merge preserves groups and policies
-	if err := s3a.iam.UpsertIdentity(&iam_pb.Identity{Name: "bob"}); err != nil {
+	if err := storeAndUpsertIdentity(s3a.iam, &iam_pb.Identity{Name: "bob"}); err != nil {
 		t.Fatalf("upsert failed: %v", err)
 	}
 	if !hasPolicy(s3a.iam, "dynamic-policy") || !hasGroup(s3a.iam, "g1") {

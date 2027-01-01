@@ -39,14 +39,14 @@ func TestVendedCredentialsFollowTheCallersPolicies(t *testing.T) {
 				require.NoError(t, s3a.iam.PutPolicy("limits", `{"Version":"2012-10-17","Statement":[`+tc.statements+`]}`))
 				identity := &iam_pb.Identity{Name: "reader", Credentials: []*iam_pb.Credential{{AccessKey: "reader", SecretKey: "reader-secret"}}}
 				if caller == "group" {
-					require.NoError(t, s3a.iam.PutGroup(&iam_pb.Group{Name: "readers", Members: []string{"reader"}, PolicyNames: []string{"limits"}}))
+					require.NoError(t, storeAndPutGroup(s3a.iam, &iam_pb.Group{Name: "readers", Members: []string{"reader"}, PolicyNames: []string{"limits"}}))
 				} else {
 					identity.PolicyNames = []string{"limits"}
 				}
 				if caller == "admin" {
 					identity.Actions, identity.Account = []string{"Admin"}, &iam_pb.Account{Id: "admin"}
 				}
-				require.NoError(t, s3a.iam.UpsertIdentity(identity))
+				require.NoError(t, storeAndUpsertIdentity(s3a.iam, identity))
 
 				vendor := &recordingIcebergVendor{}
 				server := iceberg.NewServer(s3a, s3a)

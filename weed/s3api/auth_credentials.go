@@ -1591,6 +1591,17 @@ func (iam *IdentityAccessManagement) UpsertIdentity(ident *iam_pb.Identity) erro
 	// concurrent push or reload committed in the meantime.
 	iam.reloadMu.Lock()
 	defer iam.reloadMu.Unlock()
+	// The pushed copy can be older than a change or removal that is already applied here.
+	if iam.credentialManager != nil {
+		stored, err := iam.credentialManager.GetUser(context.Background(), ident.Name)
+		if errors.Is(err, credential.ErrUserNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		ident = stored
+	}
 	config := &iam_pb.S3ApiConfiguration{
 		Identities: []*iam_pb.Identity{ident},
 	}
@@ -4127,6 +4138,15 @@ func (iam *IdentityAccessManagement) PutGroup(group *iam_pb.Group) error {
 	// this group.
 	var inlinePolicies []*iam_pb.Policy
 	if iam.credentialManager != nil {
+		// As in UpsertIdentity, the pushed copy can be older.
+		stored, err := iam.credentialManager.GetGroup(context.Background(), group.Name)
+		if errors.Is(err, credential.ErrGroupNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		group = stored
 		if store, ok := iam.credentialManager.GetStore().(credential.GroupInlinePolicyStore); ok {
 			policyNames, err := store.ListGroupInlinePolicies(context.Background(), group.Name)
 			if err != nil {

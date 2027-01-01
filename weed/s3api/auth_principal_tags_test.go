@@ -136,8 +136,8 @@ func TestUserTagsInPolicyConditions(t *testing.T) {
 // A new tag counts from the next request on.
 func TestUserTagsAreCurrent(t *testing.T) {
 	iam := newTaggedUsersIAM(t, newTestSTSIntegrationManager(t), false)
-	require.NoError(t, iam.UpsertIdentity(taggedUser("emil", "blue")))
-	require.NoError(t, iam.UpsertIdentity(taggedUser("dora", "red")))
+	require.NoError(t, storeAndUpsertIdentity(iam, taggedUser("emil", "blue")))
+	require.NoError(t, storeAndUpsertIdentity(iam, taggedUser("dora", "red")))
 	for _, path := range []string{"shared/iam-deny", "shared/bucket-deny"} {
 		assert.Equal(t, s3err.ErrAccessDenied, readAs(t, iam, taggedUserKey("emil"), path), path)
 		assert.Equal(t, s3err.ErrNone, readAs(t, iam, taggedUserKey("dora"), path), path)
@@ -162,7 +162,7 @@ func TestUserTagsInSessionsOfTheUser(t *testing.T) {
 			}
 			assert.Equal(t, s3err.ErrNone, readAs(t, iam, session, "shared/any"))
 
-			require.NoError(t, iam.UpsertIdentity(taggedUser("dora", "red")))
+			require.NoError(t, storeAndUpsertIdentity(iam, taggedUser("dora", "red")))
 			assert.Equal(t, s3err.ErrNone, readAs(t, iam, session, "shared/iam-deny"), "the tags are those the user has now")
 		})
 	}

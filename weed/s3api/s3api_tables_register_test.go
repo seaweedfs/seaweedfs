@@ -111,7 +111,7 @@ func TestTableOverExistingFilesNeedsReadPermission(t *testing.T) {
 			t.Run(name+"/"+operation, func(t *testing.T) {
 				s3a, tables, icebergCatalog, lanceCatalog, fs := startRegisterGateway(t)
 				require.NoError(t, s3a.iam.PutPolicy("limits", `{"Version":"2012-10-17","Statement":[`+tc.statements+`]}`))
-				require.NoError(t, s3a.iam.UpsertIdentity(&iam_pb.Identity{
+				require.NoError(t, storeAndUpsertIdentity(s3a.iam, &iam_pb.Identity{
 					Name: "caller", Credentials: []*iam_pb.Credential{{AccessKey: "caller", SecretKey: "caller-secret"}}, PolicyNames: []string{"limits"},
 				}))
 				router, target := map[string]*mux.Router{"tables": tables, "iceberg": icebergCatalog, "lance": lanceCatalog}[op.catalog], op.target

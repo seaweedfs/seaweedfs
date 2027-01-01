@@ -29,7 +29,7 @@ func TestUnusableAttachedPolicy(t *testing.T) {
 			}
 			require.NoError(t, iam.PutPolicy("read", readDocsDocument))
 			require.NoError(t, iam.PutPolicy("unusable", readDocsDocument))
-			require.NoError(t, iam.PutGroup(&iam_pb.Group{Name: "team", Members: []string{"member"}, PolicyNames: []string{"unusable"}}))
+			require.NoError(t, storeAndPutGroup(iam, &iam_pb.Group{Name: "team", Members: []string{"member"}, PolicyNames: []string{"unusable"}}))
 
 			requireRead := func(want s3err.ErrorCode, when, user string, policies ...string) {
 				t.Helper()
