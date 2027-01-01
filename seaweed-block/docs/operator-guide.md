@@ -700,6 +700,12 @@ answers its login with "target moved temporarily" and the address of the volume'
 there: no I/O passes through blockmaster. When that session ends, the initiator logs in at the portal again and is sent
 to the primary of that time. open-iscsi and libiscsi (QEMU's `iscsi://`) do so without a setting. The Helm chart opens it
 with `blockmaster.iscsiPortalPort`.
+
+**After an unplanned failover, still recover the guest as after a crash.** The initiator reaches the new primary by
+itself and the guest goes on writing, but writes that it saw complete can be missing there, in v1.1.4 and v1.2.x flushed
+ones too ([replicated volumes](#replicated-volumes-preview)). Stop the workload, log the session out, log in at the
+portal again and let the filesystem recover. A planned switchover needs none of this.
+
 - Take a port that no target on that host uses. The targets that the launcher generates take 3260 and up on each node.
 - The volume id has to be what follows the last colon of the target name, as in every name that blockmaster renders.
 - The targets have to listen on addresses that the initiators and blockmaster reach.
