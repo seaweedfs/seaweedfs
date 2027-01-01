@@ -276,6 +276,23 @@ func (m *Manager) AuthorizeUpdateView(ctx context.Context, filerClient FilerClie
 	return authErr
 }
 
+// TableDataAccess reports whether identity may read, and whether it may also
+// write, the files of a table or view as far as a Deny on GetTableData and
+// PutTableData goes. What grants access to them is GetTable and UpdateTable, so
+// no policy has to allow these two. location is as for AuthorizeUpdateTable, or
+// empty for a staged table, which has no record yet.
+func (m *Manager) TableDataAccess(ctx context.Context, filerClient FilerClient, tableBucketARN string, namespace []string, name, location, identity string) (read, write bool, err error) {
+	bucketName, namespaceName, name, err := m.handler.parseViewRef(tableBucketARN, namespace, name)
+	if err != nil {
+		return false, false, err
+	}
+	httpReq, err := newManagerRequest(ctx, "GetTableData", nil, identity)
+	if err != nil {
+		return false, false, err
+	}
+	return m.handler.tableDataAccess(httpReq, filerClient, bucketName, namespaceName, name, location)
+}
+
 // GetTableBucketEntry runs GetTableBucket and also returns the attributes of
 // the bucket entry it read, so a caller needing more of them than the record
 // holds does not look the bucket up again. The record and its attributes come
