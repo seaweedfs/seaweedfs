@@ -119,6 +119,39 @@ func TestSavedAdminActionGoesWithThePolicy(t *testing.T) {
 	}
 }
 
+// revokingConfig has another server delete the keys of alice right after the users are loaded.
+type revokingConfig struct {
+	IamS3ApiConfig
+	cm *credential.CredentialManager
+}
+
+func (c revokingConfig) GetS3ApiConfiguration(s3cfg *iam_pb.S3ApiConfiguration) error {
+	if err := c.IamS3ApiConfig.GetS3ApiConfiguration(s3cfg); err != nil {
+		return err
+	}
+	return c.cm.DeleteAccessKey(context.Background(), "alice", "AKIAREVOKED")
+}
+
+// A key that another server deletes while the saved actions are taken back stays deleted.
+func TestSavedActionsGoWithoutBringingAKeyBack(t *testing.T) {
+	ctx := context.Background()
+	srv, cm, config := iamApiServerWithCredentialManager()
+	config.policies.Policies = map[string]policy_engine.PolicyDocument{"read": samplePolicyDocument("arn:aws:s3:::bkt")}
+	srv.s3ApiConfig = revokingConfig{config, cm}
+	require.NoError(t, cm.CreateUser(ctx, &iam_pb.Identity{Name: "alice", Actions: []string{"Read:bkt"}, Credentials: []*iam_pb.Credential{
+		{AccessKey: "AKIAREVOKED", SecretKey: "s"}, {AccessKey: "AKIAKEPT", SecretKey: "s"},
+	}}))
+	require.NoError(t, cm.CreateGroup(ctx, &iam_pb.Group{Name: "devs", Members: []string{"alice"}, PolicyNames: []string{"read"}}))
+
+	rr := postIamAction(srv, url.Values{"Action": {"RemoveUserFromGroup"}, "GroupName": {"devs"}, "UserName": {"alice"}})
+	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+	alice, err := cm.GetUser(ctx, "alice")
+	require.NoError(t, err)
+	assert.Empty(t, alice.Actions)
+	require.Len(t, alice.Credentials, 1)
+	assert.Equal(t, "AKIAKEPT", alice.Credentials[0].AccessKey)
+}
+
 // storeWithoutGroupPolicies keeps no inline policies, as the gRPC store does.
 type storeWithoutGroupPolicies struct{ credential.CredentialStore }
 

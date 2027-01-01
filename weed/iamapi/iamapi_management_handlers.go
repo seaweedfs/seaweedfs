@@ -1011,9 +1011,31 @@ func (iama *IamApiServer) dropPolicyActions(s3cfg *iam_pb.S3ApiConfiguration, po
 			continue
 		}
 		ident.Actions = own
-		if iamErr := iama.storeIdentity(s3cfg, ident.Name); iamErr != nil {
+		if iamErr := iama.storeActions(s3cfg, ident); iamErr != nil {
 			return iamErr
 		}
+	}
+	return nil
+}
+
+// storeActions writes the actions of a user, and no more than these: what else another server
+// has changed since this request began, such as a deleted key, stays changed.
+func (iama *IamApiServer) storeActions(s3cfg *iam_pb.S3ApiConfiguration, ident *iam_pb.Identity) *IamError {
+	if iama.iam != nil && iama.iam.GetCredentialManager() != nil && iama.iam.GetCredentialManager().IsStaticIdentity(ident.Name) {
+		return nil // its actions are in the configuration of this server
+	}
+	cm := iama.targetedCredentialManager(ident.Name)
+	if cm == nil {
+		return iama.storeIdentity(s3cfg, ident.Name)
+	}
+	ctx := context.Background()
+	stored, err := cm.GetUser(ctx, ident.Name)
+	if err == nil {
+		stored.Actions = ident.Actions
+		err = cm.UpdateUser(ctx, ident.Name, stored)
+	}
+	if err != nil && !errors.Is(err, credential.ErrUserNotFound) {
+		return &IamError{Code: s3api.CredentialErrToIamErrCode(err), Error: err}
 	}
 	return nil
 }
