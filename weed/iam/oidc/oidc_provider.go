@@ -36,10 +36,13 @@ type OIDCProvider struct {
 	httpClient  *http.Client
 	jwksTTL     time.Duration
 
-	// mu guards the lazily-mutated cache fields below: jwksCache, jwksFetchedAt,
-	// resolvedJWKSUri, and discoveryFailed are all populated on the first
-	// validate-token call and refreshed when the cache expires. Multiple S3
-	// requests can land here in parallel, so they need synchronization.
+	// The cache fields below are populated on the first validate-token call
+	// and refreshed when the cache expires. Multiple S3 requests can land here
+	// in parallel. fetchMu is held while the provider is asked, and guards
+	// resolvedJWKSUri and discoveryFailed. jwksCache and jwksFetchedAt change
+	// with both locks held, so that mu, which a token with a cached key needs,
+	// is never held during a request to the provider.
+	fetchMu         sync.Mutex
 	mu              sync.RWMutex
 	jwksCache       *JWKS
 	jwksFetchedAt   time.Time
@@ -922,10 +925,10 @@ func (p *OIDCProvider) getPublicKey(ctx context.Context, kid string) (interface{
 	}
 	p.mu.RUnlock()
 
-	// Slow path: take the write lock for the (re)fetch + retry. Re-check the
-	// cache under the write lock in case another goroutine already refreshed.
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	// Slow path: take the fetch lock for the (re)fetch + retry. Re-check the
+	// cache under it in case another goroutine already refreshed.
+	p.fetchMu.Lock()
+	defer p.fetchMu.Unlock()
 
 	cacheValid := p.jwksCache != nil && (p.jwksFetchedAt.IsZero() || time.Since(p.jwksFetchedAt) <= p.jwksTTL)
 	if !cacheValid {
@@ -961,7 +964,7 @@ type discoveryDocument struct {
 }
 
 // resolveJWKSUriLocked determines the JWKS URI for the provider. The caller
-// must hold p.mu (write lock); the function reads/writes p.resolvedJWKSUri
+// must hold p.fetchMu; the function reads/writes p.resolvedJWKSUri
 // and p.discoveryFailed without taking the lock itself.
 //
 // Order of resolution:
@@ -1051,17 +1054,17 @@ func (p *OIDCProvider) fetchDiscoveryJWKSUri(ctx context.Context, discoveryURL s
 }
 
 // fetchJWKS is a thin wrapper around fetchJWKSLocked that acquires the
-// write lock. Used by tests; production callers in getPublicKey already
+// fetch lock. Used by tests; production callers in getPublicKey already
 // hold the lock and call fetchJWKSLocked directly.
 func (p *OIDCProvider) fetchJWKS(ctx context.Context) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.fetchMu.Lock()
+	defer p.fetchMu.Unlock()
 	return p.fetchJWKSLocked(ctx)
 }
 
 // fetchJWKSLocked fetches the JWKS from the provider. The caller must hold
-// p.mu (write lock); the function writes p.jwksCache and p.jwksFetchedAt
-// without taking the lock itself.
+// p.fetchMu; the function takes p.mu only to replace p.jwksCache and
+// p.jwksFetchedAt.
 //
 // Each fetch reattempts discovery if the previous attempt failed: a
 // transient 5xx that flipped discoveryFailed at startup shouldn't lock the
@@ -1096,8 +1099,10 @@ func (p *OIDCProvider) fetchJWKSLocked(ctx context.Context) error {
 		return fmt.Errorf("failed to decode JWKS response: %v", err)
 	}
 
+	p.mu.Lock()
 	p.jwksCache = &jwks
 	p.jwksFetchedAt = time.Now()
+	p.mu.Unlock()
 	glog.V(3).Infof("Fetched JWKS with %d keys from %s", len(jwks.Keys), jwksURL)
 	return nil
 }
