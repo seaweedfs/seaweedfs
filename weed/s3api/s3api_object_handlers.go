@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime"
 	"net/http"
 	"net/url"
@@ -2010,6 +2011,20 @@ func (s3a *S3ApiServer) streamDecryptedRangeFromChunks(ctx context.Context, w io
 	totalWritten := int64(0)
 	targetOffset := offset
 
+	// Beside chunks with a key of their own, the others of an SSE-S3 object are
+	// plain data. The chunks of the range may not tell.
+	plainBesideKeyed := false
+	if sseType == s3_constants.SSETypeS3 {
+		plainBesideKeyed = hasOwnSSEKey(resolvedChunks, filer_pb.SSEType_SSE_S3) || hasOwnSSEKey(entry.GetChunks(), filer_pb.SSEType_SSE_S3)
+		if !plainBesideKeyed && filer.HasChunkManifest(entry.GetChunks()) {
+			allChunks, _, err := filer.ResolveChunkManifest(ctx, lookupFileIdFn, entry.GetChunks(), 0, math.MaxInt64, s3a.filerClient, true)
+			if err != nil {
+				return 0, err
+			}
+			plainBesideKeyed = hasOwnSSEKey(allChunks, filer_pb.SSEType_SSE_S3)
+		}
+	}
+
 	// Stream each chunk view
 	for x := chunkViews.Front(); x != nil; x = x.Next {
 		chunkView := x.Value
@@ -2047,7 +2062,11 @@ func (s3a *S3ApiServer) streamDecryptedRangeFromChunks(ctx context.Context, w io
 		case s3_constants.SSETypeKMS:
 			decryptedChunkReader, err = s3a.decryptSSEKMSChunkView(ctx, fileChunk, chunkView, decryptionKey.(*SSEKMSKey))
 		case s3_constants.SSETypeS3:
-			decryptedChunkReader, err = s3a.decryptSSES3ChunkView(ctx, fileChunk, chunkView, entry)
+			if plainBesideKeyed && fileChunk.GetSseType() == filer_pb.SSEType_NONE {
+				decryptedChunkReader, err = s3a.fetchChunkViewData(ctx, chunkView)
+			} else {
+				decryptedChunkReader, err = s3a.decryptSSES3ChunkView(ctx, fileChunk, chunkView, entry)
+			}
 		default:
 			// Non-encrypted chunk
 			decryptedChunkReader, err = s3a.fetchChunkViewData(ctx, chunkView)

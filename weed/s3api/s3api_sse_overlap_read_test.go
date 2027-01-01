@@ -14,7 +14,9 @@ import (
 
 	"github.com/gorilla/mux"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -58,6 +60,22 @@ func (m *sseS3MultipartTest) writePieces(key string, size int, pieces ...piece) 
 	}
 	entry.Attributes.FileSize = uint64(size)
 	return content
+}
+
+// foldChunks moves the chunks of /b/key into a manifest chunk.
+func (m *sseS3MultipartTest) foldChunks(key string) {
+	m.t.Helper()
+	m.filer.mu.Lock()
+	defer m.filer.mu.Unlock()
+	entry := m.filer.entries["/buckets/b/"+key]
+	data, err := proto.Marshal(&filer_pb.FileChunkManifest{Chunks: entry.Chunks})
+	require.NoError(m.t, err)
+	fid := needle.NewFileId(4, 0xfff, 0xff).String()
+	m.volume.mu.Lock()
+	m.volume.stored[fid] = data
+	m.settled[fid] = true
+	m.volume.mu.Unlock()
+	entry.Chunks = []*filer_pb.FileChunk{{FileId: fid, Size: filer.TotalSize(entry.Chunks), IsChunkManifest: true, ModifiedTsNs: entry.Chunks[len(entry.Chunks)-1].ModifiedTsNs}}
 }
 
 // send sends a request for /b/key with the headers to handler.
@@ -177,5 +195,33 @@ func TestEncryptedObjectReadsAsTheFileItWasCopiedFrom(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Plain chunks that were written over an encrypted object are read as they are.
+func TestEncryptedObjectReadsPlainChunksWrittenOverIt(t *testing.T) {
+	for mode, headers := range sseModes(t) {
+		t.Run(mode, func(t *testing.T) {
+			two := []piece{{0, makeRandomPlaintext(t, 2500)}, {2500, makeRandomPlaintext(t, 2500)}}
+			for name, pieces := range map[string][]piece{
+				"one chunk":                {{0, makeRandomPlaintext(t, 5000)}},
+				"two chunks":               two,
+				"two chunks in a manifest": two,
+			} {
+				t.Run(name, func(t *testing.T) {
+					m := newSSES3MultipartTest(t)
+					want := m.writePieces("src", 5000, pieces...)
+					w := m.send(m.s3a.CopyObjectHandler, http.MethodPut, "dst", "", map[string]string{"X-Amz-Copy-Source": "/b/src"}, headers.write)
+					require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+					if name == "two chunks in a manifest" {
+						m.foldChunks("dst")
+					}
+					written, appended := makeRandomPlaintext(t, 1000), makeRandomPlaintext(t, 500)
+					m.writePieces("dst", 5500, piece{1003, written}, piece{5000, appended})
+					copy(want[1003:], written)
+					m.requireReads("dst", append(want, appended...), headers.read)
+				})
+			}
+		})
 	}
 }
