@@ -35,6 +35,8 @@ type ecBalanceFakeServer struct {
 	infoErr   error                      // VolumeEcShardsInfo answers this error
 	copyCalls int
 	sources   []string // SourceDataNode of each VolumeEcShardsCopy
+	diskIds   []uint32 // DiskId of each VolumeEcShardsCopy
+	diskTypes []string // DiskType of each VolumeEcShardsCopy
 	grpcAddr  string
 	stop      func()
 }
@@ -44,6 +46,8 @@ func (f *ecBalanceFakeServer) VolumeEcShardsCopy(ctx context.Context, req *volum
 	defer f.mu.Unlock()
 	f.copyCalls++
 	f.sources = append(f.sources, req.SourceDataNode)
+	f.diskIds = append(f.diskIds, req.DiskId)
+	f.diskTypes = append(f.diskTypes, req.DiskType)
 	if f.full {
 		return nil, fmt.Errorf("no space left")
 	}
@@ -286,6 +290,38 @@ func TestEcBalanceReplanAfterNoSpaceLeftStaleSnapshot(t *testing.T) {
 	total := source.shardCount(vid) + full.shardCount(vid) + accept.shardCount(vid)
 	if total != len(allShards) {
 		t.Fatalf("shards lost or duplicated: total %d, want %d", total, len(allShards))
+	}
+}
+
+// A server can have disks of several types. A balance for hdd, the default, is
+// to leave its ssd alone: a later balance does not see the shards there.
+func TestEcBalanceForHddLeavesTheSsdAlone(t *testing.T) {
+	const vid = uint32(1)
+	mixed := startEcBalanceFakeServer(t, vid)
+	source := startEcBalanceFakeServer(t, vid, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+	live := fetchEcBalanceTopology([]*ecBalanceFakeServer{source, mixed})
+	env := &Env{
+		GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		FetchTopology: func(delay time.Duration) (*master_pb.TopologyInfo, uint64, error) {
+			topo, size, err := live(delay)
+			disks := topo.DataCenterInfos[0].RackInfos[0].DataNodeInfos[1].DiskInfos
+			disks[""].VolumeInfos = []*master_pb.VolumeInformationMessage{{Id: 8}}
+			disks["ssd"] = &master_pb.DiskInfo{Type: "ssd", MaxVolumeCount: 100,
+				VolumeInfos: []*master_pb.VolumeInformationMessage{{Id: 9, DiskType: "ssd", DiskId: 1}}}
+			return topo, size, err
+		},
+	}
+
+	if err := EcBalance(env, []string{"c1"}, "", nil, types.HardDriveType, 3, 0, true, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if mixed.copies() == 0 {
+		t.Fatal("no shard was moved")
+	}
+	for i, diskId := range mixed.diskIds {
+		if diskId != 0 || mixed.diskTypes[i] != "hdd" {
+			t.Errorf("a shard was sent to disk %d, type %q, want the hdd", diskId, mixed.diskTypes[i])
+		}
 	}
 }
 

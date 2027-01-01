@@ -1181,6 +1181,10 @@ func toBalancerTopology(ecNodes []*EcNode, collections []string, diskType types.
 		// nodes; the id stays the node identity used for moves.
 		node.SetHost(pb.NewServerAddressFromDataNode(en.Info).ToHost())
 		for diskId, d := range en.Disks {
+			// The planner takes "", the key of hdd, as any type.
+			if d.DiskType != string(diskType) {
+				continue
+			}
 			node.AddDisk(diskId, d.DiskType, d.FreeEcSlots, d.EcShardCount)
 			if noReceiveDisks[en.Info.Id][diskId] {
 				node.SetDiskNoReceive(diskId)
@@ -1446,7 +1450,7 @@ func (ecb *ecBalancer) applyShardMoveRPC(src, dst *EcNode, collection string, vi
 		Source:         srcAddr,
 		Target:         dstAddr,
 		TargetDisk:     destDiskId,
-		TargetDiskType: ecb.diskType.String(),
+		TargetDiskType: ecb.diskType.ReadableString(),
 	}, volume_move.EcMoveOptions{IoBytePerSecond: ecb.ioBytePerSecond, Writer: os.Stdout})
 }
 
