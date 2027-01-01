@@ -1115,17 +1115,21 @@ func (wfs *WFS) markNameTaken(inode uint64, rename meta_cache.EntryInvalidation)
 // file that no filer has. Published at its old path, a file would be missing in the
 // renamed directory, and the filer would make one of the old name for it.
 func (wfs *WFS) followDirectories() {
-	var created []*FileHandle
+	for _, fh := range wfs.unpublishedCreates() {
+		wfs.followDirectoryOf(fh)
+	}
+}
+
+// unpublishedCreates returns the handles of the files that no filer has yet.
+func (wfs *WFS) unpublishedCreates() (created []*FileHandle) {
 	wfs.fhMap.RLock()
+	defer wfs.fhMap.RUnlock()
 	for _, fh := range wfs.fhMap.inode2fh {
 		if fh.unpublishedCreate() {
 			created = append(created, fh)
 		}
 	}
-	wfs.fhMap.RUnlock()
-	for _, fh := range created {
-		wfs.followDirectoryOf(fh)
-	}
+	return created
 }
 
 // followDirectoryOf is followDirectory for a caller without the handle's lock.
