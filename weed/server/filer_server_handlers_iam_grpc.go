@@ -163,12 +163,13 @@ func (s *IamGrpcServer) clearNewGroups(ctx context.Context, groups []*iam_pb.Gro
 		}
 		for policyName := range inline[name] {
 			if err := s.credentialManager.DeleteGroupInlinePolicy(ctx, name, policyName); err != nil {
+				err = fmt.Errorf("remove inline policy %s of an earlier group %s: %w", policyName, name, err)
 				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 				defer cancel()
-				if cleanupErr := s.credentialManager.DeleteGroup(cleanupCtx, name); cleanupErr != nil {
-					glog.Warningf("remove group %s after a failed creation: %v", name, cleanupErr)
+				if cleanupErr := s.credentialManager.DeleteGroup(cleanupCtx, name); cleanupErr != nil && !errors.Is(cleanupErr, credential.ErrGroupNotFound) {
+					return fmt.Errorf("%w; the cleanup is incomplete, delete group %s before the name is used: %w", err, name, cleanupErr)
 				}
-				return fmt.Errorf("remove inline policy %s of an earlier group %s: %w", policyName, name, err)
+				return err
 			}
 		}
 	}

@@ -18,6 +18,7 @@ import (
 type fullSaveStore struct {
 	*memory.MemoryStore
 	policyErr error
+	deleteErr error
 	loadErr   error
 	legacy    []*iam_pb.Group // groups of the legacy file, which only a full load returns
 	afterLoad func()
@@ -66,6 +67,13 @@ func (s *fullSaveStore) SaveConfiguration(ctx context.Context, config *iam_pb.S3
 		}
 	}
 	return s.MemoryStore.SaveConfiguration(ctx, config)
+}
+
+func (s *fullSaveStore) DeleteGroup(ctx context.Context, groupName string) error {
+	if s.deleteErr != nil {
+		return s.deleteErr
+	}
+	return s.MemoryStore.DeleteGroup(ctx, groupName)
 }
 
 func (s *fullSaveStore) DeleteGroupInlinePolicy(ctx context.Context, groupName, policyName string) error {
@@ -179,4 +187,30 @@ func TestIamGrpc_PutConfigurationWhenStoredGroupsCannotBeRead(t *testing.T) {
 	_, err = store.GetGroup(context.Background(), "eng")
 	require.NoError(t, err)
 	require.Equal(t, []string{"rw"}, store.inline(t, "ops"))
+}
+
+func TestIamGrpc_PutConfigurationReportsAGroupThatStaysUncleared(t *testing.T) {
+	store, put := newFullSaveTest(t)
+	devs := &iam_pb.Group{Name: "devs", Members: []string{"alice"}}
+	store.addPolicy(t, "devs", "old")
+	store.policyErr, store.deleteErr = errors.New("write refused"), errors.New("delete refused")
+
+	err := put(devs)
+	require.ErrorIs(t, err, store.policyErr)
+	require.ErrorIs(t, err, store.deleteErr)
+	require.ErrorContains(t, err, "delete group devs before the name is used")
+
+	// Deleting the group, as the error says, lets the next save finish.
+	store.policyErr, store.deleteErr = nil, nil
+	require.NoError(t, put())
+	require.NoError(t, put(devs))
+	require.Empty(t, store.inline(t, "devs"))
+
+	// A group that is gone already needs no further cleanup.
+	require.NoError(t, put())
+	store.addPolicy(t, "devs", "old")
+	store.policyErr, store.deleteErr = errors.New("write refused"), credential.ErrGroupNotFound
+	err = put(devs)
+	require.ErrorIs(t, err, store.policyErr)
+	require.NotErrorIs(t, err, store.deleteErr)
 }
