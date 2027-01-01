@@ -3205,10 +3205,6 @@ func (s3a *S3ApiServer) copyCrossEncryptionChunk(chunk *filer_pb.FileChunk, sour
 
 	} else if chunk.GetSseType() == filer_pb.SSEType_SSE_KMS {
 		// Decrypt SSE-KMS source
-		if len(chunk.GetSseMetadata()) == 0 {
-			return nil, fmt.Errorf("SSE-KMS chunk missing per-chunk metadata")
-		}
-
 		sourceSSEKey, err := resolveChunkSSEKMSKey(chunk, sourceEntrySSEKey)
 		if err != nil {
 			return nil, fmt.Errorf("failed to deserialize SSE-KMS metadata: %w", err)

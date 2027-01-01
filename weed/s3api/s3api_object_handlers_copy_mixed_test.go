@@ -40,15 +40,20 @@ func TestCopyEncryptsPlainChunksOfEncryptedSource(t *testing.T) {
 	for name, tt := range map[string]struct {
 		source, sourceKey, target, read setup
 		sseType                         filer_pb.SSEType
+		keyOnEntryOnly                  bool // as in objects of old versions
 	}{
-		"SSE-KMS, same key":  {underKMS(kmsKey.KeyID), none, underKMS(kmsKey.KeyID), none, filer_pb.SSEType_SSE_KMS},
-		"SSE-KMS, other key": {underKMS(kmsKey.KeyID), none, underKMS(otherKMSKey.KeyID), none, filer_pb.SSEType_SSE_KMS},
-		"SSE-C, same key":    {customer(1), sourceKey, customer(1), customer(1), filer_pb.SSEType_SSE_C},
-		"SSE-C, other key":   {customer(1), sourceKey, customer(2), customer(2), filer_pb.SSEType_SSE_C},
-		"SSE-S3":             {underS3, none, underS3, none, filer_pb.SSEType_SSE_S3},
-		"SSE-C to SSE-KMS":   {customer(1), sourceKey, underKMS(kmsKey.KeyID), none, filer_pb.SSEType_SSE_KMS},
+		"SSE-KMS, same key":  {underKMS(kmsKey.KeyID), none, underKMS(kmsKey.KeyID), none, filer_pb.SSEType_SSE_KMS, false},
+		"SSE-KMS, other key": {underKMS(kmsKey.KeyID), none, underKMS(otherKMSKey.KeyID), none, filer_pb.SSEType_SSE_KMS, false},
+		"SSE-KMS, old":       {underKMS(kmsKey.KeyID), none, underKMS(otherKMSKey.KeyID), none, filer_pb.SSEType_SSE_KMS, true},
+		"SSE-C, same key":    {customer(1), sourceKey, customer(1), customer(1), filer_pb.SSEType_SSE_C, false},
+		"SSE-C, other key":   {customer(1), sourceKey, customer(2), customer(2), filer_pb.SSEType_SSE_C, false},
+		"SSE-S3":             {underS3, none, underS3, none, filer_pb.SSEType_SSE_S3, false},
+		"SSE-C to SSE-KMS":   {customer(1), sourceKey, underKMS(kmsKey.KeyID), none, filer_pb.SSEType_SSE_KMS, false},
 	} {
 		for _, encryptedChunks := range []int{1, 2} {
+			if tt.keyOnEntryOnly && encryptedChunks > 1 {
+				continue // the key of the entry holds the IV of one chunk
+			}
 			for _, target := range []string{"dst", "src"} {
 				t.Run(fmt.Sprintf("%s, %d encrypted chunks, to %s", name, encryptedChunks, target), func(t *testing.T) {
 					m := newSSES3MultipartTest(t)
@@ -90,6 +95,13 @@ func TestCopyEncryptsPlainChunksOfEncryptedSource(t *testing.T) {
 					}
 					w := send(m.s3a.CopyObjectHandler, http.MethodPut, "src", from("file"), tt.source)
 					require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+					if tt.keyOnEntryOnly {
+						m.filer.mu.Lock()
+						src := m.filer.entries["/buckets/b/src"]
+						require.NotEmpty(t, src.Extended[s3_constants.SeaweedFSSSEKMSKey])
+						src.Chunks[0].SseMetadata = nil
+						m.filer.mu.Unlock()
+					}
 					add("src")
 					add("src")
 
