@@ -1083,11 +1083,25 @@ impl VolumeGrpcService {
     }
 }
 
+/// The .dat of a tier-down until it is renamed into place. Dropping removes what
+/// a failed download left.
+struct StagedDat(String);
+
+impl Drop for StagedDat {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_file(&self.0)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!("could not remove the incomplete download {}: {}", self.0, e);
+        }
+    }
+}
+
 /// Keeps `vid` in `tier_moves_in_flight` for one tier move, including the
 /// transfer the handler spawns. Dropping releases the claim; the handlers drop
 /// it before sending the result, which can wait on a slow reader. A copy of
 /// the volume refuses while the claim is held, and the claim refuses while a
-/// copy is in flight: a failed tier-down removes the .dat a copy would own.
+/// copy is in flight: a tier-down replaces the .dat a copy would own.
 struct TierMoveClaim {
     state: Arc<VolumeServerState>,
     vid: VolumeId,
@@ -5420,15 +5434,16 @@ impl VolumeServer for VolumeGrpcService {
                 )));
             }
 
-            // Check if the dat file already exists locally (matches Go's DataBackend DiskFile check)
-            let dat_path = vol.dat_path();
-            if std::path::Path::new(&dat_path).exists() {
+            // A .dat file beside a tiered volume is not its data: a crash or
+            // the upload left it there.
+            if vol.remote_dat_file().is_none() && vol.has_data_backend() {
                 return Err(Status::failed_precondition(format!(
                     "volume {} is already on local disk",
                     vid
                 )));
             }
 
+            let dat_path = vol.dat_path();
             let remote_modified_secs = vol
                 .volume_info()
                 .files
@@ -5462,8 +5477,7 @@ impl VolumeServer for VolumeGrpcService {
         tokio::spawn(async move {
             let result: Result<(), Status> = async {
                 // Nothing below is worth doing for a caller that has already
-                // gone, and the download would overwrite a .dat path the volume
-                // still reports as absent.
+                // gone.
                 if tx.is_closed() {
                     return Err(Status::cancelled(format!(
                         "volume {} tier move from remote cancelled by caller",
@@ -5471,12 +5485,14 @@ impl VolumeServer for VolumeGrpcService {
                     )));
                 }
 
-                // Download the .dat file from S3 with progress
+                // Download beside the .dat: a file left by a crash or kept by the
+                // upload is only replaced by a complete one.
+                let staged = StagedDat(format!("{dat_path}.tmp"));
                 let tx_progress = tx.clone();
                 let mut last_report = std::time::Instant::now();
                 let storage_name_clone = storage_name.clone();
                 let _size = backend
-                    .download_file(&dat_path, &storage_key, move |processed, percentage| {
+                    .download_file(&staged.0, &storage_key, move |processed, percentage| {
                         // Checked on every part, not only where progress is
                         // reported: the report is rate-limited to one a second,
                         // so its result alone would miss a caller that left in
@@ -5511,23 +5527,6 @@ impl VolumeServer for VolumeGrpcService {
                     })
                     .await
                     .map_err(|e| {
-                        // download_file pre-allocates the destination to the
-                        // object's full size, so an aborted download leaves a
-                        // .dat that is the right length and the wrong content.
-                        // It has to go: this handler refuses to run at all when
-                        // a local .dat exists, so leaving one wedges every
-                        // retry on "already on local disk", and a restart would
-                        // load the sparse file as the volume's data.
-                        if let Err(rm) = std::fs::remove_file(&dat_path)
-                            && rm.kind() != std::io::ErrorKind::NotFound
-                        {
-                            tracing::warn!(
-                                "volume {} could not remove the incomplete download {}: {}",
-                                vid,
-                                dat_path,
-                                rm
-                            );
-                        }
                         crate::server::status_with_context(
                             &format!("backend {} copy file {}", storage_name_clone, dat_path),
                             e.into(),
@@ -5539,14 +5538,14 @@ impl VolumeServer for VolumeGrpcService {
                 if remote_modified_secs > 0 {
                     let modified_ts_ns =
                         (remote_modified_secs as i64).saturating_mul(1_000_000_000);
-                    if let Err(e) = set_file_mtime(&dat_path, modified_ts_ns) {
+                    if let Err(e) = set_file_mtime(&staged.0, modified_ts_ns) {
                         tracing::warn!(
                             "volume {} restore data file {} modified time: {}",
                             vid,
                             dat_path,
                             e
                         );
-                    } else if let Ok(dat_file) = tokio::fs::File::open(&dat_path).await {
+                    } else if let Ok(dat_file) = tokio::fs::File::open(&staged.0).await {
                         // Persist the restored mtime past the download's content fsync;
                         // best-effort, only TTL accuracy depends on it surviving a crash.
                         if let Err(e) = dat_file.sync_all().await {
@@ -5558,15 +5557,6 @@ impl VolumeServer for VolumeGrpcService {
                             );
                         }
                     }
-                }
-
-                // fsync the directory so the freshly downloaded .dat is durably linked
-                // before we rewrite the .vif and (later) delete the shared remote object.
-                if let Err(e) = crate::storage::volume::fsync_dir(&dat_path) {
-                    return Err(Status::internal(format!(
-                        "volume {} fsync dir for {}: {}",
-                        vid, dat_path, e
-                    )));
                 }
 
                 // Trim the remote reference, persist the .vif, and swap to the local
@@ -5617,6 +5607,18 @@ impl VolumeServer for VolumeGrpcService {
                             vid
                         )));
                     }
+
+                    // Put the .dat in place and fsync the directory, so that it is
+                    // durably linked before we rewrite the .vif and (later) delete
+                    // the shared remote object.
+                    std::fs::rename(&staged.0, &dat_path)
+                        .and_then(|()| crate::storage::volume::fsync_dir(&dat_path))
+                        .map_err(|e| {
+                            Status::internal(format!(
+                                "volume {} put {} in place: {}",
+                                vid, dat_path, e
+                            ))
+                        })?;
 
                     // Snapshot the remote reference before dropping it: the
                     // refresh it triggers can fail, and a half-applied transition
@@ -11248,12 +11250,8 @@ mod tests {
             .remove("s3.tier_progress_abort");
     }
 
-    // An abandoned tier-down must leave the volume exactly as it found it. The
-    // partial .dat matters most: download_file pre-allocates the destination to
-    // the object's full size, this handler refuses to run while a local .dat
-    // exists, and a restart would load that file as the volume's data -- so a
-    // leftover wedges every retry on "already on local disk" and corrupts the
-    // volume on the way.
+    // An abandoned tier-down must leave the volume exactly as it found it,
+    // without the partial download.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn test_tier_move_from_remote_cancelled_leaves_the_volume_untouched() {
         let (service, tmp, shutdown_tx, _dat_bytes, _super_block_size, delete_count) =
@@ -11283,6 +11281,7 @@ mod tests {
                 "abandoned tier-down left a local .dat behind"
             );
         }
+        assert!(!std::path::Path::new(&format!("{dat_path}.tmp")).exists());
 
         {
             let store = service.state.store.read().unwrap();
@@ -11304,6 +11303,110 @@ mod tests {
             .write()
             .unwrap()
             .remove("s3.tier_down_cancel");
+    }
+
+    // A crash during a tier-down, or an upload that kept the local file, leaves
+    // a .dat beside a volume that still reads the remote object.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_tier_move_from_remote_replaces_a_leftover_dat() {
+        let (service, tmp, shutdown_tx, dat_bytes, _super_block_size, delete_count) =
+            make_remote_only_service("tier_down_leftover");
+        let dat_path = format!("{}/1.dat", tmp.path().to_str().unwrap());
+        // as long as the object, with a hole where the last parts belong
+        let mut partial = vec![0u8; dat_bytes.len()];
+        partial[..8].copy_from_slice(&dat_bytes[..8]);
+        std::fs::write(&dat_path, &partial).unwrap();
+
+        let mut stream = service
+            .volume_tier_move_dat_from_remote(Request::new(
+                volume_server_pb::VolumeTierMoveDatFromRemoteRequest {
+                    volume_id: 1,
+                    collection: String::new(),
+                    keep_remote_dat_file: true,
+                },
+            ))
+            .await
+            .expect("a leftover .dat must not pass for the downloaded volume")
+            .into_inner();
+        while let Some(message) = stream.next().await {
+            message.unwrap();
+        }
+
+        assert_eq!(std::fs::read(&dat_path).unwrap(), dat_bytes);
+        assert!(!std::path::Path::new(&format!("{dat_path}.tmp")).exists());
+        {
+            let store = service.state.store.read().unwrap();
+            let (_, vol) = store.find_volume(VolumeId(1)).unwrap();
+            assert!(!vol.has_remote_file());
+        }
+        assert_eq!(delete_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // now it is local, and a second download is refused
+        let err = service
+            .volume_tier_move_dat_from_remote(Request::new(
+                volume_server_pb::VolumeTierMoveDatFromRemoteRequest {
+                    volume_id: 1,
+                    collection: String::new(),
+                    keep_remote_dat_file: true,
+                },
+            ))
+            .await
+            .err()
+            .expect("a local volume was downloaded again");
+        assert!(err.message().contains("already on local disk"), "{err:?}");
+
+        let _ = shutdown_tx.send(());
+        global_s3_tier_registry()
+            .write()
+            .unwrap()
+            .remove("s3.tier_down_leftover");
+    }
+
+    // The file that an upload kept can be the last good copy when the object is gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_failed_tier_move_from_remote_keeps_a_leftover_dat() {
+        let (service, tmp, shutdown_tx, dat_bytes, _super_block_size, _delete_count) =
+            make_remote_only_service("tier_down_kept");
+        let (endpoint, missing_shutdown_tx) = spawn_s3_not_found_server();
+        global_s3_tier_registry().write().unwrap().register(
+            "s3.tier_down_kept".to_string(),
+            S3TierBackend::new(&S3TierConfig {
+                access_key: "access".to_string(),
+                secret_key: "secret".to_string(),
+                region: "us-east-1".to_string(),
+                bucket: "bucket-a".to_string(),
+                endpoint,
+                storage_class: "STANDARD".to_string(),
+                force_path_style: true,
+            }),
+        );
+        let dat_path = format!("{}/1.dat", tmp.path().to_str().unwrap());
+        std::fs::write(&dat_path, &dat_bytes).unwrap();
+
+        let mut stream = service
+            .volume_tier_move_dat_from_remote(Request::new(
+                volume_server_pb::VolumeTierMoveDatFromRemoteRequest {
+                    volume_id: 1,
+                    collection: String::new(),
+                    keep_remote_dat_file: false,
+                },
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        stream
+            .next()
+            .await
+            .expect("the stream must carry the failure")
+            .expect_err("a missing remote object must fail the tier-down");
+        assert_eq!(std::fs::read(&dat_path).unwrap(), dat_bytes);
+
+        let _ = shutdown_tx.send(());
+        let _ = missing_shutdown_tx.send(());
+        global_s3_tier_registry()
+            .write()
+            .unwrap()
+            .remove("s3.tier_down_kept");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
