@@ -125,17 +125,41 @@ func SpoolReader(r io.Reader, memoryLimit, maxBytes int64) (ra io.ReaderAt, n in
 	return f, n, cleanup, nil
 }
 
-// CheckZipLimits enforces the member-count and total-size caps on an opened archive.
-func CheckZipLimits(zr *zip.Reader) error {
+// OpenZip opens an archive of size bytes that is within the limits. Its entries
+// are counted first: archive/zip keeps all that an archive has or claims to have.
+func OpenZip(ra io.ReaderAt, size int64) (*zip.Reader, error) {
+	if err := walkZipDirectory(&archiveSource{ra: ra, left: archiveMaxDirectoryBytes}, size, nil); err != nil {
+		return nil, fmt.Errorf("zip archive: %w", err)
+	}
+	source := &archiveSource{ra: ra, left: archiveMaxDirectoryBytes}
+	zr, err := zip.NewReader(source, size)
+	if err != nil {
+		return nil, err
+	}
+	source.opened = true
+	if err := CheckZipLimits(zr, size); err != nil {
+		return nil, err
+	}
+	return zr, nil
+}
+
+// CheckZipLimits enforces the member-count and total-size caps on an opened
+// archive of archiveSize bytes. Members do not share data, so together they are
+// not larger than the archive either.
+func CheckZipLimits(zr *zip.Reader, archiveSize int64) error {
 	if len(zr.File) > ZipExtractMaxMembers {
 		return fmt.Errorf("zip archive has %d members, limit %d", len(zr.File), ZipExtractMaxMembers)
 	}
-	var total uint64
+	var total, compressed uint64
 	for _, f := range zr.File {
 		if f.UncompressedSize64 > uint64(ZipExtractMaxBytes)-total {
 			return fmt.Errorf("zip archive uncompressed size exceeds %d bytes", ZipExtractMaxBytes)
 		}
 		total += f.UncompressedSize64
+		if f.CompressedSize64 > uint64(archiveSize)-compressed {
+			return fmt.Errorf("zip archive of %d bytes has members that are larger", archiveSize)
+		}
+		compressed += f.CompressedSize64
 	}
 	return nil
 }
@@ -162,7 +186,7 @@ func IsTarArchive(ctx context.Context, ra io.ReaderAt, size int64) bool {
 	_, err := tar.NewReader(contextReader{ctx, capped}).Next()
 	if err == io.EOF && size > 0 {
 		// Zeros are an empty tar, unless a zip follows them.
-		_, zipErr := zip.NewReader(ra, size)
+		_, _, zipErr := readZipEnd(ra, size)
 		return zipErr != nil
 	}
 	return err == nil
