@@ -263,12 +263,17 @@ func (fs *FilerServer) checkPermissions(ctx context.Context, r *http.Request, fi
 // a directory, a file above it. Each goes by the rule of its own path.
 func (fs *FilerServer) wormEnforcedForEntry(ctx context.Context, fullPath string, kept keptEntry) (bool, error) {
 	conf := fs.filer.FilerConf.Snapshot()
-	from, found := conf.WormFrom(fullPath)
+	from, found := conf.WormFrom(util.Join(fullPath))
 	if !found {
 		return false, nil
 	}
-	for p := fullPath; len(p) >= from && p != "/" && p != ""; p, _ = util.FullPath(p).DirAndName() {
-		if !conf.MatchStorageRule(p).GetWorm() {
+	for p := fullPath; p != "/" && p != ""; p, _ = util.FullPath(p).DirAndName() {
+		// Rules match by prefix, and go by the one spelling of a path.
+		rulePath := util.Join(p)
+		if len(rulePath) < from {
+			break
+		}
+		if !conf.MatchStorageRule(rulePath).GetWorm() {
 			continue
 		}
 		entry, err := fs.findEntryAtOwner(ctx, util.FullPath(p))
@@ -289,8 +294,8 @@ func (fs *FilerServer) checkNotWriteOnce(ctx context.Context, path util.FullPath
 	return fs.checkNotKept(ctx, path, subtree, keptWriteOnce)
 }
 
+// checkNotKept looks at the entry that the store has at path, as it is spelled.
 func (fs *FilerServer) checkNotKept(ctx context.Context, path util.FullPath, subtree bool, kept keptEntry) error {
-	path = util.JoinPath(string(path)) // rules match by prefix
 	enforced, err := fs.wormEnforcedForEntry(ctx, string(path), kept)
 	if err == nil && !enforced && subtree {
 		enforced, err = fs.wormEnforcedUnder(ctx, path, kept)
@@ -304,13 +309,24 @@ func (fs *FilerServer) checkNotKept(ctx context.Context, path util.FullPath, sub
 	return nil
 }
 
+// checkEventNotKept is checkNotKept for a change that is announced: the store may
+// have another entry where path is not clean, but the event is taken for one of the
+// entry with the clean path.
+func (fs *FilerServer) checkEventNotKept(ctx context.Context, path util.FullPath, subtree bool, kept keptEntry) error {
+	err := fs.checkNotKept(ctx, path, subtree, kept)
+	if err == nil && !path.IsClean() {
+		err = fs.checkNotKept(ctx, util.JoinPath(string(path)), subtree, kept)
+	}
+	return err
+}
+
 // checkRenameWriteOnce is checkNotWriteOnce for what a rename of source moves
 // and for what it replaces.
 func (fs *FilerServer) checkRenameWriteOnce(ctx context.Context, source *filer.Entry, target util.FullPath, kept keptEntry) error {
-	if err := fs.checkNotKept(ctx, source.FullPath, source.IsDirectory(), kept); err != nil {
+	if err := fs.checkEventNotKept(ctx, source.FullPath, source.IsDirectory(), kept); err != nil {
 		return err
 	}
-	return fs.checkNotKept(ctx, target, false, kept)
+	return fs.checkEventNotKept(ctx, target, false, kept)
 }
 
 // wormEnforcedUnder reports whether any entry below dir is write-once. Only
@@ -318,7 +334,7 @@ func (fs *FilerServer) checkRenameWriteOnce(ctx context.Context, source *filer.E
 func (fs *FilerServer) wormEnforcedUnder(ctx context.Context, dir util.FullPath, kept keptEntry) (bool, error) {
 	conf := fs.filer.FilerConf.Snapshot()
 	return fs.anyEntryUnder(ctx, dir, func(dir util.FullPath) bool {
-		return conf.IntersectsWorm(string(dir))
+		return conf.IntersectsWorm(util.Join(string(dir)))
 	}, func(entry *filer.Entry) bool {
 		return kept(conf, entry)
 	})

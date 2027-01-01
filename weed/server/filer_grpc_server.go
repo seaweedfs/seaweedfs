@@ -975,7 +975,8 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 	}
 
 	if i, err := fs.checkMutationsWriteOnce(ctx, req); errors.Is(err, errStoredWriteOnce) {
-		return failedMutation(i, err), nil
+		resp = failedMutation(i, err)
+		return resp, nil
 	} else if err != nil {
 		record = false // as a failed lookup above
 		return nil, err
@@ -1255,6 +1256,9 @@ func (fs *FilerServer) patchEntryInTransaction(ctx context.Context, m *filer_pb.
 		}
 		if entry == nil {
 			return nil
+		}
+		if err := fs.checkPatchWriteOnce(entry, m, fromOtherCluster); err != nil {
+			return err
 		}
 		patched := patchedEntry(entry, m)
 		stamp = fs.filer.StampEntryCommitTsNs(patched)
@@ -1721,6 +1725,9 @@ func (fs *FilerServer) applyObjectMutation(ctx context.Context, m *filer_pb.Obje
 				}
 				return nil
 			})
+			return nil, err
+		}
+		if err := fs.checkPatchWriteOnce(oldEntry, m, fromOtherCluster); err != nil {
 			return nil, err
 		}
 		newEntry := patchedEntry(oldEntry, m)

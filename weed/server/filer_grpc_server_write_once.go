@@ -15,18 +15,16 @@ import (
 type keptEntry func(rules filer.StorageRules, entry *filer.Entry) bool
 
 func keptWriteOnce(rules filer.StorageRules, entry *filer.Entry) bool {
-	return rules.WormEnforced(string(entry.FullPath), entry.WORMEnforcedAtTsNs)
+	return rules.WormEnforced(util.Join(string(entry.FullPath)), entry.WORMEnforcedAtTsNs)
 }
 
 // keptReadOnly is keptWriteOnce for files that were made read-only, which is what
 // commits them. An S3 retention leaves the same stamp on an object that stays
 // writable, and its end and its bypass are for the gateway to know. A directory
-// counts only for the object it may hold.
+// counts only for the object it may be, which can be empty.
 func keptReadOnly(rules filer.StorageRules, entry *filer.Entry) bool {
-	if entry.IsDirectory() && len(entry.GetChunks()) == 0 && len(entry.Content) == 0 && entry.Remote == nil {
-		return false
-	}
-	return entry.Mode.Perm()&0222 == 0 && keptWriteOnce(rules, entry)
+	return entry.Mode.Perm()&0222 == 0 && keptWriteOnce(rules, entry) &&
+		(!entry.IsDirectory() || entry.ToProtoEntry().IsDirectoryKeyObject())
 }
 
 // errStoredWriteOnce is read only to clients, like a path whose rule says so.
@@ -39,9 +37,9 @@ func (fs *FilerServer) checkStoreWriteOnce(ctx context.Context, entry *filer.Ent
 	if fromOtherCluster {
 		return nil // a replica follows its source
 	}
-	path := util.JoinPath(string(entry.FullPath))
-	err := fs.checkNotKept(ctx, path, false, func(rules filer.StorageRules, existing *filer.Entry) bool {
-		return keptReadOnly(rules, existing) && (existing.FullPath != path || existing.WORMEnforcedAtTsNs != entry.WORMEnforcedAtTsNs)
+	path := util.Join(string(entry.FullPath))
+	err := fs.checkEventNotKept(ctx, entry.FullPath, false, func(rules filer.StorageRules, existing *filer.Entry) bool {
+		return keptReadOnly(rules, existing) && (util.Join(string(existing.FullPath)) != path || existing.WORMEnforcedAtTsNs != entry.WORMEnforcedAtTsNs)
 	})
 	if errors.Is(err, ErrWormEnforced) {
 		return errStoredWriteOnce
@@ -66,6 +64,22 @@ func (fs *FilerServer) checkDeleteWriteOnce(ctx context.Context, path util.FullP
 	return writeOnceStatus(fs.checkNotKept(ctx, path, recursive, keptReadOnly))
 }
 
+// patchChangesWriteOnce tells whether the PATCH_EXTENDED m changes the content of
+// the write-once file existing, or takes its stamp back.
+func patchChangesWriteOnce(rules filer.StorageRules, existing *filer.Entry, m *filer_pb.ObjectMutation) bool {
+	return (m.SetContent && !bytes.Equal(existing.Content, m.Content) ||
+		m.WormEnforcedAtTsNs != 0 && m.WormEnforcedAtTsNs < existing.WORMEnforcedAtTsNs) && keptReadOnly(rules, existing)
+}
+
+// checkPatchWriteOnce checks the entry that the patch was read for: it can have
+// become write-once on another filer since checkMutationsWriteOnce.
+func (fs *FilerServer) checkPatchWriteOnce(existing *filer.Entry, m *filer_pb.ObjectMutation, fromOtherCluster bool) error {
+	if !fromOtherCluster && patchChangesWriteOnce(fs.filer.FilerConf.Snapshot(), existing, m) {
+		return errStoredWriteOnce
+	}
+	return nil
+}
+
 // checkMutationsWriteOnce checks the mutations of a transaction before the first
 // one is applied. It returns the index of the one that is refused.
 func (fs *FilerServer) checkMutationsWriteOnce(ctx context.Context, req *filer_pb.ObjectTransactionRequest) (int, error) {
@@ -78,10 +92,10 @@ func (fs *FilerServer) checkMutationsWriteOnce(ctx context.Context, req *filer_p
 		case m.Type == filer_pb.ObjectMutation_PUT && m.Entry != nil:
 			err = fs.checkStoreWriteOnce(ctx, filer.FromPbEntry(m.Directory, m.Entry), false)
 		case m.Type == filer_pb.ObjectMutation_DELETE:
-			err = fs.checkNotKept(ctx, mutationPath(m), m.IsRecursive, keptReadOnly)
-		case m.Type == filer_pb.ObjectMutation_PATCH_EXTENDED && m.SetContent:
-			err = fs.checkNotKept(ctx, mutationPath(m), false, func(rules filer.StorageRules, existing *filer.Entry) bool {
-				return keptReadOnly(rules, existing) && !bytes.Equal(existing.Content, m.Content)
+			err = fs.checkEventNotKept(ctx, util.NewFullPath(m.Directory, m.Name), m.IsRecursive, keptReadOnly)
+		case m.Type == filer_pb.ObjectMutation_PATCH_EXTENDED:
+			err = fs.checkEventNotKept(ctx, util.NewFullPath(m.Directory, m.Name), false, func(rules filer.StorageRules, existing *filer.Entry) bool {
+				return patchChangesWriteOnce(rules, existing, m)
 			})
 		}
 		if errors.Is(err, ErrWormEnforced) {
