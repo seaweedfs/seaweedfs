@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -156,10 +157,19 @@ func TestPublicReadLoadsBucketPolicy(t *testing.T) {
 		return s3a.authorizeAnonymousBucketList(policyLoadRequest(http.MethodGet, policyLoadBucket, "key", ""), policyLoadBucket)
 	}
 
+	missingKey := func() int {
+		rr := httptest.NewRecorder()
+		r := policyLoadRequest(http.MethodGet, policyLoadBucket, "key", "")
+		s3a.writeAnonymousAwareNotFound(rr, r.WithContext(context.WithValue(r.Context(), anonymousObjectReadContextKey{}, true)), policyLoadBucket, s3err.ErrNoSuchKey)
+		return rr.Code
+	}
+
 	filer.failLookups(status.Error(codes.Unavailable, "filer is away"))
 	assert.Equal(t, http.StatusInternalServerError, list())
 	assert.Equal(t, s3err.ErrInternalError, probe())
+	assert.Equal(t, http.StatusInternalServerError, missingKey())
 	filer.failLookups(nil)
 	assert.Equal(t, s3err.ErrAccessDenied, probe(), "the first to ask for the bucket")
 	assert.Equal(t, http.StatusForbidden, list())
+	assert.Equal(t, http.StatusForbidden, missingKey())
 }

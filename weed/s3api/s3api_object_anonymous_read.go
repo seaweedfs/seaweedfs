@@ -249,10 +249,16 @@ func (s3a *S3ApiServer) authorizeAnonymousBucketList(r *http.Request, bucket str
 // reaches the wire when the bucket is anonymously listable. The denial is
 // refined like Auth's, so a malformed bucket name answers InvalidBucketName.
 func (s3a *S3ApiServer) writeAnonymousAwareNotFound(w http.ResponseWriter, r *http.Request, bucket string, code s3err.ErrorCode) {
-	if isAnonymousObjectRead(r) && s3a.authorizeAnonymousBucketList(r, bucket) != s3err.ErrNone {
-		identity, _ := s3_constants.GetIdentityFromContext(r).(*Identity)
-		s3err.WriteErrorResponse(w, r, s3a.iam.refineDenialForBucketName(r, identity, s3err.ErrAccessDenied))
-		return
+	if isAnonymousObjectRead(r) {
+		switch s3a.authorizeAnonymousBucketList(r, bucket) {
+		case s3err.ErrNone:
+		case s3err.ErrInternalError:
+			// As for a key that exists, when the policy cannot be read.
+			code = s3err.ErrInternalError
+		default:
+			identity, _ := s3_constants.GetIdentityFromContext(r).(*Identity)
+			code = s3a.iam.refineDenialForBucketName(r, identity, s3err.ErrAccessDenied)
+		}
 	}
 	s3err.WriteErrorResponse(w, r, code)
 }
