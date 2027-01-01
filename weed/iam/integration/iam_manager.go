@@ -1759,14 +1759,21 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 	}
 
 	// Create evaluation context
+	var err error
+	sessionOwners := m.sessionOwners(sessionInfo, request.Principal, sessionRole)
+	if sessionInfo == nil {
+		if sessionOwners, err = m.SessionOwners(ctx, nil, request.Principal); err != nil {
+			return false, err
+		}
+	}
 	evalCtx := &policy.EvaluationContext{
 		Principal:      request.Principal,
 		Action:         request.Action,
 		Resource:       request.Resource,
 		RequestContext: request.RequestContext,
 		OriginalGrants: request.OriginalGrants,
+		SessionOwners:  sessionOwners,
 	}
-	evalCtx.SessionOwners = m.sessionOwners(sessionInfo, request.Principal)
 
 	// Ensure RequestContext exists and populate with principal info
 	if evalCtx.RequestContext == nil {
@@ -1800,7 +1807,6 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 	}
 
 	var baseResult *policy.EvaluationResult
-	var err error
 	// hasManagedSubject is true once we've resolved the principal to a registered
 	// IAM user or role (or the caller has supplied PolicyNames directly). For a
 	// managed subject, "no matching statement" must deny — the DefaultEffect=Allow
@@ -1932,13 +1938,37 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 	return true, nil
 }
 
-// sessionOwners returns the ARNs of the role or the user that a request is made for.
+// SessionOwners returns the ARNs of the role or the user that a request is made for.
 // The principal of an OIDC token that is used as it is, without a session, is its role.
-func (m *IAMManager) sessionOwners(session *sts.SessionInfo, principal string) []string {
-	if session == nil {
-		return m.stsService.RoleARNs(principal)
+func (m *IAMManager) SessionOwners(ctx context.Context, session *sts.SessionInfo, principal string) ([]string, error) {
+	// Claim-based sessions, and others without a role, do not depend on the role store.
+	if len(m.sessionOwners(session, principal, nil)) == 0 {
+		return nil, nil
 	}
-	return m.stsService.SessionOwners(session)
+	rolePrincipal := principal
+	if session != nil {
+		rolePrincipal = session.RoleArn
+	}
+	role, err := m.roleOfPrincipal(ctx, rolePrincipal)
+	if err != nil {
+		return nil, err
+	}
+	return m.sessionOwners(session, principal, role), nil
+}
+
+// sessionOwners is SessionOwners for a request whose role was read already, nil if there
+// is none. The ARN that a role is stored with can name any account, and is one of its names.
+func (m *IAMManager) sessionOwners(session *sts.SessionInfo, principal string, role *RoleDefinition) []string {
+	var owners []string
+	if session == nil {
+		owners = m.stsService.RoleARNs(principal)
+	} else {
+		owners = m.stsService.SessionOwners(session)
+	}
+	if len(owners) > 0 && role != nil && role.RoleArn != "" && !slices.Contains(owners, role.RoleArn) {
+		owners = append(owners, role.RoleArn)
+	}
+	return owners
 }
 
 // setPrincipalContext fills the principal's identity keys (e.g. ${aws:username})
@@ -2043,7 +2073,7 @@ func (m *IAMManager) IsPrincipalActionExplicitlyDenied(ctx context.Context, prin
 		Resource:       resource,
 		RequestContext: requestContext,
 		OriginalGrants: originalGrants,
-		SessionOwners:  m.sessionOwners(sessionInfo, principal),
+		SessionOwners:  m.sessionOwners(sessionInfo, principal, role),
 	}
 
 	// Base policies: the caller's attached identity policies, or for a chained

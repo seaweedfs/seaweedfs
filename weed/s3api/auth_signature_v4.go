@@ -585,8 +585,13 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 			claims["is_admin"] = true
 		}
 	}
-	if integration, ok := iam.iamIntegration.(*S3IAMIntegration); ok {
-		claims[s3_constants.SessionOwnersClaim] = integration.stsService.SessionOwners(sessionInfo)
+	if integration, ok := iam.iamIntegration.(*S3IAMIntegration); ok && integration.iamManager != nil {
+		owners, err := integration.iamManager.SessionOwners(ctx, sessionInfo, sessionInfo.Principal)
+		if err != nil {
+			glog.Errorf("STS session %s: %v", sessionInfo.SessionId, err)
+			return nil, nil, s3err.ErrInternalError
+		}
+		claims[s3_constants.SessionOwnersClaim] = owners
 	}
 	// The session's user is the one it was issued to, never a claim the
 	// identity provider forwarded.
