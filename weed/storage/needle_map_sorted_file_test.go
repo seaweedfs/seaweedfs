@@ -25,7 +25,10 @@ func TestSortedFileNeedleMap_DeleteAppendsTombstone(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create idx: %v", err)
 	}
-	writer := NewCompactNeedleMap(idxFile)
+	writer, err := NewCompactNeedleMap(idxFile)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for i := 0; i < putCount; i++ {
 		key := Uint64ToNeedleId(uint64(i + 1))
 		off := Uint32ToOffset(uint32((i + 1) * 8))

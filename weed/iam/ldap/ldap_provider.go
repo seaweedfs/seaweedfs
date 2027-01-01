@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"net"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -51,7 +52,7 @@ type LDAPConfig struct {
 	// InsecureSkipVerify skips TLS certificate verification
 	InsecureSkipVerify bool `json:"insecureSkipVerify,omitempty"`
 
-	// ConnectionTimeout is the connection timeout
+	// ConnectionTimeout bounds the connect, and the wait for each answer
 	ConnectionTimeout time.Duration `json:"connectionTimeout,omitempty"`
 
 	// PoolSize is the number of connections in the pool (default: 10)
@@ -270,12 +271,18 @@ func (p *LDAPProvider) createConnection() (*ldap.Conn, error) {
 		// LDAP connection
 		conn, err = ldap.DialURL(p.config.Server, ldap.DialWithDialer(dialer))
 		if err == nil && p.config.UseTLS {
+			conn.SetTimeout(p.config.ConnectionTimeout)
 			// StartTLS
 			tlsConfig := &tls.Config{
+				ServerName:         serverName(p.config.Server),
 				InsecureSkipVerify: p.config.InsecureSkipVerify,
 				MinVersion:         tls.VersionTLS12,
 			}
-			if err = conn.StartTLS(tlsConfig); err != nil {
+			// the timeout of the requests does not cover the handshake
+			limit := time.AfterFunc(p.config.ConnectionTimeout, func() { conn.Close() })
+			err = conn.StartTLS(tlsConfig)
+			limit.Stop()
+			if err != nil {
 				conn.Close()
 				return nil, fmt.Errorf("failed to start TLS: %w", err)
 			}
@@ -286,7 +293,18 @@ func (p *LDAPProvider) createConnection() (*ldap.Conn, error) {
 		return nil, fmt.Errorf("failed to connect to LDAP server: %w", err)
 	}
 
+	// by default a request waits for ever
+	conn.SetTimeout(p.config.ConnectionTimeout)
 	return conn, nil
+}
+
+// serverName is the host that the certificate of the server has to name.
+func serverName(server string) string {
+	u, err := url.Parse(server)
+	if err != nil {
+		return ""
+	}
+	return u.Hostname()
 }
 
 // Close closes all connections in the pool
@@ -485,6 +503,9 @@ func (p *LDAPProvider) searchUserGroups(conn *ldap.Conn, userDN string, config *
 
 	result, err := conn.Search(searchRequest)
 	if err != nil {
+		if ldap.IsErrorWithCode(err, ldap.ErrorNetwork) {
+			conn.Close() // timed out, don't return to pool
+		}
 		return nil, err
 	}
 
@@ -542,6 +563,7 @@ func (p *LDAPProvider) GetUserInfo(ctx context.Context, userID string) (*provide
 
 	result, err := conn.Search(searchRequest)
 	if err != nil {
+		conn.Close() // Close on error, don't return to pool
 		return nil, fmt.Errorf("LDAP user search failed: %w", err)
 	}
 

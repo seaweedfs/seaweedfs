@@ -474,6 +474,7 @@ func TestRenameRefusalNamesItsPath(t *testing.T) {
 		{"target exists", rename("/www", "a", "b"), "rpc error: code = AlreadyExists desc = /www/b: " + filer_pb.ErrEntryAlreadyExists.Error(), fuse.Status(syscall.EEXIST)},
 		{"target not empty", rename("/www", "d", "e"), "/www/e is not empty", fuse.Status(syscall.ENOTEMPTY)},
 		{"target not a directory", rename("/www", "d", "e"), "/www/e is not directory", fuse.ENOTDIR},
+		{"write-once", rename("/www", "d", "e"), "rpc error: code = PermissionDenied desc = /www/e: operation not permitted", fuse.EPERM},
 		{"lost reply, source named not found", rename("/www", "404 not found.html", "x.html"), "dir Rename /www/404 not found.html => /www/x.html " + lost, fuse.EIO},
 		{"lost reply, target named after the source", rename("/www", "a", "a not found"), "dir Rename /www/a => /www/a not found " + lost, fuse.EIO},
 		{"lost reply, source named after the target", rename("/www", "e is not empty", "e"), "dir Rename /www/e is not empty => /www/e " + lost, fuse.EIO},

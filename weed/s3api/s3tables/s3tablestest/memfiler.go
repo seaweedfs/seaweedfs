@@ -378,6 +378,11 @@ func (f *MemFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryReque
 	}
 	// The real filer validates ExpectedExtended under the per-path lock; without
 	// it here a lost update would look like a success.
+	for _, clause := range req.GetCondition().GetClauses() {
+		if clause.Kind == filer_pb.WriteCondition_IF_ENTRY_EQUAL && !proto.Equal(existing, clause.ExpectedEntry) {
+			return nil, status.Error(codes.FailedPrecondition, "precondition failed")
+		}
+	}
 	for key, expected := range req.ExpectedExtended {
 		actual := existing.Extended[key]
 		if !bytes.Equal(actual, expected) {

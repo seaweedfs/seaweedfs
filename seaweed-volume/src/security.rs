@@ -8,7 +8,7 @@ pub mod health_check_access;
 pub mod tls;
 
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use jsonwebtoken::errors::ErrorKind;
@@ -408,10 +408,10 @@ impl Guard {
         self.is_write_active
     }
 
-    /// Check if a remote IP is in the whitelist.
-    /// Returns true if write security is inactive (no whitelist and no signing key),
+    /// Check if a host, an address without a port as in `remote_host`, is in the
+    /// whitelist. Returns true if write security is inactive (no whitelist and no signing key),
     /// if the whitelist is empty, or if the IP matches.
-    pub fn check_whitelist(&self, remote_addr: &str) -> bool {
+    pub fn check_whitelist(&self, host: &str) -> bool {
         if !self.is_write_active {
             return true;
         }
@@ -419,10 +419,8 @@ impl Guard {
             return true;
         }
 
-        let host = extract_host(remote_addr);
-
         // Check exact match
-        if self.whitelist_ips.contains(&host) {
+        if self.whitelist_ips.contains(host) {
             return true;
         }
 
@@ -506,31 +504,51 @@ impl Guard {
 // Helpers
 // ============================================================================
 
-/// Extract host from "host:port" or "[::1]:port" format.
-fn extract_host(addr: &str) -> String {
-    // Handle IPv6 with brackets
-    if addr.starts_with('[')
-        && let Some(end) = addr.find(']')
+/// The host of a peer, spelled like Go's `net.TCPAddr` does: an IPv4-mapped
+/// address as IPv4, and a zone by the name of its interface.
+pub fn remote_host(addr: &SocketAddr) -> String {
+    let ip = addr.ip().to_canonical();
+    match addr {
+        SocketAddr::V6(v6) if v6.scope_id() != 0 && ip.is_ipv6() => {
+            format!("{ip}%{}", zone_name(v6.scope_id()))
+        }
+        _ => ip.to_string(),
+    }
+}
+
+fn zone_name(scope_id: u32) -> String {
+    #[cfg(unix)]
     {
-        return addr[1..end].to_string();
+        let mut name = [0 as libc::c_char; libc::IF_NAMESIZE];
+        // SAFETY: name has the IF_NAMESIZE bytes that the call may write, and it
+        // is terminated when the call succeeds.
+        unsafe {
+            if !libc::if_indextoname(scope_id, name.as_mut_ptr()).is_null() {
+                return std::ffi::CStr::from_ptr(name.as_ptr())
+                    .to_string_lossy()
+                    .into_owned();
+            }
+        }
     }
-    // Handle host:port
-    if let Some(pos) = addr.rfind(':') {
-        return addr[..pos].to_string();
-    }
-    addr.to_string()
+    scope_id.to_string()
 }
 
-/// The form in which a remote address is compared. An IPv6 address can have a zone.
+/// An entry in the spelling of remote_host: peers never have an IPv4-mapped
+/// address, and an IPv6 address can have a zone.
 fn canonical_ip(entry: &str) -> Option<String> {
-    match entry.split_once('%') {
-        Some((_, "")) => None,
-        Some((ip, zone)) => Some(format!("{}%{}", ip.parse::<Ipv6Addr>().ok()?, zone)),
-        None => Some(entry.parse::<IpAddr>().ok()?.to_string()),
-    }
+    let (ip, zone) = match entry.split_once('%') {
+        Some((_, "")) => return None,
+        Some((ip, zone)) => (ip.parse::<Ipv6Addr>().ok()?.to_canonical(), Some(zone)),
+        None => (entry.parse::<IpAddr>().ok()?.to_canonical(), None),
+    };
+    Some(match zone {
+        Some(zone) if ip.is_ipv6() => format!("{ip}%{zone}"),
+        _ => ip.to_string(),
+    })
 }
 
-/// Parse CIDR notation "192.168.1.0/24" into (IpAddr, prefix_len).
+/// Parse CIDR notation "192.168.1.0/24" into (IpAddr, prefix_len). A network
+/// of IPv4-mapped addresses is the IPv4 network, as in Go.
 fn parse_cidr(cidr: &str) -> Option<(IpAddr, u8)> {
     let parts: Vec<&str> = cidr.split('/').collect();
     if parts.len() != 2 {
@@ -538,7 +556,10 @@ fn parse_cidr(cidr: &str) -> Option<(IpAddr, u8)> {
     }
     let ip: IpAddr = parts[0].parse().ok()?;
     let prefix: u8 = parts[1].parse().ok()?;
-    Some((ip, prefix))
+    match ip.to_canonical() {
+        v4 @ IpAddr::V4(_) if ip.is_ipv6() && prefix >= 96 => Some((v4, prefix - 96)),
+        _ => Some((ip, prefix)),
+    }
 }
 
 /// Check if an IP is within a CIDR range.
@@ -786,7 +807,7 @@ mod tests {
             &["999.999.999.999", "localhost", "fe80::1%", "10.0.0.1%1"],
         ] {
             let guard = guard(invalid);
-            assert!(!guard.check_whitelist("10.0.0.1:8080"), "{invalid:?}");
+            assert!(!guard.check_whitelist("10.0.0.1"), "{invalid:?}");
             assert!(guard.check_whitelist_entries().is_err(), "{invalid:?}");
         }
         assert!(guard(&[]).check_whitelist_entries().is_ok());
@@ -805,8 +826,10 @@ mod tests {
             (" 10.0.0.1 ", "10.0.0.1:1"),
             ("::1", "[::1]:1"),
             ("2001:DB8:0::1", "[2001:db8::1]:1"),
-            ("::ffff:10.0.0.1", "[::ffff:10.0.0.1]:1"),
-            ("fe80::1%7", "[fe80::1%7]:1"),
+            ("::ffff:10.0.0.1", "10.0.0.1:1"),
+            ("10.0.0.1", "[::ffff:10.0.0.1]:1"),
+            // No interface has this number, so it stands for itself.
+            ("fe80::1%4294967295", "[fe80::1%4294967295]:1"),
         ] {
             let remote: std::net::SocketAddr = remote.parse().unwrap();
             let guard = Guard::new(
@@ -816,15 +839,15 @@ mod tests {
                 SigningKey(vec![]),
                 0,
             );
-            assert!(guard.check_whitelist(&remote.to_string()), "{entry:?}");
-            assert!(!guard.check_whitelist("10.0.0.2:1"), "{entry:?}");
+            assert!(guard.check_whitelist(&remote_host(&remote)), "{entry:?}");
+            assert!(!guard.check_whitelist("10.0.0.2"), "{entry:?}");
         }
     }
 
     #[test]
     fn test_guard_empty_whitelist() {
         let guard = Guard::new(&[], SigningKey(vec![]), 0, SigningKey(vec![]), 0);
-        assert!(guard.check_whitelist("192.168.1.1:8080"));
+        assert!(guard.check_whitelist("192.168.1.1"));
     }
 
     #[test]
@@ -836,9 +859,9 @@ mod tests {
             SigningKey(vec![]),
             0,
         );
-        assert!(guard.check_whitelist("192.168.1.1:8080"));
-        assert!(guard.check_whitelist("10.0.0.1:1234"));
-        assert!(!guard.check_whitelist("172.16.0.1:8080"));
+        assert!(guard.check_whitelist("192.168.1.1"));
+        assert!(guard.check_whitelist("10.0.0.1"));
+        assert!(!guard.check_whitelist("172.16.0.1"));
     }
 
     #[test]
@@ -850,9 +873,9 @@ mod tests {
             SigningKey(vec![]),
             0,
         );
-        assert!(guard.check_whitelist("10.1.2.3:8080"));
-        assert!(guard.check_whitelist("10.255.255.255:80"));
-        assert!(!guard.check_whitelist("11.0.0.1:80"));
+        assert!(guard.check_whitelist("10.1.2.3"));
+        assert!(guard.check_whitelist("10.255.255.255"));
+        assert!(!guard.check_whitelist("11.0.0.1"));
     }
 
     #[test]
@@ -1059,13 +1082,6 @@ mod tests {
             SigningKey(vec![]),
         );
         assert!(!guard.is_write_active);
-    }
-
-    #[test]
-    fn test_extract_host() {
-        assert_eq!(extract_host("192.168.1.1:8080"), "192.168.1.1");
-        assert_eq!(extract_host("[::1]:8080"), "::1");
-        assert_eq!(extract_host("localhost"), "localhost");
     }
 
     #[test]

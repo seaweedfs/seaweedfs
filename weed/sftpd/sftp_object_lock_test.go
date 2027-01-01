@@ -42,6 +42,8 @@ type lockTestFiler struct {
 
 	lastUpdate *filer_pb.UpdateEntryRequest
 	updateErr  error
+	// refuseDelete runs under mu and returns what a delete is answered with.
+	refuseDelete func() error
 	// beforeUpdate runs under mu as an update arrives, before its
 	// condition is checked: another client's write landing in between.
 	beforeUpdate func()
@@ -68,6 +70,9 @@ func (f *lockTestFiler) DeleteEntry(_ context.Context, req *filer_pb.DeleteEntry
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.deletes = append(f.deletes, req)
+	if f.refuseDelete != nil {
+		return nil, f.refuseDelete()
+	}
 	return &filer_pb.DeleteEntryResponse{}, nil
 }
 
@@ -123,6 +128,26 @@ func lockedEntry(name string, extended map[string]string) *filer_pb.Entry {
 
 func retainUntil(d time.Duration) string {
 	return strconv.FormatInt(time.Now().Add(d).Unix(), 10)
+}
+
+func TestRemoveOfEntryProtectedMeanwhile(t *testing.T) {
+	const path = "/buckets/worm/f"
+	for _, protected := range []bool{true, false} {
+		fs, fake := newLockTestServer(t, map[string]*filer_pb.Entry{path: {Name: "f"}})
+		fake.refuseDelete = func() error {
+			if protected {
+				fake.entries[path] = &filer_pb.Entry{Name: "f", Attributes: fake.entries[path].Attributes, WormEnforcedAtTsNs: time.Now().UnixNano()}
+			}
+			return status.Error(codes.FailedPrecondition, "refused")
+		}
+		err := fs.removeEntry(path)
+		if err == nil || errors.Is(err, os.ErrPermission) != protected {
+			t.Errorf("rm, protected meanwhile %v: %v", protected, err)
+		}
+		if len(fake.deleteRequests()) != 1 {
+			t.Errorf("%d deletes, want 1", len(fake.deleteRequests()))
+		}
+	}
 }
 
 func TestRemoveRefusesProtectedEntries(t *testing.T) {

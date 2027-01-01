@@ -38,7 +38,7 @@ func (s3a *S3ApiServer) PutBucketDefaultStorageClassHandler(w http.ResponseWrite
 		return
 	}
 	var config DefaultStorageClassConfiguration
-	dec := xml.NewDecoder(bytes.NewReader(body))
+	dec := newXMLDecoder(body, 1)
 	if err := dec.Decode(&config); err != nil || !xmlEndsCleanly(dec) {
 		s3err.WriteErrorResponse(w, r, s3err.ErrMalformedXML)
 		return
