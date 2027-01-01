@@ -10,6 +10,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_objectlock"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/constants"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -18,7 +19,7 @@ import (
 // tells errObjectLocked from other refusals by "Object Lock".
 var (
 	errObjectLocked = status.Error(codes.FailedPrecondition, "the entry is or holds an object under Object Lock")
-	errWriteOnce    = status.Error(codes.FailedPrecondition, "the entry is or holds a write-once file")
+	errWriteOnce    = status.Error(codes.FailedPrecondition, constants.ErrMsgHoldsWriteOnce)
 )
 
 // checkObjectUnlocked refuses a change of the entry at p that is under Object
