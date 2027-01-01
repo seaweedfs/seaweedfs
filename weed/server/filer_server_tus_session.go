@@ -590,6 +590,9 @@ func (fs *FilerServer) completeTusUpload(ctx context.Context, session *TusSessio
 	} else if wormEnforced {
 		return ErrWormEnforced
 	}
+	if err := fs.keepStoredGatewayAttributes(ctx, entry); err != nil {
+		return err
+	}
 
 	// Claim the chunks for the entry before creating it: once the marker is
 	// durable, a failed cleanup below cannot lead DELETE or expiry to free the

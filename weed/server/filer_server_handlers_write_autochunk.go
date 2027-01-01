@@ -59,7 +59,7 @@ func (fs *FilerServer) autoChunk(ctx context.Context, w http.ResponseWriter, r *
 			writeJsonError(w, r, http.StatusServiceUnavailable, err)
 		case errors.Is(err, filer_pb.ErrBucketDeleted):
 			writeJsonError(w, r, http.StatusNotFound, err)
-		case errStr == constants.ErrMsgOperationNotPermitted:
+		case errStr == constants.ErrMsgOperationNotPermitted, status.Code(err) == codes.PermissionDenied:
 			writeJsonError(w, r, http.StatusForbidden, err)
 		case strings.HasPrefix(errStr, "read input:") || errStr == io.ErrUnexpectedEOF.Error():
 			writeJsonError(w, r, util.HttpStatusCancelled, err)
@@ -550,7 +550,7 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 			Attr: filer.Attr{
 				Mtime:    time.Now(),
 				Crtime:   time.Now(),
-				Mode:     os.FileMode(mode),
+				Mode:     os.FileMode(mode) &^ os.ModeDir,
 				Uid:      OS_UID,
 				Gid:      OS_GID,
 				TtlSec:   so.TtlSeconds,
@@ -645,6 +645,9 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 			replyerr = fmt.Errorf("entry %s changed during append; retry the request", path)
 			return
 		}
+		if replyerr = fs.keepGatewayAttributes(ctx, freshEntry, entry); replyerr != nil {
+			return
+		}
 		existingForWrite = freshEntry
 	} else {
 		// CreateEntry deletes the chunks of the entry it replaces, so concurrent
@@ -657,6 +660,9 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 		unlockPath = sync.OnceFunc(unlock)
 		defer unlockPath()
 		skipParents = skipParents && !waited
+		if replyerr = fs.keepStoredGatewayAttributes(ctx, entry); replyerr != nil {
+			return
+		}
 	}
 
 	var dbErr error

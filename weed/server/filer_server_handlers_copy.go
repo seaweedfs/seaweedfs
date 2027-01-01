@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -19,6 +20,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/constants"
@@ -266,6 +268,13 @@ func (fs *FilerServer) tryCommitCopiedEntry(ctx context.Context, newEntry, readD
 		// A data-only copy fills the file it read. A rename took that file away
 		// with its directory: a new file here would be one nobody has open.
 		return http.StatusPreconditionFailed, false, fmt.Errorf("destination entry disappeared")
+	}
+	if isPathScoped(ctx) && dstEntry != nil {
+		newEntry.Extended = maps.Clone(newEntry.Extended)
+		maps.DeleteFunc(newEntry.Extended, func(key string, _ []byte) bool { return s3_constants.IsGatewayAttribute(key) })
+		if err = fs.keepGatewayAttributes(ctx, dstEntry, newEntry); err != nil {
+			return http.StatusForbidden, false, err
+		}
 	}
 	// Chunks placed with a TTL would expire under a remote pointer the
 	// destination gained since, which keeps the entry from expiring with them.
