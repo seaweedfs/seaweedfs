@@ -543,7 +543,7 @@ func TestGatewayKeptDeleteMarkerRetry(t *testing.T) {
 		},
 	}}
 
-	if err := syncGatewayKeptDeleteMarker(filerClient, option, versionsDir, "v_old"); err != nil {
+	if err := syncGatewayKeptDeleteMarker(filerClient, option, versionsDir, versionEntry("v_old", nil)); err != nil {
 		t.Fatal(err)
 	}
 	if len(remote.deletes) != 1 || remote.deletes[0].Bucket != "gold" || remote.deletes[0].Path != "/dir/held.bin" {
@@ -554,7 +554,7 @@ func TestGatewayKeptDeleteMarkerRetry(t *testing.T) {
 		t.Errorf("stamps = %d (%v), want v_marker stamped with the mount's storage", filerClient.updates, stamped)
 	}
 
-	if err := syncGatewayKeptDeleteMarker(filerClient, option, "/buckets/unmounted/held.bin.versions", "v_old"); err != nil {
+	if err := syncGatewayKeptDeleteMarker(filerClient, option, "/buckets/unmounted/held.bin.versions", versionEntry("v_old", nil)); err != nil {
 		t.Fatal(err)
 	}
 	if len(remote.deletes) != 1 || filerClient.updates != 1 {
@@ -580,7 +580,7 @@ func TestGatewayLockReleaseLooksUpTheKeptMarker(t *testing.T) {
 		t.Fatal(err)
 	}
 	version := func(extended map[string][]byte) *filer_pb.Entry {
-		return &filer_pb.Entry{Name: "v_old", Attributes: &filer_pb.FuseAttributes{FileSize: 8192}, Extended: extended}
+		return versionEntry("v_old", extended)
 	}
 	held := map[string][]byte{s3_constants.ExtLegalHoldKey: []byte(s3_constants.LegalHoldOn)}
 	released := map[string][]byte{s3_constants.ExtLegalHoldKey: []byte(s3_constants.LegalHoldOff)}
