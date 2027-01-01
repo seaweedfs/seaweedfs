@@ -17,7 +17,8 @@ import (
 // contextStore refuses the writes of a request that is gone, as the filer and SQL stores do.
 type contextStore struct {
 	halfDeleteStore
-	deletesToFailure int // of an inline policy, if not 0
+	deletesToFailure int    // of an inline policy, if not 0
+	renamed          func() // called once a user has its new name
 }
 
 func (s *contextStore) DeleteUserInlinePolicy(ctx context.Context, userName, policyName string) error {
@@ -33,7 +34,13 @@ func (s *contextStore) UpdateUser(ctx context.Context, username string, identity
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return s.halfDeleteStore.UpdateUser(ctx, username, identity)
+	if err := s.halfDeleteStore.UpdateUser(ctx, username, identity); err != nil {
+		return err
+	}
+	if s.renamed != nil && identity.Name != username {
+		s.renamed()
+	}
+	return nil
 }
 
 func (s *contextStore) DeleteUser(ctx context.Context, username string) error {
@@ -162,6 +169,21 @@ func TestIamApiRenameThatFailsKeepsUserPolicies(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The old name can have a new user, from another gateway, before the rename removed its copies.
+func TestIamApiRenameKeepsThePoliciesOfANewUser(t *testing.T) {
+	ctx := context.Background()
+	srv, store := iamApiServerWithUserPolicy(t)
+	store.renamed = func() {
+		document := targetedTestPolicy
+		doc, err := GetPolicyDocument(&document)
+		require.NoError(t, err)
+		require.NoError(t, store.CreateUser(ctx, &iam_pb.Identity{Name: "alice"}))
+		require.NoError(t, store.PutUserInlinePolicy(ctx, "alice", "q", doc))
+	}
+	require.Equal(t, http.StatusOK, postIamAction(ctx, srv, "UpdateUser", "NewUserName", "alicia"))
+	require.Equal(t, map[string][]string{"alice": {"q"}, "alicia": {"p"}}, store.usersWithPolicies(t))
 }
 
 // A rename that failed, and then failed to remove all of its copies, can be repeated.

@@ -8,8 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -380,7 +382,7 @@ func (iama *IamApiServer) UpdateUser(s3cfg *iam_pb.S3ApiConfiguration, values ur
 	// without its policies allow more than the policies did.
 	if hasPolicies {
 		policies.InlinePolicies[newUserName] = userPolicies
-		defer func() { err = iama.dropPoliciesOfRenamedUser(userName, newUserName, err) }()
+		defer func() { err = iama.dropPoliciesOfRenamedUser(userName, newUserName, userPolicies, err) }()
 		if pErr := iama.s3ApiConfig.PutPolicies(&policies); pErr != nil {
 			return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: pErr}
 		}
@@ -398,8 +400,9 @@ func (iama *IamApiServer) UpdateUser(s3cfg *iam_pb.S3ApiConfiguration, values ur
 }
 
 // dropPoliciesOfRenamedUser removes the inline policies from the name that is not the user's
-// after a rename that ended with err. It returns err, or what went wrong here.
-func (iama *IamApiServer) dropPoliciesOfRenamedUser(oldName, newName string, err *IamError) *IamError {
+// after a rename that ended with err. Only the user's own policies go: another gateway can have
+// created a user with that name since. It returns err, or what went wrong here.
+func (iama *IamApiServer) dropPoliciesOfRenamedUser(oldName, newName string, own map[string]policy_engine.PolicyDocument, err *IamError) *IamError {
 	unused := oldName
 	if err != nil {
 		switch {
@@ -411,8 +414,14 @@ func (iama *IamApiServer) dropPoliciesOfRenamedUser(oldName, newName string, err
 	}
 	policies := Policies{}
 	dropErr := iama.s3ApiConfig.GetPolicies(&policies)
-	if _, exists := policies.InlinePolicies[unused]; exists && dropErr == nil {
-		delete(policies.InlinePolicies, unused)
+	if stored, exists := policies.InlinePolicies[unused]; exists && dropErr == nil {
+		maps.DeleteFunc(stored, func(policyName string, doc policy_engine.PolicyDocument) bool {
+			ownDoc, found := own[policyName]
+			return found && reflect.DeepEqual(doc, ownDoc)
+		})
+		if len(stored) == 0 {
+			delete(policies.InlinePolicies, unused)
+		}
 		dropErr = iama.s3ApiConfig.PutPolicies(&policies)
 	}
 	if dropErr != nil && !errors.Is(dropErr, filer_pb.ErrNotFound) {
