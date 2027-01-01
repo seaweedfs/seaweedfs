@@ -308,6 +308,32 @@ func (i *FileHandleToInode) hasAppendOpen(fh *FileHandle) bool {
 	return false
 }
 
+// giveUpAppend counts an append of fh that gives its bytes up. Whose they are is
+// not known: the next close or fsync of each O_APPEND open fails. The caller holds
+// the handle's lock.
+func (i *FileHandleToInode) giveUpAppend(fh *FileHandle) {
+	fh.givenUp.Add(1)
+	i.Lock()
+	defer i.Unlock()
+	for open, appendMode := range fh.fhs {
+		if appendMode {
+			if fh.appendLost == nil {
+				fh.appendLost = make(map[FileHandleId]bool)
+			}
+			fh.appendLost[open] = true
+		}
+	}
+}
+
+// takeAppendLost reports, once, that an append gave bytes up since open was made.
+func (i *FileHandleToInode) takeAppendLost(fh *FileHandle, open FileHandleId) bool {
+	i.Lock()
+	defer i.Unlock()
+	lost := fh.appendLost[open]
+	delete(fh.appendLost, open)
+	return lost
+}
+
 // hasOtherOpen reports whether a program has fh open besides the one that made it.
 func (i *FileHandleToInode) hasOtherOpen(fh *FileHandle) bool {
 	i.RLock()
@@ -338,6 +364,7 @@ func (i *FileHandleToInode) ReleaseByHandle(fh FileHandleId) *FileHandle {
 	}
 	delete(fhHandle.fhs, fh)
 	delete(fhHandle.holds, fh)
+	delete(fhHandle.appendLost, fh)
 
 	// If the counter is already <= 0, a prior Release already started the
 	// drain.  Return nil to prevent double-processing.

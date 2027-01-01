@@ -427,7 +427,7 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 	// them again. The chunks of a record that was never placed are orphans.
 	if err != nil {
 		glog.Errorf("append %s fh %d through the filer, outcome unknown: %v", path, fh.fh, err)
-		fh.givenUp.Add(1)
+		wfs.fhMap.giveUpAppend(fh)
 	} else if request.ExpectedInode != 0 {
 		fh.openedToWrite.CompareAndSwap(opened, 0) // the filer had the file at the name
 	}
@@ -571,7 +571,7 @@ func (wfs *WFS) settleAppend(ctx context.Context, fh *FileHandle, path util.Full
 	pending, mark := fh.pendingAttrs, fh.markSince(base)
 	wrote := fh.dirtyContent || fh.nonAppendWrite
 	if wrote {
-		fh.givenUp.Add(1)
+		wfs.fhMap.giveUpAppend(fh)
 	}
 	fh.ResetDirtyPages()
 	wfs.dropKernelFileCache(fh.inode)
