@@ -297,11 +297,13 @@ ephemeral state to a state path.
   directory and that no file in it has a second name elsewhere, and give the
   files to 65532:65532.
 - Dynamic node discovery/onboarding is not yet handled by this chart. For now,
-  update `blockNodes` and run `helm upgrade`. blockmaster reads `blockNodes`
-  only at its start, and the upgrade does not start it again. First check, on
-  blockmaster's node, that the directory of `blockmaster.stateHostPath` is there
-  and holds the state of this blockmaster; its disk may not be mounted, or the
-  node may have been replaced. Then restart blockmaster yourself:
+  first check, on blockmaster's node, that the directory of
+  `blockmaster.stateHostPath` is there and holds the state of this blockmaster;
+  its disk may not be mounted, or the node may have been replaced. Then update
+  `blockNodes` and run `helm upgrade`. blockmaster reads `blockNodes` only at its
+  start, and an upgrade that changes nothing else does not start it again; one
+  with another image or other settings of blockmaster does. If the upgrade did
+  not start it again, do that yourself:
   `kubectl -n <namespace> rollout restart deployment/sw-blockmaster`. With
   `blockmaster.stateHostPath: ""` a restart loses the volumes. A node that you
   take out of the list stays known to blockmaster: its volumes stay, and new ones

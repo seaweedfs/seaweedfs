@@ -155,11 +155,12 @@ example, `--pool-size 100GiB` with a release that has the flag `--pool-size`.
 With an older one set `totalBytes` and `freeBytes`, in bytes, of each of
 `blockNodes` in `values.day1.yaml`. The size is not checked against the disk.
 
-blockmaster reads `blockNodes` only at its start. After a later change and its
-`helm upgrade`, check on blockmaster's node that the directory of
-`blockmaster.stateHostPath` is there and holds the state of this blockmaster,
-then restart blockmaster yourself. With an empty `blockmaster.stateHostPath` a
-restart loses the volumes. The [chart's README](../charts/seaweed-block/README.md)
+blockmaster reads `blockNodes` only at its start. Before a later change, check on
+blockmaster's node that the directory of `blockmaster.stateHostPath` is there and
+holds the state of this blockmaster. Then run `helm upgrade` and restart
+blockmaster yourself; the upgrade does that only when it also changes something
+else of blockmaster. With an empty `blockmaster.stateHostPath` a restart loses
+the volumes. The [chart's README](../charts/seaweed-block/README.md)
 has the command.
 
 From v1.3.0 on you can leave out `--image` and `--csi-image`: the chart then starts the images of its own release.
