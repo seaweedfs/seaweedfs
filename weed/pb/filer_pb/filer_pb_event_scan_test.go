@@ -1,10 +1,12 @@
 package filer_pb
 
 import (
+	"slices"
 	"testing"
 
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 func marshalEvent(t *testing.T, event *SubscribeMetadataResponse) []byte {
@@ -72,9 +74,139 @@ func TestScanMetadataEventSkeletonMatchesFullDecode(t *testing.T) {
 	}
 }
 
+// fillFields gives every field of m a value, also those of the messages in it.
+func fillFields(m protoreflect.Message, depth int) {
+	value := func(field protoreflect.FieldDescriptor, element func() protoreflect.Value) protoreflect.Value {
+		switch field.Kind() {
+		case protoreflect.BoolKind:
+			return protoreflect.ValueOfBool(true)
+		case protoreflect.EnumKind:
+			return protoreflect.ValueOfEnum(1)
+		case protoreflect.Int32Kind:
+			return protoreflect.ValueOfInt32(-5)
+		case protoreflect.Uint32Kind, protoreflect.Fixed32Kind:
+			return protoreflect.ValueOfUint32(1 << 31)
+		case protoreflect.Int64Kind:
+			return protoreflect.ValueOfInt64(-1 << 40)
+		case protoreflect.Uint64Kind:
+			return protoreflect.ValueOfUint64(1 << 63)
+		case protoreflect.StringKind:
+			return protoreflect.ValueOfString("é of " + string(field.Name()))
+		case protoreflect.BytesKind:
+			return protoreflect.ValueOfBytes([]byte{0, 0xff, byte(field.Number())})
+		case protoreflect.MessageKind:
+			v := element()
+			if depth > 0 {
+				fillFields(v.Message(), depth-1)
+			}
+			return v
+		}
+		panic(field.FullName())
+	}
+	fields := m.Descriptor().Fields()
+	for i := 0; i < fields.Len(); i++ {
+		field := fields.Get(i)
+		switch {
+		case field.IsMap():
+			values := m.Mutable(field).Map()
+			values.Set(value(field.MapKey(), nil).MapKey(), value(field.MapValue(), values.NewValue))
+		case field.IsList():
+			list := m.Mutable(field).List()
+			for range 2 {
+				list.Append(value(field, list.NewElement))
+			}
+		default:
+			m.Set(field, value(field, func() protoreflect.Value { return m.NewField(field) }))
+		}
+	}
+}
+
+// Subscribers are sent the skeleton in place of the event.
+func TestScanMetadataEventSkeletonMarshalsToTheEvent(t *testing.T) {
+	everything := &SubscribeMetadataResponse{Directory: "/data/pvc-7", TsNs: 100, MutationTsNs: 99, EventNotification: &EventNotification{}}
+	fillFields(everything.EventNotification.ProtoReflect(), 4)
+	twoNames := &Entry{}
+	twoNames.ProtoReflect().SetUnknown(slices.Concat(marshalEntry(t, &Entry{Name: "b.log", Chunks: bigEntry("").Chunks}), marshalEntry(t, &Entry{Name: "a.log", Quota: 9})))
+	for name, event := range map[string]*SubscribeMetadataResponse{
+		"every field":   everything,
+		"empty entries": {Directory: "/d", EventNotification: &EventNotification{OldEntry: &Entry{}, NewEntry: &Entry{}}},
+		"two names":     {Directory: "/d", EventNotification: &EventNotification{NewEntry: twoNames}},
+		"delete":        {Directory: "/d", TsNs: -1, EventNotification: &EventNotification{OldEntry: &Entry{Name: "a"}, DeleteChunks: true}},
+		"from outside":  {Directory: "/d", EventNotification: &EventNotification{NewEntry: &Entry{Name: "a"}, IsFromOtherCluster: true}},
+		"no entry":      {Directory: "/d", TsNs: 7, EventNotification: &EventNotification{}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			data := marshalEvent(t, event)
+			want := &SubscribeMetadataResponse{}
+			if err := proto.Unmarshal(data, want); err != nil {
+				t.Fatal(err)
+			}
+			skeleton, ok := ScanMetadataEventSkeleton(data)
+			if !ok {
+				t.Fatal("scan failed")
+			}
+			CopyMetadataEventEntries(skeleton)
+			clear(data) // another event takes its place in the log buffer
+			got := &SubscribeMetadataResponse{}
+			if err := proto.Unmarshal(marshalEvent(t, skeleton), got); err != nil {
+				t.Fatal(err)
+			}
+			if !proto.Equal(want, got) {
+				t.Errorf("sent\n%v\nwant\n%v", got, want)
+			}
+
+			batch := &SubscribeMetadataResponse{Events: []*SubscribeMetadataResponse{skeleton}}
+			if err := DecodeMetadataEventEntries(batch); err != nil {
+				t.Fatal(err)
+			}
+			if !proto.Equal(want, batch.Events[0]) {
+				t.Errorf("decoded\n%v\nwant\n%v", batch.Events[0], want)
+			}
+		})
+	}
+}
+
+func TestDecodeMetadataEventEntriesReportsABrokenEntry(t *testing.T) {
+	entry := &Entry{Name: "a"}
+	entry.ProtoReflect().SetUnknown(protowire.AppendBytes(protowire.AppendTag(nil, 3, protowire.BytesType), []byte{0xff})) // chunks
+	event := &SubscribeMetadataResponse{EventNotification: &EventNotification{NewEntry: entry}}
+	if err := DecodeMetadataEventEntries(event); err == nil {
+		t.Error("the chunk cannot be decoded")
+	}
+}
+
+func marshalEntry(t *testing.T, entry *Entry) []byte {
+	t.Helper()
+	data, err := proto.Marshal(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
 func TestScanMetadataEventSkeletonFallsBack(t *testing.T) {
 	if _, ok := ScanMetadataEventSkeleton([]byte{0xff, 0xff, 0xff}); ok {
 		t.Error("malformed payload must not scan")
+	}
+
+	// what the skeleton has no place for must not get lost
+	later := protowire.AppendVarint(protowire.AppendTag(nil, 100, protowire.VarintType), 1)
+	unpacked := protowire.AppendVarint(protowire.AppendTag(nil, 6, protowire.VarintType), 1)
+	invalid := protowire.AppendBytes(protowire.AppendTag(nil, 1, protowire.BytesType), []byte("\xff"))
+	inNotification := func(field []byte) []byte {
+		return protowire.AppendBytes(protowire.AppendTag(nil, 2, protowire.BytesType), field)
+	}
+	for name, data := range map[string][]byte{
+		"a field of a later version":                     later,
+		"a field of a later version in the notification": inNotification(later),
+		"signatures that are not packed":                 inNotification(unpacked),
+		"a directory that is not UTF-8":                  invalid,
+		"a name that is not UTF-8":                       inNotification(protowire.AppendBytes(protowire.AppendTag(nil, 2, protowire.BytesType), invalid)),
+		"a batch":                                        marshalEvent(t, &SubscribeMetadataResponse{Events: []*SubscribeMetadataResponse{{TsNs: 1}}}),
+	} {
+		if _, ok := ScanMetadataEventSkeleton(data); ok {
+			t.Errorf("%s must fall back to full decode", name)
+		}
 	}
 
 	// two event_notification occurrences merge under proto semantics; the
