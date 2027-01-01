@@ -188,7 +188,7 @@ func rowGroupOffset(rg *format.RowGroup) int64 {
 // safe side of the bound: roundUp is true for an upper bound, so a time value
 // rescaled to a coarser unit stays a bound. Values a reader could not order the
 // same way as the writer (NaN, invalid UTF-8, a decimal at another scale or
-// stored as bytes, an unknown time unit) get no bound.
+// stored as bytes, an unknown time unit, another physical type) get no bound.
 func boundLiteral(v parquet.Value, pt parquet.Type, t iceberg.Type, roundUp bool) (iceberg.Literal, bool) {
 	if v.IsNull() {
 		return nil, false
@@ -245,10 +245,13 @@ func boundLiteral(v parquet.Value, pt parquet.Type, t iceberg.Type, roundUp bool
 			}
 		}
 	case iceberg.StringType:
-		b := v.ByteArray()
-		return iceberg.StringLiteral(string(b)), v.Kind() == parquet.ByteArray && utf8.Valid(b)
+		if v.Kind() == parquet.ByteArray && utf8.Valid(v.ByteArray()) {
+			return iceberg.StringLiteral(string(v.ByteArray())), true
+		}
 	case iceberg.BinaryType:
-		return iceberg.BinaryLiteral(bytes.Clone(v.ByteArray())), v.Kind() == parquet.ByteArray
+		if v.Kind() == parquet.ByteArray {
+			return iceberg.BinaryLiteral(bytes.Clone(v.ByteArray())), true
+		}
 	case iceberg.FixedType:
 		if v.Kind() == parquet.FixedLenByteArray && len(v.ByteArray()) == t.Len() {
 			return iceberg.FixedLiteral(bytes.Clone(v.ByteArray())), true
