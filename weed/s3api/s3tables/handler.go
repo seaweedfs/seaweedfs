@@ -37,9 +37,9 @@ const (
 	ExtendedKeyEntryType         = s3_constants.ExtS3TablesPrefix + "entryType"
 	// ExtendedKeyDeleting marks a catalog record claimed by an in-flight
 	// create, delete or rename, so the claim survives until the operation
-	// finishes or releases it. A table carries "create", "delete" or "rename";
-	// a namespace being deleted carries the random claim token written by
-	// claimForDelete.
+	// finishes or releases it. A table carries "create", "rename" or "delete"
+	// with a token; a namespace being deleted carries the random claim token
+	// written by claimForDelete.
 	ExtendedKeyDeleting = s3_constants.ExtS3TablesPrefix + "deleting"
 	// ExtendedKeyMoving holds the metadata an update moving a record's root is
 	// about to write, so the record holds both roots until the move lands.
@@ -768,6 +768,39 @@ func (h *S3TablesHandler) authorizeAbsentTarget(r *http.Request, filerClient Fil
 		!identityPolicyDenies(operation, bucketARN, ctx) &&
 		!identityPolicyDenies(operation, canonicalARN, ctx) &&
 		grant(operation, canonicalARN, ctx)
+}
+
+// knowsBucket reports whether a caller refused an operation on a table bucket
+// may be told so: it owns the bucket or may read it. Any other caller gets the
+// answer for a missing bucket.
+func knowsBucket(principal, owner, bucketPolicy, bucketARN string, ctx *PolicyContext) bool {
+	return isOwner(principal, owner, ctx) && withinActionBoundary("GetTableBucket", ctx) ||
+		CheckPermissionWithContext("GetTableBucket", principal, owner, bucketPolicy, bucketARN, ctx)
+}
+
+// knowsTable is knowsBucket for a table.
+func (h *S3TablesHandler) knowsTable(r *http.Request, filerClient FilerClient, table *filer_pb.Entry, ownerAccountID string, ctx *PolicyContext) bool {
+	if isOwner(h.getAccountID(r), ownerAccountID, ctx) && withinActionBoundary("GetTable", ctx) {
+		return true
+	}
+	mayRead, err := h.mayReadTable(r, filerClient, table, ctx.TableBucketName, ctx.Namespace, ctx.TableName, ownerAccountID)
+	return err == nil && mayRead
+}
+
+func (h *S3TablesHandler) writeBucketDenied(w http.ResponseWriter, principal, owner, bucketPolicy, bucketARN string, ctx *PolicyContext, message string) {
+	if knowsBucket(principal, owner, bucketPolicy, bucketARN, ctx) {
+		h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, message)
+	} else {
+		h.writeError(w, http.StatusNotFound, ErrCodeNoSuchBucket, fmt.Sprintf("table bucket %s not found", ctx.TableBucketName))
+	}
+}
+
+func (h *S3TablesHandler) writeTableDenied(w http.ResponseWriter, r *http.Request, filerClient FilerClient, table *filer_pb.Entry, ownerAccountID string, ctx *PolicyContext, message string) {
+	if h.knowsTable(r, filerClient, table, ownerAccountID, ctx) {
+		h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, message)
+	} else {
+		h.writeError(w, http.StatusNotFound, ErrCodeNoSuchTable, fmt.Sprintf("table %s not found", ctx.TableName))
+	}
 }
 
 func (h *S3TablesHandler) readTags(ctx context.Context, client filer_pb.SeaweedFilerClient, path string) (map[string]string, error) {

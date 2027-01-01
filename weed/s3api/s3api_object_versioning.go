@@ -3221,8 +3221,8 @@ func (s3a *S3ApiServer) conditionalUpdateEntryRouted(bucket, object, directory s
 // precondition instead of being rolled back. FailedPrecondition and NotFound
 // are authoritative replies, not transport failures — they return without
 // retrying or marking the filer down. Once ctx ends no other filer is tried.
-// It returns the filer's commit stamp of the update.
-func (s3a *S3ApiServer) conditionalUpdateEntry(ctx context.Context, directory string, entry, expected *filer_pb.Entry) (logTsNs int64, err error) {
+// The answer has no metadata event if entry changed nothing.
+func (s3a *S3ApiServer) conditionalUpdateEntry(ctx context.Context, directory string, entry, expected *filer_pb.Entry) (resp *filer_pb.UpdateEntryResponse, err error) {
 	req := &filer_pb.UpdateEntryRequest{
 		Directory: directory,
 		Entry:     entry,
@@ -3233,7 +3233,7 @@ func (s3a *S3ApiServer) conditionalUpdateEntry(ctx context.Context, directory st
 	}
 	var conditionErr error
 	update := func(client filer_pb.SeaweedFilerClient) error {
-		resp, err := filer_pb.UpdateEntryWithResponse(context.Background(), client, req)
+		updated, err := filer_pb.UpdateEntryWithResponse(context.Background(), client, req)
 		if wrapped := errors.Unwrap(err); wrapped != nil {
 			// The helper wraps the RPC error ("UpdateEntry: %w"); unwrap so
 			// the status code below survives the wrapping.
@@ -3241,7 +3241,7 @@ func (s3a *S3ApiServer) conditionalUpdateEntry(ctx context.Context, directory st
 		}
 		switch status.Code(err) {
 		case codes.OK:
-			logTsNs = resp.GetLogTsNs()
+			resp = updated
 			return nil
 		case codes.FailedPrecondition, codes.NotFound:
 			conditionErr = err
@@ -3251,9 +3251,9 @@ func (s3a *S3ApiServer) conditionalUpdateEntry(ctx context.Context, directory st
 		}
 	}
 	if err := s3a.withFilerClient(ctx, false, update); err != nil {
-		return 0, err
+		return nil, err
 	}
-	return logTsNs, conditionErr
+	return resp, conditionErr
 }
 
 // getLatestVersionEntryFromDirectoryEntry creates a logical entry for list operations using cached metadata

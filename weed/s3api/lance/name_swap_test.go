@@ -100,7 +100,7 @@ func TestUpdateCheckIsForTheTableThatWasRead(t *testing.T) {
 
 	t.Run("in-process describe", func(t *testing.T) {
 		h, creator, own := newSwapHarness(t)
-		h.swapAt("theirs", 2, own)
+		h.swapAt("theirs", 3, own)
 		_, identity, _ := createOnlyAuthenticator{}.AuthenticateRequest(nil)
 		r := httptest.NewRequest(http.MethodPost, "/", nil)
 		r = r.WithContext(s3_constants.SetIdentityInContext(s3_constants.SetIdentityNameInContext(r.Context(), "creator"), identity))
