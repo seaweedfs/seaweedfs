@@ -66,6 +66,12 @@ func TestRefusalIsTheSameInEveryState(t *testing.T) {
 	m := NewManager()
 	m.SetTrusted(false)
 	m.SetDefaultAllow(false)
+	m.SetSharedPrincipalChecker(func(principal, name string) bool { return true })
+	callers := map[string]*testIdentity{
+		"anonymous": {Name: "anonymous", Account: &testIdentityAccount{Id: s3_constants.AccountAnonymousId}, Actions: []string{"Read:public"}},
+		// in the owner's account, but not the identity the bucket belongs to
+		"account member": {Name: "member", Account: &testIdentityAccount{Id: DefaultAccountID}, Actions: []string{"Read:public"}},
+	}
 	enabled := &MaintenanceConfigurationValue{Status: MaintenanceStatusEnabled}
 	for _, tc := range []struct {
 		name, operation string
@@ -100,27 +106,28 @@ func TestRefusalIsTheSameInEveryState(t *testing.T) {
 		{"ListTables namespace", "ListTables", &ListTablesRequest{TableBucketARN: arn, Namespace: ns}, http.StatusForbidden},
 		{"ListViews", "ListViews", &ListViewsRequest{TableBucketARN: arn, Namespace: ns}, http.StatusForbidden},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			answer := func(client FilerClient) (int, string) {
-				body, err := json.Marshal(tc.request)
-				require.NoError(t, err)
-				identity := &testIdentity{Name: "anonymous", Account: &testIdentityAccount{Id: s3_constants.AccountAnonymousId}, Actions: []string{"Read:public"}}
-				req, err := newManagerRequest(s3_constants.SetIdentityInContext(assignedCtx(), identity), tc.operation, body, "anonymous")
-				require.NoError(t, err)
-				recorder := httptest.NewRecorder()
-				m.handler.HandleRequest(recorder, req, client)
-				return recorder.Code, recorder.Body.String()
-			}
-			missing := &callbackErrors{FilerClient: NewManagerClient(absent.Client)}
-			wantCode, wantBody := answer(missing)
-			assert.Equal(t, tc.want, wantCode, wantBody)
-			assert.Empty(t, missing.errs, "a refusal is no failure of the filer")
-			for state, fs := range states {
-				code, body := answer(NewManagerClient(fs.Client))
-				assert.Equal(t, wantCode, code, state)
-				assert.Equal(t, wantBody, body, state)
-			}
-		})
+		for caller, identity := range callers {
+			t.Run(tc.name+" by "+caller, func(t *testing.T) {
+				answer := func(client FilerClient) (int, string) {
+					body, err := json.Marshal(tc.request)
+					require.NoError(t, err)
+					req, err := newManagerRequest(s3_constants.SetIdentityInContext(assignedCtx(), identity), tc.operation, body, identity.Name)
+					require.NoError(t, err)
+					recorder := httptest.NewRecorder()
+					m.handler.HandleRequest(recorder, req, client)
+					return recorder.Code, recorder.Body.String()
+				}
+				missing := &callbackErrors{FilerClient: NewManagerClient(absent.Client)}
+				wantCode, wantBody := answer(missing)
+				assert.Equal(t, tc.want, wantCode, wantBody)
+				assert.Empty(t, missing.errs, "a refusal is no failure of the filer")
+				for state, fs := range states {
+					code, body := answer(NewManagerClient(fs.Client))
+					assert.Equal(t, wantCode, code, state)
+					assert.Equal(t, wantBody, body, state)
+				}
+			})
+		}
 	}
 }
 
