@@ -1472,3 +1472,26 @@ func TestApplyObjectRetentionChangesTheModeOfAnExpiredOne(t *testing.T) {
 		})
 	}
 }
+
+// SDKs parse the date as UTC with a "Z", which is also what S3 answers.
+func TestGetObjectRetentionDateIsUTC(t *testing.T) {
+	saved := time.Local
+	t.Cleanup(func() { time.Local = saved })
+	time.Local = time.FixedZone("UTC+05:30", 5*3600+30*60)
+
+	until := time.Date(2100, 1, 2, 3, 4, 5, 0, time.UTC)
+	s3a := newRetentionTestServer(t, &retentionTestFiler{entries: map[string]*filer_pb.Entry{
+		"/buckets/b/key": {Name: "key", Extended: map[string][]byte{
+			s3_constants.ExtObjectLockModeKey:     []byte(s3_constants.RetentionModeGovernance),
+			s3_constants.ExtRetentionUntilDateKey: []byte(strconv.FormatInt(until.Unix(), 10)),
+		}},
+	}})
+	s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningEnabled, ObjectLockConfig: &ObjectLockConfiguration{ObjectLockEnabled: s3_constants.ObjectLockEnabled}})
+
+	req := mux.SetURLVars(httptest.NewRequest(http.MethodGet, "http://localhost:8333/b/key?retention&versionId=null", nil), map[string]string{"bucket": "b", "object": "key"})
+	rec := httptest.NewRecorder()
+	s3a.GetObjectRetentionHandler(rec, req)
+	if want := "<RetainUntilDate>2100-01-02T03:04:05Z</RetainUntilDate>"; rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), want) {
+		t.Fatalf("GetObjectRetention = %d %s, want %s", rec.Code, rec.Body.String(), want)
+	}
+}
