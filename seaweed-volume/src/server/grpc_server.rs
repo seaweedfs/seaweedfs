@@ -8407,7 +8407,7 @@ async fn drain_optional_copy_to_file(
 /// leaves a truncated shard or checksum file behind for a later reader to trip on.
 /// Puts the file names of a copy on disk: the source may be deleted as soon as
 /// the copy is reported done.
-fn sync_copied_dirs(base_file_names: &[&str]) -> std::io::Result<()> {
+pub(crate) fn sync_copied_dirs(base_file_names: &[&str]) -> std::io::Result<()> {
     for base_file_name in base_file_names {
         crate::storage::volume::fsync_dir(base_file_name)?;
     }
@@ -12588,6 +12588,64 @@ mod tests {
         }
         let dir = tmp.path().to_str().unwrap().to_string();
         (service, tmp, dir)
+    }
+
+    // A server that stops while it fetches a missing index must not keep an .ecx:
+    // it would mount the shards with it, and not fetch the index again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_fetch_ec_index_puts_the_ecx_in_place_last() {
+        let (source_service, source_tmp) = make_local_service_with_volume("", None);
+        let src = source_tmp.path().to_str().unwrap().to_string();
+        let src_ecx = vec![9u8; 2 * NEEDLE_MAP_ENTRY_SIZE as usize];
+        std::fs::write(format!("{}/58.ecx", src), &src_ecx).unwrap();
+        std::fs::write(format!("{}/58.ecj", src), 7u64.to_be_bytes()).unwrap();
+        let src_vif = br#"{"version":3}"#.to_vec();
+        std::fs::write(format!("{}/58.vif", src), &src_vif).unwrap();
+        let (port, _shutdown) = serve_source(source_service).await;
+
+        let (dest, _dest_tmp, dir) = ec_copy_destination().await;
+        let ecx_path = format!("{}/58.ecx", dir);
+        let missing = crate::storage::store_ec_reconcile::EcVolumeMissingIndex {
+            collection: String::new(),
+            vid: VolumeId(58),
+            idx_dir: dir.clone(),
+            data_dir: dir.clone(),
+        };
+        let state = dest.state.clone();
+
+        // the merge of the .ecj, which follows the .ecx, waits for this lock
+        let store = dest.state.store.read().unwrap();
+        let fetch = tokio::spawn(async move {
+            let peers = [format!("127.0.0.1:1.{}", port)];
+            crate::server::store_ec::fetch_ec_index_from_peers(&state, &missing, &peers).await
+        });
+        let size = |path: &str| std::fs::metadata(path).map_or(0, |meta| meta.len());
+        let received = || size(&ecx_path).max(size(&format!("{}.copying", ecx_path)));
+        for _ in 0..6000 {
+            if received() == src_ecx.len() as u64 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let received = received();
+        let in_place = std::path::Path::new(&ecx_path).exists();
+        drop(store);
+        assert_eq!(received, src_ecx.len() as u64);
+        assert!(
+            !in_place,
+            "the .ecx is in place before the .ecj and the .vif"
+        );
+
+        assert!(fetch.await.unwrap());
+        assert_eq!(std::fs::read(&ecx_path).unwrap(), src_ecx);
+        assert_eq!(std::fs::read(format!("{}/58.vif", dir)).unwrap(), src_vif);
+        assert!(
+            sorted_dir_names(&dir)
+                .iter()
+                .all(|n| !n.ends_with(".copying")),
+            "{:?}",
+            sorted_dir_names(&dir)
+        );
     }
 
     // A source whose .ecx is 0 bytes must fail the copy without stranding a
