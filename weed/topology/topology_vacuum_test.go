@@ -885,6 +885,48 @@ func TestVacuumSkipsTieredReplica(t *testing.T) {
 	}
 }
 
+// A copy that does not answer may have missed deletes that only the other copy
+// still records, so that one keeps its tombstones until both can be compared.
+func TestVacuumWaitsForACopyThatCannotBeCompared(t *testing.T) {
+	checks := map[uint32]*volume_server_pb.VacuumVolumeCheckResponse{1: {GarbageRatio: 0.9}, 2: {GarbageRatio: 0.9}}
+	fake := &fakeVacuumServer{checks: checks}
+	silent := &statusFailsServer{fakeVacuumServer{checks: map[uint32]*volume_server_pb.VacuumVolumeCheckResponse{1: {GarbageRatio: 0.1}}}}
+	grpcPort, dialOption := startFakeVolumeServer(t, fake)
+	silentPort, _ := startFakeVolumeServer(t, silent)
+
+	topo := NewTopology("weedfs", sequence.NewMemorySequencer(), 32*1024, 5, false)
+	rack := topo.GetOrCreateDataCenter("dc1").GetOrCreateRack("rack1")
+	dn := rack.GetOrCreateDataNode("127.0.0.1", 8080, grpcPort, "127.0.0.1", "dn", map[string]uint32{"": 10})
+	silentDn := rack.GetOrCreateDataNode("127.0.0.1", 8081, silentPort, "127.0.0.1", "dn-silent", map[string]uint32{"": 10})
+	c := NewCollection("c", topo.volumeSizeLimit, false)
+	for vid, dns := range map[needle.VolumeId][]*DataNode{1: {dn, silentDn}, 2: {dn}} {
+		rp := &super_block.ReplicaPlacement{SameRackCount: len(dns) - 1}
+		v := storage.VolumeInfo{Id: vid, Size: 1 << 20, Collection: "c", ModifiedAtSecond: time.Now().Unix(),
+			Version: needle.GetCurrentVersion(), ReplicaPlacement: rp, Ttl: needle.EMPTY_TTL}
+		vl := topo.GetVolumeLayout("c", rp, needle.EMPTY_TTL, types.ToDiskType(""))
+		for _, d := range dns {
+			d.UpdateVolumes([]storage.VolumeInfo{v})
+			topo.RegisterVolumeLayout(v, d)
+		}
+		vl.accessLock.RLock()
+		ll := vl.vid2location[vid].Copy()
+		vl.accessLock.RUnlock()
+		topo.vacuumOneVolumeId(dialOption, vl, c, 0.3, ll, vid, 0, true)
+	}
+
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if !slices.Equal(fake.committed, []uint32{2}) { // volume 2 is the positive control
+		t.Fatalf("committed %v, want only volume 2", fake.committed)
+	}
+}
+
+type statusFailsServer struct{ fakeVacuumServer }
+
+func (*statusFailsServer) VolumeStatus(context.Context, *volume_server_pb.VolumeStatusRequest) (*volume_server_pb.VolumeStatusResponse, error) {
+	return nil, errors.New("volume status failed")
+}
+
 // A rack cap bounds copies compacting in parallel inside one rack even when
 // every data node still has per-server quota left: volumes whose only copy
 // sits on different data nodes of the same rack serialize.
