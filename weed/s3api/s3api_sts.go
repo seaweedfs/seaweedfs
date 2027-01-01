@@ -431,9 +431,14 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 	var callerSession *sts.SessionInfo
 	selfSessionUser := ""
 	if token := extractSessionToken(r); token != "" {
-		if session, err := h.stsService.ValidateSessionToken(r.Context(), token); err == nil {
-			callerSession, selfSessionUser = session, utils.ExtractUserNameFromPrincipal(session.RoleArn)
+		session, err := h.stsService.ValidateSessionToken(r.Context(), token)
+		if err != nil {
+			// It can expire after its signature was verified.
+			glog.V(2).Infof("AssumeRole: session of %s is not valid: %v", identity.Name, err)
+			h.writeSTSErrorResponse(w, r, STSErrAccessDenied, fmt.Errorf("invalid session token"))
+			return
 		}
+		callerSession, selfSessionUser = session, utils.ExtractUserNameFromPrincipal(session.RoleArn)
 	}
 	r = h.withTrustConditions(r, selfSessionUser)
 	r = r.WithContext(sts.WithCallerSession(r.Context(), callerSession))
@@ -489,12 +494,14 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 				h.writeSTSErrorResponse(w, r, STSErrAccessDenied, fmt.Errorf("the session of a user cannot assume another one for itself"))
 				return
 			}
+			if callerSession.IsClaimBased() || utils.ExtractRoleNameFromArn(callerSession.RoleArn) == "" {
+				h.writeSTSErrorResponse(w, r, STSErrAccessDenied, fmt.Errorf("only the session of a role can assume another one for itself"))
+				return
+			}
 			callerIsSession, callerSessionPolicy = true, callerSession.SessionPolicy
 			// The next session is one of the same role: it is bound to the role, and
 			// policies that name the role are for it.
-			if !callerSession.IsClaimBased() && utils.ExtractRoleNameFromArn(callerSession.RoleArn) != "" {
-				roleArn = callerSession.RoleArn
-			}
+			roleArn = callerSession.RoleArn
 		}
 	}
 
@@ -526,6 +533,9 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 	}
 	sessionIsAdmin := assumesSelf && identity.isAdmin()
 	modifyClaims := func(claims *sts.STSSessionClaims) {
+		if callerIsSession {
+			claims.WithOriginOf(callerSession)
+		}
 		claims.ExternalUserId = sessionUser
 		if assumesSelf && !callerIsSession {
 			// The user's own, not those of a role that has the user's name.

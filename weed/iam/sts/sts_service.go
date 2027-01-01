@@ -303,6 +303,10 @@ type SessionInfo struct {
 	// RequestContext contains additional request context for policy evaluation
 	RequestContext map[string]interface{} `json:"requestContext,omitempty"`
 
+	// IssuedContext is the request context that the session was issued with,
+	// without the claims that describe the token itself
+	IssuedContext map[string]interface{} `json:"-"`
+
 	// CreatedAt is when the session was created
 	CreatedAt time.Time `json:"createdAt"`
 
