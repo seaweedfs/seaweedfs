@@ -3439,10 +3439,16 @@ func iamTargetUserName(action string, r *http.Request) string {
 // iam:<Action> grant as AWS requires, authorized against the target user's
 // ARN (the caller's own when UserName is empty), so a policy can confine it
 // to the caller's own keys. Session callers always need that grant.
+//
+// A form in a body that the signature does not cover is refused, as STS does.
 func (iam *IdentityAccessManagement) AuthorizeIamAction(r *http.Request, identity *Identity, action, targetUserName string) s3err.ErrorCode {
 	// The anonymous identity has no user of its own, so every self-service
 	// action it names would run against someone else's.
 	if identity == nil || identity.Name == s3_constants.AccountAnonymousId {
+		return s3err.ErrAccessDenied
+	}
+	if len(r.PostForm) > 0 && s3_constants.IsBodyUnsigned(r.Context()) {
+		glog.V(2).Infof("reject IAM %s of %s: the signature does not cover the request body", action, identity.Name)
 		return s3err.ErrAccessDenied
 	}
 	r = withIamRequestTagConditions(r, action)
