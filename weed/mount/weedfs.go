@@ -234,10 +234,12 @@ type WFS struct {
 	fhLockTable       *util.LockTable[FileHandleId]
 	hardLinkLockTable *util.LockTable[string]
 	posixLocks        *PosixLockTable
-	posixSid          uint64             // this mount's session id, for routed-lock owner identity
-	posixHint         *posixLockHint     // local fcntl-lock hint for routed mode
-	posixOwn          *posixlock.Manager // mirror of locks this mount holds, re-asserted via keepalive
-	posixLostKeys     sync.Map           // keys whose lock loss was already reported, see notePosixLockLoss
+	posixSid          uint64                      // this mount's session id, for routed-lock owner identity
+	posixKeys         heldLockKeys                // the keys that the filers have each holder's routed locks under
+	posixOwn          *posixlock.Manager          // mirror of locks this mount holds, re-asserted via keepalive
+	posixHolderTurns  *util.LockTable[lockHolder] // see holderTurn
+	posixKeyTurns     *util.LockTable[string]     // see keyTurn
+	posixLostKeys     sync.Map                    // keys whose lock loss was already reported, see notePosixLockLoss
 	// routedLockWaiters counts SetLkw calls polling the filer for a routed lock.
 	routedLockWaiters atomic.Int64
 	// asyncCreates counts file creates being sent to the filer in the background,
@@ -436,8 +438,9 @@ func NewSeaweedFileSystem(option *Option) *WFS {
 		hardLinkLockTable: util.NewLockTable[string](),
 		posixLocks:        NewPosixLockTable(),
 		posixSid:          randomPosixSid(),
-		posixHint:         newPosixLockHint(),
 		posixOwn:          posixlock.NewManager(),
+		posixHolderTurns:  util.NewLockTable[lockHolder](),
+		posixKeyTurns:     util.NewLockTable[string](),
 		refreshingDirs:    make(map[util.FullPath]struct{}),
 		atimeMap:          make(map[uint64]time.Time, 8192),
 		openMtimeCache:    make(map[uint64][2]int64, 8192),

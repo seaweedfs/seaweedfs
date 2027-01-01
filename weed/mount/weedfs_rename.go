@@ -1112,6 +1112,7 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	if err != nil && !errors.Is(err, errRenameNotChecked) {
 		return failed
 	}
+	wfs.followLockedFiles(oldPath)
 	if replacedLink {
 		removed := newEntry
 		if countUnknown {

@@ -110,6 +110,8 @@ func TestPosixLockKeepAlive(t *testing.T) {
 func TestPosixLockForwardsToOwner(t *testing.T) {
 	const key = "s3.fuse.lock:/x"
 	owner := newPosixTestServer(t)
+	now := time.Unix(1000, 0)
+	owner.posixLocks = posixlock.NewManagerWithClock(func() time.Time { return now })
 
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -134,7 +136,7 @@ func TestPosixLockForwardsToOwner(t *testing.T) {
 	defer cancel()
 	resp, err := self.PosixLock(ctx, &filer_pb.PosixLockRequest{
 		Key: key, Op: filer_pb.PosixLockOp_TRY_LOCK,
-		Lock: pbLock(0, 99, posixlock.Write, 1, 1, 7, false),
+		Lock: pbLock(0, 99, posixlock.Write, 1, 1, 7, false), Leased: true,
 	})
 	if err != nil || !resp.GetGranted() {
 		t.Fatalf("forwarded TRY_LOCK: err=%v granted=%v", err, resp.GetGranted())
@@ -143,6 +145,10 @@ func TestPosixLockForwardsToOwner(t *testing.T) {
 	// The lock landed on the owner: a conflicting acquire there is rejected.
 	if _, granted, _ := owner.posixLocks.TryLock(key, posixlock.Range{Start: 50, End: 149, Type: posixlock.Write, Sid: 2, Owner: 1}, posixlock.Lease{}); granted {
 		t.Fatal("owner should hold the forwarded lock")
+	}
+	now = now.Add(posixLockSessionTTL)
+	if reaped := owner.posixLocks.ReapExpired(posixLockSessionTTL); len(reaped) != 1 {
+		t.Fatal("the owner should know that the forwarded lock has a lease")
 	}
 	// The sender did not apply locally.
 	if _, granted, _ := self.posixLocks.TryLock(key, posixlock.Range{Start: 0, End: 99, Type: posixlock.Write, Sid: 9, Owner: 9}, posixlock.Lease{}); !granted {
@@ -174,5 +180,31 @@ func TestPosixLockWarmupDefersGrants(t *testing.T) {
 	fs.posixLockReadyAt.Store(time.Now().Add(-2 * posixLockWarmup).UnixNano())
 	if r := posixOp(t, fs, filer_pb.PosixLockOp_TRY_LOCK, pbLock(0, 99, posixlock.Write, 1, 1, 7, false)); !r.Granted {
 		t.Fatal("grant should succeed after warm-up")
+	}
+}
+
+// A mount that dies before its first renewal leaves no lock behind.
+func TestPosixLockLeaseStartsWithTheGrant(t *testing.T) {
+	now := time.Unix(1000, 0)
+	for _, leased := range []bool{true, false} {
+		fs := newPosixTestServer(t)
+		fs.posixLocks = posixlock.NewManagerWithClock(func() time.Time { return now })
+		take := func(lk *filer_pb.PosixLockRange) bool {
+			resp, err := fs.PosixLock(context.Background(), &filer_pb.PosixLockRequest{Key: "s3.fuse.lock:/x", Op: filer_pb.PosixLockOp_TRY_LOCK, Lock: lk, Leased: leased})
+			if err != nil {
+				t.Fatalf("lock: %v", err)
+			}
+			return resp.Granted
+		}
+		if !take(pbLock(0, 99, posixlock.Write, 1, 1, 7, false)) {
+			t.Fatal("first lock should be granted")
+		}
+		other := pbLock(0, 99, posixlock.Write, 2, 1, 8, false)
+		if now = now.Add(posixLockSessionTTL - time.Second); take(other) {
+			t.Fatal("granted to another session within the lease")
+		}
+		if now = now.Add(time.Second); take(other) != leased {
+			t.Fatalf("leased %v: after the lease, granted to another session %v", leased, !leased)
+		}
 	}
 }

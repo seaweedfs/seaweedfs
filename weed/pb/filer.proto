@@ -543,6 +543,12 @@ message PosixLockRequest {
     // during a ring change, so the previous owner answers from local state
     // without itself cooling-off (no recursion).
     bool cooling_probe = 6;
+    // leased says that the session re-asserts every lock it holds, well within
+    // the lease, by KEEP_ALIVE with locks. So a key it no longer names is no longer
+    // held, even while it renews others: its release got lost, or the mount died
+    // before its first renewal. Without it, a session's lease is one for all its
+    // keys, and starts with the first renewal.
+    bool leased = 7;
 }
 
 enum PosixLockOp {

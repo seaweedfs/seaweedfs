@@ -42,8 +42,8 @@ func newHandoverWFS(t *testing.T) *WFS {
 	wfs.option.KernelMountFlags = []string{"nodev", "nosuid"}
 	wfs.dhMap = NewDirectoryHandleToInode()
 	wfs.posixLocks = NewPosixLockTable()
-	wfs.posixHint = newPosixLockHint()
 	wfs.posixOwn = posixlock.NewManager()
+	wfs.posixHolderTurns, wfs.posixKeyTurns = util.NewLockTable[lockHolder](), util.NewLockTable[string]()
 	wfs.pendingAsyncFlush = make(map[uint64]chan struct{})
 	wfs.atimeMap = make(map[uint64]time.Time)
 	wfs.dirMtimeMap = make(map[uint64]time.Time)
@@ -151,10 +151,10 @@ func populateForHandover(t *testing.T, wfs *WFS) handoverFixture {
 	}
 	wfs.fhLocks.add(uint64(openA), 9)
 	wfs.fhLocks.add(uint64(openB), 12)
-	wfs.posixHint.add(fx.file, 9)
 	wfs.posixSid = 777
 	wfs.signature = 4242
-	wfs.posixOwn.Track("s3.fuse.lock:/a/f1", posixlock.Range{Start: 5, End: 8, Type: 1, Sid: 777, Owner: 9, Pid: 3})
+	wfs.importRoutedLock(fx.file, "s3.fuse.lock:/a/f1", posixlock.Range{Start: 5, End: 8, Type: 1, Sid: 777, Owner: 9, Pid: 3})
+	wfs.importRoutedLock(fx.file, "s3.fuse.lock:/a/f1", posixlock.Range{End: ^uint64(0), Type: 1, Sid: 777, Owner: 11, Pid: 4, IsFlock: true})
 
 	// Overlays.
 	wfs.setAtime(fx.file, time.Unix(1700000000, 123))
@@ -322,8 +322,8 @@ func TestHandoverRoundTrip(t *testing.T) {
 	if st := dst.posixLocks.SetLk(fx.file, lockRange{Start: 10, End: 20, Typ: f_WRLCK, Owner: 99}); st != fuse.EAGAIN {
 		t.Fatalf("a conflicting lock got %v, want EAGAIN", st)
 	}
-	if !reflect.DeepEqual(dst.fhLocks.m, src.fhLocks.m) || !reflect.DeepEqual(dst.posixHint.m, src.posixHint.m) {
-		t.Fatalf("lock owners: %v %v", dst.fhLocks.m, dst.posixHint.m)
+	if !reflect.DeepEqual(dst.fhLocks.m, src.fhLocks.m) || !reflect.DeepEqual(dst.posixKeys.m, src.posixKeys.m) {
+		t.Fatalf("lock owners: %v %v", dst.fhLocks.m, dst.posixKeys.m)
 	}
 	if !reflect.DeepEqual(dst.posixOwn.Snapshot(), src.posixOwn.Snapshot()) {
 		t.Fatalf("routed lock mirror: %v", dst.posixOwn.Snapshot())
@@ -942,7 +942,6 @@ func TestHandoverContinuesListingInProgress(t *testing.T) {
 	prepare := func(wfs *WFS) { // what the handover test needs on top of the paging fixture
 		wfs.dhMap = NewDirectoryHandleToInode()
 		wfs.posixLocks = NewPosixLockTable()
-		wfs.posixHint = newPosixLockHint()
 		wfs.posixOwn = posixlock.NewManager()
 		wfs.pendingAsyncFlush = make(map[uint64]chan struct{})
 		wfs.atimeMap = make(map[uint64]time.Time)

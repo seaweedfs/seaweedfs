@@ -3,6 +3,7 @@
 package mount
 
 import (
+	"slices"
 	"syscall"
 	"testing"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/filer/posixlock"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 func TestPosixLockTypeMapping(t *testing.T) {
@@ -77,26 +79,42 @@ func TestPosixPollAcquireCancel(t *testing.T) {
 	}
 }
 
-func TestPosixLockHint(t *testing.T) {
-	h := newPosixLockHint()
-	if h.has(1, 2) {
-		t.Fatal("empty hint should not report a lock")
+func TestHeldLockKeys(t *testing.T) {
+	var keys heldLockKeys
+	fcntl, flock := lockHolder{inode: 1, owner: 2}, lockHolder{inode: 1, owner: 2, flock: true}
+	if len(keys.of(fcntl)) != 0 {
+		t.Fatal("a lock is known before one is taken")
 	}
-	h.add(1, 2)
-	h.add(1, 3)
-	if !h.has(1, 2) || !h.has(1, 3) {
-		t.Fatal("added owners should be reported")
+	for _, key := range []string{"s3.fuse.lock:/d/f", "s3.fuse.lock:/d/f", "s3.fuse.lock:/e"} {
+		keys.add(fcntl, key, 0)
 	}
-	h.drop(1, 2)
-	if h.has(1, 2) {
-		t.Fatal("dropped owner should be gone")
+	keys.add(flock, "s3.fuse.lock:/d", 0)
+	if got := keys.of(fcntl); !slices.Equal(got, []string{"s3.fuse.lock:/d/f", "s3.fuse.lock:/e"}) {
+		t.Fatalf("keys %v", got)
 	}
-	if !h.has(1, 3) {
-		t.Fatal("sibling owner should remain")
+	for path, want := range map[util.FullPath]int{"/d": 2, "/d/f": 1, "/e": 1, "/": 0, "/d/": 0, "/x": 0, "": 3} {
+		if got := keys.at(path); len(got) != want {
+			t.Errorf("%d keys at %q: %v, want %d", len(got), path, got, want)
+		}
 	}
-	h.drop(1, 3)
-	if _, ok := h.m[1]; ok {
-		t.Fatal("inode entry should be removed when its last owner drops")
+	for _, lock := range []struct {
+		fh, closed uint64 // the open file that it is taken through, 0 if not known, and the one that is closed then
+		want       bool
+	}{{0, 7, true}, {7, 7, true}, {7, 8, false}, {0, 8, false}, {8, 7, false}, {8, 8, true}, {8, 0, true}} {
+		keys.add(fcntl, "s3.fuse.lock:/e", lock.fh)
+		if got := keys.isOf(fcntl, lock.closed); got != lock.want {
+			t.Errorf("%+v: the lock may go with that file: %v", lock, got)
+		}
+	}
+	keys.drop(fcntl, "s3.fuse.lock:/e")
+	keys.drop(fcntl, "s3.fuse.lock:/unknown")
+	if got := keys.of(fcntl); !slices.Equal(got, []string{"s3.fuse.lock:/d/f"}) {
+		t.Fatalf("keys %v after one was given up", got)
+	}
+	keys.drop(fcntl, "s3.fuse.lock:/d/f")
+	keys.dropAll(flock)
+	if len(keys.m) != 0 {
+		t.Fatalf("%v is kept of holders without a lock", keys.m)
 	}
 }
 
