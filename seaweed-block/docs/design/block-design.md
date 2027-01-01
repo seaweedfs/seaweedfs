@@ -67,6 +67,7 @@ stateDiagram-v2
   [*] --> NotReady: backend opened
   NotReady --> Serving: operational and lineage matches the projection
   Serving --> Serving: Read / Write / Sync admitted
+  Serving --> Serving: Write refused, retryable, too few replicas could acknowledge it
   Serving --> StalePrimary: projection epoch, replica or endpoint changed, or unhealthy
   Serving --> StalePrimary: another replica is the primary, an admitted write has no LSN yet
   Serving --> StalePrimary: chunk layer fenced
