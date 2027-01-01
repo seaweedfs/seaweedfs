@@ -215,7 +215,6 @@ func (bcc *BucketConfigCache) RemoveNegativeCache(bucket string) {
 // be read: what that one denies is not known.
 var unreadableBucketPolicy = policy_engine.PolicyDocument{
 	Version: policy_engine.PolicyVersion2012_10_17,
-	Id:      "seaweedfs-unreadable-policy",
 	Statement: []policy_engine.PolicyStatement{{
 		Effect:    policy_engine.PolicyEffectDeny,
 		Principal: policy_engine.NewPolicyPrincipalPtr("*"),

@@ -197,6 +197,19 @@ func TestLoadConfigurationByStateOfAnIdentityFile(t *testing.T) {
 	}
 }
 
+// A user whose file cannot be read exists: it is not created over, but can be deleted.
+func TestCreateUserOverAnUnreadableFile(t *testing.T) {
+	ctx := context.Background()
+	store, server := newPolicyTestStoreWithServer(t)
+	identDir := filer.IamConfigDirectory + "/" + IamIdentitiesDirectory
+	putEntry(t, server, identDir, "x.json", []byte(`{"name":"x","credentials":[null]}`))
+	require.Error(t, store.CreateUser(ctx, &iam_pb.Identity{Name: "x"}))
+	_, err := store.GetUser(ctx, "x")
+	require.Error(t, err, "the file was replaced")
+	require.NoError(t, store.DeleteUser(ctx, "x"))
+	require.NoError(t, store.CreateUser(ctx, &iam_pb.Identity{Name: "x"}))
+}
+
 // A filer that does not answer says nothing about the identity.
 func TestLoadConfigurationFailsWhenTheFilerDoesNotAnswer(t *testing.T) {
 	store, server := newPolicyTestStoreWithServer(t)

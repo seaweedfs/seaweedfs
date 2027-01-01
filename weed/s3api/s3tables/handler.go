@@ -753,7 +753,7 @@ func (h *S3TablesHandler) authorizeAbsentTarget(r *http.Request, filerClient Fil
 		ctx.ResourceTags = bucketTags
 	}
 	if resourceARN != "" &&
-		matchesDenyStatement(operation, principal, bucketPolicy, canonicalARN, ctx) {
+		deniedByPolicy(operation, principal, bucketPolicy, canonicalARN, ctx) {
 		return false
 	}
 	if CheckTableOrBucketPermission(operation, principal, "", "", canonicalARN,

@@ -454,9 +454,12 @@ func (store *FilerEtcStore) SaveConfiguration(ctx context.Context, config *iam_p
 
 func (store *FilerEtcStore) CreateUser(ctx context.Context, identity *iam_pb.Identity) error {
 	// Check if user exists (read specific file)
-	existing, err := store.GetUser(ctx, identity.Name)
-	if err == nil && existing != nil {
+	_, err := store.GetUser(ctx, identity.Name)
+	if err == nil {
 		return credential.ErrUserAlreadyExists
+	}
+	if !errors.Is(err, credential.ErrUserNotFound) {
+		return err
 	}
 	return store.saveIdentity(ctx, identity)
 }
@@ -503,8 +506,9 @@ func (store *FilerEtcStore) UpdateUser(ctx context.Context, username string, ide
 }
 
 func (store *FilerEtcStore) DeleteUser(ctx context.Context, username string) error {
-	// Verify existence first to return ErrUserNotFound if applicable
-	if _, err := store.GetUser(ctx, username); err != nil {
+	// Verify existence first to return ErrUserNotFound if applicable. A file that
+	// cannot be read can be deleted.
+	if _, err := store.GetUser(ctx, username); errors.Is(err, credential.ErrUserNotFound) {
 		return err
 	}
 

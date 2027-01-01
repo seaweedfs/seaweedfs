@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"sync"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
@@ -17,6 +18,8 @@ import (
 // BucketPolicyEngine wraps the policy_engine to provide bucket policy evaluation
 type BucketPolicyEngine struct {
 	engine *policy_engine.PolicyEngine
+	// unreadable has the buckets that unreadableBucketPolicy is in effect for.
+	unreadable sync.Map
 	// UploadConditions is S3ApiServer.uploadConditions. Set by S3ApiServer after
 	// construction to give the engine filer access.
 	UploadConditions func(bucket, object, uploadID string) map[string][]string
@@ -62,6 +65,11 @@ func (bpe *BucketPolicyEngine) LoadBucketPolicy(bucket string, entry *filer_pb.E
 //
 // This function loads the policy directly into the engine
 func (bpe *BucketPolicyEngine) LoadBucketPolicyFromCache(bucket string, policyDoc *policy_engine.PolicyDocument) error {
+	if policyDoc == &unreadableBucketPolicy {
+		bpe.unreadable.Store(bucket, true)
+	} else {
+		bpe.unreadable.Delete(bucket)
+	}
 	if policyDoc == nil {
 		// No policy for this bucket - remove it if it exists
 		bpe.engine.DeleteBucketPolicy(bucket)
@@ -111,8 +119,8 @@ func (bpe *BucketPolicyEngine) repairs(identity *Identity, action Action, bucket
 	if action != s3_constants.ACTION_PUT_BUCKET_POLICY && action != s3_constants.ACTION_DELETE_BUCKET_POLICY || !identity.isAdmin() {
 		return false
 	}
-	policy, err := bpe.engine.GetBucketPolicy(bucket)
-	return err == nil && policy.Id == unreadableBucketPolicy.Id
+	_, unreadable := bpe.unreadable.Load(bucket)
+	return unreadable
 }
 
 // ListBucketPolicies returns all buckets that have policies

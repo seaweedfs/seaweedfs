@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"encoding/json"
 	"net/http"
 	"testing"
 
@@ -76,4 +77,16 @@ func TestUnreadableBucketPolicyDenies(t *testing.T) {
 			assert.Equal(t, http.StatusNoContent, code, body)
 		})
 	}
+}
+
+// A policy that can be read counts as it is, also if it says what stands in for an
+// unreadable one.
+func TestReadablePolicyThatDeniesEverythingBindsAdmins(t *testing.T) {
+	admin := &Identity{Name: "admin", Account: &Account{Id: "admin"}, Actions: []Action{s3_constants.ACTION_ADMIN}}
+	s3a, filer := newPolicyLoadTestServer(t)
+	policy, err := json.Marshal(unreadableBucketPolicy)
+	assert.NoError(t, err)
+	filer.entries["/buckets/"+policyLoadBucket].Extended[BUCKET_POLICY_METADATA_KEY] = policy
+	r := policyLoadRequest(http.MethodDelete, policyLoadBucket, "", "policy")
+	assert.Equal(t, s3err.ErrAccessDenied, s3a.iam.authorizeRequest(r, admin, s3_constants.ACTION_DELETE_BUCKET_POLICY))
 }
