@@ -29,6 +29,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3bucket"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
@@ -1929,6 +1930,21 @@ func (iam *IdentityAccessManagement) IsAccountInUse(id string) bool {
 		}
 	}
 	return false
+}
+
+func (iam *IdentityAccessManagement) sharesCatalogPrincipal(principal, name string) bool {
+	iam.m.RLock()
+	defer iam.m.RUnlock()
+	return slices.ContainsFunc(iam.identities, func(identity *Identity) bool {
+		if identity.Name == name {
+			return false
+		}
+		accountID := ""
+		if identity.Account != nil {
+			accountID = identity.Account.Id
+		}
+		return s3tables.IdentityPrincipal(identity.Name, accountID, identity.Actions) == principal
+	})
 }
 
 func (iam *IdentityAccessManagement) Auth(f http.HandlerFunc, action Action) http.HandlerFunc {

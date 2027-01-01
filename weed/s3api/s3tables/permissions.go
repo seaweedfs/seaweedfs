@@ -231,6 +231,9 @@ type PolicyContext struct {
 	// IdentityPolicy judges an action on a resource under the IAM policies
 	// attached to the caller and its groups; nil when none can apply.
 	IdentityPolicy func(action, resource string, ctx *PolicyContext) (allowed, denied bool)
+	// isOwner tells the owner of the table bucket from the other identities of
+	// its account; nil when the principal stands for the caller alone.
+	isOwner func(principal string) bool
 }
 
 // CheckPermissionWithContext checks permission with optional resource and condition context.
@@ -562,8 +565,9 @@ func checkPermission(operation, principal, owner, resourcePolicy, resourceARN st
 		return false
 	}
 
-	// Owner always has permission.
-	if principal == owner || matchesLegacySubject(owner, principal, ctx) {
+	// Owner always has permission. Being in the owner's account is not enough.
+	if principal == owner && (ctx == nil || ctx.isOwner == nil || ctx.isOwner(principal)) ||
+		matchesLegacySubject(owner, principal, ctx) {
 		return true
 	}
 
@@ -676,7 +680,7 @@ func hasIdentityPermission(operation string, ctx *PolicyContext) bool {
 // hasAdminAction reports whether the action list grants blanket admin access.
 // Legacy static identities may use broad markers or s3 wildcards; s3:* is treated
 // as s3tables:* so shared admin policies still permit table access.
-func hasAdminAction(actions []string) bool {
+func hasAdminAction[A ~string](actions []A) bool {
 	for _, action := range actions {
 		if action == "*" || action == s3_constants.ACTION_ADMIN || action == "s3:*" || action == "s3tables:*" {
 			return true

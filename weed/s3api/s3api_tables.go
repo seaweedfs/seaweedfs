@@ -68,6 +68,12 @@ func (st *S3TablesApiServer) SetLocalAccountChecker(fn func(string) bool) {
 	st.handler.SetLocalAccountChecker(fn)
 }
 
+// SetSharedPrincipalChecker injects the predicate recognizing accounts that
+// several configured identities share.
+func (st *S3TablesApiServer) SetSharedPrincipalChecker(fn func(principal, name string) bool) {
+	st.handler.SetSharedPrincipalChecker(fn)
+}
+
 // SetEncryptionChecker sets the handler's SSE-S3 availability predicate.
 func (st *S3TablesApiServer) SetEncryptionChecker(fn func() bool) {
 	st.handler.SetEncryptionChecker(fn)
@@ -105,6 +111,7 @@ func (s3a *S3ApiServer) registerS3TablesRoutes(router *mux.Router) *mux.Router {
 	})
 	if s3a.iam != nil {
 		s3TablesApi.SetLocalAccountChecker(s3a.iam.IsConfiguredAccountID)
+		s3TablesApi.SetSharedPrincipalChecker(s3a.SharesCatalogPrincipal)
 		s3TablesApi.SetIAMPolicyEvaluator(s3a)
 	}
 	if s3a.iam != nil && s3a.iam.iamIntegration != nil {
