@@ -17,7 +17,7 @@ func TestStoredResourceWithoutARN(t *testing.T) {
 	require.NoError(t, engine.Initialize(&PolicyEngineConfig{DefaultEffect: "Deny", StoreType: "memory"}))
 	for _, tt := range []struct{ resource, action, named, other string }{
 		{"shared/finance/*", "s3:GetObject", "arn:aws:s3:::shared/finance/q4", "arn:aws:s3:::shared/hr/q4"},
-		{"arn:aws:s3::shared/fin${aws:username}nce/*", "s3:GetObject", "arn:aws:s3:::shared/finance/q4", "arn:aws:s3:::shared/hr/q4"},
+		{"arn:aws:s3::sh${aws:username}red/finance/*", "s3:GetObject", "arn:aws:s3:::shared/finance/q4", "arn:aws:s3:::shared/hr/q4"},
 		{"user/b", "iam:GetUser", "arn:aws:iam:::user/b", "arn:aws:iam:::user/c"},
 		{"bucket/b/*", "s3tables:GetTable", "arn:aws:s3tables:us-east-1:000000000000:bucket/b/table/t", "arn:aws:s3tables:us-east-1:000000000000:bucket/c/table/t"},
 	} {
