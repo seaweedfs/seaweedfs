@@ -558,7 +558,7 @@ func TestReadKeepsAMarkerStoredOnAnotherFiler(t *testing.T) {
 			if tc.pointer {
 				folder.Extended = map[string][]byte{s3_constants.ExtLatestVersionIdKey: []byte("gone"), s3_constants.ExtLatestVersionFileNameKey: []byte("v_gone")}
 			}
-			keyFiler.entries[versionsPath] = folder
+			keyFiler.entries[versionsPath] = proto.Clone(folder).(*filer_pb.Entry)
 			if tc.orphan {
 				keyFiler.entries[versionsPath+"/x"] = &filer_pb.Entry{Name: "x", Attributes: &filer_pb.FuseAttributes{}}
 			}
