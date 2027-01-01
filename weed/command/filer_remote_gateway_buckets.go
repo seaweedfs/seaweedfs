@@ -426,6 +426,9 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 					return err
 				}
 				if resp.Directory == message.NewParentPath && message.OldEntry.Name == message.NewEntry.Name {
+					if filer.RemovesPrefixObject(message) {
+						return deleteEntryObject(option, client, string(oldBucket), oldRemoteStorageMountLocation, resp)
+					}
 					// update the same entry; the sync-stamp check holds only
 					// for updates in place: a rename keeps the mtime, so a
 					// synced or pending-stamped rename must still run
@@ -442,7 +445,7 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 						oldDest := toRemoteStorageLocation(oldBucket, util.NewFullPath(resp.Directory, message.OldEntry.Name), oldRemoteStorageMountLocation)
 						updated, err := client.UpdateFileMetadata(oldDest, message.OldEntry, message.NewEntry)
 						if err != nil {
-							return err
+							return unlessObjectDeleted(option, message, err)
 						}
 						remoteEntry := message.NewEntry.RemoteEntry
 						if remoteEntry == nil {

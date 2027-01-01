@@ -2,6 +2,7 @@ package filer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -13,6 +14,9 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// ErrNotMounted reports a path that no remote mount covers.
+var ErrNotMounted = errors.New("not mounted")
+
 // FindMountedRemoteMapping returns the mount point covering dir and its remote
 // location. Matches on path components so a sibling name sharing a prefix does
 // not collide, and the longest mount wins when mounts nest.
@@ -23,7 +27,7 @@ func FindMountedRemoteMapping(mappings *remote_pb.RemoteStorageMapping, dir stri
 		}
 	}
 	if localMountedDir == "" {
-		return "", nil, fmt.Errorf("%s is not mounted", dir)
+		return "", nil, fmt.Errorf("%s is %w", dir, ErrNotMounted)
 	}
 	return
 }

@@ -1490,7 +1490,7 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 		*metadataEvents = append(*metadataEvents, metadataEvent{
 			oldEntry:        existingTarget,
 			deleteChunks:    true,
-			deleteOldRemote: existingTarget.Remote != nil && copiedRemote == nil && !deferredCopy,
+			deleteOldRemote: existingTarget.Remote != nil && copiedRemote == nil && !deferredCopy && !existingTarget.IsDirectory(),
 			// no event is sent of a rename out of the folder of the metadata log
 			replaced: !existingTarget.IsDirectory() && !strings.HasPrefix(string(oldPath), filer.SystemLogDir),
 		})
@@ -1504,8 +1504,9 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 		if existingTarget.Remote != nil {
 			targetCtx = filer.WithKeepRemoteObject(targetCtx)
 		}
-		if copiedRemote != nil || deferredCopy {
-			// the copy has replaced or still needs the target's object; keep it
+		if copiedRemote != nil || deferredCopy || existingTarget.IsDirectory() && fs.filer.IsUnderRemoteMount(newPath) {
+			// The copy has replaced or still needs the target's object; keep it.
+			// Removing a folder there would take the children copied into it.
 			targetCtx = filer.WithKeepRemoteObject(targetCtx)
 			existingTarget.Extended = maps.Clone(existingTarget.Extended)
 			if existingTarget.Extended == nil {
@@ -1689,7 +1690,8 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 			return err
 		}
 	}
-	keepOldRemote := copiedRemote != nil || deferredCopy
+	// Nothing writes a folder's own object to its new key, so the old one stays.
+	keepOldRemote := copiedRemote != nil || deferredCopy || entry.IsDirectory()
 
 	if moveFolderSubEntries != nil {
 		if moveChildrenErr := moveFolderSubEntries(); moveChildrenErr != nil {

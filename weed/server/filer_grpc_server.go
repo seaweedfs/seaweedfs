@@ -694,9 +694,11 @@ func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_
 	if replaced == nil && !req.SkipCheckParentDirectory {
 		fs.ensureParentsAfterCommit(ctx, newEntry, req.IsFromOtherCluster)
 	}
+	fs.filer.NoteRemovedPrefixObject(replaced, newEntry, req.IsFromOtherCluster)
 	fs.filer.NotifyUpdateEvent(ctx, replaced, newEntry, true, req.IsFromOtherCluster, req.Signatures)
 	fs.filer.DeleteChunksIfNotNew(ctx, replaced, newEntry)
-	return false, nil
+	err = fs.filer.DeleteRemovedPrefixObject(ctx, replaced, newEntry, req.IsFromOtherCluster)
+	return err != nil, err
 }
 
 // ensureParentsAfterCommit makes the directories missing above entry, which a
@@ -2317,8 +2319,16 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	fs.filer.DeleteReplacedChunks(newEntry.FullPath, garbage)
 
 	ctx, eventSink := filer.WithMetadataEventSink(ctx)
+	if transactional {
+		fs.filer.NoteRemovedPrefixObject(entry, newEntry, req.IsFromOtherCluster)
+	}
 	fs.filer.NotifyUpdateEvent(ctx, entry, newEntry, true, req.IsFromOtherCluster, req.Signatures)
 	resp.MetadataEvent = eventSink.Last()
+	if transactional {
+		if err := fs.filer.DeleteRemovedPrefixObject(ctx, entry, newEntry, req.IsFromOtherCluster); err != nil {
+			return &filer_pb.UpdateEntryResponse{}, err
+		}
+	}
 
 	return resp, nil
 }
