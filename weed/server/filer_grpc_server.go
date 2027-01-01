@@ -815,7 +815,14 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 	}
 	lockPath := util.FullPath(req.LockKey)
 	locked := []util.FullPath{uploadPath, lockPath, util.FullPath(req.ConditionKey), pointerPath}
-	unlock, _ := filer.LockEntryPaths(fs.entryLockTable, "ObjectTransaction", locked...)
+	// The entries the mutations write may have other directories above them than
+	// these paths: a version goes into <key>.versions, a sibling of the key. Without
+	// their locks a delete or rename of such a directory does not wait for the write.
+	mutated := slices.Clone(locked)
+	for _, m := range req.Mutations {
+		mutated = append(mutated, mutationPath(m))
+	}
+	unlock, _ := filer.LockEntryPaths(fs.entryLockTable, "ObjectTransaction", mutated...)
 	defer unlock()
 	if err := fs.sentWrites.wait(locked...); err != nil {
 		return nil, err
@@ -1220,6 +1227,15 @@ func (fs *FilerServer) patchEntryInTransaction(ctx context.Context, m *filer_pb.
 	return uncertain, err
 }
 
+// mutationPath is the entry a mutation changes.
+func mutationPath(m *filer_pb.ObjectMutation) util.FullPath {
+	name := m.Name
+	if m.Type == filer_pb.ObjectMutation_PUT && m.Entry != nil {
+		name = m.Entry.Name
+	}
+	return util.JoinPath(m.Directory, name)
+}
+
 // checkMutationCondition evaluates a mutation's optional precondition under the
 // transaction's lock, against condition_key when set or the mutation's target
 // (the PUT's entry path, else directory/name). Unlike the request-level
@@ -1233,11 +1249,7 @@ func (fs *FilerServer) checkMutationCondition(ctx context.Context, m, removal *f
 	}
 	target := util.FullPath(m.ConditionKey)
 	if target == "" {
-		name := m.Name
-		if m.Type == filer_pb.ObjectMutation_PUT && m.Entry != nil {
-			name = m.Entry.Name
-		}
-		target = util.JoinPath(m.Directory, name)
+		target = mutationPath(m)
 	}
 	current, err := fs.filer.FindEntry(ctx, target)
 	if err != nil && err != filer_pb.ErrNotFound {

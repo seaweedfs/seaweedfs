@@ -2,6 +2,8 @@ package weed_server
 
 import (
 	"context"
+	"errors"
+	"sync"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -99,5 +101,56 @@ func TestRefuseObjectLockedRenameTarget(t *testing.T) {
 	err := renameRefusingLocked(newRaceTestServer(t, store), "/src", "/dst")
 	if status.Code(err) != codes.FailedPrecondition || !raceTestHas(store, "/src") {
 		t.Fatalf("got %v, want FailedPrecondition and the source in place", err)
+	}
+}
+
+// putVersion sends the transaction S3 stores a version of key with. It locks
+// the key, which is a sibling of the directory the version goes into.
+func putVersion(server *FilerServer, key util.FullPath) error {
+	dir := key + s3_constants.VersionsFolder
+	resp, err := server.ObjectTransaction(context.Background(), &filer_pb.ObjectTransactionRequest{
+		LockKey: string(key),
+		Mutations: []*filer_pb.ObjectMutation{{
+			Type:      filer_pb.ObjectMutation_PUT,
+			Directory: string(dir),
+			Entry:     underLegalHold(newFileEntry(string(dir.Child("v_1")), 200)).ToProtoEntry(),
+		}},
+	})
+	if err == nil && resp.GetError() != "" {
+		err = errors.New(resp.GetError())
+	}
+	return err
+}
+
+func TestVersionPutWaitsForTheCheckOfItsDirectory(t *testing.T) {
+	for op, call := range map[string]func(*FilerServer) error{
+		"delete": func(server *FilerServer) error { return deleteRefusingLocked(server, "/D/k.versions") },
+		"rename": func(server *FilerServer) error { return renameRefusingLocked(server, "/D/k.versions", "/moved") },
+	} {
+		t.Run(op, func(t *testing.T) {
+			store := newRenameTestStore()
+			for i, dir := range []string{"/D", "/D/k.versions", "/D/k.versions/~"} {
+				store.entries[dir] = newDirectoryEntry(dir, uint64(100+i))
+			}
+			server := newRaceTestServer(t, store)
+
+			var put racingCall
+			var once sync.Once
+			store.afterList = func(dir util.FullPath) {
+				if dir == "/D/k.versions/~" {
+					once.Do(func() { put.start(t, func() error { return putVersion(server, "/D/k") }) })
+				}
+			}
+			if err := call(server); err != nil {
+				t.Errorf("%s: %v", op, err)
+			}
+			put.finish(t)
+			if put.landed {
+				t.Errorf("the version was stored while the %s was checking its directory", op)
+			}
+			if !raceTestHas(store, "/D/k.versions/v_1") {
+				t.Errorf("the locked version is gone from its key")
+			}
+		})
 	}
 }
