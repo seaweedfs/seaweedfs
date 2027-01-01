@@ -149,6 +149,10 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
+	if errCode := s3a.checkNewBucket(r, object); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
 	if errCode, _ := s3a.checkPolicyWithEntry(r, bucket, object, string(s3_constants.ACTION_WRITE), "", nil); errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
@@ -225,7 +229,7 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 		// The filer mkdir below would implicitly create a missing bucket, so gate it
 		// on the same auto-create policy as regular uploads.
 		if err := s3a.checkBucket(r, bucket); err == s3err.ErrNoSuchBucket {
-			if !s3a.handleAutoCreateBucket(w, r, bucket, "PutObjectHandler") {
+			if !s3a.handleAutoCreateBucket(w, r, bucket, object, "PutObjectHandler") {
 				return
 			}
 		} else if err != s3err.ErrNone {
@@ -265,7 +269,7 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 		if err != nil {
 			if errors.Is(err, filer_pb.ErrNotFound) {
 				// Auto-create bucket if it doesn't exist (requires Admin permission)
-				if !s3a.handleAutoCreateBucket(w, r, bucket, "PutObjectHandler") {
+				if !s3a.handleAutoCreateBucket(w, r, bucket, object, "PutObjectHandler") {
 					return
 				}
 				// Re-fetch versioning state to handle race conditions where
@@ -1335,6 +1339,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		}
 		return s3a.checkConditionalHeaders(r, bucket, object)
 	}
+	writeCtx := context.WithoutCancel(r.Context()) // a write that was sent is waited for
 	createOnce := func(cond *filer_pb.WriteCondition, guard replaceGuard) s3err.ErrorCode {
 		putCond := bothHold(cond, guard.replaced)
 		createCond = bothHold(putCond, guard.current)
@@ -1349,7 +1354,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 				}
 				req := routedPutRequest(s3a.objectRouteKey(bucket, object), lockKey, filePath, entry, request, conditionKey, altKey, altKey != "", putCond, "", nil)
 				req.RequestId = uuid.NewString()
-				resp, err := client.ObjectTransaction(context.Background(), req)
+				resp, err := client.ObjectTransaction(writeCtx, req)
 				if err == nil {
 					if err = routedPutError(resp); errors.Is(err, errObjectPrecondition) || errors.Is(err, errUploadRemoved) {
 						err = filer_pb.ErrPreconditionFailed
@@ -1361,7 +1366,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 				}
 			}
 			glog.V(3).Infof("putToFiler: Calling CreateEntry for %s", filePath)
-			return filer_pb.CreateEntryWithResponse(context.Background(), client, &filer_pb.CreateEntryRequest{
+			return filer_pb.CreateEntryWithResponse(writeCtx, client, &filer_pb.CreateEntryRequest{
 				Directory:          path.Dir(filePath),
 				Entry:              entry,
 				Condition:          putCond,
@@ -1507,7 +1512,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 					}
 				}
 				remintVersion()
-				resp, err = s3a.routedPut(owner, routeKey, lockKey, filePath, entry, sent, conditionKey, altKey, altKey != "", guard, guardKey, finalizeMutations)
+				resp, err = s3a.routedPut(writeCtx, owner, routeKey, lockKey, filePath, entry, sent, conditionKey, altKey, altKey != "", guard, guardKey, finalizeMutations)
 				if err != nil || resp.ErrorCode != filer_pb.FilerError_PRECONDITION_FAILED {
 					break
 				}
@@ -1537,7 +1542,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 					conditionKey = condAltKey + "/" + resolved.Name
 				}
 				glog.Warningf("putToFiler: routed PUT to %s precondition-failed for %s; resending against %s", owner, filePath, conditionKey)
-				resp, err = s3a.routedPut(owner, routeKey, lockKey, filePath, entry, cond, conditionKey, condAltKey, false, decided.replaced, "", finalizeMutations)
+				resp, err = s3a.routedPut(writeCtx, owner, routeKey, lockKey, filePath, entry, cond, conditionKey, condAltKey, false, decided.replaced, "", finalizeMutations)
 				if err == nil && resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED && firstMutationFailed(resp) {
 					createCode = s3err.ErrServiceUnavailable
 				}

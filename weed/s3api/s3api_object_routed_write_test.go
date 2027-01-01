@@ -499,7 +499,7 @@ func TestFakeFilerOnReusedPortIsReachable(t *testing.T) {
 		option:      &S3ApiServerOption{GrpcDialOption: dialOption},
 		filerClient: wdclient.NewFilerClient([]pb.ServerAddress{liveAddr}, dialOption, ""),
 	}
-	if _, err := s3a.objectTxnOnFiler(deadOwner, &filer_pb.ObjectTransactionRequest{LockKey: "/buckets/b/o", RouteKey: "s3.object.write:/buckets/b/o"}); err != nil {
+	if _, err := s3a.objectTxnOnFiler(context.Background(), deadOwner, &filer_pb.ObjectTransactionRequest{LockKey: "/buckets/b/o", RouteKey: "s3.object.write:/buckets/b/o"}); err != nil {
 		t.Fatalf("expected failover success, got %v", err)
 	}
 
@@ -514,7 +514,7 @@ func TestFakeFilerOnReusedPortIsReachable(t *testing.T) {
 	t.Cleanup(srv.Stop)
 
 	direct := &S3ApiServer{option: &S3ApiServerOption{GrpcDialOption: dialOption}}
-	if _, err := direct.objectTxnOnFiler(fakeFilerAddress(lis), &filer_pb.ObjectTransactionRequest{LockKey: "/buckets/b/o"}); err != nil {
+	if _, err := direct.objectTxnOnFiler(context.Background(), fakeFilerAddress(lis), &filer_pb.ObjectTransactionRequest{LockKey: "/buckets/b/o"}); err != nil {
 		t.Fatalf("fake filer on a reused port: %v", err)
 	}
 	if got := atomic.LoadInt32(&reused.calls); got != 1 {
@@ -539,7 +539,7 @@ func TestObjectTxnFailsOverStaleOwner(t *testing.T) {
 
 	// Owner not yet flagged: the first attempt dials it, fails fast, then fails
 	// over to the live filer and flags the owner unreachable.
-	resp, err := s3a.objectTxnOnFiler(deadOwner, req)
+	resp, err := s3a.objectTxnOnFiler(context.Background(), deadOwner, req)
 	if err != nil {
 		t.Fatalf("expected failover success, got %v", err)
 	}
@@ -554,7 +554,7 @@ func TestObjectTxnFailsOverStaleOwner(t *testing.T) {
 	}
 
 	// Once flagged, the owner is skipped entirely and the write still lands.
-	if _, err := s3a.objectTxnOnFiler(deadOwner, req); err != nil {
+	if _, err := s3a.objectTxnOnFiler(context.Background(), deadOwner, req); err != nil {
 		t.Fatalf("expected success while owner flagged, got %v", err)
 	}
 	if got := atomic.LoadInt32(&live.calls); got != 2 {
@@ -578,7 +578,7 @@ func TestObjectTxnNoReplayAfterSend(t *testing.T) {
 	}
 	req := &filer_pb.ObjectTransactionRequest{LockKey: "/buckets/b/o", RouteKey: "s3.object.write:/buckets/b/o"}
 
-	if _, err := s3a.objectTxnOnFiler(ownerAddr, req); err == nil {
+	if _, err := s3a.objectTxnOnFiler(context.Background(), ownerAddr, req); err == nil {
 		t.Fatal("expected the lost response to surface as an error")
 	}
 	if got := atomic.LoadInt32(&backup.calls); got != 0 {
@@ -636,7 +636,7 @@ func TestRoutedMultipartFinalize(t *testing.T) {
 	}
 
 	chunks := []*filer_pb.FileChunk{{FileId: "1,01637037d6"}}
-	_, code := s3a.routedMultipartFinalize(owner, "b", "obj", false, "/buckets/b/obj.versions", "v_1", chunks, func(entry *filer_pb.Entry) {
+	_, code := s3a.routedMultipartFinalize(t.Context(), owner, "b", "obj", false, "/buckets/b/obj.versions", "v_1", chunks, func(entry *filer_pb.Entry) {
 		entry.Extended = map[string][]byte{s3_constants.SeaweedFSUploadId: []byte("up1")}
 	}, "up1", clause(filer_pb.WriteCondition_IF_NOT_EXISTS), nil)
 	if code != s3err.ErrNone {
@@ -711,7 +711,7 @@ func TestRoutedMkFileKeepsFilerErrorCode(t *testing.T) {
 		},
 	}
 
-	_, err := s3a.writeMultipartObject(owner, "s3.object.write:/buckets/b/o", "/buckets/b", "o", nil, nil, nil, nil, "", nil)
+	_, err := s3a.writeMultipartObject(t.Context(), owner, "s3.object.write:/buckets/b/o", "/buckets/b", "o", nil, nil, nil, nil, "", nil)
 	if !errors.Is(err, filer_pb.ErrEntryNameTooLong) {
 		t.Fatalf("writeMultipartObject returned %v, want ErrEntryNameTooLong", err)
 	}
@@ -736,7 +736,7 @@ func TestWriteMultipartObjectCarriesFinalize(t *testing.T) {
 		t.Fatalf("routedUploadRemoval: %v", err)
 	}
 	finalize := []*filer_pb.ObjectMutation{{Type: filer_pb.ObjectMutation_PATCH_EXTENDED, Directory: "/buckets/b", Name: "o.versions"}}
-	if _, err := s3a.writeMultipartObject(owner, "s3.object.write:/buckets/b/o", "/buckets/b", "o", nil, nil, removal, nil, "", finalize); err != nil {
+	if _, err := s3a.writeMultipartObject(t.Context(), owner, "s3.object.write:/buckets/b/o", "/buckets/b", "o", nil, nil, removal, nil, "", finalize); err != nil {
 		t.Fatalf("writeMultipartObject: %v", err)
 	}
 	req := filer.lastReq
@@ -767,7 +767,7 @@ func TestWriteMultipartObjectRemovesUploadDir(t *testing.T) {
 	if err != nil {
 		t.Fatalf("routedUploadRemoval: %v", err)
 	}
-	if _, err := s3a.writeMultipartObject(owner, "s3.object.write:/buckets/b/o", "/buckets/b", "o", nil, nil, removal, nil, "", nil); err != nil {
+	if _, err := s3a.writeMultipartObject(t.Context(), owner, "s3.object.write:/buckets/b/o", "/buckets/b", "o", nil, nil, removal, nil, "", nil); err != nil {
 		t.Fatalf("writeMultipartObject: %v", err)
 	}
 

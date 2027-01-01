@@ -559,7 +559,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 				return s3err.ErrNone
 			}
 			var finErr error
-			dstVersionId, etag, logTsNs, finErr = s3a.finalizeCopyDestination("", dstBucket, dstObject, dstVersioningState, updatedEntry, nil, replaceGuard{replaced: entryUnchanged(rawEntry)})
+			dstVersionId, etag, logTsNs, finErr = s3a.finalizeCopyDestination(context.WithoutCancel(r.Context()), "", dstBucket, dstObject, dstVersioningState, updatedEntry, nil, replaceGuard{replaced: entryUnchanged(rawEntry)})
 			if errors.Is(finErr, errReplacedEntryChanged) {
 				return s3err.ErrConditionalRequestConflict
 			}
@@ -862,7 +862,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 			}
 		}
 		var finalizeErr error
-		dstVersionId, etag, logTsNs, finalizeErr = s3a.finalizeCopyDestination(owner, dstBucket, dstObject, dstVersioningState, dstEntry, cond, guard)
+		dstVersionId, etag, logTsNs, finalizeErr = s3a.finalizeCopyDestination(context.WithoutCancel(r.Context()), owner, dstBucket, dstObject, dstVersioningState, dstEntry, cond, guard)
 		if errors.Is(finalizeErr, errReplacedEntryChanged) || guard.isSet() && errors.Is(finalizeErr, errObjectPrecondition) {
 			// Either the request's condition failed or the guard.
 			if errCode := s3a.checkConditionalHeaders(r, dstBucket, dstObject); errCode != s3err.ErrNone {
@@ -877,7 +877,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 		if errors.Is(finalizeErr, errLatestVersionChanged) {
 			return s3err.ErrConditionalRequestConflict
 		}
-		writeAttempted = !errors.Is(finalizeErr, errCopyVersionLookup) && !errors.Is(finalizeErr, filer_pb.ErrExistingIsDirectory)
+		writeAttempted = !errors.Is(finalizeErr, errCopyVersionLookup) && !errors.Is(finalizeErr, filer_pb.ErrExistingIsDirectory) && !errors.Is(finalizeErr, filer_pb.ErrBucketDeleted)
 		if finalizeErr != nil {
 			return filerErrorToS3Error(finalizeErr)
 		}
@@ -1036,7 +1036,7 @@ var errCopyVersionLookup = errors.New("look up destination version format before
 // versioning is suspended, cond must hold on the current object there, and so must
 // guard. It returns the filer's stamp of the commit, 0 when the write path does not
 // return one.
-func (s3a *S3ApiServer) finalizeCopyDestination(owner pb.ServerAddress, dstBucket, dstObject, dstVersioningState string, dstEntry *filer_pb.Entry, cond *filer_pb.WriteCondition, guard replaceGuard) (versionId string, etag string, logTsNs int64, err error) {
+func (s3a *S3ApiServer) finalizeCopyDestination(ctx context.Context, owner pb.ServerAddress, dstBucket, dstObject, dstVersioningState string, dstEntry *filer_pb.Entry, cond *filer_pb.WriteCondition, guard replaceGuard) (versionId string, etag string, logTsNs int64, err error) {
 	normalizedObject := s3_constants.NormalizeObjectKey(dstObject)
 	dstPath := util.FullPath(fmt.Sprintf("%s/%s", s3a.bucketDir(dstBucket), normalizedObject))
 	dstDir, dstName := dstPath.DirAndName()
@@ -1083,7 +1083,7 @@ func (s3a *S3ApiServer) finalizeCopyDestination(owner pb.ServerAddress, dstBucke
 						Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: versionsEntry,
 					}}}
 				}
-				resp, err := s3a.routedPut(owner, s3a.objectRouteKey(dstBucket, normalizedObject), string(dstPath), versionsDir+"/"+versionEntry.Name, versionEntry, request, conditionKey, altKey, altKey != "", latestGuard, versionsDir, []*filer_pb.ObjectMutation{
+				resp, err := s3a.routedPut(ctx, owner, s3a.objectRouteKey(dstBucket, normalizedObject), string(dstPath), versionsDir+"/"+versionEntry.Name, versionEntry, request, conditionKey, altKey, altKey != "", latestGuard, versionsDir, []*filer_pb.ObjectMutation{
 					s3a.latestPointerRecompute(dstBucket, normalizedObject, useInvertedFormat, "", true),
 				})
 				if owner == "" && status.Code(err) == codes.Unimplemented {
@@ -1116,7 +1116,7 @@ func (s3a *S3ApiServer) finalizeCopyDestination(owner pb.ServerAddress, dstBucke
 			}
 		}
 
-		if err = s3a.mkFile(s3a.bucketDir(dstBucket), versionObjectPath, dstEntry.Chunks, func(entry *filer_pb.Entry) {
+		if err = s3a.mkFile(ctx, s3a.bucketDir(dstBucket), versionObjectPath, dstEntry.Chunks, func(entry *filer_pb.Entry) {
 			copyEntryToTarget(entry, dstEntry)
 		}); err != nil {
 			return "", "", 0, err
@@ -1142,7 +1142,7 @@ func (s3a *S3ApiServer) finalizeCopyDestination(owner pb.ServerAddress, dstBucke
 		}
 		// Without cond, which the gateway has checked on the current version.
 		request, conditionKey, altKey := guard.inRequest(nil, "")
-		if logTsNs, err = s3a.writeMultipartObject(owner, s3a.objectRouteKey(dstBucket, normalizedObject), dstDir, dstName, dstEntry.Chunks, func(entry *filer_pb.Entry) {
+		if logTsNs, err = s3a.writeMultipartObject(ctx, owner, s3a.objectRouteKey(dstBucket, normalizedObject), dstDir, dstName, dstEntry.Chunks, func(entry *filer_pb.Entry) {
 			copyEntryToTarget(entry, dstEntry)
 		}, &uploadRemovalTxn{conditionKey: conditionKey, putCondition: guard.replaced}, request, altKey, finalize); err != nil {
 			return "", "", 0, replacedEntryError(err)
@@ -1166,7 +1166,7 @@ func (s3a *S3ApiServer) finalizeCopyDestination(owner pb.ServerAddress, dstBucke
 		// destination must commit there too — a destination written to the
 		// default filer is invisible to the next copy until replication.
 		request, replaced := joinGuard(cond, guard.replaced)
-		if logTsNs, err = s3a.writeMultipartObject(owner, s3a.objectRouteKey(dstBucket, normalizedObject), dstDir, dstName, dstEntry.Chunks, func(entry *filer_pb.Entry) {
+		if logTsNs, err = s3a.writeMultipartObject(ctx, owner, s3a.objectRouteKey(dstBucket, normalizedObject), dstDir, dstName, dstEntry.Chunks, func(entry *filer_pb.Entry) {
 			copyEntryToTarget(entry, dstEntry)
 		}, &uploadRemovalTxn{putCondition: replaced}, request, "", nil); err != nil {
 			return "", "", 0, replacedEntryError(err)
@@ -1690,7 +1690,7 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 	}
 
 	upload := s3a.uploadFiler(dstBucket, dstObject)
-	if err := upload.mkFile(uploadDir, partName, dstEntry.Chunks, func(entry *filer_pb.Entry) {
+	if err := upload.mkFile(context.WithoutCancel(r.Context()), uploadDir, partName, dstEntry.Chunks, func(entry *filer_pb.Entry) {
 		entry.Attributes = dstEntry.Attributes
 		entry.Extended = dstEntry.Extended
 	}); err != nil {

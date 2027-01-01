@@ -328,7 +328,7 @@ func TestRenameKeyHoldingNestedKeysCopiesTheObject(t *testing.T) {
 		Attributes: &filer_pb.FuseAttributes{FileSize: 8},
 		Chunks:     []*filer_pb.FileChunk{{FileId: "3,6700000001", Size: 8, IsChunkManifest: true}},
 	}
-	require.Equal(t, s3err.ErrNone, s3a.renameKeyHoldingNestedKeys("b", "src", "dst", src, cloneProtoEntry(src)))
+	require.Equal(t, s3err.ErrNone, s3a.renameKeyHoldingNestedKeys(t.Context(), "b", "src", "dst", src, cloneProtoEntry(src)))
 
 	dst := filerImpl.entries["/buckets/b/dst"]
 	require.Len(t, dst.GetChunks(), len(held))
@@ -387,7 +387,7 @@ func TestRenameKeyHoldingNestedKeysFailedCreate(t *testing.T) {
 				Attributes: &filer_pb.FuseAttributes{FileSize: 5},
 				Chunks:     []*filer_pb.FileChunk{{FileId: "3,6500000001", Size: 5}},
 			}
-			require.Equal(t, tc.want, s3a.renameKeyHoldingNestedKeys("b", "src", "dst", src, cloneProtoEntry(src)))
+			require.Equal(t, tc.want, s3a.renameKeyHoldingNestedKeys(t.Context(), "b", "src", "dst", src, cloneProtoEntry(src)))
 			require.Len(t, first.conds, 1, "the create was sent again")
 			if tc.ownStores {
 				require.Empty(t, next.conds, "the create was sent to the next filer")

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -98,6 +100,66 @@ func TestRequiredBucketIsDeletedByAnotherFiler(t *testing.T) {
 	}
 }
 
+func (c *twoFilers) renameFile(ctx context.Context, from, to util.FullPath) error {
+	oldDir, oldName := from.DirAndName()
+	newDir, newName := to.DirAndName()
+	return pb.WithFilerClient(false, 0, c.addrA, c.dial, func(client filer_pb.SeaweedFilerClient) error {
+		_, err := client.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{OldDirectory: oldDir, OldName: oldName, NewDirectory: newDir, NewName: newName})
+		return err
+	})
+}
+
+// A bucket made again under the name of a deleted one is another bucket, also for a
+// write over an entry that it has.
+func TestWriteForAnEarlierBucketOfTheName(t *testing.T) {
+	for _, how := range append([]string{"rename"}, requireBucketWrites...) {
+		t.Run(how, func(t *testing.T) {
+			c := newTwoFilers(t)
+			setRing(c.fsA, 0, []pb.ServerAddress{c.addrB})
+			setRing(c.fsB, 0, []pb.ServerAddress{c.addrB})
+			ctx := context.Background()
+			require.NoError(t, c.store.InsertEntry(ctx, newDirectoryEntry("/test-buckets/b", 7)))
+			unnumbered := newDirectoryEntry("/test-buckets/old", 0)
+			require.NoError(t, c.store.InsertEntry(ctx, unnumbered))
+
+			write := func(inode uint64, p util.FullPath) error {
+				ctx := filer_pb.WithBucketInode(filer_pb.WithBucketRequired(ctx), inode)
+				if how != "rename" {
+					return c.writeFile(ctx, how, p)
+				}
+				if err := c.writeFile(context.Background(), "create", "/test-buckets/b/source"); err != nil {
+					return err
+				}
+				return c.renameFile(ctx, "/test-buckets/b/source", p)
+			}
+			for _, inode := range []uint64{6, math.MaxUint64} {
+				if err := write(inode, "/test-buckets/b/dir/k"); err == nil || !strings.Contains(err.Error(), filer_pb.ErrBucketDeleted.Error()) {
+					t.Fatalf("write for bucket %d: %v", inode, err)
+				}
+			}
+			for _, p := range []string{"/test-buckets/b/dir", "/test-buckets/b/dir/k"} {
+				require.False(t, raceTestHas(c.store, p), "the refused write stored %s", p)
+			}
+			require.NoError(t, write(7, "/test-buckets/b/dir/k"))
+			if how != "rename" {
+				require.NoError(t, write(unnumbered.ShownInode(), "/test-buckets/old/k"))
+				require.NoError(t, write(6, "/test-buckets/.system/k"))
+				require.NoError(t, write(6, "/etc/k"))
+			}
+			if how == "exclusive create" {
+				return
+			}
+			stored, err := c.store.FindEntry(ctx, "/test-buckets/b/dir/k")
+			require.NoError(t, err)
+			require.Error(t, write(6, "/test-buckets/b/dir/k"))
+			after, err := c.store.FindEntry(ctx, "/test-buckets/b/dir/k")
+			require.NoError(t, err)
+			require.Equal(t, stored.Attr, after.Attr, "the refused write changed the entry")
+			require.NoError(t, write(7, "/test-buckets/b/dir/k"))
+		})
+	}
+}
+
 // A filer with its own store may have yet to replay a bucket just made.
 func TestRequiredBucketIsWithItsOwner(t *testing.T) {
 	for _, how := range requireBucketWrites {
@@ -124,6 +186,19 @@ func TestRequiredBucketIsWithItsOwner(t *testing.T) {
 			}
 			if err := c.writeFile(required, how, object); err != nil || !raceTestHas(storeA, string(object)) {
 				t.Errorf("write into a bucket that its owner has: %v", err)
+			}
+
+			// A bucket of before is still here.
+			ctx := context.Background()
+			require.NoError(t, c.store.InsertEntry(ctx, newDirectoryEntry(string(bucket), 8)))
+			require.NoError(t, storeA.InsertEntry(ctx, newDirectoryEntry(string(bucket), 7)))
+			object = bucket.Child("k")
+			require.NoError(t, storeA.DeleteEntry(ctx, object))
+			if err := c.writeFile(filer_pb.WithBucketInode(required, 9), how, object); !errors.Is(err, filer_pb.ErrBucketDeleted) {
+				t.Errorf("write for a bucket that no filer has: %v", err)
+			}
+			if err := c.writeFile(filer_pb.WithBucketInode(required, 8), how, object); err != nil {
+				t.Errorf("write for the bucket of its owner: %v", err)
 			}
 		})
 	}

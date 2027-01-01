@@ -511,6 +511,10 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 	}
 	defer unlockRename()
 
+	if err := fs.filer.CheckExistingBucket(fs.withCallersBucket(ctx), newParent.Child(req.NewName), true); err != nil {
+		return nil, err
+	}
+
 	// a SQL store keeps the transaction in the context and refuses calls
 	// through it once committed; the work after the commit uses this one
 	afterCommitCtx := ctx

@@ -649,7 +649,7 @@ func TestHandleAutoCreateBucketDisabled(t *testing.T) {
 	req := newBucketRequest(http.MethodPut, "test-bucket", "", "")
 	rec := httptest.NewRecorder()
 
-	if s3a.handleAutoCreateBucket(rec, req, "test-bucket", "PutObjectHandler") {
+	if s3a.handleAutoCreateBucket(rec, req, "test-bucket", "key", "PutObjectHandler") {
 		t.Fatal("expected auto-create to be rejected")
 	}
 	if rec.Code != http.StatusNotFound {
@@ -665,7 +665,7 @@ func TestHandleAutoCreateBucketNonAdmin(t *testing.T) {
 	req := newBucketRequest(http.MethodPut, "test-bucket", "", "")
 	rec := httptest.NewRecorder()
 
-	if s3a.handleAutoCreateBucket(rec, req, "test-bucket", "PutObjectHandler") {
+	if s3a.handleAutoCreateBucket(rec, req, "test-bucket", "key", "PutObjectHandler") {
 		t.Fatal("expected auto-create to be rejected")
 	}
 	if rec.Code != http.StatusForbidden {
@@ -713,7 +713,7 @@ func TestAutoCreateBucketScopedAdmin(t *testing.T) {
 			}))
 			rec := httptest.NewRecorder()
 
-			if got := s3a.handleAutoCreateBucket(rec, req, tc.bucket, "PutObjectHandler"); got != tc.allowed {
+			if got := s3a.handleAutoCreateBucket(rec, req, tc.bucket, "key", "PutObjectHandler"); got != tc.allowed {
 				t.Fatalf("handleAutoCreateBucket = %v, want %v (status %d, body %s)", got, tc.allowed, rec.Code, rec.Body.String())
 			}
 			if !tc.allowed {
@@ -788,7 +788,7 @@ func TestAutoCreateBucketAttachedPolicy(t *testing.T) {
 			}))
 			rec := httptest.NewRecorder()
 
-			if got := s3a.handleAutoCreateBucket(rec, req, bucket, "PutObjectHandler"); got != tc.allowed {
+			if got := s3a.handleAutoCreateBucket(rec, req, bucket, "key", "PutObjectHandler"); got != tc.allowed {
 				t.Fatalf("handleAutoCreateBucket = %v, want %v (status %d, body %s)", got, tc.allowed, rec.Code, rec.Body.String())
 			}
 			if !tc.allowed {

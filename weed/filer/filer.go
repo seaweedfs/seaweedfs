@@ -831,10 +831,11 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 		}
 	}()
 
+	if err := f.CheckExistingBucket(ctx, entry.FullPath, oldEntry != nil); err != nil {
+		return err
+	}
+
 	if oldEntry == nil {
-		if err := f.checkExistingBucket(ctx, entry.FullPath); err != nil {
-			return err
-		}
 		if ctx.Value(storeTransactionKey{}) == nil {
 			if err := f.NoteNewBucket(ctx, entry); err != nil {
 				return err
@@ -1058,7 +1059,7 @@ func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, di
 	// no such existing directory
 	if dirEntry == nil {
 		if util.FullPath(dirPath) == f.bucketAbove(entry.FullPath) {
-			if err := f.checkExistingBucket(ctx, entry.FullPath); err != nil {
+			if err := f.CheckExistingBucket(ctx, entry.FullPath, false); err != nil {
 				return err
 			}
 		}

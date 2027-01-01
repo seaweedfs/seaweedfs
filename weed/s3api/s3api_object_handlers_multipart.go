@@ -73,7 +73,7 @@ func (s3a *S3ApiServer) NewMultipartUploadHandler(w http.ResponseWriter, r *http
 	// Check if bucket exists, and create it if it doesn't (auto-create bucket)
 	if err := s3a.checkBucket(r, bucket); err == s3err.ErrNoSuchBucket {
 		// Auto-create bucket if it doesn't exist (requires Admin permission)
-		if !s3a.handleAutoCreateBucket(w, r, bucket, "NewMultipartUploadHandler") {
+		if !s3a.handleAutoCreateBucket(w, r, bucket, object, "NewMultipartUploadHandler") {
 			return
 		}
 	} else if err != s3err.ErrNone {

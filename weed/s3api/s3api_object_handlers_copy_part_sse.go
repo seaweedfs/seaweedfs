@@ -574,7 +574,7 @@ func (s3a *S3ApiServer) writeEmptyCopyPart(dstBucket, dstObject, uploadID string
 	upload := s3a.uploadFiler(dstBucket, dstObject)
 	emptyMd5 := util.Md5(nil)
 	emptyETag := fmt.Sprintf("%x", emptyMd5)
-	if err := upload.mkFile(uploadDir, partName, nil, func(e *filer_pb.Entry) {
+	if err := upload.mkFile(context.Background(), uploadDir, partName, nil, func(e *filer_pb.Entry) {
 		if e.Attributes == nil {
 			e.Attributes = &filer_pb.FuseAttributes{}
 		}

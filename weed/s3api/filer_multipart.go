@@ -1044,7 +1044,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 			// pick a filer from; only the bootstrap fallback keeps the
 			// mkFile + pointer-update sequence.
 			if owner != "" || s3a.filerClient != nil {
-				logTsNs, code := s3a.routedMultipartFinalize(owner, *input.Bucket, *input.Key, useInvertedFormat, versionDir, versionFileName, completionState.finalParts, decorateVersionEntry, *input.UploadId, cond, completionState.partEntries)
+				logTsNs, code := s3a.routedMultipartFinalize(context.WithoutCancel(r.Context()), owner, *input.Bucket, *input.Key, useInvertedFormat, versionDir, versionFileName, completionState.finalParts, decorateVersionEntry, *input.UploadId, cond, completionState.partEntries)
 				if code != s3err.ErrNone {
 					if code == s3err.ErrNoSuchUpload || code == s3err.ErrNoSuchBucket {
 						return code
@@ -1073,7 +1073,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 				completionState.uploadDirRemoved = true
 				noteObjectCommit(r.Context(), logTsNs, completionState.offset)
 			} else {
-				if err := s3a.mkFile(versionDir, versionFileName, completionState.finalParts, decorateVersionEntry); err != nil {
+				if err := s3a.mkFile(context.WithoutCancel(r.Context()), versionDir, versionFileName, completionState.finalParts, decorateVersionEntry); err != nil {
 					glog.Errorf("completeMultipartUpload: failed to create version %s: %v", versionId, err)
 					return filerErrorToS3Error(err)
 				}
@@ -1117,7 +1117,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 			if owner != "" {
 				finalize = s3a.suspendedNullFinalize(*input.Bucket, normalizedKey)
 			}
-			logTsNs, err := s3a.writeMultipartObject(owner, routeKey, dirName, entryName, completionState.finalParts, func(entry *filer_pb.Entry) {
+			logTsNs, err := s3a.writeMultipartObject(context.WithoutCancel(r.Context()), owner, routeKey, dirName, entryName, completionState.finalParts, func(entry *filer_pb.Entry) {
 				if entry.Extended == nil {
 					entry.Extended = make(map[string][]byte)
 				}
@@ -1224,7 +1224,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 			glog.Errorf("completeMultipartUpload %s upload %s prepare removal: %v", *input.Bucket, *input.UploadId, err)
 			return s3err.ErrInternalError
 		}
-		logTsNs, err := s3a.writeMultipartObject(owner, routeKey, dirName, entryName, completionState.finalParts, func(entry *filer_pb.Entry) {
+		logTsNs, err := s3a.writeMultipartObject(context.WithoutCancel(r.Context()), owner, routeKey, dirName, entryName, completionState.finalParts, func(entry *filer_pb.Entry) {
 			if entry.Extended == nil {
 				entry.Extended = make(map[string][]byte)
 			}
@@ -1802,7 +1802,7 @@ func (s3a *S3ApiServer) routedUploadDirDelete(bucket, uploadId, object string) (
 		glog.Errorf("bucket %s abort upload %s: %v", bucket, uploadId, err)
 		return false, s3err.ErrInternalError
 	}
-	resp, err := s3a.objectTxnOnFiler(owner, &filer_pb.ObjectTransactionRequest{
+	resp, err := s3a.objectTxnOnFiler(context.Background(), owner, &filer_pb.ObjectTransactionRequest{
 		LockKey:      commitPath,
 		RouteKey:     s3a.objectRouteKey(bucket, object),
 		ConditionKey: commitPath,

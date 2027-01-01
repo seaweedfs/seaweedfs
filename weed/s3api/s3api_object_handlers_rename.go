@@ -513,7 +513,7 @@ func (s3a *S3ApiServer) renameObjectEntry(ctx context.Context, bucket, srcObject
 	dstDir, dstName := util.FullPath(s3a.toFilerPath(bucket, dstObject)).DirAndName()
 
 	if stored != nil {
-		return s3a.renameKeyHoldingNestedKeys(bucket, srcObject, dstObject, srcEntry, stored)
+		return s3a.renameKeyHoldingNestedKeys(ctx, bucket, srcObject, dstObject, srcEntry, stored)
 	}
 
 	// A PUT of a key nested under either key holds the lock of its own key only, and
@@ -545,6 +545,8 @@ func (s3a *S3ApiServer) renameObjectEntry(ctx context.Context, bucket, srcObject
 		}
 		// the destination's storage rule refused it, as it would a PUT there
 		switch message := status.Convert(err).Message(); {
+		case strings.Contains(message, filer_pb.ErrBucketDeleted.Error()):
+			return s3err.ErrNoSuchBucket
 		case strings.HasSuffix(message, ": "+filer_pb.ErrReadOnly.Error()):
 			return s3err.ErrAccessDenied
 		case strings.HasSuffix(message, ": "+filer_pb.ErrEntryNameTooLong.Error()):
@@ -562,7 +564,7 @@ func (s3a *S3ApiServer) renameObjectEntry(ctx context.Context, bucket, srcObject
 // directory it also is. Routed writes do not take the object write lock, so the source
 // goes only while it is as stored. When it is not, or after a crash between the two
 // steps, the destination is written and the source still there, which a retry settles.
-func (s3a *S3ApiServer) renameKeyHoldingNestedKeys(bucket, srcObject, dstObject string, srcEntry, stored *filer_pb.Entry) s3err.ErrorCode {
+func (s3a *S3ApiServer) renameKeyHoldingNestedKeys(ctx context.Context, bucket, srcObject, dstObject string, srcEntry, stored *filer_pb.Entry) s3err.ErrorCode {
 	dstPath := util.FullPath(s3a.toFilerPath(bucket, dstObject))
 	dstDir, dstName := dstPath.DirAndName()
 
@@ -585,7 +587,7 @@ func (s3a *S3ApiServer) renameKeyHoldingNestedKeys(bucket, srcObject, dstObject 
 	keepChunkPrecedence(chunks, srcEntry.GetChunks())
 	entryChunks := s3a.manifestizeChunks(string(dstPath), bucket, 0, chunks)
 
-	if err := s3a.mkFileOnce(dstDir, dstName, nil, entryChunks, func(entry *filer_pb.Entry) {
+	if err := s3a.mkFileOnce(context.WithoutCancel(ctx), dstDir, dstName, nil, entryChunks, func(entry *filer_pb.Entry) {
 		copyEntryToTarget(entry, srcEntry)
 		entry.Chunks = entryChunks
 		entry.RemoteEntry = nil // describes the remote object of the source's key

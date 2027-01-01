@@ -67,8 +67,19 @@ func (c bucketRequiredConn) Invoke(ctx context.Context, method string, args, rep
 	switch method {
 	case filer_pb.SeaweedFiler_CreateEntry_FullMethodName, filer_pb.SeaweedFiler_ObjectTransaction_FullMethodName:
 		ctx = filer_pb.WithBucketRequired(ctx)
+	case filer_pb.SeaweedFiler_AtomicRenameEntry_FullMethodName:
+	default:
+		return c.ClientConnInterface.Invoke(ctx, method, args, reply, opts...)
 	}
-	return c.ClientConnInterface.Invoke(ctx, method, args, reply, opts...)
+	bucket := requestBucketOf(ctx)
+	if bucket != nil {
+		ctx = filer_pb.WithBucketInode(ctx, bucket.inode)
+	}
+	err := c.ClientConnInterface.Invoke(ctx, method, args, reply, opts...)
+	if answer, ok := reply.(interface{ GetErrorCode() filer_pb.FilerError }); bucket != nil && ok && err == nil && answer.GetErrorCode() == filer_pb.FilerError_BUCKET_DELETED {
+		bucket.s3a.rereadBucket(bucket.name, 0)
+	}
+	return err
 }
 
 // withFilerClientFailover runs fn against preferred (if set) first, then the

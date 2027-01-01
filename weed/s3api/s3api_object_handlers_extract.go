@@ -104,7 +104,7 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 	versioningState, err := s3a.getVersioningState(bucket)
 	if err != nil {
 		if errors.Is(err, filer_pb.ErrNotFound) {
-			if !s3a.handleAutoCreateBucket(w, r, bucket, "PutObjectHandler") {
+			if !s3a.handleAutoCreateBucket(w, r, bucket, object, "PutObjectHandler") {
 				return
 			}
 			versioningState, err = s3a.getVersioningState(bucket)

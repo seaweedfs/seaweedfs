@@ -209,11 +209,15 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 		return
 	}
 
+	if errCode := s3a.checkNewBucket(policyReq, object); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
 	versioningState, err := s3a.getVersioningState(bucket)
 	if err != nil {
 		if errors.Is(err, filer_pb.ErrNotFound) {
 			// Auto-create bucket if it doesn't exist (requires Admin permission)
-			if !s3a.handleAutoCreateBucket(w, r, bucket, "PostPolicyBucketHandler") {
+			if !s3a.handleAutoCreateBucket(w, withPolicyRequest(r, policyReq), bucket, object, "PostPolicyBucketHandler") {
 				return
 			}
 			// Re-fetch versioning state to handle race conditions where

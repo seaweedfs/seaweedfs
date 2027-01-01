@@ -54,23 +54,44 @@ func (f *Filer) CheckBucketStillThere(ctx context.Context, p util.FullPath) erro
 
 type existingBucketKey struct{}
 
-// WithExistingBucket has the creates under ctx fail with ErrBucketDeleted when
-// their bucket is missing, where others make it like any missing parent.
-// elsewhere tells whether another filer has a bucket that this store lacks.
-func WithExistingBucket(ctx context.Context, elsewhere func(bucketPath util.FullPath) bool) context.Context {
-	return context.WithValue(ctx, existingBucketKey{}, elsewhere)
+type existingBucket struct {
+	inode     uint64
+	elsewhere func(bucketPath util.FullPath) (inode uint64, err error)
 }
 
-func (f *Filer) checkExistingBucket(ctx context.Context, p util.FullPath) error {
-	elsewhere, required := ctx.Value(existingBucketKey{}).(func(util.FullPath) bool)
-	if !required {
+// WithExistingBucket has the creates under ctx fail with ErrBucketDeleted when
+// their bucket is missing, where others make it like any missing parent, or, if
+// inode is not 0, when the bucket has another one (ShownInode). elsewhere looks up
+// the bucket on another filer that may have one that this store lacks.
+func WithExistingBucket(ctx context.Context, inode uint64, elsewhere func(bucketPath util.FullPath) (inode uint64, err error)) context.Context {
+	return context.WithValue(ctx, existingBucketKey{}, existingBucket{inode, elsewhere})
+}
+
+// CheckExistingBucket is for the create of an entry at p, which is there already
+// if overwrite is set.
+func (f *Filer) CheckExistingBucket(ctx context.Context, p util.FullPath, overwrite bool) error {
+	wanted, required := ctx.Value(existingBucketKey{}).(existingBucket)
+	bucketPath := f.bucketAbove(p)
+	if !required || bucketPath == "" || overwrite && wanted.inode == 0 {
 		return nil
 	}
-	err := f.CheckBucketStillThere(ctx, p)
-	if errors.Is(err, filer_pb.ErrBucketDeleted) && elsewhere(f.bucketAbove(p)) {
+	bucket, err := f.FindEntryWithoutRemoteFetch(ctx, bucketPath)
+	if err == nil && (wanted.inode == 0 || bucket.ShownInode() == wanted.inode) {
 		return nil
 	}
-	return err
+	if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+		return err
+	}
+	switch inode, err := wanted.elsewhere(bucketPath); {
+	case err != nil && !errors.Is(err, filer_pb.ErrNotFound):
+		if wanted.inode == 0 {
+			return nil
+		}
+		return fmt.Errorf("look up bucket %s: %w", bucketPath.Name(), err)
+	case err == nil && (wanted.inode == 0 || inode == wanted.inode):
+		return nil
+	}
+	return fmt.Errorf("%w: %s", filer_pb.ErrBucketDeleted, bucketPath.Name())
 }
 
 // bucketLogHas reports whether the store has a change below dir at tsNs from the

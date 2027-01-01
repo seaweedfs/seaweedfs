@@ -83,7 +83,7 @@ func (s3a *S3ApiServer) markVersionNoncurrent(bucketDir, versionsObjectPath, fil
 	_, err := s3a.patchVersionFile("", exists, stamp)
 	if status.Code(err) == codes.FailedPrecondition {
 		// The owner may not have the version yet: stamp it on the current filer.
-		_, err = patchAnswer(s3a.objectTxnOnFiler("", &filer_pb.ObjectTransactionRequest{
+		_, err = patchAnswer(s3a.objectTxnOnFiler(context.Background(), "", &filer_pb.ObjectTransactionRequest{
 			LockKey:   versionsDir + "/" + fileName,
 			Condition: exists,
 			Mutations: []*filer_pb.ObjectMutation{stamp},
@@ -312,7 +312,7 @@ func (s3a *S3ApiServer) createDeleteMarkerIf(bucket, object string, latestGuard,
 		return versionId, logTsNs, nil
 	}
 
-	err := s3a.mkFile(versionsDir, versionFileName, nil, func(entry *filer_pb.Entry) {
+	err := s3a.mkFile(context.Background(), versionsDir, versionFileName, nil, func(entry *filer_pb.Entry) {
 		entry.IsDirectory = false
 		if entry.Attributes == nil {
 			entry.Attributes = &filer_pb.FuseAttributes{}
@@ -368,7 +368,7 @@ func (s3a *S3ApiServer) createNullDeleteMarker(bucket, object string) error {
 		s3_constants.ExtDeleteMarkerKey: []byte("true"),
 	}
 
-	if err := s3a.mkFile(versionsDir, versionFileName, nil, func(entry *filer_pb.Entry) {
+	if err := s3a.mkFile(context.Background(), versionsDir, versionFileName, nil, func(entry *filer_pb.Entry) {
 		entry.IsDirectory = false
 		if entry.Attributes == nil {
 			entry.Attributes = &filer_pb.FuseAttributes{}
@@ -1794,7 +1794,7 @@ func (s3a *S3ApiServer) tryRepointEmptyLatestPointer(bucket, object string) (cha
 	recompute.Condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
 		{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: versionsEntry},
 	}}
-	resp, err := s3a.objectTxnOnFiler(s3a.objectWriteOwner(bucket, object), &filer_pb.ObjectTransactionRequest{
+	resp, err := s3a.objectTxnOnFiler(context.Background(), s3a.objectWriteOwner(bucket, object), &filer_pb.ObjectTransactionRequest{
 		LockKey:   s3a.toFilerPath(bucket, object),
 		RouteKey:  s3a.objectRouteKey(bucket, object),
 		Condition: &filer_pb.WriteCondition{Clauses: condition},
@@ -2974,7 +2974,7 @@ func latestVersionMoved(read, live *filer_pb.Entry) bool {
 // storeVersionsEntry writes back the .versions entry a caller read and changed. An
 // object stored at that path keeps its body.
 func (s3a *S3ApiServer) storeVersionsEntry(bucketDir, versionsObjectPath string, versionsEntry *filer_pb.Entry) error {
-	return s3a.mkFile(bucketDir, versionsObjectPath, versionsEntry.Chunks, func(updatedEntry *filer_pb.Entry) {
+	return s3a.mkFile(context.Background(), bucketDir, versionsObjectPath, versionsEntry.Chunks, func(updatedEntry *filer_pb.Entry) {
 		updatedEntry.IsDirectory = true
 		updatedEntry.Extended = versionsEntry.Extended
 		updatedEntry.Attributes = versionsEntry.Attributes
@@ -3101,7 +3101,7 @@ func (s3a *S3ApiServer) removeVersionsDirAsRead(ctx context.Context, owner pb.Se
 	var err error
 	if owner != "" {
 		req.RouteKey = s3a.objectRouteKey(bucket, object)
-		resp, err = s3a.objectTxnOnFiler(owner, req)
+		resp, err = s3a.objectTxnOnFiler(context.Background(), owner, req)
 	} else {
 		err = s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) (err error) {
 			resp, err = sendObjectTransaction(ctx, client, req)
@@ -3222,7 +3222,7 @@ func (s3a *S3ApiServer) conditionalUpdateEntryRouted(bucket, object, directory s
 		_, err := s3a.conditionalUpdateEntry(context.Background(), directory, entry, expected)
 		return err
 	}
-	_, err := patchAnswer(s3a.objectTxnOnFiler(owner, &filer_pb.ObjectTransactionRequest{
+	_, err := patchAnswer(s3a.objectTxnOnFiler(context.Background(), owner, &filer_pb.ObjectTransactionRequest{
 		LockKey:      s3a.toFilerPath(bucket, object),
 		RouteKey:     s3a.objectRouteKey(bucket, object),
 		ConditionKey: string(util.NewFullPath(directory, entry.Name)),
