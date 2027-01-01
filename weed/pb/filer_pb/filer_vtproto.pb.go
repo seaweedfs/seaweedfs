@@ -6062,6 +6062,18 @@ func (m *FilerConf_PathConf) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
 	}
+	if m.ReadOnlyLocked {
+		i--
+		if m.ReadOnlyLocked {
+			dAtA[i] = 1
+		} else {
+			dAtA[i] = 0
+		}
+		i--
+		dAtA[i] = 0x1
+		i--
+		dAtA[i] = 0x90
+	}
 	if m.FilerCopies != nil {
 		i = protohelpers.EncodeVarint(dAtA, i, uint64(*m.FilerCopies))
 		i--
@@ -10586,6 +10598,9 @@ func (m *FilerConf_PathConf) SizeVT() (n int) {
 	}
 	if m.FilerCopies != nil {
 		n += 2 + protohelpers.SizeOfVarint(uint64(*m.FilerCopies))
+	}
+	if m.ReadOnlyLocked {
+		n += 3
 	}
 	n += len(m.unknownFields)
 	return n
@@ -28181,6 +28196,26 @@ func (m *FilerConf_PathConf) UnmarshalVT(dAtA []byte) error {
 				}
 			}
 			m.FilerCopies = &v
+		case 18:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field ReadOnlyLocked", wireType)
+			}
+			var v int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.ReadOnlyLocked = bool(v != 0)
 		default:
 			iNdEx = preIndex
 			skippy, err := protohelpers.Skip(dAtA[iNdEx:])

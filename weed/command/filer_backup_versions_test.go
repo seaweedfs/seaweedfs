@@ -81,6 +81,7 @@ type recordSink struct {
 	mu      sync.Mutex
 	created map[string]*filer_pb.Entry
 	deleted []string
+	folder  string // a key with a folder in the way
 }
 
 func (s *recordSink) GetName() string { return "record" }
@@ -96,6 +97,9 @@ func (s *recordSink) DeleteEntry(key string, isDirectory, deleteIncludeChunks bo
 func (s *recordSink) CreateEntry(key string, entry *filer_pb.Entry, signatures []int32) error {
 	if sseType, _ := s3_sse.DetectSSEType(entry); sseType == filer_pb.SSEType_SSE_C {
 		return s3_sse.ErrSSECNotDecryptable
+	}
+	if key == s.folder {
+		return filer_pb.ErrExistingIsDirectory
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -601,6 +605,30 @@ func TestFlattenRenameSkipsOnlyTheSSECVersion(t *testing.T) {
 	require.Nil(t, resp.EventNotification.OldEntry)
 	require.NotNil(t, resp.EventNotification.NewEntry)
 	require.Empty(t, rs.created)
+}
+
+// A folder in the way of the old key does not keep the new one from its copy, once
+// no earlier event can remove it.
+func TestFlattenRenameSkipsOnlyTheKeyInTheWay(t *testing.T) {
+	for _, settled := range []bool{false, true} {
+		f, rs := newFlattener(map[string]*filer_pb.Entry{
+			"/buckets/b/a.versions":     {Name: "a.versions", IsDirectory: true, Extended: pointerTo("2")},
+			"/buckets/b/a.versions/v_2": {Name: "v_2", Extended: stampedAs("2"), Chunks: []*filer_pb.FileChunk{{FileId: "1,02"}}},
+		})
+		rs.folder = "/b/a"
+		f.isSettled = func(int64) bool { return settled }
+
+		resp := event("/buckets/b", "/buckets/b", &filer_pb.Entry{Name: "a"}, &filer_pb.Entry{Name: "b"})
+		handled, err := f.process(resp)
+		if !settled {
+			require.ErrorIs(t, err, filer_pb.ErrExistingIsDirectory)
+			continue
+		}
+		require.NoError(t, err)
+		require.False(t, handled)
+		require.Nil(t, resp.EventNotification.OldEntry)
+		require.NotNil(t, resp.EventNotification.NewEntry)
+	}
 }
 
 // A renamed .versions folder whose latest version is SSE-C keeps the old key,

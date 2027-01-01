@@ -3,11 +3,13 @@ package s3api
 import (
 	"bytes"
 	"context"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/s3_pb"
@@ -20,6 +22,27 @@ const oidcProvidersDir = filer.IamConfigDirectory + "/oidc-providers"
 
 // rolesDir is the filer role store's default base path (sts.DefaultRoleBasePath).
 const rolesDir = filer.IamConfigDirectory + "/roles"
+
+// watchedDirectories are the directories of the metadata subscription.
+func (s3a *S3ApiServer) watchedDirectories() []string {
+	watched := []string{
+		s3a.option.BucketsPath,
+		filer.IamConfigDirectory,
+		filer.IamConfigDirectory + "/identities",
+		filer.IamConfigDirectory + "/policies",
+		filer.IamConfigDirectory + "/service_accounts",
+		filer.IamConfigDirectory + "/groups",
+		oidcProvidersDir,
+		rolesDir,
+	}
+	// A role or OIDC provider store configured with its own basePath is watched there too.
+	for _, dir := range []string{s3a.roleStoreDir(), s3a.oidcProviderStoreDir()} {
+		if !slices.Contains(watched, dir) {
+			watched = append(watched, dir)
+		}
+	}
+	return watched
+}
 
 func (s3a *S3ApiServer) subscribeMetaEvents(clientName string, lastTsNs int64, prefix string, directoriesToWatch []string) {
 
@@ -160,7 +183,7 @@ func (s3a *S3ApiServer) onIamConfigChange(dir string, oldEntry *filer_pb.Entry, 
 }
 
 // onOIDCProviderChange refreshes the IAM-managed OIDC provider runtime view
-// whenever the persisted store under /etc/iam/oidc-providers changes — both
+// whenever the directory of the persisted store changes — both
 // for mutations originated on this S3 server (the local IAM API also calls
 // RefreshOIDCProvidersFromStore inline, but the subscribe path costs nothing
 // extra) and for mutations originated on peer S3 servers, which this is the
@@ -168,7 +191,7 @@ func (s3a *S3ApiServer) onIamConfigChange(dir string, oldEntry *filer_pb.Entry, 
 // delete, and rename because the store is small and a full reload is the
 // safest way to reach a consistent view.
 func (s3a *S3ApiServer) onOIDCProviderChange(dir string, oldEntry *filer_pb.Entry, newEntry *filer_pb.Entry) error {
-	if dir != oidcProvidersDir && !strings.HasPrefix(dir, oidcProvidersDir+"/") {
+	if base := s3a.oidcProviderStoreDir(); dir != base && !strings.HasPrefix(dir, base+"/") {
 		return nil
 	}
 	if s3a.iam == nil || s3a.iam.iamIntegration == nil {
@@ -189,16 +212,25 @@ func (s3a *S3ApiServer) onOIDCProviderChange(dir string, oldEntry *filer_pb.Entr
 // roleStoreDir is the directory the persisted role store keeps roles in: its
 // configured basePath, else the default. The metadata subscription watches it.
 func (s3a *S3ApiServer) roleStoreDir() string {
+	return s3a.iamStoreDir((*integration.IAMManager).RoleStoreDirectory, rolesDir)
+}
+
+// oidcProviderStoreDir is roleStoreDir for the OIDC provider store.
+func (s3a *S3ApiServer) oidcProviderStoreDir() string {
+	return s3a.iamStoreDir((*integration.IAMManager).OIDCProviderStoreDirectory, oidcProvidersDir)
+}
+
+func (s3a *S3ApiServer) iamStoreDir(configured func(*integration.IAMManager) string, otherwise string) string {
 	if s3a.iam != nil {
 		if provider, ok := s3a.iam.iamIntegration.(IAMManagerProvider); ok {
 			if mgr := provider.GetIAMManager(); mgr != nil {
-				if dir := mgr.RoleStoreDirectory(); dir != "" {
+				if dir := configured(mgr); dir != "" {
 					return dir
 				}
 			}
 		}
 	}
-	return rolesDir
+	return otherwise
 }
 
 // onRoleChange drops the cached role definitions when the persisted role

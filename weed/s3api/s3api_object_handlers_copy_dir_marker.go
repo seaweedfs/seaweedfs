@@ -247,6 +247,9 @@ func (s3a *S3ApiServer) copyDirectoryMarkerOntoItself(w http.ResponseWriter, r, 
 		if errCode = s3a.recheckPolicyWithObjectEntry(dstPolicyReq, bucket, object, string(s3_constants.ACTION_WRITE), current.Extended, "CopyObjectHandler"); errCode != s3err.ErrNone {
 			return errCode
 		}
+		if errCode = s3a.mayStoreGrants(bucket, uploadGrants(r)); errCode != s3err.ErrNone {
+			return errCode
+		}
 		if err := ValidateCopyEncryption(current.Extended, r.Header); err != nil {
 			return MapCopyValidationError(err)
 		}

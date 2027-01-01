@@ -100,20 +100,26 @@ func StaticUserError(cm *credential.CredentialManager, action string, values url
 // errRevokedCaller is for a request whose access key stopped working after it was authenticated.
 var errRevokedCaller = errors.New("the access key that signed the request does not work any more")
 
+// errRevokedAction is for a request whose caller has lost the permission for it meanwhile.
+var errRevokedAction = errors.New("the caller of the request is not allowed to do this any more")
+
+type iamActionAgainKey struct{}
+
 // RevokedCallerError returns an error if the access key that signed an IAM request does not work
-// by s3cfg. Requests are carried out one after another: an earlier one may have disabled or
-// deleted the caller, and this one must not undo that.
+// by s3cfg, or the caller may not do this any more. Requests are carried out one after another: an
+// earlier one may have disabled or deleted the caller, and this one must not undo that.
 func RevokedCallerError(ctx context.Context, cm *credential.CredentialManager, s3cfg *iam_pb.S3ApiConfiguration) error {
 	caller, accessKey := callerAndKey(ctx)
-	if accessKey == "" || caller == nil || caller.IsStatic || cm != nil && cm.IsStaticIdentity(caller.Name) {
-		return nil
+	static := caller != nil && (caller.IsStatic || cm != nil && cm.IsStaticIdentity(caller.Name))
+	if accessKey != "" && caller != nil && !static && !slices.ContainsFunc(s3cfg.Identities, func(ident *iam_pb.Identity) bool {
+		return keyWorks(ident, s3cfg.ServiceAccounts, accessKey)
+	}) {
+		return errRevokedCaller
 	}
-	for _, ident := range s3cfg.Identities {
-		if keyWorks(ident, s3cfg.ServiceAccounts, accessKey) {
-			return nil
-		}
+	if again, ok := ctx.Value(iamActionAgainKey{}).(func() s3err.ErrorCode); ok && again() != s3err.ErrNone {
+		return errRevokedAction
 	}
-	return errRevokedCaller
+	return nil
 }
 
 // RevokedByChangeError is RevokedCallerError for a change of the caller's own user: the access key
@@ -237,18 +243,13 @@ func (e *EmbeddedIamApi) persistIdentity(ctx context.Context, s3cfg *iam_pb.S3Ap
 }
 
 // persistInlineActions writes the actions that the inline policies of a user give by now, or
-// otherwise if it has none. Another server may store or delete one until the user is written.
+// otherwise if the store does not keep them. Another server may store or delete one meanwhile.
 func (e *EmbeddedIamApi) persistInlineActions(ctx context.Context, userName string, otherwise []string) error {
-	return e.credentialManager.ChangeUser(ctx, userName, func(stored *iam_pb.Identity) error {
-		actions, err := e.recomputeActions(ctx, userName, "")
-		if err != nil {
-			return err
+	return e.credentialManager.ChangeUserActions(ctx, userName, func(*iam_pb.Identity) ([]string, error) {
+		if !e.credentialManager.KeepsInlinePolicies() {
+			return otherwise, nil
 		}
-		if actions == nil {
-			actions = otherwise
-		}
-		stored.Actions = actions
-		return nil
+		return e.recomputeActions(ctx, userName, "")
 	})
 }
 
@@ -3241,6 +3242,16 @@ func iamRequiresAdminForOthers(action string) bool {
 	return iamSelfServiceActions[action]
 }
 
+// iamExtendsKeys returns true if the action makes an access key or a service account of a
+// user, or can make one work again or for longer.
+func iamExtendsKeys(action string) bool {
+	switch action {
+	case "CreateAccessKey", "UpdateAccessKey", "CreateServiceAccount", "UpdateServiceAccount":
+		return true
+	}
+	return false
+}
+
 // iamActsOnCaller returns true if the action is about the caller when it names no user.
 func iamActsOnCaller(action string) bool {
 	return iamSelfServiceActions[action] || action == "ListUserPolicies"
@@ -3411,7 +3422,7 @@ func iamTargetUserName(action string, r *http.Request) string {
 func (iam *IdentityAccessManagement) AuthorizeIamAction(r *http.Request, identity *Identity, action, targetUserName string) s3err.ErrorCode {
 	// The anonymous identity has no user of its own, so every self-service
 	// action it names would run against someone else's.
-	if identity == nil || identity.Name == s3_constants.AccountAnonymousId {
+	if identity == nil || identity.Disabled || identity.Name == s3_constants.AccountAnonymousId {
 		return s3err.ErrAccessDenied
 	}
 	if len(r.PostForm) > 0 && s3_constants.IsBodyUnsigned(r.Context()) {
@@ -3455,14 +3466,54 @@ func (iam *IdentityAccessManagement) AuthorizeIamAction(r *http.Request, identit
 	return s3err.ErrNone
 }
 
+// authorizeIamRequest is AuthorizeIamAction for the caller and the action of r, whose form is
+// parsed. If access changes before the action is carried out, RevokedCallerError decides again.
+func (iam *IdentityAccessManagement) authorizeIamRequest(r *http.Request) (*http.Request, s3err.ErrorCode) {
+	since := iam.inFlightGeneration()
+	action := r.Form.Get("Action")
+	// UserName comes from the body only, the same place the handlers read it
+	// from, so the authorized target and the acted-on target cannot differ.
+	target := iamTargetUserName(action, r)
+	authorize := func() s3err.ErrorCode {
+		r := r.WithContext(s3_constants.WithOneIdentity(r.Context()))
+		identity, _ := s3_constants.GetIdentityFromContext(r).(*Identity)
+		return iam.AuthorizeIamAction(r, identity, action, target)
+	}
+	if errCode := authorize(); errCode != s3err.ErrNone {
+		return r, errCode
+	}
+	// The action can be a change to the caller itself.
+	if !iam.untrackInFlight(r) {
+		return r, s3err.ErrAccessDenied
+	}
+	ctx := context.WithValue(r.Context(), iamActionAgainKey{}, func() s3err.ErrorCode {
+		if iam.inFlightGeneration() == since {
+			return s3err.ErrNone
+		}
+		return authorize()
+	})
+	// No look-up from here on: the action holds locks of the credential store.
+	return r.WithContext(s3_constants.SetIdentityInContext(ctx, s3_constants.GetIdentityFromContext(r))), s3err.ErrNone
+}
+
 // authorizeIamActionOn is AuthorizeIamAction for one resource.
 func (iam *IdentityAccessManagement) authorizeIamActionOn(r *http.Request, identity *Identity, action, targetUserName, resource string) s3err.ErrorCode {
 	if !identity.allowsPermissionBoundary(r, Action("iam:"+action), resource, "") {
 		return s3err.ErrAccessDenied
 	}
+	// The key of a service account can expire, and the keys of its user do not: it
+	// makes or extends one for its user only if it may for every user.
+	ofServiceAccount := targetUserName != "" && targetUserName == iam.serviceAccountUser(identity)
+	if ofServiceAccount && iamExtendsKeys(action) {
+		if errCode := iam.verifyActionBeyondS3(r, identity, Action("iam:"+action), "arn:aws:iam:::user/*"); errCode != s3err.ErrNone {
+			return errCode
+		}
+	}
 	// A session caller's name is a federated subject or session id, not the
-	// local user of the same name.
-	if !iam.selfServiceRequiresGrant && iamRequiresAdminForOthers(action) && !hasSessionToken(r) && targetUserName == identity.Name {
+	// local user of the same name. A service account only reads without a grant.
+	if !iam.selfServiceRequiresGrant && iamRequiresAdminForOthers(action) &&
+		(!ofServiceAccount || action == "GetUser" || action == "ListAccessKeys") &&
+		!hasSessionToken(r) && targetUserName == identity.Name {
 		return iam.explicitDenyByApplicablePolicies(r, identity, Action("iam:"+action), fmt.Sprintf("arn:aws:iam:::user/%s", identity.Name), "")
 	}
 	return iam.verifyActionBeyondS3(r, identity, Action("iam:"+action), resource)
@@ -3510,6 +3561,7 @@ func (iam *IdentityAccessManagement) AuthIamManagement(f http.HandlerFunc) http.
 		// after reading it, so ParseForm() will work correctly after authentication.
 		r, reqID := request_id.Ensure(r)
 		r = s3_constants.EnsureIdentityHolder(r) // for the access key
+		since := iam.inFlightGeneration()
 		identity, errCode := iam.AuthSignatureOnly(r)
 		if errCode != s3err.ErrNone {
 			writeIamErrorResponse(w, r, reqID, &iamError{
@@ -3519,28 +3571,24 @@ func (iam *IdentityAccessManagement) AuthIamManagement(f http.HandlerFunc) http.
 			return
 		}
 
-		// Now parse form to get Action and UserName (body was preserved by auth)
-		if err := r.ParseForm(); err != nil {
-			writeIamErrorResponse(w, r, reqID, &iamError{Code: "InvalidInput", Error: err})
-			return
-		}
+		iam.abortWhenIdentityGone(func(w http.ResponseWriter, r *http.Request) {
+			// Now parse form to get Action and UserName (body was preserved by auth)
+			if err := r.ParseForm(); err != nil {
+				writeIamErrorResponse(w, r, reqID, &iamError{Code: "InvalidInput", Error: err})
+				return
+			}
 
-		// UserName comes from the body only, the same place the handlers read it
-		// from, so the authorized target and the acted-on target cannot differ.
-		action := r.Form.Get("Action")
-		if errCode := iam.AuthorizeIamAction(r, identity, action, iamTargetUserName(action, r)); errCode != s3err.ErrNone {
-			writeIamErrorResponse(w, r, reqID, &iamError{
-				Code:  iamAuthErrorCode(errCode),
-				Error: errors.New(s3err.GetAPIError(errCode).Description),
-			})
-			return
-		}
+			r, errCode := iam.authorizeIamRequest(r)
+			if errCode != s3err.ErrNone {
+				writeIamErrorResponse(w, r, reqID, &iamError{
+					Code:  iamAuthErrorCode(errCode),
+					Error: errors.New(s3err.GetAPIError(errCode).Description),
+				})
+				return
+			}
 
-		if identity.Name != "" {
-			r = r.WithContext(recordIdentityInContext(r, identity))
-		}
-
-		f(w, r)
+			f(w, r)
+		}, identity, since)(w, r.WithContext(recordIdentityInContext(r, identity)))
 	}
 }
 

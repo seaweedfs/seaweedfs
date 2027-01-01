@@ -15,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
@@ -23,6 +24,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/grace"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/seaweedfs/seaweedfs/weed/util/request_id"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
@@ -59,6 +61,8 @@ type IamApiServer struct {
 	shutdownContext context.Context
 	shutdownCancel  context.CancelFunc
 	masterClient    *wdclient.MasterClient
+	// roleStore is where the S3 servers keep the roles on the filer.
+	roleStore integration.RoleStore
 }
 
 var s3ApiConfigure IamS3ApiConfig
@@ -105,7 +109,19 @@ func NewIamApiServerWithStore(router *mux.Router, option *IamServerOption, expli
 	// S3 servers trust what this server stores, and may have identities from a
 	// config file that it does not know of: no identity here is not "allow all".
 	iam.EnableAuthEnforcement()
+	iam.LoadTrustedProxies(util.GetViper())
+	grace.OnReload(func() {
+		util.LoadConfiguration("security", false)
+		iam.LoadTrustedProxies(util.GetViper())
+	})
 	configure.credentialManager = iam.GetCredentialManager()
+
+	roleStore, err := integration.NewFilerRoleStore(nil, func() string { return string(filerClient.GetCurrentFiler()) })
+	if err != nil {
+		shutdownCancel()
+		return nil, err
+	}
+	roleStore.SetGrpcDialOption(option.GrpcDialOption)
 
 	iamApiServer = &IamApiServer{
 		s3ApiConfig:     s3ApiConfigure,
@@ -113,6 +129,7 @@ func NewIamApiServerWithStore(router *mux.Router, option *IamServerOption, expli
 		shutdownContext: shutdownCtx,
 		shutdownCancel:  shutdownCancel,
 		masterClient:    masterClient,
+		roleStore:       roleStore,
 	}
 
 	go iam.FollowIamConfigChanges(shutdownCtx, &s3Option)

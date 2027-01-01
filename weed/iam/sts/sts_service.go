@@ -15,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/iam"
 	"github.com/seaweedfs/seaweedfs/weed/iam/providers"
 	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 )
 
 // TrustPolicyValidator interface for validating trust policies during role assumption
@@ -95,9 +96,7 @@ type STSService struct {
 	initialized          bool
 	providers            map[string]providers.IdentityProvider
 	issuerToProvider     map[string]providers.IdentityProvider // Efficient issuer-based provider lookup
-	tokenGenerator       *TokenGenerator
-	credGenerator        *CredentialGenerator
-	trustPolicyValidator TrustPolicyValidator // Interface for trust policy validation
+	trustPolicyValidator TrustPolicyValidator                  // Interface for trust policy validation
 	isLocalUser          func(name string) bool
 
 	// iamManagedOIDCMu guards iamManagedOIDCByIssuer. The map is the live view
@@ -116,6 +115,12 @@ type STSService struct {
 	// provider that wasn't scoped to the role's account.
 	iamManagedOIDCMu       sync.RWMutex
 	iamManagedOIDCByIssuer map[string][]ScopedOIDCProvider
+
+	// keysMu guards the generators, which SetSigningKeys replaces. The previous
+	// one is nil, or accepts sessions without signing any.
+	keysMu                 sync.RWMutex
+	tokenGenerator         *TokenGenerator
+	previousTokenGenerator *TokenGenerator
 }
 
 // ScopedOIDCProvider pairs an OIDC IdentityProvider with the account it is
@@ -126,15 +131,55 @@ type ScopedOIDCProvider struct {
 	Provider  providers.IdentityProvider
 }
 
-// GetTokenGenerator returns the token generator used by the STS service.
-// This keeps the underlying field unexported while still allowing read-only access.
+// GetTokenGenerator returns the generator that signs new sessions. Take the
+// credentials of a session from the same one, as a reload can replace it.
 func (s *STSService) GetTokenGenerator() *TokenGenerator {
-	return s.tokenGenerator
+	current, _ := s.tokenGenerators()
+	return current
 }
 
 // GetCredentialGenerator returns the credential generator used by the STS service.
 func (s *STSService) GetCredentialGenerator() *CredentialGenerator {
-	return s.credGenerator
+	return s.GetTokenGenerator().CredentialGenerator()
+}
+
+func (s *STSService) tokenGenerators() (current, previous *TokenGenerator) {
+	s.keysMu.RLock()
+	defer s.keysMu.RUnlock()
+	return s.tokenGenerator, s.previousTokenGenerator
+}
+
+// SigningKeys returns the key that signs sessions, and the previous one that is
+// still accepted, or nil.
+func (s *STSService) SigningKeys() (signingKey, previousKey []byte) {
+	current, previous := s.tokenGenerators()
+	if current != nil {
+		signingKey = current.signingKey
+	}
+	if previous != nil {
+		previousKey = previous.signingKey
+	}
+	return signingKey, previousKey
+}
+
+// SetSigningKeys replaces the keys of the sessions. Those signed with previousKey,
+// if there is one, go on, and those signed with any other key end.
+func (s *STSService) SetSigningKeys(signingKey, previousKey []byte) error {
+	if len(signingKey) < MinSigningKeyLength {
+		return fmt.Errorf(ErrSigningKeyTooShort, MinSigningKeyLength)
+	}
+	if s.Config == nil {
+		return errors.New(ErrSTSServiceNotInitialized)
+	}
+	generator := NewTokenGenerator(signingKey, s.Config.Issuer)
+	var previousGenerator *TokenGenerator
+	if len(previousKey) > 0 {
+		previousGenerator = NewTokenGenerator(previousKey, s.Config.Issuer)
+	}
+	s.keysMu.Lock()
+	defer s.keysMu.Unlock()
+	s.tokenGenerator, s.previousTokenGenerator = generator, previousGenerator
+	return nil
 }
 
 // STSConfig holds STS service configuration
@@ -144,12 +189,16 @@ type STSConfig struct {
 
 	// MaxSessionLength is the maximum duration for any session
 	MaxSessionLength FlexibleDuration `json:"maxSessionLength"`
+	// maxSessionLengthUnset is set if MaxSessionLength is only the default.
+	maxSessionLengthUnset bool
 
 	// Issuer is the STS issuer identifier
 	Issuer string `json:"issuer"`
 
 	// SigningKey is used to sign session tokens
 	SigningKey []byte `json:"signingKey"`
+	// SigningKeyIsDefault is set if the configuration file has no SigningKey.
+	SigningKeyIsDefault bool `json:"-"`
 
 	// AccountId is the AWS account ID used for federated user ARNs
 	// Defaults to "111122223333" if not specified
@@ -321,6 +370,9 @@ type SessionInfo struct {
 	// ExpiresAt is when the session expires
 	ExpiresAt time.Time `json:"expiresAt"`
 
+	// KeyExpiresAt is the end of the access key that the session goes back to, or zero
+	KeyExpiresAt time.Time `json:"keyExpiresAt,omitzero"`
+
 	// Credentials are the temporary credentials for this session
 	Credentials *Credentials `json:"credentials"`
 
@@ -348,6 +400,11 @@ type SessionInfo struct {
 	// BoundResource is what the session was issued for, when the minting
 	// service recorded it (AssumeRoleForPrincipal).
 	BoundResource string `json:"boundResource,omitempty"`
+
+	// BoundIdentity and BoundCertificate are the identity of a request without a key
+	// that the session was issued for, and the entry its client certificate matched.
+	BoundIdentity    string `json:"boundIdentity,omitempty"`
+	BoundCertificate string `json:"boundCertificate,omitempty"`
 }
 
 // IsClaimBased reports whether the session comes from claim-based policy mode. A session
@@ -380,8 +437,9 @@ func (s *STSService) Initialize(config *STSConfig) error {
 	s.Config = config
 
 	// Initialize token generator for stateless JWT operations
-	s.tokenGenerator = NewTokenGenerator(config.SigningKey, config.Issuer)
-	s.credGenerator = NewCredentialGenerator(config.SigningKey)
+	if err := s.SetSigningKeys(config.SigningKey, nil); err != nil {
+		return err
+	}
 
 	// Load identity providers from configuration
 	if err := s.loadProvidersFromConfig(config); err != nil {
@@ -400,11 +458,18 @@ func (c *STSConfig) ApplyDefaults() {
 
 	if c.MaxSessionLength.Duration <= 0 {
 		c.MaxSessionLength.Duration = time.Duration(DefaultMaxSessionLength) * time.Second
+		c.maxSessionLengthUnset = true
 	}
 
 	if c.Issuer == "" {
 		c.Issuer = DefaultIssuer
 	}
+}
+
+// ConfiguredMaxSessionLength returns MaxSessionLength, and false if the configuration
+// has none. The default is for the AssumeRole actions, where AWS has the same.
+func (c *STSConfig) ConfiguredMaxSessionLength() (time.Duration, bool) {
+	return c.MaxSessionLength.Duration, c.MaxSessionLength.Duration > 0 && !c.maxSessionLengthUnset
 }
 
 // validateConfig validates the STS configuration
@@ -686,7 +751,8 @@ func (s *STSService) AssumeRoleWithWebIdentity(ctx context.Context, request *Ass
 		return nil, fmt.Errorf("failed to generate session ID: %w", err)
 	}
 
-	credentials, err := s.credGenerator.GenerateTemporaryCredentials(sessionId, expiresAt)
+	generator := s.GetTokenGenerator()
+	credentials, err := generator.CredentialGenerator().GenerateTemporaryCredentials(sessionId, expiresAt)
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate credentials: %w", err)
 	}
@@ -717,7 +783,7 @@ func (s *STSService) AssumeRoleWithWebIdentity(ctx context.Context, request *Ass
 	}
 
 	// Generate self-contained JWT token with all session information
-	jwtToken, err := s.tokenGenerator.GenerateJWTWithClaims(sessionClaims)
+	jwtToken, err := generator.GenerateJWTWithClaims(sessionClaims)
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate JWT session token: %w", err)
 	}
@@ -862,7 +928,8 @@ func (s *STSService) issueSession(roleArn, roleId, roleSessionName, sessionPolic
 		return nil, fmt.Errorf("failed to generate session ID: %w", err)
 	}
 
-	tempCredentials, err := s.credGenerator.GenerateTemporaryCredentials(sessionId, expiresAt)
+	generator := s.GetTokenGenerator()
+	tempCredentials, err := generator.CredentialGenerator().GenerateTemporaryCredentials(sessionId, expiresAt)
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate credentials: %w", err)
 	}
@@ -886,7 +953,7 @@ func (s *STSService) issueSession(roleArn, roleId, roleSessionName, sessionPolic
 		option(sessionClaims)
 	}
 
-	jwtToken, err := s.tokenGenerator.GenerateJWTWithClaims(sessionClaims)
+	jwtToken, err := generator.GenerateJWTWithClaims(sessionClaims)
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate JWT session token: %w", err)
 	}
@@ -984,6 +1051,10 @@ type AssumeRoleForPrincipalRequest struct {
 	// to the service, which checks it when the session is used.
 	BoundResource string
 
+	// BoundIdentity binds the session to the identity of a request without a key, and
+	// BoundCertificate to the entry that its client certificate matched.
+	BoundIdentity, BoundCertificate string
+
 	// NotAfter, when set, is the latest the session may expire, such as when
 	// the caller's own credential does.
 	NotAfter time.Time
@@ -1034,8 +1105,10 @@ func (s *STSService) AssumeRoleForPrincipal(ctx context.Context, request *Assume
 		request.DurationSeconds, request.NotAfter, request.ProviderName, request.Principal,
 		func(c *STSSessionClaims) {
 			c.WithSourceAccessKeyId(request.SourceAccessKeyId)
+			c.WithKeyExpiration(request.NotAfter)
 			c.WithBoundAccessKey(request.BoundAccessKeyId, request.BoundAccessKeyFingerprint)
 			c.WithBoundResource(request.BoundResource)
+			c.WithBoundIdentity(request.BoundIdentity, request.BoundCertificate)
 			if request.UserName != "" {
 				c.WithUser(request.UserName, request.ParentUser)
 			}
@@ -1052,16 +1125,24 @@ func (s *STSService) ValidateSessionToken(ctx context.Context, sessionToken stri
 	if sessionToken == "" {
 		return nil, fmt.Errorf(ErrSessionTokenCannotBeEmpty)
 	}
+	if len(sessionToken) > security.MaxTokenLength {
+		return nil, fmt.Errorf(ErrSessionValidationFailed, errors.New("token is too long"))
+	}
 
 	// Validate JWT and extract comprehensive session claims
-	claims, err := s.tokenGenerator.ValidateJWTWithClaims(sessionToken)
+	generator, previous := s.tokenGenerators()
+	claims, err := generator.ValidateJWTWithClaims(sessionToken)
+	if previous != nil && errors.Is(err, jwt.ErrTokenSignatureInvalid) {
+		generator = previous
+		claims, err = generator.ValidateJWTWithClaims(sessionToken)
+	}
 	if err != nil {
 		return nil, fmt.Errorf(ErrSessionValidationFailed, err)
 	}
 
 	// Convert JWT claims back to SessionInfo
 	// All session information is embedded in the JWT token itself
-	session := claims.ToSessionInfo(s.credGenerator)
+	session := claims.ToSessionInfo(generator.CredentialGenerator())
 	if session.ProviderIssuer != "" || session.ParentUser != "" {
 		session.HasNameOfLocalUser = s.IsLocalUser(session.ExternalUserId)
 	}
@@ -1441,7 +1522,7 @@ func (s *STSService) ExpireSessionForTesting(ctx context.Context, sessionToken s
 	}
 
 	// Just validate the signature
-	_, err := s.tokenGenerator.ValidateJWTWithClaims(sessionToken)
+	_, err := s.GetTokenGenerator().ValidateJWTWithClaims(sessionToken)
 	if err != nil {
 		return fmt.Errorf("invalid session token format: %w", err)
 	}

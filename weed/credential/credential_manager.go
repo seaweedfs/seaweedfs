@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 
@@ -246,6 +247,32 @@ func (cm *CredentialManager) ChangeUser(ctx context.Context, username string, ch
 	})
 }
 
+// ChangeUserActions saves the actions that actionsOf makes of the policies of a user. The policies
+// are not part of the user, so another server can change them before the user is saved. It starts
+// over then. If it gives up, the server that made the last change still saves the actions.
+func (cm *CredentialManager) ChangeUserActions(ctx context.Context, username string, actionsOf func(identity *iam_pb.Identity) ([]string, error)) error {
+	for range maxChangeAttempts {
+		var saved *iam_pb.Identity
+		if err := cm.ChangeUser(ctx, username, func(identity *iam_pb.Identity) (err error) {
+			saved = identity
+			identity.Actions, err = actionsOf(identity)
+			return err
+		}); err != nil {
+			return err
+		}
+		actions, err := actionsOf(saved)
+		if err != nil || sameActions(actions, saved.Actions) {
+			return err
+		}
+	}
+	return fmt.Errorf("gave up after %d attempts, the policies of user %s keep changing", maxChangeAttempts, username)
+}
+
+// sameActions compares actions in any order: those of several policies come in a random one.
+func sameActions(a, b []string) bool {
+	return slices.Equal(slices.Sorted(slices.Values(a)), slices.Sorted(slices.Values(b)))
+}
+
 // DeleteUser removes a user, then its group memberships and inline policies. These are stored
 // apart from the user record, and a new user with the same name would inherit them. It refuses
 // a user with service accounts, which would work again for that user.
@@ -334,6 +361,43 @@ func (cm *CredentialManager) PutPolicy(ctx context.Context, name string, documen
 // DeletePolicy removes a policy
 func (cm *CredentialManager) DeletePolicy(ctx context.Context, name string) error {
 	return cm.Store.DeletePolicy(ctx, name)
+}
+
+// PolicyAttachments returns the users and the groups that have the managed policy attached.
+func (cm *CredentialManager) PolicyAttachments(ctx context.Context, name string) (users, groups []string, err error) {
+	usernames, err := cm.ListUsers(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to list users: %w", err)
+	}
+	for _, username := range usernames {
+		policies, err := cm.ListAttachedUserPolicies(ctx, username)
+		if errors.Is(err, ErrUserNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to list policies for user %s: %w", username, err)
+		}
+		if slices.Contains(policies, name) {
+			users = append(users, username)
+		}
+	}
+	groupNames, err := cm.ListGroups(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to list groups: %w", err)
+	}
+	for _, groupName := range groupNames {
+		group, err := cm.GetGroup(ctx, groupName)
+		if errors.Is(err, ErrGroupNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to get group %s: %w", groupName, err)
+		}
+		if slices.Contains(group.PolicyNames, name) {
+			groups = append(groups, groupName)
+		}
+	}
+	return users, groups, nil
 }
 
 // GetPolicy retrieves a policy by name

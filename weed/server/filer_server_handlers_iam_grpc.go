@@ -642,7 +642,10 @@ func (s *IamGrpcServer) ListPolicies(ctx context.Context, req *iam_pb.ListPolici
 		glog.Errorf("Failed to list policies: %v", err)
 		return nil, err
 	}
+	return policiesResponse(policiesData)
+}
 
+func policiesResponse(policiesData map[string]policy_engine.PolicyDocument) (*iam_pb.ListPoliciesResponse, error) {
 	var policies []*iam_pb.Policy
 	for name, policy := range policiesData {
 		jsonBytes, err := json.Marshal(policy)
@@ -660,6 +663,32 @@ func (s *IamGrpcServer) ListPolicies(ctx context.Context, req *iam_pb.ListPolici
 	}, nil
 }
 
+func (s *IamGrpcServer) ListUserInlinePolicies(ctx context.Context, req *iam_pb.ListUserInlinePoliciesRequest) (*iam_pb.ListPoliciesResponse, error) {
+	return s.listInlinePolicies(ctx, req.GetUsername(), s.credentialManager.ReadUserInlinePolicies)
+}
+
+func (s *IamGrpcServer) ListGroupInlinePolicies(ctx context.Context, req *iam_pb.ListGroupInlinePoliciesRequest) (*iam_pb.ListPoliciesResponse, error) {
+	return s.listInlinePolicies(ctx, req.GetGroupName(), s.credentialManager.ReadGroupInlinePolicies)
+}
+
+func (s *IamGrpcServer) listInlinePolicies(ctx context.Context, owner string, read func(ctx context.Context, owner string) (map[string]policy_engine.PolicyDocument, error)) (*iam_pb.ListPoliciesResponse, error) {
+	if err := s.checkAdminAuth(ctx); err != nil {
+		return nil, err
+	}
+	if owner == "" {
+		return nil, status.Errorf(codes.InvalidArgument, "name is required")
+	}
+	if s.credentialManager == nil {
+		return nil, status.Errorf(codes.FailedPrecondition, "credential manager is not configured")
+	}
+	policiesData, err := read(ctx, owner)
+	if err != nil {
+		glog.Errorf("Failed to list inline policies of %s: %v", owner, err)
+		return nil, status.Errorf(codes.Internal, "failed to list inline policies: %v", err)
+	}
+	return policiesResponse(policiesData)
+}
+
 func (s *IamGrpcServer) DeletePolicy(ctx context.Context, req *iam_pb.DeletePolicyRequest) (*iam_pb.DeletePolicyResponse, error) {
 	if err := s.checkAdminAuth(ctx); err != nil {
 		return nil, err
@@ -673,8 +702,18 @@ func (s *IamGrpcServer) DeletePolicy(ctx context.Context, req *iam_pb.DeletePoli
 		return nil, status.Errorf(codes.FailedPrecondition, "credential manager is not configured")
 	}
 
-	// Roles attach policies by name; deleting one still attached would let a
-	// policy created later under that name take effect on the role.
+	// Users, groups and roles attach policies by name; deleting one still attached
+	// would let a policy created later under that name take effect on them.
+	users, groups, err := s.credentialManager.PolicyAttachments(ctx, req.Name)
+	if err != nil {
+		return nil, status.Errorf(codes.Unavailable, "check policy attachments: %v", err)
+	}
+	if len(users) > 0 {
+		return nil, status.Errorf(codes.FailedPrecondition, "policy %s is attached to user %s", req.Name, users[0])
+	}
+	if len(groups) > 0 {
+		return nil, status.Errorf(codes.FailedPrecondition, "policy %s is attached to group %s", req.Name, groups[0])
+	}
 	if s.roleStore != nil {
 		roles, err := integration.RolesAttachingPolicy(ctx, s.roleStore, req.Name)
 		if err != nil {
@@ -685,7 +724,7 @@ func (s *IamGrpcServer) DeletePolicy(ctx context.Context, req *iam_pb.DeletePoli
 		}
 	}
 
-	err := s.credentialManager.DeletePolicy(ctx, req.Name)
+	err = s.credentialManager.DeletePolicy(ctx, req.Name)
 	if err != nil {
 		glog.Errorf("Failed to delete policy %s: %v", req.Name, err)
 		return nil, err

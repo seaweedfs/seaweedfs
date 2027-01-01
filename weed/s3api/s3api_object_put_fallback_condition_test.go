@@ -278,12 +278,12 @@ func TestPutIntoBucketDeletedBeforeDefaultRetention(t *testing.T) {
 	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
 	body, client := io.Pipe()
 	go func() {
-		client.Write([]byte("hel")) // returns once the gateway reads the body
+		client.Write([]byte("one ")) // returns once the gateway reads the body
 		f.mu.Lock()
 		delete(f.entries, "/buckets/b")
 		f.mu.Unlock()
 		s3a.bucketConfigCache.Remove("b")
-		client.Write([]byte("lo"))
+		client.Write([]byte("two"))
 		client.Close()
 	}()
 	r := httptest.NewRequest(http.MethodPut, "/b/k", nil)

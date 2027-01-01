@@ -271,7 +271,7 @@ func (s3a *S3ApiServer) openSSES3SourcePlaintextReader(
 	srcEntry *filer_pb.Entry,
 	startOffset, sliceLen int64,
 ) (io.ReadCloser, error) {
-	if hasOwnSSEKey(srcEntry.GetChunks(), filer_pb.SSEType_SSE_S3) {
+	if s3_sse.HasOwnKey(srcEntry.GetChunks(), filer_pb.SSEType_SSE_S3) {
 		decReader, err := s3a.createMultipartSSES3DecryptedReaderDirect(ctx, nil, srcEntry, startOffset, sliceLen)
 		if err != nil {
 			return nil, fmt.Errorf("build SSE-S3 source reader: %w", err)
@@ -318,7 +318,7 @@ func (s3a *S3ApiServer) openSSEKMSSourcePlaintextReader(
 	srcEntry *filer_pb.Entry,
 	startOffset, sliceLen int64,
 ) (io.ReadCloser, error) {
-	if hasOwnSSEKey(srcEntry.GetChunks(), filer_pb.SSEType_SSE_KMS) {
+	if s3_sse.HasOwnKey(srcEntry.GetChunks(), filer_pb.SSEType_SSE_KMS) {
 		if slices.ContainsFunc(srcEntry.GetChunks(), func(c *filer_pb.FileChunk) bool {
 			return c.GetSseType() != filer_pb.SSEType_SSE_KMS && c.GetSseType() != filer_pb.SSEType_NONE
 		}) {
@@ -368,7 +368,7 @@ func (s3a *S3ApiServer) openSSECSourcePlaintextReader(
 		return nil, fmt.Errorf("SSE-C source without its customer key")
 	}
 
-	if hasOwnSSEKey(srcEntry.GetChunks(), filer_pb.SSEType_SSE_C) {
+	if s3_sse.HasOwnKey(srcEntry.GetChunks(), filer_pb.SSEType_SSE_C) {
 		decReader, err := s3a.createMultipartSSECDecryptedReaderDirect(ctx, nil, customerKey, srcEntry, startOffset, sliceLen)
 		if err != nil {
 			return nil, fmt.Errorf("build SSE-C source reader: %w", err)

@@ -530,6 +530,9 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 				glog.Errorf("CopyObjectHandler: checksum of %s/%s: %v", srcBucket, srcObject, err)
 				return s3a.mapCopyErrorToS3Error(err)
 			}
+			if errCode = s3a.mayStoreGrants(dstBucket, uploadGrants(r)); errCode != s3err.ErrNone {
+				return errCode
+			}
 			checksum.apply(updatedEntry)
 			if updatedEntry.Attributes == nil {
 				updatedEntry.Attributes = &filer_pb.FuseAttributes{}

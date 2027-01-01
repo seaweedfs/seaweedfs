@@ -113,6 +113,8 @@ func TestAnonymousObjectACLRead(t *testing.T) {
 		{"explicit private public bucket", []byte(`[]`), true, false, 403},
 		{"malformed public bucket", []byte(`{broken`), true, false, 403},
 		{"null grant", []byte(`[null]`), false, false, 403},
+		{"as many grants as allowed", storedAcl(maxAclGrants), false, false, 200},
+		{"more grants than allowed", storedAcl(maxAclGrants + 1), true, false, 403},
 		{"wrong grantee type", []byte(`[{"Grantee":{"Type":"CanonicalUser","URI":"http://acs.amazonaws.com/groups/global/AllUsers"},"Permission":"READ"}]`), false, false, 403},
 		{"authenticated users are not anonymous", []byte(`[ {"Grantee":{"Type":"Group","URI":"http://acs.amazonaws.com/groups/global/AuthenticatedUsers"},"Permission":"READ"}]`), false, false, 403},
 		{"ACL disabled", anonymousReadGrant("READ"), false, true, 403},
