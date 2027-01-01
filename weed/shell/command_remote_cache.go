@@ -15,7 +15,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
 	"github.com/seaweedfs/seaweedfs/weed/remote_storage/yandex"
-	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -240,26 +239,27 @@ func (c *commandRemoteCache) doComprehensiveSync(commandEnv *CommandEnv, writer 
 		for _, path := range filesToDelete {
 			fmt.Fprintf(writer, "DELETE: %s\n", path)
 		}
-		skipped := make(map[string]bool)
-		for _, path := range filesToUpdate {
-			// Listing the versions can write to the filer: go by what their folder says.
-			folder, err := lookupLocalEntry(commandEnv, util.FullPath(path+s3_constants.VersionsFolder), true)
-			if err != nil {
-				return fmt.Errorf("failed to find versions of %s: %w", path, err)
+		return commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+			skipped := make(map[string]bool)
+			for _, path := range filesToUpdate {
+				versioned, err := filer.HasVersions(context.Background(), client, util.FullPath(path))
+				if err != nil {
+					return fmt.Errorf("failed to find versions of %s: %w", path, err)
+				}
+				if versioned {
+					skipped[path] = true
+					fmt.Fprintf(writer, "SKIP (has versions): %s\n", path)
+					continue
+				}
+				fmt.Fprintf(writer, "UPDATE: %s\n", path)
 			}
-			if len(folder.GetExtended()[s3_constants.ExtLatestVersionFileNameKey]) > 0 || string(folder.GetExtended()[s3_constants.ExtNullVersionIsLatestKey]) == "true" {
-				skipped[path] = true
-				fmt.Fprintf(writer, "SKIP (has versions): %s\n", path)
-				continue
+			for _, path := range filesToCache {
+				if !skipped[path] {
+					fmt.Fprintf(writer, "CACHE: %s\n", path)
+				}
 			}
-			fmt.Fprintf(writer, "UPDATE: %s\n", path)
-		}
-		for _, path := range filesToCache {
-			if !skipped[path] {
-				fmt.Fprintf(writer, "CACHE: %s\n", path)
-			}
-		}
-		return nil
+			return nil
+		})
 	}
 
 	// Step 3: Execute actions
