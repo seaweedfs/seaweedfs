@@ -149,6 +149,9 @@ func confineLocation(bucket, location string) error {
 	if name != bucket {
 		return fmt.Errorf("location must be within bucket %s", bucket)
 	}
+	if len(keys) > s3_constants.MaxS3ObjectKeyLength {
+		return fmt.Errorf("location must not be longer than %d bytes", s3_constants.MaxS3ObjectKeyLength)
+	}
 	for _, segment := range strings.Split(keys, "/") {
 		switch {
 		case segment == "." || segment == "..":

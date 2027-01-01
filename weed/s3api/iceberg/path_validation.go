@@ -59,10 +59,13 @@ func validateRequestPath(next http.Handler) http.Handler {
 
 // isValidTablePath reports whether a "/"-separated table path (the part below
 // the bucket) is free of segments that path.Join would collapse to escape the
-// bucket directory. Empty segments (from leading/duplicate slashes) are
-// ignored, but the path must resolve to at least one real segment so it does
-// not collapse to the bucket-level metadata directory.
+// bucket directory, and no longer than an object key. Empty segments (from
+// leading/duplicate slashes) are ignored, but the path must resolve to at least
+// one real segment so it does not collapse to the bucket-level metadata directory.
 func isValidTablePath(tablePath string) bool {
+	if len(tablePath) > s3_constants.MaxS3ObjectKeyLength {
+		return false
+	}
 	hasSegment := false
 	for _, segment := range strings.Split(tablePath, "/") {
 		if segment == "" {

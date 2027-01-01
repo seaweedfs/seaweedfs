@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
 
 const (
@@ -229,6 +230,9 @@ func validateMetadataLocationShape(metadataLocation, bucketName string) (string,
 	}
 	if bucket != bucketName {
 		return "", fmt.Errorf("metadata location must be within bucket %s", bucketName)
+	}
+	if len(tablePath) > s3_constants.MaxS3ObjectKeyLength {
+		return "", fmt.Errorf("metadata location must not be longer than %d bytes", s3_constants.MaxS3ObjectKeyLength)
 	}
 	hasSegment := false
 	for _, segment := range strings.Split(tablePath, "/") {
