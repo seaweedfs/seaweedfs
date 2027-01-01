@@ -280,6 +280,15 @@ func (s3a *S3ApiServer) healVersionsPointer(bucket, object string) error {
 		return nil
 	}
 	latestFile := s3_constants.LatestVersionFileName(versionsEntry.Extended)
+	if latestFile == "" && storesLatestVersionFile(versionsEntry) {
+		// The name is no file of the folder: repaired as by a read, which also
+		// goes by the time of a null delete marker.
+		_, err := s3a.recoverLatestVersionWithoutPointer(bucket, object, versionsEntry)
+		if isObjectEntryMiss(err) {
+			return nil
+		}
+		return err
+	}
 	if latestFile == "" {
 		// Left by a null version delete whose repoint failed, or the null
 		// version is current: the repoint tells.

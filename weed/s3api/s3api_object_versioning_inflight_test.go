@@ -588,3 +588,41 @@ func TestLatestPointerNamesFileOfItsFolder(t *testing.T) {
 		}
 	}
 }
+
+// The reconciler repairs a pointer that names no file of its folder as a read does:
+// a newer null delete marker stays the latest, and the key stays deleted.
+func TestHealVersionsPointerKeepsANewerNullDeleteMarker(t *testing.T) {
+	old := time.Now().Add(-2 * staleVersionPointerGrace)
+	for format, id := range map[string]string{
+		"inverted": invertedVersionId(old),
+		"legacy":   fmt.Sprintf("%016x%016x", old.UnixNano(), 1),
+	} {
+		for _, tc := range []struct {
+			name        string
+			markerMtime time.Time
+			want        string
+		}{
+			{"newer", old.Add(time.Hour), "v_null"},
+			{"older", old.Add(-time.Hour), "v_" + id},
+		} {
+			t.Run(format+" "+tc.name, func(t *testing.T) {
+				stored := committedAt(&filer_pb.Entry{Extended: map[string][]byte{
+					s3_constants.ExtLatestVersionIdKey:       []byte(id),
+					s3_constants.ExtLatestVersionFileNameKey: []byte("../k2.versions/v_" + id),
+				}}, old)
+				s3a, f := newHealPointerServer(t, stored, id)
+				f.entries["/buckets/b/k.versions/v_"+id].Attributes = &filer_pb.FuseAttributes{Mtime: old.Unix()}
+				f.entries["/buckets/b/k.versions/v_null"] = &filer_pb.Entry{
+					Name:       "v_null",
+					Attributes: &filer_pb.FuseAttributes{Mtime: tc.markerMtime.Unix()},
+					Extended: map[string][]byte{
+						s3_constants.ExtVersionIdKey:    []byte("null"),
+						s3_constants.ExtDeleteMarkerKey: []byte("true"),
+					},
+				}
+				require.NoError(t, s3a.healVersionsPointer("b", "k"))
+				require.Equal(t, tc.want, string(f.entries["/buckets/b/k.versions"].Extended[s3_constants.ExtLatestVersionFileNameKey]))
+			})
+		}
+	}
+}
