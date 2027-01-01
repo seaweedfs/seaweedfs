@@ -1,9 +1,6 @@
 package s3tables
 
-import (
-	"net/http/httptest"
-	"testing"
-)
+import "testing"
 
 func TestTablePolicyConditionKeyNamesIgnoreCase(t *testing.T) {
 	policy := `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3tables:GetTable","Resource":"*",
@@ -20,7 +17,7 @@ func TestTablePolicyConditionKeyNamesIgnoreCase(t *testing.T) {
 		t.Error("a tag key matched in another case")
 	}
 
-	ctx := buildIAMRequestContext(httptest.NewRequest("GET", "/", nil), map[string]interface{}{"S3TABLES:NAMESPACE": "secret", "AWS:RESOURCETAG/env": "prod"}, nil)
+	ctx := buildIAMRequestContext(nil, map[string]interface{}{"S3TABLES:NAMESPACE": "secret", "AWS:RESOURCETAG/env": "prod"}, nil)
 	for _, key := range []string{"S3TABLES:NAMESPACE", "AWS:RESOURCETAG/env"} {
 		if _, found := ctx[key]; found {
 			t.Errorf("claim %s stands in for a condition key", key)
@@ -29,7 +26,7 @@ func TestTablePolicyConditionKeyNamesIgnoreCase(t *testing.T) {
 }
 
 func TestProviderClaimsDoNotSetContextKeys(t *testing.T) {
-	ctx := buildIAMRequestContext(httptest.NewRequest("GET", "/", nil), map[string]interface{}{
+	ctx := buildIAMRequestContext(nil, map[string]interface{}{
 		"sub": "alice", "jwt:sub": "bob", "jwt:team": "blue", "is_admin": "true", "aws:PrincipalTag/team": "blue",
 		"custom:dept": "blue", "jwt:custom:dept": "other",
 		"aws:SourceIp": "10.0.0.1", "aws:SecureTransport": "true", "aws:CurrentTime": "2020-01-01T00:00:00Z",
