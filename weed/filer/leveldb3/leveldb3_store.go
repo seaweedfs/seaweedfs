@@ -209,6 +209,10 @@ func (store *LevelDB3Store) findDB(fullpath weed_util.FullPath, isForChildren bo
 
 	store.dbsLock.RUnlock()
 
+	if store.isDefaultFolder(bucket) {
+		return defaultDB, DEFAULT, fullpath, nil
+	}
+
 	// A bucket with no db directory has no entries. Opening it read-only
 	// cannot create the directory, so serve its reads from an empty
 	// in-memory db; the store's write methods refuse mutations.
@@ -242,6 +246,28 @@ func (store *LevelDB3Store) emptyBucketDB() (*leveldb_handle.DB, error) {
 // name character on Unix and only rejected where it separates.
 func isBucketFolder(bucket string) bool {
 	return bucket != DEFAULT && !strings.HasPrefix(bucket, ".") && filepath.IsLocal(bucket) && !strings.ContainsAny(bucket, "/"+string(os.PathSeparator))
+}
+
+// isDefaultFolder tells whether the disk takes the name for the folder of the
+// default DB, as one that ignores case does with "_MAIN".
+func (store *LevelDB3Store) isDefaultFolder(name string) bool {
+	folder, err := os.Stat(filepath.Join(store.dir, name))
+	if err != nil {
+		return false
+	}
+	defaultFolder, err := os.Stat(filepath.Join(store.dir, DEFAULT))
+	return err == nil && os.SameFile(folder, defaultFolder)
+}
+
+// isBucket tells whether the entries below /buckets/<name> are in a DB of their own.
+func (store *LevelDB3Store) isBucket(name string) bool {
+	if !isBucketFolder(name) {
+		return false
+	}
+	store.dbsLock.RLock()
+	_, found := store.dbs[name]
+	store.dbsLock.RUnlock()
+	return found || !store.isDefaultFolder(name)
 }
 
 func (store *LevelDB3Store) createDB(bucket string) (*leveldb_handle.DB, error) {

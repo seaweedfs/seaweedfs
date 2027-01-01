@@ -549,10 +549,14 @@ func (v *Volume) publishWriteRequest(n *needle.Needle, offset uint64, fsync bool
 			}
 		}
 	}
-	if v.lastModifiedTsSeconds < n.LastModified {
-		v.lastModifiedTsSeconds = n.LastModified
-	}
+	v.advanceLastModified(n.AppendAtNs)
 	return
+}
+
+// advanceLastModified moves the clock the whole volume expires by. It takes the
+// append time, as a needle's LastModified is whatever the uploader sent.
+func (v *Volume) advanceLastModified(appendAtNs uint64) {
+	v.lastModifiedTsSeconds = max(v.lastModifiedTsSeconds, appendAtNs/uint64(time.Second))
 }
 
 func (v *Volume) CheckDeletable() error {
@@ -1131,6 +1135,7 @@ func (v *Volume) writeNeedleBlob(needleId NeedleId, needleBlob []byte, size Size
 	v.lastWriteAppendAtNs = appendAtNs
 	v.lastWriteNeedleKey = needleId
 	v.lastWriteDeleted = false
+	v.advanceLastModified(appendAtNs)
 
 	// add to needle map
 	if err = v.nm.Put(needleId, ToOffset(int64(offset)), size); err != nil {

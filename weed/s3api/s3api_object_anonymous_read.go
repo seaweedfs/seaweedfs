@@ -31,8 +31,12 @@ func isRawObjectRead(r *http.Request, action Action, bucket, object string) bool
 		(r.Method != http.MethodGet && r.Method != http.MethodHead) || isSOSAPIObject(strings.TrimPrefix(object, "/")) {
 		return false
 	}
+	// Only GET has a route for ?uploads; a HEAD reads the object.
+	if r.Method == http.MethodGet && r.URL.Query().Has("uploads") {
+		return false
+	}
 	resolved := ResolveS3Action(r, string(action), bucket, object)
-	return !r.URL.Query().Has("uploads") && (resolved == s3_constants.S3_ACTION_GET_OBJECT || resolved == s3_constants.S3_ACTION_GET_OBJECT_VERSION)
+	return resolved == s3_constants.S3_ACTION_GET_OBJECT || resolved == s3_constants.S3_ACTION_GET_OBJECT_VERSION
 }
 
 // deferAnonymousObjectRead only grants entry-dependent authorization to raw

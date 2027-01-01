@@ -175,6 +175,14 @@ var cmdAdmin = &Command{
       WEED_ADMIN_USER, WEED_ADMIN_PASSWORD, WEED_ADMIN_READONLY_USER, WEED_ADMIN_READONLY_PASSWORD
     - Precedence: CLI flag > env var / security.toml > default value
 
+  Object Portal:
+    - If adminPassword is set, S3 users can sign in on the same login page with their
+      access key and secret key. They see only the object portal under /portal, where
+      they list and download what the S3 gateway allows that key
+    - The S3 gateway address is s3.public_endpoint in admin.toml, or else the address
+      a running gateway reported to the master
+    - For policies with aws:SourceIp, list the admin server in [s3.trusted_proxies] of the gateway
+
   Network Binding:
     - When authentication is disabled, the admin server binds to 127.0.0.1
       (loopback only) so the unauthenticated API is never exposed on the network.

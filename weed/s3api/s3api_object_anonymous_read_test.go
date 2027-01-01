@@ -536,6 +536,50 @@ func TestAnonymousObjectACLDoesNotReplaceAuthentication(t *testing.T) {
 	require.Equal(t, 200, rr.Code, rr.Body.String())
 }
 
+// HEAD has no subresource routes: it is the same read whatever the query names.
+func TestAnonymousHeadWithSubresource(t *testing.T) {
+	s3a, f := newAnonymousReadTestServer(t)
+	s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Ownership: s3_constants.OwnershipObjectWriter, IsPublicRead: true})
+	f.entries["/buckets/b/private"] = anonymousReadEntry([]byte(`[]`))
+	f.entries["/buckets/b/public"] = anonymousReadEntry(anonymousReadGrant("READ"))
+	for _, query := range []string{"", "uploads", "uploadId=u", "acl", "tagging", "attributes", "retention", "legal-hold"} {
+		require.Equal(t, 403, serveAnonymousRead(s3a, http.MethodHead, "private", query, nil).Code, query)
+		require.Equal(t, 200, serveAnonymousRead(s3a, http.MethodHead, "public", query, nil).Code, query)
+	}
+}
+
+// A bucket without versioning answers a versionId like any other miss.
+func TestAnonymousVersionIdWithoutVersioning(t *testing.T) {
+	s3a, _ := newAnonymousReadTestServer(t)
+	s3a.bucketConfigCache.Set("public", &BucketConfig{Name: "public", IsPublicRead: true})
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		for bucket, want := range map[string]int{"b": 403, "missing": 403, "public": 400} {
+			r := httptest.NewRequest(method, "/"+bucket+"/o?versionId=v", nil)
+			r = mux.SetURLVars(r, map[string]string{"bucket": bucket, "object": "o"})
+			handler := s3a.GetObjectHandler
+			if method == http.MethodHead {
+				handler = s3a.HeadObjectHandler
+			}
+			rr := httptest.NewRecorder()
+			s3a.AuthWithPublicRead(handler, s3_constants.ACTION_READ)(rr, r)
+			require.Equal(t, want, rr.Code, "%s %s", method, bucket)
+		}
+	}
+}
+
+func TestAuthWithPublicReadDropsInternalHeaders(t *testing.T) {
+	s3a, _ := newAnonymousReadTestServer(t)
+	s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", IsPublicRead: true})
+	r := mux.SetURLVars(httptest.NewRequest(http.MethodGet, "/b?list-type=2", nil), map[string]string{"bucket": "b"})
+	r.Header.Set(s3_constants.SeaweedFSPrincipalHeader, "arn:aws:iam::admin:user/admin")
+	served := false
+	s3a.AuthWithPublicRead(func(_ http.ResponseWriter, r *http.Request) {
+		served = true
+		require.Equal(t, "*", buildPrincipalARN(nil, r))
+	}, s3_constants.ACTION_LIST)(httptest.NewRecorder(), r)
+	require.True(t, served)
+}
+
 func TestAnonymousObjectACLMetadataFailure(t *testing.T) {
 	s3a, f := newAnonymousReadTestServer(t)
 	f.lookupErr = status.Error(codes.Internal, "metadata unavailable")
