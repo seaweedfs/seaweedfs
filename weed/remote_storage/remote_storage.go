@@ -177,6 +177,13 @@ type RemoteStorageConditionalDeleter interface {
 	DeleteFileIfUnchanged(loc *remote_pb.RemoteStorageLocation, stamp *filer_pb.RemoteEntry) (deleted bool, err error)
 }
 
+// RemoteStorageKeyChecker is an optional interface for remote storage clients
+// whose backend may answer for a key with an object stored under another one:
+// some take "\" for "/". StoresKey looks for the exact key in a listing.
+type RemoteStorageKeyChecker interface {
+	StoresKey(loc *remote_pb.RemoteStorageLocation) (bool, error)
+}
+
 // CacheWaitTimeout is how long a read of an uncached remote-only object waits
 // for the local cache before serving another way: small files wait longer since
 // their cache completes quickly, large files fail fast for better TTFB. A mount

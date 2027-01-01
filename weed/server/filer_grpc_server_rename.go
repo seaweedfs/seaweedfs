@@ -48,6 +48,18 @@ func (fs *FilerServer) lockEntryWrite(intention string, path util.FullPath) (unl
 	return unlock, waited, err
 }
 
+// lockEntryCreate is lockEntryWrite for a write that can make a new entry: it
+// fails if the bucket of path was deleted while it waited.
+func (fs *FilerServer) lockEntryCreate(ctx context.Context, intention string, path util.FullPath) (unlock func(), waited bool, err error) {
+	unlock, waited, err = fs.lockEntryWrite(intention, path)
+	if err == nil && waited {
+		if err = fs.checkBucketStillThere(ctx, path); err != nil {
+			unlock()
+		}
+	}
+	return unlock, waited, err
+}
+
 // sentWrites are the overwrites this filer has sent to their write owner and
 // has no answer to yet.
 type sentWrites struct {
@@ -465,6 +477,15 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 				return false, fmt.Errorf("%s/%s: %w", req.NewDirectory, req.NewName, filer_pb.ErrEntryAlreadyExists)
 			} else if findErr != filer_pb.ErrNotFound {
 				return true, findErr
+			}
+		}
+		if req.RefuseObjectLocked && newParent.Child(req.NewName) != oldParent.Child(req.OldName) {
+			if err := fs.checkObjectUnlocked(ctx, oldParent.Child(req.OldName), true); err != nil {
+				return false, err
+			}
+			// what is at the target is replaced: a file, or an empty directory
+			if err := fs.checkObjectUnlocked(ctx, newParent.Child(req.NewName), false); err != nil {
+				return false, err
 			}
 		}
 

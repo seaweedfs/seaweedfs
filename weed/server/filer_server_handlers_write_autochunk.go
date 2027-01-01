@@ -57,6 +57,8 @@ func (fs *FilerServer) autoChunk(ctx context.Context, w http.ResponseWriter, r *
 			writeJsonError(w, r, http.StatusInsufficientStorage, err)
 		case filer_pb.IsLockUnsettled(err):
 			writeJsonError(w, r, http.StatusServiceUnavailable, err)
+		case errors.Is(err, filer_pb.ErrBucketDeleted):
+			writeJsonError(w, r, http.StatusNotFound, err)
 		case errStr == constants.ErrMsgOperationNotPermitted:
 			writeJsonError(w, r, http.StatusForbidden, err)
 		case strings.HasPrefix(errStr, "read input:") || errStr == io.ErrUnexpectedEOF.Error():
@@ -270,16 +272,29 @@ func (fs *FilerServer) wormEnforcedForEntry(ctx context.Context, fullPath string
 }
 
 // wormEnforcedUnder reports whether any entry below dir is write-once. Only
-// directories a WORM rule can reach are listed, from the store itself: the
-// filer's listing deletes expired entries and the directories they leave empty.
+// directories a WORM rule can reach are listed.
 func (fs *FilerServer) wormEnforcedUnder(ctx context.Context, dir util.FullPath) (bool, error) {
 	conf := fs.filer.FilerConf.Snapshot()
-	if !conf.IntersectsWorm(string(dir)) {
+	return fs.anyEntryUnder(ctx, dir, func(dir util.FullPath) bool {
+		return conf.IntersectsWorm(string(dir))
+	}, func(entry *filer.Entry) bool {
+		return conf.WormEnforced(string(entry.FullPath), entry.WORMEnforcedAtTsNs)
+	})
+}
+
+// anyEntryUnder reports whether match holds for an entry below dir, looking
+// only into the directories that enter accepts. It lists from the store itself:
+// the filer's listing deletes expired entries and the directories they leave empty.
+func (fs *FilerServer) anyEntryUnder(ctx context.Context, dir util.FullPath, enter func(util.FullPath) bool, match func(*filer.Entry) bool) (bool, error) {
+	if !enter(dir) {
 		return false, nil
 	}
 
 	startFileName := ""
 	for {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 		var entries []*filer.Entry
 		lastFileName, err := fs.filer.Store.ListDirectoryEntries(ctx, dir, startFileName, false, filer.PaginationSize, func(entry *filer.Entry) (bool, error) {
 			if expiresAt, ok := entry.ExpiresAt(); !ok || expiresAt.After(time.Now()) {
@@ -291,12 +306,12 @@ func (fs *FilerServer) wormEnforcedUnder(ctx context.Context, dir util.FullPath)
 			return false, err
 		}
 		for _, entry := range entries {
-			if conf.WormEnforced(string(entry.FullPath), entry.WORMEnforcedAtTsNs) {
+			if match(entry) {
 				return true, nil
 			}
 			if entry.IsDirectory() {
-				if enforced, err := fs.wormEnforcedUnder(ctx, entry.FullPath); err != nil || enforced {
-					return enforced, err
+				if found, err := fs.anyEntryUnder(ctx, entry.FullPath, enter, match); err != nil || found {
+					return found, err
 				}
 			}
 		}
@@ -371,7 +386,7 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 			}
 			defer distributedLock.Stop()
 		}
-		unlock, waited, lockErr := fs.lockEntryWrite("appendEntry", util.FullPath(path))
+		unlock, waited, lockErr := fs.lockEntryCreate(ctx, "appendEntry", util.FullPath(path))
 		if lockErr != nil {
 			replyerr = lockErr
 			return
@@ -634,7 +649,7 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 	} else {
 		// CreateEntry deletes the chunks of the entry it replaces, so concurrent
 		// overwrites must not both replace the same entry.
-		unlock, waited, lockErr := fs.lockEntryWrite("CreateEntry", util.FullPath(path))
+		unlock, waited, lockErr := fs.lockEntryCreate(ctx, "CreateEntry", util.FullPath(path))
 		if lockErr != nil {
 			replyerr = lockErr
 			return
@@ -859,7 +874,7 @@ func (fs *FilerServer) mkdir(ctx context.Context, w http.ResponseWriter, r *http
 		path = path[:len(path)-1]
 	}
 
-	unlock, _, err := fs.lockEntryWrite("mkdir", util.FullPath(path))
+	unlock, _, err := fs.lockEntryCreate(ctx, "mkdir", util.FullPath(path))
 	if err != nil {
 		return nil, err
 	}
