@@ -55,7 +55,16 @@ func NewEmbeddedIamApiForTest() *EmbeddedIamApiForTest {
 		var syncErr error
 		syncOnce.Do(func() {
 			if e.mockConfig != nil {
-				syncErr = cm.SaveConfiguration(context.Background(), e.mockConfig)
+				// The groups and service accounts that the test has put into the store stay.
+				stored, err := cm.LoadConfiguration(context.Background())
+				if err != nil {
+					syncErr = err
+					return
+				}
+				seed := proto.Clone(e.mockConfig).(*iam_pb.S3ApiConfiguration)
+				seed.Groups = append(seed.Groups, stored.Groups...)
+				seed.ServiceAccounts = append(seed.ServiceAccounts, stored.ServiceAccounts...)
+				syncErr = cm.SaveConfiguration(context.Background(), seed)
 			}
 		})
 		if syncErr != nil {

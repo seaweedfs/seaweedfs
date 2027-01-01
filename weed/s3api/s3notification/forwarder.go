@@ -713,8 +713,10 @@ func (tf *targetForwarder) save(ctx context.Context, partition topic.Partition, 
 }
 
 // deliver sends records, found at offsets, until the destination takes them,
-// retrying every failed send, a refusal included: a 401 is an operator fix
-// away from succeeding. A record that cannot be rendered is skipped instead.
+// retrying every failed send, most refusals included: a 401 is an operator fix
+// away from succeeding. A record that cannot be rendered is skipped instead, and
+// so is one that the destination refuses for good when it is sent alone: the
+// events of every bucket of the target wait behind it.
 // It reports false when ctx ends or the lock is lost first.
 func (tf *targetForwarder) deliver(ctx context.Context, lock forwarderLock, records []*schema_pb.RecordValue, offsets []int64) bool {
 	b := tf.backoff()
@@ -741,6 +743,15 @@ func (tf *targetForwarder) deliver(ctx context.Context, lock forwarderLock, reco
 			}
 			records, offsets = keptRecords, keptOffsets
 			continue
+		}
+		var refused *refusedError
+		if errors.As(err, &refused) {
+			if len(records) == 1 {
+				tf.skip(offsets[0], refused.reason, refused.err)
+				return true
+			}
+			half := len(records) / 2
+			return tf.deliver(ctx, lock, records[:half], offsets[:half]) && tf.deliver(ctx, lock, records[half:], offsets[half:])
 		}
 		if err == nil {
 			stats.S3NotificationDeliveredCounter.WithLabelValues(tf.name).Add(float64(len(records)))

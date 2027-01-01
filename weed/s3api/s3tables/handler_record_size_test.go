@@ -94,7 +94,9 @@ func TestMetadataLocationLength(t *testing.T) {
 	prefix := renameLocation("ns/t/metadata/")
 	for _, character := range []string{"a", "é"} {
 		location := prefix + strings.Repeat(character, maxMetadataLocationLength-len(prefix))
-		assert.NoError(t, ValidateMetadataLocation(FormatIceberg, location, renameTestBucket, "ns"))
-		assert.Error(t, ValidateMetadataLocation(FormatIceberg, location+character, renameTestBucket, "ns"))
+		_, err := validateMetadataLocationShape(location, renameTestBucket)
+		assert.NoError(t, err)
+		_, err = validateMetadataLocationShape(location+character, renameTestBucket)
+		assert.Error(t, err)
 	}
 }

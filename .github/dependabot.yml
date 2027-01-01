@@ -10,8 +10,6 @@ updates:
   directory: "/"
   schedule:
     interval: weekly
-  ignore:
-    - dependency-name: "github.com/seaweedfs/goexif"
 # Security updates only. The contract tests of Hadoop need the old assertj.
 - package-ecosystem: maven
   directory: "/other/java/hdfs3"

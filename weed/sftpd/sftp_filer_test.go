@@ -122,18 +122,30 @@ func sftpTestSigningKey(t *testing.T) security.SigningKey {
 	return security.SigningKey(hex.EncodeToString(bytes))
 }
 
-func newListTestServer(t *testing.T, filer *fakeListFiler) *SftpServer {
+// serveGrpc serves filer on a fresh port until the test ends. It then drops the
+// cached connection, which a later server on the same port would otherwise get.
+func serveGrpc(t *testing.T, filer filer_pb.SeaweedFilerServer) pb.ServerAddress {
 	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("listen: %v", err)
 	}
 	srv := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(srv, filer)
-	go srv.Serve(lis)
-	t.Cleanup(srv.Stop)
+	go func() { _ = srv.Serve(lis) }()
+	address := lis.Addr().String()
+	t.Cleanup(func() {
+		srv.Stop()
+		pb.InvalidateGrpcConnection(address)
+	})
+	_, port, _ := net.SplitHostPort(address)
+	return pb.ServerAddress("127.0.0.1:0." + port)
+}
+
+func newListTestServer(t *testing.T, filer *fakeListFiler) *SftpServer {
+	t.Helper()
 	return &SftpServer{
-		filerAddr:      pb.ServerAddress(fmt.Sprintf("127.0.0.1:1.%d", lis.Addr().(*net.TCPAddr).Port)),
+		filerAddr:      serveGrpc(t, filer),
 		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
 		user: &user.User{
 			Username: "alice",

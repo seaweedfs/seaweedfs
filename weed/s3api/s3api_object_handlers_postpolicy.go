@@ -60,23 +60,19 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 
 	formValues.Set("Bucket", bucket)
 
-	if fileName != "" && strings.Contains(formValues.Get("Key"), "${filename}") {
-		formValues.Set("Key", strings.Replace(formValues.Get("Key"), "${filename}", fileName, -1))
+	rawObject, fits := postObjectKey(formValues.Get("Key"), fileName)
+	if !fits {
+		s3err.WriteErrorResponse(w, r, s3err.ErrKeyTooLongError)
+		return
 	}
-	rawObject := formValues.Get("Key")
+	if rawObject != formValues.Get("Key") {
+		formValues.Set("Key", rawObject)
+	}
 	if rawObject == "" || !s3_constants.IsValidObjectKey(rawObject) {
 		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
 		return
 	}
 	object := s3_constants.NormalizeObjectKey(rawObject)
-	if err := s3a.validateTableBucketObjectPath(bucket, object); err != nil {
-		s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
-		return
-	}
-	if errCode := s3a.checkVersionFileWrite(bucket, object, "PostPolicyBucketHandler"); errCode != s3err.ErrNone {
-		s3err.WriteErrorResponse(w, r, errCode)
-		return
-	}
 
 	successRedirect := formValues.Get("success_action_redirect")
 	successStatus := formValues.Get("success_action_status")
@@ -195,6 +191,16 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 			s3err.WriteErrorResponse(w, r, s3a.iam.refineDenialForBucketName(r, identity, errCode))
 			return
 		}
+	}
+
+	// After the authorization, as the answers tell what the bucket holds.
+	if err := s3a.validateTableBucketObjectPath(bucket, object); err != nil {
+		s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
+		return
+	}
+	if errCode := s3a.checkVersionFileWrite(bucket, object, "PostPolicyBucketHandler"); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
 	}
 
 	// Refuse the forwarded fields before a missing bucket is auto-created.
@@ -537,6 +543,23 @@ const (
 	// which ReadForm does not count against its memory limit.
 	maxPostFileFieldsSize = int64(10 * humanize.MiByte)
 )
+
+// postObjectKey puts fileName in the place of each ${filename} in key, unless
+// that makes the key longer than one can be.
+func postObjectKey(key, fileName string) (object string, fits bool) {
+	const variable = "${filename}"
+	size := int64(len(key))
+	if fileName != "" {
+		size += int64(strings.Count(key, variable)) * int64(len(fileName)-len(variable))
+	}
+	if size > s3_constants.MaxS3ObjectKeyLength {
+		return "", false
+	}
+	if fileName != "" {
+		key = strings.ReplaceAll(key, variable, fileName)
+	}
+	return key, true
+}
 
 func readPostFormPart(header *multipart.FileHeader) (string, error) {
 	part, err := header.Open()

@@ -33,9 +33,7 @@ const (
 	TusConcatFinalPrefix    = "final;"
 )
 
-// ErrWormEnforced marks a TUS completion rejected because the target entry is
-// WORM-protected. It shares the message the normal write path uses so it maps to
-// the same client-facing status.
+// ErrWormEnforced marks a write refused because its target is write-once.
 var ErrWormEnforced = errors.New(constants.ErrMsgOperationNotPermitted)
 
 // TusSession represents an in-progress TUS upload session
@@ -585,10 +583,8 @@ func (fs *FilerServer) completeTusUpload(ctx context.Context, session *TusSessio
 	if err != nil {
 		return err
 	}
-	if wormEnforced, err := fs.wormEnforcedForEntry(ctx, string(targetPath)); err != nil {
-		return fmt.Errorf("check worm: %w", err)
-	} else if wormEnforced {
-		return ErrWormEnforced
+	if err := fs.checkNotWriteOnce(ctx, targetPath, false); err != nil {
+		return err
 	}
 
 	// Claim the chunks for the entry before creating it: once the marker is
