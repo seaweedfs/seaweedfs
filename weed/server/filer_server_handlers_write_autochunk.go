@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -53,6 +54,8 @@ func (fs *FilerServer) autoChunk(ctx context.Context, w http.ResponseWriter, r *
 	if err != nil {
 		errStr := err.Error()
 		switch {
+		case errors.Is(err, errScopePathNotCanonical):
+			writeJsonError(w, r, http.StatusBadRequest, err)
 		case errors.Is(err, ErrReadOnly):
 			writeJsonError(w, r, http.StatusInsufficientStorage, err)
 		case filer_pb.IsLockUnsettled(err):
@@ -245,6 +248,10 @@ func (fs *FilerServer) requestChunkSize(query url.Values) int32 {
 
 func (fs *FilerServer) checkPermissions(ctx context.Context, r *http.Request, fileName string) error {
 	fullPath := fs.fixFilePath(ctx, r, fileName)
+	// a form without a usable file name
+	if fullPath == "/" || !util.FullPath(fullPath).IsClean() || !utf8.ValidString(fullPath) {
+		return fmt.Errorf("%w: %q", errScopePathNotCanonical, fullPath)
+	}
 	if fs.filer.FilerConf.MatchStorageRule(fullPath).ReadOnly {
 		return fmt.Errorf("%w: %s", ErrReadOnly, fullPath)
 	}
