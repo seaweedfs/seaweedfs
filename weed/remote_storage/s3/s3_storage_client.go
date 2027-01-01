@@ -1081,8 +1081,13 @@ func (s *s3RemoteStorageClient) DeleteBucket(name string) (err error) {
 	})
 	if err != nil {
 		var aerr awserr.Error
-		if errors.As(err, &aerr) && aerr.Code() == s3.ErrCodeNoSuchBucket {
-			return nil
+		if errors.As(err, &aerr) {
+			switch aerr.Code() {
+			case s3.ErrCodeNoSuchBucket:
+				return nil
+			case "BucketNotEmpty":
+				return fmt.Errorf("delete bucket %s: %w: %v", name, remote_storage.ErrBucketNotEmpty, err)
+			}
 		}
 		return fmt.Errorf("delete bucket %s: %v", name, err)
 	}

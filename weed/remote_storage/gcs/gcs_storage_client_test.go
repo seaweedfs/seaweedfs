@@ -178,6 +178,7 @@ func TestGCSDeleteBucketOfAMissingBucketSucceeds(t *testing.T) {
 			client := (&fakeGCS{readStatus: tt.status}).client(t)
 			err := client.DeleteBucket("bucket")
 			require.Equal(t, tt.wantErr, err != nil, "DeleteBucket: %v", err)
+			require.Equal(t, tt.status == http.StatusConflict, errors.Is(err, remote_storage.ErrBucketNotEmpty))
 		})
 	}
 }

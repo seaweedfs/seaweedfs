@@ -523,6 +523,9 @@ func (gcs *gcsRemoteStorageClient) DeleteBucket(name string) (err error) {
 		if errors.Is(err, storage.ErrBucketNotExist) || (errors.As(err, &gerr) && gerr.Code == http.StatusNotFound) {
 			return nil
 		}
+		if gerr != nil && gerr.Code == http.StatusConflict {
+			return fmt.Errorf("delete bucket %s: %w: %v", name, remote_storage.ErrBucketNotEmpty, err)
+		}
 		return fmt.Errorf("delete bucket %s: %v", name, err)
 	}
 	return

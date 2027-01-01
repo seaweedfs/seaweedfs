@@ -718,6 +718,7 @@ func TestS3DeleteBucketOfAMissingBucketSucceeds(t *testing.T) {
 			client := newS3ClientWithTransport(t, &errorRoundTripper{statusCode: tt.statusCode, code: tt.code}, false)
 			err := client.DeleteBucket("bucket")
 			require.Equal(t, tt.wantErr, err != nil, "DeleteBucket: %v", err)
+			require.Equal(t, tt.code == "BucketNotEmpty", errors.Is(err, remote_storage.ErrBucketNotEmpty))
 		})
 	}
 }

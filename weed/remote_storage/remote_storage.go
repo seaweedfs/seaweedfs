@@ -123,6 +123,10 @@ var (
 	ErrBucketNameTaken   = errors.New("this bucket name is taken on the remote")
 )
 
+// ErrBucketNotEmpty is returned by DeleteBucket when the remote keeps the bucket
+// for what is in it, such as old versions that ListDirectory does not show.
+var ErrBucketNotEmpty = errors.New("the remote bucket is not empty")
+
 // ErrRemoteObjectChanged is returned by the ReadFile variants when the object no longer has the ETag of IfMatchEtag in the location.
 var ErrRemoteObjectChanged = errors.New("remote object changed")
 
