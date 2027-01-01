@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/xml"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -16,6 +17,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/util/chunk_cache"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -263,6 +265,38 @@ func TestGetPartOfAVersionIsDecidedOnItsTags(t *testing.T) {
 					assert.Equal(t, want, reader.reads(t, s3a, class, uploadID), "not the latest, tagged %q", class)
 				}
 			})
+		}
+	}
+}
+
+// An object that was completed before the bucket had versioning is the null version
+// from then on, and is read as such, whether it is the latest or not.
+func TestGetPartOfANullVersionNeedsTheVersionGrant(t *testing.T) {
+	for _, versioning := range []string{s3_constants.VersioningEnabled, s3_constants.VersioningSuspended} {
+		for _, policyOf := range []string{"bucket", "user", "session"} {
+			for _, denied := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s, policy of the %s, denied: %v", versioning, policyOf, denied), func(t *testing.T) {
+					statements := allowBucketReads
+					if denied {
+						statements += `,{"Effect":"Deny","Action":"s3:GetObjectVersion","Resource":"arn:aws:s3:::b/*"}`
+					}
+					s3a, filer, reader := tagPolicyServer(t, "", policyOf, statements)
+					uploadID, etag := startTaggedUpload(t, s3a, filer, "k", "")
+					completeTaggedUpload(t, s3a, "k", uploadID, etag)
+					assert.True(t, reader.reads(t, s3a, "k", uploadID), "without versioning")
+
+					config, code := s3a.getBucketConfig("b")
+					require.Equal(t, s3err.ErrNone, code)
+					versioned := *config
+					versioned.Versioning = versioning
+					s3a.bucketConfigCache.Set("b", &versioned)
+					assert.Equal(t, !denied, reader.reads(t, s3a, "k", uploadID), "latest")
+					if versioning == s3_constants.VersioningEnabled {
+						putAsTagDenyWriter(t, s3a, "k")
+						assert.Equal(t, !denied, reader.reads(t, s3a, "k", uploadID), "not the latest")
+					}
+				})
+			}
 		}
 	}
 }

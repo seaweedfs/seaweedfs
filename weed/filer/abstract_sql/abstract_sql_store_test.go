@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"io"
+	"math"
 	"reflect"
 	"testing"
 	"time"
@@ -31,7 +32,7 @@ func TestGetTxOrDBInternalSystemFolder(t *testing.T) {
 		{"/buckets/.system/owners/foo", true},
 	}
 	for _, c := range cases {
-		_, bucket, shortPath, err := store.getTxOrDB(ctx, util.FullPath(c.path), c.isForChildren)
+		_, bucket, shortPath, err := store.getTxOrDB(ctx, util.FullPath(c.path), c.isForChildren, true)
 		if err != nil {
 			t.Errorf("getTxOrDB(%s): unexpected error: %v", c.path, err)
 		}
@@ -48,7 +49,7 @@ func TestGetTxOrDBRealBucket(t *testing.T) {
 	store := &AbstractSqlStore{SupportBucketTable: true, dbs: map[string]bool{"mybucket": true}}
 	ctx := context.Background()
 
-	_, bucket, shortPath, err := store.getTxOrDB(ctx, util.FullPath("/buckets/mybucket/dir/file.txt"), false)
+	_, bucket, shortPath, err := store.getTxOrDB(ctx, util.FullPath("/buckets/mybucket/dir/file.txt"), false, true)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -205,7 +206,7 @@ func TestForeignTableIsRefusedWithoutDDL(t *testing.T) {
 	defer cancel()
 	store := &AbstractSqlStore{SqlGenerator: &recordingDDLGen{}, DB: db, SupportBucketTable: true, SkipDDL: true}
 	uses := func(ctx context.Context, bucket string) error {
-		_, _, _, err := store.getTxOrDB(ctx, util.FullPath("/buckets/"+bucket+"/a.jpg"), false)
+		_, _, _, err := store.getTxOrDB(ctx, util.FullPath("/buckets/"+bucket+"/a.jpg"), false, true)
 		return err
 	}
 	entries := func() *sqlmock.Rows { return sqlmock.NewRows([]string{"meta"}) }
@@ -373,7 +374,7 @@ func TestWritesUnderATransactionGoThroughIt(t *testing.T) {
 	if tx == nil {
 		t.Fatal("BeginTransaction context carries no *sql.Tx")
 	}
-	if db, _, _, _ := store.getTxOrDB(txCtx, "/dir/new.txt", false); db != TxOrDB(tx) {
+	if db, _, _, _ := store.getTxOrDB(txCtx, "/dir/new.txt", false, true); db != TxOrDB(tx) {
 		t.Fatalf("getTxOrDB under the transaction = %T, want its *sql.Tx", db)
 	}
 	if db := store.kvDB(txCtx); db != TxOrDB(tx) {
@@ -478,6 +479,114 @@ func TestListDirectoryEntriesInTransactionClosesRowsBeforeCallback(t *testing.T)
 	}
 	if want := []string{"a.txt", "b.txt"}; !reflect.DeepEqual(listed, want) {
 		t.Errorf("listed %v, want %v", listed, want)
+	}
+}
+
+// Outside a transaction too, the callback runs with no connection held: what it
+// waits for may need the only one.
+func TestListDirectoryEntriesHoldsNoConnectionDuringCallback(t *testing.T) {
+	meta, err := (&filer.Entry{}).EncodeAttributesAndChunks()
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := sql.OpenDB(busyDriver{"SELECT name, meta": {{"a.txt", meta}, {"b.txt", meta}}})
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+
+	store := &AbstractSqlStore{SqlGenerator: listGen{}, DB: db}
+	_, err = store.ListDirectoryEntries(context.Background(), "/dir", "", true, 100, func(entry *filer.Entry) (bool, error) {
+		if inUse := db.Stats().InUse; inUse != 0 {
+			t.Fatalf("%s handed over with %d connections in use", entry.Name(), inUse)
+		}
+		_, err := store.ListDirectoryEntries(context.Background(), "/dir/sub", "", true, 100, func(*filer.Entry) (bool, error) {
+			return true, nil
+		})
+		return true, err
+	})
+	if err != nil {
+		t.Fatalf("ListDirectoryEntries: %v", err)
+	}
+}
+
+type batchListGen struct{ SqlGenerator }
+
+func (batchListGen) GetSqlListExclusive(_, _, start, _ string, limit int64) (string, []interface{}) {
+	return "SELECT exclusive", []interface{}{start, limit}
+}
+func (batchListGen) GetSqlListInclusive(_, _, start, _ string, limit int64) (string, []interface{}) {
+	return "SELECT inclusive", []interface{}{start, limit}
+}
+
+// A listing longer than one batch resumes exclusively after the last name it
+// read, and hands over no more than limit+1 entries in total.
+func TestListDirectoryEntriesReadsBatches(t *testing.T) {
+	defer func(n int64, size int) { listMaxBatchRows, listMaxBatchBytes = n, size }(listMaxBatchRows, listMaxBatchBytes)
+
+	meta, err := (&filer.Entry{}).EncodeAttributesAndChunks()
+	if err != nil {
+		t.Fatal(err)
+	}
+	type query struct {
+		start string
+		limit int64
+		names []string
+	}
+	all := []string{"a", "b", "c", "d", "e"}
+	for _, c := range []struct {
+		name          string
+		limit         int64
+		maxBatch      int64
+		maxBatchBytes int
+		queries       []query
+		listed        []string
+		last          string
+	}{
+		{"ends at the limit", 4, 1, 1 << 20,
+			[]query{{"a", 2, []string{"a", "b"}}, {"b", 2, []string{"c", "d"}}, {"d", 1, []string{"e"}}},
+			all, "e"},
+		{"ends at a short batch", math.MaxInt64, 1, 1 << 20,
+			[]query{{"a", 2, []string{"a", "b"}}, {"b", 2, []string{"c", "d"}}, {"d", 2, []string{"e"}}},
+			all, "e"},
+		{"goes on after the stored name", 100, 1, 1 << 20,
+			[]query{{"a", 2, []string{"a", "b\xff"}}, {"b\xff", 2, nil}},
+			[]string{"a", util.SanitizeUTF8Name("b\xff")}, "b\xff"},
+		{"cut by size", 100, 9, 2 * len(meta),
+			[]query{{"a", 10, []string{"a", "b", "c", "d", "e"}}, {"b", 5, []string{"c", "d", "e"}}, {"d", 5, []string{"e"}}},
+			all, "e"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			listMaxBatchRows, listMaxBatchBytes = c.maxBatch, c.maxBatchBytes
+			db, mock, err := sqlmock.New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			sqlText := "SELECT inclusive"
+			for _, q := range c.queries {
+				rows := sqlmock.NewRows([]string{"name", "meta"})
+				for _, name := range q.names {
+					rows.AddRow(name, meta)
+				}
+				mock.ExpectQuery(sqlText).WithArgs(q.start, q.limit).WillReturnRows(rows)
+				sqlText = "SELECT exclusive"
+			}
+
+			store := &AbstractSqlStore{SqlGenerator: batchListGen{}, DB: db}
+			var listed []string
+			last, err := store.ListDirectoryEntries(context.Background(), "/dir", "a", true, c.limit, func(entry *filer.Entry) (bool, error) {
+				listed = append(listed, entry.Name())
+				return true, nil
+			})
+			if err != nil {
+				t.Fatalf("ListDirectoryEntries: %v", err)
+			}
+			if !reflect.DeepEqual(listed, c.listed) || last != c.last {
+				t.Errorf("listed %v up to %q, want %v up to %q", listed, last, c.listed, c.last)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Error(err)
+			}
+		})
 	}
 }
 

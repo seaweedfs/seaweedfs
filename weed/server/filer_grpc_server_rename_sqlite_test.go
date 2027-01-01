@@ -112,3 +112,79 @@ func TestRenameWithPathSpecificSqliteStore(t *testing.T) {
 		})
 	}
 }
+
+// A directory renamed into the buckets folder, or over an empty bucket, goes to
+// the table of a bucket, while the rename has the only connection.
+func TestRenameIntoBucketsFolderOnSqlite(t *testing.T) {
+	store := &sqlite.SqliteStore{}
+	require.NoError(t, store.Initialize(testConfig{"dbFile": filepath.Join(t.TempDir(), "filer.db")}, ""))
+	defer store.Shutdown()
+	server := newBucketRenameServer(t, store)
+	ctx := context.Background()
+	for name, rename := range map[string]func(oldName, newName string) error{
+		"atomic": func(oldName, newName string) error {
+			_, err := server.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{
+				OldDirectory: "/buckets", OldName: oldName, NewDirectory: "/buckets", NewName: newName,
+			})
+			return err
+		},
+		"stream": func(oldName, newName string) error {
+			return server.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
+				OldDirectory: "/buckets", OldName: oldName, NewDirectory: "/buckets", NewName: newName,
+			}, &renameTestStream{})
+		},
+	} {
+		require.NoError(t, store.InsertEntry(ctx, newDirectoryEntry("/buckets/"+name+"-empty", 101)))
+		// its collection is not its own, so no master is asked to delete it
+		require.NoError(t, store.InsertEntry(ctx, newFileEntry(filer.SharedCollectionsDir+"/test_"+name+"-empty", 102)))
+		for _, target := range []string{name + "-empty", name + "-new"} {
+			require.NoError(t, store.InsertEntry(ctx, newDirectoryEntry("/buckets/.staged", 103)))
+			require.NoError(t, store.InsertEntry(ctx, newFileEntry("/buckets/.staged/y.txt", 104)))
+			requireReturns(t, func() error { return rename(".staged", target) })
+			_, err := store.FindEntry(ctx, util.NewFullPath("/buckets/"+target, "y.txt"))
+			require.NoError(t, err, "what was moved to %s", target)
+		}
+	}
+}
+
+// Each directory in one that is renamed to the buckets folder becomes a bucket.
+func TestRenameToBucketsFolderOnSqlite(t *testing.T) {
+	store := &sqlite.SqliteStore{}
+	require.NoError(t, store.Initialize(testConfig{"dbFile": filepath.Join(t.TempDir(), "filer.db")}, ""))
+	defer store.Shutdown()
+	ctx := context.Background()
+	for _, entry := range []*filer.Entry{
+		newDirectoryEntry("/stage", 100),
+		newDirectoryEntry("/stage/bucket1", 101),
+		newFileEntry("/stage/bucket1/y.txt", 102),
+	} {
+		require.NoError(t, store.InsertEntry(ctx, entry))
+	}
+	server := newBucketRenameServer(t, store)
+	requireReturns(t, func() error {
+		_, err := server.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{
+			OldDirectory: "/", OldName: "stage", NewDirectory: "/", NewName: "buckets",
+		})
+		return err
+	})
+	_, err := store.FindEntry(ctx, "/buckets/bucket1/y.txt")
+	require.NoError(t, err)
+}
+
+func newBucketRenameServer(t *testing.T, store filer.FilerStore) *FilerServer {
+	f := newRenameTestFiler(t, store)
+	f.DirBucketsPath = "/buckets"
+	return &FilerServer{filer: f, option: &FilerOption{}, entryLockTable: util.NewLockTable[util.FullPath]()}
+}
+
+func requireReturns(t *testing.T, call func() error) {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- call() }()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(time.Minute):
+		t.Fatal("the call never returned")
+	}
+}

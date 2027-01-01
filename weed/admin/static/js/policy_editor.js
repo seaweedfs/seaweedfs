@@ -52,7 +52,8 @@ const POLICY_EDITOR_CONFIG = {};
 //                         seeded with arn:aws:s3:::<bucket>/*.
 //   resourceSuggestions - if set, the Resource autocomplete offers exactly
 //                         these values and never fetches bucket/folder
-//                         names. For non-S3 ARN dialects (s3tables).
+//                         names, and a new statement's Resource is seeded
+//                         with all of them. For non-S3 ARN dialects (s3tables).
 function registerPolicyEditor(which, config) {
     POLICY_EDITOR_CONFIG[which] = Object.assign({
         textareaId: which + 'PolicyDocument',
@@ -596,10 +597,10 @@ function policyEditorConfig(which) {
         }
         const cfg = policyEditorConfig(which);
         commitPolicyEditorForm(which);
-        // Seed Resource with the broadest pinned suggestion, mirroring the
-        // arn:aws:s3::: seeding cfg.bucket gets.
+        // Seed Resource with every pinned suggestion: a table bucket's policy grants
+        // some operations on tables by the bucket's ARN and others by the table's.
         const seededResources = cfg.bucket ? ['arn:aws:s3:::' + cfg.bucket + '/*']
-            : (cfg.resourceSuggestions ? [cfg.resourceSuggestions[cfg.resourceSuggestions.length - 1]] : []);
+            : (cfg.resourceSuggestions || []).slice();
         policyEditorState(which).statements.push({
             sid: '', effect: 'Allow', actions: [],
             resourceMode: 'Resource', resources: seededResources,

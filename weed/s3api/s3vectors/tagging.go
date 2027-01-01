@@ -11,7 +11,7 @@ import (
 )
 
 // maxResourceTags is how many tags a vector bucket or index may carry.
-const maxResourceTags = 50
+const maxResourceTags = s3tables.MaxResourceTags
 
 const tagsPathPrefix = "/tags/"
 
@@ -118,7 +118,7 @@ func (s *Server) handleTagResource(w http.ResponseWriter, r *http.Request) {
 		catalogErr(w, err)
 		return
 	}
-	if err := s.internalCatalog(s3tables.WithMaxTags(ctx, maxResourceTags), "TagResource",
+	if err := s.internalCatalog(ctx, "TagResource",
 		&s3tables.TagResourceRequest{ResourceARN: catalogArn, Tags: req.Tags}, nil); err != nil {
 		catalogErr(w, err)
 		return

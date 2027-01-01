@@ -58,7 +58,7 @@ func (vs *VolumeServer) replicaContentCrc32c(n *needle.Needle, contentCrc32c str
 // replicaJwt returns the source of the write JWT a replica forward carries,
 // called right before each replica request. Reading the body can outlast the
 // incoming JWT, so with a signing key every forward gets a fresh JWT for the
-// base file ID, which the request was already authorized for. Without a
+// file ID, which the request was already authorized for. Without a
 // signing key the incoming JWT passes through unchanged.
 func (vs *VolumeServer) replicaJwt(r *http.Request, vid, fid string, isChunkManifest bool, signingKey security.SigningKey) func() security.EncodedJwt {
 	genJwt, expiresAfterSec := security.GenJwtForVolumeServer, vs.guard.ExpiresAfterSec()
@@ -70,7 +70,7 @@ func (vs *VolumeServer) replicaJwt(r *http.Request, vid, fid string, isChunkMani
 		incoming := security.GetJwt(r)
 		return func() security.EncodedJwt { return incoming }
 	}
-	fileId := vid + "," + baseFid(fid)
+	fileId := vid + "," + fid
 	return func() security.EncodedJwt {
 		// Minting unconditionally, rather than forwarding a still-valid incoming
 		// JWT, keeps a forward from carrying one that expires in flight. The cost
@@ -91,7 +91,7 @@ func (vs *VolumeServer) checkUploadJwt(w http.ResponseWriter, r *http.Request, v
 	// ParseForm does not read multipart bodies, so only they get the retry marker.
 	contentType, _, typeErr := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if typeErr == nil && contentType == "multipart/form-data" {
-		if security.IsExpiredVolumeJwt(signingKey, security.GetJwt(r), vid+","+baseFid(fid), previousSigningKey) {
+		if security.IsExpiredVolumeJwt(signingKey, security.GetJwt(r), vid+","+fid, previousSigningKey) {
 			w.Header().Set(util_http.WriteOutcomeHeader, util_http.WriteOutcomeExpiredJwtBeforeAppend)
 		}
 	}
@@ -165,7 +165,7 @@ func (vs *VolumeServer) PostHandler(w http.ResponseWriter, r *http.Request) {
 	if reqNeedle.IsChunkedManifest() {
 		signingKey, previousSigningKey, _ := vs.guard.ChunkManifestKeys()
 		// Reading the body can outlast the JWT.
-		if !security.AllowsChunkManifest(signingKey, security.GetJwt(r), vid+","+baseFid(fid), authorizedAt, previousSigningKey) {
+		if !security.AllowsChunkManifest(signingKey, security.GetJwt(r), vid+","+fid, authorizedAt, previousSigningKey) {
 			stats.VolumeServerFileWriteFailures.Inc()
 			writeJsonError(w, r, http.StatusUnauthorized, errors.New("jwt does not allow a chunk manifest"))
 			return

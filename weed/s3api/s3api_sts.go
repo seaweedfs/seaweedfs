@@ -23,6 +23,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
 	"github.com/seaweedfs/seaweedfs/weed/iam/ldap"
+	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -280,6 +281,9 @@ func (h *STSHandlers) HandleSTSRequest(w http.ResponseWriter, r *http.Request) {
 // handlers verify the signature itself, and refuse a request without one.
 func checkSignedForm(r *http.Request, body []byte) (STSErrorCode, error) {
 	authInfo, errCode := extractV4AuthInfo(r)
+	if errCode == s3err.ErrNone {
+		errCode = hashUndeclaredPayload(r, authInfo)
+	}
 	switch errCode {
 	case s3err.ErrNone:
 	case s3err.ErrAuthHeaderEmpty, s3err.ErrSignatureVersionNotSupported:
@@ -626,6 +630,9 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 	sessionUser, parentUser := identity.Name, ""
 	if strings.HasPrefix(identity.PrincipalArn, "arn:aws:sts::") {
 		sessionUser, parentUser = identity.policyUser()
+		if callerSession != nil {
+			sessionUser = callerSession.ExternalUserId
+		}
 	}
 	sessionIsAdmin := assumesSelf && identity.isAdmin()
 	modifyClaims := func(claims *sts.STSSessionClaims) {
@@ -633,6 +640,10 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 			claims.WithOriginOf(callerSession)
 		} else {
 			claims.WithUser(sessionUser, parentUser)
+			if callerSession != nil {
+				claims.IdentityProvider, claims.ProviderIssuer = callerSession.IdentityProvider, callerSession.ProviderIssuer
+				claims.FromLDAP = callerSession.FromLDAP
+			}
 		}
 		if assumesSelf && !callerIsSession {
 			// The user's own, not those of a role that has the user's name.
@@ -673,6 +684,10 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 
 	s3err.WriteXMLResponse(w, r, http.StatusOK, xmlResponse)
 }
+
+// ldapUsernameKey is the condition key with the name that an LDAP provider has for the
+// user who logged in.
+const ldapUsernameKey = "ldap:username"
 
 // handleAssumeRoleWithLDAPIdentity handles the AssumeRoleWithLDAPIdentity API action
 func (h *STSHandlers) handleAssumeRoleWithLDAPIdentity(w http.ResponseWriter, r *http.Request) {
@@ -779,10 +794,12 @@ func (h *STSHandlers) handleAssumeRoleWithLDAPIdentity(w http.ResponseWriter, r 
 	}
 
 	// Verify that the identity is allowed to assume the role by checking the Trust Policy
-	// The LDAP user doesn't have identity policies, so we strictly check if the Role trusts this principal.
+	// The LDAP user doesn't have identity policies, so we strictly check if the Role trusts the provider.
+	// A statement for the local user of that name can deny, but not allow.
 	trustedPrincipal := ldapUserIdentity.PrincipalArn
 	trustConditions := sts.TrustRequest(r.Context())
-	trustConditions["aws:FederatedProvider"] = identity.Provider
+	trustConditions[policy.FederatedProviderKey] = identity.Provider
+	trustConditions[ldapUsernameKey] = identity.UserID
 	r = r.WithContext(sts.WithTrustRequest(r.Context(), trustConditions))
 	if err := h.iam.ValidateTrustPolicyForPrincipal(r.Context(), roleArn, trustedPrincipal); err != nil {
 		glog.V(2).Infof("AssumeRoleWithLDAPIdentity: trust policy validation failed for %s to assume %s: %v", ldapUsername, roleArn, err)
@@ -799,7 +816,8 @@ func (h *STSHandlers) handleAssumeRoleWithLDAPIdentity(w http.ResponseWriter, r 
 
 	// Generate common STS components with LDAP-specific claims
 	modifyClaims := func(claims *sts.STSSessionClaims) {
-		claims.WithIdentityProvider("ldap", identity.UserID, identity.Provider)
+		claims.WithIdentityProvider(sts.ProviderTypeLDAP, identity.UserID, identity.Provider)
+		claims.FromLDAP = true
 	}
 
 	stsCreds, assumedUser, err := h.prepareSTSCredentials(r.Context(), roleArn, trustedPrincipal, roleSessionName, durationSeconds, sessionPolicyJSON, modifyClaims)
@@ -1112,8 +1130,10 @@ func (h *STSHandlers) prepareSTSCredentials(ctx context.Context, roleArn, princi
 	// Extract role name from ARN for proper response formatting
 	roleName := utils.ExtractRoleNameFromPrincipal(roleArn)
 	if roleName == "" {
-		// Try to extract user name if it's a user ARN (for "User Context" assumption)
-		roleName = utils.ExtractUserNameFromPrincipal(roleArn)
+		// A session that a user assumes for itself
+		if userName := utils.ExtractUserNameFromPrincipal(roleArn); userName != "" {
+			roleName = sts.UserSessionRoleName(userName)
+		}
 	}
 
 	if roleName == "" {
@@ -1140,8 +1160,8 @@ func (h *STSHandlers) prepareSTSCredentials(ctx context.Context, roleArn, princi
 		WithRoleInfo(effectiveRoleArn, fmt.Sprintf("%s:%s", roleName, roleSessionName), assumedRoleArn).
 		WithRoleId(roleID)
 
-	// If IAM integration is available, embed the role's attached policies into the session token.
-	// This makes the token self-sufficient for authorization even when role lookup is unavailable.
+	// The names of the role's attached policies are for gateways of earlier versions. This
+	// one reads them from the role for each request.
 	var policyManager *integration.IAMManager
 	if h.iam != nil && h.iam.iamIntegration != nil {
 		if provider, ok := h.iam.iamIntegration.(IAMManagerProvider); ok {

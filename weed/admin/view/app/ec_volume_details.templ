@@ -2,6 +2,7 @@ package app
 
 import (
     "fmt"
+    "net/url"
     "github.com/seaweedfs/seaweedfs/weed/admin/dash"
     "github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 )
@@ -249,7 +250,7 @@ templ EcVolumeDetails(data dash.EcVolumeDetailsData) {
                                             @renderEcShardBadge(shard.ShardID, false)
                                         </td>
                                         <td>
-                                            <a href={ dash.PUrl(ctx, "/cluster/volume-servers/" + shard.Server) } class="text-primary text-decoration-none">
+                                            <a href={ dash.PUrl(ctx, "/cluster/volume-servers/" + url.PathEscape(shard.Server)) } class="text-primary text-decoration-none">
                                                 <code class="small">{shard.Server}</code>
                                             </a>
                                         </td>

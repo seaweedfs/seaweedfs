@@ -616,13 +616,32 @@ func ClaimAttribute(claim interface{}) interface{} {
 // claimJSON returns a claim, which was decoded from JSON, as JSON. A number such as 1e6 or 7.0 is
 // written as encoding/json writes it, a whole number with each of its digits.
 func claimJSON(claim interface{}) string {
-	if number, ok := claim.(json.Number); ok && strings.ContainsAny(number.String(), ".eE") {
-		if value, err := number.Float64(); err == nil {
-			claim = value
-		}
-	}
-	text, _ := json.Marshal(claim)
+	text, _ := json.Marshal(plainNumbers(claim))
 	return string(text)
+}
+
+func plainNumbers(claim interface{}) interface{} {
+	switch v := claim.(type) {
+	case json.Number:
+		if strings.ContainsAny(v.String(), ".eE") {
+			if value, err := v.Float64(); err == nil {
+				return value
+			}
+		}
+	case []interface{}:
+		items := make([]interface{}, len(v))
+		for i, item := range v {
+			items[i] = plainNumbers(item)
+		}
+		return items
+	case map[string]interface{}:
+		members := make(map[string]interface{}, len(v))
+		for name, member := range v {
+			members[name] = plainNumbers(member)
+		}
+		return members
+	}
+	return claim
 }
 
 // GetUserInfo retrieves user information from the UserInfo endpoint

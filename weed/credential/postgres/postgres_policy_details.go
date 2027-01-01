@@ -24,11 +24,18 @@ func (store *PostgresStore) CreatePolicyWithDetails(ctx context.Context, name st
 	if err != nil {
 		return fmt.Errorf("failed to marshal tags: %w", err)
 	}
-	if _, err := store.db.ExecContext(ctx,
-		`INSERT INTO policies (name, document, description, tags) VALUES ($1, $2, $3, $4)
-		 ON CONFLICT (name) DO UPDATE SET document = $2, description = $3, tags = $4, updated_at = CURRENT_TIMESTAMP`,
-		name, jsonbParam(documentJSON), details.Description, jsonbParam(tagsJSON)); err != nil {
+	result, err := store.db.ExecContext(ctx,
+		"INSERT INTO policies (name, document, description, tags) VALUES ($1, $2, $3, $4) ON CONFLICT (name) DO NOTHING",
+		name, jsonbParam(documentJSON), details.Description, jsonbParam(tagsJSON))
+	if err != nil {
 		return fmt.Errorf("failed to insert policy: %w", err)
+	}
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("failed to get rows affected: %w", err)
+	}
+	if rowsAffected == 0 {
+		return credential.ErrPolicyAlreadyExists
 	}
 	return nil
 }

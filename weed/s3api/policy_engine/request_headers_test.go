@@ -19,7 +19,10 @@ func TestHeaderConditionValues(t *testing.T) {
 	customerKey := []string{"s3:x-amz-server-side-encryption-customer-algorithm"}
 	upload := slices.Concat(acl, customerKey, []string{"s3:x-amz-meta-team", "s3:x-amz-server-side-encryption",
 		"s3:x-amz-server-side-encryption-aws-kms-key-id", "s3:x-amz-storage-class", "s3:x-amz-tagging", "s3:x-amz-website-redirect-location"})
-	source := []string{CopySourceKey, CopySourceHeaderKey, "s3:x-amz-metadata-directive"}
+	source := []string{CopySourceKey, CopySourceHeaderKey, "s3:x-amz-metadata-directive", "s3:x-amz-tagging-directive"}
+	// what a copy takes from its source unless told to replace it
+	copied := []string{"s3:x-amz-meta-team", "s3:x-amz-tagging"}
+	keepsCopied := slices.DeleteFunc(slices.Concat(upload, source), func(key string) bool { return slices.Contains(copied, key) })
 	create := []string{"s3:x-amz-object-ownership"}
 	always := []string{"s3:x-amz-content-sha256", "s3:x-amz-expected-bucket-owner"}
 
@@ -30,7 +33,8 @@ func TestHeaderConditionValues(t *testing.T) {
 	}{
 		{"PutObject", http.MethodPut, "o", "", false, upload},
 		{"presigned PutObject", http.MethodPut, "o", "?X-Amz-Algorithm=a&x-id=PutObject", false, upload},
-		{"CopyObject", http.MethodPut, "o", "", true, slices.Concat(upload, source)},
+		{"CopyObject", http.MethodPut, "o", "", true, keepsCopied},
+		{"CopyObject with new metadata and tags", http.MethodPut, "o", "", true, slices.Concat(upload, source)},
 		{"CreateMultipartUpload", http.MethodPost, "o", "?uploads", true, upload},
 		{"upload of a mount", http.MethodPost, "o", "?" + s3_constants.MountSSES3CollectionQuery + "=c", false, upload},
 		{"UploadPart", http.MethodPut, "o", "?partNumber=1&uploadId=u", false, customerKey},
@@ -58,6 +62,10 @@ func TestHeaderConditionValues(t *testing.T) {
 			if header := strings.TrimPrefix(key, "s3:"); !strings.Contains(header, "/") {
 				r.Header.Set(header, "id=x")
 			}
+		}
+		if strings.HasSuffix(tc.name, "with new metadata and tags") {
+			r.Header.Set(s3_constants.AmzUserMetaDirective, "REPLACE")
+			r.Header.Set(s3_constants.AmzObjectTaggingDirective, "REPLACE")
 		}
 		if r.Header.Del("X-Amz-Copy-Source"); tc.copy {
 			r.Header.Set("X-Amz-Copy-Source", "src/o")

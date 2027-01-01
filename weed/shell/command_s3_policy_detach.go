@@ -6,7 +6,9 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"slices"
 
+	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 )
 
@@ -48,34 +50,15 @@ func (c *commandS3PolicyDetach) Do(args []string, commandEnv *CommandEnv, writer
 	}
 
 	return commandEnv.withIamClient(func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) error {
-		resp, err := client.GetUser(ctx, &iam_pb.GetUserRequest{Username: *user})
-		if err != nil {
-			return fmt.Errorf("get user %q: %w", *user, err)
-		}
-		if resp.Identity == nil {
-			return fmt.Errorf("user %q returned empty identity", *user)
-		}
-
-		found := false
-		var kept []string
-		for _, p := range resp.Identity.PolicyNames {
-			if p == *policy {
-				found = true
-			} else {
-				kept = append(kept, p)
+		err := credential.ChangeUserOfFiler(ctx, client, *user, func(identity *iam_pb.Identity) error {
+			if !slices.Contains(identity.PolicyNames, *policy) {
+				return fmt.Errorf("policy %q is not attached to the user", *policy)
 			}
-		}
-		if !found {
-			return fmt.Errorf("policy %q is not attached to user %q", *policy, *user)
-		}
-
-		resp.Identity.PolicyNames = kept
-		_, err = client.UpdateUser(ctx, &iam_pb.UpdateUserRequest{
-			Username: *user,
-			Identity: resp.Identity,
+			identity.PolicyNames = removeFromSlice(identity.PolicyNames, []string{*policy})
+			return nil
 		})
 		if err != nil {
-			return err
+			return fmt.Errorf("detach policy from user %q: %w", *user, err)
 		}
 
 		return json.NewEncoder(writer).Encode(map[string]string{"policy": *policy, "user": *user})
