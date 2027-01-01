@@ -1087,8 +1087,12 @@ func (s3a *S3ApiServer) AuthWithPublicRead(handler http.HandlerFunc, action Acti
 
 		glog.V(4).Infof("AuthWithPublicRead: bucket=%s, object=%s, authType=%v, isAnonymous=%v", bucket, object, authType, isAnonymous)
 
+		// An object read that was not deferred names a subresource: what its bucket
+		// grants to the public says nothing about it.
+		decidedOnEntry := object != "" && s3a.iam.isEnabled() && !isSOSAPIObject(strings.TrimPrefix(object, "/"))
+
 		// For anonymous requests, check if bucket allows public read via bucket policies or ACLs
-		if isAnonymous {
+		if isAnonymous && !decidedOnEntry {
 			// Loading the bucket config on a cache miss also refreshes the
 			// compiled policy, so a remotely deleted policy cannot leave a
 			// stale verdict in the engine.
