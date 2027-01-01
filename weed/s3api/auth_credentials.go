@@ -22,6 +22,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
 	"github.com/seaweedfs/seaweedfs/weed/kms"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -2324,7 +2325,7 @@ func (iam *IdentityAccessManagement) handleAuthResult(w http.ResponseWriter, r *
 		r = r.WithContext(recordIdentityInContext(r, identity))
 	}
 	if errCode == s3err.ErrNone {
-		f(w, r)
+		f(w, r.WithContext(integration.WithRequestToken(r.Context())))
 		return
 	}
 	s3err.WriteErrorResponse(w, r, errCode)
