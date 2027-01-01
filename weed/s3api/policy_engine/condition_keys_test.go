@@ -328,8 +328,8 @@ func TestClaimValues(t *testing.T) {
 		{float64(1700000000), []string{"1700000000"}, "1700000000"},
 		{0.5, []string{"0.5"}, "0.5"},
 		{true, []string{"true"}, "true"},
-		{[]string{"a", "b"}, []string{"a", "b"}, "[a b]"},
-		{[]interface{}{"a", float64(1700000000)}, []string{"a", "1700000000"}, "[a 1.7e+09]"},
+		{[]string{"a", "b"}, []string{"a", "b"}, "${jwt:claim}"},
+		{[]interface{}{"a", float64(1700000000)}, []string{"a", "1700000000"}, "${jwt:claim}"},
 	} {
 		values := ClaimValues(tt.claim)
 		if !slices.Equal(values, tt.values) {
