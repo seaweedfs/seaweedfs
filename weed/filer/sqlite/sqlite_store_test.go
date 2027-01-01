@@ -212,3 +212,12 @@ func TestOverwriteInBucketNamedExcluded(t *testing.T) {
 		}
 	}
 }
+
+func TestBucketTables(t *testing.T) {
+	store := &SqliteStore{}
+	if err := store.initialize(filepath.Join(t.TempDir(), "filer.db"), createTableSql, upsertQuerySql); err != nil {
+		t.Fatal(err)
+	}
+	defer store.Shutdown()
+	store_test.TestBucketTables(t, store, store.DB)
+}

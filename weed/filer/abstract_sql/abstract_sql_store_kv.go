@@ -35,8 +35,8 @@ func (store *AbstractSqlStore) InodeRowBase(path util.FullPath) string {
 }
 
 func (store *AbstractSqlStore) DropInodePointers(ctx context.Context, path util.FullPath, pointer []byte) error {
-	db, bucket, _, err := store.getTxOrDB(ctx, path, true)
-	if errors.Is(err, errForeignTable) && ctx.Value("tx") == nil {
+	db, bucket, _, err := store.getTxOrDB(ctx, path, true, false)
+	if errors.Is(err, errNoTable) || errors.Is(err, errForeignTable) && ctx.Value("tx") == nil {
 		return nil
 	}
 	if err != nil {
@@ -58,10 +58,10 @@ const (
 )
 
 // kvTableOf returns the table for key: the one of all records, or for an inode
-// row the one of its bucket.
-func (store *AbstractSqlStore) kvTableOf(ctx context.Context, key []byte) (SqlGenerator, string, error) {
+// row the one of its bucket, see getTxOrDB.
+func (store *AbstractSqlStore) kvTableOf(ctx context.Context, key []byte, isWrite bool) (SqlGenerator, string, error) {
 	if path := filer.KvPath(ctx); filer.IsInodeRowKey(key) && store.InodeRowBase(path) != "" {
-		_, table, _, err := store.getTxOrDB(ctx, path, false)
+		_, table, _, err := store.getTxOrDB(ctx, path, false, isWrite)
 		return store.SqlGenerator, table, err
 	}
 	gen, table := store.kvSql()
@@ -81,7 +81,7 @@ func (store *AbstractSqlStore) KvPut(ctx context.Context, key []byte, value []by
 
 	rowKey := kvRowKey(key)
 
-	gen, table, err := store.kvTableOf(ctx, key)
+	gen, table, err := store.kvTableOf(ctx, key, true)
 	if err != nil {
 		return fmt.Errorf("kv put: %w", err)
 	}
@@ -148,7 +148,10 @@ func (store *AbstractSqlStore) KvGet(ctx context.Context, key []byte) (value []b
 
 	db := store.kvDB(ctx)
 
-	gen, table, err := store.kvTableOf(ctx, key)
+	gen, table, err := store.kvTableOf(ctx, key, false)
+	if errors.Is(err, errNoTable) {
+		return nil, filer.ErrKvNotFound
+	}
 	if err != nil {
 		return nil, fmt.Errorf("kv get: %w", err)
 	}
@@ -216,7 +219,10 @@ func (store *AbstractSqlStore) KvDelete(ctx context.Context, key []byte) (err er
 
 	db := store.kvDB(ctx)
 
-	gen, table, err := store.kvTableOf(ctx, key)
+	gen, table, err := store.kvTableOf(ctx, key, false)
+	if errors.Is(err, errNoTable) {
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("kv delete: %w", err)
 	}

@@ -45,6 +45,8 @@ type SqlGenerator interface {
 	GetSqlFindBatch(tableName string, keys []RowKey) (string, []interface{})
 	GetSqlDelete(tableName string, key RowKey) (string, []interface{})
 	GetSqlDeleteFolderChildren(tableName string, dir string) (string, []interface{})
+	// GetSqlDeleteAll deletes every row of a table.
+	GetSqlDeleteAll(tableName string) string
 	// GetSqlDeleteInodePointers deletes the inode rows of kvTable whose value
 	// is pointer and whose key bucketTable has an inode row for.
 	GetSqlDeleteInodePointers(kvTable, bucketTable string, pointer []byte) (string, []interface{})
@@ -70,11 +72,17 @@ type AbstractSqlStore struct {
 	SkipDDL            bool
 	// KvSqlGenerator, when set, keeps the key-value records in KvTable, out
 	// of the entry tables.
-	KvSqlGenerator         SqlGenerator
-	KvTable                string
-	dbs                    map[string]bool
-	dbsLock                sync.Mutex
-	RetryableErrorCallback func(err error) bool
+	KvSqlGenerator SqlGenerator
+	KvTable        string
+	dbs            map[string]bool
+	dbsLock        sync.Mutex              // guards dbs only: a transaction takes it
+	tableLocks     *util.LockTable[string] // see lockTable
+	tableLocksOnce sync.Once
+	// CreateTableInTransaction has a transaction make the table of a bucket by
+	// itself: SQLite lets no other connection write meanwhile. Others do not, as
+	// MySQL would commit the transaction.
+	CreateTableInTransaction bool
+	RetryableErrorCallback   func(err error) bool
 	// ConflictErrorCallback, when set, has the store refuse conflicts on
 	// request (filer.ConflictRefusingOnRequestStore): a transaction begun
 	// under filer.WithConflictsRefused runs at REPEATABLE READ, where the
@@ -96,34 +104,50 @@ func (store *AbstractSqlStore) OnBucketCreation(bucket string) {
 	if !isValidBucket(bucket) {
 		return
 	}
-	store.dbsLock.Lock()
-	defer store.dbsLock.Unlock()
+	defer store.lockTable(bucket)()
 
 	if err := store.CreateTable(context.Background(), bucket); err != nil {
 		glog.Errorf("create the table of bucket %s: %v", bucket, err)
 		return
 	}
-
-	if store.dbs == nil || store.SkipDDL { // the first use checks a table made by hand
-		return
+	if !store.SkipDDL { // else the first use checks a table made by hand
+		store.rememberTable(bucket)
 	}
-	store.dbs[bucket] = true
 }
 func (store *AbstractSqlStore) OnBucketDeletion(bucket string) {
 	if !isValidBucket(bucket) {
 		return
 	}
-	store.dbsLock.Lock()
-	defer store.dbsLock.Unlock()
+	defer store.lockTable(bucket)()
 
 	if err := store.deleteTable(context.Background(), bucket); err != nil {
 		glog.Errorf("drop the table of bucket %s: %v", bucket, err)
 	}
+	store.ForgetBucket(bucket)
+}
 
+// lockTable keeps dbs in line with the tables: it is held while the table of a
+// bucket is made, dropped or looked for. The holder waits for a connection, and
+// for the transactions that use the table, so a transaction never takes it.
+func (store *AbstractSqlStore) lockTable(bucket string) (unlock func()) {
+	store.tableLocksOnce.Do(func() { store.tableLocks = util.NewLockTable[string]() })
+	lock := store.tableLocks.AcquireLock("bucketTable", bucket, util.ExclusiveLock)
+	return func() { store.tableLocks.ReleaseLock(bucket, lock) }
+}
+
+func (store *AbstractSqlStore) hasTable(bucket string) bool {
+	store.dbsLock.Lock()
+	defer store.dbsLock.Unlock()
+	return store.dbs[bucket]
+}
+
+func (store *AbstractSqlStore) rememberTable(bucket string) {
+	store.dbsLock.Lock()
+	defer store.dbsLock.Unlock()
 	if store.dbs == nil {
-		return
+		store.dbs = make(map[string]bool)
 	}
-	delete(store.dbs, bucket)
+	store.dbs[bucket] = true
 }
 
 func (store *AbstractSqlStore) ForgetBucket(bucket string) {
@@ -144,7 +168,8 @@ type TxOrDB interface {
 
 // IsolatesTransactions: entry and KV calls take the sql.Tx their context
 // carries (getTxOrDB, kvDB), and the database keeps a transaction's writes to
-// itself until its commit. Bucket tables are created and dropped outside it.
+// itself until its commit, but for the empty table of a bucket it is the first
+// to write to.
 func (store *AbstractSqlStore) IsolatesTransactions() bool {
 	return true
 }
@@ -289,7 +314,12 @@ func (store *AbstractSqlStore) UseConnectionPools(db *sql.DB, openKv func() (*sq
 	return nil
 }
 
-func (store *AbstractSqlStore) getTxOrDB(ctx context.Context, fullpath util.FullPath, isForChildren bool) (txOrDB TxOrDB, bucket string, shortPath util.FullPath, err error) {
+// errNoTable is for a bucket that nothing was written to yet.
+var errNoTable = errors.New("the bucket has no table")
+
+// getTxOrDB returns where fullpath is stored. Only a write makes the table of a
+// bucket; the others get errNoTable.
+func (store *AbstractSqlStore) getTxOrDB(ctx context.Context, fullpath util.FullPath, isForChildren, isWrite bool) (txOrDB TxOrDB, bucket string, shortPath util.FullPath, err error) {
 
 	shortPath = fullpath
 	bucket = DEFAULT_TABLE
@@ -329,34 +359,71 @@ func (store *AbstractSqlStore) getTxOrDB(ctx context.Context, fullpath util.Full
 		return
 	}
 
-	if isValidBucket(bucket) {
-		store.dbsLock.Lock()
-		defer store.dbsLock.Unlock()
-
-		if store.dbs == nil {
-			store.dbs = make(map[string]bool)
-		}
-
-		if _, found := store.dbs[bucket]; !found {
-			if store.SkipDDL {
-				// No table comes or goes here, so the query does not need the
-				// lock, which a transaction with the last connection may want.
-				store.dbsLock.Unlock()
-				err = store.checkTable(ctx, txOrDB, bucket)
-				store.dbsLock.Lock()
-			} else {
-				err = store.CreateTable(ctx, bucket)
-			}
-			if err == nil {
-				store.dbs[bucket] = true
-			}
-		}
-
-	} else {
+	if !isValidBucket(bucket) {
 		err = fmt.Errorf("%w %s", ErrInvalidBucketName, bucket)
+		return
+	}
+	if store.hasTable(bucket) {
+		return
+	}
+	if store.SkipDDL {
+		if err = store.checkTable(ctx, txOrDB, bucket); err == nil {
+			store.rememberTable(bucket)
+		}
+		return
+	}
+	if ctx.Value("tx") != nil {
+		err = store.findTableInTransaction(ctx, txOrDB, bucket, isWrite)
+		return
 	}
 
+	defer store.lockTable(bucket)()
+	if store.hasTable(bucket) {
+		return
+	}
+	if isWrite {
+		err = store.CreateTable(ctx, bucket)
+	} else if err = store.probeTable(ctx, store.DB, bucket); isNoTable(err) {
+		err = errNoTable
+	}
+	if err == nil {
+		store.rememberTable(bucket)
+	}
 	return
+}
+
+// findTableInTransaction waits neither for the connections of the transactions
+// nor for a holder of lockTable. It remembers no table, as it may have made it
+// in a transaction that is rolled back.
+func (store *AbstractSqlStore) findTableInTransaction(ctx context.Context, tx TxOrDB, bucket string, isWrite bool) error {
+	const savepoint = "seaweed_bucket_table"
+	// PostgreSQL ends a transaction at a query for a table that is not there.
+	if _, err := tx.ExecContext(ctx, "SAVEPOINT "+savepoint); err != nil {
+		return err
+	}
+	err := store.probeTable(ctx, tx, bucket)
+	if err != nil {
+		if _, rollbackErr := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT "+savepoint); rollbackErr != nil {
+			return errors.Join(err, rollbackErr)
+		}
+	}
+	if _, releaseErr := tx.ExecContext(ctx, "RELEASE SAVEPOINT "+savepoint); releaseErr != nil {
+		return errors.Join(err, releaseErr)
+	}
+	if !isNoTable(err) {
+		return err
+	}
+	if !isWrite {
+		return errNoTable
+	}
+	if store.CreateTableInTransaction {
+		return store.createTable(ctx, tx, bucket)
+	}
+	pool := store.DB
+	if store.KvDB != nil { // the pool of the transactions is bounded
+		pool = store.KvDB
+	}
+	return store.createTableFrom(ctx, pool, bucket)
 }
 
 func (store *AbstractSqlStore) InsertEntry(ctx context.Context, entry *filer.Entry) (err error) {
@@ -372,7 +439,7 @@ func (store *AbstractSqlStore) InsertEntry(ctx context.Context, entry *filer.Ent
 			}
 		}
 
-		db, bucket, shortPath, err := store.getTxOrDB(ctx, entry.FullPath, false)
+		db, bucket, shortPath, err := store.getTxOrDB(ctx, entry.FullPath, false, true)
 		if err != nil {
 			return fmt.Errorf("findDB %s : %w", entry.FullPath, err)
 		}
@@ -436,7 +503,7 @@ func (store *AbstractSqlStore) UpdateEntry(ctx context.Context, entry *filer.Ent
 
 	var doUpdate func() error
 	doUpdate = func() error {
-		db, bucket, shortPath, err := store.getTxOrDB(ctx, entry.FullPath, false)
+		db, bucket, shortPath, err := store.getTxOrDB(ctx, entry.FullPath, false, true)
 		if err != nil {
 			return fmt.Errorf("findDB %s : %w", entry.FullPath, err)
 		}
@@ -471,7 +538,10 @@ func (store *AbstractSqlStore) UpdateEntry(ctx context.Context, entry *filer.Ent
 
 func (store *AbstractSqlStore) FindEntry(ctx context.Context, fullpath util.FullPath) (*filer.Entry, error) {
 
-	db, bucket, shortPath, err := store.getTxOrDB(ctx, fullpath, false)
+	db, bucket, shortPath, err := store.getTxOrDB(ctx, fullpath, false, false)
+	if errors.Is(err, errNoTable) {
+		return nil, filer_pb.ErrNotFound
+	}
 	if err != nil {
 		return nil, fmt.Errorf("findDB %s : %v", fullpath, err)
 	}
@@ -502,7 +572,10 @@ func (store *AbstractSqlStore) DeleteEntry(ctx context.Context, fullpath util.Fu
 
 	var doDelete func() error
 	doDelete = func() error {
-		db, bucket, shortPath, err := store.getTxOrDB(ctx, fullpath, false)
+		db, bucket, shortPath, err := store.getTxOrDB(ctx, fullpath, false, false)
+		if errors.Is(err, errNoTable) {
+			return nil
+		}
 		if err != nil {
 			return fmt.Errorf("findDB %s : %w", fullpath, err)
 		}
@@ -535,10 +608,10 @@ func (store *AbstractSqlStore) DeleteFolderChildren(ctx context.Context, fullpat
 
 	var doDeleteFolderChildren func() error
 	doDeleteFolderChildren = func() error {
-		db, bucket, shortPath, err := store.getTxOrDB(ctx, fullpath, true)
-		// It never held anything of the bucket. A transaction has ended with
+		db, bucket, shortPath, err := store.getTxOrDB(ctx, fullpath, true, false)
+		// It never held anything of the bucket. A transaction can have ended with
 		// the failed check, so there the caller has to know.
-		if errors.Is(err, errForeignTable) && ctx.Value("tx") == nil {
+		if errors.Is(err, errNoTable) || errors.Is(err, errForeignTable) && ctx.Value("tx") == nil {
 			return nil
 		}
 		if err != nil {
@@ -546,14 +619,19 @@ func (store *AbstractSqlStore) DeleteFolderChildren(ctx context.Context, fullpat
 		}
 
 		if isValidBucket(bucket) && shortPath == "/" && store.CanDropWholeBucket() {
-			if err = store.deleteTable(ctx, bucket); err == nil {
-				store.dbsLock.Lock()
-				delete(store.dbs, bucket)
-				store.dbsLock.Unlock()
+			if ctx.Value("tx") != nil {
+				// The transaction uses the table, so a DROP would wait for it, or
+				// end it on MySQL.
+				if _, err = db.ExecContext(ctx, store.GetSqlDeleteAll(bucket)); err != nil {
+					return fmt.Errorf("deleteFolderChildren %s: %w", fullpath, err)
+				}
 				return nil
-			} else {
-				return err
 			}
+			defer store.lockTable(bucket)()
+			if err = store.deleteTable(ctx, bucket); err == nil {
+				store.ForgetBucket(bucket)
+			}
+			return err
 		}
 
 		sqlText, args := store.GetSqlDeleteFolderChildren(bucket, string(shortPath))
@@ -589,8 +667,8 @@ func LikePattern(prefix string) string {
 
 func (store *AbstractSqlStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, prefix string, eachEntryFunc filer.ListEachEntryFunc) (lastFileName string, err error) {
 
-	db, bucket, shortPath, err := store.getTxOrDB(ctx, dirPath, true)
-	if errors.Is(err, errForeignTable) && ctx.Value("tx") == nil {
+	db, bucket, shortPath, err := store.getTxOrDB(ctx, dirPath, true, false)
+	if errors.Is(err, errNoTable) || errors.Is(err, errForeignTable) && ctx.Value("tx") == nil {
 		return lastFileName, nil // as in DeleteFolderChildren
 	}
 	if err != nil {
@@ -713,35 +791,41 @@ func (store *AbstractSqlStore) CreateTable(ctx context.Context, bucket string) e
 	if !store.SupportBucketTable || store.SkipDDL {
 		return nil
 	}
-	sql := store.SqlGenerator.GetSqlCreateTable(bucket)
-	if sql == "" {
-		return nil
-	}
-	// One connection for both: for a second one the caller, who holds the lock,
-	// might wait for a transaction that waits for the lock.
-	conn, err := store.DB.Conn(ctx)
+	return store.createTableFrom(ctx, store.DB, bucket)
+}
+
+func (store *AbstractSqlStore) createTableFrom(ctx context.Context, pool *sql.DB, bucket string) error {
+	conn, err := pool.Conn(ctx) // for the check as well
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, sql); err != nil {
+	return store.createTable(ctx, conn, bucket)
+}
+
+func (store *AbstractSqlStore) createTable(ctx context.Context, db TxOrDB, bucket string) error {
+	sqlText := store.SqlGenerator.GetSqlCreateTable(bucket)
+	if sqlText == "" {
+		return nil
+	}
+	if _, err := db.ExecContext(ctx, sqlText); err != nil {
 		return err
 	}
-	return store.checkTable(ctx, conn, bucket)
+	return store.checkTable(ctx, db, bucket)
 }
 
 func (store *AbstractSqlStore) deleteTable(ctx context.Context, bucket string) error {
 	if !store.SupportBucketTable || store.SkipDDL {
 		return nil
 	}
-	conn, err := store.DB.Conn(ctx) // one connection, as in CreateTable
+	conn, err := store.DB.Conn(ctx) // for the check as well
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
 	// A table already gone stays so: another filer may make one for a new
 	// bucket of this name before a DROP would run.
-	if err := store.probeTable(ctx, conn, bucket); errors.Is(err, errForeignTable) || err != nil && isMissingTableError(err) {
+	if err := store.probeTable(ctx, conn, bucket); errors.Is(err, errForeignTable) || isNoTable(err) {
 		return nil
 	} else if err != nil {
 		return err
@@ -758,10 +842,15 @@ var errForeignTable = errors.New("the database has a table of this name that is 
 // names.
 func (store *AbstractSqlStore) checkTable(ctx context.Context, db TxOrDB, bucket string) error {
 	err := store.probeTable(ctx, db, bucket)
-	if err != nil && !errors.Is(err, errForeignTable) && isMissingTableError(err) {
+	if isNoTable(err) {
 		return nil
 	}
 	return err
+}
+
+// isNoTable tells whether probeTable has found no table of the name.
+func isNoTable(err error) bool {
+	return err != nil && !errors.Is(err, errForeignTable) && isMissingTableError(err)
 }
 
 // probeTable is checkTable that also returns the error of a missing table.
