@@ -1,30 +1,39 @@
 // Deletes a bucket with the functions of admin.js on a small stand-in for the DOM.
-// stdin: {script, users, confirm}, stdout: {requests, shown}.
+// stdin: {script, users, confirm}, stdout: {requests, shown, reloads}.
 const vm = require('node:vm');
 const { script, users, confirm } = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
 
 const nothing = () => {};
 const requests = [];
 const shown = [];
+const hidden = {};
+let reloads = 0;
+let onConfirm;
 Object.assign(globalThis, {
     window: globalThis,
-    location: { reload: nothing },
+    location: { reload: () => reloads++ },
     addEventListener: nothing,
-    setTimeout: nothing,
+    setTimeout: run => run(),
     basePath: path => path,
     bootstrap: { Modal: class { static getInstance() { return new this(); } show() {} hide() {} } },
-    document: { addEventListener: nothing, getElementById: () => ({ addEventListener: nothing }) },
+    document: { addEventListener: nothing, getElementById: id => ({ addEventListener: (event, run) => { hidden[id] = run; } }) },
     showAlert: message => shown.push(message),
-    showConfirm: (message, onConfirm) => {
+    showConfirm: (message, run) => {
         shown.push(message);
-        return confirm && onConfirm();
+        onConfirm = run;
     },
     fetch: async (path, options) => {
         requests.push(options.method + ' ' + path);
+        if (!path.endsWith('/permissions')) confirmDeleteBucket('picked-meanwhile');
         return { ok: true, json: async () => path.endsWith('/permissions') ? {} : { users_with_permissions: users } };
     },
 });
 vm.runInThisContext(script);
 confirmDeleteBucket('b');
-deleteBucket();
-process.on('exit', () => process.stdout.write(JSON.stringify({ requests, shown })));
+(async () => {
+    await deleteBucket();
+    if (confirm && onConfirm) await onConfirm();
+    hidden.globalConfirmModal?.();
+    hidden.globalAlertModal?.();
+    process.stdout.write(JSON.stringify({ requests, shown, reloads }));
+})();

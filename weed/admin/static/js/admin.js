@@ -466,6 +466,8 @@ async function deleteBucket() {
     if (!bucketToDelete) {
         return;
     }
+    // Another bucket can be picked before the answer comes.
+    const bucketName = bucketToDelete;
 
     try {
         const response = await fetch(basePath(`/api/s3/buckets/${bucketToDelete}`), {
@@ -480,11 +482,11 @@ async function deleteBucket() {
             modal.hide();
 
             if (result.users_with_permissions?.length) {
-                offerToRemoveBucketPermissions(bucketToDelete, result.users_with_permissions);
+                offerToRemoveBucketPermissions(bucketName, result.users_with_permissions);
             } else if (result.warning) {
-                showAlertThenReload(`Bucket "${bucketToDelete}" is deleted. ${result.warning}`, 'warning');
+                showAlertThenReload(`Bucket "${bucketName}" is deleted. ${result.warning}`, 'warning');
             } else {
-                showAlert(`Bucket "${bucketToDelete}" deleted successfully!`, 'success');
+                showAlert(`Bucket "${bucketName}" deleted successfully!`, 'success');
 
                 // Refresh the page after a short delay
                 setTimeout(() => {
@@ -500,7 +502,9 @@ async function deleteBucket() {
         showAlert('Network error occurred while deleting bucket', 'danger');
     }
 
-    bucketToDelete = '';
+    if (bucketToDelete === bucketName) {
+        bucketToDelete = '';
+    }
 }
 
 function showAlertThenReload(message, options) {
@@ -519,7 +523,9 @@ function offerToRemoveBucketPermissions(bucketName, users) {
         showAlertThenReload(message, { type: 'warning', isHtml: true });
         return;
     }
+    let confirmed = false;
     showConfirm(message + '<p class="mb-0">Remove these permissions? Policies are not changed.</p>', async () => {
+        confirmed = true;
         try {
             const response = await fetch(basePath(`/api/s3/buckets/${encodeURIComponent(bucketName)}/permissions`), { method: 'DELETE' });
             const result = await response.json();
@@ -534,7 +540,13 @@ function offerToRemoveBucketPermissions(bucketName, users) {
             console.error('Error removing permissions:', error);
             showAlertThenReload('Network error occurred while removing the permissions', 'error');
         }
-    }, { isHtml: true, title: 'Permissions for a deleted bucket', onCancel: () => location.reload() });
+    }, { isHtml: true, title: 'Permissions for a deleted bucket' });
+    // Closed in any other way. The dialog can be hidden before the confirmation runs.
+    document.getElementById('globalConfirmModal').addEventListener('hidden.bs.modal', () => setTimeout(() => {
+        if (!confirmed) {
+            location.reload();
+        }
+    }, 0), { once: true });
 }
 
 // Refresh buckets list

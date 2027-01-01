@@ -47,7 +47,10 @@ func TestDeleteBucketOffersToRemovePermissions(t *testing.T) {
 			if err != nil {
 				t.Fatalf("run the script: %v", err)
 			}
-			var got struct{ Requests, Shown []string }
+			var got struct {
+				Requests, Shown []string
+				Reloads         int
+			}
 			if err := json.Unmarshal(out, &got); err != nil {
 				t.Fatal(err)
 			}
@@ -59,6 +62,9 @@ func TestDeleteBucketOffersToRemovePermissions(t *testing.T) {
 				if !strings.Contains(text, strings.NewReplacer("<", "&lt;", ">", "&gt;").Replace(user.Username)) {
 					t.Errorf("%s is not shown in %q", user.Username, text)
 				}
+			}
+			if got.Reloads != 1 || strings.Contains(text, "picked-meanwhile") {
+				t.Errorf("%d reloads, %q", got.Reloads, text)
 			}
 			if strings.Contains(text, "<u>") {
 				t.Errorf("a name is shown as HTML: %q", text)
