@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/aws/aws-sdk-go/service/s3"
 	lru "github.com/hashicorp/golang-lru/v2"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -899,23 +898,7 @@ func getMaxAgeSecondsValue(maxAge *int) int {
 
 // parseAndCachePublicReadStatus parses the ACL and caches the public-read status
 func parseAndCachePublicReadStatus(acl []byte) bool {
-	var grants []*s3.Grant
-	if err := json.Unmarshal(acl, &grants); err != nil {
-		return false
-	}
-
-	// Check if any grant gives read permission to "AllUsers" group
-	for _, grant := range grants {
-		if grant.Grantee != nil && grant.Grantee.URI != nil && grant.Permission != nil {
-			// Check for AllUsers group with Read permission
-			if *grant.Grantee.URI == s3_constants.GranteeGroupAllUsers &&
-				(*grant.Permission == s3_constants.PermissionRead || *grant.Permission == s3_constants.PermissionFullControl) {
-				return true
-			}
-		}
-	}
-
-	return false
+	return isPublicReadGrants(parseAclGrants(acl))
 }
 
 // getBucketMetadata retrieves bucket metadata as a structured object with caching
