@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -137,6 +138,8 @@ func TestGroupCommitWaitsForTheCallerItJustAnswered(t *testing.T) {
 	}})
 	go gc.Run()
 	defer gc.Stop()
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	defer releaseOnce()
 	results := make(chan error, 9)
 	go func() {
 		results <- gc.SyncCache()
@@ -145,14 +148,13 @@ func TestGroupCommitWaitsForTheCallerItJustAnswered(t *testing.T) {
 	select {
 	case <-started:
 	case <-time.After(2 * time.Second):
-		close(release)
 		t.Fatal("the first sync did not start")
 	}
 	for i := 0; i < 7; i++ {
 		go func() { results <- gc.SyncCache() }()
 	}
 	waitCommitPending(t, gc, 7)
-	close(release)
+	releaseOnce()
 	deadline := time.NewTimer(5 * time.Second)
 	defer deadline.Stop()
 	for i := 0; i < 9; i++ {
