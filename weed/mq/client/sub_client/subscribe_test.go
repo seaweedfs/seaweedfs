@@ -77,7 +77,15 @@ func TestMessagesAreAckedToTheirPartition(t *testing.T) {
 			want[fmt.Sprintf("%d/%d to %d", start, i, start)] = true
 		}
 	}
-	go sub.startProcessors()
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		sub.startProcessors()
+	}()
+	t.Cleanup(func() {
+		close(sub.brokerPartitionAssignmentChan)
+		<-stopped
+	})
 
 	timeout := time.After(10 * time.Second)
 	for len(want) > 0 {
