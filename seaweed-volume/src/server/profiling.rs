@@ -129,6 +129,7 @@ mod tests {
             disk_types: vec![String::new()],
             idx_folder: String::new(),
             white_list: vec![],
+            cli_white_list: vec![],
             fix_jpg_orientation: false,
             read_mode: ReadMode::Local,
             dat_read_mode: crate::storage::dat_read_mode::DatReadMode::Buffered,
@@ -182,6 +183,7 @@ mod tests {
             security_file: String::new(),
             security_file_name: String::new(),
             jwt_keys: Vec::new(),
+            invalid_settings: vec![],
             fips_setting: Ok(seaweed_common::fips::Setting {
                 mode: Default::default(),
                 source: None,

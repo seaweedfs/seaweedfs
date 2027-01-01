@@ -3,6 +3,7 @@ package mount
 import (
 	"bytes"
 	"crypto/sha256"
+	"maps"
 	"os"
 	"slices"
 	"sync"
@@ -30,8 +31,10 @@ type FileHandle struct {
 	counter int64
 	fhs     map[FileHandleId]bool // live fh values, one per open; guarded by fhMap's lock
 	holds   map[FileHandleId]bool // those of fhs that are the mount's own, see hold
-	joining atomic.Uint32         // odd while joinCreatedFile settles which file this is
-	entry   *LockedEntry
+	// appendLost: the O_APPEND opens not told yet that an append gave bytes up; guarded by fhMap's lock
+	appendLost map[FileHandleId]bool
+	joining    atomic.Uint32 // odd while joinCreatedFile settles which file this is
+	entry      *LockedEntry
 	// Nested handle lock order: wfs.fhLockTable[fh.fh] -> entryLock ->
 	// LockedEntry.RWMutex. Paths may use a subset, but must never acquire an
 	// earlier lock while holding a later one. Release in reverse order.
@@ -135,11 +138,8 @@ type FileHandle struct {
 	takenName atomic.Value // util.FullPath
 	// openedToWrite is the time of the last open for writing, in Unix
 	// nanoseconds, or zero once the filer has stored the file at its name
-	// since: see awaitTakenName.
+	// since: see awaitTakenName and endHandle.
 	openedToWrite atomic.Int64
-	// opensToWrite counts the opens for writing that are not in openedToWrite yet,
-	// as the filer is asked: an event does not end the handle meanwhile.
-	opensToWrite atomic.Int32
 	// dirSaved is closed once the times are saved that the file's create gave
 	// its directory, when its flushes wait for that: see awaitDirSaved.
 	dirSaved atomic.Value // <-chan struct{}
@@ -507,6 +507,11 @@ func (fh *FileHandle) mergePeerContent(peer, base *filer_pb.Entry) bool {
 	mark := fh.markSince(base)
 	own := local
 	placed := fh.appendKept != nil && withoutPlacedOwnChunks(peer, base, local, &own)
+	if placed {
+		// A failed flush can have sent these chunks too: own not having them
+		// does not mean that the handle has cut or replaced them since.
+		mark.sent = mark.sent.without(local.GetChunks())
+	}
 	merged, ok := fh.wfs.mergeOwnContent(peer, base, own, own, mark)
 	ok = ok && mergeKeepsBuffered(merged, local)
 	if ok {
@@ -565,14 +570,17 @@ func mergeKeepsBuffered(merged, local *filer_pb.Entry) bool {
 
 // baseMark records what the handle did over base that its entry does not
 // show: the lowest size a truncate set (-1 for none), a truncate that grew the
-// file, a whole-file rewrite of its chunks, and what the flushes that failed
-// over base sent where the filer may have stored one (committed with its
-// answer lost).
+// file, a whole-file rewrite of its chunks, a chmod, an access ACL that was set
+// or removed, not only changed by a chmod, and what the flushes that failed over
+// base sent where the filer may have stored one (committed with its answer lost).
 type baseMark struct {
 	base        *filer_pb.Entry
 	truncatedTo int64
 	grew        bool
 	rewrote     bool
+	chmod       bool
+	aclSet      bool
+	aclRemoved  bool
 	folds       []*chunkFold
 	sent        *sentChunks
 	// sends are the entries such flushes of an unpublished create sent: a
@@ -606,6 +614,20 @@ type bareSend struct {
 type sentChunks struct {
 	sync.Mutex
 	ids map[string]bool
+}
+
+// without is a copy of s that lacks the files of chunks.
+func (s *sentChunks) without(chunks []*filer_pb.FileChunk) *sentChunks {
+	if s == nil {
+		return nil
+	}
+	s.Lock()
+	ids := maps.Clone(s.ids)
+	s.Unlock()
+	for _, c := range chunks {
+		delete(ids, contentFileIdKey(c))
+	}
+	return &sentChunks{ids: ids}
 }
 
 // maxFailedFolds bounds the folds of failed flushes a handle keeps over one

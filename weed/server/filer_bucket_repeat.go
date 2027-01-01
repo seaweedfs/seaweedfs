@@ -174,7 +174,10 @@ func (fs *FilerServer) repeatEvents(ctx context.Context, bucket string, paths []
 }
 
 func (fs *FilerServer) repeatEvent(ctx context.Context, path util.FullPath) error {
-	unlock, _ := fs.lockEntryWrite("repeatEvent", path)
+	unlock, _, err := fs.lockEntryWrite("repeatEvent", path)
+	if err != nil {
+		return err
+	}
 	defer unlock()
 	entry, err := fs.filer.Store.FindEntry(ctx, path)
 	if errors.Is(err, filer_pb.ErrNotFound) {

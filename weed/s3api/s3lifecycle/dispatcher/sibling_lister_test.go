@@ -468,6 +468,18 @@ func TestLookupVersion_EmptyVersionIdReturnsNil(t *testing.T) {
 	assert.Nil(t, entry)
 }
 
+func TestLookupVersion_IdIsOneName(t *testing.T) {
+	f := newFakeFiler()
+	l := newLister(f)
+	f.lookupErr = errors.New("looked up")
+
+	for _, id := range []string{"x/../../../k2.versions/v_1", "a/b", "..", "a\\b"} {
+		entry, err := l.LookupVersion(context.Background(), "b", "k", id)
+		require.NoError(t, err, id)
+		assert.Nil(t, entry, id)
+	}
+}
+
 func TestLookupVersion_AppliesVPrefix(t *testing.T) {
 	// File name on disk is "v_<id>"; the caller passes only the id.
 	f := newFakeFiler()

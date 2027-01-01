@@ -411,6 +411,9 @@ func TestNewFileWhoseRecordsAreNotAppended(t *testing.T) {
 			fake.notOwnerFor.Store(0)
 			fake.failAppends = nil
 			wantStillACreate(t, fh, len(ownRecord))
+			if !fh.markSince(nil).chmod {
+				t.Fatal("the handle has forgotten the chmod")
+			}
 			return wfs, fh, fake, fake.entry()
 		}
 		t.Run(tc.name, func(t *testing.T) {
@@ -468,6 +471,45 @@ func TestAppendToANewFileWithoutAnAnswer(t *testing.T) {
 	wantAppendedTo(t, fh, fake, peer, len(ownRecord))
 	if creates := fake.creates.Load(); creates != 1 {
 		t.Fatalf("%d creates, want one", creates)
+	}
+}
+
+// As above, and the periodic flush comes before the next one. The handle has the records where
+// the kernel put them, from the start of the file, and the filer appends them: once.
+func TestPeriodicFlushOfRecordsKeptForANewFile(t *testing.T) {
+	pause := appendResendPause
+	appendResendPause = time.Millisecond
+	t.Cleanup(func() { appendResendPause = pause })
+	for name, filer := range map[string]*resendFiler{
+		"the filer has them": {dropReplies: appendResendAttempts},
+		"it does not":        {refuse: appendResendAttempts, refused: status.Error(codes.Unavailable, "connection reset")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			wfs := newInvalidateTestWFS(t)
+			fake := attachAppendFiler(t, wfs)
+			fake.capabilities = append(fake.capabilities, filer_pb.CapabilityAppendResend)
+			filer.appendFiler = fake
+			startFakeFiler(t, wfs, filer)
+			wfs.option.VolumeServerAccess = "direct"
+			peer := peerLog(nil)
+			fake.stored = proto.Clone(peer).(*filer_pb.Entry)
+			fh := openNewLog(t, wfs, newLogFlags, ownRecord)
+			if code := flushNewLog(wfs, fh); code != fuse.EIO {
+				t.Fatalf("flush = %v, want EIO", code)
+			}
+			if err := wfs.flushFileMetadata(fh); err != nil {
+				t.Fatal(err)
+			}
+			wantAppendedTo(t, fh, fake, peer, len(ownRecord))
+			writeAtEnd(t, wfs, fh, newLogFlags, laterRecord)
+			if err := wfs.flushFileMetadata(fh); err != nil {
+				t.Fatal(err)
+			}
+			if code := flushNewLog(wfs, fh); code != fuse.OK {
+				t.Fatalf("the next flush = %v, want OK", code)
+			}
+			wantAppendedTo(t, fh, fake, peer, len(ownRecord)+len(laterRecord))
+		})
 	}
 }
 

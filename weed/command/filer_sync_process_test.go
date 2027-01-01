@@ -583,3 +583,22 @@ func TestGenProcessFunctionKeepsDeletesOffFolderTimesOut(t *testing.T) {
 		})
 	}
 }
+
+func TestGenProcessFunctionLeavesOutPathsWithEmptySegments(t *testing.T) {
+	entry := &filer_pb.Entry{Name: "b", Attributes: &filer_pb.FuseAttributes{FileMode: 0644}}
+	nameless := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{FileMode: 0644}}
+	for name, event := range map[string]*filer_pb.SubscribeMetadataResponse{
+		"create":   {Directory: "/src/a/", EventNotification: &filer_pb.EventNotification{NewEntry: entry, NewParentPath: "/src/a/"}},
+		"delete":   {Directory: "/src/a/", EventNotification: &filer_pb.EventNotification{OldEntry: entry}},
+		"nameless": {Directory: "/src/a", EventNotification: &filer_pb.EventNotification{OldEntry: nameless}},
+		"move":     {Directory: "/src/a", EventNotification: &filer_pb.EventNotification{OldEntry: entry, NewEntry: entry, NewParentPath: "/src//a"}},
+	} {
+		dst := &recordingSyncSink{}
+		if err := genProcessFunction("/src", "/dest", nil, nil, nil, nil, dst, true, false)(event); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if len(dst.ordered) != 0 {
+			t.Errorf("%s: the sink got %v", name, dst.ordered)
+		}
+	}
+}

@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -311,6 +312,126 @@ func TestRemovalSentAgainLeavesWhatAnotherClientPutThere(t *testing.T) {
 			}
 			if now := store.stored("/in"); now.GetAttributes().GetInode() != lostRenameInode+1 {
 				t.Fatalf("the name has %v, want what the other client put there", now)
+			}
+		})
+	}
+}
+
+// The answer to the unlink of a hard link is lost, and with it the position of
+// the change. A lookup of another name answers with the commit stamp of the
+// content, which the cache has already, and with the new count.
+func TestUnlinkWithoutAnAnswerCountsTheLinks(t *testing.T) {
+	unlink := func(t *testing.T, wfs *WFS, name string) {
+		t.Helper()
+		if st := wfs.Unlink(make(chan struct{}), &fuse.InHeader{NodeId: 1}, name); st != fuse.OK {
+			t.Fatalf("unlink %s = %v, want OK", name, st)
+		}
+	}
+	lose := func(t *testing.T, wfs *WFS, fake *hardLinkFiler, name string) {
+		t.Helper()
+		fake.mu.Lock()
+		fake.loseDeleteAnswer = true
+		fake.mu.Unlock()
+		unlink(t, wfs, name)
+	}
+	for _, tc := range []struct {
+		name  string
+		run   func(t *testing.T, wfs *WFS, fake *hardLinkFiler)
+		links int32
+	}{
+		{"one", func(t *testing.T, wfs *WFS, fake *hardLinkFiler) { lose(t, wfs, fake, "tmp") }, 2},
+		{"two", func(t *testing.T, wfs *WFS, fake *hardLinkFiler) {
+			lose(t, wfs, fake, "tmp")
+			lose(t, wfs, fake, "b")
+		}, 1},
+		{"after one with an answer", func(t *testing.T, wfs *WFS, fake *hardLinkFiler) {
+			unlink(t, wfs, "b")
+			lose(t, wfs, fake, "tmp")
+		}, 1},
+		{"while another client links the file", func(t *testing.T, wfs *WFS, fake *hardLinkFiler) {
+			unlink(t, wfs, "b")
+			var once sync.Once
+			fake.lookupAnswered = func(name string) {
+				if name != "a" {
+					return
+				}
+				once.Do(func() {
+					fake.mu.Lock()
+					linked := fake.resolve("a")
+					linked.Name = "c"
+					linked.HardLinkCounter++
+					linked = fake.store(linked)
+					fake.mu.Unlock()
+					event := metadataCreateEvent("/", linked)
+					event.TsNs = linked.CommitTsNs
+					if err := wfs.applyLocalMetadataEvent(context.Background(), event); err != nil {
+						t.Errorf("the other client's link: %v", err)
+					}
+				})
+			}
+			lose(t, wfs, fake, "tmp")
+		}, 2},
+		{"while the event of another client's earlier unlink arrives", func(t *testing.T, wfs *WFS, fake *hardLinkFiler) {
+			removed, err := fake.DeleteEntry(context.Background(), &filer_pb.DeleteEntryRequest{Directory: "/", Name: "b"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var once sync.Once
+			fake.lookupAnswered = func(name string) {
+				if name != "a" {
+					return
+				}
+				once.Do(func() {
+					if err := wfs.metaCache.ApplyMetadataResponse(context.Background(), removed.MetadataEvent, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
+						t.Errorf("the other client's unlink: %v", err)
+					}
+				})
+			}
+			lose(t, wfs, fake, "tmp")
+		}, 1},
+		{"after another client's unlink not heard of", func(t *testing.T, wfs *WFS, fake *hardLinkFiler) {
+			if _, err := fake.DeleteEntry(context.Background(), &filer_pb.DeleteEntryRequest{Directory: "/", Name: "b"}); err != nil {
+				t.Fatal(err)
+			}
+			lose(t, wfs, fake, "tmp")
+		}, 1},
+		{"after another client's link not heard of, and the next lookup fails", func(t *testing.T, wfs *WFS, fake *hardLinkFiler) {
+			unlink(t, wfs, "b")
+			fake.mu.Lock()
+			linked := fake.resolve("a")
+			linked.Name = "c"
+			linked.HardLinkCounter++
+			fake.store(linked)
+			fake.mu.Unlock()
+			var once sync.Once
+			fake.lookupAnswered = func(name string) {
+				if name != "a" {
+					return
+				}
+				once.Do(func() {
+					fake.mu.Lock()
+					defer fake.mu.Unlock()
+					fake.failName, fake.failLookups = "a", 1
+				})
+			}
+			lose(t, wfs, fake, "tmp")
+		}, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs, fake, fh, inode := openLinkTestFile(t)
+			fake.position = 1
+			wfs.inodeToPath.MarkChildrenCached("/")
+			doLink(t, wfs, inode, "a")
+			doLink(t, wfs, inode, "b")
+			tc.run(t, wfs, fake)
+			if stored := fake.resolve("a").HardLinkCounter; stored != tc.links {
+				t.Fatalf("the filer has %d links, want %d", stored, tc.links)
+			}
+			if cached := cachedLink(t, wfs, "/a").HardLinkCounter; cached != tc.links {
+				t.Errorf("the cache has %d links, want %d", cached, tc.links)
+			}
+			if held := fh.GetEntry().GetEntry().HardLinkCounter; held != tc.links {
+				t.Errorf("the open file has %d links, want %d", held, tc.links)
 			}
 		})
 	}

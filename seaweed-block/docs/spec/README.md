@@ -100,7 +100,7 @@ Two kinds of config are **expected to violate**:
 | `RetentionGCMulti.tla` | `cfg/S9b_*` | |
 | `ForkDelete.tla` | `cfg/ForkDelete_*` | snapshot delete in any order with forks |
 | `RestoreIndependence.tla` | `cfg/RestoreIndependence_*` | independent restore |
-| `PromoSelect.tla` | `cfg/PromoSelect_*` | which replica a failover may promote: (last data epoch, LSN) and acknowledgement only through an own-epoch entry |
+| `PromoSelect.tla` | `cfg/PromoSelect_*` | which replica a failover may promote: (last data epoch, LSN) and acknowledgement only through an own-epoch entry; a restarted primary goes on at the next epoch |
 
 Each `.cfg` names its spec on its first line.
 
@@ -140,7 +140,7 @@ configurations and the counterexamples.
 | `HeadReopenBelt.tla` | `cfg/HeadReopenBelt.cfg` | one HEAD, one old server-held CAS, one reopen, one new acknowledged image, one nonempty base | 12 | storage I/O and durability; WAL recovery; an empty root with a delayed first exclusive create |
 | `PlainDetach.tla` | `cfg/PlainDetach.cfg` | up to two I/O readers, frontend close | 10 | HEAD publication; authority; physical I/O; wall-clock bounds; failure settlement |
 | `PlainSealReplay.tla` | `cfg/PlainSealReplay.cfg` | one seal request, process memory kept or lost, seven read observations of HEAD | 42 | the controller's pending record and its boot refusal; the hand-over; RPC delivery |
-| `PromoSelect.tla` | `cfg/PromoSelect_epoch_own_host.cfg` | N=5 replicas, K=2 acknowledgements, Need=3 fenced answers, MaxL=2 entries per log, MaxE=4 epochs; pick by (last data epoch, LSN), acknowledge only through an own-epoch entry | 6,522,304 | the fencing round's messages and timing; shipping and barriers as separate steps; guest data contents; catch-up and rebuild |
+| `PromoSelect.tla` | `cfg/PromoSelect_epoch_own_host.cfg` | N=5 replicas, K=2 acknowledgements, Need=3 fenced answers, MaxL=2 entries per log, MaxE=4 epochs; pick by (last data epoch, LSN), acknowledge only through an own-epoch entry. With 3 replicas and up to 3 power losses from which the primary comes back as the primary: at the next epoch (`cfg/PromoSelect_rf3_restart_next.cfg`) no violation in 105,000 states, in its old epoch (`cfg/PromoSelect_rf3_restart_same.cfg`) an acknowledged write is lost | 6,522,304 | the fencing round's messages and timing; shipping and barriers as separate steps; guest data contents; catch-up and rebuild; a power loss that takes entries from a replica |
 | `RestoreIndependence.tla` | `cfg/RestoreIndependence_nc_safe_n4.cfg` | no-claim design, the largest of the safe configurations (`n4`) | 2,752,518 | guest writes to the target while it takes ownership; GC that takes time; more than one restore per snapshot |
 | `ScopedMaintenanceGC.tla` | `ScopedMaintenanceGC_safe.cfg` | three keys across two volumes, one foreign-only root | 10 | the complete mark and the grace timing (in `RetentionGCTiming`); density and metadata-RPC cost |
 | `SealedReopen.tla` | `cfg/SealedReopen.cfg` | one sealed HEAD of the same holder and epoch, one reopen | 2 | the hand-over and its liveness; RPC delivery; any other holder or epoch |
@@ -723,6 +723,9 @@ integration; its new protocol rows remain dormant.
 
 [CutWindow r1](cutwindow/CutWindow.tla) bounds silence by completed uploads,
 with a separate deadline for each call and retained progress across retries.
+The last part no longer holds across attempts: an attempt that ends without a
+pending proposal ends its session, and the next one uploads again. CutTime
+models that (`NoReuseAcrossAttempts`).
 The model owner's recorded breadth-first run passed all nine expected
 configurations: safe_cut (533 states), five must-violate mutations and three
 reachability witnesses. [Configurations](cutwindow/cfg) and
@@ -746,12 +749,13 @@ separate existing proof obligations.
 [CutTime r6](cuttime/CutTime.tla) adds completed per-object steps, immediate
 manual-cut busy refusal, and one admission POST followed by read-only status
 polls using the holder's in-memory cut ID. A restart loses that ID and answers
-unknown, while stored immutable work remains adoptable. Only the observed
-cut's sequence rises renew the CLI window; a selected deadline stays absolute.
+unknown. The next cut starts its upload steps over; only on a volume that is
+not object-named does it reuse a payload still in the store without sending it.
+Only the observed cut's sequence rises renew the CLI window; a selected deadline stays absolute.
 [Configurations](cuttime/cfg) and the [current verdicts](cuttime/verdicts.txt)
-summarize the model owner's exhaustive results (r6: 30/30; r8c: 46/46), with no
-bound verdict. This is not a new
-implementation-side model run. CLI, server worker ownership and bounded terminal-handle retention have
+summarize the exhaustive results, with no bound verdict: the model owner's for
+r6 (30/30) and r8c (46/46), and a run in this repository since
+`NoReuseAcrossAttempts` was added (47/47). CLI, server worker ownership and bounded terminal-handle retention have
 focused projection controls; native/race and real CLI qualification remain owed.
 
 The supplied [CutTime r8b settlement refinement](cuttime/README.md) records
@@ -759,4 +763,5 @@ The supplied [CutTime r8b settlement refinement](cuttime/README.md) records
 NoFalseFailure / settlement-sequence mutants. A lost manual publish answer
 is settled inside the same progress window; completed reads renew both the
 worker and its observed sequence. Only unanswered settlement ends unknown.
-The checked-in verdicts are supplied model evidence, not a local rerun.
+These r8b verdicts were supplied model evidence, not a local rerun; the
+checked-in `verdicts.txt` replaces them.

@@ -44,11 +44,13 @@ func TestPutObjectAclPermissions(t *testing.T) {
 	tests := []struct {
 		name          string
 		account       string
+		formerOwner   string
 		action        Action
 		acl           string
 		policy        string
 		retiredOwner  bool
 		ownerMetadata string
+		ownership     string
 		body          string
 		status        int
 	}{
@@ -58,10 +60,14 @@ func TestPutObjectAclPermissions(t *testing.T) {
 		{name: "grant on other bucket denied", account: owner, action: "WriteAcp:other-bucket", acl: "private", status: http.StatusForbidden},
 		{name: "read-only grant denied", account: owner, action: "Read:acl-bucket", acl: "private", status: http.StatusForbidden},
 		{name: "non-owner denied", account: "other-owner", action: "WriteAcp:acl-bucket", acl: "private", status: http.StatusForbidden},
+		{name: "owner under its bare subject", account: "subject-hash", formerOwner: owner, action: "WriteAcp:acl-bucket", acl: "private", status: http.StatusOK},
+		{name: "bare subject of another owner denied", account: "subject-hash", formerOwner: "other-owner", action: "WriteAcp:acl-bucket", acl: "private", status: http.StatusForbidden},
 		{name: "admin sets private", account: AccountAdmin.Id, action: "Admin", acl: "private", status: http.StatusOK},
 		{name: "admin sets public-read", account: AccountAdmin.Id, action: "Admin", acl: "public-read", status: http.StatusOK},
 		{name: "iam policy allow", account: owner, policy: "iam-allow", acl: "private", status: http.StatusOK},
 		{name: "bucket policy allow", account: owner, policy: "bucket-allow", acl: "private", status: http.StatusOK},
+		{name: "bucket policy allows an anonymous owner", account: AccountAnonymous.Id, policy: "bucket-allow", acl: "public-read", status: http.StatusOK},
+		{name: "anonymous owner without a policy denied", account: AccountAnonymous.Id, acl: "public-read", status: http.StatusForbidden},
 		{name: "iam policy explicit deny", account: owner, action: "WriteAcp:acl-bucket", policy: "iam-deny", acl: "private", status: http.StatusForbidden},
 		{name: "bucket policy explicit deny", account: owner, action: "WriteAcp:acl-bucket", policy: "bucket-deny", acl: "private", status: http.StatusForbidden},
 		{name: "retired owner private", account: AccountAdmin.Id, action: "Admin", acl: "private", retiredOwner: true, status: http.StatusOK},
@@ -78,6 +84,11 @@ func TestPutObjectAclPermissions(t *testing.T) {
 		{name: "ownerless bucket policy denied", account: owner, policy: "bucket-allow", acl: "private", ownerMetadata: "absent", status: http.StatusForbidden},
 		{name: "admin takes ownerless object private", account: AccountAdmin.Id, action: "Admin", acl: "private", ownerMetadata: "absent", status: http.StatusOK},
 		{name: "admin takes ownerless object public-read", account: AccountAdmin.Id, action: "Admin", acl: "public-read", ownerMetadata: "nil", status: http.StatusOK},
+		{name: "acls disabled, bucket owner", account: bucketOwner, action: "WriteAcp:acl-bucket", acl: "private", ownership: s3_constants.OwnershipBucketOwnerEnforced, status: http.StatusBadRequest},
+		{name: "acls disabled, bucket owner sends the reported acl", account: bucketOwner, action: "WriteAcp:acl-bucket", body: xmlACL(bucketOwner, bucketOwner), ownership: s3_constants.OwnershipBucketOwnerEnforced, status: http.StatusBadRequest},
+		{name: "acls disabled, ownerless object", account: bucketOwner, action: "WriteAcp:acl-bucket", acl: "private", ownerMetadata: "absent", ownership: s3_constants.OwnershipBucketOwnerEnforced, status: http.StatusBadRequest},
+		{name: "acls disabled, uploader", account: owner, action: "WriteAcp:acl-bucket", acl: "private", ownership: s3_constants.OwnershipBucketOwnerEnforced, status: http.StatusBadRequest},
+		{name: "acls disabled, read-only grant denied", account: bucketOwner, action: "Read:acl-bucket", acl: "private", ownership: s3_constants.OwnershipBucketOwnerEnforced, status: http.StatusForbidden},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -95,15 +106,23 @@ func TestPutObjectAclPermissions(t *testing.T) {
 			case "empty":
 				filer.entry.Extended[s3_constants.ExtAmzOwnerKey] = []byte{}
 			}
+			anonymous := tt.account == AccountAnonymous.Id
+			if anonymous {
+				filer.entry.Extended[s3_constants.ExtAmzOwnerKey] = []byte(tt.account)
+			}
 			s3a := newHeadBucketTestServer(t, filer)
 			s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
-			s3a.bucketConfigCache.Set(bucket, &BucketConfig{Name: bucket, Ownership: s3_constants.OwnershipObjectWriter, Owner: bucketOwner})
+			ownership := s3_constants.OwnershipObjectWriter
+			if tt.ownership != "" {
+				ownership = tt.ownership
+			}
+			s3a.bucketConfigCache.Set(bucket, &BucketConfig{Name: bucket, Ownership: ownership, Owner: bucketOwner})
 			s3a.iam = NewIdentityAccessManagementWithStore(s3a.option, nil, "memory")
 			t.Cleanup(s3a.iam.Shutdown)
 			s3a.iam.isAuthEnabled = true
 			account := &Account{Id: tt.account, DisplayName: tt.account}
 			identity := &Identity{
-				Name: "acl-test-user", Account: account, Actions: []Action{tt.action}, IsStatic: true,
+				Name: "acl-test-user", Account: account, Actions: []Action{tt.action}, IsStatic: true, formerOwnerID: tt.formerOwner,
 				Credentials: []*Credential{{AccessKey: routingTestAccessKey, SecretKey: routingTestSecretKey}},
 			}
 			if tt.action == "" {
@@ -135,7 +154,9 @@ func TestPutObjectAclPermissions(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPut, "http://s3/"+bucket+"/"+object+"?acl", strings.NewReader(tt.body))
 			req = mux.SetURLVars(req, map[string]string{"bucket": bucket, "object": object})
 			req.Header.Set(s3_constants.AmzCannedAcl, tt.acl)
-			signRoutingTestRequest(t, req, tt.body, "s3")
+			if !anonymous {
+				signRoutingTestRequest(t, req, tt.body, "s3")
+			}
 			// The signing helper replaces the body; restore the bodyless shape
 			// a real HTTP request has so it is not mistaken for an empty XML ACL.
 			if tt.body == "" {
@@ -144,6 +165,9 @@ func TestPutObjectAclPermissions(t *testing.T) {
 			rr := httptest.NewRecorder()
 			s3a.iam.Auth(s3a.PutObjectAclHandler, s3_constants.ACTION_WRITE_ACP)(rr, req)
 			require.Equal(t, tt.status, rr.Code, rr.Body.String())
+			if tt.ownership != "" && tt.status == http.StatusBadRequest {
+				require.Contains(t, rr.Body.String(), "AccessControlListNotSupported")
+			}
 
 			filer.mu.Lock()
 			update := filer.update
@@ -155,7 +179,7 @@ func TestPutObjectAclPermissions(t *testing.T) {
 			require.NotNil(t, update)
 			require.Equal(t, "/buckets/acl-bucket/allowed", update.Directory)
 			wantOwner := owner
-			if tt.ownerMetadata != "" {
+			if tt.ownerMetadata != "" || anonymous {
 				// Admins keep the existing fallback that establishes them as
 				// owner of objects without stored owner metadata.
 				wantOwner = tt.account

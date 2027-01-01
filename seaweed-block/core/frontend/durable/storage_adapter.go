@@ -883,6 +883,13 @@ func (b *StorageBackend) writeCommand(ctx context.Context, name string, offset i
 	if errors.Is(err, storage.ErrWALPressureTimeout) || hydrationPendingOnly(err) {
 		err = fmt.Errorf("%w: %w", frontend.ErrBackendBusy, err)
 	}
+	if errors.Is(err, storage.ErrLocalWritesFenced) {
+		// Another replica became the primary after this write was admitted.
+		err = fmt.Errorf("%w: %w", frontend.ErrStalePrimary, err)
+		if n > 0 { // the blocks before this one are in the log
+			err = fmt.Errorf("%w: %w", frontend.ErrEffectUncertain, err)
+		}
+	}
 	if n > 0 {
 		b.profile.recordBackendWrite(n, time.Since(start))
 	}

@@ -4,14 +4,29 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	icebergmanifest "github.com/apache/iceberg-go"
+	"github.com/gorilla/mux"
 	"github.com/linkedin/goavro/v2"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/twmb/avro"
+	"github.com/twmb/avro/ocf"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 // The testdata fixtures were written by ClickHouse 25.8's experimental
@@ -21,24 +36,44 @@ import (
 // (absolute paths, still no field-ids).
 
 type fakeManifestStore struct {
-	files map[string][]byte
-	saved map[string][]byte
+	files  map[string][]byte
+	saved  map[string][]byte
+	loads  []string
+	saves  int
+	onSave func(location string) error
 }
 
 func newFakeManifestStore() *fakeManifestStore {
 	return &fakeManifestStore{files: map[string][]byte{}, saved: map[string][]byte{}}
 }
 
-func (f *fakeManifestStore) loadFile(_ context.Context, location string) ([]byte, error) {
+func (f *fakeManifestStore) loadFile(_ context.Context, location string) ([]byte, map[string][]byte, error) {
+	f.loads = append(f.loads, location)
 	if data, ok := f.files[location]; ok {
-		return data, nil
+		return data, nil, nil
 	}
-	return nil, fmt.Errorf("no file at %s", location)
+	return nil, nil, fmt.Errorf("no file at %s", location)
 }
 
-func (f *fakeManifestStore) saveFile(_ context.Context, location string, data []byte) error {
+func (f *fakeManifestStore) saveFile(_ context.Context, location string, data []byte, _ map[string][]byte) error {
+	if _, taken := f.files[location]; taken {
+		return filer_pb.ErrEntryAlreadyExists
+	}
 	f.files[location] = data
 	f.saved[location] = data
+	f.saves++
+	if f.onSave != nil {
+		return f.onSave(location)
+	}
+	return nil
+}
+
+func (f *fakeManifestStore) deleteFile(_ context.Context, location string) error {
+	if _, ok := f.saved[location]; !ok {
+		return fmt.Errorf("%s is not a file this store created", location)
+	}
+	delete(f.files, location)
+	delete(f.saved, location)
 	return nil
 }
 
@@ -128,7 +163,7 @@ func TestRepairClickHouseRelativeManifests(t *testing.T) {
 	store.files[relTableLocation+"/metadata/"+relManifestName] = loadFixture(t, "clickhouse_rel", relManifestName)
 
 	rawUpdates := addSnapshotUpdateJSON(t, "wprobe/target_rel/metadata/"+relListName)
-	repaired, changed := repairAddSnapshotUpdates(context.Background(), store, relTableLocation, rawUpdates)
+	repaired, changed := newManifestRepair(store, relTableLocation).repairAddSnapshotUpdates(context.Background(), rawUpdates)
 	if !changed {
 		t.Fatal("expected repair to change the update")
 	}
@@ -145,16 +180,16 @@ func TestRepairClickHouseRelativeManifests(t *testing.T) {
 	if err := json.Unmarshal(repaired[0], &update); err != nil {
 		t.Fatalf("unmarshal repaired update: %v", err)
 	}
-	wantList := relTableLocation + "/metadata/" + repairedManifestPrefix + relListName
-	if update.Snapshot.ManifestList != wantList {
-		t.Fatalf("manifest-list = %s, want %s", update.Snapshot.ManifestList, wantList)
+	repairedList := update.Snapshot.ManifestList
+	if !strings.HasPrefix(repairedList, relTableLocation+"/metadata/"+repairedManifestPrefix) || !strings.HasSuffix(repairedList, "-"+relListName) {
+		t.Fatalf("manifest-list = %s, want a repaired copy of %s", repairedList, relListName)
 	}
 	// The rest of the snapshot survives the rewrite.
 	if update.Snapshot.SnapshotID != 449670589 || update.Snapshot.Summary.Operation != "append" {
 		t.Fatalf("snapshot fields were disturbed: %s", repaired[0])
 	}
 
-	verifyRepairedManifests(t, store, wantList, relTableLocation)
+	verifyRepairedManifests(t, store, repairedList, relTableLocation)
 }
 
 func TestRepairClickHouseAbsoluteManifests(t *testing.T) {
@@ -163,7 +198,7 @@ func TestRepairClickHouseAbsoluteManifests(t *testing.T) {
 	store.files[listLocation] = loadFixture(t, "clickhouse_abs", absListName)
 	store.files[absTableLocation+"/metadata/"+absManifestName] = loadFixture(t, "clickhouse_abs", absManifestName)
 
-	repaired, changed, err := repairManifestList(context.Background(), store, absTableLocation, listLocation)
+	repaired, changed, err := newManifestRepair(store, absTableLocation).repairManifestList(context.Background(), listLocation)
 	if err != nil {
 		t.Fatalf("repairManifestList: %v", err)
 	}
@@ -179,13 +214,13 @@ func TestRepairedManifestsAreLeftAlone(t *testing.T) {
 	store.files[listLocation] = loadFixture(t, "clickhouse_abs", absListName)
 	store.files[absTableLocation+"/metadata/"+absManifestName] = loadFixture(t, "clickhouse_abs", absManifestName)
 
-	firstPass, changed, err := repairManifestList(context.Background(), store, absTableLocation, listLocation)
+	firstPass, changed, err := newManifestRepair(store, absTableLocation).repairManifestList(context.Background(), listLocation)
 	if err != nil || !changed {
 		t.Fatalf("first pass: changed=%v err=%v", changed, err)
 	}
 
 	store.saved = map[string][]byte{}
-	secondPass, changed, err := repairManifestList(context.Background(), store, absTableLocation, firstPass)
+	secondPass, changed, err := newManifestRepair(store, absTableLocation).repairManifestList(context.Background(), firstPass)
 	if err != nil {
 		t.Fatalf("second pass: %v", err)
 	}
@@ -194,6 +229,127 @@ func TestRepairedManifestsAreLeftAlone(t *testing.T) {
 	}
 	if len(store.saved) != 0 {
 		t.Fatalf("second pass saved files: %v", store.saved)
+	}
+}
+
+// Every repair writes files of its own: the copies an earlier commit's snapshot
+// points at keep their content and attributes when the same list comes again.
+func TestRepeatedRepairKeepsEarlierCopies(t *testing.T) {
+	const bucket, namespace, tableName = "iceberg-tables", "wprobe", "target"
+	fc := &writeLogFiler{memFiler: newMemFiler()}
+	seedNamespace(fc.memFiler, bucket, namespace, "alice")
+	seedOwnedTable(fc.memFiler, bucket, namespace, tableName, "alice")
+	metadataDir := metadataDirPath(bucket, namespace+"/"+tableName)
+	for _, name := range []string{absListName, absManifestName} {
+		fc.seed(metadataDir+"/"+name, &filer_pb.Entry{Name: name, Content: loadFixture(t, "clickhouse_abs", name)})
+	}
+	s := NewServer(fc, nil)
+
+	commit := func(snapshotID int) *httptest.ResponseRecorder {
+		t.Helper()
+		body := fmt.Sprintf(`{"requirements":[],"updates":[{"action":"add-snapshot","snapshot":{"snapshot-id":%d,"sequence-number":%d,"timestamp-ms":%d,"manifest-list":%q,"summary":{"operation":"append"},"schema-id":0}}]}`,
+			snapshotID, snapshotID, time.Now().UnixMilli(), absTableLocation+"/metadata/"+absListName)
+		r := httptest.NewRequest(http.MethodPost, "/v1/"+bucket+"/namespaces/"+namespace+"/tables/"+tableName, strings.NewReader(body))
+		r = mux.SetURLVars(r, map[string]string{"prefix": bucket, "namespace": namespace, "table": tableName})
+		r = r.WithContext(s3_constants.SetIdentityNameInContext(r.Context(), "alice"))
+		w := httptest.NewRecorder()
+		s.handleUpdateTable(w, r)
+		return w
+	}
+	repairedFiles := func() map[string]*filer_pb.Entry {
+		found := map[string]*filer_pb.Entry{}
+		for p, entry := range fc.entries {
+			if strings.HasPrefix(p, metadataDir+"/"+repairedManifestPrefix) {
+				found[p] = entry
+			}
+		}
+		return found
+	}
+
+	if w := commit(1); w.Code != http.StatusOK {
+		t.Fatalf("first commit: %d %s", w.Code, w.Body.String())
+	}
+	earlier := map[string]*filer_pb.Entry{}
+	for p, entry := range repairedFiles() {
+		entry.Extended[s3_constants.ExtObjectLockModeKey] = []byte("COMPLIANCE")
+		entry.Extended[s3_constants.ExtRetentionUntilDateKey] = []byte("4070908800")
+		earlier[p] = proto.Clone(entry).(*filer_pb.Entry)
+	}
+	if len(earlier) != 2 {
+		t.Fatalf("first commit left %d repaired files, want the list and its manifest", len(earlier))
+	}
+	checkEarlier := func(after string) {
+		t.Helper()
+		for p, want := range earlier {
+			if !proto.Equal(fc.entries[p], want) {
+				t.Errorf("%s changed %s", after, p)
+			}
+		}
+	}
+
+	// The snapshot id is taken, so the commit is refused and writes nothing.
+	fc.created = nil
+	if w := commit(1); w.Code != http.StatusBadRequest {
+		t.Fatalf("commit of a snapshot that exists: %d %s", w.Code, w.Body.String())
+	}
+	checkEarlier("a refused commit")
+	if len(fc.created) != 0 {
+		t.Errorf("a refused commit wrote %v", fc.created)
+	}
+
+	w := commit(2)
+	if w.Code != http.StatusOK {
+		t.Fatalf("second commit: %d %s", w.Code, w.Body.String())
+	}
+	checkEarlier("a second commit")
+	var result struct {
+		Metadata struct {
+			Snapshots []struct {
+				ManifestList string `json:"manifest-list"`
+			} `json:"snapshots"`
+		} `json:"metadata"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Metadata.Snapshots) != 2 {
+		t.Fatalf("table has %d snapshots, want 2", len(result.Metadata.Snapshots))
+	}
+	written := newFakeManifestStore()
+	for p, entry := range repairedFiles() {
+		written.files[absTableLocation+"/metadata/"+filepath.Base(p)] = entry.Content
+	}
+	for _, snapshot := range result.Metadata.Snapshots {
+		verifyRepairedManifests(t, written, snapshot.ManifestList, absTableLocation)
+	}
+}
+
+// A commit that creates the table checks its updates before it repairs, too.
+func TestRefusedCreateOnCommitRepairsNothing(t *testing.T) {
+	const bucket, namespace, tableName = "iceberg-tables", "wprobe", "target"
+	fc := &writeLogFiler{memFiler: newMemFiler()}
+	seedNamespace(fc.memFiler, bucket, namespace, "alice")
+	metadataDir := metadataDirPath(bucket, namespace+"/"+tableName)
+	for _, name := range []string{absListName, absManifestName} {
+		fc.seed(metadataDir+"/"+name, &filer_pb.Entry{Name: name, Content: loadFixture(t, "clickhouse_abs", name)})
+	}
+	place := placeNewEntry
+	placeNewEntry = func(string, string) string { return absTableLocation }
+	t.Cleanup(func() { placeNewEntry = place })
+
+	snapshot := string(addSnapshotUpdateJSON(t, absTableLocation+"/metadata/"+absListName)[0])
+	r := httptest.NewRequest(http.MethodPost, "/v1/"+bucket+"/namespaces/"+namespace+"/tables/"+tableName,
+		strings.NewReader(`{"requirements":[{"type":"assert-create"}],"updates":[`+snapshot+`,`+snapshot+`]}`))
+	r = mux.SetURLVars(r, map[string]string{"prefix": bucket, "namespace": namespace, "table": tableName})
+	r = r.WithContext(s3_constants.SetIdentityNameInContext(r.Context(), "alice"))
+	w := httptest.NewRecorder()
+	NewServer(fc, nil).handleUpdateTable(w, r)
+
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d (body: %s)", w.Code, http.StatusBadRequest, w.Body.String())
+	}
+	if len(fc.created) != 0 {
+		t.Errorf("a refused commit wrote %v", fc.created)
 	}
 }
 
@@ -261,7 +417,7 @@ func TestManifestContentValue(t *testing.T) {
 func TestRepairSkipsLocationsOutsideMetadataDir(t *testing.T) {
 	store := newFakeManifestStore()
 	rawUpdates := addSnapshotUpdateJSON(t, "s3://other-bucket/elsewhere/list.avro")
-	_, changed := repairAddSnapshotUpdates(context.Background(), store, relTableLocation, rawUpdates)
+	_, changed := newManifestRepair(store, relTableLocation).repairAddSnapshotUpdates(context.Background(), rawUpdates)
 	if changed {
 		t.Fatal("repair touched a manifest list outside the table metadata directory")
 	}
@@ -271,11 +427,250 @@ func TestRepairLeavesUnreadableListAlone(t *testing.T) {
 	store := newFakeManifestStore()
 	store.files[relTableLocation+"/metadata/junk.avro"] = []byte("not avro")
 	rawUpdates := addSnapshotUpdateJSON(t, relTableLocation+"/metadata/junk.avro")
-	repaired, changed := repairAddSnapshotUpdates(context.Background(), store, relTableLocation, rawUpdates)
+	repaired, changed := newManifestRepair(store, relTableLocation).repairAddSnapshotUpdates(context.Background(), rawUpdates)
 	if changed {
 		t.Fatal("repair claimed to change an unreadable manifest list")
 	}
 	if !bytes.Equal(repaired[0], rawUpdates[0]) {
 		t.Fatal("update was modified despite repair failure")
+	}
+}
+
+// Each record's default is completed from two copies of the one before, so the
+// schema text says little about what a parser makes of it.
+func TestRepairSkipsManifestsThatExpand(t *testing.T) {
+	fields := `{"name":"f0","type":{"type":"record","name":"r0","fields":[{"name":"n","type":"long","default":1}]}}`
+	for i := 1; i < 8; i++ {
+		fields += fmt.Sprintf(`,{"name":"f%d","type":{"type":"record","name":"r%d","fields":[{"name":"a","type":"r%d","default":{}},{"name":"b","type":"r%d","default":{}}]}}`, i, i, i-1, i-1)
+	}
+	var file bytes.Buffer
+	if _, err := goavro.NewOCFWriter(goavro.OCFConfig{W: &file, Schema: `{"type":"record","name":"manifest_file","fields":[` + fields + `]}`}); err != nil {
+		t.Fatal(err)
+	}
+
+	store := newFakeManifestStore()
+	list := relTableLocation + "/metadata/list.avro"
+	store.files[list] = file.Bytes()
+	if _, _, err := newManifestRepair(store, relTableLocation).repairManifestList(context.Background(), list); err == nil || !strings.Contains(err.Error(), "unsupported default") {
+		t.Errorf("repairManifestList: %v", err)
+	}
+	if _, _, err := repairManifest(file.Bytes(), relTableLocation, 0); err == nil || !strings.Contains(err.Error(), "unsupported default") {
+		t.Errorf("repairManifest: %v", err)
+	}
+}
+
+// manifestListNaming is a manifest list as a writer without field IDs leaves it.
+func manifestListNaming(t *testing.T, paths ...string) []byte {
+	t.Helper()
+	var file bytes.Buffer
+	schema, err := avro.Parse(`{"type":"record","name":"manifest_file","fields":[{"name":"manifest_path","type":"string"},{"name":"manifest_length","type":"long"}]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer, err := ocf.NewWriter(&file, schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range paths {
+		if err := writer.Encode(map[string]any{"manifest_path": p, "manifest_length": int64(1)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return file.Bytes()
+}
+
+func namedManifests(t *testing.T, list []byte) map[string]int64 {
+	t.Helper()
+	reader, err := openManifestAvro(list)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	named := map[string]int64{}
+	for {
+		var record map[string]any
+		if err := reader.Decode(&record); err == io.EOF {
+			return named
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		named[record["manifest_path"].(string)] = record["manifest_length"].(int64)
+	}
+}
+
+func snapshotList(t *testing.T, update json.RawMessage) string {
+	t.Helper()
+	var named struct {
+		Snapshot struct {
+			ManifestList string `json:"manifest-list"`
+		} `json:"snapshot"`
+	}
+	if err := json.Unmarshal(update, &named); err != nil {
+		t.Fatal(err)
+	}
+	return named.Snapshot.ManifestList
+}
+
+// A commit repairs each file once, however often it is named, and keeps only
+// what its snapshots refer to.
+func TestRepairHandlesEachFileOnce(t *testing.T) {
+	dir := relTableLocation + "/metadata/"
+	relative := strings.TrimPrefix(dir, "s3://iceberg-tables/")
+	store := newFakeManifestStore()
+	manifest := loadFixture(t, "clickhouse_rel", relManifestName)
+	for _, name := range []string{"m1.avro", "m2.avro", "m3.avro"} {
+		store.files[dir+name] = manifest
+	}
+	var often []string
+	for range 1000 {
+		often = append(often, dir+"m1.avro", relative+"m1.avro", "/"+relative+"m1.avro")
+	}
+	store.files[dir+"a.avro"] = manifestListNaming(t, often...)
+	store.files[dir+"b.avro"] = manifestListNaming(t, dir+"m3.avro", dir+"m2.avro", dir+"missing.avro")
+	store.files[dir+"c.avro"] = manifestListNaming(t, dir+"m1.avro", dir+"m2.avro")
+	store.files[dir+"d.avro"] = manifestListNaming(t, dir+"missing.avro")
+
+	var updates []json.RawMessage
+	for range 100 {
+		for _, list := range []string{"a.avro", "b.avro", "c.avro", "d.avro"} {
+			updates = append(updates, addSnapshotUpdateJSON(t, dir+list)...)
+		}
+	}
+	repair := newManifestRepair(store, relTableLocation)
+	repaired, changed := repair.repairAddSnapshotUpdates(context.Background(), updates)
+	if !changed {
+		t.Fatal("nothing was repaired")
+	}
+	slices.Sort(store.loads)
+	want := []string{"a.avro", "b.avro", "c.avro", "d.avro", "m1.avro", "m2.avro", "m3.avro", "missing.avro"}
+	for i := range want {
+		want[i] = dir + want[i]
+	}
+	if !slices.Equal(store.loads, want) {
+		t.Errorf("loaded %v, want each file once", store.loads)
+	}
+	if store.saves != 5 {
+		t.Errorf("saved %d files, want two lists and three manifests", store.saves)
+	}
+
+	repair.keep()
+	repair.discard(context.Background())
+	if len(store.saved) != 4 {
+		t.Errorf("kept %d files, want two lists and their two manifests", len(store.saved))
+	}
+	for i, update := range repaired {
+		list := snapshotList(t, update)
+		if left := i%2 == 1; left {
+			if list != snapshotList(t, updates[i]) {
+				t.Errorf("update %d names %s, although its list could not be repaired", i, list)
+			}
+			continue
+		}
+		if store.saved[list] == nil {
+			t.Fatalf("update %d names %s, which is not there", i, list)
+		}
+		for manifest, length := range namedManifests(t, store.saved[list]) {
+			if data := store.saved[manifest]; data == nil || int64(len(data)) != length {
+				t.Errorf("%s names %s of %d bytes, which has %d", list, manifest, length, len(data))
+			}
+		}
+	}
+}
+
+func TestRepairWritesWithinALimitAndCleansUp(t *testing.T) {
+	dir := relTableLocation + "/metadata/"
+	manifest := loadFixture(t, "clickhouse_rel", relManifestName)
+	for name, arm := range map[string]func(*fakeManifestStore, *manifestRepair){
+		"over the limit": func(_ *fakeManifestStore, repair *manifestRepair) {
+			repair.written = maxRepairedSize - 2*len(manifest)
+		},
+		"failed save": func(store *fakeManifestStore, _ *manifestRepair) {
+			store.onSave = func(location string) error {
+				if strings.HasSuffix(location, "-m3.avro") {
+					return errors.New("no answer")
+				}
+				return nil
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := newFakeManifestStore()
+			var names []string
+			for _, name := range []string{"m1.avro", "m2.avro", "m3.avro", "m4.avro"} {
+				store.files[dir+name] = manifest
+				names = append(names, dir+name)
+			}
+			store.files[dir+"list.avro"] = manifestListNaming(t, names...)
+			repair := newManifestRepair(store, relTableLocation)
+			arm(store, repair)
+			if _, changed := repair.repairAddSnapshotUpdates(context.Background(), addSnapshotUpdateJSON(t, dir+"list.avro")); changed {
+				t.Error("the list was repaired")
+			}
+			if store.saves == 0 || store.saves > 3 || repair.written > maxRepairedSize {
+				t.Errorf("saved %d files, %d bytes", store.saves, repair.written)
+			}
+			repair.keep()
+			repair.discard(context.Background())
+			if len(store.saved) != 0 {
+				t.Errorf("%d files are left", len(store.saved))
+			}
+		})
+	}
+}
+
+// The repaired files of a commit go when the catalog refused it, and stay when
+// it may have recorded it.
+func TestFailedCommitRemovesRepairedFiles(t *testing.T) {
+	gone := func() error { return status.Error(codes.NotFound, "not found") }
+	conflict := func() error { return status.Error(codes.FailedPrecondition, "changed") }
+	dir := conflictLocation + "/metadata/"
+	for name, tc := range map[string]struct {
+		arm  func(e *conflictEnv)
+		left int
+	}{
+		"recorded": {func(*conflictEnv) {}, 2},
+		"refused":  {func(e *conflictEnv) { e.hooks.updateErr = onRecord(conflictTable, gone) }, 0},
+		"conflict": {func(e *conflictEnv) { e.hooks.updateErr = onRecord(conflictTable, conflict) }, 0},
+		"conflict, then recorded": {func(e *conflictEnv) {
+			e.hooks.updateErr = onRecord(conflictTable, func() error {
+				e.hooks.updateErr = nil
+				return conflict()
+			})
+		}, 2},
+		"no answer":                       {func(e *conflictEnv) { e.loseRecord(conflictTable) }, 2},
+		"stored, but answered as refused": {func(e *conflictEnv) { e.hooks.updateReply = onRecord(conflictTable, gone) }, 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newConflictEnv(t)
+			e.createdTable()
+			for name, content := range map[string][]byte{
+				"m.avro":    loadFixture(t, "clickhouse_abs", absManifestName),
+				"list.avro": manifestListNaming(t, dir+"m.avro", dir+"m.avro"),
+			} {
+				if err := e.server.saveMetadataFile(t.Context(), conflictBucket, path.Join(conflictNamespace, conflictTable), name, content, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tc.arm(e)
+			// The snapshot has to be newer than the table.
+			update := strings.Replace(string(addSnapshotUpdateJSON(t, dir+"list.avro")[0]), "1754625869000", "4070908800000", 1)
+			w := e.post("namespaces/"+conflictNamespace+"/tables/"+conflictTable, `{"updates":[`+update+`]}`)
+			if (w.Code == http.StatusOK) != strings.HasSuffix(name, "recorded") {
+				t.Errorf("status = %d: %s", w.Code, w.Body.String())
+			}
+			var left []string
+			if err := filer_pb.SeaweedList(t.Context(), e.filer.Client, e.metadataDir(), repairedManifestPrefix, func(entry *filer_pb.Entry, _ bool) error {
+				left = append(left, entry.Name)
+				return nil
+			}, "", false, 0); err != nil {
+				t.Fatal(err)
+			}
+			if len(left) != tc.left {
+				t.Errorf("%d repaired files are left, want %d: %v", len(left), tc.left, left)
+			}
+		})
 	}
 }

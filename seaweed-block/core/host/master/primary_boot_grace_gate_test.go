@@ -172,6 +172,25 @@ var (
 
 const testFreshness = time.Second
 
+// startLoopbackMaster starts a master on a free loopback port, with new stores
+// where cfg names none.
+func startLoopbackMaster(t *testing.T, cfg Config) *Host {
+	t.Helper()
+	if cfg.AuthorityStoreDir == "" {
+		cfg.AuthorityStoreDir = t.TempDir()
+	}
+	if cfg.LifecycleStoreDir == "" {
+		cfg.LifecycleStoreDir = t.TempDir()
+	}
+	cfg.Listen = "127.0.0.1:0"
+	h, err := New(cfg)
+	if err != nil {
+		t.Fatalf("master.New: %v", err)
+	}
+	h.Start()
+	return h
+}
+
 // newBootGraceMaster starts a master (freshness window testFreshness
 // unless cfg says otherwise, bootstrap pending grace 1 ms) whose
 // promotion probe says the current primary r1 is not ready and r2 is a
@@ -191,23 +210,12 @@ func newBootGraceMaster(t *testing.T, cfg Config) *Host {
 // creation wait (no store attested).
 func newBootGraceMasterCreating(t *testing.T, cfg Config) *Host {
 	t.Helper()
-	if cfg.AuthorityStoreDir == "" {
-		cfg.AuthorityStoreDir = t.TempDir()
-	}
-	if cfg.LifecycleStoreDir == "" {
-		cfg.LifecycleStoreDir = t.TempDir()
-	}
-	cfg.Listen = "127.0.0.1:0"
 	cfg.ControllerConfig.ExpectedSlotsPerVolume = 3
 	if cfg.Freshness.FreshnessWindow == 0 {
 		cfg.Freshness.FreshnessWindow = testFreshness
 	}
 	cfg.Freshness.PendingGrace = time.Millisecond
-	h, err := New(cfg)
-	if err != nil {
-		t.Fatalf("master.New: %v", err)
-	}
-	h.Start()
+	h := startLoopbackMaster(t, cfg)
 	h.SetPromotionEvidenceProvider(&switchProbe{})
 	seedRF3PlacementForServersWithAddrs(t, h, "vol-rf3", "node-a", "node-b", "node-c")
 	ingestRF3Incarnations(t, h, readySlot("r1-a"), readySlot("r2-a"), readySlot("r3-a"))

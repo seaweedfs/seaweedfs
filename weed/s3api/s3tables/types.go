@@ -3,6 +3,7 @@ package s3tables
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -17,10 +18,30 @@ type TableBucket struct {
 	Format         string    `json:"format,omitempty"`
 }
 
+// maxEncryptionConfigurationSize has room for an algorithm and a key ARN.
+const maxEncryptionConfigurationSize = 1024
+
+// EncryptionConfiguration is the encryptionConfiguration of a request. Its
+// length is checked before it is decoded: nested JSON takes many times its
+// length in memory.
+type EncryptionConfiguration map[string]interface{}
+
+func (c *EncryptionConfiguration) UnmarshalJSON(data []byte) error {
+	if len(data) > maxEncryptionConfigurationSize {
+		return fmt.Errorf("encryptionConfiguration is longer than %d bytes", maxEncryptionConfigurationSize)
+	}
+	var cfg map[string]interface{} // a repeated field replaces the one before
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return err
+	}
+	*c = cfg
+	return nil
+}
+
 type CreateTableBucketRequest struct {
-	Name                    string                 `json:"name"`
-	Tags                    map[string]string      `json:"tags,omitempty"`
-	EncryptionConfiguration map[string]interface{} `json:"encryptionConfiguration,omitempty"`
+	Name                    string                  `json:"name"`
+	Tags                    map[string]string       `json:"tags,omitempty"`
+	EncryptionConfiguration EncryptionConfiguration `json:"encryptionConfiguration,omitempty"`
 	// Format is the table format this bucket holds. A bucket is a catalog and a
 	// catalog serves one protocol, so declaring it here is what lets a caller be
 	// told where to connect. Empty means ICEBERG, which is what AWS S3 Tables
@@ -221,9 +242,14 @@ type CreateTableRequest struct {
 }
 
 type CreateTableResponse struct {
+	// CreatedAt tells the table from a later one of its name.
+	CreatedAt time.Time `json:"createdAt"`
+
 	TableARN         string `json:"tableARN"`
 	VersionToken     string `json:"versionToken"`
 	MetadataLocation string `json:"metadataLocation,omitempty"`
+	// Created is false when the name already held the table answered for.
+	Created bool `json:"created,omitempty"`
 }
 
 type RegisterTableRequest struct {
@@ -235,6 +261,8 @@ type RegisterTableRequest struct {
 }
 
 type RegisterTableResponse struct {
+	CreatedAt time.Time `json:"createdAt"`
+
 	TableARN         string `json:"tableARN"`
 	VersionToken     string `json:"versionToken"`
 	MetadataLocation string `json:"metadataLocation,omitempty"`
@@ -354,6 +382,8 @@ type CreateViewRequest struct {
 }
 
 type CreateViewResponse struct {
+	CreatedAt time.Time `json:"createdAt"`
+
 	ViewARN          string `json:"viewARN"`
 	VersionToken     string `json:"versionToken"`
 	MetadataLocation string `json:"metadataLocation,omitempty"`
@@ -376,6 +406,8 @@ type GetViewResponse struct {
 	VersionToken     string         `json:"versionToken"`
 	MetadataVersion  int            `json:"metadataVersion"`
 	Metadata         *TableMetadata `json:"metadata,omitempty"`
+	// WarehouseLocation is set on views created without a location.
+	WarehouseLocation string `json:"warehouseLocation,omitempty"`
 }
 
 type ListViewsRequest struct {

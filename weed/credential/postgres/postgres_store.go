@@ -183,6 +183,11 @@ func (store *PostgresStore) createTables() error {
 		CREATE INDEX IF NOT EXISTS idx_policies_name ON policies(name);
 	`
 
+	addPolicyDetailsColumns := `
+		ALTER TABLE policies ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT '';
+		ALTER TABLE policies ADD COLUMN IF NOT EXISTS tags JSONB DEFAULT '[]';
+	`
+
 	serviceAccountsTable := `
 		CREATE TABLE IF NOT EXISTS service_accounts (
 			id VARCHAR(255) PRIMARY KEY,
@@ -258,6 +263,10 @@ func (store *PostgresStore) createTables() error {
 
 	if _, err := store.db.Exec(policiesTable); err != nil {
 		return fmt.Errorf("failed to create policies table: %w", err)
+	}
+
+	if _, err := store.db.Exec(addPolicyDetailsColumns); err != nil {
+		return fmt.Errorf("failed to add the columns for the details of policies: %w", err)
 	}
 
 	if _, err := store.db.Exec(serviceAccountsTable); err != nil {

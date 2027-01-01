@@ -218,16 +218,9 @@ func (s3a *S3ApiServer) lookupEntryPreferringOwner(owner pb.ServerAddress, dir, 
 }
 
 // lookupEntryOnFiler resolves dir/name against a single filer, without failover.
-// It fails when the filer is not connected within filerConnReadyWait: gRPC tries for
-// 20 seconds to connect to a host that is gone.
 func (s3a *S3ApiServer) lookupEntryOnFiler(ctx context.Context, filer pb.ServerAddress, dir, name string) (*filer_pb.Entry, error) {
 	var entry *filer_pb.Entry
-	connectBy := time.Now().Add(filerConnReadyWait)
-	err := pb.WithGrpcClient(context.Background(), false, 0, func(conn *grpc.ClientConn) error {
-		if !pb.AwaitGrpcConnection(ctx, conn, func() bool { return time.Now().Before(connectBy) }) {
-			return errFilerConnNotReady
-		}
-		client := filer_pb.NewSeaweedFilerClient(security.WithFilerClientAuth(conn, security.FilerAdminToken))
+	err := s3a.onConnectedFiler(ctx, filer, func(client filer_pb.SeaweedFilerClient) error {
 		resp, lookupErr := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
 			Directory: dir,
 			Name:      name,
@@ -237,6 +230,19 @@ func (s3a *S3ApiServer) lookupEntryOnFiler(ctx context.Context, filer pb.ServerA
 		}
 		entry = resp.Entry
 		return nil
-	}, filer.ToGrpcAddress(), false, s3a.option.GrpcDialOption)
+	})
 	return entry, err
+}
+
+// onConnectedFiler runs fn on a single filer, without failover. It fails when the
+// filer is not connected within filerConnReadyWait: gRPC tries for 20 seconds to
+// connect to a host that is gone.
+func (s3a *S3ApiServer) onConnectedFiler(ctx context.Context, filer pb.ServerAddress, fn func(filer_pb.SeaweedFilerClient) error) error {
+	connectBy := time.Now().Add(filerConnReadyWait)
+	return pb.WithGrpcClient(context.Background(), false, 0, func(conn *grpc.ClientConn) error {
+		if !pb.AwaitGrpcConnection(ctx, conn, func() bool { return time.Now().Before(connectBy) }) {
+			return errFilerConnNotReady
+		}
+		return fn(filer_pb.NewSeaweedFilerClient(security.WithFilerClientAuth(conn, security.FilerAdminToken)))
+	}, filer.ToGrpcAddress(), false, s3a.option.GrpcDialOption)
 }

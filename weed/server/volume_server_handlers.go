@@ -7,7 +7,6 @@ import (
 	"math"
 	"net/http"
 	"strconv"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -431,6 +430,10 @@ func (vs *VolumeServer) handleGetRequest(w http.ResponseWriter, r *http.Request)
 
 // handleUploadRequest processes PUT/POST requests with upload limiting.
 //
+// An upload that cannot be stored, whatever its body holds, is refused before it
+// is charged: one without a JWT for its file id, with a path that names no file
+// id or two, or a forward for a volume that is not here.
+//
 // It reserves the request's charge (see uploadCharge) with
 // waitForUploadSlot, hands the request to PostHandler, and releases the
 // charge when PostHandler returns. A request that gets no budget is answered
@@ -441,24 +444,41 @@ func (vs *VolumeServer) handleGetRequest(w http.ResponseWriter, r *http.Request)
 // no budget or its body is still being read cancels it.
 func (vs *VolumeServer) handleUploadRequest(w http.ResponseWriter, r *http.Request) {
 	vid, fid, _, _, _ := parseURLPath(r.URL.Path)
-	// An invalid volume id is left to PostHandler, which answers 400.
-	volumeId, vidErr := needle.NewVolumeId(vid)
-	if vidErr == nil {
-		signingKey, previousSigningKey := vs.guard.VerificationKeys(true)
-		if !vs.checkUploadJwt(w, r, vid, fid, signingKey, previousSigningKey) {
-			return
-		}
+	refuse := func(status int, err error) {
+		stats.VolumeServerFileWriteFailures.Inc()
+		writeJsonError(w, r, status, err)
+	}
+	volumeId, err := needle.NewVolumeId(vid)
+	if err != nil {
+		refuse(http.StatusBadRequest, err)
+		return
+	}
+	signingKey, previousSigningKey := vs.guard.VerificationKeys(true)
+	if !vs.checkUploadJwt(w, r, vid, fid, signingKey, previousSigningKey) {
+		return
 	}
 	// After the JWT, so a write without a valid one gets the 401, and before
 	// the write is tracked or charged: a refused write holds nothing.
 	if vs.refuseUploadForMemoryPressure(w, r) {
 		return
 	}
-	if vidErr == nil {
-		pending := vs.trackUpload(volumeId, fid)
-		defer pending.Untrack()
-		r = r.WithContext(storage.ContextWithPendingWrite(r.Context(), pending))
+	n, err := uploadNeedle(r.URL.Path, fid)
+	if err != nil {
+		refuse(http.StatusBadRequest, err)
+		return
 	}
+	v := vs.store.GetVolume(volumeId)
+	if v == nil && r.URL.Query().Get("type") == "replicate" {
+		// A client's write goes on to the servers that hold the volume.
+		refuse(http.StatusInternalServerError, fmt.Errorf("volume %d not found on %s:%d", volumeId, vs.store.Ip, vs.store.Port))
+		return
+	}
+	pending := new(storage.PendingWrite)
+	if v != nil {
+		pending = v.TrackPendingWrite(n)
+	}
+	defer pending.Untrack()
+	r = r.WithContext(storage.ContextWithPendingWrite(r.Context(), pending))
 
 	charged := vs.uploadCharge(r)
 	if !vs.waitForUploadSlot(w, r, charged) {
@@ -480,22 +500,8 @@ func (vs *VolumeServer) handleUploadRequest(w http.ResponseWriter, r *http.Reque
 	vs.PostHandler(w, r)
 }
 
-// trackUpload returns nil for an upload with no valid file id, which
-// PostHandler refuses.
-func (vs *VolumeServer) trackUpload(volumeId needle.VolumeId, fid string) *storage.PendingWrite {
-	n := new(needle.Needle)
-	if n.ParsePath(fid) != nil {
-		return nil
-	}
-	v := vs.store.GetVolume(volumeId)
-	if v == nil {
-		return new(storage.PendingWrite)
-	}
-	return v.TrackPendingWrite(n)
-}
-
 func (vs *VolumeServer) privateStoreHandler(w http.ResponseWriter, r *http.Request) {
-	inFlightGauge := stats.VolumeServerInFlightRequestsGauge.WithLabelValues(r.Method)
+	inFlightGauge := stats.VolumeServerInFlightRequestsGauge.WithLabelValues(stats.MethodLabel(r.Method))
 	inFlightGauge.Inc()
 	defer inFlightGauge.Dec()
 
@@ -508,7 +514,7 @@ func (vs *VolumeServer) privateStoreHandler(w http.ResponseWriter, r *http.Reque
 	}
 
 	start := time.Now()
-	requestMethod := r.Method
+	requestMethod := stats.MethodLabel(r.Method)
 	defer func(start time.Time, method *string, statusRecorder *stats.StatusRecorder) {
 		stats.VolumeServerRequestCounter.WithLabelValues(*method, strconv.Itoa(statusRecorder.Status)).Inc()
 		stats.VolumeServerRequestHistogram.WithLabelValues(*method).Observe(time.Since(start).Seconds())
@@ -527,7 +533,6 @@ func (vs *VolumeServer) privateStoreHandler(w http.ResponseWriter, r *http.Reque
 		w.Header().Add("Access-Control-Allow-Methods", "PUT, POST, GET, DELETE, OPTIONS")
 		w.Header().Add("Access-Control-Allow-Headers", "*")
 	default:
-		requestMethod = "INVALID"
 		writeJsonError(w, r, http.StatusBadRequest, fmt.Errorf("unsupported method %s", r.Method))
 	}
 }
@@ -554,7 +559,7 @@ func (vs *VolumeServer) publicReadOnlyHandler(w http.ResponseWriter, r *http.Req
 	}
 
 	start := time.Now()
-	requestMethod := r.Method
+	requestMethod := stats.MethodLabel(r.Method)
 	defer func(start time.Time, method *string, statusRecorder *stats.StatusRecorder) {
 		stats.VolumeServerRequestCounter.WithLabelValues(*method, strconv.Itoa(statusRecorder.Status)).Inc()
 		stats.VolumeServerRequestHistogram.WithLabelValues(*method).Observe(time.Since(start).Seconds())
@@ -573,16 +578,6 @@ func (vs *VolumeServer) publicReadOnlyHandler(w http.ResponseWriter, r *http.Req
 func (vs *VolumeServer) maybeCheckJwtAuthorization(r *http.Request, vid, fid string, isWrite bool) bool {
 	signingKey, previousSigningKey := vs.guard.VerificationKeys(isWrite)
 	return vs.checkJwtAuthorizationWithKey(r, vid, fid, signingKey, previousSigningKey)
-}
-
-// baseFid strips the "_<delta>" suffix from the needle part of a file ID.
-// Write JWTs are issued for the base file ID, so every check and mint of a
-// volume write JWT compares against the stripped form.
-func baseFid(fid string) string {
-	if sep := strings.LastIndex(fid, "_"); sep > 0 {
-		return fid[:sep]
-	}
-	return fid
 }
 
 // checkJwtAuthorizationWithKey authorizes against caller-snapshotted signing
@@ -612,9 +607,9 @@ func (vs *VolumeServer) checkJwtAuthorizationWithKey(r *http.Request, vid, fid s
 	}
 
 	if sc, ok := token.Claims.(*security.SeaweedFileIdClaims); ok {
-		expectedFid := vid + "," + baseFid(fid)
-		if sc.Fid != expectedFid {
-			glog.V(1).Infof("jwt fid mismatch from %s: token has %q, request has %q", r.RemoteAddr, sc.Fid, expectedFid)
+		expectedFid := vid + "," + fid
+		if !sc.Covers(expectedFid) {
+			glog.V(1).Infof("jwt fid mismatch from %s: token has %q and count %d, request has %q", r.RemoteAddr, sc.Fid, sc.Count, expectedFid)
 			return false
 		}
 		return true

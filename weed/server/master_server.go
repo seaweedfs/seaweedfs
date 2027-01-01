@@ -2,8 +2,8 @@ package weed_server
 
 import (
 	"context"
-	"errors"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httputil"
@@ -179,7 +179,10 @@ func NewMasterServer(r *mux.Router, option *MasterOption, peers map[string]pb.Se
 	topology.VolumeGrowStrategy.CopyOtherCount = v.GetUint32("master.volume_growth.copy_other")
 	topology.VolumeGrowStrategy.Threshold = v.GetFloat64("master.volume_growth.threshold")
 	topology.VolumeGrowStrategy.ReservationTimeout = parseReservationTimeout(v)
-	whiteList := util.StringSplit(v.GetString("guard.white_list"), ",")
+	whiteList, err := security.WhiteListSetting(v)
+	if err != nil {
+		glog.Fatal(err)
+	}
 
 	var preallocateSize int64
 	if option.VolumePreallocate {
@@ -262,29 +265,11 @@ func NewMasterServer(r *mux.Router, option *MasterOption, peers map[string]pb.Se
 	}
 
 	ms.guard = security.NewGuard(append(ms.option.WhiteList, whiteList...), signingKey, expiresAfterSec, readSigningKey, readExpiresAfterSec, "", "")
-
-	handleStaticResources2(r)
-	r.HandleFunc("/healthz", requestIDMiddleware(ms.healthzHandler)).Methods(http.MethodGet, http.MethodHead)
-	r.HandleFunc("/readyz", requestIDMiddleware(ms.readyzHandler)).Methods(http.MethodGet, http.MethodHead)
-	r.HandleFunc("/", ms.proxyToLeader(requestIDMiddleware(ms.uiStatusHandler)))
-	r.HandleFunc("/ui/index.html", requestIDMiddleware(ms.uiStatusHandler))
-	if !ms.option.DisableHttp {
-		r.HandleFunc("/dir/assign", ms.proxyToLeader(ms.guard.WhiteList(requestIDMiddleware(ms.dirAssignHandler))))
-		r.HandleFunc("/dir/lookup", ms.guard.WhiteList(requestIDMiddleware(ms.dirLookupHandler)))
-		r.HandleFunc("/dir/status", ms.proxyToLeader(ms.guard.WhiteList(requestIDMiddleware(ms.dirStatusHandler))))
-		r.HandleFunc("/col/delete", ms.proxyToLeader(ms.guard.WhiteList(requestIDMiddleware(ms.collectionDeleteHandler))))
-		r.HandleFunc("/vol/grow", ms.proxyToLeader(ms.guard.WhiteList(requestIDMiddleware(ms.volumeGrowHandler))))
-		r.HandleFunc("/vol/status", ms.proxyToLeader(ms.guard.WhiteList(requestIDMiddleware(ms.volumeStatusHandler))))
-		r.HandleFunc("/vol/vacuum", ms.proxyToLeader(ms.guard.WhiteList(requestIDMiddleware(ms.volumeVacuumHandler))))
-		r.HandleFunc("/submit", ms.guard.WhiteList(requestIDMiddleware(ms.submitFromMasterServerHandler)))
-		r.HandleFunc("/collection/info", ms.guard.WhiteList(requestIDMiddleware(ms.collectionInfoHandler)))
-		/*
-			r.HandleFunc("/stats/health", ms.guard.WhiteList(statsHealthHandler))
-			r.HandleFunc("/stats/counter", ms.guard.WhiteList(statsCounterHandler))
-			r.HandleFunc("/stats/memory", ms.guard.WhiteList(statsMemoryHandler))
-		*/
-		r.HandleFunc("/{fileId}", requestIDMiddleware(ms.redirectHandler))
+	if err := ms.guard.CheckWhiteList(); err != nil {
+		glog.Fatal(err)
 	}
+
+	ms.registerRoutes(r)
 
 	ms.Topo.SetAdminServerConnectedFunc(ms.isAdminServerConnectedFunc)
 	ms.Topo.StartRefreshWritableVolumes(
@@ -306,6 +291,31 @@ func NewMasterServer(r *mux.Router, option *MasterOption, peers map[string]pb.Se
 
 	stats.MasterStartTimeSeconds.Set(float64(time.Now().Unix()))
 	return ms
+}
+
+func (ms *MasterServer) registerRoutes(r *mux.Router) {
+	handleStaticResources2(r)
+	r.HandleFunc("/healthz", requestIDMiddleware(ms.healthzHandler)).Methods(http.MethodGet, http.MethodHead)
+	r.HandleFunc("/readyz", requestIDMiddleware(ms.readyzHandler)).Methods(http.MethodGet, http.MethodHead)
+	r.HandleFunc("/", ms.proxyToLeader(requestIDMiddleware(ms.uiStatusHandler)))
+	r.HandleFunc("/ui/index.html", requestIDMiddleware(ms.uiStatusHandler))
+	if !ms.option.DisableHttp {
+		r.HandleFunc("/dir/assign", ms.guard.WhiteList(ms.proxyToLeader(requestIDMiddleware(ms.dirAssignHandler))))
+		r.HandleFunc("/dir/lookup", ms.guard.WhiteList(requestIDMiddleware(ms.dirLookupHandler)))
+		r.HandleFunc("/dir/status", ms.guard.WhiteList(ms.proxyToLeader(requestIDMiddleware(ms.dirStatusHandler))))
+		r.HandleFunc("/col/delete", ms.guard.WhiteList(ms.proxyToLeader(requestIDMiddleware(ms.collectionDeleteHandler))))
+		r.HandleFunc("/vol/grow", ms.guard.WhiteList(ms.proxyToLeader(requestIDMiddleware(ms.volumeGrowHandler))))
+		r.HandleFunc("/vol/status", ms.guard.WhiteList(ms.proxyToLeader(requestIDMiddleware(ms.volumeStatusHandler))))
+		r.HandleFunc("/vol/vacuum", ms.guard.WhiteList(ms.proxyToLeader(requestIDMiddleware(ms.volumeVacuumHandler))))
+		r.HandleFunc("/submit", ms.guard.WhiteList(requestIDMiddleware(ms.submitFromMasterServerHandler)))
+		r.HandleFunc("/collection/info", ms.guard.WhiteList(requestIDMiddleware(ms.collectionInfoHandler)))
+		/*
+			r.HandleFunc("/stats/health", ms.guard.WhiteList(statsHealthHandler))
+			r.HandleFunc("/stats/counter", ms.guard.WhiteList(statsCounterHandler))
+			r.HandleFunc("/stats/memory", ms.guard.WhiteList(statsMemoryHandler))
+		*/
+		r.HandleFunc("/{fileId}", requestIDMiddleware(ms.redirectHandler))
+	}
 }
 
 func (ms *MasterServer) healthzHandler(w http.ResponseWriter, r *http.Request) {
@@ -499,6 +509,8 @@ func (ms *MasterServer) ensureTopologyId() {
 	}
 }
 
+// proxyToLeader sends a request on with the address of this master, so a check
+// of the client's address has to come before it.
 func (ms *MasterServer) proxyToLeader(f http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if ms.Topo.IsLeader() {
@@ -800,9 +812,7 @@ func (ms *MasterServer) Reload() {
 
 	util.LoadConfiguration("security", false)
 	v := util.GetViper()
-	ms.guard.UpdateWhiteList(append(ms.option.WhiteList,
-		util.StringSplit(v.GetString("guard.white_list"), ",")...),
-	)
+	ms.guard.ReloadWhiteList(ms.option.WhiteList)
 	ms.guard.UpdateSigningKeys(
 		v.GetString("jwt.signing.key"),
 		v.GetInt("jwt.signing.expires_after_seconds"),

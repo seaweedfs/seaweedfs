@@ -5,8 +5,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go/service/s3"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
@@ -66,6 +68,27 @@ func TestCheckAccessByOwnershipDeniesNonOwner(t *testing.T) {
 	owner := httptest.NewRequest(http.MethodGet, "/b?ownershipControls=", nil)
 	owner.Header.Set(s3_constants.AmzAccountId, AccountAdmin.Id)
 	assert.Equal(t, s3err.ErrNone, s3a.checkAccessByOwnership(owner, "b"), "the actual owner is still allowed")
+}
+
+// A bucket recorded under the caller's bare subject is the caller's own when it
+// is created again.
+func TestExistingBucketOfFormerOwner(t *testing.T) {
+	s3a := newHeadBucketTestServer(t, &fakeLookupFiler{entry: &filer_pb.Entry{
+		Name: "b", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{},
+		Extended: map[string][]byte{s3_constants.AmzIdentityId: []byte("carol")},
+	}})
+	s3a.iam = &IdentityAccessManagement{isAuthEnabled: true}
+	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+	s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b"})
+	for formerOwner, want := range map[string]s3err.ErrorCode{
+		"carol": s3err.ErrBucketAlreadyOwnedByYou,
+		"dave":  s3err.ErrBucketAlreadyExists,
+		"":      s3err.ErrBucketAlreadyExists,
+	} {
+		r := httptest.NewRequest(http.MethodPut, "/b", nil)
+		r = r.WithContext(recordIdentityInContext(r, &Identity{Name: "subject-hash", formerOwnerID: formerOwner}))
+		assert.Equal(t, want, s3a.existingBucketError(r, "b", "subject-hash", false), "former owner %q", formerOwner)
+	}
 }
 
 // With auth off nobody has an account id, so the owner check must not deny:
@@ -306,6 +329,24 @@ func TestDeclaredAccountOutranksInlineIdentityAccount(t *testing.T) {
 	assert.Empty(t, iam.GetAccountIdByEmail("wrong@example.com"), "an inline block must not claim an email for a declared account")
 }
 
+// An account that only a user had can move to the accounts list in a reload. It
+// is a declared one from then on, whether or not the user is still there.
+func TestReloadDeclaresAnAccountKnownFromAnIdentity(t *testing.T) {
+	iam := &IdentityAccessManagement{}
+	require.NoError(t, iam.ReplaceS3ApiConfiguration(&iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{
+		{Name: "bob", Account: &iam_pb.Account{Id: "team-account", DisplayName: "Bob", EmailAddress: "bob@example.com"}},
+	}}))
+	require.NoError(t, iam.MergeS3ApiConfiguration(&iam_pb.S3ApiConfiguration{
+		Accounts: []*iam_pb.Account{{Id: "team-account", DisplayName: "Team", EmailAddress: "team@example.com"}},
+	}, false, true))
+
+	assert.Nil(t, iam.lookupByIdentityName("bob"))
+	assert.True(t, iam.IsAccountInUse("team-account"))
+	assert.Equal(t, "Team", iam.GetAccountNameById("team-account"))
+	assert.Equal(t, "team-account", iam.GetAccountIdByEmail("team@example.com"))
+	assert.Empty(t, iam.GetAccountIdByEmail("bob@example.com"))
+}
+
 // Stored owner strings that name a configured identity or account were never
 // OIDC subjects; recognizing them keeps issuer re-anchoring away from local
 // principals.
@@ -328,9 +369,26 @@ func TestIsConfiguredAccountID(t *testing.T) {
 	iam := NewIdentityAccessManagementWithStore(&S3ApiServerOption{Config: tmp.Name()}, nil, "memory")
 
 	for _, id := range []string{"admin", "anonymous", "alice", "bob", "100000000002"} {
-		assert.True(t, iam.isConfiguredAccountID(id), "%q is a configured local account", id)
+		assert.True(t, iam.IsConfiguredAccountID(id), "%q is a configured local account", id)
 	}
 	for _, id := range []string{"mallory", "alice-sub", "000000000042"} {
-		assert.False(t, iam.isConfiguredAccountID(id), "%q is not a configured local account", id)
+		assert.False(t, iam.IsConfiguredAccountID(id), "%q is not a configured local account", id)
+	}
+
+	// Once stored users are gone their names are free again, but an owner string
+	// with the id of their account is still not an OIDC subject.
+	require.NoError(t, iam.MergeS3ApiConfiguration(&iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{
+		{Name: "carol"}, {Name: "dave", Account: &iam_pb.Account{Id: "100000000003"}},
+	}}, false, true))
+	for _, id := range []string{"carol", "dave", "100000000003"} {
+		assert.True(t, iam.IsConfiguredAccountID(id), id)
+		assert.True(t, iam.IsAccountInUse(id), id)
+	}
+	require.NoError(t, iam.MergeS3ApiConfiguration(&iam_pb.S3ApiConfiguration{}, false, true))
+	for _, id := range []string{"carol", "dave", "100000000003"} {
+		assert.False(t, iam.IsAccountInUse(id), id)
+	}
+	for _, id := range []string{"carol", "100000000003"} {
+		assert.True(t, iam.IsConfiguredAccountID(id), id)
 	}
 }

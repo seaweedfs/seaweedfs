@@ -6,10 +6,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"regexp"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/util/request_id"
@@ -29,6 +32,23 @@ func TestWriteErrorResponseReusesRequestID(t *testing.T) {
 
 	assert.Equal(t, "req-123", rr.Header().Get(request_id.AmzRequestIDHeader))
 	assert.Equal(t, "req-123", extractRequestIDFromBody(rr.Body.String()))
+}
+
+func TestErrorResponseCutsLongNames(t *testing.T) {
+	long := strings.Repeat("\u00e9", 64<<10)
+	r := mux.SetURLVars(&http.Request{URL: &url.URL{Path: "/" + long}}, map[string]string{"bucket": long, "object": "/" + long})
+	resp := ErrorResponseFor(r, ErrAccessDenied)
+	for _, got := range []string{resp.Resource, resp.BucketName, resp.Key} {
+		assert.Less(t, len(got), 2048)
+		assert.True(t, utf8.ValidString(got))
+	}
+
+	// The longest key that S3 has, in a bucket with the longest name.
+	bucket, key := strings.Repeat("b", 63), strings.Repeat("k", 1024)
+	r = mux.SetURLVars(&http.Request{URL: &url.URL{Path: "/" + bucket + "/" + key}}, map[string]string{"bucket": bucket, "object": "/" + key})
+	resp = ErrorResponseFor(r, ErrNoSuchKey)
+	assert.Equal(t, r.URL.Path, resp.Resource)
+	assert.Equal(t, key, resp.Key)
 }
 
 func TestWriteErrorResponseDrainsRequestBodyBeforeWriting(t *testing.T) {
@@ -191,6 +211,31 @@ func TestWrongRegionErrorNamesTheRegion(t *testing.T) {
 			assert.Equal(t, "eu-west-1", body.Region)
 			assert.Equal(t, tc.message, body.Message)
 		})
+	}
+}
+
+// The SDKs find the region of a bucket with a HeadBucket that is not signed. S3 names it
+// in the refusal.
+func TestHeadBucketErrorsNameTheRegion(t *testing.T) {
+	t.Cleanup(func() { SetRegion("") })
+	for configured, want := range map[string]string{"": "us-east-1", "eu-west-1": "eu-west-1"} {
+		SetRegion(configured)
+		for _, tc := range []struct {
+			method, object string
+			code           ErrorCode
+			want           string
+		}{
+			{http.MethodHead, "", ErrAccessDenied, want},
+			{http.MethodHead, "", ErrInvalidAccessKeyID, want},
+			{http.MethodHead, "", ErrNoSuchBucket, ""},
+			{http.MethodHead, "key", ErrAccessDenied, ""},
+			{http.MethodGet, "", ErrAccessDenied, ""},
+		} {
+			rr := httptest.NewRecorder()
+			r := mux.SetURLVars(httptest.NewRequest(tc.method, "/bucket/"+tc.object, nil), map[string]string{"bucket": "bucket", "object": tc.object})
+			WriteErrorResponse(rr, r, tc.code)
+			assert.Equal(t, tc.want, rr.Header().Get(BucketRegionHeader), "%s of %q answered with %s", tc.method, tc.object, GetAPIError(tc.code).Code)
+		}
 	}
 }
 

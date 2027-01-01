@@ -57,6 +57,9 @@ message Identity {
     // meta_resume_ts_ns is where the stream would resume. Unset by older builds,
     // some of which hand over the last event under mount_root instead.
     bool meta_resume_is_stream_position = 9;
+    // the access ACL set for the mount's root, as the last chmod left it; the
+    // root's permission bits go with it. Empty if there is none.
+    bytes root_acl = 10;
 }
 
 message Inode {
@@ -94,6 +97,8 @@ message Forgotten {
 message OpenFh {
     uint64 fh = 1;
     bool append = 2;
+    // the next close or fsync is to report that an append gave bytes up
+    bool append_lost = 3;
 }
 
 message BaseMark {

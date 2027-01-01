@@ -33,7 +33,8 @@ type PeerAdapterRegistry struct {
 	// frontier is this primary's local durable frontier (nil = not known).
 	// A peer added here has received nothing from this primary at its
 	// lineage, so the frontier at the add is the start position above
-	// which anything the peer holds is a divergent old-epoch tail.
+	// which anything the peer holds is a divergent old-epoch tail, unless
+	// the seed barrier finds the peer in sync (primeLocked).
 	frontier func() (uint64, error)
 
 	mu       sync.Mutex
@@ -246,10 +247,14 @@ func (r *PeerAdapterRegistry) primeLocked(replicaID string) bool {
 	info, ok := r.pending[replicaID]
 	delete(r.pending, replicaID)
 	adpt := r.adapters[replicaID]
+	peer := r.peers[replicaID]
 	hook := r.afterPrimeUnlock
 	r.mu.Unlock()
 	if !ok || adpt == nil {
 		return false
+	}
+	if peer.SeededInSync() {
+		info.PrimaryStartLSN = 0 // what it holds above the start is this primary's
 	}
 	if hook != nil {
 		hook()

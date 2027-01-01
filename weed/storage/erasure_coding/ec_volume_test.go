@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -345,4 +346,42 @@ func TestLocateEcShardNeedleWithoutMountedShards(t *testing.T) {
 	_, _, intervals, err = newVolume(10*1118830592).LocateEcShardNeedle(needleId, needle.GetCurrentVersion())
 	assert.NoError(t, err)
 	assert.NotEmpty(t, intervals)
+}
+
+// Readers can keep a volume after the location lock is released. Legacy
+// volumes need a mounted shard's size even to locate a needle. Run with -race.
+func TestEcVolumeLocateAndShardMutationRace(t *testing.T) {
+	const id = types.NeedleId(1)
+	file := filepath.Join(t.TempDir(), "7.ecx")
+	writeEcxEntries(t, file, []types.NeedleId{id})
+	f, err := os.Open(file)
+	require.NoError(t, err)
+	defer f.Close()
+	ev := &EcVolume{
+		VolumeId:    7,
+		ecxFile:     f,
+		ecxFileSize: types.NeedleMapEntrySize,
+		ECContext:   NewDefaultECContext("", 7),
+		Shards:      []*EcVolumeShard{{VolumeId: 7, ecdFileSize: ErasureCodingSmallBlockSize}},
+	}
+	want := []Interval{{InnerBlockOffset: 1024, Size: types.Size(needle.GetActualSize(100, needle.Version3))}}
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 200 {
+			_, _, got, err := ev.LocateEcShardNeedle(id, needle.Version3)
+			assert.NoError(t, err)
+			assert.Equal(t, want, got)
+		}
+	})
+	for range 200 {
+		shard := &EcVolumeShard{VolumeId: 7, ShardId: 1, ecdFileSize: ErasureCodingSmallBlockSize}
+		shard.Mount()
+		added, err := ev.AddEcVolumeShard(shard)
+		assert.NoError(t, err)
+		assert.True(t, added)
+		_, deleted := ev.DeleteEcVolumeShard(shard.ShardId)
+		assert.True(t, deleted)
+	}
+	wg.Wait()
 }

@@ -163,3 +163,27 @@ func TestAuthorizationEvaluatesTheRoleTheBindingCheckSaw(t *testing.T) {
 	})
 	assert.False(t, allowed, "the session was authorized by the replacement role's policies")
 }
+
+// A role that an earlier version stored has no ID. It gets the one it is listed with when
+// it is changed, so that the sessions issued from then on name it.
+func TestAChangedRoleGetsAnID(t *testing.T) {
+	ctx := context.Background()
+	m := setupIntegratedIAMSystem(t)
+	role, err := m.GetRole(ctx, "S3ReadOnlyRole")
+	require.NoError(t, err)
+	role.RoleId = ""
+	require.NoError(t, m.roleStore.StoreRole(ctx, "", role.RoleName, role))
+	listed := StaticRoleID(role)
+
+	change := func(change func(role *RoleDefinition)) string {
+		require.NoError(t, m.UpdateRole(ctx, role.RoleName, func(current *RoleDefinition) (*RoleDefinition, error) {
+			change(current)
+			return current, nil
+		}))
+		changed, err := m.GetRole(ctx, role.RoleName)
+		require.NoError(t, err)
+		return changed.RoleId
+	}
+	assert.Equal(t, listed, change(func(role *RoleDefinition) { role.TrustPolicy.Statement[0].Sid = "changed" }))
+	assert.Equal(t, listed, change(func(role *RoleDefinition) { role.Description = "changed" }))
+}

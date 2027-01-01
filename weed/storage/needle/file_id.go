@@ -75,7 +75,8 @@ func appendNeedleIdCookie(dst []byte, key NeedleId, cookie Cookie) []byte {
 	NeedleIdToBytes(bytes[0:NeedleIdSize], key)
 	CookieToBytes(bytes[NeedleIdSize:NeedleIdSize+CookieSize], cookie)
 	nonzero_index := 0
-	for ; bytes[nonzero_index] == 0 && nonzero_index < NeedleIdSize; nonzero_index++ {
+	// a zero key keeps one byte, or the result would be too short to parse
+	for ; bytes[nonzero_index] == 0 && nonzero_index < NeedleIdSize-1; nonzero_index++ {
 	}
 	return hex.AppendEncode(dst, bytes[nonzero_index:])
 }

@@ -1,7 +1,11 @@
 package s3tables
 
 import (
+	"encoding/json"
+	"net/http"
 	"testing"
+
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables/s3tablestest"
 
 	"github.com/stretchr/testify/require"
 )
@@ -34,4 +38,30 @@ func TestParseTableFromARNAllowsHyphens(t *testing.T) {
 	require.Equal(t, "my-bucket", bucket)
 	require.Equal(t, "rest-integration-test", ns)
 	require.Equal(t, "test-create-table", table)
+}
+
+// A table bucket is in /buckets like any other, and the filer stores use the name
+// filemeta themselves.
+func TestCreateTableBucketRefusesReservedName(t *testing.T) {
+	fs := s3tablestest.Start(t)
+	m := NewManager()
+
+	for _, format := range []string{"", FormatIceberg, FormatLance} {
+		status, resp := runHandler(t, m, fs.Client, "CreateTableBucket", &CreateTableBucketRequest{Name: "filemeta", Format: format})
+		require.Equal(t, http.StatusBadRequest, status)
+		require.Equal(t, ErrCodeInvalidRequest, resp.Type)
+		require.Nil(t, fs.Get(TablesPath, "filemeta"))
+	}
+
+	// one that exists already can still be used and deleted
+	bucketMeta, err := json.Marshal(tableBucketMetadata{Name: "filemeta", OwnerAccountID: DefaultAccountID})
+	require.NoError(t, err)
+	fs.Put(TablesPath, "filemeta", map[string][]byte{
+		ExtendedKeyTableBucket: []byte("true"),
+		ExtendedKeyMetadata:    bucketMeta,
+	})
+	const arn = "arn:aws:s3tables:::bucket/filemeta"
+	requireOK(t, m, fs, "GetTableBucket", &GetTableBucketRequest{TableBucketARN: arn})
+	requireOK(t, m, fs, "DeleteTableBucket", &DeleteTableBucketRequest{TableBucketARN: arn})
+	require.Nil(t, fs.Get(TablesPath, "filemeta"))
 }

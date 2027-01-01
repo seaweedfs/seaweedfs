@@ -55,6 +55,7 @@ type ObservationHost struct {
 	store    *ObservationStore
 	topology AcceptedTopology
 	sink     ControllerSink
+	mark     func(*ClusterSnapshot)
 	reader   AuthorityBasisReader
 
 	mu        sync.Mutex
@@ -90,6 +91,9 @@ type ObservationHostConfig struct {
 	Now            func() time.Time
 	GCInterval     time.Duration
 	GCRetainWindow time.Duration
+	// Mark, when set, marks slots of a build's supported volumes before the
+	// build reaches the sink.
+	Mark func(*ClusterSnapshot)
 }
 
 // NewObservationHost constructs a host. It does NOT start the
@@ -112,6 +116,7 @@ func NewObservationHost(cfg ObservationHostConfig) *ObservationHost {
 		store:    store,
 		topology: cfg.Topology,
 		sink:     cfg.Sink,
+		mark:     cfg.Mark,
 		reader:   cfg.Reader,
 		wake:     make(chan struct{}, 1),
 		stop:     make(chan struct{}),
@@ -321,6 +326,9 @@ func (h *ObservationHost) rebuildOnce() {
 	}()
 	snap := h.store.Snapshot()
 	result := BuildSnapshot(snap, h.topology, h.reader)
+	if h.mark != nil {
+		h.mark(&result.Snapshot)
+	}
 
 	h.mu.Lock()
 	h.lastBuild = &result

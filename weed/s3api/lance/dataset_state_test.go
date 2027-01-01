@@ -5,9 +5,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 )
 
@@ -137,6 +139,37 @@ func TestListTablesDelimiterAndPaging(t *testing.T) {
 	slices.Sort(all)
 	if want := []string{declaredOnly, withData}; !slices.Equal(all, want) {
 		t.Errorf("tables across pages = %v, want %v", all, want)
+	}
+}
+
+func TestDelimiterLength(t *testing.T) {
+	h := newTestHarness(t)
+	h.createBucket(t, "analytics", s3tables.FormatLance)
+	h.createBucket(t, "metrics", s3tables.FormatLance)
+	h.createBucket(t, "empty", s3tables.FormatLance)
+	seedTableStates(t, h, "analytics", "sales")
+	seedTableStates(t, h, "metrics", "ops")
+
+	longest := strings.Repeat("~", maxDelimiterLength)
+	replace := func(ids ...string) []string {
+		for i := range ids {
+			ids[i] = strings.ReplaceAll(ids[i], "$", longest)
+		}
+		return ids
+	}
+	sales := replace("analytics$sales$declared_only", "analytics$sales$with_data")
+	all := append(sales, replace("metrics$ops$declared_only", "metrics$ops$with_data")...)
+	for target, want := range map[string][]string{
+		"/v1/namespace/analytics/table/list": sales[:2],
+		"/v1/table":                          all,
+	} {
+		if got := listedTables(t, h, target+"?delimiter="+longest); !slices.Equal(got, want) {
+			t.Errorf("%s = %v, want %v", target, got, want)
+		}
+		refused := decode[errorResponse](t, h.mustDo(t, http.MethodGet, target+"?delimiter="+longest+"~", "", http.StatusBadRequest))
+		if refused.Code != codeInvalidInput {
+			t.Errorf("%s with a longer delimiter: code %d, want %d", target, refused.Code, codeInvalidInput)
+		}
 	}
 }
 
@@ -290,5 +323,22 @@ func TestListingReadsMarkersAtTheRecordedLocation(t *testing.T) {
 	h.filer.PutFile("/buckets/analytics/sales/unplaced", deregisteredMarker, time.Now())
 	if got := list(""); len(got) != 0 {
 		t.Errorf("listing with markers at the recorded locations = %v, want none", got)
+	}
+}
+
+// Declaring a table again leaves the marker that is there, and what is stored
+// on it, as it is.
+func TestDeclareKeepsExistingMarker(t *testing.T) {
+	h := newTestHarness(t)
+	h.createBucket(t, "analytics", s3tables.FormatLance)
+	h.mustDo(t, http.MethodPost, "/v1/namespace/analytics$sales/create", `{}`, http.StatusOK)
+	dir := declareLanceTable(t, h, "analytics$sales$orders")
+
+	h.filer.Get(dir, reservedMarker).Extended = map[string][]byte{
+		s3_constants.ExtLegalHoldKey: []byte(s3_constants.LegalHoldOn),
+	}
+	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/declare", `{}`, http.StatusOK)
+	if got := string(h.filer.Get(dir, reservedMarker).Extended[s3_constants.ExtLegalHoldKey]); got != s3_constants.LegalHoldOn {
+		t.Errorf("legal hold of %s = %q after a second declare, want %q", reservedMarker, got, s3_constants.LegalHoldOn)
 	}
 }

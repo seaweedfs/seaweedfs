@@ -177,10 +177,9 @@ func TestCompactMaxInputLimitsDeleteHeavyBins(t *testing.T) {
 	}
 }
 
-// Detection packs delete-heavy files under the limit as the job does. Without
-// it, today's file that has no geometry bounds shares a bin with one that has,
-// and waits with it until the day is over.
-func TestCompactMaxInputIsSeenByDetection(t *testing.T) {
+// A file without geometry bounds is ordered over the table's grid like the rest,
+// so today's waits until the day is over, also in a bin of its own.
+func TestFileWithoutBoundsWaitsForItsDay(t *testing.T) {
 	ctx := context.Background()
 	fs, client := startFakeFiler(t)
 	setup := tableSetup{BucketName: "tb", Namespace: "ns", TableName: "positions"}
@@ -215,17 +214,17 @@ func TestCompactMaxInputIsSeenByDetection(t *testing.T) {
 	config := spatialHoldConfig(true)
 	config.TargetFileSizeBytes, config.MinInputFiles, config.ApplyDeletes, config.DeleteRatioThresholdPercent = 256<<20, 10, true, 30
 	unlimited := compactionPlanningConfigHash(config)
-	for limit, want := range map[int64]bool{0: false, size: true} {
+	for limit, limited := range map[int64]bool{0: false, size: true} {
 		config.CompactMaxInputBytes = limit
-		got, _, err := compactionEligibility(ctx, client, setup.BucketName, setup.dataPath(), manifests, config, meta, nil)
+		got, release, err := compactionEligibility(ctx, client, setup.BucketName, setup.tablePath(), setup.dataPath(), manifests, config, meta, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got != want {
-			t.Errorf("limit %d: eligible = %v, want %v", limit, got, want)
+		if got || release.IsZero() {
+			t.Errorf("limit %d: eligible = %v, release %v; want the open day held", limit, got, release)
 		}
-		if changed := compactionPlanningConfigHash(config) != unlimited; changed != want {
-			t.Errorf("limit %d: the planning hash changed = %v, want %v", limit, changed, want)
+		if changed := compactionPlanningConfigHash(config) != unlimited; changed != limited {
+			t.Errorf("limit %d: the planning hash changed = %v, want %v", limit, changed, limited)
 		}
 	}
 }

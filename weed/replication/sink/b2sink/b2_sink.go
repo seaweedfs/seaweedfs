@@ -76,6 +76,9 @@ func (g *B2Sink) DeleteEntry(key string, isDirectory, deleteIncludeChunks bool, 
 	if isDirectory {
 		key = key + "/"
 	}
+	if len(key) > sink.MaxObjectKeyLength {
+		return nil
+	}
 
 	bucket, err := g.client.Bucket(context.Background(), g.bucket)
 	if err != nil {
@@ -101,6 +104,9 @@ func (g *B2Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures []int
 
 	if entry.IsDirectory {
 		return nil
+	}
+	if len(key) > sink.MaxObjectKeyLength {
+		return fmt.Errorf("b2 %s/%s: %w", g.bucket, key, filer_pb.ErrEntryNameTooLong)
 	}
 	if skip, err := repl_util.SkipRemoteOnly(key, entry); skip || err != nil {
 		return err

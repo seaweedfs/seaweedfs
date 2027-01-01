@@ -100,24 +100,17 @@ func (c *commandS3BucketLock) Do(args []string, commandEnv *CommandEnv, writer i
 				return nil
 			}
 
-			if entry.Extended == nil {
-				entry.Extended = make(map[string][]byte)
-			}
-
 			// Enable versioning if not already enabled (required for Object Lock)
 			if !currentVersioningEnabled {
-				entry.Extended[s3_constants.ExtVersioningKey] = []byte(s3_constants.VersioningEnabled)
 				fmt.Fprintf(writer, "Enabling versioning on bucket %s (required for Object Lock)\n", *bucketName)
 			}
 
-			// Enable Object Lock
-			entry.Extended[s3_constants.ExtObjectLockEnabledKey] = []byte(s3_constants.ObjectLockEnabled)
 			fmt.Fprintf(writer, "Enabling Object Lock on bucket %s\n", *bucketName)
 
-			// Update the entry
-			if _, err := client.UpdateEntry(context.Background(), &filer_pb.UpdateEntryRequest{
-				Directory: filerBucketsPath,
-				Entry:     entry,
+			if err := filer_pb.MutateEntry(context.Background(), client, filerBucketsPath, *bucketName, func(entry *filer_pb.Entry) error {
+				entry.Extended[s3_constants.ExtVersioningKey] = []byte(s3_constants.VersioningEnabled)
+				entry.Extended[s3_constants.ExtObjectLockEnabledKey] = []byte(s3_constants.ObjectLockEnabled)
+				return nil
 			}); err != nil {
 				return fmt.Errorf("failed to update bucket: %w", err)
 			}

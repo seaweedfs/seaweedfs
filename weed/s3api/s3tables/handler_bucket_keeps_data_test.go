@@ -131,6 +131,32 @@ func TestDeleteTableBucketKeepsDataUnderAHiddenDirectory(t *testing.T) {
 	}
 }
 
+// A stage-create that was never committed keeps the bucket until it expires,
+// and then goes with it.
+func TestDeleteTableBucketAfterAStageExpired(t *testing.T) {
+	for expiresIn, want := range map[time.Duration]int{time.Hour: http.StatusConflict, -time.Hour: http.StatusOK} {
+		fs, m := startEmptyBucket(t)
+		markerDir := GetTableBucketPath(renameTestBucket)
+		for _, name := range []string{StagedTablesDirName, "ns", "t"} {
+			fs.Put(markerDir, name, nil)
+			markerDir = path.Join(markerDir, name)
+		}
+		fs.Put(markerDir, "stage", nil)
+		fs.PutFile(path.Join(markerDir, "stage"), "v1.metadata.json", time.Now())
+		content, err := json.Marshal(map[string]any{"location": renameLocation("ns/t"), "expires_at": time.Now().Add(expiresIn)})
+		require.NoError(t, err)
+		_, err = fs.Client.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{
+			Directory: markerDir, Entry: &filer_pb.Entry{Name: "stage.json", Content: content},
+		})
+		require.NoError(t, err)
+
+		status, resp := runHandler(t, m, fs.Client, "DeleteTableBucket", deleteTableBucketRequest(t))
+		assert.Equal(t, want, status, "expires in %v: %+v", expiresIn, resp)
+		assert.Equal(t, want == http.StatusConflict, fs.Get(path.Join(markerDir, "stage"), "v1.metadata.json") != nil)
+		assert.Equal(t, want == http.StatusConflict, fs.Get(TablesPath, renameTestBucket) != nil)
+	}
+}
+
 // pauseListClient runs pause just before the nth listing of dir, so a test can
 // land a competing write at a chosen step of a delete's directory walk.
 type pauseListClient struct {
@@ -448,6 +474,27 @@ func TestDeleteTableBucketKeepsAFileUploadedAfterTheWalk(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A hidden file becomes a directory once a key is written under its path, which
+// can happen after the scan saw it as a file. Removing the hidden file must not
+// take the key with it.
+func TestDeleteTableBucketKeepsAFileUploadedUnderAHiddenFile(t *testing.T) {
+	fs, m := startEmptyBucket(t)
+	bucketPath := GetTableBucketPath(renameTestBucket)
+	hiddenPath := path.Join(bucketPath, ".DS_Store")
+	fs.PutFile(bucketPath, ".DS_Store", time.Now())
+	client := &beforeDeleteClient{SeaweedFilerClient: fs.Client, target: hiddenPath}
+	client.before = func() {
+		markPrefixObject(fs, bucketPath, ".DS_Store")
+		fs.PutFile(hiddenPath, keptDataFile, time.Now())
+	}
+
+	status, resp := runHandler(t, m, client, "DeleteTableBucket", deleteTableBucketRequest(t))
+
+	assert.Equal(t, http.StatusConflict, status, "%+v", resp)
+	assert.NotNil(t, fs.Get(hiddenPath, keptDataFile), "the uploaded file must survive")
+	assert.NotNil(t, fs.Get(TablesPath, renameTestBucket), "the bucket must survive")
 }
 
 // A second delete can replace the first one's claim and lift it, and a create
@@ -901,8 +948,12 @@ type failClaimReleaseClient struct {
 }
 
 func (c *failClaimReleaseClient) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntryRequest, opts ...grpc.CallOption) (*filer_pb.UpdateEntryResponse, error) {
+	before := req.ExpectedExtended
+	for _, clause := range req.GetCondition().GetClauses() {
+		before = clause.GetExpectedEntry().GetExtended()
+	}
 	if c.failed == 0 && req.Entry != nil && path.Join(req.Directory, req.Entry.Name) == c.target &&
-		req.Entry.Extended[ExtendedKeyDeleting] == nil && len(req.ExpectedExtended[ExtendedKeyDeleting]) > 0 {
+		req.Entry.Extended[ExtendedKeyDeleting] == nil && len(before[ExtendedKeyDeleting]) > 0 {
 		c.failed++
 		return nil, status.Error(codes.Unavailable, "filer unavailable")
 	}

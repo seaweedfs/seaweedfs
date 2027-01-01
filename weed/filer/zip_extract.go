@@ -15,6 +15,8 @@ import (
 	"strings"
 
 	"github.com/klauspost/compress/s2"
+
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 const (
@@ -37,30 +39,66 @@ const (
 // binary over its 4 GiB address space.
 var zipSpoolMemoryLimit int64 = 32 << 20 // 32 MiB
 
-// ErrZipTooLarge marks a spool failure caused by the archive exceeding the
+// ErrZipTooLarge marks a spool failure caused by the body exceeding the
 // caller's size limit, so handlers can answer 4xx instead of 5xx.
-var ErrZipTooLarge = errors.New("zip archive too large")
+var ErrZipTooLarge = errors.New("upload too large")
+
+// ZipSpoolCharge is how much memory the spool of an archive of the declared
+// length takes, or may take when the length is unknown (negative).
+func ZipSpoolCharge(declared int64) int64 {
+	return min(util.CountedUploadSize(declared, zipSpoolMemoryLimit), zipSpoolMemoryLimit)
+}
+
+// ZipExtractUploadCharge is util.GatewayUploadCharge for an archive that is
+// extracted: its spool, and the chunk buffers of the member being written. A
+// member inflates to more than the client sent, so it takes at least one chunk.
+func ZipExtractUploadCharge(declared, chunk, limit int64) int64 {
+	charge := ZipSpoolCharge(declared) + max(util.GatewayUploadCharge(declared, chunk, 0), chunk)
+	if limit > 0 {
+		charge = min(charge, max(limit/2, 1))
+	}
+	return charge
+}
+
+// WithZipMemberCharge leaves the members of a spooled archive of size bytes the
+// part of the recorded upload charge that the spool does not hold. A temp file
+// holds none of it. Only the spooled size tells: the body can be longer than the
+// archive.
+func WithZipMemberCharge(ctx context.Context, size int64) context.Context {
+	charged, ok := util.UploadCharge(ctx)
+	if !ok || size > zipSpoolMemoryLimit {
+		return ctx
+	}
+	return util.WithUploadCharge(ctx, charged-size)
+}
 
 // SpoolZipReader buffers r into a seekable source for zip.NewReader: memory for
 // small archives, a temp file otherwise. At most maxArchiveBytes are buffered;
 // a non-positive limit falls back to ZipExtractMaxArchiveBytes. The returned
 // cleanup releases the spool.
 func SpoolZipReader(r io.Reader, maxArchiveBytes int64) (ra io.ReaderAt, n int64, cleanup func(), err error) {
-	nop := func() {}
 	if maxArchiveBytes <= 0 {
 		maxArchiveBytes = ZipExtractMaxArchiveBytes
 	}
-	head, err := io.ReadAll(io.LimitReader(r, zipSpoolMemoryLimit+1))
+	return SpoolReader(r, zipSpoolMemoryLimit, maxArchiveBytes)
+}
+
+// SpoolReader buffers at most maxBytes of r, up to memoryLimit in memory and
+// more in a temp file, and fails with ErrZipTooLarge for a longer r. The returned
+// cleanup releases the spool.
+func SpoolReader(r io.Reader, memoryLimit, maxBytes int64) (ra io.ReaderAt, n int64, cleanup func(), err error) {
+	nop := func() {}
+	head, err := io.ReadAll(io.LimitReader(r, min(memoryLimit, maxBytes)+1))
 	if err != nil {
 		return nil, 0, nop, err
 	}
-	if int64(len(head)) > maxArchiveBytes {
-		return nil, 0, nop, fmt.Errorf("%w: exceeds %d bytes", ErrZipTooLarge, maxArchiveBytes)
+	if int64(len(head)) > maxBytes {
+		return nil, 0, nop, fmt.Errorf("%w: exceeds %d bytes", ErrZipTooLarge, maxBytes)
 	}
-	if int64(len(head)) <= zipSpoolMemoryLimit {
+	if int64(len(head)) <= memoryLimit {
 		return bytes.NewReader(head), int64(len(head)), nop, nil
 	}
-	f, err := os.CreateTemp("", "seaweedfs-extract-*.zip")
+	f, err := os.CreateTemp("", "seaweedfs-upload-*")
 	if err != nil {
 		return nil, 0, nop, err
 	}
@@ -71,14 +109,14 @@ func SpoolZipReader(r io.Reader, maxArchiveBytes int64) (ra io.ReaderAt, n int64
 	}
 	if _, err = f.Write(head); err == nil {
 		var rest int64
-		// One byte past the limit so an oversized archive errors out instead
+		// One byte past the limit so an oversized body errors out instead
 		// of being silently truncated.
-		if rest, err = io.Copy(f, io.LimitReader(r, maxArchiveBytes+1-int64(len(head)))); err == nil {
+		if rest, err = io.Copy(f, io.LimitReader(r, maxBytes+1-int64(len(head)))); err == nil {
 			n = int64(len(head)) + rest
 		}
 	}
-	if err == nil && n > maxArchiveBytes {
-		err = fmt.Errorf("%w: exceeds %d bytes", ErrZipTooLarge, maxArchiveBytes)
+	if err == nil && n > maxBytes {
+		err = fmt.Errorf("%w: exceeds %d bytes", ErrZipTooLarge, maxBytes)
 	}
 	if err != nil {
 		cleanup()
@@ -87,17 +125,41 @@ func SpoolZipReader(r io.Reader, maxArchiveBytes int64) (ra io.ReaderAt, n int64
 	return f, n, cleanup, nil
 }
 
-// CheckZipLimits enforces the member-count and total-size caps on an opened archive.
-func CheckZipLimits(zr *zip.Reader) error {
+// OpenZip opens an archive of size bytes that is within the limits. Its entries
+// are counted first: archive/zip keeps all that an archive has or claims to have.
+func OpenZip(ra io.ReaderAt, size int64) (*zip.Reader, error) {
+	if err := walkZipDirectory(&archiveSource{ra: ra, left: archiveMaxDirectoryBytes}, size, nil); err != nil {
+		return nil, fmt.Errorf("zip archive: %w", err)
+	}
+	source := &archiveSource{ra: ra, left: archiveMaxDirectoryBytes}
+	zr, err := zip.NewReader(source, size)
+	if err != nil {
+		return nil, err
+	}
+	source.opened = true
+	if err := CheckZipLimits(zr, size); err != nil {
+		return nil, err
+	}
+	return zr, nil
+}
+
+// CheckZipLimits enforces the member-count and total-size caps on an opened
+// archive of archiveSize bytes. Members do not share data, so together they are
+// not larger than the archive either.
+func CheckZipLimits(zr *zip.Reader, archiveSize int64) error {
 	if len(zr.File) > ZipExtractMaxMembers {
 		return fmt.Errorf("zip archive has %d members, limit %d", len(zr.File), ZipExtractMaxMembers)
 	}
-	var total uint64
+	var total, compressed uint64
 	for _, f := range zr.File {
 		if f.UncompressedSize64 > uint64(ZipExtractMaxBytes)-total {
 			return fmt.Errorf("zip archive uncompressed size exceeds %d bytes", ZipExtractMaxBytes)
 		}
 		total += f.UncompressedSize64
+		if f.CompressedSize64 > uint64(archiveSize)-compressed {
+			return fmt.Errorf("zip archive of %d bytes has members that are larger", archiveSize)
+		}
+		compressed += f.CompressedSize64
 	}
 	return nil
 }
@@ -124,7 +186,7 @@ func IsTarArchive(ctx context.Context, ra io.ReaderAt, size int64) bool {
 	_, err := tar.NewReader(contextReader{ctx, capped}).Next()
 	if err == io.EOF && size > 0 {
 		// Zeros are an empty tar, unless a zip follows them.
-		_, zipErr := zip.NewReader(ra, size)
+		_, _, zipErr := readZipEnd(ra, size)
 		return zipErr != nil
 	}
 	return err == nil

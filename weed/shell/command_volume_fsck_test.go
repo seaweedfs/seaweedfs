@@ -23,9 +23,11 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -273,6 +275,8 @@ func TestVolumeFsckPurgeEmptyDirectories(t *testing.T) {
 		"/buckets":                directory,
 		"/buckets/bucket1":        directory,
 		"/buckets/bucket1/folder": {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mime: "application/octet-stream", Mtime: settled.Mtime}},
+		// an S3 Tables record is there for itself
+		"/buckets/bucket1/ns": {IsDirectory: true, Attributes: settled, Extended: map[string][]byte{s3_constants.ExtS3TablesPrefix + "metadata": []byte("{}")}},
 		// no mtime to condition a delete on, so it stays
 		"/nomtime":     {IsDirectory: true},
 		"/nomtime/dir": {IsDirectory: true},
@@ -288,6 +292,7 @@ func TestVolumeFsckPurgeEmptyDirectories(t *testing.T) {
 			"/orphan/dir/wide":        {},
 			"/keep":                   {},
 			"/buckets/bucket1/folder": {},
+			"/buckets/bucket1/ns":     {},
 			"/nomtime/dir":            {},
 		},
 		env: startStubFiler(t, stub),
@@ -479,8 +484,8 @@ func TestVolumeFsckCollectFilerFileIdsReachesOutsideBucket(t *testing.T) {
 	if err := c.collectFilerFileIdAndPaths(vinfo, false, func(purgeItem) {}, 0, 0); err != nil {
 		t.Fatalf("collect filer file ids: %v", err)
 	}
-	if want := map[uint32]bool{8: true}; !maps.Equal(c.metaLogVolumeIds, want) {
-		t.Errorf("volumes with metadata logs: %v, want %v", c.metaLogVolumeIds, want)
+	if len(c.metaLogFileKeys) != 1 || len(c.metaLogFileKeys[8]) == 0 {
+		t.Errorf("metadata logs: %v, want them on volume 8 alone", c.metaLogFileKeys)
 	}
 
 	db := needle_map.NewMemDb()
@@ -506,6 +511,36 @@ func TestVolumeFsckCollectFilerFileIdsReachesOutsideBucket(t *testing.T) {
 	}
 	if want := types.NeedleId(33).FileId(7); orphanFileIds[0] != want {
 		t.Fatalf("orphan %s, want the unreferenced needle %s", orphanFileIds[0], want)
+	}
+}
+
+// Hard links of a metadata log have the same chunks, and each is an entry to purge.
+func TestVolumeFsckReportsEveryLogFileWithAMissingChunk(t *testing.T) {
+	directory := &filer_pb.Entry{IsDirectory: true}
+	log := &filer_pb.Entry{Chunks: []*filer_pb.FileChunk{{Size: 1, Fid: &filer_pb.FileId{VolumeId: 8, FileKey: 44, Cookie: 1}}}}
+	stub := &stubFilerServer{entries: map[string]*filer_pb.Entry{
+		"/":                     directory,
+		"/topics":               directory,
+		"/topics/.system":       directory,
+		"/topics/.system/log":   directory,
+		"/topics/.system/log/a": log,
+		"/topics/.system/log/b": log,
+	}}
+	verbose, findMissing := false, true
+	c := &commandVolumeFsck{
+		tempFolder:               t.TempDir(),
+		verbose:                  &verbose,
+		findMissingChunksInFiler: &findMissing,
+		writer:                   io.Discard,
+		env:                      startStubFiler(t, stub),
+	}
+	var queued []string
+	if err := c.collectFilerFileIdAndPaths(nil, true, func(item purgeItem) { queued = append(queued, string(item.path)) }, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(queued)
+	if want := []string{"/topics/.system/log/a", "/topics/.system/log/b"}; !slices.Equal(queued, want) {
+		t.Errorf("queued %v, want %v", queued, want)
 	}
 }
 
@@ -786,6 +821,16 @@ func TestUnreadFilerGroup(t *testing.T) {
 		{"photos", true, groups("west"), nil, false, true},
 		{"photos", true, groups(""), groups("west"), false, false},
 		{"", true, groups("west"), nil, false, false},
+		// a folder written through a filer of west can have an underscore
+		{"west_team_photos", false, groups("west_team"), groups("west", "west_team"), false, true},
+		{"west_team_photos", true, groups("west_team"), groups("west"), false, true},
+		{"west_team_photos", true, groups("west_team", "west"), groups("west"), false, false},
+		{"west_team_photos", false, groups("west"), groups("west_team"), true, false},
+		// west keeps its logs where "west_" has its bucket "meta"
+		{"west__meta", true, groups("west"), groups("west", "west_"), true, false},
+		{"west__meta", true, groups("west"), groups("west"), false, false},
+		{"west__meta", true, groups("west", "west_"), groups("west", "west_"), false, false},
+		{"west__meta", false, groups(""), groups("west", "west_"), true, false},
 	} {
 		_, unread, unsure := unreadFilerGroup(tc.collection, tc.inUse, tc.read, tc.logged)
 		if unread != tc.unread || unsure != tc.unsure {
@@ -814,6 +859,10 @@ func TestWhyNotPurge(t *testing.T) {
 		{collection: "west__meta", metaLogs: set("west__meta"), read: set(""), logged: set("west"), want: "-collection=west__meta"},
 		{collection: "west__meta", named: true, metaLogs: set("west__meta"), read: set(""), logged: set("west")},
 		{collection: "west_photos", named: true, read: set(""), logged: set("west"), want: "collection.delete"},
+		{collection: "west__meta", named: true, metaLogs: set("west__meta"), read: set("west"), logged: set("west", "west_"), want: `filer group "west_"`},
+		{collection: "west__meta", named: true, metaLogs: set("west__meta"), read: set(""), logged: set("west", "west_"), want: `filer group "west_"`},
+		{collection: "west_team_photos", read: set("west_team"), logged: set("west"), want: "-collection=west_team_photos"},
+		{collection: "west_team_photos", named: true, read: set("west_team"), logged: set("west")},
 		// The default group keeps its logs in the collection of a bucket of west.
 		{collection: "west_photos", named: true, metaLogs: set("west_photos"), read: set(""), logged: set("west"), want: "start one"},
 		{collection: "west_photos", named: true, inUse: true, metaLogs: set("west_photos"), read: set(""), logged: set("west"), want: "start one"},
@@ -822,6 +871,9 @@ func TestWhyNotPurge(t *testing.T) {
 		{collection: "west_photos", named: true, inUse: true, read: set("", "east")},
 		{collection: "", groupMissing: true, read: set("west"), want: "-collection=_default"},
 		{collection: "", named: true, groupMissing: true, read: set("west")},
+		// where a filer puts its logs while their collection has no volume for them
+		{collection: "", metaLogs: set(""), read: set(""), want: "-collection=_default"},
+		{collection: "", named: true, metaLogs: set(""), read: set("")},
 	} {
 		got := whyNotPurge(tc.collection, tc.named, tc.inUse, tc.groupMissing, tc.metaLogs, tc.read, tc.logged)
 		if (got == "") != (tc.want == "") || !strings.Contains(got, tc.want) {
@@ -830,11 +882,43 @@ func TestWhyNotPurge(t *testing.T) {
 	}
 }
 
+func TestAdvisedCollectionFlagNamesTheCollection(t *testing.T) {
+	for collection, want := range map[string]string{
+		"logs":       "-collection=logs",
+		"logs(2024)": "-collection=logs(2024)",
+		"logs(2024":  `-collection='logs\(2024'`,
+		"logs 2024":  `-collection='logs\x202024'`,
+		" logs":      `-collection='\x20logs'`,
+		"logs,2024":  `-collection='logs\x2c2024'`,
+		"logs;2024":  `-collection='logs\x3b2024'`,
+		`o'logs"`:    `-collection='o\x27logs\x22'`,
+		"":           "-collection=_default",
+
+		"_default":        `-collection='\x5fdefault'`,
+		"ALL_COLLECTIONS": `-collection='\x41LL_COLLECTIONS'`,
+		"EACH_COLLECTION": `-collection='\x45ACH_COLLECTION'`,
+	} {
+		flag := collectionFlag(collection)
+		if flag != want {
+			t.Errorf("collection %q: got %s, want %s", collection, flag, want)
+		}
+		_, args, _ := SplitScriptCommand("volume.fsck " + flag)
+		if len(args) != 1 {
+			t.Errorf("%s is %d arguments", flag, len(args))
+			continue
+		}
+		matcher, err := wildcard.CompileCollectionMatcher(strings.TrimPrefix(args[0], "-collection="))
+		if err != nil || !matcher.Names(collection) {
+			t.Errorf("%s does not name collection %q: %v", flag, collection, err)
+		}
+	}
+}
+
 func TestMetaLogCollections(t *testing.T) {
-	collections, filerGroups := metaLogCollections(map[string]bool{"west_audit": true}, map[uint32]bool{1: true, 2: true}, map[uint32]string{
+	collections, filerGroups := metaLogCollections(map[string]bool{"west_audit": true}, map[uint32]map[uint64]bool{1: {5: true}, 2: {6: true}}, map[uint32]string{
 		1: "", 2: "west_logs", 3: "west_logs", 4: "_meta", 5: "east__meta", 6: "photos", 7: "west_audit",
 	})
-	if want := map[string]bool{"west_logs": true, "west_audit": true, "_meta": true, "east__meta": true}; !maps.Equal(collections, want) {
+	if want := map[string]bool{"": true, "west_logs": true, "west_audit": true, "_meta": true, "east__meta": true}; !maps.Equal(collections, want) {
 		t.Errorf("collections %v, want %v", collections, want)
 	}
 	if want := map[string]bool{"east": true}; !maps.Equal(filerGroups, want) {

@@ -13,10 +13,12 @@ import (
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
+	"github.com/google/uuid"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables/rowchannel"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables/rowingest"
 	"github.com/twmb/avro"
 	"github.com/twmb/avro/ocf"
 )
@@ -29,11 +31,15 @@ var rowsIngestTableARN = "arn:aws:s3tables:us-east-1:000000000000:bucket/" + row
 // (required long) and name (optional string), to the test bucket.
 func createIngestTable(t *testing.T, client filer_pb.SeaweedFilerClient, name string) {
 	t.Helper()
-	schema := iceberg.NewSchema(0,
+	createRowsTable(t, client, name, uuid.New(), iceberg.NewSchema(0,
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
 		iceberg.NestedField{ID: 2, Name: "name", Type: iceberg.PrimitiveTypes.String},
-	)
-	meta, err := table.NewMetadata(schema, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, "s3://"+rowsTestBucket+"/ns/"+name, iceberg.Properties{"format-version": "2"})
+	))
+}
+
+func createRowsTable(t *testing.T, client filer_pb.SeaweedFilerClient, name string, tableUUID uuid.UUID, schema *iceberg.Schema) {
+	t.Helper()
+	meta, err := table.NewMetadataWithUUID(schema, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, "s3://"+rowsTestBucket+"/ns/"+name, iceberg.Properties{"format-version": "2"}, tableUUID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,6 +260,18 @@ func evolveIngestTable(t *testing.T, client filer_pb.SeaweedFilerClient, commit 
 	if err != nil {
 		t.Fatal(err)
 	}
+	return updateIngestTable(t, client, meta, commit)
+}
+
+// updateIngestTable replaces the Iceberg metadata of ns/ingest through
+// UpdateTable.
+func updateIngestTable(t *testing.T, client filer_pb.SeaweedFilerClient, meta table.Metadata, commit func()) error {
+	t.Helper()
+	ctx := context.Background()
+	entry, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: "/buckets/" + rowsTestBucket + "/ns", Name: "ingest"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	full, err := json.Marshal(meta)
 	if err != nil {
 		t.Fatal(err)
@@ -365,6 +383,91 @@ func TestRowsIngestSchemaChangeHandshake(t *testing.T) {
 	if got := bufferedRows(t, serveRows(router, newSignedGetChannel(t, "full", query))); got != 1 {
 		t.Fatalf("buffered rows %d", got)
 	}
+}
+
+// requireLastBatch verifies that the last batch admitted to tbl holds the
+// columns of schema under their field IDs.
+func requireLastBatch(t *testing.T, in *rowchannel.Ingester, tbl rowchannel.Table, schema *iceberg.Schema) {
+	t.Helper()
+	refs, _, err := in.Refs(context.Background(), tbl, 0)
+	if err != nil || len(refs) == 0 {
+		t.Fatalf("refs %+v: %v", refs, err)
+	}
+	_, rec, err := in.ReadBatch(context.Background(), tbl, refs[len(refs)-1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rec.Release()
+	v, err := rowingest.NewValidator(schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rec.Schema().Equal(v.ArrowSchema()) {
+		t.Fatalf("batch of %s holds\n%s\nwant\n%s", tbl.Root(), rec.Schema(), v.ArrowSchema())
+	}
+}
+
+// Table UUIDs and schema IDs come from clients, so two tables may share
+// them. A put decodes with the schema of the table it names.
+func TestRowsIngestTablesSharingAUUID(t *testing.T) {
+	s3a, router, fs := newRowsTestServerOnFiler(t)
+	fs.ServeVolumes(t)
+	addRowsIdentity(s3a, "full", rowsTestPutActions...)
+	id := uuid.New()
+	schemas := map[string]*iceberg.Schema{
+		"ingest": iceberg.NewSchema(0,
+			iceberg.NestedField{ID: 1, Name: "city", Type: iceberg.PrimitiveTypes.String},
+			iceberg.NestedField{ID: 2, Name: "country", Type: iceberg.PrimitiveTypes.String}),
+		"other": iceberg.NewSchema(0,
+			iceberg.NestedField{ID: 1, Name: "country", Type: iceberg.PrimitiveTypes.String},
+			iceberg.NestedField{ID: 2, Name: "city", Type: iceberg.PrimitiveTypes.String}),
+	}
+	in := rowchannel.NewIngester(s3a)
+	for _, name := range []string{"other", "ingest"} {
+		createRowsTable(t, fs.Client, name, id, schemas[name])
+		tbl, err := rowchannel.Enable(context.Background(), fs.Client, "/buckets/"+rowsTestBucket+"/ns/"+name, rowchannel.EnableOptions{Replication: "000"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tbl.TableUUID != id.String() {
+			t.Fatalf("channel of table %s, want %s", tbl.TableUUID, id)
+		}
+		query := rowsQuery("arn:aws:s3tables:us-east-1:000000000000:bucket/" + rowsTestBucket + "/table/ns/" + name)
+		if got := acceptedRows(t, serveRows(router, newSignedPutRows(t, "full", query, []byte("{\"city\":\"a\",\"country\":\"b\"}\n")))); got != 1 {
+			t.Fatalf("acceptedRows %d", got)
+		}
+		requireLastBatch(t, in, tbl, schemas[name])
+	}
+}
+
+// An update may give a schema ID other columns; the next put decodes with them.
+func TestRowsIngestSchemaIDWithOtherColumns(t *testing.T) {
+	s3a, router, fs := newRowsTestServerOnFiler(t)
+	fs.ServeVolumes(t)
+	addRowsIdentity(s3a, "full", rowsTestPutActions...)
+	createIngestTable(t, fs.Client, "ingest")
+	tbl, err := rowchannel.Enable(context.Background(), fs.Client, rowsIngestTablePath, rowchannel.EnableOptions{Replication: "000"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	query := rowsQuery(rowsIngestTableARN)
+	requireRowsResponse(t, serveRows(router, newSignedPutRows(t, "full", query, []byte("not a row\n"))),
+		http.StatusBadRequest, s3tables.ErrCodeBadRequestException, "")
+
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.String, Required: true},
+		iceberg.NestedField{ID: 2, Name: "name", Type: iceberg.PrimitiveTypes.String})
+	meta, err := table.NewMetadataWithUUID(schema, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, "s3://"+rowsTestBucket+"/ns/ingest", iceberg.Properties{"format-version": "2"}, uuid.MustParse(tbl.TableUUID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := updateIngestTable(t, fs.Client, meta, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := acceptedRows(t, serveRows(router, newSignedPutRows(t, "full", query, []byte("{\"id\":\"7\",\"name\":\"x\"}\n")))); got != 1 {
+		t.Fatalf("acceptedRows %d", got)
+	}
+	requireLastBatch(t, rowchannel.NewIngester(s3a), tbl, schema)
 }
 
 // A delete that stopped after claiming the table leaves its record claimed,

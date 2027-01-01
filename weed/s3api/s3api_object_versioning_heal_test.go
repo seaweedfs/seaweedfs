@@ -116,6 +116,10 @@ func TestAnonymousObjectACLHealPointerConcurrentWriter(t *testing.T) {
 					// A concurrent PUT commits a newer version.
 					f.mu.Lock()
 					defer f.mu.Unlock()
+					version := anonymousReadEntry([]byte(`[]`))
+					version.Name = fileName
+					version.Extended[s3_constants.ExtVersionIdKey] = []byte(versionId)
+					f.entries["/buckets/b/folder/.versions/"+fileName] = version
 					f.entries["/buckets/b/folder/.versions"].Extended[s3_constants.ExtLatestVersionIdKey] = []byte(versionId)
 					f.entries["/buckets/b/folder/.versions"].Extended[s3_constants.ExtLatestVersionFileNameKey] = []byte(fileName)
 				}
@@ -136,7 +140,7 @@ func TestAnonymousObjectACLHealPointerConcurrentWriter(t *testing.T) {
 
 			rr := serveAnonymousRead(s3a, http.MethodGet, "folder/", "", nil)
 			require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
-			// This read returns the rescanned entry either way.
+			// This read returns the rescanned entry, or the one promoted meanwhile.
 			require.Equal(t, "hello world", rr.Body.String())
 
 			// The persisted pointer must reflect the concurrent writer, not the scan.

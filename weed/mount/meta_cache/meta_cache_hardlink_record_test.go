@@ -662,3 +662,57 @@ func TestRenameOfANameKeepsTheLinkCount(t *testing.T) {
 		}
 	}
 }
+
+// While a filer is asked for the count, a rebuild lists the file with the link
+// that another client has made since.
+func TestCountOfALookupLeavesTheCountListedSince(t *testing.T) {
+	ctx := context.Background()
+	mc, expire := newLinkedFile(t)
+	expire("/d2")
+	if err := mc.BeginDirectoryBuild(ctx, "/d2"); err != nil {
+		t.Fatal(err)
+	}
+	before := mc.LinkCountState(ctx, "/d2/f", linkedFileId)
+	if err := mc.deleteFolderChildrenForRebuild(ctx, "/d2"); err != nil {
+		t.Fatal(err)
+	}
+	listed := linkedName("/d2/f", linkedFileId, 24, 3)
+	listed.CommitTsNs = 250
+	if err := mc.doBatchInsertEntries(ctx, []*filer.Entry{listed}); err != nil {
+		t.Fatal(err)
+	}
+	if taken, err := mc.TakeHardLinkCount(ctx, "/d2/f", linkedFileId, 2, time.Unix(50, 0), before); taken || err != nil {
+		t.Fatalf("the count is taken: %v (%v), want it refused", taken, err)
+	}
+	if err := mc.CompleteDirectoryBuild(ctx, "/d2", 300, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []util.FullPath{"/d1/f", "/d2/f"} {
+		if entry, _, err := mc.FindEntry(ctx, path); err != nil || entry.HardLinkCounter != 3 {
+			t.Errorf("%s is %+v (%v), want 3 links", path, entry, err)
+		}
+	}
+}
+
+// lockCheckingBatchStore reports a listing that is stored without the lock.
+type lockCheckingBatchStore struct {
+	metaBatchStore
+	mc *MetaCache
+	t  *testing.T
+}
+
+func (s *lockCheckingBatchStore) BatchInsertEntries(ctx context.Context, entries []*filer.Entry) error {
+	if s.mc.TryLock() {
+		s.mc.Unlock()
+		s.t.Error("a link count can be read before the listed row and written back over it")
+	}
+	return s.metaBatchStore.BatchInsertEntries(ctx, entries)
+}
+
+func TestListingWaitsForALinkCountUpdate(t *testing.T) {
+	mc, _ := newLinkedFile(t)
+	mc.batchStore = &lockCheckingBatchStore{mc.batchStore, mc, t}
+	if err := mc.doBatchInsertEntries(context.Background(), []*filer.Entry{linkedName("/d2/f", linkedFileId, 24, 3)}); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use super::file_pool::pooled_index_files;
 use crate::storage::idx;
 use crate::storage::io::read_exact_at;
+use crate::storage::io_error::is_full_disk;
 use crate::storage::needle_map::{CompactNeedleMap, NeedleMapMetric, NeedleValue};
 use crate::storage::types::*;
 
@@ -216,7 +217,14 @@ impl SortedFileNeedleMap {
             .expect("pending tombstones lock")
             .insert(key, offset);
 
-        self.mark_deleted_in_sdx(&file, entry_index)?;
+        self.mark_deleted_in_sdx(&file, entry_index).map_err(|e| {
+            // That error says that the index is as it was, but it has the row.
+            if is_full_disk(&e) {
+                io::Error::other(e)
+            } else {
+                e
+            }
+        })?;
         self.pending_tombstones
             .write()
             .expect("pending tombstones lock")
@@ -249,7 +257,14 @@ impl SortedFileNeedleMap {
         idx_entry_to_bytes(&mut buf, key, offset, size);
 
         let mut tail = self.tail.lock().unwrap();
-        write_at(&file, &buf, tail.offset)?;
+        if let Err(e) = write_at(&file, &buf, tail.offset) {
+            // A load refuses an index that ends in part of a row. If that
+            // stays, it is no failure that leaves the index as it was.
+            if file.metadata().map_err(io::Error::other)?.len() > tail.offset {
+                file.set_len(tail.offset).map_err(io::Error::other)?;
+            }
+            return Err(e);
+        }
         tail.offset += NEEDLE_MAP_ENTRY_SIZE as u64;
         tail.needs_sync = true;
         Ok(())
@@ -438,6 +453,9 @@ fn write_sorted_file_from_idx(
         .open(&tmp_name)?;
     let write_result = nm
         .ascending_visit(|id, nv| {
+            if nv.size.is_deleted() {
+                return Ok(());
+            }
             idx::write_index_entry(&mut out, id, nv.offset, nv.size).map_err(|e| e.to_string())
         })
         .map_err(io::Error::other)
@@ -607,6 +625,32 @@ mod tests {
         // A key tombstoned before the .sdx was written is not in it at all.
         assert!(m.get(NeedleId(2)).unwrap().is_none());
         assert!(m.get(NeedleId(99)).unwrap().is_none());
+    }
+
+    /// A delete without room for its row leaves the index as it was. Mirrors
+    /// Go's TestRowForAFullDiskLeavesTheIndexAsItWas.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn delete_on_a_full_disk_leaves_the_index_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = base(&dir);
+        write_idx(&format!("{base}.idx"), &[(1, 8, 100)]);
+        let mut m = SortedFileNeedleMap::open(&base, version()).unwrap();
+        let name = std::mem::replace(&mut m.index_file_name, "/dev/full".into());
+
+        let row = Offset::from_actual_offset(80);
+        let e = m.delete(NeedleId(1), row).unwrap_err();
+        assert!(is_full_disk(&e), "{e}");
+        assert_eq!(m.get(NeedleId(1)).unwrap().unwrap().size, Size(100));
+        assert_eq!(m.deleted_count(), 0);
+
+        m.index_file_name = name;
+        m.delete(NeedleId(1), row).unwrap();
+        assert_eq!(m.deleted_count(), 1);
+        assert_eq!(
+            std::fs::metadata(&m.index_file_name).unwrap().len(),
+            2 * NEEDLE_MAP_ENTRY_SIZE as u64
+        );
     }
 
     #[test]

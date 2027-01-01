@@ -44,6 +44,7 @@ TestG8B_L2PrimaryKill_ReassignsAuthorityToReplica  # nongating=#920
 TestG8B_L2PrimaryKill_NewPrimaryReadsAcknowledgedISCSIWrite  # nongating=#920
 TestG8C_L2OldPrimaryReturn_RemainsStaleAfterFailover  # nongating=#920
 TestG9A_L2SyncQuorumWriteFailsWhenReplicaDown
+TestISCSI_L2DurableRestartReconnect_PreservesData
 TestAVolumeThatServedBeforeItsFirstGateTickFailsOver
 
 # Many volumes on one host (F1_RUN=1).

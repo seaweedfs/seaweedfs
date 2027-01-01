@@ -166,7 +166,7 @@ func (c *commandS3VersionsAudit) Do(args []string, commandEnv *CommandEnv, write
 				// exclusive so the final report's category counts sum to
 				// versionsDirs.
 				switch {
-				case !hasChild:
+				case !hasChild && entry.IsVersionsFolder(false):
 					atomic.AddUint64(&empty, 1)
 					if *verbose {
 						fmt.Fprintf(writer, "empty: %s\n", versionsPath)
@@ -248,12 +248,22 @@ func healStrandedPointer(ctx context.Context, client filer_pb.SeaweedFilerClient
 // removeEmptyVersionsDir deletes a .versions/ directory that holds no
 // children: residue of a fully-drained key. Non-recursive on purpose so a
 // concurrent write landing a new version fails the delete instead of being
-// lost with it.
+// lost with it, and only while the entry is still as listed, so that an object
+// written at its path stays.
 func removeEmptyVersionsDir(ctx context.Context, client filer_pb.SeaweedFilerClient, parentPath util.FullPath, entry *filer_pb.Entry) error {
-	resp, err := client.DeleteEntry(ctx, &filer_pb.DeleteEntryRequest{
-		Directory:    string(parentPath),
-		Name:         entry.Name,
-		IsDeleteData: true,
+	versionsPath := string(parentPath.Child(entry.Name))
+	resp, err := client.ObjectTransaction(ctx, &filer_pb.ObjectTransactionRequest{
+		LockKey:  versionsPath,
+		RouteKey: objectRouteKey(strings.TrimSuffix(versionsPath, s3_constants.VersionsFolder)),
+		Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
+			Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: entry,
+		}}},
+		Mutations: []*filer_pb.ObjectMutation{{
+			Type:         filer_pb.ObjectMutation_DELETE,
+			Directory:    string(parentPath),
+			Name:         entry.Name,
+			IsDeleteData: true,
+		}},
 	})
 	if err != nil {
 		return err

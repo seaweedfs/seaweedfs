@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 )
 
@@ -56,29 +57,12 @@ func (c *commandS3PolicyAttach) Do(args []string, commandEnv *CommandEnv, writer
 			return fmt.Errorf("get policy %q: %w", *policy, err)
 		}
 
-		// Get the user
-		resp, err := client.GetUser(ctx, &iam_pb.GetUserRequest{Username: *user})
-		if err != nil {
-			return fmt.Errorf("get user %q: %w", *user, err)
-		}
-		if resp.Identity == nil {
-			return fmt.Errorf("user %q returned empty identity", *user)
-		}
-
-		// Check if already attached
-		for _, p := range resp.Identity.PolicyNames {
-			if p == *policy {
-				return json.NewEncoder(writer).Encode(map[string]string{"policy": *policy, "user": *user})
-			}
-		}
-
-		resp.Identity.PolicyNames = append(resp.Identity.PolicyNames, *policy)
-		_, err = client.UpdateUser(ctx, &iam_pb.UpdateUserRequest{
-			Username: *user,
-			Identity: resp.Identity,
+		err = credential.ChangeUserOfFiler(ctx, client, *user, func(identity *iam_pb.Identity) error {
+			identity.PolicyNames = addUniqueToSlice(identity.PolicyNames, []string{*policy})
+			return nil
 		})
 		if err != nil {
-			return err
+			return fmt.Errorf("attach policy to user %q: %w", *user, err)
 		}
 
 		return json.NewEncoder(writer).Encode(map[string]string{"policy": *policy, "user": *user})

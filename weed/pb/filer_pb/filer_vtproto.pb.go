@@ -3418,6 +3418,18 @@ func (m *DeleteEntryRequest) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
 	}
+	if m.RefuseObjectLocked {
+		i--
+		if m.RefuseObjectLocked {
+			dAtA[i] = 1
+		} else {
+			dAtA[i] = 0
+		}
+		i--
+		dAtA[i] = 0x1
+		i--
+		dAtA[i] = 0x80
+	}
 	if len(m.LockToken) > 0 {
 		i -= len(m.LockToken)
 		copy(dAtA[i:], m.LockToken)
@@ -3638,6 +3650,26 @@ func (m *AtomicRenameEntryRequest) MarshalToSizedBufferVT(dAtA []byte) (int, err
 	if m.unknownFields != nil {
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
+	}
+	if m.FailIfSourceIsDirectory {
+		i--
+		if m.FailIfSourceIsDirectory {
+			dAtA[i] = 1
+		} else {
+			dAtA[i] = 0
+		}
+		i--
+		dAtA[i] = 0x58
+	}
+	if m.RefuseObjectLocked {
+		i--
+		if m.RefuseObjectLocked {
+			dAtA[i] = 1
+		} else {
+			dAtA[i] = 0
+		}
+		i--
+		dAtA[i] = 0x50
 	}
 	if len(m.LockToken) > 0 {
 		i -= len(m.LockToken)
@@ -6038,6 +6070,18 @@ func (m *FilerConf_PathConf) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 	if m.unknownFields != nil {
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
+	}
+	if m.ReadOnlyLocked {
+		i--
+		if m.ReadOnlyLocked {
+			dAtA[i] = 1
+		} else {
+			dAtA[i] = 0
+		}
+		i--
+		dAtA[i] = 0x1
+		i--
+		dAtA[i] = 0x90
 	}
 	if m.FilerCopies != nil {
 		i = protohelpers.EncodeVarint(dAtA, i, uint64(*m.FilerCopies))
@@ -9501,6 +9545,9 @@ func (m *DeleteEntryRequest) SizeVT() (n int) {
 	if l > 0 {
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
+	if m.RefuseObjectLocked {
+		n += 3
+	}
 	n += len(m.unknownFields)
 	return n
 }
@@ -9565,6 +9612,12 @@ func (m *AtomicRenameEntryRequest) SizeVT() (n int) {
 	l = len(m.LockToken)
 	if l > 0 {
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
+	}
+	if m.RefuseObjectLocked {
+		n += 2
+	}
+	if m.FailIfSourceIsDirectory {
+		n += 2
 	}
 	n += len(m.unknownFields)
 	return n
@@ -10558,6 +10611,9 @@ func (m *FilerConf_PathConf) SizeVT() (n int) {
 	}
 	if m.FilerCopies != nil {
 		n += 2 + protohelpers.SizeOfVarint(uint64(*m.FilerCopies))
+	}
+	if m.ReadOnlyLocked {
+		n += 3
 	}
 	n += len(m.unknownFields)
 	return n
@@ -21286,6 +21342,26 @@ func (m *DeleteEntryRequest) UnmarshalVT(dAtA []byte) error {
 			}
 			m.LockToken = string(dAtA[iNdEx:postIndex])
 			iNdEx = postIndex
+		case 16:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field RefuseObjectLocked", wireType)
+			}
+			var v int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.RefuseObjectLocked = bool(v != 0)
 		default:
 			iNdEx = preIndex
 			skippy, err := protohelpers.Skip(dAtA[iNdEx:])
@@ -21764,6 +21840,46 @@ func (m *AtomicRenameEntryRequest) UnmarshalVT(dAtA []byte) error {
 			}
 			m.LockToken = string(dAtA[iNdEx:postIndex])
 			iNdEx = postIndex
+		case 10:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field RefuseObjectLocked", wireType)
+			}
+			var v int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.RefuseObjectLocked = bool(v != 0)
+		case 11:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field FailIfSourceIsDirectory", wireType)
+			}
+			var v int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.FailIfSourceIsDirectory = bool(v != 0)
 		default:
 			iNdEx = preIndex
 			skippy, err := protohelpers.Skip(dAtA[iNdEx:])
@@ -28125,6 +28241,26 @@ func (m *FilerConf_PathConf) UnmarshalVT(dAtA []byte) error {
 				}
 			}
 			m.FilerCopies = &v
+		case 18:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field ReadOnlyLocked", wireType)
+			}
+			var v int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.ReadOnlyLocked = bool(v != 0)
 		default:
 			iNdEx = preIndex
 			skippy, err := protohelpers.Skip(dAtA[iNdEx:])

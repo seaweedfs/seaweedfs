@@ -16,28 +16,30 @@ import (
 // that reads or builds one of them and also writes an entry is a catalog
 // writer.
 var catalogKeyNames = map[string]bool{
-	"ExtendedKeyMetadata":          true,
-	"ExtendedKeyMetadataVersion":   true,
-	"ExtendedKeyPolicy":            true,
-	"ExtendedKeyTags":              true,
-	"ExtendedKeyMaintenance":       true,
-	"ExtendedKeyMaintenanceStatus": true,
-	"ExtendedKeyEntryType":         true,
-	"ExtendedKeyDeleting":          true,
-	"ExtendedKeyMoving":            true,
-	"ExtendedKeyIngest":            true,
-	"ExtendedKeyTopicDetached":     true,
-	"ExtS3TablesPrefix":            true,
-	"SnapshotExtended":             true,
-	"snapshotExtended":             true,
-	"s3tablesExtendedKeys":         true,
-	"catalogRecordKeys":            true,
-	"renamedTableAttributes":       true,
+	"ExtendedKeyMetadata":            true,
+	"ExtendedKeyMetadataVersion":     true,
+	"ExtendedKeyPolicy":              true,
+	"ExtendedKeyTags":                true,
+	"ExtendedKeyMaintenance":         true,
+	"ExtendedKeyMaintenanceStatus":   true,
+	"ExtendedKeyEntryType":           true,
+	"ExtendedKeyDeleting":            true,
+	"ExtendedKeyMoving":              true,
+	"ExtendedKeyIngest":              true,
+	"ExtendedKeyTopicDetached":       true,
+	"ExtendedKeyCompactionKeyRanges": true,
+	"ExtS3TablesPrefix":              true,
+	"SnapshotExtended":               true,
+	"snapshotExtended":               true,
+	"s3tablesExtendedKeys":           true,
+	"catalogRecordKeys":              true,
+	"renamedTableAttributes":         true,
 }
 
 // entryWriteCalls are the filer calls that store an entry's attributes.
 var entryWriteCalls = map[string]bool{
 	"UpdateEntry":              true,
+	"MutateEntry":              true,
 	"CreateEntry":              true,
 	"CreateEntryWithResponse":  true,
 	"ObjectTransaction":        true,
@@ -49,7 +51,6 @@ var entryWriteCalls = map[string]bool{
 // attribute and write an entry: writers of table bucket entries, which carry
 // no table lock.
 var allowedCatalogWriters = map[string]string{
-	"weed/s3api/s3vectors/handlers.go:Server.mutateVectorPolicy":             "writes the table bucket entry",
 	"weed/admin/dash/s3tables_management.go:AdminServer.SetTableBucketOwner": "writes the table bucket entry",
 }
 

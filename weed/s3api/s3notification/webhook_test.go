@@ -22,6 +22,7 @@ type webhookServer struct {
 	*httptest.Server
 	mu       sync.Mutex
 	status   int
+	refuse   func(body string) int // the status for a body, 0 to take it
 	bodies   []string
 	auth     []string
 	received int
@@ -35,6 +36,9 @@ func newWebhookServer(t *testing.T) *webhookServer {
 		s.mu.Lock()
 		s.received++
 		status := s.status
+		if s.refuse != nil && s.refuse(string(body)) != 0 {
+			status = s.refuse(string(body))
+		}
 		if status/100 == 2 {
 			s.bodies = append(s.bodies, string(body))
 			s.auth = append(s.auth, r.Header.Get("Authorization"))

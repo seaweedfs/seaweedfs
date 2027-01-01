@@ -120,10 +120,17 @@ func (v *sbVolume) mustWrite(lba uint32, data []byte) {
 	}
 }
 
+func (v *sbVolume) flush() error {
+	if err := v.h.Handle(context.Background(), nvme.IOCommand{Opcode: 0x00, NSID: 1}).AsError(); err != nil {
+		return fmt.Errorf("flush: %w", err)
+	}
+	return nil
+}
+
 func (v *sbVolume) mustFlush() {
 	v.t.Helper()
-	if err := v.h.Handle(context.Background(), nvme.IOCommand{Opcode: 0x00, NSID: 1}).AsError(); err != nil {
-		v.t.Fatalf("flush: %v", err)
+	if err := v.flush(); err != nil {
+		v.t.Fatal(err)
 	}
 }
 

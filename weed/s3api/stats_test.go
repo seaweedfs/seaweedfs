@@ -45,6 +45,21 @@ func TestTrackAuditFallbackForDirectWriteHeader(t *testing.T) {
 	}
 }
 
+// The name of a bucket in a request can be any bytes, a metric label cannot.
+func TestTrackABucketNameThatIsNotUTF8(t *testing.T) {
+	r := mux.SetURLVars(httptest.NewRequest(http.MethodGet, "/%FF/object", nil), map[string]string{"bucket": "\xff"})
+	r = s3err.EnsureAuditTracking(r)
+	w := httptest.NewRecorder()
+	counter := stats_collect.S3RequestCounter.WithLabelValues("GET", "404", "")
+	before := testutil.ToFloat64(counter)
+	track(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNotFound) }, "GET")(w, r)
+	if w.Code != http.StatusNotFound {
+		t.Errorf("status = %d, want 404", w.Code)
+	}
+	assert.Equal(t, before+1, testutil.ToFloat64(counter), "the request is counted without its bucket")
+	assert.True(t, s3err.AuditAlreadyLogged(r), "the request is in the audit log")
+}
+
 // TestTrackAuditSkipsFallbackWhenHandlerEmits guards against double logging:
 // handlers that already call PostLog (e.g. via writeSuccessResponseXML or
 // WriteErrorResponse) flip the audit flag, and track must observe that and
