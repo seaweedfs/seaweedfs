@@ -381,8 +381,10 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 
 	// If collection exists but bucket directory doesn't, this is an inconsistent state
 	// that can occur when a previous bucket deletion partially completed (collection
-	// deletion failed but directory deletion succeeded, or volumes were recreated).
-	// Recover by proceeding to create the missing bucket directory.
+	// deletion failed but directory deletion succeeded, or volumes were recreated),
+	// or another client uses a collection of that name.
+	// Proceed to create the missing bucket directory. The filer keeps the collection
+	// when this bucket is deleted.
 	if collectionExists {
 		glog.Warningf("PutBucketHandler: collection exists but bucket directory missing for %s, recovering by creating bucket directory", bucket)
 	}
