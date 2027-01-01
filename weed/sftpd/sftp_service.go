@@ -16,6 +16,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
 	"github.com/seaweedfs/seaweedfs/weed/security/user"
 	"github.com/seaweedfs/seaweedfs/weed/sftpd/auth"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"golang.org/x/crypto/ssh"
 	"google.golang.org/grpc"
 )
@@ -100,13 +101,10 @@ func (s *SFTPService) Serve(listener net.Listener) error {
 
 	glog.V(0).Infof("Starting Seaweed SFTP service on %s", listener.Addr().String())
 
-	for {
-		conn, err := listener.Accept()
-		if err != nil {
-			return fmt.Errorf("failed to accept incoming connection: %w", err)
-		}
+	err = util.AcceptEach(listener, func(conn net.Conn) {
 		go s.handleSSHConnection(conn, sshConfig)
-	}
+	})
+	return fmt.Errorf("failed to accept incoming connection: %w", err)
 }
 
 // buildSSHConfig creates the SSH server configuration with proper authentication.

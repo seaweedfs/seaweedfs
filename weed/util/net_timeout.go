@@ -51,6 +51,28 @@ func (l *Listener) Accept() (net.Conn, error) {
 	return tc, nil
 }
 
+// AcceptEach passes every connection to handle until the listener is closed. It
+// waits and goes on after any other error, as net/http does: they pass, like a
+// lack of file descriptors.
+func AcceptEach(l net.Listener, handle func(net.Conn)) error {
+	var wait time.Duration
+	for {
+		conn, err := l.Accept()
+		if err == nil {
+			wait = 0
+			handle(conn)
+			continue
+		}
+		if errors.Is(err, net.ErrClosed) {
+			return err
+		}
+		wait = min(max(2*wait, 5*time.Millisecond), time.Second)
+		// not as an error: glog could need a descriptor for the file of that level
+		glog.V(0).Infof("accept on %s: %v; next try in %v", l.Addr(), err, wait)
+		time.Sleep(wait)
+	}
+}
+
 // Conn wraps a net.Conn and implements a "no activity timeout".
 // Any activity (read or write) resets the deadline, so the connection
 // only times out when there's no activity in either direction.

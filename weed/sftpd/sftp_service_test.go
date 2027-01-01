@@ -3,10 +3,14 @@ package sftpd
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/pem"
+	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -128,5 +132,73 @@ func TestHandleSSHConnectionUsesPrincipal(t *testing.T) {
 	}
 	if !strings.HasPrefix(string(out), "abcd  /sum") {
 		t.Fatalf("md5sum output = %q, want prefix %q", string(out), "abcd  /sum")
+	}
+}
+
+// failingListener fails its first accepts.
+type failingListener struct {
+	net.Listener
+	errs []error
+}
+
+func (l *failingListener) Accept() (net.Conn, error) {
+	if len(l.errs) > 0 {
+		err := l.errs[0]
+		l.errs = l.errs[1:]
+		return nil, &net.OpError{Op: "accept", Net: "tcp", Err: os.NewSyscallError("accept4", err)}
+	}
+	return l.Listener.Accept()
+}
+
+func TestServeGoesOnAfterFailedAccepts(t *testing.T) {
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, err := ssh.MarshalPrivateKey(key, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyFile := filepath.Join(t.TempDir(), "key")
+	if err := os.WriteFile(keyFile, pem.EncodeToMemory(block), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := auth.NewManager(nil, []string{"password"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := &SFTPService{options: SFTPServiceOptions{SshPrivateKey: keyFile, LoginGraceTime: time.Minute}, authManager: mgr}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	served := make(chan error, 1)
+	go func() {
+		served <- svc.Serve(&failingListener{ln, []error{syscall.EMFILE, syscall.ENFILE, syscall.ENOMEM}})
+	}()
+
+	banner := make(chan error, 1)
+	go func() {
+		conn, err := net.Dial("tcp", ln.Addr().String())
+		if err == nil {
+			_, err = io.ReadFull(conn, make([]byte, len("SSH-2.0-")))
+			conn.Close()
+		}
+		banner <- err
+	}()
+	select {
+	case err := <-served:
+		t.Fatalf("Serve ended: %v", err)
+	case err := <-banner:
+		if err != nil {
+			t.Fatalf("read the banner: %v", err)
+		}
+	}
+
+	ln.Close()
+	if err := <-served; !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("Serve ended with %v once the listener was closed", err)
 	}
 }

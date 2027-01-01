@@ -777,8 +777,8 @@ func TestPostPolicyBucketHandler_AuthDisabledSkipsSignature(t *testing.T) {
 
 	now := time.Now().UTC()
 	credential := fmt.Sprintf("ANYKEY/%s/us-east-1/s3/aws4_request", now.Format(yyyymmdd))
-	policyJSON := fmt.Sprintf(`{"expiration":"%s","conditions":[["eq","$key","required.txt"]]}`,
-		now.Add(time.Hour).Format("2006-01-02T15:04:05.000Z"))
+	policyJSON := fmt.Sprintf(`{"expiration":"%s","conditions":[{"bucket":"%s"},["eq","$key","required.txt"]]}`,
+		now.Add(time.Hour).Format("2006-01-02T15:04:05.000Z"), testBucket)
 
 	var buf bytes.Buffer
 	writer := multipart.NewWriter(&buf)

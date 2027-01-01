@@ -189,6 +189,7 @@ func (s *Server) Auth(handler http.HandlerFunc) http.HandlerFunc {
 		body := s.bodies.Wrap(w, r, client)
 		defer body.Release()
 		r = r.WithContext(s3_constants.SetRequestBodyLimitInContext(r.Context(), maxRequestBodyBytes))
+		handler := s3tables.AbortWhenIdentityGone(s.authenticator, handler)
 		identity, identityObj, errCode := s.authenticator.AuthenticateRequest(r)
 		if body.TimedOut() {
 			writeError(w, http.StatusRequestTimeout, "RequestTimeout", errRequestBodyTimeout.Error())

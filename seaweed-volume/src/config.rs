@@ -32,6 +32,14 @@ fn parse_common_names(value: &str) -> Vec<String> {
         .collect()
 }
 
+/// Blank entries are left to the guard: a list of nothing else is not an empty one.
+fn parse_white_list(value: &str) -> Vec<String> {
+    if value.is_empty() {
+        return vec![];
+    }
+    value.split(',').map(|s| s.trim().to_string()).collect()
+}
+
 /// Whether a setting is on, in the spellings viper's GetBool takes.
 fn is_true(value: &str) -> bool {
     matches!(value, "1" | "t" | "T" | "true" | "TRUE" | "True")
@@ -356,6 +364,8 @@ pub struct VolumeServerConfig {
     pub disk_types: Vec<String>,
     pub idx_folder: String,
     pub white_list: Vec<String>,
+    /// The entries of --whiteList alone, which a reload starts from.
+    pub cli_white_list: Vec<String>,
     pub fix_jpg_orientation: bool,
     pub read_mode: ReadMode,
     pub dat_read_mode: DatReadMode,
@@ -1100,13 +1110,9 @@ fn resolve_config_with_env(cli: Cli, env: EnvLookup<'_>) -> VolumeServerConfig {
     let fips_setting = resolve_fips_setting_with_env(&cli.security_file, &sec, env);
 
     // Parse whitelist: merge CLI --whiteList with guard.white_list from security.toml
-    let mut white_list: Vec<String> = cli
-        .white_list
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-    white_list.extend(sec.guard_white_list.iter().cloned());
+    let cli_white_list = parse_white_list(&cli.white_list);
+    let mut white_list = cli_white_list.clone();
+    white_list.extend(sec.guard_white_list.iter().flatten().cloned());
 
     VolumeServerConfig {
         port: cli.port,
@@ -1130,6 +1136,7 @@ fn resolve_config_with_env(cli: Cli, env: EnvLookup<'_>) -> VolumeServerConfig {
         disk_types,
         idx_folder: cli.dir_idx,
         white_list,
+        cli_white_list,
         fix_jpg_orientation: cli.fix_jpg_orientation,
         read_mode,
         dat_read_mode,
@@ -1233,8 +1240,8 @@ pub struct SecurityConfig {
     /// use them; they are read so strict mode refuses a short one, as every Go
     /// process that reads the same security.toml does.
     pub filer_jwt_keys: Vec<(&'static str, Vec<u8>)>,
-    /// IPs from [guard] white_list in security.toml
-    pub guard_white_list: Vec<String>,
+    /// IPs from [guard] white_list in security.toml, None when it is not set
+    pub guard_white_list: Option<Vec<String>>,
     /// `[fips] mode` as the file sets it, read like every other key here;
     /// `WEED_FIPS_MODE` is applied by `seaweed_common::fips::resolve`.
     pub fips_mode: Option<String>,
@@ -1356,11 +1363,9 @@ fn parse_security_config_with_env(path: &str, env: EnvLookup<'_>) -> SecurityCon
         }
     };
 
-    let table = lowercase_keys(
-        content
-            .parse::<toml::Table>()
-            .unwrap_or_else(|_| lenient_toml_table(&content)),
-    );
+    let parsed = content.parse::<toml::Table>();
+    let valid = parsed.is_ok();
+    let table = lowercase_keys(parsed.unwrap_or_else(|_| lenient_toml_table(&content)));
     let setting = |name: &str| toml_setting(&table, name);
     let text = |name: &str| setting(name).unwrap_or_default();
     let flag = |name: &str| {
@@ -1415,11 +1420,12 @@ fn parse_security_config_with_env(path: &str, env: EnvLookup<'_>) -> SecurityCon
             max_version: text("tls.max_version"),
             cipher_suites: text("tls.cipher_suites"),
         },
-        guard_white_list: text("guard.white_list")
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect(),
+        // An empty one admits everyone, which a broken file does not ask for.
+        guard_white_list: match toml_entry(&table, &["guard", "white_list"]) {
+            Some(toml::Value::Array(list)) => Some(list.iter().map(toml_text).collect()),
+            _ => setting("guard.white_list").map(|list| parse_white_list(&list)),
+        }
+        .filter(|list| valid || !list.is_empty()),
         access_ui: flag("access.ui"),
         fips_mode: toml_entry(&table, &["fips", "mode"]).map(toml_text),
         ..SecurityConfig::default()
@@ -1740,11 +1746,7 @@ fn apply_env_overrides(cfg: &mut SecurityConfig, env: EnvLookup<'_>) {
         cfg.tls_policy.cipher_suites = v;
     }
     if let Some(v) = env_string(env, "WEED_GUARD_WHITE_LIST") {
-        cfg.guard_white_list = v
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
+        cfg.guard_white_list = Some(parse_white_list(&v));
     }
     if let Some(v) = env_string(env, "WEED_ACCESS_UI") {
         cfg.access_ui = is_true(&v);
@@ -3188,12 +3190,26 @@ key = "file-secret"
     }
 
     #[test]
+    fn test_resolve_config_keeps_the_cli_white_list_apart() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let path = tmp.path().to_str().unwrap();
+        std::fs::write(path, "[guard]\nwhite_list = \"10.0.0.2\"\n").unwrap();
+        let cli = Cli::parse_from(["bin", "--whiteList", "10.0.0.1", "--securityFile", path]);
+        let cfg = resolve_config_with_env(cli, &|_| None);
+        assert_eq!(cfg.white_list, vec!["10.0.0.1", "10.0.0.2"]);
+        assert_eq!(cfg.cli_white_list, vec!["10.0.0.1"]);
+    }
+
+    #[test]
     fn test_env_override_guard_white_list() {
         // No file path, so the search reads the working directory.
         let _guard = process_state_lock();
         let env = fake_env(&[("WEED_GUARD_WHITE_LIST", "10.0.0.0/8, 192.168.1.0/24")]);
         let cfg = parse_security_config_with_env("", &env);
-        assert_eq!(cfg.guard_white_list, vec!["10.0.0.0/8", "192.168.1.0/24"]);
+        assert_eq!(
+            cfg.guard_white_list.unwrap(),
+            vec!["10.0.0.0/8", "192.168.1.0/24"]
+        );
     }
 
     #[test]

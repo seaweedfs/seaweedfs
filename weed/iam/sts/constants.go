@@ -104,6 +104,13 @@ var (
 
 	// ErrTypedMissingClaims indicates that required claims are missing from the token
 	ErrTypedMissingClaims = errors.New("missing required claims")
+
+	// ErrTypedRoleAssumptionDenied refuses a role to a caller whose token is valid,
+	// whether the role exists or not
+	ErrTypedRoleAssumptionDenied = errors.New("role assumption denied")
+
+	// ErrTypedInternal is a failure of the server, such as of its role store
+	ErrTypedInternal = errors.New("internal error")
 )
 
 // JWT Claims

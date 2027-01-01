@@ -13,6 +13,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 )
 
 type mockCredentialValidator struct {
@@ -365,5 +366,17 @@ func TestAuthNoBearerStillUsesS3Authenticator(t *testing.T) {
 	}
 	if rec.Code != http.StatusOK || !handlerCalled {
 		t.Fatalf("status = %d, handler called = %v", rec.Code, handlerCalled)
+	}
+}
+
+func TestBearerTokenLengthLimit(t *testing.T) {
+	long, err := mintToken(strings.Repeat("u", security.MaxTokenLength), "AKID123", "secret456", 3600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodGet, "/v1/namespace/list", nil)
+	r.Header.Set("Authorization", "Bearer "+long)
+	if _, _, ok := newTestServerWithOAuth().authenticateBearer(r); ok {
+		t.Error("a bearer token over the limit is accepted")
 	}
 }

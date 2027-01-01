@@ -182,20 +182,9 @@ func (s *Server) Start() error {
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		for {
-			conn, err := s.ln.Accept()
-			if err != nil {
-				select {
-				case <-s.ctx.Done():
-					return
-				default:
-					return
-				}
-			}
+		_ = util.AcceptEach(s.ln, func(conn net.Conn) {
 			// Simple accept log to trace client connections (useful for JoinGroup debugging)
-			if conn != nil {
-				glog.V(1).Infof("accepted conn %s -> %s", conn.RemoteAddr(), conn.LocalAddr())
-			}
+			glog.V(1).Infof("accepted conn %s -> %s", conn.RemoteAddr(), conn.LocalAddr())
 			s.wg.Add(1)
 			go func(c net.Conn) {
 				defer s.wg.Done()
@@ -209,7 +198,7 @@ func (s *Server) Start() error {
 					glog.V(1).Infof("handle conn %v: %v", c.RemoteAddr(), err)
 				}
 			}(conn)
-		}
+		})
 	}()
 	return nil
 }
