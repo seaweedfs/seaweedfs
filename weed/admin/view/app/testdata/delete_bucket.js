@@ -32,8 +32,10 @@ vm.runInThisContext(script);
 confirmDeleteBucket('b');
 (async () => {
     await deleteBucket();
-    if (confirm && onConfirm) await onConfirm();
+    // The dialog is hidden while the request to remove the permissions is under way.
+    const removal = confirm && onConfirm?.();
     hidden.globalConfirmModal?.();
+    await removal;
     hidden.globalAlertModal?.();
     process.stdout.write(JSON.stringify({ requests, shown, reloads }));
 })();
