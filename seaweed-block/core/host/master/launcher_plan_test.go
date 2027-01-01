@@ -386,6 +386,44 @@ func TestAVolumeWithoutAPlanKeepsItsPorts(t *testing.T) {
 	}
 }
 
+// A server that left can have the name of the node of another one as its id. The
+// volume of that one keeps the addresses of its own server.
+func TestAServerThatLeftGivesNoAddressesToOthers(t *testing.T) {
+	for name, v := range map[string]lifecycle.PlacementSlotIntent{
+		"without addresses": {ServerID: "m02", PoolID: "default", Source: lifecycle.PlacementSourceBlankPool},
+		"of another host": {ServerID: "m02", PoolID: "default", ReplicaID: "r1", Source: lifecycle.PlacementSourceExistingReplica,
+			DataAddr: "10.0.0.9:9201", CtrlAddr: "10.0.0.9:9101", ISCSIListenPort: 3260, NVMeListenPort: 4420},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newTestMaster(t, t.TempDir())
+			defer closeTestMaster(t, h)
+			stores := h.Lifecycle()
+			if _, err := stores.Nodes.RegisterNode(lifecycle.NodeRegistration{
+				ServerID: "m02-r1", DataAddr: "10.0.0.2:9201", CtrlAddr: "10.0.0.2:9101",
+				Labels: map[string]string{lifecycle.KubernetesNodeNameLabel: "m02"},
+				Pools:  []lifecycle.StoragePool{{PoolID: "default", TotalBytes: 1 << 30, FreeBytes: 1 << 30, BlockSize: 4096}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for volumeID, slot := range map[string]lifecycle.PlacementSlotIntent{"v": v, "w": {ServerID: "m02-r1", PoolID: "default", Source: lifecycle.PlacementSourceBlankPool}} {
+				if _, err := stores.Volumes.CreateVolume(lifecycle.VolumeSpec{VolumeID: volumeID, SizeBytes: 1 << 20, ReplicationFactor: 1}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := stores.Placements.ApplyPlan(placementPlanFromIntent(lifecycle.PlacementIntent{VolumeID: volumeID, DesiredRF: 1, Slots: []lifecycle.PlacementSlotIntent{slot}})); err != nil {
+					t.Fatal(err)
+				}
+			}
+			result, err := h.RunLifecycleWorkloadPlanTick(lifecycle.WorkloadPlanConfig{})
+			if err != nil || len(result.Plans) != 1 {
+				t.Fatalf("plans %+v, %v", result.Plans, err)
+			}
+			if w := result.Plans[0].Replicas[0]; w.DataAddr != "10.0.0.2:9201" || w.CtrlAddr != "10.0.0.2:9101" {
+				t.Fatalf("w listens at %q and %q", w.DataAddr, w.CtrlAddr)
+			}
+		})
+	}
+}
+
 func TestMountedFailover_WorkloadPlanAllocatesPortsByKubernetesNode(t *testing.T) {
 	h := newTestMaster(t, t.TempDir())
 	defer closeTestMaster(t, h)

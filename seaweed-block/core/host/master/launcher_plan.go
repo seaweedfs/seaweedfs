@@ -86,7 +86,8 @@ func (h *Host) RunLifecycleWorkloadPlanTick(cfg lifecycle.WorkloadPlanConfig) (L
 
 // withGoneServers adds the servers of the placement that left the inventory. The
 // pods use the network of their node, so one with the address of a server that is
-// left was on the same node.
+// left was on the same node. One without such a server gets a node of its own, as
+// its id can be the name of another server's node.
 func withGoneServers(nodes []lifecycle.NodeRegistration, placement lifecycle.PlacementIntent) []lifecycle.NodeRegistration {
 	known := make(map[string]bool)
 	byHost := make(map[string]lifecycle.NodeRegistration)
@@ -103,7 +104,7 @@ func withGoneServers(nodes []lifecycle.NodeRegistration, placement lifecycle.Pla
 		if known[slot.ServerID] {
 			continue
 		}
-		var gone lifecycle.NodeRegistration
+		gone := lifecycle.NodeRegistration{Labels: map[string]string{lifecycle.KubernetesNodeNameLabel: "gone:" + slot.ServerID}}
 		for _, addr := range []string{slot.CtrlAddr, slot.DataAddr} {
 			if host, _, err := net.SplitHostPort(addr); err == nil {
 				if node, ok := byHost[host]; ok {
@@ -111,7 +112,7 @@ func withGoneServers(nodes []lifecycle.NodeRegistration, placement lifecycle.Pla
 				}
 			}
 		}
-		if gone.ServerID != "" && gone.Labels[lifecycle.KubernetesNodeNameLabel] == "" {
+		if gone.Labels[lifecycle.KubernetesNodeNameLabel] == "" {
 			gone.Labels = map[string]string{lifecycle.KubernetesNodeNameLabel: gone.ServerID}
 		}
 		gone.ServerID = slot.ServerID
