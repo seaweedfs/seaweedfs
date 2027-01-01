@@ -224,6 +224,7 @@ func TestIsValidPathSegment(t *testing.T) {
 		{"dir/value", false},
 		{"dir\\value", false},
 		{"nul\x00value", false},
+		{"not\xffutf8", false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.input, func(t *testing.T) {

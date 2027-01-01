@@ -2,6 +2,7 @@ package needle
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -119,7 +120,9 @@ func CreateNeedleFromRequest(r *http.Request, fixJpgOrientation bool, sizeLimit 
 	}
 
 	if fixJpgOrientation && isJpeg(pu.FileName, pu.MimeType) {
-		n.Data = images.FixJpgOrientation(n.Data)
+		if n.Data, e = images.FixJpgOrientation(r.Context(), n.Data); e != nil {
+			return
+		}
 	}
 
 	n.Checksum = NewCRC(n.Data)
@@ -139,7 +142,7 @@ func isJpeg(fileName, mimeType string) bool {
 
 // Decompress replaces gzipped data with the bytes it holds, at most sizeLimit
 // of them, and fixes the orientation that could not be read before.
-func (n *Needle) Decompress(fixJpgOrientation bool, sizeLimit int64) error {
+func (n *Needle) Decompress(ctx context.Context, fixJpgOrientation bool, sizeLimit int64) error {
 	reader, err := util.NewGzipReader(bytes.NewReader(n.Data), sizeLimit+1)
 	if err != nil {
 		return fmt.Errorf("decompress needle %s: %w", n.Id, err)
@@ -155,7 +158,9 @@ func (n *Needle) Decompress(fixJpgOrientation bool, sizeLimit int64) error {
 	}
 	n.Data = data.Bytes()
 	if fixJpgOrientation && isJpeg(string(n.Name), string(n.Mime)) {
-		n.Data = images.FixJpgOrientation(n.Data)
+		if n.Data, err = images.FixJpgOrientation(ctx, n.Data); err != nil {
+			return fmt.Errorf("decompress needle %s: %w", n.Id, err)
+		}
 	}
 	n.Checksum = NewCRC(n.Data)
 	n.Flags &^= FlagIsCompressed

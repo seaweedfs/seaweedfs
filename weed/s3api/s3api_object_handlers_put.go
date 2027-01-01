@@ -46,6 +46,7 @@ import (
 // Object lock validation errors
 var (
 	ErrObjectLockVersioningRequired          = errors.New("object lock headers can only be used on buckets with Object Lock enabled")
+	ErrObjectLockInQuery                     = errors.New("object lock parameters in the query need a presigned request of signature V4")
 	ErrInvalidObjectLockMode                 = errors.New("invalid object lock mode")
 	ErrInvalidLegalHoldStatus                = errors.New("invalid legal hold status")
 	ErrInvalidRetentionDateFormat            = errors.New("invalid retention until date format")
@@ -915,7 +916,8 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		glog.V(4).Infof("putToFiler: no explicit encryption detected, checking for bucket default encryption")
 
 		// Apply bucket default encryption and get the result
-		encryptionResult, applyErr := s3a.applyBucketDefaultEncryption(bucket, r, dataReader)
+		_, requestObject := s3_constants.GetBucketAndObject(r)
+		encryptionResult, applyErr := s3a.applyBucketDefaultEncryption(bucket, requestObject, dataReader)
 		if applyErr != nil {
 			glog.Errorf("Failed to apply bucket default encryption: %v", applyErr)
 			return "", MapKMSErrorToS3Error(applyErr), SSEResponseMetadata{}
@@ -1132,16 +1134,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		case sseKMSKey != nil:
 			// SSE-KMS: Create per-chunk metadata with chunk-specific offsets
 			// Each chunk needs its own metadata with ChunkOffset set for proper IV calculation during decryption
-			// Create a copy of the SSE-KMS key with chunk-specific offset
-			chunkSSEKey := &SSEKMSKey{
-				KeyID:             sseKMSKey.KeyID,
-				EncryptedDataKey:  sseKMSKey.EncryptedDataKey,
-				EncryptionContext: sseKMSKey.EncryptionContext,
-				BucketKeyEnabled:  sseKMSKey.BucketKeyEnabled,
-				IV:                sseKMSKey.IV,
-				ChunkOffset:       chunk.Offset, // Set chunk-specific offset for IV calculation
-				KeyCommitment:     sseKMSKey.KeyCommitment,
-			}
+			chunkSSEKey := s3_sse.SSEKMSChunkKey(sseKMSKey, chunk.Offset)
 
 			// Serialize per-chunk metadata
 			if serErr := s3_sse.StampChunkSSEKMS(chunk, chunkSSEKey); serErr != nil {
@@ -3014,7 +3007,7 @@ func (s3a *S3ApiServer) extractObjectLockMetadataFromRequest(r *http.Request, en
 // This implements AWS S3 behavior where bucket default encryption automatically applies to new objects
 // when no explicit encryption headers are provided in the upload request.
 // Returns the modified dataReader and encryption keys instead of using pointer parameters for better code clarity.
-func (s3a *S3ApiServer) applyBucketDefaultEncryption(bucket string, r *http.Request, dataReader io.Reader) (*BucketDefaultEncryptionResult, error) {
+func (s3a *S3ApiServer) applyBucketDefaultEncryption(bucket, object string, dataReader io.Reader) (*BucketDefaultEncryptionResult, error) {
 	// Check if bucket has default encryption configured
 	encryptionConfig, err := s3a.GetBucketEncryptionConfig(bucket)
 	if err != nil {
@@ -3045,7 +3038,7 @@ func (s3a *S3ApiServer) applyBucketDefaultEncryption(bucket string, r *http.Requ
 
 	case EncryptionTypeKMS:
 		// Apply SSE-KMS encryption
-		return s3a.applySSEKMSDefaultEncryption(bucket, r, dataReader, encryptionConfig)
+		return s3a.applySSEKMSDefaultEncryption(bucket, object, dataReader, encryptionConfig)
 
 	default:
 		return nil, fmt.Errorf("unsupported default encryption algorithm: %s", encryptionConfig.SseAlgorithm)
@@ -3081,15 +3074,13 @@ func (s3a *S3ApiServer) applySSES3DefaultEncryption(dataReader io.Reader) (*Buck
 }
 
 // applySSEKMSDefaultEncryption applies SSE-KMS encryption as bucket default
-func (s3a *S3ApiServer) applySSEKMSDefaultEncryption(bucket string, r *http.Request, dataReader io.Reader, encryptionConfig *s3_pb.EncryptionConfiguration) (*BucketDefaultEncryptionResult, error) {
+func (s3a *S3ApiServer) applySSEKMSDefaultEncryption(bucket, object string, dataReader io.Reader, encryptionConfig *s3_pb.EncryptionConfiguration) (*BucketDefaultEncryptionResult, error) {
 	keyID := sseKMSKeyIDOrDefault(encryptionConfig.KmsKeyId)
 
 	// Check if bucket key is enabled in configuration
 	bucketKeyEnabled := encryptionConfig.BucketKeyEnabled
 
 	// Build encryption context for KMS
-	// Use bucket parameter passed to function (not from request parsing)
-	_, object := s3_constants.GetBucketAndObject(r)
 	encryptionContext := BuildEncryptionContext(bucket, object, bucketKeyEnabled)
 
 	// Create SSE-KMS encrypted reader
@@ -3194,6 +3185,10 @@ func (s3a *S3ApiServer) checkObjectLockHeaderPermission(r *http.Request, bucket,
 // validateObjectLockHeaders validates object lock headers in PUT requests
 // objectLockEnabled should be true only if the bucket has Object Lock configured
 func (s3a *S3ApiServer) validateObjectLockHeaders(r *http.Request, bucket, object string, objectLockEnabled bool) error {
+	if onlyInQuery(r, s3_constants.AmzObjectLockMode, s3_constants.AmzObjectLockRetainUntilDate, s3_constants.AmzObjectLockLegalHold) {
+		return ErrObjectLockInQuery
+	}
+
 	// Extract object lock headers from request
 	mode := r.Header.Get(s3_constants.AmzObjectLockMode)
 	retainUntilDateStr := r.Header.Get(s3_constants.AmzObjectLockRetainUntilDate)
@@ -3273,6 +3268,8 @@ func mapValidationErrorToS3Error(err error) s3err.ErrorCode {
 	case errors.Is(err, ErrObjectLockVersioningRequired):
 		// For object lock operations on non-versioned buckets, return InvalidRequest
 		// This matches the test expectations
+		return s3err.ErrInvalidRequest
+	case errors.Is(err, ErrObjectLockInQuery):
 		return s3err.ErrInvalidRequest
 	case errors.Is(err, ErrInvalidObjectLockMode):
 		// For invalid object lock mode, return InvalidRequest

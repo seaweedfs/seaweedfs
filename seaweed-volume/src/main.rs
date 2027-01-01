@@ -64,6 +64,14 @@ fn main() {
     let config = config::parse_cli();
     install_crypto_provider_for_fips_mode(&config);
     check_jwt_keys_for_fips_mode(&config);
+    if !config.invalid_settings.is_empty() {
+        error!(
+            "{} in {} has to be text, or a list of text where a list is taken",
+            config.invalid_settings.join(", "),
+            config.security_file_name
+        );
+        std::process::exit(1);
+    }
     seaweed_volume::server::server_stats::init_process_start();
     #[cfg(unix)]
     let cpu_profile = match CpuProfileSession::start(&config) {

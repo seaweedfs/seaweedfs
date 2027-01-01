@@ -1334,7 +1334,7 @@ func (s3a *S3ApiServer) registerRouter(router *mux.Router) (mounted []*mux.Route
 		// buckets with query
 
 		// DeleteMultipleObjects
-		bucket.Methods(http.MethodPost).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.DeleteMultipleObjectsHandler, ACTION_WRITE)), "DELETE")).Queries("delete", "")
+		bucket.Methods(http.MethodPost).HandlerFunc(track(s3a.iam.Auth(s3a.cb.LimitBeforeAuth(s3a.DeleteMultipleObjectsHandler, ACTION_WRITE)), "DELETE")).Queries("delete", "")
 
 		// GetBucketACL
 		bucket.Methods(http.MethodGet).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.GetBucketAclHandler, ACTION_READ_ACP)), "GET")).Queries("acl", "")
@@ -1456,7 +1456,7 @@ func (s3a *S3ApiServer) registerRouter(router *mux.Router) (mounted []*mux.Route
 		// raw buckets
 
 		// PostPolicy
-		bucket.Methods(http.MethodPost).HeadersRegexp("Content-Type", "multipart/form-data*").HandlerFunc(track(s3a.iam.AuthPostPolicy(s3a.cb.LimitObjectData(s3a.PostPolicyBucketHandler, ACTION_WRITE, memoryPressureWrite)), "POST"))
+		bucket.Methods(http.MethodPost).HeadersRegexp("Content-Type", "multipart/form-data*").HandlerFunc(track(s3a.iam.AuthPostPolicy(s3a.PostPolicyBucketHandler, ACTION_WRITE), "POST"))
 
 		// HeadBucket
 		bucket.Methods(http.MethodHead).HandlerFunc(track(s3a.AuthWithPublicRead(func(w http.ResponseWriter, r *http.Request) {
@@ -1587,12 +1587,17 @@ func (s3a *S3ApiServer) applySTSSigningKeys() {
 	if s == nil || s.Config == nil || !s.Config.SigningKeyIsDefault {
 		return
 	}
-	signingKey, previousKey := s3a.filerGuard.VerificationKeys(true)
-	if len(signingKey) == 0 {
+	filerKey, previousKey := s3a.filerGuard.VerificationKeys(true)
+	signingKey, source, err := defaultSTSSigningKey(filerKey, func() string { return string(s3a.filerClient.GetCurrentFiler()) }, s3a.option.IamConfig == "")
+	if err == nil {
+		err = s.SetSigningKeys(signingKey, previousKey)
+	}
+	if err != nil {
+		glog.Errorf("STS sessions keep the signing key in effect: %v", err)
 		return
 	}
-	if err := s.SetSigningKeys(signingKey, previousKey); err != nil {
-		glog.Errorf("STS sessions keep the signing key in effect, because jwt.filer_signing.key is not usable for them: %v", err)
+	if len(filerKey) > 0 && len(filerKey) < sts.MinSigningKeyLength {
+		glog.Warningf("jwt.filer_signing.key has %d characters and STS sessions need a key of at least %d, so they are signed with %s", len(filerKey), sts.MinSigningKeyLength, source)
 	}
 }
 
@@ -1683,34 +1688,17 @@ func loadIAMManagerFromConfig(configPath string, filerAddressProvider func() str
 	// Apply default signing key if not present in config
 	if iamConfig.STS != nil && len(iamConfig.STS.SigningKey) == 0 {
 		iamConfig.STS.SigningKeyIsDefault = true
-		// 1. Try server-configured signing key (security.toml / CLI)
-		if key := getFilerSigningKey(); key != "" {
-			iamConfig.STS.SigningKey = []byte(key)
-			glog.V(1).Infof("Using default filer signing key for STS service")
-		} else {
-			// 2. Try cluster-wide SSE-S3 Master Key (KEK) from Filer
-			// This ensures zero-config consistency across the cluster
-			if kek := GetSSES3KeyManager().GetMasterKey(); len(kek) > 0 {
-				iamConfig.STS.SigningKey = kek
-				glog.V(1).Infof("Using SSE-S3 Master Key (KEK) for STS service")
-			} else if persistByDefault {
-				// 3. Zero-config: a key shared through the filer
-				key, err := loadOrCreateSTSSigningKey(filerAddressProvider())
-				if err != nil {
-					return nil, fmt.Errorf("no signing key found for STS service and none could be kept on the filer at %s/%s: %w", stsSigningKeyDir, stsSigningKeyName, err)
-				}
-				iamConfig.STS.SigningKey = key
-				glog.V(0).Infof("Using the STS signing key stored on the filer at %s/%s", stsSigningKeyDir, stsSigningKeyName)
-			} else {
-				// 4. Fail if no signing key is available
-				// This ensures consistency across multiple S3 servers and secure operation
-				return nil, fmt.Errorf("no signing key found for STS service; please provide 'signingKey' in IAM config, configure 'jwt.filer_signing.key' in security.toml, or ensure SSE-S3 is initialized")
-			}
+		key, source, err := defaultSTSSigningKey([]byte(getFilerSigningKey()), filerAddressProvider, persistByDefault)
+		if err != nil {
+			return nil, err
 		}
+		iamConfig.STS.SigningKey = key
+		glog.V(1).Infof("STS sessions are signed with %s", source)
 	}
 
 	// Initialize IAM manager
 	iamManager := integration.NewIAMManager()
+	iamManager.SetGrpcDialOption(security.LoadClientTLS(util.GetViper(), "grpc.client"))
 	if err := iamManager.Initialize(iamConfig, filerAddressProvider); err != nil {
 		return nil, fmt.Errorf("failed to initialize IAM manager: %w", err)
 	}
@@ -1848,9 +1836,14 @@ var _ s3tables.SharedPrincipalChecker = (*S3ApiServer)(nil)
 var _ s3tables.ObjectReader = (*S3ApiServer)(nil)
 
 // MayReadObject reports whether the caller a table catalog authenticated on r
-// may get the object over S3.
+// may get the object over S3, with the tags that it has.
 func (s3a *S3ApiServer) MayReadObject(r *http.Request, bucket, object string) bool {
-	return s3a.authorizeCopySource(catalogCallerRequest(r), bucket, object, "") == s3err.ErrNone
+	r = catalogCallerRequest(r)
+	if s3a.authorizeCopySource(r, bucket, object, "") != s3err.ErrNone {
+		return false
+	}
+	r = objectKeyPolicyRequest(r, http.MethodGet, bucket, object, "")
+	return s3a.recheckTagConditionedPolicyWithLookup(r, bucket, object, "", string(ACTION_READ), "MayReadObject") == s3err.ErrNone
 }
 
 // catalogCallerRequest is r for a decision on the caller's own permissions.

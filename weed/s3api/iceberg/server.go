@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	jwt "github.com/golang-jwt/jwt/v5"
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -296,6 +297,14 @@ func (s *Server) authEnabled() bool {
 	return s.authenticator == nil || s.authenticator.AuthEnabled()
 }
 
+// recordTokenExpiration tells a vendor of credentials when the verified token
+// of the request expires.
+func recordTokenExpiration(r *http.Request, expiresAt *jwt.NumericDate) {
+	if expiresAt != nil {
+		s3_constants.RecordCatalogTokenExpiration(r.Context(), expiresAt.Unix())
+	}
+}
+
 func (s *Server) Auth(handler http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		handler := s3tables.AbortWhenIdentityGone(s.authenticator, handler)
@@ -314,6 +323,7 @@ func (s *Server) Auth(handler http.HandlerFunc) http.HandlerFunc {
 		// refresh, and pyiceberg sends "Bearer None" when it has none, so the
 		// S3 authenticator takes the request as it does on the S3 port.
 		if s.authEnabled() && strings.HasPrefix(strings.ToLower(r.Header.Get("Authorization")), "bearer ") {
+			r = s3_constants.EnsureIdentityHolder(r)
 			if identityName, identity, accessKey, secretKey, ok := s.authenticateBearerKey(r); ok {
 				ctx := r.Context()
 				ctx = s3_constants.SetIdentityNameInContext(ctx, identityName)

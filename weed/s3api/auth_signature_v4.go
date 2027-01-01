@@ -47,6 +47,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
 
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 )
@@ -294,14 +295,16 @@ func (iam *IdentityAccessManagement) verifyV4Signature(r *http.Request, shouldCh
 
 	var cred *Credential
 
-	// 2. Resolve the credential. A configured access key wins over a session
-	// token: credential vendors like Unity Catalog emit a token with static
+	// 2. Resolve the credential. An access key id is the session's when its token says
+	// so, also if a configured key has the same id. Any other token is ignored for a
+	// configured key: credential vendors like Unity Catalog emit one with static
 	// credentials too, and it adds nothing the signature does not prove.
-	// STS-issued access keys are never registered in the static map, so they
-	// still land on session-token validation.
 	sessionToken := extractSessionToken(r)
 	var found bool
-	identity, cred, found = iam.lookupByAccessKey(authInfo.AccessKey)
+	identity, cred, found, errCode = iam.lookupSessionOrStoredKey(r, sessionToken, authInfo.AccessKey)
+	if errCode != s3err.ErrNone {
+		return nil, nil, "", nil, errCode
+	}
 	switch {
 	case found:
 		// Check service account expiration
@@ -314,11 +317,7 @@ func (iam *IdentityAccessManagement) verifyV4Signature(r *http.Request, shouldCh
 			*r = *r.WithContext(s3_constants.IgnoreSessionTokenInContext(r.Context()))
 		}
 	case sessionToken != "":
-		// Validate STS session token
-		identity, cred, errCode = iam.validateSTSSessionToken(r, sessionToken, authInfo.AccessKey)
-		if errCode != s3err.ErrNone {
-			return nil, nil, "", nil, errCode
-		}
+		// The session's.
 	default:
 		// Log detailed error information for InvalidAccessKeyId (avoid slice allocation for performance)
 		iam.m.RLock()
@@ -509,6 +508,21 @@ func replaceSignedHostHeader(headers http.Header, host string) bool {
 	return replaced
 }
 
+// lookupSessionOrStoredKey finds the credential of accessKey: the temporary one that
+// sessionToken carries, or else the configured one, for which stored is true. Without
+// either, the error is that of the token, or none if there is no token.
+func (iam *IdentityAccessManagement) lookupSessionOrStoredKey(r *http.Request, sessionToken, accessKey string) (identity *Identity, cred *Credential, stored bool, errCode s3err.ErrorCode) {
+	if sessionToken != "" {
+		if identity, cred, errCode = iam.validateSTSSessionToken(r, sessionToken, accessKey); errCode == s3err.ErrNone {
+			return identity, cred, false, s3err.ErrNone
+		}
+	}
+	if identity, cred, stored = iam.lookupByAccessKey(accessKey); stored {
+		errCode = s3err.ErrNone
+	}
+	return identity, cred, stored, errCode
+}
+
 // validateSTSSessionToken validates an STS session token and extracts temporary credentials
 func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, sessionToken string, accessKey string) (*Identity, *Credential, s3err.ErrorCode) {
 	// Check if IAM integration is available
@@ -585,6 +599,13 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 		if vendedTo = iam.lookupByIdentityName(sessionInfo.ExternalUserId); vendedTo == nil {
 			return nil, nil, s3err.ErrInvalidAccessKeyID
 		}
+	}
+
+	// One that was vended for a client certificate or an anonymous request ends with
+	// that identity in the same way.
+	if sessionInfo.BoundIdentity != "" && !iam.unsignedIdentityLive(sessionInfo.BoundIdentity, sessionInfo.BoundCertificate) {
+		glog.V(2).Infof("vended STS session %s: identity %q or its certificate entry is gone or disabled", sessionInfo.SessionId, sessionInfo.BoundIdentity)
+		return nil, nil, s3err.ErrInvalidAccessKeyID
 	}
 
 	// It is bound to the table or view it was vended for as well, whose location
@@ -689,7 +710,9 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 		claims["iss"] = sessionInfo.ProviderIssuer
 	}
 	if sessionInfo.FromLDAP {
-		claims[ldapUsernameKey] = sessionInfo.ExternalUserId
+		claims[policy_engine.LDAPUsernameKey] = sessionInfo.ExternalUserId
+	} else {
+		delete(claims, policy_engine.LDAPUsernameKey) // a session from before it was left out
 	}
 	if sessionInfo.ExternalUserId != "" && !sessionInfo.HasNameOfLocalUser {
 		claims["aws:username"] = sessionInfo.ExternalUserId
@@ -913,7 +936,8 @@ func extractV4AuthInfoFromQuery(r *http.Request) (*v4AuthInfo, s3err.ErrorCode) 
 	// Parse date
 	dateStr := query.Get("X-Amz-Date")
 	t, err := time.Parse(iso8601Format, dateStr)
-	if err != nil {
+	// Parse also takes a fraction of a second, of any length.
+	if err != nil || len(dateStr) != len(iso8601Format) {
 		return nil, s3err.ErrMalformedDate
 	}
 
@@ -1042,6 +1066,10 @@ func (c credentialHeader) getScope() string {
 	}, "/")
 }
 
+// maxCredentialScopeName is the longest region or service a credential may be scoped to. Each
+// chunk of an upload in signed chunks is verified over the scope again.
+const maxCredentialScopeName = 128
+
 // parse credentialHeader string into its structured form.
 func parseCredentialHeader(credElement string) (ch credentialHeader, aec s3err.ErrorCode) {
 	creds := strings.SplitN(strings.TrimSpace(credElement), "=", 2)
@@ -1067,6 +1095,9 @@ func parseCredentialHeader(credElement string) (ch credentialHeader, aec s3err.E
 
 	cred.scope.region = credElements[2]
 	cred.scope.service = credElements[3] // "s3"
+	if len(cred.scope.region) > maxCredentialScopeName || len(cred.scope.service) > maxCredentialScopeName {
+		return ch, s3err.ErrCredMalformed
+	}
 	cred.scope.request = credElements[4] // "aws4_request"
 	return cred, s3err.ErrNone
 }
@@ -1209,13 +1240,24 @@ var presignedQueryHeaderNames = map[string]bool{
 	s3_constants.AmzObjectLockLegalHold:                  true,
 }
 
+// presignedBucketQueryHeaderNames are those of CreateBucket.
+var presignedBucketQueryHeaderNames = map[string]bool{
+	s3_constants.AmzBucketObjectLockEnabled: true,
+	s3_constants.AmzObjectOwnership:         true,
+}
+
 // presignedQueryHeaders returns the request headers carried by a presigned
 // URL's query string.
 func presignedQueryHeaders(r *http.Request) http.Header {
+	_, object := s3_constants.GetBucketAndObject(r)
 	headers := make(http.Header)
 	for key, values := range parseRequestQuery(r) {
 		name := http.CanonicalHeaderKey(key)
-		if presignedQueryHeaderNames[name] || hasPrefixFold(name, s3_constants.AmzUserMetaPrefix) {
+		taken := presignedBucketQueryHeaderNames[name]
+		if object != "" {
+			taken = presignedQueryHeaderNames[name] || hasPrefixFold(name, s3_constants.AmzUserMetaPrefix)
+		}
+		if taken {
 			headers[name] = append(headers[name], values...)
 		}
 	}
@@ -1227,11 +1269,15 @@ func presignedQueryHeaders(r *http.Request) http.Header {
 }
 
 // takesPresignedQueryHeaders reports whether the request is a PutObject,
-// CopyObject or CreateMultipartUpload. A part upload or completion uses the
-// settings of its upload, and subresource, STS or bucket requests store none.
+// CopyObject, CreateMultipartUpload or CreateBucket. A part upload or completion
+// uses the settings of its upload, and subresource or STS requests store none.
 func takesPresignedQueryHeaders(r *http.Request) bool {
 	query := r.URL.Query()
-	if _, object := s3_constants.GetBucketAndObject(r); object == "" || query.Has("uploadId") {
+	bucket, object := s3_constants.GetBucketAndObject(r)
+	if object == "" {
+		return bucket != "" && r.Method == http.MethodPut
+	}
+	if query.Has("uploadId") {
 		return false
 	}
 	switch r.Method {
@@ -1268,6 +1314,18 @@ func applyPresignedQueryHeaders(r *http.Request) s3err.ErrorCode {
 	}
 	maps.Copy(r.Header, headers)
 	return s3err.ErrNone
+}
+
+// onlyInQuery reports whether the query has a value for one of the headers that the
+// request does not have as a header, nor got from a presigned query.
+func onlyInQuery(r *http.Request, names ...string) bool {
+	for key, values := range parseRequestQuery(r) {
+		name := http.CanonicalHeaderKey(key)
+		if slices.Contains(names, name) && r.Header.Get(name) == "" && strings.Join(values, "") != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // verifySignedHeadersCoverage checks x-amz-* headers, the vector search mode

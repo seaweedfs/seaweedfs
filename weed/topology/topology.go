@@ -1137,10 +1137,11 @@ const fileIdCeilingStep = 1 << 20
 // past all of theirs; one drawn before is not, nor one drawn before a leader
 // change gave the ceiling up, and is dropped.
 func (t *Topology) nextFileId(count uint64) (uint64, error) {
-	if count > math.MaxUint32 {
+	_, counted := t.Sequence.(*sequence.MemorySequencer)
+	if count > math.MaxUint32 || !counted && count > sequence.MaxSnowflakeCount {
 		return 0, fmt.Errorf("cannot hand out %d file ids at once", count)
 	}
-	if _, counted := t.Sequence.(*sequence.MemorySequencer); !counted {
+	if !counted {
 		// ids made from the clock are not handed out twice
 		return t.Sequence.NextFileId(count), nil
 	}

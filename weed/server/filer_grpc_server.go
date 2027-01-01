@@ -267,10 +267,20 @@ func (fs *FilerServer) lookupFileId(ctx context.Context, fileId string) (targetU
 	return
 }
 
+// cleanFolder returns the folder that a lookup, an update or a delete takes dir for, to create
+// an entry there. One with a "." or ".." is left as it is, and the create refuses it.
+func cleanFolder(dir string) string {
+	if !strings.HasPrefix(dir, "/") || util.FullPath(dir).HasDotSegment() {
+		return dir
+	}
+	return util.Join(dir)
+}
+
 func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest) (resp *filer_pb.CreateEntryResponse, err error) {
 	if req.Entry == nil {
 		return nil, status.Error(codes.InvalidArgument, "an entry is required")
 	}
+	req.Directory = cleanFolder(req.Directory)
 
 	glog.V(4).InfofCtx(ctx, "CreateEntry %v/%v", req.Directory, req.Entry.Name)
 	if len(req.Entry.HardLinkId) > 0 {
@@ -796,6 +806,14 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 				return &filer_pb.ObjectTransactionResponse{}, err
 			}
 			return resp, nil
+		}
+	}
+
+	req.LockKey, req.ConditionKey, req.ConditionAltKey = cleanFolder(req.LockKey), cleanFolder(req.ConditionKey), cleanFolder(req.ConditionAltKey)
+	for _, m := range req.Mutations {
+		m.Directory, m.ConditionKey = cleanFolder(m.Directory), cleanFolder(m.ConditionKey)
+		if m.Recompute != nil {
+			m.Recompute.ScanDir = cleanFolder(m.Recompute.ScanDir)
 		}
 	}
 
@@ -2522,6 +2540,7 @@ func (e *appendConditionRefused) Error() string { return e.st.Message() }
 // outcome it does not know: any other error that carries one of them is
 // reported as Aborted.
 func (fs *FilerServer) AppendToEntry(ctx context.Context, req *filer_pb.AppendToEntryRequest) (*filer_pb.AppendToEntryResponse, error) {
+	req.Directory = cleanFolder(req.Directory)
 	fullpath := util.NewFullPath(req.Directory, req.EntryName)
 	key := entryRouteKey(fullpath)
 	conditions := req.GetMustExist() || req.GetExpectedInode() != 0
@@ -2860,7 +2879,8 @@ func scopeAppendChunkTotalFits(offset int64, chunks []*filer_pb.FileChunk) error
 // AppendToEntry only accepts chunk references. It cannot safely combine them
 // with inline bytes or a remote-only object: the reader would prefer the
 // inline bytes or place the new chunk at offset zero and hide the remote
-// object. Callers can promote or cache those representations first.
+// object. Callers can promote or cache those representations first. Nor can
+// the filer encrypt them for an object that the S3 gateway encrypted.
 func checkAppendStoredRepresentation(entry *filer.Entry, chunks []*filer_pb.FileChunk) error {
 	if len(chunks) == 0 {
 		return nil
@@ -2870,6 +2890,9 @@ func checkAppendStoredRepresentation(entry *filer.Entry, chunks []*filer_pb.File
 	}
 	if entry.IsInRemoteOnly() {
 		return status.Error(codes.FailedPrecondition, "filer: cannot append chunks to a remote-only entry")
+	}
+	if entry.ToProtoEntry().SSEType() != filer_pb.SSEType_NONE {
+		return status.Error(codes.FailedPrecondition, "filer: cannot append chunks to an S3 encrypted object")
 	}
 	return nil
 }
@@ -3108,12 +3131,7 @@ func (fs *FilerServer) AssignVolume(ctx context.Context, req *filer_pb.AssignVol
 	if v := metadata.ValueFromIncomingContext(ctx, filer_pb.PlacementOnlyKey); len(v) == 1 && v[0] == "true" {
 		return &filer_pb.AssignVolumeResponse{Collection: so.Collection, Replication: so.Replication, Fsync: so.Fsync}, nil
 	}
-	assignRequest, altRequest := so.ToAssignRequests(int(req.Count))
-	assignRequest.ExpectedDataSize = req.ExpectedDataSize
-	if altRequest != nil {
-		altRequest.ExpectedDataSize = req.ExpectedDataSize
-	}
-
+	assignRequest, altRequest := fs.assignRequests(ctx, so, req)
 	assignResult, err := fs.filer.Assign(ctx, fs.masterGrpcDialOption(), assignRequest, altRequest)
 	if err != nil {
 		glog.V(3).InfofCtx(ctx, "AssignVolume: %v", err)
@@ -3146,6 +3164,33 @@ func (fs *FilerServer) AssignVolume(ctx context.Context, req *filer_pb.AssignVol
 		})
 	}
 	return resp, nil
+}
+
+// scopedAssignMaxBytes is what one assign of a scoped token may ask volumes for.
+const scopedAssignMaxBytes = 256 << 20
+
+// assignRequests asks for what the caller wants to write. The master counts that
+// against a volume before it is written, so a scoped token, whose collection can
+// be shared, gets no estimate past a chunk, and fewer file ids if they are too many.
+func (fs *FilerServer) assignRequests(ctx context.Context, so *operation.StorageOption, req *filer_pb.AssignVolumeRequest) (primary, alternative *operation.VolumeAssignRequest) {
+	count, size := int(req.Count), req.ExpectedDataSize
+	if scopeKeepOnly(ctx) {
+		each := uint64(filerDefaultChunkSizeMB << 20)
+		if chunk := fs.requestChunkSize(nil); chunk > 0 {
+			each = uint64(chunk)
+		}
+		size = min(size, each)
+		if size > 0 {
+			each = size
+		}
+		count = min(count, int(max(1, int64(scopedAssignMaxBytes/each))))
+	}
+	primary, alternative = so.ToAssignRequests(count)
+	primary.ExpectedDataSize = size
+	if alternative != nil {
+		alternative.ExpectedDataSize = size
+	}
+	return primary, alternative
 }
 
 func (fs *FilerServer) resolveAssignStorageOption(ctx context.Context, req *filer_pb.AssignVolumeRequest) (*operation.StorageOption, error) {
