@@ -16,6 +16,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/constants"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -312,6 +313,31 @@ func routedPutError(resp *filer_pb.ObjectTransactionResponse) error {
 		return sentinel
 	}
 	return errors.New(resp.Error)
+}
+
+// transactionError is the error of a transaction that failed for another reason
+// than a condition. It keeps what the filer's code says.
+func transactionError(resp *filer_pb.ObjectTransactionResponse) error {
+	if sentinel := filer_pb.FilerErrorToSentinel(resp.ErrorCode); sentinel != nil {
+		return fmt.Errorf("%w: %s", sentinel, resp.Error)
+	}
+	return errors.New(resp.Error)
+}
+
+// keptByPathRule tells that the filer refused a change because of the rule of the
+// path in filer.conf: it is read-only, or keeps the write-once file there.
+func keptByPathRule(err error) bool {
+	return errors.Is(err, filer_pb.ErrReadOnly) ||
+		status.Code(err) == codes.PermissionDenied && strings.Contains(err.Error(), constants.ErrMsgOperationNotPermitted) ||
+		status.Code(err) == codes.FailedPrecondition && strings.Contains(err.Error(), constants.ErrMsgHoldsWriteOnce)
+}
+
+// failedChangeCode is what a change that failed with err is answered with.
+func failedChangeCode(err error) s3err.ErrorCode {
+	if keptByPathRule(err) {
+		return s3err.ErrAccessDenied
+	}
+	return s3err.ErrInternalError
 }
 
 // errUploadRemoved is a routed commit rejected because the upload directory's

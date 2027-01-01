@@ -220,7 +220,7 @@ func (fs *FilerServer) move(ctx context.Context, w http.ResponseWriter, r *http.
 		NewDirectory: newDir,
 		NewName:      newName,
 	}, false, func(ctx context.Context, oldEntry *filer.Entry) error {
-		err := fs.checkRenameWriteOnce(ctx, oldEntry, newPath)
+		err := fs.checkRenameWriteOnce(ctx, oldEntry, newPath, keptWriteOnce)
 		if errors.Is(err, ErrWormEnforced) {
 			failedStatus = http.StatusForbidden
 		} else if err != nil {

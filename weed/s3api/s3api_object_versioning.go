@@ -1629,7 +1629,7 @@ func (s3a *S3ApiServer) deleteSpecificObjectVersion(ctx context.Context, bucket,
 			if checkErr != nil {
 				return fmt.Errorf("failed to delete null version %s: %v (recheck failed: %v)", normalizedObject, deleteErr, checkErr)
 			}
-			return fmt.Errorf("failed to delete null version %s: %v", normalizedObject, deleteErr)
+			return fmt.Errorf("failed to delete null version %s: %w", normalizedObject, deleteErr)
 		}
 		return nil
 	}
@@ -2063,6 +2063,9 @@ func isRetryableFilerErr(err error) bool {
 		return false
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if keptByPathRule(err) {
 		return false
 	}
 	// the same conditions once they have crossed gRPC, where a cancelled
