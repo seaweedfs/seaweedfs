@@ -2,12 +2,14 @@ package integration
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 )
 
@@ -57,4 +59,58 @@ func TestSessionOwnersIncludeTheStoredRoleArn(t *testing.T) {
 	owners, err := m.SessionOwners(ctx, nil, user)
 	assert.NoError(t, err)
 	assert.Empty(t, owners)
+}
+
+// A role that is replaced during a request does not change whose session it is: the
+// names come from the definition that the session was checked against.
+func TestSessionOwnersComeFromTheCheckedRole(t *testing.T) {
+	ctx := context.Background()
+	m := setupIntegratedIAMSystem(t)
+	const before, after = "arn:aws:iam::111111111111:role/app", "arn:aws:iam::222222222222:role/app"
+	trust, err := m.GetRole(ctx, "S3ReadOnlyRole")
+	require.NoError(t, err)
+	require.NoError(t, m.CreateRole(ctx, "", "app", &RoleDefinition{RoleArn: before, TrustPolicy: trust.TrustPolicy, AttachedPolicies: trust.AttachedPolicies}))
+	resp, err := m.AssumeRoleWithWebIdentity(ctx, &sts.AssumeRoleWithWebIdentityRequest{
+		RoleArn:          before,
+		WebIdentityToken: createTestJWT(t, "https://test-issuer.com", "test-user-123", "test-signing-key"),
+		RoleSessionName:  "replaced",
+	})
+	require.NoError(t, err)
+	replacement, err := m.GetRole(ctx, "app")
+	require.NoError(t, err)
+	replacement.RoleId, replacement.RoleArn = NewRoleID(), after
+
+	roles := m.roleStore
+	for _, tt := range []struct {
+		effect, principal, action string
+		allowed, denied           bool
+	}{
+		{"Allow", before, "s3:PutObject", true, false},
+		{"Allow", after, "s3:PutObject", false, false},
+		{"Deny", before, "s3:GetObject", false, true},
+		{"Deny", "arn:aws:iam:::role/app", "s3:GetObject", false, true},
+		{"Deny", after, "s3:GetObject", true, false},
+	} {
+		document := &policy.PolicyDocument{Version: "2012-10-17", Statement: []policy.Statement{{
+			Effect: tt.effect, Principal: map[string]interface{}{"AWS": tt.principal},
+			Action: []string{tt.action}, Resource: []string{"arn:aws:s3:::test-bucket/*"},
+		}}}
+		raw, err := json.Marshal(document)
+		require.NoError(t, err)
+		require.NoError(t, m.UpdateBucketPolicy(ctx, "test-bucket", raw))
+
+		m.roleStore = &replacedAfterFirstReadStore{RoleStore: roles, replacement: replacement}
+		allowed, err := m.IsActionAllowed(ctx, &ActionRequest{
+			Principal: resp.AssumedRoleUser.Arn, Action: tt.action, Resource: "arn:aws:s3:::test-bucket/file.txt",
+			SessionToken: resp.Credentials.SessionToken,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, tt.allowed, allowed, "%s %s for %s", tt.effect, tt.action, tt.principal)
+
+		m.roleStore = &replacedAfterFirstReadStore{RoleStore: roles, replacement: replacement}
+		denied, err := m.IsPrincipalActionExplicitlyDenied(ctx, resp.AssumedRoleUser.Arn, tt.action, "arn:aws:s3:::test-bucket/file.txt",
+			[]string{"bucket-policy:test-bucket"}, resp.Credentials.SessionToken, nil, nil)
+		require.NoError(t, err)
+		assert.Equal(t, tt.denied, denied, "%s %s for %s", tt.effect, tt.action, tt.principal)
+	}
 }

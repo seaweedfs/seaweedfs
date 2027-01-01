@@ -1759,9 +1759,11 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 	}
 
 	// Create evaluation context
-	sessionOwners, err := m.SessionOwners(ctx, sessionInfo, request.Principal)
-	if err != nil {
-		return false, err
+	ownerRole, err := sessionRole, error(nil)
+	if sessionInfo == nil {
+		if ownerRole, err = m.roleOfPrincipal(ctx, request.Principal); err != nil {
+			return false, err
+		}
 	}
 	evalCtx := &policy.EvaluationContext{
 		Principal:      request.Principal,
@@ -1769,7 +1771,7 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 		Resource:       request.Resource,
 		RequestContext: request.RequestContext,
 		OriginalGrants: request.OriginalGrants,
-		SessionOwners:  sessionOwners,
+		SessionOwners:  m.sessionOwners(sessionInfo, request.Principal, ownerRole),
 	}
 
 	// Ensure RequestContext exists and populate with principal info
@@ -1937,25 +1939,31 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 
 // SessionOwners returns the ARNs of the role or the user that a request is made for.
 // The principal of an OIDC token that is used as it is, without a session, is its role.
-// The ARN that a role is stored with can name any account, and is one of them, too.
 func (m *IAMManager) SessionOwners(ctx context.Context, session *sts.SessionInfo, principal string) ([]string, error) {
+	rolePrincipal := principal
+	if session != nil {
+		rolePrincipal = session.RoleArn
+	}
+	role, err := m.roleOfPrincipal(ctx, rolePrincipal)
+	if err != nil {
+		return nil, err
+	}
+	return m.sessionOwners(session, principal, role), nil
+}
+
+// sessionOwners is SessionOwners for a request whose role was read already, nil if there
+// is none. The ARN that a role is stored with can name any account, and is one of its names.
+func (m *IAMManager) sessionOwners(session *sts.SessionInfo, principal string, role *RoleDefinition) []string {
 	var owners []string
 	if session == nil {
 		owners = m.stsService.RoleARNs(principal)
 	} else {
-		owners, principal = m.stsService.SessionOwners(session), session.RoleArn
+		owners = m.stsService.SessionOwners(session)
 	}
-	if len(owners) == 0 {
-		return nil, nil
-	}
-	role, err := m.roleOfPrincipal(ctx, principal)
-	if err != nil {
-		return nil, err
-	}
-	if role != nil && role.RoleArn != "" && !slices.Contains(owners, role.RoleArn) {
+	if len(owners) > 0 && role != nil && role.RoleArn != "" && !slices.Contains(owners, role.RoleArn) {
 		owners = append(owners, role.RoleArn)
 	}
-	return owners, nil
+	return owners
 }
 
 // setPrincipalContext fills the principal's identity keys (e.g. ${aws:username})
@@ -2054,17 +2062,13 @@ func (m *IAMManager) IsPrincipalActionExplicitlyDenied(ctx context.Context, prin
 	requestContext["aws:PrincipalArn"] = principal
 	setPrincipalContext(requestContext, principal, sessionInfo)
 
-	sessionOwners, err := m.SessionOwners(ctx, sessionInfo, principal)
-	if err != nil {
-		return false, err
-	}
 	evalCtx := &policy.EvaluationContext{
 		Principal:      principal,
 		Action:         action,
 		Resource:       resource,
 		RequestContext: requestContext,
 		OriginalGrants: originalGrants,
-		SessionOwners:  sessionOwners,
+		SessionOwners:  m.sessionOwners(sessionInfo, principal, role),
 	}
 
 	// Base policies: the caller's attached identity policies, or for a chained
