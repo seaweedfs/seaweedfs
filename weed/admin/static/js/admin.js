@@ -1891,8 +1891,8 @@ function shellQuote(text) {
     if (/^[\w@%+=:,./-]+$/.test(text)) return text;
     return "'" + text
         .replace(/['\\]/g, c => `'\\${c}'`)
-        .replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]+/g, controls => "'$'" +
-            Array.from(new TextEncoder().encode(controls), byte => '\\' + byte.toString(8).padStart(3, '0')).join('') + "''") + "'";
+        .replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]+/g, controls => `'"$(printf '` +
+            Array.from(new TextEncoder().encode(controls), byte => '\\' + byte.toString(8).padStart(3, '0')).join('') + `')"'`) + "'";
 }
 
 // The commands that set a key pair in a shell, as HTML text.

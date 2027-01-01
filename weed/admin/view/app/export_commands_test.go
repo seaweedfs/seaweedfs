@@ -61,9 +61,6 @@ func TestExportCommandsQuoteTheSecret(t *testing.T) {
 				t.Errorf("secret %q: the commands hold a control character: %q", secret, command)
 			}
 			for _, name := range []string{"sh", "dash", "bash", "zsh"} {
-				if (name == "sh" || name == "dash") && strings.ContainsFunc(secret, isControl) {
-					continue // not every sh knows $'...'
-				}
 				shell, err := exec.LookPath(name)
 				if err != nil {
 					continue
