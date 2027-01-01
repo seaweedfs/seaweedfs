@@ -168,6 +168,22 @@ func TestUserTagsInSessionsOfTheUser(t *testing.T) {
 	}
 }
 
+// A config file can have a user without a name.
+func TestUserTagsInSessionsOfAUserWithoutAName(t *testing.T) {
+	manager := newTestSTSIntegrationManager(t)
+	manager.SetUserStore(&mockUserStore{})
+	iam := newTaggedUsersIAM(t, manager, true)
+	require.NoError(t, iam.loadS3ApiConfigurationWithSource(&iam_pb.S3ApiConfiguration{
+		Identities: []*iam_pb.Identity{taggedUser("", "blue")},
+		Policies: []*iam_pb.Policy{{Name: "staff", Content: `{"Version":"2012-10-17","Statement":[
+		  {"Effect":"Allow","Action":["sts:GetFederationToken","s3:GetObject"],"Resource":"*"}]}`}},
+	}, true))
+	rec, session := postSTSAs(t, manager, iam, taggedUserKey(""), url.Values{"Action": {"GetFederationToken"}, "Name": {"app"}})
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Equal(t, s3err.ErrAccessDenied, readAs(t, iam, session, "shared/bucket-deny"))
+	assert.Equal(t, s3err.ErrNone, readAs(t, iam, session, "shared/any"))
+}
+
 func TestUserTagsInTrustPolicy(t *testing.T) {
 	manager := newTestSTSIntegrationManager(t)
 	manager.SetUserStore(&mockUserStore{})
