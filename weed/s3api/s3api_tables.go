@@ -92,7 +92,7 @@ func (st *S3TablesApiServer) SetTrustedIssuerSource(fn func(context.Context) []s
 
 // S3TablesHandler handles S3 Tables API requests
 func (st *S3TablesApiServer) S3TablesHandler(w http.ResponseWriter, r *http.Request) {
-	st.handler.HandleRequest(w, r, st)
+	st.handler.HandleRequest(w, s3tables.WithObjectReader(r, st.s3a), st)
 }
 
 // WithFilerClient implements the s3tables.FilerClient interface

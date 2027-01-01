@@ -128,6 +128,11 @@ func TestDeleteTableAuthorizedVersionMismatchStillConflicts(t *testing.T) {
 	assert.NotNil(t, fs.Get(GetNamespacePath(renameTestBucket, "ns"), "t"))
 }
 
+// readsEveryObject lets every caller read over S3.
+type readsEveryObject struct{}
+
+func (readsEveryObject) MayReadObject(*http.Request, string, string) bool { return true }
+
 func runRequestAs(t *testing.T, m *Manager, fs *s3tablestest.MemFiler, operation string, input interface{}, actions []string) s3TablesHTTPError {
 	t.Helper()
 
@@ -139,7 +144,7 @@ func runRequestAs(t *testing.T, m *Manager, fs *s3tablestest.MemFiler, operation
 	require.NoError(t, err)
 
 	recorder := httptest.NewRecorder()
-	m.handler.HandleRequest(recorder, req, NewManagerClient(fs.Client))
+	m.handler.HandleRequest(recorder, WithObjectReader(req, readsEveryObject{}), NewManagerClient(fs.Client))
 	result := recorder.Result()
 	defer result.Body.Close()
 

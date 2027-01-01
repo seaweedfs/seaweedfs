@@ -1802,6 +1802,19 @@ func (s3a *S3ApiServer) IsConfiguredAccountID(id string) bool {
 }
 
 var _ s3tables.SharedPrincipalChecker = (*S3ApiServer)(nil)
+var _ s3tables.ObjectReader = (*S3ApiServer)(nil)
+
+// MayReadObject reports whether the caller a table catalog authenticated on r
+// may get the object over S3.
+func (s3a *S3ApiServer) MayReadObject(r *http.Request, bucket, object string) bool {
+	// A catalog checks its bearer tokens itself, so nobody has dropped the
+	// internal headers of that request. A stored key has no session.
+	if StoredAccessKeyIdFromContext(r.Context()) != "" {
+		r = r.Clone(IgnoreSessionTokenInContext(r.Context()))
+		scrubInternalHeaders(r)
+	}
+	return s3a.authorizeCopySource(r, bucket, object, "") == s3err.ErrNone
+}
 
 // SharesCatalogPrincipal implements s3tables.SharedPrincipalChecker.
 func (s3a *S3ApiServer) SharesCatalogPrincipal(principal, name string) bool {
