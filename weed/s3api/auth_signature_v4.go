@@ -572,6 +572,13 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 		}
 	}
 
+	// One that was vended for a client certificate or an anonymous request ends with
+	// that identity in the same way.
+	if sessionInfo.BoundIdentity != "" && !iam.unsignedIdentityLive(sessionInfo.BoundIdentity, sessionInfo.BoundCertificate) {
+		glog.V(2).Infof("vended STS session %s: identity %q or its certificate entry is gone or disabled", sessionInfo.SessionId, sessionInfo.BoundIdentity)
+		return nil, nil, s3err.ErrInvalidAccessKeyID
+	}
+
 	// It is bound to the table or view it was vended for as well, whose location
 	// can go to another one after a drop.
 	if sessionInfo.IdentityProvider == icebergVendedCredentialsProvider && sessionInfo.BoundResource != "" {

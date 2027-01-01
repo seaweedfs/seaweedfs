@@ -130,6 +130,12 @@ type STSSessionClaims struct {
 	// BoundResource is what the session was issued for, as the minting service
 	// writes it. The session ends with it.
 	BoundResource string `json:"bind_res,omitempty"`
+
+	// BoundIdentity is the identity the session was issued for if its request had no
+	// key to bind to, and BoundCertificate the entry that its client certificate
+	// matched. The session ends with them.
+	BoundIdentity    string `json:"bind_id,omitempty"`
+	BoundCertificate string `json:"bind_cert,omitempty"`
 }
 
 // NewSTSSessionClaims creates new STS session claims with all required information
@@ -200,6 +206,8 @@ func (c *STSSessionClaims) ToSessionInfo(credGen *CredentialGenerator) *SessionI
 		BoundAccessKeyId:          c.BoundAccessKeyId,
 		BoundAccessKeyFingerprint: c.BoundAccessKeyFingerprint,
 		BoundResource:             c.BoundResource,
+		BoundIdentity:             c.BoundIdentity,
+		BoundCertificate:          c.BoundCertificate,
 		// Provide the Subject (sub) from registered claims
 		Subject:     c.Subject,
 		Credentials: credentials,
@@ -294,12 +302,20 @@ func (c *STSSessionClaims) WithOriginOf(session *SessionInfo) *STSSessionClaims 
 		WithRequestContext(maps.Clone(session.IssuedContext)).
 		WithSourceAccessKeyId(session.SourceAccessKeyId).
 		WithBoundAccessKey(session.BoundAccessKeyId, session.BoundAccessKeyFingerprint).
-		WithBoundResource(session.BoundResource)
+		WithBoundResource(session.BoundResource).
+		WithBoundIdentity(session.BoundIdentity, session.BoundCertificate)
 }
 
 // WithBoundResource binds the session to what it is issued for.
 func (c *STSSessionClaims) WithBoundResource(resource string) *STSSessionClaims {
 	c.BoundResource = resource
+	return c
+}
+
+// WithBoundIdentity binds the session to an identity that has no key in the request,
+// and to the entry that its client certificate matched, if it has one.
+func (c *STSSessionClaims) WithBoundIdentity(name, certificate string) *STSSessionClaims {
+	c.BoundIdentity, c.BoundCertificate = name, certificate
 	return c
 }
 

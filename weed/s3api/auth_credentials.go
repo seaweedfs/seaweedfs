@@ -1840,13 +1840,22 @@ func (iam *IdentityAccessManagement) authenticateUnsigned(r *http.Request) (*Ide
 		if identity.Disabled {
 			return nil, s3err.ErrAccessDenied, "Certificate"
 		}
-		if security.ClientCertificateEnd(r.TLS).Before(policy_engine.RequestTime(r)) {
+		end := security.ClientCertificateEnd(r.TLS)
+		if end.Before(policy_engine.RequestTime(r)) {
 			glog.V(1).Infof("client certificate %q of %s has expired since its connection was opened", r.TLS.VerifiedChains[0][0].Subject, identity.Name)
 			return nil, s3err.ErrAccessDenied, "Certificate"
 		}
+		for _, m := range identity.Certificates {
+			if certificateMatches(m, r.TLS.VerifiedChains[0][0]) {
+				s3_constants.RecordUnsignedIdentity(r.Context(), identity.Name, certificateEntry(m))
+				break
+			}
+		}
+		s3_constants.RecordCredentialExpiration(r.Context(), end.Unix())
 		return identity, s3err.ErrNone, "Certificate"
 	}
 	if identity, found := iam.LookupAnonymous(); found {
+		s3_constants.RecordUnsignedIdentity(r.Context(), identity.Name, "")
 		return identity, s3err.ErrNone, "Anonymous"
 	}
 	return nil, s3err.ErrAccessDenied, "Anonymous"
@@ -1936,6 +1945,24 @@ func certificateMatches(m *iam_pb.CertificateMatch, cert *x509.Certificate) bool
 		return false
 	}
 	return m.GetSubjectCn() == "" || cert.Subject.CommonName == m.GetSubjectCn()
+}
+
+// certificateEntry is an entry of an identity's certificates as its sessions have it.
+func certificateEntry(m *iam_pb.CertificateMatch) string {
+	entry, _ := json.Marshal([]string{m.GetUriSan(), m.GetDnsSan(), m.GetSubjectCn()})
+	return string(entry)
+}
+
+// unsignedIdentityLive tells whether the identity that RecordUnsignedIdentity stored
+// would still get a request without a key.
+func (iam *IdentityAccessManagement) unsignedIdentityLive(name, certificate string) bool {
+	if certificate == "" {
+		identity, found := iam.LookupAnonymous()
+		return found && identity.Name == name
+	}
+	identity := iam.lookupByIdentityName(name)
+	return identity != nil && !identity.Disabled &&
+		slices.ContainsFunc(identity.Certificates, func(m *iam_pb.CertificateMatch) bool { return certificateEntry(m) == certificate })
 }
 
 func (iam *IdentityAccessManagement) lookupByIdentityName(name string) *Identity {
