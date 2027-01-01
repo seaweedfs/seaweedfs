@@ -3283,6 +3283,8 @@ func TestEmbeddedIamRefusesUnusableNames(t *testing.T) {
 	for _, params := range []url.Values{
 		{"Action": {"CreateUser"}, "UserName": {"bad/name"}},
 		{"Action": {"UpdateUser"}, "UserName": {"alice"}, "NewUserName": {"bad/name"}},
+		{"Action": {"UpdateUser"}, "UserName": {"alice"}, "NewUserName": {"bob:x"}},
+		{"Action": {"UpdateUser"}, "UserName": {"alice"}, "NewUserName": {"bob "}},
 		{"Action": {"CreateGroup"}, "GroupName": {".."}},
 		{"Action": {"UpdateGroup"}, "GroupName": {"devs"}, "NewGroupName": {"a/b"}},
 	} {

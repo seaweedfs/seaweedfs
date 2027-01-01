@@ -1271,6 +1271,9 @@ func (iama *IamApiServer) CreateAccessKey(s3cfg *iam_pb.S3ApiConfiguration, valu
 		}
 	}
 	if !changed {
+		if nameErr := credential.ValidateUserOrGroupName(userName); nameErr != nil {
+			return resp, &IamError{Code: "ValidationError", Error: nameErr}
+		}
 		s3cfg.Identities = append(s3cfg.Identities,
 			&iam_pb.Identity{
 				Name: userName,
