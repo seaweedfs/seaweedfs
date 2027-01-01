@@ -214,6 +214,34 @@ func (m *Manager) AuthorizeCreateTable(ctx context.Context, filerClient FilerCli
 	return time.Time{}, authErr
 }
 
+// AuthorizeRegisterTable checks that identity may register the table the
+// request describes, without registering anything: that it may create the table
+// and read the files there. A catalog asks before it reads any of them.
+func (m *Manager) AuthorizeRegisterTable(ctx context.Context, filerClient FilerClient, req *RegisterTableRequest, identity string) error {
+	if _, err := m.AuthorizeCreateTable(ctx, filerClient, &CreateTableRequest{
+		TableBucketARN:   req.TableBucketARN,
+		Namespace:        req.Namespace,
+		Name:             req.Name,
+		MetadataLocation: req.MetadataLocation,
+	}, identity); err != nil {
+		return err
+	}
+	bucketName, err := parseBucketNameFromARN(req.TableBucketARN)
+	if err != nil {
+		return err
+	}
+	httpReq, err := newManagerRequest(ctx, "RegisterTable", nil, identity)
+	if err != nil {
+		return err
+	}
+	recorder := httptest.NewRecorder()
+	root := CatalogRecordRoot(bucketName, "", req.MetadataLocation, "")
+	if authErr := m.handler.refuseUnreadableFiles(recorder, httpReq, bucketName, root, req.MetadataLocation); authErr != nil {
+		return decodeS3TablesHTTPResponse(recorder, nil)
+	}
+	return nil
+}
+
 // AuthorizeUpdateTable checks that identity may update the table the request
 // describes, without updating anything. Credential vending gates on the same
 // permission a commit needs. location is where the caller's earlier read of the
@@ -275,6 +303,23 @@ func (m *Manager) AuthorizeUpdateView(ctx context.Context, filerClient FilerClie
 		return decoded
 	}
 	return authErr
+}
+
+// TableDataAccess reports whether identity may read, and whether it may also
+// write, the files of a table or view as far as a Deny on GetTableData and
+// PutTableData goes. What grants access to them is GetTable and UpdateTable, so
+// no policy has to allow these two. location is as for AuthorizeUpdateTable, or
+// empty for a staged table, which has no record yet.
+func (m *Manager) TableDataAccess(ctx context.Context, filerClient FilerClient, tableBucketARN string, namespace []string, name, location, identity string) (read, write bool, err error) {
+	bucketName, namespaceName, name, err := m.handler.parseViewRef(tableBucketARN, namespace, name)
+	if err != nil {
+		return false, false, err
+	}
+	httpReq, err := newManagerRequest(ctx, "GetTableData", nil, identity)
+	if err != nil {
+		return false, false, err
+	}
+	return m.handler.tableDataAccess(httpReq, filerClient, bucketName, namespaceName, name, location)
 }
 
 // GetTableBucketEntry runs GetTableBucket and also returns the attributes of

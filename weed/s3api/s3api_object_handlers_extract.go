@@ -245,7 +245,7 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		return root + "/" + rel
 	}
 	// authorizeMember applies to a member key the same checks a standalone
-	// PutObject of that key would face: IAM, table layout, bucket policy,
+	// PutObject of that key would face: IAM, its ACL, table layout, bucket policy,
 	// object-lock header permissions, and existing-entry protections.
 	authorizeMember := func(r *http.Request, memberKey string) s3err.ErrorCode {
 		if !s3_constants.IsValidObjectKey(memberKey) {
@@ -255,8 +255,21 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		if code != s3err.ErrNone {
 			return code
 		}
-		if code := s3a.iam.AuthorizeObjectWrite(r, identity, bucket, memberKey); code != s3err.ErrNone {
+		// The policies see the ACL as it counts, also one that is in the signed query.
+		policyReq, code := putObjectACLPolicyRequest(r, s3_constants.ACTION_WRITE, bucket, memberKey)
+		if code != s3err.ErrNone {
 			return code
+		}
+		if code := s3a.iam.AuthorizeObjectWrite(policyReq, identity, bucket, memberKey); code != s3err.ErrNone {
+			return code
+		}
+		if requestsAcl(policyReq) {
+			if code := s3a.iam.AuthorizeObjectAclWrite(policyReq, identity, bucket, memberKey); code != s3err.ErrNone {
+				return code
+			}
+			if code := s3a.checkPutObjectACLPolicy(policyReq, bucket, memberKey); code != s3err.ErrNone {
+				return code
+			}
 		}
 		if err := s3a.validateTableBucketObjectPath(bucket, memberKey); err != nil {
 			return s3err.ErrAccessDenied
@@ -371,11 +384,13 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		dirName, entryName := path.Dir(dirPath), path.Base(dirPath)
 		// The marker replaces the entry at the path, as in the explicit-directory
 		// branch of PutObjectHandler.
-		markerCode := s3a.withObjectWriteLock(bucket, memberKey, func() s3err.ErrorCode {
-			return s3a.checkDirectoryMarkerWrite(r, bucket, memberKey, dirName, entryName, objectLockEnabled)
-		}, func() s3err.ErrorCode {
-			var sent []*filer_pb.Entry
-			mkErr := s3a.mkdirIf(dirName, entryName, s3a.directoryMarkerCondition(r, bucket, memberKey, objectLockEnabled), func(entry *filer_pb.Entry) {
+		replace, code := s3a.newReplaceCheck(r, bucket, memberKey+"/", "")
+		if code != s3err.ErrNone {
+			fail(memberKey, code)
+			return
+		}
+		markerCode := s3a.withObjectWriteLock(bucket, memberKey, nil, func() s3err.ErrorCode {
+			return s3a.writeDirectoryMarker(r, replace, dirName, entryName, func(entry *filer_pb.Entry) {
 				entry.Attributes.Mime = s3_constants.FolderMimeType
 				if entry.Extended == nil {
 					entry.Extended = make(map[string][]byte)
@@ -392,9 +407,7 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 				if lockErr := s3a.extractObjectLockMetadataFromRequest(r, entry); lockErr != nil {
 					glog.Errorf("extractZipObject: object lock metadata for %s/%s: %v", bucket, memberKey, lockErr)
 				}
-				sent = append(sent, entry)
 			})
-			return s3a.directoryMarkerWriteError(r, mkErr, bucket, memberKey, dirName, entryName, objectLockEnabled, sent)
 		})
 		if markerCode != s3err.ErrNone {
 			fail(memberKey, markerCode)

@@ -69,8 +69,8 @@ func TestTablesAllowIsDecidedOnTheRequest(t *testing.T) {
 		"ListNamespaces":                         {"s3tables", tablesRequest("ListNamespaces", `{`+bucket+`}`), http.StatusOK, http.StatusNotFound, false},
 		"ListTables":                             {"s3tables", tablesRequest("ListTables", `{`+bucket+`,"namespace":["ns"]}`), http.StatusOK, http.StatusForbidden, false},
 		"CreateTable, no namespace":              {"s3tables", tablesRequest("CreateTable", `{`+bucket+`,"namespace":["none"],"name":"t","format":"ICEBERG"}`), http.StatusNotFound, http.StatusForbidden, false},
-		"PutTableBucketPolicy":                   {"s3tables", tablesRequest("PutTableBucketPolicy", `{`+bucket+`,"resourcePolicy":"{\"Version\":\"2012-10-17\",\"Statement\":[]}"}`), http.StatusOK, http.StatusForbidden, false},
-		"GetTableBucketMaintenanceConfiguration": {"s3tables", tablesRequest("GetTableBucketMaintenanceConfiguration", `{`+bucket+`}`), http.StatusOK, http.StatusForbidden, false},
+		"PutTableBucketPolicy":                   {"s3tables", tablesRequest("PutTableBucketPolicy", `{`+bucket+`,"resourcePolicy":"{\"Version\":\"2012-10-17\",\"Statement\":[]}"}`), http.StatusOK, http.StatusNotFound, false},
+		"GetTableBucketMaintenanceConfiguration": {"s3tables", tablesRequest("GetTableBucketMaintenanceConfiguration", `{`+bucket+`}`), http.StatusOK, http.StatusNotFound, false},
 		"Iceberg namespaces":                     {"iceberg", restRequest(http.MethodGet, "/v1/"+rowsTestBucket+"/namespaces", ""), http.StatusOK, http.StatusNotFound, false},
 		"Lance namespaces":                       {"lance", restRequest(http.MethodGet, "/v1/namespace/"+rowsTestBucket+"/list", ""), http.StatusOK, http.StatusNotFound, false},
 	}

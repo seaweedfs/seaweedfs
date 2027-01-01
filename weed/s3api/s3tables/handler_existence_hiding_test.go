@@ -128,6 +128,11 @@ func TestDeleteTableAuthorizedVersionMismatchStillConflicts(t *testing.T) {
 	assert.NotNil(t, fs.Get(GetNamespacePath(renameTestBucket, "ns"), "t"))
 }
 
+// readsEveryObject lets every caller read over S3.
+type readsEveryObject struct{}
+
+func (readsEveryObject) MayReadObject(*http.Request, string, string) bool { return true }
+
 func runRequestAs(t *testing.T, m *Manager, fs *s3tablestest.MemFiler, operation string, input interface{}, actions []string) s3TablesHTTPError {
 	t.Helper()
 
@@ -139,7 +144,7 @@ func runRequestAs(t *testing.T, m *Manager, fs *s3tablestest.MemFiler, operation
 	require.NoError(t, err)
 
 	recorder := httptest.NewRecorder()
-	m.handler.HandleRequest(recorder, req, NewManagerClient(fs.Client))
+	m.handler.HandleRequest(recorder, WithObjectReader(req, readsEveryObject{}), NewManagerClient(fs.Client))
 	result := recorder.Result()
 	defer result.Body.Close()
 
@@ -487,4 +492,20 @@ func TestAbsentTargetGrantHonorsTableIdentityDeny(t *testing.T) {
 
 	require.True(t, authorize(""), "the grant lets the caller learn the table is absent")
 	require.False(t, authorize(arn), "a Deny on the table refuses")
+}
+
+// A bucket policy that cannot be read refuses everyone but the admin, who learns
+// that a table is absent.
+func TestAbsentTargetUnderAnUnreadablePolicy(t *testing.T) {
+	fs, m := startRenameManager(t)
+	m.SetTrusted(false)
+	arn, err := BuildTableARN(DefaultRegion, DefaultAccountID, renameTestBucket, "ns", "ghost")
+	require.NoError(t, err)
+	fs.Get(TablesPath, renameTestBucket).Extended[ExtendedKeyPolicy] = []byte(`[]`)
+	for account, want := range map[string]bool{s3_constants.AccountAdminId: true, "111111111111": false} {
+		identity := &testIdentity{Name: account, Account: &testIdentityAccount{Id: account}, Actions: []string{s3_constants.ACTION_ADMIN}}
+		req, err := newManagerRequest(s3_constants.SetIdentityInContext(assignedCtx(), identity), "ListTagsForResource", nil, account)
+		require.NoError(t, err)
+		assert.Equal(t, want, m.handler.authorizeAbsentTarget(req, NewManagerClient(fs.Client), "ListTagsForResource", renameTestBucket, "ns", "ghost", arn, nil), account)
+	}
 }

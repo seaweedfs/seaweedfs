@@ -116,6 +116,7 @@ func NewIamApiServerWithStore(router *mux.Router, option *IamServerOption, expli
 	}
 
 	go iam.FollowIamConfigChanges(shutdownCtx, &s3Option)
+	go iamApiServer.dropStoredPolicyActions(shutdownCtx)
 
 	iamApiServer.registerRouter(router)
 
@@ -126,6 +127,7 @@ func (iama *IamApiServer) registerRouter(router *mux.Router) {
 	// SigV4 recomputes the canonical query from the parsed query, so raw ';'
 	// pairs that Go would drop must be recovered before verification.
 	router.Use(util_http.EscapeSemicolonsInQuery)
+	router.Use(s3api.OneValuePerHeader)
 	// API Router
 	apiRouter := router.PathPrefix("/").Subrouter()
 	apiRouter.Use(request_id.Middleware)
@@ -271,6 +273,10 @@ func (iama *IamS3ApiConfigure) GetPolicies(policies *Policies) (err error) {
 	for name, doc := range legacy.Policies {
 		if _, exists := policies.Policies[name]; !exists {
 			policies.Policies[name] = doc
+			if policies.bundled == nil {
+				policies.bundled = make(map[string]policy_engine.PolicyDocument)
+			}
+			policies.bundled[name] = doc
 		}
 	}
 	mergeInlineFallback(&policies.InlinePolicies, legacy.InlinePolicies)
@@ -333,7 +339,15 @@ func (iama *IamS3ApiConfigure) PutPolicies(policies *Policies) (err error) {
 	for name, doc := range policies.Policies {
 		existing, found := currentManaged[name]
 		if !found {
-			if cErr := iama.credentialManager.CreatePolicy(ctx, name, doc); cErr != nil {
+			cErr := iama.credentialManager.CreatePolicy(ctx, name, doc)
+			if bundled, found := policies.bundled[name]; found && errors.Is(cErr, credential.ErrPolicyAlreadyExists) {
+				// Another server has moved the bundle into the store meanwhile.
+				if reflect.DeepEqual(bundled, doc) {
+					continue
+				}
+				cErr = iama.credentialManager.UpdatePolicy(ctx, name, doc)
+			}
+			if cErr != nil {
 				if status.Code(cErr) == codes.InvalidArgument && !acceptable(doc) {
 					unkept.Policies[name] = doc
 					continue
@@ -393,7 +407,7 @@ func (iama *IamS3ApiConfigure) PutPolicies(policies *Policies) (err error) {
 				continue
 			}
 			pErr := iama.credentialManager.PutGroupInlinePolicy(ctx, group, name, doc)
-			if errors.Is(pErr, credential.ErrPolicyNotKept) {
+			if errors.Is(pErr, credential.ErrGroupPolicyNotKept) {
 				unkept.getOrCreateGroupPolicies(group)[name] = doc
 			} else if pErr != nil {
 				return fmt.Errorf("put group inline policy %s/%s in credential store: %w", group, name, pErr)

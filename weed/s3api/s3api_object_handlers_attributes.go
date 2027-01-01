@@ -222,6 +222,11 @@ func (s3a *S3ApiServer) GetObjectAttributesHandler(w http.ResponseWriter, r *htt
 		}
 	}
 
+	if errCode := s3a.checkDirectorySSEAccess(r, entry, s3a.detectPrimarySSEType(entry)); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
+
 	// Evaluate conditional headers against the resolved entry (after version resolution)
 	// This ensures conditions are checked against the correct version, not always the latest
 	if s3a.hasConditionalHeaders(r) {
@@ -239,11 +244,6 @@ func (s3a *S3ApiServer) GetObjectAttributesHandler(w http.ResponseWriter, r *htt
 
 	if entry == nil {
 		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
-		return
-	}
-
-	if errCode := s3a.checkDirectorySSEAccess(r, entry, s3a.detectPrimarySSEType(entry)); errCode != s3err.ErrNone {
-		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
 

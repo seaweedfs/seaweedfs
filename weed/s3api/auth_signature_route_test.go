@@ -93,7 +93,7 @@ func presignV2ForRoute(method, resource string) url.Values {
 }
 
 func TestSignatureV4BindsRoute(t *testing.T) {
-	const ok, denied = s3err.ErrNone, s3err.ErrAccessDenied
+	const ok, denied, notSigned = s3err.ErrNone, s3err.ErrAccessDenied, s3err.ErrSignatureDoesNotMatch
 	tests := []struct {
 		name      string
 		want      s3err.ErrorCode
@@ -125,9 +125,9 @@ func TestSignatureV4BindsRoute(t *testing.T) {
 		{name: "virtual host to path style", want: denied, method: "PUT", signed: "alpha.s3.test/alpha/key", host: "s3.test", forwarded: "alpha.s3.test"},
 		{name: "virtual host to path style by case", want: denied, method: "PUT", signed: "alpha.s3.test/alpha/key", host: "alpha.S3.test", forwarded: "alpha.s3.test"},
 		{name: "virtual host with a space before the port", want: denied, method: "PUT", signed: "alpha.s3.test/beta/key", host: "s3.test", forwarded: "alpha.s3.test :80"},
-		{name: "virtual host with a tab before the port", want: denied, method: "PUT", signed: "alpha.s3.test/beta/key", host: "s3.test", forwarded: "alpha.s3.test\t:80"},
+		{name: "virtual host with a tab before the port", want: notSigned, method: "PUT", signed: "alpha.s3.test/beta/key", host: "s3.test", forwarded: "alpha.s3.test\t:80"},
 		{name: "virtual host with a space in brackets", want: denied, method: "PUT", signed: "alpha.s3.test:8333/beta/key", host: "s3.test:8333", forwarded: "[ alpha.s3.test:8333 ]:80", domain: "s3.test:8333"},
-		{name: "virtual host with a space after the port", want: denied, method: "PUT", signed: "alpha.s3.test:8333/beta/key", host: "s3.test:8333", forwarded: "alpha.s3.test", port: "8333\u00a0", domain: "s3.test:8333"},
+		{name: "virtual host with a space after the port", want: notSigned, method: "PUT", signed: "alpha.s3.test:8333/beta/key", host: "s3.test:8333", forwarded: "alpha.s3.test", port: "8333\u00a0", domain: "s3.test:8333"},
 		{name: "virtual host to list buckets", want: denied, method: "GET", signed: "alpha.s3.test/", host: "s3.test", forwarded: "alpha.s3.test"},
 		{name: "virtual host to iam", want: denied, method: "POST", signed: "alpha.s3.test/?delete", host: "s3.test", forwarded: "alpha.s3.test"},
 	}

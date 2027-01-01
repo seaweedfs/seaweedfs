@@ -444,6 +444,9 @@ func (f *FilerRoleStore) GetRole(ctx context.Context, filerAddress string, roleN
 		return nil, err
 	}
 
+	ctx, cancel := iamutil.DetachedLookup(ctx)
+	defer cancel()
+
 	var roleData []byte
 	err := f.withFilerClient(filerAddress, func(client filer_pb.SeaweedFilerClient) error {
 		request := &filer_pb.LookupDirectoryEntryRequest{

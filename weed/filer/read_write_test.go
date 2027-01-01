@@ -217,7 +217,7 @@ func TestUpdateInsideFilerGivesUp(t *testing.T) {
 			return []byte("mine"), nil
 		})
 		assert.ErrorIs(t, err, filer_pb.ErrPreconditionFailed)
-		assert.Equal(t, updateInsideFilerAttempts, attempts)
+		assert.Equal(t, maxChangeAttempts, attempts)
 		assert.Equal(t, fmt.Sprint(attempts), string(client.entries[client.key(DirectoryEtcSeaweedFS, "a")].Content))
 	})
 }
@@ -246,7 +246,7 @@ func TestInsertMountMappingRefusesChunkOnlyMapping(t *testing.T) {
 
 	err := InsertMountMapping(fakeFilerClient{client}, "/buckets/new", &remote_pb.RemoteStorageLocation{Name: "s3", Bucket: "b", Path: "/"})
 	require.ErrorIs(t, err, ErrDataInChunks)
-	err = DeleteMountMapping(fakeFilerClient{client}, "/buckets/old")
+	_, err = DeleteMountMapping(fakeFilerClient{client}, "/buckets/old", &remote_pb.RemoteStorageLocation{Name: "s3", Bucket: "b", Path: "/"})
 	require.ErrorIs(t, err, ErrDataInChunks)
 	assert.Equal(t, 0, client.updateCalls)
 	assert.Equal(t, []*filer_pb.FileChunk{chunk}, client.entries[key].GetChunks())

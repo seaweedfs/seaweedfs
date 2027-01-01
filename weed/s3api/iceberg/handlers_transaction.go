@@ -1,11 +1,12 @@
 package iceberg
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
-	"strings"
 
 	"github.com/apache/iceberg-go/table"
 	"github.com/google/uuid"
@@ -33,6 +34,7 @@ type preparedTableCommit struct {
 	tableName        string
 	tableUUID        uuid.UUID
 	versionToken     string
+	recordPath       string
 	metadataBucket   string
 	metadataPath     string
 	location         string
@@ -40,6 +42,7 @@ type preparedTableCommit struct {
 	metadataBytes    []byte
 	metadataVersion  int
 	newMetadataLoc   string
+	stageToken       string
 
 	// prior table state captured before the flip, so a rollback can revert
 	// every field handleUpdateTable would have mutated (not just the location).
@@ -47,6 +50,46 @@ type preparedTableCommit struct {
 	prevMetadataVersion int
 	prevMetadata        *s3tables.TableMetadata
 	flippedVersionToken string
+}
+
+// maxTransactionTables bounds the tables of one transaction.
+const maxTransactionTables = 1000
+
+// maxPreparedBytes bounds the metadata one transaction holds between validation
+// and commit: room for two tables of the largest size. Tests lower it.
+var maxPreparedBytes = 4 * maxMetadataFileSize
+
+// heldBytes is the state of the table, new and prior, that pc keeps.
+func (pc *preparedTableCommit) heldBytes() int {
+	held := len(pc.metadataBytes) + len(pc.newMetadataLoc) + len(pc.prevMetadataLoc)
+	if prev := pc.prevMetadata; prev != nil {
+		held += len(prev.FullMetadata)
+		if prev.Iceberg != nil {
+			held += len(prev.Iceberg.TableUUID)
+		}
+	}
+	return held
+}
+
+// checkTableChanges validates the tables a transaction names. A table can take
+// part once: its second change would build on the version the first replaces.
+func checkTableChanges(changes []tableChangeRequest) error {
+	if len(changes) > maxTransactionTables {
+		return fmt.Errorf("a transaction can change at most %d tables", maxTransactionTables)
+	}
+	named := make(map[string]bool, len(changes))
+	for _, change := range changes {
+		if change.Identifier == nil || len(change.Identifier.Namespace) == 0 || change.Identifier.Name == "" {
+			return errors.New("Each table change requires identifier namespace and name")
+		}
+		// ["a","b"] and ["a.b"] are one namespace
+		name := fullName(change.Identifier.Namespace, change.Identifier.Name)
+		if named[name] {
+			return fmt.Errorf("the transaction changes table %s more than once", name)
+		}
+		named[name] = true
+	}
+	return nil
 }
 
 // handleCommitTransaction commits changes to multiple tables in one request.
@@ -66,17 +109,23 @@ func (s *Server) handleCommitTransaction(w http.ResponseWriter, r *http.Request)
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
+	if err := checkTableChanges(req.TableChanges); err != nil {
+		writeError(w, http.StatusBadRequest, "BadRequestException", err.Error())
+		return
+	}
 
 	// Phase 1: resolve, load, and validate every table; build new metadata bytes.
 	prepared := make([]preparedTableCommit, 0, len(req.TableChanges))
+	heldBytes := 0
 	for _, change := range req.TableChanges {
-		if change.Identifier == nil || len(change.Identifier.Namespace) == 0 || change.Identifier.Name == "" {
-			writeError(w, http.StatusBadRequest, "BadRequestException", "Each table change requires identifier namespace and name")
-			return
-		}
 		pc, reqErr := s.prepareTableCommit(r.Context(), bucketName, bucketARN, identityName, change)
 		if reqErr != nil {
 			writeError(w, reqErr.status, reqErr.errType, reqErr.message)
+			return
+		}
+		if heldBytes += pc.heldBytes(); heldBytes > maxPreparedBytes {
+			writeError(w, http.StatusBadRequest, "BadRequestException",
+				fmt.Sprintf("the metadata of the transaction's tables, before and after, is over %d bytes; commit fewer tables at a time", maxPreparedBytes))
 			return
 		}
 		prepared = append(prepared, *pc)
@@ -88,23 +137,33 @@ func (s *Server) handleCommitTransaction(w http.ResponseWriter, r *http.Request)
 	// writer's metadata, and the pointer flip below decides who won.
 	for i := range prepared {
 		pc := &prepared[i]
-		fileName, location, err := s.stageCommitMetadata(r.Context(), pc.metadataBucket, pc.metadataPath, pc.location, pc.metadataFileName, pc.metadataBytes)
+		fileName, location, token, err := s.stageOwnedMetadata(r.Context(), pc.metadataBucket, pc.metadataPath, pc.location, pc.metadataFileName, pc.metadataBytes)
 		if err != nil {
-			// No pointer flipped yet, so every written file is safe to delete.
-			s.cleanupPreparedMetadata(r.Context(), prepared[:i+1], nil)
+			// No pointer flipped yet, so every file staged so far is safe to delete.
+			s.cleanupPreparedMetadata(r.Context(), prepared[:i], nil)
 			writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to save metadata file: "+err.Error())
 			return
 		}
 		pc.metadataFileName = fileName
 		pc.newMetadataLoc = location
+		pc.stageToken = token
 	}
 
 	// Phase 3: flip each table's pointer xattr; on failure roll back prior flips.
+	// A client that leaves in between must not stop it half way, and a deadline
+	// that ends a flip must not stop the rollback.
+	ctx := context.WithoutCancel(r.Context())
 	for i := range prepared {
 		pc := &prepared[i]
-		if err := s.flipTablePointer(r.Context(), bucketARN, identityName, pc); err != nil {
-			rolledBack := s.rollbackTablePointers(r.Context(), bucketARN, identityName, prepared[:i])
-			s.cleanupPreparedMetadata(r.Context(), prepared, cleanupSafeMetadata(prepared, i, rolledBack))
+		flipCtx, cancel := s3tables.WriteContext(r.Context())
+		err := s.flipTablePointer(flipCtx, bucketARN, identityName, pc)
+		cancel()
+		if err != nil {
+			rolledBack := s.rollbackTablePointers(ctx, bucketARN, identityName, prepared[:i])
+			safe := cleanupSafeMetadata(prepared, i, rolledBack)
+			// After any other failure this flip may have landed.
+			safe[i] = registrationRefused(err)
+			s.cleanupPreparedMetadata(ctx, prepared, safe)
 			// 409 would have the client apply a change a table kept once more.
 			for _, restored := range rolledBack {
 				if !restored {
@@ -112,6 +171,11 @@ func (s *Server) handleCommitTransaction(w http.ResponseWriter, r *http.Request)
 						"the transaction failed after some of its tables were committed, and not all of them could be rolled back: "+err.Error())
 					return
 				}
+			}
+			if !safe[i] {
+				writeError(w, http.StatusInternalServerError, "CommitStateUnknownException",
+					fmt.Sprintf("the transaction failed and table %s may have been committed: %v", fullName(pc.namespace, pc.tableName), err))
+				return
 			}
 			if isS3TablesConflict(err) {
 				writeError(w, http.StatusConflict, "CommitFailedException", commitConflictMessage(err))
@@ -230,7 +294,6 @@ func (s *Server) prepareTableCommit(ctx context.Context, bucketName, bucketARN, 
 
 	metadataVersion := getResp.MetadataVersion + 1
 	metadataFileName := fmt.Sprintf("v%d.metadata.json", metadataVersion)
-	newMetadataLocation := fmt.Sprintf("%s/metadata/%s", strings.TrimSuffix(location, "/"), metadataFileName)
 
 	metadataBytes, err := json.Marshal(newMetadata)
 	if err != nil {
@@ -267,13 +330,13 @@ func (s *Server) prepareTableCommit(ctx context.Context, bucketName, bucketARN, 
 		tableName:           tableName,
 		tableUUID:           tableUUID,
 		versionToken:        getResp.VersionToken,
+		recordPath:          s3tables.GetTablePath(bucketName, flattenNamespacePath(namespace), tableName),
 		metadataBucket:      metadataBucket,
 		metadataPath:        metadataPath,
 		location:            location,
 		metadataFileName:    metadataFileName,
 		metadataBytes:       metadataBytes,
 		metadataVersion:     metadataVersion,
-		newMetadataLoc:      newMetadataLocation,
 		prevMetadataLoc:     getResp.MetadataLocation,
 		prevMetadataVersion: getResp.MetadataVersion,
 		prevMetadata:        prevMetadata,
@@ -282,14 +345,14 @@ func (s *Server) prepareTableCommit(ctx context.Context, bucketName, bucketARN, 
 
 // cloneTableMetadata deep-copies the prior table metadata so a later rollback
 // restores the exact pre-transaction bytes without aliasing the get response.
+// It leaves out the record's schema, which UpdateTable does not apply.
 func cloneTableMetadata(m *s3tables.TableMetadata) *s3tables.TableMetadata {
 	if m == nil {
 		return nil
 	}
 	clone := &s3tables.TableMetadata{}
 	if m.Iceberg != nil {
-		iceberg := *m.Iceberg
-		clone.Iceberg = &iceberg
+		clone.Iceberg = &s3tables.IcebergMetadata{TableUUID: m.Iceberg.TableUUID}
 	}
 	if len(m.FullMetadata) > 0 {
 		clone.FullMetadata = append(json.RawMessage(nil), m.FullMetadata...)
@@ -341,8 +404,35 @@ func (s *Server) flipTablePointer(ctx context.Context, bucketARN, identityName s
 	})
 	if err == nil {
 		pc.flippedVersionToken = updateResp.VersionToken
+		return nil
+	}
+	if !registrationRefused(err) {
+		// The flip may have landed: no other request names this file.
+		readCtx, cancel := s3tables.WriteContext(context.WithoutCancel(ctx))
+		defer cancel()
+		bucketName, _ := s3tables.ParseBucketNameFromARN(bucketARN)
+		if current, readErr := s.getTable(readCtx, bucketName, pc.namespace, pc.tableName, identityName); readErr == nil && current.MetadataLocation == pc.newMetadataLoc {
+			// Without the token the table is not rolled back, which would
+			// undo what another request has changed since.
+			if recordAsSent(current, updateReq) {
+				pc.flippedVersionToken = current.VersionToken
+			}
+			return nil
+		}
 	}
 	return err
+}
+
+// recordAsSent reports whether the record holds all that the update sent, the
+// stored copy of the metadata included.
+func recordAsSent(record s3tables.GetTableResponse, sent *s3tables.UpdateTableRequest) bool {
+	if record.MetadataLocation != sent.MetadataLocation || record.MetadataVersion != sent.MetadataVersion ||
+		record.Metadata == nil || record.Metadata.Iceberg == nil || record.Metadata.Iceberg.TableUUID != sent.Metadata.Iceberg.TableUUID {
+		return false
+	}
+	stored, storedErr := json.Marshal(record.Metadata.FullMetadata)
+	want, wantErr := json.Marshal(sent.Metadata.FullMetadata)
+	return storedErr == nil && wantErr == nil && bytes.Equal(stored, want)
 }
 
 // rollbackTablePointers restores already-flipped tables to their full prior
@@ -359,16 +449,22 @@ func (s *Server) rollbackTablePointers(ctx context.Context, bucketARN, identityN
 		pc := &flipped[i]
 		// An update cannot clear a metadata location, so such a table keeps
 		// the transaction's metadata and file.
-		if pc.prevMetadataLoc == "" || pc.flippedVersionToken == "" {
+		if pc.prevMetadataLoc == "" {
 			glog.Errorf("Iceberg: CommitTransaction cannot roll back %s: it had no metadata location before the transaction", pc.tableName)
+			continue
+		}
+		if pc.flippedVersionToken == "" {
+			glog.Errorf("Iceberg: CommitTransaction does not roll back %s: another request has changed it since", pc.tableName)
 			continue
 		}
 		updateReq := buildTableRestoreRequest(bucketARN, pc)
 		fitUpdateTableRequest(updateReq)
+		writeCtx, cancel := s3tables.WriteContext(ctx)
 		err := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 			mgrClient := s3tables.NewManagerClient(client)
-			return s.tablesManager.Execute(ctx, mgrClient, "UpdateTable", updateReq, nil, identityName)
+			return s.tablesManager.Execute(writeCtx, mgrClient, "UpdateTable", updateReq, nil, identityName)
 		})
+		cancel()
 		if err != nil {
 			glog.Errorf("Iceberg: CommitTransaction rollback of %s failed: %v", pc.tableName, err)
 			continue
@@ -398,7 +494,7 @@ func buildTableRestoreRequest(bucketARN string, pc *preparedTableCommit) *s3tabl
 // cleanupSafeMetadata reports, per prepared table, whether deleting its newly
 // written metadata file is safe after a flip failed at failedIndex. A file is
 // safe to delete only when its table's pointer no longer references it: tables
-// at or past failedIndex were never flipped, and earlier tables are safe only
+// at or past failedIndex were not flipped, and earlier tables are safe only
 // if their rollback succeeded. A table whose rollback failed still points at the
 // new metadata, so deleting it would strand the pointer on a missing file.
 func cleanupSafeMetadata(prepared []preparedTableCommit, failedIndex int, rolledBack []bool) []bool {
@@ -414,19 +510,17 @@ func cleanupSafeMetadata(prepared []preparedTableCommit, failedIndex int, rolled
 	return safe
 }
 
-// cleanupPreparedMetadata deletes the newly written metadata file for each
-// prepared table flagged safe; unflagged tables are left in place because a
-// still-flipped pointer references them.
+// cleanupPreparedMetadata discards the file this request staged for each
+// prepared table flagged safe; the others are left in place because the
+// table's pointer may reference them.
 func (s *Server) cleanupPreparedMetadata(ctx context.Context, prepared []preparedTableCommit, safe []bool) {
 	for i := range prepared {
 		pc := &prepared[i]
 		if i < len(safe) && !safe[i] {
-			glog.Errorf("Iceberg: CommitTransaction keeping metadata %s; %s rollback failed and still references it", pc.newMetadataLoc, pc.tableName)
+			glog.Errorf("Iceberg: CommitTransaction keeping metadata %s; %s may still reference it", pc.newMetadataLoc, pc.tableName)
 			continue
 		}
-		if cleanupErr := s.deleteMetadataFile(ctx, pc.metadataBucket, pc.metadataPath, pc.metadataFileName); cleanupErr != nil {
-			glog.V(1).Infof("Iceberg: failed to cleanup metadata file %s: %v", pc.newMetadataLoc, cleanupErr)
-		}
+		s.discardStagedMetadata(ctx, pc.recordPath, pc.metadataBucket, pc.metadataPath, pc.metadataFileName, pc.newMetadataLoc, pc.stageToken)
 	}
 }
 

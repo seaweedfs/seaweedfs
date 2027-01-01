@@ -3,6 +3,7 @@ package mount
 import (
 	"bytes"
 	"crypto/sha256"
+	"maps"
 	"os"
 	"slices"
 	"sync"
@@ -504,6 +505,11 @@ func (fh *FileHandle) mergePeerContent(peer, base *filer_pb.Entry) bool {
 	mark := fh.markSince(base)
 	own := local
 	placed := fh.appendKept != nil && withoutPlacedOwnChunks(peer, base, local, &own)
+	if placed {
+		// A failed flush can have sent these chunks too: own not having them
+		// does not mean that the handle has cut or replaced them since.
+		mark.sent = mark.sent.without(local.GetChunks())
+	}
 	merged, ok := fh.wfs.mergeOwnContent(peer, base, own, own, mark)
 	ok = ok && mergeKeepsBuffered(merged, local)
 	if ok {
@@ -606,6 +612,20 @@ type bareSend struct {
 type sentChunks struct {
 	sync.Mutex
 	ids map[string]bool
+}
+
+// without is a copy of s that lacks the files of chunks.
+func (s *sentChunks) without(chunks []*filer_pb.FileChunk) *sentChunks {
+	if s == nil {
+		return nil
+	}
+	s.Lock()
+	ids := maps.Clone(s.ids)
+	s.Unlock()
+	for _, c := range chunks {
+		delete(ids, contentFileIdKey(c))
+	}
+	return &sentChunks{ids: ids}
 }
 
 // maxFailedFolds bounds the folds of failed flushes a handle keeps over one

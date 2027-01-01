@@ -41,9 +41,9 @@ type ReadOption struct {
 	// PagedReadLimit. Setting MustMetaOnly or HasRange as well skips it at
 	// any size: MustMetaOnly when the request ends at the metadata, HasRange
 	// when a range of the payload is read next and reports the outcome.
-	// A compressed needle or a chunk manifest is always read in full, because
-	// the caller needs its data. After the read, IsMetaOnly reports whether
-	// the payload was skipped.
+	// A chunk manifest is always read in full, because the caller needs its
+	// data, and so is a compressed needle unless MustMetaOnly is set. After
+	// the read, IsMetaOnly reports whether the payload was skipped.
 	AttemptMetaOnly bool
 	MustMetaOnly    bool
 	HasRange        bool

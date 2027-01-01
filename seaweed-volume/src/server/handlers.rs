@@ -45,6 +45,22 @@ const UPLOAD_BODY_OVERHEAD: usize = 16 * 1024 * 1024; // 16 MiB
 /// the server; legitimate large objects are read via client-side chunk fetches.
 const MAX_EXPANSION_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 
+/// Upper bound on the bytes one request reads and copies to expand a chunk
+/// manifest, whose entries may name a large needle any number of times. The
+/// largest range that is served copies `MAX_EXPANSION_BYTES`, and reads that and
+/// the rest of the chunks at its two ends.
+#[cfg(not(test))]
+const MAX_MANIFEST_WORK_BYTES: u64 = 4 * MAX_EXPANSION_BYTES;
+#[cfg(test)]
+const MAX_MANIFEST_WORK_BYTES: u64 = 16 * 1024 * 1024;
+
+/// What the smallest chunk read counts towards `MAX_MANIFEST_WORK_BYTES`.
+const MIN_CHUNK_READ_WORK: u64 = 4096;
+
+/// Upper bound on the chunks of a manifest times the ranges of a request, as
+/// each chunk is compared with each range.
+const MAX_MANIFEST_RANGE_CHECKS: usize = 1 << 24;
+
 /// Why `maybe_decompress_gzip` failed, so callers can distinguish a recoverable
 /// "not valid gzip, use the raw bytes" from "the bomb cap was hit, reject it".
 #[derive(Debug)]
@@ -2749,6 +2765,37 @@ fn split_etag_list(header: &str) -> Vec<&str> {
     tags
 }
 
+/// Whether a pair, named without `Seaweed-`, would frame the reply or control
+/// its connection. Such a pair is neither stored nor returned.
+fn is_framing_pair(name: &str) -> bool {
+    static NAMES: std::sync::LazyLock<std::collections::HashSet<String>> =
+        std::sync::LazyLock::new(|| {
+            hop_by_hop_names(
+                &HeaderMap::new(),
+                &["content-length", "content-range", "transfer-encoding"],
+            )
+        });
+    NAMES.contains(&name.to_ascii_lowercase())
+}
+
+fn insert_pair_headers(n: &Needle, response_headers: &mut HeaderMap) {
+    if n.has_pairs()
+        && !n.pairs.is_empty()
+        && let Ok(pair_map) =
+            serde_json::from_slice::<std::collections::HashMap<String, String>>(&n.pairs)
+    {
+        for (k, v) in &pair_map {
+            if let (Ok(hname), Ok(hval)) = (
+                axum::http::HeaderName::from_bytes(k.as_bytes()),
+                axum::http::HeaderValue::from_str(v),
+            ) && !is_framing_pair(hname.as_str())
+            {
+                response_headers.insert(hname, hval);
+            }
+        }
+    }
+}
+
 /// The 200 reply headers, and the extension, which falls back to the stored name's.
 fn read_response_headers(
     n: &Needle,
@@ -2762,20 +2809,7 @@ fn read_response_headers(
     response_headers.insert(header::ETAG, etag.parse().unwrap());
 
     // H1: Emit pairs as response headers
-    if n.has_pairs()
-        && !n.pairs.is_empty()
-        && let Ok(pair_map) =
-            serde_json::from_slice::<std::collections::HashMap<String, String>>(&n.pairs)
-    {
-        for (k, v) in &pair_map {
-            if let (Ok(hname), Ok(hval)) = (
-                axum::http::HeaderName::from_bytes(k.as_bytes()),
-                axum::http::HeaderValue::from_str(v),
-            ) {
-                response_headers.insert(hname, hval);
-            }
-        }
-    }
+    insert_pair_headers(n, &mut response_headers);
 
     // H8: Use needle stored name when URL path has no filename (only vid,fid)
     let mut filename = extract_filename_from_path(path);
@@ -3225,6 +3259,17 @@ fn range_content_range(r: HttpRange, total: i64) -> String {
     format!("bytes {}-{}/{}", r.start, r.start + r.length - 1, total)
 }
 
+/// The Content-Type of every part of a multipart/byteranges reply. The reply is
+/// built in memory, so a type longer than a needle can store, from the request
+/// or a chunk manifest, is not repeated for each range.
+fn byteranges_part_content_type(headers: &HeaderMap) -> &str {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| v.len() < 256)
+        .unwrap_or("application/octet-stream")
+}
+
 fn range_error_response(mut headers: HeaderMap, msg: &str) -> Response {
     // net/http.Error resets Content-Type and sets nosniff even when a
     // caller already set the object's MIME type.
@@ -3296,11 +3341,7 @@ fn handle_range_request_with(
     } else {
         // Multi-range: build multipart/byteranges response
         let boundary = "SeaweedFSBoundary";
-        let content_type = headers
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("application/octet-stream")
-            .to_string();
+        let content_type = byteranges_part_content_type(&headers).to_string();
 
         let mut body = Vec::new();
         for (i, r) in ranges.iter().enumerate() {
@@ -3439,11 +3480,7 @@ fn handle_range_request_from_source(
     }
 
     let boundary = "SeaweedFSBoundary";
-    let content_type = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/octet-stream")
-        .to_string();
+    let content_type = byteranges_part_content_type(&headers).to_string();
 
     let mut body = Vec::new();
     for (i, r) in ranges.iter().enumerate() {
@@ -4889,7 +4926,10 @@ async fn store_upload(
         .iter()
         .filter_map(|(k, v)| {
             let key = k.as_str();
-            if key.len() > 8 && key[..8].eq_ignore_ascii_case("seaweed-") {
+            if key.len() > 8
+                && key[..8].eq_ignore_ascii_case("seaweed-")
+                && !is_framing_pair(&key[8..])
+            {
                 if let Ok(val) = v.to_str() {
                     // Store with the prefix stripped and Title-Cased (matching Go's trimmedPairMap)
                     Some((to_title_case(&key[8..]), val.to_string()))
@@ -6292,20 +6332,7 @@ fn chunk_manifest_response_headers(
         response_headers.insert(header::LAST_MODIFIED, hval);
     }
 
-    if n.has_pairs()
-        && !n.pairs.is_empty()
-        && let Ok(pair_map) =
-            serde_json::from_slice::<std::collections::HashMap<String, String>>(&n.pairs)
-    {
-        for (k, v) in &pair_map {
-            if let (Ok(hname), Ok(hval)) = (
-                axum::http::HeaderName::from_bytes(k.as_bytes()),
-                axum::http::HeaderValue::from_str(v),
-            ) {
-                response_headers.insert(hname, hval);
-            }
-        }
-    }
+    insert_pair_headers(n, &mut response_headers);
 
     if let Some(ref cc) = query.response_cache_control
         && let Ok(hval) = cc.parse()
@@ -6363,27 +6390,33 @@ async fn try_expand_chunk_manifest(
     method: &Method,
     track_download: bool,
 ) -> Option<ControlFlow<Response, (Vec<u8>, HeaderMap)>> {
-    let data = if n.is_compressed() {
-        match maybe_decompress_gzip(&n.data) {
-            Ok(d) => d,
-            Err(GunzipError::TooLarge) => {
-                return Some(ControlFlow::Break(
-                    (
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        "compressed manifest exceeds decompression limit",
-                    )
-                        .into_response(),
-                ));
-            }
-            Err(GunzipError::Decode) => return None,
+    let (data, compressed) = (n.data.clone(), n.is_compressed());
+    let parsed = disk_io::run(None, move || {
+        let data = if compressed {
+            maybe_decompress_gzip(&data)?
+        } else {
+            data
+        };
+        serde_json::from_slice::<ChunkManifest>(&data).map_err(|_| GunzipError::Decode)
+    })
+    .await;
+    let manifest = match parsed {
+        Ok(Ok(m)) => m,
+        Ok(Err(GunzipError::TooLarge)) => {
+            return Some(ControlFlow::Break(
+                (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "compressed manifest exceeds decompression limit",
+                )
+                    .into_response(),
+            ));
         }
-    } else {
-        n.data.clone()
-    };
-
-    let manifest: ChunkManifest = match serde_json::from_slice(&data) {
-        Ok(m) => m,
-        Err(_) => return None,
+        Ok(Err(GunzipError::Decode)) => return None,
+        Err(e) => {
+            return Some(ControlFlow::Break(read_internal_error(format!(
+                "read manifest: {e}"
+            ))));
+        }
     };
 
     if let Some(flow) = reject_bad_chunks(&manifest.chunks) {
@@ -6435,6 +6468,9 @@ async fn try_expand_chunk_manifest(
                 if covered > 0 && exceeds_expansion_limit(covered as u64) {
                     return Some(manifest_too_large());
                 }
+                if manifest.chunks.len().saturating_mul(ranges.len()) > MAX_MANIFEST_RANGE_CHECKS {
+                    return Some(manifest_too_large());
+                }
                 if buffered_span_exceeds_limit(&manifest.chunks, sum, ranges) {
                     return Some(manifest_too_large());
                 }
@@ -6457,8 +6493,13 @@ async fn try_expand_chunk_manifest(
     }
 
     let size = sum as usize;
-    type Parts = HashMap<(usize, usize), Vec<(usize, Vec<u8>)>>;
-    let mut parts: Parts = HashMap::new();
+    // The bytes of each range, which later chunks overwrite as in `result`.
+    let mut parts: HashMap<(usize, usize), Vec<u8>> = HashMap::new();
+    let mut work: u64 = 0;
+    let mut exceeds_work = |bytes: u64| {
+        work += bytes;
+        work > MAX_MANIFEST_WORK_BYTES
+    };
     let mut result = if wanted.is_some() {
         Vec::new()
     } else {
@@ -6484,6 +6525,9 @@ async fn try_expand_chunk_manifest(
                 ));
             }
         };
+        if exceeds_work(fetched.read.max(MIN_CHUNK_READ_WORK)) {
+            return Some(manifest_too_large());
+        }
         let offset = chunk.offset as usize;
         let file_lo = offset + fetched.origin;
         if file_lo >= size {
@@ -6507,31 +6551,26 @@ async fn try_expand_chunk_manifest(
                 let lo = rs.max(file_lo);
                 let hi = re.min(file_hi);
                 if lo < hi {
-                    parts
-                        .entry(key(r))
-                        .or_default()
-                        .push((lo, fetched.data[lo - file_lo..hi - file_lo].to_vec()));
+                    if exceeds_work((hi - lo) as u64) {
+                        return Some(manifest_too_large());
+                    }
+                    parts.entry(key(r)).or_insert_with(|| vec![0; re - rs])[lo - rs..hi - rs]
+                        .copy_from_slice(&fetched.data[lo - file_lo..hi - file_lo]);
                 }
             }
         } else {
+            if exceeds_work(copy_len as u64) {
+                return Some(manifest_too_large());
+            }
             result[file_lo..file_lo + copy_len].copy_from_slice(&fetched.data[..copy_len]);
         }
     }
 
     if let Some((range, _)) = wanted {
         response_headers.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
-        let read = |buf: &mut Vec<u8>, start: usize, end: usize| {
-            let base = buf.len();
-            buf.resize(base + end - start, 0);
-            if let Some(range_parts) = parts.get(&(start, end)) {
-                for (offset, data) in range_parts {
-                    let (lo, hi) = (start.max(*offset), end.min(offset + data.len()));
-                    if lo < hi {
-                        buf[base + lo - start..base + hi - start]
-                            .copy_from_slice(&data[lo - offset..hi - offset]);
-                    }
-                }
-            }
+        let read = |buf: &mut Vec<u8>, start: usize, end: usize| match parts.get(&(start, end)) {
+            Some(data) => buf.extend_from_slice(data),
+            None => buf.resize(buf.len() + end - start, 0),
         };
         return Some(ControlFlow::Break(handle_range_request_with(
             range,
@@ -6563,6 +6602,8 @@ struct ChunkBytes {
     /// Chunk offset of `data[0]`.
     origin: usize,
     data: Vec<u8>,
+    /// The bytes read or decompressed for `data`, which can be far more.
+    read: u64,
 }
 
 fn chunk_window(offset: i64, size: i64, sum: i64) -> Option<i64> {
@@ -6692,26 +6733,27 @@ async fn read_chunk_needle(
 
     match placement {
         Placement::Local(vol) => {
-            let mut n = Needle {
-                id: nid,
-                cookie,
-                ..Needle::default()
-            };
-            vol.read_needle(&mut n)
-                .map_err(|e| format!("{}", e))
-                .and_then(|_| cookie_checked_chunk(n, cookie))
-                .map(|data| {
-                    // The Go server fetches every chunk with an HTTP GET, which
-                    // counts as a client read of the chunk's volume.
-                    vol.note_client_read();
-                    ChunkBytes { origin: 0, data }
-                })
+            let volume = vol.clone();
+            let n = disk_io::run(vol.disk(), move || {
+                let mut n = Needle {
+                    id: nid,
+                    cookie,
+                    ..Needle::default()
+                };
+                volume.read_needle(&mut n).map(|_| n)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+            let chunk = cookie_checked_chunk(n, cookie).await?;
+            // The Go server fetches every chunk with an HTTP GET, which
+            // counts as a client read of the chunk's volume.
+            vol.note_client_read();
+            Ok(chunk)
         }
         Placement::Ec => {
             match crate::server::store_ec::read_ec_shard_needle_distributed(state, vid, nid).await {
-                Ok(Some(n)) => {
-                    cookie_checked_chunk(n, cookie).map(|data| ChunkBytes { origin: 0, data })
-                }
+                Ok(Some(n)) => cookie_checked_chunk(n, cookie).await,
                 Ok(None) => Err("not found".to_string()),
                 Err(e) => Err(format!("{}", e)),
             }
@@ -6726,28 +6768,42 @@ async fn read_chunk_needle(
 /// Validate a locally-read chunk's cookie against the one in its fid, then return
 /// its content bytes. The main GET paths check the cookie after a read; a chunk
 /// read must do the same so a stale/guessed id can't serve another needle's data.
-fn cookie_checked_chunk(n: Needle, cookie: Cookie) -> Result<Vec<u8>, String> {
+async fn cookie_checked_chunk(n: Needle, cookie: Cookie) -> Result<ChunkBytes, String> {
     if n.cookie != cookie {
         return Err("not found".to_string());
     }
-    decompress_chunk(n)
+    if !n.is_compressed() {
+        return decompress_chunk(n);
+    }
+    disk_io::run(None, move || decompress_chunk(n))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// Return a needle's content bytes, decompressing gzip payloads the way the read
 /// handler does for a client that did not ask for gzip.
-fn decompress_chunk(n: Needle) -> Result<Vec<u8>, String> {
-    if n.is_compressed() {
-        match maybe_decompress_gzip(&n.data) {
-            Ok(d) => Ok(d),
+fn decompress_chunk(n: Needle) -> Result<ChunkBytes, String> {
+    let compressed = n.is_compressed();
+    let mut data = n.data;
+    let mut read = data.len();
+    if compressed {
+        let mut decompressed = Vec::new();
+        let gunzipped = gunzip_to(&data, &mut decompressed);
+        read = read.max(decompressed.len());
+        match gunzipped {
+            Ok(()) => data = decompressed,
             Err(GunzipError::TooLarge) => {
-                Err("compressed chunk exceeds decompression limit".to_string())
+                return Err("compressed chunk exceeds decompression limit".to_string());
             }
             // Not valid gzip; keep the raw bytes, matching the prior fallback.
-            Err(GunzipError::Decode) => Ok(n.data),
+            Err(GunzipError::Decode) => {}
         }
-    } else {
-        Ok(n.data)
     }
+    Ok(ChunkBytes {
+        origin: 0,
+        data,
+        read: read as u64,
+    })
 }
 
 /// Fetch a chunk that is not hosted locally from a peer volume server. The peer
@@ -6831,7 +6887,10 @@ async fn read_remote_chunk_needle(
                     continue;
                 }
                 match read_limited_body(&mut resp, cap).await {
-                    Ok(data) => return Ok(ChunkBytes { origin, data }),
+                    Ok(data) => {
+                        let read = data.len() as u64;
+                        return Ok(ChunkBytes { origin, data, read });
+                    }
                     Err(e) => last_err = format!("read body from {url}: {e}"),
                 }
             }
@@ -13870,6 +13929,150 @@ pub(crate) mod tests {
         assert_eq!(fetched(), [0, 0, 0]);
     }
 
+    /// What a manifest's chunks really hold counts, not the sizes it declares,
+    /// each time an entry names them.
+    #[tokio::test]
+    async fn test_chunk_manifest_work_is_bounded() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let zeros = vec![0u8; 4 * 1024 * 1024];
+        let gz = try_gzip_data(&zeros).unwrap();
+        let mut bad = gz.clone();
+        let crc = bad.len() - 8;
+        bad[crc] ^= 1;
+        let gzipped = |id, data: &[u8]| {
+            put_test_needle_with(&state, id, data, |n| n.set_is_compressed())
+        };
+        let good = gzipped(0x6e7a_0921, &gz);
+        let bad = gzipped(0x6e7a_0922, &bad);
+        let manifest = |id, fid: &str, sizes: &[usize]| {
+            let entry = |size| format!(r#"{{"fid":"{}","offset":0,"size":{size}}}"#, &fid[1..]);
+            let entries: Vec<String> = sizes.iter().map(entry).collect();
+            let json = format!(r#"{{"chunks":[{}]}}"#, entries.join(","));
+            put_manifest(&state, id, &json)
+        };
+        let get = async |path: &str, range: Option<&[u8]>| {
+            let (status, _, body) = send_read(&state, Method::GET, path, range).await;
+            (status, body.len())
+        };
+        let too_large = (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "chunk manifest exceeds expansion limit".len(),
+        );
+
+        let few = manifest(0x6e7a_0923, &good, &[1; 3]);
+        assert_eq!(get(&few, None).await, (StatusCode::OK, 3));
+        for (id, fid) in [(0x6e7a_0924, &good), (0x6e7a_0925, &bad)] {
+            let many = manifest(id, fid, &[1; 5]);
+            assert_eq!(get(&many, None).await, too_large);
+            assert_eq!(get(&many, Some(b"bytes=0-0")).await, too_large);
+        }
+
+        // The reads stay below 16 MiB; the copies of the last chunk exceed it.
+        let whole = manifest(0x6e7a_0926, &good, &[zeros.len(); 2]);
+        let twice = b"bytes=0-4194303,0-4194303";
+        assert_eq!(
+            get(&whole, Some(b"bytes=0-4194303")).await,
+            (StatusCode::PARTIAL_CONTENT, zeros.len())
+        );
+        assert_eq!(get(&whole, Some(twice)).await, too_large);
+        let last = manifest(0x6e7a_0927, &good, &[1, 1, zeros.len()]);
+        assert_eq!(get(&last, None).await, too_large);
+    }
+
+    #[tokio::test]
+    async fn test_chunk_manifest_range_checks_are_bounded() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let chunk = put_test_needle(&state, 0x6e7a_0931, b"AAAAAAAA");
+        let entry = format!(r#"{{"fid":"{}","offset":0,"size":8}}"#, &chunk[1..]);
+        let json = format!(r#"{{"chunks":[{}]}}"#, vec![entry; 4097].join(","));
+        let path = put_manifest(&state, 0x6e7a_0932, &json);
+        let (_regs, reads) = watch_reads(&[0x6e7a_0931]);
+
+        let range = format!("bytes={}", vec!["0-0"; 4096].join(","));
+        let (status, _, _) = send_read(&state, Method::GET, &path, Some(range.as_bytes())).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(taken(&reads), vec![0]);
+    }
+
+    /// Reading a manifest's chunks leaves the async worker to other requests.
+    #[tokio::test]
+    async fn test_chunk_manifest_reads_do_not_block_the_worker() {
+        use crate::storage::volume::needle_read_hook;
+        use std::time::Duration;
+
+        const ID: u64 = 0x6e7a_0941;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let chunk = put_test_needle(&state, ID, b"AAAAAAAA");
+        let json = format!(
+            r#"{{"chunks":[{{"fid":"{}","offset":0,"size":8}}]}}"#,
+            &chunk[1..]
+        );
+        let path = put_manifest(&state, 0x6e7a_0942, &json);
+
+        let (reading_tx, reading_rx) = tokio::sync::oneshot::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let hook = std::sync::Mutex::new((Some(reading_tx), go_rx));
+        let _hook = needle_read_hook::register(NeedleId(ID), move |_| {
+            let mut hook = hook.lock().unwrap();
+            if let Some(reading) = hook.0.take() {
+                reading.send(()).unwrap();
+                hook.1
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("no other task ran during the chunk read");
+            }
+        });
+        let other = async {
+            reading_rx.await.unwrap();
+            go_tx.send(()).unwrap();
+        };
+        let ((status, _, body), ()) =
+            tokio::join!(send_read(&state, Method::GET, &path, None), other);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"AAAAAAAA");
+    }
+
+    /// A long Content-Type, asked for by the client or named by a manifest, is
+    /// not repeated in every part of a multi-range reply.
+    #[tokio::test]
+    async fn test_multi_range_parts_do_not_repeat_a_long_content_type() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let data = vec![b'x'; 1000];
+        let long = format!("a/{}", "b".repeat(4096));
+        let plain = put_test_needle(&state, 0x6e7a_0911, &data);
+        let gz = try_gzip_data(&data).unwrap();
+        let gzipped = put_test_needle_with(&state, 0x6e7a_0912, &gz, |n| n.set_is_compressed());
+        let manifest = |mime: &str| {
+            format!(
+                r#"{{"mime":"{mime}","size":1000,"chunks":[{{"fid":"{}","offset":0,"size":1000}}]}}"#,
+                &plain[1..]
+            )
+        };
+        let short_mime = put_manifest(&state, 0x6e7a_0913, &manifest("text/plain"));
+        let long_mime = put_manifest(&state, 0x6e7a_0914, &manifest(&long));
+        let range = format!("bytes={}", vec!["0-0"; 300].join(","));
+
+        let asked = |path: &str, ty: &str| format!("{path}?response-content-type={ty}");
+        for (path, part_type) in [
+            (asked(&plain, "text/css"), "text/css"),
+            (asked(&plain, &long), "application/octet-stream"),
+            (asked(&gzipped, &long), "application/octet-stream"),
+            (short_mime, "text/plain"),
+            (long_mime, "application/octet-stream"),
+        ] {
+            let (status, _, body) =
+                send_read(&state, Method::GET, &path, Some(range.as_bytes())).await;
+            assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+            assert!(body.len() < 300 * 200, "{} bytes", body.len());
+            let body = String::from_utf8(body).unwrap();
+            let part = format!("Content-Type: {part_type}\r\nContent-Range: bytes 0-0/1000\r\n");
+            assert_eq!(body.matches(&part).count(), 300);
+        }
+    }
+
     /// Ranges served from fetched chunks read what assembly would: clamped
     /// chunks, later ones overwriting earlier ones, and zero-filled gaps.
     #[tokio::test]
@@ -14952,6 +15155,118 @@ pub(crate) mod tests {
         assert_eq!(body, b"AAAA");
         assert_eq!(headers[header::CONTENT_TYPE], "application/octet-stream");
         assert_eq!(taken(&reads), vec![1]);
+    }
+
+    const FRAMING_PAIRS: [(&str, &str); 9] = [
+        ("Content-Length", "2"),
+        ("transfer-encoding", "chunked"),
+        ("Content-Range", "bytes 0-1/2"),
+        ("Connection", "X-Extra"),
+        ("Keep-Alive", "timeout=1"),
+        ("Te", "trailers"),
+        ("Trailer", "X-Extra"),
+        ("Upgrade", "h2c"),
+        ("Proxy-Connection", "close"),
+    ];
+
+    /// Whatever a needle stores as pairs, its reply is framed by the body that
+    /// goes out, on every read path; other pairs are still returned.
+    #[tokio::test]
+    async fn test_stored_pairs_do_not_frame_the_reply() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let set_pairs = |n: &mut Needle| {
+            let mut pairs: HashMap<&str, &str> = FRAMING_PAIRS.into_iter().collect();
+            pairs.insert("Content-Encoding", "identity");
+            pairs.insert("Color", "blue");
+            n.pairs = serde_json::to_vec(&pairs).unwrap();
+            n.pairs_size = n.pairs.len() as u16;
+            n.set_has_pairs();
+        };
+        let data = b"0123456789abcdef";
+        let plain = put_test_needle_with(&state, 0x6e7a_0e31, data, set_pairs);
+        let gz = try_gzip_data(data).unwrap();
+        let gzipped = put_test_needle_with(&state, 0x6e7a_0e32, &gz, |n| {
+            n.set_is_compressed();
+            set_pairs(n);
+        });
+        let json = format!(
+            r#"{{"size":16,"chunks":[{{"fid":"{}","offset":0,"size":16}}]}}"#,
+            &plain[1..]
+        );
+        let manifest = put_test_needle_with(&state, 0x6e7a_0e33, json.as_bytes(), |n| {
+            n.set_is_chunk_manifest();
+            set_pairs(n);
+        });
+        let large = vec![b'x'; STREAMING_THRESHOLD as usize + 1];
+        let streamed = put_test_needle_with(&state, 0x6e7a_0e34, &large, set_pairs);
+
+        for (path, size) in [
+            (&plain, data.len()),
+            (&gzipped, data.len()),
+            (&manifest, data.len()),
+            (&streamed, large.len()),
+        ] {
+            for (method, range) in [
+                (Method::HEAD, None),
+                (Method::GET, None),
+                (Method::GET, Some("bytes=0-3")),
+                (Method::GET, Some("bytes=0-1,4-5")),
+                (Method::GET, Some("bytes=0-,0-")),
+                (Method::GET, Some("bytes=bad")),
+            ] {
+                let case = format!("{method} {path} {range:?}");
+                let head = method == Method::HEAD;
+                let (_, headers, body) =
+                    send_read(&state, method, path, range.map(str::as_bytes)).await;
+                let want = if head { size } else { body.len() };
+                assert_eq!(headers[header::CONTENT_LENGTH], want.to_string(), "{case}");
+                assert_eq!(
+                    headers.contains_key(header::CONTENT_RANGE),
+                    range == Some("bytes=0-3"),
+                    "{case}"
+                );
+                for (name, _) in &FRAMING_PAIRS {
+                    let framing = ["content-length", "content-range"];
+                    if !framing.contains(&name.to_ascii_lowercase().as_str()) {
+                        assert!(!headers.contains_key(*name), "{case} {name}");
+                    }
+                }
+                assert_eq!(headers["color"], "blue", "{case}");
+                assert_eq!(headers[header::CONTENT_ENCODING], "identity", "{case}");
+            }
+        }
+    }
+
+    /// An upload stores its pairs without those that would frame a reply.
+    #[tokio::test]
+    async fn test_upload_leaves_out_framing_pairs() {
+        use tower::ServiceExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let id = 0x6e7a_0e41u64;
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/1,{id:x}{TEST_COOKIE:08x}"))
+            .header("Seaweed-Color", "blue");
+        for (name, value) in FRAMING_PAIRS {
+            request = request.header(format!("Seaweed-{name}"), value);
+        }
+        let response = super::super::volume_server::build_admin_router(state.clone())
+            .oneshot(request.body(Body::from("0123456789")).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+
+        let store = state.store.read().unwrap();
+        let (_, volume) = store.find_volume(VolumeId(1)).unwrap();
+        let mut stored = Needle {
+            id: NeedleId(id),
+            cookie: Cookie(TEST_COOKIE),
+            ..Needle::default()
+        };
+        volume.read_needle(&mut stored).unwrap();
+        assert_eq!(stored.pairs, br#"{"Color":"blue"}"#);
     }
 
     /// A proxied read forwards request headers as raw bytes, as Go does: a

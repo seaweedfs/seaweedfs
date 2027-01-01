@@ -41,6 +41,11 @@ func TestStoredPolicyWithNegatedElements(t *testing.T) {
 		{allow + `{"Effect":"Deny","NotPrincipal":"` + role + `","Action":"s3tables:*","Resource":"*"}`, "session-id", "DeleteTable", false},
 		{allow + `{"Effect":"Deny","NotPrincipal":["` + role + `","` + session + `"],"Action":"s3tables:*","Resource":"*"}`, "session-id", "DeleteTable", true},
 		{allow + `{"Effect":"Deny","NotPrincipal":"` + role + `","Action":"s3tables:*","Resource":"*"}`, oidcUser, "DeleteTable", false},
+		// Patterns as well.
+		{allow + `{"Effect":"Deny","NotPrincipal":"arn:aws:iam::000000000000:user/own*","Action":"s3tables:*","Resource":"*"}`, "owner", "DeleteTable", true},
+		{allow + `{"Effect":"Deny","NotPrincipal":"arn:aws:iam::000000000000:user/oth*","Action":"s3tables:*","Resource":"*"}`, "owner", "DeleteTable", false},
+		{allow + `{"Effect":"Deny","NotPrincipal":"arn:aws:sts::000000000000:assumed-role/app/*","Action":"s3tables:*","Resource":"*"}`, "session-id", "DeleteTable", true},
+		{allow + `{"Effect":"Deny","NotPrincipal":"arn:aws:iam::000000000000:role/*","Action":"s3tables:*","Resource":"*"}`, "session-id", "DeleteTable", false},
 		{allow + `{"Effect":"Deny","NotPrincipal":"` + oidcUser + `","Action":"s3tables:*","Resource":"*"}`, oidcUser, "DeleteTable", true},
 		{allow + `{"Effect":"Deny","NotPrincipal":"owner","NotAction":"s3tables:Get*","Resource":"*"}`, "bob", "DeleteTable", false},
 		{allow + `{"Effect":"Deny","NotPrincipal":"owner","NotAction":"s3tables:Get*","Resource":"*"}`, "bob", "GetTable", true},

@@ -63,6 +63,13 @@ func (fsw *FilerStoreWrapper) handleUpdateToHardLinks(ctx, findCtx context.Conte
 	}
 	// the name at entry's path is one of the file's names already
 	held := found && bytes.Equal(existingEntry.HardLinkId, entry.HardLinkId)
+	counted := found && len(existingEntry.HardLinkId) > 0
+	if counted {
+		if counted, err = fsw.countsName(ctx, existingEntry); err != nil {
+			return nil, nil, nil, err
+		}
+		held = held && counted
+	}
 
 	if len(entry.HardLinkId) > 0 {
 		// handle hard links
@@ -75,10 +82,37 @@ func (fsw *FilerStoreWrapper) handleUpdateToHardLinks(ctx, findCtx context.Conte
 	}
 
 	// the old hard link, dropped after the write
-	if found && len(existingEntry.HardLinkId) != 0 && !held {
+	if counted && !held {
 		return existingEntry, existingEntry.HardLinkId, names, nil
 	}
 	return existingEntry, nil, names, nil
+}
+
+// countsName tells whether row, a name as the store has it, is counted among the
+// names of its hard link. A directory is not. Older filers stored the link's id on
+// directories that hold an object: it was counted only where a file became one.
+func (fsw *FilerStoreWrapper) countsName(ctx context.Context, row *Entry) (bool, error) {
+	if len(row.HardLinkId) == 0 || !row.IsDirectory() {
+		return len(row.HardLinkId) > 0, nil
+	}
+	if !fsw.countsLinks {
+		return false, nil
+	}
+	paths, err := fsw.readLinkPaths(WithKvPath(ctx, row.FullPath), row.HardLinkId)
+	return slices.Contains(paths, string(row.FullPath)), err
+}
+
+// countsNameAt is countsName for the hard-linked name at p. A lookup shows it with
+// the file's mode, so the row is read. One that is gone was counted.
+func (fsw *FilerStoreWrapper) countsNameAt(ctx context.Context, p util.FullPath) (bool, error) {
+	row, err := fsw.getActualStore(p).FindEntry(ctx, p)
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read the hard link of %s: %w", p, err)
+	}
+	return fsw.countsName(ctx, row)
 }
 
 // writeWithHardLink saves entry's shared record, if it has one, and stores
@@ -405,6 +439,13 @@ func (fsw *FilerStoreWrapper) linkedPaths(ctx, outerCtx context.Context, hardLin
 func (fsw *FilerStoreWrapper) countLink(ctx context.Context, entry *Entry, joins bool) (*linkNames, error) {
 	oldPath, moved := ctx.Value(movedLinkKey{}).(util.FullPath)
 	names := &linkNames{id: entry.HardLinkId, joined: joins && !moved, recorded: -1}
+	if joins && moved {
+		counted, err := fsw.countsNameAt(ctx, oldPath)
+		if err != nil {
+			return nil, err
+		}
+		names.joined = !counted
+	}
 	count, known, err := fsw.readLinkNames(ctx, entry.HardLinkId)
 	if err != nil {
 		return nil, err
