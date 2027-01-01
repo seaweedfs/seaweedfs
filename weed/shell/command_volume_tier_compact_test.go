@@ -1,12 +1,16 @@
 package shell
 
 import (
+	"io"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"github.com/stretchr/testify/assert"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 func buildTestTopologyWithRemoteVolumes() *master_pb.TopologyInfo {
@@ -308,6 +312,20 @@ func TestCollectVolumeTierCompactLocations(t *testing.T) {
 	tiered, local = collectVolumeTierCompactLocations(topo, needle.VolumeId(1), "other")
 	assert.Equal(t, 0, len(tiered))
 	assert.Equal(t, 0, len(local))
+}
+
+func TestTierCompactRefusesWhileAReplicaIsAway(t *testing.T) {
+	c := newTierDownloadCluster(t, tierReplicaRemote, tierReplicaRemote)
+	c.placement = 1
+	c.garbage = map[pb.ServerAddress]float64{c.servers[0]: 0.5}
+	c.hide(0, c.servers[1])
+	topo, err := c.readTopology()
+	assert.NoError(t, err)
+
+	env := &CommandEnv{option: &ShellOptions{GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials())}}
+	rv := remoteVolumeInfo{vid: 7, collection: "c", remoteStorageName: "s3.default"}
+	assert.Error(t, doVolumeTierCompact(env, io.Discard, topo, rv, 0.3, 0))
+	assert.Empty(t, c.dangling, "replicas whose remote object is deleted")
 }
 
 func TestPlanTierCompactResync(t *testing.T) {

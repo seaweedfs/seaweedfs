@@ -51,6 +51,7 @@ type tierDownloadCluster struct {
 	// markFails applies the readonly mark, then fails as a lost master notification does
 	markFails  map[pb.ServerAddress]bool
 	mountFails map[pb.ServerAddress]bool
+	garbage    map[pb.ServerAddress]float64
 }
 
 type tierDownloadTestServer struct {
@@ -127,6 +128,10 @@ func (s *tierDownloadTestServer) VolumeMarkWritable(context.Context, *volume_ser
 	c.frozen[s.addr] = false
 	c.writable[s.addr] = true
 	return &volume_server_pb.VolumeMarkWritableResponse{}, nil
+}
+
+func (s *tierDownloadTestServer) VacuumVolumeCheck(context.Context, *volume_server_pb.VacuumVolumeCheckRequest) (*volume_server_pb.VacuumVolumeCheckResponse, error) {
+	return &volume_server_pb.VacuumVolumeCheckResponse{GarbageRatio: s.cluster.garbage[s.addr]}, nil
 }
 
 func (s *tierDownloadTestServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, _ volume_server_pb.VolumeServer_VolumeCopyServer) error {
