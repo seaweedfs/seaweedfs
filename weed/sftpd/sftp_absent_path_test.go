@@ -1,9 +1,13 @@
 package sftpd
 
 import (
+	"context"
 	"errors"
+	"io"
 	"os"
 	"testing"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
 
 // A rule that names a file holds before the file exists: a handle opened while
@@ -52,5 +56,42 @@ func TestMakeDirExistingReadOnlyName(t *testing.T) {
 	rw.fs.user.Permissions["/buckets/b/rw.txt"] = []string{PermRead}
 	if err := rw.fs.makeDir("/buckets/b/rw.txt"); !errors.Is(err, os.ErrExist) {
 		t.Errorf("mkdir of an existing read-only name = %v, want exists", err)
+	}
+}
+
+// A file created right after the permission check found nothing is judged by
+// its own permissions: to list its folder does not allow reading it.
+func TestFileCreatedDuringPermissionCheck(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		do   func(rw *rwTest) error
+	}{
+		{"open", func(rw *rwTest) error {
+			f, err := rw.client.Open("/b/new.txt")
+			if err == nil {
+				content, _ := io.ReadAll(f)
+				t.Errorf("read %q", content)
+				_ = f.Close()
+			}
+			return err
+		}},
+		{"md5sum", func(rw *rwTest) error {
+			return rw.fs.execCommand(context.Background(), io.Discard, "md5sum /b/new.txt")
+		}},
+		{"sha1sum", func(rw *rwTest) error {
+			return rw.fs.execCommand(context.Background(), io.Discard, "sha1sum /b/new.txt")
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			rw := newRWTest(t, PermList)
+			rw.fake.afterLookup = func(key string) {
+				if key == "/buckets/b/new.txt" {
+					rw.fake.entries[key] = &filer_pb.Entry{Name: "new.txt", Content: []byte("secret"), Attributes: &filer_pb.FuseAttributes{Uid: 2000, FileMode: 0o600, FileSize: 6}}
+				}
+			}
+			if err := c.do(rw); !errors.Is(err, os.ErrPermission) {
+				t.Errorf("got %v, want permission denied", err)
+			}
+		})
 	}
 }
