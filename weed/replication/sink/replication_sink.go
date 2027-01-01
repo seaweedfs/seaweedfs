@@ -70,6 +70,20 @@ func CreateEntryLatest(s ReplicationSink, key string, entry *filer_pb.Entry, sig
 	return s.CreateEntry(key, entry, signatures)
 }
 
+// ObjectDeleter is an optional capability for sinks whose DeleteEntry removes all
+// below the key as well: DeleteObject removes only the object at the key, and
+// leaves the other keys under its name.
+type ObjectDeleter interface {
+	DeleteObject(key string, signatures []int32) error
+}
+
+func DeleteObject(s ReplicationSink, key string, signatures []int32) error {
+	if deleter, ok := s.(ObjectDeleter); ok {
+		return deleter.DeleteObject(key, signatures)
+	}
+	return s.DeleteEntry(key, false, true, signatures)
+}
+
 func DeleteEntry(s ReplicationSink, key string, isDirectory, deleteIncludeChunks, keepRemoteObject bool, signatures []int32) error {
 	if deleter, ok := s.(MetadataOnlyDeleter); ok && keepRemoteObject {
 		return deleter.DeleteEntryKeepingRemoteObject(key, isDirectory, deleteIncludeChunks, signatures)

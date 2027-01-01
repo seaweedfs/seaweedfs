@@ -9,6 +9,7 @@ import (
 	"math"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -298,6 +299,60 @@ func (fs *FilerSink) deleteEntry(key string, deleteIncludeChunks, keepRemoteObje
 	return nil
 }
 
+var _ sink.ObjectDeleter = (*FilerSink)(nil)
+
+// DeleteObject removes the object at key and nothing else. A folder that holds
+// none stays, as does the folder object "key/". A folder that holds it along
+// with other keys loses only its data.
+func (fs *FilerSink) DeleteObject(key string, signatures []int32) error {
+	dir, name := util.FullPath(key).DirAndName()
+
+	glog.V(4).Infof("delete object: %v", key)
+	err := fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		resp, err := filer_pb.LookupEntry(context.Background(), client, &filer_pb.LookupDirectoryEntryRequest{
+			Directory: dir,
+			Name:      name,
+		})
+		if isEntryNotFound(err) || err == nil && resp.Entry.IsDirectory && !resp.Entry.IsPrefixObject() {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		_, err = filer_pb.DoRemoveRequest(context.Background(), client, &filer_pb.DeleteEntryRequest{
+			Directory:          dir,
+			Name:               name,
+			IsDeleteData:       true,
+			IsFromOtherCluster: true,
+			Signatures:         signatures,
+		})
+		if !resp.Entry.IsDirectory || !filer.IsNonEmptyFolderError(err) {
+			return err
+		}
+		folder := proto.Clone(resp.Entry).(*filer_pb.Entry)
+		folder.Chunks, folder.Content, folder.RemoteEntry, folder.WormEnforcedAtTsNs = nil, nil, nil, 0
+		if folder.Attributes != nil {
+			folder.Attributes.FileSize, folder.Attributes.Mime, folder.Attributes.Md5 = 0, "", nil
+		}
+		maps.DeleteFunc(folder.Extended, func(k string, _ []byte) bool { return !strings.HasPrefix(k, "xattr-") })
+		_, err = client.UpdateEntry(context.Background(), &filer_pb.UpdateEntryRequest{
+			Directory:          dir,
+			Entry:              folder,
+			IsFromOtherCluster: true,
+			Signatures:         signatures,
+			Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
+				{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: resp.Entry},
+			}},
+		})
+		return err
+	})
+	if err != nil {
+		glog.V(0).Infof("delete object %s: %v", key, err)
+		return fmt.Errorf("delete object %s: %w", key, err)
+	}
+	return nil
+}
+
 var _ sink.EntryMover = (*FilerSink)(nil)
 
 // MoveEntry relocates oldKey to newKey on the target filer via AtomicRenameEntry:
@@ -417,6 +472,13 @@ func (fs *FilerSink) createEntry(key string, entry *filer_pb.Entry, signatures [
 		isNewerFile := false
 		if resp, err := filer_pb.LookupEntry(context.Background(), client, lookupRequest); err == nil {
 			existing = resp.Entry
+			if !checkSourceVersion && existing.IsDirectory && !entry.IsDirectory {
+				if existing.IsDirectoryKeyObject() && !existing.IsPrefixObject() {
+					glog.Warningf("skip %s: the folder object %s/ is at its path", key, key)
+					return nil
+				}
+				entry = onFolder(entry, existing)
+			}
 			// The destination may already hold this content, with metadata the
 			// source changed in place since: an object lock, tags, a version
 			// pointer, or a chunk stored again under a new file id. Bring the
@@ -550,6 +612,18 @@ func (fs *FilerSink) createEntry(key string, entry *filer_pb.Entry, signatures [
 		}
 		return fs.writeEntry(client, key, existing, entry, signatures, satisfied)
 	})
+}
+
+// onFolder returns the object entry as the filer stores it on a folder that other
+// keys are in: the folder keeps its mode and owner.
+func onFolder(entry, folder *filer_pb.Entry) *filer_pb.Entry {
+	entry = proto.Clone(entry).(*filer_pb.Entry)
+	entry.MarkPrefixObject()
+	if to, from := entry.Attributes, folder.Attributes; to != nil && from != nil {
+		to.FileMode, to.Uid, to.Gid, to.UserName, to.GroupName = from.FileMode, from.Uid, from.Gid, from.UserName, from.GroupName
+		to.TtlSec = 0
+	}
+	return entry
 }
 
 // writeEntry stores entry at key, which holds existing now. satisfied tells that
