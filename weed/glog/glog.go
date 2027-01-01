@@ -898,12 +898,9 @@ func (l *loggingT) writeFiles(s severity, data []byte) error {
 		}
 		l.filesRetryAt = time.Time{}
 	}
-	// The one for INFO is made last, and is missing if that failed half way.
-	if l.file[s] == nil || l.file[infoLog] == nil {
-		if err := l.createFiles(s); err != nil {
-			l.exit(err)
-			return err
-		}
+	if err := l.createFiles(s); err != nil {
+		l.exit(err)
+		return err
 	}
 	for ; s >= infoLog; s-- {
 		if l.file[s] != nil {
@@ -1071,7 +1068,6 @@ const bufferSize = 256 * 1024
 // createFiles creates all the log files for severity from sev down to infoLog.
 // l.mu is held.
 func (l *loggingT) createFiles(sev severity) error {
-	now := time.Now()
 	for s := sev; s >= infoLog; s-- {
 		if l.file[s] != nil {
 			continue
@@ -1080,7 +1076,7 @@ func (l *loggingT) createFiles(sev severity) error {
 			logger: l,
 			sev:    s,
 		}
-		if err := sb.rotateFile(now); err != nil {
+		if err := sb.rotateFile(time.Now()); err != nil {
 			if sb.file != nil { // A full disk took the file and not the header.
 				sb.file.Close()
 				os.Remove(sb.file.Name())

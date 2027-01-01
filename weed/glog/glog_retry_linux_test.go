@@ -183,6 +183,7 @@ func TestLogFilesThatAreMissingAreMadeLater(t *testing.T) {
 	logging.mu.Unlock()
 
 	later(2 * time.Second)
+	Info("an INFO file alone")
 	Error("second")
 	for _, severity := range []string{"ERROR", "WARNING", "INFO"} {
 		if got := logFiles(t, dir, severity); !strings.Contains(got, "second") {
