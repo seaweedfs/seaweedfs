@@ -10,10 +10,18 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 )
 
+// maxRequestHeaders is far more than clients send. Policies go through the headers for
+// each key of a request.
+const maxRequestHeaders = 1000
+
 // OneValuePerHeader runs before authentication, so that the signature, the
 // policies and the handlers read one and the same value of a header.
 func OneValuePerHeader(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if len(r.Header) > maxRequestHeaders {
+			s3err.WriteErrorResponseWithMessage(w, r, s3err.ErrInvalidRequest, fmt.Sprintf("The request has more than %d headers.", maxRequestHeaders))
+			return
+		}
 		if name := settleHeaderLines(r.Header); name != "" {
 			glog.V(2).Infof("reject %s %s: header %s is sent more than once", r.Method, r.URL.Path, name)
 			s3err.WriteErrorResponseWithMessage(w, r, s3err.ErrInvalidRequest, fmt.Sprintf("The header %s has more than one value.", name))

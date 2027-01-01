@@ -333,7 +333,8 @@ Custom claims are always exposed under the `oidc:` prefix, so a trust policy mus
 ```
 
 A multi-valued claim (such as a `roles` array) matches when any of its values equals
-the condition value. The same `oidc:` keys can be interpolated into policy resources,
+the condition value. Numbers and booleans are compared as text, a whole number with all of
+its digits: write it in quotes, since a number without them keeps about 15 digits. The same `oidc:` keys can be interpolated into policy resources,
 e.g. `arn:aws:s3:::bucket/${oidc:sub}/*`.
 
 ### roleMapping vs. trust policy
@@ -350,6 +351,10 @@ points and are not interchangeable:
   surfaced as the `oidc:` condition keys above for the trust policy to evaluate. A role
   that `roleMapping` names is refused, though, when the mapping does not give it to the
   token.
+
+Permission and bucket policies see the claims of the token as `jwt:` keys, and each value of
+a claim that is a list. They do not see `aud`, `exp`, `iat`, `nbf` and `jti`. `jwt:roles` is
+the `roles` claim; the role that `roleMapping` chose is the principal, `aws:PrincipalArn`.
 
 A rule's `value` is compared with the claim case-sensitively, like `StringLike` in a trust
 policy; `*` and `?` are wildcards. Write it in the spelling the provider puts into the

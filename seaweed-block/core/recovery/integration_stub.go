@@ -7,6 +7,7 @@ import (
 	"log"
 	"net"
 	"sync"
+	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/storage"
 )
@@ -485,11 +486,17 @@ func (b *ReplicaBridge) Serve(ctx context.Context, conn net.Conn) (uint64, error
 func (b *ReplicaBridge) AcceptDualLaneLoop(ctx context.Context, ln net.Listener) {
 	for {
 		conn, err := ln.Accept()
-		if err != nil {
-			// Listener closed (caller's signal) or fatal accept error;
-			// either way, stop. Per-conn goroutines spawned earlier
+		if errors.Is(err, net.ErrClosed) {
+			// The caller's signal. Per-conn goroutines spawned earlier
 			// keep running until they exit on their own.
 			return
+		}
+		if err != nil {
+			// Out of file descriptors or of memory, for example. The next call can
+			// succeed, and nobody would start this loop again.
+			log.Printf("replica: dual-lane accept error: %v", err)
+			time.Sleep(time.Second)
+			continue
 		}
 		log.Printf("g7-debug: replica accepted dual-lane conn from %s", conn.RemoteAddr())
 		go func(c net.Conn) {

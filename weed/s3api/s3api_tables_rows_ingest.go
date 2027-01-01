@@ -14,6 +14,7 @@ import (
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables/rowchannel"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables/rowingest"
@@ -237,10 +238,13 @@ func (ri *tableRowIngester) readMetadataFile(ctx context.Context, bucket, locati
 	if size := filer.FileSize(entry); size > rowsMetadataMaxBytes {
 		return nil, fmt.Errorf("table metadata %s is %d bytes", location, size)
 	}
-	if len(entry.Content) > 0 {
-		return entry.Content, nil
+	content := entry.Content
+	if len(content) == 0 {
+		reader := filer.NewChunkStreamReaderFromLookup(ctx, filer.LookupFn(ri.s3a), entry.GetChunks())
+		defer reader.Close()
+		if content, err = io.ReadAll(reader); err != nil {
+			return nil, err
+		}
 	}
-	reader := filer.NewChunkStreamReaderFromLookup(ctx, filer.LookupFn(ri.s3a), entry.GetChunks())
-	defer reader.Close()
-	return io.ReadAll(reader)
+	return s3_sse.MaybeDecryptContent(content, entry)
 }

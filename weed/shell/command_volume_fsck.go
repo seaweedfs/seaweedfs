@@ -31,7 +31,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
 	"github.com/seaweedfs/seaweedfs/weed/storage/idx"
-	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -597,7 +596,7 @@ func (c *commandVolumeFsck) findExtraChunksInVolumeServers(dataNodeVolumeIdToVIn
 	// back on exit. The old `isReadOnlyReplicas[volumeId] = bool` leaked
 	// read-only state across replicas: if one replica was RO and another RW,
 	// the deferred cleanup would mark the originally-RW replica RO too.
-	readOnlyServerReplicas := make(map[uint32][]pb.ServerAddress)
+	readOnlyServerReplicas := make(map[uint32][]VInfo)
 	// Phase 1: collect orphan fids from every replica of every volume.
 	// The purge step runs in Phase 2, AFTER every replica has contributed.
 	// Running purge inside this loop (as the original code did) meant the
@@ -630,7 +629,7 @@ func (c *commandVolumeFsck) findExtraChunksInVolumeServers(dataNodeVolumeIdToVIn
 			}
 			isEcVolumeReplicas[volumeId] = vinfo.isEcVolume
 			if vinfo.isReadOnly {
-				readOnlyServerReplicas[volumeId] = append(readOnlyServerReplicas[volumeId], vinfo.server)
+				readOnlyServerReplicas[volumeId] = append(readOnlyServerReplicas[volumeId], vinfo)
 			}
 		}
 	}
@@ -688,10 +687,10 @@ func (c *commandVolumeFsck) findExtraChunksInVolumeServers(dataNodeVolumeIdToVIn
 
 // purgeOneVolume picks the orphan fids to delete for a single volume and
 // fires the delete RPC. It's split out of findExtraChunksInVolumeServers so
-// the `defer markVolumeWritable(context.Background(), ..., false, false)` at the bottom fires
-// between volumes — putting that defer inside the caller's for-loop would
-// leave every processed volume writable until the whole fsck run finished.
-func (c *commandVolumeFsck) purgeOneVolume(volumeId uint32, orphanReplicaFileIds map[string]int, replicaCount int, readOnlyReplicas []pb.ServerAddress) error {
+// the defer that puts the read-only marks back fires between volumes —
+// putting that defer inside the caller's for-loop would leave every processed
+// volume writable until the whole fsck run finished.
+func (c *commandVolumeFsck) purgeOneVolume(volumeId uint32, orphanReplicaFileIds map[string]int, replicaCount int, readOnlyReplicas []VInfo) (err error) {
 	orphanFileIds := make([]string, 0, len(orphanReplicaFileIds))
 	for fid, foundInReplicaCount := range orphanReplicaFileIds {
 		// Default safety net: only purge fids every replica reported as
@@ -708,14 +707,23 @@ func (c *commandVolumeFsck) purgeOneVolume(volumeId uint32, orphanReplicaFileIds
 		fmt.Fprintf(c.writer, "purging process for volume %d.\n", volumeId)
 	}
 
-	needleVID := needle.VolumeId(volumeId)
-	for _, server := range readOnlyReplicas {
-		if err := markVolumeWritable(context.Background(), c.env.option.GrpcDialOption, needleVID, server, true, false); err != nil {
-			// Replicas flipped writable earlier roll back via the defer.
-			return fmt.Errorf("mark %v writable: %v", server, err)
+	for _, vinfo := range readOnlyReplicas {
+		putBack, markErr := volumeServerNeedles{c.env.option.GrpcDialOption}.makeWritable(&restoreReplica{vinfo: vinfo}, volumeId)
+		if putBack != nil {
+			defer func() {
+				if backErr := putBack(); backErr != nil {
+					err = errors.Join(err, fmt.Errorf("mark %v read-only again: %w", vinfo.server, backErr))
+				}
+			}()
 		}
-		fmt.Fprintf(c.writer, "temporarily marked %d on server %v writable for forced purge\n", volumeId, server)
-		defer markVolumeWritable(context.Background(), c.env.option.GrpcDialOption, needleVID, server, false, false)
+		if errors.Is(markErr, errDiskSpaceLow) {
+			continue // without a mark, it takes deletes
+		}
+		if markErr != nil {
+			// Replicas flipped writable earlier roll back via the defer.
+			return fmt.Errorf("mark %v writable: %v", vinfo.server, markErr)
+		}
+		fmt.Fprintf(c.writer, "temporarily marked %d on server %v writable for forced purge\n", volumeId, vinfo.server)
 	}
 
 	if *c.verbose {

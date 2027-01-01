@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
@@ -486,15 +487,52 @@ func TestUploadLimit503ReachesGoClientForLargeBody(t *testing.T) {
 	require.Equal(t, "1", resp.Header.Get("Retry-After"))
 }
 
+// mountUploadTestVolume gives vs a store with volume 1.
+func mountUploadTestVolume(t *testing.T, vs *VolumeServer) {
+	vs.store = newTraversalTestStore(t.TempDir())
+	t.Cleanup(vs.store.Close)
+	_, err := vs.AllocateVolume(context.Background(), &volume_server_pb.AllocateVolumeRequest{VolumeId: 1, Version: uint32(needle.GetCurrentVersion())})
+	require.NoError(t, err)
+	vs.guard = security.NewGuard(nil, "", 0, "", 0, "", "")
+}
+
+// An upload that cannot be stored whatever its body holds is answered while
+// there is no budget for it, and its body is not read.
+func TestUploadIsCheckedBeforeItIsCharged(t *testing.T) {
+	vs := newUploadLimitVolumeServer(10, 11, 50*time.Millisecond)
+	mountUploadTestVolume(t, vs)
+
+	for _, tc := range []struct {
+		target string
+		code   int
+	}{
+		{"/1,01637037d6", http.StatusServiceUnavailable},
+		{"/notavolume,01637037d6", http.StatusBadRequest},
+		{"/1", http.StatusBadRequest},
+		{"/1,0163", http.StatusBadRequest},
+		{"/1/01637037d6/name,02637037d6", http.StatusBadRequest},
+		{"/1/01637037d6.x,02637037d6", http.StatusBadRequest},
+		{"/1/01637037d6_,02637037d6", http.StatusBadRequest},
+		{"/2,01637037d6?type=replicate", http.StatusInternalServerError},
+	} {
+		r, body := uploadRequest(context.Background(), tc.target, 4)
+		w := httptest.NewRecorder()
+		vs.handleUploadRequest(w, r)
+		require.Equal(t, tc.code, w.Code, "%s: %s", tc.target, w.Body.String())
+		require.Zero(t, body.read.Load(), tc.target)
+		require.Equal(t, int64(11), atomic.LoadInt64(&vs.inFlightUploadDataSize), tc.target)
+	}
+}
+
 // An upload admitted through handleUploadRequest gives its charge back when
 // the handler returns, whatever the handler answered, so in-flight returns to
 // its baseline.
 func TestHandleUploadRequestReleasesItsCharge(t *testing.T) {
 	for _, limit := range []int64{0, 10} {
 		vs := newUploadLimitVolumeServer(limit, 3, 5*time.Second)
-		vs.guard = security.NewGuard(nil, "", 0, "", 0, "", "")
-		// Not a volume id, so PostHandler answers 400 without a store.
-		r, _ := uploadRequest(context.Background(), "/notavolume,0123456789abcdef", 4)
+		mountUploadTestVolume(t, vs)
+		// PostHandler answers 400 to the malformed query.
+		r, _ := uploadRequest(context.Background(), "/1,0123456789abcdef?%zz", 4)
 		w := httptest.NewRecorder()
 
 		vs.handleUploadRequest(w, r)

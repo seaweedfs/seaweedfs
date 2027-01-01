@@ -508,3 +508,22 @@ func TestExtractedMemberRenamedAfterFailedSaveKeepsChunks(t *testing.T) {
 		}
 	})
 }
+
+// The members of an archive are cut at the chunk size of the server, whatever
+// larger one the client asks for.
+func TestExtractedMembersTakeTheChunkSizeOfTheServer(t *testing.T) {
+	f := newRenameTestFiler(t, newRenameTestStore())
+	fs, _ := newInlineAppendUploadServer(t, f, 0, 1)
+	archive := buildTestZip(t, map[string]string{"big.bin": strings.Repeat("z", 2<<20)}, nil, nil)
+	r := httptest.NewRequest(http.MethodPut, "/dst/pack.zip?extract=zip&maxMB=2047", bytes.NewReader(archive))
+	w := httptest.NewRecorder()
+	fs.PostHandler(w, r, int64(len(archive)))
+
+	entry, err := f.FindEntry(r.Context(), "/dst/big.bin")
+	if err != nil {
+		t.Fatalf("%v: %s", err, w.Body.String())
+	}
+	if chunks := entry.GetChunks(); len(chunks) != 2 || entry.FileSize != 2<<20 {
+		t.Fatalf("%d bytes in %d chunks, want 2 chunks", entry.FileSize, len(chunks))
+	}
+}
