@@ -298,6 +298,7 @@ func (group *ChunkGroup) doSearchChunks(ctx context.Context, offset, fileSize in
 
 	sectionIndex, maxSectionIndex := SectionIndex(offset/SectionSize), SectionIndex(fileSize/SectionSize)
 	var sorted []SectionIndex
+	missing := 0
 	for si := sectionIndex; si <= maxSectionIndex; si++ {
 		if err := ctx.Err(); err != nil {
 			return false, 0, err
@@ -311,7 +312,11 @@ func (group *ChunkGroup) doSearchChunks(ctx context.Context, offset, fileSize in
 		section, foundSection := group.sections[si]
 		if whence == SEEK_DATA {
 			if !foundSection {
-				// A sparse file can miss billions of sections in a row.
+				// A sparse file can miss billions of sections in a row. Sorting
+				// those it has pays off only for more than it has.
+				if missing++; missing <= len(group.sections) {
+					continue
+				}
 				if sorted == nil {
 					sorted = slices.Sorted(maps.Keys(group.sections))
 				}
