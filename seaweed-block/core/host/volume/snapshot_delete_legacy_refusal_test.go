@@ -282,6 +282,14 @@ type headMovingFiler struct {
 	*adapterManifestFiler
 	passes atomic.Int64
 	move   func()
+	absent atomic.Bool // HEAD reads find nothing
+}
+
+func (f *headMovingFiler) LookupEntry(ctx context.Context, dir, name string) (*filerpb.Entry, error) {
+	if name == "HEAD" && f.absent.Load() {
+		return nil, chunkstore.ErrNotFound
+	}
+	return f.adapterManifestFiler.LookupEntry(ctx, dir, name)
 }
 
 func (f *headMovingFiler) UpdateEntry(ctx context.Context, dir string, e *filerpb.Entry, expected map[string][]byte) error {
@@ -292,9 +300,10 @@ func (f *headMovingFiler) UpdateEntry(ctx context.Context, dir string, e *filerp
 	return f.adapterManifestFiler.UpdateEntry(ctx, dir, e, expected)
 }
 
-// A delete whose HEAD write lost to a cleaning pass does not ask for another
-// pass on each try: that pass would refuse the next try as well.
-func TestSnapshotDeleteHolderDoesNotKeepTheCleaningThatRefusesItGoing(t *testing.T) {
+// newHeadMovingVolume is a version-1 HEAD with one snapshot "a", on a filer
+// whose first HEAD write meets a pass that already runs.
+func newHeadMovingVolume(t *testing.T) (*headMovingFiler, *chunkstore.BCatalog, chunkstore.VolumeRef, *chunkstore.LayoutStore) {
+	t.Helper()
 	ctx := context.Background()
 	filer := &headMovingFiler{adapterManifestFiler: &adapterManifestFiler{Filer: chunkstore.NewMemFiler(), blobs: map[string][]byte{}}}
 	cat, err := chunkstore.NewBCatalog(filer, filer, "/chunks")
@@ -326,8 +335,16 @@ func TestSnapshotDeleteHolderDoesNotKeepTheCleaningThatRefusesItGoing(t *testing
 			t.Errorf("the pass's HEAD write: %v", err)
 		}
 	}
+	filer.passes.Store(1)
+	return filer, cat, volume, st
+}
+
+// A delete whose HEAD write lost to a cleaning pass does not ask for another
+// pass on each try: that pass would refuse the next try as well.
+func TestSnapshotDeleteHolderDoesNotKeepTheCleaningThatRefusesItGoing(t *testing.T) {
+	ctx := context.Background()
+	filer, cat, volume, st := newHeadMovingVolume(t)
 	provider := &fakeChunkProvider{onKick: func() { filer.passes.Store(1) }}
-	filer.passes.Store(1) // a pass already runs when the delete comes
 	if _, err := NewChunkControl(provider, cat, volume).DeleteSnapshot(ctx, "v1", "a"); err != nil {
 		t.Fatalf("the delete, after %d kicks: %v; want it to land once the pass is over", len(provider.kicks), err)
 	}
@@ -336,6 +353,27 @@ func TestSnapshotDeleteHolderDoesNotKeepTheCleaningThatRefusesItGoing(t *testing
 	}
 	if len(provider.kicks) != 2 {
 		t.Fatalf("%d kicks; want one for the refused delete and one for its chunks", len(provider.kicks))
+	}
+}
+
+// HEAD gone after a later refused try: the read before a further kick finds
+// none, so the delete asks for no pass and refuses.
+func TestSnapshotDeleteHolderHeadGoneWhileRefusedKicksNoMore(t *testing.T) {
+	filer, cat, volume, _ := newHeadMovingVolume(t)
+	provider := &fakeChunkProvider{}
+	move := filer.move
+	provider.onKick = func() {
+		filer.move = func() {
+			move()
+			filer.absent.Store(true)
+		}
+		filer.passes.Store(1)
+	}
+	if _, err := NewChunkControl(provider, cat, volume).DeleteSnapshot(context.Background(), "v1", "a"); !errors.Is(err, layout.ErrHeadAbsent) {
+		t.Fatalf("the delete, with HEAD gone: %v; want ErrHeadAbsent", err)
+	}
+	if !filer.absent.Load() || len(provider.kicks) != 1 {
+		t.Fatalf("HEAD gone: %v, %d kicks; want the first refused try's kick only", filer.absent.Load(), len(provider.kicks))
 	}
 }
 
