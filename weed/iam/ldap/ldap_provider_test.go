@@ -2,7 +2,9 @@ package ldap
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/asn1"
+	"errors"
 	"net"
 	"strings"
 	"testing"
@@ -190,8 +192,42 @@ func TestAuthenticateGivesUpOnASilentServer(t *testing.T) {
 	}
 }
 
+// startTLSDone is the answer that the directory is ready for the handshake.
+var startTLSDone = []byte{0x30, 0x0c, 0x02, 0x01, 0x01, 0x78, 0x07, 0x0a, 0x01, 0x00, 0x04, 0x00, 0x04, 0x00}
+
+func TestStartTLSChecksTheNameOfTheServer(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer lis.Close()
+	asked := make(chan string, 1)
+	go func() {
+		conn, err := lis.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		conn.Read(make([]byte, 4096))
+		conn.Write(startTLSDone)
+		tls.Server(conn, &tls.Config{GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			asked <- hello.ServerName
+			return nil, errors.New("no certificate")
+		}}).Handshake()
+	}()
+
+	p := NewLDAPProvider("test")
+	_, port, _ := net.SplitHostPort(lis.Addr().String())
+	require.NoError(t, p.Initialize(&LDAPConfig{Server: "ldap://localhost:" + port, BaseDN: "dc=example", UseTLS: true}))
+	_, err = p.Authenticate(context.Background(), "alice:secret")
+	require.Error(t, err)
+	select {
+	case name := <-asked:
+		assert.Equal(t, "localhost", name)
+	default:
+		t.Fatalf("no handshake: %v", err)
+	}
+}
+
 func TestStartTLSGivesUpOnASilentServer(t *testing.T) {
-	startTLSDone := []byte{0x30, 0x0c, 0x02, 0x01, 0x01, 0x78, 0x07, 0x0a, 0x01, 0x00, 0x04, 0x00, 0x04, 0x00}
 	for name, answer := range map[string][]byte{"no answer": nil, "no handshake": startTLSDone} {
 		t.Run(name, func(t *testing.T) {
 			lis, err := net.Listen("tcp", "127.0.0.1:0")

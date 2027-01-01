@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"net"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -273,6 +274,7 @@ func (p *LDAPProvider) createConnection() (*ldap.Conn, error) {
 			conn.SetTimeout(p.config.ConnectionTimeout)
 			// StartTLS
 			tlsConfig := &tls.Config{
+				ServerName:         serverName(p.config.Server),
 				InsecureSkipVerify: p.config.InsecureSkipVerify,
 				MinVersion:         tls.VersionTLS12,
 			}
@@ -294,6 +296,15 @@ func (p *LDAPProvider) createConnection() (*ldap.Conn, error) {
 	// by default a request waits for ever
 	conn.SetTimeout(p.config.ConnectionTimeout)
 	return conn, nil
+}
+
+// serverName is the host that the certificate of the server has to name.
+func serverName(server string) string {
+	u, err := url.Parse(server)
+	if err != nil {
+		return ""
+	}
+	return u.Hostname()
 }
 
 // Close closes all connections in the pool
