@@ -10780,6 +10780,8 @@ mod tests {
                         "[guard]\nwhite_list = [\"10.0.0.2\", \"10.0.0.3\"]\n",
                         "2,3",
                     ),
+                    ("[guard]\nwhite_list = [[\"10.0.0.1\"]]\n", "2,3"),
+                    ("[guard]\nwhite_list.ip = \"10.0.0.1\"\n", "2,3"),
                     ("[guard]\nwhite_list = []\n", "1,2,3,4"),
                     ("[guard]\nwhite_list = \"10.0.0.0/x\"\n", ""),
                     ("[guard]\n", ""),

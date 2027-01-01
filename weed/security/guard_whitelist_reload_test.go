@@ -86,7 +86,9 @@ func TestReloadWhiteList(t *testing.T) {
 		start(nil)
 		reload(content)
 		requireAdmitted()
-		start(WhiteListSetting(util.GetViper()))
+		list, err := WhiteListSetting(util.GetViper())
+		require.NoError(t, err)
+		start(list)
 		requireAdmitted()
 		require.Error(t, g.CheckWhiteList())
 		g.UpdateSigningKeys("key", 0, "", 0, "", "")
@@ -99,6 +101,17 @@ func TestReloadWhiteList(t *testing.T) {
 	requireAdmitted("10.0.0.2", "10.0.0.3")
 	reload("[guard]\nwhite_list = \"10.0.0.1, 10.0.0.2 , 10.0.0.4/32\"\n")
 	requireAdmitted("10.0.0.1", "10.0.0.2", "10.0.0.4")
+
+	// Nor does a value that is not a list.
+	for _, invalid := range []string{"white_list = [[\"10.0.0.1\"]]", "white_list = [{ip = \"10.0.0.1\"}]", "white_list.ip = \"10.0.0.1\""} {
+		start([]string{"10.0.0.2"})
+		reload("[guard]\n" + invalid + "\n")
+		requireAdmitted("10.0.0.2")
+		fresh, _, _ := util.ReadConfiguration("security", "")
+		_, err := WhiteListSetting(fresh)
+		require.ErrorContains(t, err, "guard.white_list")
+	}
+	start(nil)
 	reload("[guard]\nwhite_list = []\n")
 	requireAdmitted(everyone...)
 	start(nil)

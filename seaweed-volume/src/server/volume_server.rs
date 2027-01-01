@@ -186,9 +186,13 @@ impl VolumeServerState {
             return;
         }
         let mut guard = self.guard.write().unwrap();
+        if sec.invalid_settings.contains(&"guard.white_list") {
+            tracing::error!(
+                "SIGHUP: guard.white_list is not a list of text, keeping the whitelist in effect"
+            );
         // An empty whitelist admits every host, so a guard.white_list that is
         // gone does not end the list in effect; one that is set to "" does.
-        if self.cli_white_list.is_empty() && sec.guard_white_list.is_none() {
+        } else if self.cli_white_list.is_empty() && sec.guard_white_list.is_none() {
             if guard.has_whitelist() {
                 tracing::warn!(
                     "SIGHUP: guard.white_list is not set, keeping the whitelist in effect"

@@ -265,16 +265,18 @@ func (g *Guard) ReloadWhiteList(flagList []string) {
 		}
 		return
 	}
-	g.UpdateWhiteList(append(slices.Clone(flagList), WhiteListSetting(fresh)...))
+	list, err := WhiteListSetting(fresh)
+	if err != nil {
+		glog.Errorf("reload guard.white_list: keeping the whitelist in effect, because %v", err)
+		return
+	}
+	g.UpdateWhiteList(append(slices.Clone(flagList), list...))
 }
 
 // WhiteListSetting returns the entries of guard.white_list, which is a comma
 // separated string or an array.
-func WhiteListSetting(v util.Configuration) []string {
-	if list := util.StringSplit(v.GetString("guard.white_list"), ","); len(list) > 0 {
-		return list
-	}
-	return v.GetStringSlice("guard.white_list")
+func WhiteListSetting(v *util.ViperProxy) ([]string, error) {
+	return listSetting(v, "guard.white_list")
 }
 
 // CheckWhiteList returns an error when the whitelist has entries and none of
