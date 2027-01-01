@@ -763,8 +763,17 @@ func (e *PolicyEngine) statementApplies(statement *Statement, evalCtx *Evaluatio
 		}
 	}
 
+	if statement.NotPrincipal != nil && e.excludedByNotPrincipal(statement, evalCtx) {
+		return false
+	}
+
 	// Check action match
-	if !e.matchesActions(statement.Action, evalCtx.Action, evalCtx) {
+	if len(statement.Action) > 0 || len(statement.NotAction) == 0 {
+		if !e.matchesActions(statement.Action, evalCtx.Action, evalCtx) {
+			return false
+		}
+	}
+	if len(statement.NotAction) > 0 && e.excludedByNotAction(statement, evalCtx) {
 		return false
 	}
 
@@ -779,6 +788,46 @@ func (e *PolicyEngine) statementApplies(statement *Statement, evalCtx *Evaluatio
 	}
 	checkNotResource := !stsAction || (statement.Principal == nil && roleName != "")
 	return !checkNotResource || len(statement.NotResource) == 0 || !e.excludedByNotResource(statement, evalCtx)
+}
+
+// excludedByNotPrincipal reports whether NotPrincipal names the caller. The name of
+// its role is enough to except a session from an Allow, but as in AWS not from a Deny.
+func (e *PolicyEngine) excludedByNotPrincipal(statement *Statement, evalCtx *EvaluationContext) bool {
+	allow := statement.Effect == "Allow"
+	principals, isMap := statement.NotPrincipal.(map[string]interface{})
+	if !isMap {
+		principals = map[string]interface{}{"AWS": statement.NotPrincipal}
+	}
+	for principalType, value := range principals {
+		contextKey := getPrincipalContextKey(principalType)
+		callers := conditionStrings(evalCtx.RequestContext[contextKey])
+		if contextKey == federatedProviderKey {
+			callers = slices.Concat(callers, evalCtx.FederatedProviders)
+		}
+		if principalType == "AWS" && allow {
+			callers = slices.Concat(callers, evalCtx.SessionOwners)
+		}
+		names := conditionStrings(value)
+		if allow && hasUnresolvedVariable(names, evalCtx) {
+			return true
+		}
+		for _, name := range names {
+			if slices.ContainsFunc(callers, func(caller string) bool { return awsIAMResourceMatch(name, caller, evalCtx) }) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// excludedByNotAction reports whether NotAction names the action. A request can be for
+// s3:*, which an Allow that excepts any S3 action does not grant.
+func (e *PolicyEngine) excludedByNotAction(statement *Statement, evalCtx *EvaluationContext) bool {
+	if e.matchesActions(statement.NotAction, evalCtx.Action, evalCtx) {
+		return true
+	}
+	return statement.Effect == "Allow" && (hasUnresolvedVariable(statement.NotAction, evalCtx) ||
+		slices.ContainsFunc(statement.NotAction, func(action string) bool { return awsIAMMatch(evalCtx.Action, action, evalCtx) }))
 }
 
 // excludedByNotResource reports whether NotResource takes the resource out of
@@ -1563,7 +1612,8 @@ func validateStatementWithType(statement *Statement, policyType string) error {
 		return fmt.Errorf("invalid effect: %s (must be Allow or Deny)", statement.Effect)
 	}
 
-	if len(statement.Action) == 0 {
+	// A trust policy has to name the sts: actions that it is for.
+	if len(statement.Action) == 0 && (len(statement.NotAction) == 0 || policyType == "trust") {
 		return fmt.Errorf("at least one action is required")
 	}
 
