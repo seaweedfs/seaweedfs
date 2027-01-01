@@ -371,7 +371,11 @@ http://127.0.0.1:9334/
 The dashboard is read-only. It has no promote, repair, rebuild, delete,
 failback, backup, restore, or cleanup controls.
 
-To generate live evidence from blockmaster:
+To generate live evidence from blockmaster, forward its port to this machine.
+On the node where blockmaster runs, leave the next command out. blockmaster uses
+that node's own network, so `127.0.0.1:9333` there already is blockmaster, and
+the port is taken. From any other machine the command is needed.
+`kubectl -n kube-system get pod -o wide` shows the node.
 
 ```bash
 kubectl -n kube-system port-forward deploy/sw-blockmaster 9333:9333

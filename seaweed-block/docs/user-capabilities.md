@@ -171,7 +171,11 @@ With the hostPath-backed alpha persistence path, QA gates verify:
 
 ## Read-Only Operations
 
-Port-forward blockmaster when reading live state:
+Port-forward blockmaster when reading live state.
+On the node where blockmaster runs, leave the next command out. blockmaster uses
+that node's own network, so `127.0.0.1:9333` there already is blockmaster, and
+the port is taken. From any other machine the command is needed.
+`kubectl -n kube-system get pod -o wide` shows the node.
 
 ```bash
 kubectl -n kube-system port-forward deploy/sw-blockmaster 9333:9333

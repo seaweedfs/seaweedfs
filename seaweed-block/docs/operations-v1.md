@@ -294,7 +294,11 @@ one. In the terminal that runs `sw-block ops`, set the TLS variables to the
 `operator-status` certificate the installer issued, in `$SW_BLOCK_TLS_DIR` when
 it was set, otherwise `${XDG_STATE_HOME:-$HOME/.local/state}/sw-block-alpha-tls`
 (do not copy the key into a report or artifact directory). Set `ARTIFACT_DIR` in that terminal
-too. First port-forward:
+too. First port-forward.
+On the node where blockmaster runs, leave the next command out. blockmaster uses
+that node's own network, so `127.0.0.1:9333` there already is blockmaster, and
+the port is taken. From any other machine the command is needed.
+`kubectl -n kube-system get pod -o wide` shows the node.
 
 ```bash
 kubectl -n kube-system port-forward svc/blockmaster 9333:9333
@@ -348,7 +352,9 @@ one. In the terminal that runs `sw-block ops`, set the TLS variables to the
 it was set, otherwise `${XDG_STATE_HOME:-$HOME/.local/state}/sw-block-alpha-tls`
 (do not copy the key into a report or artifact directory).
 
-Port-forward blockmaster:
+Port-forward blockmaster.
+On the node where blockmaster runs, leave the next command out:
+`127.0.0.1:9333` there already is blockmaster (section 5).
 
 ```bash
 kubectl -n kube-system port-forward svc/blockmaster 9333:9333
@@ -418,7 +424,9 @@ dashboard, CI job, or AI assistant can read without reconstructing events from
 TestOps logs.
 
 Port-forward the running `blockmaster` Deployment (with the TLS variables of
-section 6 set in the shell that runs `sw-block ops`):
+section 6 set in the shell that runs `sw-block ops`).
+On the node where blockmaster runs, leave the next command out:
+`127.0.0.1:9333` there already is blockmaster (section 5).
 
 ```bash
 kubectl -n kube-system port-forward deploy/sw-blockmaster 9333:9333
@@ -598,7 +606,7 @@ owner-reference cleanup should only affect matching Seaweed Block workloads.
 ## 8. Failure Collection
 
 If the PVC or generated `blockvolume` exists, collect inventory first, with
-blockmaster port-forwarded and the TLS variables of section 6 set:
+blockmaster reachable and the TLS variables set, both as in section 6:
 
 ```bash
 sw-block ops inventory \
