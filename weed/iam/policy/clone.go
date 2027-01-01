@@ -12,13 +12,13 @@ func (d *PolicyDocument) Clone() *PolicyDocument {
 	copied.Statement = slices.Clone(d.Statement)
 	for i := range copied.Statement {
 		s := &copied.Statement[i]
-		s.Principal, s.NotPrincipal = cloneValue(s.Principal), cloneValue(s.NotPrincipal)
+		s.Principal, s.NotPrincipal = CloneValue(s.Principal), CloneValue(s.NotPrincipal)
 		s.Action, s.NotAction = slices.Clone(s.Action), slices.Clone(s.NotAction)
 		s.Resource, s.NotResource = slices.Clone(s.Resource), slices.Clone(s.NotResource)
 		if s.Condition != nil {
 			conditions := make(map[string]map[string]interface{}, len(s.Condition))
 			for operator, keys := range s.Condition {
-				conditions[operator], _ = cloneValue(keys).(map[string]interface{})
+				conditions[operator], _ = CloneValue(keys).(map[string]interface{})
 			}
 			s.Condition = conditions
 		}
@@ -26,8 +26,8 @@ func (d *PolicyDocument) Clone() *PolicyDocument {
 	return &copied
 }
 
-// cloneValue copies a value as JSON has them.
-func cloneValue(value interface{}) interface{} {
+// CloneValue returns a deep copy of a value as JSON has them.
+func CloneValue(value interface{}) interface{} {
 	switch value := value.(type) {
 	case map[string]interface{}:
 		if value == nil {
@@ -35,13 +35,13 @@ func cloneValue(value interface{}) interface{} {
 		}
 		copied := make(map[string]interface{}, len(value))
 		for key, element := range value {
-			copied[key] = cloneValue(element)
+			copied[key] = CloneValue(element)
 		}
 		return copied
 	case []interface{}:
 		copied := slices.Clone(value)
 		for i := range copied {
-			copied[i] = cloneValue(copied[i])
+			copied[i] = CloneValue(copied[i])
 		}
 		return copied
 	case []string:

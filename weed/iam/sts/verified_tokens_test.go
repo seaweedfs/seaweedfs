@@ -15,7 +15,7 @@ func sessionTokenForTest(t testing.TB, generator *TokenGenerator, lifetime time.
 		WithRoleInfo("arn:aws:iam::role/reader", "reader:me", "arn:aws:sts::assumed-role/reader/me").
 		WithPolicies([]string{"read", "list"}).
 		WithSessionPolicy(`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}`)
-	claims.RequestContext = map[string]interface{}{"jwt:preferred_username": "me"}
+	claims.RequestContext = map[string]interface{}{"jwt:preferred_username": "me", "jwt:groups": []string{"readers"}}
 	token, err := generator.GenerateJWTWithClaims(claims)
 	require.NoError(t, err)
 	return token
@@ -34,7 +34,12 @@ func TestClaimsOfAVerifiedToken(t *testing.T) {
 		assert.Equal(t, want, claims)
 		claims.Policies[0] = "admin"
 		claims.RequestContext["is_admin"] = true
+		claims.RequestContext["jwt:groups"].([]interface{})[0] = "admins"
 		claims.issuedContext["jwt:preferred_username"] = "you"
+		claims.issuedContext["jwt:groups"].([]interface{})[0] = "admins"
+		claims.ExpiresAt.Time = claims.ExpiresAt.Add(time.Hour)
+		claims.NotBefore.Time = claims.NotBefore.Add(-time.Hour)
+		claims.IssuedAt.Time = claims.IssuedAt.Add(-time.Hour)
 		claims.SessionPolicy = ""
 	}
 	assert.Equal(t, 1, generator.verified.Len())

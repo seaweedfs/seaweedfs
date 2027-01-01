@@ -10,6 +10,7 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
 )
 
 // ComputeParentUser returns a stable per-identity hash derived from the OIDC
@@ -190,13 +191,18 @@ func (c *STSSessionClaims) ToSessionInfo(credGen *CredentialGenerator) *SessionI
 	}
 }
 
-// clone returns a copy whose lists and maps the caller may change.
+// clone returns a copy that the caller may change.
 func (c *STSSessionClaims) clone() *STSSessionClaims {
 	copied := *c
 	copied.Audience = slices.Clone(c.Audience)
 	copied.Policies = slices.Clone(c.Policies)
-	copied.RequestContext = maps.Clone(c.RequestContext)
-	copied.issuedContext = maps.Clone(c.issuedContext)
+	copied.RequestContext, _ = policy.CloneValue(c.RequestContext).(map[string]interface{})
+	copied.issuedContext, _ = policy.CloneValue(c.issuedContext).(map[string]interface{})
+	for _, date := range []**jwt.NumericDate{&copied.ExpiresAt, &copied.NotBefore, &copied.IssuedAt} {
+		if *date != nil {
+			*date = &jwt.NumericDate{Time: (*date).Time}
+		}
+	}
 	return &copied
 }
 
