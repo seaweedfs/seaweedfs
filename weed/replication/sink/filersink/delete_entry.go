@@ -79,7 +79,8 @@ func (fs *FilerSink) deleteEntry(key string, oldEntry *filer_pb.Entry, deleteInc
 						glog.Warningf("keep %s, which the source deleted: here it is or holds an object under Object Lock", key)
 						return nil
 					}
-					// a lock set from here on fails the delete, and the retry finds it
+					// A lock set on it from here on fails the delete, and the retry finds it.
+					// The filer does not look at the locks of what is in a folder.
 					request.ExpectedExtended = s3_objectlock.ObjectLockState(cmp.Or(existing, oldEntry))
 				}
 			}
@@ -138,7 +139,7 @@ func keepsLocked(client filer_pb.SeaweedFilerClient, key string, oldEntry *filer
 // since the attributes stay when a lock ends.
 func hasOwnLock(existing, oldEntry *filer_pb.Entry, now time.Time) bool {
 	lock := s3_objectlock.ObjectLockState(existing)
-	if sameObjectVersion(existing, oldEntry) || getEntryMtimeNs(existing) == getEntryMtimeNs(oldEntry) {
+	if sameWrite(existing, oldEntry) {
 		for attribute := range oldEntry.Extended {
 			delete(lock, attribute)
 		}

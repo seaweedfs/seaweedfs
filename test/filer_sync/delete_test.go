@@ -29,15 +29,32 @@ func (c *cluster) lock(path string) {
 	})
 }
 
+// waitObjectLock waits until the bucket is there with Object Lock enabled.
+func (c *cluster) waitObjectLock(bucket string) {
+	c.t.Helper()
+	c.eventually("the bucket has Object Lock", func() error {
+		entry, err := c.entry(bucket)
+		if err == nil && len(entry.Extended[s3_constants.ExtObjectLockEnabledKey]) == 0 {
+			err = filer_pb.ErrNotFound
+		}
+		return err
+	})
+}
+
+func (c *cluster) enableObjectLock(bucket string) {
+	c.t.Helper()
+	c.update(bucket, func(entry *filer_pb.Entry) {
+		entry.Extended = map[string][]byte{s3_constants.ExtObjectLockEnabledKey: []byte(s3_constants.ObjectLockEnabled)}
+	})
+}
+
 // A delete takes what the source has deleted, not what the target got meanwhile.
 func TestDeleteOfAFolderWrittenToOnTheOtherSide(t *testing.T) {
 	const bucket = "/buckets/records"
 	a, b := startCluster(t, "a", t.TempDir(), ""), startCluster(t, "b", t.TempDir(), "")
 	folders := []string{"/empty", "/written", "/marker", "/locked", "/unlocked"}
 	a.must(a.put(bucket+"/first", "one"))
-	a.update(bucket, func(entry *filer_pb.Entry) {
-		entry.Extended = map[string][]byte{s3_constants.ExtObjectLockEnabledKey: []byte(s3_constants.ObjectLockEnabled)}
-	})
+	a.enableObjectLock(bucket)
 	for _, folder := range folders {
 		a.must(a.put(bucket+folder+"/old", "one"))
 	}
@@ -46,13 +63,7 @@ func TestDeleteOfAFolderWrittenToOnTheOtherSide(t *testing.T) {
 	for _, folder := range folders {
 		b.waitContent("one", bucket+folder+"/old")
 	}
-	b.eventually("the bucket has Object Lock", func() error {
-		entry, err := b.entry(bucket)
-		if err == nil && len(entry.Extended[s3_constants.ExtObjectLockEnabledKey]) == 0 {
-			err = filer_pb.ErrNotFound
-		}
-		return err
-	})
+	b.waitObjectLock(bucket)
 	running.stop()
 
 	for _, folder := range folders[:3] {
@@ -83,5 +94,68 @@ func TestDeleteOfAFolderWrittenToOnTheOtherSide(t *testing.T) {
 	b.must(err)
 	if len(entry.Extended[s3_constants.ExtRetentionUntilDateKey]) == 0 {
 		t.Errorf("the locked folder was deleted and made again: %v", entry)
+	}
+}
+
+// The name of a folder that the target keeps is used again on the source: the
+// sync goes on, and the target still has what it kept.
+func TestKeptFolderWhoseNameIsUsedAgain(t *testing.T) {
+	const bucket = "/buckets/records"
+	a, b := startCluster(t, "a", t.TempDir(), ""), startCluster(t, "b", t.TempDir(), "")
+	folders := []string{"/file", "/moved-file", "/moved-folder", "/moved-on", "/marker", "/replaced"}
+	a.must(a.put(bucket+"/first", "one"))
+	a.enableObjectLock(bucket)
+	for _, folder := range folders {
+		a.must(a.put(bucket+folder+"/old", "one"))
+		a.must(a.put(bucket+"/f"+folder, "one"))
+		a.must(a.put(bucket+"/d"+folder+"/x/y", "one"))
+	}
+	running := startSync(t, a, b, "/", "/", false)
+	for _, folder := range folders {
+		b.waitContent("one", bucket+folder+"/old", bucket+"/f"+folder, bucket+"/d"+folder+"/x/y")
+	}
+	b.waitObjectLock(bucket)
+	running.stop()
+
+	for _, folder := range folders {
+		a.remove(bucket + folder + "/old")
+		if folder != "/replaced" {
+			a.remove(bucket + folder)
+		}
+		if folder != "/marker" {
+			b.must(b.put(bucket+folder+"/new", "two"))
+			b.lock(bucket + folder + "/new")
+		}
+	}
+	b.remove(bucket + "/marker/old")
+	b.lock(bucket + "/marker")
+	a.must(a.put(bucket+"/file", "three"))
+	a.rename(bucket+"/f/moved-file", bucket+"/moved-file")
+	a.must(a.put(bucket+"/moved-on", "three"))
+	a.rename(bucket+"/moved-on", bucket+"/moved-to")
+	for _, folder := range []string{"/moved-folder", "/marker", "/replaced"} {
+		a.rename(bucket+"/d"+folder, bucket+folder)
+	}
+
+	startSync(t, a, b, "/", "/", false)
+	for _, folder := range folders {
+		// it waits for the events before it, and is not sent after one that fails
+		a.must(a.put(bucket+folder+"/last", "four"))
+		b.waitContent("four", bucket+folder+"/last")
+		if folder != "/marker" {
+			b.waitContent("two", bucket+folder+"/new")
+			a.waitContent("two", bucket+folder+"/new")
+		}
+	}
+	b.waitContent("three", bucket+"/moved-to")
+	for _, folder := range []string{"/moved-folder", "/marker", "/replaced"} {
+		b.waitContent("one", bucket+folder+"/x/y")
+	}
+	for _, path := range []string{"/marker", "/file/new", "/replaced/new"} {
+		entry, err := b.entry(bucket + path)
+		b.must(err)
+		if len(entry.Extended[s3_constants.ExtRetentionUntilDateKey]) == 0 {
+			t.Errorf("%s has lost its lock: %v", path, entry)
+		}
 	}
 }

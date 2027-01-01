@@ -162,6 +162,10 @@ func (c *moveCluster) AtomicRenameEntry(_ context.Context, req *filer_pb.AtomicR
 	if entry == nil {
 		return nil, fmt.Errorf("%s not found", oldPath)
 	}
+	newPath := req.NewDirectory + "/" + req.NewName
+	if target := c.at(newPath); target != nil && (target.IsDirectory != entry.IsDirectory || c.holdsEntries(newPath)) {
+		return nil, fmt.Errorf("%s move error: refused for what is at %s", oldPath, newPath)
+	}
 	c.mu.Lock()
 	c.moved = append(c.moved, proto.Clone(entry).(*filer_pb.Entry))
 	delete(c.entries, oldPath)
