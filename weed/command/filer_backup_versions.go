@@ -81,6 +81,11 @@ func latestPointer(dirEntry *filer_pb.Entry) string {
 	return string(dirEntry.Extended[s3_constants.ExtLatestVersionFileNameKey])
 }
 
+// namesVersion reports whether a .versions directory tells what its key holds.
+func namesVersion(dirEntry *filer_pb.Entry) bool {
+	return latestPointer(dirEntry) != "" || string(dirEntry.GetExtended()[s3_constants.ExtNullVersionIsLatestKey]) == "true"
+}
+
 // lockFor serializes the handling of one event by the key the flattened mirror
 // writes to: versions-related events lock their object key, everything else its
 // own path, so a pointer update and a regular-path write to the same object
@@ -189,8 +194,14 @@ func (f *s3VersionFlattener) process(resp *filer_pb.SubscribeMetadataResponse) (
 	if oldVersionsDir == "" && newVersionsDir == "" {
 		return f.processRegularPath(resp, targetDir, message)
 	}
+	// A folder that names no version can be an object of a bucket made in the same
+	// second, so its time does not count.
+	tsNs := resp.TsNs
+	if !namesVersion(message.OldEntry) && !namesVersion(message.NewEntry) {
+		tsNs = math.MaxInt64
+	}
 	// a rename stays in its bucket
-	if kept, err := f.keepsVersions(targetDir, resp.TsNs); !kept {
+	if kept, err := f.keepsVersions(targetDir, tsNs); !kept {
 		return err != nil, err
 	}
 

@@ -687,6 +687,31 @@ func TestFlattenOnlyInBucketsWithVersions(t *testing.T) {
 		})
 	}
 
+	// The creation time of a bucket has whole seconds. An object that is stored in
+	// the same second belongs to the new bucket, versions do not.
+	recreated.Attributes.Crtime = 10
+	object := &filer_pb.Entry{Name: "k.versions", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mime: s3_constants.FolderMimeType}}
+	versions := &filer_pb.Entry{Name: "k.versions", IsDirectory: true, Extended: pointerTo("1")}
+	cleared := &filer_pb.Entry{Name: "k.versions", IsDirectory: true}
+	for _, tc := range []struct {
+		name               string
+		oldEntry, newEntry *filer_pb.Entry
+		flatten            bool
+	}{
+		{"object stored", nil, object, false},
+		{"object deleted", object, nil, false},
+		{"last version deleted", versions, cleared, true},
+		{"versions deleted", versions, nil, true},
+	} {
+		t.Run("same second, "+tc.name, func(t *testing.T) {
+			f, rs := newFlattener(map[string]*filer_pb.Entry{"/buckets/b": recreated})
+			handled, err := f.process(event("/buckets/b", "", tc.oldEntry, tc.newEntry))
+			require.NoError(t, err)
+			require.Equal(t, tc.flatten, handled)
+			require.Equal(t, tc.flatten, len(rs.deleted) == 1)
+		})
+	}
+
 	// neither the snapshot nor the object next to it takes the folder for versions
 	entries := map[string]*filer_pb.Entry{
 		"/buckets/b":                unversioned,
