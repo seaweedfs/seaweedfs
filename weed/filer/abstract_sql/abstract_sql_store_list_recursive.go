@@ -2,6 +2,7 @@ package abstract_sql
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -32,6 +33,9 @@ func (store *AbstractSqlStore) ListRecursivePrefixedEntries(ctx context.Context,
 	}
 	db, table, shortPath, err := store.getTxOrDB(ctx, dirPath, true)
 	if err != nil {
+		if errors.Is(err, ErrInvalidBucketName) {
+			return "", nil
+		}
 		return "", fmt.Errorf("findDB %s : %v", dirPath, err)
 	}
 	base := ""

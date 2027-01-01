@@ -39,6 +39,9 @@ func (store *AbstractSqlStore) DropInodePointers(ctx context.Context, path util.
 		return nil
 	}
 	if err != nil {
+		if errors.Is(err, ErrInvalidBucketName) {
+			return nil
+		}
 		return err
 	}
 	_, table := store.kvSql()

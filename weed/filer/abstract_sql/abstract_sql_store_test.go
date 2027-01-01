@@ -13,6 +13,7 @@ import (
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -148,6 +149,42 @@ func TestBucketHooksSkipInvalidBucketNames(t *testing.T) {
 
 	if want := []string{"create mybucket", "drop mybucket"}; !reflect.DeepEqual(gen.calls, want) {
 		t.Errorf("DDL calls = %q, want %q", gen.calls, want)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Error(err)
+	}
+}
+
+// A folder of /buckets whose name cannot be a bucket is empty: it does not stop a
+// walk over the buckets, and can be deleted. Nothing can be written into it.
+func TestFolderThatCannotBeABucketIsEmpty(t *testing.T) {
+	db, mock, err := sqlmock.New() // refuses every query
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store := &AbstractSqlStore{DB: db, SupportBucketTable: true}
+	ctx := context.Background()
+
+	for _, dir := range []util.FullPath{"/buckets/" + DEFAULT_TABLE, "/buckets/My_Folder", "/buckets/My_Folder/sub"} {
+		if last, err := store.ListDirectoryEntries(ctx, dir, "", true, 10, nil); last != "" || err != nil {
+			t.Errorf("list %s: %q, %v", dir, last, err)
+		}
+		if err := store.DeleteFolderChildren(ctx, dir); err != nil {
+			t.Errorf("delete the children of %s: %v", dir, err)
+		}
+		if err := store.DropInodePointers(ctx, dir, nil); err != nil {
+			t.Errorf("drop the inode pointers of %s: %v", dir, err)
+		}
+		if _, err := store.FindEntry(ctx, dir+"/a"); !errors.Is(err, filer_pb.ErrNotFound) {
+			t.Errorf("find %s/a: %v", dir, err)
+		}
+		if err := store.DeleteEntry(ctx, dir+"/a"); err != nil {
+			t.Errorf("delete %s/a: %v", dir, err)
+		}
+		if err := store.InsertEntry(ctx, &filer.Entry{FullPath: dir + "/a"}); !errors.Is(err, ErrInvalidBucketName) {
+			t.Errorf("insert %s/a: %v, want %v", dir, err, ErrInvalidBucketName)
+		}
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Error(err)
