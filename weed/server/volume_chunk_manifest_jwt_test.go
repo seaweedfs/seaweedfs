@@ -72,6 +72,19 @@ func TestChunkManifestUploadWithOnlyAReadKey(t *testing.T) {
 	require.Equal(t, http.StatusCreated, putManifest(vs, "1,0400001234", "?cm=true", ""), "without any key")
 }
 
+// Storing the manifest can outlast its JWT, so the forward carries a fresh one.
+func TestChunkManifestForwardWithOnlyAReadKey(t *testing.T) {
+	const fid = "1,0100001234"
+	key := security.SigningKey("read-key")
+	vs := expiryVolume(t, nil)
+	vs.guard = security.NewGuard(nil, "", 0, string(key), 10, "", "")
+	incoming := httptest.NewRequest(http.MethodPut, "/"+fid+"?cm=true", nil)
+	incoming.Header.Set("Authorization", security.BearerPrefix+expirySignedToken(t, key, fid, time.Now().Add(-time.Minute)))
+
+	forwarded := vs.replicaJwt(incoming, "1", "0100001234", true, nil)()
+	require.Equal(t, http.StatusCreated, putManifest(vs, fid, "?cm=true&type=replicate", forwarded))
+}
+
 func TestLookupGivesManifestJwtOnlyOnRequest(t *testing.T) {
 	const fid = "7,01637037d6"
 	ms := newLeaderMaster()

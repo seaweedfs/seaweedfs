@@ -4147,9 +4147,15 @@ async fn store_upload(
         } else {
             matches!(checked, Ok(true))
         };
-        let replica_jwt = (!guard.signing_key.is_empty()).then(|| ReplicaJwt {
-            signing_key: guard.signing_key.clone(),
-            expires_after_sec: guard.expires_after_sec,
+        let (signing_key, expires_after_sec) =
+            if guard.signing_key.is_empty() && allows_chunk_manifest {
+                (&guard.read_signing_key, guard.read_expires_after_sec)
+            } else {
+                (&guard.signing_key, guard.expires_after_sec)
+            };
+        let replica_jwt = (!signing_key.is_empty()).then(|| ReplicaJwt {
+            signing_key: signing_key.clone(),
+            expires_after_sec,
             file_id: file_id.clone(),
             chunk_manifest: allows_chunk_manifest,
         });
@@ -15884,6 +15890,68 @@ pub(crate) mod tests {
                     assert_eq!(status, StatusCode::UNAUTHORIZED, "{write_key} {query}");
                 }
             }
+        }
+    }
+
+    /// Storing a manifest can outlast its JWT, so the forward carries a fresh
+    /// one, also when only the read key is set.
+    #[tokio::test]
+    async fn http_chunk_manifest_forward_carries_a_fresh_jwt() {
+        use crate::security::{SigningKey, decode_jwt, gen_chunk_manifest_jwt};
+        use crate::storage::super_block::ReplicaPlacement;
+        use tower::ServiceExt;
+
+        let key = SigningKey(b"manifest-key".to_vec());
+        for write_key in [true, false] {
+            let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+            let app = axum::Router::new().fallback(move |request: Request<Body>| {
+                let _ = sent.send(extract_jwt(request.headers(), request.uri()));
+                async { StatusCode::CREATED }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let peer = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut state = volume_test_state(&tmp);
+            Arc::get_mut(&mut state).unwrap().self_url = "127.0.0.1:8080".to_string();
+            *state.current_master_url.write().await = spawn_replica_master(peer).await;
+            state
+                .store
+                .read()
+                .unwrap()
+                .find_volume(VolumeId(1))
+                .unwrap()
+                .1
+                .set_replica_placement(ReplicaPlacement::from_string("001").unwrap())
+                .unwrap();
+            {
+                let mut guard = state.guard.write().unwrap();
+                if write_key {
+                    guard.signing_key = key.clone();
+                    guard.expires_after_sec = 60;
+                } else {
+                    guard.read_signing_key = key.clone();
+                    guard.read_expires_after_sec = 60;
+                }
+            }
+            let fid = format!("1,{:x}{TEST_COOKIE:08x}", 0x6e7a_0c0bu64);
+            let token = gen_chunk_manifest_jwt(&key, 3600, &fid).unwrap();
+            let response = super::super::volume_server::build_admin_router(state)
+                .oneshot(
+                    Request::builder()
+                        .method(Method::PUT)
+                        .uri(format!("/{fid}?cm=true"))
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .body(Body::from(r#"{"chunks":[]}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::CREATED, "{write_key}");
+            let forwarded = received.try_recv().unwrap().unwrap();
+            assert_ne!(forwarded, token, "{write_key}");
+            assert!(decode_jwt(&key, &forwarded, &[]).unwrap().cm);
         }
     }
 

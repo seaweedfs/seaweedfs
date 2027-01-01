@@ -61,15 +61,16 @@ func (vs *VolumeServer) replicaContentCrc32c(n *needle.Needle, contentCrc32c str
 // base file ID, which the request was already authorized for. Without a
 // signing key the incoming JWT passes through unchanged.
 func (vs *VolumeServer) replicaJwt(r *http.Request, vid, fid string, isChunkManifest bool, signingKey security.SigningKey) func() security.EncodedJwt {
+	genJwt, expiresAfterSec := security.GenJwtForVolumeServer, vs.guard.ExpiresAfterSec()
+	if isChunkManifest {
+		genJwt = security.GenJwtForChunkManifest
+		signingKey, _, expiresAfterSec = vs.guard.ChunkManifestKeys()
+	}
 	if len(signingKey) == 0 {
 		incoming := security.GetJwt(r)
 		return func() security.EncodedJwt { return incoming }
 	}
 	fileId := vid + "," + baseFid(fid)
-	genJwt := security.GenJwtForVolumeServer
-	if isChunkManifest {
-		genJwt = security.GenJwtForChunkManifest
-	}
 	return func() security.EncodedJwt {
 		// Minting unconditionally, rather than forwarding a still-valid incoming
 		// JWT, keeps a forward from carrying one that expires in flight. The cost
@@ -77,7 +78,7 @@ func (vs *VolumeServer) replicaJwt(r *http.Request, vid, fid string, isChunkMani
 		// on this server, so a new write signing key must be present as
 		// previous_key (verify-only) on every volume server before any volume
 		// server makes the new key current.
-		return genJwt(signingKey, vs.guard.ExpiresAfterSec(), fileId)
+		return genJwt(signingKey, expiresAfterSec, fileId)
 	}
 }
 
