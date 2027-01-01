@@ -755,6 +755,8 @@ func filerErrorCode(err error) filer_pb.FilerError {
 		return filer_pb.FilerError_LOCK_NOT_HELD
 	case errors.Is(err, filer_pb.ErrStoreNotShared):
 		return filer_pb.FilerError_STORE_NOT_SHARED
+	case errors.Is(err, filer_pb.ErrBucketNameTaken):
+		return filer_pb.FilerError_BUCKET_NAME_TAKEN
 	case errors.Is(err, filer_pb.ErrReadOnly):
 		return filer_pb.FilerError_READ_ONLY
 	case errors.Is(err, filer_pb.ErrBucketDeleted):

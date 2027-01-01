@@ -37,6 +37,9 @@ func RunsPerFilerGroup(name string, args []string) bool {
 		}
 		return findMissing
 	}
+	if name == "s3.bucket.names" {
+		return false // it covers all groups
+	}
 	if name == "fs.group.rename" {
 		return false // it would give all groups the same name
 	}

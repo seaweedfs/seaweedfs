@@ -556,6 +556,7 @@ var (
 	ErrTtlNotAllowed       = errors.New("ttl not allowed")
 	ErrLockNotHeld         = errors.New("lock not held")
 	ErrStoreNotShared      = errors.New("store not shared")
+	ErrBucketNameTaken     = errors.New("bucket name is taken")
 	ErrBucketDeleted       = errors.New("the bucket was deleted before the write")
 )
 
@@ -605,6 +606,8 @@ func FilerErrorToSentinel(code FilerError) error {
 		return ErrLockNotHeld
 	case FilerError_STORE_NOT_SHARED:
 		return ErrStoreNotShared
+	case FilerError_BUCKET_NAME_TAKEN:
+		return ErrBucketNameTaken
 	case FilerError_BUCKET_DELETED:
 		return ErrBucketDeleted
 	default:

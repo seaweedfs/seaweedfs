@@ -58,7 +58,11 @@ func clusterContextForJob(clusterContext *plugin_pb.ClusterContext, job *plugin_
 	if !runsPerFilerGroup(job.JobType) {
 		return clusterContext, nil
 	}
-	return clusterContextOf(clusterContext, job.Labels[FilerGroupLabel])
+	filerGroup, isLabelled := job.Labels[FilerGroupLabel]
+	if !isLabelled && len(clusterContext.GetFilerGroups()) == 1 {
+		filerGroup = clusterContext.FilerGroup // set if the caller asked for this one
+	}
+	return clusterContextOf(clusterContext, filerGroup)
 }
 
 // tagProposals marks what was found in one filer group. The same bucket or

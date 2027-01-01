@@ -27,6 +27,46 @@ func (f *Filer) IsBucket(entry *Entry) bool {
 
 }
 
+// claimNewBucket claims the name of the bucket that storing entry makes: entry
+// itself, or the missing bucket directory above it. An entry is stored before its
+// parents, so without the name it would be left there without a directory.
+func (f *Filer) claimNewBucket(ctx context.Context, entry *Entry) error {
+	bucket := f.DetectBucket(entry.FullPath)
+	if f.ClaimBucketName == nil || bucket == "" || strings.HasPrefix(bucket, ".") {
+		return nil
+	}
+	if !f.IsBucket(entry) {
+		if _, known := f.knownBuckets.Load(bucket); known {
+			return nil
+		}
+		dir := util.FullPath(f.DirBucketsPath).Child(bucket)
+		if dir == entry.FullPath {
+			return nil // a file
+		}
+		dirEntry, err := f.FindEntry(context.WithValue(ctx, lazyFetchContextKey{}, true), dir)
+		if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+			return err
+		}
+		// a file there becomes a bucket with the first entry below it
+		if err == nil && dirEntry.IsDirectory() {
+			f.knownBuckets.Store(bucket, true)
+			return nil
+		}
+	}
+	if err := f.ClaimBucketName(ctx, bucket); err != nil {
+		return fmt.Errorf("make bucket %s: %w", bucket, err)
+	}
+	return nil
+}
+
+func (f *Filer) holdBucketName(ctx context.Context, bucket string) (release func(context.Context)) {
+	f.knownBuckets.Delete(bucket)
+	if f.HoldBucketName == nil {
+		return func(context.Context) {}
+	}
+	return f.HoldBucketName(ctx, bucket)
+}
+
 // bucketAbove returns the path of the bucket that p is in, empty when p is in
 // none, is a bucket itself or is below a directory such as .system.
 func (f *Filer) bucketAbove(p util.FullPath) util.FullPath {

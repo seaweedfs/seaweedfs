@@ -127,6 +127,7 @@ type MasterServer struct {
 	adminLocks *AdminLocks
 
 	bucketLeases        bucketLeases
+	bucketNames         bucketNameChanges
 	bucketLoads         bucketLoads
 	forgetsBucketShards bool
 
