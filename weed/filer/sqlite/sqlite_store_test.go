@@ -246,3 +246,15 @@ func TestOverwriteInBucketNamedExcluded(t *testing.T) {
 		}
 	}
 }
+
+func TestBucketTables(t *testing.T) {
+	store := &SqliteStore{}
+	if err := store.initialize(filepath.Join(t.TempDir(), "filer.db"), createTableSql, upsertQuerySql); err != nil {
+		t.Fatal(err)
+	}
+	defer store.Shutdown()
+	if _, err := store.DB.Exec("PRAGMA journal_mode=WAL"); err != nil { // for its scan
+		t.Fatal(err)
+	}
+	store_test.TestBucketTables(t, store, store.DB)
+}

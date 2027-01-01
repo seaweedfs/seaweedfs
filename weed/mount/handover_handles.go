@@ -22,6 +22,7 @@ import (
 //	fh, fhs, counter            crosses: fhs are the ids the kernel holds, one per open, and counter
 //	                            their number. fh is the id of the first open and keys the handle's
 //	                            lock for as long as the handle lives, also once that open is closed.
+//	appendLost                  crosses with the opens that it names.
 //	inode                       crosses.
 //	entry                       crosses (filer_pb.Entry); the chunk group over it is rebuilt without
 //	                            any RPC, a manifest chunk is resolved lazily (chunkViewStale).
@@ -211,7 +212,7 @@ func (wfs *WFS) exportFileHandles(e *handoverEncoder, handles []*FileHandle) err
 			RenamedTsNs:         fh.renamedTsNs.Load(),
 		}
 		for id, appendMode := range fh.fhs {
-			rec.Opens = append(rec.Opens, &hpb.OpenFh{Fh: uint64(id), Append: appendMode})
+			rec.Opens = append(rec.Opens, &hpb.OpenFh{Fh: uint64(id), Append: appendMode, AppendLost: fh.appendLost[id]})
 		}
 		slices.SortFunc(rec.Opens, func(a, b *hpb.OpenFh) int { return compareU64(a.Fh, b.Fh) })
 		fh.entry.RLock()
@@ -365,6 +366,12 @@ func (wfs *WFS) restoreFileHandle(rec *hpb.FileHandle) *FileHandle {
 	for _, o := range rec.Opens {
 		fh.fhs[FileHandleId(o.Fh)] = o.Append
 		fh.takenOver[FileHandleId(o.Fh)] = true
+		if o.AppendLost {
+			if fh.appendLost == nil {
+				fh.appendLost = make(map[FileHandleId]bool)
+			}
+			fh.appendLost[FileHandleId(o.Fh)] = true
+		}
 	}
 	if rec.SavedName != "" {
 		saved := util.FullPath(rec.SavedDir).Child(rec.SavedName)

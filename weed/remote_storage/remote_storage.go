@@ -123,6 +123,14 @@ var (
 	ErrBucketNameTaken   = errors.New("this bucket name is taken on the remote")
 )
 
+// ErrBucketNotEmpty is returned by DeleteBucket when the remote keeps the bucket
+// for what is in it, such as old versions that ListDirectory does not show.
+var ErrBucketNotEmpty = errors.New("the remote bucket is not empty")
+
+// ErrBucketNotFound is returned by ListDirectory when the remote says that the
+// bucket does not exist.
+var ErrBucketNotFound = errors.New("the remote bucket does not exist")
+
 // ErrRemoteObjectChanged is returned by the ReadFile variants when the object no longer has the ETag of IfMatchEtag in the location.
 var ErrRemoteObjectChanged = errors.New("remote object changed")
 
@@ -182,6 +190,13 @@ type RemoteStorageConditionalDeleter interface {
 // some take "\" for "/". StoresKey looks for the exact key in a listing.
 type RemoteStorageKeyChecker interface {
 	StoresKey(loc *remote_pb.RemoteStorageLocation) (bool, error)
+}
+
+// RemoteStorageBucketChecker is an optional interface for remote storage clients
+// whose DeleteBucket also deletes what ListDirectory does not show, such as old
+// versions. IsBucketEmpty looks for that too; a bucket that is gone is empty.
+type RemoteStorageBucketChecker interface {
+	IsBucketEmpty(name string) (bool, error)
 }
 
 // CacheWaitTimeout is how long a read of an uncached remote-only object waits

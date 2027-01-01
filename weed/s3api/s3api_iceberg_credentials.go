@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
@@ -195,7 +196,7 @@ func (s3a *S3ApiServer) VendTableCredentials(ctx context.Context, principal, buc
 		}
 	}
 
-	resp, err := stsService.AssumeRoleForPrincipal(ctx, request)
+	resp, err := s3a.iam.iamManager().AssumeRoleForPrincipal(ctx, request)
 	if err != nil {
 		return nil, err
 	}
@@ -218,7 +219,7 @@ func (s3a *S3ApiServer) stsService() *sts.STSService {
 	return s3a.iam.stsService()
 }
 
-func (iam *IdentityAccessManagement) stsService() *sts.STSService {
+func (iam *IdentityAccessManagement) iamManager() *integration.IAMManager {
 	if iam.iamIntegration == nil {
 		return nil
 	}
@@ -226,7 +227,11 @@ func (iam *IdentityAccessManagement) stsService() *sts.STSService {
 	if !ok {
 		return nil
 	}
-	manager := provider.GetIAMManager()
+	return provider.GetIAMManager()
+}
+
+func (iam *IdentityAccessManagement) stsService() *sts.STSService {
+	manager := iam.iamManager()
 	if manager == nil {
 		return nil
 	}

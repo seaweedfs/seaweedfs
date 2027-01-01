@@ -4,6 +4,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -25,13 +26,41 @@ type SigningKey []byte
 const BearerPrefix = "Bearer "
 
 // SeaweedFileIdClaims is created by Master server(s) and consumed by Volume server(s),
-// restricting the access this JWT allows to only a single file.
+// restricting the access this JWT allows to the file ids of one assignment.
 type SeaweedFileIdClaims struct {
 	Fid string `json:"fid"`
+	// Count is how many file ids the JWT holds for: Fid, and Fid_1 up to
+	// Fid_<Count-1>. Signers of older versions leave it out.
+	Count uint64 `json:"cnt,omitempty"`
 	// ChunkManifest allows storing Fid as a chunk manifest. The volume server
 	// reads and deletes the file ids a manifest lists on its own authority.
 	ChunkManifest bool `json:"cm,omitempty"`
 	jwt.RegisteredClaims
+}
+
+// Covers reports whether the JWT holds for fileId. Without a Count it holds for
+// as many file ids as a master hands out at once.
+func (c *SeaweedFileIdClaims) Covers(fileId string) bool {
+	base, delta, err := splitDelta(fileId)
+	if err != nil || base != c.Fid {
+		return false
+	}
+	if c.Count == 0 {
+		return delta < math.MaxUint32
+	}
+	return delta < c.Count
+}
+
+// splitDelta cuts the "_<delta>" off a file id, as needle.ParsePath does.
+func splitDelta(fileId string) (base string, delta uint64, err error) {
+	sep := strings.LastIndex(fileId, "_")
+	if sep <= 0 {
+		return fileId, 0, nil
+	}
+	if sep < len(fileId)-1 {
+		delta, err = strconv.ParseUint(fileId[sep+1:], 10, 64)
+	}
+	return fileId[:sep], delta, err
 }
 
 // SeaweedFilerClaims is created e.g. by S3 proxy server and consumed by Filer server.
@@ -165,6 +194,8 @@ func GenJwtForFilerAdmin(signingKey SigningKey, expiresAfterSec int) EncodedJwt 
 	return EncodedJwt(encoded)
 }
 
+// GenJwtForVolumeServer creates a JWT for fileId. With a "_<delta>" it also holds
+// for the file ids of the assignment before that one.
 func GenJwtForVolumeServer(signingKey SigningKey, expiresAfterSec int, fileId string) EncodedJwt {
 	return signFileIdClaims(signingKey, expiresAfterSec, SeaweedFileIdClaims{Fid: fileId})
 }
@@ -183,12 +214,17 @@ func AllowsChunkManifest(signingKey SigningKey, encoded EncodedJwt, fileId strin
 	}
 	claims := &SeaweedFileIdClaims{}
 	_, err := decodeJwt(signingKey, previousKeys, encoded, claims, jwt.WithTimeFunc(func() time.Time { return at }))
-	return err == nil && claims.Fid == fileId && claims.ChunkManifest
+	return err == nil && claims.Covers(fileId) && claims.ChunkManifest
 }
 
 func signFileIdClaims(signingKey SigningKey, expiresAfterSec int, claims SeaweedFileIdClaims) EncodedJwt {
 	if len(signingKey) == 0 {
 		return ""
+	}
+
+	claims.Count = 1
+	if base, delta, err := splitDelta(claims.Fid); err == nil && delta < math.MaxUint32 {
+		claims.Fid, claims.Count = base, delta+1
 	}
 
 	if expiresAfterSec > 0 {

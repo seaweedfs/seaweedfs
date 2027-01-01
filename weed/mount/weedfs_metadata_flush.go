@@ -2,6 +2,7 @@ package mount
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -115,7 +116,24 @@ func (wfs *WFS) forEachOpenHandle(dirtyOnly bool, fn func(fh *FileHandle)) {
 	wg.Wait()
 }
 
-// flushFileMetadata flushes the current file metadata to the filer without
+// errFilerAppends: the filer is to append the handle's records, where the periodic
+// flush would store them over another client's.
+var errFilerAppends = errors.New("the filer is to append the records")
+
+// flushFileMetadata is the periodic flush of fh. Records that the filer is to append
+// go the way of an fsync. If they are given up, the next close or fsync reports it.
+func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
+	err := wfs.publishFileMetadata(fh)
+	if !errors.Is(err, errFilerAppends) {
+		return err
+	}
+	if code := wfs.doFlush(context.Background(), fh, unknownCallerId, unknownCallerId, false, metadataFlushTimeout); code != fuse.OK {
+		return fmt.Errorf("append: %v", code)
+	}
+	return nil
+}
+
+// publishFileMetadata flushes the current file metadata to the filer without
 // flushing dirty pages from memory. This updates chunk references in the filer
 // so volume.fsck can see them, while keeping data in the write buffer.
 //
@@ -129,7 +147,7 @@ func (wfs *WFS) forEachOpenHandle(dirtyOnly bool, fn func(fh *FileHandle)) {
 // needed here. The local locks below serialize within this mount: like a
 // close, the publication waits for a rename of the file in flight and then
 // writes the name the rename left.
-func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
+func (wfs *WFS) publishFileMetadata(fh *FileHandle) error {
 	dir, name := fh.FullPath().DirAndName()
 	fileFullPath, dir, name, release, err := wfs.lockFlushTarget(fh, "flushMetadata", dir, name)
 	if err != nil {
@@ -169,6 +187,18 @@ func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 	unstored := fh.unstoredRanges()
 	if fh.dirtyPages.HasLostUploads() {
 		return nil // the bytes are gone, and every flush of the handle fails
+	}
+	base, filerAppends := wfs.appendFlushBase(fh)
+	appends := filerAppends || fh.appendKept != nil
+	below := false
+	if appends {
+		fh.UpdateEntry(func(e *filer_pb.Entry) { below = unpublishedBelow(e, base, base) })
+	}
+	if below && !filerAppends {
+		return nil // a kept append, and other writes since: left to the next close or fsync
+	}
+	if below {
+		return errFilerAppends
 	}
 
 	// Snapshot the current chunk list. Async uploader goroutines call
@@ -266,7 +296,7 @@ func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 	// the request sent again and again: it all shares the time a close has.
 	commit := &commitBudget{left: metadataFlushTimeout}
 	ctx, end := commit.begin(context.Background())
-	publication := &contentPublication{}
+	publication := &contentPublication{appends: appends}
 	resp, merged, err := wfs.createContentEntry(ctx, fh, request, baseSnapshot, true, publication, fold)
 	end()
 	if hole && (err == nil || publication.mayStore) {
@@ -274,6 +304,9 @@ func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 	}
 	if err != nil {
 		fold.revert(fh)
+		if !filerAppends && errors.Is(err, errFilerAppends) {
+			return nil // as above
+		}
 		return err
 	}
 	if merged != nil {

@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
@@ -92,6 +91,7 @@ func (pd *PolicyDocument) UnmarshalJSON(data []byte) error {
 		if i < len(raws) {
 			pd.Statement[i].nullCondition, pd.Statement[i].splitCondition = conditionKeys(raws[i])
 		}
+		pd.Statement[i].replaceVariables()
 	}
 	return nil
 }
@@ -113,6 +113,53 @@ type Statement struct {
 	// Those objects decode into one map in which an operator they share keeps
 	// only the last one's keys.
 	splitCondition bool
+	// variable is a policy variable in the statement, which has no value here.
+	variable string
+}
+
+// replaceVariables leaves the principals and resources with a policy variable out of an Allow.
+// In a Deny, a variable stands for any text. A condition with one cannot be evaluated.
+func (s *Statement) replaceVariables() {
+	for _, element := range []*interface{}{&s.Principal, &s.Action, &s.Resource} {
+		*element = replaceStrings(*element, func(text string) interface{} {
+			variable := policy_engine.PolicyVariableRegex.FindString(text)
+			if variable == "" {
+				return text
+			}
+			s.variable = variable
+			switch {
+			case s.Effect == "Deny":
+				return policy_engine.PolicyVariableRegex.ReplaceAllLiteralString(text, "*")
+			case element == &s.Action:
+				return text // matches no operation, and its service tells whose policy this is
+			}
+			return []interface{}{}
+		})
+	}
+	for _, keys := range s.Condition {
+		for key, value := range keys {
+			if values := statementActions(value); slices.ContainsFunc(values, policy_engine.PolicyVariableRegex.MatchString) {
+				s.variable = policy_engine.PolicyVariableRegex.FindString(strings.Join(values, " "))
+				keys[key] = nil
+			}
+		}
+	}
+}
+
+func replaceStrings(element interface{}, replace func(string) interface{}) interface{} {
+	switch v := element.(type) {
+	case string:
+		return replace(v)
+	case []interface{}:
+		for i, item := range v {
+			v[i] = replaceStrings(item, replace)
+		}
+	case map[string]interface{}:
+		for key, item := range v {
+			v[key] = replaceStrings(item, replace)
+		}
+	}
+	return element
 }
 
 // conditionKeys walks a statement object's keys, which a map would collapse,
@@ -192,9 +239,13 @@ func (s *Statement) deniesAction(action string) bool {
 
 // CheckApplies fails for a statement that the evaluator skips for every request: one
 // with another Effect than Allow or Deny, and a Deny without a Principal or an Action.
+// It also fails for one with a policy variable.
 func (s *Statement) CheckApplies() error {
 	if s.Effect != "Allow" && s.Effect != "Deny" {
 		return fmt.Errorf("invalid policy document: Effect %q must be Allow or Deny", s.Effect)
+	}
+	if s.variable != "" {
+		return fmt.Errorf("invalid policy document: policy variables such as %s are not supported in the policy of a table or a vector bucket", s.variable)
 	}
 	if s.Effect == "Deny" && principalAbsent(s.Principal) {
 		return errors.New("invalid policy document: a Deny statement needs a Principal")
@@ -383,7 +434,7 @@ func validatePolicyDocument(raw string) error {
 					return fmt.Errorf("invalid policy document: condition key %q is not supported in a table policy", key)
 				}
 				if !ConditionValue(operator, value) {
-					return fmt.Errorf("invalid policy document: condition %s on %q needs values %s can read (a number for Numeric*, an RFC 3339 time for Date*, true or false for Bool and Null, an IP or CIDR for IpAddress)", operator, key, operator)
+					return fmt.Errorf("invalid policy document: condition %s on %q needs values %s can read (a number for Numeric*, an ISO 8601 date or the seconds since 1970 for Date*, true or false for Bool and Null, an IP or CIDR for IpAddress)", operator, key, operator)
 				}
 			}
 		}
@@ -395,6 +446,9 @@ func validatePolicyDocument(raw string) error {
 		for _, resource := range statementActions(stmt.Resource) {
 			if strings.EqualFold(arnService(resource), "s3vectors") {
 				return fmt.Errorf("resource %q is not enforceable in a resource policy", resource)
+			}
+			if err := policy_engine.CheckResource(resource); err != nil {
+				return fmt.Errorf("invalid policy document: %w", err)
 			}
 		}
 	}
@@ -448,8 +502,12 @@ func conditionValueReadable(base string, item interface{}) bool {
 		}
 	case "DateEquals", "DateNotEquals", "DateLessThan", "DateLessThanEquals",
 		"DateGreaterThan", "DateGreaterThanEquals":
-		if v, ok := item.(string); ok {
-			_, err := time.Parse(time.RFC3339, v)
+		switch v := item.(type) {
+		case float64:
+			_, err := policy_engine.ParseDate(strconv.FormatFloat(v, 'f', -1, 64))
+			return err == nil
+		case string:
+			_, err := policy_engine.ParseDate(v)
 			return err == nil
 		}
 	case "Bool", "Null":
@@ -569,7 +627,7 @@ func matchesDenyStatement(operation, principal, resourcePolicy, resourceARN stri
 		if stmt.Effect != "Deny" ||
 			!stmt.deniesCaller(principal, ctx) ||
 			!stmt.deniesAction(fullAction) ||
-			(resourceARN != "" && !matchesResource(stmt.Resource, resourceARN)) {
+			(resourceARN != "" && !deniesResource(stmt.Resource, resourceARN)) {
 			continue
 		}
 		matched, usable := matchesConditions(stmt.Condition, ctx)
@@ -677,7 +735,7 @@ func denyLeftBehind(srcPolicy, srcARN string, src *PolicyContext, destPolicy, de
 // coversName reports whether a Deny can apply to the table or view that ctx names,
 // going by its Resource and its conditions on the namespace and the name.
 func coversName(stmt Statement, resourceARN string, ctx *PolicyContext) bool {
-	if !matchesResource(stmt.Resource, resourceARN) {
+	if !deniesResource(stmt.Resource, resourceARN) {
 		return false
 	}
 	if _, usable := matchesConditions(stmt.Condition, ctx); !usable || stmt.splitCondition {
@@ -1248,6 +1306,15 @@ func matchesResource(resourceSpec interface{}, resourceARN string) bool {
 	}
 
 	return false
+}
+
+// deniesResource is matchesResource for a Deny, which also applies to what it names without an ARN.
+func deniesResource(resourceSpec interface{}, resourceARN string) bool {
+	return matchesResource(resourceSpec, resourceARN) || slices.ContainsFunc(statementActions(resourceSpec), func(resource string) bool {
+		return policy_engine.NamesResource(resource, resourceARN, func(pattern, name string) bool {
+			return wildcard.MatchesWildcard(pattern, name) || wildcard.MatchesWildcard("bucket/"+pattern, name)
+		})
+	})
 }
 
 // matchesResourcePattern checks if a resource ARN matches a pattern (supports wildcards)

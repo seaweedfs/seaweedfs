@@ -155,7 +155,6 @@ func (s3iam *S3IAMIntegration) AuthenticateJWT(ctx context.Context, r *http.Requ
 		claims := identity.Claims
 
 		// Set critical claims explicitly, overwriting any from the token to ensure correctness.
-		claims["role"] = identity.RoleArn
 		owners, err := s3iam.iamManager.SessionOwners(ctx, nil, identity.RoleArn)
 		if err != nil {
 			glog.Errorf("OIDC bearer token: %v", err)
@@ -496,33 +495,19 @@ func (s3iam *S3IAMIntegration) validateExternalOIDCToken(ctx context.Context, to
 		return nil, fmt.Errorf("authentication succeeded but no identity returned")
 	}
 
-	// Extract role from external identity attributes
-	rolesAttr, exists := externalIdentity.Attributes["roles"]
-	if !exists || rolesAttr == "" {
-		glog.V(3).Infof("No roles found in external identity")
-		return nil, fmt.Errorf("no roles found in external identity")
-	}
-
-	// Parse roles (stored as comma-separated string)
-	rolesStr := strings.TrimSpace(rolesAttr)
-	roles := strings.Split(rolesStr, ",")
-
-	// Clean up role names
-	var cleanRoles []string
-	for _, role := range roles {
-		cleanRole := strings.TrimSpace(role)
-		if cleanRole != "" {
-			cleanRoles = append(cleanRoles, cleanRole)
+	var roles []string
+	for _, role := range externalIdentity.MappedRoles {
+		if role = strings.TrimSpace(role); role != "" {
+			roles = append(roles, role)
 		}
 	}
-
-	if len(cleanRoles) == 0 {
-		glog.V(3).Infof("Empty roles list after parsing")
-		return nil, fmt.Errorf("no valid roles found in token")
+	if len(roles) == 0 {
+		glog.V(3).Infof("No roles mapped to external identity")
+		return nil, fmt.Errorf("no roles mapped to external identity")
 	}
 
 	// Determine the primary role using intelligent selection
-	roleArn := s3iam.selectPrimaryRole(cleanRoles, externalIdentity)
+	roleArn := s3iam.selectPrimaryRole(roles, externalIdentity)
 
 	return &OIDCIdentity{
 		UserID:      externalIdentity.UserID,

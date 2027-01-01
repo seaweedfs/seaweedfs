@@ -120,7 +120,7 @@ func TestRenewedSessionKeepsItsClaims(t *testing.T) {
 
 		info, err := manager.GetSTSService().ValidateSessionToken(ctx, session.SessionToken)
 		require.NoError(t, err)
-		assert.Equal(t, requestContext, info.RequestContext["req_ctx"], name)
+		assert.Equal(t, requestContext, info.RequestContext, name)
 		assert.Equal(t, role.RoleId, info.RoleId, name)
 		assert.Equal(t, parentUser, info.ParentUser, name)
 		assert.Equal(t, []string{"idp", "alice", "https://idp.test"}, []string{info.IdentityProvider, info.ExternalUserId, info.ProviderIssuer}, name)
