@@ -144,6 +144,8 @@ type STSConfig struct {
 
 	// MaxSessionLength is the maximum duration for any session
 	MaxSessionLength FlexibleDuration `json:"maxSessionLength"`
+	// maxSessionLengthUnset is set if MaxSessionLength is only the default.
+	maxSessionLengthUnset bool
 
 	// Issuer is the STS issuer identifier
 	Issuer string `json:"issuer"`
@@ -400,11 +402,18 @@ func (c *STSConfig) ApplyDefaults() {
 
 	if c.MaxSessionLength.Duration <= 0 {
 		c.MaxSessionLength.Duration = time.Duration(DefaultMaxSessionLength) * time.Second
+		c.maxSessionLengthUnset = true
 	}
 
 	if c.Issuer == "" {
 		c.Issuer = DefaultIssuer
 	}
+}
+
+// ConfiguredMaxSessionLength returns MaxSessionLength, and false if the configuration
+// has none. The default is for the AssumeRole actions, where AWS has the same.
+func (c *STSConfig) ConfiguredMaxSessionLength() (time.Duration, bool) {
+	return c.MaxSessionLength.Duration, c.MaxSessionLength.Duration > 0 && !c.maxSessionLengthUnset
 }
 
 // validateConfig validates the STS configuration
