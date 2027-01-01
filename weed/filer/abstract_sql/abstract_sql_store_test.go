@@ -32,7 +32,7 @@ func TestGetTxOrDBInternalSystemFolder(t *testing.T) {
 		{"/buckets/.system/owners/foo", true},
 	}
 	for _, c := range cases {
-		_, bucket, shortPath, err := store.getTxOrDB(ctx, util.FullPath(c.path), c.isForChildren)
+		_, bucket, shortPath, err := store.getTxOrDB(ctx, util.FullPath(c.path), c.isForChildren, true)
 		if err != nil {
 			t.Errorf("getTxOrDB(%s): unexpected error: %v", c.path, err)
 		}
@@ -49,7 +49,7 @@ func TestGetTxOrDBRealBucket(t *testing.T) {
 	store := &AbstractSqlStore{SupportBucketTable: true, dbs: map[string]bool{"mybucket": true}}
 	ctx := context.Background()
 
-	_, bucket, shortPath, err := store.getTxOrDB(ctx, util.FullPath("/buckets/mybucket/dir/file.txt"), false)
+	_, bucket, shortPath, err := store.getTxOrDB(ctx, util.FullPath("/buckets/mybucket/dir/file.txt"), false, true)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -206,7 +206,7 @@ func TestForeignTableIsRefusedWithoutDDL(t *testing.T) {
 	defer cancel()
 	store := &AbstractSqlStore{SqlGenerator: &recordingDDLGen{}, DB: db, SupportBucketTable: true, SkipDDL: true}
 	uses := func(ctx context.Context, bucket string) error {
-		_, _, _, err := store.getTxOrDB(ctx, util.FullPath("/buckets/"+bucket+"/a.jpg"), false)
+		_, _, _, err := store.getTxOrDB(ctx, util.FullPath("/buckets/"+bucket+"/a.jpg"), false, true)
 		return err
 	}
 	entries := func() *sqlmock.Rows { return sqlmock.NewRows([]string{"meta"}) }
@@ -374,7 +374,7 @@ func TestWritesUnderATransactionGoThroughIt(t *testing.T) {
 	if tx == nil {
 		t.Fatal("BeginTransaction context carries no *sql.Tx")
 	}
-	if db, _, _, _ := store.getTxOrDB(txCtx, "/dir/new.txt", false); db != TxOrDB(tx) {
+	if db, _, _, _ := store.getTxOrDB(txCtx, "/dir/new.txt", false, true); db != TxOrDB(tx) {
 		t.Fatalf("getTxOrDB under the transaction = %T, want its *sql.Tx", db)
 	}
 	if db := store.kvDB(txCtx); db != TxOrDB(tx) {
