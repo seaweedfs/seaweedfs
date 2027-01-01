@@ -43,6 +43,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	weed_iam "github.com/seaweedfs/seaweedfs/weed/iam"
+	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
 
@@ -615,11 +616,18 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 			claims["is_admin"] = true
 		}
 	}
-	if integration, ok := iam.iamIntegration.(*S3IAMIntegration); ok && integration.iamManager != nil {
-		owners, err := integration.iamManager.SessionOwners(ctx, sessionInfo, sessionInfo.Principal)
+	if s3iam, ok := iam.iamIntegration.(*S3IAMIntegration); ok && s3iam.iamManager != nil {
+		names, owners, err := s3iam.iamManager.SessionPolicies(ctx, sessionInfo)
+		if errors.Is(err, integration.ErrSessionRoleGone) {
+			glog.V(2).Infof("STS session %s: %v", sessionInfo.SessionId, err)
+			return nil, nil, s3err.ErrAccessDenied
+		}
 		if err != nil {
 			glog.Errorf("STS session %s: %v", sessionInfo.SessionId, err)
 			return nil, nil, s3err.ErrInternalError
+		}
+		if owner == "" {
+			policyNames = names
 		}
 		claims[s3_constants.SessionOwnersClaim] = owners
 	}
