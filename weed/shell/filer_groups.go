@@ -6,6 +6,10 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 )
 
@@ -15,6 +19,22 @@ func (ce *CommandEnv) FilerGroup() string {
 		return ""
 	}
 	return *ce.option.FilerGroup
+}
+
+// ForFilerGroup returns an environment for another filer group. It shares the
+// master connection and the lock with ce.
+func (ce *CommandEnv) ForFilerGroup(filerGroup string, filer pb.ServerAddress) *CommandEnv {
+	option := *ce.option
+	option.FilerGroup, option.FilerAddress, option.Directory = &filerGroup, filer, "/"
+	return &CommandEnv{
+		env:          make(map[string]string),
+		MasterClient: ce.MasterClient,
+		option:       &option,
+		locker:       ce.locker,
+		noLock:       ce.noLock,
+		forceNoLock:  ce.forceNoLock,
+		verbose:      ce.verbose,
+	}
 }
 
 // listClusterNodes returns the nodes of the shell's filer group, or those of
@@ -37,6 +57,108 @@ func (ce *CommandEnv) listClusterNodesOf(ctx context.Context, clientType string,
 		return nil
 	})
 	return
+}
+
+// noFilerGroup cannot be given as -filerGroup.
+const noFilerGroup = "\x00"
+
+// listAllFilers returns the filers of every filer group, or an error if it
+// cannot know them all: a master before all_filer_groups lists only the group it
+// is asked for, and does not tell.
+func (ce *CommandEnv) listAllFilers(ctx context.Context) ([]*master_pb.ListClusterNodesResponse_ClusterNode, error) {
+	nodes, err := ce.ForFilerGroup(noFilerGroup, "").listClusterNodesOf(ctx, cluster.FilerType, true)
+	if err != nil {
+		return nil, fmt.Errorf("list filers: %w", err)
+	}
+	if len(nodes) == 0 {
+		return nil, fmt.Errorf("the master lists no filers: either none is running, or the masters are of an older version that cannot list all filer groups")
+	}
+	return nodes, nil
+}
+
+// filerGroupEnvs returns one environment for each filer group that has a filer
+// running, in the order of their names.
+func (ce *CommandEnv) filerGroupEnvs(ctx context.Context) ([]*CommandEnv, error) {
+	nodes, err := ce.listAllFilers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// The shell's own filer may be given by its address: it need not be registered,
+	// and it may be of another group than the shell was started with.
+	// Without one, do not wait for a filer to appear.
+	own := ce
+	ce.filerMu.Lock()
+	connected := ce.option.FilerAddress != ""
+	ce.filerMu.Unlock()
+	if connected {
+		err := ce.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+			resp, err := client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
+			if err == nil && resp.FilerGroup != ce.FilerGroup() {
+				own = ce.ForFilerGroup(resp.FilerGroup, ce.FilerAddress())
+			}
+			return err
+		})
+		if err != nil {
+			return nil, fmt.Errorf("filer %s: %w", ce.FilerAddress(), err)
+		}
+	}
+	seen := make(map[string]bool)
+	var envs []*CommandEnv
+	for _, node := range nodes {
+		if node.FilerGroup == own.FilerGroup() || seen[node.FilerGroup] {
+			continue
+		}
+		seen[node.FilerGroup] = true
+		envs = append(envs, ce.ForFilerGroup(node.FilerGroup, pb.ServerAddress(node.Address)))
+	}
+	if connected || slices.ContainsFunc(nodes, func(node *master_pb.ListClusterNodesResponse_ClusterNode) bool {
+		return node.FilerGroup == own.FilerGroup()
+	}) {
+		envs = append(envs, own)
+	}
+	slices.SortFunc(envs, func(a, b *CommandEnv) int { return strings.Compare(a.FilerGroup(), b.FilerGroup()) })
+	return envs, nil
+}
+
+// otherFilerEnvs returns an environment for every filer that is not in envs, which
+// has one of each filer group. The filers of a group have the same entries, except
+// for their own metadata logs if they do not share the store of these. The
+// collections that the filers are set to keep those logs in are returned too.
+func (ce *CommandEnv) otherFilerEnvs(ctx context.Context, envs []*CommandEnv) (others []*CommandEnv, logCollections map[string]bool, err error) {
+	nodes, err := ce.listAllFilers(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	groupEnvs := make(map[string]*CommandEnv)
+	for _, env := range envs {
+		groupEnvs[env.FilerGroup()] = env
+	}
+	for _, node := range nodes {
+		groupEnv, found := groupEnvs[node.FilerGroup]
+		if found && pb.ServerAddress(node.Address) != groupEnv.FilerAddress() {
+			others = append(others, ce.ForFilerGroup(node.FilerGroup, pb.ServerAddress(node.Address)))
+		}
+	}
+	logCollections = make(map[string]bool)
+	for _, env := range slices.Concat(envs, others) {
+		err := env.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+			resp, err := client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
+			if err != nil {
+				return err
+			}
+			if resp.FilerGroup != env.FilerGroup() {
+				return fmt.Errorf("it is of filer group %q", resp.FilerGroup)
+			}
+			if resp.MetaLogCollection != "" {
+				logCollections[resp.MetaLogCollection] = true
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("filer %s of filer group %q: %w", env.FilerAddress(), env.FilerGroup(), err)
+		}
+	}
+	return others, logCollections, nil
 }
 
 // filerGroupsHint names the filer groups to choose from, for a shell whose own
@@ -68,4 +190,23 @@ func filerGroupsHint(nodes []*master_pb.ListClusterNodesResponse_ClusterNode) st
 		hint += ", or without it to use the default group"
 	}
 	return hint
+}
+
+// missingFilerGroup tells whether a collection is named after a filer group that
+// is not one of filerGroups, and which. The collection of a bucket is
+// <filerGroup>_<bucket>, or <bucket> in the default group, and a bucket name has
+// no underscore. The one of the metadata logs is named likewise.
+func missingFilerGroup(collection string, filerGroups map[string]bool) (filerGroup string, missing bool) {
+	if collection == "" {
+		return "", false
+	}
+	filerGroup, isMetaLog := filer.MetaLogCollectionGroup(collection)
+	if !isMetaLog {
+		i := strings.LastIndexByte(collection, '_')
+		if i == 0 {
+			return "", false
+		}
+		filerGroup = collection[:max(i, 0)]
+	}
+	return filerGroup, !filerGroups[filerGroup]
 }
