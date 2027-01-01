@@ -34,6 +34,9 @@ const secondsPerDay = int64(24 * 60 * 60)
 //
 // specs maps partition spec ID to spec the way the table metadata records them.
 func ReadManifest(m iceberg.ManifestFile, manifest []byte, discardDeleted bool, specs map[int]iceberg.PartitionSpec, schema *iceberg.Schema) ([]iceberg.ManifestEntry, error) {
+	if err := checkManifestExpansion(manifest); err != nil {
+		return nil, err
+	}
 	entries, err := iceberg.ReadManifest(m, bytes.NewReader(manifest), discardDeleted)
 	if err != nil {
 		return nil, err

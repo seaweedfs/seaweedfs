@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"strings"
 	"time"
@@ -189,6 +190,14 @@ func (entry *Entry) IsPrefixObject() bool {
 		return true
 	}
 	return len(entry.GetChunks()) > 0
+}
+
+// IsDirectoryMarker reports whether the directory entry is the object named by its path
+// with a trailing slash. A file that was promoted to a directory without a mark still has
+// its size, and a marker has none.
+func (entry *Entry) IsDirectoryMarker() bool {
+	return entry.IsDirectoryKeyObject() && !entry.IsPrefixObject() && !entry.IsInRemoteOnly() &&
+		entry.GetAttributes().GetFileSize() == 0
 }
 
 // IsVersionsFolder reports whether the entry at "<key>.versions" only holds the versions
@@ -440,6 +449,64 @@ func UpdateEntryWithResponse(ctx context.Context, client SeaweedFilerClient, req
 		return nil, fmt.Errorf("UpdateEntry: %w", err)
 	}
 	return resp, nil
+}
+
+const (
+	// maxMutateEntryAttempts is enough for a few dozen writers of one entry.
+	maxMutateEntryAttempts = 30
+	maxMutateEntryWait     = 500 * time.Millisecond
+)
+
+// MutateEntry applies mutate to an entry and writes it back. The write lands only
+// over the entry that mutate was given, its content and quota included; if another
+// one came first, mutate runs again on that.
+func MutateEntry(ctx context.Context, client SeaweedFilerClient, dir, name string, mutate func(entry *Entry) error) error {
+	for attempt := 1; ; attempt++ {
+		resp, err := LookupEntry(ctx, client, &LookupDirectoryEntryRequest{Directory: dir, Name: name})
+		if err != nil {
+			return err
+		}
+		entry := proto.Clone(resp.Entry).(*Entry)
+		if entry.Extended == nil {
+			entry.Extended = make(map[string][]byte)
+		}
+		if err := mutate(entry); err != nil {
+			return err
+		}
+		// Without a log position the entry may come from a replica that is behind:
+		// the write finds out whether it is the current one.
+		if proto.Equal(entry, resp.Entry) && resp.LogTsNs != 0 {
+			return nil
+		}
+		err = UpdateEntry(ctx, client, &UpdateEntryRequest{
+			Directory: dir,
+			Entry:     entry,
+			Condition: &WriteCondition{Clauses: []*WriteCondition_Clause{
+				{Kind: WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: resp.Entry},
+			}},
+		})
+		switch status.Code(err) {
+		case codes.NotFound:
+			return fmt.Errorf("%w: %s/%s", ErrNotFound, dir, name)
+		case codes.FailedPrecondition:
+			if coded := FilerErrorFromStatus(err); errors.Is(coded, ErrStoreNotShared) || errors.Is(coded, ErrLockNotHeld) {
+				return fmt.Errorf("write %s/%s: %w", dir, name, coded)
+			}
+			if attempt == maxMutateEntryAttempts {
+				return fmt.Errorf("%s/%s keeps changing: %w", dir, name, err)
+			}
+			// Those that failed together would read and fail together again. Longer
+			// each time, for a replica that is behind.
+			wait := min(time.Millisecond<<attempt, maxMutateEntryWait)
+			select {
+			case <-time.After(wait/2 + rand.N(wait/2)):
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			continue
+		}
+		return err
+	}
 }
 
 func LookupEntry(ctx context.Context, client SeaweedFilerClient, request *LookupDirectoryEntryRequest) (*LookupDirectoryEntryResponse, error) {

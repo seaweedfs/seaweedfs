@@ -384,7 +384,11 @@ func TestHostHoldTheGuardGoesAfterACloseWithoutRoom(t *testing.T) {
 			}
 			if c.sync != nil {
 				s.WrapSyncForTest(func(func() error) error { return c.sync })
-				v.mustWrite(1, bytes.Repeat([]byte{0x5C}, 4096))
+				// The flusher can meet the failing sync first. The store then
+				// refuses the write.
+				if err := v.write(1, bytes.Repeat([]byte{0x5C}, 4096)); err != nil && !errors.Is(s.Stopped(), c.sync) {
+					t.Fatalf("setup: the write before the sync: %v", err)
+				}
 				if _, err := s.Sync(); err == nil {
 					t.Fatal("setup: the sync did not fail")
 				}

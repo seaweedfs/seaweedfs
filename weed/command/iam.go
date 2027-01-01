@@ -36,6 +36,7 @@ type IamOptions struct {
 	port                     *int
 	idleTimeout              *int
 	selfServiceRequiresGrant *bool
+	s3ConfigFile             *string // of the S3 server in this process
 }
 
 func init() {
@@ -123,6 +124,11 @@ func (iamopt *IamOptions) startIamServer() bool {
 	glog.V(0).Info("NewIamApiServer created")
 	if iamApiServer_err != nil {
 		glog.Fatalf("IAM API Server startup error: %v", iamApiServer_err)
+	}
+	if iamopt.s3ConfigFile != nil && *iamopt.s3ConfigFile != "" {
+		if err := iamApiServer.LoadStaticAccessKeys(*iamopt.s3ConfigFile); err != nil {
+			glog.Warningf("IAM API Server does not know the access keys of the S3 config file: %v", err)
+		}
 	}
 
 	// Register shutdown handler to prevent goroutine leak

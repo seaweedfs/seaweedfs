@@ -3004,6 +3004,14 @@ func (fs *FilerServer) applyDeleteEntry(ctx context.Context, req *filer_pb.Delet
 		if err := fs.checkObjectUnlocked(ctx, fullpath, req.IsRecursive); err != nil {
 			return &filer_pb.DeleteEntryResponse{}, err
 		}
+		// A replica follows its source, whose own rules let the delete pass.
+		if !req.IsFromOtherCluster {
+			if err := fs.checkNotWriteOnce(ctx, fullpath, req.IsRecursive); errors.Is(err, ErrWormEnforced) {
+				return &filer_pb.DeleteEntryResponse{}, errWriteOnce
+			} else if err != nil {
+				return &filer_pb.DeleteEntryResponse{}, err
+			}
+		}
 	}
 
 	if req.KeepRemoteObject {

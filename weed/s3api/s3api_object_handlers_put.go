@@ -680,7 +680,7 @@ func (s3a *S3ApiServer) putDirectoryMarker(r *http.Request, bucket, object strin
 	}
 	dirEtag := fmt.Sprintf("%x", dirMd5)
 
-	glog.Infof("PutObjectHandler: explicit directory marker %s/%s (contentType=%q, len=%d)",
+	glog.V(2).Infof("PutObjectHandler: explicit directory marker %s/%s (contentType=%q, len=%d)",
 		bucket, object, objectContentType, r.ContentLength)
 	markerStorageClass, scCode := s3a.objectStorageClass(r.Header, bucket)
 	if scCode != s3err.ErrNone {
@@ -1642,7 +1642,8 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			refused := lockCond != nil && errors.Is(createErr, filer_pb.ErrPreconditionFailed) ||
 				!routedAmbiguous && !answerLost && mountCreateRefused(createErr) || errors.Is(createErr, filer_pb.ErrEntryNameTooLong) || errors.Is(createErr, filer_pb.ErrBucketDeleted)
 			reclaim := createCond == nil || createErr == nil || refused
-			if createCode != s3err.ErrNone && (refused || absent && reclaim) {
+			overMarker := !answerLost && errors.Is(createErr, filer_pb.ErrExistingIsDirectory)
+			if createCode != s3err.ErrNone && (refused || overMarker || absent && reclaim) {
 				orphaned := chunkResult.FileChunks
 				if manifestChunks, _ := filer.SeparateManifestChunks(entry.GetChunks()); len(manifestChunks) > 0 {
 					orphaned = append(manifestChunks, orphaned...)

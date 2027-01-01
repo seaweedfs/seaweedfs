@@ -381,8 +381,8 @@ func TestMemoryStoreServiceAccountByAccessKey(t *testing.T) {
 }
 
 // TestMemoryStoreUpdateUserRename: UpdateUser with an identity whose Name
-// differs from the key must re-key the record, the way filer_etc does
-// (delete old, save new). The IAM rename path relies on this.
+// differs from the key must re-key the record, the way filer_etc does.
+// The IAM rename path relies on this.
 func TestMemoryStoreUpdateUserRename(t *testing.T) {
 	store := &MemoryStore{}
 	if err := store.Initialize(util.GetViper(), "credential."); err != nil {

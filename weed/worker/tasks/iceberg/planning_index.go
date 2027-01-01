@@ -155,7 +155,7 @@ func parseTableMetadataEnvelope(metadataBytes []byte, bucketName, tablePath stri
 // location, as for the catalog, and the catalog path only when there is none.
 func tableDataPath(bucketName, tablePath, metadataLocation, warehouseLocation string) string {
 	bucketPath := s3tables.GetTableBucketPath(bucketName)
-	root := s3tables.CatalogRecordRoot(bucketName, path.Join(bucketPath, tablePath), metadataLocation, warehouseLocation)
+	root := s3tables.CatalogRecordRoot(bucketName, path.Join(bucketPath, tablePath), s3tables.FormatIceberg, metadataLocation, warehouseLocation)
 	if rel, ok := cutPathPrefix(root, bucketPath); ok && rel != "" {
 		return rel
 	}

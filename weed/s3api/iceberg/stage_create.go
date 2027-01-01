@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 )
@@ -23,6 +24,12 @@ const (
 	// Keep staged markers long enough to avoid deleting in-progress create transactions.
 	stageCreateMarkerTTL = 72 * time.Hour
 	stageListPageSize    = 1024
+
+	// A cleanup holds the location it deletes with a marker of its own, under a
+	// name that no namespace can have, and ends before that expires.
+	cleanupMarkerNamespace = ".cleanup"
+	cleanupMarkerName      = "location"
+	cleanupMarkerTTL       = 15 * time.Minute
 )
 
 type stageCreateMarker struct {
@@ -175,6 +182,10 @@ func (s *Server) writeStageCreateMarker(ctx context.Context, bucketName string, 
 		CreatedAt:              now.Format(time.RFC3339Nano),
 		ExpiresAt:              expiresAt.Format(time.RFC3339Nano),
 	}
+	return s.storeStageCreateMarker(opCtx, bucketName, namespace, tableName, marker)
+}
+
+func (s *Server) storeStageCreateMarker(ctx context.Context, bucketName string, namespace []string, tableName string, marker stageCreateMarker) error {
 	content, err := json.Marshal(marker)
 	if err != nil {
 		return err
@@ -186,7 +197,7 @@ func (s *Server) writeStageCreateMarker(ctx context.Context, bucketName string, 
 
 	return s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		ensureDir := func(parent, name, errorContext string) error {
-			_, lookupErr := filer_pb.LookupEntry(opCtx, client, &filer_pb.LookupDirectoryEntryRequest{
+			_, lookupErr := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
 				Directory: parent,
 				Name:      name,
 			})
@@ -197,7 +208,7 @@ func (s *Server) writeStageCreateMarker(ctx context.Context, bucketName string, 
 				return fmt.Errorf("lookup %s failed: %w", errorContext, lookupErr)
 			}
 
-			resp, createErr := client.CreateEntry(opCtx, &filer_pb.CreateEntryRequest{
+			resp, createErr := client.CreateEntry(ctx, &filer_pb.CreateEntryRequest{
 				Directory: parent,
 				OExcl:     true,
 				Entry: &filer_pb.Entry{
@@ -231,8 +242,8 @@ func (s *Server) writeStageCreateMarker(ctx context.Context, bucketName string, 
 			currentDir = path.Join(currentDir, segment)
 		}
 
-		entryName := tableUUID.String() + ".json"
-		resp, createErr := client.CreateEntry(opCtx, &filer_pb.CreateEntryRequest{
+		entryName := marker.TableUUID + ".json"
+		resp, createErr := client.CreateEntry(ctx, &filer_pb.CreateEntryRequest{
 			Directory: currentDir,
 			Entry: &filer_pb.Entry{
 				Name: entryName,
@@ -270,6 +281,28 @@ func (s *Server) deleteStageCreate(ctx context.Context, bucketName string, names
 	return s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		return removeStageCreate(opCtx, client, markerDir, tableUUID.String())
 	})
+}
+
+// holdForCleanup keeps the location at tablePath from being taken until release
+// or, when this gateway ends before that, until the marker expires.
+func (s *Server) holdForCleanup(ctx context.Context, bucketName, tablePath string) (release func(), err error) {
+	namespace, id := []string{cleanupMarkerNamespace}, uuid.New()
+	release = func() {
+		if err := s.deleteStageCreate(context.WithoutCancel(ctx), bucketName, namespace, cleanupMarkerName, id); err != nil {
+			glog.V(1).Infof("Iceberg: release location s3://%s/%s: %v", bucketName, tablePath, err)
+		}
+	}
+	now := time.Now().UTC()
+	if err := s.storeStageCreateMarker(ctx, bucketName, namespace, cleanupMarkerName, stageCreateMarker{
+		TableUUID: id.String(),
+		Location:  fmt.Sprintf("s3://%s/%s", bucketName, tablePath),
+		CreatedAt: now.Format(time.RFC3339Nano),
+		ExpiresAt: now.Add(cleanupMarkerTTL).Format(time.RFC3339Nano),
+	}); err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
 }
 
 // removeStageCreate removes the staged metadata of a stage and then its marker,
