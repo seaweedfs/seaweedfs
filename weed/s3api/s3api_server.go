@@ -1707,6 +1707,7 @@ func loadIAMManagerFromConfig(configPath string, filerAddressProvider func() str
 
 	// Initialize IAM manager
 	iamManager := integration.NewIAMManager()
+	iamManager.SetGrpcDialOption(security.LoadClientTLS(util.GetViper(), "grpc.client"))
 	if err := iamManager.Initialize(iamConfig, filerAddressProvider); err != nil {
 		return nil, fmt.Errorf("failed to initialize IAM manager: %w", err)
 	}
