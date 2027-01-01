@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/iam"
 	s3const "github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
 )
@@ -649,6 +650,29 @@ func CanonicalIAMResource(resource string) string {
 	return resource
 }
 
+// MatchesResourceARN reports whether a policy names the resource, for the matcher of a
+// Resource or NotResource. The ARN of a user, role or federated user with its account is
+// also named without one or with the placeholder for it. Another account is another resource.
+func MatchesResourceARN(resource string, match func(string) bool) bool {
+	if match(resource) {
+		return true
+	}
+	isIAM := strings.HasPrefix(resource, "arn:aws:iam::")
+	if !isIAM && !strings.HasPrefix(resource, "arn:aws:sts::") {
+		return false
+	}
+	prefix, rest := resource[:len("arn:aws:iam::")], resource[len("arn:aws:iam::"):]
+	account, name, _ := strings.Cut(rest, ":")
+	named := strings.HasPrefix(name, "federated-user/")
+	if isIAM {
+		named = strings.HasPrefix(name, "user/") || strings.HasPrefix(name, "role/")
+	}
+	if account == "" || !named {
+		return false
+	}
+	return match(prefix+":"+name) || match(prefix+iam.DefaultAccountID+":"+name) || match(prefix+name)
+}
+
 // compileStatement compiles a single policy statement
 func compileStatement(stmt *PolicyStatement) (*CompiledStatement, error) {
 	resStrings := slices.Clone(stmt.Resource.Strings())
@@ -977,7 +1001,7 @@ func (cs *CompiledStatement) matchesPrincipalSet(args *PolicyEvaluationArgs, pri
 			return true
 		}
 	}
-	expand := func(v string) string { return SubstituteVariables(v, args.Conditions, args.Claims) }
+	expand := policyVariableLookup(args.Conditions, args.Claims)
 	for _, pattern := range dynamic {
 		if wildcard.MatchesExpandedWildcard(pattern, PolicyVariableRegex, expand, principal, false) {
 			return true

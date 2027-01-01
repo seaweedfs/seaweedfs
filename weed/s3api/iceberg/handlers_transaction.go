@@ -352,6 +352,8 @@ func (s *Server) flipTablePointer(ctx context.Context, bucketARN, identityName s
 // The returned slice flags, per flipped table, whether the restore succeeded so
 // the caller can avoid deleting metadata a still-flipped pointer references.
 func (s *Server) rollbackTablePointers(ctx context.Context, bucketARN, identityName string, flipped []preparedTableCommit) []bool {
+	// A session that ends during the transaction must not leave half of it.
+	ctx = s3tables.WithCallerSession(ctx, nil)
 	restored := make([]bool, len(flipped))
 	for i := range flipped {
 		pc := &flipped[i]

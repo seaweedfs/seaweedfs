@@ -83,15 +83,10 @@ func (store *MysqlStore) initialize(dsn string, upsertQuery string, enableUpsert
 	tlsInsecureSkipVerify bool, tlsServerName string) (err error) {
 
 	store.SupportBucketTable = false
-	if !enableUpsert {
-		upsertQuery = ""
-	} else if upsertQuery == "" {
-		upsertQuery = DefaultUpsertQuery
-	}
 	gen := &SqlGenMysql{
 		CreateTableSqlTemplate: "",
 		DropTableSqlTemplate:   "DROP TABLE IF EXISTS `%s`",
-		UpsertQueryTemplate:    upsertQuery,
+		UpsertQueryTemplate:    ResolveUpsertQuery(upsertQuery, enableUpsert),
 	}
 	store.SqlGenerator = gen
 
@@ -107,6 +102,8 @@ func (store *MysqlStore) initialize(dsn string, upsertQuery string, enableUpsert
 	if err != nil {
 		return fmt.Errorf("can not parse DSN error:%w", err)
 	}
+	// The store tells from the count whether a write changed a row.
+	cfg.ClientFoundRows = false
 
 	if enableTls {
 		tlsConfig := &tls.Config{

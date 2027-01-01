@@ -1813,7 +1813,7 @@ func (s3a *S3ApiServer) dirHoldsOnlyHiddenEntriesInner(ctx context.Context, clie
 				// written on the key's owner filer and may not have reached the filer
 				// serving this list - and an unknown object keeps its prefix rather than
 				// turning one listing into a version rescan per object.
-				if isDeleteMarker, stamped := entry.Extended[s3_constants.ExtLatestVersionIsDeleteMarker]; stamped && string(isDeleteMarker) == "true" {
+				if deleteMarkerIsLatest(entry) {
 					// The marker also hides the null object the key left at the base path.
 					base := strings.TrimSuffix(entry.Name, s3_constants.VersionsFolder)
 					kept := pendingFiles[:0]

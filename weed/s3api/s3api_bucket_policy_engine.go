@@ -171,7 +171,7 @@ func (bpe *BucketPolicyEngine) EvaluatePolicy(bucket, object, action, principal 
 	if r != nil {
 		args.OriginalGrantConditions = policy_engine.OriginalGrantConditionsFromRequest(r)
 		args.Conditions = bpe.engine.ExtractConditionValuesFromRequest(r)
-		addEmptyListPrefix(args.Conditions, r, Action(action))
+		addListingConditions(args.Conditions, r, Action(action))
 		maps.Copy(args.Conditions, conditionalWriteKeys(r, s3Action))
 		addUploadConditions(args.Conditions, r, s3Action, bucket, object, bpe.UploadConditions)
 
