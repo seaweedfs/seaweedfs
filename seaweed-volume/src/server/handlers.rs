@@ -2075,6 +2075,25 @@ async fn read_and_respond(
         )
         .await
     };
+    let plan = match plan {
+        // The volume left meanwhile. ec.encode leaves its shards here or on other servers.
+        ControlFlow::Break(_) if has_volume && !state.store.read().unwrap().has_volume(vid) => {
+            let has_ec_volume = state.store.read().unwrap().has_ec_volume(vid);
+            if !has_ec_volume {
+                return proxy_missing_volume(
+                    &state,
+                    request.uri(),
+                    request.headers(),
+                    &raw_path,
+                    vid,
+                    &method,
+                )
+                .await;
+            }
+            read_ec_shard_needle(&state, vid, needle_id, cookie).await
+        }
+        plan => plan,
+    };
     let ReadPlan {
         needle: n,
         strategy,
@@ -12069,6 +12088,70 @@ pub(crate) mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, data);
         assert_eq!(state.inflight_download_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    /// A volume can be deleted while a read of it waits for budget, as
+    /// ec.encode does once the shards are in place. The file is then in the
+    /// shards, or on another server.
+    #[tokio::test]
+    async fn download_goes_on_when_its_volume_leaves() {
+        use crate::storage::erasure_coding::ec_encoder::write_ec_files;
+        const ID: u64 = 0x6e7b_0013;
+        let data = vec![b'z'; 1000];
+        for encoded in [true, false] {
+            let peer_tmp = tempfile::TempDir::new().unwrap();
+            let peer = volume_test_state(&peer_tmp);
+            put_test_needle(&peer, ID, &data);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let peer_addr = listener.local_addr().unwrap();
+            let peer_server = tokio::spawn(async move {
+                let router = super::super::volume_server::build_public_router(peer);
+                axum::serve(listener, router).await.unwrap();
+            });
+
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut state = volume_test_state(&tmp);
+            let path = put_test_needle(&state, ID, &data);
+            let size = reserved_download_size(&state, ID);
+            set_download_limit(&mut state, size, std::time::Duration::from_secs(5));
+            {
+                let s = Arc::get_mut(&mut state).unwrap();
+                s.self_url = "127.0.0.1:8080".to_string();
+                s.read_mode = ReadMode::Proxy;
+            }
+            *state.current_master_url.write().await = spawn_replica_master(peer_addr).await;
+
+            let first = start_get(&state, &path).await;
+            assert_eq!(first.status(), StatusCode::OK);
+            let second = tokio::spawn({
+                let state = state.clone();
+                async move { send_read(&state, Method::GET, &path, None).await }
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            assert!(!second.is_finished(), "answered while the budget was full");
+
+            if encoded {
+                test_volume(&state).sync_to_disk().unwrap();
+                let dir = tmp.path().to_str().unwrap();
+                write_ec_files(dir, dir, "", VolumeId(1), 10, 4).unwrap();
+            }
+            {
+                let mut store = state.store.write().unwrap();
+                if encoded {
+                    let shards: Vec<_> = (0..14).collect();
+                    store.mount_ec_shards(VolumeId(1), "", &shards).unwrap();
+                }
+                store
+                    .delete_volume(VolumeId(1), false, false, false)
+                    .unwrap();
+            }
+            drop(first);
+            let (status, _, body) = second.await.unwrap();
+            assert_eq!(status, StatusCode::OK, "encoded: {encoded}");
+            assert_eq!(body, data, "encoded: {encoded}");
+            assert_eq!(state.inflight_download_bytes.load(Ordering::Relaxed), 0);
+            peer_server.abort();
+        }
     }
 
     /// A streamed read counts what it reserved once, and holds it until its
