@@ -771,6 +771,7 @@ func drainShardEvents(ctx context.Context, cfg Config, runNow time.Time, shardID
 	cursorAdvanceTo := startTsNs
 	stuck := false
 	halted := false
+	var lookupErr error // the first one
 	cfg.Stats.startReplay()
 
 drain:
@@ -800,7 +801,10 @@ drain:
 				return cursorAdvanceTo, halted, eventErr
 			}
 			if lister.err != nil {
-				return cursorAdvanceTo, true, fmt.Errorf("look up versions of %s/%s: %w", ev.Bucket, ev.Key, lister.err)
+				eventHalted = true
+				if lookupErr == nil {
+					lookupErr = fmt.Errorf("look up versions of %s/%s: %w", ev.Bucket, ev.Key, lister.err)
+				}
 			}
 			if eventHalted {
 				halted = true
@@ -817,7 +821,7 @@ drain:
 		}
 	}
 
-	return cursorAdvanceTo, halted, nil
+	return cursorAdvanceTo, halted, lookupErr
 }
 
 // lookupErrors keeps the errors of its lookups: router.Route has no match
