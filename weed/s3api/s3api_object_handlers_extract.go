@@ -251,6 +251,10 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		if !s3_constants.IsValidObjectKey(memberKey) {
 			return s3err.ErrInvalidRequest
 		}
+		r, identity, code := s3a.iam.refreshIdentity(r, identity)
+		if code != s3err.ErrNone {
+			return code
+		}
 		if code := s3a.iam.AuthorizeObjectWrite(r, identity, bucket, memberKey); code != s3err.ErrNone {
 			return code
 		}

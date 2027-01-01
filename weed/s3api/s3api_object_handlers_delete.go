@@ -813,6 +813,11 @@ func (s3a *S3ApiServer) DeleteMultipleObjectsHandler(w http.ResponseWriter, r *h
 				outcome.code = s3err.ErrAccessDenied
 				return outcome
 			}
+			r, identity, code := s3a.iam.refreshIdentity(r, identity)
+			if code != s3err.ErrNone {
+				outcome.code = code
+				return outcome
+			}
 			keyReq := requestWithIfMatch(r, object.ETag)
 			if authErr := s3a.iam.AuthorizeObjectDelete(keyReq, identity, bucket, key, object.VersionId); authErr != s3err.ErrNone {
 				// Defer to the recheck, mirroring the copy-source fallback: a

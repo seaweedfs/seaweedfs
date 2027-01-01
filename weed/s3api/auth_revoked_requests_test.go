@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"net"
@@ -13,7 +14,9 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
@@ -458,5 +461,98 @@ func TestAbortRevokedHTTP2DownloadBlockedWriting(t *testing.T) {
 		assert.Error(t, err, "bob lost Read")
 	case <-time.After(time.Second):
 		t.Fatal("bob's download is still blocked writing")
+	}
+}
+
+// readHook calls before once, when the body is first read.
+type readHook struct {
+	io.Reader
+	before func()
+}
+
+func (h *readHook) Read(p []byte) (int, error) {
+	if h.before != nil {
+		h.before()
+		h.before = nil
+	}
+	return h.Reader.Read(p)
+}
+
+// What a handler authorizes from the body of a request is decided on the
+// permissions as they are when the body arrives.
+func TestBodyIsAuthorizedWithCurrentPermissions(t *testing.T) {
+	until := func(d time.Duration) string { return time.Now().Add(d).UTC().Format(time.RFC3339) }
+	locked := &filer_pb.Entry{Name: "locked", Attributes: &filer_pb.FuseAttributes{Mtime: 1}, Extended: map[string][]byte{
+		s3_constants.ExtObjectLockModeKey:     []byte(s3_constants.RetentionModeGovernance),
+		s3_constants.ExtRetentionUntilDateKey: []byte(fmt.Sprint(time.Now().Add(24 * time.Hour).Unix())),
+	}}
+	deletes := `<Delete><Object><Key>k</Key></Object></Delete>`
+	for _, tc := range []struct {
+		name, method, target, object string
+		config                       *BucketConfig
+		handler                      func(*S3ApiServer) http.HandlerFunc
+		action                       Action
+		body                         string
+		before, after                []string
+		refused, done                string
+	}{
+		{
+			name: "DeleteObjects", method: http.MethodPost, target: "/b?delete", body: deletes,
+			handler: func(s *S3ApiServer) http.HandlerFunc { return s.DeleteMultipleObjectsHandler }, action: s3_constants.ACTION_WRITE,
+			before: []string{"Write:b"}, after: []string{"Read:b"},
+			refused: "<Code>AccessDenied</Code>", done: "<Deleted><Key>k</Key></Deleted>",
+		},
+		{
+			name: "extract", method: http.MethodPut, target: "/b/up/a.zip?extract=zip", object: "up/a.zip", body: string(makeZipArchive(t, map[string]string{"m": "x"})),
+			handler: func(s *S3ApiServer) http.HandlerFunc { return s.PutObjectHandler }, action: s3_constants.ACTION_WRITE,
+			before: []string{"Write:b"}, after: []string{"Write:b/up/a*"},
+			refused: "up/m: AccessDenied", done: `"name":"up/m"`,
+		},
+		{
+			name: "PutObjectRetention", method: http.MethodPut, target: "/b/locked?retention", object: "locked",
+			body:    `<Retention><Mode>GOVERNANCE</Mode><RetainUntilDate>` + until(time.Hour) + `</RetainUntilDate></Retention>`,
+			config:  &BucketConfig{Name: "b", Versioning: s3_constants.VersioningEnabled, ObjectLockConfig: &ObjectLockConfiguration{ObjectLockEnabled: s3_constants.ObjectLockEnabled}},
+			handler: func(s *S3ApiServer) http.HandlerFunc { return s.PutObjectRetentionHandler }, action: s3_constants.ACTION_PUT_OBJECT_RETENTION,
+			before: []string{"PutObjectRetention:b", "BypassGovernanceRetention:b"}, after: []string{"PutObjectRetention:b"},
+			refused: "<Code>AccessDenied</Code>",
+		},
+	} {
+		for _, revoked := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s revoked=%v", tc.name, revoked), func(t *testing.T) {
+				s3a, filer := newExtractTestServer(t)
+				filer.entries["/buckets/b"] = &filer_pb.Entry{Name: "b", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}
+				filer.entries["/buckets/b/k"] = &filer_pb.Entry{Name: "k", Attributes: &filer_pb.FuseAttributes{Mtime: 1}}
+				filer.entries["/buckets/b/locked"] = proto.Clone(locked).(*filer_pb.Entry)
+				if tc.config != nil {
+					s3a.bucketConfigCache.Set("b", tc.config)
+				}
+				s3a.iam = newRevokeIAM(t, revokeIdentity("bob", revokeKeyB, revokeSecretB, tc.before...))
+
+				req := httptest.NewRequest(tc.method, "http://localhost"+tc.target, nil)
+				req.Header.Set("x-amz-content-sha256", "UNSIGNED-PAYLOAD")
+				if tc.config != nil {
+					req.Header.Set(s3_constants.AmzBypassGovernanceRetention, "true")
+				}
+				require.NoError(t, signRequestV4(req, revokeKeyB, revokeSecretB))
+				hook := &readHook{Reader: bytes.NewReader([]byte(tc.body))}
+				if revoked {
+					hook.before = func() {
+						assert.NoError(t, s3a.iam.ReplaceS3ApiConfiguration(&iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{
+							revokeIdentity("bob", revokeKeyB, revokeSecretB, tc.after...),
+						}}))
+					}
+				}
+				req.Body, req.ContentLength = io.NopCloser(hook), int64(len(tc.body))
+				req = mux.SetURLVars(s3_constants.EnsureIdentityHolder(req), map[string]string{"bucket": "b", "object": tc.object})
+				rec := httptest.NewRecorder()
+				s3a.iam.Auth(tc.handler(s3a), tc.action)(rec, req)
+				if revoked {
+					assert.Contains(t, rec.Body.String(), tc.refused)
+				} else {
+					assert.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+					assert.Contains(t, rec.Body.String(), tc.done)
+				}
+			})
+		}
 	}
 }
