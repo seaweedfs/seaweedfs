@@ -4,6 +4,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 
@@ -187,30 +188,26 @@ func TestLevelDbIndexIsReadWhileItGoesToMemory(t *testing.T) {
 	v.write(1, 2)
 	v.diskFails(syscall.ENOSPC)
 	m := v.nm.(*LevelDbNeedleMap)
-	var readers sync.WaitGroup
-	started, done := make(chan struct{}, 4), make(chan struct{})
-	for range cap(started) {
+	var readers, started sync.WaitGroup
+	var done atomic.Bool
+	defer done.Store(true)
+	for range 4 {
+		started.Add(1)
 		readers.Go(func() {
-			for first := true; ; first = false {
-				if element, found, err := m.lookup(1); !assert.NoError(t, err) || !assert.True(t, found) || !assert.False(t, element.Size.IsDeleted()) {
-					return
-				}
-				if first {
-					started <- struct{}{}
-				}
-				select {
-				case <-done:
-					return
-				default:
-				}
+			read := func() bool {
+				element, found, err := m.lookup(1)
+				return assert.NoError(t, err) && assert.True(t, found) && assert.False(t, element.Size.IsDeleted())
+			}
+			goOn := read()
+			started.Done()
+			for goOn && !done.Load() {
+				goOn = read()
 			}
 		})
 	}
-	for range cap(started) {
-		<-started
-	}
+	started.Wait()
 	v.write(3)
-	close(done)
+	done.Store(true)
 	readers.Wait()
 	v.expect(true, 1, 2, 3)
 }
