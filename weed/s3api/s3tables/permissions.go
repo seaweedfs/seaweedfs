@@ -39,8 +39,11 @@ func (pd *PolicyDocument) UnmarshalJSON(data []byte) error {
 		Alias: (*Alias)(pd),
 	}
 
-	if err := json.Unmarshal(data, &aux); err != nil {
+	if err := json.Unmarshal(data, aux); err != nil {
 		return err
+	}
+	if string(data) == "null" {
+		return errors.New("a policy must be an object")
 	}
 	var statement interface{}
 	if len(aux.Statement) > 0 {
@@ -530,8 +533,8 @@ func withinActionBoundary(operation string, ctx *PolicyContext) bool {
 }
 
 // matchesDenyStatement reports whether the JSON policy carries a statement
-// matching this request with Effect Deny. Malformed policies return false;
-// the caller's normal evaluation still denies them. A Deny whose condition
+// matching this request with Effect Deny. So does a policy that cannot be
+// read: what it denies is not known. A Deny whose condition
 // cannot be evaluated applies: it was written to protect the resource, and
 // dropping it would widen access. So does one with a NotResource, to every
 // resource: a bucket policy is matched on the bucket for its tables, too.
@@ -545,7 +548,8 @@ func matchesDenyStatement(operation, principal, resourcePolicy, resourceARN stri
 	}
 	var policy PolicyDocument
 	if err := json.Unmarshal([]byte(resourcePolicy), &policy); err != nil {
-		return false
+		glog.Warningf("S3Tables: policy on %q cannot be read; denying %s for %s until the policy is replaced: %v", resourceARN, fullAction, principal, err)
+		return true
 	}
 	for _, stmt := range policy.Statement {
 		if stmt.Effect != "Deny" ||
@@ -646,7 +650,7 @@ func replaceValues(data []byte, name string, replace func([]byte) []byte) []byte
 func denyLeftBehind(srcPolicy, srcARN string, src *PolicyContext, destPolicy, destARN string, dest *PolicyContext) bool {
 	var before, after PolicyDocument
 	if json.Unmarshal([]byte(srcPolicy), &before) != nil || json.Unmarshal([]byte(destPolicy), &after) != nil {
-		return false // not enforced under either name
+		return false // the same under either name
 	}
 	for i, stmt := range before.Statement {
 		if stmt.Effect == "Deny" && coversName(stmt, srcARN, src) && !coversName(after.Statement[i], destARN, dest) {
