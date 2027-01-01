@@ -142,3 +142,32 @@ func TestGetObjectAttributesOfADeleteMarker(t *testing.T) {
 		}
 	}
 }
+
+// A named delete marker needs the version read grant as a named version does.
+func TestGetObjectAttributesOfADeleteMarkerNeedsTheVersionReadGrant(t *testing.T) {
+	for action, want := range map[string]int{
+		`"s3:GetObjectVersionAttributes"`:                         http.StatusForbidden,
+		`["s3:GetObjectVersionAttributes","s3:GetObjectVersion"]`: http.StatusMethodNotAllowed,
+	} {
+		s3a := newPutTestServer(t, startFakeFiler(t, &anonymousReadFiler{entries: map[string]*filer_pb.Entry{
+			"/buckets/b/o.versions": {Name: "o.versions", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: 784111700}},
+			"/buckets/b/o.versions/v_null": {
+				Name: "v_null", Attributes: &filer_pb.FuseAttributes{Mtime: 784111777},
+				Extended: map[string][]byte{s3_constants.ExtDeleteMarkerKey: []byte("true"), s3_constants.ExtVersionIdKey: []byte("null")},
+			},
+		}}))
+		s3a.iam = &IdentityAccessManagement{}
+		s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningSuspended})
+		s3a.policyEngine = NewBucketPolicyEngine()
+		require.NoError(t, s3a.policyEngine.engine.SetBucketPolicy("b",
+			`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":`+action+`,"Resource":"arn:aws:s3:::b/*"}]}`))
+		bob := &Identity{Name: "bob", Account: &AccountAdmin, PrincipalArn: "arn:aws:iam::000000000000:user/bob"}
+
+		rr := sendInBucketB(s3a, bob, http.MethodGet, "/b/o?attributes&versionId=null", "", map[string]string{s3_constants.AmzObjectAttributes: "ObjectSize"}, (*S3ApiServer).GetObjectAttributesHandler)
+		assert.Equal(t, want, rr.Code, "%s %s", action, rr.Body)
+		if want == http.StatusForbidden {
+			assert.Empty(t, rr.Header().Get(s3_constants.AmzDeleteMarker), action)
+			assert.Empty(t, rr.Header().Get("Last-Modified"), action)
+		}
+	}
+}

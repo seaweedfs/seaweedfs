@@ -181,6 +181,12 @@ func (s3a *S3ApiServer) GetObjectAttributesHandler(w http.ResponseWriter, r *htt
 		// Check for delete marker
 		if entry.Extended != nil {
 			if deleteMarker, exists := entry.Extended[s3_constants.ExtDeleteMarkerKey]; exists && string(deleteMarker) == "true" {
+				if versionId != "" {
+					if errCode := s3a.checkVersionReadGrant(r, bucket, object, versionId, entry.Extended); errCode != s3err.ErrNone {
+						s3err.WriteErrorResponse(w, r, errCode)
+						return
+					}
+				}
 				s3a.writeDeleteMarkerResponse(w, r, bucket, object, "GetObjectAttributesHandler", entry, targetVersionId, versionId)
 				return
 			}
