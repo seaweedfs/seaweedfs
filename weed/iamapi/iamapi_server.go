@@ -100,6 +100,9 @@ func NewIamApiServerWithStore(router *mux.Router, option *IamServerOption, expli
 		FilerTokenSource: security.FilerAdminToken,
 	})
 	iam := s3api.NewIdentityAccessManagementWithStore(&s3Option, filerClient, explicitStore)
+	// S3 servers trust what this server stores, and may have identities from a
+	// config file that it does not know of: no identity here is not "allow all".
+	iam.EnableAuthEnforcement()
 	configure.credentialManager = iam.GetCredentialManager()
 
 	iamApiServer = &IamApiServer{

@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -101,6 +103,22 @@ func waitForListUsers(t *testing.T, serverURL string, status int) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+func TestStandaloneIamRequiresSignatureWithoutIdentities(t *testing.T) {
+	server, cm, _ := newStandaloneTestServer(t)
+
+	resp, err := http.PostForm(server.URL+"/", url.Values{"Action": {"CreateUser"}, "UserName": {"alice"}})
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	assert.Equal(t, http.StatusForbidden, resp.StatusCode)
+
+	resp = postSignedIamAction(t, server.URL, "AKIATESTFAKEUNKNOWN01", "notASecretAnyoneConfigured", "", "Action=CreateUser&UserName=alice")
+	assert.Equal(t, http.StatusForbidden, resp.StatusCode)
+
+	users, err := cm.ListUsers(context.Background())
+	require.NoError(t, err)
+	assert.Empty(t, users)
 }
 
 func TestStandaloneIamFollowsIdentitiesChangedElsewhere(t *testing.T) {
