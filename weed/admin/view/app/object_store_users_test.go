@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/admin/dash"
@@ -21,6 +22,9 @@ type userFormCase struct {
 	Policies    []string `json:"policies,omitempty"` // attached ones
 	Listed      []string `json:"listed,omitempty"`   // that the form has to choose from
 	Slow        []string `json:"slow,omitempty"`     // the same, in a list that loads after the page
+
+	Details map[string]any `json:"details,omitempty"` // what else the server tells of the user
+	Answer  map[string]any `json:"answer,omitempty"`  // the user in the answer to the save
 }
 
 type userFormResult struct {
@@ -29,8 +33,10 @@ type userFormResult struct {
 	Shown    struct {
 		Permissions []string `json:"permissions"`
 		Buckets     []string `json:"buckets"`
+		Note        string   `json:"note"`
 	} `json:"shown"`
-	Alerts []string `json:"alerts"`
+	Alerts  []string `json:"alerts"`
+	Details string   `json:"details"` // the details dialog
 }
 
 func runUserForm(t *testing.T, cases []userFormCase) []userFormResult {
@@ -44,7 +50,7 @@ func runUserForm(t *testing.T, cases []userFormCase) []userFormResult {
 		t.Fatalf("render users page: %v", err)
 	}
 	input, err := json.Marshal(map[string]any{
-		"page": page.String(),
+		"page": page.String(), "escapeHtml": escapeHtmlScript(t),
 		"buckets": []map[string]string{
 			{"type": "s3", "name": "photos"}, {"type": "s3", "name": "logs"},
 			{"type": "s3tables", "name": "sales"}, {"type": "s3tables", "name": "hr"},
@@ -188,5 +194,42 @@ func TestUserFormKeepsAttachedPolicies(t *testing.T) {
 		if !sameActions(got.Policies, cases[i].Policies) {
 			t.Errorf("case %d: policies %q are saved as %q, alerts %q", i, cases[i].Policies, got.Policies, got.Alerts)
 		}
+	}
+}
+
+// The details and the edit form tell which policies apply, and a save tells what still gives access.
+func TestUserFormShowsPoliciesAndAccessLeft(t *testing.T) {
+	results := runUserForm(t, []userFormCase{
+		{Actions: []string{"Read:photos"}},
+		{
+			Actions: []string{"Read:photos"}, Policies: []string{"attached"},
+			Details: map[string]any{
+				"policies_decide": true, "inline_policy_names": []string{"<u>own</u>"}, "group_policies": []string{"policy shared of group devs"},
+				"policies_error": "no answer",
+			},
+			Permissions: []string{"Read"}, Buckets: []string{"s3:logs"},
+			Answer: map[string]any{
+				"access_left":       []map[string]any{{"source": "inline policy <u>own</u>", "actions": []string{"s3:GetObject"}, "buckets": []string{"photos"}}},
+				"access_left_error": "no answer",
+			},
+		},
+	})
+	if got := results[0]; got.Shown.Note != "" || strings.Contains(got.Details, "alert") || len(got.Alerts) > 0 {
+		t.Errorf("user without policies: note %q, alerts %q, details %s", got.Shown.Note, got.Alerts, got.Details)
+	}
+	got := results[1]
+	for shown, parts := range map[string][]string{
+		got.Shown.Note:                {"policy attached", "inline policy <u>own</u>", "policy shared of group devs", "no answer"},
+		got.Details:                   {"attached", "&lt;u&gt;own&lt;/u&gt;", "policy shared of group devs", "no answer"},
+		strings.Join(got.Alerts, " "): {"inline policy &lt;u&gt;own&lt;/u&gt;", "s3:GetObject", "photos", "no answer"},
+	} {
+		for _, part := range parts {
+			if !strings.Contains(shown, part) {
+				t.Errorf("%q is not in %q", part, shown)
+			}
+		}
+	}
+	if strings.Contains(got.Details+strings.Join(got.Alerts, ""), "<u>") {
+		t.Errorf("a name is shown as HTML: %q %q", got.Details, got.Alerts)
 	}
 }
