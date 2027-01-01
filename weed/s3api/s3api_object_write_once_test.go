@@ -195,6 +195,21 @@ func TestExpirationSkipsWriteOnceFile(t *testing.T) {
 				// The delete marker hides the file, which stays as a noncurrent version.
 				require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, expire(s3_lifecycle_pb.ActionKind_EXPIRATION_DAYS, ""))
 				require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_SKIPPED_OBJECT_LOCK, expire(s3_lifecycle_pb.ActionKind_NONCURRENT_DAYS, "null"))
+
+				// A null delete marker can be write-once itself.
+				versions, name := writeOnceObject+s3_constants.VersionsFolder, s3a.getVersionFileName("null")
+				require.NoError(t, store.InsertEntry(t.Context(), &filer.Entry{
+					FullPath: util.FullPath(versions).Child(name), Attr: filer.Attr{Mode: 0444, Mtime: time.Now()}, WORMEnforcedAtTsNs: time.Now().UnixNano(),
+					Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null"), s3_constants.ExtDeleteMarkerKey: []byte("true")},
+				}))
+				marker, err := s3a.getEntry(versions, name)
+				require.NoError(t, err)
+				resp, err := s3a.lifecycleDispatch(t.Context(), &s3_lifecycle_pb.LifecycleDeleteRequest{
+					Bucket: "b", ObjectPath: "a.bin", VersionId: "null", ActionKind: s3_lifecycle_pb.ActionKind_NONCURRENT_DAYS,
+					ExpectedIdentity: computeEntryIdentity(marker),
+				}, marker)
+				require.NoError(t, err)
+				require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_SKIPPED_OBJECT_LOCK, resp.Outcome, resp.Reason)
 			})
 		}
 	}

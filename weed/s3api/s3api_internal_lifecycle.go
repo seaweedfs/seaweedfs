@@ -233,6 +233,8 @@ func (s3a *S3ApiServer) lifecycleDispatch(ctx context.Context, req *s3_lifecycle
 				versionDeleted, logTsNs = true, tsNs
 			case code == s3err.ErrPreconditionFailed:
 				return noopResolved("STALE_IDENTITY"), nil
+			case code == s3err.ErrAccessDenied:
+				return skippedLocked(), nil
 			default:
 				return retryLater("TRANSPORT_ERROR: routedDeleteNullMarker: " + s3err.GetAPIError(code).Code), nil
 			}

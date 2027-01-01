@@ -1704,7 +1704,7 @@ func (s3a *S3ApiServer) deleteVersionFile(ctx context.Context, bucket, normalize
 			return fmt.Errorf("failed to delete version %s: %v (recheck failed: %v)", versionId, deleteErr, checkErr)
 		}
 		// File still exists but deletion failed for another reason
-		return fmt.Errorf("failed to delete version %s: %v", versionId, deleteErr)
+		return fmt.Errorf("failed to delete version %s: %w", versionId, deleteErr)
 	}
 
 	switch {
