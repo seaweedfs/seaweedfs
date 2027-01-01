@@ -131,6 +131,65 @@ func TestLogGoesOnOnceTheDiskHasRoom(t *testing.T) {
 	}
 }
 
+// Every line is on standard error once, whether it went there when it was logged,
+// was in the buffer, or is too large for the buffer.
+func TestLinesOfAFullDiskAreOnStderrOnce(t *testing.T) {
+	defer func(previous presetBool) { logging.alsoToStderr = previous }(logging.alsoToStderr)
+	logging.alsoToStderr = presetBool{value: false, explicit: true}
+	large := strings.Repeat("x", bufferSize)
+	for name, last := range map[string]string{
+		"flushed":                "",
+		"larger than the buffer": "large " + large,
+		"no room in the buffer":  "filling " + large[:bufferSize-200],
+		"an error without room":  "E filling " + large[:bufferSize-200],
+	} {
+		t.Run(name, func(t *testing.T) {
+			stderr := toStderr(t)
+			later := useLogDir(t, t.TempDir())
+			full, err := os.OpenFile("/dev/full", os.O_WRONLY, 0)
+			if err != nil {
+				t.Skip(err)
+			}
+			defer full.Close()
+			Info("start")
+			logging.lockAndFlushAll()
+			info := logging.file[infoLog].(*syncBuffer)
+			room := info.file
+			info.file = full
+			lines := []string{"info one", "error one", "error two", "info two", "error three"}
+			for _, line := range lines {
+				if strings.HasPrefix(line, "error") {
+					Error(line)
+				} else {
+					Info(line)
+				}
+			}
+			switch {
+			case strings.HasPrefix(last, "E "):
+				Error(last)
+			case last != "":
+				Info(last)
+			}
+			logging.lockAndFlushAll()
+			info.file = room
+			later(filesRetryInterval)
+
+			got := stderr()
+			if last != "" {
+				lines = append(lines, last)
+			}
+			for _, line := range lines {
+				if n := strings.Count(got, " "+line+"\n"); n != 1 {
+					t.Errorf("%.20q is %d times on standard error", line, n)
+				}
+			}
+			if n := strings.Count(got, large[:bufferSize-200]); last != "" && n != 1 {
+				t.Errorf("the large line is %d times on standard error", n)
+			}
+		})
+	}
+}
+
 // The same for a directory that is not there when the first line is written.
 func TestLogStartsOnceTheDirectoryIsThere(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "logs")

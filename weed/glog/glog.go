@@ -506,6 +506,8 @@ type loggingT struct {
 	filesErr error
 	// gaps holds, for a file that is not there, why lines are missing in it.
 	gaps [numSeverity]error
+	// onStderr is whether the message being written went to standard error.
+	onStderr bool
 }
 
 // buffer holds a byte Buffer for reuse. The zero value is ready for use.
@@ -800,12 +802,12 @@ func (l *loggingT) output(s severity, buf *buffer, file string, line int, alsoTo
 		}
 	}
 	data := buf.Bytes()
-	onStderr := l.writesToStderr(s, alsoToStderr)
-	if onStderr {
+	l.onStderr = l.writesToStderr(s, alsoToStderr)
+	if l.onStderr {
 		os.Stderr.Write(data)
 	}
 	if !l.toStderr {
-		if err := l.writeFiles(s, data); err != nil && !onStderr {
+		if err := l.writeFiles(s, data); err != nil && !l.onStderr {
 			os.Stderr.Write(data) // Make sure the message appears somewhere.
 		}
 	}
@@ -828,6 +830,7 @@ func (l *loggingT) output(s severity, buf *buffer, file string, line int, alsoTo
 		}
 		// Write the stack trace for all goroutines to the files.
 		logExitFunc = func(error) {} // If we get a write error, we'll still exit below.
+		l.onStderr = false
 		for log := fatalLog; log >= infoLog; log-- {
 			if f := l.file[log]; f != nil { // Can be nil if -logtostderr is set.
 				f.Write(trace)
@@ -957,18 +960,55 @@ type syncBuffer struct {
 	nbytes    uint64    // The number of bytes written to this file
 	createdAt time.Time // When the current log file was opened (used for time-based rotation)
 	failure   error     // Why lines are missing at the end of the file, if so
+	onStderr  []span    // The parts of the buffer that went to standard error
 }
 
+// span is a part of a buffer.
+type span struct{ start, end int }
+
 // sink passes what a syncBuffer held to its file, and the rest to standard error
-// if the file does not take it. Only the INFO file does that: it has every line.
-// Nothing is sent there if even INFO lines go to standard error anyway.
+// if the file does not take it, except for what went there before. Only the INFO
+// file does that: it has every line.
 type sink struct{ sb *syncBuffer }
 
 func (w sink) Write(p []byte) (n int, err error) {
-	if n, err = w.sb.file.Write(p); err != nil && w.sb.sev == infoLog && !w.sb.logger.writesToStderr(infoLog, false) {
-		os.Stderr.Write(p[n:])
+	if n, err = w.sb.file.Write(p); err != nil && w.sb.sev == infoLog {
+		at := n
+		for _, seen := range w.sb.onStderr {
+			if seen.start > at {
+				os.Stderr.Write(p[at:seen.start])
+			}
+			at = max(at, seen.end)
+		}
+		if at < len(p) {
+			os.Stderr.Write(p[at:])
+		}
 	}
+	w.sb.onStderr = w.sb.onStderr[:0]
 	return n, err
+}
+
+// append adds a message to the buffer, which holds whole messages only. One that
+// is larger than the buffer goes to the file directly.
+func (sb *syncBuffer) append(p []byte) (n int, err error) {
+	if len(p) > sb.Available() {
+		if err = sb.Flush(); err != nil {
+			return 0, err
+		}
+		if len(p) > sb.Available() {
+			return sb.file.Write(p)
+		}
+	}
+	start := sb.Buffered()
+	if n, err = sb.Writer.Write(p); err != nil || !sb.logger.onStderr {
+		return n, err
+	}
+	if last := len(sb.onStderr) - 1; last >= 0 && sb.onStderr[last].end == start {
+		sb.onStderr[last].end += n
+	} else {
+		sb.onStderr = append(sb.onStderr, span{start, start + n})
+	}
+	return n, nil
 }
 
 func (sb *syncBuffer) Sync() error {
@@ -1027,7 +1067,7 @@ func (sb *syncBuffer) Write(p []byte) (n int, err error) {
 			return 0, err
 		}
 	}
-	n, err = sb.Writer.Write(p)
+	n, err = sb.append(p)
 	sb.nbytes += uint64(n)
 	if err != nil {
 		sb.logger.exit(err)
