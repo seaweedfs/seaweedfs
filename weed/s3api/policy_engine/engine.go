@@ -350,8 +350,8 @@ func policyVariableLookup(context map[string][]string, claims map[string]interfa
 			return variable
 		}
 
-		// Check standard context first
-		if values, ok := context[CanonicalConditionKey(variable)]; ok && len(values) > 0 {
+		// Check standard context first. A claim can be a list there, which is no value of a variable.
+		if values, ok := context[CanonicalConditionKey(variable)]; ok && len(values) > 0 && !strings.HasPrefix(variable, "jwt:") {
 			return values[0]
 		}
 
@@ -359,26 +359,7 @@ func policyVariableLookup(context map[string][]string, claims map[string]interfa
 		if strings.HasPrefix(variable, "jwt:") {
 			claimName := variable[4:] // Remove "jwt:" prefix
 			if claimValue, ok := claims[claimName]; ok {
-				switch v := claimValue.(type) {
-				case string:
-					return v
-				case float64:
-					// JWT numbers are often float64
-					if v == float64(int64(v)) {
-						return fmt.Sprintf("%d", int64(v))
-					}
-					return fmt.Sprintf("%g", v)
-				case bool:
-					return fmt.Sprintf("%t", v)
-				case int:
-					return fmt.Sprintf("%d", v)
-				case int32:
-					return fmt.Sprintf("%d", v)
-				case int64:
-					return fmt.Sprintf("%d", v)
-				default:
-					return fmt.Sprintf("%v", v)
-				}
+				return claimString(claimValue)
 			}
 		}
 
@@ -396,25 +377,7 @@ func policyVariableLookup(context map[string][]string, claims map[string]interfa
 				claimValue, ok = claims[claimName]
 			}
 			if ok {
-				switch v := claimValue.(type) {
-				case string:
-					return v
-				case float64:
-					if v == float64(int64(v)) {
-						return fmt.Sprintf("%d", int64(v))
-					}
-					return fmt.Sprintf("%g", v)
-				case bool:
-					return fmt.Sprintf("%t", v)
-				case int:
-					return fmt.Sprintf("%d", v)
-				case int32:
-					return fmt.Sprintf("%d", v)
-				case int64:
-					return fmt.Sprintf("%d", v)
-				default:
-					return fmt.Sprintf("%v", v)
-				}
+				return claimString(claimValue)
 			}
 		}
 
@@ -433,14 +396,17 @@ func ExtractPrincipalVariables(principal string) map[string][]string {
 	}
 	vars["aws:PrincipalArn"] = []string{principal}
 
-	// Parse ARN: arn:aws:service::account:resource, where the resource may hold colons
-	parts := strings.SplitN(principal, ":", 6)
-	if len(parts) < 6 {
+	// Parse ARN: arn:aws:service::account:resource or arn:aws:service::resource, where the resource may hold colons
+	parts := strings.SplitN(principal, ":", 5)
+	if len(parts) < 5 {
 		return vars
 	}
 
-	account := parts[4]      // account ID
-	resourcePart := parts[5] // user/username or assumed-role/role/session
+	// user/username or assumed-role/role/session, which an account ID can be in front of
+	account, resourcePart := "", parts[4]
+	if id, rest, ok := strings.Cut(parts[4], ":"); ok && !strings.Contains(id, "/") {
+		account, resourcePart = id, rest
+	}
 
 	// Set aws:PrincipalAccount if account is present
 	if account != "" {
