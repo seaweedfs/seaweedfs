@@ -384,6 +384,44 @@ func TestVolumeTtlClockIgnoresClientModifiedTime(t *testing.T) {
 	}
 }
 
+// volume.merge fills a new volume with copied needles only.
+func TestVolumeTtlClockFollowsCopiedNeedles(t *testing.T) {
+	ttl, err := needle.ReadTTL("5m")
+	if err != nil {
+		t.Fatalf("read ttl: %v", err)
+	}
+	newVolume := func() *Volume {
+		dir := t.TempDir()
+		v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, ttl, 0, needle.GetCurrentVersion(), 0, 0)
+		if err != nil {
+			t.Fatalf("volume creation: %v", err)
+		}
+		t.Cleanup(v.Close)
+		return v
+	}
+	source, target := newVolume(), newVolume()
+	if _, _, _, err := source.writeNeedle2(newRandomNeedle(1), true, false, false); err != nil {
+		t.Fatalf("write needle: %v", err)
+	}
+	nv, ok := source.nm.Get(1)
+	if !ok {
+		t.Fatal("needle is not indexed")
+	}
+	blob, err := source.ReadNeedleBlob(nv.Offset.ToActualOffset(), nv.Size)
+	if err != nil {
+		t.Fatalf("read blob: %v", err)
+	}
+	if err := target.WriteNeedleBlob(1, blob, nv.Size); err != nil {
+		t.Fatalf("write blob: %v", err)
+	}
+	if got, want := target.ExpireAtSec(), target.lastWriteAppendAtNs/uint64(time.Second)+ttl.ToSeconds(); got != want {
+		t.Errorf("expires at %d, want %d counted from the append", got, want)
+	}
+	if target.expired(super_block.SuperBlockSize+1, 1024*1024) || target.expiredLongEnough(MAX_TTL_VOLUME_REMOVAL_DELAY) {
+		t.Error("a volume written just now must not be expired")
+	}
+}
+
 // TestVolumeTtlClockAtCommitSkipsDeletedWrite covers a vacuum commit whose
 // newest write was deleted first: the carried watermark belonged to that
 // write, so the commit has to let the reload rescan and land on the newest

@@ -4770,6 +4770,13 @@ impl Volume {
         Ok(())
     }
 
+    /// Moves the clock the whole volume expires by. It takes the append time, as
+    /// a needle's last_modified is whatever the uploader sent.
+    fn advance_last_modified(&self, append_at_ns: u64) {
+        self.last_modified_ts_seconds
+            .fetch_max(append_at_ns / 1_000_000_000, Ordering::Relaxed);
+    }
+
     /// The bookkeeping after a write is fully down. `landed_at` is the point
     /// in the I/O error streak where the write landed; errors counted after
     /// it, by later appends of the same run, are not cleared.
@@ -4780,13 +4787,7 @@ impl Volume {
         idx_synced: bool,
         landed_at: StreakMark,
     ) {
-        // The whole volume expires by this clock; the needle's last_modified is
-        // whatever the uploader sent.
-        let append_at_sec = append_at_ns / 1_000_000_000;
-        if self.last_modified_ts_seconds.load(Ordering::Relaxed) < append_at_sec {
-            self.last_modified_ts_seconds
-                .store(append_at_sec, Ordering::Relaxed);
-        }
+        self.advance_last_modified(append_at_ns);
 
         let checkpoint_ok = self.maybe_checkpoint_index(io, idx_synced);
 
@@ -7370,6 +7371,7 @@ impl Volume {
         io.last_write_append_at_ns = append_at_ns;
         io.last_write_needle_key = needle_id;
         io.last_write_deleted = false;
+        self.advance_last_modified(append_at_ns);
 
         // Update needle map index
         let offset = Offset::from_actual_offset(dat_size);
@@ -13345,6 +13347,27 @@ mod tests {
                 assert_eq!(v.expire_at_sec(), append_at_sec + ttl.to_seconds());
             }
         }
+    }
+
+    // volume.merge fills a new volume with copied needles only.
+    #[test]
+    fn test_ttl_clock_follows_copied_needles() {
+        let ttl = crate::storage::needle::ttl::TTL::read("5m").unwrap();
+        let (source_dir, target_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let source = make_ttl_volume(source_dir.path().to_str().unwrap(), ttl);
+        let target = make_ttl_volume(target_dir.path().to_str().unwrap(), ttl);
+        let mut n = batch_needle(1, 0xaa, b"data");
+        let (offset, _, _) = source.write_needle(&mut n, true, false).unwrap();
+        let blob = source.read_needle_blob(offset as i64, n.size).unwrap();
+
+        target
+            .write_needle_blob_and_index(NeedleId(1), &blob, n.size)
+            .unwrap();
+
+        let append_at_sec = target.io.read().unwrap().last_write_append_at_ns / 1_000_000_000;
+        assert_eq!(target.expire_at_sec(), append_at_sec + ttl.to_seconds());
+        assert!(!target.is_expired(target.content_size(), 1024 * 1024));
+        assert!(!target.is_expired_long_enough(10));
     }
 
     // A vacuum commit whose newest write was deleted first: the carried
