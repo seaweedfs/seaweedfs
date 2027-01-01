@@ -10,6 +10,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // The policies the S3 server holds are evaluated next to those in the filer, which
@@ -72,6 +74,10 @@ func TestSyncRuntimePoliciesWithFilerPolicyStore(t *testing.T) {
 	requireAllowed(false, "bucket policy", "pics", "stored")
 
 	requireAllowed(true, "stored policy again", "docs", "stored")
+	filer.lookupErr = status.Error(codes.Internal, "store error")
+	sync(map[string]string{"inline": allow})
+	requireAllowed(false, "config-file policy while the filer cannot be read", "docs", "config", "inline")
+	filer.lookupErr = nil
 	delete(filer.entries, "stored.json")
 	delete(filer.entries, "bucket-policy:pics.json")
 	sync(nil)

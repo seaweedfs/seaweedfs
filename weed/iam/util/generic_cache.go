@@ -2,6 +2,7 @@ package util
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/karlseguin/ccache/v2"
@@ -25,6 +26,7 @@ type CachedStore[T any] struct {
 	cache     *ccache.Cache
 	listCache *ccache.Cache
 	copyFunc  CopyFunction[T]
+	notFound  error
 	ttl       time.Duration
 	listTTL   time.Duration
 }
@@ -34,6 +36,8 @@ type CachedStoreConfig struct {
 	TTL          time.Duration
 	ListTTL      time.Duration
 	MaxCacheSize int64
+	// NotFound is the error of the base store for an item that does not exist
+	NotFound error
 }
 
 // NewCachedStore creates a new generic cached store
@@ -64,6 +68,7 @@ func NewCachedStore[T any](
 		cache:     ccache.New(ccache.Configure().MaxSize(config.MaxCacheSize).ItemsToPrune(uint32(pruneCount))),
 		listCache: ccache.New(ccache.Configure().MaxSize(100).ItemsToPrune(10)),
 		copyFunc:  copyFunc,
+		notFound:  config.NotFound,
 		ttl:       config.TTL,
 		listTTL:   config.ListTTL,
 	}
@@ -84,6 +89,13 @@ func (c *CachedStore[T]) Get(ctx context.Context, filerAddress string, key strin
 	glog.V(4).Infof("Cache miss for key %s, fetching from store", key)
 	value, err := c.baseStore.Get(ctx, filerAddress, key)
 	if err != nil {
+		if item != nil {
+			if !errors.Is(err, c.notFound) {
+				glog.V(1).Infof("using the expired cache entry of %s, reading it again failed: %v", key, err)
+				return c.copyFunc(item.Value().(T)), nil
+			}
+			c.cache.Delete(key)
+		}
 		var zero T
 		return zero, err
 	}
@@ -98,13 +110,17 @@ func (c *CachedStore[T]) Get(ctx context.Context, filerAddress string, key strin
 func (c *CachedStore[T]) Store(ctx context.Context, filerAddress string, key string, value T) error {
 	// Store in base store
 	err := c.baseStore.Store(ctx, filerAddress, key, value)
-
-	// Invalidate cache entries, also when the write failed: they may be out of date
-	c.cache.Delete(key)
 	c.listCache.Clear() // Invalidate list cache
 	if err != nil {
+		// The cached item may be out of date
+		if item := c.cache.Get(key); item != nil {
+			item.Extend(-time.Second)
+		}
 		return err
 	}
+
+	// Invalidate cache entry
+	c.cache.Delete(key)
 
 	glog.V(3).Infof("Stored and invalidated cache for key %s", key)
 	return nil
@@ -114,13 +130,17 @@ func (c *CachedStore[T]) Store(ctx context.Context, filerAddress string, key str
 func (c *CachedStore[T]) Delete(ctx context.Context, filerAddress string, key string) error {
 	// Delete from base store
 	err := c.baseStore.Delete(ctx, filerAddress, key)
-
-	// Invalidate cache entries, also when the write failed: they may be out of date
-	c.cache.Delete(key)
 	c.listCache.Clear() // Invalidate list cache
 	if err != nil {
+		// The cached item may be out of date
+		if item := c.cache.Get(key); item != nil {
+			item.Extend(-time.Second)
+		}
 		return err
 	}
+
+	// Invalidate cache entry
+	c.cache.Delete(key)
 
 	glog.V(3).Infof("Deleted and invalidated cache for key %s", key)
 	return nil
@@ -151,6 +171,16 @@ func (c *CachedStore[T]) List(ctx context.Context, filerAddress string) ([]strin
 	c.listCache.Set(listCacheKey, itemsCopy, c.listTTL)
 	glog.V(3).Infof("Cached list with %d entries, TTL %v", len(items), c.listTTL)
 	return items, nil
+}
+
+// ExpireCache makes the next lookup of each item read the store again. The cached
+// item is used for as long as that fails.
+func (c *CachedStore[T]) ExpireCache() {
+	c.cache.ForEachFunc(func(_ string, item *ccache.Item) bool {
+		item.Extend(-time.Second)
+		return true
+	})
+	c.listCache.Clear()
 }
 
 // ClearCache clears all cached entries

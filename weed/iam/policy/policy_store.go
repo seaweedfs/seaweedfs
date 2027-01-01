@@ -20,6 +20,8 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+var errPolicyNotFound = errors.New("policy not found")
+
 // MemoryPolicyStore implements PolicyStore using in-memory storage
 type MemoryPolicyStore struct {
 	policies map[string]*PolicyDocument
@@ -62,7 +64,7 @@ func (s *MemoryPolicyStore) GetPolicy(ctx context.Context, filerAddress string, 
 
 	policy, exists := s.policies[name]
 	if !exists {
-		return nil, fmt.Errorf("policy not found: %s", name)
+		return nil, fmt.Errorf("%w: %s", errPolicyNotFound, name)
 	}
 
 	// Return a copy to prevent external modifications
@@ -285,7 +287,7 @@ func (s *FilerPolicyStore) GetPolicy(ctx context.Context, filerAddress string, n
 			return nil
 		}
 
-		return fmt.Errorf("policy not found")
+		return errPolicyNotFound
 	})
 
 	if err != nil {

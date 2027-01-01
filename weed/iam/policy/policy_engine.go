@@ -488,11 +488,11 @@ func (e *PolicyEngine) AddPolicy(filerAddress string, name string, policy *Polic
 }
 
 // SetRuntimePolicies installs the policies this server holds itself. They go ahead of
-// the store, which does not get them and whose cache is emptied.
+// the store, which does not get them and whose cached policies are read again.
 func (e *PolicyEngine) SetRuntimePolicies(policies map[string]*PolicyDocument) {
 	e.runtimePolicies.Store(&policies)
-	if cached, ok := e.store.(interface{ ClearCache() }); ok {
-		cached.ClearCache()
+	if cached, ok := e.store.(interface{ ExpireCache() }); ok {
+		cached.ExpireCache()
 	}
 }
 
