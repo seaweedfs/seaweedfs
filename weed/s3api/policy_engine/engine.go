@@ -645,9 +645,10 @@ func RequestConditionValues(r *http.Request) map[string][]string {
 	values["s3:RequestMethod"] = []string{r.Method}
 
 	// Extract custom headers with s3: prefix for AWS-compatible condition keys
+	used := usedHeaders(r)
 	for key, headerValues := range r.Header {
 		lowerKey := strings.ToLower(key)
-		if strings.HasPrefix(lowerKey, "x-amz-") && usesHeader(r, lowerKey) {
+		if strings.HasPrefix(lowerKey, "x-amz-") && used(lowerKey) {
 			isGrant := IsGrantConditionKey("s3:" + lowerKey)
 			if (isGrant || lowerKey == "x-amz-acl") && strings.Join(headerValues, "") == "" {
 				continue // sets no ACL
@@ -820,25 +821,33 @@ func namesObject(r *http.Request) bool {
 	return object != "" && object != "/"
 }
 
-// usesHeader reports whether the operation that r is for uses the x-amz- header. A
+// usedHeaders returns whether the operation that r is for uses an x-amz- header. A
 // client can send it with any other one too, where it must not satisfy a policy.
-// Headers that no condition key of S3 is about always count.
-func usesHeader(r *http.Request, lowerKey string) bool {
-	switch {
-	case lowerKey == "x-amz-acl", IsGrantConditionKey("s3:" + lowerKey):
-		return setsACL(r)
-	case lowerKey == "x-amz-object-ownership", lowerKey == "x-amz-bucket-object-lock-enabled":
-		return createsBucket(r)
-	case lowerKey == "x-amz-metadata-directive", lowerKey == "x-amz-tagging-directive", strings.HasPrefix(lowerKey, "x-amz-copy-source"):
-		return copiesObject(r)
-	case strings.HasPrefix(lowerKey, "x-amz-server-side-encryption-customer-"):
-		return storesObjectHeaders(r) || writesForMount(r) || uploadsPart(r)
-	case lowerKey == "x-amz-storage-class", lowerKey == "x-amz-tagging", lowerKey == "x-amz-website-redirect-location",
-		strings.HasPrefix(lowerKey, "x-amz-server-side-encryption"), strings.HasPrefix(lowerKey, "x-amz-object-lock-"),
-		strings.HasPrefix(lowerKey, "x-amz-meta-"):
-		return storesObjectHeaders(r) || writesForMount(r)
+// Headers that no condition key of S3 is about always count. What the operation is
+// takes a parse of the query, so it is found out once for all headers.
+func usedHeaders(r *http.Request) func(lowerKey string) bool {
+	stores := sync.OnceValue(func() bool { return storesObjectHeaders(r) || writesForMount(r) })
+	takesKey := sync.OnceValue(func() bool { return stores() || uploadsPart(r) })
+	acl := sync.OnceValue(func() bool { return setsACL(r) })
+	creates := sync.OnceValue(func() bool { return createsBucket(r) })
+	copies := sync.OnceValue(func() bool { return copiesObject(r) })
+	return func(lowerKey string) bool {
+		switch {
+		case lowerKey == "x-amz-acl", IsGrantConditionKey("s3:" + lowerKey):
+			return acl()
+		case lowerKey == "x-amz-object-ownership", lowerKey == "x-amz-bucket-object-lock-enabled":
+			return creates()
+		case lowerKey == "x-amz-metadata-directive", lowerKey == "x-amz-tagging-directive", strings.HasPrefix(lowerKey, "x-amz-copy-source"):
+			return copies()
+		case strings.HasPrefix(lowerKey, "x-amz-server-side-encryption-customer-"):
+			return takesKey()
+		case lowerKey == "x-amz-storage-class", lowerKey == "x-amz-tagging", lowerKey == "x-amz-website-redirect-location",
+			strings.HasPrefix(lowerKey, "x-amz-server-side-encryption"), strings.HasPrefix(lowerKey, "x-amz-object-lock-"),
+			strings.HasPrefix(lowerKey, "x-amz-meta-"):
+			return stores()
+		}
+		return true
 	}
-	return true
 }
 
 // isDigits reports whether s is non-empty and all ASCII digits, matching the
