@@ -37,8 +37,8 @@ var uploadHeaders = []string{
 	"X-Amz-Website-Redirect-Location",
 }
 
-// encodeUploadHeaders returns the uploadHeaders and the metadata in h as the upload keeps
-// them. It is empty without any.
+// encodeUploadHeaders returns the uploadHeaders in h, and repeated metadata, as the upload
+// keeps them. It is empty without any.
 func encodeUploadHeaders(h http.Header) string {
 	kept := make(url.Values)
 	for _, name := range uploadHeaders {
@@ -47,7 +47,8 @@ func encodeUploadHeaders(h http.Header) string {
 		}
 	}
 	for name, values := range h {
-		if hasPrefixFold(name, s3_constants.AmzUserMetaPrefix) {
+		// The entry has the metadata too, but the values of a repeated header as one.
+		if len(values) > 1 && hasPrefixFold(name, s3_constants.AmzUserMetaPrefix) {
 			kept[name] = values
 		}
 	}
@@ -97,13 +98,9 @@ func uploadEntryConditions(entry *filer_pb.Entry, uploadID string) map[string][]
 			headers.Set(s3_constants.AmzServerSideEncryption, s3_constants.SSEAlgorithmAES256)
 		}
 	}
-	// An upload from an earlier version has its metadata here only. That of the object it
-	// became can be from a later copy of the object onto itself.
-	if _, committed := entry.Extended[s3_constants.SeaweedFSUploadId]; !committed {
-		for key, value := range entry.Extended {
-			if hasPrefixFold(key, s3_constants.AmzUserMetaPrefix) && !headers.Has(key) {
-				headers.Set(key, string(value))
-			}
+	for key, value := range entry.Extended {
+		if hasPrefixFold(key, s3_constants.AmzUserMetaPrefix) && !headers.Has(key) {
+			headers.Set(key, string(value))
 		}
 	}
 	// as of then: what is left of a retention gets less with every day
