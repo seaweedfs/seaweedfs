@@ -153,7 +153,7 @@ func TestCheckCreatePermissionDenies(t *testing.T) {
 	entryARN := bucketARN + "/table/ns/x"
 	deny := `{"Statement":[{"Effect":"Deny","Principal":"*","Action":"s3tables:CreateTable","Resource":"` + bucketARN + `/table/ns/*"}]}`
 	check := func(principal, bucketPolicy string, ctx *PolicyContext) bool {
-		return checkCreatePermission("CreateTable", principal, "owner", "", entryARN, "owner", bucketPolicy, bucketARN, ctx)
+		return checkCreatePermission("CreateTable", principal, "owner", "", entryARN, nil, "owner", bucketPolicy, bucketARN, ctx)
 	}
 	iamDeny := &PolicyContext{IdentityPolicy: func(_, resource string, _ *PolicyContext) (bool, bool) {
 		return false, resource == entryARN
@@ -164,4 +164,56 @@ func TestCheckCreatePermissionDenies(t *testing.T) {
 	assert.False(t, check("owner", "", iamDeny))
 	assert.True(t, check("admin", deny, &PolicyContext{}))
 	assert.False(t, check("admin", "", iamDeny))
+}
+
+// A Deny on the new name of a rename reads the tags that the entry keeps, and
+// one on a name that is being created the tags of the bucket and the request.
+func TestBucketPolicyDenyOnNewEntryReadsItsTags(t *testing.T) {
+	bucketARN := mustBucketARN(t)
+	ns := []string{"ns"}
+	rename := func(source string) *RenameTableRequest {
+		return &RenameTableRequest{TableBucketARN: bucketARN, SourceNamespace: ns, SourceName: source, DestNamespace: []string{"other"}, DestName: "x"}
+	}
+	protected := map[string]string{"protected": "true"}
+	create := &CreateTableRequest{TableBucketARN: bucketARN, Namespace: []string{"other"}, Name: "x", Format: FormatIceberg, Tags: protected}
+	for _, tc := range []struct {
+		name, operation, action, denied, condition string
+		request                                    interface{}
+		bucketTags, entryTags                      map[string]string
+		refused                                    bool
+	}{
+		{"tagged table", "RenameTable", "CreateTable", "table", "aws:ResourceTag", rename("t"), nil, protected, true},
+		{"table in a tagged bucket", "RenameTable", "CreateTable", "table", "aws:ResourceTag", rename("t"), protected, nil, false},
+		{"tagged view", "RenameView", "CreateView", "view", "aws:ResourceTag", rename("v"), nil, protected, true},
+		{"view in a tagged bucket", "RenameView", "CreateView", "view", "aws:ResourceTag", rename("v"), protected, nil, false},
+		{"create in a tagged bucket", "CreateTable", "CreateTable", "table", "aws:ResourceTag", create, protected, nil, true},
+		{"create with the tag requested", "CreateTable", "CreateTable", "table", "aws:RequestTag", create, nil, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, m := startRenameManager(t)
+			m.SetTrusted(false)
+			m.SetDefaultAllow(false)
+			seedView(t, fs, "v")
+			otherMeta, _ := json.Marshal(namespaceMetadata{Namespace: []string{"other"}, OwnerAccountID: DefaultAccountID})
+			fs.Put(GetTableBucketPath(renameTestBucket), "other", map[string][]byte{ExtendedKeyMetadata: otherMeta})
+			setTags := func(dir, name string, tags map[string]string) {
+				if data, _ := json.Marshal(tags); tags != nil {
+					fs.Get(dir, name).Extended[ExtendedKeyTags] = data
+				}
+			}
+			setTags(TablesPath, renameTestBucket, tc.bucketTags)
+			setTags(GetNamespacePath(renameTestBucket, "ns"), "t", tc.entryTags)
+			setTags(GetNamespacePath(renameTestBucket, "ns"), "v", tc.entryTags)
+			fs.Get(TablesPath, renameTestBucket).Extended[ExtendedKeyPolicy] = []byte(fmt.Sprintf(
+				`{"Statement":[%s,{"Effect":"Deny","Principal":"*","Action":"s3tables:%s","Resource":%q,"Condition":{"StringEquals":{"%s/protected":"true"}}}]}`,
+				policyStatement("Allow", bucketARN), tc.action, bucketARN+"/"+tc.denied+"/other/*", tc.condition))
+
+			status := runRequestAs(t, m, fs, tc.operation, tc.request, []string{"Read"}).status
+			if tc.refused {
+				assertRefused(t, status, "")
+			} else {
+				assert.Equal(t, 200, status)
+			}
+		})
+	}
 }

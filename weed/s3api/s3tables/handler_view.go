@@ -905,7 +905,7 @@ func (h *S3TablesHandler) authorizeViewOp(r *http.Request, operation, principal,
 	}
 	if operation == "CreateView" {
 		return checkCreatePermission(operation, principal, resourceOwner, resourcePolicy,
-			h.generateViewARN(resourceOwner, bucketName, namespace+"/"+viewName),
+			h.generateViewARN(resourceOwner, bucketName, namespace+"/"+viewName), bucketTags,
 			bucketOwner, bucketPolicy, bucketARN, ctx)
 	}
 	return CheckTableOrBucketPermission(operation, principal,

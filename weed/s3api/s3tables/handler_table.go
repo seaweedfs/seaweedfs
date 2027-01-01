@@ -1845,7 +1845,7 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 	// same not-found as a missing destination namespace.
 	if !checkCreatePermission(kind.createOp, principal,
 		destNamespaceMetadata.OwnerAccountID, destNamespacePolicy,
-		kind.resourceARN(h, metadata.OwnerAccountID, bucketName, destNamespace+"/"+destName),
+		kind.resourceARN(h, metadata.OwnerAccountID, bucketName, destNamespace+"/"+destName), tableTags,
 		bucketMetadata.OwnerAccountID, bucketPolicy, bucketARN, &PolicyContext{
 			TrustedIssuers:   h.trustedIssuers(r),
 			Subject:          callerSubject(r),
@@ -2667,7 +2667,8 @@ func (h *S3TablesHandler) authorizeCreateTable(w http.ResponseWriter, r *http.Re
 	}
 	if !checkCreatePermission("CreateTable", accountID,
 		nsMetadata.OwnerAccountID, namespacePolicy,
-		h.generateTableARN(nsMetadata.OwnerAccountID, bucketName, namespaceName+"/"+tableName),
+		// A new table has no tags yet, aws:ResourceTag is the bucket's; see aws:RequestTag for the requested ones.
+		h.generateTableARN(nsMetadata.OwnerAccountID, bucketName, namespaceName+"/"+tableName), bucketTags,
 		bucketMetadata.OwnerAccountID, bucketPolicy, bucketARN, policyContext) {
 		h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, "not authorized to create table in this namespace")
 		return nil, ErrAccessDenied

@@ -194,8 +194,11 @@ func CheckPermissionWithContext(operation, principal, owner, resourcePolicy, res
 
 // checkCreatePermission is CheckTableOrBucketPermission for adding a table or
 // view at entryARN. The bucket grants the create, and a Deny may name either.
-func checkCreatePermission(operation, principal, namespaceOwner, namespacePolicy, entryARN, bucketOwner, bucketPolicy, bucketARN string, ctx *PolicyContext) bool {
-	return !deniedByPolicy(operation, principal, bucketPolicy, entryARN, ctx) &&
+// entryTags are the aws:ResourceTag values for the Deny on entryARN.
+func checkCreatePermission(operation, principal, namespaceOwner, namespacePolicy, entryARN string, entryTags map[string]string, bucketOwner, bucketPolicy, bucketARN string, ctx *PolicyContext) bool {
+	entryCtx := *ctx
+	entryCtx.ResourceTags = entryTags
+	return !deniedByPolicy(operation, principal, bucketPolicy, entryARN, &entryCtx) &&
 		CheckTableOrBucketPermission(operation, principal, namespaceOwner, namespacePolicy, bucketARN,
 			bucketOwner, bucketPolicy, bucketARN, ctx)
 }
