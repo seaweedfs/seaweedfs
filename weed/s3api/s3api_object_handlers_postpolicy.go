@@ -198,6 +198,10 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 	}
 
 	// Refuse the forwarded fields before a missing bucket is auto-created.
+	if errCode := ValidateRequestEncryption(r.Header); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
 	if _, errCode := validatePutHeaders(r); errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
@@ -416,10 +420,14 @@ func applyPostPolicyFormHeaders(r *http.Request, formValues http.Header) s3err.E
 // postObjectHeaders are the standard headers the upload stores on the object.
 var postObjectHeaders = []string{"Cache-Control", "Expires", "Content-Disposition", "Content-Encoding", "Content-Language"}
 
-// validHeaderValues rejects form values carrying control characters, which a
-// real PUT could not send and which would corrupt the volume upload framing.
+// validHeaderValues rejects form fields that a real PUT could not send: values
+// with control characters would corrupt the volume upload framing, and a name
+// can turn into that of another header once it is in lower case.
 func validHeaderValues(h http.Header) bool {
-	for _, values := range h {
+	for name, values := range h {
+		if !httpguts.ValidHeaderFieldName(name) {
+			return false
+		}
 		for _, v := range values {
 			if !httpguts.ValidHeaderFieldValue(v) {
 				return false
