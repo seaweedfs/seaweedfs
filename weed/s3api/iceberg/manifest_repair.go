@@ -11,6 +11,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 )
 
@@ -306,6 +307,10 @@ const repairedManifestPrefix = "repaired-"
 // proceeds with the writer's original files.
 const maxRepairableManifestSize = 64 << 20
 
+// maxRepairableDecodedSize is small because goavro turns every record into a
+// map, which takes several times what CheckManifestDecodedSize counts.
+const maxRepairableDecodedSize = 32 << 20
+
 // hasFieldIDAnnotations is the cheap compliance probe: spec-compliant writers
 // annotate every manifest avro schema with field-id, and a writer that
 // annotates the manifest list annotates its manifests too.
@@ -331,6 +336,9 @@ func repairManifestList(ctx context.Context, store manifestStore, tableLocation,
 	listBytes, err := store.loadFile(ctx, absListLocation)
 	if err != nil {
 		return listLocation, false, fmt.Errorf("load manifest list: %w", err)
+	}
+	if err := s3tables.CheckManifestDecodedSize(listBytes, maxRepairableDecodedSize); err != nil {
+		return listLocation, false, fmt.Errorf("check manifest list: %w", err)
 	}
 	if absListLocation == listLocation && hasFieldIDAnnotations(listBytes) {
 		return listLocation, false, nil
@@ -447,6 +455,9 @@ func fixManifestOCFMetadata(listContent int) func(map[string][]byte) bool {
 // data file paths inside it. listContent is the content declared by the
 // manifest-list entry referencing this manifest.
 func repairManifest(raw []byte, tableLocation string, listContent int) ([]byte, bool, error) {
+	if err := s3tables.CheckManifestDecodedSize(raw, maxRepairableDecodedSize); err != nil {
+		return nil, false, err
+	}
 	reader, err := goavro.NewOCFReader(bytes.NewReader(raw))
 	if err != nil {
 		return nil, false, fmt.Errorf("open manifest avro: %w", err)
