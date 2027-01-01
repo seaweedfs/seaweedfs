@@ -526,6 +526,31 @@ func TestDeleteEntryKeepsTheNameOfARecreatedEntry(t *testing.T) {
 	}
 }
 
+// Another filer creates an entry in the folder while DeleteFolderChildren empties it.
+func TestDeleteFolderChildrenKeepsTheNamesOfNewEntries(t *testing.T) {
+	for _, tc := range []struct{ during, created string }{
+		{"smembers", "new"},
+		{"del", "old"},
+	} {
+		t.Run(tc.created+" after "+tc.during, func(t *testing.T) {
+			store, dir := newTestStore(t)
+			insertTestEntry(t, store, dir.Child("old"))
+			store.Client.AddHook(&afterCommand{failingCommands: failingCommands{name: tc.during}, do: func(func() error) error {
+				insertTestEntry(t, store, dir.Child(tc.created))
+				return nil
+			}})
+
+			if err := store.DeleteFolderChildren(context.Background(), dir); err != nil {
+				t.Fatal(err)
+			}
+
+			if names := listNames(t, store, dir); !slices.Equal(names, []string{tc.created}) {
+				t.Fatalf("listed %v, want [%s]", names, tc.created)
+			}
+		})
+	}
+}
+
 // Another filer deletes the entry after the update read it.
 func TestUpdateEntryOfADeletedEntryListsItAgain(t *testing.T) {
 	for _, tc := range []struct {

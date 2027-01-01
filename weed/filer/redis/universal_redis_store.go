@@ -225,20 +225,15 @@ func (store *UniversalRedisStore) DeleteFolderChildren(ctx context.Context, full
 		return fmt.Errorf("delete folder %s : %v", fullpath, err)
 	}
 
+	// The list goes with its last name. Deleting it as a whole would also drop the
+	// names of entries made since it was read.
 	for _, fileName := range members {
 		path := util.NewFullPath(string(fullpath), fileName)
-		store.recent.Note(string(path))
-		_, err = store.Client.Del(ctx, string(path)).Result()
-		store.recent.Note(string(path))
-		if err != nil {
-			return fmt.Errorf("delete %s in parent dir: %v", fullpath, err)
+		if err = store.DeleteEntry(ctx, path); err != nil {
+			return fmt.Errorf("delete folder %s: %w", fullpath, err)
 		}
 		// not efficient, but need to remove if it is a directory
 		store.Client.Del(ctx, genDirectoryListKey(string(path)))
-	}
-
-	if _, err = store.Client.Del(ctx, dirListKey).Result(); err != nil {
-		return fmt.Errorf("delete folder %s list: %v", fullpath, err)
 	}
 
 	return nil
