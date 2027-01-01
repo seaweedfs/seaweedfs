@@ -44,7 +44,10 @@ func NewConsumerGroup(t *schema_pb.Topic, reblanceSeconds int32, filerClientAcce
 	go func() {
 		for {
 			select {
-			case adjustment := <-cg.Market.AdjustmentChan:
+			case adjustment, ok := <-cg.Market.AdjustmentChan:
+				if !ok {
+					return
+				}
 				cgi, found := cg.ConsumerGroupInstances.Get(string(adjustment.consumer))
 				if !found {
 					glog.V(0).Infof("consumer group instance %s not found", adjustment.consumer)
@@ -111,4 +114,5 @@ func (cg *ConsumerGroup) OnPartitionListChange(assignments []*mq_pb.BrokerPartit
 
 func (cg *ConsumerGroup) Shutdown() {
 	close(cg.stopCh)
+	cg.Market.ShutdownMarket()
 }
