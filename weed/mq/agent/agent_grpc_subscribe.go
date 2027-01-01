@@ -68,9 +68,14 @@ func (a *MessageQueueAgent) SubscribeRecord(stream mq_agent_pb.SeaweedMessagingA
 			return err
 		}
 		if m != nil {
-			subscriber.PartitionOffsetChan <- sub_client.KeyedTimestamp{
+			ack := sub_client.KeyedTimestamp{
 				Key:  m.AckKey,
 				TsNs: m.AckSequence, // Note: AckSequence should be renamed to AckTsNs in agent protocol
+			}
+			select {
+			case subscriber.PartitionOffsetChan <- ack:
+			case <-stream.Context().Done(): // no partition may be connected to take the ack
+				return stream.Context().Err()
 			}
 		}
 	}
