@@ -22,7 +22,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/security"
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -212,7 +211,7 @@ const roleListPageSize = 1000
 
 // FilerRoleStore implements RoleStore using SeaweedFS filer
 type FilerRoleStore struct {
-	grpcDialOption       grpc.DialOption
+	filerDialOption
 	basePath             string
 	filerAddressProvider func() string
 }
@@ -234,11 +233,6 @@ func NewFilerRoleStore(config map[string]interface{}, filerAddressProvider func(
 	glog.V(2).Infof("Initialized FilerRoleStore with basePath %s", store.basePath)
 
 	return store, nil
-}
-
-// SetGrpcDialOption sets how the filer is dialed when the process has no connection to it yet.
-func (f *FilerRoleStore) SetGrpcDialOption(option grpc.DialOption) {
-	f.grpcDialOption = option
 }
 
 // StoreRole stores a role definition in filer
