@@ -153,8 +153,9 @@ func (s *IamGrpcServer) clearNewGroups(ctx context.Context, groups []*iam_pb.Gro
 		if slices.ContainsFunc(stored.Groups, func(g *iam_pb.Group) bool { return strings.TrimSpace(g.Name) == name }) {
 			continue
 		}
-		// Only the request that creates the group may clear its name.
-		err := s.credentialManager.CreateGroup(ctx, &iam_pb.Group{Name: name})
+		// Only the request that creates the group may clear its name. The store is called directly,
+		// because a save takes older names that are refused for a new group.
+		err := s.credentialManager.GetStore().CreateGroup(ctx, &iam_pb.Group{Name: name})
 		if errors.Is(err, credential.ErrGroupAlreadyExists) {
 			continue
 		}

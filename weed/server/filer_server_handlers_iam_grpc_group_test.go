@@ -141,6 +141,11 @@ func TestIamGrpc_PutConfigurationNewGroupStartsWithoutInlinePolicies(t *testing.
 	store.addPolicy(t, "eng", "old")
 	require.NoError(t, put(devs, ops, &iam_pb.Group{Name: "eng "}))
 	require.Empty(t, store.inline(t, "eng"))
+
+	// A save still takes a name with a colon, for example from an older backup.
+	store.addPolicy(t, "team:a", "old")
+	require.NoError(t, put(devs, ops, &iam_pb.Group{Name: "team:a"}))
+	require.Empty(t, store.inline(t, "team:a"))
 }
 
 func TestIamGrpc_PutConfigurationKeepsInlinePoliciesOfAGroupThatMayExist(t *testing.T) {
