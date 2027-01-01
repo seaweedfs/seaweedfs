@@ -127,7 +127,7 @@ func TestWebIdentityRoleMappingLimitsNamedRoles(t *testing.T) {
 			require.NoError(t, err, "groups %v assuming %s", tc.groups, tc.role)
 			session, err := iamManager.GetSTSService().ValidateSessionToken(ctx, resp.Credentials.SessionToken)
 			require.NoError(t, err)
-			assert.Equal(t, "arn:aws:iam::role/"+tc.role, session.RoleArn)
+			assert.Equal(t, "arn:aws:iam::000000000000:role/"+tc.role, session.RoleArn)
 		} else {
 			assert.Error(t, err, "groups %v assuming %s", tc.groups, tc.role)
 			assert.Nil(t, resp, "groups %v assuming %s", tc.groups, tc.role)

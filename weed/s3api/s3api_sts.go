@@ -1043,6 +1043,7 @@ func (h *STSHandlers) prepareSTSCredentials(ctx context.Context, roleArn, princi
 						return STSCredentials{}, nil, fmt.Errorf("role %s not found", roleName)
 					}
 					resolvedRole = roleDef
+					roleArn = mgr.RoleARN(roleArn, roleDef)
 					roleID = roleDef.RoleId
 					if roleDef.MaxSessionDuration > 0 {
 						if roleMax := time.Duration(roleDef.MaxSessionDuration) * time.Second; duration > roleMax {

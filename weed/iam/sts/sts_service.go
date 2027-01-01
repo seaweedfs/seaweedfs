@@ -611,9 +611,9 @@ func (s *STSService) AssumeRoleWithWebIdentity(ctx context.Context, request *Ass
 
 	// 1. Validate the web identity token with appropriate provider. The role
 	// ARN's account scopes which IAM-managed record may validate the token —
-	// see lookupOIDCProviderForAccount. ParseRoleARN returns "" when the
-	// caller passed a legacy or claim-based ARN, in which case lookup falls
-	// back to a global (account-less) record only.
+	// see lookupOIDCProviderForAccount. The IAM manager sets it to that of the
+	// stored role. A claim-based ARN has none, and lookup falls back to a
+	// global (account-less) record only.
 	roleAccountID := utils.ParseRoleARN(request.RoleArn).AccountID
 	externalIdentity, provider, err := s.validateWebIdentityToken(ctx, request.WebIdentityToken, roleAccountID)
 	if err != nil {
