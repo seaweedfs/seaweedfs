@@ -505,7 +505,7 @@ func writeIamErrorResponse(w http.ResponseWriter, r *http.Request, reqID string,
 		s3err.WriteXMLResponse(w, r, http.StatusBadRequest, errorResp)
 	case "AccessDenied", "InvalidClientTokenId", "SignatureDoesNotMatch", "RequestTimeTooSkewed":
 		s3err.WriteXMLResponse(w, r, http.StatusForbidden, errorResp)
-	case iam.ErrCodeLimitExceededException:
+	case iam.ErrCodeLimitExceededException, iam.ErrCodeConcurrentModificationException:
 		s3err.WriteXMLResponse(w, r, http.StatusConflict, errorResp)
 	case iam.ErrCodeServiceFailureException:
 		s3err.WriteXMLResponse(w, r, http.StatusInternalServerError, internalErrorResponse)
@@ -3000,26 +3000,33 @@ func iamActsOnKeyOwner(action string) bool {
 // iamKeyOwner returns the user that has the access key or the service account the
 // request names, "" if there is none. The id of a service account does not tell: it
 // keeps the name its parent had.
-func (iam *IdentityAccessManagement) iamKeyOwner(ctx context.Context, action string, form url.Values) (string, error) {
-	if iam.credentialManager == nil {
-		return "", nil
-	}
-	s3cfg, err := iam.credentialManager.LoadConfiguration(ctx)
-	if err != nil {
-		return "", err
-	}
+func iamKeyOwner(s3cfg *iam_pb.S3ApiConfiguration, action string, form url.Values) string {
 	if action == "GetAccessKeyLastUsed" {
 		if owner := iamlib.FindAccessKeyOwner(s3cfg, form.Get("AccessKeyId")); owner != nil {
-			return owner.UserName(), nil
+			return owner.UserName()
 		}
-		return "", nil
+		return ""
 	}
 	for _, sa := range s3cfg.ServiceAccounts {
 		if sa.Id == form.Get("ServiceAccountId") {
-			return sa.ParentUser, nil
+			return sa.ParentUser
 		}
 	}
-	return "", nil
+	return ""
+}
+
+// iamAuthorizedOwner is the form field in which AuthorizeIamAction leaves the user
+// that it authorized an action on a key for.
+const iamAuthorizedOwner = "AuthorizedOwner"
+
+// KeyOwnerChanged returns true if the access key or the service account the request
+// names has another user in s3cfg than the one it was authorized for, as after a rename.
+func KeyOwnerChanged(s3cfg *iam_pb.S3ApiConfiguration, action string, form url.Values) bool {
+	if !iamActsOnKeyOwner(action) || !form.Has(iamAuthorizedOwner) {
+		return false
+	}
+	owner := iamKeyOwner(s3cfg, action, form)
+	return owner != "" && owner != form.Get(iamAuthorizedOwner)
 }
 
 // iamActionResources are the ARNs an action is authorized against, all of them: the
@@ -3155,12 +3162,16 @@ func (iam *IdentityAccessManagement) AuthorizeIamAction(r *http.Request, identit
 		targetUserName = identity.Name
 	}
 	if iamActsOnKeyOwner(action) {
-		owner, err := iam.iamKeyOwner(r.Context(), action, r.PostForm)
-		if err != nil {
-			glog.Errorf("%s: find the user: %v", action, err)
-			return s3err.ErrInternalError
+		targetUserName = ""
+		if iam.credentialManager != nil {
+			s3cfg, err := iam.credentialManager.LoadConfiguration(r.Context())
+			if err != nil {
+				glog.Errorf("%s: find the user: %v", action, err)
+				return s3err.ErrInternalError
+			}
+			targetUserName = iamKeyOwner(s3cfg, action, r.PostForm)
+			r.PostForm.Set(iamAuthorizedOwner, targetUserName)
 		}
-		targetUserName = owner
 	}
 	for _, resource := range iamActionResources(action, targetUserName, r.PostForm) {
 		if errCode := iam.authorizeIamActionOn(r, identity, action, targetUserName, resource); errCode != s3err.ErrNone {
@@ -3313,6 +3324,10 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 	s3cfg := &iam_pb.S3ApiConfiguration{}
 	if err := e.GetS3ApiConfiguration(s3cfg); err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
 		return nil, &iamError{Code: s3err.GetAPIError(s3err.ErrInternalError).Code, Error: fmt.Errorf("failed to get s3 api configuration: %v", err)}
+	}
+
+	if KeyOwnerChanged(s3cfg, action, values) {
+		return nil, &iamError{Code: iam.ErrCodeConcurrentModificationException, Error: errors.New("the user was renamed meanwhile, try again")}
 	}
 
 	glog.V(4).Infof("IAM ExecuteAction: %+v", iamlib.RedactSensitiveFormValues(values))

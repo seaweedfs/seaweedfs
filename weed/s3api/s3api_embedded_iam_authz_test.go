@@ -17,6 +17,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -484,6 +485,49 @@ func TestAuthorizeIamActionMatchesTheOwnerOfAKey(t *testing.T) {
 	iam.credentialManager.Store = &configStore{}
 	r := iamFormRequest(t, url.Values{"Action": {"GetServiceAccount"}, "ServiceAccountId": {"sa:before:bob"}})
 	assert.Equal(t, s3err.ErrInternalError, iam.AuthorizeIamAction(r, &Identity{Name: "operator", PolicyNames: []string{"any"}}, "GetServiceAccount", ""))
+}
+
+// A user that is renamed after the authorization takes its keys and service accounts
+// along, and the action must not go on for the new name.
+func TestIamActionOnAKeyIsForTheAuthorizedOwner(t *testing.T) {
+	for action, param := range map[string]url.Values{
+		"GetAccessKeyLastUsed": {"AccessKeyId": {"sa-key"}},
+		"GetServiceAccount":    {"ServiceAccountId": {"sa:alice:1"}},
+		"UpdateServiceAccount": {"ServiceAccountId": {"sa:alice:1"}, "Status": {"Inactive"}},
+		"DeleteServiceAccount": {"ServiceAccountId": {"sa:alice:1"}},
+	} {
+		for _, renamed := range []bool{false, true} {
+			s3cfg := &iam_pb.S3ApiConfiguration{
+				Identities:      []*iam_pb.Identity{{Name: "alice"}},
+				ServiceAccounts: []*iam_pb.ServiceAccount{{Id: "sa:alice:1", ParentUser: "alice", Credential: &iam_pb.Credential{AccessKey: "sa-key"}}},
+			}
+			api := NewEmbeddedIamApiForTest()
+			api.iam.credentialManager = &credential.CredentialManager{Store: &configStore{s3cfg: s3cfg}}
+			require.NoError(t, api.iam.PutPolicy("alice-only", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:*","Resource":"arn:aws:iam:::user/alice"}]}`))
+			api.getS3ApiConfigurationFunc = func(loaded *iam_pb.S3ApiConfiguration) error {
+				proto.Merge(loaded, s3cfg)
+				return nil
+			}
+			api.reloadConfigurationFunc = func() error { return nil }
+
+			form := url.Values{"Action": {action}, iamAuthorizedOwner: {"bob"}} // what a client sends there does not count
+			for name, value := range param {
+				form[name] = value
+			}
+			r := iamFormRequest(t, form)
+			require.Equal(t, s3err.ErrNone, api.iam.AuthorizeIamAction(r, &Identity{Name: "operator", PolicyNames: []string{"alice-only"}}, action, ""), action)
+			if renamed {
+				s3cfg.Identities[0].Name, s3cfg.ServiceAccounts[0].ParentUser = "bob", "bob"
+			}
+			_, iamErr := api.ExecuteAction(context.Background(), r.PostForm, true, "")
+			if renamed {
+				require.NotNil(t, iamErr, action)
+				assert.Equal(t, "ConcurrentModification", iamErr.Code, action)
+			} else {
+				assert.Nil(t, iamErr, action)
+			}
+		}
+	}
 }
 
 // The role actions leave out white space around the name, which must not hide the
