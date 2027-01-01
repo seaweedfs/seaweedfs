@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/metadata"
@@ -66,6 +68,36 @@ func TestRequiredBucketIsMissing(t *testing.T) {
 			}
 			if err := c.writeFile(context.Background(), how, "/test-buckets/gone/k"); err != nil || !raceTestHas(c.store, "/test-buckets/gone") {
 				t.Errorf("other callers still get a missing bucket made: %v", err)
+			}
+		})
+	}
+}
+
+// The write does not wait for one lookup after the other.
+func TestRequiredBucketIsLookedUpBesideTheEntry(t *testing.T) {
+	for _, how := range requireBucketWrites {
+		t.Run(how, func(t *testing.T) {
+			c := newTwoFilers(t)
+			setRing(c.fsA, 0, []pb.ServerAddress{c.addrA})
+			if err := c.store.InsertEntry(context.Background(), newDirectoryEntry("/test-buckets/b", 2)); err != nil {
+				t.Fatal(err)
+			}
+			bucketRead := make(chan struct{})
+			var once sync.Once
+			c.store.afterFind = func(p util.FullPath) {
+				switch p {
+				case "/test-buckets/b":
+					once.Do(func() { close(bucketRead) })
+				case "/test-buckets/b/k":
+					select {
+					case <-bucketRead:
+					case <-time.After(5 * time.Second):
+						t.Error("the bucket is looked up only after the entry")
+					}
+				}
+			}
+			if err := c.writeFile(filer_pb.WithBucketRequired(context.Background()), how, "/test-buckets/b/k"); err != nil {
+				t.Error(err)
 			}
 		})
 	}
