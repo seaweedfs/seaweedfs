@@ -464,6 +464,11 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	if err := fs.checkScopeWorm(ctx, string(fullpath)); err != nil {
 		return &filer_pb.CreateEntryResponse{}, err
 	}
+	if err := fs.checkStoreWriteOnce(ctx, newEntry, req.IsFromOtherCluster); errors.Is(err, errStoredWriteOnce) {
+		return &filer_pb.CreateEntryResponse{Error: err.Error(), ErrorCode: filerErrorCode(err)}, nil
+	} else if err != nil {
+		return &filer_pb.CreateEntryResponse{}, err
+	}
 	if err := checkScopeHardLinkWrite(ctx, existing, req.Entry); err != nil {
 		return &filer_pb.CreateEntryResponse{}, err
 	}
@@ -660,6 +665,9 @@ func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_
 			} else if !errors.Is(err, filer_pb.ErrNotFound) {
 				return fmt.Errorf("find entry %s: %w", newEntry.FullPath, err)
 			}
+		}
+		if err := fs.checkStoreWriteOnce(ctx, newEntry, req.IsFromOtherCluster); err != nil {
+			return err
 		}
 		replaced = current
 		writeCtx := filer.WithCreatedParents(filer.WithReplacedChunksKept(filer.WithExpiredParentsRefused(ctx)), &parents)
@@ -986,6 +994,14 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 		checked = current
 	}
 
+	if i, err := fs.checkMutationsWriteOnce(ctx, req); errors.Is(err, errStoredWriteOnce) {
+		resp = failedMutation(i, err)
+		return resp, nil
+	} else if err != nil {
+		record = false // as a failed lookup above
+		return nil, err
+	}
+
 	// The path lock is per filer, so two filers that both own lock_key while
 	// their rings disagree can both pass the check, or read the same entry to
 	// patch; a store that refuses conflicting commits decides between them in
@@ -1178,6 +1194,9 @@ func (fs *FilerServer) deleteInTransaction(ctx context.Context, req *filer_pb.Ob
 				// directory or the remote-backed file and takes its path.
 				return fmt.Errorf("%s became a directory or remote-backed after it was checked", fullpath)
 			}
+			if _, err := fs.checkMutationsWriteOnce(ctx, req); err != nil {
+				return err
+			}
 			// Its own lookup misses a file whose TTL ran out since the read
 			// above, which leaves nothing there for the condition, and does not
 			// fetch from the remote inside the transaction.
@@ -1257,6 +1276,9 @@ func (fs *FilerServer) patchEntryInTransaction(ctx context.Context, m *filer_pb.
 		}
 		if entry == nil {
 			return nil
+		}
+		if err := fs.checkPatchWriteOnce(entry, m, fromOtherCluster); err != nil {
+			return err
 		}
 		patched := patchedEntry(entry, m)
 		stamp = fs.filer.StampEntryCommitTsNs(patched)
@@ -1723,6 +1745,9 @@ func (fs *FilerServer) applyObjectMutation(ctx context.Context, m *filer_pb.Obje
 				}
 				return nil
 			})
+			return nil, err
+		}
+		if err := fs.checkPatchWriteOnce(oldEntry, m, fromOtherCluster); err != nil {
 			return nil, err
 		}
 		newEntry := patchedEntry(oldEntry, m)
@@ -2247,6 +2272,9 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	if err := fs.checkScopeWorm(ctx, string(lockPath)); err != nil {
 		return &filer_pb.UpdateEntryResponse{}, err
 	}
+	if err := fs.checkUpdateWriteOnce(entry, req); err != nil {
+		return &filer_pb.UpdateEntryResponse{}, err
+	}
 
 	if err := checkScopeHardLinkWrite(ctx, entry, req.Entry); err != nil {
 		return &filer_pb.UpdateEntryResponse{}, err
@@ -2686,6 +2714,11 @@ func (fs *FilerServer) appendToLockedEntry(ctx context.Context, req *filer_pb.Ap
 	if err := fs.checkScopeWorm(ctx, string(fullpath)); err != nil {
 		return &filer_pb.AppendToEntryResponse{}, err
 	}
+	if err := fs.checkNotKept(ctx, fullpath, false, keptReadOnly); errors.Is(err, ErrWormEnforced) {
+		return &filer_pb.AppendToEntryResponse{}, errWriteOnce
+	} else if err != nil {
+		return &filer_pb.AppendToEntryResponse{}, err
+	}
 	if err := checkScopeHardLinkWrite(ctx, entry, &filer_pb.Entry{Chunks: req.Chunks, HardLinkId: entry.HardLinkId, HardLinkCounter: entry.HardLinkCounter}); err != nil {
 		return &filer_pb.AppendToEntryResponse{}, err
 	}
@@ -3016,6 +3049,8 @@ func (fs *FilerServer) applyDeleteEntry(ctx context.Context, req *filer_pb.Delet
 				return &filer_pb.DeleteEntryResponse{}, err
 			}
 		}
+	} else if err := fs.checkDeleteWriteOnce(ctx, fullpath, req.IsRecursive, req.IsFromOtherCluster); err != nil {
+		return &filer_pb.DeleteEntryResponse{}, err
 	}
 
 	if req.KeepRemoteObject {
@@ -3085,6 +3120,9 @@ func (fs *FilerServer) deleteEntryInTransaction(ctx context.Context, req *filer_
 		}
 		// what the scope's WORM check read may have been replaced since
 		if refusal = fs.checkScopeWorm(ctx, string(fullpath)); refusal != nil {
+			return refusal
+		}
+		if refusal = fs.checkDeleteWriteOnce(ctx, fullpath, false, req.IsFromOtherCluster); refusal != nil {
 			return refusal
 		}
 		if refusal = validateUpdateEntryPreconditions(entry, req.ExpectedExtended); refusal != nil {

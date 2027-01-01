@@ -2361,7 +2361,7 @@ func filerErrorToS3Error(err error) s3err.ErrorCode {
 		return s3err.ErrExistingObjectIsFile
 	case errors.Is(err, filer_pb.ErrExistingIsDirectory):
 		return s3err.ErrExistingObjectIsDirectory
-	case errors.Is(err, weed_server.ErrReadOnly):
+	case keptByPathRule(err):
 		return s3err.ErrAccessDenied
 	case errors.Is(err, filer_pb.ErrPreconditionFailed):
 		return s3err.ErrPreconditionFailed

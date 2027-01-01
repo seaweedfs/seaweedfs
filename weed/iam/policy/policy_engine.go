@@ -1784,6 +1784,10 @@ func policyVariableLookup(evalCtx *EvaluationContext) func(string) string {
 		if str, ok := stringifyClaimValue(value); ok {
 			return str
 		}
+		// Of a tag with several values it is the first, as in bucket policies.
+		if values := conditionStrings(value); len(values) > 0 && strings.HasPrefix(variable, "aws:PrincipalTag/") {
+			return values[0]
+		}
 
 		// Value is a non-scalar (array/object) we can't meaningfully substitute
 		return match

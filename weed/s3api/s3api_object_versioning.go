@@ -1629,7 +1629,7 @@ func (s3a *S3ApiServer) deleteSpecificObjectVersion(ctx context.Context, bucket,
 			if checkErr != nil {
 				return fmt.Errorf("failed to delete null version %s: %v (recheck failed: %v)", normalizedObject, deleteErr, checkErr)
 			}
-			return fmt.Errorf("failed to delete null version %s: %v", normalizedObject, deleteErr)
+			return fmt.Errorf("failed to delete null version %s: %w", normalizedObject, deleteErr)
 		}
 		return nil
 	}
@@ -1704,7 +1704,7 @@ func (s3a *S3ApiServer) deleteVersionFile(ctx context.Context, bucket, normalize
 			return fmt.Errorf("failed to delete version %s: %v (recheck failed: %v)", versionId, deleteErr, checkErr)
 		}
 		// File still exists but deletion failed for another reason
-		return fmt.Errorf("failed to delete version %s: %v", versionId, deleteErr)
+		return fmt.Errorf("failed to delete version %s: %w", versionId, deleteErr)
 	}
 
 	switch {
@@ -1852,9 +1852,10 @@ func makeNullVersionLatest(extended map[string][]byte) {
 //
 // When this returns rolled = false the .versions/ pointer was not in
 // sync with the caller's view (some concurrent writer changed it) and
-// the current deletion is no longer touching the latest; the caller
-// proceeds with the historical multi-step path which will re-snapshot
-// the state inside updateLatestVersionAfterDeletion.
+// the current deletion is no longer touching the latest, or the filer may
+// refuse to delete the version; the caller proceeds with the historical
+// multi-step path which will re-snapshot the state inside
+// updateLatestVersionAfterDeletion.
 //
 // All load-bearing filer ops here are wrapped in retryFilerOp so the
 // pre-roll matches the resilience of the post-roll path; without this,
@@ -1897,6 +1898,10 @@ func (s3a *S3ApiServer) repointLatestBeforeDeletion(ctx context.Context, bucket,
 				continue
 			}
 			if string(vidBytes) == versionIdToDelete {
+				if mayBeWriteOnce(entry) {
+					// The filer can refuse the delete, and this version stays latest then.
+					return false, false, nil
+				}
 				continue
 			}
 			scan.add(entry)
@@ -2063,6 +2068,9 @@ func isRetryableFilerErr(err error) bool {
 		return false
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if keptByPathRule(err) {
 		return false
 	}
 	// the same conditions once they have crossed gRPC, where a cancelled

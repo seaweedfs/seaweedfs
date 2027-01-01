@@ -175,7 +175,7 @@ func (fs *FilerServer) fileToLink(ctx context.Context, path util.FullPath, inode
 	if stored.IsDirectory || inode != 0 && shownInode(path, stored) != inode {
 		return nil, status.Errorf(codes.FailedPrecondition, "another file has the name %s", path)
 	}
-	if worm, err := fs.wormEnforcedForEntry(ctx, string(path)); err != nil {
+	if worm, err := fs.wormEnforcedForEntry(ctx, string(path), keptWriteOnce); err != nil {
 		return nil, err
 	} else if worm {
 		return nil, status.Errorf(codes.PermissionDenied, "%s is write once", path)

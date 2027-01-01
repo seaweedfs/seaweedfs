@@ -1751,9 +1751,12 @@ func (t *Topology) UnRegisterVolumeLayout(v storage.VolumeInfo, dn *DataNode) {
 	volumeLayout.UnRegisterVolume(&v, dn)
 	// Drop the series only after the last placement is gone. Deleting while
 	// another data node still holds v would hide under-replication until the
-	// next CollectDeadNodeAndFullVolumes cycle recreates the label.
-	if v.ReplicaPlacement.GetCopyCount() > 1 && len(t.Lookup(v.Collection, v.Id)) == 0 {
-		stats.MasterReplicaPlacementMismatch.DeleteLabelValues(v.Collection, v.Id.String())
+	// next CollectDeadNodeAndFullVolumes cycle recreates the label. The EC
+	// shards that Lookup finds for a volume without a collection do not count.
+	if v.ReplicaPlacement.GetCopyCount() > 1 {
+		if c, found := t.FindCollection(v.Collection); !found || len(c.Lookup(v.Id)) == 0 {
+			stats.MasterReplicaPlacementMismatch.DeleteLabelValues(v.Collection, v.Id.String())
+		}
 	}
 	if volumeLayout.isEmpty() {
 		t.DeleteLayout(v.Collection, v.ReplicaPlacement, v.Ttl, diskType)

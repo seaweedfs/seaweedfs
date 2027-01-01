@@ -9,6 +9,7 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 )
 
 var errBucketInUse = errors.New("the bucket exists, so its permissions are in use")
@@ -36,14 +37,23 @@ func (s *AdminServer) RemoveDeletedBucketFromUsers(ctx context.Context, bucketNa
 		return nil, fmt.Errorf("failed to get filer configuration: %w", err)
 	}
 	err = s.WithFilerClient(func(client filer_pb.SeaweedFilerClient) error {
-		_, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: filerConfig.BucketsPath, Name: bucketName})
-		return err
+		// Table buckets do not follow the configured folder.
+		for _, dir := range []string{filerConfig.BucketsPath, s3tables.TablesPath} {
+			resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: bucketName})
+			if errors.Is(err, filer_pb.ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("look up bucket %s: %w", bucketName, err)
+			}
+			if dir == filerConfig.BucketsPath || s3tables.IsTableBucketEntry(resp.Entry) {
+				return fmt.Errorf("%w: %s", errBucketInUse, bucketName)
+			}
+		}
+		return nil
 	})
-	if err == nil {
-		return nil, fmt.Errorf("%w: %s", errBucketInUse, bucketName)
-	}
-	if !errors.Is(err, filer_pb.ErrNotFound) {
-		return nil, fmt.Errorf("look up bucket %s: %w", bucketName, err)
+	if err != nil {
+		return nil, err
 	}
 	if _, err := s.credentialManager.RemoveBucketFromUsers(ctx, bucketName); err != nil {
 		return nil, err

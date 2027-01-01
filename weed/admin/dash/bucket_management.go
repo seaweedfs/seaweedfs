@@ -512,11 +512,16 @@ func (s *AdminServer) DeleteBucket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.writeBucketDeleted(w, r, bucketName, "Bucket deleted successfully")
+}
+
+// writeBucketDeleted also names the users whose permissions name the bucket: one
+// that gets this name later is open to them.
+func (s *AdminServer) writeBucketDeleted(w http.ResponseWriter, r *http.Request, bucketName, message string) {
 	response := map[string]interface{}{
-		"message": "Bucket deleted successfully",
+		"message": message,
 		"bucket":  bucketName,
 	}
-	// A bucket that gets this name later is open to these users.
 	if users, err := s.GetBucketUsers(r.Context(), bucketName); err != nil {
 		glog.Warningf("users with permissions for the deleted bucket %s: %v", bucketName, err)
 		response["warning"] = "Cannot tell which users still have permissions that name the bucket: " + err.Error()

@@ -185,6 +185,7 @@ Cursor advance is gated on success. The cursor only moves past events whose matc
 
 - **The cursor waits, the other objects do not.** Tomorrow's run resumes at the same cursor. Loud (operator sees stuck cursor in metrics) and idempotent (identity-CAS makes redundant deletes no-ops).
 - **Walks pass such an object too** and complete, and then report it, so the pass still counts as failed. A steady walk tries it again when it is due next. A recovery walk runs again in the next pass, as the replay may not reach back to the object. A failed steady walk does not hold up the drain.
+- **A failed version lookup** is passed in the same way, and the drain reports it at its end.
 - **In-run retry with backoff** for transport errors only — default 3 attempts, exponential backoff capped at 5s. Server-side outcomes are not retried in-run.
 - **No retry queue.** Removing the per-key freeze state was the whole point; adding it back would re-introduce the state machine the redesign replaces.
 
