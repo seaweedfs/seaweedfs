@@ -260,6 +260,7 @@ func TestClonePathConf(t *testing.T) {
 		WormGracePeriodSeconds:   3600,
 		WormRetentionTimeSeconds: 86400,
 		FilerCopies:              proto.Uint32(2),
+		ReadOnlyLocked:           true,
 	}
 
 	clone := ClonePathConf(src)
@@ -374,6 +375,22 @@ func TestClearReadOnly(t *testing.T) {
 	rule := fc.MatchStorageRule(prefix)
 	assert.False(t, rule.ReadOnly)
 	assert.Equal(t, "7d", rule.Ttl)
+}
+
+// What an operator has locked, at the bucket or above it, no quota opens.
+func TestQuotaKeepsLockOfOperator(t *testing.T) {
+	const prefix = "/buckets/b/"
+	for _, locked := range []string{prefix, "/buckets/"} {
+		fc := NewFilerConf()
+		assert.NoError(t, fc.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: locked, ReadOnly: true, ReadOnlyLocked: true}))
+		for _, quota := range []float64{100, 1000, 0, -100} {
+			readOnly, changed := fc.ApplyBucketQuotaReadOnly(prefix, 150, quota)
+			assert.True(t, readOnly)
+			assert.False(t, changed)
+		}
+		assert.False(t, fc.ClearReadOnly(prefix))
+		assert.True(t, fc.MatchStorageRule(prefix).ReadOnly)
+	}
 }
 
 // fakeFilerConfClient is a minimal in-memory filer_pb.SeaweedFilerClient that
