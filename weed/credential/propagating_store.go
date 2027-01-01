@@ -78,11 +78,13 @@ func (s *PropagatingCredentialStore) propagateChange(ctx context.Context, fn fun
 		return
 	}
 
-	// List S3 servers
+	// List S3 servers. The IAM API holds its lock meanwhile, so it may not wait for a master for ever.
+	listCtx, cancelList := context.WithTimeout(ctx, 30*time.Second)
+	defer cancelList()
 	var s3Servers []string
-	err := s.masterClient.WithClient(ctx, false, func(client master_pb.SeaweedClient) error {
+	err := s.masterClient.WithClient(listCtx, false, func(client master_pb.SeaweedClient) error {
 		glog.V(4).Infof("IAM: listing S3 servers (FilerGroup: '%s')", s.masterClient.FilerGroup)
-		resp, err := client.ListClusterNodes(ctx, &master_pb.ListClusterNodesRequest{
+		resp, err := client.ListClusterNodes(listCtx, &master_pb.ListClusterNodesRequest{
 			ClientType: cluster.S3Type,
 			FilerGroup: s.masterClient.FilerGroup,
 		})
