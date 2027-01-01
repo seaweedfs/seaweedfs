@@ -61,6 +61,8 @@ func TestANewPrimaryGetsABootGraceToTakeOver(t *testing.T) {
 				t.Fatal("a new primary that reports a fault was kept")
 			case tc.r2.eligible && time.Since(start) < grace && (done.PublishedAsks > 1 || strings.Contains(out, "Reassign")): // the snapshot counts as one
 				t.Fatalf("a new primary that is not ready yet: %d asks, the controller %s; want it kept", done.PublishedAsks, out)
+			case tc.r2.eligible && time.Since(start) < grace && len(p.survivors) != 0:
+				t.Fatalf("a new primary that is not ready yet was fenced from %v", p.survivors)
 			}
 			ctx, cancel := waits.Deadline(t, context.Background(), 10*time.Second)
 			defer cancel()
