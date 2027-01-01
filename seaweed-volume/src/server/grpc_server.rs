@@ -11407,11 +11407,12 @@ mod tests {
             .await
             .unwrap()
             .into_inner();
-        stream
+        let err = stream
             .next()
             .await
             .expect("the stream must carry the failure")
             .expect_err("a failed GET must fail the tier-down");
+        assert!(err.message().contains("failed to get object"), "{err:?}");
         assert_eq!(std::fs::read(&dat_path).unwrap(), dat_bytes);
         assert!(!std::path::Path::new(&format!("{dat_path}.tmp")).exists());
 
