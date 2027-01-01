@@ -149,6 +149,65 @@ func TestGetActionsInvalidAction(t *testing.T) {
 	assert.Equal(t, "not a valid action: 'InvalidAction'", err.Error())
 }
 
+// An action that none of ours stands for does not take the others of the policy
+// along: the S3 gateway gives the same.
+func TestActionsOfPolicyWithUnmappedAction(t *testing.T) {
+	policy := func(statements ...policy_engine.PolicyStatement) policy_engine.PolicyDocument {
+		return policy_engine.PolicyDocument{Version: "2012-10-17", Statement: statements}
+	}
+	allow := func(actions ...string) policy_engine.PolicyStatement {
+		return policy_engine.PolicyStatement{
+			Effect:   policy_engine.PolicyEffectAllow,
+			Action:   policy_engine.NewStringOrStringSlice(actions...),
+			Resource: policy_engine.NewStringOrStringSlicePtr("arn:aws:s3:::bkt"),
+		}
+	}
+	deny := allow("s3:DeleteObject")
+	deny.Effect = policy_engine.PolicyEffectDeny
+	mixed := policy(allow("s3:CreateBucket", "s3:GetObject"), allow("s3:ListBucket"))
+
+	actions, err := GetActions(&mixed)
+	assert.EqualError(t, err, "not a valid action: 'CreateBucket'")
+	assert.Equal(t, []string{"Read:bkt", "List:bkt"}, actions)
+
+	withDeny := policy(allow("s3:CreateBucket", "s3:GetObject"), deny)
+	actions, err = GetActions(&withDeny)
+	assert.Error(t, err)
+	assert.Empty(t, actions)
+
+	alice := &iam_pb.Identity{Name: "alice"}
+	config := &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{alice}}
+	for name, where := range map[string]struct {
+		policies Policies
+		ident    *iam_pb.Identity
+		groups   []*iam_pb.Group
+	}{
+		"inline": {
+			policies: Policies{InlinePolicies: map[string]map[string]policy_engine.PolicyDocument{"alice": {"p": mixed}}},
+			ident:    alice,
+		},
+		"managed": {
+			policies: Policies{Policies: map[string]policy_engine.PolicyDocument{"p": mixed}},
+			ident:    &iam_pb.Identity{Name: "alice", PolicyNames: []string{"p"}},
+		},
+		"managed of a group": {
+			policies: Policies{Policies: map[string]policy_engine.PolicyDocument{"p": mixed}},
+			ident:    alice,
+			groups:   []*iam_pb.Group{{Name: "g", Members: []string{"alice"}, PolicyNames: []string{"p"}}},
+		},
+		"inline of a group": {
+			policies: Policies{GroupInlinePolicies: map[string]map[string]policy_engine.PolicyDocument{"g": {"p": mixed}}},
+			ident:    alice,
+			groups:   []*iam_pb.Group{{Name: "g", Members: []string{"alice"}}},
+		},
+	} {
+		config.Groups = where.groups
+		actions, err := computeAllActionsForUser(&IamApiServer{}, "alice", &where.policies, where.ident, config)
+		require.NoError(t, err, name)
+		assert.ElementsMatch(t, []string{"Read:bkt", "List:bkt"}, actions, name)
+	}
+}
+
 func TestPutGetUserPolicyPreservesStatements(t *testing.T) {
 	s3cfg := &iam_pb.S3ApiConfiguration{
 		Identities: []*iam_pb.Identity{{Name: "alice"}},

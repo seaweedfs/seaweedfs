@@ -129,9 +129,8 @@ func computeAggregatedActionsForUser(iama *IamApiServer, userName string, polici
 	for policyName, policyDocument := range userPolicies {
 		actions, err := GetActions(&policyDocument)
 		if err != nil {
-			// No actions stand for this policy. The S3 servers apply it as it is stored.
-			glog.V(1).Infof("the stored policy '%s' of user %s gives it no actions: %v", policyName, userName, err)
-			continue
+			// The S3 servers apply the policy as it is stored.
+			glog.V(1).Infof("actions do not stand for all of the stored policy '%s' of user %s: %v", policyName, userName, err)
 		}
 		for _, action := range actions {
 			if !actionSet[action] {
@@ -1147,8 +1146,7 @@ func computeAllActionsForUser(iama *IamApiServer, userName string, policies *Pol
 		if policyDoc, exists := policies.Policies[policyName]; exists {
 			actions, err := GetActions(&policyDoc)
 			if err != nil {
-				glog.Warningf("Failed to get actions from managed policy '%s' for user %s: %v", policyName, userName, err)
-				continue
+				glog.V(1).Infof("actions do not stand for all of the managed policy '%s' of user %s: %v", policyName, userName, err)
 			}
 			addPolicyActions(actions)
 		}
@@ -1176,8 +1174,7 @@ func computeAllActionsForUser(iama *IamApiServer, userName string, policies *Pol
 				if policyDoc, exists := policies.Policies[policyName]; exists {
 					actions, err := GetActions(&policyDoc)
 					if err != nil {
-						glog.Warningf("Failed to get actions from group managed policy '%s' (group %s) for user %s: %v", policyName, g.Name, userName, err)
-						continue
+						glog.V(1).Infof("actions do not stand for all of the managed policy '%s' of group %s for user %s: %v", policyName, g.Name, userName, err)
 					}
 					addPolicyActions(actions)
 				}
@@ -1187,8 +1184,7 @@ func computeAllActionsForUser(iama *IamApiServer, userName string, policies *Pol
 				for policyName, policyDoc := range groupPolicies {
 					actions, err := GetActions(&policyDoc)
 					if err != nil {
-						glog.V(1).Infof("the inline policy '%s' of group %s gives user %s no actions: %v", policyName, g.Name, userName, err)
-						continue
+						glog.V(1).Infof("actions do not stand for all of the inline policy '%s' of group %s for user %s: %v", policyName, g.Name, userName, err)
 					}
 					addPolicyActions(actions)
 				}
@@ -1199,8 +1195,11 @@ func computeAllActionsForUser(iama *IamApiServer, userName string, policies *Pol
 	return aggregatedActions, nil
 }
 
+// GetActions returns the actions that stand for what a policy allows, and an error if none stands
+// for a part of it. There are no actions for a policy with a Deny.
 func GetActions(policy *policy_engine.PolicyDocument) ([]string, error) {
 	var actions []string
+	var unmapped error
 
 	for _, statement := range policy.Statement {
 		if statement.Effect != policy_engine.PolicyEffectAllow {
@@ -1221,7 +1220,8 @@ func GetActions(policy *policy_engine.PolicyDocument) ([]string, error) {
 				statementAction := MapToStatementAction(act[1])
 
 				if statementAction == "" {
-					return nil, fmt.Errorf("not a valid action: '%s'", act[1])
+					unmapped = fmt.Errorf("not a valid action: '%s'", act[1])
+					continue
 				}
 
 				path := res[5]
@@ -1233,7 +1233,7 @@ func GetActions(policy *policy_engine.PolicyDocument) ([]string, error) {
 			}
 		}
 	}
-	return actions, nil
+	return actions, unmapped
 }
 
 func (iama *IamApiServer) CreateAccessKey(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) (resp *CreateAccessKeyResponse, iamErr *IamError) {
