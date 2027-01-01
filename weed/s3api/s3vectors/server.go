@@ -53,6 +53,9 @@ func NewServer(filerClient FilerClient, authenticator S3Authenticator, vectors v
 	if authenticator != nil {
 		manager.SetDefaultAllow(authenticator.DefaultAllow())
 	}
+	if checker, ok := authenticator.(s3tables.SharedPrincipalChecker); ok {
+		manager.SetSharedPrincipalChecker(checker.SharesCatalogPrincipal)
+	}
 	// Bookkeeping calls that ride along an operation the catalog already
 	// authorizes — format lookups, the implicit index namespace — must not
 	// demand read grants the API does not require.

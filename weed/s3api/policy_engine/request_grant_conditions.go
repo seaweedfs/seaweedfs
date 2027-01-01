@@ -144,7 +144,7 @@ func OriginalGrantConditionsFromRequest(r *http.Request) map[string][]string {
 	}
 	var values map[string][]string
 	for header, sent := range r.Header {
-		if key := "s3:" + strings.ToLower(header); IsGrantConditionKey(key) {
+		if key := "s3:" + strings.ToLower(header); IsGrantConditionKey(key) && strings.Join(sent, "") != "" {
 			if values == nil {
 				values = make(map[string][]string)
 			}

@@ -659,7 +659,11 @@ func RequestConditionValues(r *http.Request) map[string][]string {
 	for key, headerValues := range r.Header {
 		lowerKey := strings.ToLower(key)
 		if strings.HasPrefix(lowerKey, "x-amz-") {
-			if IsGrantConditionKey("s3:" + lowerKey) {
+			isGrant := IsGrantConditionKey("s3:" + lowerKey)
+			if (isGrant || lowerKey == "x-amz-acl") && strings.Join(headerValues, "") == "" {
+				continue // sets no ACL
+			}
+			if isGrant {
 				// The same grantees can be written in several ways, on one line or more.
 				headerValues = []string{CanonicalGrants(strings.Join(headerValues, ","))}
 			}

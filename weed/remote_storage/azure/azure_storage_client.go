@@ -258,6 +258,29 @@ func (az *azureRemoteStorageClient) StatFile(loc *remote_pb.RemoteStorageLocatio
 	return remoteEntry, nil
 }
 
+// StoresKey lists with the key as prefix: the key itself sorts first.
+func (az *azureRemoteStorageClient) StoresKey(loc *remote_pb.RemoteStorageLocation) (bool, error) {
+	key := loc.Path[1:]
+	ctx, cancel := context.WithTimeout(context.Background(), DefaultAzureOpTimeout)
+	defer cancel()
+	maxResults := int32(1)
+	pager := az.client.ServiceClient().NewContainerClient(loc.Bucket).NewListBlobsFlatPager(&container.ListBlobsFlatOptions{
+		Prefix:     &key,
+		MaxResults: &maxResults,
+	})
+	// a page may come back empty and still have a successor
+	for pager.More() {
+		resp, err := pager.NextPage(ctx)
+		if err != nil {
+			return false, fmt.Errorf("list azure %s%s: %w", loc.Bucket, loc.Path, err)
+		}
+		if items := resp.Segment.BlobItems; len(items) > 0 {
+			return items[0].Name != nil && *items[0].Name == key, nil
+		}
+	}
+	return false, nil
+}
+
 // blob properties report no Content-Encoding as nil; the remote entry records
 // that authoritatively as empty
 func remoteContentEncoding(encoding *string) *string {
