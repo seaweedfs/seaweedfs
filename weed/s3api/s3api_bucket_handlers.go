@@ -702,8 +702,8 @@ func (s3a *S3ApiServer) findUserObject(ctx context.Context, bucket string) (dir,
 	var mu sync.Mutex
 	var asking sync.WaitGroup
 	for _, filer := range filers {
-		if s3a.ownerRecentlyUnreachable(filer) {
-			continue
+		if s3a.silentFilers.has(filer) {
+			continue // but not one that was only slow: it may have the object
 		}
 		asking.Go(func() {
 			foundDir, foundName, askErr := firstUserObject(root, func(dir, startFrom string, limit uint32) ([]*filer_pb.Entry, bool, error) {

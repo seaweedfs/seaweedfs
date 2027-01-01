@@ -357,6 +357,16 @@ func TestBucketHasUserObjects_FilersFollowEachOther(t *testing.T) {
 		require.Equal(t, owner, s3a.filerClient.GetCurrentFiler())
 	})
 
+	t.Run("the filer that has it was slow a moment ago", func(t *testing.T) {
+		connected, owner := startFakeFiler(t, &fakeBucketDeleteFiler{entriesByDir: empty}), startFakeFiler(t, &fakeBucketDeleteFiler{entriesByDir: object})
+		s3a := newFailoverTestServer(t, connected, owner)
+		s3a.option.BucketsPath = "/buckets"
+		s3a.markOwnerUnreachable(owner)
+		got, err := s3a.bucketHasUserObjects(context.Background(), "b")
+		require.NoError(t, err)
+		require.True(t, got)
+	})
+
 	t.Run("the client is gone before all are asked", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		first := &followingFiler{fakeBucketDeleteFiler: fakeBucketDeleteFiler{entriesByDir: empty}, later: empty, onList: cancel}
