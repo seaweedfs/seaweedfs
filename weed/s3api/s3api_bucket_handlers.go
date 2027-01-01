@@ -8,6 +8,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"sort"
@@ -728,20 +729,39 @@ func (s3a *S3ApiServer) findUserObject(ctx context.Context, bucket string) (dir,
 	return
 }
 
+// listOnFiler also returns what the filer listed before an error, in any attempt.
+// SeaweedList would hold the last entry back until the listing goes on or ends.
 func (s3a *S3ApiServer) listOnFiler(ctx context.Context, filer pb.ServerAddress, dir, startFrom string, limit uint32) (entries []*filer_pb.Entry, isLast bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, bucketAskTimeout)
 	defer cancel()
 	err = listRetry(dir, func() error {
-		entries, isLast = nil, false
-		return s3a.onConnectedFiler(ctx, filer, func(client filer_pb.SeaweedFilerClient) error {
-			return filer_pb.SeaweedList(ctx, client, dir, "", func(entry *filer_pb.Entry, isLastEntry bool) error {
-				entries = append(entries, entry)
-				isLast = isLastEntry
-				return nil
-			}, startFrom, false, limit)
+		var listed []*filer_pb.Entry
+		err := s3a.onConnectedFiler(ctx, filer, func(client filer_pb.SeaweedFilerClient) error {
+			stream, err := client.ListEntries(ctx, &filer_pb.ListEntriesRequest{Directory: dir, StartFromFileName: startFrom, Limit: limit})
+			if err != nil {
+				return err
+			}
+			for {
+				resp, err := stream.Recv()
+				if err == io.EOF {
+					return nil
+				}
+				if err != nil {
+					return err
+				}
+				if resp.Entry != nil {
+					listed = append(listed, resp.Entry)
+				}
+			}
 		})
+		if err != nil {
+			entries = append(entries, listed...)
+			return err
+		}
+		entries = listed
+		return nil
 	})
-	return entries, isLast || len(entries) == 0, err
+	return entries, len(entries) < int(limit), err
 }
 
 // firstUserObject walks the directories under root until it finds an object.
