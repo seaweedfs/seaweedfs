@@ -328,6 +328,21 @@ func TestTierCompactRefusesWhileAReplicaIsAway(t *testing.T) {
 	assert.Empty(t, c.dangling, "replicas whose remote object is deleted")
 }
 
+func TestTierCompactCountsATwinOnOneServerOnce(t *testing.T) {
+	c := newTierDownloadCluster(t, tierReplicaRemote, tierReplicaRemote)
+	c.placement = 1
+	c.garbage = map[pb.ServerAddress]float64{c.servers[0]: 0.5}
+	c.staleTwin[c.servers[0]] = true
+	c.hide(0, c.servers[1])
+	topo, err := c.readTopology()
+	assert.NoError(t, err)
+
+	env := &CommandEnv{option: &ShellOptions{GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials())}}
+	rv := remoteVolumeInfo{vid: 7, collection: "c", remoteStorageName: "s3.default"}
+	assert.ErrorContains(t, doVolumeTierCompact(env, io.Discard, topo, rv, 0.3, 0), "only 1 of 2 replicas")
+	assert.Equal(t, 0, c.downloads, "the compaction started")
+}
+
 func TestPlanTierCompactResync(t *testing.T) {
 	loc := func(url string) wdclient.Location {
 		return wdclient.Location{Url: url, GrpcPort: 1}
