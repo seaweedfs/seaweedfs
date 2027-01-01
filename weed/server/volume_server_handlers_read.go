@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math/rand/v2"
 	"mime"
@@ -680,10 +681,10 @@ func (vs *VolumeServer) streamWriteResponseContent(filename string, mimeType str
 
 	ProcessRangeRequest(r, w, totalSize, mimeType, func(offset int64, size int64) (filer.DoStreamContent, error) {
 		return func(writer io.Writer) error {
-			var sent countingWriter
+			var sent sentBytes
 			err := vs.store.ReadVolumeNeedleDataInto(volumeId, n, readOption, io.MultiWriter(writer, &sent), offset, size)
 			if err != nil && r.Context().Err() == nil && !vs.store.HasVolume(volumeId) && vs.hasVolume(volumeId) {
-				return vs.writeFromEcShards(volumeId, n, writer, offset+int64(sent), size-int64(sent))
+				return vs.writeFromEcShards(volumeId, n, writer, offset, size, sent)
 			}
 			return err
 		}, nil
@@ -691,9 +692,21 @@ func (vs *VolumeServer) streamWriteResponseContent(filename string, mimeType str
 
 }
 
-// writeFromEcShards writes a part of n, which was read from a volume that
-// ec.encode has deleted since.
-func (vs *VolumeServer) writeFromEcShards(volumeId needle.VolumeId, n *needle.Needle, writer io.Writer, offset int64, size int64) error {
+// sentBytes counts and sums the bytes written to it.
+type sentBytes struct {
+	size int64
+	crc  needle.CRC
+}
+
+func (s *sentBytes) Write(p []byte) (int, error) {
+	s.size += int64(len(p))
+	s.crc = s.crc.Update(p)
+	return len(p), nil
+}
+
+// writeFromEcShards writes what is not sent yet of a part of n, which was read
+// from a volume that ec.encode has deleted since.
+func (vs *VolumeServer) writeFromEcShards(volumeId needle.VolumeId, n *needle.Needle, writer io.Writer, offset int64, size int64, sent sentBytes) error {
 	encoded := &needle.Needle{Id: n.Id}
 	if _, err := vs.store.ReadEcShardNeedle(volumeId, encoded, nil); err != nil {
 		return err
@@ -703,6 +716,10 @@ func (vs *VolumeServer) writeFromEcShards(volumeId needle.VolumeId, n *needle.Ne
 	if encoded.Cookie != n.Cookie || !sameChecksum || int64(len(encoded.Data)) < offset+size {
 		return storage.ErrorNotFound
 	}
-	_, err := writer.Write(encoded.Data[offset : offset+size])
+	part := encoded.Data[offset : offset+size]
+	if needle.NewCRC(part[:sent.size]) != sent.crc {
+		return fmt.Errorf("volume %d needle %s: the first %d bytes sent were damaged", volumeId, n.Id, sent.size)
+	}
+	_, err := writer.Write(part[sent.size:])
 	return err
 }

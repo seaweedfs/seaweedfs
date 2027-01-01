@@ -191,3 +191,45 @@ func TestLargeReadGoesOnWhenItsVolumeIsEncoded(t *testing.T) {
 		})
 	}
 }
+
+// The bytes sent before the volume was deleted are not checked yet. When they
+// were damaged, the rest from the shards must not make the download complete.
+func TestLargeReadOfDamagedDataDoesNotGoOnFromTheShards(t *testing.T) {
+	const vid = needle.VolumeId(1)
+	data := make([]byte, 3<<20+77)
+	for i := range data {
+		data[i] = byte(i * 7 / 5)
+	}
+	vs := newDownloadLimitedServer(t)
+	vs.guard = security.NewGuard(nil, "", 0, "", 0, "", "")
+	vs.hasSlowRead, vs.readBufferSizeMB = true, 1
+	n := &needle.Needle{Id: 0x77, Cookie: 0x89abcdef, Data: data, LastModified: 1}
+	n.SetHasLastModifiedDate()
+	n.Checksum = needle.NewCRC(data)
+	_, err := vs.store.WriteVolumeNeedle(vid, n, true, false)
+	require.NoError(t, err)
+	encodeVolume(t, vs, vid)
+
+	datPath := vs.store.GetVolume(vid).DataFileName() + ".dat"
+	dat, err := os.ReadFile(datPath)
+	require.NoError(t, err)
+	at := bytes.Index(dat, data[:1000])
+	require.Positive(t, at)
+	f, err := os.OpenFile(datPath, os.O_WRONLY, 0)
+	require.NoError(t, err)
+	_, err = f.WriteAt([]byte{data[500] ^ 0xff}, int64(at+500))
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+
+	w := &hookedResponse{httptest.NewRecorder(), func() {}, func() {
+		if vs.store.HasVolume(vid) {
+			require.NoError(t, vs.store.DeleteVolume(vid, false, false, false))
+		}
+	}}
+	require.PanicsWithValue(t, http.ErrAbortHandler, func() {
+		vs.GetOrHeadHandler(w, httptest.NewRequest(http.MethodGet, "/1,7789abcdef", nil))
+	})
+	require.False(t, vs.store.HasVolume(vid))
+	require.NotEmpty(t, w.Body.Bytes(), "nothing was sent before the volume was deleted")
+	require.Less(t, w.Body.Len(), len(data), "a damaged download was completed")
+}
