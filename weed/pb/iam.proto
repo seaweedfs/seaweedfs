@@ -92,6 +92,7 @@ message GetUserResponse {
 message UpdateUserRequest {
     string username = 1;
     Identity identity = 2;
+    Identity stored = 3;               // If set, answer ABORTED unless the user is stored like this
 }
 
 message UpdateUserResponse {
@@ -247,6 +248,7 @@ message ServiceAccount {
 message PutPolicyRequest {
     string name = 1;
     string content = 2;
+    bool create_only = 3;              // Answer ALREADY_EXISTS instead of replacing a policy
 }
 
 message PutPolicyResponse {

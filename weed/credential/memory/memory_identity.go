@@ -8,6 +8,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
+	"google.golang.org/protobuf/proto"
 )
 
 func (store *MemoryStore) LoadConfiguration(ctx context.Context) (*iam_pb.S3ApiConfiguration, error) {
@@ -43,6 +44,9 @@ func (store *MemoryStore) LoadConfiguration(ctx context.Context) (*iam_pb.S3ApiC
 	for _, g := range store.groups {
 		config.Groups = append(config.Groups, cloneGroup(g))
 	}
+	for _, sa := range store.serviceAccounts {
+		config.ServiceAccounts = append(config.ServiceAccounts, proto.Clone(sa).(*iam_pb.ServiceAccount))
+	}
 
 	return config, nil
 }
@@ -75,6 +79,11 @@ func (store *MemoryStore) SaveConfiguration(ctx context.Context, config *iam_pb.
 		var doc policy_engine.PolicyDocument
 		if err := json.Unmarshal([]byte(policy.Content), &doc); err == nil {
 			store.policies[policy.Name] = doc
+		}
+	}
+	for name := range store.policyDetails {
+		if _, kept := store.policies[name]; !kept {
+			delete(store.policyDetails, name)
 		}
 	}
 
@@ -165,7 +174,7 @@ func (store *MemoryStore) UpdateUser(ctx context.Context, username string, ident
 	// Deep copy to avoid mutation issues
 	identityCopy := store.deepCopyIdentity(identity)
 	if identityCopy.Name != username {
-		// Rename: re-key the record, the way filer_etc does (delete old, save new).
+		// Rename: re-key the record.
 		delete(store.users, username)
 	}
 	store.users[identityCopy.Name] = identityCopy

@@ -102,7 +102,7 @@ func TestEmbeddedIamCreateAccessKeyTargeted(t *testing.T) {
 	}, false, "")
 	require.Nil(t, iamErr)
 	require.Equal(t, 0, rec.saves, "CreateAccessKey must not SaveConfiguration")
-	require.Equal(t, 1, rec.createAccessKeys)
+	require.Equal(t, 1, rec.updateUsers)
 
 	out := resp.(*iamCreateAccessKeyResponse)
 	ident, err := api.credentialManager.GetUser(ctx, "alice")
@@ -612,27 +612,49 @@ func TestEmbeddedIamTargetedSkipPersist(t *testing.T) {
 	assert.False(t, ident.Disabled)
 }
 
-// TestEmbeddedIamStaticIdentityKeepsFullSave: static identities live outside
-// the store, so a change to one still takes the full-save path.
-func TestEmbeddedIamStaticIdentityKeepsFullSave(t *testing.T) {
+// The server reads a static user from its configuration alone. A change that is stored for such a
+// user has no effect, so it is refused.
+func TestEmbeddedIamRefusesToChangeStaticUsers(t *testing.T) {
 	api := NewEmbeddedIamApiForTest()
-	api.mockConfig = &iam_pb.S3ApiConfiguration{}
-	api.credentialManager.SetStaticIdentities([]*iam_pb.Identity{{Name: "static-admin"}})
+	ctx := context.Background()
+	api.credentialManager.SetStaticIdentities([]*iam_pb.Identity{{Name: "static", Credentials: []*iam_pb.Credential{{AccessKey: "AKSTATIC", SecretKey: "secret"}}}})
 	rec := &recordingStore{MemoryStore: api.credentialManager.Store.(*memory.MemoryStore)}
 	api.credentialManager.Store = rec
+	require.NoError(t, api.credentialManager.CreateGroup(ctx, &iam_pb.Group{Name: "ops"}))
+	require.NoError(t, api.credentialManager.PutPolicy(ctx, "p", mustParseIamTargetedTestPolicy(t)))
+	// from before these were refused
+	require.NoError(t, api.credentialManager.PutUserInlinePolicy(ctx, "static", "old", mustParseIamTargetedTestPolicy(t)))
 
-	// Seed via a read action; static identities are merged into the loaded config.
-	_, iamErr := api.ExecuteAction(context.Background(), url.Values{"Action": {"ListUsers"}}, false, "")
-	require.Nil(t, iamErr)
-	rec.saves = 0
+	for _, vals := range []url.Values{
+		{"Action": {"CreateAccessKey"}},
+		{"Action": {"UpdateAccessKey"}, "AccessKeyId": {"AKSTATIC"}, "Status": {iamAccessKeyStatusInactive}},
+		{"Action": {"DeleteAccessKey"}, "AccessKeyId": {"AKSTATIC"}},
+		{"Action": {"SetUserStatus"}, "Status": {iamAccessKeyStatusInactive}},
+		{"Action": {"PutUserPolicy"}, "PolicyName": {"p"}, "PolicyDocument": {iamTargetedTestPolicy}},
+		{"Action": {"AttachUserPolicy"}, "PolicyArn": {iamPolicyArn("p")}},
+		{"Action": {"TagUser"}, "Tags.member.1.Key": {"team"}, "Tags.member.1.Value": {"a"}},
+		{"Action": {"UntagUser"}, "TagKeys.member.1": {"team"}},
+		{"Action": {"DeleteUser"}},
+		{"Action": {"CreateServiceAccount"}, "ParentUser": {"static"}},
+	} {
+		if vals.Get("ParentUser") == "" {
+			vals.Set("UserName", "static")
+		}
+		_, iamErr := api.ExecuteAction(ctx, vals, false, "")
+		require.NotNil(t, iamErr, vals.Get("Action"))
+		assert.Equal(t, iam.ErrCodeUnmodifiableEntityException, iamErr.Code, vals.Get("Action"))
+	}
+	assert.Zero(t, rec.saves)
+	accounts, err := rec.ListServiceAccounts(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, accounts)
 
-	executeAction(t, api, url.Values{
-		"Action":   {"SetUserStatus"},
-		"UserName": {"static-admin"},
-		"Status":   {iamAccessKeyStatusInactive},
-	})
-	assert.Equal(t, 1, rec.saves, "static identity changes keep the full-save path")
-	assert.Equal(t, 0, rec.updateUsers)
+	// A group applies to a static user, and what was stored for one can go.
+	executeAction(t, api, url.Values{"Action": {"AddUserToGroup"}, "GroupName": {"ops"}, "UserName": {"static"}})
+	executeAction(t, api, url.Values{"Action": {"DeleteUserPolicy"}, "UserName": {"static"}, "PolicyName": {"old"}})
+	names, err := rec.ListUserInlinePolicies(ctx, "static")
+	require.NoError(t, err)
+	assert.Empty(t, names)
 }
 
 func mustParseIamTargetedTestPolicy(t *testing.T) (doc policy_engine.PolicyDocument) {
@@ -755,14 +777,14 @@ func TestEmbeddedIamGroupRenameFailureKeepsOldGroup(t *testing.T) {
 	require.NotNil(t, iamErr)
 	assert.Equal(t, map[string][]string{"devs": {"guard"}, "eng": {"guard"}}, store.groups(t))
 
-	// A request that is gone still has its new group removed.
+	// A request that is gone is still completed.
 	api, store = newGroupWithInlinePolicy(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	store.cancelOnPolicy = cancel
 	_, iamErr = api.ExecuteAction(ctx, rename, false, "")
-	require.NotNil(t, iamErr)
-	assert.Equal(t, map[string][]string{"devs": {"guard"}}, store.groups(t))
+	require.Nil(t, iamErr)
+	assert.Equal(t, map[string][]string{"eng": {"guard"}}, store.groups(t))
 }
 
 func TestEmbeddedIamGroupNameIsReusedWithoutItsOldPolicies(t *testing.T) {
@@ -823,4 +845,83 @@ func TestEmbeddedIamDeleteGroupWithInlinePolicy(t *testing.T) {
 	executeAction(t, api, url.Values{"Action": {"DeleteGroupPolicy"}, "GroupName": {"devs"}, "PolicyName": {"guard"}})
 	executeAction(t, api, url.Values{"Action": {"DeleteGroup"}, "GroupName": {"devs"}})
 	assert.Empty(t, store.groups(t))
+}
+
+// takenNameStore has no RenameUser, as filer_etc. Another server gives the new name to somebody
+// while the policies are copied, or right before the user is written.
+type takenNameStore struct {
+	credential.CredentialStore
+	credential.InlinePolicyStore
+	whenCopied  bool
+	otherServer func()
+}
+
+func (s *takenNameStore) PutUserInlinePolicy(ctx context.Context, userName, policyName string, doc policy_engine.PolicyDocument) error {
+	if s.whenCopied {
+		s.otherServer()
+	}
+	return s.InlinePolicyStore.PutUserInlinePolicy(ctx, userName, policyName, doc)
+}
+
+func (s *takenNameStore) UpdateUser(ctx context.Context, userName string, identity *iam_pb.Identity) error {
+	if s.whenCopied {
+		return s.CredentialStore.UpdateUser(ctx, userName, identity)
+	}
+	s.otherServer()
+	return credential.ErrUserAlreadyExists
+}
+
+func TestEmbeddedIamRefusedRenameLeavesNoPolicies(t *testing.T) {
+	for _, whenCopied := range []bool{false, true} {
+		t.Run(fmt.Sprintf("whenCopied=%v", whenCopied), func(t *testing.T) {
+			ctx := context.Background()
+			api, rec := newTargetedWriteTestApi(t, &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{{Name: "alice"}}})
+			var doc policy_engine.PolicyDocument
+			require.NoError(t, json.Unmarshal([]byte(iamTargetedTestPolicy), &doc))
+			store := rec.MemoryStore
+			require.NoError(t, store.PutUserInlinePolicy(ctx, "alice", "p", doc))
+			api.credentialManager.Store = &takenNameStore{CredentialStore: store, InlinePolicyStore: store, whenCopied: whenCopied, otherServer: func() {
+				require.NoError(t, store.CreateUser(ctx, &iam_pb.Identity{Name: "bob"}))
+				require.NoError(t, store.PutUserInlinePolicy(ctx, "bob", "ofBob", doc))
+				// Not copied by the rename, although alice has the same.
+				for _, user := range []string{"alice", "bob"} {
+					require.NoError(t, store.PutUserInlinePolicy(ctx, user, "ofBoth", doc))
+				}
+			}}
+
+			_, iamErr := api.ExecuteAction(ctx, url.Values{"Action": {"UpdateUser"}, "UserName": {"alice"}, "NewUserName": {"bob"}}, false, "")
+			require.NotNil(t, iamErr)
+			require.Equal(t, iam.ErrCodeEntityAlreadyExistsException, iamErr.Code)
+			for user, want := range map[string][]string{"alice": {"p", "ofBoth"}, "bob": {"ofBob", "ofBoth"}} {
+				names, err := store.ListUserInlinePolicies(ctx, user)
+				require.NoError(t, err)
+				require.ElementsMatch(t, want, names, user)
+			}
+		})
+	}
+}
+
+// reusedNameStore renames a user in one step, and another server gives the old name to somebody
+// right after.
+type reusedNameStore struct {
+	*memory.MemoryStore
+}
+
+func (s *reusedNameStore) RenameUser(ctx context.Context, oldName, newName string) error {
+	if err := s.MemoryStore.RenameUser(ctx, oldName, newName); err != nil {
+		return err
+	}
+	return s.MemoryStore.CreateUser(ctx, &iam_pb.Identity{Name: oldName})
+}
+
+func TestEmbeddedIamRenameWhoseOldNameIsReused(t *testing.T) {
+	ctx := context.Background()
+	api, rec := newTargetedWriteTestApi(t, &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{{Name: "alice"}}})
+	require.NoError(t, rec.MemoryStore.CreateGroup(ctx, &iam_pb.Group{Name: "devs", Members: []string{"alice"}}))
+	api.credentialManager.Store = &reusedNameStore{MemoryStore: rec.MemoryStore}
+
+	executeAction(t, api, url.Values{"Action": {"UpdateUser"}, "UserName": {"alice"}, "NewUserName": {"bob"}})
+	devs, err := rec.MemoryStore.GetGroup(ctx, "devs")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"bob"}, devs.Members)
 }

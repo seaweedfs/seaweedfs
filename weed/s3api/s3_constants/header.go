@@ -797,5 +797,10 @@ func SetIdentityInContext(ctx context.Context, identity interface{}) context.Con
 // GetIdentityFromContext retrieves the full identity object from the request context
 // Returns nil if no identity is set (unauthenticated request)
 func GetIdentityFromContext(r *http.Request) interface{} {
-	return r.Context().Value(contextKeyIdentityObject)
+	return IdentityFromContext(r.Context())
+}
+
+// IdentityFromContext is GetIdentityFromContext where there is no request at hand.
+func IdentityFromContext(ctx context.Context) interface{} {
+	return ctx.Value(contextKeyIdentityObject)
 }

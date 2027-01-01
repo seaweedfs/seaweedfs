@@ -382,6 +382,26 @@ func TestFilerListFunc_VersionedExpansionStalePointerFallsBackToNewestSibling(t 
 	assert.False(t, byID["5000000000000000aaaaaaaaaaaaaaaa"].IsLatest)
 }
 
+func TestFilerListFunc_VersionedExpansionPointerToNoFileOfTheFolder(t *testing.T) {
+	// The id beside a file name that is none of the folder does not count.
+	const older, newer = "5000000000000000aaaaaaaaaaaaaaaa", "4fffffffffffffffbbbbbbbbbbbbbbbb"
+	folder := versionsDir("foo"+s3_constants.VersionsFolder, older)
+	folder.Extended[s3_constants.ExtLatestVersionFileNameKey] = []byte("../bar.versions/v_" + older)
+	client := &fakeFiler{tree: map[string][]*filer_pb.Entry{
+		"/buckets/bkt": {folder},
+		"/buckets/bkt/foo" + s3_constants.VersionsFolder: {
+			fileWithExt("v_"+newer, time.Unix(200, 0), 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte(newer)}),
+			fileWithExt("v_"+older, time.Unix(100, 0), 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte(older)}),
+		},
+	}}
+	latest := map[string]bool{}
+	require.NoError(t, FilerListFunc(client, "/buckets", nil)(context.Background(), "bkt", "", func(e *bootstrap.Entry) error {
+		latest[e.VersionID] = e.IsLatest
+		return nil
+	}))
+	assert.Equal(t, map[string]bool{newer: true, older: false}, latest)
+}
+
 func TestFilerListFunc_VersionedExpansionNoPointerNewestSiblingWins(t *testing.T) {
 	// Parent has no ExtLatestVersionIdKey. With no explicit-null bare
 	// version, the newest sibling becomes latest.

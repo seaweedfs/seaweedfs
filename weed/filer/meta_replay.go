@@ -53,6 +53,10 @@ func (f *Filer) replay(peer pb.ServerAddress, resp *filer_pb.SubscribeMetadataRe
 	if inBucketLog && handOn == nil {
 		return nil
 	}
+	if !filer_pb.HasCleanPaths(resp) {
+		glog.V(0).Infof("leave out a change of %q in %q, whose path has no such spelling here", filer_pb.MetadataEventTargetFullPath(resp), resp.Directory)
+		return nil
+	}
 	message := resp.EventNotification
 	dir := resp.Directory
 	if message.NewParentPath != "" {
@@ -489,7 +493,7 @@ func (s *folderSweep) flush(ctx context.Context, f *Filer) {
 // It reports whether a newer descendant keeps dir alive — the caller then
 // keeps the dir entry itself.
 func (f *Filer) sweepReplayedFolder(ctx context.Context, dir util.FullPath, message *filer_pb.EventNotification, commitTsNs, streamTsNs int64, sweep *folderSweep) (kept bool, err error) {
-	keepRemote := IsMetadataOnlyDelete(message.OldEntry)
+	keepRemote := KeepsRemoteFolder(message.OldEntry)
 	deleteRemote := !keepRemote && !message.GetIsFromOtherCluster()
 	lastFileName := ""
 	for {

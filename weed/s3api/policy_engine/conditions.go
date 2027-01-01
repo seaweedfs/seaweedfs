@@ -828,9 +828,7 @@ func evaluateConditions(conditions PolicyConditions, contextValues map[string][]
 			}
 			evaluate := func(expectedValues, contextVals []string) bool {
 				if like {
-					return conditionEvaluator.Evaluate(likePatterns{patterns: expectedValues, ignoreCase: ignoreCase, expand: func(v string) string {
-						return SubstituteVariables(v, contextValues, claims)
-					}}, contextVals)
+					return conditionEvaluator.Evaluate(likePatterns{patterns: expectedValues, ignoreCase: ignoreCase, expand: policyVariableLookup(contextValues, claims)}, contextVals)
 				}
 				substitutedValues := make([]string, len(expectedValues))
 				for i, v := range expectedValues {

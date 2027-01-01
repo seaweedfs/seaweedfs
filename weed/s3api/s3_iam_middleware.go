@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
+	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
 	"github.com/seaweedfs/seaweedfs/weed/iam/providers"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
@@ -161,6 +163,9 @@ func (s3iam *S3IAMIntegration) AuthenticateJWT(ctx context.Context, r *http.Requ
 		}
 		claims[s3_constants.SessionOwnersClaim] = owners
 		claims["iss"] = identity.Issuer
+		if s3iam.stsService.IsLocalUser(identity.UserID) {
+			delete(claims, "aws:username")
+		}
 
 		if issuers := s3iam.trustedOIDCIssuers(ctx); len(issuers) > 0 {
 			claims["seaweed:oidc-issuers"] = strings.Join(issuers, " ")
@@ -210,6 +215,14 @@ func (s3iam *S3IAMIntegration) ValidateSessionToken(ctx context.Context, token s
 	return s3iam.stsService.ValidateSessionToken(ctx, token)
 }
 
+// iamErrorCode is the answer to a request that the IAM manager failed to decide.
+func iamErrorCode(err error) s3err.ErrorCode {
+	if errors.Is(err, policy.ErrPolicyNotLoaded) {
+		return s3err.ErrInternalError
+	}
+	return s3err.ErrAccessDenied
+}
+
 // AuthorizeAction authorizes actions using our policy engine
 func (s3iam *S3IAMIntegration) AuthorizeAction(ctx context.Context, identity *IAMIdentity, action Action, bucket string, objectKey string, r *http.Request) s3err.ErrorCode {
 	if !s3iam.enabled {
@@ -228,7 +241,9 @@ func (s3iam *S3IAMIntegration) AuthorizeAction(ctx context.Context, identity *IA
 	// See https://github.com/seaweedfs/seaweedfs/issues/8969
 	resourceObjectKey := objectKey
 	if isBucketListingRequest(r, action) {
-		addBucketListingConditions(requestContext, r, objectKey)
+		for key, value := range bucketListingConditions(r, objectKey) {
+			requestContext[key] = value
+		}
 		resourceObjectKey = ""
 	}
 
@@ -261,7 +276,11 @@ func (s3iam *S3IAMIntegration) AuthorizeAction(ctx context.Context, identity *IA
 	// Check if action is allowed using our policy engine
 	allowed, err := s3iam.iamManager.IsActionAllowed(ctx, actionRequest)
 	if err != nil {
-		return s3err.ErrAccessDenied
+		errCode := iamErrorCode(err)
+		if errCode == s3err.ErrInternalError {
+			glog.Errorf("authorize %s for %s on %s: %v", identity.Principal, specificAction, resourceArn, err)
+		}
+		return errCode
 	}
 
 	if !allowed {
@@ -271,34 +290,33 @@ func (s3iam *S3IAMIntegration) AuthorizeAction(ctx context.Context, identity *IA
 	return s3err.ErrNone
 }
 
-// addBucketListingConditions adds the condition keys AWS exposes for bucket
+// bucketListingConditions returns the condition keys AWS exposes for bucket
 // listing requests. An omitted prefix is the empty prefix, matching AWS; an
 // omitted delimiter or max-keys stays absent so conditions on them fail closed.
-func addBucketListingConditions(requestContext map[string]interface{}, r *http.Request, objectKey string) {
+func bucketListingConditions(r *http.Request, objectKey string) map[string]string {
 	if r == nil || r.URL == nil {
-		return
+		return nil
 	}
 	query := r.URL.Query()
+	if bucket, _ := s3_constants.GetBucketAndObject(r); bucket == "" && strings.Trim(r.URL.Path, "/") == "" {
+		// ListBuckets asks whether each bucket can be listed. Its parameters are about names of buckets.
+		query = nil
+	}
 
-	listPrefix := query.Get("prefix")
-	if listPrefix != "" {
-		requestContext["s3:prefix"] = listPrefix
-	} else if objectKey != "" && objectKey != "/" {
-		requestContext["s3:prefix"] = objectKey
-	} else {
-		requestContext["s3:prefix"] = ""
+	conditions := map[string]string{"s3:prefix": query.Get("prefix")}
+	if conditions["s3:prefix"] == "" && objectKey != "/" {
+		conditions["s3:prefix"] = objectKey
 	}
 
 	if delimiter := query.Get("delimiter"); delimiter != "" {
-		requestContext["s3:delimiter"] = delimiter
+		conditions["s3:delimiter"] = delimiter
 	}
 
 	// Multipart listings use max-uploads, so max-keys cannot constrain them.
-	if !query.Has("uploads") {
-		if maxKeys := query.Get("max-keys"); maxKeys != "" {
-			requestContext["s3:max-keys"] = maxKeys
-		}
+	if maxKeys := query.Get("max-keys"); maxKeys != "" && !query.Has("uploads") {
+		conditions["s3:max-keys"] = maxKeys
 	}
+	return conditions
 }
 
 // ValidateTrustPolicyForPrincipal delegates to IAMManager to validate trust policy

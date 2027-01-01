@@ -133,11 +133,53 @@ func TestAssumeRole_SelfAssumptionWithoutPrincipalArn(t *testing.T) {
 
 	var resp AssumeRoleResponse
 	require.NoError(t, xml.Unmarshal(rec.Body.Bytes(), &resp))
-	assert.Equal(t, "arn:aws:sts::"+defaultAccountID+":assumed-role/admin/self-session", resp.Result.AssumedRoleUser.Arn)
+	assert.Equal(t, "arn:aws:sts::"+defaultAccountID+":assumed-role/user~admin/self-session", resp.Result.AssumedRoleUser.Arn)
 
 	session, err := manager.GetSTSService().ValidateSessionToken(ctx, resp.Result.Credentials.SessionToken)
 	require.NoError(t, err)
 	assert.Equal(t, true, session.RequestContext["is_admin"], "a self-assumed session keeps the caller's admin standing")
+}
+
+// The session an administrator assumed for itself is held by a Deny in the
+// administrator's attached policies, as the administrator is.
+func TestAssumeRole_SelfAssumptionKeepsDenyOfAttachedPolicy(t *testing.T) {
+	manager := newTestSTSIntegrationManager(t)
+	iam := &IdentityAccessManagement{iamIntegration: NewS3IAMIntegration(manager, "")}
+	require.NoError(t, iam.loadS3ApiConfiguration(&iam_pb.S3ApiConfiguration{
+		Identities: []*iam_pb.Identity{{
+			Name:        "admin",
+			Credentials: []*iam_pb.Credential{{AccessKey: "adminkey", SecretKey: "adminsecret"}},
+			Actions:     []string{"Admin"},
+			PolicyNames: []string{"DenyVault"},
+		}},
+	}))
+	require.NoError(t, iam.PutPolicy("DenyVault", `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"s3:*","Resource":["arn:aws:s3:::vault","arn:aws:s3:::vault/*"]}]}`))
+
+	body := url.Values{"Action": {"AssumeRole"}, "Version": {"2011-06-15"}, "RoleSessionName": {"self-session"}}.Encode()
+	req, err := newTestRequest(http.MethodPost, "http://sts.seaweedfs.test/", int64(len(body)), strings.NewReader(body))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	require.NoError(t, signRequestV4(req, "adminkey", "adminsecret"))
+	rec := httptest.NewRecorder()
+	NewSTSHandlers(manager.GetSTSService(), iam).handleAssumeRole(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var resp AssumeRoleResponse
+	require.NoError(t, xml.Unmarshal(rec.Body.Bytes(), &resp))
+	creds := resp.Result.Credentials
+
+	for bucket, want := range map[string]s3err.ErrorCode{"vault": s3err.ErrAccessDenied, "mine": s3err.ErrNone} {
+		for method, action := range map[string]Action{
+			http.MethodGet:    s3_constants.ACTION_READ,
+			http.MethodPut:    s3_constants.ACTION_WRITE,
+			http.MethodDelete: s3_constants.ACTION_WRITE,
+		} {
+			r := httptest.NewRequest(method, "/"+bucket+"/key", nil)
+			r.Header.Set("X-Amz-Security-Token", creds.SessionToken)
+			session, _, errCode := iam.validateSTSSessionToken(r, creds.SessionToken, creds.AccessKeyId)
+			require.Equal(t, s3err.ErrNone, errCode)
+			assert.Equal(t, want, iam.VerifyActionPermission(r, session, action, bucket, "key"), "%s in %s", method, bucket)
+		}
+	}
 }
 
 // The Admin action of a user whose inline policy has s3:* on every resource

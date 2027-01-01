@@ -38,11 +38,20 @@ const (
 	// queryFilterMaxConstraints is the number of filter constraints per
 	// QueryVectors request on an ENHANCED index.
 	queryFilterMaxConstraints = 100
+
+	// AWS gives no numbers for the rest. The size has room for the text of
+	// queryFilterMaxConstraints values of filterableStringMaxBytes, and a key
+	// as long as all filterable metadata is not in any vector.
+	queryFilterMaxBytes     = 256 * 1024
+	queryFilterKeyMaxLength = vectorFilterableMetadataMaxBytes
+	// queryFilterMaxDepth is how deep $and and $or can be nested.
+	queryFilterMaxDepth = 32
 )
 
-// filterConstraints counts a filter's constraints: one per comparison on a
-// field, so {"a": 1} is one and {"a": {"$gte": 1, "$lt": 5}} is two;
-// $and, $or and their nesting add none of their own.
+// filterConstraints counts a filter's constraints as AWS does: one per value
+// that a field is compared with, so {"a": 1} is one, {"a": {"$gte": 1,
+// "$lt": 5}} is two and {"a": {"$in": [1, 2, 3]}} is three; $and, $or and their
+// nesting add none of their own.
 func filterConstraints(filter map[string]interface{}) int {
 	n := 0
 	for key, cond := range filter {
@@ -57,7 +66,10 @@ func filterConstraints(filter map[string]interface{}) int {
 			continue
 		}
 		if ops, ok := cond.(map[string]interface{}); ok && len(ops) > 0 {
-			n += len(ops)
+			for _, operand := range ops {
+				values, _ := operand.([]interface{})
+				n += max(1, len(values))
+			}
 		} else {
 			n++
 		}
@@ -65,8 +77,55 @@ func filterConstraints(filter map[string]interface{}) int {
 	return n
 }
 
-// checkFilterConstraints applies queryFilterMaxConstraints.
+// filterSize is the length of the text in a part of a filter, with a few bytes
+// for every other value. levels is how many lists and objects can be nested in it.
+func filterSize(part interface{}, levels int) (int, error) {
+	size := 8
+	switch v := part.(type) {
+	case string:
+		size += len(v)
+	case []interface{}:
+		if levels == 0 {
+			return 0, fmt.Errorf("filter is nested more than %d levels deep", queryFilterMaxDepth)
+		}
+		for _, item := range v {
+			n, err := filterSize(item, levels-1)
+			if err != nil {
+				return 0, err
+			}
+			size += n
+		}
+	case map[string]interface{}:
+		if levels == 0 {
+			return 0, fmt.Errorf("filter is nested more than %d levels deep", queryFilterMaxDepth)
+		}
+		for key, item := range v {
+			if len(key) > queryFilterKeyMaxLength {
+				return 0, fmt.Errorf("filter has a %d-byte key, the maximum is %d", len(key), queryFilterKeyMaxLength)
+			}
+			n, err := filterSize(item, levels-1)
+			if err != nil {
+				return 0, err
+			}
+			size += len(key) + n
+		}
+	}
+	return size, nil
+}
+
+// checkFilterConstraints applies the limits of a filter. The predicate that
+// translateFilter makes of it repeats the key for every value, and is copied at
+// every level of nesting.
 func checkFilterConstraints(filter map[string]interface{}) error {
+	// a level of $and or $or is an object and its list; a comparison is an
+	// object, its operators and a list of values
+	size, err := filterSize(filter, 2*queryFilterMaxDepth+3)
+	if err != nil {
+		return err
+	}
+	if size > queryFilterMaxBytes {
+		return fmt.Errorf("filter has %d bytes, the maximum is %d", size, queryFilterMaxBytes)
+	}
 	if n := filterConstraints(filter); n > queryFilterMaxConstraints {
 		return fmt.Errorf("filter has %d constraints, the maximum is %d", n, queryFilterMaxConstraints)
 	}

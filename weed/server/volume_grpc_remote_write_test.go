@@ -2,10 +2,15 @@ package weed_server
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
 	"testing"
+
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
@@ -74,6 +79,54 @@ func TestFetchAndWriteNeedleFailsWhenTheLocalWriteNeverReturns(t *testing.T) {
 	v.DataBackend = exitingBackend{v.DataBackend}
 	if err := fetch(2); err == nil {
 		t.Fatal("acknowledged a write that never finished")
+	}
+}
+
+// refusingRemote records the sizes it is asked for and reads nothing.
+type refusingRemote struct {
+	remote_storage.RemoteStorageClient
+	sizes []int64
+}
+
+func (r *refusingRemote) ReadFile(_ *remote_pb.RemoteStorageLocation, _ int64, size int64) ([]byte, error) {
+	r.sizes = append(r.sizes, size)
+	return nil, errors.New("not read")
+}
+func (r *refusingRemote) Make(*remote_pb.RemoteConf) (remote_storage.RemoteStorageClient, error) {
+	return r, nil
+}
+func (r *refusingRemote) HasBucket() bool { return true }
+
+func TestFetchAndWriteNeedleSizeLimit(t *testing.T) {
+	const remoteType = "volumetest-refusing"
+	for _, tc := range []struct {
+		name              string
+		fileSizeLimit     int64
+		largest, tooLarge int64
+	}{
+		{"default", 256 << 20, 256 << 20, 256<<20 + 1},
+		{"small -fileSizeLimitMB", 1 << 20, 256 << 20, 256<<20 + 1},
+		{"large -fileSizeLimitMB", 1 << 30, 1 << 30, 1<<30 + 1},
+		{"-fileSizeLimitMB over a needle", 1 << 40, needle.MaxNeedleDataSize, needle.MaxNeedleDataSize + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			remote := &refusingRemote{}
+			remote_storage.RemoteStorageClientMakers[remoteType] = remote
+			t.Cleanup(func() { delete(remote_storage.RemoteStorageClientMakers, remoteType) })
+			vs := &VolumeServer{store: expiryVolume(t, nil).store, fileSizeLimitBytes: tc.fileSizeLimit}
+			fetch := func(size int64) error {
+				_, err := vs.FetchAndWriteNeedle(context.Background(), &volume_server_pb.FetchAndWriteNeedleRequest{
+					VolumeId: 1, NeedleId: 1, Cookie: 7, Size: size,
+					RemoteConf:     &remote_pb.RemoteConf{Name: t.Name(), Type: remoteType},
+					RemoteLocation: &remote_pb.RemoteStorageLocation{Name: t.Name(), Path: "/object"},
+				})
+				return err
+			}
+			require.Equal(t, codes.InvalidArgument, status.Code(fetch(tc.tooLarge)))
+			require.Empty(t, remote.sizes)
+			require.ErrorContains(t, fetch(tc.largest), "not read")
+			require.Equal(t, []int64{tc.largest}, remote.sizes)
+		})
 	}
 }
 

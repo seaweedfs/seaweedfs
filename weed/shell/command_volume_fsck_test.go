@@ -22,6 +22,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -270,6 +271,8 @@ func TestVolumeFsckPurgeEmptyDirectories(t *testing.T) {
 		"/buckets":                directory,
 		"/buckets/bucket1":        directory,
 		"/buckets/bucket1/folder": {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mime: "application/octet-stream", Mtime: settled.Mtime}},
+		// an S3 Tables record is there for itself
+		"/buckets/bucket1/ns": {IsDirectory: true, Attributes: settled, Extended: map[string][]byte{s3_constants.ExtS3TablesPrefix + "metadata": []byte("{}")}},
 		// no mtime to condition a delete on, so it stays
 		"/nomtime":     {IsDirectory: true},
 		"/nomtime/dir": {IsDirectory: true},
@@ -285,6 +288,7 @@ func TestVolumeFsckPurgeEmptyDirectories(t *testing.T) {
 			"/orphan/dir/wide":        {},
 			"/keep":                   {},
 			"/buckets/bucket1/folder": {},
+			"/buckets/bucket1/ns":     {},
 			"/nomtime/dir":            {},
 		},
 		env: startStubFiler(t, stub),

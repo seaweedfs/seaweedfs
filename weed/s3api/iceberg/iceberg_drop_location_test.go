@@ -374,3 +374,27 @@ func TestDropPurgeKeepsObjectLockedMeanwhile(t *testing.T) {
 		t.Errorf("the purge deleted an object under legal hold")
 	}
 }
+
+// A record written onto the location after the last check stays with its files.
+func TestDropPurgeKeepsRecordWrittenMeanwhile(t *testing.T) {
+	fc := newMemFiler()
+	seedNamespace(fc, ownerTestBucket, "finance", "alice")
+	otherPath := s3tables.GetTablePath(ownerTestBucket, "finance", "other")
+	fc.seed(otherPath, &filer_pb.Entry{Name: "other", IsDirectory: true})
+	fc.seed(otherPath+"/f.parquet", &filer_pb.Entry{Name: "f.parquet", Content: []byte("x")})
+	fc.onDelete = func(context.Context, *filer_pb.DeleteEntryRequest) {
+		fc.seed(otherPath, &filer_pb.Entry{Name: "other", IsDirectory: true,
+			Extended: map[string][]byte{s3tables.ExtendedKeyMetadata: []byte(`{"name":"other","namespace":"finance"}`)}})
+	}
+	s := NewServer(fc, nil)
+
+	err := s.cleanupStaleTableLocation(context.Background(), ownerTestBucket, "finance/other", nil)
+	if !errors.Is(err, s3tables.ErrLocationInUse) {
+		t.Fatalf("err = %v, want %v", err, s3tables.ErrLocationInUse)
+	}
+	for _, p := range []string{otherPath, otherPath + "/f.parquet"} {
+		if _, ok := fc.entries[p]; !ok {
+			t.Errorf("the purge deleted %s", p)
+		}
+	}
+}

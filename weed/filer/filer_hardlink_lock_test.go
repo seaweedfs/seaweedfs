@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -75,4 +76,33 @@ func TestLocksTakenAtOnceAreGivenUpForAnotherThatWaits(t *testing.T) {
 	for _, id := range ids {
 		assert.Empty(t, locks[string(id)])
 	}
+}
+
+// The record of a file is changed while those of any number of others are.
+func TestLinkRecordsDoNotWaitForEachOther(t *testing.T) {
+	wrapper := countingWrapper(newStubFilerStore())
+	id := NewHardLinkId()
+	release := wrapper.holdLinkRecord(id)
+	others := make(chan struct{})
+	go func() {
+		defer close(others)
+		for range 1000 {
+			wrapper.holdLinkRecord(NewHardLinkId())()
+		}
+	}()
+	select {
+	case <-others:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the record of another file waits")
+	}
+
+	if _, acquired := wrapper.linkLocks.TryAcquireLock("test", string(id), util.ExclusiveLock); acquired {
+		t.Error("two changes of one record at the same time")
+	}
+	release()
+	lock, acquired := wrapper.linkLocks.TryAcquireLock("test", string(id), util.ExclusiveLock)
+	if !acquired {
+		t.Fatal("the record is still held after its release")
+	}
+	wrapper.linkLocks.ReleaseLock(string(id), lock)
 }

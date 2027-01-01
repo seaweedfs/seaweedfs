@@ -1,6 +1,6 @@
 # SeaweedFS kernel VFS module
 
-[![kernel build matrix](https://github.com/seaweedfs/seaweedvfs-kmod/actions/workflows/build-matrix.yml/badge.svg)](https://github.com/seaweedfs/seaweedvfs-kmod/actions/workflows/build-matrix.yml)
+[![kernel build matrix](https://github.com/seaweedfs/seaweedfs/actions/workflows/seaweed-vfs-kernel.yml/badge.svg)](https://github.com/seaweedfs/seaweedfs/actions/workflows/seaweed-vfs-kernel.yml)
 
 `seaweedvfs` is a Linux kernel filesystem client for [SeaweedFS](https://github.com/seaweedfs/seaweedfs):
 a real `mount -t seaweedvfs` filesystem. The kernel module owns the VFS (inodes,
@@ -13,15 +13,15 @@ does not, by itself, give you a working mount — the userspace daemon that driv
 
 ## Supported kernels
 
-The [build matrix CI](https://github.com/seaweedfs/seaweedvfs-kmod/actions/workflows/build-matrix.yml)
-validates every commit across the following kernels:
+The [build matrix CI](https://github.com/seaweedfs/seaweedfs/actions/workflows/seaweed-vfs-kernel.yml)
+builds every change of this directory against the following kernels:
 
 | Kernel | Distro | Status |
 |--------|--------|--------|
 | 6.1 LTS | Debian 12 (bookworm) | required |
 | 6.8 | Ubuntu 24.04 | required |
 | 6.12 | Debian 13 (trixie), RHEL 10 | required |
-| 7.0 | Debian sid | required |
+| newest | Debian sid | required |
 | newest | Fedora rawhide | canary (non-blocking) |
 
 ## License

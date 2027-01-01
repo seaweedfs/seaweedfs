@@ -19,7 +19,7 @@ type mockFilerOps struct {
 	countFn       func(path util.FullPath) (int, error)
 	deleteFn      func(path util.FullPath) error
 	attrsFn       func(path util.FullPath) (map[string][]byte, error)
-	isDirKeyObjFn func(path util.FullPath) (bool, error)
+	keptIfEmptyFn func(path util.FullPath) (bool, error)
 	ensureDirFn   func(path util.FullPath, attrs DirectoryAttributes) error
 	dirAttrsFn    func(path util.FullPath) (DirectoryAttributes, error)
 	tryLockFn     func(path util.FullPath) (func(), bool)
@@ -74,11 +74,11 @@ func (m *mockFilerOps) GetEntryAttributes(_ context.Context, p util.FullPath) (m
 	return m.attrsFn(p)
 }
 
-func (m *mockFilerOps) IsDirectoryKeyObject(_ context.Context, p util.FullPath) (bool, error) {
-	if m.isDirKeyObjFn == nil {
+func (m *mockFilerOps) IsKeptWhenEmpty(_ context.Context, p util.FullPath) (bool, error) {
+	if m.keptIfEmptyFn == nil {
 		return false, nil
 	}
-	return m.isDirKeyObjFn(p)
+	return m.keptIfEmptyFn(p)
 }
 
 func Test_isUnderPath(t *testing.T) {
@@ -1411,7 +1411,7 @@ func TestEmptyFolderCleaner_executeCleanup_directoryMarker(t *testing.T) {
 					deleted = append(deleted, string(path))
 					return nil
 				},
-				isDirKeyObjFn: func(path util.FullPath) (bool, error) {
+				keptIfEmptyFn: func(path util.FullPath) (bool, error) {
 					return tc.isDirKeyObj, nil
 				},
 			}
@@ -1514,7 +1514,7 @@ func TestEmptyFolderCleaner_executeCleanup_checksAndDeletesUnderTheLock(t *testi
 				}
 			}, true
 		},
-		isDirKeyObjFn: func(path util.FullPath) (bool, error) {
+		keptIfEmptyFn: func(path util.FullPath) (bool, error) {
 			requireHeld("marker check", path)
 			return false, nil
 		},
@@ -1615,11 +1615,8 @@ func TestEmptyFolderCleaner_executeCleanup_skipsCatalogEntry(t *testing.T) {
 			deleted = append(deleted, string(path))
 			return nil
 		},
-		attrsFn: func(path util.FullPath) (map[string][]byte, error) {
-			if path == namespace || path == table {
-				return map[string][]byte{s3_constants.ExtS3TablesPrefix + "metadata": []byte("{}")}, nil
-			}
-			return nil, nil
+		keptIfEmptyFn: func(path util.FullPath) (bool, error) {
+			return path == namespace || path == table, nil
 		},
 	}
 

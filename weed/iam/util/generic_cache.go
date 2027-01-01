@@ -9,6 +9,14 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 )
 
+const lookupTimeout = 30 * time.Second
+
+// DetachedLookup is the context to read a policy or a role from the filer with. A
+// client that closes its side of the connection still gets the answer these give.
+func DetachedLookup(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), lookupTimeout)
+}
+
 // CacheableStore defines the interface for stores that can be cached
 type CacheableStore[T any] interface {
 	Get(ctx context.Context, filerAddress string, key string) (T, error)

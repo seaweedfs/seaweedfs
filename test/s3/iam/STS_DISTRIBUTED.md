@@ -317,6 +317,9 @@ During trust-policy evaluation `aws:userid` is the raw `sub` claim. Once the
 role has been assumed, the keys seen by request authorization differ: there
 `aws:userid` is a stable per-identity hash of `sub` and `iss` (see
 `ComputeParentUser`), so do not assume the two contexts carry the same value.
+`aws:username` is the `sub` claim there. Both are the same for a session and for an
+OIDC token that is sent as the bearer token, and in the policies of a role and of a
+bucket.
 
 Custom claims are always exposed under the `oidc:` prefix, so a trust policy must use
 `oidc:roles` (not a bare `roles`) to match a `roles` claim:
