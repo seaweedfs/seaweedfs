@@ -45,6 +45,22 @@ const UPLOAD_BODY_OVERHEAD: usize = 16 * 1024 * 1024; // 16 MiB
 /// the server; legitimate large objects are read via client-side chunk fetches.
 const MAX_EXPANSION_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 
+/// Upper bound on the bytes one request reads and copies to expand a chunk
+/// manifest, whose entries may name a large needle any number of times. The
+/// largest range that is served copies `MAX_EXPANSION_BYTES`, and reads that and
+/// the rest of the chunks at its two ends.
+#[cfg(not(test))]
+const MAX_MANIFEST_WORK_BYTES: u64 = 4 * MAX_EXPANSION_BYTES;
+#[cfg(test)]
+const MAX_MANIFEST_WORK_BYTES: u64 = 16 * 1024 * 1024;
+
+/// What the smallest chunk read counts towards `MAX_MANIFEST_WORK_BYTES`.
+const MIN_CHUNK_READ_WORK: u64 = 4096;
+
+/// Upper bound on the chunks of a manifest times the ranges of a request, as
+/// each chunk is compared with each range.
+const MAX_MANIFEST_RANGE_CHECKS: usize = 1 << 24;
+
 /// Why `maybe_decompress_gzip` failed, so callers can distinguish a recoverable
 /// "not valid gzip, use the raw bytes" from "the bomb cap was hit, reject it".
 #[derive(Debug)]
@@ -6405,6 +6421,9 @@ async fn try_expand_chunk_manifest(
                 if covered > 0 && exceeds_expansion_limit(covered as u64) {
                     return Some(manifest_too_large());
                 }
+                if manifest.chunks.len().saturating_mul(ranges.len()) > MAX_MANIFEST_RANGE_CHECKS {
+                    return Some(manifest_too_large());
+                }
                 if buffered_span_exceeds_limit(&manifest.chunks, sum, ranges) {
                     return Some(manifest_too_large());
                 }
@@ -6427,8 +6446,9 @@ async fn try_expand_chunk_manifest(
     }
 
     let size = sum as usize;
-    type Parts = HashMap<(usize, usize), Vec<(usize, Vec<u8>)>>;
-    let mut parts: Parts = HashMap::new();
+    // The bytes of each range, which later chunks overwrite as in `result`.
+    let mut parts: HashMap<(usize, usize), Vec<u8>> = HashMap::new();
+    let mut work: u64 = 0;
     let mut result = if wanted.is_some() {
         Vec::new()
     } else {
@@ -6454,6 +6474,10 @@ async fn try_expand_chunk_manifest(
                 ));
             }
         };
+        work += fetched.read.max(MIN_CHUNK_READ_WORK);
+        if work > MAX_MANIFEST_WORK_BYTES {
+            return Some(manifest_too_large());
+        }
         let offset = chunk.offset as usize;
         let file_lo = offset + fetched.origin;
         if file_lo >= size {
@@ -6477,31 +6501,22 @@ async fn try_expand_chunk_manifest(
                 let lo = rs.max(file_lo);
                 let hi = re.min(file_hi);
                 if lo < hi {
-                    parts
-                        .entry(key(r))
-                        .or_default()
-                        .push((lo, fetched.data[lo - file_lo..hi - file_lo].to_vec()));
+                    work += (hi - lo) as u64;
+                    parts.entry(key(r)).or_insert_with(|| vec![0; re - rs])[lo - rs..hi - rs]
+                        .copy_from_slice(&fetched.data[lo - file_lo..hi - file_lo]);
                 }
             }
         } else {
+            work += copy_len as u64;
             result[file_lo..file_lo + copy_len].copy_from_slice(&fetched.data[..copy_len]);
         }
     }
 
     if let Some((range, _)) = wanted {
         response_headers.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
-        let read = |buf: &mut Vec<u8>, start: usize, end: usize| {
-            let base = buf.len();
-            buf.resize(base + end - start, 0);
-            if let Some(range_parts) = parts.get(&(start, end)) {
-                for (offset, data) in range_parts {
-                    let (lo, hi) = (start.max(*offset), end.min(offset + data.len()));
-                    if lo < hi {
-                        buf[base + lo - start..base + hi - start]
-                            .copy_from_slice(&data[lo - offset..hi - offset]);
-                    }
-                }
-            }
+        let read = |buf: &mut Vec<u8>, start: usize, end: usize| match parts.get(&(start, end)) {
+            Some(data) => buf.extend_from_slice(data),
+            None => buf.resize(buf.len() + end - start, 0),
         };
         return Some(ControlFlow::Break(handle_range_request_with(
             range,
@@ -6533,6 +6548,8 @@ struct ChunkBytes {
     /// Chunk offset of `data[0]`.
     origin: usize,
     data: Vec<u8>,
+    /// The bytes read or decompressed for `data`, which can be far more.
+    read: u64,
 }
 
 fn chunk_window(offset: i64, size: i64, sum: i64) -> Option<i64> {
@@ -6670,18 +6687,15 @@ async fn read_chunk_needle(
             vol.read_needle(&mut n)
                 .map_err(|e| format!("{}", e))
                 .and_then(|_| cookie_checked_chunk(n, cookie))
-                .map(|data| {
+                .inspect(|_| {
                     // The Go server fetches every chunk with an HTTP GET, which
                     // counts as a client read of the chunk's volume.
                     vol.note_client_read();
-                    ChunkBytes { origin: 0, data }
                 })
         }
         Placement::Ec => {
             match crate::server::store_ec::read_ec_shard_needle_distributed(state, vid, nid).await {
-                Ok(Some(n)) => {
-                    cookie_checked_chunk(n, cookie).map(|data| ChunkBytes { origin: 0, data })
-                }
+                Ok(Some(n)) => cookie_checked_chunk(n, cookie),
                 Ok(None) => Err("not found".to_string()),
                 Err(e) => Err(format!("{}", e)),
             }
@@ -6696,7 +6710,7 @@ async fn read_chunk_needle(
 /// Validate a locally-read chunk's cookie against the one in its fid, then return
 /// its content bytes. The main GET paths check the cookie after a read; a chunk
 /// read must do the same so a stale/guessed id can't serve another needle's data.
-fn cookie_checked_chunk(n: Needle, cookie: Cookie) -> Result<Vec<u8>, String> {
+fn cookie_checked_chunk(n: Needle, cookie: Cookie) -> Result<ChunkBytes, String> {
     if n.cookie != cookie {
         return Err("not found".to_string());
     }
@@ -6705,19 +6719,28 @@ fn cookie_checked_chunk(n: Needle, cookie: Cookie) -> Result<Vec<u8>, String> {
 
 /// Return a needle's content bytes, decompressing gzip payloads the way the read
 /// handler does for a client that did not ask for gzip.
-fn decompress_chunk(n: Needle) -> Result<Vec<u8>, String> {
-    if n.is_compressed() {
-        match maybe_decompress_gzip(&n.data) {
-            Ok(d) => Ok(d),
+fn decompress_chunk(n: Needle) -> Result<ChunkBytes, String> {
+    let compressed = n.is_compressed();
+    let mut data = n.data;
+    let mut read = data.len();
+    if compressed {
+        let mut decompressed = Vec::new();
+        let gunzipped = gunzip_to(&data, &mut decompressed);
+        read = read.max(decompressed.len());
+        match gunzipped {
+            Ok(()) => data = decompressed,
             Err(GunzipError::TooLarge) => {
-                Err("compressed chunk exceeds decompression limit".to_string())
+                return Err("compressed chunk exceeds decompression limit".to_string());
             }
             // Not valid gzip; keep the raw bytes, matching the prior fallback.
-            Err(GunzipError::Decode) => Ok(n.data),
+            Err(GunzipError::Decode) => {}
         }
-    } else {
-        Ok(n.data)
     }
+    Ok(ChunkBytes {
+        origin: 0,
+        data,
+        read: read as u64,
+    })
 }
 
 /// Fetch a chunk that is not hosted locally from a peer volume server. The peer
@@ -6801,7 +6824,10 @@ async fn read_remote_chunk_needle(
                     continue;
                 }
                 match read_limited_body(&mut resp, cap).await {
-                    Ok(data) => return Ok(ChunkBytes { origin, data }),
+                    Ok(data) => {
+                        let read = data.len() as u64;
+                        return Ok(ChunkBytes { origin, data, read });
+                    }
                     Err(e) => last_err = format!("read body from {url}: {e}"),
                 }
             }
@@ -13836,6 +13862,71 @@ pub(crate) mod tests {
         assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE);
         assert_eq!(headers["Content-Range"], "bytes */24");
         assert_eq!(fetched(), [0, 0, 0]);
+    }
+
+    /// What a manifest's chunks really hold counts, not the sizes it declares,
+    /// each time an entry names them.
+    #[tokio::test]
+    async fn test_chunk_manifest_work_is_bounded() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let zeros = vec![0u8; 4 * 1024 * 1024];
+        let gz = try_gzip_data(&zeros).unwrap();
+        let mut bad = gz.clone();
+        let crc = bad.len() - 8;
+        bad[crc] ^= 1;
+        let gzipped = |id, data: &[u8]| {
+            put_test_needle_with(&state, id, data, |n| n.set_is_compressed())
+        };
+        let good = gzipped(0x6e7a_0921, &gz);
+        let bad = gzipped(0x6e7a_0922, &bad);
+        let manifest = |id, fid: &str, size: usize, entries: usize| {
+            let entry = format!(r#"{{"fid":"{}","offset":0,"size":{size}}}"#, &fid[1..]);
+            let entries = vec![entry; entries].join(",");
+            put_manifest(&state, id, &format!(r#"{{"chunks":[{entries}]}}"#))
+        };
+        let get = async |path: &str, range: Option<&[u8]>| {
+            let (status, _, body) = send_read(&state, Method::GET, path, range).await;
+            (status, body.len())
+        };
+        let too_large = (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "chunk manifest exceeds expansion limit".len(),
+        );
+
+        let few = manifest(0x6e7a_0923, &good, 1, 3);
+        assert_eq!(get(&few, None).await, (StatusCode::OK, 3));
+        for (id, fid) in [(0x6e7a_0924, &good), (0x6e7a_0925, &bad)] {
+            let many = manifest(id, fid, 1, 5);
+            assert_eq!(get(&many, None).await, too_large);
+            assert_eq!(get(&many, Some(b"bytes=0-0")).await, too_large);
+        }
+
+        // Three reads are 12 MiB; copying each to two ranges is what exceeds 16 MiB.
+        let whole = manifest(0x6e7a_0926, &good, zeros.len(), 2);
+        let twice = b"bytes=0-4194303,0-4194303";
+        assert_eq!(
+            get(&whole, Some(b"bytes=0-4194303")).await,
+            (StatusCode::PARTIAL_CONTENT, zeros.len())
+        );
+        let thrice = manifest(0x6e7a_0927, &good, zeros.len(), 3);
+        assert_eq!(get(&thrice, Some(twice)).await, too_large);
+    }
+
+    #[tokio::test]
+    async fn test_chunk_manifest_range_checks_are_bounded() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let chunk = put_test_needle(&state, 0x6e7a_0931, b"AAAAAAAA");
+        let entry = format!(r#"{{"fid":"{}","offset":0,"size":8}}"#, &chunk[1..]);
+        let json = format!(r#"{{"chunks":[{}]}}"#, vec![entry; 4097].join(","));
+        let path = put_manifest(&state, 0x6e7a_0932, &json);
+        let (_regs, reads) = watch_reads(&[0x6e7a_0931]);
+
+        let range = format!("bytes={}", vec!["0-0"; 4096].join(","));
+        let (status, _, _) = send_read(&state, Method::GET, &path, Some(range.as_bytes())).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(taken(&reads), vec![0]);
     }
 
     /// Ranges served from fetched chunks read what assembly would: clamped
