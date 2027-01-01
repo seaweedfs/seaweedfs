@@ -536,10 +536,16 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	newEntry.Chunks = chunks
 	// Another filer may have deleted or renamed the directory without this one's
 	// locks, and a mount that asks to skip the parents hears of it later still.
-	// Looked up beside the write, the directory does not hold up the create.
+	// Looked up beside the write, the directory does not hold up the create. But a
+	// filer on the same store can take it away until the entry is stored, and not
+	// see the entry (keepFolderWrittenTo). Then only a look after the write tells.
 	var directoryMissing func() bool
 	if existing == nil && req.SkipCheckParentDirectory {
-		directoryMissing = fs.lookUpDirectoryOf(ctx, fullpath)
+		if fs.ringPeerSharesStore() {
+			directoryMissing = func() bool { return fs.lookUpDirectoryOf(ctx, fullpath)() }
+		} else {
+			directoryMissing = fs.lookUpDirectoryOf(ctx, fullpath)
+		}
 	}
 	ctx, eventSink := filer.WithMetadataEventSink(ctx)
 	var createErr error
