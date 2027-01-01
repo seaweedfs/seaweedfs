@@ -147,6 +147,7 @@ func TestDeclareOfARecordWithoutAFormat(t *testing.T) {
 		t.Fatal(err)
 	}
 	delete(record, "format")
+	record["metadataLocation"] = "s3://lnc/ns/group/metadata/dataset"
 	data, err := json.Marshal(record)
 	if err != nil {
 		t.Fatal(err)
@@ -154,5 +155,9 @@ func TestDeclareOfARecordWithoutAFormat(t *testing.T) {
 	h.filer.Put("/buckets/lnc/ns", "theirs", map[string][]byte{s3tables.ExtendedKeyMetadata: data})
 	if got := creator.vendedKey(t, "/v1/table/lnc$ns$theirs/declare", ""); got != "read-only" {
 		t.Errorf("vended %q, want read-only", got)
+	}
+	h.server.SetCredentialVendor(recordingVendor{})
+	if got := h.vendedKey(t, "/v1/table/lnc$ns$theirs/declare", ""); got != "read-write" {
+		t.Errorf("vended %q to a caller who may update the table, want read-write", got)
 	}
 }
