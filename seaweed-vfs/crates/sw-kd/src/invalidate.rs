@@ -19,6 +19,8 @@
 
 use std::collections::HashMap;
 use std::fs::File;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -135,13 +137,15 @@ impl WriterLease {
 /// `since_ns` is the initial subscription cursor; the caller MUST capture it
 /// (`now_ns()`) before it starts serving kernel requests, so a remote change
 /// between startup and the subscription connecting is replayed rather than lost.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn(
     filer: FilerClient,
     signature: i32,
     dev: File,
     since_ns: i64,
-    read_entry: std::sync::Arc<ReadEntryCache>,
+    read_entry: Arc<ReadEntryCache>,
     bufs: WriteBufs,
+    copies_told: Arc<AtomicU64>,
     outdated: UnboundedReceiver<u64>,
 ) {
     let res = std::thread::Builder::new()
@@ -158,7 +162,14 @@ pub fn spawn(
                 }
             };
             rt.block_on(run(
-                filer, signature, dev, since_ns, read_entry, bufs, outdated,
+                filer,
+                signature,
+                dev,
+                since_ns,
+                read_entry,
+                bufs,
+                copies_told,
+                outdated,
             ));
         });
     if let Err(e) = res {
@@ -166,13 +177,15 @@ pub fn spawn(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run(
     filer: FilerClient,
     signature: i32,
     dev: File,
     mut since_ns: i64,
-    read_entry: std::sync::Arc<ReadEntryCache>,
+    read_entry: Arc<ReadEntryCache>,
     bufs: WriteBufs,
+    copies_told: Arc<AtomicU64>,
     mut outdated: UnboundedReceiver<u64>,
 ) {
     // A tokio File routes device writes through the blocking pool, so a slow
@@ -206,6 +219,7 @@ async fn run(
             &mut lease,
             &read_entry,
             &bufs,
+            &copies_told,
             &mut outdated,
         )
         .await
@@ -239,6 +253,7 @@ async fn follow(
     lease: &mut WriterLease,
     read_entry: &ReadEntryCache,
     bufs: &WriteBufs,
+    copies_told: &AtomicU64,
     outdated: &mut UnboundedReceiver<u64>,
 ) -> Result<bool> {
     let filer_addr = filer.addr();
@@ -322,7 +337,7 @@ async fn follow(
                     if ev.old_entry.as_ref().is_some_and(|e| e.is_directory) {
                         dirs.numbers.clear(); // it may have another path now
                     }
-                    mark_replaced_name(bufs, &resp.directory, ev, signature);
+                    mark_replaced_name(bufs, copies_told, &resp.directory, ev, signature);
                     if !ev.signatures.contains(&signature) && !unchanged {
                         // Another client's change. Evict our own read-entry
                         // cache BEFORE the kernel push: the kernel re-reads as
@@ -400,6 +415,7 @@ pub(crate) fn drop_saved(bufs: &WriteBufs, ino: u64) {
 /// original. A rename here, by `signature`, can have moved the copy before its event came.
 pub(crate) fn mark_replaced_name(
     bufs: &WriteBufs,
+    copies_told: &AtomicU64,
     directory: &str,
     ev: &EventNotification,
     signature: i32,
@@ -414,7 +430,11 @@ pub(crate) fn mark_replaced_name(
         return;
     }
     let ino = ino_for_entry(&path, entry);
-    for (file, b) in bufs.lock().unwrap().iter_mut() {
+    let mut bufs = bufs.lock().unwrap();
+    if moved || old.is_none_or(|old| old.hard_link_id != entry.hard_link_id) {
+        copies_told.fetch_add(1, Ordering::Relaxed);
+    }
+    for (file, b) in bufs.iter_mut() {
         // A request can be about to add the name.
         if b.is_copy(entry) && (b.names.contains(&path) || file.ino == ino) {
             b.replaced.insert(path.clone());
