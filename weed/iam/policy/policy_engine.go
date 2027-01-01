@@ -851,7 +851,7 @@ func (e *PolicyEngine) excludedByNotPrincipal(statement *Statement, evalCtx *Eva
 	for principalType, value := range principals {
 		contextKey := getPrincipalContextKey(principalType)
 		callers := conditionStrings(evalCtx.RequestContext[contextKey])
-		if contextKey == federatedProviderKey {
+		if contextKey == FederatedProviderKey {
 			callers = slices.Concat(callers, evalCtx.FederatedProviders)
 		}
 		if principalType == "AWS" && allow {
@@ -1008,7 +1008,7 @@ func (e *PolicyEngine) evaluatePrincipalValue(principalValue interface{}, evalCt
 	if name, ok := evalCtx.RequestContext[contextKey].(string); ok {
 		names = append(names, name)
 	}
-	if contextKey == federatedProviderKey {
+	if contextKey == FederatedProviderKey {
 		names = append(names, evalCtx.FederatedProviders...)
 	}
 	matches := func(principal string) bool {
@@ -1029,9 +1029,9 @@ func (e *PolicyEngine) evaluatePrincipalValue(principalValue interface{}, evalCt
 	return false
 }
 
-// federatedProviderKey is the condition key with the identity provider of a
+// FederatedProviderKey is the condition key with the identity provider of a
 // federated principal.
-const federatedProviderKey = "aws:FederatedProvider"
+const FederatedProviderKey = "aws:FederatedProvider"
 
 // getPrincipalContextKey returns the context key for a given principal type
 // Uses AWS-compatible context keys for maximum compatibility
@@ -1040,7 +1040,7 @@ func getPrincipalContextKey(principalType string) string {
 	case "Federated":
 		// For federated identity (OIDC/SAML), use the standard AWS context key
 		// This is typically populated with the identity provider ARN or URL
-		return federatedProviderKey
+		return FederatedProviderKey
 	case "AWS":
 		// For AWS principals (IAM users/roles), use the principal ARN
 		return "aws:PrincipalArn"
