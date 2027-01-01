@@ -553,6 +553,11 @@ func TestEmptyFolderCleaner_ownsFolder(t *testing.T) {
 		if ownCount != 1 {
 			t.Errorf("folder %q owned by %d filers, expected exactly 1", folder, ownCount)
 		}
+
+		writeOwner := lockRing.WriteOwner(s3_constants.ObjectWriteRouteKeyPrefix + folder)
+		if !(&EmptyFolderCleaner{lockRing: lockRing, host: writeOwner}).ownsFolder(folder) {
+			t.Errorf("folder %q is not owned by %s, where writes of its path go", folder, writeOwner)
+		}
 	}
 }
 

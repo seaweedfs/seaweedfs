@@ -162,14 +162,15 @@ func (efc *EmptyFolderCleaner) IsEnabled() bool {
 	return efc.enabled
 }
 
-// ownsFolder checks if this filer owns the folder via consistent hashing.
+// ownsFolder checks if this filer owns the folder via consistent hashing. The
+// key is the one writes of the path are routed by, so they meet its lock here.
 func (efc *EmptyFolderCleaner) ownsFolder(folder string) bool {
 	if efc.filer != nil {
 		if owner, leased := efc.filer.BucketOwner(util.FullPath(folder)); owner != "" {
 			return leased && owner.Equals(efc.host)
 		}
 	}
-	primary := efc.lockRing.GetPrimary(folder)
+	primary := efc.lockRing.GetPrimary(s3_constants.ObjectWriteRouteKeyPrefix + folder)
 	if primary == "" {
 		return true // Single filer case or no servers
 	}
