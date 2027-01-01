@@ -236,6 +236,11 @@ func NewFilerRoleStore(config map[string]interface{}, filerAddressProvider func(
 	return store, nil
 }
 
+// SetGrpcDialOption sets how the filer is dialed when the process has no connection to it yet.
+func (f *FilerRoleStore) SetGrpcDialOption(option grpc.DialOption) {
+	f.grpcDialOption = option
+}
+
 // StoreRole stores a role definition in filer
 func (f *FilerRoleStore) StoreRole(ctx context.Context, filerAddress string, roleName string, role *RoleDefinition) error {
 	// Use provider function if filerAddress is not provided
