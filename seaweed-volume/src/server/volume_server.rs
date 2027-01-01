@@ -440,13 +440,27 @@ async fn common_headers_middleware(request: Request, next: Next) -> Response {
     response
 }
 
+/// The metric label of an HTTP method. A client can send any word as the method,
+/// and every value of a label is kept in memory.
+fn method_label(method: &Method) -> &str {
+    match *method {
+        Method::GET
+        | Method::HEAD
+        | Method::PUT
+        | Method::POST
+        | Method::DELETE
+        | Method::OPTIONS => method.as_str(),
+        _ => "INVALID",
+    }
+}
+
 /// Admin store handler — dispatches based on HTTP method.
 /// Matches Go's privateStoreHandler: GET/HEAD → read, POST/PUT → write,
 /// DELETE → delete, OPTIONS → CORS headers, anything else → 400.
 async fn admin_store_handler(state: State<Arc<VolumeServerState>>, request: Request) -> Response {
     let start = std::time::Instant::now();
     let method = request.method().clone();
-    let mut method_str = method.as_str().to_string();
+    let method_str = method_label(&method);
     let request_bytes = request
         .headers()
         .get(header::CONTENT_LENGTH)
@@ -456,7 +470,7 @@ async fn admin_store_handler(state: State<Arc<VolumeServerState>>, request: Requ
         .unwrap_or(0);
     super::server_stats::record_request_open();
     crate::metrics::INFLIGHT_REQUESTS_GAUGE
-        .with_label_values(&[&method_str])
+        .with_label_values(&[method_str])
         .inc();
     let whitelist_rejected = matches!(method, Method::POST | Method::PUT | Method::DELETE)
         && !request_is_whitelisted(&state, &request);
@@ -484,7 +498,6 @@ async fn admin_store_handler(state: State<Arc<VolumeServerState>>, request: Requ
         _ => {
             let method_name = request.method().to_string();
             let query = request.uri().query().map(|q| q.to_string());
-            method_str = "INVALID".to_string();
             handlers::json_error_with_query(
                 StatusCode::BAD_REQUEST,
                 format!("unsupported method {}", method_name),
@@ -504,13 +517,13 @@ async fn admin_store_handler(state: State<Arc<VolumeServerState>>, request: Requ
     }
     super::server_stats::record_request_close();
     crate::metrics::INFLIGHT_REQUESTS_GAUGE
-        .with_label_values(&[&method_str])
+        .with_label_values(&[method_str])
         .dec();
     crate::metrics::REQUEST_COUNTER
-        .with_label_values(&[&method_str, response.status().as_str()])
+        .with_label_values(&[method_str, response.status().as_str()])
         .inc();
     crate::metrics::REQUEST_DURATION
-        .with_label_values(&[&method_str])
+        .with_label_values(&[method_str])
         .observe(start.elapsed().as_secs_f64());
     response
 }
@@ -521,10 +534,10 @@ async fn admin_store_handler(state: State<Arc<VolumeServerState>>, request: Requ
 async fn public_store_handler(state: State<Arc<VolumeServerState>>, request: Request) -> Response {
     let start = std::time::Instant::now();
     let method = request.method().clone();
-    let method_str = method.as_str().to_string();
+    let method_str = method_label(&method);
     super::server_stats::record_request_open();
     crate::metrics::INFLIGHT_REQUESTS_GAUGE
-        .with_label_values(&[&method_str])
+        .with_label_values(&[method_str])
         .inc();
     let response = match method.clone() {
         Method::GET | Method::HEAD => {
@@ -549,13 +562,13 @@ async fn public_store_handler(state: State<Arc<VolumeServerState>>, request: Req
     }
     super::server_stats::record_request_close();
     crate::metrics::INFLIGHT_REQUESTS_GAUGE
-        .with_label_values(&[&method_str])
+        .with_label_values(&[method_str])
         .dec();
     crate::metrics::REQUEST_COUNTER
-        .with_label_values(&[&method_str, response.status().as_str()])
+        .with_label_values(&[method_str, response.status().as_str()])
         .inc();
     crate::metrics::REQUEST_DURATION
-        .with_label_values(&[&method_str])
+        .with_label_values(&[method_str])
         .observe(start.elapsed().as_secs_f64());
     response
 }
