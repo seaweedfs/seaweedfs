@@ -436,14 +436,17 @@ func ExtractPrincipalVariables(principal string) map[string][]string {
 	}
 	vars["aws:PrincipalArn"] = []string{principal}
 
-	// Parse ARN: arn:aws:service::account:resource, where the resource may hold colons
-	parts := strings.SplitN(principal, ":", 6)
-	if len(parts) < 6 {
+	// Parse ARN: arn:aws:service::account:resource or arn:aws:service::resource, where the resource may hold colons
+	parts := strings.SplitN(principal, ":", 5)
+	if len(parts) < 5 {
 		return vars
 	}
 
-	account := parts[4]      // account ID
-	resourcePart := parts[5] // user/username or assumed-role/role/session
+	// user/username or assumed-role/role/session, which an account ID can be in front of
+	account, resourcePart := "", parts[4]
+	if id, rest, ok := strings.Cut(parts[4], ":"); ok && !strings.Contains(id, "/") {
+		account, resourcePart = id, rest
+	}
 
 	// Set aws:PrincipalAccount if account is present
 	if account != "" {
