@@ -2,6 +2,7 @@ package dash
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -302,18 +303,23 @@ func (s *AdminServer) UpdateBucketPolicy(w http.ResponseWriter, r *http.Request)
 	}
 
 	var req struct {
-		Policy *policy_engine.SubmittedPolicy `json:"policy"`
+		Policy json.RawMessage `json:"policy"`
 	}
 	if err := decodeJSONBody(newJSONMaxReader(w, r), &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "Invalid request: "+err.Error())
 		return
 	}
-	if req.Policy == nil {
+	if len(req.Policy) == 0 || string(req.Policy) == "null" {
 		writeJSONError(w, http.StatusBadRequest, "policy is required; use DELETE to clear a bucket policy")
 		return
 	}
+	submitted := policy_engine.SubmittedPolicy{Bucket: bucketName}
+	if err := json.Unmarshal(req.Policy, &submitted); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "Invalid request: "+err.Error())
+		return
+	}
 
-	if err := s.SetBucketPolicy(bucketName, &req.Policy.PolicyDocument); err != nil {
+	if err := s.SetBucketPolicy(bucketName, &submitted.PolicyDocument); err != nil {
 		writeJSONError(w, bucketPolicyErrorStatus(err), "Failed to update bucket policy: "+err.Error())
 		return
 	}

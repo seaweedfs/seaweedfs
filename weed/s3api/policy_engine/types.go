@@ -359,7 +359,12 @@ func (p *PolicyDocument) UnmarshalJSON(data []byte) error {
 // no policy has is an error in it, as in AWS: dropped like in a stored policy, a
 // misspelt Condition would leave a statement that allows more than its author
 // wrote. So is a name, a resource or an operator with which a statement never matches.
-type SubmittedPolicy struct{ PolicyDocument }
+type SubmittedPolicy struct {
+	PolicyDocument
+	// Bucket is set before decoding the policy of a bucket. In one, the names bucket and
+	// bucket/* are short for their ARNs, and become them.
+	Bucket string `json:"-"`
+}
 
 // UnmarshalJSON implements json.Unmarshaler for SubmittedPolicy
 func (p *SubmittedPolicy) UnmarshalJSON(data []byte) error {
@@ -388,12 +393,25 @@ func (p *SubmittedPolicy) UnmarshalJSON(data []byte) error {
 		}
 	}
 	for i := range doc.Statement {
+		if p.Bucket != "" {
+			doc.Statement[i].completeBucketNames(p.Bucket)
+		}
 		if err := refuseNeverMatching(&doc.Statement[i]); err != nil {
 			return fmt.Errorf("statement %d: %w", i, err)
 		}
 	}
 	p.PolicyDocument = doc
 	return nil
+}
+
+func (stmt *PolicyStatement) completeBucketNames(bucket string) {
+	for _, resources := range []*StringOrStringSlice{stmt.Resource, stmt.NotResource} {
+		for i, name := range resources.Strings() {
+			if name == bucket || name == bucket+"/*" {
+				resources.values[i] = "arn:aws:s3:::" + name
+			}
+		}
+	}
 }
 
 // refuseNeverMatching is not a part of ValidatePolicy: that is for stored policies
