@@ -44,10 +44,6 @@ const (
 	minSamePart = 4096
 )
 
-// maxCompared bounds how much of the handle's bytes a flush reads again to compare them.
-// So many that are the same leave no doubt about the rest.
-var maxCompared int64 = 16 << 20
-
 // appendStream tells where the program has what it appends. The first is where the kernel
 // takes the file to end, which is what the program finds if it asks. Each of the others
 // follows the one before, wherever the kernel or the mount puts them. The handle's lock
@@ -313,12 +309,11 @@ func (wfs *WFS) holdSame(ctx context.Context, theirs, appends []*filer_pb.FileCh
 	own := filer.NewChunkStreamReaderFromLookup(ctx, wfs.LookupFn(), appends)
 	defer own.Close()
 	a, b := make([]byte, 128<<10), make([]byte, 128<<10)
-	left := maxCompared
 	for _, c := range appends {
 		if isMd5(c.ETag) && whole[c.Offset] == (content{c.ETag, c.Size}) {
 			continue
 		}
-		for at, end := c.Offset, min(c.Offset+int64(c.Size), stop); at < end && left > 0; {
+		for at, end := c.Offset, min(c.Offset+int64(c.Size), stop); at < end; {
 			n := min(end-at, int64(len(a)))
 			if _, err := stored.ReadAt(a[:n], at); err != nil {
 				return false, fmt.Errorf("read others' at %d: %w", at, err)
@@ -332,7 +327,7 @@ func (wfs *WFS) holdSame(ctx context.Context, theirs, appends []*filer_pb.FileCh
 			if !bytes.Equal(a[:n], b[:n]) {
 				return false, nil
 			}
-			at, left = at+n, left-n
+			at += n
 		}
 	}
 	return true, nil

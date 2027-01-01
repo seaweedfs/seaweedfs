@@ -1754,22 +1754,20 @@ func TestComparesAllOfAChunk(t *testing.T) {
 	p.wants(other + file)
 }
 
-// A flush reads no more than it takes to be sure.
-func TestComparesNoMoreThanItTakes(t *testing.T) {
-	defer func(n int64) { maxCompared = n }(maxCompared)
-	maxCompared = 3000
-	file := fetched(8192)
-	for right, want := range map[int]int{2000: 16384, 4000: 8192} {
-		t.Run(fmt.Sprint(right), func(t *testing.T) {
-			s := newSharedFile(t)
-			p := s.mount(t).mustOpen()
-			p.writes(file)
-			s.put(t, 0, file[:right]+strings.Repeat("-", len(file)-right), 0, false)
-			p.mustFsync()
-			if s.size() != want {
-				t.Errorf("the file has %d bytes, want %d", s.size(), want)
-			}
-		})
+// However much a flush appends, it is compared to its end.
+func TestComparesAllOfAFlush(t *testing.T) {
+	const size = 17 << 20
+	file := fetched(size)
+	s := newSharedFile(t)
+	m := s.mount(t)
+	m.option.ChunkSizeLimit = 2 << 20
+	p := m.mustOpen()
+	p.writes(file)
+	other := file[:size-1] + "-"
+	s.put(t, 0, other, 3<<20, false)
+	p.mustFsync()
+	if got, err := s.content(); err != nil || got != other+file {
+		t.Errorf("the file has %d bytes (%v), want those of both, %d", len(got), err, 2*size)
 	}
 }
 
