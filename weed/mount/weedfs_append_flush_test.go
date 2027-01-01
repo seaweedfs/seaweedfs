@@ -478,6 +478,56 @@ func peerAppendsRecord(fake *appendFiler, fid string, rec []byte) {
 	fake.mu.Unlock()
 }
 
+// The periodic flush comes before the close. It leaves a record alone that the kernel put
+// where the file has a peer's by now, whether the peer's event is here yet or not.
+func TestPeriodicFlushKeepsThePeersRecord(t *testing.T) {
+	for name, tc := range map[string]struct {
+		open  func(t *testing.T) (*WFS, *FileHandle, *appendFiler)
+		merge bool
+	}{
+		"its event moved the base":       {open: newMovedBaseAppend},
+		"its event is not here":          {open: func(t *testing.T) (*WFS, *FileHandle, *appendFiler) { return newAppendFlush(t, true) }},
+		"its event is not here, merging": {open: func(t *testing.T) (*WFS, *FileHandle, *appendFiler) { return newAppendFlush(t, true) }, merge: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			wfs, fh, fake := tc.open(t)
+			wfs.option.ConcurrentWriteMerge = tc.merge
+			if err := fh.dirtyPages.FlushData(); err != nil {
+				t.Fatal(err)
+			}
+			there := fake.entry()
+			_ = wfs.flushFileMetadata(fh) // it may be refused
+			if got := fake.entry(); !proto.Equal(got, there) {
+				t.Fatalf("stored %v after the periodic flush, want what was there: %v", got, there)
+			}
+			if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+				t.Fatalf("close = %v, want OK", got)
+			}
+			wantFileOfThreeRecords(t, fh, fake)
+		})
+	}
+}
+
+// Without another client's records the periodic flush publishes an append as before.
+func TestPeriodicFlushPublishesAnAppendAtTheEnd(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	fake := attachAppendFiler(t, wfs)
+	inode := wfs.inodeToPath.Lookup(util.FullPath("/dir/file"), time.Now().Unix(), false, false, 0, false)
+	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, appendBaseEntry(), 4000, 0, true)
+	fh.setAuthoritativeBase(appendBaseEntry())
+	t.Cleanup(func() { wfs.ReleaseHandle(fh.fh) })
+	writeOwnRecord(t, fh)
+	if err := fh.dirtyPages.FlushData(); err != nil {
+		t.Fatal(err)
+	}
+	if err := wfs.flushFileMetadata(fh); err != nil {
+		t.Fatal(err)
+	}
+	if got := fake.entry(); len(got.Chunks) != 2 || got.Attributes.FileSize != uint64(len(firstRecord)+len(ownRecord)) {
+		t.Fatalf("stored %v after the periodic flush, want both records", got)
+	}
+}
+
 // Two of this mount's records with a peer's between them: the first written
 // at the end the kernel knew before the peer's event, the second past the
 // peer's records the event brought (a gap between the two). One flush places

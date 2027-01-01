@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -41,24 +40,6 @@ type keptAppend struct {
 	base  *filer_pb.Entry
 	first string
 	err   error
-}
-
-// keptOverBase reports whether what the handle keeps for its next append lies over the file
-// that it appends to. It does if another client made that file since the open: the kernel
-// has the records from the start of an empty one (joinCreatedFile). Published as the handle
-// has them, they would replace the other client's. The caller holds the handle's lock.
-func (fh *FileHandle) keptOverBase() bool {
-	base := fh.baseEntry.Load()
-	end, inBase := int64(filer.FileSize(base)), filer_pb.ListedFileIds(base.GetChunks())
-	over := false
-	fh.UpdateEntry(func(e *filer_pb.Entry) {
-		for _, c := range e.GetChunks() {
-			if _, found := inBase[filer_pb.FileIdOf(c)]; !found && c.Offset < end {
-				over = true
-			}
-		}
-	})
-	return over
 }
 
 // appendResending sends request until its outcome is known. kept is true when

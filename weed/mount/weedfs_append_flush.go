@@ -193,6 +193,23 @@ func (wfs *WFS) appendsTo(fh *FileHandle, base *filer_pb.Entry) bool {
 	return m.truncatedTo < 0 && !m.grew && !m.rewrote
 }
 
+// unpublishedBelow reports whether a chunk of fh that base lacks starts before end, the
+// size of the file it is to be appended to. The kernel put it at the end that it knew,
+// before another client's records or that client's file (joinCreatedFile). Published as the
+// handle has it, it would replace them. The caller holds the handle's lock.
+func (fh *FileHandle) unpublishedBelow(base *filer_pb.Entry, end uint64) bool {
+	inBase := filer_pb.ListedFileIds(base.GetChunks())
+	below := false
+	fh.UpdateEntry(func(e *filer_pb.Entry) {
+		for _, c := range e.GetChunks() {
+			if _, found := inBase[filer_pb.FileIdOf(c)]; !found && uint64(c.Offset) < end {
+				below = true
+			}
+		}
+	})
+	return below
+}
+
 // joinCreatedFile has fh, a create that was refused over a file which another
 // client has made at the name since the open, go on as an open of that file, and
 // appends what was written to it. handled is false where the refusal stands.

@@ -165,7 +165,9 @@ func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 		go fh.dirtyPages.SealData() // which waits for a free upload slot
 		return nil                  // a pass after its upload publishes it
 	}
-	if fh.appendKept != nil && fh.keptOverBase() {
+	base, appends := wfs.appendFlushBase(fh)
+	appends = appends || fh.appendKept != nil
+	if appends && fh.unpublishedBelow(base, filer.FileSize(base)) {
 		return nil // the next close or fsync has the filer append it
 	}
 
@@ -269,7 +271,7 @@ func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 	// the request sent again and again: it all shares the time a close has.
 	commit := &commitBudget{left: metadataFlushTimeout}
 	ctx, end := commit.begin(context.Background())
-	publication := &contentPublication{}
+	publication := &contentPublication{appends: appends}
 	resp, merged, err := wfs.createContentEntry(ctx, fh, request, baseSnapshot, true, publication, fold)
 	end()
 	if hole && (err == nil || publication.mayStore) {
