@@ -102,7 +102,8 @@ type Filer struct {
 	MetaAggregator                *MetaAggregator
 	Signature                     int32
 	FilerConf                     *FilerConf
-	filerConfUpdates              atomic.Int64 // counts the updates of filer.conf that were published
+	filerConfMu                   sync.Mutex // for the next one, and to publish filer.conf; not held while it is read
+	filerConfUpdates              int64      // counts what makes a filer.conf read before it outdated
 	placementOverlay              PlacementOverlay
 	RemoteStorage                 *FilerRemoteStorage
 	BuildGuardedRemoteClient      RemoteStorageClientBuilder

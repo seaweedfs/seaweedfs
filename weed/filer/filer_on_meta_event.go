@@ -212,13 +212,19 @@ func (f *Filer) reloadFilerConfiguration(entry *filer_pb.Entry) {
 		glog.Errorf("read filer conf chunks: %v", err)
 		return
 	}
-	f.filerConfUpdates.Add(1)
+	f.filerConfMu.Lock()
+	defer f.filerConfMu.Unlock()
+	f.filerConfUpdates++
 	f.publishFilerConf(fc)
 }
 
 func (f *Filer) LoadFilerConf() {
-	for {
-		updates := f.filerConfUpdates.Load()
+	// filer.conf may have changed: what another call has read of it can be outdated.
+	f.filerConfMu.Lock()
+	f.filerConfUpdates++
+	updates := f.filerConfUpdates
+	f.filerConfMu.Unlock()
+	for published := false; !published; {
 		fc := NewFilerConf()
 		err := util.Retry("loadFilerConf", func() error {
 			return fc.loadFromFiler(f)
@@ -227,11 +233,12 @@ func (f *Filer) LoadFilerConf() {
 			glog.Errorf("read filer conf: %v", err)
 			return
 		}
-		f.publishFilerConf(fc)
-		// An update meanwhile can be newer than what was read: read again.
-		if f.filerConfUpdates.Load() == updates {
-			return
+		f.filerConfMu.Lock()
+		if published = f.filerConfUpdates == updates; published {
+			f.publishFilerConf(fc)
 		}
+		updates = f.filerConfUpdates // else read again
+		f.filerConfMu.Unlock()
 	}
 }
 

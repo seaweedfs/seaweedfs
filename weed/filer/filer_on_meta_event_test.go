@@ -253,33 +253,48 @@ func TestFilerConfRulesGoWithTheFile(t *testing.T) {
 	})
 }
 
-// recreatingStore writes filer.conf again right after a lookup that missed it.
-type recreatingStore struct {
+// changingStore calls onLookup once, after a lookup and before its answer.
+type changingStore struct {
 	*stubFilerStore
-	recreate func()
+	onLookup func()
 }
 
-func (s *recreatingStore) FindEntry(ctx context.Context, p util.FullPath) (*Entry, error) {
+func (s *changingStore) FindEntry(ctx context.Context, p util.FullPath) (*Entry, error) {
 	entry, err := s.stubFilerStore.FindEntry(ctx, p)
-	if recreate := s.recreate; err != nil && recreate != nil {
-		s.recreate = nil
-		recreate()
+	if onLookup := s.onLookup; onLookup != nil {
+		s.onLookup = nil
+		onLookup()
 	}
 	return entry, err
 }
 
-func TestFilerConfWrittenWhileItsDeletionIsRead(t *testing.T) {
-	store := &recreatingStore{stubFilerStore: newStubFilerStore()}
+// The rules of filer.conf are the ones it has after a change that comes while it is read.
+func TestFilerConfChangedWhileItIsRead(t *testing.T) {
+	ctx, path := context.Background(), util.NewFullPath(DirectoryEtcSeaweedFS, FilerConfName)
+	store := &changingStore{stubFilerStore: newStubFilerStore()}
 	f := newTestFiler(t, store.stubFilerStore, nil)
 	f.Store = NewFilerStoreWrapper(store)
-	store.recreate = func() {
-		conf := &Entry{FullPath: util.NewFullPath(DirectoryEtcSeaweedFS, FilerConfName), Attr: Attr{Mode: 0644}, Content: []byte(`{"locations":[{"locationPrefix":"/data/","fsync":true}]}`)}
-		if err := f.CreateEntry(context.Background(), conf, nil, false, false, nil, false, 0); err != nil {
+	write := func() {
+		conf := &Entry{FullPath: path, Attr: Attr{Mode: 0644}, Content: []byte(`{"locations":[{"locationPrefix":"/data/","fsync":true}]}`)}
+		if err := f.CreateEntry(ctx, conf, nil, false, false, nil, false, 0); err != nil {
 			t.Error(err)
 		}
 	}
+
+	store.onLookup = write
 	f.LoadFilerConf()
 	if !f.FilerConf.MatchStorageRule("/data/file").GetFsync() {
-		t.Error("the rule of the new filer.conf is gone")
+		t.Error("the rule of a new filer.conf is gone")
+	}
+
+	store.onLookup = func() {
+		if err := f.Store.DeleteEntry(ctx, path); err != nil {
+			t.Error(err)
+		}
+		f.LoadFilerConf() // as its event does
+	}
+	f.LoadFilerConf()
+	if f.FilerConf.MatchStorageRule("/data/file").GetFsync() {
+		t.Error("the rule of a deleted filer.conf is back")
 	}
 }
