@@ -22,6 +22,10 @@ type exclusiveCreateFiler struct {
 	req  *filer_pb.CreateEntryRequest
 }
 
+func (s *exclusiveCreateFiler) LookupDirectoryEntry(context.Context, *filer_pb.LookupDirectoryEntryRequest, ...grpc.CallOption) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	return nil, filer_pb.ErrNotFound
+}
+
 func (s *exclusiveCreateFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest, _ ...grpc.CallOption) (*filer_pb.CreateEntryResponse, error) {
 	s.req = req
 	return s.resp, nil

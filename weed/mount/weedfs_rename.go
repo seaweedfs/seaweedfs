@@ -24,6 +24,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/constants"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
@@ -844,8 +845,18 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 		}
 	}
 
+	// The filer takes a directory for empty while a new file in it is only here.
+	if oldEntry.GetIsDirectory() && newEntry.GetIsDirectory() && wfs.holdsUnstoredFile(newPath) {
+		return fuse.Status(syscall.ENOTEMPTY)
+	}
+
 	if wormEnforced, _ := wfs.wormEnforcedForEntry(oldPath, oldEntry); wormEnforced {
 		return fuse.EPERM
+	}
+	if newEntry != nil {
+		if wormEnforced, _ := wfs.wormEnforcedForEntry(newPath, newEntry); wormEnforced {
+			return fuse.EPERM
+		}
 	}
 
 	// The filer refuses these. EXDEV has mv copy the file instead, which it
@@ -1179,6 +1190,8 @@ func renameRefusal(err error, request *filer_pb.StreamRenameEntryRequest) fuse.S
 		return fuse.Status(syscall.ENOTEMPTY)
 	case said(target + " is not directory"):
 		return fuse.ENOTDIR
+	case said(target + ": " + constants.ErrMsgOperationNotPermitted):
+		return fuse.EPERM // a write-once file is moved or replaced
 	}
 	return fuse.EIO
 }
@@ -1426,6 +1439,24 @@ func (wfs *WFS) deferredCreatePending(fh *FileHandle) bool {
 	}
 	defer release()
 	return fh.dirtyMetadata.Load() && !fh.isDeleted && fh.baseEntry.Load() == nil
+}
+
+// holdsUnstoredFile reports whether the filer has no entry yet for a file that
+// was made here directly in dir.
+func (wfs *WFS) holdsUnstoredFile(dir util.FullPath) bool {
+	return slices.ContainsFunc(wfs.unpublishedCreates(), func(fh *FileHandle) bool {
+		// Another client may have renamed the directory just now, and the file not followed it yet.
+		_, path := wfs.placeInDirectory(fh)
+		if path == "" {
+			path = fh.FullPath()
+		}
+		if parent, _ := path.DirAndName(); util.FullPath(parent) != dir || !wfs.deferredCreatePending(fh) {
+			return false
+		}
+		lock := wfs.fhLockTable.AcquireLock("holdsUnstoredFile", fh.fh, util.SharedLock)
+		defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
+		return !fh.nameTaken
+	})
 }
 
 func (wfs *WFS) handleRenameResponse(ctx context.Context, resp *filer_pb.StreamRenameEntryResponse, renameNewPath util.FullPath, renameNewPathLock **cluster.LiveLock) error {

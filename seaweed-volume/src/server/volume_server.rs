@@ -23,7 +23,7 @@ use axum::{
 };
 
 use crate::config::ReadMode;
-use crate::security::Guard;
+use crate::security::{Guard, remote_host};
 use crate::storage::store::Store;
 
 use super::grpc_client::OutgoingGrpcTlsConfig;
@@ -321,14 +321,14 @@ fn request_remote_addr(request: &Request) -> Option<SocketAddr> {
         .map(|info| info.0)
 }
 
-fn request_is_whitelisted(state: &VolumeServerState, request: &Request) -> bool {
+pub(crate) fn request_is_whitelisted(state: &VolumeServerState, request: &Request) -> bool {
     request_remote_addr(request)
         .map(|remote_addr| {
             state
                 .guard
                 .read()
                 .unwrap()
-                .check_whitelist(&remote_addr.to_string())
+                .check_whitelist(&remote_host(&remote_addr))
         })
         .unwrap_or(true)
 }

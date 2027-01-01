@@ -65,6 +65,7 @@ const (
 	SeaweedFSUploadHeaders           = "X-Seaweedfs-Upload-Headers" // of CreateMultipartUpload, for the policies on its parts
 	SeaweedFSExtract                 = "X-Seaweedfs-Extract"
 	SeaweedFSExtractedCount          = "X-Seaweedfs-Extracted-Count"
+	IcebergAccessDelegation          = "X-Iceberg-Access-Delegation"
 	AmzMetaSnowballAutoExtract       = "X-Amz-Meta-Snowball-Auto-Extract"
 	AmzMetaSnowballPrefix            = "X-Amz-Meta-Minio-Snowball-Prefix"
 	AmzMetaSnowballIgnoreDirs        = "X-Amz-Meta-Minio-Snowball-Ignore-Dirs"
@@ -436,6 +437,7 @@ type identityHolder struct {
 	accessKeyId      atomic.Pointer[string]
 	storedCredential atomic.Pointer[storedCredential]
 	credentialExpiry atomic.Int64
+	unsignedBody     atomic.Bool
 }
 
 // storedCredential is the stored-identity credential a request authenticated
@@ -678,6 +680,19 @@ func RecordCredentialExpiration(ctx context.Context, expiresAtUnix int64) {
 	}
 }
 
+// RecordUnsignedBody notes that the request's signature does not cover its body.
+func RecordUnsignedBody(ctx context.Context) {
+	if h, ok := ctx.Value(contextKeyIdentityHolder).(*identityHolder); ok && h != nil {
+		h.unsignedBody.Store(true)
+	}
+}
+
+// IsBodyUnsigned reports what RecordUnsignedBody noted.
+func IsBodyUnsigned(ctx context.Context) bool {
+	h, ok := ctx.Value(contextKeyIdentityHolder).(*identityHolder)
+	return ok && h != nil && h.unsignedBody.Load()
+}
+
 // CredentialExpirationFromContext returns the Unix second the request's
 // credential expires, or 0 when it has no known expiry.
 func CredentialExpirationFromContext(ctx context.Context) int64 {
@@ -782,5 +797,10 @@ func SetIdentityInContext(ctx context.Context, identity interface{}) context.Con
 // GetIdentityFromContext retrieves the full identity object from the request context
 // Returns nil if no identity is set (unauthenticated request)
 func GetIdentityFromContext(r *http.Request) interface{} {
-	return r.Context().Value(contextKeyIdentityObject)
+	return IdentityFromContext(r.Context())
+}
+
+// IdentityFromContext is GetIdentityFromContext where there is no request at hand.
+func IdentityFromContext(ctx context.Context) interface{} {
+	return ctx.Value(contextKeyIdentityObject)
 }

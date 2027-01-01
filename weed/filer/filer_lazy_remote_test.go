@@ -1977,6 +1977,7 @@ func TestMaybeLazyListFromRemote_KeepsPendingLocalChanges(t *testing.T) {
 		"hard-linked cache":              {changed, hardLinked, 100, "old-etag"},
 		"written since the sync":         {changed, writtenSinceSync, 100, "old-etag"},
 		"remote's clock ahead of ours":   {changed, cachedBeforeItsMtime, 200, "new-etag"},
+		"encrypted, remote changed":      {changed, encryptedParts(cachedRemoteEntry(nil, time.Unix(1700000050, 0).UnixNano())), 100, "old-etag"},
 		"rewritten in the remote second": {changed, rewrittenInRemoteSecond, 6, "old-etag"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -2103,4 +2104,63 @@ func TestDeleteEntryMetaAndData_RecursiveRemoteChildDeleteErrorKeepsFolder(t *te
 		require.NoError(t, findErr, "%s was deleted after its remote delete failed", p)
 	}
 	require.Empty(t, stub.removeCalls)
+}
+
+// slashingRemoteClient looks up a key with "\" as the one with "/", and lists
+// the keys it really holds.
+type slashingRemoteClient struct {
+	pathStatRemoteClient
+	listErr error
+}
+
+func (c *slashingRemoteClient) StatFile(loc *remote_pb.RemoteStorageLocation) (*filer_pb.RemoteEntry, error) {
+	if remoteEntry, found := c.objects[loc.Path]; found {
+		return remoteEntry, nil
+	}
+	return c.pathStatRemoteClient.StatFile(&remote_pb.RemoteStorageLocation{Path: strings.ReplaceAll(loc.Path, "\\", "/")})
+}
+
+func (c *slashingRemoteClient) StoresKey(loc *remote_pb.RemoteStorageLocation) (bool, error) {
+	_, found := c.objects[loc.Path]
+	return found && c.listErr == nil, c.listErr
+}
+
+func TestMaybeLazyFetchFromRemote_BackslashName(t *testing.T) {
+	newClient := func() *slashingRemoteClient {
+		return &slashingRemoteClient{pathStatRemoteClient: pathStatRemoteClient{objects: map[string]*filer_pb.RemoteEntry{
+			"/a/file.bin":   {RemoteMtime: 1700000000, RemoteSize: 1234},
+			"/a\\kept.bin":  {RemoteMtime: 1700000000, RemoteSize: 5678},
+			"/a\\sub/f.bin": {RemoteMtime: 1700000000, RemoteSize: 9},
+			"/a/sub/g.bin":  {RemoteMtime: 1700000000, RemoteSize: 10},
+		}}}
+	}
+	f, store := newPathStatFiler(t, "stub_lazy_backslash", newClient())
+	for name, size := range map[string]uint64{"a/file.bin": 1234, "a\\kept.bin": 5678, "a\\sub/f.bin": 9} {
+		entry, err := f.FindEntry(context.Background(), util.FullPath("/buckets/mybucket/"+name))
+		require.NoError(t, err, name)
+		assert.Equal(t, size, entry.FileSize, name)
+	}
+
+	const other = "/buckets/mybucket/a\\file.bin"
+	for _, ctx := range []context.Context{context.Background(), context.WithValue(context.Background(), lookupWritesContextKey{}, true)} {
+		_, err := f.FindEntry(ctx, other)
+		require.ErrorIs(t, err, filer_pb.ErrNotFound, "the object has another name")
+	}
+	assert.Nil(t, store.getEntry(other))
+
+	// the mounted folder can have a backslash in its own name
+	f.RemoteStorage.mapDirectoryToRemoteStorage("/buckets/folder", &remote_pb.RemoteStorageLocation{Name: "mystore", Bucket: "mybucket", Path: "/a\\sub"})
+	entry, err := f.FindEntry(context.Background(), "/buckets/folder/f.bin")
+	require.NoError(t, err)
+	assert.Equal(t, uint64(9), entry.FileSize)
+	_, err = f.FindEntry(context.Background(), "/buckets/folder/g.bin")
+	require.ErrorIs(t, err, filer_pb.ErrNotFound, "the object is in another folder")
+
+	unlisted := newClient()
+	unlisted.listErr = errors.New("access denied")
+	f, store = newPathStatFiler(t, "stub_lazy_backslash_unlisted", unlisted)
+	_, err = f.FindEntry(context.Background(), "/buckets/mybucket/a\\kept.bin")
+	require.ErrorIs(t, err, filer_pb.ErrNotFound, "the name of the object is unknown")
+	_, err = f.FindEntry(context.Background(), "/buckets/mybucket/a/file.bin")
+	require.NoError(t, err, "a name without a backslash needs no listing")
 }

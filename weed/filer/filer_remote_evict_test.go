@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -38,10 +39,26 @@ func remoteCachedEntry(path string, syncTsNs int64, mtime time.Time, chunks int)
 	return entry
 }
 
+// encryptedParts turns entry into an SSE-C object of two parts, 100 bytes in all.
+func encryptedParts(entry *Entry) *Entry {
+	entry.Chunks = []*filer_pb.FileChunk{
+		{FileId: "1,01637037d6", Offset: 0, Size: 70, SseType: filer_pb.SSEType_SSE_C, SseMetadata: []byte("part1")},
+		{FileId: "1,02637037d6", Offset: 70, Size: 30, SseType: filer_pb.SSEType_SSE_C, SseMetadata: []byte("part2")},
+	}
+	return entry
+}
+
 func TestIsEvictableRemoteEntry(t *testing.T) {
 	now := time.Now()
 	synced := now.Add(-time.Hour).UnixNano()
 	mtime := now.Add(-time.Hour)
+
+	manifest := remoteCachedEntry("/f", synced, mtime, 1)
+	manifest.Chunks[0].IsChunkManifest = true
+	manifest.Extended = map[string][]byte{
+		s3_constants.SeaweedFSSSES3Key:       []byte("key"),
+		s3_constants.AmzServerSideEncryption: []byte(s3_constants.SSEAlgorithmAES256),
+	}
 
 	tests := []struct {
 		name     string
@@ -60,6 +77,8 @@ func TestIsEvictableRemoteEntry(t *testing.T) {
 			now.Truncate(time.Second).Add(900*time.Millisecond).UnixNano(),
 			now.Truncate(time.Second).Add(100*time.Millisecond), 1), true},
 		{"synced and cached", remoteCachedEntry("/f", synced, mtime, 1), true},
+		{"encrypted parts", encryptedParts(remoteCachedEntry("/f", synced, mtime, 0)), false},
+		{"encrypted, chunks in a manifest", manifest, false},
 	}
 	for _, tt := range tests {
 		assert.Equal(t, tt.expected, IsEvictableRemoteEntry(tt.entry), tt.name)

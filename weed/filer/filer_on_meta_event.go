@@ -2,6 +2,9 @@ package filer
 
 import (
 	"bytes"
+	"context"
+	"errors"
+	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -15,17 +18,21 @@ func (f *Filer) onMetadataChangeEvent(event *filer_pb.SubscribeMetadataResponse)
 	f.maybeReloadNotificationWebhooks(event)
 	f.maybeReloadRemoteStorageConfigurationAndMapping(event)
 	f.onBucketEvents(event)
+	f.onSharedCollectionEvents(event)
 	f.onEmptyFolderCleanupEvents(event)
 	f.onRemoteDeletionEvents(event)
 }
 
+// onBucketEvents also gets the events that this filer reads back from its own log
+// and those of its peers, by when the name can be that of another bucket. What a
+// deleted bucket had is dropped in dropDeletedBucket and dropReplayedBucket.
 func (f *Filer) onBucketEvents(event *filer_pb.SubscribeMetadataResponse) {
 	message := event.EventNotification
 	oldDir := event.Directory
 	newDir := filer_pb.MetadataEventTargetDirectory(event)
 
 	if filer_pb.IsCreate(event) {
-		if newDir == f.DirBucketsPath && message.NewEntry.IsDirectory {
+		if newDir == f.DirBucketsPath && message.NewEntry.IsDirectory && f.hasBucket(message.NewEntry.Name) {
 			f.Store.OnBucketCreation(message.NewEntry.Name)
 		}
 	}
@@ -38,10 +45,65 @@ func (f *Filer) onBucketEvents(event *filer_pb.SubscribeMetadataResponse) {
 		if oldDir == f.DirBucketsPath && message.OldEntry.IsDirectory {
 			f.Store.OnBucketDeletion(message.OldEntry.Name)
 		}
-		if newDir == f.DirBucketsPath && message.NewEntry.IsDirectory {
+		if newDir == f.DirBucketsPath && message.NewEntry.IsDirectory && f.hasBucket(message.NewEntry.Name) {
 			f.Store.OnBucketCreation(message.NewEntry.Name)
 		}
 	}
+}
+
+func (f *Filer) hasBucket(name string) bool {
+	_, err := f.Store.FindEntry(context.Background(), util.FullPath(f.DirBucketsPath).Child(name))
+	return !errors.Is(err, filer_pb.ErrNotFound)
+}
+
+// droppedBucket returns the bucket that event deletes or renames, or "".
+func (f *Filer) droppedBucket(event *filer_pb.SubscribeMetadataResponse) string {
+	oldEntry := event.EventNotification.OldEntry
+	if event.Directory != f.DirBucketsPath || !oldEntry.GetIsDirectory() || !filer_pb.IsDelete(event) && !filer_pb.IsRename(event) {
+		return ""
+	}
+	return oldEntry.Name
+}
+
+// dropDeletedBucket is for an event of this filer, while the change that it is
+// about has the bucket locked. One that a rename replaced has what was moved there.
+func (f *Filer) dropDeletedBucket(event *filer_pb.SubscribeMetadataResponse) {
+	if bucket := f.droppedBucket(event); bucket != "" && !f.hasBucket(bucket) {
+		f.Store.DropBucket(bucket)
+	}
+}
+
+// dropReplayedBucket is for an event of a peer with a store of its own, whether or
+// not it could be replayed. What is newer than the event stays: it is in a bucket
+// that was made again.
+func (f *Filer) dropReplayedBucket(event *filer_pb.SubscribeMetadataResponse) error {
+	bucket := f.droppedBucket(event)
+	if bucket == "" || strings.HasPrefix(bucket, ".") || !f.Store.CanDropWholeBucket() {
+		return nil
+	}
+	dir := util.FullPath(f.DirBucketsPath).Child(bucket)
+	defer f.lockReplayPaths(dir, "")()
+	if f.followsBucketLog(dir) { // the log of the owner replaces the copy
+		return nil
+	}
+	ctx, mutationTsNs := WithoutRemoteFetch(context.Background()), eventMutationTsNs(event)
+	// Remote objects are for the replay to delete. One that it could not delete does
+	// not keep the bucket here.
+	message := &filer_pb.EventNotification{
+		OldEntry:           event.EventNotification.OldEntry,
+		DeleteChunks:       event.EventNotification.DeleteChunks,
+		IsFromOtherCluster: true,
+	}
+	kept, err := f.deleteReplayedFolderChildren(ctx, dir, message, mutationTsNs, event.TsNs, nil)
+	if err != nil || kept {
+		return err
+	}
+	newer, err := f.replayBlockedByLocal(ctx, dir, mutationTsNs)
+	if err != nil || newer {
+		return err
+	}
+	f.Store.DropBucket(bucket)
+	return nil
 }
 
 // onEmptyFolderCleanupEvents handles create/delete events for empty folder cleanup

@@ -3,17 +3,20 @@ package s3api
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/xml"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -227,6 +230,89 @@ func TestSignedRequestBodyIsBoundToContentMd5(t *testing.T) {
 		_, errCode := iam.reqSignatureV4Verify(req)
 		assert.Equal(t, s3err.ErrInvalidDigest, errCode)
 	})
+}
+
+// The hash in x-amz-content-sha256 holds for the body wherever the signature covers
+// the header: signature V2 always does, a presigned V4 URL when it lists it.
+func TestSignedRequestBodyIsBoundToContentSha256Header(t *testing.T) {
+	approved, swapped := deleteObjectsBody("tables/a/own.txt"), deleteObjectsBody("tables/b/victim.txt")
+	sum := sha256.Sum256(approved)
+	signedHash, emptyHash := hex.EncodeToString(sum[:]), emptySHA256
+	iam := setupTestIAMForV2Auth()
+	cred := iam.identities[0].Credentials[0]
+	presignV4 := func(signedHeaders ...string) func(req *http.Request) {
+		return func(req *http.Request) {
+			require.NoError(t, preSignV4WithHeaders(iam, req, cred.AccessKey, cred.SecretKey, 600, signedHeaders))
+		}
+	}
+	signers := map[string]func(req *http.Request){
+		"v2": func(req *http.Request) {
+			req.Header.Set("Date", time.Now().UTC().Format(http.TimeFormat))
+			req.Header.Set("Authorization", signatureV2(cred, req.Method, req.URL.Path, req.URL.Query().Encode(), req.Header))
+		},
+		"v2 presigned": func(req *http.Request) {
+			expires := strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10)
+			query := req.URL.Query()
+			query.Set("Signature", preSignatureV2(cred, req.Method, req.URL.Path, query.Encode(), req.Header, expires))
+			query.Set("AWSAccessKeyId", cred.AccessKey)
+			query.Set("Expires", expires)
+			req.URL.RawQuery = query.Encode()
+		},
+		"v4 presigned": presignV4("host", "X-Amz-Content-Sha256"),
+	}
+	send := func(sign func(*http.Request), hash, contentMd5 string, body []byte) (errCode s3err.ErrorCode, unsigned bool, err error) {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:9000/warehouse?delete", bytes.NewReader(body))
+		req = s3_constants.EnsureIdentityHolder(req)
+		if hash != "" {
+			req.Header.Set("X-Amz-Content-Sha256", hash)
+		}
+		if contentMd5 != "" {
+			req.Header.Set("Content-Md5", contentMd5)
+		}
+		sign(req)
+		_, errCode, _ = iam.authenticateRequestInternal(req)
+		unsigned = s3_constants.IsBodyUnsigned(req.Context())
+		_, err = io.ReadAll(req.Body)
+		return errCode, unsigned, err
+	}
+	for name, sign := range signers {
+		t.Run(name, func(t *testing.T) {
+			for _, hash := range []string{signedHash, base64.StdEncoding.EncodeToString(sum[:])} {
+				errCode, unsigned, err := send(sign, hash, "", approved)
+				assert.Equal(t, s3err.ErrNone, errCode)
+				assert.False(t, unsigned)
+				assert.NoError(t, err)
+
+				errCode, _, err = send(sign, hash, "", swapped)
+				assert.Equal(t, s3err.ErrNone, errCode)
+				assert.ErrorIs(t, err, errContentSha256Mismatch)
+
+				errCode, _, _ = send(sign, hash, "", nil)
+				assert.Equal(t, s3err.ErrContentSHA256Mismatch, errCode)
+			}
+			errCode, _, _ := send(sign, emptyHash, "", nil)
+			assert.Equal(t, s3err.ErrNone, errCode)
+			errCode, _, _ = send(sign, "not-a-hash", "", swapped)
+			assert.Equal(t, s3err.ErrInvalidArgument, errCode)
+
+			// Without a hash the body is open, and a Content-MD5 still counts.
+			for _, hash := range []string{"", unsignedPayload} {
+				errCode, unsigned, err := send(sign, hash, "", swapped)
+				assert.Equal(t, s3err.ErrNone, errCode, hash)
+				assert.True(t, unsigned, hash)
+				assert.NoError(t, err, hash)
+
+				_, _, err = send(sign, hash, getMD5HashBase64(approved), swapped)
+				assert.ErrorIs(t, err, errContentMd5Mismatch, hash)
+			}
+		})
+	}
+
+	// A hash that is not signed says nothing about what the signer sent.
+	errCode, unsigned, err := send(presignV4("host"), signedHash, "", swapped)
+	assert.Equal(t, s3err.ErrNone, errCode)
+	assert.True(t, unsigned)
+	assert.NoError(t, err)
 }
 
 func TestGetRequestDataReaderVerifiesPresignedPayloadHash(t *testing.T) {

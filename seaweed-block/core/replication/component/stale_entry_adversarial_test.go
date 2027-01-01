@@ -53,7 +53,7 @@ import (
 // `TestT4d3_RetryAfterReplicaAdvanced_OverScansHandledByApplyGate`).
 func TestComponent_Adversarial_StaleEntryDoesNotRegress(t *testing.T) {
 	component.RunSubstrate(t, "walstore", component.Walstore, func(t *testing.T, c *component.Cluster) {
-		c.WithReplicas(1).WithApplyGate().Start()
+		c.WithReplicas(1).WithApplyGate().WithPrimaryStorageWrap(retainWAL).Start()
 
 		// Stage 1: primary writes LBA=7=A at LSN=1, LBA=7=B at LSN=2.
 		// Walstore retains BOTH per-LSN entries in the WAL.

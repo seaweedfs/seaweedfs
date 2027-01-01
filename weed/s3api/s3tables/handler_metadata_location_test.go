@@ -75,7 +75,7 @@ func TestGetTableMetadataLocation(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "s3://"+renameTestBucket+"/ns/vectors", got.MetadataLocation)
 	assert.Equal(t, "s3://"+renameTestBucket+"/ns/vectors", got.WarehouseLocation)
-	assert.Equal(t, GetTablePath(renameTestBucket, "ns", "vectors"), CatalogRecordRoot(renameTestBucket, "", got.MetadataLocation, ""))
+	assert.Equal(t, GetTablePath(renameTestBucket, "ns", "vectors"), CatalogRecordRoot(renameTestBucket, "", FormatLance, got.MetadataLocation, ""))
 
 	// A registered file outside a /metadata/ directory: the answer is the
 	// directory the catalog itself keeps the table's files under.
@@ -89,7 +89,7 @@ func TestGetTableMetadataLocation(t *testing.T) {
 	got, err = get("reg", "")
 	require.NoError(t, err)
 	assert.Equal(t, location, got.MetadataLocation)
-	assert.Equal(t, CatalogRecordRoot(renameTestBucket, "", location, ""), TablesPath+"/"+strings.TrimPrefix(got.WarehouseLocation, "s3://"))
+	assert.Equal(t, CatalogRecordRoot(renameTestBucket, "", FormatIceberg, location, ""), TablesPath+"/"+strings.TrimPrefix(got.WarehouseLocation, "s3://"))
 
 	// A file at metadata/ directly under the bucket reduces to the bucket
 	// root, which holds every table's files; the catalog keeps such a
@@ -107,7 +107,7 @@ func TestGetTableMetadataLocation(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, rootLocation, got.MetadataLocation)
 	recordPath := GetTablePath(renameTestBucket, "metadata", "rooted")
-	assert.Equal(t, CatalogRecordRoot(renameTestBucket, recordPath, rootLocation, ""), TablesPath+"/"+strings.TrimPrefix(got.WarehouseLocation, "s3://"))
+	assert.Equal(t, CatalogRecordRoot(renameTestBucket, recordPath, FormatIceberg, rootLocation, ""), TablesPath+"/"+strings.TrimPrefix(got.WarehouseLocation, "s3://"))
 
 	_, err = get("missing", "")
 	var tableErr *S3TablesError

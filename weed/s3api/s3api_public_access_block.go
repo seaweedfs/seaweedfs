@@ -29,7 +29,7 @@ type PublicAccessBlockConfiguration struct {
 
 func parsePublicAccessBlock(data []byte) (*PublicAccessBlockConfiguration, error) {
 	var config PublicAccessBlockConfiguration
-	if err := xml.Unmarshal(data, &config); err != nil {
+	if err := unmarshalXML(data, &config); err != nil {
 		return nil, err
 	}
 	if len(config.Unknown) > 0 {

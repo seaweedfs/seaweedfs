@@ -83,6 +83,7 @@ func NewGenericCachedPolicyStore(config map[string]interface{}, filerAddressProv
 			TTL:          cacheTTL,
 			ListTTL:      listTTL,
 			MaxCacheSize: maxCacheSize,
+			NotFound:     errPolicyNotFound,
 		},
 	)
 

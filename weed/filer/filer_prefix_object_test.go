@@ -90,6 +90,55 @@ func TestPrefixObjectKeepsDirectoryAttributes(t *testing.T) {
 	assert.Equal(t, marked.Chunks, found.Chunks, "the object's data still lands")
 }
 
+// The object "dir" is not stored over the marker "dir/", which is another object. Over
+// every other directory it is, and a replicated entry is stored as its source has it.
+func TestPrefixObjectLeavesDirectoryMarker(t *testing.T) {
+	mark := map[string][]byte{s3_constants.SeaweedFSPrefixObject: []byte("true")}
+	for _, tc := range []struct {
+		name       string
+		existing   Entry
+		replicated bool
+		refused    bool
+	}{
+		{name: "empty marker", existing: Entry{Attr: Attr{Mime: s3_constants.FolderMimeType}}, refused: true},
+		{name: "marker with a body", existing: Entry{Attr: Attr{Mime: "text/plain"}, Content: []byte("body")}, refused: true},
+		{name: "replicated over a marker", existing: Entry{Attr: Attr{Mime: s3_constants.FolderMimeType}}, replicated: true},
+		{name: "plain directory"},
+		{name: "prefix object", existing: Entry{Attr: Attr{Mime: "text/plain"}, Extended: mark}},
+		{name: "promoted file without a mark", existing: Entry{Attr: Attr{Mime: "text/plain"}, Chunks: []*filer_pb.FileChunk{{FileId: "1,03", Size: 3}}}},
+		{name: "promoted inline file without a mark", existing: Entry{Attr: Attr{Mime: "text/plain", FileSize: 3}, Content: []byte("abc")}},
+		{name: "data kept only remotely", existing: Entry{Attr: Attr{Mime: "text/plain"}, Remote: &filer_pb.RemoteEntry{RemoteSize: 3}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, store := newTestFilerWithStubStore(t)
+			ctx := context.Background()
+			existing := tc.existing
+			existing.FullPath, existing.Mode = "/buckets/bkt/dir", os.ModeDir|0o755
+			require.NoError(t, store.InsertEntry(ctx, &existing))
+			object := &Entry{
+				FullPath: existing.FullPath,
+				Attr:     Attr{Mode: os.ModeDir | 0o771},
+				Chunks:   []*filer_pb.FileChunk{{FileId: "1,02", Size: 3}},
+				Extended: map[string][]byte{s3_constants.SeaweedFSPrefixObject: []byte("true")},
+			}
+
+			err := f.CreateEntry(ctx, object, nil, false, tc.replicated, nil, false, f.MaxFilenameLength)
+
+			found, findErr := store.FindEntry(ctx, existing.FullPath)
+			require.NoError(t, findErr)
+			if tc.refused {
+				require.ErrorIs(t, err, filer_pb.ErrExistingIsDirectory)
+				assert.Equal(t, tc.existing.Mime, found.Mime)
+				assert.Equal(t, tc.existing.Content, found.Content)
+				assert.Empty(t, found.Chunks)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, object.Chunks, found.Chunks)
+		})
+	}
+}
+
 // TestExpiredDirectoryIsNotDeletedOnRead pins the other half: a TTL an older build
 // left on a promoted directory must not take the keys under it with it.
 func TestExpiredDirectoryIsNotDeletedOnRead(t *testing.T) {

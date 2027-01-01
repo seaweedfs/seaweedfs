@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"log"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	csipb "github.com/container-storage-interface/spec/lib/go/csi"
@@ -23,6 +25,24 @@ const (
 	// volume context, from CreateVolume to the stage that formats the volume.
 	mkfsOptionsContextKey = "mkfsOptions"
 )
+
+// storageClassParameters are the parameters that CreateVolume reads.
+var storageClassParameters = []string{
+	"replicationFactor",
+	storageClassProtocolParameter, "protocol", "frontendProtocol",
+	storageClassNVMeTransportParameter,
+	storageClassMkfsOptionsParameter,
+	"stage2_multipath",
+}
+
+// provisionerParameters are old names of parameters that the external
+// provisioner reads. Unlike those under csi.storage.k8s.io/, it hands them on.
+var provisionerParameters = []string{
+	"csiProvisionerSecretName", "csiProvisionerSecretNamespace",
+	"csiControllerPublishSecretName", "csiControllerPublishSecretNamespace",
+	"csiNodeStageSecretName", "csiNodeStageSecretNamespace",
+	"csiNodePublishSecretName", "csiNodePublishSecretNamespace",
+}
 
 type ControllerServer struct {
 	csipb.UnimplementedControllerServer
@@ -296,6 +316,13 @@ func volumeSpecFromCreateRequest(req *csipb.CreateVolumeRequest) (VolumeSpec, er
 	}
 	if !supportsVolumeCapabilities(req.GetVolumeCapabilities()) {
 		return VolumeSpec{}, status.Error(codes.InvalidArgument, "unsupported volume capability")
+	}
+	for key := range req.GetParameters() {
+		if slices.Contains(storageClassParameters, key) || slices.Contains(provisionerParameters, key) ||
+			strings.HasPrefix(key, "csi.storage.k8s.io/") || strings.EqualFold(key, "fstype") { // the provisioner's as well
+			continue
+		}
+		return VolumeSpec{}, status.Errorf(codes.InvalidArgument, "unknown StorageClass parameter %q: there are %s", key, strings.Join(storageClassParameters, ", "))
 	}
 	rf := 1
 	if raw := req.GetParameters()["replicationFactor"]; raw != "" {

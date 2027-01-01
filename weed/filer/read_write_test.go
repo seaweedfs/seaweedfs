@@ -2,13 +2,19 @@ package filer
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"testing"
+	"testing/synctest"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // Rewriting identical inline content must not issue UpdateEntry: each one is a
@@ -127,6 +133,95 @@ func TestReadInsideFilerReadsContentBesideChunks(t *testing.T) {
 	assert.Equal(t, []byte("v1"), content)
 }
 
+// notOwnerFilerConfClient stands for a filer that sends conditional writes on to the
+// owner of the file. A refusal comes back as an error then.
+type notOwnerFilerConfClient struct{ *fakeFilerConfClient }
+
+func (c notOwnerFilerConfClient) CreateEntry(ctx context.Context, in *filer_pb.CreateEntryRequest, opts ...grpc.CallOption) (*filer_pb.CreateEntryResponse, error) {
+	resp, err := c.fakeFilerConfClient.CreateEntry(ctx, in, opts...)
+	if resp.GetErrorCode() == filer_pb.FilerError_PRECONDITION_FAILED {
+		return nil, status.Error(codes.FailedPrecondition, resp.Error)
+	}
+	return resp, err
+}
+
+func appendTo(line string) func(content []byte) ([]byte, error) {
+	return func(content []byte) ([]byte, error) { return append(content, line...), nil }
+}
+
+// What another server saves between the read and the save of a change is not lost.
+func TestUpdateInsideFilerKeepsOtherChanges(t *testing.T) {
+	ctx := context.Background()
+	for name, clientOf := range map[string]func(*fakeFilerConfClient) filer_pb.SeaweedFilerClient{
+		"owner":     func(c *fakeFilerConfClient) filer_pb.SeaweedFilerClient { return c },
+		"not owner": func(c *fakeFilerConfClient) filer_pb.SeaweedFilerClient { return notOwnerFilerConfClient{c} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			fake := newFakeFilerConfClient()
+			client, key := clientOf(fake), fake.key(DirectoryEtcSeaweedFS, "a")
+			update := func(line string) error {
+				return UpdateInsideFiler(ctx, client, DirectoryEtcSeaweedFS, "a", appendTo(line))
+			}
+
+			fake.beforeWrite = func() { assert.NoError(t, update("their first\n")) }
+			require.NoError(t, update("my first\n"))
+			assert.Equal(t, "their first\nmy first\n", string(fake.entries[key].Content), "both create the file")
+
+			fake.entries[key].Extended = map[string][]byte{"user.note": []byte("kept")}
+			fake.beforeWrite = func() { assert.NoError(t, update("their second\n")) }
+			require.NoError(t, update("my second\n"))
+			assert.Equal(t, "their first\nmy first\ntheir second\nmy second\n", string(fake.entries[key].Content), "both change it")
+			assert.Equal(t, map[string][]byte{"user.note": []byte("kept")}, fake.entries[key].Extended)
+
+			fake.beforeWrite = func() { delete(fake.entries, key) }
+			require.NoError(t, update("mine\n"))
+			assert.Equal(t, "mine\n", string(fake.entries[key].Content), "the other one deletes it")
+		})
+	}
+}
+
+func TestUpdateInsideFilerWithNothingToSave(t *testing.T) {
+	ctx := context.Background()
+	client := newFakeFilerConfClient()
+	key := client.key(DirectoryEtcSeaweedFS, "a")
+	update := func(update func(content []byte) ([]byte, error)) error {
+		return UpdateInsideFiler(ctx, client, DirectoryEtcSeaweedFS, "a", update)
+	}
+	refuse := func([]byte) ([]byte, error) { return []byte("v2"), errors.New("refused") }
+	nothing := func([]byte) ([]byte, error) { return nil, nil }
+
+	assert.EqualError(t, update(refuse), "refused")
+	require.NoError(t, update(nothing))
+	assert.Empty(t, client.entries)
+
+	require.NoError(t, update(appendTo("v1")))
+	client.beforeWrite = func() { t.Error("there is nothing to write") }
+	assert.EqualError(t, update(refuse), "refused")
+	require.NoError(t, update(nothing))
+	require.NoError(t, update(appendTo("")))
+	assert.Equal(t, "v1", string(client.entries[key].Content))
+
+	client.entries[key] = &filer_pb.Entry{Name: "a", Chunks: []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: 2 << 20}}}
+	assert.ErrorIs(t, update(appendTo("v2")), ErrDataInChunks)
+}
+
+func TestUpdateInsideFilerGivesUp(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := newFakeFilerConfClient()
+		attempts := 0
+		err := UpdateInsideFiler(t.Context(), client, DirectoryEtcSeaweedFS, "a", func(content []byte) ([]byte, error) {
+			attempts++
+			client.beforeWrite = func() {
+				client.entries[client.key(DirectoryEtcSeaweedFS, "a")] = &filer_pb.Entry{Name: "a", Content: fmt.Append(nil, attempts)}
+			}
+			return []byte("mine"), nil
+		})
+		assert.ErrorIs(t, err, filer_pb.ErrPreconditionFailed)
+		assert.Equal(t, maxChangeAttempts, attempts)
+		assert.Equal(t, fmt.Sprint(attempts), string(client.entries[client.key(DirectoryEtcSeaweedFS, "a")].Content))
+	})
+}
+
 // fakeFilerClient serves a fakeFilerConfClient as a filer_pb.FilerClient.
 type fakeFilerClient struct{ *fakeFilerConfClient }
 
@@ -151,7 +246,7 @@ func TestInsertMountMappingRefusesChunkOnlyMapping(t *testing.T) {
 
 	err := InsertMountMapping(fakeFilerClient{client}, "/buckets/new", &remote_pb.RemoteStorageLocation{Name: "s3", Bucket: "b", Path: "/"})
 	require.ErrorIs(t, err, ErrDataInChunks)
-	err = DeleteMountMapping(fakeFilerClient{client}, "/buckets/old")
+	_, err = DeleteMountMapping(fakeFilerClient{client}, "/buckets/old", &remote_pb.RemoteStorageLocation{Name: "s3", Bucket: "b", Path: "/"})
 	require.ErrorIs(t, err, ErrDataInChunks)
 	assert.Equal(t, 0, client.updateCalls)
 	assert.Equal(t, []*filer_pb.FileChunk{chunk}, client.entries[key].GetChunks())

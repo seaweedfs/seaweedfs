@@ -8,23 +8,34 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"strings"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
 )
+
+// maxVerifiedTokens is how many session tokens a TokenGenerator knows as verified.
+const maxVerifiedTokens = 4096
 
 // TokenGenerator handles token generation and validation
 type TokenGenerator struct {
 	signingKey []byte
 	issuer     string
+	// verified has the claims of the tokens that were verified last. The client of a
+	// session sends the same token with every request.
+	verified *lru.Cache[string, *STSSessionClaims]
 }
 
 // NewTokenGenerator creates a new token generator
 func NewTokenGenerator(signingKey []byte, issuer string) *TokenGenerator {
+	verified, _ := lru.New[string, *STSSessionClaims](maxVerifiedTokens) // fails for a size of 0 only
 	return &TokenGenerator{
 		signingKey: signingKey,
 		issuer:     issuer,
+		verified:   verified,
 	}
 }
 
@@ -91,8 +102,22 @@ func (t *TokenGenerator) ValidateSessionToken(tokenString string) (*SessionToken
 	}, nil
 }
 
-// ValidateJWTWithClaims validates and extracts comprehensive session claims from a JWT token
+// ValidateJWTWithClaims validates and extracts comprehensive session claims from a JWT token.
+// The signature of a token is checked once, its times at every call.
 func (t *TokenGenerator) ValidateJWTWithClaims(tokenString string) (*STSSessionClaims, error) {
+	if claims, ok := t.verified.Get(tokenString); ok && claims.IsValid() {
+		return claims.clone(), nil
+	}
+	claims, err := t.verifyJWTWithClaims(tokenString)
+	if err != nil {
+		return nil, err
+	}
+	// The token can be a part of a longer string.
+	t.verified.Add(strings.Clone(tokenString), claims.clone())
+	return claims, nil
+}
+
+func (t *TokenGenerator) verifyJWTWithClaims(tokenString string) (*STSSessionClaims, error) {
 	// 1. Parse into MapClaims to capture ALL claims including custom ones
 	token, err := jwt.Parse(tokenString, func(token *jwt.Token) (interface{}, error) {
 		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
@@ -125,17 +150,11 @@ func (t *TokenGenerator) ValidateJWTWithClaims(tokenString string) (*STSSessionC
 		return nil, fmt.Errorf("failed to unmarshal claims: %v", err)
 	}
 
-	// 3. Ensure RequestContext contains all claims for policy evaluation
-	// This preserves custom claims (like jwt:preferred_username) that are not in the struct
+	// 3. RequestContext has the claims of the provider. The other fields of the token, such as
+	// role, are those of the session: policies would take them for claims of that name.
+	claims.issuedContext = maps.Clone(claims.RequestContext)
 	if claims.RequestContext == nil {
 		claims.RequestContext = make(map[string]interface{})
-	}
-	for k, v := range mapClaims {
-		// Add valid claim values to RequestContext
-		// We don't overwrite existing RequestContext keys if they were explicitly set
-		if _, exists := claims.RequestContext[k]; !exists {
-			claims.RequestContext[k] = v
-		}
 	}
 
 	// Validate issuer

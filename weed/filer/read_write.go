@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -109,6 +110,22 @@ func SaveInsideFiler(ctx context.Context, client filer_pb.SeaweedFilerClient, di
 	}
 
 	return err
+}
+
+// UpdateInsideFiler saves what update makes of the content the filer holds inline
+// for an entry, which is empty if there is no such entry, as ChangeEntry does.
+// Nothing is saved if update returns nil.
+func UpdateInsideFiler(ctx context.Context, client filer_pb.SeaweedFilerClient, dir, name string, update func(content []byte) ([]byte, error)) error {
+	return ChangeEntry(ctx, client, dir, name, func(entry *filer_pb.Entry) error {
+		if err := checkDataInsideFiler(entry); err != nil {
+			return fmt.Errorf("read %s/%s: %w", dir, name, err)
+		}
+		content, err := update(entry.Content)
+		if err == nil && content != nil {
+			SetInlineContent(entry, content, util.Md5(content))
+		}
+		return err
+	})
 }
 
 // SetInlineContent makes content the whole of entry's data. The entry may have

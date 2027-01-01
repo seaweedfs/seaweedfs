@@ -5,13 +5,17 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
 
-	"github.com/linkedin/goavro/v2"
+	"github.com/google/uuid"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
+	"github.com/twmb/avro"
+	"github.com/twmb/avro/ocf"
 )
 
 // Some engines (ClickHouse's experimental Iceberg writes among them) commit
@@ -194,20 +198,41 @@ func annotateAvroType(node any, spec avroFieldIDs) (changed, ok bool) {
 	}
 }
 
+// plainLogicalTypes keeps values of logical types as they are stored, so that
+// they are written back unchanged.
+func plainLogicalTypes() []avro.SchemaOpt {
+	var opts []avro.SchemaOpt
+	for _, avroType := range []string{"int", "long", "bytes", "string", "fixed"} {
+		opts = append(opts, avro.CustomType{AvroType: avroType, Encode: func(v any, _ *avro.SchemaNode) (any, error) {
+			return v, nil
+		}})
+	}
+	return opts
+}
+
+// openManifestAvro opens an avro OCF file with the library iceberg-go reads
+// manifests with, so that repair and readers agree on what a file says.
+func openManifestAvro(raw []byte) (*ocf.Reader, error) {
+	return ocf.NewReader(bytes.NewReader(raw),
+		ocf.WithSchemaOpts(plainLogicalTypes()...),
+		ocf.WithDecodeOpts(avro.TaggedUnions()))
+}
+
 // transcodeManifestAvro decodes an avro OCF file, annotates its schema with
 // the given ids, applies mutate to each datum and fixMeta to the OCF metadata,
 // and re-encodes. When nothing changes, the original bytes are returned
 // unchanged.
 func transcodeManifestAvro(raw []byte, ids map[string]avroFieldIDs, mutate func(map[string]any) bool, fixMeta func(map[string][]byte) bool) ([]byte, bool, error) {
-	reader, err := goavro.NewOCFReader(bytes.NewReader(raw))
+	reader, err := openManifestAvro(raw)
 	if err != nil {
 		return nil, false, fmt.Errorf("open avro: %w", err)
 	}
-	meta := reader.MetaData()
+	defer reader.Close()
+	meta := reader.Metadata()
 
 	outMeta := make(map[string][]byte, len(meta))
 	for k, v := range meta {
-		if k == "avro.schema" || k == "avro.codec" {
+		if strings.HasPrefix(k, "avro.") { // reserved for the writer
 			continue
 		}
 		outMeta[k] = v
@@ -226,11 +251,25 @@ func transcodeManifestAvro(raw []byte, ids map[string]avroFieldIDs, mutate func(
 		return nil, false, fmt.Errorf("avro schema has fields outside the Iceberg manifest spec")
 	}
 
+	annotatedSchema, err := json.Marshal(schema)
+	if err != nil {
+		return nil, false, err
+	}
+	var buf bytes.Buffer
+	writer, err := ocf.NewWriter(&buf, reader.Schema(),
+		ocf.WithSchema(string(annotatedSchema)),
+		ocf.WithMetadata(outMeta),
+		ocf.WithCodec(ocf.DeflateCodec(-1)))
+	if err != nil {
+		return nil, false, fmt.Errorf("create avro writer: %w", err)
+	}
+
 	datumChanged := false
-	var datums []any
-	for reader.Scan() {
-		datum, err := reader.Read()
-		if err != nil {
+	for {
+		var datum any
+		if err := reader.Decode(&datum); err == io.EOF {
+			break
+		} else if err != nil {
 			return nil, false, fmt.Errorf("read avro datum: %w", err)
 		}
 		if record, isMap := datum.(map[string]any); isMap && mutate != nil {
@@ -238,37 +277,23 @@ func transcodeManifestAvro(raw []byte, ids map[string]avroFieldIDs, mutate func(
 				datumChanged = true
 			}
 		}
-		datums = append(datums, datum)
-	}
-	if err := reader.Err(); err != nil {
-		return nil, false, fmt.Errorf("scan avro: %w", err)
+		if err := writer.Encode(datum); err != nil {
+			return nil, false, fmt.Errorf("write avro datum: %w", err)
+		}
 	}
 
 	if !schemaChanged && !datumChanged && !metaChanged {
 		return raw, false, nil
 	}
-
-	annotatedSchema, err := json.Marshal(schema)
-	if err != nil {
-		return nil, false, err
-	}
-	var buf bytes.Buffer
-	writer, err := goavro.NewOCFWriter(goavro.OCFConfig{
-		W:        &buf,
-		Schema:   string(annotatedSchema),
-		MetaData: outMeta,
-	})
-	if err != nil {
-		return nil, false, fmt.Errorf("create avro writer: %w", err)
-	}
-	if err := writer.Append(datums); err != nil {
+	if err := writer.Close(); err != nil {
 		return nil, false, fmt.Errorf("write avro datums: %w", err)
 	}
 	return buf.Bytes(), true, nil
 }
 
 // manifestStore abstracts reading and writing files in a table's metadata
-// directory so the repair logic is testable without a filer.
+// directory so the repair logic is testable without a filer. saveFile creates
+// a file and never replaces one.
 type manifestStore interface {
 	loadFile(ctx context.Context, location string) ([]byte, error)
 	saveFile(ctx context.Context, location string, data []byte) error
@@ -301,20 +326,31 @@ func metadataFileName(tableLocation, location string) (string, bool) {
 
 const repairedManifestPrefix = "repaired-"
 
+// repairedLocation names the repaired copy of a file. The name is unique:
+// snapshots may point at the copies of an earlier repair of the same file.
+func repairedLocation(metadataDir, name string) string {
+	return metadataDir + repairedManifestPrefix + uuid.NewString() + "-" + name
+}
+
 // maxRepairableManifestSize bounds how much manifest data the repair path
 // buffers in memory; anything larger fails the repair and the commit
 // proceeds with the writer's original files.
 const maxRepairableManifestSize = 64 << 20
 
+// maxRepairableDecodedSize is small because repair decodes every record into a
+// map, which takes several times what CheckManifestDecodedSize counts.
+const maxRepairableDecodedSize = 32 << 20
+
 // hasFieldIDAnnotations is the cheap compliance probe: spec-compliant writers
 // annotate every manifest avro schema with field-id, and a writer that
 // annotates the manifest list annotates its manifests too.
 func hasFieldIDAnnotations(raw []byte) bool {
-	reader, err := goavro.NewOCFReader(bytes.NewReader(raw))
+	reader, err := openManifestAvro(raw)
 	if err != nil {
 		return false
 	}
-	return bytes.Contains(reader.MetaData()["avro.schema"], []byte(`"field-id"`))
+	defer reader.Close()
+	return bytes.Contains(reader.Metadata()["avro.schema"], []byte(`"field-id"`))
 }
 
 // repairManifestList loads a snapshot's manifest list and, when it needs
@@ -331,6 +367,9 @@ func repairManifestList(ctx context.Context, store manifestStore, tableLocation,
 	listBytes, err := store.loadFile(ctx, absListLocation)
 	if err != nil {
 		return listLocation, false, fmt.Errorf("load manifest list: %w", err)
+	}
+	if err := s3tables.CheckManifestDecodedSize(listBytes, maxRepairableDecodedSize); err != nil {
+		return listLocation, false, fmt.Errorf("check manifest list: %w", err)
 	}
 	if absListLocation == listLocation && hasFieldIDAnnotations(listBytes) {
 		return listLocation, false, nil
@@ -366,12 +405,12 @@ func repairManifestList(ctx context.Context, store manifestStore, tableLocation,
 		if !changed {
 			return recordChanged
 		}
-		repairedLocation := metadataDir + repairedManifestPrefix + manifestName
-		if err := store.saveFile(ctx, repairedLocation, repaired); err != nil {
-			manifestErr = fmt.Errorf("save repaired manifest %s: %w", repairedLocation, err)
+		location := repairedLocation(metadataDir, manifestName)
+		if err := store.saveFile(ctx, location, repaired); err != nil {
+			manifestErr = fmt.Errorf("save repaired manifest %s: %w", location, err)
 			return recordChanged
 		}
-		record["manifest_path"] = repairedLocation
+		record["manifest_path"] = location
 		record["manifest_length"] = int64(len(repaired))
 		return true
 	}, nil)
@@ -385,8 +424,8 @@ func repairManifestList(ctx context.Context, store manifestStore, tableLocation,
 		return listLocation, false, nil
 	}
 
-	repairedListLocation := metadataDir + repairedManifestPrefix + listName
 	if listChanged {
+		repairedListLocation := repairedLocation(metadataDir, listName)
 		if err := store.saveFile(ctx, repairedListLocation, repairedList); err != nil {
 			return listLocation, false, fmt.Errorf("save repaired manifest list: %w", err)
 		}
@@ -398,7 +437,7 @@ func repairManifestList(ctx context.Context, store manifestStore, tableLocation,
 
 // manifestContentValue reads the manifest-list entry's content field
 // (0 = data, 1 = deletes); v1 lists have no such field and default to data.
-// Union-typed values arrive from goavro as a single-branch map.
+// Union-typed values are decoded as a single-branch map.
 func manifestContentValue(record map[string]any) int {
 	value := record["content"]
 	if union, isUnion := value.(map[string]any); isUnion {
@@ -447,11 +486,15 @@ func fixManifestOCFMetadata(listContent int) func(map[string][]byte) bool {
 // data file paths inside it. listContent is the content declared by the
 // manifest-list entry referencing this manifest.
 func repairManifest(raw []byte, tableLocation string, listContent int) ([]byte, bool, error) {
-	reader, err := goavro.NewOCFReader(bytes.NewReader(raw))
+	if err := s3tables.CheckManifestDecodedSize(raw, maxRepairableDecodedSize); err != nil {
+		return nil, false, err
+	}
+	reader, err := openManifestAvro(raw)
 	if err != nil {
 		return nil, false, fmt.Errorf("open manifest avro: %w", err)
 	}
-	partitionIDs, err := partitionFieldIDsFromSpec(reader.MetaData()["partition-spec"])
+	defer reader.Close()
+	partitionIDs, err := partitionFieldIDsFromSpec(reader.Metadata()["partition-spec"])
 	if err != nil {
 		return nil, false, err
 	}
@@ -556,7 +599,7 @@ func (st *serverManifestStore) saveFile(ctx context.Context, location string, da
 	if err != nil {
 		return err
 	}
-	return st.server.saveMetadataBlob(ctx, bucket, tablePath, fileName, data, "application/avro", false, nil)
+	return st.server.saveMetadataBlob(ctx, bucket, tablePath, fileName, data, "application/avro", true, nil)
 }
 
 // repairAddSnapshotManifests is the server entry point used by the commit

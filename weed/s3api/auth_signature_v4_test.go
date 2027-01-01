@@ -64,6 +64,9 @@ func TestExtractV4AuthInfoFromHeader_S3Tables(t *testing.T) {
 			if errCode != s3err.ErrNone {
 				t.Fatalf("extractV4AuthInfoFromHeader failed: %v", errCode)
 			}
+			if errCode = hashUndeclaredPayload(req, authInfo); errCode != s3err.ErrNone {
+				t.Fatalf("hashUndeclaredPayload failed: %v", errCode)
+			}
 
 			if tt.expectAutoHash {
 				expectedHash := sha256.Sum256([]byte(tt.body))
@@ -707,6 +710,31 @@ func TestExtractSignedHeadersContentLength(t *testing.T) {
 	}
 }
 
+// Naming host again and again does not repeat the work on a long forwarded host.
+func TestExtractSignedHeadersRepeatedHost(t *testing.T) {
+	forwardedHost := strings.Repeat("a", 64<<10) + ":8333"
+	r, _ := http.NewRequest("GET", "http://bucket.domain.com/bucket/key", nil)
+	r.Header.Set("X-Forwarded-Host", forwardedHost)
+	extract := func(signedHeaders []string) func() {
+		return func() {
+			extracted, errCode := extractSignedHeaders(signedHeaders, r, "")
+			if errCode != s3err.ErrNone {
+				t.Fatalf("extractSignedHeaders failed: %v", errCode)
+			}
+			if got := getCanonicalHeaders(extracted, signV4TrimAll); got != "host:"+forwardedHost+"\n" {
+				t.Fatalf("unexpected canonical headers of %d bytes", len(got))
+			}
+		}
+	}
+
+	once := testing.AllocsPerRun(10, extract([]string{"host", "Host"}))
+	repeated := testing.AllocsPerRun(10, extract(slices.Repeat([]string{"host", "Host"}, 1000)))
+	// Each name still gets its own one-element slice.
+	if limit := once + 2*2000; repeated > limit {
+		t.Errorf("%v allocations for 2000 names of host, %v for two", repeated, once)
+	}
+}
+
 // A router that internally rewrites the request path (the Iceberg catalog
 // collapses a doubled /v1 prefix) must still verify the signature against
 // the path the client signed, which is kept in the request context.
@@ -925,6 +953,27 @@ func TestPresignedQueryHeaders(t *testing.T) {
 	r = presign(http.MethodPut, "x-amz-meta-foo=b&x-amz-meta-foo=a", nil)
 	r.Header["X-Amz-Meta-Foo"] = []string{"b", "a"}
 	assert.Equal(t, s3err.ErrNone, verify(r))
+
+	// The router has joined the lines of the header.
+	r.Header.Set("X-Amz-Meta-Foo", "b,a")
+	assert.Equal(t, s3err.ErrNone, verify(r))
+
+	r = presign(http.MethodPut, "x-amz-meta-foo=b&x-amz-meta-foo=a", nil)
+	require.Equal(t, s3err.ErrNone, verify(r))
+	assert.Equal(t, []string{"a,b"}, r.Header["X-Amz-Meta-Foo"])
+
+	// Spaces at the ends of a value do not count, also when it is verified again.
+	for query, want := range map[string]string{"x-amz-meta-foo=%20a%20": "a", "x-amz-meta-foo=%20b&x-amz-meta-foo=a%20": "b,a"} {
+		r = presign(http.MethodPut, query, nil)
+		require.Equal(t, s3err.ErrNone, verify(r), query)
+		assert.Equal(t, []string{want}, r.Header["X-Amz-Meta-Foo"], query)
+		assert.Equal(t, s3err.ErrNone, verify(r.Clone(r.Context())), query)
+	}
+
+	// A setting with several values is refused, in any case of its name.
+	for _, query := range []string{"x-amz-storage-class=STANDARD&x-amz-storage-class=GLACIER", "x-amz-tagging=a%3D1&X-Amz-Tagging=a%3D2"} {
+		assert.Equal(t, s3err.ErrInvalidRequest, verify(presign(http.MethodPut, query, nil)), query)
+	}
 
 	// Only a request that takes the query value may repeat it as a header.
 	for _, subresource := range []string{"", "renameObject&"} {

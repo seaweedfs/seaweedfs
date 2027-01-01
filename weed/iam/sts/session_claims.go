@@ -3,12 +3,22 @@ package sts
 import (
 	"crypto/sha256"
 	"encoding/base64"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
+	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
 )
+
+// UserSessionRoleName is what the session that a user assumes for itself has in its
+// principal where others have the name of their role. No role can have such a name.
+func UserSessionRoleName(userName string) string {
+	return "user~" + userName
+}
 
 // ComputeParentUser returns a stable per-identity hash derived from the OIDC
 // (sub, iss) tuple. Only the (sub, iss) pair is guaranteed stable across token
@@ -87,9 +97,15 @@ type STSSessionClaims struct {
 	IdentityProvider string `json:"idp"`      // identity_provider
 	ExternalUserId   string `json:"ext_uid"`  // external_user_id
 	ProviderIssuer   string `json:"prov_iss"` // provider_issuer
+	// FromLDAP is set for a user of an LDAP provider. The name of a provider does not
+	// tell its kind.
+	FromLDAP bool `json:"ldap,omitempty"`
 
 	// Request context (optional, for policy evaluation)
 	RequestContext map[string]interface{} `json:"req_ctx,omitempty"`
+	// issuedContext is the req_ctx of a validated token, for the next session of
+	// its user.
+	issuedContext map[string]interface{}
 
 	// Session metadata
 	AssumedAt   time.Time `json:"assumed_at"`        // when role was assumed
@@ -112,6 +128,10 @@ type STSSessionClaims struct {
 	// audit field, never a binding — enforcing those would break them.
 	BoundAccessKeyId          string `json:"bind_ak,omitempty"`
 	BoundAccessKeyFingerprint string `json:"bind_fp,omitempty"`
+
+	// BoundResource is what the session was issued for, as the minting service
+	// writes it. The session ends with it.
+	BoundResource string `json:"bind_res,omitempty"`
 }
 
 // NewSTSSessionClaims creates new STS session claims with all required information
@@ -153,30 +173,54 @@ func (c *STSSessionClaims) ToSessionInfo(credGen *CredentialGenerator) *SessionI
 		}
 	}
 
+	principal := c.Principal
+	if user := utils.ExtractUserNameFromPrincipal(c.RoleArn); user != "" {
+		// Earlier versions wrote the name of the user as if it was that of a role.
+		principal = strings.Replace(principal, ":assumed-role/"+user+"/", ":assumed-role/"+UserSessionRoleName(user)+"/", 1)
+	}
+
 	return &SessionInfo{
 		SessionId:        c.SessionId,
 		SessionName:      c.SessionName,
 		RoleArn:          c.RoleArn,
 		RoleId:           c.RoleId,
 		AssumedRoleUser:  c.AssumedRole,
-		Principal:        c.Principal,
+		Principal:        principal,
 		Policies:         c.Policies,
 		SessionPolicy:    c.SessionPolicy,
 		ExpiresAt:        expiresAt,
 		IdentityProvider: c.IdentityProvider,
 		ExternalUserId:   c.ExternalUserId,
 		ProviderIssuer:   c.ProviderIssuer,
+		FromLDAP:         c.FromLDAP,
 		RequestContext:   c.RequestContext,
+		IssuedContext:    c.issuedContext,
 		ParentUser:       c.ParentUser,
 		// The access key the session was minted for, if recorded
 		SourceAccessKeyId: c.SourceAccessKeyId,
 		// The stored credential the session is bound to, if any
 		BoundAccessKeyId:          c.BoundAccessKeyId,
 		BoundAccessKeyFingerprint: c.BoundAccessKeyFingerprint,
+		BoundResource:             c.BoundResource,
 		// Provide the Subject (sub) from registered claims
 		Subject:     c.Subject,
 		Credentials: credentials,
 	}
+}
+
+// clone returns a copy that the caller may change.
+func (c *STSSessionClaims) clone() *STSSessionClaims {
+	copied := *c
+	copied.Audience = slices.Clone(c.Audience)
+	copied.Policies = slices.Clone(c.Policies)
+	copied.RequestContext, _ = policy.CloneValue(c.RequestContext).(map[string]interface{})
+	copied.issuedContext, _ = policy.CloneValue(c.issuedContext).(map[string]interface{})
+	for _, date := range []**jwt.NumericDate{&copied.ExpiresAt, &copied.NotBefore, &copied.IssuedAt} {
+		if *date != nil {
+			*date = &jwt.NumericDate{Time: (*date).Time}
+		}
+	}
+	return &copied
 }
 
 // IsValid checks if the session claims are valid (not expired, etc.)
@@ -253,6 +297,37 @@ func (c *STSSessionClaims) WithIdentityProvider(providerName, externalUserId, pr
 func (c *STSSessionClaims) WithRequestContext(ctx map[string]interface{}) *STSSessionClaims {
 	c.RequestContext = ctx
 	return c
+}
+
+// WithOriginOf makes this the session of whoever the other one was issued to, in
+// the same role, and lets it end with the same access key.
+func (c *STSSessionClaims) WithOriginOf(session *SessionInfo) *STSSessionClaims {
+	if session.RoleId != "" {
+		c.RoleId = session.RoleId
+	}
+	c.FromLDAP = session.FromLDAP
+	return c.WithIdentityProvider(session.IdentityProvider, session.ExternalUserId, session.ProviderIssuer).
+		WithParentUser(session.ParentUser).
+		WithRequestContext(maps.Clone(session.IssuedContext)).
+		WithSourceAccessKeyId(session.SourceAccessKeyId).
+		WithBoundAccessKey(session.BoundAccessKeyId, session.BoundAccessKeyFingerprint).
+		WithBoundResource(session.BoundResource)
+}
+
+// WithBoundResource binds the session to what it is issued for.
+func (c *STSSessionClaims) WithBoundResource(resource string) *STSSessionClaims {
+	c.BoundResource = resource
+	return c
+}
+
+// WithUser makes this a session of the user that another session or an OIDC token belongs
+// to. parentUser is empty if that is not an OIDC user, whose name is its subject.
+func (c *STSSessionClaims) WithUser(name, parentUser string) *STSSessionClaims {
+	c.ExternalUserId = name
+	if parentUser == "" {
+		return c
+	}
+	return c.WithParentUser(parentUser).WithRequestContext(map[string]interface{}{"sub": name})
 }
 
 // WithMaxDuration sets the maximum session duration

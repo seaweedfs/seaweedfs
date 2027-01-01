@@ -3,7 +3,6 @@ package weed_server
 import (
 	"context"
 	"errors"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -227,10 +226,9 @@ func TestLookupSkipRemoteFetchNeverStatsTheRemote(t *testing.T) {
 // another goroutine has in flight.
 func waitForLazyFetchJoiners(t *testing.T, n int) {
 	t.Helper()
-	buf := make([]byte, 4<<20)
 	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
 		joined := 0
-		for _, g := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+		for _, g := range strings.Split(string(goroutineStacks()), "\n\n") {
 			header, _, _ := strings.Cut(g, "\n")
 			if strings.Contains(header, "[sync.WaitGroup.Wait") && strings.Contains(g, "(*Filer).maybeLazyFetchFromRemote(") {
 				joined++

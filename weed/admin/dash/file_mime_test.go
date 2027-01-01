@@ -1,6 +1,7 @@
 package dash
 
 import (
+	"mime"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -64,5 +65,14 @@ func TestResolveEntryMimeWhitespaceMimeFallsBackToFilename(t *testing.T) {
 
 	if got := ResolveEntryMime(entry); got != "application/zip" {
 		t.Fatalf("ResolveEntryMime() = %q, want %q", got, "application/zip")
+	}
+}
+
+func TestTsFilesAreVideoOutsideTheAdminPages(t *testing.T) {
+	if got := mime.TypeByExtension(".ts"); got != "video/mp2t" {
+		t.Errorf("the filer serves a .ts file as %q, want %q", got, "video/mp2t")
+	}
+	if got := ResolveEntryMime(&filer_pb.Entry{Name: "app.ts"}); got != "text/typescript" {
+		t.Errorf("ResolveEntryMime() = %q, want %q", got, "text/typescript")
 	}
 }

@@ -77,7 +77,7 @@ func createTwoFileTable(t *testing.T, client *S3TablesClient, f filerAPI, prefix
 func (tbl rowsTable) bucketARN() string { return tbl.arn[:strings.Index(tbl.arn, "/table/")] }
 
 func (tbl rowsTable) named(name string) rowsTable {
-	return rowsTable{bucket: tbl.bucket, arn: tbl.bucketARN() + "/table/ns/" + name, path: path.Join(path.Dir(tbl.path), name)}
+	return rowsTable{bucket: tbl.bucket, arn: tbl.bucketARN() + "/table/ns/" + name, path: path.Join(path.Dir(tbl.path), name), warehouse: tbl.warehouse}
 }
 
 func recordOf(t *testing.T, f filerAPI, tbl rowsTable) map[string][]byte {

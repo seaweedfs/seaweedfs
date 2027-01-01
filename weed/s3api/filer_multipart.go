@@ -28,8 +28,6 @@ import (
 	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/google/uuid"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 
 	"net/http"
 
@@ -157,6 +155,11 @@ func (s3a *S3ApiServer) createMultipartUpload(r *http.Request, input *s3.CreateM
 		if err := s3a.extractObjectLockMetadataFromRequest(r, entry); err != nil {
 			glog.Errorf("createMultipartUpload: failed to extract object lock metadata: %v", err)
 			// Don't fail the upload - this matches AWS behavior for invalid metadata
+		}
+		// Completion replaces the bucket's default with the one in force then. It is
+		// stored for a gateway of an older version, which takes what the upload has.
+		if !hasExplicitRetention(r) && len(entry.Extended[s3_constants.ExtObjectLockModeKey]) > 0 {
+			entry.Extended[s3_constants.ExtMultipartDefaultRetention] = []byte("true")
 		}
 	}); err != nil {
 		_, errorCode := handleMultipartError("create multipart upload directory", err, filerErrorToS3Error(err))
@@ -304,10 +307,18 @@ func (s3a *S3ApiServer) completeMultipartResult(r *http.Request, input *s3.Compl
 				result.VersionId = aws.String(versionId)
 			}
 		}
-		result.SetChecksum(string(entry.Extended[s3_constants.ExtChecksumAlgorithm]), string(entry.Extended[s3_constants.ExtChecksumValue]))
+		s3a.setCompletedChecksum(r, result, entry, string(entry.Extended[s3_constants.ExtChecksumAlgorithm]), string(entry.Extended[s3_constants.ExtChecksumValue]))
 		result.ChecksumType = string(entry.Extended[s3_constants.ExtChecksumType])
 	}
 	return result
+}
+
+// setCompletedChecksum reports the object's checksum. That of an SSE-C object is
+// one of its plaintext, so a request without the key succeeds but is not told it.
+func (s3a *S3ApiServer) setCompletedChecksum(r *http.Request, result *CompleteMultipartUploadResult, entry *filer_pb.Entry, headerName, value string) {
+	if s3a.checkDirectorySSEAccess(r, entry, s3a.detectPrimarySSEType(entry)) == s3err.ErrNone {
+		result.SetChecksum(headerName, value)
+	}
 }
 
 // completedObjectSSE is the encryption CompleteMultipartUpload reports, read
@@ -476,7 +487,7 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 			glog.Warningf("completeMultipartUpload: failed to list stale upload directory %s for cleanup: %v", uploadDirectory, cleanupErr)
 		}
 		if output.VersionId != nil {
-			dirName += "/" + entryName + s3_constants.VersionsFolder
+			dirName = s3a.toFilerPath(*input.Bucket, *input.Key+s3_constants.VersionsFolder)
 			entryName = s3a.getVersionFileName(*output.VersionId)
 		}
 		uploadRemoved := errors.Is(cleanupErr, filer_pb.ErrNotFound)
@@ -504,7 +515,7 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 			uploadDirRemoved:    uploadRemoved,
 		}, output, s3err.ErrNone
 	}
-	if errCode := s3a.recheckCompletionTarget(r, *input.Bucket, *input.Key, dirName, entryName); errCode != s3err.ErrNone {
+	if errCode := s3a.recheckTagConditionedPolicyWithLookup(r, *input.Bucket, *input.Key, "", string(s3_constants.ACTION_WRITE), "CompleteMultipartUploadHandler"); errCode != s3err.ErrNone {
 		return nil, nil, errCode
 	}
 
@@ -837,7 +848,8 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 
 // isUploadOnlyKey reports whether an upload entry key stays off the completed object.
 func isUploadOnlyKey(k string) bool {
-	return k == s3_constants.ExtMultipartObjectKey || k == s3_constants.ExtMultipartCommitTarget || k == s3_constants.ExtMultipartFileMode || k == s3_constants.ExtMultipartInitiator
+	return k == s3_constants.ExtMultipartObjectKey || k == s3_constants.ExtMultipartCommitTarget || k == s3_constants.ExtMultipartFileMode || k == s3_constants.ExtMultipartInitiator ||
+		k == s3_constants.ExtMultipartDefaultRetention
 }
 
 // resolveMultipartFileMode prefers the mode CreateMultipartUpload resolved, so its canned ACL applies.
@@ -926,6 +938,23 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 			glog.Errorf("completeMultipartUpload: failed to get versioning state for bucket %s: %v", *input.Bucket, vErr)
 			return s3err.ErrInternalError
 		}
+		if strings.HasSuffix(*input.Key, "/") && versioningState != s3_constants.VersioningEnabled {
+			// Only a version keeps such data under its key, see PutObjectHandler.
+			return s3err.ErrEntityTooLarge
+		}
+		// Completion creates the object, so the default in force now counts,
+		// unless the upload names a retention.
+		upload := completionState.pentry
+		if len(upload.Extended[s3_constants.ExtMultipartDefaultRetention]) > 0 {
+			delete(upload.Extended, s3_constants.ExtObjectLockModeKey)
+			delete(upload.Extended, s3_constants.ExtRetentionUntilDateKey)
+		}
+		if len(upload.Extended[s3_constants.ExtObjectLockModeKey]) == 0 && len(upload.Extended[s3_constants.ExtRetentionUntilDateKey]) == 0 {
+			if err := s3a.applyBucketDefaultRetention(*input.Bucket, upload); err != nil {
+				glog.Errorf("completeMultipartUpload: default retention for %s/%s: %v", *input.Bucket, *input.Key, err)
+				return s3err.ErrInternalError
+			}
+		}
 		// Full object key, not just entryName, so the right .versions directory is used.
 		normalizedKey := s3_constants.NormalizeObjectKey(*input.Key)
 
@@ -937,7 +966,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 			}
 			versionId := generateVersionId(useInvertedFormat)
 			versionFileName := s3a.getVersionFileName(versionId)
-			versionDir := dirName + "/" + entryName + s3_constants.VersionsFolder
+			versionDir := s3a.toFilerPath(*input.Bucket, normalizedKey+s3_constants.VersionsFolder)
 			completionState.objectDir, completionState.objectName = versionDir, versionFileName
 
 			// Capture timestamp and owner once for consistency between version entry and cache entry
@@ -1070,7 +1099,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 				ChecksumType: completionState.checksumType,
 				SSE:          s3a.completedObjectSSE(completedEntry),
 			}
-			output.SetChecksum(completionState.checksumHeaderName, completionState.checksumValue)
+			s3a.setCompletedChecksum(r, output, completedEntry, completionState.checksumHeaderName, completionState.checksumValue)
 			return s3err.ErrNone
 		}
 
@@ -1148,6 +1177,9 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 				if errors.Is(err, filer_pb.ErrEntryNameTooLong) {
 					return s3err.ErrKeyTooLongError
 				}
+				if errors.Is(err, filer_pb.ErrExistingIsDirectory) {
+					return s3err.ErrExistingObjectIsDirectory
+				}
 				// The object may be stored, and reference the manifests, unless
 				// the request was never sent. Another filer may not know it yet.
 				completionState.manifestsReferenced = !errors.Is(err, errFilerConnNotReady)
@@ -1179,7 +1211,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 				SSE:          s3a.completedObjectSSE(completedEntry),
 				// VersionId field intentionally omitted for suspended versioning
 			}
-			output.SetChecksum(completionState.checksumHeaderName, completionState.checksumValue)
+			s3a.setCompletedChecksum(r, output, completedEntry, completionState.checksumHeaderName, completionState.checksumValue)
 			return s3err.ErrNone
 		}
 
@@ -1237,6 +1269,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 			if completionState.entityWithTtl {
 				entry.Extended[s3_constants.SeaweedFSExpiresS3] = []byte("true")
 			}
+			s3a.markNotVersion(*input.Key, entry)
 			completedEntry = entry
 		}, removal, cond, "", nil)
 		if err != nil {
@@ -1251,6 +1284,9 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 			}
 			if errors.Is(err, filer_pb.ErrEntryNameTooLong) {
 				return s3err.ErrKeyTooLongError
+			}
+			if errors.Is(err, filer_pb.ErrExistingIsDirectory) {
+				return s3err.ErrExistingObjectIsDirectory
 			}
 			// The object may be stored, and reference the manifests, unless
 			// the request was never sent. Another filer may not know it yet.
@@ -1270,7 +1306,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 			ChecksumType: completionState.checksumType,
 			SSE:          s3a.completedObjectSSE(completedEntry),
 		}
-		output.SetChecksum(completionState.checksumHeaderName, completionState.checksumValue)
+		s3a.setCompletedChecksum(r, output, completedEntry, completionState.checksumHeaderName, completionState.checksumValue)
 		return s3err.ErrNone
 	}
 	var finalizeCode s3err.ErrorCode
@@ -1657,28 +1693,8 @@ func (s3a *S3ApiServer) rollbackMultipartVersion(versionDir, versionFileName str
 	return s3a.rmObject(context.Background(), versionDir, versionFileName, false, false)
 }
 
-// recheckCompletionTarget evaluates tag conditions against the entry the
-// completion replaces: a key ending in "/" commits to dirName/entryName, not to
-// the entry the key itself names. Policy resources still match the request key.
-func (s3a *S3ApiServer) recheckCompletionTarget(r *http.Request, bucket, object, dirName, entryName string) s3err.ErrorCode {
-	if (s3a.policyEngine == nil || !s3a.policyEngine.HasPolicyForBucket(bucket)) && !s3a.hasVersionFileShape(object) {
-		return s3err.ErrNone
-	}
-	committedKey := strings.TrimPrefix(dirName+"/"+entryName, s3a.bucketDir(bucket)+"/")
-	entry, err := s3a.resolveObjectEntry(bucket, committedKey, "")
-	if err != nil {
-		if errors.Is(err, filer_pb.ErrNotFound) || status.Code(err) == codes.NotFound {
-			return s3err.ErrNone
-		}
-		glog.Errorf("CompleteMultipartUploadHandler: recheck lookup for %s/%s failed: %v", bucket, committedKey, err)
-		return s3err.ErrInternalError
-	}
-	if entry == nil {
-		return s3err.ErrNone
-	}
-	return s3a.recheckPolicyWithObjectEntry(r, bucket, object, string(s3_constants.ACTION_WRITE), entry.Extended, "CompleteMultipartUploadHandler")
-}
-
+// getEntryNameAndDir splits the path of an object. For "dir/" it returns dir/dir,
+// where older gateways completed an upload of that key in a bucket without versioning.
 func (s3a *S3ApiServer) getEntryNameAndDir(input *s3.CompleteMultipartUploadInput) (string, string) {
 	entryName := path.Base(*input.Key)
 	dirName := path.Dir(*input.Key)
@@ -1818,8 +1834,8 @@ func (s3a *S3ApiServer) routedUploadDirDelete(bucket, uploadId, object string) (
 }
 
 // uploadCommitPath is the path a routed completion of object locks: the
-// object path in a versioned bucket, else the entry it writes, which for a
-// trailing-slash key lies inside the directory the key names.
+// object path in a versioned bucket, else the entry it writes. For a
+// trailing-slash key that is the one an older gateway writes.
 func (s3a *S3ApiServer) uploadCommitPath(bucket, object string) (string, error) {
 	versioningState, err := s3a.getVersioningState(bucket)
 	if err != nil {
@@ -1839,14 +1855,6 @@ func (s3a *S3ApiServer) uploadCompleted(bucket, uploadId, objectKey string) (*fi
 	if objectKey == "" {
 		return nil, nil
 	}
-	bucketDir := s3a.bucketDir(bucket)
-	name := path.Base(objectKey)
-	dir := path.Dir(objectKey)
-	if dir == "." {
-		dir = ""
-	}
-	objectDir := path.Join(bucketDir, dir)
-
 	entry, err := s3a.getObjectEntryRoutedByKey(bucket, objectKey)
 	if err != nil && !isFilerNotFound(err) {
 		return nil, err
@@ -1855,16 +1863,24 @@ func (s3a *S3ApiServer) uploadCompleted(bucket, uploadId, objectKey string) (*fi
 		return entry, nil
 	}
 
-	versions, _, err := s3a.listObjectScopedEntriesRoutedByKey(bucket, objectKey, objectDir+"/"+name+s3_constants.VersionsFolder, "", "", false, math.MaxInt32)
-	if err != nil {
-		if isFilerNotFound(err) {
-			return nil, nil
-		}
-		return nil, err
+	versionsDirs := []string{s3a.toFilerPath(bucket, objectKey+s3_constants.VersionsFolder)}
+	if strings.HasSuffix(objectKey, "/") {
+		// Older gateways stored the version of "dir/" as one of "dir/dir".
+		entryName, dirName := s3a.getEntryNameAndDir(&s3.CompleteMultipartUploadInput{Bucket: &bucket, Key: &objectKey})
+		versionsDirs = append(versionsDirs, dirName+"/"+entryName+s3_constants.VersionsFolder)
 	}
-	for _, version := range versions {
-		if string(version.Extended[s3_constants.SeaweedFSUploadId]) == uploadId {
-			return version, nil
+	for _, versionsDir := range versionsDirs {
+		versions, _, err := s3a.listObjectScopedEntriesRoutedByKey(bucket, objectKey, versionsDir, "", "", false, math.MaxInt32)
+		if err != nil {
+			if isFilerNotFound(err) {
+				continue
+			}
+			return nil, err
+		}
+		for _, version := range versions {
+			if string(version.Extended[s3_constants.SeaweedFSUploadId]) == uploadId {
+				return version, nil
+			}
 		}
 	}
 	return nil, nil
@@ -2242,7 +2258,8 @@ func (s3a *S3ApiServer) listObjectParts(input *s3.ListPartsInput) (output *ListP
 			Size:         aws.Int64(int64(filer.FileSize(entry))),
 			ETag:         aws.String(partETag),
 		}
-		if entry.Extended != nil {
+		// As in setCompletedChecksum; each part is encrypted with the key it came with.
+		if !IsSSECEncrypted(entry.Extended) || string(entry.Extended[s3_constants.AmzServerSideEncryptionCustomerKeyMD5]) == aws.StringValue(input.SSECustomerKeyMD5) {
 			part.SetChecksum(string(entry.Extended[s3_constants.ExtChecksumAlgorithm]), string(entry.Extended[s3_constants.ExtChecksumValue]))
 		}
 		output.Part = append(output.Part, part)

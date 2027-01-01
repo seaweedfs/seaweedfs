@@ -35,6 +35,10 @@ const (
 	IamConfigDirectory    = "/etc/iam"
 	IamIdentityFile       = "identity.json"
 	IamPoliciesFile       = "policies.json"
+
+	// IamPolicyMigratedKey is an extended attribute of the file of a policy, as it was made
+	// for a policy of IamPoliciesFile. Whoever writes the file after that takes it away.
+	IamPolicyMigratedKey = "Seaweed-Iam-Policy-Migrated"
 )
 
 // FilerConfVersion is stamped into every configuration this build writes.
@@ -153,6 +157,12 @@ func (fc *FilerConf) LoadFromBytes(data []byte) (err error) {
 
 func (fc *FilerConf) doLoadConf(conf *filer_pb.FilerConf) (err error) {
 	for _, location := range conf.Locations {
+		if location.LocationPrefix == "" {
+			// The trie panics on an empty key. Every filer and mount reads this
+			// file, so a rule somebody left the prefix out of would end them all.
+			glog.Errorf("%s: skip a rule without a locationPrefix: %v", FilerConfName, location)
+			continue
+		}
 		if conf.Version < 1 && location.Worm != nil && !*location.Worm {
 			location.Worm = nil
 		}
@@ -257,6 +267,18 @@ func (rules StorageRules) WormEnforced(path string, enforcedAtTsNs int64) bool {
 		return true
 	}
 	return time.Since(time.Unix(0, enforcedAtTsNs)).Seconds() < float64(rule.WormRetentionTimeSeconds)
+}
+
+// WormFrom returns the length from which on a parent of path, or path, can be
+// under a WORM rule, and false if none is.
+func (rules StorageRules) WormFrom(path string) (length int, found bool) {
+	rules.trie.MatchPrefix([]byte(path), func(_ []byte, rule *filer_pb.FilerConf_PathConf) bool {
+		if n := len(rule.LocationPrefix); rule.GetWorm() && (!found || n < length) {
+			length, found = n, true
+		}
+		return true
+	})
+	return length, found
 }
 
 // IntersectsWorm reports whether a WORM rule covers dir or anything below it.

@@ -2,12 +2,14 @@ package s3api
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"fmt"
 	"io"
 	"sync/atomic"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
@@ -105,15 +107,15 @@ func TestMultipartSSES3RealisticEndToEnd(t *testing.T) {
 		}
 	}
 
-	fetch := func(c *filer_pb.FileChunk) (io.ReadCloser, error) {
-		data, ok := chunkData[c.GetFileIdString()]
+	fetch := func(c *filer.ChunkView) (io.ReadCloser, error) {
+		data, ok := chunkData[c.FileId]
 		if !ok {
-			return nil, fmt.Errorf("unexpected chunk %s", c.GetFileIdString())
+			return nil, fmt.Errorf("unexpected chunk %s", c.FileId)
 		}
 		return io.NopCloser(bytes.NewReader(data)), nil
 	}
 
-	reader, err := buildMultipartSSES3Reader(chunks, keyManager, fetch)
+	reader, err := buildMultipartSSES3Reader(context.Background(), chunks, 0, int64(filer.TotalSize(chunks)), keyManager, fetch)
 	if err != nil {
 		t.Fatalf("buildMultipartSSES3Reader: %v", err)
 	}
@@ -208,19 +210,19 @@ func TestBuildMultipartSSES3Reader_LazyChunkFetch(t *testing.T) {
 	var liveCount int64 // currently open
 	var maxLive int64
 
-	fetch := func(c *filer_pb.FileChunk) (io.ReadCloser, error) {
+	fetch := func(c *filer.ChunkView) (io.ReadCloser, error) {
 		atomic.AddInt64(&openCount, 1)
 		if live := atomic.AddInt64(&liveCount, 1); live > atomic.LoadInt64(&maxLive) {
 			atomic.StoreInt64(&maxLive, live)
 		}
-		data, ok := chunkData[c.GetFileIdString()]
+		data, ok := chunkData[c.FileId]
 		if !ok {
-			return nil, fmt.Errorf("unexpected chunk %s", c.GetFileIdString())
+			return nil, fmt.Errorf("unexpected chunk %s", c.FileId)
 		}
 		return &liveTrackingReadCloser{Reader: bytes.NewReader(data), live: &liveCount}, nil
 	}
 
-	reader, err := buildMultipartSSES3Reader(chunks, keyManager, fetch)
+	reader, err := buildMultipartSSES3Reader(context.Background(), chunks, 0, int64(filer.TotalSize(chunks)), keyManager, fetch)
 	if err != nil {
 		t.Fatalf("buildMultipartSSES3Reader: %v", err)
 	}

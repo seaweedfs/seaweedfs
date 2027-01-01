@@ -757,9 +757,11 @@ func (x *Forgotten) GetPath() string {
 }
 
 type OpenFh struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Fh            uint64                 `protobuf:"varint,1,opt,name=fh,proto3" json:"fh,omitempty"`
-	Append        bool                   `protobuf:"varint,2,opt,name=append,proto3" json:"append,omitempty"`
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	Fh     uint64                 `protobuf:"varint,1,opt,name=fh,proto3" json:"fh,omitempty"`
+	Append bool                   `protobuf:"varint,2,opt,name=append,proto3" json:"append,omitempty"`
+	// the next close or fsync is to report that an append gave bytes up
+	AppendLost    bool `protobuf:"varint,3,opt,name=append_lost,json=appendLost,proto3" json:"append_lost,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -804,6 +806,13 @@ func (x *OpenFh) GetFh() uint64 {
 func (x *OpenFh) GetAppend() bool {
 	if x != nil {
 		return x.Append
+	}
+	return false
+}
+
+func (x *OpenFh) GetAppendLost() bool {
+	if x != nil {
+		return x.AppendLost
 	}
 	return false
 }
@@ -2005,10 +2014,12 @@ const file_mount_handover_proto_rawDesc = "" +
 	"\x05inode\x18\x02 \x01(\x04R\x05inode\"5\n" +
 	"\tForgotten\x12\x14\n" +
 	"\x05inode\x18\x01 \x01(\x04R\x05inode\x12\x12\n" +
-	"\x04path\x18\x02 \x01(\tR\x04path\"0\n" +
+	"\x04path\x18\x02 \x01(\tR\x04path\"Q\n" +
 	"\x06OpenFh\x12\x0e\n" +
 	"\x02fh\x18\x01 \x01(\x04R\x02fh\x12\x16\n" +
-	"\x06append\x18\x02 \x01(\bR\x06append\"G\n" +
+	"\x06append\x18\x02 \x01(\bR\x06append\x12\x1f\n" +
+	"\vappend_lost\x18\x03 \x01(\bR\n" +
+	"appendLost\"G\n" +
 	"\bBaseMark\x12!\n" +
 	"\ftruncated_to\x18\x01 \x01(\x03R\vtruncatedTo\x12\x18\n" +
 	"\arewrote\x18\x02 \x01(\bR\arewrote\"\xd8\x06\n" +

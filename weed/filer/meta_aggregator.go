@@ -1186,10 +1186,15 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 		var counter int64
 		var synced bool
 		maybeReplicateMetadataChange = func(event *filer_pb.SubscribeMetadataResponse, peerTsNs int64, handOn handOnFunc) error {
-			if err := replicateMetadataChange(f, peer, event, handOn, stopChan); err != nil {
-				if errors.Is(err, errPeerSubscriptionStopped) {
-					return err
-				}
+			err := replicateMetadataChange(f, peer, event, handOn, stopChan)
+			if errors.Is(err, errPeerSubscriptionStopped) {
+				return err
+			}
+			if dropErr := util.Retry("drop deleted bucket", func() error { return f.dropReplayedBucket(event) }); dropErr != nil {
+				glog.Errorf("drop %s/%s, which %s deleted: %v", event.Directory, event.EventNotification.OldEntry.GetName(), peer, dropErr)
+				err = dropErr
+			}
+			if err != nil {
 				// A failed event becomes a barrier the persisted offset and
 				// the reconnect resume point cannot pass, while the stream
 				// keeps flowing: blocking on an event that can never replay
@@ -1240,6 +1245,9 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 		var tsNs int64
 		var handOn handOnFunc
 		if maybeReplicateMetadataChange == nil {
+			if peer != self {
+				ma.noteFileDelete(peer, event)
+			}
 			tsNs, err = ma.addPeerEvent(event, data)
 		} else {
 			var late bool
@@ -1484,7 +1492,7 @@ func (ma *MetaAggregator) traversePeerMetadata(ctx context.Context, f *Filer, pe
 			if recvErr != nil {
 				return fmt.Errorf("traverse bfs metadata recv: %w", recvErr)
 			}
-			if resp.Entry == nil {
+			if resp.Entry == nil || !resp.Entry.IsCleanlyPlaced(resp.Directory) {
 				continue
 			}
 			entry := FromPbEntry(resp.Directory, resp.Entry)
