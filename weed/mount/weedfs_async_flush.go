@@ -43,6 +43,9 @@ func (wfs *WFS) processAsyncFlushItem(item *asyncFlushItem) {
 		wfs.pendingAsyncFlushMu.Lock()
 		delete(wfs.pendingAsyncFlush, item.fh.inode)
 		wfs.pendingAsyncFlushMu.Unlock()
+		if item.fh.kernelInodeOld.Load() {
+			go wfs.renewKernelInode(item.fh.inode, item.fh.lastKnownPath())
+		}
 	}()
 	wfs.completeAsyncFlush(item.fh)
 }

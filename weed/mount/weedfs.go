@@ -1504,6 +1504,9 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 			} else if !handled {
 				wfs.refreshKernelAttr(inode, kernelAttrOf(entry))
 			}
+			if wfs.option.WritebackCache {
+				wfs.renewKernelInode(inode, invalidation.Path)
+			}
 		}
 	}
 	laterDirectory := false
@@ -1687,6 +1690,33 @@ func (wfs *WFS) invalidateKernelEntry(path util.FullPath) {
 func (wfs *WFS) invalidateKernelEntrySoon(path util.FullPath) {
 	if wfs.fuseServer != nil {
 		go wfs.invalidateKernelEntry(path)
+	}
+}
+
+// renewKernelInode has the kernel look a file up again that a peer changed. With
+// writeback caching it goes on with the size and the times that it has for an
+// inode, whatever it is told: of a file that is longer by now it reads the first
+// part only, and it appends over what the peer wrote. It lets go of the inode with
+// the names of the file, but not while the file is open, when a lookup would only
+// give a name back to the same inode: they go once it is closed and stored. path is
+// the one that the file has here if the kernel has forgotten the inode since.
+func (wfs *WFS) renewKernelInode(inode uint64, path util.FullPath) {
+	for {
+		fh, open := wfs.fhMap.FindFileHandle(inode)
+		if !open {
+			break
+		}
+		fh.kernelInodeOld.Store(true)
+		if still, _ := wfs.fhMap.FindFileHandle(inode); still == fh {
+			return // the end of the handle finds the mark
+		}
+	}
+	names := wfs.inodeToPath.GetAllPaths(inode)
+	if path != "" && !slices.Contains(names, path) {
+		names = append(names, path)
+	}
+	for _, name := range names {
+		wfs.invalidateKernelEntry(name)
 	}
 }
 

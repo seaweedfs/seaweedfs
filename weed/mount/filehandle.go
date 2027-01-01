@@ -56,6 +56,9 @@ type FileHandle struct {
 	// kernelSizeReply numbers the last attribute reply kernelSize accounts for,
 	// under openMtimeMu.
 	kernelSizeReply uint64
+	// kernelInodeOld: a peer changed the file while it was open here, and the
+	// kernel is to look it up again once it is closed, see renewKernelInode.
+	kernelInodeOld atomic.Bool
 	// formerEnd is the page the kernel is to drop before it is told that
 	// another client made the file longer.
 	formerEnd formerEnd
