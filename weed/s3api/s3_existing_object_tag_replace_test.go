@@ -223,3 +223,30 @@ func TestGovernanceBypassHonorsExistingObjectTagDeny(t *testing.T) {
 		})
 	}
 }
+
+// An upload ignores a versionId in its query, so the tags of that version must
+// not stand in for those of the object it replaces.
+func TestUploadDecidedOnTagsOfTheObjectItReplaces(t *testing.T) {
+	s3a, filer, _ := routedNotificationServer(t, s3_constants.VersioningEnabled)
+	var ids []string
+	for range 2 {
+		ids = append(ids, putAsTagDenyWriter(t, s3a, "k"))
+	}
+	tag := s3_constants.AmzObjectTaggingPrefix + "protected"
+	filer.setExtended("/buckets/b/k.versions/v_"+ids[1], map[string]string{tag: "true"})
+	for _, tc := range []struct {
+		method, query string
+		want          string
+	}{
+		{http.MethodPut, "", "true"},
+		{http.MethodPut, "versionId=" + ids[0], "true"},
+		{http.MethodPut, "tagging&versionId=" + ids[0], ""},
+		{http.MethodGet, "versionId=" + ids[0], ""},
+		{http.MethodHead, "versionId=" + ids[0], ""},
+		{http.MethodDelete, "versionId=" + ids[0], ""},
+	} {
+		extended, found := s3a.objectEntryForPolicy(objectRequest(tc.method, "k", tc.query, ""), "b", "k")
+		require.True(t, found)
+		require.Equal(t, tc.want, string(extended[tag]), "%s ?%s", tc.method, tc.query)
+	}
+}
