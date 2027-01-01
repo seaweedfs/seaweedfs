@@ -499,6 +499,7 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 			if s3ApiServer.iam.credentialManager != nil {
 				iamManager.SetUserStore(s3ApiServer.iam.credentialManager)
 			}
+			iamManager.SetFilerClient(s3ApiServer.withFilerClient)
 			glog.V(1).Infof("IAM Manager loaded, creating integration")
 			// Create S3 IAM integration with the loaded IAM manager
 			// filerAddress not actually used, just for backward compatibility
@@ -963,7 +964,7 @@ func (s3a *S3ApiServer) lookupVersionFile(bucket, key string) (*filer_pb.Entry, 
 // synthesized method, resolving the entry the way the read path does (versions
 // included) so s3:ExistingObjectTag conditions see the object's real tags.
 // Unlike the deny-side rechecks, an indeterminate result does not grant: the
-// caller reports the original verdict either way, so only a statement that
+// caller reports the original verdict (see recheckedErrorCode), so only a statement that
 // matches with tags in hand can turn a deny into an allow, and a missed lookup
 // never widens access or reveals whether the key exists.
 func (s3a *S3ApiServer) recheckPolicyForKeyWithLookup(r *http.Request, method, bucket, object, versionId, action, handlerName string) s3err.ErrorCode {
@@ -994,10 +995,19 @@ func (s3a *S3ApiServer) recheckPolicyForKeyWithLookup(r *http.Request, method, b
 	// A bucket-policy Allow never overrides an explicit Deny in the caller's
 	// own attached or session policies — the first phase applied that veto,
 	// so the tag-aware recheck must too.
-	if s3a.iam != nil && s3a.iam.isActionExplicitlyDeniedByApplicablePolicies(keyReq, identity, Action(action), bucket, object) {
-		return s3err.ErrAccessDenied
+	if s3a.iam != nil {
+		return s3a.iam.explicitDenyByApplicablePolicies(keyReq, identity, Action(action), bucket, object)
 	}
 	return s3err.ErrNone
+}
+
+// recheckedErrorCode is the answer to a request that was refused with errCode before its
+// recheck: the recheck can allow it or fail, and its refusal leaves errCode as it is.
+func recheckedErrorCode(errCode, recheck s3err.ErrorCode) s3err.ErrorCode {
+	if recheck == s3err.ErrNone || recheck == s3err.ErrInternalError {
+		return recheck
+	}
+	return errCode
 }
 
 // classifyDomainNames classifies domains into path-style and virtual-host style domains.

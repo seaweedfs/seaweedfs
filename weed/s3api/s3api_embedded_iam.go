@@ -3419,10 +3419,7 @@ func (iam *IdentityAccessManagement) authorizeIamActionOn(r *http.Request, ident
 	// A session caller's name is a federated subject or session id, not the
 	// local user of the same name.
 	if !iam.selfServiceRequiresGrant && iamRequiresAdminForOthers(action) && !hasSessionToken(r) && targetUserName == identity.Name {
-		if iam.isActionExplicitlyDeniedByApplicablePolicies(r, identity, Action("iam:"+action), fmt.Sprintf("arn:aws:iam:::user/%s", identity.Name), "") {
-			return s3err.ErrAccessDenied
-		}
-		return s3err.ErrNone
+		return iam.explicitDenyByApplicablePolicies(r, identity, Action("iam:"+action), fmt.Sprintf("arn:aws:iam:::user/%s", identity.Name), "")
 	}
 	return iam.verifyActionBeyondS3(r, identity, Action("iam:"+action), resource)
 }

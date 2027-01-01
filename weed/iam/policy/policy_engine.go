@@ -537,11 +537,23 @@ func (e *PolicyEngine) SetRuntimePolicies(policies map[string]*PolicyDocument) {
 	}
 }
 
+// SetFilerClient makes a filer policy store use the connections of this server, which
+// move on to another filer when one is down.
+func (e *PolicyEngine) SetFilerClient(client WithFilerClientFunc) {
+	store := e.store
+	if cached, ok := store.(*GenericCachedPolicyStore); ok {
+		store = cached.adapter.store
+	}
+	if filerStore, ok := store.(*FilerPolicyStore); ok {
+		filerStore.filerClient = client
+	}
+}
+
 func (e *PolicyEngine) lookupPolicy(ctx context.Context, runtime *map[string]*PolicyDocument, filerAddress string, name string) (*PolicyDocument, error) {
 	if runtime != nil {
 		if document, found := (*runtime)[name]; found {
 			if document == nil {
-				return nil, fmt.Errorf("policy %s of the config file cannot be used", name)
+				return nil, fmt.Errorf("%w: %s is not in the config file any more, or cannot be used", errPolicyNotFound, name)
 			}
 			return copyPolicyDocument(document), nil
 		}
@@ -635,8 +647,13 @@ func (e *PolicyEngine) Evaluate(ctx context.Context, filerAddress string, evalCt
 	runtime := e.runtimePolicies.Load()
 	for _, policyName := range policyNames {
 		policy, err := e.lookupPolicy(ctx, runtime, filerAddress, policyName)
+		if policyName == "" || errors.Is(err, errPolicyNotFound) {
+			glog.V(3).Infof("skipping policy %q: it does not exist", policyName)
+			continue
+		}
 		if err != nil {
-			continue // Skip policies that can't be loaded
+			// It can be the one that denies.
+			return nil, fmt.Errorf("%w: %s: %w", ErrPolicyNotLoaded, policyName, err)
 		}
 		evaluate(policyName, policy)
 	}

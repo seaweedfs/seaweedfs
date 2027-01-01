@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"sync/atomic"
 	"testing"
 
 	"github.com/aws/aws-sdk-go/service/iam"
@@ -57,8 +58,12 @@ func newConfigPolicyTest(t *testing.T, config, iamConfig string) *configPolicyTe
 	}
 	access := NewIdentityAccessManagementWithStore(option, nil, "memory")
 	t.Cleanup(access.Shutdown)
-	mgr, err := loadIAMManagerFromConfig(option.IamConfig, func() string { return "" }, func() string { return "test-signing-key-32-characters!!" })
+	var filerAddress atomic.Value // a retry of the load reads it in the background
+	filerAddress.Store("")
+	mgr, err := loadIAMManagerFromConfig(option.IamConfig, func() string { return filerAddress.Load().(string) }, func() string { return "test-signing-key-32-characters!!" })
 	require.NoError(t, err)
+	filerAddress.Store("filer:8888")
+	mgr.SetFilerClient((&policyFiler{}).withFilerClient)
 	access.SetIAMIntegration(NewS3IAMIntegration(mgr, ""))
 	return &configPolicyTest{t, option, access, mgr, NewEmbeddedIamApi(access.credentialManager, access, false)}
 }
