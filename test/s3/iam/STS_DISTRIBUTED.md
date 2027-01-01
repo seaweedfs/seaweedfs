@@ -333,7 +333,8 @@ Custom claims are always exposed under the `oidc:` prefix, so a trust policy mus
 ```
 
 A multi-valued claim (such as a `roles` array) matches when any of its values equals
-the condition value. The same `oidc:` keys can be interpolated into policy resources,
+the condition value. Numbers and booleans are compared as text, a whole number with all of
+its digits: write it in quotes, since a number without them keeps about 15 digits. The same `oidc:` keys can be interpolated into policy resources,
 e.g. `arn:aws:s3:::bucket/${oidc:sub}/*`.
 
 ### roleMapping vs. trust policy

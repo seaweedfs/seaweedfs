@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net"
 	"regexp"
 	"slices"
@@ -1412,12 +1413,27 @@ func (e *PolicyEngine) EvaluateStringCondition(block map[string]interface{}, eva
 	})
 }
 
+// isRoundedIn reports whether a policy has the value as a number that lost digits: one without
+// quotes is a float64, and is stored as one.
+func isRoundedIn(value string, expectedValues interface{}) bool {
+	const exactBelow = 1 << 53
+	return slices.ContainsFunc(conditionItems(expectedValues), func(expected interface{}) bool {
+		number, ok := expected.(float64)
+		if !ok || math.Abs(number) < exactBelow {
+			return false
+		}
+		parsed, err := strconv.ParseFloat(value, 64)
+		return err == nil && parsed == number
+	})
+}
+
 func evaluateStrings(block map[string]interface{}, evalCtx *EvaluationContext, shouldMatch, forAllValues bool, matches func(expected, value string) bool) bool {
 	for key, expectedValues := range block {
 		contextValue, _ := evalCtx.contextValue(key)
 		expected := conditionStrings(expectedValues)
 		if !valuesSatisfy(conditionStrings(contextValue), forAllValues, func(value string) bool {
-			return shouldMatch == slices.ContainsFunc(expected, func(pattern string) bool { return matches(pattern, value) })
+			return shouldMatch == (slices.ContainsFunc(expected, func(pattern string) bool { return matches(pattern, value) }) ||
+				isRoundedIn(value, expectedValues))
 		}) {
 			return false
 		}
