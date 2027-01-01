@@ -51,6 +51,16 @@ func (h *S3TablesHandler) handleCreateTableBucket(w http.ResponseWriter, r *http
 		h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, "not authorized to create table buckets")
 		return NewAuthError("CreateTableBucket", principal, "not authorized to create table buckets")
 	}
+	// Static actions and a group's policies do not lead to the IAM path below.
+	if identityPolicyDenies("CreateTableBucket", h.generateTableBucketARN(principal, req.Name), &PolicyContext{
+		TableBucketName: req.Name,
+		RequestTags:     req.Tags,
+		TagKeys:         mapKeys(req.Tags),
+		IdentityPolicy:  h.identityPolicyFor(r),
+	}) {
+		h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, "not authorized to create table buckets")
+		return NewAuthError("CreateTableBucket", principal, "not authorized to create table buckets")
+	}
 	useIAM := h.shouldUseIAM(r, identityActions, identityPolicyNames)
 	useLegacy := !useIAM
 	if useIAM {
