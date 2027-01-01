@@ -113,6 +113,9 @@ func (s *IamGrpcServer) PutConfiguration(ctx context.Context, req *iam_pb.PutCon
 
 	err := s.credentialManager.SaveConfiguration(ctx, req.Configuration)
 	if err != nil {
+		if errors.Is(err, credential.ErrAccessKeyInUse) {
+			return nil, status.Error(codes.AlreadyExists, err.Error())
+		}
 		glog.Errorf("Failed to save configuration: %v", err)
 		return nil, err
 	}
@@ -190,6 +193,9 @@ func (s *IamGrpcServer) CreateUser(ctx context.Context, req *iam_pb.CreateUserRe
 		}
 		if errors.Is(err, credential.ErrInvalidName) {
 			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+		if errors.Is(err, credential.ErrAccessKeyInUse) {
+			return nil, status.Error(codes.AlreadyExists, err.Error())
 		}
 		glog.Errorf("Failed to create user %s: %v", req.Identity.Name, err)
 		return nil, status.Errorf(codes.Internal, "failed to create user: %v", err)
@@ -277,6 +283,9 @@ func (s *IamGrpcServer) UpdateUser(ctx context.Context, req *iam_pb.UpdateUserRe
 		}
 		if errors.Is(err, credential.ErrInvalidName) {
 			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+		if errors.Is(err, credential.ErrAccessKeyInUse) {
+			return nil, status.Error(codes.AlreadyExists, err.Error())
 		}
 		glog.Errorf("Failed to update user %s: %v", req.Username, err)
 		return nil, status.Errorf(codes.Internal, "failed to update user: %v", err)
@@ -433,6 +442,9 @@ func (s *IamGrpcServer) CreateAccessKey(ctx context.Context, req *iam_pb.CreateA
 	if err != nil {
 		if err == credential.ErrUserNotFound {
 			return nil, status.Errorf(codes.NotFound, "user %s not found", req.Username)
+		}
+		if errors.Is(err, credential.ErrAccessKeyInUse) {
+			return nil, status.Error(codes.AlreadyExists, err.Error())
 		}
 		glog.Errorf("Failed to create access key for user %s: %v", req.Username, err)
 		return nil, status.Errorf(codes.Internal, "failed to create access key: %v", err)
@@ -674,6 +686,9 @@ func (s *IamGrpcServer) CreateServiceAccount(ctx context.Context, req *iam_pb.Cr
 
 	err := s.credentialManager.CreateServiceAccount(ctx, req.ServiceAccount)
 	if err != nil {
+		if errors.Is(err, credential.ErrAccessKeyInUse) {
+			return nil, status.Error(codes.AlreadyExists, err.Error())
+		}
 		glog.Errorf("Failed to create service account %s: %v", req.ServiceAccount.Id, err)
 		return nil, status.Errorf(codes.Internal, "failed to create service account: %v", err)
 	}
@@ -696,6 +711,9 @@ func (s *IamGrpcServer) UpdateServiceAccount(ctx context.Context, req *iam_pb.Up
 
 	err := s.credentialManager.UpdateServiceAccount(ctx, req.Id, req.ServiceAccount)
 	if err != nil {
+		if errors.Is(err, credential.ErrAccessKeyInUse) {
+			return nil, status.Error(codes.AlreadyExists, err.Error())
+		}
 		glog.Errorf("Failed to update service account %s: %v", req.Id, err)
 		return nil, status.Errorf(codes.Internal, "failed to update service account: %v", err)
 	}
