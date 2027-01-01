@@ -496,8 +496,8 @@ func (e *PolicyEngine) SetRuntimePolicies(policies map[string]*PolicyDocument) {
 	}
 }
 
-func (e *PolicyEngine) lookupPolicy(ctx context.Context, filerAddress string, name string) (*PolicyDocument, error) {
-	if runtime := e.runtimePolicies.Load(); runtime != nil {
+func (e *PolicyEngine) lookupPolicy(ctx context.Context, runtime *map[string]*PolicyDocument, filerAddress string, name string) (*PolicyDocument, error) {
+	if runtime != nil {
 		if document, found := (*runtime)[name]; found {
 			return copyPolicyDocument(document), nil
 		}
@@ -516,7 +516,7 @@ func (e *PolicyEngine) GetPolicy(ctx context.Context, filerAddress string, name 
 		return nil, fmt.Errorf("policy name cannot be empty")
 	}
 
-	return e.lookupPolicy(ctx, filerAddress, name)
+	return e.lookupPolicy(ctx, e.runtimePolicies.Load(), filerAddress, name)
 }
 
 // DeletePolicy removes a policy from the configured store.
@@ -587,9 +587,10 @@ func (e *PolicyEngine) Evaluate(ctx context.Context, filerAddress string, evalCt
 		}
 	}
 
-	// Evaluate each policy
+	// Evaluate each policy, all of them as of the same SetRuntimePolicies
+	runtime := e.runtimePolicies.Load()
 	for _, policyName := range policyNames {
-		policy, err := e.lookupPolicy(ctx, filerAddress, policyName)
+		policy, err := e.lookupPolicy(ctx, runtime, filerAddress, policyName)
 		if err != nil {
 			continue // Skip policies that can't be loaded
 		}
