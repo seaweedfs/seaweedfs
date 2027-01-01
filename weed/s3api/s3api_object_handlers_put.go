@@ -617,17 +617,16 @@ func (s3a *S3ApiServer) putDirectoryMarker(r *http.Request, bucket, object strin
 
 	// Read any content through dataReader (handles chunked encoding properly),
 	// never more than a marker holds plus the byte that proves it too large.
-	var dirContent []byte
-	if r.ContentLength != 0 {
-		var readErr error
-		dirContent, readErr = io.ReadAll(io.LimitReader(dataReader, maxDirectoryMarkerContentSize+1))
-		if readErr != nil {
-			glog.Errorf("PutObjectHandler: failed to read directory marker content %s/%s: %v", bucket, object, readErr)
-			return "", mapChunkedUploadErrorToS3Error(r.Context(), readErr), SSEResponseMetadata{}
+	dirContent, readErr := io.ReadAll(io.LimitReader(dataReader, maxDirectoryMarkerContentSize+1))
+	if readErr != nil {
+		glog.Errorf("PutObjectHandler: failed to read directory marker content %s/%s: %v", bucket, object, readErr)
+		if errors.Is(readErr, io.ErrUnexpectedEOF) {
+			readErr = operation.ErrTruncatedBody // as the chunked upload of an object names it
 		}
-		if len(dirContent) > maxDirectoryMarkerContentSize {
-			return "", s3err.ErrEntityTooLarge, SSEResponseMetadata{}
-		}
+		return "", mapChunkedUploadErrorToS3Error(r.Context(), readErr), SSEResponseMetadata{}
+	}
+	if len(dirContent) > maxDirectoryMarkerContentSize {
+		return "", s3err.ErrEntityTooLarge, SSEResponseMetadata{}
 	}
 
 	// ETag of the marker content, empty or not
