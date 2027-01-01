@@ -515,7 +515,7 @@ func wholeFileServerCopyCandidate(fhIn, fhOut *FileHandle, in *fuse.CopyFileRang
 	}
 
 	// The filer would fetch the whole object first, which can outlast the request.
-	if srcPbEntry.IsInRemoteOnly() {
+	if srcPbEntry.IsInRemoteOnly() && len(srcPbEntry.Content) == 0 {
 		glog.V(4).Infof("server-side copy: skipped (source is only on the remote)")
 		return wholeFileServerCopyRequest{}, false
 	}
