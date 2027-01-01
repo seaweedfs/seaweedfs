@@ -496,12 +496,10 @@ func (fs *FilerServer) tusConcatFinalHandler(w http.ResponseWriter, r *http.Requ
 
 	if err := fs.completeTusUpload(ctx, session); err != nil {
 		fs.deleteTusSession(ctx, uploadID)
-		releaseClaims()
-		if errors.Is(err, filer_pb.ErrBucketDeleted) {
-			// the data can be gone with the bucket: not for a later concatenation
-			for _, partialID := range claimedIDs {
-				fs.endTusSession(ctx, partialID)
-			}
+		// The data can be gone with the bucket. The partials stay claimed then, so
+		// no later concatenation takes them, and expire without freeing a chunk.
+		if !errors.Is(err, filer_pb.ErrBucketDeleted) {
+			releaseClaims()
 		}
 		glog.Errorf("Failed to complete TUS concatenation: %v", err)
 		writeTusCompleteError(w, err)
@@ -599,7 +597,9 @@ func (fs *FilerServer) tusPatchHandler(w http.ResponseWriter, r *http.Request, s
 		if err := fs.completeTusUpload(ctx, session); err != nil {
 			if errors.Is(err, filer_pb.ErrBucketDeleted) {
 				// or a PATCH sent again would make the bucket again
-				fs.endTusSession(ctx, session.ID)
+				if err := fs.deleteTusSession(ctx, session.ID); err != nil {
+					glog.Errorf("Failed to delete TUS session %s: %v", session.ID, err)
+				}
 			}
 			glog.Errorf("Failed to complete TUS upload: %v", err)
 			writeTusCompleteError(w, err)
@@ -609,13 +609,6 @@ func (fs *FilerServer) tusPatchHandler(w http.ResponseWriter, r *http.Request, s
 
 	w.Header().Set("Upload-Offset", strconv.FormatInt(newOffset, 10))
 	w.WriteHeader(http.StatusNoContent)
-}
-
-// endTusSession deletes a session whose upload cannot be completed any more.
-func (fs *FilerServer) endTusSession(ctx context.Context, uploadID string) {
-	if err := fs.deleteTusSession(ctx, uploadID); err != nil {
-		glog.Errorf("Failed to delete TUS session %s: %v", uploadID, err)
-	}
 }
 
 // tusDeleteHandler handles DELETE requests to cancel uploads
