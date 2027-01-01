@@ -14,12 +14,14 @@ func TestCheckResource(t *testing.T) {
 		"*", "*/finance/*", "a*", "arn:*", "arn:aws:*", "arn:aws:s3:::*", "arn:aws:s3:::b", "arn:aws:s3:::b/a:b", "arn:aws:iam::*",
 		"arn:aws:iam::000000000000:user/a", "arn:aws:iam::role/a", "arn:aws:filer::path/a/*", "arn:aws:s3*", "arn:aws:s3tables:*:*:bucket/b/*", "arn:*:s3:::b/*", "arn:a?s:s3:::b/*",
 		"arn:aws:s3:::b/${aws:username}/*", "arn:aws:s3:::${aws:PrincipalTag/team}", "arn:aws:iam::${aws:PrincipalAccount}:user/a",
+		"arn:aws:s3::*", "arn:aws:s3:*:*:b/*", "arn:aws:s3::0000*:accesspoint/a", "arn:aws:s3::${aws:PrincipalAccount}:accesspoint/a", "arn:aws:s3tables::admin*",
 	} {
 		assert.NoError(t, CheckResource(resource), resource)
 	}
 	for _, resource := range []string{
 		"", "b", "b/*", "/b/*", "b/${aws:username}/*", "s3://b/*", "s3:::b/*", "ARN:aws:s3:::b/*", "arn", "arn:aws:s3", "arn:aws:iam", "arn:aws:iam:", "arn:aws:iam:user/b", "arn:aws:iam:user/b*", "arn:aws:b/*", "arn:aws:s3tables::bucket/b",
 		"arn:s3:::b/*", "arn:aws:s3::b/*", "arn:aws:s3::b", "arn:aws:s3:b/*", "arn:aws:s3::b/a:b", "arn:aws-cn:s3:::b/*",
+		"arn:aws:s3::b*", "arn:aws:s3::b?c/*", "arn:aws:s3::b-${aws:username}/*",
 	} {
 		assert.Error(t, CheckResource(resource), resource)
 	}
@@ -35,6 +37,7 @@ func TestStoredResourceWithoutARN(t *testing.T) {
 	for _, resource := range []string{
 		"shared/finance/*", "/shared/finance/*", "s3://shared/finance/*", "s3:::shared/finance/*", "arn:aws:s3::shared/finance/*",
 		"arn:aws-cn:s3:::shared/finance/*", "shared/fin${aws:username}nce/*", "shared/finance/?4.txt",
+		"arn:aws:s3::share*/finance/*", "arn:aws:s3::sh${aws:username}red/finance/*",
 	} {
 		for _, element := range []string{"Resource", "NotResource"} {
 			for _, effect := range []PolicyEffect{PolicyEffectAllow, PolicyEffectDeny} {

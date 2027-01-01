@@ -36,6 +36,10 @@ func CheckResource(resource string) error {
 	if len(parts) < complete && !open || strings.Contains(strings.Join(parts[2:min(complete-1, len(parts))], ":"), "/") {
 		return notAnARN(resource)
 	}
+	// An account is a number, so this is the name of a bucket, with a colon too few before it.
+	if len(parts) == 5 && parts[2] == "s3" && strings.Trim(parts[4], "0123456789") != "" {
+		return notAnARN(resource)
+	}
 	return nil
 }
 
