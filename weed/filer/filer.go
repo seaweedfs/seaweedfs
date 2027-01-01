@@ -576,12 +576,13 @@ const storeSignatureSettleTime = time.Second
 // use one id. Those that find none each write their own, and only the last one
 // stays. A filer that went on with another would take its peers for filers with
 // a store of their own, and replay their changes into the store it shares with
-// them. A store with entries got its id before them, and is not waited for.
-func (f *Filer) settleFilerStoreSignature(store FilerStore, isFresh bool) {
+// them. A store with entries got its id before them, and is not waited for, unless
+// this filer just set the id or the group of it.
+func (f *Filer) settleFilerStoreSignature(store FilerStore, justSet bool) {
 	if slices.Contains(localStores, store.GetName()) {
 		return
 	}
-	if !isFresh {
+	if !justSet {
 		inUse := false
 		_, err := f.Store.ListDirectoryEntries(context.Background(), "/", "", false, 1, func(*Entry) (bool, error) {
 			inUse = true
