@@ -154,6 +154,8 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 	totalCopied := int64(0)
 	buff := wfs.copyBufferPool.Get().([]byte)
 	defer wfs.copyBufferPool.Put(buff)
+	ctx, cancelFunc := ctxFromCancel(cancel)
+	defer cancelFunc()
 copying:
 	for {
 		// Comply with cancellation as best as we can, given that the underlying
@@ -181,13 +183,16 @@ copying:
 
 		// Perform the read
 		offsetIn := totalCopied + int64(in.OffIn)
-		numBytesRead, err := readDataByFileHandle(
-			buff[:readLen], fhIn, offsetIn)
+		numBytesRead, err := readDataByFileHandleWithContext(
+			ctx, buff[:readLen], fhIn, offsetIn)
 		if err != nil {
 			glog.Warningf("file handle read %s %d (total %d): %v",
 				fhIn.FullPath(), numBytesRead, totalCopied, err)
 			if totalCopied > 0 {
 				break
+			}
+			if ctx.Err() != nil {
+				return 0, fuse.EINTR
 			}
 			if err == errNativeSSERead {
 				return 0, fuse.ENOTSUP
