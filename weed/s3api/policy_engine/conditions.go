@@ -801,6 +801,10 @@ func evaluateConditions(conditions PolicyConditions, contextValues map[string][]
 
 		for key, value := range conditionMap {
 			key = CanonicalConditionKey(key)
+			policyValues, usable := SuppliedValues(operator, value.Strings(), policyVariableLookup(contextValues, claims), effect == PolicyEffectDeny)
+			if !usable {
+				return false
+			}
 			contextVals := getConditionContextValue(key, contextValues, objectEntry)
 			// The tags of an object are not missing before they are read.
 			if ifExists && len(contextVals) == 0 && (objectEntry != nil || !strings.HasPrefix(key, ExistingObjectTagPrefix)) {
@@ -815,7 +819,7 @@ func evaluateConditions(conditions PolicyConditions, contextValues map[string][]
 			}
 
 			// Substitute variables in expected values
-			expectedValues := value.Strings()
+			expectedValues := policyValues
 			if IsGrantConditionKey(key) {
 				expectedValues = WithCanonicalGrants(expectedValues)
 			}
@@ -846,7 +850,7 @@ func evaluateConditions(conditions PolicyConditions, contextValues map[string][]
 				satisfied = evaluate(expectedValues, contextVals)
 			}
 			if sent := contextValues[CopySourceHeaderKey]; key == CopySourceKey && len(sent) != 0 && ComparesCopySourceHeader(operator, effect == PolicyEffectDeny, satisfied) {
-				satisfied = evaluate(value.Strings(), sent)
+				satisfied = evaluate(policyValues, sent)
 			}
 			if !satisfied {
 				return false // If any condition fails, the whole condition block fails
