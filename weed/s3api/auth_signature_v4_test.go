@@ -707,6 +707,31 @@ func TestExtractSignedHeadersContentLength(t *testing.T) {
 	}
 }
 
+// Naming host again and again does not repeat the work on a long forwarded host.
+func TestExtractSignedHeadersRepeatedHost(t *testing.T) {
+	forwardedHost := strings.Repeat("a", 64<<10) + ":8333"
+	r, _ := http.NewRequest("GET", "http://bucket.domain.com/bucket/key", nil)
+	r.Header.Set("X-Forwarded-Host", forwardedHost)
+	extract := func(signedHeaders []string) func() {
+		return func() {
+			extracted, errCode := extractSignedHeaders(signedHeaders, r, "")
+			if errCode != s3err.ErrNone {
+				t.Fatalf("extractSignedHeaders failed: %v", errCode)
+			}
+			if got := getCanonicalHeaders(extracted, signV4TrimAll); got != "host:"+forwardedHost+"\n" {
+				t.Fatalf("unexpected canonical headers of %d bytes", len(got))
+			}
+		}
+	}
+
+	once := testing.AllocsPerRun(10, extract([]string{"host", "Host"}))
+	repeated := testing.AllocsPerRun(10, extract(slices.Repeat([]string{"host", "Host"}, 1000)))
+	// Each name still gets its own one-element slice.
+	if limit := once + 2*2000; repeated > limit {
+		t.Errorf("%v allocations for 2000 names of host, %v for two", repeated, once)
+	}
+}
+
 // A router that internally rewrites the request path (the Iceberg catalog
 // collapses a doubled /v1 prefix) must still verify the signature against
 // the path the client signed, which is kept in the request context.

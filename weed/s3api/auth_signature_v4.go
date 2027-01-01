@@ -1226,11 +1226,11 @@ func extractSignedHeaders(signedHeaders []string, r *http.Request, externalHost 
 		return nil, s3err.ErrMissingFields
 	}
 	extractedSignedHeaders := make(http.Header)
+	// The client can name host any number of times, before its signature is checked.
+	hostHeaderValue := extractHostHeader(r, externalHost)
 	for _, header := range signedHeaders {
 		// `host` is not a case-sensitive header, unlike other headers such as `x-amz-date`.
 		if strings.ToLower(header) == "host" {
-			// Get host value.
-			hostHeaderValue := extractHostHeader(r, externalHost)
 			extractedSignedHeaders[header] = []string{hostHeaderValue}
 			continue
 		}
