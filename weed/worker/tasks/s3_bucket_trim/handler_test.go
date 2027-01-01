@@ -253,6 +253,8 @@ func TestDetectReportsTheLinesItCannotRun(t *testing.T) {
 	r := detect(t,
 		"-name=cache -keepNewestMB=100 -apply",
 		"-name=main -keepNewestMB=10 GB -prefix=tmp/ -apply",
+		`-name=main -keepNewestMB=10 -apply -prefix="`,
+		`-name=main -keepNewestMB=10 -apply -prefix=\`,
 		"-name=twice -keepNewestMB=100 -apply",
 		"-name=twice -keepNewestMB=200 -apply",
 		"-name=twice -prefix=tmp/ -keepNewestMB=100 -apply",
@@ -266,13 +268,15 @@ func TestDetectReportsTheLinesItCannotRun(t *testing.T) {
 	}
 	want := []string{
 		`config: -name=main -keepNewestMB=10 GB -prefix=tmp/ -apply: unexpected argument "GB"`,
+		`config: -name=main -keepNewestMB=10 -apply -prefix=": it ends inside quotes, or with a backslash`,
+		`config: -name=main -keepNewestMB=10 -apply -prefix=\: it ends inside quotes, or with a backslash`,
 		"config: -name=twice -keepNewestMB=100 -apply: there is more than one line for twice/",
 		"config: -name=twice -keepNewestMB=200 -apply: there is more than one line for twice/",
 	}
 	if !slices.Equal(r.activities, want) {
 		t.Errorf("activities %q, want %q", r.activities, want)
 	}
-	if d := r.detected; !d.Success || d.TotalProposals != 2 || strings.Count(d.ErrorMessage, "; ") != 2 {
+	if d := r.detected; !d.Success || d.TotalProposals != 2 || strings.Count(d.ErrorMessage, "; ") != 4 {
 		t.Errorf("detection %v", d)
 	}
 }

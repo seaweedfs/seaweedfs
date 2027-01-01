@@ -127,6 +127,11 @@ func readTrims(config map[string]*plugin_pb.ConfigValue) (byBucket map[string][]
 		if line = strings.TrimSpace(line); line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
+		if shell.HasOpenQuote(line) {
+			// -prefix=" would stand for the whole bucket
+			problems = append(problems, line+": it ends inside quotes, or with a backslash")
+			continue
+		}
 		_, args, _ := shell.SplitScriptCommand("s3.bucket.trim " + line)
 		options, err := shell.ParseBucketTrimOptions(args, io.Discard)
 		if err != nil {
