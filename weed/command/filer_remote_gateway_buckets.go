@@ -902,10 +902,10 @@ func isRemoteBucketEmpty(client remote_storage.RemoteStorageClient, mounted *rem
 	if found {
 		return false, nil
 	}
-	if err == nil {
+	// The deletion can come twice, and its bucket is gone then.
+	if err == nil || errors.Is(err, remote_storage.ErrBucketNotFound) {
 		return true, nil
 	}
-	// The deletion can come twice, and its bucket is gone then.
 	buckets, listErr := client.ListBuckets()
 	if listErr != nil {
 		return false, err

@@ -167,6 +167,26 @@ func TestRemoteBucketWithOldVersionsDoesNotHoldUpTheOthers(t *testing.T) {
 	require.Nil(t, option.mountOf("/buckets/gold"))
 }
 
+// goneRemote has no such bucket, and does not let the gateway list the others.
+type goneRemote struct{ keptBuckets }
+
+func (r goneRemote) Make(*remote_pb.RemoteConf) (remote_storage.RemoteStorageClient, error) {
+	return r, nil
+}
+func (r goneRemote) ListDirectory(context.Context, *remote_pb.RemoteStorageLocation, remote_storage.VisitFunc) error {
+	return fmt.Errorf("list directory: %w", remote_storage.ErrBucketNotFound)
+}
+func (r goneRemote) ListBuckets() ([]*remote_storage.Bucket, error) {
+	return nil, errors.New("access denied")
+}
+
+func TestRemoteBucketThatIsGoneNeedsNoListOfBuckets(t *testing.T) {
+	gold := &remote_pb.RemoteStorageLocation{Name: tableStorage, Bucket: "gold", Path: "/", MountedAtNs: 1}
+	_, _, process := newTableGateway(t, map[string]*remote_pb.RemoteStorageLocation{"/buckets/gold": gold})
+	remote_storage.RemoteStorageClientMakers[tableStorage] = goneRemote{}
+	require.NoError(t, process(unmountedBucketEvent(t, "gold", gold)))
+}
+
 // brokenRemote has no client.
 type brokenRemote struct{ keptBuckets }
 

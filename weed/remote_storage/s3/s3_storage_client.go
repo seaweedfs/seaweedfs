@@ -443,6 +443,10 @@ func (s *s3RemoteStorageClient) ListDirectory(ctx context.Context, loc *remote_p
 		return true
 	})
 	if listErr != nil {
+		var aerr awserr.Error
+		if errors.As(listErr, &aerr) && aerr.Code() == s3.ErrCodeNoSuchBucket {
+			return fmt.Errorf("list directory %v: %w: %w", loc, remote_storage.ErrBucketNotFound, listErr)
+		}
 		return fmt.Errorf("list directory %v: %w", loc, listErr)
 	}
 	if localErr != nil {

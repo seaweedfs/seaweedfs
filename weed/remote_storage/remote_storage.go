@@ -127,6 +127,10 @@ var (
 // for what is in it, such as old versions that ListDirectory does not show.
 var ErrBucketNotEmpty = errors.New("the remote bucket is not empty")
 
+// ErrBucketNotFound is returned by ListDirectory when the remote says that the
+// bucket does not exist.
+var ErrBucketNotFound = errors.New("the remote bucket does not exist")
+
 // ErrRemoteObjectChanged is returned by the ReadFile variants when the object no longer has the ETag of IfMatchEtag in the location.
 var ErrRemoteObjectChanged = errors.New("remote object changed")
 
