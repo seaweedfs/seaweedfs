@@ -815,6 +815,12 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 	}
 	lockPath := util.FullPath(req.LockKey)
 	locked := []util.FullPath{uploadPath, lockPath, util.FullPath(req.ConditionKey), pointerPath}
+	// A patch writes back the rest of the entry as it read it.
+	for _, m := range req.Mutations {
+		if m.Type == filer_pb.ObjectMutation_PATCH_EXTENDED {
+			locked = append(locked, util.NewFullPath(m.Directory, m.Name))
+		}
+	}
 	unlock, _ := filer.LockEntryPaths(fs.entryLockTable, "ObjectTransaction", locked...)
 	defer unlock()
 	if err := fs.sentWrites.wait(locked...); err != nil {
