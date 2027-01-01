@@ -367,7 +367,8 @@ stateDiagram-v2
   Supporting --> Primary: promotion, fact names self at a higher epoch and its line this process's incarnation
   Primary --> Supporting: fact names another primary, self in peers
   Primary --> Excluded: fact names another primary, self not in peers
-  Supporting --> Excluded: fact names another primary, self not in peers
+  Supporting --> Supporting: the line it supports comes again, self not in peers
+  Supporting --> Excluded: fact with another line names another primary, self not in peers
   Excluded --> Supporting: later fact lists self as a peer
   Unassigned --> Closed: Host.Close
   Supporting --> Closed: Host.Close
