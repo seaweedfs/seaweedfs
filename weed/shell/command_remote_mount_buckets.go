@@ -106,10 +106,23 @@ func (c *commandRemoteMountBuckets) Do(args []string, commandEnv *CommandEnv, wr
 	if err != nil {
 		return fmt.Errorf("read mount mappings: %w", err)
 	}
+	wholeBucket := func(bucketName string) *remote_pb.RemoteStorageLocation {
+		return &remote_pb.RemoteStorageLocation{Name: *remote, Bucket: bucketName, Path: "/"}
+	}
+	// mountedAs returns the name below the buckets directory that the bucket is mounted under, if any.
+	mountedAs := func(bucketName string) (localName string) {
+		for dir, mounted := range mounts.GetMappings() {
+			parent, name := util.FullPath(dir).DirAndName()
+			if parent == fillerBucketsPath && filer.IsSameRemoteLocation(mounted, wholeBucket(bucketName)) && (localName == "" || name < localName) {
+				localName = name
+			}
+		}
+		return
+	}
 	// mountOfAnother returns what is mounted at the directory from elsewhere, if anything.
 	mountOfAnother := func(localName, bucketName string) *remote_pb.RemoteStorageLocation {
 		mounted := mounts.GetMappings()[string(util.FullPath(fillerBucketsPath).Child(localName))]
-		if mounted == nil || filer.IsSameRemoteLocation(mounted, &remote_pb.RemoteStorageLocation{Name: *remote, Bucket: bucketName, Path: "/"}) {
+		if mounted == nil || filer.IsSameRemoteLocation(mounted, wholeBucket(bucketName)) {
 			return nil
 		}
 		return mounted
@@ -120,7 +133,10 @@ func (c *commandRemoteMountBuckets) Do(args []string, commandEnv *CommandEnv, wr
 
 		fmt.Fprintf(writer, "bucket %s\n", bucket.Name)
 		localBucketName := bucket.Name
-		if *trimBucketSuffix {
+		if name := mountedAs(bucket.Name); name != "" {
+			localBucketName = name // a second mount of it would not see the changes of the first
+			fmt.Fprintf(writer, "  bucket %s is mounted as %s\n", bucket.Name, localBucketName)
+		} else if *trimBucketSuffix {
 			if trimmed := trimmedName(bucket.Name); trimmed != bucket.Name && claims[trimmed] == 1 && mountOfAnother(trimmed, bucket.Name) == nil {
 				localBucketName = trimmed
 				fmt.Fprintf(writer, "  mount bucket %s as %s\n", bucket.Name, localBucketName)
@@ -134,11 +150,7 @@ func (c *commandRemoteMountBuckets) Do(args []string, commandEnv *CommandEnv, wr
 		if *apply {
 
 			dir := util.FullPath(fillerBucketsPath).Child(localBucketName)
-			remoteStorageLocation := &remote_pb.RemoteStorageLocation{
-				Name:   *remote,
-				Bucket: bucket.Name,
-				Path:   "/",
-			}
+			remoteStorageLocation := wholeBucket(bucket.Name)
 
 			if err = ensureMountDirectory(commandEnv, string(dir), true, remoteConf); err != nil {
 				return fmt.Errorf("mount setup on %+v: %v", remoteStorageLocation, err)

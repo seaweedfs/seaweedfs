@@ -67,7 +67,7 @@ func TestRemoteMountBucketsGivesEachBucketItsOwnDirectory(t *testing.T) {
 	}
 }
 
-// The mount of another bucket, which an earlier run made, is left alone.
+// A bucket stays where an earlier run has mounted it, and no other one is mounted there.
 func TestRemoteMountBucketsKeepsExistingMounts(t *testing.T) {
 	remoteName, remote := newBucketListRemote(t)
 	commandEnv := newRemoteCopyLocalTestEnv(t, remoteName, map[string]*remote_pb.RemoteStorageLocation{
@@ -78,7 +78,8 @@ func TestRemoteMountBucketsKeepsExistingMounts(t *testing.T) {
 	remote.names = []string{"logs-2023", "logs-2024", "photos", "docs", "videos-0427"}
 
 	for _, tc := range []struct{ pattern, want, refused string }{
-		{"logs-2023", "mount bucket logs-2023 as logs\n", ""},
+		{"logs-2023", "bucket logs-2023 is mounted as logs\n", ""},
+		{"logs-202?", "bucket logs-2023 is mounted as logs\n", ""},
 		{"logs-2024", "bucket logs-2024\n", ""},
 		{"*s*", "mount bucket videos-0427 as videos\n", "photos, docs"},
 	} {
