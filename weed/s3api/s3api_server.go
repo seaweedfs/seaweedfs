@@ -530,6 +530,7 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 			// Initialize STS HTTP handlers for AssumeRoleWithWebIdentity endpoint
 			if stsService := iamManager.GetSTSService(); stsService != nil {
 				s3ApiServer.stsHandlers = NewSTSHandlers(stsService, iam)
+				s3ApiServer.applySTSSigningKeys()
 				glog.V(1).Infof("STS HTTP handlers initialized for AssumeRoleWithWebIdentity")
 			}
 
@@ -568,6 +569,7 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 		util.LoadConfiguration("security", false)
 		v := util.GetViper()
 		s3ApiServer.filerGuard.ReloadSigningKeys("jwt.filer_signing")
+		s3ApiServer.applySTSSigningKeys()
 		s3ApiServer.applyTrustedProxies(v)
 		util_http.ReloadJwtSigningReadConfig()
 	})
@@ -1577,6 +1579,22 @@ func (s3a *S3ApiServer) registerRouter(router *mux.Router) (mounted []*mux.Route
 	return mounted
 }
 
+// applySTSSigningKeys gives the sessions the keys of jwt.filer_signing, unless the
+// IAM config file has one for them.
+func (s3a *S3ApiServer) applySTSSigningKeys() {
+	s := s3a.stsService()
+	if s == nil || s.Config == nil || !s.Config.SigningKeyIsDefault {
+		return
+	}
+	signingKey, previousKey := s3a.filerGuard.VerificationKeys(true)
+	if len(signingKey) == 0 {
+		return
+	}
+	if err := s.SetSigningKeys(signingKey, previousKey); err != nil {
+		glog.Errorf("STS sessions keep the signing key in effect, because jwt.filer_signing.key is not usable for them: %v", err)
+	}
+}
+
 // loadIAMManagerFromConfig loads the advanced IAM manager from configuration file
 func loadIAMManagerFromConfig(configPath string, filerAddressProvider func() string, getFilerSigningKey func() string) (*integration.IAMManager, error) {
 	var configRoot struct {
@@ -1663,6 +1681,7 @@ func loadIAMManagerFromConfig(configPath string, filerAddressProvider func() str
 
 	// Apply default signing key if not present in config
 	if iamConfig.STS != nil && len(iamConfig.STS.SigningKey) == 0 {
+		iamConfig.STS.SigningKeyIsDefault = true
 		// 1. Try server-configured signing key (security.toml / CLI)
 		if key := getFilerSigningKey(); key != "" {
 			iamConfig.STS.SigningKey = []byte(key)

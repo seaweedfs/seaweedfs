@@ -40,6 +40,12 @@ func NewTokenGenerator(signingKey []byte, issuer string) *TokenGenerator {
 	}
 }
 
+// CredentialGenerator returns the generator for the credentials of the sessions
+// that t signs.
+func (t *TokenGenerator) CredentialGenerator() *CredentialGenerator {
+	return NewCredentialGenerator(t.signingKey)
+}
+
 // GenerateSessionToken creates a signed JWT session token (legacy method for compatibility)
 func (t *TokenGenerator) GenerateSessionToken(sessionId string, expiresAt time.Time) (string, error) {
 	claims := NewSTSSessionClaims(sessionId, t.issuer, expiresAt)

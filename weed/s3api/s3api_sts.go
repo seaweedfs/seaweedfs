@@ -1050,7 +1050,8 @@ func (h *STSHandlers) handleGetFederationToken(w http.ResponseWriter, r *http.Re
 	}
 
 	// Generate JWT session token
-	sessionToken, err := h.stsService.GetTokenGenerator().GenerateJWTWithClaims(claims)
+	generator := h.stsService.GetTokenGenerator()
+	sessionToken, err := generator.GenerateJWTWithClaims(claims)
 	if err != nil {
 		h.writeSTSErrorResponse(w, r, STSErrInternalError,
 			fmt.Errorf("failed to generate session token: %w", err))
@@ -1058,8 +1059,7 @@ func (h *STSHandlers) handleGetFederationToken(w http.ResponseWriter, r *http.Re
 	}
 
 	// Generate temporary credentials
-	stsCredGen := h.stsService.GetCredentialGenerator()
-	stsCredsDet, err := stsCredGen.GenerateTemporaryCredentials(sessionId, expiration)
+	stsCredsDet, err := generator.CredentialGenerator().GenerateTemporaryCredentials(sessionId, expiration)
 	if err != nil {
 		h.writeSTSErrorResponse(w, r, STSErrInternalError,
 			fmt.Errorf("failed to generate temporary credentials: %w", err))
@@ -1089,7 +1089,8 @@ func (h *STSHandlers) handleGetFederationToken(w http.ResponseWriter, r *http.Re
 // bindToAccessKey makes a session with the caller's own rights end with the key
 // that the caller signed the request with.
 func (h *STSHandlers) bindToAccessKey(claims *sts.STSSessionClaims, cred *Credential) {
-	claims.WithBoundAccessKey(cred.AccessKey, s3_constants.StoredCredentialFingerprint(h.iam.stsSigningKey(), cred.AccessKey, cred.SecretKey))
+	signingKey, _ := h.iam.stsSigningKeys()
+	claims.WithBoundAccessKey(cred.AccessKey, s3_constants.StoredCredentialFingerprint(signingKey, cred.AccessKey, cred.SecretKey))
 }
 
 // prepareSTSCredentials extracts common shared logic for credential generation
@@ -1228,14 +1229,14 @@ func (h *STSHandlers) prepareSTSCredentials(ctx context.Context, roleArn, princi
 	}
 
 	// Generate JWT session token
-	sessionToken, err := h.stsService.GetTokenGenerator().GenerateJWTWithClaims(claims)
+	generator := h.stsService.GetTokenGenerator()
+	sessionToken, err := generator.GenerateJWTWithClaims(claims)
 	if err != nil {
 		return STSCredentials{}, nil, fmt.Errorf("failed to generate session token: %w", err)
 	}
 
 	// Generate temporary credentials (deterministic based on sessionId)
-	stsCredGen := h.stsService.GetCredentialGenerator()
-	stsCredsDet, err := stsCredGen.GenerateTemporaryCredentials(sessionId, expiration)
+	stsCredsDet, err := generator.CredentialGenerator().GenerateTemporaryCredentials(sessionId, expiration)
 	if err != nil {
 		return STSCredentials{}, nil, fmt.Errorf("failed to generate temporary credentials: %w", err)
 	}
