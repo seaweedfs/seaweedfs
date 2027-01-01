@@ -9,6 +9,7 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -507,5 +508,73 @@ func TestSetstatKeepsAConcurrentWrite(t *testing.T) {
 	got := fake.lastUpdate.Entry
 	if len(got.Chunks) != 2 || got.Chunks[1].GetFid().GetFileKey() != 2 || got.Chunks[1].Size != 2 || got.Attributes.FileSize != 6 {
 		t.Fatalf("stored chunks %v size %d, want the concurrent write's chunk cut to 2 bytes and size 6", got.Chunks, got.Attributes.FileSize)
+	}
+}
+
+// Without permission on a folder the answer is the same for what is in it and
+// for what is not.
+func TestAnswersWithoutPermission(t *testing.T) {
+	folder := func() *filer_pb.Entry {
+		return &filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: 0755}}
+	}
+	fs := &SftpServer{
+		filerAddr: serveGrpc(t, &execTestFiler{permissionTestFiler{entries: map[string]*filer_pb.Entry{
+			"/":                folder(),
+			"/t":               folder(),
+			"/t/bob":           folder(),
+			"/t/bob/name":      {Attributes: &filer_pb.FuseAttributes{}},
+			"/t/bob/dir":       folder(),
+			"/t/bob/link":      {Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeSymlink | 0777), SymlinkTarget: "/gone"}},
+			"/t/alice":         folder(),
+			"/t/alice/dir":     folder(),
+			"/t/alice/file":    {Attributes: &filer_pb.FuseAttributes{}},
+			"/t/alice/dir/one": {Attributes: &filer_pb.FuseAttributes{}},
+		}}}),
+		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		user:           &user.User{Username: "alice", Uid: 1000, Gid: 1000, HomeDir: "/", Permissions: map[string][]string{"/t/alice": {"*"}}},
+	}
+	fs.downloads = newDownloads(&SFTPServiceOptions{Filer: fs.filerAddr, GrpcDialOption: fs.grpcDialOption})
+	run := func(command string) error {
+		return fs.execCommand(context.Background(), &bytes.Buffer{}, command)
+	}
+	cmd := func(method, p string) error { return fs.dispatchCmd(sftp.NewRequest(method, p)) }
+
+	for name, op := range map[string]func(p string) error{
+		"rm":     func(p string) error { return cmd("Remove", p) },
+		"rmdir":  func(p string) error { return cmd("Rmdir", p) },
+		"mkdir":  func(p string) error { return cmd("Mkdir", p) },
+		"df":     func(p string) error { return run("df " + p) },
+		"md5sum": func(p string) error { return run("md5sum " + p) },
+		"write":  func(p string) error { _, err := fs.newFileWriter(sftp.NewRequest("Put", p)); return err },
+		"list":   func(p string) error { _, err := fs.listDir(sftp.NewRequest("List", p)); return err },
+	} {
+		want := op("/t/bob/none")
+		if name != "df" && !errors.Is(want, sftp.ErrSSHFxPermissionDenied) {
+			t.Errorf("%s of a missing path: %v, want a refusal", name, want)
+		}
+		for _, p := range []string{"/t/bob/name", "/t/bob/dir", "/t/bob/link"} {
+			if got := op(p); strings.ReplaceAll(fmt.Sprint(got), p, "P") != strings.ReplaceAll(fmt.Sprint(want), "/t/bob/none", "P") {
+				t.Errorf("%s %s: %v, but %v for a missing path", name, p, got, want)
+			}
+		}
+	}
+
+	// with permission the answers stay as they were
+	for _, tc := range []struct {
+		got  error
+		want error
+	}{
+		{cmd("Remove", "/t/alice/none"), os.ErrNotExist},
+		{cmd("Rmdir", "/t/alice/none"), os.ErrNotExist},
+		{cmd("Rmdir", "/t/alice/file"), os.ErrNotExist},
+		{run("df /t/alice/none"), os.ErrNotExist},
+		{run("df /t/alice/dir"), nil},
+	} {
+		if !errors.Is(tc.got, tc.want) {
+			t.Errorf("got %v, want %v", tc.got, tc.want)
+		}
+	}
+	if err := cmd("Remove", "/t/alice/dir"); err == nil || !strings.Contains(err.Error(), "is a directory") {
+		t.Errorf("rm of a folder: %v", err)
 	}
 }
