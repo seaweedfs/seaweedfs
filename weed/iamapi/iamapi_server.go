@@ -23,6 +23,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/grace"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/seaweedfs/seaweedfs/weed/util/request_id"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
@@ -105,6 +106,11 @@ func NewIamApiServerWithStore(router *mux.Router, option *IamServerOption, expli
 	// S3 servers trust what this server stores, and may have identities from a
 	// config file that it does not know of: no identity here is not "allow all".
 	iam.EnableAuthEnforcement()
+	iam.LoadTrustedProxies(util.GetViper())
+	grace.OnReload(func() {
+		util.LoadConfiguration("security", false)
+		iam.LoadTrustedProxies(util.GetViper())
+	})
 	configure.credentialManager = iam.GetCredentialManager()
 
 	iamApiServer = &IamApiServer{
@@ -262,19 +268,9 @@ func (iama *IamS3ApiConfigure) GetPolicies(policies *Policies) (err error) {
 	// Legacy /etc/iam/policies.json fallback. Credential store wins on
 	// conflict (per name / per (user, name) / per (group, name)) so we never
 	// produce duplicates.
-	var buf bytes.Buffer
-	rErr := pb.WithOneOfGrpcFilerClients(false, iama.option.Filers, iama.option.GrpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) error {
-		return filer.ReadEntry(iama.masterClient, client, filer.IamConfigDirectory, filer.IamPoliciesFile, &buf)
-	})
-	if rErr != nil && rErr != filer_pb.ErrNotFound {
-		return fmt.Errorf("read legacy policies from filer: %w", rErr)
-	}
-	if rErr == filer_pb.ErrNotFound || buf.Len() == 0 {
-		return nil
-	}
-	var legacy Policies
-	if err := json.Unmarshal(buf.Bytes(), &legacy); err != nil {
-		return fmt.Errorf("unmarshal legacy policies: %w", err)
+	legacy, err := iama.readLegacyPolicies()
+	if err != nil {
+		return err
 	}
 	for name, doc := range legacy.Policies {
 		if _, exists := policies.Policies[name]; !exists {
@@ -285,6 +281,56 @@ func (iama *IamS3ApiConfigure) GetPolicies(policies *Policies) (err error) {
 	mergeInlineFallback(&policies.GroupInlinePolicies, legacy.GroupInlinePolicies)
 	policies.bundled = &legacy
 	return nil
+}
+
+// readLegacyPolicies returns the legacy /etc/iam/policies.json bundle, empty if there is none.
+func (iama *IamS3ApiConfigure) readLegacyPolicies() (legacy Policies, err error) {
+	var buf bytes.Buffer
+	err = pb.WithOneOfGrpcFilerClients(false, iama.option.Filers, iama.option.GrpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) error {
+		return filer.ReadEntry(iama.masterClient, client, filer.IamConfigDirectory, filer.IamPoliciesFile, &buf)
+	})
+	if err != nil && err != filer_pb.ErrNotFound {
+		return legacy, fmt.Errorf("read legacy policies from filer: %w", err)
+	}
+	if err == filer_pb.ErrNotFound || buf.Len() == 0 {
+		return legacy, nil
+	}
+	if err := json.Unmarshal(buf.Bytes(), &legacy); err != nil {
+		return legacy, fmt.Errorf("unmarshal legacy policies: %w", err)
+	}
+	return legacy, nil
+}
+
+// dropLegacyUserPolicies removes the inline policies of a user that is gone from the legacy
+// bundle, and reports whether there were any. The credential store does not know the bundle,
+// unless it is filer_etc. before runs first, if it is not nil and the bundle has any, while no
+// other server can move them into the store.
+func (iama *IamS3ApiConfigure) dropLegacyUserPolicies(ctx context.Context, userName string, before func() error) (bool, error) {
+	if iama.credentialManager == nil || iama.credentialManager.GetStoreName() == string(credential.StoreTypeFilerEtc) {
+		return false, nil
+	}
+	legacy, err := iama.readLegacyPolicies()
+	if err != nil {
+		return false, err
+	}
+	if _, found := legacy.InlinePolicies[userName]; !found {
+		return false, nil
+	}
+	return true, iama.withLegacyPoliciesLock(ctx, func(stillLocked func() error) error {
+		if before != nil {
+			if err := before(); err != nil {
+				return err
+			}
+			if err := stillLocked(); err != nil {
+				return err
+			}
+		}
+		legacy, err := iama.readLegacyPolicies()
+		if err != nil {
+			return err
+		}
+		return iama.changeLegacyPolicies(ctx, &Policies{InlinePolicies: policiesByOwner{userName: legacy.InlinePolicies[userName]}}, &Policies{})
+	})
 }
 
 // loadStoredPolicies returns what the credential store has.
@@ -383,7 +429,9 @@ func (iama *IamS3ApiConfigure) putPolicies(ctx context.Context, policies, replac
 		}
 	}
 
-	// User-inline delta.
+	// User-inline delta. A store that keeps none, such as grpc, only has the actions. The
+	// documents from before stay in the bundle, which a filer can use for its own store.
+	keepsInline := iama.credentialManager.KeepsInlinePolicies()
 	currentInline := stored.InlinePolicies
 	for user, desired := range policies.InlinePolicies {
 		existing := currentInline[user]
@@ -392,7 +440,7 @@ func (iama *IamS3ApiConfigure) putPolicies(ctx context.Context, policies, replac
 				continue
 			}
 			pErr := iama.credentialManager.PutUserInlinePolicy(ctx, user, name, doc)
-			if errors.Is(pErr, credential.ErrPolicyNotKept) {
+			if errors.Is(pErr, credential.ErrPolicyNotKept) || pErr == nil && !keepsInline {
 				unkept.getOrCreateUserPolicies(user)[name] = doc
 			} else if pErr != nil {
 				return fmt.Errorf("put inline policy %s/%s in credential store: %w", user, name, pErr)

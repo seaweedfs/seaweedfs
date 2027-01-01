@@ -8,7 +8,7 @@ pub mod health_check_access;
 pub mod tls;
 
 use std::collections::HashSet;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use jsonwebtoken::errors::ErrorKind;
@@ -332,13 +332,10 @@ impl Guard {
                 } else {
                     tracing::error!("Parse CIDR {} in whitelist failed", entry);
                 }
+            } else if let Some(ip) = canonical_ip(entry) {
+                self.whitelist_ips.insert(ip);
             } else {
-                // Peers never have an IPv4-mapped address, see remote_host.
-                let entry = match entry.parse::<IpAddr>().map(|ip| ip.to_canonical()) {
-                    Ok(ip @ IpAddr::V4(_)) => ip.to_string(),
-                    _ => entry.to_string(),
-                };
-                self.whitelist_ips.insert(entry);
+                tracing::error!("Parse IP address {} in whitelist failed", entry);
             }
         }
 
@@ -571,6 +568,20 @@ fn zone_name(scope_id: u32) -> String {
         }
     }
     scope_id.to_string()
+}
+
+/// An entry in the spelling of remote_host: peers never have an IPv4-mapped
+/// address, and an IPv6 address can have a zone.
+fn canonical_ip(entry: &str) -> Option<String> {
+    let (ip, zone) = match entry.split_once('%') {
+        Some((_, "")) => return None,
+        Some((ip, zone)) => (ip.parse::<Ipv6Addr>().ok()?.to_canonical(), Some(zone)),
+        None => (entry.parse::<IpAddr>().ok()?.to_canonical(), None),
+    };
+    Some(match zone {
+        Some(zone) if ip.is_ipv6() => format!("{ip}%{zone}"),
+        _ => ip.to_string(),
+    })
 }
 
 /// Parse CIDR notation "192.168.1.0/24" into (IpAddr, prefix_len). A network
@@ -892,9 +903,14 @@ mod tests {
             let entries: Vec<String> = entries.iter().map(|entry| entry.to_string()).collect();
             Guard::new(&entries, SigningKey(vec![]), 0, SigningKey(vec![]), 0)
         };
-        for invalid in [&["10.0.0.0/x"][..], &["10.0.0.0/33", "::/129"], &[""]] {
+        for invalid in [
+            &["10.0.0.0/x"][..],
+            &["10.0.0.0/33", "::/129"],
+            &[""],
+            &["999.999.999.999", "localhost", "fe80::1%", "10.0.0.1%1"],
+        ] {
             let guard = guard(invalid);
-            assert!(!guard.check_whitelist("10.0.0.1:8080"), "{invalid:?}");
+            assert!(!guard.check_whitelist("10.0.0.1"), "{invalid:?}");
             assert!(guard.check_whitelist_entries().is_err(), "{invalid:?}");
         }
         assert!(guard(&[]).check_whitelist_entries().is_ok());
@@ -903,6 +919,32 @@ mod tests {
                 .check_whitelist_entries()
                 .is_ok()
         );
+    }
+
+    /// TestWhiteListAddressForms in weed/security holds the same entries.
+    #[test]
+    fn test_guard_whitelist_address_forms() {
+        for (entry, remote) in [
+            ("10.0.0.1", "10.0.0.1:1"),
+            (" 10.0.0.1 ", "10.0.0.1:1"),
+            ("::1", "[::1]:1"),
+            ("2001:DB8:0::1", "[2001:db8::1]:1"),
+            ("::ffff:10.0.0.1", "10.0.0.1:1"),
+            ("10.0.0.1", "[::ffff:10.0.0.1]:1"),
+            // No interface has this number, so it stands for itself.
+            ("fe80::1%4294967295", "[fe80::1%4294967295]:1"),
+        ] {
+            let remote: std::net::SocketAddr = remote.parse().unwrap();
+            let guard = Guard::new(
+                &[entry.to_string()],
+                SigningKey(vec![]),
+                0,
+                SigningKey(vec![]),
+                0,
+            );
+            assert!(guard.check_whitelist(&remote_host(&remote)), "{entry:?}");
+            assert!(!guard.check_whitelist("10.0.0.2"), "{entry:?}");
+        }
     }
 
     #[test]

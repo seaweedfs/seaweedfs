@@ -190,7 +190,7 @@ func (cm *CredentialManager) SaveConfiguration(ctx context.Context, config *iam_
 	return cm.Store.SaveConfiguration(ctx, config)
 }
 
-// CreateUser creates a new user
+// CreateUser creates a new user, which gets nothing that an earlier user of the name left.
 func (cm *CredentialManager) CreateUser(ctx context.Context, identity *iam_pb.Identity) error {
 	if err := cm.checkNewAccessKeys(ctx, nil, identity.GetCredentials()...); err != nil {
 		if _, getErr := cm.Store.GetUser(ctx, identity.GetName()); getErr != nil {
@@ -200,6 +200,11 @@ func (cm *CredentialManager) CreateUser(ctx context.Context, identity *iam_pb.Id
 	}
 	if err := ValidateUserOrGroupName(identity.GetName()); err != nil {
 		return err
+	}
+	if !cm.filerKeepsReferences() {
+		if err := cm.ClearUserLeftovers(ctx, identity.Name); err != nil {
+			return err
+		}
 	}
 	return cm.Store.CreateUser(ctx, identity)
 }
@@ -241,9 +246,51 @@ func (cm *CredentialManager) ChangeUser(ctx context.Context, username string, ch
 	})
 }
 
-// DeleteUser removes a user
+// DeleteUser removes a user, then its group memberships and inline policies. These are stored
+// apart from the user record, and a new user with the same name would inherit them. It refuses
+// a user with service accounts, which would work again for that user.
+// The record goes first: a user that lost its policies but not its record would also have lost
+// their Deny statements. If the cleanup fails, a retry finds no record and finishes the cleanup.
+// A static identity stays active under its name, so it keeps them.
 func (cm *CredentialManager) DeleteUser(ctx context.Context, username string) error {
-	return cm.Store.DeleteUser(ctx, username)
+	if cm.filerKeepsReferences() {
+		return cm.Store.DeleteUser(ctx, username)
+	}
+	if username == "" {
+		return ErrUserNotFound
+	}
+	accounts, err := cm.serviceAccountsOf(ctx, username)
+	if err != nil {
+		return err
+	}
+	if len(accounts) > 0 {
+		return fmt.Errorf("%w (%d). Delete service accounts first: %s", ErrUserHasServiceAccounts, len(accounts), strings.Join(accounts, ", "))
+	}
+	deleteErr := cm.Store.DeleteUser(ctx, username)
+	if deleteErr != nil && !errors.Is(deleteErr, ErrUserNotFound) {
+		return deleteErr
+	}
+	if cm.IsStaticIdentity(username) {
+		return deleteErr
+	}
+	if deleteErr != nil {
+		if exists, err := cm.HasUser(ctx, username); err != nil {
+			return err
+		} else if exists {
+			return deleteErr
+		}
+	}
+	refs, err := cm.findUserReferences(ctx, username)
+	if err == nil {
+		err = cm.removeUserReferences(ctx, username, refs)
+	}
+	if err != nil {
+		return fmt.Errorf("user %s has no record any more, delete it again to finish the cleanup: %w", username, err)
+	}
+	if !refs.empty() {
+		return nil
+	}
+	return deleteErr
 }
 
 // ListUsers returns usernames from the dynamic store via cm.Store.ListUsers.

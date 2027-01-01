@@ -11,6 +11,7 @@ import (
 	"time"
 
 	lru "github.com/hashicorp/golang-lru/v2"
+	"github.com/hashicorp/golang-lru/v2/expirable"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -25,6 +26,9 @@ const (
 	bucketDeletedTTL = bucketCopyTTL / 4
 	// bucketAskTimeout bounds how long one of several filers is waited for.
 	bucketAskTimeout = 10 * time.Second
+	// bucketUnlockedTTL is how long a filer's answer that a bucket has no Object Lock
+	// counts for what cannot be undone.
+	bucketUnlockedTTL = time.Second
 	// maxBucketLoadAttempts is how often a bucket is read while it keeps changing.
 	maxBucketLoadAttempts = 30
 )
@@ -85,11 +89,14 @@ type bucketCopies struct {
 	changes atomic.Uint64
 	// dropped is the last change of a copy that there was no room for any more.
 	dropped atomic.Uint64
+	// unlocked holds the buckets that had no Object Lock when a filer was asked.
+	unlocked *expirable.LRU[string, struct{}]
 }
 
 func (bc *bucketCopies) init() {
 	bc.once.Do(func() {
 		bc.locks = util.NewLockTable[string]()
+		bc.unlocked = expirable.NewLRU[string, struct{}](bucketCacheCapacity, nil, bucketUnlockedTTL)
 		bc.newest, _ = lru.NewWithEvict(bucketCacheCapacity, func(_ string, c *bucketCopy) {
 			for last := bc.dropped.Load(); c.change > last && !bc.dropped.CompareAndSwap(last, c.change); last = bc.dropped.Load() {
 			}

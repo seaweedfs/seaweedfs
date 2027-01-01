@@ -1625,9 +1625,14 @@ func (m *IAMManager) AssumeRoleWithWebIdentity(ctx context.Context, request *sts
 		return m.stsService.AssumeRoleWithWebIdentity(ctx, request)
 	}
 
+	// Before the role is looked up: what an unverified caller is told does not
+	// depend on it. STS validates the token again with the provider for its account.
+	if err := m.stsService.CheckWebIdentityToken(ctx, request.WebIdentityToken); err != nil {
+		return nil, fmt.Errorf("failed to validate web identity token: %w", err)
+	}
 	roleDef, err := m.requestedRole(ctx, request.RoleArn)
 	if err != nil {
-		return nil, fmt.Errorf("role not found: %s", utils.ExtractRoleNameFromArn(request.RoleArn))
+		return nil, webIdentityRoleError(utils.ExtractRoleNameFromArn(request.RoleArn), err)
 	}
 	// STS takes the account whose provider validates the token from the ARN.
 	request.RoleArn = m.RoleARN(request.RoleArn, roleDef)
@@ -1636,13 +1641,20 @@ func (m *IAMManager) AssumeRoleWithWebIdentity(ctx context.Context, request *sts
 	// validating the token must be either global (AccountID="") or also live
 	// in account A.
 	if err := m.enforceProviderAccountScope(ctx, request); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", sts.ErrTypedRoleAssumptionDenied, err)
+	}
+	// The provider for that account can refuse a token that another one accepts.
+	if _, _, err := m.stsService.ValidateWebIdentityTokenForAccount(ctx, request.WebIdentityToken, utils.ParseRoleARN(request.RoleArn).AccountID); err != nil {
+		if errors.Is(err, sts.ErrTypedTokenExpired) {
+			return nil, fmt.Errorf("failed to validate web identity token: %w", err)
+		}
+		return nil, fmt.Errorf("%w: %w", sts.ErrTypedRoleAssumptionDenied, err)
 	}
 
 	// Validate trust policy before allowing STS to assume the role
 	ctx = sts.WithRequestedSession(ctx, request.RoleSessionName, request.DurationSeconds)
 	if err := m.validateTrustPolicyForWebIdentity(ctx, roleDef, request.RoleArn, request.WebIdentityToken, request.DurationSeconds); err != nil {
-		return nil, fmt.Errorf("trust policy validation failed: %w", err)
+		return nil, fmt.Errorf("%w: trust policy validation failed: %w", sts.ErrTypedRoleAssumptionDenied, err)
 	}
 
 	// Apply role-level MaxSessionDuration cap. The STS service still applies
@@ -1653,6 +1665,14 @@ func (m *IAMManager) AssumeRoleWithWebIdentity(ctx context.Context, request *sts
 
 	// Use STS service to assume the role
 	return m.stsService.AssumeRoleWithWebIdentity(ctx, request)
+}
+
+// webIdentityRoleError tells a role that does not exist from one that could not be read.
+func webIdentityRoleError(roleName string, err error) error {
+	if roleName != "" && !errors.Is(err, ErrRoleNotFound) {
+		return fmt.Errorf("%w: %w", sts.ErrTypedInternal, err)
+	}
+	return fmt.Errorf("%w: role not found: %s", sts.ErrTypedRoleAssumptionDenied, roleName)
 }
 
 // enforceProviderAccountScope checks that the OIDC provider matching the
@@ -2556,7 +2576,7 @@ func (m *IAMManager) ValidateTrustPolicyForWebIdentity(ctx context.Context, role
 	// Get role definition
 	roleDef, err := m.roleStore.GetRole(ctx, m.getFilerAddress(), roleName)
 	if err != nil {
-		return fmt.Errorf("role not found: %s", roleName)
+		return webIdentityRoleError(roleName, err)
 	}
 
 	// Use existing trust policy validation logic

@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -196,5 +199,137 @@ func TestFilerConfFirstReload(t *testing.T) {
 		if f.FilerConf == nil || !f.FilerConf.MatchStorageRule("/data/file").GetFsync() {
 			t.Error("missing fsync rule after first reload")
 		}
+	}
+}
+
+// Without its file the configuration has no rules, as after a restart.
+func TestFilerConfRulesGoWithTheFile(t *testing.T) {
+	ctx := context.Background()
+	confPath := util.NewFullPath(DirectoryEtcSeaweedFS, FilerConfName)
+	rules := []byte(`{"locations":[{"locationPrefix":"/data/","fsync":true}]}`)
+	conf := &filer_pb.Entry{Name: FilerConfName, Content: rules}
+	hasRule := func(f *Filer) bool { return f.FilerConf.MatchStorageRule("/data/file").GetFsync() }
+	start := func(t *testing.T) *Filer {
+		f := newTestFiler(t, newStubFilerStore(), nil)
+		if err := f.CreateEntry(ctx, &Entry{FullPath: confPath, Attr: Attr{Mode: 0644}, Content: rules}, nil, false, false, nil, false, 0); err != nil {
+			t.Fatal(err)
+		}
+		if !hasRule(f) {
+			t.Fatal("no rule after filer.conf was written")
+		}
+		return f
+	}
+
+	for name, path := range map[string]util.FullPath{"file deleted": confPath, "folder deleted": DirectoryEtcSeaweedFS} {
+		t.Run(name, func(t *testing.T) {
+			f := start(t)
+			if err := f.DeleteEntryMetaAndData(ctx, path, true, false, false, false, nil, time.Time{}); err != nil {
+				t.Fatal(err)
+			}
+			if hasRule(f) {
+				t.Error("the rule of the deleted filer.conf still applies")
+			}
+		})
+	}
+	t.Run("file moved away", func(t *testing.T) {
+		f := start(t)
+		if err := f.Store.DeleteEntry(ctx, confPath); err != nil {
+			t.Fatal(err)
+		}
+		f.onMetadataChangeEvent(&filer_pb.SubscribeMetadataResponse{
+			Directory:         DirectoryEtcSeaweedFS,
+			EventNotification: &filer_pb.EventNotification{OldEntry: conf, NewEntry: conf, NewParentPath: "/backup"},
+		})
+		if hasRule(f) {
+			t.Error("the rule of the moved filer.conf still applies")
+		}
+	})
+	t.Run("old delete of a file that is there again", func(t *testing.T) {
+		f := start(t)
+		f.onMetadataChangeEvent(&filer_pb.SubscribeMetadataResponse{
+			Directory:         DirectoryEtcSeaweedFS,
+			EventNotification: &filer_pb.EventNotification{OldEntry: conf},
+		})
+		if !hasRule(f) {
+			t.Error("the rule of the present filer.conf is gone")
+		}
+	})
+}
+
+// changingStore calls onLookup once, after a lookup and before its answer.
+type changingStore struct {
+	*stubFilerStore
+	onLookup func()
+}
+
+func (s *changingStore) FindEntry(ctx context.Context, p util.FullPath) (*Entry, error) {
+	entry, err := s.stubFilerStore.FindEntry(ctx, p)
+	if onLookup := s.onLookup; onLookup != nil {
+		s.onLookup = nil
+		onLookup()
+	}
+	return entry, err
+}
+
+// The rules of filer.conf are the ones it has after a change that comes while it is read.
+func TestFilerConfChangedWhileItIsRead(t *testing.T) {
+	ctx, path := context.Background(), util.NewFullPath(DirectoryEtcSeaweedFS, FilerConfName)
+	store := &changingStore{stubFilerStore: newStubFilerStore()}
+	f := newTestFiler(t, store.stubFilerStore, nil)
+	f.Store = NewFilerStoreWrapper(store)
+	write := func() {
+		conf := &Entry{FullPath: path, Attr: Attr{Mode: 0644}, Content: []byte(`{"locations":[{"locationPrefix":"/data/","fsync":true}]}`)}
+		if err := f.CreateEntry(ctx, conf, nil, false, false, nil, false, 0); err != nil {
+			t.Error(err)
+		}
+	}
+
+	store.onLookup = write
+	f.LoadFilerConf()
+	if !f.FilerConf.MatchStorageRule("/data/file").GetFsync() {
+		t.Error("the rule of a new filer.conf is gone")
+	}
+
+	store.onLookup = func() {
+		if err := f.Store.DeleteEntry(ctx, path); err != nil {
+			t.Error(err)
+		}
+		f.LoadFilerConf() // as its event does
+	}
+	f.LoadFilerConf()
+	if f.FilerConf.MatchStorageRule("/data/file").GetFsync() {
+		t.Error("the rule of a deleted filer.conf is back")
+	}
+}
+
+// The rules of filer.conf do not come back with chunks that were still being read
+// when the file was deleted.
+func TestFilerConfDeletedWhileItsChunksAreRead(t *testing.T) {
+	content := []byte(`{"locations":[{"locationPrefix":"/data/","fsync":true}]}`)
+	var f *Filer
+	deleted := false
+	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if deleted {
+			f.LoadFilerConf() // as the event of the delete does; the store has no filer.conf
+		}
+		_, _ = w.Write(content)
+	}))
+	t.Cleanup(volume.Close)
+	f, _ = newFilerWithMaster(t, &lookupOnlyMaster{volumeUrl: strings.TrimPrefix(volume.URL, "http://")})
+	size := uint64(len(content))
+	conf := &filer_pb.Entry{
+		Name:       FilerConfName,
+		Attributes: &filer_pb.FuseAttributes{FileSize: size},
+		Chunks:     []*filer_pb.FileChunk{{FileId: "1,0123456789", Size: size}},
+	}
+
+	f.reloadFilerConfiguration(conf)
+	if !f.FilerConf.MatchStorageRule("/data/file").GetFsync() {
+		t.Fatal("no rule after filer.conf was written")
+	}
+	deleted = true
+	f.reloadFilerConfiguration(conf)
+	if f.FilerConf.MatchStorageRule("/data/file").GetFsync() {
+		t.Error("the rule of a deleted filer.conf is back")
 	}
 }

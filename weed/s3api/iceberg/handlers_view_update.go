@@ -124,7 +124,8 @@ func (s *Server) handleUpdateView(w http.ResponseWriter, r *http.Request) {
 		}
 		metadataFileName, newMetadataLocation, stageToken, err := s.stageOwnedMetadata(r.Context(), metadataBucket, metadataPath, location, metadataFileName, metadataBytes)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to save view metadata file: "+err.Error())
+			reqErr := saveMetadataError("view metadata file", err)
+			writeError(w, reqErr.status, reqErr.errType, reqErr.message)
 			return
 		}
 
