@@ -210,10 +210,10 @@ func (s *Server) storageOptions(r *http.Request, bucket, location string, vend b
 	return options, nil
 }
 
-// mayUpdateTable reports whether the caller may commit to the table the
-// credentials would cover, the same gate the Iceberg catalog applies so a
+// mayUpdateTable reports whether the caller may commit to the table at
+// location, which the credentials would cover, the same gate the Iceberg catalog applies so a
 // read-only caller never gets write-capable storage_options.
-func (s *Server) mayUpdateTable(r *http.Request, bucket string, ns []string, name string) bool {
+func (s *Server) mayUpdateTable(r *http.Request, bucket string, ns []string, name, location string) bool {
 	if !s.mayWriteNamespace(r, bucket, ns) {
 		return false
 	}
@@ -224,7 +224,7 @@ func (s *Server) mayUpdateTable(r *http.Request, bucket string, ns []string, nam
 	}
 	identityName := s3_constants.GetIdentityNameFromContext(r)
 	err := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		return s.tablesManager.AuthorizeUpdateTable(r.Context(), s3tables.NewManagerClient(client), req, identityName)
+		return s.tablesManager.AuthorizeUpdateTable(r.Context(), s3tables.NewManagerClient(client), req, location, identityName)
 	})
 	if err != nil {
 		glog.V(1).Infof("lance: UpdateTable check for %s/%s failed, vending read-only: %v", bucket, name, err)
@@ -232,9 +232,9 @@ func (s *Server) mayUpdateTable(r *http.Request, bucket string, ns []string, nam
 	return err == nil
 }
 
-// authorizeUpdateTable checks the grant a change to the table's catalog state
-// needs; a cluster process goes through the trusted manager.
-func (s *Server) authorizeUpdateTable(r *http.Request, bucket string, ns []string, name string) error {
+// authorizeUpdateTable checks the grant a change to the catalog state of the
+// table at location needs; a cluster process goes through the trusted manager.
+func (s *Server) authorizeUpdateTable(r *http.Request, bucket string, ns []string, name, location string) error {
 	req := &s3tables.UpdateTableRequest{
 		TableBucketARN: bucketARN(bucket),
 		Namespace:      ns,
@@ -242,7 +242,7 @@ func (s *Server) authorizeUpdateTable(r *http.Request, bucket string, ns []strin
 	}
 	identityName := s3_constants.GetIdentityNameFromContext(r)
 	return s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		return s.manager(r).AuthorizeUpdateTable(r.Context(), s3tables.NewManagerClient(client), req, identityName)
+		return s.manager(r).AuthorizeUpdateTable(r.Context(), s3tables.NewManagerClient(client), req, location, identityName)
 	})
 }
 

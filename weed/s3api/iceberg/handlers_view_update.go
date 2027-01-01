@@ -48,7 +48,8 @@ func (s *Server) handleUpdateView(w http.ResponseWriter, r *http.Request) {
 			writeManagerError(w, err)
 			return
 		}
-		if reqErr := s.authorizeViewCommit(r.Context(), bucketARN, namespace, viewName, identityName); reqErr != nil {
+		location := s3tables.TableLocation(s3tables.GetTableResponse{MetadataLocation: getResp.MetadataLocation}, bucketName, namespace, viewName)
+		if reqErr := s.authorizeViewCommit(r.Context(), bucketARN, namespace, viewName, location, identityName); reqErr != nil {
 			writeError(w, reqErr.status, reqErr.errType, reqErr.message)
 			return
 		}
@@ -87,10 +88,6 @@ func (s *Server) handleUpdateView(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		location := tableLocationFromMetadataLocation(getResp.MetadataLocation)
-		if location == "" {
-			location = newMetadata.Location()
-		}
 		metadataVersion := getResp.MetadataVersion + 1
 		metadataFileName := fmt.Sprintf("v%d.metadata.json", metadataVersion)
 		newMetadataLocation := fmt.Sprintf("%s/metadata/%s", strings.TrimSuffix(location, "/"), metadataFileName)

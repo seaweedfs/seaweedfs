@@ -466,7 +466,7 @@ func (s3a *S3ApiServer) removeDirectoryMarker(ctx context.Context, client filer_
 	}
 
 	demoted := proto.Clone(marker).(*filer_pb.Entry)
-	clearDirectoryMarkerMetadata(demoted)
+	demoted.ClearDirectoryKeyObject()
 	resp, err = sendObjectTransaction(ctx, client, &filer_pb.ObjectTransactionRequest{
 		RequestId: uuid.NewString(),
 		LockKey:   lockKey,
@@ -741,7 +741,7 @@ func (s3a *S3ApiServer) deleteObjectKey(ctx context.Context, client filer_pb.Sea
 				return 0, nil
 			}
 			demoted := proto.Clone(entry).(*filer_pb.Entry)
-			clearDirectoryMarkerMetadata(demoted)
+			demoted.ClearDirectoryKeyObject()
 			updated, updateErr := filer_pb.UpdateEntryWithResponse(ctx, client, &filer_pb.UpdateEntryRequest{Directory: dir, Entry: demoted, Condition: guard})
 			switch status.Code(updateErr) {
 			case codes.OK:

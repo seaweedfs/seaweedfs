@@ -156,18 +156,23 @@ func decodeContinuationToken(token string) (string, error) {
 }
 
 // bucketVisibleToIdentity reports whether ListBuckets should include the bucket:
-// the identity owns it or has explicit permission to list it.
-func (s3a *S3ApiServer) bucketVisibleToIdentity(r *http.Request, bucket, owner string, identity *Identity) bool {
+// the identity owns it or has explicit permission to list it. It is an error if
+// the bucket cannot be read to decide that.
+func (s3a *S3ApiServer) bucketVisibleToIdentity(r *http.Request, bucket, owner string, identity *Identity) (bool, error) {
 	if !s3a.iam.isEnabled() {
-		return true
+		return true, nil
 	}
 	if !identity.allowsPermissionBoundary(r, s3_constants.ACTION_LIST, bucket, "") {
-		return false
+		return false, nil
 	}
 	if isBucketOwnedByIdentity(owner, identity) {
-		return true
+		return true, nil
 	}
-	return s3a.iam.VerifyActionPermission(r, identity, s3_constants.ACTION_LIST, bucket, "") == s3err.ErrNone
+	errCode := s3a.iam.VerifyActionPermission(r, identity, s3_constants.ACTION_LIST, bucket, "")
+	if errCode == s3err.ErrInternalError {
+		return false, fmt.Errorf("bucket %s cannot be read to check the access to it", bucket)
+	}
+	return errCode == s3err.ErrNone, nil
 }
 
 // scanVisibleBuckets pages through /buckets and collects up to maxBuckets
@@ -188,7 +193,11 @@ func (s3a *S3ApiServer) scanVisibleBuckets(r *http.Request, identity *Identity, 
 			if !entry.IsDirectory || strings.HasPrefix(entry.Name, ".") {
 				continue
 			}
-			if !s3a.bucketVisibleToIdentity(r, entry.Name, bucketEntryOwner(entry), identity) {
+			visible, err := s3a.bucketVisibleToIdentity(r, entry.Name, bucketEntryOwner(entry), identity)
+			if err != nil {
+				return nil, "", err
+			}
+			if !visible {
 				continue
 			}
 			buckets = append(buckets, ListAllMyBucketsEntry{
@@ -215,7 +224,7 @@ func (s3a *S3ApiServer) scanVisibleBuckets(r *http.Request, identity *Identity, 
 //
 // Ownership rules:
 // - Admin users: considered owners of all buckets
-// - Non-admin users: own buckets whose owner id matches identity.Name
+// - Non-admin users: own buckets whose owner id matches identity.Name or formerOwnerID
 // - Buckets without owner metadata are not owned by anyone (except admins)
 func isBucketOwnedByIdentity(owner string, identity *Identity) bool {
 	if identity == nil {
@@ -229,7 +238,7 @@ func isBucketOwnedByIdentity(owner string, identity *Identity) bool {
 
 	// Non-admin users with no name cannot own buckets.
 	// This prevents misconfigured identities from matching buckets with empty owner IDs.
-	return identity.Name != "" && identity.Name == owner
+	return owner != "" && (owner == identity.Name || owner == identity.formerOwnerID)
 }
 
 func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request) {
@@ -381,8 +390,10 @@ func (s3a *S3ApiServer) PutBucketHandler(w http.ResponseWriter, r *http.Request)
 
 	// If collection exists but bucket directory doesn't, this is an inconsistent state
 	// that can occur when a previous bucket deletion partially completed (collection
-	// deletion failed but directory deletion succeeded, or volumes were recreated).
-	// Recover by proceeding to create the missing bucket directory.
+	// deletion failed but directory deletion succeeded, or volumes were recreated),
+	// or another client uses a collection of that name.
+	// Proceed to create the missing bucket directory. The filer keeps the collection
+	// when this bucket is deleted.
 	if collectionExists {
 		glog.Warningf("PutBucketHandler: collection exists but bucket directory missing for %s, recovering by creating bucket directory", bucket)
 	}
@@ -771,7 +782,7 @@ func (s3a *S3ApiServer) existingBucketError(r *http.Request, bucket, currentIden
 	}
 
 	// Different owner: the name is taken in the shared namespace.
-	if existingOwnerId != "" && existingOwnerId != currentIdentityId {
+	if existingOwnerId != "" && existingOwnerId != currentIdentityId && !isFormerOwner(r, existingOwnerId) {
 		glog.V(3).Infof("PutBucketHandler: bucket %s owned by %s, requested by %s", bucket, existingOwnerId, currentIdentityId)
 		return s3err.ErrBucketAlreadyExists
 	}
@@ -1125,6 +1136,10 @@ func (s3a *S3ApiServer) AuthWithPublicRead(handler http.HandlerFunc, action Acti
 			// Loading the bucket config on a cache miss also refreshes the
 			// compiled policy, so a remotely deleted policy cannot leave a
 			// stale verdict in the engine.
+			if errCode := s3a.iam.loadBucketPolicy(bucket); errCode != s3err.ErrNone {
+				s3err.WriteErrorResponse(w, r, errCode)
+				return
+			}
 			isPublic := s3a.isBucketPublicRead(bucket)
 			glog.V(4).Infof("AuthWithPublicRead: bucket=%s, isPublicACL=%v", bucket, isPublic)
 

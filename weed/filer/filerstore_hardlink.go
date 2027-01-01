@@ -374,8 +374,7 @@ func (fsw *FilerStoreWrapper) writeLinkPaths(ctx context.Context, hardLinkId Har
 
 // linkedPaths returns those of paths that hold the hard link in the store. A
 // path-specific store is read with outerCtx, outside the transaction of ctx; a
-// name there counts as linked when outerCtx is in a transaction itself, which
-// may be taken for one of that store.
+// name there counts as linked when outerCtx is in a transaction itself.
 func (fsw *FilerStoreWrapper) linkedPaths(ctx, outerCtx context.Context, hardLinkId HardLinkId, paths []string) (linked []string, err error) {
 	for _, path := range paths {
 		store, findCtx := fsw.getActualStore(util.FullPath(path)), ctx

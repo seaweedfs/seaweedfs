@@ -83,6 +83,7 @@ func (fs *FilerServer) extractZipArchive(ctx context.Context, w http.ResponseWri
 		return
 	}
 	defer cleanup()
+	ctx = filer.WithZipMemberCharge(ctx, size)
 	zr, err := zip.NewReader(ra, size)
 	if err != nil {
 		writeJsonError(w, r, http.StatusBadRequest, fmt.Errorf("extract zip: %w", err))

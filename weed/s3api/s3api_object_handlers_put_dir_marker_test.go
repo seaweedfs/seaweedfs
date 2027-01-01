@@ -255,3 +255,16 @@ func TestPutObjectDirectoryKeyOversizedTrailerIsInvalidRequest(t *testing.T) {
 	defer filer.mu.Unlock()
 	require.Nil(t, filer.entries["/buckets/b/dir"], "directory marker created")
 }
+
+// putToFiler names the entry by the last element of the path, so it takes no path that
+// ends in a slash.
+func TestPutToFilerRefusesADirectoryPath(t *testing.T) {
+	s3a, f, volume := newHeaderTestServer(t, "")
+	for _, filePath := range []string{"/buckets/b/dir/", "/buckets/b/"} {
+		r := httptest.NewRequest(http.MethodPut, filePath, strings.NewReader("body"))
+		_, code, _ := s3a.putToFiler(r, filePath, r.Body, "b", "", 1, 0, nil, false, "")
+		require.Equal(t, s3err.ErrEntityTooLarge, code, filePath)
+	}
+	require.Zero(t, volume.storedCount())
+	require.Empty(t, f.entries)
+}

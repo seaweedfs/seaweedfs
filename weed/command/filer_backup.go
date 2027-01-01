@@ -212,9 +212,18 @@ func doFilerBackup(grpcDialOption grpc.DialOption, backupOption *FilerBackupOpti
 
 	var flattener *s3VersionFlattener
 	if *backupOption.s3FlattenVersions {
+		var bucketsPath string
+		if err := filerSource.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+			resp, err := client.GetFilerConfiguration(context.Background(), &filer_pb.GetFilerConfigurationRequest{})
+			bucketsPath = resp.GetDirBuckets()
+			return err
+		}); err != nil {
+			return resumeTsNs, fmt.Errorf("read the buckets folder of %s: %w", sourceFiler, err)
+		}
 		flattener = &s3VersionFlattener{
 			filerSource:         filerSource,
 			dataSink:            dataSink,
+			bucketsPath:         bucketsPath,
 			sourcePath:          sourcePath,
 			targetPath:          targetPath,
 			doDeleteFiles:       *backupOption.doDeleteFiles,
@@ -609,19 +618,13 @@ func runInitialSnapshot(
 		}
 
 		if flattener != nil {
-			if insideVersionsDir(parent) && strings.HasPrefix(entry.Name, "v_") {
-				return nil
-			}
-			if entry.IsDirectory && isVersionsDirName(entry.Name) {
-				// Seed only the version the pointer names; every other version
-				// file is skipped by the check above.
-				err := flattener.applyLatest(parentPath.Child(entry.Name), entry, true, nil)
+			if handled, err := flattener.seed(parentPath, entry); handled {
 				if skipSSEC(source, err) {
 					return nil
 				}
 				if err != nil && ignore404Error {
 					if isIgnorable404(err) {
-						glog.V(0).Infof("initialSnapshot: versions dir %s moved on, ignore it: %s", sourceKey, err.Error())
+						glog.V(0).Infof("initialSnapshot: %s moved on, ignore it: %s", sourceKey, err.Error())
 						return nil
 					}
 					if isSourceLookupError(err) && filersink.SourceSupersedes(ctx, filerSource, sourceKey, filersink.EntryMtimeNs(entry)) {

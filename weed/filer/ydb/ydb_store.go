@@ -428,6 +428,7 @@ func (store *YdbStore) Shutdown() {
 }
 
 var _ filer.BucketAware = (*YdbStore)(nil)
+var _ filer.BucketForgetter = (*YdbStore)(nil)
 
 func (store *YdbStore) CanDropWholeBucket() bool {
 	return store.SupportBucketTable
@@ -473,6 +474,12 @@ func (store *YdbStore) OnBucketDeletion(bucket string) {
 	if store.dbs == nil {
 		return
 	}
+	delete(store.dbs, bucket)
+}
+
+func (store *YdbStore) ForgetBucket(bucket string) {
+	store.dbsLock.Lock()
+	defer store.dbsLock.Unlock()
 	delete(store.dbs, bucket)
 }
 

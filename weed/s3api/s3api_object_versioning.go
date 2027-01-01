@@ -71,16 +71,25 @@ func (s3a *S3ApiServer) markVersionNoncurrent(bucketDir, versionsObjectPath, fil
 		return
 	}
 	versionsDir := bucketDir + "/" + versionsObjectPath
-	entry, err := s3a.getEntry(versionsDir, fileName)
+	// Sent through the current filer, where the caller moves the pointer next: it
+	// has the owner's stamp by the time it answers.
+	exists := clause(filer_pb.WriteCondition_IF_EXISTS)
+	stamp := &filer_pb.ObjectMutation{
+		Type:        filer_pb.ObjectMutation_PATCH_EXTENDED,
+		Directory:   versionsDir,
+		Name:        fileName,
+		SetExtended: map[string][]byte{s3_constants.ExtNoncurrentSinceNsKey: []byte(strconv.FormatInt(demotionNs, 10))},
+	}
+	_, err := s3a.patchVersionFile("", exists, stamp)
+	if status.Code(err) == codes.FailedPrecondition {
+		// The owner may not have the version yet: stamp it on the current filer.
+		_, err = patchAnswer(s3a.objectTxnOnFiler("", &filer_pb.ObjectTransactionRequest{
+			LockKey:   versionsDir + "/" + fileName,
+			Condition: exists,
+			Mutations: []*filer_pb.ObjectMutation{stamp},
+		}))
+	}
 	if err != nil {
-		glog.V(2).Infof("markVersionNoncurrent: skip %s/%s: %v", versionsDir, fileName, err)
-		return
-	}
-	if entry.Extended == nil {
-		entry.Extended = make(map[string][]byte)
-	}
-	entry.Extended[s3_constants.ExtNoncurrentSinceNsKey] = []byte(strconv.FormatInt(demotionNs, 10))
-	if err := s3a.updateEntry(versionsDir, entry); err != nil {
 		glog.V(2).Infof("markVersionNoncurrent: update %s/%s: %v", versionsDir, fileName, err)
 	}
 }
@@ -101,7 +110,7 @@ func (s3a *S3ApiServer) clearVersionNoncurrent(versionsDir, fileName string) {
 		}
 		cleared := proto.Clone(entry).(*filer_pb.Entry)
 		delete(cleared.Extended, s3_constants.ExtNoncurrentSinceNsKey)
-		_, err = s3a.conditionalUpdateEntry(context.Background(), versionsDir, cleared, entry)
+		_, err = s3a.patchVersionFile("", entryUnchanged(entry), extendedPatch(versionsDir, entry, cleared))
 		if status.Code(err) != codes.FailedPrecondition {
 			if err != nil {
 				glog.V(1).Infof("clearVersionNoncurrent: update %s/%s: %v", versionsDir, fileName, err)
@@ -3392,6 +3401,12 @@ func nullObjectWins(regular, latest *filer_pb.Entry) bool {
 		return true
 	}
 	return regular.GetAttributes().GetMtime() > latest.GetAttributes().GetMtime()
+}
+
+// NullObjectWins exposes nullObjectWins to callers outside this package that resolve
+// the current version without a pointer.
+func NullObjectWins(regular, latest *filer_pb.Entry) bool {
+	return nullObjectWins(regular, latest)
 }
 
 // nullVersionIsLatest reports the explicit signal a suspended-versioning write

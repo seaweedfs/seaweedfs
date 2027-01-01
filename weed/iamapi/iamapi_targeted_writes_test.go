@@ -219,6 +219,47 @@ func TestIamApiPutUserPolicyTargeted(t *testing.T) {
 	assert.NotEmpty(t, ident.Actions, "recomputed Actions must be persisted for the one identity")
 }
 
+// The S3 servers decide by the document, so it can have what no action stands for.
+// The user gets no actions then, also not those that it had from the policy before.
+func TestIamApiInlinePolicyKeepsTheDocument(t *testing.T) {
+	for name, document := range map[string]string{
+		"a denial":                  `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"arn:aws:s3:::*"},{"Effect":"Deny","Action":"s3:DeleteObject","Resource":"*"}]}`,
+		"another service":           `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sts:AssumeRole","Resource":"*"}]}`,
+		"an action without a grant": `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:CreateBucket","Resource":"arn:aws:s3:::*"}]}`,
+	} {
+		for _, owner := range []string{"user", "group"} {
+			t.Run(name+" "+owner, func(t *testing.T) {
+				srv, cm, saver, _ := targetedIamApiServer()
+				ctx := context.Background()
+				require.NoError(t, cm.CreateUser(ctx, &iam_pb.Identity{Name: "alice"}))
+				require.NoError(t, cm.CreateGroup(ctx, &iam_pb.Group{Name: "ops", Members: []string{"alice"}}))
+				for i, put := range []string{targetedTestPolicy, document} {
+					api := iam.New(session.New())
+					req, _ := api.PutUserPolicyRequest(&iam.PutUserPolicyInput{UserName: aws.String("alice"), PolicyName: aws.String("p"), PolicyDocument: aws.String(put)})
+					if owner == "group" {
+						req, _ = api.PutGroupPolicyRequest(&iam.PutGroupPolicyInput{GroupName: aws.String("ops"), PolicyName: aws.String("p"), PolicyDocument: aws.String(put)})
+					}
+					_ = req.Build()
+					resp, err := executeRequestWith(srv, req.HTTPRequest, nil)
+					require.NoError(t, err)
+					require.Equal(t, http.StatusOK, resp.Code, "%s", resp.Body)
+					ident, err := cm.GetUser(ctx, "alice")
+					require.NoError(t, err)
+					assert.Equal(t, i == 0, len(ident.Actions) > 0, "%v", ident.Actions)
+				}
+
+				kept := saver.policies.InlinePolicies["alice"]["p"]
+				if owner == "group" {
+					kept = saver.policies.GroupInlinePolicies["ops"]["p"]
+				}
+				text, err := json.Marshal(kept)
+				require.NoError(t, err)
+				assert.JSONEq(t, document, string(text))
+			})
+		}
+	}
+}
+
 func TestIamApiDeleteUserPolicyTargeted(t *testing.T) {
 	srv, cm, counter, rec := targetedIamApiServer()
 	ctx := context.Background()
@@ -276,13 +317,6 @@ func (s *halfDeleteStore) UpdateUser(ctx context.Context, username string, ident
 	return s.MemoryStore.UpdateUser(ctx, username, identity)
 }
 
-func (s *halfDeleteStore) SaveConfiguration(ctx context.Context, config *iam_pb.S3ApiConfiguration) error {
-	if err := s.fail("SaveConfiguration"); err != nil {
-		return err
-	}
-	return s.MemoryStore.SaveConfiguration(ctx, config)
-}
-
 func (s *halfDeleteStore) PutUserInlinePolicy(ctx context.Context, userName, policyName string, document policy_engine.PolicyDocument) error {
 	if err := s.fail("PutUserInlinePolicy"); err != nil {
 		return err
@@ -316,7 +350,7 @@ func TestIamApiDeletePolicyAgainAfterAFailure(t *testing.T) {
 	for _, tc := range []struct{ kind, name, write string }{
 		{"User", "alice", "UpdateUser"},
 		{"User", "alice", "DeleteUserInlinePolicy"},
-		{"Group", "devs", "SaveConfiguration"},
+		{"Group", "devs", "UpdateUser"},
 		{"Group", "devs", "DeleteGroupInlinePolicy"},
 	} {
 		t.Run(tc.kind+"/"+tc.write, func(t *testing.T) {

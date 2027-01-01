@@ -515,7 +515,8 @@ func (e *PolicyEngine) AddPolicy(filerAddress string, name string, policy *Polic
 }
 
 // SetRuntimePolicies installs the policies this server holds itself. They go ahead of
-// the store, which does not get them and whose cached policies are read again.
+// the store, which does not get them and whose cached policies are read again. A nil
+// document grants nothing and keeps its name taken.
 func (e *PolicyEngine) SetRuntimePolicies(policies map[string]*PolicyDocument) {
 	e.runtimePolicies.Store(&policies)
 	if cached, ok := e.store.(interface{ ExpireCache() }); ok {
@@ -526,6 +527,9 @@ func (e *PolicyEngine) SetRuntimePolicies(policies map[string]*PolicyDocument) {
 func (e *PolicyEngine) lookupPolicy(ctx context.Context, runtime *map[string]*PolicyDocument, filerAddress string, name string) (*PolicyDocument, error) {
 	if runtime != nil {
 		if document, found := (*runtime)[name]; found {
+			if document == nil {
+				return nil, fmt.Errorf("policy %s of the config file cannot be used", name)
+			}
 			return copyPolicyDocument(document), nil
 		}
 	}
