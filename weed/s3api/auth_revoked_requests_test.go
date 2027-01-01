@@ -533,7 +533,7 @@ func (h *readHook) Read(p []byte) (int, error) {
 // What a handler authorizes from the body of a request is decided on the
 // permissions as they are when the body arrives.
 func TestBodyIsAuthorizedWithCurrentPermissions(t *testing.T) {
-	until := func(d time.Duration) string { return time.Now().Add(d).UTC().Format(time.RFC3339) }
+	until := time.Now().Add(time.Hour).UTC()
 	locked := &filer_pb.Entry{Name: "locked", Attributes: &filer_pb.FuseAttributes{Mtime: 1}, Extended: map[string][]byte{
 		s3_constants.ExtObjectLockModeKey:     []byte(s3_constants.RetentionModeGovernance),
 		s3_constants.ExtRetentionUntilDateKey: []byte(fmt.Sprint(time.Now().Add(24 * time.Hour).Unix())),
@@ -548,6 +548,8 @@ func TestBodyIsAuthorizedWithCurrentPermissions(t *testing.T) {
 		body                         string
 		before, after                []string
 		refused, done                string
+		changed                      string
+		extended                     map[string]string
 	}{
 		{
 			name: "DeleteObjects", method: http.MethodPost, target: "/b?delete", body: deletes,
@@ -566,15 +568,19 @@ func TestBodyIsAuthorizedWithCurrentPermissions(t *testing.T) {
 			config:  lockConfig,
 			handler: func(s *S3ApiServer) http.HandlerFunc { return s.PutObjectHandler }, action: s3_constants.ACTION_WRITE,
 			before: []string{"Write:b", "BypassGovernanceRetention:b"}, after: []string{"Write:b"},
-			refused: "up/locked: AccessDenied",
+			refused: "up/locked: AccessDenied", done: `{"extracted":null}`,
+			changed:  "/buckets/b/up/locked",
+			extended: map[string]string{s3_constants.ExtETagKey: "d41d8cd98f00b204e9800998ecf8427e", s3_constants.ExtRetentionUntilDateKey: ""},
 		},
 		{
 			name: "PutObjectRetention", method: http.MethodPut, target: "/b/locked?retention", object: "locked",
-			body:    `<Retention><Mode>GOVERNANCE</Mode><RetainUntilDate>` + until(time.Hour) + `</RetainUntilDate></Retention>`,
+			body:    `<Retention><Mode>GOVERNANCE</Mode><RetainUntilDate>` + until.Format(time.RFC3339) + `</RetainUntilDate></Retention>`,
 			config:  lockConfig,
 			handler: func(s *S3ApiServer) http.HandlerFunc { return s.PutObjectRetentionHandler }, action: s3_constants.ACTION_PUT_OBJECT_RETENTION,
 			before: []string{"PutObjectRetention:b", "BypassGovernanceRetention:b"}, after: []string{"PutObjectRetention:b"},
-			refused: "<Code>AccessDenied</Code>",
+			refused:  "<Code>AccessDenied</Code>",
+			changed:  "/buckets/b/locked",
+			extended: map[string]string{s3_constants.ExtRetentionUntilDateKey: fmt.Sprint(until.Unix())},
 		},
 	} {
 		for _, revoked := range []bool{false, true} {
@@ -622,6 +628,12 @@ func TestBodyIsAuthorizedWithCurrentPermissions(t *testing.T) {
 				} else {
 					assert.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 					assert.Contains(t, rec.Body.String(), tc.done)
+					if tc.changed != "" {
+						require.Contains(t, filer.entries, tc.changed)
+					}
+					for key, value := range tc.extended {
+						assert.Equal(t, value, string(filer.entries[tc.changed].Extended[key]), key)
+					}
 				}
 			})
 		}
