@@ -2064,7 +2064,7 @@ async fn read_and_respond(
     let plan = if has_ec_volume && !has_volume {
         read_ec_shard_needle(&state, vid, needle_id, cookie).await
     } else {
-        read_volume_needle(
+        let plan = read_volume_needle(
             &state,
             vid,
             needle_id,
@@ -2073,26 +2073,27 @@ async fn read_and_respond(
             request_kind,
             reservation,
         )
-        .await
-    };
-    let plan = match plan {
-        // The volume left meanwhile. ec.encode leaves its shards here or on other servers.
-        ControlFlow::Break(_) if has_volume && !state.store.read().unwrap().has_volume(vid) => {
-            let has_ec_volume = state.store.read().unwrap().has_ec_volume(vid);
-            if !has_ec_volume {
-                return proxy_missing_volume(
-                    &state,
-                    request.uri(),
-                    request.headers(),
-                    &raw_path,
-                    vid,
-                    &method,
-                )
-                .await;
+        .await;
+        match plan {
+            ControlFlow::Continue(plan) => ControlFlow::Continue(plan),
+            ControlFlow::Break(Some(resp)) => ControlFlow::Break(resp),
+            // ec.encode leaves the shards here or on other servers.
+            ControlFlow::Break(None) => {
+                let has_ec_volume = state.store.read().unwrap().has_ec_volume(vid);
+                if !has_ec_volume {
+                    return proxy_missing_volume(
+                        &state,
+                        request.uri(),
+                        request.headers(),
+                        &raw_path,
+                        vid,
+                        &method,
+                    )
+                    .await;
+                }
+                read_ec_shard_needle(&state, vid, needle_id, cookie).await
             }
-            read_ec_shard_needle(&state, vid, needle_id, cookie).await
         }
-        plan => plan,
     };
     let ReadPlan {
         needle: n,
@@ -2584,7 +2585,7 @@ async fn read_volume_needle(
     read_deleted: bool,
     request_kind: SourceReadRequest,
     reservation: &mut Option<DownloadReservation>,
-) -> ControlFlow<Response, ReadPlan> {
+) -> ControlFlow<Option<Response>, ReadPlan> {
     let has_range = request_kind.has_range;
     let is_head = request_kind.is_head;
 
@@ -2611,21 +2612,22 @@ async fn read_volume_needle(
     let (n, stream_info) = match read {
         Ok(Ok(Some(found))) => found,
         // Cookie mismatch
-        Ok(Ok(None)) => return ControlFlow::Break(read_not_found()),
+        Ok(Ok(None)) => return ControlFlow::Break(Some(read_not_found())),
+        Ok(Err(_)) | Err(_) if !state.store.read().unwrap().has_volume(vid) => {
+            return ControlFlow::Break(None);
+        }
         Ok(Err(crate::storage::volume::VolumeError::NotFound)) => {
-            // the volume can have left after the read was let in
-            let is_here = state.store.read().unwrap().has_volume(vid);
-            return ControlFlow::Break(if is_here {
-                read_invalid_needle()
-            } else {
-                read_volume_not_local()
-            });
+            return ControlFlow::Break(Some(read_invalid_needle()));
         }
         Ok(Err(crate::storage::volume::VolumeError::Deleted)) => {
-            return ControlFlow::Break(read_not_found());
+            return ControlFlow::Break(Some(read_not_found()));
         }
-        Ok(Err(e)) => return ControlFlow::Break(read_internal_error(format!("read error: {}", e))),
-        Err(e) => return ControlFlow::Break(read_internal_error(format!("read error: {}", e))),
+        Ok(Err(e)) => {
+            return ControlFlow::Break(Some(read_internal_error(format!("read error: {}", e))));
+        }
+        Err(e) => {
+            return ControlFlow::Break(Some(read_internal_error(format!("read error: {}", e))));
+        }
     };
 
     // Stream info is only returned for a reply served from the data file.
@@ -9377,20 +9379,40 @@ pub(crate) mod tests {
         let request_kind =
             parse_read_request("/1,77", false, &ReadQueryParams::default(), &Method::GET).1;
         let (here, gone) = (VolumeId(1), VolumeId(9));
-        let answers = [
-            read_volume_needle(&state, here, needle_id, cookie, false, request_kind, &mut None)
-                .await,
-            read_volume_needle(&state, gone, needle_id, cookie, false, request_kind, &mut None)
-                .await,
-            read_ec_shard_needle(&state, gone, needle_id, cookie).await,
-        ];
-        for (answer, marked) in answers.into_iter().zip([false, true, true]) {
-            let ControlFlow::Break(resp) = answer else {
-                panic!("read a file that is not there");
-            };
-            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-            assert_eq!(resp.headers().contains_key(VOLUME_NOT_LOCAL), marked);
-        }
+        let ControlFlow::Break(Some(resp)) = read_volume_needle(
+            &state,
+            here,
+            needle_id,
+            cookie,
+            false,
+            request_kind,
+            &mut None,
+        )
+        .await
+        else {
+            panic!("a missing file must be answered as one");
+        };
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert!(!resp.headers().contains_key(VOLUME_NOT_LOCAL));
+
+        let left = read_volume_needle(
+            &state,
+            gone,
+            needle_id,
+            cookie,
+            false,
+            request_kind,
+            &mut None,
+        )
+        .await;
+        assert!(matches!(left, ControlFlow::Break(None)));
+
+        let ControlFlow::Break(resp) = read_ec_shard_needle(&state, gone, needle_id, cookie).await
+        else {
+            panic!("read a file that is not there");
+        };
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert!(resp.headers().contains_key(VOLUME_NOT_LOCAL));
     }
 
     #[tokio::test(start_paused = true)]
