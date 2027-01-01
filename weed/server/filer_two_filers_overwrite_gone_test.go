@@ -7,13 +7,24 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // updatingStore is the shared store as one filer sees it. Like a SQL store it updates
-// only what is there, and another filer acts right before its first update.
+// only what is there. Another filer acts right before its next update, or before its
+// next lookup of a file.
 type updatingStore struct {
 	*racingStore
-	act func()
+	act        func()
+	beforeFind func()
+}
+
+func (s *updatingStore) FindEntry(ctx context.Context, p util.FullPath) (*filer.Entry, error) {
+	if act := s.beforeFind; act != nil && p == "/ckpt/f" {
+		s.beforeFind = nil
+		act()
+	}
+	return s.racingStore.FindEntry(ctx, p)
 }
 
 func (s *updatingStore) UpdateEntry(ctx context.Context, entry *filer.Entry) error {
@@ -150,6 +161,51 @@ func TestOverwriteOfAFileThatAnotherFilerTakesAway(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// The other filer renames the file, stores another one at the name, and renames that as
+// well before the write is done. Each of them keeps its chunks.
+func TestOverwriteOfAFileThatAnotherFilerTakesAwayTwice(t *testing.T) {
+	const first, second, other = "3,01637037d6", "4,02637037d6", "5,03637037d6"
+	swapNotificationQueue(t, &captureQueue{})
+	ctx := context.Background()
+	shared := newRenameTestStore()
+	h := newRacingFilers(t, shared)
+	write := func(fs *FilerServer, chunks ...string) {
+		req := raceTestCreateRequest("/ckpt/f", false)
+		for _, chunk := range chunks {
+			req.Entry.Chunks = append(req.Entry.Chunks, raceChunk(chunk)...)
+		}
+		if resp, err := fs.CreateEntry(ctx, req); err != nil || resp.Error != "" {
+			t.Errorf("write %v: %v %v", chunks, err, resp)
+		}
+	}
+	rename := func(to string) {
+		if _, err := h.a.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{OldDirectory: "/ckpt", OldName: "f", NewDirectory: "/ckpt", NewName: to}); err != nil {
+			t.Errorf("rename to %s: %v", to, err)
+		}
+	}
+	write(h.b, first)
+	store := &updatingStore{racingStore: &racingStore{shared}}
+	store.act = func() {
+		rename("g1")
+		store.beforeFind = func() {
+			write(h.a, other)
+			store.act = func() { rename("g2") }
+		}
+	}
+	h.b.filer.Store = filer.NewFilerStoreWrapper(store)
+	write(h.b, first, second) // the second covers the first
+
+	for name, chunk := range map[string]string{"f": second, "g1": first, "g2": other} {
+		if entry, err := h.a.filer.FindEntry(ctx, util.NewFullPath("/ckpt", name)); err != nil || !readsChunk(entry, chunk) {
+			t.Errorf("%s is %v (%v), want it with %s", name, entry, err, chunk)
+		}
+	}
+	h.drainDeletions()
+	if len(h.deleted) > 0 {
+		t.Errorf("deleted: %v, want nothing", h.deleted)
 	}
 }
 

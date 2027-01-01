@@ -542,7 +542,7 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 		directoryMissing = fs.lookUpDirectoryOf(ctx, fullpath)
 	}
 	ctx, eventSink := filer.WithMetadataEventSink(ctx)
-	var takenAway *filer.Entry
+	var takenAway []*filer.Entry
 	ctx = filer.WithTakenAwayNoted(ctx, &takenAway)
 	var createErr error
 	if transactional {
@@ -553,14 +553,18 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 
 	if createErr == nil {
 		resp.MetadataEvent = eventSink.Last()
-		if takenAway != nil && len(garbage) > 0 { // it can have those under its new name
+		for _, entry := range takenAway {
+			if len(garbage) == 0 {
+				break
+			}
+			// it can have those under its new name
 			var err error
-			if garbage, err = filer.MinusChunks(ctx, fs.lookupFileId, garbage, takenAway.GetChunks(), fs.filer.MasterClient); err != nil {
+			if garbage, err = filer.MinusChunks(ctx, fs.lookupFileId, garbage, entry.GetChunks(), fs.filer.MasterClient); err != nil {
 				glog.WarningfCtx(ctx, "%s: keep the chunks that the write covers: %v", fullpath, err)
 				garbage = nil
 			}
 		}
-		if takenAway != nil && req.SkipCheckParentDirectory && resp.MetadataEvent != nil {
+		if len(takenAway) > 0 && req.SkipCheckParentDirectory && resp.MetadataEvent != nil {
 			directoryMissing = fs.lookUpDirectoryOf(ctx, fullpath)
 		}
 		// The scope is checked on what the store has: a lookup on a remote mount
