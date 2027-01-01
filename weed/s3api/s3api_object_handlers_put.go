@@ -240,7 +240,7 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 			return
 		}
 
-		objectLockEnabled, lockErr := s3a.isObjectLockEnabled(bucket)
+		objectLockEnabled, lockErr := s3a.isObjectLockEnabledOnFiler(bucket)
 		if lockErr != nil && !errors.Is(lockErr, filer_pb.ErrNotFound) {
 			glog.Errorf("PutObjectHandler: failed to check object lock for bucket %s: %v", bucket, lockErr)
 			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
@@ -327,7 +327,7 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 			governanceBypassAllowed := s3a.evaluateGovernanceBypassRequest(r, bucket, object)
 			if err := s3a.enforceObjectLockProtections(r, bucket, object, "", governanceBypassAllowed); err != nil {
 				glog.V(2).Infof("PutObjectHandler: object lock permissions check failed for %s/%s: %v", bucket, object, err)
-				s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
+				s3err.WriteErrorResponse(w, r, objectLockErrorCode(err))
 				return
 			}
 		}
@@ -617,17 +617,16 @@ func (s3a *S3ApiServer) putDirectoryMarker(r *http.Request, bucket, object strin
 
 	// Read any content through dataReader (handles chunked encoding properly),
 	// never more than a marker holds plus the byte that proves it too large.
-	var dirContent []byte
-	if r.ContentLength != 0 {
-		var readErr error
-		dirContent, readErr = io.ReadAll(io.LimitReader(dataReader, maxDirectoryMarkerContentSize+1))
-		if readErr != nil {
-			glog.Errorf("PutObjectHandler: failed to read directory marker content %s/%s: %v", bucket, object, readErr)
-			return "", mapChunkedUploadErrorToS3Error(r.Context(), readErr), SSEResponseMetadata{}
+	dirContent, readErr := io.ReadAll(io.LimitReader(dataReader, maxDirectoryMarkerContentSize+1))
+	if readErr != nil {
+		glog.Errorf("PutObjectHandler: failed to read directory marker content %s/%s: %v", bucket, object, readErr)
+		if errors.Is(readErr, io.ErrUnexpectedEOF) {
+			readErr = operation.ErrTruncatedBody // as the chunked upload of an object names it
 		}
-		if len(dirContent) > maxDirectoryMarkerContentSize {
-			return "", s3err.ErrEntityTooLarge, SSEResponseMetadata{}
-		}
+		return "", mapChunkedUploadErrorToS3Error(r.Context(), readErr), SSEResponseMetadata{}
+	}
+	if len(dirContent) > maxDirectoryMarkerContentSize {
+		return "", s3err.ErrEntityTooLarge, SSEResponseMetadata{}
 	}
 
 	// ETag of the marker content, empty or not
@@ -680,7 +679,7 @@ func (s3a *S3ApiServer) putDirectoryMarker(r *http.Request, bucket, object strin
 	}
 	dirEtag := fmt.Sprintf("%x", dirMd5)
 
-	glog.Infof("PutObjectHandler: explicit directory marker %s/%s (contentType=%q, len=%d)",
+	glog.V(2).Infof("PutObjectHandler: explicit directory marker %s/%s (contentType=%q, len=%d)",
 		bucket, object, objectContentType, r.ContentLength)
 	markerStorageClass, scCode := s3a.objectStorageClass(r.Header, bucket)
 	if scCode != s3err.ErrNone {

@@ -10,6 +10,7 @@ import (
 
 	"github.com/aws/aws-sdk-go/service/iam"
 	"github.com/seaweedfs/seaweedfs/weed/credential"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
@@ -220,15 +221,22 @@ func usersOfPolicy(s3cfg *iam_pb.S3ApiConfiguration, policyName string) (userNam
 	return userNames
 }
 
-// dropStoredPolicyActions runs tryDropStoredPolicyActions until it succeeds or ctx is done.
-func (iama *IamApiServer) dropStoredPolicyActions(ctx context.Context) {
+// updateStoredPolicies brings what earlier versions have stored up to date: it runs
+// moveLegacyPolicies and tryDropStoredPolicyActions until they succeed or ctx is done.
+func (iama *IamApiServer) updateStoredPolicies(ctx context.Context) {
 	warned := make(map[string]bool)
 	for wait := time.Second; ; wait = min(2*wait, time.Minute) {
+		moveErr := iama.moveLegacyPolicies(ctx)
+		if moveErr != nil {
+			glog.Warningf("move the policies of %s/%s into the credential store: %v", filer.IamConfigDirectory, filer.IamPoliciesFile, moveErr)
+		}
 		err := iama.tryDropStoredPolicyActions(ctx, warned)
-		if err == nil {
+		if err != nil {
+			glog.Warningf("remove the actions that stand for policies from the stored users: %v", err)
+		}
+		if moveErr == nil && err == nil {
 			return
 		}
-		glog.Warningf("remove the actions that stand for policies from the stored users: %v", err)
 		select {
 		case <-ctx.Done():
 			return

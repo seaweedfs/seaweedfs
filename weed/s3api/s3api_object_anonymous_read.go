@@ -2,13 +2,11 @@ package s3api
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"net/url"
 	"path"
 	"strings"
 
-	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
@@ -164,14 +162,11 @@ func (s3a *S3ApiServer) authorizeAnonymousObjectRead(r *http.Request, bucket, ob
 		if data, exists := extended[s3_constants.ExtAmzAclKey]; exists {
 			// An explicitly stored ACL replaces the legacy bucket-ACL fallback.
 			// Empty, malformed and non-public ACLs must not grant anonymous read.
-			var grants []*s3.Grant
-			if json.Unmarshal(data, &grants) == nil {
-				for _, grant := range grants {
-					if grant != nil && grant.Grantee != nil && grant.Grantee.Type != nil && *grant.Grantee.Type == "Group" &&
-						grant.Grantee.URI != nil && *grant.Grantee.URI == s3_constants.GranteeGroupAllUsers && grant.Permission != nil &&
-						(*grant.Permission == s3_constants.PermissionRead || *grant.Permission == s3_constants.PermissionFullControl) {
-						return s3err.ErrNone
-					}
+			for _, grant := range parseAclGrants(data) {
+				if grant.Grantee != nil && grant.Grantee.Type != nil && *grant.Grantee.Type == "Group" &&
+					grant.Grantee.URI != nil && *grant.Grantee.URI == s3_constants.GranteeGroupAllUsers && grant.Permission != nil &&
+					(*grant.Permission == s3_constants.PermissionRead || *grant.Permission == s3_constants.PermissionFullControl) {
+					return s3err.ErrNone
 				}
 			}
 			return s3err.ErrAccessDenied

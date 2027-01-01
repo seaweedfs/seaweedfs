@@ -22,6 +22,7 @@ use crate::storage::erasure_coding::ec_shard::{
 use crate::storage::erasure_coding::ec_volume::{
     ECJ_COMPACT_TMP_EXT, EcVolume, is_usable_ecx_file,
 };
+use crate::storage::io_error::is_full_disk;
 use crate::storage::needle_map::NeedleMapKind;
 use crate::storage::super_block::SUPER_BLOCK_SIZE;
 use crate::storage::types::*;
@@ -1860,14 +1861,7 @@ fn try_new_file(dir: &str) -> io::Result<()> {
             let _ = fs::remove_file(&path);
             Ok(())
         }
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
-            ) =>
-        {
-            Ok(())
-        }
+        Err(e) if is_full_disk(&e) => Ok(()),
         Err(e) => Err(e),
     }
 }

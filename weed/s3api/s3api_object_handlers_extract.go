@@ -10,7 +10,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"hash"
 	"io"
 	"mime"
@@ -124,7 +123,7 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	objectLockEnabled, lockErr := s3a.isObjectLockEnabled(bucket)
+	objectLockEnabled, lockErr := s3a.isObjectLockEnabledOnFiler(bucket)
 	if lockErr != nil && !errors.Is(lockErr, filer_pb.ErrNotFound) {
 		glog.Errorf("extractZipObject: object lock state for bucket %s: %v", bucket, lockErr)
 		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
@@ -238,16 +237,17 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 	identity, _ := s3_constants.GetIdentityFromContext(r).(*Identity)
 	result := &extractZipResult{}
 
+	// join returns the key a member is stored under, as it is normalized for that.
 	join := func(rel string) string {
-		if root == "" {
-			return rel
+		if root != "" {
+			rel = root + "/" + rel
 		}
-		return root + "/" + rel
+		return s3_constants.NormalizeObjectKey(rel)
 	}
 	// authorizeMember applies to a member key the same checks a standalone
 	// PutObject of that key would face: IAM, its ACL, table layout, bucket policy,
 	// object-lock header permissions, and existing-entry protections.
-	authorizeMember := func(r *http.Request, memberKey string) s3err.ErrorCode {
+	authorizeMember := func(r *http.Request, identity *Identity, memberKey string) s3err.ErrorCode {
 		if !s3_constants.IsValidObjectKey(memberKey) {
 			return s3err.ErrInvalidRequest
 		}
@@ -293,7 +293,7 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		}
 		if !versioningConfigured {
 			if lockErr := s3a.enforceObjectLockProtections(r, bucket, memberKey, "", s3a.evaluateGovernanceBypassRequest(r, bucket, memberKey)); lockErr != nil {
-				return s3err.ErrAccessDenied
+				return objectLockErrorCode(lockErr)
 			}
 		}
 		return s3err.ErrNone
@@ -324,7 +324,11 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 	}
 	writeMember := func(r *http.Request, rel string, memberReader io.Reader, memberSize int64) {
 		memberKey := join(rel)
-		if authCode := authorizeMember(r, memberKey); authCode != s3err.ErrNone {
+		r, identity, authCode := s3a.iam.refreshIdentity(r, identity)
+		if authCode == s3err.ErrNone {
+			authCode = authorizeMember(r, identity, memberKey)
+		}
+		if authCode != s3err.ErrNone {
 			fail(memberKey, authCode)
 			return
 		}
@@ -366,50 +370,28 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		created(s3notification.Event{Key: memberKey, ETag: etag, VersionID: versionId, Size: size, LogTsNs: logTsNs})
 	}
 	mkdirMember := func(memberKey string) {
-		// Policies see a directory marker under its S3 key, which ends with a slash.
-		if authCode := authorizeMember(r, memberKey+"/"); authCode != s3err.ErrNone {
+		r, identity, authCode := s3a.iam.refreshIdentity(r, identity)
+		// A directory is the marker of its key with a slash, as in PutObject.
+		markerKey := memberKey + "/"
+		if authCode == s3err.ErrNone {
+			authCode = authorizeMember(r, identity, markerKey)
+		}
+		if authCode != s3err.ErrNone {
 			fail(memberKey, authCode)
 			return
 		}
-		storageClass, scCode := s3a.objectStorageClass(r.Header, bucket)
-		if scCode != s3err.ErrNone {
-			fail(memberKey, scCode)
-			return
-		}
-		dirPath := s3a.toFilerPath(bucket, memberKey)
-		dirName, entryName := path.Dir(dirPath), path.Base(dirPath)
-		// The marker replaces the entry at the path, as in the explicit-directory
-		// branch of PutObjectHandler.
-		replace, code := s3a.newReplaceCheck(r, bucket, memberKey+"/", "")
-		if code != s3err.ErrNone {
-			fail(memberKey, code)
-			return
-		}
-		markerCode := s3a.withObjectWriteLock(bucket, memberKey, nil, func() s3err.ErrorCode {
-			return s3a.writeDirectoryMarker(r, replace, dirName, entryName, func(entry *filer_pb.Entry) {
-				entry.Attributes.Mime = s3_constants.FolderMimeType
-				if entry.Extended == nil {
-					entry.Extended = make(map[string][]byte)
-				}
-				if storageClass != "" {
-					entry.Extended[s3_constants.AmzStorageClass] = []byte(storageClass)
-				}
-				// Members are authorized with the archive's tags, so a directory keeps them as a file member does.
-				for key, value := range tagSet {
-					entry.Extended[S3TAG_PREFIX+key] = []byte(value)
-				}
-				s3a.setObjectOwnerFromRequest(r, bucket, entry)
-				applyPutObjectACL(r, entry)
-				if lockErr := s3a.extractObjectLockMetadataFromRequest(r, entry); lockErr != nil {
-					glog.Errorf("extractZipObject: object lock metadata for %s/%s: %v", bucket, memberKey, lockErr)
-				}
-			})
+		memberReq := mux.SetURLVars(r.Clone(r.Context()), map[string]string{
+			"bucket": bucket,
+			"object": markerKey,
 		})
-		if markerCode != s3err.ErrNone {
-			fail(memberKey, markerCode)
+		memberReq.Header.Del("Content-Type") // the archive's
+		memberReq.ContentLength = 0
+		etag, errCode, _ := s3a.putDirectoryMarker(memberReq, bucket, markerKey, http.NoBody, tagSet)
+		if errCode != s3err.ErrNone {
+			fail(memberKey, errCode)
 			return
 		}
-		created(s3notification.Event{Key: memberKey + "/", ETag: fmt.Sprintf("%x", util.Md5(nil))})
+		created(s3notification.Event{Key: markerKey, ETag: etag})
 	}
 
 	// memberName applies the prefix option and the path rules to a member name.

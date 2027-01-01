@@ -3,23 +3,21 @@ package iamapi
 import (
 	"context"
 	"encoding/json"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"strconv"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/aws/aws-sdk-go/service/iam"
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/credential/memory"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
-	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables/s3tablestest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -29,40 +27,30 @@ import (
 )
 
 // bundleFiler keeps the legacy policy bundle.
-type bundleFiler struct {
-	filer_pb.UnimplementedSeaweedFilerServer
-	mu     sync.Mutex
-	bundle []byte
+type bundleFiler struct{ *s3tablestest.MemFiler }
+
+func (f bundleFiler) setBundle(t *testing.T, policies Policies) {
+	t.Helper()
+	content, err := json.Marshal(policies)
+	require.NoError(t, err)
+	require.NoError(t, filer.SaveInsideFiler(context.Background(), f.Client, filer.IamConfigDirectory, filer.IamPoliciesFile, content))
 }
 
-func (f *bundleFiler) LookupDirectoryEntry(context.Context, *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return &filer_pb.LookupDirectoryEntryResponse{Entry: &filer_pb.Entry{Name: "policies.json", Content: f.bundle, Attributes: &filer_pb.FuseAttributes{}}}, nil
-}
-
-func (f *bundleFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.bundle = req.Entry.Content
-	return &filer_pb.UpdateEntryResponse{}, nil
+func (f bundleFiler) bundle(t *testing.T) (policies Policies) {
+	t.Helper()
+	require.NoError(t, json.Unmarshal(f.Get(filer.IamConfigDirectory, filer.IamPoliciesFile).GetContent(), &policies))
+	return policies
 }
 
 // actionsOnlyStore keeps no inline policy documents, as the gRPC store does.
 type actionsOnlyStore struct{ credential.CredentialStore }
 
-func newConfigureWithBundle(t *testing.T, store credential.CredentialStore) (*IamS3ApiConfigure, *bundleFiler) {
+func newConfigureWithBundle(t *testing.T, store credential.CredentialStore) (*IamS3ApiConfigure, bundleFiler) {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	fake := &bundleFiler{}
-	server := grpc.NewServer()
-	filer_pb.RegisterSeaweedFilerServer(server, fake)
-	go server.Serve(listener)
-	t.Cleanup(server.Stop)
+	fake := bundleFiler{s3tablestest.Start(t)}
 	return &IamS3ApiConfigure{
 		option: &IamServerOption{
-			Filers:         []pb.ServerAddress{pb.ServerAddress("127.0.0.1:1." + strconv.Itoa(listener.Addr().(*net.TCPAddr).Port))},
+			Filers:         []pb.ServerAddress{pb.ServerAddress(strings.Replace(fake.Address, ":", ":1.", 1))},
 			GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
 		},
 		credentialManager: &credential.CredentialManager{Store: store},
@@ -93,9 +81,8 @@ func TestRefusedManagedPolicyDoesNotFailOtherWrites(t *testing.T) {
 	configure, fake := newConfigureWithBundle(t, store)
 	old := samplePolicyDocument("arn:aws:s3:::bkt")
 	old.Version = ""
-	bundle, err := json.Marshal(Policies{Policies: map[string]policy_engine.PolicyDocument{"old": old}})
-	require.NoError(t, err)
-	fake.bundle = bundle
+	fake.setBundle(t, Policies{Policies: map[string]policy_engine.PolicyDocument{"old": old}})
+	require.NoError(t, configure.moveLegacyPolicies(context.Background()))
 
 	var policies Policies
 	require.NoError(t, configure.GetPolicies(&policies))
@@ -112,7 +99,7 @@ func TestRefusedManagedPolicyDoesNotFailOtherWrites(t *testing.T) {
 	assert.Contains(t, policies.Policies, "old")
 
 	store.down = true
-	assert.Error(t, configure.PutPolicies(&policies), "the filer did not refuse the old policy")
+	assert.Error(t, configure.moveLegacyPolicies(context.Background()), "the filer did not refuse the old policy")
 	store.down = false
 
 	delete(policies.Policies, "old")
@@ -161,8 +148,7 @@ func TestUnkeptInlinePolicyDoesNotFailOtherWrites(t *testing.T) {
 		InlinePolicies:      map[string]map[string]policy_engine.PolicyDocument{"alice": {"old": conditional}},
 		GroupInlinePolicies: map[string]map[string]policy_engine.PolicyDocument{"readers": {"old": conditional, "plain": {Version: "2012-10-17"}}},
 	}))
-	var bundle Policies
-	require.NoError(t, json.Unmarshal(fake.bundle, &bundle))
+	bundle := fake.bundle(t)
 	assert.Contains(t, bundle.InlinePolicies["alice"], "old")
 	assert.Contains(t, bundle.GroupInlinePolicies["readers"], "old")
 	assert.Contains(t, bundle.GroupInlinePolicies["readers"], "plain", "no actions stand in for a policy of a group")

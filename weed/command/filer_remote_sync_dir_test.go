@@ -1198,6 +1198,11 @@ type recordingRemote struct {
 	bucketCreates        []string
 }
 
+// ListDirectory finds nothing: the gateway asks it of a new bucket.
+func (r *recordingRemote) ListDirectory(context.Context, *remote_pb.RemoteStorageLocation, remote_storage.VisitFunc) error {
+	return nil
+}
+
 func (r *recordingRemote) WriteFile(loc *remote_pb.RemoteStorageLocation, entry *filer_pb.Entry, reader io.Reader) (*filer_pb.RemoteEntry, error) {
 	if r.writeErr != nil {
 		return nil, r.writeErr

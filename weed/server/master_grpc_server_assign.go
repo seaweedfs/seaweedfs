@@ -3,6 +3,7 @@ package weed_server
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -242,14 +243,14 @@ func (ms *MasterServer) Assign(ctx context.Context, req *master_pb.AssignRequest
 		if dn == nil {
 			continue
 		}
-		return assignResponse(fid, count, dnList, ms.guard), nil
+		return assignResponse(fid, count, req.Count, dnList, ms.guard), nil
 	}
 	// The last in-loop pick can predate the growth it triggered concluding:
 	// growth registers its volumes before clearing the pending flag, so pick
 	// once more before shedding.
 	if fid, count, dnList, _, err := ms.Topo.PickForWrite(req.Count, option, vl, req.ExpectedDataSize); err == nil {
 		if dnList.Head() != nil {
-			return assignResponse(fid, count, dnList, ms.guard), nil
+			return assignResponse(fid, count, req.Count, dnList, ms.guard), nil
 		}
 	}
 	// The initiator timed out with its growth still pending: shed retryably
@@ -339,7 +340,17 @@ func (ms *MasterServer) waitingForCopyMessage(vl *topology.VolumeLayout, option 
 	return fmt.Sprintf("no writable volumes for %s, %d volumes are waiting for a missing copy", option.String(), waiting)
 }
 
-func assignResponse(fid string, count uint64, dnList *topology.VolumeLocationList, guard *security.Guard) *master_pb.AssignResponse {
+// lastFileId returns the last of count file ids that start at fid.
+func lastFileId(fid string, count uint64) string {
+	if count <= 1 {
+		return fid
+	}
+	return fid + "_" + strconv.FormatUint(count-1, 10)
+}
+
+// assignResponse signs for the count that was asked for: a sequencer that grants
+// one id at a time answers with less, and clients use the others all the same.
+func assignResponse(fid string, count, requestedCount uint64, dnList *topology.VolumeLocationList, guard *security.Guard) *master_pb.AssignResponse {
 	var replicas []*master_pb.Location
 	for _, r := range dnList.Rest() {
 		replicas = append(replicas, &master_pb.Location{
@@ -359,7 +370,7 @@ func assignResponse(fid string, count uint64, dnList *topology.VolumeLocationLis
 			DataCenter: dn.GetDataCenterId(),
 		},
 		Count:    count,
-		Auth:     string(security.GenJwtForVolumeServer(guard.SigningKey(), guard.ExpiresAfterSec(), fid)),
+		Auth:     string(security.GenJwtForVolumeServer(guard.SigningKey(), guard.ExpiresAfterSec(), lastFileId(fid, requestedCount))),
 		Replicas: replicas,
 	}
 }

@@ -73,15 +73,9 @@ func isProxyReadMethod(method string) bool {
 
 // baseFileId strips the trailing _N delta suffix that batch assigns append to a
 // fid, and only that: the suffix must be a non-empty run of digits, otherwise
-// the fid is returned whole for the caller to reject. The volume server compares
-// a JWT's fid claim against the stripped form (see
-// VolumeServer.maybeCheckJwtAuthorization), so anything minting or parsing a fid
-// on this side has to agree with it.
-//
-// That server strips at the last "_" unconditionally, which is safe there
-// because its fid already came out of a path the mux parsed and so cannot hold
-// a "/". Here the value is raw query input, and an unguarded strip would reduce
-// "3,01637037d6_1/../../status" to a valid fid and wave the traversal through.
+// the fid is returned whole for the caller to reject. The value is raw query
+// input, and an unguarded strip would reduce "3,01637037d6_1/../../status" to a
+// valid fid and wave the traversal through.
 func baseFileId(fileId string) string {
 	sepIndex := strings.LastIndex(fileId, "_")
 	if sepIndex <= 0 {

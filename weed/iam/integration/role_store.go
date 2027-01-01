@@ -227,13 +227,18 @@ func NewFilerRoleStore(config map[string]interface{}, filerAddressProvider func(
 	// Parse configuration - only basePath and other settings, NOT filerAddress
 	if config != nil {
 		if basePath, ok := config["basePath"].(string); ok && basePath != "" {
-			store.basePath = strings.TrimSuffix(basePath, "/")
+			store.basePath = strings.TrimRight(basePath, "/")
 		}
 	}
 
 	glog.V(2).Infof("Initialized FilerRoleStore with basePath %s", store.basePath)
 
 	return store, nil
+}
+
+// SetGrpcDialOption sets how the filer is dialed when the process has no connection to it yet.
+func (f *FilerRoleStore) SetGrpcDialOption(option grpc.DialOption) {
+	f.grpcDialOption = option
 }
 
 // StoreRole stores a role definition in filer

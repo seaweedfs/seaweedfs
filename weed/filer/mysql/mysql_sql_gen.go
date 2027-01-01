@@ -123,6 +123,10 @@ func (gen *SqlGenMysql) GetSqlDeleteFolderChildren(tableName string, dir string)
 	return fmt.Sprintf("DELETE FROM `%s` WHERE `dirhash` = ? AND `directory` = ?", tableName), []interface{}{util.HashStringToLong(dir), dir}
 }
 
+func (gen *SqlGenMysql) GetSqlDeleteAll(tableName string) string {
+	return fmt.Sprintf("DELETE FROM `%s`", tableName)
+}
+
 func (gen *SqlGenMysql) GetSqlDeleteInodePointers(kvTable, bucketTable string, pointer []byte) (string, []interface{}) {
 	return fmt.Sprintf("DELETE FROM `%s` WHERE `dirhash` BETWEEN ? AND ? AND `meta` = ? AND (`dirhash`, `name`) IN (SELECT `dirhash`, `name` FROM `%s` WHERE `dirhash` BETWEEN ? AND ?)", kvTable, bucketTable),
 		[]interface{}{abstract_sql.InodeRowMinHash, abstract_sql.InodeRowMaxHash, pointer, abstract_sql.InodeRowMinHash, abstract_sql.InodeRowMaxHash}
