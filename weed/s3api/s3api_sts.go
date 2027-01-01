@@ -200,6 +200,8 @@ func (h *STSHandlers) assumeRoleWithWebIdentity(ctx context.Context, request *st
 // HandleSTSRequest is the main entry point for STS requests
 // It routes requests based on the Action parameter
 func (h *STSHandlers) HandleSTSRequest(w http.ResponseWriter, r *http.Request) {
+	// The STS routes have no Auth wrapper that does this.
+	scrubInternalHeaders(r)
 	r, _ = request_id.Ensure(r)
 	if err := r.ParseForm(); err != nil {
 		h.writeSTSErrorResponse(w, r, STSErrInvalidParameterValue, err)

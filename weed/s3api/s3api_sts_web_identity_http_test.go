@@ -18,6 +18,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
 	"github.com/seaweedfs/seaweedfs/weed/iam/oidc"
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -245,6 +246,68 @@ func TestAssumeRoleWithWebIdentityOverHTTP(t *testing.T) {
 			rec := httptest.NewRecorder()
 			handlers.HandleSTSRequest(rec, req)
 			assert.Equal(t, want, rec.Code, "user %q: %s", user, rec.Body.String())
+		}
+	})
+
+	// Without a RoleArn the caller's own policies decide, and the caller is who
+	// signed the request, whatever its internal headers say.
+	t.Run("a session assumes itself under the policies of its own role", func(t *testing.T) {
+		require.NoError(t, manager.CreatePolicy(ctx, "", "RenewPolicy", &policy.PolicyDocument{
+			Version:   "2012-10-17",
+			Statement: []policy.Statement{{Effect: "Allow", Action: []string{"sts:AssumeRole"}, Resource: []string{"*"}}},
+		}))
+		require.NoError(t, manager.CreateRole(ctx, "", "RenewingRole", &integration.RoleDefinition{
+			RoleName: "RenewingRole", TrustPolicy: trustPolicy("test-oidc"), AttachedPolicies: []string{"RenewPolicy"},
+		}))
+		const renewingRoleArn = "arn:aws:iam::" + defaultAccountID + ":role/RenewingRole"
+
+		login := func(roleArn string) STSCredentials {
+			form := url.Values{
+				"Action": {"AssumeRoleWithWebIdentity"}, "Version": {"2011-06-15"}, "RoleSessionName": {"web-session"},
+				"RoleArn": {roleArn}, "WebIdentityToken": {signOIDCToken(t, "oidc-user-1")},
+			}
+			rec := httptest.NewRecorder()
+			handlers.HandleSTSRequest(rec, httptest.NewRequest(http.MethodPost, "http://sts.seaweedfs.test/?"+form.Encode(), nil))
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			var resp AssumeRoleWithWebIdentityResponse
+			require.NoError(t, xml.Unmarshal(rec.Body.Bytes(), &resp))
+			return resp.Result.Credentials
+		}
+		sessions := map[string]STSCredentials{trustedRoleArn: login(trustedRoleArn), renewingRoleArn: login(renewingRoleArn)}
+
+		for _, tc := range []struct {
+			own, other string
+			want       int
+		}{
+			{own: trustedRoleArn, other: renewingRoleArn, want: http.StatusForbidden},
+			{own: renewingRoleArn, other: trustedRoleArn, want: http.StatusOK},
+		} {
+			for _, encoding := range []string{"query", "body"} {
+				for name, headers := range map[string]map[string]string{
+					"no header": nil,
+					"principal": {s3_constants.SeaweedFSPrincipalHeader: tc.other},
+					"principal and token": {
+						s3_constants.SeaweedFSPrincipalHeader:    tc.other,
+						s3_constants.SeaweedFSSessionTokenHeader: sessions[tc.other].SessionToken,
+					},
+				} {
+					target, body := "http://sts.seaweedfs.test/", "Action=AssumeRole&Version=2011-06-15&RoleSessionName=next"
+					if encoding == "query" {
+						target, body = target+"?"+body, ""
+					}
+					req, err := newTestRequest(http.MethodPost, target, int64(len(body)), strings.NewReader(body))
+					require.NoError(t, err)
+					req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+					req.Header.Set("X-Amz-Security-Token", sessions[tc.own].SessionToken)
+					require.NoError(t, signRequestV4(req, sessions[tc.own].AccessKeyId, sessions[tc.own].SecretAccessKey))
+					for key, value := range headers {
+						req.Header.Set(key, value)
+					}
+					rec := httptest.NewRecorder()
+					handlers.HandleSTSRequest(rec, req)
+					assert.Equal(t, tc.want, rec.Code, "%s, %s, %s: %s", tc.own, encoding, name, rec.Body.String())
+				}
+			}
 		}
 	})
 
