@@ -514,6 +514,19 @@ func fakeContentRequest(orig *http.Request, body io.ReadCloser, contentLength in
 	return cloned
 }
 
+// wholeChunkReads returns how much a read of the range can hold at a time of chunks
+// that the volume servers store encrypted.
+func wholeChunkReads(entry *filer_pb.Entry, startOffset, endOffset int64) int64 {
+	var total, largest int64
+	for _, chunk := range entry.GetChunks() {
+		if len(chunk.CipherKey) > 0 && chunk.Offset <= endOffset && chunk.Offset+int64(chunk.Size) > startOffset {
+			total += int64(chunk.Size)
+			largest = max(largest, int64(chunk.Size))
+		}
+	}
+	return min(total, encryptedStreamPrefetch*largest)
+}
+
 // copyObjectPartViaReencryption is the UploadPartCopy slow path: it re-streams the
 // source range through putToFiler so the destination's SSE re-encryption and/or
 // requested checksum are produced on write. A raw chunk copy can't: it would leave
@@ -537,17 +550,11 @@ func (s3a *S3ApiServer) copyObjectPartViaReencryption(
 		sliceLen = endOffset - startOffset + 1
 	}
 
-	// The part is stored as an upload, in chunk buffers. A chunk that the volume
-	// server has encrypted is read whole for any part of it.
+	// The part is stored as an upload, in chunk buffers. Chunks that the volume
+	// servers store encrypted are read whole, several at a time.
 	limit := s3a.option.ConcurrentUploadLimit
 	charged := util.GatewayUploadCharge(sliceLen, int64(s3a.uploadChunkSize()), limit)
-	held := charged
-	for _, chunk := range srcEntry.GetChunks() {
-		if len(chunk.CipherKey) > 0 && chunk.Offset <= endOffset && chunk.Offset+int64(chunk.Size) > startOffset {
-			held = max(held, int64(chunk.Size))
-		}
-	}
-	release, err := s3a.holdCopyBuffer(r.Context(), held)
+	release, err := s3a.holdCopyBuffer(r.Context(), charged+wholeChunkReads(srcEntry, startOffset, endOffset))
 	defer release()
 	if err != nil {
 		return "", SSEResponseMetadata{}, s3a.mapCopyErrorToS3Error(err)
