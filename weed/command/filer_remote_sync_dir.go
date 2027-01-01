@@ -1103,7 +1103,7 @@ func processUpdateEvent(
 			}
 			switch old {
 			case oldKeyKeep:
-				glog.Errorf("source data gone: keeping %s (renamed to %s)", remote_storage.FormatLocation(oldDest), remote_storage.FormatLocation(dest))
+				glog.Errorf("not uploaded: keeping %s (renamed to %s)", remote_storage.FormatLocation(oldDest), remote_storage.FormatLocation(dest))
 				return nil
 			case oldKeyDelete:
 				if err := deleteOld(); err != nil {
@@ -1119,7 +1119,7 @@ func processUpdateEvent(
 	if errors.Is(writeErr, errNotUploadable) {
 		// logged and counted by retriedWriteFile; nothing can upload it
 		if renamed {
-			glog.Errorf("source data gone: keeping %s (renamed to %s)", remote_storage.FormatLocation(oldDest), remote_storage.FormatLocation(dest))
+			glog.Errorf("not uploaded: keeping %s (renamed to %s)", remote_storage.FormatLocation(oldDest), remote_storage.FormatLocation(dest))
 		}
 		return nil
 	}

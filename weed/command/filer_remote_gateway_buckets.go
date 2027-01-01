@@ -661,7 +661,7 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 					// logged and counted by retriedWriteFile; nothing can
 					// upload it, and the old object stays
 					if deleteOldFile != nil {
-						glog.Errorf("source data gone: keeping %s (renamed to %s)", remote_storage.FormatLocation(oldDest), remote_storage.FormatLocation(newDest))
+						glog.Errorf("not uploaded: keeping %s (renamed to %s)", remote_storage.FormatLocation(oldDest), remote_storage.FormatLocation(newDest))
 					}
 					return nil
 				}
