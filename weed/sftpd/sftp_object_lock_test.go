@@ -95,19 +95,9 @@ func newLockTestServer(t *testing.T, entries map[string]*filer_pb.Entry) (*SftpS
 			entry.Attributes = &filer_pb.FuseAttributes{FileMode: 0644, Uid: 1000}
 		}
 	}
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
 	fake := &lockTestFiler{entries: entries}
-	grpcServer := grpc.NewServer()
-	filer_pb.RegisterSeaweedFilerServer(grpcServer, fake)
-	go func() { _ = grpcServer.Serve(lis) }()
-	t.Cleanup(grpcServer.Stop)
-
-	_, port, _ := net.SplitHostPort(lis.Addr().String())
 	return &SftpServer{
-		filerAddr:      pb.ServerAddress("127.0.0.1:0." + port),
+		filerAddr:      serveGrpc(t, fake),
 		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
 		user: &user.User{
 			Username:    "alice",
