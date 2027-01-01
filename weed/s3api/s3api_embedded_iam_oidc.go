@@ -311,7 +311,7 @@ func (e *EmbeddedIamApi) getOpenIDConnectProvider(ctx context.Context, mgr *inte
 	}
 	rec, err := mgr.GetOIDCProvider(ctx, arn)
 	if err != nil {
-		return nil, &iamError{Code: iam.ErrCodeNoSuchEntityException, Error: err}
+		return nil, oidcMutationError(err)
 	}
 	resp := &iamlib.GetOpenIDConnectProviderResponse{}
 	resp.GetOpenIDConnectProviderResult.Url = rec.URL

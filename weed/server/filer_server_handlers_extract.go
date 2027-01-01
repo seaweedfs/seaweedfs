@@ -83,6 +83,7 @@ func (fs *FilerServer) extractZipArchive(ctx context.Context, w http.ResponseWri
 		return
 	}
 	defer cleanup()
+	ctx = filer.WithZipMemberCharge(ctx, size)
 	zr, err := zip.NewReader(ra, size)
 	if err != nil {
 		writeJsonError(w, r, http.StatusBadRequest, fmt.Errorf("extract zip: %w", err))
@@ -165,7 +166,7 @@ func (fs *FilerServer) extractZipArchive(ctx context.Context, w http.ResponseWri
 		mode := os.FileMode(0660)
 		if modeStr := query.Get("mode"); modeStr != "" {
 			if parsed, parseErr := strconv.ParseUint(modeStr, 8, 32); parseErr == nil {
-				mode = os.FileMode(parsed)
+				mode = os.FileMode(parsed) &^ os.ModeDir
 			}
 		}
 		writeMember(archiveName, io.NewSectionReader(ra, 0, size), size, time.Now(), mode)
@@ -216,7 +217,7 @@ func (fs *FilerServer) mkdirExtracted(ctx context.Context, destPath string, zf *
 		return ErrReadOnly
 	}
 	// The lookup and the create are one step under the member's entry lock.
-	unlock, _, err := fs.lockEntryWrite("extractZip", util.FullPath(destPath))
+	unlock, _, err := fs.lockEntryCreate(ctx, "extractZip", util.FullPath(destPath))
 	if err != nil {
 		return err
 	}
@@ -357,13 +358,17 @@ func (fs *FilerServer) saveExtractedEntry(ctx context.Context, destPath string, 
 // store write and its rollback only: as an upload, the member lands before a
 // rename or delete of a directory above it, or after, and then at its path.
 func (fs *FilerServer) createExtractedEntry(ctx context.Context, entry *filer.Entry, so *operation.StorageOption) error {
-	unlock, _, err := fs.lockEntryWrite("extractZip", entry.FullPath)
+	unlock, _, err := fs.lockEntryCreate(ctx, "extractZip", entry.FullPath)
 	if err != nil {
 		fs.filer.DeleteUncommittedChunks(ctx, entry.GetChunks())
 		return err
 	}
 	unlockPath := sync.OnceFunc(unlock)
 	defer unlockPath()
+	if err := fs.keepStoredGatewayAttributes(ctx, entry); err != nil {
+		fs.filer.DeleteUncommittedChunks(ctx, entry.GetChunks())
+		return err
+	}
 	unlocked, err := fs.createEntryOverLinkable(context.WithoutCancel(ctx), unlockPath, entry, nil, false, false, so.MaxFileNameLength)
 	if err != nil && !unlocked {
 		// The store can return an error after committing the entry. Without the

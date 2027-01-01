@@ -2,10 +2,21 @@
 
 The supplied r8c refinement makes foreign-HEAD settlement terminal (NoRetryAfterFence)
 and separates inherited recovery from the current invocation's result (OwnResult).
-Its exhaustive BFS verdicts are summarized in `verdicts.txt`: 46/46,
-four safe configurations, all expected mutant violations and witnesses, no bound.
-No new local model run is claimed. Raw model-checker outputs are not kept; earlier
-rounds' verdicts are superseded by these.
+Its supplied exhaustive BFS verdicts were 46/46.
+
+Since r8c, `Preempt` and `Retry` follow `INV-CUT-STAGED-REUSE-001`: an attempt that
+ends without a pending proposal ends its session, and none of its steps counts later.
+A detach that preempts a scheduled cut uploads its chunks again, and so does a retry
+after a stall, a cancellation or a restart (`NoReuseAcrossAttempts`; mutants
+`preempt_keeps_uploads`, `retry_keeps_progress`). These are steps, not bytes: on a
+volume that is not object-named, the repeated step reuses a payload still in the
+store without sending it (`EnsureObject`). Within an attempt a completed step
+is never lost (`ProgressKept`; mutant `timeout_loses_progress`).
+
+`verdicts.txt` is a run of all configurations of this version with TLC 2.19
+(`tla2tools.jar` v1.7.4, `-deadlock`): 47/47, four safe configurations, all expected
+mutant violations and witnesses, no bound. Mutants and witnesses ran with one worker.
+Raw model-checker outputs are not kept; earlier rounds' verdicts are superseded by these.
 
 Projection: `captureManualCut` settles an inherited proposal before calling
 `captureInvocationLocked` for its own barrier. Each proposal records its creating

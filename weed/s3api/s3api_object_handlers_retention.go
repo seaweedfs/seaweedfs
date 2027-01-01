@@ -52,7 +52,9 @@ func (s3a *S3ApiServer) PutObjectRetentionHandler(w http.ResponseWriter, r *http
 
 	// Set retention on the object
 	// Each entry the update reads is checked again, as the one above was.
-	entry, logTsNs, err := s3a.setObjectRetention(bucket, object, versionId, retention, governanceBypassAllowed, func(entry *filer_pb.Entry) error {
+	entry, logTsNs, err := s3a.setObjectRetention(bucket, object, versionId, retention, func(entry *filer_pb.Entry) bool {
+		return governanceBypassAllowed && s3a.governanceBypassAllowedOn(r, entry, bucket, object)
+	}, func(entry *filer_pb.Entry) error {
 		return refusal(s3a.recheckPolicyWithObjectEntry(r, bucket, object, s3_constants.ACTION_PUT_OBJECT_RETENTION, entry.Extended, "PutObjectRetentionHandler"))
 	})
 	if err != nil {

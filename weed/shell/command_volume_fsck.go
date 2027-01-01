@@ -1134,8 +1134,7 @@ func (c *commandVolumeFsck) purgeEmptyDirectories() {
 			fmt.Fprintf(c.writer, "lookup directory %s: %v\n", dir, lookupErr)
 			continue
 		}
-		// a directory key object is an S3 object of its own
-		if entry == nil || entry.IsDirectoryKeyObject() {
+		if entry == nil || entry.IsKeptWhenEmpty() {
 			continue
 		}
 		// a zero mtime turns the delete's condition off, leaving nothing to hold it to

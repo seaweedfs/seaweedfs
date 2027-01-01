@@ -39,8 +39,8 @@ var (
 
 // OIDCProviderRecord is the persisted, IAM-managed view of an OIDC identity
 // provider. It is the source of truth consulted at AssumeRoleWithWebIdentity
-// time. Static configuration entries are loaded into this same store at
-// startup so the resolution path is uniform.
+// time. The IAM API describes static configuration entries as records too, but
+// those are not stored: STS serves them from its own configuration.
 type OIDCProviderRecord struct {
 	// AccountID scopes the record. Empty means "global" — usable from any
 	// account. Non-empty records are only resolvable when the assuming
@@ -114,8 +114,7 @@ const maxProviderUpdateAttempts = 10
 var errProviderUpdateContended = errors.New("OIDC provider changed concurrently; retry")
 
 // MemoryOIDCProviderStore is a process-local store, suitable for tests and
-// single-node deployments. It also acts as the in-memory cache hydrated from
-// static config at boot.
+// single-node deployments.
 type MemoryOIDCProviderStore struct {
 	mu        sync.RWMutex
 	providers map[string]*OIDCProviderRecord // keyed by ARN
@@ -335,19 +334,20 @@ func (f *FilerOIDCProviderStore) GetProviderByARN(ctx context.Context, filerAddr
 		// Only a confirmed absence is ErrOIDCProviderNotFound: callers create
 		// on it, so an unreachable filer must not read as "no such provider".
 		if errors.Is(err, filer_pb.ErrNotFound) {
-			return fmt.Errorf("%w: %s", ErrOIDCProviderNotFound, arn)
+			return ErrOIDCProviderNotFound
 		}
 		if err != nil {
-			return fmt.Errorf("lookup OIDC provider %s: %w", arn, err)
-		}
-		if resp.Entry == nil {
-			return fmt.Errorf("%w: %s", ErrOIDCProviderNotFound, arn)
+			return err
 		}
 		data = resp.Entry.Content
 		return nil
 	})
+	// The ARN is named only out here, as the role is in FilerRoleStore.GetRole.
+	if errors.Is(err, ErrOIDCProviderNotFound) {
+		return nil, fmt.Errorf("%w: %s", err, arn)
+	}
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("lookup OIDC provider %s: %w", arn, err)
 	}
 
 	var rec OIDCProviderRecord

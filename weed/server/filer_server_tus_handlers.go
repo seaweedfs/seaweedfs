@@ -67,6 +67,7 @@ func (fs *FilerServer) tusHandler(w http.ResponseWriter, r *http.Request) {
 			fs.writeUnauthorized(w, r)
 			return
 		}
+		r = withPathScope(r, claims)
 	}
 
 	// A browser preflights every URL it is about to use, upload URLs included.
@@ -223,6 +224,8 @@ func writeTusCompleteError(w http.ResponseWriter, err error) {
 		http.Error(w, err.Error(), http.StatusForbidden)
 	case filer_pb.IsLockUnsettled(err):
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+	case errors.Is(err, filer_pb.ErrBucketDeleted):
+		http.Error(w, err.Error(), http.StatusNotFound)
 	default:
 		http.Error(w, "Failed to complete upload", http.StatusInternalServerError)
 	}
@@ -494,7 +497,11 @@ func (fs *FilerServer) tusConcatFinalHandler(w http.ResponseWriter, r *http.Requ
 
 	if err := fs.completeTusUpload(ctx, session); err != nil {
 		fs.deleteTusSession(ctx, uploadID)
-		releaseClaims()
+		// The data can be gone with the bucket. The partials stay claimed then, so
+		// no later concatenation takes them, and expire without freeing a chunk.
+		if !errors.Is(err, filer_pb.ErrBucketDeleted) {
+			releaseClaims()
+		}
 		glog.Errorf("Failed to complete TUS concatenation: %v", err)
 		writeTusCompleteError(w, err)
 		return
@@ -589,6 +596,12 @@ func (fs *FilerServer) tusPatchHandler(w http.ResponseWriter, r *http.Request, s
 		}
 
 		if err := fs.completeTusUpload(ctx, session); err != nil {
+			if errors.Is(err, filer_pb.ErrBucketDeleted) {
+				// or a PATCH sent again would make the bucket again
+				if err := fs.deleteTusSession(ctx, session.ID); err != nil {
+					glog.Errorf("Failed to delete TUS session %s: %v", session.ID, err)
+				}
+			}
 			glog.Errorf("Failed to complete TUS upload: %v", err)
 			writeTusCompleteError(w, err)
 			return

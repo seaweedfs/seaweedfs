@@ -163,6 +163,11 @@ func TestRemoteDeletionTombstones_RaisedLocalTombstoneIsPendingAgain(t *testing.
 	tombs.addFromEvent("/m/a.txt", false, 200, 200)
 	_, _, pending = tombs.blockedSince("/m/a.txt")
 	assert.False(t, pending)
+
+	// that delete noted after its event is not a newer one
+	tombs.add("/m/a.txt", false, 200)
+	_, _, pending = tombs.blockedSince("/m/a.txt")
+	assert.False(t, pending)
 }
 
 func TestMaybeLazyFetchFromRemote_FullTableKeepsTheFetchOff(t *testing.T) {

@@ -14,6 +14,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/volume_info"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // VolumeTierMoveDatFromRemote copy dat file from a remote tier to local volume server
@@ -74,19 +77,34 @@ func (vs *VolumeServer) VolumeTierMoveDatFromRemote(req *volume_server_pb.Volume
 			ProcessedPercentage: percentage,
 		})
 	}
-	// copy the data file (DownloadFile opens, fsyncs, and closes the .dat internally)
+	// Download beside the .dat: a file left by a crash or kept by the upload is
+	// only replaced by a complete one.
 	datFileName := v.FileName(".dat")
-	_, err = backendStorage.DownloadFile(datFileName, storageKey, fn, clampTierConcurrency(int(req.Concurrency)))
+	stagedDatFileName := datFileName + ".tmp"
+	size, err := backendStorage.DownloadFile(stagedDatFileName, storageKey, fn, clampTierConcurrency(int(req.Concurrency)))
 	if err != nil {
+		os.Remove(stagedDatFileName)
 		return fmt.Errorf("backend %s copy file %s: %v", storageName, datFileName, err)
+	}
+	if want := files[0].GetFileSize(); want > 0 && uint64(size) != want {
+		os.Remove(stagedDatFileName)
+		return status.Errorf(codes.FailedPrecondition, "volume %d: %s on %s has %d bytes, the volume has %d", v.Id, storageKey, storageName, size, want)
 	}
 	if remoteFileModifiedTime > 0 {
 		modifiedTime := time.Unix(int64(remoteFileModifiedTime), 0)
 		// best-effort: a cosmetic mtime failure should not abort an otherwise
 		// complete tier-down, matching the EC copy path
-		if err := os.Chtimes(v.FileName(".dat"), modifiedTime, modifiedTime); err != nil {
-			glog.Warningf("volume %d restore data file %s modified time: %v", v.Id, v.FileName(".dat"), err)
+		if err := os.Chtimes(stagedDatFileName, modifiedTime, modifiedTime); err != nil {
+			glog.Warningf("volume %d restore data file %s modified time: %v", v.Id, datFileName, err)
 		}
+	}
+	if vs.store.GetVolume(v.Id) != v {
+		os.Remove(stagedDatFileName)
+		return fmt.Errorf("volume %d was deleted or loaded again during the download", v.Id)
+	}
+	if err := os.Rename(stagedDatFileName, datFileName); err != nil {
+		os.Remove(stagedDatFileName)
+		return fmt.Errorf("volume %d rename %s: %v", v.Id, stagedDatFileName, err)
 	}
 
 	// fsync the containing directory so the new .dat and the about-to-be-rewritten

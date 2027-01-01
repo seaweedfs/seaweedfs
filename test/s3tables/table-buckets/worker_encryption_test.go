@@ -59,7 +59,7 @@ func TestWorkerEncryptsDataFilesWhenTheFilerDoes(t *testing.T) {
 func requireDataFilesEncrypted(t *testing.T, f filerAPI, mini *miniProcess, tbl rowsTable, files int) {
 	t.Helper()
 	found := 0
-	require.NoError(t, filer_pb.ReadDirAllEntries(context.Background(), f, util.FullPath(tbl.path+"/data"), "", func(entry *filer_pb.Entry, _ bool) error {
+	require.NoError(t, filer_pb.ReadDirAllEntries(context.Background(), f, util.FullPath(tbl.warehouse+"/data"), "", func(entry *filer_pb.Entry, _ bool) error {
 		found++
 		assert.NotEmpty(t, entry.Chunks, "%s is not on a volume server", entry.Name)
 		for _, chunk := range entry.Chunks {

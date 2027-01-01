@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go/service/iam"
@@ -17,6 +18,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/credential/memory"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -192,7 +195,7 @@ func TestEmbeddedIamPutUserPolicyTargeted(t *testing.T) {
 	require.NotNil(t, doc)
 }
 
-// halfDeleteStore fails one of the two writes of a policy delete, once.
+// halfDeleteStore fails one of the two writes of a policy delete or a policy put, once.
 type halfDeleteStore struct {
 	*memory.MemoryStore
 	failing string
@@ -213,6 +216,16 @@ func (s *halfDeleteStore) UpdateUser(ctx context.Context, username string, ident
 	}
 	s.updates++
 	return s.MemoryStore.UpdateUser(ctx, username, identity)
+}
+
+func (s *halfDeleteStore) PutUserInlinePolicy(ctx context.Context, userName, policyName string, document policy_engine.PolicyDocument) error {
+	if err := s.fail("PutUserInlinePolicy"); err != nil {
+		return err
+	}
+	if s.failing == "UpdateUser after it" {
+		s.failing = "UpdateUser"
+	}
+	return s.MemoryStore.PutUserInlinePolicy(ctx, userName, policyName, document)
 }
 
 func (s *halfDeleteStore) DeleteUserInlinePolicy(ctx context.Context, userName, policyName string) error {
@@ -279,6 +292,69 @@ func TestEmbeddedIamDeleteUserPolicyAgainReachesTheOtherServers(t *testing.T) {
 	require.NotNil(t, iamErr)
 	require.Equal(t, iam.ErrCodeNoSuchEntityException, iamErr.Code)
 	require.Equal(t, 1, store.updates)
+}
+
+// A user with s3:* on every bucket has the Admin action. If a put of a narrower policy
+// fails half way, the user may do no more than before, and the same request completes it.
+func TestEmbeddedIamNarrowerUserPolicyAgainAfterAFailure(t *testing.T) {
+	for _, cidr := range []string{"", "10.99.99.0/24"} {
+		for _, write := range []string{"UpdateUser", "PutUserInlinePolicy", "UpdateUser after it"} {
+			t.Run(write+" "+cidr, func(t *testing.T) {
+				ctx := context.Background()
+				s3iam := newTestS3ApiServerWithMemoryIAM(t, []*iam_pb.Identity{{Name: "alice"}, {Name: "bob"}}).iam
+				store := &halfDeleteStore{MemoryStore: s3iam.credentialManager.Store.(*memory.MemoryStore)}
+				s3iam.credentialManager.Store = store
+				api := NewEmbeddedIamApi(s3iam.credentialManager, s3iam, false)
+				put := func(document string) *iamError {
+					_, iamErr := api.ExecuteAction(ctx, url.Values{
+						"Action": {"PutUserPolicy"}, "UserName": {"alice"}, "PolicyName": {"p"}, "PolicyDocument": {document},
+					}, false, "")
+					require.NoError(t, s3iam.LoadS3ApiConfigurationFromCredentialManager())
+					return iamErr
+				}
+				writes := func() bool {
+					return s3iam.VerifyActionPermission(putObjectRequest(), s3iam.lookupByIdentityName("alice"), s3_constants.ACTION_WRITE, "mybucket", "file.txt") == s3err.ErrNone
+				}
+				administers := func() bool {
+					return s3iam.AuthorizeIamAction(iamPostRequest(""), s3iam.lookupByIdentityName("alice"), "CreateAccessKey", "bob") == s3err.ErrNone
+				}
+				wide := everyBucketPolicy("arn:aws:s3:::*", cidr)
+				require.Nil(t, put(wide))
+				require.Equal(t, cidr == "", writes())
+				require.False(t, administers())
+
+				store.failing = write
+				narrower := strings.ReplaceAll(wide, "s3:*", "s3:GetObject")
+				require.NotNil(t, put(narrower))
+				require.False(t, administers())
+				// until the new policy is stored, the old one holds
+				require.Equal(t, cidr == "" && write != "UpdateUser after it", writes())
+
+				require.Nil(t, put(narrower))
+				require.False(t, administers())
+				require.False(t, writes())
+				alice, err := store.GetUser(ctx, "alice")
+				require.NoError(t, err)
+				require.Equal(t, []string{"Read"}, alice.Actions)
+			})
+		}
+	}
+}
+
+// A policy that the store does not keep is refused, and the user keeps its actions.
+func TestEmbeddedIamRefusedUserPolicyKeepsActions(t *testing.T) {
+	config := &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{{Name: "alice", Actions: []string{"Admin"}}}}
+	api := NewEmbeddedIamApi(&credential.CredentialManager{Store: actionsOnlyStore{}}, nil, false)
+	_, iamErr := api.PutUserPolicy(config, url.Values{
+		"UserName": {"alice"}, "PolicyName": {"p"},
+		"PolicyDocument": {strings.ReplaceAll(everyBucketPolicy("arn:aws:s3:::*", "10.99.99.0/24"), "s3:*", "s3:GetObject")},
+	}, func() error {
+		t.Error("a refused policy changes no user")
+		return nil
+	})
+	require.NotNil(t, iamErr)
+	require.Equal(t, iam.ErrCodeInvalidInputException, iamErr.Code)
+	require.Equal(t, []string{"Admin"}, config.Identities[0].Actions)
 }
 
 // revokingStore revokes an access key of alice, as another server can, once a request
@@ -536,27 +612,49 @@ func TestEmbeddedIamTargetedSkipPersist(t *testing.T) {
 	assert.False(t, ident.Disabled)
 }
 
-// TestEmbeddedIamStaticIdentityKeepsFullSave: static identities live outside
-// the store, so a change to one still takes the full-save path.
-func TestEmbeddedIamStaticIdentityKeepsFullSave(t *testing.T) {
+// The server reads a static user from its configuration alone. A change that is stored for such a
+// user has no effect, so it is refused.
+func TestEmbeddedIamRefusesToChangeStaticUsers(t *testing.T) {
 	api := NewEmbeddedIamApiForTest()
-	api.mockConfig = &iam_pb.S3ApiConfiguration{}
-	api.credentialManager.SetStaticIdentities([]*iam_pb.Identity{{Name: "static-admin"}})
+	ctx := context.Background()
+	api.credentialManager.SetStaticIdentities([]*iam_pb.Identity{{Name: "static", Credentials: []*iam_pb.Credential{{AccessKey: "AKSTATIC", SecretKey: "secret"}}}})
 	rec := &recordingStore{MemoryStore: api.credentialManager.Store.(*memory.MemoryStore)}
 	api.credentialManager.Store = rec
+	require.NoError(t, api.credentialManager.CreateGroup(ctx, &iam_pb.Group{Name: "ops"}))
+	require.NoError(t, api.credentialManager.PutPolicy(ctx, "p", mustParseIamTargetedTestPolicy(t)))
+	// from before these were refused
+	require.NoError(t, api.credentialManager.PutUserInlinePolicy(ctx, "static", "old", mustParseIamTargetedTestPolicy(t)))
 
-	// Seed via a read action; static identities are merged into the loaded config.
-	_, iamErr := api.ExecuteAction(context.Background(), url.Values{"Action": {"ListUsers"}}, false, "")
-	require.Nil(t, iamErr)
-	rec.saves = 0
+	for _, vals := range []url.Values{
+		{"Action": {"CreateAccessKey"}},
+		{"Action": {"UpdateAccessKey"}, "AccessKeyId": {"AKSTATIC"}, "Status": {iamAccessKeyStatusInactive}},
+		{"Action": {"DeleteAccessKey"}, "AccessKeyId": {"AKSTATIC"}},
+		{"Action": {"SetUserStatus"}, "Status": {iamAccessKeyStatusInactive}},
+		{"Action": {"PutUserPolicy"}, "PolicyName": {"p"}, "PolicyDocument": {iamTargetedTestPolicy}},
+		{"Action": {"AttachUserPolicy"}, "PolicyArn": {iamPolicyArn("p")}},
+		{"Action": {"TagUser"}, "Tags.member.1.Key": {"team"}, "Tags.member.1.Value": {"a"}},
+		{"Action": {"UntagUser"}, "TagKeys.member.1": {"team"}},
+		{"Action": {"DeleteUser"}},
+		{"Action": {"CreateServiceAccount"}, "ParentUser": {"static"}},
+	} {
+		if vals.Get("ParentUser") == "" {
+			vals.Set("UserName", "static")
+		}
+		_, iamErr := api.ExecuteAction(ctx, vals, false, "")
+		require.NotNil(t, iamErr, vals.Get("Action"))
+		assert.Equal(t, iam.ErrCodeUnmodifiableEntityException, iamErr.Code, vals.Get("Action"))
+	}
+	assert.Zero(t, rec.saves)
+	accounts, err := rec.ListServiceAccounts(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, accounts)
 
-	executeAction(t, api, url.Values{
-		"Action":   {"SetUserStatus"},
-		"UserName": {"static-admin"},
-		"Status":   {iamAccessKeyStatusInactive},
-	})
-	assert.Equal(t, 1, rec.saves, "static identity changes keep the full-save path")
-	assert.Equal(t, 0, rec.updateUsers)
+	// A group applies to a static user, and what was stored for one can go.
+	executeAction(t, api, url.Values{"Action": {"AddUserToGroup"}, "GroupName": {"ops"}, "UserName": {"static"}})
+	executeAction(t, api, url.Values{"Action": {"DeleteUserPolicy"}, "UserName": {"static"}, "PolicyName": {"old"}})
+	names, err := rec.ListUserInlinePolicies(ctx, "static")
+	require.NoError(t, err)
+	assert.Empty(t, names)
 }
 
 func mustParseIamTargetedTestPolicy(t *testing.T) (doc policy_engine.PolicyDocument) {
@@ -679,14 +777,14 @@ func TestEmbeddedIamGroupRenameFailureKeepsOldGroup(t *testing.T) {
 	require.NotNil(t, iamErr)
 	assert.Equal(t, map[string][]string{"devs": {"guard"}, "eng": {"guard"}}, store.groups(t))
 
-	// A request that is gone still has its new group removed.
+	// A request that is gone is still completed.
 	api, store = newGroupWithInlinePolicy(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	store.cancelOnPolicy = cancel
 	_, iamErr = api.ExecuteAction(ctx, rename, false, "")
-	require.NotNil(t, iamErr)
-	assert.Equal(t, map[string][]string{"devs": {"guard"}}, store.groups(t))
+	require.Nil(t, iamErr)
+	assert.Equal(t, map[string][]string{"eng": {"guard"}}, store.groups(t))
 }
 
 func TestEmbeddedIamGroupNameIsReusedWithoutItsOldPolicies(t *testing.T) {

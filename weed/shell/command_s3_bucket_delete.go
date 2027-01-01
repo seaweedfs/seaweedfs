@@ -64,6 +64,10 @@ func (c *commandS3BucketDelete) Do(args []string, commandEnv *CommandEnv, writer
 		return err
 	}
 
-	return filer_pb.Remove(ctx, commandEnv, filerBucketsPath, *bucketName, false, true, true, false, nil)
-
+	return commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		_, err := filer_pb.DoRemoveRequest(ctx, client, &filer_pb.DeleteEntryRequest{
+			Directory: filerBucketsPath, Name: *bucketName, IsDeleteData: true, IsRecursive: true, IgnoreRecursiveError: true, RefuseObjectLocked: true,
+		})
+		return err
+	})
 }

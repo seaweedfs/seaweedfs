@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"testing"
 	"time"
 
@@ -211,6 +212,138 @@ func TestReplayOfMoveOlderThanAnotherPeersDelete(t *testing.T) {
 			}
 			if _, err := f.Store.FindEntry(context.Background(), "/f"); (err == nil) != tt.stored {
 				t.Errorf("/f: %v, want stored %v", err, tt.stored)
+			}
+		})
+	}
+}
+
+// A peer's change can be older than the delete of the file here and come after it.
+func TestReplayOfChangeOlderThanOwnDelete(t *testing.T) {
+	const peer = pb.ServerAddress("filer-b:8888")
+	file := func(path util.FullPath) *Entry { return &Entry{FullPath: path} }
+	remove := func(t *testing.T, f *Filer, path util.FullPath) {
+		if err := f.DeleteEntryMetaAndData(context.Background(), path, false, false, false, false, nil, time.Time{}); err != nil {
+			t.Fatalf("delete %s: %v", path, err)
+		}
+	}
+	for _, tt := range []struct {
+		name        string
+		entry       *Entry
+		sharesStore bool
+		gone        bool
+		change      func(t *testing.T, f *Filer)
+		event       func(before, after int64) *filer_pb.SubscribeMetadataResponse
+		path        util.FullPath
+		stored      bool
+	}{
+		{name: "update from before the delete", entry: file("/d/k"),
+			change: func(t *testing.T, f *Filer) { remove(t, f, "/d/k") },
+			event: func(before, _ int64) *filer_pb.SubscribeMetadataResponse {
+				return replayEvent("/d", "k", "k", false, before)
+			}, path: "/d/k"},
+		{name: "update from before the delete, of a peer that was gone", entry: file("/d/k"), gone: true,
+			change: func(t *testing.T, f *Filer) { remove(t, f, "/d/k") },
+			event: func(before, _ int64) *filer_pb.SubscribeMetadataResponse {
+				return replayEvent("/d", "k", "k", false, before)
+			}, path: "/d/k"},
+		{name: "update from before the rename", entry: file("/d/k"),
+			change: func(t *testing.T, f *Filer) {
+				if err := f.Store.DeleteEntry(context.Background(), "/d/k"); err != nil {
+					t.Fatal(err)
+				}
+				f.NotifyUpdateEvent(context.Background(), file("/d/k"), file("/d/m"), false, false, nil)
+			},
+			event: func(before, _ int64) *filer_pb.SubscribeMetadataResponse {
+				return replayEvent("/d", "k", "k", false, before)
+			}, path: "/d/k"},
+		{name: "created after the delete", entry: file("/d/k"),
+			change: func(t *testing.T, f *Filer) { remove(t, f, "/d/k") },
+			event: func(_, after int64) *filer_pb.SubscribeMetadataResponse {
+				return replayEvent("/d", "", "k", false, after)
+			}, path: "/d/k", stored: true},
+		{name: "file put in a folder that was empty here", entry: &Entry{FullPath: "/d/e", Attr: Attr{Mode: os.ModeDir | 0755}},
+			change: func(t *testing.T, f *Filer) { remove(t, f, "/d/e") },
+			event: func(before, _ int64) *filer_pb.SubscribeMetadataResponse {
+				return replayEvent("/d/e", "", "k", false, before)
+			}, path: "/d/e/k", stored: true},
+		{name: "written anew before the old one expired here", entry: file("/d/k"),
+			change: func(t *testing.T, f *Filer) {
+				if err := f.Store.DeleteEntry(context.Background(), "/d/k"); err != nil {
+					t.Fatal(err)
+				}
+				expired := &Entry{FullPath: "/d/k", Attr: Attr{Crtime: time.Now().Add(-time.Hour), TtlSec: 60}}
+				f.NotifyUpdateEvent(context.Background(), expired, nil, false, false, nil)
+			},
+			event: func(before, _ int64) *filer_pb.SubscribeMetadataResponse {
+				return replayEvent("/d", "k", "k", false, before)
+			}, path: "/d/k", stored: true},
+		{name: "nothing is recorded for a shared store", entry: file("/d/k"), sharesStore: true,
+			change: func(t *testing.T, f *Filer) { remove(t, f, "/d/k") },
+			event: func(before, _ int64) *filer_pb.SubscribeMetadataResponse {
+				return replayEvent("/d", "k", "k", false, before)
+			}, path: "/d/k", stored: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newTestFiler(t, newStubFilerStore(), nil)
+			f.EntryLockTable = util.NewLockTable[util.FullPath]()
+			f.MetaAggregator = newTestAggregator()
+			f.MetaAggregator.filer = f
+			f.MetaAggregator.TrackPeerForTesting(peer)
+			if tt.sharesStore {
+				f.MetaAggregator.notePeerReplayed(peer, f.MetaAggregator.peerChans[peer], math.MaxInt64)
+			}
+			if tt.gone {
+				f.MetaAggregator.removePeerLocked(peer)
+			}
+			if err := f.Store.InsertEntry(context.Background(), tt.entry); err != nil {
+				t.Fatal(err)
+			}
+			before := time.Now().UnixNano()
+			tt.change(t, f)
+			if err := f.replay(peer, tt.event(before, time.Now().Add(time.Second).UnixNano()), nil); err != nil {
+				t.Fatalf("replay: %v", err)
+			}
+			_, err := f.Store.FindEntry(context.Background(), tt.path)
+			if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+				t.Fatal(err)
+			}
+			if stored := err == nil; stored != tt.stored {
+				t.Errorf("%s stored: %v, want %v", tt.path, stored, tt.stored)
+			}
+		})
+	}
+}
+
+// A filer on the same store brings the delete, and one on another store an older
+// change of the file.
+func TestReplayOfChangeOlderThanDeleteInTheSameStore(t *testing.T) {
+	const other = pb.ServerAddress("filer-c:8888")
+	deletedAt := time.Now().Add(-10 * time.Second).UnixNano()
+	for name, event := range map[string]*filer_pb.SubscribeMetadataResponse{
+		"deleted": deleteEvent("/d", "k", deletedAt),
+		"renamed": replayEvent("/d", "k", "m", false, deletedAt),
+	} {
+		t.Run(name, func(t *testing.T) {
+			sibling := serveTestPeer(t, &backlogPeer{backlog: []*filer_pb.SubscribeMetadataResponse{event}, through: time.Now().UnixNano()})
+			ma := newOrderTestAggregator(t)
+			f := newReplayTestFiler(newStubFilerStore())
+			ma.filer, f.MetaAggregator = f, ma
+			ma.TrackPeerForTesting(sibling)
+			ma.TrackPeerForTesting(other)
+			if _, err := ma.doSubscribeToOneFiler(f, "self:8888", sibling, deletedAt-int64(time.Minute), ma.peerChans[sibling]); err != nil {
+				t.Fatalf("subscribe: %v", err)
+			}
+			if err := f.replay(other, replayEvent("/d", "k", "k", false, deletedAt-1), nil); err != nil {
+				t.Fatalf("replay: %v", err)
+			}
+			if _, err := f.Store.FindEntry(context.Background(), "/d/k"); !errors.Is(err, filer_pb.ErrNotFound) {
+				t.Errorf("find the file from before the delete: %v, want %v", err, filer_pb.ErrNotFound)
+			}
+			if err := f.replay(other, replayEvent("/d", "", "k", false, deletedAt+1), nil); err != nil {
+				t.Fatalf("replay: %v", err)
+			}
+			if _, err := f.Store.FindEntry(context.Background(), "/d/k"); err != nil {
+				t.Errorf("find the file made after the delete: %v", err)
 			}
 		})
 	}

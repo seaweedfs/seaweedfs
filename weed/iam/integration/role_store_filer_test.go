@@ -32,6 +32,7 @@ type roleStoreTestFiler struct {
 	entries       map[string]*filer_pb.Entry
 	afterLookup   func()
 	failListAfter int
+	lookupErr     error
 }
 
 func (s *roleStoreTestFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -39,7 +40,11 @@ func (s *roleStoreTestFiler) LookupDirectoryEntry(_ context.Context, req *filer_
 	entry, found := s.entries[req.Name]
 	hook := s.afterLookup
 	s.afterLookup = nil
+	lookupErr := s.lookupErr
 	s.mu.Unlock()
+	if lookupErr != nil {
+		return nil, lookupErr
+	}
 	if hook != nil {
 		defer hook()
 	}
@@ -206,6 +211,31 @@ func createRole(roleID string) RoleUpdate {
 			return nil, ErrRoleExists
 		}
 		return &RoleDefinition{RoleName: "app", RoleId: roleID}, nil
+	}
+}
+
+// Looking up a role or a provider that does not exist, under a name that reads
+// like a broken connection, leaves the calls in flight to the filer alone.
+func TestFilerLookupMissKeepsTheConnection(t *testing.T) {
+	ctx := context.Background()
+	store, filer := newTestFilerRoleStore(t)
+	require.NoError(t, store.UpdateRole(ctx, "", "app", createRole("AROA1")))
+	providers := NewFilerOIDCProviderStore(nil, store.filerAddressProvider)
+	providers.grpcDialOption = store.grpcDialOption
+
+	for name, miss := range map[string]func(){
+		"role": func() {
+			_, err := store.GetRole(ctx, "", "transport")
+			assert.ErrorIs(t, err, ErrRoleNotFound)
+		},
+		"provider": func() {
+			_, err := providers.GetProviderByARN(ctx, "", "arn:aws:iam::1:oidc-provider/transport")
+			assert.ErrorIs(t, err, ErrOIDCProviderNotFound)
+		},
+	} {
+		filer.afterLookup = miss
+		_, err := store.GetRole(ctx, "", "app")
+		require.NoError(t, err, name)
 	}
 }
 

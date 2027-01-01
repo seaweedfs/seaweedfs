@@ -66,6 +66,7 @@ func TestKnownJobTypesInMap(t *testing.T) {
 		"mq_topic_table":      LaneIceberg,
 		"s3tables_row_ingest": LaneIceberg,
 		"s3_lifecycle":        LaneLifecycle,
+		"s3_bucket_trim":      LaneLifecycle,
 		"lance_text_index":    LaneLance,
 		"lance_sort":          LaneLance,
 	}

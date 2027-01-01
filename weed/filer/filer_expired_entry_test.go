@@ -295,6 +295,89 @@ func TestDeleteEmptyParentDirectoriesKeepsADirectoryHoldingAnObject(t *testing.T
 	}
 }
 
+// S3 Tables stores a namespace, table or view in the attributes of its directory.
+func TestListingExpiryKeepsCatalogRecords(t *testing.T) {
+	f, stub := newTestFilerWithStubStore(t)
+	f.DirBucketsPath = "/buckets"
+	ctx, now := context.Background(), time.Now()
+	for _, dir := range []string{"/buckets", "/buckets/lake", "/buckets/lake/finance/salary/data", "/buckets/lake/finance/plain/data"} {
+		putSweepTestEntry(t, stub, dir, true, 0, now)
+	}
+	putSweepTestEntry(t, stub, "/buckets/lake/finance/plain", true, 0, now)
+	records := []util.FullPath{"/buckets/lake/finance", "/buckets/lake/finance/salary"}
+	for _, record := range records {
+		entry := &Entry{FullPath: record, Attr: Attr{Mode: os.ModeDir | 0o755, Crtime: now, Mtime: now},
+			Extended: map[string][]byte{s3_constants.ExtS3TablesPrefix + "metadata": []byte("{}")}}
+		if err := stub.InsertEntry(ctx, entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, dir := range []string{"/buckets/lake/finance/plain/data", "/buckets/lake/finance/salary/data"} {
+		putSweepTestEntry(t, stub, dir+"/x.parquet", false, 60, now.Add(-time.Hour))
+		if _, _, err := f.ListDirectoryEntries(ctx, util.FullPath(dir), "", false, 10, "", "", ""); err != nil {
+			t.Fatal(err)
+		}
+		if stub.getEntry(dir) != nil {
+			t.Fatalf("the emptied %s is still stored", dir)
+		}
+	}
+	if stub.getEntry("/buckets/lake/finance/plain") != nil {
+		t.Fatal("the emptied folder without a record is still stored")
+	}
+	for _, record := range records {
+		if stub.getEntry(string(record)) == nil {
+			t.Fatalf("removed the record %s", record)
+		}
+		// the empty folder cleaner asks this
+		if kept, err := f.IsKeptWhenEmpty(ctx, record); err != nil || !kept {
+			t.Fatalf("IsKeptWhenEmpty(%s) = %v, %v", record, kept, err)
+		}
+	}
+}
+
+// A file can take the name of a folder that was emptied before.
+func TestDeleteEmptyParentDirectoriesKeepsAFile(t *testing.T) {
+	f, stub := newTestFilerWithStubStore(t)
+	f.DirBucketsPath = "/buckets"
+	now := time.Now()
+	for _, dir := range []string{"/buckets", "/buckets/cam"} {
+		putSweepTestEntry(t, stub, dir, true, 0, now)
+	}
+	putSweepTestEntry(t, stub, "/buckets/cam/day1", false, 0, now)
+
+	f.DeleteEmptyParentDirectories(context.Background(), "/buckets/cam/day1", "/buckets")
+	if stub.getEntry("/buckets/cam/day1") == nil {
+		t.Fatal("removed the file stored at the folder's path")
+	}
+}
+
+func TestDeleteEmptyParentDirectoriesLeavesAPathInUse(t *testing.T) {
+	f, stub := newTestFilerWithStubStore(t)
+	f.DirBucketsPath = "/buckets"
+	now := time.Now()
+	for _, dir := range []string{"/buckets", "/buckets/cam", "/buckets/cam/2024", "/buckets/cam/2024/day1"} {
+		putSweepTestEntry(t, stub, dir, true, 0, now)
+	}
+
+	for _, written := range []util.FullPath{"/buckets/cam/2024", "/buckets/cam/2024/day1", "/buckets/cam/2024/day1/a.mp4"} {
+		unlock, _ := LockEntryPaths(f.EntryLockTable, "write", written)
+		f.DeleteEmptyParentDirectories(context.Background(), "/buckets/cam/2024/day1", "/buckets")
+		unlock()
+		if stub.getEntry("/buckets/cam/2024/day1") == nil {
+			t.Fatalf("removed during a write of %s", written)
+		}
+	}
+
+	// A write beside the folders is no obstacle, and no lock is left from above.
+	unlock, _ := LockEntryPaths(f.EntryLockTable, "write", "/buckets/cam/2025")
+	defer unlock()
+	f.DeleteEmptyParentDirectories(context.Background(), "/buckets/cam/2024/day1", "/buckets")
+	if stub.getEntry("/buckets/cam/2024/day1") != nil || stub.getEntry("/buckets/cam/2024") != nil {
+		t.Fatal("the empty directories are still stored")
+	}
+}
+
 // An overwrite keeps the creation time a TTL counts from.
 func TestCreateEntryOverAFileKeepsItFromExpiringAtOnce(t *testing.T) {
 	for _, tc := range []struct {

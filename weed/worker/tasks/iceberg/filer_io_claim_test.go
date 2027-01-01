@@ -278,7 +278,7 @@ func TestDeleteTableDuringWorkerWrite(t *testing.T) {
 				}
 				var written atomic.Bool
 				f.fs.BeforeDelete = func() {
-					if claim := f.claim(tc.table); claim != "delete" {
+					if claim := f.claim(tc.table); !s3tables.IsDeleteClaim([]byte(claim)) {
 						t.Errorf("precondition: the record is claimed as %q, want delete", claim)
 					}
 					write(f.fs.Client, "ns/"+tc.table)

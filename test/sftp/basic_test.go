@@ -3,10 +3,12 @@ package sftp
 import (
 	"bytes"
 	"io"
+	"net/http"
 	"os"
 	"path"
 	"testing"
 
+	"github.com/pkg/sftp"
 	"github.com/stretchr/testify/require"
 )
 
@@ -59,6 +61,29 @@ func TestHomeDirPathTranslation(t *testing.T) {
 		// Clean up
 		err = sftpClient.Remove("/" + filename)
 		require.NoError(t, err, "should be able to remove file")
+	})
+
+	t.Run("UploadSetsOwnerAndMode", func(t *testing.T) {
+		file, err := sftpClient.Create("/owned.txt")
+		require.NoError(t, err)
+		_, err = file.Write([]byte("owned"))
+		require.NoError(t, err)
+		require.NoError(t, file.Chmod(0600))
+		require.NoError(t, file.Close())
+
+		info, err := sftpClient.Stat("/owned.txt")
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0600), info.Mode().Perm())
+		require.EqualValues(t, 1001, info.Sys().(*sftp.FileStat).UID)
+
+		resp, err := http.Get("http://" + fw.filerAddr + "/sftp/testuser/owned.txt?metadata=true")
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		metadata, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode, string(metadata))
+		require.NotContains(t, string(metadata), "Sftp-Upload-Id")
+		require.NoError(t, sftpClient.Remove("/owned.txt"))
 	})
 
 	// Test 2: Create directory at "/" (should map to /sftp/testuser/)
