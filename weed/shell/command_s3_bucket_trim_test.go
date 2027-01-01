@@ -191,8 +191,14 @@ func TestBucketTrimGoesByWhenAnObjectCame(t *testing.T) {
 	b.dirs["/buckets/b"]["copied-with-its-time"].Attributes.Crtime = trimNow.Add(-time.Hour).Unix()
 	b.put("written-again", 10, 2*time.Hour)
 	b.dirs["/buckets/b"]["written-again"].Attributes.Crtime = trimNow.Add(-9000 * time.Hour).Unix()
-	_, result, err := b.trim(t, 20, 0, "")
-	b.expect(t, err, "copied-with-its-time", "written-again")
+	b.put("copied-then-a-directory/a", 10, 2*time.Hour)
+	b.add("/buckets/b", &filer_pb.Entry{Name: "copied-then-a-directory", IsDirectory: true, Extended: map[string][]byte{s3_constants.SeaweedFSPrefixObject: []byte("true")},
+		Attributes: &filer_pb.FuseAttributes{FileSize: 10, Mtime: trimNow.Add(-9000 * time.Hour).Unix(), Crtime: trimNow.Add(-time.Hour).Unix()}})
+	plan, result, err := b.trim(t, 40, 0, "")
+	b.expect(t, err, "copied-then-a-directory/a", "copied-with-its-time", "written-again")
+	if plan.total != 50 || b.dirs["/buckets/b"]["copied-then-a-directory"] == nil {
+		t.Fatalf("unexpected plan %+v, left %v", plan, b.dirs["/buckets/b"])
+	}
 	if !result.until.Equal(trimNow.Add(-50 * time.Hour)) {
 		t.Fatalf("unexpected result %+v", result)
 	}
