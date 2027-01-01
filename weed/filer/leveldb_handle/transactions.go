@@ -82,11 +82,16 @@ func (s *Transactions) txnOf(ctx context.Context) *txn {
 
 func (t *txn) of(db *DB) *dbTxn {
 	for _, b := range t.dbs {
-		if b.db == db {
+		if b.db == db || db.missing && b.db.missing && b.db.name == db.name {
 			return b
 		}
 	}
 	b := &dbTxn{db: db, reads: make(map[string]readValue), writes: make(map[string][]byte), keys: btree.NewOrderedG[string](32)}
+	for _, other := range t.dbs { // what was not found before the database was made
+		if other.db.missing && other.db.name == db.name {
+			b.reads = other.reads
+		}
+	}
 	t.dbs = append(t.dbs, b)
 	return b
 }
@@ -120,6 +125,12 @@ func (s *Transactions) Get(ctx context.Context, db *DB, key []byte) ([]byte, err
 
 // Write puts the values at keys, or deletes the keys whose value is nil.
 func (s *Transactions) Write(ctx context.Context, db *DB, keys, values [][]byte) error {
+	if db.missing {
+		if slices.ContainsFunc(values, func(value []byte) bool { return value != nil }) {
+			return db.openErr
+		}
+		return nil
+	}
 	if t := s.txnOf(ctx); t != nil {
 		t.mu.Lock()
 		defer t.mu.Unlock()
