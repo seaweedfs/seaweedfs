@@ -62,26 +62,27 @@ func (s *Server) stageOwnedMetadata(ctx context.Context, metadataBucket, metadat
 // so the delete goes through only while the entry still carries this
 // request's token, and a replacement is left alone. So are a file under Object
 // Lock and one that the record at recordPath names. A client that disconnected
-// does not stop it.
-func (s *Server) discardStagedMetadata(ctx context.Context, recordPath, metadataBucket, metadataPath, metadataFileName, metadataLocation, token string) {
+// does not stop it. It reports whether the file is gone.
+func (s *Server) discardStagedMetadata(ctx context.Context, recordPath, metadataBucket, metadataPath, metadataFileName, metadataLocation, token string) bool {
 	ctx = context.WithoutCancel(ctx)
 	named, err := s.recordNames(ctx, recordPath, metadataLocation)
 	if err != nil {
 		glog.Warningf("Iceberg: keeping metadata file %s, cannot read %s: %v", metadataLocation, recordPath, err)
-		return
+		return false
 	}
 	if named {
 		glog.Warningf("Iceberg: keeping metadata file %s, %s points at it", metadataLocation, recordPath)
-		return
+		return false
 	}
 	err = s.deleteStagedMetadataFile(ctx, metadataBucket, metadataPath, metadataFileName, token)
 	if errors.Is(err, errStagedFileKept) {
 		glog.V(1).Infof("Iceberg: keeping metadata file %s: %v", metadataLocation, err)
-		return
+		return false
 	}
 	if err != nil {
 		glog.V(1).Infof("Iceberg: failed to cleanup metadata file %s after the catalog refused it: %v", metadataLocation, err)
 	}
+	return err == nil
 }
 
 // recordNames reports whether the catalog record at recordPath points at
@@ -160,6 +161,7 @@ type createOnCommitInput struct {
 	updates           table.Updates
 	statisticsUpdates []statisticsUpdate
 	stagedAt          time.Time
+	repair            *manifestRepair // of the files that updates refer to
 }
 
 func isS3TablesConflict(err error) bool {
@@ -359,8 +361,9 @@ func (s *Server) finalizeCreateOnCommit(ctx context.Context, input createOnCommi
 	}
 	recordPath := s3tables.GetTablePath(input.markerBucket, flattenNamespacePath(input.namespace), input.tableName)
 	if createErr != nil {
-		if registrationRefused(createErr) {
-			s.discardStagedMetadata(ctx, recordPath, metadataBucket, metadataPath, metadataFileName, newMetadataLocation, stageToken)
+		if !registrationRefused(createErr) ||
+			!s.discardStagedMetadata(ctx, recordPath, metadataBucket, metadataPath, metadataFileName, newMetadataLocation, stageToken) {
+			input.repair.keep()
 		}
 		var tableErr *s3tables.S3TablesError
 		if errors.As(createErr, &tableErr) && strings.HasPrefix(tableErr.Message, "a view named ") {
@@ -380,9 +383,12 @@ func (s *Server) finalizeCreateOnCommit(ctx context.Context, input createOnCommi
 	// location rather than an error: another creator won the race. That
 	// location is empty for a table registered without one.
 	if createResp.MetadataLocation != newMetadataLocation {
-		s.discardStagedMetadata(ctx, recordPath, metadataBucket, metadataPath, metadataFileName, newMetadataLocation, stageToken)
+		if !s.discardStagedMetadata(ctx, recordPath, metadataBucket, metadataPath, metadataFileName, newMetadataLocation, stageToken) {
+			input.repair.keep()
+		}
 		return nil, tableCreatedConcurrently
 	}
+	input.repair.keep()
 
 	markerBucket := input.markerBucket
 	if markerBucket == "" {

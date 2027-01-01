@@ -228,7 +228,7 @@ func (s3a *S3ApiServer) copyDirectoryMarkerOntoItself(w http.ResponseWriter, r, 
 		if errCode = s3a.validateConditionalHeaders(r, headers, replaced, bucket, object); errCode != s3err.ErrNone {
 			return errCode
 		}
-		objectLockEnabled, err := s3a.isObjectLockEnabled(bucket)
+		objectLockEnabled, err := s3a.isObjectLockEnabledOnFiler(bucket)
 		if err != nil {
 			glog.Errorf("CopyObjectHandler: object lock state for bucket %s: %v", bucket, err)
 			return s3err.ErrInternalError

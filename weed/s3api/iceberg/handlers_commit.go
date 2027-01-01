@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
 	"github.com/google/uuid"
 	"github.com/gorilla/mux"
@@ -78,20 +79,24 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 	// is best effort end to end: the originals parsed already, so a repair
 	// that fails to re-parse is discarded rather than failing the commit.
 	// It writes files, so it waits until the updates are known to apply, and
-	// reports whether they changed.
-	manifestsRepaired := false
-	repairManifests := func(location string) bool {
-		if manifestsRepaired {
+	// reports whether they changed. What it wrote is removed again when the
+	// commit fails.
+	var repair *manifestRepair
+	readOnly := func() bool { return false }
+	defer func() { repair.discard(r.Context()) }()
+	repairManifests := func(location string, vend func() iceberg.Properties) bool {
+		if repair != nil {
 			return false
 		}
-		manifestsRepaired = true
-		repaired, changed := s.repairAddSnapshotManifests(r.Context(), location, raw.Updates)
+		repair = s.newManifestRepair(r, location, vend)
+		repaired, changed := repair.repairAddSnapshotUpdates(r.Context(), raw.Updates)
 		if !changed {
 			return false
 		}
 		repairedUpdates, repairedStatistics, err := parseCommitUpdates(repaired)
 		if err != nil {
 			glog.Warningf("Iceberg: repaired updates failed to parse, keeping originals: %v", err)
+			repair.discard(r.Context())
 			return false
 		}
 		raw.Updates = repaired
@@ -242,7 +247,14 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 					writeError(w, reqErr.status, reqErr.errType, reqErr.message)
 					return
 				}
-				repairManifests(location)
+				repairManifests(location, func() iceberg.Properties {
+					if latestMarker == nil {
+						return nil
+					}
+					stage := stageCreateStagedTablePath(namespace, tableName, tableUUID) + ".json"
+					return s.vendCredentials(vendingFor(r, bucketName, namespace, tableName, stagedAt, stage), location,
+						s.dataAccess(r, bucketName, namespace, tableName, "", readOnly))
+				})
 
 				result, reqErr := s.finalizeCreateOnCommit(s3tables.WithNamespaceCreatedAt(r.Context(), namespaceCreatedAt), createOnCommitInput{
 					bucketARN:         bucketARN,
@@ -258,6 +270,7 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 					updates:           req.Updates,
 					statisticsUpdates: statisticsUpdates,
 					stagedAt:          stagedAt,
+					repair:            repair,
 				})
 				if reqErr != nil {
 					writeError(w, reqErr.status, reqErr.errType, reqErr.message)
@@ -349,7 +362,10 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 		if reqErr == nil {
 			reqErr = keepsLocation(currentMetadata, newMetadata)
 		}
-		if reqErr == nil && repairManifests(location) {
+		if reqErr == nil && repairManifests(location, func() iceberg.Properties {
+			return s.vendCredentials(vendingFor(r, bucketName, namespace, tableName, getResp.CreatedAt, ""), location,
+				s.dataAccess(r, bucketName, namespace, tableName, location, readOnly))
+		}) {
 			newMetadata, reqErr = buildCommitMetadata(currentMetadata, getResp.MetadataLocation, req.Updates)
 		}
 		if reqErr != nil {
@@ -425,6 +441,7 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 			return s.tablesManager.Execute(r.Context(), mgrClient, "UpdateTable", updateReq, nil, identityName)
 		})
 		if err == nil {
+			repair.keep()
 			tableMetadataCache.remember(bucketName, newMetadataLocation, metadataBytes, newMetadata, getResp.MetadataLocation)
 			result := CommitTableResponse{
 				MetadataLocation: newMetadataLocation,
@@ -435,8 +452,9 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// After any other failure the record may point at the file.
-		if registrationRefused(err) {
-			s.discardStagedMetadata(r.Context(), s3tables.GetTablePath(bucketName, flattenNamespacePath(namespace), tableName), metadataBucket, metadataPath, metadataFileName, newMetadataLocation, stageToken)
+		if !registrationRefused(err) ||
+			!s.discardStagedMetadata(r.Context(), s3tables.GetTablePath(bucketName, flattenNamespacePath(namespace), tableName), metadataBucket, metadataPath, metadataFileName, newMetadataLocation, stageToken) {
+			repair.keep()
 		}
 		if isS3TablesConflict(err) {
 			if attempt < maxCommitAttempts {
