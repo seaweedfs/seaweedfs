@@ -838,3 +838,45 @@ func TestPauseRemovesMultipartTempFiles(t *testing.T) {
 		t.Errorf("left behind %s", e.Name())
 	}
 }
+
+type scriptedListener struct {
+	net.Listener
+	accept func() (net.Conn, error)
+}
+
+func (l scriptedListener) Accept() (net.Conn, error) { return l.accept() }
+func (l scriptedListener) Addr() net.Addr            { return &net.UnixAddr{Name: "test", Net: "unix"} }
+
+func TestAcceptEachWaitsAfterErrors(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const failures = 12
+		last, accepts, handled := time.Now(), 0, 0
+		err := AcceptEach(scriptedListener{accept: func() (net.Conn, error) {
+			accepts++
+			waited := time.Since(last)
+			last = time.Now()
+			switch {
+			case accepts <= failures:
+				if waited > time.Second {
+					t.Errorf("waited %v before accept %d", waited, accepts)
+				}
+				return nil, errors.New("too many open files")
+			case accepts == failures+1:
+				if waited != time.Second {
+					t.Errorf("waited %v after %d failures", waited, failures)
+				}
+				return nil, nil
+			case accepts == failures+2:
+				return nil, errors.New("too many open files")
+			case accepts == failures+3:
+				if waited != 5*time.Millisecond {
+					t.Errorf("waited %v after the first failure behind a connection", waited)
+				}
+			}
+			return nil, net.ErrClosed
+		}}, func(net.Conn) { handled++ })
+		if !errors.Is(err, net.ErrClosed) || handled != 1 {
+			t.Errorf("ended with %v after %d connections", err, handled)
+		}
+	})
+}

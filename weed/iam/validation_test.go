@@ -20,6 +20,8 @@ func TestValidateCallerSuppliedAccessKeyId(t *testing.T) {
 		{"mixed case alnum", "MyAppKey123", false},
 		{"128 chars ok", strings.Repeat("a", 128), false},
 		{"129 chars too long", strings.Repeat("a", 129), true},
+		{"form of a session's", "ASIA0123456789abcdef", true},
+		{"prefix of a session's ok", "ASIA0123456789ABCDEF", false},
 		{"slash rejected", "foo/bar", true},
 		{"equals rejected", "foo=bar", true},
 		{"dash rejected", "foo-bar", true},

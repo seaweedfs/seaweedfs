@@ -20,7 +20,8 @@ func keys(ids ...string) (creds []*iam_pb.Credential) {
 	return creds
 }
 
-// An access key id belongs to one user or service account, those of the config file included.
+// An access key id belongs to one user or service account, those of the config file included,
+// and the ids of sessions to none.
 func TestAccessKeyIdHasOneOwner(t *testing.T) {
 	ctx := context.Background()
 	store := &memory.MemoryStore{}
@@ -39,7 +40,7 @@ func TestAccessKeyIdHasOneOwner(t *testing.T) {
 	before, err := cm.LoadConfiguration(ctx)
 	require.NoError(t, err)
 
-	for _, id := range []string{"ALICE", "ACCOUNT", "STATIC", "STATICENV", "STATICACCOUNT"} {
+	for _, id := range []string{"ALICE", "ACCOUNT", "STATIC", "STATICENV", "STATICACCOUNT", "ASIA0123456789abcdef"} {
 		for what, write := range map[string]func() error{
 			"create user": func() error { return cm.CreateUser(ctx, &iam_pb.Identity{Name: "carol", Credentials: keys(id)}) },
 			"update user": func() error {
@@ -90,6 +91,25 @@ func TestSaveConfigurationWithAnIdOfTwoOwners(t *testing.T) {
 	config.Identities = append(config.Identities, &iam_pb.Identity{Name: "carol"})
 	require.NoError(t, cm.SaveConfiguration(ctx, config))
 	config.Identities[2].Credentials = keys("SHARED")
+	require.ErrorIs(t, cm.SaveConfiguration(ctx, config), credential.ErrAccessKeyInUse)
+}
+
+// A user who has a key with an id of the form that sessions have can still be changed.
+func TestStoredAccessKeyIdOfTheFormOfASession(t *testing.T) {
+	ctx := context.Background()
+	store := &memory.MemoryStore{}
+	require.NoError(t, store.Initialize(nil, ""))
+	cm := &credential.CredentialManager{Store: store}
+	require.NoError(t, store.SaveConfiguration(ctx, &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{
+		{Name: "alice", Credentials: keys("ASIA0123456789abcdef")},
+	}}))
+	require.NoError(t, cm.UpdateUser(ctx, "alice", &iam_pb.Identity{Name: "alice", Credentials: keys("ASIA0123456789abcdef", "ALICE")}))
+	config, err := cm.LoadConfiguration(ctx)
+	require.NoError(t, err)
+	require.NoError(t, cm.SaveConfiguration(ctx, config))
+	config.Identities[0].Name = "alicia"
+	require.NoError(t, cm.SaveConfiguration(ctx, config))
+	config.Identities[0].Credentials = keys("ASIAfedcba9876543210")
 	require.ErrorIs(t, cm.SaveConfiguration(ctx, config), credential.ErrAccessKeyInUse)
 }
 

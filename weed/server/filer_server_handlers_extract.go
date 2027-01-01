@@ -83,20 +83,16 @@ func (fs *FilerServer) extractZipArchive(ctx context.Context, w http.ResponseWri
 	}
 	defer cleanup()
 	ctx = filer.WithZipMemberCharge(ctx, size)
-	zr, err := zip.NewReader(ra, size)
+	zr, err := filer.OpenZip(ra, size)
 	if err != nil {
 		writeJsonError(w, r, http.StatusBadRequest, fmt.Errorf("extract zip: %w", err))
-		return
-	}
-	if err = filer.CheckZipLimits(zr); err != nil {
-		writeJsonError(w, r, http.StatusBadRequest, err)
 		return
 	}
 
 	root := extractZipRoot(r)
 
 	query := r.URL.Query()
-	chunkSize := fs.requestChunkSize(query)
+	chunkSize := fs.extractChunkSize(query)
 
 	// x-seaweedfs-destination picks storage rules for a logical destination
 	// while members land under the request path, mirroring PostHandler. The

@@ -564,6 +564,9 @@ func (store *AbstractSqlStore) FindEntry(ctx context.Context, fullpath util.Full
 		return nil, filer_pb.ErrNotFound
 	}
 	if err != nil {
+		if errors.Is(err, ErrInvalidBucketName) {
+			return nil, filer_pb.ErrNotFound
+		}
 		return nil, fmt.Errorf("findDB %s : %v", fullpath, err)
 	}
 
@@ -598,6 +601,9 @@ func (store *AbstractSqlStore) DeleteEntry(ctx context.Context, fullpath util.Fu
 			return nil
 		}
 		if err != nil {
+			if errors.Is(err, ErrInvalidBucketName) {
+				return nil
+			}
 			return fmt.Errorf("findDB %s : %w", fullpath, err)
 		}
 
@@ -636,6 +642,9 @@ func (store *AbstractSqlStore) DeleteFolderChildren(ctx context.Context, fullpat
 			return nil
 		}
 		if err != nil {
+			if errors.Is(err, ErrInvalidBucketName) {
+				return nil
+			}
 			return fmt.Errorf("findDB %s : %w", fullpath, err)
 		}
 
@@ -693,10 +702,13 @@ func (store *AbstractSqlStore) ListDirectoryPrefixedEntries(ctx context.Context,
 		return lastFileName, nil // as in DeleteFolderChildren
 	}
 	if err != nil {
+		if errors.Is(err, ErrInvalidBucketName) {
+			return lastFileName, nil
+		}
 		return lastFileName, fmt.Errorf("findDB %s : %w", dirPath, err)
 	}
 	if gen, ok := store.SqlGenerator.(PathListSqlGenerator); ok {
-		return store.listDirectoryByPath(ctx, gen, db, bucket, dirPath, shortPath, startFileName, includeStartFile, limit, prefix, eachEntryFunc)
+		return store.listDirectoryByPath(ctx, gen, db, bucket, shortPath, startFileName, includeStartFile, limit, prefix, eachEntryFunc)
 	}
 
 	getSqlList := store.GetSqlListExclusive
@@ -805,7 +817,8 @@ func (store *AbstractSqlStore) Shutdown() {
 var ErrRowOfAnotherDirectory = errors.New("the row key belongs to another directory")
 
 // ErrInvalidBucketName refuses a path below a folder of /buckets whose name
-// cannot be a bucket: there is no table for it, so nothing is stored there.
+// cannot be a bucket: there is no table for it, so nothing is stored there. Reads
+// find nothing and deletes have nothing to do, so the folder itself can be deleted.
 var ErrInvalidBucketName = errors.New("invalid bucket name")
 
 func isValidBucket(bucket string) bool {

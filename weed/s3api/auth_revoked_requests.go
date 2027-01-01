@@ -28,7 +28,8 @@ import (
 // request. STS and JWT sessions are not tracked, so their requests run to
 // their end: re-validating a session token also checks its expiry. Nor is what a handler authorizes itself: anonymous reads a
 // public ACL or bucket policy allows, browser form uploads, the source of a
-// copy, and conditions on object tags.
+// copy, and conditions on object tags. A handler that learns from the body what
+// to authorize uses refreshIdentity for it.
 type inFlightRequests struct {
 	mu       sync.Mutex
 	requests map[*inFlightRequest]struct{}
@@ -140,6 +141,75 @@ func (iam *IdentityAccessManagement) abortWhenRevoked(f http.HandlerFunc, identi
 	}
 }
 
+// decidedByHandler is the action of a request that the middleware only
+// authenticates, so that all there is to check again is its identity.
+const decidedByHandler Action = "(decided by the handler)"
+
+// abortWhenIdentityGone is abortWhenRevoked for a request that its handler
+// authorizes, in each step and often from the body: those of the table catalogs,
+// S3 Vectors and the IAM API. It is aborted once its key
+// or identity is gone, and until then the handler finds the identity in the
+// context as it is by then.
+func (iam *IdentityAccessManagement) abortWhenIdentityGone(f http.HandlerFunc, identity *Identity, since uint64) http.HandlerFunc {
+	return iam.abortWhenRevoked(func(w http.ResponseWriter, r *http.Request) {
+		if req, ok := r.Context().Value(inFlightRequestKey{}).(*inFlightRequest); ok {
+			r = r.WithContext(s3_constants.SetIdentityInContext(r.Context(), iam.followIdentity(req, r, since)))
+		}
+		f(w, r)
+	}, identity, decidedByHandler, since)
+}
+
+// AbortWhenIdentityGone is called before a request of the catalog and vector
+// servers authenticates, and returns what serves it after that.
+func (s3a *S3ApiServer) AbortWhenIdentityGone(f http.HandlerFunc) http.HandlerFunc {
+	if s3a.iam == nil || !s3a.iam.isEnabled() {
+		return f
+	}
+	since := s3a.iam.inFlightGeneration()
+	return func(w http.ResponseWriter, r *http.Request) {
+		identity, _ := s3_constants.GetIdentityFromContext(r).(*Identity)
+		s3a.iam.abortWhenIdentityGone(f, identity, since)(w, r)
+	}
+}
+
+// followIdentity looks the identity of req up again only after a change.
+func (iam *IdentityAccessManagement) followIdentity(req *inFlightRequest, r *http.Request, since uint64) s3_constants.CurrentIdentity {
+	// Not req itself: its copy of the request belongs to revalidate.
+	if req.source == fromUnsigned {
+		r = r.Clone(r.Context())
+	}
+	lookup := &inFlightRequest{req: r, admitted: req.admitted, identity: req.identity, source: req.source, accessKey: req.accessKey}
+	var mu sync.Mutex
+	current, asOf := req.identity, since
+	return func() interface{} {
+		mu.Lock()
+		defer mu.Unlock()
+		for now := iam.inFlightGeneration(); now != asOf; now = iam.inFlightGeneration() {
+			asOf = now
+			if identity := iam.settledIdentity(lookup); identity != nil {
+				current = identity
+				continue
+			}
+			iam.inFlight.abortBecause(req, "its access was revoked")
+			current = &Identity{Name: req.identity.Name, Account: req.identity.Account, PrincipalArn: req.identity.PrincipalArn, Disabled: true}
+		}
+		return current
+	}
+}
+
+// settledIdentity is currentIdentity, but an identity that is missing while a
+// reload installs the configuration in steps is looked up again after it.
+func (iam *IdentityAccessManagement) settledIdentity(req *inFlightRequest) *Identity {
+	identity := iam.currentIdentity(req)
+	for identity == nil {
+		reloads := iam.reloadMu.waitIdle()
+		if identity = iam.currentIdentity(req); iam.reloadMu.count.Load() == reloads {
+			break
+		}
+	}
+	return identity
+}
+
 type inFlightRequestKey struct{}
 
 // recordServedObjectEntry keeps the entry a tracked request was authorized
@@ -182,6 +252,10 @@ func (iam *IdentityAccessManagement) untrackInFlight(r *http.Request) bool {
 // identitySource tells from how the request authenticated how a re-check finds
 // its identity again, and the credential it was signed with.
 func (iam *IdentityAccessManagement) identitySource(r *http.Request, identity *Identity) (identitySource, *Credential) {
+	// The header below is not set for the tokens and API keys of the catalogs.
+	if key, secret := s3_constants.StoredCredentialFromContext(r.Context()); key != "" {
+		return fromAccessKey, &Credential{AccessKey: key, SecretKey: secret}
+	}
 	switch r.Header.Get(s3_constants.AmzAuthType) {
 	case "Anonymous", "Certificate":
 		return fromUnsigned, nil
@@ -228,6 +302,26 @@ func (iam *IdentityAccessManagement) currentIdentity(req *inFlightRequest) *Iden
 		return nil
 	}
 	return identity
+}
+
+// refreshIdentity returns a tracked request and its identity as the
+// configuration has it now, for a handler to authorize what it read from the
+// body: the client decides when it sends that, which can be after a change that
+// the re-check of the URL has nothing against.
+func (iam *IdentityAccessManagement) refreshIdentity(r *http.Request, identity *Identity) (*http.Request, *Identity, s3err.ErrorCode) {
+	req, ok := r.Context().Value(inFlightRequestKey{}).(*inFlightRequest)
+	if !ok || identity == nil || identity.Name != req.identity.Name {
+		return r, identity, s3err.ErrNone
+	}
+	// Not req itself: its copy of the request belongs to revalidate.
+	current := iam.currentIdentity(&inFlightRequest{req: r, admitted: req.admitted, identity: req.identity, source: req.source, accessKey: req.accessKey})
+	if current == nil {
+		return r, nil, s3err.ErrAccessDenied
+	}
+	if current != identity {
+		r = r.WithContext(recordIdentityInContext(r, current))
+	}
+	return r, current, s3err.ErrNone
 }
 
 // revalidateInFlight schedules a re-check of every request in flight.

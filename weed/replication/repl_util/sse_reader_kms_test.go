@@ -200,9 +200,17 @@ func TestMaybeDecryptReader_SSEKMSMultipart(t *testing.T) {
 	}
 	entry.Chunks[2].SseMetadata = metadata
 
-	entry.Chunks[3].Offset++
-	if _, err := MaybeDecryptReader(bytes.NewReader(nil), entry, nil); err == nil {
-		t.Error("accepted a gap between SSE-KMS chunks")
+	// What is beside the one chunk with a key is plain: a hole, and a chunk
+	// written by other means.
+	last := entry.Chunks[len(entry.Chunks)-1]
+	start, size := last.Offset, int64(last.Size)
+	beside := []byte("plain")
+	last.Offset = 2
+	entry.Chunks = []*filer_pb.FileChunk{last, {FileId: "2,1", Offset: 2 + size, Size: uint64(len(beside))}}
+	stored := slices.Concat(make([]byte, 2), upload.ciphertext[start:], beside)
+	want = slices.Concat(make([]byte, 2), want[start:], beside)
+	if got := decryptAll(t, stored, entry, nil); !bytes.Equal(got, want) {
+		t.Errorf("one chunk with a key: plaintext differs from byte %d", firstDifference(got, want))
 	}
 }
 

@@ -1,7 +1,7 @@
 // Runs the scripts of the rendered users page on a small stand-in for the DOM.
-// stdin: {page, buckets, cases}, stdout: one result per case.
+// stdin: {page, escapeHtml, buckets, cases}, stdout: one result per case.
 const vm = require('node:vm');
-const { page, buckets, cases } = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+const { page, escapeHtml, buckets, cases } = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
 
 const elements = {};
 const radios = {};
@@ -39,7 +39,7 @@ for (const [, name, id, value] of page.matchAll(/<input[^>]* type="radio" name="
     });
 }
 
-let user, saved, alerts, pageLoaded;
+let user, answer, regrouped, saved, alerts, pageLoaded;
 let policies = async () => ({});
 Object.assign(globalThis, {
     window: globalThis,
@@ -60,7 +60,14 @@ Object.assign(globalThis, {
     alert() {},
     setTimeout() {},
     fetch: async (path, request) => {
-        if (request) saved = JSON.parse(request.body);
+        if (request) {
+            if (path.startsWith('/api/groups/')) {
+                user = { ...user, ...regrouped };
+                return { ok: true };
+            }
+            saved = JSON.parse(request.body);
+            return { ok: true, json: async () => ({ user: answer }) };
+        }
         if (path === '/api/object-store/policies') return { ok: true, json: () => policies() };
         return { ok: true, json: async () => path.startsWith('/api/users/') ? user : {} };
     },
@@ -71,6 +78,7 @@ console.error = (message, error) => { throw new Error(message, { cause: error })
 for (const [, script] of page.matchAll(/<script[^>]*>(.*?)<\/script>/gs)) {
     vm.runInThisContext(script);
 }
+vm.runInThisContext(escapeHtml);
 vm.runInThisContext('availableBuckets = ' + JSON.stringify(buckets) + '; populateBucketSelections();');
 
 const select = (id, values) => getElementById(id).options.forEach(option => { option.selected = values.includes(option.value); });
@@ -82,7 +90,8 @@ const selected = id => getElementById(id).selectedOptions.map(option => option.v
         [saved, alerts] = [undefined, []];
         const edit = !!c.actions;
         if (edit) {
-            user = { actions: c.actions, policy_names: c.policies };
+            user = { actions: c.actions, policy_names: c.policies, ...c.details };
+            answer = c.answer;
             if (c.listed) getElementById('editPolicies').options = c.listed.map(value => ({ value, selected: false }));
             if (c.slow) {
                 // The list of policies comes when the page has nothing else to do any more.
@@ -90,9 +99,16 @@ const selected = id => getElementById(id).selectedOptions.map(option => option.v
                 pageLoaded();
             }
             await editUser('dev');
+            getElementById('userDetailsContent').html = createUserDetailsContent({ username: 'dev', ...user });
             if (c.slow) await new Promise(resolve => setImmediate(() => setImmediate(resolve)));
         }
-        const shown = { permissions: selected('editActions'), buckets: selected('editSelectedBuckets') };
+        const shown = { permissions: selected('editActions'), buckets: selected('editSelectedBuckets'), note: getElementById('editPoliciesNote').textContent };
+        const note = getElementById('editPoliciesNote');
+        for (regrouped of c.regrouped || []) {
+            getElementById('editGroupSelect').value = 'devs';
+            await (regrouped.groups.length ? addUserToGroupFromEdit() : removeUserFromGroupInEdit('devs'));
+            (shown.regrouped ||= []).push(note.style.display === 'none' ? '' : note.textContent);
+        }
         if (c.permissions) {
             getElementById(edit ? 'editSpecificBuckets' : 'specificBuckets').checked = !!c.buckets;
             getElementById(edit ? 'editAllBuckets' : 'allBuckets').checked = !c.buckets;
@@ -100,7 +116,7 @@ const selected = id => getElementById(id).selectedOptions.map(option => option.v
             select(edit ? 'editSelectedBuckets' : 'selectedBuckets', c.buckets || []);
         }
         await (edit ? handleUpdateUser() : handleCreateUser());
-        results.push({ saved: saved ? saved.actions : null, policies: saved ? saved.policy_names : null, shown, alerts });
+        results.push({ saved: saved ? saved.actions : null, policies: saved ? saved.policy_names : null, shown, alerts, details: edit ? getElementById('userDetailsContent').html : '' });
     }
     process.stdout.write(JSON.stringify(results));
 })();

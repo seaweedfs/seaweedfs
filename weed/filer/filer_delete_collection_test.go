@@ -289,7 +289,7 @@ func TestDeleteBucketKeepsDefaultMetaLogCollection(t *testing.T) {
 	f, store, master := newFilerWithFakeMaster(t)
 	f.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{
 		LocationPrefix: "/buckets/a",
-		Collection:     defaultMetaLogCollection,
+		Collection:     DefaultMetaLogCollection,
 	})
 	seedBucket(t, store, util.FullPath("/buckets/a"))
 

@@ -792,6 +792,24 @@ func setTableMetadata(entry *filer_pb.Entry, expectedVersion int, expectedToken 
 		return fmt.Errorf("table %s is now table %s, not %s", entry.Name, stored, staged)
 	}
 	metadataObj["fullMetadata"] = newFullMetadata
+	if len(newFullMetadata) > s3tables.MaxRequestBodySize {
+		// As in a commit of the catalog, the record names the file only.
+		delete(metadataObj, "fullMetadata")
+		if id := icebergTableUUID(newFullMetadata); id != "" && !s3tables.SameTableUUID(storedTableUUID(metadataObj), id) {
+			var iceberg s3tables.IcebergMetadata
+			if raw, ok := metadataObj["iceberg"]; ok {
+				if err := json.Unmarshal(raw, &iceberg); err != nil {
+					return fmt.Errorf("unmarshal metadata object: %w", err)
+				}
+			}
+			iceberg.TableUUID = id
+			raw, err := json.Marshal(iceberg)
+			if err != nil {
+				return fmt.Errorf("marshal metadata object: %w", err)
+			}
+			metadataObj["iceberg"] = raw
+		}
+	}
 	metadataJSON, err := json.Marshal(metadataObj)
 	if err != nil {
 		return fmt.Errorf("marshal metadata object: %w", err)

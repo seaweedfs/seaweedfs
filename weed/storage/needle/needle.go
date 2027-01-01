@@ -124,15 +124,7 @@ func CreateNeedleFromRequest(r *http.Request, fixJpgOrientation bool, sizeLimit 
 
 	n.Checksum = NewCRC(n.Data)
 
-	commaSep := strings.LastIndex(r.URL.Path, ",")
-	dotSep := strings.LastIndex(r.URL.Path, ".")
-	fid := r.URL.Path[commaSep+1:]
-	// dot must be after comma; otherwise path[commaSep+1:dotSep] panics
-	if dotSep > commaSep {
-		fid = r.URL.Path[commaSep+1 : dotSep]
-	}
-
-	if e = n.ParsePath(fid); e != nil {
+	if e = n.ParseUploadPath(r.URL.Path); e != nil {
 		return
 	}
 	e = n.checkDataSize()
@@ -168,6 +160,15 @@ func (n *Needle) Decompress(fixJpgOrientation bool, sizeLimit int64) error {
 	n.Checksum = NewCRC(n.Data)
 	n.Flags &^= FlagIsCompressed
 	return n.checkDataSize()
+}
+
+// ParseUploadPath takes the file id after the last comma of an upload's URL path.
+func (n *Needle) ParseUploadPath(urlPath string) error {
+	fid := urlPath[strings.LastIndex(urlPath, ",")+1:]
+	if dotSep := strings.LastIndex(fid, "."); dotSep >= 0 {
+		fid = fid[:dotSep]
+	}
+	return n.ParsePath(fid)
 }
 
 func (n *Needle) ParsePath(fid string) (err error) {
