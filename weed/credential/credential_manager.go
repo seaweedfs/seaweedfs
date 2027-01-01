@@ -190,10 +190,10 @@ func (cm *CredentialManager) SaveConfiguration(ctx context.Context, config *iam_
 	return cm.Store.SaveConfiguration(ctx, config)
 }
 
-// CreateUser creates a new user. One of the config file exists: a stored user of that name has no effect.
+// CreateUser creates a new user
 func (cm *CredentialManager) CreateUser(ctx context.Context, identity *iam_pb.Identity) error {
 	if cm.IsStaticIdentity(identity.GetName()) {
-		return ErrUserAlreadyExists
+		return ErrUserAlreadyExists // a stored user of that name has no effect
 	}
 	if err := cm.checkNewAccessKeys(ctx, nil, identity.GetCredentials()...); err != nil {
 		if _, getErr := cm.Store.GetUser(ctx, identity.GetName()); getErr != nil {
