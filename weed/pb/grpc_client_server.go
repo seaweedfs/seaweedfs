@@ -560,8 +560,9 @@ func isClientSideMarshalError(err error) bool {
 // shouldInvalidateConnection checks if an error indicates the cached connection
 // should be invalidated. ctx must be the context that bounds this RPC attempt; it
 // disambiguates a genuinely broken channel from the RPC hitting its own deadline
-// or cancellation. A nil or non-cancellable ctx carries no such evidence.
-func shouldInvalidateConnection(ctx context.Context, err error) bool {
+// or cancellation. A nil or non-cancellable ctx carries no such evidence. state
+// is what the channel reports after the attempt.
+func shouldInvalidateConnection(ctx context.Context, state connectivity.State, err error) bool {
 	if err == nil {
 		return false
 	}
@@ -641,6 +642,12 @@ func shouldInvalidateConnection(ctx context.Context, err error) bool {
 		}
 	}
 
+	// The text repeats names of the request, and a role or a path can be called
+	// "transport". A broken transport does not leave the channel Ready.
+	if state == connectivity.Ready {
+		return false
+	}
+
 	// Fall back to string matching for transport-level errors not captured by gRPC codes
 	errStr := err.Error()
 	errLower := strings.ToLower(errStr)
@@ -680,7 +687,7 @@ func WithGrpcClient(ctx context.Context, streamingMode bool, signature int32, fn
 			return fmt.Errorf("getOrCreateConnection %s: %v", address, err)
 		}
 		executionErr := fn(vgc.ClientConn)
-		if executionErr != nil && shouldInvalidateConnection(ctx, executionErr) {
+		if executionErr != nil && shouldInvalidateConnection(ctx, vgc.GetState(), executionErr) {
 			grpcClientsLock.Lock()
 			t, ok := grpcClients[address]
 			shouldClose := ok && t.version == vgc.version
@@ -708,7 +715,7 @@ func WithGrpcClient(ctx context.Context, streamingMode bool, signature int32, fn
 	}
 	defer grpcConnection.Close()
 	executionErr := fn(grpcConnection)
-	if executionErr != nil && shouldInvalidateConnection(ctx, executionErr) {
+	if executionErr != nil && shouldInvalidateConnection(ctx, grpcConnection.GetState(), executionErr) {
 		// The streaming channel is dedicated to this caller, but unrelated
 		// request-path callers share a cached non-streaming ClientConn to the
 		// same peer. When the stream dies of a peer that went away, drop that
