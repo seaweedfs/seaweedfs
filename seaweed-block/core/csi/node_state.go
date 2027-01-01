@@ -428,14 +428,22 @@ func (s *NodeServer) mountedIdentity(ctx context.Context, volumeID, stagingPath 
 	return transport, target, nil
 }
 
-// stagedByAnother is the volume other than volumeID that this process staged at
-// stagingPath, or "".
+// stagedByAnother is the volume other than volumeID that the node's own facts
+// place at stagingPath, or "": one that this process staged, or one with a
+// record, which is all that an adopted mount or an earlier process leaves.
 func (s *NodeServer) stagedByAnother(volumeID, stagingPath string) string {
 	s.stagedMu.Lock()
-	defer s.stagedMu.Unlock()
 	for other, info := range s.staged {
 		if other != volumeID && info != nil && sameStagingPath(info.stagingPath, stagingPath) {
+			s.stagedMu.Unlock()
 			return other
+		}
+	}
+	s.stagedMu.Unlock()
+	if s.state != nil {
+		// A record that cannot be read names no volume.
+		if owner, err := s.state.volumeAtStagingPath(stagingPath); err == nil && owner != volumeID {
+			return owner
 		}
 	}
 	return ""

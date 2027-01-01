@@ -120,3 +120,35 @@ func TestAStageRetryOverAnotherVolumesMountIsFinal(t *testing.T) {
 		})
 	}
 }
+
+// The same when the other volume's mount was adopted: that leaves a record, and
+// nothing in memory.
+func TestAStageRetryOverAnAdoptedMountIsFinal(t *testing.T) {
+	ctx, mm, staging := context.Background(), newMockMountUtil(), t.TempDir()
+	ns := newTestNode(newMockISCSIUtil(), mm)
+	var err error
+	if ns.state, err = newNodeStateStore(privateDir(t)); err != nil {
+		t.Fatal(err)
+	}
+	stage := func(volume string) error {
+		_, err := ns.NodeStageVolume(ctx, &csipb.NodeStageVolumeRequest{VolumeId: volume, StagingTargetPath: staging, VolumeCapability: testVolumeCapability(),
+			VolumeContext: map[string]string{"replicationFactor": "1"}})
+		return err
+	}
+	ns.unsettled["v1"] = staging // its stage failed after the login, before the mount
+	mm.mounted[staging] = true
+	mm.mountedTargets = map[string][2]string{staging: {transportISCSI, "iqn.2026-05.example.v3:v2"}}
+	if err := stage("v2"); err != nil {
+		t.Fatalf("adopt the mount of v2: %v", err)
+	}
+	if ns.staged["v2"] != nil {
+		t.Fatal("the adopted mount is in memory: this test shows nothing")
+	}
+	ns.mountUtil = shutDownMounts{mm}
+	if err := stage("v1"); status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), `belongs to volume "v2"`) {
+		t.Fatalf("retry of v1 over the mount of v2: %v, want FailedPrecondition", err)
+	}
+	if err := stage("v2"); status.Code(err) != codes.Aborted {
+		t.Fatalf("retry of v2 over its own dead filesystem: %v, want Aborted", err)
+	}
+}
