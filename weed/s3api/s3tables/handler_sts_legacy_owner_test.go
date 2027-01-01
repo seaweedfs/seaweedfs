@@ -63,6 +63,50 @@ func TestSTSSessionKeepsLegacySubjectOwnedBucket(t *testing.T) {
 		"another issuer's user with the same subject must not take the bucket")
 }
 
+// An owner stored by its bare subject that a policy denies everything is told so,
+// as an owner stored in the current form is.
+func TestDeniedLegacyOwnerIsToldOfTheRefusal(t *testing.T) {
+	const (
+		sub    = "alice"
+		issuer = "https://issuer.example.com"
+		deny   = `{"Statement":[{"Effect":"Deny","Principal":"*","Action":"s3tables:*","Resource":"*"}]}`
+	)
+	arn, scoped := mustBucketARN(t), sts.ComputeParentUser(sub, issuer)
+	code := func(t *testing.T, owner, operation string, request interface{}) int {
+		fs, _ := startRenameManager(t)
+		for _, at := range [][2]string{{TablesPath, renameTestBucket}, {GetNamespacePath(renameTestBucket, "ns"), "t"}} {
+			extended := fs.Get(at[0], at[1]).Extended
+			var metadata map[string]interface{}
+			require.NoError(t, json.Unmarshal(extended[ExtendedKeyMetadata], &metadata))
+			metadata["ownerAccountId"] = owner
+			data, err := json.Marshal(metadata)
+			require.NoError(t, err)
+			extended[ExtendedKeyMetadata], extended[ExtendedKeyPolicy] = data, []byte(deny)
+			fs.Put(at[0], at[1], extended)
+		}
+		m := NewManager()
+		m.SetDefaultAllow(false)
+		m.SetTrustedIssuerSource(func(context.Context) []string { return []string{issuer} })
+		identity := &testIdentity{
+			Name:    scoped,
+			Account: &testIdentityAccount{Id: scoped},
+			Claims:  map[string]interface{}{"sub": sub, "aws:userid": scoped},
+		}
+		body, err := json.Marshal(request)
+		require.NoError(t, err)
+		req, err := newManagerRequest(s3_constants.SetIdentityInContext(context.Background(), identity), operation, body, scoped)
+		require.NoError(t, err)
+		recorder := httptest.NewRecorder()
+		m.handler.HandleRequest(recorder, req, NewManagerClient(fs.Client))
+		return recorder.Code
+	}
+
+	for owner, want := range map[string]int{scoped: http.StatusForbidden, sub: http.StatusForbidden, "bob": http.StatusNotFound} {
+		assert.Equal(t, want, code(t, owner, "GetTableBucketPolicy", &GetTableBucketPolicyRequest{TableBucketARN: arn}), "bucket of %s", owner)
+		assert.Equal(t, want, code(t, owner, "GetTablePolicy", &GetTablePolicyRequest{TableBucketARN: arn, Namespace: []string{"ns"}, Name: "t"}), "table of %s", owner)
+	}
+}
+
 // Issuers asserted by the bearer path win, even when empty; an identity that
 // is not a federated session never reads the configured set.
 func TestTrustedIssuersSourceOnlyForFederatedSessions(t *testing.T) {

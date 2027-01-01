@@ -279,6 +279,9 @@ func (s3a *S3ApiServer) attachPutObjectACL(r, aclRequest *http.Request, metadata
 				Permission: &s3_constants.PermissionFullControl,
 			})
 		}
+		if len(grants) > maxAclGrants {
+			return r, s3err.ErrMalformedACL
+		}
 	}
 	entry := &filer_pb.Entry{}
 	if code = AssembleEntryWithAcp(entry, owner, grants); code != s3err.ErrNone {

@@ -33,7 +33,7 @@ func TestLookupVolumeTokenAuthorizesTheFileId(t *testing.T) {
 		}
 
 		w := httptest.NewRecorder()
-		ms.maybeAddJwtAuthorization(w, fileId, true)
+		ms.maybeAddJwtAuthorization(w, fileId, true, false)
 		if token := strings.TrimPrefix(w.Header().Get("Authorization"), security.BearerPrefix); !volumeAccepts(token, fileId) {
 			t.Errorf("the volume server refuses the /dir/lookup token for %s", fileId)
 		}

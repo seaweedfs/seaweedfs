@@ -28,6 +28,9 @@ const BearerPrefix = "Bearer "
 // restricting the access this JWT allows to only a single file.
 type SeaweedFileIdClaims struct {
 	Fid string `json:"fid"`
+	// ChunkManifest allows storing Fid as a chunk manifest. The volume server
+	// reads and deletes the file ids a manifest lists on its own authority.
+	ChunkManifest bool `json:"cm,omitempty"`
 	jwt.RegisteredClaims
 }
 
@@ -163,14 +166,31 @@ func GenJwtForFilerAdmin(signingKey SigningKey, expiresAfterSec int) EncodedJwt 
 }
 
 func GenJwtForVolumeServer(signingKey SigningKey, expiresAfterSec int, fileId string) EncodedJwt {
+	return signFileIdClaims(signingKey, expiresAfterSec, SeaweedFileIdClaims{Fid: fileId})
+}
+
+// GenJwtForChunkManifest creates a JWT for storing fileId as a chunk manifest,
+// signed with the guard's ChunkManifestKeys.
+func GenJwtForChunkManifest(signingKey SigningKey, expiresAfterSec int, fileId string) EncodedJwt {
+	return signFileIdClaims(signingKey, expiresAfterSec, SeaweedFileIdClaims{Fid: fileId, ChunkManifest: true})
+}
+
+// AllowsChunkManifest reports whether the token allowed storing fileId as a
+// chunk manifest at the given time.
+func AllowsChunkManifest(signingKey SigningKey, encoded EncodedJwt, fileId string, at time.Time, previousKeys ...SigningKey) bool {
+	if len(signingKey) == 0 {
+		return true
+	}
+	claims := &SeaweedFileIdClaims{}
+	_, err := decodeJwt(signingKey, previousKeys, encoded, claims, jwt.WithTimeFunc(func() time.Time { return at }))
+	return err == nil && claims.Fid == fileId && claims.ChunkManifest
+}
+
+func signFileIdClaims(signingKey SigningKey, expiresAfterSec int, claims SeaweedFileIdClaims) EncodedJwt {
 	if len(signingKey) == 0 {
 		return ""
 	}
 
-	claims := SeaweedFileIdClaims{
-		fileId,
-		jwt.RegisteredClaims{},
-	}
 	if expiresAfterSec > 0 {
 		claims.ExpiresAt = jwt.NewNumericDate(time.Now().Add(time.Second * time.Duration(expiresAfterSec)))
 	}

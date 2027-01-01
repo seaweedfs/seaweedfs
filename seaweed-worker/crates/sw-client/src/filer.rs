@@ -871,7 +871,9 @@ impl FilerClient {
         })
     }
 
-    /// Delete an entry, optionally its data and recursively.
+    /// Delete an entry, optionally its data and recursively. Fails with
+    /// [`ObjectLocked`], deleting nothing, if it is or holds an object under
+    /// S3 Object Lock; a filer older than that check deletes it.
     pub async fn delete_entry(
         &mut self,
         directory: &str,
@@ -890,13 +892,22 @@ impl FilerClient {
             is_from_other_cluster: false,
             signatures: vec![signature],
             if_not_modified_after: 0,
+            refuse_object_locked: true,
             ..Default::default()
         };
         let resp = self
             .inner
             .delete_entry(req)
             .await
-            .context("DeleteEntry RPC failed")?
+            .map_err(|status| {
+                let locked = refused_for_object_lock(&status);
+                let error = anyhow::Error::new(status).context("DeleteEntry RPC failed");
+                if locked {
+                    error.context(ObjectLocked)
+                } else {
+                    error
+                }
+            })?
             .into_inner();
         if !resp.error.is_empty() {
             bail!("DeleteEntry: {}", resp.error);
@@ -1088,6 +1099,30 @@ pub fn is_entry_exists(err: &anyhow::Error) -> bool {
     err.downcast_ref::<EntryExists>().is_some()
 }
 
+/// Whether the filer refused a request for S3 Object Lock. It refuses one for a
+/// distributed lock that is not held with the same code, so the text decides.
+fn refused_for_object_lock(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::FailedPrecondition && status.message().contains("Object Lock")
+}
+
+/// Marker [`FilerClient::delete_entry`] attaches when the filer refused to
+/// delete an object under S3 Object Lock; detect it with [`is_object_locked`].
+#[derive(Debug)]
+pub struct ObjectLocked;
+
+impl std::fmt::Display for ObjectLocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "under S3 Object Lock")
+    }
+}
+
+impl std::error::Error for ObjectLocked {}
+
+/// Whether `err` is a delete refused because of S3 Object Lock.
+pub fn is_object_locked(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<ObjectLocked>().is_some()
+}
+
 /// Whether `err` is a filer being unreachable or slow rather than refusing
 /// the request, so that another filer may answer it.
 pub fn is_unavailable(err: &anyhow::Error) -> bool {
@@ -1267,6 +1302,23 @@ mod tests {
         assert_eq!(seek_page(10, 10, false, 0), Seek::Restart);
         // EOF does not pin the window: a rewind past a finished listing restarts.
         assert_eq!(seek_page(10, 5, true, 0), Seek::Restart);
+    }
+
+    #[test]
+    fn only_an_object_lock_refusal_counts_as_one() {
+        let locked = "the entry is or holds an object under Object Lock";
+        for (code, message, expected) in [
+            (tonic::Code::FailedPrecondition, locked, true),
+            (
+                tonic::Code::FailedPrecondition,
+                "lock not held: requires t",
+                false,
+            ),
+            (tonic::Code::Unavailable, locked, false),
+        ] {
+            let status = tonic::Status::new(code, message);
+            assert_eq!(refused_for_object_lock(&status), expected, "{status}");
+        }
     }
 
     #[test]

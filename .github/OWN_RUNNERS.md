@@ -28,6 +28,9 @@ waiting for them does not fall back by itself.
 
 - It must not need `sudo`, Docker or any secret, and must declare
   `permissions: contents: read`.
+  The one exception is `cancel-closed-pr-runs.yml`, whose token may cancel runs: on
+  GitHub's runners it waited in the queue it is meant to shorten. It runs no code from
+  the repository.
 - Run Go tests with `-count=1`. These machines keep Go's cache, and Go does not notice
   that the `weed` program a test starts has changed, so it can replay an old pass.
 - Copy the `runs-on` and `cancel-in-progress` lines from a suite that already runs there.

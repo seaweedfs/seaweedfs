@@ -431,7 +431,7 @@ func (c *fakeFilerConfClient) UpdateEntry(_ context.Context, in *filer_pb.Update
 
 // conditionHoldsLocked is a minimal stand-in for the filer server's
 // writeConditionSatisfied (weed/server/filer_grpc_server_condition.go),
-// covering just the clause kinds saveFilerConfConditionally uses, so tests
+// covering just the clause kinds that this package's conditional saves use, so tests
 // can exercise the CAS path without a real filer server.
 func conditionHoldsLocked(cond *filer_pb.WriteCondition, current *filer_pb.Entry) bool {
 	if cond == nil {
@@ -441,6 +441,10 @@ func conditionHoldsLocked(cond *filer_pb.WriteCondition, current *filer_pb.Entry
 		switch clause.Kind {
 		case filer_pb.WriteCondition_IF_NOT_EXISTS:
 			if current != nil {
+				return false
+			}
+		case filer_pb.WriteCondition_IF_ENTRY_EQUAL:
+			if !proto.Equal(current, clause.ExpectedEntry) {
 				return false
 			}
 		case filer_pb.WriteCondition_IF_ETAG_MATCH:

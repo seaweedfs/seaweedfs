@@ -20,7 +20,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 // bundleFiler keeps the legacy policy bundle.
@@ -46,6 +48,81 @@ func (f *bundleFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryRe
 // actionsOnlyStore keeps no inline policy documents, as the gRPC store does.
 type actionsOnlyStore struct{ credential.CredentialStore }
 
+func newConfigureWithBundle(t *testing.T, store credential.CredentialStore) (*IamS3ApiConfigure, *bundleFiler) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	fake := &bundleFiler{}
+	server := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(server, fake)
+	go server.Serve(listener)
+	t.Cleanup(server.Stop)
+	return &IamS3ApiConfigure{
+		option: &IamServerOption{
+			Filers:         []pb.ServerAddress{pb.ServerAddress("127.0.0.1:1." + strconv.Itoa(listener.Addr().(*net.TCPAddr).Port))},
+			GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		},
+		credentialManager: &credential.CredentialManager{Store: store},
+	}, fake
+}
+
+// strictStore refuses the managed policies that the PutPolicy of a filer refuses.
+type strictStore struct {
+	*memory.MemoryStore
+	down bool
+}
+
+func (s *strictStore) CreatePolicy(ctx context.Context, name string, document policy_engine.PolicyDocument) error {
+	if s.down {
+		return status.Error(codes.Unavailable, "no filer")
+	}
+	if !acceptable(document) {
+		return status.Error(codes.InvalidArgument, "unsupported policy version: ")
+	}
+	return s.MemoryStore.CreatePolicy(ctx, name, document)
+}
+
+// A managed policy without a version, which earlier releases took, does not fail
+// the writes of others. It stays in the bundle until it is deleted.
+func TestRefusedManagedPolicyDoesNotFailOtherWrites(t *testing.T) {
+	store := &strictStore{MemoryStore: &memory.MemoryStore{}}
+	require.NoError(t, store.Initialize(nil, ""))
+	configure, fake := newConfigureWithBundle(t, store)
+	old := samplePolicyDocument("arn:aws:s3:::bkt")
+	old.Version = ""
+	bundle, err := json.Marshal(Policies{Policies: map[string]policy_engine.PolicyDocument{"old": old}})
+	require.NoError(t, err)
+	fake.bundle = bundle
+
+	var policies Policies
+	require.NoError(t, configure.GetPolicies(&policies))
+	require.Contains(t, policies.Policies, "old")
+	policies.Policies["new"] = samplePolicyDocument("arn:aws:s3:::bkt")
+	require.NoError(t, configure.PutPolicies(&policies))
+
+	stored, err := store.GetPolicies(context.Background())
+	require.NoError(t, err)
+	assert.Contains(t, stored, "new")
+	assert.NotContains(t, stored, "old")
+	policies = Policies{}
+	require.NoError(t, configure.GetPolicies(&policies))
+	assert.Contains(t, policies.Policies, "old")
+
+	store.down = true
+	assert.Error(t, configure.PutPolicies(&policies), "the filer did not refuse the old policy")
+	store.down = false
+
+	delete(policies.Policies, "old")
+	require.NoError(t, configure.PutPolicies(&policies))
+	policies = Policies{}
+	require.NoError(t, configure.GetPolicies(&policies))
+	assert.NotContains(t, policies.Policies, "old")
+
+	store.down = true
+	policies.Policies["newer"] = samplePolicyDocument("arn:aws:s3:::bkt")
+	assert.Error(t, configure.PutPolicies(&policies), "a valid policy that is not stored")
+}
+
 // A document with a Condition that is there from before does not fail the
 // writes of others, and stays; one that a request brings is refused.
 func TestUnkeptInlinePolicyDoesNotFailOtherWrites(t *testing.T) {
@@ -54,23 +131,9 @@ func TestUnkeptInlinePolicyDoesNotFailOtherWrites(t *testing.T) {
 		`"Condition":{"IpAddress":{"aws:SourceIp":"10.0.0.0/8"}}}]}`
 	require.NoError(t, json.Unmarshal([]byte(document), &conditional))
 
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	fake := &bundleFiler{}
-	server := grpc.NewServer()
-	filer_pb.RegisterSeaweedFilerServer(server, fake)
-	go server.Serve(listener)
-	t.Cleanup(server.Stop)
-
 	store := &memory.MemoryStore{}
 	require.NoError(t, store.Initialize(nil, ""))
-	configure := &IamS3ApiConfigure{
-		option: &IamServerOption{
-			Filers:         []pb.ServerAddress{pb.ServerAddress("127.0.0.1:1." + strconv.Itoa(listener.Addr().(*net.TCPAddr).Port))},
-			GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
-		},
-		credentialManager: &credential.CredentialManager{Store: actionsOnlyStore{store}},
-	}
+	configure, fake := newConfigureWithBundle(t, actionsOnlyStore{store})
 
 	// as GetPolicies hands on what the bundle holds, along with a new policy
 	require.NoError(t, configure.PutPolicies(&Policies{
@@ -100,4 +163,29 @@ func TestUnkeptInlinePolicyDoesNotFailOtherWrites(t *testing.T) {
 	assert.Equal(t, iam.ErrCodeInvalidInputException, groupErr.Code)
 	assert.Empty(t, saver.policies.InlinePolicies)
 	assert.Empty(t, saver.policies.GroupInlinePolicies)
+}
+
+// A policy that the actions do not stand for would do nothing, or only a part of what it says.
+func TestInlinePolicyThatActionsCannotSayIsRefused(t *testing.T) {
+	store := &memory.MemoryStore{}
+	require.NoError(t, store.Initialize(nil, ""))
+	identities := s3api.NewIdentityAccessManagementWithStore(&s3api.S3ApiServerOption{}, nil, "memory")
+	t.Cleanup(identities.Shutdown)
+	identities.GetCredentialManager().Store = actionsOnlyStore{store}
+	iama := &IamApiServer{iam: identities}
+	for statement, refused := range map[string]bool{
+		`"Action":"s3:GetObject","Resource":"arn:aws:s3:::bkt/*"`:                 false,
+		`"Action":"sts:AssumeRole","Resource":"*"`:                                true,
+		`"Action":["s3:GetObject","iam:GetUser"],"Resource":"arn:aws:s3:::bkt/*"`: true,
+		`"Action":"s3:GetObject","NotResource":"arn:aws:s3:::secrets/*"`:          true,
+	} {
+		submitted := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow",` + statement + `}]}`
+		document, err := GetPolicyDocument(&submitted)
+		require.NoError(t, err)
+		iamErr := iama.checkInlinePolicy(document)
+		require.Equal(t, refused, iamErr != nil, statement)
+		if refused {
+			assert.Equal(t, iam.ErrCodeInvalidInputException, iamErr.Code, statement)
+		}
+	}
 }

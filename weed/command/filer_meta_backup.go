@@ -267,7 +267,7 @@ func (metaBackup *FilerMetaBackupOptions) traverseMetadata() (err error) {
 		}
 
 		println("+", fullpath)
-		if err := metaBackup.store.InsertEntry(ctx, filer.FromPbEntry(string(parentPath), entry)); err != nil {
+		if err := metaBackup.insertEntry(ctx, filer.FromPbEntry(string(parentPath), entry)); err != nil {
 			return fmt.Errorf("insert entry error: %w", err)
 		}
 		return nil
@@ -343,7 +343,7 @@ func (metaBackup *FilerMetaBackupOptions) streamMetadataBackup(startTime time.Ti
 			}
 			println("+", newPath)
 			entry := filer.FromPbEntry(newDir, message.NewEntry)
-			return store.InsertEntry(ctx, entry)
+			return metaBackup.insertEntry(ctx, entry)
 		} else if filer_pb.IsDelete(resp) {
 			if message.OldEntry.IsDirectory && resp.Directory == bucketsDir {
 				if err := metaBackup.deleteBucketTree(ctx, oldPath); err != nil {
@@ -372,7 +372,7 @@ func (metaBackup *FilerMetaBackupOptions) streamMetadataBackup(startTime time.Ti
 			}
 			if !newPathExcluded {
 				println("+", newPath)
-				return store.InsertEntry(ctx, filer.FromPbEntry(newDir, message.NewEntry))
+				return metaBackup.insertEntry(ctx, filer.FromPbEntry(newDir, message.NewEntry))
 			}
 			return nil
 		}
@@ -402,6 +402,17 @@ func (metaBackup *FilerMetaBackupOptions) streamMetadataBackup(startTime time.Ti
 
 	return pb.FollowMetadata(pb.ServerAddress(*metaBackup.filerAddress), metaBackup.grpcDialOption, metadataFollowOption, processEventFnWithOffset)
 
+}
+
+// insertEntry leaves out an entry whose row key the backup store has given to
+// another entry: the backup would never get past it.
+func (metaBackup *FilerMetaBackupOptions) insertEntry(ctx context.Context, entry *filer.Entry) error {
+	err := metaBackup.store.InsertEntry(ctx, entry)
+	if errors.Is(err, abstract_sql.ErrRowOfAnotherDirectory) {
+		glog.Errorf("%s is missing in the backup: %v", entry.FullPath, err)
+		return nil
+	}
+	return err
 }
 
 // bucketsDir is where filer stores keep each directory apart.

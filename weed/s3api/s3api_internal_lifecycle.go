@@ -408,7 +408,7 @@ func (s3a *S3ApiServer) lifecycleDeleteMarkerIf(bucket, object, normalized, expe
 			}
 			pointer = nil
 		}
-		if pointer != nil && string(pointer.Extended[s3_constants.ExtLatestVersionIsDeleteMarker]) == "true" && !nullVersionIsLatest(pointer) {
+		if deleteMarkerIsLatest(pointer) && !nullVersionIsLatest(pointer) {
 			return nil, nil
 		}
 		if expected != "" && pointer != nil {
@@ -512,9 +512,8 @@ func (s3a *S3ApiServer) lifecycleDeleteNullVersion(ctx context.Context, req *s3_
 // null object, the null-is-latest signal names the null version, and anything
 // else leaves the latest to the caller's earlier read.
 func pointerLatestVersion(pointer *filer_pb.Entry) string {
-	id := string(pointer.GetExtended()[s3_constants.ExtLatestVersionIdKey])
-	if id != "" && len(pointer.GetExtended()[s3_constants.ExtLatestVersionFileNameKey]) > 0 {
-		return id
+	if hasLatestVersionPointer(pointer) {
+		return string(pointer.GetExtended()[s3_constants.ExtLatestVersionIdKey])
 	}
 	if nullVersionIsLatest(pointer) {
 		return "null"
@@ -716,7 +715,7 @@ func (s3a *S3ApiServer) isCurrentLatestVersion(bucket, object, versionId string)
 		return false, err
 	}
 	latest := "null"
-	if hasLatestVersionPointer(entry) {
+	if storesLatestVersionFile(entry) {
 		// The file it names may be gone, or hold the object of another key.
 		read, err := s3a.getLatestObjectVersion(bucket, object)
 		if err != nil {

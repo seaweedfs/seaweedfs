@@ -25,6 +25,10 @@ func NewAuthHandlers(adminServer *dash.AdminServer, store sessions.Store) *AuthH
 
 // ShowLogin displays the login page
 func (a *AuthHandlers) ShowLogin(w http.ResponseWriter, r *http.Request) {
+	if a.adminServer.PortalSessionOf(a.sessionStore, r) != nil {
+		http.Redirect(w, r, dash.P(r.Context(), "/portal"), http.StatusSeeOther)
+		return
+	}
 	session, err := a.sessionStore.Get(r, dash.SessionName())
 	var csrfToken string
 	if err == nil {

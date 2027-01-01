@@ -21,10 +21,12 @@ var (
 // ValidateUserOrGroupName refuses names that cannot be used: the filer store keeps
 // a user or group in a file of that name, and never lists one with a '/' in it,
 // "." and ".." are dot segments of a URL, and control characters cannot all be
-// written in an XML response.
+// written in an XML response. A ':' separates the parts of an ARN, and a space
+// around a name is dropped where names are compared: "bob:x" and "bob " could
+// pass for "bob".
 func ValidateUserOrGroupName(name string) error {
-	if name == "" || name == "." || name == ".." || strings.Contains(name, "/") || strings.ContainsFunc(name, unicode.IsControl) {
-		return fmt.Errorf("%w %q: it must not be empty, \".\" or \"..\", or contain '/' or control characters", ErrInvalidName, name)
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/:") || name != strings.TrimSpace(name) || strings.ContainsFunc(name, unicode.IsControl) {
+		return fmt.Errorf("%w %q: it must not be empty, \".\" or \"..\", start or end with a space, or contain '/', ':' or control characters", ErrInvalidName, name)
 	}
 	return nil
 }

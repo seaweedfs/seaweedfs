@@ -769,6 +769,10 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 	if !s3_constants.IsValidBucketName(bucket) || (object != "" && !s3_constants.IsValidObjectKey(object)) {
 		return "", s3err.ErrInvalidRequest, SSEResponseMetadata{}
 	}
+	if strings.HasSuffix(filePath, "/") {
+		// The last path element names the entry: "dir/" would be stored as "dir/dir".
+		return "", s3err.ErrEntityTooLarge, SSEResponseMetadata{}
+	}
 	expectedCollection := mountSSES3Collection(r.Context())
 	var mountBase *filer_pb.Entry
 	var ranges mount_write.Ranges
@@ -1229,6 +1233,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		entry.Extended[s3_constants.ExtVersionIdKey] = []byte(versionIdHeader)
 		glog.V(3).Infof("putToFiler: setting version ID %s for object %s", versionIdHeader, filePath)
 	}
+	s3a.markNotVersion(object, entry)
 
 	for _, metadataHeader := range []string{
 		s3_constants.ExtObjectLockModeKey,
@@ -2055,13 +2060,29 @@ func detectRequestedChecksumAlgorithm(r *http.Request) (ChecksumAlgorithm, strin
 
 // detectRequestedChecksumAlgorithmQ is the pre-parsed-query variant of
 // detectRequestedChecksumAlgorithm. Pass nil for `query` when the caller has
-// no parsed query to reuse. SHA-1 and MD5 are refused under fips140=only.
+// no parsed query to reuse. SHA-1 and MD5 are refused under fips140=only. A
+// checksum value of another algorithm is refused too: only the value of the
+// returned one is compared with the body.
 func detectRequestedChecksumAlgorithmQ(r *http.Request, query url.Values) (ChecksumAlgorithm, string, s3err.ErrorCode) {
 	alg, name, code := detectAnyChecksumAlgorithm(r, query)
 	if alg.refusedByFips140() {
 		return ChecksumAlgorithmNone, "", s3err.ErrNotImplemented
 	}
+	if code == s3err.ErrNone && hasOtherChecksumValue(r, query, alg) {
+		return ChecksumAlgorithmNone, "", s3err.ErrInvalidRequest
+	}
 	return alg, name, code
+}
+
+// hasOtherChecksumValue reports whether the request carries a checksum value of
+// an algorithm other than alg.
+func hasOtherChecksumValue(r *http.Request, query url.Values, alg ChecksumAlgorithm) bool {
+	for _, entry := range checksumHeaders {
+		if entry.alg != alg && lookupHeaderOrQuery(r, query, entry.header) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // detectAnyChecksumAlgorithm reads the requested checksum algorithm from the
@@ -3682,7 +3703,7 @@ func (s3a *S3ApiServer) lookupVolumeJwt(ctx context.Context, fileId string) secu
 	if s3a.masterClient == nil {
 		return ""
 	}
-	return operation.LookupJwt(ctx, s3a.masterClient.GetMaster(ctx), s3a.option.GrpcDialOption, fileId)
+	return operation.LookupJwt(ctx, s3a.masterClient.GetMaster(ctx), s3a.option.GrpcDialOption, fileId, false)
 }
 
 // orphanCleanupTimeout bounds a cleanup that runs after the answer, so one
@@ -3810,7 +3831,8 @@ func (s3a *S3ApiServer) getStorageClassFromExtended(extended map[string][]byte) 
 // storeObjectHeaders keeps what a PUT stores with an object from its request
 // headers: the user metadata and the standard headers S3 returns on GET and
 // HEAD. An empty user metadata value is kept, as S3 does and as
-// CreateMultipartUpload and CopyObject already do.
+// CreateMultipartUpload and CopyObject already do. Response-Content-Disposition
+// is not stored: a signature does not have to cover it.
 func storeObjectHeaders(extended map[string][]byte, h http.Header) {
 	for k, v := range h {
 		if len(v) > 0 && (len(v[0]) > 0 || strings.HasPrefix(k, s3_constants.AmzUserMetaPrefix)) {
@@ -3827,9 +3849,6 @@ func storeObjectHeaders(extended map[string][]byte, h http.Header) {
 						extended[k] = []byte(ce)
 					}
 				}
-			}
-			if k == "Response-Content-Disposition" {
-				extended["Content-Disposition"] = []byte(v[0])
 			}
 		}
 	}

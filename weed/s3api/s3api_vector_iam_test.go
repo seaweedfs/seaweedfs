@@ -47,8 +47,8 @@ func TestEmbeddedIAMAcceptsVectorPoliciesWithoutFlattening(t *testing.T) {
 		raw := fmt.Sprintf(`{"Version":"2012-10-17","Statement":[{"Effect":%q,"Action":"s3vectors:*","Resource":"arn:aws:s3vectors:us-east-1:000000000000:bucket/embeddings/*"}]}`, effect)
 		policy, err := api.GetPolicyDocument(&raw)
 		require.NoError(t, err)
-		actions, err := api.getActions(&policy)
-		require.NoError(t, err)
+		actions, complete := api.getActions(&policy)
+		require.False(t, complete)
 		require.Empty(t, actions)
 	}
 }
@@ -116,7 +116,7 @@ func TestTablePolicyForARoleKeepsTheSessionPolicy(t *testing.T) {
 		identity, errCode := iam.AuthenticateRequest(r)
 		require.Equal(t, s3err.ErrNone, errCode)
 		r = r.WithContext(s3_constants.SetIdentityNameInContext(s3_constants.SetIdentityInContext(r.Context(), identity), identity.Name))
-		ctx := s3tables.NewManager().PolicyContext(r, "warehouse")
+		ctx := s3tables.NewManager().PolicyContext(r, "warehouse", "")
 		ctx.IdentityPolicy = func(action, resource string, ctx *s3tables.PolicyContext) (bool, bool) {
 			return server.EvaluateIAMPolicy(r, action, resource, ctx)
 		}

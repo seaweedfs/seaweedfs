@@ -51,6 +51,7 @@ func TestExtractAclFromGrantHeaders(t *testing.T) {
 		{name: "signed query", query: "&X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=k&x-amz-grant-read=" + url.QueryEscape("uri="+everyone), want: []string{"AllUsers READ"}},
 		{name: "canned ACL in the signed query", query: "&X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=k&x-amz-acl=public-read", want: []string{"owner-id FULL_CONTROL", "AllUsers READ"}},
 		{name: "query and header differ", header: http.Header{s3_constants.AmzCannedAcl: {"private"}}, query: "&x-amz-acl=public-read", code: s3err.ErrInvalidRequest},
+		{name: "two canned ACLs", header: http.Header{s3_constants.AmzCannedAcl: {"public-read", "private"}}, code: s3err.ErrInvalidRequest},
 		{name: "canned ACL and grants", header: http.Header{s3_constants.AmzCannedAcl: {"private"}, s3_constants.AmzAclRead: {"id=alice"}}, code: s3err.ErrCannedAclWithGrants},
 		{name: "unknown account", header: http.Header{s3_constants.AmzAclRead: {"id=bob"}}, code: s3err.ErrInvalidRequest},
 		{name: "unknown type", header: http.Header{s3_constants.AmzAclRead: {"name=alice"}}, code: s3err.ErrInvalidRequest},
@@ -80,6 +81,80 @@ func TestExtractAclRefusesHeaderWithBody(t *testing.T) {
 		grants, code := ExtractAcl(r, grantPermissionAccounts{}, "", "owner-id", "owner-id", "owner-id")
 		require.Equal(t, s3err.ErrUnexpectedContent, code, header)
 		require.Empty(t, grants, header)
+	}
+}
+
+// An empty ACL header sets no ACL, so a policy that asks for one does not see it.
+func TestPoliciesDoNotSeeEmptyACLHeaders(t *testing.T) {
+	for _, header := range []string{s3_constants.AmzCannedAcl, s3_constants.AmzAclFullControl, s3_constants.AmzAclRead, s3_constants.AmzAclReadAcp, s3_constants.AmzAclWrite, s3_constants.AmzAclWriteAcp} {
+		value := `id="alice"`
+		if header == s3_constants.AmzCannedAcl {
+			value = "private"
+		}
+		for operator, expected := range map[string]string{"Null": "true", "StringNotEquals": value} {
+			condition, err := json.Marshal(map[string]map[string]string{operator: {"s3:" + strings.ToLower(header): expected}})
+			require.NoError(t, err)
+			document := func(principal string) string {
+				return `{"Version":"2012-10-17","Statement":[{"Effect":"Allow",` + principal + `"Action":"s3:*","Resource":"arn:aws:s3:::bucket"},
+					{"Effect":"Deny",` + principal + `"Action":"s3:PutBucketAcl","Resource":"arn:aws:s3:::bucket","Condition":` + string(condition) + `}]}`
+			}
+			for _, policyOf := range []string{"bucket", "user"} {
+				iam := &IdentityAccessManagement{isAuthEnabled: true, policyEngine: NewBucketPolicyEngine()}
+				alice := &Identity{Name: "alice", Account: &AccountAdmin}
+				if policyOf == "bucket" {
+					require.NoError(t, iam.policyEngine.engine.SetBucketPolicy("bucket", document(`"Principal":"*",`)))
+				} else {
+					require.NoError(t, iam.PutPolicy("p", document("")))
+					alice.PolicyNames = []string{"p"}
+				}
+				for _, tt := range []struct {
+					values []string
+					want   s3err.ErrorCode
+				}{
+					{nil, s3err.ErrAccessDenied},
+					{[]string{""}, s3err.ErrAccessDenied},
+					{[]string{value}, s3err.ErrNone},
+				} {
+					r := mux.SetURLVars(httptest.NewRequest(http.MethodPut, "/bucket?acl", nil), map[string]string{"bucket": "bucket"})
+					if tt.values != nil {
+						r.Header[header] = tt.values
+					}
+					require.Equal(t, tt.want, iam.authorizeRequest(r, alice, s3_constants.ACTION_WRITE_ACP), "%s %q, %s in the policy of the %s", header, tt.values, operator, policyOf)
+				}
+			}
+		}
+	}
+}
+
+// A Deny also looks at the grants as they were sent, where an empty header is missing, too.
+func TestDenyDoesNotSeeEmptyGrantHeaders(t *testing.T) {
+	document := func(principal string) string {
+		return `{"Version":"2012-10-17","Statement":[{"Effect":"Allow",` + principal + `"Action":"s3:*","Resource":"arn:aws:s3:::bucket"},
+			{"Effect":"Deny",` + principal + `"Action":"s3:PutBucketAcl","Resource":"arn:aws:s3:::bucket",
+			"Condition":{"Null":{"s3:x-amz-grant-full-control":"true"},"StringLike":{"s3:x-amz-grant-read":"*"}}}]}`
+	}
+	for _, policyOf := range []string{"bucket", "user"} {
+		iam := &IdentityAccessManagement{isAuthEnabled: true, policyEngine: NewBucketPolicyEngine()}
+		alice := &Identity{Name: "alice", Account: &AccountAdmin}
+		if policyOf == "bucket" {
+			require.NoError(t, iam.policyEngine.engine.SetBucketPolicy("bucket", document(`"Principal":"*",`)))
+		} else {
+			require.NoError(t, iam.PutPolicy("p", document("")))
+			alice.PolicyNames = []string{"p"}
+		}
+		for _, tt := range []struct {
+			name   string
+			header http.Header
+			want   s3err.ErrorCode
+		}{
+			{"none", http.Header{}, s3err.ErrNone},
+			{"empty", http.Header{s3_constants.AmzAclFullControl: {""}, s3_constants.AmzAclRead: {""}}, s3err.ErrNone},
+			{"read", http.Header{s3_constants.AmzAclFullControl: {""}, s3_constants.AmzAclRead: {"id=alice"}}, s3err.ErrAccessDenied},
+		} {
+			r := mux.SetURLVars(httptest.NewRequest(http.MethodPut, "/bucket?acl", nil), map[string]string{"bucket": "bucket"})
+			r.Header = tt.header
+			require.Equal(t, tt.want, iam.authorizeRequest(r, alice, s3_constants.ACTION_WRITE_ACP), "%s, policy of the %s", tt.name, policyOf)
+		}
 	}
 }
 
@@ -169,6 +244,6 @@ func TestExplicitDenyCheckSeesGrantsAsSent(t *testing.T) {
 	for header, want := range map[string]bool{`uri = "` + s3_constants.GranteeGroupAllUsers + `"`: true, "id=alice": false} {
 		r := httptest.NewRequest(http.MethodPut, "/bucket?acl", nil)
 		r.Header.Set(s3_constants.AmzAclRead, header)
-		require.Equal(t, want, iam.isActionExplicitlyDeniedByIAM(r, identity, "arn:aws:iam::"+defaultAccountID+":user/alice", "s3:PutBucketAcl", "arn:aws:s3:::bucket"), header)
+		require.Equal(t, want, iam.isActionExplicitlyDeniedByIAM(r, identity, "arn:aws:iam::"+defaultAccountID+":user/alice", "s3:PutBucketAcl", "arn:aws:s3:::bucket", false), header)
 	}
 }

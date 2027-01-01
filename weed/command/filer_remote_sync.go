@@ -78,7 +78,10 @@ var cmdFilerRemoteSynchronize = &Command{
 	In a versioned bucket every version is written to the object's key, so the
 	remote keeps earlier versions only when versioning is enabled on it. A delete
 	marker over a version with a legal hold or retention keeps the remote object
-	until a later change to that version releases the lock.
+	until a later change to that version releases the lock. An object that came
+	from the remote is the null version of its key: while it has a legal hold or
+	retention, newer versions are not written to the remote, and the latest one is
+	after a later change to the null version releases the lock.
 
 	With -allMounts, one process writes back every mounted directory, each
 	from its own position as a separate -dir process would, and starts or

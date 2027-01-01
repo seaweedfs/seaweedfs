@@ -132,7 +132,7 @@ impl Guarded {
     }
 }
 
-fn is_manifest(location: &Path) -> bool {
+pub(crate) fn is_manifest(location: &Path) -> bool {
     location.extension() == Some("manifest")
 }
 

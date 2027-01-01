@@ -125,6 +125,52 @@ func TestAttachedPolicyExplicitDenyOverridesNativeAdmin(t *testing.T) {
 		"explicit Deny in an attached policy must override native Admin")
 }
 
+// A key that the URL does not name is decided like one that it does: neither a
+// Deny in an attached policy nor one in the bucket policy is skipped for an admin.
+func TestExplicitDenyHoldsForAdminOnKeysNotInTheURL(t *testing.T) {
+	denyVault := func(principal string) string {
+		return `{"Version":"2012-10-17","Statement":[{"Effect":"Deny",` + principal + `"Action":"s3:*","Resource":["arn:aws:s3:::vault","arn:aws:s3:::vault/*"]}]}`
+	}
+	for _, tt := range []struct {
+		name                      string
+		integration, bucketPolicy bool
+	}{
+		{"attached policy", false, false},
+		{"attached policy, IAM integration", true, false},
+		{"bucket policy", false, true},
+		{"bucket policy, IAM integration", true, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			iam := &IdentityAccessManagement{isAuthEnabled: true}
+			if tt.integration {
+				iam.SetIAMIntegration(NewS3IAMIntegration(newTestIAMManager(t), ""))
+			}
+			admin := &Identity{
+				Name:         "admin",
+				Account:      &AccountAdmin,
+				Actions:      []Action{s3_constants.ACTION_ADMIN},
+				PrincipalArn: "arn:aws:iam::111122223333:user/admin",
+			}
+			if tt.bucketPolicy {
+				iam.policyEngine = NewBucketPolicyEngine()
+				require.NoError(t, iam.policyEngine.engine.SetBucketPolicy("vault", denyVault(`"Principal":"*",`)))
+			} else {
+				require.NoError(t, iam.PutPolicy("DenyVault", denyVault("")))
+				admin.PolicyNames = []string{"DenyVault"}
+			}
+
+			post := httptest.NewRequest(http.MethodPost, "/mine?delete", nil)
+			for bucket, want := range map[string]s3err.ErrorCode{"vault": s3err.ErrAccessDenied, "mine": s3err.ErrNone} {
+				assert.Equal(t, want, iam.AuthorizeCopySource(putObjectRequest(), admin, bucket, "k", ""), "copy source in %s", bucket)
+				assert.Equal(t, want, iam.AuthorizeObjectDelete(post, admin, bucket, "k", ""), "delete in %s", bucket)
+				assert.Equal(t, want, iam.AuthorizeObjectWrite(post, admin, bucket, "k"), "write in %s", bucket)
+				assert.Equal(t, want, iam.AuthorizeObjectAclWrite(post, admin, bucket, "k"), "ACL in %s", bucket)
+				assert.Equal(t, want, iam.authorizeObjectKeyAction(post, admin, http.MethodPost, s3_constants.ACTION_BYPASS_GOVERNANCE_RETENTION, bucket, "k", ""), "governance bypass in %s", bucket)
+			}
+		})
+	}
+}
+
 // GET ?uploads lists multipart uploads at bucket level but routes under Read,
 // so the prefix promoted into object must not change the evaluated action or
 // resource: an explicit Deny on s3:ListBucketMultipartUploads must still
