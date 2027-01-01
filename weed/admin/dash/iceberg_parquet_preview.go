@@ -41,6 +41,7 @@ func parquetTooLarge(what string, got, limit int64) error {
 
 // parquetPreviewRows is what one file adds to the preview.
 type parquetPreviewRows struct {
+	layout        []string // the full name of every column
 	columns       []string
 	hiddenColumns int
 	rows          [][]string
@@ -61,9 +62,12 @@ func readParquetPreview(ctx context.Context, file io.ReaderAt, size int64, want 
 
 	leafColumns := pf.Schema().Columns()
 	result := &parquetPreviewRows{hiddenColumns: max(0, len(leafColumns)-parquetPreviewMaxColumns)}
-	leafColumns = leafColumns[:len(leafColumns)-result.hiddenColumns]
 	for _, c := range leafColumns {
-		result.columns = append(result.columns, truncateCell(strings.Join(c, ".")))
+		result.layout = append(result.layout, strings.Join(c, "."))
+	}
+	leafColumns = leafColumns[:len(leafColumns)-result.hiddenColumns]
+	for _, name := range result.layout[:len(leafColumns)] {
+		result.columns = append(result.columns, truncateCell(name))
 	}
 
 	remaining := parquetPreviewMaxFileValues

@@ -183,6 +183,30 @@ func TestParquetPreviewShowsFirstColumns(t *testing.T) {
 	}
 }
 
+// Names that are cut to the same label are still different columns.
+func TestParquetPreviewLayoutHasFullNames(t *testing.T) {
+	var previews []*parquetPreviewRows
+	for _, last := range []string{"a", "b"} {
+		var buf bytes.Buffer
+		name := strings.Repeat("x", icebergPreviewMaxCellChars) + last
+		w := parquet.NewWriter(&buf, parquet.NewSchema("long", parquet.Group{name: parquet.Int(64)}))
+		if _, err := w.WriteRows([]parquet.Row{{parquet.Int64Value(1).Level(0, 0, 0)}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		preview, err := previewBytes(t.Context(), buf.Bytes(), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		previews = append(previews, preview)
+	}
+	if a, b := previews[0], previews[1]; !slices.Equal(a.columns, b.columns) || slices.Equal(a.layout, b.layout) {
+		t.Errorf("columns %q and %q, layouts %q and %q", a.columns, b.columns, a.layout, b.layout)
+	}
+}
+
 func marshalThrift(t *testing.T, v any) []byte {
 	t.Helper()
 	data, err := thrift.Marshal(new(thrift.CompactProtocol), v)

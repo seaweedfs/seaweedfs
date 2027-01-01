@@ -173,6 +173,7 @@ func (s *AdminServer) GetIcebergTableDataPreview(ctx context.Context, catalogNam
 		return data, nil
 	}
 
+	var layout []string
 	for _, f := range toScan {
 		if len(data.Rows) >= rowLimit || data.ScannedFiles >= icebergPreviewMaxFiles {
 			break
@@ -194,11 +195,11 @@ func (s *AdminServer) GetIcebergTableDataPreview(ctx context.Context, catalogNam
 		}
 		data.ScannedFiles++
 		if data.Columns == nil {
-			data.Columns = preview.columns
+			data.Columns, layout = preview.columns, preview.layout
 			if preview.hiddenColumns > 0 {
 				data.PreviewNotes = append(data.PreviewNotes, columnsNote(len(preview.columns), preview.hiddenColumns))
 			}
-		} else if !slices.Equal(data.Columns, preview.columns) {
+		} else if !slices.Equal(layout, preview.layout) {
 			data.PreviewNotes = append(data.PreviewNotes, fmt.Sprintf("Skipped %s: column layout differs from the first file.", path.Base(f.Path)))
 			continue
 		}
