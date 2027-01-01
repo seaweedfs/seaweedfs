@@ -252,6 +252,14 @@ func (fs *FilerServer) tryCommitCopiedEntry(ctx context.Context, newEntry, readD
 	if err != nil {
 		return code, false, err
 	}
+	if readDstEntry != nil && dstEntry == nil {
+		// Its bucket can be gone too, without a wait for the lock above.
+		if err = fs.checkBucketStillThere(ctx, newEntry.FullPath); errors.Is(err, filer_pb.ErrBucketDeleted) {
+			return http.StatusNotFound, false, err
+		} else if err != nil {
+			return http.StatusServiceUnavailable, false, err
+		}
+	}
 	if dataOnly && dstEntry != nil {
 		preserveDestinationMetadataForDataCopy(dstEntry, newEntry)
 	} else if dataOnly && readDstEntry != nil {

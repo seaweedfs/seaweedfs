@@ -414,3 +414,112 @@ func TestOverwriteWhenTheOwnerChanges(t *testing.T) {
 		})
 	}
 }
+
+// The bucket is deleted while a write through B is on its way to the write
+// owner of the file: A, or B itself when the ring changes meanwhile. The write
+// fails with the same error either way. B has sent and stored nothing in the
+// second case, so the chunks of the write can go.
+func TestOverwriteWhenTheBucketIsDeleted(t *testing.T) {
+	const bucket, chunk = "/test-buckets/b", "5,6200000001"
+	upload := func(fs *FilerServer, x string, _ *filer.Entry) (bool, error) {
+		r := httptest.NewRequest(http.MethodPut, bucket+"/"+x, nil)
+		_, err, uncommitted := fs.saveMetaData(r.Context(), r, "", "", &operation.StorageOption{}, 4, nil, raceChunk(chunk), 4, nil)
+		return len(uncommitted) == 1, err
+	}
+	extract := func(fs *FilerServer, x string, _ *filer.Entry) (bool, error) {
+		err := fs.createExtractedEntry(context.Background(), overwriting(bucket, x, raceChunk(chunk)), &operation.StorageOption{})
+		return slices.Contains(queuedDeletions(fs.filer), chunk), err
+	}
+	serverSideCopy := func(fs *FilerServer, x string, read *filer.Entry) (bool, error) {
+		code, stored, err := fs.commitCopiedEntry(context.Background(), overwriting(bucket, x, raceChunk(chunk)), read, true, false, copyRequestPreconditions{}, 0)
+		if code != http.StatusNotFound {
+			t.Errorf("the copy was answered with %d, want 404", code)
+		}
+		return !stored, err
+	}
+	for _, tt := range []struct {
+		name         string
+		ownerChanges bool
+		write        func(fs *FilerServer, x string, read *filer.Entry) (freed bool, err error)
+	}{
+		{"HTTP upload", false, upload},
+		{"HTTP upload", true, upload},
+		{"extracted file", false, extract},
+		{"extracted file", true, extract},
+		{"copy", false, serverSideCopy},
+	} {
+		t.Run(fmt.Sprintf("%s, owner changes=%v", tt.name, tt.ownerChanges), func(t *testing.T) {
+			store := newMapStore(t).(*renameTestStore)
+			h := newLinkingFilers(t, store)
+			r := h.newRound()
+			r.dir = bucket
+			x := r.nameOwnedBy("f", h.addrA)
+			if err := r.create(h.addrA, &filer_pb.Entry{Name: x, Attributes: raceFileAttributes(), Chunks: raceChunk("5,6100000001")}, false); err != nil {
+				t.Fatal(err)
+			}
+			read, err := h.fsB.filer.FindEntry(context.Background(), util.NewFullPath(bucket, x))
+			if err != nil {
+				t.Fatal(err)
+			}
+			deleteBucket := func() error {
+				return errors.Join(store.DeleteFolderChildren(context.Background(), bucket), store.DeleteEntry(context.Background(), bucket))
+			}
+			var freed bool
+			if tt.ownerChanges {
+				var deleting racingCall
+				var once sync.Once
+				store.afterFind = func(p util.FullPath) {
+					if p != read.FullPath {
+						return
+					}
+					once.Do(func() { // the delete waits until the write releases the path
+						deleting.start(t, func() error {
+							unlock, _ := filer.LockEntryPaths(h.fsB.entryLockTable, "test", bucket)
+							defer unlock()
+							return deleteBucket()
+						})
+						setRing(h.fsB, 0, []pb.ServerAddress{h.addrB})
+					})
+				}
+				freed, err = tt.write(h.fsB, x, read)
+				deleting.finish(t)
+			} else {
+				unlock, _ := filer.LockEntryPaths(h.fsA.entryLockTable, "test", bucket)
+				var writing racingCall
+				writing.start(t, func() (err error) {
+					freed, err = tt.write(h.fsB, x, read)
+					return err
+				})
+				if err := deleteBucket(); err != nil {
+					t.Error(err)
+				}
+				unlock()
+				writing.wait(t)
+				err = writing.err
+			}
+			if !errors.Is(err, filer_pb.ErrBucketDeleted) {
+				t.Errorf("the write was answered with %v", err)
+			}
+			if freed != tt.ownerChanges {
+				t.Errorf("the chunk of the write was freed: %v, want %v", freed, tt.ownerChanges)
+			}
+			if raceTestHas(store, bucket) {
+				t.Error("the bucket is back")
+			}
+		})
+	}
+}
+
+// A copy can take the lock of its destination anew after the bucket was
+// deleted, without a wait that shows it: the file that it read is gone.
+func TestCopyOverAFileWhoseBucketIsDeleted(t *testing.T) {
+	store := newRenameTestStore()
+	read := newFileEntry("/test-buckets/b/f", 100)
+	code, stored, err := newRaceTestServer(t, store).commitCopiedEntry(context.Background(), newFileEntry("/test-buckets/b/f", 101), read, true, false, copyRequestPreconditions{}, 0)
+	if code != http.StatusNotFound || stored || !errors.Is(err, filer_pb.ErrBucketDeleted) {
+		t.Errorf("got %d, stored %v, %v", code, stored, err)
+	}
+	if raceTestHas(store, "/test-buckets/b") {
+		t.Error("the bucket is back")
+	}
+}
