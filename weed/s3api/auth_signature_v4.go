@@ -43,6 +43,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	weed_iam "github.com/seaweedfs/seaweedfs/weed/iam"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
+	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
 
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
@@ -521,11 +522,32 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 	// session at its next request instead of at its expiry. Sessions minted
 	// before the binding existed carry only the audit field and stay unbound.
 	if sessionInfo.IdentityProvider == icebergVendedCredentialsProvider && sessionInfo.BoundAccessKeyId != "" {
-		if errCode := iam.vendedSessionKeyLive(sessionInfo.ExternalUserId, sessionInfo.BoundAccessKeyId, sessionInfo.BoundAccessKeyFingerprint); errCode != s3err.ErrNone {
+		if errCode := iam.sessionKeyLive(sessionInfo.ExternalUserId, sessionInfo.BoundAccessKeyId, sessionInfo.BoundAccessKeyFingerprint); errCode != s3err.ErrNone {
 			glog.V(2).Infof("vended STS session %s: identity %q or the access key it was vended for is gone, disabled or inactive",
 				sessionInfo.SessionId, sessionInfo.ExternalUserId)
 			return nil, nil, errCode
 		}
+	}
+
+	// A federation token, or a session a user assumed for itself, has the user
+	// where others have a role. It has the rights the user has now, and ends
+	// with the user or the key it was requested with.
+	policyNames, userIsAdmin := sessionInfo.Policies, false
+	owner := utils.ExtractUserNameFromPrincipal(sessionInfo.RoleArn)
+	if owner != "" {
+		user := iam.lookupByIdentityName(owner)
+		if user == nil || user.Disabled {
+			glog.V(2).Infof("STS session %s: user %q is gone or disabled", sessionInfo.SessionId, owner)
+			return nil, nil, s3err.ErrInvalidAccessKeyID
+		}
+		// Sessions issued by earlier versions do not name their key.
+		if sessionInfo.BoundAccessKeyId != "" {
+			if errCode := iam.sessionKeyLive(owner, sessionInfo.BoundAccessKeyId, sessionInfo.BoundAccessKeyFingerprint); errCode != s3err.ErrNone {
+				glog.V(2).Infof("STS session %s: the access key of user %q it was requested with is gone or inactive", sessionInfo.SessionId, owner)
+				return nil, nil, errCode
+			}
+		}
+		policyNames, userIsAdmin = iam.attachedPolicyNames(user), user.isAdmin()
 	}
 
 	// Validate required credential fields
@@ -559,6 +581,9 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 	// Token attributes reach the request context; only the bearer path asserts trusted issuers.
 	delete(claims, "seaweed:oidc-issuers")
 	delete(claims, s3_constants.SessionOwnersClaim)
+	if owner != "" && !userIsAdmin {
+		delete(claims, "is_admin")
+	}
 	if integration, ok := iam.iamIntegration.(*S3IAMIntegration); ok {
 		claims[s3_constants.SessionOwnersClaim] = integration.stsService.SessionOwners(sessionInfo)
 	}
@@ -587,8 +612,8 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 		Account:      &Account{Id: principal, DisplayName: sessionInfo.SessionName, EmailAddress: principal + "@seaweedfs.local"},
 		Credentials:  []*Credential{cred},
 		PrincipalArn: sessionInfo.Principal,
-		PolicyNames:  sessionInfo.Policies, // Populate PolicyNames for IAM authorization
-		Claims:       claims,               // Populate Claims for policy variable substitution
+		PolicyNames:  policyNames, // Populate PolicyNames for IAM authorization
+		Claims:       claims,      // Populate Claims for policy variable substitution
 	}
 	// ParentUser is set only for OIDC-federated sessions (see
 	// AssumeRoleWithWebIdentity), so it gates the audit identity claim: without
@@ -604,13 +629,13 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 	return identity, cred, s3err.ErrNone
 }
 
-// vendedSessionKeyLive answers ErrNone while owner is a known, enabled
+// sessionKeyLive answers ErrNone while owner is a known, enabled
 // identity holding accessKey as an active, unexpired credential, and
 // ErrInvalidAccessKeyID (as for an unknown key) otherwise. A fingerprint set
 // at mint time must still match, so a key re-created under the same id does
 // not revive sessions the deleted original had carried. One map lookup under
 // the read lock.
-func (iam *IdentityAccessManagement) vendedSessionKeyLive(owner, accessKey, fingerprint string) s3err.ErrorCode {
+func (iam *IdentityAccessManagement) sessionKeyLive(owner, accessKey, fingerprint string) s3err.ErrorCode {
 	if owner == "" || accessKey == "" {
 		return s3err.ErrInvalidAccessKeyID
 	}
