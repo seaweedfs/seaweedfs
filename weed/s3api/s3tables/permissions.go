@@ -485,6 +485,51 @@ func matchesDenyStatement(operation, principal, resourcePolicy, resourceARN stri
 	return false
 }
 
+// movedPolicy returns the policy of a table or view with its ARN replaced by the one
+// it is renamed to, whatever region and account the policy gives. The rest of the
+// text stays as it was put.
+func movedPolicy(policy, srcARN, destARN string) string {
+	suffix := func(arn string) string { return arn[strings.LastIndex(arn, ":bucket/"):] + `"` }
+	return strings.ReplaceAll(policy, suffix(srcARN), suffix(destARN))
+}
+
+// denyLeftBehind reports whether a Deny in the policy of a table or view, for any
+// caller, covers it under the name in src but, in destPolicy, not under the one in dest.
+func denyLeftBehind(srcPolicy, srcARN string, src *PolicyContext, destPolicy, destARN string, dest *PolicyContext) bool {
+	var before, after PolicyDocument
+	if json.Unmarshal([]byte(srcPolicy), &before) != nil || json.Unmarshal([]byte(destPolicy), &after) != nil {
+		return false // not enforced under either name
+	}
+	for i, stmt := range before.Statement {
+		if stmt.Effect == "Deny" && coversName(stmt, srcARN, src) && !coversName(after.Statement[i], destARN, dest) {
+			return true
+		}
+	}
+	return false
+}
+
+// coversName reports whether a Deny can apply to the table or view that ctx names,
+// going by its Resource and its conditions on the namespace and the name.
+func coversName(stmt Statement, resourceARN string, ctx *PolicyContext) bool {
+	if !matchesResource(stmt.Resource, resourceARN) {
+		return false
+	}
+	if _, usable := matchesConditions(stmt.Condition, ctx); !usable || stmt.splitCondition {
+		return true // matchesDenyStatement applies it, too
+	}
+	for operator, values := range stmt.Condition {
+		for key, value := range values {
+			switch policy_engine.CanonicalConditionKey(key) {
+			case "s3tables:namespace", "s3tables:tableName":
+				if matched, _ := matchesConditionOperator(operator, map[string]interface{}{key: value}, ctx); !matched {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
 func checkPermission(operation, principal, owner, resourcePolicy, resourceARN string, ctx *PolicyContext) bool {
 	if !withinActionBoundary(operation, ctx) {
 		return false

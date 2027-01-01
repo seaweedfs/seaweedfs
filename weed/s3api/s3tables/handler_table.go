@@ -1462,6 +1462,8 @@ type catalogEntryKind struct {
 	// resourceARN builds the ARN a policy scoped to this entry would name, so a
 	// view is authorized against its view ARN and not a table ARN.
 	resourceARN func(h *S3TablesHandler, ownerAccountID, bucketName, id string) string
+	// entryOps are the operations on one entry that a Deny can stop.
+	entryOps []string
 }
 
 var (
@@ -1477,6 +1479,12 @@ var (
 		resourceARN: func(h *S3TablesHandler, ownerAccountID, bucketName, id string) string {
 			return h.generateTableARN(ownerAccountID, bucketName, id)
 		},
+		entryOps: []string{
+			"GetTable", "GetTableMetadataLocation", "UpdateTable", "UpdateTableMetadataLocation", "DeleteTable",
+			"GetTablePolicy", "PutTablePolicy", "DeleteTablePolicy",
+			"GetTableMaintenanceConfiguration", "PutTableMaintenanceConfiguration", "GetTableMaintenanceJobStatus",
+			"TagResource", "UntagResource", "ListTagsForResource", "GetTableData", "PutTableData",
+		},
 	}
 	viewEntryKind = catalogEntryKind{
 		entryType:    EntryTypeView,
@@ -1490,6 +1498,7 @@ var (
 		resourceARN: func(h *S3TablesHandler, ownerAccountID, bucketName, id string) string {
 			return h.generateViewARN(ownerAccountID, bucketName, id)
 		},
+		entryOps: []string{"GetView", "UpdateView", "DeleteView"},
 	}
 )
 
@@ -1629,6 +1638,21 @@ func markSourceGone(err error) error {
 		return fmt.Errorf("%w: %w", errSourceGone, err)
 	}
 	return err
+}
+
+// renameRemovesDeny returns an operation on the entry that the caller's IAM policies or
+// the bucket policy deny under the name in src and not under the one in dest, or "".
+func renameRemovesDeny(kind catalogEntryKind, principal, bucketPolicy, bucketARN, srcARN, destARN string, src, dest *PolicyContext) string {
+	denied := func(operation, resourceARN string, ctx *PolicyContext) bool {
+		return deniedByPolicy(operation, principal, bucketPolicy, resourceARN, ctx) ||
+			deniedByPolicy(operation, principal, bucketPolicy, bucketARN, ctx)
+	}
+	for _, operation := range kind.entryOps {
+		if denied(operation, srcARN, src) && !denied(operation, destARN, dest) {
+			return operation
+		}
+	}
+	return ""
 }
 
 func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Request, filerClient FilerClient, kind catalogEntryKind) error {
@@ -1908,6 +1932,37 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 		return errors.New(message)
 	}
 
+	// The ARN comes from the name, so the policy that goes with the entry has to
+	// name the new one. What still relies on the old name must not get lost.
+	destARN := kind.resourceARN(h, metadata.OwnerAccountID, bucketName, destNamespace+"/"+destName)
+	destPolicy := movedPolicy(tablePolicy, tableARN, destARN)
+	srcContext := &PolicyContext{
+		TrustedIssuers:   h.trustedIssuers(r),
+		Subject:          callerSubject(r),
+		CallerArns:       callerArns(r),
+		IsLocalAccountID: h.localAccountIDs,
+		TableBucketName:  bucketName,
+		Namespace:        srcNamespace,
+		TableName:        srcName,
+		TableBucketTags:  bucketTags,
+		ResourceTags:     tableTags,
+		IdentityActions:  identityActions,
+		ActionBoundary:   h.actionBoundaryFor(r),
+		IdentityPolicy:   h.identityPolicyFor(r),
+	}
+	destContext := *srcContext
+	destContext.Namespace, destContext.TableName = destNamespace, destName
+	if operation := renameRemovesDeny(kind, principal, bucketPolicy, bucketARN, tableARN, destARN, srcContext, &destContext); operation != "" {
+		message := fmt.Sprintf("not authorized to rename %s: %s is denied under the current name and not under the new one", kind.noun, operation)
+		h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, message)
+		return NewAuthError(kind.renameOp, principal, message)
+	}
+	if denyLeftBehind(tablePolicy, tableARN, srcContext, destPolicy, destARN, &destContext) {
+		message := fmt.Sprintf("the policy of the %s has a Deny that does not cover the new name, change the policy first", kind.noun)
+		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, message)
+		return errors.New(message)
+	}
+
 	metadata.Name = destName
 	metadata.Namespace = destNamespace
 	metadata.ModifiedAt = time.Now()
@@ -1962,8 +2017,8 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 			}
 			written[ExtendedKeyTags] = tagsBytes
 		}
-		if tablePolicy != "" {
-			written[ExtendedKeyPolicy] = []byte(tablePolicy)
+		if destPolicy != "" {
+			written[ExtendedKeyPolicy] = []byte(destPolicy)
 		}
 		if len(maintenanceXattr) > 0 {
 			written[ExtendedKeyMaintenance] = maintenanceXattr
@@ -2150,7 +2205,7 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 		hold.Path = destPath
 	}
 	h.writeJSON(w, http.StatusOK, &RenameTableResponse{
-		TableARN:         kind.resourceARN(h, metadata.OwnerAccountID, bucketName, destNamespace+"/"+destName),
+		TableARN:         destARN,
 		MetadataLocation: metadata.MetadataLocation,
 	})
 	return nil
