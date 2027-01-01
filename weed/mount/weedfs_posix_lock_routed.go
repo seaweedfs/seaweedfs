@@ -246,13 +246,24 @@ func (wfs *WFS) holderTurn(holder lockHolder) (done func()) {
 	return func() { wfs.posixHolderTurns.ReleaseLock(holder, turn) }
 }
 
-// keyTurn does the same for key: calls that lock share it, and a renewal
+// keyTurn does the same for key: calls that lock or unlock share it, and a renewal
 // has it alone. A list of locks from before a call that reached the filer after it
-// would undo the call. An unlock has it alone as well: no lock may be under way for
-// another file with the same key and owner number.
+// would undo the call.
 func (wfs *WFS) keyTurn(key string, how util.LockType) (done func()) {
 	turn := wfs.posixKeyTurns.AcquireLock("posix lock", key, how)
 	return func() { wfs.posixKeyTurns.ReleaseLock(key, turn) }
+}
+
+// changeTurn is the turn to lock or unlock on key. The filer knows holder by its owner
+// number only, and so do other files with the same key: one at a time for a number, as
+// each has to know what the others locked. Other numbers do not wait.
+func (wfs *WFS) changeTurn(holder lockHolder, key string) (done func()) {
+	number := wfs.keyTurn(fmt.Sprintf("%d %t %s", holder.owner, holder.flock, key), util.ExclusiveLock)
+	shared := wfs.keyTurn(key, util.SharedLock)
+	return func() {
+		shared()
+		number()
+	}
 }
 
 // tryRoutedLock asks once for lk, a read or a write lock. Neither a grant nor a
@@ -267,9 +278,7 @@ func (wfs *WFS) tryRoutedLock(ctx context.Context, holder lockHolder, lk posixlo
 // lockKey is tryRoutedLock for the key that the file goes by. The caller has the
 // holder's turn. After an error the lock may be granted.
 func (wfs *WFS) lockKey(ctx context.Context, key string, holder lockHolder, lk posixlock.Range, fh uint64) (*filer_pb.PosixLockResponse, error) {
-	// One at a time for an owner number: each has to know what the others locked.
-	defer wfs.keyTurn(fmt.Sprintf("%d %t %s", holder.owner, holder.flock, key), util.ExclusiveLock)()
-	defer wfs.keyTurn(key, util.SharedLock)()
+	defer wfs.changeTurn(holder, key)()
 	asked, lowered := wfs.posixKeys.asked(holder, key, lk)
 	needed := len(asked)
 	asked = append(asked, lowered...)
@@ -321,7 +330,7 @@ func (wfs *WFS) routedUnlock(holder lockHolder, lk posixlock.Range, fh uint64) (
 
 // unlockKey is routedUnlock for one key. The caller has the holder's turn.
 func (wfs *WFS) unlockKey(ctx context.Context, key string, holder lockHolder, lk posixlock.Range) bool {
-	defer wfs.keyTurn(key, util.ExclusiveLock)()
+	defer wfs.changeTurn(holder, key)()
 	free, reads := wfs.posixKeys.release(holder, key, lk)
 	for _, left := range reads {
 		// If this fails, the next renewal tells the filer.
@@ -340,7 +349,7 @@ func (wfs *WFS) unlockKey(ctx context.Context, key string, holder lockHolder, lk
 }
 
 // giveUp unlocks ranges on key, and reports whether the filer knows. The caller has
-// key's turn alone, or that of the owner number on it.
+// the turn to change locks there.
 func (wfs *WFS) giveUp(ctx context.Context, key string, ranges []posixlock.Range) (known bool) {
 	known = true
 	for _, lk := range ranges {
@@ -363,7 +372,7 @@ func (wfs *WFS) settlePosixUnlocks() {
 		}
 		held := left.(keyOfHolder)
 		defer wfs.holderTurn(held.lockHolder)()
-		defer wfs.keyTurn(held.key, util.ExclusiveLock)()
+		defer wfs.changeTurn(held.lockHolder, held.key)()
 		if wfs.giveUp(context.Background(), held.key, wfs.posixKeys.leftover(held.lockHolder, held.key, wfs.posixSid)) {
 			wfs.posixUnsettled.Delete(left)
 			wfs.posixKeys.dropEmpty(held.lockHolder, held.key)

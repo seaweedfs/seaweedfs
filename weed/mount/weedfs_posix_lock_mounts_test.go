@@ -939,6 +939,45 @@ func TestRenewalWaitsForALockUnderWay(t *testing.T) {
 	wantStatus(t, "lock it on another mount", b.lockf(f_WRLCK, 8, 20, 29), fuse.EAGAIN)
 }
 
+// Programs that lock ranges of one file do not wait for each other's calls.
+func TestUnlockDoesNotWaitForOtherPrograms(t *testing.T) {
+	fake, a, _ := openLockTestFile(t)
+	wantStatus(t, "lock", a.lockf(f_WRLCK, 7, 0, 9), fuse.OK)
+	wantStatus(t, "lock by another program", a.lockf(f_WRLCK, 8, 20, 29), fuse.OK)
+	arrived, goOn := make(chan struct{}, 2), make(chan struct{})
+	fake.set(func() {
+		fake.before = func(r *filer_pb.PosixLockRequest) (*filer_pb.PosixLockResponse, error) {
+			if r.Lock.Owner != 7 {
+				arrived <- struct{}{}
+				<-goOn
+			}
+			return nil, nil
+		}
+	})
+	others := make(chan fuse.Status, 2)
+	go func() { others <- a.lockf(f_WRLCK, 9, 40, 49) }()
+	go func() { others <- a.lockf(f_UNLCK, 8, 20, 29) }()
+	for range 2 {
+		select {
+		case <-arrived:
+		case <-time.After(5 * time.Second):
+			t.Error("a lock and an unlock of two programs wait for each other")
+		}
+	}
+	unlocked := make(chan fuse.Status, 1)
+	go func() { unlocked <- a.lockf(f_UNLCK, 7, 0, 9) }()
+	select {
+	case status := <-unlocked:
+		wantStatus(t, "unlock", status, fuse.OK)
+	case <-time.After(5 * time.Second):
+		t.Error("the unlock waits for the calls of other programs")
+	}
+	close(goOn)
+	for range 2 {
+		wantStatus(t, "call of another program", <-others, fuse.OK)
+	}
+}
+
 // handOverLocks has the locks of from cross to another mount. Both have /tmp open.
 func handOverLocks(t *testing.T, from, to lockTestMount) {
 	t.Helper()
