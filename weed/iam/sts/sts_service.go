@@ -944,6 +944,10 @@ type AssumeRoleForPrincipalRequest struct {
 	// RoleArn is the ARN of the role to assume.
 	RoleArn string
 
+	// RoleId is the ID of that role, which the session is bound to. The IAM
+	// manager fills it in.
+	RoleId string
+
 	// Principal identifies the already-authenticated caller.
 	Principal string
 
@@ -1031,9 +1035,7 @@ func (s *STSService) AssumeRoleForPrincipal(ctx context.Context, request *Assume
 		return nil, fmt.Errorf("role assumption denied: %w", err)
 	}
 
-	// Iceberg credential vending resolves no role definition, so its sessions
-	// carry no role ID and stay bound by name.
-	return s.issueSession(request.RoleArn, "", request.RoleSessionName, sessionPolicy,
+	return s.issueSession(request.RoleArn, request.RoleId, request.RoleSessionName, sessionPolicy,
 		request.DurationSeconds, request.NotAfter, request.ProviderName, request.Principal,
 		func(c *STSSessionClaims) {
 			c.WithSourceAccessKeyId(request.SourceAccessKeyId)
