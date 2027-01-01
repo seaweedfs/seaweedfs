@@ -16,6 +16,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_objectlock"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -420,6 +421,9 @@ func (f *MemFiler) DeleteEntry(_ context.Context, req *filer_pb.DeleteEntryReque
 	if code, msg := f.lockRefusal(req.LockName, req.LockToken, f.entries[req.Directory][req.Name], nil); code != filer_pb.FilerError_OK {
 		return nil, lockRefusalStatus(code, msg)
 	}
+	if req.RefuseObjectLocked && f.holdsLocked(req.Directory, req.Name) {
+		return nil, status.Error(codes.FailedPrecondition, "the entry is or holds an object under Object Lock")
+	}
 	// The real filer then refuses a non-recursive delete of a non-empty folder.
 	if child := path.Join(req.Directory, req.Name); !req.IsRecursive && len(f.entries[child]) > 0 {
 		return &filer_pb.DeleteEntryResponse{Error: "fail to delete non-empty folder: " + child}, nil
@@ -438,6 +442,24 @@ func (f *MemFiler) DeleteEntry(_ context.Context, req *filer_pb.DeleteEntryReque
 		}
 	}
 	return &filer_pb.DeleteEntryResponse{}, nil
+}
+
+func (f *MemFiler) holdsLocked(parent, name string) bool {
+	if s3_objectlock.EntryHasActiveLock(f.entries[parent][name], time.Now()) {
+		return true
+	}
+	child := path.Join(parent, name)
+	for dir, held := range f.entries {
+		if dir != child && !strings.HasPrefix(dir, child+"/") {
+			continue
+		}
+		for _, entry := range held {
+			if s3_objectlock.EntryHasActiveLock(entry, time.Now()) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // GetFilerConfiguration answers with the defaults, so operations that resolve

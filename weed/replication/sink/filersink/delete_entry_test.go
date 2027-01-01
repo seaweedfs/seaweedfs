@@ -6,6 +6,7 @@ import (
 	"path"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -16,6 +17,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_objectlock"
 )
 
 func (c *moveCluster) ListEntries(req *filer_pb.ListEntriesRequest, stream grpc.ServerStreamingServer[filer_pb.ListEntriesResponse]) error {
@@ -49,6 +51,11 @@ func (c *moveCluster) DeleteEntry(_ context.Context, req *filer_pb.DeleteEntryRe
 	for key, value := range req.ExpectedExtended {
 		if !bytes.Equal(entry.Extended[key], value) {
 			return nil, status.Error(codes.FailedPrecondition, "extended attribute changed")
+		}
+	}
+	for p, held := range c.entries {
+		if req.RefuseObjectLocked && (p == deleted || strings.HasPrefix(p, deleted+"/")) && s3_objectlock.EntryHasActiveLock(held, time.Now()) {
+			return nil, status.Error(codes.FailedPrecondition, "under Object Lock")
 		}
 	}
 	for p := range c.entries {
@@ -95,6 +102,7 @@ func TestDeleteKeepsWhatOnlyTheTargetHas(t *testing.T) {
 		{name: "folder with a lock, no Object Lock", deleted: entryAt("d", true, 1), existing: entryAt("d", true, 1), child: entryAt("x", false, 2, hold, "ON"), unlocked: true},
 		{name: "marker locked here", deleted: emptied, existing: entryAt("d", true, 2, mode, "COMPLIANCE", until, later), kept: true},
 		{name: "marker locked here, no Object Lock", deleted: emptied, existing: entryAt("d", true, 2, mode, "COMPLIANCE", until, later), unlocked: true},
+		{name: "folder object, hold ended on the source", deleted: entryAt("d", true, 1, version, "v1", hold, "OFF"), existing: entryAt("d", true, 1, version, "v1", hold, "ON")},
 		{name: "another object, locked", deleted: entryAt("d", false, 1, hold, "OFF"), existing: entryAt("d", false, 2, hold, "ON"), kept: true},
 		{name: "same version, locked here only", deleted: entryAt("d", false, 1, version, "v1"), existing: entryAt("d", false, 1, version, "v1", hold, "ON"), kept: true},
 		{name: "same version, hold ended on the source", deleted: entryAt("d", false, 1, version, "v1", hold, "OFF"), existing: entryAt("d", false, 1, version, "v1", hold, "ON")},
@@ -136,4 +144,15 @@ func TestDeleteMeetsALockSetMeanwhile(t *testing.T) {
 	}
 	require.NoError(t, fs.DeleteEntryVersion("/buckets/b/f", entryAt("f", false, 1), 0, true, nil))
 	require.NotNil(t, target.at("/buckets/b/f"))
+}
+
+func TestDeleteMeetsAnObjectLockedInTheFolderMeanwhile(t *testing.T) {
+	target, fs := newMoveCluster(t, nil)
+	target.put("/buckets", entryAt("b", true, 1, s3_constants.ExtObjectLockEnabledKey, s3_constants.ObjectLockEnabled))
+	target.put("/buckets/b", entryAt("d", true, 1))
+	target.onDelete = func() {
+		target.put("/buckets/b/d", entryAt("x", false, 2, s3_constants.ExtLegalHoldKey, s3_constants.LegalHoldOn))
+	}
+	require.NoError(t, fs.DeleteEntryVersion("/buckets/b/d", entryAt("d", true, 1), 0, true, nil))
+	require.NotNil(t, target.at("/buckets/b/d/x"))
 }

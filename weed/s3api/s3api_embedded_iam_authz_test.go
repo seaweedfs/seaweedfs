@@ -666,12 +666,30 @@ func TestAuthorizeIamActionIgnoresAdminOfBuckets(t *testing.T) {
 		"Admin:?*":       s3err.ErrAccessDenied,
 		"Admin:*a*":      s3err.ErrAccessDenied,
 		"Admin:archive":  s3err.ErrAccessDenied,
+		"Admin:*-prod":   s3err.ErrAccessDenied,
+		"Admin:*user*":   s3err.ErrAccessDenied,
+		"*":              s3err.ErrNone,
+		"*:*":            s3err.ErrNone,
+		"*:a*":           s3err.ErrAccessDenied,
+		"*:*-prod":       s3err.ErrAccessDenied,
+		"*:*user*":       s3err.ErrAccessDenied,
+		"Adm*:a*":        s3err.ErrAccessDenied,
+
+		"iam:*":                                 s3err.ErrNone,
+		"iam:*:arn:aws:iam:::user/*-prod":       s3err.ErrNone,
+		"iam:CreateUser:arn:aws:iam:::user/new": s3err.ErrAccessDenied,
+		"*:arn:aws:iam:::user/*-prod":           s3err.ErrNone,
 	} {
 		identity := &Identity{Name: "dev", Account: &AccountAdmin, Actions: []Action{action}}
-		assert.Equal(t, want, iam.AuthorizeIamAction(iamPostRequest(""), identity, "CreateUser", "new"), action)
+		assert.Equal(t, want, iam.AuthorizeIamAction(iamPostRequest(""), identity, "CreateUser", "new-prod"), action)
+		serviceAccount := &Identity{Name: "root", Account: &AccountAdmin, Actions: []Action{s3_constants.ACTION_ADMIN}, permissionBoundary: []Action{action}}
+		assert.Equal(t, want, iam.AuthorizeIamAction(iamPostRequest(""), serviceAccount, "CreateUser", "new-prod"), "service account limited to %s", action)
 	}
-	identity := &Identity{Name: "dev", Account: &AccountAdmin, Actions: []Action{"Admin:a*"}}
-	assert.True(t, identity.CanDo(s3_constants.ACTION_WRITE, "archive", "key"), "the buckets themselves")
+	for _, action := range []Action{"Admin:a*", "*:a*"} {
+		identity := &Identity{Name: "dev", Account: &AccountAdmin, Actions: []Action{action}}
+		assert.True(t, identity.CanDo(s3_constants.ACTION_WRITE, "archive", "key"), "%s: the buckets themselves", action)
+		assert.False(t, identity.CanDo(s3_constants.ACTION_WRITE, "backup", "key"), "%s: other buckets", action)
+	}
 }
 
 // PutUserPolicy stores s3:* on every resource as the Admin action. An inline

@@ -160,6 +160,7 @@ type Identity struct {
 	IsStatic             bool                   // Whether identity was loaded from static config (immutable)
 	IdentityClaim        string                 // Authoritative OIDC identity claim for audit logging (preferred_username/email/sub); empty for non-federated sessions
 	Certificates         []*iam_pb.CertificateMatch
+	formerOwnerID        string // what earlier versions recorded as the owner for an OIDC bearer token: its bare subject
 }
 
 const principalTagPrefix = "aws:PrincipalTag/"
@@ -2518,7 +2519,7 @@ func (identity *Identity) CanDo(action Action, bucket string, objectKey string) 
 		act := string(a)
 		// What is not a bucket is named by its ARN here, such as the target of
 		// an IAM action. A pattern for bucket names like "a*" is not about it.
-		if buckets, scoped := strings.CutPrefix(act, s3_constants.ACTION_ADMIN+":"); scoped && buckets != "*" &&
+		if name, buckets, scoped := strings.Cut(act, ":"); scoped && buckets != "*" && !strings.HasPrefix(string(action), name+":") &&
 			strings.HasPrefix(bucket, "arn:") && !strings.HasPrefix(buckets, "arn:") {
 			continue
 		}
@@ -3051,6 +3052,14 @@ func (iam *IdentityAccessManagement) authenticateJWTWithIAM(r *http.Request) (*I
 		PolicyNames:   iamIdentity.PolicyNames,
 		Claims:        iamIdentity.Claims,
 		IdentityClaim: iamIdentity.IdentityClaim,
+	}
+	subject, _ := iamIdentity.Claims["sub"].(string)
+	issuers, _ := iamIdentity.Claims["seaweed:oidc-issuers"].(string)
+	if s3tables.IsLegacyOwner(subject, identity.Name, &s3tables.PolicyContext{
+		TrustedIssuers:   strings.Fields(issuers),
+		IsLocalAccountID: iam.IsConfiguredAccountID,
+	}) {
+		identity.formerOwnerID = subject
 	}
 
 	// Store session info in request headers for later authorization
