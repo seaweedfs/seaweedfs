@@ -609,8 +609,39 @@ pub struct RedbNeedleMap {
     writes_since_checkpoint: u32,
 }
 
+/// redb found no room for a write, and refuses everything until it is opened again. The
+/// kind of this `io::Error` is `Other`: `StorageFull` says that the index is as it was.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct NoRoomForRedb(String);
+
 fn redb_error(what: &str, e: impl Into<redb::Error>) -> io::Error {
-    io::Error::other(format!("redb {what}: {}", e.into()))
+    let e = e.into();
+    let message = format!("redb {what}: {e}");
+    match e {
+        redb::Error::Io(e) if is_full_disk(&e) => io::Error::other(NoRoomForRedb(message)),
+        _ => io::Error::other(message),
+    }
+}
+
+pub(crate) fn is_redb_without_room(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|e| e.is::<NoRoomForRedb>())
+}
+
+fn open_redb(db_path: &str, cache_bytes: usize, create: bool) -> io::Result<Database> {
+    let mut builder = Database::builder();
+    builder.set_cache_size(cache_bytes);
+    #[cfg(test)]
+    if let Some(disk) = test_support::failing_disk(db_path, create)? {
+        // Without a cache, every commit writes.
+        let db = builder.set_cache_size(0).create_with_backend(disk);
+        return db.map_err(|e| redb_error("open", e));
+    }
+    if create {
+        builder.create(db_path).map_err(|e| redb_error("create", e))
+    } else {
+        builder.open(db_path).map_err(|e| redb_error("open", e))
+    }
 }
 
 impl RedbNeedleMap {
@@ -703,10 +734,7 @@ impl RedbNeedleMap {
     /// The database file will be created if it does not exist.
     /// `cache_bytes` bounds redb's page cache for this one database.
     pub fn new(db_path: &str, cache_bytes: usize) -> io::Result<Self> {
-        let db = Database::builder()
-            .set_cache_size(cache_bytes)
-            .create(db_path)
-            .map_err(|e| redb_error("create", e))?;
+        let db = open_redb(db_path, cache_bytes, true)?;
 
         // Ensure tables exist
         let txn = Self::begin_write_no_fsync(&db)?;
@@ -815,11 +843,7 @@ impl RedbNeedleMap {
     /// Drop the exclusive lock and open the same file. Does not compact.
     fn reopen_database(&mut self) -> io::Result<()> {
         self.db.take();
-        let db = Database::builder()
-            .set_cache_size(self.cache_bytes)
-            .open(&self.rdb_path)
-            .map_err(|e| redb_error("reopen after compact", e))?;
-        self.db = Some(db);
+        self.db = Some(open_redb(&self.rdb_path, self.cache_bytes, false)?);
         Ok(())
     }
 
@@ -945,10 +969,7 @@ impl RedbNeedleMap {
         version: Version,
         cache_bytes: usize,
     ) -> io::Result<Self> {
-        let db = Database::builder()
-            .set_cache_size(cache_bytes)
-            .open(db_path)
-            .map_err(|e| redb_error("open", e))?;
+        let db = open_redb(db_path, cache_bytes, false)?;
 
         let mut nm = RedbNeedleMap {
             db: Some(db),
@@ -974,10 +995,14 @@ impl RedbNeedleMap {
         // Counters come from the whole .idx history, never from the table,
         // so the replay below is free to re-apply rows the table already
         // holds (redb flushes on drop even without a checkpoint).
-        let saved = nm.take_metric_snapshot(idx_size).unwrap_or_else(|e| {
-            tracing::warn!("{}: dropping saved counters: {}", db_path, e);
-            None
-        });
+        let saved = match nm.take_metric_snapshot(idx_size) {
+            Err(e) if is_redb_without_room(&e) => return Err(e),
+            Err(e) => {
+                tracing::warn!("{}: dropping saved counters: {}", db_path, e);
+                None
+            }
+            Ok(saved) => saved,
+        };
         nm.metric = match saved {
             Some(metric) if stored_idx_size == idx_size => metric,
             _ => metrics_from_idx(reader, version)?,
@@ -1206,7 +1231,10 @@ impl RedbNeedleMap {
                     // the .idx row (do NOT truncate) and reopen from
                     // .idx to repair redb's internal state.
                     let err = redb_error("commit", e);
-                    if let Err(reopen_err) = self.reopen_from_idx() {
+                    if is_redb_without_room(&err) {
+                        // NeedleMap::use_memory gives the database up, and the row comes again.
+                        self.truncate_idx_to_offset();
+                    } else if let Err(reopen_err) = self.reopen_from_idx() {
                         tracing::warn!("redb reopen after put commit error failed: {}", reopen_err);
                     }
                     return Err(err);
@@ -1332,7 +1360,9 @@ impl RedbNeedleMap {
                 // (do NOT truncate) and reopen from .idx to repair
                 // redb's internal state.
                 let err = redb_error("commit", e);
-                if let Err(reopen_err) = self.reopen_from_idx() {
+                if is_redb_without_room(&err) {
+                    self.truncate_idx_to_offset();
+                } else if let Err(reopen_err) = self.reopen_from_idx() {
                     tracing::warn!(
                         "redb reopen after delete commit error failed: {}",
                         reopen_err
@@ -1404,6 +1434,35 @@ impl RedbNeedleMap {
         }
     }
 
+    fn idx_path(&self) -> io::Result<String> {
+        self.rdb_path
+            .strip_suffix(".rdb")
+            .map(|base| format!("{base}.idx"))
+            .ok_or_else(|| {
+                io::Error::other(format!(
+                    "rdb path lacks .rdb suffix, cannot derive .idx path: {}",
+                    self.rdb_path
+                ))
+            })
+    }
+
+    /// Load the .idx, which has every row, into a map that takes over its writer, and
+    /// remove the database.
+    fn move_to_memory(&mut self) -> io::Result<CompactNeedleMap> {
+        let idx_path = self.idx_path()?;
+        if self.idx_torn || self.idx_file.is_none() {
+            return Err(io::Error::other(format!("{idx_path} may lack rows")));
+        }
+        let mut reader = io::BufReader::new(std::fs::File::open(&idx_path)?);
+        let mut nm = CompactNeedleMap::load_from_idx(&mut reader, self.version)?;
+        nm.idx_file = self.idx_file.take();
+        self.db = None;
+        if let Err(e) = std::fs::remove_file(&self.rdb_path) {
+            tracing::warn!("remove {}: {}", self.rdb_path, e);
+        }
+        Ok(nm)
+    }
+
     /// Reopen the database from `.idx` after a non-`TransactionPoisoned`
     /// commit error.
     ///
@@ -1419,16 +1478,7 @@ impl RedbNeedleMap {
     /// the on-disk `.idx` size so the preserved row is part of the replay
     /// watermark.
     fn reopen_from_idx(&mut self) -> io::Result<()> {
-        let idx_path = self
-            .rdb_path
-            .strip_suffix(".rdb")
-            .map(|base| format!("{base}.idx"))
-            .ok_or_else(|| {
-                io::Error::other(format!(
-                    "rdb path lacks .rdb suffix, cannot derive .idx path: {}",
-                    self.rdb_path
-                ))
-            })?;
+        let idx_path = self.idx_path()?;
 
         // Close the current database first — redb holds an exclusive file
         // lock, so load_from_idx cannot open the same path until we drop it.
@@ -1582,11 +1632,39 @@ pub enum NeedleMap {
 }
 
 impl NeedleMap {
+    /// Keep the index in memory from here on if `e` says that there was no room for its
+    /// database. The next load builds that again. Other errors come back. Mirrors Go's
+    /// LevelDbNeedleMap.useMemory.
+    fn use_memory(&mut self, e: io::Error) -> io::Result<()> {
+        let NeedleMap::Redb(nm) = self else {
+            return Err(e);
+        };
+        if !is_redb_without_room(&e) {
+            return Err(e);
+        }
+        let in_memory = nm
+            .move_to_memory()
+            .map_err(|load_err| io::Error::other(format!("{e}; load to memory: {load_err}")))?;
+        tracing::warn!(
+            "{} has no room, its index is kept in memory until the volume is loaded again: {}",
+            nm.rdb_path,
+            e
+        );
+        *self = NeedleMap::InMemory(in_memory);
+        Ok(())
+    }
+
     /// Insert or update an entry.
     pub fn put(&mut self, key: NeedleId, offset: Offset, size: Size) -> io::Result<()> {
         match self {
             NeedleMap::InMemory(nm) => nm.put(key, offset, size),
-            NeedleMap::Redb(nm) => nm.put(key, offset, size),
+            NeedleMap::Redb(nm) => match nm.put(key, offset, size) {
+                Err(e) => {
+                    self.use_memory(e)?;
+                    self.put(key, offset, size)
+                }
+                done => done,
+            },
             NeedleMap::SortedFile(nm) => nm.put(key, offset, size),
         }
     }
@@ -1606,7 +1684,13 @@ impl NeedleMap {
     pub fn delete(&mut self, key: NeedleId, offset: Offset) -> io::Result<Option<Size>> {
         match self {
             NeedleMap::InMemory(nm) => nm.delete(key, offset),
-            NeedleMap::Redb(nm) => nm.delete(key, offset),
+            NeedleMap::Redb(nm) => match nm.delete(key, offset) {
+                Err(e) => {
+                    self.use_memory(e)?;
+                    self.delete(key, offset)
+                }
+                done => done,
+            },
             NeedleMap::SortedFile(nm) => nm.delete(key, offset),
         }
     }
@@ -1648,7 +1732,10 @@ impl NeedleMap {
     /// avoid a redundant fsync.
     pub fn checkpoint(&mut self, sync_idx: bool) -> io::Result<()> {
         match self {
-            NeedleMap::Redb(nm) => nm.checkpoint(sync_idx),
+            NeedleMap::Redb(nm) => match nm.checkpoint(sync_idx) {
+                Err(e) => self.use_memory(e),
+                done => done,
+            },
             NeedleMap::InMemory(_) | NeedleMap::SortedFile(_) => Ok(()),
         }
     }
@@ -1819,6 +1906,10 @@ impl NeedleMap {
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
+    use redb::backends::FileBackend;
+    use redb::{BackendError, StorageBackend};
+    use std::cell::RefCell;
+    use std::sync::{Arc, Mutex};
 
     /// The `.idx` size in the map's META table, read through the live
     /// handle.
@@ -1845,6 +1936,79 @@ pub(crate) mod test_support {
     /// the live one.
     pub(crate) fn live_meta_idx_size(nm: &RedbNeedleMap) -> Option<u64> {
         nm.live_meta_idx_size()
+    }
+
+    type Failure = Arc<Mutex<Option<io::ErrorKind>>>;
+
+    thread_local! {
+        static FAILURE: RefCell<Option<Failure>> = const { RefCell::new(None) };
+    }
+
+    /// The disk of the databases that this thread opens, until this is dropped.
+    pub(crate) struct RedbDisk(Failure);
+
+    impl RedbDisk {
+        pub(crate) fn new() -> Self {
+            let failure = Failure::default();
+            FAILURE.set(Some(failure.clone()));
+            RedbDisk(failure)
+        }
+
+        /// Every write fails with `kind` from here on.
+        pub(crate) fn fail(&self, kind: impl Into<Option<io::ErrorKind>>) {
+            *self.0.lock().unwrap() = kind.into();
+        }
+    }
+
+    impl Drop for RedbDisk {
+        fn drop(&mut self) {
+            FAILURE.set(None);
+        }
+    }
+
+    pub(super) fn failing_disk(db_path: &str, create: bool) -> io::Result<Option<FailingDisk>> {
+        let Some(failure) = FAILURE.with_borrow(Clone::clone) else {
+            return Ok(None);
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(create)
+            .truncate(false)
+            .open(db_path)?;
+        let file = FileBackend::new(file);
+        Ok(Some(FailingDisk { file, failure }))
+    }
+
+    #[derive(Debug)]
+    pub(super) struct FailingDisk {
+        file: FileBackend,
+        failure: Failure,
+    }
+
+    impl StorageBackend for FailingDisk {
+        fn len(&self) -> Result<u64, BackendError> {
+            self.file.len()
+        }
+
+        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
+            self.file.read(offset, out)
+        }
+
+        fn set_len(&self, len: u64) -> Result<(), BackendError> {
+            self.file.set_len(len)
+        }
+
+        fn sync_data(&self) -> Result<(), BackendError> {
+            self.file.sync_data()
+        }
+
+        fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
+            match *self.failure.lock().unwrap() {
+                Some(kind) => Err(io::Error::from(kind).into()),
+                None => self.file.write(offset, data),
+            }
+        }
     }
 }
 

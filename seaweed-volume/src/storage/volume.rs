@@ -30,7 +30,7 @@ use crate::storage::needle::crc::CRC;
 use crate::storage::needle::needle::{self, Needle, NeedleError, get_actual_size};
 use crate::storage::needle_map::sorted_file::SortedFileNeedleMap;
 use crate::storage::needle_map::{
-    CompactNeedleMap, NeedleMap, NeedleMapKind, NeedleValue, RedbNeedleMap,
+    CompactNeedleMap, NeedleMap, NeedleMapKind, NeedleValue, RedbNeedleMap, is_redb_without_room,
 };
 use crate::storage::page_cache::{self, ReadCacheDropper, WriteCacheDropper};
 use crate::storage::super_block::{ReplicaPlacement, SUPER_BLOCK_SIZE, SuperBlock};
@@ -3282,7 +3282,17 @@ impl Volume {
         if self.use_sorted_index() {
             self.load_index_sorted_file(io, &idx_path)?;
         } else if use_redb {
-            self.load_index_redb(io, &idx_path)?;
+            match self.load_index_redb(io, &idx_path) {
+                Err(VolumeError::Io(e)) if is_redb_without_room(&e) => {
+                    warn!(
+                        volume_id = self.id.0,
+                        error = %e,
+                        "no room for the index database; keeping this volume's index in memory"
+                    );
+                    self.load_index_inmemory(io, &idx_path)?;
+                }
+                result => result?,
+            }
         } else {
             self.load_index_inmemory(io, &idx_path)?;
         }
@@ -9309,6 +9319,7 @@ pub(crate) fn media_error_for_test() -> io::Error {
 mod tests {
     use super::*;
     use crate::storage::needle::crc::CRC;
+    use crate::storage::needle_map::test_support::RedbDisk;
     use tempfile::TempDir;
 
     fn spawn_fake_s3_server(body: Vec<u8>) -> (String, tokio::sync::oneshot::Sender<()>) {
@@ -12019,6 +12030,153 @@ mod tests {
             assert!(!v.is_read_only(), "{name}");
             assert_contents(&v, &want, name);
         }
+    }
+
+    fn redb_volume(dir: &str) -> Result<Volume, VolumeError> {
+        let spec = VolumeSpec::default();
+        Volume::new(dir, dir, VolumeId(1), NeedleMapKind::Redb, &spec)
+    }
+
+    fn write_all(v: &Volume, needles: &[(u64, &[u8])]) {
+        for (id, data) in needles {
+            v.write_needle(&mut batch_needle(*id, 7, data), true, false)
+                .unwrap();
+        }
+    }
+
+    fn delete(v: &Volume, id: u64) {
+        v.delete_needle(&mut batch_needle(id, 7, b""), false)
+            .unwrap();
+    }
+
+    /// The counters are those of a load into memory, and the needles read as `want`.
+    fn assert_index(v: &Volume, in_memory: bool, want: &[&str]) {
+        assert_contents(v, want, if in_memory { "in memory" } else { "in redb" });
+        assert!(!v.is_read_only());
+        assert_eq!(Path::new(&v.file_name(".rdb")).exists(), !in_memory);
+        let io = v.io.read().unwrap();
+        let nm = io.nm.as_ref().unwrap();
+        assert_eq!(matches!(nm, NeedleMap::InMemory(_)), in_memory);
+        let mut idx = File::open(v.file_name(".idx")).unwrap();
+        let loaded = CompactNeedleMap::load_from_idx(&mut idx, v.version()).unwrap();
+        assert_eq!(nm.file_count(), loaded.file_count());
+        assert_eq!(nm.content_size(), loaded.content_size());
+        assert_eq!(nm.deleted_count(), loaded.deleted_count());
+        assert_eq!(nm.deleted_size(), loaded.deleted_size());
+        assert_eq!(nm.max_file_key(), loaded.max_file_key());
+        assert_eq!(nm.index_file_size(), loaded.index_file_size());
+    }
+
+    /// redb refuses everything after a write that failed. The .idx still takes its rows,
+    /// so the volume goes on, and the next load builds the database again. Mirrors Go's
+    /// TestLevelDbIndexWithoutRoomGoesOnInMemory.
+    #[test]
+    fn test_redb_index_without_room_goes_on_in_memory() {
+        type Change = fn(&Volume);
+        let changes: [(Change, [&str; 4]); 3] = [
+            (|v| delete(v, 1), ["", "", "three", ""]),
+            (
+                |v| write_all(v, &[(4, b"four")]),
+                ["one", "", "three", "four"],
+            ),
+            (
+                |v| {
+                    let mut io = v.io.write().unwrap();
+                    io.nm.as_mut().unwrap().checkpoint(true).unwrap();
+                },
+                ["one", "", "three", ""],
+            ),
+        ];
+        for (change, want) in changes {
+            for kind in [io::ErrorKind::StorageFull, io::ErrorKind::QuotaExceeded] {
+                let tmp = TempDir::new().unwrap();
+                let dir = tmp.path().to_str().unwrap();
+                let disk = RedbDisk::new();
+                let v = redb_volume(dir).unwrap();
+                write_all(&v, &[(1, b"one"), (2, b"two"), (3, b"three")]);
+                delete(&v, 2);
+                assert_index(&v, false, &["one", "", "three", ""]);
+
+                disk.fail(kind);
+                change(&v);
+                assert_index(&v, true, &want);
+                write_all(&v, &[(1, b"new"), (4, b"new")]);
+                delete(&v, 3);
+                assert_index(&v, true, &["new", "", "", "new"]);
+
+                disk.fail(None);
+                write_all(&v, &[(5, b"five")]);
+                assert_index(&v, true, &["new", "", "", "new", "five"]);
+                drop(v);
+                let v = redb_volume(dir).unwrap();
+                assert_index(&v, false, &["new", "", "", "new", "five"]);
+            }
+        }
+    }
+
+    /// Mirrors Go's TestLevelDbIndexLoadsInMemoryWithoutRoom.
+    #[test]
+    fn test_redb_index_loads_in_memory_without_room() {
+        for keep_rdb in [true, false] {
+            let tmp = TempDir::new().unwrap();
+            let dir = tmp.path().to_str().unwrap();
+            let disk = RedbDisk::new();
+            let v = redb_volume(dir).unwrap();
+            write_all(&v, &[(1, b"one"), (2, b"two"), (3, b"three")]);
+            delete(&v, 2);
+            let rdb = v.file_name(".rdb");
+            drop(v);
+            if !keep_rdb {
+                fs::remove_file(rdb).unwrap();
+            }
+
+            disk.fail(io::ErrorKind::StorageFull);
+            let v = redb_volume(dir).unwrap();
+            assert_index(&v, true, &["one", "", "three", ""]);
+            write_all(&v, &[(4, b"four")]);
+            delete(&v, 1);
+            assert_index(&v, true, &["", "", "three", "four"]);
+            drop(v);
+
+            disk.fail(None);
+            let v = redb_volume(dir).unwrap();
+            assert_index(&v, false, &["", "", "three", "four"]);
+        }
+    }
+
+    /// Without room for its row in the .idx either, a write fails and leaves nothing behind.
+    #[test]
+    fn test_redb_index_and_idx_without_room() {
+        let tmp = TempDir::new().unwrap();
+        let disk = RedbDisk::new();
+        let v = redb_volume(tmp.path().to_str().unwrap()).unwrap();
+        write_all(&v, &[(1, b"one")]);
+        let size = dat_len(&v);
+        set_index_room(&v, 1);
+        disk.fail(io::ErrorKind::StorageFull);
+        let r = v.write_needle(&mut batch_needle(2, 7, b"two"), true, false);
+        assert!(is_disk_full_error(&r));
+        assert_eq!(dat_len(&v), size);
+        assert_index(&v, true, &["one", ""]);
+
+        set_index_room(&v, 9);
+        write_all(&v, &[(2, b"two")]);
+        assert_index(&v, true, &["one", "two"]);
+    }
+
+    /// Any other failure of the database is one of the volume.
+    #[test]
+    fn test_redb_index_on_a_broken_disk() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let disk = RedbDisk::new();
+        let v = redb_volume(dir).unwrap();
+        write_all(&v, &[(1, b"one")]);
+        disk.fail(io::ErrorKind::PermissionDenied);
+        let r = v.write_needle(&mut batch_needle(2, 7, b"two"), true, false);
+        assert!(r.is_err() && !is_disk_full_error(&r));
+        drop(v);
+        assert!(redb_volume(dir).is_err());
     }
 
     /// In a run, the entries before the one without room are done, and those
