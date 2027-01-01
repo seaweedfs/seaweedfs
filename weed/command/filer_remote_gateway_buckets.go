@@ -338,6 +338,11 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 				glog.V(0).Infof("mkdir  %s", remote_storage.FormatLocation(dest))
 				return client.WriteDirectory(dest, message.NewEntry)
 			}
+			if isRewrittenVersion {
+				if locked, err := nullVersionLocked(option, message.NewParentPath); locked || err != nil {
+					return err
+				}
+			}
 			glog.V(0).Infof("create %s", remote_storage.FormatLocation(dest))
 			remoteEntry, writeErr := retriedWriteFile(client, filerSource, message.NewParentPath, message.NewEntry, dest)
 			if errors.Is(writeErr, errSuperseded) {
@@ -351,10 +356,10 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 			if writeErr != nil {
 				return writeErr
 			}
-			// Skip updateLocalEntry for versioned rewrites: the logical
-			// object (e.g. file.xml) has no filer entry in versioned
-			// buckets, and stamping the internal v_* entry with a
-			// RemoteEntry for the logical key is semantically wrong.
+			// Skip updateLocalEntry for versioned rewrites: an entry at
+			// the logical key (e.g. file.xml) is another version, and
+			// stamping the internal v_* entry with a RemoteEntry for
+			// the logical key is semantically wrong.
 			// Replay is safe because S3 PutObject is idempotent.
 			if isRewrittenVersion {
 				return nil
@@ -609,7 +614,7 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 
 		return nil
 	}
-	return eachEntryFunc, nil
+	return retryKeptVersion(option, eachEntryFunc), nil
 }
 
 // gatewaySupersededRename settles the renamed-from object of a rename the
