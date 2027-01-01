@@ -25,13 +25,14 @@ func (f *Filer) LoadConfiguration(config *util.ViperProxy) (isFresh bool) {
 			if err := store.Initialize(config, store.GetName()+"."); err != nil {
 				glog.Fatalf("failed to initialize store for %s: %+v", store.GetName(), err)
 			}
-			if err := f.claimStoreForGroup(store); err != nil {
+			claimed, err := f.claimStoreForGroup(store)
+			if err != nil {
 				glog.Fatalf("%v", err)
 			}
 			isFresh = f.SetStore(store)
-			f.settleFilerStoreSignature(store, isFresh)
+			f.settleFilerStoreSignature(store, isFresh || claimed)
 			// another group may have found no group either, and set its own
-			if err := f.claimStoreForGroup(store); err != nil {
+			if _, err := f.claimStoreForGroup(store); err != nil {
 				glog.Fatalf("%v", err)
 			}
 			glog.V(0).Infof("configured filer store to %s", store.GetName())

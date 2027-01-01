@@ -21,26 +21,26 @@ func FilerStoreGroupValue(filerGroup string) []byte {
 // claimStoreForGroup keeps the filers of two groups apart that are set to use one
 // store: they would show the same files, without the locks and events of one
 // another, and put the chunks into other collections. A store without a group
-// gets the one of its first filer.
-func (f *Filer) claimStoreForGroup(store FilerStore) error {
+// gets the one of its first filer, and claimed tells that this filer set it.
+func (f *Filer) claimStoreForGroup(store FilerStore) (claimed bool, err error) {
 	filerGroup := f.MasterClient.FilerGroup
 	value, err := store.KvGet(context.Background(), []byte(FilerStoreGroup))
 	if errors.Is(err, ErrKvNotFound) || err == nil && len(value) == 0 {
 		if err = store.KvPut(context.Background(), []byte(FilerStoreGroup), FilerStoreGroupValue(filerGroup)); err != nil {
-			return fmt.Errorf("set %s=%q: %w", FilerStoreGroup, filerGroup, err)
+			return false, fmt.Errorf("set %s=%q: %w", FilerStoreGroup, filerGroup, err)
 		}
 		glog.V(0).Infof("the store belongs to filer group %q from now on", filerGroup)
-		return nil
+		return true, nil
 	}
 	if err != nil {
-		return fmt.Errorf("read %s: %w", FilerStoreGroup, err)
+		return false, fmt.Errorf("read %s: %w", FilerStoreGroup, err)
 	}
 	owner, err := strconv.Unquote(string(value))
 	if err != nil {
-		return fmt.Errorf("%s=%q: %w", FilerStoreGroup, value, err)
+		return false, fmt.Errorf("%s=%q: %w", FilerStoreGroup, value, err)
 	}
 	if owner != filerGroup {
-		return fmt.Errorf("the filer store belongs to filer group %q, but this filer is in %q: start it with -filerGroup=%s or on another store. To rename the group, run fs.group.rename in weed shell first", owner, filerGroup, owner)
+		return false, fmt.Errorf("the filer store belongs to filer group %q, but this filer is in %q: start it with -filerGroup=%s or on another store. To rename the group, run fs.group.rename in weed shell first", owner, filerGroup, owner)
 	}
-	return nil
+	return false, nil
 }

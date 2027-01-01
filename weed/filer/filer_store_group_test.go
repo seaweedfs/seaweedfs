@@ -11,7 +11,8 @@ func TestStoreBelongsToOneFilerGroup(t *testing.T) {
 	claim := func(filerGroup string) error {
 		f := newUnconfiguredFiler(t)
 		f.MasterClient.FilerGroup = filerGroup
-		return f.claimStoreForGroup(store)
+		_, err := f.claimStoreForGroup(store)
+		return err
 	}
 	for _, tc := range []struct{ owner, other string }{{"", "east"}, {"east", ""}, {"east", "west"}} {
 		delete(store.kv, FilerStoreGroup)
