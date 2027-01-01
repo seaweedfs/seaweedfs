@@ -434,7 +434,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 		}
 	}
 
-	if storageClassOnlySelfCopy && !s3a.canUseMetadataOnlySelfCopy(entry, r, dstBucket, dstObject) {
+	if storageClassOnlySelfCopy && !s3a.isDirectCopy(entry, r, dstBucket, dstObject, dstBucket, dstObject) {
 		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidCopyDest)
 		return
 	}
@@ -1286,11 +1286,12 @@ func (s3a *S3ApiServer) authorizeCopiedTags(r *http.Request, bucket, object stri
 }
 
 func (s3a *S3ApiServer) canUseMetadataOnlySelfCopy(entry *filer_pb.Entry, r *http.Request, bucket, object string) bool {
-	srcPath := fmt.Sprintf("%s/%s", s3a.bucketDir(bucket), s3_constants.NormalizeObjectKey(object))
-	state := DetectEncryptionStateWithEntry(entry, r, srcPath, srcPath)
-	s3a.applyCopyBucketDefaultEncryption(state, bucket)
-	strategy, err := DetermineUnifiedCopyStrategy(state, entry.Extended, r)
-	return err == nil && strategy == CopyStrategyDirect
+	// The age of an object starts again with a copy, but that of its chunks does
+	// not: with a TTL they would be gone before the object is.
+	if entry.GetAttributes().GetTtlSec() > 0 && len(entry.GetChunks()) > 0 {
+		return false
+	}
+	return s3a.isDirectCopy(entry, r, bucket, object, bucket, object)
 }
 
 type CopyPartResult struct {
