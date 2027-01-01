@@ -228,7 +228,8 @@ allowed_server_wildcard_domain = ""  # .mycompany.com
 # certificate). The probe can check that the port serves and that the server
 # certificate is valid, but any other RPC is refused with PermissionDenied. The
 # names need no place in allowed_commonNames, and a name listed here stays
-# confined even if it is.
+# confined even if it is. So does a certificate whose common name is in a string
+# type that the server cannot decode, e.g. UniversalString.
 health_check_commonNames = ""   # comma-separated, e.g. "blackbox-exporter"
 
 # Volume server gRPC options (server-side)
