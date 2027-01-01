@@ -570,6 +570,9 @@ func (v *Volume) streamNeedleData(n *needle.Needle, readOption *ReadOption, writ
 	// back for the probe so a compaction commit cannot swap the backend
 	// under it, and resolve the offset the way the streaming loop does.
 	probeHeader := func() error {
+		if v.DataBackend == nil {
+			return ErrorNotFound // closed since the lookup
+		}
 		if readOption.VolumeRevision != v.SuperBlock.CompactionRevision {
 			if v.nm == nil {
 				return ErrorNotFound
@@ -635,6 +638,10 @@ func (v *Volume) streamNeedleData(n *needle.Needle, readOption *ReadOption, writ
 			if err := v.UnavailableError(); err != nil {
 				v.dataFileAccessLock.RUnlock()
 				return err
+			}
+			if v.DataBackend == nil {
+				v.dataFileAccessLock.RUnlock()
+				return ErrorNotFound // closed since the last page
 			}
 		}
 		// possibly re-read needle offset if volume is compacted

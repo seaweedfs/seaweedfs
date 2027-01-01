@@ -922,8 +922,12 @@ type failClaimReleaseClient struct {
 }
 
 func (c *failClaimReleaseClient) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntryRequest, opts ...grpc.CallOption) (*filer_pb.UpdateEntryResponse, error) {
+	before := req.ExpectedExtended
+	for _, clause := range req.GetCondition().GetClauses() {
+		before = clause.GetExpectedEntry().GetExtended()
+	}
 	if c.failed == 0 && req.Entry != nil && path.Join(req.Directory, req.Entry.Name) == c.target &&
-		req.Entry.Extended[ExtendedKeyDeleting] == nil && len(req.ExpectedExtended[ExtendedKeyDeleting]) > 0 {
+		req.Entry.Extended[ExtendedKeyDeleting] == nil && len(before[ExtendedKeyDeleting]) > 0 {
 		c.failed++
 		return nil, status.Error(codes.Unavailable, "filer unavailable")
 	}

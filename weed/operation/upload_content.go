@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime"
 	"mime/multipart"
 	"net"
@@ -794,7 +795,8 @@ func prepareUploadData(data []byte, option *UploadOption) (prepared *preparedUpl
 	// gzip if possible
 	// this could be double copying
 	clearDataLen = len(data)
-	clearData := data
+	original := data
+	clearCrc := func() needle.CRC { return needle.NewCRC(original) }
 	if shouldGzipNow {
 		compressed, compressErr := util.GzipData(data)
 		// fmt.Printf("data is compressed from %d ==> %d\n", len(data), len(compressed))
@@ -805,13 +807,15 @@ func prepareUploadData(data []byte, option *UploadOption) (prepared *preparedUpl
 			}
 		}
 	} else if option.IsInputCompressed && !option.IsReplication {
-		// decompress only to report the clear data length; replication discards the result, so skip it
-		clearData, err = util.DecompressData(data)
+		// decompress only for the length and checksum of the clear data; replication has no use for them
+		digest, err := digestGzipped(data)
+		if errors.Is(err, util.ErrOverSizeLimit) {
+			return nil, fmt.Errorf("decompress input: %w", err)
+		}
+		// Of data that is not gzip, the volume server takes the raw bytes as well.
 		if err == nil {
-			clearDataLen = len(clearData)
-		} else {
-			// The volume server falls back to the raw bytes as well.
-			clearData = data
+			clearDataLen = digest.size
+			clearCrc = func() needle.CRC { return digest.crc }
 		}
 	}
 
@@ -823,22 +827,46 @@ func prepareUploadData(data []byte, option *UploadOption) (prepared *preparedUpl
 			return nil, fmt.Errorf("encrypt input: %w", err)
 		}
 	}
-	prepared.contentCrc32c = uploadContentCrc32c(option, prepared, clearData)
+	prepared.contentCrc32c = uploadContentCrc32c(option, prepared, clearCrc)
 	return prepared, nil
+}
+
+// contentDigest takes the length and checksum of what is written to it.
+type contentDigest struct {
+	size int
+	crc  needle.CRC
+}
+
+func (d *contentDigest) Write(p []byte) (int, error) {
+	d.size += len(p)
+	d.crc = d.crc.Update(p)
+	return len(p), nil
+}
+
+// digestGzipped digests what data expands to, up to the uint32 that holds a
+// chunk's size.
+func digestGzipped(data []byte) (digest contentDigest, err error) {
+	gz, err := util.NewGzipReader(bytes.NewReader(data), math.MaxUint32)
+	if err != nil {
+		return digest, err
+	}
+	defer gz.Close()
+	_, err = io.Copy(&digest, gz)
+	return digest, err
 }
 
 // uploadContentCrc32c is the needle.ContentCrc32cHeader for a prepared upload:
 // the checksum of the bytes the volume server checks, which are the clear data
 // it gunzips the body to, or the ciphertext, which it never sees as gzip. A
 // replica forward has no clear data and carries the primary's checked value.
-func uploadContentCrc32c(option *UploadOption, prepared *preparedUpload, clearData []byte) string {
+func uploadContentCrc32c(option *UploadOption, prepared *preparedUpload, clearCrc func() needle.CRC) string {
 	switch {
 	case option.IsReplication:
 		return option.ContentCrc32c
 	case prepared.cipherKey != nil:
 		return needle.ContentCrc32c(prepared.data)
 	default:
-		return needle.ContentCrc32c(clearData)
+		return needle.EncodeContentCrc32c(clearCrc())
 	}
 }
 

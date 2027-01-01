@@ -15,12 +15,15 @@ var (
 	ErrUserNotFound           = errors.New("user not found")
 	ErrUserAlreadyExists      = errors.New("user already exists")
 	ErrAccessKeyNotFound      = errors.New("access key not found")
+	ErrAccessKeyInUse         = errors.New("access key id is already in use")
 	ErrServiceAccountNotFound = errors.New("service account not found")
 	ErrPolicyNotFound         = errors.New("policy not found")
+	ErrPolicyAlreadyExists    = errors.New("policy already exists")
 	ErrPolicyAlreadyAttached  = errors.New("policy already attached")
 	ErrPolicyNotAttached      = errors.New("policy not attached to user")
 	ErrGroupNotFound          = errors.New("group not found")
 	ErrGroupAlreadyExists     = errors.New("group already exists")
+	ErrGroupPolicyNotKept     = errors.New("the credential store does not keep inline policies of groups. A managed policy can be attached to the group instead")
 	ErrGroupNotEmpty          = errors.New("group is not empty")
 	ErrUserNotInGroup         = errors.New("user is not a member of the group")
 	ErrInvalidName            = errors.New("invalid name")
@@ -146,6 +149,7 @@ type UserCredentials struct {
 // PolicyManager interface for managing IAM policies
 type PolicyManager interface {
 	GetPolicies(ctx context.Context) (map[string]policy_engine.PolicyDocument, error)
+	// CreatePolicy answers ErrPolicyAlreadyExists, and changes nothing, if there is one of the name.
 	CreatePolicy(ctx context.Context, name string, document policy_engine.PolicyDocument) error
 	UpdatePolicy(ctx context.Context, name string, document policy_engine.PolicyDocument) error
 	DeletePolicy(ctx context.Context, name string) error
@@ -187,7 +191,8 @@ type PolicyDetails struct {
 // managed policies. A policy keeps them when its document is replaced, and they go with it when
 // it is deleted.
 type PolicyDetailsStore interface {
-	// CreatePolicyWithDetails stores a policy together with its details.
+	// CreatePolicyWithDetails stores a policy together with its details. It answers
+	// ErrPolicyAlreadyExists if there is one of the name, which stays as it is.
 	CreatePolicyWithDetails(ctx context.Context, name string, document policy_engine.PolicyDocument, details PolicyDetails) error
 	// GetPolicyDetails answers ErrPolicyNotFound if there is no such policy.
 	GetPolicyDetails(ctx context.Context, name string) (PolicyDetails, error)

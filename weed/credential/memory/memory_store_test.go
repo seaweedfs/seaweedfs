@@ -8,6 +8,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestMemoryStore(t *testing.T) {
@@ -380,8 +381,8 @@ func TestMemoryStoreServiceAccountByAccessKey(t *testing.T) {
 }
 
 // TestMemoryStoreUpdateUserRename: UpdateUser with an identity whose Name
-// differs from the key must re-key the record, the way filer_etc does
-// (delete old, save new). The IAM rename path relies on this.
+// differs from the key must re-key the record, the way filer_etc does.
+// The IAM rename path relies on this.
 func TestMemoryStoreUpdateUserRename(t *testing.T) {
 	store := &MemoryStore{}
 	if err := store.Initialize(util.GetViper(), "credential."); err != nil {
@@ -473,5 +474,24 @@ func TestCreateAccessKeyKeepsStatus(t *testing.T) {
 	user, err := store.GetUser(ctx, "alice")
 	if err != nil || len(user.Credentials) != 1 || user.Credentials[0].Status != "Inactive" {
 		t.Fatalf("stored keys %v, %v", user.GetCredentials(), err)
+	}
+}
+
+func TestMemoryStoreLoadsServiceAccounts(t *testing.T) {
+	ctx := context.Background()
+	store := &MemoryStore{}
+	if err := store.Initialize(nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	sa := &iam_pb.ServiceAccount{Id: "sa:alice:1", ParentUser: "alice", Credential: &iam_pb.Credential{AccessKey: "SAKEY"}}
+	if err := store.CreateServiceAccount(ctx, sa); err != nil {
+		t.Fatal(err)
+	}
+	config, err := store.LoadConfiguration(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(config.ServiceAccounts) != 1 || !proto.Equal(config.ServiceAccounts[0], sa) {
+		t.Errorf("loaded service accounts %v, want %v", config.ServiceAccounts, sa)
 	}
 }

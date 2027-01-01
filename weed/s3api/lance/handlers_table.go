@@ -3,6 +3,7 @@ package lance
 import (
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -107,6 +108,7 @@ func (s *Server) lanceTableIDs(r *http.Request, bucket string, summaries []s3tab
 // handleDeclareTable records a table that does not exist on storage yet. This
 // is what a Lance client calls on CREATE TABLE, before it writes any data.
 func (s *Server) handleDeclareTable(w http.ResponseWriter, r *http.Request) {
+	r = s3tables.WithObjectReader(r, s.authenticator)
 	id, _, ok := routeIdentifier(w, r)
 	if !ok {
 		return
@@ -342,6 +344,7 @@ func (s *Server) handleTableExists(w http.ResponseWriter, r *http.Request) {
 
 // handleRegisterTable points a table name at an existing dataset.
 func (s *Server) handleRegisterTable(w http.ResponseWriter, r *http.Request) {
+	r = s3tables.WithObjectReader(r, s.authenticator)
 	id, _, ok := routeIdentifier(w, r)
 	if !ok {
 		return
@@ -424,9 +427,8 @@ func (s *Server) handleRegisterTable(w http.ResponseWriter, r *http.Request) {
 		}
 		if recordErr != nil {
 			// a register of a new name needs an existing dataset; authorize before probing the location
-			if _, authErr := s.manager(r).AuthorizeCreateTable(r.Context(), s.filerClient, &s3tables.CreateTableRequest{
-				TableBucketARN: bucketARN(bucket), Namespace: ns, Name: name, Format: s3tables.FormatLance,
-				MetadataLocation: location,
+			if authErr := s.manager(r).AuthorizeRegisterTable(r.Context(), s.filerClient, &s3tables.CreateTableRequest{
+				TableBucketARN: bucketARN(bucket), Namespace: ns, Name: name, Format: s3tables.FormatLance, MetadataLocation: location,
 			}, s3_constants.GetIdentityNameFromContext(r)); authErr != nil {
 				writeStorageError(w, r, authErr)
 				return
@@ -659,6 +661,7 @@ func (s *Server) loadLanceTableVia(r *http.Request, exec func(*http.Request, str
 	if err := exec(r, "GetTable", req, &resp); err != nil {
 		return nil, err
 	}
+	vendingFor(r, bucket, ns, name, resp.CreatedAt)
 	if resp.Format != s3tables.FormatLance {
 		return nil, &s3tables.S3TablesError{
 			Type:    s3tables.ErrCodeNoSuchTable,
@@ -685,15 +688,23 @@ func (s *Server) createTable(r *http.Request, bucket string, ns []string, name, 
 		// is the dataset root itself.
 		MetadataLocation: location,
 	}
+	vending := r
 	r = r.WithContext(s3tables.WithCatalogAssignedLocation(r.Context()))
 	var resp s3tables.CreateTableResponse
 	if err := s.execute(r, "CreateTable", req, &resp); err != nil {
 		return "", false, err
 	}
+	vendingFor(vending, bucket, ns, name, resp.CreatedAt)
 	if resp.MetadataLocation == "" {
 		return tableLocation(bucket, ns, name), resp.Created, nil
 	}
 	return resp.MetadataLocation, resp.Created, nil
+}
+
+// vendingFor tells the credentials of the request which table they are for: the
+// one it loaded or created last.
+func vendingFor(r *http.Request, bucket string, ns []string, name string, createdAt time.Time) {
+	*r = *r.WithContext(s3tables.WithVendedRecord(r.Context(), bucket, ns, name, createdAt, ""))
 }
 
 // repointTable moves an existing entry to another dataset location without

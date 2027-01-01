@@ -45,6 +45,22 @@ const UPLOAD_BODY_OVERHEAD: usize = 16 * 1024 * 1024; // 16 MiB
 /// the server; legitimate large objects are read via client-side chunk fetches.
 const MAX_EXPANSION_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 
+/// Upper bound on the bytes one request reads and copies to expand a chunk
+/// manifest, whose entries may name a large needle any number of times. The
+/// largest range that is served copies `MAX_EXPANSION_BYTES`, and reads that and
+/// the rest of the chunks at its two ends.
+#[cfg(not(test))]
+const MAX_MANIFEST_WORK_BYTES: u64 = 4 * MAX_EXPANSION_BYTES;
+#[cfg(test)]
+const MAX_MANIFEST_WORK_BYTES: u64 = 16 * 1024 * 1024;
+
+/// What the smallest chunk read counts towards `MAX_MANIFEST_WORK_BYTES`.
+const MIN_CHUNK_READ_WORK: u64 = 4096;
+
+/// Upper bound on the chunks of a manifest times the ranges of a request, as
+/// each chunk is compared with each range.
+const MAX_MANIFEST_RANGE_CHECKS: usize = 1 << 24;
+
 /// Why `maybe_decompress_gzip` failed, so callers can distinguish a recoverable
 /// "not valid gzip, use the raw bytes" from "the bomb cap was hit, reject it".
 #[derive(Debug)]
@@ -592,7 +608,7 @@ fn decode_path(path: &str) -> Option<String> {
 /// - `/vid/fid/filename.ext` (Go case 3): the filename carries the extension
 ///   and the fid is left intact.
 /// - `/vid/fid.ext` (Go case 2): the extension is split off the fid.
-/// - `/vid,fid.ext` (Go's default): the last path segment is split on its last
+/// - `/vid,fid.ext` (Go's default): the last path segment is split on its first
 ///   comma, then on its last dot.
 ///
 /// The leading slash is optional, so chunk manifest entries ("3,01637037d6")
@@ -627,13 +643,12 @@ pub(crate) fn parse_needle_path(path: &str) -> Option<NeedlePath<'_>> {
             })
         }
         _ => {
-            // Go looks only after the last slash, so a deeper path has no
-            // comma to find and falls out as invalid.
+            // Go looks only after the last slash.
             let segment = trimmed.rsplit_once('/').map_or(trimmed, |(_, last)| last);
-            let comma = segment.rfind(',')?;
-            let (fid, ext) = split_extension(&segment[comma + 1..]);
+            let (vid, fid) = segment.split_once(',')?;
+            let (fid, ext) = split_extension(fid);
             Some(NeedlePath {
-                vid: &segment[..comma],
+                vid,
                 fid,
                 ext,
                 filename: None,
@@ -2064,7 +2079,7 @@ async fn read_and_respond(
     let plan = if has_ec_volume && !has_volume {
         read_ec_shard_needle(&state, vid, needle_id, cookie).await
     } else {
-        read_volume_needle(
+        let plan = read_volume_needle(
             &state,
             vid,
             needle_id,
@@ -2073,7 +2088,31 @@ async fn read_and_respond(
             request_kind,
             reservation,
         )
-        .await
+        .await;
+        match plan {
+            ControlFlow::Continue(plan) => ControlFlow::Continue(plan),
+            ControlFlow::Break(Some(resp)) => ControlFlow::Break(resp),
+            // ec.encode leaves the shards here or on other servers.
+            ControlFlow::Break(None) => {
+                // A disk that refuses a read drops its reservation.
+                if reserved && reservation.is_none() {
+                    track_download = true;
+                }
+                let has_ec_volume = state.store.read().unwrap().has_ec_volume(vid);
+                if !has_ec_volume {
+                    return proxy_missing_volume(
+                        &state,
+                        request.uri(),
+                        request.headers(),
+                        &raw_path,
+                        vid,
+                        &method,
+                    )
+                    .await;
+                }
+                read_ec_shard_needle(&state, vid, needle_id, cookie).await
+            }
+        }
     };
     let ReadPlan {
         needle: n,
@@ -2565,7 +2604,7 @@ async fn read_volume_needle(
     read_deleted: bool,
     request_kind: SourceReadRequest,
     reservation: &mut Option<DownloadReservation>,
-) -> ControlFlow<Response, ReadPlan> {
+) -> ControlFlow<Option<Response>, ReadPlan> {
     let has_range = request_kind.has_range;
     let is_head = request_kind.is_head;
 
@@ -2592,21 +2631,22 @@ async fn read_volume_needle(
     let (n, stream_info) = match read {
         Ok(Ok(Some(found))) => found,
         // Cookie mismatch
-        Ok(Ok(None)) => return ControlFlow::Break(read_not_found()),
+        Ok(Ok(None)) => return ControlFlow::Break(Some(read_not_found())),
+        Ok(Err(_)) | Err(_) if !state.store.read().unwrap().has_volume(vid) => {
+            return ControlFlow::Break(None);
+        }
         Ok(Err(crate::storage::volume::VolumeError::NotFound)) => {
-            // the volume can have left after the read was let in
-            let is_here = state.store.read().unwrap().has_volume(vid);
-            return ControlFlow::Break(if is_here {
-                read_invalid_needle()
-            } else {
-                read_volume_not_local()
-            });
+            return ControlFlow::Break(Some(read_invalid_needle()));
         }
         Ok(Err(crate::storage::volume::VolumeError::Deleted)) => {
-            return ControlFlow::Break(read_not_found());
+            return ControlFlow::Break(Some(read_not_found()));
         }
-        Ok(Err(e)) => return ControlFlow::Break(read_internal_error(format!("read error: {}", e))),
-        Err(e) => return ControlFlow::Break(read_internal_error(format!("read error: {}", e))),
+        Ok(Err(e)) => {
+            return ControlFlow::Break(Some(read_internal_error(format!("read error: {}", e))));
+        }
+        Err(e) => {
+            return ControlFlow::Break(Some(read_internal_error(format!("read error: {}", e))));
+        }
     };
 
     // Stream info is only returned for a reply served from the data file.
@@ -2749,6 +2789,37 @@ fn split_etag_list(header: &str) -> Vec<&str> {
     tags
 }
 
+/// Whether a pair, named without `Seaweed-`, would frame the reply or control
+/// its connection. Such a pair is neither stored nor returned.
+fn is_framing_pair(name: &str) -> bool {
+    static NAMES: std::sync::LazyLock<std::collections::HashSet<String>> =
+        std::sync::LazyLock::new(|| {
+            hop_by_hop_names(
+                &HeaderMap::new(),
+                &["content-length", "content-range", "transfer-encoding"],
+            )
+        });
+    NAMES.contains(&name.to_ascii_lowercase())
+}
+
+fn insert_pair_headers(n: &Needle, response_headers: &mut HeaderMap) {
+    if n.has_pairs()
+        && !n.pairs.is_empty()
+        && let Ok(pair_map) =
+            serde_json::from_slice::<std::collections::HashMap<String, String>>(&n.pairs)
+    {
+        for (k, v) in &pair_map {
+            if let (Ok(hname), Ok(hval)) = (
+                axum::http::HeaderName::from_bytes(k.as_bytes()),
+                axum::http::HeaderValue::from_str(v),
+            ) && !is_framing_pair(hname.as_str())
+            {
+                response_headers.insert(hname, hval);
+            }
+        }
+    }
+}
+
 /// The 200 reply headers, and the extension, which falls back to the stored name's.
 fn read_response_headers(
     n: &Needle,
@@ -2762,20 +2833,7 @@ fn read_response_headers(
     response_headers.insert(header::ETAG, etag.parse().unwrap());
 
     // H1: Emit pairs as response headers
-    if n.has_pairs()
-        && !n.pairs.is_empty()
-        && let Ok(pair_map) =
-            serde_json::from_slice::<std::collections::HashMap<String, String>>(&n.pairs)
-    {
-        for (k, v) in &pair_map {
-            if let (Ok(hname), Ok(hval)) = (
-                axum::http::HeaderName::from_bytes(k.as_bytes()),
-                axum::http::HeaderValue::from_str(v),
-            ) {
-                response_headers.insert(hname, hval);
-            }
-        }
-    }
+    insert_pair_headers(n, &mut response_headers);
 
     // H8: Use needle stored name when URL path has no filename (only vid,fid)
     let mut filename = extract_filename_from_path(path);
@@ -3610,22 +3668,7 @@ fn is_image_crop_ext(ext: &str) -> bool {
 }
 
 fn extract_extension_from_path(path: &str) -> String {
-    let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
-    if parts.len() >= 3 {
-        // 3-segment path: /vid/fid/filename.ext
-        let filename = parts[2];
-        if let Some(dot_pos) = filename.rfind('.') {
-            return filename[dot_pos..].to_lowercase();
-        }
-    } else if !parts.is_empty() {
-        // 2-segment path: /vid,fid.ext or /vid/fid.ext
-        // Go's parseURLPath extracts ext from the full path for all formats
-        let last = parts[parts.len() - 1];
-        if let Some(dot_pos) = last.rfind('.') {
-            return last[dot_pos..].to_lowercase();
-        }
-    }
-    String::new()
+    parse_needle_path(path).map_or_else(String::new, |parsed| parsed.ext.to_lowercase())
 }
 
 fn maybe_resize_image(data: &[u8], ext: &str, query: &ReadQueryParams) -> Vec<u8> {
@@ -4892,7 +4935,10 @@ async fn store_upload(
         .iter()
         .filter_map(|(k, v)| {
             let key = k.as_str();
-            if key.len() > 8 && key[..8].eq_ignore_ascii_case("seaweed-") {
+            if key.len() > 8
+                && key[..8].eq_ignore_ascii_case("seaweed-")
+                && !is_framing_pair(&key[8..])
+            {
                 if let Ok(val) = v.to_str() {
                     // Store with the prefix stripped and Title-Cased (matching Go's trimmedPairMap)
                     Some((to_title_case(&key[8..]), val.to_string()))
@@ -6295,20 +6341,7 @@ fn chunk_manifest_response_headers(
         response_headers.insert(header::LAST_MODIFIED, hval);
     }
 
-    if n.has_pairs()
-        && !n.pairs.is_empty()
-        && let Ok(pair_map) =
-            serde_json::from_slice::<std::collections::HashMap<String, String>>(&n.pairs)
-    {
-        for (k, v) in &pair_map {
-            if let (Ok(hname), Ok(hval)) = (
-                axum::http::HeaderName::from_bytes(k.as_bytes()),
-                axum::http::HeaderValue::from_str(v),
-            ) {
-                response_headers.insert(hname, hval);
-            }
-        }
-    }
+    insert_pair_headers(n, &mut response_headers);
 
     if let Some(ref cc) = query.response_cache_control
         && let Ok(hval) = cc.parse()
@@ -6366,27 +6399,33 @@ async fn try_expand_chunk_manifest(
     method: &Method,
     track_download: bool,
 ) -> Option<ControlFlow<Response, (Vec<u8>, HeaderMap)>> {
-    let data = if n.is_compressed() {
-        match maybe_decompress_gzip(&n.data) {
-            Ok(d) => d,
-            Err(GunzipError::TooLarge) => {
-                return Some(ControlFlow::Break(
-                    (
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        "compressed manifest exceeds decompression limit",
-                    )
-                        .into_response(),
-                ));
-            }
-            Err(GunzipError::Decode) => return None,
+    let (data, compressed) = (n.data.clone(), n.is_compressed());
+    let parsed = disk_io::run(None, move || {
+        let data = if compressed {
+            maybe_decompress_gzip(&data)?
+        } else {
+            data
+        };
+        serde_json::from_slice::<ChunkManifest>(&data).map_err(|_| GunzipError::Decode)
+    })
+    .await;
+    let manifest = match parsed {
+        Ok(Ok(m)) => m,
+        Ok(Err(GunzipError::TooLarge)) => {
+            return Some(ControlFlow::Break(
+                (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "compressed manifest exceeds decompression limit",
+                )
+                    .into_response(),
+            ));
         }
-    } else {
-        n.data.clone()
-    };
-
-    let manifest: ChunkManifest = match serde_json::from_slice(&data) {
-        Ok(m) => m,
-        Err(_) => return None,
+        Ok(Err(GunzipError::Decode)) => return None,
+        Err(e) => {
+            return Some(ControlFlow::Break(read_internal_error(format!(
+                "read manifest: {e}"
+            ))));
+        }
     };
 
     if let Some(flow) = reject_bad_chunks(&manifest.chunks) {
@@ -6438,6 +6477,9 @@ async fn try_expand_chunk_manifest(
                 if covered > 0 && exceeds_expansion_limit(covered as u64) {
                     return Some(manifest_too_large());
                 }
+                if manifest.chunks.len().saturating_mul(ranges.len()) > MAX_MANIFEST_RANGE_CHECKS {
+                    return Some(manifest_too_large());
+                }
                 if buffered_span_exceeds_limit(&manifest.chunks, sum, ranges) {
                     return Some(manifest_too_large());
                 }
@@ -6460,8 +6502,13 @@ async fn try_expand_chunk_manifest(
     }
 
     let size = sum as usize;
-    type Parts = HashMap<(usize, usize), Vec<(usize, Vec<u8>)>>;
-    let mut parts: Parts = HashMap::new();
+    // The bytes of each range, which later chunks overwrite as in `result`.
+    let mut parts: HashMap<(usize, usize), Vec<u8>> = HashMap::new();
+    let mut work: u64 = 0;
+    let mut exceeds_work = |bytes: u64| {
+        work += bytes;
+        work > MAX_MANIFEST_WORK_BYTES
+    };
     let mut result = if wanted.is_some() {
         Vec::new()
     } else {
@@ -6487,6 +6534,9 @@ async fn try_expand_chunk_manifest(
                 ));
             }
         };
+        if exceeds_work(fetched.read.max(MIN_CHUNK_READ_WORK)) {
+            return Some(manifest_too_large());
+        }
         let offset = chunk.offset as usize;
         let file_lo = offset + fetched.origin;
         if file_lo >= size {
@@ -6510,31 +6560,26 @@ async fn try_expand_chunk_manifest(
                 let lo = rs.max(file_lo);
                 let hi = re.min(file_hi);
                 if lo < hi {
-                    parts
-                        .entry(key(r))
-                        .or_default()
-                        .push((lo, fetched.data[lo - file_lo..hi - file_lo].to_vec()));
+                    if exceeds_work((hi - lo) as u64) {
+                        return Some(manifest_too_large());
+                    }
+                    parts.entry(key(r)).or_insert_with(|| vec![0; re - rs])[lo - rs..hi - rs]
+                        .copy_from_slice(&fetched.data[lo - file_lo..hi - file_lo]);
                 }
             }
         } else {
+            if exceeds_work(copy_len as u64) {
+                return Some(manifest_too_large());
+            }
             result[file_lo..file_lo + copy_len].copy_from_slice(&fetched.data[..copy_len]);
         }
     }
 
     if let Some((range, _)) = wanted {
         response_headers.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
-        let read = |buf: &mut Vec<u8>, start: usize, end: usize| {
-            let base = buf.len();
-            buf.resize(base + end - start, 0);
-            if let Some(range_parts) = parts.get(&(start, end)) {
-                for (offset, data) in range_parts {
-                    let (lo, hi) = (start.max(*offset), end.min(offset + data.len()));
-                    if lo < hi {
-                        buf[base + lo - start..base + hi - start]
-                            .copy_from_slice(&data[lo - offset..hi - offset]);
-                    }
-                }
-            }
+        let read = |buf: &mut Vec<u8>, start: usize, end: usize| match parts.get(&(start, end)) {
+            Some(data) => buf.extend_from_slice(data),
+            None => buf.resize(buf.len() + end - start, 0),
         };
         return Some(ControlFlow::Break(handle_range_request_with(
             range,
@@ -6566,6 +6611,8 @@ struct ChunkBytes {
     /// Chunk offset of `data[0]`.
     origin: usize,
     data: Vec<u8>,
+    /// The bytes read or decompressed for `data`, which can be far more.
+    read: u64,
 }
 
 fn chunk_window(offset: i64, size: i64, sum: i64) -> Option<i64> {
@@ -6695,26 +6742,27 @@ async fn read_chunk_needle(
 
     match placement {
         Placement::Local(vol) => {
-            let mut n = Needle {
-                id: nid,
-                cookie,
-                ..Needle::default()
-            };
-            vol.read_needle(&mut n)
-                .map_err(|e| format!("{}", e))
-                .and_then(|_| cookie_checked_chunk(n, cookie))
-                .map(|data| {
-                    // The Go server fetches every chunk with an HTTP GET, which
-                    // counts as a client read of the chunk's volume.
-                    vol.note_client_read();
-                    ChunkBytes { origin: 0, data }
-                })
+            let volume = vol.clone();
+            let n = disk_io::run(vol.disk(), move || {
+                let mut n = Needle {
+                    id: nid,
+                    cookie,
+                    ..Needle::default()
+                };
+                volume.read_needle(&mut n).map(|_| n)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+            let chunk = cookie_checked_chunk(n, cookie).await?;
+            // The Go server fetches every chunk with an HTTP GET, which
+            // counts as a client read of the chunk's volume.
+            vol.note_client_read();
+            Ok(chunk)
         }
         Placement::Ec => {
             match crate::server::store_ec::read_ec_shard_needle_distributed(state, vid, nid).await {
-                Ok(Some(n)) => {
-                    cookie_checked_chunk(n, cookie).map(|data| ChunkBytes { origin: 0, data })
-                }
+                Ok(Some(n)) => cookie_checked_chunk(n, cookie).await,
                 Ok(None) => Err("not found".to_string()),
                 Err(e) => Err(format!("{}", e)),
             }
@@ -6729,28 +6777,42 @@ async fn read_chunk_needle(
 /// Validate a locally-read chunk's cookie against the one in its fid, then return
 /// its content bytes. The main GET paths check the cookie after a read; a chunk
 /// read must do the same so a stale/guessed id can't serve another needle's data.
-fn cookie_checked_chunk(n: Needle, cookie: Cookie) -> Result<Vec<u8>, String> {
+async fn cookie_checked_chunk(n: Needle, cookie: Cookie) -> Result<ChunkBytes, String> {
     if n.cookie != cookie {
         return Err("not found".to_string());
     }
-    decompress_chunk(n)
+    if !n.is_compressed() {
+        return decompress_chunk(n);
+    }
+    disk_io::run(None, move || decompress_chunk(n))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// Return a needle's content bytes, decompressing gzip payloads the way the read
 /// handler does for a client that did not ask for gzip.
-fn decompress_chunk(n: Needle) -> Result<Vec<u8>, String> {
-    if n.is_compressed() {
-        match maybe_decompress_gzip(&n.data) {
-            Ok(d) => Ok(d),
+fn decompress_chunk(n: Needle) -> Result<ChunkBytes, String> {
+    let compressed = n.is_compressed();
+    let mut data = n.data;
+    let mut read = data.len();
+    if compressed {
+        let mut decompressed = Vec::new();
+        let gunzipped = gunzip_to(&data, &mut decompressed);
+        read = read.max(decompressed.len());
+        match gunzipped {
+            Ok(()) => data = decompressed,
             Err(GunzipError::TooLarge) => {
-                Err("compressed chunk exceeds decompression limit".to_string())
+                return Err("compressed chunk exceeds decompression limit".to_string());
             }
             // Not valid gzip; keep the raw bytes, matching the prior fallback.
-            Err(GunzipError::Decode) => Ok(n.data),
+            Err(GunzipError::Decode) => {}
         }
-    } else {
-        Ok(n.data)
     }
+    Ok(ChunkBytes {
+        origin: 0,
+        data,
+        read: read as u64,
+    })
 }
 
 /// Fetch a chunk that is not hosted locally from a peer volume server. The peer
@@ -6834,7 +6896,10 @@ async fn read_remote_chunk_needle(
                     continue;
                 }
                 match read_limited_body(&mut resp, cap).await {
-                    Ok(data) => return Ok(ChunkBytes { origin, data }),
+                    Ok(data) => {
+                        let read = data.len() as u64;
+                        return Ok(ChunkBytes { origin, data, read });
+                    }
                     Err(e) => last_err = format!("read body from {url}: {e}"),
                 }
             }
@@ -8042,6 +8107,10 @@ pub(crate) mod tests {
             ("/3,01637037d6.jpg", "3", "01637037d6", ".jpg", None),
             ("/3,01637037d6_1", "3", "01637037d6_1", "", None),
             ("/3,01637037d6_1.jpg", "3", "01637037d6_1", ".jpg", None),
+            ("/3,01637037d6.tar,gz", "3", "01637037d6", ".tar,gz", None),
+            ("/a/b/c/3,01637037d6", "3", "01637037d6", "", None),
+            ("/a/b/c/3,01637037d6.jpg", "3", "01637037d6", ".jpg", None),
+            ("/a/b/c.jpg/3,01637037d6.tar,gz", "3", "01637037d6", ".tar,gz", None),
             // "vid/fid" — Go's case 2.
             ("/3/01637037d6", "3", "01637037d6", "", None),
             ("/3/01637037d6.jpg", "3", "01637037d6", ".jpg", None),
@@ -8127,6 +8196,7 @@ pub(crate) mod tests {
                 "path {}",
                 unrooted
             );
+            assert_eq!(extract_extension_from_path(path), ext, "path {}", path);
         }
     }
 
@@ -9366,20 +9436,40 @@ pub(crate) mod tests {
         let request_kind =
             parse_read_request("/1,77", false, &ReadQueryParams::default(), &Method::GET).1;
         let (here, gone) = (VolumeId(1), VolumeId(9));
-        let answers = [
-            read_volume_needle(&state, here, needle_id, cookie, false, request_kind, &mut None)
-                .await,
-            read_volume_needle(&state, gone, needle_id, cookie, false, request_kind, &mut None)
-                .await,
-            read_ec_shard_needle(&state, gone, needle_id, cookie).await,
-        ];
-        for (answer, marked) in answers.into_iter().zip([false, true, true]) {
-            let ControlFlow::Break(resp) = answer else {
-                panic!("read a file that is not there");
-            };
-            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-            assert_eq!(resp.headers().contains_key(VOLUME_NOT_LOCAL), marked);
-        }
+        let ControlFlow::Break(Some(resp)) = read_volume_needle(
+            &state,
+            here,
+            needle_id,
+            cookie,
+            false,
+            request_kind,
+            &mut None,
+        )
+        .await
+        else {
+            panic!("a missing file must be answered as one");
+        };
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert!(!resp.headers().contains_key(VOLUME_NOT_LOCAL));
+
+        let left = read_volume_needle(
+            &state,
+            gone,
+            needle_id,
+            cookie,
+            false,
+            request_kind,
+            &mut None,
+        )
+        .await;
+        assert!(matches!(left, ControlFlow::Break(None)));
+
+        let ControlFlow::Break(resp) = read_ec_shard_needle(&state, gone, needle_id, cookie).await
+        else {
+            panic!("read a file that is not there");
+        };
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert!(resp.headers().contains_key(VOLUME_NOT_LOCAL));
     }
 
     #[tokio::test(start_paused = true)]
@@ -12074,6 +12164,133 @@ pub(crate) mod tests {
         assert_eq!(state.inflight_download_bytes.load(Ordering::Relaxed), 0);
     }
 
+    /// A volume can be deleted while a read of it waits for budget, as
+    /// ec.encode does once the shards are in place. The file is then in the
+    /// shards, or on another server.
+    #[tokio::test]
+    async fn download_goes_on_when_its_volume_leaves() {
+        use crate::storage::erasure_coding::ec_encoder::write_ec_files;
+        const ID: u64 = 0x6e7b_0013;
+        let data = vec![b'z'; 1000];
+        for encoded in [true, false] {
+            let peer_tmp = tempfile::TempDir::new().unwrap();
+            let peer = volume_test_state(&peer_tmp);
+            put_test_needle(&peer, ID, &data);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let peer_addr = listener.local_addr().unwrap();
+            let peer_server = tokio::spawn(async move {
+                let router = super::super::volume_server::build_public_router(peer);
+                axum::serve(listener, router).await.unwrap();
+            });
+
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut state = volume_test_state(&tmp);
+            let path = put_test_needle(&state, ID, &data);
+            let size = reserved_download_size(&state, ID);
+            set_download_limit(&mut state, size, std::time::Duration::from_secs(5));
+            {
+                let s = Arc::get_mut(&mut state).unwrap();
+                s.self_url = "127.0.0.1:8080".to_string();
+                s.read_mode = ReadMode::Proxy;
+            }
+            *state.current_master_url.write().await = spawn_replica_master(peer_addr).await;
+
+            let first = start_get(&state, &path).await;
+            assert_eq!(first.status(), StatusCode::OK);
+            let second = tokio::spawn({
+                let state = state.clone();
+                async move { send_read(&state, Method::GET, &path, None).await }
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            assert!(!second.is_finished(), "answered while the budget was full");
+
+            if encoded {
+                test_volume(&state).sync_to_disk().unwrap();
+                let dir = tmp.path().to_str().unwrap();
+                write_ec_files(dir, dir, "", VolumeId(1), 10, 4).unwrap();
+            }
+            {
+                let mut store = state.store.write().unwrap();
+                if encoded {
+                    let shards: Vec<_> = (0..14).collect();
+                    store.mount_ec_shards(VolumeId(1), "", &shards).unwrap();
+                }
+                store
+                    .delete_volume(VolumeId(1), false, false, false)
+                    .unwrap();
+            }
+            drop(first);
+            let (status, _, body) = second.await.unwrap();
+            assert_eq!(status, StatusCode::OK, "encoded: {encoded}");
+            assert_eq!(body, data, "encoded: {encoded}");
+            assert_eq!(state.inflight_download_bytes.load(Ordering::Relaxed), 0);
+            peer_server.abort();
+        }
+    }
+
+    /// A disk that hangs refuses the read, and the volume leaves meanwhile. The
+    /// reply from the shards on another disk is counted all the same.
+    #[tokio::test(start_paused = true)]
+    async fn download_is_counted_when_its_disk_hangs_and_its_volume_leaves() {
+        use crate::storage::erasure_coding::ec_encoder::write_ec_files;
+        const ID: u64 = 0x6e7b_0014;
+        const SOON: std::time::Duration = std::time::Duration::from_millis(10);
+        let data = vec![b'z'; 1000];
+        let (tmp, other) = (
+            tempfile::TempDir::new().unwrap(),
+            tempfile::TempDir::new().unwrap(),
+        );
+        let (dir, other) = (tmp.path().to_str().unwrap(), other.path().to_str().unwrap());
+        let mut state = volume_test_state(&tmp);
+        let path = put_test_needle(&state, ID, &data);
+        let size = reserved_download_size(&state, ID);
+        set_download_limit(&mut state, size, std::time::Duration::from_secs(3600));
+        test_volume(&state).sync_to_disk().unwrap();
+        write_ec_files(dir, dir, "", VolumeId(1), 10, 4).unwrap();
+        for file in std::fs::read_dir(dir).unwrap() {
+            let name = file.unwrap().file_name().into_string().unwrap();
+            if name.starts_with("1.ec") {
+                std::fs::rename(format!("{dir}/{name}"), format!("{other}/{name}")).unwrap();
+            }
+        }
+        let free = crate::config::MinFreeSpace::Percent(1.0);
+        state
+            .store
+            .write()
+            .unwrap()
+            .add_location(other, other, 1, DiskType::HardDrive, free, Vec::new())
+            .unwrap();
+
+        let first = start_get(&state, &path).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let second = tokio::spawn({
+            let state = state.clone();
+            async move { start_get(&state, &path).await }
+        });
+        tokio::time::sleep(SOON).await;
+        let _places = DiskQueue::of(dir).hang_for_test();
+        drop(first);
+        tokio::time::sleep(SOON).await;
+        assert!(!second.is_finished(), "the disk does not hang");
+        {
+            let mut store = state.store.write().unwrap();
+            let shards: Vec<_> = (0..14).collect();
+            store.mount_ec_shards(VolumeId(1), "", &shards).unwrap();
+            store
+                .delete_volume(VolumeId(1), false, false, false)
+                .unwrap();
+        }
+        let second = second.await.unwrap();
+        assert_eq!(second.status(), StatusCode::OK);
+        let in_flight = || state.inflight_download_bytes.load(Ordering::Relaxed);
+        assert_eq!(in_flight(), data.len() as i64, "while the reply is sent");
+        let body = axum::body::to_bytes(second.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(body, data);
+        assert_eq!(in_flight(), 0);
+    }
+
     /// A streamed read counts what it reserved once, and holds it until its
     /// body has been sent.
     #[tokio::test]
@@ -13873,6 +14090,111 @@ pub(crate) mod tests {
         assert_eq!(fetched(), [0, 0, 0]);
     }
 
+    /// What a manifest's chunks really hold counts, not the sizes it declares,
+    /// each time an entry names them.
+    #[tokio::test]
+    async fn test_chunk_manifest_work_is_bounded() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let zeros = vec![0u8; 4 * 1024 * 1024];
+        let gz = try_gzip_data(&zeros).unwrap();
+        let mut bad = gz.clone();
+        let crc = bad.len() - 8;
+        bad[crc] ^= 1;
+        let gzipped = |id, data: &[u8]| {
+            put_test_needle_with(&state, id, data, |n| n.set_is_compressed())
+        };
+        let good = gzipped(0x6e7a_0921, &gz);
+        let bad = gzipped(0x6e7a_0922, &bad);
+        let manifest = |id, fid: &str, sizes: &[usize]| {
+            let entry = |size| format!(r#"{{"fid":"{}","offset":0,"size":{size}}}"#, &fid[1..]);
+            let entries: Vec<String> = sizes.iter().map(entry).collect();
+            let json = format!(r#"{{"chunks":[{}]}}"#, entries.join(","));
+            put_manifest(&state, id, &json)
+        };
+        let get = async |path: &str, range: Option<&[u8]>| {
+            let (status, _, body) = send_read(&state, Method::GET, path, range).await;
+            (status, body.len())
+        };
+        let too_large = (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "chunk manifest exceeds expansion limit".len(),
+        );
+
+        let few = manifest(0x6e7a_0923, &good, &[1; 3]);
+        assert_eq!(get(&few, None).await, (StatusCode::OK, 3));
+        for (id, fid) in [(0x6e7a_0924, &good), (0x6e7a_0925, &bad)] {
+            let many = manifest(id, fid, &[1; 5]);
+            assert_eq!(get(&many, None).await, too_large);
+            assert_eq!(get(&many, Some(b"bytes=0-0")).await, too_large);
+        }
+
+        // The reads stay below 16 MiB; the copies of the last chunk exceed it.
+        let whole = manifest(0x6e7a_0926, &good, &[zeros.len(); 2]);
+        let twice = b"bytes=0-4194303,0-4194303";
+        assert_eq!(
+            get(&whole, Some(b"bytes=0-4194303")).await,
+            (StatusCode::PARTIAL_CONTENT, zeros.len())
+        );
+        assert_eq!(get(&whole, Some(twice)).await, too_large);
+        let last = manifest(0x6e7a_0927, &good, &[1, 1, zeros.len()]);
+        assert_eq!(get(&last, None).await, too_large);
+    }
+
+    #[tokio::test]
+    async fn test_chunk_manifest_range_checks_are_bounded() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let chunk = put_test_needle(&state, 0x6e7a_0931, b"AAAAAAAA");
+        let entry = format!(r#"{{"fid":"{}","offset":0,"size":8}}"#, &chunk[1..]);
+        let json = format!(r#"{{"chunks":[{}]}}"#, vec![entry; 4097].join(","));
+        let path = put_manifest(&state, 0x6e7a_0932, &json);
+        let (_regs, reads) = watch_reads(&[0x6e7a_0931]);
+
+        let range = format!("bytes={}", vec!["0-0"; 4096].join(","));
+        let (status, _, _) = send_read(&state, Method::GET, &path, Some(range.as_bytes())).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(taken(&reads), vec![0]);
+    }
+
+    /// Reading a manifest's chunks leaves the async worker to other requests.
+    #[tokio::test]
+    async fn test_chunk_manifest_reads_do_not_block_the_worker() {
+        use crate::storage::volume::needle_read_hook;
+        use std::time::Duration;
+
+        const ID: u64 = 0x6e7a_0941;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let chunk = put_test_needle(&state, ID, b"AAAAAAAA");
+        let json = format!(
+            r#"{{"chunks":[{{"fid":"{}","offset":0,"size":8}}]}}"#,
+            &chunk[1..]
+        );
+        let path = put_manifest(&state, 0x6e7a_0942, &json);
+
+        let (reading_tx, reading_rx) = tokio::sync::oneshot::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let hook = std::sync::Mutex::new((Some(reading_tx), go_rx));
+        let _hook = needle_read_hook::register(NeedleId(ID), move |_| {
+            let mut hook = hook.lock().unwrap();
+            if let Some(reading) = hook.0.take() {
+                reading.send(()).unwrap();
+                hook.1
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("no other task ran during the chunk read");
+            }
+        });
+        let other = async {
+            reading_rx.await.unwrap();
+            go_tx.send(()).unwrap();
+        };
+        let ((status, _, body), ()) =
+            tokio::join!(send_read(&state, Method::GET, &path, None), other);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"AAAAAAAA");
+    }
+
     /// A long Content-Type, asked for by the client or named by a manifest, is
     /// not repeated in every part of a multi-range reply.
     #[tokio::test]
@@ -14994,6 +15316,118 @@ pub(crate) mod tests {
         assert_eq!(body, b"AAAA");
         assert_eq!(headers[header::CONTENT_TYPE], "application/octet-stream");
         assert_eq!(taken(&reads), vec![1]);
+    }
+
+    const FRAMING_PAIRS: [(&str, &str); 9] = [
+        ("Content-Length", "2"),
+        ("transfer-encoding", "chunked"),
+        ("Content-Range", "bytes 0-1/2"),
+        ("Connection", "X-Extra"),
+        ("Keep-Alive", "timeout=1"),
+        ("Te", "trailers"),
+        ("Trailer", "X-Extra"),
+        ("Upgrade", "h2c"),
+        ("Proxy-Connection", "close"),
+    ];
+
+    /// Whatever a needle stores as pairs, its reply is framed by the body that
+    /// goes out, on every read path; other pairs are still returned.
+    #[tokio::test]
+    async fn test_stored_pairs_do_not_frame_the_reply() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let set_pairs = |n: &mut Needle| {
+            let mut pairs: HashMap<&str, &str> = FRAMING_PAIRS.into_iter().collect();
+            pairs.insert("Content-Encoding", "identity");
+            pairs.insert("Color", "blue");
+            n.pairs = serde_json::to_vec(&pairs).unwrap();
+            n.pairs_size = n.pairs.len() as u16;
+            n.set_has_pairs();
+        };
+        let data = b"0123456789abcdef";
+        let plain = put_test_needle_with(&state, 0x6e7a_0e31, data, set_pairs);
+        let gz = try_gzip_data(data).unwrap();
+        let gzipped = put_test_needle_with(&state, 0x6e7a_0e32, &gz, |n| {
+            n.set_is_compressed();
+            set_pairs(n);
+        });
+        let json = format!(
+            r#"{{"size":16,"chunks":[{{"fid":"{}","offset":0,"size":16}}]}}"#,
+            &plain[1..]
+        );
+        let manifest = put_test_needle_with(&state, 0x6e7a_0e33, json.as_bytes(), |n| {
+            n.set_is_chunk_manifest();
+            set_pairs(n);
+        });
+        let large = vec![b'x'; STREAMING_THRESHOLD as usize + 1];
+        let streamed = put_test_needle_with(&state, 0x6e7a_0e34, &large, set_pairs);
+
+        for (path, size) in [
+            (&plain, data.len()),
+            (&gzipped, data.len()),
+            (&manifest, data.len()),
+            (&streamed, large.len()),
+        ] {
+            for (method, range) in [
+                (Method::HEAD, None),
+                (Method::GET, None),
+                (Method::GET, Some("bytes=0-3")),
+                (Method::GET, Some("bytes=0-1,4-5")),
+                (Method::GET, Some("bytes=0-,0-")),
+                (Method::GET, Some("bytes=bad")),
+            ] {
+                let case = format!("{method} {path} {range:?}");
+                let head = method == Method::HEAD;
+                let (_, headers, body) =
+                    send_read(&state, method, path, range.map(str::as_bytes)).await;
+                let want = if head { size } else { body.len() };
+                assert_eq!(headers[header::CONTENT_LENGTH], want.to_string(), "{case}");
+                assert_eq!(
+                    headers.contains_key(header::CONTENT_RANGE),
+                    range == Some("bytes=0-3"),
+                    "{case}"
+                );
+                for (name, _) in &FRAMING_PAIRS {
+                    let framing = ["content-length", "content-range"];
+                    if !framing.contains(&name.to_ascii_lowercase().as_str()) {
+                        assert!(!headers.contains_key(*name), "{case} {name}");
+                    }
+                }
+                assert_eq!(headers["color"], "blue", "{case}");
+                assert_eq!(headers[header::CONTENT_ENCODING], "identity", "{case}");
+            }
+        }
+    }
+
+    /// An upload stores its pairs without those that would frame a reply.
+    #[tokio::test]
+    async fn test_upload_leaves_out_framing_pairs() {
+        use tower::ServiceExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let id = 0x6e7a_0e41u64;
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/1,{id:x}{TEST_COOKIE:08x}"))
+            .header("Seaweed-Color", "blue");
+        for (name, value) in FRAMING_PAIRS {
+            request = request.header(format!("Seaweed-{name}"), value);
+        }
+        let response = super::super::volume_server::build_admin_router(state.clone())
+            .oneshot(request.body(Body::from("0123456789")).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+
+        let store = state.store.read().unwrap();
+        let (_, volume) = store.find_volume(VolumeId(1)).unwrap();
+        let mut stored = Needle {
+            id: NeedleId(id),
+            cookie: Cookie(TEST_COOKIE),
+            ..Needle::default()
+        };
+        volume.read_needle(&mut stored).unwrap();
+        assert_eq!(stored.pairs, br#"{"Color":"blue"}"#);
     }
 
     /// A proxied read forwards request headers as raw bytes, as Go does: a

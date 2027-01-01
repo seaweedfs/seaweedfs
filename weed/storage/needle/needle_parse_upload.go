@@ -90,7 +90,7 @@ func ParseUpload(r *http.Request, sizeLimit int64, bytesBuffer *bytes.Buffer) (p
 	pu = &ParsedUpload{bytesBuffer: bytesBuffer}
 	pu.PairMap = make(map[string]string)
 	for k, v := range r.Header {
-		if len(v) > 0 && strings.HasPrefix(k, PairNamePrefix) {
+		if len(v) > 0 && strings.HasPrefix(k, PairNamePrefix) && !IsFramingPair(k[len(PairNamePrefix):]) {
 			pu.PairMap[k] = v[0]
 		}
 	}

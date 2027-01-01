@@ -37,9 +37,9 @@ const (
 	ExtendedKeyEntryType         = s3_constants.ExtS3TablesPrefix + "entryType"
 	// ExtendedKeyDeleting marks a catalog record claimed by an in-flight
 	// create, delete or rename, so the claim survives until the operation
-	// finishes or releases it. A table carries "create", "delete" or "rename";
-	// a namespace being deleted carries the random claim token written by
-	// claimForDelete.
+	// finishes or releases it. A table carries "create", "rename" or "delete"
+	// with a token; a namespace being deleted carries the random claim token
+	// written by claimForDelete.
 	ExtendedKeyDeleting = s3_constants.ExtS3TablesPrefix + "deleting"
 	// ExtendedKeyMoving holds the metadata an update moving a record's root is
 	// about to write, so the record holds both roots until the move lands.
@@ -593,6 +593,25 @@ func (h *S3TablesHandler) readRequestBody(r *http.Request, v interface{}) error 
 		return fmt.Errorf("failed to decode request: %w", err)
 	}
 
+	var metadata *TableMetadata
+	switch req := v.(type) {
+	case *CreateTableRequest:
+		metadata = req.Metadata
+	case *RegisterTableRequest:
+		metadata = req.Metadata
+	case *UpdateTableRequest:
+		metadata = req.Metadata
+	case *CreateViewRequest:
+		metadata = req.Metadata
+	case *UpdateViewRequest:
+		metadata = req.Metadata
+	}
+	if metadata != nil {
+		if err := CheckMetadataNesting(metadata.FullMetadata); err != nil {
+			return fmt.Errorf("invalid metadata: %w", err)
+		}
+	}
+
 	return nil
 }
 
@@ -754,7 +773,7 @@ func (h *S3TablesHandler) authorizeAbsentTarget(r *http.Request, filerClient Fil
 		ctx.ResourceTags = bucketTags
 	}
 	if resourceARN != "" &&
-		matchesDenyStatement(operation, principal, bucketPolicy, canonicalARN, ctx) {
+		deniedByPolicy(operation, principal, bucketPolicy, canonicalARN, ctx) {
 		return false
 	}
 	if CheckTableOrBucketPermission(operation, principal, "", "", canonicalARN,

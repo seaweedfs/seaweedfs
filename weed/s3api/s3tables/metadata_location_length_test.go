@@ -11,8 +11,8 @@ import (
 func TestNewMetadataLocationIsNoLongerThanAKey(t *testing.T) {
 	const file = "/metadata/v1.metadata.json"
 	longest := "s3://bucket/ns/" + strings.Repeat("t", s3_constants.MaxS3ObjectKeyLength-len("ns/"+file))
-	require.NoError(t, ValidateMetadataLocation(longest+file, "bucket", "ns"))
-	require.Error(t, ValidateMetadataLocation(longest+"t"+file, "bucket", "ns"))
+	require.NoError(t, ValidateMetadataLocation(FormatIceberg, longest+file, "bucket", "ns"))
+	require.Error(t, ValidateMetadataLocation(FormatIceberg, longest+"t"+file, "bucket", "ns"))
 
 	// a table that is already at a longer location stays there, and moves to no other
 	stored := &tableMetadataInternal{MetadataLocation: longest + "t" + file}

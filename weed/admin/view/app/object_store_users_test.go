@@ -18,11 +18,15 @@ type userFormCase struct {
 	Actions     []string `json:"actions,omitempty"`
 	Permissions []string `json:"permissions,omitempty"`
 	Buckets     []string `json:"buckets,omitempty"`
+	Policies    []string `json:"policies,omitempty"` // attached ones
+	Listed      []string `json:"listed,omitempty"`   // that the form has to choose from
+	Slow        []string `json:"slow,omitempty"`     // the same, in a list that loads after the page
 }
 
 type userFormResult struct {
-	Saved []string `json:"saved"`
-	Shown struct {
+	Saved    []string `json:"saved"`
+	Policies []string `json:"policies"`
+	Shown    struct {
 		Permissions []string `json:"permissions"`
 		Buckets     []string `json:"buckets"`
 	} `json:"shown"`
@@ -164,5 +168,25 @@ func TestUserFormShowsS3TablesAdminOfBuckets(t *testing.T) {
 	got := runUserForm(t, []userFormCase{{Actions: []string{"s3tables:*:sales", "s3tables:*:hr"}}})[0]
 	if !slices.Equal(got.Shown.Permissions, []string{"S3TablesAdmin"}) || !slices.Equal(got.Shown.Buckets, []string{"s3tables:sales", "s3tables:hr"}) {
 		t.Errorf("edit form shows %q on %q", got.Shown.Permissions, got.Shown.Buckets)
+	}
+}
+
+// Saving the edit form without a change keeps the attached policies that it has no option for, and
+// does not attach those of the user edited before.
+func TestUserFormKeepsAttachedPolicies(t *testing.T) {
+	cases := []userFormCase{
+		{Policies: []string{"listed"}, Listed: []string{"listed", "other"}},
+		{Policies: []string{"listed", "elsewhere"}, Listed: []string{"listed", "other"}},
+		{Policies: []string{"elsewhere"}},
+		{Listed: []string{"listed", "other"}},
+		{Policies: []string{"listed", "elsewhere"}, Slow: []string{"listed", "other"}},
+	}
+	for i := range cases {
+		cases[i].Actions = []string{"Read"}
+	}
+	for i, got := range runUserForm(t, cases) {
+		if !sameActions(got.Policies, cases[i].Policies) {
+			t.Errorf("case %d: policies %q are saved as %q, alerts %q", i, cases[i].Policies, got.Policies, got.Alerts)
+		}
 	}
 }

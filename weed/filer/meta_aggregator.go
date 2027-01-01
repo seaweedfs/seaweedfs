@@ -1492,7 +1492,7 @@ func (ma *MetaAggregator) traversePeerMetadata(ctx context.Context, f *Filer, pe
 			if recvErr != nil {
 				return fmt.Errorf("traverse bfs metadata recv: %w", recvErr)
 			}
-			if resp.Entry == nil {
+			if resp.Entry == nil || !resp.Entry.IsCleanlyPlaced(resp.Directory) {
 				continue
 			}
 			entry := FromPbEntry(resp.Directory, resp.Entry)

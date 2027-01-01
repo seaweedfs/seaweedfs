@@ -202,9 +202,9 @@ func (m *Manager) AuthorizeCreateTable(ctx context.Context, filerClient FilerCli
 			return target.namespaceCreatedAt, nil
 		}
 		tablePath := GetTablePath(target.bucketName, target.namespaceName, target.tableName)
-		if authErr = ValidateMetadataLocation(req.MetadataLocation, target.bucketName, target.namespaceName); authErr != nil {
+		if authErr = ValidateMetadataLocation(req.Format, req.MetadataLocation, target.bucketName, target.namespaceName); authErr != nil {
 			m.handler.writeError(recorder, http.StatusBadRequest, ErrCodeInvalidRequest, authErr.Error())
-		} else if authErr = m.handler.refuseClaimedLocation(recorder, httpReq, filerClient, target.bucketName, tablePath, CatalogRecordRoot(target.bucketName, tablePath, req.MetadataLocation, "")); authErr == nil {
+		} else if authErr = m.handler.refuseClaimedLocation(recorder, httpReq, filerClient, target.bucketName, tablePath, CatalogRecordRoot(target.bucketName, tablePath, req.Format, req.MetadataLocation, "")); authErr == nil {
 			return target.namespaceCreatedAt, nil
 		}
 	}
@@ -212,6 +212,29 @@ func (m *Manager) AuthorizeCreateTable(ctx context.Context, filerClient FilerCli
 		return time.Time{}, decoded
 	}
 	return time.Time{}, authErr
+}
+
+// AuthorizeRegisterTable checks that identity may register the table the
+// request describes, without registering anything: that it may create the table
+// and read the files there. A catalog asks before it reads any of them.
+func (m *Manager) AuthorizeRegisterTable(ctx context.Context, filerClient FilerClient, req *CreateTableRequest, identity string) error {
+	if _, err := m.AuthorizeCreateTable(ctx, filerClient, req, identity); err != nil {
+		return err
+	}
+	bucketName, err := parseBucketNameFromARN(req.TableBucketARN)
+	if err != nil {
+		return err
+	}
+	httpReq, err := newManagerRequest(ctx, "RegisterTable", nil, identity)
+	if err != nil {
+		return err
+	}
+	recorder := httptest.NewRecorder()
+	root := CatalogRecordRoot(bucketName, "", req.Format, req.MetadataLocation, "")
+	if authErr := m.handler.refuseUnreadableFiles(recorder, httpReq, bucketName, root, req.MetadataLocation); authErr != nil {
+		return decodeS3TablesHTTPResponse(recorder, nil)
+	}
+	return nil
 }
 
 // AuthorizeUpdateTable checks that identity may update the table the request
@@ -247,9 +270,9 @@ func (m *Manager) AuthorizeCreateView(ctx context.Context, filerClient FilerClie
 	target, authErr := m.handler.authorizeCreateView(recorder, httpReq, filerClient, req)
 	if authErr == nil {
 		viewPath := GetTablePath(target.bucketName, target.namespaceName, target.viewName)
-		if authErr = ValidateMetadataLocation(req.MetadataLocation, target.bucketName, target.namespaceName); authErr != nil {
+		if authErr = ValidateMetadataLocation(FormatIceberg, req.MetadataLocation, target.bucketName, target.namespaceName); authErr != nil {
 			m.handler.writeError(recorder, http.StatusBadRequest, ErrCodeInvalidRequest, authErr.Error())
-		} else if authErr = m.handler.refuseClaimedLocation(recorder, httpReq, filerClient, target.bucketName, viewPath, CatalogRecordRoot(target.bucketName, viewPath, req.MetadataLocation, "")); authErr == nil {
+		} else if authErr = m.handler.refuseClaimedLocation(recorder, httpReq, filerClient, target.bucketName, viewPath, CatalogRecordRoot(target.bucketName, viewPath, FormatIceberg, req.MetadataLocation, "")); authErr == nil {
 			return target.namespaceCreatedAt, nil
 		}
 	}

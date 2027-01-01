@@ -57,6 +57,9 @@ func TestPolicyDetails(t *testing.T) {
 		Description: "reads", Tags: []*iam_pb.UserTag{{Key: "a", Value: "1"}},
 	}))
 	check(read, "reads", "a")
+	assert.ErrorIs(t, store.CreatePolicyWithDetails(ctx, "p", write, credential.PolicyDetails{Description: "writes"}), credential.ErrPolicyAlreadyExists)
+	assert.ErrorIs(t, store.CreatePolicy(ctx, "p", write), credential.ErrPolicyAlreadyExists)
+	check(read, "reads", "a")
 	require.NoError(t, store.ChangePolicyDetails(ctx, "p", addTag("b")))
 	check(read, "reads", "a", "b")
 	require.NoError(t, store.UpdatePolicy(ctx, "p", write))

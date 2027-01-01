@@ -329,7 +329,7 @@ func (option *RemoteSyncOptions) resumeFor(dir, mountKey string, mountLoc *remot
 	}
 	loc := dirRemoteLocation(mountKey, dir, mountLoc)
 	switch {
-	case !sameMountLocation(option.resumeLoc, loc):
+	case !filer.IsSameRemoteLocation(option.resumeLoc, loc):
 		glog.V(0).Infof("%s: mounted at %+v now, not %+v where it stopped: not resuming from %d", dir, loc, option.resumeLoc, option.resumeTsNs)
 		option.clearResume()
 	case storedNs != option.resumeStoredNs && storedNs != option.resumeTsNs:
@@ -440,7 +440,7 @@ func mountTableEnds(mountedDir, mountKey string, loc *remote_pb.RemoteStorageLoc
 		if readErr != nil {
 			return false, nil, fmt.Errorf("unmarshal mappings: %w", readErr)
 		}
-		if key == mountKey && sameMountLocation(newLoc, loc) {
+		if key == mountKey && filer.IsSameRemoteLocation(newLoc, loc) {
 			return false, nil, nil
 		}
 		moved = newLoc
@@ -484,10 +484,6 @@ func mountOf(table *filer_pb.Entry, dir string) (string, *remote_pb.RemoteStorag
 // renamed away, deleted, or written anywhere else no longer counts.
 func isMountTable(dir string, entry *filer_pb.Entry) bool {
 	return entry != nil && dir == filer.DirectoryEtcRemote && entry.Name == filer.REMOTE_STORAGE_MOUNT_FILE
-}
-
-func sameMountLocation(a, b *remote_pb.RemoteStorageLocation) bool {
-	return a != nil && b != nil && a.Name == b.Name && a.Bucket == b.Bucket && a.Path == b.Path
 }
 
 func (option *RemoteSyncOptions) makeEventProcessor(remoteStorage *remote_pb.RemoteConf, mountedDir string, remoteStorageMountLocation *remote_pb.RemoteStorageLocation, filerSource *source.FilerSource) (pb.ProcessMetadataFunc, error) {
@@ -829,27 +825,43 @@ func processDeleteEvent(
 		return nil
 	}
 	glog.V(2).Infof("delete: %s/%s ts_ns=%d", resp.Directory, message.GetOldEntry().GetName(), resp.TsNs)
-	dest := toRemoteStorageLocation(util.FullPath(mountedDir), util.NewFullPath(resp.Directory, message.OldEntry.Name), remoteStorageMountLocation)
-	if !message.OldEntry.IsDirectory {
-		// a deleted entry whose rename copy was still pending read its
-		// content from the source its marker names, which nothing else
-		// releases
-		if err := releasePendingSource(filerSource, client, mountedDir, remoteStorageMountLocation, message.OldEntry); err != nil {
-			return err
-		}
-		current, err := currentEntry(filerSource, resp.Directory, message.OldEntry.Name)
-		if err != nil {
-			return err
-		}
-		if isRemoteOnly(current) {
-			glog.V(0).Infof("keep %s: a remote-only entry has taken its path since", remote_storage.FormatLocation(dest))
-			recentUploads.forget(dest)
-			return nil
-		}
+	if !message.OldEntry.IsDirectory || filer.KeepsRemoteFolder(message.OldEntry) {
+		return deleteEntryObject(filerSource, client, mountedDir, remoteStorageMountLocation, resp)
 	}
-	if message.OldEntry.IsDirectory {
-		glog.V(0).Infof("rmdir  %s", remote_storage.FormatLocation(dest))
-		return client.RemoveDirectory(dest)
+	dest := toRemoteStorageLocation(util.FullPath(mountedDir), util.NewFullPath(resp.Directory, message.OldEntry.Name), remoteStorageMountLocation)
+	glog.V(0).Infof("rmdir  %s", remote_storage.FormatLocation(dest))
+	return client.RemoveDirectory(dest)
+}
+
+// deleteEntryObject deletes the remote object at the key of the event's old entry:
+// a file, or a directory that was also an object. What is below a directory stays.
+func deleteEntryObject(
+	filerSource filer_pb.FilerClient,
+	client remote_storage.RemoteStorageClient,
+	mountedDir string,
+	remoteStorageMountLocation *remote_pb.RemoteStorageLocation,
+	resp *filer_pb.SubscribeMetadataResponse,
+) error {
+	message := resp.EventNotification
+	oldPath := util.NewFullPath(resp.Directory, message.OldEntry.Name)
+	if string(oldPath) == strings.TrimSuffix(mountedDir, "/") {
+		return nil // no key of the remote
+	}
+	dest := toRemoteStorageLocation(util.FullPath(mountedDir), oldPath, remoteStorageMountLocation)
+	// a deleted entry whose rename copy was still pending read its
+	// content from the source its marker names, which nothing else
+	// releases
+	if err := releasePendingSource(filerSource, client, mountedDir, remoteStorageMountLocation, message.OldEntry); err != nil {
+		return err
+	}
+	current, err := currentEntry(filerSource, resp.Directory, message.OldEntry.Name)
+	if err != nil {
+		return err
+	}
+	if isRemoteOnly(current) {
+		glog.V(0).Infof("keep %s: a remote-only entry has taken its path since", remote_storage.FormatLocation(dest))
+		recentUploads.forget(dest)
+		return nil
 	}
 	// The object at the key may have been replaced since the delete: a rename
 	// copies another entry's content onto it, a rewrite uploads over it, and a
@@ -965,6 +977,9 @@ func processUpdateEvent(
 		}
 		return fallback
 	}
+	if proto.Equal(oldDest, dest) && filer.RemovesPrefixObject(message) {
+		return deleteEntryObject(filerSource, client, mountedDir, remoteStorageMountLocation, resp)
+	}
 	if proto.Equal(oldDest, dest) && !shouldSendToRemote(message.NewEntry) {
 		glog.V(2).Infof("skipping updating: %s/%s ts_ns=%d", filer_pb.MetadataEventTargetDirectory(resp), message.GetNewEntry().GetName(), resp.TsNs)
 		return nil
@@ -985,7 +1000,7 @@ func processUpdateEvent(
 			glog.V(2).Infof("update meta: %s/%s ts_ns=%d", filer_pb.MetadataEventTargetDirectory(resp), message.GetNewEntry().GetName(), resp.TsNs)
 			updated, err := client.UpdateFileMetadata(dest, message.OldEntry, remoteWriteEntry(message.NewEntry, storageClass))
 			if err != nil {
-				return err
+				return unlessObjectDeleted(filerSource, message, err)
 			}
 			// a metadata write can rewrite the object (S3 copies it in place
 			// for a Content-Encoding change, minting a new ETag): restamp from
@@ -1852,7 +1867,24 @@ func liveRemoteEntry(filerClient filer_pb.FilerClient, dir string, entry *filer_
 	if err != nil {
 		return nil, err
 	}
+	if current.IsDirectory && !filer.HoldsPrefixObject(current) {
+		return nil, filer_pb.ErrNotFound
+	}
 	return current.RemoteEntry, nil
+}
+
+// unlessObjectDeleted is updateErr, of a metadata update on the remote, or nil when
+// the filer has deleted the object since and there is nothing left to update.
+func unlessObjectDeleted(filerSource filer_pb.FilerClient, message *filer_pb.EventNotification, updateErr error) error {
+	current, err := currentEntry(filerSource, message.NewParentPath, message.NewEntry.Name)
+	if err != nil {
+		return updateErr
+	}
+	if current == nil || current.IsDirectory && !filer.HoldsPrefixObject(current) {
+		glog.V(0).Infof("skipping update of %s, deleted since: %v", util.NewFullPath(message.NewParentPath, message.NewEntry.Name), updateErr)
+		return nil
+	}
+	return updateErr
 }
 
 func shouldSendToRemote(entry *filer_pb.Entry) bool {
@@ -1950,7 +1982,7 @@ func updateLocalEntry(filerClient filer_pb.FilerClient, dir string, entry *filer
 		if readErr != nil {
 			return readErr
 		}
-		if mountDir, loc, _ := filer.FindMountedRemoteMapping(mappings, dir); loc == nil || !sameMountLocation(toRemoteStorageLocation(util.FullPath(mountDir), util.NewFullPath(dir, entry.Name), loc), dest) {
+		if mountDir, loc, _ := filer.FindMountedRemoteMapping(mappings, dir); loc == nil || !filer.IsSameRemoteLocation(toRemoteStorageLocation(util.FullPath(mountDir), util.NewFullPath(dir, entry.Name), loc), dest) {
 			glog.V(0).Infof("keep %s: its mount ended before the entry was deleted", remote_storage.FormatLocation(dest))
 			return nil
 		}

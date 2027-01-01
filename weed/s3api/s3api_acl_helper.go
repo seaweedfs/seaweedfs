@@ -1,9 +1,7 @@
 package s3api
 
 import (
-	"bytes"
 	"encoding/json"
-	"encoding/xml"
 	"net/http"
 	"slices"
 	"strings"
@@ -68,7 +66,7 @@ func ExtractAcl(r *http.Request, accountManager AccountManager, ownership, bucke
 			return nil, requestBodyErrorCode(err, s3err.ErrInvalidRequest)
 		}
 		var acp s3.AccessControlPolicy
-		err = xmlutil.UnmarshalXML(&acp, xml.NewDecoder(bytes.NewReader(body)), "")
+		err = xmlutil.UnmarshalXML(&acp, newXMLDecoder(body, maxAclGrants), "")
 		if err != nil || acp.Owner == nil || acp.Owner.ID == nil {
 			return nil, s3err.ErrInvalidRequest
 		}
@@ -372,8 +370,8 @@ func buildAccessControlList(accountManager AccountManager, grants []*s3.Grant, o
 		localGrant := Grant{Permission: Permission(*grant.Permission)}
 		if grant.Grantee != nil {
 			localGrant.Grantee = Grantee{
-				Type:   *grant.Grantee.Type,
-				XMLXSI: *grant.Grantee.Type,
+				Type:   aws.StringValue(grant.Grantee.Type),
+				XMLXSI: aws.StringValue(grant.Grantee.Type),
 				XMLNS:  "http://www.w3.org/2001/XMLSchema-instance",
 			}
 			if grant.Grantee.ID != nil {
@@ -403,15 +401,17 @@ func GetAcpGrants(entryExtended map[string][]byte) []*s3.Grant {
 	return parseAclGrants(entryExtended[s3_constants.ExtAmzAclKey])
 }
 
+// parseAclGrants reads a stored ACL. One that cannot be read grants nothing,
+// and neither does a null in it.
 func parseAclGrants(acpBytes []byte) []*s3.Grant {
 	if len(acpBytes) == 0 {
 		return nil
 	}
 	var grants []*s3.Grant
-	if err := json.Unmarshal(acpBytes, &grants); err == nil {
-		return grants
+	if err := json.Unmarshal(acpBytes, &grants); err != nil {
+		return nil
 	}
-	return nil
+	return slices.DeleteFunc(grants, func(grant *s3.Grant) bool { return grant == nil })
 }
 
 // AssembleEntryWithAcp fill entry with owner and grants
