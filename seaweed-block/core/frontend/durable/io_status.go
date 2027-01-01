@@ -16,7 +16,9 @@ type IOStatus struct {
 	Discard            *IOOpStatus // nil: the volume takes no discards
 }
 
-// IOOpStatus counts the requests of one kind.
+// IOOpStatus counts the requests of one kind. Retryable and Permanent tell the
+// errors apart as the NVMe/TCP and iSCSI targets do. ublk and NBD (NVMe/RDMA) have
+// one answer for both, an I/O error that the guest sees.
 type IOOpStatus struct {
 	Latency    iolatency.Distribution // of the requests that succeeded: how many, and how long they took
 	Bytes      uint64                 // that they read or wrote
@@ -45,7 +47,7 @@ func (c *ioCounter) begin(ctx context.Context) ioRequest {
 	return ioRequest{counter: c, ctx: ctx, start: time.Now()}
 }
 
-// end classifies an error as the frontend does for its answer to the host.
+// end classifies an error as the NVMe/TCP and iSCSI targets do for their answer.
 func (r ioRequest) end(n *int, err *error) {
 	switch {
 	case *err == nil:

@@ -55,8 +55,8 @@ func (w *Writer) Flag(name string, on bool, labels ...string) {
 	w.Value(name, v, labels...)
 }
 
-// The bounds that Latency reports are the powers of two of a nanosecond from
-// 33 µs to 4.3 s: what is faster or slower than all of them is in the first or
+// The bounds that Latency reports are from 33 µs to 4.3 s, each the longest time
+// that Observe puts in its bucket: a nanosecond less than a power of two. What is faster or slower than all of them is in the first or
 // only in the last bucket.
 const firstBound, lastBound = 15, 32
 
@@ -68,7 +68,7 @@ func (w *Writer) Latency(name string, d iolatency.Distribution, labels ...string
 	for i, samples := range d.Buckets {
 		n += samples
 		if i >= firstBound && i <= lastBound {
-			*le = strconv.FormatFloat(float64(uint64(1)<<i)/1e9, 'f', -1, 64)
+			*le = strconv.FormatFloat(float64(uint64(1)<<i-1)/1e9, 'f', -1, 64)
 			w.Value(name+"_bucket", float64(n), bucket...)
 		}
 	}

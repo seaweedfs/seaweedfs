@@ -36,9 +36,9 @@ func TestLatencyIsACumulativeHistogramInSeconds(t *testing.T) {
 	w.Latency("d_seconds", h.Snapshot(), "op", "read")
 	lines := strings.Split(strings.TrimSpace(w.String()), "\n")
 	for _, want := range []string{
-		`d_seconds_bucket{op="read",le="0.000032768"} 1`,
-		`d_seconds_bucket{op="read",le="0.000065536"} 2`,
-		`d_seconds_bucket{op="read",le="4.294967296"} 2`,
+		`d_seconds_bucket{op="read",le="0.000032767"} 1`,
+		`d_seconds_bucket{op="read",le="0.000065535"} 2`,
+		`d_seconds_bucket{op="read",le="4.294967295"} 2`,
 		`d_seconds_bucket{op="read",le="+Inf"} 3`,
 		`d_seconds_sum{op="read"} 60.000041`,
 		`d_seconds_count{op="read"} 3`,
@@ -53,5 +53,24 @@ func TestLatencyIsACumulativeHistogramInSeconds(t *testing.T) {
 	}
 	if len(lines) != 18+3 {
 		t.Errorf("%d lines, want 18 bounds, +Inf, the sum and the count", len(lines))
+	}
+}
+
+// le includes the bound: a time that is exactly one is in its bucket, and a
+// nanosecond more is not.
+func TestALatencyAtABoundIsInItsBucket(t *testing.T) {
+	var h iolatency.Histogram
+	h.Observe(1<<16 - 1)
+	h.Observe(1 << 16)
+	var w Writer
+	w.Latency("d_seconds", h.Snapshot())
+	for _, want := range []string{
+		`d_seconds_bucket{le="0.000032767"} 0`,
+		`d_seconds_bucket{le="0.000065535"} 1`,
+		`d_seconds_bucket{le="0.000131071"} 2`,
+	} {
+		if !strings.Contains(w.String(), want+"\n") {
+			t.Errorf("no line %s in\n%s", want, w.String())
+		}
 	}
 }

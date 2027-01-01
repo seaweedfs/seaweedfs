@@ -724,7 +724,7 @@ scrape is answered also while the disk or a replica is stuck.
 |---|---|---|
 | `swblock_io_duration_seconds` | histogram | how long the requests of the hosts took in `blockvolume`, without the network to the host; only requests that succeeded |
 | `swblock_io_bytes_total` | counter | bytes that the hosts read and wrote |
-| `swblock_io_errors_total` | counter | requests that ended in an error. `class="retryable"`: the host repeats the request, or takes it to another path (the volume is not ready, its log is full, too few replicas answer, another replica is the primary). `class="permanent"`: the guest sees it (a disk error) |
+| `swblock_io_errors_total` | counter | requests that ended in an error. `class="retryable"`: the host repeats the request, or takes it to another path (the volume is not ready, its log is full, too few replicas answer, another replica is the primary). `class="permanent"`: the guest sees it (a disk error). That is for NVMe/TCP and iSCSI; through ublk and NVMe/RDMA the guest sees both classes, so alert on their sum |
 | `swblock_io_in_progress` | gauge | requests that have not ended yet |
 | `swblock_wal_hold_active` | gauge | writes that wait for log space now |
 | `swblock_wal_hold_commands_total`, `swblock_wal_hold_wait_nanoseconds_total` | counter | writes that had to wait for log space, and how long |
@@ -732,8 +732,8 @@ scrape is answered also while the disk or a replica is stuck.
 | `swblock_wal_reclaim_degraded` | gauge | 1 after such a stall, until log space is freed |
 | `swblock_wal_extent_bytes_total`, `swblock_wal_reclaimed_bytes_total` | counter | bytes copied from the log to the data area, and log bytes freed by it |
 
-The label `op` of the first four is `read`, `write` or `flush`, and `discard` on a volume that takes discards. A write
-with FUA is a write and a flush.
+The label `op` of the first four is `read`, `write` or `flush`, and `discard` on a volume that takes discards;
+`swblock_io_bytes_total` has only `read` and `write`. A write with FUA is a write and a flush.
 
 - What 99 of 100 flushes stay below: `histogram_quantile(0.99, rate(swblock_io_duration_seconds_bucket{op="flush"}[5m]))`.
 - A volume that hangs: `swblock_io_in_progress` stays above 0 while `rate(swblock_io_duration_seconds_count[1m])` is 0.

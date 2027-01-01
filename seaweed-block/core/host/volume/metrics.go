@@ -70,7 +70,7 @@ func writeIOMetrics(m *promtext.Writer, id string, io durable.IOStatus) {
 	for _, o := range ops[:2] {
 		m.Value(bytes, float64(o.Bytes), "volume", id, "op", o.name)
 	}
-	m.Metric(errors, promtext.Counter, "Requests that ended in an error. retryable: the host repeats it, or takes it to another path; permanent: the guest sees it.")
+	m.Metric(errors, promtext.Counter, "Requests that ended in an error. retryable: the host repeats it, or takes it to another path; permanent: the guest sees it. Through ublk and NVMe/RDMA the guest sees both.")
 	for _, o := range ops {
 		m.Value(errors, float64(o.Retryable), "volume", id, "op", o.name, "class", "retryable")
 		m.Value(errors, float64(o.Permanent), "volume", id, "op", o.name, "class", "permanent")
