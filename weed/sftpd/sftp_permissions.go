@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	stdpath "path"
+	"strings"
 
 	"github.com/pkg/sftp"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -85,6 +86,9 @@ func (fs *SftpServer) CheckFilePermission(path string, perm string) error {
 			if parentPath == path {
 				return errPermissionDenied
 			}
+			if err := fs.checkBackslashRule(path, perm, false); err != nil {
+				return err
+			}
 			// Check if user can write to the parent directory
 			return fs.CheckFilePermission(parentPath, perm)
 		}
@@ -115,6 +119,9 @@ func (fs *SftpServer) checkEntryPermission(path string, entry *filer_pb.Entry, p
 	if p.Superuser() {
 		return nil
 	}
+	if err := fs.checkBackslashRule(path, perm, entry.IsDirectory); err != nil {
+		return err
+	}
 
 	// Check if path is within user's home directory and has explicit permissions
 	if isPathInPrincipalHome(p, path) {
@@ -139,6 +146,26 @@ func (fs *SftpServer) checkEntryPermission(path string, entry *filer_pb.Entry, p
 		}
 	}
 	glog.V(0).Infof("permission denied for user %s on path %s for permission %s", p.Name(), path, perm)
+	return errPermissionDenied
+}
+
+// checkBackslashRule holds a name with "\" to the rule for the path it spells
+// with "/": the remote of a mounted directory may store the file there.
+func (fs *SftpServer) checkBackslashRule(path string, perm string, isDir bool) error {
+	p := fs.currentPrincipal()
+	if p == nil {
+		return errPermissionDenied
+	}
+	if p.Superuser() || !strings.Contains(path, `\`) {
+		return nil
+	}
+	// A "\" that the matching rule itself spells out is meant literally.
+	rule := matchingAclPrefix(p, path)
+	slashed := stdpath.Clean(rule + strings.ReplaceAll(path[len(rule):], `\`, "/"))
+	if matchingAclPrefix(p, slashed) == rule || p.Allowed(slashed, perm, isDir) {
+		return nil
+	}
+	glog.V(0).Infof("permission denied for user %s on path %s for permission %s: the rule for %s applies", p.Name(), path, perm, slashed)
 	return errPermissionDenied
 }
 

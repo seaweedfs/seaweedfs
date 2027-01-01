@@ -425,6 +425,9 @@ func (fs *SftpServer) renameEntry(absPath, absTarget string, replace bool) error
 	if err := fs.checkFilePermission(targetDir, "write"); err != nil {
 		return err
 	}
+	if err := fs.checkBackslashRule(absTarget, "write", false); err != nil {
+		return err
+	}
 	srcEntry, err := fs.checkedEntry(absPath, "rename")
 	if err != nil {
 		return err
@@ -883,6 +886,9 @@ func (fs *SftpServer) makeDir(absPath string) error {
 	}
 	dir, name := util.FullPath(absPath).DirAndName()
 	if err := fs.checkFilePermission(dir, "write"); err != nil {
+		return err
+	}
+	if err := fs.checkBackslashRule(absPath, "write", true); err != nil {
 		return err
 	}
 	if err := fs.requireParentDir(absPath); err != nil {
