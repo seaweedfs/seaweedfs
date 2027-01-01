@@ -1175,6 +1175,8 @@ func (fs *WebDavFileSystem) removeAll(ctx context.Context, fullFilePath string, 
 			IsRecursive:      recursive,
 			Signatures:       []int32{fs.signature},
 			ExpectedExtended: s3_objectlock.ObjectLockState(entry),
+			// an object can be stored behind the check above
+			RefuseObjectLocked: true,
 		})
 		return err
 	})
@@ -1238,6 +1240,7 @@ func (fs *WebDavFileSystem) rename(ctx context.Context, oldName, newName string,
 			NewDirectory:       newDir,
 			NewName:            newBaseName,
 			FailIfTargetExists: failIfExists,
+			RefuseObjectLocked: true,
 		}
 
 		_, err := client.AtomicRenameEntry(ctx, request)
@@ -1354,7 +1357,7 @@ func (fs *WebDavFileSystem) Stat(ctx context.Context, name string) (os.FileInfo,
 	return fs.stat(ctx, name)
 }
 
-func (f *WebDavFile) saveDataAsChunk(reader io.Reader, name string, offset int64, tsNs int64, _ uint64) (chunk *filer_pb.FileChunk, err error) {
+func (f *WebDavFile) saveDataAsChunk(reader io.Reader, name string, offset int64, tsNs int64, cipher bool) (chunk *filer_pb.FileChunk, err error) {
 	// Delegate to the shared filer-gateway helper so WebDAV, NFS, and
 	// any future filer-backed protocols go through one implementation of
 	// AssignVolume + volume-server upload.
@@ -1368,7 +1371,7 @@ func (f *WebDavFile) saveDataAsChunk(reader io.Reader, name string, offset int64
 		Collection:  f.fs.option.Collection,
 		Replication: f.fs.option.Replication,
 		DiskType:    f.fs.option.DiskType,
-		Cipher:      f.fs.option.Cipher,
+		Cipher:      cipher,
 	})
 	if err != nil {
 		glog.V(0).Infof("upload data %v: %v", f.name, err)
@@ -1406,7 +1409,7 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 		f.bufWriter.FlushFunc = func(data []byte, offset int64) (flushErr error) {
 
 			var chunk *filer_pb.FileChunk
-			chunk, flushErr = f.saveDataAsChunk(util.NewBytesReader(data), f.name, offset, time.Now().UnixNano(), uint64(len(data)))
+			chunk, flushErr = f.saveDataAsChunk(util.NewBytesReader(data), f.name, offset, time.Now().UnixNano(), f.fs.option.Cipher)
 
 			if flushErr != nil {
 				if f.created {
@@ -1436,8 +1439,9 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 			}
 
 			var manifests []*filer_pb.FileChunk
-			saveManifest := func(reader io.Reader, name string, offset int64, tsNs int64, size uint64) (*filer_pb.FileChunk, error) {
-				chunk, err := f.saveDataAsChunk(reader, name, offset, tsNs, size)
+			cipher := f.fs.option.Cipher || filer.HasCipherKey(f.entry.GetChunks())
+			saveManifest := func(reader io.Reader, name string, offset int64, tsNs int64, _ uint64) (*filer_pb.FileChunk, error) {
+				chunk, err := f.saveDataAsChunk(reader, name, offset, tsNs, cipher)
 				if err == nil {
 					manifests = append(manifests, chunk)
 				}

@@ -11,6 +11,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -142,6 +143,14 @@ func (o *bucketOwners) learn(ctx context.Context, header metadata.MD) {
 	}()
 }
 
+// mayHaveChanged reports whether the owner may have done what req asks for,
+// although the call failed with err. gRPC names the peer of every call that got
+// a connection. Sent again, such a request finds its own change: the caller has
+// to know that an answer was lost.
+func mayHaveChanged(req any, err error, sentTo *peer.Peer) bool {
+	return sentTo.Addr != nil && filer_pb.ChangesBucket(req) && !filer_pb.IsNotWriteOwner(err)
+}
+
 func (o *bucketOwners) unary(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 	if ctx.Value(redirectedKey{}) != nil || !strings.HasPrefix(method, "/"+filer_pb.SeaweedFiler_ServiceDesc.ServiceName+"/") {
 		return invoker(ctx, method, req, reply, cc, opts...)
@@ -149,14 +158,18 @@ func (o *bucketOwners) unary(ctx context.Context, method string, req, reply any,
 	var header metadata.MD
 	opts = append(opts[:len(opts):len(opts)], grpc.Header(&header))
 	if bucket, owner := o.owner(req); owner != "" {
+		var sentTo peer.Peer
 		err := WithGrpcClient(ctx, false, 0, func(conn *grpc.ClientConn) error {
-			return conn.Invoke(context.WithValue(ctx, redirectedKey{}, true), method, req, reply, opts...)
+			return conn.Invoke(context.WithValue(ctx, redirectedKey{}, true), method, req, reply, append(opts, grpc.Peer(&sentTo))...)
 		}, owner, false, o.opts...)
 		if status.Code(err) != codes.Unavailable {
 			o.learn(ctx, header)
 			return err
 		}
 		o.forget(bucket, owner)
+		if mayHaveChanged(req, err, &sentTo) {
+			return err
+		}
 	}
 	err := invoker(ctx, method, req, reply, cc, opts...)
 	o.learn(ctx, header)
@@ -167,12 +180,14 @@ func (o *bucketOwners) stream(ctx context.Context, desc *grpc.StreamDesc, cc *gr
 	if desc.ClientStreams || ctx.Value(redirectedKey{}) != nil || !strings.HasPrefix(method, "/"+filer_pb.SeaweedFiler_ServiceDesc.ServiceName+"/") {
 		return streamer(ctx, desc, cc, method, opts...)
 	}
-	return &ownerStream{owners: o, ctx: ctx, open: func(conn *grpc.ClientConn) (grpc.ClientStream, error) {
+	s := &ownerStream{owners: o, ctx: ctx}
+	s.open = func(conn *grpc.ClientConn) (grpc.ClientStream, error) {
 		if conn != nil {
-			return conn.NewStream(context.WithValue(ctx, redirectedKey{}, true), desc, method, opts...)
+			return conn.NewStream(context.WithValue(ctx, redirectedKey{}, true), desc, method, append(opts[:len(opts):len(opts)], grpc.Peer(&s.sentTo))...)
 		}
 		return streamer(ctx, desc, cc, method, opts...)
-	}}, nil
+	}
+	return s, nil
 }
 
 // ownerStream opens the stream of a call once its request says where to.
@@ -182,6 +197,7 @@ type ownerStream struct {
 	ctx              context.Context
 	open             func(*grpc.ClientConn) (grpc.ClientStream, error)
 	bucket, owner    string
+	sentTo           peer.Peer
 	req              any
 	closed, received bool
 }
@@ -206,7 +222,7 @@ func (s *ownerStream) SendMsg(m any) (err error) {
 	if s.ClientStream, err = s.open(conn); err == nil {
 		err = s.ClientStream.SendMsg(m)
 	}
-	if s.owner != "" && status.Code(err) == codes.Unavailable {
+	if s.owner != "" && status.Code(err) == codes.Unavailable && !mayHaveChanged(m, err, &s.sentTo) {
 		return s.reopen(err)
 	}
 	return s.check(err)
@@ -219,7 +235,7 @@ func (s *ownerStream) CloseSend() error {
 
 func (s *ownerStream) RecvMsg(m any) error {
 	err := s.ClientStream.RecvMsg(m)
-	if !s.received && s.owner != "" && status.Code(err) == codes.Unavailable {
+	if !s.received && s.owner != "" && status.Code(err) == codes.Unavailable && !mayHaveChanged(s.req, err, &s.sentTo) {
 		if err = s.reopen(err); err == nil {
 			err = s.ClientStream.RecvMsg(m)
 		}

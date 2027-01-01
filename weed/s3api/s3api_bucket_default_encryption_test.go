@@ -220,14 +220,16 @@ func TestPutObjectAppliesTableBucketDeclaredEncryption(t *testing.T) {
 	s3a := newPutTestServer(t, startFakeFiler(t, filerImpl))
 	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
 	for bucket, format := range map[string]string{"lance": s3tables.FormatLance, "ice": s3tables.FormatIceberg} {
-		s3a.bucketConfigCache.Set(bucket, s3a.newBucketConfigFromEntry(bucket, &filer_pb.Entry{
+		entry := &filer_pb.Entry{
 			Name: bucket,
 			Extended: map[string][]byte{
 				s3tables.ExtendedKeyTableBucket: []byte("true"),
 				s3tables.ExtendedKeyMetadata: []byte(`{"name":"` + bucket + `","format":"` + format +
 					`","encryptionConfiguration":{"sseAlgorithm":"AES256"}}`),
 			},
-		}))
+		}
+		filerImpl.entries["/buckets/"+bucket] = entry
+		s3a.bucketConfigCache.Set(bucket, s3a.newBucketConfigFromEntry(bucket, entry))
 	}
 
 	cfg, err := s3a.GetBucketEncryptionConfig("lance")
@@ -243,8 +245,8 @@ func TestPutObjectAppliesTableBucketDeclaredEncryption(t *testing.T) {
 	if code := s3a.removeEncryptionConfiguration("lance"); code != s3err.ErrMethodNotAllowed {
 		t.Fatalf("DeleteBucketEncryption(lance) = %v, want MethodNotAllowed for a declared encryption", code)
 	}
-	if code := s3a.removeEncryptionConfiguration("ice"); code != s3err.ErrNoSuchBucketEncryptionConfiguration {
-		t.Fatalf("DeleteBucketEncryption(ice) = %v, want NoSuchBucketEncryptionConfiguration", code)
+	if code := s3a.removeEncryptionConfiguration("ice"); code != s3err.ErrNone {
+		t.Fatalf("DeleteBucketEncryption(ice) = %v, want none for a bucket without one", code)
 	}
 
 	for bucket, want := range map[string]filer_pb.SSEType{"lance": filer_pb.SSEType_SSE_S3, "ice": filer_pb.SSEType_NONE} {

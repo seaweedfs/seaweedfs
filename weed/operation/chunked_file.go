@@ -16,6 +16,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
@@ -193,20 +194,44 @@ func (cf *ChunkedFileReader) WriteTo(w io.Writer) (n int64, err error) {
 	return n, nil
 }
 
+// parseChunkFid reads the file id of a manifest's chunk. The uploader wrote it,
+// so only the parsed id may go into a URL.
+func parseChunkFid(fid string) (*needle.FileId, error) {
+	vid, keyCookie, err := ParseFileId(fid)
+	if err != nil {
+		return nil, err
+	}
+	volumeId, err := needle.NewVolumeId(vid)
+	if err != nil {
+		return nil, err
+	}
+	keyCookie, _, _ = strings.Cut(keyCookie, ".")
+	n := new(needle.Needle)
+	if err = n.ParsePath(keyCookie); err != nil {
+		return nil, err
+	}
+	return needle.NewFileIdFromNeedle(volumeId, n), nil
+}
+
 // readChunk reads the chunk from the first replica that serves it. A failure
 // drops the volume's cached locations, and once every cached replica has
 // failed the master is asked again. A replica that already sent part of the
 // chunk is not continued elsewhere: a volume server streams a needle before
-// its checksum is verified, so those bytes may be the corrupt ones.
+// its checksum is verified, so those bytes may be the corrupt ones. A chunk
+// that is a manifest is read as stored: expanding it could go on without end.
 func (cf *ChunkedFileReader) readChunk(ci *ChunkInfo, w io.Writer, offset int64) (written int64, err error) {
+	parsed, err := parseChunkFid(ci.Fid)
+	if err != nil {
+		return 0, fmt.Errorf("invalid chunk fid %q: %w", ci.Fid, err)
+	}
+	fid, vid := parsed.String(), parsed.VolumeId.String()
 	masterFn := func(_ context.Context) pb.ServerAddress {
 		return cf.master
 	}
-	vid, _, _ := strings.Cut(ci.Fid, ",")
 	dst := &writeErrorRecorder{Writer: w}
 	tried := make(map[string]bool)
 	for range 2 {
-		fileUrls, jwt, lookupError := lookupFileIdUrls(masterFn, cf.grpcDialOption, ci.Fid)
+		fileUrls, jwt, lookupError := lookupFileIdUrls(masterFn, cf.grpcDialOption, fid)
 		if lookupError != nil {
 			if err == nil {
 				err = lookupError
@@ -214,18 +239,18 @@ func (cf *ChunkedFileReader) readChunk(ci *ChunkInfo, w io.Writer, offset int64)
 			return 0, err
 		}
 		if cf.ReadJwt != nil {
-			jwt = cf.ReadJwt(ci.Fid)
+			jwt = cf.ReadJwt(fid)
 		}
 		for _, fileUrl := range fileUrls {
 			if tried[fileUrl] {
 				continue
 			}
 			tried[fileUrl] = true
-			written, err = readChunkNeedle(fileUrl, dst, offset, ci.Size-offset, jwt)
+			written, err = readChunkNeedle(fileUrl+"?cm=false", dst, offset, ci.Size-offset, jwt)
 			if err == nil || dst.err != nil {
 				return written, err
 			}
-			glog.V(0).Infof("read chunk %s from %s: %v", ci.Fid, fileUrl, err)
+			glog.V(0).Infof("read chunk %s from %s: %v", fid, fileUrl, err)
 			InvalidateVolumeIdLocationCache(vid)
 			if written > 0 {
 				return written, err

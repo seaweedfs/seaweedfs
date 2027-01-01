@@ -25,7 +25,7 @@ use crate::storage::disk_location::{is_read_only_mount, mark_read_only};
 use crate::storage::disk_queue::{self, DiskQueue};
 use crate::storage::idx;
 use crate::storage::io::{FileHead, read_exact_at};
-use crate::storage::io_error::{IoErrorTracker, StreakMark};
+use crate::storage::io_error::{IoErrorTracker, StreakMark, is_storage_io_error};
 use crate::storage::needle::crc::CRC;
 use crate::storage::needle::needle::{self, Needle, NeedleError, get_actual_size};
 use crate::storage::needle_map::sorted_file::SortedFileNeedleMap;
@@ -76,6 +76,10 @@ pub enum VolumeError {
 
     #[error("volume is unavailable: {0}")]
     Unavailable(String),
+
+    /// A needle that `repair_needle` leaves as it is. Mirrors Go's ErrNotRepaired.
+    #[error("not repaired: {0}")]
+    NotRepaired(String),
 
     #[error("volume {0} is being replaced by a copy")]
     BeingReplaced(VolumeId),
@@ -879,9 +883,18 @@ struct VolumeScrub {
     dat_size: u64,
 }
 
+/// A needle whose record a scrub found to be damaged. Mirrors Go's DamagedNeedle.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DamagedNeedle {
+    pub id: NeedleId,
+    pub size: Size,
+    offset: Offset,
+}
+
 impl VolumeScrub {
-    fn run(&self) -> (u64, Vec<String>) {
+    fn run(&self) -> (u64, Vec<String>, Vec<DamagedNeedle>) {
         let (version, dat_size) = (self.version, self.dat_size);
+        let mut damaged = Vec::new();
         let mut idx_file = FileHead::new(&self.idx_file, self.idx_file_size as u64);
 
         // Full scrub also runs the index structural check.
@@ -906,8 +919,14 @@ impl VolumeScrub {
                 let on_disk_size = Size(size.raw() as i32);
                 // compute the actual size of the needle in disk, including needle header, body and alignment padding.
                 total_read += get_actual_size(on_disk_size, version);
+                let this = DamagedNeedle {
+                    id: needle_id,
+                    size,
+                    offset,
+                };
                 let actual_offset = offset.to_actual_offset();
                 if actual_offset < 0 || actual_offset as u64 >= dat_size {
+                    damaged.push(this);
                     broken.push(format!(
                         "needle {} offset {} out of range (dat_size={})",
                         needle_id.0, actual_offset, dat_size
@@ -936,6 +955,7 @@ impl VolumeScrub {
                     get_actual_size(on_disk_size, version) as u64,
                 );
                 if let Err(e) = read {
+                    damaged.push(this);
                     broken.push(format!(
                         "failed to read needle {} on volume {}: {}",
                         needle_id.0, self.volume_id.0, e
@@ -945,6 +965,7 @@ impl VolumeScrub {
                     // still reads clean while every live-needle lookup on this
                     // replica keeps finding the index key here. (Go parity:
                     // the check covers live needles too, not just tombstones.)
+                    damaged.push(this);
                     broken.push(format!(
                         "index key {} does not match needle's Id {} on volume {}",
                         needle_id.0, n.id.0, self.volume_id.0
@@ -971,7 +992,7 @@ impl VolumeScrub {
             ));
         }
 
-        (count, broken)
+        (count, broken, damaged)
     }
 }
 
@@ -3686,6 +3707,8 @@ impl Volume {
                 sb.version = version;
                 sb.to_bytes()
             };
+            // version() prefers the .vif version, which a leftover .vif sets
+            self.volume_info.write().unwrap().version = version.0 as u32;
             dat_file.seek(SeekFrom::Start(0))?;
             dat_file.write_all(&bytes)?;
             dat_file.sync_all()?;
@@ -4361,16 +4384,16 @@ impl Volume {
             .iter()
             .zip(&staged)
             .filter(|(_, r)| matches!(r, Ok(Some(_))))
-            .map(|((n, _), _)| n.last_modified)
+            .map(|((n, _), _)| n.append_at_ns)
             .max();
         let last = staged.iter().rposition(|r| matches!(r, Ok(Some(_))));
-        if let (Some(last_modified), Some(last)) = (written, last) {
+        if let (Some(append_at_ns), Some(last)) = (written, last) {
             // Sent one at a time, the last write to land would have cleared
             // the streak of the appends before it, and the ones after it
             // would have failed on top of that.
             let _guard = self.data_file_access_control.write_lock();
             let mut io = self.io.write().unwrap();
-            self.finish_write(&mut io, last_modified, sync, marks[last]);
+            self.finish_write(&mut io, append_at_ns, sync, marks[last]);
         }
 
         run.iter()
@@ -4550,7 +4573,7 @@ impl Volume {
             self.flush_idx(io)?;
         }
 
-        self.finish_write(io, n.last_modified, fsync, self.io_errors.mark());
+        self.finish_write(io, n.append_at_ns, fsync, self.io_errors.mark());
 
         // Return Size(n.DataSize) as the logical size, matching Go's doWriteRequest
         Ok((offset, Size(n.data_size as i32), false))
@@ -4747,20 +4770,24 @@ impl Volume {
         Ok(())
     }
 
+    /// Moves the clock the whole volume expires by. It takes the append time, as
+    /// a needle's last_modified is whatever the uploader sent.
+    fn advance_last_modified(&self, append_at_ns: u64) {
+        self.last_modified_ts_seconds
+            .fetch_max(append_at_ns / 1_000_000_000, Ordering::Relaxed);
+    }
+
     /// The bookkeeping after a write is fully down. `landed_at` is the point
     /// in the I/O error streak where the write landed; errors counted after
     /// it, by later appends of the same run, are not cleared.
     fn finish_write(
         &self,
         io: &mut VolumeIo,
-        last_modified: u64,
+        append_at_ns: u64,
         idx_synced: bool,
         landed_at: StreakMark,
     ) {
-        if self.last_modified_ts_seconds.load(Ordering::Relaxed) < last_modified {
-            self.last_modified_ts_seconds
-                .store(last_modified, Ordering::Relaxed);
-        }
+        self.advance_last_modified(append_at_ns);
 
         let checkpoint_ok = self.maybe_checkpoint_index(io, idx_synced);
 
@@ -4966,6 +4993,7 @@ impl Volume {
                     )
                     .is_ok()
                     && !old.has_ttl()
+                    && old.id == n.id
                     && old.cookie == n.cookie
                     && old.checksum == n.checksum
                     && old.data == n.data
@@ -6017,12 +6045,18 @@ impl Volume {
     /// the .dat size against the needles it indexes. Mirrors Go's Volume.Scrub.
     /// Returns (rows_walked, broken_needles).
     pub fn scrub(&self) -> Result<(u64, Vec<String>), VolumeError> {
+        let (count, broken, _) = self.scrub_needles()?;
+        Ok((count, broken))
+    }
+
+    /// `scrub` that also returns the needles whose records are damaged.
+    pub fn scrub_needles(&self) -> Result<(u64, Vec<String>, Vec<DamagedNeedle>), VolumeError> {
         let sync_guard = self.data_file_sync_lock.lock().unwrap();
         // declared before the scrub, so that its files are closed before the lease ends
         let mut guard = Some(self.data_file_access_control.read_lock());
         let scrub = match self.open_scrub()? {
             Ok(scrub) => scrub,
-            Err(msgs) => return Ok((0, msgs)),
+            Err(msgs) => return Ok((0, msgs, Vec::new())),
         };
         drop(sync_guard);
         // the object of a volume on a remote tier goes with its download
@@ -6030,6 +6064,23 @@ impl Volume {
             drop(guard.take());
         }
         Ok(scrub.run())
+    }
+
+    /// Whether a read of the needle gets the damaged record: it was neither deleted
+    /// nor written again since. An error means that this is not known. Mirrors Go's
+    /// Volume.ReadsRecordOf.
+    pub fn reads_record_of(&self, damaged: &DamagedNeedle) -> Result<bool, VolumeError> {
+        let _guard = self.data_file_access_control.read_lock();
+        if let Some(e) = self.unavailable_error() {
+            return Err(e);
+        }
+        let io = self.io.read().unwrap();
+        let Some(nm) = io.nm.as_ref() else {
+            return Ok(false);
+        };
+        Ok(self.lookup(nm, damaged.id)?.is_some_and(|nv| {
+            !nv.size.is_deleted() && nv.offset == damaged.offset && nv.size == damaged.size
+        }))
     }
 
     /// For a caller that holds the sync lock, without which the .dat can have a
@@ -7080,6 +7131,85 @@ impl Volume {
         needle_blob: &[u8],
         size: Size,
     ) -> Result<(), VolumeError> {
+        self.append_needle_blob(needle_id, needle_blob, size, false)
+    }
+
+    /// Write the record that another replica has of a needle, if the one of this volume
+    /// is damaged. It leaves a needle alone that was deleted or written again
+    /// meanwhile, and one of which the replica may have another version. Mirrors Go's
+    /// Volume.RepairNeedle.
+    pub fn repair_needle(
+        &self,
+        needle_id: NeedleId,
+        needle_blob: &[u8],
+        size: Size,
+    ) -> Result<(), VolumeError> {
+        self.append_needle_blob(needle_id, needle_blob, size, true)
+    }
+
+    /// For a caller that holds the locks of a write.
+    fn check_repair(
+        &self,
+        io: &VolumeIo,
+        needle_id: NeedleId,
+        needle_blob: &[u8],
+        size: Size,
+        found: Option<NeedleValue>,
+    ) -> Result<(), VolumeError> {
+        let refused = |why: &str| Err(VolumeError::NotRepaired(why.to_string()));
+        let nv = match found {
+            Some(nv) if !nv.size.is_deleted() => nv,
+            _ => return refused("it was deleted"),
+        };
+        if nv.size != size {
+            return refused("it was written again");
+        }
+        let (offset, version) = (nv.offset.to_actual_offset(), self.version());
+        let (mut intact, mut damaged) = (Needle::default(), Needle::default());
+        if let Err(e) = intact.read_bytes(needle_blob, offset, size, version) {
+            return refused(&format!("the other record is damaged, too: {e}"));
+        }
+        // The time of the write counts for the TTL, so the needle would come back.
+        if needle_expired(&intact) {
+            return refused("its TTL has passed");
+        }
+        let record = match self.read_needle_blob_unlocked(io, offset, size) {
+            Err(VolumeError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                return refused(
+                    "the volume ends before its record, so nothing tells which version it was",
+                );
+            }
+            Err(VolumeError::Io(e)) if is_storage_io_error(&e) => {
+                return refused(&format!(
+                    "its record cannot be read, so nothing tells which version it was: {e}"
+                ));
+            }
+            record => record?,
+        };
+        let read = damaged.read_bytes(&record, offset, size, version);
+        if read.is_ok() && damaged.id == needle_id {
+            return refused("it is not damaged");
+        }
+        // It is the same needle if the cookie is, and the data or the checksum of it.
+        let at = NEEDLE_HEADER_SIZE + size.0 as usize;
+        let checksum = record[at..at + NEEDLE_CHECKSUM_SIZE].try_into().unwrap();
+        let checksum = u32::from_be_bytes(checksum);
+        let same = checksum == intact.checksum.0
+            || checksum == intact.checksum.legacy_value()
+            || damaged.data == intact.data;
+        if damaged.cookie != intact.cookie || !same {
+            return refused("the other record may be another version of it");
+        }
+        Ok(())
+    }
+
+    fn append_needle_blob(
+        &self,
+        needle_id: NeedleId,
+        needle_blob: &[u8],
+        size: Size,
+        repair: bool,
+    ) -> Result<(), VolumeError> {
         let _sync_guard = self.data_file_sync_lock.lock().unwrap();
         let _writing = self.begin_writing();
         let _guard = self.data_file_access_control.write_lock();
@@ -7145,8 +7275,13 @@ impl Volume {
 
         // Dedup check: if the same needle already exists with matching content, skip the write.
         // Matches Go's WriteNeedleBlob which reads existing needle and compares cookie+checksum+data.
-        if let Some(nm) = &io.nm
-            && let Some(nv) = self.lookup(nm, needle_id)?
+        let found = match &io.nm {
+            Some(nm) => self.lookup(nm, needle_id)?,
+            None => None,
+        };
+        if repair {
+            self.check_repair(&io, needle_id, needle_blob, size, found)?;
+        } else if let Some(nv) = found
             && nv.size == size
         {
             let version = self.version();
@@ -7170,6 +7305,7 @@ impl Volume {
                     .is_ok()
                     && !old_needle.has_ttl()
                     && !new_needle.has_ttl()
+                    && old_needle.id == new_needle.id
                     && old_needle.cookie == new_needle.cookie
                     && old_needle.checksum == new_needle.checksum
                     && old_needle.data == new_needle.data
@@ -7235,6 +7371,7 @@ impl Volume {
         io.last_write_append_at_ns = append_at_ns;
         io.last_write_needle_key = needle_id;
         io.last_write_deleted = false;
+        self.advance_last_modified(append_at_ns);
 
         // Update needle map index
         let offset = Offset::from_actual_offset(dat_size);
@@ -11342,7 +11479,8 @@ mod tests {
         let dat_len_before = dat_len(&v);
         let last_append_before = v.io.read().unwrap().last_append_at_ns;
         let last_write_append_before = v.io.read().unwrap().last_write_append_at_ns;
-        let last_modified_before = v.last_modified_ts();
+        let last_modified_before = v.last_modified_ts() - 1000;
+        v.set_last_modified_ts_for_test(last_modified_before);
         let file_count_before = v.file_count();
 
         let mut writes = vec![
@@ -11350,9 +11488,6 @@ mod tests {
             (batch_needle(2, 0xbb, b"durable"), true),
             (batch_needle(3, 0xcc, b"lazy"), false),
         ];
-        for (n, _) in writes.iter_mut() {
-            n.last_modified = last_modified_before + 1000;
-        }
         v.fail_next_fsync_for_test(true);
         let results = v.write_needles_grouped(&mut writes);
         v.fail_next_fsync_for_test(false);
@@ -13162,9 +13297,9 @@ mod tests {
         );
     }
 
-    // A write's client supplied modified time can lie ahead of or behind when
-    // it was appended; the commit keeps the server-side write watermark the
-    // recovery scan would recompute.
+    // The clock can have drifted ahead of or behind when the last write was
+    // appended; the commit keeps the server-side write watermark the recovery
+    // scan would recompute.
     #[test]
     fn test_ttl_clock_at_commit_uses_append_time() {
         let tmp = TempDir::new().unwrap();
@@ -13183,17 +13318,56 @@ mod tests {
             cookie: Cookie(1),
             data,
             data_size: 4,
-            last_modified: future,
             ..Needle::default()
         };
         v.write_needle(&mut n, true, false).unwrap();
-        assert!(v.last_modified_ts() >= future);
+        v.set_last_modified_ts_for_test(future);
         let append_watermark_sec = v.io.read().unwrap().last_write_append_at_ns / 1_000_000_000;
 
         v.compact_by_index(0, 0, |_| true).unwrap();
         v.commit_compact().unwrap();
 
         assert_eq!(v.last_modified_ts(), append_watermark_sec);
+    }
+
+    // The expiry of a volume counts from when its last needle was appended,
+    // not from the modified time that came with the upload.
+    #[test]
+    fn test_ttl_clock_ignores_client_modified_time() {
+        let ttl = crate::storage::needle::ttl::TTL::read("1y").unwrap();
+        for fsync in [false, true] {
+            for last_modified in [1, u64::MAX] {
+                let tmp = TempDir::new().unwrap();
+                let v = make_ttl_volume(tmp.path().to_str().unwrap(), ttl);
+                let mut writes = vec![(batch_needle(1, 0xaa, b"data"), fsync)];
+                writes[0].0.last_modified = last_modified;
+                assert!(v.write_needles_grouped(&mut writes)[0].is_ok());
+
+                let append_at_sec = writes[0].0.append_at_ns / 1_000_000_000;
+                assert_eq!(v.expire_at_sec(), append_at_sec + ttl.to_seconds());
+            }
+        }
+    }
+
+    // volume.merge fills a new volume with copied needles only.
+    #[test]
+    fn test_ttl_clock_follows_copied_needles() {
+        let ttl = crate::storage::needle::ttl::TTL::read("5m").unwrap();
+        let (source_dir, target_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let source = make_ttl_volume(source_dir.path().to_str().unwrap(), ttl);
+        let target = make_ttl_volume(target_dir.path().to_str().unwrap(), ttl);
+        let mut n = batch_needle(1, 0xaa, b"data");
+        let (offset, _, _) = source.write_needle(&mut n, true, false).unwrap();
+        let blob = source.read_needle_blob(offset as i64, n.size).unwrap();
+
+        target
+            .write_needle_blob_and_index(NeedleId(1), &blob, n.size)
+            .unwrap();
+
+        let append_at_sec = target.io.read().unwrap().last_write_append_at_ns / 1_000_000_000;
+        assert_eq!(target.expire_at_sec(), append_at_sec + ttl.to_seconds());
+        assert!(!target.is_expired(target.content_size(), 1024 * 1024));
+        assert!(!target.is_expired_long_enough(10));
     }
 
     // A vacuum commit whose newest write was deleted first: the carried
@@ -13508,13 +13682,17 @@ mod tests {
         (1..=10).for_each(write);
 
         let scrub = v.open_scrub().unwrap().unwrap();
-        assert_eq!(scrub.run(), (10, Vec::new()));
+        assert_eq!(scrub.run(), (10, vec![], vec![]));
         write(11);
         v.delete_needle(&mut status_test_needle(5), false).unwrap();
-        assert_eq!(scrub.run(), (10, Vec::new()), "after a write and a delete");
+        assert_eq!(
+            scrub.run(),
+            (10, vec![], vec![]),
+            "after a write and a delete"
+        );
         v.compact_by_index(0, 0, |_| true).unwrap();
         v.commit_compact().unwrap();
-        assert_eq!(scrub.run(), (10, Vec::new()), "after a vacuum");
+        assert_eq!(scrub.run(), (10, vec![], vec![]), "after a vacuum");
         assert_eq!(v.scrub().unwrap(), (10, Vec::new()), "a new scrub");
     }
 
@@ -13555,7 +13733,7 @@ mod tests {
 
         let mut scrub = v.open_scrub().unwrap().unwrap();
         scrub.dat_size -= NEEDLE_PADDING_SIZE as u64;
-        let (_, broken) = scrub.run();
+        let (_, broken, _) = scrub.run();
         assert_eq!(broken.len(), 2, "{broken:?}");
         assert!(
             broken[0].starts_with("failed to read needle 2 on volume 1"),
@@ -13666,6 +13844,243 @@ mod tests {
             broken
         );
         assert_eq!(count, 2, "both .idx rows are walked");
+    }
+
+    /// A damaged needle that was deleted or written again since is not one whose reads
+    /// fail. The others are read again once the record of an intact replica is
+    /// written. Mirrors Go's TestScrubTellsWhichDamagedNeedlesAreRead.
+    #[test]
+    fn test_scrub_tells_which_damaged_needles_are_read() {
+        let tmp = TempDir::new().unwrap();
+        let v = make_test_volume(tmp.path().to_str().unwrap());
+        for id in 1..=5 {
+            v.write_needle(&mut status_test_needle(id), true, false)
+                .unwrap();
+        }
+        let mut blobs = HashMap::new();
+        for (id, at) in [
+            (1, NEEDLE_HEADER_SIZE + 4),
+            (2, COOKIE_SIZE),
+            (3, NEEDLE_HEADER_SIZE + 4),
+            (4, NEEDLE_HEADER_SIZE + 4),
+        ] {
+            let nv = {
+                let io = v.io.read().unwrap();
+                v.lookup(io.nm.as_ref().unwrap(), NeedleId(id))
+                    .unwrap()
+                    .unwrap()
+            };
+            let offset = nv.offset.to_actual_offset();
+            let blob = v.read_needle_blob(offset, nv.size).unwrap();
+            let mut dat = OpenOptions::new()
+                .write(true)
+                .open(v.file_name(".dat"))
+                .unwrap();
+            dat.seek(SeekFrom::Start(offset as u64 + at as u64))
+                .unwrap();
+            dat.write_all(&[!blob[at]]).unwrap();
+            blobs.insert(id, (blob, nv.size));
+        }
+        let mut again = status_test_needle(3);
+        again.data = vec![b'y'; 1024];
+        v.write_needle(&mut again, true, false).unwrap();
+        v.delete_needle(&mut status_test_needle(4), false).unwrap();
+
+        let scrub = || {
+            let (_, broken, damaged) = v.scrub_needles().unwrap();
+            assert_eq!(broken.len(), damaged.len(), "{broken:?}");
+            let read = damaged.iter().filter(|d| v.reads_record_of(d).unwrap());
+            let read: Vec<u64> = read.map(|d| d.id.0).collect();
+            (damaged.iter().map(|d| d.id.0).collect::<Vec<_>>(), read)
+        };
+        assert_eq!(scrub(), (vec![1, 2, 3, 4], vec![1, 2]));
+
+        for id in [1, 2] {
+            let (blob, size) = &blobs[&id];
+            v.repair_needle(NeedleId(id), blob, *size).unwrap();
+            let mut n = Needle {
+                id: NeedleId(id),
+                ..Needle::default()
+            };
+            v.read_needle(&mut n).unwrap();
+            assert_eq!(n.data, status_test_needle(id).data, "needle {id}");
+        }
+        // the old records are still there, and no read gets them
+        assert_eq!(scrub(), (vec![1, 2, 3, 4], vec![]));
+    }
+
+    /// A repair is asked for some time after the scrub that found the damage. It takes
+    /// the place of the damaged record of the same needle only. Mirrors Go's
+    /// TestRepairNeedle.
+    #[test]
+    fn test_repair_needle() {
+        let needle = |data: &[u8]| Needle {
+            id: NeedleId(1),
+            cookie: Cookie(7),
+            data: data.to_vec(),
+            data_size: data.len() as u32,
+            ..Needle::default()
+        };
+        let content = b"the content of the needle";
+        let as_long = b"the CONTENT of the needle";
+        let longer = b"other content of another length";
+        type Prepare<'a> = &'a dyn Fn(&Volume, &mut Vec<u8>, &dyn Fn(usize));
+        const DATA_AT: usize = NEEDLE_HEADER_SIZE + 4;
+        let cases: &[(&str, Prepare, &str)] = &[
+            ("data", &|_, _, flip| flip(DATA_AT), ""),
+            (
+                "checksum",
+                &|_, record, flip| {
+                    flip(NEEDLE_HEADER_SIZE + Needle::parse_header(record).2.0 as usize)
+                },
+                "",
+            ),
+            ("id", &|_, _, flip| flip(COOKIE_SIZE), ""),
+            ("size", &|_, _, flip| flip(NEEDLE_HEADER_SIZE - 1), ""),
+            ("not damaged", &|_, _, _| {}, "it is not damaged"),
+            (
+                "deleted",
+                &|v, _, flip| {
+                    flip(DATA_AT);
+                    v.delete_needle(&mut needle(b""), false).unwrap();
+                },
+                "it was deleted",
+            ),
+            (
+                "written again",
+                &|v, _, flip| {
+                    flip(DATA_AT);
+                    v.write_needle(&mut needle(longer), true, false).unwrap();
+                },
+                "it was written again",
+            ),
+            (
+                "another version",
+                &|v, _, flip| {
+                    v.write_needle(&mut needle(as_long), true, false).unwrap();
+                    flip(DATA_AT);
+                },
+                "may be another version",
+            ),
+            (
+                "both damaged",
+                &|_, record, flip| {
+                    flip(DATA_AT);
+                    record[DATA_AT + 1] ^= 1;
+                },
+                "the other record is damaged, too",
+            ),
+            (
+                "no record",
+                &|v, record, _| {
+                    let past_the_end = Offset::from_actual_offset(1024 * 1024);
+                    let size = Needle::parse_header(record).2;
+                    let mut io = v.io.write().unwrap();
+                    let nm = io.nm.as_mut().unwrap();
+                    nm.put(NeedleId(1), past_the_end, size).unwrap();
+                },
+                "the volume ends before its record",
+            ),
+            // a read of the unmapped start of the address space is an EIO
+            #[cfg(target_os = "linux")]
+            (
+                "unreadable",
+                &|v, _, _| {
+                    let mut io = v.io.write().unwrap();
+                    io.dat_file = Some(File::open("/proc/self/mem").unwrap());
+                    io.dat_reader = None;
+                },
+                "its record cannot be read",
+            ),
+        ];
+        for &(name, prepare, refused) in cases {
+            let tmp = TempDir::new().unwrap();
+            let v = make_test_volume(tmp.path().to_str().unwrap());
+            v.write_needle(&mut needle(content), true, false).unwrap();
+            let indexed = || {
+                let io = v.io.read().unwrap();
+                let nv = io.nm.as_ref().unwrap().get(NeedleId(1)).unwrap().unwrap();
+                (nv.offset.to_actual_offset(), nv.size)
+            };
+            let (offset, size) = indexed();
+            let mut record = v.read_needle_blob(offset, size).unwrap();
+            let flip = |at| {
+                let at = indexed().0 as usize + at;
+                let dat = v.file_name(".dat");
+                let byte = std::fs::read(&dat).unwrap()[at];
+                let mut dat = OpenOptions::new().write(true).open(dat).unwrap();
+                dat.seek(SeekFrom::Start(at as u64)).unwrap();
+                dat.write_all(&[byte ^ 1]).unwrap();
+            };
+            if refused.is_empty() {
+                let upload = |v: &Volume, _: NeedleId, _: &[u8], _: Size| {
+                    v.write_needle(&mut needle(content), true, false).map(|_| ())
+                };
+                type Write<'a> =
+                    &'a dyn Fn(&Volume, NeedleId, &[u8], Size) -> Result<(), VolumeError>;
+                let writes: [Write; 3] = [
+                    &Volume::repair_needle,
+                    &Volume::write_needle_blob_and_index,
+                    &upload,
+                ];
+                for write in writes {
+                    prepare(&v, &mut record, &flip);
+                    write(&v, NeedleId(1), &record, size).unwrap_or_else(|e| panic!("{name}: {e}"));
+                    let (offset, size) = indexed();
+                    let written = v.read_needle_blob(offset, size).unwrap();
+                    let mut n = Needle::default();
+                    n.read_bytes(&written, offset, size, v.version()).unwrap();
+                    assert_eq!((n.id, &n.data[..]), (NeedleId(1), &content[..]), "{name}");
+                }
+                continue;
+            }
+            prepare(&v, &mut record, &flip);
+            let before = indexed();
+            match v.repair_needle(NeedleId(1), &record, size) {
+                Err(VolumeError::NotRepaired(why)) if why.contains(refused) => {}
+                other => panic!("{name}: got {other:?}, want it refused: {refused}"),
+            }
+            assert_eq!(indexed(), before, "{name}: the index changed");
+        }
+    }
+
+    #[test]
+    fn test_repair_needle_with_ttl() {
+        use crate::storage::needle::TTL;
+        for (age, refused) in [(30u64, false), (90, true)] {
+            let tmp = TempDir::new().unwrap();
+            let v = make_test_volume(tmp.path().to_str().unwrap());
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            let written = now.as_secs() - age;
+            let mut n = status_test_needle(1);
+            n.last_modified = written;
+            n.set_has_last_modified_date();
+            n.ttl = Some(TTL::read("1m").unwrap());
+            n.set_has_ttl();
+            v.write_needle(&mut n, true, false).unwrap();
+            let nv = {
+                let io = v.io.read().unwrap();
+                io.nm.as_ref().unwrap().get(NeedleId(1)).unwrap().unwrap()
+            };
+            let offset = nv.offset.to_actual_offset();
+            let mut record = v.read_needle_blob(offset, nv.size).unwrap();
+            let at = NEEDLE_HEADER_SIZE + nv.size.0 as usize + NEEDLE_CHECKSUM_SIZE;
+            let written_ns = written * 1_000_000_000;
+            record[at..at + TIMESTAMP_SIZE].copy_from_slice(&written_ns.to_be_bytes());
+            let mut dat = OpenOptions::new()
+                .write(true)
+                .open(v.file_name(".dat"))
+                .unwrap();
+            let data_at = offset as u64 + NEEDLE_HEADER_SIZE as u64 + 4;
+            dat.seek(SeekFrom::Start(data_at)).unwrap();
+            dat.write_all(&[!n.data[0]]).unwrap();
+
+            match v.repair_needle(NeedleId(1), &record, nv.size) {
+                Ok(()) if !refused => {}
+                Err(VolumeError::NotRepaired(why)) if refused && why == "its TTL has passed" => {}
+                other => panic!("written {age} s ago: {other:?}, want refused: {refused}"),
+            }
+        }
     }
 
     /// The .dat offset a local delete's .idx row points at: the physical
@@ -15310,6 +15725,61 @@ mod tests {
                 assert_eq!(v.read_needle_with_option(&mut got, &mut option).unwrap(), 0);
                 assert_eq!(got.cookie, empty.cookie, "version {version:?}");
                 assert_eq!(v.get_io_error_state().1, 0, "version {version:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_new_volume_runs_as_its_super_block_version() {
+        for version in [VERSION_1, VERSION_2, VERSION_3] {
+            for leftover_vif in [false, true] {
+                let tmp = TempDir::new().unwrap();
+                let dir = tmp.path().to_str().unwrap();
+                if leftover_vif {
+                    fs::write(tmp.path().join("1.vif"), "{}").unwrap();
+                }
+                let open = || {
+                    Volume::new(
+                        dir,
+                        dir,
+                        VolumeId(1),
+                        NeedleMapKind::InMemory,
+                        &VolumeSpec {
+                            version,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap()
+                };
+                let v = open();
+                assert_eq!(v.version(), version, "leftover .vif {leftover_vif}");
+                let mut n = Needle {
+                    id: NeedleId(1),
+                    cookie: Cookie(0x1234),
+                    data: b"payload".to_vec(),
+                    data_size: 7,
+                    ..Needle::default()
+                };
+                v.write_needle(&mut n, true, false).unwrap();
+                drop(v);
+
+                let v = open();
+                assert_eq!(v.version(), version, "leftover .vif {leftover_vif}");
+                let read = || {
+                    let mut got = Needle {
+                        id: NeedleId(1),
+                        ..Needle::default()
+                    };
+                    let count = v
+                        .read_needle(&mut got)
+                        .unwrap_or_else(|e| panic!("version {version:?}: {e}"));
+                    assert_eq!(count, 7, "version {version:?}");
+                    got.data
+                };
+                assert_eq!(read(), b"payload");
+                v.compact_by_index(0, 0, |_| true).unwrap();
+                v.commit_compact().unwrap();
+                assert_eq!(read(), b"payload", "version {version:?} after a vacuum");
             }
         }
     }

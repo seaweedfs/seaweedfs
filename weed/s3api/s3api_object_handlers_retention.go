@@ -52,7 +52,9 @@ func (s3a *S3ApiServer) PutObjectRetentionHandler(w http.ResponseWriter, r *http
 
 	// Set retention on the object
 	// Each entry the update reads is checked again, as the one above was.
-	entry, logTsNs, err := s3a.setObjectRetention(bucket, object, versionId, retention, governanceBypassAllowed, func(entry *filer_pb.Entry) error {
+	entry, logTsNs, err := s3a.setObjectRetention(bucket, object, versionId, retention, func(entry *filer_pb.Entry) bool {
+		return governanceBypassAllowed && s3a.governanceBypassAllowedOn(r, entry, bucket, object)
+	}, func(entry *filer_pb.Entry) error {
 		return refusal(s3a.recheckPolicyWithObjectEntry(r, bucket, object, s3_constants.ACTION_PUT_OBJECT_RETENTION, entry.Extended, "PutObjectRetentionHandler"))
 	})
 	if err != nil {
@@ -121,8 +123,6 @@ func (s3a *S3ApiServer) GetObjectRetentionHandler(w http.ResponseWriter, r *http
 	// Get retention configuration for the object
 	retention, err := s3a.getObjectRetention(bucket, object, versionId)
 	if err != nil {
-		glog.Errorf("GetObjectRetentionHandler: failed to get retention: %v", err)
-
 		// Handle specific error cases
 		if errors.Is(err, ErrObjectNotFound) || errors.Is(err, ErrVersionNotFound) {
 			s3err.WriteErrorResponse(w, r, s3a.versionMissCode(bucket, object, versionId, err))
@@ -130,10 +130,11 @@ func (s3a *S3ApiServer) GetObjectRetentionHandler(w http.ResponseWriter, r *http
 		}
 
 		if errors.Is(err, ErrNoRetentionConfiguration) {
-			s3err.WriteErrorResponse(w, r, s3err.ErrObjectLockConfigurationNotFoundError)
+			s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchObjectLockConfiguration)
 			return
 		}
 
+		glog.Errorf("GetObjectRetentionHandler: failed to get retention: %v", err)
 		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
 		return
 	}

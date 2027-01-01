@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/apache/iceberg-go"
-	"github.com/apache/iceberg-go/table"
 	"github.com/google/uuid"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -600,6 +599,7 @@ func (h *S3TablesHandler) getTable(w http.ResponseWriter, r *http.Request, filer
 			IdentityActions:  identityActions,
 			ActionBoundary:   h.actionBoundaryFor(r),
 			IdentityPolicy:   h.identityPolicyFor(r),
+			isOwner:          h.ownerCheck(r, bucketMetadata.OwnerIdentity),
 			DefaultAllow:     h.defaultAllowFor(r),
 		})
 
@@ -746,6 +746,7 @@ func (h *S3TablesHandler) handleListTables(w http.ResponseWriter, r *http.Reques
 					IdentityActions:  identityActions,
 					ActionBoundary:   h.actionBoundaryFor(r),
 					IdentityPolicy:   h.identityPolicyFor(r),
+					isOwner:          h.ownerCheck(r, bucketMeta.OwnerIdentity),
 					DefaultAllow:     h.defaultAllowFor(r),
 				}) {
 				return ErrAccessDenied
@@ -802,6 +803,7 @@ func (h *S3TablesHandler) handleListTables(w http.ResponseWriter, r *http.Reques
 				IdentityActions:  identityActions,
 				ActionBoundary:   h.actionBoundaryFor(r),
 				IdentityPolicy:   h.identityPolicyFor(r),
+				isOwner:          h.ownerCheck(r, bucketMeta.OwnerIdentity),
 				DefaultAllow:     h.defaultAllowFor(r),
 			}) {
 				return ErrAccessDenied
@@ -1152,10 +1154,11 @@ func (h *S3TablesHandler) deleteTable(w http.ResponseWriter, r *http.Request, fi
 			IdentityActions:  identityActions,
 			ActionBoundary:   h.actionBoundaryFor(r),
 			IdentityPolicy:   h.identityPolicyFor(r),
+			isOwner:          h.ownerCheck(r, bucketMetadata.OwnerIdentity),
 			DefaultAllow:     h.defaultAllowFor(r),
 		})
 	if !allowed {
-		if h.canReadEntry("GetTable", principal, metadata.OwnerAccountID, bucketMetadata.OwnerAccountID, tablePolicy, bucketPolicy, tableARN, bucketARN, bucketName, namespaceName, tableName, bucketTags, tableTags, identityActions, r) {
+		if h.canReadEntry("GetTable", principal, metadata.OwnerAccountID, bucketMetadata.OwnerAccountID, bucketMetadata.OwnerIdentity, tablePolicy, bucketPolicy, tableARN, bucketARN, bucketName, namespaceName, tableName, bucketTags, tableTags, identityActions, r) {
 			h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, "not authorized to delete table")
 		} else {
 			h.writeError(w, http.StatusNotFound, ErrCodeNoSuchTable, fmt.Sprintf("table %s not found", tableName))
@@ -1396,7 +1399,7 @@ func (h *S3TablesHandler) deleteTable(w http.ResponseWriter, r *http.Request, fi
 			h.writeError(w, http.StatusConflict, ErrCodeConflict, "table changed during delete, retry the request")
 			return err
 		}
-		if errors.Is(err, ErrLocationInUse) {
+		if errors.Is(err, ErrLocationInUse) || errors.Is(err, ErrObjectLocked) {
 			h.writeError(w, http.StatusConflict, ErrCodeConflict, err.Error())
 			return err
 		}
@@ -1443,6 +1446,7 @@ var renamedTableAttributes = []string{
 	ExtendedKeyIngest,
 	filer_pb.ExtLockRequiredKey,
 	ExtendedKeyTopicDetached,
+	ExtendedKeyCompactionKeyRanges,
 }
 
 // catalogEntryKind describes the entry a rename operates on, so tables and
@@ -1462,6 +1466,8 @@ type catalogEntryKind struct {
 	// resourceARN builds the ARN a policy scoped to this entry would name, so a
 	// view is authorized against its view ARN and not a table ARN.
 	resourceARN func(h *S3TablesHandler, ownerAccountID, bucketName, id string) string
+	// entryOps are the operations on one entry that a Deny can stop.
+	entryOps []string
 }
 
 var (
@@ -1477,6 +1483,12 @@ var (
 		resourceARN: func(h *S3TablesHandler, ownerAccountID, bucketName, id string) string {
 			return h.generateTableARN(ownerAccountID, bucketName, id)
 		},
+		entryOps: []string{
+			"GetTable", "GetTableMetadataLocation", "UpdateTable", "UpdateTableMetadataLocation", "DeleteTable",
+			"GetTablePolicy", "PutTablePolicy", "DeleteTablePolicy",
+			"GetTableMaintenanceConfiguration", "PutTableMaintenanceConfiguration", "GetTableMaintenanceJobStatus",
+			"TagResource", "UntagResource", "ListTagsForResource", "GetTableData", "PutTableData",
+		},
 	}
 	viewEntryKind = catalogEntryKind{
 		entryType:    EntryTypeView,
@@ -1490,6 +1502,7 @@ var (
 		resourceARN: func(h *S3TablesHandler, ownerAccountID, bucketName, id string) string {
 			return h.generateViewARN(ownerAccountID, bucketName, id)
 		},
+		entryOps: []string{"GetView", "UpdateView", "DeleteView"},
 	}
 )
 
@@ -1567,7 +1580,7 @@ func tablePurgeDir(entry *filer_pb.Entry, tablePath, bucketName string) (string,
 // denied write would touch. A denied write is then answered with 403 — the
 // refusal leaks nothing a reader could not load anyway — while a caller that
 // cannot see the entry keeps the not-found veil.
-func (h *S3TablesHandler) canReadEntry(readOp, principal, tableOwner, bucketOwner, tablePolicy, bucketPolicy, tableARN, bucketARN, bucketName, namespace, name string, bucketTags, tableTags map[string]string, identityActions []string, r *http.Request) bool {
+func (h *S3TablesHandler) canReadEntry(readOp, principal, tableOwner, bucketOwner, ownerIdentity, tablePolicy, bucketPolicy, tableARN, bucketARN, bucketName, namespace, name string, bucketTags, tableTags map[string]string, identityActions []string, r *http.Request) bool {
 	ctx := &PolicyContext{
 		TrustedIssuers:   h.trustedIssuers(r),
 		Subject:          callerSubject(r),
@@ -1581,6 +1594,7 @@ func (h *S3TablesHandler) canReadEntry(readOp, principal, tableOwner, bucketOwne
 		IdentityActions:  identityActions,
 		ActionBoundary:   h.actionBoundaryFor(r),
 		IdentityPolicy:   h.identityPolicyFor(r),
+		isOwner:          h.ownerCheck(r, ownerIdentity),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}
 	return CheckTableOrBucketPermission(readOp, principal,
@@ -1629,6 +1643,21 @@ func markSourceGone(err error) error {
 		return fmt.Errorf("%w: %w", errSourceGone, err)
 	}
 	return err
+}
+
+// renameRemovesDeny returns an operation on the entry that the caller's IAM policies or
+// the bucket policy deny under the name in src and not under the one in dest, or "".
+func renameRemovesDeny(kind catalogEntryKind, principal, bucketPolicy, bucketARN, srcARN, destARN string, src, dest *PolicyContext) string {
+	denied := func(operation, resourceARN string, ctx *PolicyContext) bool {
+		return deniedByPolicy(operation, principal, bucketPolicy, resourceARN, ctx) ||
+			deniedByPolicy(operation, principal, bucketPolicy, bucketARN, ctx)
+	}
+	for _, operation := range kind.entryOps {
+		if denied(operation, srcARN, src) && !denied(operation, destARN, dest) {
+			return operation
+		}
+	}
+	return ""
 }
 
 func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Request, filerClient FilerClient, kind catalogEntryKind) error {
@@ -1786,6 +1815,7 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 			IdentityActions:  identityActions,
 			ActionBoundary:   h.actionBoundaryFor(r),
 			IdentityPolicy:   h.identityPolicyFor(r),
+			isOwner:          h.ownerCheck(r, bucketMetadata.OwnerIdentity),
 			DefaultAllow:     h.defaultAllowFor(r),
 		})
 	if !allowed {
@@ -1793,7 +1823,7 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 		if !kind.tagsForRead {
 			readTags = nil
 		}
-		if h.canReadEntry(kind.readOp, principal, metadata.OwnerAccountID, bucketMetadata.OwnerAccountID, tablePolicy, bucketPolicy, tableARN, bucketARN, bucketName, srcNamespace, srcName, bucketTags, readTags, identityActions, r) {
+		if h.canReadEntry(kind.readOp, principal, metadata.OwnerAccountID, bucketMetadata.OwnerAccountID, bucketMetadata.OwnerIdentity, tablePolicy, bucketPolicy, tableARN, bucketARN, bucketName, srcNamespace, srcName, bucketTags, readTags, identityActions, r) {
 			h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, "not authorized to rename "+kind.noun)
 		} else {
 			h.writeError(w, http.StatusNotFound, kind.notFoundCode, fmt.Sprintf("%s %s not found", kind.noun, srcName))
@@ -1858,6 +1888,7 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 			IdentityActions:  identityActions,
 			ActionBoundary:   h.actionBoundaryFor(r),
 			IdentityPolicy:   h.identityPolicyFor(r),
+			isOwner:          h.ownerCheck(r, bucketMetadata.OwnerIdentity),
 			DefaultAllow:     h.defaultAllowFor(r),
 		}) {
 		h.writeError(w, http.StatusNotFound, ErrCodeNoSuchNamespace, fmt.Sprintf("namespace %s not found", destNamespace))
@@ -1904,6 +1935,38 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 			}
 		}
 		message := fmt.Sprintf("a %s without a stored location cannot be renamed: its files stay at its name path", kind.noun)
+		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, message)
+		return errors.New(message)
+	}
+
+	// The ARN comes from the name, so the policy that goes with the entry has to
+	// name the new one. What still relies on the old name must not get lost.
+	destARN := kind.resourceARN(h, metadata.OwnerAccountID, bucketName, destNamespace+"/"+destName)
+	destPolicy := movedPolicy(tablePolicy, tableARN, destARN)
+	srcContext := &PolicyContext{
+		TrustedIssuers:   h.trustedIssuers(r),
+		Subject:          callerSubject(r),
+		CallerArns:       callerArns(r),
+		IsLocalAccountID: h.localAccountIDs,
+		TableBucketName:  bucketName,
+		Namespace:        srcNamespace,
+		TableName:        srcName,
+		TableBucketTags:  bucketTags,
+		ResourceTags:     tableTags,
+		IdentityActions:  identityActions,
+		ActionBoundary:   h.actionBoundaryFor(r),
+		IdentityPolicy:   h.identityPolicyFor(r),
+		anyRequestTags:   true,
+	}
+	destContext := *srcContext
+	destContext.Namespace, destContext.TableName = destNamespace, destName
+	if operation := renameRemovesDeny(kind, principal, bucketPolicy, bucketARN, tableARN, destARN, srcContext, &destContext); operation != "" {
+		message := fmt.Sprintf("not authorized to rename %s: %s is denied under the current name and not under the new one", kind.noun, operation)
+		h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, message)
+		return NewAuthError(kind.renameOp, principal, message)
+	}
+	if denyLeftBehind(tablePolicy, tableARN, srcContext, destPolicy, destARN, &destContext) {
+		message := fmt.Sprintf("the policy of the %s has a Deny that does not cover the new name, change the policy first", kind.noun)
 		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, message)
 		return errors.New(message)
 	}
@@ -1962,8 +2025,8 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 			}
 			written[ExtendedKeyTags] = tagsBytes
 		}
-		if tablePolicy != "" {
-			written[ExtendedKeyPolicy] = []byte(tablePolicy)
+		if destPolicy != "" {
+			written[ExtendedKeyPolicy] = []byte(destPolicy)
 		}
 		if len(maintenanceXattr) > 0 {
 			written[ExtendedKeyMaintenance] = maintenanceXattr
@@ -1972,8 +2035,9 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 			written[ExtendedKeyMaintenanceStatus] = maintenanceStatusXattr
 		}
 		// The table lock goes with the table, and so does the mark that
-		// makes its writes name it, and the mark of a topic that left it.
-		for _, key := range []string{ExtendedKeyIngest, filer_pb.ExtLockRequiredKey, ExtendedKeyTopicDetached} {
+		// makes its writes name it, the mark of a topic that left it, and
+		// what its compaction remembers.
+		for _, key := range []string{ExtendedKeyIngest, filer_pb.ExtLockRequiredKey, ExtendedKeyTopicDetached, ExtendedKeyCompactionKeyRanges} {
 			if data, ok := srcExtended[key]; ok {
 				written[key] = data
 			}
@@ -2149,7 +2213,7 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 		hold.Path = destPath
 	}
 	h.writeJSON(w, http.StatusOK, &RenameTableResponse{
-		TableARN:         kind.resourceARN(h, metadata.OwnerAccountID, bucketName, destNamespace+"/"+destName),
+		TableARN:         destARN,
 		MetadataLocation: metadata.MetadataLocation,
 	})
 	return nil
@@ -2282,11 +2346,12 @@ func (h *S3TablesHandler) authorizeUpdateTable(w http.ResponseWriter, r *http.Re
 			IdentityActions:  identityActions,
 			ActionBoundary:   h.actionBoundaryFor(r),
 			IdentityPolicy:   h.identityPolicyFor(r),
+			isOwner:          h.ownerCheck(r, bucketMetadata.OwnerIdentity),
 			DefaultAllow:     h.defaultAllowFor(r),
 		})
 
 	if !allowed {
-		if h.canReadEntry("GetTable", principal, metadata.OwnerAccountID, bucketMetadata.OwnerAccountID, tablePolicy, bucketPolicy, tableARN, bucketARN, bucketName, namespaceName, tableName, bucketTags, tableTags, identityActions, r) {
+		if h.canReadEntry("GetTable", principal, metadata.OwnerAccountID, bucketMetadata.OwnerAccountID, bucketMetadata.OwnerIdentity, tablePolicy, bucketPolicy, tableARN, bucketARN, bucketName, namespaceName, tableName, bucketTags, tableTags, identityActions, r) {
 			h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, "not authorized to update table")
 		} else {
 			h.writeError(w, http.StatusNotFound, ErrCodeNoSuchTable, "table not found")
@@ -2510,7 +2575,7 @@ func (h *S3TablesHandler) checkMetadataFile(w http.ResponseWriter, r *http.Reque
 		h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, fmt.Sprintf("failed to read metadata at %s", metadataLocation))
 		return "", err
 	}
-	metadata, err := table.ParseMetadataBytes(data)
+	metadata, err := ParseTableMetadata(data)
 	if err != nil {
 		return invalid(fmt.Errorf("invalid metadata at %s: %w", metadataLocation, err))
 	}
@@ -2661,6 +2726,7 @@ func (h *S3TablesHandler) authorizeCreateTable(w http.ResponseWriter, r *http.Re
 		IdentityActions:  identityActions,
 		ActionBoundary:   h.actionBoundaryFor(r),
 		IdentityPolicy:   h.identityPolicyFor(r),
+		isOwner:          h.ownerCheck(r, bucketMetadata.OwnerIdentity),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}
 	if !CheckTableOrBucketPermission("CreateTable", accountID,
@@ -2743,6 +2809,6 @@ func (h *S3TablesHandler) mayReadTable(r *http.Request, filerClient FilerClient,
 	}
 	tableARN := h.generateTableARN(ownerAccountID, bucketName, namespaceName+"/"+tableName)
 	bucketARN := h.generateTableBucketARN(auth.bucketMetadata.OwnerAccountID, bucketName)
-	return h.canReadEntry("GetTable", h.getAccountID(r), ownerAccountID, auth.bucketMetadata.OwnerAccountID, auth.resourcePolicy, auth.bucketPolicy,
+	return h.canReadEntry("GetTable", h.getAccountID(r), ownerAccountID, auth.bucketMetadata.OwnerAccountID, auth.bucketMetadata.OwnerIdentity, auth.resourcePolicy, auth.bucketPolicy,
 		tableARN, bucketARN, bucketName, namespaceName, tableName, auth.bucketTags, tableTags, getIdentityActions(r), r), nil
 }

@@ -295,6 +295,48 @@ func TestDeleteEmptyParentDirectoriesKeepsADirectoryHoldingAnObject(t *testing.T
 	}
 }
 
+// A file can take the name of a folder that was emptied before.
+func TestDeleteEmptyParentDirectoriesKeepsAFile(t *testing.T) {
+	f, stub := newTestFilerWithStubStore(t)
+	f.DirBucketsPath = "/buckets"
+	now := time.Now()
+	for _, dir := range []string{"/buckets", "/buckets/cam"} {
+		putSweepTestEntry(t, stub, dir, true, 0, now)
+	}
+	putSweepTestEntry(t, stub, "/buckets/cam/day1", false, 0, now)
+
+	f.DeleteEmptyParentDirectories(context.Background(), "/buckets/cam/day1", "/buckets")
+	if stub.getEntry("/buckets/cam/day1") == nil {
+		t.Fatal("removed the file stored at the folder's path")
+	}
+}
+
+func TestDeleteEmptyParentDirectoriesLeavesAPathInUse(t *testing.T) {
+	f, stub := newTestFilerWithStubStore(t)
+	f.DirBucketsPath = "/buckets"
+	now := time.Now()
+	for _, dir := range []string{"/buckets", "/buckets/cam", "/buckets/cam/2024", "/buckets/cam/2024/day1"} {
+		putSweepTestEntry(t, stub, dir, true, 0, now)
+	}
+
+	for _, written := range []util.FullPath{"/buckets/cam/2024", "/buckets/cam/2024/day1", "/buckets/cam/2024/day1/a.mp4"} {
+		unlock, _ := LockEntryPaths(f.EntryLockTable, "write", written)
+		f.DeleteEmptyParentDirectories(context.Background(), "/buckets/cam/2024/day1", "/buckets")
+		unlock()
+		if stub.getEntry("/buckets/cam/2024/day1") == nil {
+			t.Fatalf("removed during a write of %s", written)
+		}
+	}
+
+	// A write beside the folders is no obstacle, and no lock is left from above.
+	unlock, _ := LockEntryPaths(f.EntryLockTable, "write", "/buckets/cam/2025")
+	defer unlock()
+	f.DeleteEmptyParentDirectories(context.Background(), "/buckets/cam/2024/day1", "/buckets")
+	if stub.getEntry("/buckets/cam/2024/day1") != nil || stub.getEntry("/buckets/cam/2024") != nil {
+		t.Fatal("the empty directories are still stored")
+	}
+}
+
 // An overwrite keeps the creation time a TTL counts from.
 func TestCreateEntryOverAFileKeepsItFromExpiringAtOnce(t *testing.T) {
 	for _, tc := range []struct {

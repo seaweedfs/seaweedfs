@@ -35,13 +35,12 @@ type IAMManagerProvider interface {
 
 // S3IAMIntegration provides IAM integration for S3 API
 type S3IAMIntegration struct {
-	iamManager     *integration.IAMManager
-	stsService     *sts.STSService
-	filerAddress   string
-	enabled        bool
-	trustedProxies atomic.Pointer[policy_engine.TrustedProxies]
-	// multipartSSELookup is BucketPolicyEngine.MultipartSSELookup
-	multipartSSELookup func(bucket, object, uploadID string) string
+	iamManager       *integration.IAMManager
+	stsService       *sts.STSService
+	filerAddress     string
+	enabled          bool
+	trustedProxies   atomic.Pointer[policy_engine.TrustedProxies]
+	uploadConditions func(bucket, object, uploadID string) map[string][]string // see BucketPolicyEngine
 }
 
 // NewS3IAMIntegration creates a new S3 IAM integration
@@ -148,42 +147,19 @@ func (s3iam *S3IAMIntegration) AuthenticateJWT(ctx context.Context, r *http.Requ
 			return nil, s3err.ErrAccessDenied
 		}
 
-		// Create claims map and populate with standard claims and attributes
-		claims := make(map[string]interface{}, len(identity.Attributes)+5)
+		// What policies know of the identity is the same as in a session for this token.
+		claims := identity.Claims
 
-		// Add all attributes from the identity to the claims
-		// This makes attributes like "preferred_username" available for policy substitution
-		for k, v := range identity.Attributes {
-			claims[k] = v
-		}
-
-		// Add standard OIDC fields to claims so they are available as variables
-		// This ensures ${jwt:email}, ${jwt:name}, etc. work as documented in the wiki
-		if identity.Email != "" {
-			claims["email"] = identity.Email
-		}
-		if identity.DisplayName != "" {
-			claims["name"] = identity.DisplayName
-		}
-		if len(identity.Groups) > 0 {
-			claims["groups"] = identity.Groups
-		}
-
-		// Set critical claims explicitly, overwriting any from attributes to ensure correctness.
-		claims["sub"] = identity.UserID
+		// Set critical claims explicitly, overwriting any from the token to ensure correctness.
 		claims["role"] = identity.RoleArn
-		claims[s3_constants.SessionOwnersClaim] = s3iam.stsService.RoleARNs(identity.RoleArn)
+		owners, err := s3iam.iamManager.SessionOwners(ctx, nil, identity.RoleArn)
+		if err != nil {
+			glog.Errorf("OIDC bearer token: %v", err)
+			return nil, s3err.ErrInternalError
+		}
+		claims[s3_constants.SessionOwnersClaim] = owners
 		claims["iss"] = identity.Issuer
 
-		// The bare sub collides across issuers; aws:userid carries the same
-		// (sub, iss) hash STS sessions already expose, so downstream ownership
-		// keys stay namespaced per identity provider. A claim the token itself
-		// supplies is always scrubbed, never adopted.
-		if parentUser := sts.ComputeParentUser(identity.UserID, identity.Issuer); parentUser != "" {
-			claims["aws:userid"] = parentUser
-		} else {
-			delete(claims, "aws:userid")
-		}
 		if issuers := s3iam.trustedOIDCIssuers(ctx); len(issuers) > 0 {
 			claims["seaweed:oidc-issuers"] = strings.Join(issuers, " ")
 		} else {
@@ -276,6 +252,7 @@ func (s3iam *S3IAMIntegration) AuthorizeAction(ctx context.Context, identity *IA
 		// session state when a token is actually present.
 		SessionToken:   identity.SessionToken,
 		RequestContext: requestContext,
+		OriginalGrants: policy_engine.OriginalGrantConditionsFromRequest(r),
 		PolicyNames:    identity.PolicyNames,
 	}
 
@@ -446,16 +423,11 @@ func (s3iam *S3IAMIntegration) extractRequestContext(r *http.Request) map[string
 		context["referer"] = referer
 	}
 
-	for key, values := range policy_engine.RequestConditionValues(r) {
+	values := policy_engine.RequestConditionValues(r)
+	bucket, object := s3_constants.GetBucketAndObject(r)
+	addUploadConditions(values, r, ResolveS3Action(r, string(s3_constants.ACTION_WRITE), bucket, object), bucket, object, s3iam.uploadConditions)
+	for key, values := range values {
 		context[key] = values
-	}
-	const sseKey = "s3:x-amz-server-side-encryption"
-	if _, sent := context[sseKey]; !sent {
-		bucket, object := s3_constants.GetBucketAndObject(r)
-		s3Action := ResolveS3Action(r, string(s3_constants.ACTION_WRITE), bucket, object)
-		if sse := inheritedSSE(r, s3Action, bucket, object, s3iam.multipartSSELookup); sse != "" {
-			context[sseKey] = []string{sse}
-		}
 	}
 
 	for key, values := range vectorIAMConditions(r) {
@@ -514,8 +486,7 @@ type OIDCIdentity struct {
 	Issuer      string
 	Email       string
 	DisplayName string
-	Groups      []string
-	Attributes  map[string]string
+	Claims      map[string]interface{}
 }
 
 // validateExternalOIDCToken validates an external OIDC token using the STS service's secure issuer-based lookup
@@ -578,8 +549,7 @@ func (s3iam *S3IAMIntegration) validateExternalOIDCToken(ctx context.Context, to
 		Issuer:      externalIdentity.Issuer,
 		Email:       externalIdentity.Email,
 		DisplayName: externalIdentity.DisplayName,
-		Groups:      externalIdentity.Groups,
-		Attributes:  externalIdentity.Attributes,
+		Claims:      sts.WebIdentityRequestContext(externalIdentity),
 	}, nil
 }
 

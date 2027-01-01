@@ -23,6 +23,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/credential/memory"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -252,7 +253,7 @@ func TestIamApiDeleteUserPolicyTargeted(t *testing.T) {
 	assert.Empty(t, policies.InlinePolicies["alice"])
 }
 
-// halfDeleteStore fails one of the two writes of a policy delete, once.
+// halfDeleteStore fails one of the two writes of a policy delete or a policy put, once.
 type halfDeleteStore struct {
 	*memory.MemoryStore
 	failing string
@@ -280,6 +281,16 @@ func (s *halfDeleteStore) SaveConfiguration(ctx context.Context, config *iam_pb.
 		return err
 	}
 	return s.MemoryStore.SaveConfiguration(ctx, config)
+}
+
+func (s *halfDeleteStore) PutUserInlinePolicy(ctx context.Context, userName, policyName string, document policy_engine.PolicyDocument) error {
+	if err := s.fail("PutUserInlinePolicy"); err != nil {
+		return err
+	}
+	if s.failing == "UpdateUser after it" {
+		s.failing = "UpdateUser"
+	}
+	return s.MemoryStore.PutUserInlinePolicy(ctx, userName, policyName, document)
 }
 
 func (s *halfDeleteStore) DeleteUserInlinePolicy(ctx context.Context, userName, policyName string) error {
@@ -365,6 +376,52 @@ func TestIamApiDeleteUserPolicyAgainReachesTheOtherServers(t *testing.T) {
 	store.updates = 0
 	require.Equal(t, http.StatusNotFound, post("DeleteUserPolicy"))
 	require.Equal(t, 1, store.updates)
+}
+
+// A user with s3:* on every bucket has the Admin action. If a put of a narrower policy
+// fails half way, the user may do no more than before, and the same request completes it.
+func TestIamApiNarrowerUserPolicyAgainAfterAFailure(t *testing.T) {
+	const accessKey = "AKIATESTFAKEKEY00001"
+	for _, write := range []string{"UpdateUser", "PutUserInlinePolicy", "UpdateUser after it"} {
+		t.Run(write, func(t *testing.T) {
+			ctx := context.Background()
+			srv, cm, _ := iamApiServerWithCredentialManager()
+			srv.s3ApiConfig = &IamS3ApiConfigure{option: &IamServerOption{}, credentialManager: cm}
+			store := &halfDeleteStore{MemoryStore: cm.Store.(*memory.MemoryStore)}
+			cm.Store = store
+			require.NoError(t, cm.CreateUser(ctx, &iam_pb.Identity{Name: "alice", Credentials: []*iam_pb.Credential{{AccessKey: accessKey, SecretKey: "secret"}}}))
+			put := func(action string) int {
+				document := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"` + action + `","Resource":"arn:aws:s3:::*"}]}`
+				form := url.Values{"Action": {"PutUserPolicy"}, "UserName": {"alice"}, "PolicyName": {"p"}, "PolicyDocument": {document}}
+				req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form.Encode()))
+				req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+				rr := httptest.NewRecorder()
+				srv.DoActions(rr, req)
+				require.NoError(t, srv.iam.LoadS3ApiConfigurationFromCredentialManager())
+				return rr.Code
+			}
+			administers := func() bool {
+				alice, _, found := srv.iam.LookupByAccessKey(accessKey)
+				require.True(t, found)
+				return srv.iam.AuthorizeIamAction(httptest.NewRequest(http.MethodPost, "/", nil), alice, "CreateAccessKey", "bob") == s3err.ErrNone
+			}
+			actions := func() []string {
+				alice, err := cm.GetUser(ctx, "alice")
+				require.NoError(t, err)
+				return alice.Actions
+			}
+			require.Equal(t, http.StatusOK, put("s3:*"))
+			require.Equal(t, []string{"Admin"}, actions())
+			require.False(t, administers())
+
+			store.failing = write
+			require.Equal(t, http.StatusInternalServerError, put("s3:GetObject"))
+			require.False(t, administers())
+			require.Equal(t, http.StatusOK, put("s3:GetObject"))
+			require.False(t, administers())
+			require.Equal(t, []string{"Read"}, actions())
+		})
+	}
 }
 
 // revokingStore revokes an access key of alice, as another server can, once a request

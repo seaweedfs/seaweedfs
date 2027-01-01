@@ -19,7 +19,7 @@ import (
 //   - fenced: the gate's decision on a fencing round (promotionEvidenceFor
 //     with the round's fenced epoch);
 //   - heal: the line's own primary continued after a fencing round that
-//     published nothing;
+//     published nothing, or after its process restarted;
 //   - planned: a planned move after its guard (failback, rebalance), and the
 //     single-replica workspace clean move.
 func TestPromotionBasisCensus(t *testing.T) {
@@ -27,7 +27,7 @@ func TestPromotionBasisCensus(t *testing.T) {
 		"core/authority/controller.go plannedEvidence BasisPlanned",
 		"core/authority/workspace.go MoveWorkspace BasisPlanned",
 		"core/host/master/planned_move.go plannedMoveEvidenceAt BasisPlanned",
-		"core/host/master/product_loop.go healAfterFailedFence BasisHeal",
+		"core/host/master/product_loop.go continuationAsk BasisHeal",
 		"core/host/master/product_loop.go promotionEvidenceFor BasisFenced",
 	}
 	root := filepath.Join("..", "..")

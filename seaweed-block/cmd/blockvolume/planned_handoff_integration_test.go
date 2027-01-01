@@ -330,7 +330,15 @@ func startHandoffEnvOnCluster(t *testing.T, n int, targets []string, tlsNotAfter
 
 	// 3. The setup answers before any blockvolume runs.
 	env.show = []string{"ops", "workspace", "show", "--master", h.masterAddr, "--volume", "v1"}
-	out, _ := h.command(t, env.show...)
+	var out string
+	poll(t, time.Minute, "the master never answered workspace show", func() bool {
+		stdout, stderr, code := h.run(t, env.show...)
+		if code != 0 && code != 75 {
+			t.Fatalf("workspace show: exit %d: %s %s", code, stdout, stderr)
+		}
+		out = stdout
+		return code == 0
+	})
 	must(checkShowBeforeStart(out))
 	// Cache the identities imported by the master while it is available. Some
 	// tests assemble restart arguments after deliberately stopping the master.

@@ -165,7 +165,7 @@ func (s3a *S3ApiServer) DeleteBucketPolicyHandler(w http.ResponseWriter, r *http
 	// Check if bucket policy exists
 	if _, err := s3a.getBucketPolicy(bucket); err != nil {
 		if errors.Is(err, ErrPolicyNotFound) {
-			s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchBucketPolicy)
+			w.WriteHeader(http.StatusNoContent)
 		} else if errors.Is(err, ErrBucketNotFound) {
 			s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchBucket)
 		} else {
@@ -293,7 +293,7 @@ func (s3a *S3ApiServer) updateBucketPolicyInIAM(bucket string, policyDoc *policy
 
 // ensureBucketPolicyInIAM backfills the IAM mirror for a policy the
 // subscription never saw change (one that predates the IAM integration).
-// Called from the lazy bucket-config load; a present mirror is left alone.
+// Called from the lazy bucket-config load; a mirror of the same policy is left alone.
 func (s3a *S3ApiServer) ensureBucketPolicyInIAM(bucket string, policyJSON []byte) {
 	iamManager := s3a.bucketPolicyIAMManager()
 	if iamManager == nil {

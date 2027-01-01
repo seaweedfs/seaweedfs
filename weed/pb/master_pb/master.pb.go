@@ -1552,7 +1552,8 @@ func (x *LockRingUpdate) GetVersion() int64 {
 type LookupVolumeRequest struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	VolumeOrFileIds []string               `protobuf:"bytes,1,rep,name=volume_or_file_ids,json=volumeOrFileIds,proto3" json:"volume_or_file_ids,omitempty"`
-	Collection      string                 `protobuf:"bytes,2,opt,name=collection,proto3" json:"collection,omitempty"` // optional, a bit faster if provided.
+	Collection      string                 `protobuf:"bytes,2,opt,name=collection,proto3" json:"collection,omitempty"`                             // optional, a bit faster if provided.
+	ChunkManifest   bool                   `protobuf:"varint,3,opt,name=chunk_manifest,json=chunkManifest,proto3" json:"chunk_manifest,omitempty"` // the auth of a file id also allows storing it as a chunk manifest.
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
 }
@@ -1599,6 +1600,13 @@ func (x *LookupVolumeRequest) GetCollection() string {
 		return x.Collection
 	}
 	return ""
+}
+
+func (x *LookupVolumeRequest) GetChunkManifest() bool {
+	if x != nil {
+		return x.ChunkManifest
+	}
+	return false
 }
 
 type LookupVolumeResponse struct {
@@ -4024,12 +4032,13 @@ func (x *GetMasterConfigurationResponse) GetMaintenanceSleepMinutes() uint32 {
 }
 
 type ListClusterNodesRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	ClientType    string                 `protobuf:"bytes,1,opt,name=client_type,json=clientType,proto3" json:"client_type,omitempty"`
-	FilerGroup    string                 `protobuf:"bytes,2,opt,name=filer_group,json=filerGroup,proto3" json:"filer_group,omitempty"`
-	Limit         int32                  `protobuf:"varint,4,opt,name=limit,proto3" json:"limit,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	ClientType     string                 `protobuf:"bytes,1,opt,name=client_type,json=clientType,proto3" json:"client_type,omitempty"`
+	FilerGroup     string                 `protobuf:"bytes,2,opt,name=filer_group,json=filerGroup,proto3" json:"filer_group,omitempty"`
+	Limit          int32                  `protobuf:"varint,4,opt,name=limit,proto3" json:"limit,omitempty"`
+	AllFilerGroups bool                   `protobuf:"varint,5,opt,name=all_filer_groups,json=allFilerGroups,proto3" json:"all_filer_groups,omitempty"` // nodes of every group, whatever filer_group says
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *ListClusterNodesRequest) Reset() {
@@ -4081,6 +4090,13 @@ func (x *ListClusterNodesRequest) GetLimit() int32 {
 		return x.Limit
 	}
 	return 0
+}
+
+func (x *ListClusterNodesRequest) GetAllFilerGroups() bool {
+	if x != nil {
+		return x.AllFilerGroups
+	}
+	return false
 }
 
 type ListClusterNodesResponse struct {
@@ -5857,6 +5873,7 @@ type ListClusterNodesResponse_ClusterNode struct {
 	DataCenter    string                 `protobuf:"bytes,5,opt,name=data_center,json=dataCenter,proto3" json:"data_center,omitempty"`
 	Rack          string                 `protobuf:"bytes,6,opt,name=rack,proto3" json:"rack,omitempty"`
 	LanceTls      bool                   `protobuf:"varint,9,opt,name=lance_tls,json=lanceTls,proto3" json:"lance_tls,omitempty"`
+	FilerGroup    string                 `protobuf:"bytes,10,opt,name=filer_group,json=filerGroup,proto3" json:"filer_group,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -5945,6 +5962,13 @@ func (x *ListClusterNodesResponse_ClusterNode) GetLanceTls() bool {
 		return x.LanceTls
 	}
 	return false
+}
+
+func (x *ListClusterNodesResponse_ClusterNode) GetFilerGroup() string {
+	if x != nil {
+		return x.FilerGroup
+	}
+	return ""
 }
 
 type RaftListClusterServersResponse_ClusterServers struct {
@@ -6209,12 +6233,13 @@ const file_master_proto_rawDesc = "" +
 	"\vfiler_group\x18\x01 \x01(\tR\n" +
 	"filerGroup\x12\x18\n" +
 	"\aservers\x18\x02 \x03(\tR\aservers\x12\x18\n" +
-	"\aversion\x18\x03 \x01(\x03R\aversion\"b\n" +
+	"\aversion\x18\x03 \x01(\x03R\aversion\"\x89\x01\n" +
 	"\x13LookupVolumeRequest\x12+\n" +
 	"\x12volume_or_file_ids\x18\x01 \x03(\tR\x0fvolumeOrFileIds\x12\x1e\n" +
 	"\n" +
 	"collection\x18\x02 \x01(\tR\n" +
-	"collection\"\xc5\x02\n" +
+	"collection\x12%\n" +
+	"\x0echunk_manifest\x18\x03 \x01(\bR\rchunkManifest\"\xc5\x02\n" +
 	"\x14LookupVolumeResponse\x12`\n" +
 	"\x13volume_id_locations\x18\x01 \x03(\v20.master_pb.LookupVolumeResponse.VolumeIdLocationR\x11volumeIdLocations\x1a\xca\x01\n" +
 	"\x10VolumeIdLocation\x12)\n" +
@@ -6446,15 +6471,16 @@ const file_master_proto_rawDesc = "" +
 	"\x15volume_size_limit_m_b\x18\x06 \x01(\rR\x11volumeSizeLimitMB\x12-\n" +
 	"\x12volume_preallocate\x18\a \x01(\bR\x11volumePreallocate\x12/\n" +
 	"\x13maintenance_scripts\x18\b \x01(\tR\x12maintenanceScripts\x12:\n" +
-	"\x19maintenance_sleep_minutes\x18\t \x01(\rR\x17maintenanceSleepMinutes\"q\n" +
+	"\x19maintenance_sleep_minutes\x18\t \x01(\rR\x17maintenanceSleepMinutes\"\x9b\x01\n" +
 	"\x17ListClusterNodesRequest\x12\x1f\n" +
 	"\vclient_type\x18\x01 \x01(\tR\n" +
 	"clientType\x12\x1f\n" +
 	"\vfiler_group\x18\x02 \x01(\tR\n" +
 	"filerGroup\x12\x14\n" +
-	"\x05limit\x18\x04 \x01(\x05R\x05limit\"\xea\x02\n" +
+	"\x05limit\x18\x04 \x01(\x05R\x05limit\x12(\n" +
+	"\x10all_filer_groups\x18\x05 \x01(\bR\x0eallFilerGroups\"\x8b\x03\n" +
 	"\x18ListClusterNodesResponse\x12T\n" +
-	"\rcluster_nodes\x18\x01 \x03(\v2/.master_pb.ListClusterNodesResponse.ClusterNodeR\fclusterNodes\x1a\xf7\x01\n" +
+	"\rcluster_nodes\x18\x01 \x03(\v2/.master_pb.ListClusterNodesResponse.ClusterNodeR\fclusterNodes\x1a\x98\x02\n" +
 	"\vClusterNode\x12\x18\n" +
 	"\aaddress\x18\x01 \x01(\tR\aaddress\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\tR\aversion\x12\"\n" +
@@ -6466,7 +6492,10 @@ const file_master_proto_rawDesc = "" +
 	"\vdata_center\x18\x05 \x01(\tR\n" +
 	"dataCenter\x12\x12\n" +
 	"\x04rack\x18\x06 \x01(\tR\x04rack\x12\x1b\n" +
-	"\tlance_tls\x18\t \x01(\bR\blanceTls\"\xc5\x01\n" +
+	"\tlance_tls\x18\t \x01(\bR\blanceTls\x12\x1f\n" +
+	"\vfiler_group\x18\n" +
+	" \x01(\tR\n" +
+	"filerGroup\"\xc5\x01\n" +
 	"\x16LeaseAdminTokenRequest\x12%\n" +
 	"\x0eprevious_token\x18\x01 \x01(\x03R\rpreviousToken\x12,\n" +
 	"\x12previous_lock_time\x18\x02 \x01(\x03R\x10previousLockTime\x12\x1b\n" +

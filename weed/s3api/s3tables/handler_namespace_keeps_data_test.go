@@ -215,6 +215,66 @@ func TestDeleteNamespaceKeepsDataUnderAHiddenDirectory(t *testing.T) {
 	}
 }
 
+// An unfinished record is no child, but files under the directory it was
+// written onto keep the namespace directory.
+func TestDeleteNamespaceKeepsDataUnderAnUnfinishedRecord(t *testing.T) {
+	cases := []struct {
+		operation string
+		input     interface{}
+	}{
+		{"CreateTable", createTableRequest(t, "ns", "t")},
+		{"RenameTable", &RenameTableRequest{
+			TableBucketARN:  mustBucketARN(t),
+			SourceNamespace: []string{"ns2"},
+			SourceName:      "other",
+			DestNamespace:   []string{"ns"},
+			DestName:        "t",
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.operation, func(t *testing.T) {
+			fs, m := startRenameManager(t)
+			fs.PutFile(keptDataDir(), keptDataFile, time.Now())
+			renameTableToNs2(t, m, fs)
+			requireOK(t, m, fs, "CreateTable", createTableRequest(t, "ns2", "other"))
+			client := newPausedAfterWriteClient(fs.Client, GetTablePath(renameTestBucket, "ns", "t"))
+			written := startHandler(t, m, client, tc.operation, tc.input)
+			waitForPause(t, client.reached, written)
+
+			status, resp := runHandler(t, m, fs.Client, "DeleteNamespace", deleteNamespaceRequest(t))
+			close(client.release)
+			write := <-written
+
+			require.Equal(t, http.StatusOK, status, "%+v", resp)
+			assert.Equal(t, http.StatusNotFound, write.status, "%+v", write.resp)
+			assert.NotNil(t, fs.Get(keptDataDir(), keptDataFile), "the renamed table's data must survive")
+			kept := fs.Get(GetNamespacePath(renameTestBucket, "ns"), "t")
+			require.NotNil(t, kept, "the directory holding the data must stay")
+			assert.NotContains(t, kept.Extended, ExtendedKeyMetadata, "the write must back its record out")
+			assert.Equal(t, []string{"ns2"}, listedNamespaces(t, m, fs))
+		})
+	}
+}
+
+// A create's mark on a file of the namespace does not stop it being a child.
+func TestDeleteNamespaceCountsAFileUnderAnUnfinishedRecord(t *testing.T) {
+	fs, m := startRenameManager(t)
+	dropSeedTable(t, m, fs)
+	nsPath := GetNamespacePath(renameTestBucket, "ns")
+	fs.PutFile(nsPath, lateEntry, time.Now())
+	client := newPausedAfterWriteClient(fs.Client, GetTablePath(renameTestBucket, "ns", lateEntry))
+	created := startHandler(t, m, client, "CreateTable", createTableRequest(t, "ns", lateEntry))
+	waitForPause(t, client.reached, created)
+
+	status, resp := runHandler(t, m, fs.Client, "DeleteNamespace", deleteNamespaceRequest(t))
+	close(client.release)
+	<-created
+
+	assert.Equal(t, http.StatusConflict, status, "%+v", resp)
+	assert.Equal(t, ErrCodeNamespaceNotEmpty, resp.Type)
+	assert.NotNil(t, fs.Get(nsPath, lateEntry))
+}
+
 // The walk follows a directory's later pages. With more children than one page
 // holds, the only file sits past the first page — directly in the leftover, or
 // under a directory listed on the second page — and missing it would let the

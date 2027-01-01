@@ -10,7 +10,12 @@ on:
       - 'test/s3/etag/**'
       - 'test/s3/acl/**'
       - '.github/workflows/s3-etag-acl-tests.yml'
+  # Full set only: on a pull request this runs when it has the label full-ci,
+  # and every night on master. See .github/PR_CHECKS.md.
+  schedule:
+    - cron: '30 9 * * *'
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
     branches: [ master ]
     paths:
       - 'weed/s3api/**'
@@ -22,7 +27,8 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')) }}
+  # On our own runners a started run finishes: pushes come faster than all suites complete.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/') && !vars.MASTER_PUSH_RUNNER) }}
 
 permissions:
   contents: read
@@ -30,8 +36,11 @@ permissions:
 jobs:
   s3-etag-acl-tests:
     name: S3 ETag + ACL Integration Tests
-    runs-on: ubuntu-24.04
+    # Pushes to master run on our own machines, see .github/OWN_RUNNERS.md.
+    # Pull requests always stay on GitHub-hosted runners.
+    runs-on: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && vars.MASTER_PUSH_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 15
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     steps:
       - name: Check out code
         uses: actions/checkout@v7
@@ -95,7 +104,7 @@ jobs:
           AWS_ACCESS_KEY_ID: some_access_key1
           AWS_SECRET_ACCESS_KEY: some_secret_key1
           AWS_REGION: us-east-1
-        run: go test -v -timeout=5m ./test/s3/etag/...
+        run: go test -v -count=1 -timeout=5m ./test/s3/etag/...
 
       - name: Run ACL versioning tests
         # Pins object-ACL behavior on a versioned bucket: GetObjectAcl /
@@ -106,7 +115,7 @@ jobs:
           AWS_ACCESS_KEY_ID: some_access_key1
           AWS_SECRET_ACCESS_KEY: some_secret_key1
           AWS_REGION: us-east-1
-        run: go test -v -timeout=5m ./test/s3/acl/...
+        run: go test -v -count=1 -timeout=5m ./test/s3/acl/...
 
       - name: Stop weed mini
         if: always()

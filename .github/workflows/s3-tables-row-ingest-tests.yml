@@ -1,7 +1,12 @@
 name: "S3 Tables Row Ingestion E2E"
 
 on:
+  # Full set only: on a pull request this runs when it has the label full-ci,
+  # and every night on master. See .github/PR_CHECKS.md.
+  schedule:
+    - cron: '45 9 * * *'
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
     paths:
       - 'weed/s3api/**'
       - 'weed/admin/plugin/**'
@@ -55,6 +60,7 @@ jobs:
       VOLUME_SERVER_IMPL: ${{ matrix.volume }}
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_TARGET_DIR: ${{ github.workspace }}/seaweed-volume/target
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     steps:
       - uses: actions/checkout@v7
         with:

@@ -69,13 +69,17 @@ parameters:
 mountOptions: [noatime]
 ```
 
+- A parameter that the CSI plugin does not know is refused, and the claim stays
+  Pending with an event that names it. Earlier versions drop it without a word:
+  `replicationfactor: "3"` gives a volume with one replica there.
 - An XFS volume needs 300 MiB or more.
 - The `mkfs.xfs` of the CSI image turns on two features that a kernel older than
   5.10 does not mount. A volume keeps the features it was made with, so leave
   them out if any node that can run the pod has such a kernel. A kernel older
   than 4.9 also needs `reflink=0` in the same list.
 - Leave out `-f` as well. Without it `mkfs.xfs` refuses a disk that already holds
-  a file system.
+  a file system. The plugin adds it by itself in one case: the `mkfs.xfs` of the
+  volume was cut off before its end, so no node has ever mounted it.
 - Up to v1.2.2 the CSI plugin dropped `mountOptions` without a word. A
   PersistentVolume keeps the options its StorageClass had when it was made. They
   take effect at the first attach after the upgrade, and an option that the file

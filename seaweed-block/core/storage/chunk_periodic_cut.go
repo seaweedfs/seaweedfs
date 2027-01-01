@@ -20,6 +20,8 @@ var _ ChunkPeriodicCutter = (*chunkLayerImpl)(nil)
 func (l *chunkLayerImpl) CutUnlessCutSince(ctx context.Context, seq uint64) (chunkCutResult, bool, error) {
 	ctx, stop := WithCutProgressWindow(ctx, DefaultCutProgressWindow)
 	defer stop()
+	ctx, endPreempt := preemptibleCapture(ctx)
+	defer endPreempt()
 	if err := l.lockPrecopy(ctx); err != nil {
 		return chunkCutResult{}, false, CutWindowError(ctx, err)
 	}

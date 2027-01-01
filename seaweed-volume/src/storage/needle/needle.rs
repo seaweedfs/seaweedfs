@@ -461,6 +461,7 @@ impl Needle {
 
         if version == VERSION_1 {
             self.data = bytes[body_start..body_end].to_vec();
+            self.data_size = self.data.len() as u32;
         } else {
             self.read_body_v2(&bytes[body_start..body_end])?;
             if self.size.0 > 0 && self.data.is_empty() {
@@ -605,7 +606,9 @@ impl Needle {
         self.mime_size = self.mime.len() as u8;
 
         // Compute n.Size (body size, excluding header)
-        if self.data_size > 0 {
+        if version == VERSION_1 {
+            self.size = Size(self.data_size as i32);
+        } else if self.data_size > 0 {
             let mut s: i32 = 4 + self.data_size as i32 + 1; // DataSize + Data + Flags
             if self.has_name() {
                 s += 1 + self.name_size as i32;
@@ -641,7 +644,9 @@ impl Needle {
         buf.extend_from_slice(&header);
 
         // Body
-        if self.data_size > 0 {
+        if version == VERSION_1 {
+            buf.extend_from_slice(&self.data);
+        } else if self.data_size > 0 {
             buf.extend_from_slice(&self.data_size.to_be_bytes());
             buf.extend_from_slice(&self.data);
             buf.push(self.flags);
@@ -891,16 +896,15 @@ impl std::fmt::Display for FileId {
 }
 
 /// Format NeedleId + Cookie as hex, stripping leading zero bytes from NeedleId only.
-/// Matches Go: strips leading zero bytes up to NeedleIdSize (8), so cookie is always present.
+/// Matches Go: a zero key keeps one byte, or the result would be too short to parse.
 fn format_needle_id_cookie(key: NeedleId, cookie: Cookie) -> String {
     // Encode 12 bytes: 8 for NeedleId + 4 for Cookie
     let mut bytes = [0u8; 12];
     key.to_bytes(&mut bytes[0..8]);
     cookie.to_bytes(&mut bytes[8..12]);
 
-    // Strip leading zero bytes, but only within NeedleId portion (first 8 bytes)
     let mut nonzero_index = 0;
-    while nonzero_index < NEEDLE_ID_SIZE && bytes[nonzero_index] == 0 {
+    while nonzero_index < NEEDLE_ID_SIZE - 1 && bytes[nonzero_index] == 0 {
         nonzero_index += 1;
     }
     hex::encode(&bytes[nonzero_index..])
@@ -1132,8 +1136,30 @@ mod tests {
     }
 
     #[test]
+    fn test_needle_write_read_round_trip_v1() {
+        let mut n = Needle {
+            cookie: Cookie(77),
+            id: NeedleId(200),
+            data: b"data v1".to_vec(),
+            ..Needle::default()
+        };
+        n.set_has_name();
+        n.name = b"not stored".to_vec();
+
+        let bytes = n.write_bytes(VERSION_1);
+        assert_eq!(n.size, Size(7));
+        assert_eq!(bytes.len() as i64, get_actual_size(n.size, VERSION_1));
+
+        let mut n2 = Needle::default();
+        n2.read_bytes(&bytes, 0, n.size, VERSION_1).unwrap();
+
+        assert_eq!(n2.data, n.data);
+        assert_eq!(n2.checksum, n.checksum);
+    }
+
+    #[test]
     fn test_write_bytes_buffer_is_the_record_length() {
-        for version in [VERSION_2, VERSION_3] {
+        for version in [VERSION_1, VERSION_2, VERSION_3] {
             let mut n = Needle {
                 cookie: Cookie(1),
                 id: NeedleId(2),
@@ -1260,6 +1286,13 @@ mod tests {
         let (key, cookie) = parse_needle_id_cookie(&s).unwrap();
         assert_eq!(key, NeedleId(1));
         assert_eq!(cookie, Cookie(0x12345678));
+    }
+
+    #[test]
+    fn test_zero_needle_id_round_trip() {
+        let fid = FileId::new(VolumeId(9), NeedleId(0), Cookie(0x12345678));
+        assert_eq!(fid.to_string(), "9,0012345678");
+        assert_eq!(FileId::parse("9,0012345678").unwrap(), fid);
     }
 
     #[test]

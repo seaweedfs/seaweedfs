@@ -74,6 +74,12 @@ func (s3a *S3ApiServer) createMultipartUpload(r *http.Request, input *s3.CreateM
 
 	glog.V(2).Infof("createMultipartUpload input %v", input)
 
+	// as the policies have seen them, with an ACL that is in the signed query
+	policyRequest, errCode := putObjectACLPolicyRequest(r, s3_constants.ACTION_WRITE, *input.Bucket, *input.Key)
+	if errCode != s3err.ErrNone {
+		return nil, errCode
+	}
+	headers := encodeUploadHeaders(policyRequest.Header)
 	uploadIdString := s3a.generateUploadID(*input.Key)
 
 	// a time-ordered uuid keeps uploads of one key in initiation order
@@ -114,6 +120,9 @@ func (s3a *S3ApiServer) createMultipartUpload(r *http.Request, input *s3.CreateM
 			entry.Extended = make(map[string][]byte)
 		}
 		entry.Extended[s3_constants.ExtMultipartObjectKey] = []byte(*input.Key)
+		if headers != "" {
+			entry.Extended[s3_constants.SeaweedFSUploadHeaders] = []byte(headers)
+		}
 		// Set object owner for multipart upload
 		amzAccountId := r.Header.Get(s3_constants.AmzAccountId)
 		if amzAccountId != "" {
@@ -979,11 +988,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 					copySSEHeadersFromFirstPart(versionEntry, firstPartEntry, "versioned")
 				}
 				applyMultipartSSES3HeadersFromUploadEntry(versionEntry, completionState.sses3Info)
-				if completionState.pentry.Attributes != nil && completionState.pentry.Attributes.Mime != "" {
-					versionEntry.Attributes.Mime = completionState.pentry.Attributes.Mime
-				} else if completionState.mime != "" {
-					versionEntry.Attributes.Mime = completionState.mime
-				}
+				setContentType(versionEntry, *input.Key, completionState.mime)
 				versionEntry.Attributes.FileMode = s3a.resolveMultipartFileMode(completionState.pentry)
 				versionEntry.Attributes.FileSize = uint64(completionState.offset)
 				versionEntry.Attributes.Mtime = versionMtime
@@ -1125,11 +1130,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 						entry.Extended[s3_constants.ExtChecksumType] = []byte(completionState.checksumType)
 					}
 				}
-				if completionState.pentry.Attributes != nil && completionState.pentry.Attributes.Mime != "" {
-					entry.Attributes.Mime = completionState.pentry.Attributes.Mime
-				} else if completionState.mime != "" {
-					entry.Attributes.Mime = completionState.mime
-				}
+				setContentType(entry, *input.Key, completionState.mime)
 				entry.Attributes.FileMode = s3a.resolveMultipartFileMode(completionState.pentry)
 				entry.Attributes.FileSize = uint64(completionState.offset)
 				completedEntry = entry
@@ -1229,17 +1230,14 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 					entry.Extended[s3_constants.ExtChecksumType] = []byte(completionState.checksumType)
 				}
 			}
-			if completionState.pentry.Attributes != nil && completionState.pentry.Attributes.Mime != "" {
-				entry.Attributes.Mime = completionState.pentry.Attributes.Mime
-			} else if completionState.mime != "" {
-				entry.Attributes.Mime = completionState.mime
-			}
+			setContentType(entry, *input.Key, completionState.mime)
 			entry.Attributes.FileMode = s3a.resolveMultipartFileMode(completionState.pentry)
 			entry.Attributes.FileSize = uint64(completionState.offset)
 			// Set TTL-based S3 expiry (modification time)
 			if completionState.entityWithTtl {
 				entry.Extended[s3_constants.SeaweedFSExpiresS3] = []byte("true")
 			}
+			s3a.markNotVersion(*input.Key, entry)
 			completedEntry = entry
 		}, removal, cond, "", nil)
 		if err != nil {

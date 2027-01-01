@@ -18,6 +18,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_objectlock"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -28,6 +29,7 @@ var (
 	ErrConcurrentUpdate    = errors.New("attribute changed concurrently")
 	ErrNameTaken           = errors.New("catalog name is taken")
 	ErrLocationInUse       = errors.New("location is in use by another table or view")
+	ErrObjectLocked        = errors.New("the location holds objects under Object Lock retention or legal hold")
 	ErrClientTableLocation = errors.New("a new table's or view's location is assigned by the catalog; to use existing files, register their metadata")
 	ErrLocationMove        = errors.New("a table's or view's location cannot be changed; commits write under the location it has")
 	// ErrPublishedRecordChanged is the ErrConcurrentUpdate a create returns
@@ -205,7 +207,7 @@ func (h *S3TablesHandler) removeExtendedAttributes(ctx context.Context, client f
 var catalogRecordKeys = []string{
 	ExtendedKeyMetadata, ExtendedKeyMetadataVersion, ExtendedKeyPolicy, ExtendedKeyTags, ExtendedKeyEntryType,
 	ExtendedKeyMaintenance, ExtendedKeyMaintenanceStatus, ExtendedKeyDeleting, ExtendedKeyMoving, ExtendedKeyIngest,
-	ExtendedKeyTopicDetached,
+	ExtendedKeyTopicDetached, ExtendedKeyCompactionKeyRanges,
 }
 
 // removeExtendedAttributesIf drops the given attributes only while they still
@@ -259,13 +261,15 @@ func claimExtended(extended map[string][]byte, path string, attrs map[string][]b
 		}
 	} else {
 		for _, key := range s3tablesExtendedKeys {
-			if _, ok := extended[key]; ok && key != ExtendedKeyIngest {
+			if _, ok := extended[key]; ok && key != ExtendedKeyIngest && key != ExtendedKeyCompactionKeyRanges {
 				return fmt.Errorf("%w: %s set on %s", ErrNameTaken, key, path)
 			}
 		}
 		// An ingest attribute without a record is what a delete by an
-		// older release leaves; the incarnation it names is over.
+		// older release leaves; the incarnation it names is over. So is the
+		// table a compaction remembered.
 		delete(extended, ExtendedKeyIngest)
+		delete(extended, ExtendedKeyCompactionKeyRanges)
 	}
 	for key, data := range attrs {
 		extended[key] = data
@@ -420,6 +424,7 @@ var s3tablesExtendedKeys = []string{
 	ExtendedKeyVectorPolicy,
 	ExtendedKeyIngest,
 	ExtendedKeyTopicDetached,
+	ExtendedKeyCompactionKeyRanges,
 }
 
 // SnapshotExtended captures an entry's attributes as an UpdateEntry
@@ -545,8 +550,40 @@ func (h *S3TablesHandler) lookupEntry(ctx context.Context, client filer_pb.Seawe
 	return resp.Entry, nil
 }
 
-// deleteDirectory deletes a directory and all its contents
+// CheckNoObjectLock returns ErrObjectLocked while the entry at path, or one
+// below it, is under retention or a legal hold. The filer does not check that
+// in a recursive delete. A nil entry is looked up.
+func CheckNoObjectLock(ctx context.Context, client filer_pb.SeaweedFilerClient, path string, entry *filer_pb.Entry) error {
+	if entry == nil {
+		dir, name := splitPath(path)
+		resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		entry = resp.Entry
+	}
+	locked := s3_objectlock.EntryHasActiveLock(entry, time.Now())
+	if !locked {
+		var err error
+		if locked, err = s3_objectlock.HasObjectsWithActiveLocks(ctx, client, path); err != nil {
+			return err
+		}
+	}
+	if locked {
+		return ErrObjectLocked
+	}
+	return nil
+}
+
+// deleteDirectory deletes a directory and all its contents, or nothing and
+// returns ErrObjectLocked when an object in it is under Object Lock.
 func (h *S3TablesHandler) deleteDirectory(ctx context.Context, client filer_pb.SeaweedFilerClient, path string) error {
+	if err := CheckNoObjectLock(ctx, client, path, nil); err != nil {
+		return err
+	}
 	dir, name := splitPath(path)
 	return filer_pb.DoRemove(ctx, client, dir, name, true, true, true, false, nil)
 }
@@ -558,8 +595,12 @@ func (h *S3TablesHandler) deleteDirectory(ctx context.Context, client filer_pb.S
 // delete with ErrConcurrentUpdate instead of losing the replacement. The raw
 // RPC, not DoRemoveRequest: the filer answers a precondition delete on an
 // entry that is already gone with FailedPrecondition carrying the not-found
-// text, which that helper reads as a completed delete.
+// text, which that helper reads as a completed delete. An object under Object
+// Lock stops it as it stops deleteDirectory.
 func (h *S3TablesHandler) deleteDirectoryIfMatches(ctx context.Context, client filer_pb.SeaweedFilerClient, path string, expected *filer_pb.Entry) error {
+	if err := CheckNoObjectLock(ctx, client, path, expected); err != nil {
+		return err
+	}
 	dir, name := splitPath(path)
 	req := &filer_pb.DeleteEntryRequest{
 		Directory:            dir,

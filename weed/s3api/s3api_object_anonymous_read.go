@@ -10,9 +10,11 @@ import (
 
 	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/gorilla/mux"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle"
 )
 
 type anonymousObjectReadContextKey struct{}
@@ -31,8 +33,12 @@ func isRawObjectRead(r *http.Request, action Action, bucket, object string) bool
 		(r.Method != http.MethodGet && r.Method != http.MethodHead) || isSOSAPIObject(strings.TrimPrefix(object, "/")) {
 		return false
 	}
+	// Only GET has a route for ?uploads; a HEAD reads the object.
+	if r.Method == http.MethodGet && r.URL.Query().Has("uploads") {
+		return false
+	}
 	resolved := ResolveS3Action(r, string(action), bucket, object)
-	return !r.URL.Query().Has("uploads") && (resolved == s3_constants.S3_ACTION_GET_OBJECT || resolved == s3_constants.S3_ACTION_GET_OBJECT_VERSION)
+	return resolved == s3_constants.S3_ACTION_GET_OBJECT || resolved == s3_constants.S3_ACTION_GET_OBJECT_VERSION
 }
 
 // deferAnonymousObjectRead only grants entry-dependent authorization to raw
@@ -99,6 +105,27 @@ func (s3a *S3ApiServer) hasVersionFileShape(object string) bool {
 	return strings.HasSuffix(path.Dir(key), s3_constants.VersionsFolder) && strings.HasPrefix(path.Base(key), s3a.getVersionFileName(""))
 }
 
+// hasVersionFileName reports whether a version of another key can have object as its
+// path: it is named after a generated id, or after the null delete marker.
+func (s3a *S3ApiServer) hasVersionFileName(object string) bool {
+	marker := map[string][]byte{s3_constants.ExtDeleteMarkerKey: []byte("true")}
+	return s3a.hasVersionFileShape(object) && s3lifecycle.VersionIDOfFile(path.Base(object), marker) != ""
+}
+
+// markNotVersion gives an object whose key has the name of another key's version the
+// id of an object stored without versioning. Without an id the name would count once
+// versioning is enabled (see s3lifecycle.VersionIDOfFile).
+func (s3a *S3ApiServer) markNotVersion(object string, entry *filer_pb.Entry) {
+	if len(entry.Extended[s3_constants.ExtVersionIdKey]) > 0 || !s3a.hasVersionFileShape(object) ||
+		s3lifecycle.VersionIDOfFile(path.Base(object), entry.Extended) == "" {
+		return
+	}
+	if entry.Extended == nil {
+		entry.Extended = make(map[string][]byte)
+	}
+	entry.Extended[s3_constants.ExtVersionIdKey] = []byte("null")
+}
+
 // authorizeAnonymousObjectRead evaluates policies and ACLs against the same
 // entry used for the response, including conditional and versioned reads.
 // Explicit policy denies take precedence over every public-access grant.
@@ -132,11 +159,8 @@ func (s3a *S3ApiServer) authorizeAnonymousObjectRead(r *http.Request, bucket, ob
 	if identity != nil && s3a.iam.VerifyActionPermission(r, identity, s3_constants.ACTION_READ, bucket, object) == s3err.ErrNone {
 		return s3err.ErrNone
 	}
-	// Match the upload/ACL path: legacy buckets without recorded ownership
-	// controls still accept ACLs. An enforced control explicitly disables them,
-	// and IgnorePublicAcls leaves an object ACL nothing it could grant here.
-	if !config.PublicAccessBlock.ignoresPublicAcls() &&
-		(config.Ownership == "" || s3_constants.EffectiveOwnership(config.Ownership) != s3_constants.OwnershipBucketOwnerEnforced) {
+	// IgnorePublicAcls leaves an object ACL nothing it could grant here.
+	if !config.PublicAccessBlock.ignoresPublicAcls() && !config.aclsDisabled() {
 		if data, exists := extended[s3_constants.ExtAmzAclKey]; exists {
 			// An explicitly stored ACL replaces the legacy bucket-ACL fallback.
 			// Empty, malformed and non-public ACLs must not grant anonymous read.
@@ -154,7 +178,7 @@ func (s3a *S3ApiServer) authorizeAnonymousObjectRead(r *http.Request, bucket, ob
 		}
 	}
 	// Preserve SeaweedFS's bucket-public-read behavior for legacy objects that
-	// have no stored object ACL; BucketOwnerEnforced ignores object grants.
+	// have no stored object ACL.
 	if config.IsPublicRead {
 		return s3err.ErrNone
 	}
