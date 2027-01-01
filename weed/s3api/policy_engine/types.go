@@ -977,7 +977,7 @@ func (cs *CompiledStatement) matchesPrincipalSet(args *PolicyEvaluationArgs, pri
 			return true
 		}
 	}
-	expand := func(v string) string { return SubstituteVariables(v, args.Conditions, args.Claims) }
+	expand := policyVariableLookup(args.Conditions, args.Claims)
 	for _, pattern := range dynamic {
 		if wildcard.MatchesExpandedWildcard(pattern, PolicyVariableRegex, expand, principal, false) {
 			return true

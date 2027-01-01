@@ -193,7 +193,7 @@ func (engine *PolicyEngine) evaluateCompiledPolicy(policy *CompiledPolicy, args 
 
 // matchesDynamicPatterns checks if a value matches any of the dynamic patterns after variable substitution
 func (engine *PolicyEngine) matchesDynamicPatterns(patterns []string, value string, args *PolicyEvaluationArgs) bool {
-	expand := func(v string) string { return SubstituteVariables(v, args.Conditions, args.Claims) }
+	expand := policyVariableLookup(args.Conditions, args.Claims)
 	for _, pattern := range patterns {
 		if wildcard.MatchesExpandedWildcard(pattern, PolicyVariableRegex, expand, value, false) {
 			return true
@@ -344,7 +344,12 @@ func IsEscapedCharacter(variable string) bool {
 //   - JWT claims (jwt:preferred_username, jwt:sub, jwt:*)
 //   - LDAP claims (ldap:username, ldap:dn, ldap:*)
 func SubstituteVariables(pattern string, context map[string][]string, claims map[string]interface{}) string {
-	result := PolicyVariableRegex.ReplaceAllStringFunc(pattern, func(match string) string {
+	return PolicyVariableRegex.ReplaceAllStringFunc(pattern, policyVariableLookup(context, claims))
+}
+
+// policyVariableLookup returns the function that gives the value of one ${variable}.
+func policyVariableLookup(context map[string][]string, claims map[string]interface{}) func(string) string {
+	return func(match string) string {
 		// match is like "${aws:username}"
 		// extract variable name "aws:username"
 		variable := match[2 : len(match)-1]
@@ -422,8 +427,7 @@ func SubstituteVariables(pattern string, context map[string][]string, claims map
 
 		// Variable not found, leave as-is to avoid unexpected matching
 		return match
-	})
-	return result
+	}
 }
 
 // ExtractPrincipalVariables extracts policy variables from a principal ARN
