@@ -19,7 +19,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 func allow(action string) *policy.PolicyDocument {
@@ -109,4 +111,39 @@ func TestPoliciesThatLeaveTheConfigFileLeaveTheFiler(t *testing.T) {
 			assert.ElementsMatch(t, []string{"user", "both", "edited", "bucket-policy:docs"}, slices.Collect(maps.Keys(stored())))
 		})
 	}
+}
+
+// One policy that the filer does not take is stored by the next attempt, and one that it will
+// never take does not keep the attempts going.
+func TestPoliciesOfTheConfigFileAreStoredAgainAfterAnError(t *testing.T) {
+	ctx := context.Background()
+	filer := s3tablestest.Start(t)
+	engine := policy.NewPolicyEngine()
+	require.NoError(t, engine.InitializeWithProvider(&policy.PolicyEngineConfig{DefaultEffect: "Deny", StoreType: "filer"}, func() string { return "filer:8888" }))
+	engine.SetFilerClient(func(_ context.Context, _ bool, fn func(filer_pb.SeaweedFilerClient) error) error {
+		return fn(filer.Client)
+	})
+	isStored := func(name string) bool { return filer.Get("/etc/iam/policies", name+".json") != nil }
+
+	require.NoError(t, engine.StoreConfigPolicies(ctx, map[string]*policy.PolicyDocument{"former": allow("s3:PutObject")}))
+	next := map[string]*policy.PolicyDocument{"one": allow("s3:PutObject"), "two": allow("s3:PutObject"), "no statements": {Version: "2012-10-17"}, "long": allow("s3:PutObject")}
+	isFull := true
+	filer.OnCreate(func(req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+		switch {
+		case req.Entry.Name == "one.json" && isFull:
+			return nil, status.Error(codes.Internal, "the disk is full")
+		case req.Entry.Name == "long.json":
+			return &filer_pb.CreateEntryResponse{Error: "too long", ErrorCode: filer_pb.FilerError_ENTRY_NAME_TOO_LONG}, nil
+		}
+		return nil, nil
+	})
+	require.ErrorContains(t, engine.StoreConfigPolicies(ctx, next), "the disk is full")
+	assert.False(t, isStored("former"), "the others go on")
+	assert.True(t, isStored("two"))
+
+	isFull = false
+	require.NoError(t, engine.StoreConfigPolicies(ctx, next))
+	assert.True(t, isStored("one"))
+	assert.False(t, isStored("long"))
+	assert.False(t, isStored("no statements"))
 }

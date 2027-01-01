@@ -269,7 +269,7 @@ func (s *FilerPolicyStore) StorePolicy(ctx context.Context, filerAddress string,
 }
 
 // errPolicyOfUser ends a write that would replace what was made with the IAM API.
-var errPolicyOfUser = errors.New("the policy is not from a config file")
+var errPolicyOfUser = errors.New("the filer has another one of that name, which did not come from a config file")
 
 // isConfigCopy tells the files that this store has written from those that the credential store
 // has in the same directory. Those have another mode and the document on one line, and one that
@@ -285,18 +285,19 @@ func (s *FilerPolicyStore) storeConfigPolicy(ctx context.Context, name string, p
 		return err
 	}
 	return s.withFilerClient(ctx, s.filerAddress(), func(client filer_pb.SeaweedFilerClient) error {
-		err := s.savePolicyFile(ctx, client, s.getPolicyFileName(name), policyData, func(entry *filer_pb.Entry) error {
+		return s.savePolicyFile(ctx, client, s.getPolicyFileName(name), policyData, func(entry *filer_pb.Entry) error {
 			if entry.Attributes != nil && !isConfigCopy(entry) {
 				return errPolicyOfUser
 			}
 			return nil
 		})
-		if errors.Is(err, errPolicyOfUser) {
-			glog.Warningf("policy %s of the config file is not stored at %s: there is another one of that name", name, s.getPolicyPath(name))
-			return nil
-		}
-		return err
 	})
+}
+
+// isRefusedForGood tells the errors of storeConfigPolicy that come again each time.
+func isRefusedForGood(err error) bool {
+	return errors.Is(err, errPolicyOfUser) || errors.Is(err, filer_pb.ErrEntryNameTooLong) ||
+		errors.Is(err, filer_pb.ErrExistingIsDirectory) || status.Code(err) == codes.InvalidArgument
 }
 
 // removeFormerConfigPolicies removes the policies that came from a config file and are not in
