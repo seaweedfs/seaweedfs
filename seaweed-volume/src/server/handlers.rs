@@ -2217,7 +2217,9 @@ async fn read_and_respond(
         request_kind.has_image_ops,
         request_kind.has_range,
         &mut response_headers,
-    ) {
+    )
+    .await
+    {
         ControlFlow::Continue(data) => data,
         ControlFlow::Break(resp) => return resp,
     };
@@ -3064,7 +3066,7 @@ async fn range_from_source_response(
 }
 
 /// The needle data, decompressed and image-processed as the request needs.
-fn buffered_payload(
+async fn buffered_payload(
     n: Needle,
     headers: &HeaderMap,
     query: &ReadQueryParams,
@@ -3131,10 +3133,10 @@ fn buffered_payload(
     // Image crop and resize — Go checks extensions separately per operation.
     // Crop: .png .jpg .jpeg .gif (no .webp). Resize: .png .jpg .jpeg .gif .webp.
     if is_image_crop_ext(ext) {
-        data = maybe_crop_image(&data, ext, query);
+        data = maybe_crop_image(&data, ext, query).await;
     }
     if is_image_resize_ext(ext) {
-        data = maybe_resize_image(&data, ext, query);
+        data = maybe_resize_image(&data, ext, query).await;
     }
     ControlFlow::Continue(data)
 }
@@ -3669,15 +3671,15 @@ fn extract_extension_from_path(path: &str) -> String {
     parse_needle_path(path).map_or_else(String::new, |parsed| parsed.ext.to_lowercase())
 }
 
-fn maybe_resize_image(data: &[u8], ext: &str, query: &ReadQueryParams) -> Vec<u8> {
+async fn maybe_resize_image(data: &[u8], ext: &str, query: &ReadQueryParams) -> Vec<u8> {
     let width = query.width.unwrap_or(0);
     let height = query.height.unwrap_or(0);
     if width == 0 && height == 0 {
         return data.to_vec();
     }
 
-    let img = match crate::images::decode_image(data, None) {
-        Ok(img) => img,
+    let (img, _turn) = match crate::images::decode_image(data, None).await {
+        Ok(decoded) => decoded,
         Err(_) => return data.to_vec(),
     };
 
@@ -3734,7 +3736,7 @@ fn fill_image(img: &image::DynamicImage, width: u32, height: u32) -> image::Dyna
     cropped.resize_exact(width, height, image::imageops::FilterType::Lanczos3)
 }
 
-fn maybe_crop_image(data: &[u8], ext: &str, query: &ReadQueryParams) -> Vec<u8> {
+async fn maybe_crop_image(data: &[u8], ext: &str, query: &ReadQueryParams) -> Vec<u8> {
     let (x1, y1, x2, y2) = match (query.crop_x2, query.crop_y2) {
         (Some(x2), Some(y2)) => {
             let x1 = query.crop_x1.unwrap_or(0);
@@ -3748,8 +3750,8 @@ fn maybe_crop_image(data: &[u8], ext: &str, query: &ReadQueryParams) -> Vec<u8> 
         _ => return data.to_vec(),
     };
 
-    let img = match crate::images::decode_image(data, None) {
-        Ok(img) => img,
+    let (img, _turn) = match crate::images::decode_image(data, None).await {
+        Ok(decoded) => decoded,
         Err(_) => return data.to_vec(),
     };
 
@@ -4948,7 +4950,7 @@ async fn store_upload(
     // Fix JPEG orientation from EXIF data before storing (matches Go behavior).
     let (body_data, body_rewritten) =
         if state.fix_jpg_orientation && crate::images::is_jpeg(&mime_type, &filename) {
-            let fixed = crate::images::fix_jpg_orientation(&body_data_raw);
+            let fixed = crate::images::fix_jpg_orientation(&body_data_raw).await;
             let rewritten = fixed != body_data_raw;
             (fixed, rewritten)
         } else {
@@ -6585,10 +6587,10 @@ async fn try_expand_chunk_manifest(
     }
 
     if is_image_crop_ext(&cm_ext) {
-        result = maybe_crop_image(&result, &cm_ext, query);
+        result = maybe_crop_image(&result, &cm_ext, query).await;
     }
     if is_image_resize_ext(&cm_ext) {
-        result = maybe_resize_image(&result, &cm_ext, query);
+        result = maybe_resize_image(&result, &cm_ext, query).await;
     }
     Some(ControlFlow::Continue((result, response_headers)))
 }
@@ -7447,8 +7449,8 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    fn test_an_image_over_the_bound_is_served_as_stored() {
+    #[tokio::test]
+    async fn test_an_image_over_the_bound_is_served_as_stored() {
         let data = crate::images::tests::png_declaring(8193, 8192);
         let query = ReadQueryParams {
             width: Some(1),
@@ -7456,12 +7458,12 @@ pub(crate) mod tests {
             crop_y2: Some(1),
             ..Default::default()
         };
-        assert!(maybe_crop_image(&data, ".png", &query) == data);
-        assert!(maybe_resize_image(&data, ".png", &query) == data);
+        assert!(maybe_crop_image(&data, ".png", &query).await == data);
+        assert!(maybe_resize_image(&data, ".png", &query).await == data);
     }
 
-    #[test]
-    fn test_resize_image_by_one_side_keeps_the_ratio() {
+    #[tokio::test]
+    async fn test_resize_image_by_one_side_keeps_the_ratio() {
         let mut src = std::io::Cursor::new(Vec::new());
         image::DynamicImage::new_rgb8(200, 100)
             .write_to(&mut src, image::ImageFormat::Png)
@@ -7478,7 +7480,7 @@ pub(crate) mod tests {
                     mode: mode.map(str::to_string),
                     ..Default::default()
                 };
-                let resized = maybe_resize_image(src.get_ref(), ".png", &query);
+                let resized = maybe_resize_image(src.get_ref(), ".png", &query).await;
                 let img = image::load_from_memory(&resized).unwrap();
                 assert_eq!(
                     (img.width(), img.height()),
@@ -7489,8 +7491,8 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn test_resize_image_by_both_sides_stays_within_the_source() {
+    #[tokio::test]
+    async fn test_resize_image_by_both_sides_stays_within_the_source() {
         let mut src = std::io::Cursor::new(Vec::new());
         image::DynamicImage::new_rgb8(200, 100)
             .write_to(&mut src, image::ImageFormat::Png)
@@ -7515,7 +7517,7 @@ pub(crate) mod tests {
                 mode: mode.map(str::to_string),
                 ..Default::default()
             };
-            let resized = maybe_resize_image(src.get_ref(), ".png", &query);
+            let resized = maybe_resize_image(src.get_ref(), ".png", &query).await;
             let img = image::load_from_memory(&resized).unwrap();
             assert_eq!(
                 (img.width(), img.height()),
@@ -7525,8 +7527,8 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn test_resize_image_from_a_narrow_source() {
+    #[tokio::test]
+    async fn test_resize_image_from_a_narrow_source() {
         let mut src = std::io::Cursor::new(Vec::new());
         image::DynamicImage::new_rgb8(10000, 10)
             .write_to(&mut src, image::ImageFormat::Png)
@@ -7541,7 +7543,7 @@ pub(crate) mod tests {
                 mode: mode.map(str::to_string),
                 ..Default::default()
             };
-            let resized = maybe_resize_image(src.get_ref(), ".png", &query);
+            let resized = maybe_resize_image(src.get_ref(), ".png", &query).await;
             let img = image::load_from_memory(&resized).unwrap();
             assert_eq!(
                 (img.width(), img.height()),
@@ -17762,7 +17764,7 @@ Content-Type: application/octet-stream\r\n\r\n"
         let mut tagged = vec![0xFF, 0xD8, 0xFF, 0xE1, 0, exif.len() as u8 + 2];
         tagged.extend_from_slice(exif);
         tagged.extend_from_slice(&encoded.into_inner()[2..]);
-        let rotated = crate::images::fix_jpg_orientation(&tagged);
+        let rotated = crate::images::fix_jpg_orientation(&tagged).await;
         assert_ne!(rotated, tagged);
 
         let request = Request::builder()
@@ -17839,7 +17841,7 @@ Content-Type: application/octet-stream\r\n\r\n"
             ..Needle::default()
         };
         volume.read_needle(&mut stored).unwrap();
-        assert!(stored.data == crate::images::fix_jpg_orientation(&tagged));
+        assert!(stored.data == crate::images::fix_jpg_orientation(&tagged).await);
         assert!(stored.data != tagged);
     }
 
