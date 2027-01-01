@@ -812,6 +812,9 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 	req.LockKey, req.ConditionKey, req.ConditionAltKey = cleanFolder(req.LockKey), cleanFolder(req.ConditionKey), cleanFolder(req.ConditionAltKey)
 	for _, m := range req.Mutations {
 		m.Directory, m.ConditionKey = cleanFolder(m.Directory), cleanFolder(m.ConditionKey)
+		if m.Recompute != nil {
+			m.Recompute.ScanDir = cleanFolder(m.Recompute.ScanDir)
+		}
 	}
 
 	// Resolving manifests of discarded upload attempts can require volume

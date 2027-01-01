@@ -121,6 +121,24 @@ func TestTransactionMutationsShareTheCleanFolder(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, i > 0, resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED, "%d: %v", i, resp)
 		}
+
+		// And the folder that a recompute scans.
+		for _, file := range []*filer_pb.CreateEntryRequest{
+			{Directory: r.dir + "/sub", Entry: &filer_pb.Entry{Name: "obj.versions", IsDirectory: true, Attributes: raceFileAttributes()}},
+			{Directory: r.dir + "/sub/obj.versions", Entry: &filer_pb.Entry{Name: "v_1", Attributes: raceFileAttributes(), Extended: map[string][]byte{"vid": []byte("1")}}},
+		} {
+			require.NoError(t, filer_pb.CreateEntry(ctx, client, file))
+		}
+		resp, err = client.ObjectTransaction(ctx, &filer_pb.ObjectTransactionRequest{LockKey: folder + "/obj", Mutations: []*filer_pb.ObjectMutation{{
+			Type: filer_pb.ObjectMutation_RECOMPUTE_LATEST, Directory: folder, Name: "obj.versions",
+			Recompute: &filer_pb.Recompute{ScanDir: folder + "/obj.versions", Descending: true, CopyExtended: map[string]string{"latest-vid": "vid"}},
+		}}})
+		require.NoError(t, err)
+		require.Empty(t, resp.Error)
+		pointer, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: r.dir + "/sub", Name: "obj.versions"})
+		require.NoError(t, err)
+		require.Equal(t, "1", string(pointer.Entry.Extended["latest-vid"]))
+
 		_, err = filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: r.dir + "/sub", Name: "new"})
 		return err
 	})
