@@ -787,6 +787,13 @@ func (s3a *S3ApiServer) DeleteMultipleObjectsHandler(w http.ResponseWriter, r *h
 		auditLog = s3err.GetAccessLog(r, http.StatusNoContent, s3err.ErrNone)
 	}
 
+	release, errCode := s3a.LimitBucketOnly(r, bucket, s3_constants.ACTION_WRITE)
+	defer release()
+	if errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
+
 	// Get detailed versioning state for proper handling of suspended vs enabled versioning
 	versioningState, err := s3a.getVersioningState(bucket)
 	if err != nil {
