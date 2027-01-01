@@ -27,7 +27,7 @@ showed usually came from a change merged without the label.
 
 The Go and Ceph S3 workflows also run after a push to `master`. A run that has started
 there finishes, and only the newest push waits for it, so not every commit gets its own
-run. A failure can come from any commit since the last finished run.
+run. A failure can come from any commit since that workflow last passed.
 
 ## Moving a suite
 
