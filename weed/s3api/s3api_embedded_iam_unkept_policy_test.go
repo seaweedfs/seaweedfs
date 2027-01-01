@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"context"
 	"net/url"
 	"testing"
 
@@ -60,5 +61,29 @@ func TestInlinePolicyConditionIsNotDropped(t *testing.T) {
 			require.NotNil(t, iamErr)
 			assert.Equal(t, iam.ErrCodeInvalidInputException, iamErr.Code)
 		})
+	}
+}
+
+// No action of an identity stands for other services either, or for many actions of S3.
+func TestInlinePolicyThatActionsCannotSayIsRefused(t *testing.T) {
+	ctx := context.Background()
+	store := &memory.MemoryStore{}
+	require.NoError(t, store.Initialize(nil, ""))
+	require.NoError(t, store.CreateUser(ctx, &iam_pb.Identity{Name: "alice"}))
+	e := &EmbeddedIamApi{credentialManager: &credential.CredentialManager{Store: actionsOnlyStore{store}}}
+
+	for _, statement := range []string{
+		`"Action":"*","Resource":"*"`,
+		`"Action":"sts:AssumeRole","Resource":"*"`,
+		`"Action":["s3:GetObject","s3:CreateBucket"],"Resource":"*"`,
+		`"Action":"s3:GetObject","NotResource":"arn:aws:s3:::secrets/*"`,
+	} {
+		_, iamErr := e.ExecuteAction(ctx, url.Values{"Action": {"PutUserPolicy"}, "UserName": {"alice"}, "PolicyName": {"p"},
+			"PolicyDocument": {`{"Version":"2012-10-17","Statement":[{"Effect":"Allow",` + statement + `}]}`}}, false, "")
+		require.NotNil(t, iamErr, statement)
+		assert.Equal(t, iam.ErrCodeInvalidInputException, iamErr.Code, statement)
+		alice, err := store.GetUser(ctx, "alice")
+		require.NoError(t, err)
+		assert.Empty(t, alice.Actions, statement)
 	}
 }

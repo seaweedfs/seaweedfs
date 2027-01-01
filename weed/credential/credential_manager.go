@@ -2,6 +2,7 @@ package credential
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -140,7 +141,8 @@ func (cm *CredentialManager) GetStaticUsernames() []string {
 // in any static identities so that listing operations show all users.
 func (cm *CredentialManager) LoadConfiguration(ctx context.Context) (*iam_pb.S3ApiConfiguration, error) {
 	config, err := cm.Store.LoadConfiguration(ctx)
-	if err != nil {
+	var unreadable *UnreadableIdentitiesError
+	if err != nil && !errors.As(err, &unreadable) {
 		return config, err
 	}
 	// Merge static identities that are not already in the dynamic config
@@ -158,7 +160,7 @@ func (cm *CredentialManager) LoadConfiguration(ctx context.Context) (*iam_pb.S3A
 			}
 		}
 	}
-	return config, nil
+	return config, err
 }
 
 // SaveConfiguration saves the S3 API configuration.
@@ -289,14 +291,21 @@ func (cm *CredentialManager) UpdatePolicy(ctx context.Context, name string, docu
 // would keep without its Condition or Deny, so a caller can refuse it before
 // writing anything.
 func (cm *CredentialManager) CheckInlinePolicy(document policy_engine.PolicyDocument) error {
+	if cm.KeepsInlinePolicies() {
+		return nil
+	}
+	return unkeptPolicyError(document)
+}
+
+// KeepsInlinePolicies reports whether the store keeps the documents of inline
+// policies. Without them, the actions of the identity are all there is of a policy.
+func (cm *CredentialManager) KeepsInlinePolicies() bool {
 	store := cm.Store
 	if propagating, ok := store.(*PropagatingCredentialStore); ok {
 		store = propagating.CredentialStore
 	}
-	if _, ok := store.(InlinePolicyStore); ok {
-		return nil
-	}
-	return unkeptPolicyError(document)
+	_, ok := store.(InlinePolicyStore)
+	return ok
 }
 
 // PutUserInlinePolicy stores a per-user inline policy document.

@@ -910,6 +910,11 @@ func matchesLegacySubject(legacy, principal string, ctx *PolicyContext) bool {
 	return sts.ComputeParentUser(legacy, ctx.TrustedIssuers[0]) == principal
 }
 
+// IsLegacyOwner is matchesLegacySubject for the owners of buckets and objects in the S3 API.
+func IsLegacyOwner(owner, principal string, ctx *PolicyContext) bool {
+	return matchesLegacySubject(owner, principal, ctx)
+}
+
 // matchesLegacyPrincipal is matchesLegacySubject for a policy principal, which
 // may also be a subject pattern: it matches the caller's subject only when that
 // subject itself resolves to the principal.

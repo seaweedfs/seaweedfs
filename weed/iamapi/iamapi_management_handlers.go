@@ -129,9 +129,8 @@ func computeAggregatedActionsForUser(iama *IamApiServer, userName string, polici
 	for policyName, policyDocument := range userPolicies {
 		actions, err := GetActions(&policyDocument)
 		if err != nil {
-			// Best-effort: policy stored successfully but failed to parse; log and skip from aggregation
-			glog.Warningf("Failed to get actions from stored policy '%s' for user %s (policy retained in storage): %v", policyName, userName, err)
-			continue
+			// The S3 servers apply the policy as it is stored.
+			glog.V(1).Infof("actions do not stand for all of the stored policy '%s' of user %s: %v", policyName, userName, err)
 		}
 		for _, action := range actions {
 			if !actionSet[action] {
@@ -437,12 +436,33 @@ type IamError struct {
 }
 
 // checkInlinePolicy refuses, before anything is written, a document that the
-// credential store would keep without its Condition or Deny.
+// credential store would not keep: the S3 servers have only the actions then.
 func (iama *IamApiServer) checkInlinePolicy(document policy_engine.PolicyDocument) *IamError {
-	if iama.iam == nil || iama.iam.GetCredentialManager() == nil {
+	var cm *credential.CredentialManager
+	if iama.iam != nil {
+		cm = iama.iam.GetCredentialManager()
+	}
+	if cm != nil && cm.KeepsInlinePolicies() {
 		return nil
 	}
-	if err := iama.iam.GetCredentialManager().CheckInlinePolicy(document); err != nil {
+	actions, err := GetActions(&document)
+	if err != nil {
+		return &IamError{Code: iam.ErrCodeMalformedPolicyDocumentException, Error: err}
+	}
+	if cm == nil {
+		return nil
+	}
+	if err = cm.CheckInlinePolicy(document); err == nil {
+		// GetActions leaves out what no action stands for.
+		grants := 0
+		for _, statement := range document.Statement {
+			grants += len(statement.Action.Strings()) * (len(statement.Resource.Strings()) + len(statement.NotResource.Strings()))
+		}
+		if len(actions) < grants {
+			err = credential.ErrPolicyNotKept
+		}
+	}
+	if err != nil {
 		return &IamError{Code: iam.ErrCodeInvalidInputException, Error: err}
 	}
 	return nil
@@ -456,9 +476,6 @@ func (iama *IamApiServer) PutUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values
 	policyDocumentString := values.Get("PolicyDocument")
 	policyDocument, err := GetPolicyDocument(&policyDocumentString)
 	if err != nil {
-		return resp, &IamError{Code: iam.ErrCodeMalformedPolicyDocumentException, Error: err}
-	}
-	if _, err := GetActions(&policyDocument); err != nil {
 		return resp, &IamError{Code: iam.ErrCodeMalformedPolicyDocumentException, Error: err}
 	}
 	if iamError = iama.checkInlinePolicy(policyDocument); iamError != nil {
@@ -1049,8 +1066,11 @@ func (iama *IamApiServer) ListAttachedUserPolicies(s3cfg *iam_pb.S3ApiConfigurat
 	return resp, &IamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf(USER_DOES_NOT_EXIST, userName)}
 }
 
+// GetActions returns the actions that stand for what a policy allows, and an error if none stands
+// for a part of it. There are no actions for a policy with a Deny.
 func GetActions(policy *policy_engine.PolicyDocument) ([]string, error) {
 	var actions []string
+	var unmapped error
 
 	for _, statement := range policy.Statement {
 		if statement.Effect != policy_engine.PolicyEffectAllow {
@@ -1071,7 +1091,8 @@ func GetActions(policy *policy_engine.PolicyDocument) ([]string, error) {
 				statementAction := MapToStatementAction(act[1])
 
 				if statementAction == "" {
-					return nil, fmt.Errorf("not a valid action: '%s'", act[1])
+					unmapped = fmt.Errorf("not a valid action: '%s'", act[1])
+					continue
 				}
 
 				path := res[5]
@@ -1083,7 +1104,7 @@ func GetActions(policy *policy_engine.PolicyDocument) ([]string, error) {
 			}
 		}
 	}
-	return actions, nil
+	return actions, unmapped
 }
 
 func (iama *IamApiServer) CreateAccessKey(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) (resp *CreateAccessKeyResponse, iamErr *IamError) {

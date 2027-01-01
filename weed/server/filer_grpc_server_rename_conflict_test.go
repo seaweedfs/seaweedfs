@@ -836,6 +836,15 @@ func TestRenameWithPathSpecificStore(t *testing.T) {
 	}
 }
 
+// declaringTxnStore may have transactions without saying that they isolate, as
+// FoundationDB's store does.
+type declaringTxnStore struct {
+	*txnRenameStore
+	isolates bool
+}
+
+func (s declaringTxnStore) IsolatesTransactions() bool { return s.isolates }
+
 // A path-specific store deletes at once. It keeps a renamed file until the
 // default store has committed the new name, and a refused commit brings back
 // what the rename replaced.
@@ -851,8 +860,9 @@ func TestRenameOutOfPathSpecificStore(t *testing.T) {
 		}},
 	} {
 		for _, stream := range []bool{true, false} {
-			for _, refused := range []bool{true, false} {
-				t.Run(fmt.Sprintf("%s/stream=%v/refused=%v", tc.oldName, stream, refused), func(t *testing.T) {
+			for i := range 4 {
+				refused, isolates := i%2 == 0, i < 2
+				t.Run(fmt.Sprintf("%s/stream=%v/refused=%v/isolates=%v", tc.oldName, stream, refused, isolates), func(t *testing.T) {
 					store := newTxnRenameStore()
 					store.entries["/ckpt/target"] = fileEntryWithChunk("/ckpt/target", 101, "1,0a01")
 					store.entries["/ckpt/archive"] = newDirectoryEntry("/ckpt/archive", 102)
@@ -864,7 +874,7 @@ func TestRenameOutOfPathSpecificStore(t *testing.T) {
 					archive.entries["/dir"] = newDirectoryEntry("/dir", 104)
 					archive.entries["/dir/w0"] = fileEntryWithChunk("/dir/w0", 105, "3,0c03")
 					swapNotificationQueue(t, &captureQueue{})
-					f := newRenameTestFiler(t, store)
+					f := newRenameTestFiler(t, declaringTxnStore{store, isolates})
 					f.Store.(*filer.FilerStoreWrapper).AddPathSpecificStore("/ckpt/archive/", "archive", archive)
 					server := &FilerServer{filer: f, entryLockTable: util.NewLockTable[util.FullPath]()}
 
@@ -908,6 +918,73 @@ func TestRenameOutOfPathSpecificStore(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// The old name in a path-specific store goes after the commit. A file that
+// another filer has put there by then stays.
+func TestRenameOutOfPathSpecificStoreKeepsANewFileAtTheOldName(t *testing.T) {
+	store := newTxnRenameStore()
+	store.entries["/ckpt/archive"] = newDirectoryEntry("/ckpt/archive", 101)
+	archive := newRenameTestStore()
+	archive.entries["/old"] = fileEntryWithChunk("/old", 102, "1,0a01")
+	store.refuse = func(int) error {
+		return archive.InsertEntry(context.Background(), fileEntryWithChunk("/old", 103, "2,0a02"))
+	}
+	swapNotificationQueue(t, &captureQueue{})
+	f := newRenameTestFiler(t, store)
+	f.Store.AddPathSpecificStore("/ckpt/archive/", "archive", archive)
+	server := &FilerServer{filer: f, entryLockTable: util.NewLockTable[util.FullPath]()}
+
+	if err := renameFile(server, "/ckpt/archive/old", "/ckpt/new"); err != nil {
+		t.Fatal(err)
+	}
+	for p, inode := range map[util.FullPath]uint64{"/ckpt/archive/old": 103, "/ckpt/new": 102} {
+		if entry, err := f.Store.FindEntry(context.Background(), p); err != nil || entry.Inode != inode {
+			t.Errorf("%s = %v, %v, want inode %d", p, entry, err, inode)
+		}
+	}
+}
+
+// A refused commit leaves the source of a rename that stores the new name in a
+// path-specific store. Both names have the file then, and the same rename made
+// again leaves the new one.
+func TestRenameWithinAndIntoPathSpecificStoreAfterARefusedCommit(t *testing.T) {
+	for _, oldPath := range []util.FullPath{"/ckpt/file", "/ckpt/archive/old"} {
+		t.Run(string(oldPath), func(t *testing.T) {
+			ctx := context.Background()
+			store := newTxnRenameStore()
+			swapNotificationQueue(t, &captureQueue{})
+			f := newRenameTestFiler(t, store)
+			f.Store.AddPathSpecificStore("/ckpt/archive/", "archive", newTxnRenameStore())
+			for _, entry := range []*filer.Entry{newDirectoryEntry("/ckpt/archive", 101), fileEntryWithChunk(string(oldPath), 102, "1,0a01")} {
+				if err := f.Store.InsertEntry(ctx, entry); err != nil {
+					t.Fatal(err)
+				}
+			}
+			store.refuse = writeConflict
+			server := &FilerServer{filer: f, entryLockTable: util.NewLockTable[util.FullPath]()}
+
+			if err := renameFile(server, oldPath, "/ckpt/archive/new"); !errors.Is(err, filer.ErrTransactionConflict) {
+				t.Fatalf("rename = %v, want the conflict", err)
+			}
+			if entry, err := f.Store.FindEntry(ctx, oldPath); err != nil || entry.Inode != 102 {
+				t.Fatalf("source = %v, %v", entry, err)
+			}
+			store.refuse = nil
+			if err := renameFile(server, oldPath, "/ckpt/archive/new"); err != nil {
+				t.Fatalf("rename again: %v", err)
+			}
+			if _, err := f.Store.FindEntry(ctx, oldPath); !errors.Is(err, filer_pb.ErrNotFound) {
+				t.Fatalf("source after the second rename: %v", err)
+			}
+			if entry, err := f.Store.FindEntry(ctx, "/ckpt/archive/new"); err != nil || entry.Inode != 102 {
+				t.Fatalf("new name = %v, %v", entry, err)
+			}
+			if got := queuedDeletions(f); len(got) != 0 {
+				t.Fatalf("queued chunk deletions = %v, want none", got)
+			}
+		})
 	}
 }
 

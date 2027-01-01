@@ -7874,6 +7874,15 @@ pub(crate) mod tests {
         assert_eq!(err.reason, ReplicationFailure::ServerError);
     }
 
+    /// An address that refuses connections. It is bound but not listening, so
+    /// no other server gets the port while the socket is kept.
+    fn refusing_addr() -> (tokio::net::TcpSocket, std::net::SocketAddr) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = socket.local_addr().unwrap();
+        (socket, addr)
+    }
+
     /// Tests run in parallel, so a counter can only be checked to have moved.
     #[tokio::test]
     async fn test_replications_are_counted() {
@@ -7881,9 +7890,7 @@ pub(crate) mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let up = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let down = closed.local_addr().unwrap();
-        drop(closed);
+        let (_down_socket, down) = refusing_addr();
 
         for (peer, method, operation, result) in [
             (up, Method::POST, "write", "success"),
@@ -9168,10 +9175,8 @@ pub(crate) mod tests {
             tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             addr.to_string()
         }
-        let down = {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            listener.local_addr().unwrap().to_string()
-        };
+        let (_down_socket, down) = refusing_addr();
+        let down = down.to_string();
         // a server without volume 3
         let moved = serve(super::super::volume_server::build_public_router(
             streaming_test_state(),
@@ -11520,9 +11525,7 @@ pub(crate) mod tests {
     /// silence: the next write is a probe again.
     #[tokio::test]
     async fn http_replicated_write_does_not_mark_a_refused_connection() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let peer = listener.local_addr().unwrap();
-        drop(listener);
+        let (_peer_socket, peer) = refusing_addr();
         let tmp = tempfile::TempDir::new().unwrap();
         let pace = UploadPace::new(true);
         let state = replicated_test_state(&tmp, peer, pace).await;
@@ -11885,10 +11888,7 @@ pub(crate) mod tests {
     /// not answer, the read waits here: this server has the file.
     #[tokio::test]
     async fn download_limit_waits_when_no_replica_answers() {
-        let down = {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            listener.local_addr().unwrap()
-        };
+        let (_down_socket, down) = refusing_addr();
         let tmp = tempfile::TempDir::new().unwrap();
         // the master lists this server and `down`
         let mut state = replicated_test_state(&tmp, down, UploadPace::default()).await;

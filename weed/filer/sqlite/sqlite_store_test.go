@@ -110,6 +110,33 @@ func TestForeignTable(t *testing.T) {
 	store_test.TestForeignTable(t, store, store.DB)
 }
 
+func TestBucketEvents(t *testing.T) {
+	store_test.TestBucketEvents(t, func(t *testing.T) filer.FilerStore {
+		store := &SqliteStore{}
+		if err := store.initialize(filepath.Join(t.TempDir(), "filer.db"), createTableSql, upsertQuerySql); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(store.Shutdown)
+		return store
+	}, func(store filer.FilerStore, bucket string) bool {
+		var tables int
+		if err := store.(*SqliteStore).DB.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE name = ?", bucket).Scan(&tables); err != nil {
+			t.Error(err)
+		}
+		return tables > 0
+	})
+	t.Run("shared", func(t *testing.T) {
+		path, stores := filepath.Join(t.TempDir(), "filer.db"), [2]SqliteStore{}
+		for i := range stores {
+			if err := stores[i].initialize(path, createTableSql, upsertQuerySql); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(stores[i].Shutdown)
+		}
+		store_test.TestBucketEventsOfSharedStore(t, &stores[0], &stores[1])
+	})
+}
+
 // No key-value write begins between a transaction's reads and its first write,
 // which SQLite would then refuse at once.
 func TestTransactionLocksOutKvWrites(t *testing.T) {

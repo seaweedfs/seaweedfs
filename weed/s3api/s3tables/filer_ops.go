@@ -551,8 +551,8 @@ func (h *S3TablesHandler) lookupEntry(ctx context.Context, client filer_pb.Seawe
 }
 
 // CheckNoObjectLock returns ErrObjectLocked while the entry at path, or one
-// below it, is under retention or a legal hold. The filer does not check that
-// in a recursive delete. A nil entry is looked up.
+// below it, is under retention or a legal hold. An older filer does not check
+// that in a recursive delete. A nil entry is looked up.
 func CheckNoObjectLock(ctx context.Context, client filer_pb.SeaweedFilerClient, path string, entry *filer_pb.Entry) error {
 	if entry == nil {
 		dir, name := splitPath(path)
@@ -578,14 +578,34 @@ func CheckNoObjectLock(ctx context.Context, client filer_pb.SeaweedFilerClient, 
 	return nil
 }
 
+// RemoveUnlocked deletes the entry at path with all it holds. ErrObjectLocked is
+// the filer's refusal when an object there was locked since CheckNoObjectLock.
+func RemoveUnlocked(ctx context.Context, client filer_pb.SeaweedFilerClient, path string) error {
+	dir, name := splitPath(path)
+	_, err := filer_pb.DoRemoveRequest(ctx, client, &filer_pb.DeleteEntryRequest{
+		Directory:            dir,
+		Name:                 name,
+		IsDeleteData:         true,
+		IsRecursive:          true,
+		IgnoreRecursiveError: true,
+		RefuseObjectLocked:   true,
+	})
+	if coded := filer_pb.FilerErrorFromStatus(err); errors.Is(coded, filer_pb.ErrLockNotHeld) || errors.Is(coded, filer_pb.ErrStoreNotShared) {
+		return fmt.Errorf("delete %s: %w", path, coded)
+	}
+	if status.Code(err) == codes.FailedPrecondition {
+		return ErrObjectLocked
+	}
+	return err
+}
+
 // deleteDirectory deletes a directory and all its contents, or nothing and
 // returns ErrObjectLocked when an object in it is under Object Lock.
 func (h *S3TablesHandler) deleteDirectory(ctx context.Context, client filer_pb.SeaweedFilerClient, path string) error {
 	if err := CheckNoObjectLock(ctx, client, path, nil); err != nil {
 		return err
 	}
-	dir, name := splitPath(path)
-	return filer_pb.DoRemove(ctx, client, dir, name, true, true, true, false, nil)
+	return RemoveUnlocked(ctx, client, path)
 }
 
 // deleteDirectoryIfMatches deletes a directory and all its contents only
@@ -609,6 +629,7 @@ func (h *S3TablesHandler) deleteDirectoryIfMatches(ctx context.Context, client f
 		IsRecursive:          true,
 		IgnoreRecursiveError: true,
 		ExpectedExtended:     snapshotExtended(expected.Extended),
+		RefuseObjectLocked:   true,
 	}
 	release, err := nameTableLock(ctx, client, req, expected)
 	if err != nil {
@@ -620,6 +641,10 @@ func (h *S3TablesHandler) deleteDirectoryIfMatches(ctx context.Context, client f
 		return fmt.Errorf("delete %s: %w", path, coded)
 	}
 	if status.Code(err) == codes.FailedPrecondition {
+		// the filer has one code for a changed entry and for a lock
+		if lockErr := CheckNoObjectLock(ctx, client, path, nil); errors.Is(lockErr, ErrObjectLocked) {
+			return lockErr
+		}
 		return fmt.Errorf("%w: %s", ErrConcurrentUpdate, path)
 	}
 	if err != nil {

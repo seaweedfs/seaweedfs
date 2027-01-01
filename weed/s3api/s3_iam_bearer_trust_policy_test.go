@@ -13,12 +13,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
 	"github.com/seaweedfs/seaweedfs/weed/iam/oidc"
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
 	"github.com/seaweedfs/seaweedfs/weed/iam/providers"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
+	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -280,6 +283,61 @@ func TestOIDCBearerUserIDIsIssuerScoped(t *testing.T) {
 
 	_, errCode = authenticate(sign(map[string]interface{}{"sub": ""}))
 	assert.Equal(t, s3err.ErrAccessDenied, errCode, "a token with no subject must not authenticate")
+
+	assert.Equal(t, sts.ComputeParentUser("bearer-user", server.URL), identity.Name)
+	assert.Equal(t, sts.ComputeParentUser("bearer-user", server.URL), identity.Account.Id)
+	assert.Equal(t, "bearer-user", identity.Account.DisplayName)
+
+	// The user alice and the federated alice are two callers.
+	require.NoError(t, iamManager.CreatePolicy(ctx, "", "ManageUsers", &policy.PolicyDocument{
+		Version:   "2012-10-17",
+		Statement: []policy.Statement{{Effect: "Allow", Action: []string{"iam:*"}, Resource: []string{"*"}}},
+	}))
+	alice := &Identity{Name: "alice", Account: &Account{Id: "alice"}}
+	iam := &IdentityAccessManagement{
+		isAuthEnabled:  true,
+		iamIntegration: s3iam,
+		identities:     []*Identity{alice},
+		nameToIdentity: map[string]*Identity{"alice": alice},
+		groups:         map[string]*iam_pb.Group{"operators": {Name: "operators", PolicyNames: []string{"ManageUsers"}}},
+		userGroups:     map[string][]string{"alice": {"operators"}},
+	}
+	authenticateAs := func(subject string) (*http.Request, *Identity) {
+		req := httptest.NewRequest("POST", "/", http.NoBody)
+		req.Header.Set("Authorization", "Bearer "+sign(map[string]interface{}{"sub": subject}))
+		caller, errCode := iam.AuthenticateRequest(req)
+		require.Equal(t, s3err.ErrNone, errCode)
+		req.Header.Set(s3_constants.AmzAccountId, caller.Account.Id)
+		return req.WithContext(recordIdentityInContext(req, caller)), caller
+	}
+	req, federated := authenticateAs("alice")
+	assert.Empty(t, iam.attachedPolicyNames(federated), "the groups of a user are not for a token with that subject")
+	assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(req, federated, "CreateAccessKey", "alice"))
+	assert.Equal(t, s3err.ErrNone, iam.VerifyActionPermission(req, federated, s3_constants.ACTION_READ, "b", "o"), "the role still counts")
+
+	// What a caller created when its bare subject was recorded stays its own,
+	// unless the subject can be somebody else.
+	s3a := &S3ApiServer{iam: iam, bucketRegistry: NewBucketRegistry(nil)}
+	owns := func(subject, owner string) bool {
+		req, caller := authenticateAs(subject)
+		s3a.bucketRegistry.setMetadataCache(&BucketMetaData{Name: "b", Owner: &s3.Owner{ID: &owner}})
+		owned := isBucketOwnedByIdentity(owner, caller)
+		assert.Equal(t, owned, s3a.checkAccessByOwnership(req, "b") == s3err.ErrNone, "%s, owner %q", subject, owner)
+		return owned
+	}
+	assert.True(t, owns("carol", sts.ComputeParentUser("carol", server.URL)))
+	assert.True(t, owns("carol", "carol"))
+	assert.False(t, owns("carol", "dave"))
+	assert.False(t, owns("carol", ""))
+	assert.False(t, owns("alice", "alice"), "a user has that name")
+	assert.False(t, owns("alice", ""))
+	assert.False(t, owns("admin", "admin"))
+
+	second := oidc.NewOIDCProvider("second-oidc")
+	require.NoError(t, second.Initialize(&oidc.OIDCConfig{Issuer: server.URL + "/second", ClientID: "test-client", JWKSUri: server.URL + "/jwks"}))
+	require.NoError(t, iamManager.RegisterIdentityProvider(second))
+	assert.False(t, owns("carol", "carol"), "either provider can have a carol")
+	assert.True(t, owns("carol", sts.ComputeParentUser("carol", server.URL)))
 }
 
 // flakyListOIDCStore fails ListProviders on demand, standing in for a

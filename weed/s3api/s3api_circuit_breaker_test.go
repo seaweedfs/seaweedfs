@@ -851,6 +851,45 @@ func TestLimitUploadSlotHandsTheChargeToTheUpload(t *testing.T) {
 	}
 }
 
+// A small archive inflates to members of any size, so it reserves the chunk
+// buffer they fill.
+func TestLimitUploadSlotChargesExtractedArchive(t *testing.T) {
+	const chunk, spool = 4 << 20, 32 << 20
+	for _, tc := range []struct {
+		name          string
+		mark          func(r *http.Request)
+		limit         int64
+		contentLength int64
+		wantCharge    int64
+	}{
+		{"query", func(r *http.Request) { r.URL.RawQuery = "extract=zip" }, 1 << 30, 1000, 1000 + chunk},
+		{"header", func(r *http.Request) { r.Header.Set(s3_constants.SeaweedFSExtract, "zip") }, 1 << 30, 1000, 1000 + chunk},
+		{"snowball", func(r *http.Request) { r.Header.Set(s3_constants.AmzMetaSnowballAutoExtract, "true") }, 1 << 30, 1000, 1000 + chunk},
+		{"unknown length", func(r *http.Request) { r.URL.RawQuery = "extract=zip" }, 1 << 30, -1, spool + chunk},
+		{"large archive", func(r *http.Request) { r.URL.RawQuery = "extract=zip" }, 1 << 30, 1 << 30, spool + 4*chunk},
+		{"large archive, capped charge", func(r *http.Request) { r.URL.RawQuery = "extract=zip" }, 64 << 20, 1 << 30, 32 << 20},
+		{"not extracted", func(r *http.Request) {}, 1 << 30, 1000, 1000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cb := newUploadLimitedCircuitBreaker(&S3ApiServerOption{ConcurrentUploadLimit: tc.limit, MaxMB: 4})
+			req := putRequest(context.Background(), 1)
+			req.ContentLength = tc.contentLength
+			tc.mark(req)
+			charge := int64(-1)
+			h, _ := cb.Limit(func(w http.ResponseWriter, r *http.Request) {
+				charge = cb.s3a.inFlightDataSize.Load()
+			}, s3_constants.ACTION_WRITE)
+			h(httptest.NewRecorder(), req)
+			if charge != tc.wantCharge {
+				t.Fatalf("charged %d, want %d", charge, tc.wantCharge)
+			}
+			if n := cb.s3a.inFlightDataSize.Load(); n != 0 {
+				t.Fatalf("in-flight bytes %d after release, want 0", n)
+			}
+		})
+	}
+}
+
 // DeleteObject uploads nothing: with every upload slot taken it goes straight to
 // the other limits, while an upload, a DeleteObjects, whose body is read into
 // memory, and an abort, which comes in bursts, wait. A write count limit of 0

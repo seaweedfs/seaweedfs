@@ -250,6 +250,12 @@ func (localsink *LocalSink) CreateEntryLatest(key string, entry *filer_pb.Entry,
 	return localsink.createEntry(key, entry, "", true)
 }
 
+// DeleteEntryLatest does not ask the source: what it has at the key's own path
+// is not what the key holds.
+func (localsink *LocalSink) DeleteEntryLatest(key string, tsNs int64, signatures []int32) error {
+	return localsink.deleteEntry(key, nil, 0)
+}
+
 func (localsink *LocalSink) CreateRenameTarget(key string, sourcePath util.FullPath, entry *filer_pb.Entry, signatures []int32) error {
 	return localsink.createEntry(key, entry, sourcePath, false)
 }

@@ -769,6 +769,10 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 	if !s3_constants.IsValidBucketName(bucket) || (object != "" && !s3_constants.IsValidObjectKey(object)) {
 		return "", s3err.ErrInvalidRequest, SSEResponseMetadata{}
 	}
+	if strings.HasSuffix(filePath, "/") {
+		// The last path element names the entry: "dir/" would be stored as "dir/dir".
+		return "", s3err.ErrEntityTooLarge, SSEResponseMetadata{}
+	}
 	expectedCollection := mountSSES3Collection(r.Context())
 	var mountBase *filer_pb.Entry
 	var ranges mount_write.Ranges
