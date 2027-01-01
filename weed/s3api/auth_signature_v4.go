@@ -727,7 +727,7 @@ func (iam *IdentityAccessManagement) sessionKeyLive(owner, accessKey, fingerprin
 	if owner == "" || accessKey == "" {
 		return s3err.ErrInvalidAccessKeyID
 	}
-	fingerprintKey := iam.stsSigningKey()
+	signingKey, previousKey := iam.stsSigningKeys()
 	iam.m.RLock()
 	defer iam.m.RUnlock()
 	identity, ok := iam.nameToIdentity[owner]
@@ -741,7 +741,10 @@ func (iam *IdentityAccessManagement) sessionKeyLive(owner, accessKey, fingerprin
 		if credential.Status == iamAccessKeyStatusInactive || credential.isCredentialExpired() {
 			return s3err.ErrInvalidAccessKeyID
 		}
-		if fingerprint != "" && s3_constants.StoredCredentialFingerprint(fingerprintKey, accessKey, credential.SecretKey) != fingerprint {
+		matches := func(key []byte) bool {
+			return s3_constants.StoredCredentialFingerprint(key, accessKey, credential.SecretKey) == fingerprint
+		}
+		if fingerprint != "" && !matches(signingKey) && !(len(previousKey) > 0 && matches(previousKey)) {
 			return s3err.ErrInvalidAccessKeyID
 		}
 		return s3err.ErrNone
