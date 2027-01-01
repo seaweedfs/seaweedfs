@@ -545,12 +545,12 @@ func (s3a *S3ApiServer) renameObjectEntry(ctx context.Context, bucket, srcObject
 		}
 		// the destination's storage rule refused it, as it would a PUT there
 		switch message := status.Convert(err).Message(); {
-		case strings.Contains(message, filer_pb.ErrBucketDeleted.Error()):
-			return s3err.ErrNoSuchBucket
 		case strings.HasSuffix(message, ": "+filer_pb.ErrReadOnly.Error()):
 			return s3err.ErrAccessDenied
 		case strings.HasSuffix(message, ": "+filer_pb.ErrEntryNameTooLong.Error()):
 			return s3err.ErrKeyTooLongError
+		case strings.Contains(message, filer_pb.ErrBucketDeleted.Error()):
+			return s3err.ErrNoSuchBucket
 		}
 		return s3err.ErrInternalError
 	}
