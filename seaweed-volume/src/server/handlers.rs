@@ -3653,7 +3653,7 @@ fn maybe_resize_image(data: &[u8], ext: &str, query: &ReadQueryParams) -> Vec<u8
         return data.to_vec();
     }
 
-    let img = match image::load_from_memory(data) {
+    let img = match crate::images::decode_image(data, None) {
         Ok(img) => img,
         Err(_) => return data.to_vec(),
     };
@@ -3725,7 +3725,7 @@ fn maybe_crop_image(data: &[u8], ext: &str, query: &ReadQueryParams) -> Vec<u8> 
         _ => return data.to_vec(),
     };
 
-    let img = match image::load_from_memory(data) {
+    let img = match crate::images::decode_image(data, None) {
         Ok(img) => img,
         Err(_) => return data.to_vec(),
     };
@@ -7377,6 +7377,19 @@ pub(crate) mod tests {
             serde_json::to_value(result).unwrap(),
             serde_json::json!({"size": 0, "eTag": "00000000"})
         );
+    }
+
+    #[test]
+    fn test_an_image_over_the_bound_is_served_as_stored() {
+        let data = crate::images::tests::png_declaring(8193, 8192);
+        let query = ReadQueryParams {
+            width: Some(1),
+            crop_x2: Some(1),
+            crop_y2: Some(1),
+            ..Default::default()
+        };
+        assert!(maybe_crop_image(&data, ".png", &query) == data);
+        assert!(maybe_resize_image(&data, ".png", &query) == data);
     }
 
     #[test]
