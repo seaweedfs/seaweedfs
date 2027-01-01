@@ -539,18 +539,19 @@ func TestChangeDuringRecheckIsChecked(t *testing.T) {
 	assert.Error(t, downloadResult(t, bob, time.Second), "bob lost Read")
 }
 
-// A denial by a reload that is halfway does not abort a request which the
-// finished reload allows.
-func TestRecheckIgnoresReloadHalfway(t *testing.T) {
+// Denials by reloads that are halfway do not abort a request which the finished
+// reloads allow.
+func TestRecheckIgnoresReloadsHalfway(t *testing.T) {
 	iam := newRevokeIAM(t, revokeIdentity("bob", revokeKeyB, revokeSecretB, "Read"))
 	iam.policyEngine = NewBucketPolicyEngine()
-	var reload atomic.Bool
+	var reloads atomic.Int32
 	iam.primeBucketForIAM = func(bucket string) s3err.ErrorCode {
-		if reload.CompareAndSwap(true, false) {
+		if reloads.Load() > 0 {
+			reloads.Add(-1)
 			iam.reloadMu.Lock()
 			assert.NoError(t, iam.policyEngine.engine.SetBucketPolicy(bucket,
 				`{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::bkt/*"}]}`))
-			time.AfterFunc(200*time.Millisecond, func() {
+			time.AfterFunc(100*time.Millisecond, func() {
 				_ = iam.policyEngine.DeleteBucketPolicy(bucket)
 				iam.reloadMu.Unlock()
 			})
@@ -561,11 +562,42 @@ func TestRecheckIgnoresReloadHalfway(t *testing.T) {
 	bob := download(t, serveRevokeS3(t, started, authRead(iam))+"/bkt/object", revokeKeyB, revokeSecretB)
 	waitStarted(t, started, 1)
 
-	reload.Store(true)
+	reloads.Store(3)
 	iam.revalidateInFlight()
 
 	assert.NoError(t, downloadResult(t, bob, 5*time.Second))
-	assert.False(t, reload.Load(), "the request was not checked again")
+	assert.Zero(t, reloads.Load(), "the request was not checked again")
+}
+
+// Reloads that keep overlapping the checks of a request do not extend the time
+// in which it has to be decided.
+func TestOverlappedRechecksShareTheTimeout(t *testing.T) {
+	iam := newRevokeIAM(t, revokeIdentity("bob", revokeKeyB, revokeSecretB, "Read"))
+	iam.policyEngine = NewBucketPolicyEngine()
+	iam.inFlight.checkTimeout = 200 * time.Millisecond
+	var reloading atomic.Bool
+	var checks atomic.Int32
+	iam.primeBucketForIAM = func(string) s3err.ErrorCode {
+		if reloading.Load() {
+			checks.Add(1)
+			time.Sleep(50 * time.Millisecond)
+			iam.reloadMu.Lock()
+			defer iam.reloadMu.Unlock()
+		}
+		return s3err.ErrNone
+	}
+	started := make(chan struct{}, 1)
+	bob := download(t, serveRevokeS3(t, started, authRead(iam))+"/bkt/object", revokeKeyB, revokeSecretB)
+	waitStarted(t, started, 1)
+	require.NoError(t, iam.policyEngine.engine.SetBucketPolicy("bkt",
+		`{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::bkt/*"}]}`))
+
+	reloading.Store(true)
+	iam.revalidateInFlight()
+
+	assert.Error(t, downloadResult(t, bob, time.Second))
+	time.Sleep(100 * time.Millisecond)
+	assert.LessOrEqual(t, checks.Load(), int32(4), "the checks went on after the timeout")
 }
 
 // Unsigned requests are looked up and authorized from the same copy of the

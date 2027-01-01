@@ -291,28 +291,53 @@ func (iam *IdentityAccessManagement) revalidateLoop() {
 	}
 }
 
-// revalidate aborts req when its access was revoked. A denial counts when it is
-// repeated: the first can be of a reload halfway, with identities installed but
-// their policies not yet synced.
+// revalidate aborts req when its access was revoked.
 func (iam *IdentityAccessManagement) revalidate(req *inFlightRequest) {
 	for due := req.due.Load(); due > 0; due = req.due.Add(-due) {
-		if iam.deniesInFlight(req) && iam.deniesInFlight(req) {
+		if iam.inFlight.tracks(req) && iam.deniesInFlight(req) {
 			iam.inFlight.abortBecause(req, "its access was revoked")
 		}
 	}
 }
 
 // deniesInFlight lets a running reload finish, but does not keep the next one
-// waiting while it decides.
+// waiting while it decides. A denial that a reload overlapped is decided again:
+// it can be of identities installed without their policies.
 func (iam *IdentityAccessManagement) deniesInFlight(req *inFlightRequest) bool {
-	iam.reloadMu.Lock()
-	iam.reloadMu.Unlock()
-	overdue := time.AfterFunc(iam.inFlight.checkTimeout, func() {
-		iam.inFlight.abortBecause(req, "its access could not be checked again in time")
-	})
-	defer overdue.Stop()
-	identity := iam.currentIdentity(req)
-	return identity == nil || iam.authorizeRequest(req.recheckRequest(), identity, req.action) != s3err.ErrNone
+	left := iam.inFlight.checkTimeout
+	for {
+		reloads := iam.reloadMu.waitIdle()
+		start := time.Now()
+		overdue := time.AfterFunc(left, func() {
+			iam.inFlight.abortBecause(req, "its access could not be checked again in time")
+		})
+		identity := iam.currentIdentity(req)
+		denied := identity == nil || iam.authorizeRequest(req.recheckRequest(), identity, req.action) != s3err.ErrNone
+		overdue.Stop()
+		left -= time.Since(start)
+		if !denied || left <= 0 || iam.reloadMu.count.Load() == reloads {
+			return denied
+		}
+	}
+}
+
+// reloadLock is a mutex that counts how often it was taken, which tells a check
+// that does not hold it whether a reload started meanwhile.
+type reloadLock struct {
+	sync.Mutex
+	count atomic.Uint64
+}
+
+func (l *reloadLock) Lock() {
+	l.Mutex.Lock()
+	l.count.Add(1)
+}
+
+// waitIdle returns the count once no reload is running.
+func (l *reloadLock) waitIdle() uint64 {
+	l.Mutex.Lock()
+	defer l.Mutex.Unlock()
+	return l.count.Load()
 }
 
 func (t *inFlightRequests) abortBecause(req *inFlightRequest, reason string) {
@@ -325,6 +350,13 @@ func (t *inFlightRequests) add(req *inFlightRequest) {
 	t.mu.Lock()
 	t.requests[req] = struct{}{}
 	t.mu.Unlock()
+}
+
+func (t *inFlightRequests) tracks(req *inFlightRequest) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	_, tracked := t.requests[req]
+	return tracked
 }
 
 // remove reports whether req was still tracked, that is not aborted.
