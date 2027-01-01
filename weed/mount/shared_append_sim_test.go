@@ -46,9 +46,11 @@ type simProgram struct {
 	// at is where one that fetches the file is in it
 	at int
 	// one that logs has written next lines since its start-th start, and the last of them
-	// are not flushed yet. givenUp is that of its handle when it flushed last
+	// are not flushed yet. givenUp is that of its handle when it was looked at last, and
+	// untold is set once lines are given up that no fsync has failed for
 	start, next, unflushed int
 	givenUp                uint64
+	untold                 bool
 }
 
 func simSetting(name string, value int) int {
@@ -379,7 +381,7 @@ func TestLogSim(t *testing.T) {
 		}
 		starts := func(p *simProgram) {
 			if p.starts() {
-				p.start, p.next, p.givenUp = p.start+1, 0, p.run.handle().givenUp.Load()
+				p.start, p.next, p.givenUp, p.untold = p.start+1, 0, p.run.handle().givenUp.Load(), false
 			}
 		}
 		logs := func(p *simProgram, size int) {
@@ -397,16 +399,37 @@ func TestLogSim(t *testing.T) {
 				}
 			}
 		}
+		// givesUp reports whether the mount has given up lines since the last look at p: those
+		// that are written later are not among them.
+		givesUp := func(p *simProgram) bool {
+			givenUp := p.run.handle().givenUp.Load()
+			if givenUp == p.givenUp {
+				return false
+			}
+			p.givenUp = givenUp
+			settles(p, fuse.EIO)
+			return true
+		}
 		// A failed fsync keeps the lines for the next one, unless it gives them up.
 		flushes := func(p *simProgram) fuse.Status {
-			fh, code := p.run.handle(), p.fsyncs()
-			if givenUp := fh.givenUp.Load(); code == fuse.OK || givenUp != p.givenUp {
-				p.givenUp = givenUp
+			code := p.fsyncs()
+			if code == fuse.OK {
+				if p.untold {
+					s.fails("program %d is not told that lines are given up", p.id)
+				}
 				settles(p, code)
 			}
+			givesUp(p)
+			p.untold = false
 			return code
 		}
-		ends := func(p *simProgram) { settles(p, p.ends()) }
+		ends := func(p *simProgram) {
+			code := p.ends()
+			if code == fuse.OK && p.untold {
+				s.fails("program %d is not told by its close that lines are given up", p.id)
+			}
+			settles(p, code)
+		}
 		for range simSetting("STEPS", 100) {
 			switch p, n := s.next(); {
 			case p.run == nil:
@@ -418,6 +441,11 @@ func TestLogSim(t *testing.T) {
 				flushes(p)
 			default:
 				ends(p)
+			}
+			for _, p := range s.programs { // a periodic flush gives up lines as well
+				if p.run != nil && givesUp(p) {
+					p.untold = true
+				}
 			}
 			stored()
 		}
