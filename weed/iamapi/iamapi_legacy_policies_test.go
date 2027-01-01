@@ -158,7 +158,7 @@ func TestPoliciesOfTheBundleAreMovedAtTheStart(t *testing.T) {
 	var outdated Policies
 	require.NoError(t, configure.GetPolicies(&outdated))
 	store.broken = "broken"
-	require.ErrorContains(t, configure.moveLegacyPolicies(ctx), "broken")
+	require.ErrorContains(t, configure.moveLegacyPolicies(ctx, ""), "broken")
 	assert.Equal(t, allLegacyNames, storedNames(t, configure))
 	bundle = fake.bundle(t)
 	assert.Equal(t, []string{"group/none/p", "managed//broken", "user/nobody/p"}, namesIn(&bundle))
@@ -167,14 +167,14 @@ func TestPoliciesOfTheBundleAreMovedAtTheStart(t *testing.T) {
 	assert.Equal(t, stored, *document, "the store has the newer one")
 
 	store.broken = ""
-	require.NoError(t, configure.moveLegacyPolicies(ctx))
+	require.NoError(t, configure.moveLegacyPolicies(ctx, ""))
 	assert.Contains(t, storedNames(t, configure), "managed//broken")
 
 	// A request that has read the policies before they were moved.
 	delete(outdated.Policies, "one")
 	require.Error(t, configure.PutPolicies(&outdated))
 	deletePolicy(t, configure, "one")
-	require.NoError(t, configure.moveLegacyPolicies(ctx))
+	require.NoError(t, configure.moveLegacyPolicies(ctx, ""))
 	assert.NotContains(t, storedNames(t, configure), "managed//one")
 	assert.False(t, fake.LockHeld(legacyPoliciesLockName))
 }
@@ -185,7 +185,7 @@ func TestTheBundleIsNotLockedAfterAFailedWrite(t *testing.T) {
 	fake.OnCreate(func(*filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
 		return nil, status.Error(codes.Internal, "not written")
 	})
-	require.ErrorContains(t, configure.moveLegacyPolicies(context.Background()), "not written")
+	require.ErrorContains(t, configure.moveLegacyPolicies(context.Background(), ""), "not written")
 	assert.False(t, fake.LockHeld(legacyPoliciesLockName))
 }
 
@@ -198,7 +198,7 @@ func TestPoliciesAreNotMovedWithoutTheLock(t *testing.T) {
 			return errors.New("lost")
 		}
 		return nil
-	})
+	}, "")
 	require.ErrorContains(t, err, "lost")
 	stored := storedNames(t, configure)
 	assert.Len(t, stored, 2)
@@ -215,7 +215,7 @@ func TestPoliciesAreNotMovedWithoutTheLock(t *testing.T) {
 func TestAPolicyStaysInTheBundleIfTheStoreKeepsNoDocuments(t *testing.T) {
 	configure, store, fake := newLegacyServer(t)
 	configure.credentialManager.Store = actionsOnlyStore{store}
-	require.NoError(t, configure.moveLegacyPolicies(context.Background()))
+	require.NoError(t, configure.moveLegacyPolicies(context.Background(), ""))
 	bundle := fake.bundle(t)
 	assert.Equal(t, []string{"group/ops/one", "group/ops/two", "user/alice/one", "user/alice/two"}, namesIn(&bundle))
 }
