@@ -971,6 +971,51 @@ func (s *WALStore) readExtentBlock(lba uint32) ([]byte, error) {
 	return data, nil
 }
 
+// ReadRun implements RunReader: one read of the extent for the blocks from lba
+// on, up to the first one whose newest write is still in the log only. With a
+// chunk layer attached a block may be absent from the extent: each is read
+// alone then, and so is a single block.
+func (s *WALStore) ReadRun(ctx context.Context, lba uint32, p []byte) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, hydrationPending(err)
+	}
+	s.mu.RLock()
+	closed := s.closed
+	s.mu.RUnlock()
+	if closed || s.chunk.Load() != nil {
+		return 0, nil // Read has the answer
+	}
+	bs, locks := uint64(s.sb.BlockSize), uint64(len(s.extentMu))
+	first, n := uint64(lba), uint64(0)
+	for limit := min(uint64(len(p))/bs, locks); n < limit && first+n < s.sb.VolumeSize/bs; n++ {
+		if _, _, _, _, dirty := s.dm.get(first + n); dirty {
+			break
+		}
+	}
+	if n < 2 {
+		return 0, nil
+	}
+	// In the order of the locks, not of the blocks, as landZeroRun takes them.
+	for i := range locks {
+		if (i+locks-first%locks)%locks < n {
+			s.extentMu[i].RLock()
+			defer s.extentMu[i].RUnlock()
+		}
+	}
+	p = p[:n*bs]
+	if _, err := s.fd.ReadAt(p, int64(s.extentBase+first*bs)); err != nil {
+		return 0, fmt.Errorf("storage: extent read LBA %d, %d blocks: %w", lba, n, err)
+	}
+	if s.metadata != nil {
+		for i := uint64(0); i < n; i++ {
+			if err := s.metadata.VerifyExtent(uint32(first+i), p[i*bs:(i+1)*bs]); err != nil {
+				return 0, err
+			}
+		}
+	}
+	return int(n), nil
+}
+
 // Sync forces all in-flight writes to durable storage and returns the
 // stable frontier (the highest LSN that is now durable).
 //
