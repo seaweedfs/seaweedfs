@@ -117,7 +117,8 @@ type ProbeRequest struct {
 //
 // Wire (T4c-1):
 //
-//	[32B echoed lineage][8B SyncedLSN][8B WalTail][8B WalHead] — 56 bytes.
+//	[32B echoed lineage][8B SyncedLSN][8B WalTail][8B WalHead] — 56 bytes,
+//	then [1B 1] if SaysHeld. A primary from before that byte ignores it.
 //
 // Strict decode is fail-closed (round-21 uniform rule, mirrored from
 // `BarrierResponse`): payloads shorter than 56 bytes, zero-valued lineage
@@ -130,6 +131,7 @@ type ProbeResponse struct {
 	SyncedLSN uint64          // R: replica's durable frontier
 	WalTail   uint64          // S: oldest retained
 	WalHead   uint64          // H: newest written
+	SaysHeld  bool            // a rebuild may ask which chunks it holds
 }
 
 // probeReqSize / probeRespSize are the exact byte lengths of valid
@@ -300,6 +302,9 @@ func EncodeProbeResp(p ProbeResponse) []byte {
 	binary.BigEndian.PutUint64(buf[32:40], p.SyncedLSN)
 	binary.BigEndian.PutUint64(buf[40:48], p.WalTail)
 	binary.BigEndian.PutUint64(buf[48:56], p.WalHead)
+	if p.SaysHeld {
+		buf = append(buf, 1)
+	}
 	return buf
 }
 
@@ -327,6 +332,7 @@ func DecodeProbeResp(buf []byte) (ProbeResponse, error) {
 		SyncedLSN: binary.BigEndian.Uint64(buf[32:40]),
 		WalTail:   binary.BigEndian.Uint64(buf[40:48]),
 		WalHead:   binary.BigEndian.Uint64(buf[48:56]),
+		SaysHeld:  len(buf) > probeRespSize && buf[probeRespSize] == 1,
 	}, nil
 }
 

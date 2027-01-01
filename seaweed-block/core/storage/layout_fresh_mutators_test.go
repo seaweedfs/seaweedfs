@@ -37,7 +37,7 @@ var walStoreMethods = map[string]string{
 	"AllBlocks": "read", "AppliedLSNs": "read", "CanSeedChunkFrontier": "read (the seed precondition, no write)", "BlockSize": "read", "StoreID": "read (the superblock UUID)", "ChunkBlocks": "read (immutable local map shape)", "ChunkStateMarker": "read (the descriptor's chunk-state marker)", "Boundaries": "read", "CheckpointLSN": "read",
 	"CheckpointLSNForPOC": "read", "CheckpointPersistence": "read", "ChunkMapStatsV3": "read", "DataSyncPolicy": "read", "KnownZeroChunk": "read",
 	"DurabilityLatency": "read", "ExtentDrainHeld": "read", "FlushCount": "read", "FlusherInstrumentation": "read", "HolesSuspected": "read", "LocalWrites": "read (atomic outcome of the latest flush)", "ReclaimProgress": "read", "WALHoldStatus": "read (atomic diagnostic hold metrics)",
-	"InstalledBaseLSN": "read", "LayoutIdentity": "read", "NextLSN": "read", "NumBlocks": "read",
+	"InstalledBaseLSN": "read", "LastWrites": "read (the block map's last LSN of each chunk)", "LayoutIdentity": "read", "NextLSN": "read", "NumBlocks": "read",
 	"OwnerChunkAttachDurableV3": "read", "Read": "read", "ReadContext": "read", "RecoveryMode": "read",
 	"RecoveryRetentionLSNs": "read", "Stopped": "read (the latched I/O fault)", "RecoveryWarnings": "read", "ScanLBAs": "read", "WALCapacityBytes": "read",
 	"WALSyncCount": "read", "WriteFailed": "read (a write or sync of the file has failed since the open)", "WriteInstrumentation": "read",

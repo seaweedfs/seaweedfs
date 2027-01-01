@@ -64,6 +64,7 @@ type BridgeDurableAckCallback func(replicaID ReplicaID, sessionID, acknowledgedL
 // sink.DrainBacklog returns (P2c-slice B-2 lifecycle).
 type PrimaryBridge struct {
 	epochRows func() []byte // see SetEpochRows
+	asksHeld  bool          // see AskForHeldChunks
 
 	store storage.LogicalStorage
 	coord *PeerShipCoordinator
@@ -132,6 +133,16 @@ func NewPrimaryBridge(store storage.LogicalStorage, coord *PeerShipCoordinator, 
 func (b *PrimaryBridge) SetEpochRows(fn func() []byte) {
 	b.mu.Lock()
 	b.epochRows = fn
+	b.mu.Unlock()
+}
+
+// AskForHeldChunks says whether the replica answers which chunks it holds: a
+// session then sends only the others. It takes effect with epoch rows, on a
+// store that records the last write of each chunk.
+func (b *PrimaryBridge) AskForHeldChunks(answers bool) {
+	_, records := b.store.(storage.LastWriteRecorder)
+	b.mu.Lock()
+	b.asksHeld = answers && records
 	b.mu.Unlock()
 }
 
@@ -233,6 +244,7 @@ func (b *PrimaryBridge) startRebuildSessionLocked(ctx context.Context, conn net.
 	}
 	sender.epoch = epoch
 	sender.epochRows = b.epochRows
+	sender.asksHeld = b.asksHeld && b.epochRows != nil
 	sender.holdFloor = true // released once onClose returned, below
 	sender.SetOnDurableAck(func(rid ReplicaID, sid, acknowledgedLSN, primaryS, primaryH uint64) {
 		b.mu.Lock()

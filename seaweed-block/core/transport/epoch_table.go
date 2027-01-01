@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 )
 
@@ -482,6 +483,37 @@ func (t *EpochTable) Rows() []EpochRow {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return append([]EpochRow(nil), t.rows...)
+}
+
+// SharedWith is the highest LSN up to which the entries of this table's store,
+// which ends at end, are the entries of a store whose table is rows. The
+// newest epoch that begins at the same LSN in both had one writer, and one
+// history before it: the two part where either goes on to its next epoch. 0:
+// no common epoch, or a table that a recovery left invalid.
+func (t *EpochTable) SharedWith(rows []EpochRow, end uint64) uint64 {
+	if t == nil {
+		return 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.invalid {
+		return 0
+	}
+	mine := RowsThrough(t.rows, end) // a row above the end names no entry
+	for i := len(mine) - 1; i >= 0; i-- {
+		j := slices.Index(rows, mine[i])
+		if j < 0 {
+			continue
+		}
+		if i+1 < len(mine) {
+			end = min(end, mine[i+1].FirstLSN-1)
+		}
+		if j+1 < len(rows) {
+			end = min(end, rows[j+1].FirstLSN-1)
+		}
+		return end
+	}
+	return 0
 }
 
 // SharedEnd answers a replica that reports its last data row (epoch and that

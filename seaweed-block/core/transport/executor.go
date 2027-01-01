@@ -40,6 +40,10 @@ type BlockExecutor struct {
 	// the image it now holds.
 	epochs *EpochTable
 
+	// replicaSaysHeld is the last probe answer's SaysHeld: a rebuild asks the
+	// replica which chunks it holds.
+	replicaSaysHeld atomic.Bool
+
 	// sessionIDs is the replica's session order (see SessionIDs).
 	sessionIDs *adapter.SessionIDs
 
@@ -812,6 +816,7 @@ func (e *BlockExecutor) Probe(replicaID, dataAddr, ctrlAddr string, sessionID, e
 
 	log.Printf("executor: probe %s success R=%d S=%d H=%d",
 		replicaID, resp.SyncedLSN, primaryS, primaryH)
+	e.replicaSaysHeld.Store(resp.SaysHeld)
 	return adapter.ProbeResult{
 		ReplicaID:         replicaID,
 		Success:           true,

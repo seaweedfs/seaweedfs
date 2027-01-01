@@ -318,6 +318,7 @@ core/ops/k8s_inventory.go	waitInventoryTCPReady	time.Now().Add	1	per-call	NONE: 
 core/ops/kubernetes_status_writer.go	newKubernetesStatusClient	http.Client.Timeout	1	per-call	NONE: no model row maps this file yet	one HTTP request
 core/ops/live_sources.go	NewLiveVolumeStatusReportCollector	http.Client.Timeout	1	per-call	NONE: no model row maps this file yet	one HTTP request
 core/ops/server.go	NewServer	http.Server.ReadHeaderTimeout	1	per-call	NONE: no model row maps this file yet	one HTTP request or connection
+core/recovery/sender.go	Sender.Run	SetReadDeadline	1	per-call	ReplicationPeer.Rebuild	the answer to one SessionStart: which chunks the replica holds
 core/replication/component/cluster.go	Cluster.CatchUpReplica	time.After	1	per-call	NONE: no model row maps this file yet	component test cluster: one catch-up wait
 core/replication/component/cluster.go	Cluster.WaitForConverge	time.Now().Add	1	per-call	NONE: no model row maps this file yet	component test cluster: one convergence wait
 core/replication/peer_work_queue.go	peerWorkQueue.waitForSlot	time.NewTimer	1	no-progress-window	NONE: the peer-queue model is not in this repository	peerQueueNoProgress (10 s): an enqueue to a full peer queue waits for a slot; renewed by each job taken and each frame written on the wire, the peer is invalidated only after no progress for the whole window

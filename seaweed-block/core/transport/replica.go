@@ -602,6 +602,7 @@ func (r *ReplicaListener) handleConn(conn net.Conn) {
 					SyncedLSN: R,
 					WalTail:   S,
 					WalHead:   H,
+					SaysHeld:  true,
 				})
 				if err := WriteMsg(conn, MsgProbeResp, resp); err != nil {
 					return true
@@ -967,6 +968,23 @@ func (r *ReplicaListener) EnterDualLane(epoch uint64) (func(), error) {
 // takes the epoch table's invalid mark under a fresh token at its start,
 // before its first data frame.
 func (r *ReplicaListener) BeginEpochRecovery() (uint64, error) { return r.epochs.Invalidate() }
+
+// BeginEpochRecoveryFrom (recovery.SharedHistoryGate) is BeginEpochRecovery
+// for a primary that sent its rows: shared is the end of the history that the
+// store has in common with it. The mark clears the table, so the table is read
+// under the same fence, with no live entry in flight.
+func (r *ReplicaListener) BeginEpochRecoveryFrom(rows []byte) (token, shared uint64, err error) {
+	primary, err := DecodeEpochRows(rows)
+	if err != nil {
+		return 0, 0, err
+	}
+	token, err = r.epochs.InvalidateIf(func() error {
+		_, _, end := r.store.Boundaries()
+		shared = r.epochs.SharedWith(primary, end)
+		return nil
+	})
+	return token, shared, err
+}
 
 // ApplyUnderEpochToken (recovery.EpochRecoveryGate): one apply of a
 // dual-lane session's data, under the epoch table's apply fence and only

@@ -28,10 +28,9 @@
 //
 // # POC assumptions (for first integration milestone)
 //
-//   - Base lane is dense: sender ships every LBA in [0, NumBlocks)
-//     (no zero-block elision). When sparse mode lands, it becomes a
-//     separate INV with explicit substrate basement-clearing — see
-//     INV-BASE-SPARSE-REQUIRES-SUBSTRATE-CLOSURE.
+//   - Base lane omits the chunks that the replica holds already
+//     (base_held.go), and nothing else: a block of zeros is sent, since
+//     the replica may have other bytes there.
 //   - Base batch ack is an LBA prefix cursor: receiver reports "all
 //     LBAs < lbaUpper have been installed via base lane". Range-list
 //     acks are a later refinement.
