@@ -1,6 +1,7 @@
 package dash
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -508,6 +509,24 @@ type icebergSnapshot struct {
 	Summary      map[string]string `json:"summary"`
 }
 
+// Real metadata stays far below these, up to the largest file that is read.
+const (
+	icebergMetadataMaxObjects = 1 << 20
+	icebergMetadataMaxEntries = 4 << 20
+)
+
+// parseIcebergFullMetadata refuses metadata that takes many times its own size
+// once decoded, such as lists of empty snapshots. A comma or brace within a
+// string counts as well.
+func parseIcebergFullMetadata(data []byte) (full icebergFullMetadata, err error) {
+	if bytes.Count(data, []byte("{"))+bytes.Count(data, []byte("null")) > icebergMetadataMaxObjects ||
+		bytes.Count(data, []byte(",")) > icebergMetadataMaxEntries {
+		return full, errors.New("the metadata has too many entries to show")
+	}
+	err = json.Unmarshal(data, &full)
+	return full, err
+}
+
 func applyIcebergMetadata(metadata *s3tables.TableMetadata, details *IcebergTableDetailsData) {
 	if details == nil || metadata == nil {
 		return
@@ -517,8 +536,8 @@ func applyIcebergMetadata(metadata *s3tables.TableMetadata, details *IcebergTabl
 		return
 	}
 
-	var full icebergFullMetadata
-	if err := json.Unmarshal(metadata.FullMetadata, &full); err != nil {
+	full, err := parseIcebergFullMetadata(metadata.FullMetadata)
+	if err != nil {
 		glog.V(1).Infof("iceberg metadata parse failed: %v", err)
 		details.MetadataError = fmt.Sprintf("Failed to parse Iceberg metadata: %v", err)
 		details.SchemaFields = schemaFieldsFromIceberg(metadata.Iceberg)
@@ -551,10 +570,6 @@ func typeToString(t json.RawMessage) json.RawMessage {
 	var primitive string
 	if err := json.Unmarshal(t, &primitive); err == nil {
 		return json.RawMessage(primitive)
-	}
-	var v interface{}
-	if err := json.Unmarshal(t, &v); err != nil {
-		return json.RawMessage(`(complex)`)
 	}
 	return json.RawMessage(`(complex)`)
 }
