@@ -512,9 +512,8 @@ func (s3a *S3ApiServer) lifecycleDeleteNullVersion(ctx context.Context, req *s3_
 // null object, the null-is-latest signal names the null version, and anything
 // else leaves the latest to the caller's earlier read.
 func pointerLatestVersion(pointer *filer_pb.Entry) string {
-	id := string(pointer.GetExtended()[s3_constants.ExtLatestVersionIdKey])
-	if id != "" && len(pointer.GetExtended()[s3_constants.ExtLatestVersionFileNameKey]) > 0 {
-		return id
+	if hasLatestVersionPointer(pointer) {
+		return string(pointer.GetExtended()[s3_constants.ExtLatestVersionIdKey])
 	}
 	if nullVersionIsLatest(pointer) {
 		return "null"

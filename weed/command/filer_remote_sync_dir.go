@@ -2159,7 +2159,7 @@ func processLatestVersion(filerClient filer_pb.FilerClient, process pb.ProcessMe
 	if err != nil || latest == nil || isDeleteMarker(latest) && latest.RemoteEntry != nil {
 		return err
 	}
-	if message.NewEntry != nil && len(versions.Extended[s3_constants.ExtLatestVersionFileNameKey]) == 0 &&
+	if message.NewEntry != nil && s3_constants.LatestVersionFileName(versions.Extended) == "" &&
 		message.NewEntry.GetAttributes().GetMtime() > latest.GetAttributes().GetMtime() {
 		return nil // the null version is the latest
 	}
@@ -2184,7 +2184,7 @@ func syncKeptDeleteMarker(
 	if err != nil || versionsEntry == nil {
 		return err
 	}
-	markerName := string(versionsEntry.Extended[s3_constants.ExtLatestVersionFileNameKey])
+	markerName := s3_constants.LatestVersionFileName(versionsEntry.Extended)
 	if string(versionsEntry.Extended[s3_constants.ExtLatestVersionIsDeleteMarker]) != "true" || markerName == "" {
 		return nil
 	}

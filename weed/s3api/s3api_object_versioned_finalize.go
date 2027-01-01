@@ -732,7 +732,7 @@ func (s3a *S3ApiServer) latestDemotion(bucket, object, skip string, nowNs int64)
 	if err != nil || nullVersionIsLatest(prior) {
 		return nil
 	}
-	prev := string(prior.Extended[s3_constants.ExtLatestVersionFileNameKey])
+	prev := s3_constants.LatestVersionFileName(prior.Extended)
 	if prev == "" || prev == skip {
 		return nil
 	}

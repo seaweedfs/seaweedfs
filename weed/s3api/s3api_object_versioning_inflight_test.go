@@ -479,3 +479,70 @@ func TestHealVersionsPointerRepairsAnEmptyPointer(t *testing.T) {
 		})
 	}
 }
+
+// The latest pointer names a file of its own .versions folder. With any other value
+// the key has no pointer.
+func TestLatestPointerNamesFileOfItsFolder(t *testing.T) {
+	old := time.Now().Add(-2 * staleVersionPointerGrace)
+	elsewhere := invertedVersionId(old)
+	present := invertedVersionId(old.Add(-time.Hour))
+	versionEntry := func(id string) *filer_pb.Entry {
+		return &filer_pb.Entry{
+			Name:       "v_" + id,
+			Attributes: &filer_pb.FuseAttributes{Mtime: old.Unix()},
+			Extended:   map[string][]byte{s3_constants.ExtVersionIdKey: []byte(id)},
+		}
+	}
+	for _, name := range []string{
+		"../../b2/k.versions/v_" + elsewhere,
+		"../k2.versions/v_" + elsewhere,
+		"v_1/../../k2.versions/v_" + elsewhere,
+		"..",
+		".",
+		"",
+	} {
+		newServer := func(t *testing.T, presentId string) (*S3ApiServer, *healPointerFiler, *filer_pb.Entry) {
+			stored := committedAt(&filer_pb.Entry{Extended: map[string][]byte{
+				s3_constants.ExtLatestVersionIdKey:       []byte(strings.TrimPrefix(name, "v_")),
+				s3_constants.ExtLatestVersionFileNameKey: []byte(name),
+			}}, old)
+			s3a, f := newHealPointerServer(t, stored, presentId)
+			f.entries["/buckets/b2/k.versions/v_"+elsewhere] = versionEntry(elsewhere)
+			f.entries["/buckets/b/k2.versions/v_"+elsewhere] = versionEntry(elsewhere)
+			return s3a, f, proto.Clone(stored).(*filer_pb.Entry)
+		}
+		t.Run(name, func(t *testing.T) {
+			s3a, f, stored := newServer(t, "")
+			s3a.markVersionNoncurrent("/buckets/b", stored.Name, name, time.Now().UnixNano())
+			require.Empty(t, f.updates, "no entry is stamped noncurrent")
+			require.Nil(t, s3a.latestDemotion("b", "k", "", time.Now().UnixNano()))
+			require.Empty(t, pointerLatestVersion(stored))
+
+			_, err := s3a.getLatestVersionEntryFromDirectoryEntry("b", "k", stored, false)
+			require.ErrorIs(t, err, filer_pb.ErrNotFound)
+			_, err = s3a.getLatestObjectVersion("b", "k")
+			require.ErrorIs(t, err, filer_pb.ErrNotFound)
+		})
+		t.Run(name+" with a version", func(t *testing.T) {
+			s3a, f, stored := newServer(t, present)
+			entry, err := s3a.getLatestVersionEntryFromDirectoryEntry("b", "k", stored, false)
+			require.NoError(t, err)
+			require.Equal(t, present, string(entry.Extended[s3_constants.ExtVersionIdKey]))
+
+			entry, err = s3a.getLatestObjectVersion("b", "k")
+			require.NoError(t, err)
+			require.Equal(t, "v_"+present, entry.Name)
+			require.Equal(t, "v_"+present, string(f.entries["/buckets/b/k.versions"].Extended[s3_constants.ExtLatestVersionFileNameKey]), "the pointer is repaired")
+		})
+		t.Run(name+" with a null version", func(t *testing.T) {
+			s3a, f, stored := newServer(t, "")
+			f.entries["/buckets/b/k"] = &filer_pb.Entry{Name: "k", Attributes: &filer_pb.FuseAttributes{Mtime: old.Unix()}}
+			entry, err := s3a.getLatestObjectVersion("b", "k")
+			require.NoError(t, err)
+			require.Equal(t, "k", entry.Name)
+			entry, err = s3a.getLatestVersionEntryFromDirectoryEntry("b", "k", stored, false)
+			require.NoError(t, err)
+			require.Equal(t, "k", entry.Name)
+		})
+	}
+}

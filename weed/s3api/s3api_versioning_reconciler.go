@@ -279,13 +279,12 @@ func (s3a *S3ApiServer) healVersionsPointer(bucket, object string) error {
 	if versionsEntry == nil {
 		return nil
 	}
-	fileBytes := versionsEntry.Extended[s3_constants.ExtLatestVersionFileNameKey]
-	if len(fileBytes) == 0 {
+	latestFile := s3_constants.LatestVersionFileName(versionsEntry.Extended)
+	if latestFile == "" {
 		// Left by a null version delete whose repoint failed, or the null
 		// version is current: the repoint tells.
 		return s3a.repointEmptyLatestPointer(bucket, object)
 	}
-	latestFile := string(fileBytes)
 	if _, probeErr := s3a.getEntry(bucketDir+"/"+versionsObjectPath, latestFile); probeErr == nil {
 		// Pointer is consistent.
 		return nil

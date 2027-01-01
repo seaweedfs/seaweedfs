@@ -257,8 +257,12 @@ func (f *s3VersionFlattener) applyLatest(versionsDir util.FullPath, dirEntry *fi
 	case string(extended[s3_constants.ExtNullVersionIsLatestKey]) == "true":
 		return f.uploadNullLatest(objectKey, versionsDir, signatures)
 	default:
-		if latestName := string(extended[s3_constants.ExtLatestVersionFileNameKey]); latestName != "" {
+		if latestName := s3_constants.LatestVersionFileName(extended); latestName != "" {
 			return f.uploadLatest(objectKey, versionsDir.Child(latestName), signatures)
+		}
+		if len(extended[s3_constants.ExtLatestVersionFileNameKey]) > 0 {
+			// Not the name of a version file: a read falls back to what is stored.
+			return f.uploadNullLatest(objectKey, versionsDir, signatures)
 		}
 		// A create event lands before the pointer is written; an update with
 		// no pointer means the last version was removed.

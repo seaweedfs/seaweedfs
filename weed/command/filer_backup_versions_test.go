@@ -183,6 +183,47 @@ func TestFlattenUploadsLatestVersion(t *testing.T) {
 	require.Empty(t, rs.deleted)
 }
 
+// A pointer that names no file of its folder is as none for a read: the null object
+// counts, or else the newest version.
+func TestFlattenPointerToNoFileOfTheFolder(t *testing.T) {
+	const name = "../../b2/k.versions/v_2"
+	elsewhere := &filer_pb.Entry{Name: "v_2", Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte("2")}}
+	version := &filer_pb.Entry{Name: "v_1", Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte("1")}}
+	null := &filer_pb.Entry{Name: "k"}
+	dir := &filer_pb.Entry{
+		Name:        "k.versions",
+		IsDirectory: true,
+		Extended:    map[string][]byte{s3_constants.ExtLatestVersionFileNameKey: []byte(name)},
+	}
+	for _, tc := range []struct {
+		name string
+		path string
+		want *filer_pb.Entry
+	}{
+		{"null object", "/buckets/b/k", null},
+		{"version", "/buckets/b/k.versions/v_1", version},
+		{"nothing", "", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entries := map[string]*filer_pb.Entry{"/buckets/b/k.versions/" + name: elsewhere}
+			if tc.want != nil {
+				entries[tc.path] = tc.want
+			}
+			f, rs := newFlattener(entries)
+			handled, err := f.process(event("/buckets/b", "/buckets/b", dir, dir))
+			require.NoError(t, err)
+			require.True(t, handled)
+			if tc.want == nil {
+				require.Empty(t, rs.created)
+				require.Equal(t, []string{"/b/k"}, rs.deleted)
+				return
+			}
+			require.Same(t, tc.want, rs.created["/b/k"])
+			require.Empty(t, rs.deleted)
+		})
+	}
+}
+
 func TestFlattenDeletesOnLatestDeleteMarker(t *testing.T) {
 	f, rs := newFlattener(nil)
 	dir := &filer_pb.Entry{

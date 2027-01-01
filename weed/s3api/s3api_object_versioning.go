@@ -67,7 +67,7 @@ func clearCachedVersionMetadata(extended map[string][]byte) {
 // with the new value. Out-of-order overwrites are bounded by the caller's
 // single-timestamp-per-event contract.
 func (s3a *S3ApiServer) markVersionNoncurrent(bucketDir, versionsObjectPath, fileName string, demotionNs int64) {
-	if fileName == "" || demotionNs <= 0 {
+	if !s3_constants.IsValidPathSegment(fileName) || demotionNs <= 0 {
 		return
 	}
 	versionsDir := bucketDir + "/" + versionsObjectPath
@@ -1365,9 +1365,9 @@ func (vc *versionCollector) processDirectory(currentPath, entryPath string, entr
 func (s3a *S3ApiServer) latestPointerVersionId(versionsEntry *filer_pb.Entry) string {
 	extended := versionsEntry.GetExtended()
 	versionId := string(extended[s3_constants.ExtLatestVersionIdKey])
-	fileName, named := extended[s3_constants.ExtLatestVersionFileNameKey]
+	_, named := extended[s3_constants.ExtLatestVersionFileNameKey]
 	if versionId == "null" && string(extended[s3_constants.ExtLatestVersionIsDeleteMarker]) != "true" ||
-		named && string(fileName) != s3a.getVersionFileName(versionId) {
+		named && s3_constants.LatestVersionFileName(extended) != s3a.getVersionFileName(versionId) {
 		return ""
 	}
 	return versionId
@@ -1376,7 +1376,7 @@ func (s3a *S3ApiServer) latestPointerVersionId(versionsEntry *filer_pb.Entry) st
 // pointsToAnotherKey reports whether the file in versionsDir that a latest pointer names
 // is there but holds no version: it is the object of another key.
 func pointsToAnotherKey(getEntry func(dir, name string) (*filer_pb.Entry, error), versionsDir string, versionsEntry *filer_pb.Entry) (bool, error) {
-	name := string(versionsEntry.GetExtended()[s3_constants.ExtLatestVersionFileNameKey])
+	name := s3_constants.LatestVersionFileName(versionsEntry.GetExtended())
 	if name == "" {
 		return false, nil
 	}
@@ -1762,7 +1762,7 @@ func (s3a *S3ApiServer) repointEmptyLatestPointer(bucket, object string) error {
 // looked at, so that nothing was done.
 func (s3a *S3ApiServer) tryRepointEmptyLatestPointer(bucket, object string) (changed bool, err error) {
 	useInvertedFormat, versionsEntry, err := s3a.lookupVersionIdFormat(bucket, object)
-	if err != nil || versionsEntry == nil || len(versionsEntry.Extended[s3_constants.ExtLatestVersionFileNameKey]) > 0 {
+	if err != nil || versionsEntry == nil || s3_constants.LatestVersionFileName(versionsEntry.Extended) != "" {
 		return false, err
 	}
 	// Nothing may be stored at the key. A directory there, with other keys below,
@@ -2552,18 +2552,15 @@ func (s3a *S3ApiServer) doGetLatestObjectVersion(bucket, object string, maxRetri
 		}
 	}
 
-	latestVersionIdBytes, hasLatestVersionId := versionsEntry.Extended[s3_constants.ExtLatestVersionIdKey]
-	latestVersionFileBytes, hasLatestVersionFile := versionsEntry.Extended[s3_constants.ExtLatestVersionFileNameKey]
-
-	if !hasLatestVersionId || len(latestVersionIdBytes) == 0 || !hasLatestVersionFile || len(latestVersionFileBytes) == 0 {
+	if !hasLatestVersionPointer(versionsEntry) {
 		// No usable pointer (suspended/all-deleted, or pointer lost/empty). The
 		// null object wins if present; otherwise rescan in case version files remain.
 		glog.V(2).Infof("getLatestObjectVersion: no usable latest-version pointer for %s/%s, recovering", bucket, object)
 		return s3a.recoverLatestVersionWithoutPointer(bucket, normalizedObject, versionsEntry)
 	}
 
-	latestVersionId := string(latestVersionIdBytes)
-	latestVersionFile := string(latestVersionFileBytes)
+	latestVersionId := string(versionsEntry.Extended[s3_constants.ExtLatestVersionIdKey])
+	latestVersionFile := s3_constants.LatestVersionFileName(versionsEntry.Extended)
 
 	glog.V(2).Infof("getLatestObjectVersion: found latest version %s (file: %s) for %s/%s", latestVersionId, latestVersionFile, bucket, object)
 
@@ -2610,7 +2607,7 @@ func attachResolvedVersionId(entry *filer_pb.Entry, versionId string) *filer_pb.
 // hasLatestVersionPointer reports whether a .versions entry names a latest version.
 func hasLatestVersionPointer(versionsEntry *filer_pb.Entry) bool {
 	extended := versionsEntry.GetExtended()
-	return len(extended[s3_constants.ExtLatestVersionIdKey]) > 0 && len(extended[s3_constants.ExtLatestVersionFileNameKey]) > 0
+	return len(extended[s3_constants.ExtLatestVersionIdKey]) > 0 && s3_constants.LatestVersionFileName(extended) != ""
 }
 
 // recoverLatestVersionWithoutPointer handles a .versions directory that exists
@@ -3335,11 +3332,10 @@ func (s3a *S3ApiServer) getLatestVersionEntryFromDirectoryEntry(bucket, object s
 	}
 
 	// Fallback: fetch version file if cached metadata not available (for older versions)
-	latestVersionFileBytes, hasLatestVersionFile := versionsDirEntry.Extended[s3_constants.ExtLatestVersionFileNameKey]
-	if !hasLatestVersionFile {
+	latestVersionFile := s3_constants.LatestVersionFileName(versionsDirEntry.Extended)
+	if latestVersionFile == "" {
 		return s3a.recoverLatestListEntryByScan(bucket, normalizedObject, nullVersionIsLatest(versionsDirEntry))
 	}
-	latestVersionFile := string(latestVersionFileBytes)
 
 	glog.V(3).Infof("getLatestVersionEntryFromDirectoryEntry: fetching version file for %s/%s (no cached metadata)", bucket, normalizedObject)
 
