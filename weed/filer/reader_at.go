@@ -466,7 +466,7 @@ func (c *ChunkReadAt) doReadAt(ctx context.Context, p []byte, offset int64) (n i
 // where one download serves every buffer. A chunk that cannot fit the
 // reader budget is always fetched as a range, as nothing else can serve it.
 func (c *ChunkReadAt) readsRange(chunkView *ChunkView) bool {
-	if !c.readerCache.budget.canFit(int(chunkView.ChunkSize)) {
+	if !c.readerCache.budget.canFit(chunkView.ChunkSize) {
 		return true
 	}
 	return chunkView.CanRangeFetch() && (!chunkView.IsFullChunk() || c.readerPattern.IsRandomMode())

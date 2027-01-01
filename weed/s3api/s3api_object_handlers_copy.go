@@ -2453,12 +2453,18 @@ func downloadChunkDataFrom(srcUrls []string, fileId string, offset, size int64, 
 	if expected > math.MaxInt32 {
 		return nil, srcUrl, fmt.Errorf("chunk size %d exceeds maximum int32 size", expected)
 	}
+	// The entry's size can be wrong, so without the length of the answer it gets
+	// only a first buffer.
+	known := resp.ContentLength
+	if known < 0 {
+		known = min(size, util_http.ChunkBufferAhead)
+	}
 	// Pre-size the receive buffer to the known chunk size, and the room that a
 	// Buffer wants before it sees the end, so that it does not grow: growing it
 	// allocates ~2x the chunk size, and with concurrent UploadPartCopy requests
 	// (Harbor-style assemble loops) this caused the runaway-RSS pattern in
 	// https://github.com/seaweedfs/seaweedfs/issues/6541.
-	received := bytes.NewBuffer(make([]byte, 0, expected+bytes.MinRead))
+	received := bytes.NewBuffer(make([]byte, 0, known+bytes.MinRead))
 	if _, err := received.ReadFrom(resp.Body); err != nil {
 		return nil, srcUrl, fmt.Errorf("download chunk %s: %w", srcUrl, err)
 	}
