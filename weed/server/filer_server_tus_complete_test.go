@@ -155,7 +155,7 @@ func TestFilerServer_tusHeadHandler_KeepsLaterFile(t *testing.T) {
 			seedTusSession(t, fs, store, TusSession{ID: tusTestUploadID, TargetPath: string(targetPath), Size: 12, CreatedAt: uploadedAt.Add(-time.Minute)})
 			seedTusChunk(t, fs, store, tusTestUploadID, 0, 12, "3,01637037d6")
 			if tc.consumed {
-				if err := fs.markTusSessionConsumed(context.Background(), tusTestUploadID, false); err != nil {
+				if err := fs.markTusSessionConsumed(context.Background(), tusTestUploadID, "", false); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -182,6 +182,68 @@ func TestFilerServer_tusHeadHandler_KeepsLaterFile(t *testing.T) {
 				t.Errorf("file replaced = %t, want %t", replaced, tc.replaced)
 			}
 		})
+	}
+}
+
+// The session of a finished upload stays if it could not be removed. Its file is
+// not made again after it was deleted, or replaced by one with an older mtime.
+func TestFilerServer_tusUpload_FinishedSessionStays(t *testing.T) {
+	const targetPath = util.FullPath("/docs/finished.bin")
+	for _, method := range []string{http.MethodHead, http.MethodPatch} {
+		for _, replaced := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s replaced=%t", method, replaced), func(t *testing.T) {
+				fs, store := newTusTestServer(t, nil)
+				seedTusSession(t, fs, store, TusSession{ID: tusTestUploadID, TargetPath: string(targetPath), Size: 12})
+				seedTusChunk(t, fs, store, tusTestUploadID, 0, 12, "3,01637037d6")
+				send := func(method string) {
+					t.Helper()
+					key, want := tusTestWriteKey, http.StatusNoContent
+					if method == http.MethodHead {
+						key, want = tusTestReadKey, http.StatusOK
+					}
+					rec := httptest.NewRecorder()
+					fs.tusHandler(rec, tusRequest(method, "/.tus/.uploads/"+tusTestUploadID, map[string]string{
+						"Authorization": "Bearer " + signFilerToken(t, key, nil, nil),
+						"Content-Type":  "application/offset+octet-stream",
+						"Upload-Offset": "12",
+					}, ""))
+					if rec.Code != want || rec.Header().Get("Upload-Offset") != "12" {
+						t.Fatalf("%s = %d, Upload-Offset %q, want %d and 12", method, rec.Code, rec.Header().Get("Upload-Offset"), want)
+					}
+				}
+
+				store.afterOp = func(op string, p util.FullPath) {
+					if p == targetPath {
+						store.listErr = errors.New("list failed")
+					}
+				}
+				send(http.MethodPatch)
+				store.afterOp, store.listErr = nil, nil
+				if !raceTestHas(store, string(targetPath)) || !raceTestHas(store, fs.tusSessionInfoPath(tusTestUploadID)) {
+					t.Fatal("want the file made and its session still there")
+				}
+
+				if err := store.DeleteEntry(context.Background(), targetPath); err != nil {
+					t.Fatal(err)
+				}
+				if replaced {
+					if err := store.InsertEntry(context.Background(), &filer.Entry{
+						FullPath: targetPath,
+						Attr:     filer.Attr{Mode: 0600, Mtime: time.Unix(1, 0)},
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				send(method)
+				entry, err := store.FindEntry(context.Background(), targetPath)
+				if replaced && (err != nil || entry.Mode != 0600) {
+					t.Errorf("the later file was replaced: %v, %v", entry, err)
+				}
+				if !replaced && !errors.Is(err, filer_pb.ErrNotFound) {
+					t.Errorf("the deleted file is back: %v, %v", entry, err)
+				}
+			})
+		}
 	}
 }
 
