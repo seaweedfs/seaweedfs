@@ -31,10 +31,13 @@ func (c *commandFsGroupRename) Help() string {
 
 	A filer store belongs to one filer group, and a filer of another group does
 	not start on it. This changes the group in the stores of all running filers
-	of the group that the shell was started with. Then restart each of them with
-	the new -filerGroup. Until all are restarted, those of the old name and those
-	of the new one do not see the writes of one another. To undo it before the
-	restart, use -to with the current name.
+	of the group that the shell was started with. Then stop all of them, and start
+	them with the new -filerGroup. The group is checked only when a filer starts:
+	one of the old name that still runs beside one of the new name changes the same
+	files without the locks and events of the other. To undo it before the restart,
+	use -to with the current name.
+
+	Path-specific stores have no group. They are neither checked nor changed.
 
 	Existing volumes keep their collections, while the group's new writes go to
 	<filer group>_<bucket>. So the size of a bucket leaves out its old volumes,
