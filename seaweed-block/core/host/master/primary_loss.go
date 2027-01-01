@@ -26,10 +26,11 @@ type primaryLoss struct {
 	seen    time.Time // when the master first saw this line
 	heard   bool      // a report of its slot arrived less than a window ago, and after seen and the master's last resume
 	lost    bool
-	silent  time.Time     // the instant the window is measured from
-	left    time.Duration // the time since then that does not count: another replica was not heard either
-	tick    time.Time     // the last tick that had the volume in its snapshot
-	at      time.Time     // when lost last changed
+	silent  time.Time            // the instant the window is measured from
+	left    time.Duration        // the time since then that does not count: another replica was not heard either
+	tick    time.Time            // the last tick that had the volume in its snapshot
+	others  map[string]time.Time // the last receipt of each other replica, at that tick
+	at      time.Time            // when lost last changed
 }
 
 // primaryLosses holds each volume's primaryLoss and the master's own clock
@@ -101,21 +102,14 @@ func (h *Host) notePrimaryLosses(receipts primaryReceipts, snap *authority.Clust
 		cur := vol.Authority
 		l, ok := L.lines[vol.VolumeID]
 		if !ok || l.replica != cur.ReplicaID || l.epoch != cur.Epoch {
-			l = primaryLoss{replica: cur.ReplicaID, epoch: cur.Epoch, seen: now, tick: now} // an older line's loss never acts on this one
+			l = primaryLoss{replica: cur.ReplicaID, epoch: cur.Epoch, seen: now, tick: now, others: map[string]time.Time{}} // an older line's loss never acts on this one
 		}
 		silent, floor := receipts.SlotSilentSince(vol.Slots[idx].ServerID, vol.VolumeID, cur.ReplicaID), latest(l.seen, resume)
 		l.heard = silent.After(floor) && now.Sub(silent) < window
 		if silent = latest(silent, floor); silent.After(l.silent) {
 			l.silent, l.left = silent, 0
 		}
-		// Not heard: silent for more than half a window. A volume is out of
-		// the snapshot while another replica has no fresh report.
-		othersHeard := !l.tick.Before(prevTick) && !slices.ContainsFunc(vol.Slots, func(s authority.ReplicaCandidate) bool {
-			return s.ReplicaID != cur.ReplicaID && now.Sub(receipts.SlotSilentSince(s.ServerID, vol.VolumeID, s.ReplicaID)) > window/2
-		})
-		if !othersHeard {
-			l.left += now.Sub(latest(l.tick, l.silent))
-		}
+		l.left += l.unheard(receipts, vol, resume, latest(l.tick, l.silent), now, window/2)
 		l.tick = now
 		if lost := now.Sub(l.silent)-l.left >= window; lost != l.lost {
 			l.lost, l.at = lost, now
@@ -142,6 +136,36 @@ func (h *Host) notePrimaryLosses(receipts primaryReceipts, snap *authority.Clust
 		h.log.Printf("blockmaster: promotion gate volume=%s current=%s epoch=%d: primary lost: no report of its slot received for %v (since %s); the gate replaces it (a fencing round, or too-few)",
 			r.volume, r.loss.replica, r.loss.epoch, r.loss.at.Sub(r.loss.silent).Round(time.Millisecond), r.loss.silent.UTC().Format(time.RFC3339Nano))
 	}
+}
+
+// unheard is how much of the time from from to now another replica had been
+// silent for more than limit. It is read from the receipts, not from how the
+// replicas stand at now: one can return, or fall silent, between two ticks. A
+// resume restarts their silence as it does the primary's.
+func (l *primaryLoss) unheard(receipts primaryReceipts, vol authority.VolumeTopologySnapshot, resume, from, now time.Time, limit time.Duration) time.Duration {
+	type span struct{ from, to time.Time }
+	var spans []span
+	for _, s := range vol.Slots {
+		if s.ReplicaID == l.replica {
+			continue
+		}
+		last := latest(receipts.SlotSilentSince(s.ServerID, vol.VolumeID, s.ReplicaID), resume)
+		if before, ok := l.others[s.ReplicaID]; ok {
+			before = latest(before, resume)
+			last = latest(last, before)
+			spans = append(spans, span{before.Add(limit), last})
+		}
+		l.others[s.ReplicaID] = last
+		spans = append(spans, span{last.Add(limit), now})
+	}
+	slices.SortFunc(spans, func(a, b span) int { return a.from.Compare(b.from) })
+	var sum time.Duration
+	for _, s := range spans { // two replicas can be silent at once: count it once
+		if start := latest(s.from, from); s.to.After(start) {
+			sum, from = sum+s.to.Sub(start), s.to
+		}
+	}
+	return sum
 }
 
 func latest(a, b time.Time) time.Time {
