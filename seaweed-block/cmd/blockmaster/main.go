@@ -44,6 +44,7 @@ type flags struct {
 	launcherManifestDir                   string
 	launcherNamespace                     string
 	launcherImage                         string
+	launcherPriorityClass                 string
 	launcherMasterAddr                    string
 	launcherDurableRoot                   string
 	launcherDurableImpl                   string
@@ -120,6 +121,7 @@ func parseFlags(args []string) (flags, error) {
 	fs.StringVar(&f.launcherManifestDir, "launcher-manifest-dir", "", "optional G15d output directory for rendered blockvolume workload manifests")
 	fs.StringVar(&f.launcherNamespace, "launcher-namespace", "kube-system", "G15d rendered blockvolume manifest namespace")
 	fs.StringVar(&f.launcherImage, "launcher-image", "sw-block:local", "G15d rendered blockvolume container image")
+	fs.StringVar(&f.launcherPriorityClass, "launcher-priority-class", "system-node-critical", "priority class of the pods of new blockvolumes; empty sets none")
 	fs.StringVar(&f.launcherMasterAddr, "launcher-master-addr", "", "G15d master address used in rendered blockvolume args; defaults to listener address after bind")
 	fs.StringVar(&f.launcherDurableRoot, "launcher-durable-root", "/var/lib/sw-block", "G15d rendered blockvolume durable root base")
 	fs.StringVar(&f.launcherDurableImpl, "launcher-durable-impl", "walstore", "G15d rendered blockvolume durable implementation: walstore (the only one; the removed experimental engines are refused)")
@@ -607,6 +609,7 @@ func runLifecycleLauncherTick(h *master.Host, f flags) error {
 		manifests, err := launcher.RenderBlockVolumeDeployments(plan, launcher.K8sRenderConfig{
 			Namespace:                     f.launcherNamespace,
 			Image:                         f.launcherImage,
+			PriorityClassName:             f.launcherPriorityClass,
 			MasterAddr:                    masterAddr,
 			DurableRootBase:               f.launcherDurableRoot,
 			DurableImpl:                   f.launcherDurableImpl,

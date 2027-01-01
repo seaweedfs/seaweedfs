@@ -18,6 +18,7 @@ const stateMountPath = "/var/lib/sw-block"
 type K8sRenderConfig struct {
 	Namespace                     string
 	Image                         string
+	PriorityClassName             string // of the generated pods; empty sets none
 	MasterAddr                    string
 	DurableRootBase               string
 	DurableImpl                   string
@@ -179,6 +180,9 @@ func RenderBlockVolumeDeployments(plan lifecycle.BlockVolumeWorkloadPlan, cfg K8
 							SecurityContext: securityContext,
 						}},
 						Volumes: volumes,
+						// The node with the data is the only one that it can run on.
+						Tolerations:       []toleration{{Operator: "Exists"}},
+						PriorityClassName: cfg.PriorityClassName,
 					},
 				},
 			},
@@ -566,6 +570,13 @@ type podSpec struct {
 	InitContainers []container       `yaml:"initContainers,omitempty"`
 	Containers     []container       `yaml:"containers"`
 	Volumes        []volume          `yaml:"volumes,omitempty"`
+
+	Tolerations       []toleration `yaml:"tolerations"`
+	PriorityClassName string       `yaml:"priorityClassName,omitempty"`
+}
+
+type toleration struct {
+	Operator string `yaml:"operator"`
 }
 
 type container struct {

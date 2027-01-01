@@ -30,6 +30,18 @@ appNamespace: default
 blockmaster:
   replicas: 1
   nodeSelector: {}
+  # Of blockmaster's own pod. The pods of the volumes tolerate every taint: each
+  # can run only on the node that has its data.
+  tolerations: []
+  # Of blockmaster's pod and of the pods of new volumes: a node that is short of
+  # memory or disk keeps them. A cluster may allow this class in kube-system
+  # only. In another namespace these pods are then refused: blockmaster does not
+  # come back after an upgrade, a new volume does not start, and the events of
+  # their ReplicaSets say "insufficient quota". Set "" (no class) there, or give
+  # the namespace a ResourceQuota for the class. A volume made while the class
+  # was refused still names it in its Deployments: after setting "", delete
+  # them, and blockmaster makes them again.
+  priorityClassName: system-node-critical
   serviceName: blockmaster
   listenPort: 9333
   failbackRuntimeRPC: false

@@ -50,14 +50,16 @@ func TestG15d_BlockmasterLauncherTickWritesBlockvolumeManifest(t *testing.T) {
 	}
 
 	outDir := t.TempDir()
-	if err := runLifecycleLauncherTick(h, flags{
-		launcherManifestDir:   outDir,
-		launcherNamespace:     "kube-system",
-		launcherImage:         "sw-block:test",
-		launcherMasterAddr:    "blockmaster.kube-system.svc.cluster.local:9333",
-		launcherDurableRoot:   "/var/lib/sw-block",
-		launcherISCSIPortBase: 3260,
-	}); err != nil {
+	f, err := parseFlags([]string{
+		"--authority-store", t.TempDir(),
+		"--launcher-manifest-dir", outDir,
+		"--launcher-image", "sw-block:test",
+		"--launcher-master-addr", "blockmaster.kube-system.svc.cluster.local:9333",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runLifecycleLauncherTick(h, f); err != nil {
 		t.Fatalf("launcher tick: %v", err)
 	}
 	path := filepath.Join(outDir, "sw-blockvolume-pvc-a-r1.yaml")
@@ -73,6 +75,8 @@ func TestG15d_BlockmasterLauncherTickWritesBlockvolumeManifest(t *testing.T) {
 		"--volume-id=pvc-a",
 		"--replica-id=r1",
 		"--iscsi-listen=127.0.0.1:3260",
+		"tolerations:\n                - operator: Exists\n",
+		"priorityClassName: system-node-critical\n",
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("manifest missing %q:\n%s", want, body)
