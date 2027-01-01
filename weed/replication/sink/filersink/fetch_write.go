@@ -30,6 +30,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
@@ -413,6 +414,41 @@ func isTransientResolveError(err error) bool {
 		(strings.Contains(errStr, "volume id") && strings.Contains(errStr, "not found"))
 }
 
+// dataTtlSec is the ttl the chunks of entry are stored with. A filer removes only
+// the name of a file whose ttl is over, so the data has to go by itself, unless
+// the ttl is of S3, which counts from the last change and removes both.
+func (fs *FilerSink) dataTtlSec(entry *filer_pb.Entry) int32 {
+	ttlSec := entry.GetAttributes().GetTtlSec()
+	if _, isS3Expiry := entry.GetExtended()[s3_constants.SeaweedFSExpiresS3]; isS3Expiry || ttlSec <= 0 || fs.ttlSec > 0 && fs.ttlSec < ttlSec {
+		return fs.ttlSec
+	}
+	return ttlSec
+}
+
+// expireWithData gives attributes, which entry's copy gets, the sink's ttl: chunks
+// copied now go after it, and the name has to go with them. A copy that keeps
+// chunks of existing keeps the ttl that existing has for them. It counts from the
+// creation time, which is the source's, and that of S3 from the last change.
+func (fs *FilerSink) expireWithData(attributes *filer_pb.FuseAttributes, entry, existing *filer_pb.Entry, copied []*filer_pb.FileChunk) {
+	if fs.ttlSec <= 0 || attributes == nil {
+		return
+	}
+	var ttlSec int32
+	if len(existing.GetChunks()) > 0 {
+		ttlSec = existing.GetAttributes().GetTtlSec()
+	}
+	if ttlSec <= 0 && len(copied) > 0 {
+		from := attributes.Crtime
+		if _, isS3Expiry := entry.GetExtended()[s3_constants.SeaweedFSExpiresS3]; isS3Expiry {
+			from = attributes.Mtime
+		}
+		ttlSec = int32(min(int64(fs.ttlSec)+max(0, time.Now().Unix()-from), math.MaxInt32))
+	}
+	if ttlSec > 0 && (attributes.TtlSec <= 0 || ttlSec < attributes.TtlSec) {
+		attributes.TtlSec = ttlSec
+	}
+}
+
 // uploadManifestChunk returns the chunk as stored: its file id, and how it is
 // encoded if the sink encrypted it, which it does when cipher is set or the
 // target filer encrypts all.
@@ -448,7 +484,7 @@ func (fs *FilerSink) uploadManifestChunk(path string, replayed *filer_pb.Entry, 
 				Count:       1,
 				Replication: fs.replication,
 				Collection:  fs.collection,
-				TtlSec:      fs.ttlSec,
+				TtlSec:      fs.dataTtlSec(replayed),
 				DataCenter:  fs.dataCenter,
 				DiskType:    fs.diskType,
 				Path:        path,
@@ -590,7 +626,7 @@ func (fs *FilerSink) fetchAndWrite(sourceChunk *filer_pb.FileChunk, path string,
 				Count:       1,
 				Replication: fs.replication,
 				Collection:  fs.collection,
-				TtlSec:      fs.ttlSec,
+				TtlSec:      fs.dataTtlSec(replayed),
 				DataCenter:  fs.dataCenter,
 				DiskType:    fs.diskType,
 				Path:        path,

@@ -623,12 +623,14 @@ func (fs *FilerSink) writeEntry(client filer_pb.SeaweedFilerClient, key string, 
 		extended = keepStrongerObjectLock(entry.GetExtended(), existing.GetExtended(), time.Now())
 		wormTsNs = max(wormTsNs, existing.GetWormEnforcedAtTsNs())
 	}
+	attributes := fs.targetAttributes(key, existing, entry)
+	fs.expireWithData(attributes, entry, nil, replicatedChunks)
 	request := &filer_pb.CreateEntryRequest{
 		Directory: dir,
 		Entry: &filer_pb.Entry{
 			Name:            name,
 			IsDirectory:     entry.IsDirectory,
-			Attributes:      fs.targetAttributes(key, existing, entry),
+			Attributes:      attributes,
 			Extended:        extended,
 			Chunks:          replicatedChunks,
 			Content:         entry.Content,
@@ -897,6 +899,7 @@ func (fs *FilerSink) updateEntry(key, parentPath, movingTo string, oldEntry, new
 			}
 			return true, fs.onReplicateChunkError(targetKey, newEntry, err)
 		}
+		fs.expireWithData(attributes, newEntry, nil, replicatedChunks)
 		existingEntry.Chunks = replicatedChunks
 		existingEntry.Attributes = attributes
 		existingEntry.Extended = newEntry.Extended
@@ -925,6 +928,7 @@ func (fs *FilerSink) updateEntry(key, parentPath, movingTo string, oldEntry, new
 			return true, fs.onReplicateChunkError(targetKey, newEntry, err)
 		}
 		takeSourceChunkSizes(existingEntry.GetChunks(), newEntry.GetChunks())
+		fs.expireWithData(attributes, newEntry, existingEntry, replicatedChunks)
 		existingEntry.Chunks = append(existingEntry.GetChunks(), replicatedChunks...)
 		existingEntry.Attributes = attributes
 		existingEntry.Extended = newEntry.Extended

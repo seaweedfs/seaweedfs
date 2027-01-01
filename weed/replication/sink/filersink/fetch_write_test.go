@@ -30,6 +30,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	util_http_client "github.com/seaweedfs/seaweedfs/weed/util/http/client"
@@ -3333,4 +3334,70 @@ func TestUploadManifestChunkKeepsRetryingTargetBackpressure(t *testing.T) {
 	if got := uploadHits.Load(); got <= busyAnswers {
 		t.Fatalf("target was uploaded %d times, want the %d busy answers plus the successful one", got, busyAnswers)
 	}
+}
+
+// A filer removes only the name of a file whose ttl is over, so the data needs a
+// ttl of its own, and a name must not outlive its data.
+func TestNameAndDataExpireTogether(t *testing.T) {
+	const age = 1000
+	for name, tc := range map[string]struct {
+		sinkTtl, fileTtl int32
+		s3Expiry         bool
+		data, file       int32
+	}{
+		"no ttl":                      {0, 0, false, 0, 0},
+		"ttl of the file":             {0, 5000, false, 5000, 5000},
+		"ttl of the sink":             {600, 0, false, 600, 600 + age},
+		"the file's is sooner":        {6000, 5000, false, 5000, 5000},
+		"the sink's is sooner":        {600, 5000, false, 600, 600 + age},
+		"S3 removes the data as well": {0, 5000, true, 0, 5000},
+	} {
+		t.Run(name, func(t *testing.T) {
+			file := sourceFile("f", 100, 100, "ab")
+			file.Attributes.Crtime, file.Attributes.TtlSec = time.Now().Unix()-age, tc.fileTtl
+			if tc.s3Expiry {
+				file.Extended = map[string][]byte{s3_constants.SeaweedFSExpiresS3: []byte("true")}
+			}
+			target, fs := newMoveCluster(t, liveAt(file))
+			fs.ttlSec = tc.sinkTtl
+			require.NoError(t, fs.CreateEntry("/dst/f", file, nil))
+			require.Equal(t, tc.data, target.dataTtlSec)
+			require.InDelta(t, tc.file, target.at("/dst/f").Attributes.TtlSec, 5)
+
+			changed := proto.Clone(file).(*filer_pb.Entry)
+			changed.Attributes.FileMode = 0o600
+			_, err := fs.UpdateEntry("/dst/f", file, "/dst", changed, true, nil)
+			require.NoError(t, err)
+			require.InDelta(t, tc.file, target.at("/dst/f").Attributes.TtlSec, 5, "after a chmod")
+		})
+	}
+	t.Run("written again", func(t *testing.T) {
+		const age = 1000
+		file := sourceFile("f", 100, 100, "ab")
+		file.Attributes.Crtime = time.Now().Unix() - age
+		source := file
+		target, fs := newMoveCluster(t, func(dir, name string) (*filer_pb.Entry, error) { return liveAt(source)(dir, name) })
+		fs.ttlSec = 600
+		require.NoError(t, fs.CreateEntry("/dst/f", file, nil))
+		copied := target.at("/dst/f")
+		copied.Attributes.TtlSec = 700 // as it was some time ago
+		target.put("/dst", copied)
+		changed := sourceFile("f", 200, 200, "cx")
+		changed.Attributes.Crtime = file.Attributes.Crtime
+		source = changed
+		_, err := fs.UpdateEntry("/dst/f", file, "/dst", changed, true, nil)
+		require.NoError(t, err)
+		require.InDelta(t, 600+age, target.at("/dst/f").Attributes.TtlSec, 5, "the new data stays for the whole ttl")
+	})
+	t.Run("a copy from before the sink had a ttl", func(t *testing.T) {
+		file := sourceFile("f", 100, 100, "ab")
+		target, fs := newMoveCluster(t, liveAt(file))
+		target.put("/dst", copyOf(file))
+		fs.ttlSec = 600
+		changed := proto.Clone(file).(*filer_pb.Entry)
+		changed.Attributes.FileMode = 0o600
+		_, err := fs.UpdateEntry("/dst/f", file, "/dst", changed, true, nil)
+		require.NoError(t, err)
+		require.Zero(t, target.at("/dst/f").Attributes.TtlSec)
+	})
 }
