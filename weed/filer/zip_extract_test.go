@@ -5,10 +5,13 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"math"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -120,26 +123,31 @@ func TestCheckZipLimits(t *testing.T) {
 	for i := range over.File {
 		over.File[i] = &zip.File{}
 	}
-	if err := CheckZipLimits(over); err == nil {
+	if err := CheckZipLimits(over, 0); err == nil {
 		t.Fatal("expected member count limit error")
 	}
 
 	big := &zip.Reader{File: []*zip.File{{}}}
 	big.File[0].UncompressedSize64 = uint64(ZipExtractMaxBytes) + 1
-	if err := CheckZipLimits(big); err == nil {
+	if err := CheckZipLimits(big, 0); err == nil {
 		t.Fatal("expected total size limit error")
 	}
 
 	overflow := &zip.Reader{File: []*zip.File{{}, {}}}
 	overflow.File[0].UncompressedSize64 = math.MaxUint64
 	overflow.File[1].UncompressedSize64 = math.MaxUint64
-	if err := CheckZipLimits(overflow); err == nil {
+	if err := CheckZipLimits(overflow, 0); err == nil {
 		t.Fatal("expected total size overflow error")
 	}
 
 	ok := &zip.Reader{File: []*zip.File{{}, {}}}
-	if err := CheckZipLimits(ok); err != nil {
+	ok.File[0].CompressedSize64 = 40
+	ok.File[1].CompressedSize64 = 60
+	if err := CheckZipLimits(ok, 100); err != nil {
 		t.Fatalf("unexpected error: %v", err)
+	}
+	if err := CheckZipLimits(ok, 99); err == nil {
+		t.Fatal("expected an error for members larger than the archive")
 	}
 }
 
@@ -172,6 +180,34 @@ func TestOpenZipLimitsTheDirectory(t *testing.T) {
 	}
 	if n, err := io.Copy(io.Discard, member); err != nil || n != int64(len(content)) {
 		t.Errorf("read %d bytes of %d: %v", n, len(content), err)
+	}
+}
+
+// Members that share their data would be read from it again and again.
+func TestOpenZipRefusesMembersOnTheSameData(t *testing.T) {
+	content := make([]byte, 1<<20)
+	if _, err := rand.Read(content); err != nil {
+		t.Fatal(err)
+	}
+	archive := zipOf(t, zip.Store, testMember{"a", string(content)})
+	_, start, _, err := findZipDirectory(bytes.NewReader(archive), int64(len(archive)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for copies := 1; copies <= 2; copies++ {
+		end := int64(len(archive)) - zipEndLen
+		repeated := slices.Concat(archive[:start], bytes.Repeat(archive[start:end], copies), archive[end:])
+		record := repeated[len(repeated)-zipEndLen:]
+		binary.LittleEndian.PutUint16(record[8:], uint16(copies))
+		binary.LittleEndian.PutUint16(record[10:], uint16(copies))
+		binary.LittleEndian.PutUint32(record[12:], uint32(int64(copies)*(end-start)))
+		zr, err := OpenZip(bytes.NewReader(repeated), int64(len(repeated)))
+		if copies == 1 && (err != nil || len(zr.File) != 1) {
+			t.Errorf("a member of its own: %v", err)
+		}
+		if copies > 1 && err == nil {
+			t.Errorf("opened a zip with %d members on the same data", len(zr.File))
+		}
 	}
 }
 

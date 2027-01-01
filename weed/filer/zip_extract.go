@@ -130,23 +130,29 @@ func OpenZip(ra io.ReaderAt, size int64) (*zip.Reader, error) {
 		return nil, err
 	}
 	source.opened = true
-	if err := CheckZipLimits(zr); err != nil {
+	if err := CheckZipLimits(zr, size); err != nil {
 		return nil, err
 	}
 	return zr, nil
 }
 
-// CheckZipLimits enforces the member-count and total-size caps on an opened archive.
-func CheckZipLimits(zr *zip.Reader) error {
+// CheckZipLimits enforces the member-count and total-size caps on an opened
+// archive of archiveSize bytes. Members do not share data, so together they are
+// not larger than the archive either.
+func CheckZipLimits(zr *zip.Reader, archiveSize int64) error {
 	if len(zr.File) > ZipExtractMaxMembers {
 		return fmt.Errorf("zip archive has %d members, limit %d", len(zr.File), ZipExtractMaxMembers)
 	}
-	var total uint64
+	var total, compressed uint64
 	for _, f := range zr.File {
 		if f.UncompressedSize64 > uint64(ZipExtractMaxBytes)-total {
 			return fmt.Errorf("zip archive uncompressed size exceeds %d bytes", ZipExtractMaxBytes)
 		}
 		total += f.UncompressedSize64
+		if f.CompressedSize64 > uint64(archiveSize)-compressed {
+			return fmt.Errorf("zip archive of %d bytes has members that are larger", archiveSize)
+		}
+		compressed += f.CompressedSize64
 	}
 	return nil
 }
