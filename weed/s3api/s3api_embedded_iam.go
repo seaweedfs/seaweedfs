@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -257,6 +258,37 @@ func (e *EmbeddedIamApi) persistRenamedIdentity(ctx context.Context, s3cfg *iam_
 		}
 	}
 	return true, nil
+}
+
+// undoInlinePolicyCopy removes the inline policies that UpdateUser copied to the new name of a user
+// that kept its old one. Left there, they go to whoever has that name.
+func (e *EmbeddedIamApi) undoInlinePolicyCopy(ctx context.Context, oldName, newName string) {
+	_, err := e.credentialManager.GetUser(ctx, oldName)
+	if errors.Is(err, credential.ErrUserNotFound) {
+		return
+	}
+	var policyNames []string
+	if err == nil {
+		policyNames, err = e.credentialManager.ListUserInlinePolicies(ctx, oldName)
+	}
+	for _, policyName := range policyNames {
+		var doc, copied *policy_engine.PolicyDocument
+		if doc, err = e.credentialManager.GetUserInlinePolicy(ctx, oldName, policyName); err != nil {
+			break
+		}
+		if copied, err = e.credentialManager.GetUserInlinePolicy(ctx, newName, policyName); err != nil {
+			break
+		}
+		if doc == nil || !reflect.DeepEqual(doc, copied) {
+			continue
+		}
+		if err = e.credentialManager.DeleteUserInlinePolicy(ctx, newName, policyName); err != nil {
+			break
+		}
+	}
+	if err != nil {
+		glog.Errorf("remove the inline policies of %s copied to %s after a failed rename: %v", oldName, newName, err)
+	}
 }
 
 // deleteIdentity removes a user deleted by DeleteUser through the credential manager: its inline
@@ -3561,6 +3593,7 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 				var err error
 				renamed, err = e.persistRenamedIdentity(ctx, s3cfg, userName, newUserName, groups, accounts)
 				if err != nil {
+					e.undoInlinePolicyCopy(context.WithoutCancel(ctx), userName, newUserName)
 					return nil, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
 				}
 			}

@@ -824,3 +824,38 @@ func TestEmbeddedIamDeleteGroupWithInlinePolicy(t *testing.T) {
 	executeAction(t, api, url.Values{"Action": {"DeleteGroup"}, "GroupName": {"devs"}})
 	assert.Empty(t, store.groups(t))
 }
+
+// takenNameStore has no RenameUser, as filer_etc, and refuses a rename because another server has
+// just given the new name to somebody.
+type takenNameStore struct {
+	credential.CredentialStore
+	credential.InlinePolicyStore
+	otherServer func()
+}
+
+func (s *takenNameStore) UpdateUser(context.Context, string, *iam_pb.Identity) error {
+	s.otherServer()
+	return credential.ErrUserAlreadyExists
+}
+
+func TestEmbeddedIamRefusedRenameLeavesNoPolicies(t *testing.T) {
+	ctx := context.Background()
+	api, rec := newTargetedWriteTestApi(t, &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{{Name: "alice"}}})
+	var doc policy_engine.PolicyDocument
+	require.NoError(t, json.Unmarshal([]byte(iamTargetedTestPolicy), &doc))
+	store := rec.MemoryStore
+	api.credentialManager.Store = &takenNameStore{CredentialStore: store, InlinePolicyStore: store, otherServer: func() {
+		require.NoError(t, store.CreateUser(ctx, &iam_pb.Identity{Name: "bob"}))
+		require.NoError(t, store.PutUserInlinePolicy(ctx, "bob", "ofBob", doc))
+	}}
+	require.NoError(t, store.PutUserInlinePolicy(ctx, "alice", "p", doc))
+
+	_, iamErr := api.ExecuteAction(ctx, url.Values{"Action": {"UpdateUser"}, "UserName": {"alice"}, "NewUserName": {"bob"}}, false, "")
+	require.NotNil(t, iamErr)
+	require.Equal(t, iam.ErrCodeEntityAlreadyExistsException, iamErr.Code)
+	for user, want := range map[string][]string{"alice": {"p"}, "bob": {"ofBob"}} {
+		names, err := store.ListUserInlinePolicies(ctx, user)
+		require.NoError(t, err)
+		require.Equal(t, want, names, user)
+	}
+}
