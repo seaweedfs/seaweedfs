@@ -49,6 +49,7 @@ func checkPreconditions(w http.ResponseWriter, r *http.Request, entry *filer.Ent
 		return false
 	}
 	w.Header().Set("Last-Modified", entry.Attr.Mtime.UTC().Format(http.TimeFormat))
+	lastModified := entry.Attr.Mtime.Truncate(time.Second) // what the client was told
 
 	ifMatchValues := r.Header.Values("If-Match")
 	ifUnmodifiedSinceHeader := r.Header.Get("If-Unmodified-Since")
@@ -59,7 +60,7 @@ func checkPreconditions(w http.ResponseWriter, r *http.Request, entry *filer.Ent
 		}
 	} else if ifUnmodifiedSinceHeader != "" {
 		if t, parseError := time.Parse(http.TimeFormat, ifUnmodifiedSinceHeader); parseError == nil {
-			if t.Before(entry.Attr.Mtime) {
+			if t.Before(lastModified) {
 				w.WriteHeader(http.StatusPreconditionFailed)
 				return true
 			}
@@ -76,7 +77,7 @@ func checkPreconditions(w http.ResponseWriter, r *http.Request, entry *filer.Ent
 		}
 	} else if ifModifiedSinceHeader != "" {
 		if t, parseError := time.Parse(http.TimeFormat, ifModifiedSinceHeader); parseError == nil {
-			if !t.Before(entry.Attr.Mtime) {
+			if !t.Before(lastModified) {
 				SetEtag(w, etag)
 				w.WriteHeader(http.StatusNotModified)
 				return true

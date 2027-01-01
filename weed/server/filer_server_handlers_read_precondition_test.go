@@ -113,3 +113,20 @@ func TestCheckPreconditionsIgnoresEmptyETagListElements(t *testing.T) {
 		}
 	}
 }
+
+// Last-Modified has whole seconds, and a client sends back what it was told.
+func TestCheckPreconditionsDateOfAnMtimeWithNanoseconds(t *testing.T) {
+	entry := &filer.Entry{Attr: filer.Attr{Mtime: time.Unix(1700000000, 123456789), Md5: []byte{0xb1, 0x94}}}
+	for header, want := range map[string]int{
+		"If-Modified-Since":   http.StatusNotModified,
+		"If-Unmodified-Since": http.StatusOK,
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/d/f.txt", nil)
+		r.Header.Set(header, entry.Mtime.UTC().Format(http.TimeFormat))
+		w := httptest.NewRecorder()
+		checkPreconditions(w, r, entry)
+		if w.Code != want {
+			t.Errorf("%s: the Last-Modified of the file -> %d, want %d", header, w.Code, want)
+		}
+	}
+}
