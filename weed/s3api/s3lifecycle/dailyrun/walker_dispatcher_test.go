@@ -156,8 +156,8 @@ func TestWalkerDispatcher_AcceptsAllResolvedOutcomes(t *testing.T) {
 }
 
 func TestWalkerDispatcher_UnresolvedOutcomeReturnsError(t *testing.T) {
-	// RETRY_LATER, BLOCKED, and UNSPECIFIED all halt the walk so it
-	// resumes from Checkpoint.LastScannedPath on the next run.
+	// RETRY_LATER, BLOCKED, and UNSPECIFIED all leave the object for a
+	// later walk.
 	for _, oc := range []s3_lifecycle_pb.LifecycleDeleteOutcome{
 		s3_lifecycle_pb.LifecycleDeleteOutcome_RETRY_LATER,
 		s3_lifecycle_pb.LifecycleDeleteOutcome_BLOCKED,
@@ -166,7 +166,7 @@ func TestWalkerDispatcher_UnresolvedOutcomeReturnsError(t *testing.T) {
 		c := &walkerStubClient{outcome: oc, reason: "server said so"}
 		d := &WalkerDispatcher{Client: c}
 		err := d.Delete(context.Background(), sampleAction(t, s3lifecycle.ActionKindExpirationDays), &bootstrap.Entry{Path: "obj"})
-		require.Error(t, err, "outcome %s must halt the walk", oc)
+		require.ErrorIs(t, err, bootstrap.ErrUnresolved)
 		assert.Contains(t, err.Error(), oc.String())
 	}
 }
@@ -177,6 +177,7 @@ func TestWalkerDispatcher_TransportErrorReturnsWrappedError(t *testing.T) {
 	err := d.Delete(context.Background(), sampleAction(t, s3lifecycle.ActionKindExpirationDays), &bootstrap.Entry{Path: "obj"})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "transport boom")
+	assert.NotErrorIs(t, err, bootstrap.ErrUnresolved, "the next object would fail in the same way")
 }
 
 func TestWalkerDispatcher_NilResponseReturnsError(t *testing.T) {
