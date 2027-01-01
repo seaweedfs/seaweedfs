@@ -1304,6 +1304,16 @@ pub(crate) async fn wait_ec_decode_tail(state: &Arc<VolumeServerState>, vid: Vol
 }
 
 impl VolumeGrpcService {
+    /// The filer takes a bare "not found" for a needle that is already deleted,
+    /// so a delete whose volume has left this server needs an answer of its own.
+    fn volume_left(&self, vid: VolumeId) -> String {
+        let store = self.state.store.read().unwrap();
+        format!(
+            "volume {vid} not found on {}:{}, try again",
+            store.ip, store.port
+        )
+    }
+
     async fn batch_delete_files(
         self,
         req: volume_server_pb::BatchDeleteRequest,
@@ -1395,10 +1405,21 @@ impl VolumeGrpcService {
                     match found {
                         Ok(_) => {}
                         Err(e) => {
+                            let left = matches!(e, crate::storage::volume::VolumeError::NotFound)
+                                && !self
+                                    .state
+                                    .store
+                                    .read()
+                                    .unwrap()
+                                    .has_volume(file_id.volume_id);
                             results.push(volume_server_pb::DeleteResult {
                                 file_id: fid_str.clone(),
                                 status: 404,
-                                error: e.to_string(),
+                                error: if left {
+                                    self.volume_left(file_id.volume_id)
+                                } else {
+                                    e.to_string()
+                                },
                                 size: 0,
                                 version: 0,
                             });
@@ -1604,7 +1625,12 @@ impl VolumeGrpcService {
                             results.push(volume_server_pb::DeleteResult {
                                 file_id: fid_str.clone(),
                                 status: 500,
-                                error: e.to_string(),
+                                error: match e {
+                                    crate::storage::volume::VolumeError::NotFound => {
+                                        self.volume_left(file_id.volume_id)
+                                    }
+                                    e => e.to_string(),
+                                },
                                 size: 0,
                                 version: 0,
                             });
@@ -23703,11 +23729,10 @@ mod tests {
         assert_eq!(resp.results[0].status, 202, "{:?}", resp.results[0].error);
     }
 
-    // Go says "volume N not found[ on host:port]" with the same statuses; the
-    // bare "not found" is kept on purpose: the filer skips it, whereas Go's
-    // text is booked permanent and outranks a retryable sibling replica.
+    // The filer takes a bare "not found" for a needle that is deleted already, and
+    // an older one drops a delete for good at Go's text without the "try again".
     #[tokio::test]
-    async fn test_batch_delete_on_missing_volume_says_not_found() {
+    async fn test_batch_delete_on_missing_volume_says_try_again() {
         let (service, _tmp) = make_local_service_with_volume("", None);
         for (skip_cookie_check, status) in [(false, 404), (true, 500)] {
             let resp = service
@@ -23721,7 +23746,11 @@ mod tests {
                 .unwrap()
                 .into_inner();
             assert_eq!(resp.results[0].status, status, "skip={skip_cookie_check}");
-            assert_eq!(resp.results[0].error, "not found");
+            let error = &resp.results[0].error;
+            assert!(
+                error.starts_with("volume 2 not found on ") && error.ends_with(", try again"),
+                "{error}"
+            );
         }
     }
 
