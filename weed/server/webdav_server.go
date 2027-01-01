@@ -1478,6 +1478,9 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 				// the create below would bring back a folder deleted meanwhile
 				err = f.fs.checkParentDir(ctx, dir)
 			}
+			if err == nil {
+				err = f.fs.applyDefaultRetention(ctx, f.name, f.entry)
+			}
 			if err != nil {
 				f.fs.deleteChunks(append(f.saved, manifests...))
 				return err
@@ -1512,10 +1515,10 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 						Directory:  dir,
 						Entry:      f.entry,
 						Signatures: []int32{f.fs.signature},
+						Condition:  notLockedCondition(),
 					}
 					if outcome != nil && outcome.copying {
 						request.OExcl = outcome.noOverwrite
-						request.Condition = notLockedCondition()
 					}
 					// a conditional PUT stores only over the file it checked,
 					// or over the placeholder it created
@@ -1555,6 +1558,7 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 					Directory:  dir,
 					Entry:      f.entry,
 					Signatures: []int32{f.fs.signature},
+					Condition:  notLockedCondition(),
 				}
 
 				if f.keptOver != nil {
@@ -1565,11 +1569,9 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 					}}}
 				}
 				if _, err := client.UpdateEntry(ctx, request); err != nil {
-					if f.keptOver != nil {
-						switch status.Code(err) {
-						case codes.FailedPrecondition, codes.NotFound:
-							f.fs.deleteChunks(append(f.saved, manifests...))
-						}
+					switch status.Code(err) {
+					case codes.FailedPrecondition, codes.NotFound:
+						f.fs.deleteChunks(append(f.saved, manifests...))
 					}
 					return fmt.Errorf("update %s: %v", f.name, err)
 				}
@@ -1637,7 +1639,8 @@ func (f *WebDavFile) Close() error {
 // A file it created whose body ended early keeps the bytes that arrived (a
 // body arrives in order, so they have no gap) unless another writer stored
 // over it since, and without the client's X-OC-Mtime, which describes the
-// finished file.
+// finished file. Where the bucket has a default retention it keeps nothing, as
+// the retention of a part would refuse the retry.
 func (f *WebDavFile) closeCutShort(outcome *putOutcome) error {
 	cause := f.writeErr
 	if cause == nil {
@@ -1661,6 +1664,14 @@ func (f *WebDavFile) closeCutShort(outcome *putOutcome) error {
 	if err != nil || stored.CommitTsNs != f.createdTsNs {
 		glog.Warningf("webdav: PUT %s ended after %d bytes (%v): the path changed meanwhile, keeping it as it is", f.name, f.off, cause)
 		f.fs.deleteChunks(f.saved)
+		return cause
+	}
+	if retention, err := s3_objectlock.NewObjectRetention(context.Background(), f.fs, f.fs.option.BucketsPath, f.name); err != nil || retention != nil {
+		glog.Warningf("webdav: PUT %s ended after %d bytes (%v): keeping nothing of it under the bucket's default retention", f.name, f.off, cause)
+		f.fs.deleteChunks(f.saved)
+		if err := f.fs.deletePlaceholder(context.Background(), util.FullPath(f.name), stored); err != nil {
+			glog.Errorf("webdav: remove %s: %v", f.name, err)
+		}
 		return cause
 	}
 	outcome.mtime = 0
