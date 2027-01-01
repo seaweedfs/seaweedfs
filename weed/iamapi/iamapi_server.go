@@ -116,7 +116,7 @@ func NewIamApiServerWithStore(router *mux.Router, option *IamServerOption, expli
 	}
 
 	go iam.FollowIamConfigChanges(shutdownCtx, &s3Option)
-	go iamApiServer.dropStoredPolicyActions(shutdownCtx)
+	go iamApiServer.updateStoredPolicies(shutdownCtx)
 
 	iamApiServer.registerRouter(router)
 
@@ -233,8 +233,8 @@ func (iama *IamS3ApiConfigure) PutS3ApiConfigurationToFiler(s3cfg *iam_pb.S3ApiC
 // policies from the configured credential store, plus a one-shot fallback read
 // of the legacy /etc/iam/policies.json bundle. Routing reads through the
 // credential manager keeps the IAM API in sync with the Admin UI; the legacy
-// file fallback lets deployments that wrote policies before this change still
-// see them until the next PutPolicies migrates them into the store.
+// file fallback has the policies that moveLegacyPolicies has not moved into the
+// store, or that the store cannot keep.
 func (iama *IamS3ApiConfigure) GetPolicies(policies *Policies) (err error) {
 	if policies.Policies == nil {
 		policies.Policies = make(map[string]policy_engine.PolicyDocument)
@@ -279,14 +279,11 @@ func (iama *IamS3ApiConfigure) GetPolicies(policies *Policies) (err error) {
 	for name, doc := range legacy.Policies {
 		if _, exists := policies.Policies[name]; !exists {
 			policies.Policies[name] = doc
-			if policies.bundled == nil {
-				policies.bundled = make(map[string]policy_engine.PolicyDocument)
-			}
-			policies.bundled[name] = doc
 		}
 	}
 	mergeInlineFallback(&policies.InlinePolicies, legacy.InlinePolicies)
 	mergeInlineFallback(&policies.GroupInlinePolicies, legacy.GroupInlinePolicies)
+	policies.bundled = &legacy
 	return nil
 }
 
@@ -308,18 +305,32 @@ func (iama *IamS3ApiConfigure) loadStoredPolicies(ctx context.Context) (stored *
 // PutPolicies persists managed, user-inline, and group-inline policies through
 // the credential store as deltas relative to what GetPolicies read from it, so
 // that the policies that another server has changed since stay as they are.
-// Policies that were not read before replace its current contents. When the
-// credential store is something other than filer_etc (postgres, grpc, memory),
-// the legacy /etc/iam/policies.json bundle is cleared after a successful write
-// so that data merged in by the GetPolicies fallback during migration cannot
-// resurface — otherwise a later DeletePolicy would be undone by the next read.
+// Policies that were not read before replace its current contents. Policies of
+// the legacy bundle stay there as long as they are the same: only those that
+// change leave it, if nobody else has changed them since.
 // For filer_etc the bundle is left alone because filer_etc owns it as its own
 // inline-policy backing store (see filer_etc.updateLegacyPoliciesCollection).
 // With no credential manager available (a test path), everything is written
 // back to the bundle, preserving the pre-refactor behavior.
 func (iama *IamS3ApiConfigure) PutPolicies(policies *Policies) (err error) {
 	ctx := context.Background()
+	if iama.credentialManager != nil && policies.bundled != nil {
+		forStore, replaced := policies.withoutBundled()
+		if !replaced.isEmpty() {
+			return iama.withLegacyPoliciesLock(ctx, func() error {
+				if err := iama.checkLegacyPolicies(replaced); err != nil {
+					return err
+				}
+				return iama.putPolicies(ctx, forStore, replaced)
+			})
+		}
+		policies = forStore
+	}
+	return iama.putPolicies(ctx, policies, &Policies{})
+}
 
+// putPolicies does the work of PutPolicies. What is in replaced leaves the legacy bundle.
+func (iama *IamS3ApiConfigure) putPolicies(ctx context.Context, policies, replaced *Policies) (err error) {
 	if iama.credentialManager == nil {
 		legacy := Policies{
 			Policies:            policies.Policies,
@@ -346,13 +357,6 @@ func (iama *IamS3ApiConfigure) PutPolicies(policies *Policies) (err error) {
 		existing, found := currentManaged[name]
 		if !found {
 			cErr := iama.credentialManager.CreatePolicy(ctx, name, doc)
-			if bundled, found := policies.bundled[name]; found && errors.Is(cErr, credential.ErrPolicyAlreadyExists) {
-				// Another server has moved the bundle into the store meanwhile.
-				if reflect.DeepEqual(bundled, doc) {
-					continue
-				}
-				cErr = iama.credentialManager.UpdatePolicy(ctx, name, doc)
-			}
 			if cErr != nil {
 				if status.Code(cErr) == codes.InvalidArgument && !acceptable(doc) {
 					unkept.Policies[name] = doc
@@ -433,13 +437,11 @@ func (iama *IamS3ApiConfigure) PutPolicies(policies *Policies) (err error) {
 	}
 
 	// filer_etc owns the legacy bundle itself (it's how filer_etc persists
-	// inline policies). For every other store the bundle is at most a one-
-	// shot migration source — empty it so deleted legacy-only entries don't
-	// reappear via the GetPolicies fallback on the next read.
+	// inline policies).
 	if iama.credentialManager.GetStoreName() == string(credential.StoreTypeFilerEtc) {
 		return nil
 	}
-	return iama.writeLegacyPolicies(ctx, &unkept)
+	return iama.changeLegacyPolicies(ctx, replaced, &unkept)
 }
 
 // acceptable reports whether a request could bring this policy.
@@ -454,9 +456,7 @@ func acceptable(doc policy_engine.PolicyDocument) bool {
 }
 
 // writeLegacyPolicies serializes the given Policies struct to the legacy
-// /etc/iam/policies.json bundle. Called both for the no-credential-manager
-// fallback (full bundle) and for the credential-manager path (empty bundle,
-// to drain legacy data after migration).
+// /etc/iam/policies.json bundle, for the case without a credential manager.
 func (iama *IamS3ApiConfigure) writeLegacyPolicies(ctx context.Context, p *Policies) error {
 	b, err := json.Marshal(p)
 	if err != nil {
