@@ -159,7 +159,7 @@ func (h *Host) probeAnswer(round uint64) *control.ProbeAnswer {
 	// primary could not bring up to date: never ready for promotion, so no
 	// fencing round or planned move can make it primary (it reports
 	// rebuild_retained_base until a rebuild completes).
-	if h.rebuildRetainedBase() {
+	if h.rebuildRetainedBase() || h.StoreStopped() != "" { // nor one whose store takes no write
 		a.ReplicaReady = false
 	}
 	// Not serving only because the creation wait of this line still holds:

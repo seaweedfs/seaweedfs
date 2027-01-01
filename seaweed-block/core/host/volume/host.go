@@ -197,6 +197,9 @@ type Host struct {
 	// formatLevel is the format level of the latest self assignment
 	// (AssignmentFact.format_level; absent = 0).
 	formatLevel atomic.Uint32
+	// supporting: selfRole is the replica role, for StoreStopped, which must not
+	// wait for selfFenceMu. steppedDown: StoreStopped has named an error once.
+	supporting, steppedDown atomic.Bool
 	// roleRetry: the last replica role call failed with an error a retry
 	// may outlast (a floor that could not be persisted); runRoleRetry
 	// re-applies the current role until it succeeds or is refused for good.
@@ -879,6 +882,7 @@ func (h *Host) fenceSelfWithPeers(role selfRole, epoch uint64, hasPeers bool) er
 		return fmt.Errorf("stale role call at epoch %d (current desired epoch %d)", epoch, h.selfEpoch)
 	}
 	h.selfRole, h.selfEpoch, h.selfHasPeers = role, epoch, hasPeers
+	h.supporting.Store(role == selfRoleReplica)
 	if role == selfRoleReplica {
 		h.shipPrepared = false
 	}
