@@ -9,6 +9,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func (s *AdminServer) GetGroups(ctx context.Context) ([]GroupData, error) {
@@ -101,8 +103,9 @@ func (s *AdminServer) DeleteGroup(ctx context.Context, name string) error {
 	if len(g.PolicyNames) > 0 {
 		return fmt.Errorf("cannot delete group %s: group has %d attached policy(ies): %w", name, len(g.PolicyNames), credential.ErrGroupNotEmpty)
 	}
-	inline, err := s.credentialManager.ListGroupInlinePolicies(ctx, name)
-	if err != nil {
+	inline, err := s.credentialManager.ReadGroupInlinePolicies(ctx, name)
+	// A store that has none, and a filer of before, do not tell.
+	if err != nil && !errors.Is(err, credential.ErrGroupPolicyNotKept) && status.Code(err) != codes.Unimplemented {
 		return fmt.Errorf("failed to list inline policies of group %s: %w", name, err)
 	}
 	if len(inline) > 0 {
