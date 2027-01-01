@@ -71,6 +71,9 @@ func requestSession(t *testing.T, h *STSHandlers, caller STSCredentials, form ur
 	req, err := newTestRequest(http.MethodPost, "http://sts.seaweedfs.test/", int64(len(body)), strings.NewReader(body))
 	require.NoError(t, err)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if caller.SessionToken != "" {
+		req.Header.Set("X-Amz-Security-Token", caller.SessionToken)
+	}
 	require.NoError(t, signRequestV4(req, caller.AccessKeyId, caller.SecretAccessKey))
 
 	rec := httptest.NewRecorder()

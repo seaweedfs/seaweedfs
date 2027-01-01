@@ -92,9 +92,10 @@ func TestInlinePoliciesForASessionWithoutARoleID(t *testing.T) {
 		require.NoError(t, err)
 		return token
 	}
+	carried := []string{"S3ReadOnlyPolicy"}
 	check := func(roleName string) (allowed, denied bool) {
 		t.Helper()
-		token, carried := session(roleName), []string{"S3ReadOnlyPolicy"}
+		token := session(roleName)
 		allowed, err := m.IsActionAllowed(ctx, &ActionRequest{Principal: principal, Action: "s3:GetObject", Resource: resource, SessionToken: token, PolicyNames: carried})
 		require.NoError(t, err)
 		denied, err = m.IsPrincipalActionExplicitlyDenied(ctx, principal, "s3:GetObject", resource, carried, token, nil, nil)
@@ -111,8 +112,11 @@ func TestInlinePoliciesForASessionWithoutARoleID(t *testing.T) {
 	allowed, denied = check("S3ReadOnlyRole")
 	assert.True(t, !allowed && denied, "with an inline Deny")
 
-	allowed, denied = check("DeletedRole")
-	assert.True(t, allowed && !denied, "a session that is not bound to its role outlives it")
+	token := session("DeletedRole")
+	_, err := m.IsActionAllowed(ctx, &ActionRequest{Principal: principal, Action: "s3:GetObject", Resource: resource, SessionToken: token, PolicyNames: carried})
+	assert.ErrorIs(t, err, ErrSessionRoleGone, "the session ends with its role")
+	_, err = m.IsPrincipalActionExplicitlyDenied(ctx, principal, "s3:GetObject", resource, carried, token, nil, nil)
+	assert.ErrorIs(t, err, ErrSessionRoleGone, "the session ends with its role")
 }
 
 // A request with an OIDC token has the role as its principal. The policies of the role

@@ -1125,8 +1125,8 @@ func (h *STSHandlers) prepareSTSCredentials(ctx context.Context, roleArn, princi
 		WithRoleInfo(effectiveRoleArn, fmt.Sprintf("%s:%s", roleName, roleSessionName), assumedRoleArn).
 		WithRoleId(roleID)
 
-	// If IAM integration is available, embed the role's attached policies into the session token.
-	// This makes the token self-sufficient for authorization even when role lookup is unavailable.
+	// The names of the role's attached policies are for gateways of earlier versions. This
+	// one reads them from the role for each request.
 	var policyManager *integration.IAMManager
 	if h.iam != nil && h.iam.iamIntegration != nil {
 		if provider, ok := h.iam.iamIntegration.(IAMManagerProvider); ok {

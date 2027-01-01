@@ -623,35 +623,52 @@ func (m *IAMManager) RoleARN(roleArn string, role *RoleDefinition) string {
 	return fmt.Sprintf("arn:aws:iam::%s:role/%s", account, utils.ExtractRoleNameFromArn(roleArn))
 }
 
-// checkSessionRoleBinding refuses a session issued for a role that has since
-// been deleted, or replaced by a role reusing its name: the role's current ID
-// must be the one the session carries. It runs for every session carrying a
-// role ID, whatever policies the session embeds — the policies a session
-// embeds are the ones its role had, and outlive the role otherwise. A session
-// issued before role IDs were recorded, or without the role being resolved,
-// carries none and is not bound. It returns the role of the session, whose
-// inline policies hold for an unbound one as well, and nil if it has none.
+// ErrSessionRoleGone is wrapped when the role of a session was deleted, or replaced by
+// one that reuses its name.
+var ErrSessionRoleGone = errors.New("the role of the session no longer exists")
+
+// SessionPolicies returns the names of the policies that a session has now, and the
+// ARNs of SessionOwners. Where the session names those of its role, they are the ones
+// attached to the role now. One that names none, as of a web identity, still names none:
+// the evaluation then takes them from the role.
+func (m *IAMManager) SessionPolicies(ctx context.Context, session *sts.SessionInfo) (names, owners []string, err error) {
+	role, err := m.checkSessionRoleBinding(ctx, session)
+	if err != nil {
+		return nil, nil, err
+	}
+	names = session.Policies
+	if role != nil && len(names) > 0 {
+		names = role.AttachedPolicies
+	}
+	return names, m.sessionOwners(session, session.Principal, role), nil
+}
+
+// checkSessionRoleBinding returns the role of a session, nil if it is one of a user or
+// claim-based. It refuses a session issued for a role that has since been deleted, or
+// replaced by a role reusing its name: the role's current ID must be the one the session
+// carries. A session issued before role IDs were recorded carries none, and goes by the
+// name.
 func (m *IAMManager) checkSessionRoleBinding(ctx context.Context, sessionInfo *sts.SessionInfo) (*RoleDefinition, error) {
 	if sessionInfo == nil || sessionInfo.IsClaimBased() {
 		return nil, nil
 	}
 	roleName := utils.ExtractRoleNameFromArn(sessionInfo.RoleArn)
 	if roleName == "" {
+		if name := utils.ExtractRoleNameFromPrincipal(sessionInfo.RoleArn); name != "" {
+			// Earlier versions renewed a session this way, that of a user as well.
+			return nil, fmt.Errorf("%w: the session does not tell whether %s is a role or a user", ErrSessionRoleGone, name)
+		}
 		return nil, nil
 	}
-	bound := sessionInfo.RoleId != ""
 	role, err := m.roleStore.GetRole(ctx, m.getFilerAddress(), roleName)
 	if errors.Is(err, ErrRoleNotFound) {
-		if !bound {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("session was issued for role %s, which no longer exists", roleName)
+		return nil, fmt.Errorf("%w: %s", ErrSessionRoleGone, roleName)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("resolve role %s for session: %w", roleName, err)
 	}
-	if bound && role.RoleId != sessionInfo.RoleId {
-		return nil, fmt.Errorf("session was issued for an earlier role named %s", roleName)
+	if sessionInfo.RoleId != "" && role.RoleId != sessionInfo.RoleId {
+		return nil, fmt.Errorf("%w: it was an earlier role named %s", ErrSessionRoleGone, roleName)
 	}
 	return role, nil
 }

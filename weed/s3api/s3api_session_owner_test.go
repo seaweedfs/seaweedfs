@@ -144,6 +144,7 @@ func testPoliciesAreForTheSessionsOfWhomTheyName(t *testing.T, appRole string) {
 // provider put into the token does not count.
 func TestSessionOwnersAreNotTakenFromTheToken(t *testing.T) {
 	manager := newTestSTSIntegrationManager(t)
+	require.NoError(t, manager.CreateRole(context.Background(), "", "testRole", &integration.RoleDefinition{}))
 	stsService := manager.GetSTSService()
 	config := stsService.Config
 	iam := NewIdentityAccessManagementWithStore(&S3ApiServerOption{}, nil, "memory")
