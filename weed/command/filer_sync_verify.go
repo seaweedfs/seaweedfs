@@ -365,9 +365,6 @@ func newDirEntries(ctx context.Context, client filer_pb.FilerClient, dir string)
 					return ctx.Err()
 				default:
 				}
-				if isNeverSynced(dir, entry.Name) {
-					return nil
-				}
 				s.entries = append(s.entries, entry)
 				return nil
 			})
@@ -459,6 +456,9 @@ func compareDirectory(ctx context.Context,
 		case eA != nil && (eB == nil || eA.Name < eB.Name):
 			// entry only in A
 			entryA := entriesA.advance()
+			if isNeverSynced(dirA, entryA.Name) {
+				continue
+			}
 			if entryA.IsDirectory {
 				// Always recurse for missing-in-B directories: a recent
 				// child write can bump the parent's mtime even though
@@ -475,7 +475,7 @@ func compareDirectory(ctx context.Context,
 		case eB != nil && (eA == nil || eB.Name < eA.Name):
 			// entry only in B
 			entryB := entriesB.advance()
-			if !isActivePassive {
+			if !isActivePassive && !isNeverSynced(dirB, entryB.Name) {
 				if isTooRecent(entryB, cutoffTime) {
 					result.skippedRecent.Add(1)
 				} else {
@@ -487,6 +487,10 @@ func compareDirectory(ctx context.Context,
 			// same name in both
 			entryA := entriesA.advance()
 			entryB := entriesB.advance()
+			// each direction leaves out by the path on its source
+			if isNeverSynced(dirA, entryA.Name) && (isActivePassive || isNeverSynced(dirB, entryB.Name)) {
+				continue
+			}
 
 			if entryA.IsDirectory && entryB.IsDirectory {
 				compareDirectoryEntries(dirA, entryA, entryB, cutoffTime, result)

@@ -1316,3 +1316,40 @@ func TestVerifySyncLeavesOutWhatIsNeverSynced(t *testing.T) {
 		t.Errorf("missing=%d on an empty cluster, want buckets, etc, topics and the two objects", missing)
 	}
 }
+
+// With different roots, what one side never sends can be an entry that the other
+// side does send.
+func TestVerifySyncLeavesOutByTheSourcePath(t *testing.T) {
+	compare := func(rootA, rootB string, activePassive bool) *VerifyResult {
+		t.Helper()
+		side := func(root string, size uint64) *verifyTestFilerClient {
+			return &verifyTestFilerClient{entriesByDir: map[string][]*filer_pb.Entry{root: {verifyFileEntry("report.txt", size)}}}
+		}
+		result := &VerifyResult{}
+		sem := make(chan struct{}, verifySyncConcurrency)
+		if err := compareDirectory(context.Background(), side(rootA, 3), side(rootB, 4), rootA, rootB, activePassive, time.Time{}, sem, result); err != nil {
+			t.Fatalf("compareDirectory: %v", err)
+		}
+		if missing, onlyInB := result.missingCount.Load(), result.onlyInB.Load(); missing != 0 || onlyInB != 0 {
+			t.Errorf("%s => %s: missing=%d onlyInB=%d, want none", rootA, rootB, missing, onlyInB)
+		}
+		return result
+	}
+
+	for _, tc := range []struct {
+		rootA, rootB  string
+		activePassive bool
+		compared      int64
+	}{
+		{"/data", filer.SyncCursorDir, false, 1},
+		{"/data", filer.SyncCursorDir, true, 1},
+		{filer.SyncCursorDir, "/data", false, 1},
+		{filer.SyncCursorDir, "/data", true, 0},
+		{filer.SyncCursorDir, filer.SyncCursorDir, false, 0},
+	} {
+		result := compare(tc.rootA, tc.rootB, tc.activePassive)
+		if got := result.sizeMismatch.Load(); got != tc.compared {
+			t.Errorf("%s => %s, isActivePassive=%v: %d files compared, want %d", tc.rootA, tc.rootB, tc.activePassive, got, tc.compared)
+		}
+	}
+}
