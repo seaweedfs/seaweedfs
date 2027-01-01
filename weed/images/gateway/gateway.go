@@ -12,8 +12,10 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -188,7 +190,8 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.serveOriginal(wrapped, r.WithContext(ctx), source)
 		return
 	}
-	metadata, err := g.head(ctx, source)
+	client := clientAddress(r)
+	metadata, err := g.head(ctx, source, client)
 	if err != nil {
 		g.writeError(w, r, err)
 		return
@@ -227,7 +230,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return nil, processErr
 			}
 			// Recheck access and revision before caching results from an in-flight encoding.
-			current, checkErr := g.head(workCtx, source)
+			current, checkErr := g.head(workCtx, source, client)
 			if checkErr != nil {
 				return nil, checkErr
 			}
@@ -314,9 +317,28 @@ func (g *Gateway) read(ctx context.Context, method string, u *url.URL, headers h
 	return resp, nil
 }
 
+// clientAddress returns the headers that tell S3 who asks, for aws:SourceIp in a policy.
+// The peer comes last, so S3 takes what is before it only from a proxy that it trusts.
+func clientAddress(r *http.Request) http.Header {
+	peer, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		peer = r.RemoteAddr
+	}
+	headers := make(http.Header)
+	chain := r.Header.Values("X-Forwarded-For")
+	if realIp := r.Header.Get("X-Real-Ip"); realIp != "" {
+		headers.Set("X-Real-Ip", realIp)
+		if len(chain) == 0 {
+			chain = []string{realIp}
+		}
+	}
+	headers.Set("X-Forwarded-For", strings.Join(append(slices.Clip(chain), peer), ", "))
+	return headers
+}
+
 // head checks anonymous access and source size without forwarding client conditions.
-func (g *Gateway) head(ctx context.Context, source *url.URL) (http.Header, error) {
-	resp, err := g.read(ctx, http.MethodHead, source, nil)
+func (g *Gateway) head(ctx context.Context, source *url.URL, client http.Header) (http.Header, error) {
+	resp, err := g.read(ctx, http.MethodHead, source, client)
 	if err != nil {
 		return nil, err
 	}
@@ -377,7 +399,7 @@ func (g *Gateway) process(ctx context.Context, source *url.URL, o options) (*res
 
 // serveOriginal preserves public source conditions and ranges without forwarding credentials.
 func (g *Gateway) serveOriginal(w *responseWriter, r *http.Request, source *url.URL) {
-	headers := make(http.Header)
+	headers := clientAddress(r)
 	for _, key := range []string{"Range", "If-Range", "If-Match", "If-None-Match", "If-Modified-Since", "If-Unmodified-Since"} {
 		if value := r.Header.Get(key); value != "" {
 			headers.Set(key, value)

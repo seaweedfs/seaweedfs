@@ -211,6 +211,7 @@ func TestPushedIdentityStaysWhileItsFileIsUnreadable(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			iam, store := startWithScriptedStore(t, err)
+			require.NoError(t, store.CreateUser(context.Background(), &iam_pb.Identity{Name: "bob"}))
 			require.NoError(t, iam.UpsertIdentity(&iam_pb.Identity{Name: "bob"}))
 			store.set(unreadableFiles("bob.json", "broken.json"), "alice")
 			require.Error(t, iam.LoadS3ApiConfigurationFromCredentialManager())

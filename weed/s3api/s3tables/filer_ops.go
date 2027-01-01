@@ -1333,7 +1333,7 @@ func (m *tableMetadataInternal) requireLocation(location, bucketName, namespaceN
 // namespace, to the directories it keeps its files under: the one its metadata
 // gives it and, while an update moves it, the one it moves to. A renamed record
 // keeps the directory of its old name. A live stage-create counts under its
-// marker, holding its location and the path of the record it would commit to.
+// marker, holding its location.
 //
 // The directories are listed one after the other, so a record renamed meanwhile
 // can be missed, unless the caller has written its own claim on the root first:
@@ -1397,13 +1397,14 @@ func AppendCatalogRecordRoots(roots map[string][]string, bucketName, namespacePa
 }
 
 // AddStagedRoots adds every live Iceberg stage-create to roots, under its
-// marker: its location and the record its commit would write.
+// marker: its location. It has no files at the path of the record that its
+// commit would write.
 func AddStagedRoots(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName string, roots map[string][]string) error {
 	bucketPath := GetTableBucketPath(bucketName) + "/"
 	now := time.Now().UTC()
-	return eachStage(ctx, client, bucketName, func(markerPath, recordPath, location string, expiresAt time.Time) {
+	return eachStage(ctx, client, bucketName, func(markerPath, _, location string, expiresAt time.Time) {
 		if root := warehouseDir(location); expiresAt.After(now) && strings.HasPrefix(root, bucketPath) {
-			roots[markerPath] = []string{root, recordPath}
+			roots[markerPath] = []string{root}
 		}
 	})
 }
@@ -1543,18 +1544,14 @@ func checkLocationUnclaimed(ctx context.Context, client filer_pb.SeaweedFilerCli
 	for _, source := range movedFrom {
 		delete(roots, source)
 	}
-	stagedDir := path.Join(GetTableBucketPath(bucketName), StagedTablesDirName) + "/"
-	_, staged := ctx.Value(tableStagedAtKey{}).(time.Time)
-	for key, held := range roots {
-		if !strings.HasPrefix(key, stagedDir) || len(held) != 2 || held[1] != recordPath {
-			continue
-		}
-		if staged && held[0] == root {
-			// A staged create's commit takes the location its own stage holds.
-			delete(roots, key)
-		} else {
-			// Another stage of this record holds only its location against it.
-			roots[key] = held[:1]
+	if _, staged := ctx.Value(tableStagedAtKey{}).(time.Time); staged {
+		// A staged create's commit takes the location its own stage holds.
+		if err := eachStage(ctx, client, bucketName, func(markerPath, stagedRecord, location string, _ time.Time) {
+			if stagedRecord == recordPath && warehouseDir(location) == root {
+				delete(roots, markerPath)
+			}
+		}); err != nil {
+			return err
 		}
 	}
 	if RootClaimed(roots, recordPath, root) {
@@ -1579,9 +1576,6 @@ func (h *S3TablesHandler) checkRootUncontested(ctx context.Context, client filer
 	stagedDir := path.Join(GetTableBucketPath(bucketName), StagedTablesDirName) + "/"
 	for holder, held := range roots {
 		staged := strings.HasPrefix(holder, stagedDir)
-		if staged {
-			held = held[:1]
-		}
 		if slices.Contains(self, holder) || !slices.ContainsFunc(held, func(other string) bool { return PathsOverlap(other, root) }) {
 			continue
 		}

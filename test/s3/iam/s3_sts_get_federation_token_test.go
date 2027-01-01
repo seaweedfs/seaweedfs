@@ -362,8 +362,8 @@ func TestSTSGetFederationTokenSuccess(t *testing.T) {
 		}
 	})
 
-	t.Run("with_36_hour_duration", func(t *testing.T) {
-		// GetFederationToken allows up to 36 hours (unlike AssumeRole's 12h max)
+	t.Run("longer_than_max_session_length", func(t *testing.T) {
+		// maxSessionLength is 12h in this setup
 		resp, err := callSTSAPIWithSigV4(t, url.Values{
 			"Action":          {"GetFederationToken"},
 			"Version":         {"2011-06-15"},
@@ -374,22 +374,8 @@ func TestSTSGetFederationTokenSuccess(t *testing.T) {
 		defer resp.Body.Close()
 
 		body, _ := io.ReadAll(resp.Body)
-		if resp.StatusCode == http.StatusOK {
-			var stsResp GetFederationTokenTestResponse
-			require.NoError(t, xml.Unmarshal(body, &stsResp))
-
-			expTime, err := time.Parse(time.RFC3339, stsResp.Result.Credentials.Expiration)
-			require.NoError(t, err)
-			diff := time.Until(expTime)
-			assert.InDelta(t, 129600, diff.Seconds(), 60,
-				"Expiration should be ~36 hours from now")
-		} else {
-			// Duration should not cause a rejection
-			var errResp STSErrorTestResponse
-			_ = xml.Unmarshal(body, &errResp)
-			assert.NotContains(t, errResp.Error.Message, "DurationSeconds",
-				"36-hour duration should be accepted by GetFederationToken")
-		}
+		assert.Equal(t, http.StatusBadRequest, resp.StatusCode, string(body))
+		assert.Contains(t, string(body), "DurationSeconds")
 	})
 }
 

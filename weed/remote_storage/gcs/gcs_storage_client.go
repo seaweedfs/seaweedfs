@@ -354,8 +354,14 @@ func (gcs *gcsRemoteStorageClient) RemoveDirectory(loc *remote_pb.RemoteStorageL
 	}
 }
 
+// maxObjectSize is the 5 TiB that an object in Cloud Storage can have.
+const maxObjectSize = 5 << 40
+
 func (gcs *gcsRemoteStorageClient) WriteFile(loc *remote_pb.RemoteStorageLocation, entry *filer_pb.Entry, reader io.Reader) (remoteEntry *filer_pb.RemoteEntry, err error) {
 
+	if size := filer.FileSize(entry); size > maxObjectSize {
+		return nil, fmt.Errorf("upload to gcs %s/%s%s: %w: %d bytes", loc.Name, loc.Bucket, loc.Path, remote_storage.ErrFileTooLarge, size)
+	}
 	key := loc.Path[1:]
 
 	metadata := toMetadata(entry.Extended)

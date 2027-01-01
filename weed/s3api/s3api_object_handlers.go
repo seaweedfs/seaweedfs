@@ -2489,6 +2489,9 @@ func (s3a *S3ApiServer) readChunkRange(ctx context.Context, fileId string, offse
 	return nil, errors.Join(errs...)
 }
 
+// encryptedStreamPrefetch is how many chunks getEncryptedStreamFromVolumes fetches at a time.
+const encryptedStreamPrefetch = 4
+
 // getEncryptedStreamFromVolumes gets a raw encrypted data stream from volume
 // servers for [offset, offset+size) of the entry.
 func (s3a *S3ApiServer) getEncryptedStreamFromVolumes(ctx context.Context, entry *filer_pb.Entry, offset, size int64) (io.ReadCloser, error) {
@@ -2531,7 +2534,7 @@ func (s3a *S3ApiServer) getEncryptedStreamFromVolumes(ctx context.Context, entry
 		offset,
 		size,
 		0,
-		4, // prefetch 4 chunks ahead for overlapped fetching
+		encryptedStreamPrefetch,
 	)
 	if err != nil {
 		return nil, err
@@ -3696,11 +3699,7 @@ func (s3a *S3ApiServer) getMultipartInfo(entry *filer_pb.Entry, partNumber int) 
 // requestedPartNumber returns the partNumber query parameter, or 0 when it is
 // absent or not a positive integer.
 func requestedPartNumber(r *http.Request) int {
-	partNumberStr := r.URL.Query().Get("partNumber")
-	if partNumberStr == "" {
-		partNumberStr = r.URL.Query().Get("PartNumber")
-	}
-	partNumber, parseErr := strconv.Atoi(partNumberStr)
+	partNumber, parseErr := strconv.Atoi(r.URL.Query().Get("partNumber"))
 	if parseErr != nil || partNumber <= 0 {
 		return 0
 	}

@@ -1093,7 +1093,8 @@ func (e *PolicyEngine) matchesPrincipal(principal interface{}, effect string, ev
 	if principalMap, ok := principal.(map[string]interface{}); ok {
 		// It is for each principal that it names, whatever the type (Federated, AWS,
 		// Service, etc.): a caller is only one of them. A "*" beside another type is for
-		// the callers of its own type, unless every type matches.
+		// the callers of its own type, unless every type matches. A Deny takes the "*" of
+		// AWS as AWS does, for everybody.
 		matchesAll := len(principalMap) > 0
 		for principalType, principalValue := range principalMap {
 			// Get the context key for this principal type
@@ -1104,9 +1105,20 @@ func (e *PolicyEngine) matchesPrincipal(principal interface{}, effect string, ev
 			if _, ofType := evalCtx.RequestContext[contextKey]; matches && ofType {
 				return true
 			}
+			if effect == "Deny" && principalType == "AWS" && principalHasName(principalValue, "*") {
+				return true
+			}
 			matchesAll = matchesAll && matches
 		}
 		return matchesAll
+	}
+
+	// A list without a type is refused by now. One that is stored denies those it names.
+	if principals, ok := principal.([]interface{}); ok && effect == "Deny" {
+		return slices.ContainsFunc(principals, func(principal interface{}) bool {
+			return e.matchesPrincipal(principal, effect, evalCtx) ||
+				e.matchesPrincipal(map[string]interface{}{"Federated": principal}, effect, evalCtx)
+		})
 	}
 
 	// Unknown principal format
@@ -1185,6 +1197,12 @@ func (e *PolicyEngine) matchesConditions(conditions map[string]map[string]interf
 	}
 
 	for conditionType, conditionBlock := range conditions {
+		readable := withReadableValues(conditionBlock, evalCtx)
+		if len(readable) != len(conditionBlock) && effect != "Deny" {
+			return false
+		}
+		conditionBlock = readable
+
 		if err := policy_engine.CheckOperator(conditionType); err != nil {
 			glog.Warningf("%s statement: %v", effect, err)
 			if effect == "Deny" {
@@ -1236,6 +1254,17 @@ func (e *PolicyEngine) matchesConditions(conditions map[string]map[string]interf
 	}
 
 	return true
+}
+
+// withReadableValues leaves out the keys whose values have variables that stand for too much text.
+func withReadableValues(block map[string]interface{}, evalCtx *EvaluationContext) map[string]interface{} {
+	for key, value := range block {
+		if policy_engine.VariablesTooLong(conditionStrings(value), policyVariableLookup(evalCtx)) {
+			block = maps.Clone(block)
+			delete(block, key)
+		}
+	}
+	return block
 }
 
 // matchesCopySource checks a condition on the object that a request copies.
@@ -1543,18 +1572,24 @@ func parseIPRange(value interface{}) (*net.IPNet, error) {
 
 // EvaluateStringCondition evaluates string-based conditions
 func (e *PolicyEngine) EvaluateStringCondition(block map[string]interface{}, evalCtx *EvaluationContext, shouldMatch bool, useWildcard bool, forAllValues bool) bool {
-	return evaluateStrings(block, evalCtx, shouldMatch, forAllValues, func(expected, value string) bool {
+	return evaluateStrings(block, evalCtx, shouldMatch, useWildcard, forAllValues, func(expected, value string) bool {
 		if useWildcard {
 			return awsIAMResourceMatch(expected, value, evalCtx)
 		}
-		return expandPolicyVariables(expected, evalCtx) == value
+		return expected == value
 	})
 }
 
-func evaluateStrings(block map[string]interface{}, evalCtx *EvaluationContext, shouldMatch, forAllValues bool, matches func(expected, value string) bool) bool {
+func evaluateStrings(block map[string]interface{}, evalCtx *EvaluationContext, shouldMatch, useWildcard, forAllValues bool, matches func(expected, value string) bool) bool {
 	for key, expectedValues := range block {
 		contextValue, _ := evalCtx.contextValue(key)
 		expected := conditionStrings(expectedValues)
+		if !useWildcard {
+			// once, not for each value of the request
+			for i, pattern := range expected {
+				expected[i] = expandPolicyVariables(pattern, evalCtx)
+			}
+		}
 		if !valuesSatisfy(conditionStrings(contextValue), forAllValues, func(value string) bool {
 			return shouldMatch == slices.ContainsFunc(expected, func(pattern string) bool { return matches(pattern, value) })
 		}) {
@@ -1768,11 +1803,11 @@ func stringifyClaimValue(value interface{}) (string, bool) {
 
 // evaluateStringConditionIgnoreCase evaluates string conditions with case insensitivity
 func (e *PolicyEngine) evaluateStringConditionIgnoreCase(block map[string]interface{}, evalCtx *EvaluationContext, shouldMatch bool, useWildcard bool, forAllValues bool) bool {
-	return evaluateStrings(block, evalCtx, shouldMatch, forAllValues, func(expected, value string) bool {
+	return evaluateStrings(block, evalCtx, shouldMatch, useWildcard, forAllValues, func(expected, value string) bool {
 		if useWildcard {
 			return awsIAMMatch(expected, value, evalCtx)
 		}
-		return strings.EqualFold(expandPolicyVariables(expected, evalCtx), value)
+		return strings.EqualFold(expected, value)
 	})
 }
 
