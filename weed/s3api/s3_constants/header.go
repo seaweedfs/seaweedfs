@@ -800,7 +800,15 @@ func GetIdentityFromContext(r *http.Request) interface{} {
 	return IdentityFromContext(r.Context())
 }
 
+// CurrentIdentity is an identity for SetIdentityInContext that is looked up each time a
+// handler asks for it.
+type CurrentIdentity func() interface{}
+
 // IdentityFromContext is GetIdentityFromContext where there is no request at hand.
 func IdentityFromContext(ctx context.Context) interface{} {
-	return ctx.Value(contextKeyIdentityObject)
+	identity := ctx.Value(contextKeyIdentityObject)
+	if current, ok := identity.(CurrentIdentity); ok {
+		return current()
+	}
+	return identity
 }

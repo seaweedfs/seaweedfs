@@ -195,6 +195,7 @@ func (s *Server) Auth(handler http.HandlerFunc) http.HandlerFunc {
 		}
 		defer s.requestBytes.Release(size)
 		r = r.WithContext(s3_constants.SetRequestBodyLimitInContext(r.Context(), maxRequestBodyBytes))
+		handler := s3tables.AbortWhenIdentityGone(s.authenticator, handler)
 		identity, identityObj, errCode := s.authenticator.AuthenticateRequest(r)
 		switch errCode {
 		case s3err.ErrNone:

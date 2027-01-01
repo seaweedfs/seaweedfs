@@ -31,6 +31,8 @@ func CredentialErrToIamErrCode(err error) string {
 		return "ValidationError"
 	case errors.Is(err, errRevokedCaller):
 		return iamAuthErrorCode(s3err.ErrInvalidAccessKeyID)
+	case errors.Is(err, errRevokedAction):
+		return iamAuthErrorCode(s3err.ErrAccessDenied)
 	default:
 		return iam.ErrCodeServiceFailureException
 	}

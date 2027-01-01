@@ -61,6 +61,8 @@ func (s3a *S3ApiServer) rowsRoute(operation, action string, bodyLimit int64, han
 			writeRowsError(w, operation, err)
 			return
 		}
+		serve := s3a.AbortWhenIdentityGone(func(w http.ResponseWriter, r *http.Request) { handle(w, r, target) })
+		handle := func(w http.ResponseWriter, r *http.Request, _ rowsTarget) { serve(w, r) }
 		if bodyLimit > 0 {
 			if !isRowsAwsChunked(r) && r.ContentLength > bodyLimit {
 				writeRowsError(w, operation, badRowsRequest("%s", errRowsPayloadTooLarge))
@@ -103,6 +105,7 @@ func (st *S3TablesApiServer) handlePutRows(w http.ResponseWriter, r *http.Reques
 		writeRowsError(w, "PutRows", err)
 		return
 	}
+	since := st.s3a.iam.inFlightGeneration()
 	table, err := st.authorizeRowsTable(r, "PutRows", target, s3tables.PutRowsActions)
 	if err != nil {
 		writeRowsError(w, "PutRows", err)
@@ -112,6 +115,13 @@ func (st *S3TablesApiServer) handlePutRows(w http.ResponseWriter, r *http.Reques
 	if err != nil {
 		writeRowsError(w, "PutRows", err)
 		return
+	}
+	if st.s3a.iam.inFlightGeneration() != since {
+		// Access changed while the rows arrived.
+		if table, err = st.authorizeRowsTable(r, "PutRows", target, s3tables.PutRowsActions); err != nil {
+			writeRowsError(w, "PutRows", err)
+			return
+		}
 	}
 	accepted, err := st.rows.PutRows(r, table, target.channelID, spec.format, payload)
 	if err != nil {

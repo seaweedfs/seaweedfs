@@ -153,6 +153,8 @@ func (s *Server) handleCommitTransaction(w http.ResponseWriter, r *http.Request)
 	// A client that leaves in between must not stop it half way, and a deadline
 	// that ends a flip must not stop the rollback.
 	ctx := context.WithoutCancel(r.Context())
+	// The rollback is for who was allowed to begin, also if that changes in between.
+	ctx = s3_constants.SetIdentityInContext(ctx, s3_constants.GetIdentityFromContext(r))
 	for i := range prepared {
 		pc := &prepared[i]
 		flipCtx, cancel := s3tables.WriteContext(r.Context())

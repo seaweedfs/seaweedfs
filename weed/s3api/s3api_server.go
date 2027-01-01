@@ -1078,12 +1078,21 @@ func (s3a *S3ApiServer) UnifiedPostHandler(w http.ResponseWriter, r *http.Reques
 	}
 
 	// 1. Authenticate (preserves body)
+	r = EnsureIdentityHolder(r) // for the access key
+	since := s3a.iam.inFlightGeneration()
 	identity, errCode := s3a.iam.AuthSignatureOnly(r)
 	if errCode != s3err.ErrNone {
 		writeQueryError(iamAuthErrorCode(errCode), errCode)
 		return
 	}
+	// Always set identity in context when non-nil to ensure downstream handlers have access
+	s3a.iam.abortWhenIdentityGone(func(w http.ResponseWriter, r *http.Request) {
+		s3a.serveAuthenticatedPost(w, r, writeQueryError)
+	}, identity, since)(w, r.WithContext(recordIdentityInContext(r, identity)))
+}
 
+// serveAuthenticatedPost is UnifiedPostHandler for a request that has its caller in the context.
+func (s3a *S3ApiServer) serveAuthenticatedPost(w http.ResponseWriter, r *http.Request, writeQueryError func(iamCode string, s3Code s3err.ErrorCode)) {
 	// 2. Parse Form to get Action
 	// Save the body first so we can restore it for STS handler signature verification
 	var bodyBytes []byte
@@ -1119,26 +1128,18 @@ func (s3a *S3ApiServer) UnifiedPostHandler(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		// AssumeRoleWithWebIdentity/WithLDAPIdentity carry no SigV4 caller, so
-		// identity may be nil here; the STS handlers record their own caller.
-		if identity != nil {
-			r = r.WithContext(recordIdentityInContext(r, identity))
-		}
+		// there may be none here; the STS handlers record their own caller.
 		s3a.stsHandlers.HandleSTSRequest(w, r)
 	} else {
 		// IAM
 		// IAM API requests must be authenticated - reject nil identity
-		if identity == nil {
+		if GetIdentityFromContext(r) == nil {
 			writeQueryError("AccessDenied", s3err.ErrAccessDenied)
 			return
 		}
 
-		// Store identity in context
-		// Always set identity in context when non-nil to ensure downstream handlers have access
-		r = r.WithContext(recordIdentityInContext(r, identity))
-
-		// UserName comes from the body only, the same place DoActions reads it
-		// from, so the authorized target and the acted-on target cannot differ.
-		if errCode := s3a.iam.AuthorizeIamAction(r, identity, action, iamTargetUserName(action, r)); errCode != s3err.ErrNone {
+		r, errCode := s3a.iam.authorizeIamRequest(r)
+		if errCode != s3err.ErrNone {
 			writeQueryError(iamAuthErrorCode(errCode), errCode)
 			return
 		}

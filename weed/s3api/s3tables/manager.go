@@ -153,6 +153,18 @@ func otherTableBucket(ctx context.Context, createdAt time.Time) bool {
 	return ok && !createdAt.Equal(want)
 }
 
+// AbortWhenIdentityGone has authenticator, if it can, abort the request that handler
+// serves once its identity is gone, and keep the identity in its context up to date.
+// It is called before the request authenticates.
+func AbortWhenIdentityGone(authenticator any, handler http.HandlerFunc) http.HandlerFunc {
+	if tracker, ok := authenticator.(interface {
+		AbortWhenIdentityGone(http.HandlerFunc) http.HandlerFunc
+	}); ok {
+		return tracker.AbortWhenIdentityGone(handler)
+	}
+	return handler
+}
+
 // Execute runs an S3 Tables operation and decodes the response into resp (if provided).
 func (m *Manager) Execute(ctx context.Context, filerClient FilerClient, operation string, req interface{}, resp interface{}, identity string) error {
 	body, err := json.Marshal(req)
