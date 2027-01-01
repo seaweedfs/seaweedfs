@@ -467,6 +467,9 @@ func (s3a *S3ApiServer) PutPublicAccessBlockHandler(w http.ResponseWriter, r *ht
 		s3err.WriteErrorResponse(w, r, s3err.ErrMalformedXML)
 		return
 	}
+	if !s3a.iam.untrackInFlight(r) {
+		return
+	}
 	if errCode := s3a.updateBucketConfig(bucket, func(bucketConfig *BucketConfig) error {
 		bucketConfig.PublicAccessBlock = config
 		return nil
@@ -480,6 +483,9 @@ func (s3a *S3ApiServer) PutPublicAccessBlockHandler(w http.ResponseWriter, r *ht
 // DeletePublicAccessBlockHandler https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeletePublicAccessBlock.html
 func (s3a *S3ApiServer) DeletePublicAccessBlockHandler(w http.ResponseWriter, r *http.Request) {
 	bucket, _ := s3_constants.GetBucketAndObject(r)
+	if !s3a.iam.untrackInFlight(r) {
+		return
+	}
 	if errCode := s3a.updateBucketConfig(bucket, func(bucketConfig *BucketConfig) error {
 		bucketConfig.PublicAccessBlock = nil
 		return nil
