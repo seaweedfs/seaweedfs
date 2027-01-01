@@ -3,9 +3,12 @@
 package mount
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/hex"
 	"fmt"
+	"hash/crc32"
 	"math"
 	"slices"
 	"strings"
@@ -16,8 +19,10 @@ import (
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/filer/posixlock"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	hpb "github.com/seaweedfs/seaweedfs/weed/pb/mount_handover_pb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protodelim"
 )
 
 // lockingFiler keeps the file locks of all mounts on it, as the filers do.
@@ -744,4 +749,97 @@ func TestRenewalWaitsForALockUnderWay(t *testing.T) {
 	wantStatus(t, "lock another range", <-locked, fuse.OK)
 	<-renewed
 	wantStatus(t, "lock it on another mount", b.lockf(f_WRLCK, 8, 20, 29), fuse.EAGAIN)
+}
+
+// handOverLocks has the locks of from cross to another mount. Both have /tmp open.
+func handOverLocks(t *testing.T, from, to lockTestMount) {
+	t.Helper()
+	var state bytes.Buffer
+	if err := from.exportLocks(&handoverEncoder{w: &state, crc: crc32.NewIEEE()}, nil); err != nil {
+		t.Fatalf("export: %v", err)
+	}
+	imp := &handoverImport{fileHandles: []*hpb.FileHandle{{Inode: to.fh.inode}}}
+	for r := bufio.NewReader(&state); ; {
+		frame := &hpb.HandoverFrame{}
+		if protodelim.UnmarshalFrom(r, frame) != nil {
+			break
+		}
+		if err := imp.add(frame); err != nil {
+			t.Fatalf("import: %v", err)
+		}
+	}
+	to.posixSid = from.posixSid
+	to.importLocks(imp)
+}
+
+// A handover writes down which locks there are, and then who has them at which key.
+func TestHandoverWaitsForALockThatMoves(t *testing.T) {
+	fake, a, b := openLockTestFile(t)
+	wantStatus(t, "lock", a.flock(f_WRLCK, 7), fuse.OK)
+	arrived, goOn := make(chan struct{}), make(chan struct{})
+	fake.set(func() {
+		fake.before = func(r *filer_pb.PosixLockRequest) (*filer_pb.PosixLockResponse, error) {
+			if r.Op == filer_pb.PosixLockOp_TRY_LOCK {
+				close(arrived)
+				<-goOn
+			}
+			return nil, nil
+		}
+	})
+	a.inodeToPath.MovePath("/tmp", "/moved", 0)
+	settled := make(chan struct{})
+	go func() { a.settlePosixLocks(); close(settled) }()
+	<-arrived
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := a.QuiesceBackground(ctx); err == nil {
+		t.Error("the handover goes on while a lock moves")
+	}
+	close(goOn)
+	<-settled
+	if err := a.QuiesceBackground(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	fake.set(func() { fake.before = nil })
+	a.inodeToPath.MovePath("/moved", "/again", 0)
+	fake.asked()
+	a.settlePosixLocks()
+	if asked := fake.asked(); len(asked) != 0 {
+		t.Errorf("%v during the handover", asked)
+	}
+
+	handOverLocks(t, a, b)
+	b.renewPosixLeases()
+	if asked := fake.asked(); !slices.Equal(asked, []string{"KEEP_ALIVE /moved"}) {
+		t.Errorf("%v after the handover, want the lock renewed where it is", asked)
+	}
+	a.ResumeBackground()
+	a.settlePosixLocks()
+	wantLocksOn(t, "once a handover was given up", fake, a, "/again")
+}
+
+// At an older filer, the renewals of the other locks keep one whose unlock got lost.
+func TestHandoverTakesUnlocksAlongThatFailed(t *testing.T) {
+	fake, a, b := openLockTestFile(t)
+	wantStatus(t, "lock", a.lockf(f_WRLCK, 7, 0, 9), fuse.OK)
+	wantStatus(t, "lock another range", a.lockf(f_WRLCK, 7, 20, 29), fuse.OK)
+	wantStatus(t, "lock of a file that is closed", a.flock(f_WRLCK, 8), fuse.OK)
+	fake.set(func() {
+		fake.before = func(r *filer_pb.PosixLockRequest) (*filer_pb.PosixLockResponse, error) {
+			if r.Op == filer_pb.PosixLockOp_UNLOCK {
+				return nil, status.Error(codes.Internal, "no connection to the owner")
+			}
+			return nil, nil
+		}
+	})
+	wantStatus(t, "unlock", a.lockf(f_UNLCK, 7, 0, 9), fuse.OK)
+	a.releaseFlockOwner(a.fh.inode, 8, uint64(a.fh.fh))
+	fake.set(func() { fake.before = nil })
+
+	handOverLocks(t, a, b)
+	b.settlePosixLocks()
+	held := fake.locks.Held(posixLockKeyPrefix + "/tmp")
+	if len(held) != 1 || held[0].IsFlock || held[0].Start != 20 {
+		t.Errorf("%v is locked, want only the range that was not unlocked", held)
+	}
 }

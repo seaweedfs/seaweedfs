@@ -325,6 +325,9 @@ func (wfs *WFS) giveUp(ctx context.Context, key string, ranges []posixlock.Range
 // that of such a lock does not end by itself.
 func (wfs *WFS) settlePosixUnlocks() {
 	wfs.posixUnsettled.Range(func(left, _ any) bool {
+		if wfs.BackgroundQuiesced() {
+			return false
+		}
 		held := left.(keyOfHolder)
 		defer wfs.holderTurn(held.lockHolder)()
 		defer wfs.keyTurn(held.key, util.ExclusiveLock)()
@@ -493,10 +496,20 @@ func (wfs *WFS) loopSettlePosixLocks() {
 	ticker := time.NewTicker(posixKeepaliveInterval)
 	defer ticker.Stop()
 	for range ticker.C {
-		// Other mounts may have renamed files.
-		wfs.followLockedFiles("")
-		wfs.settlePosixUnlocks()
+		wfs.settlePosixLocks()
 	}
+}
+
+// settlePosixLocks moves and gives up what is left to. Not during a handover: a lock
+// that moves while it is written down could be missing at both keys.
+func (wfs *WFS) settlePosixLocks() {
+	if !wfs.beginBackgroundWork() {
+		return
+	}
+	defer wfs.endBackgroundWork()
+	// Other mounts may have renamed files.
+	wfs.followLockedFiles("")
+	wfs.settlePosixUnlocks()
 }
 
 func (wfs *WFS) renewPosixLeases() {

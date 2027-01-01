@@ -10,7 +10,7 @@ import (
 // other mounts, as -dlm does. Its filer is known by then.
 func shareFileLocks(wfs *WFS) {
 	wfs.lockClient = cluster.NewLockClient(wfs.option.GrpcDialOption, wfs.option.FilerAddresses[0])
-	wfs.posixOwn = posixlock.NewManager()
+	wfs.posixLocks, wfs.posixOwn = NewPosixLockTable(), posixlock.NewManager()
 	wfs.posixHolderTurns, wfs.posixKeyTurns = util.NewLockTable[lockHolder](), util.NewLockTable[string]()
 	wfs.posixSid = randomPosixSid()
 }

@@ -199,6 +199,8 @@ message RoutedHolder {
     bool is_flock = 3;
     uint64 fh = 4;
     repeated RoutedRange ranges = 5;
+    // the filer did not hear of an unlock on the key
+    bool unsettled = 6;
 }
 
 message NfsRecord {

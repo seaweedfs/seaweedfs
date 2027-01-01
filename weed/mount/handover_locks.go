@@ -26,7 +26,9 @@ import (
 //	                                 import, and reads the id at each tick.
 //	WFS.posixOwn                     crosses: the mirror of routed locks the keepalive re-asserts.
 //	WFS.posixKeys                    crosses: which file has which of them.
-//	WFS.posixUnsettled               dropped: the lease of such a lock ends, or that of the mount.
+//	WFS.posixUnsettled               crosses: an older filer has one lease for all locks of the
+//	                                 session, so such a lock would not end by itself. Settling
+//	                                 them, and moving locks, stops before the export.
 //	WFS.posixRound                   rebuilt: the next one is later.
 //	WFS.posixHolderTurns             empty: held during a lock call.
 //	WFS.posixKeyTurns                empty: the same.
@@ -91,9 +93,18 @@ func (wfs *WFS) exportLocks(e *handoverEncoder, local []*hpb.LockSet) error {
 	}
 	routed := wfs.posixOwn.Snapshot()
 	holders := make(map[string][]*hpb.RoutedHolder)
-	for _, held := range wfs.posixKeys.at("") {
+	known := wfs.posixKeys.at("")
+	// That of a closed file is only here.
+	wfs.posixUnsettled.Range(func(left, _ any) bool {
+		if held := left.(keyOfHolder); !slices.Contains(known, held) {
+			known = append(known, held)
+		}
+		return true
+	})
+	for _, held := range known {
+		_, unsettled := wfs.posixUnsettled.Load(held)
 		holders[held.key] = append(holders[held.key], &hpb.RoutedHolder{Inode: held.inode, Owner: held.owner, IsFlock: held.flock,
-			Fh: wfs.posixKeys.openFile(held.lockHolder), Ranges: routedRanges(wfs.posixKeys.locks(held.lockHolder, held.key))})
+			Fh: wfs.posixKeys.openFile(held.lockHolder), Ranges: routedRanges(wfs.posixKeys.locks(held.lockHolder, held.key)), Unsettled: unsettled})
 		if _, locked := routed[held.key]; !locked {
 			routed[held.key] = nil
 		}
@@ -159,7 +170,11 @@ func (wfs *WFS) importLocks(imp *handoverImport) {
 			wfs.posixOwn.Track(rec.Key, lk)
 		}
 		for _, h := range rec.Holders {
-			wfs.posixKeys.add(lockHolder{inode: h.Inode, owner: h.Owner, flock: h.IsFlock}, rec.Key, h.Fh, rangesOfRouted(h.Ranges)...)
+			holder := lockHolder{inode: h.Inode, owner: h.Owner, flock: h.IsFlock}
+			wfs.posixKeys.add(holder, rec.Key, h.Fh, rangesOfRouted(h.Ranges)...)
+			if h.Unsettled {
+				wfs.posixUnsettled.Store(keyOfHolder{holder, rec.Key}, struct{}{})
+			}
 		}
 	}
 	if len(unclaimed) == 0 {

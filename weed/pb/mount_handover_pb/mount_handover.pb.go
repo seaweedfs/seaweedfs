@@ -1599,12 +1599,14 @@ func (x *RoutedKey) GetHolders() []*RoutedHolder {
 }
 
 type RoutedHolder struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Inode         uint64                 `protobuf:"varint,1,opt,name=inode,proto3" json:"inode,omitempty"`
-	Owner         uint64                 `protobuf:"varint,2,opt,name=owner,proto3" json:"owner,omitempty"`
-	IsFlock       bool                   `protobuf:"varint,3,opt,name=is_flock,json=isFlock,proto3" json:"is_flock,omitempty"`
-	Fh            uint64                 `protobuf:"varint,4,opt,name=fh,proto3" json:"fh,omitempty"`
-	Ranges        []*RoutedRange         `protobuf:"bytes,5,rep,name=ranges,proto3" json:"ranges,omitempty"`
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	Inode   uint64                 `protobuf:"varint,1,opt,name=inode,proto3" json:"inode,omitempty"`
+	Owner   uint64                 `protobuf:"varint,2,opt,name=owner,proto3" json:"owner,omitempty"`
+	IsFlock bool                   `protobuf:"varint,3,opt,name=is_flock,json=isFlock,proto3" json:"is_flock,omitempty"`
+	Fh      uint64                 `protobuf:"varint,4,opt,name=fh,proto3" json:"fh,omitempty"`
+	Ranges  []*RoutedRange         `protobuf:"bytes,5,rep,name=ranges,proto3" json:"ranges,omitempty"`
+	// the filer did not hear of an unlock on the key
+	Unsettled     bool `protobuf:"varint,6,opt,name=unsettled,proto3" json:"unsettled,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1672,6 +1674,13 @@ func (x *RoutedHolder) GetRanges() []*RoutedRange {
 		return x.Ranges
 	}
 	return nil
+}
+
+func (x *RoutedHolder) GetUnsettled() bool {
+	if x != nil {
+		return x.Unsettled
+	}
+	return false
 }
 
 type NfsRecord struct {
@@ -2092,13 +2101,14 @@ const file_mount_handover_proto_rawDesc = "" +
 	"\tRoutedKey\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x126\n" +
 	"\x06ranges\x18\x02 \x03(\v2\x1e.mount_handover_pb.RoutedRangeR\x06ranges\x129\n" +
-	"\aholders\x18\x03 \x03(\v2\x1f.mount_handover_pb.RoutedHolderR\aholders\"\x9d\x01\n" +
+	"\aholders\x18\x03 \x03(\v2\x1f.mount_handover_pb.RoutedHolderR\aholders\"\xbb\x01\n" +
 	"\fRoutedHolder\x12\x14\n" +
 	"\x05inode\x18\x01 \x01(\x04R\x05inode\x12\x14\n" +
 	"\x05owner\x18\x02 \x01(\x04R\x05owner\x12\x19\n" +
 	"\bis_flock\x18\x03 \x01(\bR\aisFlock\x12\x0e\n" +
 	"\x02fh\x18\x04 \x01(\x04R\x02fh\x126\n" +
-	"\x06ranges\x18\x05 \x03(\v2\x1e.mount_handover_pb.RoutedRangeR\x06ranges\"\x8a\x01\n" +
+	"\x06ranges\x18\x05 \x03(\v2\x1e.mount_handover_pb.RoutedRangeR\x06ranges\x12\x1c\n" +
+	"\tunsettled\x18\x06 \x01(\bR\tunsettled\"\x8a\x01\n" +
 	"\tNfsRecord\x12\x14\n" +
 	"\x05inode\x18\x01 \x01(\x04R\x05inode\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x14\n" +
