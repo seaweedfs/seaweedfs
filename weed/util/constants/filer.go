@@ -13,6 +13,7 @@ const (
 	ErrMsgAppendInlineMode        = "append to inline content with this storage mode is not supported"
 	ErrMsgOffsetWriteInline       = "offset write to inline small file is not supported yet"
 	ErrMsgPartialWriteRemoteOnly  = "append or offset write to a remote-only entry is not supported; cache it first"
+	ErrMsgPartialWriteEncrypted   = "append or offset write to an S3 encrypted object is not supported"
 	// Prefix of the error for a malformed or disallowed ?offset.
 	ErrMsgInvalidOffset = "invalid 'offset'"
 	// Prefix of the error for a saveInside body over the inline size bound.

@@ -2860,7 +2860,8 @@ func scopeAppendChunkTotalFits(offset int64, chunks []*filer_pb.FileChunk) error
 // AppendToEntry only accepts chunk references. It cannot safely combine them
 // with inline bytes or a remote-only object: the reader would prefer the
 // inline bytes or place the new chunk at offset zero and hide the remote
-// object. Callers can promote or cache those representations first.
+// object. Callers can promote or cache those representations first. Nor can
+// the filer encrypt them for an object that the S3 gateway encrypted.
 func checkAppendStoredRepresentation(entry *filer.Entry, chunks []*filer_pb.FileChunk) error {
 	if len(chunks) == 0 {
 		return nil
@@ -2870,6 +2871,9 @@ func checkAppendStoredRepresentation(entry *filer.Entry, chunks []*filer_pb.File
 	}
 	if entry.IsInRemoteOnly() {
 		return status.Error(codes.FailedPrecondition, "filer: cannot append chunks to a remote-only entry")
+	}
+	if entry.ToProtoEntry().SSEType() != filer_pb.SSEType_NONE {
+		return status.Error(codes.FailedPrecondition, "filer: cannot append chunks to an S3 encrypted object")
 	}
 	return nil
 }
