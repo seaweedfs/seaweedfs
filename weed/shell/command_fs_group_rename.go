@@ -37,6 +37,10 @@ func (c *commandFsGroupRename) Help() string {
 	files without the locks and events of the other. To undo it before the restart,
 	use -to with the current name.
 
+	The names of the buckets stay with the old name of the group, and S3 gateways of
+	other groups look for the buckets there. After the restart, pass them on with
+	s3.bucket.names -claimFrom=<the old name> -apply, in a shell of the new one.
+
 	Path-specific stores have no group. They are neither checked nor changed.
 
 	Existing volumes keep their collections, while the group's new writes go to
