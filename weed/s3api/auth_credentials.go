@@ -127,9 +127,9 @@ type IdentityAccessManagement struct {
 	// file as the full set of its own identities, so this is the set it may revoke
 	fileIdentityNames map[string]bool
 
-	// staticPolicyNames tracks policy names loaded from the static config file
-	// so full-state reconciliation does not drop them
-	staticPolicyNames map[string]bool
+	// filePolicies are the policies of the static config file, by name. Full-state
+	// reconciliation keeps them, and a reload of the file drops those it no longer has.
+	filePolicies map[string]*iam_pb.Policy
 
 	// reloadCh coalesces failed-reload retries handled by reloadRetryLoop
 	reloadCh chan struct{}
@@ -567,12 +567,6 @@ func (iam *IdentityAccessManagement) markStaticIdentities(config *iam_pb.S3ApiCo
 	iam.fileIdentityNames = fileNames
 	iam.staticIdentityNames = staticNames
 
-	if iam.staticPolicyNames == nil {
-		iam.staticPolicyNames = make(map[string]bool)
-	}
-	for _, policy := range config.Policies {
-		iam.staticPolicyNames[policy.Name] = true
-	}
 	for _, identity := range iam.identities {
 		if iam.staticIdentityNames[identity.Name] {
 			identity.IsStatic = true
@@ -1139,10 +1133,6 @@ func (iam *IdentityAccessManagement) MergeS3ApiConfiguration(config *iam_pb.S3Ap
 	for k, v := range iam.fileIdentityNames {
 		fileNames[k] = v
 	}
-	staticPolicies := make(map[string]bool)
-	for k, v := range iam.staticPolicyNames {
-		staticPolicies[k] = v
-	}
 	iam.m.RUnlock()
 
 	// Process accounts from dynamic config (can add new accounts)
@@ -1357,6 +1347,21 @@ func (iam *IdentityAccessManagement) MergeS3ApiConfiguration(config *iam_pb.S3Ap
 	for _, policy := range config.Policies {
 		iam.policies[policy.Name] = policy
 	}
+	filePolicyDropped := false
+	if fromStaticFile {
+		filePolicies := make(map[string]*iam_pb.Policy, len(config.Policies))
+		for _, policy := range config.Policies {
+			filePolicies[policy.Name] = policy
+		}
+		for name, policy := range iam.filePolicies {
+			// Another document under that name came from the store.
+			if filePolicies[name] == nil && iam.policies[name] == policy {
+				delete(iam.policies, name)
+				filePolicyDropped = true
+			}
+		}
+		iam.filePolicies = filePolicies
+	}
 	// full snapshot: drop dynamic policies the store no longer has
 	if isFullState {
 		presentPolicies := make(map[string]bool, len(config.Policies))
@@ -1364,7 +1369,7 @@ func (iam *IdentityAccessManagement) MergeS3ApiConfiguration(config *iam_pb.S3Ap
 			presentPolicies[policy.Name] = true
 		}
 		for name := range iam.policies {
-			if !staticPolicies[name] && !presentPolicies[name] {
+			if iam.filePolicies[name] == nil && !presentPolicies[name] {
 				delete(iam.policies, name)
 			}
 		}
@@ -1396,6 +1401,10 @@ func (iam *IdentityAccessManagement) MergeS3ApiConfiguration(config *iam_pb.S3Ap
 	authJustEnabled := iam.updateAuthenticationState(len(identities))
 	iam.m.Unlock()
 
+	if filePolicyDropped {
+		// The store can have a policy that the one of the file had replaced.
+		iam.scheduleReload("the policies of the config file")
+	}
 	if authJustEnabled {
 		glog.V(1).Infof("S3 authentication enabled because credentials were added dynamically")
 	}
