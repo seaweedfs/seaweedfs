@@ -181,7 +181,7 @@ Walker fires update `Cursor.LastWalkedNs` so the next pass's throttle has a fres
 
 ## Delete failure handling
 
-Cursor advance is gated on success. The cursor only moves past events whose matches all returned `DONE`, `NOOP_RESOLVED`, or `SKIPPED_OBJECT_LOCK`. `RETRY_LATER` and `BLOCKED` are about one object: the cursor stays before its event, the events after it are still dispatched. A transport error after in-run retries is about the connection: it halts the shard's drain.
+Cursor advance is gated on success. The cursor only moves past events whose matches all returned `DONE`, `NOOP_RESOLVED`, or `SKIPPED_OBJECT_LOCK`. `RETRY_LATER` and `BLOCKED` are about one object: the cursor stays before its event, the events after it are still dispatched. A transport error after in-run retries is about the connection: it halts the shard's drain. So does a third delete in a row that timed out; one or two are taken for slow objects, like `RETRY_LATER`.
 
 - **The cursor waits, the other objects do not.** Tomorrow's run resumes at the same cursor. Loud (operator sees stuck cursor in metrics) and idempotent (identity-CAS makes redundant deletes no-ops).
 - **Walks pass such an object too** and complete, and then report it, so the pass still counts as failed. A steady walk tries it again when it is due next. A recovery walk runs again in the next pass, as the replay may not reach back to the object. A failed steady walk does not hold up the drain.

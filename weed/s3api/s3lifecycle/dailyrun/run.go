@@ -101,6 +101,8 @@ type Config struct {
 	// nil -> no per-pass summary. Share it with the walker's
 	// WalkBuckets and WalkerDispatcher to cover both paths.
 	Stats *RunStats
+
+	timeouts *timeoutRun // of the shard's replay
 }
 
 // Above the filer's 15m maxGapStall, so a subscriber parked on a gap is
@@ -681,6 +683,7 @@ func runShard(ctx context.Context, cfg Config, snap *engine.Snapshot, runNow tim
 	// Walk-bound rules are never due inside the retention window; keep them
 	// out of the drain so their matches don't pin the cursor.
 	replayView := snap.ReplayView(retentionWindow)
+	cfg.timeouts = &timeoutRun{}
 	lastOK, halted, drainErr := drainShardEvents(ctx, cfg, runNow, shardID, replayView, startTsNs, events)
 	if halted {
 		cfg.Stats.shardHalted()
@@ -833,6 +836,7 @@ func processMatches(ctx context.Context, cfg Config, runNow time.Time, ev *reade
 			m.Key.ActionKind = s3lifecycle.ActionKindExpiredDeleteMarker
 		}
 		resp, dispatchErr := dispatchWithRetry(ctx, cfg.Client, cfg.Limiter, m, cfg.DeleteTimeout)
+		passes := cfg.timeouts.passes(dispatchErr)
 		if dispatchErr != nil {
 			glog.V(1).Infof("daily_run: transport error on %s/%s %s: %v",
 				m.Bucket, m.ObjectKey, m.Key.ActionKind, dispatchErr)
@@ -840,6 +844,10 @@ func processMatches(ctx context.Context, cfg Config, runNow time.Time, ev *reade
 			// (dispatcher/dispatcher.go) so transport failures
 			// aggregate under one outcome key across paths.
 			countDispatch(cfg.Stats, m.Bucket, m.Key.ActionKind.String(), "RPC_ERROR")
+			if passes {
+				halted = true
+				continue
+			}
 			return skippedAny, true, fmt.Errorf("%s/%s %s: %w", m.Bucket, m.ObjectKey, m.Key.ActionKind, dispatchErr)
 		}
 		countDispatch(cfg.Stats, m.Bucket, m.Key.ActionKind.String(), resp.Outcome.String())
