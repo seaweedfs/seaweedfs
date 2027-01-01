@@ -101,19 +101,25 @@ func (s3a *S3ApiServer) hasVersionFileShape(object string) bool {
 	return strings.HasSuffix(path.Dir(key), s3_constants.VersionsFolder) && strings.HasPrefix(path.Base(key), s3a.getVersionFileName(""))
 }
 
+// hasVersionFileName reports whether a version of another key can have object as its
+// path: it is named after a generated id, or after the null delete marker.
+func (s3a *S3ApiServer) hasVersionFileName(object string) bool {
+	marker := map[string][]byte{s3_constants.ExtDeleteMarkerKey: []byte("true")}
+	return s3a.hasVersionFileShape(object) && s3lifecycle.VersionIDOfFile(path.Base(object), marker) != ""
+}
+
 // markNotVersion gives an object whose key has the name of another key's version the
 // id of an object stored without versioning. Without an id the name would count once
-// versioning is enabled (see s3lifecycle.VersionIDOfFile). It reports a change.
-func (s3a *S3ApiServer) markNotVersion(object string, entry *filer_pb.Entry) bool {
+// versioning is enabled (see s3lifecycle.VersionIDOfFile).
+func (s3a *S3ApiServer) markNotVersion(object string, entry *filer_pb.Entry) {
 	if len(entry.Extended[s3_constants.ExtVersionIdKey]) > 0 || !s3a.hasVersionFileShape(object) ||
 		s3lifecycle.VersionIDOfFile(path.Base(object), entry.Extended) == "" {
-		return false
+		return
 	}
 	if entry.Extended == nil {
 		entry.Extended = make(map[string][]byte)
 	}
 	entry.Extended[s3_constants.ExtVersionIdKey] = []byte("null")
-	return true
 }
 
 // authorizeAnonymousObjectRead evaluates policies and ACLs against the same

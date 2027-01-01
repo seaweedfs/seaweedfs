@@ -1,12 +1,10 @@
 package s3api
 
 import (
-	"context"
 	"encoding/xml"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path"
 	"strings"
 	"testing"
 
@@ -257,40 +255,5 @@ func TestRenameFailsWhenTheTypeCannotBeKept(t *testing.T) {
 		assert.Contains(t, filer.entries, "/buckets/b/src")
 		assert.NotContains(t, filer.entries, "/buckets/b/page.html")
 		assert.Equal(t, http.StatusOK, rename("page").Code)
-	}
-}
-
-// readOnlyRenameFiler refuses to create an entry or to move one.
-type readOnlyRenameFiler struct{ *stampingFiler }
-
-func (f *readOnlyRenameFiler) AtomicRenameEntry(_ context.Context, req *filer_pb.AtomicRenameEntryRequest) (*filer_pb.AtomicRenameEntryResponse, error) {
-	return nil, status.Errorf(codes.FailedPrecondition, "%s/%s: %v", req.NewDirectory, req.NewName, filer_pb.ErrReadOnly)
-}
-
-// A rename that is refused leaves the object as it was, also when its new name needs
-// another version id than the old one can have.
-func TestRefusedRenameKeepsTheVersionId(t *testing.T) {
-	const named = "k.versions/v_400000000000000100000000000000ab"
-	for _, tc := range []struct{ from, stamped, to string }{
-		{"k.versions/v_null", "", named},
-		{named, "null", "k.versions/v_null"},
-	} {
-		filer := newStampingFiler(t)
-		filer.apply, filer.respError, filer.respCode = false, "read only", filer_pb.FilerError_READ_ONLY
-		s3a := newPutTestServer(t, startFakeFiler(t, &readOnlyRenameFiler{filer}))
-		src := &filer_pb.Entry{Name: path.Base(tc.from), Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{}}
-		if tc.stamped != "" {
-			src.Extended[s3_constants.ExtVersionIdKey] = []byte(tc.stamped)
-		}
-		filer.entries["/buckets/b/"+tc.from] = src
-		r := objectRequest(http.MethodPut, tc.to, "renameObject", "")
-		r.Header.Set(s3_constants.AmzRenameSource, tc.from)
-		r.Header.Set(s3_constants.AmzClientToken, "token")
-		w := httptest.NewRecorder()
-		s3a.RenameObjectHandler(w, r)
-		assert.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
-		assert.NotContains(t, filer.entries, "/buckets/b/"+tc.to)
-		assert.Equal(t, tc.stamped, string(filer.entries["/buckets/b/"+tc.from].Extended[s3_constants.ExtVersionIdKey]))
-		assert.Empty(t, filer.updateConds)
 	}
 }

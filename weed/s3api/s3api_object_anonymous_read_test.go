@@ -483,7 +483,7 @@ func TestMarkNotVersion(t *testing.T) {
 		if tc.stamped != "" {
 			entry.Extended = map[string][]byte{s3_constants.ExtVersionIdKey: []byte(tc.stamped)}
 		}
-		require.Equal(t, tc.want != tc.stamped, s3a.markNotVersion(tc.key, entry), tc.key)
+		s3a.markNotVersion(tc.key, entry)
 		require.Equal(t, tc.want, string(entry.Extended[s3_constants.ExtVersionIdKey]), tc.key)
 	}
 }

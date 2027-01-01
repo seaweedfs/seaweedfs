@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"path"
 	"testing"
 	"time"
 
@@ -398,61 +397,79 @@ func TestRenameKeyHoldingNestedKeysFailedCreate(t *testing.T) {
 	}
 }
 
-// The source of a rename that writes the destination anew is only removed as it was
+// The object keeps its version id when it is renamed, so it does not get a name that
+// version files have.
+func TestRenameToTheNameOfAVersionFile(t *testing.T) {
+	const named = "k.versions/v_400000000000000100000000000000ab"
+	for to, want := range map[string]int{
+		named:                  http.StatusForbidden,
+		"k.versions/v_null":    http.StatusForbidden,
+		"k.versions/v_literal": http.StatusOK,
+		"k.versions/x":         http.StatusOK,
+		"k/v_null":             http.StatusOK,
+	} {
+		filer := newStampingFiler(t)
+		s3a := newPutTestServer(t, startFakeFiler(t, filer))
+		filer.entries["/buckets/b/src"] = &filer_pb.Entry{Name: "src", Attributes: &filer_pb.FuseAttributes{}}
+		require.Equal(t, want, renameObject(s3a, "src", to), to)
+		require.Equal(t, want == http.StatusOK, filer.entries["/buckets/b/"+to] != nil, to)
+		require.Equal(t, want == http.StatusOK, filer.entries["/buckets/b/src"] == nil, to)
+	}
+}
+
+func renameObject(s3a *S3ApiServer, from, to string) int {
+	r := objectRequest(http.MethodPut, to, "renameObject", "")
+	r.Header.Set(s3_constants.AmzRenameSource, from)
+	r.Header.Set(s3_constants.AmzClientToken, "token")
+	w := httptest.NewRecorder()
+	s3a.RenameObjectHandler(w, r)
+	return w.Code
+}
+
+// The source of a rename that other keys are in the way of is only removed as it was
 // copied. What is written to it meanwhile stays, and the next rename moves that.
 func TestRenameKeepsASourceWrittenMeanwhile(t *testing.T) {
 	util_http.InitGlobalHttpClient()
-	for _, tc := range []struct {
-		name, from, to string
-		nested         bool
-		gone           bool
-	}{
-		{name: "named like versions", from: "k.versions/v_null", to: "k.versions/v_400000000000000100000000000000ab"},
-		{name: "nested keys", from: "src", to: "dst", nested: true},
-		{name: "deleted meanwhile", from: "k.versions/v_null", to: "k.versions/v_400000000000000100000000000000ab", gone: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			filer := newStampingFiler(t)
-			s3a := newPutTestServer(t, startFakeFiler(t, filer))
-			from, to := "/buckets/b/"+tc.from, "/buckets/b/"+tc.to
-			object := func(content string) *filer_pb.Entry {
-				return &filer_pb.Entry{Name: path.Base(tc.from), IsDirectory: tc.nested, Attributes: &filer_pb.FuseAttributes{FileSize: uint64(len(content))},
-					Content: []byte(content), Extended: map[string][]byte{s3_constants.ExtETagKey: []byte(content)}}
-			}
-			newer := object("newer")
-			filer.entries[from] = object("first")
-			if tc.nested {
-				filer.entries[from].MarkPrefixObject()
-				newer.MarkPrefixObject()
-				filer.entries[from+"/x"] = &filer_pb.Entry{Name: "x", Attributes: &filer_pb.FuseAttributes{}}
-			}
-			rename := func() int {
-				r := objectRequest(http.MethodPut, tc.to, "renameObject", "")
-				r.Header.Set(s3_constants.AmzRenameSource, tc.from)
-				r.Header.Set(s3_constants.AmzClientToken, "token")
-				w := httptest.NewRecorder()
-				s3a.RenameObjectHandler(w, r)
-				return w.Code
-			}
-
-			filer.beforeCreate = func() {
-				filer.beforeCreate = nil
-				if filer.entries[from] = newer; tc.gone {
-					delete(filer.entries, from)
+	const from, to = "/buckets/b/src", "/buckets/b/dst"
+	for _, belowSource := range []bool{true, false} {
+		for _, gone := range []bool{true, false} {
+			t.Run(fmt.Sprintf("belowSource=%v gone=%v", belowSource, gone), func(t *testing.T) {
+				filer := newStampingFiler(t)
+				s3a := newPutTestServer(t, startFakeFiler(t, filer))
+				object := func(content string) *filer_pb.Entry {
+					entry := &filer_pb.Entry{Name: "src", IsDirectory: belowSource, Attributes: &filer_pb.FuseAttributes{FileSize: uint64(len(content))},
+						Content: []byte(content), Extended: map[string][]byte{s3_constants.ExtETagKey: []byte(content)}}
+					if belowSource {
+						entry.MarkPrefixObject()
+					}
+					return entry
 				}
-			}
-			if tc.gone {
-				require.Equal(t, http.StatusOK, rename())
-				require.Equal(t, "first", string(filer.entries[to].Content))
-				return
-			}
-			require.Equal(t, http.StatusConflict, rename())
-			require.Equal(t, "newer", string(filer.entries[from].GetContent()))
-			require.Equal(t, http.StatusOK, rename())
-			require.Equal(t, "newer", string(filer.entries[to].Content))
-			require.False(t, filer.entries[from].IsPrefixObject())
-			require.Equal(t, tc.nested, filer.entries[from] != nil)
-		})
+				filer.entries[from] = object("first")
+				if belowSource {
+					filer.entries[from+"/x"] = &filer_pb.Entry{Name: "x", Attributes: &filer_pb.FuseAttributes{}}
+				} else {
+					filer.entries[to] = &filer_pb.Entry{Name: "dst", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}
+					filer.entries[to+"/x"] = &filer_pb.Entry{Name: "x", Attributes: &filer_pb.FuseAttributes{}}
+				}
+				filer.beforeCreate = func() {
+					filer.beforeCreate = nil
+					if filer.entries[from] = object("newer"); gone {
+						delete(filer.entries, from)
+					}
+				}
+				if gone {
+					require.Equal(t, http.StatusOK, renameObject(s3a, "src", "dst"))
+					require.Equal(t, "first", string(filer.entries[to].Content))
+					return
+				}
+				require.Equal(t, http.StatusConflict, renameObject(s3a, "src", "dst"))
+				require.Equal(t, "newer", string(filer.entries[from].GetContent()))
+				require.Equal(t, http.StatusOK, renameObject(s3a, "src", "dst"))
+				require.Equal(t, "newer", string(filer.entries[to].Content))
+				require.Empty(t, filer.entries[from].GetContent())
+				require.Equal(t, belowSource, filer.entries[from] != nil)
+			})
+		}
 	}
 }
 

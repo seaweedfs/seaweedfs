@@ -84,7 +84,12 @@ func TestKeyNamedLikeAVersionIsNotOne(t *testing.T) {
 			const key = "k.versions/v_400000000000000100000000000000ab"
 			_, err := putKey(client, bucket, "src", "other key")
 			require.NoError(t, err)
-			require.NoError(t, write(client, bucket, key, "other key"))
+			err = write(client, bucket, key, "other key")
+			if name == "rename" {
+				assertAccessDenied(t, err, name) // the object would keep its version id
+				return
+			}
+			require.NoError(t, err)
 			enableVersioning(t, client, bucket)
 
 			_, err = readKey(client, bucket, "k")
@@ -98,26 +103,6 @@ func TestKeyNamedLikeAVersionIsNotOne(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, "other key", body)
 		})
-	}
-}
-
-func TestRenameBetweenKeysNamedLikeVersions(t *testing.T) {
-	client := getS3Client(t)
-	bucket := getNewBucketName()
-	createBucket(t, client, bucket)
-	defer deleteBucket(t, client, bucket)
-
-	keys := []string{"k.versions/v_null", "k.versions/v_400000000000000100000000000000ab", "l.versions/v_null", "plain"}
-	_, err := putKey(client, bucket, keys[0], "x")
-	require.NoError(t, err)
-	for i, key := range keys[1:] {
-		_, err := client.RenameObject(context.TODO(), &s3.RenameObjectInput{Bucket: &bucket, Key: &key, RenameSource: &keys[i]})
-		require.NoError(t, err, key)
-		body, err := readKey(client, bucket, key)
-		require.NoError(t, err, key)
-		assert.Equal(t, "x", body, key)
-		_, err = readKey(client, bucket, keys[i])
-		require.Error(t, err, keys[i])
 	}
 }
 

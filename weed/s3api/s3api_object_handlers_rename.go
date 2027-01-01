@@ -66,6 +66,11 @@ func (s3a *S3ApiServer) RenameObjectHandler(w http.ResponseWriter, r *http.Reque
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
+	// The object keeps its version id, or the lack of one, which does not fit such a name.
+	if s3a.hasVersionFileName(dstObject) {
+		s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
+		return
+	}
 	// A trailing slash names a directory, and renaming one would move a whole
 	// subtree rather than an object.
 	if strings.HasSuffix(dstObject, "/") {
@@ -151,13 +156,12 @@ func (s3a *S3ApiServer) RenameObjectHandler(w http.ResponseWriter, r *http.Reque
 
 		// AtomicRenameEntry moves a directory by moving everything under it, and the keys
 		// nested under either end of this rename are not part of what is being renamed.
-		writeAnew := srcIsPrefixObject || (dstEntry != nil && dstEntry.IsDirectory)
-		stored := cloneProtoEntry(read)
-		writeAnew = s3a.renameChangesVersionId(srcObject, dstObject, entry) || writeAnew
-		if !writeAnew {
-			stored = nil
+		keyHoldsNestedKeys := srcIsPrefixObject || (dstEntry != nil && dstEntry.IsDirectory)
+		var stored *filer_pb.Entry
+		if keyHoldsNestedKeys {
+			stored = cloneProtoEntry(read)
 		}
-		if errCode := s3a.stampRenameSource(bucket, srcObject, dstObject, entry, clientToken, renameSource, writeAnew); errCode != s3err.ErrNone {
+		if errCode := s3a.stampRenameSource(bucket, srcObject, dstObject, entry, clientToken, renameSource, keyHoldsNestedKeys); errCode != s3err.ErrNone {
 			return errCode
 		}
 		errCode = s3a.renameObjectEntry(r.Context(), bucket, srcObject, dstObject, entry, stored)
@@ -393,36 +397,19 @@ func keepRenamedContentType(srcEntry *filer_pb.Entry, dstObject string) bool {
 	return true
 }
 
-// renameChangesVersionId reports that the object cannot have the version id which its new
-// name needs, if any, under its old name: there it would read as a version file of another
-// key. The move then writes the destination anew, and the source stays as it is until that
-// is stored. An id that does the same under the new name is removed from srcEntry.
-func (s3a *S3ApiServer) renameChangesVersionId(srcObject, dstObject string, srcEntry *filer_pb.Entry) bool {
-	if !s3a.hasVersionFileShape(dstObject) {
-		return false
-	}
-	if s3a.isVersionFileKey(dstObject, srcEntry.Extended) {
-		delete(srcEntry.Extended, s3_constants.ExtVersionIdKey)
-		return true
-	}
-	marked := cloneProtoEntry(srcEntry)
-	return s3a.markNotVersion(dstObject, marked) && s3a.isVersionFileKey(srcObject, marked.Extended)
-}
-
-// stampRenameSource records the client token, if any, a type that the new name would
-// change, and that the object is no version of another key (see markNotVersion), on the
-// object about to be moved, so that the move carries them to the destination.
+// stampRenameSource records the client token, if any, and a type that the new name
+// would change on the object about to be moved, so that the move carries them to the
+// destination.
 //
 // They go on before the move rather than after it: a move that commits and then
 // loses them is exactly the failure to avoid, while on a move that never happened
 // they change nothing for the source. Failing to record a token costs this rename its
 // idempotency and nothing else, so the move goes ahead; without its type, the object
-// could be served as a page, and without the mark as another key, so the rename fails.
-func (s3a *S3ApiServer) stampRenameSource(bucket, srcObject, dstObject string, srcEntry *filer_pb.Entry, clientToken, renameSource string, writeAnew bool) s3err.ErrorCode {
+// could be served as a page, so the rename fails.
+func (s3a *S3ApiServer) stampRenameSource(bucket, srcObject, dstObject string, srcEntry *filer_pb.Entry, clientToken, renameSource string, keyHoldsNestedKeys bool) s3err.ErrorCode {
 	current := cloneProtoEntry(srcEntry)
 
-	required := keepRenamedContentType(srcEntry, dstObject)
-	required = s3a.markNotVersion(dstObject, srcEntry) || required
+	typeKept := keepRenamedContentType(srcEntry, dstObject)
 	tokenMarked := false
 	if clientToken != "" {
 		if err := markRenameToken(srcEntry, clientToken, renameSource, dstObject); err != nil {
@@ -434,7 +421,7 @@ func (s3a *S3ApiServer) stampRenameSource(bucket, srcObject, dstObject string, s
 
 	// renameKeyHoldingNestedKeys writes the destination out of this entry, so both
 	// reach it without a write of their own.
-	if writeAnew || !required && !tokenMarked {
+	if keyHoldsNestedKeys || !typeKept && !tokenMarked {
 		return s3err.ErrNone
 	}
 
@@ -454,8 +441,8 @@ func (s3a *S3ApiServer) stampRenameSource(bucket, srcObject, dstObject string, s
 	if err == nil {
 		return s3err.ErrNone
 	}
-	glog.Warningf("RenameObject %s: record token, type or version id on %s: %v", bucket, srcObject, err)
-	if !required {
+	glog.Warningf("RenameObject %s: record token or type on %s: %v", bucket, srcObject, err)
+	if !typeKept {
 		return s3err.ErrNone
 	}
 	switch status.Code(err) {
@@ -541,8 +528,7 @@ func (s3a *S3ApiServer) renameObjectEntry(ctx context.Context, bucket, srcObject
 }
 
 // renameKeyHoldingNestedKeys moves an object when either key of the rename is one
-// other keys are nested under, or when it changes the version id of the object (see
-// renameChangesVersionId). A key with nested keys is stored on the directory those keys live
+// other keys are nested under. Such a key is stored on the directory those keys live
 // in, which has to stay where it is, so the object's own data is written at the
 // destination and then stripped off the source key - the entry survives as the plain
 // directory it also is. Routed writes do not take the object write lock, so the source
