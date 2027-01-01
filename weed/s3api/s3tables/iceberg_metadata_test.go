@@ -38,15 +38,14 @@ func TestCheckMetadataNesting(t *testing.T) {
 		doc     string
 		refused bool
 	}{
-		"empty":                      {"", false},
-		"flat":                       {structOf(columns(20000)), false},
-		"flat with a long name":      {structOf(columns(20000) + "," + field(long, `"int"`)), false},
-		"many columns in ten levels": {below(10, "customer_address", columns(10000)), false},
-		"two hundred levels":         {below(200, "customer_address", columns(10)), false},
-		"below a long name":          {below(1, long, columns(300)), true},
-		"below a list of long name":  {structOf(field(long, `{"type":"list","element-id":2,"element-required":false,"element":`+structOf(columns(300))+`}`)), true},
-		"below an escaped name": {strings.NewReplacer(`"name":"`+long, `"\u006eame":"`+long).Replace(
-			below(1, long, columns(300))), true},
+		"empty":                       {"", false},
+		"flat":                        {structOf(columns(20000)), false},
+		"flat with a long name":       {structOf(columns(20000) + "," + field(long, `"int"`)), false},
+		"many columns in ten levels":  {below(10, "customer_address", columns(10000)), false},
+		"two hundred levels":          {below(200, "customer_address", columns(10)), false},
+		"below a long name":           {below(1, long, columns(300)), true},
+		"below a list of long name":   {structOf(field(long, `{"type":"list","element-id":2,"element-required":false,"element":`+structOf(columns(300))+`}`)), true},
+		"below an escaped name":       {strings.Replace(below(1, long, columns(300)), `"name"`, `"\u006eame"`, 1), true},
 		"below a name after the type": {`{"type":` + structOf(columns(300)) + `,"NAME":"` + long + `"}`, true},
 		"very deep":                   {below(3000, "a", columns(1)), true},
 		"only brackets":               {strings.Repeat("[", 1<<20), true},
