@@ -723,7 +723,7 @@ func (e *EmbeddedIamApi) listRoleTags(ctx context.Context, mgr *integration.IAMM
 		return nil, iamErr
 	}
 	resp := &iamlib.ListRoleTagsResponse{}
-	resp.ListRoleTagsResult.Tags = userTags(role.Tags)
+	resp.ListRoleTagsResult.Tags = sortedTags(role.Tags)
 	return resp, nil
 }
 

@@ -1956,6 +1956,14 @@ func userTags(stored []*iam_pb.UserTag) []*iamTag {
 	return tags
 }
 
+// sortedTags is userTags for the actions that list tags, which AWS documents as sorted
+// by key. GetUser and GetRole return them as they were added.
+func sortedTags(stored []*iam_pb.UserTag) []*iamTag {
+	tags := userTags(stored)
+	slices.SortFunc(tags, func(a, b *iamTag) int { return strings.Compare(a.Key, b.Key) })
+	return tags
+}
+
 // ListUserTags returns the tags attached to an IAM user.
 // https://docs.aws.amazon.com/IAM/latest/APIReference/API_ListUserTags.html
 // Pagination is not implemented: tag counts are bounded by MaxUserTags so the
@@ -1970,7 +1978,7 @@ func (e *EmbeddedIamApi) ListUserTags(s3cfg *iam_pb.S3ApiConfiguration, values u
 		if ident.Name != userName {
 			continue
 		}
-		resp.ListUserTagsResult.Tags = userTags(ident.Tags)
+		resp.ListUserTagsResult.Tags = sortedTags(ident.Tags)
 		resp.ListUserTagsResult.IsTruncated = false
 		return resp, nil
 	}

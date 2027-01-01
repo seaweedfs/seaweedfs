@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 
@@ -494,24 +495,25 @@ func TestRoleTags(t *testing.T) {
 		return resp
 	}
 	tag := func(key, value string) *iamlib.IAMTag { return &iamlib.IAMTag{Key: key, Value: value} }
-	listed := func() []*iamlib.IAMTag {
+	// The list is sorted by key. GetRole has the order in which the tags were added.
+	expect := func(tags ...*iamlib.IAMTag) {
 		t.Helper()
-		tags := do(actionListRoleTags).(*iamlib.ListRoleTagsResponse).ListRoleTagsResult.Tags
 		assert.Equal(t, tags, do(actionGetRole).(*iamlib.GetRoleResponse).GetRoleResult.Role.Tags)
-		return tags
+		slices.SortFunc(tags, func(a, b *iamlib.IAMTag) int { return strings.Compare(a.Key, b.Key) })
+		assert.Equal(t, tags, do(actionListRoleTags).(*iamlib.ListRoleTagsResponse).ListRoleTagsResult.Tags)
 	}
 
 	created := do(actionCreateRole, "AssumeRolePolicyDocument", spiffeTrustPolicy,
 		"Tags.member.1.Key", "team", "Tags.member.1.Value", "a b", "Tags.member.2.Key", "env", "Tags.member.2.Value", "")
 	assert.Equal(t, []*iamlib.IAMTag{tag("team", "a b"), tag("env", "")}, created.(*iamlib.CreateRoleResponse).CreateRoleResult.Role.Tags)
-	assert.Equal(t, []*iamlib.IAMTag{tag("team", "a b"), tag("env", "")}, listed())
+	expect(tag("team", "a b"), tag("env", ""))
 
 	do(actionTagRole, "Tags.member.1.Key", "env", "Tags.member.1.Value", "prod", "Tags.member.2.Key", "owner", "Tags.member.2.Value", "x")
 	do(actionUpdateAssumeRolePolicy, "PolicyDocument", spiffeTrustPolicy)
-	assert.Equal(t, []*iamlib.IAMTag{tag("team", "a b"), tag("env", "prod"), tag("owner", "x")}, listed())
+	expect(tag("team", "a b"), tag("env", "prod"), tag("owner", "x"))
 
 	do(actionUntagRole, "TagKeys.member.1", "team", "TagKeys.member.2", "not there")
-	assert.Equal(t, []*iamlib.IAMTag{tag("env", "prod"), tag("owner", "x")}, listed())
+	expect(tag("env", "prod"), tag("owner", "x"))
 
 	roles := do(actionListRoles).(*iamlib.ListRolesResponse).ListRolesResult.Roles
 	require.Len(t, roles, 1)
