@@ -337,20 +337,7 @@ func buildIAMRequestContext(r *http.Request, claims map[string]interface{}, requ
 	if referer := r.Header.Get("Referer"); referer != "" {
 		ctx["referer"] = referer
 	}
-	for k, v := range claims {
-		if name, prefixed := strings.CutPrefix(k, "jwt:"); prefixed {
-			// It does not stand in for the claim of that name.
-			if _, exists := claims[name]; !exists {
-				ctx[k] = v
-			}
-			continue
-		}
-		// A claim may not stand in for a key the request or catalog lacks.
-		if _, exists := ctx[k]; !exists && !policy_engine.ServerConditionKey(k) {
-			ctx[k] = v
-		}
-		ctx["jwt:"+k] = v
-	}
+	policy_engine.AddIdentityClaims(ctx, claims)
 	if len(ctx) == 0 {
 		return nil
 	}

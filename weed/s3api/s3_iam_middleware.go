@@ -227,7 +227,7 @@ func (s3iam *S3IAMIntegration) AuthorizeAction(ctx context.Context, identity *IA
 
 	// Build resource ARN for the S3 operation
 
-	addIdentityClaims(requestContext, identity.Claims)
+	policy_engine.AddIdentityClaims(requestContext, identity.Claims)
 
 	// Determine the specific S3 action based on the HTTP request details. The
 	// prefix promoted into objectKey is not part of the URL; resolve against
@@ -359,30 +359,6 @@ func buildS3ResourceArn(bucket string, objectKey string) string {
 	objectKey = strings.TrimPrefix(objectKey, "/")
 
 	return "arn:aws:s3:::" + bucket + "/" + objectKey
-}
-
-// addIdentityClaims adds identity claims to requestContext for policy
-// variables and conditions, without overwriting request-derived keys.
-func addIdentityClaims(requestContext map[string]interface{}, claims map[string]interface{}) {
-	for k, v := range claims {
-		// A claim that is itself named jwt:<claim> does not stand in for that claim.
-		if name, prefixed := strings.CutPrefix(k, "jwt:"); prefixed {
-			if _, exists := claims[name]; exists {
-				continue
-			}
-		}
-		if _, exists := requestContext[k]; !exists && !policy_engine.ServerConditionKey(k) {
-			requestContext[k] = v
-		}
-
-		// An unnamespaced claim (e.g. "email") is also reachable as ${jwt:email}.
-		if !strings.Contains(k, ":") {
-			jwtKey := "jwt:" + k
-			if _, exists := requestContext[jwtKey]; !exists {
-				requestContext[jwtKey] = v
-			}
-		}
-	}
 }
 
 // extractRequestContext extracts request context for policy conditions

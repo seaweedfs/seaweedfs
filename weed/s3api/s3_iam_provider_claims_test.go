@@ -51,6 +51,7 @@ func TestProviderClaimsDoNotSetGatewayContextKeys(t *testing.T) {
 		"own-subject":      {"jwt:sub", "alice"},
 		"own-admin-claim":  {"jwt:is_admin", "true"},
 		"own-prefixed":     {"jwt:team", "blue"},
+		"own-namespaced":   {"jwt:custom:dept", "blue"},
 		"other-subject":    {"jwt:sub", "claimed"},
 		"other-issuer":     {"jwt:iss", "claimed"},
 		"account":          {"aws:PrincipalAccount", "claimed"},
@@ -65,7 +66,7 @@ func TestProviderClaimsDoNotSetGatewayContextKeys(t *testing.T) {
 	claims := jwt.MapClaims{
 		"iss": server.URL, "sub": "alice", "aud": "test-client",
 		"iat": time.Now().Unix(), "exp": time.Now().Add(time.Hour).Unix(),
-		"is_admin": true, "jwt:team": "blue", "principal": "claimed", "referer": "claimed",
+		"is_admin": true, "jwt:team": "blue", "custom:dept": "blue", "jwt:custom:dept": "other", "principal": "claimed", "referer": "claimed",
 	}
 	var statements []policy.Statement
 	for bucket, condition := range conditions {

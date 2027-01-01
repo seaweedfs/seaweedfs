@@ -107,6 +107,22 @@ func ServerConditionKey(key string) bool {
 	return !strings.HasPrefix(lower, "aws:principal") && !strings.HasPrefix(lower, "aws:multifactorauth")
 }
 
+// AddIdentityClaims adds the claims of the caller to the context that its policies are decided on:
+// under their names, unless the key is the server's or has a value, and under jwt:<name>. A claim
+// that is itself named jwt:<name> does not stand in for the claim of that name.
+func AddIdentityClaims(requestContext, claims map[string]interface{}) {
+	for name, value := range claims {
+		if _, exists := requestContext[name]; !exists && !ServerConditionKey(name) {
+			requestContext[name] = value
+		}
+	}
+	for name, value := range claims {
+		if !strings.HasPrefix(name, "jwt:") {
+			requestContext["jwt:"+name] = value
+		}
+	}
+}
+
 // CopySourceKey has the object that a request copies as its value, as bucket/key.
 // CopySourceVersionKey has the version, if the request names one, and CopySourceHeaderKey the
 // header as the client sent it. No header has a slash in its name, so a client cannot set them.
