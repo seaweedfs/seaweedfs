@@ -549,8 +549,9 @@ func (v *Volume) publishWriteRequest(n *needle.Needle, offset uint64, fsync bool
 			}
 		}
 	}
-	if v.lastModifiedTsSeconds < n.LastModified {
-		v.lastModifiedTsSeconds = n.LastModified
+	// The whole volume expires by this clock; n.LastModified is whatever the uploader sent.
+	if appendAtSec := n.AppendAtNs / uint64(time.Second); v.lastModifiedTsSeconds < appendAtSec {
+		v.lastModifiedTsSeconds = appendAtSec
 	}
 	return
 }
