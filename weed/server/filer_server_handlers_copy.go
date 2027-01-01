@@ -149,6 +149,18 @@ func (fs *FilerServer) copy(ctx context.Context, w http.ResponseWriter, r *http.
 		return
 	}
 
+	// A file that is only on the remote has no chunks to copy yet.
+	if srcEntry.IsInRemoteOnly() && len(srcEntry.Content) == 0 {
+		if srcEntry, err = fs.cacheCopySource(ctx, srcPath); err != nil {
+			writeJsonError(w, r, http.StatusServiceUnavailable, err)
+			return
+		}
+		if err = validateCopySourcePreconditions(preconditions, srcEntry); err != nil {
+			writeJsonError(w, r, http.StatusPreconditionFailed, err)
+			return
+		}
+	}
+
 	// The copy is remote-backed when a data-only copy restores the destination's
 	// remote pointer, otherwise when the source carries one. Such an entry never
 	// expires locally, so its cached chunks must not land on a TTL volume either:
@@ -194,6 +206,18 @@ func (fs *FilerServer) copy(ctx context.Context, w http.ResponseWriter, r *http.
 	fs.rememberRecentCopyRequest(preconditions.requestID, copyFingerprint)
 	setCopyResponseHeaders(w, preconditions.requestID)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (fs *FilerServer) cacheCopySource(ctx context.Context, srcPath util.FullPath) (*filer.Entry, error) {
+	dir, name := srcPath.DirAndName()
+	resp, err := fs.CacheRemoteObjectToLocalCluster(ctx, &filer_pb.CacheRemoteObjectToLocalClusterRequest{Directory: dir, Name: name})
+	if err != nil {
+		return nil, fmt.Errorf("cache %s: %w", srcPath, err)
+	}
+	if resp.Entry == nil || resp.Entry.IsInRemoteOnly() {
+		return nil, fmt.Errorf("%s changed while it was cached: %w", srcPath, ErrCacheNotReady)
+	}
+	return filer.FromPbEntry(dir, resp.Entry), nil
 }
 
 // checkCopyDestination reads the destination and reports, with the status to

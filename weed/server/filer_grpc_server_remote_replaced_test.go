@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,11 +15,13 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -86,6 +89,23 @@ func (v *readingVolume) FetchAndWriteNeedle(_ context.Context, req *volume_serve
 	}
 	v.chunks[req.VolumeId] = string(data)
 	return &volume_server_pb.FetchAndWriteNeedleResponse{ETag: "etag"}, nil
+}
+
+func (v *readingVolume) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	fid, err := needle.ParseFileIdFromString(strings.TrimPrefix(r.URL.Path, "/"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if r.Method == http.MethodPut {
+		data, _ := io.ReadAll(r.Body)
+		v.chunks[uint32(fid.VolumeId)] = string(data)
+		w.WriteHeader(http.StatusCreated)
+		return
+	}
+	io.WriteString(w, v.chunks[uint32(fid.VolumeId)])
 }
 
 func (v *readingVolume) content(chunks []*filer_pb.FileChunk) (content string) {
@@ -418,4 +438,31 @@ func TestReadOfAReplacedRemoteObject(t *testing.T) {
 			require.Equal(t, http.StatusServiceUnavailable, recorder.Code, "%s: %s", header, recorder.Body.String())
 		}
 	})
+}
+
+// A copy of a file that is only on the remote used to succeed with the size of
+// the file and nothing in it.
+func TestCopyOfARemoteOnlyFileHasItsContent(t *testing.T) {
+	forget := func() {
+		for _, vid := range []string{"1", "2"} {
+			operation.InvalidateVolumeIdLocationCache(vid)
+		}
+	}
+	for name, query := range map[string]string{"copy": "", "data only": "&overwrite=true&dataOnly=true"} {
+		t.Run(name, func(t *testing.T) {
+			forget()
+			t.Cleanup(forget)
+			volume := &readingVolume{}
+			fs, store, entry := newReplacedObjectServer(t, &replaceableObject{content: "0123456789", version: 1}, volume)
+			store.entries["/copy.bin"] = newFileEntry("/copy.bin", 11)
+			if query == "" {
+				delete(store.entries, "/copy.bin")
+			}
+
+			w := httptest.NewRecorder()
+			fs.PostHandler(w, httptest.NewRequest(http.MethodPost, "/copy.bin?cp.from="+string(entry.FullPath)+query, http.NoBody), 0)
+			require.Equal(t, http.StatusNoContent, w.Code, w.Body.String())
+			require.Equal(t, "0123456789", volume.content(store.entries["/copy.bin"].ToProtoEntry().GetChunks()))
+		})
+	}
 }

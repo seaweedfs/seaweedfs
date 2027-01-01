@@ -514,6 +514,12 @@ func wholeFileServerCopyCandidate(fhIn, fhOut *FileHandle, in *fuse.CopyFileRang
 		return wholeFileServerCopyRequest{}, false
 	}
 
+	// The filer would fetch the whole object first, which can outlast the request.
+	if srcPbEntry.IsInRemoteOnly() {
+		glog.V(4).Infof("server-side copy: skipped (source is only on the remote)")
+		return wholeFileServerCopyRequest{}, false
+	}
+
 	sourceSize := int64(filer.FileSize(srcPbEntry))
 	// go-fuse exposes CopyFileRange's return value as uint32, so the fast path
 	// should only claim copies that can be reported without truncation.

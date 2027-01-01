@@ -66,6 +66,11 @@ func TestWholeFileServerCopyCandidate(t *testing.T) {
 		t.Fatal("server copy would miss unflushed SSE-S3 bytes")
 	}
 	srcHandle.sseStage = nil
+	srcHandle.GetEntry().RemoteEntry = &filer_pb.RemoteEntry{RemoteSize: 5}
+	if _, ok := wholeFileServerCopyCandidate(srcHandle, dstHandle, in); ok {
+		t.Fatal("server copy of a file that is only on the remote")
+	}
+	srcHandle.GetEntry().RemoteEntry = nil
 	if copyRequest.srcPath != srcPath {
 		t.Fatalf("source path = %q, want %q", copyRequest.srcPath, srcPath)
 	}
