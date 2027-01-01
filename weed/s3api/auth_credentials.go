@@ -667,6 +667,9 @@ func (iam *IdentityAccessManagement) reloadRetryLoop() {
 		for {
 			err := iam.LoadS3ApiConfigurationFromCredentialManager()
 			if err == nil {
+				err = iam.storeStaticPolicies()
+			}
+			if err == nil {
 				break
 			}
 			glog.Warningf("retrying IAM reload: %v", err)
@@ -2931,6 +2934,19 @@ func (iam *IdentityAccessManagement) syncRuntimePoliciesToIAMManager(ctx context
 	return manager.SyncRuntimePolicies(ctx, policies, static)
 }
 
+// storeStaticPolicies makes up for a filer that did not answer when the -iam.config file was read.
+func (iam *IdentityAccessManagement) storeStaticPolicies() error {
+	iam.m.RLock()
+	integration := iam.iamIntegration
+	iam.m.RUnlock()
+	if provider, ok := integration.(IAMManagerProvider); ok {
+		if manager := provider.GetIAMManager(); manager != nil {
+			return manager.StoreStaticPolicies(context.Background())
+		}
+	}
+	return nil
+}
+
 // resyncIAMManagerPolicies pushes the current policy set into the advanced IAM
 // manager's engine. SyncRuntimePolicies treats its argument as the full desired
 // state, so callers must not pass snapshots captured earlier: two updates that
@@ -3139,6 +3155,9 @@ func (iam *IdentityAccessManagement) SetIAMIntegration(integration *S3IAMIntegra
 	// covers either startup ordering: if the load won the race the policies are
 	// here to push; if SetIAMIntegration won, the load's own resync runs next.
 	iam.resyncIAMManagerPolicies()
+	if err := iam.storeStaticPolicies(); err != nil {
+		iam.scheduleReload("the policies of the config file are not stored")
+	}
 }
 
 // EnableAuthEnforcement turns on the auth-required mode unconditionally. Use
