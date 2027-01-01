@@ -3,16 +3,17 @@
 GitHub gives this organization a small, shared number of machines. Running every
 suite on every push kept hundreds of jobs waiting, so the tests are split in two.
 
-**Quick set, on every push.** Build, vet and unit tests, the Ceph S3 tests, end-to-end,
-FUSE, code scanning, and the suites that watch only a narrow part of the code. A pull
-request starts the ones whose paths it touches.
+**Quick set, on every push.** The Go unit tests as a 32-bit build, the Ceph S3 tests,
+end-to-end, FUSE, code scanning, and the suites that watch only a narrow part of the
+code. A pull request starts the ones whose paths it touches.
 
 **Full set, with the label `full-ci`.** The broad suites, such as S3 Go, S3 Tables, IAM,
-Rust vectors, Java, EC and vacuum, and the Go build and tests for 32-bit, Windows,
-macOS and FreeBSD. A maintainer adds the label when the pull request is
-ready to merge. The label starts only the suites whose paths the pull request touches.
-While the label is on, every push and every other label you add runs the full set again,
-so add it last and leave it on until the merge.
+Rust vectors, Java, EC and vacuum, and the other Go jobs: vet, the 64-bit unit tests
+with the long tests and the databases, and the builds for Windows, macOS and FreeBSD.
+A maintainer adds the label when the pull request is ready to merge. The label starts
+only the suites whose paths the pull request touches. While the label is on, every push
+and every other label you add runs the full set again, so add it last and leave it on
+until the merge.
 
 Without the label these suites show as skipped. **Skipped means not tested, not passed.**
 

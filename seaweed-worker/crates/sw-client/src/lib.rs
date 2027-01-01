@@ -30,7 +30,8 @@ pub const MAX_READ_BYTES: u64 = 1 << 30; /* 1 GiB */
 
 pub use filer::{
     AssignVolumeOptions, Assignment, EntryExists, EntryPage, FilerClient, FilerConfig, GrpcTls,
-    LogPos, Seek, VolumeLocation, is_entry_exists, is_unavailable, seek_page,
+    LogPos, ObjectLocked, Seek, VolumeLocation, is_entry_exists, is_object_locked, is_unavailable,
+    seek_page,
 };
 pub use location_cache::{DEFAULT_RETAIN_GENERATIONS, LocationCache};
 pub use read::{
