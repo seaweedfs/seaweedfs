@@ -34,9 +34,9 @@ func withParameter(form url.Values, name, value string) url.Values {
 	return form
 }
 
-// A session ends with the key or the session that it was requested with, whatever
-// duration was asked for.
-func TestSessionEndsWithItsCredential(t *testing.T) {
+// A session ends with the key that it was requested with, whatever duration was asked
+// for, and so does the next session of a session.
+func TestSessionEndsWithItsKey(t *testing.T) {
 	h := newUserSessionSTS(t)
 	manager := h.iam.iamIntegration.(IAMManagerProvider).GetIAMManager()
 	require.NoError(t, manager.CreateRole(context.Background(), "", "Reader", &integration.RoleDefinition{
@@ -74,11 +74,17 @@ func TestSessionEndsWithItsCredential(t *testing.T) {
 		assert.True(t, sessionEndOf(t, shorter).Before(keyEnd), "%s: a shorter session keeps its duration", name)
 	}
 
-	// The next session of a session, with a key that has no end of its own.
-	first := requestSession(t, h, sessionDevKey, withParameter(assumeReader, "DurationSeconds", "900"))
-	for name, form := range map[string]url.Values{"named role": assumeReader, "the same role": assumeSelf} {
-		next := requestSession(t, h, first, withParameter(form, "DurationSeconds", "3600"))
-		assert.Equal(t, first.Expiration, next.Expiration, name)
+	for keyName, key := range map[string]STSCredentials{"a key with an end": nightlyKey, "a key without": sessionDevKey} {
+		session := requestSession(t, h, key, withParameter(assumeReader, "DurationSeconds", "900"))
+		for name, form := range map[string]url.Values{"named role": assumeReader, "the same role": assumeSelf} {
+			next := session
+			for range 2 {
+				next = requestSession(t, h, next, withParameter(form, "DurationSeconds", "3600"))
+				end := sessionEndOf(t, next)
+				assert.Equal(t, key == nightlyKey, end.Equal(keyEnd), "%s, %s: ends at %s", keyName, name, end)
+				assert.True(t, end.After(sessionEndOf(t, session)), "%s, %s: a renewed session ends later", keyName, name)
+			}
+		}
 	}
 }
 

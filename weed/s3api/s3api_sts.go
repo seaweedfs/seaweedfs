@@ -163,13 +163,19 @@ func (h *STSHandlers) federationLimit() time.Duration {
 }
 
 // sessionExpiration is the end of a session that starts now. It is not later than
-// that of the key or the session that the request is signed with.
-func sessionExpiration(ctx context.Context, duration time.Duration) time.Time {
-	expiration := time.Now().Add(duration)
-	if expiresAt := s3_constants.CredentialExpirationFromContext(ctx); expiresAt > 0 && expiresAt < expiration.Unix() {
-		return time.Unix(expiresAt, 0)
+// that of the key that the request is signed with, which is returned as well. For a
+// session, that is the key it goes back to: it can get a next one that ends later.
+func sessionExpiration(ctx context.Context, duration time.Duration) (expiration, keyEnd time.Time) {
+	if caller := sts.CallerSession(ctx); caller != nil {
+		keyEnd = caller.KeyExpiresAt
+	} else if expiresAt := s3_constants.CredentialExpirationFromContext(ctx); expiresAt > 0 {
+		keyEnd = time.Unix(expiresAt, 0)
 	}
-	return expiration
+	expiration = time.Now().Add(duration)
+	if !keyEnd.IsZero() && keyEnd.Before(expiration) {
+		expiration = keyEnd
+	}
+	return expiration, keyEnd
 }
 
 // Removed generateSecureCredentials - now using STS service's JWT token generation
@@ -989,14 +995,15 @@ func (h *STSHandlers) handleGetFederationToken(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	expiration := sessionExpiration(r.Context(), duration)
+	expiration, keyEnd := sessionExpiration(r.Context(), duration)
 	federatedUserId := fmt.Sprintf("%s:%s", accountID, name)
 
 	// Create session claims — use the caller's principal ARN as the RoleArn
 	// so that policy evaluation resolves the caller's attached policies
 	claims := sts.NewSTSSessionClaims(sessionId, h.stsService.Config.Issuer, expiration).
 		WithSessionName(name).
-		WithRoleInfo(identity.PrincipalArn, federatedUserId, federatedUserArn)
+		WithRoleInfo(identity.PrincipalArn, federatedUserId, federatedUserArn).
+		WithKeyExpiration(keyEnd)
 	h.bindToAccessKey(claims, cred)
 
 	// Embed the caller's effective policies into the token.
@@ -1153,7 +1160,7 @@ func (h *STSHandlers) prepareSTSCredentials(ctx context.Context, roleArn, princi
 		return STSCredentials{}, nil, fmt.Errorf("failed to generate session ID: %w", err)
 	}
 
-	expiration := sessionExpiration(ctx, duration)
+	expiration, keyEnd := sessionExpiration(ctx, duration)
 
 	// Extract role name from ARN for proper response formatting
 	roleName := utils.ExtractRoleNameFromPrincipal(roleArn)
@@ -1186,7 +1193,8 @@ func (h *STSHandlers) prepareSTSCredentials(ctx context.Context, roleArn, princi
 	claims := sts.NewSTSSessionClaims(sessionId, h.stsService.Config.Issuer, expiration).
 		WithSessionName(roleSessionName).
 		WithRoleInfo(effectiveRoleArn, fmt.Sprintf("%s:%s", roleName, roleSessionName), assumedRoleArn).
-		WithRoleId(roleID)
+		WithRoleId(roleID).
+		WithKeyExpiration(keyEnd)
 
 	// The names of the role's attached policies are for gateways of earlier versions. This
 	// one reads them from the role for each request.

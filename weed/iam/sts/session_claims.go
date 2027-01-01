@@ -132,6 +132,10 @@ type STSSessionClaims struct {
 	// BoundResource is what the session was issued for, as the minting service
 	// writes it. The session ends with it.
 	BoundResource string `json:"bind_res,omitempty"`
+
+	// KeyExpiresAt is when the access key ends that the first of a chain of
+	// sessions was requested with, if it does. No session of the chain is longer.
+	KeyExpiresAt *jwt.NumericDate `json:"key_exp,omitempty"`
 }
 
 // NewSTSSessionClaims creates new STS session claims with all required information
@@ -161,6 +165,10 @@ func (c *STSSessionClaims) ToSessionInfo(credGen *CredentialGenerator) *SessionI
 	var expiresAt time.Time
 	if c.ExpiresAt != nil {
 		expiresAt = c.ExpiresAt.Time
+	}
+	var keyExpiresAt time.Time
+	if c.KeyExpiresAt != nil {
+		keyExpiresAt = c.KeyExpiresAt.Time
 	}
 
 	var credentials *Credentials
@@ -202,6 +210,7 @@ func (c *STSSessionClaims) ToSessionInfo(credGen *CredentialGenerator) *SessionI
 		BoundAccessKeyId:          c.BoundAccessKeyId,
 		BoundAccessKeyFingerprint: c.BoundAccessKeyFingerprint,
 		BoundResource:             c.BoundResource,
+		KeyExpiresAt:              keyExpiresAt,
 		// Provide the Subject (sub) from registered claims
 		Subject:     c.Subject,
 		Credentials: credentials,
@@ -317,6 +326,14 @@ func (c *STSSessionClaims) WithOriginOf(session *SessionInfo) *STSSessionClaims 
 // WithBoundResource binds the session to what it is issued for.
 func (c *STSSessionClaims) WithBoundResource(resource string) *STSSessionClaims {
 	c.BoundResource = resource
+	return c
+}
+
+// WithKeyExpiration records the end of the access key that the session goes back to.
+func (c *STSSessionClaims) WithKeyExpiration(end time.Time) *STSSessionClaims {
+	if !end.IsZero() {
+		c.KeyExpiresAt = jwt.NewNumericDate(end)
+	}
 	return c
 }
 
