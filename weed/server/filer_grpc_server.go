@@ -3108,12 +3108,7 @@ func (fs *FilerServer) AssignVolume(ctx context.Context, req *filer_pb.AssignVol
 	if v := metadata.ValueFromIncomingContext(ctx, filer_pb.PlacementOnlyKey); len(v) == 1 && v[0] == "true" {
 		return &filer_pb.AssignVolumeResponse{Collection: so.Collection, Replication: so.Replication, Fsync: so.Fsync}, nil
 	}
-	assignRequest, altRequest := so.ToAssignRequests(int(req.Count))
-	assignRequest.ExpectedDataSize = req.ExpectedDataSize
-	if altRequest != nil {
-		altRequest.ExpectedDataSize = req.ExpectedDataSize
-	}
-
+	assignRequest, altRequest := fs.assignRequests(ctx, so, req)
 	assignResult, err := fs.filer.Assign(ctx, fs.masterGrpcDialOption(), assignRequest, altRequest)
 	if err != nil {
 		glog.V(3).InfofCtx(ctx, "AssignVolume: %v", err)
@@ -3146,6 +3141,33 @@ func (fs *FilerServer) AssignVolume(ctx context.Context, req *filer_pb.AssignVol
 		})
 	}
 	return resp, nil
+}
+
+// scopedAssignMaxBytes is what one assign of a scoped token may ask volumes for.
+const scopedAssignMaxBytes = 256 << 20
+
+// assignRequests asks for what the caller wants to write. The master counts that
+// against a volume before it is written, so a scoped token, whose collection can
+// be shared, gets no estimate past a chunk, and fewer file ids if they are too many.
+func (fs *FilerServer) assignRequests(ctx context.Context, so *operation.StorageOption, req *filer_pb.AssignVolumeRequest) (primary, alternative *operation.VolumeAssignRequest) {
+	count, size := int(req.Count), req.ExpectedDataSize
+	if scopeKeepOnly(ctx) {
+		each := uint64(filerDefaultChunkSizeMB << 20)
+		if chunk := fs.requestChunkSize(nil); chunk > 0 {
+			each = uint64(chunk)
+		}
+		size = min(size, each)
+		if size > 0 {
+			each = size
+		}
+		count = min(count, int(max(1, int64(scopedAssignMaxBytes/each))))
+	}
+	primary, alternative = so.ToAssignRequests(count)
+	primary.ExpectedDataSize = size
+	if alternative != nil {
+		alternative.ExpectedDataSize = size
+	}
+	return primary, alternative
 }
 
 func (fs *FilerServer) resolveAssignStorageOption(ctx context.Context, req *filer_pb.AssignVolumeRequest) (*operation.StorageOption, error) {
