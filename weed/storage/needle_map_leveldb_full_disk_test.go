@@ -3,6 +3,7 @@ package storage
 import (
 	"os"
 	"strconv"
+	"sync"
 	"syscall"
 	"testing"
 
@@ -111,8 +112,9 @@ func (v *levelDbVolume) remove(id uint64) {
 func (v *levelDbVolume) expect(inMemory bool, ids ...uint64) {
 	v.Helper()
 	m := v.nm.(*LevelDbNeedleMap)
-	assert.Equal(v, inMemory, m.rows != nil, "the index is in memory")
-	assert.Equal(v, inMemory, m.db == nil, "there is no database")
+	assert.Equal(v, inMemory, m.inMemory.Load() != nil, "the index is in memory")
+	_, err := os.Stat(m.dbFileName)
+	assert.Equal(v, inMemory, os.IsNotExist(err), "the database is removed")
 	var found []uint64
 	for id := uint64(1); id <= 5; id++ {
 		n := fixedNeedle(id, "")
@@ -177,6 +179,40 @@ func TestLevelDbIndexLoadsInMemoryWithoutRoom(t *testing.T) {
 	v.diskFails(0)
 	v.reload()
 	v.expect(false, 3, 4)
+}
+
+// Not every read keeps the writes out.
+func TestLevelDbIndexIsReadWhileItGoesToMemory(t *testing.T) {
+	v := newLevelDbVolume(t, 0)
+	v.write(1, 2)
+	v.diskFails(syscall.ENOSPC)
+	m := v.nm.(*LevelDbNeedleMap)
+	var readers sync.WaitGroup
+	started, done := make(chan struct{}, 4), make(chan struct{})
+	for range cap(started) {
+		readers.Go(func() {
+			for first := true; ; first = false {
+				if element, found, err := m.lookup(1); !assert.NoError(t, err) || !assert.True(t, found) || !assert.False(t, element.Size.IsDeleted()) {
+					return
+				}
+				if first {
+					started <- struct{}{}
+				}
+				select {
+				case <-done:
+					return
+				default:
+				}
+			}
+		})
+	}
+	for range cap(started) {
+		<-started
+	}
+	v.write(3)
+	close(done)
+	readers.Wait()
+	v.expect(true, 1, 2, 3)
 }
 
 // Any other failure of the database is one of the volume.
