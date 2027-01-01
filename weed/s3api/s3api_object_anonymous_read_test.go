@@ -455,7 +455,24 @@ func TestWriteToVersionFileKey(t *testing.T) {
 		require.Equal(t, s3err.ErrNone, s3a.checkVersionFileWrite("b", "o.versions/v_v2", "t"), state)
 		require.Equal(t, s3err.ErrNone, s3a.checkVersionFileWrite("b", "u.versions/v_literal", "t"), state)
 		require.Equal(t, s3err.ErrNone, s3a.checkVersionFileWrite("b", "o", "t"), state)
+
 	}
+}
+
+func TestClearedMarkerKeepsTheLatestVersionPointer(t *testing.T) {
+	entry := &filer_pb.Entry{Name: "o.versions", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mime: "text/plain"}, Extended: map[string][]byte{
+		s3_constants.ExtETagKey:                  []byte("etag"),
+		s3_constants.ExtVersionIdKey:             []byte("null"),
+		s3_constants.ExtLatestVersionIdKey:       []byte("v1"),
+		s3_constants.ExtLatestVersionFileNameKey: []byte("v_v1"),
+		s3_constants.ExtNullVersionIsLatestKey:   []byte("true"),
+	}}
+	clearDirectoryMarkerMetadata(entry)
+	require.Equal(t, map[string][]byte{
+		s3_constants.ExtLatestVersionIdKey:       []byte("v1"),
+		s3_constants.ExtLatestVersionFileNameKey: []byte("v_v1"),
+		s3_constants.ExtNullVersionIsLatestKey:   []byte("true"),
+	}, entry.Extended)
 }
 
 func TestWriteToVersionFileKeyReadsLogicalOwner(t *testing.T) {
