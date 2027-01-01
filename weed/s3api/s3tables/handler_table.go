@@ -184,7 +184,8 @@ func (h *S3TablesHandler) handleCreateTable(w http.ResponseWriter, r *http.Reque
 	// Create the table
 	now := time.Now()
 	createdAt := now
-	if stagedAt, ok := r.Context().Value(tableStagedAtKey{}).(time.Time); ok && stagedAt.Before(now) {
+	if stagedAt, ok := r.Context().Value(tableStagedAtKey{}).(time.Time); ok {
+		// Also when this gateway's clock is behind: a vended session knows its table by it.
 		createdAt = stagedAt
 	}
 	versionToken := generateVersionToken()
