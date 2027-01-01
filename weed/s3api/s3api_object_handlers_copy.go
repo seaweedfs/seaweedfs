@@ -191,12 +191,6 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 		s3a.writeTableLayoutDenied(w, r, dstBucket, dstObject)
 		return
 	}
-	if srcBucket != "" && srcBucket != dstBucket {
-		if err := s3a.validateTableBucketObjectPath(srcBucket, srcObject); err != nil {
-			s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
-			return
-		}
-	}
 	if errCode := s3a.checkVersionFileWrite(dstBucket, dstObject, "CopyObjectHandler"); errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
@@ -272,6 +266,13 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	if errCode := s3a.authorizeCopySource(r, srcBucket, srcObject, srcVersionId); errCode != s3err.ErrNone {
 		if s3a.recheckPolicyForKeyWithLookup(r, http.MethodGet, srcBucket, srcObject, srcVersionId, string(s3_constants.ACTION_READ), "CopyObjectHandler") != s3err.ErrNone {
 			s3err.WriteErrorResponse(w, r, errCode)
+			return
+		}
+	}
+	// After the authorization, as the answer tells what kind of bucket the source is.
+	if srcBucket != dstBucket {
+		if err := s3a.validateTableBucketObjectPath(srcBucket, srcObject); err != nil {
+			s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
 			return
 		}
 	}
@@ -1289,12 +1290,6 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 		s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
 		return
 	}
-	if srcBucket != "" && srcBucket != dstBucket {
-		if err := s3a.validateTableBucketObjectPath(srcBucket, srcObject); err != nil {
-			s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
-			return
-		}
-	}
 
 	// Validate the copy source as CopyObject does.
 	if err := validateCopySource(rawCopySource, srcBucket, srcObject, srcVersionId); err != nil {
@@ -1308,6 +1303,13 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 	if errCode := s3a.authorizeCopySource(r, srcBucket, srcObject, srcVersionId); errCode != s3err.ErrNone {
 		if s3a.recheckPolicyForKeyWithLookup(r, http.MethodGet, srcBucket, srcObject, srcVersionId, string(s3_constants.ACTION_READ), "CopyObjectPartHandler") != s3err.ErrNone {
 			s3err.WriteErrorResponse(w, r, errCode)
+			return
+		}
+	}
+	// After the authorization, as the answer tells what kind of bucket the source is.
+	if srcBucket != dstBucket {
+		if err := s3a.validateTableBucketObjectPath(srcBucket, srcObject); err != nil {
+			s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
 			return
 		}
 	}
