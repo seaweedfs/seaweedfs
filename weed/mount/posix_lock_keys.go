@@ -119,28 +119,80 @@ func (h *heldLockKeys) isOf(holder lockHolder, fh uint64) bool {
 // has to give up. That leaves out the locks that the same number has on key through
 // another file: one that was removed and the next of that name have the same key,
 // and the filer knows the number only. A claim without an open file may be from a
-// handover, and nobody's.
-func (h *heldLockKeys) release(holder lockHolder, key string, lk posixlock.Range) []posixlock.Range {
+// handover, and nobody's. Where only read locks are left of a write lock, reads has
+// them.
+func (h *heldLockKeys) release(holder lockHolder, key string, lk posixlock.Range) (free, reads []posixlock.Range) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	var left posixlock.Set
 	if set := h.m[holder].keys[key]; set != nil {
+		others := h.ofOthers(holder, key)
+		for _, was := range set.Locks() {
+			for _, other := range others {
+				if part, ok := overlapOf(other, was, lk); ok && was.Type == posixlock.Write && other.Type == posixlock.Read {
+					left.Grant(part)
+				}
+			}
+		}
+		for _, other := range others {
+			if other.Type == posixlock.Write {
+				left.Release(other)
+			}
+		}
 		set.Release(lk)
 	}
-	return h.unclaimed(holder, key, lk)
+	return h.unclaimed(holder, key, lk), slices.Clone(left.Locks())
+}
+
+// ofOthers lists the locks that the number of holder has on key through other files.
+func (h *heldLockKeys) ofOthers(holder lockHolder, key string) (locks []posixlock.Range) {
+	for other, held := range h.m {
+		if set := held.keys[key]; set != nil && other != holder && other.owner == holder.owner && other.flock == holder.flock && held.fh != 0 {
+			locks = append(locks, set.Locks()...)
+		}
+	}
+	return locks
+}
+
+// overlapOf is the part of lk that is in all of the ranges.
+func overlapOf(lk posixlock.Range, ranges ...posixlock.Range) (posixlock.Range, bool) {
+	for _, r := range ranges {
+		if r.Start > lk.Start {
+			lk.Start = r.Start
+		}
+		if r.End < lk.End {
+			lk.End = r.End
+		}
+	}
+	return lk, lk.Start <= lk.End
+}
+
+// asked is what to ask the filer for when holder locks lk. A read lock would take the
+// place of a write lock that the same number has on key through another file, so that
+// part stays a write lock.
+func (h *heldLockKeys) asked(holder lockHolder, key string, lk posixlock.Range) []posixlock.Range {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var parts posixlock.Set
+	parts.Grant(lk)
+	for _, other := range h.ofOthers(holder, key) {
+		if part, ok := overlapOf(other, lk); ok && other.Type == posixlock.Write {
+			parts.Grant(part)
+		}
+	}
+	return slices.Clone(parts.Locks())
 }
 
 // unclaimed is the part of lk that neither holder nor another file's has locked.
-func (h *heldLockKeys) unclaimed(holder lockHolder, key string, lk posixlock.Range) (free []posixlock.Range) {
+func (h *heldLockKeys) unclaimed(holder lockHolder, key string, lk posixlock.Range) []posixlock.Range {
 	var rest posixlock.Set
 	rest.Grant(lk)
-	for other, held := range h.m {
-		set := held.keys[key]
-		if set == nil || other.owner != holder.owner || other.flock != holder.flock || other != holder && held.fh == 0 {
-			continue
-		}
-		for _, claimed := range set.Locks() {
-			rest.Release(claimed)
-		}
+	claims := h.ofOthers(holder, key)
+	if set := h.m[holder].keys[key]; set != nil {
+		claims = append(claims, set.Locks()...)
+	}
+	for _, claimed := range claims {
+		rest.Release(claimed)
 	}
 	return slices.Clone(rest.Locks())
 }

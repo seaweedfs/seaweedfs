@@ -660,6 +660,76 @@ func TestUnlockLeavesTheLockOnTheOtherFileOfThatName(t *testing.T) {
 	}
 }
 
+// A file can take the name of one that the same process has locked and still open. The
+// filer knows both locks by that name and the process: the read lock of the one must not
+// take the place of the write lock of the other.
+func TestReadLockLeavesTheWriteLockOnTheOtherFileOfThatName(t *testing.T) {
+	const key = posixLockKeyPrefix + "/new"
+	for _, moves := range []bool{true, false} {
+		t.Run(fmt.Sprintf("the lock moves %v", moves), func(t *testing.T) {
+			fake, a, _ := openLockTestFile(t)
+			inode := a.inodeToPath.Lookup("/new", 2, false, false, a.fh.inode+1, true)
+			replaced := a
+			replaced.fh, _, _, _ = a.fhMap.AcquireFileHandle(a.WFS, inode, &filer_pb.Entry{Name: "new", Attributes: &filer_pb.FuseAttributes{Inode: inode, FileMode: 0o600}}, 0, 0)
+			replaced.fh.RememberPath("/new")
+			wantStatus(t, "lock the file to replace", replaced.lockf(f_WRLCK, 7, 10, 19), fuse.OK)
+			if moves {
+				wantStatus(t, "lock", a.lockf(f_RDLCK, 7, 5, 24), fuse.OK)
+			}
+			a.inodeToPath.MovePath("/tmp", "/new", 0)
+			a.fh.RememberPath("/new")
+
+			// A lock in the way of the last part: none of it is taken.
+			other := posixlock.Range{Start: 24, End: 24, Type: posixlock.Write, Sid: 99, Owner: 1}
+			fake.locks.TryLock(key, other, testLease)
+			wantHeld := func(when string, want ...posixlock.Range) {
+				t.Helper()
+				for _, renewed := range []bool{false, true} {
+					var got []posixlock.Range
+					for _, lk := range fake.locks.Held(key) {
+						if lk.Sid == a.posixSid {
+							got = append(got, posixlock.Range{Start: lk.Start, End: lk.End, Type: lk.Type})
+						}
+					}
+					if !slices.Equal(got, want) {
+						t.Fatalf("%s: %v is locked, want %v (renewed %v)", when, got, want, renewed)
+					}
+					a.renewPosixLeases()
+				}
+			}
+			write := posixlock.Range{Start: 10, End: 19, Type: posixlock.Write}
+			if moves {
+				a.followLockedFiles("")
+			} else {
+				wantStatus(t, "lock what another mount has locked", a.lockf(f_RDLCK, 7, 5, 24), fuse.EAGAIN)
+			}
+			wantHeld("with a lock in the way", write)
+			fake.locks.Unlock(key, other)
+
+			if moves {
+				a.followLockedFiles("")
+			} else {
+				wantStatus(t, "lock", a.lockf(f_RDLCK, 7, 5, 24), fuse.OK)
+			}
+			wantHeld("with both", posixlock.Range{Start: 5, End: 9, Type: posixlock.Read}, write, posixlock.Range{Start: 20, End: 24, Type: posixlock.Read})
+			// Its own lock changes as before.
+			wantStatus(t, "make it a write lock", a.lockf(f_WRLCK, 7, 5, 24), fuse.OK)
+			wantHeld("with two write locks", posixlock.Range{Start: 5, End: 24, Type: posixlock.Write})
+			wantStatus(t, "make it a read lock", a.lockf(f_RDLCK, 7, 5, 24), fuse.OK)
+			wantHeld("with both again", posixlock.Range{Start: 5, End: 9, Type: posixlock.Read}, write, posixlock.Range{Start: 20, End: 24, Type: posixlock.Read})
+
+			// Others can read once only the read lock is left.
+			wantStatus(t, "unlock the replaced file", replaced.lockf(f_UNLCK, 7, 0, 99), fuse.OK)
+			wantHeld("with the read lock", posixlock.Range{Start: 5, End: 24, Type: posixlock.Read})
+			wantStatus(t, "unlock", a.lockf(f_UNLCK, 7, 0, 99), fuse.OK)
+			wantLocksOn(t, "after both", fake, a)
+			if keys := a.posixKeys.at(""); len(keys) != 0 {
+				t.Errorf("%v is kept of unlocked files", keys)
+			}
+		})
+	}
+}
+
 // A handover from an earlier release tells a key's locks but not which of the files of that name has them.
 // Nobody closes the others with that number, so they do not keep a lock.
 func TestCloseAfterAHandoverGivesTheLockUp(t *testing.T) {

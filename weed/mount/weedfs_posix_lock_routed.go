@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"fmt"
 	"math/rand/v2"
 	"sync"
 	"time"
@@ -264,15 +265,28 @@ func (wfs *WFS) tryRoutedLock(ctx context.Context, holder lockHolder, lk posixlo
 // lockKey is tryRoutedLock for the key that the file goes by. The caller has the
 // holder's turn. After an error the lock may be granted.
 func (wfs *WFS) lockKey(ctx context.Context, key string, holder lockHolder, lk posixlock.Range, fh uint64) (*filer_pb.PosixLockResponse, error) {
+	// One at a time for an owner number: each has to know what the others locked.
+	defer wfs.keyTurn(fmt.Sprintf("%d %t %s", holder.owner, holder.flock, key), util.ExclusiveLock)()
 	defer wfs.keyTurn(key, util.SharedLock)()
-	resp, err := wfs.callPosixLock(ctx, key, filer_pb.PosixLockOp_TRY_LOCK, lk)
-	if resp.GetGranted() {
-		wfs.posixOwn.Track(key, lk)
-		wfs.posixKeys.add(holder, key, fh, lk)
-	} else if err != nil {
-		wfs.posixKeys.add(holder, key, fh)
+	asked := wfs.posixKeys.asked(holder, key, lk)
+	for n, part := range asked {
+		resp, err := wfs.callPosixLock(ctx, key, filer_pb.PosixLockOp_TRY_LOCK, part)
+		if resp.GetGranted() {
+			continue
+		}
+		if err != nil {
+			wfs.posixKeys.add(holder, key, fh)
+		}
+		if n > 0 && !wfs.giveUp(context.Background(), key, wfs.posixKeys.leftover(holder, key, wfs.posixSid)) {
+			wfs.posixUnsettled.Store(keyOfHolder{holder, key}, struct{}{})
+		}
+		return resp, err
 	}
-	return resp, err
+	for _, part := range asked {
+		wfs.posixOwn.Track(key, part)
+	}
+	wfs.posixKeys.add(holder, key, fh, lk)
+	return &filer_pb.PosixLockResponse{Granted: true}, nil
 }
 
 // routedUnlock gives up what lk names of holder's locks, and reports whether the
@@ -299,8 +313,16 @@ func (wfs *WFS) routedUnlock(holder lockHolder, lk posixlock.Range, fh uint64) (
 // unlockKey is routedUnlock for one key. The caller has the holder's turn.
 func (wfs *WFS) unlockKey(ctx context.Context, key string, holder lockHolder, lk posixlock.Range) bool {
 	defer wfs.keyTurn(key, util.ExclusiveLock)()
+	free, reads := wfs.posixKeys.release(holder, key, lk)
+	for _, left := range reads {
+		// If this fails, the next renewal tells the filer.
+		wfs.posixOwn.Track(key, left)
+		if _, err := wfs.callPosixLock(ctx, key, filer_pb.PosixLockOp_TRY_LOCK, left); err != nil {
+			glog.V(1).Infof("lower the lock on %s: %v", key, err)
+		}
+	}
 	// The renewals do not name it any more, whether or not the filer hears of this.
-	if !wfs.giveUp(ctx, key, wfs.posixKeys.release(holder, key, lk)) {
+	if !wfs.giveUp(ctx, key, free) {
 		wfs.posixUnsettled.Store(keyOfHolder{holder, key}, struct{}{})
 		return false
 	}
@@ -309,7 +331,7 @@ func (wfs *WFS) unlockKey(ctx context.Context, key string, holder lockHolder, lk
 }
 
 // giveUp unlocks ranges on key, and reports whether the filer knows. The caller has
-// key's turn alone.
+// key's turn alone, or that of the owner number on it.
 func (wfs *WFS) giveUp(ctx context.Context, key string, ranges []posixlock.Range) (known bool) {
 	known = true
 	for _, lk := range ranges {
