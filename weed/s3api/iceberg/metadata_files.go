@@ -44,7 +44,8 @@ func (s *Server) saveMetadataFile(ctx context.Context, bucketName, tablePath, me
 }
 
 // saveMetadataBlob saves a file into the table's metadata directory, with
-// extended stored on the entry alongside its mime type.
+// extended stored on the entry alongside its mime type and the bucket's default
+// Object Lock retention.
 func (s *Server) saveMetadataBlob(ctx context.Context, bucketName, tablePath, metadataFileName string, content []byte, mimeType string, exclusive bool, extended map[string][]byte) error {
 	attrs := map[string][]byte{"Mime-Type": []byte(mimeType)}
 	for key, value := range extended {
@@ -122,20 +123,28 @@ func (s *Server) saveMetadataBlob(ctx context.Context, bucketName, tablePath, me
 		}
 
 		// 4. Write the file
+		entry := &filer_pb.Entry{
+			Name: metadataFileName,
+			Attributes: &filer_pb.FuseAttributes{
+				Mtime:    time.Now().Unix(),
+				Crtime:   time.Now().Unix(),
+				FileMode: uint32(0644),
+				FileSize: uint64(len(content)),
+			},
+			Content:  content,
+			Extended: attrs,
+		}
+		// A staged create is scratch the catalog removes with its marker; the
+		// commit writes the table's own metadata file.
+		if !strings.HasPrefix(tablePath, stageCreateMarkerDirName+"/") {
+			if err := s3tables.ApplyDefaultRetention(opCtx, client, metadataDir, entry); err != nil {
+				return err
+			}
+		}
 		resp, err := client.CreateEntry(opCtx, &filer_pb.CreateEntryRequest{
 			Directory: metadataDir,
 			OExcl:     exclusive,
-			Entry: &filer_pb.Entry{
-				Name: metadataFileName,
-				Attributes: &filer_pb.FuseAttributes{
-					Mtime:    time.Now().Unix(),
-					Crtime:   time.Now().Unix(),
-					FileMode: uint32(0644),
-					FileSize: uint64(len(content)),
-				},
-				Content:  content,
-				Extended: attrs,
-			},
+			Entry:     entry,
 		})
 		if err != nil {
 			return fmt.Errorf("failed to write metadata file: %w", err)
