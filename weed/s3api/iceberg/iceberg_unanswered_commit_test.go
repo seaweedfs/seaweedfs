@@ -8,6 +8,7 @@ import (
 	"path"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -27,6 +28,8 @@ type unansweredFiler struct {
 	lostLookups int
 	landed      bool
 	onUpdate    func(path string)
+	// unlimited are the updates that came without a deadline
+	unlimited []string
 }
 
 func (f *unansweredFiler) WithFilerClient(_ bool, fn func(client filer_pb.SeaweedFilerClient) error) error {
@@ -35,6 +38,9 @@ func (f *unansweredFiler) WithFilerClient(_ bool, fn func(client filer_pb.Seawee
 
 func (f *unansweredFiler) UpdateEntry(ctx context.Context, in *filer_pb.UpdateEntryRequest, opts ...grpc.CallOption) (*filer_pb.UpdateEntryResponse, error) {
 	p := path.Join(in.Directory, in.Entry.Name)
+	if _, limited := ctx.Deadline(); !limited {
+		f.unlimited = append(f.unlimited, p)
+	}
 	resp, err := f.memFiler.UpdateEntry(ctx, in, opts...)
 	if f.onUpdate != nil {
 		f.onUpdate(p)
@@ -179,6 +185,9 @@ func TestTransactionFindsAnUnansweredUpdateCommitted(t *testing.T) {
 	if requireRecordFile(t, fc.memFiler, "a") == beforeA || requireRecordFile(t, fc.memFiler, "b") == beforeB {
 		t.Error("the transaction was committed for a part of its tables")
 	}
+	if len(fc.unlimited) != 0 {
+		t.Errorf("updates without a deadline: %v", fc.unlimited)
+	}
 }
 
 // A client that leaves while the first table is committed does not leave half
@@ -200,5 +209,112 @@ func TestTransactionFinishesWithoutItsClient(t *testing.T) {
 	}
 	if requireRecordFile(t, fc.memFiler, "a") == beforeA || requireRecordFile(t, fc.memFiler, "b") == beforeB {
 		t.Error("the transaction was committed for a part of its tables")
+	}
+	if len(fc.unlimited) != 0 {
+		t.Errorf("updates without a deadline: %v", fc.unlimited)
+	}
+}
+
+// changeRecord changes the stored record of a table like another request would.
+func changeRecord(t *testing.T, fc *memFiler, name string, change func(record map[string]any)) {
+	t.Helper()
+	entry := fc.entries[s3tables.GetTablePath(registerTestBucket, "finance", name)]
+	var record map[string]any
+	if err := json.Unmarshal(entry.Extended[s3tables.ExtendedKeyMetadata], &record); err != nil {
+		t.Fatal(err)
+	}
+	change(record)
+	data, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry.Extended[s3tables.ExtendedKeyMetadata] = data
+}
+
+// A table whose update was not answered is rolled back only while it is as the
+// transaction left it.
+func TestRollbackKeepsALaterChangeOfAnUnansweredTable(t *testing.T) {
+	for name, tc := range map[string]struct {
+		change     func(record map[string]any)
+		rolledBack bool
+	}{
+		"its own update": {nil, true},
+		"another version": {func(record map[string]any) {
+			record["versionToken"], record["metadataVersion"] = "later", 9
+		}, false},
+		"other metadata": {func(record map[string]any) {
+			record["versionToken"] = "later"
+			record["metadata"].(map[string]any)["fullMetadata"].(map[string]any)["properties"] = map[string]any{"later": "true"}
+		}, false},
+		"no stored metadata": {func(record map[string]any) {
+			record["versionToken"] = "later"
+			delete(record["metadata"].(map[string]any), "fullMetadata")
+		}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fc, s := startUnansweredCatalog(t, "a", "b")
+			beforeA, beforeB := requireRecordFile(t, fc.memFiler, "a"), requireRecordFile(t, fc.memFiler, "b")
+			fc.path, fc.lostLookups = s3tables.GetTablePath(registerTestBucket, "finance", "a"), 1
+			var changed []byte
+			fc.onUpdate = func(p string) {
+				if p != fc.path {
+					return
+				}
+				fc.onUpdate = nil
+				if tc.change != nil {
+					changeRecord(t, fc.memFiler, "a", tc.change)
+				}
+				changed = fc.entries[p].Extended[s3tables.ExtendedKeyMetadata]
+				// so that the transaction fails at b
+				changeRecord(t, fc.memFiler, "b", func(record map[string]any) { record["versionToken"] = "later" })
+			}
+			w := httptest.NewRecorder()
+			s.handleCommitTransaction(w, transactionRequest())
+			afterA := requireRecordFile(t, fc.memFiler, "a")
+			if requireRecordFile(t, fc.memFiler, "b") != beforeB {
+				t.Error("b was committed")
+			}
+			if tc.rolledBack {
+				if w.Code != http.StatusConflict || afterA != beforeA {
+					t.Errorf("status = %d (%s), a at %s, want a conflict and a rolled back", w.Code, w.Body.String(), afterA)
+				}
+				return
+			}
+			if w.Code != http.StatusInternalServerError || !strings.Contains(w.Body.String(), "CommitStateUnknownException") {
+				t.Errorf("status = %d (%s), want an unknown state", w.Code, w.Body.String())
+			}
+			if string(fc.entries[fc.path].Extended[s3tables.ExtendedKeyMetadata]) != string(changed) {
+				t.Error("the rollback undid the later change of a")
+			}
+		})
+	}
+}
+
+// endingContext is a request whose deadline a test can let pass.
+type endingContext struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c *endingContext) Deadline() (time.Time, bool) { return c.deadline, true }
+
+// A deadline that ends one table's update does not end the rollback.
+func TestRollbackRunsPastTheDeadlineOfTheRequest(t *testing.T) {
+	fc, s := startUnansweredCatalog(t, "a", "b")
+	beforeA, beforeB := requireRecordFile(t, fc.memFiler, "a"), requireRecordFile(t, fc.memFiler, "b")
+	r := transactionRequest()
+	ctx := &endingContext{r.Context(), time.Now().Add(time.Hour)}
+	landed := false
+	fc.onUpdate = func(string) {
+		landed = true
+		ctx.deadline = time.Unix(1, 0)
+	}
+	w := httptest.NewRecorder()
+	s.handleCommitTransaction(w, r.WithContext(ctx))
+	if !landed || w.Code != http.StatusInternalServerError || !strings.Contains(w.Body.String(), "CommitStateUnknownException") {
+		t.Fatalf("status = %d (%s), want an unknown state after a was updated", w.Code, w.Body.String())
+	}
+	if requireRecordFile(t, fc.memFiler, "a") != beforeA || requireRecordFile(t, fc.memFiler, "b") != beforeB {
+		t.Error("the transaction was not rolled back")
 	}
 }
