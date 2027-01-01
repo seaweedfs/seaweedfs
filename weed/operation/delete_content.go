@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"slices"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 type DeleteResult struct {
@@ -41,7 +43,12 @@ func DeleteFileIds(masterFn GetMasterFn, usePublicUrl bool, grpcDialOption grpc.
 				// the volume id cache keeps the locations as they are
 				result.Locations = slices.Clone(result.Locations)
 				for i := range result.Locations {
-					result.Locations[i].Url = result.Locations[i].PublicUrl
+					publicUrl := result.Locations[i].PublicUrl
+					if _, _, splitErr := net.SplitHostPort(publicUrl); splitErr != nil {
+						// without a port the grpc port would end up in the host name
+						publicUrl = util.JoinHostPort(publicUrl, 80)
+					}
+					result.Locations[i].Url = publicUrl
 				}
 			}
 		}

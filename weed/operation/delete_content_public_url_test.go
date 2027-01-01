@@ -56,6 +56,11 @@ func (s *deletingVolumeServer) BatchDelete(_ context.Context, req *volume_server
 // servers are reached. The chunks of a file it could not finish are deleted there
 // as well.
 func TestDeleteFileIdsAtThePublicUrl(t *testing.T) {
+	t.Run("with a port", func(t *testing.T) { testDeleteFileIdsAtThePublicUrl(t, "127.0.0.1:8080") })
+	t.Run("without a port", func(t *testing.T) { testDeleteFileIdsAtThePublicUrl(t, "127.0.0.1") })
+}
+
+func testDeleteFileIdsAtThePublicUrl(t *testing.T, publicUrl string) {
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -69,7 +74,7 @@ func TestDeleteFileIdsAtThePublicUrl(t *testing.T) {
 	grpcPort, _ := strconv.Atoi(port)
 
 	// nothing listens at 127.0.0.2
-	master := startFakeServer(t, &publicVolumeMaster{url: "127.0.0.2:8080", publicUrl: "127.0.0.1:8080", grpcPort: uint32(grpcPort)})
+	master := startFakeServer(t, &publicVolumeMaster{url: "127.0.0.2:8080", publicUrl: publicUrl, grpcPort: uint32(grpcPort)})
 	masterFn := func(context.Context) pb.ServerAddress { return master }
 	dialOption := grpc.WithTransportCredentials(insecure.NewCredentials())
 
