@@ -911,9 +911,9 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 			glog.V(3).InfofCtx(ctx, "EEXIST: entry %s already exists", entry.FullPath)
 			return fmt.Errorf("%s: %w", entry.FullPath, filer_pb.ErrEntryAlreadyExists)
 		}
-		updateCtx, gone, sent := ctx, false, *entry
+		updateCtx, sent := ctx, *entry
 		if isPlainFile(oldEntry) && isPlainFile(entry) {
-			updateCtx = WithUpdateOnly(ctx, &gone)
+			updateCtx = WithUpdateOnly(ctx)
 		}
 		// An object landing on a directory (prefix object) replaces the object
 		// data only: the directory keeps its own mode, owner and xattrs. Only
@@ -945,7 +945,9 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 		glog.V(4).InfofCtx(ctx, "UpdateEntry %s: old entry: %v", entry.FullPath, oldEntry.Name())
 		f.stampEntryCommitTsNs(entry)
 		stamped = true
-		if err := f.updateEntry(updateCtx, oldEntry, entry, isFromOtherCluster, oldFromStore); err != nil {
+		err := f.updateEntry(updateCtx, oldEntry, entry, isFromOtherCluster, oldFromStore)
+		gone := IsUpdateOnly(updateCtx) && errors.Is(err, filer_pb.ErrNotFound)
+		if err != nil && !gone {
 			if errors.Is(err, filer_pb.ErrExistingIsDirectory) || errors.Is(err, filer_pb.ErrExistingIsFile) {
 				glog.V(2).InfofCtx(ctx, "update entry %s: %v", entry.FullPath, err)
 			} else {

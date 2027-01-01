@@ -194,25 +194,6 @@ type ConflictRefusingOnRequestStore interface {
 	RefusesConflictsOnRequest() bool
 }
 
-type updateOnlyKey struct{}
-
-// WithUpdateOnly has UpdateEntry store nothing if the entry is gone from the store by
-// now, and set gone, where the store can tell. Others put a value by its key, whether
-// there is one or not.
-func WithUpdateOnly(ctx context.Context, gone *bool) context.Context {
-	return context.WithValue(ctx, updateOnlyKey{}, gone)
-}
-
-// NoteGone is for a store whose UpdateEntry finds no entry. It reports whether ctx
-// carries WithUpdateOnly, and tells that caller.
-func NoteGone(ctx context.Context) bool {
-	gone, updatesOnly := ctx.Value(updateOnlyKey{}).(*bool)
-	if updatesOnly {
-		*gone = true
-	}
-	return updatesOnly
-}
-
 type conflictsRefusedKey struct{}
 
 // WithConflictsRefused asks that a transaction begun under ctx refuse a
@@ -268,6 +249,20 @@ type ExpiredLeftoverStore interface {
 	// RemoveExpiredLeftover removes what is left of the entry at fullpath
 	// once its row is gone, and reports whether there was anything.
 	RemoveExpiredLeftover(ctx context.Context, fullpath util.FullPath) (removed bool, err error)
+}
+
+type updateOnlyKey struct{}
+
+// WithUpdateOnly has the update of an entry that another filer on the store has
+// renamed or deleted since it was read fail with ErrNotFound, if the store can
+// tell, and not store the entry again.
+func WithUpdateOnly(ctx context.Context) context.Context {
+	return context.WithValue(ctx, updateOnlyKey{}, true)
+}
+
+// IsUpdateOnly reports whether ctx is from WithUpdateOnly.
+func IsUpdateOnly(ctx context.Context) bool {
+	return ctx.Value(updateOnlyKey{}) == true
 }
 
 // OverwritingStore is implemented by a store without transactions whose

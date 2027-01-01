@@ -83,19 +83,18 @@ func TestFilerStoreConformance(t *testing.T, store filer.FilerStore) {
 		require.NoError(t, err)
 		require.True(t, e.IsDirectory())
 		notFound(t, "/buckets/bkt1/missing")
-		gone := false
-		require.NoError(t, store.UpdateEntry(filer.WithUpdateOnly(ctx, &gone), e), "the value that it has")
-		require.False(t, gone)
+		require.NoError(t, store.UpdateEntry(filer.WithUpdateOnly(ctx), e), "the value that it has")
 
 		// Another filer deletes the entry between the lookup and the update.
 		for _, p := range []string{"/buckets/bkt1/a/gone.txt", "/topics/gone.txt"} {
 			insert(t, file(p, 3))
 			require.NoError(t, store.DeleteEntry(ctx, util.FullPath(p)))
-			require.NoError(t, store.UpdateEntry(filer.WithUpdateOnly(ctx, &gone), file(p, 4)))
+			err := store.UpdateEntry(filer.WithUpdateOnly(ctx), file(p, 4))
 			d, name := util.FullPath(p).DirAndName()
-			if names := list(t, d, "", false, 100, "gone"); gone {
+			if names := list(t, d, "", false, 100, "gone"); errors.Is(err, filer_pb.ErrNotFound) {
 				require.Empty(t, names)
 			} else { // a store that puts a value by its key
+				require.NoError(t, err)
 				require.Equal(t, []string{name}, names)
 			}
 			require.NoError(t, store.DeleteEntry(ctx, util.FullPath(p)))

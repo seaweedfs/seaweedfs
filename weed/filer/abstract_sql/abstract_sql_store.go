@@ -547,9 +547,9 @@ func (store *AbstractSqlStore) UpdateEntry(ctx context.Context, entry *filer.Ent
 
 		err = checkStored(ctx, db, store.SqlGenerator, bucket, key, res)
 		if errors.Is(err, ErrRowOfAnotherDirectory) {
-			// The row is gone: another filer has deleted or renamed the entry since
-			// the caller read it.
-			filer.NoteGone(ctx)
+			if filer.IsUpdateOnly(ctx) {
+				return filer_pb.ErrNotFound
+			}
 			return nil
 		}
 		if err != nil {

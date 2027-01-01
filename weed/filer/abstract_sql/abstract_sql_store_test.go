@@ -736,9 +736,10 @@ func TestUpdateTellsThatTheEntryIsGone(t *testing.T) {
 				}
 				mock.ExpectQuery("FIND entry").WillReturnRows(rows)
 			}
-			store, gone := &AbstractSqlStore{SqlGenerator: foundGen{}, DB: db}, false
-			if err := store.UpdateEntry(filer.WithUpdateOnly(context.Background(), &gone), &filer.Entry{FullPath: "/dir/f"}); err != nil || gone != tc.gone {
-				t.Errorf("UpdateEntry: %v, gone = %v, want %v", err, gone, tc.gone)
+			store := &AbstractSqlStore{SqlGenerator: foundGen{}, DB: db}
+			err = store.UpdateEntry(filer.WithUpdateOnly(context.Background()), &filer.Entry{FullPath: "/dir/f"})
+			if tc.gone && !errors.Is(err, filer_pb.ErrNotFound) || !tc.gone && err != nil {
+				t.Errorf("UpdateEntry: %v, the entry is gone: %v", err, tc.gone)
 			}
 			if err := mock.ExpectationsWereMet(); err != nil {
 				t.Error(err)

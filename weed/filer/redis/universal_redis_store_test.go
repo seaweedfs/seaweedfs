@@ -568,30 +568,6 @@ func TestUpdateEntryOfADeletedEntryListsItAgain(t *testing.T) {
 	}
 }
 
-// A caller that only updates is told that the entry is gone, and nothing is stored.
-func TestUpdateOnlyOfADeletedEntry(t *testing.T) {
-	store, dir := newTestStore(t)
-	path := dir.Child("updated")
-	entry, gone := &filer.Entry{FullPath: path, Attr: filer.Attr{Mode: 0644}}, false
-	ctx := filer.WithUpdateOnly(context.Background(), &gone)
-	insertTestEntry(t, store, path)
-	if err := store.UpdateEntry(ctx, entry); err != nil || gone {
-		t.Fatalf("UpdateEntry: %v, gone = %v", err, gone)
-	}
-	if err := store.DeleteEntry(ctx, path); err != nil {
-		t.Fatalf("DeleteEntry: %v", err)
-	}
-	if err := store.UpdateEntry(ctx, entry); err != nil || !gone {
-		t.Errorf("UpdateEntry of the deleted entry: %v, gone = %v", err, gone)
-	}
-	if _, err := store.FindEntry(ctx, path); !errors.Is(err, filer_pb.ErrNotFound) {
-		t.Errorf("FindEntry: %v, want not found", err)
-	}
-	if names := listNames(t, store, dir); len(names) > 0 {
-		t.Errorf("listed %v", names)
-	}
-}
-
 // A TTL below zero is none, on an update as on an insert.
 func TestUpdateEntryWithANegativeTtl(t *testing.T) {
 	store, dir := newTestStore(t)
@@ -607,5 +583,28 @@ func TestUpdateEntryWithANegativeTtl(t *testing.T) {
 	}
 	if ttl, err := store.Client.TTL(ctx, string(path)).Result(); err != nil || ttl != -1 {
 		t.Fatalf("TTL = %v, %v; want none", ttl, err)
+	}
+}
+
+// Another filer renames the file after the update read it.
+func TestUpdateOnlyDoesNotStoreARenamedEntryAgain(t *testing.T) {
+	store, dir := newTestStore(t)
+	path := dir.Child("renamed")
+	entry := &filer.Entry{FullPath: path, Attr: filer.Attr{Crtime: time.Now(), Mode: 0644}}
+	ctx := filer.WithUpdateOnly(context.Background())
+	if err := store.InsertEntry(ctx, entry); err != nil {
+		t.Fatalf("InsertEntry: %v", err)
+	}
+	if err := store.UpdateEntry(ctx, entry); err != nil {
+		t.Fatalf("UpdateEntry of an entry that is there: %v", err)
+	}
+	if err := store.DeleteEntry(ctx, path); err != nil {
+		t.Fatalf("DeleteEntry: %v", err)
+	}
+	if err := store.UpdateEntry(ctx, entry); err != filer_pb.ErrNotFound {
+		t.Errorf("UpdateEntry: %v, want %v", err, filer_pb.ErrNotFound)
+	}
+	if _, err := store.FindEntry(ctx, path); err != filer_pb.ErrNotFound {
+		t.Errorf("FindEntry: %v, want %v", err, filer_pb.ErrNotFound)
 	}
 }

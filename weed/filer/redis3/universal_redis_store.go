@@ -140,8 +140,11 @@ func (store *UniversalRedis3Store) UpdateEntry(ctx context.Context, entry *filer
 	if err != nil {
 		return fmt.Errorf("persisting %s : %v", entry.FullPath, err)
 	}
-	if updated || filer.NoteGone(ctx) {
+	if updated {
 		return nil
+	}
+	if filer.IsUpdateOnly(ctx) {
+		return filer_pb.ErrNotFound
 	}
 
 	// The value expired since the caller read it, and a lookup or listing may

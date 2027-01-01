@@ -22,7 +22,9 @@ func (s *updatingStore) UpdateEntry(ctx context.Context, entry *filer.Entry) err
 		act()
 	}
 	if _, err := s.racingStore.FindEntry(ctx, entry.FullPath); err != nil {
-		filer.NoteGone(ctx)
+		if filer.IsUpdateOnly(ctx) {
+			return err
+		}
 		return nil
 	}
 	return s.racingStore.UpdateEntry(ctx, entry)
