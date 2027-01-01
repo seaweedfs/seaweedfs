@@ -1,8 +1,10 @@
 package util
 
 import (
+	"os"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -90,5 +92,67 @@ func TestResolveCommaSeparatedPaths(t *testing.T) {
 				t.Errorf("ResolveCommaSeparatedPaths(%q) = %q; want %q", c.in, got, c.want)
 			}
 		})
+	}
+}
+
+func TestEnsurePrivateDir(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "base", "cache")
+	for _, step := range []string{"create", "reuse"} {
+		if err := EnsurePrivateDir(dir); err != nil {
+			t.Fatalf("%s: %v", step, err)
+		}
+	}
+	file := filepath.Join(dir, "file")
+	if err := os.WriteFile(file, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsurePrivateDir(file); err == nil {
+		t.Error("took a file for a directory")
+	}
+	if runtime.GOOS == "windows" {
+		return
+	}
+
+	checkMode := func(want os.FileMode) {
+		t.Helper()
+		if fi, err := os.Stat(dir); err != nil || fi.Mode().Perm() != want {
+			t.Errorf("directory %v, error %v, want mode %o", fi, err, want)
+		}
+	}
+	checkMode(0700)
+	if err := os.Chmod(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsurePrivateDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	checkMode(0700)
+
+	link := dir + ".link"
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsurePrivateDir(link); err == nil {
+		t.Error("followed a symlink")
+	}
+	for _, mode := range []os.FileMode{0770, 0707} {
+		if err := os.Chmod(dir, mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := EnsurePrivateDir(dir); err == nil {
+			t.Errorf("took a directory of mode %o", mode)
+		}
+		checkMode(mode)
+	}
+	if os.Getuid() == 0 {
+		if err := os.Chmod(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chown(dir, 65534, 65534); err != nil {
+			t.Fatal(err)
+		}
+		if err := EnsurePrivateDir(dir); err == nil {
+			t.Error("took the directory of another user")
+		}
 	}
 }
