@@ -2183,6 +2183,11 @@ func (m *PosixLockRequest) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
 	}
+	if m.Round != 0 {
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(m.Round))
+		i--
+		dAtA[i] = 0x40
+	}
 	if m.Leased {
 		i--
 		if m.Leased {
@@ -9007,6 +9012,9 @@ func (m *PosixLockRequest) SizeVT() (n int) {
 	}
 	if m.Leased {
 		n += 2
+	}
+	if m.Round != 0 {
+		n += 1 + protohelpers.SizeOfVarint(uint64(m.Round))
 	}
 	n += len(m.unknownFields)
 	return n
@@ -17707,6 +17715,25 @@ func (m *PosixLockRequest) UnmarshalVT(dAtA []byte) error {
 				}
 			}
 			m.Leased = bool(v != 0)
+		case 8:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Round", wireType)
+			}
+			m.Round = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.Round |= int64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
 		default:
 			iNdEx = preIndex
 			skippy, err := protohelpers.Skip(dAtA[iNdEx:])

@@ -43,10 +43,16 @@ type Manager struct {
 // lastSeen is an unscoped session's last keepalive or grant, zero until it renews:
 // only renewing sessions are leased. floors maps a scoped session's grant to the
 // deadline every live key under it reaches.
+//
+// pass counts an unscoped session's rounds of re-assertions seen here. round names
+// the latest, and named is when a key was last re-asserted in any.
 type sessionState struct {
 	keys     map[string]keyLease
 	lastSeen time.Time
 	floors   map[string]time.Time
+	named    time.Time
+	round    int64
+	pass     uint64
 }
 
 // ErrLeaseEnded refuses a scoped lock whose lease would end before it is
@@ -63,7 +69,9 @@ type Session struct {
 
 // Lease bounds a session's hold on a key. A scoped session always has one. An
 // unscoped session has one when TTL is set, without NotAfter: it re-asserts every
-// lock it holds within TTL.
+// lock it holds, in one round after the other, whose increasing Round each
+// re-assertion carries. A key's lease does not end while the session goes on with
+// them and may not have come to it yet.
 //
 // Grant identifies the authority the caller holds, such as a digest of its
 // verified grants. A key remembers the Grant it was acquired or re-asserted
@@ -76,13 +84,17 @@ type Lease struct {
 	TTL      time.Duration
 	NotAfter time.Time
 	Grant    string
+	Round    int64
 }
 
 // keyLease is a session's lease on one key, without a deadline when an unscoped
-// session is leased only as a whole.
+// session is leased only as a whole. pass is the session's when the key was last
+// granted or re-asserted.
 type keyLease struct {
 	deadline time.Time
 	grant    string
+	ttl      time.Duration
+	pass     uint64
 }
 
 func NewManager() *Manager {
@@ -143,7 +155,7 @@ func (m *Manager) ReapExpired(ttl time.Duration) []uint64 {
 		}
 		expired := false
 		for key, l := range st.keys {
-			if !l.ended(ss, now) {
+			if !st.ended(ss, l, now) {
 				continue
 			}
 			m.releaseOn(key, ss)
@@ -241,7 +253,15 @@ func (m *Manager) Reassert(key string, ss Session, locks []Range, lease Lease) (
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if ss.Principal == "" {
-		m.session(ss).lastSeen = m.now()
+		st := m.session(ss)
+		st.lastSeen = m.now()
+		if lease.Round > st.round {
+			st.round = lease.Round
+			st.pass++
+		}
+		if lease.Round != 0 {
+			st.named = st.lastSeen
+		}
 	}
 
 	s := m.live(key)
@@ -263,6 +283,10 @@ func (m *Manager) Reassert(key string, ss Session, locks []Range, lease Lease) (
 		m.index(ss, key)
 		if ss.Principal != "" || lease.TTL > 0 {
 			m.lease(ss, key, lease)
+		} else {
+			// An older filer on the way leaves the lease out: the session has one as
+			// a whole.
+			m.session(ss).keys[key] = keyLease{}
 		}
 	} else {
 		m.deindex(ss, key)
@@ -350,11 +374,16 @@ func (m *Manager) releaseOn(key string, ss Session) {
 
 // ended reports whether ss's lease l on a key it holds locks on has run out. An
 // unscoped session without a deadline there is leased as a whole, or not at all.
-func (l keyLease) ended(ss Session, now time.Time) bool {
-	if ss.Principal == "" && l.deadline.IsZero() {
+// One that is still renewing has given the key up once two whole rounds left it
+// out: with many keys or a slow filer, a round can take longer than the lease.
+func (st *sessionState) ended(ss Session, l keyLease, now time.Time) bool {
+	if ss.Principal != "" {
+		return !now.Before(l.deadline)
+	}
+	if l.deadline.IsZero() || now.Before(l.deadline) {
 		return false
 	}
-	return !now.Before(l.deadline)
+	return !now.Before(st.named.Add(l.ttl)) || st.pass > l.pass+2
 }
 
 // live returns key's set after dropping the locks of sessions whose lease on
@@ -373,11 +402,11 @@ func (m *Manager) live(key string) *Set {
 		if _, seen := expired[ss]; seen {
 			continue
 		}
-		var lease keyLease
-		if st := m.sessions[ss]; st != nil {
-			lease = st.keys[key]
+		st := m.sessions[ss]
+		if st == nil {
+			st = &sessionState{}
 		}
-		if !lease.ended(ss, now) {
+		if !st.ended(ss, st.keys[key], now) {
 			continue
 		}
 		if expired == nil {
@@ -404,7 +433,8 @@ func (m *Manager) live(key string) *Set {
 // lease sets ss's lease on key to lease's deadline, held under lease.Grant.
 func (m *Manager) lease(ss Session, key string, lease Lease) {
 	st := m.session(ss)
-	l := keyLease{deadline: laterOf(st.keys[key].deadline, m.deadline(lease)), grant: lease.Grant}
+	l := st.keys[key]
+	l.deadline, l.grant, l.ttl, l.pass = laterOf(l.deadline, m.deadline(lease)), lease.Grant, lease.TTL, st.pass
 	st.keys[key] = l
 	st.lowerFloor(l)
 }

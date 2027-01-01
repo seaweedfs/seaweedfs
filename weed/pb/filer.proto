@@ -549,6 +549,10 @@ message PosixLockRequest {
     // before its first renewal. Without it, a session's lease is one for all its
     // keys, and starts with the first renewal.
     bool leased = 7;
+    // round names the round of renewals that a KEEP_ALIVE of a leased session belongs
+    // to, and increases from one to the next. A key's lease lasts until whole rounds
+    // left it out, however long they take.
+    int64 round = 8;
 }
 
 enum PosixLockOp {

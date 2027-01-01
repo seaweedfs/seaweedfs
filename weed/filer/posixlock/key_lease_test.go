@@ -164,3 +164,59 @@ func TestScopedLockWithoutALeaseHoldsNobodyUp(t *testing.T) {
 		t.Fatalf("held %v", held)
 	}
 }
+
+// With many keys or a slow filer, a round of renewals takes longer than the lease.
+func TestUnscopedLeaseLastsForARoundOfRenewals(t *testing.T) {
+	k := newKeyLeaseTest(t)
+	lease := Lease{TTL: testLeaseTTL}
+	keys := []string{"a", "b", "c", "d"}
+	for _, key := range append(keys, "released") {
+		k.lock(key, lease)
+	}
+	for round := range int64(4) {
+		lease.Round = round + 1
+		for _, key := range keys {
+			k.now = k.now.Add(testLeaseTTL * 2 / 3)
+			if lost := k.Reassert(key, Session{Sid: 1}, []Range{holderLock()}, lease); len(lost) > 0 {
+				t.Fatalf("lost %v", lost)
+			}
+			k.ReapExpired(testLeaseTTL)
+			for _, held := range keys {
+				k.wantHeld(held, true, "during a round")
+			}
+		}
+	}
+	k.wantHeld("released", false, "after rounds without it")
+	k.now = k.now.Add(testLeaseTTL)
+	k.wantHeld("a", false, "after the last renewal")
+}
+
+// Each round names a lock that is new. So does nobody the one whose release got lost.
+func TestUnscopedLeaseEndsBesideShortLocks(t *testing.T) {
+	k := newKeyLeaseTest(t)
+	lease := Lease{TTL: testLeaseTTL}
+	k.lock("released", lease)
+	for round, key := range []string{"a", "b", "c", "d"} {
+		lease.Round = int64(round + 1)
+		k.lock(key, lease)
+		k.now = k.now.Add(testLeaseTTL / 3)
+		k.Reassert(key, Session{Sid: 1}, []Range{holderLock()}, lease)
+		k.Unlock(key, holderLock())
+	}
+	k.wantHeld("released", false, "after rounds without it")
+}
+
+// During an upgrade, an older filer on the way passes the locks on without the lease.
+func TestReassertionThroughAnOlderFilerKeepsTheLock(t *testing.T) {
+	k := newKeyLeaseTest(t)
+	k.lock("a", Lease{TTL: testLeaseTTL})
+	for range 6 {
+		k.now = k.now.Add(testLeaseTTL / 3)
+		k.Reassert("a", Session{Sid: 1}, []Range{holderLock()}, Lease{})
+		k.ReapExpired(testLeaseTTL)
+		k.wantHeld("a", true, "renewed all along")
+	}
+	k.now = k.now.Add(testLeaseTTL)
+	k.ReapExpired(testLeaseTTL)
+	k.wantHeld("a", false, "a lease after the last renewal")
+}

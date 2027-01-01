@@ -91,6 +91,7 @@ func (fs *FilerServer) PosixLock(ctx context.Context, req *filer_pb.PosixLockReq
 					Lock:    req.Lock,
 					Locks:   req.Locks,
 					Leased:  req.Leased,
+					Round:   req.Round,
 				}
 				glog.V(4).InfofCtx(ctx, "PosixLock %s op=%v: forwarding to owner %s", req.Key, req.Op, owner)
 				var resp *filer_pb.PosixLockResponse
@@ -117,7 +118,7 @@ func (fs *FilerServer) PosixLock(ctx context.Context, req *filer_pb.PosixLockReq
 		}
 	}
 	if principal == "" && req.Leased {
-		lease = posixlock.Lease{TTL: posixLockSessionTTL}
+		lease = posixlock.Lease{TTL: posixLockSessionTTL, Round: req.Round}
 	}
 	lk := posixRangeFromPb(req.Lock)
 	lk.Principal = principal
