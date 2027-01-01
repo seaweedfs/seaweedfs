@@ -102,6 +102,12 @@ func (s *SFTPService) Serve(listener net.Listener) error {
 
 	for {
 		conn, err := listener.Accept()
+		if ne, ok := err.(net.Error); ok && ne.Temporary() {
+			// such as too many open files: sessions that end free some
+			glog.Warningf("accept incoming connection: %v, trying again", err)
+			time.Sleep(time.Second)
+			continue
+		}
 		if err != nil {
 			return fmt.Errorf("failed to accept incoming connection: %w", err)
 		}

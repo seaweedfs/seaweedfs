@@ -3,10 +3,13 @@ package sftpd
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/pem"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -128,5 +131,40 @@ func TestHandleSSHConnectionUsesPrincipal(t *testing.T) {
 	}
 	if !strings.HasPrefix(string(out), "abcd  /sum") {
 		t.Fatalf("md5sum output = %q, want prefix %q", string(out), "abcd  /sum")
+	}
+}
+
+type failingListener struct {
+	net.Listener
+	errs []error
+}
+
+func (l *failingListener) Addr() net.Addr { return &net.TCPAddr{} }
+
+func (l *failingListener) Accept() (net.Conn, error) {
+	err := l.errs[0]
+	l.errs = l.errs[1:]
+	return nil, &net.OpError{Op: "accept", Net: "tcp", Err: err}
+}
+
+func TestServeGoesOnWhenItIsOutOfFiles(t *testing.T) {
+	_, hostPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, err := ssh.MarshalPrivateKey(hostPriv, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	hostKey := filepath.Join(dir, "host_key")
+	if err := os.WriteFile(hostKey, pem.EncodeToMemory(block), 0600); err != nil {
+		t.Fatal(err)
+	}
+	service := NewSFTPService(&SFTPServiceOptions{SshPrivateKey: hostKey, UserStoreFile: filepath.Join(dir, "users.json")})
+
+	listener := &failingListener{errs: []error{os.NewSyscallError("accept4", syscall.EMFILE), net.ErrClosed}}
+	if err := service.Serve(listener); !errors.Is(err, net.ErrClosed) {
+		t.Errorf("Serve ended with %v, want it to go on until the listener is closed", err)
 	}
 }
