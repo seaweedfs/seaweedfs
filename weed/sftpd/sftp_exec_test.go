@@ -318,6 +318,16 @@ func TestSetstatRejectsOutOfRangeSize(t *testing.T) {
 
 func openTestSession(t *testing.T, fs *SftpServer) ssh.Channel {
 	t.Helper()
+	channel, requests, err := dialTestServer(t, fs).OpenChannel("session", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go ssh.DiscardRequests(requests)
+	return channel
+}
+
+func dialTestServer(t *testing.T, fs *SftpServer) *ssh.Client {
+	t.Helper()
 	_, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -354,12 +364,7 @@ func openTestSession(t *testing.T, fs *SftpServer) ssh.Channel {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = client.Close() })
-	channel, requests, err := client.OpenChannel("session", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	go ssh.DiscardRequests(requests)
-	return channel
+	return client
 }
 
 // A subsystem request has to name the sftp subsystem.
