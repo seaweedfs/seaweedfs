@@ -158,8 +158,6 @@ func (wfs *WFS) importLocks(imp *handoverImport) {
 			wfs.fhLocks.add(rec.Key, owner)
 		}
 	}
-	// From an earlier release, a key says nothing about the inode. One that no open
-	// file goes by any more has a lock that nobody would give up: its lease ends.
 	unclaimed := make(map[string][]posixlock.Range)
 	for _, rec := range imp.routed {
 		if len(rec.Holders) == 0 {
@@ -177,14 +175,58 @@ func (wfs *WFS) importLocks(imp *handoverImport) {
 			}
 		}
 	}
-	if len(unclaimed) == 0 {
-		return
+	if len(unclaimed) > 0 {
+		wfs.importUnclaimedLocks(imp, unclaimed)
 	}
-	for _, open := range imp.fileHandles {
-		key, _ := wfs.posixLockKeyForInode(open.Inode)
+}
+
+// importUnclaimedLocks finds the files of locks from an earlier release, which tells
+// a key's locks but not whose they are: those that go by the key, or else, as the
+// file was renamed since, those that the owner has locks on.
+func (wfs *WFS) importUnclaimedLocks(imp *handoverImport, unclaimed map[string][]posixlock.Range) {
+	open := make(map[uint64]bool)
+	claimed := make(map[string]bool)
+	for _, fh := range imp.fileHandles {
+		open[fh.Inode] = true
+		key, _ := wfs.posixLockKeyForInode(fh.Inode)
 		for _, lk := range unclaimed[key] {
-			wfs.importRoutedLock(open.Inode, key, lk)
+			wfs.importRoutedLock(fh.Inode, key, lk)
+			claimed[key] = true
 		}
+	}
+	lockedBy := func(lk posixlock.Range) (inodes []uint64) {
+		if lk.IsFlock {
+			return []uint64{0} // see heldLockKeys.adopt
+		}
+		var others []uint64
+		for _, hint := range imp.lockHints {
+			if !open[hint.Key] || !slices.Contains(hint.Owners, lk.Owner) {
+				continue
+			}
+			if len(wfs.posixKeys.of(lockHolder{inode: hint.Key, owner: lk.Owner})) == 0 {
+				inodes = append(inodes, hint.Key)
+			} else {
+				others = append(others, hint.Key)
+			}
+		}
+		if len(inodes) == 0 {
+			return others
+		}
+		return inodes
+	}
+	var found []func()
+	for key, locks := range unclaimed {
+		if claimed[key] {
+			continue
+		}
+		for _, lk := range locks {
+			for _, inode := range lockedBy(lk) {
+				found = append(found, func() { wfs.importRoutedLock(inode, key, lk) })
+			}
+		}
+	}
+	for _, add := range found {
+		add()
 	}
 }
 

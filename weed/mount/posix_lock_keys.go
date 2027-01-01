@@ -62,6 +62,33 @@ func (h *heldLockKeys) add(holder lockHolder, key string, fh uint64, granted ...
 	h.m[holder] = held
 }
 
+// adopt gives holder the flocks of its number that have no file, with inode 0: a
+// handover from an earlier release does not tell it. Only one open file has the
+// number while it is locked.
+func (h *heldLockKeys) adopt(holder lockHolder) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	nameless := lockHolder{owner: holder.owner, flock: true}
+	found, ok := h.m[nameless]
+	if !ok || !holder.flock || holder == nameless {
+		return
+	}
+	held := h.m[holder]
+	if held.keys == nil {
+		held.keys = make(map[string]*posixlock.Set)
+	}
+	for key, set := range found.keys {
+		if held.keys[key] == nil {
+			held.keys[key] = &posixlock.Set{}
+		}
+		for _, lk := range set.Locks() {
+			held.keys[key].Grant(lk)
+		}
+	}
+	h.m[holder] = held
+	delete(h.m, nameless)
+}
+
 func (h *heldLockKeys) of(holder lockHolder) []string {
 	h.mu.Lock()
 	defer h.mu.Unlock()

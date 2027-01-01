@@ -843,3 +843,55 @@ func TestHandoverTakesUnlocksAlongThatFailed(t *testing.T) {
 		t.Errorf("%v is locked, want only the range that was not unlocked", held)
 	}
 }
+
+// Release 4.60 tells under which key a lock is, but not of which file, and leaves it
+// there when the file is renamed.
+func TestHandoverOfARenamedFileFromAnEarlierRelease(t *testing.T) {
+	fake, _, b := openLockTestFile(t)
+	key := posixLockKeyPrefix + "/before"
+	locks := []posixlock.Range{
+		{End: 9, Type: posixlock.Write, Sid: b.posixSid, Owner: 7},
+		{Start: 20, End: 29, Type: posixlock.Write, Sid: b.posixSid, Owner: 7},
+		{End: math.MaxUint64, Type: posixlock.Write, Sid: b.posixSid, Owner: 8, IsFlock: true},
+	}
+	for _, lk := range locks {
+		if _, granted, err := fake.locks.TryLock(key, lk, testLease); !granted {
+			t.Fatal(err)
+		}
+	}
+	b.importLocks(&handoverImport{
+		fileHandles: []*hpb.FileHandle{{Inode: b.fh.inode}, {Inode: b.fh.inode + 1}},
+		lockHints:   []*hpb.LockOwners{{Key: b.fh.inode, Owners: []uint64{7}}, {Key: b.fh.inode + 2, Owners: []uint64{7}}},
+		routed:      []*hpb.RoutedKey{{Key: key, Ranges: routedRanges(locks)}},
+	})
+	b.renewPosixLeases()
+	if asked := fake.asked(); !slices.Equal(asked, []string{"KEEP_ALIVE /before"}) {
+		t.Errorf("%v, want the locks renewed", asked)
+	}
+	b.settlePosixLocks()
+	wantLocksOn(t, "once the ranges follow their file", fake, b, "/before", "/tmp")
+	if held := fake.locks.Held(key); len(held) != 1 || !held[0].IsFlock {
+		t.Errorf("%v is left under the old name, want the lock without a file", held)
+	}
+	wantStatus(t, "change the other lock", b.flock(f_RDLCK, 8), fuse.OK)
+	wantLocksOn(t, "once its file is known", fake, b, "/tmp")
+	b.releasePosixOwner(b.fh.inode, 7, 0)
+	b.close(8)
+	wantLocksOn(t, "after the close", fake, b)
+	if kept := b.posixKeys.at(""); len(kept) != 0 || len(b.posixOwn.Snapshot()) != 0 {
+		t.Errorf("%v is kept", kept)
+	}
+}
+
+// The close alone tells the file of a flock as well.
+func TestCloseGivesUpAFlockFromAnEarlierRelease(t *testing.T) {
+	fake, _, b := openLockTestFile(t)
+	key := posixLockKeyPrefix + "/before"
+	lk := posixlock.Range{End: math.MaxUint64, Type: posixlock.Write, Sid: b.posixSid, Owner: 8, IsFlock: true}
+	fake.locks.TryLock(key, lk, testLease)
+	b.importLocks(&handoverImport{routed: []*hpb.RoutedKey{{Key: key, Ranges: routedRanges([]posixlock.Range{lk})}}})
+	b.flock(f_UNLCK, 9)
+	wantLocksOn(t, "after the unlock of another file", fake, b, "/before")
+	b.close(8)
+	wantLocksOn(t, "after the close", fake, b)
+}

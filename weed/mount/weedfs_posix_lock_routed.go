@@ -257,6 +257,7 @@ func (wfs *WFS) keyTurn(key string, how util.LockType) (done func()) {
 // the lock is asked for through.
 func (wfs *WFS) tryRoutedLock(ctx context.Context, holder lockHolder, lk posixlock.Range, fh uint64) (*filer_pb.PosixLockResponse, error) {
 	defer wfs.holderTurn(holder)()
+	wfs.posixKeys.adopt(holder)
 	return wfs.lockKey(ctx, wfs.followFile(ctx, holder), holder, lk, fh)
 }
 
@@ -280,6 +281,7 @@ func (wfs *WFS) lockKey(ctx context.Context, key string, holder lockHolder, lk p
 // its own locks go. fh is 0 for an unlock and the close of a descriptor.
 func (wfs *WFS) routedUnlock(holder lockHolder, lk posixlock.Range, fh uint64) (known bool) {
 	defer wfs.holderTurn(holder)()
+	wfs.posixKeys.adopt(holder)
 	if !wfs.posixKeys.isOf(holder, fh) {
 		return true
 	}

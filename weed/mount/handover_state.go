@@ -272,6 +272,7 @@ type handoverImport struct {
 	dirHandles  []*hpb.DirHandle
 	localLocks  []*hpb.LockSet
 	fhLocks     []*hpb.LockOwners
+	lockHints   []*hpb.LockOwners
 	routed      []*hpb.RoutedKey
 	nfs         []*hpb.NfsRecord
 	atimes      []*hpb.InodeTime
@@ -384,6 +385,8 @@ func (imp *handoverImport) add(frame *hpb.HandoverFrame) error {
 		imp.localLocks = append(imp.localLocks, body.LockSet)
 	case *hpb.HandoverFrame_FhLockOwners:
 		imp.fhLocks = append(imp.fhLocks, body.FhLockOwners)
+	case *hpb.HandoverFrame_LockHint:
+		imp.lockHints = append(imp.lockHints, body.LockHint)
 	case *hpb.HandoverFrame_RoutedKey:
 		imp.routed = append(imp.routed, body.RoutedKey)
 	case *hpb.HandoverFrame_NfsRecord:
