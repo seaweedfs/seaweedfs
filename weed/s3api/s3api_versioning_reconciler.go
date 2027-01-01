@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path"
 	"strconv"
 	"sync"
 	"time"
@@ -297,7 +296,7 @@ func (s3a *S3ApiServer) healVersionsPointer(bucket, object string) error {
 		if err != nil {
 			return err
 		}
-		if entry.Name == path.Base(object) {
+		if versionIdOrNull(entry) == "null" && string(entry.Extended[s3_constants.ExtDeleteMarkerKey]) != "true" {
 			return nil // the null object is current, which leaves the pointer alone
 		}
 	default:

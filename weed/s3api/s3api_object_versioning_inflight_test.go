@@ -656,3 +656,27 @@ func TestHealVersionsPointerRetriesAFailedRepair(t *testing.T) {
 	require.NoError(t, s3a.healVersionsPointer("b", "k"))
 	require.Equal(t, "v_"+id, string(f.entries["/buckets/b/k.versions"].Extended[s3_constants.ExtLatestVersionFileNameKey]))
 }
+
+// The null delete marker of the key "v_null" has the name of the key, and is no null object.
+func TestHealVersionsPointerRetriesAFailedRepairOfAKeyNamedLikeItsMarker(t *testing.T) {
+	old := time.Now().Add(-2 * staleVersionPointerGrace)
+	s3a, f := newHealPointerServer(t, &filer_pb.Entry{}, "")
+	stored := committedAt(&filer_pb.Entry{Name: "v_null.versions", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+		s3_constants.ExtLatestVersionIdKey:       []byte("null"),
+		s3_constants.ExtLatestVersionFileNameKey: []byte("../k2.versions/v_null"),
+	}}, old)
+	f.entries["/buckets/b/v_null.versions"] = stored
+	f.entries["/buckets/b/v_null.versions/v_null"] = &filer_pb.Entry{
+		Name:       "v_null",
+		Attributes: &filer_pb.FuseAttributes{Mtime: old.Unix()},
+		Extended: map[string][]byte{
+			s3_constants.ExtVersionIdKey:    []byte("null"),
+			s3_constants.ExtDeleteMarkerKey: []byte("true"),
+		},
+	}
+	f.updateErr = status.Error(codes.Internal, "store is down")
+	require.Error(t, s3a.healVersionsPointer("b", "v_null"))
+	f.updateErr = nil
+	require.NoError(t, s3a.healVersionsPointer("b", "v_null"))
+	require.Equal(t, "v_null", string(f.entries["/buckets/b/v_null.versions"].Extended[s3_constants.ExtLatestVersionFileNameKey]))
+}
