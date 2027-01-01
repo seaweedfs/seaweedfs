@@ -134,6 +134,28 @@ func TestPeerChangeMovesDirectoryTimesOfAFilerClockAhead(t *testing.T) {
 	}
 }
 
+func TestOwnChangeAfterAPeerChangeFromAClockAhead(t *testing.T) {
+	for _, writeback := range []bool{false, true} {
+		wfs, _, dir := newDirTimesWFS(t)
+		wfs.option.NfsExport = true
+		wfs.option.WritebackCache = writeback
+		ahead := time.Now().Add(time.Hour)
+		deliverPeerDelete(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: ahead.UnixNano(), EventNotification: &filer_pb.EventNotification{
+			NewEntry: fileOfPeer(7, 200), Signatures: []int32{peerSignature},
+		}})
+		wfs.touchDirMtimeCtimeBest(util.FullPath("/dir"))
+		if attr := dirAttr(t, wfs, dir); !movedSince(attr, ahead.Add(1)) {
+			t.Fatalf("writeback %v: the directory shows mtime %d.%09d, want it past the peer's change", writeback, attr.Mtime, attr.Mtimensec)
+		}
+		if !writeback {
+			saveDirTimesNow(t, wfs)
+			if attr := dirAttr(t, wfs, dir); !movedSince(attr, ahead.Add(1)) {
+				t.Fatalf("after the save, the directory shows mtime %d.%09d", attr.Mtime, attr.Mtimensec)
+			}
+		}
+	}
+}
+
 func TestRootTimesTellChangesWithinASecondApart(t *testing.T) {
 	wfs, _, _ := newDirTimesWFS(t)
 	first := dirAttr(t, wfs, 1)

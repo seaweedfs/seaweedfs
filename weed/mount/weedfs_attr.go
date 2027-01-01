@@ -755,6 +755,12 @@ func (wfs *WFS) touchDirFor(dirPath util.FullPath, fh *FileHandle) {
 		go wfs.invalidateKernelListingsOf(inodes)
 	}
 	now := time.Now()
+	if wfs.option.NfsExport {
+		// A peer's change can show a time from a clock ahead (touchDirForPeer).
+		if shown, ok := wfs.dirMtimeOverlay(inodes[0]); ok && !now.After(shown) {
+			now = shown.Add(time.Nanosecond)
+		}
+	}
 	if wfs.option.WritebackCache {
 		for _, inode := range inodes {
 			wfs.setDirMtime(inode, now)
