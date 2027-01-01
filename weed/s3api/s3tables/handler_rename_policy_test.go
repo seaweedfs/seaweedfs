@@ -72,13 +72,15 @@ func TestRenameTableKeepsItsPolicyDeny(t *testing.T) {
 		{name: "condition on the namespace", policy: deny(`"*"`, onNamespace), destNamespace: "ns"},
 		{name: "another table", policy: deny(`"`+bucketARN+`/table/ns/tt"`, ""), destNamespace: "ns", readable: true},
 		{name: "wildcard of the old namespace", policy: deny(`"`+bucketARN+`/table/ns/*"`, ""), destNamespace: "ns2", refused: true},
-		{name: "escaped table ARN", policy: deny(`"`+strings.ReplaceAll(tableARN, "/", `\/`)+`"`, ""), destNamespace: "ns", refused: true},
+		{name: "escaped table ARN", policy: deny(`"`+strings.ReplaceAll(tableARN, "/", `\/`)+`"`, ""), destNamespace: "ns"},
+		{name: "tag with the table ARN", policy: deny(`"*"`, `,"Condition":{"StringEquals":{"aws:ResourceTag/arn":"`+tableARN+`"}}`), destNamespace: "ns"},
 		{name: "condition on the old name", policy: deny(`"`+tableARN+`"`, onName), destNamespace: "ns", refused: true},
 		{name: "condition on the old namespace", policy: deny(`"*"`, onNamespace), destNamespace: "ns2", refused: true},
 	} {
 		for _, renamer := range []string{renameAnalyst, DefaultAccountID} {
 			t.Run(tc.name+"/"+renamer, func(t *testing.T) {
 				fs, m := startRenamePolicyManager(t, tc.policy, "")
+				fs.Get(GetNamespacePath(renameTestBucket, "ns"), "t").Extended[ExtendedKeyTags] = []byte(`{"arn":"` + tableARN + `"}`)
 				if !tc.readable {
 					requireS3TablesError(t, getTableAs(t, m, fs, "ns", "t", renameAnalyst), ErrCodeNoSuchTable)
 				}
@@ -104,23 +106,40 @@ func TestRenameTableKeepsItsPolicyDeny(t *testing.T) {
 	}
 }
 
-// Only the ARN in the policy changes, and it changes with every rename.
+// Only the ARN in a Resource changes, and it changes with every rename.
 func TestRenameTableMovesThePolicyARN(t *testing.T) {
-	const policy = `{ "Id":"kept", "Statement": {"Sid":"ns/t", "Effect":"Allow", "Principal":"other", "Action":"s3tables:GetTable",` +
-		` "Resource":["%[1]s/table/%[2]s", "%[1]s/table/ns/t3", "%[1]s/view/ns/t"]} }`
+	const policy = `{ "Id":"kept", "Statement": [ {"Sid":"%[1]s/table/ns/t", "Effect":"Allow", "Principal":"other", "Action":"s3tables:GetTable",` +
+		` "resource": %[2]s, "Condition":{"StringEquals":{"aws:ResourceTag/arn":"%[1]s/table/ns/t"}} },` +
+		` {"Effect":"Allow","Principal":"other","Action":"s3tables:GetTable","Resource":[ "%[1]s\/table/ns/t3", 7 ]} ]}`
 	bucketARN := mustBucketARN(t)
-	fs, m := startRenamePolicyManager(t, fmt.Sprintf(policy, bucketARN, "ns/t"), "")
+	for _, resource := range []string{`"%s/table/%s"`, `["%s/table/%s","` + bucketARN + `/table/ns/t3","` + bucketARN + `/view/ns/t"]`} {
+		before := fmt.Sprintf(policy, bucketARN, fmt.Sprintf(resource, bucketARN, "ns/t"))
+		fs, m := startRenamePolicyManager(t, before, "")
 
-	from := renameTTo(t, "ns2", "t2")
-	require.NoError(t, runPolicyOp(t, m, fs, "RenameTable", from, DefaultAccountID))
-	assert.Equal(t, fmt.Sprintf(policy, bucketARN, "ns2/t2"),
-		string(fs.Get(GetNamespacePath(renameTestBucket, "ns2"), "t2").Extended[ExtendedKeyPolicy]))
+		from := renameTTo(t, "ns2", "t2")
+		require.NoError(t, runPolicyOp(t, m, fs, "RenameTable", from, DefaultAccountID))
+		assert.Equal(t, fmt.Sprintf(policy, bucketARN, fmt.Sprintf(resource, bucketARN, "ns2/t2")),
+			string(fs.Get(GetNamespacePath(renameTestBucket, "ns2"), "t2").Extended[ExtendedKeyPolicy]))
 
-	back := &RenameTableRequest{TableBucketARN: bucketARN, SourceNamespace: from.DestNamespace, SourceName: from.DestName,
-		DestNamespace: from.SourceNamespace, DestName: from.SourceName}
-	require.NoError(t, runPolicyOp(t, m, fs, "RenameTable", back, DefaultAccountID))
-	assert.Equal(t, fmt.Sprintf(policy, bucketARN, "ns/t"),
-		string(fs.Get(GetNamespacePath(renameTestBucket, "ns"), "t").Extended[ExtendedKeyPolicy]))
+		back := &RenameTableRequest{TableBucketARN: bucketARN, SourceNamespace: from.DestNamespace, SourceName: from.DestName,
+			DestNamespace: from.SourceNamespace, DestName: from.SourceName}
+		require.NoError(t, runPolicyOp(t, m, fs, "RenameTable", back, DefaultAccountID))
+		assert.Equal(t, before, string(fs.Get(GetNamespacePath(renameTestBucket, "ns"), "t").Extended[ExtendedKeyPolicy]))
+	}
+}
+
+func TestMovedPolicyOfOtherForms(t *testing.T) {
+	const src, dest = "arn:aws:s3tables:us-east-1:1:bucket/b/table/ns/t", "arn:aws:s3tables:us-east-1:1:bucket/b/table/ns/t2"
+	for policy, want := range map[string]string{
+		"": "",
+		`{"Statement":{"Resource":"` + src + `"}} `:                             `{"Statement":{"Resource":"` + dest + `"}} `,
+		`{"Statement":{"Resource":"arn:aws:s3tables:*:*:bucket/b/table/ns/t"}}`: `{"Statement":{"Resource":"arn:aws:s3tables:*:*:bucket/b/table/ns/t2"}}`,
+		`{"Statement":[{"Resource":"` + src:                                     `{"Statement":[{"Resource":"` + src,
+		`{"Statement":null}`:                                                    `{"Statement":null}`,
+		`{"Resource":"` + src + `"}`:                                            `{"Resource":"` + src + `"}`,
+	} {
+		assert.Equal(t, want, movedPolicy(policy, src, dest))
+	}
 }
 
 // The bucket policy goes by names, so a caller that it denies something on the table
@@ -131,6 +150,9 @@ func TestRenameTableUnderABucketPolicyDeny(t *testing.T) {
 		return `{"Effect":"Deny","Principal":"` + renameAnalyst + `","Action":"s3tables:` + action + `","Resource":"` + resource + `"` + condition + `}`
 	}
 	const onNamespace = `,"Condition":{"StringEquals":{"s3tables:namespace":"ns"}}`
+	const onRequestTag = `,"Condition":{"StringEquals":{"aws:RequestTag/env":"prod","s3tables:namespace":"%s"}}`
+	const onTagKeys = `,"Condition":{"StringEquals":{"s3tables:namespace":"ns"},"ForAnyValue:StringEquals":{"aws:TagKeys":"env"}}`
+	const onTableTag = `,"Condition":{"StringEquals":{"s3tables:namespace":"ns","aws:ResourceTag/env":"prod"}}`
 
 	for _, tc := range []struct {
 		name, deny, destNamespace string
@@ -140,6 +162,11 @@ func TestRenameTableUnderABucketPolicyDeny(t *testing.T) {
 		{"condition on the old namespace", deny("GetTable", "*", onNamespace), "ns2", true},
 		{"condition on the namespace", deny("GetTable", "*", onNamespace), "ns", false},
 		{"any table", deny("GetTable", "*", ""), "ns2", false},
+		{"request tag in the old namespace", deny("TagResource", "*", fmt.Sprintf(onRequestTag, "ns")), "ns2", true},
+		{"tag keys in the old namespace", deny("UntagResource", "*", onTagKeys), "ns2", true},
+		{"request tag in the namespace", deny("TagResource", "*", fmt.Sprintf(onRequestTag, "ns")), "ns", false},
+		{"request tag in another namespace", deny("TagResource", "*", fmt.Sprintf(onRequestTag, "ns3")), "ns2", false},
+		{"tag that the table does not have", deny("DeleteTable", "*", onTableTag), "ns2", false},
 		{"creating in the old namespace", deny("CreateTable", "*", onNamespace), "ns2", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

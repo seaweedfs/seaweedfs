@@ -1949,6 +1949,7 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 		IdentityActions:  identityActions,
 		ActionBoundary:   h.actionBoundaryFor(r),
 		IdentityPolicy:   h.identityPolicyFor(r),
+		anyRequestTags:   true,
 	}
 	destContext := *srcContext
 	destContext.Namespace, destContext.TableName = destNamespace, destName
