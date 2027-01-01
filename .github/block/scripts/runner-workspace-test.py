@@ -26,7 +26,8 @@ def step(text, name):
     marker = "      - name: " + name + "\n"
     if text.count(marker) != 1:
         raise AssertionError("missing or duplicate " + name)
-    return text.split(marker, 1)[1].split("\n      - name:", 1)[0]
+    # It ends where the next step starts, or the next job.
+    return re.split(r"\n(?:      - name:| {0,5}\S)", text.split(marker, 1)[1], maxsplit=1)[0]
 
 
 def code(block):
