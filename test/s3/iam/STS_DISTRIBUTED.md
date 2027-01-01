@@ -352,8 +352,8 @@ points and are not interchangeable:
   token.
 
 Permission and bucket policies see the claims of the token as `jwt:` keys, and each value of
-a claim that is a list. `jwt:roles` is the `roles` claim; the role that `roleMapping` chose is
-the principal, `aws:PrincipalArn`.
+a claim that is a list. They do not see `aud`, `exp`, `iat`, `nbf` and `jti`. `jwt:roles` is
+the `roles` claim; the role that `roleMapping` chose is the principal, `aws:PrincipalArn`.
 
 A rule's `value` is compared with the claim case-sensitively, like `StringLike` in a trust
 policy; `*` and `?` are wildcards. Write it in the spelling the provider puts into the
