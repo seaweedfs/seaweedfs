@@ -761,6 +761,14 @@ func evaluateConditions(conditions PolicyConditions, contextValues map[string][]
 			if ifExists && len(contextVals) == 0 && (objectEntry != nil || !strings.HasPrefix(key, ExistingObjectTagPrefix)) {
 				continue
 			}
+			// Without a value in the request, only Null depends on that of the policy.
+			unusableDecides := (len(contextVals) > 0 || operator == "Null") && UnusableValueDecides(operator, effect == PolicyEffectDeny)
+			if value.hasNull && unusableDecides {
+				if effect == PolicyEffectDeny {
+					continue
+				}
+				return false
+			}
 			if original := originalGrants[key]; len(original) != 0 && IsGrantConditionKey(key) {
 				// Extra values can only make ForAllValues fail, so it keeps the canonical list.
 				switch strings.TrimPrefix(operator, "ForAnyValue:") {
@@ -789,8 +797,7 @@ func evaluateConditions(conditions PolicyConditions, contextValues map[string][]
 				for i, v := range expectedValues {
 					substitutedValues[i] = SubstituteVariables(v, contextValues, claims)
 				}
-				// Without a value in the request, only Null depends on that of the policy.
-				if (len(contextVals) > 0 || operator == "Null") && unreadableDecides(operator, substitutedValues, effect) {
+				if unusableDecides && hasUnreadable(operator, substitutedValues) {
 					return effect == PolicyEffectDeny
 				}
 				return conditionEvaluator.Evaluate(substitutedValues, contextVals)

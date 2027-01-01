@@ -75,6 +75,24 @@ func TestConditionValuesInBothEngines(t *testing.T) {
 		{"NotIpAddress", "aws:SourceIp", `["10.1.2","10.0.0.0/8"]`, false, false},
 		{"NotIpAddress", "aws:SourceIp", `["10.1.2","11.0.0.0/8"]`, false, true},
 
+		// A null is a value that cannot be compared.
+		{"NumericLessThan", "s3:max-keys", `[null]`, false, true},
+		{"NumericLessThan", "s3:max-keys", `[null,"5"]`, false, true},
+		{"NumericNotEquals", "s3:max-keys", `[null,"5"]`, false, true},
+		{"StringEquals", "aws:username", `null`, false, true},
+		{"StringEquals", "aws:username", `[null,"100"]`, true, true},
+		{"StringLike", "aws:username", `[null,"200"]`, false, true},
+		{"StringNotEquals", "aws:username", `[null,"200"]`, false, true},
+		{"StringNotEquals", "aws:username", `[null,"100"]`, false, false},
+		{"ArnLike", "aws:username", `[null]`, false, true},
+		{"ForAllValues:StringEquals", "aws:username", `[null]`, false, true},
+		{"IpAddress", "aws:SourceIp", `[null]`, false, true},
+		{"Bool", "aws:SecureTransport", `null`, false, true},
+		{"Null", "aws:SecureTransport", `[null]`, false, true},
+		{"Null", "aws:referer", `null`, false, true},
+		{"StringEquals", "aws:referer", `[null]`, false, false},
+		{"StringEqualsIfExists", "aws:referer", `[null]`, true, true},
+
 		// The request has no value to compare with.
 		{"NumericLessThan", "s3:object-lock-remaining-retention-days", `"ten"`, false, false},
 		{"NumericLessThanIfExists", "s3:object-lock-remaining-retention-days", `"ten"`, true, true},
@@ -101,6 +119,22 @@ func TestConditionValuesInBothEngines(t *testing.T) {
 	}
 }
 
+// So are an object and a list in a list, with which a bucket policy does not load at all.
+func TestStoredConditionWithObject(t *testing.T) {
+	engine := newMemoryPolicyEngine(t)
+	for _, values := range []string{`{"a":"b"}`, `[{"a":"b"}]`, `[["100"]]`, `["200",["100"]]`} {
+		for effect, want := range map[string]bool{"Allow": false, "Deny": true} {
+			var document PolicyDocument
+			require.NoError(t, json.Unmarshal([]byte(fmt.Sprintf(`{"Version":"2012-10-17","Statement":[{"Effect":%q,"Action":"s3:ListBucket","Resource":"*","Condition":{"StringEquals":{"aws:username":%s}}}]}`, effect, values)), &document))
+			result, err := engine.EvaluatePolicyDocument(context.Background(), &EvaluationContext{
+				Action: "s3:ListBucket", Resource: "arn:aws:s3:::b", RequestContext: map[string]interface{}{"aws:username": "100"},
+			}, "p", &document, EffectDeny)
+			require.NoError(t, err)
+			assert.Equal(t, want, len(result.MatchingStatements) > 0, "%s with %s", effect, values)
+		}
+	}
+}
+
 func TestSubmittedPolicyConditionValues(t *testing.T) {
 	policy := `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"sts:AssumeRole","Condition":{%q:{"aws:k":%s}}}]}`
 	for _, tt := range []struct {
@@ -116,6 +150,12 @@ func TestSubmittedPolicyConditionValues(t *testing.T) {
 		{"Bool", `"no"`, false},
 		{"IpAddress", `"10.1.2"`, false},
 		{"StringEquals", `"no"`, true},
+		{"StringEquals", `""`, true},
+		{"StringEquals", `null`, false},
+		{"StringEquals", `["a",null]`, false},
+		{"StringEquals", `{"a":"b"}`, false},
+		{"StringEquals", `["a",{"b":"c"}]`, false},
+		{"NumericLessThan", `[["10"]]`, false},
 	} {
 		text := fmt.Sprintf(policy, tt.operator, tt.value)
 		var submitted SubmittedPolicy

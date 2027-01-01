@@ -92,9 +92,12 @@ func readConditionValue(operator, value string) (err error) {
 	return err
 }
 
-// unreadableDecides reports whether a value that the operator cannot read decides the condition:
-// left out, it would make a Deny apply to less, and an Allow with a negated operator to more.
-func unreadableDecides(operator string, values []string, effect PolicyEffect) bool {
-	return strings.Contains(operator, "Not") != (effect == PolicyEffectDeny) &&
-		slices.ContainsFunc(values, func(value string) bool { return readConditionValue(operator, value) != nil })
+// UnusableValueDecides reports whether a value that cannot be compared decides the condition: left
+// out, it would make a Deny apply to less, and an Allow with a negated operator to more.
+func UnusableValueDecides(operator string, deny bool) bool {
+	return strings.Contains(operator, "Not") != deny
+}
+
+func hasUnreadable(operator string, values []string) bool {
+	return slices.ContainsFunc(values, func(value string) bool { return readConditionValue(operator, value) != nil })
 }

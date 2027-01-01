@@ -67,6 +67,23 @@ func TestSubmittedConditionValues(t *testing.T) {
 	}
 	assert.NoError(t, CheckConditionValue("StringEquals", ""))
 
+	for value, valid := range map[string]bool{`""`: true, `7`: true, `null`: false, `["1",null]`: false, `{"a":"b"}`: false, `["1",["2"]]`: false} {
+		var submitted SubmittedPolicy
+		text := `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:*","Resource":"arn:aws:s3:::b/*","Condition":{"StringEquals":{"aws:k":` + value + `}}}]}`
+		assert.Equal(t, valid, json.Unmarshal([]byte(text), &submitted) == nil, value)
+	}
+
 	// A stored policy stays.
 	require.NoError(t, NewPolicyEngine().SetBucketPolicy("b", policy("DateLessThan", "tomorrow")))
+}
+
+// A null among the values of a stored condition is still there when the policy is written again.
+func TestConditionKeepsNull(t *testing.T) {
+	for _, text := range []string{`{"StringEquals":{"aws:k":[null]}}`, `{"StringEquals":{"aws:k":[null,"1"]}}`} {
+		var conditions PolicyConditions
+		require.NoError(t, json.Unmarshal([]byte(text), &conditions))
+		written, err := json.Marshal(conditions)
+		require.NoError(t, err)
+		assert.JSONEq(t, text, string(written))
+	}
 }

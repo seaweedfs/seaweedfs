@@ -165,7 +165,10 @@ func (p *SubmittedPolicy) UnmarshalJSON(data []byte) error {
 			if err := policy_engine.CheckOperator(operator); err != nil {
 				return fmt.Errorf("statement %d: %w", i, err)
 			}
-			for _, values := range statement.Condition[operator] {
+			for key, values := range statement.Condition[operator] {
+				if hasIncomparable(values) {
+					return fmt.Errorf("statement %d: condition %s on %q: a value must be a string, a number or a boolean", i, operator, key)
+				}
 				for _, value := range conditionStrings(values) {
 					if err := policy_engine.CheckConditionValue(operator, value); err != nil {
 						return fmt.Errorf("statement %d: %w", i, err)
@@ -1131,6 +1134,9 @@ func (e *PolicyEngine) matchesConditions(conditions map[string]map[string]interf
 
 // matchesCopySource checks a condition on the object that a request copies.
 func (e *PolicyEngine) matchesCopySource(conditionType string, value interface{}, evalCtx *EvaluationContext, effect string) bool {
+	if hasIncomparable(value) {
+		return e.evaluateConditionBlock(conditionType, map[string]interface{}{policy_engine.CopySourceKey: value}, evalCtx)
+	}
 	version, _ := evalCtx.contextValue(policy_engine.CopySourceVersionKey)
 	patterns := policy_engine.CopySourcePatterns(conditionType, conditionStrings(value), conditionStrings(version), func(v string) string {
 		return expandPolicyVariables(v, evalCtx)
@@ -1170,6 +1176,19 @@ func (e *PolicyEngine) evaluateConditionBlock(conditionType string, block map[st
 		conditionType = strings.TrimPrefix(conditionType, "ForAnyValue:")
 		// ForAnyValue is the default behavior (Any context value matches Any condition value),
 		// so we just strip the prefix
+	}
+
+	for key, value := range block {
+		if !hasIncomparable(value) || !policy_engine.UnusableValueDecides(conditionType, evalCtx.denies) {
+			continue
+		}
+		if contextValue, _ := evalCtx.contextValue(key); conditionType == "Null" || len(conditionStrings(contextValue)) > 0 {
+			if !evalCtx.denies {
+				return false
+			}
+			block = maps.Clone(block)
+			delete(block, key)
+		}
 	}
 
 	for key, value := range block {
@@ -1350,6 +1369,22 @@ func conditionItems(value interface{}) []interface{} {
 		items = append(items, v)
 	}
 	return items
+}
+
+// hasIncomparable reports whether a value of a policy is, or has in its list, a null, an object
+// or another list, which no value of a request can be compared with.
+func hasIncomparable(value interface{}) bool {
+	items, isList := value.([]interface{})
+	if !isList {
+		items = []interface{}{value}
+	}
+	return slices.ContainsFunc(items, func(item interface{}) bool {
+		switch item.(type) {
+		case nil, map[string]interface{}, []interface{}:
+			return true
+		}
+		return false
+	})
 }
 
 // conditionStrings returns the values of conditionItems as strings.
