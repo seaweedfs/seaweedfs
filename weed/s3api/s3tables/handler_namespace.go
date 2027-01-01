@@ -21,6 +21,12 @@ import (
 // letting the caller name itself the bucket's owner before any check runs.
 var errOwnerlessBucket = fmt.Errorf("table bucket has no owner metadata")
 
+// maxNamespaceRecord bounds the stored record of a namespace, which every read
+// and write of the namespace carries whole.
+const maxNamespaceRecord = 1 << 20
+
+var errNamespaceTooLarge = fmt.Errorf("the properties of a namespace can take at most %d bytes", maxNamespaceRecord)
+
 // mayRepairOwnerlessBucket reports whether the caller may repair a bucket in
 // that state: the admin or a trusted internal handler. hasAdminAction also
 // answers s3tables:*, an operation grant, not administrator status.
@@ -235,6 +241,10 @@ func (h *S3TablesHandler) handleCreateNamespace(w http.ResponseWriter, r *http.R
 	if err != nil {
 		h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to marshal namespace metadata")
 		return fmt.Errorf("failed to marshal metadata: %w", err)
+	}
+	if len(metadataBytes) > maxNamespaceRecord {
+		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, errNamespaceTooLarge.Error())
+		return errNamespaceTooLarge
 	}
 
 	// The unfinished mark keeps a table or view from being created in the
@@ -511,7 +521,12 @@ func (h *S3TablesHandler) handleUpdateNamespace(w http.ResponseWriter, r *http.R
 			if !isNamespaceCreatedAt(metadata.CreatedAt)(&filer_pb.Entry{Extended: extended}) {
 				return fmt.Errorf("%w: %s holds another namespace", ErrConcurrentUpdate, namespacePath)
 			}
+			// A record that is over the bound already may shrink.
+			limit := max(maxNamespaceRecord, len(extended[ExtendedKeyMetadata]))
 			if req.PropertyChanges == nil {
+				if len(metadataBytes) > limit {
+					return errNamespaceTooLarge
+				}
 				extended[ExtendedKeyMetadata] = metadataBytes
 				return nil
 			}
@@ -528,11 +543,18 @@ func (h *S3TablesHandler) handleUpdateNamespace(w http.ResponseWriter, r *http.R
 			if err != nil {
 				return fmt.Errorf("marshal namespace metadata of %s: %w", namespacePath, err)
 			}
+			if len(changed) > limit {
+				return errNamespaceTooLarge
+			}
 			extended[ExtendedKeyMetadata] = changed
 			return nil
 		})
 	})
 	if err != nil {
+		if errors.Is(err, errNamespaceTooLarge) {
+			h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
+			return err
+		}
 		if errors.Is(err, ErrConcurrentUpdate) {
 			h.writeError(w, http.StatusConflict, ErrCodeConflict, "namespace changed during update, retry the request")
 			return err

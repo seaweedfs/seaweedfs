@@ -231,7 +231,8 @@ func TestUpdateNamespacePropertiesOneAfterAnother(t *testing.T) {
 	}
 }
 
-// A missing namespace answers 404 and a body that is not JSON 400, as before.
+// A missing namespace answers 404, a body that is not JSON and properties over
+// the bound 400.
 func TestUpdateNamespacePropertiesErrors(t *testing.T) {
 	e := newConflictEnv(t)
 	for _, tc := range []struct {
@@ -240,13 +241,14 @@ func TestUpdateNamespacePropertiesErrors(t *testing.T) {
 	}{
 		{"nosuch", `{"updates":{"a":"1"}}`, "NoSuchNamespaceException", http.StatusNotFound},
 		{conflictNamespace, `{"updates":`, "BadRequestException", http.StatusBadRequest},
+		{conflictNamespace, `{"updates":{"a":"` + strings.Repeat("a", 1<<20) + `"}}`, "BadRequestException", http.StatusBadRequest},
 	} {
 		req := httptest.NewRequest(http.MethodPost, "/v1/"+conflictBucket+"/namespaces/"+tc.namespace+"/properties", strings.NewReader(tc.body))
 		rec := httptest.NewRecorder()
 		e.router.ServeHTTP(rec, req)
 		var resp ErrorResponse
 		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || rec.Code != tc.status || resp.Error.Type != tc.errType {
-			t.Errorf("%s %s: %d %s, want %d %s", tc.namespace, tc.body, rec.Code, rec.Body.String(), tc.status, tc.errType)
+			t.Errorf("%s %.40s: %d %s, want %d %s", tc.namespace, tc.body, rec.Code, rec.Body.String(), tc.status, tc.errType)
 		}
 	}
 	if props := e.namespaceProperties(); len(props) != 0 {

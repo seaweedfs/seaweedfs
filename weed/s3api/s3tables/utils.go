@@ -271,6 +271,9 @@ func ValidateEncryptionConfiguration(cfg map[string]interface{}, sseField string
 	if _, ok := cfg["kmsKeyArn"]; ok {
 		return fmt.Errorf("kmsKeyArn is not supported")
 	}
+	if len(cfg) > 1 {
+		return fmt.Errorf("encryptionConfiguration takes only %s", sseField)
+	}
 	return nil
 }
 
