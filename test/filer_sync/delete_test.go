@@ -79,7 +79,9 @@ func TestDeleteOfAFolderWrittenToOnTheOtherSide(t *testing.T) {
 	b.lock(bucket + "/locked/new")
 	b.must(b.put(bucket+"/unlocked/new", "two"))
 
-	startSync(t, a, b, "/", "/", false)
+	// Both ways at once, the file in unlocked can get to a before it is deleted
+	// here: a makes the folder for it again, which then comes back to b.
+	running = startSync(t, a, b, "/", "/", true)
 	b.waitGone(bucket + "/empty")
 	b.waitGone(bucket + "/unlocked")
 	for _, folder := range folders {
@@ -88,6 +90,9 @@ func TestDeleteOfAFolderWrittenToOnTheOtherSide(t *testing.T) {
 		a.must(a.put(bucket+folder+"/last", "three"))
 		b.waitContent("three", bucket+folder+"/last")
 	}
+	running.stop()
+
+	startSync(t, a, b, "/", "/", false)
 	b.waitContent("two", bucket+"/written/new/deep", bucket+"/locked/new")
 	a.waitContent("two", bucket+"/written/new/deep", bucket+"/locked/new")
 	entry, err := b.entry(bucket + "/marker")
