@@ -1,0 +1,92 @@
+package weed_server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"path"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+)
+
+// A file is created in the folder where a lookup, an update or a delete with the same
+// spelling of the folder finds it.
+func TestCreatesCleanTheirFolder(t *testing.T) {
+	h := newLinkingFilers(t, newMapStore(t))
+	file := func() *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "new", Attributes: raceFileAttributes(), Content: []byte("text")}
+	}
+	creates := map[string]func(ctx context.Context, client filer_pb.SeaweedFilerClient, from, folder string) error{
+		"create": func(ctx context.Context, client filer_pb.SeaweedFilerClient, _, folder string) error {
+			return filer_pb.CreateEntry(ctx, client, &filer_pb.CreateEntryRequest{Directory: folder, Entry: file()})
+		},
+		"exclusive create": func(ctx context.Context, client filer_pb.SeaweedFilerClient, _, folder string) error {
+			return filer_pb.CreateEntry(ctx, client, &filer_pb.CreateEntryRequest{Directory: folder, Entry: file(), OExcl: true})
+		},
+		"transaction": func(ctx context.Context, client filer_pb.SeaweedFilerClient, _, folder string) error {
+			resp, err := client.ObjectTransaction(ctx, &filer_pb.ObjectTransactionRequest{LockKey: path.Clean(folder) + "/new", Mutations: []*filer_pb.ObjectMutation{
+				{Type: filer_pb.ObjectMutation_PUT, Directory: folder, Entry: file()},
+			}})
+			if err == nil && resp.Error != "" {
+				err = errors.New(resp.Error)
+			}
+			return err
+		},
+		"append": func(ctx context.Context, client filer_pb.SeaweedFilerClient, _, folder string) error {
+			_, err := client.AppendToEntry(ctx, &filer_pb.AppendToEntryRequest{Directory: folder, EntryName: "new", Chunks: raceChunk("3,0100000001")})
+			return err
+		},
+		"link": func(ctx context.Context, client filer_pb.SeaweedFilerClient, from, folder string) error {
+			resp, err := client.LinkEntry(ctx, &filer_pb.LinkEntryRequest{OldDirectory: from, OldName: "x", Inode: 77, NewDirectory: folder, NewName: "new"})
+			if err == nil && resp.GetCreated().GetError() != "" {
+				err = errors.New(resp.Created.Error)
+			}
+			return err
+		},
+		"rename": func(ctx context.Context, client filer_pb.SeaweedFilerClient, from, folder string) error {
+			_, err := client.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{OldDirectory: from, OldName: "x", NewDirectory: folder, NewName: "new"})
+			return err
+		},
+		"stream rename": func(ctx context.Context, client filer_pb.SeaweedFilerClient, from, folder string) error {
+			stream, err := client.StreamRenameEntry(ctx, &filer_pb.StreamRenameEntryRequest{OldDirectory: from, OldName: "x", NewDirectory: folder, NewName: "new"})
+			for err == nil {
+				_, err = stream.Recv()
+			}
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		},
+	}
+	for name, create := range creates {
+		for spelling, cleaned := range map[string]bool{"%s/": true, "%s//": true, "/%s": true, "%s//sub": true, "%s/./sub": false, "%s/sub/..": false} {
+			t.Run(name+" in "+spelling, func(t *testing.T) {
+				r := h.newFile(77)
+				folder := fmt.Sprintf(spelling, r.dir)
+				var listed []string
+				err := r.call(h.addrA, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+					if err := create(ctx, client, r.dir, folder); err != nil {
+						return err
+					}
+					found, err := client.LookupDirectoryEntry(ctx, &filer_pb.LookupDirectoryEntryRequest{Directory: folder, Name: "new"})
+					require.NoError(t, err)
+					require.Equal(t, "new", found.Entry.Name)
+					return filer_pb.SeaweedList(ctx, client, path.Clean(folder), "new", func(entry *filer_pb.Entry, _ bool) error {
+						listed = append(listed, entry.Name)
+						return nil
+					}, "", false, 2)
+				})
+				if !cleaned {
+					require.Error(t, err)
+					return
+				}
+				require.NoError(t, err)
+				require.Equal(t, []string{"new"}, listed)
+			})
+		}
+	}
+}

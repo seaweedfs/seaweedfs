@@ -267,10 +267,20 @@ func (fs *FilerServer) lookupFileId(ctx context.Context, fileId string) (targetU
 	return
 }
 
+// cleanFolder returns the folder that a lookup, an update or a delete takes dir for, to create
+// an entry there. One with a "." or ".." is left as it is, and the create refuses it.
+func cleanFolder(dir string) string {
+	if !strings.HasPrefix(dir, "/") || util.FullPath(dir).HasDotSegment() {
+		return dir
+	}
+	return util.Join(dir)
+}
+
 func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest) (resp *filer_pb.CreateEntryResponse, err error) {
 	if req.Entry == nil {
 		return nil, status.Error(codes.InvalidArgument, "an entry is required")
 	}
+	req.Directory = cleanFolder(req.Directory)
 
 	glog.V(4).InfofCtx(ctx, "CreateEntry %v/%v", req.Directory, req.Entry.Name)
 	if len(req.Entry.HardLinkId) > 0 {
@@ -796,6 +806,12 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 				return &filer_pb.ObjectTransactionResponse{}, err
 			}
 			return resp, nil
+		}
+	}
+
+	for _, m := range req.Mutations {
+		if m.Type == filer_pb.ObjectMutation_PUT {
+			m.Directory = cleanFolder(m.Directory)
 		}
 	}
 
@@ -2522,6 +2538,7 @@ func (e *appendConditionRefused) Error() string { return e.st.Message() }
 // outcome it does not know: any other error that carries one of them is
 // reported as Aborted.
 func (fs *FilerServer) AppendToEntry(ctx context.Context, req *filer_pb.AppendToEntryRequest) (*filer_pb.AppendToEntryResponse, error) {
+	req.Directory = cleanFolder(req.Directory)
 	fullpath := util.NewFullPath(req.Directory, req.EntryName)
 	key := entryRouteKey(fullpath)
 	conditions := req.GetMustExist() || req.GetExpectedInode() != 0
