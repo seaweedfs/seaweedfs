@@ -100,11 +100,15 @@ func (s *Server) handleCommitTransaction(w http.ResponseWriter, r *http.Request)
 	}
 
 	// Phase 3: flip each table's pointer xattr; on failure roll back prior flips.
+	// A client that leaves in between must not stop it half way.
+	ctx := context.WithoutCancel(r.Context())
 	for i := range prepared {
 		pc := &prepared[i]
-		if err := s.flipTablePointer(r.Context(), bucketARN, identityName, pc); err != nil {
-			rolledBack := s.rollbackTablePointers(r.Context(), bucketARN, identityName, prepared[:i])
-			s.cleanupPreparedMetadata(r.Context(), prepared, cleanupSafeMetadata(prepared, i, rolledBack))
+		if err := s.flipTablePointer(ctx, bucketARN, identityName, pc); err != nil {
+			rolledBack := s.rollbackTablePointers(ctx, bucketARN, identityName, prepared[:i])
+			safe := cleanupSafeMetadata(prepared, i, rolledBack)
+			safe[i] = registrationRefused(err)
+			s.cleanupPreparedMetadata(ctx, prepared, safe)
 			// 409 would have the client apply a change a table kept once more.
 			for _, restored := range rolledBack {
 				if !restored {
@@ -112,6 +116,11 @@ func (s *Server) handleCommitTransaction(w http.ResponseWriter, r *http.Request)
 						"the transaction failed after some of its tables were committed, and not all of them could be rolled back: "+err.Error())
 					return
 				}
+			}
+			if !safe[i] {
+				writeError(w, http.StatusInternalServerError, "CommitStateUnknownException",
+					fmt.Sprintf("the transaction failed and table %s may have been committed: %v", fullName(pc.namespace, pc.tableName), err))
+				return
 			}
 			if isS3TablesConflict(err) {
 				writeError(w, http.StatusConflict, "CommitFailedException", commitConflictMessage(err))
@@ -419,7 +428,7 @@ func (s *Server) cleanupPreparedMetadata(ctx context.Context, prepared []prepare
 	for i := range prepared {
 		pc := &prepared[i]
 		if i < len(safe) && !safe[i] {
-			glog.Errorf("Iceberg: CommitTransaction keeping metadata %s; %s rollback failed and still references it", pc.newMetadataLoc, pc.tableName)
+			glog.Errorf("Iceberg: CommitTransaction keeping metadata %s; %s may still reference it", pc.newMetadataLoc, pc.tableName)
 			continue
 		}
 		if cleanupErr := s.deleteMetadataFile(ctx, pc.metadataBucket, pc.metadataPath, pc.metadataFileName); cleanupErr != nil {

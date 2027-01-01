@@ -77,9 +77,9 @@ func (s *Server) discardStagedMetadata(ctx context.Context, metadataBucket, meta
 	}
 }
 
-// registrationRefused reports whether a failed registration was refused
-// before any record pointing at the staged file became visible, so the file can
-// go. A name already taken, a conflict, and any other 4xx are refused that way:
+// registrationRefused reports whether a failed registration, or a commit that
+// repoints a record, was refused before any record pointing at the staged file
+// became visible, so the file can go. A name already taken, a conflict, and any other 4xx are refused that way:
 // the create wrote nothing, or backed out what it wrote, or lost its
 // still-hidden record to another create. One conflict is not: a create whose
 // record was already visible, and was updated or renamed away before the
