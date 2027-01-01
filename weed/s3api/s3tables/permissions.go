@@ -234,6 +234,9 @@ type PolicyContext struct {
 	// IdentityPolicy judges an action on a resource under the IAM policies
 	// attached to the caller and its groups; nil when none can apply.
 	IdentityPolicy func(action, resource string, ctx *PolicyContext) (allowed, denied bool)
+	// StatedDenyOnly makes only a Deny statement count as denied in
+	// IdentityPolicy, and not a session policy that leaves the action out.
+	StatedDenyOnly bool
 	// isOwner tells the owner of the table bucket from the other identities of
 	// its account; nil when the principal stands for the caller alone.
 	isOwner func(principal string) bool
@@ -336,6 +339,9 @@ func CheckPolicyElements(raw string) error {
 // ARN, an unusable condition is skipped on an Allow and vetoes everything on a
 // Deny, and a null Condition reads as none, so the Allow grants unconditionally.
 func validatePolicyDocument(raw string) error {
+	if len(raw) > policy_engine.MaxBucketPolicySize {
+		return fmt.Errorf("invalid policy document: %d bytes exceeds the %d byte limit", len(raw), policy_engine.MaxBucketPolicySize)
+	}
 	var doc PolicyDocument
 	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
 		return fmt.Errorf("invalid policy document: %w", err)
@@ -355,7 +361,8 @@ func validatePolicyDocument(raw string) error {
 			return fmt.Errorf("invalid policy document: a statement's Condition must be under one key, spelled Condition")
 		}
 		for operator, keys := range stmt.Condition {
-			if _, err := policy_engine.GetConditionEvaluator(operator); err != nil {
+			base, _ := policy_engine.CutIfExists(operator)
+			if _, err := policy_engine.GetConditionEvaluator(base); err != nil {
 				return fmt.Errorf("invalid policy document: condition operator %q is not supported", operator)
 			}
 			// An operator with no keys holds for every request.
@@ -394,6 +401,7 @@ func ConditionValue(operator string, v interface{}) bool {
 	if !ok {
 		list = []interface{}{v}
 	}
+	operator, _ = policy_engine.CutIfExists(operator)
 	base, qualified := strings.CutPrefix(operator, "ForAllValues:")
 	if !qualified {
 		base, _ = strings.CutPrefix(operator, "ForAnyValue:")
@@ -693,9 +701,8 @@ func checkPermission(operation, principal, owner, resourcePolicy, resourceARN st
 		return false
 	}
 
-	// Owner always has permission. Being in the owner's account is not enough.
-	if principal == owner && (ctx == nil || ctx.isOwner == nil || ctx.isOwner(principal)) ||
-		matchesLegacySubject(owner, principal, ctx) {
+	// Owner always has permission.
+	if isOwner(principal, owner, ctx) {
 		return true
 	}
 
@@ -863,6 +870,11 @@ func namesArn(principalSpec interface{}, arn string) bool {
 }
 
 func matchCaller(principalSpec interface{}, principal string, ctx *PolicyContext, forDeny bool) bool {
+	// Unwrapped before matching: the matchers follow AWS keys themselves, so
+	// calling them at every level is quadratic in the depth.
+	if p, ok := principalSpec.(map[string]interface{}); ok {
+		return matchCaller(p["AWS"], principal, ctx, forDeny)
+	}
 	if matchPrincipal(principalSpec, principal, forDeny) {
 		return true
 	}
@@ -878,12 +890,15 @@ func matchCaller(principalSpec interface{}, principal string, ctx *PolicyContext
 				return true
 			}
 		}
-	case map[string]interface{}:
-		if aws, ok := p["AWS"]; ok {
-			return matchCaller(aws, principal, ctx, forDeny)
-		}
 	}
 	return false
+}
+
+// isOwner reports whether principal is the stored owner, in its current or its
+// legacy form. Being in the owner's account is not enough.
+func isOwner(principal, owner string, ctx *PolicyContext) bool {
+	return principal == owner && (ctx == nil || ctx.isOwner == nil || ctx.isOwner(principal)) ||
+		matchesLegacySubject(owner, principal, ctx)
 }
 
 // matchesLegacySubject reports whether a bare subject stored before issuer
@@ -1037,7 +1052,8 @@ func matchesConditions(conditions map[string]map[string]interface{}, ctx *Policy
 }
 
 func matchesConditionOperator(operator string, conditionValues map[string]interface{}, ctx *PolicyContext) (matched, usable bool) {
-	evaluator, err := policy_engine.GetConditionEvaluator(operator)
+	base, ifExists := policy_engine.CutIfExists(operator)
+	evaluator, err := policy_engine.GetConditionEvaluator(base)
 	if err != nil {
 		return false, false
 	}
@@ -1060,6 +1076,9 @@ func matchesConditionOperator(operator string, conditionValues map[string]interf
 			continue
 		}
 		contextVals := getConditionContextValues(key, ctx)
+		if ifExists && len(contextVals) == 0 {
+			continue
+		}
 		if !evaluator.Evaluate(value, contextVals) {
 			return false, true
 		}
@@ -1089,21 +1108,60 @@ func tableConditionKey(key string) bool {
 	return false
 }
 
+// IAMConditions returns the values of the condition keys that an IAM policy can have on the
+// resource and on the tags in the request. The tags of the bucket are under the key of the
+// service, s3tables or s3vectors, and its other keys are for s3tables only.
+func (ctx *PolicyContext) IAMConditions(service string) map[string][]string {
+	conditions := make(map[string][]string)
+	if ctx == nil {
+		return conditions
+	}
+	for key, value := range ctx.ResourceTags {
+		conditions["aws:ResourceTag/"+key] = []string{value}
+	}
+	bucketTagKey := "s3vectors:VectorBucketTag/"
+	if service == "s3tables" {
+		bucketTagKey = "s3tables:TableBucketTag/"
+		for key, value := range map[string]string{
+			"s3tables:namespace":       ctx.Namespace,
+			"s3tables:tableName":       ctx.TableName,
+			"s3tables:tableBucketName": ctx.TableBucketName,
+			"s3tables:SSEAlgorithm":    ctx.SSEAlgorithm,
+			"s3tables:KMSKeyArn":       ctx.KMSKeyArn,
+			"s3tables:StorageClass":    ctx.StorageClass,
+		} {
+			if value != "" {
+				conditions[key] = []string{value}
+			}
+		}
+	}
+	for key, value := range ctx.TableBucketTags {
+		conditions[bucketTagKey+key] = []string{value}
+	}
+	for key, value := range ctx.RequestTags {
+		conditions["aws:RequestTag/"+key] = []string{value}
+	}
+	if len(ctx.TagKeys) > 0 {
+		conditions["aws:TagKeys"] = ctx.TagKeys
+	}
+	return conditions
+}
+
 func getConditionContextValues(key string, ctx *PolicyContext) []string {
 	key = policy_engine.CanonicalConditionKey(key)
 	switch key {
 	case "s3tables:namespace":
-		return []string{ctx.Namespace}
+		return valueIfSet(ctx.Namespace)
 	case "s3tables:tableName":
-		return []string{ctx.TableName}
+		return valueIfSet(ctx.TableName)
 	case "s3tables:tableBucketName":
-		return []string{ctx.TableBucketName}
+		return valueIfSet(ctx.TableBucketName)
 	case "s3tables:SSEAlgorithm":
-		return []string{ctx.SSEAlgorithm}
+		return valueIfSet(ctx.SSEAlgorithm)
 	case "s3tables:KMSKeyArn":
-		return []string{ctx.KMSKeyArn}
+		return valueIfSet(ctx.KMSKeyArn)
 	case "s3tables:StorageClass":
-		return []string{ctx.StorageClass}
+		return valueIfSet(ctx.StorageClass)
 	case "aws:TagKeys":
 		return ctx.TagKeys
 	}
@@ -1129,6 +1187,14 @@ func getConditionContextValues(key string, ctx *PolicyContext) []string {
 		}
 	}
 	return nil
+}
+
+// valueIfSet returns no value for an empty one: the request has no such key then.
+func valueIfSet(value string) []string {
+	if value == "" {
+		return nil
+	}
+	return []string{value}
 }
 
 // matchesResource checks if the resource ARN matches the statement's resource specification

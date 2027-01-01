@@ -214,6 +214,31 @@ func createRole(roleID string) RoleUpdate {
 	}
 }
 
+// Looking up a role or a provider that does not exist, under a name that reads
+// like a broken connection, leaves the calls in flight to the filer alone.
+func TestFilerLookupMissKeepsTheConnection(t *testing.T) {
+	ctx := context.Background()
+	store, filer := newTestFilerRoleStore(t)
+	require.NoError(t, store.UpdateRole(ctx, "", "app", createRole("AROA1")))
+	providers := NewFilerOIDCProviderStore(nil, store.filerAddressProvider)
+	providers.grpcDialOption = store.grpcDialOption
+
+	for name, miss := range map[string]func(){
+		"role": func() {
+			_, err := store.GetRole(ctx, "", "transport")
+			assert.ErrorIs(t, err, ErrRoleNotFound)
+		},
+		"provider": func() {
+			_, err := providers.GetProviderByARN(ctx, "", "arn:aws:iam::1:oidc-provider/transport")
+			assert.ErrorIs(t, err, ErrOIDCProviderNotFound)
+		},
+	} {
+		filer.afterLookup = miss
+		_, err := store.GetRole(ctx, "", "app")
+		require.NoError(t, err, name)
+	}
+}
+
 // Two servers changing one role: the change written second is applied to
 // what the first left, not to the role as it read it.
 func TestFilerRoleUpdateIsNotLostToAConcurrentChange(t *testing.T) {

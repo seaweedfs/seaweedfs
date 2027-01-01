@@ -50,7 +50,7 @@ func (d replayedDelete) holdsBack(peer pb.ServerAddress, tsNs int64) bool {
 // its delete.
 type replayedDeletes struct {
 	mu       sync.Mutex
-	files    map[util.FullPath]replayedDelete
+	files    map[util.FullPath]replayedDelete // and folders that were empty
 	dirs     map[util.FullPath]replayedDelete // covers the paths below too
 	prunedAt time.Time
 }
@@ -103,6 +103,14 @@ func (d *replayedDeletes) add(peer pb.ServerAddress, path util.FullPath, isDir b
 		m = d.dirs
 	}
 	m[path] = m[path].with(peer, tsNs)
+}
+
+// fileDeletedTsNs returns the stamp of the recorded delete of path, a file or a
+// folder that was empty, or 0.
+func (d *replayedDeletes) fileDeletedTsNs(path util.FullPath) int64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.files[path].tsNs
 }
 
 func (d *replayedDeletes) dropThrough(tsNs int64) {

@@ -63,6 +63,7 @@ Query parameters:
 | `mode` | unix permission bits, e.g. `0644` | `0660` |
 | `op` | `append` appends to an existing file | overwrite |
 | `skipCheckParentDir` | `true` skips the parent-directory existence check | false |
+| `refuseObjectLocked` | `true` answers `403` instead of changing a file that is under S3 Object Lock by the time the upload is stored | false |
 
 ### Create a directory
 

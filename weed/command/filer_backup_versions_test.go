@@ -216,6 +216,59 @@ func TestFlattenUploadsLatestVersion(t *testing.T) {
 	require.Empty(t, rs.deleted)
 }
 
+// A pointer that names no file of its folder is as none for a read: the null object
+// or the newest version counts, whichever is newer.
+func TestFlattenPointerToNoFileOfTheFolder(t *testing.T) {
+	const name = "../../b2/k.versions/v_2"
+	elsewhere := &filer_pb.Entry{Name: "v_2", Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte("2")}}
+	version := &filer_pb.Entry{Name: "v_1", Attributes: &filer_pb.FuseAttributes{Mtime: 20}, Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte("1")}}
+	older := &filer_pb.Entry{Name: "k", Attributes: &filer_pb.FuseAttributes{Mtime: 10}}
+	newer := &filer_pb.Entry{Name: "k", Attributes: &filer_pb.FuseAttributes{Mtime: 30}}
+	folder := &filer_pb.Entry{Name: "k", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: 30}}
+	dir := &filer_pb.Entry{
+		Name:        "k.versions",
+		IsDirectory: true,
+		Extended: map[string][]byte{
+			s3_constants.ExtLatestVersionFileNameKey:    []byte(name),
+			s3_constants.ExtLatestVersionIsDeleteMarker: []byte("true"),
+		},
+	}
+	for _, tc := range []struct {
+		name          string
+		null, version *filer_pb.Entry
+		want          *filer_pb.Entry
+	}{
+		{"null object", older, nil, older},
+		{"version", nil, version, version},
+		{"older null object", older, version, version},
+		{"newer null object", newer, version, newer},
+		{"folder", folder, version, version},
+		{"only a folder", folder, nil, nil},
+		{"nothing", nil, nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entries := map[string]*filer_pb.Entry{"/buckets/b/k.versions/" + name: elsewhere}
+			if tc.null != nil {
+				entries["/buckets/b/k"] = tc.null
+			}
+			if tc.version != nil {
+				entries["/buckets/b/k.versions/v_1"] = tc.version
+			}
+			f, rs := newFlattener(entries)
+			handled, err := f.process(event("/buckets/b", "/buckets/b", dir, dir))
+			require.NoError(t, err)
+			require.True(t, handled)
+			if tc.want == nil {
+				require.Empty(t, rs.created)
+				require.Equal(t, []string{"/b/k"}, rs.deleted)
+				return
+			}
+			require.Same(t, tc.want, rs.created["/b/k"])
+			require.Empty(t, rs.deleted)
+		})
+	}
+}
+
 func TestFlattenDeletesOnLatestDeleteMarker(t *testing.T) {
 	f, rs := newFlattener(nil)
 	dir := &filer_pb.Entry{Name: "k.versions", IsDirectory: true, Extended: pointerTo("1")}

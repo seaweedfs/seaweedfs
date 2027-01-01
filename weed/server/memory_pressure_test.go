@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/operation"
@@ -304,14 +305,18 @@ func TestCompactionWaitsOutMemoryPressure(t *testing.T) {
 	oldPause, oldPoll := compactionMemoryPressurePause, compactionMemoryPressurePoll
 	t.Cleanup(func() { compactionMemoryPressurePause, compactionMemoryPressurePoll = oldPause, oldPoll })
 	compactionMemoryPressurePoll = 5 * time.Millisecond
+	// a busy machine does not stretch the waits on the bubble's clock
+	run := func(name string, test func(t *testing.T)) {
+		t.Run(name, func(t *testing.T) { synctest.Test(t, test) })
+	}
 
-	t.Run("no pressure does not wait", func(t *testing.T) {
+	run("no pressure does not wait", func(t *testing.T) {
 		start := time.Now()
 		require.True(t, (&compactionPause{}).waitOutMemoryPressure(context.Background()))
 		require.Less(t, time.Since(start), 50*time.Millisecond)
 	})
 
-	t.Run("waits until memory falls", func(t *testing.T) {
+	run("waits until memory falls", func(t *testing.T) {
 		compactionMemoryPressurePause = time.Minute
 		lift := underMemoryPressure(t)
 		done := make(chan bool, 1)
@@ -330,7 +335,7 @@ func TestCompactionWaitsOutMemoryPressure(t *testing.T) {
 		}
 	})
 
-	t.Run("goes on after the pause bound", func(t *testing.T) {
+	run("goes on after the pause bound", func(t *testing.T) {
 		compactionMemoryPressurePause = 40 * time.Millisecond
 		underMemoryPressure(t)
 		start := time.Now()
@@ -340,7 +345,7 @@ func TestCompactionWaitsOutMemoryPressure(t *testing.T) {
 
 	// The bound is one compaction's: every needle reaches the check, and a
 	// bound per needle would let a server that stays busy starve the vacuum.
-	t.Run("the bound is spent once per compaction", func(t *testing.T) {
+	run("the bound is spent once per compaction", func(t *testing.T) {
 		compactionMemoryPressurePause = 40 * time.Millisecond
 		underMemoryPressure(t)
 		var pause compactionPause
@@ -354,7 +359,7 @@ func TestCompactionWaitsOutMemoryPressure(t *testing.T) {
 		require.Less(t, time.Since(start), 20*time.Millisecond, "a later needle paused again")
 	})
 
-	t.Run("stops when the caller goes away", func(t *testing.T) {
+	run("stops when the caller goes away", func(t *testing.T) {
 		compactionMemoryPressurePause = time.Minute
 		underMemoryPressure(t)
 		ctx, cancel := context.WithCancel(context.Background())
@@ -366,7 +371,7 @@ func TestCompactionWaitsOutMemoryPressure(t *testing.T) {
 	// and the vacuum worker give a small volume three minutes) gets half its
 	// time left as the allowance, so the compaction goes on and can finish
 	// before the caller gives up on it.
-	t.Run("the allowance is at most half the caller's time left", func(t *testing.T) {
+	run("the allowance is at most half the caller's time left", func(t *testing.T) {
 		compactionMemoryPressurePause = time.Minute
 		underMemoryPressure(t)
 		ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
@@ -382,7 +387,7 @@ func TestCompactionWaitsOutMemoryPressure(t *testing.T) {
 	// The bound holds at every pause, not only the first: a compaction that
 	// paused briefly and then copied for most of the caller's time still
 	// leaves half of what is left to the copy at its second pause.
-	t.Run("every pause leaves half the caller's time left", func(t *testing.T) {
+	run("every pause leaves half the caller's time left", func(t *testing.T) {
 		compactionMemoryPressurePause = time.Minute
 		ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
 		defer cancel()
@@ -411,7 +416,7 @@ func TestCompactionWaitsOutMemoryPressure(t *testing.T) {
 
 	// Only time spent paused counts: a compaction that copied for longer than
 	// the allowance between two pauses can still pause the second time.
-	t.Run("time spent copying is not charged", func(t *testing.T) {
+	run("time spent copying is not charged", func(t *testing.T) {
 		compactionMemoryPressurePause = 200 * time.Millisecond
 		var pause compactionPause
 		lift := underMemoryPressure(t)

@@ -190,7 +190,7 @@ func (s *Server) handleCreateTable(w http.ResponseWriter, r *http.Request) {
 		// The staged table is not registered yet, so there is nothing to
 		// authorize an update against; the create gate above is the write
 		// authority for the prefix the staged table will occupy.
-		config, storageCredentials := s.buildFileIOConfig(r, plan.location, func() bool { return true })
+		config, storageCredentials := s.buildFileIOConfig(r, plan.location, s.dataAccess(r, bucketName, namespace, tableName, "", func() bool { return true }))
 		// The marker is how the commit finds the location handed out here, and
 		// holds that location for as long as the credentials can write it.
 		if markerErr := s.writeStageCreateMarker(r.Context(), bucketName, namespace, tableName, plan.tableUUID, plan.location, stagedMetadataLocation, vendedUntil(config)); markerErr != nil {
@@ -219,9 +219,9 @@ func (s *Server) handleCreateTable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	config, storageCredentials := s.buildFileIOConfig(r, plan.location, func() bool {
-		return s.mayUpdateTable(r, bucketName, namespace, req.Name)
-	})
+	config, storageCredentials := s.buildFileIOConfig(r, plan.location, s.dataAccess(r, bucketName, namespace, req.Name, plan.location, func() bool {
+		return s.mayUpdateTable(r, bucketName, namespace, req.Name, plan.location)
+	}))
 	result := LoadTableResult{
 		MetadataLocation:   plan.metadataLocation,
 		Metadata:           plan.metadata,
@@ -676,9 +676,9 @@ func (s *Server) buildLoadTableResult(r *http.Request, getResp s3tables.GetTable
 	}
 
 	catalogOnly := s3tables.IsCatalogOnlyFormat(getResp.Format)
-	config, storageCredentials := s.buildFileIOConfig(r, location, func() bool {
-		return !catalogOnly && s.mayUpdateTable(r, bucketName, namespace, tableName)
-	})
+	config, storageCredentials := s.buildFileIOConfig(r, location, s.dataAccess(r, bucketName, namespace, tableName, location, func() bool {
+		return !catalogOnly && s.mayUpdateTable(r, bucketName, namespace, tableName, location)
+	}))
 	return LoadTableResult{
 		MetadataLocation:   getResp.MetadataLocation,
 		Metadata:           metadata,
@@ -773,8 +773,9 @@ func applySnapshotsParam(r *http.Request, metadata table.Metadata) (table.Metada
 // value baked into table bucket ARNs so clients like DuckDB that require
 // a region on attach don't need to be told it out-of-band. See issue #9103.
 // It also returns, for a client that asked for credential vending, the
-// credentials scoped to this table.
-func (s *Server) buildFileIOConfig(r *http.Request, location string, canWrite func() bool) (iceberg.Properties, []StorageCredential) {
+// credentials scoped to this table: none if access says the caller may not read
+// its files, and read-only ones if it may not write them or access is nil.
+func (s *Server) buildFileIOConfig(r *http.Request, location string, access func() (read, write bool)) (iceberg.Properties, []StorageCredential) {
 	config := make(iceberg.Properties)
 	if s.s3Endpoint == "" {
 		return config, nil
@@ -782,7 +783,7 @@ func (s *Server) buildFileIOConfig(r *http.Request, location string, canWrite fu
 
 	vended := iceberg.Properties(nil)
 	if wantsVendedCredentials(r) {
-		vended = s.vendCredentials(r, location, canWrite)
+		vended = s.vendCredentials(r, location, access)
 		// A client asking for vended credentials builds its storage credential
 		// out of whatever comes back here and stops using the one it was
 		// configured with. With nothing to vend, an endpoint on its own leaves
@@ -812,10 +813,11 @@ func (s *Server) buildFileIOConfig(r *http.Request, location string, canWrite fu
 }
 
 // vendCredentials mints credentials limited to this table's prefix. It returns
-// nil when the deployment has no vending configured or the mint failed, which
-// leaves the caller withholding the endpoint so the client keeps its own
-// credentials rather than falling back to unsigned requests.
-func (s *Server) vendCredentials(r *http.Request, location string, canWrite func() bool) iceberg.Properties {
+// nil when the deployment has no vending configured, a policy keeps the caller
+// from the files or the mint failed, which leaves buildFileIOConfig withholding
+// the endpoint so the client keeps its own credentials rather than falling back
+// to unsigned requests.
+func (s *Server) vendCredentials(r *http.Request, location string, access func() (read, write bool)) iceberg.Properties {
 	if s.credentialVendor == nil || location == "" {
 		return nil
 	}
@@ -826,8 +828,16 @@ func (s *Server) vendCredentials(r *http.Request, location string, canWrite func
 		return nil
 	}
 
+	read, write := true, false
+	if access != nil {
+		read, write = access()
+	}
+	if !read {
+		return nil
+	}
+
 	principal := s3_constants.GetIdentityNameFromContext(r)
-	credentials, err := s.credentialVendor.VendTableCredentials(r.Context(), principal, bucket, prefix, canWrite == nil || !canWrite(), requestedCredentialDuration(r))
+	credentials, err := s.credentialVendor.VendTableCredentials(r.Context(), principal, bucket, prefix, !write, requestedCredentialDuration(r))
 	if err != nil {
 		glog.Warningf("Iceberg: failed to vend credentials for %s: %v", location, err)
 		return nil
@@ -857,10 +867,29 @@ func vendedUntil(config iceberg.Properties) time.Time {
 	return time.UnixMilli(ms)
 }
 
-// mayUpdateTable reports whether the caller may commit to the table the
-// credentials would cover. The session stays read-only when it may not, so
+// dataAccess returns what buildFileIOConfig asks for a table or view: a policy
+// can deny the caller its files apart from the catalog entry. Otherwise they
+// can be read, and written if mayUpdate says so. location is empty for a staged
+// table.
+func (s *Server) dataAccess(r *http.Request, bucketName string, namespace []string, name, location string, mayUpdate func() bool) func() (read, write bool) {
+	return func() (bool, bool) {
+		var read, write bool
+		err := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) (err error) {
+			read, write, err = s.tablesManager.TableDataAccess(r.Context(), s3tables.NewManagerClient(client), buildTableBucketARN(bucketName), namespace, name, location, s3_constants.GetIdentityNameFromContext(r))
+			return err
+		})
+		if err != nil {
+			glog.V(1).Infof("Iceberg: data access check for %s/%s failed, vending nothing: %v", bucketName, name, err)
+			return false, false
+		}
+		return read, write && mayUpdate()
+	}
+}
+
+// mayUpdateTable reports whether the caller may commit to the table at
+// location, which the credentials would cover. The session stays read-only when it may not, so
 // the vend carries no more authority than the caller holds at the catalog.
-func (s *Server) mayUpdateTable(r *http.Request, bucketName string, namespace []string, tableName string) bool {
+func (s *Server) mayUpdateTable(r *http.Request, bucketName string, namespace []string, tableName, location string) bool {
 	updateReq := &s3tables.UpdateTableRequest{
 		TableBucketARN: buildTableBucketARN(bucketName),
 		Namespace:      namespace,
@@ -868,7 +897,7 @@ func (s *Server) mayUpdateTable(r *http.Request, bucketName string, namespace []
 	}
 	identityName := s3_constants.GetIdentityNameFromContext(r)
 	err := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		return s.tablesManager.AuthorizeUpdateTable(r.Context(), s3tables.NewManagerClient(client), updateReq, identityName)
+		return s.tablesManager.AuthorizeUpdateTable(r.Context(), s3tables.NewManagerClient(client), updateReq, location, identityName)
 	})
 	if err == nil {
 		err = s.tablesManager.CheckVectorNamespaceWrite(r.Context(), s.filerClient, bucketName, namespace)
@@ -880,7 +909,7 @@ func (s *Server) mayUpdateTable(r *http.Request, bucketName string, namespace []
 }
 
 // mayUpdateView is mayUpdateTable for a view, whose commit path is UpdateView.
-func (s *Server) mayUpdateView(r *http.Request, bucketName string, namespace []string, viewName string) bool {
+func (s *Server) mayUpdateView(r *http.Request, bucketName string, namespace []string, viewName, location string) bool {
 	updateReq := &s3tables.UpdateViewRequest{
 		TableBucketARN: buildTableBucketARN(bucketName),
 		Namespace:      namespace,
@@ -888,7 +917,7 @@ func (s *Server) mayUpdateView(r *http.Request, bucketName string, namespace []s
 	}
 	identityName := s3_constants.GetIdentityNameFromContext(r)
 	err := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		return s.tablesManager.AuthorizeUpdateView(r.Context(), s3tables.NewManagerClient(client), updateReq, identityName)
+		return s.tablesManager.AuthorizeUpdateView(r.Context(), s3tables.NewManagerClient(client), updateReq, location, identityName)
 	})
 	if err != nil {
 		glog.V(1).Infof("Iceberg: UpdateView check for %s/%s failed, vending read-only: %v", bucketName, viewName, err)

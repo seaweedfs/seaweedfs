@@ -134,6 +134,47 @@ func (entry *Entry) IsDirectoryKeyObject() bool {
 		((entry.Attributes != nil && entry.Attributes.Mime != "") || len(entry.GetChunks()) > 0 || len(entry.GetContent()) > 0 || entry.IsInRemoteOnly() || entry.IsPrefixObject())
 }
 
+// ClearDirectoryKeyObject takes the object off the entry of a directory that
+// stays for what is in it.
+func (entry *Entry) ClearDirectoryKeyObject() {
+	if entry == nil {
+		return
+	}
+	if entry.Attributes == nil {
+		entry.Attributes = &FuseAttributes{}
+	}
+
+	entry.Attributes.Mime = ""
+	entry.Attributes.Md5 = nil
+	entry.Attributes.FileSize = 0
+	entry.Content = nil
+	entry.Chunks = nil
+
+	if len(entry.Extended) == 0 {
+		return
+	}
+
+	filtered := make(map[string][]byte)
+	for k, v := range entry.Extended {
+		lowerKey := strings.ToLower(k)
+		if lowerKey == s3_constants.SeaweedFSPrefixObject {
+			// The path is a plain directory again, not a key of its own.
+			continue
+		}
+		if strings.HasPrefix(lowerKey, "xattr-") || strings.HasPrefix(lowerKey, s3_constants.SeaweedFSInternalPrefix) ||
+			// The directory of the key "k.versions" also keeps the pointer to the latest version of "k".
+			strings.HasPrefix(k, s3_constants.ExtLatestVersionPrefix) || k == s3_constants.ExtNullVersionIsLatestKey {
+			filtered[k] = v
+		}
+	}
+
+	if len(filtered) == 0 {
+		entry.Extended = nil
+		return
+	}
+	entry.Extended = filtered
+}
+
 // IsPrefixObject reports whether the directory entry also holds the object named by its
 // path without a trailing slash. The entry is marked, as an empty object leaves no other
 // trace; a file promoted to a directory before promotions were marked is recognized by
@@ -150,11 +191,12 @@ func (entry *Entry) IsPrefixObject() bool {
 
 // IsVersionsFolder reports whether the entry at "<key>.versions" only holds the versions
 // of that key, so that it can go with the last one. The path is a key as well: a file, a
-// directory marker or an object with keys below it is there for itself. Releases 3.98 to
-// 4.03 gave the folder the type of a marker, but no owner or ETag. An empty marker of an
-// older release looks the same, so the caller tells whether the entry heldVersion.
+// directory marker or an object with keys below it is there for itself, and so is a table
+// bucket's namespace of that name. Releases 3.98 to 4.03 gave the folder the type of a
+// marker, but no owner or ETag. An empty marker of an older release looks the same, so the
+// caller tells whether the entry heldVersion.
 func (entry *Entry) IsVersionsFolder(heldVersion bool) bool {
-	if entry == nil || !entry.IsDirectory {
+	if entry == nil || !entry.IsDirectory || entry.IsCatalogRecord() {
 		return false
 	}
 	if !entry.IsDirectoryKeyObject() {
@@ -170,6 +212,26 @@ func (entry *Entry) IsVersionsFolder(heldVersion bool) bool {
 		}
 	}
 	return true
+}
+
+// IsCatalogRecord reports whether the directory is an S3 Tables namespace, table or
+// view, which is stored in the attributes of its directory.
+func (entry *Entry) IsCatalogRecord() bool {
+	if entry == nil || !entry.IsDirectory {
+		return false
+	}
+	for key := range entry.Extended {
+		if strings.HasPrefix(key, s3_constants.ExtS3TablesPrefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsKeptWhenEmpty reports whether the directory is there for itself, so that it stays
+// when the last entry in it goes.
+func (entry *Entry) IsKeptWhenEmpty() bool {
+	return entry.IsDirectoryKeyObject() || entry.IsCatalogRecord()
 }
 
 // MarkPrefixObject turns a file entry into the directory entry that stores it, so keys

@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -170,7 +171,7 @@ func (bpe *BucketPolicyEngine) EvaluatePolicy(bucket, object, action, principal 
 	if r != nil {
 		args.OriginalGrantConditions = policy_engine.OriginalGrantConditionsFromRequest(r)
 		args.Conditions = bpe.engine.ExtractConditionValuesFromRequest(r)
-		addEmptyListPrefix(args.Conditions, r, Action(action))
+		addListingConditions(args.Conditions, r, Action(action))
 		maps.Copy(args.Conditions, conditionalWriteKeys(r, s3Action))
 		addUploadConditions(args.Conditions, r, s3Action, bucket, object, bpe.UploadConditions)
 
@@ -234,16 +235,17 @@ func (bpe *BucketPolicyEngine) restrictsPublicPolicy(bucket string) bool {
 	return bpe.RestrictsPublicBuckets != nil && bpe.RestrictsPublicBuckets(bucket)
 }
 
-// principalVariables resolves the policy variables of a principal. A role
-// session's ARN ends in the session name the caller chose, so its user comes
-// from the session itself: the user the session was issued to. The tags of a
-// principal are in its claims.
+// principalVariables resolves the policy variables of a principal. Many users
+// share a role, and a role session's ARN ends in the session name the caller
+// chose, so the user comes from the claims: the one the session was issued to,
+// or the one of an OIDC token. The tags of a principal are in its claims.
 func principalVariables(principal string, claims map[string]interface{}) map[string][]string {
 	vars := policy_engine.ExtractPrincipalVariables(principal)
-	if types := vars["aws:principaltype"]; len(types) == 1 && types[0] == "AssumedRole" {
+	if utils.ExtractRoleNameFromPrincipal(principal) != "" {
 		if user, ok := claims["aws:username"].(string); ok && user != "" {
+			userID, _ := claims["aws:userid"].(string)
 			vars["aws:username"] = []string{user}
-			vars["aws:userid"] = []string{user}
+			vars["aws:userid"] = []string{cmp.Or(userID, user)}
 		}
 	}
 	if owners, _ := claims[s3_constants.SessionOwnersClaim].([]string); len(vars[policy_engine.PrincipalArnKey]) > 0 {

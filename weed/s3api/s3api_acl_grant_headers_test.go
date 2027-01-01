@@ -244,6 +244,6 @@ func TestExplicitDenyCheckSeesGrantsAsSent(t *testing.T) {
 	for header, want := range map[string]bool{`uri = "` + s3_constants.GranteeGroupAllUsers + `"`: true, "id=alice": false} {
 		r := httptest.NewRequest(http.MethodPut, "/bucket?acl", nil)
 		r.Header.Set(s3_constants.AmzAclRead, header)
-		require.Equal(t, want, iam.isActionExplicitlyDeniedByIAM(r, identity, "arn:aws:iam::"+defaultAccountID+":user/alice", "s3:PutBucketAcl", "arn:aws:s3:::bucket"), header)
+		require.Equal(t, want, iam.isActionExplicitlyDeniedByIAM(r, identity, "arn:aws:iam::"+defaultAccountID+":user/alice", "s3:PutBucketAcl", "arn:aws:s3:::bucket", false), header)
 	}
 }
