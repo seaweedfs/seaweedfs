@@ -137,11 +137,15 @@ func readTrims(config map[string]*plugin_pb.ConfigValue) (byBucket map[string][]
 			// -prefix=" would stand for the whole bucket
 			err = errors.New("it ends inside quotes, or with a backslash")
 		}
+		// a misplaced quote, or a missing space, puts other options into the name
+		if !s3_constants.IsValidBucketName(options.Bucket) || strings.ContainsAny(options.Bucket, " \t\"'=") {
+			if err == nil {
+				err = fmt.Errorf("%q is not a bucket name", options.Bucket)
+			}
+			options.Bucket = ""
+		}
 		if err != nil {
 			problems = append(problems, fmt.Sprintf("%s: %v", line, err))
-			if !s3_constants.IsValidBucketName(options.Bucket) {
-				options.Bucket = ""
-			}
 			rejected[options.Bucket] = true
 			continue
 		}

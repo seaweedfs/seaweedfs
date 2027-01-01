@@ -371,7 +371,9 @@ func TestExecuteLeavesABucketWithARejectedLine(t *testing.T) {
 		{[]string{"-name=main -keepNewestMB=10 MB -prefix=tmp/ -apply"}, false},
 		{[]string{`-name=main -keepNewestMB=10 -apply -prefix="tmp/`}, false},
 		{[]string{"-prefix=tmp/ -keepNewest=10 -name=main -apply"}, false},
-		{[]string{`-name=main" -prefix=tmp/ -keepNewestMB=10 -apply`}, false},
+		{[]string{`-name=main" -prefix=tmp -keepNewestMB=10 -apply`}, false},
+		{[]string{`-name="main -prefix=tmp" -keepNewestMB=10 -apply`}, false},
+		{[]string{"-name=main-prefix=tmp -keepNewestMB=10 -apply"}, false},
 		{[]string{directory, "-name=cache -keepNewest=10"}, true},
 	} {
 		c := startCluster(t, "main")
