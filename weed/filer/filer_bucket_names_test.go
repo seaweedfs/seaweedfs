@@ -54,6 +54,43 @@ func TestBucketNameIsClaimedBeforeTheBucketIsMade(t *testing.T) {
 	require.NotNil(t, store.getEntry("/buckets/by-a-file"))
 }
 
+// A mount asks to skip the parents, and a file can have the path of a bucket.
+func TestBucketNameIsClaimedBeforeAnEntryBelowIt(t *testing.T) {
+	const file = os.FileMode(0644)
+	for _, skipParents := range []bool{false, true} {
+		for _, fileThere := range []bool{false, true} {
+			store := newStubFilerStore()
+			f := newTestFiler(t, store, nil)
+			f.DirBucketsPath = "/buckets"
+			if fileThere {
+				require.NoError(t, store.InsertEntry(context.Background(), &Entry{FullPath: "/buckets/docs", Attr: Attr{Mode: file}}))
+			}
+			taken := true
+			f.ClaimBucketName = func(context.Context, string) error {
+				if taken {
+					return filer_pb.ErrBucketNameTaken
+				}
+				return nil
+			}
+			create := func() error {
+				return f.CreateEntry(context.Background(), &Entry{FullPath: "/buckets/docs/a.jpg", Attr: Attr{Mode: file}}, nil, false, false, nil, skipParents, 255)
+			}
+			require.ErrorIs(t, create(), filer_pb.ErrBucketNameTaken)
+			require.Nil(t, store.getEntry("/buckets/docs/a.jpg"))
+			holder := &Entry{FullPath: "/buckets/docs/a.jpg", Attr: Attr{Mode: file}}
+			require.ErrorIs(t, f.EnsureParentDirectories(context.Background(), holder, false), filer_pb.ErrBucketNameTaken)
+			if fileThere {
+				require.False(t, store.getEntry("/buckets/docs").IsDirectory())
+			}
+
+			taken = false
+			require.NoError(t, create())
+			require.NoError(t, f.EnsureParentDirectories(context.Background(), holder, false))
+			require.True(t, store.getEntry("/buckets/docs").IsDirectory())
+		}
+	}
+}
+
 func TestForgetABucketThatAnotherFilerDeleted(t *testing.T) {
 	f := newTestFiler(t, newStubFilerStore(), nil)
 	f.DirBucketsPath = "/buckets"

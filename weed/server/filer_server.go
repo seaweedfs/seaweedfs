@@ -135,6 +135,8 @@ type FilerServer struct {
 	bucketCopies bucketCopies
 	isLeaving    atomic.Bool // hands its buckets over and takes none
 
+	claimedBucketNames sync.Map // claimedBucketName of buckets that may not have been made
+
 	dlmHandoffMu      sync.Mutex
 	dlmHandoffRetries map[string]bool
 	dlmHandoffCtx     context.Context

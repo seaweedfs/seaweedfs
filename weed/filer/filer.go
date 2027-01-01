@@ -844,7 +844,7 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 		f.stampEntryCommitTsNs(entry)
 		stamped = true
 
-		if err := f.claimNewBucket(ctx, entry, skipCreateParentDir); err != nil {
+		if err := f.claimNewBucket(ctx, entry); err != nil {
 			return err
 		}
 		glog.V(4).InfofCtx(ctx, "InsertEntry %s: new entry: %v", entry.FullPath, entry.Name())
@@ -1102,9 +1102,11 @@ func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, di
 			// Created since the lookup above: take it as found.
 			return f.ensureParentDirectoryEntry(ctx, entry, dirParts, level, isFromOtherCluster)
 		}
-		if err := f.claimNewBucket(ctx, dirEntry, true); err != nil {
-			unlock()
-			return err
+		if f.IsBucket(dirEntry) {
+			if err := f.claimNewBucket(ctx, dirEntry); err != nil {
+				unlock()
+				return err
+			}
 		}
 		f.stampEntryCommitTsNs(dirEntry)
 		mkdirErr := f.Store.InsertEntry(ctx, dirEntry)
@@ -1148,6 +1150,11 @@ func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, di
 		// a mount shows the directory as a regular file.
 		dirEntry.Attr.Mode = os.ModeDir | dirEntry.Attr.Mode&restorableModeBits | 0111
 		dirEntry.Attr.SymlinkTarget = ""
+		if f.IsBucket(dirEntry) {
+			if err := f.claimNewBucket(ctx, dirEntry); err != nil {
+				return err
+			}
+		}
 		// Expiring the entry now deletes the directory row and strands the keys under
 		// it, so the prefix object gives up its lazy TTL. The lifecycle worker still
 		// expires it, through the delete that leaves the directory behind.
