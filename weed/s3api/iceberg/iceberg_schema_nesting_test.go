@@ -187,7 +187,7 @@ func TestSnapshotRemovalsAreMerged(t *testing.T) {
 	remove := func(ids string) string { return `{"action":"remove-snapshots","snapshot-ids":[` + ids + `]}` }
 	const statistics, ref = `{"action":"remove-partition-statistics","snapshot-id":1}`, `{"action":"remove-snapshot-ref","ref-name":"r"}`
 	var raw []json.RawMessage
-	for _, update := range []string{remove("1"), statistics, `{"action":"remove-statistics","snapshot-id":1}`, remove("2,9007199254740993"), ref, remove("4")} {
+	for _, update := range []string{remove(""), ref, remove("1"), statistics, `{"action":"remove-statistics","snapshot-id":1}`, remove("2,9007199254740993"), ref, remove("4")} {
 		raw = append(raw, json.RawMessage(update))
 	}
 	updates, removedStatistics, err := parseCommitUpdates(raw)
@@ -195,8 +195,11 @@ func TestSnapshotRemovalsAreMerged(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, _ := json.Marshal(updates)
-	if want := "[" + strings.Join([]string{remove("1,2,9007199254740993"), statistics, ref, remove("4")}, ",") + "]"; string(got) != want || len(removedStatistics) != 1 {
+	if want := "[" + strings.Join([]string{remove(""), ref, remove("1,2,9007199254740993"), statistics, ref, remove("4")}, ",") + "]"; string(got) != want || len(removedStatistics) != 1 {
 		t.Errorf("updates = %s and %d of statistics, want %s and 1", got, len(removedStatistics), want)
+	}
+	if _, _, err := parseCommitUpdates([]json.RawMessage{json.RawMessage(`{"action":"remove-snapshots"}`)}); err == nil {
+		t.Error("a removal that names no list of snapshots is accepted")
 	}
 }
 

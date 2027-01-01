@@ -116,11 +116,14 @@ func parseCommitUpdates(rawUpdates []json.RawMessage) (table.Updates, []statisti
 			if err := json.Unmarshal(raw, &remove); err != nil {
 				return nil, nil, err
 			}
-			removed = append(removed, remove.SnapshotIDs...)
+			if remove.SnapshotIDs == nil {
+				return nil, nil, errors.New("remove-snapshots without snapshot-ids")
+			}
 			if removal >= 0 {
+				removed = append(removed, remove.SnapshotIDs...)
 				continue
 			}
-			removal = len(filtered)
+			removal, removed = len(filtered), remove.SnapshotIDs
 		case table.UpdateRemoveStatistics, table.UpdateRemovePartitionStatistics:
 		default:
 			if err := mergeRemovals(filtered, removal, removed); err != nil {
