@@ -38,6 +38,8 @@ func writeIamErrorResponse(w http.ResponseWriter, r *http.Request, reqID string,
 		s3err.WriteXMLResponse(w, r, http.StatusNotFound, errorResp)
 	case iam.ErrCodeMalformedPolicyDocumentException, iam.ErrCodeInvalidInputException, iam.ErrCodeUnmodifiableEntityException, "ValidationError":
 		s3err.WriteXMLResponse(w, r, http.StatusBadRequest, errorResp)
+	case "InvalidClientTokenId":
+		s3err.WriteXMLResponse(w, r, http.StatusForbidden, errorResp)
 	case iam.ErrCodeDeleteConflictException, iam.ErrCodeEntityAlreadyExistsException, iam.ErrCodeConcurrentModificationException:
 		s3err.WriteXMLResponse(w, r, http.StatusConflict, errorResp)
 	case iam.ErrCodeServiceFailureException:

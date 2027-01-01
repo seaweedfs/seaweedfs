@@ -72,7 +72,12 @@ func TestRequestOfAUserThatWasDisabledMeanwhile(t *testing.T) {
 					response := postSignedIamAction(t, server.URL, keyId, secret, "", body)
 					answer, err := io.ReadAll(response.Body)
 					require.NoError(t, err)
-					assert.NotEqual(t, http.StatusOK, response.StatusCode, string(answer))
+					wantStatus, wantCode := http.StatusForbidden, "InvalidClientTokenId"
+					if what == "user deleted" && when == "after that" {
+						wantStatus, wantCode = http.StatusNotFound, "NoSuchEntity"
+					}
+					assert.Equal(t, wantStatus, response.StatusCode, string(answer))
+					assert.Contains(t, string(answer), "<Code>"+wantCode+"</Code>")
 					stored, _ := cm.GetUser(ctx, "power_user")
 					assert.Equal(t, changed.String(), stored.String())
 				})
