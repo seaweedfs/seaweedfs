@@ -229,12 +229,14 @@ func (ecv *EcVolume) ScrubLocal() (int64, []*volume_server_pb.EcShardInfo, []err
 		}
 	}()
 
+	var intact bool // the shards that the current needle was read from
 	flagShardBroken := func(ecs *EcVolumeShard, errFmt string, a ...any) {
 		// reads for EC chunks can hit the same shard multiple times, so dedupe upon read errors
 		if brokenShardsMap[ecs.ShardId] == nil {
 			errs = append(errs, fmt.Errorf(errFmt, a...))
 		}
 		brokenShardsMap[ecs.ShardId] = ecs
+		intact = false
 	}
 
 	err := idx.WalkIndexFile(ecv.ecxFile, 0, func(id types.NeedleId, offset types.Offset, size types.Size) error {
@@ -246,6 +248,7 @@ func (ecv *EcVolume) ScrubLocal() (int64, []*volume_server_pb.EcShardInfo, []err
 
 		var read int64
 		var hasRemoteChunks bool
+		intact = true
 		var data []byte
 
 		locations := ecv.LocateEcShardNeedleInterval(ecv.Version, offset.ToActualOffset(), size)
@@ -295,8 +298,11 @@ func (ecv *EcVolume) ScrubLocal() (int64, []*volume_server_pb.EcShardInfo, []err
 
 		slices.Sort(localShardIds)
 
-		if read != needle.GetActualSize(size, ecv.Version) {
-			return nil // in a broken shard, flagged above; the needles after it can be in others
+		if want := needle.GetActualSize(size, ecv.Version); read != want {
+			if intact {
+				errs = append(errs, fmt.Errorf("expected %d bytes for needle %d on volume %d, got %d", want, id, ecv.VolumeId, read))
+			}
+			return nil // the needles after it can be in other shards
 		}
 		if !hasRemoteChunks {
 			// needle was fully recovered from local shards \o/ let's check it

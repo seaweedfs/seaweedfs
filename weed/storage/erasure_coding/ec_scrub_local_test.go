@@ -2,8 +2,11 @@ package erasure_coding_test
 
 import (
 	"errors"
+	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -115,5 +118,19 @@ func TestScrubLocal_ReportsEveryBrokenShard(t *testing.T) {
 	needles, broken, errs := ecv.ScrubLocal()
 	if needles != 3 || len(broken) != 2 || len(errs) != 2 {
 		t.Fatalf("scrubbed %d needles and found the broken shards %v, want 3 and both: %v", needles, broken, errs)
+	}
+}
+
+// An index entry with a size that no needle can have has no part in any shard, so
+// no shard is to blame: the entry itself is reported.
+func TestScrubLocal_ReportsAnEntryOfImpossibleSize(t *testing.T) {
+	ecv := setupScrubLocalVolume(t, make([]byte, 8))
+	ecx := makeNeedleMapEntry(types.NeedleId(1), types.ToOffset(0), types.Size(math.MaxInt32))
+	if err := os.WriteFile(ecv.IndexBaseFileName()+".ecx", ecx, 0644); err != nil {
+		t.Fatal(err)
+	}
+	_, broken, errs := ecv.ScrubLocal()
+	if len(broken) != 0 || !strings.Contains(fmt.Sprint(errs), "for needle 1 on volume 1, got 0") {
+		t.Fatalf("broken shards %v, errors %v", broken, errs)
 	}
 }
