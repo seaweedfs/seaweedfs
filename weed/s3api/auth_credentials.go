@@ -2355,7 +2355,7 @@ func (iam *IdentityAccessManagement) authorizeRequest(r *http.Request, identity 
 			if isBucketListingRequest(r, action) {
 				policyObject = ""
 			}
-			if iam.primeBucketForIAM != nil && policyObject != "" && policyObject != "/" {
+			if iam.primeBucketForIAM != nil {
 				iam.primeBucketForIAM(bucket)
 			}
 			policyReq, allowed, evaluated, err := iam.evaluateBucketPolicy(bucket, policyObject, string(action), principal, r, claims)
