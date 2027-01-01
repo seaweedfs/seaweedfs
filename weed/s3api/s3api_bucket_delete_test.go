@@ -297,6 +297,18 @@ func (f *followingFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream fi
 	return f.fakeBucketDeleteFiler.ListEntries(req, stream)
 }
 
+// silentLookupFiler takes lookups and never answers them.
+type silentLookupFiler struct {
+	fakeBucketDeleteFiler
+	onLookup func()
+}
+
+func (f *silentLookupFiler) LookupDirectoryEntry(ctx context.Context, _ *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	f.onLookup()
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
 // The filers of a group have their own stores, and the owner of a key is the
 // first to have a change of it.
 func TestBucketHasUserObjects_FilersFollowEachOther(t *testing.T) {
@@ -343,6 +355,29 @@ func TestBucketHasUserObjects_FilersFollowEachOther(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, got)
 		require.Equal(t, owner, s3a.filerClient.GetCurrentFiler())
+	})
+
+	t.Run("the client is gone before all are asked", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		first := &followingFiler{fakeBucketDeleteFiler: fakeBucketDeleteFiler{entriesByDir: empty}, later: empty, onList: cancel}
+		s3a := newFailoverTestServer(t, startFakeFiler(t, first), startFakeFiler(t, &fakeBucketDeleteFiler{entriesByDir: object}))
+		s3a.option.BucketsPath = "/buckets"
+		_, err := s3a.bucketHasUserObjects(ctx, "b")
+		require.ErrorIs(t, err, context.Canceled)
+	})
+
+	t.Run("the owner does not answer", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		connected := startFakeFiler(t, &fakeBucketDeleteFiler{entriesByDir: object})
+		owner := startFakeFiler(t, &silentLookupFiler{onLookup: cancel})
+		s3a := newFailoverTestServer(t, connected, owner)
+		s3a.option.BucketsPath = "/buckets"
+		s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, owner)
+		s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{owner}, 1)
+		got, err := s3a.bucketHasUserObjects(ctx, "b")
+		require.NoError(t, err)
+		require.True(t, got)
 	})
 
 	t.Run("not known yet", func(t *testing.T) {

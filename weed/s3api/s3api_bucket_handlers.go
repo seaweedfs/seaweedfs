@@ -657,7 +657,9 @@ const bucketSettleTimeout = 5 * time.Second
 // and an object that its owner does not have is either on its way there or
 // deleted: which one shows when the filers agree. Until then it counts.
 func (s3a *S3ApiServer) bucketHasUserObjects(ctx context.Context, bucket string) (bool, error) {
-	for giveUpAt := time.Now().Add(bucketSettleTimeout); ; {
+	settleCtx, cancel := context.WithTimeout(ctx, bucketSettleTimeout)
+	defer cancel()
+	for {
 		dir, name, err := s3a.findUserObject(ctx, bucket)
 		if err != nil || name == "" {
 			return false, err
@@ -666,13 +668,17 @@ func (s3a *S3ApiServer) bucketHasUserObjects(ctx context.Context, bucket string)
 		if key, isVersion := strings.CutSuffix(dir, s3_constants.VersionsFolder); isVersion {
 			object = strings.TrimPrefix(key, s3a.bucketDir(bucket)+"/")
 		}
-		entry, err := s3a.getObjectScopedEntryRoutedByKey(bucket, object, dir, name)
+		owner := s3a.routableWriteOwner(bucket, object)
+		if owner == "" {
+			return true, nil
+		}
+		entry, err := s3a.lookupEntryOnFiler(settleCtx, owner, dir, name)
 		isGone := errors.Is(err, filer_pb.ErrNotFound) || err == nil && entry.IsDirectory && !entry.IsDirectoryKeyObject()
-		if !isGone || time.Now().After(giveUpAt) {
+		if !isGone {
 			return true, nil
 		}
 		select {
-		case <-ctx.Done():
+		case <-settleCtx.Done():
 			return true, nil
 		case <-time.After(50 * time.Millisecond):
 		}
@@ -716,6 +722,9 @@ func (s3a *S3ApiServer) findUserObject(ctx context.Context, bucket string) (dir,
 		})
 	}
 	asking.Wait()
+	if name == "" {
+		err = ctx.Err() // then the filers were not all asked
+	}
 	return
 }
 
