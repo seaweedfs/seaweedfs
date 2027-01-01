@@ -1,12 +1,16 @@
 package weed_server
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -155,6 +159,15 @@ func TestVersionPutWaitsForTheCheckOfItsDirectory(t *testing.T) {
 	}
 }
 
+func postExpecting(server *FilerServer, method, target string, body []byte, want int) error {
+	recorder := httptest.NewRecorder()
+	server.PostHandler(recorder, httptest.NewRequest(method, target, bytes.NewReader(body)), int64(len(body)))
+	if recorder.Code != want {
+		return &httpRefusal{recorder.Code, recorder.Body.String()}
+	}
+	return nil
+}
+
 // The data of a write goes with the collection of its bucket: one that waited
 // for the bucket's delete must not be answered as stored.
 func TestWriteThatWaitedForTheDeleteOfItsBucketFails(t *testing.T) {
@@ -165,13 +178,33 @@ func TestWriteThatWaitedForTheDeleteOfItsBucketFails(t *testing.T) {
 		"create, parent check skipped": func(server *FilerServer) error {
 			return createOf(server, bucket+"/k", true)()
 		},
+		"upload": func(server *FilerServer) error {
+			return postExpecting(server, http.MethodPut, bucket+"/k", []byte("data"), http.StatusCreated)
+		},
+		"append": func(server *FilerServer) error {
+			return postExpecting(server, http.MethodPut, bucket+"/k?op=append&saveInside=true", []byte("data"), http.StatusCreated)
+		},
+		"mkdir": func(server *FilerServer) error {
+			return postExpecting(server, http.MethodPost, bucket+"/dir/", nil, http.StatusCreated)
+		},
+		"copy": func(server *FilerServer) error {
+			return postExpecting(server, http.MethodPost, bucket+"/k?cp.from=/src", nil, http.StatusNoContent)
+		},
+		"extract": func(server *FilerServer) error {
+			return server.createExtractedEntry(context.Background(), newFileEntry(bucket+"/k", 200), &operation.StorageOption{})
+		},
+		"tus": func(server *FilerServer) error {
+			return server.createEntryAtOwner(context.Background(), newFileEntry(bucket+"/k", 200), 0)
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			store := newRenameTestStore()
 			store.entries["/test-buckets"] = newDirectoryEntry("/test-buckets", 100)
 			store.entries[bucket] = newDirectoryEntry(bucket, 101)
+			store.entries["/src"] = newFileEntry("/src", 102)
 			store.entries[bucket].Extended = map[string][]byte{s3_constants.ExtObjectLockEnabledKey: []byte(s3_constants.ObjectLockEnabled)}
 			server := newRaceTestServer(t, store)
+			server.option = &FilerOption{MaxMB: 1, SaveToFilerLimit: 1 << 20} // uploads need no volume server
 			// shared with another path, so the delete has no collection to drop
 			if err := server.filer.FilerConf.AddLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/other/", Collection: "test_b"}); err != nil {
 				t.Fatal(err)
@@ -193,6 +226,9 @@ func TestWriteThatWaitedForTheDeleteOfItsBucketFails(t *testing.T) {
 			}
 			if racing.err == nil || raceTestHas(store, bucket) {
 				t.Errorf("the write was answered with %v, want an error and no bucket", racing.err)
+			}
+			if refusal := (*httpRefusal)(nil); errors.As(racing.err, &refusal) && refusal.code != http.StatusNotFound {
+				t.Errorf("the write was answered with %v, want 404", refusal)
 			}
 		})
 	}

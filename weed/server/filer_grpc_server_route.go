@@ -155,7 +155,7 @@ func (fs *FilerServer) createEntryOverLinkable(ctx context.Context, unlock func(
 	if existing != nil {
 		return true, filer_pb.ErrPreconditionFailed // checked before the lock was released
 	}
-	relock, waited, err := fs.lockEntryWrite("CreateEntry", entry.FullPath)
+	relock, waited, err := fs.lockEntryCreate(ctx, "CreateEntry", entry.FullPath)
 	if err != nil {
 		return true, err
 	}

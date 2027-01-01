@@ -1251,6 +1251,8 @@ func mutationPath(m *filer_pb.ObjectMutation) util.FullPath {
 	return util.JoinPath(m.Directory, name)
 }
 
+var errBucketDeleted = errors.New("the bucket was deleted while the write waited")
+
 // checkBucketStillThere refuses a write of p that waited for a path lock while
 // its bucket was deleted: the data it refers to went with the bucket.
 func (fs *FilerServer) checkBucketStillThere(ctx context.Context, p util.FullPath) error {
@@ -1261,7 +1263,7 @@ func (fs *FilerServer) checkBucketStillThere(ctx context.Context, p util.FullPat
 	}
 	_, err := fs.filer.FindEntryWithoutRemoteFetch(ctx, bucketPath)
 	if errors.Is(err, filer_pb.ErrNotFound) {
-		return fmt.Errorf("bucket %s was deleted while the write waited", bucket)
+		return fmt.Errorf("%w: %s", errBucketDeleted, bucket)
 	}
 	return err
 }
@@ -2569,7 +2571,7 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 	// The cluster lock serializes appenders across filers; the path lock makes
 	// this read-modify-write atomic against conditional updates and deletes on
 	// the owner filer, and its ancestors' against a rename of a directory above.
-	unlock, _, err := fs.lockEntryWrite("AppendToEntry", fullpath)
+	unlock, _, err := fs.lockEntryCreate(ctx, "AppendToEntry", fullpath)
 	if err != nil {
 		return nil, err
 	}
