@@ -13,6 +13,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/iam/ldap"
 	"github.com/seaweedfs/seaweedfs/weed/iam/ldap/ldaptest"
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
+	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
@@ -59,6 +60,12 @@ func TestProviderUserIsNotTheLocalUserOfItsName(t *testing.T) {
 			"oidc":   func(r *http.Request) { signWithSession(t, r, byOIDC) },
 			"ldap":   func(r *http.Request) { signWithSession(t, r, byLDAP) },
 		}
+		// What an OIDC provider is named does not make it an LDAP one.
+		byNamedLDAP := signSession(t, manager.GetSTSService(), roleArn, "Staff", func(claims *sts.STSSessionClaims) {
+			claims.WithIdentityProvider("ldap", "alice", issuer).
+				WithParentUser(sts.ComputeParentUser("alice", issuer)).WithRequestContext(map[string]interface{}{"sub": "alice"})
+		})
+		signers["oidc named ldap"] = func(r *http.Request) { signWithSession(t, r, byNamedLDAP) }
 		for name, session := range map[string]STSCredentials{"oidc": byOIDC, "ldap": byLDAP} {
 			chained := chainedSession(t, manager, iam, session)
 			signers["chained "+name] = func(r *http.Request) { signWithSession(t, r, chained) }
@@ -67,11 +74,8 @@ func TestProviderUserIsNotTheLocalUserOfItsName(t *testing.T) {
 		for _, local := range []string{"bob", "alice", "bob"} {
 			require.NoError(t, iam.loadS3ApiConfiguration(&iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{{Name: local}}}))
 			for name, signRequest := range signers {
-				key := "oidc/alice/f"
-				if name == "ldap" || name == "chained ldap" {
-					key = "ldap/alice/f"
-				}
-				for object, allowed := range map[string]bool{key: true, "home/alice/f": local != "alice", "home/Staff/f": false} {
+				fromLDAP := name == "ldap" || name == "chained ldap"
+				for object, allowed := range map[string]bool{"ldap/alice/f": fromLDAP, "oidc/alice/f": !fromLDAP, "home/alice/f": local != "alice", "home/Staff/f": false} {
 					r, err := newTestRequest(http.MethodGet, "http://s3.seaweedfs.test/b/"+object, 0, nil)
 					require.NoError(t, err)
 					signRequest(r)

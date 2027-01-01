@@ -295,6 +295,9 @@ type SessionInfo struct {
 	// ProviderIssuer is the issuer from the identity provider
 	ProviderIssuer string `json:"providerIssuer"`
 
+	// FromLDAP is set if the identity provider is an LDAP one
+	FromLDAP bool `json:"fromLdap,omitempty"`
+
 	// HasNameOfLocalUser is set if ExternalUserId, as an identity provider gave it, is
 	// also the name of a local user. It is not the aws:username of the session then.
 	HasNameOfLocalUser bool `json:"-"`

@@ -629,6 +629,7 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 			claims.WithUser(sessionUser, parentUser)
 			if callerSession != nil {
 				claims.IdentityProvider, claims.ProviderIssuer = callerSession.IdentityProvider, callerSession.ProviderIssuer
+				claims.FromLDAP = callerSession.FromLDAP
 			}
 		}
 		if assumesSelf && !callerIsSession {
@@ -803,6 +804,7 @@ func (h *STSHandlers) handleAssumeRoleWithLDAPIdentity(w http.ResponseWriter, r 
 	// Generate common STS components with LDAP-specific claims
 	modifyClaims := func(claims *sts.STSSessionClaims) {
 		claims.WithIdentityProvider(sts.ProviderTypeLDAP, identity.UserID, identity.Provider)
+		claims.FromLDAP = true
 	}
 
 	stsCreds, assumedUser, err := h.prepareSTSCredentials(r.Context(), roleArn, trustedPrincipal, roleSessionName, durationSeconds, sessionPolicyJSON, modifyClaims)
