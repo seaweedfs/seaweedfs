@@ -3332,8 +3332,8 @@ key = "file-secret"
                 crate::security::SigningKey(vec![]),
                 0,
             );
-            assert!(guard.check_whitelist("10.0.0.2:1"));
-            assert!(!guard.check_whitelist("10.0.0.3:1"));
+            assert!(guard.check_whitelist("10.0.0.2"));
+            assert!(!guard.check_whitelist("10.0.0.3"));
             assert_eq!(
                 cfg.tls_policy.cipher_suites,
                 "TLS_AES_128_GCM_SHA256,TLS_AES_256_GCM_SHA384"
