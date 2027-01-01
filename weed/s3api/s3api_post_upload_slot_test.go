@@ -179,7 +179,7 @@ func TestPostPolicyBucketHandlerStopsAtTheLimit(t *testing.T) {
 
 func lengthRangePolicy(minSize, maxSize int) string {
 	return base64.StdEncoding.EncodeToString(fmt.Appendf(nil,
-		`{"expiration":"2099-01-01T00:00:00.000Z","conditions":[["eq","$key","a.txt"],["content-length-range",%d,%d]]}`, minSize, maxSize))
+		`{"expiration":"2099-01-01T00:00:00.000Z","conditions":[["eq","$bucket",%q],["eq","$key","a.txt"],["content-length-range",%d,%d]]}`, postAuthzBucket, minSize, maxSize))
 }
 
 func newPostFormRequest(body io.Reader, contentType string) *http.Request {
