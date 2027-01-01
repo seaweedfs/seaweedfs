@@ -601,11 +601,11 @@ func TestGatewayKeptDeleteMarkerRetry(t *testing.T) {
 	}
 }
 
-// TestGatewayLockReleaseLooksUpTheKeptMarker: an update or delete that
-// releases a version's lock reads the key's versions from the gateway's filer,
-// which the test cannot reach, so the event fails with that filer's address
-// instead of being skipped. A change to an unlocked version is skipped
-// without a lookup.
+// TestGatewayLockReleaseLooksUpTheKeptMarker: an update that releases a
+// version's lock and every delete of a version read the key's versions from the
+// gateway's filer, which the test cannot reach, so the event fails with that
+// filer's address instead of being skipped. An update of an unlocked version is
+// skipped without a lookup.
 func TestGatewayLockReleaseLooksUpTheKeptMarker(t *testing.T) {
 	const versionsDir = "/buckets/gold/dir/held.bin.versions"
 	option, remote := gatewayTestOption("gatewaytest-lock-release")
@@ -632,7 +632,7 @@ func TestGatewayLockReleaseLooksUpTheKeptMarker(t *testing.T) {
 		{"hold released", &filer_pb.EventNotification{OldEntry: version(held), NewParentPath: versionsDir, NewEntry: version(released)}, true},
 		{"held version deleted", &filer_pb.EventNotification{OldEntry: version(held)}, true},
 		{"unlocked version updated", &filer_pb.EventNotification{OldEntry: version(nil), NewParentPath: versionsDir, NewEntry: version(released)}, false},
-		{"unlocked version deleted", &filer_pb.EventNotification{OldEntry: version(nil)}, false},
+		{"unlocked version deleted", &filer_pb.EventNotification{OldEntry: version(nil)}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := process(&filer_pb.SubscribeMetadataResponse{Directory: versionsDir, EventNotification: tc.event})

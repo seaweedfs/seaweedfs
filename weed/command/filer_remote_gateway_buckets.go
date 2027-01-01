@@ -357,6 +357,7 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 			// RemoteEntry for the logical key is semantically wrong.
 			// Replay is safe because S3 PutObject is idempotent.
 			if isRewrittenVersion {
+				versionUploads.remember(dest, remoteEntry, true)
 				return nil
 			}
 			return updateLocalEntry(option, message.NewParentPath, message.NewEntry, remoteEntry, client, dest)
