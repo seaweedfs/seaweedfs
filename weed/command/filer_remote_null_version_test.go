@@ -3,6 +3,7 @@ package command
 import (
 	"context"
 	"fmt"
+	"path"
 	"strings"
 	"sync"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -31,6 +33,12 @@ type mountedFiler struct {
 	remoteKey string
 }
 
+func (r *recordingRemote) WriteDirectory(*remote_pb.RemoteStorageLocation, *filer_pb.Entry) error {
+	return nil
+}
+
+func (r *recordingRemote) RemoveDirectory(*remote_pb.RemoteStorageLocation) error { return nil }
+
 func (f *mountedFiler) get(path string) *filer_pb.Entry {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -40,14 +48,14 @@ func (f *mountedFiler) get(path string) *filer_pb.Entry {
 func (f *mountedFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	path := req.Directory + "/" + req.Name
-	if f.entries[path] == nil && path == f.remoteKey && !req.SkipRemoteFetch {
-		f.entries[path] = entryWith(req.Name, &filer_pb.RemoteEntry{RemoteSize: 1})
+	fullPath := path.Join(req.Directory, req.Name)
+	if f.entries[fullPath] == nil && fullPath == f.remoteKey && !req.SkipRemoteFetch {
+		f.entries[fullPath] = entryWith(req.Name, &filer_pb.RemoteEntry{RemoteSize: 1})
 	}
-	if f.entries[path] == nil {
+	if f.entries[fullPath] == nil {
 		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
 	}
-	return &filer_pb.LookupDirectoryEntryResponse{Entry: f.entries[path]}, nil
+	return &filer_pb.LookupDirectoryEntryResponse{Entry: f.entries[fullPath]}, nil
 }
 
 func (f *mountedFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
@@ -78,7 +86,6 @@ func TestLockedNullVersionKeepsItsRemoteObject(t *testing.T) {
 		kind        = "nullversiontest"
 		mountedDir  = "/buckets/b"
 		key         = mountedDir + "/k"
-		versionsDir = key + ".versions"
 		versionId   = "6761c63812bd9b64704acf08a3ba5800"
 		versionFile = "v_" + versionId
 		olderId     = "6861c63812bd9b64704acf08a3ba5800"
@@ -116,6 +123,17 @@ func TestLockedNullVersionKeepsItsRemoteObject(t *testing.T) {
 		return entry
 	}
 
+	layouts := []struct {
+		name        string
+		versionsDir string
+		isDirectory bool // the entry at the key
+		remotePath  string
+	}{
+		{"file", key + ".versions", false, "/k"},
+		{"other keys below it", key + ".versions", true, "/k"},
+		{"key with a slash", key + "/.versions", true, "/k/"},
+	}
+
 	for _, tc := range []struct {
 		name string
 		null *filer_pb.Entry // what the filer holds at the key
@@ -139,87 +157,98 @@ func TestLockedNullVersionKeepsItsRemoteObject(t *testing.T) {
 		{"released, the null version is the latest", null(released), null(held), false, map[string][]byte{s3_constants.ExtNullVersionIsLatestKey: []byte("true")}},
 		{"released, the null version is newer", newer(null(released)), newer(null(held)), false, map[string][]byte{}},
 	} {
-		for _, isMarker := range []bool{false, true} {
-			for _, daemon := range []string{"sync", "gateway"} {
-				t.Run(strings.Join([]string{tc.name, map[bool]string{false: "version", true: "marker"}[isMarker], daemon}, "/"), func(t *testing.T) {
-					remote := &recordingRemote{}
-					remote_storage.RemoteStorageClientMakers[kind] = recordingRemoteMaker{client: remote}
-					t.Cleanup(func() {
-						delete(remote_storage.RemoteStorageClientMakers, kind)
-						remote_storage.ResetRemoteStorageClients()
-					})
-					server := &mountedFiler{remoteKey: key, entries: map[string]*filer_pb.Entry{
-						versionsDir: {Name: "k.versions", IsDirectory: true, Extended: map[string][]byte{
-							s3_constants.ExtLatestVersionFileNameKey:    []byte(versionFile),
-							s3_constants.ExtLatestVersionIsDeleteMarker: []byte(fmt.Sprint(isMarker)),
-						}},
-						versionsDir + "/" + versionFile: version(isMarker),
-						versionsDir + "/v_" + olderId: {Name: "v_" + olderId, Attributes: &filer_pb.FuseAttributes{Mtime: 1786096668},
-							Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(olderId)}, Chunks: []*filer_pb.FileChunk{chunk("3,02", "e2")}},
-					}}
-					if tc.latest != nil {
-						server.entries[versionsDir].Extended = tc.latest
-					}
-					if tc.null != nil {
-						server.entries[key] = tc.null
-					}
-					address, dialOption := startFiler(t, server)
-					filerAddress, storageClass := string(address), ""
-					filerSource := &source.FilerSource{}
-					require.NoError(t, filerSource.DoInitialize("", address.ToGrpcAddress(), "/", false))
-					filerSource.SetGrpcDialOption(dialOption)
-
-					conf := &remote_pb.RemoteConf{Name: kind, Type: kind}
-					mount := &remote_pb.RemoteStorageLocation{Name: kind, Bucket: "data", Path: "/"}
-					var process pb.ProcessMetadataFunc
-					var err error
-					if daemon == "sync" {
-						process, err = (&RemoteSyncOptions{filerAddress: &filerAddress, grpcDialOption: dialOption, storageClass: &storageClass}).makeEventProcessor(conf, mountedDir, mount, filerSource)
-					} else {
-						process, err = (&RemoteGatewayOptions{filerAddress: &filerAddress, grpcDialOption: dialOption, bucketsDir: "/buckets",
-							mappings:    &remote_pb.RemoteStorageMapping{Mappings: map[string]*remote_pb.RemoteStorageLocation{mountedDir: mount}},
-							remoteConfs: map[string]*remote_pb.RemoteConf{kind: conf},
-						}).makeBucketedEventProcessor(filerSource)
-					}
-					require.NoError(t, err)
-
-					event := &filer_pb.SubscribeMetadataResponse{Directory: versionsDir, EventNotification: &filer_pb.EventNotification{
-						NewEntry: version(isMarker), NewParentPath: versionsDir}}
-					if tc.old != nil {
-						event = &filer_pb.SubscribeMetadataResponse{Directory: mountedDir, EventNotification: &filer_pb.EventNotification{
-							OldEntry: tc.old, NewEntry: tc.null}}
-						if tc.null != nil {
-							event.EventNotification.NewParentPath = mountedDir
+		for _, layout := range layouts {
+			at := func(null *filer_pb.Entry) *filer_pb.Entry {
+				if null == nil {
+					return nil
+				}
+				null = proto.Clone(null).(*filer_pb.Entry)
+				null.IsDirectory = layout.isDirectory
+				return null
+			}
+			versionsDir := layout.versionsDir
+			for _, isMarker := range []bool{false, true} {
+				for _, daemon := range []string{"sync", "gateway"} {
+					t.Run(strings.Join([]string{tc.name, layout.name, map[bool]string{false: "version", true: "marker"}[isMarker], daemon}, "/"), func(t *testing.T) {
+						remote := &recordingRemote{}
+						remote_storage.RemoteStorageClientMakers[kind] = recordingRemoteMaker{client: remote}
+						t.Cleanup(func() {
+							delete(remote_storage.RemoteStorageClientMakers, kind)
+							remote_storage.ResetRemoteStorageClients()
+						})
+						server := &mountedFiler{remoteKey: key, entries: map[string]*filer_pb.Entry{
+							versionsDir: {Name: path.Base(versionsDir), IsDirectory: true, Extended: map[string][]byte{
+								s3_constants.ExtLatestVersionFileNameKey:    []byte(versionFile),
+								s3_constants.ExtLatestVersionIsDeleteMarker: []byte(fmt.Sprint(isMarker)),
+							}},
+							versionsDir + "/" + versionFile: version(isMarker),
+							versionsDir + "/v_" + olderId: {Name: "v_" + olderId, Attributes: &filer_pb.FuseAttributes{Mtime: 1786096668},
+								Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(olderId)}, Chunks: []*filer_pb.FileChunk{chunk("3,02", "e2")}},
+						}}
+						if tc.latest != nil {
+							server.entries[versionsDir].Extended = tc.latest
 						}
-					}
-					require.NoError(t, process(event))
+						if tc.null != nil {
+							server.entries[key] = at(tc.null)
+						}
+						address, dialOption := startFiler(t, server)
+						filerAddress, storageClass := string(address), ""
+						filerSource := &source.FilerSource{}
+						require.NoError(t, filerSource.DoInitialize("", address.ToGrpcAddress(), "/", false))
+						filerSource.SetGrpcDialOption(dialOption)
 
-					var writes, deletes []string
-					for i, location := range remote.writes {
-						writes = append(writes, location.Path+" "+strings.Join(remote.writtenChunks[i], ","))
-					}
-					for _, location := range remote.deletes {
-						deletes = append(deletes, location.Path)
-					}
-					if isMarker {
-						require.Empty(t, writes)
-						stamped := server.get(versionsDir+"/"+versionFile).RemoteEntry != nil
-						require.Equal(t, tc.want, stamped, "marker stamped")
-						if tc.want {
-							require.Contains(t, deletes, "/k")
+						conf := &remote_pb.RemoteConf{Name: kind, Type: kind}
+						mount := &remote_pb.RemoteStorageLocation{Name: kind, Bucket: "data", Path: "/"}
+						var process pb.ProcessMetadataFunc
+						var err error
+						if daemon == "sync" {
+							process, err = (&RemoteSyncOptions{filerAddress: &filerAddress, grpcDialOption: dialOption, storageClass: &storageClass}).makeEventProcessor(conf, mountedDir, mount, filerSource)
 						} else {
+							process, err = (&RemoteGatewayOptions{filerAddress: &filerAddress, grpcDialOption: dialOption, bucketsDir: "/buckets",
+								mappings:    &remote_pb.RemoteStorageMapping{Mappings: map[string]*remote_pb.RemoteStorageLocation{mountedDir: mount}},
+								remoteConfs: map[string]*remote_pb.RemoteConf{kind: conf},
+							}).makeBucketedEventProcessor(filerSource)
+						}
+						require.NoError(t, err)
+
+						event := &filer_pb.SubscribeMetadataResponse{Directory: versionsDir, EventNotification: &filer_pb.EventNotification{
+							NewEntry: version(isMarker), NewParentPath: versionsDir}}
+						if tc.old != nil {
+							event = &filer_pb.SubscribeMetadataResponse{Directory: mountedDir, EventNotification: &filer_pb.EventNotification{
+								OldEntry: at(tc.old), NewEntry: at(tc.null)}}
+							if tc.null != nil {
+								event.EventNotification.NewParentPath = mountedDir
+							}
+						}
+						require.NoError(t, process(event))
+
+						var writes, deletes []string
+						for i, location := range remote.writes {
+							writes = append(writes, location.Path+" "+strings.Join(remote.writtenChunks[i], ","))
+						}
+						for _, location := range remote.deletes {
+							deletes = append(deletes, location.Path)
+						}
+						if isMarker {
+							require.Empty(t, writes)
+							stamped := server.get(versionsDir+"/"+versionFile).RemoteEntry != nil
+							require.Equal(t, tc.want, stamped, "marker stamped")
+							if tc.want {
+								require.Contains(t, deletes, layout.remotePath)
+							} else {
+								require.Empty(t, deletes)
+							}
+						} else if tc.want {
+							require.Equal(t, []string{layout.remotePath + " 3,01"}, writes)
+						} else {
+							require.Empty(t, writes)
 							require.Empty(t, deletes)
 						}
-					} else if tc.want {
-						require.Equal(t, []string{"/k 3,01"}, writes)
-					} else {
-						require.Empty(t, writes)
-						require.Empty(t, deletes)
-					}
-					if tc.old == nil {
-						require.Equal(t, tc.null != nil, server.get(key) != nil, "a new version imported the remote object")
-					}
-				})
+						if tc.old == nil {
+							require.Equal(t, tc.null != nil, server.get(key) != nil, "a new version imported the remote object")
+						}
+					})
+				}
 			}
 		}
 	}
@@ -238,6 +267,11 @@ func TestWriteBackOrdersTheVersionsOfAKey(t *testing.T) {
 	}
 	nullUpdated := &filer_pb.SubscribeMetadataResponse{Directory: bucket, TsNs: 1, EventNotification: &filer_pb.EventNotification{
 		OldEntry: file("k"), NewEntry: file("k"), NewParentPath: bucket}}
+	directory := func(hold string) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "k", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{s3_constants.ExtLegalHoldKey: []byte(hold)}}
+	}
+	directoryReleased := &filer_pb.SubscribeMetadataResponse{Directory: bucket, TsNs: 1, EventNotification: &filer_pb.EventNotification{
+		OldEntry: directory(s3_constants.LegalHoldOn), NewEntry: directory(s3_constants.LegalHoldOff), NewParentPath: bucket}}
 	nullDeleted := &filer_pb.SubscribeMetadataResponse{Directory: bucket, TsNs: 1, EventNotification: &filer_pb.EventNotification{OldEntry: file("k")}}
 
 	for _, tc := range []struct {
@@ -250,6 +284,8 @@ func TestWriteBackOrdersTheVersionsOfAKey(t *testing.T) {
 		{"null version deleted, then a new version", nullDeleted, create(bucket+"/k.versions", "v_2"), true},
 		{"new version, then the null version updated", create(bucket+"/k.versions", "v_1"), nullUpdated, true},
 		{"two new versions", create(bucket+"/k.versions", "v_1"), create(bucket+"/k.versions", "v_2"), true},
+		{"lock of a directory entry released, then a new version", directoryReleased, create(bucket+"/k.versions", "v_2"), true},
+		{"lock of a directory entry released, then a new version of k/", directoryReleased, create(bucket+"/k/.versions", "v_2"), true},
 		{"a version of another key", nullUpdated, create(bucket+"/other.versions", "v_2"), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

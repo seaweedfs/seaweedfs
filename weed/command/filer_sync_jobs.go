@@ -703,9 +703,14 @@ func eventLinks(resp *filer_pb.SubscribeMetadataResponse) (links []string) {
 }
 
 // writeBackLinks adds the object keys a file event is about: every version of a
-// key is written to one remote object, so their events apply in log order.
+// key is written to one remote object, so their events apply in log order. Of the
+// directories only one that releases a lock is about such a key, see retryKeptVersion.
 func writeBackLinks(resp *filer_pb.SubscribeMetadataResponse) []string {
 	links := eventLinks(resp)
+	if old := resp.EventNotification.OldEntry; old.GetIsDirectory() && releasesVersionLock(old, resp.EventNotification.NewEntry) {
+		key := string(util.NewFullPath(resp.Directory, old.Name))
+		links = append(links, key, key+"/")
+	}
 	addKey := func(dir string, entry *filer_pb.Entry) {
 		if entry == nil || entry.IsDirectory {
 			return

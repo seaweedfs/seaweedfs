@@ -2112,7 +2112,9 @@ func nullVersionLocked(filerClient filer_pb.FilerClient, versionsDir string) (lo
 
 // retryKeptVersion wraps process: after an update or delete that releases the
 // lock of a null version, it also processes the latest version of the key, which
-// nullVersionLocked kept from the remote.
+// nullVersionLocked kept from the remote. A directory entry can hold the null
+// version of "dir" and of "dir/", with their versions in "dir.versions" and
+// "dir/.versions".
 func retryKeptVersion(filerClient filer_pb.FilerClient, process pb.ProcessMetadataFunc) pb.ProcessMetadataFunc {
 	return func(resp *filer_pb.SubscribeMetadataResponse) error {
 		if err := process(resp); err != nil {
@@ -2125,38 +2127,48 @@ func retryKeptVersion(filerClient filer_pb.FilerClient, process pb.ProcessMetada
 		if message.NewEntry != nil && (message.NewParentPath != resp.Directory || message.NewEntry.Name != message.OldEntry.Name || isStampOnlyUpdate(message)) {
 			return nil
 		}
-		versionsFolder := message.OldEntry.Name + s3_constants.VersionsFolder
-		versions, err := currentEntry(filerClient, resp.Directory, versionsFolder)
-		if err != nil || versions == nil {
+		key := string(util.NewFullPath(resp.Directory, message.OldEntry.Name))
+		if err := processLatestVersion(filerClient, process, resp, key+s3_constants.VersionsFolder); err != nil || !message.OldEntry.IsDirectory {
 			return err
 		}
-		if message.NewEntry != nil && string(versions.Extended[s3_constants.ExtNullVersionIsLatestKey]) == "true" {
-			return nil
-		}
-		// A kept version can be stored before the folder names it as the latest:
-		// the files tell.
-		versionsDir := string(util.NewFullPath(resp.Directory, versionsFolder))
-		ctx, cancel := lookupContext()
-		defer cancel()
-		latestName, err := latestVersionFileName(ctx, filerClient, util.FullPath(versionsDir))
-		if err != nil || latestName == "" {
-			return err
-		}
-		latest, err := currentEntry(filerClient, versionsDir, latestName)
-		if err != nil || latest == nil || isDeleteMarker(latest) && latest.RemoteEntry != nil {
-			return err
-		}
-		if message.NewEntry != nil && len(versions.Extended[s3_constants.ExtLatestVersionFileNameKey]) == 0 &&
-			message.NewEntry.GetAttributes().GetMtime() > latest.GetAttributes().GetMtime() {
-			return nil // the null version is the latest
-		}
-		return process(&filer_pb.SubscribeMetadataResponse{
-			Directory:         versionsDir,
-			EventNotification: &filer_pb.EventNotification{NewEntry: latest, NewParentPath: versionsDir, Signatures: message.Signatures},
-			TsNs:              resp.TsNs,
-			MutationTsNs:      resp.MutationTsNs,
-		})
+		return processLatestVersion(filerClient, process, resp, key+"/"+s3_constants.VersionsFolder)
 	}
+}
+
+// processLatestVersion processes the latest version in versionsDir, if it is newer
+// than the null version whose change resp is.
+func processLatestVersion(filerClient filer_pb.FilerClient, process pb.ProcessMetadataFunc, resp *filer_pb.SubscribeMetadataResponse, versionsDir string) error {
+	message := resp.EventNotification
+	dir, versionsFolder := util.FullPath(versionsDir).DirAndName()
+	versions, err := currentEntry(filerClient, dir, versionsFolder)
+	if err != nil || versions == nil {
+		return err
+	}
+	if message.NewEntry != nil && string(versions.Extended[s3_constants.ExtNullVersionIsLatestKey]) == "true" {
+		return nil
+	}
+	// A kept version can be stored before the folder names it as the latest:
+	// the files tell.
+	ctx, cancel := lookupContext()
+	defer cancel()
+	latestName, err := latestVersionFileName(ctx, filerClient, util.FullPath(versionsDir))
+	if err != nil || latestName == "" {
+		return err
+	}
+	latest, err := currentEntry(filerClient, versionsDir, latestName)
+	if err != nil || latest == nil || isDeleteMarker(latest) && latest.RemoteEntry != nil {
+		return err
+	}
+	if message.NewEntry != nil && len(versions.Extended[s3_constants.ExtLatestVersionFileNameKey]) == 0 &&
+		message.NewEntry.GetAttributes().GetMtime() > latest.GetAttributes().GetMtime() {
+		return nil // the null version is the latest
+	}
+	return process(&filer_pb.SubscribeMetadataResponse{
+		Directory:         versionsDir,
+		EventNotification: &filer_pb.EventNotification{NewEntry: latest, NewParentPath: versionsDir, Signatures: message.Signatures},
+		TsNs:              resp.TsNs,
+		MutationTsNs:      resp.MutationTsNs,
+	})
 }
 
 // syncKeptDeleteMarker retries the delete of the latest delete marker in
@@ -2186,7 +2198,7 @@ func syncKeptDeleteMarker(
 // releasesVersionLock reports an update or delete of a version that carried a
 // legal hold or retention and holds no active lock afterwards.
 func releasesVersionLock(oldEntry, newEntry *filer_pb.Entry) bool {
-	if oldEntry == nil || oldEntry.IsDirectory || isDeleteMarker(oldEntry) {
+	if oldEntry == nil || isDeleteMarker(oldEntry) {
 		return false
 	}
 	hold := strings.TrimSpace(strings.ToUpper(string(oldEntry.Extended[s3_constants.ExtLegalHoldKey])))
