@@ -71,21 +71,35 @@ func checkPreconditions(w http.ResponseWriter, r *http.Request, entry *filer.Ent
 	ifModifiedSinceHeader := r.Header.Get("If-Modified-Since")
 	if len(ifNoneMatchValues) != 0 {
 		if util.ETagListMatches(strings.Join(ifNoneMatchValues, ","), etag, true) {
-			SetEtag(w, etag)
-			w.WriteHeader(http.StatusNotModified)
+			writeNotModified(w, r, entry, etag)
 			return true
 		}
 	} else if ifModifiedSinceHeader != "" {
 		if t, parseError := time.Parse(http.TimeFormat, ifModifiedSinceHeader); parseError == nil {
 			if !t.Before(lastModified) {
-				SetEtag(w, etag)
-				w.WriteHeader(http.StatusNotModified)
+				writeNotModified(w, r, entry, etag)
 				return true
 			}
 		}
 	}
 
 	return false
+}
+
+// writeNotModified answers 304 with the caching headers of the 200 it stands for.
+func writeNotModified(w http.ResponseWriter, r *http.Request, entry *filer.Entry, etag string) {
+	for _, name := range []string{"Cache-Control", "Expires"} {
+		if v, found := entry.Extended[name]; found {
+			w.Header().Set(name, string(v))
+		}
+	}
+	for param, values := range r.URL.Query() {
+		if name := s3_constants.PassThroughHeaders[strings.ToLower(param)]; name == "Cache-Control" || name == "Expires" {
+			w.Header().Set(name, values[0])
+		}
+	}
+	SetEtag(w, etag)
+	w.WriteHeader(http.StatusNotModified)
 }
 
 func (fs *FilerServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request) {

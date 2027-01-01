@@ -130,3 +130,39 @@ func TestCheckPreconditionsDateOfAnMtimeWithNanoseconds(t *testing.T) {
 		}
 	}
 }
+
+func TestNotModifiedHasTheCachingHeadersOfTheFile(t *testing.T) {
+	entry := &filer.Entry{
+		Attr:     filer.Attr{Mtime: time.Unix(1700000000, 123456789), Md5: []byte{0xb1, 0x94}},
+		Extended: map[string][]byte{"Cache-Control": []byte("max-age=60"), "Expires": []byte("Thu, 01 Jan 2032 00:00:00 GMT"), "Seaweed-Color": []byte("red")},
+	}
+	for header, value := range map[string]string{
+		"If-Modified-Since": entry.Mtime.UTC().Format(http.TimeFormat),
+		"If-None-Match":     `"b194"`,
+	} {
+		for query, wantCacheControl := range map[string]string{"": "max-age=60", "?Response-Cache-Control=no-store": "no-store"} {
+			r := httptest.NewRequest(http.MethodGet, "/d/f.txt"+query, nil)
+			r.Header.Set(header, value)
+			w := httptest.NewRecorder()
+			if !checkPreconditions(w, r, entry) || w.Code != http.StatusNotModified {
+				t.Fatalf("%s: got %d, want 304", header, w.Code)
+			}
+			if got := w.Header().Get("Cache-Control"); got != wantCacheControl {
+				t.Errorf("%s%s: Cache-Control %q, want %q", header, query, got, wantCacheControl)
+			}
+			if got := w.Header().Get("Expires"); got != string(entry.Extended["Expires"]) {
+				t.Errorf("%s%s: Expires %q", header, query, got)
+			}
+			if got := w.Header().Get("Seaweed-Color"); got != "" {
+				t.Errorf("%s%s: a 304 has Seaweed-Color %q", header, query, got)
+			}
+		}
+	}
+
+	r := httptest.NewRequest(http.MethodGet, "/d/f.txt", nil)
+	r.Header.Set("If-Match", `"other"`)
+	w := httptest.NewRecorder()
+	if checkPreconditions(w, r, entry); w.Code != http.StatusPreconditionFailed || w.Header().Get("Cache-Control") != "" {
+		t.Errorf("If-Match: got %d with Cache-Control %q, want 412 without one", w.Code, w.Header().Get("Cache-Control"))
+	}
+}
