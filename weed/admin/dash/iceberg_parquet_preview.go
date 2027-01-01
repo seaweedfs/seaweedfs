@@ -124,10 +124,7 @@ func readParquetChunk(ctx context.Context, chunk *parquet.FileColumnChunk, metad
 	defer pages.Close()
 	values := make([]parquet.Value, 256)
 	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if err := checker.next(); err == io.EOF {
+		if err := checker.next(ctx); err == io.EOF {
 			return cells, nil
 		} else if err != nil {
 			return nil, err
@@ -335,9 +332,10 @@ func checkThriftValue(r thrift.Reader, t thrift.Type, depth int, structs *int) (
 // parquetPageChecker goes through the pages of a column chunk one step ahead of
 // the decoder.
 type parquetPageChecker struct {
-	column   *parquet.Column
-	window   *parquetWindow
-	pos, end int64
+	column        *parquet.Column
+	window        *parquetWindow
+	pos, end      int64
+	hasDictionary bool
 }
 
 func newParquetPageChecker(column *parquet.Column, metadata *format.ColumnMetaData, window *parquetWindow) (*parquetPageChecker, error) {
@@ -353,11 +351,20 @@ func newParquetPageChecker(column *parquet.Column, metadata *format.ColumnMetaDa
 }
 
 // next checks the pages up to the next data page, and that page.
-func (c *parquetPageChecker) next() error {
+func (c *parquetPageChecker) next(ctx context.Context) error {
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		header, err := c.readHeader()
 		if err != nil {
 			return err
+		}
+		if header.Type == format.DictionaryPage {
+			if c.hasDictionary {
+				return fmt.Errorf("%w: a column chunk has two dictionaries", errParquetPreviewCorrupt)
+			}
+			c.hasDictionary = true
 		}
 		for _, size := range []int32{header.CompressedPageSize, header.UncompressedPageSize} {
 			if size < 0 {

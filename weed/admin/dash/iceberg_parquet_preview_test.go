@@ -335,7 +335,10 @@ func TestParquetPreviewRefusesWhatExpands(t *testing.T) {
 		wide = append(wide, format.SchemaElement{Name: "c", Type: thrift.New(format.Int32)})
 	}
 
+	bigDictionary := sized(dictionary(int32(len(bomb)/8), format.Plain, compressed(&parquet.Snappy)), 0, int32(len(bomb)))
+
 	for name, data := range map[string][]byte{
+		"many dictionaries":          testParquetFile(t, number, format.Snappy, slices.Repeat([]testPage{bigDictionary}, 10)...),
 		"values in a page v1":        testParquetFile(t, number, format.Uncompressed, v1(huge, format.Plain, one, one)),
 		"values in a page v2":        testParquetFile(t, number, format.Uncompressed, v2(huge, format.Plain, hugeRun, hugeRun, nil)),
 		"values in a dictionary":     testParquetFile(t, number, format.Uncompressed, dictionary(huge, format.Plain, nil)),
