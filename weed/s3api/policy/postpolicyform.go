@@ -262,8 +262,10 @@ var postPolicyAuthFields = map[string]bool{
 }
 
 // postPolicyObjectFields are the form fields, besides acl, tagging and X-Amz-*,
-// that the upload applies, so each needs a policy condition.
+// that the upload applies, so each needs a policy condition. Bucket is that of
+// the request.
 var postPolicyObjectFields = map[string]bool{
+	"Bucket":                  true,
 	"Key":                     true,
 	"Content-Type":            true,
 	"Cache-Control":           true,
@@ -302,7 +304,7 @@ func CheckPostPolicy(formValues http.Header, postPolicyForm PostPolicyForm) erro
 		}
 		policyXAmzKeys[formCanonicalName] = true
 	}
-	// Reject any form field the upload applies (acl, tagging, X-Amz-*, key,
+	// Reject any form field the upload applies (acl, tagging, X-Amz-*, bucket, key,
 	// content and success_action fields) that has no matching policy condition,
 	// except for the reserved auth/signing fields clients must always send.
 	// A field may be covered by an exact-key condition, by any number of

@@ -425,8 +425,16 @@ func TestCheckPostPolicy_TaggingAndContentLanguageFields(t *testing.T) {
 }
 
 // Every form field the upload applies needs a policy condition; fields the
-// upload ignores (a submit button, redirect) and the bucket the handler sets do not.
+// upload ignores (a submit button, redirect) do not.
 func TestCheckPostPolicy_ObjectFieldsNeedCondition(t *testing.T) {
+	form := http.Header{}
+	form.Set("Bucket", "mybucket")
+	form.Set("Key", "a")
+	err := CheckPostPolicy(form, buildParsedPolicy(t, `["eq","$key","a"]`))
+	if err == nil || !strings.Contains(err.Error(), "Extra input fields: Bucket") {
+		t.Fatalf("expected 'Extra input fields: Bucket' error, got: %v", err)
+	}
+
 	for _, field := range []string{"Key", "Content-Type", "Cache-Control", "Content-Disposition", "Content-Encoding", "Content-Language", "Expires", "Success_action_redirect", "Success_action_status"} {
 		t.Run(field, func(t *testing.T) {
 			form := http.Header{}
