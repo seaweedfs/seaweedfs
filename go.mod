@@ -4,8 +4,8 @@ go 1.27.4
 
 require (
 	cloud.google.com/go/kms v1.36.1
-	cloud.google.com/go/pubsub v1.51.1
-	cloud.google.com/go/pubsub/v2 v2.7.0
+	cloud.google.com/go/pubsub v1.52.0
+	cloud.google.com/go/pubsub/v2 v2.10.0
 	cloud.google.com/go/storage v1.72.0
 	github.com/Azure/azure-sdk-for-go/sdk/azcore v1.24.0
 	github.com/Azure/azure-sdk-for-go/sdk/azidentity v1.15.0
