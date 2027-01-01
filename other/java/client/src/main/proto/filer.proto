@@ -902,6 +902,7 @@ message GetFilerConfigurationResponse {
     int32 minor_version = 15;
     string digest = 16; // "md5" or "sha256": the hash behind ETags and chunk digests
     repeated string capabilities = 17; // guarantees a caller may require of the filer, such as "lock-required-mark"
+    string meta_log_collection = 18; // where this filer keeps its metadata logs
 }
 
 message SubscribeMetadataRequest {
@@ -1043,6 +1044,8 @@ message FilerConf {
         // how many copies of the bucket, besides its owner filer, have a change
         // before it is answered; unset inherits from the enclosing path rule
         optional uint32 filer_copies = 17;
+        // read_only was set with fs.configure: bucket quotas do not clear it
+        bool read_only_locked = 18;
     }
     repeated PathConf locations = 2;
 }

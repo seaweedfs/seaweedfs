@@ -1,6 +1,7 @@
 package authority
 
 import (
+	"fmt"
 	"testing"
 	"time"
 )
@@ -338,4 +339,35 @@ func TestPrimaryBootGrace_RestartedAtTheEndOfCreation(t *testing.T) {
 		g.submit(r1Slot("r1-b", "d1-old", "c1-old", false))
 		expectFailoverToR2(t, g.ctrl, "a flapping primary at the end of creation")
 	})
+}
+
+// The promotion gate looks slots up for every volume on every tick, so a
+// lookup must not copy the store. It returns the replica's slot that is fresh
+// now, and none when it has expired or two servers claim the replica.
+func TestAFreshSlotIsLookedUpWithoutACopyOfTheStore(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 5, 2, 15, 0, 0, 0, time.UTC))
+	store := NewObservationStore(FreshnessConfig{FreshnessWindow: time.Second}, clk.Now)
+	for _, server := range []string{"s1", "s2", "s3"} {
+		var slots []SlotFact
+		for v := range 50 {
+			slots = append(slots, healthySlot(fmt.Sprintf("v%d", v), "r-"+server))
+		}
+		_ = ingest(t, store, serverObs(server, clk.Now(), slots...))
+	}
+	var got ReplicaCandidate
+	var ok bool
+	if n := testing.AllocsPerRun(10, func() { got, ok = store.FreshSlotCandidate("v7", "r-s2") }); n != 0 {
+		t.Fatalf("a lookup among 150 slots allocates memory %.0f times", n)
+	}
+	if !ok || got.ServerID != "s2" || got.ReplicaID != "r-s2" || !got.Reachable || !got.ReadyForPrimary {
+		t.Fatalf("v7 r-s2: %+v found=%t; want s2's ready slot", got, ok)
+	}
+	_ = ingest(t, store, serverObs("s4", clk.Now(), healthySlot("v7", "r-s2")))
+	if got, ok := store.FreshSlotCandidate("v7", "r-s2"); ok {
+		t.Fatalf("s2 and s4 claim r-s2: %+v", got)
+	}
+	clk.Advance(2 * time.Second)
+	if got, ok := store.FreshSlotCandidate("v7", "r-s1"); ok {
+		t.Fatalf("r-s1 is silent for two windows: %+v", got)
+	}
 }

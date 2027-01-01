@@ -62,6 +62,7 @@ var resourceList = []string{
 	"notification",
 	"object-lock",
 	"ownershipControls",
+	"part",
 	"partNumber",
 	"policy",
 	"policyStatus",
@@ -266,7 +267,12 @@ func recordCredentialV2(ctx context.Context, cred *Credential, stored bool) {
 // the temporary one that the request's session token carries. kind says where
 // the signature was, for the log. stored reports a configured credential.
 func (iam *IdentityAccessManagement) credentialV2(r *http.Request, accessKey, kind string) (_ *Identity, _ *Credential, stored bool, _ s3err.ErrorCode) {
-	identity, cred, found := iam.lookupByAccessKey(accessKey)
+	// boto3 writes the query parameter in lower case
+	token := cmp.Or(extractSessionToken(r), r.URL.Query().Get("x-amz-security-token"))
+	identity, cred, found, errCode := iam.lookupSessionOrStoredKey(r, token, accessKey)
+	if errCode != s3err.ErrNone {
+		return nil, nil, false, errCode
+	}
 	if found {
 		// Check service account expiration
 		if cred.isCredentialExpired() {
@@ -280,13 +286,11 @@ func (iam *IdentityAccessManagement) credentialV2(r *http.Request, accessKey, ki
 		}
 		return identity, cred, true, s3err.ErrNone
 	}
-	// boto3 writes the query parameter in lower case
-	if token := cmp.Or(extractSessionToken(r), r.URL.Query().Get("x-amz-security-token")); token != "" {
+	if token != "" {
 		// Signature V2 signs the x-amz- parameters of a presigned URL as the
 		// headers they stand for, and authorization reads the token there.
 		r.Header.Set("X-Amz-Security-Token", token)
-		identity, cred, errCode := iam.validateSTSSessionToken(r, token, accessKey)
-		return identity, cred, false, errCode
+		return identity, cred, false, s3err.ErrNone
 	}
 
 	iam.m.RLock()

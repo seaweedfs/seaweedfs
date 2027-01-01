@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
@@ -20,6 +22,7 @@ const readPolicyForTest = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow
 type iamBackupTestServer struct {
 	iam_pb.UnimplementedSeaweedIdentityAccessManagementServer
 	users    []string
+	static   []string // of the config file
 	policies map[string]string
 }
 
@@ -28,13 +31,21 @@ func (s *iamBackupTestServer) GetConfiguration(context.Context, *iam_pb.GetConfi
 	for _, name := range s.users {
 		config.Identities = append(config.Identities, &iam_pb.Identity{Name: name, PolicyNames: []string{"read"}})
 	}
+	for _, name := range s.static {
+		config.Identities = append(config.Identities, &iam_pb.Identity{Name: name, IsStatic: true})
+	}
 	return &iam_pb.GetConfigurationResponse{Configuration: config}, nil
 }
 
 func (s *iamBackupTestServer) PutConfiguration(_ context.Context, req *iam_pb.PutConfigurationRequest) (*iam_pb.PutConfigurationResponse, error) {
 	s.users = nil
 	for _, identity := range req.Configuration.Identities {
-		s.users = append(s.users, identity.Name)
+		if identity.IsStatic {
+			return nil, errors.New("the store has no users of a config file")
+		}
+		if !slices.Contains(s.static, identity.Name) {
+			s.users = append(s.users, identity.Name)
+		}
 	}
 	return &iam_pb.PutConfigurationResponse{}, nil
 }
@@ -72,6 +83,20 @@ func TestS3IamExportAndImportCarryPolicies(t *testing.T) {
 
 	assert.Equal(t, []string{"alice"}, restored.users)
 	assert.Equal(t, map[string]string{"read": read, "write": write, "other": "kept"}, restored.policies)
+}
+
+func TestS3IamImportNamesTheUsersOfTheConfigFile(t *testing.T) {
+	backup := filepath.Join(t.TempDir(), "backup.json")
+	source := newUserDeleteTestCommandEnv(t, &iamBackupTestServer{users: []string{"alice", "root"}, static: []string{"admin"}})
+	restored := &iamBackupTestServer{static: []string{"root", "root", "other"}}
+
+	var output bytes.Buffer
+	require.NoError(t, (&commandS3IAMExport{}).Do([]string{"-file", backup}, source, &output))
+	require.NoError(t, (&commandS3IAMImport{}).Do([]string{"-file", backup, "-apply"}, newUserDeleteTestCommandEnv(t, restored), &output))
+
+	assert.Equal(t, []string{"alice", "admin"}, restored.users)
+	assert.Contains(t, output.String(), "Users:            2\n")
+	assert.Contains(t, output.String(), "Not imported, in the config file of the filer: root\n")
 }
 
 func TestS3IamImportWritesNothingWhenAPolicyIsInvalid(t *testing.T) {

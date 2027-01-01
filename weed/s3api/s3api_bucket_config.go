@@ -200,9 +200,12 @@ func (bcc *BucketConfigCache) IsNegativelyCached(bucket string) bool {
 	return false
 }
 
-// SetNegativeCache marks a bucket as non-existent in the negative cache
+// SetNegativeCache marks a bucket as non-existent in the negative cache. The name is
+// copied, as it can be a part of a request, and one too long for a bucket is left out.
 func (bcc *BucketConfigCache) SetNegativeCache(bucket string) {
-	bcc.negativeCache.Add(bucket, time.Now())
+	if len(bucket) <= s3_constants.MaxBucketNameLength {
+		bcc.negativeCache.Add(strings.Clone(bucket), time.Now())
+	}
 }
 
 // RemoveNegativeCache removes a bucket from the negative cache
@@ -741,6 +744,29 @@ func (s3a *S3ApiServer) isObjectLockEnabled(bucket string) (bool, error) {
 	}
 
 	return config.ObjectLockConfig != nil, nil
+}
+
+// isObjectLockEnabledOnFiler is isObjectLockEnabled for a caller that removes or
+// replaces data for good. The cache learns of changes from events, which can be
+// far behind, so the filer has to confirm that the bucket has no Object Lock.
+func (s3a *S3ApiServer) isObjectLockEnabledOnFiler(bucket string) (bool, error) {
+	enabled, err := s3a.isObjectLockEnabled(bucket)
+	if enabled || err != nil {
+		return enabled, err
+	}
+	s3a.bucketCopies.init()
+	if _, ok := s3a.bucketCopies.unlocked.Get(bucket); ok { // Contains counts expired ones, too
+		return false, nil
+	}
+	entry, err := s3a.readBucketEntry(bucket)
+	if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+		return false, fmt.Errorf("read bucket %s: %w", bucket, err)
+	}
+	if _, enabled = LoadObjectLockConfigurationFromExtended(entry); !enabled {
+		s3a.bucketCopies.unlocked.Add(bucket, struct{}{})
+		return false, nil
+	}
+	return true, s3a.loadBucket(bucket, nil)
 }
 
 // getVersioningState returns the detailed versioning state for a bucket

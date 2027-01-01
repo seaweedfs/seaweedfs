@@ -10,8 +10,19 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 )
 
+// TemporaryAccessKeyIdPrefix starts the access key ids of sessions, as in AWS.
+const TemporaryAccessKeyIdPrefix = "ASIA"
+
+// IsTemporaryAccessKeyId reports whether an access key id has the form of a session's: the
+// prefix and 8 bytes in lower-case hex.
+func IsTemporaryAccessKeyId(accessKeyId string) bool {
+	suffix, ok := strings.CutPrefix(accessKeyId, TemporaryAccessKeyIdPrefix)
+	return ok && len(suffix) == 16 && strings.Trim(suffix, "0123456789abcdef") == ""
+}
+
 // ValidateCallerSuppliedAccessKeyId checks that a caller-supplied AccessKeyId
-// is 4 to 128 ASCII alphanumeric characters. Returns nil if valid.
+// is 4 to 128 ASCII alphanumeric characters, and not one that a session could
+// have. Returns nil if valid.
 //
 // The alphanumeric restriction avoids characters that would break SigV4
 // canonicalization (e.g. '/' and '=' appear as delimiters in Credential
@@ -24,6 +35,9 @@ func ValidateCallerSuppliedAccessKeyId(accessKeyId string) error {
 		if !((r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')) {
 			return fmt.Errorf("AccessKeyId must be 4 to 128 alphanumeric characters")
 		}
+	}
+	if IsTemporaryAccessKeyId(accessKeyId) {
+		return fmt.Errorf("AccessKeyId has the form of a session's temporary access key")
 	}
 	return nil
 }

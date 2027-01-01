@@ -12,6 +12,7 @@ import (
 
 	jwt "github.com/golang-jwt/jwt/v5"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 )
 
 // OAuthTokenResponse is the response for POST /v1/oauth/tokens.
@@ -43,6 +44,9 @@ const defaultOauthTokenExpiry = 3600
 // maxOauthTokenExpiry bounds the configured TTL so seconds-to-Duration
 // conversions cannot overflow into already-expired tokens.
 const maxOauthTokenExpiry = 365 * 24 * 3600
+
+// maxOauthRequestBody bounds the form of a token request.
+const maxOauthRequestBody = 256 << 10
 
 // accessTokenTokenType is the RFC 8693 token-type URN for access tokens,
 // required in issued_token_type on token-exchange responses.
@@ -94,6 +98,7 @@ func tokenExchangeGrace() time.Duration {
 // handleOAuthTokens implements the OAuth2 client_credentials flow.
 // POST /v1/oauth/tokens
 func (s *Server) handleOAuthTokens(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxOauthRequestBody)
 	if err := r.ParseForm(); err != nil {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "Could not parse form body")
 		return
@@ -113,8 +118,7 @@ func (s *Server) handleOAuthTokens(w http.ResponseWriter, r *http.Request) {
 		s.handleTokenExchange(w, r)
 		return
 	default:
-		writeOAuthError(w, http.StatusBadRequest, "unsupported_grant_type",
-			fmt.Sprintf("Unsupported grant_type: %s", grantType))
+		writeOAuthError(w, http.StatusBadRequest, "unsupported_grant_type", "Unsupported grant_type")
 		return
 	}
 
@@ -189,6 +193,10 @@ func (s *Server) handleTokenExchange(w http.ResponseWriter, r *http.Request) {
 	subjectToken := r.PostFormValue("subject_token")
 	if subjectToken == "" {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "Missing subject_token")
+		return
+	}
+	if len(subjectToken) > security.MaxTokenLength {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "Invalid subject_token")
 		return
 	}
 
@@ -340,7 +348,7 @@ func (s *Server) authenticateBearerKey(r *http.Request) (string, interface{}, st
 		return "", nil, "", "", false
 	}
 	tokenString := strings.TrimSpace(auth[7:])
-	if tokenString == "" {
+	if tokenString == "" || len(tokenString) > security.MaxTokenLength {
 		return "", nil, "", "", false
 	}
 
@@ -384,6 +392,7 @@ func (s *Server) authenticateBearerKey(r *http.Request) (string, interface{}, st
 
 	// The token's signing key is derived from this access key, so a verified
 	// token was minted from it.
+	recordTokenExpiration(r, claims.ExpiresAt)
 	return identityName, identity, unverified.AccessKey, secretKey, true
 }
 
