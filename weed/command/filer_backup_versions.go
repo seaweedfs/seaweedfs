@@ -40,6 +40,7 @@ type s3VersionFlattener struct {
 	excludeFileNames    []*wildcard.WildcardMatcher
 	excludePathPatterns []*wildcard.WildcardMatcher
 	flatLocks           [256]sync.Mutex
+	isSettled           func(tsNs int64) bool // see skipForGood; nil for never
 }
 
 func isVersionsDirName(name string) bool {
@@ -298,8 +299,9 @@ func objectKeyOf(versionsDir util.FullPath) util.FullPath {
 // no .versions sibling are left to the generic path entirely.
 func (f *s3VersionFlattener) processRegularPath(resp *filer_pb.SubscribeMetadataResponse, targetDir string, message *filer_pb.EventNotification) (bool, error) {
 	tsNs := cmp.Or(resp.MutationTsNs, resp.TsNs)
+	settled := f.isSettled != nil && f.isSettled(resp.TsNs)
 	oldHandled, err := f.refreshIfVersioned(util.FullPath(resp.Directory), message.OldEntry, tsNs, message.Signatures)
-	if skipForGood(string(util.FullPath(resp.Directory).Child(message.OldEntry.GetName())), err, false) {
+	if skipForGood(string(util.FullPath(resp.Directory).Child(message.OldEntry.GetName())), err, settled) {
 		// only this key: the new one may still need a copy
 		err = nil
 	}

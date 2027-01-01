@@ -270,8 +270,10 @@ func doFilerBackup(grpcDialOption grpc.DialOption, backupOption *FilerBackupOpti
 	var processor *MetadataProcessor
 	copyEvent := generated
 	generated = func(resp *filer_pb.SubscribeMetadataResponse) error {
+		// Asked before the write, which could still meet what an earlier event removes.
+		settled := processor.isOldest(resp.TsNs)
 		err := copyEvent(resp)
-		if err != nil && skipForGood(filer_pb.MetadataEventTargetFullPath(resp), err, processor.isOldest(resp.TsNs)) {
+		if err != nil && skipForGood(filer_pb.MetadataEventTargetFullPath(resp), err, settled) {
 			return nil
 		}
 		return err
@@ -316,6 +318,9 @@ func doFilerBackup(grpcDialOption grpc.DialOption, backupOption *FilerBackupOpti
 	// events out while serializing same-path and subtree-barrier conflicts,
 	// and the checkpoint only advances on the contiguous processed watermark.
 	processor = NewMetadataProcessor(processEventFn, *backupOption.concurrency, startFrom.UnixNano())
+	if flattener != nil {
+		flattener.isSettled = processor.isOldest
+	}
 
 	// AddOffsetFunc only checkpoints while events arrive; persist the
 	// completed watermark on a ticker too so work finishing on a quiet
