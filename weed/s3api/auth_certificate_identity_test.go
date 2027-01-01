@@ -90,6 +90,53 @@ func TestCertificateIdentity(t *testing.T) {
 	assert.False(t, iam.isAnonymousRequest(signed))
 }
 
+func TestCertificateIdentityOrigin(t *testing.T) {
+	resetMemoryStore()
+	defer resetMemoryStore()
+	iam := NewIdentityAccessManagementWithStore(&S3ApiServerOption{AllowedOrigins: []string{"*", "https://app.example"}}, nil, "memory")
+	_, err := iam.loadS3ApiConfigurationFromBytes([]byte(certificateIdentityConfig), true)
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name               string
+		origin, site, mode string
+		allowed            bool
+	}{
+		{"not a browser", "", "", "", true},
+		{"address bar", "", "none", "navigate", true},
+		{"link on another site", "", "cross-site", "navigate", true},
+		{"same-origin GET", "", "same-origin", "cors", true},
+		{"own origin", "https://LOCALHOST:8333", "same-origin", "cors", true},
+		{"listed origin", "https://app.example", "cross-site", "cors", true},
+		{"foreign origin", "https://evil.example", "cross-site", "cors", false},
+		{"foreign origin of an old browser", "https://evil.example", "", "", false},
+		{"form on another site", "https://evil.example", "cross-site", "navigate", false},
+		{"opaque origin", "null", "cross-site", "navigate", false},
+		{"wildcard as the origin", "*", "", "", false},
+		{"other scheme", "http://localhost:8333", "cross-site", "cors", false},
+		{"other port", "https://localhost", "same-site", "cors", false},
+		{"subdomain", "https://bucket.localhost:8333", "same-site", "cors", false},
+		{"script on another site", "", "cross-site", "no-cors", false},
+		{"script on a sibling host", "", "same-site", "no-cors", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := requestWithClientCertificate(clientCertificate("x", "spiffe://example.org/ns/ingest/sa/writer"), true)
+			r.Header.Set("Origin", tc.origin)
+			r.Header.Set("Sec-Fetch-Site", tc.site)
+			r.Header.Set("Sec-Fetch-Mode", tc.mode)
+			identity, errCode := iam.AuthenticateRequest(r)
+			assert.Equal(t, s3err.ErrNone, errCode)
+			require.NotNil(t, identity)
+			want := "ingest-writer"
+			if !tc.allowed {
+				want = "anonymous"
+			}
+			assert.Equal(t, want, identity.Name)
+			assert.Equal(t, !tc.allowed, iam.isAnonymousRequest(r))
+		})
+	}
+}
+
 func TestCertificateIdentityReadIsNotDeferredAsAnonymous(t *testing.T) {
 	resetMemoryStore()
 	defer resetMemoryStore()
