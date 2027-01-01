@@ -116,6 +116,7 @@ func NewIamApiServerWithStore(router *mux.Router, option *IamServerOption, expli
 	}
 
 	go iam.FollowIamConfigChanges(shutdownCtx, &s3Option)
+	go iamApiServer.dropStoredPolicyActions(shutdownCtx)
 
 	iamApiServer.registerRouter(router)
 
