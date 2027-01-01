@@ -20,7 +20,7 @@ var (
 	ErrInvalidInput   = errors.New("invalid input")
 
 	// ErrUserHasServiceAccounts is returned when a user to be deleted still parents service accounts
-	ErrUserHasServiceAccounts = errors.New("user has service accounts")
+	ErrUserHasServiceAccounts = credential.ErrUserHasServiceAccounts
 )
 
 // CreateObjectStoreUser creates a new user using the credential manager
@@ -93,8 +93,10 @@ func (s *AdminServer) UpdateObjectStoreUser(username string, req UpdateUserReque
 	// Everything the request does not name stays, such as the user's status,
 	// tags and service accounts.
 	var identity *iam_pb.Identity
+	var before []string
 	err := s.credentialManager.ChangeUser(ctx, username, func(stored *iam_pb.Identity) error {
 		identity = stored
+		before = stored.Actions
 
 		// Update actions if provided
 		if req.Actions != nil {
@@ -137,6 +139,7 @@ func (s *AdminServer) UpdateObjectStoreUser(username string, req UpdateUserReque
 		user.AccessKey = identity.Credentials[0].AccessKey
 		user.SecretKey = identity.Credentials[0].SecretKey
 	}
+	s.setAccessLeft(ctx, user, identity, before)
 
 	return user, nil
 }
@@ -195,35 +198,32 @@ func (s *AdminServer) GetObjectStoreUserDetails(username string) (*UserDetails, 
 		PolicyNames: identity.PolicyNames,
 	}
 
-	// Inline user policies are stored separately from the identity record and
-	// are authoritative at enforcement time (they take precedence over the
-	// legacy Actions list). Surface their names alongside attached policies so
-	// the admin reflects the user's actual permissions rather than only the
-	// (potentially overridden) Actions.
-	if details.InlinePolicyNames, err = s.credentialManager.ListUserInlinePolicies(ctx, username); err != nil {
-		glog.Warningf("failed to list inline policies for user %s: %v", username, err)
-	}
-
 	// Set email from account if available
 	if identity.Account != nil {
 		details.Email = identity.Account.EmailAddress
 	}
 
-	// Look up groups the user belongs to
-	groupNames, err := s.credentialManager.ListGroups(ctx)
+	groups, err := s.groupsOfUser(ctx, username)
 	if err != nil {
-		return nil, fmt.Errorf("failed to list groups: %w", err)
+		return nil, err
 	}
-	for _, gName := range groupNames {
-		g, err := s.credentialManager.GetGroup(ctx, gName)
-		if err != nil {
-			return nil, fmt.Errorf("failed to get group %s: %w", gName, err)
-		}
-		for _, member := range g.Members {
-			if member == username {
-				details.Groups = append(details.Groups, gName)
-				break
-			}
+	for _, g := range groups {
+		details.Groups = append(details.Groups, g.Name)
+	}
+
+	// Policies are stored apart from the user, and the S3 servers look at them
+	// in place of the actions.
+	policies, err := s.policiesOfUser(ctx, identity, groups)
+	if err != nil {
+		glog.Warningf("policies of user %s: %v", username, err)
+		details.PoliciesError = err.Error()
+	}
+	details.PoliciesDecide = len(policies) > 0
+	for _, policy := range policies {
+		if policy.group != "" {
+			details.GroupPolicies = append(details.GroupPolicies, policy.source())
+		} else if policy.inline {
+			details.InlinePolicyNames = append(details.InlinePolicyNames, policy.name)
 		}
 	}
 
@@ -398,25 +398,11 @@ func (s *AdminServer) GetUserPolicies(username string) ([]string, error) {
 }
 
 // UpdateUserPolicies updates the policies (actions) for a user
-func (s *AdminServer) UpdateUserPolicies(username string, actions []string) error {
-	if s.credentialManager == nil {
-		return fmt.Errorf("credential manager not available")
+func (s *AdminServer) UpdateUserPolicies(username string, actions []string) (*ObjectStoreUser, error) {
+	if actions == nil {
+		actions = []string{}
 	}
-
-	ctx := context.Background()
-
-	err := s.credentialManager.ChangeUser(ctx, username, func(identity *iam_pb.Identity) error {
-		identity.Actions = actions
-		return nil
-	})
-	if err != nil {
-		if errors.Is(err, credential.ErrUserNotFound) {
-			return fmt.Errorf("user %s not found", username)
-		}
-		return fmt.Errorf("failed to update user policies: %w", err)
-	}
-
-	return nil
+	return s.UpdateObjectStoreUser(username, UpdateUserRequest{Actions: actions})
 }
 
 // isNotFoundError checks for "not found" in the error message as a fallback

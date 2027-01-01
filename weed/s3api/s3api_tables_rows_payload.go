@@ -9,6 +9,7 @@ import (
 	"hash"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -28,6 +29,8 @@ const (
 )
 
 var errRowsPayloadTooLarge = errors.New("payload exceeds 50 MiB")
+
+var errRowsBodyTimeout = &rowsError{status: http.StatusRequestTimeout, code: "RequestTimeout", message: "the request body did not arrive in time"}
 
 // rowsError is a refusal of PutRows or GetChannel in the S3 Tables error
 // envelope. Its message never carries payload values.
@@ -271,6 +274,8 @@ func rowsBodyError(err error) *rowsError {
 	switch {
 	case errors.Is(err, errRowsPayloadTooLarge), errors.Is(err, errRequestBodyTooLarge):
 		return badRowsRequest("%s", errRowsPayloadTooLarge)
+	case errors.Is(err, os.ErrDeadlineExceeded):
+		return errRowsBodyTimeout
 	case err.Error() == s3err.ErrMsgChunkSignatureMismatch:
 		return &rowsError{status: http.StatusForbidden, code: s3tables.ErrCodeAccessDeniedException, message: s3err.ErrMsgChunkSignatureMismatch}
 	case err.Error() == s3err.ErrMsgPayloadChecksumMismatch,

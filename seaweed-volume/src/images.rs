@@ -1,12 +1,37 @@
-//! JPEG EXIF orientation auto-fix, matching Go's `FixJpgOrientation`.
+//! Image decoding with a size bound, and the JPEG EXIF orientation auto-fix
+//! that matches Go's `FixJpgOrientation`.
 //!
-//! Reads the EXIF orientation tag from JPEG data and rotates/flips the image
+//! The fix reads the EXIF orientation tag from JPEG data and rotates/flips the image
 //! to normalize it to orientation 1 (top-left). If EXIF parsing fails or
 //! orientation is already normal, returns the original data unchanged.
 
 use std::io::Cursor;
 
-use image::{DynamicImage, GenericImageView, ImageFormat, RgbaImage};
+use image::{
+    DynamicImage, GenericImageView, ImageDecoder, ImageFormat, ImageReader, ImageResult, RgbaImage,
+};
+
+/// Bounds the picture that is decoded for a transformation. A larger one is
+/// stored and served as it is. Matches Go's `maxDecodePixels`.
+const MAX_DECODE_PIXELS: u64 = 1 << 26;
+
+/// Checks the size in the header before decoding. Without a format it is
+/// guessed from the data.
+pub fn decode_image(data: &[u8], format: Option<ImageFormat>) -> ImageResult<DynamicImage> {
+    let cursor = Cursor::new(data);
+    let reader = match format {
+        Some(format) => ImageReader::with_format(cursor, format),
+        None => ImageReader::new(cursor).with_guessed_format()?,
+    };
+    let decoder = reader.into_decoder()?;
+    let (width, height) = decoder.dimensions();
+    if u64::from(width) * u64::from(height) > MAX_DECODE_PIXELS {
+        return Err(image::ImageError::Limits(
+            image::error::LimitError::from_kind(image::error::LimitErrorKind::DimensionError),
+        ));
+    }
+    DynamicImage::from_decoder(decoder)
+}
 
 /// EXIF orientation tag values.
 /// See: <http://sylvana.net/jpegcrop/exif_orientation.html>
@@ -54,7 +79,7 @@ pub fn fix_jpg_orientation(data: &[u8]) -> Vec<u8> {
     };
 
     // Decode the image
-    let src_image = match image::load_from_memory_with_format(data, ImageFormat::Jpeg) {
+    let src_image = match decode_image(data, Some(ImageFormat::Jpeg)) {
         Ok(img) => img,
         Err(_) => return data.to_vec(),
     };
@@ -153,8 +178,56 @@ pub fn is_jpeg(mime_type: &str, filename: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// An 8x4 PNG whose header names another size.
+    pub(crate) fn png_declaring(width: u32, height: u32) -> Vec<u8> {
+        let mut buf = Cursor::new(Vec::new());
+        DynamicImage::new_luma8(8, 4)
+            .write_to(&mut buf, ImageFormat::Png)
+            .unwrap();
+        let mut data = buf.into_inner();
+        data[16..20].copy_from_slice(&width.to_be_bytes());
+        data[20..24].copy_from_slice(&height.to_be_bytes());
+        let crc = crc32fast::hash(&data[12..29]);
+        data[29..33].copy_from_slice(&crc.to_be_bytes());
+        data
+    }
+
+    /// An 8x4 JPEG with EXIF orientation 6 whose header names another size.
+    fn jpeg_declaring(width: u16, height: u16) -> Vec<u8> {
+        let mut buf = Cursor::new(Vec::new());
+        DynamicImage::new_rgb8(8, 4)
+            .write_to(&mut buf, ImageFormat::Jpeg)
+            .unwrap();
+        let mut data = buf.into_inner();
+        let sof = data.windows(2).position(|w| w == [0xff, 0xc0]).unwrap();
+        data[sof + 5..sof + 7].copy_from_slice(&height.to_be_bytes());
+        data[sof + 7..sof + 9].copy_from_slice(&width.to_be_bytes());
+        let exif = b"\xff\xe1\x00\x22Exif\x00\x00MM\x00\x2a\x00\x00\x00\x08\x00\x01\x01\x12\x00\x03\x00\x00\x00\x01\x00\x06\x00\x00\x00\x00\x00\x00";
+        data.splice(2..2, exif.iter().copied());
+        data
+    }
+
+    fn is_over_bound(data: &[u8]) -> bool {
+        matches!(decode_image(data, None), Err(image::ImageError::Limits(_)))
+    }
+
+    #[test]
+    fn test_decode_is_bounded_by_the_header() {
+        let bound = MAX_DECODE_PIXELS as u32;
+        assert!(is_over_bound(&png_declaring(bound + 1, 1)));
+        assert!(is_over_bound(&png_declaring(1, bound + 1)));
+        assert!(is_over_bound(&png_declaring(8193, 8192)));
+        assert!(!is_over_bound(&png_declaring(8, 4)));
+
+        let large = jpeg_declaring(8193, 8192);
+        assert!(is_over_bound(&large));
+        assert!(fix_jpg_orientation(&large) == large);
+        let fixed = fix_jpg_orientation(&jpeg_declaring(8, 4));
+        assert_eq!(decode_image(&fixed, None).unwrap().dimensions(), (4, 8));
+    }
 
     #[test]
     fn test_non_jpeg_data_returned_unchanged() {

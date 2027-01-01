@@ -15,7 +15,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -2021,13 +2020,13 @@ func (s3a *S3ApiServer) streamDecryptedRangeFromChunks(ctx context.Context, w io
 	// plain data. The chunks of the range may not tell.
 	plainBesideKeyed := false
 	if sseType == s3_constants.SSETypeS3 {
-		plainBesideKeyed = hasOwnSSEKey(resolvedChunks, filer_pb.SSEType_SSE_S3) || hasOwnSSEKey(entry.GetChunks(), filer_pb.SSEType_SSE_S3)
+		plainBesideKeyed = s3_sse.HasOwnKey(resolvedChunks, filer_pb.SSEType_SSE_S3) || s3_sse.HasOwnKey(entry.GetChunks(), filer_pb.SSEType_SSE_S3)
 		if !plainBesideKeyed && filer.HasChunkManifest(entry.GetChunks()) {
 			allChunks, _, err := filer.ResolveChunkManifest(ctx, lookupFileIdFn, entry.GetChunks(), 0, math.MaxInt64, s3a.filerClient, true)
 			if err != nil {
 				return 0, err
 			}
-			plainBesideKeyed = hasOwnSSEKey(allChunks, filer_pb.SSEType_SSE_S3)
+			plainBesideKeyed = s3_sse.HasOwnKey(allChunks, filer_pb.SSEType_SSE_S3)
 		}
 	}
 
@@ -2777,10 +2776,11 @@ func (s3a *S3ApiServer) setResponseHeaders(w http.ResponseWriter, r *http.Reques
 	// ?response-cache-control=no-cache&response-content-type=application/json
 	// This allows presigned URLs to control how browsers handle the downloaded content.
 	// AWS requires the request to be signed; anonymous requests must not influence
-	// how the stored object is served.
+	// how the stored object is served. Names match exactly: signature V2 signs
+	// no other spelling of them.
 	if r != nil && getRequestAuthType(r) != authTypeAnonymous {
 		for queryParam, headerValue := range r.URL.Query() {
-			if normalizedHeader, ok := s3_constants.PassThroughHeaders[strings.ToLower(queryParam)]; ok && len(headerValue) > 0 && headerValue[0] != "" {
+			if normalizedHeader, ok := s3_constants.PassThroughHeaders[queryParam]; ok && len(headerValue) > 0 && headerValue[0] != "" {
 				w.Header().Set(normalizedHeader, headerValue[0])
 			}
 		}
@@ -3415,23 +3415,9 @@ func buildMultipartSSES3Reader(ctx context.Context, chunks []*filer_pb.FileChunk
 	}, fetchChunk)
 }
 
-// hasOwnSSEKey reports whether a chunk of chunks is encrypted with a key or IV
-// of its own. The chunks beside it that are not encrypted are plain data then.
-// Without any, all chunks are one stream under the key of the entry.
-func hasOwnSSEKey(chunks []*filer_pb.FileChunk, sseType filer_pb.SSEType) bool {
-	return slices.ContainsFunc(chunks, func(chunk *filer_pb.FileChunk) bool {
-		return chunk.GetSseType() == sseType && len(chunk.GetSseMetadata()) > 0
-	})
-}
-
-// readsByChunk reports whether a full read of entry decrypts chunk by chunk. An
-// object of one chunk is read with the key of the entry.
+// readsByChunk reports whether a full read of entry decrypts chunk by chunk.
 func readsByChunk(entry *filer_pb.Entry, sseType filer_pb.SSEType) bool {
-	chunks := entry.GetChunks()
-	if len(chunks) == 1 && chunks[0].GetOffset() == 0 && chunks[0].GetSize() >= filer.FileSize(entry) {
-		return false
-	}
-	return hasOwnSSEKey(chunks, sseType)
+	return s3_sse.ReadsByChunk(entry.GetChunks(), filer.FileSize(entry), sseType)
 }
 
 // newVisibleChunkReader reads [offset, offset+size) of an object as a ranged
@@ -3471,31 +3457,16 @@ type preparedMultipartChunk struct {
 	wrap  func(raw io.Reader) (io.Reader, error)
 }
 
-// open returns the plaintext of the view in body, its stored bytes. Zeros stand
-// in for the bytes of the chunk before them, to move the keystream forward.
+// open returns the plaintext of the view in body, its stored bytes.
 func (p *preparedMultipartChunk) open(body io.Reader) (io.Reader, error) {
 	if p.wrap == nil {
 		return body, nil
 	}
-	skip := p.view.OffsetInChunk
-	if skip == 0 {
-		return p.wrap(body)
-	}
-	plain, err := p.wrap(io.MultiReader(io.LimitReader(zeroReader{}, skip), body))
+	plain, err := s3_sse.DecryptFrom(body, p.view.OffsetInChunk, p.wrap)
 	if err != nil {
-		return nil, err
-	}
-	if _, err := io.CopyN(io.Discard, plain, skip); err != nil {
-		return nil, fmt.Errorf("skip to offset %d of chunk %s: %w", skip, p.view.FileId, err)
+		return nil, fmt.Errorf("chunk %s: %w", p.view.FileId, err)
 	}
 	return plain, nil
-}
-
-type zeroReader struct{}
-
-func (zeroReader) Read(p []byte) (int, error) {
-	clear(p)
-	return len(p), nil
 }
 
 // lazyMultipartChunkReader streams a sequence of multipart chunks one at a

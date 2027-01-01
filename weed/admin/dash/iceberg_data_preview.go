@@ -3,7 +3,6 @@ package dash
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"path"
@@ -117,8 +116,8 @@ func (s *AdminServer) GetIcebergTableDataPreview(ctx context.Context, catalogNam
 		data.PreviewError = "Table has no Iceberg metadata."
 		return data, nil
 	}
-	var full icebergFullMetadata
-	if err := json.Unmarshal(resp.Metadata.FullMetadata, &full); err != nil {
+	full, err := parseIcebergFullMetadata(resp.Metadata.FullMetadata)
+	if err != nil {
 		data.PreviewError = fmt.Sprintf("Failed to parse Iceberg metadata: %v", err)
 		return data, nil
 	}
@@ -179,6 +178,7 @@ func (s *AdminServer) GetIcebergTableDataPreview(ctx context.Context, catalogNam
 		return data, nil
 	}
 
+	var layout []string
 	for _, f := range toScan {
 		if len(data.Rows) >= rowLimit || data.ScannedFiles >= icebergPreviewMaxFiles {
 			break
@@ -192,20 +192,23 @@ func (s *AdminServer) GetIcebergTableDataPreview(ctx context.Context, catalogNam
 			data.PreviewNotes = append(data.PreviewNotes, fmt.Sprintf("Skipped %s: %v", path.Base(f.Path), err))
 			continue
 		}
-		cols, rows, err := s.readParquetRows(ctx, filerPath, rowLimit-len(data.Rows))
+		preview, err := s.readParquetRows(ctx, filerPath, rowLimit-len(data.Rows))
 		if err != nil {
 			data.PreviewNotes = append(data.PreviewNotes, fmt.Sprintf("Failed to read %s: %v", path.Base(f.Path), err))
 			data.ScannedFiles++
 			continue
 		}
+		data.ScannedFiles++
 		if data.Columns == nil {
-			data.Columns = cols
-		} else if !slices.Equal(data.Columns, cols) {
+			data.Columns, layout = preview.columns, preview.layout
+			if preview.hiddenColumns > 0 {
+				data.PreviewNotes = append(data.PreviewNotes, columnsNote(len(preview.columns), preview.hiddenColumns))
+			}
+		} else if !slices.Equal(layout, preview.layout) {
 			data.PreviewNotes = append(data.PreviewNotes, fmt.Sprintf("Skipped %s: column layout differs from the first file.", path.Base(f.Path)))
 			continue
 		}
-		data.Rows = append(data.Rows, rows...)
-		data.ScannedFiles++
+		data.Rows = append(data.Rows, preview.rows...)
 	}
 	if hasDeletes {
 		data.PreviewNotes = append(data.PreviewNotes, "Snapshot has row-level delete files; the preview shows raw data-file rows without applying deletes.")
@@ -370,28 +373,23 @@ func (s *AdminServer) readFilerFileContent(ctx context.Context, fullPath string)
 	if err != nil {
 		return nil, err
 	}
-	if len(entry.Content) > 0 || len(entry.GetChunks()) == 0 {
-		return entry.Content, nil
+	tooLarge := len(entry.Content) == 0 && filer.FileSize(entry) > icebergPreviewMaxMetaBytes
+	var content []byte
+	if !tooLarge {
+		if content, tooLarge, err = s.ReadEntryContent(ctx, entry, icebergPreviewMaxMetaBytes); err != nil {
+			return nil, err
+		}
 	}
-	size := int64(filer.FileSize(entry))
-	if size > icebergPreviewMaxMetaBytes {
-		return nil, fmt.Errorf("file too large to load (%d bytes)", size)
+	if tooLarge {
+		return nil, fmt.Errorf("file too large to load (%d bytes)", filer.FileSize(entry))
 	}
-	streamFn, err := filer.PrepareStreamContentWithThrottler(ctx, s.GetMasterClient(), VolumeServerReadJwt, entry.GetChunks(), 0, size, 0)
-	if err != nil {
-		return nil, err
-	}
-	var buf bytes.Buffer
-	if err := streamFn(&buf); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
+	return content, nil
 }
 
-func (s *AdminServer) readParquetRows(ctx context.Context, fullPath string, want int) ([]string, [][]string, error) {
+func (s *AdminServer) readParquetRows(ctx context.Context, fullPath string, want int) (*parquetPreviewRows, error) {
 	entry, err := s.lookupFilerEntry(ctx, fullPath)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	var readerAt io.ReaderAt
 	var size int64
@@ -403,55 +401,7 @@ func (s *AdminServer) readParquetRows(ctx context.Context, fullPath string, want
 		readerAt = &filerChunkReaderAt{ctx: ctx, server: s, chunks: entry.GetChunks(), size: size}
 	}
 
-	pf, err := parquet.OpenFile(readerAt, size, parquet.SkipPageIndex(true), parquet.SkipBloomFilters(true))
-	if err != nil {
-		return nil, nil, fmt.Errorf("open parquet: %w", err)
-	}
-	leafColumns := pf.Schema().Columns()
-	cols := make([]string, len(leafColumns))
-	for i, c := range leafColumns {
-		cols[i] = strings.Join(c, ".")
-	}
-
-	reader := parquet.NewReader(pf)
-	defer reader.Close()
-	rowBuf := make([]parquet.Row, 32)
-	var out [][]string
-	for len(out) < want {
-		n, readErr := reader.ReadRows(rowBuf)
-		for i := 0; i < n && len(out) < want; i++ {
-			out = append(out, formatParquetRow(rowBuf[i], len(cols)))
-		}
-		if readErr != nil {
-			if readErr == io.EOF {
-				break
-			}
-			return nil, nil, readErr
-		}
-		if n == 0 {
-			break
-		}
-	}
-	return cols, out, nil
-}
-
-func formatParquetRow(row parquet.Row, columnCount int) []string {
-	cells := make([]string, columnCount)
-	seen := make([]bool, columnCount)
-	for _, v := range row {
-		ci := v.Column()
-		if ci < 0 || ci >= columnCount {
-			continue
-		}
-		cell := formatParquetValue(v)
-		if seen[ci] {
-			cells[ci] += ", " + cell
-		} else {
-			cells[ci] = cell
-			seen[ci] = true
-		}
-	}
-	return cells
+	return readParquetPreview(ctx, readerAt, size, want)
 }
 
 func formatParquetValue(v parquet.Value) string {
@@ -461,13 +411,19 @@ func formatParquetValue(v parquet.Value) string {
 	switch v.Kind() {
 	case parquet.ByteArray, parquet.FixedLenByteArray:
 		b := v.ByteArray()
+		// More than a cell shows, without a copy of a value of many megabytes.
+		shown := b[:min(len(b), icebergPreviewMaxCellChars+utf8.UTFMax)]
 		if utf8.Valid(b) {
-			return truncateCell(string(b))
+			return truncateCell(string(shown))
 		}
-		return truncateCell(fmt.Sprintf("0x%x", b))
+		return truncateCell(fmt.Sprintf("0x%x", shown))
 	default:
 		return truncateCell(v.String())
 	}
+}
+
+func columnsNote(shown, hidden int) string {
+	return fmt.Sprintf("Showing first %d of %d columns.", shown, shown+hidden)
 }
 
 func truncateCell(s string) string {
@@ -559,12 +515,17 @@ func (s *AdminServer) applyWorkerPreview(ctx context.Context, data *IcebergDataP
 		return
 	}
 
-	data.Columns = response.Columns
-	data.Rows = make([][]string, 0, len(response.Rows))
-	for _, row := range response.Rows {
-		cells := make([]string, len(row.Values))
-		for i, value := range row.Values {
-			cells[i] = truncateCell(value)
+	for _, name := range response.Columns[:min(len(response.Columns), parquetPreviewMaxColumns)] {
+		data.Columns = append(data.Columns, truncateCell(name))
+	}
+	if hidden := len(response.Columns) - len(data.Columns); hidden > 0 {
+		data.PreviewNotes = append(data.PreviewNotes, columnsNote(len(data.Columns), hidden))
+	}
+	data.Rows = make([][]string, 0, min(len(response.Rows), rowLimit))
+	for _, row := range response.Rows[:min(len(response.Rows), rowLimit)] {
+		cells := make([]string, min(len(row.Values), parquetPreviewMaxColumns))
+		for i := range cells {
+			cells[i] = truncateCell(row.Values[i])
 		}
 		data.Rows = append(data.Rows, cells)
 	}

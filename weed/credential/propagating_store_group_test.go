@@ -118,7 +118,7 @@ func TestInlinePoliciesOfAGroupReachTheS3Servers(t *testing.T) {
 	require.NoError(t, store.DeleteGroupInlinePolicy(ctx, "ops", "write"))
 	servers.mu.Lock()
 	defer servers.mu.Unlock()
-	assert.Equal(t, []string{"ops:", "ops: read", "ops:", "ops: write", "ops is gone"}, servers.told)
+	assert.Equal(t, []string{"ops:", "ops: read", "ops:", "ops: write", "ops is gone", "ops is gone"}, servers.told)
 }
 
 // Another server disables the group while this one looks for the S3 servers.

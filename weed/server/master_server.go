@@ -179,7 +179,10 @@ func NewMasterServer(r *mux.Router, option *MasterOption, peers map[string]pb.Se
 	topology.VolumeGrowStrategy.CopyOtherCount = v.GetUint32("master.volume_growth.copy_other")
 	topology.VolumeGrowStrategy.Threshold = v.GetFloat64("master.volume_growth.threshold")
 	topology.VolumeGrowStrategy.ReservationTimeout = parseReservationTimeout(v)
-	whiteList := util.StringSplit(v.GetString("guard.white_list"), ",")
+	whiteList, err := security.WhiteListSetting(v)
+	if err != nil {
+		glog.Fatal(err)
+	}
 
 	var preallocateSize int64
 	if option.VolumePreallocate {
@@ -262,6 +265,9 @@ func NewMasterServer(r *mux.Router, option *MasterOption, peers map[string]pb.Se
 	}
 
 	ms.guard = security.NewGuard(append(ms.option.WhiteList, whiteList...), signingKey, expiresAfterSec, readSigningKey, readExpiresAfterSec, "", "")
+	if err := ms.guard.CheckWhiteList(); err != nil {
+		glog.Fatal(err)
+	}
 
 	ms.registerRoutes(r)
 
@@ -806,9 +812,7 @@ func (ms *MasterServer) Reload() {
 
 	util.LoadConfiguration("security", false)
 	v := util.GetViper()
-	ms.guard.UpdateWhiteList(append(ms.option.WhiteList,
-		util.StringSplit(v.GetString("guard.white_list"), ",")...),
-	)
+	ms.guard.ReloadWhiteList(ms.option.WhiteList)
 	ms.guard.UpdateSigningKeys(
 		v.GetString("jwt.signing.key"),
 		v.GetInt("jwt.signing.expires_after_seconds"),

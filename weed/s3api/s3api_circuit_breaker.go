@@ -106,7 +106,7 @@ func (cb *CircuitBreaker) loadCircuitBreakerConfig(cfg *s3_pb.S3CircuitBreakerCo
 }
 
 func (cb *CircuitBreaker) Limit(f func(w http.ResponseWriter, r *http.Request), action string) (http.HandlerFunc, Action) {
-	return cb.limitHandler(f, action, "")
+	return cb.limitHandler(f, action, "", false)
 }
 
 // LimitObjectData is Limit for an operation that moves object data: while the
@@ -114,13 +114,29 @@ func (cb *CircuitBreaker) Limit(f func(w http.ResponseWriter, r *http.Request), 
 // refuseForMemoryPressure) before it charges any upload budget. kind is
 // memoryPressureWrite or memoryPressureRead.
 func (cb *CircuitBreaker) LimitObjectData(f func(w http.ResponseWriter, r *http.Request), action, kind string) (http.HandlerFunc, Action) {
-	return cb.limitHandler(f, action, kind)
+	return cb.limitHandler(f, action, kind, false)
 }
 
-func (cb *CircuitBreaker) limitHandler(f func(w http.ResponseWriter, r *http.Request), action, memoryPressureKind string) (http.HandlerFunc, Action) {
+// LimitBeforeAuth is Limit for an operation that authorizes the caller itself,
+// after it has read the body. It charges the global limits only: the operation
+// charges those of the bucket with LimitBucketOnly.
+func (cb *CircuitBreaker) LimitBeforeAuth(f func(w http.ResponseWriter, r *http.Request), action string) (http.HandlerFunc, Action) {
+	return cb.limitHandler(f, action, "", true)
+}
+
+func (cb *CircuitBreaker) limitHandler(f func(w http.ResponseWriter, r *http.Request), action, memoryPressureKind string, beforeAuth bool) (http.HandlerFunc, Action) {
 	inner := func(w http.ResponseWriter, r *http.Request) {
 		if refuseForMemoryPressure(w, r, memoryPressureKind) {
 			return
+		}
+		if isAnonymousObjectRead(r) && r.ContentLength != 0 {
+			// Whether this read is allowed is not decided yet, so it must not hold
+			// the limits below while a body arrives that it has no use for.
+			if r.ProtoMajor == 1 {
+				w.Header().Set("Connection", "close")
+			}
+			r = r.WithContext(r.Context())
+			r.Body, r.ContentLength = http.NoBody, 0
 		}
 		// DeleteObject uploads nothing, so it takes no upload slot.
 		// AbortMultipartUpload keeps one: clients that stop together abort
@@ -151,6 +167,9 @@ func (cb *CircuitBreaker) limitHandler(f func(w http.ResponseWriter, r *http.Req
 
 		vars := mux.Vars(r)
 		bucket := vars["bucket"]
+		if beforeAuth {
+			bucket = ""
+		}
 
 		rollback, errCode := cb.limit(r, bucket, action)
 		undo := func() {
@@ -201,10 +220,13 @@ func declaredUploadSize(r *http.Request) int64 {
 }
 
 // uploadCharge is the bytes r reserves against the in-flight upload budget;
-// see util.GatewayUploadCharge and filer.ZipExtractUploadCharge.
+// see util.GatewayUploadCharge, filer.ZipExtractUploadCharge and formUploadCharge.
 func (cb *CircuitBreaker) uploadCharge(r *http.Request) int64 {
 	charge := util.GatewayUploadCharge
-	if isExtractZip(r) {
+	switch {
+	case isFormUpload(r):
+		charge = formUploadCharge
+	case isExtractZip(r):
 		charge = filer.ZipExtractUploadCharge
 	}
 	return charge(declaredUploadSize(r), int64(cb.s3a.uploadChunkSize()), cb.s3a.option.ConcurrentUploadLimit)
@@ -223,16 +245,20 @@ func (cb *CircuitBreaker) waitForUploadSlot(w http.ResponseWriter, r *http.Reque
 	if errCode == s3err.ErrNone {
 		return true
 	}
-	// Reject without reading the body: draining it would send an
-	// Expect: 100-continue client the go-ahead, and closing an HTTP/1
-	// connection stops net/http from reading it before the reply.
+	rejectUnread(w, r, errCode)
+	return false
+}
+
+// rejectUnread writes the error without reading the body: draining it would
+// send an Expect: 100-continue client the go-ahead, and closing an HTTP/1
+// connection stops net/http from reading it before the reply.
+func rejectUnread(w http.ResponseWriter, r *http.Request, errCode s3err.ErrorCode) {
 	if r.ProtoMajor == 1 {
 		w.Header().Set("Connection", "close")
 	}
 	rejected := r.WithContext(r.Context())
 	rejected.Body = http.NoBody
 	s3err.WriteErrorResponse(w, rejected, errCode)
-	return false
 }
 
 // acquireUploadSlot is waitForUploadSlot for a caller that answers the
@@ -413,10 +439,10 @@ func (s3a *S3ApiServer) Limit(handler http.HandlerFunc, action string) http.Hand
 }
 
 // LimitBucketOnly charges only bucket's own limits for r, for a route that ran
-// Limit without a bucket (which charged the global limits and the upload
-// slot) and learns the bucket only once the caller is authorized on it. Like
-// Limit it checks nothing unless the breaker is enabled. The caller runs
-// release once the request ends.
+// LimitBeforeAuth, or Limit without a bucket, which charged the global limits
+// and the upload slot, and knows only later that the caller is authorized on the
+// bucket. Like Limit it checks nothing unless the breaker is enabled. The caller
+// runs release once the request ends.
 func (s3a *S3ApiServer) LimitBucketOnly(r *http.Request, bucket, action string) (release func(), errCode s3err.ErrorCode) {
 	release = func() {}
 	cb := s3a.cb

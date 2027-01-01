@@ -22,6 +22,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	iamlib "github.com/seaweedfs/seaweedfs/weed/iam"
+	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api"
@@ -171,8 +172,8 @@ type Policies struct {
 	// stored is what the credential store had when GetPolicies read these. PutPolicies
 	// saves what differs from it.
 	stored *Policies
-	// bundled are the managed policies that GetPolicies has from the legacy bundle alone.
-	bundled map[string]policy_engine.PolicyDocument
+	// bundled is what the legacy bundle had then. It is nil if the store reads the bundle itself.
+	bundled *Policies
 }
 
 func Hash(s *string) string {
@@ -268,10 +269,10 @@ func (iama *IamApiServer) DeleteUser(s3cfg *iam_pb.S3ApiConfiguration, userName 
 	for i, ident := range s3cfg.Identities {
 		if userName == ident.Name {
 			// AWS IAM behavior: prevent deletion if user has dependent resources.
-			if len(ident.ServiceAccountIds) > 0 {
+			if accounts := serviceAccountsOf(s3cfg, userName); len(accounts) > 0 {
 				return resp, &IamError{
 					Code:  iam.ErrCodeDeleteConflictException,
-					Error: fmt.Errorf("cannot delete user %s: user has %d service account(s). Delete service accounts first", userName, len(ident.ServiceAccountIds)),
+					Error: fmt.Errorf("cannot delete user %s: user has %d service account(s). Delete service accounts first", userName, len(accounts)),
 				}
 			}
 			if len(ident.Credentials) > 0 {
@@ -280,22 +281,18 @@ func (iama *IamApiServer) DeleteUser(s3cfg *iam_pb.S3ApiConfiguration, userName 
 					Error: fmt.Errorf("cannot delete user %s: user has %d access key(s). Delete access keys first", userName, len(ident.Credentials)),
 				}
 			}
-			// Clean up any inline policies stored for this user
-			policies := Policies{}
-			if pErr := iama.s3ApiConfig.GetPolicies(&policies); pErr != nil && !errors.Is(pErr, filer_pb.ErrNotFound) {
-				return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: pErr}
-			}
-			if policies.InlinePolicies != nil {
-				if _, exists := policies.InlinePolicies[userName]; exists {
-					// If the delete fails half way, the user may not keep the actions of
-					// its policies without them.
-					ident.Actions = nil
-					delete(policies.InlinePolicies, userName)
-					if iErr := iama.storeIdentity(s3cfg, userName, &policies); iErr != nil {
-						return resp, iErr
-					}
-					if pErr := iama.s3ApiConfig.PutPolicies(&policies); pErr != nil {
-						return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: pErr}
+			// The credential manager removes the inline policies with the user.
+			if iama.targetedCredentialManager(userName) == nil {
+				policies := Policies{}
+				if pErr := iama.s3ApiConfig.GetPolicies(&policies); pErr != nil && !errors.Is(pErr, filer_pb.ErrNotFound) {
+					return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: pErr}
+				}
+				if policies.InlinePolicies != nil {
+					if _, exists := policies.InlinePolicies[userName]; exists {
+						delete(policies.InlinePolicies, userName)
+						if pErr := iama.s3ApiConfig.PutPolicies(&policies); pErr != nil {
+							return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: pErr}
+						}
 					}
 				}
 			}
@@ -366,6 +363,15 @@ func (iama *IamApiServer) UpdateUser(s3cfg *iam_pb.S3ApiConfiguration, values ur
 	// is "anonymous", or for the owner of the account's table buckets.
 	if iama.iam != nil && iama.iam.IsAccountInUse(newUserName) {
 		return resp, &IamError{Code: iam.ErrCodeEntityAlreadyExistsException, Error: fmt.Errorf("%s is the name of an account", newUserName)}
+	}
+	if cm := iama.targetedCredentialManager(userName); cm != nil {
+		err := cm.ClearUserLeftovers(context.Background(), newUserName)
+		if err == nil {
+			_, err = iama.dropLegacyUserPolicies(context.Background(), newUserName, nil)
+		}
+		if err != nil {
+			return resp, &IamError{Code: s3api.CredentialErrToIamErrCode(err), Error: err}
+		}
 	}
 	// Check for inline policy collision
 	policies := Policies{}
@@ -812,8 +818,8 @@ func (iama *IamApiServer) GetPolicy(s3cfg *iam_pb.S3ApiConfiguration, values url
 	return resp, nil
 }
 
-// DeletePolicy removes a managed policy. Rejects deletion if the policy is still attached to any user
-// (matching AWS IAM behavior: must detach before deleting).
+// DeletePolicy removes a managed policy. Rejects deletion if the policy is still attached to any user,
+// group or role (matching AWS IAM behavior: must detach before deleting).
 func (iama *IamApiServer) DeletePolicy(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) (resp *DeletePolicyResponse, iamError *IamError) {
 	resp = &DeletePolicyResponse{}
 	policyArn := values.Get("PolicyArn")
@@ -848,6 +854,20 @@ func (iama *IamApiServer) DeletePolicy(s3cfg *iam_pb.S3ApiConfiguration, values 
 		return resp, &IamError{
 			Code:  iam.ErrCodeDeleteConflictException,
 			Error: fmt.Errorf("policy %s is still attached to group %s", policyName, groupName),
+		}
+	}
+
+	// Reject deletion if the policy is attached to any role
+	if iama.roleStore != nil {
+		roles, err := integration.RolesAttachingPolicy(context.Background(), iama.roleStore, policyName)
+		if err != nil {
+			return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: err}
+		}
+		if len(roles) > 0 {
+			return resp, &IamError{
+				Code:  iam.ErrCodeDeleteConflictException,
+				Error: fmt.Errorf("policy %s is still attached to role %s", policyName, roles[0]),
+			}
 		}
 	}
 
@@ -1317,6 +1337,38 @@ func (iama *IamApiServer) targetedCredentialManager(userName string) *credential
 	return cm
 }
 
+// dropLegacyUserPolicies is for a name that no user has any more. A new user would get them.
+func (iama *IamApiServer) dropLegacyUserPolicies(ctx context.Context, userName string, before func() error) (bool, error) {
+	if configure, ok := iama.s3ApiConfig.(*IamS3ApiConfigure); ok {
+		return configure.dropLegacyUserPolicies(ctx, userName, before)
+	}
+	return false, nil
+}
+
+// storeNewUser creates a user. isNew is false if the configuration has one of that name.
+func (iama *IamApiServer) storeNewUser(ctx context.Context, cm *credential.CredentialManager, identity *iam_pb.Identity, isNew bool) error {
+	if !isNew {
+		return cm.CreateUser(ctx, identity)
+	}
+	created := false
+	create := func() error {
+		err := cm.CreateUser(ctx, identity)
+		created = err == nil
+		return err
+	}
+	// Not before: until then the name can be given to another user, who keeps the policies.
+	dropped, err := iama.dropLegacyUserPolicies(ctx, identity.Name, create)
+	if !dropped && err == nil {
+		return create()
+	}
+	if err != nil && created {
+		if undoErr := cm.DeleteUser(ctx, identity.Name); undoErr != nil {
+			return fmt.Errorf("user %s was created and has to be deleted (%v): %w", identity.Name, undoErr, err)
+		}
+	}
+	return err
+}
+
 // findIdentityByName returns the identity named userName in s3cfg, or nil.
 func findIdentityByName(s3cfg *iam_pb.S3ApiConfiguration, userName string) *iam_pb.Identity {
 	for _, ident := range s3cfg.Identities {
@@ -1328,7 +1380,7 @@ func findIdentityByName(s3cfg *iam_pb.S3ApiConfiguration, userName string) *iam_
 }
 
 // groupsWithMember returns the groups in s3cfg that list userName as a member. Taken before a
-// handler renames or removes the user, it names the group records that handler will change.
+// handler renames the user, it names the group records that handler will change.
 func groupsWithMember(s3cfg *iam_pb.S3ApiConfiguration, userName string) []*iam_pb.Group {
 	var groups []*iam_pb.Group
 	for _, g := range s3cfg.Groups {
@@ -1405,13 +1457,8 @@ func changeError(refused *IamError, err error) *IamError {
 // credential manager, which propagates the user. What else the user has stays as it is stored by
 // now. Without policies it takes those that are stored by then, which another server may change too.
 func (iama *IamApiServer) persistIdentity(ctx context.Context, cm *credential.CredentialManager, userName string, policies *Policies) error {
-	return cm.ChangeUser(ctx, userName, func(stored *iam_pb.Identity) error {
-		actions, err := computeAggregatedActionsForUser(iama, userName, policies)
-		if err != nil {
-			return err
-		}
-		stored.Actions = actions
-		return nil
+	return cm.ChangeUserActions(ctx, userName, func(*iam_pb.Identity) ([]string, error) {
+		return computeAggregatedActionsForUser(iama, userName, policies)
 	})
 }
 
@@ -1478,25 +1525,6 @@ func persistRenamedIdentity(ctx context.Context, cm *credential.CredentialManage
 		}
 	}
 	return true, nil
-}
-
-// deleteIdentity removes a user deleted by DeleteUser through the credential manager: its record
-// (the store propagates the one removal) and the groups that listed it, whose membership
-// DeleteUser already changed in s3cfg. DeleteUser already removed the inline policies through
-// PutPolicies.
-func deleteIdentity(ctx context.Context, cm *credential.CredentialManager, userName string, groups []*iam_pb.Group) error {
-	if err := cm.DeleteUser(ctx, userName); err != nil {
-		return err
-	}
-	for _, g := range groups {
-		if err := cm.ChangeGroup(ctx, g.Name, func(stored *iam_pb.Group) error {
-			stored.Members = slices.DeleteFunc(stored.Members, func(member string) bool { return member == userName })
-			return nil
-		}); err != nil {
-			return fmt.Errorf("update group %s: %w", g.Name, err)
-		}
-	}
-	return nil
 }
 
 // persistRenamedGroup moves a group renamed by UpdateGroup to its new name through the credential
@@ -1691,6 +1719,7 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 		}
 		changed = false
 	case "CreateUser":
+		isNewUser := findIdentityByName(s3cfg, values.Get("UserName")) == nil
 		response = iama.CreateUser(s3cfg, values)
 		// Use targeted create to avoid rewriting all existing user files via SaveConfiguration.
 		// credentialManager.CreateUser writes only the new user's file.
@@ -1701,7 +1730,7 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 					writeIamErrorResponse(w, r, reqID, &IamError{Code: iam.ErrCodeEntityAlreadyExistsException, Error: fmt.Errorf("user %s already exists", userName)})
 					return
 				}
-				if err := cm.CreateUser(r.Context(), &iam_pb.Identity{Name: userName}); err != nil {
+				if err := iama.storeNewUser(r.Context(), cm, &iam_pb.Identity{Name: userName}, isNewUser); err != nil {
 					writeIamErrorResponse(w, r, reqID, &IamError{Code: s3api.CredentialErrToIamErrCode(err), Error: err})
 					return
 				}
@@ -1748,17 +1777,25 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 		changed, persisted = false, true
 	case "DeleteUser":
 		userName := values.Get("UserName")
-		groups := groupsWithMember(s3cfg, userName)
 		var err *IamError
 		response, err = iama.DeleteUser(s3cfg, userName)
-		if err != nil {
+		cm := iama.targetedCredentialManager(userName)
+		if err != nil && (cm == nil || err.Code != iam.ErrCodeNoSuchEntityException) {
 			writeIamErrorResponse(w, r, reqID, err)
 			return
 		}
-		// Targeted delete: one record removed and one removal propagated, plus the groups whose
-		// membership changed, instead of rewriting every remaining identity.
-		if cm := iama.targetedCredentialManager(userName); cm != nil {
-			if err := deleteIdentity(r.Context(), cm, userName, groups); err != nil {
+		// Targeted delete: one record removed and one removal propagated, plus what belongs to
+		// the user, instead of rewriting every remaining identity. A user without a record may
+		// be one whose earlier delete failed after that; this finishes it.
+		if cm != nil {
+			wasGone := err != nil
+			err := cm.DeleteUser(r.Context(), userName)
+			if err == nil || wasGone && errors.Is(err, credential.ErrUserNotFound) {
+				if dropped, dropErr := iama.dropLegacyUserPolicies(r.Context(), userName, nil); dropped || dropErr != nil {
+					err = dropErr
+				}
+			}
+			if err != nil {
 				writeIamErrorResponse(w, r, reqID, &IamError{Code: s3api.CredentialErrToIamErrCode(err), Error: err})
 				return
 			}
@@ -1777,6 +1814,7 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		userName := values.Get("UserName")
+		isNewUser := findIdentityByName(s3cfg, userName) == nil
 		resp, err := iama.CreateAccessKey(s3cfg, values)
 		if err != nil {
 			glog.Errorf("CreateAccessKey: %+v", err.Error)
@@ -1786,9 +1824,15 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 		response = resp
 		// Targeted write: credentialManager.CreateAccessKey adds the key to the one identity and
 		// propagates that identity alone. The handler creates the identity for a user it does
-		// not know; that case still needs the full save.
+		// not know. A user that is only in the legacy file still needs the full save.
 		if cm := iama.targetedCredentialManager(userName); cm != nil {
-			if _, known := cm.GetUser(r.Context(), userName); known == nil {
+			if _, known := cm.GetUser(r.Context(), userName); isNewUser && errors.Is(known, credential.ErrUserNotFound) {
+				if err := iama.storeNewUser(r.Context(), cm, findIdentityByName(s3cfg, userName), true); err != nil {
+					writeIamErrorResponse(w, r, reqID, &IamError{Code: s3api.CredentialErrToIamErrCode(err), Error: err})
+					return
+				}
+				changed, persisted = false, true
+			} else if known == nil {
 				cred := &iam_pb.Credential{
 					AccessKey: *resp.CreateAccessKeyResult.AccessKey.AccessKeyId,
 					SecretKey: *resp.CreateAccessKeyResult.AccessKey.SecretAccessKey,
