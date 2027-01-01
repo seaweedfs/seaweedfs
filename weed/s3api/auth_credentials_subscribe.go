@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"bytes"
 	"context"
 	"strings"
 	"time"
@@ -267,6 +268,10 @@ func (s3a *S3ApiServer) onBucketMetadataChange(dir string, oldEntry *filer_pb.En
 		removeName, updateName, _ := bucketPolicyMirrorOps(oldEntry, newEntry)
 		s3a.iam.revalidateBucketInFlight(removeName)
 		s3a.iam.revalidateBucketInFlight(updateName)
+		// So can a change to its public access block.
+		if !bytes.Equal(oldEntry.GetExtended()[s3_constants.ExtPublicAccessBlockKey], newEntry.GetExtended()[s3_constants.ExtPublicAccessBlockKey]) {
+			s3a.iam.revalidateBucketInFlight(newEntry.GetName())
+		}
 	}
 	return nil
 }
