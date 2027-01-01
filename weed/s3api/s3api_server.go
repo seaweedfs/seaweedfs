@@ -135,6 +135,7 @@ type S3ApiServer struct {
 	filerGuard            *security.Guard
 	filerClient           *wdclient.FilerClient
 	masterClient          *wdclient.MasterClient
+	forwarder             *requestForwarder // nil without masters
 	client                util_http_client.HTTPClientInterface
 	bucketRegistry        *BucketRegistry
 	credentialManager     *credential.CredentialManager
@@ -448,6 +449,10 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 			}
 			return lock, nil
 		}
+	}
+
+	if masterClient != nil {
+		s3ApiServer.forwarder = newRequestForwarder(s3ApiServer)
 	}
 
 	// Set s3a reference in circuit breaker for upload limiting
@@ -1121,6 +1126,8 @@ func continueEmptyUpload(next http.Handler) http.Handler {
 // registerRouter also returns the routers it mounts behind a matcher function,
 // which router.Walk does not see.
 func (s3a *S3ApiServer) registerRouter(router *mux.Router) (mounted []*mux.Router) {
+	// before anything that looks at the address of the client
+	router.Use(s3a.acceptForwarded)
 	// before anything that may answer the request
 	router.Use(continueEmptyUpload)
 	router.Use(util_http.EscapeSemicolonsInQuery)
@@ -1191,6 +1198,7 @@ func (s3a *S3ApiServer) registerRouter(router *mux.Router) (mounted []*mux.Route
 		// runs. SkipClean(true) keeps `..` in the matched path; the filer would
 		// otherwise collapse it via filepath.Join and cross bucket boundaries.
 		bucket.Use(validateRequestPath)
+		bucket.Use(s3a.forwardToFilerGroup)
 
 		// Apply CORS middleware to bucket routers for automatic CORS header handling
 		bucket.Use(corsMiddleware.Handler)
@@ -1428,7 +1436,7 @@ func (s3a *S3ApiServer) registerRouter(router *mux.Router) (mounted []*mux.Route
 		}, ACTION_READ), "GET"))
 
 		// PutBucket
-		bucket.Methods(http.MethodPut).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.PutBucketHandler, ACTION_ADMIN)), "PUT"))
+		bucket.Methods(http.MethodPut).Name(createBucketRoute).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.PutBucketHandler, ACTION_ADMIN)), "PUT"))
 
 		// DeleteBucket
 		bucket.Methods(http.MethodDelete).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.DeleteBucketHandler, ACTION_DELETE_BUCKET)), "DELETE"))

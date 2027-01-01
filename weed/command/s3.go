@@ -528,6 +528,7 @@ func (s3opt *S3Options) startS3Server() bool {
 
 	var httpServers []*http.Server
 	tlsConfig := s3opt.serverTLSConfig()
+	s3ApiServer.SetServerTLSConfig(tlsConfig)
 	catalogTLSConfig := s3opt.catalogTLSConfig(tlsConfig)
 
 	// Once, before either catalog serves a request that reads it.
