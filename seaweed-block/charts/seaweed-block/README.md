@@ -84,6 +84,12 @@ that address while `ctrl_addr` remains on `internalIP`. Use
 `frontendNetworkClass: 100gbe_tcp` for a TCP frontend on the lab 100GbE data
 network.
 
+`totalBytes` is the size of the node's storage pool, 1 GiB by default. A volume
+larger than that gets no replica on the node: its PVC is Bound and its pod does
+not start. `freeBytes` is `totalBytes` when you do not set it; if your values
+have both, raise both. `freeBytes: 0` keeps new volumes off the node. The chart does not compare either with the node's disk,
+and volumes do not use them up.
+
 The source-gated NVMe/RDMA path is explicit and remains off by default:
 
 ```yaml
@@ -278,5 +284,6 @@ replaced. It survives a container restart within the same Pod.
   directory and that no file in it has a second name elsewhere, and give the
   files to 65532:65532.
 - Dynamic node discovery/onboarding is not yet handled by this chart. For now,
-  update `blockNodes` and run `helm upgrade`.
+  update `blockNodes` and run `helm upgrade`, which starts blockmaster again
+  when `blockNodes` changed.
 - Operator-managed node discovery, repair, and upgrade flows are future work.
