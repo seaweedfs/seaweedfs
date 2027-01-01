@@ -3,11 +3,13 @@ package dailyrun
 import (
 	"context"
 	"errors"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/reader"
@@ -264,3 +266,28 @@ func TestRunShard_WalkerErrorPropagates(t *testing.T) {
 // can't be reached otherwise. Exercising it end-to-end requires the
 // full filer + lister + client harness; covered by the integration
 // tests once Phase 4b is wired into the handler.
+
+type failingLookups struct{ stubSiblingLister }
+
+func (failingLookups) LookupVersion(context.Context, string, string, string) (*filer_pb.Entry, error) {
+	return nil, errors.New("filer is gone")
+}
+
+// The version that the event displaced is looked for again in the next pass.
+func TestDrainShardEvents_FailedLookupHoldsTheCursor(t *testing.T) {
+	now := time.Now().UTC()
+	snap := snapshotForBucketRules(t, "b1", true,
+		&s3lifecycle.Rule{ID: "r", Status: s3lifecycle.StatusEnabled, NoncurrentVersionExpirationDays: 1})
+	name := "a" + s3_constants.VersionsFolder
+	ts := now.Add(-48 * time.Hour)
+	events := make(chan *reader.Event, 1)
+	newEntry := versionsDir(name, "v2")
+	newEntry.Extended[s3_constants.ExtLatestVersionMtimeKey] = []byte(strconv.FormatInt(ts.Unix(), 10))
+	events <- &reader.Event{TsNs: ts.UnixNano(), Bucket: "b1", Key: name, OldEntry: versionsDir(name, "v1"), NewEntry: newEntry}
+	close(events)
+
+	start := ts.Add(-time.Hour).UnixNano()
+	cursor, _, err := drainShardEvents(context.Background(), Config{Lister: failingLookups{}}, now, 0, snap, start, events)
+	assert.ErrorContains(t, err, "filer is gone")
+	assert.Equal(t, start, cursor)
+}

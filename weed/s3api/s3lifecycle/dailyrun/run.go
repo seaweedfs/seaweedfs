@@ -779,10 +779,14 @@ drain:
 			}
 			stats.S3LifecycleDailyRunEventsScanned.WithLabelValues(strconv.Itoa(shardID)).Inc()
 			cfg.Stats.scanEvent()
-			matches := router.Route(ctx, snap, ev, runNow, cfg.Lister)
+			lister := &lookupErrors{SiblingLister: cfg.Lister}
+			matches := router.Route(ctx, snap, ev, runNow, lister)
 			eventSkipped, eventHalted, eventErr := processMatches(ctx, cfg, runNow, ev, matches)
 			if eventErr != nil {
 				return cursorAdvanceTo, true, eventErr
+			}
+			if lister.err != nil {
+				return cursorAdvanceTo, true, fmt.Errorf("look up versions of %s/%s: %w", ev.Bucket, ev.Key, lister.err)
 			}
 			if eventHalted {
 				halted = true
@@ -799,6 +803,37 @@ drain:
 	}
 
 	return cursorAdvanceTo, halted, nil
+}
+
+// lookupErrors keeps the errors of its lookups: router.Route has no match
+// for an event then, as if there was nothing to do.
+type lookupErrors struct {
+	router.SiblingLister
+	err error
+}
+
+func (l *lookupErrors) Survivors(ctx context.Context, bucket, objectKey string) (router.Survivors, error) {
+	s, err := l.SiblingLister.Survivors(ctx, bucket, objectKey)
+	l.err = errors.Join(l.err, err)
+	return s, err
+}
+
+func (l *lookupErrors) LookupVersion(ctx context.Context, bucket, objectKey, versionID string) (*filer_pb.Entry, error) {
+	entry, err := l.SiblingLister.LookupVersion(ctx, bucket, objectKey, versionID)
+	l.err = errors.Join(l.err, err)
+	return entry, err
+}
+
+func (l *lookupErrors) ListVersions(ctx context.Context, bucket, objectKey string) ([]*filer_pb.Entry, error) {
+	entries, err := l.SiblingLister.ListVersions(ctx, bucket, objectKey)
+	l.err = errors.Join(l.err, err)
+	return entries, err
+}
+
+func (l *lookupErrors) LookupNullVersion(ctx context.Context, bucket, objectKey string) (*filer_pb.Entry, bool, error) {
+	entry, explicit, err := l.SiblingLister.LookupNullVersion(ctx, bucket, objectKey)
+	l.err = errors.Join(l.err, err)
+	return entry, explicit, err
 }
 
 // processMatches dispatches matches from one event. A future-DueTime
