@@ -445,6 +445,15 @@ func (plt *PosixLockTable) SetLkw(inode uint64, lk lockRange, cancel <-chan stru
 			il.mu.Unlock()
 			return fuse.OK
 		}
+		if lk.IsFlock {
+			// flock(2) gives the lock it converts up before it waits. Two
+			// holders of a shared lock that both want it exclusive would
+			// otherwise wait for each other.
+			removeLocks(il, func(held lockRange) bool {
+				return held.IsFlock && held.Owner == lk.Owner
+			}, 0, math.MaxUint64)
+			wakeEligibleWaiters(il)
+		}
 		// Register waiter with the requested lock details for selective waking.
 		waiter = &lockWaiter{requested: lk, ch: make(chan struct{})}
 		il.waiters = append(il.waiters, waiter)
