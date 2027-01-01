@@ -11,6 +11,8 @@ import (
 	"time"
 
 	jwt "github.com/golang-jwt/jwt/v5"
+
+	"github.com/seaweedfs/seaweedfs/weed/security"
 )
 
 type mockCredentialValidator struct {
@@ -406,5 +408,23 @@ func TestTokenExchangeSubjectWithoutExpiry(t *testing.T) {
 	w := exchangeRequestWithBasic(t, signed, "AKID123", "secret456")
 	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "invalid_grant") {
 		t.Fatalf("expected 400 invalid_grant for nil-exp subject, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestOAuthLengthLimits(t *testing.T) {
+	long, err := mintIcebergToken(strings.Repeat("u", security.MaxTokenLength), "AKID123", "secret456", 3600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodGet, "/v1/namespaces", nil)
+	r.Header.Set("Authorization", "Bearer "+long)
+	if _, _, ok := newTestServerWithOAuth().authenticateBearer(r); ok {
+		t.Error("a bearer token over the limit is accepted")
+	}
+	if w := exchangeRequest(t, long); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "invalid_grant") {
+		t.Errorf("exchange of a token over the limit: %d %s", w.Code, w.Body.String())
+	}
+	if w := exchangeRequest(t, strings.Repeat("x", maxOauthRequestBody)); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "Could not parse form body") {
+		t.Errorf("form over the limit: %d %s", w.Code, w.Body.String())
 	}
 }

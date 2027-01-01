@@ -440,6 +440,8 @@ type configStore struct {
 	s3cfg *iam_pb.S3ApiConfiguration
 }
 
+func (s *configStore) GetName() credential.CredentialStoreTypeName { return credential.StoreTypeMemory }
+
 func (s *configStore) LoadConfiguration(context.Context) (*iam_pb.S3ApiConfiguration, error) {
 	if s.s3cfg == nil {
 		return nil, errors.New("not available")

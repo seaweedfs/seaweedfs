@@ -159,6 +159,7 @@ func TestCopyAppliesRuleTtl(t *testing.T) {
 func TestCopyKeepsRemoteEntryUnexpiring(t *testing.T) {
 	store := newRenameTestStore()
 	source := newFileEntry("/src.txt", 11)
+	source.Content = []byte("hello")
 	source.Remote = &filer_pb.RemoteEntry{StorageName: "s3-remote", RemoteSize: 5}
 	store.entries["/src.txt"] = source
 	store.entries[ttlRulePrefix] = newDirectoryEntry(ttlRulePrefix, 10)

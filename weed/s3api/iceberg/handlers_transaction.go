@@ -141,7 +141,8 @@ func (s *Server) handleCommitTransaction(w http.ResponseWriter, r *http.Request)
 		if err != nil {
 			// No pointer flipped yet, so every file staged so far is safe to delete.
 			s.cleanupPreparedMetadata(r.Context(), prepared[:i], nil)
-			writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to save metadata file: "+err.Error())
+			reqErr := saveMetadataError("metadata file", err)
+			writeError(w, reqErr.status, reqErr.errType, reqErr.message)
 			return
 		}
 		pc.metadataFileName = fileName
