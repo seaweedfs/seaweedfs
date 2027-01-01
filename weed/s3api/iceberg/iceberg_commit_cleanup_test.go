@@ -107,6 +107,21 @@ func onRecord(name string, fn func() error) func(*filer_pb.UpdateEntryRequest) e
 	}
 }
 
+// loseRecord loses the answer to the next update of a record, and the lookups
+// after it that would find the update stored.
+func (e *conflictEnv) loseRecord(name string) {
+	lost := status.Error(codes.Unavailable, "connection lost")
+	e.hooks.updateReply = onRecord(name, func() error {
+		e.hooks.lookupErr = func(in *filer_pb.LookupDirectoryEntryRequest) error {
+			if path.Join(in.Directory, in.Name) != s3tables.GetTablePath(conflictBucket, conflictNamespace, name) {
+				return nil
+			}
+			return lost
+		}
+		return lost
+	})
+}
+
 // A commit that fails removes the metadata file it staged, and only that one:
 // not a file that took its path, one under Object Lock or one the record may
 // point at.
@@ -158,7 +173,7 @@ func TestFailedCommitRemovesOnlyItsOwnMetadataFile(t *testing.T) {
 			})
 		}, []string{v1, v2}, v1},
 		"stored but the answer was lost": {func(e *conflictEnv, _ string) {
-			e.hooks.updateReply = onRecord(conflictTable, func() error { return status.Error(codes.Unavailable, "connection lost") })
+			e.loseRecord(conflictTable)
 		}, []string{v1, v2}, v2},
 		"stored but answered as refused": {func(e *conflictEnv, _ string) {
 			e.hooks.updateReply = onRecord(conflictTable, gone)
@@ -231,12 +246,12 @@ func TestTransactionWithALostAnswerKeepsTheFileInUse(t *testing.T) {
 			e.createdTable()
 			e.createdOtherTable("other")
 			otherDir := metadataDirPath(conflictBucket, path.Join(conflictNamespace, "other"))
-			e.hooks.updateReply = onRecord(conflictTable, func() error {
-				if locked {
+			e.loseRecord(conflictTable)
+			e.hooks.afterUpdate = func(*filer_pb.UpdateEntryRequest) {
+				if locked && e.recordedFile(conflictTable) == "v2.metadata.json" {
 					e.retain(otherDir, "v2.metadata.json")
 				}
-				return status.Error(codes.Unavailable, "connection lost")
-			})
+			}
 
 			if rec := e.commitTransaction("other", conflictTable); rec.Code != http.StatusInternalServerError {
 				t.Fatalf("transaction = %d (%s), want 500", rec.Code, rec.Body.String())

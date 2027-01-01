@@ -54,7 +54,7 @@ func TestRemoteSentinelsCrossTheVolumeServerHop(t *testing.T) {
 }
 
 // mountTestRemoteClient is a remote where every object is gone; it records
-// every DeleteFile.
+// every DeleteFile and RemoveDirectory.
 type mountTestRemoteClient struct {
 	remote_storage.RemoteStorageClient
 	mu      sync.Mutex
@@ -70,6 +70,10 @@ func (c *mountTestRemoteClient) DeleteFile(loc *remote_pb.RemoteStorageLocation)
 	defer c.mu.Unlock()
 	c.deleted = append(c.deleted, loc.Path)
 	return nil
+}
+
+func (c *mountTestRemoteClient) RemoveDirectory(loc *remote_pb.RemoteStorageLocation) error {
+	return c.DeleteFile(loc)
 }
 
 func (c *mountTestRemoteClient) deletedPaths() []string {

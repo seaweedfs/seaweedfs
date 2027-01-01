@@ -719,6 +719,14 @@ func isEmptyContainer(containerClient *container.Client) (bool, error) {
 	return true, nil
 }
 
+func (az *azureRemoteStorageClient) IsBucketEmpty(name string) (bool, error) {
+	empty, err := isEmptyContainer(az.client.ServiceClient().NewContainerClient(name))
+	if bloberror.HasCode(err, bloberror.ContainerNotFound, bloberror.ContainerBeingDeleted) {
+		return true, nil
+	}
+	return empty, err
+}
+
 func (az *azureRemoteStorageClient) DeleteBucket(name string) (err error) {
 	containerClient := az.client.ServiceClient().NewContainerClient(name)
 	_, err = containerClient.Delete(context.Background(), nil)

@@ -66,9 +66,9 @@ func (f *Filer) droppedBucket(event *filer_pb.SubscribeMetadataResponse) string 
 }
 
 // dropDeletedBucket is for an event of this filer, while the change that it is
-// about has the bucket locked.
+// about has the bucket locked. One that a rename replaced has what was moved there.
 func (f *Filer) dropDeletedBucket(event *filer_pb.SubscribeMetadataResponse) {
-	if bucket := f.droppedBucket(event); bucket != "" {
+	if bucket := f.droppedBucket(event); bucket != "" && !f.hasBucket(bucket) {
 		f.Store.DropBucket(bucket)
 	}
 }

@@ -129,7 +129,7 @@ func (wfs *WFS) Flush(cancel <-chan struct{}, in *fuse.FlushIn) fuse.Status {
 	// into EIO. The deadline still keeps close() from hanging forever against an
 	// overwhelmed filer without failing benign flushes. doFlush charges it only
 	// for the commit's filer calls, so a slow upload cannot use it up.
-	status := wfs.flushAndFollow(fh, in.Uid, in.Gid, allowAsync)
+	status := wfs.flushAndFollow(fh, FileHandleId(in.Fh), in.Uid, in.Gid, allowAsync)
 	if in.LockOwner != 0 && wfs.releasePosixOwner(in.NodeId, in.LockOwner) {
 		wfs.forgetLockOwner(in.NodeId, in.LockOwner)
 	}
@@ -165,25 +165,26 @@ func (wfs *WFS) Fsync(cancel <-chan struct{}, in *fuse.FsyncIn) (code fuse.Statu
 	}
 
 	// Fsync is an explicit sync request — always flush synchronously
-	code = wfs.flushAndFollow(fh, in.Uid, in.Gid, false)
+	code = wfs.flushAndFollow(fh, FileHandleId(in.Fh), in.Uid, in.Gid, false)
 	fh.awaitDirSaved()
 	return code
 
 }
 
-// flushAndFollow is doFlush for a close or an fsync. After another client has
+// flushAndFollow is doFlush for a close or an fsync of open. After another client has
 // renamed, removed or replaced the file, the filer refuses the flush until the
 // event of that is here. From then on the handle publishes under the file's new
 // name, or nowhere when the file is gone. So it waits for the event.
-func (wfs *WFS) flushAndFollow(fh *FileHandle, uid, gid uint32, allowAsync bool) fuse.Status {
+func (wfs *WFS) flushAndFollow(fh *FileHandle, open FileHandleId, uid, gid uint32, allowAsync bool) fuse.Status {
 	givenUp := fh.givenUp.Load()
 	for moves := 0; ; moves++ {
 		name := fh.FullPath()
 		code := wfs.doFlush(context.Background(), fh, uid, gid, allowAsync, metadataFlushTimeout)
 		// Bytes given up since the first flush, by an append of unknown
 		// outcome here or in a flush in parallel, leave the next one nothing
-		// to store: its success would hide the error.
-		if fh.givenUp.Load() != givenUp {
+		// to store: its success would hide the error. Nor did anybody hear of
+		// those that a periodic flush gave up.
+		if wfs.fhMap.takeAppendLost(fh, open, givenUp) {
 			return fuse.EIO
 		}
 		if code != fuse.EIO || moves == maxFlushMoves || !wfs.awaitTakenName(fh, name) {
@@ -993,6 +994,9 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 		// The flush's own fold is no change of content: merge the chunks. A
 		// retried request may have stored it already.
 		unfoldedLocal := fold.unfold(local)
+		if publication.appends && unpublishedBelow(unfoldedLocal, base, fold.unfold(stored)) {
+			return resp, nil, errFilerAppends
+		}
 		if mark.rewrote && mark.storedRewrite(fold.unfold(stored), fold.unfold(sent)) {
 			// Not a peer's change, which the rewrite must not go over, but the
 			// rewrite itself, its answer lost: the refusal was over it.

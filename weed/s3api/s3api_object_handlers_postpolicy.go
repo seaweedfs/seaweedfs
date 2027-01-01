@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -61,23 +60,19 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 
 	formValues.Set("Bucket", bucket)
 
-	if fileName != "" && strings.Contains(formValues.Get("Key"), "${filename}") {
-		formValues.Set("Key", strings.Replace(formValues.Get("Key"), "${filename}", fileName, -1))
+	rawObject, fits := postObjectKey(formValues.Get("Key"), fileName)
+	if !fits {
+		s3err.WriteErrorResponse(w, r, s3err.ErrKeyTooLongError)
+		return
 	}
-	rawObject := formValues.Get("Key")
+	if rawObject != formValues.Get("Key") {
+		formValues.Set("Key", rawObject)
+	}
 	if rawObject == "" || !s3_constants.IsValidObjectKey(rawObject) {
 		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
 		return
 	}
 	object := s3_constants.NormalizeObjectKey(rawObject)
-	if err := s3a.validateTableBucketObjectPath(bucket, object); err != nil {
-		s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
-		return
-	}
-	if errCode := s3a.checkVersionFileWrite(bucket, object, "PostPolicyBucketHandler"); errCode != s3err.ErrNone {
-		s3err.WriteErrorResponse(w, r, errCode)
-		return
-	}
 
 	successRedirect := formValues.Get("success_action_redirect")
 	successStatus := formValues.Get("success_action_status")
@@ -198,7 +193,21 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 		}
 	}
 
+	// After the authorization, as the answers tell what the bucket holds.
+	if err := s3a.validateTableBucketObjectPath(bucket, object); err != nil {
+		s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
+		return
+	}
+	if errCode := s3a.checkVersionFileWrite(bucket, object, "PostPolicyBucketHandler"); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
+
 	// Refuse the forwarded fields before a missing bucket is auto-created.
+	if errCode := ValidateRequestEncryption(r.Header); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
 	if _, errCode := validatePutHeaders(r); errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
@@ -395,7 +404,7 @@ func applyPostPolicyFormHeaders(r *http.Request, formValues http.Header) s3err.E
 		tags := url.Values{}
 		if value := formValues.Get("Tagging"); value != "" {
 			tagging := &Tagging{}
-			if err := xml.Unmarshal([]byte(value), tagging); err != nil {
+			if err := unmarshalXML([]byte(value), tagging); err != nil {
 				return s3err.ErrMalformedXML
 			}
 			// Add keeps a repeated key, which the upload then rejects.
@@ -417,10 +426,14 @@ func applyPostPolicyFormHeaders(r *http.Request, formValues http.Header) s3err.E
 // postObjectHeaders are the standard headers the upload stores on the object.
 var postObjectHeaders = []string{"Cache-Control", "Expires", "Content-Disposition", "Content-Encoding", "Content-Language"}
 
-// validHeaderValues rejects form values carrying control characters, which a
-// real PUT could not send and which would corrupt the volume upload framing.
+// validHeaderValues rejects form fields that a real PUT could not send: values
+// with control characters would corrupt the volume upload framing, and a name
+// can turn into that of another header once it is in lower case.
 func validHeaderValues(h http.Header) bool {
-	for _, values := range h {
+	for name, values := range h {
+		if !httpguts.ValidHeaderFieldName(name) {
+			return false
+		}
 		for _, v := range values {
 			if !httpguts.ValidHeaderFieldValue(v) {
 				return false
@@ -530,6 +543,23 @@ const (
 	// which ReadForm does not count against its memory limit.
 	maxPostFileFieldsSize = int64(10 * humanize.MiByte)
 )
+
+// postObjectKey puts fileName in the place of each ${filename} in key, unless
+// that makes the key longer than one can be.
+func postObjectKey(key, fileName string) (object string, fits bool) {
+	const variable = "${filename}"
+	size := int64(len(key))
+	if fileName != "" {
+		size += int64(strings.Count(key, variable)) * int64(len(fileName)-len(variable))
+	}
+	if size > s3_constants.MaxS3ObjectKeyLength {
+		return "", false
+	}
+	if fileName != "" {
+		key = strings.ReplaceAll(key, variable, fileName)
+	}
+	return key, true
+}
 
 func readPostFormPart(header *multipart.FileHeader) (string, error) {
 	part, err := header.Open()

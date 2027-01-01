@@ -101,7 +101,7 @@ func TestIamApiCreateAccessKeyTargeted(t *testing.T) {
 
 	assert.Equal(t, 0, counter.putCalled, "CreateAccessKey must not PutS3ApiConfiguration")
 	assert.Equal(t, 0, rec.saves)
-	assert.Equal(t, 1, rec.createAccessKeys)
+	assert.Equal(t, 1, rec.updateUsers)
 
 	ident, err := cm.GetUser(ctx, "alice")
 	require.NoError(t, err)
@@ -561,6 +561,75 @@ func TestIamApiUpdateUserRenameTargeted(t *testing.T) {
 	g, err := cm.GetGroup(ctx, "devs")
 	require.NoError(t, err)
 	assert.ElementsMatch(t, []string{"alice-renamed", "bob"}, g.Members)
+}
+
+func TestIamApiUserRenameAgainAfterAFailure(t *testing.T) {
+	ctx := context.Background()
+	srv, cm, _ := iamApiServerWithCredentialManager()
+	srv.s3ApiConfig = &IamS3ApiConfigure{option: &IamServerOption{}, credentialManager: cm}
+	store := &halfDeleteStore{MemoryStore: cm.Store.(*memory.MemoryStore), failing: "UpdateUser"}
+	cm.Store = store
+	require.NoError(t, cm.CreateUser(ctx, &iam_pb.Identity{Name: "alice"}))
+	var doc policy_engine.PolicyDocument
+	require.NoError(t, json.Unmarshal([]byte(targetedTestPolicy), &doc))
+	require.NoError(t, cm.PutUserInlinePolicy(ctx, "alice", "p", doc))
+
+	for _, step := range []struct {
+		code  int
+		owner string
+	}{{http.StatusInternalServerError, "alice"}, {http.StatusOK, "bob"}} {
+		form := url.Values{"Action": {"UpdateUser"}, "UserName": {"alice"}, "NewUserName": {"bob"}}
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rr := httptest.NewRecorder()
+		srv.DoActions(rr, req)
+		require.Equal(t, step.code, rr.Code, rr.Body.String())
+		names, err := cm.ListUserInlinePolicies(ctx, step.owner)
+		require.NoError(t, err)
+		require.Equal(t, []string{"p"}, names, step.owner)
+	}
+}
+
+// takenNameStore refuses a rename because another server has just given the new name to somebody.
+type takenNameStore struct {
+	*memory.MemoryStore
+	otherServer func()
+}
+
+func (s *takenNameStore) UpdateUser(context.Context, string, *iam_pb.Identity) error {
+	s.otherServer()
+	return credential.ErrUserAlreadyExists
+}
+
+func TestIamApiRefusedRenameLeavesThePoliciesOfOthers(t *testing.T) {
+	ctx := context.Background()
+	srv, cm, _ := iamApiServerWithCredentialManager()
+	srv.s3ApiConfig = &IamS3ApiConfigure{option: &IamServerOption{}, credentialManager: cm}
+	var doc, newer policy_engine.PolicyDocument
+	require.NoError(t, json.Unmarshal([]byte(targetedTestPolicy), &doc))
+	require.NoError(t, json.Unmarshal([]byte(strings.Replace(targetedTestPolicy, "GetObject", "PutObject", 1)), &newer))
+	cm.Store = &takenNameStore{MemoryStore: cm.Store.(*memory.MemoryStore), otherServer: func() {
+		require.NoError(t, cm.CreateUser(ctx, &iam_pb.Identity{Name: "bob"}))
+		require.NoError(t, cm.PutUserInlinePolicy(ctx, "bob", "ofBob", doc))
+		require.NoError(t, cm.PutUserInlinePolicy(ctx, "alice", "added", doc))
+		require.NoError(t, cm.PutUserInlinePolicy(ctx, "alice", "changed", newer))
+	}}
+	require.NoError(t, cm.CreateUser(ctx, &iam_pb.Identity{Name: "alice"}))
+	for _, name := range []string{"kept", "changed"} {
+		require.NoError(t, cm.PutUserInlinePolicy(ctx, "alice", name, doc))
+	}
+
+	form := url.Values{"Action": {"UpdateUser"}, "UserName": {"alice"}, "NewUserName": {"bob"}}
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rr := httptest.NewRecorder()
+	srv.DoActions(rr, req)
+	require.Equal(t, http.StatusConflict, rr.Code, rr.Body.String())
+
+	stored, err := cm.LoadAllInlinePolicies(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]policy_engine.PolicyDocument{"kept": doc, "added": doc, "changed": newer}, stored["alice"])
+	assert.Equal(t, map[string]policy_engine.PolicyDocument{"ofBob": doc}, stored["bob"])
 }
 
 func TestIamApiDeleteUserTargeted(t *testing.T) {

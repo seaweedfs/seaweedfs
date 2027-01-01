@@ -259,6 +259,39 @@ func TestRegisterOverwriteKeepsTheOldDataset(t *testing.T) {
 		`{"location":"`+declared.Location+`","mode":"Overwrite"}`, http.StatusOK)
 }
 
+// A namespace or a bucket named metadata puts /metadata/ into every dataset
+// location below it, and the location is still the dataset's root: a table
+// there cannot be repointed at, or registered on, a sibling's dataset or the
+// namespace directory, and its markers are kept beside its own dataset.
+func TestLocationUnderANameOfMetadata(t *testing.T) {
+	for _, tc := range []struct{ bucket, ns string }{{"analytics", "metadata"}, {"metadata", "sales"}} {
+		t.Run(tc.bucket+"/"+tc.ns, func(t *testing.T) {
+			h := newTestHarness(t)
+			h.createBucket(t, tc.bucket, s3tables.FormatLance)
+			h.mustDo(t, http.MethodPost, "/v1/namespace/"+tc.bucket+"$"+tc.ns+"/create", `{}`, http.StatusOK)
+			table := "/v1/table/" + tc.bucket + "$" + tc.ns + "$"
+			nsLocation := "s3://" + tc.bucket + "/" + tc.ns
+
+			addVersions(h, s3tables.GetNamespacePath(tc.bucket, tc.ns))
+			h.mustDo(t, http.MethodPost, table+"other/register", `{"location":"`+nsLocation+`///"}`, http.StatusBadRequest)
+
+			addVersions(h, declareLanceTable(t, h, tc.bucket+"$"+tc.ns+"$payroll"))
+			declareLanceTable(t, h, tc.bucket+"$"+tc.ns+"$mine")
+			for _, location := range []string{nsLocation + "/payroll", nsLocation + "///"} {
+				h.mustDo(t, http.MethodPost, table+"mine/register", `{"location":"`+location+`","mode":"Overwrite"}`, http.StatusBadRequest)
+			}
+			h.mustDo(t, http.MethodPost, table+"other/register", `{"location":"`+nsLocation+`/payroll"}`, http.StatusConflict)
+
+			h.mustDo(t, http.MethodPost, table+"mine/deregister", `{}`, http.StatusOK)
+			h.mustDo(t, http.MethodPost, table+"payroll/describe", `{}`, http.StatusOK)
+
+			// the dataset stays claimed by its table after the table is renamed
+			h.mustDo(t, http.MethodPost, table+"payroll/rename", `{"new_table_name":"salaries"}`, http.StatusOK)
+			h.mustDo(t, http.MethodPost, table+"other/register", `{"location":"`+nsLocation+`/payroll"}`, http.StatusConflict)
+		})
+	}
+}
+
 // A required list field answers empty rather than null, which a generated
 // client may decode differently.
 func TestListAllTablesIsNeverNull(t *testing.T) {
@@ -406,7 +439,7 @@ func TestLocationOutsideBucketIsRejected(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			dir := s3tables.TableDataDirFromMetadataLocation(tc.location)
+			dir := datasetDir(tc.location)
 			body := `{"location":"` + tc.location + `"}`
 
 			// declare writes .lance-reserved at the location: rejection must leave

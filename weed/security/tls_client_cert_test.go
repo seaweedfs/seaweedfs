@@ -66,13 +66,18 @@ func (ca *testCA) issue(t *testing.T, dir, name string, ekus []x509.ExtKeyUsage)
 
 func (ca *testCA) issueWithSANs(t *testing.T, dir, name string, ekus []x509.ExtKeyUsage, dnsNames []string, uris []string) (certFile, keyFile string) {
 	t.Helper()
+	return ca.issueWithSubject(t, dir, name, pkix.Name{CommonName: name}, ekus, dnsNames, uris)
+}
+
+func (ca *testCA) issueWithSubject(t *testing.T, dir, file string, subject pkix.Name, ekus []x509.ExtKeyUsage, dnsNames []string, uris []string) (certFile, keyFile string) {
+	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	template := &x509.Certificate{
 		SerialNumber: big.NewInt(time.Now().UnixNano()),
-		Subject:      pkix.Name{CommonName: name},
+		Subject:      subject,
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(time.Hour),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
@@ -95,8 +100,8 @@ func (ca *testCA) issueWithSANs(t *testing.T, dir, name string, ekus []x509.ExtK
 	if err != nil {
 		t.Fatal(err)
 	}
-	certFile = filepath.Join(dir, name+".pem")
-	keyFile = filepath.Join(dir, name+".key")
+	certFile = filepath.Join(dir, file+".pem")
+	keyFile = filepath.Join(dir, file+".key")
 	writePem(t, certFile, "CERTIFICATE", der)
 	writePem(t, keyFile, "EC PRIVATE KEY", keyDer)
 	return certFile, keyFile
