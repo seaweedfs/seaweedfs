@@ -1195,7 +1195,7 @@ func updatedEntryKey(key, newParentPath string, newEntry *filer_pb.Entry) string
 
 func chooseUpdateAction(existing, oldEntry, incoming *filer_pb.Entry) updateAction {
 	exNs, inNs := getEntryMtimeNs(existing), getEntryMtimeNs(incoming)
-	if exNs > inNs && !holdsReplayedPredecessor(existing, oldEntry) {
+	if exNs > inNs && !holdsReplayedPredecessor(existing, oldEntry) && !isUntouchedFolder(existing) {
 		// Destination is strictly newer: incoming is a stale/out-of-order replay of
 		// an older source version, so never roll the destination back to it — even
 		// when the newer destination is smaller (a legitimate truncate). A newer copy
@@ -1235,6 +1235,15 @@ func chooseUpdateAction(existing, oldEntry, incoming *filer_pb.Entry) updateActi
 		}
 	}
 	return updateNormal
+}
+
+// isUntouchedFolder reports whether entry is a folder as it was made. The filer
+// makes the missing parents of an entry with the current time, so what the source
+// set on such a folder, even later, can be older. A chmod or chown moves the ctime.
+func isUntouchedFolder(entry *filer_pb.Entry) bool {
+	attr := entry.GetAttributes()
+	ctime, _ := filer.CtimeOf(attr)
+	return entry.GetIsDirectory() && len(entry.GetExtended()) == 0 && attr.GetMtime() == attr.GetCrtime() && ctime == attr.GetCrtime()
 }
 
 // holdsOwnManifest reports a manifest the destination made itself: a copy of a

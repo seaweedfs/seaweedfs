@@ -1136,3 +1136,44 @@ func TestCreateEntryMetadataUpdateKeepsInode(t *testing.T) {
 		}
 	}
 }
+
+// The target filer makes a missing parent folder with the current time, and the
+// source's folder keeps its older mtime when its mode or attributes change.
+func TestUpdateEntryReachesFolderTheTargetMadeAsParent(t *testing.T) {
+	folder := func(mtime, crtime int64, mode uint32) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "d", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: mtime, Crtime: crtime, FileMode: mode}}
+	}
+	old, changed := folder(100, 90, 0o755), folder(100, 90, 0o700)
+	changed.Extended = map[string][]byte{"xattr-user.a": []byte("b")}
+	chmodded := folder(200, 200, 0o750)
+	chmodded.Attributes.Ctime = 300
+
+	for name, tc := range map[string]struct {
+		existing *filer_pb.Entry
+		updates  int32
+	}{
+		"made as a parent":      {folder(200, 200, 0o755), 1},
+		"changed on the target": {folder(300, 200, 0o755), 0},
+		"chmod on the target":   {chmodded, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dst, dstAddr := startRecordingFiler(t, tc.existing)
+			fs := &FilerSink{
+				filerSource:    startSourceFilerWithEntry(t, changed, ""),
+				dir:            "/dst",
+				grpcAddress:    dstAddr,
+				grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+				executor:       util.NewLimitedConcurrentExecutor(1),
+			}
+			if _, err := fs.UpdateEntry("/dst/d", old, "/dst", changed, false, nil); err != nil {
+				t.Fatal(err)
+			}
+			if got := dst.updates.Load(); got != tc.updates {
+				t.Fatalf("%d updates, want %d", got, tc.updates)
+			}
+			if got := dst.lastUpdate.Load(); got != nil && (got.Attributes.FileMode != 0o700 || len(got.Extended) != 1) {
+				t.Fatalf("the folder got mode %o and %d attributes", got.Attributes.FileMode, len(got.Extended))
+			}
+		})
+	}
+}
