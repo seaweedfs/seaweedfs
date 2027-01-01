@@ -613,7 +613,10 @@ func (s *IamGrpcServer) ListPolicies(ctx context.Context, req *iam_pb.ListPolici
 		glog.Errorf("Failed to list policies: %v", err)
 		return nil, err
 	}
+	return policiesResponse(policiesData)
+}
 
+func policiesResponse(policiesData map[string]policy_engine.PolicyDocument) (*iam_pb.ListPoliciesResponse, error) {
 	var policies []*iam_pb.Policy
 	for name, policy := range policiesData {
 		jsonBytes, err := json.Marshal(policy)
@@ -629,6 +632,32 @@ func (s *IamGrpcServer) ListPolicies(ctx context.Context, req *iam_pb.ListPolici
 	return &iam_pb.ListPoliciesResponse{
 		Policies: policies,
 	}, nil
+}
+
+func (s *IamGrpcServer) ListUserInlinePolicies(ctx context.Context, req *iam_pb.ListUserInlinePoliciesRequest) (*iam_pb.ListPoliciesResponse, error) {
+	return s.listInlinePolicies(ctx, req.GetUsername(), s.credentialManager.ReadUserInlinePolicies)
+}
+
+func (s *IamGrpcServer) ListGroupInlinePolicies(ctx context.Context, req *iam_pb.ListGroupInlinePoliciesRequest) (*iam_pb.ListPoliciesResponse, error) {
+	return s.listInlinePolicies(ctx, req.GetGroupName(), s.credentialManager.ReadGroupInlinePolicies)
+}
+
+func (s *IamGrpcServer) listInlinePolicies(ctx context.Context, owner string, read func(ctx context.Context, owner string) (map[string]policy_engine.PolicyDocument, error)) (*iam_pb.ListPoliciesResponse, error) {
+	if err := s.checkAdminAuth(ctx); err != nil {
+		return nil, err
+	}
+	if owner == "" {
+		return nil, status.Errorf(codes.InvalidArgument, "name is required")
+	}
+	if s.credentialManager == nil {
+		return nil, status.Errorf(codes.FailedPrecondition, "credential manager is not configured")
+	}
+	policiesData, err := read(ctx, owner)
+	if err != nil {
+		glog.Errorf("Failed to list inline policies of %s: %v", owner, err)
+		return nil, status.Errorf(codes.Internal, "failed to list inline policies: %v", err)
+	}
+	return policiesResponse(policiesData)
 }
 
 func (s *IamGrpcServer) DeletePolicy(ctx context.Context, req *iam_pb.DeletePolicyRequest) (*iam_pb.DeletePolicyResponse, error) {
