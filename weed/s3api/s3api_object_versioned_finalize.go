@@ -709,7 +709,7 @@ func ownerRefusedNonEmpty(resp *filer_pb.ObjectTransactionResponse) bool {
 // committing atomically under the object's per-path lock; off the ring
 // updateLatestVersionInDirectory does it under the object write lock.
 // versionsEntry is the .versions entry as read before the upload, nil for none.
-func (s3a *S3ApiServer) versionedFinalize(bucket, object string, versionId *string, useInvertedFormat bool, versionsEntry *filer_pb.Entry) *putFinalize {
+func (s3a *S3ApiServer) versionedFinalize(ctx context.Context, bucket, object string, versionId *string, useInvertedFormat bool, versionsEntry *filer_pb.Entry) *putFinalize {
 	versionsPath := s3a.toFilerPath(bucket, object+s3_constants.VersionsFolder)
 	readAgain := false
 	return &putFinalize{
@@ -743,8 +743,11 @@ func (s3a *S3ApiServer) versionedFinalize(bucket, object string, versionId *stri
 			return s3a.toFilerPath(bucket, object+s3_constants.VersionsFolder+"/"+entry.Name)
 		},
 		afterCreate: func(versionEntry *filer_pb.Entry) s3err.ErrorCode {
-			if err := s3a.updateLatestVersionInDirectory(bucket, object, *versionId, s3a.getVersionFileName(*versionId), versionEntry); err != nil {
+			if err := s3a.updateLatestVersionInDirectory(ctx, bucket, object, *versionId, s3a.getVersionFileName(*versionId), versionEntry); err != nil {
 				glog.Errorf("putVersionedObject: failed to update latest version in directory: %v", err)
+				if errors.Is(err, filer_pb.ErrBucketDeleted) {
+					return s3err.ErrNoSuchBucket
+				}
 				return s3err.ErrInternalError
 			}
 			return s3err.ErrNone
@@ -822,7 +825,7 @@ func (s3a *S3ApiServer) suspendedNullFinalize(bucket, object string) []*filer_pb
 // retiring its marker would resurrect an older version under a key that was deleted.
 // owner, when set, is the filer the write went to, so the check reads its own write
 // back rather than a peer that may be behind.
-func (s3a *S3ApiServer) finalizeSuspendedNullWrite(owner pb.ServerAddress, bucket, object, identityKey, identityValue string) error {
+func (s3a *S3ApiServer) finalizeSuspendedNullWrite(ctx context.Context, owner pb.ServerAddress, bucket, object, identityKey, identityValue string) error {
 	fullpath := util.FullPath(s3a.toFilerPath(bucket, object))
 	dir, name := fullpath.DirAndName()
 	for attempt := 1; ; attempt++ {
@@ -834,7 +837,7 @@ func (s3a *S3ApiServer) finalizeSuspendedNullWrite(owner pb.ServerAddress, bucke
 			glog.V(2).Infof("finalizeSuspendedNullWrite: %s/%s superseded by a concurrent write", bucket, object)
 			return nil
 		}
-		resp, err := s3a.objectTxnOnFiler(context.Background(), owner, &filer_pb.ObjectTransactionRequest{
+		resp, err := s3a.objectTxnOnFiler(ctx, owner, &filer_pb.ObjectTransactionRequest{
 			LockKey:   string(fullpath),
 			RouteKey:  s3a.objectRouteKey(bucket, object),
 			Condition: entryUnchanged(current),
@@ -849,7 +852,7 @@ func (s3a *S3ApiServer) finalizeSuspendedNullWrite(owner pb.ServerAddress, bucke
 	}
 
 	// A filer without transactions takes the steps one by one.
-	if err := s3a.updateIsLatestFlagsForSuspendedVersioning(bucket, object); err != nil {
+	if err := s3a.updateIsLatestFlagsForSuspendedVersioning(ctx, bucket, object); err != nil {
 		return err
 	}
 	// Best-effort: with the pointer gone the regular-path object already owns the

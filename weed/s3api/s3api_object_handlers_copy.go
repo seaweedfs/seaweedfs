@@ -1124,7 +1124,7 @@ func (s3a *S3ApiServer) finalizeCopyDestination(ctx context.Context, owner pb.Se
 		}); err != nil {
 			return "", "", 0, err
 		}
-		if err = s3a.updateLatestVersionInDirectory(dstBucket, normalizedObject, versionId, versionFileName, dstEntry); err != nil {
+		if err = s3a.updateLatestVersionInDirectory(ctx, dstBucket, normalizedObject, versionId, versionFileName, dstEntry); err != nil {
 			if rollbackErr := s3a.rollbackCopyVersion(dstBucket, versionObjectPath); rollbackErr != nil {
 				glog.Errorf("CopyObjectHandler: failed to rollback version %s for %s/%s after latest pointer update error: %v", versionId, dstBucket, normalizedObject, rollbackErr)
 			}
@@ -1153,7 +1153,7 @@ func (s3a *S3ApiServer) finalizeCopyDestination(ctx context.Context, owner pb.Se
 
 		// A routed write finalized in its transaction.
 		if owner == "" {
-			if err = s3a.finalizeSuspendedNullWrite("", dstBucket, normalizedObject, s3_constants.ExtETagKey, etag); err != nil {
+			if err = s3a.finalizeSuspendedNullWrite(ctx, "", dstBucket, normalizedObject, s3_constants.ExtETagKey, etag); err != nil {
 				glog.Warningf("CopyObjectHandler: failed to retire the null delete marker for %s/%s: %v", dstBucket, normalizedObject, err)
 			}
 		}
@@ -1696,7 +1696,11 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 	if err := upload.mkFile(context.WithoutCancel(r.Context()), uploadDir, partName, dstEntry.Chunks, func(entry *filer_pb.Entry) {
 		entry.Attributes = dstEntry.Attributes
 		entry.Extended = dstEntry.Extended
-	}); err != nil {
+	}); errors.Is(err, filer_pb.ErrBucketDeleted) {
+		s3a.deleteCopiedChunks(dstEntry.Chunks)
+		keepAlive.writeError(s3err.ErrNoSuchBucket)
+		return
+	} else if err != nil {
 		keepAlive.writeError(s3err.ErrInternalError)
 		return
 	}

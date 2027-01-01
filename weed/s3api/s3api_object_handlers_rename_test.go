@@ -364,6 +364,7 @@ func TestRenameKeyHoldingNestedKeysFailedCreate(t *testing.T) {
 		{"unknown to the next filer", lost, "", 0, true, true, nil, s3err.ErrServiceUnavailable, 0},
 		{"stored without its parent", nil, "mkdir /buckets/b: failed", 0, true, true, nil, s3err.ErrInternalError, 0},
 		{"refused", nil, "entry name too long", filer_pb.FilerError_ENTRY_NAME_TOO_LONG, false, false, nil, s3err.ErrKeyTooLongError, 1},
+		{"bucket made again", nil, filer_pb.ErrBucketDeleted.Error(), filer_pb.FilerError_BUCKET_DELETED, false, false, nil, s3err.ErrNoSuchBucket, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			volume := startFakeVolumeServer(t)

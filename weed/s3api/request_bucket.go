@@ -34,9 +34,11 @@ func (s3a *S3ApiServer) noteBucket(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if bucket, object := s3_constants.GetBucketAndObject(r); r.Method == http.MethodPost || r.Method == http.MethodPut && object != "" {
 			b := &requestBucket{s3a: s3a, name: bucket}
-			if b.look() == s3err.ErrNone {
-				r = r.WithContext(context.WithValue(r.Context(), requestBucketKey{}, b))
+			if code := b.look(); code != s3err.ErrNone {
+				s3err.WriteErrorResponse(w, r, code)
+				return
 			}
+			r = r.WithContext(context.WithValue(r.Context(), requestBucketKey{}, b))
 		}
 		next.ServeHTTP(w, r)
 	})

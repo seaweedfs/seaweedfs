@@ -2720,7 +2720,7 @@ func (s3a *S3ApiServer) putSuspendedVersioningObject(r *http.Request, bucket, ob
 		},
 		afterCreate: func(entry *filer_pb.Entry) s3err.ErrorCode {
 			writtenETag := string(entry.Extended[s3_constants.ExtETagKey])
-			if err := s3a.finalizeSuspendedNullWrite("", bucket, normalizedObject, s3_constants.ExtETagKey, writtenETag); err != nil {
+			if err := s3a.finalizeSuspendedNullWrite(context.WithoutCancel(r.Context()), "", bucket, normalizedObject, s3_constants.ExtETagKey, writtenETag); err != nil {
 				glog.Warningf("putSuspendedVersioningObject: failed to retire the null delete marker: %v", err)
 			}
 			return s3err.ErrNone
@@ -2760,7 +2760,7 @@ func (s3a *S3ApiServer) removeNullVersionFile(bucket, object string) {
 // the .versions directory when a new "null" version becomes the latest during
 // suspended versioning. IsLatest is not stored with the versions: it follows from
 // that metadata, so all of them then show IsLatest=false.
-func (s3a *S3ApiServer) updateIsLatestFlagsForSuspendedVersioning(bucket, object string) error {
+func (s3a *S3ApiServer) updateIsLatestFlagsForSuspendedVersioning(ctx context.Context, bucket, object string) error {
 	bucketDir := s3a.bucketDir(bucket)
 	versionsObjectPath := object + s3_constants.VersionsFolder
 
@@ -2801,9 +2801,9 @@ func (s3a *S3ApiServer) updateIsLatestFlagsForSuspendedVersioning(bucket, object
 		versionsEntry.Extended[s3_constants.ExtNullVersionIsLatestKey] = []byte("true")
 
 		// Update the .versions directory entry
-		err = s3a.storeVersionsEntry(bucketDir, versionsObjectPath, versionsEntry)
+		err = s3a.storeVersionsEntry(ctx, bucketDir, versionsObjectPath, versionsEntry)
 		if err != nil {
-			return fmt.Errorf("failed to update .versions directory metadata: %v", err)
+			return fmt.Errorf("failed to update .versions directory metadata: %w", err)
 		}
 
 		glog.V(2).Infof("updateIsLatestFlagsForSuspendedVersioning: cleared latest version metadata for %s/%s", bucket, object)
@@ -2870,7 +2870,7 @@ func (s3a *S3ApiServer) putVersionedObject(r *http.Request, bucket, object strin
 	// directly — versioned objects sit on regular volumes and the
 	// lifecycle worker handles their expiration.
 	etag, errCode, sseMetadata = s3a.putToFiler(r, versionFilePath, body, bucket, normalizedObject, 1, 0,
-		s3a.versionedFinalize(bucket, normalizedObject, &versionId, useInvertedFormat, versionsEntry), true, "")
+		s3a.versionedFinalize(context.WithoutCancel(r.Context()), bucket, normalizedObject, &versionId, useInvertedFormat, versionsEntry), true, "")
 	if errCode != s3err.ErrNone {
 		glog.Errorf("putVersionedObject: failed to upload version: %v", errCode)
 		return "", "", errCode, SSEResponseMetadata{}
@@ -2882,7 +2882,7 @@ func (s3a *S3ApiServer) putVersionedObject(r *http.Request, bucket, object strin
 
 // updateLatestVersionInDirectory updates the .versions directory metadata to indicate the latest version
 // versionEntry contains the metadata (size, ETag, mtime, owner) to cache for single-scan list efficiency
-func (s3a *S3ApiServer) updateLatestVersionInDirectory(bucket, object, versionId, versionFileName string, versionEntry *filer_pb.Entry) error {
+func (s3a *S3ApiServer) updateLatestVersionInDirectory(ctx context.Context, bucket, object, versionId, versionFileName string, versionEntry *filer_pb.Entry) error {
 	bucketDir := s3a.bucketDir(bucket)
 	versionsObjectPath := object + s3_constants.VersionsFolder
 
@@ -2954,7 +2954,7 @@ func (s3a *S3ApiServer) updateLatestVersionInDirectory(bucket, object, versionId
 	setCachedListMetadata(versionsEntry, versionEntry)
 
 	// Update the .versions directory entry with metadata
-	err = s3a.storeVersionsEntry(bucketDir, versionsObjectPath, versionsEntry)
+	err = s3a.storeVersionsEntry(ctx, bucketDir, versionsObjectPath, versionsEntry)
 	if err != nil {
 		glog.Errorf("updateLatestVersionInDirectory: failed to update .versions directory metadata: %v", err)
 		return fmt.Errorf("failed to update .versions directory metadata: %w", err)

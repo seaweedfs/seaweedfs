@@ -3,6 +3,7 @@ package s3api
 import (
 	"bytes"
 	"context"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"maps"
@@ -22,7 +23,10 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 // bucketInodeFiler refuses a write for another bucket than the one it has, as a
@@ -51,6 +55,13 @@ func (f bucketInodeFiler) ObjectTransaction(ctx context.Context, req *filer_pb.O
 		return &filer_pb.ObjectTransactionResponse{Error: filer_pb.ErrBucketDeleted.Error(), ErrorCode: filer_pb.FilerError_BUCKET_DELETED, FailedMutation: new(int32)}, nil
 	}
 	return f.ambiguousPutFiler.ObjectTransaction(ctx, req)
+}
+
+func (f bucketInodeFiler) AtomicRenameEntry(ctx context.Context, req *filer_pb.AtomicRenameEntryRequest) (*filer_pb.AtomicRenameEntryResponse, error) {
+	if f.wrongBucket(ctx, req.NewDirectory) {
+		return nil, fmt.Errorf("%w: b", filer_pb.ErrBucketDeleted)
+	}
+	return &filer_pb.AtomicRenameEntryResponse{}, nil
 }
 
 func newRequestBucketServer(t *testing.T, routed bool) (*S3ApiServer, bucketInodeFiler, *fakeVolumeServer, http.Handler) {
@@ -126,6 +137,18 @@ func TestWriteStaysWithItsBucket(t *testing.T) {
 		{"copy", "", 1, func(t *testing.T, router http.Handler, volume *fakeVolumeServer, meanwhile func()) *httptest.ResponseRecorder {
 			volume.beforeRead = func(string) { meanwhile() }
 			r := httptest.NewRequest(http.MethodPut, "/b/hr/payroll", nil)
+			r.Header.Set("X-Amz-Copy-Source", "/b2/source")
+			answer := httptest.NewRecorder()
+			router.ServeHTTP(answer, r)
+			return answer
+		}},
+		{"copy of a part", "", 1, func(t *testing.T, router http.Handler, volume *fakeVolumeServer, meanwhile func()) *httptest.ResponseRecorder {
+			created := httptest.NewRecorder()
+			router.ServeHTTP(created, httptest.NewRequest(http.MethodPost, "/b/hr/payroll?uploads", nil))
+			var upload struct{ UploadId string }
+			require.NoError(t, xml.Unmarshal(created.Body.Bytes(), &upload), created.Body.String())
+			volume.beforeRead = func(string) { meanwhile() }
+			r := httptest.NewRequest(http.MethodPut, "/b/hr/payroll?partNumber=1&uploadId="+upload.UploadId, nil)
 			r.Header.Set("X-Amz-Copy-Source", "/b2/source")
 			answer := httptest.NewRecorder()
 			router.ServeHTTP(answer, r)
@@ -216,4 +239,60 @@ func TestCheckNewBucket(t *testing.T) {
 	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
 	require.Equal(t, s3err.ErrAccessDenied, s3a.checkNewBucket(r, "hr"))
 	require.EqualValues(t, 2, b.inode)
+}
+
+// A request whose bucket cannot be looked up goes no further: later lookups may
+// succeed, and nothing would tell the bucket they find from the one before.
+func TestRequestWithoutAnAnswerOnItsBucket(t *testing.T) {
+	s3a, f, _, _ := newRequestBucketServer(t, false)
+	f.lookupErr, f.lookupFailKey = status.Error(codes.Internal, "store"), "/buckets/b"
+	r := mux.SetURLVars(httptest.NewRequest(http.MethodPut, "/b/k", nil), map[string]string{"bucket": "b", "object": "k"})
+	answer := httptest.NewRecorder()
+	s3a.noteBucket(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("the request went on")
+	})).ServeHTTP(answer, r)
+	require.Equal(t, http.StatusInternalServerError, answer.Code, answer.Body.String())
+}
+
+// The gateway reads the bucket again after a filer refused a rename for another one.
+func TestRefusedRenameReadsTheBucketAgain(t *testing.T) {
+	s3a, f, _, _ := newRequestBucketServer(t, false)
+	f.putDirectory("/buckets/b", 1, nil)
+	rename := func() error {
+		b := &requestBucket{s3a: s3a, name: "b"}
+		require.Equal(t, s3err.ErrNone, b.look())
+		ctx := context.WithValue(t.Context(), requestBucketKey{}, b)
+		return s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+			_, err := client.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{OldDirectory: "/buckets/b", OldName: "a", NewDirectory: "/buckets/b", NewName: "c"})
+			return err
+		})
+	}
+	require.NoError(t, rename())
+	f.mu.Lock()
+	f.putDirectory("/buckets/b", 2, nil)
+	f.mu.Unlock()
+	require.ErrorContains(t, rename(), filer_pb.ErrBucketDeleted.Error())
+	require.NoError(t, rename())
+}
+
+// What follows the create of an object goes into the same bucket.
+func TestFollowUpWritesStayWithTheBucket(t *testing.T) {
+	s3a, f, _, _ := newRequestBucketServer(t, false)
+	f.putDirectory("/buckets/b", 2, nil)
+	f.putDirectory("/buckets/b/k.versions", 4, map[string][]byte{s3_constants.ExtLatestVersionIdKey: []byte("older"), s3_constants.ExtLatestVersionFileNameKey: []byte("v_older")})
+	before := proto.Clone(f.entries["/buckets/b/k.versions"])
+	write := func(inode uint64) []error {
+		ctx := context.WithValue(t.Context(), requestBucketKey{}, &requestBucket{s3a: s3a, name: "b", inode: inode})
+		return []error{
+			s3a.updateLatestVersionInDirectory(ctx, "b", "k", "null", "v_null", &filer_pb.Entry{}),
+			s3a.updateIsLatestFlagsForSuspendedVersioning(ctx, "b", "k"),
+		}
+	}
+	for _, err := range write(1) {
+		require.ErrorIs(t, err, filer_pb.ErrBucketDeleted)
+	}
+	require.True(t, proto.Equal(before, f.entries["/buckets/b/k.versions"]))
+	for _, err := range write(2) {
+		require.NoError(t, err)
+	}
 }

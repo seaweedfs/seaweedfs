@@ -339,7 +339,7 @@ func (s3a *S3ApiServer) createDeleteMarkerIf(bucket, object string, latestGuard,
 		},
 		Extended: deleteMarkerExtended,
 	}
-	if err = s3a.updateLatestVersionInDirectory(bucket, cleanObject, versionId, versionFileName, deleteMarkerEntry); err != nil {
+	if err = s3a.updateLatestVersionInDirectory(context.Background(), bucket, cleanObject, versionId, versionFileName, deleteMarkerEntry); err != nil {
 		glog.Errorf("createDeleteMarker: failed to update latest version in directory: %v", err)
 		return "", 0, fmt.Errorf("failed to update latest version in directory: %w", err)
 	}
@@ -390,7 +390,7 @@ func (s3a *S3ApiServer) createNullDeleteMarker(bucket, object string) error {
 		Attributes:  &filer_pb.FuseAttributes{Mtime: mtime},
 		Extended:    markerExtended,
 	}
-	if err := s3a.updateLatestVersionInDirectory(bucket, cleanObject, "null", versionFileName, markerEntry); err != nil {
+	if err := s3a.updateLatestVersionInDirectory(context.Background(), bucket, cleanObject, "null", versionFileName, markerEntry); err != nil {
 		return fmt.Errorf("failed to point latest at null delete marker for %s/%s: %w", bucket, object, err)
 	}
 
@@ -1965,7 +1965,7 @@ func (s3a *S3ApiServer) repointLatestBeforeDeletion(ctx context.Context, bucket,
 	}
 
 	if mkErr := retryFilerOp(ctx, "repointLatestBeforeDeletion.mkFile", func() error {
-		return s3a.storeVersionsEntry(bucketDir, versionsObjectPath, versionsEntry)
+		return s3a.storeVersionsEntry(context.Background(), bucketDir, versionsObjectPath, versionsEntry)
 	}); mkErr != nil {
 		return false, false, fmt.Errorf("persist repointed pointer: %w", mkErr)
 	}
@@ -2245,7 +2245,7 @@ func (s3a *S3ApiServer) updateLatestVersionAfterDeletion(ctx context.Context, bu
 			glog.V(2).Infof("updateLatestVersionAfterDeletion: new latest version for %s/%s is %s (deleteMarker=%v)", bucket, object, latestVersionId, latestIsDeleteMarker)
 		}
 		if err := retryFilerOp(ctx, "updateLatestVersionAfterDeletion.mkFile", func() error {
-			return s3a.storeVersionsEntry(bucketDir, versionsObjectPath, versionsEntry)
+			return s3a.storeVersionsEntry(context.Background(), bucketDir, versionsObjectPath, versionsEntry)
 		}); err != nil {
 			return fmt.Errorf("failed to update .versions directory metadata: %w", err)
 		}
@@ -2973,8 +2973,8 @@ func latestVersionMoved(read, live *filer_pb.Entry) bool {
 
 // storeVersionsEntry writes back the .versions entry a caller read and changed. An
 // object stored at that path keeps its body.
-func (s3a *S3ApiServer) storeVersionsEntry(bucketDir, versionsObjectPath string, versionsEntry *filer_pb.Entry) error {
-	return s3a.mkFile(context.Background(), bucketDir, versionsObjectPath, versionsEntry.Chunks, func(updatedEntry *filer_pb.Entry) {
+func (s3a *S3ApiServer) storeVersionsEntry(ctx context.Context, bucketDir, versionsObjectPath string, versionsEntry *filer_pb.Entry) error {
+	return s3a.mkFile(ctx, bucketDir, versionsObjectPath, versionsEntry.Chunks, func(updatedEntry *filer_pb.Entry) {
 		updatedEntry.IsDirectory = true
 		updatedEntry.Extended = versionsEntry.Extended
 		updatedEntry.Attributes = versionsEntry.Attributes

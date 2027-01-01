@@ -595,7 +595,7 @@ func (s3a *S3ApiServer) renameKeyHoldingNestedKeys(ctx context.Context, bucket, 
 	}); err != nil {
 		glog.Errorf("RenameObject %s: write %s: %v", bucket, dstObject, err)
 		// Any other failure can follow a stored destination, which holds the copies.
-		if mountCreateRefused(err) || errors.Is(err, errFilerConnNotReady) {
+		if mountCreateRefused(err) || errors.Is(err, errFilerConnNotReady) || errors.Is(err, filer_pb.ErrBucketDeleted) {
 			s3a.deleteOrphanedChunks(context.Background(), copyOwnedChunks(srcEntry.GetChunks(), chunks, entryChunks))
 		}
 		return filerErrorToS3Error(err)

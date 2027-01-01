@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -76,7 +77,10 @@ func (c bucketRequiredConn) Invoke(ctx context.Context, method string, args, rep
 		ctx = filer_pb.WithBucketInode(ctx, bucket.inode)
 	}
 	err := c.ClientConnInterface.Invoke(ctx, method, args, reply, opts...)
-	if answer, ok := reply.(interface{ GetErrorCode() filer_pb.FilerError }); bucket != nil && ok && err == nil && answer.GetErrorCode() == filer_pb.FilerError_BUCKET_DELETED {
+	answer, ok := reply.(interface{ GetErrorCode() filer_pb.FilerError })
+	refused := err == nil && ok && answer.GetErrorCode() == filer_pb.FilerError_BUCKET_DELETED ||
+		err != nil && strings.Contains(err.Error(), filer_pb.ErrBucketDeleted.Error()) // of a rename
+	if bucket != nil && refused {
 		bucket.s3a.rereadBucket(bucket.name, 0)
 	}
 	return err
