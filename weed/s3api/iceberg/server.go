@@ -290,6 +290,9 @@ func (s *Server) authEnabled() bool {
 func (s *Server) Auth(handler http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		r = r.WithContext(s3tables.WithCaller(r.Context(), r))
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, s3tables.MaxRequestBodySize)
+		}
 		// A request carrying a Bearer token is an Iceberg REST client. When
 		// the token is invalid or expired, answer 401 immediately so clients
 		// (Iceberg Java OAuth2Manager, pyiceberg) refresh their token and

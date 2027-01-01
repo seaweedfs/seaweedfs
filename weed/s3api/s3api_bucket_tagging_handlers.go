@@ -3,7 +3,6 @@ package s3api
 import (
 	"bytes"
 	"encoding/xml"
-	"io"
 	"net/http"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -60,13 +59,13 @@ func (s3a *S3ApiServer) PutBucketTaggingHandler(w http.ResponseWriter, r *http.R
 
 	// Parse tagging configuration from request body
 	tagging := &Tagging{}
-	input, err := io.ReadAll(io.LimitReader(r.Body, r.ContentLength))
+	input, err := readRequestBody(r, maxCreateBucketConfigurationSize)
 	if err != nil {
 		glog.Errorf("PutBucketTagging read input %s: %v", r.URL, err)
-		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+		s3err.WriteErrorResponse(w, r, requestBodyErrorCode(err, s3err.ErrInternalError))
 		return
 	}
-	if err = xml.Unmarshal(input, tagging); err != nil {
+	if err = unmarshalXML(input, tagging); err != nil {
 		glog.Errorf("PutBucketTagging Unmarshal %s: %v", r.URL, err)
 		s3err.WriteErrorResponse(w, r, s3err.ErrMalformedXML)
 		return
@@ -122,7 +121,7 @@ func newBucketTags(r *http.Request) (map[string]string, s3err.ErrorCode) {
 		XMLName xml.Name `xml:"CreateBucketConfiguration"`
 		Tags    TagSet   `xml:"Tags"`
 	}
-	dec := xml.NewDecoder(bytes.NewReader(body))
+	dec := newXMLDecoder(body, maxBucketTags)
 	if err := dec.Decode(&config); err != nil || !xmlEndsCleanly(dec) {
 		glog.Errorf("CreateBucket Unmarshal %s: %v", r.URL, err)
 		return nil, s3err.ErrMalformedXML

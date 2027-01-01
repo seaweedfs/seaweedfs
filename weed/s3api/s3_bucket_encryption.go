@@ -4,7 +4,6 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 
@@ -112,16 +111,16 @@ func (s3a *S3ApiServer) PutBucketEncryptionHandler(w http.ResponseWriter, r *htt
 	bucket, _ := s3_constants.GetBucketAndObject(r)
 
 	// Read and parse the request body
-	body, err := io.ReadAll(r.Body)
+	body, err := readRequestBody(r, putBucketMiscConfigMaxBodyBytes)
 	if err != nil {
 		glog.Errorf("Failed to read request body: %v", err)
-		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
+		s3err.WriteErrorResponse(w, r, requestBodyErrorCode(err, s3err.ErrInvalidRequest))
 		return
 	}
 	defer r.Body.Close()
 
 	var xmlConfig ServerSideEncryptionConfiguration
-	if err := xml.Unmarshal(body, &xmlConfig); err != nil {
+	if err := unmarshalXML(body, &xmlConfig); err != nil {
 		glog.Errorf("Failed to parse bucket encryption configuration: %v", err)
 		s3err.WriteErrorResponse(w, r, s3err.ErrMalformedXML)
 		return
