@@ -90,6 +90,14 @@ type Filer struct {
 	// and whether this filer has its lease.
 	FindBucketOwner func(util.FullPath) (owner pb.ServerAddress, leased bool)
 
+	// ClaimBucketName is called before a bucket is made, and fails with
+	// ErrBucketNameTaken if another filer group has its name.
+	ClaimBucketName func(ctx context.Context, bucket string) error
+	// HoldBucketName is called before a bucket is deleted. release gives the name
+	// back, unless the bucket was made again meanwhile.
+	HoldBucketName func(ctx context.Context, bucket string) (release func(context.Context))
+	knownBuckets   sync.Map // names of buckets that were seen
+
 	// HoldDeletions takes over the deletion of chunks that a bucket had, and
 	// calls DeleteFileIds once no filer can list them any more. False leaves
 	// them to the caller.
@@ -836,6 +844,9 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 		f.stampEntryCommitTsNs(entry)
 		stamped = true
 
+		if err := f.claimNewBucket(ctx, entry); err != nil {
+			return err
+		}
 		glog.V(4).InfofCtx(ctx, "InsertEntry %s: new entry: %v", entry.FullPath, entry.Name())
 		// A lookup that read the store and found the path empty answers what the
 		// write otherwise reads it for: the hard link the name leaves behind. An
@@ -1091,6 +1102,12 @@ func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, di
 			// Created since the lookup above: take it as found.
 			return f.ensureParentDirectoryEntry(ctx, entry, dirParts, level, isFromOtherCluster)
 		}
+		if f.IsBucket(dirEntry) {
+			if err := f.claimNewBucket(ctx, dirEntry); err != nil {
+				unlock()
+				return err
+			}
+		}
 		f.stampEntryCommitTsNs(dirEntry)
 		mkdirErr := f.Store.InsertEntry(ctx, dirEntry)
 		unlock()
@@ -1133,6 +1150,11 @@ func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, di
 		// a mount shows the directory as a regular file.
 		dirEntry.Attr.Mode = os.ModeDir | dirEntry.Attr.Mode&restorableModeBits | 0111
 		dirEntry.Attr.SymlinkTarget = ""
+		if f.IsBucket(dirEntry) {
+			if err := f.claimNewBucket(ctx, dirEntry); err != nil {
+				return err
+			}
+		}
 		// Expiring the entry now deletes the directory row and strands the keys under
 		// it, so the prefix object gives up its lazy TTL. The lifecycle worker still
 		// expires it, through the delete that leaves the directory behind.

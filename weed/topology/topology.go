@@ -72,6 +72,7 @@ type Topology struct {
 	Configuration *Configuration
 
 	BucketShards BucketShards
+	BucketNames  BucketNames
 
 	RaftServer           raft.Server
 	RaftServerAccessLock sync.RWMutex

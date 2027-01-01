@@ -15,6 +15,7 @@ var ungatedMasterRPCs = map[string]string{
 	"Assign":                 "filers, gateways and clients assign file ids",
 	"StreamAssign":           "filers assign file ids over a stream",
 	"LookupVolume":           "every reader resolves volume locations",
+	"ListBucketNames":        "read-only, filers look up which filer group has a bucket name",
 	"LookupBucketShard":      "filers and the other masters look up the owner of a bucket",
 	"LookupEcVolume":         "every reader resolves EC shard locations",
 	"VacuumVolume":           "filer remote-cache eviction vacuums the volumes it emptied",

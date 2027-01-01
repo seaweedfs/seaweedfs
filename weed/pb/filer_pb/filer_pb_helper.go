@@ -401,6 +401,7 @@ var (
 	ErrTtlNotAllowed       = errors.New("ttl not allowed")
 	ErrLockNotHeld         = errors.New("lock not held")
 	ErrStoreNotShared      = errors.New("store not shared")
+	ErrBucketNameTaken     = errors.New("bucket name is taken")
 )
 
 // NotWriteOwnerReason marks a routed write refused by a filer whose own ring
@@ -449,6 +450,8 @@ func FilerErrorToSentinel(code FilerError) error {
 		return ErrLockNotHeld
 	case FilerError_STORE_NOT_SHARED:
 		return ErrStoreNotShared
+	case FilerError_BUCKET_NAME_TAKEN:
+		return ErrBucketNameTaken
 	default:
 		return nil
 	}

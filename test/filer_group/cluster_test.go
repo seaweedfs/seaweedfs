@@ -56,6 +56,7 @@ type cluster struct {
 	ports        map[string]int
 	master       string
 	masterServer *process
+	masterArgs   []string
 	servers      []*server
 }
 
@@ -81,9 +82,9 @@ func startCluster(t *testing.T, masterEnv []string, groups ...string) *cluster {
 	require.NoError(t, err)
 
 	c.master = c.address("master")
-	c.masterServer = c.start("master", "config", c.env, "master", "-ip=127.0.0.1", "-ip.bind=127.0.0.1", c.port("master"), "-mdir="+filepath.Join(c.dir, "master"),
-		"-peers=none", "-volumeSizeLimitMB=32", "-telemetry=false")
-	require.True(t, testutil.WaitForPort(c.ports["master"], time.Minute), c.logTail("master"))
+	c.masterArgs = []string{"master", "-ip=127.0.0.1", "-ip.bind=127.0.0.1", c.port("master"), "-mdir=" + filepath.Join(c.dir, "master"),
+		"-peers=none", "-volumeSizeLimitMB=32", "-telemetry=false"}
+	c.startMaster()
 	c.start("volume", "config", nil, "volume", "-ip=127.0.0.1", "-ip.bind=127.0.0.1", c.port("volume"), "-dir="+filepath.Join(c.dir, "volume"),
 		"-max=200", "-master="+c.master)
 
@@ -116,6 +117,20 @@ func startCluster(t *testing.T, masterEnv []string, groups ...string) *cluster {
 
 func (c *cluster) address(name string) string { return fmt.Sprint("127.0.0.1:", c.ports[name]) }
 func (c *cluster) port(name string) string    { return "-port=" + strconv.Itoa(c.ports[name]) }
+
+func (c *cluster) startMaster() {
+	c.masterServer = c.start("master", "config", c.env, c.masterArgs...)
+	c.t.Cleanup(func() { // the filers stop first, as they wait for a master
+		for _, s := range c.servers {
+			if s.process != nil {
+				s.process.stop()
+			}
+		}
+	})
+	for _, port := range []int{c.ports["master"], c.ports["master"] + testutil.GrpcPortOffset} {
+		require.True(c.t, testutil.WaitForPort(port, time.Minute), c.logTail("master"))
+	}
+}
 
 func (c *cluster) startServer(s *server) {
 	s.process = c.start(s.name, s.name+".config", nil, s.args...)

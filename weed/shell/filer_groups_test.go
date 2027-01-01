@@ -32,7 +32,8 @@ func TestRunsPerFilerGroup(t *testing.T) {
 		"volume.fsck -findMissingChunksInFiler=false":                           false,
 		"volume.fsck -findMissingChunksInFiler=0":                               false,
 		"volume.fsck -findMissingChunksInFiler=false -findMissingChunksInFiler": true,
-		"cluster.ps": false,
+		"cluster.ps":      false,
+		"s3.bucket.names": false,
 	} {
 		words := strings.Fields(line)
 		if got := RunsPerFilerGroup(words[0], words[1:]); got != want {

@@ -107,8 +107,7 @@ func TestFilerGroups(t *testing.T) {
 	c := startCluster(t, nil, "", "east", "east", "east", "west", "west", "west")
 
 	for _, group := range groups {
-		_, err := c.of(group)[0].s3.CreateBucket(context.Background(), &s3.CreateBucketInput{Bucket: aws.String(bucket)})
-		require.NoError(t, err)
+		c.makeSameBucket(c.of(group)[0], bucket)
 		put(t, c.of(group)[0], "cat.jpg", contentOf(group, "cat.jpg"))
 	}
 
