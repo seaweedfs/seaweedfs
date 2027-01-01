@@ -1333,13 +1333,17 @@ func onlyInQuery(r *http.Request, names ...string) bool {
 // requires every x-amz-* header present in the request to be covered by the
 // signature; without this check a presigned-URL holder can add unsigned headers
 // (ACL, tagging, storage class, user metadata, encryption options, object lock)
-// that the server still persists to object metadata.
+// that the server still persists to object metadata. Host has to be signed as well.
 func verifySignedHeadersCoverage(r *http.Request, signedHeaders []string, isPresigned bool) s3err.ErrorCode {
 	// The names are compared as extractSignedHeaders does, for what it took from the
 	// request is what is signed. strings.ToLower makes ASCII of some other letters.
 	signedSet := make(map[string]struct{}, len(signedHeaders))
 	for _, h := range signedHeaders {
 		signedSet[http.CanonicalHeaderKey(h)] = struct{}{}
+	}
+	if _, ok := signedSet["Host"]; !ok {
+		glog.V(2).Infof("reject %s %s: host not in SignedHeaders", r.Method, r.URL.Path)
+		return s3err.ErrUnsignedHeaders
 	}
 	var queryHeaders http.Header
 	if isPresigned && takesPresignedQueryHeaders(r) {

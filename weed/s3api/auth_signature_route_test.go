@@ -171,6 +171,53 @@ func TestPresignedS3RequestOnServiceRoute(t *testing.T) {
 	}
 }
 
+// signWithoutHost is signForRoute with a host that is not in SignedHeaders.
+func signWithoutHost(t *testing.T, method, path, service string, presigned bool) *http.Request {
+	t.Helper()
+	now := time.Now().UTC()
+	scope := getScope(now, "us-east-1", service)
+	r := httptest.NewRequest(method, "http://s3.test:8333"+path, nil)
+	r.Header.Set("X-Amz-Date", now.Format(iso8601Format))
+	signed, payload := http.Header{"x-amz-date": r.Header["X-Amz-Date"]}, emptySHA256
+	if presigned {
+		payload = unsignedPayload
+		r.URL.RawQuery = url.Values{
+			"X-Amz-Algorithm":     {signV4Algorithm},
+			"X-Amz-Credential":    {routingTestAccessKey + "/" + scope},
+			"X-Amz-Date":          r.Header["X-Amz-Date"],
+			"X-Amz-Expires":       {"600"},
+			"X-Amz-SignedHeaders": {"x-amz-date"},
+		}.Encode()
+	}
+	canonical := getCanonicalRequest(signed, payload, r.URL.RawQuery, path, method, strings.TrimSpace)
+	signature := getSignature(getSigningKey(routingTestSecretKey, now.Format(yyyymmdd), "us-east-1", service), getStringToSign(canonical, now, scope))
+	if presigned {
+		r.URL.RawQuery += "&X-Amz-Signature=" + signature
+	} else {
+		r.Header.Set("X-Amz-Content-Sha256", payload)
+		r.Header.Set("Authorization", signV4Algorithm+" Credential="+routingTestAccessKey+"/"+scope+", SignedHeaders=x-amz-date, Signature="+signature)
+	}
+	return r
+}
+
+func TestSignatureV4NeedsSignedHost(t *testing.T) {
+	s3a := setupDomainTestServer(t, "s3.test")
+	for _, tt := range []struct{ method, path, host, service string }{
+		{http.MethodGet, "/alpha/key", "s3.test:8333", "s3"},
+		{http.MethodGet, "/key", "alpha.s3.test:8333", "s3"},
+		{http.MethodGet, "/", "s3.test:8333", "s3"},
+		{http.MethodPost, "/", "s3.test:8333", "iam"},
+		{http.MethodGet, "/buckets", "s3.test:8333", "s3tables"},
+	} {
+		for _, presigned := range []bool{true, false} {
+			signed := signWithoutHost(t, tt.method, tt.path, tt.service, presigned)
+			require.Equal(t, s3err.ErrUnsignedHeaders,
+				verifyOnRoute(t, s3a.registerRouter, signatureOnly(s3a), tt.method, signed.URL.RequestURI(), tt.host, signed.Header),
+				"%s %s on %s for %s, presigned %v", tt.method, tt.path, tt.host, tt.service, presigned)
+		}
+	}
+}
+
 func TestS3ObjectSignatureOnCatalogRoute(t *testing.T) {
 	const path = "/v1/lake/namespaces/hr"
 	catalog := func(router *mux.Router) []*mux.Router {
