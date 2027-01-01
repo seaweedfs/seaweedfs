@@ -149,3 +149,34 @@ func TestLazyListingLeavesAnObjectThatIsAVersion(t *testing.T) {
 	require.Equal(t, "old", store.getEntry(string(mounted)).Remote.RemoteETag, "the null version does not follow another one")
 	require.NotNil(t, store.getEntry("/buckets/mybucket/dir/other"))
 }
+
+// A child that a failed read of the store left out is in the next listing, not
+// only in the one after the cache time.
+func TestLazyListingWithAFailedReadIsNotFresh(t *testing.T) {
+	const dir = util.FullPath("/buckets/mybucket/dir")
+	for name, failing := range map[string]util.FullPath{"of the versions": versionedKey + ".versions", "of the entry": versionedKey} {
+		t.Run(name, func(t *testing.T) {
+			stub := &stubRemoteClient{listDirFn: func(_ *remote_pb.RemoteStorageLocation, visitFn remote_storage.VisitFunc) error {
+				for _, child := range []string{"k", "other"} {
+					if err := visitFn("/dir", child, false, &filer_pb.RemoteEntry{RemoteMtime: 1800000000, RemoteSize: 22}); err != nil {
+						return err
+					}
+				}
+				return nil
+			}}
+			f, store := newMountedTestFiler(t, "stub_versions_list_fails", stub, 300)
+			putDirEntry(store, string(dir))
+			healthy := f.Store
+			f.Store = NewFilerStoreWrapper(&failingFindStore{stubFilerStore: store, path: failing})
+			f.maybeLazyListFromRemote(context.Background(), dir)
+			require.Nil(t, store.getEntry(string(versionedKey)))
+			require.NotNil(t, store.getEntry(string(dir.Child("other"))), "the other children are still listed")
+			require.NotContains(t, store.getEntry(string(dir)).Extended, xattrRemoteListingSyncedAt)
+
+			f.Store = healthy
+			f.maybeLazyListFromRemote(context.Background(), dir)
+			require.NotNil(t, store.getEntry(string(versionedKey)))
+			require.Contains(t, store.getEntry(string(dir)).Extended, xattrRemoteListingSyncedAt)
+		})
+	}
+}
