@@ -43,6 +43,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	weed_iam "github.com/seaweedfs/seaweedfs/weed/iam"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
+	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
 
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
@@ -573,6 +574,11 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 		claims["aws:userid"] = sessionInfo.ParentUser
 	} else {
 		delete(claims, "aws:userid")
+	}
+	// A federation token, or a session a user assumed for itself, has the user
+	// where others have a role. It has the tags the user has now.
+	if user := iam.lookupByIdentityName(utils.ExtractUserNameFromPrincipal(sessionInfo.RoleArn)); user != nil {
+		maps.Copy(claims, principalTags(user.Claims))
 	}
 
 	// Key the principal on the OIDC subject so a session resolves to the same

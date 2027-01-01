@@ -155,10 +155,36 @@ type Identity struct {
 	PolicyNames          []string               // Attached IAM policy names
 	PrincipalArn         string                 // ARN for IAM authorization (e.g., "arn:aws:iam::account-id:user/username")
 	Disabled             bool                   // User status: false = enabled (default), true = disabled
-	Claims               map[string]interface{} // JWT claims for policy substitution
+	Claims               map[string]interface{} // JWT claims, or the tags of an IAM user, for policy evaluation
 	IsStatic             bool                   // Whether identity was loaded from static config (immutable)
 	IdentityClaim        string                 // Authoritative OIDC identity claim for audit logging (preferred_username/email/sub); empty for non-federated sessions
 	Certificates         []*iam_pb.CertificateMatch
+}
+
+const principalTagPrefix = "aws:PrincipalTag/"
+
+// userTagClaims returns the tags of an IAM user as claims, the way a web
+// identity session has its tags.
+func userTagClaims(tags []*iam_pb.UserTag) map[string]interface{} {
+	if len(tags) == 0 {
+		return nil
+	}
+	claims := make(map[string]interface{}, len(tags))
+	for _, tag := range tags {
+		claims[principalTagPrefix+tag.Key] = tag.Value
+	}
+	return claims
+}
+
+// principalTags returns a copy of the claims that are tags of the principal.
+func principalTags(claims map[string]interface{}) map[string]interface{} {
+	tags := make(map[string]interface{})
+	for key, value := range claims {
+		if strings.HasPrefix(key, principalTagPrefix) {
+			tags[key] = value
+		}
+	}
+	return tags
 }
 
 func identityForServiceAccount(parent *Identity, sa *iam_pb.ServiceAccount, credential *Credential) *Identity {
@@ -972,6 +998,7 @@ func (iam *IdentityAccessManagement) ReplaceS3ApiConfiguration(config *iam_pb.S3
 			PrincipalArn: generatePrincipalArn(ident.Name),
 			Disabled:     ident.Disabled, // false (default) = enabled, true = disabled
 			PolicyNames:  ident.PolicyNames,
+			Claims:       userTagClaims(ident.Tags),
 			Certificates: ident.Certificates,
 		}
 		if ident.Name == AccountAnonymous.Id {
@@ -1195,6 +1222,7 @@ func (iam *IdentityAccessManagement) MergeS3ApiConfiguration(config *iam_pb.S3Ap
 			PrincipalArn: generatePrincipalArn(ident.Name),
 			Disabled:     ident.Disabled,
 			PolicyNames:  ident.PolicyNames,
+			Claims:       userTagClaims(ident.Tags),
 			Certificates: ident.Certificates,
 			// File identities are static; set it here so the published identity is
 			// never briefly observable as non-static (RemoveIdentity guards on it).
