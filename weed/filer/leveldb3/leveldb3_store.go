@@ -494,14 +494,16 @@ func (store *LevelDB3Store) DeleteFolderChildren(ctx context.Context, fullpath w
 		return fmt.Errorf("findDB %s : %v", fullpath, err)
 	}
 
-	if bucket != DEFAULT && shortPath == "/" {
+	isBucketRoot := bucket != DEFAULT && shortPath == "/"
+	if isBucketRoot && !store.InTransaction(ctx) {
 		store.dropDB(bucket)
 		return nil
 	}
 
 	// The filer does not walk a folder in /buckets, because the store drops a
-	// bucket whole. This one is no bucket to the store.
-	if parent, _ := fullpath.DirAndName(); bucket == DEFAULT && parent == "/buckets" {
+	// bucket whole. This one is no bucket to the store, or the transaction still
+	// uses its DB.
+	if parent, _ := fullpath.DirAndName(); isBucketRoot || bucket == DEFAULT && parent == "/buckets" {
 		if err := store.deleteBelowSubfolders(ctx, fullpath); err != nil {
 			return err
 		}

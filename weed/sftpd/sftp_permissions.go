@@ -101,8 +101,13 @@ func (fs *SftpServer) CheckFilePermission(path string, perm string) error {
 
 	// Handle symlinks by resolving them
 	if target := entry.Attributes.GetSymlinkTarget(); target != "" && !entry.IsDirectory {
+		link := entry
 		entry, err = fs.getEntry(target)
 		if err != nil {
+			// only who may use the link learns where it points
+			if denied := fs.checkEntryPermission(path, link, perm); denied != nil {
+				return denied
+			}
 			return fmt.Errorf("failed to get entry for resolved path %s: %w", target, err)
 		}
 	}

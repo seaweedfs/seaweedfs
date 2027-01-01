@@ -3,8 +3,8 @@
 // Covers INQUIRY VPD (0x00 / 0x80 / 0x83 non-ALUA) +
 // READ_CAPACITY(16) + READ(16) / WRITE(16).
 //
-// VPD 0xB0 / 0xB2 are NOT implemented (port plan §3.2); tests
-// that probe them confirm InvalidFieldInCDB.
+// VPD 0xB2 is NOT implemented (port plan §3.2); the test
+// that probes it confirms InvalidFieldInCDB.
 package iscsi_test
 
 import (
@@ -118,8 +118,8 @@ func TestT2Batch10_5_InquiryVPD00_ReturnsSupportedPagesList(t *testing.T) {
 	// (The QA A-tier Phase 3 test asserts this strictly too; this
 	// sw-side test pins the core shape.)
 	got := r.Data[4 : 4+pageListLen]
-	if !bytes.Equal(got, []byte{0x00, 0x80, 0x83}) {
-		t.Fatalf("advertised pages=%x want {0x00, 0x80, 0x83}", got)
+	if !bytes.Equal(got, []byte{0x00, 0x80, 0x83, 0xB0}) {
+		t.Fatalf("advertised pages=%x want {0x00, 0x80, 0x83, 0xB0}", got)
 	}
 }
 
@@ -210,18 +210,6 @@ func TestT2Batch10_5_InquiryVPD83_HasNAA6Designator(t *testing.T) {
 	naa := r.Data[8:16]
 	if naa[0]>>4 != 0x6 {
 		t.Fatalf("NAA high nibble=0x%x want 0x6", naa[0]>>4)
-	}
-}
-
-func TestT2Batch10_5_InquiryVPDB0_NotImplemented(t *testing.T) {
-	h := newHandlerForTest(t)
-	r := h.HandleCommand(context.Background(), inquiryVPDCDB(0xB0, 255), nil)
-	// Port plan §3.2: 0xB0 is explicitly NOT implemented.
-	if r.Status == iscsi.StatusGood {
-		t.Fatalf("VPD 0xB0 returned Good; port plan §3.2 says it must be rejected until durable backend lands")
-	}
-	if r.SenseKey != iscsi.SenseIllegalRequest {
-		t.Fatalf("sense key=0x%02x want IllegalRequest", r.SenseKey)
 	}
 }
 
