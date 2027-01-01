@@ -3,10 +3,12 @@
 package mount
 
 import (
+	"context"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/protobuf/proto"
@@ -110,6 +112,25 @@ func TestPeerChangeOfForgottenDirectoryFollowsItsRename(t *testing.T) {
 	again := wfs.inodeToPath.Lookup(util.FullPath("/moved"), 100, true, false, dir, true)
 	if attr := dirAttr(t, wfs, again); !movedSince(attr, before) {
 		t.Fatalf("the renamed directory shows mtime %d ctime %d, want the change at %d", attr.Mtime, attr.Ctime, before.Unix())
+	}
+}
+
+// The directory's stored times can be from a filer whose clock is ahead.
+func TestPeerChangeMovesDirectoryTimesOfAFilerClockAhead(t *testing.T) {
+	wfs, fake, dir := newDirTimesWFS(t)
+	wfs.option.NfsExport = true
+	filerNow := time.Now().Add(time.Hour)
+	entry, _ := storedDir(fake)
+	entry.Attributes.Mtime, entry.Attributes.Ctime = filerNow.Unix(), filerNow.Unix()
+	if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", entry), 2); err != nil {
+		t.Fatal(err)
+	}
+	changed := filerNow.Add(time.Second)
+	deliverPeerDelete(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: changed.UnixNano(), EventNotification: &filer_pb.EventNotification{
+		NewEntry: fileOfPeer(7, 200), Signatures: []int32{peerSignature},
+	}})
+	if attr := dirAttr(t, wfs, dir); !movedSince(attr, changed) {
+		t.Fatalf("the directory shows mtime %d ctime %d, want the change at %d", attr.Mtime, attr.Ctime, changed.Unix())
 	}
 }
 

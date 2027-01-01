@@ -971,8 +971,12 @@ func keepDirTime[K comparable](times map[K]time.Time, key K, t time.Time) {
 // or removed a name, by the event at tsNs. An NFS client keeps a listing until
 // the directory's times move, and the filer moves them for no such change. They
 // are not saved: every mount that exports the directory would write them.
-func (wfs *WFS) touchDirForPeer(dirPath util.FullPath) {
+func (wfs *WFS) touchDirForPeer(dirPath util.FullPath, tsNs int64) {
 	now := time.Now()
+	// The times to move past can be from the filer's clock, and that be ahead.
+	if at := time.Unix(0, tsNs); at.After(now) {
+		now = at
+	}
 	inodes := wfs.inodeToPath.InodesOf(dirPath)
 	for _, inode := range inodes {
 		wfs.setDirMtime(inode, now)

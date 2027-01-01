@@ -1481,7 +1481,7 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	parent, _ := invalidation.Path.DirAndName()
 	if wfs.option.NfsExport && !wfs.ownEvent(invalidation) && changesListing(invalidation) {
 		// Before the notify, so the kernel finds the new times when it asks again.
-		wfs.touchDirForPeer(util.FullPath(parent))
+		wfs.touchDirForPeer(util.FullPath(parent), invalidation.TsNs)
 	}
 	if invalidation.RenamedTo != "" {
 		wfs.movePeerDirTime(invalidation.Path, invalidation.RenamedTo)
