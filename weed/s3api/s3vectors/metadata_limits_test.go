@@ -323,15 +323,15 @@ func TestMetadataSizeCountsHTMLCharactersOnce(t *testing.T) {
 
 func TestQueryFilterLengthIsCheckedBeforeDecoding(t *testing.T) {
 	var req QueryVectorsRequest
-	long := `{"filter":{"$and":[` + strings.Repeat(`{"":0},`, 2*queryFilterMaxBytes/7) + `{}]}}`
+	long := `{"filter":{"$and":[` + strings.Repeat(`{"":0},`, 6*queryFilterMaxBytes/7) + `{}]}}`
 	if err := json.Unmarshal([]byte(long), &req); err == nil || !strings.Contains(err.Error(), "filter is longer") {
 		t.Errorf("long filter: %v", err)
 	}
 
-	// the most text that checkFilterConstraints takes, with every byte escaped
+	// the most text that checkFilterConstraints takes, with every character escaped
 	values := make([]string, queryFilterMaxConstraints)
 	for i := range values {
-		values[i] = `"` + strings.Repeat(`\"`, filterableStringMaxBytes) + `"`
+		values[i] = `"` + strings.Repeat(`\u0022`, filterableStringMaxBytes) + `"`
 	}
 	full := `{"filter":{"a":{"$in":[` + strings.Join(values, ",") + `]}}}`
 	if err := json.Unmarshal([]byte(full), &req); err != nil {

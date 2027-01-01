@@ -336,9 +336,9 @@ type QueryVector struct {
 type QueryFilter map[string]interface{}
 
 func (f *QueryFilter) UnmarshalJSON(data []byte) error {
-	// escaped text can be twice as long as queryFilterMaxBytes counts
-	if len(data) > 2*queryFilterMaxBytes {
-		return fmt.Errorf("filter is longer than %d bytes", 2*queryFilterMaxBytes)
+	// escaped text can be six times as long as queryFilterMaxBytes counts
+	if len(data) > 6*queryFilterMaxBytes {
+		return fmt.Errorf("filter is longer than %d bytes", 6*queryFilterMaxBytes)
 	}
 	var filter map[string]interface{}
 	if err := json.Unmarshal(data, &filter); err != nil {
