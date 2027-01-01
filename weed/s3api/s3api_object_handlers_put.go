@@ -3682,7 +3682,7 @@ func (s3a *S3ApiServer) lookupVolumeJwt(ctx context.Context, fileId string) secu
 	if s3a.masterClient == nil {
 		return ""
 	}
-	return operation.LookupJwt(ctx, s3a.masterClient.GetMaster(ctx), s3a.option.GrpcDialOption, fileId)
+	return operation.LookupJwt(ctx, s3a.masterClient.GetMaster(ctx), s3a.option.GrpcDialOption, fileId, false)
 }
 
 // orphanCleanupTimeout bounds a cleanup that runs after the answer, so one

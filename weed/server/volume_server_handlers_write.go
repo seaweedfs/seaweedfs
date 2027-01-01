@@ -60,12 +60,16 @@ func (vs *VolumeServer) replicaContentCrc32c(n *needle.Needle, contentCrc32c str
 // incoming JWT, so with a signing key every forward gets a fresh JWT for the
 // base file ID, which the request was already authorized for. Without a
 // signing key the incoming JWT passes through unchanged.
-func (vs *VolumeServer) replicaJwt(r *http.Request, vid, fid string, signingKey security.SigningKey) func() security.EncodedJwt {
+func (vs *VolumeServer) replicaJwt(r *http.Request, vid, fid string, isChunkManifest bool, signingKey security.SigningKey) func() security.EncodedJwt {
 	if len(signingKey) == 0 {
 		incoming := security.GetJwt(r)
 		return func() security.EncodedJwt { return incoming }
 	}
 	fileId := vid + "," + baseFid(fid)
+	genJwt := security.GenJwtForVolumeServer
+	if isChunkManifest {
+		genJwt = security.GenJwtForChunkManifest
+	}
 	return func() security.EncodedJwt {
 		// Minting unconditionally, rather than forwarding a still-valid incoming
 		// JWT, keeps a forward from carrying one that expires in flight. The cost
@@ -73,7 +77,7 @@ func (vs *VolumeServer) replicaJwt(r *http.Request, vid, fid string, signingKey 
 		// on this server, so a new write signing key must be present as
 		// previous_key (verify-only) on every volume server before any volume
 		// server makes the new key current.
-		return security.GenJwtForVolumeServer(signingKey, vs.guard.ExpiresAfterSec(), fileId)
+		return genJwt(signingKey, vs.guard.ExpiresAfterSec(), fileId)
 	}
 }
 
@@ -130,6 +134,7 @@ func (vs *VolumeServer) PostHandler(w http.ResponseWriter, r *http.Request) {
 	if !vs.checkUploadJwt(w, r, vid, fid, writeSigningKey, previousWriteSigningKey) {
 		return
 	}
+	authorizedAt := time.Now()
 
 	intake := vs.enterUploadIntake(ctx, r, volumeId)
 	defer intake.done()
@@ -156,6 +161,16 @@ func (vs *VolumeServer) PostHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if reqNeedle.IsChunkedManifest() {
+		signingKey, previousSigningKey, _ := vs.guard.ChunkManifestKeys()
+		// Reading the body can outlast the JWT.
+		if !security.AllowsChunkManifest(signingKey, security.GetJwt(r), vid+","+baseFid(fid), authorizedAt, previousSigningKey) {
+			stats.VolumeServerFileWriteFailures.Inc()
+			writeJsonError(w, r, http.StatusUnauthorized, errors.New("jwt does not allow a chunk manifest"))
+			return
+		}
+	}
+
 	// a version 1 record has no flag to tell that its data is compressed
 	if v := vs.store.GetVolume(volumeId); v != nil && v.Version() == needle.Version1 && reqNeedle.IsCompressed() {
 		if ne = reqNeedle.Decompress(vs.FixJpgOrientation, vs.fileSizeLimitBytes); ne != nil {
@@ -166,7 +181,7 @@ func (vs *VolumeServer) PostHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// use context.WithoutCancel to avoid context cancellation when the client connection is closed
-	isUnchanged, writeError := topology.ReplicatedWrite(context.WithoutCancel(ctx), vs.GetMaster, vs.grpcDialOption, vs.store, volumeId, reqNeedle, r, vs.replicaJwt(r, vid, fid, writeSigningKey), vs.replicaContentMd5(reqNeedle, contentMd5), vs.replicaContentCrc32c(reqNeedle, r.Header.Get(needle.ContentCrc32cHeader)))
+	isUnchanged, writeError := topology.ReplicatedWrite(context.WithoutCancel(ctx), vs.GetMaster, vs.grpcDialOption, vs.store, volumeId, reqNeedle, r, vs.replicaJwt(r, vid, fid, reqNeedle.IsChunkedManifest(), writeSigningKey), vs.replicaContentMd5(reqNeedle, contentMd5), vs.replicaContentCrc32c(reqNeedle, r.Header.Get(needle.ContentCrc32cHeader)))
 	if writeError != nil {
 		stats.VolumeServerFileWriteFailures.Inc()
 		writeJsonError(w, r, replicatedWriteFailure(w, writeError), writeError)

@@ -1074,6 +1074,7 @@ struct ReplicaJwt {
     signing_key: crate::security::SigningKey,
     expires_after_sec: i64,
     file_id: String,
+    chunk_manifest: bool,
 }
 
 /// `query` without its `removed` fields. Go decodes a name before it compares.
@@ -1389,9 +1390,13 @@ async fn forward_to_replicas(
             req_builder = req_builder.header(CONTENT_CRC32C_HEADER, crc);
         }
         if let Some(jwt) = replica_jwt {
-            let token =
-                crate::security::gen_jwt(&jwt.signing_key, jwt.expires_after_sec, &jwt.file_id)
-                    .map_err(|e| format!("sign replica jwt: {}", e))?;
+            let gen_jwt = if jwt.chunk_manifest {
+                crate::security::gen_chunk_manifest_jwt
+            } else {
+                crate::security::gen_jwt
+            };
+            let token = gen_jwt(&jwt.signing_key, jwt.expires_after_sec, &jwt.file_id)
+                .map_err(|e| format!("sign replica jwt: {}", e))?;
             req_builder = req_builder.bearer_auth(token);
         } else if let Some(auth) = headers.get(axum::http::header::AUTHORIZATION) {
             req_builder = req_builder.header(axum::http::header::AUTHORIZATION, auth);
@@ -4129,15 +4134,27 @@ async fn store_upload(
     // JWT check for writes
     let file_id = extract_file_id(&path);
     let token = extract_jwt(&headers, request.uri());
-    let (expired_jwt, replica_jwt) = {
+    let (expired_jwt, allows_chunk_manifest, replica_jwt) = {
         let guard = state.guard.read().unwrap();
+        let checked = guard.check_jwt_for_file(token.as_deref(), &file_id, true);
+        // Go's Guard.ChunkManifestKeys: with no write key the read key decides,
+        // since a read of the manifest also reads the chunks it lists.
+        let allows_chunk_manifest = if guard.signing_key.is_empty() {
+            matches!(
+                guard.check_jwt_for_file(token.as_deref(), &file_id, false),
+                Ok(true)
+            )
+        } else {
+            matches!(checked, Ok(true))
+        };
         let replica_jwt = (!guard.signing_key.is_empty()).then(|| ReplicaJwt {
             signing_key: guard.signing_key.clone(),
             expires_after_sec: guard.expires_after_sec,
             file_id: file_id.clone(),
+            chunk_manifest: allows_chunk_manifest,
         });
-        let expired_jwt = match guard.check_jwt_for_file(token.as_deref(), &file_id, true) {
-            Ok(()) => None,
+        let expired_jwt = match checked {
+            Ok(_) => None,
             Err(_) => Some(
                 is_multipart_form_data(&headers)
                     && token.as_deref().is_some_and(|token| {
@@ -4150,7 +4167,7 @@ async fn store_upload(
                     }),
             ),
         };
-        (expired_jwt, replica_jwt)
+        (expired_jwt, allows_chunk_manifest, replica_jwt)
     };
     if let Some(expired_jwt) = expired_jwt {
         let mut response =
@@ -4667,6 +4684,13 @@ async fn store_upload(
         form_value("cm").as_deref(),
         Some("1" | "t" | "T" | "TRUE" | "True" | "true")
     );
+    if is_chunk_manifest && !allows_chunk_manifest {
+        return write_failure(
+            StatusCode::UNAUTHORIZED,
+            "jwt does not allow a chunk manifest",
+            Some(&query),
+        );
+    }
 
     // Check file size limit (matches Go: "file over the limited %d bytes")
     if state.file_size_limit_bytes > 0 && body_data_raw.len() as i64 > state.file_size_limit_bytes {
@@ -7583,6 +7607,7 @@ pub(crate) mod tests {
                 signing_key: key.clone(),
                 expires_after_sec: 10,
                 file_id: "1,01ab".to_string(),
+                chunk_manifest: true,
             }),
             None,
             None,
@@ -7596,6 +7621,7 @@ pub(crate) mod tests {
         let claims = decode_jwt(&key, token, &[]).unwrap();
         assert_eq!(claims.fid.as_deref(), Some("1,01ab"));
         assert!(claims.exp.is_some());
+        assert!(claims.cm);
         assert_eq!(
             without_query_field("jwt=stale&%6Awt=x&ts=1&xjwt=y", "jwt"),
             "ts=1&xjwt=y"
@@ -15808,6 +15834,57 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(*queries.lock().unwrap(), [expected_query, expected_query]);
+    }
+
+    /// A JWT for one file id does not cover the file ids a manifest lists, on a
+    /// replica forward as well. With only a read key, that key decides.
+    #[tokio::test]
+    async fn http_chunk_manifest_upload_needs_its_own_jwt() {
+        use crate::security::{SigningKey, gen_chunk_manifest_jwt, gen_jwt};
+        use tower::ServiceExt;
+
+        let key = SigningKey(b"manifest-key".to_vec());
+        let fid = format!("1,{:x}{TEST_COOKIE:08x}", 0x6e7a_0c0au64);
+        let plain = gen_jwt(&key, 60, &fid).unwrap();
+        let manifest = gen_chunk_manifest_jwt(&key, 60, &fid).unwrap();
+        let other = gen_chunk_manifest_jwt(&key, 60, "1,0112345678").unwrap();
+        for write_key in [true, false] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let state = volume_test_state(&tmp);
+            {
+                let mut guard = state.guard.write().unwrap();
+                if write_key {
+                    guard.signing_key = key.clone();
+                } else {
+                    guard.read_signing_key = key.clone();
+                }
+            }
+            for (query, token, allowed) in [
+                ("cm=true", &plain, false),
+                ("cm=1&type=replicate", &plain, false),
+                ("cm=true", &other, false),
+                ("cm=true", &manifest, true),
+                ("cm=false", &plain, true),
+            ] {
+                let response = super::super::volume_server::build_admin_router(state.clone())
+                    .oneshot(
+                        Request::builder()
+                            .method(Method::PUT)
+                            .uri(format!("/{fid}?{query}"))
+                            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                            .body(Body::from(r#"{"chunks":[{"fid":"1,0200005678"}]}"#))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = response.status();
+                if allowed {
+                    assert!(status.is_success(), "{write_key} {query}: {status}");
+                } else {
+                    assert_eq!(status, StatusCode::UNAUTHORIZED, "{write_key} {query}");
+                }
+            }
+        }
     }
 
     /// A query jwt this server did not read stays in the forward rather than

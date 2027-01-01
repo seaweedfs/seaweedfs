@@ -485,7 +485,7 @@ func TestReplicaForwardJwtOutlivesIncomingJwt(t *testing.T) {
 	incoming.Header.Set("Authorization", "Bearer "+expirySignedToken(t, key, "1,01637037d6", time.Now().Add(-time.Minute)))
 	require.False(t, vs.maybeCheckJwtAuthorization(incoming, "1", "01637037d6_1", true), "incoming token must be expired")
 
-	forwarded := vs.replicaJwt(incoming, "1", "01637037d6_1", key)()
+	forwarded := vs.replicaJwt(incoming, "1", "01637037d6_1", false, key)()
 
 	replicaRequest := httptest.NewRequest(http.MethodPost, "/1,01637037d6_1?type=replicate", nil)
 	replicaRequest.Header.Set("Authorization", "Bearer "+string(forwarded))
@@ -498,7 +498,7 @@ func TestReplicaForwardJwtWithoutSigningKey(t *testing.T) {
 	vs := &VolumeServer{guard: security.NewGuard(nil, "", 0, "", 0, "", "")}
 	incoming := httptest.NewRequest(http.MethodPost, "/1,01637037d6", nil)
 	incoming.Header.Set("Authorization", "Bearer incoming-token")
-	require.Equal(t, security.EncodedJwt("incoming-token"), vs.replicaJwt(incoming, "1", "01637037d6", nil)())
+	require.Equal(t, security.EncodedJwt("incoming-token"), vs.replicaJwt(incoming, "1", "01637037d6", false, nil)())
 }
 
 type delayedBody struct {
