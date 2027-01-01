@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"bytes"
 	"encoding/json"
 	"encoding/xml"
 	"net/http"
@@ -21,6 +22,9 @@ import (
 // maxAclGrants is how many grants S3 allows in an ACL. A stored ACL is read
 // for every request of its bucket or object, also for anonymous ones.
 const maxAclGrants = 100
+
+// maxAclBodyBytes has room for maxAclGrants grants with all their fields.
+const maxAclBodyBytes = 64 << 10
 
 type AccountManager interface {
 	GetAccountNameById(canonicalId string) string
@@ -59,8 +63,12 @@ func ExtractAcl(r *http.Request, accountManager AccountManager, ownership, bucke
 			return nil, s3err.ErrUnexpectedContent
 		}
 
+		body, err := readRequestBody(r, maxAclBodyBytes)
+		if err != nil {
+			return nil, requestBodyErrorCode(err, s3err.ErrInvalidRequest)
+		}
 		var acp s3.AccessControlPolicy
-		err := xmlutil.UnmarshalXML(&acp, xml.NewDecoder(r.Body), "")
+		err = xmlutil.UnmarshalXML(&acp, xml.NewDecoder(bytes.NewReader(body)), "")
 		if err != nil || acp.Owner == nil || acp.Owner.ID == nil {
 			return nil, s3err.ErrInvalidRequest
 		}
@@ -259,7 +267,8 @@ func ParseCannedAclHeader(bucketOwnership, bucketOwnerId, accountId, cannedAcl s
 	return
 }
 
-// ValidateAndTransferGrants validate grant & transfer Email-Grant to Id-Grant
+// ValidateAndTransferGrants validate grant & transfer Email-Grant to Id-Grant.
+// Of a grantee it keeps what was validated, not a DisplayName of any length.
 func ValidateAndTransferGrants(accountManager AccountManager, grants []*s3.Grant) ([]*s3.Grant, s3err.ErrorCode) {
 	if len(grants) > maxAclGrants {
 		glog.Warningf("invalid acl! %d grants, more than %d", len(grants), maxAclGrants)
@@ -284,7 +293,10 @@ func ValidateAndTransferGrants(accountManager AccountManager, grants []*s3.Grant
 				glog.Warningf("invalid group grantee! group name[%s] is not valid", *grantee.URI)
 				return nil, s3err.ErrInvalidRequest
 			}
-			result = append(result, grant)
+			result = append(result, &s3.Grant{
+				Grantee:    &s3.Grantee{Type: grantee.Type, URI: grantee.URI},
+				Permission: grant.Permission,
+			})
 		case s3_constants.GrantTypeCanonicalUser:
 			if grantee.ID == nil {
 				glog.Warning("invalid canonical grantee! account id is nil")
@@ -295,7 +307,10 @@ func ValidateAndTransferGrants(accountManager AccountManager, grants []*s3.Grant
 				glog.Warningf("invalid canonical grantee! account id[%s] is not exists", *grantee.ID)
 				return nil, s3err.ErrInvalidRequest
 			}
-			result = append(result, grant)
+			result = append(result, &s3.Grant{
+				Grantee:    &s3.Grantee{Type: grantee.Type, ID: grantee.ID},
+				Permission: grant.Permission,
+			})
 		case s3_constants.GrantTypeAmazonCustomerByEmail:
 			if grantee.EmailAddress == nil {
 				glog.Warning("invalid email grantee! email address is nil")

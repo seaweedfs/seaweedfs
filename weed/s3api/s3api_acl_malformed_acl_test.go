@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
@@ -73,4 +74,21 @@ func TestAclHasAtMost100Grants(t *testing.T) {
 			require.Equal(t, s3err.ErrMalformedACL, code)
 		})
 	}
+}
+
+func TestAclBodyKeepsOnlyTheValidatedFields(t *testing.T) {
+	withFields := func(length int) string {
+		long := strings.Repeat("&gt;", length)
+		return strings.Replace(aclRequestBody("<Permission>READ</Permission>"), "</Grantee>",
+			"<DisplayName>"+long+"</DisplayName><EmailAddress>"+long+"</EmailAddress><URI>"+long+"</URI></Grantee>", 1)
+	}
+	grants, code := extractAclFromBody(withFields(1000))
+	require.Equal(t, s3err.ErrNone, code)
+	require.Equal(t, []*s3.Grant{{
+		Grantee:    &s3.Grantee{Type: &s3_constants.GrantTypeCanonicalUser, ID: aws.String("alice")},
+		Permission: &s3_constants.PermissionRead,
+	}}, grants)
+
+	_, code = extractAclFromBody(withFields(maxAclBodyBytes))
+	require.Equal(t, s3err.ErrEntityTooLarge, code)
 }
