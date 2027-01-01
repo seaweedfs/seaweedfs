@@ -1237,6 +1237,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 			if completionState.entityWithTtl {
 				entry.Extended[s3_constants.SeaweedFSExpiresS3] = []byte("true")
 			}
+			s3a.markNotVersion(*input.Key, entry)
 			completedEntry = entry
 		}, removal, cond, "", nil)
 		if err != nil {

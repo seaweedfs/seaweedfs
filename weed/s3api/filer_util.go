@@ -312,7 +312,9 @@ func clearDirectoryMarkerMetadata(entry *filer_pb.Entry) {
 			// The path is a plain directory again, not a key of its own.
 			continue
 		}
-		if strings.HasPrefix(lowerKey, "xattr-") || strings.HasPrefix(lowerKey, s3_constants.SeaweedFSInternalPrefix) {
+		if strings.HasPrefix(lowerKey, "xattr-") || strings.HasPrefix(lowerKey, s3_constants.SeaweedFSInternalPrefix) ||
+			// The directory of the key "k.versions" also keeps the pointer to the latest version of "k".
+			strings.HasPrefix(k, s3_constants.ExtLatestVersionPrefix) || k == s3_constants.ExtNullVersionIsLatestKey {
 			filtered[k] = v
 		}
 	}
