@@ -23,6 +23,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/grace"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/seaweedfs/seaweedfs/weed/util/request_id"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
@@ -105,6 +106,11 @@ func NewIamApiServerWithStore(router *mux.Router, option *IamServerOption, expli
 	// S3 servers trust what this server stores, and may have identities from a
 	// config file that it does not know of: no identity here is not "allow all".
 	iam.EnableAuthEnforcement()
+	iam.LoadTrustedProxies(util.GetViper())
+	grace.OnReload(func() {
+		util.LoadConfiguration("security", false)
+		iam.LoadTrustedProxies(util.GetViper())
+	})
 	configure.credentialManager = iam.GetCredentialManager()
 
 	iamApiServer = &IamApiServer{

@@ -4286,6 +4286,14 @@ func (iam *IdentityAccessManagement) SetTrustedProxies(tp *policy_engine.Trusted
 	iam.m.Unlock()
 }
 
+// LoadTrustedProxies sets the trusted proxies of [s3.trusted_proxies] in the security config, and
+// returns them.
+func (iam *IdentityAccessManagement) LoadTrustedProxies(v util.Configuration) *policy_engine.TrustedProxies {
+	tp := policy_engine.NewTrustedProxies(util.StringSplit(v.GetString("s3.trusted_proxies.white_list"), ","))
+	iam.SetTrustedProxies(tp)
+	return tp
+}
+
 // rebuildIAMPolicyEngineLocked rebuilds the entire IAM policy engine cache
 // from the current policies map, after it put the config files' policies there.
 // Must be called with iam.m held.
