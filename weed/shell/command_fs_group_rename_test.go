@@ -26,6 +26,20 @@ func (s *kvFilerServer) KvPut(_ context.Context, req *filer_pb.KvPutRequest) (*f
 	return &filer_pb.KvPutResponse{}, nil
 }
 
+func (s *kvFilerServer) KvGet(_ context.Context, req *filer_pb.KvGetRequest) (*filer_pb.KvGetResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return &filer_pb.KvGetResponse{Value: []byte(s.kv[string(req.Key)])}, nil
+}
+
+func (s *kvFilerServer) names(t *testing.T) filer.FilerGroupNames {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	names, err := filer.ParseFilerGroupNames([]byte(s.kv[filer.FilerStoreGroupNames]))
+	require.NoError(t, err)
+	return names
+}
+
 func (s *kvFilerServer) group() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -55,7 +69,11 @@ func TestFsGroupRename(t *testing.T) {
 	require.Equal(t, `"east"`, unnamed.group())
 	require.NoError(t, run("-to=", "-apply"))
 	require.Equal(t, `""`, unnamed.group())
+	former := unnamed.names(t).Former
+	require.Len(t, former, 1, "no filer started as east")
+	require.Equal(t, "", former[0].FilerGroup)
 	require.NoError(t, run("-to=west", "-join", "-apply"))
 	require.Equal(t, `"west"`, unnamed.group())
 	require.Empty(t, west.group(), "a filer of another group is left alone")
+	require.Empty(t, west.names(t).Former)
 }

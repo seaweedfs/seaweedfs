@@ -771,6 +771,7 @@ func (s3a *S3ApiServer) authorizeBatchDelete(r *http.Request, identity *Identity
 	if denial == s3err.ErrNone {
 		return s3err.ErrNone
 	}
+	r = objectKeyPolicyRequest(r, r.Method, bucket, "", "")
 	for _, object := range objects {
 		key := s3_constants.NormalizeObjectKey(object.Key)
 		if key == "" || validateDeleteObjectIdentifier(object) != s3err.ErrNone {
