@@ -162,13 +162,17 @@ func finishDeletesOfDecodedVolume(grpcDialOption grpc.DialOption, target pb.Serv
 		if err == nil {
 			return
 		}
+		var notMounted []error
 		for location, si := range nodeToShardsInfo {
 			// A server whose unmount failed may have unmounted some. Without an
 			// answer it still has them, or loads them when it starts.
 			if mountErr := MountEcShards(grpcDialOption, collection, vid, location, si.Ids()); mountErr != nil && slices.Contains(unmounted, location) {
-				err = fmt.Errorf("%w; the decoded volume on %s is kept, as ec shards %v on %s were not mounted again: %v", err, target, si.Ids(), location, mountErr)
-				return
+				notMounted = append(notMounted, fmt.Errorf("ec shards %v on %s: %w", si.Ids(), location, mountErr))
 			}
+		}
+		if len(notMounted) > 0 {
+			err = fmt.Errorf("%w; the decoded volume on %s is kept, as these were not mounted again: %w", err, target, errors.Join(notMounted...))
+			return
 		}
 		if deleteErr := volume_move.NewMover(grpcDialOption).DeleteVolume(context.Background(), vid, target, false, false, true); deleteErr != nil {
 			err = fmt.Errorf("%w; delete the decoded volume on %s before the next ec.decode: %v", err, target, deleteErr)
@@ -237,6 +241,7 @@ func deleteJournaledNeedles(grpcDialOption grpc.DialOption, server pb.ServerAddr
 				FileIds:          batch,
 				SkipCookieCheck:  true, // a journal has no cookies
 				SkipReplicaCheck: true, // the caller sees to every copy
+				Fsync:            true, // the journals are deleted next
 			})
 			if err != nil {
 				return err

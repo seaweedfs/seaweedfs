@@ -2,13 +2,16 @@ package ec
 
 import (
 	"context"
+	"maps"
 	"net"
 	"slices"
 	"sync"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
+	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"google.golang.org/grpc"
@@ -27,6 +30,8 @@ type decodingVolumeServer struct {
 	deleted []string // in the decoded volume
 	purged  bool
 
+	failMounts    bool
+	failJournal   bool
 	failUnmounts  int // how many unmounts fail, after taking the shards down
 	volumeDeleted bool
 }
@@ -34,6 +39,9 @@ type decodingVolumeServer struct {
 func (s *decodingVolumeServer) CopyFile(_ *volume_server_pb.CopyFileRequest, stream volume_server_pb.VolumeServer_CopyFileServer) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.failJournal {
+		return status.Error(codes.Unavailable, "no journal")
+	}
 	content := make([]byte, len(s.journal)*types.NeedleIdSize)
 	for i, id := range s.journal {
 		types.NeedleIdToBytes(content[i*types.NeedleIdSize:], id)
@@ -73,6 +81,9 @@ func (s *decodingVolumeServer) VolumeEcShardsUnmount(context.Context, *volume_se
 func (s *decodingVolumeServer) VolumeEcShardsMount(context.Context, *volume_server_pb.VolumeEcShardsMountRequest) (*volume_server_pb.VolumeEcShardsMountResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.failMounts {
+		return nil, status.Error(codes.Unavailable, "no mount")
+	}
 	s.mounted = true
 	return &volume_server_pb.VolumeEcShardsMountResponse{}, nil
 }
@@ -87,7 +98,7 @@ func (s *decodingVolumeServer) VolumeDelete(context.Context, *volume_server_pb.V
 func (s *decodingVolumeServer) BatchDelete(_ context.Context, req *volume_server_pb.BatchDeleteRequest) (*volume_server_pb.BatchDeleteResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.purged {
+	if !s.purged && req.Fsync { // the journals go next
 		s.deleted = append(s.deleted, req.FileIds...)
 	}
 	return &volume_server_pb.BatchDeleteResponse{}, nil
@@ -157,5 +168,27 @@ func TestEcDecodeKeepsTheShardsWhenOneIsNotUnmounted(t *testing.T) {
 	}
 	if !server.purged || len(server.deleted) == 0 {
 		t.Errorf("repeated: shards deleted %v, deletes carried over %v", server.purged, server.deleted)
+	}
+}
+
+// One server that cannot mount its shards again does not keep the others from it.
+func TestEcDecodeMountsTheShardsOfTheOtherServersAgain(t *testing.T) {
+	servers := []*decodingVolumeServer{{mounted: true, failJournal: true}, {mounted: true, failMounts: true}, {mounted: true}}
+	holders := make(map[pb.ServerAddress]*erasure_coding.ShardsInfo)
+	var env *Env
+	for _, server := range servers {
+		var topology *master_pb.TopologyInfo
+		env, topology = startDecodingVolumeServer(t, server)
+		shards, _ := collectEcNodeShardsInfo(topology, 5)
+		maps.Copy(holders, shards)
+	}
+	for range 10 { // the servers are in a map
+		servers[0].mounted, servers[2].mounted = true, true
+		if err := finishDeletesOfDecodedVolume(env.GrpcDialOption, "127.0.0.1:1.1", holders, "", 5); err == nil {
+			t.Fatal("no error")
+		}
+		if !servers[0].mounted || !servers[2].mounted || servers[1].mounted {
+			t.Fatalf("mounted again: %v, %v, want both", servers[0].mounted, servers[2].mounted)
+		}
 	}
 }
