@@ -56,6 +56,7 @@ func TestS3HandlerRoutesVectorsByVerifiedCredential(t *testing.T) {
 		if tc.auth != "" {
 			r.Header.Set("Authorization", tc.auth)
 		}
+		served = ""
 		handler.ServeHTTP(httptest.NewRecorder(), r)
 		assert.Equal(t, tc.want, served, "%q %q", tc.query, tc.auth)
 	}
