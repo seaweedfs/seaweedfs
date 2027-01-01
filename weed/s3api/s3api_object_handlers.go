@@ -2048,7 +2048,7 @@ func (s3a *S3ApiServer) streamDecryptedRangeFromChunks(ctx context.Context, w io
 		if targetOffset < chunkView.ViewOffset {
 			gap := chunkView.ViewOffset - targetOffset
 			glog.V(4).Infof("Writing %d zero bytes for gap [%d,%d)", gap, targetOffset, chunkView.ViewOffset)
-			if err := writeZeroBytes(w, gap); err != nil {
+			if err := writeZeroBytes(ctx, w, gap); err != nil {
 				return totalWritten, fmt.Errorf("failed to write zero padding: %w", err)
 			}
 			totalWritten += gap
@@ -2116,7 +2116,7 @@ func (s3a *S3ApiServer) streamDecryptedRangeFromChunks(ctx context.Context, w io
 	remaining := size - totalWritten
 	if remaining > 0 {
 		glog.V(4).Infof("Writing %d trailing zero bytes", remaining)
-		if err := writeZeroBytes(w, remaining); err != nil {
+		if err := writeZeroBytes(ctx, w, remaining); err != nil {
 			return totalWritten, fmt.Errorf("failed to write trailing zeros: %w", err)
 		}
 		totalWritten += remaining
@@ -2126,9 +2126,13 @@ func (s3a *S3ApiServer) streamDecryptedRangeFromChunks(ctx context.Context, w io
 	return totalWritten, nil
 }
 
-// writeZeroBytes writes n zero bytes to writer using the package-level zero buffer
-func writeZeroBytes(w io.Writer, n int64) error {
+// writeZeroBytes writes n zero bytes to writer using the package-level zero buffer,
+// until ctx ends.
+func writeZeroBytes(ctx context.Context, w io.Writer, n int64) error {
 	for n > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		toWrite := min(n, int64(len(zeroBuf)))
 		written, err := w.Write(zeroBuf[:toWrite])
 		if err != nil {
