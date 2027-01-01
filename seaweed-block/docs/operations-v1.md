@@ -657,7 +657,8 @@ connection, and kubelet restarts the container on that same mount, where it
 fails each time. With the chart's `csiNode.deleteDeadFilesystemPods: true` the
 CSI node plugin does it: it looks every 10 s and deletes a pod of its node whose
 volume has an XFS that shut down or an ext4 that the kernel made read-only or
-that refuses each write since its journal aborted. It deletes only a pod that a controller (a StatefulSet, a Deployment, a Job)
+that refuses each write since its journal aborted, or whose disk the kernel took
+away. It deletes only a pod that a controller (a StatefulSet, a Deployment, a Job)
 replaces; another one it names in its log. The value is off by default, because
 it gives the CSI service account the right to list and delete pods in every
 namespace. Kubelet keeps a mount as long as a pod on the

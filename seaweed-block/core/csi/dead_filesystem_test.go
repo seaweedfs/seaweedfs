@@ -49,7 +49,7 @@ func TestPodsOnDeadFilesystems(t *testing.T) {
 		[4]string{"asked-ro", "8:96", "ro,relatime", "ext4 /dev/sdg ro"},
 		[4]string{"absent", "8:112", "rw,relatime", "ext4 /dev/sdh rw"},
 		[4]string{"ext4-aborted", "8:128", "rw,relatime", "ext4 /dev/sdi rw"},
-		[4]string{"xfs-not-asked", "8:144", "rw,relatime", "xfs /dev/sdi rw"},
+		[4]string{"xfs-disk", "8:144", "rw,relatime", "xfs /dev/sdi rw"},
 	) + deadFilesystemMountinfo("/var/lib/kubelet/plugins/kubernetes.io/csi/other.example.com/", testPodsDir,
 		[4]string{"other", "9:0", "rw", "ext4 /dev/x ro"}) + "short line\n"
 	dead, got := podsOnDeadFilesystems(info, func(path string) error {
@@ -60,8 +60,13 @@ func TestPodsOnDeadFilesystems(t *testing.T) {
 			return &os.PathError{Op: "lstat", Path: path, Err: syscall.ENOENT}
 		}
 		return nil
-	}, func(device string) bool { return device == "8:128" || device == "8:144" })
-	want := []string{"uid-ext4-aborted", "uid-ext4-emergency", "uid-ext4-ro", "uid-ext4-shutdown", "uid-xfs-down"}
+	}, func(device, filesystem string) string {
+		if device == "8:128" && filesystem == "ext4" || device == "8:144" && filesystem == "xfs" {
+			return "says the disk"
+		}
+		return ""
+	})
+	want := []string{"uid-ext4-aborted", "uid-ext4-emergency", "uid-ext4-ro", "uid-ext4-shutdown", "uid-xfs-disk", "uid-xfs-down"}
 	if uids := slices.Sorted(maps.Keys(got)); !slices.Equal(uids, want) {
 		t.Fatalf("pods %v, want %v", uids, want)
 	}
@@ -96,8 +101,11 @@ func TestExt4RefusesWritesSinceItsJournalAborted(t *testing.T) {
 	e := &ext4Errors{sysfs: sys}
 	expect := func(want bool, when string) {
 		t.Helper()
-		if got := e.journalAborted("8:16"); got != want {
-			t.Fatalf("%s: aborted %v, want %v", when, got, want)
+		if got := e.stopped("8:16", "ext4"); (got != "") != want {
+			t.Fatalf("%s: %q, want that it stopped: %v", when, got, want)
+		}
+		if got := e.stopped("8:16", "xfs"); got != "" {
+			t.Fatalf("%s: an xfs there: %q", when, got)
 		}
 	}
 	expect(false, "not in sysfs")
@@ -120,6 +128,22 @@ func TestExt4RefusesWritesSinceItsJournalAborted(t *testing.T) {
 	expect(false, "mounted again")
 	set("sdb", "8", "ext4_journal_check_start", "2")
 	expect(true, "a write refused after it was mounted again")
+
+	// The kernel took the disk away. Without sysfs nothing is known.
+	if err := os.Remove(filepath.Join(sys, "dev/block/8:16")); err != nil {
+		t.Fatal(err)
+	}
+	for _, filesystem := range []string{"ext4", "xfs"} {
+		if got := e.stopped("8:16", filesystem); got != "its disk is gone" {
+			t.Errorf("%s on a disk that is gone: %q", filesystem, got)
+		}
+		if got := e.stopped("8:16", "btrfs"); got != "" {
+			t.Errorf("btrfs, whose number is not a disk's: %q", got)
+		}
+		if got := (&ext4Errors{sysfs: t.TempDir()}).stopped("8:16", filesystem); got != "" {
+			t.Errorf("%s without sysfs: %q", filesystem, got)
+		}
+	}
 }
 
 // kubernetesPods answers as the API does, with the pods that it has.
@@ -178,7 +202,7 @@ func TestDeadFilesystemPodsAreDeletedWhenAControllerReplacesThem(t *testing.T) {
 		}
 	}
 	buf := &strings.Builder{}
-	d := &DeadFilesystemPods{Pods: pods, Logger: log.New(buf, "", 0), mountinfo: info, lstat: func(string) error { return nil }}
+	d := &DeadFilesystemPods{Pods: pods, Logger: log.New(buf, "", 0), mountinfo: info, lstat: func(string) error { return nil }, ext4: ext4Errors{sysfs: t.TempDir()}}
 	now := time.Unix(1, 0)
 	look := func() error { k.requests = nil; now = now.Add(time.Hour); return d.look(context.Background(), now) }
 
@@ -234,7 +258,7 @@ func TestPodsThatGetTheSameDeadMountAreDeletedEverMoreRarely(t *testing.T) {
 	}
 	pods := &fakeNodePods{}
 	buf := &strings.Builder{}
-	d := &DeadFilesystemPods{Pods: pods, Logger: log.New(buf, "", 0), Interval: 10 * time.Second, mountinfo: info, lstat: func(string) error { return nil }}
+	d := &DeadFilesystemPods{Pods: pods, Logger: log.New(buf, "", 0), Interval: 10 * time.Second, mountinfo: info, lstat: func(string) error { return nil }, ext4: ext4Errors{sysfs: t.TempDir()}}
 	var now time.Time
 	run := func(seconds int) (at []int) {
 		t.Helper()
