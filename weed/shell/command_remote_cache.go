@@ -317,6 +317,13 @@ func (c *commandRemoteCache) doComprehensiveSync(commandEnv *CommandEnv, writer 
 
 			isDirectory := remoteEntry.RemoteSize == 0 && remoteEntry.RemoteMtime == 0
 			if lookupErr != nil {
+				if versioned, err := filer.HasVersions(ctx, client, util.FullPath(pathToUpdate)); err != nil {
+					failed(pathToUpdate, "find versions of", err)
+					continue
+				} else if versioned {
+					fmt.Fprintf(writer, "skipped (has versions)\n")
+					continue
+				}
 				// Create new entry
 				createErr := filer_pb.CreateEntry(ctx, client, &filer_pb.CreateEntryRequest{
 					Directory: string(localDir),

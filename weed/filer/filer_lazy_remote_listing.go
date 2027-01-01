@@ -131,6 +131,15 @@ func (f *Filer) maybeLazyListFromRemote(ctx context.Context, p util.FullPath) {
 			if existingEntry == nil && f.isRemoteDeletionPending(persistCtx, childPath, mountDir) {
 				return nil
 			}
+			if !isDirectory && (existingEntry == nil || !SameRemoteObject(existingEntry.Remote, remoteEntry)) {
+				versioned, err := f.HasVersions(persistCtx, childPath)
+				if err != nil {
+					glog.Warningf("maybeLazyListFromRemote: find versions of %s: %v", childPath, err)
+				}
+				if err != nil || versioned || f.RemoteDeletionOwed(persistCtx, childPath) {
+					return nil
+				}
+			}
 
 			if existingEntry != nil {
 				var staleCopy *Entry

@@ -37,7 +37,8 @@ var errLazyImportLost = errors.New("lazy import lost to another entry")
 // forgotten so the next lookup retries the filer write.
 //
 // Returns nil without error when: p is not under a remote mount; the remote
-// reports the object does not exist; or any other remote error occurs.
+// reports the object does not exist; p has S3 versions, one of which is the
+// remote object; or any other remote error occurs.
 func (f *Filer) maybeLazyFetchFromRemote(ctx context.Context, p util.FullPath) (*Entry, error) {
 	// Prevent recursive invocation: CreateEntry calls FindEntry, which would
 	// re-enter this function and deadlock on the singleflight key.
@@ -67,6 +68,9 @@ func (f *Filer) maybeLazyFetchFromRemote(ctx context.Context, p util.FullPath) (
 	if f.isRemoteDeletionPending(ctx, p, mountDir) {
 		glog.V(2).InfofCtx(ctx, "maybeLazyFetchFromRemote: %s deleted locally, remote delete pending", p)
 		return nil, nil
+	}
+	if versioned, err := f.HasVersions(ctx, p); versioned || err != nil {
+		return nil, err
 	}
 
 	remoteConf, found := f.RemoteStorage.FindRemoteStorageConf(p)
@@ -143,6 +147,10 @@ func (f *Filer) maybeLazyFetchFromRemote(ctx context.Context, p util.FullPath) (
 		if f.isRemoteDeletionPending(persistCtx, p, mountDir) {
 			glog.V(2).InfofCtx(ctx, "maybeLazyFetchFromRemote: %s deleted during remote stat", p)
 			return lazyFetchResult{}, nil
+		}
+		// The write-back may have uploaded a new version before the stat.
+		if versioned, err := f.HasVersions(persistCtx, p); versioned || err != nil {
+			return lazyFetchResult{}, err
 		}
 		if ctx.Value(lazyParentsContextKey{}) == nil {
 			f.fetchMissingRemoteParents(persistBaseCtx, mountDir, p)
