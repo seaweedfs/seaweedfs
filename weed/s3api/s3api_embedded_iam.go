@@ -3232,8 +3232,14 @@ func (iam *IdentityAccessManagement) authorizeIamActionOn(r *http.Request, ident
 		}
 		return s3err.ErrNone
 	}
+	return iam.verifyActionBeyondS3(r, identity, Action("iam:"+action), resource)
+}
+
+// verifyActionBeyondS3 is VerifyActionPermission for an action of IAM or STS. An
+// Admin action that stands for a policy with s3:* does not cover those.
+func (iam *IdentityAccessManagement) verifyActionBeyondS3(r *http.Request, identity *Identity, action Action, resource string) s3err.ErrorCode {
 	administers := func(admin *Identity) bool {
-		return admin.isAdmin() && !iam.adminFromPolicy(admin) || iam.evaluateIAMPolicies(r, admin, Action("iam:"+action), resource, "")
+		return admin.isAdmin() && !iam.adminFromPolicy(admin) || iam.evaluateIAMPolicies(r, admin, action, resource, "")
 	}
 	if identity.isAdmin() {
 		if administers(identity) {
@@ -3249,7 +3255,7 @@ func (iam *IdentityAccessManagement) authorizeIamActionOn(r *http.Request, ident
 			return s3err.ErrAccessDenied
 		}
 	}
-	return iam.VerifyActionPermission(r, identity, Action("iam:"+action), resource, "")
+	return iam.VerifyActionPermission(r, identity, action, resource, "")
 }
 
 // AuthIamManagement authenticates an IAM management request and authorizes the
