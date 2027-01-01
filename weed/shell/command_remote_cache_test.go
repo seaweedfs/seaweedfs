@@ -589,6 +589,22 @@ func TestSyncLeavesAnObjectThatIsAVersion(t *testing.T) {
 	}
 }
 
+func TestRemoteCacheDryRunSkipsAnObjectThatIsAVersion(t *testing.T) {
+	const versionId = "6761c63812bd9b64704acf08a3ba5800"
+	fake, conf, loc := newMountFiler(t, map[string]*filer_pb.Entry{
+		"/buckets/b":                           {IsDirectory: true},
+		"/buckets/b/k.versions":                {IsDirectory: true},
+		"/buckets/b/k.versions/v_" + versionId: {Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(versionId)}},
+	}, map[string]string{"/k": "v2", "/other": "v2"})
+	var out strings.Builder
+	require.NoError(t, (&commandRemoteCache{}).doComprehensiveSync(newFsDuTestCommandEnv(t, fake), &out, "/buckets/b", loc, "/buckets/b", conf, true, false, 1, 0, 0, true, newFileFilter(flag.NewFlagSet("remote.cache", flag.ContinueOnError))))
+	require.Contains(t, out.String(), "SKIP (has versions): /buckets/b/k\n")
+	require.NotContains(t, out.String(), "UPDATE: /buckets/b/k\n")
+	require.NotContains(t, out.String(), "CACHE: /buckets/b/k\n")
+	require.Contains(t, out.String(), "UPDATE: /buckets/b/other\n")
+	require.Contains(t, out.String(), "CACHE: /buckets/b/other\n")
+}
+
 // What is written to the mount and uploaded, or deleted in both places, while a
 // command lists the remote is newer than that listing.
 func TestSyncKeepsWhatIsUploadedMeanwhile(t *testing.T) {
