@@ -247,7 +247,8 @@ func hasExtendedPrefix(entry *filer_pb.Entry, prefix string) bool {
 // These verdicts precede the entry write. A transport failure or an
 // uncoded error can hide a successful commit and must not reclaim data.
 func mountCreateRefused(err error) bool {
-	return errors.Is(err, filer_pb.ErrEntryNameTooLong) || errors.Is(err, filer_pb.ErrReadOnly) || errors.Is(err, filer_pb.ErrTtlNotAllowed)
+	return errors.Is(err, filer_pb.ErrEntryNameTooLong) || errors.Is(err, filer_pb.ErrReadOnly) || errors.Is(err, filer_pb.ErrTtlNotAllowed) ||
+		errors.Is(err, filer_pb.ErrExistingIsDirectory)
 }
 
 // An ordinary mount edit changes bytes, not grants or response metadata.
