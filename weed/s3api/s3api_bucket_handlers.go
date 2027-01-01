@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -31,6 +32,7 @@ import (
 	"github.com/aws/aws-sdk-go/service/s3"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
@@ -573,7 +575,7 @@ func (s3a *S3ApiServer) DeleteBucketHandler(w http.ResponseWriter, r *http.Reque
 	}
 
 	if !s3a.option.AllowDeleteBucketNotEmpty {
-		if hasUserObjects, err := s3a.bucketHasUserObjects(bucket); err != nil {
+		if hasUserObjects, err := s3a.bucketHasUserObjects(r.Context(), bucket); err != nil {
 			glog.Errorf("failed to list bucket %s: %v", bucket, err)
 			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
 			return
@@ -642,15 +644,91 @@ func (s3a *S3ApiServer) DeleteBucketHandler(w http.ResponseWriter, r *http.Reque
 	s3err.WriteEmptyResponse(w, r, http.StatusNoContent)
 }
 
+// bucketSettleTimeout bounds the wait for filers that disagree about an object.
+const bucketSettleTimeout = 5 * time.Second
+
 // bucketHasUserObjects checks whether a bucket contains any user objects.
 // Empty directories left behind by deleted objects and the .uploads staging
 // folder do not count as user objects; stored versions inside a <key>.versions
 // directory do.
-func (s3a *S3ApiServer) bucketHasUserObjects(bucket string) (bool, error) {
-	return s3a.dirHasUserObjects(s3a.option.BucketsPath + "/" + bucket)
+//
+// Filers with their own stores follow each other with a delay, and an object is
+// written and deleted on the filer that owns its key. So all filers are asked,
+// and an object that its owner does not have is either on its way there or
+// deleted: which one shows when the filers agree. Until then it counts.
+func (s3a *S3ApiServer) bucketHasUserObjects(ctx context.Context, bucket string) (bool, error) {
+	for giveUpAt := time.Now().Add(bucketSettleTimeout); ; {
+		dir, name, err := s3a.findUserObject(ctx, bucket)
+		if err != nil || name == "" {
+			return false, err
+		}
+		object := strings.TrimPrefix(dir+"/"+name, s3a.bucketDir(bucket)+"/")
+		if key, isVersion := strings.CutSuffix(dir, s3_constants.VersionsFolder); isVersion {
+			object = strings.TrimPrefix(key, s3a.bucketDir(bucket)+"/")
+		}
+		entry, err := s3a.getObjectScopedEntryRoutedByKey(bucket, object, dir, name)
+		isGone := errors.Is(err, filer_pb.ErrNotFound) || err == nil && entry.IsDirectory && !entry.IsDirectoryKeyObject()
+		if !isGone || time.Now().After(giveUpAt) {
+			return true, nil
+		}
+		select {
+		case <-ctx.Done():
+			return true, nil
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
 }
 
-func (s3a *S3ApiServer) dirHasUserObjects(root string) (bool, error) {
+// findUserObject returns an object that any filer lists in the bucket, or no name.
+func (s3a *S3ApiServer) findUserObject(ctx context.Context, bucket string) (dir, name string, err error) {
+	root := s3a.bucketDir(bucket)
+	dir, name, err = firstUserObject(root, func(dir, startFrom string, limit uint32) ([]*filer_pb.Entry, bool, error) {
+		return s3a.list(dir, "", startFrom, false, limit)
+	})
+	if err != nil || name != "" || s3a.filerClient == nil {
+		return
+	}
+	var mu sync.Mutex
+	var asking sync.WaitGroup
+	for _, filer := range s3a.filerClient.GetAllFilers() {
+		if filer == s3a.filerClient.GetCurrentFiler() || s3a.ownerRecentlyUnreachable(filer) {
+			continue
+		}
+		asking.Go(func() {
+			foundDir, foundName, askErr := firstUserObject(root, func(dir, startFrom string, limit uint32) ([]*filer_pb.Entry, bool, error) {
+				return s3a.listOnFiler(ctx, filer, dir, startFrom, limit)
+			})
+			if askErr != nil {
+				// a filer that is down does not keep buckets from being deleted
+				glog.Warningf("look for objects of bucket %s on filer %s: %v", bucket, filer, askErr)
+				return
+			}
+			if foundName != "" {
+				mu.Lock()
+				dir, name = foundDir, foundName
+				mu.Unlock()
+			}
+		})
+	}
+	asking.Wait()
+	return
+}
+
+func (s3a *S3ApiServer) listOnFiler(ctx context.Context, filer pb.ServerAddress, dir, startFrom string, limit uint32) (entries []*filer_pb.Entry, isLast bool, err error) {
+	ctx, cancel := context.WithTimeout(ctx, bucketAskTimeout)
+	defer cancel()
+	err = s3a.onConnectedFiler(ctx, filer, func(client filer_pb.SeaweedFilerClient) error {
+		return filer_pb.SeaweedList(ctx, client, dir, "", func(entry *filer_pb.Entry, isLastEntry bool) error {
+			entries = append(entries, entry)
+			isLast = isLastEntry
+			return nil
+		}, startFrom, false, limit)
+	})
+	return entries, isLast || len(entries) == 0, err
+}
+
+// firstUserObject walks the directories under root until it finds an object.
+func firstUserObject(root string, list func(dir, startFrom string, limit uint32) (entries []*filer_pb.Entry, isLast bool, err error)) (inDir, name string, err error) {
 	dirs := []string{root}
 	for len(dirs) > 0 {
 		dir := dirs[len(dirs)-1]
@@ -660,12 +738,12 @@ func (s3a *S3ApiServer) dirHasUserObjects(root string) (bool, error) {
 		// early; switch to larger batches to page through quickly.
 		limit := uint32(10)
 		for {
-			entries, isLast, err := s3a.list(dir, "", startFrom, false, limit)
+			entries, isLast, err := list(dir, startFrom, limit)
 			if err != nil {
 				if isFilerNotFound(err) {
 					break // the directory was deleted between listing and walking it
 				}
-				return false, err
+				return "", "", err
 			}
 			for _, entry := range entries {
 				startFrom = entry.Name
@@ -673,11 +751,11 @@ func (s3a *S3ApiServer) dirHasUserObjects(root string) (bool, error) {
 					continue
 				}
 				if !entry.IsDirectory {
-					return true, nil
+					return dir, entry.Name, nil
 				}
 				// An explicit directory object counts even under a reserved name.
 				if entry.IsDirectoryKeyObject() {
-					return true, nil
+					return dir, entry.Name, nil
 				}
 				// Multipart staging folders are invisible to object listing at
 				// every level, so they never count. A <key>.versions directory
@@ -693,7 +771,7 @@ func (s3a *S3ApiServer) dirHasUserObjects(root string) (bool, error) {
 			limit = 1000
 		}
 	}
-	return false, nil
+	return "", "", nil
 }
 
 // hasObjectsWithActiveLocks checks if any objects in the bucket have active retention or legal hold
