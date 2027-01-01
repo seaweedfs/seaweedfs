@@ -55,8 +55,8 @@ func directoryKeyHoldsVersion(directory, versionsEntry *filer_pb.Entry) bool {
 		return false
 	}
 	if !hasLatestVersionPointer(versionsEntry) {
-		// The pointer can be lost, or replicate after the versions. A marker wins
-		// then, as a null version does for any other key.
+		// The pointer can be lost, name no file of the folder, or replicate after the
+		// versions. A marker wins then.
 		return !isDirectoryMarkerOnly(directory) && !nullVersionIsLatest(versionsEntry)
 	}
 	if !isDirectoryMarkerOnly(directory) || len(directory.Extended[s3_constants.ExtVersionIdKey]) > 0 {

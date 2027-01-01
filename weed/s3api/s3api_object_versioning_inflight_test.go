@@ -579,7 +579,11 @@ func TestLatestPointerNamesFileOfItsFolder(t *testing.T) {
 				entry, err = s3a.getLatestObjectVersion("b", "k")
 				require.NoError(t, err)
 				require.Equal(t, tc.want, entry.Name, "read")
+
+				// For "dir/" it is as a lost pointer: the marker wins if there is one.
 				require.True(t, directoryKeyHoldsVersion(&filer_pb.Entry{IsDirectory: true}, stored))
+				marker := &filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mime: s3_constants.FolderMimeType}}
+				require.False(t, directoryKeyHoldsVersion(marker, stored))
 			})
 		}
 	}
