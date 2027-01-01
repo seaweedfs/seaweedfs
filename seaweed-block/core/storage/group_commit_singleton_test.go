@@ -120,6 +120,51 @@ func TestGroupCommitSingletonFollowersRequireNextPhysicalSync(t *testing.T) {
 	}
 }
 
+// The caller that a sync answered syncs again at once, while seven others wait
+// since that sync. All eight share the next one. Without a wait for the first,
+// it would be alone in every second sync from then on.
+func TestGroupCommitWaitsForTheCallerItJustAnswered(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	gc := NewGroupCommitter(GroupCommitterConfig{MaxDelay: 5 * time.Second, SyncFunc: func() error {
+		if calls.Add(1) == 1 {
+			close(started)
+			<-release
+			// The wait is a part of the last sync's duration: make that long.
+			<-time.NewTimer(800 * time.Millisecond).C
+		}
+		return nil
+	}})
+	go gc.Run()
+	defer gc.Stop()
+	results := make(chan error, 9)
+	go func() {
+		results <- gc.SyncCache()
+		results <- gc.SyncCache()
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("the first sync did not start")
+	}
+	for i := 0; i < 7; i++ {
+		go func() { results <- gc.SyncCache() }()
+	}
+	waitCommitPending(t, gc, 7)
+	close(release)
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	for i := 0; i < 9; i++ {
+		if err := receiveCommitResult(t, results, deadline.C); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := calls.Load(); n != 2 {
+		t.Fatalf("%d physical syncs, want 2: one for the first caller, one for all eight", n)
+	}
+}
+
 func TestGroupCommitQD1EveryAckFollowsPhysicalSync(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "wal")
 	f, err := os.Create(path)

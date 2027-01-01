@@ -69,6 +69,12 @@ func NewGroupCommitter(cfg GroupCommitterConfig) *GroupCommitter {
 func (gc *GroupCommitter) Run() {
 	defer close(gc.done)
 	var lastSyncCompleted time.Time
+	// Callers that the last sync answered, or that queued during it, tend to
+	// sync again at once. The first one back must not take a sync alone while
+	// the others wait for the one after it, so until returnBy a batch waits
+	// for all of them. Who comes later than that is not waited for.
+	var expected int
+	var returnBy time.Time
 	for {
 		select {
 		case <-gc.stopCh:
@@ -87,10 +93,17 @@ func (gc *GroupCommitter) Run() {
 			// had an I/O interval to accumulate; do not delay that batch again.
 			followup := n > 0 && !lastSyncCompleted.IsZero() && gc.pending[0].queued.Before(lastSyncCompleted)
 			gc.mu.Unlock()
+			if n >= gc.maxBatch || (expected > 1 && n >= expected) {
+				break
+			}
 			// A lone caller has nobody to batch with. Followers arriving during
 			// this physical sync remain queued for the next batch.
-			if n == 1 || followup || n >= gc.maxBatch {
-				break
+			if n == 1 || followup {
+				left := time.Until(returnBy)
+				if n >= expected || left <= 0 {
+					break
+				}
+				deadline.Reset(left)
 			}
 			select {
 			case <-deadline.C:
@@ -120,6 +133,10 @@ func (gc *GroupCommitter) Run() {
 		}
 		err := gc.fsyncSafe()
 		lastSyncCompleted = time.Now()
+		gc.mu.Lock()
+		expected = len(batch) + len(gc.pending)
+		gc.mu.Unlock()
+		returnBy = lastSyncCompleted.Add(min(gc.maxDelay, lastSyncCompleted.Sub(started)/4))
 		gc.syncCount.Add(1)
 		for _, ch := range batch {
 			ch.done <- err
