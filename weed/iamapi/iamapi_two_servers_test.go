@@ -271,6 +271,51 @@ func TestActionsOfPoliciesChangedByTwoServers(t *testing.T) {
 	}
 }
 
+// savingStore is a store that another server changes after a request has made the actions of a
+// user and before it saves them.
+type savingStore struct {
+	*memory.MemoryStore
+	changeByOther func()
+}
+
+func (s *savingStore) UpdateUser(ctx context.Context, username string, identity *iam_pb.Identity) error {
+	runOnce(&s.changeByOther)
+	return s.MemoryStore.UpdateUser(ctx, username, identity)
+}
+
+// Another server deletes an inline policy while a request stores it. The other server finds the
+// user without the actions of the policy, and the user does not keep them in the end.
+func TestActionsOfAnInlinePolicyDeletedByAnotherServer(t *testing.T) {
+	ctx := context.Background()
+	store := &savingStore{MemoryStore: &memory.MemoryStore{}}
+	require.NoError(t, store.Initialize(nil, ""))
+	cm := &credential.CredentialManager{Store: store}
+	require.NoError(t, cm.CreateUser(ctx, &iam_pb.Identity{Name: "alice"}))
+	store.changeByOther = func() {
+		assert.NoError(t, cm.DeleteUserInlinePolicy(ctx, "alice", "p"))
+		alice, err := cm.GetUser(ctx, "alice")
+		assert.NoError(t, err)
+		assert.Empty(t, alice.Actions)
+	}
+
+	iamOfServer := &s3api.IdentityAccessManagement{}
+	iamOfServer.SetCredentialManagerForTest(cm)
+	server := &IamApiServer{s3ApiConfig: &IamS3ApiConfigure{option: &IamServerOption{}, credentialManager: cm}, iam: iamOfServer}
+	values := url.Values{"Action": {"PutUserPolicy"}, "UserName": {"alice"}, "PolicyName": {"p"},
+		"PolicyDocument": {`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::*"}]}`}}
+	request, err := http.NewRequest(http.MethodPost, "http://iam.test/", strings.NewReader(values.Encode()))
+	require.NoError(t, err)
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	response, err := executeRequestWith(server, request, nil)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, response.Code, "%s", response.Body)
+	require.Nil(t, store.changeByOther)
+
+	alice, err := cm.GetUser(ctx, "alice")
+	require.NoError(t, err)
+	assert.Empty(t, alice.Actions)
+}
+
 type filerEtcNamedStore struct{ *memory.MemoryStore }
 
 func (filerEtcNamedStore) GetName() credential.CredentialStoreTypeName {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 
@@ -217,6 +218,31 @@ func (cm *CredentialManager) UpdateUser(ctx context.Context, username string, id
 // once, and must not rename the user.
 func (cm *CredentialManager) ChangeUser(ctx context.Context, username string, change func(identity *iam_pb.Identity) error) error {
 	return changeUser(ctx, cm.Store, username, change)
+}
+
+// ChangeUserActions saves the actions that actionsOf makes of the policies of a user. The policies
+// are not part of the user, so another server can change them before the user is saved. It starts
+// over then.
+func (cm *CredentialManager) ChangeUserActions(ctx context.Context, username string, actionsOf func(identity *iam_pb.Identity) ([]string, error)) error {
+	for {
+		var saved *iam_pb.Identity
+		if err := cm.ChangeUser(ctx, username, func(identity *iam_pb.Identity) (err error) {
+			saved = identity
+			identity.Actions, err = actionsOf(identity)
+			return err
+		}); err != nil {
+			return err
+		}
+		actions, err := actionsOf(saved)
+		if err != nil || sameActions(actions, saved.Actions) {
+			return err
+		}
+	}
+}
+
+// sameActions compares actions in any order: those of several policies come in a random one.
+func sameActions(a, b []string) bool {
+	return slices.Equal(slices.Sorted(slices.Values(a)), slices.Sorted(slices.Values(b)))
 }
 
 // DeleteUser removes a user

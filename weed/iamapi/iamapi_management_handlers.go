@@ -1507,20 +1507,15 @@ func changeError(refused *IamError, err error) *IamError {
 // which propagates the user. What else the user has stays as it is stored by now. Without
 // policies it takes those that are stored by then, which another server may change too.
 func (iama *IamApiServer) persistIdentity(ctx context.Context, cm *credential.CredentialManager, s3cfg *iam_pb.S3ApiConfiguration, userName string, policies *Policies) error {
-	return cm.ChangeUser(ctx, userName, func(stored *iam_pb.Identity) error {
+	return cm.ChangeUserActions(ctx, userName, func(stored *iam_pb.Identity) ([]string, error) {
 		current := policies
 		if current == nil {
 			current = &Policies{}
 			if err := iama.s3ApiConfig.GetPolicies(current); err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
-				return err
+				return nil, err
 			}
 		}
-		actions, err := computeAllActionsForUser(iama, userName, current, stored, s3cfg)
-		if err != nil {
-			return err
-		}
-		stored.Actions = actions
-		return nil
+		return computeAllActionsForUser(iama, userName, current, stored, s3cfg)
 	})
 }
 
