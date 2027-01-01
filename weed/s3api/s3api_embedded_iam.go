@@ -3017,6 +3017,7 @@ func iamActionResources(action, targetUserName string, form url.Values) []string
 			names = append(names, form.Get("NewGroupName"))
 		}
 	case actionCreateRole, actionGetRole, actionDeleteRole, actionUpdateAssumeRolePolicy,
+		actionUpdateRole, actionUpdateRoleDescription,
 		actionAttachRolePolicy, actionDetachRolePolicy, actionListAttachedRolePolicies,
 		actionPutRolePolicy, actionGetRolePolicy, actionDeleteRolePolicy, actionListRolePolicies,
 		actionTagRole, actionUntagRole, actionListRoleTags, actionListInstanceProfilesForRole:

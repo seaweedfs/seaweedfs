@@ -408,7 +408,7 @@ func testIamActionsMatchWhatTheyName(t *testing.T, account string) {
 		{"user", "ParentUser", "CreateServiceAccount"},
 		{"group", "GroupName", "CreateGroup GetGroup UpdateGroup DeleteGroup AddUserToGroup RemoveUserFromGroup " +
 			"PutGroupPolicy GetGroupPolicy DeleteGroupPolicy ListGroupPolicies AttachGroupPolicy DetachGroupPolicy ListAttachedGroupPolicies"},
-		{"role", "RoleName", "CreateRole GetRole DeleteRole UpdateAssumeRolePolicy AttachRolePolicy DetachRolePolicy ListAttachedRolePolicies " +
+		{"role", "RoleName", "CreateRole GetRole DeleteRole UpdateAssumeRolePolicy UpdateRole UpdateRoleDescription AttachRolePolicy DetachRolePolicy ListAttachedRolePolicies " +
 			"PutRolePolicy GetRolePolicy DeleteRolePolicy ListRolePolicies TagRole UntagRole ListRoleTags ListInstanceProfilesForRole"},
 		{"policy", "PolicyName", "CreatePolicy"},
 		{"policy", "PolicyArn", "GetPolicy DeletePolicy ListEntitiesForPolicy CreatePolicyVersion GetPolicyVersion DeletePolicyVersion ListPolicyVersions"},

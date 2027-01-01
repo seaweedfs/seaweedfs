@@ -1283,11 +1283,17 @@ func PrepareRoleDefinition(roleName string, roleDef *RoleDefinition) error {
 		}
 	}
 
-	// Validate per-role MaxSessionDuration if specified. AWS bounds: 1h..12h.
 	if roleDef.MaxSessionDuration != 0 {
-		if roleDef.MaxSessionDuration < 3600 || roleDef.MaxSessionDuration > 43200 {
-			return fmt.Errorf("MaxSessionDuration must be between 3600 and 43200 seconds, got %d", roleDef.MaxSessionDuration)
-		}
+		return ValidateMaxSessionDuration(roleDef.MaxSessionDuration)
+	}
+	return nil
+}
+
+// ValidateMaxSessionDuration checks the longest session of a role, in seconds, against
+// the bounds of AWS: 1h..12h.
+func ValidateMaxSessionDuration(seconds int64) error {
+	if seconds < 3600 || seconds > 43200 {
+		return fmt.Errorf("MaxSessionDuration must be between 3600 and 43200 seconds, got %d", seconds)
 	}
 	return nil
 }

@@ -622,6 +622,22 @@ type UpdateAssumeRolePolicyResponse struct {
 	CommonResponse
 }
 
+// UpdateRoleResponse is the response for UpdateRole.
+type UpdateRoleResponse struct {
+	XMLName          xml.Name `xml:"https://iam.amazonaws.com/doc/2010-05-08/ UpdateRoleResponse"`
+	UpdateRoleResult struct{} `xml:"UpdateRoleResult"`
+	CommonResponse
+}
+
+// UpdateRoleDescriptionResponse is the response for UpdateRoleDescription.
+type UpdateRoleDescriptionResponse struct {
+	XMLName                     xml.Name `xml:"https://iam.amazonaws.com/doc/2010-05-08/ UpdateRoleDescriptionResponse"`
+	UpdateRoleDescriptionResult struct {
+		Role IAMRole `xml:"Role"`
+	} `xml:"UpdateRoleDescriptionResult"`
+	CommonResponse
+}
+
 // AttachRolePolicyResponse is the response for AttachRolePolicy.
 type AttachRolePolicyResponse struct {
 	XMLName xml.Name `xml:"https://iam.amazonaws.com/doc/2010-05-08/ AttachRolePolicyResponse"`

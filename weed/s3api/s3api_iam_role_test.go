@@ -246,6 +246,11 @@ func TestRoleActionsRefuseWhatTheyCannotHonour(t *testing.T) {
 		{"tag for a missing role", map[string]string{"Action": actionTagRole, "RoleName": "nope", "Tags.member.1.Key": "k"}, iam.ErrCodeNoSuchEntityException},
 		{"untag a missing role", map[string]string{"Action": actionUntagRole, "RoleName": "nope", "TagKeys.member.1": "k"}, iam.ErrCodeNoSuchEntityException},
 		{"tags of a missing role", map[string]string{"Action": actionListRoleTags, "RoleName": "nope"}, iam.ErrCodeNoSuchEntityException},
+		{"new session out of bounds", map[string]string{"Action": actionUpdateRole, "RoleName": "app", "MaxSessionDuration": "43201"}, iam.ErrCodeInvalidInputException},
+		{"new session of no time", map[string]string{"Action": actionUpdateRole, "RoleName": "app", "MaxSessionDuration": "0"}, iam.ErrCodeInvalidInputException},
+		{"long description", map[string]string{"Action": actionUpdateRole, "RoleName": "app", "Description": strings.Repeat("é", MaxDescriptionLength+1)}, "ValidationError"},
+		{"no new description", map[string]string{"Action": actionUpdateRoleDescription, "RoleName": "app"}, iam.ErrCodeInvalidInputException},
+		{"update a missing role", map[string]string{"Action": actionUpdateRole, "RoleName": "nope", "Description": "d"}, iam.ErrCodeNoSuchEntityException},
 		{"session out of bounds", map[string]string{"Action": actionCreateRole, "RoleName": "b", "MaxSessionDuration": "60", "AssumeRolePolicyDocument": spiffeTrustPolicy}, iam.ErrCodeInvalidInputException},
 		{"attach missing policy", map[string]string{"Action": actionAttachRolePolicy, "RoleName": "app", "PolicyArn": "arn:aws:iam:::policy/nope"}, iam.ErrCodeNoSuchEntityException},
 		{"detach unattached", map[string]string{"Action": actionDetachRolePolicy, "RoleName": "app", "PolicyArn": "arn:aws:iam:::policy/read-bucket"}, iam.ErrCodeNoSuchEntityException},
@@ -290,6 +295,8 @@ func TestConfigFileRolesAreUnmodifiable(t *testing.T) {
 		{"Action": actionDetachRolePolicy, "RoleName": "from-file", "PolicyArn": "arn:aws:iam:::policy/read-bucket"},
 		{"Action": actionPutRolePolicy, "RoleName": "from-file", "PolicyName": "p", "PolicyDocument": readBucketDocument},
 		{"Action": actionDeleteRolePolicy, "RoleName": "from-file", "PolicyName": "p"},
+		{"Action": actionUpdateRole, "RoleName": "from-file", "Description": "d"},
+		{"Action": actionUpdateRoleDescription, "RoleName": "from-file", "Description": "d"},
 		{"Action": actionTagRole, "RoleName": "from-file", "Tags.member.1.Key": "k"},
 		{"Action": actionUntagRole, "RoleName": "from-file", "TagKeys.member.1": "k"},
 	} {
@@ -314,7 +321,7 @@ func TestReadOnlyAllowsRoleReadsAndDeniesMutations(t *testing.T) {
 		_, iamErr := roleAction(t, api, map[string]string{"Action": action, "RoleName": "app", "PolicyName": "p"})
 		assert.Nil(t, iamErr, "%s must be allowed in read-only mode", action)
 	}
-	for _, action := range []string{actionCreateRole, actionDeleteRole, actionUpdateAssumeRolePolicy, actionAttachRolePolicy, actionDetachRolePolicy, actionPutRolePolicy, actionDeleteRolePolicy, actionTagRole, actionUntagRole} {
+	for _, action := range []string{actionCreateRole, actionDeleteRole, actionUpdateAssumeRolePolicy, actionAttachRolePolicy, actionDetachRolePolicy, actionPutRolePolicy, actionDeleteRolePolicy, actionUpdateRole, actionUpdateRoleDescription, actionTagRole, actionUntagRole} {
 		_, iamErr := roleAction(t, api, map[string]string{"Action": action, "RoleName": "app", "PolicyName": "p", "PolicyDocument": readBucketDocument})
 		requireIamCode(t, iamErr, "AccessDenied")
 	}
@@ -520,6 +527,43 @@ func TestRoleTags(t *testing.T) {
 	role, err := mgr.GetRole(context.Background(), "app")
 	require.NoError(t, err)
 	assert.Len(t, role.Tags, MaxTagsPerRole)
+}
+
+// What a request for a change does not name stays, as in AWS.
+func TestUpdateRole(t *testing.T) {
+	api, mgr := newRoleTestAPI(t)
+	do := func(params map[string]string) iamlib.RequestIDSetter {
+		t.Helper()
+		params["RoleName"] = "app"
+		resp, iamErr := roleAction(t, api, params)
+		require.Nil(t, iamErr, "%v", params)
+		return resp
+	}
+	expect := func(description string, seconds int64) {
+		t.Helper()
+		role := do(map[string]string{"Action": actionGetRole}).(*iamlib.GetRoleResponse).GetRoleResult.Role
+		assert.Equal(t, description, role.Description)
+		assert.Equal(t, seconds, role.MaxSessionDuration)
+		assert.Equal(t, []*iamlib.IAMTag{{Key: "team", Value: "a"}}, role.Tags)
+	}
+	do(map[string]string{"Action": actionCreateRole, "AssumeRolePolicyDocument": spiffeTrustPolicy, "Description": "first", "MaxSessionDuration": "7200", "Tags.member.1.Key": "team", "Tags.member.1.Value": "a"})
+	before, err := mgr.GetRole(context.Background(), "app")
+	require.NoError(t, err)
+
+	do(map[string]string{"Action": actionUpdateRole, "Description": "second"})
+	expect("second", 7200)
+	do(map[string]string{"Action": actionUpdateRole, "MaxSessionDuration": "3600"})
+	expect("second", 3600)
+	updated := do(map[string]string{"Action": actionUpdateRoleDescription, "Description": "third", "MaxSessionDuration": "7200"})
+	assert.Equal(t, "third", updated.(*iamlib.UpdateRoleDescriptionResponse).UpdateRoleDescriptionResult.Role.Description)
+	expect("third", 3600)
+	do(map[string]string{"Action": actionUpdateRole, "Description": ""})
+	expect("", 3600)
+
+	after, err := mgr.GetRole(context.Background(), "app")
+	require.NoError(t, err)
+	assert.Equal(t, before.RoleId, after.RoleId, "the sessions of the role go on")
+	assert.Equal(t, before.TrustPolicy, after.TrustPolicy)
 }
 
 // unwritableRoleStore fails every write the way an unreachable filer does.

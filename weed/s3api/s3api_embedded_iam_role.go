@@ -29,6 +29,8 @@ const (
 	actionListRoles                = "ListRoles"
 	actionDeleteRole               = "DeleteRole"
 	actionUpdateAssumeRolePolicy   = "UpdateAssumeRolePolicy"
+	actionUpdateRole               = "UpdateRole"
+	actionUpdateRoleDescription    = "UpdateRoleDescription"
 	actionAttachRolePolicy         = "AttachRolePolicy"
 	actionDetachRolePolicy         = "DetachRolePolicy"
 	actionListAttachedRolePolicies = "ListAttachedRolePolicies"
@@ -47,9 +49,10 @@ const (
 func isRoleAction(action string) bool {
 	switch action {
 	case actionCreateRole, actionGetRole, actionListRoles, actionDeleteRole,
-		actionUpdateAssumeRolePolicy, actionAttachRolePolicy, actionDetachRolePolicy,
-		actionListAttachedRolePolicies, actionListRolePolicies, actionPutRolePolicy, actionGetRolePolicy,
-		actionDeleteRolePolicy, actionTagRole, actionUntagRole, actionListRoleTags, actionListInstanceProfilesForRole:
+		actionUpdateAssumeRolePolicy, actionUpdateRole, actionUpdateRoleDescription,
+		actionAttachRolePolicy, actionDetachRolePolicy, actionListAttachedRolePolicies,
+		actionListRolePolicies, actionPutRolePolicy, actionGetRolePolicy, actionDeleteRolePolicy,
+		actionTagRole, actionUntagRole, actionListRoleTags, actionListInstanceProfilesForRole:
 		return true
 	default:
 		return false
@@ -84,6 +87,12 @@ func (e *EmbeddedIamApi) dispatchRoleAction(ctx context.Context, values url.Valu
 		return resp, err, true
 	case actionUpdateAssumeRolePolicy:
 		resp, err := e.updateAssumeRolePolicy(ctx, mgr, values)
+		return resp, err, true
+	case actionUpdateRole:
+		_, err := e.updateRoleSettings(ctx, mgr, values)
+		return &iamlib.UpdateRoleResponse{}, err, true
+	case actionUpdateRoleDescription:
+		resp, err := e.updateRoleDescription(ctx, mgr, values)
 		return resp, err, true
 	case actionAttachRolePolicy:
 		resp, err := e.attachRolePolicy(ctx, mgr, values)
@@ -241,6 +250,28 @@ func toIAMRole(role *integration.RoleDefinition) iamlib.IAMRole {
 	return out
 }
 
+// setRoleSettings sets the description and the longest session of a role, each of
+// them if the request has it.
+func setRoleSettings(role *integration.RoleDefinition, values url.Values) *iamError {
+	if values.Has("Description") {
+		role.Description = values.Get("Description")
+		if utf8.RuneCountInString(role.Description) > MaxDescriptionLength {
+			return &iamError{Code: "ValidationError", Error: fmt.Errorf("the description has more than %d characters", MaxDescriptionLength)}
+		}
+	}
+	if raw := values.Get("MaxSessionDuration"); raw != "" {
+		seconds, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			return &iamError{Code: iam.ErrCodeInvalidInputException, Error: fmt.Errorf("MaxSessionDuration: %w", err)}
+		}
+		if err := integration.ValidateMaxSessionDuration(seconds); err != nil {
+			return &iamError{Code: iam.ErrCodeInvalidInputException, Error: err}
+		}
+		role.MaxSessionDuration = seconds
+	}
+	return nil
+}
+
 func (e *EmbeddedIamApi) createRole(ctx context.Context, mgr *integration.IAMManager, values url.Values) (*iamlib.CreateRoleResponse, *iamError) {
 	name := strings.TrimSpace(values.Get("RoleName"))
 	if name == "" {
@@ -272,23 +303,15 @@ func (e *EmbeddedIamApi) createRole(ctx context.Context, mgr *integration.IAMMan
 	if iamErr != nil {
 		return nil, iamErr
 	}
-	var maxSession int64
-	if raw := values.Get("MaxSessionDuration"); raw != "" {
-		n, err := strconv.ParseInt(raw, 10, 64)
-		if err != nil {
-			return nil, &iamError{Code: iam.ErrCodeInvalidInputException, Error: fmt.Errorf("MaxSessionDuration: %w", err)}
-		}
-		maxSession = n
-	}
-
 	role := &integration.RoleDefinition{
-		RoleName:           name,
-		TrustPolicy:        trust,
-		Tags:               tags,
-		Description:        values.Get("Description"),
-		MaxSessionDuration: maxSession,
-		CreatedAt:          time.Now().UTC(),
-		RoleId:             integration.NewRoleID(),
+		RoleName:    name,
+		TrustPolicy: trust,
+		Tags:        tags,
+		CreatedAt:   time.Now().UTC(),
+		RoleId:      integration.NewRoleID(),
+	}
+	if iamErr := setRoleSettings(role, values); iamErr != nil {
+		return nil, iamErr
 	}
 	// Validation first: only a bad request is InvalidInput. The write below
 	// is created only if no role of this name exists by then, so of two
@@ -384,6 +407,34 @@ func (e *EmbeddedIamApi) updateAssumeRolePolicy(ctx context.Context, mgr *integr
 		return nil, iamErr
 	}
 	return &iamlib.UpdateAssumeRolePolicyResponse{}, nil
+}
+
+// updateRoleSettings changes the description and the longest session of a role. What
+// the request does not have stays as it is.
+func (e *EmbeddedIamApi) updateRoleSettings(ctx context.Context, mgr *integration.IAMManager, values url.Values) (*integration.RoleDefinition, *iamError) {
+	role, iamErr := requireMutableRole(ctx, mgr, values)
+	if iamErr != nil {
+		return nil, iamErr
+	}
+	iamErr = updateRole(ctx, mgr, role.RoleName, func(current *integration.RoleDefinition) *iamError {
+		role = current
+		return setRoleSettings(current, values)
+	})
+	return role, iamErr
+}
+
+// updateRoleDescription changes the description of a role, and returns the role.
+func (e *EmbeddedIamApi) updateRoleDescription(ctx context.Context, mgr *integration.IAMManager, values url.Values) (*iamlib.UpdateRoleDescriptionResponse, *iamError) {
+	if !values.Has("Description") {
+		return nil, &iamError{Code: iam.ErrCodeInvalidInputException, Error: errors.New("Description is required")}
+	}
+	role, iamErr := e.updateRoleSettings(ctx, mgr, url.Values{"RoleName": values["RoleName"], "Description": values["Description"]})
+	if iamErr != nil {
+		return nil, iamErr
+	}
+	resp := &iamlib.UpdateRoleDescriptionResponse{}
+	resp.UpdateRoleDescriptionResult.Role = toIAMRole(role)
+	return resp, nil
 }
 
 // rolePolicyName resolves PolicyArn to the name of an existing managed policy.
