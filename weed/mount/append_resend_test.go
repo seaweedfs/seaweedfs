@@ -307,6 +307,7 @@ func TestAppendIsSentAgainUntilTheRetryTimeLimit(t *testing.T) {
 				t.Fatal("the handle gave the record up")
 			}
 
+			// The limit ends the attempts. It does not cut one short.
 			util.RetryTotalTime = time.Millisecond
 			wfs, fh, fake = newResendFlush(t)
 			fake.dropReplies = 1 << 20
