@@ -696,7 +696,7 @@ func (store *AbstractSqlStore) ListDirectoryPrefixedEntries(ctx context.Context,
 		return lastFileName, fmt.Errorf("findDB %s : %w", dirPath, err)
 	}
 	if gen, ok := store.SqlGenerator.(PathListSqlGenerator); ok {
-		return store.listDirectoryByPath(ctx, gen, db, bucket, dirPath, shortPath, startFileName, includeStartFile, limit, prefix, eachEntryFunc)
+		return store.listDirectoryByPath(ctx, gen, db, bucket, shortPath, startFileName, includeStartFile, limit, prefix, eachEntryFunc)
 	}
 
 	getSqlList := store.GetSqlListExclusive
