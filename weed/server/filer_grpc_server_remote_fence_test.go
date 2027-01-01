@@ -36,7 +36,10 @@ type remoteCacheMaster struct {
 	grpcPort int
 }
 
-func (m *remoteCacheMaster) Assign(context.Context, *master_pb.AssignRequest) (*master_pb.AssignResponse, error) {
+func (m *remoteCacheMaster) Assign(_ context.Context, req *master_pb.AssignRequest) (*master_pb.AssignResponse, error) {
+	if req.Ttl != "" {
+		return &master_pb.AssignResponse{Error: "a volume that expires, ttl " + req.Ttl}, nil
+	}
 	id := m.next.Add(1)
 	return &master_pb.AssignResponse{
 		Fid:      fmt.Sprintf("%d,%x%08x", id, id, 0xc0de),

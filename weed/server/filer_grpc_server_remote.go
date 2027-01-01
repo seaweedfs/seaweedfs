@@ -160,6 +160,8 @@ func (fs *FilerServer) cacheRemoteObjectOnce(ctx context.Context, req *filer_pb.
 	if err != nil {
 		return resp, err
 	}
+	// The entry never expires, and with chunks listed nothing fetches them again.
+	so.TtlSeconds = 0
 	assignRequest, altRequest := so.ToAssignRequests(1)
 
 	// adaptive chunk size: target ~32 chunks per file to balance
