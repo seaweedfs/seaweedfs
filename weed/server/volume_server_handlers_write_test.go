@@ -616,7 +616,7 @@ func TestBatchDeleteCancelsAWriteInItsFsyncWindow(t *testing.T) {
 				deleted <- err
 			}()
 			// the delete waits behind the held write's sync lock
-			waitForGoroutine(func(stacks []byte) bool {
+			waitForGoroutine(t, func(stacks []byte) bool {
 				return bytes.Contains(stacks, []byte("(*Volume).syncDelete"))
 			})
 			release()

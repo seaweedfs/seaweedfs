@@ -76,7 +76,7 @@ func TestVolumeDeleteCancelledWhileQueuedBehindGuard(t *testing.T) {
 		_, err := vs.VolumeDelete(ctx, &volume_server_pb.VolumeDeleteRequest{VolumeId: uint32(vid)})
 		done <- err
 	}()
-	waitForGoroutine(func(stacks []byte) bool {
+	waitForGoroutine(t, func(stacks []byte) bool {
 		for _, g := range bytes.Split(stacks, []byte("\n\n")) {
 			if bytes.Contains(g, []byte("(*VolumeServer).VolumeDelete")) && bytes.Contains(g, []byte("sync.(*Mutex).Lock")) {
 				return true

@@ -2,6 +2,7 @@ package weed_server
 
 import (
 	"runtime"
+	"testing"
 	"time"
 )
 
@@ -17,9 +18,13 @@ func goroutineStacks() []byte {
 	}
 }
 
-// waitForGoroutine returns once found accepts the stacks of all goroutines.
-func waitForGoroutine(found func(stacks []byte) bool) {
-	for !found(goroutineStacks()) {
-		time.Sleep(time.Millisecond)
+// waitForGoroutine returns once found accepts the stacks of all goroutines, and
+// fails the test when that takes more than 10 seconds.
+func waitForGoroutine(t *testing.T, found func(stacks []byte) bool) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); !found(goroutineStacks()); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the goroutine to wait for never showed up")
+		}
 	}
 }
