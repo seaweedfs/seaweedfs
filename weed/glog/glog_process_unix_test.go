@@ -84,3 +84,38 @@ func TestNewLogLeavesTheLogsOthersWrite(t *testing.T) {
 		t.Error("the log of a process that ended is not counted against the limit")
 	}
 }
+
+// The local time in the names goes back when daylight saving time ends, and a
+// compressed file is newer than the one its process went on with.
+func TestLogInUseIsTheOneWrittenLast(t *testing.T) {
+	other := exec.Command("sleep", "300")
+	if err := other.Start(); err != nil {
+		t.Skip(err)
+	}
+	defer func() {
+		other.Process.Kill()
+		other.Wait()
+	}()
+
+	dir := t.TempDir()
+	now := time.Now()
+	logOf := func(stamp, suffix string, written time.Time) string {
+		name := fmt.Sprintf("%s%s.%d", prefix("INFO"), stamp, other.Process.Pid)
+		file := filepath.Join(dir, name+suffix)
+		if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(file, written, written); err != nil {
+			t.Fatal(err)
+		}
+		return name
+	}
+	open := logOf("20261101-010500", "", now.Add(-time.Minute))
+	closed := logOf("20261101-015500", "", now.Add(-2*time.Minute))
+	compressed := logOf("20261101-015600", ".gz", now)
+
+	rest := withoutLogsInUse(dir, []string{open, closed, compressed})
+	if len(rest) != 2 || rest[0] != closed || rest[1] != compressed {
+		t.Errorf("counted %v, want all but %s", rest, open)
+	}
+}
