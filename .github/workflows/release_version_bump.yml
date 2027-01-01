@@ -221,7 +221,7 @@ jobs:
           # GitHub refuses a release with more than 125000 characters of notes.
           gh api -X POST "repos/${GITHUB_REPOSITORY}/releases/generate-notes" -f tag_name="$TAG" --jq .body |
             sed -E "s|https://github.com/${GITHUB_REPOSITORY}/pull/([0-9]+)|#\1|g" > "$NOTES"
-          if [ "$(wc -c < "$NOTES")" -gt 125000 ]; then
+          if [ "$(LC_ALL=C.UTF-8 wc -m < "$NOTES")" -gt 125000 ]; then
             echo "::warning::the notes of ${TAG} are too long for a release; the last ones are left out"
             CHANGELOG=$(tail -n1 "$NOTES")
             head -c 124000 "$NOTES" | sed '$d' > "$NOTES.cut"
