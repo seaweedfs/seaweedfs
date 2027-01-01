@@ -296,16 +296,16 @@ func TestPostPolicyBucketHandlerGatesAclFields(t *testing.T) {
 	}
 }
 
-func TestPostRequestsAcl(t *testing.T) {
+func TestRequestsAcl(t *testing.T) {
 	for _, header := range []string{
 		s3_constants.AmzCannedAcl, s3_constants.AmzAclFullControl, s3_constants.AmzAclRead,
 		s3_constants.AmzAclReadAcp, s3_constants.AmzAclWrite, s3_constants.AmzAclWriteAcp,
 	} {
 		req := httptest.NewRequest(http.MethodPost, "/"+postAuthzBucket, nil)
 		req.Header.Set(header, "x")
-		assert.True(t, postRequestsAcl(req), "%s must trip the ACL gate", header)
+		assert.True(t, requestsAcl(req), "%s must trip the ACL gate", header)
 	}
-	assert.False(t, postRequestsAcl(httptest.NewRequest(http.MethodPost, "/"+postAuthzBucket, nil)))
+	assert.False(t, requestsAcl(httptest.NewRequest(http.MethodPost, "/"+postAuthzBucket, nil)))
 }
 
 // TestAuthorizeObjectAclWrite covers the acl authorization decision at the
@@ -819,6 +819,71 @@ func TestPostPolicyBucketHandlerAclPolicyWithAuthDisabled(t *testing.T) {
 	rec = httptest.NewRecorder()
 	s3a.PostPolicyBucketHandler(rec, newSignedPostRequestFor(t, key, postAdminAccessKey, postAdminSecretKey, nil))
 	assert.Equal(t, http.StatusNoContent, rec.Code, "an upload without an ACL is not a PutObjectAcl, body: %s", rec.Body.String())
+}
+
+// As for a PutObject with an ACL, a Deny in the bucket policy holds for administrators too.
+func TestPostPolicyBucketHandlerAclPolicyForAdministrator(t *testing.T) {
+	const key = "uploads/pic.png"
+	s3a, filer := newColdPostAclWriterServer(t, fmt.Sprintf(`{
+		"Version": "2012-10-17",
+		"Statement": [{"Effect": "Deny", "Principal": "*", "Action": ["s3:PutObjectAcl"], "Resource": ["arn:aws:s3:::%s/*"]}]
+	}`, postAuthzBucket))
+	require.NoError(t, s3a.iam.loadS3ApiConfiguration(&iam_pb.S3ApiConfiguration{
+		Identities: []*iam_pb.Identity{{
+			Name:        "admin",
+			Account:     &iam_pb.Account{Id: "000000000000", DisplayName: "admin"},
+			Credentials: []*iam_pb.Credential{{AccessKey: postAdminAccessKey, SecretKey: postAdminSecretKey}},
+			Actions:     []string{s3_constants.ACTION_ADMIN},
+		}},
+	}))
+
+	rec := httptest.NewRecorder()
+	s3a.PostPolicyBucketHandler(rec, newSignedPostRequestFor(t, key, postAdminAccessKey, postAdminSecretKey, map[string]string{"acl": "public-read"}))
+	assert.Equal(t, http.StatusForbidden, rec.Code, "body: %s", rec.Body.String())
+	assert.NotContains(t, filer.entries, "/buckets/"+postAuthzBucket+"/"+key)
+
+	rec = httptest.NewRecorder()
+	s3a.PostPolicyBucketHandler(rec, newSignedPostRequestFor(t, key, postAdminAccessKey, postAdminSecretKey, nil))
+	assert.Equal(t, http.StatusNoContent, rec.Code, "body: %s", rec.Body.String())
+}
+
+// A Deny on the tags of an object is decided on those that the replaced object has.
+func TestPostPolicyBucketHandlerAclPolicyOnStoredTags(t *testing.T) {
+	const key = "uploads/pic.png"
+	for _, auth := range []string{"writer", "administrator", "off"} {
+		for class, want := range map[string]int{"public": http.StatusNoContent, "private": http.StatusForbidden} {
+			t.Run(auth+"/"+class, func(t *testing.T) {
+				s3a, filer := newColdPostAclWriterServer(t, fmt.Sprintf(`{
+					"Version": "2012-10-17",
+					"Statement": [{"Effect": "Deny", "Principal": "*", "Action": ["s3:PutObjectAcl"], "Resource": ["arn:aws:s3:::%s/*"],
+						"Condition": {"StringNotEquals": {"s3:ExistingObjectTag/class": "public"}}}]
+				}`, postAuthzBucket))
+				s3a.iam.objectEntryForPolicy = s3a.objectEntryForPolicy
+				accessKey, secretKey := postAclAccessKey, postAclSecretKey
+				switch auth {
+				case "administrator":
+					accessKey, secretKey = postAdminAccessKey, postAdminSecretKey
+					require.NoError(t, s3a.iam.loadS3ApiConfiguration(&iam_pb.S3ApiConfiguration{
+						Identities: []*iam_pb.Identity{{
+							Name:        "admin",
+							Credentials: []*iam_pb.Credential{{AccessKey: accessKey, SecretKey: secretKey}},
+							Actions:     []string{s3_constants.ACTION_ADMIN},
+						}},
+					}))
+				case "off":
+					s3a.iam.isAuthEnabled = false
+				}
+				filer.mu.Lock()
+				filer.entries["/buckets/"+postAuthzBucket+"/"+key] = &filer_pb.Entry{Name: "pic.png", Attributes: &filer_pb.FuseAttributes{},
+					Extended: map[string][]byte{s3_constants.AmzObjectTaggingPrefix + "class": []byte(class)}}
+				filer.mu.Unlock()
+
+				rec := httptest.NewRecorder()
+				s3a.PostPolicyBucketHandler(rec, newSignedPostRequestFor(t, key, accessKey, secretKey, map[string]string{"acl": "public-read"}))
+				assert.Equal(t, want, rec.Code, "body: %s", rec.Body.String())
+			})
+		}
+	}
 }
 
 // A POST upload is authenticated by its form, so s3:authType is POST for bucket

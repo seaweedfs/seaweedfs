@@ -353,6 +353,10 @@ func (s *Server) Auth(handler http.HandlerFunc) http.HandlerFunc {
 			if identity != nil {
 				ctx = s3_constants.SetIdentityInContext(ctx, identity)
 			}
+			// Without authentication nobody has looked at the token.
+			if s.authEnabled() {
+				ctx = s3tables.WithCallerSession(ctx, r)
+			}
 			r = r.WithContext(ctx)
 		}
 

@@ -771,6 +771,10 @@ func (s3a *S3ApiServer) handleDirectoryObjectRequest(w http.ResponseWriter, r *h
 		// Versioned directory keys must authorize and serve the selected version,
 		// rather than an unrelated directory marker at the regular filer path.
 		versioned, err := s3a.isVersioningConfigured(bucket)
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			s3a.writeAnonymousAwareNotFound(w, r, bucket, s3err.ErrNoSuchBucket)
+			return true
+		}
 		if err != nil {
 			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
 			return true

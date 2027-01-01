@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"slices"
 	"strings"
 	"time"
 
@@ -188,17 +189,16 @@ func (r *rowIngest) run(ctx context.Context, bucket, tablePath string, want *row
 	if err != nil {
 		return result, errors.Join(append(cleanup, err)...)
 	}
-	result.more = len(run) < len(refs)
-
 	w := &tableAppendWriter{
 		h: r.h, client: r.client, bucket: bucket, dataPath: state.DataPath,
 		schema: schema, spec: spec, sortOrderID: meta.DefaultSortOrder(),
 		manifestPrefix: "rows", requireNoTtl: true,
 	}
-	if err := r.write(ctx, t, w, run); err != nil {
+	if run, err = r.write(ctx, t, w, run); err != nil {
 		w.remove(w.files)
 		return result, errors.Join(append(cleanup, err)...)
 	}
+	result.more = len(run) < len(refs)
 	next := watermark
 	next.Sequence = run[len(run)-1].Sequence
 	for _, ref := range run {
@@ -247,12 +247,18 @@ func rowIngestRun(refs []rowchannel.BatchRef, schemaID, specID int) ([]rowchanne
 }
 
 // write reads the batches of run and writes their rows as data files, one
-// partition value each, in sequence order within a partition.
-func (r *rowIngest) write(ctx context.Context, t rowchannel.Table, w *tableAppendWriter, run []rowchannel.BatchRef) error {
+// partition value each, in sequence order within a partition. It returns the
+// batches written: those before the first of another schema or spec.
+func (r *rowIngest) write(ctx context.Context, t rowchannel.Table, w *tableAppendWriter, run []rowchannel.BatchRef) ([]rowchannel.BatchRef, error) {
 	partitioner, err := rowingest.NewPartitioner(w.schema, w.spec)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	validator, err := rowingest.NewValidator(w.schema)
+	if err != nil {
+		return nil, err
+	}
+	columns := validator.ArrowSchema().Fields()
 	groups := map[string]*tableFileRows[rowSlice]{}
 	var order []string
 	defer func() {
@@ -261,31 +267,38 @@ func (r *rowIngest) write(ctx context.Context, t rowchannel.Table, w *tableAppen
 		}
 	}()
 	name := fmt.Sprintf("%d-%d", run[0].Sequence, run[len(run)-1].Sequence)
-	for _, ref := range run {
+	for i, ref := range run {
 		header, rec, err := r.in.ReadBatch(ctx, t, ref)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		err = r.split(ctx, w, partitioner, header, ref, rec, groups, &order, name)
+		if err = checkPinned(header, ref, w.schema, w.spec); err == nil && !sameColumns(columns, rec.Schema().Fields()) {
+			err = fmt.Errorf("%w: the rows of batch %d have other columns than schema %d", errRowIngestSchemaChanged, ref.Sequence, header.SchemaID)
+		}
+		if err != nil && i > 0 && errors.Is(err, errRowIngestSchemaChanged) {
+			rec.Release()
+			run = run[:i]
+			break
+		}
+		if err == nil {
+			err = r.split(ctx, w, partitioner, ref, rec, groups, &order, name)
+		}
 		rec.Release()
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
 	for _, key := range order {
 		if err := groups[key].flush(ctx); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return nil
+	return run, nil
 }
 
-// split checks a batch against the table's schema and spec and adds its rows
-// to the group of their partition value, a contiguous slice at a time.
-func (r *rowIngest) split(ctx context.Context, w *tableAppendWriter, partitioner *rowingest.Partitioner, header *rowchannel.BatchHeader, ref rowchannel.BatchRef, rec arrow.RecordBatch, groups map[string]*tableFileRows[rowSlice], order *[]string, name string) error {
-	if err := checkPinned(header, ref, w.schema, w.spec); err != nil {
-		return err
-	}
+// split adds a batch's rows to the group of their partition value, a
+// contiguous slice at a time.
+func (r *rowIngest) split(ctx context.Context, w *tableAppendWriter, partitioner *rowingest.Partitioner, ref rowchannel.BatchRef, rec arrow.RecordBatch, groups map[string]*tableFileRows[rowSlice], order *[]string, name string) error {
 	b := &rowingest.Batch{Record: rec, Rows: int(rec.NumRows())}
 	if err := partitioner.Assign(b); err != nil {
 		return fmt.Errorf("partition batch %d: %w", ref.Sequence, err)
@@ -341,6 +354,25 @@ func checkPinned(header *rowchannel.BatchHeader, ref rowchannel.BatchRef, schema
 		return fmt.Errorf("%w: batch %d pins a schema %d or spec %d that differs from the table's", errRowIngestSchemaChanged, ref.Sequence, header.SchemaID, header.SpecID)
 	}
 	return nil
+}
+
+// sameColumns reports whether a batch with the columns got holds rows of a
+// table with the columns want: the same field IDs and types in the same
+// order, and none nullable that the table requires.
+func sameColumns(want, got []arrow.Field) bool {
+	return slices.EqualFunc(want, got, func(w, g arrow.Field) bool {
+		wantID, _ := w.Metadata.GetValue(table.ArrowParquetFieldIDKey)
+		gotID, _ := g.Metadata.GetValue(table.ArrowParquetFieldIDKey)
+		if wantID != gotID || g.Nullable && !w.Nullable {
+			return false
+		}
+		nested, ok := w.Type.(arrow.NestedType)
+		if !ok {
+			return arrow.TypeEqual(w.Type, g.Type)
+		}
+		other, ok := g.Type.(arrow.NestedType)
+		return ok && nested.ID() == other.ID() && sameColumns(nested.Fields(), other.Fields())
+	})
 }
 
 // commit appends w's files in one snapshot whose catalog write moves the

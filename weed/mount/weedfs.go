@@ -2570,10 +2570,37 @@ func (option *Option) setupUniqueCacheDirectory() {
 		// takeover generations that crashed are stale.
 		option.removeStaleTakeoverCacheDirs(cacheUniqueId)
 	}
-	option.uniqueCacheDirForRead = path.Join(option.CacheDirForRead, cacheUniqueId)
-	os.MkdirAll(option.uniqueCacheDirForRead, os.FileMode(0777)&^option.Umask)
-	option.uniqueCacheDirForWrite = filepath.Join(path.Join(option.CacheDirForWrite, cacheUniqueId), "swap")
-	os.MkdirAll(option.uniqueCacheDirForWrite, os.FileMode(0777)&^option.Umask)
+	var err error
+	if option.uniqueCacheDirForRead, err = privateCacheDir(option.CacheDirForRead, cacheUniqueId); err != nil {
+		glog.Fatalf("cache directory: %v", err)
+	}
+	writeDir := option.uniqueCacheDirForRead
+	if option.CacheDirForWrite != option.CacheDirForRead {
+		if dir, err := privateCacheDir(option.CacheDirForWrite, cacheUniqueId); err != nil {
+			glog.Errorf("write cache directory, using the one for reads instead: %v", err)
+		} else {
+			writeDir = dir
+		}
+	}
+	option.uniqueCacheDirForWrite = filepath.Join(writeDir, "swap")
+	os.MkdirAll(option.uniqueCacheDirForWrite, 0700)
+}
+
+// privateCacheDir returns base/id or, when that is not this user's alone, a new
+// directory beside it. That one has the takeover suffix, so that the next normal
+// start removes it if this process does not.
+func privateCacheDir(base, id string) (string, error) {
+	dir := filepath.Join(base, id)
+	refused := util.EnsurePrivateDir(dir)
+	if refused == nil {
+		return dir, nil
+	}
+	other, err := os.MkdirTemp(filepath.Dir(dir), id+takeoverCacheSuffix+"*")
+	if err != nil {
+		return "", fmt.Errorf("%w; %w", refused, err)
+	}
+	glog.Warningf("cache directory: %v, using %s instead", refused, other)
+	return other, nil
 }
 
 // takeoverCacheSuffix separates the instance of a process that took a mount

@@ -136,6 +136,8 @@ func TestLoadConfigurationByStateOfAnIdentityFile(t *testing.T) {
 		{name: "empty", file: &filer_pb.Entry{}, want: lacksX, identities: []string{"other"}},
 		{name: "cut off", file: &filer_pb.Entry{Content: []byte(`{"name":"x`)}, want: lacksX, identities: []string{"other"}},
 		{name: "nameless", file: &filer_pb.Entry{Content: []byte(`{}`)}, want: lacksX, identities: []string{"other"}},
+		{name: "null", file: &filer_pb.Entry{Content: []byte(`null`)}, want: lacksX, identities: []string{"other"}},
+		{name: "null credential", file: &filer_pb.Entry{Content: []byte(`{"name":"x","credentials":[null]}`)}, want: lacksX, identities: []string{"other"}},
 		{name: "chunked, legacy copy", file: &filer_pb.Entry{Chunks: chunked}, legacy: "x", want: fails},
 		{name: "empty, legacy copy of another name", file: &filer_pb.Entry{}, legacy: "y", want: fails},
 		{name: "gone", file: &filer_pb.Entry{}, goneLookup: true, identities: []string{"other"}},
@@ -193,6 +195,23 @@ func TestLoadConfigurationByStateOfAnIdentityFile(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A user whose file cannot be read exists: it is not created over, but can be deleted.
+func TestCreateUserOverAnUnreadableFile(t *testing.T) {
+	ctx := context.Background()
+	store, server := newPolicyTestStoreWithServer(t)
+	identDir := filer.IamConfigDirectory + "/" + IamIdentitiesDirectory
+	putEntry(t, server, identDir, "x.json", []byte(`{"name":"x","credentials":[null]}`))
+	require.Error(t, store.CreateUser(ctx, &iam_pb.Identity{Name: "x"}))
+	_, err := store.GetUser(ctx, "x")
+	require.Error(t, err, "the file was replaced")
+	require.Error(t, store.ChangeUser(ctx, "x", func(*iam_pb.Identity) error {
+		t.Error("changed a user that cannot be read")
+		return nil
+	}))
+	require.NoError(t, store.DeleteUser(ctx, "x"))
+	require.NoError(t, store.CreateUser(ctx, &iam_pb.Identity{Name: "x"}))
 }
 
 // A filer that does not answer says nothing about the identity.

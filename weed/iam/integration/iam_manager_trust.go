@@ -31,13 +31,9 @@ func (m *IAMManager) ResolveRoleForPrincipal(ctx context.Context, roleArn, princ
 		return nil, fmt.Errorf("IAM manager not initialized")
 	}
 
-	// Extract role name from ARN
-	roleName := utils.ExtractRoleNameFromArn(roleArn)
-
-	// Get role definition
-	roleDef, err := m.roleStore.GetRole(ctx, m.getFilerAddress(), roleName)
+	roleDef, err := m.requestedRole(ctx, roleArn)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get role %s: %w", roleName, err)
+		return nil, fmt.Errorf("failed to get role %s: %w", utils.ExtractRoleNameFromArn(roleArn), err)
 	}
 
 	if roleDef.TrustPolicy == nil {
@@ -89,17 +85,22 @@ func (m *IAMManager) accountNames(principalArn string) []string {
 	return utils.AccountNames(principalArn, iam.DefaultAccountID, accountID)
 }
 
+// accountID returns the account of this server, the placeholder if it has none.
+func (m *IAMManager) accountID() string {
+	if m.stsService != nil && m.stsService.Config != nil && m.stsService.Config.AccountId != "" {
+		return m.stsService.Config.AccountId
+	}
+	return iam.DefaultAccountID
+}
+
 // webIdentityProviderNames returns the names that a trust policy can have for the
 // provider of an issuer: the URL of the issuer, with and without its scheme, and
 // the ARN of the provider. An ARN has the account of the provider, which is that
 // of this server if it belongs to none, or leaves the account out, as the ARNs
 // of roles do here.
 func (m *IAMManager) webIdentityProviderNames(issuer, roleAccountID string) []string {
-	account := iam.DefaultAccountID
+	account := m.accountID()
 	if m.stsService != nil {
-		if m.stsService.Config != nil && m.stsService.Config.AccountId != "" {
-			account = m.stsService.Config.AccountId
-		}
 		// A provider of the IAM API goes by its ARN.
 		if provider, ok := m.stsService.WebIdentityProvider(issuer, roleAccountID); ok {
 			if arn := strings.SplitN(provider.Name(), ":", 6); len(arn) == 6 && arn[0] == "arn" && arn[4] != "" {

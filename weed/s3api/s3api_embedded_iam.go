@@ -78,6 +78,25 @@ func (e *EmbeddedIamApi) canPersistIdentity(skipPersist bool, userName string) b
 	return e.credentialManager != nil && !skipPersist && !e.credentialManager.IsStaticIdentity(userName)
 }
 
+// StaticUserError returns an error if an IAM action changes a user of the server's configuration
+// file, or one of the environment. The server reads such a user from there alone, so a change of
+// the store would be answered with success and have no effect: a key that was deleted or
+// deactivated went on working, and a new one never did. What the user gets from a group applies.
+func StaticUserError(cm *credential.CredentialManager, action string, values url.Values) error {
+	userName := ""
+	switch action {
+	case "CreateAccessKey", "DeleteAccessKey", "UpdateAccessKey", "PutUserPolicy", "AttachUserPolicy",
+		"TagUser", "UntagUser", "SetUserStatus", "DeleteUser":
+		userName = values.Get("UserName")
+	case "CreateServiceAccount":
+		userName = values.Get("ParentUser")
+	}
+	if userName == "" || cm == nil || !cm.IsStaticIdentity(userName) {
+		return nil
+	}
+	return fmt.Errorf("user %s is in the configuration of the server, and is changed there", userName)
+}
+
 // groupsWithMember returns the groups in s3cfg that list userName as a member. Taken before a
 // handler renames or removes the user, it names the group records that handler will change.
 func groupsWithMember(s3cfg *iam_pb.S3ApiConfiguration, userName string) []*iam_pb.Group {
@@ -261,7 +280,7 @@ func (e *EmbeddedIamApi) persistRenamedIdentity(ctx context.Context, s3cfg *iam_
 }
 
 // undoInlinePolicyCopy removes the inline policies that UpdateUser copied to the new name of a user
-// that kept its old one. Left there, they go to whoever has that name.
+// that was refused because somebody else has that name by now, and would get them.
 func (e *EmbeddedIamApi) undoInlinePolicyCopy(ctx context.Context, oldName, newName string) {
 	_, err := e.credentialManager.GetUser(ctx, oldName)
 	if errors.Is(err, credential.ErrUserNotFound) {
@@ -298,6 +317,18 @@ func (e *EmbeddedIamApi) deleteIdentity(ctx context.Context, userName string, gr
 	policyNames, err := e.credentialManager.ListUserInlinePolicies(ctx, userName)
 	if err != nil {
 		return fmt.Errorf("list inline policies for %s: %w", userName, err)
+	}
+	if len(policyNames) > 0 {
+		// If the delete fails half way, the user may not keep the actions of its policies
+		// without them.
+		stored, err := e.credentialManager.GetUser(ctx, userName)
+		if err == nil {
+			stored.Actions = nil
+			err = e.credentialManager.UpdateUser(ctx, userName, stored)
+		}
+		if err != nil && !errors.Is(err, credential.ErrUserNotFound) {
+			return err
+		}
 	}
 	for _, policyName := range policyNames {
 		if err := e.credentialManager.DeleteUserInlinePolicy(ctx, userName, policyName); err != nil {
@@ -486,6 +517,7 @@ const (
 	MaxManagedPoliciesPerUser = 10   // Maximum managed policies attached to a user
 	MaxUserTags               = 50   // Maximum tags per user
 	MaxTagsPerRole            = 50   // Maximum tags per role
+	MaxTagsPerPolicy          = 50   // Maximum tags per managed policy
 	MaxUserTagKeyLength       = 128  // Maximum tag key length
 	MaxUserTagValueLength     = 256  // Maximum tag value length
 )
@@ -886,6 +918,21 @@ func (e *EmbeddedIamApi) UpdateUser(ctx context.Context, s3cfg *iam_pb.S3ApiConf
 		return resp, &iamError{Code: iam.ErrCodeEntityAlreadyExistsException, Error: fmt.Errorf("%s is the name of an account", newUserName)}
 	}
 
+	var userPolicies map[string]policy_engine.PolicyDocument
+	if e.credentialManager != nil {
+		var err error
+		if userPolicies, err = e.userInlinePolicies(ctx, userName); err != nil {
+			return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
+		}
+		existing, err := e.userInlinePolicies(ctx, newUserName)
+		if err != nil {
+			return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
+		}
+		if !LeftByRename(existing, userPolicies) {
+			return resp, &iamError{Code: iam.ErrCodeEntityAlreadyExistsException, Error: fmt.Errorf("inline policies already exist for user %s", newUserName)}
+		}
+	}
+
 	// Migrate the credential store's view of this user before the rename
 	// takes effect. Stores with referential integrity (Postgres) MUST
 	// implement UserRenamer: per-row Put / Get / Delete migration would
@@ -905,19 +952,8 @@ func (e *EmbeddedIamApi) UpdateUser(ctx context.Context, s3cfg *iam_pb.S3ApiConf
 			// Fallback: copy the inline policies under the new name and
 			// let the subsequent SaveConfiguration prune CASCADE the old
 			// rows. Only safe for stores without FK enforcement.
-			policyNames, err := e.credentialManager.ListUserInlinePolicies(ctx, userName)
-			if err != nil {
-				return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: fmt.Errorf("list inline policies for %s: %w", userName, err)}
-			}
-			for _, policyName := range policyNames {
-				doc, err := e.credentialManager.GetUserInlinePolicy(ctx, userName, policyName)
-				if err != nil {
-					return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: fmt.Errorf("read inline policy %s for %s: %w", policyName, userName, err)}
-				}
-				if doc == nil {
-					continue
-				}
-				if err := e.credentialManager.PutUserInlinePolicy(ctx, newUserName, policyName, *doc); err != nil {
+			for policyName, doc := range userPolicies {
+				if err := e.credentialManager.PutUserInlinePolicy(ctx, newUserName, policyName, doc); err != nil {
 					return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: fmt.Errorf("copy inline policy %s to %s: %w", policyName, newUserName, err)}
 				}
 			}
@@ -941,6 +977,36 @@ func (e *EmbeddedIamApi) UpdateUser(ctx context.Context, s3cfg *iam_pb.S3ApiConf
 		}
 	}
 	return resp, nil
+}
+
+// LeftByRename reports whether the inline policies stored under the new name of a user can be
+// copies that an earlier rename left when it failed: each is one of the user's own. Others
+// would be given to the user by the rename.
+func LeftByRename(existing, own map[string]policy_engine.PolicyDocument) bool {
+	for policyName, doc := range existing {
+		if ownDoc, found := own[policyName]; !found || !reflect.DeepEqual(doc, ownDoc) {
+			return false
+		}
+	}
+	return true
+}
+
+func (e *EmbeddedIamApi) userInlinePolicies(ctx context.Context, userName string) (map[string]policy_engine.PolicyDocument, error) {
+	policyNames, err := e.credentialManager.ListUserInlinePolicies(ctx, userName)
+	if err != nil {
+		return nil, fmt.Errorf("list inline policies for %s: %w", userName, err)
+	}
+	policies := make(map[string]policy_engine.PolicyDocument, len(policyNames))
+	for _, policyName := range policyNames {
+		doc, err := e.credentialManager.GetUserInlinePolicy(ctx, userName, policyName)
+		if err != nil {
+			return nil, fmt.Errorf("read inline policy %s for %s: %w", policyName, userName, err)
+		}
+		if doc != nil {
+			policies[policyName] = *doc
+		}
+	}
+	return policies, nil
 }
 
 // CreateAccessKey creates an access key for a user.
@@ -1064,7 +1130,11 @@ func (e *EmbeddedIamApi) CreatePolicy(ctx context.Context, values url.Values) (*
 	if existing != nil || e.iam != nil && e.iam.isStaticPolicy(policyName) {
 		return resp, &iamError{Code: iam.ErrCodeEntityAlreadyExistsException, Error: fmt.Errorf("policy %s already exists", policyName)}
 	}
-	if err := e.credentialManager.CreatePolicy(ctx, policyName, policyDocument); err != nil {
+	details, iamErr := newPolicyDetails(policyName, values)
+	if iamErr != nil {
+		return resp, iamErr
+	}
+	if err := e.credentialManager.CreatePolicyWithDetails(ctx, policyName, policyDocument, details); err != nil {
 		return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
 	}
 
@@ -1079,6 +1149,7 @@ func (e *EmbeddedIamApi) CreatePolicy(ctx context.Context, values url.Values) (*
 	resp.CreatePolicyResult.Policy.Path = &path
 	resp.CreatePolicyResult.Policy.DefaultVersionId = &defaultVersionId
 	resp.CreatePolicyResult.Policy.IsAttachable = &isAttachable
+	resp.CreatePolicyResult.Policy.Tags = userTags(details.Tags)
 	return resp, nil
 }
 
@@ -1310,13 +1381,18 @@ func (e *EmbeddedIamApi) GetPolicy(ctx context.Context, values url.Values) (*iam
 		return resp, &iamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf("policy %s not found", policyName)}
 	}
 
+	details, err := e.credentialManager.GetPolicyDetails(ctx, policyName)
+	if err != nil {
+		return resp, &iamError{Code: policyErrCode(err), Error: err}
+	}
+
 	policyNameCopy := policyName
 	policyArnCopy := iamPolicyArn(policyName)
 	policyId := iamHash(&policyNameCopy)
 	path := "/"
 	defaultVersionId := "v1"
 	isAttachable := true
-	resp.GetPolicyResult.Policy = iam.Policy{
+	resp.GetPolicyResult.Policy.Policy = iam.Policy{
 		PolicyName:       &policyNameCopy,
 		Arn:              &policyArnCopy,
 		PolicyId:         &policyId,
@@ -1324,6 +1400,10 @@ func (e *EmbeddedIamApi) GetPolicy(ctx context.Context, values url.Values) (*iam
 		DefaultVersionId: &defaultVersionId,
 		IsAttachable:     &isAttachable,
 	}
+	if details.Description != "" {
+		resp.GetPolicyResult.Policy.Description = &details.Description
+	}
+	resp.GetPolicyResult.Policy.Tags = userTags(details.Tags)
 	return resp, nil
 }
 
@@ -1437,7 +1517,7 @@ func (e *EmbeddedIamApi) CreatePolicyVersion(ctx context.Context, values url.Val
 		return resp, &iamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf("policy %s not found", policyName)}
 	}
 	if err := e.credentialManager.UpdatePolicy(ctx, policyName, policyDocument); err != nil {
-		return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
+		return resp, &iamError{Code: policyErrCode(err), Error: err}
 	}
 
 	versionID := "v1"
@@ -1668,7 +1748,7 @@ func (e *EmbeddedIamApi) recomputeActions(ctx context.Context, userName, deleted
 
 // inlinePolicyErrCode is the code for an inline policy that was not stored.
 func inlinePolicyErrCode(err error) string {
-	if errors.Is(err, credential.ErrPolicyNotKept) {
+	if errors.Is(err, credential.ErrPolicyNotKept) || errors.Is(err, credential.ErrGroupPolicyNotKept) {
 		return iam.ErrCodeInvalidInputException
 	}
 	return iam.ErrCodeServiceFailureException
@@ -3239,7 +3319,8 @@ func iamActionResources(action, targetUserName string, form url.Values) []string
 	case "CreatePolicy":
 		kind, names = "policy/", []string{form.Get("PolicyName")}
 	case "GetPolicy", "DeletePolicy", "ListEntitiesForPolicy",
-		"CreatePolicyVersion", "GetPolicyVersion", "DeletePolicyVersion", "ListPolicyVersions":
+		"CreatePolicyVersion", "GetPolicyVersion", "DeletePolicyVersion", "ListPolicyVersions",
+		"TagPolicy", "UntagPolicy", "ListPolicyTags":
 		// weed iam goes by the whole name after policy/, the S3 gateway leaves
 		// out a path before it
 		_, name, _ := strings.Cut(form.Get("PolicyArn"), ":policy/")
@@ -3273,9 +3354,9 @@ func withIamRequestTagConditions(r *http.Request, action string) *http.Request {
 	var tags []*iam_pb.UserTag
 	var tagKeys []string
 	switch action {
-	case "CreateUser", "TagUser", actionCreateRole, actionTagRole:
+	case "CreateUser", "TagUser", actionCreateRole, actionTagRole, "CreatePolicy", "TagPolicy":
 		tags, _ = parseTagListParams(r.PostForm)
-	case "UntagUser", actionUntagRole:
+	case "UntagUser", actionUntagRole, "UntagPolicy":
 		tagKeys, _ = parseTagKeysParams(r.PostForm)
 	}
 	if len(tags) == 0 && len(tagKeys) == 0 {
@@ -3325,9 +3406,16 @@ func (iam *IdentityAccessManagement) AuthorizeIamAction(r *http.Request, identit
 		return s3err.ErrAccessDenied
 	}
 	r = withIamRequestTagConditions(r, action)
-	// AWS also requires iam:TagUser to create a user with tags, and iam:TagRole for a role.
-	if tagAction := map[string]string{"CreateUser": "TagUser", actionCreateRole: actionTagRole}[action]; tagAction != "" && iamRequestNamesTags(r.PostForm) {
-		if errCode := iam.AuthorizeIamAction(r, identity, tagAction, targetUserName); errCode != s3err.ErrNone {
+	// AWS also requires iam:TagUser to create a user with tags, iam:TagRole for a role, and
+	// iam:TagPolicy for a policy.
+	if tagAction := map[string]string{"CreateUser": "TagUser", actionCreateRole: actionTagRole, "CreatePolicy": "TagPolicy"}[action]; tagAction != "" && iamRequestNamesTags(r.PostForm) {
+		tagging := r
+		if action == "CreatePolicy" {
+			// The tags are for the new policy, whatever else the request names.
+			tagging = r.Clone(r.Context())
+			tagging.PostForm.Set("PolicyArn", iamPolicyArn(r.PostForm.Get("PolicyName")))
+		}
+		if errCode := iam.AuthorizeIamAction(tagging, identity, tagAction, targetUserName); errCode != s3err.ErrNone {
 			return errCode
 		}
 	}
@@ -3362,10 +3450,7 @@ func (iam *IdentityAccessManagement) authorizeIamActionOn(r *http.Request, ident
 	// A session caller's name is a federated subject or session id, not the
 	// local user of the same name.
 	if !iam.selfServiceRequiresGrant && iamRequiresAdminForOthers(action) && !hasSessionToken(r) && targetUserName == identity.Name {
-		if iam.isActionExplicitlyDeniedByApplicablePolicies(r, identity, Action("iam:"+action), fmt.Sprintf("arn:aws:iam:::user/%s", identity.Name), "") {
-			return s3err.ErrAccessDenied
-		}
-		return s3err.ErrNone
+		return iam.explicitDenyByApplicablePolicies(r, identity, Action("iam:"+action), fmt.Sprintf("arn:aws:iam:::user/%s", identity.Name), "")
 	}
 	return iam.verifyActionBeyondS3(r, identity, Action("iam:"+action), resource)
 }
@@ -3466,19 +3551,25 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 	// Lock to prevent concurrent read-modify-write race conditions
 	e.policyLock.Lock()
 	defer e.policyLock.Unlock()
+	// A change takes several writes. It is completed also when the client is gone.
+	ctx = context.WithoutCancel(ctx)
 
 	action := values.Get("Action")
 	if e.readOnly {
 		switch action {
 		case "ListUsers", "ListAccessKeys", "GetAccessKeyLastUsed", "GetUser", "GetUserPolicy", "ListUserPolicies", "ListAttachedUserPolicies", "ListPolicies", "GetPolicy", "ListEntitiesForPolicy", "ListPolicyVersions", "GetPolicyVersion", "ListServiceAccounts", "GetServiceAccount",
 			"GetGroup", "ListGroups", "ListAttachedGroupPolicies", "GetGroupPolicy", "ListGroupPolicies", "ListGroupsForUser",
-			"ListUserTags",
+			"ListUserTags", "ListPolicyTags",
 			actionListOpenIDConnectProviders, actionGetOpenIDConnectProvider,
 			actionGetRole, actionListRoles, actionListAttachedRolePolicies, actionListRolePolicies, actionGetRolePolicy, actionListRoleTags, actionListInstanceProfilesForRole:
 			// Allowed read-only actions
 		default:
 			return nil, &iamError{Code: s3err.GetAPIError(s3err.ErrAccessDenied).Code, Error: fmt.Errorf("IAM write operations are disabled on this server")}
 		}
+	}
+
+	if err := StaticUserError(e.credentialManager, action, values); err != nil {
+		return nil, &iamError{Code: iam.ErrCodeUnmodifiableEntityException, Error: err}
 	}
 
 	// OIDC provider actions don't operate on S3ApiConfiguration; dispatch
@@ -3593,7 +3684,9 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 				var err error
 				renamed, err = e.persistRenamedIdentity(ctx, s3cfg, userName, newUserName, groups, accounts)
 				if err != nil {
-					e.undoInlinePolicyCopy(context.WithoutCancel(ctx), userName, newUserName)
+					if errors.Is(err, credential.ErrUserAlreadyExists) {
+						e.undoInlinePolicyCopy(context.WithoutCancel(ctx), userName, newUserName)
+					}
 					return nil, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
 				}
 			}
@@ -3777,6 +3870,27 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 	case "GetPolicy":
 		var iamErr *iamError
 		response, iamErr = e.GetPolicy(ctx, values)
+		if iamErr != nil {
+			return nil, iamErr
+		}
+		changed = false
+	case "TagPolicy":
+		var iamErr *iamError
+		response, iamErr = e.TagPolicy(ctx, values)
+		if iamErr != nil {
+			return nil, iamErr
+		}
+		changed = false
+	case "UntagPolicy":
+		var iamErr *iamError
+		response, iamErr = e.UntagPolicy(ctx, values)
+		if iamErr != nil {
+			return nil, iamErr
+		}
+		changed = false
+	case "ListPolicyTags":
+		var iamErr *iamError
+		response, iamErr = e.ListPolicyTags(ctx, values)
 		if iamErr != nil {
 			return nil, iamErr
 		}

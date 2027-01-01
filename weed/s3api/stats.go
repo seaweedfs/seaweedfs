@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 
@@ -51,7 +52,8 @@ func track(f http.HandlerFunc, action string) http.HandlerFunc {
 			// %q keeps requester- and key-supplied bytes (e.g. newlines) on one line
 			glog.Infof("%q %s %q %d %s", requester, r.Method, r.URL.Path, recorder.Status, elapsed)
 		}
-		if recorder.Status == http.StatusForbidden {
+		// a label that is no valid UTF-8 panics, and a client can send any name
+		if recorder.Status == http.StatusForbidden || !utf8.ValidString(bucket) {
 			bucket = ""
 		}
 		stats_collect.S3RequestHistogram.WithLabelValues(action, bucket).Observe(elapsed.Seconds())

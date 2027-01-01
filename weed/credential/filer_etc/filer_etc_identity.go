@@ -30,6 +30,19 @@ const (
 	IamLegacyIdentityOldFile    = "identity.json.old"
 )
 
+// parseIdentity reads the file of an identity. Nothing that goes through the
+// credentials of one expects a null there.
+func parseIdentity(content []byte) (*iam_pb.Identity, error) {
+	identity := &iam_pb.Identity{}
+	if err := json.Unmarshal(content, identity); err != nil {
+		return nil, err
+	}
+	if slices.Contains(identity.Credentials, nil) {
+		return nil, errors.New("a credential is null")
+	}
+	return identity, nil
+}
+
 func (store *FilerEtcStore) LoadConfiguration(ctx context.Context) (*iam_pb.S3ApiConfiguration, error) {
 	s3cfg := &iam_pb.S3ApiConfiguration{}
 
@@ -164,12 +177,12 @@ func (store *FilerEtcStore) loadFromMultiFile(ctx context.Context, s3cfg *iam_pb
 				}
 			}
 
-			identity := &iam_pb.Identity{}
+			var identity *iam_pb.Identity
 			if err != nil {
 				err = fmt.Errorf("failed to read identity file %s: %w", entry.Name, err)
 			} else if len(content) == 0 {
 				err = fmt.Errorf("identity file %s is empty", entry.Name)
-			} else if err = json.Unmarshal(content, identity); err != nil {
+			} else if identity, err = parseIdentity(content); err != nil {
 				err = fmt.Errorf("failed to unmarshal identity %s: %w", entry.Name, err)
 			} else if identity.Name == "" {
 				err = fmt.Errorf("identity file %s has empty name", entry.Name)
@@ -463,8 +476,8 @@ func (store *FilerEtcStore) GetUser(ctx context.Context, username string) (*iam_
 		if len(data) == 0 {
 			return credential.ErrUserNotFound
 		}
-		identity = &iam_pb.Identity{}
-		return json.Unmarshal(data, identity)
+		identity, err = parseIdentity(data)
+		return err
 	})
 	return identity, err
 }
@@ -609,8 +622,9 @@ func (store *FilerEtcStore) removeRenamedUser(ctx context.Context, oldName, newN
 }
 
 func (store *FilerEtcStore) DeleteUser(ctx context.Context, username string) error {
-	// Verify existence first to return ErrUserNotFound if applicable
-	if _, err := store.GetUser(ctx, username); err != nil {
+	// Verify existence first to return ErrUserNotFound if applicable. A file that
+	// cannot be read can be deleted.
+	if _, err := store.GetUser(ctx, username); errors.Is(err, credential.ErrUserNotFound) {
 		return err
 	}
 
@@ -691,8 +705,8 @@ func (store *FilerEtcStore) GetUserByAccessKey(ctx context.Context, accessKey st
 			}
 
 			if len(content) > 0 {
-				identity := &iam_pb.Identity{}
-				if err := json.Unmarshal(content, identity); err != nil {
+				identity, err := parseIdentity(content)
+				if err != nil {
 					continue
 				}
 
@@ -766,8 +780,8 @@ func (store *FilerEtcStore) ChangeUser(ctx context.Context, username string, cha
 		if len(content) == 0 {
 			return nil, credential.ErrUserNotFound
 		}
-		identity := &iam_pb.Identity{}
-		if err := json.Unmarshal(content, identity); err != nil {
+		identity, err := parseIdentity(content)
+		if err != nil {
 			return nil, err
 		}
 		if err := change(identity); err != nil {

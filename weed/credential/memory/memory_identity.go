@@ -77,6 +77,11 @@ func (store *MemoryStore) SaveConfiguration(ctx context.Context, config *iam_pb.
 			store.policies[policy.Name] = doc
 		}
 	}
+	for name := range store.policyDetails {
+		if _, kept := store.policies[name]; !kept {
+			delete(store.policyDetails, name)
+		}
+	}
 
 	return nil
 }

@@ -33,3 +33,17 @@ func primeReplicaLive(t *testing.T, c *component.Cluster, lba uint32, data []byt
 		t.Fatalf("prime replica lba=%d lsn=%d: %v", lba, lsn, err)
 	}
 }
+
+// retainWAL keeps the primary's WAL entries readable past their checkpoint,
+// so a catch-up from LSN 1 works however late it starts.
+func retainWAL(s storage.LogicalStorage) storage.LogicalStorage {
+	if ws, ok := s.(*storage.WALStore); ok {
+		ws.SetRecoveryRetentionLSNs(uint64(component.DefaultBlocks))
+	}
+	return s
+}
+
+// retainWALUnder is retainWAL for a primary that has a fault wrap too.
+func retainWALUnder(wrap component.PrimaryStorageWrap) component.PrimaryStorageWrap {
+	return func(s storage.LogicalStorage) storage.LogicalStorage { return wrap(retainWAL(s)) }
+}

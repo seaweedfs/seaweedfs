@@ -163,8 +163,37 @@ type DeleteAccessKeyResponse struct {
 type CreatePolicyResponse struct {
 	XMLName            xml.Name `xml:"https://iam.amazonaws.com/doc/2010-05-08/ CreatePolicyResponse"`
 	CreatePolicyResult struct {
-		Policy iam.Policy `xml:"Policy"`
+		Policy IAMPolicy `xml:"Policy"`
 	} `xml:"CreatePolicyResult"`
+	CommonResponse
+}
+
+// IAMPolicy is the Policy element of CreatePolicy and GetPolicy, with the tags as a list of
+// members.
+type IAMPolicy struct {
+	iam.Policy
+	Tags IAMTags `xml:"Tags"`
+}
+
+// TagPolicyResponse is the response for TagPolicy.
+type TagPolicyResponse struct {
+	XMLName xml.Name `xml:"https://iam.amazonaws.com/doc/2010-05-08/ TagPolicyResponse"`
+	CommonResponse
+}
+
+// UntagPolicyResponse is the response for UntagPolicy.
+type UntagPolicyResponse struct {
+	XMLName xml.Name `xml:"https://iam.amazonaws.com/doc/2010-05-08/ UntagPolicyResponse"`
+	CommonResponse
+}
+
+// ListPolicyTagsResponse is the response for ListPolicyTags.
+type ListPolicyTagsResponse struct {
+	XMLName              xml.Name `xml:"https://iam.amazonaws.com/doc/2010-05-08/ ListPolicyTagsResponse"`
+	ListPolicyTagsResult struct {
+		Tags        []*IAMTag `xml:"Tags>member"`
+		IsTruncated bool      `xml:"IsTruncated"`
+	} `xml:"ListPolicyTagsResult"`
 	CommonResponse
 }
 
@@ -201,7 +230,7 @@ type ListEntitiesForPolicyResponse struct {
 type GetPolicyResponse struct {
 	XMLName         xml.Name `xml:"https://iam.amazonaws.com/doc/2010-05-08/ GetPolicyResponse"`
 	GetPolicyResult struct {
-		Policy iam.Policy `xml:"Policy"`
+		Policy IAMPolicy `xml:"Policy"`
 	} `xml:"GetPolicyResult"`
 	CommonResponse
 }

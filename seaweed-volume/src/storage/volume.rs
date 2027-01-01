@@ -3766,8 +3766,9 @@ impl Volume {
         }
 
         // With `must_meta_only`, read the header and trailer first. If the
-        // needle is compressed or is a chunk manifest, the caller needs its
-        // data, so read the payload as well.
+        // needle is a chunk manifest, the caller needs its data, so read the
+        // payload as well. A compressed needle is no exception: only a delete
+        // sets `must_meta_only`, and of the data it needs only a manifest's.
         //
         // A version 1 needle has no data size field and no metadata after its
         // data, so the metadata reader would treat the whole payload as
@@ -3781,7 +3782,7 @@ impl Volume {
         } else {
             Ok(())
         };
-        if read.is_ok() && meta_first && !n.is_compressed() && !n.is_chunk_manifest() {
+        if read.is_ok() && meta_first && !n.is_chunk_manifest() {
             read_option.is_meta_only = true;
         }
         if read.is_ok() && !read_option.is_meta_only {
@@ -10861,9 +10862,10 @@ mod tests {
     }
 
     /// With `must_meta_only` set, the payload is skipped whatever the needle's
-    /// size. This is the option a delete uses. A chunk manifest is the
-    /// exception: its data is still read, because a delete needs it to find
-    /// the chunks.
+    /// size and whether it is compressed. This is the option a delete uses. A
+    /// chunk manifest is the exception: its data is still read, because a
+    /// delete needs it to find the chunks. Mirrors Go's
+    /// TestReadNeedleMustMetaOnly.
     #[test]
     fn test_read_needle_must_meta_only() {
         let tmp = TempDir::new().unwrap();
@@ -10926,6 +10928,50 @@ mod tests {
         let n = read(2, &mut read_option);
         assert!(!read_option.is_meta_only);
         assert_eq!(n.data, b"{}");
+
+        // A compressed needle is no exception: a delete needs none of its data
+        // either. One whose data is damaged can be deleted, and a vacuum then
+        // leaves it out.
+        let mut compressed = Needle {
+            id: NeedleId(3),
+            cookie: Cookie(0x5678),
+            data: data.clone(),
+            data_size: data.len() as u32,
+            ..Needle::default()
+        };
+        compressed.set_is_compressed();
+        v.write_needle(&mut compressed, true, false).unwrap();
+        let offset = {
+            let io = v.io.read().unwrap();
+            let nv = io.nm.as_ref().unwrap().get(NeedleId(3)).unwrap();
+            nv.expect("the needle is in the index")
+                .offset
+                .to_actual_offset()
+        };
+        let mut dat = OpenOptions::new()
+            .write(true)
+            .open(v.file_name(".dat"))
+            .unwrap();
+        dat.seek(SeekFrom::Start(
+            offset as u64 + (NEEDLE_HEADER_SIZE + DATA_SIZE_SIZE) as u64,
+        ))
+        .unwrap();
+        dat.write_all(&[!data[0]]).unwrap();
+        v.sync_to_disk().unwrap();
+
+        let mut read_option = meta_only();
+        let mut n = read(3, &mut read_option);
+        assert!(read_option.is_meta_only);
+        assert!(n.is_compressed());
+        assert_eq!(n.cookie, Cookie(0x5678));
+        v.delete_needle(&mut n, false).unwrap();
+        vacuum(&v);
+        let mut n = Needle {
+            id: NeedleId(3),
+            ..Needle::default()
+        };
+        let err = v.read_needle(&mut n).unwrap_err();
+        assert!(matches!(err, VolumeError::NotFound), "{err}");
     }
 
     /// A version 1 needle is a header, the data and a checksum: it has no data

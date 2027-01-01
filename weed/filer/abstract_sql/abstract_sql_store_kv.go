@@ -98,14 +98,20 @@ func (store *AbstractSqlStore) KvPut(ctx context.Context, key []byte, value []by
 			return err
 		}
 		sqlText, args = gen.GetSqlInsert(table, rowKey, value)
-		if _, err := db.ExecContext(ctx, sqlText, args...); err != nil {
+		if res, err = db.ExecContext(ctx, sqlText, args...); err == nil {
+			err = checkStored(ctx, db, gen, table, rowKey, res)
+		}
+		if err != nil {
 			return fmt.Errorf("kv insert: %w", err)
 		}
 		return nil
 	}
 	sqlText, args := gen.GetSqlInsert(table, rowKey, value)
-	_, insertErr := db.ExecContext(ctx, sqlText, args...)
+	res, insertErr := db.ExecContext(ctx, sqlText, args...)
 	if insertErr == nil {
+		if err := checkStored(ctx, db, gen, table, rowKey, res); err != nil {
+			return fmt.Errorf("kv insert: %w", err)
+		}
 		return nil
 	}
 	if ctx.Value("tx") != nil && store.RetryableErrorCallback != nil && store.RetryableErrorCallback(insertErr) {
@@ -119,7 +125,7 @@ func (store *AbstractSqlStore) KvPut(ctx context.Context, key []byte, value []by
 	glog.V(1).InfofCtx(ctx, "kv insert falls back to update: %s", insertErr)
 
 	sqlText, args = gen.GetSqlUpdate(table, rowKey, value)
-	res, err := db.ExecContext(ctx, sqlText, args...)
+	res, err = db.ExecContext(ctx, sqlText, args...)
 	if err != nil {
 		return fmt.Errorf("kv upsert: %w", err)
 	}

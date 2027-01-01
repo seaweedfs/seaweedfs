@@ -449,7 +449,7 @@ templ Policies(data dash.PoliciesData) {
             document.getElementById('viewPolicyContent').innerHTML = `
                 <div class="alert alert-danger" role="alert">
                     <i class="bi bi-exclamation-triangle me-2"></i>
-                    Error loading policy: ${error.message}
+                    Error loading policy: ${escapeHtml(error.message)}
                 </div>
             `;
         });

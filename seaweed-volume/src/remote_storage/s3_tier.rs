@@ -546,7 +546,10 @@ impl S3TierBackend {
             .await
             .map_err(|e| head_object_error(key, e))?;
 
-        let file_size = head_resp.content_length().unwrap_or(0) as u64;
+        let file_size = head_resp
+            .content_length()
+            .and_then(|size| u64::try_from(size).ok())
+            .ok_or_else(|| TierError::Io(format!("head object {} returned no size", key)))?;
 
         // Pre-allocate file to full size so concurrent WriteAt-style writes work
         {
@@ -612,6 +615,16 @@ impl S3TierBackend {
                     .await
                     .map_err(|e| TierError::Io(format!("failed to read body: {}", e)))?;
                 let bytes = body.into_bytes();
+                // The file already has its full length, so missing bytes would stay zeros.
+                if bytes.len() as u64 != size {
+                    return Err(TierError::Io(format!(
+                        "get object {} range {} returned {} bytes, expected {}",
+                        key,
+                        range,
+                        bytes.len(),
+                        size
+                    )));
+                }
 
                 // Write at the correct offset (like Go's WriteAt)
                 let mut file = tokio::fs::OpenOptions::new()
@@ -1075,6 +1088,79 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, TierError::Io(_)), "{err:?}");
+    }
+
+    /// Reports `head_size` for the object and answers every GET with "abc".
+    #[derive(Debug, Clone)]
+    struct ThreeBytes {
+        head_size: Option<u64>,
+    }
+
+    impl HttpConnector for ThreeBytes {
+        fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+            let (body, size) = if request.method() == "HEAD" {
+                (SdkBody::empty(), self.head_size)
+            } else {
+                (SdkBody::from("abc"), Some(3))
+            };
+            let mut response = HttpResponse::new(StatusCode::try_from(200).unwrap(), body);
+            if let Some(size) = size {
+                response
+                    .headers_mut()
+                    .insert("Content-Length", size.to_string());
+            }
+            HttpConnectorFuture::ready(Ok(response))
+        }
+    }
+
+    impl HttpClient for ThreeBytes {
+        fn http_connector(
+            &self,
+            _settings: &HttpConnectorSettings,
+            _components: &RuntimeComponents,
+        ) -> SharedHttpConnector {
+            SharedHttpConnector::new(self.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn download_checks_the_size_of_the_object() {
+        for (head_size, want_err) in [
+            (Some(3), None),
+            (Some(10), Some("returned 3 bytes, expected 10")),
+            (Some(2), Some("returned 3 bytes, expected 2")),
+            (None, Some("returned no size")),
+        ] {
+            let config = aws_sdk_s3::Config::builder()
+                .behavior_version(BehaviorVersion::latest())
+                .region(Region::new("us-east-1"))
+                .credentials_provider(Credentials::new("AKIATEST", "secret", None, None, "test"))
+                .endpoint_url("http://127.0.0.1:1")
+                .force_path_style(true)
+                .http_client(ThreeBytes { head_size })
+                .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled())
+                .build();
+            let backend = S3TierBackend {
+                client: Client::from_conf(config),
+                bucket: "bucket".to_string(),
+                storage_class: "STANDARD".to_string(),
+            };
+            let tmp = tempfile::tempdir().unwrap();
+            let dest = tmp.path().join("1.dat");
+            let result = backend
+                .download_file(dest.to_str().unwrap(), "key", |_, _| Ok(()))
+                .await;
+            match want_err {
+                None => {
+                    assert_eq!(result.unwrap(), 3);
+                    assert_eq!(std::fs::read(&dest).unwrap(), b"abc");
+                }
+                Some(want) => {
+                    let err = result.expect_err(want);
+                    assert!(err.to_string().contains(want), "{head_size:?}: {err}");
+                }
+            }
+        }
     }
 
     const SECOND_PART: u64 = 64 * 1024 * 1024;

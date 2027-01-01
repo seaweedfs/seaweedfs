@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go/service/s3"
+	"github.com/aws/aws-sdk-go/service/s3/s3iface"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 )
 
@@ -176,6 +177,33 @@ func TestS3BackendSessionsDifferByHTTPOptions(t *testing.T) {
 	}
 	if b != c {
 		t.Fatal("the same endpoint and options must reuse the cached client")
+	}
+}
+
+func TestS3BackendSessionsDifferByCredentials(t *testing.T) {
+	create := func(accessKey, secretKey string, pathStyle bool) s3iface.S3API {
+		t.Helper()
+		client, err := createSession(accessKey, secretKey, "us-east-1", "http://127.0.0.1:5", pathStyle, httpOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return client
+	}
+	base := create("key-a", "secret-a", true)
+	if create("key-a", "secret-a", true) != base {
+		t.Fatal("the same credentials must reuse the cached client")
+	}
+	for name, other := range map[string]s3iface.S3API{
+		"access key": create("key-b", "secret-a", true),
+		"secret key": create("key-a", "secret-b", true),
+		"path style": create("key-a", "secret-a", false),
+	} {
+		if other == base {
+			t.Errorf("backends with a different %s share one client", name)
+		}
+	}
+	if create("k|s", "t", true) == create("k", "s|t", true) {
+		t.Error("credentials that only join to the same text share one client")
 	}
 }
 

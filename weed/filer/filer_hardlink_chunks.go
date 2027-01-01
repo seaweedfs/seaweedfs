@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"math"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -61,6 +62,41 @@ func (f *Filer) KeepHardLinkedChunks(ctx context.Context, replaced, replacement 
 		}
 	}
 	glog.ErrorfCtx(ctx, "keep %d chunk(s) of %s, which another hard link may still read: %v", len(garbage), replaced.FullPath, err)
+	return nil
+}
+
+// takeDirectoryOffLink takes the hard link off entry, a directory: it is not
+// counted as a name of a file, so it may hold an object only in chunks of its own.
+func (f *Filer) takeDirectoryOffLink(ctx context.Context, entry *Entry) error {
+	if !entry.IsDirectory() || len(entry.HardLinkId) == 0 {
+		return nil
+	}
+	if len(entry.GetChunks()) > 0 {
+		value, err := f.Store.KvGet(WithKvPath(ctx, entry.FullPath), entry.HardLinkId)
+		if err != nil && !errors.Is(err, ErrKvNotFound) {
+			return fmt.Errorf("read hard link %x of %s: %w", entry.HardLinkId, entry.FullPath, err)
+		}
+		if err == nil {
+			shared := &Entry{}
+			if err = shared.DecodeAttributesAndChunks(value); err != nil {
+				return err
+			}
+			// The chunks can be listed in a manifest that only this entry has.
+			data, manifests, err := ResolveChunkManifest(ctx, f.MasterClient.GetLookupFileIdFunction(), entry.GetChunks(), 0, math.MaxInt64, f.MasterClient, false)
+			if err != nil {
+				return fmt.Errorf("read the chunks of %s: %w", entry.FullPath, err)
+			}
+			all := append(data, manifests...)
+			own, err := withoutChunksOf(ctx, f.MasterClient.GetLookupFileIdFunction(), f.MasterClient, shared.GetChunks(), all)
+			if err != nil {
+				return fmt.Errorf("compare %s with hard link %x: %w", entry.FullPath, entry.HardLinkId, err)
+			}
+			if len(own) < len(all) {
+				return fmt.Errorf("directory %s has chunks of the hard-linked file %x", entry.FullPath, entry.HardLinkId)
+			}
+		}
+	}
+	entry.HardLinkId, entry.HardLinkCounter = nil, 0
 	return nil
 }
 

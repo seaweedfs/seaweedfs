@@ -1,6 +1,7 @@
 package filer_etc
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net"
@@ -256,8 +257,14 @@ func (s *policyTestFilerServer) DeleteEntry(_ context.Context, req *filer_pb.Del
 	defer s.mu.Unlock()
 
 	key := filerEntryKey(req.Directory, req.Name)
-	if _, found := s.entries[key]; !found {
+	entry, found := s.entries[key]
+	if !found {
 		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
+	}
+	for name, value := range req.ExpectedExtended {
+		if !bytes.Equal(entry.Extended[name], value) {
+			return nil, status.Error(codes.FailedPrecondition, name)
+		}
 	}
 
 	delete(s.entries, key)
