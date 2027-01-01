@@ -81,23 +81,28 @@ func TestChangesOfAnotherServerAreKept(t *testing.T) {
 		change, another func(store *FilerEtcStore) error
 		stored          func(t *testing.T, store *FilerEtcStore) []string
 		want            []string
+		changed         func(t *testing.T, store *FilerEtcStore) // for a change that stored does not show
 	}{
 		{"inline policies",
 			func(s *FilerEtcStore) error { return s.PutUserInlinePolicy(ctx, "alice", "new", write) },
 			func(s *FilerEtcStore) error { return s.PutUserInlinePolicy(ctx, "bob", "new", write) },
-			inlineOf, []string{"alice/old", "alice/new", "bob/new", "ops/old"}},
+			inlineOf, []string{"alice/old", "alice/new", "bob/new", "ops/old"}, nil},
 		{"inline policies of a user and of a group",
 			func(s *FilerEtcStore) error { return s.PutGroupInlinePolicy(ctx, "ops", "new", write) },
 			func(s *FilerEtcStore) error { return s.DeleteUserInlinePolicy(ctx, "alice", "old") },
-			inlineOf, []string{"ops/old", "ops/new"}},
+			inlineOf, []string{"ops/old", "ops/new"}, nil},
 		{"a deleted inline policy",
 			func(s *FilerEtcStore) error { return s.DeleteGroupInlinePolicy(ctx, "ops", "old") },
 			func(s *FilerEtcStore) error { return s.PutUserInlinePolicy(ctx, "alice", "new", write) },
-			inlineOf, []string{"alice/old", "alice/new"}},
+			inlineOf, []string{"alice/old", "alice/new"}, nil},
 		{"a deleted managed policy of the old file",
 			func(s *FilerEtcStore) error { return s.DeletePolicy(ctx, "legacy") },
 			func(s *FilerEtcStore) error { return s.PutUserInlinePolicy(ctx, "alice", "new", write) },
-			inlineOf, []string{"alice/old", "alice/new", "ops/old"}},
+			inlineOf, []string{"alice/old", "alice/new", "ops/old"}, func(t *testing.T, s *FilerEtcStore) {
+				managed, err := s.GetPolicies(ctx)
+				require.NoError(t, err)
+				assert.NotContains(t, managed, "legacy")
+			}},
 		{"access keys",
 			func(s *FilerEtcStore) error {
 				return s.CreateAccessKey(ctx, "alice", &iam_pb.Credential{AccessKey: "new"})
@@ -105,29 +110,29 @@ func TestChangesOfAnotherServerAreKept(t *testing.T) {
 			func(s *FilerEtcStore) error {
 				return s.CreateAccessKey(ctx, "alice", &iam_pb.Credential{AccessKey: "newer"})
 			},
-			keysOf, []string{"old", "newer", "new"}},
+			keysOf, []string{"old", "newer", "new"}, nil},
 		{"a deleted access key",
 			func(s *FilerEtcStore) error { return s.DeleteAccessKey(ctx, "alice", "old") },
 			func(s *FilerEtcStore) error { return s.AttachUserPolicy(ctx, "alice", "write") },
-			attachedTo, []string{"read", "write"}},
+			attachedTo, []string{"read", "write"}, func(t *testing.T, s *FilerEtcStore) { assert.Empty(t, keysOf(t, s)) }},
 		{"an access key next to a policy",
 			func(s *FilerEtcStore) error { return s.AttachUserPolicy(ctx, "alice", "write") },
 			func(s *FilerEtcStore) error {
 				return s.CreateAccessKey(ctx, "alice", &iam_pb.Credential{AccessKey: "new"})
 			},
-			keysOf, []string{"old", "new"}},
+			keysOf, []string{"old", "new"}, func(t *testing.T, s *FilerEtcStore) { assert.Contains(t, attachedTo(t, s), "write") }},
 		{"attached policies",
 			func(s *FilerEtcStore) error { return s.AttachUserPolicy(ctx, "alice", "write") },
 			func(s *FilerEtcStore) error { return s.DetachUserPolicy(ctx, "alice", "read") },
-			attachedTo, []string{"write"}},
+			attachedTo, []string{"write"}, nil},
 		{"members of a group",
 			func(s *FilerEtcStore) error { return s.ChangeGroup(ctx, "ops", addMember("bob")) },
 			func(s *FilerEtcStore) error { return s.ChangeGroup(ctx, "ops", addMember("carol")) },
-			membersOf, []string{"alice", "carol", "bob"}},
+			membersOf, []string{"alice", "carol", "bob"}, nil},
 		{"a detached policy",
 			func(s *FilerEtcStore) error { return s.DetachUserPolicy(ctx, "alice", "read") },
 			func(s *FilerEtcStore) error { return s.AttachUserPolicy(ctx, "alice", "write") },
-			attachedTo, []string{"write"}},
+			attachedTo, []string{"write"}, nil},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			store, server := newPolicyTestStoreWithServer(t)
@@ -146,6 +151,9 @@ func TestChangesOfAnotherServerAreKept(t *testing.T) {
 			beforeWrite(server, func() { assert.NoError(t, tt.another(other)) })
 			require.NoError(t, tt.change(store))
 			assert.ElementsMatch(t, tt.want, tt.stored(t, store))
+			if tt.changed != nil {
+				tt.changed(t, store)
+			}
 		})
 	}
 }
