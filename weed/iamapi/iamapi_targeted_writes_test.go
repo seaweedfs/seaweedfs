@@ -558,6 +558,33 @@ func TestIamApiUpdateUserRenameTargeted(t *testing.T) {
 	assert.ElementsMatch(t, []string{"alice-renamed", "bob"}, g.Members)
 }
 
+func TestIamApiUserRenameAgainAfterAFailure(t *testing.T) {
+	ctx := context.Background()
+	srv, cm, _ := iamApiServerWithCredentialManager()
+	srv.s3ApiConfig = &IamS3ApiConfigure{option: &IamServerOption{}, credentialManager: cm}
+	store := &halfDeleteStore{MemoryStore: cm.Store.(*memory.MemoryStore), failing: "UpdateUser"}
+	cm.Store = store
+	require.NoError(t, cm.CreateUser(ctx, &iam_pb.Identity{Name: "alice"}))
+	var doc policy_engine.PolicyDocument
+	require.NoError(t, json.Unmarshal([]byte(targetedTestPolicy), &doc))
+	require.NoError(t, cm.PutUserInlinePolicy(ctx, "alice", "p", doc))
+
+	for _, step := range []struct {
+		code  int
+		owner string
+	}{{http.StatusInternalServerError, "alice"}, {http.StatusOK, "bob"}} {
+		form := url.Values{"Action": {"UpdateUser"}, "UserName": {"alice"}, "NewUserName": {"bob"}}
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rr := httptest.NewRecorder()
+		srv.DoActions(rr, req)
+		require.Equal(t, step.code, rr.Code, rr.Body.String())
+		names, err := cm.ListUserInlinePolicies(ctx, step.owner)
+		require.NoError(t, err)
+		require.Equal(t, []string{"p"}, names, step.owner)
+	}
+}
+
 func TestIamApiDeleteUserTargeted(t *testing.T) {
 	srv, cm, counter, rec := targetedIamApiServer()
 	ctx := context.Background()

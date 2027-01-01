@@ -1606,6 +1606,32 @@ func persistRenamedIdentity(ctx context.Context, cm *credential.CredentialManage
 	return true, nil
 }
 
+// undoInlinePolicyRename gives a user that kept its old name its inline policies back, which
+// UpdateUser moved before the record. Left under the new name, they refuse the rename when it
+// is repeated.
+func (iama *IamApiServer) undoInlinePolicyRename(ctx context.Context, cm *credential.CredentialManager, oldName, newName string) {
+	if _, err := cm.GetUser(ctx, oldName); err != nil {
+		return
+	}
+	if _, err := cm.GetUser(ctx, newName); !errors.Is(err, credential.ErrUserNotFound) {
+		return
+	}
+	policies := Policies{}
+	err := iama.s3ApiConfig.GetPolicies(&policies)
+	if err == nil {
+		moved, found := policies.InlinePolicies[newName]
+		if !found {
+			return
+		}
+		delete(policies.InlinePolicies, newName)
+		policies.InlinePolicies[oldName] = moved
+		err = iama.s3ApiConfig.PutPolicies(&policies)
+	}
+	if err != nil {
+		glog.Errorf("move the inline policies of %s back from %s after a failed rename: %v", oldName, newName, err)
+	}
+}
+
 // deleteIdentity removes a user deleted by DeleteUser through the credential manager: its record
 // (the store propagates the one removal) and the groups that listed it, whose membership
 // DeleteUser already changed in s3cfg. DeleteUser already removed the inline policies through
@@ -1861,6 +1887,7 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 				var err error
 				renamed, err = persistRenamedIdentity(r.Context(), cm, s3cfg, userName, newUserName, groups, accounts)
 				if err != nil {
+					iama.undoInlinePolicyRename(context.WithoutCancel(r.Context()), cm, userName, newUserName)
 					writeIamErrorResponse(w, r, reqID, &IamError{Code: s3api.CredentialErrToIamErrCode(err), Error: err})
 					return
 				}
