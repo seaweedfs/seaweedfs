@@ -17,7 +17,6 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_objectlock"
-	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -2245,10 +2244,9 @@ func releasesVersionLock(oldEntry, newEntry *filer_pb.Entry) bool {
 }
 
 // isVersionFile reports whether entry, in a .versions folder, is a version the
-// S3 gateway stored. "k.versions/v_1" can also be an object of its own. Only the
-// stamped id tells, since a client can choose a name that looks generated.
+// S3 gateway stored.
 func isVersionFile(entry *filer_pb.Entry) bool {
-	return len(entry.Extended[s3_constants.ExtVersionIdKey]) > 0 && s3lifecycle.VersionIDOfFile(entry.Name, entry.Extended) != ""
+	return filer.IsVersionFile(entry.Name, entry.Extended)
 }
 
 // isVersionedPath returns true if the entry in dir is an internal

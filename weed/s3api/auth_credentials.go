@@ -2519,7 +2519,7 @@ func (identity *Identity) CanDo(action Action, bucket string, objectKey string) 
 		act := string(a)
 		// What is not a bucket is named by its ARN here, such as the target of
 		// an IAM action. A pattern for bucket names like "a*" is not about it.
-		if buckets, scoped := strings.CutPrefix(act, s3_constants.ACTION_ADMIN+":"); scoped && buckets != "*" &&
+		if name, buckets, scoped := strings.Cut(act, ":"); scoped && buckets != "*" && !strings.HasPrefix(string(action), name+":") &&
 			strings.HasPrefix(bucket, "arn:") && !strings.HasPrefix(buckets, "arn:") {
 			continue
 		}
@@ -3253,7 +3253,7 @@ func (iam *IdentityAccessManagement) isActionExplicitlyDeniedByIAM(r *http.Reque
 	if requestContext == nil {
 		requestContext = make(map[string]interface{})
 	}
-	addIdentityClaims(requestContext, identity.Claims)
+	policy_engine.AddIdentityClaims(requestContext, identity.Claims)
 	for key, values := range conditionalWriteKeys(r, action) {
 		requestContext[key] = values
 	}
@@ -3711,7 +3711,7 @@ func (iam *IdentityAccessManagement) AuthorizeObjectWrite(r *http.Request, ident
 		return s3err.ErrNone
 	}
 	if bucket == "" || objectKey == "" {
-		return s3err.ErrNone
+		return s3err.ErrAccessDenied
 	}
 	errCode := iam.authorizeObjectKeyAction(r, identity, http.MethodPut, s3_constants.ACTION_WRITE, bucket, objectKey, "")
 	if errCode == s3err.ErrNone && len(policy_engine.RequestObjectTags(r)) > 0 {
@@ -3767,7 +3767,7 @@ func (iam *IdentityAccessManagement) AuthorizeObjectAclWrite(r *http.Request, id
 		return s3err.ErrNone
 	}
 	if bucket == "" || objectKey == "" {
-		return s3err.ErrNone
+		return s3err.ErrAccessDenied
 	}
 	return iam.authorizeObjectKeyAction(r, identity, http.MethodPut, s3_constants.ACTION_WRITE_ACP, bucket, objectKey, "")
 }

@@ -467,7 +467,7 @@ func (s3a *S3ApiServer) removeDirectoryMarker(ctx context.Context, client filer_
 	}
 
 	demoted := proto.Clone(marker).(*filer_pb.Entry)
-	clearDirectoryMarkerMetadata(demoted)
+	demoted.ClearDirectoryKeyObject()
 	if keptOnRemote != "" {
 		demoted.RemoteEntry = &filer_pb.RemoteEntry{StorageName: keptOnRemote} // as a plain directory has it
 	}
@@ -745,7 +745,7 @@ func (s3a *S3ApiServer) deleteObjectKey(ctx context.Context, client filer_pb.Sea
 				return 0, nil
 			}
 			demoted := proto.Clone(entry).(*filer_pb.Entry)
-			clearDirectoryMarkerMetadata(demoted)
+			demoted.ClearDirectoryKeyObject()
 			updated, updateErr := filer_pb.UpdateEntryWithResponse(ctx, client, &filer_pb.UpdateEntryRequest{Directory: dir, Entry: demoted, Condition: guard})
 			switch status.Code(updateErr) {
 			case codes.OK:

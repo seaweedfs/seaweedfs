@@ -5,15 +5,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"strings"
 	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_objectlock"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -101,6 +105,65 @@ func (fs *FilerSink) deleteEntry(key string, oldEntry *filer_pb.Entry, deleteInc
 	if err != nil {
 		glog.V(0).Infof("delete entry %s: %v", key, err)
 		return fmt.Errorf("delete entry %s: %w", key, err)
+	}
+	return nil
+}
+
+// DeleteEntryLatest deletes the object at key and nothing else. A folder that
+// holds none stays, as does the folder object "key/". A folder that holds it
+// along with other keys loses only its data. What was written here after the
+// delete stays too.
+func (fs *FilerSink) DeleteEntryLatest(key string, tsNs int64, signatures []int32) error {
+	dir, name := util.FullPath(key).DirAndName()
+
+	glog.V(4).Infof("delete object: %v", key)
+	deleteObject := func(client filer_pb.SeaweedFilerClient) error {
+		existing, err := lookUp(client, key)
+		if err != nil || existing == nil || existing.IsDirectory && !existing.IsPrefixObject() {
+			return err
+		}
+		mtimeNs := getEntryMtimeNs(existing)
+		// The copy of a version is not from here. Its mtime is by another clock than tsNs.
+		versionId := string(existing.Extended[s3_constants.ExtVersionIdKey])
+		if isCopy := versionId != "" && versionId != "null"; tsNs > 0 && mtimeNs > tsNs && !isCopy {
+			glog.Warningf("keep %s, which the source deleted: here it was written after that", key)
+			return nil
+		}
+		resp, err := filer_pb.DoRemoveRequest(context.Background(), client, &filer_pb.DeleteEntryRequest{
+			Directory:            dir,
+			Name:                 name,
+			IsDeleteData:         true,
+			IsFromOtherCluster:   true,
+			Signatures:           signatures,
+			IfNotModifiedAfterNs: mtimeNs, // the filer keeps one written since the lookup
+		})
+		if err == nil && resp == nil {
+			return errGoneMeanwhile
+		}
+		if !existing.IsDirectory || !filer.IsNonEmptyFolderError(err) {
+			return err
+		}
+		folder := proto.Clone(existing).(*filer_pb.Entry)
+		folder.Chunks, folder.Content, folder.RemoteEntry, folder.WormEnforcedAtTsNs = nil, nil, nil, 0
+		if folder.Attributes != nil {
+			folder.Attributes.FileSize, folder.Attributes.Mime, folder.Attributes.Md5 = 0, "", nil
+		}
+		maps.DeleteFunc(folder.Extended, func(k string, _ []byte) bool { return !strings.HasPrefix(k, "xattr-") })
+		_, err = client.UpdateEntry(context.Background(), &filer_pb.UpdateEntryRequest{
+			Directory:          dir,
+			Entry:              folder,
+			IsFromOtherCluster: true,
+			Signatures:         signatures,
+			Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
+				{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: existing},
+			}},
+		})
+		return err
+	}
+	isGone := func(err error) bool { return errors.Is(err, errGoneMeanwhile) }
+	if err := util.RetryOnError("delete object "+key, isGone, func() error { return fs.WithFilerClient(false, deleteObject) }); err != nil {
+		glog.V(0).Infof("delete object %s: %v", key, err)
+		return fmt.Errorf("delete object %s: %w", key, err)
 	}
 	return nil
 }

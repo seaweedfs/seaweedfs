@@ -811,6 +811,7 @@ func (fs *FilerServer) checkMovedFilesLocked(ctx context.Context, folder util.Fu
 func (fs *FilerServer) endFailedRename(ctx, txCtx context.Context, events []metadataEvent, signatures []int32) {
 	fs.filer.RollbackTransaction(txCtx)
 	if fs.filer.HasTransaction(txCtx) {
+		fs.logLeftByFailedRename(ctx, events)
 		releaseMetadataEventStamps(fs.filer, events)
 		return
 	}
@@ -828,6 +829,24 @@ func (fs *FilerServer) endFailedRename(ctx, txCtx context.Context, events []meta
 			}
 		}
 		fs.filer.NotifyUpdateEvent(ctx, event.oldEntry, event.newEntry, event.deleteChunks, false, signatures)
+	}
+}
+
+// logLeftByFailedRename names what a failed rename changed in path-specific
+// stores, which no rollback takes back. The old names are still there
+// (dropsOldNameLate) unless the commit took effect, so the new ones stay too.
+func (fs *FilerServer) logLeftByFailedRename(ctx context.Context, events []metadataEvent) {
+	var logged util.FullPath
+	for _, event := range events {
+		old, moved := event.oldEntry, event.newEntry
+		switch {
+		case old == nil:
+		case moved == nil && !fs.filer.Store.SameActualStore(old.FullPath, "/"):
+			glog.ErrorfCtx(ctx, "%s was removed for a rename that failed", old.FullPath)
+		case moved != nil && !fs.filer.Store.SameActualStore(moved.FullPath, "/") && (logged == "" || !moved.FullPath.IsUnder(logged)):
+			glog.ErrorfCtx(ctx, "the rename of %s failed, and %s may be left next to it", old.FullPath, moved.FullPath)
+			logged = moved.FullPath
+		}
 	}
 }
 
@@ -933,7 +952,7 @@ func isSameVersion(a, b *filer.Entry) bool {
 // refused once oldPath is gone: a path-specific store that holds it, or
 // something below it, deletes at once.
 func (fs *FilerServer) dropsOldNameLate(ctx context.Context, oldPath util.FullPath) bool {
-	return fs.filer.TransactionCovers(ctx) && !fs.filer.DefaultStoreHolds(oldPath)
+	return fs.filer.HasTransaction(ctx) && !fs.filer.DefaultStoreHolds(oldPath)
 }
 
 // dropMovedNames deletes the old names a rename left for after its commit
@@ -950,6 +969,9 @@ func (fs *FilerServer) dropMovedNames(ctx context.Context, events []metadataEven
 			deleteCtx = filer.WithKeepRemoteObject(ctx)
 		}
 		for n := 1; ; n++ {
+			if current, err := fs.filer.Store.FindEntry(ctx, event.oldEntry.FullPath); err == nil && !current.IsDirectory() && !isSameVersion(current, event.oldEntry) {
+				break // another filer has put a file there
+			}
 			err := fs.filer.DeleteEntryMetaAndData(deleteCtx, event.oldEntry.FullPath, false, false, false, false, nil, time.Time{})
 			if err == nil || errors.Is(err, filer_pb.ErrNotFound) {
 				break

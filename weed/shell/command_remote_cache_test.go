@@ -25,6 +25,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
 	"github.com/seaweedfs/seaweedfs/weed/remote_storage/yandex"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -558,6 +559,50 @@ var mountSyncs = map[string]func(env *CommandEnv, out io.Writer, loc *remote_pb.
 	"remote.meta.sync": func(env *CommandEnv, out io.Writer, loc *remote_pb.RemoteStorageLocation, conf *remote_pb.RemoteConf, deleteGone bool) error {
 		return pullMetadata(env, out, "/mnt", loc, "/mnt", conf, deleteGone, false)
 	},
+}
+
+// The write-back uploads every version of a key to the key, so what the remote
+// has there is not the entry at the key, which is the null version.
+func TestSyncLeavesAnObjectThatIsAVersion(t *testing.T) {
+	const versionId = "6761c63812bd9b64704acf08a3ba5800"
+	for command, run := range map[string]func(env *CommandEnv, out io.Writer, loc *remote_pb.RemoteStorageLocation, conf *remote_pb.RemoteConf) error{
+		"remote.cache": func(env *CommandEnv, out io.Writer, loc *remote_pb.RemoteStorageLocation, conf *remote_pb.RemoteConf) error {
+			return (&commandRemoteCache{}).doComprehensiveSync(env, out, "/buckets/b", loc, "/buckets/b", conf, true, false, 1, 0, 0, false, newFileFilter(flag.NewFlagSet("remote.cache", flag.ContinueOnError)))
+		},
+		"remote.meta.sync": func(env *CommandEnv, out io.Writer, loc *remote_pb.RemoteStorageLocation, conf *remote_pb.RemoteConf) error {
+			return pullMetadata(env, out, "/buckets/b", loc, "/buckets/b", conf, false, false)
+		},
+	} {
+		t.Run(command, func(t *testing.T) {
+			local := map[string]*filer_pb.Entry{"/buckets/b": {IsDirectory: true}, "/buckets/b/mounted": mountedFile("v1", "cached v1")}
+			for _, key := range []string{"/buckets/b/k", "/buckets/b/mounted"} {
+				local[key+".versions"] = &filer_pb.Entry{IsDirectory: true}
+				local[key+".versions/v_"+versionId] = &filer_pb.Entry{Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(versionId)}}
+			}
+			fake, conf, loc := newMountFiler(t, local, map[string]string{"/k": "v2", "/mounted": "v2", "/other": "v2"})
+			var out strings.Builder
+			require.NoError(t, run(newFsDuTestCommandEnv(t, fake), &out, loc, conf), out.String())
+			require.Equal(t, "none", fake.see("/buckets/b/k"), out.String())
+			require.Equal(t, "v1 [cached v1]", fake.see("/buckets/b/mounted"), out.String())
+			require.Contains(t, fake.see("/buckets/b/other"), "v2", out.String())
+		})
+	}
+}
+
+func TestRemoteCacheDryRunSkipsAnObjectThatIsAVersion(t *testing.T) {
+	const versionId = "6761c63812bd9b64704acf08a3ba5800"
+	fake, conf, loc := newMountFiler(t, map[string]*filer_pb.Entry{
+		"/buckets/b":                           {IsDirectory: true},
+		"/buckets/b/k.versions":                {IsDirectory: true},
+		"/buckets/b/k.versions/v_" + versionId: {Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(versionId)}},
+	}, map[string]string{"/k": "v2", "/other": "v2"})
+	var out strings.Builder
+	require.NoError(t, (&commandRemoteCache{}).doComprehensiveSync(newFsDuTestCommandEnv(t, fake), &out, "/buckets/b", loc, "/buckets/b", conf, true, false, 1, 0, 0, true, newFileFilter(flag.NewFlagSet("remote.cache", flag.ContinueOnError))))
+	require.Contains(t, out.String(), "SKIP (has versions): /buckets/b/k\n")
+	require.NotContains(t, out.String(), "UPDATE: /buckets/b/k\n")
+	require.NotContains(t, out.String(), "CACHE: /buckets/b/k\n")
+	require.Contains(t, out.String(), "UPDATE: /buckets/b/other\n")
+	require.Contains(t, out.String(), "CACHE: /buckets/b/other\n")
 }
 
 // What is written to the mount and uploaded, or deleted in both places, while a

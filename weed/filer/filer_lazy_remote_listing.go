@@ -112,12 +112,14 @@ func (f *Filer) maybeLazyListFromRemote(ctx context.Context, p util.FullPath) {
 		// directory, the same reason the lazy fetch fills in missing parents.
 		f.fetchMissingRemoteParents(context.WithoutCancel(ctx), mountDir, p)
 
+		incomplete := false // a read of the store failed, so a child may be missing
 		listErr := client.ListDirectory(persistCtx, objectLoc, func(dir string, name string, isDirectory bool, remoteEntry *filer_pb.RemoteEntry) error {
 			childPath := p.Child(name)
 
 			existingEntry, findErr := f.Store.FindEntry(persistCtx, childPath)
 			if findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
 				glog.Warningf("maybeLazyListFromRemote: find %s: %v", childPath, findErr)
+				incomplete = true
 				return nil // skip this entry on transient store error
 			}
 
@@ -134,6 +136,16 @@ func (f *Filer) maybeLazyListFromRemote(ctx context.Context, p util.FullPath) {
 			}
 			if existingEntry == nil && f.isRemoteDeletionPending(persistCtx, deletedPath, mountDir) {
 				return nil
+			}
+			if !isDirectory && (existingEntry == nil || !SameRemoteObject(existingEntry.Remote, remoteEntry)) {
+				versioned, err := f.HasVersions(persistCtx, childPath)
+				if err != nil {
+					glog.Warningf("maybeLazyListFromRemote: find versions of %s: %v", childPath, err)
+					incomplete = true
+				}
+				if err != nil || versioned {
+					return nil
+				}
 			}
 
 			if existingEntry != nil {
@@ -237,6 +249,9 @@ func (f *Filer) maybeLazyListFromRemote(ctx context.Context, p util.FullPath) {
 		if listErr != nil {
 			glog.Warningf("maybeLazyListFromRemote: list %s: %v", p, listErr)
 			return nil, nil // swallow error
+		}
+		if incomplete {
+			return nil, nil // the next listing tries again
 		}
 
 		// Update the synced_at timestamp on the directory entry

@@ -978,6 +978,18 @@ func TestServiceWildcardScopesToOwnService(t *testing.T) {
 	}
 }
 
+// The admin UI stores s3tables:*:<bucket> for S3 Tables Admin on selected buckets.
+func TestServiceWildcardOnTableBucket(t *testing.T) {
+	for _, operation := range []string{"DeleteTable", "UpdateTable", "PutTableBucketPolicy"} {
+		for bucket, want := range map[string]bool{"sales": true, "hr": false, "pre-sales": false, "": false} {
+			ctx := &PolicyContext{IdentityActions: []string{"s3tables:*:sales"}, TableBucketName: bucket}
+			if got := CheckPermissionWithContext(operation, "dev", "owner", "", "", ctx); got != want {
+				t.Errorf("%s on bucket %q = %t, want %t", operation, bucket, got, want)
+			}
+		}
+	}
+}
+
 func TestBucketTagConditionKeys(t *testing.T) {
 	ctx := &PolicyContext{
 		TableBucketTags: map[string]string{"env": "prod"},
