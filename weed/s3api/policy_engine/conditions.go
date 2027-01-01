@@ -821,10 +821,9 @@ func evaluateConditions(conditions PolicyConditions, contextValues map[string][]
 			}
 			ignoreCase := strings.HasSuffix(operator, "LikeIgnoreCase")
 			like := ignoreCase || strings.HasSuffix(operator, "Like") || strings.Contains(operator, "Arn")
+			budget := NewVariableBudget(policyVariableLookup(contextValues, claims))
 			if key == CopySourceKey {
-				expectedValues = CopySourcePatterns(operator, expectedValues, contextValues[CopySourceVersionKey], func(v string) string {
-					return SubstituteVariables(v, contextValues, claims)
-				})
+				expectedValues = CopySourcePatterns(operator, expectedValues, contextValues[CopySourceVersionKey], budget.Substitute)
 			}
 			evaluate := func(expectedValues, contextVals []string) bool {
 				if like {
@@ -832,7 +831,7 @@ func evaluateConditions(conditions PolicyConditions, contextValues map[string][]
 				}
 				substitutedValues := make([]string, len(expectedValues))
 				for i, v := range expectedValues {
-					substitutedValues[i] = SubstituteVariables(v, contextValues, claims)
+					substitutedValues[i] = budget.Substitute(v)
 				}
 				return conditionEvaluator.Evaluate(substitutedValues, contextVals)
 			}
@@ -847,6 +846,9 @@ func evaluateConditions(conditions PolicyConditions, contextValues map[string][]
 			}
 			if sent := contextValues[CopySourceHeaderKey]; key == CopySourceKey && len(sent) != 0 && ComparesCopySourceHeader(operator, effect == PolicyEffectDeny, satisfied) {
 				satisfied = evaluate(value.Strings(), sent)
+			}
+			if budget.Exceeded() {
+				satisfied = effect == PolicyEffectDeny
 			}
 			if !satisfied {
 				return false // If any condition fails, the whole condition block fails

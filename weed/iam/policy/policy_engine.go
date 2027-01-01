@@ -1139,9 +1139,11 @@ func (e *PolicyEngine) matchesConditions(conditions map[string]map[string]interf
 // matchesCopySource checks a condition on the object that a request copies.
 func (e *PolicyEngine) matchesCopySource(conditionType string, value interface{}, evalCtx *EvaluationContext, effect string) bool {
 	version, _ := evalCtx.contextValue(policy_engine.CopySourceVersionKey)
-	patterns := policy_engine.CopySourcePatterns(conditionType, conditionStrings(value), conditionStrings(version), func(v string) string {
-		return expandPolicyVariables(v, evalCtx)
-	})
+	budget := policy_engine.NewVariableBudget(policyVariableLookup(evalCtx))
+	patterns := policy_engine.CopySourcePatterns(conditionType, conditionStrings(value), conditionStrings(version), budget.Substitute)
+	if budget.Exceeded() {
+		return effect == "Deny"
+	}
 	satisfied := e.evaluateConditionBlock(conditionType, map[string]interface{}{policy_engine.CopySourceKey: patterns}, evalCtx)
 	if _, sent := evalCtx.contextValue(policy_engine.CopySourceHeaderKey); sent && policy_engine.ComparesCopySourceHeader(conditionType, effect == "Deny", satisfied) {
 		return e.evaluateConditionBlock(conditionType, map[string]interface{}{policy_engine.CopySourceHeaderKey: value}, evalCtx)
@@ -1408,7 +1410,7 @@ func (e *PolicyEngine) EvaluateStringCondition(block map[string]interface{}, eva
 		if useWildcard {
 			return awsIAMResourceMatch(expected, value, evalCtx)
 		}
-		return expandPolicyVariables(expected, evalCtx) == value
+		return wildcard.EqualsExpanded(expected, policyVariablePattern, policyVariableLookup(evalCtx), value, false)
 	})
 }
 
@@ -1542,10 +1544,10 @@ func awsIAMResourceMatch(pattern, value string, evalCtx *EvaluationContext) bool
 	return wildcard.MatchesExpandedWildcard(pattern, policyVariablePattern, policyVariableLookup(evalCtx), value, false)
 }
 
-// expandPolicyVariables substitutes AWS policy variables in the pattern
+// expandPolicyVariables substitutes AWS policy variables in the pattern. It returns no text
+// if they stand for more than a policy_engine.VariableBudget has.
 func expandPolicyVariables(pattern string, evalCtx *EvaluationContext) string {
-	// Use pre-compiled regexp for efficient single-pass substitution
-	return policyVariablePattern.ReplaceAllStringFunc(pattern, policyVariableLookup(evalCtx))
+	return policy_engine.NewVariableBudget(policyVariableLookup(evalCtx)).Substitute(pattern)
 }
 
 // policyVariableLookup returns the function that gives the value of one ${variable}.
@@ -1632,7 +1634,7 @@ func (e *PolicyEngine) evaluateStringConditionIgnoreCase(block map[string]interf
 		if useWildcard {
 			return awsIAMMatch(expected, value, evalCtx)
 		}
-		return strings.EqualFold(expandPolicyVariables(expected, evalCtx), value)
+		return wildcard.EqualsExpanded(expected, policyVariablePattern, policyVariableLookup(evalCtx), value, true)
 	})
 }
 

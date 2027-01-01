@@ -168,6 +168,27 @@ func MatchesExpandedWildcard(pattern string, vars *regexp.Regexp, expand func(st
 	return matchWildcardString(expanded.String(), literal, str)
 }
 
+// EqualsExpanded reports whether str equals pattern after replacing each match of vars with
+// expand(match).
+func EqualsExpanded(pattern string, vars *regexp.Regexp, expand func(string) string, str string, ignoreCase bool) bool {
+	replaced := 0
+	expanded := vars.ReplaceAllStringFunc(pattern, func(variable string) string {
+		// As above: what str has no room for never equals it. The case of a rune changes its length.
+		if replaced > utf8.UTFMax*len(str) {
+			return ""
+		}
+		value := expand(variable)
+		if replaced += len(value); replaced > utf8.UTFMax*len(str) {
+			return ""
+		}
+		return value
+	})
+	if replaced > utf8.UTFMax*len(str) {
+		return false
+	}
+	return expanded == str || ignoreCase && strings.EqualFold(expanded, str)
+}
+
 // FastMatchesWildcard uses a cached WildcardMatcher for repeated pattern matching.
 func FastMatchesWildcard(pattern, str string) bool {
 	matcher, err := GetCachedWildcardMatcher(pattern)

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -208,6 +209,22 @@ func TestCopySourceHeaderCanRefuseACopy(t *testing.T) {
 		evalCtx := &EvaluationContext{Action: "s3:PutObject", Resource: "arn:aws:s3:::b/key", RequestContext: requestContext}
 		if got := NewPolicyEngine().statementMatches(statement, evalCtx); got != c.want {
 			t.Errorf("%s %s %s, a copy of %s: %v, want %v", c.effect, c.operator, c.pattern, c.source, got, c.want)
+		}
+	}
+}
+
+func TestCopySourceWithTooMuchVariableText(t *testing.T) {
+	patterns := slices.Repeat([]string{"${aws:username}/a"}, 100)
+	for effect, want := range map[string]bool{"Allow": false, "Deny": true} {
+		for _, operator := range []string{"StringLike", "StringNotEquals"} {
+			evalCtx := &EvaluationContext{RequestContext: map[string]interface{}{
+				"aws:username":              "/" + strings.Repeat("a", 64<<10),
+				policy_engine.CopySourceKey: "bucket/key",
+			}}
+			conditions := map[string]map[string]interface{}{operator: {policy_engine.CopySourceKey: patterns}}
+			if got := NewPolicyEngine().matchesConditions(conditions, evalCtx, effect); got != want {
+				t.Errorf("%s %s: got %v, want %v", effect, operator, got, want)
+			}
 		}
 	}
 }
