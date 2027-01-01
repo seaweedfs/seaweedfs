@@ -407,7 +407,7 @@ func TestSetstatOnBufferingUpload(t *testing.T) {
 		body, _ := io.ReadAll(r.Body)
 		gotMode, gotBody = r.URL.Query().Get("mode"), string(body)
 		fake.mu.Lock()
-		entry := lockedEntry(path.Base(r.URL.Path), map[string]string{s3_constants.ExtObjectLockModeKey: s3_constants.RetentionModeCompliance, s3_constants.ExtRetentionUntilDateKey: retainUntil(time.Hour)})
+		entry := lockedEntry(path.Base(r.URL.Path), map[string]string{s3_constants.ExtObjectLockModeKey: s3_constants.RetentionModeCompliance, s3_constants.ExtRetentionUntilDateKey: retainUntil(time.Hour), extUploadIdKey: r.Header.Get(extUploadIdKey)})
 		entry.Attributes = &filer_pb.FuseAttributes{FileMode: 0644, FileSize: uint64(len(body)), MtimeNs: 123}
 		fake.entries[r.URL.Path] = entry
 		fake.mu.Unlock()

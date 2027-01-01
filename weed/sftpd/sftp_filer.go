@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/pkg/sftp"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -1005,6 +1006,12 @@ func (fs *SftpServer) putFile(filepath string, reader io.Reader, principal user.
 		return err
 	}
 
+	uploadId := uuid.NewString()
+	setsStat := principal != nil || len(stats) > 0
+	if setsStat {
+		req.Header.Set(extUploadIdKey, uploadId)
+	}
+
 	if jwt := util_http.JwtForFilerServer(true); jwt != "" {
 		req.Header.Set("Authorization", security.BearerPrefix+jwt)
 	}
@@ -1035,8 +1042,8 @@ func (fs *SftpServer) putFile(filepath string, reader io.Reader, principal user.
 	if result.Error != "" {
 		return fmt.Errorf("filer error: %s", result.Error)
 	}
-	if principal != nil || len(stats) > 0 {
-		err := fs.setUploadedStat(filepath, resp.Header.Get("Content-MD5"), principal, stats)
+	if setsStat {
+		err := fs.setUploadedStat(filepath, uploadId, principal, stats)
 		if err != nil && len(stats) > 0 {
 			return fmt.Errorf("set attributes of %s: %w", filepath, err)
 		}
@@ -1051,21 +1058,26 @@ func (fs *SftpServer) putFile(filepath string, reader io.Reader, principal user.
 
 const setUploadedStatAttempts = 10
 
-// setUploadedStat sets the owner and the attributes of an upload that the filer
-// has stored with the digest contentMd5, "" if it did not say. The entry is
-// written back whole, so it is read again if it changed since the read, by a
-// legal hold for one. A file that replaced the upload is left alone.
-func (fs *SftpServer) setUploadedStat(absPath, contentMd5 string, principal user.Principal, stats []fileStat) error {
+// extUploadIdKey marks the entry of an upload until its attributes are set. The
+// filer stores headers with this prefix, and no S3 reader gets them.
+const extUploadIdKey = s3_constants.ExtAmzPrefix + "Sftp-Upload-Id"
+
+// setUploadedStat sets the owner and the attributes of the upload uploadId that
+// the filer has stored. The entry is written back whole, so it is read again if
+// it changed since the read, by a legal hold for one. A file that replaced the
+// upload is left alone.
+func (fs *SftpServer) setUploadedStat(absPath, uploadId string, principal user.Principal, stats []fileStat) error {
 	dir, _ := util.FullPath(absPath).DirAndName()
 	for attempt := 1; ; attempt++ {
 		entry, err := fs.getEntry(absPath)
 		if err != nil {
 			return err
 		}
-		if contentMd5 != "" && contentMd5 != util.Base64Encode(entry.GetAttributes().GetMd5()) {
+		if string(entry.Extended[extUploadIdKey]) != uploadId {
 			return nil
 		}
 		read := proto.Clone(entry).(*filer_pb.Entry)
+		delete(entry.Extended, extUploadIdKey)
 		if principal != nil {
 			entry.Attributes.Uid = principal.Uid()
 			entry.Attributes.Gid = principal.Gid()
