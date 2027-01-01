@@ -33,6 +33,7 @@ type VirtualFilerStore interface {
 	AddPathSpecificStore(path string, storeId string, store FilerStore)
 	OnBucketCreation(bucket string)
 	OnBucketDeletion(bucket string)
+	DropBucket(bucket string)
 	CanDropWholeBucket() bool
 	DropInodeRows(ctx context.Context, entries []*Entry)
 	SameActualStore(a, b util.FullPath) bool
@@ -83,7 +84,18 @@ func (fsw *FilerStoreWrapper) OnBucketCreation(bucket string) {
 		ba.OnBucketCreation(bucket)
 	}
 }
+
+// OnBucketDeletion is for the event of a delete, which can come late: a bucket
+// made again under the name keeps what it has.
 func (fsw *FilerStoreWrapper) OnBucketDeletion(bucket string) {
+	if store, ok := fsw.defaultStore.(BucketForgetter); ok {
+		store.ForgetBucket(bucket)
+	}
+}
+
+// DropBucket drops what the store keeps apart for a bucket, whichever one has the
+// name now. The caller holds the entry lock of the bucket.
+func (fsw *FilerStoreWrapper) DropBucket(bucket string) {
 	for _, store := range fsw.storeIdToStore {
 		if ba, ok := store.(BucketAware); ok {
 			ba.OnBucketDeletion(bucket)

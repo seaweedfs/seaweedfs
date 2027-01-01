@@ -87,6 +87,7 @@ func (f *Filer) notifyUpdateEvent(ctx context.Context, oldEntry, newEntry *Entry
 		sink.Record(event)
 	}
 
+	f.dropDeletedBucket(event)
 	f.onMetadataChangeEvent(event)
 
 	return event
