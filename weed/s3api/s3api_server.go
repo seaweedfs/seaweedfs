@@ -137,6 +137,7 @@ type S3ApiServer struct {
 	bucketRegistry        *BucketRegistry
 	credentialManager     *credential.CredentialManager
 	bucketConfigCache     *BucketConfigCache
+	bucketCopies          bucketCopies
 	policyEngine          *BucketPolicyEngine // Engine for evaluating bucket policies
 	inFlightDataSize      atomic.Int64
 	inFlightUploads       atomic.Int64
