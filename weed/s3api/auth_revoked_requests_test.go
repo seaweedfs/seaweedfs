@@ -286,6 +286,56 @@ func TestAbortRequestsDeniedByBucketPolicy(t *testing.T) {
 	assert.NoError(t, downloadResult(t, other, 5*time.Second), "no policy covers other")
 }
 
+// A public access block that restricts the bucket denies anonymous callers what
+// the bucket policy still allows, so it aborts their requests and no others. A
+// request aborted that way must not store a change to the block.
+func TestAbortRequestsDeniedByPublicAccessBlock(t *testing.T) {
+	const policy = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:*","Resource":["arn:aws:s3:::bkt","arn:aws:s3:::bkt/*"]}]}`
+	public, blocked := bucketEntryWithPolicy("bkt", policy), bucketEntryWithPolicy("bkt", policy)
+	blocked.Extended[s3_constants.ExtPublicAccessBlockKey] = []byte(testPublicAccessBlockXML)
+
+	s3a, filer := newPublicAccessBlockTestServer(t, public)
+	iam := newRevokeIAM(t,
+		revokeIdentity(s3_constants.AccountAnonymousId, "", "", "Read:other"),
+		revokeIdentity("bob", revokeKeyB, revokeSecretB, "Read"),
+	)
+	s3a.iam = iam
+	s3a.bucketRegistry = NewBucketRegistry(s3a)
+	s3a.policyEngine = NewBucketPolicyEngine()
+	s3a.policyEngine.RestrictsPublicBuckets = s3a.restrictsPublicBuckets
+	iam.policyEngine = s3a.policyEngine
+	require.False(t, s3a.restrictsPublicBuckets("bkt"))
+
+	started := make(chan struct{}, 2)
+	base := serveRevokeS3(t, started, authRead(iam))
+	anonymous := download(t, base+"/bkt/object", "", "")
+	signed := download(t, base+"/bkt/object", revokeKeyB, revokeSecretB)
+	waitStarted(t, started, 2)
+
+	require.NoError(t, s3a.onBucketMetadataChange(s3a.option.BucketsPath, public, blocked))
+
+	assert.Error(t, downloadResult(t, anonymous, time.Second), "the block denies anonymous callers")
+	assert.NoError(t, downloadResult(t, signed, 5*time.Second), "the block leaves bob's access as it is")
+
+	for method, handler := range map[string]http.HandlerFunc{
+		http.MethodPut:    s3a.PutPublicAccessBlockHandler,
+		http.MethodDelete: s3a.DeletePublicAccessBlockHandler,
+	} {
+		r := publicAccessBlockRequest(method, "bkt", "<PublicAccessBlockConfiguration/>")
+		r.Header.Set(s3_constants.AmzAuthType, "Anonymous")
+		iam.abortWhenRevoked(func(w http.ResponseWriter, r *http.Request) {
+			iam.revalidateBucketInFlight("bkt")
+			select {
+			case <-r.Context().Done():
+			case <-time.After(5 * time.Second):
+				t.Fatal("the denied request was not aborted")
+			}
+			handler(w, r)
+		}, iam.lookupByIdentityName(s3_constants.AccountAnonymousId), s3_constants.ACTION_ADMIN, iam.inFlightGeneration())(httptest.NewRecorder(), r)
+		assert.Empty(t, filer.txnSeen, "an aborted %s must not store its change", method)
+	}
+}
+
 // A request that untracks itself before storing its change to access keeps
 // running when that change denies it, while a read the change denies is
 // aborted. A request aborted before it untracks itself must not store it.

@@ -2141,11 +2141,19 @@ func (m *IAMManager) IsPrincipalActionExplicitlyDenied(ctx context.Context, prin
 		if hasExplicitDeny(result.MatchingStatements) {
 			return true, nil
 		}
-		if result.Effect != policy.EffectAllow {
+		if statedOnly, _ := ctx.Value(statedDenyOnlyKey{}).(bool); !statedOnly && result.Effect != policy.EffectAllow {
 			return true, nil
 		}
 	}
 	return false, nil
+}
+
+type statedDenyOnlyKey struct{}
+
+// WithStatedDenyOnly makes IsPrincipalActionExplicitlyDenied go by Deny
+// statements alone: a session policy that leaves the action out does not count.
+func WithStatedDenyOnly(ctx context.Context) context.Context {
+	return context.WithValue(ctx, statedDenyOnlyKey{}, true)
 }
 
 // hasExplicitDeny reports whether any matched statement is a Deny.
@@ -2370,6 +2378,12 @@ func (m *IAMManager) GetPoliciesForUser(ctx context.Context, username string) ([
 // GetSTSService returns the STS service instance
 func (m *IAMManager) GetSTSService() *sts.STSService {
 	return m.stsService
+}
+
+// SetFilerClient assigns the filers that a filer policy store is read from. It is for
+// the startup, before requests are authorized.
+func (m *IAMManager) SetFilerClient(client policy.WithFilerClientFunc) {
+	m.policyEngine.SetFilerClient(client)
 }
 
 // DefaultAllow returns whether the default effect is Allow

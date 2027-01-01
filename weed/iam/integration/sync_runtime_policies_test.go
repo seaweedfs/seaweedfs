@@ -23,16 +23,15 @@ func TestSyncRuntimePoliciesWithFilerPolicyStore(t *testing.T) {
 	)
 	ctx := context.Background()
 	roles, filer := newTestFilerRoleStore(t)
-	// The policy store has no dial option of its own and uses the connection this opens.
-	_, err := roles.GetRole(ctx, "", "none")
-	require.ErrorIs(t, err, ErrRoleNotFound)
-
 	m := NewIAMManager()
 	require.NoError(t, m.Initialize(&IAMConfig{
 		STS:    &sts.STSConfig{Issuer: "test", SigningKey: []byte("test-signing-key-32-characters!!")},
 		Policy: &policy.PolicyEngineConfig{DefaultEffect: "Deny", StoreType: "filer"},
 		Roles:  &RoleStoreConfig{StoreType: "memory"},
 	}, roles.filerAddressProvider))
+	m.SetFilerClient(func(_ context.Context, _ bool, fn func(filer_pb.SeaweedFilerClient) error) error {
+		return roles.withFilerClient(roles.filerAddressProvider(), fn)
+	})
 
 	static := map[string]*iam_pb.Policy{}
 	sync := func(contents map[string]string) {
@@ -43,16 +42,25 @@ func TestSyncRuntimePoliciesWithFilerPolicyStore(t *testing.T) {
 		}
 		require.NoError(t, m.SyncRuntimePolicies(ctx, policies, static))
 	}
-	requireAllowed := func(want bool, step, bucket string, names ...string) {
-		t.Helper()
-		allowed, err := m.IsActionAllowed(ctx, &ActionRequest{
+	evaluate := func(bucket string, names ...string) (bool, error) {
+		return m.IsActionAllowed(ctx, &ActionRequest{
 			Principal:   "arn:aws:iam::111122223333:user/test",
 			Action:      "s3:GetObject",
 			Resource:    "arn:aws:s3:::" + bucket + "/key",
 			PolicyNames: names,
 		})
-		require.NoError(t, err)
+	}
+	requireAllowed := func(want bool, step, bucket string, names ...string) {
+		t.Helper()
+		allowed, err := evaluate(bucket, names...)
+		require.NoError(t, err, step)
 		require.Equal(t, want, allowed, step)
+	}
+	requireNotLoaded := func(step, bucket string, names ...string) {
+		t.Helper()
+		allowed, err := evaluate(bucket, names...)
+		require.ErrorIs(t, err, policy.ErrPolicyNotLoaded, step)
+		require.False(t, allowed, step)
 	}
 
 	filer.entries["stored.json"] = &filer_pb.Entry{Name: "stored.json", Content: []byte(allow)}
@@ -82,11 +90,11 @@ func TestSyncRuntimePoliciesWithFilerPolicyStore(t *testing.T) {
 	requireAllowed(true, "stored policy again", "docs", "stored")
 	filer.lookupErr = status.Error(codes.Internal, "store error")
 	sync(map[string]string{"inline": allow})
-	requireAllowed(false, "policy only in the store while the filer cannot be read", "docs", "config", "inline")
+	requireNotLoaded("policy only in the store while the filer cannot be read", "docs", "config", "inline")
 	filer.lookupErr = nil
 	filer.entries["stored.json"] = &filer_pb.Entry{Name: "stored.json", Content: []byte(allow[:20])}
 	sync(nil)
-	requireAllowed(false, "stored policy that cannot be decoded", "docs", "stored")
+	requireNotLoaded("stored policy that cannot be decoded", "docs", "stored")
 	delete(filer.entries, "stored.json")
 	delete(filer.entries, "bucket-policy:pics.json")
 	sync(nil)

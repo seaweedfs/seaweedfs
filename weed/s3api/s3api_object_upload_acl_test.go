@@ -395,7 +395,7 @@ func TestPutObjectUploadACL(t *testing.T) {
 			}
 			s3a.bucketConfigCache.Set(bucket, bucketConfig)
 			s3a.bucketRegistry = NewBucketRegistry(s3a)
-			s3a.bucketRegistry.LoadBucketMetadata(bucketEntry)
+			s3a.bucketRegistry.setMetadataCache(buildBucketMetadata(s3a.iam, bucketEntry))
 			if tt.versioning == s3_constants.VersioningEnabled {
 				filer.entries["/buckets/"+bucket+"/"+key+s3_constants.VersionsFolder] = &filer_pb.Entry{Name: "image.png.versions", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}
 			}

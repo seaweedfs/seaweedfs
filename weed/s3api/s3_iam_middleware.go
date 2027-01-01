@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
+	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
 	"github.com/seaweedfs/seaweedfs/weed/iam/providers"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
@@ -210,6 +212,14 @@ func (s3iam *S3IAMIntegration) ValidateSessionToken(ctx context.Context, token s
 	return s3iam.stsService.ValidateSessionToken(ctx, token)
 }
 
+// iamErrorCode is the answer to a request that the IAM manager failed to decide.
+func iamErrorCode(err error) s3err.ErrorCode {
+	if errors.Is(err, policy.ErrPolicyNotLoaded) {
+		return s3err.ErrInternalError
+	}
+	return s3err.ErrAccessDenied
+}
+
 // AuthorizeAction authorizes actions using our policy engine
 func (s3iam *S3IAMIntegration) AuthorizeAction(ctx context.Context, identity *IAMIdentity, action Action, bucket string, objectKey string, r *http.Request) s3err.ErrorCode {
 	if !s3iam.enabled {
@@ -263,7 +273,11 @@ func (s3iam *S3IAMIntegration) AuthorizeAction(ctx context.Context, identity *IA
 	// Check if action is allowed using our policy engine
 	allowed, err := s3iam.iamManager.IsActionAllowed(ctx, actionRequest)
 	if err != nil {
-		return s3err.ErrAccessDenied
+		errCode := iamErrorCode(err)
+		if errCode == s3err.ErrInternalError {
+			glog.Errorf("authorize %s for %s on %s: %v", identity.Principal, specificAction, resourceArn, err)
+		}
+		return errCode
 	}
 
 	if !allowed {

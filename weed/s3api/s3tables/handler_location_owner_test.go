@@ -443,6 +443,42 @@ func TestAClientCreateNamesNoLocation(t *testing.T) {
 		MetadataLocation: renameLocation("ns/mine/metadata/v1.metadata.json")}, nil, ""))
 }
 
+// A view created without a location keeps its files in a directory of its own:
+// an update stays there, a rename takes it along, and a delete removes it. Its
+// name path stays free for a table.
+func TestAViewWithoutALocationGetsItsOwnDirectory(t *testing.T) {
+	fs, m := startRenameManager(t)
+	bucketARN := mustBucketARN(t)
+	requireOK(t, m, fs, "CreateView", &CreateViewRequest{TableBucketARN: bucketARN, Namespace: []string{"ns"}, Name: "v"})
+
+	got := &GetViewResponse{}
+	require.NoError(t, m.Execute(context.Background(), NewManagerClient(fs.Client), "GetView", getViewRequest(t, "v"), got, ""))
+	require.Regexp(t, "^"+renameLocation("ns/v-[0-9a-f-]{36}$"), got.WarehouseLocation)
+
+	update := func(location string) (int, S3TablesError) {
+		return runHandler(t, m, fs.Client, "UpdateView", &UpdateViewRequest{TableBucketARN: bucketARN, Namespace: []string{"ns"}, Name: "v",
+			MetadataLocation: location + "/metadata/v2.metadata.json"})
+	}
+	status, resp := update(renameLocation("ns/v"))
+	assert.Equal(t, http.StatusBadRequest, status, "%+v", resp)
+	status, resp = update(got.WarehouseLocation)
+	require.Equal(t, http.StatusOK, status, "%+v", resp)
+
+	requireOK(t, m, fs, "RenameView", &RenameTableRequest{TableBucketARN: bucketARN, SourceNamespace: []string{"ns"}, SourceName: "v", DestNamespace: []string{"ns"}, DestName: "w"})
+	require.NoError(t, m.Execute(assignedCtx(), NewManagerClient(fs.Client), "CreateTable", &CreateTableRequest{TableBucketARN: bucketARN, Namespace: []string{"ns"}, Name: "v", Format: FormatIceberg,
+		MetadataLocation: renameLocation("ns/v/metadata/v1.metadata.json")}, nil, ""))
+
+	root := warehouseDir(got.WarehouseLocation)
+	fs.Put(path.Dir(root), path.Base(root), nil)
+	fs.Put(root, "metadata", nil)
+	_, err := fs.Client.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{Directory: root + "/metadata", Entry: &filer_pb.Entry{
+		Name: "v2.metadata.json", Attributes: &filer_pb.FuseAttributes{Crtime: time.Now().Unix()}}})
+	require.NoError(t, err)
+	requireOK(t, m, fs, "DeleteView", &DeleteViewRequest{TableBucketARN: bucketARN, Namespace: []string{"ns"}, Name: "w"})
+	assert.Nil(t, fs.Get(path.Dir(root), path.Base(root)), "the directory of the deleted view")
+	assert.NotNil(t, fs.Get(GetNamespacePath(renameTestBucket, "ns"), "v"), "the table at the view's first name")
+}
+
 // A live Iceberg stage-create holds its location like the record it commits
 // to: a create over it is refused, while a create of the stage's name at
 // another location, and any create once the stage has expired, goes ahead.

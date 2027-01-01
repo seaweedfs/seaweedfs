@@ -116,6 +116,7 @@ func NewIamApiServerWithStore(router *mux.Router, option *IamServerOption, expli
 	}
 
 	go iam.FollowIamConfigChanges(shutdownCtx, &s3Option)
+	go iamApiServer.dropStoredPolicyActions(shutdownCtx)
 
 	iamApiServer.registerRouter(router)
 
@@ -126,6 +127,7 @@ func (iama *IamApiServer) registerRouter(router *mux.Router) {
 	// SigV4 recomputes the canonical query from the parsed query, so raw ';'
 	// pairs that Go would drop must be recovered before verification.
 	router.Use(util_http.EscapeSemicolonsInQuery)
+	router.Use(s3api.OneValuePerHeader)
 	// API Router
 	apiRouter := router.PathPrefix("/").Subrouter()
 	apiRouter.Use(request_id.Middleware)
@@ -421,7 +423,7 @@ func (iama *IamS3ApiConfigure) PutPolicies(policies *Policies) (err error) {
 				continue
 			}
 			pErr := iama.credentialManager.PutGroupInlinePolicy(ctx, group, name, doc)
-			if errors.Is(pErr, credential.ErrPolicyNotKept) {
+			if errors.Is(pErr, credential.ErrGroupPolicyNotKept) {
 				unkept.getOrCreateGroupPolicies(group)[name] = doc
 			} else if pErr != nil {
 				return fmt.Errorf("put group inline policy %s/%s in credential store: %w", group, name, pErr)

@@ -308,7 +308,7 @@ func TestIamApiInlinePolicyKeepsTheDocument(t *testing.T) {
 					require.Equal(t, http.StatusOK, resp.Code, "%s", resp.Body)
 					ident, err := cm.GetUser(ctx, "alice")
 					require.NoError(t, err)
-					assert.Equal(t, i == 0, len(ident.Actions) > 0, "%v", ident.Actions)
+					assert.Equal(t, i == 0 && owner == "user", len(ident.Actions) > 0, "%v", ident.Actions)
 				}
 
 				kept := saver.policies.InlinePolicies["alice"]["p"]
@@ -438,6 +438,10 @@ func TestIamApiDeletePolicyAgainAfterAFailure(t *testing.T) {
 				return alice.Actions
 			}
 			require.Equal(t, http.StatusOK, post("Put"))
+			if tc.kind == "Group" {
+				// as an earlier version stored the user
+				require.NoError(t, cm.UpdateUser(ctx, "alice", &iam_pb.Identity{Name: "alice", Actions: []string{"Read:bench/*"}}))
+			}
 			require.NotEmpty(t, actions())
 
 			store.failing = tc.write
@@ -768,40 +772,40 @@ func renameGroupWithInlinePolicy(t *testing.T, refusePolicy, cancelRequest bool)
 }
 
 func TestIamApiUpdateGroupRenameMovesInlinePolicies(t *testing.T) {
-	resp, cm, counter := renameGroupWithInlinePolicy(t, false, false)
-	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
-	ctx := context.Background()
+	for _, cancelRequest := range []bool{false, true} {
+		resp, cm, counter := renameGroupWithInlinePolicy(t, false, cancelRequest)
+		require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+		ctx := context.Background()
 
-	assert.Equal(t, 0, counter.putCalled, "a group rename must not PutS3ApiConfiguration")
-	g, err := cm.GetGroup(ctx, "admins")
-	require.NoError(t, err)
-	assert.Equal(t, []string{"alice"}, g.Members)
-	_, err = cm.GetGroup(ctx, "devs")
-	require.ErrorIs(t, err, credential.ErrGroupNotFound)
-	names, err := cm.ListGroupInlinePolicies(ctx, "admins")
-	require.NoError(t, err)
-	assert.Equal(t, []string{"guard"}, names)
-	names, err = cm.ListGroupInlinePolicies(ctx, "devs")
-	require.NoError(t, err)
-	assert.Empty(t, names)
+		assert.Equal(t, 0, counter.putCalled, "a group rename must not PutS3ApiConfiguration")
+		g, err := cm.GetGroup(ctx, "admins")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"alice"}, g.Members)
+		_, err = cm.GetGroup(ctx, "devs")
+		require.ErrorIs(t, err, credential.ErrGroupNotFound)
+		names, err := cm.ListGroupInlinePolicies(ctx, "admins")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"guard"}, names)
+		names, err = cm.ListGroupInlinePolicies(ctx, "devs")
+		require.NoError(t, err)
+		assert.Empty(t, names)
+	}
 }
 
 func TestIamApiUpdateGroupFailedRenameKeepsGroup(t *testing.T) {
-	for _, cancelRequest := range []bool{false, true} {
-		resp, cm, counter := renameGroupWithInlinePolicy(t, !cancelRequest, cancelRequest)
-		require.NotEqual(t, http.StatusOK, resp.Code)
-		ctx := context.Background()
+	resp, cm, counter := renameGroupWithInlinePolicy(t, true, false)
+	require.NotEqual(t, http.StatusOK, resp.Code)
+	ctx := context.Background()
 
-		assert.Equal(t, 0, counter.putCalled)
-		g, err := cm.GetGroup(ctx, "devs")
-		require.NoError(t, err)
-		assert.Equal(t, []string{"alice"}, g.Members)
-		names, err := cm.ListGroupInlinePolicies(ctx, "devs")
-		require.NoError(t, err)
-		assert.Equal(t, []string{"guard"}, names)
-		_, err = cm.GetGroup(ctx, "admins")
-		require.ErrorIs(t, err, credential.ErrGroupNotFound, "cancelRequest=%v", cancelRequest)
-	}
+	assert.Equal(t, 0, counter.putCalled)
+	g, err := cm.GetGroup(ctx, "devs")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"alice"}, g.Members)
+	names, err := cm.ListGroupInlinePolicies(ctx, "devs")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"guard"}, names)
+	_, err = cm.GetGroup(ctx, "admins")
+	require.ErrorIs(t, err, credential.ErrGroupNotFound)
 }
 
 func TestIamApiCreateGroupDropsPoliciesLeftUnderItsName(t *testing.T) {
