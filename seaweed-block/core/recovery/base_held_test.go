@@ -169,6 +169,70 @@ func TestTheWaitForTheReplicasAnswerEnds(t *testing.T) {
 	}
 }
 
+// One SessionStart has one answer. A second one is refused, also when the base
+// lane has already taken the first.
+func TestASecondAnswerEndsTheSession(t *testing.T) {
+	primary, err := storage.CreateWALStoreWithOptions(filepath.Join(t.TempDir(), "v"), 32, 4096, storage.WALStoreOptions{ChunkBlocks: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = primary.Close() })
+	ours, theirs := net.Pipe()
+	defer ours.Close()
+	defer theirs.Close()
+	coord := NewPeerShipCoordinator()
+	if err := coord.StartSessionLegacyBand("r1", 7, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	s := NewSenderWithBacklogRelay(primary, coord, ours, "r1")
+	s.asksHeld, s.epochRows = true, func() []byte { return nil }
+	ended := make(chan error, 1)
+	go func() { _, err := s.Run(t.Context(), 7, 0, 0); ended <- err }()
+	answer := encodeBaseHeld(baseHeldPayload{SessionID: 7})
+	go func() {
+		for { // until the pipe is closed
+			ft, _, err := readFrame(theirs)
+			if err != nil {
+				return
+			}
+			switch ft {
+			case frameSessionStart:
+				_ = writeFrame(theirs, frameBaseHeld, answer)
+			case frameBaseDone: // the base lane took the first answer
+				_ = writeFrame(theirs, frameBaseHeld, answer)
+			case frameBarrierReq:
+				go func() { _ = writeFrame(theirs, frameBarrierResp, encodeBarrierResp(0)) }()
+			}
+		}
+	}()
+	ctx, cancel := waits.Deadline(t, t.Context(), 5*time.Second)
+	defer cancel()
+	err, waitErr := waits.Recv(ctx, "the end of the session", ended)
+	if f := AsFailure(err); waitErr != nil || f == nil || f.Kind != FailureProtocol {
+		t.Fatalf("the session ended with %v (%v); want a protocol failure", err, waitErr)
+	}
+}
+
+// What the answer costs grows with the volume. At 1 TiB, 262,144 chunks, it is
+// far from the limit of the wait.
+func TestTheAnswerOfATiBIsQuick(t *testing.T) {
+	s, err := storage.CreateWALStoreWithOptions(filepath.Join(t.TempDir(), "v"), 1<<28, 4096, storage.WALStoreOptions{ChunkBlocks: 1024})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	s.DisableAutoFlushForRecoveryTest()
+	start := time.Now()
+	install, err := storage.BeginInstall(s, 1, [16]byte{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := encodeBaseHeld(heldChunks(s, install, 1))
+	if took := time.Since(start); took > baseHeldWait/10 || len(b) < 8*262144 {
+		t.Errorf("an answer of %d bytes took %v; want one of every chunk in well under %v", len(b), took, baseHeldWait)
+	}
+}
+
 // A primary that asks gets an answer, whatever its epoch rows are, and the base
 // lane may then take as long as it takes: the wait was for the answer alone.
 func TestAQuestionWithoutHistoryIsAnswered(t *testing.T) {

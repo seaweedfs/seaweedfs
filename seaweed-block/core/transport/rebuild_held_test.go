@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/rand"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -38,7 +39,8 @@ type heldNode struct {
 	// flushes: its store writes what is synced to the extent, and makes
 	// checkpoints, as it goes. Else each start makes the only one.
 	flushes bool
-	broken  bool // its last install did not complete
+	broken  bool   // its last install did not complete
+	during  func() // as a primary: runs once, before the base lane's first read
 }
 
 type heldEntry struct {
@@ -50,10 +52,15 @@ type heldEntry struct {
 // heldReads counts what the base lane reads of its primary's store.
 type heldReads struct {
 	*storage.WALStore
-	n *atomic.Uint64
+	n     *atomic.Uint64
+	first func()
 }
 
-func (r heldReads) Read(lba uint32) ([]byte, error) { r.n.Add(1); return r.WALStore.Read(lba) }
+func (r heldReads) Read(lba uint32) ([]byte, error) {
+	r.first()
+	r.n.Add(1)
+	return r.WALStore.Read(lba)
+}
 
 func newHeldNode(t *testing.T) *heldNode {
 	t.Helper()
@@ -131,7 +138,12 @@ func (n *heldNode) rebuildFrom(primary *heldNode, session, epoch uint64) uint64 
 	if err := n.gate.AdmitAsReplica(epoch); err != nil {
 		n.t.Fatal(err)
 	}
-	exec := NewBlockExecutorWithDualLane(heldReads{primary.store, &primary.reads}, n.gate.Addr(), n.dual, recovery.NewPeerShipCoordinator(), "r2")
+	first := sync.OnceFunc(func() {
+		if primary.during != nil {
+			primary.during()
+		}
+	})
+	exec := NewBlockExecutorWithDualLane(heldReads{primary.store, &primary.reads, first}, n.gate.Addr(), n.dual, recovery.NewPeerShipCoordinator(), "r2")
 	defer exec.Stop()
 	exec.SetEpochTable(primary.epochs)
 	closed := make(chan adapter.SessionCloseResult, 1)
@@ -409,6 +421,30 @@ func TestABlockThatCameWithARebuildIsSentOn(t *testing.T) {
 			c.check("after the rebuild from b")
 		})
 	}
+}
+
+// The base lane omits a chunk by what both ends had when it began. A write to
+// that chunk while it runs comes on the WAL lane.
+func TestAWriteDuringARebuildToAChunkThatItOmits(t *testing.T) {
+	p, r := newHeldNode(t), newHeldNode(t)
+	for lba := range uint32(5) {
+		for _, n := range []*heldNode{p, r} {
+			n.apply(heldEntry{1, lba * heldChunk, 1})
+		}
+	}
+	r.restart()
+	p.apply(heldEntry{1, 2 * heldChunk, 2})
+	p.during = func() {
+		p.apply(heldEntry{1, 0, 3})             // held by both
+		p.apply(heldEntry{1, 9 * heldChunk, 4}) // written by neither
+		p.apply(heldEntry{1, 2*heldChunk + 7, 5})
+	}
+	if sent := r.rebuildFrom(p, 10, 1); sent != heldChunk {
+		t.Errorf("the base lane sent %d blocks; want %d", sent, heldChunk)
+	}
+	r.check("after the rebuild")
+	r.restart()
+	r.check("after a restart")
 }
 
 // A replica from before the question does not say in its probe answer that it

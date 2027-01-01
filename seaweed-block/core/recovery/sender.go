@@ -196,7 +196,8 @@ type WalShipperSink interface {
 }
 
 // baseHeldWait bounds the wait for the replica's answer to the SessionStart. The
-// replica begins its install first: a checkpoint and a few syncs.
+// replica begins its install first: a checkpoint and a few syncs. Then it reads
+// its chunk map, which is in memory: some 10 ms for 1 TiB (C.L in invariants.md).
 const baseHeldWait = 30 * time.Second
 
 type readDeadliner interface{ SetReadDeadline(time.Time) error }
@@ -732,6 +733,7 @@ func (s *Sender) Run(ctx context.Context, sessionID, fromLSN, frontierHint uint6
 // barrierRespCh buffer=1 so push always succeeds without consumer.
 func (s *Sender) readerLoop() {
 	defer close(s.readerDone)
+	answered := false // the base lane may have taken the answer from heldCh
 	for {
 		ft, payload, err := readFrame(s.conn)
 		if err != nil {
@@ -766,16 +768,16 @@ func (s *Sender) readerLoop() {
 			if heldErr == nil && (!s.asksHeld || held.SessionID != s.sessionID) {
 				heldErr = fmt.Errorf("baseHeld of session %d (active %d, asked %t)", held.SessionID, s.sessionID, s.asksHeld)
 			}
+			if heldErr == nil && answered {
+				heldErr = errors.New("a second baseHeld")
+			}
 			if heldErr == nil {
-				select {
-				case s.heldCh <- held:
-					if c, ok := s.conn.(readDeadliner); ok {
-						_ = c.SetReadDeadline(time.Time{})
-					}
-					continue
-				default:
-					heldErr = errors.New("a second baseHeld")
+				answered = true
+				s.heldCh <- held
+				if c, ok := s.conn.(readDeadliner); ok {
+					_ = c.SetReadDeadline(time.Time{})
 				}
+				continue
 			}
 			s.barrierRespCh <- ackOrResult{err: newFailure(FailureProtocol, PhaseBaseLane, heldErr)}
 			return
