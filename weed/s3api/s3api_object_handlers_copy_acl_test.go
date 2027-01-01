@@ -130,6 +130,9 @@ func (f *copyACLFiler) ObjectTransaction(_ context.Context, req *filer_pb.Object
 		if entry == nil {
 			return &filer_pb.ObjectTransactionResponse{Error: "missing entry"}, nil
 		}
+		if entry.Extended == nil {
+			entry.Extended = map[string][]byte{}
+		}
 		for _, key := range mutation.DeleteExtended {
 			delete(entry.Extended, key)
 		}
@@ -471,7 +474,13 @@ func TestCopyObjectDestinationACL(t *testing.T) {
 			if tt.mime != "" {
 				require.Equal(t, tt.mime, stored.Attributes.Mime)
 			}
-			require.Empty(t, filer.transactions, "self-copies must not use an unguarded metadata PATCH")
+			if tt.versioning == s3_constants.VersioningSuspended {
+				// the cleanup after the write, only while the object is as written
+				require.Len(t, filer.transactions, 1)
+				require.NotEmpty(t, filer.transactions[0].Condition.GetClauses())
+			} else {
+				require.Empty(t, filer.transactions, "self-copies must not use an unguarded metadata PATCH")
+			}
 			if tt.self && tt.routed && tt.versioning == "" && !tt.sourceVersion {
 				attempts := 1
 				if tt.race != "" && tt.race != "read" && tt.race != "replica" {
