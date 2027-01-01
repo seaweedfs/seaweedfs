@@ -15,7 +15,8 @@ import (
 )
 
 // remoteFiler has the file notes.txt of a mounted remote, which it has not cached
-// yet, and grown.txt, which was extended past its inline content.
+// yet, replaced.txt, which a directory replaces before it is cached, and grown.txt,
+// which was extended past its inline content.
 type remoteFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
 	cacheErr error
@@ -35,6 +36,9 @@ func (f *remoteFiler) CacheRemoteObjectToLocalCluster(_ context.Context, req *fi
 	if f.cacheErr != nil {
 		return nil, f.cacheErr
 	}
+	if req.Name == "replaced.txt" {
+		return &filer_pb.CacheRemoteObjectToLocalClusterResponse{Entry: &filer_pb.Entry{Name: req.Name, IsDirectory: true}}, nil
+	}
 	return &filer_pb.CacheRemoteObjectToLocalClusterResponse{Entry: &filer_pb.Entry{
 		Name: req.Name, Attributes: &filer_pb.FuseAttributes{FileSize: 5}, Content: []byte("hello"),
 	}}, nil
@@ -49,6 +53,7 @@ func TestDownloadOfFilesWithoutLocalChunks(t *testing.T) {
 	}{
 		{"uncached remote file", "notes.txt", nil, http.StatusOK, "hello"},
 		{"remote not reachable", "notes.txt", errors.New("unreachable"), http.StatusBadGateway, ""},
+		{"replaced by a directory", "replaced.txt", nil, http.StatusBadGateway, ""},
 		{"grown inline file", "grown.txt", nil, http.StatusOK, "abc\x00\x00"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
