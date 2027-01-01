@@ -499,7 +499,9 @@ type loggingT struct {
 	verbosity Level      // V logging level, the value of the -v flag/
 
 	// added by seaweedfs
-	exited bool
+	// filesRetryAt is when the log files are tried again after one of them
+	// could not be created or written. Zero while nothing is wrong with them.
+	filesRetryAt time.Time
 }
 
 // buffer holds a byte Buffer for reuse. The zero value is ready for use.
@@ -794,39 +796,13 @@ func (l *loggingT) output(s severity, buf *buffer, file string, line int, alsoTo
 		}
 	}
 	data := buf.Bytes()
-	if l.writesToStderr(s, alsoToStderr) {
+	onStderr := l.writesToStderr(s, alsoToStderr)
+	if onStderr {
 		os.Stderr.Write(data)
 	}
 	if !l.toStderr {
-		if l.file[s] == nil {
-			if err := l.createFiles(s); err != nil {
-				os.Stderr.Write(data) // Make sure the message appears somewhere.
-				l.exit(err)
-			}
-		}
-		// After exit is called, don't try to write to files
-		if !l.exited {
-			switch s {
-			case fatalLog:
-				if l.file[fatalLog] != nil {
-					l.file[fatalLog].Write(data)
-				}
-				fallthrough
-			case errorLog:
-				if l.file[errorLog] != nil {
-					l.file[errorLog].Write(data)
-				}
-				fallthrough
-			case warningLog:
-				if l.file[warningLog] != nil {
-					l.file[warningLog].Write(data)
-				}
-				fallthrough
-			case infoLog:
-				if l.file[infoLog] != nil {
-					l.file[infoLog].Write(data)
-				}
-			}
+		if err := l.writeFiles(s, data); err != nil && !onStderr {
+			os.Stderr.Write(data) // Make sure the message appears somewhere.
 		}
 	}
 	if s == fatalLog {
@@ -907,18 +883,57 @@ func stacks(all bool) []byte {
 // would make its use clumsier.
 var logExitFunc func(error)
 
+// filesRetryInterval is how long the log files are left alone after one of them
+// could not be created or written.
+const filesRetryInterval = 10 * time.Second
+
+var errFilesSuspended = errors.New("log files are left alone after an error")
+
+// writeFiles writes a message to the files of its severity and the lower ones.
+// l.mu is held.
+func (l *loggingT) writeFiles(s severity, data []byte) error {
+	if !l.filesRetryAt.IsZero() {
+		if timeNow().Before(l.filesRetryAt) {
+			return errFilesSuspended
+		}
+		l.filesRetryAt = time.Time{}
+	}
+	if l.file[s] == nil {
+		if err := l.createFiles(s); err != nil {
+			l.exit(err)
+			return err
+		}
+	}
+	for ; s >= infoLog; s-- {
+		if l.file[s] != nil {
+			if _, err := l.file[s].Write(data); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // exit is called if there is trouble creating or writing log files.
-// It flushes the logs and exits the program; there's no point in hanging around.
+// A server does not go down over its log: messages go to standard error for
+// filesRetryInterval and then to the log files again, so that logging goes on
+// once a full disk has room.
 // l.mu is held.
 func (l *loggingT) exit(err error) {
-	fmt.Fprintf(os.Stderr, "glog: exiting because of error: %s\n", err)
-	// If logExitFunc is set, we do that instead of exiting.
+	fmt.Fprintf(os.Stderr, "glog: no log files for %v because of error: %s\n", filesRetryInterval, err)
+	// If logExitFunc is set, we do that instead.
 	if logExitFunc != nil {
 		logExitFunc(err)
 		return
 	}
-	l.flushAll()
-	l.exited = true // os.Exit(2)
+	for _, file := range l.file {
+		if sb, ok := file.(*syncBuffer); ok {
+			sb.Flush()         // ignore error
+			sb.Reset(sink{sb}) // It refuses everything after an error.
+			sb.failure = err
+		}
+	}
+	l.filesRetryAt = timeNow().Add(filesRetryInterval)
 }
 
 // syncBuffer joins a bufio.Writer to its underlying file, providing access to the
@@ -932,21 +947,64 @@ type syncBuffer struct {
 	sev       severity
 	nbytes    uint64    // The number of bytes written to this file
 	createdAt time.Time // When the current log file was opened (used for time-based rotation)
+	failure   error     // Why lines are missing at the end of the file, if so
+}
+
+// sink passes what a syncBuffer held to its file, and the rest to standard error
+// if the file does not take it. Only the INFO file does that: it has every line.
+// Nothing is sent there if even INFO lines go to standard error anyway.
+type sink struct{ sb *syncBuffer }
+
+func (w sink) Write(p []byte) (n int, err error) {
+	if n, err = w.sb.file.Write(p); err != nil && w.sb.sev == infoLog && !w.sb.logger.writesToStderr(infoLog, false) {
+		os.Stderr.Write(p[n:])
+	}
+	return n, err
 }
 
 func (sb *syncBuffer) Sync() error {
 	return sb.file.Sync()
 }
 
+// resume goes on after a failure: with a new file if there is none, and with a
+// line that says what happened.
+func (sb *syncBuffer) resume(now time.Time) error {
+	if sb.file == nil {
+		if err := sb.rotateFile(now); err != nil {
+			return err
+		}
+	}
+	msg := fmt.Sprintf("log lines are missing here: %v", sb.failure)
+	// The file may end in the middle of a line.
+	note := []byte("\n")
+	if IsJSONMode() {
+		note = append(note, jsonRecord("WARNING", "glog.go", 1, msg)...)
+	} else {
+		buf := sb.logger.formatHeader(warningLog, "glog.go", 1)
+		buf.WriteString(msg + "\n")
+		note = append(note, buf.Bytes()...)
+		sb.logger.putBuffer(buf)
+	}
+	n, err := sb.file.Write(note)
+	sb.nbytes += uint64(n)
+	if err == nil {
+		sb.failure = nil
+	}
+	return err
+}
+
 func (sb *syncBuffer) Write(p []byte) (n int, err error) {
-	if sb.logger.exited {
-		return
+	now := timeNow()
+	if sb.failure != nil {
+		if err = sb.resume(now); err != nil {
+			sb.logger.exit(err)
+			return 0, err
+		}
 	}
 	// Check if Writer is nil (can happen if rotateFile failed)
 	if sb.Writer == nil {
 		return 0, errors.New("log writer is nil")
 	}
-	now := timeNow()
 	// Size-based rotation: rotate when the file would exceed MaxSize.
 	sizeRotation := sb.nbytes+uint64(len(p)) >= MaxSize
 	// Time-based rotation: rotate when the file is older than --log_rotate_hours.
@@ -986,7 +1044,7 @@ func (sb *syncBuffer) rotateFile(now time.Time) error {
 		return err
 	}
 
-	sb.Writer = bufio.NewWriterSize(sb.file, bufferSize)
+	sb.Writer = bufio.NewWriterSize(sink{sb}, bufferSize)
 
 	// Skip text header in JSON mode to keep files as valid NDJSON.
 	if IsJSONMode() {
@@ -1021,6 +1079,10 @@ func (l *loggingT) createFiles(sev severity) error {
 			sev:    s,
 		}
 		if err := sb.rotateFile(now); err != nil {
+			if sb.file != nil { // A full disk took the file and not the header.
+				sb.file.Close()
+				os.Remove(sb.file.Name())
+			}
 			return err
 		}
 		l.file[s] = sb
@@ -1051,8 +1113,10 @@ func (l *loggingT) flushAll() {
 	for s := fatalLog; s >= infoLog; s-- {
 		file := l.file[s]
 		if file != nil {
-			file.Flush() // ignore error
-			file.Sync()  // ignore error
+			if err := file.Flush(); err != nil {
+				l.exit(err)
+			}
+			file.Sync() // ignore error
 		}
 	}
 }

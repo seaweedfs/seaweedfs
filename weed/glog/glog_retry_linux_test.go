@@ -1,0 +1,174 @@
+package glog
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// useLogDir sends the log files of a test to dir and returns a function that
+// moves the clock on.
+func useLogDir(t *testing.T, dir string) (later func(time.Duration)) {
+	t.Helper()
+	setFlags()
+	onceLogDirs.Do(createLogDirs)
+	previousDirs := logDirs
+	previousFiles := logging.swap([numSeverity]flushSyncWriter{})
+	previousNow := timeNow
+	now := time.Now()
+	timeNow = func() time.Time { return now }
+	logDirs = []string{dir}
+	t.Cleanup(func() {
+		logging.lockAndFlushAll()
+		logging.swap(previousFiles)
+		logging.mu.Lock()
+		logging.filesRetryAt = time.Time{}
+		logging.mu.Unlock()
+		logDirs, timeNow = previousDirs, previousNow
+	})
+	return func(d time.Duration) { now = now.Add(d) }
+}
+
+func logFiles(t *testing.T, dir, severity string) string {
+	t.Helper()
+	logging.lockAndFlushAll()
+	names, err := filepath.Glob(filepath.Join(dir, "*.log."+severity+".*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var all strings.Builder
+	for _, name := range names {
+		data, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		all.Write(data)
+	}
+	return all.String()
+}
+
+// toStderr returns a function that ends the capture of standard error and
+// returns what was written there.
+func toStderr(t *testing.T) func() string {
+	t.Helper()
+	f, err := os.CreateTemp(t.TempDir(), "stderr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := os.Stderr
+	os.Stderr = f
+	t.Cleanup(func() { os.Stderr = previous; f.Close() })
+	return func() string {
+		data, err := os.ReadFile(f.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+}
+
+// A disk that was full for a while must not silence the log until the server is
+// started again, and no message is lost: those the files did not take are on
+// standard error.
+func TestLogGoesOnOnceTheDiskHasRoom(t *testing.T) {
+	defer func(previous presetBool) { logging.alsoToStderr = previous }(logging.alsoToStderr)
+	for _, tc := range []struct {
+		name               string
+		json, alsoToStderr bool
+	}{
+		{"text", false, false},
+		{"json", true, false},
+		{"every line on standard error anyway", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer SetJSONMode(IsJSONMode())
+			SetJSONMode(tc.json)
+			logging.alsoToStderr = presetBool{value: tc.alsoToStderr, explicit: true}
+			stderr := toStderr(t)
+			dir := t.TempDir()
+			later := useLogDir(t, dir)
+			full, err := os.OpenFile("/dev/full", os.O_WRONLY, 0)
+			if err != nil {
+				t.Skip(err)
+			}
+			defer full.Close()
+			Warning("before")
+			logging.lockAndFlushAll()
+
+			info := logging.file[infoLog].(*syncBuffer)
+			room := info.file
+			info.file = full
+			Info("in the buffer")
+			logging.lockAndFlushAll()
+			later(time.Second)
+			Info("a second later")
+			later(filesRetryInterval)
+			Info("the disk is still full")
+
+			info.file = room
+			later(filesRetryInterval)
+			Info("after")
+			Warning("and on")
+
+			got, errors := logFiles(t, dir, "INFO"), stderr()
+			for _, want := range []string{"before", "after", "and on", "log lines are missing here: write /dev/full: no space left on device"} {
+				if strings.Count(got, want) != 1 {
+					t.Errorf("%q is %d times in the log:\n%s", want, strings.Count(got, want), got)
+				}
+			}
+			for _, want := range []string{"in the buffer", "a second later", "the disk is still full"} {
+				if strings.Count(errors, want) != 1 {
+					t.Errorf("%q is %d times on standard error:\n%s", want, strings.Count(errors, want), errors)
+				}
+			}
+			// The file that could be written all the time has a gap as well.
+			if got := logFiles(t, dir, "WARNING"); strings.Count(got, "log lines are missing here") != 1 || !strings.Contains(got, "and on") {
+				t.Errorf("the log of the warnings is:\n%s", got)
+			}
+		})
+	}
+}
+
+// The same for a directory that is not there when the first line is written.
+func TestLogStartsOnceTheDirectoryIsThere(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "logs")
+	later := useLogDir(t, dir)
+	Info("without a directory")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	later(filesRetryInterval)
+	Info("with one")
+	if got := logFiles(t, dir, "INFO"); !strings.Contains(got, "with one") {
+		t.Errorf("the log is %q", got)
+	}
+}
+
+// And for a file that could not be replaced when its time was up.
+func TestLogGoesOnAfterAFailedRotation(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "logs")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	later := useLogDir(t, dir)
+	Info("before")
+	logging.lockAndFlushAll()
+	if err := os.Rename(dir, dir+".away"); err != nil {
+		t.Fatal(err)
+	}
+	later(time.Duration(LogRotateHours()) * time.Hour)
+	Info("no directory to rotate into")
+	if err := os.Rename(dir+".away", dir); err != nil {
+		t.Fatal(err)
+	}
+	later(filesRetryInterval)
+	Info("after")
+	got := logFiles(t, dir, "INFO")
+	for _, want := range []string{"before", "after"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("%q is not in the log:\n%s", want, got)
+		}
+	}
+}
