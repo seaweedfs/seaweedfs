@@ -17,6 +17,16 @@ import (
 // contextStore refuses the writes of a request that is gone, as the filer and SQL stores do.
 type contextStore struct {
 	halfDeleteStore
+	deletesToFailure int // of an inline policy, if not 0
+}
+
+func (s *contextStore) DeleteUserInlinePolicy(ctx context.Context, userName, policyName string) error {
+	if s.deletesToFailure > 0 {
+		if s.deletesToFailure--; s.deletesToFailure == 0 {
+			s.failing = "DeleteUserInlinePolicy"
+		}
+	}
+	return s.halfDeleteStore.DeleteUserInlinePolicy(ctx, userName, policyName)
 }
 
 func (s *contextStore) UpdateUser(ctx context.Context, username string, identity *iam_pb.Identity) error {
@@ -51,7 +61,7 @@ func iamApiServerWithUserPolicy(t *testing.T) (*IamApiServer, *contextStore) {
 	t.Helper()
 	srv, cm, _ := iamApiServerWithCredentialManager()
 	srv.s3ApiConfig = &IamS3ApiConfigure{option: &IamServerOption{}, credentialManager: cm}
-	store := &contextStore{halfDeleteStore{MemoryStore: cm.Store.(*memory.MemoryStore)}}
+	store := &contextStore{halfDeleteStore: halfDeleteStore{MemoryStore: cm.Store.(*memory.MemoryStore)}}
 	cm.Store = store
 	ctx := context.Background()
 	require.NoError(t, cm.CreateUser(ctx, &iam_pb.Identity{Name: "alice"}))
@@ -154,18 +164,43 @@ func TestIamApiRenameThatFailsKeepsUserPolicies(t *testing.T) {
 	}
 }
 
-// Policies that an earlier rename of the same user has left under the new name are no obstacle,
-// those of anybody else are.
-func TestIamApiRenameToANameWithPolicies(t *testing.T) {
-	for document, code := range map[string]int{
-		targetedTestPolicy: http.StatusOK,
-		strings.Replace(targetedTestPolicy, "bench", "other", 1): http.StatusConflict,
+// A rename that failed, and then failed to remove all of its copies, can be repeated.
+func TestIamApiRenameAgainAfterAPartialCleanup(t *testing.T) {
+	ctx := context.Background()
+	srv, store := iamApiServerWithUserPolicy(t)
+	require.Equal(t, http.StatusOK, postIamAction(ctx, srv, "PutUserPolicy", "PolicyName", "q", "PolicyDocument", targetedTestPolicy))
+
+	store.failing, store.deletesToFailure = "UpdateUser", 2
+	require.Equal(t, http.StatusInternalServerError, postIamAction(ctx, srv, "UpdateUser", "NewUserName", "alicia"))
+	left := store.usersWithPolicies(t)
+	require.ElementsMatch(t, []string{"p", "q"}, left["alice"])
+	require.Len(t, left["no alicia"], 1)
+
+	require.Equal(t, http.StatusOK, postIamAction(ctx, srv, "UpdateUser", "NewUserName", "alicia"))
+	left = store.usersWithPolicies(t)
+	require.Len(t, left, 1)
+	require.ElementsMatch(t, []string{"p", "q"}, left["alicia"])
+}
+
+// Policies under the new name that are not the user's own are not given to it.
+func TestIamApiRenameToANameWithOtherPolicies(t *testing.T) {
+	other := strings.Replace(targetedTestPolicy, "bench", "other", 1)
+	for name, left := range map[string]map[string]string{
+		"different":    {"p": targetedTestPolicy, "q": other},
+		"another name": {"p": targetedTestPolicy, "r": targetedTestPolicy},
 	} {
-		srv, store := iamApiServerWithUserPolicy(t)
-		doc, err := GetPolicyDocument(&document)
-		require.NoError(t, err)
-		require.NoError(t, store.PutUserInlinePolicy(context.Background(), "alicia", "p", doc))
-		require.Equal(t, code, postIamAction(context.Background(), srv, "UpdateUser", "NewUserName", "alicia"))
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			srv, store := iamApiServerWithUserPolicy(t)
+			require.Equal(t, http.StatusOK, postIamAction(ctx, srv, "PutUserPolicy", "PolicyName", "q", "PolicyDocument", targetedTestPolicy))
+			for policyName, document := range left {
+				doc, err := GetPolicyDocument(&document)
+				require.NoError(t, err)
+				require.NoError(t, store.PutUserInlinePolicy(ctx, "alicia", policyName, doc))
+			}
+			require.Equal(t, http.StatusConflict, postIamAction(ctx, srv, "UpdateUser", "NewUserName", "alicia"))
+			require.ElementsMatch(t, []string{"p", "q"}, store.usersWithPolicies(t)["alice"])
+		})
 	}
 }
 

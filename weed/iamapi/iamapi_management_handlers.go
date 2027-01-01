@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -366,8 +365,7 @@ func (iama *IamApiServer) UpdateUser(s3cfg *iam_pb.S3ApiConfiguration, values ur
 		return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: pErr}
 	}
 	userPolicies, hasPolicies := policies.InlinePolicies[userName]
-	// An earlier rename of this user that failed can have left copies of its policies.
-	if existing, exists := policies.InlinePolicies[newUserName]; exists && !reflect.DeepEqual(existing, userPolicies) {
+	if !s3api.LeftByRename(policies.InlinePolicies[newUserName], userPolicies) {
 		return resp, &IamError{
 			Code:  iam.ErrCodeEntityAlreadyExistsException,
 			Error: fmt.Errorf("inline policies already exist for user %s", newUserName),
