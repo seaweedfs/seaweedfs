@@ -1789,6 +1789,7 @@ func (m *IAMManager) AssumeRoleForPrincipal(ctx context.Context, request *sts.As
 	if err != nil {
 		return nil, fmt.Errorf("resolve role %s: %w", roleName, err)
 	}
+	ctx = sts.WithRequestedSession(ctx, request.RoleSessionName, request.DurationSeconds)
 	request.RoleId = roleDef.RoleId
 	request.DurationSeconds = capDurationByRole(request.DurationSeconds, roleDef.MaxSessionDuration, m.defaultTokenDurationSeconds(), m.maxSessionLengthSeconds())
 	return m.stsService.AssumeRoleForPrincipal(ctx, request)

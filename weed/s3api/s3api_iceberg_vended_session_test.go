@@ -388,6 +388,18 @@ func TestVendedSessionFollowsTheMaxSessionDurationOfTheRole(t *testing.T) {
 	assert.Equal(t, int64(3600), vendLifetime(t, s3a, 0), "configured")
 	assert.Equal(t, int64(3600), vendLifetime(t, s3a, 5400), "requested")
 	assert.Equal(t, int64(1200), vendLifetime(t, s3a, 1200), "shorter")
+
+	// The trust policy sees what was asked for, as with AssumeRole.
+	require.NoError(t, s3a.iam.iamManager().UpdateRole(context.Background(), "IcebergTableAccess", func(role *integration.RoleDefinition) (*integration.RoleDefinition, error) {
+		role.TrustPolicy.Statement[0].Condition = map[string]map[string]interface{}{"NumericEquals": {"sts:DurationSeconds": "7200"}}
+		return role, nil
+	}))
+	assert.Equal(t, int64(3600), vendLifetime(t, s3a, 0), "a condition on the duration")
+	require.NoError(t, s3a.iam.iamManager().UpdateRole(context.Background(), "IcebergTableAccess", func(role *integration.RoleDefinition) (*integration.RoleDefinition, error) {
+		role.TrustPolicy.Statement[0].Condition = nil
+		return role, nil
+	}))
+
 	s3a.SetIcebergCredentialRole("arn:aws:iam::role/IcebergTableAccess", 0)
 	s3a.stsService().Config.TokenDuration = sts.FlexibleDuration{Duration: 2 * time.Hour}
 	assert.Equal(t, int64(3600), vendLifetime(t, s3a, 0), "default")
