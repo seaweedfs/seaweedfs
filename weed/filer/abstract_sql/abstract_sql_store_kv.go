@@ -13,8 +13,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
-// Key-value reads run outside the listing pool: a listing calls KvGet from
-// inside its own callback, still holding the connection its rows are on.
+// Key-value reads run outside the main pool, see splitPoolForKv.
 func (store *AbstractSqlStore) kvDB(ctx context.Context) TxOrDB {
 	if tx, ok := ctx.Value("tx").(*sql.Tx); ok {
 		return store.txOf(ctx, tx)
