@@ -1725,6 +1725,17 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	values := r.PostForm
+	if iama.iam != nil {
+		action := r.Form.Get("Action") // it can be in the URL, too
+		switch action {
+		case "CreateAccessKey", "DeleteAccessKey", "UpdateAccessKey":
+			iama.handleImplicitUsername(r, values)
+		}
+		if err := s3api.StaticUserError(iama.iam.GetCredentialManager(), action, values); err != nil {
+			writeIamErrorResponse(w, r, reqID, &IamError{Code: iam.ErrCodeUnmodifiableEntityException, Error: err})
+			return
+		}
+	}
 	s3cfg := &iam_pb.S3ApiConfiguration{}
 	if err := iama.s3ApiConfig.GetS3ApiConfiguration(s3cfg); err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
 		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
@@ -1824,6 +1835,10 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 		if iama.iam != nil {
 			if cm := iama.iam.GetCredentialManager(); cm != nil {
 				userName := values.Get("UserName")
+				if cm.IsStaticIdentity(userName) {
+					writeIamErrorResponse(w, r, reqID, &IamError{Code: iam.ErrCodeEntityAlreadyExistsException, Error: fmt.Errorf("user %s already exists", userName)})
+					return
+				}
 				if err := cm.CreateUser(r.Context(), &iam_pb.Identity{Name: userName}); err != nil {
 					writeIamErrorResponse(w, r, reqID, &IamError{Code: s3api.CredentialErrToIamErrCode(err), Error: err})
 					return
