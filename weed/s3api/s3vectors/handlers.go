@@ -550,6 +550,9 @@ func validateVectorPolicy(raw string) error {
 		return fmt.Errorf("invalid policy document: %w", err)
 	}
 	for _, stmt := range typed.Statement {
+		if err := stmt.CheckApplies(); err != nil {
+			return err
+		}
 		if stmt.SplitCondition() {
 			return fmt.Errorf("invalid policy document: a statement's Condition must be under one key")
 		}

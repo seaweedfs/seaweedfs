@@ -171,6 +171,21 @@ func (s *Statement) deniesAction(action string) bool {
 	return !matchesAction(s.NotAction, action)
 }
 
+// CheckApplies fails for a statement that the evaluator skips for every request: one
+// with another Effect than Allow or Deny, and a Deny without a Principal or an Action.
+func (s *Statement) CheckApplies() error {
+	if s.Effect != "Allow" && s.Effect != "Deny" {
+		return fmt.Errorf("invalid policy document: Effect %q must be Allow or Deny", s.Effect)
+	}
+	if s.Effect == "Deny" && absent(s.Principal) {
+		return errors.New("invalid policy document: a Deny statement needs a Principal")
+	}
+	if s.Effect == "Deny" && absent(s.Action) {
+		return errors.New("invalid policy document: a Deny statement needs an Action")
+	}
+	return nil
+}
+
 type PolicyContext struct {
 	Namespace       string
 	TableName       string
@@ -300,6 +315,9 @@ func validatePolicyDocument(raw string) error {
 		return fmt.Errorf("invalid policy document: %w", err)
 	}
 	for _, stmt := range doc.Statement {
+		if err := stmt.CheckApplies(); err != nil {
+			return err
+		}
 		// A null Condition on a Deny only widens the veto, so it stays allowed.
 		if stmt.Effect == "Allow" && stmt.nullCondition {
 			return fmt.Errorf("invalid policy document: an Allow statement's Condition must not be null")
