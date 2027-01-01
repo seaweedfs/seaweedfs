@@ -27,6 +27,7 @@ type collectionDeleteMaster struct {
 	calls       chan collectionDeleteCall
 	collections []string
 	listErr     error
+	onDelete    func()
 }
 
 type collectionDeleteCall struct {
@@ -52,6 +53,9 @@ func (m *collectionDeleteMaster) CollectionDelete(ctx context.Context, req *mast
 	call := collectionDeleteCall{name: req.Name}
 	if deadline, ok := ctx.Deadline(); ok {
 		call.budget = time.Until(deadline)
+	}
+	if m.onDelete != nil {
+		m.onDelete()
 	}
 	m.calls <- call
 	return &master_pb.CollectionDeleteResponse{}, nil

@@ -292,7 +292,7 @@ func (f *Filer) deleteEntryMetaAndData(ctx context.Context, p util.FullPath, isR
 			// the same, or a master that is down parks this handler indefinitely and
 			// every client retry behind it parks another
 			collectionCtx, cancelCollection := context.WithTimeout(context.WithoutCancel(ctx), collectionDeleteTimeout)
-			if err := f.DoDeleteCollection(collectionCtx, collectionName); err != nil {
+			if err := f.dropBucketCollection(collectionCtx, collectionName); err != nil {
 				glog.Warningf("bucket %s is deleted but the deletion of its collection %s is not confirmed: %v", entry.Name(), collectionName, err)
 			}
 			cancelCollection()

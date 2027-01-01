@@ -111,6 +111,42 @@ func TestNoteNamedCollectionInTheCollectionOfARule(t *testing.T) {
 	require.Equal(t, "custom", droppedWithBucket(t, f, master, "team"))
 }
 
+// The name of a bucket says nothing if a rule sends its data elsewhere.
+func TestWriteToTheCollectionOfAnotherBucket(t *testing.T) {
+	f, _, master := newFilerWithFakeMaster(t)
+	f.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/team/", Collection: "custom"})
+	f.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/other/", Collection: "team"})
+	makeBucket(t, f, "team", time.Now())
+	makeBucket(t, f, "other", time.Now())
+	require.NoError(t, f.NoteNamedCollection(context.Background(), "/buckets/team/a", "team"))
+	require.Empty(t, droppedWithBucket(t, f, master, "other"))
+}
+
+func TestCollectionNamedWhileItsBucketIsDeleted(t *testing.T) {
+	f, store, master := newFilerWithFakeMaster(t)
+	makeBucket(t, f, "team", time.Now())
+	store.onDeleteEntry = func(p util.FullPath) {
+		if p == "/buckets/team" {
+			// straight into the store, as another filer does
+			require.NoError(t, store.InsertEntry(context.Background(), &Entry{FullPath: sharedCollectionMark("team")}))
+		}
+	}
+	require.Empty(t, droppedWithBucket(t, f, master, "team"))
+}
+
+func TestMarkWaitsForTheDropOfItsCollection(t *testing.T) {
+	f, _, master := newFilerWithFakeMaster(t)
+	f.directoryCreateLock = util.NewLockTable[util.FullPath]()
+	makeBucket(t, f, "team", time.Now())
+	mark, free := sharedCollectionMark("team"), true
+	master.onDelete = func() {
+		_, free = f.directoryCreateLock.TryAcquireLock("test", mark, util.ExclusiveLock)
+	}
+	require.Equal(t, "team", droppedWithBucket(t, f, master, "team"))
+	require.False(t, free, "a mark can be made while the master deletes the collection")
+	require.NoError(t, f.NoteNamedCollection(context.Background(), "/share/a", "team"))
+}
+
 // A mark that an operator removed comes back with the next write.
 func TestSharedCollectionMarkIsMadeAgain(t *testing.T) {
 	f, store, _ := newFilerWithFakeMaster(t)

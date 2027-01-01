@@ -42,7 +42,7 @@ func (f *Filer) NoteNamedCollection(ctx context.Context, p util.FullPath, collec
 	if _, known := f.sharedCollections.Load(collection); known || collection == "" {
 		return nil
 	}
-	if bucket := f.DetectBucket(p); bucket != "" && (bucket == collection || f.collectionOfBucket(f.FilerConf.Snapshot(), bucket) == collection) {
+	if bucket := f.DetectBucket(p); bucket != "" && f.collectionOfBucket(f.FilerConf.Snapshot(), bucket) == collection {
 		return nil
 	}
 	if err := f.markSharedCollection(ctx, collection); err != nil {
@@ -53,6 +53,7 @@ func (f *Filer) NoteNamedCollection(ctx context.Context, p util.FullPath, collec
 }
 
 func (f *Filer) markSharedCollection(ctx context.Context, collection string) error {
+	defer f.lockDirectoryCreate(ctx, sharedCollectionMark(collection))()
 	marked, err := f.isMarkedShared(ctx, collection)
 	if err != nil || marked {
 		return err
@@ -62,6 +63,19 @@ func (f *Filer) markSharedCollection(ctx context.Context, collection string) err
 		FullPath: sharedCollectionMark(collection),
 		Attr:     Attr{Mtime: now, Crtime: now, Mode: 0644},
 	}, nil, false, false, nil, false, 0)
+}
+
+// dropBucketCollection drops the collection of a deleted bucket, unless it was
+// marked since the delete began. A write that would mark it waits meanwhile, and
+// then goes to new volumes.
+func (f *Filer) dropBucketCollection(ctx context.Context, collection string) error {
+	defer f.lockDirectoryCreate(ctx, sharedCollectionMark(collection))()
+	if marked, err := f.isMarkedShared(ctx, collection); err != nil {
+		return fmt.Errorf("find its mark: %w", err)
+	} else if marked {
+		return fmt.Errorf("kept, others use it since: %s", sharedCollectionMark(collection))
+	}
+	return f.DoDeleteCollection(ctx, collection)
 }
 
 func (f *Filer) isMarkedShared(ctx context.Context, collection string) (bool, error) {
