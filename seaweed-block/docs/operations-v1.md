@@ -652,6 +652,22 @@ Stage 1 recovery still uses CSI/node reattach through pod recreate. It does not
 claim transparent in-place I/O continuation. Transparent host-path switching
 for replicated volumes is withdrawn in v1.1.4 (see below).
 
+The pod has to be recreated by someone. Its filesystem stopped with the old
+connection, and kubelet restarts the container on that same mount, where it
+fails each time. With the chart's `csiNode.deleteDeadFilesystemPods: true` the
+CSI node plugin does it: it looks every 10 s and deletes a pod of its node whose
+volume has an XFS that shut down or an ext4 that the kernel made read-only or
+that refuses each write since its journal aborted. It deletes only a pod that a controller (a StatefulSet, a Deployment, a Job)
+replaces; another one it names in its log. The value is off by default, because
+it gives the CSI service account the right to list and delete pods in every
+namespace. Kubelet keeps a mount as long as a pod on the
+node wants the volume. A StatefulSet makes its new pod when the old one is gone.
+A Deployment makes it before that: when it comes to the same node, it gets the
+stopped mount again. The plugin then deletes ever more rarely, up to every five
+minutes, and says so in its log: scale the Deployment to 0 and back. How soon the filesystem stops is up to the initiator: at once when
+the old server answers that it serves no more, else after the initiator's own
+timeout.
+
 Reserved Stage 2 claim profile:
 
 | Profile | Claim label | Validation status |

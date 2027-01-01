@@ -63,6 +63,9 @@ spec:
             - "--nvme-reconnect-owner"
             - "--nvme-reconnect-interval={{ .Values.csiNode.nvmeReconnect.interval }}"
             {{- end }}
+            {{- if .Values.csiNode.deleteDeadFilesystemPods }}
+            - "--delete-dead-filesystem-pods"
+            {{- end }}
             {{- if .Values.network.rejectLoopbackPublishTargets }}
             - "--reject-loopback-publish-targets"
             {{- end }}

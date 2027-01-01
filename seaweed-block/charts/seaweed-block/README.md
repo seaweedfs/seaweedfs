@@ -252,6 +252,15 @@ stores its local state in an `emptyDir`, not in a node directory that you can
 mount. That state is discarded when the Pod is removed from its node or
 replaced. It survives a container restart within the same Pod.
 
+## Pods After an Unplanned Failover
+
+When a volume gets another primary and the old one does not come back in time,
+the filesystem in the pod stops for good. The container then fails at each
+restart until someone deletes the pod. `csiNode.deleteDeadFilesystemPods: true`
+has the CSI node plugin delete it, if a controller makes a new one. It lets the
+CSI service account list and delete pods in every namespace, so it is off by
+default. See "Mounted Recovery ACK Profiles" in `docs/operations-v1.md`.
+
 ## Current Boundary
 
 - Use immutable image tags such as `sha-<commit>` for QA and release checks.
