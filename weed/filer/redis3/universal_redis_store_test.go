@@ -677,3 +677,26 @@ func TestUpdateEntryWithANegativeTtl(t *testing.T) {
 		t.Fatalf("TTL = %v, %v; want none", ttl, err)
 	}
 }
+
+// Another filer renames the file after the update read it.
+func TestUpdateOnlyDoesNotStoreARenamedEntryAgain(t *testing.T) {
+	store, dir := newTestStore(t)
+	path := dir.Child("renamed")
+	entry := &filer.Entry{FullPath: path, Attr: filer.Attr{Crtime: time.Now(), Mode: 0644}}
+	ctx := filer.WithUpdateOnly(context.Background())
+	if err := store.InsertEntry(ctx, entry); err != nil {
+		t.Fatalf("InsertEntry: %v", err)
+	}
+	if err := store.UpdateEntry(ctx, entry); err != nil {
+		t.Fatalf("UpdateEntry of an entry that is there: %v", err)
+	}
+	if err := store.DeleteEntry(ctx, path); err != nil {
+		t.Fatalf("DeleteEntry: %v", err)
+	}
+	if err := store.UpdateEntry(ctx, entry); err != filer_pb.ErrNotFound {
+		t.Errorf("UpdateEntry: %v, want %v", err, filer_pb.ErrNotFound)
+	}
+	if _, err := store.FindEntry(ctx, path); err != filer_pb.ErrNotFound {
+		t.Errorf("FindEntry: %v, want %v", err, filer_pb.ErrNotFound)
+	}
+}

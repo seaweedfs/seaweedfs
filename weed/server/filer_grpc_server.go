@@ -2310,10 +2310,16 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 			return nil
 		}
 		stamp = fs.filer.StampEntryCommitTsNs(newEntry)
+		if len(entry.HardLinkId) == 0 && len(newEntry.HardLinkId) == 0 { // a link's record is stored before its name
+			ctx = filer.WithUpdateOnly(ctx)
+		}
 		return fs.filer.UpdateEntry(ctx, entry, newEntry, req.IsFromOtherCluster)
 	})
 	if err == nil {
 		err = refusal
+	}
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		err = status.Errorf(codes.NotFound, "not found %s: %v", fullpath, err)
 	}
 	if err != nil {
 		// A commit with unknown outcome may already reference these manifests.
