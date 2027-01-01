@@ -328,7 +328,8 @@ func TestPrefixObjectStaysOnTheRemote(t *testing.T) {
 		"remote.meta.sync: refreshed, empty on the remote":        refreshed(0),
 		"remote.uncache, eviction":                                func(e *Entry) { e.Chunks, e.Remote.LastLocalSyncTsNs = nil, 0 },
 		"remote.cache": func(e *Entry) {
-			e.Chunks, e.Remote.LastLocalSyncTsNs = []*filer_pb.FileChunk{{FileId: "2,cd", Size: 11}}, time.Now().UnixNano()
+			e.Chunks = []*filer_pb.FileChunk{{FileId: "2,cd", Size: 11}}
+			e.Remote.LastLocalSyncTsNs++ // newer, also where the clock has not moved on
 		},
 		"filer.remote.sync: stamped": func(e *Entry) {
 			e.Remote = &filer_pb.RemoteEntry{StorageName: "tombstonestore", RemoteSize: 11, RemoteETag: "c", LastLocalSyncTsNs: time.Now().UnixNano()}
