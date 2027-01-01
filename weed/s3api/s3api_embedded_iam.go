@@ -883,6 +883,8 @@ func (e *EmbeddedIamApi) UpdateUser(ctx context.Context, s3cfg *iam_pb.S3ApiConf
 		switch supported, err := e.credentialManager.RenameUser(ctx, userName, newUserName); {
 		case err != nil:
 			return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: fmt.Errorf("rename user %s -> %s: %w", userName, newUserName, err)}
+		case !supported && e.credentialManager.GetStoreName() == string(credential.StoreTypePostgres):
+			// Behind the propagating store. UpdateUser moves the inline policies with the user.
 		case !supported:
 			// Fallback: copy the inline policies under the new name and
 			// let the subsequent SaveConfiguration prune CASCADE the old

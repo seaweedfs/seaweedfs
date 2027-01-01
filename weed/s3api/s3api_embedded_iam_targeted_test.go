@@ -16,10 +16,13 @@ import (
 	"github.com/aws/aws-sdk-go/service/iam"
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/credential/memory"
+	"github.com/seaweedfs/seaweedfs/weed/credential/postgres"
+	"github.com/seaweedfs/seaweedfs/weed/filer/store_test"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -972,4 +975,35 @@ func TestEmbeddedIamRenameToANameThatIsTakenMeanwhile(t *testing.T) {
 			require.Equal(t, []string{"alice"}, g.Members)
 		})
 	}
+}
+
+// The server wraps its store to tell the other servers about changes.
+func TestEmbeddedIamRenameInPostgresTakesInlinePoliciesAlong(t *testing.T) {
+	db := store_test.NewPostgresTestDatabase(t)
+	config := viper.New()
+	for key, value := range map[string]any{
+		"hostname": db.Hostname, "port": db.Port, "username": db.User, "password": db.Password,
+		"database": db.Database, "schema": db.Schema, "sslmode": db.SSLMode,
+	} {
+		config.Set(key, value)
+	}
+	store := &postgres.PostgresStore{}
+	require.NoError(t, store.Initialize(config, ""))
+	t.Cleanup(store.Shutdown)
+	ctx := context.Background()
+	require.NoError(t, store.CreateUser(ctx, &iam_pb.Identity{Name: "alice", Credentials: []*iam_pb.Credential{{AccessKey: "AKIAALICE", SecretKey: "secret"}}}))
+	require.NoError(t, store.PutUserInlinePolicy(ctx, "alice", "p", policy_engine.PolicyDocument{Version: "2012-10-17"}))
+
+	api, _ := newTargetedWriteTestApi(t, &iam_pb.S3ApiConfiguration{})
+	api.credentialManager.Store = credential.NewPropagatingCredentialStore(store, nil, nil)
+	executeAction(t, api, url.Values{"Action": {"UpdateUser"}, "UserName": {"alice"}, "NewUserName": {"alicia"}})
+
+	_, err := store.GetUser(ctx, "alice")
+	require.ErrorIs(t, err, credential.ErrUserNotFound)
+	renamed, err := store.GetUser(ctx, "alicia")
+	require.NoError(t, err)
+	require.Len(t, renamed.Credentials, 1)
+	policyNames, err := store.ListUserInlinePolicies(ctx, "alicia")
+	require.NoError(t, err)
+	require.Equal(t, []string{"p"}, policyNames)
 }
