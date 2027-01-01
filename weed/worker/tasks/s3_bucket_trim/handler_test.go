@@ -329,21 +329,27 @@ func TestExecuteKeepsTheNewest(t *testing.T) {
 }
 
 func TestExecuteTrimsADirectoryBeforeItsBucket(t *testing.T) {
-	lines := []string{"-name=main -keepNewestMB=20 -apply", "-name=main -prefix=tmp/ -keepNewestMB=10 -apply"}
-	for _, refused := range []string{"", "tmp/a"} {
+	lines := []string{"-name=main -keepNewestMB=30 -apply", "-name=main -prefix=tmp/ -keepNewestMB=10 -apply", "-name=main -prefix=logs/ -keepNewestMB=10 -apply"}
+	for _, refused := range []string{"", "logs/a"} {
 		c := startCluster(t, "main")
 		c.refused = refused
-		c.add("/buckets/main/tmp", &filer_pb.Entry{IsDirectory: true})
 		c.put("/buckets/main/old", 10, 90*time.Hour)
-		c.put("/buckets/main/tmp/a", 10, 50*time.Hour)
-		c.put("/buckets/main/tmp/b", 10, 40*time.Hour)
-		r := execute(t.Context(), t, c, "main", lines...)
-		c.expect(t, "/buckets/main", "old", "tmp")
-		if refused == "" {
-			c.expect(t, "/buckets/main/tmp", "b")
+		for _, dir := range []string{"/buckets/main/logs", "/buckets/main/tmp"} {
+			c.add(dir, &filer_pb.Entry{IsDirectory: true})
+			c.put(dir+"/a", 10, 50*time.Hour)
+			c.put(dir+"/b", 10, 40*time.Hour)
 		}
-		if r.completed.Success != (refused == "") || strings.Contains(r.completed.Result.Summary, "main/ has") != (refused == "") {
-			t.Errorf("refused %q: completed %v", refused, r.completed)
+		r := execute(t.Context(), t, c, "main", lines...)
+		c.expect(t, "/buckets/main", "logs", "old", "tmp")
+		c.expect(t, "/buckets/main/tmp", "b")
+		got := r.completed
+		if refused == "" {
+			c.expect(t, "/buckets/main/logs", "b")
+			if !got.Success || !strings.HasSuffix(got.Result.Summary, "; main/ has 3 objects of 30.00 MiB, 30.00 MiB may stay") {
+				t.Errorf("completed %v", got)
+			}
+		} else if got.Success || !strings.HasPrefix(got.ErrorMessage, "main/logs/: ") || !strings.HasSuffix(got.Result.Summary, "; main/ skipped, since a trim below it failed") {
+			t.Errorf("after a failure: completed %v", got)
 		}
 	}
 }

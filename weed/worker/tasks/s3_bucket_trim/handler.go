@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -219,7 +220,7 @@ func (h *Handler) Execute(ctx context.Context, request *plugin_pb.ExecuteJobRequ
 			Result:  &plugin_pb.JobResult{Summary: summary},
 		}
 		if err != nil {
-			completed.ErrorMessage = err.Error()
+			completed.ErrorMessage = strings.ReplaceAll(err.Error(), "\n", "; ")
 		}
 		return sender.SendCompleted(completed)
 	}
@@ -236,7 +237,14 @@ func (h *Handler) Execute(ctx context.Context, request *plugin_pb.ExecuteJobRequ
 	}
 	defer cancel()
 	var out bytes.Buffer
+	var errs []error
+	var failed []string // prefixes
 	for _, t := range trims {
+		if slices.ContainsFunc(failed, func(prefix string) bool { return strings.HasPrefix(prefix, t.options.Prefix) }) {
+			// what the failed one left counts here too, and others would go for it
+			fmt.Fprintf(&out, "%s skipped, since a trim below it failed\n", t.target)
+			continue
+		}
 		t.options.Progress = func(message string) {
 			_ = sender.SendProgress(&plugin_pb.JobProgressUpdate{
 				JobId: request.Job.JobId, JobType: jobType,
@@ -245,12 +253,12 @@ func (h *Handler) Execute(ctx context.Context, request *plugin_pb.ExecuteJobRequ
 			})
 		}
 		t.options.Progress("listing")
-		// The next one counts on what this one deletes, so a failure ends the job.
 		if err = shell.TrimBucket(ctx, commandEnv, &out, t.options); err != nil {
-			break
+			errs = append(errs, fmt.Errorf("%s: %w", t.target, err))
+			failed = append(failed, t.options.Prefix)
 		}
 	}
-	return complete(strings.ReplaceAll(strings.TrimSpace(out.String()), "\n", "; "), err)
+	return complete(strings.ReplaceAll(strings.TrimSpace(out.String()), "\n", "; "), errors.Join(errs...))
 }
 
 var _ pluginworker.JobHandler = (*Handler)(nil)
