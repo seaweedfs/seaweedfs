@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/gorilla/mux"
@@ -803,6 +804,15 @@ func GetIdentityFromContext(r *http.Request) interface{} {
 // CurrentIdentity is an identity for SetIdentityInContext that is looked up each time a
 // handler asks for it.
 type CurrentIdentity func() interface{}
+
+// WithOneIdentity returns a context that keeps the identity it is first asked for, for a
+// decision that asks several times and must not mix what two of them may do.
+func WithOneIdentity(ctx context.Context) context.Context {
+	if current, ok := ctx.Value(contextKeyIdentityObject).(CurrentIdentity); ok {
+		return SetIdentityInContext(ctx, CurrentIdentity(sync.OnceValue(current)))
+	}
+	return ctx
+}
 
 // IdentityFromContext is GetIdentityFromContext where there is no request at hand.
 func IdentityFromContext(ctx context.Context) interface{} {

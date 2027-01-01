@@ -3497,6 +3497,7 @@ func (iam *IdentityAccessManagement) authorizeIamRequest(r *http.Request) (*http
 	// from, so the authorized target and the acted-on target cannot differ.
 	target := iamTargetUserName(action, r)
 	authorize := func() s3err.ErrorCode {
+		r := r.WithContext(s3_constants.WithOneIdentity(r.Context()))
 		identity, _ := s3_constants.GetIdentityFromContext(r).(*Identity)
 		return iam.AuthorizeIamAction(r, identity, action, target)
 	}

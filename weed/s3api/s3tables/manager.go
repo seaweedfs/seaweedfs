@@ -91,6 +91,7 @@ func (m *Manager) PrincipalFor(r *http.Request) string {
 // action scoped to that bucket apply, as the handlers do; ownerIdentity is the
 // BucketOwnerIdentity of that bucket.
 func (m *Manager) PolicyContext(r *http.Request, bucket, ownerIdentity string) *PolicyContext {
+	r = r.WithContext(s3_constants.WithOneIdentity(r.Context()))
 	ctx := &PolicyContext{IsLocalAccountID: m.handler.localAccountIDs, IdentityActions: getIdentityActions(r), ActionBoundary: m.handler.actionBoundaryFor(r),
 		TrustedIssuers: m.handler.trustedIssuers(r), Subject: callerSubject(r), CallerArns: callerArns(r), TableBucketName: bucket,
 		isOwner: m.handler.ownerCheck(r, ownerIdentity)}
@@ -392,7 +393,7 @@ func WithCallerSession(ctx context.Context, r *http.Request) context.Context {
 }
 
 func newManagerRequest(ctx context.Context, operation string, body []byte, identity string) (*http.Request, error) {
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
+	httpReq, err := http.NewRequestWithContext(s3_constants.WithOneIdentity(ctx), http.MethodPost, "/", bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
