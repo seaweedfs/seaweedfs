@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -43,6 +44,13 @@ func HasChunkManifest(chunks []*filer_pb.FileChunk) bool {
 		}
 	}
 	return false
+}
+
+// HasCipherKey reports whether any of the chunks is encrypted. A manifest carries
+// the key of each chunk it lists, so one that lists such a chunk is stored
+// encrypted, whatever the setting of the writer that folds it.
+func HasCipherKey(chunks []*filer_pb.FileChunk) bool {
+	return slices.ContainsFunc(chunks, func(chunk *filer_pb.FileChunk) bool { return len(chunk.CipherKey) > 0 })
 }
 
 func SeparateManifestChunks(chunks []*filer_pb.FileChunk) (manifestChunks, nonManifestChunks []*filer_pb.FileChunk) {

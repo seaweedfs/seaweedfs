@@ -57,9 +57,11 @@ This command:
 	3) merges replicas in append timestamp order, skipping duplicates
 	4) verifies the merged copy is not short before touching the replicas
 	5) replaces the original replicas with the merged volume
-	6) restores writable state if it was writable before
+	6) restores writable state if it was writable before, or the read-only mark set with volume.mark
 
 A version 1 volume is refused, since its records have no timestamps.
+A version 2 volume is refused if it holds deletes or empty files, since those
+records have no timestamps either.
 `
 }
 
@@ -104,6 +106,15 @@ func (c *commandVolumeMerge) Do(args []string, commandEnv *CommandEnv, writer io
 	for _, replica := range replicas {
 		if needle.Version(replica.info.Version) == needle.Version1 {
 			return fmt.Errorf("volume %d on %s is version 1, whose records have no timestamps to merge by", volumeId, replica.location.dataNode.Id)
+		}
+	}
+
+	// the merged copy replaces the files that the read-only marks are saved in
+	saved := make([]*volume_server_pb.VolumeInfo, len(replicas))
+	for i, replica := range replicas {
+		server := pb.NewServerAddressFromDataNode(replica.location.dataNode)
+		if saved[i], err = savedVolumeInfo(commandEnv, volumeId, server); err != nil {
+			return fmt.Errorf("read volume %d status on %s: %w", volumeId, server, err)
 		}
 	}
 
@@ -159,12 +170,10 @@ func (c *commandVolumeMerge) Do(args []string, commandEnv *CommandEnv, writer io
 
 	keys := make(mergedKeys)
 	histories := make([]*keyHistoryStream, 0, len(replicas))
-	sources := make([]needleStream, 0, len(replicas))
 	for i, replica := range replicas {
 		server := pb.NewServerAddressFromDataNode(replica.location.dataNode)
 		history := &keyHistoryStream{needleStream: startTailNeedleStream(commandEnv.option.GrpcDialOption, volumeId, server, done), bit: 1 << i, keys: keys}
 		histories = append(histories, history)
-		sources = append(sources, history)
 	}
 
 	mergeErr := operation.WithVolumeServerClient(false, targetServer, commandEnv.option.GrpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
@@ -172,7 +181,7 @@ func (c *commandVolumeMerge) Do(args []string, commandEnv *CommandEnv, writer io
 		if version == 0 {
 			version = needle.GetCurrentVersion()
 		}
-		return mergeNeedleStreams(sources, func(streamIndex int, n *needle.Needle) error {
+		return mergeNeedleStreams(histories, func(streamIndex int, n *needle.Needle) error {
 			return keys.writeMergedNeedle(client, volumeId, version, n, histories[streamIndex].hadKey)
 		})
 	})
@@ -191,10 +200,30 @@ func (c *commandVolumeMerge) Do(args []string, commandEnv *CommandEnv, writer io
 	// replica is rebuilt from it so a mid-loop failure can still be finished.
 	cleanupTarget = false
 
+	// A re-run no longer finds these marks: name them whatever else fails.
+	var leftWritable []error
+	defer func() {
+		err = errors.Join(append([]error{err}, leftWritable...)...)
+	}()
 	for i, replica := range replicas {
 		sourceServer := pb.NewServerAddressFromDataNode(replica.location.dataNode)
+		mark := "-readonly"
+		if saved[i].GetReadOnlyCanDelete() {
+			mark = "-readonlyCanDelete"
+		}
 		if _, err = copyVolume(context.Background(), commandEnv.option.GrpcDialOption, writer, volumeId, targetServer, sourceServer, "", 0, false); err != nil {
+			if saved[i].GetReadOnly() {
+				leftWritable = append(leftWritable, fmt.Errorf("volume %d was marked %s on %s, mark it again once it is rebuilt", volumeId, mark, replica.location.dataNode.Id))
+			}
 			return fmt.Errorf("rebuild replica %d/%d on %s from merged volume %d: %w; merged copy kept on %s, re-run to finish", i+1, len(replicas), sourceServer, volumeId, err, targetServer)
+		}
+		if saved[i].GetReadOnly() {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			markErr := markVolumeState(ctx, commandEnv.option.GrpcDialOption, volumeId, sourceServer, false, saved[i].GetReadOnlyCanDelete(), true)
+			cancel()
+			if markErr != nil {
+				leftWritable = append(leftWritable, fmt.Errorf("volume %d was marked %s on %s and is not marked so again: %w", volumeId, mark, replica.location.dataNode.Id, markErr))
+			}
 		}
 	}
 
@@ -334,6 +363,7 @@ type needleMergeItem struct {
 	streamIndex int
 	needle      *needle.Needle
 	timestamp   uint64
+	isDelete    bool
 }
 
 type needleMergeHeap []needleMergeItem
@@ -357,58 +387,106 @@ func (h *needleMergeHeap) Pop() any {
 	return item
 }
 
-func mergeNeedleStreams(streams []needleStream, consume func(int, *needle.Needle) error) error {
-	h := &needleMergeHeap{}
-	heap.Init(h)
+// recordContent tells the records of one key apart. The replicas of a write
+// share its modified time, TTL and data. A delete has none of them.
+type recordContent struct {
+	lastModified uint64
+	ttl          needle.TTL
+	dataSize     uint32
+	checksum     needle.CRC
+	cookie       types.Cookie
+	isDelete     bool
+}
 
-	for i, stream := range streams {
-		if n, ok := stream.Next(); ok {
-			heap.Push(h, needleMergeItem{streamIndex: i, needle: n, timestamp: needleTimestamp(n)})
+// mergedRecord is a record of a key and the bits of the sources that returned it.
+type mergedRecord struct {
+	recordContent
+	timestamp uint64
+	sources   uint64
+}
+
+// keyRecords holds the recent records of one key in order, the last one kept
+// at the end.
+type keyRecords []mergedRecord
+
+// add reports whether to keep record. It is skipped if it is another source's
+// copy of a known record, or older than the last one kept.
+func (records keyRecords) add(record mergedRecord) (keyRecords, bool) {
+	const window = uint64(mergeDeduplicationWindowNs)
+
+	// A source returns the records of a key in order, so this one can only be a
+	// copy of a record after the last one the source returned.
+	next := len(records)
+	for next > 0 && records[next-1].sources&record.sources == 0 {
+		next--
+	}
+	for i := next; i < len(records); i++ {
+		known := &records[i]
+		if known.recordContent == record.recordContent &&
+			record.timestamp <= known.timestamp+window && known.timestamp <= record.timestamp+window {
+			known.sources |= record.sources
+			return records, false
 		}
 	}
 
-	// Track seen needle IDs (by stream) within a time window to skip cross-stream duplicates only.
-	// Needles with the same ID from different streams within mergeDeduplicationWindowNs are considered
-	// cross-stream duplicates and skipped. Same-stream duplicates (overwrites) are kept.
-	// Map: needleId -> streamIndex that first processed it in this window
-	seenAtTimestamp := make(map[types.NeedleId]int)
-	var windowStartTimestamp uint64
-	windowInitialized := false
+	if last := len(records) - 1; last >= 0 && record.timestamp < records[last].timestamp && records[last].sources&record.sources == 0 {
+		if record.timestamp+window < records[last].timestamp {
+			return records, false // its copies are older than the last one too
+		}
+		return slices.Insert(records, last, record), false
+	}
+	for len(records) > 0 && records[0].timestamp+window < record.timestamp {
+		records = records[1:]
+	}
+	return append(records, record), true
+}
+
+func mergeNeedleStreams(streams []*keyHistoryStream, consume func(int, *needle.Needle) error) error {
+	h := &needleMergeHeap{}
+	heap.Init(h)
+
+	pushNext := func(streamIndex int) error {
+		n, ok := streams[streamIndex].Next()
+		if !ok {
+			return nil
+		}
+		timestamp := needleTimestamp(n)
+		if timestamp == 0 {
+			return fmt.Errorf("a record of needle %d has no timestamp to merge by", n.Id)
+		}
+		heap.Push(h, needleMergeItem{streamIndex: streamIndex, needle: n, timestamp: timestamp, isDelete: n.Size == 0 && streams[streamIndex].hadKey})
+		return nil
+	}
+
+	for i := range streams {
+		if err := pushNext(i); err != nil {
+			return err
+		}
+	}
+
+	// A vacuumed source is in key order, not in timestamp order, so a record is
+	// compared with the others of its key.
+	recordsByKey := make(map[types.NeedleId]keyRecords)
 
 	for h.Len() > 0 {
 		item := heap.Pop(h).(needleMergeItem)
-		ts := item.timestamp
 		n := item.needle
-
-		// Initialize window on first timestamp, or move to new window when outside current window
-		if !windowInitialized {
-			windowStartTimestamp = ts
-			windowInitialized = true
-		} else if ts > windowStartTimestamp+uint64(mergeDeduplicationWindowNs) {
-			// Moving to a new window: clear the watermark to reduce memory usage.
-			// This is safe because we only skip duplicates within the same time window.
-			seenAtTimestamp = make(map[types.NeedleId]int)
-			windowStartTimestamp = ts
-		}
-
-		// Skip cross-stream duplicates: if we've already seen this needle ID from a DIFFERENT stream
-		// within this time window, skip it. Same-stream duplicates (overwrites) are kept.
-		if seenStreamIdx, exists := seenAtTimestamp[n.Id]; exists && seenStreamIdx != item.streamIndex {
-			// Cross-stream duplicate from different stream - skip this occurrence
-			if nextN, ok := streams[item.streamIndex].Next(); ok {
-				heap.Push(h, needleMergeItem{streamIndex: item.streamIndex, needle: nextN, timestamp: needleTimestamp(nextN)})
+		content := recordContent{isDelete: true}
+		if !item.isDelete {
+			content = recordContent{lastModified: n.LastModified, dataSize: n.DataSize, checksum: n.Checksum, cookie: n.Cookie}
+			if n.Ttl != nil {
+				content.ttl = *n.Ttl
 			}
-			continue
 		}
-
-		// Record this stream's occurrence of this needle ID in this window
-		// (overwrite if from same stream, since we process in timestamp order)
-		seenAtTimestamp[n.Id] = item.streamIndex
-		if err := consume(item.streamIndex, n); err != nil {
+		records, keep := recordsByKey[n.Id].add(mergedRecord{recordContent: content, timestamp: item.timestamp, sources: streams[item.streamIndex].bit})
+		recordsByKey[n.Id] = records
+		if keep {
+			if err := consume(item.streamIndex, n); err != nil {
+				return err
+			}
+		}
+		if err := pushNext(item.streamIndex); err != nil {
 			return err
-		}
-		if nextN, ok := streams[item.streamIndex].Next(); ok {
-			heap.Push(h, needleMergeItem{streamIndex: item.streamIndex, needle: nextN, timestamp: needleTimestamp(nextN)})
 		}
 	}
 

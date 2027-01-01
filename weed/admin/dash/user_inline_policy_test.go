@@ -2,6 +2,7 @@ package dash
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/credential"
@@ -49,14 +50,11 @@ func TestGetObjectStoreUserDetailsIncludesInlinePolicies(t *testing.T) {
 		t.Fatalf("GetObjectStoreUserDetails failed: %v", err)
 	}
 
-	found := false
-	for _, p := range details.PolicyNames {
-		if p == inlinePolicyName {
-			found = true
-			break
-		}
+	if !slices.Equal(details.InlinePolicyNames, []string{inlinePolicyName}) {
+		t.Errorf("inline policies %v, want %q", details.InlinePolicyNames, inlinePolicyName)
 	}
-	if !found {
-		t.Errorf("expected inline policy %q in details.PolicyNames, got %v", inlinePolicyName, details.PolicyNames)
+	// The edit form sends these back as the attached ones.
+	if len(details.PolicyNames) > 0 {
+		t.Errorf("attached policies %v, want none", details.PolicyNames)
 	}
 }

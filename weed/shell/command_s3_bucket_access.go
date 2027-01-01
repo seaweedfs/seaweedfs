@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"google.golang.org/grpc/codes"
@@ -149,7 +150,11 @@ func (c *commandS3BucketAccess) Do(args []string, commandEnv *CommandEnv, writer
 			}
 			fmt.Fprintf(writer, "Created user %q and set access on bucket %s.\n", *userName, *bucketName)
 		} else {
-			if _, err := client.UpdateUser(ctx, &iam_pb.UpdateUserRequest{Username: *userName, Identity: identity}); err != nil {
+			err := credential.ChangeUserOfFiler(ctx, client, *userName, func(stored *iam_pb.Identity) error {
+				updateBucketActions(stored, *bucketName, accessStr)
+				return nil
+			})
+			if err != nil {
 				return fmt.Errorf("failed to update user %s: %w", *userName, err)
 			}
 			fmt.Fprintf(writer, "Updated access for user %q on bucket %s.\n", *userName, *bucketName)

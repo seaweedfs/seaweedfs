@@ -38,16 +38,27 @@ func TestReadNeedleNilNeedleMap(t *testing.T) {
 	}
 	v.dataFileAccessLock.Unlock()
 
-	n := new(needle.Needle)
-	n.Id = types.Uint64ToNeedleId(1)
-
-	if _, err := v.readNeedle(n, &ReadOption{}, nil); err != ErrorNotFound {
-		t.Fatalf("readNeedle: want ErrorNotFound, got %v", err)
-	}
-
-	err = v.readNeedleDataInto(n, &ReadOption{ReadBufferSize: 1024}, &bytes.Buffer{}, 0, 0)
-	if err != ErrorNotFound {
-		t.Fatalf("readNeedleDataInto: want ErrorNotFound, got %v", err)
+	// The files are still there, unlike those of a closed volume.
+	for _, closed := range []bool{false, true} {
+		v.closed.Store(closed)
+		n := newEmptyNeedle(1)
+		errs := map[string]error{}
+		_, errs["read"] = v.readNeedle(n, &ReadOption{}, nil)
+		errs["stream"] = v.readNeedleDataInto(n, &ReadOption{ReadBufferSize: 1024}, &bytes.Buffer{}, 0, 0)
+		_, errs["header"] = v.ReadNeedleHeader(1, false)
+		_, _, errs["lookup"] = v.LookupNeedle(1)
+		_, errs["delete"] = v.deleteNeedle2(n, false)
+		for name, err := range errs {
+			if err == nil || errors.Is(err, ErrorNotFound) != closed {
+				t.Errorf("%s, closed %v: %v", name, closed, err)
+			}
+		}
+		if _, _, _, err := v.writeNeedle2(newRandomNeedle(1), true, false, false); err == nil {
+			t.Errorf("write, closed %v: no error", closed)
+		}
+		if _, err := v.deleteNeedle2(n, true); err == nil {
+			t.Errorf("durable delete, closed %v: no error", closed)
+		}
 	}
 }
 
@@ -511,9 +522,10 @@ func TestReadNeedleDataIntoRangeDamagedAfterCheck(t *testing.T) {
 	}
 }
 
-// With MustMetaOnly set, the payload is skipped whatever the needle's size.
-// This is the option a delete uses. A chunk manifest is the exception: its
-// data is still read, because a delete needs it to find the chunks.
+// With MustMetaOnly set, the payload is skipped whatever the needle's size
+// and whether it is compressed. This is the option a delete uses. A chunk
+// manifest is the exception: its data is still read, because a delete needs
+// it to find the chunks.
 func TestReadNeedleMustMetaOnly(t *testing.T) {
 	dir := t.TempDir()
 
@@ -579,6 +591,42 @@ func TestReadNeedleMustMetaOnly(t *testing.T) {
 	}
 	if _, err := read(1, metaOnly()); err != nil {
 		t.Errorf("metadata read of a damaged needle: %v", err)
+	}
+
+	// A compressed needle is no exception: a delete needs none of its data
+	// either. One whose data is damaged can be deleted, and a vacuum then
+	// leaves it out.
+	compressed := newRandomNeedle(3)
+	compressed.Cookie = 0x5678
+	compressed.SetIsCompressed()
+	compressedOffset, _, _, err := v.writeNeedle2(compressed, true, false, false)
+	if err != nil {
+		t.Fatalf("write compressed needle: %v", err)
+	}
+	damaged = []byte{^compressed.Data[0]}
+	if _, err := v.DataBackend.WriteAt(damaged, int64(compressedOffset)+types.NeedleHeaderSize+types.DataSizeSize); err != nil {
+		t.Fatalf("damage compressed needle: %v", err)
+	}
+	option = metaOnly()
+	got, err = read(3, option)
+	if err != nil {
+		t.Fatalf("metadata read of a damaged compressed needle: %v", err)
+	}
+	if !option.IsMetaOnly || got.Cookie != compressed.Cookie || !got.IsCompressed() {
+		t.Errorf("metadata read of a damaged compressed needle: IsMetaOnly %v, cookie %x, compressed %v", option.IsMetaOnly, got.Cookie, got.IsCompressed())
+	}
+	if _, err := v.deleteNeedle2(got, false); err != nil {
+		t.Fatalf("delete the damaged compressed needle: %v", err)
+	}
+	syncVolumeFiles(t, v)
+	if err := v.CompactByIndex(nil); err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+	if err := v.CommitCompact(); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	if _, err := read(3, nil); !errors.Is(err, ErrorNotFound) {
+		t.Errorf("read the deleted compressed needle after the vacuum: %v, want %v", err, ErrorNotFound)
 	}
 }
 

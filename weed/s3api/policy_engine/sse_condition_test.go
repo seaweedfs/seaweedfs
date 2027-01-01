@@ -2,6 +2,7 @@ package policy_engine
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -100,14 +101,13 @@ func evalArgs(action string, conditions map[string][]string) *PolicyEvaluationAr
 	}
 }
 
-func evalArgsWithSSE(action, inheritedSSE string) *PolicyEvaluationArgs {
-	return &PolicyEvaluationArgs{
-		Action:                action,
-		Resource:              "arn:aws:s3:::test-bucket/object.txt",
-		Principal:             "*",
-		Conditions:            map[string][]string{},
-		InheritedSSEAlgorithm: inheritedSSE,
+// evalArgsWithSSE are those of a request on an upload: they say how that was created.
+func evalArgsWithSSE(action, uploadSSE string) *PolicyEvaluationArgs {
+	conditions := map[string][]string{}
+	if uploadSSE != "" {
+		conditions["s3:x-amz-server-side-encryption"] = []string{uploadSSE}
 	}
+	return evalArgs(action, conditions)
 }
 
 // TestSSEStringEqualsPresent – StringEquals with AES256 header present should Allow.
@@ -161,6 +161,21 @@ func TestSSENullConditionPresent(t *testing.T) {
 	}
 }
 
+// An empty header asks for no encryption, so it is absent to the policy too.
+func TestSSEEmptyHeaderIsAbsent(t *testing.T) {
+	for _, header := range []string{"X-Amz-Server-Side-Encryption", "X-Amz-Server-Side-Encryption-Aws-Kms-Key-Id", "X-Amz-Server-Side-Encryption-Customer-Algorithm"} {
+		engine := newEngineWithPolicy(t, strings.ReplaceAll(requiresSSEPolicy, "s3:x-amz-server-side-encryption", "s3:"+strings.ToLower(header)))
+		for value, want := range map[string]PolicyEvaluationResult{"": PolicyResultDeny, "AES256": PolicyResultIndeterminate} {
+			req, _ := http.NewRequest(http.MethodPut, "/test-bucket/object.txt", nil)
+			req.RemoteAddr = "1.2.3.4:1234"
+			req.Header.Set(header, value)
+			if got := engine.EvaluatePolicyForRequest("test-bucket", "object.txt", "PutObject", "*", req); got != want {
+				t.Errorf("%s %q: got %v, want %v", header, value, got, want)
+			}
+		}
+	}
+}
+
 // TestSSECaseInsensitiveNormalizationAES256 drives the AES256 normalisation
 // through EvaluatePolicyForRequest so that a regression in the production
 // code path would be caught. The request carries the header in lowercase
@@ -168,7 +183,7 @@ func TestSSENullConditionPresent(t *testing.T) {
 func TestSSECaseInsensitiveNormalizationAES256(t *testing.T) {
 	engine := newEngineWithPolicy(t, requiresAES256Policy)
 
-	req, _ := http.NewRequest(http.MethodPut, "/", nil)
+	req, _ := http.NewRequest(http.MethodPut, "/test-bucket/object.txt", nil)
 	req.RemoteAddr = "1.2.3.4:1234"
 	req.Header.Set("X-Amz-Server-Side-Encryption", "aes256") // lowercase
 
@@ -184,7 +199,7 @@ func TestSSECaseInsensitiveNormalizationAES256(t *testing.T) {
 func TestSSECaseInsensitiveNormalizationKMS(t *testing.T) {
 	engine := newEngineWithPolicy(t, requiresKMSPolicy)
 
-	req, _ := http.NewRequest(http.MethodPut, "/", nil)
+	req, _ := http.NewRequest(http.MethodPut, "/test-bucket/object.txt", nil)
 	req.RemoteAddr = "1.2.3.4:1234"
 	req.Header.Set("X-Amz-Server-Side-Encryption", "AWS:KMS") // mixed case
 
@@ -221,7 +236,6 @@ func TestSSEMultipartKMSExempt(t *testing.T) {
 func TestSSEMultipartNoSSEDenied(t *testing.T) {
 	engine := newEngineWithPolicy(t, multipartPolicy)
 
-	// inheritedSSE="" means CreateMultipartUpload was sent without SSE
 	result := engine.EvaluatePolicy("test-bucket", evalArgsWithSSE("s3:UploadPart", ""))
 	if result != PolicyResultDeny {
 		t.Errorf("UploadPart with no inherited SSE should be Deny, got %v", result)

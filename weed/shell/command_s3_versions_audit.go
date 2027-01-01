@@ -89,6 +89,7 @@ func (c *commandS3VersionsAudit) Do(args []string, commandEnv *CommandEnv, write
 		empty        uint64
 		healed       uint64
 		healFailed   uint64
+		listFailed   uint64
 	)
 
 	start := time.Now()
@@ -151,6 +152,7 @@ func (c *commandS3VersionsAudit) Do(args []string, commandEnv *CommandEnv, write
 					return nil
 				}, startName, startName != "", auditPageSize)
 				if lookupErr != nil {
+					atomic.AddUint64(&listFailed, 1)
 					fmt.Fprintf(writer, "list %s: %v\n", versionsPath, lookupErr)
 					return nil
 				}
@@ -166,7 +168,7 @@ func (c *commandS3VersionsAudit) Do(args []string, commandEnv *CommandEnv, write
 				// exclusive so the final report's category counts sum to
 				// versionsDirs.
 				switch {
-				case !hasChild:
+				case !hasChild && entry.IsVersionsFolder(false):
 					atomic.AddUint64(&empty, 1)
 					if *verbose {
 						fmt.Fprintf(writer, "empty: %s\n", versionsPath)
@@ -213,9 +215,13 @@ func (c *commandS3VersionsAudit) Do(args []string, commandEnv *CommandEnv, write
 	fmt.Fprintf(writer, "  stranded              : %d\n", stranded)
 	fmt.Fprintf(writer, "  orphan-only           : %d\n", orphanOnly)
 	fmt.Fprintf(writer, "  empty                 : %d\n", empty)
+	fmt.Fprintf(writer, "  list failed           : %d\n", listFailed)
 	if *doHeal {
 		fmt.Fprintf(writer, "  healed                : %d\n", healed)
 		fmt.Fprintf(writer, "  heal failed           : %d\n", healFailed)
+	}
+	if err == nil && listFailed+healFailed > 0 {
+		err = fmt.Errorf("failed to list %d and to heal %d .versions/ directories", listFailed, healFailed)
 	}
 	return err
 }
@@ -248,12 +254,22 @@ func healStrandedPointer(ctx context.Context, client filer_pb.SeaweedFilerClient
 // removeEmptyVersionsDir deletes a .versions/ directory that holds no
 // children: residue of a fully-drained key. Non-recursive on purpose so a
 // concurrent write landing a new version fails the delete instead of being
-// lost with it.
+// lost with it, and only while the entry is still as listed, so that an object
+// written at its path stays.
 func removeEmptyVersionsDir(ctx context.Context, client filer_pb.SeaweedFilerClient, parentPath util.FullPath, entry *filer_pb.Entry) error {
-	resp, err := client.DeleteEntry(ctx, &filer_pb.DeleteEntryRequest{
-		Directory:    string(parentPath),
-		Name:         entry.Name,
-		IsDeleteData: true,
+	versionsPath := string(parentPath.Child(entry.Name))
+	resp, err := client.ObjectTransaction(ctx, &filer_pb.ObjectTransactionRequest{
+		LockKey:  versionsPath,
+		RouteKey: objectRouteKey(strings.TrimSuffix(versionsPath, s3_constants.VersionsFolder)),
+		Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
+			Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: entry,
+		}}},
+		Mutations: []*filer_pb.ObjectMutation{{
+			Type:         filer_pb.ObjectMutation_DELETE,
+			Directory:    string(parentPath),
+			Name:         entry.Name,
+			IsDeleteData: true,
+		}},
 	})
 	if err != nil {
 		return err

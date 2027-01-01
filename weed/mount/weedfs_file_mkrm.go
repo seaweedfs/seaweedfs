@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -23,6 +24,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/constants"
 )
 
 /**
@@ -398,6 +400,7 @@ func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, en
 		}
 	}()
 	wfs.releaseReplacedName(ctx, entryFullPath, entry)
+	ctx = withFound(ctx)
 	var fileHandle *FileHandle
 	var openFh FileHandleId
 	for {
@@ -445,7 +448,7 @@ func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, en
 		wfs.outputHandleEntry(&out.EntryOut, inode, fileHandle)
 		entry = fileHandle.GetEntry().GetEntry()
 	} else {
-		if in.Flags&fuse.O_ANYWRITE != 0 && wfs.noteOpenToWrite(ctx, fileHandle) {
+		if in.Flags&fuse.O_ANYWRITE != 0 && wfs.noteOpenToWrite(ctx, fileHandle, entryFullPath) {
 			// The event is not waited for: the kernel has the directory locked.
 			wfs.ReleaseHandle(openFh)
 			return wfs.pathlessInodeStatus(inode, fuse.ENOENT)
@@ -619,6 +622,9 @@ func (wfs *WFS) Unlink(cancel <-chan struct{}, header *fuse.InHeader, name strin
 	if err != nil {
 		unlockHandle()
 		glog.V(0).Infof("remove %s: %v", entryFullPath, err)
+		if strings.Contains(err.Error(), constants.ErrMsgOperationNotPermitted) {
+			return fuse.EPERM // it became write-once on another mount
+		}
 		return fuse.EIO
 	}
 	wfs.noteAnswer(resp)
@@ -1092,9 +1098,7 @@ func (wfs *WFS) markHandleReplaced(inode uint64, rename meta_cache.EntryInvalida
 	if wfs.leaveLastName(fh, fh.baseEntry.Load().GetHardLinkId()) {
 		return
 	}
-	fh.isDeleted = true
-	fh.deleteEpoch++
-	wfs.dropNameLease(fh)
+	wfs.endHandle(fh, rename.RenamedTo, rename)
 }
 
 // markNameTaken tells the handle of a file made here and not on the filer yet
@@ -1116,17 +1120,21 @@ func (wfs *WFS) markNameTaken(inode uint64, rename meta_cache.EntryInvalidation)
 // file that no filer has. Published at its old path, a file would be missing in the
 // renamed directory, and the filer would make one of the old name for it.
 func (wfs *WFS) followDirectories() {
-	var created []*FileHandle
+	for _, fh := range wfs.unpublishedCreates() {
+		wfs.followDirectoryOf(fh)
+	}
+}
+
+// unpublishedCreates returns the handles of the files that no filer has yet.
+func (wfs *WFS) unpublishedCreates() (created []*FileHandle) {
 	wfs.fhMap.RLock()
+	defer wfs.fhMap.RUnlock()
 	for _, fh := range wfs.fhMap.inode2fh {
 		if fh.unpublishedCreate() {
 			created = append(created, fh)
 		}
 	}
-	wfs.fhMap.RUnlock()
-	for _, fh := range created {
-		wfs.followDirectoryOf(fh)
-	}
+	return created
 }
 
 // followDirectoryOf is followDirectory for a caller without the handle's lock.
@@ -1255,7 +1263,7 @@ func (wfs *WFS) dropVacatedName(rename meta_cache.EntryInvalidation, fileInode u
 		holds := fh.holdsFileOf(rename)
 		if holds {
 			wfs.followRename(fh, rename.RenamedTo, rename.TsNs)
-			wfs.noteRenamedTo(fh, rename.RenamedTo, rename.TsNs)
+			wfs.noteRenamedTo(fh, rename)
 		}
 		fh.entryLock.Unlock()
 		wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)

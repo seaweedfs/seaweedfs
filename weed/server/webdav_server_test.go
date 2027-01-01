@@ -12,6 +12,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -2092,6 +2094,40 @@ func TestGetContentTypeMatchesPropfind(t *testing.T) {
 	}
 }
 
+// A browser shows a stored file as it is typed, but runs no script in it.
+func TestGetSandboxesStoredPages(t *testing.T) {
+	entries := make(map[string]*filer_pb.Entry)
+	policies := make(map[string]string)
+	for _, tc := range []struct{ name, mimeType, policy string }{
+		{"page.html", "", "sandbox"},
+		{"page.pdf", "text/html", "sandbox"},
+		{"image.svg", "image/svg+xml", "sandbox"},
+		{"blob", "", "sandbox"},
+		{"list.pdf", "application/pdf, text/html", "sandbox"},
+		{"doc.pdf", "", ""},
+		{"doc", "application/pdf", ""},
+		{"scan", "Application/PDF; charset=binary", ""},
+		{"lists.pdf", "application/pdf; a=b, text/html", "sandbox"},
+	} {
+		name := "/buckets/b/" + tc.name
+		entries[name] = &filer_pb.Entry{Name: tc.name, Content: []byte("<p>x</p>"), Attributes: &filer_pb.FuseAttributes{
+			FileMode: 0644, FileSize: 8, Mime: tc.mimeType,
+		}}
+		policies[name] = tc.policy
+	}
+	fs, _ := newWebDavLockFS(t, entries)
+	h := copyMoveGuardHandler{fs: fs, next: &webdav.Handler{FileSystem: fs, LockSystem: webdav.NewMemLS()}}
+	for name, policy := range policies {
+		for _, method := range []string{"GET", "HEAD", "POST"} {
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, httptest.NewRequest(method, name, nil))
+			assert.Equal(t, http.StatusOK, w.Code, "%s %s", method, name)
+			assert.Equal(t, policy, w.Result().Header.Get("Content-Security-Policy"), "%s %s", method, name)
+			assert.Equal(t, "nosniff", w.Result().Header.Get("X-Content-Type-Options"), "%s %s", method, name)
+		}
+	}
+}
+
 type afterOpenFS struct {
 	webdav.FileSystem
 	afterOpen func()
@@ -2483,7 +2519,7 @@ func TestPutFailedUploadPlaceholderWithRealFiler(t *testing.T) {
 			})
 			addr := startFakeWebDavFiler(t, &realFilerWithFailAssign{
 				FilerServer: server,
-				assignErr:   status.Error(codes.Unavailable, "volume down"),
+				assignErr:   status.Error(codes.FailedPrecondition, "no writable volumes"),
 			})
 			fs := &WebDavFileSystem{option: &WebDavOption{
 				Filer:          addr,
@@ -2910,4 +2946,42 @@ func TestConditionalDeleteRemovesOnlyTheCheckedFile(t *testing.T) {
 			assert.Nil(t, filer.deleted, "conditional delete")
 		})
 	}
+}
+
+func TestWebDavCacheDirectoryIsPrivate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no mode bits to check")
+	}
+	option := &WebDavOption{
+		Filer: "127.0.0.1:8888", GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		CacheDir: t.TempDir(), CacheSizeMB: 1,
+	}
+	start := func() {
+		t.Helper()
+		davFs, err := NewWebDavFileSystem(option)
+		assert.NoError(t, err)
+		davFs.(*WebDavFileSystem).filerClient.Close()
+		davFs.(*WebDavFileSystem).chunkCache.Shutdown()
+	}
+	start()
+	made, err := filepath.Glob(filepath.Join(option.CacheDir, "*"))
+	assert.NoError(t, err)
+	if !assert.Len(t, made, 1) {
+		return
+	}
+	fi, err := os.Stat(made[0])
+	assert.NoError(t, err)
+	assert.Equal(t, os.FileMode(0700), fi.Mode().Perm())
+	files, err := os.ReadDir(made[0])
+	assert.NoError(t, err)
+	assert.NotEmpty(t, files)
+
+	// a link in its place is not followed, and WebDAV goes on without it
+	elsewhere := t.TempDir()
+	assert.NoError(t, os.RemoveAll(made[0]))
+	assert.NoError(t, os.Symlink(elsewhere, made[0]))
+	start()
+	files, err = os.ReadDir(elsewhere)
+	assert.NoError(t, err)
+	assert.Empty(t, files)
 }

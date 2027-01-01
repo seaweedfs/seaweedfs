@@ -26,7 +26,7 @@ func (fs *FilerServer) maybeMergeChunks(ctx context.Context, so *operation.Stora
 	}
 
 	// Only merge small chunks more than half of the file
-	var chunkSize = fs.option.MaxMB * 1024 * 1024
+	chunkSize := fs.requestChunkSize(nil)
 	var smallChunk, sumChunk int
 	var minOffset int64 = math.MaxInt64
 	for _, chunk := range inputChunks {
@@ -68,7 +68,7 @@ func (fs *FilerServer) mergeChunks(ctx context.Context, so *operation.StorageOpt
 	if mergeErr != nil {
 		return nil, mergeErr
 	}
-	mergedChunks, _, _, mergeErr, _ = fs.uploadReaderToChunks(ctx, nil, chunkedFileReader, chunkOffset, int32(fs.option.MaxMB*1024*1024), "", "", true, so)
+	mergedChunks, _, _, mergeErr, _ = fs.uploadReaderToChunks(ctx, nil, chunkedFileReader, chunkOffset, fs.requestChunkSize(nil), "", "", true, so)
 	if mergeErr != nil {
 		return
 	}

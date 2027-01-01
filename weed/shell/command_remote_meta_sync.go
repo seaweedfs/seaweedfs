@@ -85,16 +85,14 @@ func (c *commandRemoteMetaSync) Do(args []string, commandEnv *CommandEnv, writer
 
 	// With a lazy mount pulled as a whole, the filer lists what the remote has.
 	if remoteStorageMountedLocation.LazyMetadata && strings.TrimSuffix(*dir, "/") == strings.TrimSuffix(localMountedDir, "/") {
-		// read again: the mount may have changed while the metadata was pulled
-		current, err := filer.ReadMountMappings(commandEnv.option.GrpcDialOption, commandEnv.FilerAddress(), commandEnv.option.FilerTokenSource)
-		if err != nil {
-			return err
-		}
-		if location := current.Mappings[localMountedDir]; proto.Equal(location, remoteStorageMountedLocation) {
-			location.LazyMetadata = false
-			if err = filer.InsertMountMapping(commandEnv, localMountedDir, location); err != nil {
-				return fmt.Errorf("save mount mapping: %w", err)
+		// the mount may have changed while the metadata was pulled
+		if err = filer.UpdateMountMappings(commandEnv, func(mounts map[string]*remote_pb.RemoteStorageLocation) error {
+			if mounted := mounts[localMountedDir]; proto.Equal(mounted, remoteStorageMountedLocation) {
+				mounted.LazyMetadata = false
 			}
+			return nil
+		}); err != nil {
+			return fmt.Errorf("save mount mapping: %w", err)
 		}
 	}
 
@@ -279,8 +277,8 @@ func pullMetadataDirectory(ctx context.Context, client filer_pb.SeaweedFilerClie
 				}
 			}
 		} else if !child.isDirectory {
-			if hasLocalChange(existingEntry) {
-				// a local change that should not be overwritten
+			if hasLocalChange(existingEntry) || filer.NeedsLocalCopy(existingEntry) {
+				// local content that should not be overwritten
 				fmt.Fprintf(writer, "%s (skip)\n", localPath)
 			} else if !remote_storage.SameETag(existingEntry.RemoteEntry.RemoteETag, child.remoteEntry.RemoteETag) ||
 				existingEntry.RemoteEntry.RemoteMtime != child.remoteEntry.RemoteMtime ||
@@ -406,6 +404,10 @@ func deleteLocalEntry(ctx context.Context, client filer_pb.SeaweedFilerClient, w
 		fmt.Fprintf(writer, "%s (skip, changed since listed)\n", localPath)
 		return true, nil
 	}
+	if resp.ErrorCode == filer_pb.FilerError_READ_ONLY {
+		fmt.Fprintf(writer, "%s (skip, write-once)\n", localPath)
+		return true, nil
+	}
 	if resp.Error != "" {
 		return false, fmt.Errorf("delete %s: %s", localPath, resp.Error)
 	}
@@ -423,7 +425,8 @@ func isLocalDirectoryEmpty(ctx context.Context, client filer_pb.SeaweedFilerClie
 }
 
 // createRemoteEntry creates the entry only if the name is still free; taken
-// reports that something was created there after the directory was listed.
+// reports that something was created there after the directory was listed, or
+// that the name has S3 versions, one of which is the remote object.
 func createRemoteEntry(ctx context.Context, client filer_pb.SeaweedFilerClient, writer io.Writer, localDir util.FullPath, name string, child *remoteChild, storageName string) (taken bool, err error) {
 	attributes := &filer_pb.FuseAttributes{
 		FileMode: remoteEntryFileMode(child.isDirectory),
@@ -439,6 +442,12 @@ func createRemoteEntry(ctx context.Context, client filer_pb.SeaweedFilerClient, 
 		// once it disappears from the remote
 		remoteEntry = &filer_pb.RemoteEntry{StorageName: storageName}
 	} else {
+		if versioned, err := filer.HasVersions(ctx, client, localDir.Child(name)); err != nil {
+			return false, err
+		} else if versioned {
+			fmt.Fprintf(writer, "%s (skip, has versions)\n", localDir.Child(name))
+			return true, nil
+		}
 		attributes.FileSize = uint64(child.remoteEntry.RemoteSize)
 		attributes.Mtime = child.remoteEntry.RemoteMtime
 		attributes.Crtime = child.remoteEntry.RemoteMtime

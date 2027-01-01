@@ -8,7 +8,7 @@ import (
 )
 
 // ErrCutPreempted ends a scheduled cut that a plain detach preempted. Its
-// completed uploads stay staged; the detach's final cut reuses them.
+// session ends with it; the detach's final cut uploads the chunks again.
 var ErrCutPreempted = errors.New("storage: cut_preempted")
 
 type scheduledCutKey struct{}

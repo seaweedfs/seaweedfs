@@ -101,6 +101,38 @@ func TestListVectorsBoundsAccepted(t *testing.T) {
 	}
 }
 
+// Listing keys needs ListVectors; data or metadata needs GetVectors as well.
+func TestListVectorsNeedsGetVectorsToReadDataOrMetadata(t *testing.T) {
+	fs := s3tablestest.Start(t)
+	engine := &countingVectors{fakeVectors: newFakeVectors(3)}
+	s := NewServer(s3tables.NewManagerClient(fs.Client), denyAction{action: "s3vectors:GetVectors"}, engine)
+	if w := postJSON(t, s.handleCreateVectorBucket, &CreateVectorBucketRequest{VectorBucketName: "vec-bucket"}); w.Code != http.StatusOK {
+		t.Fatalf("create bucket: %d %s", w.Code, w.Body.String())
+	}
+	if w := postJSON(t, s.handleCreateIndex, &CreateIndexRequest{
+		VectorBucketName: "vec-bucket", IndexName: "idx", DataType: "float32", Dimension: 3, DistanceMetric: "euclidean",
+	}); w.Code != http.StatusOK {
+		t.Fatalf("create index: %d %s", w.Code, w.Body.String())
+	}
+	for _, tc := range []struct {
+		fields string
+		code   int
+		lists  int
+	}{
+		{"", http.StatusOK, 1},
+		{`,"returnData":false,"returnMetadata":false`, http.StatusOK, 1},
+		{`,"returnData":true`, http.StatusForbidden, 0},
+		{`,"returnMetadata":true`, http.StatusForbidden, 0},
+		{`,"returnData":true,"nextToken":"1"`, http.StatusForbidden, 0},
+		{`,"returnMetadata":true,"segmentCount":2,"segmentIndex":0`, http.StatusForbidden, 0},
+	} {
+		engine.lists = 0
+		if w := postJSON(t, s.handleListVectors, listVectorsBody(tc.fields)); w.Code != tc.code || engine.lists != tc.lists {
+			t.Errorf("%q: %d %s, %d engine calls; want %d, %d calls", tc.fields, w.Code, w.Body.String(), engine.lists, tc.code, tc.lists)
+		}
+	}
+}
+
 // A segmented listing comes from the engine in one call per page; an engine
 // that ignores segment_count falls back to paging here. Both cover every row
 // once, in the same segments.

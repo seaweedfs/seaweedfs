@@ -813,6 +813,9 @@ func genProcessFunction(sourcePath string, targetPath string, excludePaths []str
 		if isMultipartUploadDir(resp.Directory + "/") {
 			return nil
 		}
+		if !filer_pb.HasCleanPaths(resp) {
+			return nil
+		}
 
 		// For rename events the key/directory is the old (source) path.
 		// Check both old and new directories so cross-boundary renames

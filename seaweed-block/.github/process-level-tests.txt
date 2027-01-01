@@ -9,6 +9,10 @@
 # tests tagged systemd_integration need root, a loop or mapped device, or
 # systemd; the CI runners have none of these. They run as root outside CI,
 # and their counts are recorded there.
+#
+# after-merge: one of the nine longest. It runs on every push to master and on a
+# train PR; on another PR only when the PR may touch its code
+# (.github/block/scripts/after-merge-scope.sh at the root of the repository).
 
 # Known-zero acceptance, small shape in CI (KZ_RUN=1 KZ_SIZE=1G, user-space
 # client, no device); the 1 TiB run is lab only.
@@ -44,18 +48,19 @@ TestG8B_L2PrimaryKill_ReassignsAuthorityToReplica  # nongating=#920
 TestG8B_L2PrimaryKill_NewPrimaryReadsAcknowledgedISCSIWrite  # nongating=#920
 TestG8C_L2OldPrimaryReturn_RemainsStaleAfterFailover  # nongating=#920
 TestG9A_L2SyncQuorumWriteFailsWhenReplicaDown
+TestISCSI_L2DurableRestartReconnect_PreservesData
 TestAVolumeThatServedBeforeItsFirstGateTickFailsOver
 
 # Many volumes on one host (F1_RUN=1).
-TestSnapshotLadderF1VolumesOneHost
+TestSnapshotLadderF1VolumesOneHost  # after-merge
 
 # Never-started delete.
 TestNeverAttachedRestoreTargetIsDeletable
 TestNeverStartedDeleteFencesALateStart
 TestNeverStartedDeleteRacesAStart
-TestNeverStartedLineIsDeletableWithoutARevoke
-TestNeverStartedLineDeleteFencesALateStart
-TestNeverStartedLineDeleteRacesAStart
+TestNeverStartedLineIsDeletableWithoutARevoke  # after-merge
+TestNeverStartedLineDeleteFencesALateStart  # after-merge
+TestNeverStartedLineDeleteRacesAStart  # after-merge
 TestNeverStartedDeleteAfterAMasterRestart
 TestClaimedTargetAfterAMasterRestartIsNotNeverStarted
 
@@ -163,20 +168,20 @@ TestBlock12NamedDetach_TheReplayOfAnOldTokenHasNoEffect
 TestBlock12Named_TheEntryBeforeTheOpeningIsAcceptedRefuses
 # Checkpoint (cut) and the store away.
 TestProcedureCrashDuringACut
-TestProcedureStoreDownDuringACut
+TestProcedureStoreDownDuringACut  # after-merge
 TestProcedureKillDuringPlainDetachThenCompleteHandoff
 TestBlock12Named_StoreAwayInACheckpointAndBack
-TestBlock12Named_P24_StoreAwayPastTheTimer
+TestBlock12Named_P24_StoreAwayPastTheTimer  # after-merge
 TestBlock12Named_P24_HeldCutControl
-TestBlock12Named_TheTimerCutsWithNoMaster
+TestBlock12Named_TheTimerCutsWithNoMaster  # after-merge
 TestBlock12Named_StoreAwayAtRestartRefusesThenServes
 TestBlock12Named_StoreSyncRefusedThenRestored
-TestBlock12Named_StoreSyncRefusesAScheduledSnapshot
+TestBlock12Named_StoreSyncRefusesAScheduledSnapshot  # after-merge
 # Restore and images.
 TestBlock12Named_TheRestoreOfAVolumeWhoseHolderIsGone
 TestBlock12Named_AVolumeStartedFromAnImageThroughTheProcess
 # Cleaning and maintenance.
-TestBlock12PassSchedule_AHundredStartsWithGarbage
+TestBlock12PassSchedule_AHundredStartsWithGarbage  # after-merge
 TestBlock12Named_MaintenanceRefusalsThroughTheProcess
 # Commands and the wire.
 TestBlock12NamedCommands_CreateAndDeleteAgainstTheStore

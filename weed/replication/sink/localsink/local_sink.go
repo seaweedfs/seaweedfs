@@ -55,6 +55,23 @@ func (localsink *LocalSink) isInsideDir(key string) (string, bool) {
 	return "", false
 }
 
+// toShortPath shortens every name of rel that is too long for a file system.
+func toShortPath(rel string) string {
+	names := strings.Split(rel, string(filepath.Separator))
+	for i, name := range names {
+		names[i] = util.ToShortFileName(name)
+	}
+	return strings.Join(names, string(filepath.Separator))
+}
+
+// markNameTooLong marks a path that the file system refuses at any try.
+func markNameTooLong(err error) error {
+	if errors.Is(err, syscall.ENAMETOOLONG) {
+		return fmt.Errorf("%w: %w", filer_pb.ErrEntryNameTooLong, err)
+	}
+	return err
+}
+
 // resolveInsideDir resolves symlinks in the parent of rel while it stays inside the sink directory.
 func (localsink *LocalSink) resolveInsideDir(rel string) string {
 	base, err := filepath.EvalSymlinks(localsink.Dir)
@@ -107,7 +124,7 @@ func (localsink *LocalSink) DeleteEntryVersion(key string, oldEntry *filer_pb.En
 	return localsink.deleteEntry(key, oldEntry, tsNs)
 }
 
-func (localsink *LocalSink) deleteEntry(sourceKey string, oldEntry *filer_pb.Entry, tsNs int64) error {
+func (localsink *LocalSink) deleteEntry(sourceKey string, oldEntry *filer_pb.Entry, tsNs int64) (err error) {
 	key := sanitizeFsKey(sourceKey)
 	if localsink.isMultiPartEntry(key) {
 		return nil
@@ -116,16 +133,22 @@ func (localsink *LocalSink) deleteEntry(sourceKey string, oldEntry *filer_pb.Ent
 	if !ok {
 		return nil
 	}
+	rel = toShortPath(rel)
 	glog.V(4).Infof("Delete Entry key: %s", key)
 	root, err := os.OpenRoot(localsink.Dir)
 	if err != nil {
 		return localDeleteError(key, oldEntry, err)
 	}
 	defer root.Close()
+	defer func() {
+		if errors.Is(err, syscall.ENAMETOOLONG) {
+			err = nil // it could not be written either
+		}
+	}()
 	if replayed, err := localsink.replayedUnderLink(sourceKey, rel); err != nil || replayed {
 		return err
 	}
-	rel = util.ToShortFileName(localsink.resolveInsideDir(rel))
+	rel = localsink.resolveInsideDir(rel)
 	if oldEntry != nil {
 		// ENOTDIR: a file has taken the folder's place since, so this delete is
 		// delivered again if the source no longer has the path either
@@ -250,11 +273,17 @@ func (localsink *LocalSink) CreateEntryLatest(key string, entry *filer_pb.Entry,
 	return localsink.createEntry(key, entry, "", true)
 }
 
+// DeleteEntryLatest does not ask the source: what it has at the key's own path
+// is not what the key holds.
+func (localsink *LocalSink) DeleteEntryLatest(key string, tsNs int64, signatures []int32) error {
+	return localsink.deleteEntry(key, nil, 0)
+}
+
 func (localsink *LocalSink) CreateRenameTarget(key string, sourcePath util.FullPath, entry *filer_pb.Entry, signatures []int32) error {
 	return localsink.createEntry(key, entry, sourcePath, false)
 }
 
-func (localsink *LocalSink) createEntry(sourceKey string, entry *filer_pb.Entry, renameSource util.FullPath, latest bool) error {
+func (localsink *LocalSink) createEntry(sourceKey string, entry *filer_pb.Entry, renameSource util.FullPath, latest bool) (err error) {
 	key := sanitizeFsKey(sourceKey)
 	if entry.IsDirectory {
 		return localsink.removeReplacedLink(sourceKey, key)
@@ -266,6 +295,7 @@ func (localsink *LocalSink) createEntry(sourceKey string, entry *filer_pb.Entry,
 	if !ok {
 		return nil
 	}
+	rel = toShortPath(rel)
 	glog.V(4).Infof("Create Entry key: %s", key)
 
 	if err := os.MkdirAll(localsink.Dir, 0755); err != nil {
@@ -276,6 +306,7 @@ func (localsink *LocalSink) createEntry(sourceKey string, entry *filer_pb.Entry,
 		return err
 	}
 	defer root.Close()
+	defer func() { err = markNameTooLong(err) }()
 
 	if replayed, err := localsink.replayedUnderLink(sourceKey, rel); err != nil || replayed {
 		return err
@@ -291,23 +322,25 @@ func (localsink *LocalSink) createEntry(sourceKey string, entry *filer_pb.Entry,
 			glog.V(0).Infof("skip %s, the source no longer has it: %v", key, err)
 			return nil
 		}
+		if errors.Is(err, fs.ErrExist) || errors.Is(err, syscall.ENOTDIR) {
+			return fmt.Errorf("%w: %w", filer_pb.ErrParentIsFile, err)
+		}
 		return err
 	}
 
 	mode := os.FileMode(entry.Attributes.FileMode)
-	shortFileName := util.ToShortFileName(rel)
 
 	// A folder rename reaches the sink before the renames of its files, so the
 	// emptied folders stay behind and can be where a file has to go now.
-	if info, statErr := root.Lstat(shortFileName); statErr == nil && info.IsDir() {
-		removeEmptyFolders(root, shortFileName)
+	if info, statErr := root.Lstat(rel); statErr == nil && info.IsDir() {
+		removeEmptyFolders(root, rel)
 	}
 
 	// A redelivered rename may follow a successful write at the new name.
 	// Only check existing targets, before resolving potentially stale chunks.
 	// A newer live version may belong to a different incremental date.
 	if renameSource != "" && !localsink.isIncremental && localsink.filerSource != nil {
-		if info, statErr := root.Lstat(shortFileName); statErr == nil && !info.IsDir() {
+		if info, statErr := root.Lstat(rel); statErr == nil && !info.IsDir() {
 			if newer, err := localsink.sourceNewer(renameSource, entry, 0); err != nil || newer {
 				return err
 			}
@@ -324,10 +357,7 @@ func (localsink *LocalSink) createEntry(sourceKey string, entry *filer_pb.Entry,
 	if target := entry.Attributes.SymlinkTarget; mode&os.ModeSymlink != 0 && target != "" {
 		err := root.Symlink(target, tmpName)
 		if err == nil {
-			if err = root.Rename(tmpName, shortFileName); err != nil {
-				root.Remove(tmpName)
-			}
-			return err
+			return moveIntoPlace(root, tmpName, rel)
 		}
 		if !symlinkUnsupported(err) {
 			return err
@@ -354,7 +384,8 @@ func (localsink *LocalSink) createEntry(sourceKey string, entry *filer_pb.Entry,
 		}
 	}()
 
-	if err := tmpFile.Chmod(mode); err != nil {
+	// setuid, setgid and sticky are for the owner of the source, not of the copy
+	if err := tmpFile.Chmod(mode.Perm()); err != nil {
 		return err
 	}
 
@@ -391,23 +422,31 @@ func (localsink *LocalSink) createEntry(sourceKey string, entry *filer_pb.Entry,
 	}
 
 	// Atomic rename into final destination
-	if err := root.Rename(tmpName, shortFileName); err != nil {
-		root.Remove(tmpName)
-		return err
-	}
+	return moveIntoPlace(root, tmpName, rel)
+}
 
-	return nil
+func moveIntoPlace(root *os.Root, tmpName, rel string) error {
+	err := root.Rename(tmpName, rel)
+	if err == nil {
+		return nil
+	}
+	root.Remove(tmpName)
+	if info, statErr := root.Lstat(rel); statErr == nil && info.IsDir() {
+		return fmt.Errorf("%w: %w", filer_pb.ErrExistingIsDirectory, err)
+	}
+	return err
 }
 
 // removeReplacedLink removes a link the backup holds where the source now has a
 // folder. A link the source replaced with a folder stays when deletes are off,
 // and the folder's files would otherwise be written where the link points.
 // Like any folder, it is made when its first file is written.
-func (localsink *LocalSink) removeReplacedLink(sourceKey, key string) error {
+func (localsink *LocalSink) removeReplacedLink(sourceKey, key string) (err error) {
 	rel, ok := localsink.isInsideDir(key)
 	if !ok || rel == "." {
 		return nil
 	}
+	rel = toShortPath(rel)
 	root, err := os.OpenRoot(localsink.Dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -416,15 +455,11 @@ func (localsink *LocalSink) removeReplacedLink(sourceKey, key string) error {
 		return err
 	}
 	defer root.Close()
+	defer func() { err = markNameTooLong(err) }()
 	if replayed, err := localsink.replayedUnderLink(sourceKey, rel); err != nil || replayed {
 		return err
 	}
 	rel = localsink.resolveInsideDir(rel)
-	if util.ToShortFileName(rel) != rel {
-		// no file is written under a name this long, and its short name may
-		// belong to another entry
-		return nil
-	}
 	info, err := root.Lstat(rel)
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 		return nil

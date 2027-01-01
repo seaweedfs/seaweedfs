@@ -75,8 +75,8 @@ func TestHistoryBeforeTheMountDeletesNothingInTheRemote(t *testing.T) {
 		{"file deleted", bucket, &filer_pb.EventNotification{OldEntry: file("a")}, ""},
 		{"folder deleted", bucket, &filer_pb.EventNotification{OldEntry: dir("photos")}, "/photos/"},
 		{"folder moved out", bucket, &filer_pb.EventNotification{OldEntry: dir("photos"), NewEntry: dir("photos"), NewParentPath: "/elsewhere"}, "/photos/"},
-		{"delete marker", bucket + "/k.versions", &filer_pb.EventNotification{NewParentPath: bucket + "/k.versions", NewEntry: &filer_pb.Entry{Name: "v_2",
-			Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{s3_constants.ExtDeleteMarkerKey: []byte("true")}}}, ""},
+		{"delete marker", bucket + "/k.versions", &filer_pb.EventNotification{NewParentPath: bucket + "/k.versions", NewEntry: versionEntry("v_2",
+			map[string][]byte{s3_constants.ExtDeleteMarkerKey: []byte("true")})}, ""},
 		{"bucket created", "/buckets", &filer_pb.EventNotification{NewParentPath: "/buckets", NewEntry: dir("gold")}, ""},
 		{"bucket deleted", "/buckets", &filer_pb.EventNotification{OldEntry: dir("gold")}, ""},
 	} {
@@ -190,6 +190,11 @@ func TestFilesWrittenBeforeTheMountGoUpAsTheyAre(t *testing.T) {
 	data := func(name, content string) *filer_pb.Entry {
 		return &filer_pb.Entry{Name: name, Content: []byte(content), Attributes: &filer_pb.FuseAttributes{}}
 	}
+	version := func(name, content string) *filer_pb.Entry {
+		entry := versionEntry(name, nil)
+		entry.Content = []byte(content)
+		return entry
+	}
 	// as an S3 upload of no bytes leaves it
 	empty := &filer_pb.Entry{Name: "empty", Attributes: &filer_pb.FuseAttributes{Md5: []byte("digest of nothing")}}
 	filerSource := &stubFilerClient{entries: map[string]*filer_pb.Entry{
@@ -198,8 +203,9 @@ func TestFilesWrittenBeforeTheMountGoUpAsTheyAre(t *testing.T) {
 		"/buckets/b/moved":          data("moved", "moved"),
 		"/buckets/b/remote":         {Name: "remote", Attributes: &filer_pb.FuseAttributes{FileSize: 3}, RemoteEntry: &filer_pb.RemoteEntry{RemoteSize: 3}},
 		"/buckets/b/k.versions":     {Name: "k.versions", IsDirectory: true, Extended: map[string][]byte{s3_constants.ExtLatestVersionFileNameKey: []byte("v_2")}},
-		"/buckets/b/k.versions/v_1": data("v_1", "one"),
-		"/buckets/b/k.versions/v_2": data("v_2", "two"),
+		"/buckets/b/k.versions/v_1": version("v_1", "one"),
+		"/buckets/b/k.versions/v_2": version("v_2", "two"),
+		"/buckets/b/k.versions/v_3": data("v_3", "an object of its own"),
 	}}
 	for _, tc := range []struct {
 		dir      string
@@ -212,8 +218,9 @@ func TestFilesWrittenBeforeTheMountGoUpAsTheyAre(t *testing.T) {
 		{"/buckets/b", nil, data("remote", "then"), ""}, // the remote's object has its place
 		{"/buckets/b", nil, &filer_pb.Entry{Name: "kept"}, ""},
 		{"/buckets/b", data("kept", "then"), nil, ""},
-		{"/buckets/b/k.versions", nil, data("v_1", "one"), ""},
-		{"/buckets/b/k.versions", nil, data("v_2", "two"), "two"},
+		{"/buckets/b/k.versions", nil, version("v_1", "one"), ""},
+		{"/buckets/b/k.versions", nil, version("v_2", "two"), "two"},
+		{"/buckets/b/k.versions", nil, data("v_3", "then"), "an object of its own"},
 	} {
 		event := &filer_pb.EventNotification{OldEntry: tc.old, NewEntry: tc.new}
 		if tc.new != nil {

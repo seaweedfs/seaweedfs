@@ -2,6 +2,7 @@ package needle
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -12,12 +13,27 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/images"
 	. "github.com/seaweedfs/seaweedfs/weed/storage/types"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 const (
 	NeedleChecksumSize = 4
 	PairNamePrefix     = "Seaweed-"
 )
+
+// framingPairs are the response headers that only the server sets.
+var framingPairs = map[string]bool{
+	"Content-Length": true, "Content-Range": true, "Transfer-Encoding": true,
+	"Connection": true, "Keep-Alive": true, "Te": true, "Trailer": true, "Upgrade": true,
+	"Proxy-Connection": true, "Proxy-Authenticate": true, "Proxy-Authorization": true,
+}
+
+// IsFramingPair reports whether a pair, named without PairNamePrefix, would
+// frame the response or control its connection. Such a pair is neither stored
+// nor returned.
+func IsFramingPair(name string) bool {
+	return framingPairs[http.CanonicalHeaderKey(name)]
+}
 
 /*
 * A Needle means a uploaded and stored file.
@@ -103,30 +119,63 @@ func CreateNeedleFromRequest(r *http.Request, fixJpgOrientation bool, sizeLimit 
 		n.SetIsChunkManifest()
 	}
 
-	if fixJpgOrientation {
-		loweredName := strings.ToLower(pu.FileName)
-		if pu.MimeType == "image/jpeg" || strings.HasSuffix(loweredName, ".jpg") || strings.HasSuffix(loweredName, ".jpeg") {
-			n.Data = images.FixJpgOrientation(n.Data)
+	if fixJpgOrientation && isJpeg(pu.FileName, pu.MimeType) {
+		if n.Data, e = images.FixJpgOrientation(r.Context(), n.Data); e != nil {
+			return
 		}
 	}
 
 	n.Checksum = NewCRC(n.Data)
 
-	commaSep := strings.LastIndex(r.URL.Path, ",")
-	dotSep := strings.LastIndex(r.URL.Path, ".")
-	fid := r.URL.Path[commaSep+1:]
-	// dot must be after comma; otherwise path[commaSep+1:dotSep] panics
-	if dotSep > commaSep {
-		fid = r.URL.Path[commaSep+1 : dotSep]
-	}
-
-	if e = n.ParsePath(fid); e != nil {
+	if e = n.ParseUploadPath(r.URL.Path); e != nil {
 		return
 	}
 	e = n.checkDataSize()
 
 	return
 }
+
+func isJpeg(fileName, mimeType string) bool {
+	loweredName := strings.ToLower(fileName)
+	return mimeType == "image/jpeg" || strings.HasSuffix(loweredName, ".jpg") || strings.HasSuffix(loweredName, ".jpeg")
+}
+
+// Decompress replaces gzipped data with the bytes it holds, at most sizeLimit
+// of them, and fixes the orientation that could not be read before.
+func (n *Needle) Decompress(ctx context.Context, fixJpgOrientation bool, sizeLimit int64) error {
+	reader, err := util.NewGzipReader(bytes.NewReader(n.Data), sizeLimit+1)
+	if err != nil {
+		return fmt.Errorf("decompress needle %s: %w", n.Id, err)
+	}
+	defer reader.Close()
+	var data bytes.Buffer
+	size, err := readUploadBody(&data, reader, sizeLimit, 0)
+	if err != nil {
+		return fmt.Errorf("decompress needle %s: %w", n.Id, err)
+	}
+	if size > sizeLimit {
+		return fmt.Errorf("file over the limited %d bytes", sizeLimit)
+	}
+	n.Data = data.Bytes()
+	if fixJpgOrientation && isJpeg(string(n.Name), string(n.Mime)) {
+		if n.Data, err = images.FixJpgOrientation(ctx, n.Data); err != nil {
+			return fmt.Errorf("decompress needle %s: %w", n.Id, err)
+		}
+	}
+	n.Checksum = NewCRC(n.Data)
+	n.Flags &^= FlagIsCompressed
+	return n.checkDataSize()
+}
+
+// ParseUploadPath takes the file id after the last comma of an upload's URL path.
+func (n *Needle) ParseUploadPath(urlPath string) error {
+	fid := urlPath[strings.LastIndex(urlPath, ",")+1:]
+	if dotSep := strings.LastIndex(fid, "."); dotSep >= 0 {
+		fid = fid[:dotSep]
+	}
+	return n.ParsePath(fid)
+}
+
 func (n *Needle) ParsePath(fid string) (err error) {
 	length := len(fid)
 	if length <= CookieSize*2 {

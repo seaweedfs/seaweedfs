@@ -1,16 +1,19 @@
 package policy
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/credential"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	iamutil "github.com/seaweedfs/seaweedfs/weed/iam/util"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
@@ -19,6 +22,18 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
+
+// errPolicyNotFound is the error of GetPolicy for a policy that does not exist. Any
+// other error tells nothing about the policy.
+var errPolicyNotFound = errors.New("policy not found")
+
+// IsPolicyNotFound tells a policy that does not exist from one that could not be read.
+func IsPolicyNotFound(err error) bool {
+	return errors.Is(err, errPolicyNotFound)
+}
+
+// ErrPolicyNotLoaded is the error of an evaluation that could not read one of its policies.
+var ErrPolicyNotLoaded = errors.New("policy cannot be loaded")
 
 // MemoryPolicyStore implements PolicyStore using in-memory storage
 type MemoryPolicyStore struct {
@@ -62,7 +77,7 @@ func (s *MemoryPolicyStore) GetPolicy(ctx context.Context, filerAddress string, 
 
 	policy, exists := s.policies[name]
 	if !exists {
-		return nil, fmt.Errorf("policy not found: %s", name)
+		return nil, fmt.Errorf("%w: %s", errPolicyNotFound, name)
 	}
 
 	// Return a copy to prevent external modifications
@@ -184,7 +199,12 @@ type FilerPolicyStore struct {
 	grpcDialOption       grpc.DialOption
 	basePath             string
 	filerAddressProvider func() string
+	filerClient          WithFilerClientFunc // takes the place of the address once set
 }
+
+// WithFilerClientFunc runs fn on a filer, and on the next one if that fails, for as long
+// as ctx lasts.
+type WithFilerClientFunc func(ctx context.Context, streamingMode bool, fn func(filer_pb.SeaweedFilerClient) error) error
 
 // NewFilerPolicyStore creates a new filer-based policy store
 func NewFilerPolicyStore(config map[string]interface{}, filerAddressProvider func() string) (*FilerPolicyStore, error) {
@@ -205,6 +225,17 @@ func NewFilerPolicyStore(config map[string]interface{}, filerAddressProvider fun
 	return store, nil
 }
 
+// policyFileMode and encodePolicy are also how isConfigCopy knows the files of this store.
+const policyFileMode = uint32(0600)
+
+func encodePolicy(policy *PolicyDocument) ([]byte, error) {
+	policyData, err := json.MarshalIndent(policy, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("failed to serialize policy: %v", err)
+	}
+	return policyData, nil
+}
+
 // StorePolicy stores a policy document in filer
 func (s *FilerPolicyStore) StorePolicy(ctx context.Context, filerAddress string, name string, policy *PolicyDocument) error {
 	// Use provider function if filerAddress is not provided
@@ -221,18 +252,17 @@ func (s *FilerPolicyStore) StorePolicy(ctx context.Context, filerAddress string,
 		return fmt.Errorf("policy cannot be nil")
 	}
 
-	// Serialize policy to JSON
-	policyData, err := json.MarshalIndent(policy, "", "  ")
+	policyData, err := encodePolicy(policy)
 	if err != nil {
-		return fmt.Errorf("failed to serialize policy: %v", err)
+		return err
 	}
 
 	policyPath := s.getPolicyPath(name)
 
 	// Store in filer
-	return s.withFilerClient(filerAddress, func(client filer_pb.SeaweedFilerClient) error {
+	return s.withFilerClient(ctx, filerAddress, func(client filer_pb.SeaweedFilerClient) error {
 		glog.V(3).Infof("Storing policy %s at %s", name, policyPath)
-		if err := s.savePolicyFile(ctx, client, s.getPolicyFileName(name), policyData); err != nil {
+		if err := s.savePolicyFile(ctx, client, s.getPolicyFileName(name), policyData, nil); err != nil {
 			return fmt.Errorf("failed to store policy %s: %v", name, err)
 		}
 		if err := s.deleteLegacyPolicyFileIfPresent(ctx, client, name); err != nil {
@@ -241,6 +271,59 @@ func (s *FilerPolicyStore) StorePolicy(ctx context.Context, filerAddress string,
 
 		return nil
 	})
+}
+
+// errPolicyOfUser ends a write that would replace what was made with the IAM API.
+var errPolicyOfUser = errors.New("the filer has another one of that name, which did not come from a config file")
+
+// isConfigCopy tells the files that this store has written from those that the credential store
+// has in the same directory. Those have another mode and the document on one line, and one that
+// the IAM API changes has too.
+func isConfigCopy(entry *filer_pb.Entry) bool {
+	return !entry.IsDirectory && entry.GetAttributes().GetFileMode() == policyFileMode && bytes.HasPrefix(entry.Content, []byte("{\n"))
+}
+
+// storeConfigPolicy stores a policy of a config file, unless the name is that of another one.
+func (s *FilerPolicyStore) storeConfigPolicy(ctx context.Context, name string, policy *PolicyDocument) error {
+	policyData, err := encodePolicy(policy)
+	if err != nil {
+		return err
+	}
+	return s.withFilerClient(ctx, s.filerAddress(), func(client filer_pb.SeaweedFilerClient) error {
+		return s.savePolicyFile(ctx, client, s.getPolicyFileName(name), policyData, func(entry *filer_pb.Entry) error {
+			if entry.Attributes != nil && !isConfigCopy(entry) {
+				return errPolicyOfUser
+			}
+			return nil
+		})
+	})
+}
+
+// isRefusedForGood tells the errors of storeConfigPolicy that come again each time.
+func isRefusedForGood(err error) bool {
+	return errors.Is(err, errPolicyOfUser) || errors.Is(err, filer_pb.ErrEntryNameTooLong) ||
+		errors.Is(err, filer_pb.ErrExistingIsDirectory) || status.Code(err) == codes.InvalidArgument
+}
+
+// otherConfigPolicies lists the stored policies that came from a config file, but not from the
+// one with these. The mirrors of bucket policies do not count, they follow the buckets.
+func (s *FilerPolicyStore) otherConfigPolicies(ctx context.Context, policies map[string]*PolicyDocument) (names []string, err error) {
+	err = s.withFilerClient(ctx, s.filerAddress(), func(client filer_pb.SeaweedFilerClient) error {
+		names = nil
+		err := filer_pb.SeaweedList(ctx, client, s.basePath, "", func(entry *filer_pb.Entry, _ bool) error {
+			name, isPolicy := strings.CutSuffix(entry.Name, ".json")
+			isMirror := strings.HasPrefix(strings.TrimPrefix(name, "policy_"), "bucket-policy:")
+			if _, found := policies[name]; isPolicy && !found && !isMirror && isConfigCopy(entry) {
+				names = append(names, name)
+			}
+			return nil
+		}, "", false, math.MaxInt32)
+		if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+			return fmt.Errorf("list %s: %w", s.basePath, err)
+		}
+		return nil
+	})
+	return names, err
 }
 
 // GetPolicy retrieves a policy document from filer
@@ -256,8 +339,12 @@ func (s *FilerPolicyStore) GetPolicy(ctx context.Context, filerAddress string, n
 		return nil, fmt.Errorf("policy name cannot be empty")
 	}
 
+	ctx, cancel := iamutil.DetachedLookup(ctx)
+	defer cancel()
+
+	found := false
 	var policyData []byte
-	err := s.withFilerClient(filerAddress, func(client filer_pb.SeaweedFilerClient) error {
+	err := s.withFilerClient(ctx, filerAddress, func(client filer_pb.SeaweedFilerClient) error {
 		for _, fileName := range s.getPolicyLookupFileNames(name) {
 			// The filer resolves "..", so the name could leave basePath.
 			if !util.JoinPath(s.basePath, fileName).IsUnder(util.JoinPath(s.basePath)) {
@@ -269,33 +356,31 @@ func (s *FilerPolicyStore) GetPolicy(ctx context.Context, filerAddress string, n
 			}
 
 			glog.V(3).Infof("Looking up policy %s as %s", name, fileName)
-			response, err := client.LookupDirectoryEntry(ctx, request)
-			if err != nil {
-				if isNotFoundPolicyStoreError(err) {
-					continue
-				}
-				return fmt.Errorf("policy lookup failed: %v", err)
-			}
-
-			if response.Entry == nil {
+			response, err := filer_pb.LookupEntry(ctx, client, request)
+			if errors.Is(err, filer_pb.ErrNotFound) {
 				continue
 			}
+			if err != nil {
+				return fmt.Errorf("policy lookup failed: %w", err)
+			}
 
-			policyData = response.Entry.Content
+			found, policyData = true, response.Entry.Content
 			return nil
 		}
-
-		return fmt.Errorf("policy not found")
+		return nil
 	})
 
 	if err != nil {
 		return nil, err
 	}
+	if !found {
+		return nil, errPolicyNotFound
+	}
 
 	// Deserialize policy from JSON
 	var policy PolicyDocument
 	if err := json.Unmarshal(policyData, &policy); err != nil {
-		return nil, fmt.Errorf("failed to deserialize policy: %v", err)
+		return nil, fmt.Errorf("policy %s: %w: %v", name, iamutil.ErrUndecodable, err)
 	}
 
 	return &policy, nil
@@ -314,7 +399,7 @@ func (s *FilerPolicyStore) DeletePolicy(ctx context.Context, filerAddress string
 		return fmt.Errorf("policy name cannot be empty")
 	}
 
-	return s.withFilerClient(filerAddress, func(client filer_pb.SeaweedFilerClient) error {
+	return s.withFilerClient(ctx, filerAddress, func(client filer_pb.SeaweedFilerClient) error {
 		for _, fileName := range s.getPolicyLookupFileNames(name) {
 			request := &filer_pb.DeleteEntryRequest{
 				Directory:            s.basePath,
@@ -354,7 +439,7 @@ func (s *FilerPolicyStore) ListPolicies(ctx context.Context, filerAddress string
 
 	var policyNames []string
 
-	err := s.withFilerClient(filerAddress, func(client filer_pb.SeaweedFilerClient) error {
+	err := s.withFilerClient(ctx, filerAddress, func(client filer_pb.SeaweedFilerClient) error {
 		// List all entries in the policy directory
 		request := &filer_pb.ListEntriesRequest{
 			Directory:          s.basePath,
@@ -407,13 +492,24 @@ func (s *FilerPolicyStore) ListPolicies(ctx context.Context, filerAddress string
 // Helper methods
 
 // withFilerClient executes a function with a filer client
-func (s *FilerPolicyStore) withFilerClient(filerAddress string, fn func(client filer_pb.SeaweedFilerClient) error) error {
+func (s *FilerPolicyStore) withFilerClient(ctx context.Context, filerAddress string, fn func(client filer_pb.SeaweedFilerClient) error) error {
 	if filerAddress == "" {
 		return fmt.Errorf("filer address is required for FilerPolicyStore")
 	}
 
+	if s.filerClient != nil {
+		return s.filerClient(ctx, false, fn)
+	}
+
 	// Use the pb.WithGrpcFilerClient helper similar to existing SeaweedFS code
 	return pb.WithGrpcFilerClient(false, 0, pb.ServerAddress(filerAddress), s.grpcDialOption, security.FilerAdminToken, fn)
+}
+
+func (s *FilerPolicyStore) filerAddress() string {
+	if s.filerAddressProvider == nil {
+		return ""
+	}
+	return s.filerAddressProvider()
 }
 
 // getPolicyPath returns the full path for a policy
@@ -489,36 +585,20 @@ func (s *FilerPolicyStore) deleteLegacyPolicyFileIfPresent(ctx context.Context, 
 	return nil
 }
 
-func (s *FilerPolicyStore) savePolicyFile(ctx context.Context, client filer_pb.SeaweedFilerClient, fileName string, content []byte) error {
-	now := time.Now().Unix()
-	entry := &filer_pb.Entry{
-		Name:        fileName,
-		IsDirectory: false,
-		Attributes: &filer_pb.FuseAttributes{
-			Mtime:    now,
-			Crtime:   now,
-			FileMode: uint32(0600),
-			Uid:      uint32(0),
-			Gid:      uint32(0),
-			FileSize: uint64(len(content)),
-		},
-		Content: content,
-	}
-
-	createRequest := &filer_pb.CreateEntryRequest{
-		Directory: s.basePath,
-		Entry:     entry,
-	}
-
-	if err := filer_pb.CreateEntry(ctx, client, createRequest); err == nil {
+// savePolicyFile replaces the document in the file of a policy. What else the file has stays:
+// the credential store keeps the description and the tags of the policy with it. An error of
+// check leaves the file as it is.
+func (s *FilerPolicyStore) savePolicyFile(ctx context.Context, client filer_pb.SeaweedFilerClient, fileName string, content []byte, check func(entry *filer_pb.Entry) error) error {
+	return filer.ChangeEntry(ctx, client, s.basePath, fileName, func(entry *filer_pb.Entry) error {
+		if check != nil {
+			if err := check(entry); err != nil {
+				return err
+			}
+		}
+		delete(entry.Extended, filer.IamPolicyMigratedKey)
+		filer.SetInlineContent(entry, content, util.Md5(content))
+		entry.Attributes.FileMode = policyFileMode
 		return nil
-	} else if !isAlreadyExistsPolicyStoreError(err) {
-		return err
-	}
-
-	return filer_pb.UpdateEntry(ctx, client, &filer_pb.UpdateEntryRequest{
-		Directory: s.basePath,
-		Entry:     entry,
 	})
 }
 
@@ -527,11 +607,4 @@ func isNotFoundPolicyStoreError(err error) bool {
 		return false
 	}
 	return errors.Is(err, filer_pb.ErrNotFound) || status.Code(err) == codes.NotFound
-}
-
-func isAlreadyExistsPolicyStoreError(err error) bool {
-	if err == nil {
-		return false
-	}
-	return status.Code(err) == codes.AlreadyExists
 }

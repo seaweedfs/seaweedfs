@@ -31,9 +31,24 @@ import (
 
 	"github.com/seaweedfs/seaweed-block/core/storage"
 	"github.com/seaweedfs/seaweed-block/core/transport"
+	"github.com/seaweedfs/seaweed-block/internal/testutil/waits"
 )
 
 // --- Test harness extensions ---
+
+// waitDegraded waits for a peer whose failure Sync does not wait for.
+func waitDegraded(t *testing.T, primary *primaryRig, peerID string) {
+	t.Helper()
+	ctx, cancel := waits.Deadline(t, context.Background(), 5*time.Second)
+	defer cancel()
+	if err := waits.Poll(ctx, peerID+" to be degraded", time.Millisecond, func(context.Context) (bool, error) {
+		primary.repVol.mu.Lock()
+		defer primary.repVol.mu.Unlock()
+		return primary.repVol.peers[peerID].State() == ReplicaDegraded, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
 
 // reservedDeadAddr returns an addr that's guaranteed not to accept
 // connections — listens then closes immediately, so the OS won't
@@ -235,12 +250,8 @@ func TestT4b6_SyncQuorum_RF3_TolerantOfOneFailure(t *testing.T) {
 			t.Fatalf("sync_quorum should tolerate 1/2 peer failure: %v", err)
 		}
 
-		primary.repVol.mu.Lock()
-		deadState := primary.repVol.peers["r-dead"].State()
-		primary.repVol.mu.Unlock()
-		if deadState != ReplicaDegraded {
-			t.Fatalf("dead peer state: got %s want degraded", deadState)
-		}
+		// Sync returns at the quorum, maybe before the dead peer has failed.
+		waitDegraded(t, primary, "r-dead")
 
 		// Sanity: with BOTH peers dead, sync_quorum should fail.
 		// Use a fresh primary so we don't conflict with the prior
@@ -305,12 +316,7 @@ func TestT4b6_BestEffort_AllPeersFail_StillSucceeds(t *testing.T) {
 		// Both peers must be Degraded (per-peer Invalidate from
 		// peer.Barrier; INV-REPL-BARRIER-FAILURE-DEGRADES-PEER).
 		for _, peerID := range []string{"r-dead-1", "r-dead-2"} {
-			primary.repVol.mu.Lock()
-			state := primary.repVol.peers[peerID].State()
-			primary.repVol.mu.Unlock()
-			if state != ReplicaDegraded {
-				t.Fatalf("peer %s state: got %s want degraded", peerID, state)
-			}
+			waitDegraded(t, primary, peerID)
 		}
 
 		// Local sync still happened — primary's frontier must have

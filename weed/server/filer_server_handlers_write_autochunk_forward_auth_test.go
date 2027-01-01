@@ -235,9 +235,9 @@ func (f *committingFiler) CreateEntry(ctx context.Context, req *filer_pb.CreateE
 	return nil, status.Error(codes.Unavailable, "the reply is lost")
 }
 
-// A client that knows the bucket's owner sends the write there, and to the ring's
-// owner if the reply is lost. A refusal by the second does not undo the first.
-func TestRefusedHTTPWriteKeepsTheChunksAnEarlierTryStored(t *testing.T) {
+// A client that knows the bucket's owner sends the write there. If the reply is
+// lost, the write may be stored: it is not sent to the ring's owner as well.
+func TestHTTPWriteWithoutAReplyKeepsItsChunks(t *testing.T) {
 	slack := notWriteOwnerRetrySlack
 	notWriteOwnerRetrySlack = 200 * time.Millisecond
 	t.Cleanup(func() { notWriteOwnerRetrySlack = slack })
@@ -273,11 +273,11 @@ func TestRefusedHTTPWriteKeepsTheChunksAnEarlierTryStored(t *testing.T) {
 
 	r := httptest.NewRequest(http.MethodPut, string(path), nil)
 	_, saveErr, uncommitted := c.fsA.saveMetaData(context.Background(), r, path.Name(), "", &operation.StorageOption{}, 4, nil, []*filer_pb.FileChunk{{FileId: "3,new", Offset: 3, Size: 3}}, 6, nil)
-	if !filer_pb.IsNotWriteOwner(saveErr) {
-		t.Fatalf("saveMetaData error = %v, want the refusal of the ring's owner", saveErr)
+	if status.Code(saveErr) != codes.Unavailable || filer_pb.IsNotWriteOwner(saveErr) {
+		t.Fatalf("saveMetaData error = %v, want the lost reply", saveErr)
 	}
-	if bucketOwner.creates.Load() != 1 || ringOwner.creates.Load() == 0 {
-		t.Fatalf("creates = %d at the bucket's owner and %d at the ring's, want one and some", bucketOwner.creates.Load(), ringOwner.creates.Load())
+	if bucketOwner.creates.Load() != 1 || ringOwner.creates.Load() != 0 {
+		t.Fatalf("creates = %d at the bucket's owner and %d at the ring's, want one and none", bucketOwner.creates.Load(), ringOwner.creates.Load())
 	}
 	stored, err := c.store.FindEntry(context.Background(), path)
 	if err != nil || len(stored.GetChunks()) != 2 {

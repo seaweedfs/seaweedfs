@@ -312,12 +312,12 @@ func TestCompleteMultipartUploadKeepsUnrequestedPartsWhenAnotherCommitFollows(t 
 	}
 }
 
-// A key ending in "/" is written inside the directory it names: "dir/" lands at
-// dir/dir. The cleanup checks the entry the completion wrote, not what the key
-// resolves to, and frees the part it did not name.
+// An upload of "dir/" becomes a version of that key, inside the directory. The cleanup
+// checks the entry the completion wrote, not what the key resolves to, and frees the
+// part it did not name.
 func TestCompleteMultipartUploadFreesUnrequestedPartsOfASlashKey(t *testing.T) {
 	f := &memCompleteFiler{entries: map[string]map[string]*filer_pb.Entry{}}
-	s3a, volume := newUnrequestedPartTestServer(t, f, "")
+	s3a, volume := newUnrequestedPartTestServer(t, f, s3_constants.VersioningEnabled)
 	f.entries[s3a.genUploadsFolder("b")]["u1"].Extended[s3_constants.ExtMultipartObjectKey] = []byte("dir/")
 
 	input := &s3.CompleteMultipartUploadInput{Bucket: aws.String("b"), Key: aws.String("dir/"), UploadId: aws.String("u1")}
@@ -325,8 +325,8 @@ func TestCompleteMultipartUploadFreesUnrequestedPartsOfASlashKey(t *testing.T) {
 	if _, code := s3a.completeMultipartUpload(httptest.NewRequest("POST", "/b/dir/?uploadId=u1", nil), input, parts); code != s3err.ErrNone {
 		t.Fatalf("complete = %v", s3err.GetAPIError(code).Code)
 	}
-	if f.entries[s3a.bucketDir("b")+"/dir"]["dir"] == nil {
-		t.Fatal("the completion did not write dir/ at dir/dir")
+	if len(f.entries[s3a.bucketDir("b")+"/dir/"+s3_constants.VersionsFolder]) != 1 {
+		t.Fatal("the completion did not write a version of dir/")
 	}
 	if got := volume.deleted(); !slices.Equal(got, []string{unrequestedPartFid}) {
 		t.Errorf("deleted chunks = %v, want exactly the unrequested part's [%s]", got, unrequestedPartFid)
@@ -630,6 +630,7 @@ type faultLevelDBStore struct {
 	mu              sync.Mutex
 	failChildrenDir util.FullPath
 	failDeletePath  util.FullPath
+	failUpdatePath  util.FullPath
 }
 
 var (
@@ -672,6 +673,22 @@ func (f *faultLevelDBStore) DeleteEntry(ctx context.Context, fullpath util.FullP
 		return fmt.Errorf("injected DeleteEntry failure on %s", fullpath)
 	}
 	return f.LevelDB2Store.DeleteEntry(ctx, fullpath)
+}
+
+func (f *faultLevelDBStore) UpdateEntry(ctx context.Context, entry *filer.Entry) error {
+	f.mu.Lock()
+	fail := f.failUpdatePath != "" && entry.FullPath == f.failUpdatePath
+	f.mu.Unlock()
+	if fail {
+		return fmt.Errorf("injected UpdateEntry failure on %s", entry.FullPath)
+	}
+	return f.LevelDB2Store.UpdateEntry(ctx, entry)
+}
+
+func (f *faultLevelDBStore) setUpdateFault(path util.FullPath) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failUpdatePath = path
 }
 
 func (f *faultLevelDBStore) setFaults(childrenDir, deletePath util.FullPath) {
@@ -816,6 +833,7 @@ func newRealOwnerCompleteTestServer(t *testing.T, versioning string) (*S3ApiServ
 	})
 
 	s3a := newFailoverTestServer(t, filerAddr)
+	s3a.option.BucketsPath = "/buckets"
 	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
 	s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: versioning})
 	routeToOwner(s3a)
@@ -984,6 +1002,142 @@ func TestCompleteMultipartUploadSuspendedRetry(t *testing.T) {
 				t.Fatalf("committed chunk %s was deleted: %v", requestedPartFid, volume.deleted())
 			}
 		})
+	}
+}
+
+// A completion that is sent again makes its object current only if nothing was
+// written or deleted after it.
+func TestCompleteMultipartUploadSuspendedReplayAfterLaterDelete(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		commitMode   string
+		unrouted     bool
+		priorMarker  bool
+		failFinalize bool
+		failRemoval  bool
+		laterMarker  bool
+	}{
+		{name: "nothing_later", commitMode: s3_constants.VersioningSuspended},
+		{name: "unfinished", commitMode: s3_constants.VersioningSuspended, priorMarker: true, failFinalize: true},
+		{name: "unfinished_unrouted", commitMode: s3_constants.VersioningSuspended, unrouted: true, priorMarker: true, failFinalize: true},
+		{name: "unfinished_then_deleted", commitMode: s3_constants.VersioningSuspended, priorMarker: true, failFinalize: true, laterMarker: true},
+		{name: "unfinished_unrouted_then_deleted", commitMode: s3_constants.VersioningSuspended, unrouted: true, priorMarker: true, failFinalize: true, laterMarker: true},
+		{name: "unfinished_removal_then_deleted", commitMode: s3_constants.VersioningSuspended, priorMarker: true, failRemoval: true, laterMarker: true},
+		{name: "unversioned_then_deleted", laterMarker: true},
+		{name: "finished_then_deleted", commitMode: s3_constants.VersioningSuspended, laterMarker: true},
+		{name: "finished_unrouted_then_deleted", commitMode: s3_constants.VersioningSuspended, unrouted: true, laterMarker: true},
+		{name: "finished_over_marker_then_deleted", commitMode: s3_constants.VersioningSuspended, priorMarker: true, laterMarker: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s3a, store, _ := newRealOwnerCompleteTestServer(t, tc.commitMode)
+			if tc.unrouted {
+				s3a.objectWriteLockClient = nil
+			}
+			versionsDir := util.FullPath(s3a.bucketDir("b") + "/a.bin" + s3_constants.VersionsFolder)
+			createMarker := func() {
+				if exists, _ := s3a.exists(s3a.bucketDir("b"), versionsDir.Name(), true); !exists {
+					if err := s3a.mkdir(s3a.bucketDir("b"), versionsDir.Name(), nil); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if _, _, err := s3a.createDeleteMarker("b", "a.bin"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.priorMarker {
+				createMarker()
+			}
+			wantFirst := s3err.ErrNone
+			if tc.failFinalize {
+				store.setUpdateFault(versionsDir)
+				wantFirst = s3err.ErrInternalError
+			}
+			if tc.failRemoval {
+				store.setFaults(util.FullPath(s3a.genUploadsFolder("b")+"/u1"), "")
+				wantFirst = s3err.ErrInternalError
+			}
+			if _, code := completeU1(s3a); code != wantFirst {
+				t.Fatalf("completion = %v, want %v", code, wantFirst)
+			}
+			store.setUpdateFault("")
+			store.setFaults("", "")
+			if tc.laterMarker {
+				createMarker()
+			}
+			s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningSuspended})
+
+			_, code := completeU1(s3a)
+			latest, err := s3a.getLatestObjectVersion("b", "a.bin")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.laterMarker {
+				if code != s3err.ErrNoSuchUpload || !isDeleteMarkerEntry(latest) {
+					t.Fatalf("replay = %v, latest = %v; want NoSuchUpload and the delete marker", code, latest)
+				}
+			} else if code != s3err.ErrNone || string(latest.Extended[s3_constants.SeaweedFSUploadId]) != "u1" {
+				t.Fatalf("retry = %v, latest = %v; want the object of the upload", code, latest)
+			}
+		})
+	}
+}
+
+// A suspended delete that lands between the read of the latest pointer and the
+// commit is older than the stored object, so the retry finishes the upload.
+func TestCompleteMultipartUploadSuspendedRetryAfterInterposedNullDelete(t *testing.T) {
+	s3a, store, _ := newRealOwnerCompleteTestServer(t, s3_constants.VersioningSuspended)
+	versionsDir := util.FullPath(s3a.bucketDir("b") + "/a.bin" + s3_constants.VersionsFolder)
+	if err := s3a.mkdir(s3a.bucketDir("b"), versionsDir.Name(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s3a.createDeleteMarker("b", "a.bin"); err != nil {
+		t.Fatal(err)
+	}
+	store.setUpdateFault(versionsDir)
+	if _, code := completeU1(s3a); code != s3err.ErrInternalError {
+		t.Fatalf("completion = %v, want InternalError", code)
+	}
+	store.setUpdateFault("")
+	// The stored object names the older marker, as after a stale read.
+	if err := s3a.createNullDeleteMarker("b", "a.bin"); err != nil {
+		t.Fatal(err)
+	}
+	if _, code := completeU1(s3a); code != s3err.ErrNone {
+		t.Fatalf("retry = %v, want the object of the upload", code)
+	}
+	obj, err := s3a.resolveObjectEntry("b", "a.bin", "")
+	if err != nil || string(obj.GetExtended()[s3_constants.SeaweedFSUploadId]) != "u1" {
+		t.Fatalf("object after the retry = %v, %v", obj, err)
+	}
+}
+
+// A delete of a key with others below it leaves a directory with the upload id.
+func TestCompleteMultipartUploadSuspendedReplayOnBareDirectory(t *testing.T) {
+	s3a, store, _ := newRealOwnerCompleteTestServer(t, s3_constants.VersioningSuspended)
+	if _, code := completeU1(s3a); code != s3err.ErrNone {
+		t.Fatalf("completion = %v", code)
+	}
+	ctx := context.Background()
+	now := time.Now()
+	versionsDir := util.FullPath(s3a.bucketDir("b") + "/a.bin" + s3_constants.VersionsFolder)
+	marker := versionsDir.Child(s3a.getVersionFileName("null"))
+	dirAttr := filer.Attr{Mode: os.ModeDir | 0755, Mtime: now, Crtime: now}
+	for _, e := range []*filer.Entry{
+		{FullPath: util.FullPath(s3a.toFilerPath("b", "a.bin")), Attr: dirAttr, Extended: map[string][]byte{s3_constants.SeaweedFSUploadId: []byte("u1")}},
+		{FullPath: versionsDir, Attr: dirAttr},
+		{FullPath: marker, Attr: filer.Attr{Mode: 0644, Mtime: now, Crtime: now}, Extended: map[string][]byte{
+			s3_constants.ExtVersionIdKey: []byte("null"), s3_constants.ExtDeleteMarkerKey: []byte("true"),
+		}},
+	} {
+		if err := store.InsertEntry(ctx, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, code := completeU1(s3a); code != s3err.ErrNoSuchUpload {
+		t.Fatalf("replay = %v, want NoSuchUpload", code)
+	}
+	if _, err := store.FindEntry(ctx, marker); err != nil {
+		t.Fatalf("null delete marker after the replay: %v", err)
 	}
 }
 

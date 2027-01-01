@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -98,6 +99,19 @@ func (g *ClusterNodeGroups) ListClusterNode(filerGroup FilerGroupName) (nodes []
 	return
 }
 
+// listFilerGroups returns the groups that have a member now, sorted.
+func (g *ClusterNodeGroups) listFilerGroups() (filerGroups []FilerGroupName) {
+	g.RLock()
+	defer g.RUnlock()
+	for filerGroup, m := range g.groupMembers {
+		if len(m.members) > 0 {
+			filerGroups = append(filerGroups, filerGroup)
+		}
+	}
+	slices.Sort(filerGroups)
+	return
+}
+
 func NewCluster() *Cluster {
 	return &Cluster{
 		filerGroups:  newClusterNodeGroups(),
@@ -141,19 +155,35 @@ func (cluster *Cluster) RemoveClusterNode(ns string, nodeType string, address pb
 	return nil
 }
 
-func (cluster *Cluster) ListClusterNode(filerGroup FilerGroupName, nodeType string) (nodes []*ClusterNode) {
+// groupsOf returns the registry of one node type, nil for a type without one.
+func (cluster *Cluster) groupsOf(nodeType string) *ClusterNodeGroups {
 	switch nodeType {
 	case FilerType:
-		return cluster.filerGroups.ListClusterNode(filerGroup)
+		return cluster.filerGroups
 	case BrokerType:
-		return cluster.brokerGroups.ListClusterNode(filerGroup)
+		return cluster.brokerGroups
 	case S3Type:
-		return cluster.s3Groups.ListClusterNode(filerGroup)
+		return cluster.s3Groups
 	case VectorType:
-		return cluster.vectorGroups.ListClusterNode(filerGroup)
-	case MasterType:
+		return cluster.vectorGroups
+	}
+	return nil
+}
+
+func (cluster *Cluster) ListClusterNode(filerGroup FilerGroupName, nodeType string) (nodes []*ClusterNode) {
+	if groups := cluster.groupsOf(nodeType); groups != nil {
+		return groups.ListClusterNode(filerGroup)
 	}
 	return
+}
+
+// ListFilerGroups returns the filer groups that have a node of nodeType now,
+// sorted. The default group is the empty name.
+func (cluster *Cluster) ListFilerGroups(nodeType string) []FilerGroupName {
+	if groups := cluster.groupsOf(nodeType); groups != nil {
+		return groups.listFilerGroups()
+	}
+	return nil
 }
 
 // ListClusterNodeUpdates reports the current members as add updates, so a
@@ -170,17 +200,8 @@ func (cluster *Cluster) ListClusterNodeUpdates(filerGroup FilerGroupName, nodeTy
 // in any filer group. The lookup is intentionally group-agnostic because callers
 // (e.g. Ping admission) only know the target address, not the group it joined.
 func (cluster *Cluster) IsKnownNode(nodeType string, address pb.ServerAddress) bool {
-	var groups *ClusterNodeGroups
-	switch nodeType {
-	case FilerType:
-		groups = cluster.filerGroups
-	case BrokerType:
-		groups = cluster.brokerGroups
-	case S3Type:
-		groups = cluster.s3Groups
-	case VectorType:
-		groups = cluster.vectorGroups
-	default:
+	groups := cluster.groupsOf(nodeType)
+	if groups == nil {
 		return false
 	}
 	groups.RLock()

@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/iam"
 	s3const "github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
 )
@@ -93,7 +94,8 @@ var (
 
 // StringOrStringSlice represents a value that can be either a string or []string
 type StringOrStringSlice struct {
-	values []string
+	values  []string
+	hasNull bool // a condition has a null beside them
 }
 
 // UnmarshalJSON implements json.Unmarshaler for StringOrStringSlice
@@ -117,6 +119,13 @@ func (s *StringOrStringSlice) UnmarshalJSON(data []byte) error {
 
 // MarshalJSON implements json.Marshaler for StringOrStringSlice
 func (s StringOrStringSlice) MarshalJSON() ([]byte, error) {
+	if s.hasNull {
+		values := []interface{}{nil}
+		for _, value := range s.values {
+			values = append(values, value)
+		}
+		return json.Marshal(values)
+	}
 	if len(s.values) == 1 {
 		return json.Marshal(s.values[0])
 	}
@@ -143,7 +152,7 @@ func NewStringOrStringSlicePtr(values ...string) *StringOrStringSlice {
 
 // CloneStringOrStringSlice returns a copy with its own backing slice.
 func CloneStringOrStringSlice(value StringOrStringSlice) StringOrStringSlice {
-	return StringOrStringSlice{values: append([]string(nil), value.values...)}
+	return StringOrStringSlice{values: append([]string(nil), value.values...), hasNull: value.hasNull}
 }
 
 // allowedPrincipalKeys is the set of principal-type keys AWS allows inside the
@@ -300,9 +309,12 @@ type conditionValue struct{ StringOrStringSlice }
 
 func (v *conditionValue) UnmarshalJSON(data []byte) error {
 	var items []json.RawMessage
-	if err := json.Unmarshal(data, &items); err != nil {
+	if err := json.Unmarshal(data, &items); err != nil || items == nil {
 		items = []json.RawMessage{data}
 	}
+	count := len(items)
+	items = slices.DeleteFunc(items, func(item json.RawMessage) bool { return string(item) == "null" })
+	v.hasNull = len(items) < count
 	for i, item := range items {
 		// true, false or a number: quote it
 		if len(item) > 0 && strings.IndexByte("tf-0123456789", item[0]) >= 0 {
@@ -357,8 +369,13 @@ func (p *PolicyDocument) UnmarshalJSON(data []byte) error {
 // SubmittedPolicy is a policy that a caller sends to be stored. An element that
 // no policy has is an error in it, as in AWS: dropped like in a stored policy, a
 // misspelt Condition would leave a statement that allows more than its author
-// wrote.
-type SubmittedPolicy struct{ PolicyDocument }
+// wrote. So is a name, a resource or an operator with which a statement never matches.
+type SubmittedPolicy struct {
+	PolicyDocument
+	// Bucket is set before decoding the policy of a bucket. In one, the names bucket and
+	// bucket/* are short for their ARNs, and become them.
+	Bucket string `json:"-"`
+}
 
 // UnmarshalJSON implements json.Unmarshaler for SubmittedPolicy
 func (p *SubmittedPolicy) UnmarshalJSON(data []byte) error {
@@ -386,7 +403,66 @@ func (p *SubmittedPolicy) UnmarshalJSON(data []byte) error {
 			return fmt.Errorf("statement %d: %w", i, err)
 		}
 	}
+	for i := range doc.Statement {
+		if p.Bucket != "" {
+			doc.Statement[i].completeBucketNames(p.Bucket)
+		}
+		if err := refuseNeverMatching(&doc.Statement[i]); err != nil {
+			return fmt.Errorf("statement %d: %w", i, err)
+		}
+	}
 	p.PolicyDocument = doc
+	return nil
+}
+
+func (stmt *PolicyStatement) completeBucketNames(bucket string) {
+	for _, resources := range []*StringOrStringSlice{stmt.Resource, stmt.NotResource} {
+		for i, name := range resources.Strings() {
+			if name == bucket || name == bucket+"/*" {
+				resources.values[i] = "arn:aws:s3:::" + name
+			}
+		}
+	}
+}
+
+// refuseNeverMatching is not a part of ValidatePolicy: that is for stored policies
+// too, which would be left out with their other statements.
+func refuseNeverMatching(stmt *PolicyStatement) error {
+	for _, element := range []struct {
+		name  string
+		names []string
+	}{
+		{"Action", stmt.Action.Strings()}, // "" for null, too
+		{"Resource", stmt.Resource.Strings()},
+		{"NotResource", stmt.NotResource.Strings()},
+	} {
+		if slices.Contains(element.names, "") {
+			return fmt.Errorf("%s must not be empty", element.name)
+		}
+		if element.name == "Action" {
+			continue
+		}
+		for _, resource := range element.names {
+			if err := CheckResource(resource); err != nil {
+				return err
+			}
+		}
+	}
+	for operator := range stmt.Condition {
+		if err := CheckOperator(operator); err != nil {
+			return err
+		}
+		for key, values := range stmt.Condition[operator] {
+			if values.hasNull {
+				return fmt.Errorf("condition %s on %q: a value must be a string, a number or a boolean", operator, key)
+			}
+			for _, value := range values.Strings() {
+				if err := CheckConditionValue(operator, value); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	return nil
 }
 
@@ -437,7 +513,12 @@ type PolicyEvaluationArgs struct {
 	// SessionOwners are the ARNs of the role or the user whose session the
 	// principal is. A statement for one of them is for the session as well.
 	SessionOwners []string
-	Conditions    map[string][]string
+	// Accounts has the names that policies have for the account of the
+	// principal: its id, and the ARN of its root. A Deny for the account holds
+	// for everyone in it. An Allow does not: as in AWS, it leaves it to the
+	// account who has access, and so to the policies of the principal.
+	Accounts   []string
+	Conditions map[string][]string
 	// ObjectEntry is the object's metadata from entry.Extended.
 	// Used for evaluating conditions like s3:ExistingObjectTag/<tag-key>.
 	// Tags are stored with s3_constants.AmzObjectTaggingPrefix (X-Amz-Tagging-) prefix.
@@ -448,17 +529,29 @@ type PolicyEvaluationArgs struct {
 	ObjectUnread bool
 	// Claims are JWT claims for jwt:* policy variables (can be nil)
 	Claims map[string]interface{}
-	// InheritedSSEAlgorithm is the canonical SSE algorithm ("AES256" or "aws:kms")
-	// inherited from the CreateMultipartUpload request for UploadPart and
-	// UploadPartCopy actions. The empty string means no SSE was used.
-	InheritedSSEAlgorithm string
-
 	// Original complete grant values supplement only positive string conditions in explicit denies, never allows or negative conditions.
 	OriginalGrantConditions map[string][]string
 
 	// ObjectTagUse, if set, is called for a statement that applies to the
 	// request and has a condition on s3:ExistingObjectTag.
 	ObjectTagUse func()
+}
+
+// namedIn reports whether a statement with the effect is for the principal: by its
+// own name, by that of one whose session it is, or for a Deny by that of its account or
+// by the ARN of the anonymous identity.
+// matches tells whether the statement has a name.
+func (args *PolicyEvaluationArgs) namedIn(effect PolicyEffect, matches func(name string) bool) bool {
+	return matches(args.Principal) || slices.ContainsFunc(args.SessionOwners, matches) ||
+		effect == PolicyEffectDeny && (slices.ContainsFunc(args.Accounts, matches) ||
+			args.Principal == AnonymousPrincipal && matches(AnonymousArn))
+}
+
+// exceptedIn reports whether the NotPrincipal of a statement with the effect excepts the
+// principal. matches tells whether it has a name.
+func (args *PolicyEvaluationArgs) exceptedIn(effect PolicyEffect, matches func(name string) bool) bool {
+	return matches(args.Principal) ||
+		effect == PolicyEffectAllow && args.Principal == AnonymousPrincipal && matches(AnonymousArn)
 }
 
 // hasObjectTags reports whether the object was read and has tags.
@@ -500,10 +593,6 @@ type CompiledStatement struct {
 	ActionMatchers    []*wildcard.WildcardMatcher
 	ResourceMatchers  []*wildcard.WildcardMatcher
 	PrincipalMatchers []*wildcard.WildcardMatcher
-	// Keep regex patterns for backward compatibility
-	ActionPatterns    []*regexp.Regexp
-	ResourcePatterns  []*regexp.Regexp
-	PrincipalPatterns []*regexp.Regexp
 
 	// dynamic patterns that require variable substitution before matching
 	DynamicActionPatterns    []string
@@ -512,13 +601,15 @@ type CompiledStatement struct {
 
 	// NotPrincipal patterns (principal should NOT match these)
 	NotPrincipalMatchers        []*wildcard.WildcardMatcher
-	NotPrincipalPatterns        []*regexp.Regexp
 	DynamicNotPrincipalPatterns []string
 
 	// NotResource patterns (resource should NOT match these)
-	NotResourcePatterns        []*regexp.Regexp
 	NotResourceMatchers        []*wildcard.WildcardMatcher
 	DynamicNotResourcePatterns []string
+
+	// MisspeltResources are those that CheckResource refuses
+	MisspeltResources   []string
+	MisspeltNotResource bool
 }
 
 // NewPolicyCache creates a new policy cache
@@ -613,22 +704,53 @@ func CanonicalIAMResource(resource string) string {
 	return resource
 }
 
+// MatchesResourceARN reports whether a policy names the resource, for the matcher of a
+// Resource or NotResource. The ARN of a user, role or federated user with its account is
+// also named without one or with the placeholder for it. Another account is another resource.
+func MatchesResourceARN(resource string, match func(string) bool) bool {
+	if match(resource) {
+		return true
+	}
+	isIAM := strings.HasPrefix(resource, "arn:aws:iam::")
+	if !isIAM && !strings.HasPrefix(resource, "arn:aws:sts::") {
+		return false
+	}
+	prefix, rest := resource[:len("arn:aws:iam::")], resource[len("arn:aws:iam::"):]
+	account, name, _ := strings.Cut(rest, ":")
+	named := strings.HasPrefix(name, "federated-user/")
+	if isIAM {
+		named = strings.HasPrefix(name, "user/") || strings.HasPrefix(name, "role/")
+	}
+	if account == "" || !named {
+		return false
+	}
+	return match(prefix+":"+name) || match(prefix+iam.DefaultAccountID+":"+name) || match(prefix+name)
+}
+
 // compileStatement compiles a single policy statement
 func compileStatement(stmt *PolicyStatement) (*CompiledStatement, error) {
 	resStrings := slices.Clone(stmt.Resource.Strings())
 	notResStrings := slices.Clone(stmt.NotResource.Strings())
-	for i := range resStrings {
-		resStrings[i] = CanonicalIAMResource(resStrings[i])
-	}
-	for i := range notResStrings {
-		notResStrings[i] = CanonicalIAMResource(notResStrings[i])
-	}
 	compiled := &CompiledStatement{
 		Statement: &PolicyStatement{
 			Sid:    stmt.Sid,
 			Effect: stmt.Effect,
 			Action: stmt.Action,
 		},
+	}
+	for i := range resStrings {
+		resStrings[i] = CanonicalIAMResource(resStrings[i])
+		if err := CheckResource(resStrings[i]); err != nil {
+			glog.Warningf("%s statement %q of a policy: %v", stmt.Effect, stmt.Sid, err)
+			compiled.MisspeltResources = append(compiled.MisspeltResources, resStrings[i])
+		}
+	}
+	for i := range notResStrings {
+		notResStrings[i] = CanonicalIAMResource(notResStrings[i])
+		if err := CheckResource(notResStrings[i]); err != nil {
+			glog.Warningf("%s statement %q of a policy: %v", stmt.Effect, stmt.Sid, err)
+			compiled.MisspeltNotResource = true
+		}
 	}
 
 	// Deep clone Principal / NotPrincipal if present
@@ -658,7 +780,7 @@ func compileStatement(stmt *PolicyStatement) (*CompiledStatement, error) {
 		for k, v := range stmt.Condition {
 			innerMap := make(map[string]StringOrStringSlice)
 			for ik, iv := range v {
-				innerMap[ik] = StringOrStringSlice{values: slices.Clone(iv.values)}
+				innerMap[ik] = CloneStringOrStringSlice(iv)
 			}
 			compiled.Statement.Condition[k] = innerMap
 		}
@@ -674,12 +796,6 @@ func compileStatement(stmt *PolicyStatement) (*CompiledStatement, error) {
 			compiled.DynamicActionPatterns = append(compiled.DynamicActionPatterns, action)
 			continue
 		}
-
-		pattern, err := compilePattern(action)
-		if err != nil {
-			return nil, fmt.Errorf("failed to compile action pattern %s: %v", action, err)
-		}
-		compiled.ActionPatterns = append(compiled.ActionPatterns, pattern)
 
 		matcher, err := wildcard.NewWildcardMatcher(action)
 		if err != nil {
@@ -699,12 +815,6 @@ func compileStatement(stmt *PolicyStatement) (*CompiledStatement, error) {
 			continue
 		}
 
-		pattern, err := compilePattern(resource)
-		if err != nil {
-			return nil, fmt.Errorf("failed to compile resource pattern %s: %v", resource, err)
-		}
-		compiled.ResourcePatterns = append(compiled.ResourcePatterns, pattern)
-
 		matcher, err := wildcard.NewWildcardMatcher(resource)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create resource matcher %s: %v", resource, err)
@@ -723,12 +833,6 @@ func compileStatement(stmt *PolicyStatement) (*CompiledStatement, error) {
 				compiled.DynamicPrincipalPatterns = append(compiled.DynamicPrincipalPatterns, principal)
 				continue
 			}
-
-			pattern, err := compilePattern(principal)
-			if err != nil {
-				return nil, fmt.Errorf("failed to compile principal pattern %s: %v", principal, err)
-			}
-			compiled.PrincipalPatterns = append(compiled.PrincipalPatterns, pattern)
 
 			matcher, err := wildcard.NewWildcardMatcher(principal)
 			if err != nil {
@@ -750,12 +854,6 @@ func compileStatement(stmt *PolicyStatement) (*CompiledStatement, error) {
 				continue
 			}
 
-			pattern, err := compilePattern(notPrincipal)
-			if err != nil {
-				return nil, fmt.Errorf("failed to compile NotPrincipal pattern %s: %v", notPrincipal, err)
-			}
-			compiled.NotPrincipalPatterns = append(compiled.NotPrincipalPatterns, pattern)
-
 			matcher, err := wildcard.NewWildcardMatcher(notPrincipal)
 			if err != nil {
 				return nil, fmt.Errorf("failed to create NotPrincipal matcher %s: %v", notPrincipal, err)
@@ -776,12 +874,6 @@ func compileStatement(stmt *PolicyStatement) (*CompiledStatement, error) {
 				continue
 			}
 
-			pattern, err := compilePattern(notResource)
-			if err != nil {
-				return nil, fmt.Errorf("failed to compile NotResource pattern %s: %v", notResource, err)
-			}
-			compiled.NotResourcePatterns = append(compiled.NotResourcePatterns, pattern)
-
 			matcher, err := wildcard.NewWildcardMatcher(notResource)
 			if err != nil {
 				return nil, fmt.Errorf("failed to create NotResource matcher %s: %v", notResource, err)
@@ -794,11 +886,6 @@ func compileStatement(stmt *PolicyStatement) (*CompiledStatement, error) {
 	}
 
 	return compiled, nil
-}
-
-// compilePattern compiles a wildcard pattern to regex
-func compilePattern(pattern string) (*regexp.Regexp, error) {
-	return wildcard.CompileWildcardPattern(pattern)
 }
 
 // normalizeToStringSlice converts various types to string slice - kept for backward compatibility
@@ -941,13 +1028,21 @@ func (cs *CompiledStatement) matchesPrincipalSet(args *PolicyEvaluationArgs, pri
 			return true
 		}
 	}
-	expand := func(v string) string { return SubstituteVariables(v, args.Conditions, args.Claims) }
+	expand := policyVariableLookup(args.Conditions, args.Claims)
 	for _, pattern := range dynamic {
 		if wildcard.MatchesExpandedWildcard(pattern, PolicyVariableRegex, expand, principal, false) {
 			return true
 		}
 	}
 	return false
+}
+
+// NamedBy reports whether a statement with the effect and these principals, which can be
+// patterns, is for the caller. It is for policies that are not compiled.
+func (args *PolicyEvaluationArgs) NamedBy(effect PolicyEffect, principals []string) bool {
+	return args.namedIn(effect, func(name string) bool {
+		return slices.ContainsFunc(principals, func(principal string) bool { return FastMatchesWildcard(principal, name) })
+	})
 }
 
 // EvaluateStatement evaluates a compiled statement against the given arguments
@@ -967,16 +1062,21 @@ func (cs *CompiledStatement) EvaluateStatement(args *PolicyEvaluationArgs) bool 
 	// Principal requires a match, of the principal or of whose session it is. Both
 	// static matchers and dynamic (policy-variable) patterns are honored.
 	if len(cs.NotPrincipalMatchers) > 0 || len(cs.DynamicNotPrincipalPatterns) > 0 {
-		if cs.matchesPrincipalSet(args, args.Principal, cs.NotPrincipalMatchers, cs.DynamicNotPrincipalPatterns) {
+		matches := func(principal string) bool {
+			return cs.matchesPrincipalSet(args, principal, cs.NotPrincipalMatchers, cs.DynamicNotPrincipalPatterns)
+		}
+		if args.exceptedIn(cs.Statement.Effect, matches) {
 			return false
 		}
 	} else if len(cs.PrincipalMatchers) > 0 || len(cs.DynamicPrincipalPatterns) > 0 {
 		matches := func(principal string) bool {
 			return cs.matchesPrincipalSet(args, principal, cs.PrincipalMatchers, cs.DynamicPrincipalPatterns)
 		}
-		if !matches(args.Principal) && !slices.ContainsFunc(args.SessionOwners, matches) {
+		if !args.namedIn(cs.Statement.Effect, matches) {
 			return false
 		}
+	} else if cs.Statement.Principal != nil && cs.Statement.Effect == PolicyEffectAllow {
+		return false // stored with an empty Principal, which names nobody
 	}
 
 	return true

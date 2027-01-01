@@ -165,6 +165,8 @@ type ReplicaPeer struct {
 	// ends it.
 	live   bool
 	liveAt uint64
+	// seeded: see SeededInSync.
+	seeded bool
 	// beforeHealCommit, nil in production, runs in HealIfInSync between the
 	// heal's verdict and its commit: tests land a newer fact there.
 	beforeHealCommit func()
@@ -309,6 +311,7 @@ func (p *ReplicaPeer) SeedLiveShipCursor(achievedLSN uint64, reason string) {
 		p.mu.Unlock()
 		return
 	}
+	p.seeded = true
 	replicaID := p.target.ReplicaID
 	executor := p.executor
 	p.mu.Unlock()
@@ -316,6 +319,14 @@ func (p *ReplicaPeer) SeedLiveShipCursor(achievedLSN uint64, reason string) {
 	executor.AdvanceLiveShipCursor(replicaID, achievedLSN)
 	log.Printf("replication: peer %s seeded live cursor lsn=%d reason=%s",
 		replicaID, achievedLSN, reason)
+}
+
+// SeededInSync reports whether the seed barrier found the peer in sync. All
+// that such a peer has taken since came from this primary.
+func (p *ReplicaPeer) SeededInSync() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.seeded
 }
 
 // SetProbeCooldownConfig overrides the default probe cooldown config
@@ -774,6 +785,30 @@ func (p *ReplicaPeer) barrier(ctx context.Context, targetLSN uint64) (transport.
 	p.storeID = ack.StoreID
 	p.mu.Unlock()
 	return ack, nil
+}
+
+// syncBarrier is barrier for a sync, of a Healthy peer. A write during a
+// membership change is offered to no peer: a peer that lacks only what its
+// live lane has not sent gets it, up to targetLSN, and is asked again.
+// Worker-only, like barrier.
+func (p *ReplicaPeer) syncBarrier(ctx context.Context, targetLSN uint64) (transport.BarrierAck, error) {
+	p.mu.Lock()
+	seen := p.degrades
+	p.mu.Unlock()
+	sent, _ := p.laneEnd()
+	ack, err := p.barrier(ctx, targetLSN)
+	if err != nil || ack.AchievedLSN >= targetLSN || ack.AchievedLSN < sent {
+		return ack, err
+	}
+	// The shipper's timer may have sent some of it meanwhile.
+	if sent, ok := p.laneEnd(); !ok || ack.AchievedLSN > sent {
+		return ack, nil
+	}
+	if err := p.resumeLive(ack.AchievedLSN, targetLSN, seen); err != nil {
+		log.Printf("replication: peer %s is not sent what it lacks: %v", p.target.ReplicaID, err)
+		return ack, nil
+	}
+	return p.barrier(ctx, targetLSN)
 }
 
 // resumeLive sends the peer, on its live session, the entries above endLSN,

@@ -5,6 +5,7 @@ package mount
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -290,6 +291,29 @@ func TestContentRecoverySkipsAnotherUsersDirectory(t *testing.T) {
 	}
 	if files, globErr := globFailedContent(t, w); globErr != nil || len(files) != 1 {
 		t.Fatalf("recovery records %v, error %v", files, globErr)
+	}
+}
+
+func TestContentRecoveryLeavesLinkedDirectoryAlone(t *testing.T) {
+	w, fh, _ := committedContentHandle(t, true)
+	w.option.CacheDirForWrite = t.TempDir()
+	elsewhere := t.TempDir()
+	linked, err := w.failedContentDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Symlink(elsewhere, linked); err != nil {
+		t.Skipf("no symlinks here: %v", err)
+	}
+	record, err := w.retainFailedContent(fh, "/dir", "file", errors.New("refused"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = os.Stat(record); err != nil {
+		t.Fatal(err)
+	}
+	if entries, err := os.ReadDir(elsewhere); err != nil || len(entries) != 0 {
+		t.Fatalf("saved through the link: %v, error %v", entries, err)
 	}
 }
 

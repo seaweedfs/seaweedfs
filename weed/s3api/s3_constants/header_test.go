@@ -114,6 +114,10 @@ func TestIsValidObjectKey(t *testing.T) {
 		{"dotdot after duplicate slash", "good//../evil", false},
 		{"nul byte", "foo\x00bar", false},
 
+		{"slash alone", "/", false},
+		{"slashes alone", "//", false},
+		{"backslash alone", "\\", false},
+
 		{"uploads folder", ".uploads", false},
 		{"uploads folder slash", ".uploads/", false},
 		{"upload part", ".uploads/abc/0001_x.part", false},
@@ -170,6 +174,8 @@ func TestNormalizeObjectKeyAllowBackslash(t *testing.T) {
 		{"nested dotdot still rejected", "good/../evil/test.txt", false},
 		{"leading dotdot still rejected", "../evil/test.txt", false},
 		{"plain backslash key", "folder\\file.txt", true},
+		{"backslash alone", "\\", true},
+		{"slash alone still rejected", "/", false},
 	}
 	for _, tt := range validTests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -218,6 +224,7 @@ func TestIsValidPathSegment(t *testing.T) {
 		{"dir/value", false},
 		{"dir\\value", false},
 		{"nul\x00value", false},
+		{"not\xffutf8", false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.input, func(t *testing.T) {

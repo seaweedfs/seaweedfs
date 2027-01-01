@@ -5,6 +5,7 @@ package constants
 // errors cannot be used. Keeping the strings in one place prevents mismatches.
 const (
 	ErrMsgOperationNotPermitted = "operation not permitted"
+	ErrMsgHoldsWriteOnce        = "the entry is or holds a write-once file"
 	ErrMsgBadDigest             = "The Content-Md5 you specified did not match what we received."
 	ErrMsgEntryNameTooLong      = "entry name too long"
 	// Unsupported write-mode combinations; deterministic client errors.
@@ -12,6 +13,7 @@ const (
 	ErrMsgAppendInlineMode        = "append to inline content with this storage mode is not supported"
 	ErrMsgOffsetWriteInline       = "offset write to inline small file is not supported yet"
 	ErrMsgPartialWriteRemoteOnly  = "append or offset write to a remote-only entry is not supported; cache it first"
+	ErrMsgPartialWriteEncrypted   = "append or offset write to an S3 encrypted object is not supported"
 	// Prefix of the error for a malformed or disallowed ?offset.
 	ErrMsgInvalidOffset = "invalid 'offset'"
 	// Prefix of the error for a saveInside body over the inline size bound.

@@ -63,18 +63,20 @@ func crc32cUploadReq(t *testing.T, body []byte, gzipped bool, md5, crc string) *
 func TestParseUploadContentCrc32c(t *testing.T) {
 	data := bytes.Repeat([]byte("chunk bytes from the uploader "), 2000)
 	gzipped := gzipBytes(t, data)
+	truncated := gzipped[:len(gzipped)-8]
 	right := ContentCrc32c(data)
 	wrong := ContentCrc32c(append([]byte{'x'}, data[1:]...))
 	md5 := base64.StdEncoding.EncodeToString(md5sum(data))
 	otherMd5 := base64.StdEncoding.EncodeToString(md5sum([]byte("other bytes")))
 
 	cases := []struct {
-		name    string
-		body    []byte
-		gzipped bool
-		md5     string
-		crc     string
-		wantErr string
+		name     string
+		body     []byte
+		gzipped  bool
+		md5      string
+		crc      string
+		wantErr  string
+		wantSize int
 	}{
 		{name: "absent", body: data},
 		{name: "match", body: data, crc: right},
@@ -88,7 +90,11 @@ func TestParseUploadContentCrc32c(t *testing.T) {
 		{name: "gzipped with Content-MD5 match", body: gzipped, gzipped: true, md5: md5, crc: right},
 		{name: "gzipped with Content-MD5 kept as sent", body: gzipped, gzipped: true, md5: otherMd5, crc: right},
 		{name: "gzipped with Content-MD5 mismatch", body: gzipped, gzipped: true, md5: md5, crc: wrong, wantErr: "did not match crc32c"},
-		{name: "corrupt gzip checks raw bytes", body: gzipped[:len(gzipped)/2], gzipped: true, crc: right, wantErr: "did not match crc32c"},
+		{name: "gzipped with Content-MD5 only", body: gzipped, gzipped: true, md5: md5},
+		{name: "gzipped with Content-MD5 only, mismatch", body: gzipped, gzipped: true, md5: otherMd5, wantErr: "Content-MD5 did not match"},
+		{name: "raw bytes labeled gzip with Content-MD5", body: data, gzipped: true, md5: md5},
+		{name: "corrupt gzip checks the MD5 of the raw bytes", body: truncated, gzipped: true, md5: base64.StdEncoding.EncodeToString(md5sum(truncated)), wantSize: len(truncated)},
+		{name: "corrupt gzip checks raw bytes", body: truncated, gzipped: true, crc: right, wantErr: "did not match crc32c"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -97,8 +103,12 @@ func TestParseUploadContentCrc32c(t *testing.T) {
 				if err != nil {
 					t.Fatalf("ParseUpload: %v", err)
 				}
-				if pu.OriginalDataSize != len(data) {
-					t.Errorf("OriginalDataSize = %d, want %d", pu.OriginalDataSize, len(data))
+				wantSize := c.wantSize
+				if wantSize == 0 {
+					wantSize = len(data)
+				}
+				if pu.OriginalDataSize != wantSize {
+					t.Errorf("OriginalDataSize = %d, want %d", pu.OriginalDataSize, wantSize)
 				}
 				if pu.ContentMd5 != c.md5 {
 					t.Errorf("ContentMd5 = %q, want %q", pu.ContentMd5, c.md5)

@@ -646,6 +646,47 @@ func TestCheckVersionReadGrant(t *testing.T) {
 		s3a.checkVersionReadGrant(attrsReq("no-policy-bucket"), "no-policy-bucket", "key", "v1", nil))
 }
 
+// A bucket policy alone can allow the actions a request needs besides the one of its
+// route, for everyone and for a signed caller, but not against the caller's own policies.
+func TestFurtherGrantsAllowedByBucketPolicy(t *testing.T) {
+	s3a := &S3ApiServer{policyEngine: NewBucketPolicyEngine(), iam: &IdentityAccessManagement{}}
+	for bucket, statements := range map[string]string{
+		"both": `{"Effect":"Allow","Principal":"*","Action":["s3:GetObjectVersion","s3:GetIncompleteUpload"],"Resource":"arn:aws:s3:::both/*"}`,
+		"none": `{"Effect":"Allow","Principal":"*","Action":["s3:GetObject","s3:GetObjectVersionAttributes"],"Resource":"arn:aws:s3:::none/*"}`,
+		"deny": `{"Effect":"Allow","Principal":"*","Action":"s3:*","Resource":"arn:aws:s3:::deny/*"},
+			{"Effect":"Deny","Principal":"*","Action":["s3:GetObjectVersion","s3:GetIncompleteUpload"],"Resource":"arn:aws:s3:::deny/*"}`,
+		"tags": `{"Effect":"Allow","Principal":"*","Action":["s3:GetObjectVersion"],"Resource":"arn:aws:s3:::tags/*","Condition":{"StringEquals":{"s3:ExistingObjectTag/public":"yes"}}}`,
+	} {
+		require.NoError(t, s3a.policyEngine.engine.SetBucketPolicy(bucket, `{"Version":"2012-10-17","Statement":[`+statements+`]}`))
+	}
+	bob := &Identity{Name: "bob", Account: &AccountAdmin, PrincipalArn: "arn:aws:iam::000000000000:user/bob"}
+	bounded := &Identity{Name: "bob", Account: &AccountAdmin, PrincipalArn: bob.PrincipalArn, permissionBoundary: []Action{"Write"}}
+	public := map[string][]byte{s3_constants.AmzObjectTaggingPrefix + "public": []byte("yes")}
+
+	for _, tc := range []struct {
+		name, bucket        string
+		identity            *Identity
+		entry               map[string][]byte
+		version, incomplete s3err.ErrorCode
+	}{
+		{"everyone", "both", everyone, nil, s3err.ErrNone, s3err.ErrNone},
+		{"signed", "both", bob, nil, s3err.ErrNone, s3err.ErrNone},
+		{"outside the permission boundary", "both", bounded, nil, s3err.ErrAccessDenied, s3err.ErrAccessDenied},
+		{"only the action of the route", "none", everyone, nil, s3err.ErrAccessDenied, s3err.ErrAccessDenied},
+		{"denied", "deny", everyone, nil, s3err.ErrAccessDenied, s3err.ErrAccessDenied},
+		{"no policy", "other", everyone, nil, s3err.ErrAccessDenied, s3err.ErrAccessDenied},
+		{"the tag of the object", "tags", everyone, public, s3err.ErrNone, s3err.ErrAccessDenied},
+		{"another tag", "tags", everyone, nil, s3err.ErrAccessDenied, s3err.ErrAccessDenied},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/"+tc.bucket+"/key?attributes&versionId=v1", nil)
+			req = req.WithContext(s3_constants.SetIdentityInContext(req.Context(), tc.identity))
+			assert.Equal(t, tc.version, s3a.checkVersionReadGrant(req, tc.bucket, "key", "v1", tc.entry))
+			assert.Equal(t, tc.incomplete, s3a.checkIncompleteUploadGrant(req, tc.bucket, "key", tc.entry))
+		})
+	}
+}
+
 // Presigned-URL credentials ride along on the synthesized version-read
 // request, so an s3:authType=REST-QUERY-STRING policy condition decides the
 // recheck the same way it decided the real request.
@@ -677,6 +718,16 @@ func TestCheckVersionReadGrantPreservesQueryAuth(t *testing.T) {
 	assert.Equal(t, "AK", q.Get("AWSAccessKeyId"))
 	assert.Equal(t, "v1", q.Get("versionId"))
 	assert.False(t, q.Has("attributes"))
+}
+
+// Repeated auth parameters do not crowd the version out of the synthesized query.
+func TestObjectKeyPolicyRequestKeepsVersionId(t *testing.T) {
+	r := httptest.NewRequest(http.MethodPut, "/dst/key?Expires=1"+strings.Repeat("&Expires", 9999), nil)
+	require.Len(t, r.URL.Query()["Expires"], 10000)
+	keyReq := objectKeyPolicyRequest(r, http.MethodGet, "src", "key", "v1")
+	assert.Equal(t, "1", keyReq.URL.Query().Get("Expires"))
+	assert.Equal(t, s3_constants.S3_ACTION_GET_OBJECT_VERSION,
+		ResolveS3Action(keyReq, s3_constants.ACTION_READ, "src", "key"))
 }
 
 // A Deny with a negated condition on the object's existing tag is decided on
@@ -1024,9 +1075,8 @@ func TestEvaluateBucketPolicyHandsOnObjectTags(t *testing.T) {
 	assert.Equal(t, []string{"CLEAN"}, policy_engine.RequestConditionValues(policyReq)["s3:ExistingObjectTag/ScanStatus"])
 }
 
-// A tracked request is checked again on the version it is serving, not on
-// the one that became current while it ran.
-func TestEvaluateBucketPolicyRechecksTheServedVersion(t *testing.T) {
+// A request whose object was read already is decided on that entry.
+func TestEvaluateBucketPolicyOnTheEntryRead(t *testing.T) {
 	const bucket = "scan-bucket"
 	engine := NewBucketPolicyEngine()
 	require.NoError(t, engine.engine.SetBucketPolicy(bucket, `{"Version":"2012-10-17","Statement":[{
@@ -1038,12 +1088,11 @@ func TestEvaluateBucketPolicyRechecksTheServedVersion(t *testing.T) {
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/"+bucket+"/a.txt", nil)
-	req = req.WithContext(context.WithValue(req.Context(), servedObjectEntriesKey{}, &sync.Map{}))
-	recordServedObjectEntry(req, bucket, "/a.txt", map[string][]byte{s3_constants.AmzObjectTaggingPrefix + "ScanStatus": []byte("INFECTED")})
+	req = req.WithContext(policy_engine.WithExistingObjectTags(req.Context(), map[string][]byte{s3_constants.AmzObjectTaggingPrefix + "ScanStatus": []byte("INFECTED")}))
 
 	_, allowed, evaluated, err := iam.evaluateBucketPolicy(bucket, "/a.txt", string(s3_constants.ACTION_READ), "*", req, nil)
 	require.NoError(t, err)
-	assert.True(t, evaluated && !allowed, "the served version is not tagged CLEAN")
+	assert.True(t, evaluated && !allowed, "the entry is not tagged CLEAN")
 }
 
 // The first request on a bucket whose policy is not loaded yet is decided
@@ -1087,26 +1136,6 @@ func TestColdBucketDecidesExistingObjectTagDenyOnObjectTags(t *testing.T) {
 		_, got := iam.authRequest(req, s3_constants.ACTION_READ)
 		assert.Equal(t, code, got, key)
 	}
-}
-
-// A handler changing the entry it served after the check leaves the recorded
-// tags as they were authorized.
-func TestServedObjectEntryKeepsTheTagsAuthorized(t *testing.T) {
-	req := httptest.NewRequest(http.MethodPut, "/scan-bucket/a.txt?tagging", nil)
-	req = req.WithContext(context.WithValue(req.Context(), servedObjectEntriesKey{}, &sync.Map{}))
-	extended := map[string][]byte{s3_constants.AmzObjectTaggingPrefix + "ScanStatus": []byte("CLEAN")}
-	recordServedObjectEntry(req, "scan-bucket", "/a.txt", extended)
-
-	delete(extended, s3_constants.AmzObjectTaggingPrefix+"ScanStatus")
-	extended[s3_constants.AmzObjectTaggingPrefix+"ScanStatus"] = []byte("INFECTED")
-
-	served, found := servedObjectEntry(req, "scan-bucket", "/a.txt")
-	require.True(t, found)
-	assert.Equal(t, "CLEAN", string(served[s3_constants.AmzObjectTaggingPrefix+"ScanStatus"]))
-
-	// They say nothing about another version, which DeleteObjects can name too.
-	_, found = servedObjectEntry(objectKeyPolicyRequest(req, http.MethodDelete, "scan-bucket", "a.txt", "v2"), "scan-bucket", "/a.txt")
-	assert.False(t, found)
 }
 
 // An object read without any extended attributes has no tags, so an IfExists

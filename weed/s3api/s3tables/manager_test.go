@@ -2,7 +2,9 @@ package s3tables
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -116,6 +118,7 @@ func TestManagerCreateTableBucketRejectsCustomerKeys(t *testing.T) {
 		{"customer key", map[string]interface{}{"sseType": "aws:kms", "kmsKeyArn": "arn:aws:kms:us-east-1:123456789012:key/x"}, false},
 		{"key without a type", map[string]interface{}{"kmsKeyArn": "arn:aws:kms:us-east-1:123456789012:key/x"}, false},
 		{"key on default sse", map[string]interface{}{"sseType": "AES256", "kmsKeyArn": "arn:aws:kms:us-east-1:123456789012:key/x"}, false},
+		{"another field", map[string]interface{}{"sseAlgorithm": "AES256", "note": "x"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := NewManager()
@@ -133,4 +136,33 @@ func TestManagerCreateTableBucketRejectsCustomerKeys(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A request is decoded before the caller's rights are checked.
+func TestEncryptionConfigurationLength(t *testing.T) {
+	var req CreateTableBucketRequest
+	long := `{"encryptionConfiguration":{"sseAlgorithm":"AES256","note":[` + strings.Repeat(`{"":0},`, maxEncryptionConfigurationSize/7) + `0]}}`
+	require.ErrorContains(t, json.Unmarshal([]byte(long), &req), "encryptionConfiguration is longer")
+	assert.Empty(t, req.EncryptionConfiguration)
+
+	repeated := `{"encryptionConfiguration":{"note":"x"},"encryptionConfiguration":{"sseAlgorithm":"AES256"}}`
+	require.NoError(t, json.Unmarshal([]byte(repeated), &req))
+	assert.Equal(t, EncryptionConfiguration{"sseAlgorithm": "AES256"}, req.EncryptionConfiguration)
+}
+
+func TestStoredEncryptionConfigurationKeepsKnownFields(t *testing.T) {
+	note := `"note":[` + strings.Repeat(`{"":0},`, 100_000) + `0]`
+	var record tableBucketMetadata
+	data := []byte(`{"name":"b","encryptionConfiguration":{"sseAlgorithm":"AES256",` + note + `},"format":"LANCE"}`)
+	// decoding the note takes an object for each of its members
+	allocations := testing.AllocsPerRun(1, func() {
+		record = tableBucketMetadata{}
+		require.NoError(t, json.Unmarshal(data, &record))
+	})
+	assert.Less(t, allocations, 1000.0)
+	assert.Equal(t, tableBucketMetadata{Name: "b", Format: FormatLance, EncryptionConfiguration: storedEncryption{"sseAlgorithm": "AES256"}}, record)
+
+	require.NoError(t, json.Unmarshal([]byte(`{"name":"b","encryptionConfiguration":{"sseAlgorithm":{},"kmsKeyArn":"k"},"format":"LANCE"}`), &record))
+	assert.Equal(t, storedEncryption{"kmsKeyArn": "k"}, record.EncryptionConfiguration)
+	assert.Equal(t, FormatLance, record.Format)
 }

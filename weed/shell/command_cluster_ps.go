@@ -33,6 +33,9 @@ func (c *commandClusterPs) Help() string {
 
 	cluster.ps
 
+	A shell started with -filerGroup lists the filers, brokers, S3 and vector
+	servers of that group, any other shell those of every group.
+
 `
 }
 
@@ -48,19 +51,12 @@ func (c *commandClusterPs) Do(args []string, commandEnv *CommandEnv, writer io.W
 	}
 
 	listClusterNodes := func(clientType string) ([]*master_pb.ListClusterNodesResponse_ClusterNode, error) {
-		var nodes []*master_pb.ListClusterNodesResponse_ClusterNode
-		err := commandEnv.MasterClient.WithClient(context.Background(), false, func(client master_pb.SeaweedClient) error {
-			resp, err := client.ListClusterNodes(context.Background(), &master_pb.ListClusterNodesRequest{
-				ClientType: clientType,
-				FilerGroup: *commandEnv.option.FilerGroup,
-			})
-			if err != nil {
-				return err
-			}
-			nodes = resp.ClusterNodes
-			return nil
-		})
-		return nodes, err
+		return commandEnv.listClusterNodes(context.Background(), clientType)
+	}
+	printFilerGroup := func(node *master_pb.ListClusterNodesResponse_ClusterNode) {
+		if node.FilerGroup != "" {
+			fmt.Fprintf(writer, "    filer group: %s\n", node.FilerGroup)
+		}
 	}
 
 	filerNodes, err := listClusterNodes(cluster.FilerType)
@@ -84,6 +80,7 @@ func (c *commandClusterPs) Do(args []string, commandEnv *CommandEnv, writer io.W
 		fmt.Fprintf(writer, "* message queue brokers %d\n", len(mqBrokerNodes))
 		for _, node := range mqBrokerNodes {
 			fmt.Fprintf(writer, "  * %s (%v)\n", node.Address, node.Version)
+			printFilerGroup(node)
 			if node.DataCenter != "" {
 				fmt.Fprintf(writer, "    DataCenter: %v\n", node.DataCenter)
 			}
@@ -97,6 +94,7 @@ func (c *commandClusterPs) Do(args []string, commandEnv *CommandEnv, writer io.W
 		fmt.Fprintf(writer, "* s3 servers %d\n", len(s3Nodes))
 		for _, node := range s3Nodes {
 			fmt.Fprintf(writer, "  * %s (%v)\n", node.Address, node.Version)
+			printFilerGroup(node)
 			if node.DataCenter != "" {
 				fmt.Fprintf(writer, "    DataCenter: %v\n", node.DataCenter)
 			}
@@ -110,6 +108,7 @@ func (c *commandClusterPs) Do(args []string, commandEnv *CommandEnv, writer io.W
 		fmt.Fprintf(writer, "* vector servers %d\n", len(vectorNodes))
 		for _, node := range vectorNodes {
 			fmt.Fprintf(writer, "  * %s (%v)\n", node.Address, node.Version)
+			printFilerGroup(node)
 			if node.DataCenter != "" {
 				fmt.Fprintf(writer, "    DataCenter: %v\n", node.DataCenter)
 			}
@@ -148,7 +147,7 @@ func (c *commandClusterPs) Do(args []string, commandEnv *CommandEnv, writer io.W
 			fmt.Fprintf(writer, "* filer %s metadata sync time\n", node.Address)
 			selfSignature := filerSignatures[node]
 			for peer, peerSignature := range filerSignatures {
-				if selfSignature == peerSignature {
+				if selfSignature == peerSignature || node.FilerGroup != peer.FilerGroup {
 					continue
 				}
 				if resp, err := client.KvGet(context.Background(), &filer_pb.KvGetRequest{Key: filer.GetPeerMetaOffsetKey(peerSignature)}); err == nil && len(resp.Value) == 8 {
@@ -180,13 +179,15 @@ func (c *commandClusterPs) Do(args []string, commandEnv *CommandEnv, writer io.W
 		for _, r := range dc.RackInfos {
 			fmt.Fprintf(writer, "    * rack: %s\n", r.Id)
 			for _, dn := range r.DataNodeInfos {
-				pb.WithVolumeServerClient(false, pb.NewServerAddressFromDataNode(dn), commandEnv.option.GrpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
+				if err := pb.WithVolumeServerClient(false, pb.NewServerAddressFromDataNode(dn), commandEnv.option.GrpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
 					resp, err := client.VolumeServerStatus(context.Background(), &volume_server_pb.VolumeServerStatusRequest{})
 					if err == nil {
 						fmt.Fprintf(writer, "      * %s (%v)\n", dn.Id, resp.Version)
 					}
 					return err
-				})
+				}); err != nil {
+					fmt.Fprintf(writer, "      * %s\n          failed to connect: %v\n", dn.Id, err)
+				}
 			}
 		}
 	}

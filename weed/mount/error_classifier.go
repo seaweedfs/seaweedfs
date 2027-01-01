@@ -104,6 +104,10 @@ func isRetryableFilerError(err error) bool {
 	if errors.Is(err, filer_pb.ErrPreconditionFailed) {
 		return false
 	}
+	// A write sent again would make the bucket again, without the file's data.
+	if errors.Is(err, filer_pb.ErrBucketDeleted) {
+		return false
+	}
 	// A read-only path is a verdict. It holds until the bucket is back under
 	// quota, so retrying only held close() for 7 s before the same failure.
 	if errors.Is(err, filer_pb.ErrReadOnly) {

@@ -1,7 +1,12 @@
 name: "S3 Policy Integration Tests"
 
 on:
+  # Full set only: on a pull request this runs when it has the label full-ci,
+  # and every night on master. See .github/PR_CHECKS.md.
+  schedule:
+    - cron: '59 11 * * *'
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
     paths:
       - 'weed/s3api/s3_iam_middleware.go'
       - 'weed/s3api/s3api_bucket_policy*.go'
@@ -40,6 +45,7 @@ jobs:
     name: S3 Policy Unit Tests
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     
     steps:
       - name: Check out code
@@ -84,6 +90,7 @@ jobs:
     name: S3 Policy Variables Integration Tests
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     
     steps:
       - name: Check out code
@@ -197,6 +204,7 @@ jobs:
     strategy:
       matrix:
         test-case: ["basic-policy", "contextual-policy", "advanced-policy"]
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     
     steps:
       - name: Check out code
@@ -319,6 +327,7 @@ jobs:
     name: Trusted Proxy Detection Tests
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     
     steps:
       - name: Check out code
@@ -407,6 +416,7 @@ jobs:
     name: S3 Policy Shell Integration Tests
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
 
     steps:
       - name: Check out code

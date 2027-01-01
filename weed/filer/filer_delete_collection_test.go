@@ -24,7 +24,10 @@ import (
 // consider itself connected, and records every CollectionDelete it is asked for.
 type collectionDeleteMaster struct {
 	master_pb.UnimplementedSeaweedServer
-	calls chan collectionDeleteCall
+	calls       chan collectionDeleteCall
+	collections []string
+	listErr     error
+	onDelete    func()
 }
 
 type collectionDeleteCall struct {
@@ -51,8 +54,19 @@ func (m *collectionDeleteMaster) CollectionDelete(ctx context.Context, req *mast
 	if deadline, ok := ctx.Deadline(); ok {
 		call.budget = time.Until(deadline)
 	}
+	if m.onDelete != nil {
+		m.onDelete()
+	}
 	m.calls <- call
 	return &master_pb.CollectionDeleteResponse{}, nil
+}
+
+func (m *collectionDeleteMaster) CollectionList(context.Context, *master_pb.CollectionListRequest) (*master_pb.CollectionListResponse, error) {
+	resp := &master_pb.CollectionListResponse{}
+	for _, name := range m.collections {
+		resp.Collections = append(resp.Collections, &master_pb.Collection{Name: name})
+	}
+	return resp, m.listErr
 }
 
 // hookedStore is the stub store with one extra seam: a callback that runs once
@@ -61,6 +75,23 @@ func (m *collectionDeleteMaster) CollectionDelete(ctx context.Context, req *mast
 type hookedStore struct {
 	*stubFilerStore
 	onDeleteEntry func(util.FullPath)
+	onInsertEntry func(util.FullPath)
+	listErr       error
+}
+
+func (s *hookedStore) InsertEntry(ctx context.Context, entry *Entry) error {
+	err := s.stubFilerStore.InsertEntry(ctx, entry)
+	if err == nil && s.onInsertEntry != nil {
+		s.onInsertEntry(entry.FullPath)
+	}
+	return err
+}
+
+func (s *hookedStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, prefix string, eachEntryFunc ListEachEntryFunc) (string, error) {
+	if s.listErr != nil {
+		return "", s.listErr
+	}
+	return s.stubFilerStore.ListDirectoryPrefixedEntries(ctx, dirPath, startFileName, includeStartFile, limit, prefix, eachEntryFunc)
 }
 
 func (s *hookedStore) DeleteEntry(ctx context.Context, p util.FullPath) error {
@@ -258,7 +289,7 @@ func TestDeleteBucketKeepsDefaultMetaLogCollection(t *testing.T) {
 	f, store, master := newFilerWithFakeMaster(t)
 	f.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{
 		LocationPrefix: "/buckets/a",
-		Collection:     defaultMetaLogCollection,
+		Collection:     DefaultMetaLogCollection,
 	})
 	seedBucket(t, store, util.FullPath("/buckets/a"))
 

@@ -58,14 +58,14 @@ func (s3a *S3ApiServer) GetPartHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if isMultipartUploadEntry(uploadEntry) {
-		s3a.getOpenUploadPart(w, r, bucket, object, uploadID, partNumber)
+		s3a.getOpenUploadPart(w, r, bucket, object, uploadID, partNumber, uploadEntry)
 		return
 	}
 	s3a.getCompletedUploadPart(w, r, bucket, object, uploadID, partNumber)
 }
 
-func (s3a *S3ApiServer) getOpenUploadPart(w http.ResponseWriter, r *http.Request, bucket, object, uploadID string, partNumber int) {
-	if errCode := s3a.checkIncompleteUploadGrant(r, bucket, object); errCode != s3err.ErrNone {
+func (s3a *S3ApiServer) getOpenUploadPart(w http.ResponseWriter, r *http.Request, bucket, object, uploadID string, partNumber int, uploadEntry *filer_pb.Entry) {
+	if errCode := s3a.checkIncompleteUploadGrant(r, bucket, object, uploadEntry.Extended); errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
@@ -113,16 +113,28 @@ func (s3a *S3ApiServer) getCompletedUploadPart(w http.ResponseWriter, r *http.Re
 	}
 
 	versionId := string(entry.Extended[s3_constants.ExtVersionIdKey])
-	var errCode s3err.ErrorCode
-	if versionId != "" {
+	if versionId == "" {
+		// An object from before versioning is the null version, current or not.
+		versioned, err := s3a.isVersioningConfigured(bucket)
+		if err != nil {
+			glog.Errorf("GetPart %s/%s upload %s versioning: %v", bucket, object, uploadID, err)
+			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+			return
+		}
+		if versioned {
+			versionId = "null"
+		}
+	}
+	errCode := s3a.recheckPolicyWithObjectEntry(r, bucket, object, string(s3_constants.ACTION_READ), entry.Extended, "GetPartHandler")
+	if errCode == s3err.ErrNone && versionId != "" {
 		errCode = s3a.checkVersionReadGrant(r, bucket, object, versionId, entry.Extended)
-	} else {
-		errCode = s3a.recheckPolicyWithObjectEntry(r, bucket, object, string(s3_constants.ACTION_READ), entry.Extended, "GetPartHandler")
 	}
 	if errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
+	// The request names an upload, and with it the version it became.
+	recordServedObjectEntry(r, bucket, object, s3_constants.ACTION_READ, entry.Extended)
 
 	sseType := s3a.detectPrimarySSEType(entry)
 	if sseType == s3_constants.SSETypeC {
@@ -219,13 +231,15 @@ func (s3a *S3ApiServer) latestPartAttempt(bucket, object, uploadID string, partN
 
 // checkIncompleteUploadGrant enforces s3:GetIncompleteUpload, which AWS
 // requires on top of the read grant before a part of an open upload is served.
-func (s3a *S3ApiServer) checkIncompleteUploadGrant(r *http.Request, bucket, object string) s3err.ErrorCode {
-	if identity, ok := s3_constants.GetIdentityFromContext(r).(*Identity); ok && identity != nil {
-		if errCode := s3a.iam.VerifyActionPermission(r, identity, s3_constants.ACTION_GET_INCOMPLETE_UPLOAD, bucket, object); errCode != s3err.ErrNone {
-			return errCode
-		}
+// Conditions on tags are decided on those of the upload, for both grants.
+func (s3a *S3ApiServer) checkIncompleteUploadGrant(r *http.Request, bucket, object string, upload map[string][]byte) s3err.ErrorCode {
+	if errCode := s3a.recheckPolicyWithObjectEntry(r, bucket, object, string(s3_constants.ACTION_READ), upload, "GetPartHandler"); errCode != s3err.ErrNone {
+		return errCode
 	}
-	return s3a.recheckPolicyWithObjectEntry(r, bucket, object, s3_constants.ACTION_GET_INCOMPLETE_UPLOAD, nil, "GetPartHandler")
+	if errCode := s3a.checkFurtherGrant(r, bucket, object, s3_constants.ACTION_GET_INCOMPLETE_UPLOAD, upload); errCode != s3err.ErrNone {
+		return errCode
+	}
+	return s3a.recheckPolicyWithObjectEntry(r, bucket, object, s3_constants.ACTION_GET_INCOMPLETE_UPLOAD, upload, "GetPartHandler")
 }
 
 // partRangeWriter answers a read of a completed upload's part the way GetPart

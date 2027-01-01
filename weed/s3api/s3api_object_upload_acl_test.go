@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -63,6 +64,9 @@ func TestPutObjectUploadACL(t *testing.T) {
 		{name: "custom owner read retains full control", grantHeader: s3_constants.AmzAclRead, grant: `id="upload-writer"`, grantees: []string{writer}, status: 200},
 		{name: "custom dynamic writer keeps full control", grantHeader: s3_constants.AmzAclRead, grant: `id="bucket-owner"`, unregisteredWriter: true, status: 200},
 		{name: "unknown grantee", grantHeader: s3_constants.AmzAclRead, grant: `id="unknown"`, status: 400, errorCode: "InvalidRequest"},
+		{name: "most grants with the owner's", grantHeader: s3_constants.AmzAclRead, grant: strings.Repeat(`id="bucket-owner",`, maxAclGrants-2) + `id="bucket-owner"`, grantees: slices.Repeat([]string{bucketOwner}, maxAclGrants-1), status: 200},
+		{name: "too many grants with the owner's", grantHeader: s3_constants.AmzAclRead, grant: strings.Repeat(`id="bucket-owner",`, maxAclGrants-1) + `id="bucket-owner"`, status: 400, errorCode: "MalformedACLError"},
+		{name: "too many grants", grantHeader: s3_constants.AmzAclRead, grant: strings.Repeat(`id="bucket-owner",`, maxAclGrants) + `id="bucket-owner"`, status: 400, errorCode: "MalformedACLError"},
 		{name: "unknown canned acl", acl: "invalid", status: 400, errorCode: "InvalidRequest"},
 		{name: "conflicting acl headers", acl: "public-read", grantHeader: s3_constants.AmzAclRead, grant: `id="bucket-owner"`, status: 400, errorCode: "InvalidRequest"},
 		{name: "bucket owner read", acl: "bucket-owner-read", status: 200},
@@ -391,7 +395,7 @@ func TestPutObjectUploadACL(t *testing.T) {
 			}
 			s3a.bucketConfigCache.Set(bucket, bucketConfig)
 			s3a.bucketRegistry = NewBucketRegistry(s3a)
-			s3a.bucketRegistry.LoadBucketMetadata(bucketEntry)
+			s3a.bucketRegistry.setMetadataCache(buildBucketMetadata(s3a.iam, bucketEntry))
 			if tt.versioning == s3_constants.VersioningEnabled {
 				filer.entries["/buckets/"+bucket+"/"+key+s3_constants.VersionsFolder] = &filer_pb.Entry{Name: "image.png.versions", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}
 			}
@@ -695,12 +699,19 @@ func TestPutObjectACLPolicyScope(t *testing.T) {
 		{name: "copy", method: http.MethodPut, object: "key", action: s3_constants.ACTION_WRITE, copy: true, wantACL: "public-read"},
 		{name: "copy acl authorization", method: http.MethodPut, object: "key", action: s3_constants.ACTION_WRITE_ACP, copy: true, wantACL: "public-read"},
 		{name: "repeated copy source", method: http.MethodPut, object: "key", action: s3_constants.ACTION_WRITE, repeatedCopy: true, wantACL: "public-read"},
+		{name: "multipart creation", method: http.MethodPost, object: "key", subresource: "uploads=", action: s3_constants.ACTION_WRITE, wantACL: "public-read"},
+		{name: "multipart creation acl authorization", method: http.MethodPost, object: "key", subresource: "uploads=", action: s3_constants.ACTION_WRITE_ACP, wantACL: "public-read"},
+		{name: "multipart completion", method: http.MethodPost, object: "key", subresource: "uploadId=upload", action: s3_constants.ACTION_WRITE},
 		{name: "multipart part copy", method: http.MethodPut, object: "key", subresource: "uploadId=upload&partNumber=1", action: s3_constants.ACTION_WRITE, copy: true},
 		{name: "multipart part", method: http.MethodPut, object: "key", subresource: "uploadId=upload&partNumber=1", action: s3_constants.ACTION_WRITE},
 		{name: "multipart leading zero", method: http.MethodPut, object: "key", subresource: "uploadId=upload&partNumber=01", action: s3_constants.ACTION_WRITE},
 		{name: "upload id only", method: http.MethodPut, object: "key", subresource: "uploadId=upload", action: s3_constants.ACTION_WRITE, wantACL: "public-read"},
 		{name: "invalid part number", method: http.MethodPut, object: "key", subresource: "uploadId=upload&partNumber=abc", action: s3_constants.ACTION_WRITE, wantACL: "public-read"},
-		{name: "standalone acl", method: http.MethodPut, object: "key", subresource: "acl=", action: s3_constants.ACTION_WRITE_ACP},
+		{name: "standalone acl", method: http.MethodPut, object: "key", subresource: "acl=", action: s3_constants.ACTION_WRITE_ACP, wantACL: "public-read"},
+		{name: "standalone acl, checked again with the tags of the object", method: http.MethodPut, object: "key", subresource: "acl=", action: s3_constants.S3_ACTION_PUT_OBJECT_ACL, wantACL: "public-read"},
+		{name: "standalone acl of a version", method: http.MethodPut, object: "key", subresource: "acl=&versionId=v", action: s3_constants.ACTION_WRITE_ACP, wantACL: "public-read"},
+		{name: "standalone acl of a bucket", method: http.MethodPut, subresource: "acl=", action: s3_constants.ACTION_WRITE_ACP, wantACL: "public-read"},
+		{name: "reading an acl", method: http.MethodGet, object: "key", subresource: "acl=", action: s3_constants.ACTION_READ_ACP},
 		{name: "tagging", method: http.MethodPut, object: "key", subresource: "tagging=", action: s3_constants.ACTION_WRITE},
 		{name: "retention", method: http.MethodPut, object: "key", subresource: "retention=", action: s3_constants.ACTION_WRITE},
 		{name: "other service", method: http.MethodPut, object: "key", action: "iam:CreateUser"},

@@ -25,12 +25,12 @@ use crate::storage::disk_location::{is_read_only_mount, mark_read_only};
 use crate::storage::disk_queue::{self, DiskQueue};
 use crate::storage::idx;
 use crate::storage::io::{FileHead, read_exact_at};
-use crate::storage::io_error::{IoErrorTracker, StreakMark};
+use crate::storage::io_error::{IoErrorTracker, StreakMark, is_full_disk, is_storage_io_error};
 use crate::storage::needle::crc::CRC;
 use crate::storage::needle::needle::{self, Needle, NeedleError, get_actual_size};
 use crate::storage::needle_map::sorted_file::SortedFileNeedleMap;
 use crate::storage::needle_map::{
-    CompactNeedleMap, NeedleMap, NeedleMapKind, NeedleValue, RedbNeedleMap,
+    CompactNeedleMap, NeedleMap, NeedleMapKind, NeedleValue, RedbNeedleMap, is_redb_without_room,
 };
 use crate::storage::page_cache::{self, ReadCacheDropper, WriteCacheDropper};
 use crate::storage::super_block::{ReplicaPlacement, SUPER_BLOCK_SIZE, SuperBlock};
@@ -77,6 +77,10 @@ pub enum VolumeError {
     #[error("volume is unavailable: {0}")]
     Unavailable(String),
 
+    /// A needle that `repair_needle` leaves as it is. Mirrors Go's ErrNotRepaired.
+    #[error("not repaired: {0}")]
+    NotRepaired(String),
+
     #[error("volume {0} is being replaced by a copy")]
     BeingReplaced(VolumeId),
 
@@ -92,6 +96,9 @@ pub enum VolumeError {
 
     #[error("volume not initialized")]
     NotInitialized,
+
+    #[error("volume {0} has no index until it is loaded again")]
+    NoIndex(VolumeId),
 
     #[error("needle error: {0}")]
     Needle(#[from] NeedleError),
@@ -879,9 +886,18 @@ struct VolumeScrub {
     dat_size: u64,
 }
 
+/// A needle whose record a scrub found to be damaged. Mirrors Go's DamagedNeedle.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DamagedNeedle {
+    pub id: NeedleId,
+    pub size: Size,
+    offset: Offset,
+}
+
 impl VolumeScrub {
-    fn run(&self) -> (u64, Vec<String>) {
+    fn run(&self) -> (u64, Vec<String>, Vec<DamagedNeedle>) {
         let (version, dat_size) = (self.version, self.dat_size);
+        let mut damaged = Vec::new();
         let mut idx_file = FileHead::new(&self.idx_file, self.idx_file_size as u64);
 
         // Full scrub also runs the index structural check.
@@ -906,8 +922,14 @@ impl VolumeScrub {
                 let on_disk_size = Size(size.raw() as i32);
                 // compute the actual size of the needle in disk, including needle header, body and alignment padding.
                 total_read += get_actual_size(on_disk_size, version);
+                let this = DamagedNeedle {
+                    id: needle_id,
+                    size,
+                    offset,
+                };
                 let actual_offset = offset.to_actual_offset();
                 if actual_offset < 0 || actual_offset as u64 >= dat_size {
+                    damaged.push(this);
                     broken.push(format!(
                         "needle {} offset {} out of range (dat_size={})",
                         needle_id.0, actual_offset, dat_size
@@ -936,6 +958,7 @@ impl VolumeScrub {
                     get_actual_size(on_disk_size, version) as u64,
                 );
                 if let Err(e) = read {
+                    damaged.push(this);
                     broken.push(format!(
                         "failed to read needle {} on volume {}: {}",
                         needle_id.0, self.volume_id.0, e
@@ -945,6 +968,7 @@ impl VolumeScrub {
                     // still reads clean while every live-needle lookup on this
                     // replica keeps finding the index key here. (Go parity:
                     // the check covers live needles too, not just tombstones.)
+                    damaged.push(this);
                     broken.push(format!(
                         "index key {} does not match needle's Id {} on volume {}",
                         needle_id.0, n.id.0, self.volume_id.0
@@ -971,7 +995,7 @@ impl VolumeScrub {
             ));
         }
 
-        (count, broken)
+        (count, broken, damaged)
     }
 }
 
@@ -1806,7 +1830,7 @@ impl CompactionJob {
             }
             Ok::<(), std::convert::Infallible>(())
         });
-        entries.sort_by_key(|(_, offset, _)| *offset);
+        entries.sort_by_key(|(_, offset, _)| offset.to_actual_offset());
         Ok((entries, live))
     }
 }
@@ -2274,6 +2298,8 @@ pub(crate) struct VolumeIo {
     fail_idx_sync_for_test: bool,
     #[cfg(test)]
     fail_truncate_for_test: bool,
+    #[cfg(test)]
+    fail_redb_load_for_test: bool,
     /// Needle ids whose .dat append fails with a media error.
     #[cfg(test)]
     fail_append_for_test: HashSet<NeedleId>,
@@ -2284,6 +2310,15 @@ pub(crate) struct VolumeIo {
     keep_last_modified_ts_on_load: bool,
     last_compact_index_offset: u64,
     last_compact_revision: u16,
+}
+
+impl VolumeIo {
+    /// Takes in that a needle was written and indexed.
+    fn note_write(&mut self, id: NeedleId, append_at_ns: u64) {
+        self.last_write_append_at_ns = append_at_ns;
+        self.last_write_needle_key = id;
+        self.last_write_deleted = false;
+    }
 }
 
 /// How long a write may take before heartbeats report its disk as stalled, for
@@ -2635,6 +2670,8 @@ impl Volume {
                 #[cfg(test)]
                 fail_truncate_for_test: false,
                 #[cfg(test)]
+                fail_redb_load_for_test: false,
+                #[cfg(test)]
                 fail_append_for_test: HashSet::new(),
                 last_append_at_ns: 0,
                 last_write_append_at_ns: 0,
@@ -2705,6 +2742,8 @@ impl Volume {
                 fail_idx_sync_for_test: false,
                 #[cfg(test)]
                 fail_truncate_for_test: false,
+                #[cfg(test)]
+                fail_redb_load_for_test: false,
                 #[cfg(test)]
                 fail_append_for_test: HashSet::new(),
                 last_append_at_ns: 0,
@@ -3215,11 +3254,18 @@ impl Volume {
         Ok(())
     }
 
-    fn nm_or_not_found<'a>(&self, io: &'a VolumeIo) -> Result<&'a NeedleMap, VolumeError> {
-        io.nm.as_ref().ok_or_else(|| {
-            tracing::warn!(volume_id = self.id.0, "needle map not loaded");
+    fn loaded_nm<'a>(&self, io: &'a VolumeIo) -> Result<&'a NeedleMap, VolumeError> {
+        io.nm.as_ref().ok_or_else(|| self.no_index_error())
+    }
+
+    /// The answer of a volume without an index. A closed volume is gone from this
+    /// server, while one that failed to load still has its files.
+    fn no_index_error(&self) -> VolumeError {
+        if self.is_closed() {
             VolumeError::NotFound
-        })
+        } else {
+            VolumeError::NoIndex(self.id)
+        }
     }
 
     /// `nm.get`, with an I/O error of the index counted for the volume like
@@ -3252,7 +3298,32 @@ impl Volume {
         if self.use_sorted_index() {
             self.load_index_sorted_file(io, &idx_path)?;
         } else if use_redb {
-            self.load_index_redb(io, &idx_path)?;
+            match self.load_index_redb(io, &idx_path) {
+                // A vacuum has swapped the files by now, and the .idx has every row.
+                // The next vacuum or load builds the database again.
+                Err(e) if self.is_compacting() => {
+                    tracing::error!(
+                        "volume {}: indexing {} in memory, as its vacuumed index failed: {}",
+                        self.id.0,
+                        idx_path,
+                        e
+                    );
+                    let rdb_path = self.file_name(".rdb");
+                    if let Err(e) = ignore_not_found(fs::remove_file(&rdb_path)) {
+                        warn!("remove {}: {}", rdb_path, e);
+                    }
+                    self.load_index_inmemory(io, &idx_path)?;
+                }
+                Err(VolumeError::Io(e)) if is_redb_without_room(&e) => {
+                    warn!(
+                        volume_id = self.id.0,
+                        error = %e,
+                        "no room for the index database; keeping this volume's index in memory"
+                    );
+                    self.load_index_inmemory(io, &idx_path)?;
+                }
+                result => result?,
+            }
         } else {
             self.load_index_inmemory(io, &idx_path)?;
         }
@@ -3387,6 +3458,10 @@ impl Volume {
 
     /// Load index using disk-backed RedbNeedleMap.
     fn load_index_redb(&self, io: &mut VolumeIo, idx_path: &str) -> Result<(), VolumeError> {
+        #[cfg(test)]
+        if io.fail_redb_load_for_test {
+            return Err(VolumeError::Io(media_error_for_test()));
+        }
         // The redb database file is stored alongside the volume files
         let rdb_path = self.file_name(".rdb");
         // One redb database per volume: keep its page cache small, or the
@@ -3686,6 +3761,8 @@ impl Volume {
                 sb.version = version;
                 sb.to_bytes()
             };
+            // version() prefers the .vif version, which a leftover .vif sets
+            self.volume_info.write().unwrap().version = version.0 as u32;
             dat_file.seek(SeekFrom::Start(0))?;
             dat_file.write_all(&bytes)?;
             dat_file.sync_all()?;
@@ -3719,7 +3796,7 @@ impl Volume {
             return Err(e);
         }
         let io = self.io.read().unwrap();
-        let nm = self.nm_or_not_found(&io)?;
+        let nm = self.loaded_nm(&io)?;
         let nv = self.lookup(nm, n.id)?.ok_or(VolumeError::NotFound)?;
 
         if nv.offset.is_zero() {
@@ -3743,8 +3820,9 @@ impl Volume {
         }
 
         // With `must_meta_only`, read the header and trailer first. If the
-        // needle is compressed or is a chunk manifest, the caller needs its
-        // data, so read the payload as well.
+        // needle is a chunk manifest, the caller needs its data, so read the
+        // payload as well. A compressed needle is no exception: only a delete
+        // sets `must_meta_only`, and of the data it needs only a manifest's.
         //
         // A version 1 needle has no data size field and no metadata after its
         // data, so the metadata reader would treat the whole payload as
@@ -3758,7 +3836,7 @@ impl Volume {
         } else {
             Ok(())
         };
-        if read.is_ok() && meta_first && !n.is_compressed() && !n.is_chunk_manifest() {
+        if read.is_ok() && meta_first && !n.is_chunk_manifest() {
             read_option.is_meta_only = true;
         }
         if read.is_ok() && !read_option.is_meta_only {
@@ -3788,9 +3866,7 @@ impl Volume {
             return Err(e);
         }
         let io = self.io.read().unwrap();
-        let Some(nm) = io.nm.as_ref() else {
-            return Ok(None);
-        };
+        let nm = self.loaded_nm(&io)?;
         Ok(self
             .lookup(nm, id)?
             .filter(|nv| !nv.offset.is_zero())
@@ -3813,7 +3889,7 @@ impl Volume {
         }
         let io = self.io.read().unwrap();
         let nv = self
-            .lookup(self.nm_or_not_found(&io)?, id)?
+            .lookup(self.loaded_nm(&io)?, id)?
             .filter(|nv| !nv.offset.is_zero())
             .ok_or(VolumeError::NotFound)?;
         let mut size = nv.size;
@@ -4073,7 +4149,7 @@ impl Volume {
             return Err(e);
         }
         let io = self.io.read().unwrap();
-        let nm = self.nm_or_not_found(&io)?;
+        let nm = self.loaded_nm(&io)?;
         let nv = self.lookup(nm, id)?.ok_or(VolumeError::NotFound)?;
 
         if nv.offset.is_zero() {
@@ -4193,10 +4269,11 @@ impl Volume {
     /// sync and one .idx sync per run of distinct needle ids that holds a
     /// durable write, instead of two per durable needle. Nothing in such a
     /// run is published before its sync, so a failed sync takes the whole
-    /// run back off the .dat and fails every entry. A durable entry that
-    /// fails to index stops the volume taking writes, and the entries after
-    /// it in the run are refused read only. A repeated id starts a new run,
-    /// so its dedup and cookie checks see the earlier write.
+    /// run back off the .dat and fails every entry. An entry without room in
+    /// the index is taken back with the entries after it in the run, a durable
+    /// one that fails to index otherwise stops the volume taking writes, and
+    /// those are refused. A repeated id starts a new run, so its dedup and
+    /// cookie checks see the earlier write.
     pub fn write_needles_grouped(
         &self,
         writes: &mut [(Needle, bool)],
@@ -4306,29 +4383,27 @@ impl Volume {
         {
             let _guard = self.data_file_access_control.write_lock();
             let mut io = self.io.write().unwrap();
+            // The time of the last append before each entry, for take_back.
+            let mut before = io.last_append_at_ns;
             io.last_append_at_ns = last_append_at_ns;
-            for ((n, _), r) in run.iter().zip(&staged) {
-                if matches!(r, Ok(Some(_))) && n.append_at_ns > io.last_write_append_at_ns {
-                    io.last_write_append_at_ns = n.append_at_ns;
-                    io.last_write_needle_key = n.id;
-                    io.last_write_deleted = false;
-                }
-            }
 
-            // A durable entry that fails to publish stops the volume taking
-            // writes, so the entries after it are refused the way a lone
-            // write would be.
-            let mut refused = false;
+            // An entry that fails to publish for a full disk is taken back
+            // with those after it. Another failure of a durable one stops the
+            // volume taking writes. So the entries after it are refused the
+            // way a lone write would be.
+            let mut refused: Option<VolumeError> = None;
+            let mut may_take_back = true;
             for (i, ((n, fsync), r)) in run.iter().zip(staged.iter_mut()).enumerate() {
-                if refused {
-                    *r = Err(self
-                        .check_writable()
-                        .err()
-                        .unwrap_or(VolumeError::ReadOnly(self.id)));
+                if let Some(e) = &refused {
+                    *r = Err(self.check_writable().err().unwrap_or_else(|| run_error(e)));
                 } else if let Ok(Some(offset)) = *r {
-                    if let Err(e) = self.publish_write(&mut io, n, offset, *fsync) {
+                    let back_to = may_take_back.then_some(before);
+                    before = n.append_at_ns;
+                    if let Err(e) = self.publish_write(&mut io, n, offset, back_to, *fsync) {
+                        if *fsync || matches!(&e, VolumeError::Io(e) if is_full_disk(e)) {
+                            refused = Some(run_error(&e));
+                        }
                         *r = Err(e);
-                        refused = *fsync;
                     } else if let Err(e) = self.drop_cancelled_write(
                         &mut io,
                         pending.get(i).and_then(Option::as_ref),
@@ -4336,6 +4411,9 @@ impl Volume {
                         &(offset, n.size, false),
                     ) {
                         took_back |= matches!(e, VolumeError::Deleted);
+                        // Its tombstone is behind the records of the run, so
+                        // those stay.
+                        may_take_back = false;
                         *r = Err(e);
                     }
                 }
@@ -4361,16 +4439,16 @@ impl Volume {
             .iter()
             .zip(&staged)
             .filter(|(_, r)| matches!(r, Ok(Some(_))))
-            .map(|((n, _), _)| n.last_modified)
+            .map(|((n, _), _)| n.append_at_ns)
             .max();
         let last = staged.iter().rposition(|r| matches!(r, Ok(Some(_))));
-        if let (Some(last_modified), Some(last)) = (written, last) {
+        if let (Some(append_at_ns), Some(last)) = (written, last) {
             // Sent one at a time, the last write to land would have cleared
             // the streak of the appends before it, and the ones after it
             // would have failed on top of that.
             let _guard = self.data_file_access_control.write_lock();
             let mut io = self.io.write().unwrap();
-            self.finish_write(&mut io, last_modified, sync, marks[last]);
+            self.finish_write(&mut io, append_at_ns, sync, marks[last]);
         }
 
         run.iter()
@@ -4539,18 +4617,16 @@ impl Volume {
             return Err(VolumeError::Io(e));
         }
 
+        let before = io.last_append_at_ns;
         io.last_append_at_ns = n.append_at_ns;
-        io.last_write_append_at_ns = n.append_at_ns;
-        io.last_write_needle_key = n.id;
-        io.last_write_deleted = false;
 
-        self.publish_write(io, n, offset, fsync)?;
+        self.publish_write(io, n, offset, Some(before), fsync)?;
 
         if fsync {
             self.flush_idx(io)?;
         }
 
-        self.finish_write(io, n.last_modified, fsync, self.io_errors.mark());
+        self.finish_write(io, n.append_at_ns, fsync, self.io_errors.mark());
 
         // Return Size(n.DataSize) as the logical size, matching Go's doWriteRequest
         Ok((offset, Size(n.data_size as i32), false))
@@ -4561,7 +4637,7 @@ impl Volume {
     /// matches the stored copy and there is nothing to append.
     fn prepare_write(
         &self,
-        io: &VolumeIo,
+        io: &mut VolumeIo,
         n: &mut Needle,
         check_cookie: bool,
         pending: Option<&PendingWrite>,
@@ -4582,8 +4658,11 @@ impl Volume {
             n.checksum = crate::storage::needle::crc::CRC::new(&n.data);
         }
 
-        let indexed = match io.nm.as_ref() {
-            Some(nm) => self.lookup(nm, n.id),
+        let indexed = match io.nm.as_mut() {
+            Some(nm) => {
+                nm.retry_use_memory()?;
+                self.lookup(nm, n.id)
+            }
             None => Ok(None),
         };
         // The comparison the write made before the locks, if it still
@@ -4688,12 +4767,54 @@ impl Volume {
         }
     }
 
-    /// Index an appended needle. `fsync` means its record is already down.
+    /// Cut the record at `offset`, and those after it, off the .dat again
+    /// after there was no room for its row in the index: a map then fails with
+    /// `is_full_disk` and has nothing of the row. No reader has resolved them,
+    /// so the volume goes on as after an append that found no room in the
+    /// .dat. `before` is the time of the last append before it, or None if the
+    /// record has to stay: then the volume stops taking writes, as when it
+    /// cannot be cut off. False for that, and for any other error. Mirrors
+    /// Go's takeBack.
+    fn take_back(
+        &self,
+        io: &mut VolumeIo,
+        offset: u64,
+        before: Option<u64>,
+        index_error: &io::Error,
+    ) -> bool {
+        if !is_full_disk(index_error) {
+            return false;
+        }
+        if let Some(before) = before {
+            // A delete has no record in a tiered volume.
+            let cut = if self.has_remote_file() {
+                Ok(())
+            } else {
+                self.truncate_dat(io, offset)
+            };
+            match cut {
+                Ok(()) => {
+                    io.last_append_at_ns = before;
+                    return true;
+                }
+                Err(e) => error!(
+                    volume_id = self.id.0,
+                    "failed to truncate the .dat back to {}: {}", offset, e
+                ),
+            }
+        }
+        self.set_no_write_flag(NO_WRITE_OR_DELETE, true);
+        false
+    }
+
+    /// Index an appended needle. `fsync` means its record is already down,
+    /// `before` is as in take_back.
     fn publish_write(
         &self,
         io: &mut VolumeIo,
         n: &Needle,
         offset: u64,
+        before: Option<u64>,
         fsync: bool,
     ) -> Result<(), VolumeError> {
         // Update needle map (uses n.size = full body size, matching Go's nm.Put)
@@ -4728,6 +4849,9 @@ impl Volume {
             };
             if let Err(e) = indexed {
                 self.check_read_only_disk(&e);
+                if self.take_back(io, offset, before, &e) {
+                    return Err(VolumeError::Io(e));
+                }
                 if fsync {
                     // The record is already down but nothing indexes it, the
                     // same state a failed .idx flush leaves behind, so it gets
@@ -4744,7 +4868,15 @@ impl Volume {
                 return Err(VolumeError::Io(e));
             }
         }
+        io.note_write(n.id, n.append_at_ns);
         Ok(())
+    }
+
+    /// Moves the clock the whole volume expires by. It takes the append time, as
+    /// a needle's last_modified is whatever the uploader sent.
+    fn advance_last_modified(&self, append_at_ns: u64) {
+        self.last_modified_ts_seconds
+            .fetch_max(append_at_ns / 1_000_000_000, Ordering::Relaxed);
     }
 
     /// The bookkeeping after a write is fully down. `landed_at` is the point
@@ -4753,14 +4885,11 @@ impl Volume {
     fn finish_write(
         &self,
         io: &mut VolumeIo,
-        last_modified: u64,
+        append_at_ns: u64,
         idx_synced: bool,
         landed_at: StreakMark,
     ) {
-        if self.last_modified_ts_seconds.load(Ordering::Relaxed) < last_modified {
-            self.last_modified_ts_seconds
-                .store(last_modified, Ordering::Relaxed);
-        }
+        self.advance_last_modified(append_at_ns);
 
         let checkpoint_ok = self.maybe_checkpoint_index(io, idx_synced);
 
@@ -4966,6 +5095,7 @@ impl Volume {
                     )
                     .is_ok()
                     && !old.has_ttl()
+                    && old.id == n.id
                     && old.cookie == n.cookie
                     && old.checksum == n.checksum
                     && old.data == n.data
@@ -4983,6 +5113,7 @@ impl Volume {
         io: &mut VolumeIo,
         n: &mut Needle,
     ) -> Result<(u64, Size, i64), VolumeError> {
+        self.loaded_nm(io)?;
         let version = self.version();
         needle::check_needle_record_size(n, version)
             .map_err(|e| VolumeError::Io(io::Error::new(io::ErrorKind::InvalidInput, e)))?;
@@ -5120,7 +5251,8 @@ impl Volume {
             cookie: n.cookie,
             ..Needle::default()
         };
-        self.do_delete_request(io, &mut tombstone)?;
+        // The delete was answered already, so the tombstone stays in any case.
+        self.do_delete_request(io, &mut tombstone, false)?;
         Err(VolumeError::Deleted)
     }
 
@@ -5141,7 +5273,7 @@ impl Volume {
             let mut io = self.io.write().unwrap();
             self.check_deletable()?;
             if !fsync {
-                return self.do_delete_request(&mut io, n);
+                return self.do_delete_request(&mut io, n, true);
             }
             self.append_delete_request(&mut io, n)?
         };
@@ -5160,7 +5292,7 @@ impl Volume {
         if let Some((offset, _)) = staged {
             let _guard = self.data_file_access_control.write_lock();
             let mut io = self.io.write().unwrap();
-            self.publish_delete_request(&mut io, n, offset)?;
+            self.publish_delete_request(&mut io, n, offset, true)?;
         }
         self.flush_idx(&self.io.read().unwrap())?;
         let Some((_, size)) = staged else {
@@ -5190,11 +5322,16 @@ impl Volume {
         Ok(())
     }
 
-    fn do_delete_request(&self, io: &mut VolumeIo, n: &mut Needle) -> Result<Size, VolumeError> {
+    fn do_delete_request(
+        &self,
+        io: &mut VolumeIo,
+        n: &mut Needle,
+        may_take_back: bool,
+    ) -> Result<Size, VolumeError> {
         let Some((offset, size)) = self.append_delete_request(io, n)? else {
             return Ok(Size(0));
         };
-        self.publish_delete_request(io, n, offset)?;
+        self.publish_delete_request(io, n, offset, may_take_back)?;
         let checkpoint_ok = self.maybe_checkpoint_index(io, false);
 
         // Clear the EIO streak after a successful delete (tombstone append +
@@ -5213,26 +5350,16 @@ impl Volume {
         io: &mut VolumeIo,
         n: &mut Needle,
     ) -> Result<Option<(u64, Size)>, VolumeError> {
-        let (found, size, _stored_offset) = if let Some(nm) = &io.nm {
-            // Propagate: acknowledging the delete as a no-op because the index
-            // could not be read would drop the tombstone on the floor while the
-            // caller believes the needle is gone.
-            if let Some(nv) = self.lookup(nm, n.id)? {
-                if !nv.size.is_deleted() {
-                    (true, nv.size, nv.offset)
-                } else {
-                    (false, Size(0), Offset::default())
-                }
-            } else {
-                (false, Size(0), Offset::default())
-            }
-        } else {
-            return Ok(None);
-        };
-
-        if !found {
-            return Ok(None);
+        if let Some(nm) = &mut io.nm {
+            nm.retry_use_memory()?;
         }
+        // Propagate: acknowledging the delete as a no-op because the index
+        // could not be read would drop the tombstone on the floor while the
+        // caller believes the needle is gone.
+        let size = match self.lookup(self.loaded_nm(io)?, n.id)? {
+            Some(nv) if !nv.size.is_deleted() => nv.size,
+            _ => return Ok(None),
+        };
 
         // Write tombstone: append needle with empty data
         n.data = vec![];
@@ -5249,12 +5376,16 @@ impl Volume {
         Ok(Some((offset, size)))
     }
 
+    /// Drop the needle from the map. Without `may_take_back` the tombstone has
+    /// to stay if it cannot be indexed.
     fn publish_delete_request(
         &self,
         io: &mut VolumeIo,
         n: &Needle,
         offset: u64,
+        may_take_back: bool,
     ) -> Result<(), VolumeError> {
+        let before = may_take_back.then_some(io.last_append_at_ns);
         io.last_append_at_ns = n.append_at_ns;
 
         // Update index
@@ -5262,6 +5393,9 @@ impl Volume {
             && let Err(e) = nm.delete(n.id, Offset::from_actual_offset(offset as i64))
         {
             self.check_read_only_disk(&e);
+            if self.take_back(io, offset, before, &e) {
+                return Err(VolumeError::Io(e));
+            }
             // The tombstone is down but may not be indexed. Stop taking writes
             // rather than append past it.
             self.set_no_write_flag(NO_WRITE_OR_DELETE, true);
@@ -6017,12 +6151,18 @@ impl Volume {
     /// the .dat size against the needles it indexes. Mirrors Go's Volume.Scrub.
     /// Returns (rows_walked, broken_needles).
     pub fn scrub(&self) -> Result<(u64, Vec<String>), VolumeError> {
+        let (count, broken, _) = self.scrub_needles()?;
+        Ok((count, broken))
+    }
+
+    /// `scrub` that also returns the needles whose records are damaged.
+    pub fn scrub_needles(&self) -> Result<(u64, Vec<String>, Vec<DamagedNeedle>), VolumeError> {
         let sync_guard = self.data_file_sync_lock.lock().unwrap();
         // declared before the scrub, so that its files are closed before the lease ends
         let mut guard = Some(self.data_file_access_control.read_lock());
         let scrub = match self.open_scrub()? {
             Ok(scrub) => scrub,
-            Err(msgs) => return Ok((0, msgs)),
+            Err(msgs) => return Ok((0, msgs, Vec::new())),
         };
         drop(sync_guard);
         // the object of a volume on a remote tier goes with its download
@@ -6030,6 +6170,23 @@ impl Volume {
             drop(guard.take());
         }
         Ok(scrub.run())
+    }
+
+    /// Whether a read of the needle gets the damaged record: it was neither deleted
+    /// nor written again since. An error means that this is not known. Mirrors Go's
+    /// Volume.ReadsRecordOf.
+    pub fn reads_record_of(&self, damaged: &DamagedNeedle) -> Result<bool, VolumeError> {
+        let _guard = self.data_file_access_control.read_lock();
+        if let Some(e) = self.unavailable_error() {
+            return Err(e);
+        }
+        let io = self.io.read().unwrap();
+        let Some(nm) = io.nm.as_ref() else {
+            return Ok(false);
+        };
+        Ok(self.lookup(nm, damaged.id)?.is_some_and(|nv| {
+            !nv.size.is_deleted() && nv.offset == damaged.offset && nv.size == damaged.size
+        }))
     }
 
     /// For a caller that holds the sync lock, without which the .dat can have a
@@ -6116,7 +6273,7 @@ impl Volume {
     ) -> Result<bool, VolumeError> {
         self.check_plan_source(plan)?;
         let io = self.io.read().unwrap();
-        let nv = self.lookup(self.nm_or_not_found(&io)?, key)?;
+        let nv = self.lookup(self.loaded_nm(&io)?, key)?;
         Ok(nv.is_some_and(|nv| {
             !nv.size.is_deleted() && nv.offset.to_actual_offset() == offset as i64
         }))
@@ -6148,6 +6305,7 @@ impl Volume {
         let _guard = self.data_file_access_control.write_lock();
         let mut io = self.io.write().unwrap();
         if let Some(ref mut nm) = io.nm {
+            nm.retry_use_memory()?;
             nm.put(key, offset, size).map_err(VolumeError::Io)?;
         }
         self.maybe_checkpoint_index(&mut io, false);
@@ -7080,6 +7238,85 @@ impl Volume {
         needle_blob: &[u8],
         size: Size,
     ) -> Result<(), VolumeError> {
+        self.append_needle_blob(needle_id, needle_blob, size, false)
+    }
+
+    /// Write the record that another replica has of a needle, if the one of this volume
+    /// is damaged. It leaves a needle alone that was deleted or written again
+    /// meanwhile, and one of which the replica may have another version. Mirrors Go's
+    /// Volume.RepairNeedle.
+    pub fn repair_needle(
+        &self,
+        needle_id: NeedleId,
+        needle_blob: &[u8],
+        size: Size,
+    ) -> Result<(), VolumeError> {
+        self.append_needle_blob(needle_id, needle_blob, size, true)
+    }
+
+    /// For a caller that holds the locks of a write.
+    fn check_repair(
+        &self,
+        io: &VolumeIo,
+        needle_id: NeedleId,
+        needle_blob: &[u8],
+        size: Size,
+        found: Option<NeedleValue>,
+    ) -> Result<(), VolumeError> {
+        let refused = |why: &str| Err(VolumeError::NotRepaired(why.to_string()));
+        let nv = match found {
+            Some(nv) if !nv.size.is_deleted() => nv,
+            _ => return refused("it was deleted"),
+        };
+        if nv.size != size {
+            return refused("it was written again");
+        }
+        let (offset, version) = (nv.offset.to_actual_offset(), self.version());
+        let (mut intact, mut damaged) = (Needle::default(), Needle::default());
+        if let Err(e) = intact.read_bytes(needle_blob, offset, size, version) {
+            return refused(&format!("the other record is damaged, too: {e}"));
+        }
+        // The time of the write counts for the TTL, so the needle would come back.
+        if needle_expired(&intact) {
+            return refused("its TTL has passed");
+        }
+        let record = match self.read_needle_blob_unlocked(io, offset, size) {
+            Err(VolumeError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                return refused(
+                    "the volume ends before its record, so nothing tells which version it was",
+                );
+            }
+            Err(VolumeError::Io(e)) if is_storage_io_error(&e) => {
+                return refused(&format!(
+                    "its record cannot be read, so nothing tells which version it was: {e}"
+                ));
+            }
+            record => record?,
+        };
+        let read = damaged.read_bytes(&record, offset, size, version);
+        if read.is_ok() && damaged.id == needle_id {
+            return refused("it is not damaged");
+        }
+        // It is the same needle if the cookie is, and the data or the checksum of it.
+        let at = NEEDLE_HEADER_SIZE + size.0 as usize;
+        let checksum = record[at..at + NEEDLE_CHECKSUM_SIZE].try_into().unwrap();
+        let checksum = u32::from_be_bytes(checksum);
+        let same = checksum == intact.checksum.0
+            || checksum == intact.checksum.legacy_value()
+            || damaged.data == intact.data;
+        if damaged.cookie != intact.cookie || !same {
+            return refused("the other record may be another version of it");
+        }
+        Ok(())
+    }
+
+    fn append_needle_blob(
+        &self,
+        needle_id: NeedleId,
+        needle_blob: &[u8],
+        size: Size,
+        repair: bool,
+    ) -> Result<(), VolumeError> {
         let _sync_guard = self.data_file_sync_lock.lock().unwrap();
         let _writing = self.begin_writing();
         let _guard = self.data_file_access_control.write_lock();
@@ -7145,8 +7382,13 @@ impl Volume {
 
         // Dedup check: if the same needle already exists with matching content, skip the write.
         // Matches Go's WriteNeedleBlob which reads existing needle and compares cookie+checksum+data.
-        if let Some(nm) = &io.nm
-            && let Some(nv) = self.lookup(nm, needle_id)?
+        if let Some(nm) = &mut io.nm {
+            nm.retry_use_memory()?;
+        }
+        let found = self.lookup(self.loaded_nm(&io)?, needle_id)?;
+        if repair {
+            self.check_repair(&io, needle_id, needle_blob, size, found)?;
+        } else if let Some(nv) = found
             && nv.size == size
         {
             let version = self.version();
@@ -7170,6 +7412,7 @@ impl Volume {
                     .is_ok()
                     && !old_needle.has_ttl()
                     && !new_needle.has_ttl()
+                    && old_needle.id == new_needle.id
                     && old_needle.cookie == new_needle.cookie
                     && old_needle.checksum == new_needle.checksum
                     && old_needle.data == new_needle.data
@@ -7231,17 +7474,20 @@ impl Volume {
         let landed_at = self.io_errors.mark();
 
         // Update lastAppendAtNs (matches Go L352: v.lastAppendAtNs = appendAtNs)
+        let before = io.last_append_at_ns;
         io.last_append_at_ns = append_at_ns;
-        io.last_write_append_at_ns = append_at_ns;
-        io.last_write_needle_key = needle_id;
-        io.last_write_deleted = false;
 
         // Update needle map index
         let offset = Offset::from_actual_offset(dat_size);
-        if let Some(ref mut nm) = io.nm {
-            nm.put(needle_id, offset, size)
-                .inspect_err(|e| self.check_read_only_disk(e))?;
+        if let Some(ref mut nm) = io.nm
+            && let Err(e) = nm.put(needle_id, offset, size)
+        {
+            self.check_read_only_disk(&e);
+            self.take_back(&mut io, dat_size as u64, Some(before), &e);
+            return Err(VolumeError::Io(e));
         }
+        io.note_write(needle_id, append_at_ns);
+        self.advance_last_modified(append_at_ns);
         if self.maybe_checkpoint_index(&mut io, false) {
             self.io_errors.record_success_at(landed_at);
         }
@@ -9101,6 +9347,7 @@ pub(crate) fn media_error_for_test() -> io::Error {
 mod tests {
     use super::*;
     use crate::storage::needle::crc::CRC;
+    use crate::storage::needle_map::test_support::RedbDisk;
     use tempfile::TempDir;
 
     fn spawn_fake_s3_server(body: Vec<u8>) -> (String, tokio::sync::oneshot::Sender<()>) {
@@ -10724,9 +10971,10 @@ mod tests {
     }
 
     /// With `must_meta_only` set, the payload is skipped whatever the needle's
-    /// size. This is the option a delete uses. A chunk manifest is the
-    /// exception: its data is still read, because a delete needs it to find
-    /// the chunks.
+    /// size and whether it is compressed. This is the option a delete uses. A
+    /// chunk manifest is the exception: its data is still read, because a
+    /// delete needs it to find the chunks. Mirrors Go's
+    /// TestReadNeedleMustMetaOnly.
     #[test]
     fn test_read_needle_must_meta_only() {
         let tmp = TempDir::new().unwrap();
@@ -10789,6 +11037,50 @@ mod tests {
         let n = read(2, &mut read_option);
         assert!(!read_option.is_meta_only);
         assert_eq!(n.data, b"{}");
+
+        // A compressed needle is no exception: a delete needs none of its data
+        // either. One whose data is damaged can be deleted, and a vacuum then
+        // leaves it out.
+        let mut compressed = Needle {
+            id: NeedleId(3),
+            cookie: Cookie(0x5678),
+            data: data.clone(),
+            data_size: data.len() as u32,
+            ..Needle::default()
+        };
+        compressed.set_is_compressed();
+        v.write_needle(&mut compressed, true, false).unwrap();
+        let offset = {
+            let io = v.io.read().unwrap();
+            let nv = io.nm.as_ref().unwrap().get(NeedleId(3)).unwrap();
+            nv.expect("the needle is in the index")
+                .offset
+                .to_actual_offset()
+        };
+        let mut dat = OpenOptions::new()
+            .write(true)
+            .open(v.file_name(".dat"))
+            .unwrap();
+        dat.seek(SeekFrom::Start(
+            offset as u64 + (NEEDLE_HEADER_SIZE + DATA_SIZE_SIZE) as u64,
+        ))
+        .unwrap();
+        dat.write_all(&[!data[0]]).unwrap();
+        v.sync_to_disk().unwrap();
+
+        let mut read_option = meta_only();
+        let mut n = read(3, &mut read_option);
+        assert!(read_option.is_meta_only);
+        assert!(n.is_compressed());
+        assert_eq!(n.cookie, Cookie(0x5678));
+        v.delete_needle(&mut n, false).unwrap();
+        vacuum(&v);
+        let mut n = Needle {
+            id: NeedleId(3),
+            ..Needle::default()
+        };
+        let err = v.read_needle(&mut n).unwrap_err();
+        assert!(matches!(err, VolumeError::NotFound), "{err}");
     }
 
     /// A version 1 needle is a header, the data and a checksum: it has no data
@@ -11342,7 +11634,8 @@ mod tests {
         let dat_len_before = dat_len(&v);
         let last_append_before = v.io.read().unwrap().last_append_at_ns;
         let last_write_append_before = v.io.read().unwrap().last_write_append_at_ns;
-        let last_modified_before = v.last_modified_ts();
+        let last_modified_before = v.last_modified_ts() - 1000;
+        v.set_last_modified_ts_for_test(last_modified_before);
         let file_count_before = v.file_count();
 
         let mut writes = vec![
@@ -11350,9 +11643,6 @@ mod tests {
             (batch_needle(2, 0xbb, b"durable"), true),
             (batch_needle(3, 0xcc, b"lazy"), false),
         ];
-        for (n, _) in writes.iter_mut() {
-            n.last_modified = last_modified_before + 1000;
-        }
         v.fail_next_fsync_for_test(true);
         let results = v.write_needles_grouped(&mut writes);
         v.fail_next_fsync_for_test(false);
@@ -11623,6 +11913,544 @@ mod tests {
             }
             self.file.set_len(len)
         }
+    }
+
+    /// An .idx writer on a disk that takes `room` more rows and half of the
+    /// next one. The next `failed_trims` trims fail.
+    struct FullDiskIdxWriter {
+        file: File,
+        room: usize,
+        failed_trims: usize,
+    }
+
+    impl Write for FullDiskIdxWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.room == 0 {
+                self.file.write_all(&buf[..buf.len() / 2])?;
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            self.room -= 1;
+            self.file.write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.file.flush()
+        }
+    }
+
+    impl Seek for FullDiskIdxWriter {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.file.seek(pos)
+        }
+    }
+
+    impl crate::storage::needle_map::IdxFileWriter for FullDiskIdxWriter {
+        fn sync_all(&self) -> io::Result<()> {
+            self.file.sync_all()
+        }
+
+        fn truncate_to(&mut self, len: u64) -> io::Result<()> {
+            if self.failed_trims > 0 {
+                self.failed_trims -= 1;
+                return Err(io::Error::other("injected trim failure"));
+            }
+            self.file.set_len(len)
+        }
+    }
+
+    /// Lets the disk of the index take `room` more rows.
+    fn set_index_room(v: &Volume, room: usize) {
+        set_index_disk(v, room, 0);
+    }
+
+    fn set_index_disk(v: &Volume, room: usize, failed_trims: usize) {
+        let file = OpenOptions::new()
+            .write(true)
+            .open(v.file_name(".idx"))
+            .unwrap();
+        let mut io = v.io.write().unwrap();
+        let nm = io.nm.as_mut().unwrap();
+        let idx_len = nm.index_file_size();
+        nm.set_idx_file(
+            Box::new(FullDiskIdxWriter {
+                file,
+                room,
+                failed_trims,
+            }),
+            idx_len,
+        );
+    }
+
+    /// Needles 1, 2, ... read as `want`, an empty one is not there.
+    fn assert_contents(v: &Volume, want: &[&str], when: &str) {
+        for (i, data) in want.iter().enumerate() {
+            let mut n = batch_needle(i as u64 + 1, 0, b"");
+            let read = v.read_needle(&mut n).is_ok();
+            assert_eq!(read, !data.is_empty(), "needle {} {when}", i + 1);
+            assert_eq!(n.data, data.as_bytes(), "needle {} {when}", i + 1);
+        }
+    }
+
+    fn is_disk_full_error<T>(r: &Result<T, VolumeError>) -> bool {
+        matches!(r, Err(VolumeError::Io(e)) if is_full_disk(e))
+    }
+
+    /// What finds no room in the index fails and leaves nothing behind in the
+    /// .dat. It works once there is room, without a restart. Mirrors Go's
+    /// TestVolumeGoesOnAfterAFullIndexDisk.
+    #[test]
+    fn test_volume_goes_on_after_a_full_index_disk() {
+        type Change = fn(&Volume) -> Result<(), VolumeError>;
+        fn write(v: &Volume, id: u64, fsync: bool) -> Result<(), VolumeError> {
+            v.write_needle(&mut batch_needle(id, 7, b"new"), true, fsync)
+                .map(|_| ())
+        }
+        fn delete(v: &Volume, fsync: bool) -> Result<(), VolumeError> {
+            v.delete_needle(&mut batch_needle(1, 7, b""), fsync)
+                .map(|_| ())
+        }
+        let changes: [(&str, Change, [&str; 3]); 7] = [
+            ("write", |v| write(v, 3, false), ["one", "two", "new"]),
+            ("durable write", |v| write(v, 3, true), ["one", "two", "new"]),
+            (
+                "durable write in a run",
+                |v| {
+                    v.write_needles_grouped(&mut [(batch_needle(3, 7, b"new"), true)])
+                        .remove(0)
+                        .map(|_| ())
+                },
+                ["one", "two", "new"],
+            ),
+            ("overwrite", |v| write(v, 1, false), ["new", "two", ""]),
+            (
+                "copy from a replica",
+                |v| {
+                    let mut n = batch_needle(3, 7, b"new");
+                    let blob = n.write_bytes(v.version());
+                    v.write_needle_blob_and_index(n.id, &blob, n.size)
+                },
+                ["one", "two", "new"],
+            ),
+            ("delete", |v| delete(v, false), ["", "two", ""]),
+            ("durable delete", |v| delete(v, true), ["", "two", ""]),
+        ];
+        for (name, change, want) in changes {
+            let tmp = TempDir::new().unwrap();
+            let dir = tmp.path().to_str().unwrap();
+            let v = make_test_volume(dir);
+            for (id, data) in [(1, b"one"), (2, b"two")] {
+                v.write_needle(&mut batch_needle(id, 7, data), true, false)
+                    .unwrap();
+            }
+            let size = dat_len(&v);
+            let appended = v.io.read().unwrap().last_append_at_ns;
+
+            set_index_room(&v, 0);
+            assert!(is_disk_full_error(&change(&v)), "{name}");
+            assert_eq!(dat_len(&v), size, "{name}: size of the .dat");
+            assert_eq!(v.io.read().unwrap().last_append_at_ns, appended, "{name}");
+            assert_contents(&v, &["one", "two", ""], name);
+
+            set_index_room(&v, 9);
+            change(&v).unwrap_or_else(|e| panic!("{name} with room again: {e}"));
+            assert_contents(&v, &want, name);
+            drop(v);
+            let v = make_test_volume(dir);
+            assert!(!v.is_read_only(), "{name}");
+            assert_contents(&v, &want, name);
+        }
+    }
+
+    fn redb_volume(dir: &str) -> Result<Volume, VolumeError> {
+        let spec = VolumeSpec::default();
+        Volume::new(dir, dir, VolumeId(1), NeedleMapKind::Redb, &spec)
+    }
+
+    fn write_all(v: &Volume, needles: &[(u64, &[u8])]) {
+        for (id, data) in needles {
+            v.write_needle(&mut batch_needle(*id, 7, data), true, false)
+                .unwrap();
+        }
+    }
+
+    fn delete(v: &Volume, id: u64) {
+        v.delete_needle(&mut batch_needle(id, 7, b""), false)
+            .unwrap();
+    }
+
+    /// The counters are those of a load into memory, and the needles read as `want`.
+    fn assert_index(v: &Volume, in_memory: bool, want: &[&str]) {
+        assert_contents(v, want, if in_memory { "in memory" } else { "in redb" });
+        assert!(!v.is_read_only());
+        assert_eq!(Path::new(&v.file_name(".rdb")).exists(), !in_memory);
+        let io = v.io.read().unwrap();
+        let nm = io.nm.as_ref().unwrap();
+        assert_eq!(matches!(nm, NeedleMap::InMemory(_)), in_memory);
+        let mut idx = File::open(v.file_name(".idx")).unwrap();
+        let loaded = CompactNeedleMap::load_from_idx(&mut idx, v.version()).unwrap();
+        assert_eq!(nm.file_count(), loaded.file_count());
+        assert_eq!(nm.content_size(), loaded.content_size());
+        assert_eq!(nm.deleted_count(), loaded.deleted_count());
+        assert_eq!(nm.deleted_size(), loaded.deleted_size());
+        assert_eq!(nm.max_file_key(), loaded.max_file_key());
+        assert_eq!(nm.index_file_size(), loaded.index_file_size());
+    }
+
+    fn assert_deleted_two(v: &Volume) {
+        let mut n = batch_needle(2, 7, b"");
+        v.read_needle_opt(&mut n, true).unwrap();
+        assert_eq!(n.data, b"two");
+    }
+
+    /// redb refuses everything after a write that failed. The .idx still takes its rows,
+    /// so the volume goes on, and the next load builds the database again. Mirrors Go's
+    /// TestLevelDbIndexWithoutRoomGoesOnInMemory.
+    #[test]
+    fn test_redb_index_without_room_goes_on_in_memory() {
+        type Change = fn(&Volume);
+        let changes: [(Change, [&str; 4]); 3] = [
+            (|v| delete(v, 1), ["", "", "three", ""]),
+            (
+                |v| write_all(v, &[(4, b"four")]),
+                ["one", "", "three", "four"],
+            ),
+            (
+                |v| {
+                    let mut io = v.io.write().unwrap();
+                    io.nm.as_mut().unwrap().checkpoint(true).unwrap();
+                },
+                ["one", "", "three", ""],
+            ),
+        ];
+        for (change, want) in changes {
+            for kind in [io::ErrorKind::StorageFull, io::ErrorKind::QuotaExceeded] {
+                let tmp = TempDir::new().unwrap();
+                let dir = tmp.path().to_str().unwrap();
+                let disk = RedbDisk::new();
+                let v = redb_volume(dir).unwrap();
+                write_all(&v, &[(1, b"one"), (2, b"two"), (3, b"three")]);
+                delete(&v, 2);
+                assert_index(&v, false, &["one", "", "three", ""]);
+
+                disk.fail(kind);
+                change(&v);
+                assert_index(&v, true, &want);
+                assert_deleted_two(&v);
+                write_all(&v, &[(1, b"new"), (4, b"new")]);
+                delete(&v, 3);
+                assert_index(&v, true, &["new", "", "", "new"]);
+
+                disk.fail(None);
+                write_all(&v, &[(5, b"five")]);
+                assert_index(&v, true, &["new", "", "", "new", "five"]);
+                drop(v);
+                let v = redb_volume(dir).unwrap();
+                assert_index(&v, false, &["new", "", "", "new", "five"]);
+            }
+        }
+    }
+
+    /// Mirrors Go's TestLevelDbIndexLoadsInMemoryWithoutRoom.
+    #[test]
+    fn test_redb_index_loads_in_memory_without_room() {
+        for keep_rdb in [true, false] {
+            let tmp = TempDir::new().unwrap();
+            let dir = tmp.path().to_str().unwrap();
+            let disk = RedbDisk::new();
+            let v = redb_volume(dir).unwrap();
+            write_all(&v, &[(1, b"one"), (2, b"two"), (3, b"three")]);
+            delete(&v, 2);
+            let rdb = v.file_name(".rdb");
+            drop(v);
+            if !keep_rdb {
+                fs::remove_file(rdb).unwrap();
+            }
+
+            disk.fail(io::ErrorKind::StorageFull);
+            let v = redb_volume(dir).unwrap();
+            assert_index(&v, true, &["one", "", "three", ""]);
+            assert_deleted_two(&v);
+            write_all(&v, &[(4, b"four")]);
+            delete(&v, 1);
+            assert_index(&v, true, &["", "", "three", "four"]);
+            drop(v);
+
+            disk.fail(None);
+            let v = redb_volume(dir).unwrap();
+            assert_index(&v, false, &["", "", "three", "four"]);
+        }
+    }
+
+    /// Without room for its row in the .idx either, a write fails and leaves nothing behind.
+    #[test]
+    fn test_redb_index_and_idx_without_room() {
+        let tmp = TempDir::new().unwrap();
+        let disk = RedbDisk::new();
+        let v = redb_volume(tmp.path().to_str().unwrap()).unwrap();
+        write_all(&v, &[(1, b"one")]);
+        let size = dat_len(&v);
+        set_index_room(&v, 1);
+        disk.fail(io::ErrorKind::StorageFull);
+        let r = v.write_needle(&mut batch_needle(2, 7, b"two"), true, false);
+        assert!(is_disk_full_error(&r));
+        assert_eq!(dat_len(&v), size);
+        assert_index(&v, true, &["one", ""]);
+
+        set_index_room(&v, 9);
+        write_all(&v, &[(2, b"two")]);
+        assert_index(&v, true, &["one", "two"]);
+    }
+
+    fn write_or_delete(v: &Volume, write: bool) -> Result<(), VolumeError> {
+        if write {
+            v.write_needle(&mut batch_needle(3, 7, b"three"), true, false)
+                .map(|_| ())
+        } else {
+            v.delete_needle(&mut batch_needle(1, 7, b""), false)
+                .map(|_| ())
+        }
+    }
+
+    /// The row of the write without room stays in the .idx while trims fail. Nothing lands
+    /// behind it, and the volume goes on once it is gone.
+    #[test]
+    fn test_redb_index_without_room_and_failed_trims() {
+        for failed_trims in 1..=3 {
+            for write in [true, false] {
+                let tmp = TempDir::new().unwrap();
+                let dir = tmp.path().to_str().unwrap();
+                let disk = RedbDisk::new();
+                let v = redb_volume(dir).unwrap();
+                write_all(&v, &[(1, b"one"), (2, b"two")]);
+                let idx_len = v.index_file_size();
+                set_index_disk(&v, 9, failed_trims);
+                disk.fail(io::ErrorKind::StorageFull);
+
+                // Each of these tries a trim, the first one two.
+                for _ in 1..failed_trims {
+                    let r = v.write_needle(&mut batch_needle(3, 7, b"lost"), true, false);
+                    assert!(r.is_err() && !is_disk_full_error(&r));
+                    assert_contents(&v, &["one", "two", ""], "with a torn row");
+                    let on_disk = fs::metadata(v.file_name(".idx")).unwrap().len();
+                    assert_eq!(on_disk, idx_len + NEEDLE_MAP_ENTRY_SIZE as u64);
+                }
+                write_or_delete(&v, write).unwrap();
+                let want = if write {
+                    ["one", "two", "three"]
+                } else {
+                    ["", "two", ""]
+                };
+                assert_index(&v, true, &want);
+                drop(v);
+                disk.fail(None);
+                assert_index(&redb_volume(dir).unwrap(), false, &want);
+            }
+        }
+    }
+
+    /// A move to memory that failed comes again with the next write or delete.
+    #[test]
+    fn test_redb_index_without_room_moves_to_memory_later() {
+        for checkpoint in [true, false] {
+            for write in [true, false] {
+                let tmp = TempDir::new().unwrap();
+                let dir = tmp.path().to_str().unwrap();
+                let disk = RedbDisk::new();
+                let v = redb_volume(dir).unwrap();
+                write_all(&v, &[(1, b"one"), (2, b"two")]);
+                let (idx, hidden) = (v.file_name(".idx"), v.file_name(".hidden"));
+                fs::rename(&idx, &hidden).unwrap();
+                disk.fail(io::ErrorKind::StorageFull);
+                if checkpoint {
+                    let mut io = v.io.write().unwrap();
+                    io.nm.as_mut().unwrap().checkpoint(true).unwrap_err();
+                } else {
+                    v.write_needle(&mut batch_needle(3, 7, b"lost"), true, false)
+                        .unwrap_err();
+                }
+                let size = dat_len(&v);
+                write_or_delete(&v, write).unwrap_err();
+                assert_eq!(dat_len(&v), size);
+                assert!(!v.is_read_only());
+
+                fs::rename(&hidden, &idx).unwrap();
+                write_or_delete(&v, write).unwrap();
+                let want = if write {
+                    ["one", "two", "three"]
+                } else {
+                    ["", "two", ""]
+                };
+                assert_index(&v, true, &want);
+                drop(v);
+                disk.fail(None);
+                assert_index(&redb_volume(dir).unwrap(), false, &want);
+            }
+        }
+    }
+
+    /// Any other failure of the database is one of the volume.
+    #[test]
+    fn test_redb_index_on_a_broken_disk() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let disk = RedbDisk::new();
+        let v = redb_volume(dir).unwrap();
+        write_all(&v, &[(1, b"one")]);
+        disk.fail(io::ErrorKind::PermissionDenied);
+        let r = v.write_needle(&mut batch_needle(2, 7, b"two"), true, false);
+        assert!(r.is_err() && !is_disk_full_error(&r));
+        drop(v);
+        assert!(redb_volume(dir).is_err());
+    }
+
+    /// In a run, the entries before the one without room are done, and those
+    /// after it fail with it. Mirrors Go's TestBatchThatFillsTheIndexDisk.
+    #[test]
+    fn test_grouped_writes_that_fill_the_index_disk() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        for fsync in [true, false] {
+            let v = make_test_volume(dir);
+            let first = if fsync { 1 } else { 4 };
+            let mut writes: Vec<_> = (first..first + 3)
+                .map(|id| (batch_needle(id, 7, b"some data"), fsync))
+                .collect();
+            // one durable write makes the run a synced one
+            writes[0].1 = true;
+            set_index_room(&v, 1);
+            let results = v.write_needles_grouped(&mut writes);
+            assert!(results[0].is_ok());
+            assert!(is_disk_full_error(&results[1]));
+            assert!(is_disk_full_error(&results[2]));
+            assert!(!v.is_read_only());
+            set_index_room(&v, 9);
+            for r in v.write_needles_grouped(&mut writes) {
+                r.unwrap();
+            }
+        }
+        let v = make_test_volume(dir);
+        assert!(!v.is_read_only());
+        assert_contents(&v, &["some data"; 6], "at the end");
+    }
+
+    /// A delete that came before the write was done is answered already. Its
+    /// tombstone stays, for the next load to index it, and the volume stops.
+    /// Mirrors Go's TestCancelledWriteFillsTheIndexDisk.
+    #[test]
+    fn test_cancelled_write_fills_the_index_disk() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let v = make_test_volume(dir);
+        let n = pending_needle(1, b"one");
+        let pending = v.track_pending_write(&n);
+        let (id, cookie) = (n.id, n.cookie);
+        *v.on_flush_dat_for_test.lock().unwrap() = Some(Box::new(move |v: &Volume| {
+            v.cancel_pending_writes(id, cookie);
+        }));
+        set_index_room(&v, 1);
+        let results = v.write_pending_needles(&mut [(n, true)], &[Some(pending)]);
+        assert!(is_disk_full_error(&results[0]));
+        assert!(v.is_no_write_or_delete());
+        drop(v);
+
+        let v = make_test_volume(dir);
+        let mut got = pending_needle(1, b"");
+        assert!(v.read_needle(&mut got).is_err() || got.data.is_empty());
+    }
+
+    /// The tombstone of a write cancelled in a run is behind the records of
+    /// that, and its row must not outlive it. So a later entry without room
+    /// does not cut anything off. Mirrors Go's
+    /// TestBatchWithACancelledWriteFillsTheIndexDisk.
+    #[test]
+    fn test_run_with_a_cancelled_write_fills_the_index_disk() {
+        for room in [2, 1] {
+            let tmp = TempDir::new().unwrap();
+            let dir = tmp.path().to_str().unwrap();
+            let v = make_test_volume(dir);
+            let n = pending_needle(1, b"one");
+            let pending = v.track_pending_write(&n);
+            let (id, cookie) = (n.id, n.cookie);
+            *v.on_flush_dat_for_test.lock().unwrap() = Some(Box::new(move |v: &Volume| {
+                v.cancel_pending_writes(id, cookie);
+            }));
+            set_index_room(&v, room);
+            let results = v.write_pending_needles(
+                &mut [(n, true), (pending_needle(2, b"two"), false)],
+                &[Some(pending)],
+            );
+            if room == 2 {
+                assert!(matches!(results[0], Err(VolumeError::Deleted)));
+            } else {
+                assert!(is_disk_full_error(&results[0]));
+            }
+            assert!(results[1].is_err());
+            assert!(v.is_no_write_or_delete());
+            drop(v);
+
+            let v = make_test_volume(dir);
+            assert!(!v.is_read_only());
+            let mut got = pending_needle(1, b"");
+            assert!(v.read_needle(&mut got).is_err() || got.data.is_empty());
+        }
+    }
+
+    /// A record that cannot be cut off again, or a row that cannot be trimmed,
+    /// stops the volume. Mirrors Go's TestFullIndexDiskWhenTheRecordStays.
+    #[test]
+    fn test_full_index_disk_when_something_stays() {
+        type Change = fn(&Volume) -> Result<(), VolumeError>;
+        let changes: [Change; 3] = [
+            |v| {
+                v.write_needle(&mut batch_needle(2, 7, b"two"), true, false)
+                    .map(|_| ())
+            },
+            |v| {
+                v.delete_needle(&mut batch_needle(1, 7, b""), false)
+                    .map(|_| ())
+            },
+            |v| {
+                let mut n = batch_needle(2, 7, b"two");
+                let blob = n.write_bytes(v.version());
+                v.write_needle_blob_and_index(n.id, &blob, n.size)
+            },
+        ];
+        for change in changes {
+            let tmp = TempDir::new().unwrap();
+            let v = make_test_volume(tmp.path().to_str().unwrap());
+            v.write_needle(&mut batch_needle(1, 7, b"one"), true, false)
+                .unwrap();
+            v.io.write().unwrap().fail_truncate_for_test = true;
+            set_index_room(&v, 0);
+            assert!(is_disk_full_error(&change(&v)));
+            assert!(v.is_no_write_or_delete());
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let v = make_test_volume(tmp.path().to_str().unwrap());
+        set_index_disk(&v, 0, usize::MAX);
+        let written = v.write_needle(&mut batch_needle(1, 7, b"one"), true, true);
+        assert!(written.is_err() && !is_disk_full_error(&written));
+        assert!(v.is_no_write_or_delete());
+    }
+
+    /// A delete in a tiered volume has no record, so nothing is cut off.
+    #[test]
+    fn test_delete_in_a_tiered_volume_on_a_full_index_disk() {
+        let tmp = TempDir::new().unwrap();
+        let v = make_test_volume(tmp.path().to_str().unwrap());
+        v.write_needle(&mut batch_needle(1, 7, b"one"), true, false)
+            .unwrap();
+        v.io.write().unwrap().fail_truncate_for_test = true;
+        v.volume_info
+            .write()
+            .unwrap()
+            .files
+            .push(Default::default());
+        set_index_room(&v, 0);
+        let deleted = v.delete_needle(&mut batch_needle(1, 7, b""), false);
+        assert!(is_disk_full_error(&deleted));
+        assert!(!v.is_no_write_or_delete());
     }
 
     /// A durable entry whose index update fails stops the volume taking
@@ -13162,9 +13990,9 @@ mod tests {
         );
     }
 
-    // A write's client supplied modified time can lie ahead of or behind when
-    // it was appended; the commit keeps the server-side write watermark the
-    // recovery scan would recompute.
+    // The clock can have drifted ahead of or behind when the last write was
+    // appended; the commit keeps the server-side write watermark the recovery
+    // scan would recompute.
     #[test]
     fn test_ttl_clock_at_commit_uses_append_time() {
         let tmp = TempDir::new().unwrap();
@@ -13183,17 +14011,56 @@ mod tests {
             cookie: Cookie(1),
             data,
             data_size: 4,
-            last_modified: future,
             ..Needle::default()
         };
         v.write_needle(&mut n, true, false).unwrap();
-        assert!(v.last_modified_ts() >= future);
+        v.set_last_modified_ts_for_test(future);
         let append_watermark_sec = v.io.read().unwrap().last_write_append_at_ns / 1_000_000_000;
 
         v.compact_by_index(0, 0, |_| true).unwrap();
         v.commit_compact().unwrap();
 
         assert_eq!(v.last_modified_ts(), append_watermark_sec);
+    }
+
+    // The expiry of a volume counts from when its last needle was appended,
+    // not from the modified time that came with the upload.
+    #[test]
+    fn test_ttl_clock_ignores_client_modified_time() {
+        let ttl = crate::storage::needle::ttl::TTL::read("1y").unwrap();
+        for fsync in [false, true] {
+            for last_modified in [1, u64::MAX] {
+                let tmp = TempDir::new().unwrap();
+                let v = make_ttl_volume(tmp.path().to_str().unwrap(), ttl);
+                let mut writes = vec![(batch_needle(1, 0xaa, b"data"), fsync)];
+                writes[0].0.last_modified = last_modified;
+                assert!(v.write_needles_grouped(&mut writes)[0].is_ok());
+
+                let append_at_sec = writes[0].0.append_at_ns / 1_000_000_000;
+                assert_eq!(v.expire_at_sec(), append_at_sec + ttl.to_seconds());
+            }
+        }
+    }
+
+    // volume.merge fills a new volume with copied needles only.
+    #[test]
+    fn test_ttl_clock_follows_copied_needles() {
+        let ttl = crate::storage::needle::ttl::TTL::read("5m").unwrap();
+        let (source_dir, target_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let source = make_ttl_volume(source_dir.path().to_str().unwrap(), ttl);
+        let target = make_ttl_volume(target_dir.path().to_str().unwrap(), ttl);
+        let mut n = batch_needle(1, 0xaa, b"data");
+        let (offset, _, _) = source.write_needle(&mut n, true, false).unwrap();
+        let blob = source.read_needle_blob(offset as i64, n.size).unwrap();
+
+        target
+            .write_needle_blob_and_index(NeedleId(1), &blob, n.size)
+            .unwrap();
+
+        let append_at_sec = target.io.read().unwrap().last_write_append_at_ns / 1_000_000_000;
+        assert_eq!(target.expire_at_sec(), append_at_sec + ttl.to_seconds());
+        assert!(!target.is_expired(target.content_size(), 1024 * 1024));
+        assert!(!target.is_expired_long_enough(10));
     }
 
     // A vacuum commit whose newest write was deleted first: the carried
@@ -13508,13 +14375,17 @@ mod tests {
         (1..=10).for_each(write);
 
         let scrub = v.open_scrub().unwrap().unwrap();
-        assert_eq!(scrub.run(), (10, Vec::new()));
+        assert_eq!(scrub.run(), (10, vec![], vec![]));
         write(11);
         v.delete_needle(&mut status_test_needle(5), false).unwrap();
-        assert_eq!(scrub.run(), (10, Vec::new()), "after a write and a delete");
+        assert_eq!(
+            scrub.run(),
+            (10, vec![], vec![]),
+            "after a write and a delete"
+        );
         v.compact_by_index(0, 0, |_| true).unwrap();
         v.commit_compact().unwrap();
-        assert_eq!(scrub.run(), (10, Vec::new()), "after a vacuum");
+        assert_eq!(scrub.run(), (10, vec![], vec![]), "after a vacuum");
         assert_eq!(v.scrub().unwrap(), (10, Vec::new()), "a new scrub");
     }
 
@@ -13555,7 +14426,7 @@ mod tests {
 
         let mut scrub = v.open_scrub().unwrap().unwrap();
         scrub.dat_size -= NEEDLE_PADDING_SIZE as u64;
-        let (_, broken) = scrub.run();
+        let (_, broken, _) = scrub.run();
         assert_eq!(broken.len(), 2, "{broken:?}");
         assert!(
             broken[0].starts_with("failed to read needle 2 on volume 1"),
@@ -13666,6 +14537,243 @@ mod tests {
             broken
         );
         assert_eq!(count, 2, "both .idx rows are walked");
+    }
+
+    /// A damaged needle that was deleted or written again since is not one whose reads
+    /// fail. The others are read again once the record of an intact replica is
+    /// written. Mirrors Go's TestScrubTellsWhichDamagedNeedlesAreRead.
+    #[test]
+    fn test_scrub_tells_which_damaged_needles_are_read() {
+        let tmp = TempDir::new().unwrap();
+        let v = make_test_volume(tmp.path().to_str().unwrap());
+        for id in 1..=5 {
+            v.write_needle(&mut status_test_needle(id), true, false)
+                .unwrap();
+        }
+        let mut blobs = HashMap::new();
+        for (id, at) in [
+            (1, NEEDLE_HEADER_SIZE + 4),
+            (2, COOKIE_SIZE),
+            (3, NEEDLE_HEADER_SIZE + 4),
+            (4, NEEDLE_HEADER_SIZE + 4),
+        ] {
+            let nv = {
+                let io = v.io.read().unwrap();
+                v.lookup(io.nm.as_ref().unwrap(), NeedleId(id))
+                    .unwrap()
+                    .unwrap()
+            };
+            let offset = nv.offset.to_actual_offset();
+            let blob = v.read_needle_blob(offset, nv.size).unwrap();
+            let mut dat = OpenOptions::new()
+                .write(true)
+                .open(v.file_name(".dat"))
+                .unwrap();
+            dat.seek(SeekFrom::Start(offset as u64 + at as u64))
+                .unwrap();
+            dat.write_all(&[!blob[at]]).unwrap();
+            blobs.insert(id, (blob, nv.size));
+        }
+        let mut again = status_test_needle(3);
+        again.data = vec![b'y'; 1024];
+        v.write_needle(&mut again, true, false).unwrap();
+        v.delete_needle(&mut status_test_needle(4), false).unwrap();
+
+        let scrub = || {
+            let (_, broken, damaged) = v.scrub_needles().unwrap();
+            assert_eq!(broken.len(), damaged.len(), "{broken:?}");
+            let read = damaged.iter().filter(|d| v.reads_record_of(d).unwrap());
+            let read: Vec<u64> = read.map(|d| d.id.0).collect();
+            (damaged.iter().map(|d| d.id.0).collect::<Vec<_>>(), read)
+        };
+        assert_eq!(scrub(), (vec![1, 2, 3, 4], vec![1, 2]));
+
+        for id in [1, 2] {
+            let (blob, size) = &blobs[&id];
+            v.repair_needle(NeedleId(id), blob, *size).unwrap();
+            let mut n = Needle {
+                id: NeedleId(id),
+                ..Needle::default()
+            };
+            v.read_needle(&mut n).unwrap();
+            assert_eq!(n.data, status_test_needle(id).data, "needle {id}");
+        }
+        // the old records are still there, and no read gets them
+        assert_eq!(scrub(), (vec![1, 2, 3, 4], vec![]));
+    }
+
+    /// A repair is asked for some time after the scrub that found the damage. It takes
+    /// the place of the damaged record of the same needle only. Mirrors Go's
+    /// TestRepairNeedle.
+    #[test]
+    fn test_repair_needle() {
+        let needle = |data: &[u8]| Needle {
+            id: NeedleId(1),
+            cookie: Cookie(7),
+            data: data.to_vec(),
+            data_size: data.len() as u32,
+            ..Needle::default()
+        };
+        let content = b"the content of the needle";
+        let as_long = b"the CONTENT of the needle";
+        let longer = b"other content of another length";
+        type Prepare<'a> = &'a dyn Fn(&Volume, &mut Vec<u8>, &dyn Fn(usize));
+        const DATA_AT: usize = NEEDLE_HEADER_SIZE + 4;
+        let cases: &[(&str, Prepare, &str)] = &[
+            ("data", &|_, _, flip| flip(DATA_AT), ""),
+            (
+                "checksum",
+                &|_, record, flip| {
+                    flip(NEEDLE_HEADER_SIZE + Needle::parse_header(record).2.0 as usize)
+                },
+                "",
+            ),
+            ("id", &|_, _, flip| flip(COOKIE_SIZE), ""),
+            ("size", &|_, _, flip| flip(NEEDLE_HEADER_SIZE - 1), ""),
+            ("not damaged", &|_, _, _| {}, "it is not damaged"),
+            (
+                "deleted",
+                &|v, _, flip| {
+                    flip(DATA_AT);
+                    v.delete_needle(&mut needle(b""), false).unwrap();
+                },
+                "it was deleted",
+            ),
+            (
+                "written again",
+                &|v, _, flip| {
+                    flip(DATA_AT);
+                    v.write_needle(&mut needle(longer), true, false).unwrap();
+                },
+                "it was written again",
+            ),
+            (
+                "another version",
+                &|v, _, flip| {
+                    v.write_needle(&mut needle(as_long), true, false).unwrap();
+                    flip(DATA_AT);
+                },
+                "may be another version",
+            ),
+            (
+                "both damaged",
+                &|_, record, flip| {
+                    flip(DATA_AT);
+                    record[DATA_AT + 1] ^= 1;
+                },
+                "the other record is damaged, too",
+            ),
+            (
+                "no record",
+                &|v, record, _| {
+                    let past_the_end = Offset::from_actual_offset(1024 * 1024);
+                    let size = Needle::parse_header(record).2;
+                    let mut io = v.io.write().unwrap();
+                    let nm = io.nm.as_mut().unwrap();
+                    nm.put(NeedleId(1), past_the_end, size).unwrap();
+                },
+                "the volume ends before its record",
+            ),
+            // a read of the unmapped start of the address space is an EIO
+            #[cfg(target_os = "linux")]
+            (
+                "unreadable",
+                &|v, _, _| {
+                    let mut io = v.io.write().unwrap();
+                    io.dat_file = Some(File::open("/proc/self/mem").unwrap());
+                    io.dat_reader = None;
+                },
+                "its record cannot be read",
+            ),
+        ];
+        for &(name, prepare, refused) in cases {
+            let tmp = TempDir::new().unwrap();
+            let v = make_test_volume(tmp.path().to_str().unwrap());
+            v.write_needle(&mut needle(content), true, false).unwrap();
+            let indexed = || {
+                let io = v.io.read().unwrap();
+                let nv = io.nm.as_ref().unwrap().get(NeedleId(1)).unwrap().unwrap();
+                (nv.offset.to_actual_offset(), nv.size)
+            };
+            let (offset, size) = indexed();
+            let mut record = v.read_needle_blob(offset, size).unwrap();
+            let flip = |at| {
+                let at = indexed().0 as usize + at;
+                let dat = v.file_name(".dat");
+                let byte = std::fs::read(&dat).unwrap()[at];
+                let mut dat = OpenOptions::new().write(true).open(dat).unwrap();
+                dat.seek(SeekFrom::Start(at as u64)).unwrap();
+                dat.write_all(&[byte ^ 1]).unwrap();
+            };
+            if refused.is_empty() {
+                let upload = |v: &Volume, _: NeedleId, _: &[u8], _: Size| {
+                    v.write_needle(&mut needle(content), true, false).map(|_| ())
+                };
+                type Write<'a> =
+                    &'a dyn Fn(&Volume, NeedleId, &[u8], Size) -> Result<(), VolumeError>;
+                let writes: [Write; 3] = [
+                    &Volume::repair_needle,
+                    &Volume::write_needle_blob_and_index,
+                    &upload,
+                ];
+                for write in writes {
+                    prepare(&v, &mut record, &flip);
+                    write(&v, NeedleId(1), &record, size).unwrap_or_else(|e| panic!("{name}: {e}"));
+                    let (offset, size) = indexed();
+                    let written = v.read_needle_blob(offset, size).unwrap();
+                    let mut n = Needle::default();
+                    n.read_bytes(&written, offset, size, v.version()).unwrap();
+                    assert_eq!((n.id, &n.data[..]), (NeedleId(1), &content[..]), "{name}");
+                }
+                continue;
+            }
+            prepare(&v, &mut record, &flip);
+            let before = indexed();
+            match v.repair_needle(NeedleId(1), &record, size) {
+                Err(VolumeError::NotRepaired(why)) if why.contains(refused) => {}
+                other => panic!("{name}: got {other:?}, want it refused: {refused}"),
+            }
+            assert_eq!(indexed(), before, "{name}: the index changed");
+        }
+    }
+
+    #[test]
+    fn test_repair_needle_with_ttl() {
+        use crate::storage::needle::TTL;
+        for (age, refused) in [(30u64, false), (90, true)] {
+            let tmp = TempDir::new().unwrap();
+            let v = make_test_volume(tmp.path().to_str().unwrap());
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            let written = now.as_secs() - age;
+            let mut n = status_test_needle(1);
+            n.last_modified = written;
+            n.set_has_last_modified_date();
+            n.ttl = Some(TTL::read("1m").unwrap());
+            n.set_has_ttl();
+            v.write_needle(&mut n, true, false).unwrap();
+            let nv = {
+                let io = v.io.read().unwrap();
+                io.nm.as_ref().unwrap().get(NeedleId(1)).unwrap().unwrap()
+            };
+            let offset = nv.offset.to_actual_offset();
+            let mut record = v.read_needle_blob(offset, nv.size).unwrap();
+            let at = NEEDLE_HEADER_SIZE + nv.size.0 as usize + NEEDLE_CHECKSUM_SIZE;
+            let written_ns = written * 1_000_000_000;
+            record[at..at + TIMESTAMP_SIZE].copy_from_slice(&written_ns.to_be_bytes());
+            let mut dat = OpenOptions::new()
+                .write(true)
+                .open(v.file_name(".dat"))
+                .unwrap();
+            let data_at = offset as u64 + NEEDLE_HEADER_SIZE as u64 + 4;
+            dat.seek(SeekFrom::Start(data_at)).unwrap();
+            dat.write_all(&[!n.data[0]]).unwrap();
+
+            match v.repair_needle(NeedleId(1), &record, nv.size) {
+                Ok(()) if !refused => {}
+                Err(VolumeError::NotRepaired(why)) if refused && why == "its TTL has passed" => {}
+                other => panic!("written {age} s ago: {other:?}, want refused: {refused}"),
+            }
+        }
     }
 
     /// The .dat offset a local delete's .idx row points at: the physical
@@ -15315,6 +16423,61 @@ mod tests {
     }
 
     #[test]
+    fn test_new_volume_runs_as_its_super_block_version() {
+        for version in [VERSION_1, VERSION_2, VERSION_3] {
+            for leftover_vif in [false, true] {
+                let tmp = TempDir::new().unwrap();
+                let dir = tmp.path().to_str().unwrap();
+                if leftover_vif {
+                    fs::write(tmp.path().join("1.vif"), "{}").unwrap();
+                }
+                let open = || {
+                    Volume::new(
+                        dir,
+                        dir,
+                        VolumeId(1),
+                        NeedleMapKind::InMemory,
+                        &VolumeSpec {
+                            version,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap()
+                };
+                let v = open();
+                assert_eq!(v.version(), version, "leftover .vif {leftover_vif}");
+                let mut n = Needle {
+                    id: NeedleId(1),
+                    cookie: Cookie(0x1234),
+                    data: b"payload".to_vec(),
+                    data_size: 7,
+                    ..Needle::default()
+                };
+                v.write_needle(&mut n, true, false).unwrap();
+                drop(v);
+
+                let v = open();
+                assert_eq!(v.version(), version, "leftover .vif {leftover_vif}");
+                let read = || {
+                    let mut got = Needle {
+                        id: NeedleId(1),
+                        ..Needle::default()
+                    };
+                    let count = v
+                        .read_needle(&mut got)
+                        .unwrap_or_else(|e| panic!("version {version:?}: {e}"));
+                    assert_eq!(count, 7, "version {version:?}");
+                    got.data
+                };
+                assert_eq!(read(), b"payload");
+                v.compact_by_index(0, 0, |_| true).unwrap();
+                v.commit_compact().unwrap();
+                assert_eq!(read(), b"payload", "version {version:?} after a vacuum");
+            }
+        }
+    }
+
+    #[test]
     fn test_read_version2_needle_with_own_ttl() {
         use crate::storage::needle::ttl::TTL;
         let tmp = TempDir::new().unwrap();
@@ -15436,6 +16599,29 @@ mod tests {
         assert!(check(none, tally(2, 300), tally(2, 300), 8).is_err());
     }
 
+    /// Needles are copied in the order they have in the .dat, also once their
+    /// stored offsets take more than one byte.
+    #[test]
+    fn test_vacuum_copies_in_dat_order() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let mut v = Volume::new(
+            dir,
+            dir,
+            VolumeId(1),
+            NeedleMapKind::InMemory,
+            &VolumeSpec::default(),
+        )
+        .unwrap();
+        for id in (1..=100).rev() {
+            write_test_needle(&mut v, id, b"data");
+        }
+        let job = v.begin_compact_by_index(0).unwrap().unwrap();
+        let (entries, _) = job.live_entries().unwrap();
+        let ids: Vec<u64> = entries.iter().map(|(id, _, _)| id.0).collect();
+        assert_eq!(ids, (1..=100).rev().collect::<Vec<u64>>());
+    }
+
     /// Empty needles before and after one with data stay readable through a
     /// vacuum, and a deleted one stays deleted.
     #[test]
@@ -15472,6 +16658,98 @@ mod tests {
                 let live: Vec<u64> = (1..=4).filter(|&id| is_live(&v, id)).collect();
                 assert_eq!(live, [1, 3, 4], "{kind:?}, reloaded: {reloaded}");
             }
+        }
+    }
+
+    /// A vacuum has swapped the files when the index database fails. The volume goes on
+    /// with its index in memory, and the next vacuum builds the database again.
+    #[test]
+    fn test_vacuum_whose_index_fails_after_the_swap() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let open = || {
+            let spec = VolumeSpec::default();
+            Volume::new(dir, dir, VolumeId(1), NeedleMapKind::Redb, &spec).unwrap()
+        };
+        let live = |v: &Volume| -> Vec<u64> {
+            let read = |id: &u64| {
+                let mut n = Needle {
+                    id: NeedleId(*id),
+                    ..Needle::default()
+                };
+                v.read_needle(&mut n).is_ok()
+            };
+            (1..=5).filter(read).collect()
+        };
+        let remove = |v: &Volume, id: u64| {
+            let mut n = Needle {
+                id: NeedleId(id),
+                cookie: Cookie(0x12345678),
+                ..Needle::default()
+            };
+            v.delete_needle(&mut n, false).unwrap();
+        };
+        let in_memory =
+            |v: &Volume| matches!(v.io.read().unwrap().nm, Some(NeedleMap::InMemory(_)));
+
+        let mut v = open();
+        for id in 1..=3 {
+            write_test_needle(&mut v, id, b"data");
+        }
+        remove(&v, 1);
+        v.compact_by_index(0, 0, |_| true).unwrap();
+        v.io.write().unwrap().fail_redb_load_for_test = true;
+        v.commit_compact().unwrap();
+        v.io.write().unwrap().fail_redb_load_for_test = false;
+
+        assert!(in_memory(&v));
+        assert!(!v.is_read_only());
+        assert_eq!(live(&v), [2, 3]);
+        write_test_needle(&mut v, 4, b"data");
+        remove(&v, 2);
+        assert_eq!(live(&v), [3, 4]);
+
+        v.compact_by_index(0, 0, |_| true).unwrap();
+        v.commit_compact().unwrap();
+        assert!(!in_memory(&v));
+        write_test_needle(&mut v, 5, b"data");
+        assert_eq!(live(&v), [3, 4, 5]);
+        drop(v);
+        assert_eq!(live(&open()), [3, 4, 5]);
+    }
+
+    /// A volume that lost its index still has its files: no answer may say otherwise.
+    #[test]
+    fn test_volume_without_an_index() {
+        let tmp = TempDir::new().unwrap();
+        let mut v = make_test_volume(tmp.path().to_str().unwrap());
+        write_test_needle(&mut v, 1, b"data");
+        let size = v.dat_file_size().unwrap();
+        v.io.write().unwrap().nm = None;
+
+        let needle = || Needle {
+            id: NeedleId(1),
+            cookie: Cookie(0x12345678),
+            data: b"new".to_vec(),
+            data_size: 3,
+            ..Needle::default()
+        };
+        let errors = || {
+            [
+                v.read_needle(&mut needle()).err(),
+                v.lookup_needle(NeedleId(1)).err(),
+                v.delete_needle(&mut needle(), false).err(),
+                v.write_needle(&mut needle(), true, false).err(),
+                v.write_needle(&mut needle(), true, true).err(),
+            ]
+        };
+        for (i, err) in errors().into_iter().enumerate() {
+            assert!(matches!(err, Some(VolumeError::NoIndex(_))), "{i}: {err:?}");
+        }
+        assert_eq!(v.dat_file_size().unwrap(), size);
+        v.close();
+        for (i, err) in errors().into_iter().enumerate() {
+            assert!(matches!(err, Some(VolumeError::NotFound)), "{i}: {err:?}");
         }
     }
 

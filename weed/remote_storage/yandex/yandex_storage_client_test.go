@@ -680,8 +680,8 @@ func TestCreateAndDeleteBucket(t *testing.T) {
 		t.Fatalf("create twice: %v", err)
 	}
 	disk.put("/root/fresh/kept.txt", &fakeNode{data: []byte("x")})
-	if err := client.DeleteBucket("fresh"); err == nil {
-		t.Fatal("deleted a bucket folder that still holds files")
+	if err := client.DeleteBucket("fresh"); !errors.Is(err, remote_storage.ErrBucketNotEmpty) {
+		t.Fatalf("delete a bucket folder that still holds files: %v", err)
 	}
 	if disk.nodes["/root/fresh/kept.txt"] == nil {
 		t.Fatal("a refused bucket delete removed the folder's files")

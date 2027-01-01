@@ -293,7 +293,13 @@ func TestVolumeJwtExpiryProxyForwarding(t *testing.T) {
 	filerKey := security.SigningKey("disposable-proxy-filer-key")
 	vs := expiryVolume(t, volumeKey)
 	var hits atomic.Int32
+	fid := "1,0000000100001234"
 	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// A gRPC client of an earlier test may redial a port that is reused here.
+		if r.URL.Path != "/"+fid {
+			w.WriteHeader(404)
+			return
+		}
 		if hits.Add(1) == 1 {
 			claims := &security.SeaweedFileIdClaims{}
 			parsed, err := security.DecodeJwt(volumeKey, security.GetJwt(r), claims)
@@ -313,7 +319,6 @@ func TestVolumeJwtExpiryProxyForwarding(t *testing.T) {
 	}))
 	defer volume.Close()
 	fs := &FilerServer{filerGuard: security.NewGuard(nil, string(filerKey), 3600, "", 0, "", ""), volumeGuard: security.NewGuard(nil, string(volumeKey), 10, "", 0, "", "")}
-	fid := "1,0000000100001234"
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Exercise the same real caller verifier as filerHandler, then its actual
 		// forwarding function with an already-resolved synthetic target.
@@ -480,7 +485,7 @@ func TestReplicaForwardJwtOutlivesIncomingJwt(t *testing.T) {
 	incoming.Header.Set("Authorization", "Bearer "+expirySignedToken(t, key, "1,01637037d6", time.Now().Add(-time.Minute)))
 	require.False(t, vs.maybeCheckJwtAuthorization(incoming, "1", "01637037d6_1", true), "incoming token must be expired")
 
-	forwarded := vs.replicaJwt(incoming, "1", "01637037d6_1", key)()
+	forwarded := vs.replicaJwt(incoming, "1", "01637037d6_1", false, key)()
 
 	replicaRequest := httptest.NewRequest(http.MethodPost, "/1,01637037d6_1?type=replicate", nil)
 	replicaRequest.Header.Set("Authorization", "Bearer "+string(forwarded))
@@ -493,7 +498,7 @@ func TestReplicaForwardJwtWithoutSigningKey(t *testing.T) {
 	vs := &VolumeServer{guard: security.NewGuard(nil, "", 0, "", 0, "", "")}
 	incoming := httptest.NewRequest(http.MethodPost, "/1,01637037d6", nil)
 	incoming.Header.Set("Authorization", "Bearer incoming-token")
-	require.Equal(t, security.EncodedJwt("incoming-token"), vs.replicaJwt(incoming, "1", "01637037d6", nil)())
+	require.Equal(t, security.EncodedJwt("incoming-token"), vs.replicaJwt(incoming, "1", "01637037d6", false, nil)())
 }
 
 type delayedBody struct {

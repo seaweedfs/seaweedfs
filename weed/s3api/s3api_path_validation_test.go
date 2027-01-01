@@ -29,6 +29,9 @@ func TestValidateRequestPath_RejectsTraversal(t *testing.T) {
 		{"percent-encoded dotdot rejected", "/bucket-a/%2e%2e/evil/test.txt", http.StatusBadRequest},
 		{"bare dot object rejected", "/bucket-a/./evil/test.txt", http.StatusBadRequest},
 		{"dotdot bucket rejected", "/../buckets/evil", http.StatusBadRequest},
+		{"slash alone rejected", "/bucket-a//", http.StatusBadRequest},
+		{"slashes alone rejected", "/bucket-a///", http.StatusBadRequest},
+		{"percent-encoded slash alone rejected", "/bucket-a/%2F", http.StatusBadRequest},
 	}
 
 	for _, tt := range tests {
@@ -98,6 +101,8 @@ func TestValidateRequestPath_RejectsUnsafePathQueryValues(t *testing.T) {
 		{"empty upload ID", "uploadId=", http.StatusOK},
 		{"version ID encoded slash", "versionId=v1%2F..%2Fsecret", http.StatusBadRequest},
 		{"version ID backslash", "versionId=v1%5C..%5Csecret", http.StatusBadRequest},
+		{"version ID not UTF-8", "versionId=%ff", http.StatusBadRequest},
+		{"upload ID not UTF-8", "uploadId=%ff", http.StatusBadRequest},
 		{"upload ID traversal", "uploadId=hash%2F..%2F..%2Fvictim", http.StatusBadRequest},
 		{"unsafe repeated value", "versionId=clean&versionId=bad%2Fvalue", http.StatusBadRequest},
 		{"encoded version ID name", "version%49d=v1%2F..%2Fsecret", http.StatusBadRequest},

@@ -72,6 +72,22 @@ func TestAppendToEntryRefusesInlineContentBeforeChangingReadData(t *testing.T) {
 	require.NoError(t, err, "the path lock must be released after refusing the append")
 }
 
+func TestAppendToEntryRefusesEncryptedObject(t *testing.T) {
+	fs, store := newAppendLockServer(t)
+	close(store.release)
+	entry := newFileEntry(appendRepresentationPath, 1)
+	entry.Chunks = []*filer_pb.FileChunk{{FileId: "1,01637037d6", Size: 7, SseType: filer_pb.SSEType_SSE_S3}}
+	entry.FileSize = 7
+	store.entries[appendRepresentationPath] = entry
+	want := proto.Clone(entry.ToProtoEntry()).(*filer_pb.Entry)
+
+	_, err := fs.AppendToEntry(context.Background(), appendRepresentationRequest("/data", "append.txt"))
+	require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
+	stored, err := fs.filer.FindEntry(context.Background(), appendRepresentationPath)
+	require.NoError(t, err)
+	require.True(t, proto.Equal(stored.ToProtoEntry(), want), "refused append changed the stored entry")
+}
+
 func configureAppendRemoteMount(t *testing.T, fs *FilerServer, store *appendHoldStore, endpoint string) {
 	t.Helper()
 	cacheWaitMs := int32(0)

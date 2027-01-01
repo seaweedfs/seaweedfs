@@ -1,12 +1,9 @@
 package s3api
 
 import (
-	"encoding/xml"
 	"errors"
-	"io"
 	"net/http"
 
-	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3notification"
 
@@ -135,13 +132,13 @@ func (s3a *S3ApiServer) PutObjectTaggingHandler(w http.ResponseWriter, r *http.R
 	}
 
 	tagging := &Tagging{}
-	input, err := io.ReadAll(io.LimitReader(r.Body, r.ContentLength))
+	input, err := readRequestBody(r, putBucketMiscConfigMaxBodyBytes)
 	if err != nil {
 		glog.Errorf("PutObjectTaggingHandler read input %s: %v", r.URL, err)
-		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+		s3err.WriteErrorResponse(w, r, requestBodyErrorCode(err, s3err.ErrInternalError))
 		return
 	}
-	if err = xml.Unmarshal(input, tagging); err != nil {
+	if err = unmarshalXML(input, tagging); err != nil {
 		glog.Errorf("PutObjectTaggingHandler Unmarshal %s: %v", r.URL, err)
 		s3err.WriteErrorResponse(w, r, s3err.ErrMalformedXML)
 		return
@@ -157,11 +154,6 @@ func (s3a *S3ApiServer) PutObjectTaggingHandler(w http.ResponseWriter, r *http.R
 	if err != nil {
 		glog.Errorf("PutObjectTaggingHandler ValidateTags error %s: %v", r.URL, err)
 		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidTag)
-		return
-	}
-	r = r.WithContext(policy_engine.WithRequestObjectTags(r.Context(), tags))
-	if identity, _ := s3_constants.GetIdentityFromContext(r).(*Identity); s3a.iam != nil && s3a.iam.isActionExplicitlyDeniedByApplicablePolicies(r, identity, s3_constants.ACTION_TAGGING, bucket, object) {
-		s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
 		return
 	}
 

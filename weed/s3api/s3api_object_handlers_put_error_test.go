@@ -333,6 +333,10 @@ func TestRefusedEntryInReadOnlyBucketIsAccessDenied(t *testing.T) {
 	writes := map[string]func(*S3ApiServer) s3err.ErrorCode{
 		"empty PutObject": func(s3a *S3ApiServer) s3err.ErrorCode {
 			r := httptest.NewRequest(http.MethodPut, "/b/o", nil)
+			if state, _ := s3a.getVersioningState("b"); state == s3_constants.VersioningEnabled {
+				_, _, code, _ := s3a.putVersionedObject(r, "b", "o", strings.NewReader(""), "")
+				return code
+			}
 			_, code, _ := s3a.putToFiler(r, s3a.bucketDir("b")+"/o", strings.NewReader(""), "b", "o", 1, 0, nil, false, "")
 			return code
 		},

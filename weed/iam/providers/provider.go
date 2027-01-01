@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/mail"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -43,15 +44,13 @@ type ExternalIdentity struct {
 	// Groups are the groups the user belongs to
 	Groups []string `json:"groups,omitempty"`
 
-	// Roles are the roles the user holds (from the token's `roles` claim).
-	// Surfaced into the STS request context so resource policies can gate on
-	// jwt:roles - same rationale as Groups (the claim is otherwise excluded from
-	// attributes by the provider's processedClaims set, so it never reached the
-	// request context and was usable only via provider-configured role mapping).
+	// Roles are the roles the user holds (from the token's `roles` claim), which
+	// policies know as jwt:roles. They are not the roles of the provider's role
+	// mapping, see MappedRoles.
 	Roles []string `json:"roles,omitempty"`
 
-	// Attributes are additional user attributes
-	Attributes map[string]string `json:"attributes,omitempty"`
+	// Attributes are additional user attributes, each a string or a []string
+	Attributes map[string]interface{} `json:"attributes,omitempty"`
 
 	// Provider is the name of the identity provider
 	Provider string `json:"provider"`
@@ -64,8 +63,9 @@ type ExternalIdentity struct {
 	// PrincipalTags are key/value pairs extracted from the AWS principal-tags
 	// namespace claim (`https://aws.amazon.com/tags/principal_tags`). They are
 	// surfaced as `aws:PrincipalTag/<key>` in the policy request context
-	// (subject to per-provider allowlist filtering at the STS layer).
-	PrincipalTags map[string]string `json:"principalTags,omitempty"`
+	// (subject to per-provider allowlist filtering at the STS layer). Each is a
+	// string, or a []string with several values.
+	PrincipalTags map[string]interface{} `json:"principalTags,omitempty"`
 
 	// ClaimPolicies are policy names pulled from the provider-configured
 	// PolicyClaim. Empty when the provider isn't running in claim-based
@@ -209,7 +209,7 @@ type MappingRule struct {
 	// Claim is the claim key to check
 	Claim string `json:"claim"`
 
-	// Value is the expected claim value (supports wildcards)
+	// Value is the expected claim value (case-sensitive, supports wildcards)
 	Value string `json:"value"`
 
 	// Role is the role ARN to assign
@@ -249,10 +249,18 @@ func (r *MappingRule) Matches(claims *TokenClaims) bool {
 	return r.matchValue(claimValue)
 }
 
-// matchValue checks if a value matches the rule value (with wildcard support)
-// Uses AWS IAM-compliant case-insensitive wildcard matching for consistency with policy engine
+// rules already reported for a claim value that differs from them only in letter case
+var caseMismatchReported sync.Map
+
+// matchValue checks if a value matches the rule value (with wildcard support).
+// Case counts, as it does for StringLike in a trust policy.
 func (r *MappingRule) matchValue(value string) bool {
-	matched := wildcard.MatchesWildcard(strings.ToLower(r.Value), strings.ToLower(value))
-	glog.V(3).Infof("AWS IAM pattern match result: '%s' matches '%s' = %t", value, r.Value, matched)
+	matched := wildcard.MatchesWildcard(r.Value, value)
+	glog.V(3).Infof("role mapping: claim value %q matches %q = %t", value, r.Value, matched)
+	if !matched && wildcard.MatchesWildcard(strings.ToLower(r.Value), strings.ToLower(value)) {
+		if _, reported := caseMismatchReported.LoadOrStore(*r, true); !reported {
+			glog.Warningf("roleMapping rule %s=%q for role %s does not match claim value %q, which differs only in letter case; write the rule as the provider sends the value if it is meant to match", r.Claim, r.Value, r.Role, value)
+		}
+	}
 	return matched
 }

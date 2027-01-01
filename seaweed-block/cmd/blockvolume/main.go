@@ -629,14 +629,21 @@ func parseReplicationAckProfile(profile string) (replication.DurabilityMode, dur
 	}
 }
 
+// frontendGeometry is what the frontends advertise of a durable volume: the
+// block size and the byte capacity of its open store. An existing store keeps
+// the geometry of its create, whatever the flags say.
+func frontendGeometry(store storage.LogicalStorage) (blockSize uint32, volumeSize uint64, err error) {
+	volumeSize, err = computeFrontendVolumeSize(uint(store.NumBlocks()), uint(store.BlockSize()))
+	return uint32(store.BlockSize()), volumeSize, err
+}
+
 // computeFrontendVolumeSize returns the byte capacity an iSCSI/NVMe
-// target should advertise: durableBlocks × blockSize.
+// target should advertise: blocks × blockSize of the durable store.
 //
 // iSCSI/NVMe externally-visible volume capacity and block count must
-// derive from --durable-blocks × --durable-blocksize, not silently
-// fall back to frontend defaults — otherwise the frontend would use
-// 1 MiB defaults regardless of the daemon's actual durable config,
-// breaking any workload above 1 MiB.
+// derive from the store, not silently fall back to frontend defaults —
+// otherwise the frontend would use 1 MiB defaults regardless of the
+// daemon's actual durable config, breaking any workload above 1 MiB.
 //
 // Overflow guard: blocks × blockSize is computed in uint64 and a
 // fits-in-uint64 check is applied (32×32 → 64 cannot overflow today
@@ -1449,11 +1456,10 @@ func runVolume(f flags, exits *processExit) int {
 		}
 	}
 
-	// Frontend volume capacity MUST derive from the daemon's
-	// --durable-blocks × --durable-blocksize when --durable-root is
-	// set, not silently fall back to frontend defaults. Without this
-	// plumb-through, iSCSI/NVMe advertise 1 MiB regardless of the
-	// daemon's actual durable capacity, which breaks any workload
+	// Frontend volume capacity MUST be that of the open store when
+	// --durable-root is set, not silently fall back to frontend defaults.
+	// Without this plumb-through, iSCSI/NVMe advertise 1 MiB regardless
+	// of the daemon's actual durable capacity, which breaks any workload
 	// > 1 MiB.
 	//
 	// Memback path (--durable-root unset): keep frontend defaults.
@@ -1465,7 +1471,8 @@ func runVolume(f flags, exits *processExit) int {
 		frontendVolumeSize uint64
 	)
 	if f.durableRoot != "" {
-		bs, err := computeFrontendVolumeSize(f.durableBlocks, f.durableBlockSize)
+		var err error
+		frontendBlockSize, frontendVolumeSize, err = frontendGeometry(durableProv.LogicalStorage(f.volumeID))
 		if err != nil {
 			exits.failure("frontend_geometry_failed", err)
 			if status != nil {
@@ -1476,8 +1483,6 @@ func runVolume(f flags, exits *processExit) int {
 			_ = h.Close()
 			return exits.failure("frontend_geometry_failed", err)
 		}
-		frontendBlockSize = uint32(f.durableBlockSize)
-		frontendVolumeSize = bs
 	}
 	// frontendBlockSize / frontendVolumeSize are zero on memback —
 	// HandlerConfig zero-value defaulting kicks in inside iscsi /

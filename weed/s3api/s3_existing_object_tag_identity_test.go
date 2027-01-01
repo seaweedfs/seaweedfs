@@ -154,6 +154,19 @@ func TestRecheckDecidesIdentityPolicyOnServedObjectTags(t *testing.T) {
 	assert.Equal(t, s3err.ErrAccessDenied, s3a.recheckPolicyWithObjectEntry(req, identityTagBucket, "public.txt", string(s3_constants.ACTION_READ), statusTags("private"), "test"))
 }
 
+// A table catalog decides on the tags of the entry that it has read, whose
+// request carries no note of its own.
+func TestMayReadEntryDecidesOnTheTagsOfTheEntry(t *testing.T) {
+	iam := newIdentityTagIAM(t, identityTagStatements["Deny StringEquals"].statements)
+	iam.isAuthEnabled = true
+	s3a := &S3ApiServer{iam: iam}
+	req := identityTagRequest(t, http.MethodGet, "public.txt")
+	req = req.WithContext(s3_constants.SetIdentityInContext(req.Context(), iam.lookupByIdentityName("reader")))
+
+	assert.True(t, s3a.MayReadEntry(req, identityTagBucket, "public.txt", statusTags("public")))
+	assert.False(t, s3a.MayReadEntry(req, identityTagBucket, "public.txt", statusTags("private")))
+}
+
 // Policies evaluated through the IAM integration decide on the tags too.
 func TestIAMIntegrationPolicyDecidesExistingObjectTagOnObjectTags(t *testing.T) {
 	for name, tc := range identityTagStatements {
@@ -270,11 +283,11 @@ func TestAttachedPolicyConditionSeesTheUploadsEncryption(t *testing.T) {
 		"Condition":{"Null":{"s3:x-amz-server-side-encryption":"true"}}}`
 	iam := newIdentityTagIAM(t, `{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::tag-bucket/*"},`+denyPlain)
 	iam.policyEngine = NewBucketPolicyEngine()
-	iam.policyEngine.MultipartSSELookup = func(_, _, uploadID string) string {
+	iam.policyEngine.UploadConditions = func(_, _, uploadID string) map[string][]string {
 		if uploadID == "encrypted" {
-			return "AES256"
+			return map[string][]string{"s3:x-amz-server-side-encryption": {"AES256"}}
 		}
-		return ""
+		return nil
 	}
 	request := func(method, query string) *http.Request {
 		req := mustNewRequest(method, "http://127.0.0.1:9000/"+identityTagBucket+"/big.bin?"+query, 0, nil, t)
