@@ -127,9 +127,17 @@ type IdentityAccessManagement struct {
 	// file as the full set of its own identities, so this is the set it may revoke
 	fileIdentityNames map[string]bool
 
-	// staticPolicyNames tracks policy names loaded from the static config file
-	// so full-state reconciliation does not drop them
-	staticPolicyNames map[string]bool
+	// staticPolicies are the policies of the config files, by name. policies has
+	// them too, in place of stored ones of the same name. They combine those of
+	// the -config file, which a reload replaces, and of the -iam.config file. The
+	// maps are replaced, never changed.
+	staticPolicies    map[string]*iam_pb.Policy
+	filePolicies      map[string]*iam_pb.Policy
+	iamConfigPolicies map[string]*iam_pb.Policy
+
+	// shadowedPolicyNames are the stored policies reported as unused, because a
+	// config file has their name. Guarded by reloadMu.
+	shadowedPolicyNames map[string]bool
 
 	// reloadCh coalesces failed-reload retries handled by reloadRetryLoop
 	reloadCh chan struct{}
@@ -567,12 +575,6 @@ func (iam *IdentityAccessManagement) markStaticIdentities(config *iam_pb.S3ApiCo
 	iam.fileIdentityNames = fileNames
 	iam.staticIdentityNames = staticNames
 
-	if iam.staticPolicyNames == nil {
-		iam.staticPolicyNames = make(map[string]bool)
-	}
-	for _, policy := range config.Policies {
-		iam.staticPolicyNames[policy.Name] = true
-	}
 	for _, identity := range iam.identities {
 		if iam.staticIdentityNames[identity.Name] {
 			identity.IsStatic = true
@@ -1138,10 +1140,6 @@ func (iam *IdentityAccessManagement) MergeS3ApiConfiguration(config *iam_pb.S3Ap
 	for k, v := range iam.fileIdentityNames {
 		fileNames[k] = v
 	}
-	staticPolicies := make(map[string]bool)
-	for k, v := range iam.staticPolicyNames {
-		staticPolicies[k] = v
-	}
 	iam.m.RUnlock()
 
 	// Process accounts from dynamic config (can add new accounts)
@@ -1356,6 +1354,13 @@ func (iam *IdentityAccessManagement) MergeS3ApiConfiguration(config *iam_pb.S3Ap
 	for _, policy := range config.Policies {
 		iam.policies[policy.Name] = policy
 	}
+	if fromStaticFile {
+		filePolicies := make(map[string]*iam_pb.Policy, len(config.Policies))
+		for _, policy := range config.Policies {
+			filePolicies[policy.Name] = policy
+		}
+		iam.setStaticPoliciesLocked(filePolicies, iam.iamConfigPolicies)
+	}
 	// full snapshot: drop dynamic policies the store no longer has
 	if isFullState {
 		presentPolicies := make(map[string]bool, len(config.Policies))
@@ -1363,7 +1368,7 @@ func (iam *IdentityAccessManagement) MergeS3ApiConfiguration(config *iam_pb.S3Ap
 			presentPolicies[policy.Name] = true
 		}
 		for name := range iam.policies {
-			if !staticPolicies[name] && !presentPolicies[name] {
+			if iam.staticPolicies[name] == nil && !presentPolicies[name] {
 				delete(iam.policies, name)
 			}
 		}
@@ -2752,7 +2757,7 @@ func (iam *IdentityAccessManagement) hydrateRuntimePolicies(ctx context.Context,
 	return nil
 }
 
-func (iam *IdentityAccessManagement) syncRuntimePoliciesToIAMManager(ctx context.Context, policies []*iam_pb.Policy) error {
+func (iam *IdentityAccessManagement) syncRuntimePoliciesToIAMManager(ctx context.Context, policies []*iam_pb.Policy, static map[string]*iam_pb.Policy) error {
 	if iam == nil || iam.iamIntegration == nil {
 		return nil
 	}
@@ -2767,7 +2772,7 @@ func (iam *IdentityAccessManagement) syncRuntimePoliciesToIAMManager(ctx context
 		return nil
 	}
 
-	return manager.SyncRuntimePolicies(ctx, policies)
+	return manager.SyncRuntimePolicies(ctx, policies, static)
 }
 
 // resyncIAMManagerPolicies pushes the current policy set into the advanced IAM
@@ -2786,8 +2791,9 @@ func (iam *IdentityAccessManagement) resyncIAMManagerPolicies() {
 	defer iam.iamManagerSyncMu.Unlock()
 	iam.m.RLock()
 	policies := iam.collectPoliciesLocked()
+	static := iam.staticPolicies
 	iam.m.RUnlock()
-	if err := iam.syncRuntimePoliciesToIAMManager(context.Background(), policies); err != nil {
+	if err := iam.syncRuntimePoliciesToIAMManager(context.Background(), policies, static); err != nil {
 		glog.Warningf("Failed to sync runtime policies to IAM Manager: %v", err)
 	}
 	iam.revalidateInFlight()
@@ -2892,6 +2898,7 @@ func (iam *IdentityAccessManagement) LoadS3ApiConfigurationFromCredentialManager
 		glog.Errorf("Failed to hydrate runtime IAM policies: %v", err)
 		return err
 	}
+	iam.reportShadowedPolicies(s3ApiConfiguration.Policies)
 
 	// Install the loaded config into iam.policies first, then resync the advanced
 	// IAM manager from that committed map. Syncing before the load would leave a
@@ -2940,6 +2947,11 @@ func (iam *IdentityAccessManagement) initializeKMSFromConfig(configContent []byt
 func (iam *IdentityAccessManagement) SetIAMIntegration(integration *S3IAMIntegration) {
 	iam.m.Lock()
 	iam.iamIntegration = integration
+	if integration != nil && integration.iamManager != nil {
+		iam.setStaticPoliciesLocked(iam.filePolicies, integration.iamManager.StaticPolicies())
+		iam.rebuildIAMPolicyEngineLocked()
+		iam.recheckAdminActionsLocked()
+	}
 	iam.m.Unlock()
 	// Config loaded before the integration was attached skipped the policy sync
 	// (syncRuntimePoliciesToIAMManager no-ops while iamIntegration is nil), so
@@ -3773,9 +3785,50 @@ func resolveS3AuthTarget(action Action, bucket, object string, r *http.Request) 
 	return
 }
 
-// PutPolicy adds or updates a policy
+// isStaticPolicy reports whether a config file of this server has the policy.
+func (iam *IdentityAccessManagement) isStaticPolicy(name string) bool {
+	iam.m.RLock()
+	defer iam.m.RUnlock()
+	return iam.staticPolicies[name] != nil
+}
+
+// setStaticPoliciesLocked combines the policies of the -config file with those of
+// the -iam.config file. The former win, unless the proto parser found no document.
+// Must be called with iam.m held, and rebuildIAMPolicyEngineLocked after it.
+func (iam *IdentityAccessManagement) setStaticPoliciesLocked(filePolicies, iamConfigPolicies map[string]*iam_pb.Policy) {
+	iam.filePolicies = filePolicies
+	iam.iamConfigPolicies = iamConfigPolicies
+	iam.staticPolicies = make(map[string]*iam_pb.Policy, len(filePolicies)+len(iamConfigPolicies))
+	maps.Copy(iam.staticPolicies, iamConfigPolicies)
+	for name, policy := range filePolicies {
+		if policy.Content != "" || iamConfigPolicies[name] == nil {
+			iam.staticPolicies[name] = policy
+		}
+	}
+}
+
+// reportShadowedPolicies warns once about each stored policy that a config file's
+// policy of the same name replaces.
+func (iam *IdentityAccessManagement) reportShadowedPolicies(stored []*iam_pb.Policy) {
+	for _, policy := range stored {
+		if !iam.isStaticPolicy(policy.Name) || iam.shadowedPolicyNames[policy.Name] {
+			continue
+		}
+		if iam.shadowedPolicyNames == nil {
+			iam.shadowedPolicyNames = make(map[string]bool)
+		}
+		iam.shadowedPolicyNames[policy.Name] = true
+		glog.Warningf("IAM policy %q is defined in a config file, the stored policy of that name is not used", policy.Name)
+	}
+}
+
+// PutPolicy adds or updates a policy. One of a config file stays as it is there.
 func (iam *IdentityAccessManagement) PutPolicy(name string, content string) error {
 	iam.m.Lock()
+	if iam.staticPolicies[name] != nil {
+		iam.m.Unlock()
+		return nil
+	}
 	if iam.policies == nil {
 		iam.policies = make(map[string]*iam_pb.Policy)
 	}
@@ -3806,9 +3859,13 @@ func (iam *IdentityAccessManagement) GetPolicy(name string) (*iam_pb.Policy, err
 	return nil, fmt.Errorf("policy not found: %s", name)
 }
 
-// DeletePolicy removes a policy
+// DeletePolicy removes a policy, unless it is one of a config file.
 func (iam *IdentityAccessManagement) DeletePolicy(name string) error {
 	iam.m.Lock()
+	if iam.staticPolicies[name] != nil {
+		iam.m.Unlock()
+		return nil
+	}
 	delete(iam.policies, name)
 	if iam.iamPolicyEngine != nil {
 		_ = iam.iamPolicyEngine.DeleteBucketPolicy(name)
@@ -3964,8 +4021,13 @@ func (iam *IdentityAccessManagement) SetTrustedProxies(tp *policy_engine.Trusted
 }
 
 // rebuildIAMPolicyEngineLocked rebuilds the entire IAM policy engine cache
-// from the current policies map. Must be called with iam.m held.
+// from the current policies map, after it put the config files' policies there.
+// Must be called with iam.m held.
 func (iam *IdentityAccessManagement) rebuildIAMPolicyEngineLocked() {
+	if iam.policies == nil {
+		iam.policies = make(map[string]*iam_pb.Policy, len(iam.staticPolicies))
+	}
+	maps.Copy(iam.policies, iam.staticPolicies)
 	if len(iam.policies) == 0 {
 		iam.iamPolicyEngine = nil
 		return

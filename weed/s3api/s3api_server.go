@@ -1727,11 +1727,11 @@ func loadIAMManagerFromConfig(configPath string, filerAddressProvider func() str
 	}
 
 	// Load policies
+	staticPolicies := make(map[string]*policy.PolicyDocument, len(configRoot.Policies))
 	for _, policyDef := range configRoot.Policies {
-		if err := iamManager.CreatePolicy(context.Background(), "", policyDef.Name, policyDef.Document); err != nil {
-			glog.Warningf("Failed to create policy %s: %v", policyDef.Name, err)
-		}
+		staticPolicies[policyDef.Name] = policyDef.Document
 	}
+	iamManager.LoadStaticPolicies(context.Background(), staticPolicies)
 
 	// Load roles
 	iamManager.LoadStaticRoles(context.Background(), configRoot.Roles)

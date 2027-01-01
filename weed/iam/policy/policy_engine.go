@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
@@ -74,6 +75,8 @@ type PolicyEngine struct {
 	config      *PolicyEngineConfig
 	initialized bool
 	store       PolicyStore
+	// staticPolicies are the policies of this server's config files, by name
+	staticPolicies atomic.Pointer[map[string]*PolicyDocument]
 }
 
 // PolicyEngineConfig holds policy engine configuration
@@ -484,8 +487,26 @@ func (e *PolicyEngine) AddPolicy(filerAddress string, name string, policy *Polic
 	return e.store.StorePolicy(context.Background(), filerAddress, name, policy)
 }
 
-// GetPolicy returns a stored policy document, or an error when it does not
-// exist in the configured store.
+// SetStaticPolicies installs the policies of this server's config files. They go
+// ahead of stored ones; a nil document grants nothing and keeps its name taken.
+func (e *PolicyEngine) SetStaticPolicies(policies map[string]*PolicyDocument) {
+	e.staticPolicies.Store(&policies)
+}
+
+func (e *PolicyEngine) lookupPolicy(ctx context.Context, filerAddress string, name string) (*PolicyDocument, error) {
+	if static := e.staticPolicies.Load(); static != nil {
+		if document, found := (*static)[name]; found {
+			if document == nil {
+				return nil, fmt.Errorf("policy %s of the config file cannot be used", name)
+			}
+			return copyPolicyDocument(document), nil
+		}
+	}
+	return e.store.GetPolicy(ctx, filerAddress, name)
+}
+
+// GetPolicy returns the policy document of a config file or of the configured
+// store, or an error when neither has it.
 func (e *PolicyEngine) GetPolicy(ctx context.Context, filerAddress string, name string) (*PolicyDocument, error) {
 	if !e.initialized {
 		return nil, fmt.Errorf("policy engine not initialized")
@@ -495,7 +516,7 @@ func (e *PolicyEngine) GetPolicy(ctx context.Context, filerAddress string, name 
 		return nil, fmt.Errorf("policy name cannot be empty")
 	}
 
-	return e.store.GetPolicy(ctx, filerAddress, name)
+	return e.lookupPolicy(ctx, filerAddress, name)
 }
 
 // DeletePolicy removes a policy from the configured store.
@@ -568,7 +589,7 @@ func (e *PolicyEngine) Evaluate(ctx context.Context, filerAddress string, evalCt
 
 	// Evaluate each policy
 	for _, policyName := range policyNames {
-		policy, err := e.store.GetPolicy(ctx, filerAddress, policyName)
+		policy, err := e.lookupPolicy(ctx, filerAddress, policyName)
 		if err != nil {
 			continue // Skip policies that can't be loaded
 		}

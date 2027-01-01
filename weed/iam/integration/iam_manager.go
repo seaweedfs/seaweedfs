@@ -44,6 +44,8 @@ type IAMManager struct {
 	// staticRoles are the roles of this server's IAM config file, by name, once
 	// LoadStaticRoles has run (see installRoleStore).
 	staticRoles map[string]*RoleDefinition
+	// staticPolicies are the policies of this server's IAM config file, by name
+	staticPolicies map[string]*iam_pb.Policy
 	// oidcRetryMu guards the background refresh retry and which store is
 	// current: cancelOIDCLoad stops the retry, oidcRetryGen names the one
 	// running (0 when none) so at most one runs, and oidcRetryAgain records a
@@ -648,19 +650,45 @@ func (m *IAMManager) SetUserStore(store UserStore) {
 	m.userStore = store
 }
 
+// LoadStaticPolicies installs the policies of the IAM config file.
+func (m *IAMManager) LoadStaticPolicies(ctx context.Context, policies map[string]*policy.PolicyDocument) {
+	m.staticPolicies = make(map[string]*iam_pb.Policy, len(policies))
+	for name, document := range policies {
+		if err := m.CreatePolicy(ctx, "", name, document); err != nil {
+			glog.Warningf("Failed to create policy %s: %v", name, err)
+		}
+		content, err := json.Marshal(document)
+		if err != nil {
+			glog.Warningf("Failed to encode policy %s: %v", name, err)
+		}
+		m.staticPolicies[name] = &iam_pb.Policy{Name: name, Content: string(content)}
+	}
+}
+
+// StaticPolicies returns the policies of the IAM config file by name.
+func (m *IAMManager) StaticPolicies() map[string]*iam_pb.Policy {
+	return m.staticPolicies
+}
+
 // SyncRuntimePolicies keeps zero-config runtime policies available to the
-// in-memory policy engine used by the advanced IAM authorizer.
-func (m *IAMManager) SyncRuntimePolicies(ctx context.Context, policies []*iam_pb.Policy) error {
+// in-memory policy engine used by the advanced IAM authorizer. Those named in
+// static come from config files and go ahead of any policy store.
+func (m *IAMManager) SyncRuntimePolicies(ctx context.Context, policies []*iam_pb.Policy, static map[string]*iam_pb.Policy) error {
 	if !m.initialized || m.policyEngine == nil {
 		return nil
 	}
-	if m.policyEngine.StoreType() != sts.StoreTypeMemory {
-		return nil
-	}
+	inMemory := m.policyEngine.StoreType() == sts.StoreTypeMemory
 
+	staticPolicies := make(map[string]*policy.PolicyDocument, len(static))
 	desiredPolicies := make(map[string]*policy.PolicyDocument, len(policies))
 	for _, runtimePolicy := range policies {
 		if runtimePolicy == nil || runtimePolicy.Name == "" {
+			continue
+		}
+		_, isStatic := static[runtimePolicy.Name]
+		if isStatic {
+			staticPolicies[runtimePolicy.Name] = nil
+		} else if !inMemory {
 			continue
 		}
 
@@ -679,7 +707,15 @@ func (m *IAMManager) SyncRuntimePolicies(ctx context.Context, policies []*iam_pb
 			continue
 		}
 
-		desiredPolicies[runtimePolicy.Name] = &document
+		if isStatic {
+			staticPolicies[runtimePolicy.Name] = &document
+		} else {
+			desiredPolicies[runtimePolicy.Name] = &document
+		}
+	}
+	m.policyEngine.SetStaticPolicies(staticPolicies)
+	if !inMemory {
+		return nil
 	}
 
 	m.runtimePolicyMu.Lock()
