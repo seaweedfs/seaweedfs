@@ -15,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/iam"
 	"github.com/seaweedfs/seaweedfs/weed/iam/providers"
 	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 )
 
 // TrustPolicyValidator interface for validating trust policies during role assumption
@@ -1051,6 +1052,9 @@ func (s *STSService) ValidateSessionToken(ctx context.Context, sessionToken stri
 
 	if sessionToken == "" {
 		return nil, fmt.Errorf(ErrSessionTokenCannotBeEmpty)
+	}
+	if len(sessionToken) > security.MaxTokenLength {
+		return nil, fmt.Errorf(ErrSessionValidationFailed, errors.New("token is too long"))
 	}
 
 	// Validate JWT and extract comprehensive session claims
