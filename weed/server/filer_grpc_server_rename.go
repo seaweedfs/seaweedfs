@@ -628,8 +628,10 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 			return false, err
 		}
 		// For every caller: mounts rename with this, and they keep write-once files.
-		if err := fs.checkRenameWriteOnce(ctx, oldEntry, newParent.Child(req.NewName)); err != nil {
-			return !errors.Is(err, ErrWormEnforced), writeOnceStatus(err)
+		if err := fs.checkRenameWriteOnce(ctx, oldEntry, newParent.Child(req.NewName)); errors.Is(err, ErrWormEnforced) {
+			return false, status.Errorf(codes.PermissionDenied, "%s: %v", newParent.Child(req.NewName), err)
+		} else if err != nil {
+			return true, err
 		}
 		if oldEntry.IsDirectory() {
 			if err := fs.checkRenameTarget(newParent.Child(req.NewName), true); err != nil {

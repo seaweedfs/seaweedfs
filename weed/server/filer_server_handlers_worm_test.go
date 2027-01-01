@@ -282,6 +282,10 @@ func TestNoEntryBelowWriteOnceFile(t *testing.T) {
 				if err != nil || string(entry.Content) != "kept" || entry.IsDirectory() == enforced {
 					t.Errorf("%s = %d %q, file after it: %+v, %v", tc.name, rec.Code, rec.Body.String(), entry, err)
 				}
+				// An extraction reports each member.
+				if refused := rec.Code == http.StatusForbidden || tc.name == "extract" && strings.Contains(rec.Body.String(), ErrWormEnforced.Error()); refused != enforced {
+					t.Errorf("%s = %d %q", tc.name, rec.Code, rec.Body.String())
+				}
 			})
 		}
 	}
@@ -318,8 +322,8 @@ func TestStreamRenameKeepsWriteOnceFiles(t *testing.T) {
 					}
 					return
 				}
-				if status.Code(err) != codes.PermissionDenied {
-					t.Errorf("rename: %v, want PermissionDenied", err)
+				if status.Code(err) != codes.PermissionDenied || !strings.Contains(err.Error(), string(tc.target)+": "+ErrWormEnforced.Error()) {
+					t.Errorf("rename: %v, want PermissionDenied for %s", err, tc.target)
 				}
 				for _, path := range []util.FullPath{"/b/open.txt", locked} {
 					if entry, err := store.FindEntry(context.Background(), path); err != nil || string(entry.Content) != "kept" {

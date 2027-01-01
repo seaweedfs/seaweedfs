@@ -24,6 +24,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/constants"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
@@ -1183,6 +1184,8 @@ func renameRefusal(err error, request *filer_pb.StreamRenameEntryRequest) fuse.S
 		return fuse.Status(syscall.ENOTEMPTY)
 	case said(target + " is not directory"):
 		return fuse.ENOTDIR
+	case said(target + ": " + constants.ErrMsgOperationNotPermitted):
+		return fuse.EPERM // a write-once file is moved or replaced
 	}
 	return fuse.EIO
 }
