@@ -112,6 +112,36 @@ func TestListBucketsFailsWhenABucketDoesNotLoad(t *testing.T) {
 	assert.Error(t, err)
 }
 
+// The owner index has the buckets of the identity itself. One that an action
+// names is read to list it, and is left out only if it does not exist.
+func TestListBucketsFromOwnerIndexFailsWhenABucketDoesNotLoad(t *testing.T) {
+	filer := &ambiguousPutFiler{
+		entries: map[string]*filer_pb.Entry{
+			"/buckets/team-1": {Name: "team-1", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}},
+		},
+		lookupErr:     status.Error(codes.Unavailable, "filer is away"),
+		lookupFailKey: "/buckets/team-1",
+	}
+	s3a := newPutTestServer(t, startFakeFiler(t, filer))
+	s3a.iam = &IdentityAccessManagement{isAuthEnabled: true}
+	bob := &Identity{Name: "bob", Account: &Account{Id: "bob"}, Actions: []Action{"List:team-1", "List:team-missing"}}
+	list := func() ([]ListAllMyBucketsEntry, error) {
+		buckets, _, err := s3a.listBucketsFromOwnerIndex(httptest.NewRequest(http.MethodGet, "/", nil), bob, []string{"team-1", "team-missing"}, "", "", 10)
+		return buckets, err
+	}
+
+	_, err := list()
+	assert.Error(t, err, "the filer does not answer")
+
+	filer.mu.Lock()
+	filer.lookupErr = nil
+	filer.mu.Unlock()
+	buckets, err := list()
+	require.NoError(t, err, "the filer is back")
+	require.Len(t, buckets, 1)
+	assert.Equal(t, "team-1", buckets[0].Name)
+}
+
 // What an ACL grants to everybody does not count while the policy of the
 // bucket, which can deny it, is not known.
 func TestPublicReadLoadsBucketPolicy(t *testing.T) {
