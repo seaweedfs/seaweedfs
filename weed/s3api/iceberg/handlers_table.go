@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"path"
@@ -22,6 +23,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 var errTableNameRequired = errors.New("table name is required")
@@ -1097,6 +1100,10 @@ func isNoSuchTableError(err error) bool {
 // dropped entry did not write is left alone, and so is one that holds an
 // object under Object Lock.
 //
+// The location is held like one of a stage-create while it is deleted. Whoever
+// takes a location looks at those once its own claim is written, and the
+// cleanup looks for claims once it holds the location, so one sees the other.
+//
 // The tablePath is validated to contain only safe, relative segments before
 // being joined with the bucket prefix, so a maliciously crafted location
 // (e.g. containing "..") cannot escape the bucket subtree and delete data
@@ -1119,12 +1126,22 @@ func (s *Server) cleanupStaleTableLocation(ctx context.Context, bucketName, tabl
 	if name == "" || name == "." || name == ".." || name == "/" {
 		return fmt.Errorf("cleanupStaleTableLocation: refusing unsafe table path %q", tablePath)
 	}
+	ctx, cancel := context.WithTimeout(ctx, cleanupMarkerTTL/2)
+	defer cancel()
 	return s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		// The delete of a table has purged it already. What is written there from
+		// now on is not the dropped entry's.
+		if _, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: parentDir, Name: name}); errors.Is(err, filer_pb.ErrNotFound) {
+			return nil
+		}
 		checkUnclaimed := func() error {
 			roots, err := s3tables.CatalogRecordRoots(ctx, client, bucketName)
 			if err != nil {
 				return err
 			}
+			// Another cleanup of the location takes nothing that this one keeps.
+			cleanups := stageCreateMarkerDir(bucketName, []string{cleanupMarkerNamespace}, cleanupMarkerName) + "/"
+			maps.DeleteFunc(roots, func(holder string, _ []string) bool { return strings.HasPrefix(holder, cleanups) })
 			if s3tables.RootClaimed(roots, "", path.Join(parentDir, name)) {
 				return s3tables.ErrLocationInUse
 			}
@@ -1133,6 +1150,17 @@ func (s *Server) cleanupStaleTableLocation(ctx context.Context, bucketName, tabl
 		if err := checkUnclaimed(); err != nil {
 			return err
 		}
+		release, err := s.holdForCleanup(ctx, bucketName, tablePath)
+		if err != nil {
+			return err
+		}
+		unanswered := false
+		defer func() {
+			// A delete that was not answered may still run.
+			if !unanswered {
+				release()
+			}
+		}()
 		if holdsFiles != nil {
 			holds, err := holdsFiles(client, path.Join(parentDir, name))
 			if err != nil {
@@ -1150,9 +1178,13 @@ func (s *Server) cleanupStaleTableLocation(ctx context.Context, bucketName, tabl
 		if err := checkUnclaimed(); err != nil {
 			return err
 		}
-		err := s3tables.RemoveUnlocked(ctx, client, path.Join(parentDir, name))
+		err = s3tables.RemoveUnlocked(ctx, client, path.Join(parentDir, name))
 		if err == nil || errors.Is(err, filer_pb.ErrNotFound) {
 			return nil
+		}
+		switch status.Code(err) {
+		case codes.Canceled, codes.DeadlineExceeded, codes.Unavailable:
+			unanswered = true
 		}
 		return err
 	})
