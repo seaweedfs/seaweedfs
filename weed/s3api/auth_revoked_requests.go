@@ -18,9 +18,9 @@ import (
 )
 
 // inFlightRequests holds the requests the S3 auth middleware admitted for a
-// configured identity, so a change to identities, policies or a bucket policy
-// that revokes their access aborts them, rather than letting a download or
-// upload that started before the change run to its end.
+// configured identity, so a change to identities, policies, a bucket policy or
+// a public access block that revokes their access aborts them, rather than
+// letting a download or upload that started before the change run to its end.
 //
 // Only the middleware's decision is checked again, and as of when the request
 // was admitted: time conditions such as aws:CurrentTime, and a key's

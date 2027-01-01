@@ -35,6 +35,10 @@ const (
 	IamConfigDirectory    = "/etc/iam"
 	IamIdentityFile       = "identity.json"
 	IamPoliciesFile       = "policies.json"
+
+	// IamPolicyMigratedKey is an extended attribute of the file of a policy, as it was made
+	// for a policy of IamPoliciesFile. Whoever writes the file after that takes it away.
+	IamPolicyMigratedKey = "Seaweed-Iam-Policy-Migrated"
 )
 
 // FilerConfVersion is stamped into every configuration this build writes.

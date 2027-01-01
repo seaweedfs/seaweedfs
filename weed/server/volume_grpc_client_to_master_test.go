@@ -1563,3 +1563,17 @@ func TestStuckVolumeKeepalivesStopOnLeave(t *testing.T) {
 		t.Fatalf("%d keepalives after the server left", len(sent))
 	}
 }
+
+// A volume server without masters starts, and heartbeat says that it has none.
+func TestCheckWithMasterWithoutMasters(t *testing.T) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		(&VolumeServer{}).checkWithMaster()
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("waits for a master, and has none to ask")
+	}
+}

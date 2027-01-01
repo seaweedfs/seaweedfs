@@ -1,0 +1,93 @@
+name: "VFS Kernel Module Builds"
+
+# Compiles the kernel module against the headers of each supported kernel. When
+# an entry fails on a new kernel, add a shim to compat.h. `optional` entries show
+# what is coming and do not fail the run.
+on:
+  pull_request:
+    branches: [ master ]
+    paths:
+      - 'seaweed-vfs/kernel/**'
+      - '.github/workflows/seaweed-vfs-kernel.yml'
+  push:
+    branches: [ master ]
+    paths:
+      - 'seaweed-vfs/kernel/**'
+      - '.github/workflows/seaweed-vfs-kernel.yml'
+  workflow_dispatch:
+  schedule:
+    # The images of sid and rawhide get new kernel headers at any time.
+    - cron: '0 3 * * *'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: "build: ${{ matrix.label }}"
+    if: github.event_name != 'schedule' || github.repository == 'seaweedfs/seaweedfs'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    continue-on-error: ${{ matrix.optional || false }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: "6.1, Debian 12"
+            expect: "6.1."
+            image: debian:bookworm
+            install: apt-get update && apt-get install -y build-essential kmod linux-headers-amd64
+            kdir: /usr/src/linux-headers-*-amd64
+          - label: "6.8, Ubuntu 24.04"
+            expect: "6.8."
+            image: ubuntu:24.04
+            install: apt-get update && apt-get install -y build-essential kmod linux-headers-generic
+            kdir: /usr/src/linux-headers-*-generic
+          - label: "6.12, Debian 13"
+            expect: "6.12."
+            image: debian:trixie
+            install: apt-get update && apt-get install -y build-essential kmod linux-headers-amd64
+            kdir: /usr/src/linux-headers-*-amd64
+          - label: "6.12 cloud, Debian 13"
+            expect: "6.12."
+            image: debian:trixie
+            install: apt-get update && apt-get install -y build-essential kmod linux-headers-cloud-amd64
+            kdir: /usr/src/linux-headers-*-cloud-amd64
+          - label: "6.12, RHEL 10"
+            expect: "6.12."
+            image: almalinux:10
+            install: dnf install -y gcc make kmod kernel-devel
+            kdir: /usr/src/kernels/*
+          - label: "newest, Debian sid"
+            image: debian:sid
+            install: apt-get update && apt-get install -y build-essential kmod linux-headers-amd64
+            kdir: /usr/src/linux-headers-*-amd64
+          - label: "newest, Fedora rawhide"
+            image: fedora:rawhide
+            install: dnf install -y gcc make kmod kernel-devel
+            kdir: /usr/src/kernels/*
+            optional: true
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Build in ${{ matrix.image }}
+        run: |
+          docker run --rm -v "$PWD/seaweed-vfs/kernel":/src -w /src ${{ matrix.image }} bash -euxc '
+            ${{ matrix.install }}
+            KDIR=$(ls -d ${{ matrix.kdir }} | grep -vi common | sort -V | tail -1)
+            test -d "$KDIR"
+            KR=$(cat "$KDIR/include/config/kernel.release")
+            echo "Building against $KR"
+            # an image that moved to another kernel no longer tests what the label says
+            case "$KR" in "${{ matrix.expect }}"*) ;; *) echo "::error::expected ${{ matrix.expect }}x, got $KR"; exit 1 ;; esac
+            make KDIR="$KDIR"
+            modinfo seaweedvfs.ko | grep -E "vermagic|version:"
+          '

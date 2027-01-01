@@ -8,7 +8,12 @@ on:
       - 'go.mod'
       - 'go.sum'
       - '.github/workflows/go.yml'
+  # Full set only: on a pull request this runs when it has the label full-ci,
+  # and every night on master. See .github/PR_CHECKS.md.
+  schedule:
+    - cron: '36 9 * * *'
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
     branches: [ master ]
     paths:
       - '**/*.go'
@@ -28,6 +33,7 @@ jobs:
   vet:
     name: Go Vet
     runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     steps:
     - name: Check out code into the Go module directory
       uses: actions/checkout@v7
@@ -51,6 +57,7 @@ jobs:
   build:
     name: Build
     runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     steps:
     - name: Check out code into the Go module directory
       uses: actions/checkout@v7
@@ -65,6 +72,7 @@ jobs:
   test:
     name: Test
     runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     services:
       redis:
         image: redis:8
@@ -115,6 +123,7 @@ jobs:
   build-azurekms:
     name: Build and test with azurekms tag
     runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     steps:
     - name: Check out code into the Go module directory
       uses: actions/checkout@v7

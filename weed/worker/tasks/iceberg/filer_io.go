@@ -232,15 +232,6 @@ func isFilerNotFound(err error) bool {
 	return errors.Is(err, filer_pb.ErrNotFound) || status.Code(err) == codes.NotFound
 }
 
-// resolveFilerPath returns the filer path that actually holds a referenced
-// file: the verbatim spelling first, then the percent-decoded one. Writers
-// may record a path with escaped segments while the S3 layer decoded the key
-// before storing the object.
-func resolveFilerPath(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName, dataPath, icebergPath string) (string, error) {
-	_, fullPath, err := lookupResolvedEntry(ctx, client, bucketName, dataPath, icebergPath)
-	return fullPath, err
-}
-
 // errOutsideTable is the answer for a reference to a file that is not below
 // the table's directory.
 var errOutsideTable = errors.New("outside the table's directory")
