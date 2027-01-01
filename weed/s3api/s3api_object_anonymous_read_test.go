@@ -455,7 +455,53 @@ func TestWriteToVersionFileKey(t *testing.T) {
 		require.Equal(t, s3err.ErrNone, s3a.checkVersionFileWrite("b", "o.versions/v_v2", "t"), state)
 		require.Equal(t, s3err.ErrNone, s3a.checkVersionFileWrite("b", "u.versions/v_literal", "t"), state)
 		require.Equal(t, s3err.ErrNone, s3a.checkVersionFileWrite("b", "o", "t"), state)
+
+		for _, key := range []string{"o.versions/v_v1/x", "o.versions/v_v1/d/", "o.versions/v_v1/d/x.versions/v_v2", "o.versions/v_null/x", "u.versions/v_null/"} {
+			require.Equal(t, s3err.ErrAccessDenied, s3a.checkVersionFileWrite("b", key, "t"), "%s %s", state, key)
+			_, code := s3a.deleteVersionedObject(httptest.NewRequest(http.MethodDelete, "/b/"+key, nil), "b", key, "", state, nil)
+			require.Equal(t, s3err.ErrAccessDenied, code, "%s %s", state, key)
+		}
+		for _, key := range []string{"o.versions/v_v2/x", "u.versions/v_literal/x", "o.versions/x/y", "o.versions/v_nullable/x"} {
+			require.Equal(t, s3err.ErrNone, s3a.checkVersionFileWrite("b", key, "t"), "%s %s", state, key)
+		}
 	}
+}
+
+func TestMarkNotVersion(t *testing.T) {
+	s3a, _ := newAnonymousReadTestServer(t)
+	const id = "400000000000000100000000000000ab"
+	for _, tc := range []struct{ key, stamped, want string }{
+		{"o.versions/v_" + id, "", "null"},
+		{"d/.versions/v_" + id, "", "null"},
+		{"o.versions/v_" + id, id, id},
+		{"o.versions/v_literal", "", ""},
+		{"o.versions/v_null", "", ""},
+		{"o/v_" + id, "", ""},
+		{"o", "", ""},
+	} {
+		entry := &filer_pb.Entry{}
+		if tc.stamped != "" {
+			entry.Extended = map[string][]byte{s3_constants.ExtVersionIdKey: []byte(tc.stamped)}
+		}
+		s3a.markNotVersion(tc.key, entry)
+		require.Equal(t, tc.want, string(entry.Extended[s3_constants.ExtVersionIdKey]), tc.key)
+	}
+}
+
+func TestClearedMarkerKeepsTheLatestVersionPointer(t *testing.T) {
+	entry := &filer_pb.Entry{Name: "o.versions", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mime: "text/plain"}, Extended: map[string][]byte{
+		s3_constants.ExtETagKey:                  []byte("etag"),
+		s3_constants.ExtVersionIdKey:             []byte("null"),
+		s3_constants.ExtLatestVersionIdKey:       []byte("v1"),
+		s3_constants.ExtLatestVersionFileNameKey: []byte("v_v1"),
+		s3_constants.ExtNullVersionIsLatestKey:   []byte("true"),
+	}}
+	clearDirectoryMarkerMetadata(entry)
+	require.Equal(t, map[string][]byte{
+		s3_constants.ExtLatestVersionIdKey:       []byte("v1"),
+		s3_constants.ExtLatestVersionFileNameKey: []byte("v_v1"),
+		s3_constants.ExtNullVersionIsLatestKey:   []byte("true"),
+	}, entry.Extended)
 }
 
 func TestWriteToVersionFileKeyReadsLogicalOwner(t *testing.T) {
