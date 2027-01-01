@@ -38,6 +38,10 @@ const (
 // S3 object key limits
 const (
 	MaxS3ObjectKeyLength = 1024
+
+	// MaxBucketNameLength is the default limit of the filer for a name, as a bucket
+	// that was not created through S3 can have more than the 63 bytes of S3.
+	MaxBucketNameLength = 255
 )
 
 // Standard S3 HTTP request constants
