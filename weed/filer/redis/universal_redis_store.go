@@ -226,14 +226,13 @@ func (store *UniversalRedisStore) DeleteFolderChildren(ctx context.Context, full
 	}
 
 	// The list goes with its last name. Deleting it as a whole would also drop the
-	// names of entries made since it was read.
+	// names of entries made since it was read. The list of a subfolder stays: the
+	// caller has emptied that, so what is listed there is new.
 	for _, fileName := range members {
 		path := util.NewFullPath(string(fullpath), fileName)
 		if err = store.DeleteEntry(ctx, path); err != nil {
 			return fmt.Errorf("delete folder %s: %w", fullpath, err)
 		}
-		// not efficient, but need to remove if it is a directory
-		store.Client.Del(ctx, genDirectoryListKey(string(path)))
 	}
 
 	return nil

@@ -551,6 +551,23 @@ func TestDeleteFolderChildrenKeepsTheNamesOfNewEntries(t *testing.T) {
 	}
 }
 
+// Another filer creates an entry in a subfolder that was emptied before its parent is.
+func TestDeleteFolderChildrenKeepsTheListOfASubfolder(t *testing.T) {
+	store, dir := newTestStore(t)
+	sub := dir.Child("sub")
+	insertTestEntry(t, store, sub)
+	t.Cleanup(func() { store.DeleteFolderChildren(context.Background(), sub) })
+	insertTestEntry(t, store, sub.Child("new"))
+
+	if err := store.DeleteFolderChildren(context.Background(), dir); err != nil {
+		t.Fatal(err)
+	}
+
+	if names := listNames(t, store, sub); !slices.Equal(names, []string{"new"}) {
+		t.Fatalf("listed %v, want [new]", names)
+	}
+}
+
 // Another filer deletes the entry after the update read it.
 func TestUpdateEntryOfADeletedEntryListsItAgain(t *testing.T) {
 	for _, tc := range []struct {
