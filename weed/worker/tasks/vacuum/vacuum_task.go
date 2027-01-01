@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"slices"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -11,6 +12,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/worker_pb"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/storage/volume_replica"
 	"github.com/seaweedfs/seaweedfs/weed/worker/types"
 	"github.com/seaweedfs/seaweedfs/weed/worker/types/base"
 	"google.golang.org/grpc"
@@ -92,6 +95,9 @@ func (t *VacuumTask) Execute(ctx context.Context, params *worker_pb.TaskParams) 
 		}).Info("No replica meets vacuum criteria, skipping")
 		t.ReportProgress(100.0)
 		return nil
+	}
+	if targets, err = t.withoutMissedDeletes(ctx, targets); err != nil {
+		return err
 	}
 	t.vacuumTargets = targets
 
@@ -221,6 +227,30 @@ func (t *VacuumTask) checkVacuumEligibility(ctx context.Context) ([]string, map[
 		eligible = append(eligible, server)
 	}
 	return eligible, ratios, nil
+}
+
+// withoutMissedDeletes brings the copies the deletes they missed, and returns
+// the targets that no longer hold the only record of one, as the master's
+// vacuum does.
+func (t *VacuumTask) withoutMissedDeletes(ctx context.Context, targets []string) ([]string, error) {
+	syncCtx, cancel := context.WithTimeout(ctx, t.vacuumTimeout(time.Minute))
+	defer cancel()
+	servers := make([]pb.ServerAddress, len(t.servers))
+	for i, server := range t.servers {
+		servers[i] = pb.ServerAddress(server)
+	}
+	_, safe, err := volume_replica.SyncMissedDeletes(syncCtx, t.grpcDialOption, needle.VolumeId(t.volumeID), t.collection, servers)
+	if err == nil {
+		return targets, nil
+	}
+	kept := slices.DeleteFunc(slices.Clone(targets), func(server string) bool {
+		return !slices.Contains(safe, pb.ServerAddress(server))
+	})
+	if len(kept) == 0 {
+		return nil, fmt.Errorf("not vacuuming volume %d, whose deletes are not on every copy: %w", t.volumeID, err)
+	}
+	glog.Warningf("vacuuming volume %d on %v only, its deletes are not on every copy: %v", t.volumeID, kept, err)
+	return kept, nil
 }
 
 // checkOneVacuumEligibility returns a replica's garbage ratio and whether it has
