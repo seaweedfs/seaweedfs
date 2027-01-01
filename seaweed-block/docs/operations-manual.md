@@ -137,8 +137,8 @@ systemd and root access.
      5 seconds, the new connection is refused as busy. That limit decides who gets in; it does not promise an answer
      within 5 seconds. NVMe multipath to one volume is not supported: a second path of the same host ends the first.
      This holds for NVMe/TCP only, not for iSCSI or NVMe/RDMA.
-     A host that vanished without closing its connection keeps its place until TCP gives it up: about 2.5 minutes
-     with nothing on the way to it, else about 15 minutes with the default settings of Linux.
+     A host that vanished without closing its connection keeps its place until TCP gives it up: on Linux 30 seconds,
+     and up to 35 with nothing on the way to it.
      **This rule does not keep out a host that was only cut off.** It can still have its file system mounted. If
      another host was connected in between and has left, the first one gets in when it connects again, and sends its
      unanswered writes over the newer data: its new login looks like any other. Before another host uses the volume,

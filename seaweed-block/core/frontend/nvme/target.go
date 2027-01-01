@@ -473,6 +473,9 @@ func (t *Target) acceptLoop(ln net.Listener) {
 				return
 			}
 		}
+		if err := frontend.EndIfHostVanishes(conn); err != nil {
+			t.logger.Printf("nvme: a host that vanishes will keep its place: %v", err)
+		}
 		login, ok := t.takePlace()
 		if !ok {
 			_ = conn.Close() // without an answer: a real host tries again
