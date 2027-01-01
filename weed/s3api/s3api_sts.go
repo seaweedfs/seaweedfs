@@ -21,6 +21,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/iam/ldap"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/util/request_id"
 )
@@ -407,7 +408,7 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Validate AWS SigV4 authentication
-	identity, _, _, _, sigErrCode := h.iam.verifyV4Signature(r, false)
+	identity, cred, _, _, sigErrCode := h.iam.verifyV4Signature(r, false)
 	if sigErrCode != s3err.ErrNone {
 		glog.V(2).Infof("AssumeRole SigV4 verification failed: %v", sigErrCode)
 		h.writeSTSErrorResponse(w, r, STSErrAccessDenied,
@@ -530,6 +531,7 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 		if assumesSelf && !callerIsSession {
 			// The user's own, not those of a role that has the user's name.
 			claims.Policies = h.iam.attachedPolicyNames(identity)
+			h.bindToAccessKey(claims, cred)
 		}
 		if !sessionIsAdmin {
 			return
@@ -764,7 +766,7 @@ func (h *STSHandlers) handleGetFederationToken(w http.ResponseWriter, r *http.Re
 	}
 
 	// Validate AWS SigV4 authentication
-	identity, _, _, _, sigErrCode := h.iam.verifyV4Signature(r, false)
+	identity, cred, _, _, sigErrCode := h.iam.verifyV4Signature(r, false)
 	if sigErrCode != s3err.ErrNone {
 		glog.V(2).Infof("GetFederationToken SigV4 verification failed: %v", sigErrCode)
 		h.writeSTSErrorResponse(w, r, STSErrAccessDenied,
@@ -831,6 +833,7 @@ func (h *STSHandlers) handleGetFederationToken(w http.ResponseWriter, r *http.Re
 	claims := sts.NewSTSSessionClaims(sessionId, h.stsService.Config.Issuer, expiration).
 		WithSessionName(name).
 		WithRoleInfo(identity.PrincipalArn, federatedUserId, federatedUserArn)
+	h.bindToAccessKey(claims, cred)
 
 	// Embed the caller's effective policies into the token.
 	// Merge the policies of the SigV4 identity and its groups with those the
@@ -917,6 +920,12 @@ func (h *STSHandlers) handleGetFederationToken(w http.ResponseWriter, r *http.Re
 	xmlResponse.ResponseMetadata.RequestId = request_id.GetFromRequest(r)
 
 	s3err.WriteXMLResponse(w, r, http.StatusOK, xmlResponse)
+}
+
+// bindToAccessKey makes a session with the caller's own rights end with the key
+// that the caller signed the request with.
+func (h *STSHandlers) bindToAccessKey(claims *sts.STSSessionClaims, cred *Credential) {
+	claims.WithBoundAccessKey(cred.AccessKey, s3_constants.StoredCredentialFingerprint(h.iam.stsSigningKey(), cred.AccessKey, cred.SecretKey))
 }
 
 // prepareSTSCredentials extracts common shared logic for credential generation

@@ -38,11 +38,13 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/gorilla/mux"
 	"golang.org/x/net/http/httpguts"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	weed_iam "github.com/seaweedfs/seaweedfs/weed/iam"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
+	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
 
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
@@ -126,16 +128,21 @@ func normalizePayloadHash(payloadHashValue string) string {
 	return payloadHashValue
 }
 
-// requestSigningScope extracts the region and service from the SigV4
-// credential scope (…/region/service/aws4_request), so a failed request can be
-// answered in that service's error envelope.
-func requestSigningScope(r *http.Request) (region, service string) {
-	credential := r.URL.Query().Get("X-Amz-Credential")
-	if credential == "" {
+// RequestSigningScope extracts the region and service from the SigV4
+// credential scope (…/region/service/aws4_request). The service selects the API,
+// so the scope has to come from the credential that authentication verifies.
+func RequestSigningScope(r *http.Request) (region, service string) {
+	var credential string
+	switch {
+	case isRequestSignatureV2(r) || isRequestPresignedSignatureV2(r):
+		// Signature V2 has no scope.
+	case isRequestPresignedSignatureV4(r):
+		credential = r.URL.Query().Get("X-Amz-Credential")
+	case isRequestSignatureV4(r):
 		v4Auth := strings.Replace(r.Header.Get("Authorization"), " ", "", -1)
 		v4Auth = strings.TrimPrefix(v4Auth, signV4Algorithm)
 		for _, field := range strings.Split(v4Auth, ",") {
-			if cred, ok := strings.CutPrefix(field, "Credential="); ok {
+			if cred, ok := strings.CutPrefix(strings.TrimSpace(field), "Credential="); ok {
 				credential = cred
 				break
 			}
@@ -419,19 +426,10 @@ hostCandidates:
 		if found {
 			s3_constants.RecordStoredAccessKeyId(r.Context(), cred.AccessKey, cred.SecretKey)
 		}
-		signedBucket, signedByVirtualHost := bucketFromVirtualHost(matchedHost, iam.domain)
-		hostBucket, routedByHost := bucketFromVirtualHost(r.Host, iam.domain)
-		if !signedByVirtualHost && routedByHost {
-			if h, port, err := net.SplitHostPort(r.Host); err == nil && matchedHost == h && (port == "80" || port == "443") {
-				signedBucket = hostBucket
-			}
-		}
-		if signedByVirtualHost || routedByHost {
-			if routedBucket, _ := s3_constants.GetBucketAndObject(r); routedBucket != "" && routedBucket != signedBucket {
-				glog.V(2).Infof("reject %s %s: signed host %q implies bucket %q but routed to %q",
-					r.Method, r.URL.Path, matchedHost, signedBucket, routedBucket)
-				return nil, nil, "", nil, s3err.ErrAccessDenied
-			}
+		if !iam.signedHostAddressesRoute(r, matchedHost, authInfo) {
+			glog.V(2).Infof("reject %s %s: signed host %q does not address the route of host %q",
+				r.Method, r.URL.Path, matchedHost, r.Host)
+			return nil, nil, "", nil, s3err.ErrAccessDenied
 		}
 		if authInfo.IsPresigned {
 			if errCode = applyPresignedQueryHeaders(r); errCode != s3err.ErrNone {
@@ -521,11 +519,32 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 	// session at its next request instead of at its expiry. Sessions minted
 	// before the binding existed carry only the audit field and stay unbound.
 	if sessionInfo.IdentityProvider == icebergVendedCredentialsProvider && sessionInfo.BoundAccessKeyId != "" {
-		if errCode := iam.vendedSessionKeyLive(sessionInfo.ExternalUserId, sessionInfo.BoundAccessKeyId, sessionInfo.BoundAccessKeyFingerprint); errCode != s3err.ErrNone {
+		if errCode := iam.sessionKeyLive(sessionInfo.ExternalUserId, sessionInfo.BoundAccessKeyId, sessionInfo.BoundAccessKeyFingerprint); errCode != s3err.ErrNone {
 			glog.V(2).Infof("vended STS session %s: identity %q or the access key it was vended for is gone, disabled or inactive",
 				sessionInfo.SessionId, sessionInfo.ExternalUserId)
 			return nil, nil, errCode
 		}
+	}
+
+	// A federation token, or a session a user assumed for itself, has the user
+	// where others have a role. It has the rights the user has now, and ends
+	// with the user or the key it was requested with.
+	policyNames, userIsAdmin := sessionInfo.Policies, false
+	owner := utils.ExtractUserNameFromPrincipal(sessionInfo.RoleArn)
+	if owner != "" {
+		user := iam.lookupByIdentityName(owner)
+		if user == nil || user.Disabled {
+			glog.V(2).Infof("STS session %s: user %q is gone or disabled", sessionInfo.SessionId, owner)
+			return nil, nil, s3err.ErrInvalidAccessKeyID
+		}
+		// Sessions issued by earlier versions do not name their key.
+		if sessionInfo.BoundAccessKeyId != "" {
+			if errCode := iam.sessionKeyLive(owner, sessionInfo.BoundAccessKeyId, sessionInfo.BoundAccessKeyFingerprint); errCode != s3err.ErrNone {
+				glog.V(2).Infof("STS session %s: the access key of user %q it was requested with is gone or inactive", sessionInfo.SessionId, owner)
+				return nil, nil, errCode
+			}
+		}
+		policyNames, userIsAdmin = iam.attachedPolicyNames(user), user.isAdmin()
 	}
 
 	// Validate required credential fields
@@ -559,6 +578,13 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 	// Token attributes reach the request context; only the bearer path asserts trusted issuers.
 	delete(claims, "seaweed:oidc-issuers")
 	delete(claims, s3_constants.SessionOwnersClaim)
+	if owner != "" {
+		delete(claims, "is_admin")
+		// A federation token has the policies of an admin only.
+		if userIsAdmin && utils.ExtractRoleNameFromPrincipal(sessionInfo.Principal) != "" {
+			claims["is_admin"] = true
+		}
+	}
 	if integration, ok := iam.iamIntegration.(*S3IAMIntegration); ok {
 		claims[s3_constants.SessionOwnersClaim] = integration.stsService.SessionOwners(sessionInfo)
 	}
@@ -587,8 +613,8 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 		Account:      &Account{Id: principal, DisplayName: sessionInfo.SessionName, EmailAddress: principal + "@seaweedfs.local"},
 		Credentials:  []*Credential{cred},
 		PrincipalArn: sessionInfo.Principal,
-		PolicyNames:  sessionInfo.Policies, // Populate PolicyNames for IAM authorization
-		Claims:       claims,               // Populate Claims for policy variable substitution
+		PolicyNames:  policyNames, // Populate PolicyNames for IAM authorization
+		Claims:       claims,      // Populate Claims for policy variable substitution
 	}
 	// ParentUser is set only for OIDC-federated sessions (see
 	// AssumeRoleWithWebIdentity), so it gates the audit identity claim: without
@@ -604,13 +630,13 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 	return identity, cred, s3err.ErrNone
 }
 
-// vendedSessionKeyLive answers ErrNone while owner is a known, enabled
+// sessionKeyLive answers ErrNone while owner is a known, enabled
 // identity holding accessKey as an active, unexpired credential, and
 // ErrInvalidAccessKeyID (as for an unknown key) otherwise. A fingerprint set
 // at mint time must still match, so a key re-created under the same id does
 // not revive sessions the deleted original had carried. One map lookup under
 // the read lock.
-func (iam *IdentityAccessManagement) vendedSessionKeyLive(owner, accessKey, fingerprint string) s3err.ErrorCode {
+func (iam *IdentityAccessManagement) sessionKeyLive(owner, accessKey, fingerprint string) s3err.ErrorCode {
 	if owner == "" || accessKey == "" {
 		return s3err.ErrInvalidAccessKeyID
 	}
@@ -868,7 +894,7 @@ func (iam *IdentityAccessManagement) checkSigningRegion(region, service string, 
 // checkUnverifiedSigningRegion checks the region of a signature that open mode
 // does not verify, so a client signing for the wrong region still hears it.
 func (iam *IdentityAccessManagement) checkUnverifiedSigningRegion(r *http.Request) s3err.ErrorCode {
-	region, service := requestSigningScope(r)
+	region, service := RequestSigningScope(r)
 	if service == "" {
 		return s3err.ErrNone
 	}
@@ -1331,6 +1357,47 @@ func bucketFromVirtualHost(host, domainConfig string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+type virtualHostRouteKey struct{}
+
+// markVirtualHostRoute records that the router took the bucket from the Host header.
+func markVirtualHostRoute(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), virtualHostRouteKey{}, true)))
+	})
+}
+
+func isVirtualHostRoute(r *http.Request) bool {
+	marked, _ := r.Context().Value(virtualHostRouteKey{}).(bool)
+	return marked
+}
+
+// signedHostAddressesRoute reports whether the matched route serves what the signer
+// addressed: one path names different resources in path style, under a virtual host
+// and on a route without a bucket.
+func (iam *IdentityAccessManagement) signedHostAddressesRoute(r *http.Request, signedHost string, authInfo *v4AuthInfo) bool {
+	// The canonical request holds the trimmed value.
+	signedHost = strings.TrimSpace(signedHost)
+	signedBucket, signedVirtualHost := bucketFromVirtualHost(signedHost, iam.domain)
+	routedBucket, _ := s3_constants.GetBucketAndObject(r)
+	switch {
+	case routedBucket == "" && (authInfo.Service != "s3" || mux.CurrentRoute(r) == nil): // or never routed
+		return true
+	case routedBucket == "" && authInfo.IsPresigned:
+		// ListBuckets is the only S3 operation without a bucket.
+		return !signedVirtualHost && r.Method == http.MethodGet && r.URL.Path == "/"
+	case routedBucket == "":
+		// Catalog clients sign for s3 too, and their host may be below the domain.
+		return !signedVirtualHost || r.URL.Path != "/"
+	case !isVirtualHostRoute(r):
+		return !signedVirtualHost
+	case signedVirtualHost:
+		return signedBucket == routedBucket
+	}
+	// A signed host leaves out port 80 or 443, which the domain may name.
+	host, port, err := net.SplitHostPort(r.Host)
+	return err == nil && signedHost == host && (port == "80" || port == "443")
 }
 
 // joinSignedHost renders host:port the way AWS SDKs sign it: default ports are stripped

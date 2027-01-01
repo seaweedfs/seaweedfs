@@ -39,8 +39,7 @@ type IAMManager struct {
 	userStore         UserStore
 	oidcProviderStore OIDCProviderStore
 	// staticOIDCProviders are the OIDC providers of this server's IAM config
-	// file, by ARN. With an in-memory store they are also written to the
-	// store; a persistent store never holds them (see installOIDCProviderStore).
+	// file, by ARN. No store holds them (see installOIDCProviderStore).
 	staticOIDCProviders map[string]*OIDCProviderRecord
 	// staticRoles are the roles of this server's IAM config file, by name, once
 	// LoadStaticRoles has run (see installRoleStore).
@@ -138,11 +137,7 @@ func (m *IAMManager) PurgeRevokedSessions(ctx context.Context) (int, error) {
 // SetOIDCProviderStore configures the IAM-managed OIDC provider store. When
 // nil, OIDC provider IAM actions return ServiceNotReady.
 func (m *IAMManager) SetOIDCProviderStore(store OIDCProviderStore) {
-	var stsConfig *sts.STSConfig
-	if m.stsService != nil {
-		stsConfig = m.stsService.Config
-	}
-	m.installOIDCProviderStore(store, stsConfig)
+	m.installOIDCProviderStore(store)
 }
 
 // GetOIDCProviderStore returns the configured store (may be nil).
@@ -188,7 +183,7 @@ func (m *IAMManager) ListOIDCProviders(ctx context.Context) ([]*OIDCProviderReco
 	if err != nil {
 		return nil, err
 	}
-	// A persistent store does not hold the config file's providers.
+	// The store does not hold the config file's providers.
 	seen := make(map[string]bool, len(records))
 	for _, rec := range records {
 		seen[rec.ARN] = true
@@ -198,6 +193,7 @@ func (m *IAMManager) ListOIDCProviders(ctx context.Context) ([]*OIDCProviderReco
 			records = append(records, copyOIDCProviderRecord(static))
 		}
 	}
+	slices.SortFunc(records, func(a, b *OIDCProviderRecord) int { return strings.Compare(a.ARN, b.ARN) })
 	return records, nil
 }
 
@@ -449,8 +445,7 @@ type IAMConfig struct {
 	Roles *RoleStoreConfig `json:"roleStore"`
 
 	// OIDCProviders configures the IAM-managed OIDC provider store. Optional;
-	// if absent the manager defaults to an in-memory store hydrated from
-	// STS.Providers at boot.
+	// if absent the manager defaults to an in-memory store.
 	OIDCProviders *OIDCProviderStoreConfig `json:"oidcProviderStore,omitempty"`
 }
 
@@ -492,6 +487,10 @@ type RoleDefinition struct {
 	// are read for each request, so a change is in force for the sessions that
 	// the role already has. A document is not changed in place, only replaced.
 	InlinePolicies map[string]*policy.PolicyDocument `json:"inlinePolicies,omitempty"`
+
+	// Tags are the tags of the role, in the order they were added. A tag is not
+	// changed in place, only replaced.
+	Tags []*iam_pb.UserTag `json:"tags,omitempty"`
 
 	// Description is an optional description of the role
 	Description string `json:"description,omitempty"`
@@ -741,9 +740,7 @@ func (m *IAMManager) Initialize(config *IAMConfig, filerAddressProvider func() s
 	}
 	m.roleStore = roleStore
 
-	// Initialize OIDC provider store and hydrate from static configuration so
-	// the read-only IAM API can return the same providers the STS service
-	// already accepts. Mutations will land in Phase 2b.
+	// Initialize OIDC provider store
 	if err := m.initOIDCProviderStore(config); err != nil {
 		return fmt.Errorf("failed to initialize OIDC provider store: %w", err)
 	}
@@ -752,58 +749,40 @@ func (m *IAMManager) Initialize(config *IAMConfig, filerAddressProvider func() s
 	return nil
 }
 
-// initOIDCProviderStore creates the OIDC provider store and seeds it from the
-// static STS provider configuration. The static path remains the bootstrap
-// source: each enabled OIDC entry under STS.Providers is mirrored as an
-// OIDCProviderRecord so the IAM API surfaces the same set the STS service
-// validates against.
+// initOIDCProviderStore creates the OIDC provider store, and describes the
+// providers under STS.Providers for the IAM API.
 func (m *IAMManager) initOIDCProviderStore(config *IAMConfig) error {
 	store, err := m.createOIDCProviderStore(config.OIDCProviders)
 	if err != nil {
 		return err
 	}
-	m.installOIDCProviderStore(store, config.STS)
+	m.staticOIDCProviders = staticOIDCProviderRecords(config.STS)
+	m.installOIDCProviderStore(store)
 	return nil
 }
 
 // installOIDCProviderStore makes store the manager's OIDC provider store.
 //
 // The IAM config file's providers are reported by the IAM API alongside the
-// stored ones. An in-memory store holds them as records, as it always has. A
-// persistent store never does: it outlives this process and may be shared by
-// S3 servers with different config files, so a record written from one file
-// would outlive its removal from that file and be trusted by every server.
-// Those providers stay in memory (staticOIDCProviders) and STS keeps serving
-// them from its static configuration; the store holds only providers created
+// stored ones, but are never written to the store: STS prefers a provider
+// built from a record, and a record lacks settings such as roleMapping and
+// jwksUri. A persistent store may also be shared by S3 servers with different
+// config files, and would keep a provider that has left its file. Those
+// providers stay in memory (staticOIDCProviders) and STS keeps serving them
+// from its static configuration; the store holds only providers created
 // through the IAM API, and those are loaded into STS here.
 //
 // A provider stored under the same ARN as a config-file provider takes
 // precedence, in the IAM API as in STS, which already prefers IAM-managed
 // providers so that an API call can shadow a bootstrap entry. Deleting the
 // stored provider brings the config-file one back.
-func (m *IAMManager) installOIDCProviderStore(store OIDCProviderStore, stsConfig *sts.STSConfig) {
+func (m *IAMManager) installOIDCProviderStore(store OIDCProviderStore) {
 	// Cancel the old store's retry and switch stores in one step, so a failed
 	// refresh of the old store cannot start a retry after the cancel.
 	m.oidcRetryMu.Lock()
 	m.stopOIDCRetryLocked()
 	m.oidcProviderStore = store
 	m.oidcRetryMu.Unlock()
-	m.staticOIDCProviders = staticOIDCProviderRecords(stsConfig)
-	if _, inMemory := store.(*MemoryOIDCProviderStore); inMemory {
-		ctx := context.Background()
-		now := time.Now().UTC()
-		for _, rec := range m.staticOIDCProviders {
-			mirrored := copyOIDCProviderRecord(rec)
-			mirrored.CreatedAt, mirrored.UpdatedAt = now, now
-			if err := store.StoreProvider(ctx, m.getFilerAddress(), mirrored); err != nil {
-				glog.Warningf("mirror static OIDC provider %s into store: %v", rec.ARN, err)
-			}
-		}
-		// The store now holds them and the API may change them, as before;
-		// the overlay is only for stores that must not hold them.
-		m.staticOIDCProviders = nil
-		return
-	}
 	// The metadata subscription only reports changes made from now on, so
 	// providers already in the store would stay unknown until one changes; a
 	// failed load is retried (RefreshOIDCProvidersFromStore).
@@ -1092,27 +1071,22 @@ func (m *IAMManager) createOIDCProviderStore(cfg *OIDCProviderStoreConfig) (OIDC
 	return nil, fmt.Errorf("unsupported OIDC provider store type: %s", cfg.StoreType)
 }
 
-// extractClientIDs reads a single clientId or a clientIds list from the
-// provider's static config map. Mirrors the OIDCConfig schema.
+// extractClientIDs reads clientId and the clientIds list from the provider's
+// static config map. A provider accepts both, see OIDCProvider.AllowedAudiences.
 func extractClientIDs(cfg map[string]interface{}) []string {
 	if cfg == nil {
 		return nil
 	}
-	if list, ok := cfg["clientIds"].([]interface{}); ok {
-		out := make([]string, 0, len(list))
-		for _, v := range list {
-			if s, ok := v.(string); ok && s != "" {
-				out = append(out, s)
-			}
-		}
-		if len(out) > 0 {
-			return out
+	var out []string
+	if id := extractString(cfg, "clientId"); id != "" {
+		out = append(out, id)
+	}
+	for _, id := range extractStringList(cfg, "clientIds") {
+		if !slices.Contains(out, id) {
+			out = append(out, id)
 		}
 	}
-	if id, ok := cfg["clientId"].(string); ok && id != "" {
-		return []string{id}
-	}
-	return nil
+	return out
 }
 
 // extractStringList reads a JSON string array out of the provider's static
@@ -1182,13 +1156,43 @@ func (m *IAMManager) createRoleStoreWithProvider(config *RoleStoreConfig, filerA
 	}
 }
 
-// RegisterIdentityProvider registers an identity provider
+// RegisterIdentityProvider registers an identity provider of the IAM config file
 func (m *IAMManager) RegisterIdentityProvider(provider providers.IdentityProvider) error {
 	if !m.initialized {
 		return fmt.Errorf("IAM manager not initialized")
 	}
 
-	return m.stsService.RegisterProvider(provider)
+	if err := m.stsService.RegisterProvider(provider); err != nil {
+		return err
+	}
+	if oidcProvider, ok := provider.(*oidc.OIDCProvider); ok {
+		m.addStaticOIDCProvider(oidcProvider)
+	}
+	return nil
+}
+
+// addStaticOIDCProvider describes a registered provider for the IAM API, like
+// those under STS.Providers, so that the API cannot replace it either.
+func (m *IAMManager) addStaticOIDCProvider(provider *oidc.OIDCProvider) {
+	arn, err := DeriveOIDCProviderARN(m.stsService.Config.AccountId, provider.GetIssuer())
+	if err != nil {
+		glog.Warningf("derive ARN for OIDC provider %s: %v", provider.Name(), err)
+		return
+	}
+	cfg := provider.GetConfig()
+	static := &OIDCProviderRecord{
+		// No AccountID: these providers are for the roles of any account.
+		ARN:                     arn,
+		URL:                     cfg.Issuer,
+		ClientIDs:               provider.AllowedAudiences(),
+		Thumbprints:             cfg.Thumbprints,
+		AllowedPrincipalTagKeys: cfg.AllowedPrincipalTagKeys,
+		PolicyClaim:             cfg.PolicyClaim,
+	}
+	if existing, ok := m.staticOIDCProviders[arn]; ok {
+		static.AccountID = existing.AccountID
+	}
+	m.staticOIDCProviders[arn] = static
 }
 
 // CreatePolicy creates a new policy
@@ -1280,11 +1284,17 @@ func PrepareRoleDefinition(roleName string, roleDef *RoleDefinition) error {
 		}
 	}
 
-	// Validate per-role MaxSessionDuration if specified. AWS bounds: 1h..12h.
 	if roleDef.MaxSessionDuration != 0 {
-		if roleDef.MaxSessionDuration < 3600 || roleDef.MaxSessionDuration > 43200 {
-			return fmt.Errorf("MaxSessionDuration must be between 3600 and 43200 seconds, got %d", roleDef.MaxSessionDuration)
-		}
+		return ValidateMaxSessionDuration(roleDef.MaxSessionDuration)
+	}
+	return nil
+}
+
+// ValidateMaxSessionDuration checks the longest session of a role, in seconds, against
+// the bounds of AWS: 1h..12h.
+func ValidateMaxSessionDuration(seconds int64) error {
+	if seconds < 3600 || seconds > 43200 {
+		return fmt.Errorf("MaxSessionDuration must be between 3600 and 43200 seconds, got %d", seconds)
 	}
 	return nil
 }
@@ -1548,9 +1558,9 @@ func (m *IAMManager) AssumeRoleWithWebIdentity(ctx context.Context, request *sts
 // enforceProviderAccountScope checks that the OIDC provider matching the
 // token's issuer is registered in either the role's account or as a global
 // (account-less) provider. Returns nil when no provider store is configured
-// (preserves the static-config-only path) or when the issuer is not known to
-// the store (the existing STS-layer issuer→provider map handles that case
-// during validation).
+// (preserves the static-config-only path) or when neither the store nor the
+// IAM config file has the issuer (the existing STS-layer issuer→provider map
+// handles that case during validation).
 func (m *IAMManager) enforceProviderAccountScope(ctx context.Context, request *sts.AssumeRoleWithWebIdentityRequest) error {
 	if m.oidcProviderStore == nil {
 		return nil
@@ -1564,6 +1574,16 @@ func (m *IAMManager) enforceProviderAccountScope(ctx context.Context, request *s
 	if err != nil {
 		return nil // signature validation will reject, no need to fail twice
 	}
+	var static *OIDCProviderRecord
+	for _, rec := range m.staticOIDCProviders {
+		if normalizeIssuer(rec.URL) != normalizeIssuer(issuer) {
+			continue
+		}
+		if rec.AccountID == "" || rec.AccountID == roleAccount {
+			return nil
+		}
+		static = rec
+	}
 	// Look for a provider that is either global or scoped to the role's
 	// account. Multiple providers may share an issuer (e.g. one global plus
 	// one per tenant), and GetProviderByIssuer returns the first match
@@ -1576,7 +1596,11 @@ func (m *IAMManager) enforceProviderAccountScope(ctx context.Context, request *s
 	// layer reject with the existing not-registered error) from "issuer is
 	// registered but only in a different account" (surface a precise error
 	// so the operator knows the call was cross-account).
-	if other, err := m.oidcProviderStore.GetProviderByIssuer(ctx, m.getFilerAddress(), issuer); err == nil {
+	other, err := m.oidcProviderStore.GetProviderByIssuer(ctx, m.getFilerAddress(), issuer)
+	if err != nil {
+		other = static
+	}
+	if other != nil {
 		return fmt.Errorf("OIDC provider for issuer %s is registered in account %s; cannot be used to assume a role in account %s", issuer, other.AccountID, roleAccount)
 	}
 	return nil
@@ -1784,7 +1808,16 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 	hasManagedSubject := false
 
 	if isAdmin {
-		// Admin always has base access allowed
+		// An admin needs no Allow, but a Deny in an attached policy still holds.
+		if len(request.PolicyNames) > 0 {
+			attached, err := m.policyEngine.Evaluate(ctx, "", evalCtx, request.PolicyNames, nil)
+			if err != nil {
+				return false, fmt.Errorf("policy evaluation failed: %w", err)
+			}
+			if hasExplicitDeny(attached.MatchingStatements) {
+				return false, nil
+			}
+		}
 		baseResult = &policy.EvaluationResult{Effect: policy.EffectAllow}
 	} else {
 		policies := request.PolicyNames

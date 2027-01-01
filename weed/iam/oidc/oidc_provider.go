@@ -354,6 +354,14 @@ func (p *OIDCProvider) GetIssuer() string {
 	return p.config.Issuer
 }
 
+// GetConfig returns a copy of the provider's configuration
+func (p *OIDCProvider) GetConfig() OIDCConfig {
+	if p.config == nil {
+		return OIDCConfig{}
+	}
+	return *p.config
+}
+
 // GetRoleMapping returns the configured claim-to-role mapping, or nil
 func (p *OIDCProvider) GetRoleMapping() *providers.RoleMapping {
 	if p.config == nil {
@@ -466,10 +474,10 @@ func (p *OIDCProvider) validateConfig(config *OIDCConfig) error {
 	return nil
 }
 
-// allowedAudiences returns the merged list of acceptable audiences for this
+// AllowedAudiences returns the merged list of acceptable audiences for this
 // provider. Both the singular ClientID and the plural ClientIDs are honoured;
 // duplicates collapse silently.
-func (p *OIDCProvider) allowedAudiences() []string {
+func (p *OIDCProvider) AllowedAudiences() []string {
 	if p.config == nil {
 		return nil
 	}
@@ -732,7 +740,7 @@ func (p *OIDCProvider) ValidateToken(ctx context.Context, token string) (*provid
 	// Per RFC 7519, aud can be either a string or an array of strings.
 	// Multiple client IDs are supported per AWS IAM CreateOpenIDConnectProvider
 	// semantics: any one match in the allowlist accepts the token.
-	allowed := p.allowedAudiences()
+	allowed := p.AllowedAudiences()
 	allowedSet := make(map[string]struct{}, len(allowed))
 	for _, a := range allowed {
 		allowedSet[a] = struct{}{}

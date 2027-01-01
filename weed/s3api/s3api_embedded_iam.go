@@ -339,6 +339,7 @@ const (
 	MaxDescriptionLength      = 1000 // Maximum description length in characters
 	MaxManagedPoliciesPerUser = 10   // Maximum managed policies attached to a user
 	MaxUserTags               = 50   // Maximum tags per user
+	MaxTagsPerRole            = 50   // Maximum tags per role
 	MaxUserTagKeyLength       = 128  // Maximum tag key length
 	MaxUserTagValueLength     = 256  // Maximum tag value length
 )
@@ -723,12 +724,20 @@ func (e *EmbeddedIamApi) UpdateUser(ctx context.Context, s3cfg *iam_pb.S3ApiConf
 	if err := credential.ValidateUserOrGroupName(newUserName); err != nil {
 		return resp, &iamError{Code: "ValidationError", Error: err}
 	}
+	if e.credentialManager != nil && e.credentialManager.IsStaticIdentity(userName) {
+		return resp, &iamError{Code: iam.ErrCodeUnmodifiableEntityException, Error: fmt.Errorf("user %s is in the configuration of the server, and is renamed there", userName)}
+	}
 
 	// Check for name collision before renaming
 	for _, ident := range s3cfg.Identities {
 		if ident.Name == newUserName {
 			return resp, &iamError{Code: iam.ErrCodeEntityAlreadyExistsException, Error: fmt.Errorf("user %s already exists", newUserName)}
 		}
+	}
+	// A user with the name of an account would be taken for it: for everyone if it
+	// is "anonymous", or for the owner of the account's table buckets.
+	if e.iam != nil && e.iam.IsAccountInUse(newUserName) {
+		return resp, &iamError{Code: iam.ErrCodeEntityAlreadyExistsException, Error: fmt.Errorf("%s is the name of an account", newUserName)}
 	}
 
 	// Migrate the credential store's view of this user before the rename
@@ -1955,6 +1964,14 @@ func userTags(stored []*iam_pb.UserTag) []*iamTag {
 	return tags
 }
 
+// sortedTags is userTags for the actions that list tags, which AWS documents as sorted
+// by key. GetUser and GetRole return them as they were added.
+func sortedTags(stored []*iam_pb.UserTag) []*iamTag {
+	tags := userTags(stored)
+	slices.SortFunc(tags, func(a, b *iamTag) int { return strings.Compare(a.Key, b.Key) })
+	return tags
+}
+
 // ListUserTags returns the tags attached to an IAM user.
 // https://docs.aws.amazon.com/IAM/latest/APIReference/API_ListUserTags.html
 // Pagination is not implemented: tag counts are bounded by MaxUserTags so the
@@ -1969,7 +1986,7 @@ func (e *EmbeddedIamApi) ListUserTags(s3cfg *iam_pb.S3ApiConfiguration, values u
 		if ident.Name != userName {
 			continue
 		}
-		resp.ListUserTagsResult.Tags = userTags(ident.Tags)
+		resp.ListUserTagsResult.Tags = sortedTags(ident.Tags)
 		resp.ListUserTagsResult.IsTruncated = false
 		return resp, nil
 	}
@@ -3016,9 +3033,10 @@ func iamActionResources(action, targetUserName string, form url.Values) []string
 			names = append(names, form.Get("NewGroupName"))
 		}
 	case actionCreateRole, actionGetRole, actionDeleteRole, actionUpdateAssumeRolePolicy,
+		actionUpdateRole, actionUpdateRoleDescription,
 		actionAttachRolePolicy, actionDetachRolePolicy, actionListAttachedRolePolicies,
 		actionPutRolePolicy, actionGetRolePolicy, actionDeleteRolePolicy, actionListRolePolicies,
-		actionListInstanceProfilesForRole:
+		actionTagRole, actionUntagRole, actionListRoleTags, actionListInstanceProfilesForRole:
 		kind, names = "role/", []string{strings.TrimSpace(form.Get("RoleName"))} // as requireRole takes it
 	case "CreatePolicy":
 		kind, names = "policy/", []string{form.Get("PolicyName")}
@@ -3057,9 +3075,9 @@ func withIamRequestTagConditions(r *http.Request, action string) *http.Request {
 	var tags []*iam_pb.UserTag
 	var tagKeys []string
 	switch action {
-	case "CreateUser", "TagUser":
+	case "CreateUser", "TagUser", actionCreateRole, actionTagRole:
 		tags, _ = parseTagListParams(r.PostForm)
-	case "UntagUser":
+	case "UntagUser", actionUntagRole:
 		tagKeys, _ = parseTagKeysParams(r.PostForm)
 	}
 	if len(tags) == 0 && len(tagKeys) == 0 {
@@ -3107,9 +3125,9 @@ func (iam *IdentityAccessManagement) AuthorizeIamAction(r *http.Request, identit
 		return s3err.ErrAccessDenied
 	}
 	r = withIamRequestTagConditions(r, action)
-	// AWS also requires iam:TagUser to create a user with tags.
-	if action == "CreateUser" && iamRequestNamesTags(r.PostForm) {
-		if errCode := iam.AuthorizeIamAction(r, identity, "TagUser", targetUserName); errCode != s3err.ErrNone {
+	// AWS also requires iam:TagUser to create a user with tags, and iam:TagRole for a role.
+	if tagAction := map[string]string{"CreateUser": "TagUser", actionCreateRole: actionTagRole}[action]; tagAction != "" && iamRequestNamesTags(r.PostForm) {
+		if errCode := iam.AuthorizeIamAction(r, identity, tagAction, targetUserName); errCode != s3err.ErrNone {
 			return errCode
 		}
 	}
@@ -3238,7 +3256,7 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 			"GetGroup", "ListGroups", "ListAttachedGroupPolicies", "GetGroupPolicy", "ListGroupPolicies", "ListGroupsForUser",
 			"ListUserTags",
 			actionListOpenIDConnectProviders, actionGetOpenIDConnectProvider,
-			actionGetRole, actionListRoles, actionListAttachedRolePolicies, actionListRolePolicies, actionGetRolePolicy, actionListInstanceProfilesForRole:
+			actionGetRole, actionListRoles, actionListAttachedRolePolicies, actionListRolePolicies, actionGetRolePolicy, actionListRoleTags, actionListInstanceProfilesForRole:
 			// Allowed read-only actions
 		default:
 			return nil, &iamError{Code: s3err.GetAPIError(s3err.ErrAccessDenied).Code, Error: fmt.Errorf("IAM write operations are disabled on this server")}

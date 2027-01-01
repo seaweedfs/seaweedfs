@@ -1077,6 +1077,7 @@ func buildResourceARN(bucket, object string) string {
 // caller with credentials that allow no more may read what everyone may.
 func (s3a *S3ApiServer) AuthWithPublicRead(handler http.HandlerFunc, action Action) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		scrubInternalHeaders(r)
 		bucket, object := s3_constants.GetBucketAndObject(r)
 		if objectRequest, deferred := s3a.deferAnonymousObjectRead(r, action, bucket, object); deferred {
 			handler(w, objectRequest)

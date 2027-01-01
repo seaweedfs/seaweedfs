@@ -57,9 +57,9 @@ func TestUnroutedBucketSubresource(t *testing.T) {
 	}
 }
 
-// An object request naming a subresource with no route for its method must not
-// run as GetObject, PutObject, CopyObject or DeleteObject.
-func TestRouting_UnroutedObjectSubresource(t *testing.T) {
+// newSubresourceTestRouter serves "bucket" to the admin KEY/secret. It also
+// returns the routers that a Walk of the first one does not reach.
+func newSubresourceTestRouter(t *testing.T) (*mux.Router, []*mux.Router) {
 	configFile := filepath.Join(t.TempDir(), "s3.json")
 	require.NoError(t, os.WriteFile(configFile, []byte(`{"identities":[{"name":"a","credentials":[{"accessKey":"KEY","secretKey":"secret"}],"actions":["Admin"]}]}`), 0600))
 	filer := startFakeFiler(t, &filer_pb.UnimplementedSeaweedFilerServer{})
@@ -70,10 +70,17 @@ func TestRouting_UnroutedObjectSubresource(t *testing.T) {
 	s3a.filerClient = wdclient.NewFilerClient(s3a.option.Filers, dialOption, "")
 	s3a.iam = NewIdentityAccessManagementWithStore(&S3ApiServerOption{Config: configFile}, nil, "memory")
 	s3a.cb = &CircuitBreaker{s3a: s3a}
+	s3a.policyEngine = NewBucketPolicyEngine()
 	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
 	s3a.bucketConfigCache.Set("bucket", &BucketConfig{Name: "bucket"})
-	router := mux.NewRouter()
-	s3a.registerRouter(router)
+	router := mux.NewRouter().SkipClean(true)
+	return router, s3a.registerRouter(router)
+}
+
+// An object request naming a subresource with no route for its method must not
+// run as GetObject, PutObject, CopyObject or DeleteObject.
+func TestRouting_UnroutedObjectSubresource(t *testing.T) {
+	router, _ := newSubresourceTestRouter(t)
 	send := func(method, query, copySource string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, "http://localhost:8333/bucket/key?"+query, strings.NewReader(""))
 		if copySource != "" {
