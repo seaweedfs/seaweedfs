@@ -111,6 +111,10 @@ type STSSessionClaims struct {
 	AssumedAt   time.Time `json:"assumed_at"`        // when role was assumed
 	MaxDuration int64     `json:"max_dur,omitempty"` // maximum session duration in seconds
 
+	// KeyExpiresAt is when the access key ends that the first of a chain of
+	// sessions was requested with, if it does. No session of the chain is longer.
+	KeyExpiresAt *jwt.NumericDate `json:"key_exp,omitempty"`
+
 	// ParentUser is a stable hash of (sub, iss) for tokens minted from an OIDC
 	// identity. It survives token rotation since only the (sub, iss) tuple is
 	// guaranteed stable per OpenID Connect Core 1.0. Empty for non-federated
@@ -132,10 +136,6 @@ type STSSessionClaims struct {
 	// BoundResource is what the session was issued for, as the minting service
 	// writes it. The session ends with it.
 	BoundResource string `json:"bind_res,omitempty"`
-
-	// KeyExpiresAt is when the access key ends that the first of a chain of
-	// sessions was requested with, if it does. No session of the chain is longer.
-	KeyExpiresAt *jwt.NumericDate `json:"key_exp,omitempty"`
 }
 
 // NewSTSSessionClaims creates new STS session claims with all required information
@@ -204,13 +204,13 @@ func (c *STSSessionClaims) ToSessionInfo(credGen *CredentialGenerator) *SessionI
 		RequestContext:   c.RequestContext,
 		IssuedContext:    c.issuedContext,
 		ParentUser:       c.ParentUser,
+		KeyExpiresAt:     keyExpiresAt,
 		// The access key the session was minted for, if recorded
 		SourceAccessKeyId: c.SourceAccessKeyId,
 		// The stored credential the session is bound to, if any
 		BoundAccessKeyId:          c.BoundAccessKeyId,
 		BoundAccessKeyFingerprint: c.BoundAccessKeyFingerprint,
 		BoundResource:             c.BoundResource,
-		KeyExpiresAt:              keyExpiresAt,
 		// Provide the Subject (sub) from registered claims
 		Subject:     c.Subject,
 		Credentials: credentials,
@@ -329,14 +329,6 @@ func (c *STSSessionClaims) WithBoundResource(resource string) *STSSessionClaims 
 	return c
 }
 
-// WithKeyExpiration records the end of the access key that the session goes back to.
-func (c *STSSessionClaims) WithKeyExpiration(end time.Time) *STSSessionClaims {
-	if !end.IsZero() {
-		c.KeyExpiresAt = jwt.NewNumericDate(end)
-	}
-	return c
-}
-
 // WithUser makes this a session of the user that another session or an OIDC token belongs
 // to. parentUser is empty if that is not an OIDC user, whose name is its subject.
 func (c *STSSessionClaims) WithUser(name, parentUser string) *STSSessionClaims {
@@ -350,6 +342,14 @@ func (c *STSSessionClaims) WithUser(name, parentUser string) *STSSessionClaims {
 // WithMaxDuration sets the maximum session duration
 func (c *STSSessionClaims) WithMaxDuration(duration time.Duration) *STSSessionClaims {
 	c.MaxDuration = int64(duration.Seconds())
+	return c
+}
+
+// WithKeyExpiration records the end of the access key that the session goes back to.
+func (c *STSSessionClaims) WithKeyExpiration(end time.Time) *STSSessionClaims {
+	if !end.IsZero() {
+		c.KeyExpiresAt = jwt.NewNumericDate(end)
+	}
 	return c
 }
 

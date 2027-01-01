@@ -323,6 +323,9 @@ type SessionInfo struct {
 	// ExpiresAt is when the session expires
 	ExpiresAt time.Time `json:"expiresAt"`
 
+	// KeyExpiresAt is the end of the access key that the session goes back to, or zero
+	KeyExpiresAt time.Time `json:"keyExpiresAt,omitzero"`
+
 	// Credentials are the temporary credentials for this session
 	Credentials *Credentials `json:"credentials"`
 
@@ -350,9 +353,6 @@ type SessionInfo struct {
 	// BoundResource is what the session was issued for, when the minting
 	// service recorded it (AssumeRoleForPrincipal).
 	BoundResource string `json:"boundResource,omitempty"`
-
-	// KeyExpiresAt is the end of the access key that the session goes back to, or zero
-	KeyExpiresAt time.Time `json:"keyExpiresAt,omitzero"`
 }
 
 // IsClaimBased reports whether the session comes from claim-based policy mode. A session
@@ -1051,9 +1051,9 @@ func (s *STSService) AssumeRoleForPrincipal(ctx context.Context, request *Assume
 		request.DurationSeconds, request.NotAfter, request.ProviderName, request.Principal,
 		func(c *STSSessionClaims) {
 			c.WithSourceAccessKeyId(request.SourceAccessKeyId)
+			c.WithKeyExpiration(request.NotAfter)
 			c.WithBoundAccessKey(request.BoundAccessKeyId, request.BoundAccessKeyFingerprint)
 			c.WithBoundResource(request.BoundResource)
-			c.WithKeyExpiration(request.NotAfter)
 			if request.UserName != "" {
 				c.WithUser(request.UserName, request.ParentUser)
 			}
