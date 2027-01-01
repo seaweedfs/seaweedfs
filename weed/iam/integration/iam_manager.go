@@ -1759,9 +1759,10 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 	}
 
 	// Create evaluation context
-	ownerRole, err := sessionRole, error(nil)
+	var err error
+	sessionOwners := m.sessionOwners(sessionInfo, request.Principal, sessionRole)
 	if sessionInfo == nil {
-		if ownerRole, err = m.roleOfPrincipal(ctx, request.Principal); err != nil {
+		if sessionOwners, err = m.SessionOwners(ctx, nil, request.Principal); err != nil {
 			return false, err
 		}
 	}
@@ -1771,7 +1772,7 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 		Resource:       request.Resource,
 		RequestContext: request.RequestContext,
 		OriginalGrants: request.OriginalGrants,
-		SessionOwners:  m.sessionOwners(sessionInfo, request.Principal, ownerRole),
+		SessionOwners:  sessionOwners,
 	}
 
 	// Ensure RequestContext exists and populate with principal info
@@ -1940,6 +1941,10 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 // SessionOwners returns the ARNs of the role or the user that a request is made for.
 // The principal of an OIDC token that is used as it is, without a session, is its role.
 func (m *IAMManager) SessionOwners(ctx context.Context, session *sts.SessionInfo, principal string) ([]string, error) {
+	// Claim-based sessions, and others without a role, do not depend on the role store.
+	if len(m.sessionOwners(session, principal, nil)) == 0 {
+		return nil, nil
+	}
 	rolePrincipal := principal
 	if session != nil {
 		rolePrincipal = session.RoleArn

@@ -56,9 +56,25 @@ func TestSessionOwnersIncludeTheStoredRoleArn(t *testing.T) {
 	m.roleStore = unreadableRoleStore{m.roleStore}
 	_, err := m.SessionOwners(ctx, &sts.SessionInfo{RoleArn: stored}, "")
 	assert.Error(t, err)
-	owners, err := m.SessionOwners(ctx, nil, user)
-	assert.NoError(t, err)
-	assert.Empty(t, owners)
+
+	// Who has no role does not need the role store.
+	const roleSession = "arn:aws:sts::000000000000:assumed-role/app/session"
+	for name, tt := range map[string]struct {
+		session   *sts.SessionInfo
+		principal string
+		want      []string
+	}{
+		"claim-based session":               {&sts.SessionInfo{RoleArn: sts.ClaimBasedPolicyRoleArn}, roleSession, nil},
+		"session a user assumed for itself": {&sts.SessionInfo{RoleArn: user}, roleSession, []string{user}},
+		"federation token":                  {&sts.SessionInfo{RoleArn: user}, "arn:aws:sts::000000000000:federated-user/app", []string{user}},
+		"old token with the session's ARN":  {&sts.SessionInfo{RoleArn: roleSession}, roleSession, nil},
+		"user":                              {nil, user, nil},
+		"session's ARN without a token":     {nil, roleSession, nil},
+	} {
+		owners, err := m.SessionOwners(ctx, tt.session, tt.principal)
+		assert.NoError(t, err, name)
+		assert.Equal(t, tt.want, owners, name)
+	}
 }
 
 // A role that is replaced during a request does not change whose session it is: the
