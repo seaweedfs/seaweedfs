@@ -63,7 +63,8 @@ make seaweedvfs PKGS=<pkgs-tag> PUSH=true REGISTRY=ghcr.io USERNAME=seaweedfs
 ```
 
 **3. Build + push the extension** from a `siderolabs/extensions` fork with this
-dir copied to `storage/seaweedvfs/` (the `talos-extension` CI job automates this):
+dir copied to `storage/seaweedvfs/` (the `talos-extension` CI job automates this).
+Set `VERSION` in `vars.yaml` to the `SEAWEEDVFS_VERSION` of the source ref first:
 
 ```bash
 make seaweedvfs PKGS=<pkgs-tag> PKGS_PREFIX=ghcr.io/seaweedfs \
