@@ -391,7 +391,7 @@ func TestFolderThatStaysIsWithoutItsObject(t *testing.T) {
 				t.Errorf("%s does not have %s", p.addr, folder.FullPath)
 				continue
 			}
-			if entry.IsDirectoryKeyObject() || entry.Remote != nil || len(entry.HardLinkId) > 0 || entry.HardLinkCounter != 0 ||
+			if entry.ToProtoEntry().IsDirectoryKeyObject() || entry.Remote != nil || len(entry.HardLinkId) > 0 || entry.HardLinkCounter != 0 ||
 				len(entry.Md5) > 0 || entry.FileSize != 0 || entry.WORMEnforcedAtTsNs != 0 || len(entry.Extended) != 1 || entry.Extended["xattr-user.k"] == nil {
 				t.Errorf("%s has %s as %+v, want only the folder", p.addr, folder.FullPath, entry)
 			}

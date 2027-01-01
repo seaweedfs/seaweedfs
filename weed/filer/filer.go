@@ -1479,7 +1479,7 @@ func (f *Filer) doListDirectoryEntries(ctx context.Context, p util.FullPath, sta
 		// A replica page says nothing about the directory being empty.
 		if !hasValidEntries && p != "/" && startFileName == "" && !f.ReadsReplicas(ctx, p+"/") {
 			stopAtPath := util.FullPath(f.DirBucketsPath)
-			f.DeleteEmptyParentDirectories(ctx, p, stopAtPath)
+			f.DeleteEmptyParentDirectories(primaryCtx, p, stopAtPath)
 		}
 	}
 
@@ -1560,7 +1560,7 @@ func (f *Filer) DeleteEmptyParentDirectories(ctx context.Context, dirPath util.F
 	glog.V(2).InfofCtx(ctx, "DeleteEmptyParentDirectories: deleting empty directory %s", dirPath)
 	parentDir, _ := dirPath.DirAndName()
 	if dirEntry, findErr := f.FindEntry(ctx, dirPath); findErr == nil {
-		if !dirEntry.IsDirectory() || dirEntry.IsDirectoryKeyObject() {
+		if !dirEntry.IsDirectory() || dirEntry.IsKeptWhenEmpty() {
 			return
 		}
 		delErr := f.doDeleteEntryMetaAndData(f.emptyFolderDeleteContext(ctx, dirPath), dirEntry, false, false, nil)
@@ -1627,7 +1627,8 @@ func (f *Filer) GetEntryAttributes(ctx context.Context, p util.FullPath) (map[st
 	return entry.Extended, nil
 }
 
-func (f *Filer) IsDirectoryKeyObject(ctx context.Context, p util.FullPath) (bool, error) {
+// IsKeptWhenEmpty reports whether the directory at p stays when it is empty.
+func (f *Filer) IsKeptWhenEmpty(ctx context.Context, p util.FullPath) (bool, error) {
 	entry, err := f.FindEntry(ctx, p)
 	if err != nil {
 		if errors.Is(err, filer_pb.ErrNotFound) {
@@ -1638,5 +1639,5 @@ func (f *Filer) IsDirectoryKeyObject(ctx context.Context, p util.FullPath) (bool
 	if entry == nil {
 		return false, nil
 	}
-	return entry.IsDirectoryKeyObject(), nil
+	return entry.IsKeptWhenEmpty(), nil
 }
