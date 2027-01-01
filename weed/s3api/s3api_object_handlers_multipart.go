@@ -398,13 +398,22 @@ func (s3a *S3ApiServer) ListObjectPartsHandler(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	response, errCode := s3a.listObjectParts(&s3.ListPartsInput{
+	customerKey, err := ParseSSECHeaders(r)
+	if err != nil {
+		s3err.WriteErrorResponse(w, r, MapSSECErrorToS3Error(err))
+		return
+	}
+	input := &s3.ListPartsInput{
 		Bucket:           aws.String(bucket),
 		Key:              objectKey(aws.String(object)),
 		MaxParts:         aws.Int64(int64(maxParts)),
 		PartNumberMarker: aws.Int64(int64(partNumberMarker)),
 		UploadId:         aws.String(uploadID),
-	})
+	}
+	if customerKey != nil {
+		input.SSECustomerKeyMD5 = aws.String(customerKey.KeyMD5)
+	}
+	response, errCode := s3a.listObjectParts(input)
 
 	if errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)

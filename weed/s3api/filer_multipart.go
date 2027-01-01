@@ -302,10 +302,18 @@ func (s3a *S3ApiServer) completeMultipartResult(r *http.Request, input *s3.Compl
 				result.VersionId = aws.String(versionId)
 			}
 		}
-		result.SetChecksum(string(entry.Extended[s3_constants.ExtChecksumAlgorithm]), string(entry.Extended[s3_constants.ExtChecksumValue]))
+		s3a.setCompletedChecksum(r, result, entry, string(entry.Extended[s3_constants.ExtChecksumAlgorithm]), string(entry.Extended[s3_constants.ExtChecksumValue]))
 		result.ChecksumType = string(entry.Extended[s3_constants.ExtChecksumType])
 	}
 	return result
+}
+
+// setCompletedChecksum reports the object's checksum. That of an SSE-C object is
+// one of its plaintext, so a request without the key succeeds but is not told it.
+func (s3a *S3ApiServer) setCompletedChecksum(r *http.Request, result *CompleteMultipartUploadResult, entry *filer_pb.Entry, headerName, value string) {
+	if s3a.checkDirectorySSEAccess(r, entry, s3a.detectPrimarySSEType(entry)) == s3err.ErrNone {
+		result.SetChecksum(headerName, value)
+	}
 }
 
 // completedObjectSSE is the encryption CompleteMultipartUpload reports, read
@@ -1072,7 +1080,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 				ChecksumType: completionState.checksumType,
 				SSE:          s3a.completedObjectSSE(completedEntry),
 			}
-			output.SetChecksum(completionState.checksumHeaderName, completionState.checksumValue)
+			s3a.setCompletedChecksum(r, output, completedEntry, completionState.checksumHeaderName, completionState.checksumValue)
 			return s3err.ErrNone
 		}
 
@@ -1181,7 +1189,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 				SSE:          s3a.completedObjectSSE(completedEntry),
 				// VersionId field intentionally omitted for suspended versioning
 			}
-			output.SetChecksum(completionState.checksumHeaderName, completionState.checksumValue)
+			s3a.setCompletedChecksum(r, output, completedEntry, completionState.checksumHeaderName, completionState.checksumValue)
 			return s3err.ErrNone
 		}
 
@@ -1273,7 +1281,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 			ChecksumType: completionState.checksumType,
 			SSE:          s3a.completedObjectSSE(completedEntry),
 		}
-		output.SetChecksum(completionState.checksumHeaderName, completionState.checksumValue)
+		s3a.setCompletedChecksum(r, output, completedEntry, completionState.checksumHeaderName, completionState.checksumValue)
 		return s3err.ErrNone
 	}
 	var finalizeCode s3err.ErrorCode
@@ -2225,7 +2233,8 @@ func (s3a *S3ApiServer) listObjectParts(input *s3.ListPartsInput) (output *ListP
 			Size:         aws.Int64(int64(filer.FileSize(entry))),
 			ETag:         aws.String(partETag),
 		}
-		if entry.Extended != nil {
+		// As in setCompletedChecksum; each part is encrypted with the key it came with.
+		if !IsSSECEncrypted(entry.Extended) || string(entry.Extended[s3_constants.AmzServerSideEncryptionCustomerKeyMD5]) == aws.StringValue(input.SSECustomerKeyMD5) {
 			part.SetChecksum(string(entry.Extended[s3_constants.ExtChecksumAlgorithm]), string(entry.Extended[s3_constants.ExtChecksumValue]))
 		}
 		output.Part = append(output.Part, part)
