@@ -191,11 +191,9 @@ func MessageKey(bucket, key string) []byte {
 // address or an id: with more, a destination could refuse the event for its size.
 const maxRequestText = 256
 
+// cut also removes bytes that are not UTF-8: a record with them is not published.
 func cut(text string) string {
-	if len(text) > maxRequestText {
-		return strings.ToValidUTF8(text[:maxRequestText], "")
-	}
-	return text
+	return strings.ToValidUTF8(text[:min(len(text), maxRequestText)], "")
 }
 
 func setString(r *schema_pb.RecordValue, column, value string) {

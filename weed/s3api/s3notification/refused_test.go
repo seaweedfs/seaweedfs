@@ -12,6 +12,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
+	"google.golang.org/protobuf/proto"
 )
 
 func skippedFor(target, reason string) float64 {
@@ -166,5 +167,16 @@ func TestEventCutsWhatTheRequestSaysAboutItself(t *testing.T) {
 	r := e.RecordValue("rule")
 	if got := []string{stringField(r, ColumnSourceIP), stringField(r, ColumnObjectVersionID)}; !slices.Equal(got, []string{e.SourceIP, e.VersionID}) {
 		t.Fatalf("got %v", got)
+	}
+}
+
+func TestEventIsPublishedWhenItsRequestHasInvalidText(t *testing.T) {
+	e := &Event{Name: EventObjectRemovedDelete, Bucket: "photos", Key: "a", SourceIP: "10.0.0.1\xff", VersionID: "\xffv1", LogTsNs: 1}
+	r := e.RecordValue("rule")
+	if _, err := proto.Marshal(r); err != nil {
+		t.Fatal(err)
+	}
+	if got := []string{stringField(r, ColumnSourceIP), stringField(r, ColumnObjectVersionID)}; !slices.Equal(got, []string{"10.0.0.1", "v1"}) {
+		t.Fatalf("got %q", got)
 	}
 }
