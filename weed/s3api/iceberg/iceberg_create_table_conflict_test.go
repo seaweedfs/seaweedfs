@@ -1012,7 +1012,7 @@ func TestMetadataWritesDoNotMakeTheBucket(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = e.server.saveMetadataBlob(t.Context(), conflictBucket, path.Join(conflictNamespace, conflictTable), "v1.metadata.json", []byte("{}"), "application/json", true, nil)
-	_ = e.server.writeStageCreateMarker(t.Context(), conflictBucket, []string{conflictNamespace}, conflictTable, uuid.New(), conflictLocation, "", time.Time{})
+	_ = e.server.writeStageCreateMarker(t.Context(), conflictBucket, []string{conflictNamespace}, conflictTable, uuid.New(), conflictLocation, "", time.Time{}, time.Time{})
 }
 
 // Two stage-create commits for one name: one creates the table and the other is

@@ -723,8 +723,15 @@ func (c *ChunkStreamReader) fetchChunkToBuffer(chunkView *ChunkView) error {
 		glog.V(1).Infof("operation LookupFileId %s failed, err: %v", chunkView.FileId, err)
 		return c.rememberSourceError(err)
 	}
-	buffer := make([]byte, chunkView.ViewSize)
-	if err = util_http.ReadChunk(ctx, buffer, urlStrings, ChunkReadJwt(urlStrings, chunkView.FileId), chunkView.CipherKey, chunkView.IsGzipped, chunkView.IsFullChunk(), chunkView.OffsetInChunk); err != nil {
+	if chunkView.ViewSize > util_http.MaxChunkBuffer {
+		return c.rememberSourceError(fmt.Errorf("read chunk %s: invalid size %d", chunkView.FileId, chunkView.ViewSize))
+	}
+	size := int(chunkView.ViewSize)
+	buffer, err := util_http.ReadChunkInSteps(make([]byte, min(int64(size), util_http.ChunkBufferAhead)), size, func(part []byte, at int) error {
+		isFullChunk := chunkView.IsFullChunk() && len(part) == size
+		return util_http.ReadChunk(ctx, part, urlStrings, ChunkReadJwt(urlStrings, chunkView.FileId), chunkView.CipherKey, chunkView.IsGzipped, isFullChunk, chunkView.OffsetInChunk+int64(at))
+	})
+	if err != nil {
 		// Wrapped, as a bare io.ErrUnexpectedEOF ends a log file for its readers.
 		return c.rememberSourceError(fmt.Errorf("read chunk %s: %w", chunkView.FileId, err))
 	}

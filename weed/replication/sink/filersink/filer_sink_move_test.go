@@ -48,6 +48,7 @@ type moveCluster struct {
 	onLinkRead func()
 	// onDelete runs once, when a delete arrives
 	onDelete func()
+	deletes  []*filer_pb.DeleteEntryRequest
 	// misses tells whether a lookup of a volume id, or a read of a file id, finds nothing
 	misses func(id string) bool
 }

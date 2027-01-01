@@ -150,6 +150,7 @@ func (entry *Entry) ClearDirectoryKeyObject() {
 	entry.Attributes.FileSize = 0
 	entry.Content = nil
 	entry.Chunks = nil
+	entry.RemoteEntry = nil // tells the filer that the object is deleted, not uncached
 
 	if len(entry.Extended) == 0 {
 		return

@@ -6,6 +6,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 )
 
 // persistentTestRoleStore stands in for a role store that outlives the process
@@ -193,4 +195,13 @@ func TestRoleStoreDirectoryIsTheConfiguredBasePath(t *testing.T) {
 
 	mgr.SetRoleStore(NewMemoryRoleStore())
 	assert.Empty(t, mgr.RoleStoreDirectory(), "a memory store has no directory")
+}
+
+// Only the sessions of users have such a role name in their principal. A role of the
+// config file that has one is left out, and the others are loaded.
+func TestConfigFileRoleWithTheNameOfAUserSessionIsNotLoaded(t *testing.T) {
+	for _, store := range []RoleStore{NewMemoryRoleStore(), &persistentTestRoleStore{MemoryRoleStore: NewMemoryRoleStore()}} {
+		mgr := startRoleServer(t, store, sts.UserSessionRoleName("app"), "team/user", "user")
+		assert.Equal(t, map[string]bool{"team/user": true, "user": true}, roleNames(t, mgr.GetRoleStore()))
+	}
 }

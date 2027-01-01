@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
@@ -208,7 +209,7 @@ func (m *mountSupervisor) noteStart(dir string, loc *remote_pb.RemoteStorageLoca
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	streak := m.gone[dir]
-	if streak == nil || !sameMountLocation(streak.loc, loc) || streak.offset != offset {
+	if streak == nil || !filer.IsSameRemoteLocation(streak.loc, loc) || streak.offset != offset {
 		m.gone[dir] = &goneStreak{loc: loc, offset: offset}
 		return
 	}

@@ -264,6 +264,9 @@ func (fs *FilerServer) tryCommitCopiedEntry(ctx context.Context, newEntry, readD
 	}
 	if dataOnly && dstEntry != nil {
 		preserveDestinationMetadataForDataCopy(dstEntry, newEntry)
+		if err = checkScopeHardLinkWrite(ctx, dstEntry, newEntry.ToProtoEntry()); err != nil {
+			return http.StatusForbidden, false, err
+		}
 	} else if dataOnly && readDstEntry != nil {
 		// A data-only copy fills the file it read. A rename took that file away
 		// with its directory: a new file here would be one nobody has open.

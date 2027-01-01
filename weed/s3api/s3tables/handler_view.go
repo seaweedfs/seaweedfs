@@ -851,7 +851,7 @@ func (h *S3TablesHandler) handleDeleteView(w http.ResponseWriter, r *http.Reques
 			return err
 		}
 		if purgeDir != "" {
-			if err := h.deleteDirectory(r.Context(), client, purgeDir); err != nil {
+			if err := h.purgeRecordRoot(r.Context(), client, bucketName, viewPath, purgeDir, claimed); err != nil {
 				return release(err)
 			}
 		}
@@ -868,7 +868,7 @@ func (h *S3TablesHandler) handleDeleteView(w http.ResponseWriter, r *http.Reques
 			h.writeError(w, http.StatusConflict, ErrCodeConflict, "view changed during delete, retry the request")
 			return err
 		}
-		if errors.Is(err, ErrObjectLocked) {
+		if errors.Is(err, ErrLocationInUse) || errors.Is(err, ErrObjectLocked) {
 			h.writeError(w, http.StatusConflict, ErrCodeConflict, err.Error())
 			return err
 		}

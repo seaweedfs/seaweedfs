@@ -1315,6 +1315,12 @@ func (f *Filer) updateEntry(ctx context.Context, oldEntry, entry *Entry, isFromO
 	if entry.Attr.Atime.IsZero() {
 		entry.Attr.Atime = entryInitialAtime(entry.Attr)
 	}
+	if ctx.Value(storeTransactionKey{}) == nil { // its commit can be refused: the caller does this after it
+		if err := f.DeleteRemovedPrefixObject(ctx, oldEntry, entry, isFromOtherCluster); err != nil {
+			return err
+		}
+		f.NoteRemovedPrefixObject(oldEntry, entry, isFromOtherCluster)
+	}
 	if oldFromStore {
 		return f.Store.UpdateEntryReplaces(ctx, entry, oldEntry)
 	}

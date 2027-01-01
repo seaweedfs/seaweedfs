@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 
@@ -575,6 +576,32 @@ func (h *S3TablesHandler) lookupEntry(ctx context.Context, client filer_pb.Seawe
 	return resp.Entry, nil
 }
 
+// ApplyDefaultRetention gives entry, a file about to be created in dir, the
+// default Object Lock retention of its bucket, as an S3 PutObject would. Every
+// file of a table that is written without the S3 API has to get it here.
+func ApplyDefaultRetention(ctx context.Context, client filer_pb.SeaweedFilerClient, dir string, entry *filer_pb.Entry) error {
+	rel, inBuckets := strings.CutPrefix(dir, TablesPath+"/")
+	if !inBuckets {
+		return nil
+	}
+	bucketName, _, _ := strings.Cut(rel, "/")
+	resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: TablesPath, Name: bucketName})
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read bucket %s: %w", bucketName, err)
+	}
+	if mode, retainUntil, ok := s3_objectlock.DefaultRetention(resp.Entry, time.Now()); ok {
+		if entry.Extended == nil {
+			entry.Extended = make(map[string][]byte)
+		}
+		entry.Extended[s3_constants.ExtObjectLockModeKey] = []byte(mode)
+		entry.Extended[s3_constants.ExtRetentionUntilDateKey] = []byte(strconv.FormatInt(retainUntil.Unix(), 10))
+	}
+	return nil
+}
+
 // CheckNoObjectLock returns ErrObjectLocked while the entry at path, or one
 // below it, is under retention or a legal hold. An older filer does not check
 // that in a recursive delete. A nil entry is looked up.
@@ -1103,7 +1130,7 @@ func (h *S3TablesHandler) backOutChild(ctx context.Context, client filer_pb.Seaw
 	return err
 }
 
-// markRemovalWrites passes a create's mark-removal calls through to the filer
+// markRemovalWrites passes one step of a create or a rename through to the filer
 // and records whether an UpdateEntry was sent whose outcome is not a refusal:
 // it succeeded, or it failed in a way that does not say whether it landed. A
 // compare the filer refused (FailedPrecondition) or an entry it no longer has

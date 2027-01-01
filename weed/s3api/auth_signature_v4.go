@@ -43,6 +43,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	weed_iam "github.com/seaweedfs/seaweedfs/weed/iam"
+	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
 
@@ -401,11 +402,15 @@ func (iam *IdentityAccessManagement) verifyV4Signature(r *http.Request, shouldCh
 	if trustedPeer {
 		forwardedPrefix = r.Header.Get("X-Forwarded-Prefix")
 	}
-	// 9. Candidate paths: the escaped path as sent, then the decoded path that
-	// an S3 client encodes once when signing; each with the forwarded prefix first.
+	// 9. Candidate paths: the decoded path that an S3 client encodes once when
+	// signing, and the escaped path that clients of other services encode again;
+	// each with the forwarded prefix first.
 	signaturePaths := []string{pathForSignature}
 	if decodedPath, decodeErr := url.PathUnescape(pathForSignature); decodeErr == nil && decodedPath != pathForSignature {
-		signaturePaths = append(signaturePaths, decodedPath)
+		signaturePaths = []string{decodedPath}
+		if mayEncodePathTwice(r, authInfo, pathForSignature) {
+			signaturePaths = append(signaturePaths, pathForSignature)
+		}
 	}
 	if forwardedPrefix != "" {
 		prefixedPaths := make([]string, 0, 2*len(signaturePaths))
@@ -451,6 +456,30 @@ hostCandidates:
 	}
 
 	return nil, nil, "", nil, errCode
+}
+
+// mayEncodePathTwice reports whether the signer may have encoded the escaped path
+// again. On an object that would be the signature of another key, the one with
+// literal percent signs: %2541 is how a client signs the key %41.
+func mayEncodePathTwice(r *http.Request, authInfo *v4AuthInfo, escapedPath string) bool {
+	if bucket, _ := s3_constants.GetBucketAndObject(r); bucket != "" {
+		return false
+	}
+	if authInfo.Service != "s3" {
+		return true
+	}
+	// Catalog clients sign for s3 too. They escape the separator of a namespace, for
+	// one, but nothing that a route or a name is made of.
+	if authInfo.IsPresigned || !strings.HasPrefix(escapedPath, "/v1/") {
+		return false
+	}
+	for _, escaped := range strings.Split(escapedPath, "%")[1:] {
+		c, err := strconv.ParseUint(escaped[:2], 16, 8)
+		if err != nil || c != '.' && c != '~' && isPathUnreservedChar(rune(c)) {
+			return false
+		}
+	}
+	return true
 }
 
 func replaceSignedHostHeader(headers http.Header, host string) bool {
@@ -560,6 +589,7 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 	// where others have a role. It has the rights the user has now, and ends
 	// with the user or the key it was requested with.
 	policyNames, userIsAdmin := sessionInfo.Policies, false
+	var sessionUser *Identity
 	owner := utils.ExtractUserNameFromPrincipal(sessionInfo.RoleArn)
 	if owner != "" {
 		user := iam.lookupByIdentityName(owner)
@@ -575,6 +605,7 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 			}
 		}
 		policyNames, userIsAdmin = iam.attachedPolicyNames(user), user.isAdmin()
+		sessionUser = user
 	}
 
 	// Validate required credential fields
@@ -615,17 +646,28 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 			claims["is_admin"] = true
 		}
 	}
-	if integration, ok := iam.iamIntegration.(*S3IAMIntegration); ok && integration.iamManager != nil {
-		owners, err := integration.iamManager.SessionOwners(ctx, sessionInfo, sessionInfo.Principal)
+	if s3iam, ok := iam.iamIntegration.(*S3IAMIntegration); ok && s3iam.iamManager != nil {
+		names, owners, err := s3iam.iamManager.SessionPolicies(ctx, sessionInfo)
+		if errors.Is(err, integration.ErrSessionRoleGone) {
+			glog.V(2).Infof("STS session %s: %v", sessionInfo.SessionId, err)
+			return nil, nil, s3err.ErrAccessDenied
+		}
 		if err != nil {
 			glog.Errorf("STS session %s: %v", sessionInfo.SessionId, err)
 			return nil, nil, s3err.ErrInternalError
 		}
+		if owner == "" {
+			policyNames = names
+		}
 		claims[s3_constants.SessionOwnersClaim] = owners
 	}
 	// The session's user is the one it was issued to, never a claim the
-	// identity provider forwarded.
-	if sessionInfo.ExternalUserId != "" {
+	// identity provider forwarded. A name from a provider is not that of the
+	// local user who has it too.
+	if sessionInfo.FromLDAP {
+		claims[ldapUsernameKey] = sessionInfo.ExternalUserId
+	}
+	if sessionInfo.ExternalUserId != "" && !sessionInfo.HasNameOfLocalUser {
 		claims["aws:username"] = sessionInfo.ExternalUserId
 	} else {
 		delete(claims, "aws:username")
@@ -658,6 +700,8 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 		PrincipalArn: sessionInfo.Principal,
 		PolicyNames:  policyNames, // Populate PolicyNames for IAM authorization
 		Claims:       claims,      // Populate Claims for policy variable substitution
+		sessionUser:  sessionUser,
+		sessionKey:   sessionInfo.BoundAccessKeyId,
 	}
 	// ParentUser is set only for OIDC-federated sessions (see
 	// AssumeRoleWithWebIdentity), so it gates the audit identity claim: without
@@ -1201,9 +1245,11 @@ func applyPresignedQueryHeaders(r *http.Request) s3err.ErrorCode {
 // (ACL, tagging, storage class, user metadata, encryption options, object lock)
 // that the server still persists to object metadata.
 func verifySignedHeadersCoverage(r *http.Request, signedHeaders []string, isPresigned bool) s3err.ErrorCode {
+	// The names are compared as extractSignedHeaders does, for what it took from the
+	// request is what is signed. strings.ToLower makes ASCII of some other letters.
 	signedSet := make(map[string]struct{}, len(signedHeaders))
 	for _, h := range signedHeaders {
-		signedSet[strings.ToLower(h)] = struct{}{}
+		signedSet[http.CanonicalHeaderKey(h)] = struct{}{}
 	}
 	var queryHeaders http.Header
 	if isPresigned && takesPresignedQueryHeaders(r) {
@@ -1214,7 +1260,7 @@ func verifySignedHeadersCoverage(r *http.Request, signedHeaders []string, isPres
 		if !strings.HasPrefix(lower, "x-amz-") && lower != s3_constants.SeaweedFSVectorSearchMode && !strings.EqualFold(name, s3_constants.SeaweedFSExtract) {
 			continue
 		}
-		if _, ok := signedSet[lower]; ok {
+		if _, ok := signedSet[name]; ok {
 			continue
 		}
 		if lower == sigV4PayloadHashHeader {

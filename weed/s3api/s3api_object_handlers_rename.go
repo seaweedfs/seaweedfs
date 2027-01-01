@@ -124,6 +124,9 @@ func (s3a *S3ApiServer) RenameObjectHandler(w http.ResponseWriter, r *http.Reque
 	var renamed *filer_pb.Entry
 	var renamedTsNs int64
 	errCode = s3a.withRenameWriteLocks(bucket, srcObject, dstObject, func() s3err.ErrorCode {
+		if errCode := s3a.checkInPlaceWrite(bucket); errCode != s3err.ErrNone {
+			return errCode
+		}
 		// The move runs on the default filer, so the source is read there too —
 		// a routed read could miss an entry the rename can still reach.
 		srcDir, srcName := util.FullPath(s3a.toFilerPath(bucket, srcObject)).DirAndName()
@@ -579,7 +582,7 @@ func (s3a *S3ApiServer) renameKeyHoldingNestedKeys(bucket, srcObject, dstObject 
 	keepChunkPrecedence(chunks, srcEntry.GetChunks())
 	entryChunks := s3a.manifestizeChunks(string(dstPath), bucket, 0, chunks)
 
-	if err := s3a.mkFileOnce(dstDir, dstName, entryChunks, func(entry *filer_pb.Entry) {
+	if err := s3a.mkFileOnce(dstDir, dstName, nil, entryChunks, func(entry *filer_pb.Entry) {
 		copyEntryToTarget(entry, srcEntry)
 		entry.Chunks = entryChunks
 		entry.RemoteEntry = nil // describes the remote object of the source's key
@@ -611,6 +614,18 @@ func (s3a *S3ApiServer) renameKeyHoldingNestedKeys(bucket, srcObject, dstObject 
 func (s3a *S3ApiServer) removeRenamedSource(bucket, srcObject string, stored *filer_pb.Entry) error {
 	ctx := context.Background()
 	dir, name := util.FullPath(s3a.toFilerPath(bucket, srcObject)).DirAndName()
+	// The object of a folder stays on the remote, which may not have the new one. One
+	// written since the last upload has no remote entry.
+	keptOnRemote := ""
+	if stored.IsDirectory {
+		if keptOnRemote = stored.GetRemoteEntry().GetStorageName(); keptOnRemote == "" {
+			_, mounted, err := s3a.findMountedRemoteMapping(ctx, dir)
+			if err != nil && !errors.Is(err, filer.ErrNotMounted) && !errors.Is(err, filer_pb.ErrNotFound) {
+				return err
+			}
+			keptOnRemote = mounted.GetName()
+		}
+	}
 	remove := func(owner pb.ServerAddress) (missing bool, err error) {
 		routeKey := ""
 		if owner != "" {
@@ -618,7 +633,7 @@ func (s3a *S3ApiServer) removeRenamedSource(bucket, srcObject string, stored *fi
 		}
 		var changed bool
 		err = s3a.withWriteOwnerFilerClient(owner, func(client filer_pb.SeaweedFilerClient) error {
-			removeErr := s3a.removeDirectoryMarker(ctx, client, routeKey, dir, name, stored, nil)
+			removeErr := s3a.removeDirectoryMarker(ctx, client, routeKey, dir, name, stored, nil, keptOnRemote)
 			if changed = errors.Is(removeErr, errDirectoryMarkerChanged); !changed {
 				return removeErr
 			}
