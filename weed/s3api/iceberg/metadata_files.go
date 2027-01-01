@@ -16,8 +16,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/replication/repl_util"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
-	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -460,7 +460,7 @@ func (s *Server) readMetadataDirFile(ctx context.Context, bucketName, tablePath,
 		if uint64(len(entry.Content)) > limit {
 			return nil, fmt.Errorf("%s/%s is %d bytes, larger than the %d byte limit", metadataDir, fileName, len(entry.Content), limit)
 		}
-		return s3_sse.MaybeDecryptContent(append([]byte(nil), entry.Content...), entry)
+		return repl_util.DecryptContent(s.filerClient, append([]byte(nil), entry.Content...), entry)
 	}
 	if len(entry.GetChunks()) == 0 {
 		return nil, nil
@@ -483,7 +483,7 @@ func (s *Server) readMetadataDirFile(ctx context.Context, bucketName, tablePath,
 	if err != nil {
 		return nil, fmt.Errorf("read %s/%s: %w", metadataDir, fileName, err)
 	}
-	return s3_sse.MaybeDecryptContent(buf.Bytes(), entry)
+	return repl_util.DecryptContent(s.filerClient, buf.Bytes(), entry)
 }
 
 // remoteOnlyEntry is a file of a remote-mounted bucket that holds no bytes

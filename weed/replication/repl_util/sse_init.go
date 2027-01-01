@@ -10,10 +10,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
-var (
-	sseInitMu      sync.Mutex
-	sseInitialized bool
-)
+var sseInitMu sync.Mutex
 
 // InitializeSSEForReplication sets up SSE-S3 and SSE-KMS decryption so that
 // replication sinks can transparently decrypt encrypted objects.
@@ -23,18 +20,21 @@ var (
 // SSE-C cannot be decrypted (customer key not available) and will error at
 // decryption time.
 //
-// Safe to call multiple times; only the first successful initialization takes
-// effect. Failed attempts do not prevent future retries.
+// Safe to call multiple times; a key or a KMS that is there already, such as
+// that of an S3 gateway in the same process, is kept. Failed attempts do not
+// prevent future retries.
 func InitializeSSEForReplication(filerSource filer_pb.FilerClient) error {
 	sseInitMu.Lock()
 	defer sseInitMu.Unlock()
-	if sseInitialized {
-		return nil
-	}
 
 	// Initialize SSE-S3 key manager from filer
-	if err := s3_sse.GetSSES3KeyManager().InitializeWithFiler(filerSource); err != nil {
-		return err
+	if km := s3_sse.GetSSES3KeyManager(); !km.IsConfigured() {
+		if err := km.InitializeForReading(filerSource); err != nil {
+			return err
+		}
+	}
+	if kms.GetGlobalKMS() != nil {
+		return nil
 	}
 
 	// Attempt KMS initialization from Viper config.
@@ -44,10 +44,8 @@ func InitializeSSEForReplication(filerSource filer_pb.FilerClient) error {
 	loader := kms.NewConfigLoader(util.GetViper())
 	if err := loader.LoadConfigurations(); err != nil {
 		glog.Warningf("KMS initialization from config failed: %v (SSE-KMS decryption will not be available)", err)
-	} else {
+	} else if kms.GetGlobalKMS() != nil {
 		glog.V(0).Infof("KMS initialized for replication")
 	}
-
-	sseInitialized = true
 	return nil
 }

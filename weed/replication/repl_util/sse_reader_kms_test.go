@@ -14,8 +14,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/kms"
 	"github.com/seaweedfs/seaweedfs/weed/kms/local"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
-	"github.com/seaweedfs/seaweedfs/weed/s3api"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -57,7 +57,7 @@ func newKMSUpload(t *testing.T, keyID string) *kmsUpload {
 	}
 	return &kmsUpload{
 		keyID:   keyID,
-		context: s3api.BuildEncryptionContext("bucket", "object", false),
+		context: kms.BuildS3EncryptionContext("bucket", "object", false),
 		baseIV:  baseIV,
 	}
 }
@@ -68,12 +68,12 @@ func newKMSUpload(t *testing.T, keyID string) *kmsUpload {
 func (u *kmsUpload) addPart(t *testing.T, plaintext []byte, multipart bool) {
 	t.Helper()
 	var encrypted io.Reader
-	var key *s3api.SSEKMSKey
+	var key *s3_sse.SSEKMSKey
 	var err error
 	if multipart {
-		encrypted, key, err = s3api.CreateSSEKMSEncryptedReaderWithBaseIVAndOffset(bytes.NewReader(plaintext), u.keyID, u.context, false, u.baseIV, 0)
+		encrypted, key, err = s3_sse.CreateSSEKMSEncryptedReaderWithBaseIVAndOffset(bytes.NewReader(plaintext), u.keyID, u.context, false, u.baseIV, 0)
 	} else {
-		encrypted, key, err = s3api.CreateSSEKMSEncryptedReaderWithBucketKey(bytes.NewReader(plaintext), u.keyID, u.context, false)
+		encrypted, key, err = s3_sse.CreateSSEKMSEncryptedReaderWithBucketKey(bytes.NewReader(plaintext), u.keyID, u.context, false)
 	}
 	if err != nil {
 		t.Fatal(err)
@@ -83,14 +83,14 @@ func (u *kmsUpload) addPart(t *testing.T, plaintext []byte, multipart bool) {
 		t.Fatal(err)
 	}
 	if u.entryKey == nil {
-		if u.entryKey, err = s3api.SerializeSSEKMSMetadata(key); err != nil {
+		if u.entryKey, err = s3_sse.SerializeSSEKMSMetadata(key); err != nil {
 			t.Fatal(err)
 		}
 	}
 	partStart := int64(len(u.ciphertext))
 	for offset := int64(0); offset < int64(len(ciphertext)); offset += kmsTestChunkSize {
 		size := min(int64(kmsTestChunkSize), int64(len(ciphertext))-offset)
-		metadata, err := s3api.SerializeSSEKMSMetadata(&s3api.SSEKMSKey{
+		metadata, err := s3_sse.SerializeSSEKMSMetadata(&s3_sse.SSEKMSKey{
 			KeyID:             key.KeyID,
 			EncryptedDataKey:  key.EncryptedDataKey,
 			EncryptionContext: key.EncryptionContext,
@@ -236,19 +236,19 @@ func TestMaybeDecryptReader_SSEKMSSinglePart(t *testing.T) {
 
 func TestMaybeDecryptReader_SSEKMSRequireKeyCommitment(t *testing.T) {
 	keyID := setupLocalKMS(t)
-	prev := s3api.SetRequireKeyCommitment(true)
-	t.Cleanup(func() { s3api.SetRequireKeyCommitment(prev) })
+	prev := s3_sse.SetRequireKeyCommitment(true)
+	t.Cleanup(func() { s3_sse.SetRequireKeyCommitment(prev) })
 
 	stripChunkCommitments := func(chunks []*filer_pb.FileChunk) []*filer_pb.FileChunk {
 		stripped := make([]*filer_pb.FileChunk, len(chunks))
 		for i, c := range chunks {
 			clone := proto.Clone(c).(*filer_pb.FileChunk)
-			k, err := s3api.DeserializeSSEKMSMetadata(clone.SseMetadata)
+			k, err := s3_sse.DeserializeSSEKMSMetadata(clone.SseMetadata)
 			if err != nil {
 				t.Fatal(err)
 			}
 			k.KeyCommitment = nil
-			clone.SseMetadata, err = s3api.SerializeSSEKMSMetadata(k)
+			clone.SseMetadata, err = s3_sse.SerializeSSEKMSMetadata(k)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -282,12 +282,12 @@ func TestMaybeDecryptReader_SSEKMSRequireKeyCommitment(t *testing.T) {
 	}
 
 	// Missing commitment on both entry and chunks must still be rejected.
-	entryKey, err := s3api.DeserializeSSEKMSMetadata(sp.entryKey)
+	entryKey, err := s3_sse.DeserializeSSEKMSMetadata(sp.entryKey)
 	if err != nil {
 		t.Fatal(err)
 	}
 	entryKey.KeyCommitment = nil
-	noCommitmentEntryKey, err := s3api.SerializeSSEKMSMetadata(entryKey)
+	noCommitmentEntryKey, err := s3_sse.SerializeSSEKMSMetadata(entryKey)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -319,12 +319,12 @@ func TestMaybeDecryptReader_SSEKMSRequireKeyCommitment(t *testing.T) {
 
 	// A tampered per-chunk commitment must not be replaced by the entry's.
 	tampered := proto.Clone(sp.chunks[1]).(*filer_pb.FileChunk)
-	tk, err := s3api.DeserializeSSEKMSMetadata(tampered.SseMetadata)
+	tk, err := s3_sse.DeserializeSSEKMSMetadata(tampered.SseMetadata)
 	if err != nil {
 		t.Fatal(err)
 	}
 	tk.KeyCommitment[0] ^= 0xff
-	tampered.SseMetadata, err = s3api.SerializeSSEKMSMetadata(tk)
+	tampered.SseMetadata, err = s3_sse.SerializeSSEKMSMetadata(tk)
 	if err != nil {
 		t.Fatal(err)
 	}

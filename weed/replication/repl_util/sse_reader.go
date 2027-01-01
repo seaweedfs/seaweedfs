@@ -22,24 +22,26 @@ func MaybeDecryptContent(content []byte, entry *filer_pb.Entry) ([]byte, error) 
 	return s3_sse.MaybeDecryptContent(content, entry)
 }
 
+// KeyFiler is the filer that DecryptContent loads the keys from.
+type KeyFiler interface {
+	WithFilerClient(streamingMode bool, fn func(filer_pb.SeaweedFilerClient) error) error
+}
+
 // DecryptContent is MaybeDecryptContent for a process that may not have the
 // keys: where they are missing, they are loaded as for a replication.
-func DecryptContent(client filer_pb.SeaweedFilerClient, content []byte, entry *filer_pb.Entry) ([]byte, error) {
+func DecryptContent(filer KeyFiler, content []byte, entry *filer_pb.Entry) ([]byte, error) {
 	plain, err := s3_sse.MaybeDecryptContent(content, entry)
 	if err == nil || errors.Is(err, s3_sse.ErrSSECNotDecryptable) {
 		return plain, err
 	}
-	if err := InitializeSSEForReplication(keyFiler{client}); err != nil {
+	if err := InitializeSSEForReplication(keyFilerClient{filer}); err != nil {
 		return nil, err
 	}
 	return s3_sse.MaybeDecryptContent(content, entry)
 }
 
-// keyFiler is the filer that the keys are loaded from.
-type keyFiler struct{ client filer_pb.SeaweedFilerClient }
+// keyFilerClient is a KeyFiler for the key manager, which reads no chunks.
+type keyFilerClient struct{ KeyFiler }
 
-func (f keyFiler) WithFilerClient(_ bool, fn func(filer_pb.SeaweedFilerClient) error) error {
-	return fn(f.client)
-}
-func (f keyFiler) AdjustedUrl(location *filer_pb.Location) string { return location.Url }
-func (f keyFiler) GetDataCenter() string                          { return "" }
+func (c keyFilerClient) AdjustedUrl(location *filer_pb.Location) string { return location.Url }
+func (c keyFilerClient) GetDataCenter() string                          { return "" }
