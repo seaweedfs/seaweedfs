@@ -12,6 +12,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
@@ -119,7 +120,7 @@ func (s3a *S3ApiServer) RenameObjectHandler(w http.ResponseWriter, r *http.Reque
 		// a routed read could miss an entry the rename can still reach.
 		srcDir, srcName := util.FullPath(s3a.toFilerPath(bucket, srcObject)).DirAndName()
 		entry, err := s3a.getEntry(srcDir, srcName)
-		srcIsPrefixObject := entry.IsPrefixObject()
+		read, srcIsPrefixObject := entry, entry.IsPrefixObject()
 		entry = prefixObjectSource(entry, srcObject)
 		srcErrCode := classifyCopySourceError(entry, err)
 
@@ -151,11 +152,15 @@ func (s3a *S3ApiServer) RenameObjectHandler(w http.ResponseWriter, r *http.Reque
 		// AtomicRenameEntry moves a directory by moving everything under it, and the keys
 		// nested under either end of this rename are not part of what is being renamed.
 		writeAnew := srcIsPrefixObject || (dstEntry != nil && dstEntry.IsDirectory)
+		stored := cloneProtoEntry(read)
 		writeAnew = s3a.renameChangesVersionId(srcObject, dstObject, entry) || writeAnew
+		if !writeAnew {
+			stored = nil
+		}
 		if errCode := s3a.stampRenameSource(bucket, srcObject, dstObject, entry, clientToken, renameSource, writeAnew); errCode != s3err.ErrNone {
 			return errCode
 		}
-		errCode = s3a.renameObjectEntry(r.Context(), bucket, srcObject, dstObject, entry, writeAnew)
+		errCode = s3a.renameObjectEntry(r.Context(), bucket, srcObject, dstObject, entry, stored)
 		if errCode == s3err.ErrNone {
 			renamed, renamedTsNs = entry, time.Now().UnixNano()
 		}
@@ -499,12 +504,14 @@ func (s3a *S3ApiServer) lookupRenameDestination(bucket, dstObject string) (*file
 	return entry, s3err.ErrNone
 }
 
-func (s3a *S3ApiServer) renameObjectEntry(ctx context.Context, bucket, srcObject, dstObject string, srcEntry *filer_pb.Entry, writeAnew bool) s3err.ErrorCode {
+// renameObjectEntry moves the source as the filer holds it or, given the source as stored,
+// writes the destination out of srcEntry and removes the source.
+func (s3a *S3ApiServer) renameObjectEntry(ctx context.Context, bucket, srcObject, dstObject string, srcEntry, stored *filer_pb.Entry) s3err.ErrorCode {
 	srcDir, srcName := util.FullPath(s3a.toFilerPath(bucket, srcObject)).DirAndName()
 	dstDir, dstName := util.FullPath(s3a.toFilerPath(bucket, dstObject)).DirAndName()
 
-	if writeAnew {
-		return s3a.renameKeyHoldingNestedKeys(bucket, srcObject, dstObject, srcEntry)
+	if stored != nil {
+		return s3a.renameKeyHoldingNestedKeys(bucket, srcObject, dstObject, srcEntry, stored)
 	}
 
 	err := s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
@@ -538,10 +545,10 @@ func (s3a *S3ApiServer) renameObjectEntry(ctx context.Context, bucket, srcObject
 // renameChangesVersionId). A key with nested keys is stored on the directory those keys live
 // in, which has to stay where it is, so the object's own data is written at the
 // destination and then stripped off the source key - the entry survives as the plain
-// directory it also is. Both keys are held under their write locks for the whole
-// move, so no other S3 write interleaves; a crash between the two steps leaves the
-// destination written and the source still there, which a retry settles.
-func (s3a *S3ApiServer) renameKeyHoldingNestedKeys(bucket, srcObject, dstObject string, srcEntry *filer_pb.Entry) s3err.ErrorCode {
+// directory it also is. Routed writes do not take the object write lock, so the source
+// goes only while it is as stored. When it is not, or after a crash between the two
+// steps, the destination is written and the source still there, which a retry settles.
+func (s3a *S3ApiServer) renameKeyHoldingNestedKeys(bucket, srcObject, dstObject string, srcEntry, stored *filer_pb.Entry) s3err.ErrorCode {
 	dstPath := util.FullPath(s3a.toFilerPath(bucket, dstObject))
 	dstDir, dstName := dstPath.DirAndName()
 
@@ -571,10 +578,52 @@ func (s3a *S3ApiServer) renameKeyHoldingNestedKeys(bucket, srcObject, dstObject 
 	}
 
 	// The destination holds copies now, so the source's own chunks go with it.
-	srcDir, srcName := util.FullPath(s3a.toFilerPath(bucket, srcObject)).DirAndName()
-	if err := s3a.rmObject(context.Background(), srcDir, srcName, true, false); err != nil {
+	switch err := s3a.removeRenamedSource(bucket, srcObject, stored); {
+	case errors.Is(err, errDirectoryMarkerChanged):
+		glog.Warningf("RenameObject %s: %s was written while it was copied to %s", bucket, srcObject, dstObject)
+		return s3err.ErrConditionalRequestConflict
+	case err != nil:
 		glog.Errorf("RenameObject %s: strip %s: %v", bucket, srcObject, err)
 		return s3err.ErrInternalError
 	}
 	return s3err.ErrNone
+}
+
+// removeRenamedSource removes the source of a rename from its write owner, where a PUT of
+// the key commits, unless it is no longer as stored. A rename stores on the default filer,
+// so a source that the owner does not have yet is removed there.
+func (s3a *S3ApiServer) removeRenamedSource(bucket, srcObject string, stored *filer_pb.Entry) error {
+	ctx := context.Background()
+	dir, name := util.FullPath(s3a.toFilerPath(bucket, srcObject)).DirAndName()
+	remove := func(owner pb.ServerAddress) (missing bool, err error) {
+		routeKey := ""
+		if owner != "" {
+			routeKey = s3a.objectRouteKey(bucket, srcObject)
+		}
+		var changed bool
+		err = s3a.withWriteOwnerFilerClient(owner, func(client filer_pb.SeaweedFilerClient) error {
+			removeErr := s3a.removeDirectoryMarker(ctx, client, routeKey, dir, name, stored, nil)
+			if changed = errors.Is(removeErr, errDirectoryMarkerChanged); !changed {
+				return removeErr
+			}
+			_, lookupErr := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
+			if missing = errors.Is(lookupErr, filer_pb.ErrNotFound); missing {
+				return nil
+			}
+			return lookupErr
+		})
+		if err == nil && changed && !missing {
+			err = errDirectoryMarkerChanged
+		}
+		return missing, err
+	}
+	owner := s3a.routableWriteOwner(bucket, srcObject)
+	missing, err := remove(owner)
+	if missing && owner != "" {
+		_, err = remove("")
+	}
+	if errors.Is(err, errNoObjectTransaction) {
+		return s3a.rmObject(ctx, dir, name, true, false)
+	}
+	return err
 }

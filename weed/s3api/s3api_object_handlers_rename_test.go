@@ -5,10 +5,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"path"
 	"testing"
 	"time"
 
 	"github.com/gorilla/mux"
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
@@ -322,7 +326,7 @@ func TestRenameKeyHoldingNestedKeysCopiesTheObject(t *testing.T) {
 		Attributes: &filer_pb.FuseAttributes{FileSize: 8},
 		Chunks:     []*filer_pb.FileChunk{{FileId: "3,6700000001", Size: 8, IsChunkManifest: true}},
 	}
-	require.Equal(t, s3err.ErrNone, s3a.renameKeyHoldingNestedKeys("b", "src", "dst", src))
+	require.Equal(t, s3err.ErrNone, s3a.renameKeyHoldingNestedKeys("b", "src", "dst", src, cloneProtoEntry(src)))
 
 	dst := filerImpl.entries["/buckets/b/dst"]
 	require.Len(t, dst.GetChunks(), len(held))
@@ -381,7 +385,7 @@ func TestRenameKeyHoldingNestedKeysFailedCreate(t *testing.T) {
 				Attributes: &filer_pb.FuseAttributes{FileSize: 5},
 				Chunks:     []*filer_pb.FileChunk{{FileId: "3,6500000001", Size: 5}},
 			}
-			require.Equal(t, tc.want, s3a.renameKeyHoldingNestedKeys("b", "src", "dst", src))
+			require.Equal(t, tc.want, s3a.renameKeyHoldingNestedKeys("b", "src", "dst", src, cloneProtoEntry(src)))
 			require.Len(t, first.conds, 1, "the create was sent again")
 			if tc.ownStores {
 				require.Empty(t, next.conds, "the create was sent to the next filer")
@@ -392,6 +396,92 @@ func TestRenameKeyHoldingNestedKeysFailedCreate(t *testing.T) {
 			require.Len(t, volume.deleted(), tc.deleted)
 		})
 	}
+}
+
+// The source of a rename that writes the destination anew is only removed as it was
+// copied. What is written to it meanwhile stays, and the next rename moves that.
+func TestRenameKeepsASourceWrittenMeanwhile(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	for _, tc := range []struct {
+		name, from, to string
+		nested         bool
+		gone           bool
+	}{
+		{name: "named like versions", from: "k.versions/v_null", to: "k.versions/v_400000000000000100000000000000ab"},
+		{name: "nested keys", from: "src", to: "dst", nested: true},
+		{name: "deleted meanwhile", from: "k.versions/v_null", to: "k.versions/v_400000000000000100000000000000ab", gone: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			filer := newStampingFiler(t)
+			s3a := newPutTestServer(t, startFakeFiler(t, filer))
+			from, to := "/buckets/b/"+tc.from, "/buckets/b/"+tc.to
+			object := func(content string) *filer_pb.Entry {
+				return &filer_pb.Entry{Name: path.Base(tc.from), IsDirectory: tc.nested, Attributes: &filer_pb.FuseAttributes{FileSize: uint64(len(content))},
+					Content: []byte(content), Extended: map[string][]byte{s3_constants.ExtETagKey: []byte(content)}}
+			}
+			newer := object("newer")
+			filer.entries[from] = object("first")
+			if tc.nested {
+				filer.entries[from].MarkPrefixObject()
+				newer.MarkPrefixObject()
+				filer.entries[from+"/x"] = &filer_pb.Entry{Name: "x", Attributes: &filer_pb.FuseAttributes{}}
+			}
+			rename := func() int {
+				r := objectRequest(http.MethodPut, tc.to, "renameObject", "")
+				r.Header.Set(s3_constants.AmzRenameSource, tc.from)
+				r.Header.Set(s3_constants.AmzClientToken, "token")
+				w := httptest.NewRecorder()
+				s3a.RenameObjectHandler(w, r)
+				return w.Code
+			}
+
+			filer.beforeCreate = func() {
+				filer.beforeCreate = nil
+				if filer.entries[from] = newer; tc.gone {
+					delete(filer.entries, from)
+				}
+			}
+			if tc.gone {
+				require.Equal(t, http.StatusOK, rename())
+				require.Equal(t, "first", string(filer.entries[to].Content))
+				return
+			}
+			require.Equal(t, http.StatusConflict, rename())
+			require.Equal(t, "newer", string(filer.entries[from].GetContent()))
+			require.Equal(t, http.StatusOK, rename())
+			require.Equal(t, "newer", string(filer.entries[to].Content))
+			require.False(t, filer.entries[from].IsPrefixObject())
+			require.Equal(t, tc.nested, filer.entries[from] != nil)
+		})
+	}
+}
+
+// A source that its write owner does not have yet is removed from the default filer.
+func TestRenameRemovesASourceTheOwnerMisses(t *testing.T) {
+	gateway, owner := newStampingFiler(t), newStampingFiler(t)
+	gatewayAddr, ownerAddr := startFakeFiler(t, gateway), startFakeFiler(t, owner)
+	s3a := newPutTestServer(t, gatewayAddr)
+	s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, gatewayAddr)
+	s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{gatewayAddr, ownerAddr}, 1)
+	src := ""
+	for i := 0; i < 1000 && src == ""; i++ {
+		if key := fmt.Sprintf("src%d", i); s3a.routableWriteOwner("b", key) == ownerAddr {
+			src = key
+		}
+	}
+	require.NotEmpty(t, src)
+	stored := &filer_pb.Entry{Name: src, Attributes: &filer_pb.FuseAttributes{}, Content: []byte("x")}
+	newer := &filer_pb.Entry{Name: src, Attributes: &filer_pb.FuseAttributes{}, Content: []byte("newer")}
+
+	gateway.entries["/buckets/b/"+src] = cloneProtoEntry(stored)
+	require.NoError(t, s3a.removeRenamedSource("b", src, stored))
+	require.NotContains(t, gateway.entries, "/buckets/b/"+src)
+
+	gateway.entries["/buckets/b/"+src] = cloneProtoEntry(stored)
+	owner.entries["/buckets/b/"+src] = newer
+	require.ErrorIs(t, s3a.removeRenamedSource("b", src, stored), errDirectoryMarkerChanged)
+	require.Contains(t, owner.entries, "/buckets/b/"+src)
+	require.Contains(t, gateway.entries, "/buckets/b/"+src)
 }
 
 // renameRefusingFiler refuses a rename as the filer does when the target's
@@ -415,7 +505,7 @@ func TestRenameObjectRefusedByTheStorageRule(t *testing.T) {
 		{filer_pb.ErrEntryNameTooLong, s3err.ErrKeyTooLongError},
 	} {
 		s3a := newPutTestServer(t, startFakeFiler(t, &renameRefusingFiler{refused: tc.refused}))
-		got := s3a.renameObjectEntry(context.Background(), "b", "src", "dst", &filer_pb.Entry{Name: "src"}, false)
+		got := s3a.renameObjectEntry(context.Background(), "b", "src", "dst", &filer_pb.Entry{Name: "src"}, nil)
 		if got != tc.want {
 			t.Errorf("rename refused with %v: %v, want %v", tc.refused, s3err.GetAPIError(got).Code, s3err.GetAPIError(tc.want).Code)
 		}
