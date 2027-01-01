@@ -1,6 +1,7 @@
 package s3notification
 
 import (
+	"cmp"
 	"context"
 	"crypto/md5"
 	"encoding/json"
@@ -23,6 +24,7 @@ type sqsServer struct {
 	mu      sync.Mutex
 	missing bool   // the queue is not created yet
 	refuse  string // the body of a message to refuse holds this
+	code    string // the error code of a refused message, InternalError if empty
 	empty   bool   // answer {} to every batch
 	lookups int
 	batches [][]string
@@ -61,7 +63,7 @@ func newSqsServer(t *testing.T) *sqsServer {
 			var batch, taken, refused []string
 			for _, e := range in.Entries {
 				if s.refuse != "" && strings.Contains(e.MessageBody, s.refuse) {
-					refused = append(refused, fmt.Sprintf(`{"Id":%q,"Code":"InternalError","Message":"try again","SenderFault":false}`, e.Id))
+					refused = append(refused, fmt.Sprintf(`{"Id":%q,"Code":%q,"Message":"try again","SenderFault":false}`, e.Id, cmp.Or(s.code, "InternalError")))
 					continue
 				}
 				batch = append(batch, e.MessageBody)

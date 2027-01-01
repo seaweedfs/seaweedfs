@@ -128,7 +128,8 @@ func MatchesWildcard(pattern, str string) bool {
 
 // MatchesExpandedWildcard matches str against pattern after replacing each
 // match of vars with expand(match). The replacement text is matched literally,
-// so only '*' and '?' written in pattern itself act as wildcards. It runs for
+// so only '*' and '?' written in pattern itself act as wildcards. A pattern with
+// one that expand returns unchanged, as it has no value, matches nothing. It runs for
 // every value of a request: expand should return a stored string, not a copy.
 func MatchesExpandedWildcard(pattern string, vars *regexp.Regexp, expand func(string) string, str string, ignoreCase bool) bool {
 	if ignoreCase {
@@ -155,6 +156,9 @@ func MatchesExpandedWildcard(pattern string, vars *regexp.Regexp, expand func(st
 	prev, replaced := 0, 0
 	for _, loc := range locs {
 		value := expand(pattern[loc[0]:loc[1]])
+		if value == pattern[loc[0]:loc[1]] {
+			return false
+		}
 		// Text that str has no room for never matches, so do not copy it.
 		// Lowercasing leaves at least one byte of each rune.
 		if replaced += len(value); replaced > utf8.UTFMax*len(str) {

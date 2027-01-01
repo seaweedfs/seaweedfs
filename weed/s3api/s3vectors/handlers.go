@@ -572,7 +572,7 @@ func validateVectorPolicy(raw string) error {
 					return fmt.Errorf("invalid policy document: condition key %q is not supported in a vector bucket policy", key)
 				}
 				if !s3tables.ConditionValue(operator, value) {
-					return fmt.Errorf("invalid policy document: condition %s on %q needs values %s can read (a number for Numeric*, an RFC 3339 time for Date*, true or false for Bool and Null, an IP or CIDR for IpAddress)", operator, key, operator)
+					return fmt.Errorf("invalid policy document: condition %s on %q needs values %s can read (a number for Numeric*, an ISO 8601 date or the seconds since 1970 for Date*, true or false for Bool and Null, an IP or CIDR for IpAddress)", operator, key, operator)
 				}
 			}
 		}
@@ -584,6 +584,9 @@ func validateVectorPolicy(raw string) error {
 		for _, resource := range statementActions(stmt.Resource) {
 			if service := arnService(resource); service != "" && service != "s3vectors" {
 				return fmt.Errorf("invalid policy document: resource %q is not enforceable in a vector bucket policy", resource)
+			}
+			if err := policy_engine.CheckResource(resource); err != nil {
+				return fmt.Errorf("invalid policy document: %w", err)
 			}
 		}
 	}

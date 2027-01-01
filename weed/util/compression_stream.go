@@ -38,12 +38,14 @@ func GzipStream(w io.Writer, r io.Reader) (int64, error) {
 	return io.Copy(gw, r)
 }
 
-func GunzipStream(w io.Writer, r io.Reader) (int64, error) {
-	gr, err := pooledGzipReader(r)
+// GunzipStream fails with ErrOverSizeLimit once it has written sizeLimit bytes
+// and there are more.
+func GunzipStream(w io.Writer, r io.Reader, sizeLimit int64) (int64, error) {
+	gr, err := NewGzipReader(r, sizeLimit)
 	if err != nil {
 		return 0, err
 	}
-	defer gzipReaderPool.Put(gr)
+	defer gr.Close()
 	return io.Copy(w, gr)
 }
 

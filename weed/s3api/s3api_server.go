@@ -915,12 +915,15 @@ func (s3a *S3ApiServer) recheckTagConditionedPolicyWithLookup(r *http.Request, b
 	return s3a.recheckPolicyWithObjectEntry(r, bucket, object, action, entry.Extended, handlerName)
 }
 
-// checkVersionFileWrite refuses a write whose key is a stored version's
+// checkVersionFileWrite refuses a write whose key is too long, is a stored version's
 // physical path, which would replace that version's content in place, or lies
 // below one, which would turn the version into a directory. Nothing may lie below
 // v_null either, where a delete of the null version stores its marker.
 func (s3a *S3ApiServer) checkVersionFileWrite(bucket, object, handlerName string) s3err.ErrorCode {
 	key := NormalizeObjectKey(object)
+	if len(key) > MaxS3ObjectKeyLength {
+		return s3err.ErrKeyTooLongError
+	}
 	if !strings.Contains(key, VersionsFolder+"/"+s3a.getVersionFileName("")) {
 		return s3err.ErrNone
 	}
@@ -1736,6 +1739,13 @@ func loadIAMManagerFromConfig(configPath string, filerAddressProvider func() str
 			glog.Warningf("Skipping provider with invalid or missing name: %+v", providerConfig)
 			continue
 		}
+		// As in the sts section, in any case and for true only. Here it can be left out.
+		enabled := true
+		for key, value := range providerConfig {
+			if strings.EqualFold(key, "enabled") {
+				enabled = enabled && value == true
+			}
+		}
 		providerType, ok := providerConfig["type"].(string)
 		if !ok || providerType == "" {
 			glog.Warningf("Skipping provider %s with invalid or missing type", name)
@@ -1757,7 +1767,7 @@ func loadIAMManagerFromConfig(configPath string, filerAddressProvider func() str
 		provider, err := providerFactory.CreateProvider(&sts.ProviderConfig{
 			Name:    name,
 			Type:    providerType,
-			Enabled: true,
+			Enabled: enabled,
 			Config:  configMap,
 		})
 		if err != nil {
@@ -1803,6 +1813,22 @@ func (s3a *S3ApiServer) AuthenticateRequest(r *http.Request) (string, interface{
 		return identity.Name, identity, err
 	}
 	return "", nil, err
+}
+
+// ClientAddress is the address that a limit for each client counts r for: its
+// IP address, as trusted proxies forward it, or the /64 network of an IPv6 one.
+func (s3a *S3ApiServer) ClientAddress(r *http.Request) string {
+	var proxies *policy_engine.TrustedProxies
+	if s3a.iam != nil {
+		s3a.iam.m.RLock()
+		proxies = s3a.iam.trustedProxies
+		s3a.iam.m.RUnlock()
+	}
+	address := proxies.ExtractSourceIP(r)
+	if ip := net.ParseIP(address); ip != nil && ip.To4() == nil {
+		return ip.Mask(net.CIDRMask(64, 128)).String()
+	}
+	return address
 }
 
 // FilerSigningKey is the current jwt.filer_signing.key, which follows a

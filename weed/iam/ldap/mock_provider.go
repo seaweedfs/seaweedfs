@@ -156,7 +156,7 @@ func (m *MockLDAPProvider) SetupDefaultTestData() {
 		DisplayName: "Test LDAP User",
 		Groups:      []string{"developers", "users"},
 		Provider:    m.name,
-		Attributes: map[string]string{
+		Attributes: map[string]interface{}{
 			"department": "Engineering",
 			"location":   "Test City",
 		},
@@ -169,7 +169,7 @@ func (m *MockLDAPProvider) SetupDefaultTestData() {
 		DisplayName: "LDAP Administrator",
 		Groups:      []string{"admins", "users"},
 		Provider:    m.name,
-		Attributes: map[string]string{
+		Attributes: map[string]interface{}{
 			"department": "IT",
 			"role":       "administrator",
 		},

@@ -62,31 +62,8 @@ func ValidateBucketPolicy(policyDoc *PolicyDocument, bucket string) error {
 	return nil
 }
 
-// ResourceMatchesBucket checks if a resource ARN is valid for the given bucket.
+// ResourceMatchesBucket checks if a resource is the ARN of the bucket, or of objects in it.
 func ResourceMatchesBucket(resource, bucket string) bool {
-	// Accepted formats for S3 bucket policies:
-	// AWS-style ARNs (standard):
-	//   arn:aws:s3:::bucket-name
-	//   arn:aws:s3:::bucket-name/*
-	//   arn:aws:s3:::bucket-name/path/to/object
-	// Simplified formats (for convenience):
-	//   bucket-name
-	//   bucket-name/*
-	//   bucket-name/path/to/object
-
-	var resourcePath string
-	const awsPrefix = "arn:aws:s3:::"
-
-	// Strip the optional ARN prefix to get the resource path
-	if path, ok := strings.CutPrefix(resource, awsPrefix); ok {
-		resourcePath = path
-	} else {
-		resourcePath = resource
-	}
-
-	// After stripping the optional ARN prefix, the resource path must
-	// either match the bucket name exactly, or be a path within the bucket.
-	return resourcePath == bucket ||
-		resourcePath == bucket+"/*" ||
-		strings.HasPrefix(resourcePath, bucket+"/")
+	path, ok := strings.CutPrefix(resource, "arn:aws:s3:::")
+	return ok && (path == bucket || strings.HasPrefix(path, bucket+"/"))
 }

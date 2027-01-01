@@ -11,8 +11,10 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables/s3tablestest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -36,7 +38,10 @@ func newTestIAMManagerWithPolicyStore(t *testing.T, storeType string) *integrati
 		Policy: &policy.PolicyEngineConfig{DefaultEffect: "Allow", StoreType: storeType},
 		Roles:  &integration.RoleStoreConfig{StoreType: "memory"},
 	}, func() string { return "filer:8888" }))
-	mgr.SetFilerClient((&policyFiler{}).withFilerClient)
+	filer := s3tablestest.Start(t)
+	mgr.SetFilerClient(func(_ context.Context, _ bool, fn func(filer_pb.SeaweedFilerClient) error) error {
+		return fn(filer.Client)
+	})
 	return mgr
 }
 
