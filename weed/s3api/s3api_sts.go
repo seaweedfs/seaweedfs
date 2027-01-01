@@ -5,10 +5,13 @@ package s3api
 // AWS SDKs to obtain temporary credentials using OIDC/JWT tokens.
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"regexp"
@@ -213,10 +216,17 @@ func (h *STSHandlers) HandleSTSRequest(w http.ResponseWriter, r *http.Request) {
 	// The STS routes have no Auth wrapper that does this.
 	scrubInternalHeaders(r)
 	r, _ = request_id.Ensure(r)
+	body, err := readRequestBody(r, iamRequestBodyLimit)
+	if err != nil {
+		h.writeSTSErrorResponse(w, r, STSErrInvalidParameterValue, err)
+		return
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
 	if err := r.ParseForm(); err != nil {
 		h.writeSTSErrorResponse(w, r, STSErrInvalidParameterValue, err)
 		return
 	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
 
 	// Validate API version
 	version := r.Form.Get(stsVersion)
@@ -228,6 +238,13 @@ func (h *STSHandlers) HandleSTSRequest(w http.ResponseWriter, r *http.Request) {
 
 	// Route based on action
 	action := r.Form.Get(stsAction)
+	switch action {
+	case actionAssumeRole, actionGetCallerIdentity, actionGetFederationToken:
+		if errCode, err := checkSignedForm(r, body); err != nil {
+			h.writeSTSErrorResponse(w, r, errCode, err)
+			return
+		}
+	}
 	switch action {
 	case actionAssumeRole:
 		h.handleAssumeRole(w, r)
@@ -243,6 +260,28 @@ func (h *STSHandlers) HandleSTSRequest(w http.ResponseWriter, r *http.Request) {
 		h.writeSTSErrorResponse(w, r, STSErrInvalidAction,
 			fmt.Errorf("unsupported action: %s", action))
 	}
+}
+
+// checkSignedForm refuses a body that is not the one the signature is for. The
+// handlers verify the signature itself, and refuse a request without one.
+func checkSignedForm(r *http.Request, body []byte) (STSErrorCode, error) {
+	authInfo, errCode := extractV4AuthInfo(r)
+	switch errCode {
+	case s3err.ErrNone:
+	case s3err.ErrAuthHeaderEmpty, s3err.ErrSignatureVersionNotSupported:
+		return "", nil
+	default:
+		return STSErrAccessDenied, fmt.Errorf("invalid AWS signature: %v", errCode)
+	}
+	signed, _ := decodeContentSha256(authInfo.HashedPayload)
+	if sum := sha256.Sum256(body); (signed != nil || len(body) > 0) && !bytes.Equal(sum[:], signed) {
+		return STSErrAccessDenied, errors.New("the signature does not cover the request body")
+	}
+	// Content-Type may be unsigned, and with another one the signed fields are not read.
+	if len(body) > 0 && len(r.PostForm) == 0 {
+		return STSErrInvalidParameterValue, errors.New("the request body is not a form")
+	}
+	return "", nil
 }
 
 // withTrustConditions hands the condition keys of a request for a role to the
