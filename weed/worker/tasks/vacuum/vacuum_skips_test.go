@@ -24,10 +24,11 @@ type vacuumTestServer struct {
 	volume_server_pb.UnimplementedVolumeServerServer
 	readOnly, diskSpaceLow, canDeleteMark bool
 	belowThreshold, statusFails           bool
-	onCompact                             func()
+	onCompact, onCommit                   func()
 
 	mu                                 sync.Mutex
 	compacted, markedWritable, cleaned bool
+	stopping                           int // cleanups refused before the compaction ends
 }
 
 func (s *vacuumTestServer) VacuumVolumeCheck(context.Context, *volume_server_pb.VacuumVolumeCheckRequest) (*volume_server_pb.VacuumVolumeCheckResponse, error) {
@@ -58,11 +59,18 @@ func (s *vacuumTestServer) VacuumVolumeCompact(*volume_server_pb.VacuumVolumeCom
 func (s *vacuumTestServer) VacuumVolumeCleanup(context.Context, *volume_server_pb.VacuumVolumeCleanupRequest) (*volume_server_pb.VacuumVolumeCleanupResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.stopping > 0 {
+		s.stopping--
+		return nil, errors.New("cleanup volume 7: volume 7 is compacting")
+	}
 	s.cleaned = true
 	return &volume_server_pb.VacuumVolumeCleanupResponse{}, nil
 }
 
 func (s *vacuumTestServer) VacuumVolumeCommit(context.Context, *volume_server_pb.VacuumVolumeCommitRequest) (*volume_server_pb.VacuumVolumeCommitResponse, error) {
+	if s.onCommit != nil {
+		s.onCommit()
+	}
 	return &volume_server_pb.VacuumVolumeCommitResponse{IsReadOnly: s.readOnly}, nil
 }
 
@@ -142,24 +150,36 @@ func TestVacuumTaskMarksWritableOnlyWhenNoCopyIsReadOnly(t *testing.T) {
 }
 
 func TestVacuumTaskCleansUpWhenTheJobIsCancelled(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	first := &vacuumTestServer{}
-	second := &vacuumTestServer{onCompact: func() {
-		cancel()
-		time.Sleep(200 * time.Millisecond) // the client gives up before the answer
-	}}
-	servers := []string{startVacuumTestServer(t, first), startVacuumTestServer(t, second)}
-	task := NewVacuumTask("vacuum", servers, 7, "", grpc.WithTransportCredentials(insecure.NewCredentials()))
-	err := task.Execute(ctx, &worker_pb.TaskParams{
-		VolumeId:   7,
-		TaskParams: &worker_pb.TaskParams_VacuumParams{VacuumParams: &worker_pb.VacuumTaskParams{GarbageThreshold: 0.3}},
-	})
-	require.Error(t, err)
-	first.mu.Lock()
-	defer first.mu.Unlock()
-	assert.True(t, first.compacted, "compacted")
-	assert.True(t, first.cleaned, "the finished compaction is removed")
+	for _, step := range []string{"compact", "commit"} {
+		t.Run(step, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			stop := func() {
+				cancel()
+				time.Sleep(200 * time.Millisecond) // the client gives up before the answer
+			}
+			first, second := &vacuumTestServer{}, &vacuumTestServer{stopping: 1}
+			if step == "compact" {
+				second.onCompact = stop
+			} else {
+				second.onCommit = stop
+			}
+			servers := []string{startVacuumTestServer(t, first), startVacuumTestServer(t, second)}
+			task := NewVacuumTask("vacuum", servers, 7, "", grpc.WithTransportCredentials(insecure.NewCredentials()))
+			err := task.Execute(ctx, &worker_pb.TaskParams{
+				VolumeId:   7,
+				TaskParams: &worker_pb.TaskParams_VacuumParams{VacuumParams: &worker_pb.VacuumTaskParams{GarbageThreshold: 0.3}},
+			})
+			require.Error(t, err)
+			for i, server := range []*vacuumTestServer{first, second} {
+				server.mu.Lock()
+				assert.True(t, server.compacted, "server %d compacted", i)
+				committed := step == "commit" && server == first
+				assert.Equal(t, !committed, server.cleaned, "the files on server %d are removed unless committed", i)
+				server.mu.Unlock()
+			}
+		})
+	}
 }
 
 func TestDetectionSkipsVolumesMissingACopy(t *testing.T) {
