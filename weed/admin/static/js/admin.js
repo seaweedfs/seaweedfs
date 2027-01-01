@@ -522,7 +522,8 @@ function showDeletedBucketFolders(buckets, message) {
     if (named.length) {
         offerToRemoveBucketPermissions(named, message);
     } else {
-        showAlertThenReload(`${message}. ${buckets[0].warning}`, 'warning');
+        const names = buckets.map(({ bucket }) => `"${bucket}"`).join(', ');
+        showAlertThenReload(`${message}. Deleted buckets: ${names}. ${buckets[0].warning}`, 'warning');
     }
     return true;
 }
