@@ -376,10 +376,10 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 		req.SkipCheckParentDirectory = false
 	}
 	if waited {
-		if err := fs.checkBucketStillThere(ctx, fullpath); err != nil && !errors.Is(err, errBucketDeleted) {
+		if err := fs.checkBucketStillThere(ctx, fullpath); err != nil && !errors.Is(err, filer_pb.ErrBucketDeleted) {
 			return &filer_pb.CreateEntryResponse{}, err
 		} else if err != nil {
-			return &filer_pb.CreateEntryResponse{Error: err.Error()}, nil
+			return &filer_pb.CreateEntryResponse{Error: err.Error(), ErrorCode: filer_pb.FilerError_BUCKET_DELETED}, nil
 		}
 	}
 
@@ -876,7 +876,7 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 		}
 	}()
 	if waited && written != "" {
-		if err := fs.checkBucketStillThere(ctx, written); err != nil && !errors.Is(err, errBucketDeleted) {
+		if err := fs.checkBucketStillThere(ctx, written); err != nil && !errors.Is(err, filer_pb.ErrBucketDeleted) {
 			record = false // as the condition lookup below
 			return nil, err
 		} else if err != nil {
@@ -1256,8 +1256,6 @@ func mutationPath(m *filer_pb.ObjectMutation) util.FullPath {
 	return util.JoinPath(m.Directory, name)
 }
 
-var errBucketDeleted = errors.New("the bucket was deleted while the write waited")
-
 // checkBucketStillThere refuses a write of p that waited for a path lock while
 // its bucket was deleted: the data it refers to went with the bucket.
 func (fs *FilerServer) checkBucketStillThere(ctx context.Context, p util.FullPath) error {
@@ -1268,7 +1266,7 @@ func (fs *FilerServer) checkBucketStillThere(ctx context.Context, p util.FullPat
 	}
 	_, err := fs.filer.FindEntryWithoutRemoteFetch(ctx, bucketPath)
 	if errors.Is(err, filer_pb.ErrNotFound) {
-		return fmt.Errorf("%w: %s", errBucketDeleted, bucket)
+		return fmt.Errorf("%w: %s", filer_pb.ErrBucketDeleted, bucket)
 	}
 	return err
 }

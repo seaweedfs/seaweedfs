@@ -223,7 +223,7 @@ func writeTusCompleteError(w http.ResponseWriter, err error) {
 		http.Error(w, err.Error(), http.StatusForbidden)
 	case filer_pb.IsLockUnsettled(err):
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
-	case errors.Is(err, errBucketDeleted):
+	case errors.Is(err, filer_pb.ErrBucketDeleted):
 		http.Error(w, err.Error(), http.StatusNotFound)
 	default:
 		http.Error(w, "Failed to complete upload", http.StatusInternalServerError)

@@ -57,7 +57,7 @@ func (fs *FilerServer) autoChunk(ctx context.Context, w http.ResponseWriter, r *
 			writeJsonError(w, r, http.StatusInsufficientStorage, err)
 		case filer_pb.IsLockUnsettled(err):
 			writeJsonError(w, r, http.StatusServiceUnavailable, err)
-		case errors.Is(err, errBucketDeleted):
+		case errors.Is(err, filer_pb.ErrBucketDeleted):
 			writeJsonError(w, r, http.StatusNotFound, err)
 		case errStr == constants.ErrMsgOperationNotPermitted:
 			writeJsonError(w, r, http.StatusForbidden, err)

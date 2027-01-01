@@ -89,6 +89,7 @@ const (
 	FilerError_TTL_NOT_ALLOWED       FilerError = 8  // require_no_ttl and the path resolves to a TTL
 	FilerError_LOCK_NOT_HELD         FilerError = 9  // lock_token does not hold lock_name
 	FilerError_STORE_NOT_SHARED      FilerError = 10 // a lock_name write while a lock ring peer may run on another store
+	FilerError_BUCKET_DELETED        FilerError = 12 // the bucket was deleted while the write waited
 )
 
 // Enum value maps for FilerError.
@@ -105,6 +106,7 @@ var (
 		8:  "TTL_NOT_ALLOWED",
 		9:  "LOCK_NOT_HELD",
 		10: "STORE_NOT_SHARED",
+		12: "BUCKET_DELETED",
 	}
 	FilerError_value = map[string]int32{
 		"OK":                    0,
@@ -118,6 +120,7 @@ var (
 		"TTL_NOT_ALLOWED":       8,
 		"LOCK_NOT_HELD":         9,
 		"STORE_NOT_SHARED":      10,
+		"BUCKET_DELETED":        12,
 	}
 )
 
@@ -9744,7 +9747,7 @@ const file_filer_proto_rawDesc = "" +
 	"\x05SSE_C\x10\x01\x12\v\n" +
 	"\aSSE_KMS\x10\x02\x12\n" +
 	"\n" +
-	"\x06SSE_S3\x10\x03*\xf2\x01\n" +
+	"\x06SSE_S3\x10\x03*\x86\x02\n" +
 	"\n" +
 	"FilerError\x12\x06\n" +
 	"\x02OK\x10\x00\x12\x17\n" +
@@ -9758,7 +9761,8 @@ const file_filer_proto_rawDesc = "" +
 	"\x0fTTL_NOT_ALLOWED\x10\b\x12\x11\n" +
 	"\rLOCK_NOT_HELD\x10\t\x12\x14\n" +
 	"\x10STORE_NOT_SHARED\x10\n" +
-	"*u\n" +
+	"\x12\x12\n" +
+	"\x0eBUCKET_DELETED\x10\f*u\n" +
 	"\vPosixLockOp\x12\f\n" +
 	"\bTRY_LOCK\x10\x00\x12\n" +
 	"\n" +

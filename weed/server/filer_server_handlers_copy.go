@@ -238,7 +238,7 @@ func (fs *FilerServer) tryCommitCopiedEntry(ctx context.Context, newEntry, readD
 	// The path is not resolved again: the lock covers the request's path, and
 	// the check refuses a destination that became a directory since.
 	unlock, _, err := fs.lockEntryCreate(ctx, "copy", newEntry.FullPath)
-	if errors.Is(err, errBucketDeleted) {
+	if errors.Is(err, filer_pb.ErrBucketDeleted) {
 		return http.StatusNotFound, false, err
 	}
 	if err != nil {
@@ -272,7 +272,11 @@ func (fs *FilerServer) tryCommitCopiedEntry(ctx context.Context, newEntry, readD
 
 	// Pass o_excl = !overwrite so the default copy refuses to replace an
 	// existing destination, while overwrite=true updates the pre-created target.
-	if _, err = fs.createEntryOverLinkable(ctx, unlockPath, newEntry, dstEntry, !overwrite, false, fs.filer.MaxFilenameLength); err != nil {
+	if unlocked, err := fs.createEntryOverLinkable(ctx, unlockPath, newEntry, dstEntry, !overwrite, false, fs.filer.MaxFilenameLength); err != nil {
+		if errors.Is(err, filer_pb.ErrBucketDeleted) {
+			// refused here, nothing was stored; an earlier try at the owner can have
+			return http.StatusNotFound, unlocked, err
+		}
 		if filer_pb.IsLockUnsettled(err) {
 			return http.StatusServiceUnavailable, true, err
 		}
