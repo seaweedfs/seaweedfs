@@ -537,10 +537,17 @@ func (s3a *S3ApiServer) copyObjectPartViaReencryption(
 		sliceLen = endOffset - startOffset + 1
 	}
 
-	// The part is stored as an upload, in chunk buffers.
+	// The part is stored as an upload, in chunk buffers. A chunk that the volume
+	// server has encrypted is read whole for any part of it.
 	limit := s3a.option.ConcurrentUploadLimit
 	charged := util.GatewayUploadCharge(sliceLen, int64(s3a.uploadChunkSize()), limit)
-	release, err := s3a.holdCopyBuffer(r.Context(), charged)
+	held := charged
+	for _, chunk := range srcEntry.GetChunks() {
+		if len(chunk.CipherKey) > 0 && chunk.Offset <= endOffset && chunk.Offset+int64(chunk.Size) > startOffset {
+			held = max(held, int64(chunk.Size))
+		}
+	}
+	release, err := s3a.holdCopyBuffer(r.Context(), held)
 	defer release()
 	if err != nil {
 		return "", SSEResponseMetadata{}, s3a.mapCopyErrorToS3Error(err)

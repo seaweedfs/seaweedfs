@@ -89,3 +89,19 @@ func TestCopyTakesUploadBudgetForItsBuffers(t *testing.T) {
 		})
 	}
 }
+
+// One byte of a chunk that the volume server has encrypted takes all of it.
+func TestPartCopyIsChargedForWholeEncryptedChunks(t *testing.T) {
+	f := newChunkCopyFixture(t)
+	f.entry.Chunks[0].CipherKey = []byte("key")
+	f.s3a.option.ConcurrentUploadLimit = 32
+	f.s3a.option.InflightUploadDataTimeout = time.Millisecond
+	f.s3a.inFlightDataLimitCond = sync.NewCond(new(sync.Mutex))
+	f.s3a.cb = &CircuitBreaker{s3a: f.s3a}
+	f.s3a.inFlightDataSize.Store(30)
+
+	r := httptest.NewRequest(http.MethodPut, "/b/dst?partNumber=1&uploadId=u1", nil)
+	_, _, code := f.s3a.copyObjectPartViaReencryption(r, f.entry, 0, 0, "b", "dst", "u1", 1, &filer_pb.Entry{})
+	assert.Equal(t, s3err.ErrTooManyRequest, code)
+	assert.EqualValues(t, 30, f.s3a.inFlightDataSize.Load())
+}
