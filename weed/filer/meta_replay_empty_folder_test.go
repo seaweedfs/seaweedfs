@@ -3,7 +3,10 @@ package filer
 import (
 	"context"
 	"errors"
+	"fmt"
+	"math/rand/v2"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -22,6 +25,8 @@ type peerFiler struct {
 	*Filer
 	t         *testing.T
 	addr      pb.ServerAddress
+	logged    []*filer_pb.SubscribeMetadataResponse
+	readTsNs  int64
 	delivered map[*peerFiler]int
 }
 
@@ -31,17 +36,25 @@ func newPeerFilers(t *testing.T, addrs ...pb.ServerAddress) (peers []*peerFiler)
 		f.EntryLockTable = util.NewLockTable[util.FullPath]()
 		f.DirBucketsPath = "/buckets"
 		f.Signature = int32(i + 1)
+		f.MetaAggregator = newTestAggregator()
+		f.MetaAggregator.filer, f.MetaAggregator.self = f, addr
+		for _, other := range addrs {
+			if other != addr {
+				f.MetaAggregator.TrackPeerForTesting(other)
+			}
+		}
 		peers = append(peers, &peerFiler{Filer: f, t: t, addr: addr, delivered: map[*peerFiler]int{}})
 	}
 	return peers
 }
 
-func (p *peerFiler) events() (events []*filer_pb.SubscribeMetadataResponse) {
+// events returns all that p has logged.
+func (p *peerFiler) events() []*filer_pb.SubscribeMetadataResponse {
 	p.t.Helper()
-	if p.LocalMetaLogBuffer.LastTsNs.Load() == 0 {
-		return nil
+	if p.LocalMetaLogBuffer.LastTsNs.Load() == p.readTsNs {
+		return p.logged
 	}
-	buf, _, _, err := p.LocalMetaLogBuffer.ReadFromBuffer(log_buffer.NewMessagePosition(1, 0))
+	buf, _, _, err := p.LocalMetaLogBuffer.ReadFromBuffer(log_buffer.NewMessagePosition(max(p.readTsNs, 1), 0))
 	if err != nil || buf == nil {
 		p.t.Fatalf("read the log of %s: %v, %v", p.addr, buf, err)
 	}
@@ -51,45 +64,73 @@ func (p *peerFiler) events() (events []*filer_pb.SubscribeMetadataResponse) {
 		if err := proto.Unmarshal(data[4:4+size], logEntry); err != nil {
 			p.t.Fatal(err)
 		}
+		data = data[4+size:]
+		if logEntry.TsNs <= p.readTsNs {
+			continue
+		}
 		if err := proto.Unmarshal(logEntry.Data, event); err != nil {
 			p.t.Fatal(err)
 		}
-		events = append(events, event)
-		data = data[4+size:]
+		p.logged, p.readTsNs = append(p.logged, event), logEntry.TsNs
 	}
-	return events
+	return p.logged
 }
 
-// follow applies what from has logged since the last call.
-func (p *peerFiler) follow(from *peerFiler) {
+// followOne applies the next change that from has logged, if there is one.
+func (p *peerFiler) followOne(from *peerFiler) bool {
 	p.t.Helper()
 	events := from.events()
-	for _, event := range events[p.delivered[from]:] {
-		if err := p.replay(from.addr, event, nil); err != nil {
-			p.t.Fatalf("%s replays %v: %v", p.addr, event, err)
+	next := p.delivered[from]
+	if next == len(events) {
+		return false
+	}
+	event := proto.Clone(events[next]).(*filer_pb.SubscribeMetadataResponse)
+	if err := p.replay(from.addr, event, nil); err != nil {
+		p.t.Fatalf("%s replays %v: %v", p.addr, event, err)
+	}
+	p.delivered[from]++
+	return true
+}
+
+// follow applies all that from has logged.
+func (p *peerFiler) follow(from *peerFiler) {
+	p.t.Helper()
+	for p.followOne(from) {
+	}
+}
+
+// link is the log of a filer as another one reads it.
+type link struct{ to, from *peerFiler }
+
+func (l link) pending() bool { return l.to.delivered[l.from] < len(l.from.events()) }
+
+func linksOf(peers []*peerFiler) (links []link) {
+	for _, to := range peers {
+		for _, from := range peers {
+			if to != from {
+				links = append(links, link{to, from})
+			}
 		}
 	}
-	p.delivered[from] = len(events)
+	return links
+}
+
+func pendingLinks(links []link) (pending []link) {
+	for _, l := range links {
+		if l.pending() {
+			pending = append(pending, l)
+		}
+	}
+	return pending
 }
 
 // followEachOther ends once nobody has logged anything new.
 func followEachOther(peers ...*peerFiler) {
-	for logged := -1; ; {
-		total := 0
-		for _, p := range peers {
-			for _, from := range peers {
-				if p != from {
-					p.follow(from)
-				}
-			}
+	links := linksOf(peers)
+	for pending := pendingLinks(links); len(pending) > 0; pending = pendingLinks(links) {
+		for _, l := range pending {
+			l.to.follow(l.from)
 		}
-		for _, p := range peers {
-			total += len(p.events())
-		}
-		if total == logged {
-			return
-		}
-		logged = total
 	}
 }
 
@@ -273,5 +314,132 @@ func TestReplayedDeleteOfEmptyBucketTakesItsEntries(t *testing.T) {
 	}
 	if b.stored("/buckets/bkt") != nil || b.stored("/buckets/bkt/k") != nil {
 		t.Error("the bucket or its file stays")
+	}
+}
+
+// Two filers keep the folder, and one drops it before the other's keep arrives.
+func TestKeepThatComesAfterTheDropIsLeftOut(t *testing.T) {
+	peers := newPeerFilers(t, "filer-a:8888", "filer-b:8888", "filer-c:8888", "filer-d:8888")
+	a, b, c, d := peers[0], peers[1], peers[2], peers[3]
+	a.create(folderMarker("/dir"))
+	a.create(fileWithData("/dir/k"))
+	followEachOther(peers...)
+	d.remove("/dir/k")
+	a.follow(d)
+	a.remove("/dir")
+	b.follow(a)
+	c.follow(a)
+	b.follow(d)
+	if b.stored("/dir") != nil {
+		t.Fatal("the folder stays without the file")
+	}
+	b.follow(c)
+	if b.stored("/dir") != nil {
+		t.Error("the other filer's keep made the folder again")
+	}
+}
+
+// Whatever the order in which the filers read each other's logs, they end with
+// the same entries.
+func TestFilersAgreeOnFolderInEveryOrder(t *testing.T) {
+	type names []util.FullPath
+	for _, tt := range []struct {
+		name   string
+		filers []pb.ServerAddress
+		// runs is how many orders to try: all of them if 0
+		runs   int
+		change func(dir util.FullPath, a, b, c *peerFiler)
+		want   names
+	}{
+		{name: "file deleted before the folder", filers: []pb.ServerAddress{"a:1", "b:1", "c:1"},
+			change: func(dir util.FullPath, a, b, c *peerFiler) {
+				a.remove(dir)
+			}},
+		{name: "another file in the folder", filers: []pb.ServerAddress{"a:1", "b:1", "c:1"}, runs: 2000,
+			change: func(dir util.FullPath, a, b, c *peerFiler) {
+				b.create(fileWithData(dir.Child("new")))
+				a.remove(dir)
+			}, want: names{"", "/new"}},
+		{name: "folder made again", filers: []pb.ServerAddress{"a:1", "b:1", "c:1"}, runs: 2000,
+			change: func(dir util.FullPath, a, b, c *peerFiler) {
+				a.remove(dir)
+				a.create(folderMarker(dir))
+			}, want: names{""}},
+		{name: "two filers keep the folder", filers: []pb.ServerAddress{"a:1", "b:1", "c:1", "d:1"}, runs: 4000,
+			change: func(dir util.FullPath, a, b, c *peerFiler) {
+				a.remove(dir)
+			}},
+		{name: "two filers keep the folder, one for another file", filers: []pb.ServerAddress{"a:1", "b:1", "c:1", "d:1"}, runs: 4000,
+			change: func(dir util.FullPath, a, b, c *peerFiler) {
+				b.create(fileWithData(dir.Child("new")))
+				a.remove(dir)
+			}, want: names{"", "/new"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			peers := newPeerFilers(t, tt.filers...)
+			links := linksOf(peers)
+			rnd := rand.New(rand.NewPCG(1, 2))
+			// choices made in this run, and how many there were each time
+			var choices, options []int
+			for run := 0; ; run++ {
+				dir := util.FullPath(fmt.Sprintf("/dir%d", run))
+				a, b, last := peers[0], peers[1], peers[len(peers)-1]
+				a.create(folderMarker(dir))
+				a.create(fileWithData(dir.Child("k")))
+				followEachOther(peers...)
+				last.remove(dir.Child("k"))
+				a.follow(last)
+				tt.change(dir, a, b, last)
+
+				step := 0
+				for pending := pendingLinks(links); len(pending) > 0; pending = pendingLinks(links) {
+					if step > 200 {
+						t.Fatalf("order %v: the filers do not come to an end", choices)
+					}
+					if step == len(choices) {
+						choice := 0
+						if tt.runs > 0 {
+							choice = rnd.IntN(len(pending))
+						}
+						choices, options = append(choices, choice), append(options, 0)
+					}
+					options[step] = len(pending)
+					next := pending[choices[step]]
+					next.to.followOne(next.from)
+					step++
+				}
+
+				for _, p := range peers {
+					var got names
+					for _, name := range []string{"", "/k", "/new"} {
+						if p.stored(dir+util.FullPath(name)) != nil {
+							got = append(got, util.FullPath(name))
+						}
+					}
+					if !slices.Equal(got, tt.want) {
+						t.Fatalf("order %v: %s has %q, want %q", choices, p.addr, got, tt.want)
+					}
+					if folder, first := p.stored(dir), a.stored(dir); folder != nil && (folder.CommitTsNs != first.CommitTsNs || folder.Mime != first.Mime) {
+						t.Fatalf("order %v: %s has the folder %+v, %s has %+v", choices, p.addr, folder, a.addr, first)
+					}
+				}
+
+				if tt.runs > 0 {
+					choices, options = nil, nil
+					if run+1 == tt.runs {
+						return
+					}
+					continue
+				}
+				for len(choices) > 0 && choices[len(choices)-1]+1 == options[len(choices)-1] {
+					choices, options = choices[:len(choices)-1], options[:len(choices)-1]
+				}
+				if len(choices) == 0 {
+					t.Logf("%d orders", run+1)
+					return
+				}
+				choices[len(choices)-1]++
+			}
+		})
 	}
 }

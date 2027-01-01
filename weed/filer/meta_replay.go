@@ -131,12 +131,8 @@ func (f *Filer) replay(peer pb.ServerAddress, resp *filer_pb.SubscribeMetadataRe
 	}
 
 	if message.OldEntry != nil {
-		var throughTsNs int64
-		if f.MetaAggregator != nil {
-			throughTsNs = f.MetaAggregator.ReplayedThroughTsNs()
-		}
 		emptyOnPeer := f.isEmptyFolderDelete(resp)
-		f.replayedDeletes.add(peer, oldPath, message.OldEntry.IsDirectory && !emptyOnPeer, mutationTsNs, throughTsNs)
+		f.noteReplayedDelete(peer, oldPath, message.OldEntry.IsDirectory && !emptyOnPeer, mutationTsNs)
 		newer, err := f.replayBlockedByLocal(ctx, oldPath, mutationTsNs)
 		if err != nil {
 			return err
@@ -171,6 +167,16 @@ func (f *Filer) replay(peer pb.ServerAddress, resp *filer_pb.SubscribeMetadataRe
 		return nil
 	}
 	return f.replayNewEntry(ctx, peer, newPath, message.NewEntry, mutationTsNs, renamed)
+}
+
+// noteReplayedDelete records a delete, by which older changes of other peers are
+// left out.
+func (f *Filer) noteReplayedDelete(by pb.ServerAddress, path util.FullPath, withChildren bool, tsNs int64) {
+	var throughTsNs int64
+	if f.MetaAggregator != nil {
+		throughTsNs = f.MetaAggregator.ReplayedThroughTsNs()
+	}
+	f.replayedDeletes.add(by, path, withChildren, tsNs, throughTsNs)
 }
 
 // isEmptyFolderDelete reports whether a peer deleted a folder that was empty
@@ -263,6 +269,12 @@ func (f *Filer) dropKeptFolder(ctx context.Context, dir util.FullPath, keptTsNs 
 	if err := f.Store.DeleteEntry(ctx, dir); err != nil {
 		return false, fmt.Errorf("delete kept folder %s: %w", dir, err)
 	}
+	// the keep of another filer can still come, and is older than this
+	var self pb.ServerAddress
+	if f.MetaAggregator != nil {
+		self = f.MetaAggregator.self
+	}
+	f.noteReplayedDelete(self, dir, false, keptTsNs+1)
 	deleted := MarkedForEvent(deleteEventEntry(f.emptyFolderDeleteContext(ctx, dir), folder), ExtEmptyFolderDeleteKey)
 	f.NotifyUpdateEvent(withMutationTsNs(ctx, keptTsNs+1), deleted, nil, false, false, nil)
 	return true, nil
