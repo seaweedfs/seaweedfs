@@ -309,6 +309,18 @@ func TestAssumeRole_TrustedAccount(t *testing.T) {
 	require.NoError(t, manager.CreatePolicy(ctx, "", "DenyAssumeRole", &policy.PolicyDocument{Version: "2012-10-17", Statement: []policy.Statement{{
 		Effect: "Deny", Action: []string{"sts:AssumeRole"}, Resource: []string{"*"},
 	}}}))
+	// Conditions on what the request asks for: the sessions here have the name "session".
+	for name, sessionName := range map[string]string{"AssumeDeployAsSession": "session", "AssumeDeployAsOther": "other"} {
+		document := allow(roleArn)
+		document.Statement[0].Condition = map[string]map[string]interface{}{"StringEquals": {"sts:RoleSessionName": sessionName}}
+		require.NoError(t, manager.CreatePolicy(ctx, "", name, document))
+	}
+	for name, sessionName := range map[string]string{"DenyAllButSession": "session", "DenyAllButOther": "other"} {
+		document := allow(roleArn)
+		document.Statement[0].Effect = "Deny"
+		document.Statement[0].Condition = map[string]map[string]interface{}{"StringNotEquals": {"sts:RoleSessionName": sessionName}}
+		require.NoError(t, manager.CreatePolicy(ctx, "", name, document))
+	}
 	root := map[string]interface{}{"AWS": "arn:aws:iam::" + defaultAccountID + ":root"}
 	everybody := map[string]interface{}{"AWS": "*"}
 	statement := func(effect string, principal interface{}) policy.Statement {
@@ -338,6 +350,11 @@ func TestAssumeRole_TrustedAccount(t *testing.T) {
 		"foreign":  {PolicyNames: []string{"AssumeElsewhere"}},
 		"readonly": {PolicyNames: []string{"ReadOnly"}},
 		"denied":   {Actions: []string{"Admin"}, PolicyNames: []string{"DenyAssumeRole"}},
+
+		"allowed-with-this-name":       {PolicyNames: []string{"AssumeDeployAsSession"}},
+		"allowed-with-another-name":    {PolicyNames: []string{"AssumeDeployAsOther"}},
+		"denied-with-any-other-name":   {PolicyNames: []string{"AssumeDeploy", "DenyAllButSession"}},
+		"denied-with-all-but-one-name": {PolicyNames: []string{"AssumeDeploy", "DenyAllButOther"}},
 	} {
 		identity.Name = name
 		identity.Credentials = []*iam_pb.Credential{{AccessKey: name + "key", SecretKey: name + "secret"}}
@@ -368,6 +385,8 @@ func TestAssumeRole_TrustedAccount(t *testing.T) {
 		"admin": http.StatusOK, "granted": http.StatusOK, "allowed": http.StatusOK, "listed": http.StatusOK,
 		"legacy": http.StatusForbidden, "other": http.StatusForbidden, "foreign": http.StatusForbidden,
 		"readonly": http.StatusForbidden, "denied": http.StatusForbidden,
+		"allowed-with-this-name": http.StatusOK, "allowed-with-another-name": http.StatusForbidden,
+		"denied-with-any-other-name": http.StatusOK, "denied-with-all-but-one-name": http.StatusForbidden,
 	} {
 		t.Run(name, func(t *testing.T) {
 			creds := STSCredentials{AccessKeyId: name + "key", SecretAccessKey: name + "secret"}

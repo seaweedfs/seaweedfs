@@ -242,19 +242,22 @@ func (h *STSHandlers) HandleSTSRequest(w http.ResponseWriter, r *http.Request) {
 }
 
 // withTrustConditions hands the condition keys of a request for a role to the
-// role's trust policy. selfSessionUser is the user if one signed the request with
-// a session it assumed for itself, whose ARN does not name it.
+// role's trust policy, and those of what it asks for to the policies of the caller
+// as well. selfSessionUser is the user if one signed the request with a session it
+// assumed for itself, whose ARN does not name it.
 func (h *STSHandlers) withTrustConditions(r *http.Request, selfSessionUser string) *http.Request {
-	conditions := h.iam.trustConditions(r)
+	conditions, requested := h.iam.trustConditions(r), make(map[string][]string)
 	for _, parameter := range []string{"ExternalId", "RoleSessionName", "DurationSeconds"} {
 		if value := r.FormValue(parameter); value != "" {
 			conditions["sts:"+parameter] = value
+			requested["sts:"+parameter] = []string{value}
 		}
 	}
 	if selfSessionUser != "" {
 		conditions["aws:username"] = selfSessionUser
 	}
-	return r.WithContext(sts.WithTrustRequest(r.Context(), conditions))
+	ctx := context.WithValue(r.Context(), vectorIAMConditionsKey{}, requested)
+	return r.WithContext(sts.WithTrustRequest(ctx, conditions))
 }
 
 // trustConditions returns the condition keys of a request that do not depend on
