@@ -494,16 +494,17 @@ func TestViewFileOfAFileThatGrows(t *testing.T) {
 	t.Cleanup(adminServer.Shutdown)
 	h := &FileBrowserHandlers{adminServer: adminServer}
 
+	const tooLarge = "File too large for viewing (>1MB)"
 	for _, tc := range []struct {
-		name     string
-		sizes    []uint64
-		viewable bool
-		length   int
+		name   string
+		sizes  []uint64
+		length int
+		reason string
 	}{
-		{"at the limit", []uint64{maxViewFileSize}, true, maxViewFileSize},
-		{"above the limit", []uint64{maxViewFileSize + 1}, false, 0},
-		{"grown above the limit", []uint64{600, maxViewFileSize + 1}, false, 0},
-		{"larger than an int64", []uint64{1 << 63}, false, 0},
+		{"at the limit", []uint64{maxViewFileSize}, maxViewFileSize, ""},
+		{"above the limit", []uint64{maxViewFileSize + 1}, 0, tooLarge},
+		{"grown above the limit", []uint64{600, maxViewFileSize + 1}, 0, tooLarge},
+		{"larger than an int64", []uint64{1 << 63}, 0, tooLarge},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			filerServer.mu.Lock()
@@ -519,7 +520,7 @@ func TestViewFileOfAFileThatGrows(t *testing.T) {
 			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
 				t.Fatalf("%v: %.200s", err, w.Body.String())
 			}
-			if got.Viewable != tc.viewable || len(got.Content) != tc.length || (got.Reason == "") != tc.viewable {
+			if got.Viewable != (tc.reason == "") || len(got.Content) != tc.length || got.Reason != tc.reason {
 				t.Errorf("viewable %v with %d bytes, reason %q", got.Viewable, len(got.Content), got.Reason)
 			}
 		})
