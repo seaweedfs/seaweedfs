@@ -49,11 +49,6 @@ func (b *MessageQueueBroker) SubscribeMessage(stream mq_pb.SeaweedMessaging_Subs
 		return fmt.Errorf("failed to get or generate local partition for topic %v partition %v", t, partition)
 	}
 
-	startPosition, err := b.getRequestPosition(req.GetInit())
-	if err != nil {
-		return err
-	}
-
 	subscriber := topic.NewLocalSubscriber()
 	localTopicPartition.Subscribers.AddSubscriber(clientName, subscriber)
 	glog.V(0).Infof("Subscriber %s connected on %v %v", clientName, t, partition)
@@ -75,6 +70,11 @@ func (b *MessageQueueBroker) SubscribeMessage(stream mq_pb.SeaweedMessaging_Subs
 			b.localTopicManager.RemoveLocalPartition(t, localTopicPartition)
 		}
 	}()
+
+	startPosition, err := b.getRequestPosition(req.GetInit())
+	if err != nil {
+		return err
+	}
 
 	// Channel to handle seek requests - signals Subscribe loop to restart from new offset
 	seekChan := make(chan *mq_pb.SubscribeMessageRequest_SeekMessage, 1)

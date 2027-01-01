@@ -34,6 +34,11 @@ func TestResumeNeedsThePositionOfTheGroup(t *testing.T) {
 		publishToTestPartition(t, localPartition, "k", "published while away")
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
+		defer func() {
+			if err != nil && b.localTopicManager.GetLocalPartition(fenceTestTopic, fenceTestPartition) != nil {
+				t.Error("a partition that nobody uses stays loaded")
+			}
+		}()
 		err = pb.WithBrokerGrpcClient(true, addr, b.grpcDialOption, func(client mq_pb.SeaweedMessagingClient) error {
 			stream, err := client.SubscribeMessage(ctx)
 			if err != nil {
