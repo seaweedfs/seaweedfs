@@ -297,8 +297,9 @@ func (iama *IamS3ApiConfigure) readLegacyPolicies() (legacy Policies, err error)
 
 // dropLegacyUserPolicies removes the inline policies of a user that is gone from the legacy
 // bundle, and reports whether there were any. The credential store does not know the bundle,
-// unless it is filer_etc.
-func (iama *IamS3ApiConfigure) dropLegacyUserPolicies(ctx context.Context, userName string) (bool, error) {
+// unless it is filer_etc. before runs first, if it is not nil and the bundle has any, while no
+// other server can move them into the store.
+func (iama *IamS3ApiConfigure) dropLegacyUserPolicies(ctx context.Context, userName string, before func() error) (bool, error) {
 	if iama.credentialManager == nil || iama.credentialManager.GetStoreName() == string(credential.StoreTypeFilerEtc) {
 		return false, nil
 	}
@@ -309,8 +310,21 @@ func (iama *IamS3ApiConfigure) dropLegacyUserPolicies(ctx context.Context, userN
 	if _, found := legacy.InlinePolicies[userName]; !found {
 		return false, nil
 	}
-	delete(legacy.InlinePolicies, userName)
-	return true, iama.writeLegacyPolicies(ctx, &legacy)
+	return true, iama.withLegacyPoliciesLock(ctx, func(stillLocked func() error) error {
+		if before != nil {
+			if err := before(); err != nil {
+				return err
+			}
+			if err := stillLocked(); err != nil {
+				return err
+			}
+		}
+		legacy, err := iama.readLegacyPolicies()
+		if err != nil {
+			return err
+		}
+		return iama.changeLegacyPolicies(ctx, &Policies{InlinePolicies: policiesByOwner{userName: legacy.InlinePolicies[userName]}}, &Policies{})
+	})
 }
 
 // loadStoredPolicies returns what the credential store has.

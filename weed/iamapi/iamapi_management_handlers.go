@@ -366,7 +366,7 @@ func (iama *IamApiServer) UpdateUser(s3cfg *iam_pb.S3ApiConfiguration, values ur
 	if cm := iama.targetedCredentialManager(userName); cm != nil {
 		err := cm.ClearUserLeftovers(context.Background(), newUserName)
 		if err == nil {
-			_, err = iama.dropLegacyUserPolicies(context.Background(), newUserName)
+			_, err = iama.dropLegacyUserPolicies(context.Background(), newUserName, nil)
 		}
 		if err != nil {
 			return resp, &IamError{Code: s3api.CredentialErrToIamErrCode(err), Error: err}
@@ -1323,21 +1323,30 @@ func (iama *IamApiServer) targetedCredentialManager(userName string) *credential
 }
 
 // dropLegacyUserPolicies is for a name that no user has any more. A new user would get them.
-func (iama *IamApiServer) dropLegacyUserPolicies(ctx context.Context, userName string) (bool, error) {
+func (iama *IamApiServer) dropLegacyUserPolicies(ctx context.Context, userName string, before func() error) (bool, error) {
 	if configure, ok := iama.s3ApiConfig.(*IamS3ApiConfigure); ok {
-		return configure.dropLegacyUserPolicies(ctx, userName)
+		return configure.dropLegacyUserPolicies(ctx, userName, before)
 	}
 	return false, nil
 }
 
 // storeNewUser creates a user. isNew is false if the configuration has one of that name.
 func (iama *IamApiServer) storeNewUser(ctx context.Context, cm *credential.CredentialManager, identity *iam_pb.Identity, isNew bool) error {
-	if err := cm.CreateUser(ctx, identity); err != nil || !isNew {
+	if !isNew {
+		return cm.CreateUser(ctx, identity)
+	}
+	created := false
+	create := func() error {
+		err := cm.CreateUser(ctx, identity)
+		created = err == nil
 		return err
 	}
 	// Not before: until then the name can be given to another user, who keeps the policies.
-	_, err := iama.dropLegacyUserPolicies(ctx, identity.Name)
-	if err != nil {
+	dropped, err := iama.dropLegacyUserPolicies(ctx, identity.Name, create)
+	if !dropped && err == nil {
+		return create()
+	}
+	if err != nil && created {
 		if undoErr := cm.DeleteUser(ctx, identity.Name); undoErr != nil {
 			return fmt.Errorf("user %s was created and has to be deleted (%v): %w", identity.Name, undoErr, err)
 		}
@@ -1772,7 +1781,7 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 			wasGone := err != nil
 			err := cm.DeleteUser(r.Context(), userName)
 			if err == nil || wasGone && errors.Is(err, credential.ErrUserNotFound) {
-				if dropped, dropErr := iama.dropLegacyUserPolicies(r.Context(), userName); dropped || dropErr != nil {
+				if dropped, dropErr := iama.dropLegacyUserPolicies(r.Context(), userName, nil); dropped || dropErr != nil {
 					err = dropErr
 				}
 			}

@@ -38,6 +38,7 @@ type entryFiler struct {
 	mu      sync.Mutex
 	entries map[string]*filer_pb.Entry
 	refused string // the name of a file that is not written
+	locked  bool   // there is one lock only
 }
 
 func (f *entryFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -89,6 +90,23 @@ func (f *entryFiler) DeleteEntry(_ context.Context, req *filer_pb.DeleteEntryReq
 	defer f.mu.Unlock()
 	delete(f.entries, req.Directory+"/"+req.Name)
 	return &filer_pb.DeleteEntryResponse{}, nil
+}
+
+func (f *entryFiler) DistributedLock(_ context.Context, req *filer_pb.LockRequest) (*filer_pb.LockResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.locked && req.RenewToken == "" {
+		return &filer_pb.LockResponse{Error: "lock already owned", LockOwner: req.Owner}, nil
+	}
+	f.locked = true
+	return &filer_pb.LockResponse{RenewToken: "token", LockOwner: req.Owner}, nil
+}
+
+func (f *entryFiler) DistributedUnlock(context.Context, *filer_pb.UnlockRequest) (*filer_pb.UnlockResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.locked = false
+	return &filer_pb.UnlockResponse{}, nil
 }
 
 // failingStore fails its next write with the name.
@@ -277,6 +295,10 @@ func TestUsersGetAndKeepWhatIsTheirs(t *testing.T) {
 				func(lt *leftoverTest) { lt.do(http.StatusOK, "CreateUser", "carol") },
 				map[string][]string{"alice": ofAlice, "carol": {}},
 			},
+			"start": {
+				func(lt *leftoverTest) { require.NoError(lt.t, lt.srv.moveLegacyPolicies(context.Background())) },
+				map[string][]string{"alice": ofAlice},
+			},
 			"create again": {
 				func(lt *leftoverTest) { lt.do(http.StatusConflict, "CreateUser", "alice") },
 				map[string][]string{"alice": ofAlice},
@@ -439,6 +461,36 @@ func TestCreateUserAgainAfterAFailedCleanup(t *testing.T) {
 			require.ErrorIs(t, err, credential.ErrUserNotFound)
 			lt.filer.refused = ""
 			lt.do(http.StatusOK, action, "carol")
+			require.Empty(t, lt.belongings("carol"))
+		})
+	}
+}
+
+// creatingStore runs created after it has created a user.
+type creatingStore struct {
+	*memory.MemoryStore
+	created func()
+}
+
+func (s *creatingStore) CreateUser(ctx context.Context, identity *iam_pb.Identity) error {
+	defer s.created()
+	return s.MemoryStore.CreateUser(ctx, identity)
+}
+
+// Another weed iam that starts would give a new user what is left in the file under its name.
+func TestPoliciesAreNotMovedWhileAUserIsCreated(t *testing.T) {
+	for _, action := range []string{"CreateUser", "CreateAccessKey"} {
+		t.Run(action, func(t *testing.T) {
+			lt := newLeftoverTest(t, "memory")
+			locked := false
+			lt.srv.iam.GetCredentialManager().Store = &creatingStore{lt.store.(*memory.MemoryStore), func() {
+				lt.filer.mu.Lock()
+				defer lt.filer.mu.Unlock()
+				locked = lt.filer.locked
+			}}
+			lt.do(http.StatusOK, action, "carol")
+			require.True(t, locked)
+			require.False(t, lt.filer.locked)
 			require.Empty(t, lt.belongings("carol"))
 		})
 	}
