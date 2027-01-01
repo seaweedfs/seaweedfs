@@ -133,7 +133,7 @@ func TestAssumeRole_SelfAssumptionWithoutPrincipalArn(t *testing.T) {
 
 	var resp AssumeRoleResponse
 	require.NoError(t, xml.Unmarshal(rec.Body.Bytes(), &resp))
-	assert.Equal(t, "arn:aws:sts::"+defaultAccountID+":assumed-role/admin/self-session", resp.Result.AssumedRoleUser.Arn)
+	assert.Equal(t, "arn:aws:sts::"+defaultAccountID+":assumed-role/user~admin/self-session", resp.Result.AssumedRoleUser.Arn)
 
 	session, err := manager.GetSTSService().ValidateSessionToken(ctx, resp.Result.Credentials.SessionToken)
 	require.NoError(t, err)

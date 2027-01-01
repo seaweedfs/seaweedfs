@@ -14,7 +14,10 @@ func TestNeedleMapLeavesOutWhatTheIndexFileDoesNotTake(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := NewCompactNeedleMap(indexFile)
+	m, err := NewCompactNeedleMap(indexFile)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := m.Put(1, types.ToOffset(1024), 100); err != nil {
 		t.Fatal(err)
 	}

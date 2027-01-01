@@ -410,3 +410,26 @@ func TestRepairLeavesUnreadableListAlone(t *testing.T) {
 		t.Fatal("update was modified despite repair failure")
 	}
 }
+
+// Each record's default is completed from two copies of the one before, so the
+// schema text says little about what a parser makes of it.
+func TestRepairSkipsManifestsThatExpand(t *testing.T) {
+	fields := `{"name":"f0","type":{"type":"record","name":"r0","fields":[{"name":"n","type":"long","default":1}]}}`
+	for i := 1; i < 8; i++ {
+		fields += fmt.Sprintf(`,{"name":"f%d","type":{"type":"record","name":"r%d","fields":[{"name":"a","type":"r%d","default":{}},{"name":"b","type":"r%d","default":{}}]}}`, i, i, i-1, i-1)
+	}
+	var file bytes.Buffer
+	if _, err := goavro.NewOCFWriter(goavro.OCFConfig{W: &file, Schema: `{"type":"record","name":"manifest_file","fields":[` + fields + `]}`}); err != nil {
+		t.Fatal(err)
+	}
+
+	store := newFakeManifestStore()
+	list := relTableLocation + "/metadata/list.avro"
+	store.files[list] = file.Bytes()
+	if _, _, err := repairManifestList(context.Background(), store, relTableLocation, list); err == nil || !strings.Contains(err.Error(), "unsupported default") {
+		t.Errorf("repairManifestList: %v", err)
+	}
+	if _, _, err := repairManifest(file.Bytes(), relTableLocation, 0); err == nil || !strings.Contains(err.Error(), "unsupported default") {
+		t.Errorf("repairManifest: %v", err)
+	}
+}

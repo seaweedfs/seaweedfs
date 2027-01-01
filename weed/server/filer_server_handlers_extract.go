@@ -121,6 +121,9 @@ func (fs *FilerServer) extractZipArchive(ctx context.Context, w http.ResponseWri
 			query.Get("dataNode"),
 			query.Get("saveInside"),
 		)
+		if detectErr == nil {
+			detectErr = fs.checkDestinationCollection(ctx, writePath, memberSO)
+		}
 		if detectErr != nil {
 			return nil, detectErr
 		}

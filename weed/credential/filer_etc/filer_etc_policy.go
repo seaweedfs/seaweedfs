@@ -228,7 +228,7 @@ func (store *FilerEtcStore) savePolicy(ctx context.Context, name string, documen
 
 // CreatePolicy creates a new IAM policy in the filer
 func (store *FilerEtcStore) CreatePolicy(ctx context.Context, name string, document policy_engine.PolicyDocument) error {
-	return store.savePolicy(ctx, name, document)
+	return store.CreatePolicyWithDetails(ctx, name, document, credential.PolicyDetails{})
 }
 
 // UpdatePolicy updates an existing IAM policy in the filer

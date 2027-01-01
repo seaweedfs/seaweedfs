@@ -158,12 +158,16 @@ func (fs *SftpServer) dispatchCmd(r *sftp.Request) error {
 	case "Rmdir":
 		return fs.removeDir(absPath)
 	case "Setstat":
+		attrs := r.Attributes()
+		if attrs == nil { // shorter than the flags say
+			return fmt.Errorf("setstat %s: %w", r.Filepath, sftp.ErrSSHFxBadMessage)
+		}
 		if w := fs.openUpload(absPath); w != nil {
-			if handled, err := w.setStat(r.AttrFlags(), r.Attributes()); handled {
+			if handled, err := w.setStat(r.AttrFlags(), attrs); handled {
 				return err
 			}
 		}
-		return fs.setFileStat(absPath, r.AttrFlags(), r.Attributes())
+		return fs.setFileStat(absPath, r.AttrFlags(), attrs)
 	default:
 		return fmt.Errorf("%s: %w", r.Method, sftp.ErrSSHFxOpUnsupported)
 	}

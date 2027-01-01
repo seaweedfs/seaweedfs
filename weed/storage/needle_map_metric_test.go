@@ -3,6 +3,7 @@ package storage
 import (
 	"math/rand"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -13,7 +14,10 @@ import (
 func TestFastLoadingNeedleMapMetrics(t *testing.T) {
 
 	idxFile, _ := os.CreateTemp("", "tmp.idx")
-	nm := NewCompactNeedleMap(idxFile)
+	nm, err := NewCompactNeedleMap(idxFile)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	for i := 0; i < 10000; i++ {
 		nm.Put(Uint64ToNeedleId(uint64(i+1)), Uint32ToOffset(uint32(i+1)), Size(1))
@@ -49,5 +53,16 @@ func TestFastLoadingNeedleMapMetrics(t *testing.T) {
 	}
 	if got, want := mm.DeletedSize(), nm.DeletedSize(); got < want || got > want+256 {
 		t.Fatalf("DeletedSize = %d, want within [%d, %d]", got, want, want+256)
+	}
+}
+
+func TestLoadCompactNeedleMapReportsAnIndexItCannotStat(t *testing.T) {
+	idxFile, err := os.Create(filepath.Join(t.TempDir(), "1.idx"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	idxFile.Close()
+	if nm, err := LoadCompactNeedleMap(idxFile, needle.GetCurrentVersion()); err == nil || nm != nil {
+		t.Errorf("loaded a closed index: %v, %v", nm, err)
 	}
 }

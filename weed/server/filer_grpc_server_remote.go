@@ -165,11 +165,7 @@ func (fs *FilerServer) cacheRemoteObjectOnce(ctx context.Context, req *filer_pb.
 	// adaptive chunk size: target ~32 chunks per file to balance
 	// per-chunk overhead (volume assign, gRPC, needle write) against parallelism
 	chunkSize := int64(5 * 1024 * 1024) // 5MB floor
-	maxChunkSize := int64(fs.option.MaxMB) * 1024 * 1024
-	if maxChunkSize < chunkSize {
-		maxChunkSize = chunkSize
-	}
-	maxChunkSize = min(maxChunkSize, needle.MaxNeedleDataSize)
+	maxChunkSize := min(max(int64(fs.option.MaxMB)*1024*1024, chunkSize), maxRemoteCacheChunkSize)
 	targetChunks := int64(32)
 	if entry.Remote.RemoteSize/targetChunks > chunkSize {
 		chunkSize = entry.Remote.RemoteSize / targetChunks
@@ -177,11 +173,8 @@ func (fs *FilerServer) cacheRemoteObjectOnce(ctx context.Context, req *filer_pb.
 			chunkSize = maxChunkSize
 		}
 	}
-	// final safety check: no more than 1000 chunks, unless a needle cannot hold
-	// a thousandth of the object
-	if (entry.Remote.RemoteSize+chunkSize-1)/chunkSize > 1000 {
-		chunkSize = min((entry.Remote.RemoteSize+999)/1000, needle.MaxNeedleDataSize)
-	}
+	// no more than 1000 chunks, unless a thousandth of the object is over the limit
+	chunkSize = max(chunkSize, min((entry.Remote.RemoteSize-1)/1000+1, maxRemoteCacheChunkSize))
 
 	// Now that chunkSize is known, hint it to the master so per-chunk
 	// assigns don't fall back to the 1 MB default estimate. Slightly over-
@@ -210,8 +203,16 @@ func (fs *FilerServer) cacheRemoteObjectOnce(ctx context.Context, req *filer_pb.
 		downloadConcurrency = 1024
 	}
 
+	// A failed chunk fails the object, so none is started after it. Those that
+	// start side by side can still find the object replaced.
+	goesOn := func(offset int64) bool {
+		chunksMu.Lock()
+		defer chunksMu.Unlock()
+		return fetchAndWriteErr == nil || offset/chunkSize < int64(chunkConcurrency)
+	}
+
 	limitedConcurrentExecutor := util.NewLimitedConcurrentExecutor(chunkConcurrency)
-	for offset := int64(0); offset < entry.Remote.RemoteSize; offset += chunkSize {
+	for offset := int64(0); offset < entry.Remote.RemoteSize && goesOn(offset); offset += chunkSize {
 		localOffset := offset
 
 		wg.Add(1)
@@ -223,10 +224,7 @@ func (fs *FilerServer) cacheRemoteObjectOnce(ctx context.Context, req *filer_pb.
 			if replaced {
 				return // the remote refuses the other chunks just the same
 			}
-			size := chunkSize
-			if localOffset+chunkSize > entry.Remote.RemoteSize {
-				size = entry.Remote.RemoteSize - localOffset
-			}
+			size := min(chunkSize, entry.Remote.RemoteSize-localOffset)
 
 			// assign one volume server
 			assignResult, err := operation.Assign(ctx, fs.filer.GetMaster, fs.masterGrpcDialOption(), assignRequest, altRequest)
@@ -355,6 +353,11 @@ func (fs *FilerServer) cacheRemoteObjectOnce(ctx context.Context, req *filer_pb.
 		}
 		fs.pruneEntryMissingFromRemote(ctx, lockPath, entry, err)
 		return nil, err
+	}
+
+	chunks, err = filer.MaybeManifestize(fs.saveAsChunk(ctx, so, false), fs.filer.DeleteChunksNotRecursive, chunks)
+	if err != nil {
+		glog.V(0).InfofCtx(ctx, "MaybeManifestize %s: %v", lockPath, err) // the flat list is correct too
 	}
 
 	// Commit under the mutation path lock so a fenced lookup cannot land

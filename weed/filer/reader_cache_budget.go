@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/seaweedfs/seaweedfs/weed/util/mem"
 )
 
@@ -34,7 +35,7 @@ func NewReaderCacheBudget(limit int64) *ReaderCacheBudget {
 }
 
 func (b *ReaderCacheBudget) reserve(s *SingleChunkCacher) error {
-	if s.chunkSize < 0 {
+	if s.chunkSize < 0 || s.chunkSize > util_http.MaxChunkBuffer {
 		return fmt.Errorf("invalid chunk size %d", s.chunkSize)
 	}
 	if b == nil {
@@ -122,10 +123,14 @@ func (b *ReaderCacheBudget) pinnedLocked() (n int64) {
 }
 
 // canFit reports whether a whole-chunk buffer of this size can ever be
-// reserved. A chunk bigger than the budget cannot be read through the
-// whole-chunk path at all, so callers must fall back to range fetches.
-func (b *ReaderCacheBudget) canFit(size int) bool {
-	return b == nil || int64(mem.AllocationSize(size)) <= b.limit
+// reserved. A chunk bigger than the budget, or than any chunk can be, cannot be
+// read through the whole-chunk path at all, so callers must fall back to range
+// fetches.
+func (b *ReaderCacheBudget) canFit(size uint64) bool {
+	if size > util_http.MaxChunkBuffer {
+		return false
+	}
+	return b == nil || int64(mem.AllocationSize(int(size))) <= b.limit
 }
 
 // TryReserveScratch takes size bytes for a buffer that a hedged chunk read
