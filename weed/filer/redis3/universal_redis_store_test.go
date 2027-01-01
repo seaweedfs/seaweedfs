@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -147,6 +148,58 @@ func TestDeleteFolderChildrenFailingADeleteKeepsTheListing(t *testing.T) {
 	}
 	if names := listNames(t, store, dir); fmt.Sprint(names) != "[b c]" {
 		t.Errorf("listed %v after the failed delete, want [b c]", names)
+	}
+}
+
+// Another filer creates a file in the folder while its list is being dropped.
+func TestDeleteFolderChildrenKeepsANameAddedMeanwhile(t *testing.T) {
+	store, dir := newTestStore(t)
+	insertTestEntry(t, store, dir.Child("old"), time.Now(), 0)
+	inserted := make(chan error, 1)
+	store.Client.AddHook(&beforeCommand{name: "del", key: store.getKey(genDirectoryListKey(string(dir))), fn: func() {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			inserted <- store.InsertEntry(context.Background(), &filer.Entry{FullPath: dir.Child("new"), Attr: filer.Attr{Crtime: time.Now(), Mtime: time.Now()}})
+		}()
+		select {
+		case <-done:
+		case <-time.After(time.Second): // it waits for the list's lock
+		}
+	}})
+
+	if err := store.DeleteFolderChildren(context.Background(), dir); err != nil {
+		t.Fatalf("DeleteFolderChildren: %v", err)
+	}
+	if err := <-inserted; err != nil {
+		t.Fatalf("InsertEntry: %v", err)
+	}
+
+	if names := listNames(t, store, dir); !slices.Equal(names, []string{"new"}) {
+		t.Fatalf("listed %v, want [new]", names)
+	}
+}
+
+// beforeCommand runs fn once, right before the first command of one name on key.
+type beforeCommand struct {
+	name string
+	key  string
+	fn   func()
+	ran  atomic.Bool
+}
+
+func (h *beforeCommand) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (h *beforeCommand) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+
+func (h *beforeCommand) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if args := cmd.Args(); cmd.Name() == h.name && len(args) > 1 && args[1] == h.key && h.ran.CompareAndSwap(false, true) {
+			h.fn()
+		}
+		return next(ctx, cmd)
 	}
 }
 

@@ -244,11 +244,6 @@ func (store *UniversalRedis3Store) DeleteFolderChildren(ctx context.Context, ful
 		return err
 	}
 
-	// removeChildren clears the skip list nodes but leaves the list itself behind
-	if _, err = store.Client.Del(ctx, dirListKey).Result(); err != nil {
-		return fmt.Errorf("DeleteFolderChildren %s list: %v", fullpath, err)
-	}
-
 	return nil
 }
 

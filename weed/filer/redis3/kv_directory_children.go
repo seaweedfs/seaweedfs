@@ -173,8 +173,8 @@ func removeChildren(ctx context.Context, redisStore *UniversalRedis3Store, key s
 		return err
 	}
 
-	return nil
-
+	// before the lock is released: the list may get a new name right after
+	return client.Del(ctx, key).Err()
 }
 
 func hasChild(ctx context.Context, redisStore *UniversalRedis3Store, key string, name string) (bool, error) {
