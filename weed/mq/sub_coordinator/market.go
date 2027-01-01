@@ -56,7 +56,8 @@ type Adjustment struct {
 	partition topic.Partition
 	consumer  ConsumerGroupInstanceId
 	ts        time.Time
-	ackedBy   *ConsumerGroupInstance // set in an ack: not valid any more once the consumer has joined again
+	// the join of the consumer that it is for, or that acked it: void once the consumer has joined again
+	instance *ConsumerGroupInstance
 }
 
 type Market struct {
@@ -188,6 +189,7 @@ func (m *Market) assignPartitionToConsumer(partition *PartitionSlot) *Adjustment
 			isAssign:  true,
 			partition: partition.Partition,
 			consumer:  bestConsumer.InstanceId,
+			instance:  bestConsumer,
 			ts:        time.Now(),
 		}
 		m.inflightAdjustments = append(m.inflightAdjustments, adjustment)
@@ -306,6 +308,7 @@ func (m *Market) adjustBusyConsumers(averageLoad float32) (adjustments []*Adjust
 				isAssign:  false,
 				partition: consumer.AssignedPartitions[i],
 				consumer:  consumer.InstanceId,
+				instance:  consumer,
 				ts:        adjustTime,
 			}
 			m.inflightAdjustments = append(m.inflightAdjustments, adjustment)
@@ -337,9 +340,9 @@ func (m *Market) adjustUnassignedPartitions() (adjustments []*Adjustment) {
 
 func (m *Market) ConfirmAdjustment(adjustment *Adjustment) {
 	if adjustment.isAssign {
-		m.confirmAssignPartition(adjustment.partition, adjustment.consumer, adjustment.ackedBy)
+		m.confirmAssignPartition(adjustment.partition, adjustment.consumer, adjustment.instance)
 	} else {
-		m.unassignPartitionSlot(adjustment.partition, adjustment.ackedBy)
+		m.unassignPartitionSlot(adjustment.partition, adjustment.instance)
 	}
 	glog.V(1).Infof("ConfirmAdjustment %+v", adjustment)
 	m.Status()

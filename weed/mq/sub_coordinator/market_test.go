@@ -98,7 +98,7 @@ func TestConsumerThatRejoinsGetsItsPartitionAgain(t *testing.T) {
 		}
 	}
 	ack := func(by *ConsumerGroupInstance, isAssign bool) {
-		market.ConfirmAdjustment(&Adjustment{isAssign: isAssign, partition: partitions[0], consumer: by.InstanceId, ackedBy: by})
+		market.ConfirmAdjustment(&Adjustment{isAssign: isAssign, partition: partitions[0], consumer: by.InstanceId, instance: by})
 	}
 	assigned := func() *ConsumerGroupInstance {
 		market.mu.Lock()

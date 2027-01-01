@@ -100,6 +100,9 @@ func (c *SubCoordinator) joinConsumerGroup(initMessage *mq_pb.SubscriberToSubCoo
 	}
 	// a consumer may be back before the end of its previous stream is noticed
 	cgi := NewConsumerGroupInstance(initMessage.ConsumerGroupInstanceId, initMessage.MaxPartitionCount)
+	if previous, _ := cg.ConsumerGroupInstances.Get(initMessage.ConsumerGroupInstanceId); previous != nil {
+		close(previous.left)
+	}
 	cg.ConsumerGroupInstances.Set(initMessage.ConsumerGroupInstanceId, cgi)
 	cg.Market.RemoveConsumerInstance(cgi.InstanceId)
 	cg.Market.AddConsumerInstance(cgi, initMessage.MaxPartitionCount)
@@ -122,6 +125,7 @@ func (c *SubCoordinator) RemoveSubscriber(initMessage *mq_pb.SubscriberToSubCoor
 	if current, _ := cg.ConsumerGroupInstances.Get(initMessage.ConsumerGroupInstanceId); current != cgi {
 		return
 	}
+	close(cgi.left)
 	cg.ConsumerGroupInstances.Remove(initMessage.ConsumerGroupInstanceId)
 	cg.Market.RemoveConsumerInstance(cgi.InstanceId)
 	if cg.ConsumerGroupInstances.Count() == 0 {
