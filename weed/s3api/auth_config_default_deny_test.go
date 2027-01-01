@@ -3,6 +3,7 @@ package s3api
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -85,8 +86,8 @@ func (s *scriptedStore) set(err error, names ...string) {
 	}
 }
 
-func unreadableIdentity(name string) error {
-	return &credential.UnreadableIdentitiesError{Names: []string{name}, Err: errors.New(name + " cannot be read")}
+func unreadableFiles(files ...string) error {
+	return &credential.UnreadableIdentitiesError{Files: files, Err: fmt.Errorf("%v cannot be read", files)}
 }
 
 func startWithScriptedStore(t *testing.T, err error, names ...string) (*IdentityAccessManagement, *scriptedStore) {
@@ -140,27 +141,72 @@ func TestStoreThatFailsToLoadIsNotEmpty(t *testing.T) {
 	}
 }
 
-func TestUnreadableIdentityDoesNotKeepOthersFromLoading(t *testing.T) {
-	iam, store := startWithScriptedStore(t, unreadableIdentity("bob"), "alice")
-	assertAnonymousAccess(t, iam, false)
-	assert.True(t, hasIdentity(iam, "alice"))
-	assert.False(t, hasIdentity(iam, "bob"))
+// Each step is a load; loaded is what is in use after it.
+func TestLoadsWithUnreadableIdentityFiles(t *testing.T) {
+	type step struct {
+		unreadable []string
+		stored     []string
+		loaded     []string
+		keepsOld   bool
+	}
+	for name, steps := range map[string][]step{
+		"from the start, and later changes of the others": {
+			{unreadable: []string{"b.json"}, stored: []string{"alice"}, loaded: []string{"alice"}},
+			{unreadable: []string{"b.json"}, stored: []string{"alice", "carol"}, loaded: []string{"alice", "carol"}},
+			{unreadable: []string{"b.json"}, stored: []string{"carol"}, loaded: []string{"carol"}},
+			{stored: []string{"bob", "carol"}, loaded: []string{"bob", "carol"}},
+		},
+		"repaired, then rewritten": {
+			{unreadable: []string{"b.json"}, stored: []string{"alice"}, loaded: []string{"alice"}},
+			{stored: []string{"alice", "bob"}, loaded: []string{"alice", "bob"}},
+			{unreadable: []string{"b.json"}, stored: []string{"alice"}, loaded: []string{"alice", "bob"}, keepsOld: true},
+			{stored: []string{"alice", "bob"}, loaded: []string{"alice", "bob"}},
+		},
+		"in use, whatever the file is called": {
+			{stored: []string{"alice", "bob"}, loaded: []string{"alice", "bob"}},
+			{unreadable: []string{"other.json"}, stored: []string{"alice"}, loaded: []string{"alice", "bob"}, keepsOld: true},
+			{stored: []string{"alice"}, loaded: []string{"alice"}},
+		},
+		"one more than before": {
+			{unreadable: []string{"b.json"}, stored: []string{"alice", "carol"}, loaded: []string{"alice", "carol"}},
+			{unreadable: []string{"b.json", "c.json"}, stored: []string{"alice"}, loaded: []string{"alice", "carol"}, keepsOld: true},
+			{unreadable: []string{"b.json"}, stored: []string{"alice"}, loaded: []string{"alice"}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var iam *IdentityAccessManagement
+			var store *scriptedStore
+			for i, step := range steps {
+				var err error
+				if len(step.unreadable) > 0 {
+					err = unreadableFiles(step.unreadable...)
+				}
+				if i == 0 {
+					iam, store = startWithScriptedStore(t, err, step.stored...)
+				} else {
+					store.set(err, step.stored...)
+					assert.Equal(t, step.keepsOld, iam.LoadS3ApiConfigurationFromCredentialManager() != nil, "load %d", i)
+				}
+				var loaded []string
+				for _, identity := range iam.identities {
+					loaded = append(loaded, identity.Name)
+				}
+				assert.ElementsMatch(t, step.loaded, loaded, "load %d", i)
+				assertAnonymousAccess(t, iam, false)
+			}
+		})
+	}
+}
 
-	// Later changes of the others load, too.
-	store.set(unreadableIdentity("bob"), "alice", "carol")
-	require.NoError(t, iam.LoadS3ApiConfigurationFromCredentialManager())
-	assert.True(t, hasIdentity(iam, "carol"))
-
-	// An identity in use stays while its file is rewritten.
-	store.set(nil, "alice", "bob", "carol")
-	require.NoError(t, iam.LoadS3ApiConfigurationFromCredentialManager())
-	store.set(unreadableIdentity("bob"), "alice", "carol")
-	require.Error(t, iam.LoadS3ApiConfigurationFromCredentialManager())
-	assert.True(t, hasIdentity(iam, "bob"))
+// A configuration that lacks identities is not given to what would write it back.
+func TestUnreadableIdentityFilesAreNotWrittenBack(t *testing.T) {
+	iam, _ := startWithScriptedStore(t, unreadableFiles("b.json"), "alice")
+	api := &EmbeddedIamApi{credentialManager: iam.credentialManager, iam: iam}
+	require.Error(t, api.GetS3ApiConfiguration(&iam_pb.S3ApiConfiguration{}))
 }
 
 func TestUnreadableIdentityAloneIsNotAnEmptyStore(t *testing.T) {
-	iam, _ := startWithScriptedStore(t, unreadableIdentity("bob"))
+	iam, _ := startWithScriptedStore(t, unreadableFiles("b.json"))
 	assertAnonymousAccess(t, iam, false)
 }
 

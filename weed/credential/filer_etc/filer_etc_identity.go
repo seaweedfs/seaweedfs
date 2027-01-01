@@ -53,12 +53,21 @@ func (store *FilerEtcStore) LoadConfiguration(ctx context.Context) (*iam_pb.S3Ap
 	}
 
 	// 2. Load from multi-file structure (high priority, overrides legacy details)
-	err = store.loadFromMultiFile(ctx, s3cfg)
+	hasLegacyIdentities := len(s3cfg.Identities) > 0
+	gone, err := store.loadFromMultiFile(ctx, s3cfg)
 	var unreadable *credential.UnreadableIdentitiesError
 	if err != nil && !errors.As(err, &unreadable) {
 		return s3cfg, err
 	}
+	if unreadable != nil && hasLegacyIdentities {
+		// Any legacy identity may be an older copy of what the file has.
+		return s3cfg, fmt.Errorf("%s may have older copies: %v", IamLegacyIdentityFile, err)
+	}
 	incomplete := err
+	// The legacy copy of a deleted user does not come back.
+	s3cfg.Identities = slices.DeleteFunc(s3cfg.Identities, func(identity *iam_pb.Identity) bool {
+		return fromLegacy[identity] && slices.Contains(gone, identity.Name)
+	})
 
 	// 3. Load service accounts
 	if err := store.loadServiceAccountsFromMultiFile(ctx, s3cfg); err != nil {
@@ -75,6 +84,9 @@ func (store *FilerEtcStore) LoadConfiguration(ctx context.Context) (*iam_pb.S3Ap
 	// and the legacy file is renamed.
 	if foundLegacy {
 		loaded := map[string]bool{}
+		for _, name := range gone {
+			loaded[IamIdentitiesDirectory+"/"+name] = true
+		}
 		for _, identity := range s3cfg.Identities {
 			if !fromLegacy[identity] {
 				loaded[IamIdentitiesDirectory+"/"+identity.Name] = true
@@ -99,8 +111,9 @@ func (store *FilerEtcStore) LoadConfiguration(ctx context.Context) (*iam_pb.S3Ap
 }
 
 // loadFromMultiFile goes on after a file that cannot be read as an identity, and
-// then returns an UnreadableIdentitiesError.
-func (store *FilerEtcStore) loadFromMultiFile(ctx context.Context, s3cfg *iam_pb.S3ApiConfiguration) error {
+// then returns an UnreadableIdentitiesError. gone has the users whose files were
+// deleted since the listing.
+func (store *FilerEtcStore) loadFromMultiFile(ctx context.Context, s3cfg *iam_pb.S3ApiConfiguration) (gone []string, err error) {
 	var unreadable []string
 	var errs []error
 
@@ -115,7 +128,7 @@ func (store *FilerEtcStore) loadFromMultiFile(ctx context.Context, s3cfg *iam_pb
 	}
 
 	// 1. List identities
-	err := store.withFilerClient(func(client filer_pb.SeaweedFilerClient) error {
+	err = store.withFilerClient(func(client filer_pb.SeaweedFilerClient) error {
 		dir := filer.IamConfigDirectory + "/" + IamIdentitiesDirectory
 		entries, err := listEntries(ctx, client, dir)
 		if err != nil {
@@ -139,7 +152,8 @@ func (store *FilerEtcStore) loadFromMultiFile(ctx context.Context, s3cfg *iam_pb
 			if len(content) == 0 {
 				content, err = filer.ReadInsideFiler(ctx, client, dir, entry.Name)
 				if errors.Is(err, filer_pb.ErrNotFound) {
-					continue // deleted since the listing
+					gone = append(gone, strings.TrimSuffix(entry.Name, ".json"))
+					continue
 				}
 				if err != nil && !errors.Is(err, filer.ErrDataInChunks) {
 					return fmt.Errorf("failed to read identity file %s: %w", entry.Name, err)
@@ -157,13 +171,8 @@ func (store *FilerEtcStore) loadFromMultiFile(ctx context.Context, s3cfg *iam_pb
 				err = fmt.Errorf("identity file %s has empty name", entry.Name)
 			}
 			if err != nil {
-				name := strings.TrimSuffix(entry.Name, ".json")
-				unreadable = append(unreadable, name)
+				unreadable = append(unreadable, entry.Name)
 				errs = append(errs, err)
-				// The legacy copy is older than the file.
-				if idx := findIdentity(name); idx != -1 {
-					s3cfg.Identities = slices.Delete(s3cfg.Identities, idx, idx+1)
-				}
 				continue
 			}
 
@@ -179,12 +188,12 @@ func (store *FilerEtcStore) loadFromMultiFile(ctx context.Context, s3cfg *iam_pb
 	})
 
 	if err != nil {
-		return err
+		return gone, err
 	}
 	if len(errs) > 0 {
-		return &credential.UnreadableIdentitiesError{Names: unreadable, Err: errors.Join(errs...)}
+		return gone, &credential.UnreadableIdentitiesError{Files: unreadable, Err: errors.Join(errs...)}
 	}
-	return nil
+	return gone, nil
 }
 
 func (store *FilerEtcStore) migrateToMultiFile(ctx context.Context, legacyContent []byte, loaded map[string]bool) error {

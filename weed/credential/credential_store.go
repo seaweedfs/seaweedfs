@@ -27,10 +27,10 @@ var (
 )
 
 // UnreadableIdentitiesError is returned by LoadConfiguration together with a
-// configuration that lacks only these identities. That configuration must not be
-// saved: saving it deletes them.
+// configuration that lacks only the identities of these files, whose names may
+// differ. That configuration must not be saved: saving it deletes the files.
 type UnreadableIdentitiesError struct {
-	Names []string
+	Files []string
 	Err   error
 }
 

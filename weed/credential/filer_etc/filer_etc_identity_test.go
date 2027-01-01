@@ -108,39 +108,91 @@ func TestLoadConfigurationFailsOnEmptyIdentityName(t *testing.T) {
 	assert.Contains(t, err.Error(), "empty.json")
 }
 
-// The error names the files that cannot be read, and the configuration has the others.
-func TestLoadConfigurationReturnsTheReadableIdentities(t *testing.T) {
-	ctx := context.Background()
-	store, server := newPolicyTestStoreWithServer(t)
-
+// What a load makes of the file x.json, next to other.json and with or without a
+// legacy file, and what the migration then leaves for the next load.
+func TestLoadConfigurationByStateOfAnIdentityFile(t *testing.T) {
+	const (
+		complete = iota
+		lacksX   // the others, and an UnreadableIdentitiesError that names the file
+		fails
+	)
 	identDir := filer.IamConfigDirectory + "/" + IamIdentitiesDirectory
-	putEntry(t, server, filer.IamConfigDirectory, IamLegacyIdentityFile,
-		[]byte(`{"identities":[{"name":"chunked","actions":["Admin"]},{"name":"old"}]}`))
-	_, err := server.CreateEntry(ctx, &filer_pb.CreateEntryRequest{
-		Directory: identDir,
-		Entry:     &filer_pb.Entry{Name: "chunked.json", Chunks: []*filer_pb.FileChunk{{FileId: "1,2", Size: 9}}},
-	})
-	require.NoError(t, err)
-	putEntry(t, server, identDir, "empty.json", nil)
-	putEntry(t, server, identDir, "half.json", []byte(`{"name":"ha`))
-	putEntry(t, server, identDir, "nameless.json", []byte(`{}`))
-	putEntry(t, server, identDir, "alice.json", []byte(`{"name":"alice"}`))
-	putEntry(t, server, identDir, "zoe.json", []byte(`{"name":"zoe"}`))
-	putEntry(t, server, filer.IamConfigDirectory+"/"+IamGroupsDirectory, "g.json", []byte(`{"name":"g","members":["zoe"]}`))
+	chunked := []*filer_pb.FileChunk{{FileId: "1,2", Size: 9}}
+	for _, tc := range []struct {
+		name       string
+		file       *filer_pb.Entry // nil: not listed
+		goneLookup bool
+		legacy     string // the identity of the legacy file
+		others     string // the identity of one more file
+		want       int
+		identities []string
+	}{
+		{name: "readable", file: &filer_pb.Entry{Content: []byte(`{"name":"x"}`)}, identities: []string{"x", "other"}},
+		{name: "readable, legacy copy", file: &filer_pb.Entry{Content: []byte(`{"name":"x"}`)}, legacy: "x", identities: []string{"x", "other"}},
+		{name: "of another name", file: &filer_pb.Entry{Content: []byte(`{"name":"y"}`)}, identities: []string{"y", "other"}},
+		{name: "of another name, legacy copy", file: &filer_pb.Entry{Content: []byte(`{"name":"y"}`)}, legacy: "y", identities: []string{"y", "other"}},
+		{name: "not listed, legacy copy", legacy: "x", identities: []string{"x", "other"}},
+		{name: "chunked", file: &filer_pb.Entry{Chunks: chunked}, want: lacksX, identities: []string{"other"}},
+		{name: "empty", file: &filer_pb.Entry{}, want: lacksX, identities: []string{"other"}},
+		{name: "cut off", file: &filer_pb.Entry{Content: []byte(`{"name":"x`)}, want: lacksX, identities: []string{"other"}},
+		{name: "nameless", file: &filer_pb.Entry{Content: []byte(`{}`)}, want: lacksX, identities: []string{"other"}},
+		{name: "chunked, legacy copy", file: &filer_pb.Entry{Chunks: chunked}, legacy: "x", want: fails},
+		{name: "empty, legacy copy of another name", file: &filer_pb.Entry{}, legacy: "y", want: fails},
+		{name: "gone", file: &filer_pb.Entry{}, goneLookup: true, identities: []string{"other"}},
+		{name: "gone, legacy copy", file: &filer_pb.Entry{}, goneLookup: true, legacy: "x", identities: []string{"other"}},
+		{name: "gone, user of another file", file: &filer_pb.Entry{}, goneLookup: true, others: "x", identities: []string{"other", "x"}},
+		{name: "gone, another legacy user", file: &filer_pb.Entry{}, goneLookup: true, legacy: "y", identities: []string{"other", "y"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			store, server := newPolicyTestStoreWithServer(t)
+			putEntry(t, server, identDir, "other.json", []byte(`{"name":"other"}`))
+			if tc.file != nil {
+				tc.file.Name = "x.json"
+				_, err := server.CreateEntry(ctx, &filer_pb.CreateEntryRequest{Directory: identDir, Entry: tc.file})
+				require.NoError(t, err)
+			}
+			if tc.legacy != "" {
+				putEntry(t, server, filer.IamConfigDirectory, IamLegacyIdentityFile, []byte(`{"identities":[{"name":"`+tc.legacy+`","actions":["Admin"]}]}`))
+			}
+			if tc.others != "" {
+				putEntry(t, server, identDir, "a.json", []byte(`{"name":"`+tc.others+`"}`))
+			}
+			if tc.goneLookup {
+				server.beforeLookup = func(_ context.Context, _, name string) error {
+					if name == "x.json" {
+						server.mu.Lock()
+						defer server.mu.Unlock()
+						delete(server.entries, filerEntryKey(identDir, name))
+					}
+					return nil
+				}
+			}
 
-	cfg, err := store.LoadConfiguration(ctx)
-	var unreadable *credential.UnreadableIdentitiesError
-	require.ErrorAs(t, err, &unreadable)
-	assert.ElementsMatch(t, []string{"chunked", "empty", "half", "nameless"}, unreadable.Names)
-	for _, name := range unreadable.Names {
-		assert.ErrorContains(t, err, name+".json")
+			// The second load sees what the migration of the first one wrote.
+			for load := 1; load <= 2; load++ {
+				cfg, err := store.LoadConfiguration(ctx)
+				var unreadable *credential.UnreadableIdentitiesError
+				switch tc.want {
+				case complete:
+					require.NoError(t, err)
+				case lacksX:
+					require.ErrorAs(t, err, &unreadable)
+					assert.Equal(t, []string{"x.json"}, unreadable.Files)
+				case fails:
+					require.ErrorContains(t, err, "x.json")
+					assert.False(t, errors.As(err, &unreadable))
+					assert.True(t, storedFile(server, filer.IamConfigDirectory, IamLegacyIdentityFile))
+					continue
+				}
+				var names []string
+				for _, identity := range cfg.Identities {
+					names = append(names, identity.Name)
+				}
+				assert.ElementsMatch(t, tc.identities, names, "load %d", load)
+			}
+		})
 	}
-	var names []string
-	for _, identity := range cfg.Identities {
-		names = append(names, identity.Name)
-	}
-	assert.ElementsMatch(t, []string{"alice", "old", "zoe"}, names, "the legacy copy does not stand in for a newer file")
-	assert.Len(t, cfg.Groups, 1)
 }
 
 // A filer that does not answer says nothing about the identity.
@@ -161,26 +213,6 @@ func TestLoadConfigurationFailsWhenTheFilerDoesNotAnswer(t *testing.T) {
 	require.Error(t, err)
 	var unreadable *credential.UnreadableIdentitiesError
 	assert.False(t, errors.As(err, &unreadable))
-}
-
-func TestLoadConfigurationSkipsAnIdentityDeletedSinceTheListing(t *testing.T) {
-	store, server := newPolicyTestStoreWithServer(t)
-
-	identDir := filer.IamConfigDirectory + "/" + IamIdentitiesDirectory
-	putEntry(t, server, identDir, "alice.json", []byte(`{"name":"alice"}`))
-	putEntry(t, server, identDir, "bob.json", []byte(`{"name":"bob"}`))
-	server.contentlessListEntry[filerEntryKey(identDir, "bob.json")] = struct{}{}
-	server.beforeLookup = func(_ context.Context, _, name string) error {
-		if name == "bob.json" {
-			return status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
-		}
-		return nil
-	}
-
-	cfg, err := store.LoadConfiguration(context.Background())
-	require.NoError(t, err)
-	require.Len(t, cfg.Identities, 1)
-	assert.Equal(t, "alice", cfg.Identities[0].Name)
 }
 
 func TestLoadConfigurationFailsOnEmptyGroupName(t *testing.T) {

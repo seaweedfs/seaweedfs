@@ -67,7 +67,9 @@ type IdentityAccessManagement struct {
 	isAuthEnabled     bool
 	// storeUnread is set until the credential store was read once: it may have
 	// identities that are not known here.
-	storeUnread       atomic.Bool
+	storeUnread atomic.Bool
+	// unreadableFiles are the identity files that the configuration in use lacks. Guarded by reloadMu.
+	unreadableFiles   []string
 	credentialManager *credential.CredentialManager
 	filerClient       *wdclient.FilerClient
 	grpcDialOption    grpc.DialOption
@@ -2941,11 +2943,14 @@ func (iam *IdentityAccessManagement) LoadS3ApiConfigurationFromCredentialManager
 	}
 	if err != nil {
 		glog.Errorf("Failed to load configuration from credential manager: %v", err)
-		// An identity in use stays as it is while its file is rewritten, and so do the others.
-		if unreadable == nil || iam.hasStoredIdentity(unreadable.Names) {
+		// A file that is not known to be unreadable may have an identity in use, which stays
+		// while its file is rewritten.
+		if unreadable == nil || !iam.storeUnread.Load() && slices.ContainsFunc(unreadable.Files, func(file string) bool {
+			return !slices.Contains(iam.unreadableFiles, file)
+		}) {
 			return fmt.Errorf("failed to load configuration from credential manager: %w", err)
 		}
-		glog.Warningf("loading the IAM configuration without %v", unreadable.Names)
+		glog.Warningf("loading the IAM configuration without %v", unreadable.Files)
 	}
 
 	glog.V(2).Infof("Credential manager returned %d identities and %d accounts",
@@ -2964,21 +2969,15 @@ func (iam *IdentityAccessManagement) LoadS3ApiConfigurationFromCredentialManager
 		glog.Errorf("Failed to load S3 API configuration: %v", err)
 		return err
 	}
+	iam.unreadableFiles = nil
+	if unreadable != nil {
+		iam.unreadableFiles = unreadable.Files
+	}
 	iam.storeUnread.Store(false)
 	iam.resyncIAMManagerPolicies()
 
 	glog.V(1).Infof("Successfully loaded S3 API configuration from credential manager")
 	return nil
-}
-
-// hasStoredIdentity reports whether one of names is an identity of the credential store that is in use.
-func (iam *IdentityAccessManagement) hasStoredIdentity(names []string) bool {
-	iam.m.RLock()
-	defer iam.m.RUnlock()
-	return slices.ContainsFunc(names, func(name string) bool {
-		identity := iam.nameToIdentity[name]
-		return identity != nil && !identity.IsStatic
-	})
 }
 
 // initializeKMSFromConfig loads the optional "kms" block of the JSON identities file. A file
