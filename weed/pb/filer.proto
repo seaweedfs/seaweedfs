@@ -735,6 +735,9 @@ message AtomicRenameEntryRequest {
     // already exists. Lets a caller that authorized the rename without delete
     // access on an absent target stay safe if one is created concurrently.
     bool fail_if_target_exists = 6;
+    // When true, the rename fails with FailedPrecondition, before anything moves,
+    // if the source is a directory. Creating an entry below a file turns it into one.
+    bool fail_if_source_is_directory = 11;
     // Set on a rename forwarded to the source's write owner, so it is not
     // forwarded again.
     bool is_moved = 7;

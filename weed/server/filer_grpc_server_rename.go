@@ -434,6 +434,10 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 			// nothing is done yet, so a conflict here may run again
 			return true, renameSourceLookupError(oldParent.Child(req.OldName), err)
 		}
+		// On the entry that is moved: what it is decides whether children go along.
+		if req.FailIfSourceIsDirectory && oldEntry.IsDirectory() {
+			return false, status.Errorf(codes.FailedPrecondition, "%s: %v", oldPath, filer_pb.ErrExistingIsDirectory)
+		}
 		if check != nil {
 			if err := check(ctx, oldEntry); err != nil {
 				return false, err
