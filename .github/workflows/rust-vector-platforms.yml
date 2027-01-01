@@ -47,7 +47,9 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Test vector crates
-        run: cargo test --locked --manifest-path seaweed-vector/Cargo.toml --workspace
+        # From this folder, so that cargo reads its config, which names protoc.
+        working-directory: seaweed-vector
+        run: cargo test --locked --workspace
       - name: Test installer
         run: python3 -m unittest discover -s test/installer
 
