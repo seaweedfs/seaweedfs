@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/asn1"
 	"net"
+	"strings"
 	"testing"
 
 	"github.com/go-ldap/ldap/v3"
@@ -126,20 +127,30 @@ func TestUIDAttributeDefaultsToTheSearchedOne(t *testing.T) {
 }
 
 func TestEntryUserID(t *testing.T) {
-	entry := ldap.NewEntry("cn=Alice A,dc=example,dc=org", map[string][]string{
-		"sAMAccountName": {"alice"},
-		"cn":             {"al", "Alice A"},
-		"mail":           {"alice@example.org", "al@example.org"},
-		"description":    {""},
-	})
-
-	for attribute, want := range map[string]string{"samaccountname": "alice", "cn": "Alice A"} {
-		userID, err := entryUserID(entry, attribute)
-		require.NoError(t, err, attribute)
-		assert.Equal(t, want, userID, attribute)
+	const dn = "cn=Alice A,dc=example,dc=org"
+	tests := []struct {
+		name   string
+		stored string
+		values []string
+		want   string // empty: refused
+	}{
+		{"one value", "uid", []string{"alice"}, "alice"},
+		{"attribute name in another case", "UID", []string{"alice"}, "alice"},
+		{"no value", "uid", nil, ""},
+		{"empty value", "uid", []string{""}, ""},
+		{"several values, none in the DN", "uid", []string{"alice", "al"}, ""},
+		{"several values, one in the DN", "cn", []string{"al", "Alice A"}, "Alice A"},
+		{"the DN has another case", "cn", []string{"al", "alice a"}, "alice a"},
+		{"exact value last", "cn", []string{"alice a", "Alice A"}, "Alice A"},
+		{"exact value first", "cn", []string{"Alice A", "alice a"}, "Alice A"},
+		{"two values differ from the DN in case", "cn", []string{"alice a", "ALICE A"}, ""},
 	}
-	for _, attribute := range []string{"uid", "mail", "description"} {
-		_, err := entryUserID(entry, attribute)
-		assert.Error(t, err, attribute)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			entry := ldap.NewEntry(dn, map[string][]string{tt.stored: tt.values})
+			userID, err := entryUserID(entry, strings.ToLower(tt.stored))
+			assert.Equal(t, tt.want, userID)
+			assert.Equal(t, tt.want == "", err != nil, "error: %v", err)
+		})
 	}
 }

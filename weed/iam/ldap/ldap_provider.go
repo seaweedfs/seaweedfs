@@ -451,10 +451,17 @@ func entryUserID(entry *ldap.Entry, attribute string) (string, error) {
 			if !strings.EqualFold(rdn.Type, attribute) {
 				continue
 			}
+			var folded []string
 			for _, value := range values {
-				if value != "" && strings.EqualFold(value, rdn.Value) {
+				if value != "" && value == rdn.Value {
 					return value, nil
 				}
+				if value != "" && strings.EqualFold(value, rdn.Value) {
+					folded = append(folded, value)
+				}
+			}
+			if len(folded) == 1 {
+				return folded[0], nil
 			}
 		}
 	}
