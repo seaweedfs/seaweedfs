@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 // stepClient runs meanwhile once, ahead of the filer call number step, so a test
@@ -204,8 +205,10 @@ func TestDropKeepsFilesOfARecordRenamedMeanwhile(t *testing.T) {
 					putMetadataFile(fs, path.Join(nsPath, root))
 					return fs, m
 				}, "Delete"+kind, input, func(t *testing.T, fs *s3tablestest.MemFiler, m *Manager) {
-					requireOK(t, m, fs, "RenameTable", &RenameTableRequest{TableBucketARN: mustBucketARN(t), SourceNamespace: []string{"zz"}, SourceName: "shared",
+					// It may be refused while the drop has the location.
+					status, resp := runHandler(t, m, fs.Client, "RenameTable", &RenameTableRequest{TableBucketARN: mustBucketARN(t), SourceNamespace: []string{"zz"}, SourceName: "shared",
 						DestNamespace: []string{"aa"}, DestName: "shared"})
+					assert.Contains(t, []int{http.StatusOK, http.StatusConflict}, status, "%+v", resp)
 				}, func(t *testing.T, fs *s3tablestest.MemFiler, m *Manager) {
 					assert.NotNil(t, fs.Get(path.Join(nsPath, root, "metadata"), "v1.metadata.json"))
 				})
@@ -346,6 +349,12 @@ func (c *lostAnswerClient) UpdateEntry(ctx context.Context, in *filer_pb.UpdateE
 	resp, err := c.SeaweedFilerClient.UpdateEntry(ctx, in, opts...)
 	if err == nil && in.Entry.Name == c.name && !c.lost {
 		c.lost = true
+		// Another change follows, so the record is not what was sent here.
+		changed := proto.Clone(in.Entry).(*filer_pb.Entry)
+		changed.Extended["other"] = []byte("1")
+		if _, err := c.SeaweedFilerClient.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{Directory: in.Directory, Entry: changed}); err != nil {
+			return nil, err
+		}
 		return nil, status.Error(codes.Unavailable, "connection lost")
 	}
 	return resp, err
