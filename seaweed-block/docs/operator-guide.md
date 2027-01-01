@@ -703,8 +703,10 @@ with `blockmaster.iscsiPortalPort`.
 
 **After an unplanned failover, still recover the guest as after a crash.** The initiator reaches the new primary by
 itself and the guest goes on writing, but writes that it saw complete can be missing there, in v1.1.4 and v1.2.x flushed
-ones too ([replicated volumes](#replicated-volumes-preview)). Stop the workload, log the session out, log in at the
-portal again and let the filesystem recover. A planned switchover needs none of this.
+ones too ([replicated volumes](#replicated-volumes-preview)). Stop the workload, unmount its filesystem (or stop the
+guest), and only then log the session out: a filesystem that stays mounted keeps in memory what the disk no longer has.
+Log in at the portal again and let the filesystem recover before the workload starts. A planned switchover needs none of
+this.
 
 - Take a port that no target on that host uses. The targets that the launcher generates take 3260 and up on each node.
 - The volume id has to be what follows the last colon of the target name, as in every name that blockmaster renders.
