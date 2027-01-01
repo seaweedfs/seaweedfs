@@ -123,6 +123,8 @@ func (s3a *S3ApiServer) getCompletedUploadPart(w http.ResponseWriter, r *http.Re
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
+	// The request names an upload, and with it the version it became.
+	recordServedObjectEntry(r, bucket, object, s3_constants.ACTION_READ, entry.Extended)
 
 	sseType := s3a.detectPrimarySSEType(entry)
 	if sseType == s3_constants.SSETypeC {
