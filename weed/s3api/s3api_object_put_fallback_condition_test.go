@@ -3,6 +3,7 @@ package s3api
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -264,6 +265,34 @@ func TestPutIntoDeletedBucket(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// The default retention is read after the body, when the bucket can be gone.
+func TestPutIntoBucketDeletedBeforeDefaultRetention(t *testing.T) {
+	volume := startFakeVolumeServer(t)
+	f := &ambiguousPutFiler{volume: volume, apply: true, entries: map[string]*filer_pb.Entry{
+		"/buckets/b": {Name: "b", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}},
+	}}
+	s3a := newPutTestServer(t, startFakeFiler(t, f))
+	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+	body, client := io.Pipe()
+	go func() {
+		client.Write([]byte("hel")) // returns once the gateway reads the body
+		f.mu.Lock()
+		delete(f.entries, "/buckets/b")
+		f.mu.Unlock()
+		s3a.bucketConfigCache.Remove("b")
+		client.Write([]byte("lo"))
+		client.Close()
+	}()
+	r := httptest.NewRequest(http.MethodPut, "/b/k", nil)
+	if _, code, _ := s3a.putToFiler(r, "/buckets/b/k", body, "b", "k", 1, 0, nil, false, ""); code != s3err.ErrNoSuchBucket {
+		t.Errorf("putToFiler = %v, want NoSuchBucket", s3err.GetAPIError(code).Code)
+	}
+	s3a.orphanCleanups.Wait(time.Minute)
+	if deleted := volume.deleted(); len(deleted) != 1 {
+		t.Errorf("deleted chunks %v, want the one uploaded chunk", deleted)
 	}
 }
 

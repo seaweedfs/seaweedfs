@@ -952,6 +952,9 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 		if len(upload.Extended[s3_constants.ExtObjectLockModeKey]) == 0 && len(upload.Extended[s3_constants.ExtRetentionUntilDateKey]) == 0 {
 			if err := s3a.applyBucketDefaultRetention(*input.Bucket, upload); err != nil {
 				glog.Errorf("completeMultipartUpload: default retention for %s/%s: %v", *input.Bucket, *input.Key, err)
+				if errors.Is(err, filer_pb.ErrBucketDeleted) {
+					return s3err.ErrNoSuchBucket
+				}
 				return s3err.ErrInternalError
 			}
 		}

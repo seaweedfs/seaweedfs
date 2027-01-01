@@ -1271,6 +1271,9 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		if err := s3a.applyBucketDefaultRetention(bucket, entry); err != nil {
 			glog.Errorf("putToFiler: default retention for %s: %v", filePath, err)
 			s3a.deleteOrphanedChunksAfterAnswer(chunkResult.FileChunks)
+			if errors.Is(err, filer_pb.ErrBucketDeleted) {
+				return "", s3err.ErrNoSuchBucket, SSEResponseMetadata{}
+			}
 			return "", s3err.ErrInternalError, SSEResponseMetadata{}
 		}
 	}
@@ -3120,6 +3123,9 @@ func (s3a *S3ApiServer) applyBucketDefaultRetention(bucket string, entry *filer_
 
 	// Get bucket configuration (getBucketConfig handles caching internally)
 	bucketConfig, errCode := s3a.getBucketConfig(bucket)
+	if errCode == s3err.ErrNoSuchBucket {
+		return fmt.Errorf("%w: %s", filer_pb.ErrBucketDeleted, bucket)
+	}
 	if errCode != s3err.ErrNone {
 		return fmt.Errorf("failed to get bucket config: %v", errCode)
 	}
