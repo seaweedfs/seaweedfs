@@ -34,15 +34,18 @@ var (
 )
 
 // CheckMetadataNesting refuses a JSON document that takes far more memory than
-// its size, because of nested schemas or of many empty items. It reads the
-// document once and leaves malformed JSON to the decoder.
+// its size, because of nested schemas, of many empty items or of many partition
+// fields. It leaves malformed JSON to the decoder.
 func CheckMetadataNesting(data []byte) error {
-	_, err := countMetadataItems(data)
+	items, err := countMetadataItems(data)
+	if err == nil && items > maxPartitionFields {
+		err = checkPartitionFields(data)
+	}
 	return err
 }
 
-// countMetadataItems is CheckMetadataNesting, and returns the number of objects
-// and list items.
+// countMetadataItems checks the nesting and the number of objects and list
+// items, which it returns. It reads the document once.
 func countMetadataItems(data []byte) (items int64, err error) {
 	type level struct {
 		name       int // bytes of this object's own "name"
@@ -159,11 +162,7 @@ func checkPartitionFields(data []byte) error {
 // on some malformed documents, such as a null partition field; here that is
 // invalid metadata like any other.
 func ParseTableMetadata(data []byte) (metadata table.Metadata, err error) {
-	items, err := countMetadataItems(data)
-	if err == nil && items > maxPartitionFields {
-		err = checkPartitionFields(data)
-	}
-	if err != nil {
+	if err := CheckMetadataNesting(data); err != nil {
 		return nil, fmt.Errorf("%w: %w", table.ErrInvalidMetadata, err)
 	}
 	defer func() {

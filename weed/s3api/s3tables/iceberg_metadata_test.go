@@ -146,6 +146,11 @@ func TestPartitionFieldLimit(t *testing.T) {
 		if _, err := ParseTableMetadata([]byte(doc)); !errors.Is(err, table.ErrInvalidMetadata) || !strings.Contains(err.Error(), "partition fields") {
 			t.Errorf("%.40s: %v", doc, err)
 		}
+		// What cannot be read back is not written.
+		r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"metadata":{"fullMetadata":`+doc+`}}`))
+		if err := NewS3TablesHandler().readRequestBody(r, &UpdateTableRequest{}); err == nil || !strings.Contains(err.Error(), "partition fields") {
+			t.Errorf("request with %.40s: %v", doc, err)
+		}
 	}
 }
 
