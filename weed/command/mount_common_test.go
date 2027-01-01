@@ -131,7 +131,7 @@ type allowEmptyFoldersInnerClient struct {
 
 func (c *allowEmptyFoldersInnerClient) LookupDirectoryEntry(_ context.Context, _ *filer_pb.LookupDirectoryEntryRequest, _ ...grpc.CallOption) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	c.lookups++
-	return &filer_pb.LookupDirectoryEntryResponse{LogTsNs: 1, Entry: proto.Clone(c.entry).(*filer_pb.Entry)}, nil
+	return &filer_pb.LookupDirectoryEntryResponse{Entry: proto.Clone(c.entry).(*filer_pb.Entry)}, nil
 }
 
 func (c *allowEmptyFoldersInnerClient) UpdateEntry(_ context.Context, in *filer_pb.UpdateEntryRequest, _ ...grpc.CallOption) (*filer_pb.UpdateEntryResponse, error) {

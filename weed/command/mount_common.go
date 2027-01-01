@@ -75,12 +75,19 @@ func ensureBucketAllowEmptyFolders(ctx context.Context, filerClient filer_pb.Fil
 	parent, name := bucketFullPath.DirAndName()
 
 	return filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		return filer_pb.MutateEntry(ctx, client, parent, name, func(entry *filer_pb.Entry) error {
-			if strings.TrimSpace(string(entry.Extended[s3_constants.ExtAllowEmptyFolders])) == "" {
-				entry.Extended[s3_constants.ExtAllowEmptyFolders] = []byte("true")
+		// A mount that may only read starts when there is nothing to set.
+		errSet := errors.New("already set")
+		err := filer_pb.MutateEntry(ctx, client, parent, name, func(entry *filer_pb.Entry) error {
+			if strings.TrimSpace(string(entry.Extended[s3_constants.ExtAllowEmptyFolders])) != "" {
+				return errSet
 			}
+			entry.Extended[s3_constants.ExtAllowEmptyFolders] = []byte("true")
 			return nil
 		})
+		if errors.Is(err, errSet) {
+			return nil
+		}
+		return err
 	})
 }
 
