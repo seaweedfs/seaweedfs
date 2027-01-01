@@ -22,6 +22,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
 	"github.com/seaweedfs/seaweedfs/weed/kms"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
@@ -4007,9 +4008,7 @@ func (iam *IdentityAccessManagement) PutPolicy(name string, content string) erro
 	iam.ensureIAMPolicyEngine()
 	// Remove old entry first so that a parse failure doesn't leave a stale allow.
 	_ = iam.iamPolicyEngine.DeleteBucketPolicy(name)
-	if err := iam.iamPolicyEngine.SetBucketPolicy(name, content); err != nil {
-		glog.Warningf("IAM policy %q is stored but could not be compiled for cache: %v", name, err)
-	}
+	iam.compileIAMPolicyLocked(iam.iamPolicyEngine, name, content)
 	iam.recheckAdminActionsLocked()
 	iam.m.Unlock()
 	// Also sync to the advanced IAM Manager's policy engine so that the
@@ -4206,11 +4205,30 @@ func (iam *IdentityAccessManagement) rebuildIAMPolicyEngineLocked() {
 	engine := policy_engine.NewPolicyEngine()
 	engine.SetTrustedProxies(iam.trustedProxies)
 	for name, p := range iam.policies {
-		if err := engine.SetBucketPolicy(name, p.Content); err != nil {
-			glog.Warningf("IAM policy cache rebuild: skipping invalid policy %q: %v", name, err)
-		}
+		iam.compileIAMPolicyLocked(engine, name, p.Content)
 	}
 	iam.iamPolicyEngine = engine
+}
+
+// compileIAMPolicyLocked puts a policy into the engine, or one that refuses everything if
+// it cannot be used. Left out are an empty policy of a config file, which only keeps its
+// name taken, and one that the IAM manager can use, as it has a NotAction: the manager
+// decides then. Must be called with iam.m held.
+func (iam *IdentityAccessManagement) compileIAMPolicyLocked(engine *policy_engine.PolicyEngine, name, content string) {
+	err := engine.SetBucketPolicy(name, content)
+	if err == nil || content == "" && iam.staticPolicies[name] != nil {
+		return
+	}
+	if iam.iamIntegration != nil {
+		var document policy.PolicyDocument
+		if json.Unmarshal([]byte(content), &document) == nil && policy.ValidatePolicyDocument(&document) == nil {
+			return
+		}
+	}
+	glog.Warningf("IAM policy %q cannot be used, requests of whom it is attached to are refused: %v", name, err)
+	if err := engine.SetBucketPolicy(name, policy.UnusablePolicy); err != nil {
+		glog.Errorf("IAM policy %q: %v", name, err)
+	}
 }
 
 // ListPolicies lists all policies

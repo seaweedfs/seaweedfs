@@ -736,14 +736,17 @@ func (m *IAMManager) SyncRuntimePolicies(ctx context.Context, policies []*iam_pb
 			err = policy.ValidatePolicyDocument(&document)
 		}
 		if err != nil {
-			// Drop just this one: a policy whose definition the engine cannot load
-			// must stop granting access rather than keep enforcing a document the
-			// operator can no longer see. One of a config file keeps its name taken.
-			glog.Warningf("skipping runtime policy %q: %v", runtimePolicy.Name, err)
-			if _, isStatic := static[runtimePolicy.Name]; isStatic {
+			// An empty one of a config file only keeps its name taken.
+			if _, isStatic := static[runtimePolicy.Name]; isStatic && runtimePolicy.Content == "" {
 				desiredPolicies[runtimePolicy.Name] = nil
+				continue
 			}
-			continue
+			// Nobody can tell what the policy denies. The others are not affected.
+			glog.Warningf("policy %q cannot be used, requests of whom it is attached to are refused: %v", runtimePolicy.Name, err)
+			document = policy.PolicyDocument{}
+			if err := json.Unmarshal([]byte(policy.UnusablePolicy), &document); err != nil {
+				return err
+			}
 		}
 
 		desiredPolicies[runtimePolicy.Name] = &document
