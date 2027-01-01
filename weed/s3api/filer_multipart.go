@@ -559,11 +559,10 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 	// null object hidden behind a prior version or delete marker in .versions.
 	// Finish removing the upload against that committed object's chunks (even
 	// if a late same-ETag UploadPart landed) before retiring the stale pointer.
-	if owner := s3a.objectWriteOwner(*input.Bucket, *input.Key); owner != "" {
-		if versioningState, vErr := s3a.getVersioningState(*input.Bucket); vErr == nil && versioningState == s3_constants.VersioningSuspended {
-			if state, res, code, handled := s3a.resumePendingSuspendedUpload(r, input, owner, dirName, entryName, entries); handled {
-				return state, res, code
-			}
+	if versioningState, vErr := s3a.getVersioningState(*input.Bucket); vErr == nil && versioningState == s3_constants.VersioningSuspended {
+		owner := s3a.objectWriteOwner(*input.Bucket, *input.Key)
+		if state, res, code, handled := s3a.resumePendingSuspendedUpload(r, input, owner, dirName, entryName, entries); handled {
+			return state, res, code
 		}
 	}
 
@@ -1117,6 +1116,11 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 			if owner != "" {
 				finalize = s3a.suspendedNullFinalize(*input.Bucket, normalizedKey)
 			}
+			displacedVersion, err := s3a.latestVersionFileName(*input.Bucket, normalizedKey)
+			if err != nil {
+				glog.Errorf("completeMultipartUpload %s/%s: read the latest version pointer: %v", *input.Bucket, normalizedKey, err)
+				return s3err.ErrInternalError
+			}
 			logTsNs, err := s3a.writeMultipartObject(owner, routeKey, dirName, entryName, completionState.finalParts, func(entry *filer_pb.Entry) {
 				if entry.Extended == nil {
 					entry.Extended = make(map[string][]byte)
@@ -1140,6 +1144,9 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 					if !isUploadOnlyKey(k) {
 						entry.Extended[k] = v
 					}
+				}
+				if displacedVersion != "" {
+					entry.Extended[s3_constants.ExtMultipartDisplacedVersionKey] = []byte(displacedVersion)
 				}
 
 				// Preserve ALL SSE metadata from the first part (if any)
@@ -1604,6 +1611,12 @@ func (s3a *S3ApiServer) resumePendingSuspendedUpload(r *http.Request, input *s3.
 	if current == nil || string(current.Extended[s3_constants.SeaweedFSUploadId]) != *input.UploadId || string(current.Extended[s3_constants.ExtVersionIdKey]) != "null" {
 		return nil, nil, s3err.ErrNone, false
 	}
+	if code := s3a.checkSuspendedCommitCurrent(input, current); code != s3err.ErrNone {
+		return nil, nil, code, true
+	}
+	if owner == "" {
+		return nil, nil, s3err.ErrNone, false // the caller writes the object again from its parts
+	}
 	parentCtx, cancel := context.WithTimeout(context.Background(), createLookupTimeout)
 	parentErr := s3a.ensureObjectParent(parentCtx, *input.Bucket, dirName)
 	cancel()
@@ -1649,8 +1662,8 @@ func (s3a *S3ApiServer) resumePendingSuspendedUpload(r *http.Request, input *s3.
 // regular path when the upload directory is gone or empty. Suspended versioning
 // can leave such an entry hidden behind a delete marker or prior version the
 // finalize failed to retire, so re-running it repairs the key and lets the
-// retry succeed. Any other versioning state means a newer write owns the key
-// and the marker must not be demoted.
+// retry succeed. Under any other versioning state, or with a version that is not
+// the one the commit displaced, a newer write owns the key and must not be demoted.
 func (s3a *S3ApiServer) resumeCommittedObject(r *http.Request, input *s3.CompleteMultipartUploadInput, dirName, entryName string, uploadExists bool) (*CompleteMultipartUploadResult, s3err.ErrorCode) {
 	entry, err := s3a.getEntry(dirName, entryName)
 	if err != nil {
@@ -1669,6 +1682,9 @@ func (s3a *S3ApiServer) resumeCommittedObject(r *http.Request, input *s3.Complet
 	if state != s3_constants.VersioningSuspended {
 		return nil, s3err.ErrNoSuchUpload
 	}
+	if code := s3a.checkSuspendedCommitCurrent(input, entry); code != s3err.ErrNone {
+		return nil, code
+	}
 	owner := s3a.objectWriteOwner(*input.Bucket, *input.Key)
 	if uploadExists && owner != "" {
 		// Remove the surviving empty upload directory before publishing the object.
@@ -1685,6 +1701,43 @@ func (s3a *S3ApiServer) resumeCommittedObject(r *http.Request, input *s3.Complet
 		return nil, s3err.ErrInternalError
 	}
 	return s3a.completeMultipartResult(r, input, getEtagFromEntry(entry), entry), s3err.ErrNone
+}
+
+// checkSuspendedCommitCurrent answers ErrNoSuchUpload when a later write or
+// delete owns the key. The upload id stays on the null object for good, so it
+// does not tell a completion to resume from one that was superseded since.
+func (s3a *S3ApiServer) checkSuspendedCommitCurrent(input *s3.CompleteMultipartUploadInput, entry *filer_pb.Entry) s3err.ErrorCode {
+	// A delete of a key with others below it leaves the directory and its attributes.
+	if isBareDirectory(entry) {
+		return s3err.ErrNoSuchUpload
+	}
+	latest, err := s3a.latestVersionFileName(*input.Bucket, s3_constants.NormalizeObjectKey(*input.Key))
+	if err != nil {
+		glog.Errorf("completeMultipartUpload %s/%s: read the latest version pointer: %v", *input.Bucket, *input.Key, err)
+		return s3err.ErrInternalError
+	}
+	switch latest {
+	case "", string(entry.Extended[s3_constants.ExtMultipartDisplacedVersionKey]):
+		return s3err.ErrNone
+	case s3a.getVersionFileName("null"):
+		// A suspended delete removes the null object before it writes this
+		// marker, so an object that is still there was stored after it.
+		return s3err.ErrNone
+	}
+	return s3err.ErrNoSuchUpload
+}
+
+// latestVersionFileName returns the version file the latest pointer of an
+// object names, or "" without a pointer.
+func (s3a *S3ApiServer) latestVersionFileName(bucket, normalizedKey string) (string, error) {
+	versionsEntry, err := s3a.getObjectScopedEntryRoutedByKey(bucket, normalizedKey, s3a.bucketDir(bucket), normalizedKey+s3_constants.VersionsFolder)
+	if err != nil {
+		if isObjectEntryMiss(err) {
+			return "", nil
+		}
+		return "", err
+	}
+	return string(versionsEntry.GetExtended()[s3_constants.ExtLatestVersionFileNameKey]), nil
 }
 
 // Metadata-only: the version file's chunks are the still-registered parts'
