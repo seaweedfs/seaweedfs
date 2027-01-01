@@ -21,6 +21,14 @@ type mockFilerOps struct {
 	isDirKeyObjFn func(path util.FullPath) (bool, error)
 	ensureDirFn   func(path util.FullPath, attrs DirectoryAttributes) error
 	dirAttrsFn    func(path util.FullPath) (DirectoryAttributes, error)
+	tryLockFn     func(path util.FullPath) (func(), bool)
+}
+
+func (m *mockFilerOps) TryLockEntryPath(_ string, p util.FullPath) (func(), bool) {
+	if m.tryLockFn == nil {
+		return func() {}, true
+	}
+	return m.tryLockFn(p)
 }
 
 func (m *mockFilerOps) BucketOwner(path util.FullPath) (pb.ServerAddress, bool) {
@@ -1461,6 +1469,89 @@ func TestEmptyFolderCleaner_OnCreateEvent_cancelsCleanupForRecreatedDirectory(t 
 	cleaner.OnCreateEvent("/buckets/warehouse/pedsnet", "person", true)
 	if cleaner.GetPendingCleanupCount() != 0 {
 		t.Fatalf("expected the recreated folder to leave the queue, got %d", cleaner.GetPendingCleanupCount())
+	}
+}
+
+func newEntryLockTestCleaner(mock *mockFilerOps) *EmptyFolderCleaner {
+	lockRing := lock_manager.NewLockRing(5 * time.Second)
+	lockRing.SetSnapshot([]pb.ServerAddress{"filer1:8888"}, 0)
+	return &EmptyFolderCleaner{
+		filer:         mock,
+		lockRing:      lockRing,
+		host:          "filer1:8888",
+		bucketPath:    "/buckets",
+		enabled:       true,
+		folderCounts:  make(map[string]*folderState),
+		cleanupQueue:  NewCleanupQueue(1000, time.Hour),
+		maxCountCheck: 1000,
+		cacheExpiry:   time.Minute,
+	}
+}
+
+func TestEmptyFolderCleaner_executeCleanup_checksAndDeletesUnderTheLock(t *testing.T) {
+	var held util.FullPath
+	var deleted []string
+	requireHeld := func(step string, path util.FullPath) {
+		if held != path {
+			t.Errorf("%s of %s while holding %q", step, path, held)
+		}
+	}
+	cleaner := newEntryLockTestCleaner(&mockFilerOps{
+		tryLockFn: func(path util.FullPath) (func(), bool) {
+			if held != "" {
+				t.Errorf("locking %s while holding %s", path, held)
+			}
+			held = path
+			return func() {
+				if held == path {
+					held = ""
+				}
+			}, true
+		},
+		isDirKeyObjFn: func(path util.FullPath) (bool, error) {
+			requireHeld("marker check", path)
+			return false, nil
+		},
+		dirAttrsFn: func(path util.FullPath) (DirectoryAttributes, error) {
+			requireHeld("directory check", path)
+			return DirectoryAttributes{Mode: 0755}, nil
+		},
+		deleteFn: func(path util.FullPath) error {
+			requireHeld("delete", path)
+			deleted = append(deleted, string(path))
+			return nil
+		},
+	})
+
+	cleaner.executeCleanup("/buckets/mybucket/a/b", "file.txt")
+
+	if len(deleted) != 2 || held != "" {
+		t.Fatalf("deleted %v, still holding %q; want both folders deleted and no lock left", deleted, held)
+	}
+}
+
+func TestEmptyFolderCleaner_executeCleanup_queuesAFolderInUseAgain(t *testing.T) {
+	const folder = "/buckets/mybucket/a"
+	inUse := true
+	var deleted []string
+	cleaner := newEntryLockTestCleaner(&mockFilerOps{
+		tryLockFn: func(util.FullPath) (func(), bool) { return func() {}, !inUse },
+		deleteFn: func(path util.FullPath) error {
+			deleted = append(deleted, string(path))
+			return nil
+		},
+	})
+	cleaner.cleanupQueue.Add(folder, "file.txt", time.Now().Add(-2*time.Hour))
+
+	cleaner.processCleanupQueue()
+	if len(deleted) != 0 || !cleaner.cleanupQueue.Contains(folder) {
+		t.Fatalf("deleted %v, queued again: %v; want the folder in use left for later", deleted, cleaner.cleanupQueue.Contains(folder))
+	}
+
+	inUse = false
+	cleaner.executeCleanup(folder, "file.txt")
+	if len(deleted) != 1 || deleted[0] != folder {
+		t.Fatalf("deleted %v, want %s once it is free", deleted, folder)
 	}
 }
 
