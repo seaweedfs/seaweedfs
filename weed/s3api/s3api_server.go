@@ -1717,6 +1717,13 @@ func loadIAMManagerFromConfig(configPath string, filerAddressProvider func() str
 			glog.Warningf("Skipping provider with invalid or missing name: %+v", providerConfig)
 			continue
 		}
+		// As in the sts section, in any case and for true only. Here it can be left out.
+		enabled := true
+		for key, value := range providerConfig {
+			if strings.EqualFold(key, "enabled") {
+				enabled = enabled && value == true
+			}
+		}
 		providerType, ok := providerConfig["type"].(string)
 		if !ok || providerType == "" {
 			glog.Warningf("Skipping provider %s with invalid or missing type", name)
@@ -1738,7 +1745,7 @@ func loadIAMManagerFromConfig(configPath string, filerAddressProvider func() str
 		provider, err := providerFactory.CreateProvider(&sts.ProviderConfig{
 			Name:    name,
 			Type:    providerType,
-			Enabled: true,
+			Enabled: enabled,
 			Config:  configMap,
 		})
 		if err != nil {
