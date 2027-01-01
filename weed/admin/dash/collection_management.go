@@ -47,7 +47,6 @@ func (s *AdminServer) GetClusterCollections() (*ClusterCollectionsData, error) {
 								// Get or create collection info
 								if collection, exists := collectionMap[collectionName]; exists {
 									collection.VolumeCount++
-									collection.TotalSize += int64(volInfo.Size)
 
 									// Update data center if this collection spans multiple DCs
 									if collection.DataCenter != dc.Id && collection.DataCenter != "multi" {
@@ -67,19 +66,16 @@ func (s *AdminServer) GetClusterCollections() (*ClusterCollectionsData, error) {
 									}
 
 									totalVolumes++
-									totalSize += int64(volInfo.Size)
 								} else {
 									newCollection := CollectionInfo{
 										Name:          collectionName,
 										DataCenter:    dc.Id,
 										VolumeCount:   1,
 										EcVolumeCount: 0,
-										TotalSize:     int64(volInfo.Size),
 										DiskTypes:     []string{diskType},
 									}
 									collectionMap[collectionName] = &newCollection
 									totalVolumes++
-									totalSize += int64(volInfo.Size)
 								}
 							}
 
@@ -130,7 +126,6 @@ func (s *AdminServer) GetClusterCollections() (*ClusterCollectionsData, error) {
 											DataCenter:    dc.Id,
 											VolumeCount:   0,
 											EcVolumeCount: 1,
-											TotalSize:     0,
 											DiskTypes:     []string{diskType},
 										}
 										collectionMap[collectionName] = &newCollection
@@ -143,11 +138,14 @@ func (s *AdminServer) GetClusterCollections() (*ClusterCollectionsData, error) {
 				}
 			}
 
-			// Chunk counts come from the shared collection aggregation, which
-			// nets out tombstones and counts a chunk once no matter how many
-			// volume replicas or EC shard holders report it.
+			// Sizes and chunk counts come from the shared collection
+			// aggregation, which includes EC shards in the size, nets out
+			// tombstones and counts a chunk once no matter how many volume
+			// replicas or EC shard holders report it.
 			for collectionName, stats := range collectCollectionStats(resp.TopologyInfo) {
 				if collection, exists := collectionMap[collectionName]; exists {
+					collection.TotalSize = stats.PhysicalSize
+					totalSize += stats.PhysicalSize
 					collection.ChunkCount = stats.FileCount
 					totalChunks += stats.FileCount
 				}
