@@ -474,6 +474,45 @@ func TestAppendToANewFileWithoutAnAnswer(t *testing.T) {
 	}
 }
 
+// As above, and the periodic flush comes before the next one. The handle has the records where
+// the kernel put them, from the start of the file, and the filer appends them: once.
+func TestPeriodicFlushOfRecordsKeptForANewFile(t *testing.T) {
+	pause := appendResendPause
+	appendResendPause = time.Millisecond
+	t.Cleanup(func() { appendResendPause = pause })
+	for name, filer := range map[string]*resendFiler{
+		"the filer has them": {dropReplies: appendResendAttempts},
+		"it does not":        {refuse: appendResendAttempts, refused: status.Error(codes.Unavailable, "connection reset")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			wfs := newInvalidateTestWFS(t)
+			fake := attachAppendFiler(t, wfs)
+			fake.capabilities = append(fake.capabilities, filer_pb.CapabilityAppendResend)
+			filer.appendFiler = fake
+			startFakeFiler(t, wfs, filer)
+			wfs.option.VolumeServerAccess = "direct"
+			peer := peerLog(nil)
+			fake.stored = proto.Clone(peer).(*filer_pb.Entry)
+			fh := openNewLog(t, wfs, newLogFlags, ownRecord)
+			if code := flushNewLog(wfs, fh); code != fuse.EIO {
+				t.Fatalf("flush = %v, want EIO", code)
+			}
+			if err := wfs.flushFileMetadata(fh); err != nil {
+				t.Fatal(err)
+			}
+			wantAppendedTo(t, fh, fake, peer, len(ownRecord))
+			writeAtEnd(t, wfs, fh, newLogFlags, laterRecord)
+			if err := wfs.flushFileMetadata(fh); err != nil {
+				t.Fatal(err)
+			}
+			if code := flushNewLog(wfs, fh); code != fuse.OK {
+				t.Fatalf("the next flush = %v, want OK", code)
+			}
+			wantAppendedTo(t, fh, fake, peer, len(ownRecord)+len(laterRecord))
+		})
+	}
+}
+
 // The append is stored, its answer is lost, and the filer is one that does not take it
 // again. Nor does it answer a lookup. The next flush finds the records in the file.
 func TestAppendToANewFileOfUnknownOutcome(t *testing.T) {

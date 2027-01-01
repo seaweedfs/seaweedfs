@@ -470,7 +470,7 @@ async function deleteBucket() {
     const bucketName = bucketToDelete;
 
     try {
-        const response = await fetch(basePath(`/api/s3/buckets/${bucketToDelete}`), {
+        const response = await fetch(basePath(`/api/s3/buckets/${encodeURIComponent(bucketToDelete)}`), {
             method: 'DELETE'
         });
 
@@ -841,7 +841,7 @@ function confirmDeleteCollection(button) {
 // Delete collection
 async function deleteCollection(collectionName) {
     try {
-        const response = await fetch(basePath(`/api/collections/${collectionName}`), {
+        const response = await fetch(basePath(`/api/collections/${encodeURIComponent(collectionName)}`), {
             method: 'DELETE',
             headers: {
                 'Content-Type': 'application/json',
@@ -1713,7 +1713,7 @@ async function handleUpdateQuota(event) {
 
     const form = event.target;
     const formData = new FormData(form);
-    const bucketName = document.getElementById('quotaBucketName').value;
+    const bucketName = form.dataset.bucketName;
 
     const quotaData = {
         quota_enabled: formData.get('quota_enabled') === 'on',
@@ -1722,7 +1722,7 @@ async function handleUpdateQuota(event) {
     };
 
     try {
-        const response = await fetch(basePath(`/api/s3/buckets/${bucketName}/quota`), {
+        const response = await fetch(basePath(`/api/s3/buckets/${encodeURIComponent(bucketName)}/quota`), {
             method: 'PUT',
             headers: {
                 'Content-Type': 'application/json',
@@ -1934,6 +1934,25 @@ function escapeHtmlForAttribute(text) {
     return div.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
+// Returns text as one word of a shell command. zsh expands "=" at its start and
+// after ":". A backslash stays outside the
+// quotes for fish; control characters are spelled out, since a terminal acts on
+// them before the shell sees a quote.
+function shellQuote(text) {
+    text = String(text ?? '');
+    if (/^[\w@%+,./-]+=*$/.test(text)) return text;
+    return "'" + text
+        .replace(/['\\]/g, c => `'\\${c}'`)
+        .replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]+/g, controls => `'"$(printf '` +
+            Array.from(new TextEncoder().encode(controls), byte => '\\' + byte.toString(8).padStart(3, '0')).join('') + `')"'`) + "'";
+}
+
+// The commands that set a key pair in a shell, as HTML text.
+function exportCommandsHtml(accessKey, secretKey) {
+    return escapeHtml(`export AWS_ACCESS_KEY_ID=${shellQuote(accessKey)}
+export AWS_SECRET_ACCESS_KEY=${shellQuote(secretKey)}`);
+}
+
 function showModal(title, content) {
     // Create a dynamic modal
     const modalId = 'dynamicModal_' + Date.now();
@@ -2036,8 +2055,7 @@ function showSecretKey(accessKey, secretKey) {
         <div class="mb-3">
             <label class="form-label"><strong>Export Commands (for easy copy & paste):</strong></label>
             <div class="input-group">
-                <textarea id="${modalId}_exportCommands" class="form-control font-monospace" rows="2" readonly>export AWS_ACCESS_KEY_ID=${escapedAccessKey}
-export AWS_SECRET_ACCESS_KEY=${escapedSecretKey}</textarea>
+                <textarea id="${modalId}_exportCommands" class="form-control font-monospace" rows="2" readonly>${exportCommandsHtml(accessKey, secretKey)}</textarea>
                 <button class="btn btn-outline-secondary" onclick="copyFromInput('${modalId}_exportCommands')">
                     <i class="bi bi-copy"></i>
                 </button>
@@ -2079,8 +2097,7 @@ function showNewAccessKeyModal(accessKeyData) {
         <div class="mb-3">
             <label class="form-label"><strong>Export Commands (for easy copy & paste):</strong></label>
             <div class="input-group">
-                <textarea id="${modalId}_exportCommands" class="form-control font-monospace" rows="2" readonly>export AWS_ACCESS_KEY_ID=${escapedAccessKey}
-export AWS_SECRET_ACCESS_KEY=${escapedSecretKey}</textarea>
+                <textarea id="${modalId}_exportCommands" class="form-control font-monospace" rows="2" readonly>${exportCommandsHtml(accessKeyData.access_key, accessKeyData.secret_key)}</textarea>
                 <button class="btn btn-outline-secondary" onclick="copyFromInput('${modalId}_exportCommands')">
                     <i class="bi bi-copy"></i>
                 </button>

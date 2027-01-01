@@ -19,7 +19,7 @@ func Resized(ext string, read io.ReadSeeker, width, height int, mode string) (re
 	if width == 0 && height == 0 {
 		return read, 0, 0
 	}
-	srcImage, _, err := image.Decode(read)
+	srcImage, err := decodeImage(read)
 	if err == nil {
 		bounds := srcImage.Bounds()
 		var dstImage *image.NRGBA
@@ -59,6 +59,7 @@ func Resized(ext string, read io.ReadSeeker, width, height int, mode string) (re
 		return bytes.NewReader(buf.Bytes()), dstImage.Bounds().Dx(), dstImage.Bounds().Dy()
 	} else {
 		glog.Error(err)
+		read.Seek(0, 0)
 	}
 	return read, 0, 0
 }

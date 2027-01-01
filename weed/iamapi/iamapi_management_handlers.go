@@ -171,8 +171,8 @@ type Policies struct {
 	// stored is what the credential store had when GetPolicies read these. PutPolicies
 	// saves what differs from it.
 	stored *Policies
-	// bundled are the managed policies that GetPolicies has from the legacy bundle alone.
-	bundled map[string]policy_engine.PolicyDocument
+	// bundled is what the legacy bundle had then. It is nil if the store reads the bundle itself.
+	bundled *Policies
 }
 
 func Hash(s *string) string {
@@ -408,8 +408,8 @@ func (iama *IamApiServer) dropPoliciesOfRenamedUser(oldName, newName string, own
 	unused := oldName
 	if err != nil {
 		switch {
-		case iama.isUserMissing(newName):
-			unused = newName
+		case err.Code == iam.ErrCodeEntityAlreadyExistsException || iama.isUserMissing(newName):
+			unused = newName // it was free, or is somebody else's
 		case !iama.isUserMissing(oldName):
 			return err
 		}

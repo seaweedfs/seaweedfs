@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"github.com/pkg/sftp"
-	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/security/user"
@@ -39,10 +38,6 @@ func (f *execTestFiler) Statistics(context.Context, *filer_pb.StatisticsRequest)
 
 func newExecTestServer(t *testing.T) *SftpServer {
 	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
 	attr := func(mode uint32) *filer_pb.FuseAttributes {
 		return &filer_pb.FuseAttributes{Uid: 1000, FileMode: mode}
 	}
@@ -58,13 +53,8 @@ func newExecTestServer(t *testing.T) *SftpServer {
 		"/home/bob":         {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Uid: 1001, FileMode: 0755}},
 		"/home/bob/private": {Attributes: &filer_pb.FuseAttributes{Uid: 1001, FileMode: 0644}, Content: []byte("x")},
 	}}}
-	srv := grpc.NewServer()
-	filer_pb.RegisterSeaweedFilerServer(srv, filer)
-	go func() { _ = srv.Serve(lis) }()
-	t.Cleanup(srv.Stop)
-	_, port, _ := net.SplitHostPort(lis.Addr().String())
 	fs := &SftpServer{
-		filerAddr:      pb.ServerAddress("127.0.0.1:0." + port),
+		filerAddr:      serveGrpc(t, filer),
 		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
 		user: &user.User{
 			Username: "alice", Uid: 1000, Gid: 1000, HomeDir: "/home/alice",

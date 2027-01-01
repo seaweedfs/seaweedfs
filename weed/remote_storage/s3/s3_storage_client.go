@@ -443,6 +443,10 @@ func (s *s3RemoteStorageClient) ListDirectory(ctx context.Context, loc *remote_p
 		return true
 	})
 	if listErr != nil {
+		var aerr awserr.Error
+		if errors.As(listErr, &aerr) && aerr.Code() == s3.ErrCodeNoSuchBucket {
+			return fmt.Errorf("list directory %v: %w: %w", loc, remote_storage.ErrBucketNotFound, listErr)
+		}
 		return fmt.Errorf("list directory %v: %w", loc, listErr)
 	}
 	if localErr != nil {
@@ -1090,8 +1094,13 @@ func (s *s3RemoteStorageClient) DeleteBucket(name string) (err error) {
 	})
 	if err != nil {
 		var aerr awserr.Error
-		if errors.As(err, &aerr) && aerr.Code() == s3.ErrCodeNoSuchBucket {
-			return nil
+		if errors.As(err, &aerr) {
+			switch aerr.Code() {
+			case s3.ErrCodeNoSuchBucket:
+				return nil
+			case "BucketNotEmpty":
+				return fmt.Errorf("delete bucket %s: %w: %v", name, remote_storage.ErrBucketNotEmpty, err)
+			}
 		}
 		return fmt.Errorf("delete bucket %s: %v", name, err)
 	}

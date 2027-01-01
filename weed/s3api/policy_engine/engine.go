@@ -205,14 +205,8 @@ func (engine *PolicyEngine) matchesDynamicPatterns(patterns []string, value stri
 // hasUnresolvedVariable reports whether a pattern names a variable the request
 // does not supply.
 func hasUnresolvedVariable(patterns []string, args *PolicyEvaluationArgs) bool {
-	for _, pattern := range patterns {
-		for _, variable := range PolicyVariableRegex.FindAllString(pattern, -1) {
-			if SubstituteVariables(variable, args.Conditions, args.Claims) == variable {
-				return true
-			}
-		}
-	}
-	return false
+	expand := policyVariableLookup(args.Conditions, args.Claims)
+	return slices.ContainsFunc(patterns, func(pattern string) bool { return HasMissingVariable(pattern, expand) })
 }
 
 // evaluateStatement evaluates a single policy statement
@@ -244,6 +238,13 @@ func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *Pol
 			return engine.matchesPatterns(stmt.ResourcePatterns, resource) ||
 				engine.matchesDynamicPatterns(stmt.DynamicResourcePatterns, resource, args)
 		})
+		if !matchedResource && stmt.Statement.Effect == PolicyEffectDeny {
+			matchedResource = slices.ContainsFunc(stmt.MisspeltResources, func(misspelt string) bool {
+				return NamesResource(misspelt, args.Resource, func(pattern, name string) bool {
+					return engine.matchesDynamicPatterns([]string{pattern}, name, args)
+				})
+			})
+		}
 		if !matchedResource {
 			return false
 		}
@@ -255,7 +256,7 @@ func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *Pol
 				engine.matchesDynamicPatterns(stmt.DynamicNotResourcePatterns, resource, args)
 		})
 		if !matchedNotResource && stmt.Statement.Effect == PolicyEffectAllow {
-			matchedNotResource = hasUnresolvedVariable(stmt.DynamicNotResourcePatterns, args)
+			matchedNotResource = stmt.MisspeltNotResource || hasUnresolvedVariable(stmt.DynamicNotResourcePatterns, args)
 		}
 
 		if matchedNotResource {
@@ -281,7 +282,8 @@ func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *Pol
 			return engine.matchesPatterns(stmt.NotPrincipalPatterns, principal) ||
 				engine.matchesDynamicPatterns(stmt.DynamicNotPrincipalPatterns, principal, args)
 		}
-		if args.exceptedIn(stmt.Statement.Effect, matches) {
+		if args.exceptedIn(stmt.Statement.Effect, matches) ||
+			stmt.Statement.Effect == PolicyEffectAllow && hasUnresolvedVariable(stmt.DynamicNotPrincipalPatterns, args) {
 			return false
 		}
 	}
@@ -350,9 +352,8 @@ func SubstituteVariables(pattern string, context map[string][]string, claims map
 // policyVariableLookup returns the function that gives the value of one ${variable}.
 func policyVariableLookup(context map[string][]string, claims map[string]interface{}) func(string) string {
 	return func(match string) string {
-		// match is like "${aws:username}"
-		// extract variable name "aws:username"
-		variable := match[2 : len(match)-1]
+		// match is like "${aws:username}", or "${aws:username, 'nobody'}"
+		variable, fallback := CutVariableDefault(match)
 		if IsEscapedCharacter(variable) {
 			return variable
 		}
@@ -366,7 +367,7 @@ func policyVariableLookup(context map[string][]string, claims map[string]interfa
 		if strings.HasPrefix(variable, "jwt:") {
 			claimName := variable[4:] // Remove "jwt:" prefix
 			if claimValue, ok := claims[claimName]; ok {
-				return claimString(claimValue)
+				return claimVariable(claimValue, match)
 			}
 		}
 
@@ -384,13 +385,23 @@ func policyVariableLookup(context map[string][]string, claims map[string]interfa
 				claimValue, ok = claims[claimName]
 			}
 			if ok {
-				return claimString(claimValue)
+				return claimVariable(claimValue, match)
 			}
 		}
 
-		// Variable not found, leave as-is to avoid unexpected matching
-		return match
+		// Variable not found, leave as-is, which the callers take as no value
+		return fallback
 	}
+}
+
+// claimVariable returns the text of a claim for a variable. A list is no value of one, as in AWS,
+// so the variable stays as it is.
+func claimVariable(claim interface{}, variable string) string {
+	switch claim.(type) {
+	case []string, []interface{}:
+		return variable
+	}
+	return claimString(claim)
 }
 
 // ExtractPrincipalVariables extracts policy variables from a principal ARN
@@ -527,6 +538,14 @@ func WithRequestObjectTags(ctx context.Context, tags map[string]string) context.
 	return context.WithValue(ctx, requestObjectTagsKey{}, tags)
 }
 
+type copiedHeadersKey struct{}
+
+// WithCopiedHeaders makes RequestConditionValues report header as if it was sent, for
+// the settings that a copy takes from its source.
+func WithCopiedHeaders(ctx context.Context, header http.Header) context.Context {
+	return context.WithValue(ctx, copiedHeadersKey{}, header)
+}
+
 type requestVersionIdKey struct{}
 
 // WithRequestVersionId makes RequestVersionId return versionId, for a key that
@@ -615,7 +634,7 @@ func RequestConditionValues(r *http.Request) map[string][]string {
 	values["s3:RequestMethod"] = []string{r.Method}
 
 	// Extract custom headers with s3: prefix for AWS-compatible condition keys
-	used := usedHeaders(r)
+	used := UsedHeaders(r)
 	for key, headerValues := range r.Header {
 		lowerKey := strings.ToLower(key)
 		if strings.HasPrefix(lowerKey, "x-amz-") && used(lowerKey) {
@@ -623,11 +642,20 @@ func RequestConditionValues(r *http.Request) map[string][]string {
 			if (isGrant || lowerKey == "x-amz-acl") && strings.Join(headerValues, "") == "" {
 				continue // sets no ACL
 			}
+			if strings.HasPrefix(lowerKey, "x-amz-server-side-encryption") && strings.Join(headerValues, "") == "" {
+				continue // encrypts nothing
+			}
 			if isGrant {
 				// The same grantees can be written in several ways, on one line or more.
 				headerValues = []string{CanonicalGrants(strings.Join(headerValues, ","))}
 			}
 			values["s3:"+lowerKey] = headerValues
+		}
+	}
+
+	if copied, ok := r.Context().Value(copiedHeadersKey{}).(http.Header); ok {
+		for key, headerValues := range copied {
+			values["s3:"+strings.ToLower(key)] = headerValues
 		}
 	}
 
@@ -799,16 +827,18 @@ func namesObject(r *http.Request) bool {
 	return object != "" && object != "/"
 }
 
-// usedHeaders returns whether the operation that r is for uses an x-amz- header. A
+// UsedHeaders returns whether the operation that r is for uses an x-amz- header. A
 // client can send it with any other one too, where it must not satisfy a policy.
 // Headers that no condition key of S3 is about always count. What the operation is
 // takes a parse of the query, so it is found out once for all headers.
-func usedHeaders(r *http.Request) func(lowerKey string) bool {
+func UsedHeaders(r *http.Request) func(lowerKey string) bool {
 	stores := sync.OnceValue(func() bool { return storesObjectHeaders(r) || writesForMount(r) })
 	takesKey := sync.OnceValue(func() bool { return stores() || uploadsPart(r) })
 	acl := sync.OnceValue(func() bool { return setsACL(r) })
 	creates := sync.OnceValue(func() bool { return createsBucket(r) })
 	copies := sync.OnceValue(func() bool { return copiesObject(r) })
+	// A copy takes these from its source unless told to replace them.
+	replaces := func(directive string) bool { return !copies() || r.Header.Get(directive) == "REPLACE" }
 	return func(lowerKey string) bool {
 		switch {
 		case lowerKey == "x-amz-acl", IsGrantConditionKey("s3:" + lowerKey):
@@ -819,9 +849,12 @@ func usedHeaders(r *http.Request) func(lowerKey string) bool {
 			return copies()
 		case strings.HasPrefix(lowerKey, "x-amz-server-side-encryption-customer-"):
 			return takesKey()
-		case lowerKey == "x-amz-storage-class", lowerKey == "x-amz-tagging", lowerKey == "x-amz-website-redirect-location",
-			strings.HasPrefix(lowerKey, "x-amz-server-side-encryption"), strings.HasPrefix(lowerKey, "x-amz-object-lock-"),
-			strings.HasPrefix(lowerKey, "x-amz-meta-"):
+		case strings.HasPrefix(lowerKey, "x-amz-meta-"):
+			return stores() && replaces(s3_constants.AmzUserMetaDirective)
+		case lowerKey == "x-amz-tagging":
+			return stores() && replaces(s3_constants.AmzObjectTaggingDirective)
+		case lowerKey == "x-amz-storage-class", lowerKey == "x-amz-website-redirect-location",
+			strings.HasPrefix(lowerKey, "x-amz-server-side-encryption"), strings.HasPrefix(lowerKey, "x-amz-object-lock-"):
 			return stores()
 		}
 		return true

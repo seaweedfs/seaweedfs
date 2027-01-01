@@ -159,7 +159,7 @@ type IdentityAccessManagement struct {
 
 	// reloadMu serializes configuration loads and pushes end-to-end (store
 	// snapshot through commit) so an older snapshot cannot overwrite a newer
-	// one
+	// one, nor undo a push that arrived after the store was read
 	reloadMu reloadLock
 
 	// inFlight tracks the authorized requests being served, so a change that
@@ -666,6 +666,9 @@ func (iam *IdentityAccessManagement) reloadRetryLoop() {
 		}
 		for {
 			err := iam.LoadS3ApiConfigurationFromCredentialManager()
+			if err == nil {
+				err = iam.storeStaticPolicies()
+			}
 			if err == nil {
 				break
 			}
@@ -1540,6 +1543,8 @@ func (iam *IdentityAccessManagement) MergeS3ApiConfiguration(config *iam_pb.S3Ap
 func (iam *IdentityAccessManagement) RemoveIdentity(name string) {
 	glog.V(1).Infof("IAM: remove identity %s", name)
 	defer iam.revalidateInFlight()
+	iam.reloadMu.Lock()
+	defer iam.reloadMu.Unlock()
 	iam.m.Lock()
 	defer iam.m.Unlock()
 
@@ -2929,6 +2934,19 @@ func (iam *IdentityAccessManagement) syncRuntimePoliciesToIAMManager(ctx context
 	return manager.SyncRuntimePolicies(ctx, policies, static)
 }
 
+// storeStaticPolicies makes up for a filer that did not answer when the -iam.config file was read.
+func (iam *IdentityAccessManagement) storeStaticPolicies() error {
+	iam.m.RLock()
+	integration := iam.iamIntegration
+	iam.m.RUnlock()
+	if provider, ok := integration.(IAMManagerProvider); ok {
+		if manager := provider.GetIAMManager(); manager != nil {
+			return manager.StoreStaticPolicies(context.Background())
+		}
+	}
+	return nil
+}
+
 // resyncIAMManagerPolicies pushes the current policy set into the advanced IAM
 // manager's engine. SyncRuntimePolicies treats its argument as the full desired
 // state, so callers must not pass snapshots captured earlier: two updates that
@@ -3078,6 +3096,9 @@ func (iam *IdentityAccessManagement) SetIAMIntegration(integration *S3IAMIntegra
 	// covers either startup ordering: if the load won the race the policies are
 	// here to push; if SetIAMIntegration won, the load's own resync runs next.
 	iam.resyncIAMManagerPolicies()
+	if err := iam.storeStaticPolicies(); err != nil {
+		iam.scheduleReload("the policies of the config file are not stored")
+	}
 }
 
 // EnableAuthEnforcement turns on the auth-required mode unconditionally. Use
@@ -3983,6 +4004,8 @@ func (iam *IdentityAccessManagement) reportShadowedPoliciesLocked(stored []*iam_
 
 // PutPolicy adds or updates a policy. One of a config file stays as it is there.
 func (iam *IdentityAccessManagement) PutPolicy(name string, content string) error {
+	iam.reloadMu.Lock()
+	defer iam.reloadMu.Unlock()
 	iam.m.Lock()
 	if iam.staticPolicies[name] != nil {
 		iam.m.Unlock()
@@ -4018,6 +4041,8 @@ func (iam *IdentityAccessManagement) GetPolicy(name string) (*iam_pb.Policy, err
 
 // DeletePolicy removes a policy, unless it is one of a config file.
 func (iam *IdentityAccessManagement) DeletePolicy(name string) error {
+	iam.reloadMu.Lock()
+	defer iam.reloadMu.Unlock()
 	iam.m.Lock()
 	if iam.staticPolicies[name] != nil {
 		iam.m.Unlock()
@@ -4129,6 +4154,8 @@ func (iam *IdentityAccessManagement) RemoveGroup(groupName string) {
 	glog.V(1).Infof("IAM: remove group %s", groupName)
 
 	defer iam.revalidateInFlight()
+	iam.reloadMu.Lock()
+	defer iam.reloadMu.Unlock()
 	iam.m.Lock()
 	defer iam.m.Unlock()
 

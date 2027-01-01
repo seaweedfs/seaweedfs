@@ -66,6 +66,9 @@ func LoadChunkManifest(buffer []byte, isCompressed bool) (*ChunkManifest, error)
 		var err error
 		if buffer, err = util.DecompressData(buffer); err != nil {
 			glog.V(0).Infof("fail to decompress chunk manifest: %v", err)
+			if errors.Is(err, util.ErrOverSizeLimit) {
+				return nil, err
+			}
 		}
 	}
 	cm := ChunkManifest{}
@@ -170,12 +173,22 @@ func (cf *ChunkedFileReader) Seek(offset int64, whence int) (int64, error) {
 }
 
 func (cf *ChunkedFileReader) WriteTo(w io.Writer) (n int64, err error) {
+	// What an open pipe has read ahead is not part of this copy.
+	cf.Close()
+	n, err = cf.writeFrom(w, cf.pos)
+	cf.pos += n
+	return n, err
+}
+
+// writeFrom leaves cf.pos alone: it also runs behind the pipe, ahead of the
+// reader and possibly past a Seek.
+func (cf *ChunkedFileReader) writeFrom(w io.Writer, pos int64) (n int64, err error) {
 	chunkIndex := -1
 	chunkStartOffset := int64(0)
 	for i, ci := range cf.chunkList {
-		if cf.pos >= ci.Offset && cf.pos < ci.Offset+ci.Size {
+		if pos >= ci.Offset && pos < ci.Offset+ci.Size {
 			chunkIndex = i
-			chunkStartOffset = cf.pos - ci.Offset
+			chunkStartOffset = pos - ci.Offset
 			break
 		}
 	}
@@ -185,7 +198,6 @@ func (cf *ChunkedFileReader) WriteTo(w io.Writer) (n int64, err error) {
 	for ; chunkIndex < len(cf.chunkList); chunkIndex++ {
 		wn, e := cf.readChunk(cf.chunkList[chunkIndex], w, chunkStartOffset)
 		n += wn
-		cf.pos += wn
 		if e != nil {
 			return n, e
 		}
@@ -279,7 +291,9 @@ func (cf *ChunkedFileReader) ReadAt(p []byte, off int64) (n int, err error) {
 }
 
 func (cf *ChunkedFileReader) Read(p []byte) (int, error) {
-	return cf.getPipeReader().Read(p)
+	n, err := cf.getPipeReader().Read(p)
+	cf.pos += int64(n)
+	return n, err
 }
 
 func (cf *ChunkedFileReader) Close() (e error) {
@@ -312,9 +326,9 @@ func (cf *ChunkedFileReader) getPipeReader() io.Reader {
 	}
 	cf.closePipe()
 	cf.pr, cf.pw = io.Pipe()
-	go func(pw *io.PipeWriter) {
-		_, e := cf.WriteTo(pw)
+	go func(pw *io.PipeWriter, pos int64) {
+		_, e := cf.writeFrom(pw, pos)
 		pw.CloseWithError(e)
-	}(cf.pw)
+	}(cf.pw, cf.pos)
 	return cf.pr
 }

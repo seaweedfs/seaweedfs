@@ -5,10 +5,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
-
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -78,7 +76,7 @@ func (c *commandS3BucketAllowEmptyFolders) Do(args []string, commandEnv *Command
 	}
 
 	return commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		for attempt := 0; attempt < 5; attempt++ {
+		if !*enable && !*disable {
 			lookupResp, err := client.LookupDirectoryEntry(context.Background(), &filer_pb.LookupDirectoryEntryRequest{
 				Directory: filerBucketsPath,
 				Name:      *bucketName,
@@ -86,45 +84,27 @@ func (c *commandS3BucketAllowEmptyFolders) Do(args []string, commandEnv *Command
 			if err != nil {
 				return fmt.Errorf("lookup bucket %s: %w", *bucketName, err)
 			}
-			entry := lookupResp.Entry
-
-			if !*enable && !*disable {
-				state := "disabled"
-				if strings.EqualFold(strings.TrimSpace(string(entry.Extended[s3_constants.ExtAllowEmptyFolders])), "true") {
-					state = "enabled"
-				}
-				fmt.Fprintf(writer, "Bucket: %s\n", *bucketName)
-				fmt.Fprintf(writer, "Allow empty folders: %s\n", state)
-				return nil
-			}
-
-			expected := filer_pb.SnapshotExtended(entry.Extended, s3_constants.ExtAllowEmptyFolders)
-
-			if entry.Extended == nil {
-				entry.Extended = make(map[string][]byte)
-			}
 			state := "disabled"
-			if *enable {
-				entry.Extended[s3_constants.ExtAllowEmptyFolders] = []byte("true")
+			if strings.EqualFold(strings.TrimSpace(string(lookupResp.Entry.Extended[s3_constants.ExtAllowEmptyFolders])), "true") {
 				state = "enabled"
-			} else {
-				entry.Extended[s3_constants.ExtAllowEmptyFolders] = []byte("false")
 			}
-
-			if _, err := client.UpdateEntry(context.Background(), &filer_pb.UpdateEntryRequest{
-				Directory:        filerBucketsPath,
-				Entry:            entry,
-				ExpectedExtended: expected,
-			}); err != nil {
-				if status.Code(err) == codes.FailedPrecondition {
-					continue
-				}
-				return fmt.Errorf("failed to update bucket: %w", err)
-			}
-
-			fmt.Fprintf(writer, "Bucket %s allow empty folders %s\n", *bucketName, state)
+			fmt.Fprintf(writer, "Bucket: %s\n", *bucketName)
+			fmt.Fprintf(writer, "Allow empty folders: %s\n", state)
 			return nil
 		}
-		return fmt.Errorf("bucket %s changed concurrently; please retry", *bucketName)
+
+		if err := filer_pb.MutateEntry(context.Background(), client, filerBucketsPath, *bucketName, func(entry *filer_pb.Entry) error {
+			entry.Extended[s3_constants.ExtAllowEmptyFolders] = []byte(strconv.FormatBool(*enable))
+			return nil
+		}); err != nil {
+			return fmt.Errorf("failed to update bucket: %w", err)
+		}
+
+		state := "disabled"
+		if *enable {
+			state = "enabled"
+		}
+		fmt.Fprintf(writer, "Bucket %s allow empty folders %s\n", *bucketName, state)
+		return nil
 	})
 }

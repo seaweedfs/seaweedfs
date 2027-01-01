@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
 
 const (
@@ -184,6 +185,13 @@ func ValidateMetadataLocation(format, metadataLocation, bucketName, namespace st
 	if err != nil {
 		return err
 	}
+	if len(tablePath) > s3_constants.MaxS3ObjectKeyLength {
+		return fmt.Errorf("metadata location must not be longer than %d bytes", s3_constants.MaxS3ObjectKeyLength)
+	}
+	return validateLocationInNamespace(format, metadataLocation, tablePath, bucketName, namespace)
+}
+
+func validateLocationInNamespace(format, metadataLocation, tablePath, bucketName, namespace string) error {
 	if !strings.HasPrefix(tablePath, namespace+"/") {
 		return fmt.Errorf("metadata location must be within namespace %s", namespace)
 	}
@@ -209,7 +217,8 @@ func validateUpdatedMetadataLocation(metadataLocation, bucketName, namespace, re
 		return nil
 	}
 	// A malformed location is refused whatever directory it cleans up to.
-	if _, shapeErr := validateMetadataLocationShape(metadataLocation, bucketName); shapeErr != nil {
+	tablePath, shapeErr := validateMetadataLocationShape(metadataLocation, bucketName)
+	if shapeErr != nil {
 		return shapeErr
 	}
 	// The directory the location itself names, with no fallback: CatalogRecordRoot
@@ -219,6 +228,10 @@ func validateUpdatedMetadataLocation(metadataLocation, bucketName, namespace, re
 	dir := TableDataDir(current.Format, metadataLocation)
 	if !strings.HasPrefix(dir, GetTableBucketPath(bucketName)+"/") || dir != current.root(bucketName, recordPath) {
 		return err
+	}
+	// A record from before the length limit keeps its directory in the namespace.
+	if validateLocationInNamespace(current.Format, metadataLocation, tablePath, bucketName, namespace) == nil {
+		return nil
 	}
 	if shared, sharedErr := rootShared(dir); sharedErr != nil {
 		return sharedErr
