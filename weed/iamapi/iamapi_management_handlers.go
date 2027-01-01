@@ -1638,11 +1638,12 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 	}
 	values := r.PostForm
 	if iama.iam != nil {
-		switch r.Form.Get("Action") {
+		action := r.Form.Get("Action") // it can be in the URL, too
+		switch action {
 		case "CreateAccessKey", "DeleteAccessKey", "UpdateAccessKey":
 			iama.handleImplicitUsername(r, values)
 		}
-		if err := s3api.StaticUserError(iama.iam.GetCredentialManager(), values); err != nil {
+		if err := s3api.StaticUserError(iama.iam.GetCredentialManager(), action, values); err != nil {
 			writeIamErrorResponse(w, r, reqID, &IamError{Code: iam.ErrCodeUnmodifiableEntityException, Error: err})
 			return
 		}

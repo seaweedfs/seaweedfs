@@ -741,13 +741,19 @@ func TestIamApiRefusesToChangeStaticUsers(t *testing.T) {
 		{"Action": {"DeleteAccessKey"}, "UserName": {"static"}, "AccessKeyId": {"AKSTATIC"}},
 		{"Action": {"PutUserPolicy"}, "UserName": {"static"}, "PolicyName": {"p"}, "PolicyDocument": {targetedTestPolicy}},
 	} {
-		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form.Encode()))
-		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		req = req.WithContext(s3_constants.SetIdentityNameInContext(req.Context(), "static"))
-		rr := httptest.NewRecorder()
-		srv.DoActions(rr, req)
-		assert.Equal(t, http.StatusBadRequest, rr.Code, form.Get("Action"))
-		assert.Contains(t, rr.Body.String(), iam.ErrCodeUnmodifiableEntityException)
+		action := form.Get("Action")
+		for _, target := range []string{"/", "/?Action=" + action} {
+			if target != "/" {
+				form.Del("Action")
+			}
+			req := httptest.NewRequest(http.MethodPost, target, strings.NewReader(form.Encode()))
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			req = req.WithContext(s3_constants.SetIdentityNameInContext(req.Context(), "static"))
+			rr := httptest.NewRecorder()
+			srv.DoActions(rr, req)
+			assert.Equal(t, http.StatusBadRequest, rr.Code, "%s %s", target, action)
+			assert.Contains(t, rr.Body.String(), iam.ErrCodeUnmodifiableEntityException)
+		}
 	}
 	assert.Zero(t, counter.putCalled)
 }

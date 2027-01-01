@@ -81,9 +81,9 @@ func (e *EmbeddedIamApi) canPersistIdentity(skipPersist bool, userName string) b
 // file, or one of the environment. The server reads such a user from there alone, so a change of
 // the store would be answered with success and have no effect: a key that was deleted or
 // deactivated went on working, and a new one never did. What the user gets from a group applies.
-func StaticUserError(cm *credential.CredentialManager, values url.Values) error {
+func StaticUserError(cm *credential.CredentialManager, action string, values url.Values) error {
 	userName := ""
-	switch values.Get("Action") {
+	switch action {
 	case "CreateAccessKey", "DeleteAccessKey", "UpdateAccessKey", "PutUserPolicy", "AttachUserPolicy",
 		"TagUser", "UntagUser", "SetUserStatus", "DeleteUser":
 		userName = values.Get("UserName")
@@ -3359,7 +3359,7 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 		}
 	}
 
-	if err := StaticUserError(e.credentialManager, values); err != nil {
+	if err := StaticUserError(e.credentialManager, action, values); err != nil {
 		return nil, &iamError{Code: iam.ErrCodeUnmodifiableEntityException, Error: err}
 	}
 
