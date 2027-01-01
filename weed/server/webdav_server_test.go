@@ -2104,6 +2104,8 @@ func TestGetSandboxesStoredPages(t *testing.T) {
 		{"list.pdf", "application/pdf, text/html", "sandbox"},
 		{"doc.pdf", "", ""},
 		{"doc", "application/pdf", ""},
+		{"scan", "Application/PDF; charset=binary", ""},
+		{"lists.pdf", "application/pdf; a=b, text/html", "sandbox"},
 	} {
 		name := "/buckets/b/" + tc.name
 		entries[name] = &filer_pb.Entry{Name: tc.name, Content: []byte("<p>x</p>"), Attributes: &filer_pb.FuseAttributes{

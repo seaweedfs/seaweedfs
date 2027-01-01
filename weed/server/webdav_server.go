@@ -450,7 +450,7 @@ func (f contentTypeFS) OpenFile(ctx context.Context, name string, flag int, perm
 		f.header.Set("X-Content-Type-Options", "nosniff")
 		// A browser runs no script of a stored page. A PDF cannot script the
 		// page, so its viewer gets no sandbox.
-		if contentType != "application/pdf" {
+		if mediaType, _, err := mime.ParseMediaType(contentType); err != nil || mediaType != "application/pdf" {
 			f.header.Set("Content-Security-Policy", "sandbox")
 		}
 	}
