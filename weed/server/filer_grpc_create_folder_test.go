@@ -103,6 +103,24 @@ func TestTransactionMutationsShareTheCleanFolder(t *testing.T) {
 		}})
 		require.NoError(t, err)
 		require.Empty(t, resp.Error)
+
+		// So do its conditions.
+		ifAbsent := &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_NOT_EXISTS}}}
+		put := func(key string) *filer_pb.ObjectMutation {
+			return &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_PUT, Directory: key, Entry: &filer_pb.Entry{Name: "kept", Attributes: raceFileAttributes(), Content: []byte("text")}}
+		}
+		guarded := put(folder)
+		guarded.Condition, guarded.ConditionKey = ifAbsent, folder+"/kept"
+		for i, req := range []*filer_pb.ObjectTransactionRequest{
+			{LockKey: folder + "/kept", Mutations: []*filer_pb.ObjectMutation{put(folder)}},
+			{LockKey: folder + "/kept", Condition: ifAbsent, Mutations: []*filer_pb.ObjectMutation{put(folder)}},
+			{LockKey: r.dir + "/sub/kept", Condition: ifAbsent, ConditionKey: folder + "/kept", Mutations: []*filer_pb.ObjectMutation{put(folder)}},
+			{LockKey: r.dir + "/sub/kept", Mutations: []*filer_pb.ObjectMutation{guarded}},
+		} {
+			resp, err := client.ObjectTransaction(ctx, req)
+			require.NoError(t, err)
+			require.Equal(t, i > 0, resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED, "%d: %v", i, resp)
+		}
 		_, err = filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: r.dir + "/sub", Name: "new"})
 		return err
 	})
