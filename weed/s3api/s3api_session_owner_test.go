@@ -25,7 +25,7 @@ import (
 
 // A policy that names a role is for the sessions of the role, and one that names a user
 // for the session that the user assumes for itself. There are a role and a user "app"
-// here, whose sessions have the same principal, a role with the name that claim-based
+// here, a role with the name that claim-based
 // sessions have in their ARN, and one that is stored with an ARN of another account.
 func TestPoliciesAreForTheSessionsOfWhomTheyName(t *testing.T) {
 	for _, roleArn := range []string{"arn:aws:iam:::role/app", "arn:aws:iam:::role/sts-claim-based", "arn:aws:iam::123456789012:role/app"} {
@@ -41,7 +41,8 @@ func testPoliciesAreForTheSessionsOfWhomTheyName(t *testing.T, appRole string) {
 		Effect: "Allow", Action: []string{"s3:*", "sts:AssumeRole"}, Resource: []string{"*"},
 	}}}))
 	const appUser, devUser = "arn:aws:iam::" + defaultAccountID + ":user/app", "arn:aws:iam::" + defaultAccountID + ":user/dev"
-	for name, trusted := range map[string]string{roleName: devUser, "trusts-role": appRole, "trusts-user": appUser} {
+	roleSession := "arn:aws:sts::" + defaultAccountID + ":assumed-role/" + roleName + "/session"
+	for name, trusted := range map[string]string{roleName: devUser, "trusts-role": appRole, "trusts-user": appUser, "trusts-session": roleSession} {
 		storedArn := ""
 		if name == roleName {
 			storedArn = appRole
@@ -77,7 +78,7 @@ func testPoliciesAreForTheSessionsOfWhomTheyName(t *testing.T, appRole string) {
 		var resp AssumeRoleResponse
 		if rec.Code == http.StatusOK {
 			require.NoError(t, xml.Unmarshal(rec.Body.Bytes(), &resp))
-			require.Regexp(t, `:assumed-role/[a-z-]+/session$`, resp.Result.AssumedRoleUser.Arn)
+			require.Regexp(t, `:assumed-role/(user~)?[a-z-]+/session$`, resp.Result.AssumedRoleUser.Arn)
 		}
 		return rec.Code, resp.Result.Credentials
 	}
@@ -110,6 +111,8 @@ func testPoliciesAreForTheSessionsOfWhomTheyName(t *testing.T, appRole string) {
 		appRole:                          isRole,
 		"arn:aws:iam:::role/" + roleName: isRole,
 		"arn:aws:iam::" + defaultAccountID + ":role/" + roleName: isRole,
+		roleSession: isRole,
+		"arn:aws:sts::" + defaultAccountID + ":assumed-role/user~app/session": {"session of user app": true},
 		appUser:                    isUser,
 		"arn:aws:iam:::role/other": nil,
 		"arn:aws:iam::999999999999:role/" + roleName: nil,
@@ -126,7 +129,7 @@ func testPoliciesAreForTheSessionsOfWhomTheyName(t *testing.T, appRole string) {
 	}
 	require.NoError(t, iam.policyEngine.engine.DeleteBucketPolicy("bucket"))
 
-	for role, trusts := range map[string]map[string]bool{"arn:aws:iam:::role/trusts-role": isRole, "arn:aws:iam:::role/trusts-user": isUser} {
+	for role, trusts := range map[string]map[string]bool{"arn:aws:iam:::role/trusts-role": isRole, "arn:aws:iam:::role/trusts-session": isRole, "arn:aws:iam:::role/trusts-user": isUser} {
 		for name, caller := range callers {
 			code, _ := assume(caller, role)
 			assert.Equal(t, trusts[name], code == http.StatusOK, "%s assumes %s: %d", name, role, code)

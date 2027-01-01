@@ -1112,8 +1112,10 @@ func (h *STSHandlers) prepareSTSCredentials(ctx context.Context, roleArn, princi
 	// Extract role name from ARN for proper response formatting
 	roleName := utils.ExtractRoleNameFromPrincipal(roleArn)
 	if roleName == "" {
-		// Try to extract user name if it's a user ARN (for "User Context" assumption)
-		roleName = utils.ExtractUserNameFromPrincipal(roleArn)
+		// A session that a user assumes for itself
+		if userName := utils.ExtractUserNameFromPrincipal(roleArn); userName != "" {
+			roleName = sts.UserSessionRoleName(userName)
+		}
 	}
 
 	if roleName == "" {

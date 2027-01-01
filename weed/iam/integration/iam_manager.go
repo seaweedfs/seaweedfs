@@ -1322,6 +1322,9 @@ func PrepareRoleDefinition(roleName string, roleDef *RoleDefinition) error {
 	if roleDef == nil {
 		return fmt.Errorf("role definition cannot be nil")
 	}
+	if prefix := sts.UserSessionRoleName(""); strings.HasPrefix(roleName, prefix) {
+		return fmt.Errorf("role names that begin with %s are for the sessions of users", prefix)
+	}
 	if roleDef.RoleName == "" {
 		roleDef.RoleName = roleName
 	}
