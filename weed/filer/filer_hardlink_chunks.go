@@ -81,11 +81,17 @@ func (f *Filer) takeDirectoryOffLink(ctx context.Context, entry *Entry) error {
 			if err = shared.DecodeAttributesAndChunks(value); err != nil {
 				return err
 			}
-			own, err := withoutChunksOf(ctx, f.MasterClient.GetLookupFileIdFunction(), f.MasterClient, shared.GetChunks(), entry.GetChunks())
+			// The chunks can be listed in a manifest that only this entry has.
+			data, manifests, err := ResolveChunkManifest(ctx, f.MasterClient.GetLookupFileIdFunction(), entry.GetChunks(), 0, math.MaxInt64, f.MasterClient, false)
+			if err != nil {
+				return fmt.Errorf("read the chunks of %s: %w", entry.FullPath, err)
+			}
+			all := append(data, manifests...)
+			own, err := withoutChunksOf(ctx, f.MasterClient.GetLookupFileIdFunction(), f.MasterClient, shared.GetChunks(), all)
 			if err != nil {
 				return fmt.Errorf("compare %s with hard link %x: %w", entry.FullPath, entry.HardLinkId, err)
 			}
-			if len(own) < len(entry.GetChunks()) {
+			if len(own) < len(all) {
 				return fmt.Errorf("directory %s has chunks of the hard-linked file %x", entry.FullPath, entry.HardLinkId)
 			}
 		}

@@ -94,6 +94,26 @@ func TestObjectOnADirectoryIsNoNameOfALinkedFile(t *testing.T) {
 	}
 }
 
+// The file's chunks can be folded into a manifest of the directory's own.
+func TestObjectOnADirectoryHasNoManifestOfALinkedFilesChunks(t *testing.T) {
+	for _, tc := range []struct {
+		listed  string
+		refused bool
+	}{{linkedChunk, true}, {"3,0d04", false}} {
+		f, store := linkCountingFiler(t)
+		reading, master := newManifestDeletionFiler(t, []*filer_pb.FileChunk{{FileId: tc.listed, Size: 4}})
+		master.available.Store(true)
+		f.MasterClient = reading.MasterClient
+		id := linkedFile(t, store, "/d/a", "/d/b")
+		entry := linkedFolder(id, "/d/k", 2, "9,0e05")
+		entry.Chunks[0].IsChunkManifest = true
+		require.NoError(t, store.InsertEntry(context.Background(), folderEntry("/d/k")))
+
+		require.Equal(t, tc.refused, putEntry(f, entry) != nil, tc.listed)
+		require.Equal(t, tc.refused, len(store.getEntry("/d/k").GetChunks()) == 0)
+	}
+}
+
 // A linked file stays a file, and one of its names, when a key below it is written.
 func TestKeyBelowALinkedFileLeavesItLinked(t *testing.T) {
 	f, store := linkCountingFiler(t)
