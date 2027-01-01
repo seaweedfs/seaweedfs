@@ -167,7 +167,12 @@ func (vs *VolumeServer) fetchEcIndexFromPeers(peers []pb.ServerAddress, m storag
 			if err := os.Rename(stagedEcx, ecxPath); err != nil {
 				return err
 			}
-			return syncCopiedDirs(dataBaseFileName, idxBaseFileName)
+			// The index is in place. Without the sync it can be gone after a power
+			// loss, and is fetched again then.
+			if err := syncCopiedDirs(dataBaseFileName, idxBaseFileName); err != nil {
+				glog.Warningf("ec volume %d: sync the fetched .ecx: %v", m.VolumeId, err)
+			}
+			return nil
 		})
 		if err != nil {
 			glog.V(1).Infof("ec volume %d: fetch missing .ecx from %s failed: %v", m.VolumeId, peer, err)
