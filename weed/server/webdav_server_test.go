@@ -2092,6 +2092,38 @@ func TestGetContentTypeMatchesPropfind(t *testing.T) {
 	}
 }
 
+// A browser shows a stored file as it is typed, but runs no script in it.
+func TestGetSandboxesStoredPages(t *testing.T) {
+	entries := make(map[string]*filer_pb.Entry)
+	policies := make(map[string]string)
+	for _, tc := range []struct{ name, mimeType, policy string }{
+		{"page.html", "", "sandbox"},
+		{"page.pdf", "text/html", "sandbox"},
+		{"image.svg", "image/svg+xml", "sandbox"},
+		{"blob", "", "sandbox"},
+		{"list.pdf", "application/pdf, text/html", "sandbox"},
+		{"doc.pdf", "", ""},
+		{"doc", "application/pdf", ""},
+	} {
+		name := "/buckets/b/" + tc.name
+		entries[name] = &filer_pb.Entry{Name: tc.name, Content: []byte("<p>x</p>"), Attributes: &filer_pb.FuseAttributes{
+			FileMode: 0644, FileSize: 8, Mime: tc.mimeType,
+		}}
+		policies[name] = tc.policy
+	}
+	fs, _ := newWebDavLockFS(t, entries)
+	h := copyMoveGuardHandler{fs: fs, next: &webdav.Handler{FileSystem: fs, LockSystem: webdav.NewMemLS()}}
+	for name, policy := range policies {
+		for _, method := range []string{"GET", "HEAD", "POST"} {
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, httptest.NewRequest(method, name, nil))
+			assert.Equal(t, http.StatusOK, w.Code, "%s %s", method, name)
+			assert.Equal(t, policy, w.Header().Get("Content-Security-Policy"), "%s %s", method, name)
+			assert.Equal(t, "nosniff", w.Header().Get("X-Content-Type-Options"), "%s %s", method, name)
+		}
+	}
+}
+
 type afterOpenFS struct {
 	webdav.FileSystem
 	afterOpen func()
