@@ -189,8 +189,13 @@ func (vcd *volumeCheckDisk) checkWritableVolumes(volumeReplicas map[uint32][]*Vo
 			return int(b.info.FileCount - a.info.FileCount)
 		})
 		// What a replica gets from a later one has not reached those checked before
-		// it: go over all of them again when something changed.
-		for pass := 1; pass < len(writableReplicas); pass++ {
+		// it: go over all of them again when something changed. The first pass may
+		// have skipped pairs, so that takes up to one pass for each replica.
+		passes := len(writableReplicas)
+		if passes == 2 {
+			passes = 1 // a single pair is already synced until nothing changes
+		}
+		for pass := 1; pass <= passes; pass++ {
 			if modified := vcd.syncWritableReplicas(slices.Clone(writableReplicas), pass == 1); !modified {
 				break
 			}
