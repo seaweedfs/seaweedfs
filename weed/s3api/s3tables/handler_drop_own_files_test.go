@@ -91,6 +91,18 @@ func recordAt(t *testing.T, name, dir, entryType string) map[string][]byte {
 	return map[string][]byte{ExtendedKeyMetadata: meta, ExtendedKeyEntryType: []byte(entryType)}
 }
 
+// inAssignedDirectory makes a record of ns one whose directory the catalog picked.
+func inAssignedDirectory(t *testing.T, record map[string][]byte, dir string) map[string][]byte {
+	t.Helper()
+	var meta tableMetadataInternal
+	require.NoError(t, json.Unmarshal(record[ExtendedKeyMetadata], &meta))
+	meta.WarehouseLocation = renameLocation("ns/" + dir)
+	data, err := json.Marshal(meta)
+	require.NoError(t, err)
+	record[ExtendedKeyMetadata] = data
+	return record
+}
+
 // putMetadataFile writes the metadata file of a record that keeps its files in
 // dir, with the directories above it.
 func putMetadataFile(fs *s3tablestest.MemFiler, dir string) {
@@ -109,6 +121,7 @@ func TestOverlappingDropsKeepTheNextOwnersFiles(t *testing.T) {
 	for _, tc := range []struct{ kind, root, token string }{
 		{"Table", "data-1", ""}, {"Table", "data-1", "tok-old"}, {"Table", "old", ""}, {"Table", "old", "tok-old"},
 		{"View", "data-1", ""}, {"View", "old", ""}, {"View", "old", "tok-old"},
+		{"View", "assigned-1", ""}, {"View", "assigned-1", "tok-old"},
 	} {
 		t.Run(fmt.Sprintf("%s in %s token=%s", tc.kind, tc.root, tc.token), func(t *testing.T) {
 			root := path.Join(nsPath, tc.root)
@@ -122,7 +135,11 @@ func TestOverlappingDropsKeepTheNextOwnersFiles(t *testing.T) {
 			atEveryStep(t, func(t *testing.T) (*s3tablestest.MemFiler, *Manager) {
 				fs, m := startRenameManager(t)
 				registered = false
-				fs.Put(nsPath, "old", recordAt(t, "old", tc.root, map[string]string{"Table": EntryTypeTable, "View": EntryTypeView}[tc.kind]))
+				record := recordAt(t, "old", tc.root, map[string]string{"Table": EntryTypeTable, "View": EntryTypeView}[tc.kind])
+				if tc.root == "assigned-1" {
+					record = inAssignedDirectory(t, record, tc.root)
+				}
+				fs.Put(nsPath, "old", record)
 				putMetadataFile(fs, root)
 				return fs, m
 			}, "Delete"+tc.kind, drop(tc.token), func(t *testing.T, fs *s3tablestest.MemFiler, m *Manager) {
