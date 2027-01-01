@@ -49,19 +49,26 @@ func TestANewPrimaryGetsABootGraceToTakeOver(t *testing.T) {
 				}
 				return done
 			}
-			start := time.Now()
 			primaryNotReady("r1", "r2", 2)
 			tick(readySlot("r2-a"))
 			expectFailoverToR2(t, h, "a primary that answers not ready")
 
+			moved := h.Publisher().ReassignedAt("vol-rf3", "r2", 2)
+
 			p := primaryNotReady("r2", "r1", 3)
 			done := tick(tc.r2)
-			switch out := h.ctrl.LastOutcome("vol-rf3"); {
-			case !tc.r2.eligible && len(p.survivors) == 0:
-				t.Fatal("a new primary that reports a fault was kept")
-			case tc.r2.eligible && time.Since(start) < grace && (done.PublishedAsks > 1 || strings.Contains(out, "Reassign")): // the snapshot counts as one
+			if !tc.r2.eligible { // replaced by this tick, with no other one
+				waitAuthorityReplica(t, h.Publisher(), "vol-rf3", "r1")
+				return
+			}
+			out := h.ctrl.LastOutcome("vol-rf3")
+			if late := time.Since(moved); late >= grace {
+				t.Fatalf("no tick within the boot grace of %s: the first one ended %s after the move", grace, late)
+			}
+			if done.PublishedAsks > 1 || strings.Contains(out, "Reassign") { // the snapshot counts as one
 				t.Fatalf("a new primary that is not ready yet: %d asks, the controller %s; want it kept", done.PublishedAsks, out)
-			case tc.r2.eligible && time.Since(start) < grace && len(p.survivors) != 0:
+			}
+			if len(p.survivors) != 0 {
 				t.Fatalf("a new primary that is not ready yet was fenced from %v", p.survivors)
 			}
 			ctx, cancel := waits.Deadline(t, context.Background(), 10*time.Second)
@@ -75,8 +82,8 @@ func TestANewPrimaryGetsABootGraceToTakeOver(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if took := time.Since(start); tc.r2.eligible && took < grace {
-				t.Fatalf("the new primary was replaced within %s; want it kept for its boot grace, %s", took.Round(time.Millisecond), grace)
+			if took := h.Publisher().ReassignedAt("vol-rf3", "r1", 3).Sub(moved); took < grace {
+				t.Fatalf("the new primary was replaced within %s; want it kept for its boot grace, %s", took, grace)
 			}
 		})
 	}
