@@ -100,6 +100,28 @@ func EnsurePrivateDir(dir string) error {
 	return nil
 }
 
+// HistoryFile returns where an interactive shell keeps its history: in a private
+// directory of this user below the temp directory, as commands can hold keys. A
+// history this user has in the temp directory itself, its earlier place, is moved.
+func HistoryFile(name string) (string, error) {
+	dir := "weed-history"
+	if uid := os.Getuid(); uid >= 0 {
+		dir = fmt.Sprintf("%s-%d", dir, uid)
+	}
+	dir = filepath.Join(os.TempDir(), dir)
+	if err := EnsurePrivateDir(dir); err != nil {
+		return "", err
+	}
+	file, earlier := filepath.Join(dir, name), filepath.Join(os.TempDir(), name)
+	if fi, err := os.Lstat(earlier); err == nil && fi.Mode().IsRegular() &&
+		(runtime.GOOS == "windows" || DirOwnedBySelf(fi)) && !FileExists(file) {
+		if err := os.Rename(earlier, file); err != nil {
+			glog.V(1).Infof("move history: %v", err)
+		}
+	}
+	return file, nil
+}
+
 func FileExists(filename string) bool {
 
 	_, err := os.Stat(filename)

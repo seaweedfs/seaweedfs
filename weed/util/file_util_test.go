@@ -156,3 +156,26 @@ func TestEnsurePrivateDir(t *testing.T) {
 		}
 	}
 }
+
+func TestHistoryFileMovesEarlierHistory(t *testing.T) {
+	temp := t.TempDir()
+	t.Setenv("TMPDIR", temp)
+	t.Setenv("TMP", temp)
+	earlier := filepath.Join(temp, "weed-shell")
+	if err := os.WriteFile(earlier, []byte("volume.list\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	file, err := HistoryFile("weed-shell")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(file); err != nil || string(data) != "volume.list\n" {
+		t.Fatalf("history %q, error %v", data, err)
+	}
+	if _, err := os.Lstat(earlier); !os.IsNotExist(err) {
+		t.Fatalf("the earlier history is still there: %v", err)
+	}
+	if again, err := HistoryFile("weed-shell"); err != nil || again != file {
+		t.Fatalf("history file %s, then %s, error %v", file, again, err)
+	}
+}
