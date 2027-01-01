@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -115,6 +116,8 @@ func (h *FileBrowserHandlers) DeleteFile(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	buckets := h.adminServer.BucketFolders(r.Context(), request.Path)
+
 	// Delete file via filer
 	err := h.adminServer.WithFilerClient(func(client filer_pb.SeaweedFilerClient) error {
 		return filer_pb.DoRemove(context.Background(), client, path.Dir(request.Path), path.Base(request.Path), true, true, false, false, nil)
@@ -125,8 +128,8 @@ func (h *FileBrowserHandlers) DeleteFile(w http.ResponseWriter, r *http.Request)
 	}
 
 	response := map[string]interface{}{"message": "File deleted successfully"}
-	if buckets := h.adminServer.DeletedBucketFolders(r.Context(), request.Path); len(buckets) > 0 {
-		response["buckets"] = buckets
+	if deleted := h.adminServer.DeletedBucketFolders(r.Context(), slices.Collect(maps.Values(buckets))...); len(deleted) > 0 {
+		response["buckets"] = deleted
 	}
 	writeJSON(w, http.StatusOK, response)
 }
@@ -154,7 +157,9 @@ func (h *FileBrowserHandlers) DeleteMultipleFiles(w http.ResponseWriter, r *http
 		}
 	}
 
-	var deleted []string
+	buckets := h.adminServer.BucketFolders(r.Context(), request.Paths...)
+	var deletedCount int
+	var deletedBuckets []string
 	var failedCount int
 	var errors []string
 
@@ -168,12 +173,14 @@ func (h *FileBrowserHandlers) DeleteMultipleFiles(w http.ResponseWriter, r *http
 			failedCount++
 			errors = append(errors, fmt.Sprintf("%s: %v", p, err))
 		} else {
-			deleted = append(deleted, p)
+			deletedCount++
+			if bucket, ok := buckets[p]; ok {
+				deletedBuckets = append(deletedBuckets, bucket)
+			}
 		}
 	}
 
 	// Prepare response
-	deletedCount := len(deleted)
 	response := map[string]interface{}{
 		"deleted": deletedCount,
 		"failed":  failedCount,
@@ -185,8 +192,8 @@ func (h *FileBrowserHandlers) DeleteMultipleFiles(w http.ResponseWriter, r *http
 	}
 
 	if deletedCount > 0 {
-		if buckets := h.adminServer.DeletedBucketFolders(r.Context(), deleted...); len(buckets) > 0 {
-			response["buckets"] = buckets
+		if deleted := h.adminServer.DeletedBucketFolders(r.Context(), deletedBuckets...); len(deleted) > 0 {
+			response["buckets"] = deleted
 		}
 		if failedCount == 0 {
 			response["message"] = fmt.Sprintf("Successfully deleted %d item(s)", deletedCount)

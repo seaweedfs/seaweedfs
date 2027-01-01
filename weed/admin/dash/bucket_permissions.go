@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"path"
 	"slices"
+	"strings"
 
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/credential"
@@ -64,24 +65,47 @@ func (s *AdminServer) usersOfDeletedBuckets(ctx context.Context, bucketNames ...
 	return deleted
 }
 
-// DeletedBucketFolders returns the buckets among deleted paths that users still
-// have permissions for, or may have if the users cannot be read.
-func (s *AdminServer) DeletedBucketFolders(ctx context.Context, paths ...string) []DeletedBucket {
+// BucketFolders returns the names of the buckets among paths, by path.
+func (s *AdminServer) BucketFolders(ctx context.Context, paths ...string) map[string]string {
 	filerConfig, err := s.getFilerConfig()
 	if err != nil {
-		glog.Warningf("look for buckets in the deleted paths: %v", err)
+		glog.Warningf("look for buckets in the paths to delete: %v", err)
 	}
-	var bucketNames []string
-	for _, p := range paths {
-		dir, name := path.Dir(p), path.Base(p)
-		if (dir == path.Clean(filerConfig.BucketsPath) || dir == s3tables.TablesPath) && !slices.Contains(bucketNames, name) {
-			bucketNames = append(bucketNames, name)
+	bucketsPath := path.Clean(filerConfig.BucketsPath)
+	buckets := make(map[string]string)
+	err = s.WithFilerClient(func(client filer_pb.SeaweedFilerClient) error {
+		for _, p := range paths {
+			dir, name := path.Dir(p), path.Base(p)
+			if dir != bucketsPath && dir != s3tables.TablesPath || strings.HasPrefix(name, ".") {
+				continue
+			}
+			resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
+			if errors.Is(err, filer_pb.ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("look up %s: %w", p, err)
+			}
+			if resp.Entry.IsDirectory && (dir == bucketsPath || s3tables.IsTableBucketEntry(resp.Entry)) {
+				buckets[p] = name
+			}
 		}
+		return nil
+	})
+	if err != nil {
+		glog.Warningf("look for buckets in the paths to delete: %v", err)
 	}
+	return buckets
+}
+
+// DeletedBucketFolders returns the deleted buckets that users still have
+// permissions for, or may have if the users cannot be read.
+func (s *AdminServer) DeletedBucketFolders(ctx context.Context, bucketNames ...string) []DeletedBucket {
 	if len(bucketNames) == 0 {
 		return nil
 	}
-	return slices.DeleteFunc(s.usersOfDeletedBuckets(ctx, bucketNames...), func(bucket DeletedBucket) bool {
+	slices.Sort(bucketNames)
+	return slices.DeleteFunc(s.usersOfDeletedBuckets(ctx, slices.Compact(bucketNames)...), func(bucket DeletedBucket) bool {
 		return len(bucket.Users) == 0 && bucket.Warning == ""
 	})
 }
