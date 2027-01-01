@@ -508,6 +508,33 @@ func TestPeriodicFlushKeepsThePeersRecord(t *testing.T) {
 	}
 }
 
+// A record is unpublished only if neither the base nor the stored file has it: a periodic
+// flush may have stored it, its answer lost.
+func TestUnpublishedBelow(t *testing.T) {
+	chunk := func(fid string, offset int64) *filer_pb.FileChunk {
+		return &filer_pb.FileChunk{FileId: fid, Offset: offset, Size: 10}
+	}
+	file := func(chunks ...*filer_pb.FileChunk) *filer_pb.Entry {
+		return &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{FileSize: uint64(10 * len(chunks))}, Chunks: chunks}
+	}
+	first, own, later, peer := chunk("1,01637037d6", 0), chunk("2,01637037d6", 10), chunk("3,01637037d6", 20), chunk("4,01637037d6", 10)
+	base := file(first)
+	for name, tc := range map[string]struct {
+		entry, stored *filer_pb.Entry
+		want          bool
+	}{
+		"at the end":                 {file(first, own), base, false},
+		"over a peer's":              {file(first, own), file(first, peer), true},
+		"stored already":             {file(first, own), file(first, own), false},
+		"stored already, and more":   {file(first, own, later), file(first, own), false},
+		"stored, then a peer's over": {file(first, own, later), file(first, own, chunk("4,01637037d6", 20)), true},
+	} {
+		if got := unpublishedBelow(tc.entry, base, tc.stored); got != tc.want {
+			t.Errorf("%s: %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
 // Without another client's records the periodic flush publishes an append as before.
 func TestPeriodicFlushPublishesAnAppendAtTheEnd(t *testing.T) {
 	wfs := newInvalidateTestWFS(t)

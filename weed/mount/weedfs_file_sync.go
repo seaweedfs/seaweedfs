@@ -985,13 +985,13 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 			guard = &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: stored}
 			continue
 		}
-		if publication.appends && fh.unpublishedBelow(base, filer.FileSize(stored)) {
-			return resp, nil, err // the next close or fsync has the filer append it
-		}
 		mark := fh.markSince(base)
 		// The flush's own fold is no change of content: merge the chunks. A
 		// retried request may have stored it already.
 		unfoldedLocal := fold.unfold(local)
+		if publication.appends && unpublishedBelow(unfoldedLocal, base, fold.unfold(stored)) {
+			return resp, nil, err // the next close or fsync has the filer append it
+		}
 		if mark.rewrote && mark.storedRewrite(fold.unfold(stored), fold.unfold(sent)) {
 			// Not a peer's change, which the rewrite must not go over, but the
 			// rewrite itself, its answer lost: the refusal was over it.

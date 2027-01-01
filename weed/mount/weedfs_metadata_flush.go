@@ -167,7 +167,11 @@ func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 	}
 	base, appends := wfs.appendFlushBase(fh)
 	appends = appends || fh.appendKept != nil
-	if appends && fh.unpublishedBelow(base, filer.FileSize(base)) {
+	below := false
+	if appends {
+		fh.UpdateEntry(func(e *filer_pb.Entry) { below = unpublishedBelow(e, base, base) })
+	}
+	if below {
 		return nil // the next close or fsync has the filer append it
 	}
 
