@@ -789,6 +789,10 @@ func renameUser(ctx context.Context, tx *sql.Tx, oldName, newName string) error 
 		 SELECT $1, email, account_data, actions, policy_names, certificates, disabled, tags, created_at, CURRENT_TIMESTAMP
 		 FROM users WHERE username = $2`,
 		newName, oldName); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return credential.ErrUserAlreadyExists
+		}
 		return fmt.Errorf("failed to insert renamed user %s: %w", newName, err)
 	}
 
