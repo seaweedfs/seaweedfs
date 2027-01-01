@@ -66,6 +66,10 @@ func ResolveS3Action(r *http.Request, baseAction string, bucket string, object s
 	// Priority 1: Check for specific query parameters that indicate specific actions
 	// These override everything else because they explicitly indicate the operation type
 	if action := resolveFromQueryParameters(query, method, hasObject); action != "" {
+		// The ACL of a new upload is a permission of its own, as for PutObject.
+		if action == s3_constants.S3_ACTION_CREATE_MULTIPART && baseAction == s3_constants.ACTION_WRITE_ACP {
+			return s3_constants.S3_ACTION_PUT_OBJECT_ACL
+		}
 		return action
 	}
 

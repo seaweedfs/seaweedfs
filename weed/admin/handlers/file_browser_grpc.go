@@ -217,7 +217,8 @@ func (h *FileBrowserHandlers) uploadFileGrpc(ctx context.Context, filePath strin
 		return createErr
 	})
 	if err != nil {
-		if len(chunkResult.FileChunks) > 0 {
+		// After any other failure the filer may have stored the entry.
+		if filer_pb.IsFilerVerdict(err) {
 			h.deleteOrphanedChunks(chunkResult.FileChunks)
 		}
 		return fmt.Errorf("create entry: %w", err)

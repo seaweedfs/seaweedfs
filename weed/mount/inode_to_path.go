@@ -106,6 +106,11 @@ const maxDirMoves = 1 << 8
 // was taken may take to arrive.
 const lostNameWait = time.Second
 
+// namesTakenWait is how long after another client took the name of a file an open for
+// writing in that directory asks the filer: files that are replaced or rotated once
+// mostly are again.
+const namesTakenWait = time.Hour
+
 type lostName struct {
 	at      time.Time
 	refused map[lostNameUser]bool // told to look their path up again
@@ -158,6 +163,9 @@ type dirState struct {
 	// rest of the directory.
 	lastSectionAttempts map[string]time.Time
 	subdirCount         int32 // tracked in-memory for POSIX directory nlink
+	// namesTaken is when another client last took the name of a file in the
+	// directory; see NamesTakenLately.
+	namesTaken time.Time
 	// The kernel can hold one directory by several inodes, see
 	// joinSeenDirectory. One has the path; it is sameAs of the others, and
 	// heldAs lists them there.
@@ -1301,6 +1309,40 @@ func (i *InodeToPath) NoteChanged(path util.FullPath) {
 		i.changedNamesSwept = now
 	}
 	i.changedNames[path] = now
+	i.noteNameTaken(path, now)
+}
+
+// NoteNameTaken notes that another client has taken the name path from a file, by a
+// rename or a delete.
+func (i *InodeToPath) NoteNameTaken(path util.FullPath) {
+	i.Lock()
+	defer i.Unlock()
+	i.noteNameTaken(path, time.Now())
+}
+
+func (i *InodeToPath) noteNameTaken(path util.FullPath, now time.Time) {
+	if d := i.dirStateAbove(path); d != nil {
+		d.namesTaken = now
+	}
+}
+
+// dirStateAbove returns the state of path's directory, or nil. The mount root can end
+// in a slash, which DirAndName drops.
+func (i *InodeToPath) dirStateAbove(path util.FullPath) *dirState {
+	dir, _ := path.DirAndName()
+	if d := i.dirStateOf(util.FullPath(dir)); d != nil {
+		return d
+	}
+	return i.dirStateOf(util.FullPath(dir + "/"))
+}
+
+// NamesTakenLately reports whether another client took a name in path's directory
+// within namesTakenWait, see NoteNameTaken.
+func (i *InodeToPath) NamesTakenLately(path util.FullPath) bool {
+	i.RLock()
+	defer i.RUnlock()
+	d := i.dirStateAbove(path)
+	return d != nil && time.Since(d.namesTaken) <= namesTakenWait
 }
 
 // ChangedLately reports whether NoteChanged was told of path within lostNameWait.
@@ -1690,6 +1732,9 @@ func (i *InodeToPath) joinSeenDirectory(sourcePath, targetPath util.FullPath, fi
 	target.heldAs = append(append(target.heldAs, earlier), source.heldAs...)
 	source.heldAs = nil
 	target.subdirCount += source.subdirCount
+	if source.namesTaken.After(target.namesTaken) {
+		target.namesTaken = source.namesTaken
+	}
 	for _, inode := range target.heldAs {
 		d := i.dirStates[inode]
 		d.sameAs, d.fileInode = later, fileInode
@@ -1724,7 +1769,7 @@ func (i *InodeToPath) passOnName(forgotten uint64, d *dirState, path util.FullPa
 	heir := d.heldAs[0]
 	state := i.dirStates[heir]
 	state.sameAs, state.heldAs = 0, d.heldAs[1:]
-	state.subdirCount = d.subdirCount
+	state.subdirCount, state.namesTaken = d.subdirCount, d.namesTaken
 	state.fileInodeNs, state.moves, state.storedNs, state.numberNs = d.fileInodeNs, d.moves, d.storedNs, d.numberNs
 	for _, inode := range state.heldAs {
 		i.dirStates[inode].sameAs = heir

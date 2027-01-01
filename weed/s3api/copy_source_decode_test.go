@@ -84,12 +84,7 @@ func TestCopySourceWithExclamationMark(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			cpSrcPath, err := url.PathUnescape(tc.rawCopySource)
-			if err != nil {
-				cpSrcPath = tc.rawCopySource
-			}
-
-			srcBucket, srcObject, srcVersionId := pathToBucketObjectAndVersion(tc.rawCopySource, cpSrcPath)
+			srcBucket, srcObject, srcVersionId := s3_constants.ParseCopySource(tc.rawCopySource)
 
 			if srcBucket != tc.expectedBucket {
 				t.Errorf("expected srcBucket=%q, got %q", tc.expectedBucket, srcBucket)
@@ -131,7 +126,7 @@ func TestCopySourceDecodingPlusSign(t *testing.T) {
 		t.Fatalf("PathUnescape should have preserved +, got %q", pathDecoded)
 	}
 
-	_, srcObject, _ := pathToBucketObjectAndVersion(rawCopySource, pathDecoded)
+	_, srcObject, _ := s3_constants.ParseCopySource(rawCopySource)
 	if srcObject != "path/to/file+name.odt" {
 		t.Errorf("expected srcObject=%q, got %q", "path/to/file+name.odt", srcObject)
 	}
@@ -164,13 +159,9 @@ func TestCopySourceRejectsTraversal(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			cpSrcPath, err := url.PathUnescape(tc.rawCopySource)
-			if err != nil {
-				cpSrcPath = tc.rawCopySource
-			}
-			srcBucket, srcObject, srcVersionId := pathToBucketObjectAndVersion(tc.rawCopySource, cpSrcPath)
+			srcBucket, srcObject, srcVersionId := s3_constants.ParseCopySource(tc.rawCopySource)
 
-			gotErr := validateCopySource(cpSrcPath, srcBucket, srcObject, srcVersionId) != nil
+			gotErr := validateCopySource(tc.rawCopySource, srcBucket, srcObject, srcVersionId) != nil
 			if gotErr != tc.wantErr {
 				t.Errorf("ValidateCopySource(%q) error = %v, want %v (parsed bucket=%q object=%q)",
 					tc.rawCopySource, gotErr, tc.wantErr, srcBucket, srcObject)
@@ -240,11 +231,7 @@ func TestCopySourceRoutingWithSpecialChars(t *testing.T) {
 					capturedDstBucket, capturedDstObject = s3_constants.GetBucketAndObject(r)
 
 					rawCopySource := r.Header.Get("X-Amz-Copy-Source")
-					cpSrcPath, err := url.PathUnescape(rawCopySource)
-					if err != nil {
-						cpSrcPath = rawCopySource
-					}
-					capturedSrcBucket, capturedSrcObject, _ = pathToBucketObjectAndVersion(rawCopySource, cpSrcPath)
+					capturedSrcBucket, capturedSrcObject, _ = s3_constants.ParseCopySource(rawCopySource)
 
 					if capturedSrcBucket == capturedDstBucket && capturedSrcObject == capturedDstObject {
 						w.WriteHeader(http.StatusBadRequest)

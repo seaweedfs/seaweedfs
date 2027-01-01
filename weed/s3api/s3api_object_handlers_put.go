@@ -27,6 +27,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/s3_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/mount_write"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
@@ -1136,11 +1137,6 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 
 	// Step 4: Create metadata entry
 	now := time.Now()
-	mimeType := r.Header.Get("Content-Type")
-	if mimeType == "" {
-		mimeType = "application/octet-stream"
-	}
-
 	// Create entry
 	fileMode := s3a.resolveFileMode(r)
 	entry := &filer_pb.Entry{
@@ -1152,12 +1148,16 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			FileMode: fileMode,
 			Uid:      filer_pb.OS_UID,
 			Gid:      filer_pb.OS_GID,
-			Mime:     mimeType,
+			Mime:     octetStream,
 			FileSize: uint64(chunkResult.TotalSize),
 			TtlSec:   lifecycleTTLSec,
 		},
 		Chunks:   chunkResult.FileChunks, // All chunks from auto-chunking
 		Extended: make(map[string][]byte),
+	}
+
+	if contentType := r.Header.Get("Content-Type"); contentType != "" {
+		setContentType(entry, object, contentType)
 	}
 
 	// Only a complete body has a plaintext object MD5. A range POST gets
@@ -2701,11 +2701,7 @@ func (s3a *S3ApiServer) updateIsLatestFlagsForSuspendedVersioning(bucket, object
 		versionsEntry.Extended[s3_constants.ExtNullVersionIsLatestKey] = []byte("true")
 
 		// Update the .versions directory entry
-		err = s3a.mkFile(bucketDir, versionsObjectPath, versionsEntry.Chunks, func(updatedEntry *filer_pb.Entry) {
-			updatedEntry.Extended = versionsEntry.Extended
-			updatedEntry.Attributes = versionsEntry.Attributes
-			updatedEntry.Chunks = versionsEntry.Chunks
-		})
+		err = s3a.storeVersionsEntry(bucketDir, versionsObjectPath, versionsEntry)
 		if err != nil {
 			return fmt.Errorf("failed to update .versions directory metadata: %v", err)
 		}
@@ -2871,11 +2867,7 @@ func (s3a *S3ApiServer) updateLatestVersionInDirectory(bucket, object, versionId
 	setCachedListMetadata(versionsEntry, versionEntry)
 
 	// Update the .versions directory entry with metadata
-	err = s3a.mkFile(bucketDir, versionsObjectPath, versionsEntry.Chunks, func(updatedEntry *filer_pb.Entry) {
-		updatedEntry.Extended = versionsEntry.Extended
-		updatedEntry.Attributes = versionsEntry.Attributes
-		updatedEntry.Chunks = versionsEntry.Chunks
-	})
+	err = s3a.storeVersionsEntry(bucketDir, versionsObjectPath, versionsEntry)
 	if err != nil {
 		glog.Errorf("updateLatestVersionInDirectory: failed to update .versions directory metadata: %v", err)
 		return fmt.Errorf("failed to update .versions directory metadata: %w", err)
@@ -3111,6 +3103,7 @@ func (s3a *S3ApiServer) checkObjectLockHeaderPermission(r *http.Request, bucket,
 			return false
 		}
 	}
+	r = r.WithContext(policy_engine.WithRequestObjectLock(r.Context(), policy_engine.ObjectLockFromHeaders(r.Header)))
 	return s3a.iam.authorizeObjectKeyAction(r, identity, r.Method, action, bucket, s3_constants.NormalizeObjectKey(object), "") == s3err.ErrNone
 }
 

@@ -84,23 +84,23 @@ func TestBucketOwnershipControlsLifecycle(t *testing.T) {
 	assert.Equal(t, types.ObjectOwnershipBucketOwnerPreferred, getObjectOwnership(t, client, bucketName))
 }
 
-// A bucket with nothing stored already reports BucketOwnerEnforced, so this put has
-// to persist anyway or the delete below finds nothing to remove.
-func TestPutBucketOwnershipControlsDefaultOnNewBucket(t *testing.T) {
+// A bucket has BucketOwnerEnforced until its ownership controls are deleted, and as in S3
+// a repeated delete is no error.
+func TestDeleteBucketOwnershipControlsOnNewBucket(t *testing.T) {
 	client := getS3Client(t)
 	bucketName := createOwnershipTestBucket(t, client)
 	defer cleanupTestBucket(t, client, bucketName)
 
-	putObjectOwnership(t, client, bucketName, types.ObjectOwnershipBucketOwnerEnforced)
+	for i := 0; i < 2; i++ {
+		_, err := client.DeleteBucketOwnershipControls(context.TODO(), &s3.DeleteBucketOwnershipControlsInput{
+			Bucket: aws.String(bucketName),
+		})
+		require.NoError(t, err)
 
-	_, err := client.DeleteBucketOwnershipControls(context.TODO(), &s3.DeleteBucketOwnershipControlsInput{
-		Bucket: aws.String(bucketName),
-	})
-	require.NoError(t, err)
-
-	_, err = client.DeleteBucketOwnershipControls(context.TODO(), &s3.DeleteBucketOwnershipControlsInput{
-		Bucket: aws.String(bucketName),
-	})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "OwnershipControlsNotFound")
+		_, err = client.GetBucketOwnershipControls(context.TODO(), &s3.GetBucketOwnershipControlsInput{
+			Bucket: aws.String(bucketName),
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "OwnershipControlsNotFoundError")
+	}
 }

@@ -213,7 +213,9 @@ func (iam *IdentityAccessManagement) currentIdentity(req *inFlightRequest) *Iden
 			return nil
 		}
 	case fromUnsigned:
-		identity, _, _ = iam.authenticateUnsigned(req.req)
+		if identity, _, _ = iam.authenticateUnsigned(req.req); identity == nil {
+			identity = iam.asEveryone(req.req)
+		}
 	default:
 		if identity = iam.lookupByIdentityName(req.identity.Name); identity != nil && identity.Disabled {
 			return nil

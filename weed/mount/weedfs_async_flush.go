@@ -134,8 +134,9 @@ func (wfs *WFS) completeAsyncFlush(fh *FileHandle) {
 // saved path: the path maps to its inode, or to none as the kernel has
 // forgotten the file, or the handle followed a rename there while its inode
 // lost its name, as when another inode keeps the new name (see
-// dropVacatedName). The publication's condition on the handle's base then
-// tells the file there from another.
+// dropVacatedName), or its file has gone from there (see endHandle). The
+// publication's condition on the handle's base then tells the file there from
+// another.
 func (wfs *WFS) savedPathOwned(fh *FileHandle, savedPath util.FullPath) bool {
 	if inode, found := wfs.inodeToPath.GetInode(savedPath); found && inode == fh.inode || !found && !wfs.inodeToPath.HasInode(fh.inode) {
 		return true

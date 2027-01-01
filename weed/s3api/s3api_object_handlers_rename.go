@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -150,8 +151,8 @@ func (s3a *S3ApiServer) RenameObjectHandler(w http.ResponseWriter, r *http.Reque
 		// AtomicRenameEntry moves a directory by moving everything under it, and the keys
 		// nested under either end of this rename are not part of what is being renamed.
 		keyHoldsNestedKeys := srcIsPrefixObject || (dstEntry != nil && dstEntry.IsDirectory)
-		if clientToken != "" {
-			s3a.stampRenameToken(bucket, srcObject, dstObject, entry, clientToken, renameSource, keyHoldsNestedKeys)
+		if errCode := s3a.stampRenameSource(bucket, srcObject, dstObject, entry, clientToken, renameSource, keyHoldsNestedKeys); errCode != s3err.ErrNone {
+			return errCode
 		}
 		errCode = s3a.renameObjectEntry(r.Context(), bucket, srcObject, dstObject, entry, keyHoldsNestedKeys)
 		if errCode == s3err.ErrNone {
@@ -369,46 +370,78 @@ func markRenameToken(srcEntry *filer_pb.Entry, clientToken, renameSource, dstObj
 	return nil
 }
 
-// stampRenameToken records the client token on the object about to be moved, so
-// that the move carries it to the destination.
+// keepRenamedContentType stores the type that readers get for srcEntry on it, if they
+// would get another one under the name of dstObject. It reports whether it did.
+func keepRenamedContentType(srcEntry *filer_pb.Entry, dstObject string) bool {
+	if len(srcEntry.GetExtended()["Content-Type"]) > 0 || cmp.Or(srcEntry.GetAttributes().GetMime(), octetStream) != octetStream {
+		return false // it is stored, and moves with the entry
+	}
+	contentType := copySourceContentType(srcEntry)
+	if contentType == "" || !isSymlinkEntry(srcEntry) && contentType == cmp.Or(contentTypeOfName(dstObject), octetStream) {
+		return false
+	}
+	if srcEntry.Attributes == nil {
+		srcEntry.Attributes = &filer_pb.FuseAttributes{}
+	}
+	setContentType(srcEntry, dstObject, contentType)
+	return true
+}
+
+// stampRenameSource records the client token, if any, and a type that the new name
+// would change on the object about to be moved, so that the move carries them to the
+// destination.
 //
-// The token goes on before the move rather than after it: a move that commits
-// and then loses its token is exactly the failure the token exists to cover,
-// while a token left on a move that never happened simply rides along with the
-// next attempt. Failing to record it costs this rename its idempotency and
-// nothing else, so the move goes ahead either way.
-func (s3a *S3ApiServer) stampRenameToken(bucket, srcObject, dstObject string, srcEntry *filer_pb.Entry, clientToken, renameSource string, keyHoldsNestedKeys bool) {
-	// The ETag as it stands now, read before the token joins it.
-	expected := map[string][]byte{s3_constants.ExtETagKey: srcEntry.Extended[s3_constants.ExtETagKey]}
+// They go on before the move rather than after it: a move that commits and then
+// loses them is exactly the failure to avoid, while on a move that never happened
+// they change nothing for the source. Failing to record a token costs this rename its
+// idempotency and nothing else, so the move goes ahead; without its type, the object
+// could be served as a page, so the rename fails.
+func (s3a *S3ApiServer) stampRenameSource(bucket, srcObject, dstObject string, srcEntry *filer_pb.Entry, clientToken, renameSource string, keyHoldsNestedKeys bool) s3err.ErrorCode {
+	current := cloneProtoEntry(srcEntry)
 
-	if err := markRenameToken(srcEntry, clientToken, renameSource, dstObject); err != nil {
-		glog.Errorf("RenameObject %s: rename token for %s: %v", bucket, srcObject, err)
-		return
+	typeKept := keepRenamedContentType(srcEntry, dstObject)
+	tokenMarked := false
+	if clientToken != "" {
+		if err := markRenameToken(srcEntry, clientToken, renameSource, dstObject); err != nil {
+			glog.Errorf("RenameObject %s: rename token for %s: %v", bucket, srcObject, err)
+		} else {
+			tokenMarked = true
+		}
 	}
 
-	// renameKeyHoldingNestedKeys writes the destination out of this entry, so the
-	// token reaches it without a write of its own.
-	if keyHoldsNestedKeys {
-		return
+	// renameKeyHoldingNestedKeys writes the destination out of this entry, so both
+	// reach it without a write of their own.
+	if keyHoldsNestedKeys || !typeKept && !tokenMarked {
+		return s3err.ErrNone
 	}
 
-	// AtomicRenameEntry moves the entry as the filer holds it, so the token has to
-	// be on the source for the move to carry it. markRenameToken already mutated
-	// srcEntry.Extended in place, so the move carries the token to the destination
-	// whether or not this UpdateEntry succeeds — the write only persists the token
-	// on the source ahead of the move, and a lost write costs idempotency, not
-	// correctness. The precondition keeps the write off an object another gateway
-	// replaced in the meantime.
+	// AtomicRenameEntry moves the entry as the filer holds it. The condition keeps
+	// the write off an object that another writer changed in the meantime.
 	srcDir, _ := util.FullPath(s3a.toFilerPath(bucket, srcObject)).DirAndName()
-	if err := s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+	err := s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		return filer_pb.UpdateEntry(context.Background(), client, &filer_pb.UpdateEntryRequest{
-			Directory:        srcDir,
-			Entry:            srcEntry,
-			ExpectedExtended: expected,
+			Directory: srcDir,
+			Entry:     srcEntry,
+			Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
+				Kind:          filer_pb.WriteCondition_IF_ENTRY_EQUAL,
+				ExpectedEntry: current,
+			}}},
 		})
-	}); err != nil {
-		glog.Warningf("RenameObject %s: record rename token on %s: %v", bucket, srcObject, err)
+	})
+	if err == nil {
+		return s3err.ErrNone
 	}
+	glog.Warningf("RenameObject %s: record token or type on %s: %v", bucket, srcObject, err)
+	if !typeKept {
+		return s3err.ErrNone
+	}
+	switch status.Code(err) {
+	case codes.FailedPrecondition:
+		return s3err.ErrConditionalRequestConflict
+	case codes.NotFound:
+		return s3err.ErrNoSuchKey
+	}
+	return filerErrorToS3Error(err)
 }
 
 // withRenameWriteLocks holds the object write lock of both keys across the

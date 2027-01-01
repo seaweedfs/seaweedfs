@@ -322,6 +322,7 @@ async fn follow(
                     if ev.old_entry.as_ref().is_some_and(|e| e.is_directory) {
                         dirs.numbers.clear(); // it may have another path now
                     }
+                    mark_replaced_name(bufs, &resp.directory, ev, signature);
                     if !ev.signatures.contains(&signature) && !unchanged {
                         // Another client's change. Evict our own read-entry
                         // cache BEFORE the kernel push: the kernel re-reads as
@@ -395,6 +396,41 @@ pub(crate) fn drop_saved(bufs: &WriteBufs, ino: u64) {
     });
 }
 
+/// Another client can have put a copy, with the inode of the original, at a name of the
+/// original. A rename here, by `signature`, can have moved the copy before its event came.
+pub(crate) fn mark_replaced_name(
+    bufs: &WriteBufs,
+    directory: &str,
+    ev: &EventNotification,
+    signature: i32,
+) {
+    let Some(entry) = ev.new_entry.as_ref() else {
+        return;
+    };
+    let path = child_path(new_parent(directory, ev), &entry.name);
+    let old = ev.old_entry.as_ref();
+    let moved = old.is_some_and(|old| child_path(directory, &old.name) != path);
+    if ev.signatures.contains(&signature) && !moved {
+        return;
+    }
+    let ino = ino_for_entry(&path, entry);
+    for (file, b) in bufs.lock().unwrap().iter_mut() {
+        // A request can be about to add the name.
+        if b.is_copy(entry) && (b.names.contains(&path) || file.ino == ino) {
+            b.replaced.insert(path.clone());
+            b.replacements += 1;
+        }
+    }
+}
+
+fn new_parent<'a>(directory: &'a str, ev: &'a EventNotification) -> &'a str {
+    if ev.new_parent_path.is_empty() {
+        directory
+    } else {
+        &ev.new_parent_path
+    }
+}
+
 /// What a remote change makes the kernel's cache of stale.
 #[derive(Debug, PartialEq)]
 enum Stale {
@@ -444,11 +480,7 @@ fn invalidations(directory: &str, ev: &EventNotification) -> Vec<Stale> {
     let mut out = Vec::new();
     match (ev.old_entry.as_ref(), ev.new_entry.as_ref()) {
         (Some(oe), Some(ne)) => {
-            let new_parent = if ev.new_parent_path.is_empty() {
-                directory
-            } else {
-                ev.new_parent_path.as_str()
-            };
+            let new_parent = new_parent(directory, ev);
             let ino = ino_for_entry(&child_path(new_parent, &ne.name), ne);
             if new_parent != directory || ne.name != oe.name {
                 // Rename: both the source and destination directory listings (and

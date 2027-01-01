@@ -630,7 +630,7 @@ func TestCompactionIsNotPlannedForPartitionsThatWereLost(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, _, err := compactionEligibility(context.Background(), client, wholePassSetup.BucketName, wholePassSetup.dataPath(), manifests, wholePassConfig("binpack"), meta, predicate)
+			got, _, err := compactionEligibility(context.Background(), client, wholePassSetup.BucketName, wholePassSetup.tablePath(), wholePassSetup.dataPath(), manifests, wholePassConfig("binpack"), meta, predicate)
 			if err != nil {
 				t.Fatal(err)
 			}

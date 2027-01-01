@@ -38,7 +38,7 @@ func TestEcEncodeAbortsOnEqualFileCountDifferentIds(t *testing.T) {
 	uploadNeedles(t, httpClient, cluster.VolumeAdminURL(1), volumeID, []uint64{1, 2, 4})
 
 	require.NoError(t, task.markReplicasReadonly(ctx))
-	err := task.syncAndSelectSourceReplica()
+	err := task.syncAndSelectSourceReplica(ctx)
 	require.Error(t, err, "equal FileCount with different ids must abort")
 	require.Contains(t, err.Error(), "no union")
 
@@ -112,6 +112,52 @@ func TestEcEncodeDropsDeleteOneReplicaMissed(t *testing.T) {
 	require.True(t, idxHasNeedle(t, ecx, 3))
 }
 
+// The shards have the data of the source, and all replicas are deleted after the encode.
+// Runs against the Rust volume server with VOLUME_SERVER_IMPL=rust.
+func TestSelectSourceIfIndexesMatchDamagedNeedle(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	const volumeID, collection = uint32(9618), "ec-damaged"
+	cluster := framework.StartMultiVolumeClusterAuto(t, matrix.P1(), 2)
+	dialOption := grpc.WithTransportCredentials(insecure.NewCredentials())
+	locs := []wdclient.Location{{Url: serverAddress(cluster, 0)}, {Url: serverAddress(cluster, 1)}}
+	for i := 0; i < 2; i++ {
+		conn, client := framework.DialVolumeServer(t, cluster.VolumeGRPCAddress(i))
+		t.Cleanup(func() { conn.Close() })
+		framework.AllocateVolume(t, client, volumeID, collection)
+	}
+	urls := []string{cluster.VolumeAdminURL(0), cluster.VolumeAdminURL(1)}
+	replicateNeedles(t, framework.NewHTTPClient(), urls, volumeID, []uint64{1, 2, 3})
+	damage := func(server int, id uint64) {
+		base := filepath.Join(cluster.BaseDir(), fmt.Sprintf("volume%d", server), fmt.Sprintf("%s_%d", collection, volumeID))
+		dat, err := os.OpenFile(base+".dat", os.O_WRONLY, 0)
+		require.NoError(t, err)
+		defer dat.Close()
+		_, err = dat.WriteAt([]byte{0}, needleOffset(t, base+".idx", id).ToActualOffset()+types.NeedleHeaderSize+4)
+		require.NoError(t, err)
+	}
+	selectSource := func() (string, error) {
+		got, err := volume_replica.SelectSourceIfIndexesMatch(t.Context(), dialOption, needle.VolumeId(volumeID), collection, locs, locs[0].Url, true, &bytes.Buffer{})
+		return got.Url, err
+	}
+
+	damage(0, 1)
+	source, err := selectSource()
+	require.NoError(t, err)
+	require.Equal(t, locs[1].Url, source, "the replica with a damaged needle must not be the source")
+
+	damage(1, 2)
+	_, err = selectSource()
+	require.ErrorContains(t, err, "volume.scrub -volumeId 9618 -repair", "each replica has a needle that is damaged on the other one")
+
+	damage(1, 1)
+	source, err = selectSource()
+	require.NoError(t, err)
+	require.Equal(t, locs[0].Url, source, "needle 1 is lost already, and needle 2 is intact there")
+}
+
 // Runs against the Rust volume server with VOLUME_SERVER_IMPL=rust.
 func TestSelectSourceIfIndexesMatchMissedDelete(t *testing.T) {
 	if testing.Short() {
@@ -133,7 +179,7 @@ func TestSelectSourceIfIndexesMatchMissedDelete(t *testing.T) {
 	urls := []string{cluster.VolumeAdminURL(0), cluster.VolumeAdminURL(1)}
 	replicateNeedles(t, httpClient, urls, 9615, []uint64{1, 2, 3})
 	deleteNeedles(t, httpClient, urls[1], 9615, []uint64{2})
-	got, err := volume_replica.SelectSourceIfIndexesMatch(dialOption, 9615, "ec-idx-order", locs, locs[0].Url, &bytes.Buffer{})
+	got, err := volume_replica.SelectSourceIfIndexesMatch(t.Context(), dialOption, 9615, "ec-idx-order", locs, locs[0].Url, true, &bytes.Buffer{})
 	require.NoError(t, err)
 	require.Equal(t, locs[1].Url, got.Url, "the replica that missed the delete must not be the source")
 
@@ -142,7 +188,7 @@ func TestSelectSourceIfIndexesMatchMissedDelete(t *testing.T) {
 	resp := framework.UploadBytes(t, httpClient, urls[0], framework.NewFileID(9616, 2, cookieFor(2)), []byte("rewritten-2"))
 	_ = framework.ReadAllAndClose(t, resp)
 	require.Equal(t, http.StatusCreated, resp.StatusCode)
-	_, err = volume_replica.SelectSourceIfIndexesMatch(dialOption, 9616, "ec-idx-order", locs, "", &bytes.Buffer{})
+	_, err = volume_replica.SelectSourceIfIndexesMatch(t.Context(), dialOption, 9616, "ec-idx-order", locs, "", true, &bytes.Buffer{})
 	require.Error(t, err, "a write other than the one the replica deleted is a missed write, not a missed delete")
 	require.Contains(t, err.Error(), "no union")
 
@@ -150,7 +196,7 @@ func TestSelectSourceIfIndexesMatchMissedDelete(t *testing.T) {
 	deleteNeedles(t, httpClient, urls[0], 9617, []uint64{2})
 	deleteNeedles(t, httpClient, urls[1], 9617, []uint64{2})
 	replicateNeedles(t, httpClient, urls[:1], 9617, []uint64{2})
-	_, err = volume_replica.SelectSourceIfIndexesMatch(dialOption, 9617, "ec-idx-order", locs, "", &bytes.Buffer{})
+	_, err = volume_replica.SelectSourceIfIndexesMatch(t.Context(), dialOption, 9617, "ec-idx-order", locs, "", true, &bytes.Buffer{})
 	require.Error(t, err, "an identical upload after both replicas deleted the needle is a missed write")
 	require.Contains(t, err.Error(), "no union")
 }
@@ -172,7 +218,7 @@ func TestEcEncodeAbortsWhenIdxRpcFails(t *testing.T) {
 		{Url: serverAddress(cluster, 0)},
 		{Url: "127.0.0.1:1"},
 	}
-	_, err := volume_replica.SelectSourceIfIndexesMatch(task.grpcDialOption, needle.VolumeId(volumeID), "ec-idx-rpc", locs, "", &bytes.Buffer{})
+	_, err := volume_replica.SelectSourceIfIndexesMatch(ctx, task.grpcDialOption, needle.VolumeId(volumeID), "ec-idx-rpc", locs, "", true, &bytes.Buffer{})
 	require.Error(t, err)
 }
 
@@ -198,7 +244,7 @@ func TestEcEncodeSingleReplicaAfterReadonly(t *testing.T) {
 	defer cancel()
 
 	require.NoError(t, task.markReplicasReadonly(ctx))
-	require.NoError(t, task.syncAndSelectSourceReplica())
+	require.NoError(t, task.syncAndSelectSourceReplica(ctx))
 	require.NoError(t, task.Execute(ctx, params))
 }
 

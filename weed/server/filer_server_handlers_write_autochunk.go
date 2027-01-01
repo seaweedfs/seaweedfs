@@ -14,6 +14,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
@@ -54,6 +55,8 @@ func (fs *FilerServer) autoChunk(ctx context.Context, w http.ResponseWriter, r *
 		switch {
 		case errors.Is(err, ErrReadOnly):
 			writeJsonError(w, r, http.StatusInsufficientStorage, err)
+		case filer_pb.IsLockUnsettled(err):
+			writeJsonError(w, r, http.StatusServiceUnavailable, err)
 		case errStr == constants.ErrMsgOperationNotPermitted:
 			writeJsonError(w, r, http.StatusForbidden, err)
 		case strings.HasPrefix(errStr, "read input:") || errStr == io.ErrUnexpectedEOF.Error():
@@ -368,7 +371,11 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 			}
 			defer distributedLock.Stop()
 		}
-		unlock, waited := fs.lockEntryWrite("appendEntry", util.FullPath(path))
+		unlock, waited, lockErr := fs.lockEntryWrite("appendEntry", util.FullPath(path))
+		if lockErr != nil {
+			replyerr = lockErr
+			return
+		}
 		defer unlock()
 		skipParents = skipParents && !waited
 		var findErr error
@@ -553,7 +560,7 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 	// maybe compact entry chunks
 	unmanifested := mergedChunks
 	var manifestChunks []*filer_pb.FileChunk
-	saveChunk := fs.saveAsChunk(ctx, so)
+	saveChunk := fs.saveAsChunk(ctx, so, filer.HasCipherKey(mergedChunks))
 	mergedChunks, replyerr = filer.MaybeManifestize(func(reader io.Reader, name string, offset int64, tsNs int64, size uint64) (*filer_pb.FileChunk, error) {
 		chunk, err := saveChunk(reader, name, offset, tsNs, size)
 		if err == nil {
@@ -605,6 +612,7 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 	// The recheck below reads the path; handing it to the create saves that a
 	// third lookup of the same entry follows.
 	var existingForWrite *filer.Entry
+	unlockPath := func() {}
 	if isAppend || isOffsetWrite {
 		if distributedLock != nil && !distributedLock.IsLocked() {
 			replyerr = fmt.Errorf("lost distributed lock for %s; retry the request", path)
@@ -626,8 +634,13 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 	} else {
 		// CreateEntry deletes the chunks of the entry it replaces, so concurrent
 		// overwrites must not both replace the same entry.
-		unlock, waited := fs.lockEntryWrite("CreateEntry", util.FullPath(path))
-		defer unlock()
+		unlock, waited, lockErr := fs.lockEntryWrite("CreateEntry", util.FullPath(path))
+		if lockErr != nil {
+			replyerr = lockErr
+			return
+		}
+		unlockPath = sync.OnceFunc(unlock)
+		defer unlockPath()
 		skipParents = skipParents && !waited
 	}
 
@@ -656,10 +669,15 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 		})
 	}
 	if !routed {
-		dbErr = fs.filer.CreateEntry(context.WithoutCancel(ctx), entry, existingForWrite, false, false, nil, skipParents, so.MaxFileNameLength)
+		if isAppend || isOffsetWrite {
+			dbErr = fs.filer.CreateEntry(context.WithoutCancel(ctx), entry, existingForWrite, false, false, nil, skipParents, so.MaxFileNameLength)
+		} else {
+			routed, dbErr = fs.createEntryOverLinkable(context.WithoutCancel(ctx), unlockPath, entry, nil, false, skipParents, so.MaxFileNameLength)
+		}
 		if errors.Is(dbErr, filer.ErrFollowsLog) && !isAppend && !isOffsetWrite {
 			// the bucket was handed over during the upload
 			routed = true
+			unlockPath()
 			dbErr = fs.createEntryAtOwner(context.WithValue(context.WithoutCancel(ctx), servedBucketKey{}, nil), entry, so.MaxFileNameLength)
 		}
 	}
@@ -768,7 +786,8 @@ func (fs *FilerServer) uploadedChunksNotReferenced(ctx context.Context, path uti
 	return unreferenced
 }
 
-func (fs *FilerServer) saveAsChunk(ctx context.Context, so *operation.StorageOption) filer.SaveDataAsChunkFunctionType {
+// saveAsChunk encrypts what it stores when cipher is set or the filer encrypts all.
+func (fs *FilerServer) saveAsChunk(ctx context.Context, so *operation.StorageOption, cipher bool) filer.SaveDataAsChunkFunctionType {
 
 	return func(reader io.Reader, name string, offset int64, tsNs int64, expectedDataSize uint64) (*filer_pb.FileChunk, error) {
 		// A retry sends the data again, and the reader can be read only once.
@@ -793,7 +812,7 @@ func (fs *FilerServer) saveAsChunk(ctx context.Context, so *operation.StorageOpt
 			uploadOption := &operation.UploadOption{
 				UploadUrl:         urlLocation,
 				Filename:          name,
-				Cipher:            fs.option.Cipher,
+				Cipher:            cipher || fs.option.Cipher,
 				IsInputCompressed: false,
 				MimeType:          "",
 				PairMap:           nil,
@@ -840,7 +859,10 @@ func (fs *FilerServer) mkdir(ctx context.Context, w http.ResponseWriter, r *http
 		path = path[:len(path)-1]
 	}
 
-	unlock, _ := fs.lockEntryWrite("mkdir", util.FullPath(path))
+	unlock, _, err := fs.lockEntryWrite("mkdir", util.FullPath(path))
+	if err != nil {
+		return nil, err
+	}
 	defer unlock()
 	existingEntry, err := fs.filer.FindEntry(ctx, util.FullPath(path))
 	if err == nil && existingEntry != nil {

@@ -20,8 +20,8 @@ import (
 )
 
 // commitGeoChange commits, as another writer would, a snapshot that adds files, drops the data files named in drop
-// (each has a manifest of its own, populateGeoTable) and adds a delete file when deletes is set.
-func commitGeoChange(t *testing.T, fs *fakeFilerServer, client filer_pb.SeaweedFilerClient, setup tableSetup, add []geoFile, drop map[string]bool, deletes bool) {
+// (each has a manifest of its own, populateGeoTable) and adds the delete files.
+func commitGeoChange(t *testing.T, fs *fakeFilerServer, client filer_pb.SeaweedFilerClient, setup tableSetup, add []geoFile, drop map[string]bool, deletes ...iceberg.ManifestEntry) {
 	t.Helper()
 	ctx := context.Background()
 	state, err := loadCurrentMetadata(ctx, client, setup.BucketName, setup.tablePath())
@@ -74,12 +74,8 @@ func commitGeoChange(t *testing.T, fs *fakeFilerServer, client filer_pb.SeaweedF
 		}
 		write(fmt.Sprintf("m-%d-%s.avro", snapID, f.Name), iceberg.ManifestContentData, iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &snapID, nil, nil, df.Build()))
 	}
-	if deletes {
-		df, err := iceberg.NewDataFileBuilder(meta.PartitionSpec(), iceberg.EntryContentPosDeletes, setup.fileRef("data", "del.parquet"), iceberg.ParquetFile, map[int]any{}, nil, nil, 1, 100)
-		if err != nil {
-			t.Fatal(err)
-		}
-		write(fmt.Sprintf("m-%d-deletes.avro", snapID), iceberg.ManifestContentDeletes, iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &snapID, nil, nil, df.Build()))
+	for i, del := range deletes {
+		write(fmt.Sprintf("m-%d-deletes%d.avro", snapID, i), iceberg.ManifestContentDeletes, iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &snapID, nil, nil, del.DataFile()))
 	}
 	var list bytes.Buffer
 	firstRowID := rowLineageFirstRowID(meta)
@@ -150,19 +146,19 @@ func TestCompactCommitsOverAppendsOnly(t *testing.T) {
 		stale  bool
 	}{
 		{"an append", func(t *testing.T, fs *fakeFilerServer, c filer_pb.SeaweedFilerClient, s tableSetup) {
-			commitGeoChange(t, fs, c, s, []geoFile{late}, nil, false)
+			commitGeoChange(t, fs, c, s, []geoFile{late}, nil)
 		}, false, false},
 		{"an append during the commit", func(t *testing.T, fs *fakeFilerServer, c filer_pb.SeaweedFilerClient, s tableSetup) {
-			commitGeoChange(t, fs, c, s, []geoFile{late}, nil, false)
+			commitGeoChange(t, fs, c, s, []geoFile{late}, nil)
 		}, true, false},
 		{"a merged file dropped", func(t *testing.T, fs *fakeFilerServer, c filer_pb.SeaweedFilerClient, s tableSetup) {
-			commitGeoChange(t, fs, c, s, []geoFile{late}, map[string]bool{"s01.parquet": true}, false)
+			commitGeoChange(t, fs, c, s, []geoFile{late}, map[string]bool{"s01.parquet": true})
 		}, false, true},
 		{"deletes added", func(t *testing.T, fs *fakeFilerServer, c filer_pb.SeaweedFilerClient, s tableSetup) {
-			commitGeoChange(t, fs, c, s, nil, nil, true)
+			commitGeoChange(t, fs, c, s, nil, nil, putDeletionVector(t, fs, s, "dv.puffin", s.fileRef("data", "s01.parquet"), 3, 4))
 		}, false, true},
 		{"an append and a new column", func(t *testing.T, fs *fakeFilerServer, c filer_pb.SeaweedFilerClient, s tableSetup) {
-			commitGeoChange(t, fs, c, s, []geoFile{late}, nil, false)
+			commitGeoChange(t, fs, c, s, []geoFile{late}, nil)
 			changeTable(t, c, s, func(meta table.Metadata, b *table.MetadataBuilder) error {
 				fields := append(meta.CurrentSchema().Fields(), iceberg.NestedField{ID: meta.LastColumnID() + 1, Name: "added", Type: iceberg.PrimitiveTypes.String})
 				if err := b.AddSchema(iceberg.NewSchema(meta.CurrentSchema().ID+1, fields...)); err != nil {
@@ -174,7 +170,7 @@ func TestCompactCommitsOverAppendsOnly(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fs, client := startFakeFiler(t)
-			setup := tableSetup{BucketName: "tb", Namespace: "ns", TableName: "geo"}
+			setup := tableSetup{BucketName: "test-bucket", Namespace: "ns", TableName: "tbl"} // where putDeletionVector writes
 			populateGeoTable(t, fs, setup, scatteredGeoFiles(4, 50, 3), geoTableOptions{})
 			before := geoRowIDs(t, fs, client, setup)
 			config := Config{SpatialClustering: true, TargetFileSizeBytes: 64 << 20, MinInputFiles: 2, MaxCommitRetries: 3, ApplyDeletes: true}
@@ -351,7 +347,7 @@ func TestCompactIsRefusedWhenItsFilesGotRowIDs(t *testing.T) {
 	upgradeTable(t, client, setup, 3)
 	var during map[int64]string
 	_, _, err := NewHandler(nil).compactDataFiles(context.Background(), client, setup.BucketName, setup.tablePath(), twoSmallFilesConfig, func(int, int) {
-		commitGeoChange(t, fs, client, setup, nil, nil, false)
+		commitGeoChange(t, fs, client, setup, nil, nil)
 		during = rowIDsAsRead(t, client, setup)
 	})
 	if !errors.Is(err, errStalePlan) {

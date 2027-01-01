@@ -103,6 +103,15 @@ func (c *g8IscsiClient) read10(t *testing.T, lba uint32, blocks uint16, bytesPer
 	return data
 }
 
+func (c *g8IscsiClient) readCapacity10(t *testing.T) (lastLBA, blockSize uint32) {
+	t.Helper()
+	status, data := c.scsi(t, [16]byte{iscsi.ScsiReadCapacity10}, nil, 8)
+	if status != iscsi.StatusGood || len(data) < 8 {
+		t.Fatalf("iSCSI READ CAPACITY(10) status=0x%02x with %d bytes", status, len(data))
+	}
+	return binary.BigEndian.Uint32(data[0:4]), binary.BigEndian.Uint32(data[4:8])
+}
+
 func (c *g8IscsiClient) syncCache10(t *testing.T) {
 	t.Helper()
 	status, _ := c.scsi(t, g8SyncCacheCDB10(), nil, 0)

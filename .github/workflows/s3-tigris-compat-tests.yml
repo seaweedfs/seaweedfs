@@ -8,7 +8,12 @@ on:
       - 'weed/server/filer_server_handlers_*.go'
       - 'test/s3/tigris_compat/**'
       - '.github/workflows/s3-tigris-compat-tests.yml'
+  # Full set only: on a pull request this runs when it has the label full-ci,
+  # and every night on master. See .github/PR_CHECKS.md.
+  schedule:
+    - cron: '9 9 * * *'
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
     branches: [ master ]
     paths:
       - 'weed/s3api/**'
@@ -28,6 +33,7 @@ jobs:
     name: s3-api-compat-tests (Tigris)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     steps:
       - name: Check out code
         uses: actions/checkout@v7

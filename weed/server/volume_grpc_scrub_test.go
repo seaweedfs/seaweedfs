@@ -1,8 +1,11 @@
 package weed_server
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
@@ -41,6 +44,84 @@ func TestScrubVolumeFailsOnExplicitlyRequestedMissingVolume(t *testing.T) {
 		[]needle.VolumeId{needle.VolumeId(17)}, true)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "volume id 17 not found")
+}
+
+// A scrub names the needles whose reads fail, so that they can be written again.
+func TestScrubVolumeNamesDamagedNeedles(t *testing.T) {
+	vid := needle.VolumeId(1)
+	vs, _ := newMaintenanceModeServer(t, vid, "")
+	v := vs.store.GetVolume(vid)
+	var sizes []types.Size
+	for id := types.NeedleId(1); id <= 3; id++ {
+		n := &needle.Needle{Id: id, Data: []byte("the content of a needle")}
+		n.Checksum = needle.NewCRC(n.Data)
+		_, err := vs.store.WriteVolumeNeedle(vid, n, true, false)
+		require.NoError(t, err)
+		sizes = append(sizes, n.Size)
+	}
+	content, err := os.ReadFile(v.FileName(".dat"))
+	require.NoError(t, err)
+	at := bytes.Index(content, []byte("the content")) // of needle 1
+	_, err = v.DataBackend.WriteAt([]byte("X"), int64(at))
+	require.NoError(t, err)
+
+	for mode, want := range map[volume_server_pb.VolumeScrubMode][]string{
+		volume_server_pb.VolumeScrubMode_FULL:  {fmt.Sprintf("needle 1 of volume 1, size %d", sizes[0])},
+		volume_server_pb.VolumeScrubMode_INDEX: nil,
+	} {
+		res, err := vs.scrubVolumes(context.Background(), &volume_server_pb.ScrubVolumeRequest{Mode: mode}, []needle.VolumeId{vid}, true)
+		require.NoError(t, err)
+		var got []string
+		for _, n := range res.BrokenNeedles {
+			got = append(got, fmt.Sprintf("needle %d of volume %d, size %d", n.NeedleId, n.VolumeId, n.Size))
+		}
+		assert.Equal(t, want, got, mode)
+		assert.EqualValues(t, 3, res.TotalFiles, mode)
+	}
+
+	// no needle can be read from such a volume, so this must not look like an intact one
+	v.MarkUnavailable("disk failed")
+	res, err := vs.scrubVolumes(context.Background(), &volume_server_pb.ScrubVolumeRequest{Mode: volume_server_pb.VolumeScrubMode_FULL}, []needle.VolumeId{vid}, true)
+	require.NoError(t, err)
+	assert.Empty(t, res.BrokenNeedles)
+	assert.EqualValues(t, 0, res.TotalFiles)
+	assert.Equal(t, []uint32{1}, res.BrokenVolumeIds)
+	assert.Contains(t, strings.Join(res.Details, "; "), "disk failed")
+}
+
+// A lookup that fails does not tell whether reads get the damaged record, so this must
+// not look like an intact volume either.
+func TestScrubVolumeOfAnIndexThatCannotBeRead(t *testing.T) {
+	vid := needle.VolumeId(1)
+	vs, _ := newMaintenanceModeServer(t, vid, "")
+	n := &needle.Needle{Id: 1, Data: []byte("the content of a needle")}
+	n.Checksum = needle.NewCRC(n.Data)
+	_, err := vs.store.WriteVolumeNeedle(vid, n, true, false)
+	require.NoError(t, err)
+	content, err := os.ReadFile(vs.store.GetVolume(vid).FileName(".dat"))
+	require.NoError(t, err)
+	_, err = vs.store.GetVolume(vid).DataBackend.WriteAt([]byte("X"), int64(bytes.Index(content, []byte("the content"))))
+	require.NoError(t, err)
+	// mounted read-only, it looks needles up in the .sdx
+	require.NoError(t, vs.store.MarkVolumeReadonly(vid, false, true))
+	require.NoError(t, vs.store.UnmountVolume(vid))
+	require.NoError(t, vs.store.MountVolume(vid, nil))
+
+	scrub := func() *volume_server_pb.ScrubVolumeResponse {
+		res, err := vs.scrubVolumes(context.Background(), &volume_server_pb.ScrubVolumeRequest{Mode: volume_server_pb.VolumeScrubMode_FULL}, []needle.VolumeId{vid}, true)
+		require.NoError(t, err)
+		assert.Equal(t, []uint32{1}, res.BrokenVolumeIds)
+		return res
+	}
+	res := scrub()
+	assert.Len(t, res.BrokenNeedles, 1)
+	assert.EqualValues(t, 1, res.TotalFiles)
+
+	require.NoError(t, os.Truncate(vs.store.GetVolume(vid).FileName(".sdx"), 0))
+	res = scrub()
+	assert.Empty(t, res.BrokenNeedles)
+	assert.EqualValues(t, 0, res.TotalFiles)
+	assert.Contains(t, strings.Join(res.Details, "; "), "look up needle")
 }
 
 // newEcScrubServer mounts one EC shard (plus the shared index) so FindEcVolume

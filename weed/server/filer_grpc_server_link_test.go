@@ -227,7 +227,10 @@ func TestLinkEntryWhileOtherNamesGo(t *testing.T) {
 			}
 			r.linkId = before.HardLinkId
 
-			unlock, _ := owner.fs.lockEntryWrite("test", util.NewFullPath(r.dir, added))
+			unlock, _, err := owner.fs.lockEntryWrite("test", util.NewFullPath(r.dir, added))
+			if err != nil {
+				t.Fatal(err)
+			}
 			release := sync.OnceFunc(unlock)
 			defer release()
 			linked := make(chan error, 1)

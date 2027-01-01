@@ -30,7 +30,7 @@ use crate::metrics;
 use crate::pb::{master_pb, volume_server_pb};
 use crate::storage::disk_queue::{self, DiskQueue};
 use crate::storage::needle::CRC;
-use crate::storage::needle::needle::Needle;
+use crate::storage::needle::needle::{FileId, Needle};
 use crate::storage::types::*;
 use crate::storage::volume::PendingWrite;
 
@@ -4691,37 +4691,41 @@ async fn store_upload(
             .unwrap_or(false)
     };
 
-    // The uncompressed bytes are only measured and checked: the data is read
-    // in place, and a gunzipped copy is dropped before the needle is written.
-    let gunzipped = if is_gzipped {
-        match maybe_decompress_gzip(&body_data_raw) {
-            Ok(d) => Some(d),
-            Err(GunzipError::TooLarge) => {
-                return write_failure(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "compressed object exceeds decompression limit",
-                    Some(&query),
-                );
-            }
-            Err(GunzipError::Decode) => None,
-        }
-    } else {
-        None
-    };
-    let uncompressed_data = gunzipped.as_deref().unwrap_or(&body_data_raw);
-    let original_data_size = uncompressed_data.len() as u32;
-
     // Only compute and validate Content-MD5 when the client provided one
     // (Go only computes MD5 when Content-MD5 header/field is present).
-    // Under fips.mode strict no MD5 is computed, and the CRC32C check below
-    // covers the same bytes: the client's value is kept unchecked, as Go does.
+    // Under fips.mode strict no MD5 is computed, and a CRC32C covers the
+    // same bytes: the client's value is kept unchecked, as Go does.
     let content_md5 = content_md5.or(parsed_content_md5);
-    let original_content_md5 = match &content_md5 {
-        Some(expected) if strict_fips_mode() || content_crc32c.is_some() => Some(expected.clone()),
-        Some(_) => Some(compute_md5_base64(uncompressed_data)),
-        None => None,
+    let new_digest = || {
+        UploadDigest::new(
+            content_md5.is_some() && content_crc32c.is_none() && !strict_fips_mode(),
+            content_crc32c.is_some(),
+        )
     };
-    if let (Some(expected_md5), Some(actual_md5)) = (&content_md5, &original_content_md5)
+    let mut digest = new_digest();
+    let gunzipped = if is_gzipped {
+        gunzip_to(&body_data_raw, &mut digest)
+    } else {
+        Err(GunzipError::Decode)
+    };
+    match gunzipped {
+        Ok(()) => {}
+        Err(GunzipError::TooLarge) => {
+            return write_failure(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "compressed object exceeds decompression limit",
+                Some(&query),
+            );
+        }
+        Err(GunzipError::Decode) => {
+            digest = new_digest();
+            digest.update(&body_data_raw);
+        }
+    }
+    let original_data_size = digest.size as u32;
+
+    let actual_md5 = digest.md5.map(encode_content_md5);
+    if let (Some(expected_md5), Some(actual_md5)) = (&content_md5, &actual_md5)
         && expected_md5 != actual_md5
     {
         return write_failure(
@@ -4733,13 +4737,40 @@ async fn store_upload(
             Some(&query),
         );
     }
-    // Go checks the CRC32C after Content-MD5, over the same bytes.
-    if let Some(expected_crc32c) = &content_crc32c
-        && let Err(msg) = check_content_crc32c(expected_crc32c, uncompressed_data)
+    let original_content_md5 = content_md5;
+    if let (Some(expected_crc32c), Some(actual_crc32c)) = (&content_crc32c, digest.crc32c)
+        && let Err(msg) = check_content_crc32c(expected_crc32c, actual_crc32c, digest.size)
     {
         return write_failure(StatusCode::BAD_REQUEST, msg, Some(&query));
     }
-    drop(gunzipped);
+
+    // A version 1 record has no flag to tell that its data is compressed.
+    let is_version1 = {
+        let store = state.store.read().unwrap();
+        store
+            .find_volume(vid)
+            .is_some_and(|(_, v)| v.version() == VERSION_1)
+    };
+    let (body_data_raw, is_gzipped) = if is_gzipped && is_version1 {
+        let limit = state.file_size_limit_bytes;
+        if gunzipped.is_ok() && limit > 0 && digest.size as i64 > limit {
+            return write_failure(
+                StatusCode::BAD_REQUEST,
+                format!("file over the limited {limit} bytes"),
+                Some(&query),
+            );
+        }
+        let Ok(data) = gunzipped.and_then(|()| maybe_decompress_gzip(&body_data_raw)) else {
+            return write_failure(
+                StatusCode::BAD_REQUEST,
+                format!("decompress needle {needle_id}: not valid gzip data"),
+                Some(&query),
+            );
+        };
+        (data, false)
+    } else {
+        (body_data_raw, is_gzipped)
+    };
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -4854,7 +4885,11 @@ async fn store_upload(
     // Auto-compress compressible file types (matches Go's IsCompressableFileType).
     // Only compress if not already gzipped and compression saves >10%.
     // A replica keeps the compression state the primary stored.
-    let (final_data, final_is_gzipped) = if !is_gzipped && !is_chunk_manifest && !is_replicate {
+    let (final_data, final_is_gzipped) = if !is_gzipped
+        && !is_chunk_manifest
+        && !is_replicate
+        && !is_version1
+    {
         let ext = filename
             .rfind('.')
             .map(|p| &filename[p..])
@@ -6652,7 +6687,9 @@ async fn read_chunk_needle(
             }
         }
         // The peer serves through its own GET handler, which validates the cookie.
-        Placement::Remote => read_remote_chunk_needle(state, vid, fid, how).await,
+        Placement::Remote => {
+            read_remote_chunk_needle(state, &FileId::new(vid, nid, cookie), how).await
+        }
     }
 }
 
@@ -6686,17 +6723,18 @@ fn decompress_chunk(n: Needle) -> Result<Vec<u8>, String> {
 /// Fetch a chunk that is not hosted locally from a peer volume server. The peer
 /// serves the final (decompressed) bytes whether the chunk is on a regular or EC
 /// volume, so a chunk whose EC shards live elsewhere is still reconstructed on
-/// the holder's side. Mirrors Go's ChunkedFileReader.readChunkNeedle.
+/// the holder's side. A chunk that is a manifest is read as stored, like a local
+/// one: expanding it could go on without end. Mirrors Go's
+/// ChunkedFileReader.readChunk.
 async fn read_remote_chunk_needle(
     state: &Arc<VolumeServerState>,
-    vid: VolumeId,
-    fid: &str,
+    fid: &FileId,
     how: RemoteRead,
 ) -> Result<ChunkBytes, String> {
     let (locations, _) = lookup_volume(
         state.outgoing_grpc_tls.as_ref(),
         &state.current_master().await,
-        vid.0,
+        fid.volume_id.0,
     )
     .await?;
     if locations.is_empty() {
@@ -6712,7 +6750,7 @@ async fn read_remote_chunk_needle(
         let target_http = to_http_address(&loc.url);
         let url = match normalize_outgoing_http_url(
             &state.outgoing_http_scheme,
-            &format!("{}/{}?proxied=true", target_http, fid),
+            &format!("{}/{}?proxied=true&cm=false", target_http, fid),
         ) {
             Ok(u) => u,
             Err(e) => {
@@ -7039,21 +7077,61 @@ fn try_gzip_data(data: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn maybe_decompress_gzip(data: &[u8]) -> Result<Vec<u8>, GunzipError> {
+    let mut decompressed = Vec::new();
+    gunzip_to(data, &mut decompressed)?;
+    Ok(decompressed)
+}
+
+fn gunzip_to(data: &[u8], out: &mut impl std::io::Write) -> Result<(), GunzipError> {
     use flate2::read::MultiGzDecoder;
     use std::io::Read;
     // Cap the output so a crafted, highly-compressible (gzip-bomb) needle cannot
-    // OOM the server when decompressed on read or upload. take(limit+1) lets us
+    // OOM the server when decompressed on read. take(limit+1) lets us
     // tell "exactly at the limit" apart from "over it", which we reject as
     // TooLarge so callers fail the request instead of silently using raw bytes.
     let mut decoder = MultiGzDecoder::new(data).take(MAX_EXPANSION_BYTES + 1);
-    let mut decompressed = Vec::new();
-    decoder
-        .read_to_end(&mut decompressed)
-        .map_err(|_| GunzipError::Decode)?;
-    if decompressed.len() as u64 > MAX_EXPANSION_BYTES {
+    let n = std::io::copy(&mut decoder, out).map_err(|_| GunzipError::Decode)?;
+    if n > MAX_EXPANSION_BYTES {
         return Err(GunzipError::TooLarge);
     }
-    Ok(decompressed)
+    Ok(())
+}
+
+/// The size and checksum of an upload's uncompressed bytes, taken without
+/// holding them: a small gzipped body can expand to `MAX_EXPANSION_BYTES`.
+struct UploadDigest {
+    size: u64,
+    md5: Option<md5::Md5>,
+    crc32c: Option<CRC>,
+}
+
+impl UploadDigest {
+    fn new(with_md5: bool, with_crc32c: bool) -> Self {
+        UploadDigest {
+            size: 0,
+            md5: with_md5.then(md5::Md5::default),
+            crc32c: with_crc32c.then(CRC::default),
+        }
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        self.size += data.len() as u64;
+        if let Some(md5) = &mut self.md5 {
+            md5::Digest::update(md5, data);
+        }
+        self.crc32c = self.crc32c.map(|crc| crc.update(data));
+    }
+}
+
+impl std::io::Write for UploadDigest {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.update(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Go's needle.ContentCrc32cHeader: the CRC32C of the file data an upload
@@ -7068,7 +7146,7 @@ fn encode_content_crc32c(crc: u32) -> String {
 
 /// Go's checkContentCrc32c (weed/storage/needle/content_crc32c.go): refuse a
 /// value that is not a base64 CRC32C or that differs from the data's.
-fn check_content_crc32c(expected: &str, data: &[u8]) -> Result<(), String> {
+fn check_content_crc32c(expected: &str, actual: CRC, size: u64) -> Result<(), String> {
     use base64::Engine;
     let want = base64::engine::general_purpose::STANDARD
         .decode(expected)
@@ -7081,14 +7159,13 @@ fn check_content_crc32c(expected: &str, data: &[u8]) -> Result<(), String> {
                 CONTENT_CRC32C_HEADER, expected
             )
         })?;
-    let actual = crc32c::crc32c(data);
-    if want != actual {
+    if want != actual.0 {
         return Err(format!(
             "{} did not match crc32c of file data expected [{}] received [{}] size {}",
             CONTENT_CRC32C_HEADER,
             expected,
-            encode_content_crc32c(actual),
-            data.len()
+            encode_content_crc32c(actual.0),
+            size
         ));
     }
     Ok(())
@@ -7100,12 +7177,16 @@ fn strict_fips_mode() -> bool {
     seaweed_common::fips::process_mode() == seaweed_common::fips::FipsMode::Strict
 }
 
-fn compute_md5_base64(data: &[u8]) -> String {
+fn encode_content_md5(md5: md5::Md5) -> String {
     use base64::Engine;
-    use md5::{Digest, Md5};
-    let mut hasher = Md5::new();
-    hasher.update(data);
-    base64::engine::general_purpose::STANDARD.encode(hasher.finalize())
+    use md5::Digest;
+    base64::engine::general_purpose::STANDARD.encode(md5.finalize())
+}
+
+#[cfg(test)]
+fn compute_md5_base64(data: &[u8]) -> String {
+    use md5::Digest;
+    encode_content_md5(md5::Md5::new_with_prefix(data))
 }
 
 fn clean_windows_path_base(value: &str) -> String {
@@ -8431,6 +8512,50 @@ pub(crate) mod tests {
             maybe_decompress_gzip(data),
             Err(GunzipError::Decode)
         ));
+    }
+
+    #[tokio::test]
+    async fn http_upload_checks_the_content_md5_of_a_gzipped_body() {
+        use tower::ServiceExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let payload = "chunk bytes from the uploader ".repeat(2000);
+        let payload = payload.as_bytes();
+        let gzipped = try_gzip_data(payload).unwrap();
+        let truncated = &gzipped[..gzipped.len() - 8];
+        for (id, body, md5_of, want_size) in [
+            (0x6e7a_0d20u64, &gzipped[..], payload, Some(payload.len())),
+            (0x6e7a_0d21, &gzipped[..], &b"other bytes"[..], None),
+            (0x6e7a_0d22, payload, payload, Some(payload.len())),
+            (0x6e7a_0d23, truncated, truncated, Some(truncated.len())),
+            (0x6e7a_0d24, truncated, payload, None),
+        ] {
+            let response = super::super::volume_server::build_admin_router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("/1,{id:x}{TEST_COOKIE:08x}"))
+                        .header(header::CONTENT_TYPE, "application/octet-stream")
+                        .header(header::CONTENT_ENCODING, "gzip")
+                        .header("Content-MD5", compute_md5_base64(md5_of))
+                        .body(Body::from(body.to_vec()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let text = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let text = String::from_utf8_lossy(&text);
+            let Some(size) = want_size else {
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{id:x}");
+                assert!(text.contains("Content-MD5 did not match"), "{text}");
+                continue;
+            };
+            assert_eq!(status, StatusCode::CREATED, "{id:x} {text}");
+            assert!(text.contains(&format!("\"size\":{size}")), "{text}");
+        }
     }
 
     #[test]
@@ -14399,6 +14524,7 @@ pub(crate) mod tests {
     }
 
     struct PeerHit {
+        uri: String,
         range: Option<String>,
         authorization: Option<String>,
     }
@@ -14410,7 +14536,7 @@ pub(crate) mod tests {
         use axum::routing::get;
         let app = axum::Router::new().route(
             "/{*rest}",
-            get(move |headers: HeaderMap| {
+            get(move |uri: axum::http::Uri, headers: HeaderMap| {
                 let mode = mode.clone();
                 let hits = hits.clone();
                 async move {
@@ -14423,6 +14549,7 @@ pub(crate) mod tests {
                         .and_then(|v| v.to_str().ok())
                         .map(|s| s.to_string());
                     hits.lock().unwrap().push(PeerHit {
+                        uri: uri.to_string(),
                         range: range.clone(),
                         authorization,
                     });
@@ -14553,13 +14680,58 @@ pub(crate) mod tests {
             .authorization
             .as_deref()
             .and_then(|v| v.strip_prefix("Bearer "));
+        let asked = extract_file_id(seen[0].uri.split('?').next().unwrap());
+        assert_eq!(asked, "9,0a12345678");
         state
             .guard
             .read()
             .unwrap()
-            .check_jwt_for_file(sent, remote_fid, false)
+            .check_jwt_for_file(sent, &asked, false)
             .expect("the peer would accept the token");
 
+        peer_handle.abort();
+    }
+
+    /// The peer is asked for the parsed needle as stored, whatever else the
+    /// uploader wrote into the chunk's fid.
+    #[tokio::test]
+    async fn test_chunk_manifest_remote_chunk_is_requested_by_parsed_fid() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mode = std::sync::Arc::new(std::sync::Mutex::new(PeerMode::Honor {
+            chunk: b"ABCDEFGH".to_vec(),
+        }));
+        let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (peer, peer_handle) = spawn_chunk_peer(mode, hits.clone()).await;
+        let state = remote_manifest_state(&tmp, spawn_lookup(peer).await);
+        for (i, (fid, asked)) in [
+            ("9,0a12345678", "9,0a12345678"),
+            ("9,012345678", "9,0012345678"),
+            ("9,0812345678_2", "9,0a12345678"),
+            ("9,0a12345678.jpg", "9,0a12345678"),
+            ("3,04a7b8636e?jwt=x&y=/a/b/9,0a12345678", "9,0a12345678"),
+            ("3,04a7b8636e#/a/b/9,0a12345678", "9,0a12345678"),
+            ("9,0a12345678.?jwt=x#", "9,0a12345678"),
+            ("9/0a12345678/..?jwt=x#", "9,0a12345678"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = put_manifest(
+                &state,
+                0x6e7a_0f11 + i as u64,
+                &format!(r#"{{"chunks":[{{"fid":"{fid}","offset":0,"size":8}}]}}"#),
+            );
+            let (status, _, body) = send_read(&state, Method::GET, &path, None).await;
+            assert_eq!(status, StatusCode::OK, "{fid}");
+            assert_eq!(body, b"ABCDEFGH", "{fid}");
+            let seen = hits.lock().unwrap().drain(..).collect::<Vec<_>>();
+            assert_eq!(seen.len(), 1, "{fid}");
+            assert_eq!(
+                seen[0].uri,
+                format!("/{asked}?proxied=true&cm=false"),
+                "{fid}"
+            );
+        }
         peer_handle.abort();
     }
 
@@ -16001,6 +16173,89 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn http_version1_volume_stores_uncompressed_bytes() {
+        use crate::storage::volume::VolumeSpec;
+        use tower::ServiceExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        let spec = VolumeSpec {
+            version: VERSION_1,
+            ..Default::default()
+        };
+        state
+            .store
+            .write()
+            .unwrap()
+            .add_volume(VolumeId(2), DiskType::HardDrive, &spec)
+            .unwrap();
+        let payload = "compressible version 1 text ".repeat(64).into_bytes();
+        let gzipped = try_gzip_data(&payload).unwrap();
+        let oversized = try_gzip_data(&[&payload[..], b"!"].concat()).unwrap();
+        let mut damaged = gzipped.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        Arc::get_mut(&mut state).unwrap().file_size_limit_bytes = payload.len() as i64;
+        let send = |request: Request<Body>| {
+            super::super::volume_server::build_admin_router(state.clone()).oneshot(request)
+        };
+        for (id, query, encoding, body, status) in [
+            (0x6e7a_0c10u64, "", None, &payload, StatusCode::CREATED),
+            (0x6e7a_0c11, "", Some("gzip"), &gzipped, StatusCode::CREATED),
+            (
+                0x6e7a_0c12,
+                "?type=replicate",
+                Some("gzip"),
+                &gzipped,
+                StatusCode::CREATED,
+            ),
+            (
+                0x6e7a_0c13,
+                "",
+                Some("gzip"),
+                &payload,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                0x6e7a_0c14,
+                "",
+                Some("gzip"),
+                &oversized,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                0x6e7a_0c15,
+                "",
+                Some("gzip"),
+                &damaged,
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let path = format!("/2,{id:x}{TEST_COOKIE:08x}");
+            let mut request = Request::builder()
+                .method(Method::POST)
+                .uri(format!("{path}{query}"))
+                .header(header::CONTENT_TYPE, "text/plain");
+            if let Some(encoding) = encoding {
+                request = request.header(header::CONTENT_ENCODING, encoding);
+            }
+            let response = send(request.body(Body::from(body.clone())).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status, "upload {id:x}");
+            if status != StatusCode::CREATED {
+                continue;
+            }
+            let response = send(Request::builder().uri(&path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "read {id:x}");
+            let read = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert!(read == payload, "read {id:x}: {} bytes", read.len());
+        }
+    }
+
+    #[tokio::test]
     async fn http_replica_keeps_uncompressed_bytes() {
         use tower::ServiceExt;
         let tmp = tempfile::TempDir::new().unwrap();
@@ -16850,6 +17105,62 @@ Content-Type: application/octet-stream\r\n\r\n"
             vec![Some(encode_content_crc32c(crc32c::crc32c(&rotated)))]
         );
         peer_server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_version1_volume_fixes_the_orientation_of_a_gzipped_jpeg() {
+        use crate::storage::volume::VolumeSpec;
+        use tower::ServiceExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        Arc::get_mut(&mut state).unwrap().fix_jpg_orientation = true;
+        let spec = VolumeSpec {
+            version: VERSION_1,
+            ..Default::default()
+        };
+        state
+            .store
+            .write()
+            .unwrap()
+            .add_volume(VolumeId(2), DiskType::HardDrive, &spec)
+            .unwrap();
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::new(3, 2))
+            .write_to(&mut encoded, image::ImageFormat::Jpeg)
+            .unwrap();
+        let exif: &[u8] =
+            b"Exif\0\0MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x03\0\0\0\0\0\0";
+        let mut tagged = vec![0xFF, 0xD8, 0xFF, 0xE1, 0, exif.len() as u8 + 2];
+        tagged.extend_from_slice(exif);
+        tagged.extend_from_slice(&encoded.into_inner()[2..]);
+        let response = super::super::volume_server::build_admin_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/2,6e7a0c14{TEST_COOKIE:08x}"))
+                    .header(header::CONTENT_TYPE, "image/jpeg")
+                    .header(header::CONTENT_ENCODING, "gzip")
+                    .body(Body::from(try_gzip_data(&tagged).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let volume = state
+            .store
+            .read()
+            .unwrap()
+            .find_volume(VolumeId(2))
+            .unwrap()
+            .1;
+        let mut stored = Needle {
+            id: NeedleId(0x6e7a_0c14),
+            cookie: Cookie(TEST_COOKIE),
+            ..Needle::default()
+        };
+        volume.read_needle(&mut stored).unwrap();
+        assert!(stored.data == crate::images::fix_jpg_orientation(&tagged));
+        assert!(stored.data != tagged);
     }
 
     #[tokio::test]

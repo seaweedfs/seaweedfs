@@ -52,6 +52,7 @@ func (vs *VolumeServer) scrubVolumes(ctx context.Context, req *volume_server_pb.
 	var brokenVolumes []*storage.Volume
 	var generations []uint64 // of the broken volumes
 	var brokenVolumeIds []uint32
+	var brokenNeedles []*volume_server_pb.BrokenNeedle
 	for _, vid := range vids {
 		v := vs.store.GetVolume(vid)
 		if v == nil {
@@ -78,6 +79,27 @@ func (vs *VolumeServer) scrubVolumes(ctx context.Context, req *volume_server_pb.
 			return nil, fmt.Errorf("unsupported volume scrub mode %d", m)
 		}
 
+		var damagedNeedles []*volume_server_pb.BrokenNeedle
+		var unknown error // why some or all needles may be damaged without being named
+		for _, err := range serrs {
+			damaged, ok := err.(*storage.DamagedNeedle)
+			if !ok {
+				continue
+			}
+			if reads, err := v.ReadsRecordOf(damaged); err != nil {
+				unknown = err
+			} else if reads {
+				damagedNeedles = append(damagedNeedles, &volume_server_pb.BrokenNeedle{VolumeId: uint32(v.Id), NeedleId: uint64(damaged.Id), Size: int32(damaged.Size)})
+			}
+		}
+		if err := v.UnavailableError(); err != nil && req.GetMode() != volume_server_pb.VolumeScrubMode_INDEX {
+			// Every read fails there, whatever the records are like: none is named as
+			// damaged. This comes after the reads above.
+			unknown, damagedNeedles = err, nil
+		}
+		if unknown != nil {
+			files, serrs = 0, append(serrs, unknown) // none counts as good
+		}
 		if len(serrs) != 0 && !vs.hasFilesOf(v, generation) {
 			// what was found is not of the files that are here now
 			details = append(details, fmt.Sprintf("volume %d was vacuumed, unmounted or replaced during the scrub; skipped", vid))
@@ -92,6 +114,7 @@ func (vs *VolumeServer) scrubVolumes(ctx context.Context, req *volume_server_pb.
 			for _, err := range serrs {
 				details = append(details, err.Error())
 			}
+			brokenNeedles = append(brokenNeedles, damagedNeedles...)
 		}
 	}
 
@@ -125,6 +148,7 @@ func (vs *VolumeServer) scrubVolumes(ctx context.Context, req *volume_server_pb.
 		TotalFiles:      totalFiles,
 		BrokenVolumeIds: brokenVolumeIds,
 		Details:         details,
+		BrokenNeedles:   brokenNeedles,
 	}
 	return res, nil
 }

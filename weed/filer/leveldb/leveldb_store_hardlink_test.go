@@ -1,6 +1,7 @@
 package leveldb
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"testing"
@@ -101,6 +102,76 @@ func TestTwoClientsLinkingOneFileAreBothCounted(t *testing.T) {
 	}
 	if _, err := store.KvGet(ctx, id); !errors.Is(err, filer.ErrKvNotFound) {
 		t.Fatalf("the file's record after its last name went: %v", err)
+	}
+}
+
+// kvHookStore runs afterGet after it has read a key.
+type kvHookStore struct {
+	*LevelDBStore
+	afterGet func(key []byte)
+}
+
+func (s *kvHookStore) KvGet(ctx context.Context, key []byte) ([]byte, error) {
+	value, err := s.LevelDBStore.KvGet(ctx, key)
+	if s.afterGet != nil {
+		s.afterGet(key)
+	}
+	return value, err
+}
+
+// The replay of a peer's update of a file writes the file's record while a
+// create adds a name in a transaction, which does not take the record's lock.
+// The new name stays counted wherever it comes in between.
+func TestUpdateKeepsTheNameThatACreateAddsMeanwhile(t *testing.T) {
+	id := filer.NewHardLinkId()
+	for what, key := range map[string][]byte{"record": id, "names": filer.LinkNamesKey(id), "paths": filer.LinkPathsKey(id)} {
+		t.Run(what, func(t *testing.T) {
+			testFiler := filer.NewFiler(pb.ServerDiscovery{}, nil, "", "", "", "", "", 255, nil)
+			store := &kvHookStore{LevelDBStore: &LevelDBStore{}}
+			if err := store.initialize(t.TempDir()); err != nil {
+				t.Fatalf("initialize leveldb: %v", err)
+			}
+			t.Cleanup(store.Shutdown)
+			testFiler.SetStore(store)
+			ctx := context.Background()
+			name := func(p util.FullPath, count int32) *filer.Entry {
+				return &filer.Entry{FullPath: p, Attr: filer.Attr{Mode: 0644}, HardLinkId: id, HardLinkCounter: count}
+			}
+			for i, p := range []util.FullPath{"/d/x", "/d/y"} {
+				if err := testFiler.Store.InsertEntry(ctx, name(p, int32(i+1))); err != nil {
+					t.Fatalf("insert %s: %v", p, err)
+				}
+			}
+
+			added := false
+			store.afterGet = func(read []byte) {
+				if added || !bytes.Equal(read, key) {
+					return
+				}
+				added = true
+				txCtx, err := testFiler.BeginTransaction(ctx)
+				if err != nil {
+					t.Fatalf("begin: %v", err)
+				}
+				if err = testFiler.Store.InsertEntry(txCtx, name("/d/z", 2)); err != nil {
+					t.Fatalf("insert /d/z: %v", err)
+				}
+				if err = testFiler.CommitTransaction(txCtx); err != nil {
+					t.Fatalf("commit /d/z: %v", err)
+				}
+			}
+			if err := testFiler.Store.UpdateEntry(ctx, name("/d/x", 2)); err != nil {
+				t.Fatalf("update /d/x: %v", err)
+			}
+			if !added {
+				t.Fatal("no name was added during the update")
+			}
+			for _, p := range []util.FullPath{"/d/x", "/d/y", "/d/z"} {
+				if e, err := testFiler.FindEntry(ctx, p); err != nil || e.HardLinkCounter != 3 {
+					t.Fatalf("find %s: %v, %+v, want a link count of 3", p, err, e)
+				}
+			}
+		})
 	}
 }
 

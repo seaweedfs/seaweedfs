@@ -252,3 +252,14 @@ func TestMetadataCacheSharedEntryUnderConcurrency(t *testing.T) {
 		t.Fatalf("a commit's builder changed the shared metadata: %d snapshots, want 5", n)
 	}
 }
+
+// The broker reads topic tables through this cache with nothing to recover a
+// panic.
+func TestMetadataCacheParserPanic(t *testing.T) {
+	doc := []byte(`{"format-version":2,"last-updated-ms":1,"partition-specs":[{"spec-id":0,"fields":[null]}]}`)
+	for _, loc := range []string{"", "s3://bkt/ns/t/metadata/v1.metadata.json"} {
+		if _, err := newMetadataCache(64<<20).parse("bkt", loc, doc); err == nil {
+			t.Errorf("location %q: a null partition field parsed without error", loc)
+		}
+	}
+}

@@ -61,6 +61,9 @@ func TestExistingDurableVolumeIgnoresCreateGeometry(t *testing.T) {
 	if st.NumBlocks() != 16 || st.BlockSize() != 4096 {
 		t.Fatalf("existing geometry changed: %d x %d", st.NumBlocks(), st.BlockSize())
 	}
+	if bs, size, err := frontendGeometry(st); err != nil || bs != 4096 || size != 16*4096 {
+		t.Fatalf("the frontends advertise %d bytes in blocks of %d (%v), want the store's %d in blocks of 4096", size, bs, err, 16*4096)
+	}
 	got := make([]byte, 4096)
 	b, err := p.Open(context.Background(), "v1")
 	if err != nil {

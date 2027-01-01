@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path"
@@ -281,6 +282,84 @@ func TestDeleteMarkerLeavesTheObjectWithoutTheSlash(t *testing.T) {
 			require.Zero(t, owner.deletes)
 		})
 	}
+}
+
+// The history of "dir/" goes with it. The objects "dir/.versions/x", which share the
+// folder, stay with their versions.
+func TestDeleteMarkerKeepsKeysBesideItsHistory(t *testing.T) {
+	const folder = "/buckets/b/dir/.versions"
+	id := invertedVersionId(time.Now().Add(-time.Hour))
+	file := func(name string, extended map[string][]byte) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: name, Content: []byte("data"), Attributes: &filer_pb.FuseAttributes{FileSize: 4}, Extended: extended}
+	}
+	stamped := func(id string) map[string][]byte {
+		return map[string][]byte{s3_constants.ExtVersionIdKey: []byte(id)}
+	}
+	for _, tc := range []struct{ others, olderFiler bool }{{true, false}, {false, false}, {true, true}, {false, true}} {
+		others := tc.others
+		t.Run(fmt.Sprintf("others=%v olderFiler=%v", others, tc.olderFiler), func(t *testing.T) {
+			fake := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{
+				"/buckets/b/dir": {Name: "dir", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mime: s3_constants.FolderMimeType}},
+				folder: {Name: s3_constants.VersionsFolder, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+					s3_constants.ExtLatestVersionIdKey: []byte(id), s3_constants.ExtLatestVersionFileNameKey: []byte("v_" + id)}},
+				folder + "/v_" + id: file("v_"+id, stamped(id)),
+			}}
+			if tc.olderFiler {
+				fake.txnErr, fake.txnNoApply = status.Error(codes.Unimplemented, "no transactions"), true
+			}
+			if others {
+				fake.entries[folder+"/plain"] = file("plain", nil)
+				fake.entries[folder+"/v_note"] = file("v_note", stamped("null"))
+				fake.entries[folder+"/report.versions"] = &filer_pb.Entry{Name: "report.versions", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}
+				fake.entries[folder+"/report.versions/v_"+id] = file("v_"+id, stamped(id))
+			}
+			s3a := newPutTestServer(t, startFakeFiler(t, fake))
+			s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+			s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningEnabled})
+
+			r := httptest.NewRequest(http.MethodDelete, "/b/dir/", nil)
+			require.Equal(t, s3err.ErrNone, s3a.deleteDirectoryMarker(r, "b", "dir/", nil, nil))
+
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			require.NotContains(t, fake.entries, folder+"/v_"+id)
+			if !others {
+				require.NotContains(t, fake.entries, folder)
+				return
+			}
+			for _, name := range []string{"/plain", "/v_note", "/report.versions/v_" + id} {
+				require.Contains(t, fake.entries, folder+name)
+			}
+			require.False(t, hasLatestVersionPointer(fake.entries[folder]), "the pointer names a version that is gone")
+			require.False(t, fake.entries["/buckets/b/dir"].IsDirectoryKeyObject(), "dir/ is demoted")
+		})
+	}
+}
+
+// A filer without transactions keeps an object "dir/.versions/" that is written while
+// the history of "dir/" is removed.
+func TestDirectoryKeyHistoryKeepsAMarkerWrittenMeanwhile(t *testing.T) {
+	const folder = "/buckets/b/dir/.versions"
+	id := invertedVersionId(time.Now().Add(-time.Hour))
+	marker := &filer_pb.Entry{Name: s3_constants.VersionsFolder, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: 5, Mime: s3_constants.FolderMimeType}}
+	fake := &ambiguousPutFiler{apply: true, txnErr: status.Error(codes.Unimplemented, "no transactions"), txnNoApply: true, entries: map[string]*filer_pb.Entry{
+		"/buckets/b/dir": {Name: "dir", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mime: s3_constants.FolderMimeType}},
+		folder:           {Name: s3_constants.VersionsFolder, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: 1}},
+		folder + "/v_" + id: {Name: "v_" + id, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+			s3_constants.ExtVersionIdKey: []byte(id)}},
+	}}
+	fake.beforeDelete = func() { fake.entries[folder], fake.beforeDelete = marker, nil }
+	s3a := newPutTestServer(t, startFakeFiler(t, fake))
+	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+	s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningEnabled})
+
+	r := httptest.NewRequest(http.MethodDelete, "/b/dir/", nil)
+	require.Equal(t, s3err.ErrNone, s3a.deleteDirectoryMarker(r, "b", "dir/", nil, nil))
+
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	require.NotContains(t, fake.entries, folder+"/v_"+id)
+	require.Same(t, marker, fake.entries[folder])
 }
 
 // A bucket that never had versioning holds no history: keys under

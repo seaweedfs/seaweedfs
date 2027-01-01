@@ -220,10 +220,8 @@ func (s3a *S3ApiServer) latestPartAttempt(bucket, object, uploadID string, partN
 // checkIncompleteUploadGrant enforces s3:GetIncompleteUpload, which AWS
 // requires on top of the read grant before a part of an open upload is served.
 func (s3a *S3ApiServer) checkIncompleteUploadGrant(r *http.Request, bucket, object string) s3err.ErrorCode {
-	if identity, ok := s3_constants.GetIdentityFromContext(r).(*Identity); ok && identity != nil {
-		if errCode := s3a.iam.VerifyActionPermission(r, identity, s3_constants.ACTION_GET_INCOMPLETE_UPLOAD, bucket, object); errCode != s3err.ErrNone {
-			return errCode
-		}
+	if errCode := s3a.checkFurtherGrant(r, bucket, object, s3_constants.ACTION_GET_INCOMPLETE_UPLOAD, nil); errCode != s3err.ErrNone {
+		return errCode
 	}
 	return s3a.recheckPolicyWithObjectEntry(r, bucket, object, s3_constants.ACTION_GET_INCOMPLETE_UPLOAD, nil, "GetPartHandler")
 }

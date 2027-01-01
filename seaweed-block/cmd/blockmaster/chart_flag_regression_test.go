@@ -3,23 +3,26 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
 
-func TestChartOptInLoopbackFlagIsAcceptedByBlockmaster(t *testing.T) {
-	if os.Getenv("SEAWEED_KNOWN_BUGS") != "1" {
-		t.Skip("known bug #186 (open): reproduction runs with SEAWEED_KNOWN_BUGS=1; the fix PR removes this skip")
-	}
+// The chart passes blockmaster no flag that it does not have, under whatever
+// values: with one, blockmaster exits at its start.
+func TestChartPassesOnlyFlagsThatBlockmasterHas(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("..", "..", "charts", "seaweed-block", "templates", "blockmaster.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	const flag = "--launcher-reject-loopback-publish-targets"
-	if !strings.Contains(string(raw), flag) {
-		t.Skip("chart no longer emits this opt-in flag")
+	_, args, _ := strings.Cut(string(raw), `command: ["/usr/local/bin/blockmaster"]`)
+	flags := regexp.MustCompile(`(?m)^ *- "(--[a-z0-9-]+)`).FindAllStringSubmatch(args, -1)
+	if len(flags) < 20 {
+		t.Fatalf("found %d flags of blockmaster in the chart; has its form changed?", len(flags))
 	}
-	if _, err := parseFlags([]string{"--authority-store", t.TempDir(), flag}); err != nil {
-		t.Fatalf("chart opt-in flag rejected by real binary parser: %v", err)
+	for _, f := range flags {
+		if _, err := parseFlags([]string{f[1] + "=1"}); err != nil && strings.Contains(err.Error(), "not defined") {
+			t.Errorf("the chart passes %s: %v", f[1], err)
+		}
 	}
 }
