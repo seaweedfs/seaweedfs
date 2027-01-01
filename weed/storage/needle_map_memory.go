@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"fmt"
 	"os"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -121,8 +122,7 @@ func (nm *NeedleMap) UpdateNeedleMap(v *Volume, indexFile *os.File, opts *opt.Op
 	nm.indexFile = indexFile
 	stat, err := indexFile.Stat()
 	if err != nil {
-		glog.Fatalf("stat file %s: %v", indexFile.Name(), err)
-		return err
+		return fmt.Errorf("stat %s: %w", indexFile.Name(), err)
 	}
 	nm.indexFileOffset = stat.Size()
 	v.nm = nm
