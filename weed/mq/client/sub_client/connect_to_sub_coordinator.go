@@ -62,12 +62,12 @@ func (sub *TopicSubscriber) doKeepConnectedToSubCoordinator() {
 				}
 
 				go func() {
-					for reply := range sub.brokerPartitionAssignmentAckChan {
-
+					for {
+						var reply *mq_pb.SubscriberToSubCoordinatorRequest
 						select {
-						case <-sub.ctx.Done():
+						case <-stream.Context().Done(): // also once the stream broke
 							return
-						default:
+						case reply = <-sub.brokerPartitionAssignmentAckChan:
 						}
 
 						glog.V(0).Infof("subscriber instance %s ack %+v", sub.SubscriberConfig.ConsumerGroupInstanceId, reply)
