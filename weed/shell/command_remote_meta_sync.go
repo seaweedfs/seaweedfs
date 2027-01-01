@@ -211,7 +211,10 @@ func pullMetadataDirectory(ctx context.Context, client filer_pb.SeaweedFilerClie
 		localPath := localDir.Child(name)
 		existingEntry := localChildren[name]
 
-		if existingEntry != nil && existingEntry.IsDirectory != child.isDirectory {
+		// a directory can also be the object at its own key
+		sameType := existingEntry != nil && (existingEntry.IsDirectory == child.isDirectory ||
+			!child.isDirectory && filer.HoldsPrefixObject(existingEntry))
+		if existingEntry != nil && !sameType {
 			if hasLocalChange(existingEntry) {
 				// a local change conflicts with a changed remote type; keep local
 				fmt.Fprintf(writer, "%s (skip)\n", localPath)
@@ -327,7 +330,7 @@ func pullMetadataDirectory(ctx context.Context, client filer_pb.SeaweedFilerClie
 // hasLocalChange reports an entry that the remote does not have as it is here:
 // it was created in the mount, or written since the last sync.
 func hasLocalChange(entry *filer_pb.Entry) bool {
-	return entry.RemoteEntry == nil || !entry.IsDirectory && filer.HasLocalChangeToSync(filer.FromPbEntry("", entry))
+	return entry.RemoteEntry == nil || (!entry.IsDirectory || filer.HoldsPrefixObject(entry)) && filer.HasLocalChangeToSync(filer.FromPbEntry("", entry))
 }
 
 // deleteRemoteBackedEntry removes a local entry whose remote source is gone. A
@@ -356,7 +359,7 @@ func deleteRemoteBackedEntry(ctx context.Context, client filer_pb.SeaweedFilerCl
 		}
 	}
 
-	if existingEntry.RemoteEntry == nil {
+	if hasLocalChange(existingEntry) {
 		return nil
 	}
 	empty, err := isLocalDirectoryEmpty(ctx, client, localPath)
