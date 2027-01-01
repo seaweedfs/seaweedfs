@@ -479,7 +479,11 @@ func (s3a *S3ApiServer) updateBucketConfig(bucket string, updateFn func(*BucketC
 
 	// Invalidate rather than cache the updated config: it may be stale relative
 	// to a concurrent write. The next read re-fetches the merged entry.
-	s3a.rereadBucket(bucket, entry.CommitTsNs)
+	var replacedNs int64
+	if len(set) > 0 || len(del) > 0 {
+		replacedNs = entry.CommitTsNs
+	}
+	s3a.rereadBucket(bucket, replacedNs)
 
 	return s3err.ErrNone
 }
@@ -599,9 +603,9 @@ func (s3a *S3ApiServer) updateBucketEntry(ctx context.Context, bucket string, ch
 			if err := change(entry); err != nil {
 				return err
 			}
-			var logTsNs int64
-			if logTsNs, err = s3a.conditionalUpdateEntry(ctx, s3a.bucketRoot(bucket), entry, expected); err == nil {
-				s3a.installBucketWrite(bucket, expected, entry, logTsNs)
+			var resp *filer_pb.UpdateEntryResponse
+			if resp, err = s3a.conditionalUpdateEntry(ctx, s3a.bucketRoot(bucket), entry, expected); err == nil {
+				s3a.installBucketWrite(bucket, expected, entry, resp.GetMetadataEvent())
 				return nil
 			}
 			if status.Code(err) != codes.FailedPrecondition {

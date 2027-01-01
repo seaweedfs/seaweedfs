@@ -140,6 +140,15 @@ func (s3a *S3ApiServer) installBucketCopy(bucket string, c *bucketCopy) {
 	}
 }
 
+// bucketFilersAsked tells which filers an answer comes from.
+type bucketFilersAsked int
+
+const (
+	askedOneFiler bucketFilersAsked = iota
+	askedReachableFilers
+	askedAllFilers
+)
+
 type bucketReadOutcome int
 
 const (
@@ -150,10 +159,9 @@ const (
 
 // settleBucketRead compares what a filer answered with the newest copy, and
 // installs it unless it is older. since is bucketCopies.changes from before the
-// read, entry is nil if there was no bucket, and everywhere says that all filers
-// were asked. cache runs under the bucket's lock with what counts now, which is
-// nil if there is no bucket.
-func (s3a *S3ApiServer) settleBucketRead(bucket string, entry *filer_pb.Entry, since uint64, everywhere bool, cache func(c *bucketCopy)) bucketReadOutcome {
+// read, and entry is nil if there was no bucket. cache runs under the bucket's lock
+// with what counts now, which is nil if there is no bucket.
+func (s3a *S3ApiServer) settleBucketRead(bucket string, entry *filer_pb.Entry, since uint64, asked bucketFilersAsked, cache func(c *bucketCopy)) bucketReadOutcome {
 	defer s3a.bucketCopies.lock(bucket)()
 	c := s3a.bucketCopies.get(bucket)
 	changed := c != nil && c.change > since
@@ -162,7 +170,7 @@ func (s3a *S3ApiServer) settleBucketRead(bucket string, entry *filer_pb.Entry, s
 	switch {
 	case c == nil && s3a.bucketCopies.dropped.Load() > since:
 		return bucketReadOvertaken
-	case entry == nil && (c == nil || (c.deleted || c.stampNs == 0) && (everywhere || !c.reread)):
+	case entry == nil && (c == nil || (c.deleted || c.stampNs == 0) && (asked != askedOneFiler || !c.reread)):
 		if changed {
 			return bucketReadOvertaken
 		}
@@ -180,13 +188,14 @@ func (s3a *S3ApiServer) settleBucketRead(bucket string, entry *filer_pb.Entry, s
 		}
 		s3a.installBucketCopy(bucket, next)
 		c = next
-	case entry != nil && c.settled():
+	case (entry != nil || asked == askedReachableFilers) && c.settled():
+		// Only all filers together can say that a known bucket is gone.
 		if c.deleted {
 			c = nil
 		}
 	case changed:
 		return bucketReadOvertaken
-	case !everywhere:
+	case asked == askedOneFiler:
 		return bucketReadBehind
 	case entry == nil:
 		// The copy may come back with a filer that did not answer.
@@ -217,18 +226,18 @@ func (s3a *S3ApiServer) loadBucket(bucket string, cache func(c *bucketCopy)) err
 	outcome := bucketReadSettled
 	for attempt := 0; attempt < maxBucketLoadAttempts; attempt++ {
 		since := s3a.bucketCopies.changes.Load()
-		everywhere := outcome == bucketReadBehind
+		asked := askedOneFiler
 		var entry *filer_pb.Entry
 		var err error
-		if everywhere {
-			entry, err = s3a.askFilersForBucket(bucket)
+		if outcome == bucketReadBehind {
+			entry, asked, err = s3a.askFilersForBucket(bucket)
 		} else {
 			entry, err = s3a.readBucketEntry(bucket)
 		}
 		if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
 			return err
 		}
-		if outcome = s3a.settleBucketRead(bucket, entry, since, everywhere, cache); outcome == bucketReadSettled {
+		if outcome = s3a.settleBucketRead(bucket, entry, since, asked, cache); outcome == bucketReadSettled {
 			return nil
 		}
 	}
@@ -262,7 +271,8 @@ func (s3a *S3ApiServer) askFilerForBucket(filer pb.ServerAddress, bucket string)
 
 // askFilersForBucket returns the newest entry that any filer has. It fails only if
 // none of them answers.
-func (s3a *S3ApiServer) askFilersForBucket(bucket string) (newest *filer_pb.Entry, err error) {
+func (s3a *S3ApiServer) askFilersForBucket(bucket string) (newest *filer_pb.Entry, asked bucketFilersAsked, err error) {
+	asked = askedAllFilers
 	filers := slices.Clone(s3a.option.Filers)
 	if s3a.filerClient != nil {
 		filers = s3a.filerClient.GetAllFilers()
@@ -273,12 +283,13 @@ func (s3a *S3ApiServer) askFilersForBucket(bucket string) (newest *filer_pb.Entr
 	answered := false
 	for _, filer := range filers {
 		if s3a.ownerRecentlyUnreachable(filer) {
+			asked = askedReachableFilers
 			continue
 		}
 		entry, askErr := s3a.askFilerForBucket(filer, bucket)
 		if askErr != nil && !errors.Is(askErr, filer_pb.ErrNotFound) {
 			glog.V(1).Infof("ask filer %s for bucket %s: %v", filer, bucket, askErr)
-			err = askErr
+			asked = askedReachableFilers
 			continue
 		}
 		answered = true
@@ -287,17 +298,16 @@ func (s3a *S3ApiServer) askFilersForBucket(bucket string) (newest *filer_pb.Entr
 		}
 	}
 	if !answered {
-		return s3a.getBucketEntry(bucket)
+		newest, err = s3a.getBucketEntry(bucket)
+		return newest, askedReachableFilers, err
 	}
-	return newest, nil
+	return newest, asked, nil
 }
 
-// installBucketWrite installs what this gateway stored over expected. The filer's
-// stamp is above logTsNs, which it drew before the write.
-func (s3a *S3ApiServer) installBucketWrite(bucket string, expected, stored *filer_pb.Entry, logTsNs int64) {
-	if stampNs := max(logTsNs, expected.GetCommitTsNs()); stampNs > 0 {
-		stored.CommitTsNs = stampNs + 1
-	}
+// installBucketWrite installs what this gateway stored over expected. event is the
+// filer's. There is none if nothing changed, and expected keeps its stamp then.
+func (s3a *S3ApiServer) installBucketWrite(bucket string, expected, stored *filer_pb.Entry, event *filer_pb.SubscribeMetadataResponse) {
+	stored.CommitTsNs = max(event.GetEventNotification().GetNewEntry().GetCommitTsNs(), expected.GetCommitTsNs())
 	c := s3a.replaceBucketCopy(bucket, stored)
 	if c == nil {
 		return

@@ -209,10 +209,11 @@ func (s3a *S3ApiServer) updateDirectoryMarker(bucket, object, dir string, update
 		// marker is what the key holds whether or not the update succeeds.
 		return 0, err
 	}
-	if logTsNs, err = s3a.conditionalUpdateEntry(context.Background(), dir, updated, current); err == nil && holdsVersion {
+	resp, err := s3a.conditionalUpdateEntry(context.Background(), dir, updated, current)
+	if err == nil && holdsVersion {
 		err = s3a.makeDirectoryMarkerCurrentOver(bucket, object, versionsEntry)
 	}
-	return logTsNs, err
+	return resp.GetLogTsNs(), err
 }
 
 // makeDirectoryMarkerCurrentOver makes the marker just written what its key holds, as

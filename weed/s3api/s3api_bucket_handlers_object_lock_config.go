@@ -139,7 +139,7 @@ func (s3a *S3ApiServer) GetObjectLockConfigurationHandler(w http.ResponseWriter,
 		glog.V(3).Infof("GetObjectLockConfigurationHandler: loaded Object Lock config from fresh entry for %s: %+v", bucket, objectLockConfig)
 
 		// Refresh what is cached of the bucket, all of it and not just ObjectLockConfig
-		s3a.settleBucketRead(bucket, freshEntry, since, false, nil)
+		s3a.settleBucketRead(bucket, freshEntry, since, askedOneFiler, nil)
 
 		// Set namespace for S3 compatibility
 		objectLockConfig.XMLNS = s3_constants.S3Namespace

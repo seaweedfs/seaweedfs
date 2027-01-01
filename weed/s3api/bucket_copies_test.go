@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path"
@@ -36,6 +37,13 @@ type versionsFiler struct {
 	// not on the test's goroutine, so it must not end the test.
 	afterLookup func()
 	lookups     int
+	lookupErr   error
+}
+
+func (f *versionsFiler) setLookupErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lookupErr = err
 }
 
 func (f *versionsFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -44,7 +52,11 @@ func (f *versionsFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.Lo
 	entry := f.entries[path.Join(req.Directory, req.Name)]
 	hook := f.afterLookup
 	f.afterLookup = nil
+	lookupErr := f.lookupErr
 	f.mu.Unlock()
+	if lookupErr != nil {
+		return nil, lookupErr
+	}
 	if hook != nil {
 		hook()
 	}
@@ -75,9 +87,15 @@ func (f *versionsFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntry
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.clock++
-	fence := f.clock
-	f.storeLocked(req.Directory, req.Entry)
-	return &filer_pb.UpdateEntryResponse{LogTsNs: fence}, nil
+	resp := &filer_pb.UpdateEntryResponse{LogTsNs: f.clock}
+	updated := proto.Clone(req.Entry).(*filer_pb.Entry)
+	stored := f.entries[path.Join(req.Directory, req.Entry.Name)]
+	updated.CommitTsNs = stored.GetCommitTsNs()
+	if !proto.Equal(stored, updated) {
+		f.clock++ // the stamp is later than LogTsNs by any amount
+		resp.MetadataEvent = f.storeLocked(req.Directory, req.Entry)
+	}
+	return resp, nil
 }
 
 func (f *versionsFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
@@ -312,6 +330,76 @@ func TestBucketReadFromFilerThatIsBehind(t *testing.T) {
 	ahead.mu.Unlock()
 }
 
+// A bucket is not given up because the filers that answer do not have it yet, but
+// it is when all of them say so.
+func TestKnownBucketMissingOnFilersThatAnswer(t *testing.T) {
+	behind, ahead := &versionsFiler{}, &versionsFiler{}
+	s3a, _ := newBucketCopiesTestServer(t, behind, ahead)
+	deliverBucketEvent(t, s3a, ahead.store("/buckets", olderVersion))
+	loadBothCaches(t, s3a)
+	ahead.setLookupErr(status.Error(codes.Unavailable, "restarting"))
+	s3a.bucketConfigCache.Remove("a")
+	s3a.bucketRegistry.RemoveBucketMetadata("a")
+	loadBothCaches(t, s3a)
+	require.True(t, s3a.policyEngine.HasPolicyForBucket("a"))
+
+	s3a.bucketCopies.get("a").confirmed = time.Now().Add(-2 * bucketCopyTTL)
+	s3a.bucketConfigCache.Remove("a")
+	_, code := s3a.getBucketConfig("a")
+	require.Equal(t, s3err.ErrNoSuchBucket, code)
+
+	ahead.setLookupErr(nil)
+	s3a.rereadBucket("a", 0)
+	loadBothCaches(t, s3a)
+	_, err := ahead.DeleteEntry(context.Background(), &filer_pb.DeleteEntryRequest{Directory: "/buckets", Name: "a"})
+	require.NoError(t, err)
+	s3a.bucketConfigCache.Remove("a")
+	_, code = s3a.getBucketConfig("a")
+	require.Equal(t, s3err.ErrNoSuchBucket, code)
+	require.False(t, s3a.policyEngine.HasPolicyForBucket("a"))
+}
+
+// An update that changes nothing leaves the version as it was, so the event of the
+// bucket's deletion still counts.
+func TestBucketDeletedAfterUpdateWithoutChange(t *testing.T) {
+	same := func(config *BucketConfig) error { return nil }
+	for name, update := range map[string]func(s3a *S3ApiServer) error{
+		"entry": func(s3a *S3ApiServer) error {
+			return s3a.updateBucketEntry(context.Background(), "a", func(*filer_pb.Entry) error { return nil })
+		},
+		"config": func(s3a *S3ApiServer) error {
+			if code := s3a.updateBucketConfig("a", same); code != s3err.ErrNone {
+				return errors.New(s3err.GetAPIError(code).Code)
+			}
+			return nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := &versionsFiler{}
+			s3a, _ := newBucketCopiesTestServer(t, f)
+			stored := f.store("/buckets", olderVersion).EventNotification.NewEntry
+			loadBothCaches(t, s3a)
+			require.NoError(t, update(s3a))
+			require.Equal(t, stored.CommitTsNs, s3a.bucketCopies.get("a").stampNs)
+			c, outcome := s3a.applyBucketEvent(stored, true)
+			require.Equal(t, bucketEventApplied, outcome)
+			require.True(t, c.deleted)
+			require.False(t, s3a.policyEngine.HasPolicyForBucket("a"))
+		})
+	}
+}
+
+// The version of an own update has the filer's stamp.
+func TestOwnBucketUpdateHasStampOfFiler(t *testing.T) {
+	f := &versionsFiler{}
+	s3a, _ := newBucketCopiesTestServer(t, f)
+	f.store("/buckets", olderVersion)
+	require.NoError(t, s3a.deleteBucketPolicy("a"))
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	require.Equal(t, f.entries["/buckets/a"].CommitTsNs, s3a.bucketCopies.get("a").stampNs)
+}
+
 // The order of stamps is not a dead end: a version that no filer has any more
 // gives way, at once if the bucket was not cached, and else when its time is up.
 func TestBucketVersionThatNoFilerHas(t *testing.T) {
@@ -370,13 +458,13 @@ func TestBucketVersionsInAnyOrder(t *testing.T) {
 			s3a.bucketConfigCache.Clear()
 			s3a.bucketRegistry.RemoveBucketMetadata("a")
 			if resident {
-				s3a.settleBucketRead("a", versions[order[0].version].EventNotification.NewEntry, 0, false, func(c *bucketCopy) {
+				s3a.settleBucketRead("a", versions[order[0].version].EventNotification.NewEntry, 0, askedOneFiler, func(c *bucketCopy) {
 					s3a.bucketConfigCache.Set("a", s3a.newBucketConfigFromEntry("a", c.entry))
 				})
 			}
 			for _, a := range order {
 				if a.read {
-					s3a.settleBucketRead("a", versions[a.version].EventNotification.NewEntry, s3a.bucketCopies.changes.Load(), false, nil)
+					s3a.settleBucketRead("a", versions[a.version].EventNotification.NewEntry, s3a.bucketCopies.changes.Load(), askedOneFiler, nil)
 				} else {
 					deliverBucketEvent(t, s3a, versions[a.version])
 				}
