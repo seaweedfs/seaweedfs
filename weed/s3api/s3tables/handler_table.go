@@ -989,17 +989,21 @@ func (h *S3TablesHandler) listTablesInAllNamespaces(r *http.Request, client file
 
 	var tables []TableSummary
 	lastNamespace := continuationNamespace
+	// A token with a table part resumes inside the entry it names. Only the first
+	// batch includes that entry, which need not be a namespace.
+	inclusive := startTableName != ""
 	for {
 		// List namespaces in batches
 		resp, err := client.ListEntries(ctx, &filer_pb.ListEntriesRequest{
 			Directory:          bucketPath,
 			Limit:              100,
 			StartFromFileName:  lastNamespace,
-			InclusiveStartFrom: (lastNamespace == continuationNamespace && startTableName != "") || (lastNamespace == "" && continuationNamespace == ""),
+			InclusiveStartFrom: inclusive,
 		})
 		if err != nil {
 			return nil, "", err
 		}
+		inclusive = false
 
 		hasMore := false
 		for {
@@ -1033,10 +1037,6 @@ func (h *S3TablesHandler) listTablesInAllNamespaces(r *http.Request, client file
 			}
 
 			tables = append(tables, nsTables...)
-
-			if namespace == continuationNamespace {
-				startTableName = ""
-			}
 
 			if len(tables) >= maxTables {
 				paginationToken := namespace + "/" + nsToken
