@@ -65,6 +65,8 @@ func (sub *TopicSubscriber) onEachPartition(assigned *mq_pb.BrokerPartitionAssig
 		go func() {
 			for {
 				select {
+				case <-subscribeClient.Context().Done():
+					return
 				case <-sub.ctx.Done():
 					subscribeClient.CloseSend()
 					return
